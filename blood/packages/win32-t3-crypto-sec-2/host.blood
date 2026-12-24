@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{cryptdll,cryptext,feclient,msdrm,
+// msv1_0,sccbase,slc,sppc,tbs,winscard}.rs (Wine 11.23 / 12.0-rc2;
+// Copyright 2021 Alex Henrie and the Wine project authors).
+
+/// Fail-closed host hook service `CryptoSec2Host` decoupling
+/// `win32_t3_crypto_sec_2` from:
+/// - Guest memory span probing & callback validation / invocation (`cryptdll`)
+/// - Process heap / `LocalAlloc` allocation bridges (`feclient`, `slc`, `sppc`, `winscard`)
+/// - Optional legacy MD4, DES-ECB/CBC, and RC4 primitives not exposed by `BcryptAppleFfi`
+/// - Optional deterministic entropy override (`cryptdll`)
+/// - VFS file metadata resolution (`feclient`)
+/// - Certificate viewer hook (`cryptext!CryptExtOpenCER{,W}`)
+/// - `rsaenh.dll` CSP SPI hooks (`sccbase!CPAcquireContextW` / `CPGetProvParam`)
+/// - Kernel event object lookup/creation/signal/close (`slc`/`sppc`, `winscard`)
+/// - Admin token check & CPU count (`slc`/`sppc`)
+/// - HKLM registry queries (`tbs!GetDeviceID*`)
+/// - UTC `SYSTEMTIME` wall clock (`msdrm!DRMGetTime`)
+///
+/// The default `CryptoSec2Host.Unavailable` layer fails closed without faking
+/// success, fabricating cryptographic outputs, or forging OS handles.
+namespace win32_t3_crypto_sec_2
+
+/// File metadata snapshot returned by `CryptoSec2Host.stat_file`.
+@derive(Eq, Show)
+pub enum HostFileStat {
+    /// File exists on the guest VFS or host mapping.
+    Found { pub canonical_key: str, pub is_dir: bool, pub readonly: bool }
+    /// File does not exist (`ERROR_FILE_NOT_FOUND`).
+    NotFound
+    /// Specific Win32 error code (e.g. `ERROR_ACCESS_DENIED`).
+    Error(u32)
+}
+
+/// Typed registry value returned by `CryptoSec2Host.reg_query_hklm_values`.
+@derive(Eq, Show)
+pub enum HostRegValue {
+    /// Value not present.
+    Missing
+    /// Present with Windows `REG_*` type code and raw bytes.
+    Present { pub reg_type: u32, pub data: Vec<u8> }
+}
+
+/// Result of a single host-side `rsaenh.dll` CSP call returning Win32 `BOOL` + `LastError`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostBoolResult {
+    pub ok: bool = false
+    pub last_error: u32 = 0u32
+}
+
+/// Fail-closed host hook service for `win32_t3_crypto_sec_2`.
+pub service CryptoSec2Host default CryptoSec2Host.Unavailable {
+    // -----------------------------------------------------------------------
+    // Guest memory probing, callback validation & invocation
+    // -----------------------------------------------------------------------
+    /// Return `true` iff `[addr, addr + len)` is mapped with requested access.
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Return `true` iff `addr` is an allowed guest callback entry point (`cryptdll`).
+    fn is_valid_callback(addr: u64) -> bool
+    /// Invoke a Win64 guest callback with up to 4 GPR args (`cryptdll` custom RNG).
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // Guest heap / LocalAlloc bridges (0 = fall back to package-owned GuestHeap)
+    // -----------------------------------------------------------------------
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn local_alloc(bytes: u64, zero: bool) -> u64
+    fn local_free(ptr: u64) -> bool
+
+    // -----------------------------------------------------------------------
+    // Optional deterministic entropy & legacy crypto hooks (fail-closed)
+    // -----------------------------------------------------------------------
+    /// Optional deterministic entropy bytes for `cryptdll` (`.None` -> `BcryptAppleFfi.random`).
+    fn det_entropy_fill(len: u64) -> Option<Vec<u8>>
+    /// Legacy MD4 digest (16 bytes), or `.None` if unavailable.
+    fn md4_hash(data: [u8]) -> Option<Vec<u8>>
+    /// Legacy single-DES ECB (`iv.is_empty()`) or CBC (`iv.len() == 8`), returning `(out, next_iv)`.
+    fn des_crypt(encrypt: bool, key: [u8], iv: [u8], data: [u8]) -> Option<(Vec<u8>, Vec<u8>)>
+    /// One-shot legacy RC4, returning keystream-XORed bytes.
+    fn rc4_apply(key: [u8], data: [u8]) -> Option<Vec<u8>>
+    /// Create a stateful legacy RC4 stream, returning a non-zero host handle.
+    fn rc4_stream_create(key: [u8]) -> Option<u64>
+    /// Apply stateful legacy RC4 stream to `data`, returning output bytes.
+    fn rc4_stream_apply(handle: u64, data: [u8]) -> Option<Vec<u8>>
+    /// Destroy a stateful legacy RC4 stream handle.
+    fn rc4_stream_destroy(handle: u64)
+
+    // -----------------------------------------------------------------------
+    // Filesystem (`feclient`), certificate UI (`cryptext`), CSP (`sccbase`)
+    // -----------------------------------------------------------------------
+    fn stat_file(win_path: str) -> HostFileStat
+    /// Resolve a normalized canonical key without requiring the file to exist.
+    fn canonical_path_key(win_path: str) -> Option<str>
+    /// Open/view a certificate file via `crypt32` + `cryptui` (`cryptext!CryptExtOpenCER{,W}`).
+    fn cryptext_open_cer(hwnd: u64, path: str) -> i32
+    /// Forward `sccbase!CPAcquireContextW` to `rsaenh!CPAcquireContext` after UTF-16->UTF-8.
+    fn rsaenh_cp_acquire_context(
+        ph_prov: u64,
+        psz_container_a: u64,
+        dw_flags: u32,
+        p_vtable_a: u64,
+    ) -> HostBoolResult
+    /// Forward `sccbase!CPGetProvParam` (and `PP_VERSION` handle probe) to `rsaenh!CPGetProvParam`.
+    fn rsaenh_cp_get_prov_param(
+        h_prov: u64,
+        dw_param: u32,
+        pb_data: u64,
+        pdw_data_len: u64,
+        dw_flags: u32,
+    ) -> HostBoolResult
+
+    // -----------------------------------------------------------------------
+    // Kernel events (`slc`/`sppc`, `winscard`), security, CPU, clock, HKLM
+    // -----------------------------------------------------------------------
+    /// Return stable kernel event object ID for an existing guest event `HANDLE`.
+    fn event_object_id(handle: u64) -> Option<u64>
+    /// Signal a guest event handle verified against `object_id`.
+    fn event_set_by_id(handle: u64, object_id: u64) -> bool
+    /// Create a Win32 event handle (`winscard` started/new-reader events).
+    fn event_create(manual_reset: bool, initial_state: bool) -> Option<u64>
+    /// Signal a Win32 event handle (`winscard`).
+    fn event_set(handle: u64) -> bool
+    /// Close a Win32 event handle (`winscard`).
+    fn event_close(handle: u64) -> bool
+    /// `true` iff effective guest token is a member of `BUILTIN\Administrators`.
+    fn is_administrator() -> bool
+    /// Logical CPU count reported to `slc!SLGetWindowsInformation("kernel-registeredprocessors")`.
+    fn num_cpus() -> u32
+    /// Current UTC `SYSTEMTIME` (`msdrm!DRMGetTime`), or `.None` if unavailable.
+    fn system_time_utc() -> Option<SystemTime>
+    /// Atomically query `value_names` under `HKLM\<subkey>` (`tbs!GetDeviceID*`).
+    fn reg_query_hklm_values(subkey: str, value_names: [str]) -> Vec<HostRegValue>
+}
+
+/// Strictly fail-closed default `CryptoSec2Host` layer when no host is wired.
+pub layer CryptoSec2Host.Unavailable: CryptoSec2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_valid_callback(_addr: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) -> bool { false }
+
+    fn det_entropy_fill(_len: u64) -> Option<Vec<u8>> { .None }
+    fn md4_hash(_data: [u8]) -> Option<Vec<u8>> { .None }
+    fn des_crypt(_encrypt: bool, _key: [u8], _iv: [u8], _data: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        .None
+    }
+    fn rc4_apply(_key: [u8], _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn rc4_stream_create(_key: [u8]) -> Option<u64> { .None }
+    fn rc4_stream_apply(_handle: u64, _data: [u8]) -> Option<Vec<u8>> { .None }
+    fn rc4_stream_destroy(_handle: u64) {}
+
+    fn stat_file(_win_path: str) -> HostFileStat { .NotFound }
+    fn canonical_path_key(_win_path: str) -> Option<str> { .None }
+    fn cryptext_open_cer(_hwnd: u64, _path: str) -> i32 { E_NOTIMPL }
+    fn rsaenh_cp_acquire_context(
+        _ph_prov: u64,
+        _psz_container_a: u64,
+        _dw_flags: u32,
+        _p_vtable_a: u64,
+    ) -> HostBoolResult {
+        HostBoolResult { ok: false, last_error: NTE_PROVIDER_DLL_FAIL }
+    }
+    fn rsaenh_cp_get_prov_param(
+        _h_prov: u64,
+        _dw_param: u32,
+        _pb_data: u64,
+        _pdw_data_len: u64,
+        _dw_flags: u32,
+    ) -> HostBoolResult {
+        HostBoolResult { ok: false, last_error: NTE_PROVIDER_DLL_FAIL }
+    }
+
+    fn event_object_id(_handle: u64) -> Option<u64> { .None }
+    fn event_set_by_id(_handle: u64, _object_id: u64) -> bool { false }
+    fn event_create(_manual_reset: bool, _initial_state: bool) -> Option<u64> { .None }
+    fn event_set(_handle: u64) -> bool { false }
+    fn event_close(_handle: u64) -> bool { false }
+    fn is_administrator() -> bool { false }
+    fn num_cpus() -> u32 { 1u32 }
+    fn system_time_utc() -> Option<SystemTime> { .None }
+    fn reg_query_hklm_values(_subkey: str, value_names: [str]) -> Vec<HostRegValue> {
+        let out: Vec<HostRegValue> = Vec.with_capacity(value_names.len())
+        for _ in 0u64..value_names.len() {
+            out.push(.Missing)
+        }
+        move out
+    }
+}

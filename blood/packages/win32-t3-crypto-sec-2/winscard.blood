@@ -1,0 +1,1055 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/winscard.rs
+// (Wine 11.23 dlls/winscard/ and include/winscard.h;
+// Copyright the Wine project authors).
+
+/// `winscard.dll`: PC/SC Smart Card Resource Manager API (59 `.FnPtr` exports;
+/// the 3 `SCARD_IO_REQUEST` `.DataPtr` globals `g_rgSCard{T0,T1,Raw}Pci` are
+/// allocated in `Win32T3CryptoSec2State.with_band` and exposed via `data_exports`).
+namespace win32_t3_crypto_sec_2
+
+priv const SCARD_S_SUCCESS: i32 = 0i32
+priv const SCARD_E_CANCELLED: i32 = -2146435070              // 0x8010_0002
+priv const SCARD_E_INVALID_PARAMETER: i32 = -2146435068      // 0x8010_0004
+priv const SCARD_E_NO_MEMORY: i32 = -2146435066              // 0x8010_0006
+priv const SCARD_E_INSUFFICIENT_BUFFER: i32 = -2146435064    // 0x8010_0008
+priv const SCARD_E_UNKNOWN_READER: i32 = -2146435063         // 0x8010_0009
+priv const SCARD_E_TIMEOUT: i32 = -2146435062                // 0x8010_000A
+priv const SCARD_E_NO_SMARTCARD: i32 = -2146435060           // 0x8010_000C
+priv const SCARD_E_UNKNOWN_CARD: i32 = -2146435059           // 0x8010_000D
+priv const SCARD_E_PROTO_MISMATCH: i32 = -2146435057         // 0x8010_000F
+priv const SCARD_E_INVALID_VALUE: i32 = -2146435055          // 0x8010_0011
+priv const SCARD_E_NOT_TRANSACTED: i32 = -2146435050         // 0x8010_0016
+priv const SCARD_E_UNSUPPORTED_FEATURE: i32 = -2146435038    // 0x8010_0022
+priv const SCARD_E_NO_READERS_AVAILABLE: i32 = -2146435026   // 0x8010_002E
+
+priv const SCARD_AUTOALLOCATE: u32 = 0xFFFF_FFFFu32
+priv const SCARD_PROTOCOL_UNDEFINED: u32 = 0u32
+priv const SCARD_PROTOCOL_T0: u32 = 1u32
+priv const SCARD_PROTOCOL_T1: u32 = 2u32
+priv const SCARD_PROTOCOL_RAW: u32 = 0x0001_0000u32
+priv const SCARD_ABSENT: u32 = 1u32
+priv const SCARD_SHARE_EXCLUSIVE: u32 = 1u32
+priv const SCARD_SHARE_SHARED: u32 = 2u32
+priv const SCARD_SHARE_DIRECT: u32 = 3u32
+priv const SCARD_STATE_IGNORE: u32 = 0x0001u32
+priv const SCARD_STATE_CHANGED: u32 = 0x0002u32
+priv const SCARD_STATE_UNKNOWN: u32 = 0x0004u32
+priv const SCARD_STATE_EMPTY: u32 = 0x0010u32
+priv const SCARD_STATE_PRESENT: u32 = 0x0020u32
+priv const SCARD_STATE_ATRMATCH: u32 = 0x0040u32
+priv const SCARD_PROVIDER_PRIMARY: u32 = 1u32
+priv const SCARD_PROVIDER_CSP: u32 = 2u32
+priv const SCARD_PROVIDER_KSP: u32 = 3u32
+priv const SCARD_PROVIDER_CARD_MODULE: u32 = 0x8000_0001u32
+priv const MAX_ATR_SIZE: u64 = 36u64
+priv const SCARD_ATTR_VENDOR_NAME: u32 = 0x0001_0100u32
+priv const SCARD_ATTR_DEVICE_FRIENDLY_NAME_A: u32 = 0x7FFF_0003u32
+priv const SC_DEFAULT_GROUP: str = "SCard$$DefaultReaders"
+priv const SC_PNP_READER: str = "\\\\?PnP?\\Notification"
+
+priv fn sc_next_id(mut st: Win32T3CryptoSec2State) -> u32 {
+    let h = st.sc_next_handle
+    st.sc_next_handle = wrapping_add_u32(h, 1u32)
+    if st.sc_next_handle == 0u32 { st.sc_next_handle = 1u32 }
+    h
+}
+
+priv fn sc_ctx_id(st: Win32T3CryptoSec2State, h: u64) -> Option<u32> {
+    if h == 0u64 || h > 0xFFFF_FFFFu64 { return .None }
+    let id = low_u32(h)
+    if st.sc_contexts.contains(id) { .Some(id) } else { .None }
+}
+
+priv fn sc_check_opt_ctx(st: Win32T3CryptoSec2State, h: u64) -> bool {
+    h == 0u64 || sc_ctx_id(st, h).is_some()
+}
+
+priv fn sc_track_auto_alloc(mut st: Win32T3CryptoSec2State, ctx_h: u64, ptr: u64, host_owned: bool) {
+    if sc_ctx_id(st, ctx_h) is .Some(cid) {
+        if st.sc_contexts.remove(cid) is .Some(c) {
+            c.auto_allocs.insert(ptr, ScardAutoAlloc { host_owned })
+            st.sc_contexts.insert(cid, move c)
+        }
+    }
+}
+
+priv fn sc_write_buf_sized(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    bytes: [u8],
+    unit_count: u32,
+    dst_va: u64,
+    len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(len_va, 4u64, true) { return SCARD_E_INVALID_PARAMETER }
+    let cur = rd_u32(len_va)
+    if cur == SCARD_AUTOALLOCATE {
+        if !accessible_bytes(dst_va, 8u64, true) { return SCARD_E_INVALID_PARAMETER }
+        let (mem, ho) = alloc_guest_heap(mut st, max64(bytes.len(), 1u64), false)
+        if mem == 0u64 { return SCARD_E_NO_MEMORY }
+        if !bytes.is_empty() { wr_bytes(mem, bytes) }
+        sc_track_auto_alloc(mut st, ctx_h, mem, ho)
+        wr_u64(dst_va, mem)
+        wr_u32(len_va, unit_count)
+        return SCARD_S_SUCCESS
+    }
+    if dst_va == 0u64 {
+        wr_u32(len_va, unit_count)
+        return SCARD_S_SUCCESS
+    }
+    if cur < unit_count {
+        wr_u32(len_va, unit_count)
+        return SCARD_E_INSUFFICIENT_BUFFER
+    }
+    if !bytes.is_empty() && !write_checked_bytes(dst_va, bytes) { return SCARD_E_INVALID_PARAMETER }
+    wr_u32(len_va, unit_count)
+    SCARD_S_SUCCESS
+}
+
+priv fn sc_encode_multisz_a(items: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        b.push_str(items[i])
+        b.push_byte(0u8)
+    }
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn sc_encode_multisz_w(items: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        let wb = win32_rt_base.utf8_to_utf16le_z(items[i])
+        b.push_bytes(wb.view_of())
+    }
+    b.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn sc_write_str(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    val: str,
+    wide: bool,
+    dst_va: u64,
+    len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if wide {
+        let wb = win32_rt_base.utf8_to_utf16le_z(val)
+        return sc_write_buf_sized(mut st, ctx_h, wb.view_of(), low_u32(wb.len() / 2u64), dst_va, len_va)
+    }
+    let b = std.bytes.Bytes.with_capacity(val.len() + 1u64)
+    b.push_str(val)
+    b.push_byte(0u8)
+    let ab = std.bytes.Bytes.into_vec(move b)
+    sc_write_buf_sized(mut st, ctx_h, ab.view_of(), low_u32(ab.len()), dst_va, len_va)
+}
+
+priv fn sc_write_multisz(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    items: [str],
+    wide: bool,
+    dst_va: u64,
+    len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if wide {
+        let wb = sc_encode_multisz_w(items)
+        return sc_write_buf_sized(mut st, ctx_h, wb.view_of(), low_u32(wb.len() / 2u64), dst_va, len_va)
+    }
+    let ab = sc_encode_multisz_a(items)
+    sc_write_buf_sized(mut st, ctx_h, ab.view_of(), low_u32(ab.len()), dst_va, len_va)
+}
+
+priv fn sc_read_str(va: u64, wide: bool) -> Option<str>
+    needs { port_guest_mem.GuestMemSys, CryptoSec2Host }
+{
+    if wide { read_wide_opt(va) } else { read_ansi_opt(va) }
+}
+
+priv fn sc_atr_matches(cand: [u8], pat: [u8], mask: [u8]) -> bool {
+    if cand.len() != pat.len() || pat.len() != mask.len() { return false }
+    for i in 0u64..pat.len() {
+        if (cand[i] & mask[i]) != (pat[i] & mask[i]) { return false }
+    }
+    true
+}
+
+priv fn sc_iso7816_atr_len(pb_atr: u64) -> Option<u64>
+    needs { port_guest_mem.GuestMemSys, CryptoSec2Host }
+{
+    if !accessible_bytes(pb_atr, 2u64, false) { return .None }
+    let ts = rd_u8(pb_atr)
+    if ts != 0x3Bu8 && ts != 0x3Fu8 { return .None }
+    let t0 = rd_u8(pb_atr + 1u64)
+    let hist = (t0 & 0x0Fu8).to_u64()
+    let y = t0 >> 4u8
+    let pos: u64 = 2u64
+    let has_tck = false
+    let first_td = true
+    while y != 0u8 && pos < MAX_ATR_SIZE {
+        if (y & 0x01u8) != 0u8 { pos += 1u64 }
+        if (y & 0x02u8) != 0u8 { pos += 1u64 }
+        if (y & 0x04u8) != 0u8 { pos += 1u64 }
+        if (y & 0x08u8) != 0u8 {
+            if pos >= MAX_ATR_SIZE || !accessible_bytes(pb_atr + pos, 1u64, false) { return .None }
+            let td = rd_u8(pb_atr + pos)
+            pos += 1u64
+            if (td & 0x0Fu8) != 0u8 || !first_td { has_tck = true }
+            first_td = false
+            y = td >> 4u8
+        } else {
+            break
+        }
+    }
+    let total = pos + hist + (if has_tck { 1u64 } else { 0u64 })
+    if total <= MAX_ATR_SIZE { .Some(total) } else { .None }
+}
+
+priv fn sc_valid_provider_id(id: u32) -> bool {
+    id == SCARD_PROVIDER_PRIMARY || id == SCARD_PROVIDER_CSP
+        || id == SCARD_PROVIDER_KSP || id == SCARD_PROVIDER_CARD_MODULE
+}
+
+priv fn sc_signal_new_reader(st: Win32T3CryptoSec2State) needs { CryptoSec2Host } {
+    if st.sc_new_reader_event != 0u64 { let _ = CryptoSec2Host.event_set(st.sc_new_reader_event) }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Events & Context lifecycle
+// ---------------------------------------------------------------------------
+
+pub fn sc_access_event(mut st: Win32T3CryptoSec2State, is_started: bool) -> u64 needs { CryptoSec2Host } {
+    if is_started {
+        if st.sc_started_event != 0u64 {
+            if st.sc_started_refs < 0xFFFF_FFFFu32 { st.sc_started_refs += 1u32 }
+            return st.sc_started_event
+        }
+        let .Some(ev) = CryptoSec2Host.event_create(true, true) else { return 0u64 }
+        st.sc_started_event = ev
+        st.sc_started_refs = 1u32
+        return ev
+    }
+    if st.sc_new_reader_event != 0u64 {
+        if st.sc_new_reader_refs < 0xFFFF_FFFFu32 { st.sc_new_reader_refs += 1u32 }
+        return st.sc_new_reader_event
+    }
+    let .Some(ev) = CryptoSec2Host.event_create(true, false) else { return 0u64 }
+    st.sc_new_reader_event = ev
+    st.sc_new_reader_refs = 1u32
+    ev
+}
+
+pub fn sc_release_event(mut st: Win32T3CryptoSec2State, is_started: bool) needs { CryptoSec2Host } {
+    if is_started {
+        if st.sc_started_refs == 0u32 { return }
+        st.sc_started_refs -= 1u32
+        if st.sc_started_refs == 0u32 && st.sc_started_event != 0u64 {
+            let _ = CryptoSec2Host.event_close(st.sc_started_event)
+            st.sc_started_event = 0u64
+        }
+        return
+    }
+    if st.sc_new_reader_refs == 0u32 { return }
+    st.sc_new_reader_refs -= 1u32
+    if st.sc_new_reader_refs == 0u32 && st.sc_new_reader_event != 0u64 {
+        let _ = CryptoSec2Host.event_close(st.sc_new_reader_event)
+        st.sc_new_reader_event = 0u64
+    }
+}
+
+pub fn sc_release_all_events(mut st: Win32T3CryptoSec2State) needs { CryptoSec2Host } {
+    st.sc_started_refs = 0u32
+    st.sc_new_reader_refs = 0u32
+    if st.sc_started_event != 0u64 {
+        let _ = CryptoSec2Host.event_close(st.sc_started_event)
+        st.sc_started_event = 0u64
+    }
+    if st.sc_new_reader_event != 0u64 {
+        let _ = CryptoSec2Host.event_close(st.sc_new_reader_event)
+        st.sc_new_reader_event = 0u64
+    }
+}
+
+pub fn sc_establish_context(
+    mut st: Win32T3CryptoSec2State,
+    scope: u32,
+    ph_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(ph_ctx, 8u64, true) { return SCARD_E_INVALID_PARAMETER }
+    if scope > 2u32 { return SCARD_E_INVALID_VALUE }
+    let h = sc_next_id(mut st)
+    st.sc_contexts.insert(h, ScardContext { scope, cancelled: false, auto_allocs: Map.new() })
+    wr_u64(ph_ctx, h.to_u64())
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_is_valid_context(st: Win32T3CryptoSec2State, ctx_h: u64) -> i32 {
+    if sc_ctx_id(st, ctx_h).is_some() { SCARD_S_SUCCESS } else { ERROR_INVALID_HANDLE.cast_signed() }
+}
+
+pub fn sc_release_context(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(cid) = sc_ctx_id(st, ctx_h) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    let .Some(entry) = st.sc_contexts.remove(cid) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    let drop_conns: Vec<u32> = []
+    for k in st.sc_connections.keys_view() {
+        if st.sc_connections.get_view(k) is .Some(cn) && cn.context == cid {
+            drop_conns.push(k)
+        }
+    }
+    for k in drop_conns.view_of() { let _ = st.sc_connections.remove(k) }
+    for p in entry.auto_allocs.keys_view() {
+        if entry.auto_allocs.get_view(p) is .Some(aa) {
+            if aa.host_owned { let _ = CryptoSec2Host.heap_free(p) } else { free_guest_heap(mut st, p) }
+        }
+    }
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_cancel(mut st: Win32T3CryptoSec2State, ctx_h: u64) -> i32 {
+    let .Some(cid) = sc_ctx_id(st, ctx_h) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    let .Some(c) = st.sc_contexts.remove(cid) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    c.cancelled = true
+    st.sc_contexts.insert(cid, move c)
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_free_memory(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    pv_mem: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if pv_mem == 0u64 { return SCARD_S_SUCCESS }
+    let .Some(cid) = sc_ctx_id(st, ctx_h) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    let .Some(c) = st.sc_contexts.remove(cid) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    let removed = c.auto_allocs.remove(pv_mem)
+    st.sc_contexts.insert(cid, move c)
+    if removed is .Some(aa) {
+        if aa.host_owned { let _ = CryptoSec2Host.heap_free(pv_mem) } else { free_guest_heap(mut st, pv_mem) }
+    }
+    SCARD_S_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 2. Readers & Groups
+// ---------------------------------------------------------------------------
+
+pub fn sc_list_readers(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    groups_va: u64,
+    dst_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if len_va == 0u64 { return SCARD_E_INVALID_PARAMETER }
+    if !sc_check_opt_ctx(st, ctx_h) { return ERROR_INVALID_HANDLE.cast_signed() }
+    let req = if wide { parse_multisz_w(groups_va) } else { parse_multisz_a(groups_va) }
+    let all = req.is_empty()
+    for i in 0u64..req.len() {
+        if req[i] == "SCard$$AllReaders" { all = true }
+    }
+    let out: Vec<str> = []
+    for r in st.sc_readers.keys_view() {
+        if all {
+            out.push(r.clone())
+        } else if st.sc_readers.get_view_str(r) is .Some(gs) {
+            for i in 0u64..req.len() {
+                if gs.contains(req[i]) {
+                    out.push(r.clone())
+                    break
+                }
+            }
+        }
+    }
+    if out.is_empty() { return SCARD_E_NO_READERS_AVAILABLE }
+    let sorted = sort_strings_ascii(move out)
+    sc_write_multisz(mut st, ctx_h, sorted.view_of(), wide, dst_va, len_va)
+}
+
+pub fn sc_list_reader_groups(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    dst_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if len_va == 0u64 { return SCARD_E_INVALID_PARAMETER }
+    if !sc_check_opt_ctx(st, ctx_h) { return ERROR_INVALID_HANDLE.cast_signed() }
+    let out: Vec<str> = []
+    for g in st.sc_groups.items_view() { out.push(g.clone()) }
+    let sorted = sort_strings_ascii(move out)
+    sc_write_multisz(mut st, ctx_h, sorted.view_of(), wide, dst_va, len_va)
+}
+
+pub fn sc_introduce_reader(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    name_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(name) = sc_read_str(name_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if sc_ctx_id(st, ctx_h).is_none() { return ERROR_INVALID_HANDLE.cast_signed() }
+    let is_new = !st.sc_readers.contains_str(name)
+    let gs = st.sc_readers.remove(name) ?? Set.new()
+    let _ = gs.insert(SC_DEFAULT_GROUP.clone())
+    st.sc_readers.insert(move name, move gs)
+    if is_new { sc_signal_new_reader(st) }
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_forget_reader(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    name_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(name) = sc_read_str(name_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if sc_ctx_id(st, ctx_h).is_none() { return ERROR_INVALID_HANDLE.cast_signed() }
+    if st.sc_readers.remove(name).is_some() { SCARD_S_SUCCESS } else { SCARD_E_UNKNOWN_READER }
+}
+
+pub fn sc_introduce_reader_group(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    grp_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(grp) = sc_read_str(grp_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if sc_ctx_id(st, ctx_h).is_none() { return ERROR_INVALID_HANDLE.cast_signed() }
+    let _ = st.sc_groups.insert(move grp)
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_forget_reader_group(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    grp_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(grp) = sc_read_str(grp_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if sc_ctx_id(st, ctx_h).is_none() { return ERROR_INVALID_HANDLE.cast_signed() }
+    let _ = st.sc_groups.remove(grp)
+    let rnames: Vec<str> = []
+    for r in st.sc_readers.keys_view() { rnames.push(r.clone()) }
+    for i in 0u64..rnames.len() {
+        let rn = rnames[i].clone()
+        if st.sc_readers.remove(rn) is .Some(gs) {
+            let _ = gs.remove(grp)
+            st.sc_readers.insert(move rn, move gs)
+        }
+    }
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_add_reader_to_group(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    reader_va: u64,
+    grp_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(reader) = sc_read_str(reader_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    let .Some(grp) = sc_read_str(grp_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if sc_ctx_id(st, ctx_h).is_none() { return ERROR_INVALID_HANDLE.cast_signed() }
+    let is_new = !st.sc_readers.contains_str(reader)
+    let _ = st.sc_groups.insert(grp.clone())
+    let gs = st.sc_readers.remove(reader) ?? Set.new()
+    let _ = gs.insert(move grp)
+    st.sc_readers.insert(move reader, move gs)
+    if is_new { sc_signal_new_reader(st) }
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_remove_reader_from_group(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    reader_va: u64,
+    grp_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(reader) = sc_read_str(reader_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    let .Some(grp) = sc_read_str(grp_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if sc_ctx_id(st, ctx_h).is_none() { return ERROR_INVALID_HANDLE.cast_signed() }
+    if st.sc_readers.remove(reader) is .Some(gs) {
+        let _ = gs.remove(grp)
+        st.sc_readers.insert(move reader, move gs)
+    }
+    SCARD_S_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 3. Card type database & card location
+// ---------------------------------------------------------------------------
+
+pub fn sc_list_cards(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let ctx_h = a.rcx
+    let pb_atr = a.rdx
+    let rg_if = a.r8
+    let c_if = low_u32(a.r9).to_u64()
+    let dst_va = a.arg(4u64)
+    let len_va = a.arg(5u64)
+    if len_va == 0u64 || (c_if > 0u64 && rg_if == 0u64) { return SCARD_E_INVALID_PARAMETER }
+    if !sc_check_opt_ctx(st, ctx_h) { return ERROR_INVALID_HANDLE.cast_signed() }
+    let req_ifs: Vec<Guid> = []
+    if c_if > 0u64 {
+        let .Some(span) = checked_mul64(c_if, 16u64) else { return SCARD_E_INVALID_PARAMETER }
+        if !accessible_bytes(rg_if, span, false) { return SCARD_E_INVALID_PARAMETER }
+        for i in 0u64..c_if { req_ifs.push(rd_guid(rg_if + i * 16u64)) }
+    }
+    let parsed_atr: Option<Vec<u8>> = if pb_atr == 0u64 {
+        .None
+    } else if sc_iso7816_atr_len(pb_atr) is .Some(l) {
+        read_checked_bytes(pb_atr, l, MAX_ATR_SIZE)
+    } else {
+        .None
+    }
+    let matched: Vec<str> = []
+    for name in st.sc_cards.keys_view() {
+        let .Some(entry) = st.sc_cards.get_view_str(name) else { continue }
+        if pb_atr != 0u64 {
+            let atr_ok = if parsed_atr is .Some(pa) {
+                sc_atr_matches(pa.view_of(), entry.atr.view_of(), entry.atr_mask.view_of())
+            } else if read_checked_bytes(pb_atr, entry.atr.len(), MAX_ATR_SIZE) is .Some(rb) {
+                sc_atr_matches(rb.view_of(), entry.atr.view_of(), entry.atr_mask.view_of())
+            } else {
+                false
+            }
+            if !atr_ok { continue }
+        }
+        let all_if = for i in 0u64..req_ifs.len() {
+            let found = for j in 0u64..entry.interfaces.len() {
+                if entry.interfaces[j] == req_ifs[i] { break true }
+            } else { false }
+            if !found { break false }
+        } else { true }
+        if all_if { matched.push(name.clone()) }
+    }
+    let sorted = sort_strings_ascii(move matched)
+    sc_write_multisz(mut st, ctx_h, sorted.view_of(), wide, dst_va, len_va)
+}
+
+pub fn sc_introduce_card_type(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let ctx_h = a.rcx
+    let .Some(name) = sc_read_str(a.rdx, wide) else { return SCARD_E_INVALID_PARAMETER }
+    let p_prim = a.r8
+    let rg_if = a.r9
+    let c_if = low_u32(a.arg(4u64)).to_u64()
+    let pb_atr = a.arg(5u64)
+    let pb_mask = a.arg(6u64)
+    let cb_atr = low_u32(a.arg(7u64)).to_u64()
+    if name.is_empty() || pb_atr == 0u64 || cb_atr == 0u64 { return SCARD_E_INVALID_PARAMETER }
+    if cb_atr > MAX_ATR_SIZE { return SCARD_E_INVALID_VALUE }
+    if c_if > 0u64 && rg_if == 0u64 { return SCARD_E_INVALID_PARAMETER }
+    let prim: Option<Guid> = if p_prim == 0u64 {
+        .None
+    } else {
+        let .Some(g) = read_checked_guid(p_prim) else { return SCARD_E_INVALID_PARAMETER }
+        .Some(g)
+    }
+    let ifs: Vec<Guid> = []
+    if c_if > 0u64 {
+        let .Some(span) = checked_mul64(c_if, 16u64) else { return SCARD_E_INVALID_PARAMETER }
+        if !accessible_bytes(rg_if, span, false) { return SCARD_E_INVALID_PARAMETER }
+        for i in 0u64..c_if { ifs.push(rd_guid(rg_if + i * 16u64)) }
+    }
+    let .Some(atr) = read_checked_bytes(pb_atr, cb_atr, MAX_ATR_SIZE) else {
+        return SCARD_E_INVALID_PARAMETER
+    }
+    let mask = if pb_mask == 0u64 {
+        let m = Vec.with_capacity(cb_atr)
+        for _ in 0u64..cb_atr { m.push(0xFFu8) }
+        move m
+    } else {
+        let .Some(m) = read_checked_bytes(pb_mask, cb_atr, MAX_ATR_SIZE) else {
+            return SCARD_E_INVALID_PARAMETER
+        }
+        move m
+    }
+    if !sc_check_opt_ctx(st, ctx_h) { return ERROR_INVALID_HANDLE.cast_signed() }
+    st.sc_cards.insert(move name, ScardCardType {
+        primary_provider: prim, interfaces: move ifs, atr: move atr, atr_mask: move mask, providers: Map.new(),
+    })
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_forget_card_type(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    name_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(name) = sc_read_str(name_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if name.is_empty() { return SCARD_E_INVALID_PARAMETER }
+    if !sc_check_opt_ctx(st, ctx_h) { return ERROR_INVALID_HANDLE.cast_signed() }
+    if st.sc_cards.remove(name).is_some() { SCARD_S_SUCCESS } else { SCARD_E_UNKNOWN_CARD }
+}
+
+pub fn sc_get_provider_id(
+    st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    card_va: u64,
+    out_guid_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(name) = sc_read_str(card_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if name.is_empty() || !accessible_bytes(out_guid_va, 16u64, true) { return SCARD_E_INVALID_PARAMETER }
+    if !sc_check_opt_ctx(st, ctx_h) { return ERROR_INVALID_HANDLE.cast_signed() }
+    let .Some(entry) = st.sc_cards.get_view_str(name) else { return SCARD_E_UNKNOWN_CARD }
+    let .Some(g) = entry.primary_provider else { return SCARD_E_INVALID_VALUE }
+    wr_guid(out_guid_va, g)
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_list_interfaces(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    card_va: u64,
+    dst_va: u64,
+    len_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(name) = sc_read_str(card_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if name.is_empty() || len_va == 0u64 { return SCARD_E_INVALID_PARAMETER }
+    if !sc_check_opt_ctx(st, ctx_h) { return ERROR_INVALID_HANDLE.cast_signed() }
+    let .Some(entry) = st.sc_cards.get_view_str(name) else { return SCARD_E_UNKNOWN_CARD }
+    let raw = std.bytes.Bytes.with_capacity(entry.interfaces.len() * 16u64)
+    for i in 0u64..entry.interfaces.len() {
+        raw.push_u64_le(entry.interfaces[i].lo)
+        raw.push_u64_le(entry.interfaces[i].hi)
+    }
+    let cnt = low_u32(entry.interfaces.len())
+    let rv = std.bytes.Bytes.into_vec(move raw)
+    sc_write_buf_sized(mut st, ctx_h, rv.view_of(), cnt, dst_va, len_va)
+}
+
+pub fn sc_get_card_provider_name(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let ctx_h = a.rcx
+    let .Some(card) = sc_read_str(a.rdx, wide) else { return SCARD_E_INVALID_PARAMETER }
+    let pid = low_u32(a.r8)
+    let dst_va = a.r9
+    let len_va = a.arg(4u64)
+    if card.is_empty() || !sc_valid_provider_id(pid) || len_va == 0u64 {
+        return SCARD_E_INVALID_PARAMETER
+    }
+    if !sc_check_opt_ctx(st, ctx_h) { return ERROR_INVALID_HANDLE.cast_signed() }
+    let pname: Option<str> = match st.sc_cards.get_view_str(card) {
+        .Some(e) => if e.providers.get_cloned(pid) is .Some(n) {
+            .Some(move n)
+        } else if pid == SCARD_PROVIDER_PRIMARY {
+            match e.primary_provider {
+                .Some(g) => .Some(format_guid_upper(g))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        .None => return SCARD_E_UNKNOWN_CARD
+    }
+    let .Some(val) = move pname else { return ERROR_FILE_NOT_FOUND.cast_signed() }
+    sc_write_str(mut st, ctx_h, val, wide, dst_va, len_va)
+}
+
+pub fn sc_set_card_provider_name(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    card_va: u64,
+    pid: u32,
+    prov_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(card) = sc_read_str(card_va, wide) else { return SCARD_E_INVALID_PARAMETER }
+    if card.is_empty() || !sc_valid_provider_id(pid) { return SCARD_E_INVALID_PARAMETER }
+    if !sc_check_opt_ctx(st, ctx_h) { return ERROR_INVALID_HANDLE.cast_signed() }
+    let .Some(entry) = st.sc_cards.remove(card) else { return SCARD_E_UNKNOWN_CARD }
+    if prov_va == 0u64 {
+        let _ = entry.providers.remove(pid)
+    } else {
+        let p = sc_read_str(prov_va, wide) ?? ""
+        entry.providers.insert(pid, move p)
+    }
+    st.sc_cards.insert(move card, move entry)
+    SCARD_S_SUCCESS
+}
+
+priv fn sc_apply_locate(
+    st: Win32T3CryptoSec2State,
+    pats: [Vec<u8>],
+    masks: [Vec<u8>],
+    states_va: u64,
+    c_readers: u64,
+    wide: bool,
+) needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    for i in 0u64..c_readers {
+        let p = states_va + i * 64u64
+        let rptr = rd_u64(p)
+        let cur = rd_u32(p + 16u64)
+        let ev: u32 = SCARD_STATE_IGNORE
+        let atr: Vec<u8> = []
+        if (cur & SCARD_STATE_IGNORE) == 0u32 {
+            let rname = sc_read_str(rptr, wide)
+            if rname is .Some(rn) {
+                if !st.sc_readers.contains_str(rn) {
+                    let chg = (cur & (SCARD_STATE_CHANGED ^ 0xFFFF_FFFFu32)) != SCARD_STATE_UNKNOWN
+                    ev = SCARD_STATE_UNKNOWN | (if chg { SCARD_STATE_CHANGED } else { 0u32 })
+                } else if st.sc_reader_cards.get_cloned_str(rn) is .Some(card_atr) {
+                    let matched = for j in 0u64..pats.len() {
+                        if sc_atr_matches(card_atr.view_of(), pats[j].view_of(), masks[j].view_of()) {
+                            break true
+                        }
+                    } else { false }
+                    let ns = SCARD_STATE_PRESENT | (if matched { SCARD_STATE_ATRMATCH } else { 0u32 })
+                    let chg = (cur & (SCARD_STATE_CHANGED ^ 0xFFFF_FFFFu32)) != ns
+                    ev = ns | (if chg { SCARD_STATE_CHANGED } else { 0u32 })
+                    atr = move card_atr
+                } else {
+                    let chg = (cur & (SCARD_STATE_CHANGED ^ 0xFFFF_FFFFu32)) != SCARD_STATE_EMPTY
+                    ev = SCARD_STATE_EMPTY | (if chg { SCARD_STATE_CHANGED } else { 0u32 })
+                }
+            } else {
+                ev = SCARD_STATE_UNKNOWN | SCARD_STATE_CHANGED
+            }
+        }
+        wr_u32(p + 20u64, ev)
+        let clen = min64(atr.len(), MAX_ATR_SIZE)
+        wr_u32(p + 24u64, low_u32(clen))
+        wr_zero(p + 28u64, MAX_ATR_SIZE)
+        if clen > 0u64 {
+            wr_bytes(p + 28u64, vec_slice_copy(atr.view_of(), 0u64, clen).view_of())
+        }
+    }
+}
+
+pub fn sc_locate_cards(
+    st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    cards_va: u64,
+    states_va: u64,
+    c_readers: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let cr = c_readers.to_u64()
+    if cards_va == 0u64 || (cr > 0u64 && states_va == 0u64) { return SCARD_E_INVALID_PARAMETER }
+    if sc_ctx_id(st, ctx_h).is_none() { return ERROR_INVALID_HANDLE.cast_signed() }
+    if cr == 0u64 { return SCARD_S_SUCCESS }
+    let .Some(span) = checked_mul64(cr, 64u64) else { return SCARD_E_INVALID_PARAMETER }
+    if !accessible_bytes(states_va, span, true) { return SCARD_E_INVALID_PARAMETER }
+    let names = if wide { parse_multisz_w(cards_va) } else { parse_multisz_a(cards_va) }
+    let pats: Vec<Vec<u8>> = []
+    let masks: Vec<Vec<u8>> = []
+    for i in 0u64..names.len() {
+        if st.sc_cards.get_view_str(names[i]) is .Some(c) {
+            pats.push(vec_from_slice(c.atr.view_of()))
+            masks.push(vec_from_slice(c.atr_mask.view_of()))
+        }
+    }
+    sc_apply_locate(st, pats.view_of(), masks.view_of(), states_va, cr, wide)
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_locate_cards_by_atr(
+    st: Win32T3CryptoSec2State,
+    a: Win64Args,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let ctx_h = a.rcx
+    let masks_va = a.rdx
+    let c_atrs = low_u32(a.r8).to_u64()
+    let states_va = a.r9
+    let cr = low_u32(a.arg(4u64)).to_u64()
+    if (cr > 0u64 && states_va == 0u64) || (c_atrs > 0u64 && masks_va == 0u64) {
+        return SCARD_E_INVALID_PARAMETER
+    }
+    let pats: Vec<Vec<u8>> = []
+    let masks: Vec<Vec<u8>> = []
+    if c_atrs > 0u64 {
+        let .Some(mspan) = checked_mul64(c_atrs, 76u64) else { return SCARD_E_INVALID_PARAMETER }
+        if !accessible_bytes(masks_va, mspan, false) { return SCARD_E_INVALID_PARAMETER }
+        for i in 0u64..c_atrs {
+            let mp = masks_va + i * 76u64
+            let l = rd_u32(mp).to_u64()
+            if l == 0u64 || l > MAX_ATR_SIZE { return SCARD_E_INVALID_VALUE }
+            pats.push(rd_bytes(mp + 4u64, l))
+            masks.push(rd_bytes(mp + 40u64, l))
+        }
+    }
+    if sc_ctx_id(st, ctx_h).is_none() { return ERROR_INVALID_HANDLE.cast_signed() }
+    if cr == 0u64 { return SCARD_S_SUCCESS }
+    let .Some(span) = checked_mul64(cr, 64u64) else { return SCARD_E_INVALID_PARAMETER }
+    if !accessible_bytes(states_va, span, true) { return SCARD_E_INVALID_PARAMETER }
+    sc_apply_locate(st, pats.view_of(), masks.view_of(), states_va, cr, wide)
+    SCARD_S_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 4. Status monitoring & card connections
+// ---------------------------------------------------------------------------
+
+pub fn sc_get_status_change(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    states_va: u64,
+    c_readers: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(cid) = sc_ctx_id(st, ctx_h) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    let .Some(c) = st.sc_contexts.remove(cid) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    let was_cancelled = c.cancelled
+    c.cancelled = false
+    st.sc_contexts.insert(cid, move c)
+    if was_cancelled { return SCARD_E_CANCELLED }
+    let cr = c_readers.to_u64()
+    if cr == 0u64 { return SCARD_S_SUCCESS }
+    let .Some(span) = checked_mul64(cr, 64u64) else { return SCARD_E_INVALID_PARAMETER }
+    if !accessible_bytes(states_va, span, true) { return SCARD_E_INVALID_PARAMETER }
+    let any_chg = false
+    for i in 0u64..cr {
+        let p = states_va + i * 64u64
+        let rptr = rd_u64(p)
+        let cur = rd_u32(p + 16u64)
+        let ev: u32 = SCARD_STATE_IGNORE
+        let chg = false
+        if (cur & SCARD_STATE_IGNORE) == 0u32 {
+            let rname = sc_read_str(rptr, wide)
+            if rname is .Some(rn) {
+                if std.text.eq_ignore_ascii_case(rn, SC_PNP_READER) {
+                    let cnt = low_u32(st.sc_readers.len())
+                    chg = cnt != (cur >> 16u32)
+                    ev = (cnt << 16u32) | (if chg { SCARD_STATE_CHANGED } else { 0u32 })
+                } else {
+                    let ns = if st.sc_readers.contains_str(rn) { SCARD_STATE_EMPTY } else { SCARD_STATE_UNKNOWN }
+                    chg = (cur & (SCARD_STATE_CHANGED ^ 0xFFFF_FFFFu32)) != ns
+                    ev = ns | (if chg { SCARD_STATE_CHANGED } else { 0u32 })
+                }
+            } else {
+                ev = SCARD_STATE_UNKNOWN | SCARD_STATE_CHANGED
+                chg = true
+            }
+        }
+        wr_u32(p + 20u64, ev)
+        wr_u32(p + 24u64, 0u32)
+        if chg { any_chg = true }
+    }
+    if any_chg { SCARD_S_SUCCESS } else { SCARD_E_TIMEOUT }
+}
+
+pub fn sc_connect(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let ctx_h = a.rcx
+    let .Some(reader) = sc_read_str(a.rdx, wide) else { return SCARD_E_INVALID_PARAMETER }
+    let share = low_u32(a.r8)
+    let pref = low_u32(a.r9)
+    let ph_card = a.arg(4u64)
+    let pdw_proto = a.arg(5u64)
+    if !accessible_bytes(ph_card, 8u64, true) { return SCARD_E_INVALID_PARAMETER }
+    if share != SCARD_SHARE_EXCLUSIVE && share != SCARD_SHARE_SHARED && share != SCARD_SHARE_DIRECT {
+        return SCARD_E_INVALID_VALUE
+    }
+    let .Some(cid) = sc_ctx_id(st, ctx_h) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    if !st.sc_readers.contains_str(reader) { return SCARD_E_UNKNOWN_READER }
+    if share != SCARD_SHARE_DIRECT { return SCARD_E_NO_SMARTCARD }
+    let active = if pref == 0u32 {
+        SCARD_PROTOCOL_UNDEFINED
+    } else if (pref & SCARD_PROTOCOL_T1) != 0u32 {
+        SCARD_PROTOCOL_T1
+    } else if (pref & SCARD_PROTOCOL_T0) != 0u32 {
+        SCARD_PROTOCOL_T0
+    } else {
+        SCARD_PROTOCOL_RAW
+    }
+    let h = sc_next_id(mut st)
+    let attrs: Map<u32, Vec<u8>> = Map.new()
+    let vb = std.bytes.Bytes.new()
+    vb.push_str("Virtual PC/SC")
+    vb.push_byte(0u8)
+    attrs.insert(SCARD_ATTR_VENDOR_NAME, std.bytes.Bytes.into_vec(move vb))
+    let fb = std.bytes.Bytes.new()
+    fb.push_str(reader)
+    fb.push_byte(0u8)
+    attrs.insert(SCARD_ATTR_DEVICE_FRIENDLY_NAME_A, std.bytes.Bytes.into_vec(move fb))
+    st.sc_connections.insert(h, ScardConnection {
+        context: cid, reader: move reader, share_mode: share, protocol: active, in_transaction: false, attrs: move attrs,
+    })
+    wr_u64(ph_card, h.to_u64())
+    if pdw_proto != 0u64 && accessible_bytes(pdw_proto, 4u64, true) { wr_u32(pdw_proto, active) }
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_reconnect(
+    mut st: Win32T3CryptoSec2State,
+    card_h: u64,
+    share: u32,
+    pref: u32,
+    pdw_proto: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if card_h == 0u64 || card_h > 0xFFFF_FFFFu64 { return ERROR_INVALID_HANDLE.cast_signed() }
+    let id = low_u32(card_h)
+    let .Some(cn) = st.sc_connections.remove(id) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    cn.share_mode = share
+    if pref != 0u32 { cn.protocol = pref }
+    let proto = cn.protocol
+    st.sc_connections.insert(id, move cn)
+    if pdw_proto != 0u64 && accessible_bytes(pdw_proto, 4u64, true) { wr_u32(pdw_proto, proto) }
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_disconnect(mut st: Win32T3CryptoSec2State, card_h: u64) -> i32 {
+    if card_h != 0u64 && card_h <= 0xFFFF_FFFFu64 && st.sc_connections.remove(low_u32(card_h)).is_some() {
+        SCARD_S_SUCCESS
+    } else {
+        ERROR_INVALID_HANDLE.cast_signed()
+    }
+}
+
+pub fn sc_begin_transaction(mut st: Win32T3CryptoSec2State, card_h: u64) -> i32 {
+    if card_h == 0u64 || card_h > 0xFFFF_FFFFu64 { return ERROR_INVALID_HANDLE.cast_signed() }
+    let id = low_u32(card_h)
+    let .Some(cn) = st.sc_connections.remove(id) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    cn.in_transaction = true
+    st.sc_connections.insert(id, move cn)
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_end_transaction(mut st: Win32T3CryptoSec2State, card_h: u64) -> i32 {
+    if card_h == 0u64 || card_h > 0xFFFF_FFFFu64 { return ERROR_INVALID_HANDLE.cast_signed() }
+    let id = low_u32(card_h)
+    let .Some(cn) = st.sc_connections.remove(id) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    if !cn.in_transaction {
+        st.sc_connections.insert(id, move cn)
+        return SCARD_E_NOT_TRANSACTED
+    }
+    cn.in_transaction = false
+    st.sc_connections.insert(id, move cn)
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_transmit(
+    st: Win32T3CryptoSec2State,
+    card_h: u64,
+    send_pci_va: u64,
+    pcb_recv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if pcb_recv == 0u64 { return SCARD_E_INVALID_PARAMETER }
+    if card_h == 0u64 || card_h > 0xFFFF_FFFFu64 { return ERROR_INVALID_HANDLE.cast_signed() }
+    let .Some(cn) = st.sc_connections.get_view(low_u32(card_h)) else {
+        return ERROR_INVALID_HANDLE.cast_signed()
+    }
+    if send_pci_va != 0u64 && accessible_bytes(send_pci_va, 8u64, false) {
+        let req_proto = rd_u32(send_pci_va)
+        if cn.protocol != SCARD_PROTOCOL_UNDEFINED && (req_proto & cn.protocol) == 0u32 {
+            return SCARD_E_PROTO_MISMATCH
+        }
+    }
+    SCARD_E_NO_SMARTCARD
+}
+
+pub fn sc_control(
+    st: Win32T3CryptoSec2State,
+    card_h: u64,
+    lp_bytes: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(lp_bytes, 4u64, true) { return SCARD_E_INVALID_PARAMETER }
+    if card_h == 0u64 || card_h > 0xFFFF_FFFFu64 || !st.sc_connections.contains(low_u32(card_h)) {
+        return ERROR_INVALID_HANDLE.cast_signed()
+    }
+    wr_u32(lp_bytes, 0u32)
+    SCARD_E_UNSUPPORTED_FEATURE
+}
+
+pub fn sc_get_attrib(
+    mut st: Win32T3CryptoSec2State,
+    card_h: u64,
+    attr_id: u32,
+    pb_attr: u64,
+    pcb_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if pcb_len == 0u64 { return SCARD_E_INVALID_PARAMETER }
+    if card_h == 0u64 || card_h > 0xFFFF_FFFFu64 { return ERROR_INVALID_HANDLE.cast_signed() }
+    let (ctx, val) = match st.sc_connections.get_view(low_u32(card_h)) {
+        .Some(cn) => match cn.attrs.get_cloned(attr_id) {
+            .Some(v) => (cn.context.to_u64(), move v)
+            .None => return SCARD_E_UNSUPPORTED_FEATURE
+        }
+        .None => return ERROR_INVALID_HANDLE.cast_signed()
+    }
+    sc_write_buf_sized(mut st, ctx, val.view_of(), low_u32(val.len()), pb_attr, pcb_len)
+}
+
+pub fn sc_set_attrib(
+    mut st: Win32T3CryptoSec2State,
+    card_h: u64,
+    attr_id: u32,
+    pb_attr: u64,
+    cb_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if card_h == 0u64 || card_h > 0xFFFF_FFFFu64 { return ERROR_INVALID_HANDLE.cast_signed() }
+    let id = low_u32(card_h)
+    if !st.sc_connections.contains(id) { return ERROR_INVALID_HANDLE.cast_signed() }
+    if cb_len > 0u32 && pb_attr == 0u64 { return SCARD_E_INVALID_PARAMETER }
+    let .Some(data) = read_checked_bytes(pb_attr, cb_len.to_u64(), 16u64 * 1024u64 * 1024u64) else {
+        return SCARD_E_INVALID_PARAMETER
+    }
+    let .Some(cn) = st.sc_connections.remove(id) else { return ERROR_INVALID_HANDLE.cast_signed() }
+    cn.attrs.insert(attr_id, move data)
+    st.sc_connections.insert(id, move cn)
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_status(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let card_h = a.rcx
+    if card_h == 0u64 || card_h > 0xFFFF_FFFFu64 { return ERROR_INVALID_HANDLE.cast_signed() }
+    let (ctx, reader, proto) = match st.sc_connections.get_view(low_u32(card_h)) {
+        .Some(cn) => (cn.context.to_u64(), cn.reader.clone(), cn.protocol)
+        .None => return ERROR_INVALID_HANDLE.cast_signed()
+    }
+    if a.r8 != 0u64 {
+        let items: [str; 1] = [reader]
+        let rc = sc_write_multisz(mut st, ctx, items, wide, a.rdx, a.r8)
+        if rc != SCARD_S_SUCCESS { return rc }
+    }
+    if a.r9 != 0u64 && accessible_bytes(a.r9, 4u64, true) { wr_u32(a.r9, SCARD_ABSENT) }
+    let pp = a.arg(4u64)
+    if pp != 0u64 && accessible_bytes(pp, 4u64, true) { wr_u32(pp, proto) }
+    let pa = a.arg(6u64)
+    if pa != 0u64 && accessible_bytes(pa, 4u64, true) { wr_u32(pa, 0u32) }
+    SCARD_S_SUCCESS
+}
+
+pub fn sc_state(
+    st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let card_h = a.rcx
+    if card_h == 0u64 || card_h > 0xFFFF_FFFFu64 { return ERROR_INVALID_HANDLE.cast_signed() }
+    let .Some(cn) = st.sc_connections.get_view(low_u32(card_h)) else {
+        return ERROR_INVALID_HANDLE.cast_signed()
+    }
+    if a.rdx != 0u64 && accessible_bytes(a.rdx, 4u64, true) { wr_u32(a.rdx, SCARD_ABSENT) }
+    if a.r8 != 0u64 && accessible_bytes(a.r8, 4u64, true) { wr_u32(a.r8, cn.protocol) }
+    let pa = a.arg(4u64)
+    if pa != 0u64 && accessible_bytes(pa, 4u64, true) { wr_u32(pa, 0u32) }
+    SCARD_S_SUCCESS
+}

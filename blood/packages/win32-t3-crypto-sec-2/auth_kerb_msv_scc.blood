@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{kerberos,msv1_0,sccbase}.rs
+// (Wine 11.23 dlls/{kerberos,msv1_0,sccbase}/; Copyright the Wine project authors).
+
+/// Implementations for `kerberos.dll` (11 exports + 8 internal SSPI tokens),
+/// `msv1_0.dll` (19 exports + 11 internal SSPI tokens; HMAC-MD5 via
+/// `BcryptAppleFfi`, streaming RC4 via fail-closed `CryptoSec2Host`), and
+/// `sccbase.dll` (4 `.FnPtr` + 22 `.Forward` to `rsaenh.dll`).
+namespace win32_t3_crypto_sec_2
+
+priv const SECPKG_INTERFACE_VERSION: u32 = 0x0001_0000u32
+priv const RPC_C_AUTHN_WINNT: u16 = 10u16
+priv const RPC_C_AUTHN_GSS_KERBEROS: u16 = 16u16
+priv const KERBEROS_MAX_TOKEN: u32 = 48_000u32
+priv const NTLM_MAX_TOKEN: u32 = 2_888u32
+
+priv const KERBEROS_CAPS: u32 = 0x0005_FBBFu32
+priv const NTLM_CAPS: u32 = 0x0004_0B37u32
+
+priv const SECBUFFER_DATA: u32 = 1u32
+priv const SECBUFFER_TOKEN: u32 = 2u32
+
+priv const SECPKG_LSA_TABLE_BYTES: u64 = 38u64 * 8u64
+priv const SECPKG_USER_TABLE_BYTES: u64 = 14u64 * 8u64
+
+priv fn write_secpkg_info(
+    info_va: u64,
+    caps: u32,
+    rpcid: u16,
+    max_token: u32,
+    name_va: u64,
+    comment_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(info_va, 32u64, true) { return STATUS_INVALID_PARAMETER }
+    wr_u32(info_va, caps)
+    wr_u16(info_va + 4u64, 1u16)
+    wr_u16(info_va + 6u64, rpcid)
+    wr_u32(info_va + 8u64, max_token)
+    wr_u32(info_va + 12u64, 0u32)
+    wr_u64(info_va + 16u64, name_va)
+    wr_u64(info_va + 24u64, comment_va)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// kerberos.dll (11 exports + 8 internal tokens)
+// ---------------------------------------------------------------------------
+
+pub fn kerb_sp_initialize(mut st: Win32T3CryptoSec2State) -> i32 {
+    st.kerb_initialized = true
+    STATUS_SUCCESS
+}
+
+pub fn kerb_sp_shutdown(mut st: Win32T3CryptoSec2State) -> i32 {
+    st.kerb_initialized = false
+    STATUS_SUCCESS
+}
+
+pub fn kerb_sp_get_info(
+    mut st: Win32T3CryptoSec2State,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(info_va, 32u64, true) { return STATUS_INVALID_PARAMETER }
+    if st.kerb_name_va == 0u64 {
+        st.kerb_name_va = alloc_wstr_pinned(mut st, "Kerberos")
+    }
+    if st.kerb_comment_va == 0u64 {
+        st.kerb_comment_va = alloc_wstr_pinned(mut st, "Microsoft Kerberos V1.0")
+    }
+    write_secpkg_info(
+        info_va,
+        KERBEROS_CAPS,
+        RPC_C_AUTHN_GSS_KERBEROS,
+        KERBEROS_MAX_TOKEN,
+        st.kerb_name_va,
+        st.kerb_comment_va,
+    )
+}
+
+pub fn kerb_sp_lsa_mode_initialize(
+    mut st: Win32T3CryptoSec2State,
+    pkg_ver_va: u64,
+    pp_tables_va: u64,
+    pc_tables_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pkg_ver_va, 4u64, true)
+        || !accessible_bytes(pp_tables_va, 8u64, true)
+        || !accessible_bytes(pc_tables_va, 4u64, true)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if st.kerb_lsa_table_va == 0u64 {
+        let va = state_heap_alloc(mut st, SECPKG_LSA_TABLE_BYTES, true)
+        if va == 0u64 { return STATUS_INSUFFICIENT_RESOURCES }
+        let b = st.dispatch_base
+        let s = st.dispatch_stride
+        let f_init = internal_token_at(b, s, INT_KERB_SP_INIT)
+        let f_shut = internal_token_at(b, s, INT_KERB_SP_SHUTDOWN)
+        let f_info = internal_token_at(b, s, INT_KERB_SP_GET_INFO)
+        let f_acq = internal_token_at(b, s, INT_KERB_SP_ACQUIRE_CRED)
+        let f_inv = internal_token_at(b, s, INT_KERB_SP_INVALID_HANDLE)
+        let f_uns = internal_token_at(b, s, INT_KERB_SP_UNSUPPORTED)
+        wr_u64(va + 2u64 * 8u64, f_uns)
+        wr_u64(va + 4u64 * 8u64, f_uns)
+        wr_u64(va + 5u64 * 8u64, f_uns)
+        wr_u64(va + 8u64 * 8u64, f_init)
+        wr_u64(va + 9u64 * 8u64, f_shut)
+        wr_u64(va + 10u64 * 8u64, f_info)
+        wr_u64(va + 12u64 * 8u64, f_acq)
+        wr_u64(va + 13u64 * 8u64, f_inv)
+        wr_u64(va + 14u64 * 8u64, f_inv)
+        wr_u64(va + 18u64 * 8u64, f_inv)
+        wr_u64(va + 19u64 * 8u64, f_inv)
+        wr_u64(va + 20u64 * 8u64, f_inv)
+        wr_u64(va + 24u64 * 8u64, f_inv)
+        st.kerb_lsa_table_va = va
+    }
+    st.kerb_initialized = true
+    wr_u32(pkg_ver_va, SECPKG_INTERFACE_VERSION)
+    wr_u64(pp_tables_va, st.kerb_lsa_table_va)
+    wr_u32(pc_tables_va, 1u32)
+    STATUS_SUCCESS
+}
+
+pub fn kerb_sp_user_mode_initialize(
+    mut st: Win32T3CryptoSec2State,
+    pkg_ver_va: u64,
+    pp_tables_va: u64,
+    pc_tables_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pkg_ver_va, 4u64, true)
+        || !accessible_bytes(pp_tables_va, 8u64, true)
+        || !accessible_bytes(pc_tables_va, 4u64, true)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if st.kerb_user_table_va == 0u64 {
+        let va = state_heap_alloc(mut st, SECPKG_USER_TABLE_BYTES, true)
+        if va == 0u64 { return STATUS_INSUFFICIENT_RESOURCES }
+        let b = st.dispatch_base
+        let s = st.dispatch_stride
+        let f_inst = internal_token_at(b, s, INT_KERB_SP_INSTANCE_INIT)
+        let f_inv = internal_token_at(b, s, INT_KERB_SP_INVALID_HANDLE)
+        let f_del = internal_token_at(b, s, INT_KERB_SP_DELETE_USER_CTX)
+        wr_u64(va + 0u64 * 8u64, f_inst)
+        wr_u64(va + 1u64 * 8u64, f_inv)
+        wr_u64(va + 2u64 * 8u64, f_inv)
+        wr_u64(va + 3u64 * 8u64, f_inv)
+        wr_u64(va + 4u64 * 8u64, f_inv)
+        wr_u64(va + 5u64 * 8u64, f_inv)
+        wr_u64(va + 9u64 * 8u64, f_del)
+        st.kerb_user_table_va = va
+    }
+    wr_u32(pkg_ver_va, SECPKG_INTERFACE_VERSION)
+    wr_u64(pp_tables_va, st.kerb_user_table_va)
+    wr_u32(pc_tables_va, 1u32)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// msv1_0.dll (19 exports + 11 internal tokens)
+// ---------------------------------------------------------------------------
+
+priv fn ntlm_find_sec_buffer(
+    desc_va: u64,
+    kind: u32,
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if desc_va == 0u64 || !accessible_bytes(desc_va, 16u64, false) { return .None }
+    let c_bufs = rd_u32(desc_va + 4u64).to_u64()
+    let p_bufs = rd_u64(desc_va + 8u64)
+    if p_bufs == 0u64 || c_bufs > 1024u64 { return .None }
+    let .Some(span) = checked_mul64(c_bufs, 16u64) else { return .None }
+    if !accessible_bytes(p_bufs, span, false) { return .None }
+    for i in 0u64..c_bufs {
+        let base = p_bufs + i * 16u64
+        let cb = rd_u32(base)
+        let ty = rd_u32(base + 4u64)
+        let pv = rd_u64(base + 8u64)
+        if (ty & 0x0FFF_FFFFu32) == kind {
+            return .Some((cb, pv))
+        }
+    }
+    .None
+}
+
+priv fn ntlm2_mac(
+    sign_key: [u8; 16],
+    seq: u32,
+    data: [u8],
+) -> Option<[u8; 16]> needs { win32_bcrypt.BcryptAppleFfi } {
+    let payload: Vec<u8> = Vec.with_capacity(4u64 + data.len())
+    vec_push_u32_le(mut payload, seq)
+    vec_push_bytes(mut payload, data)
+    let .Some(mac) = crypto_hmac(.Md5, sign_key, payload.view_of()) else { return .None }
+    if mac.len() < 8u64 { return .None }
+    let sig: [u8; 16] = [0u8; 16]
+    let ver = u32_le_bytes(1u32)
+    let seqb = u32_le_bytes(seq)
+    for i in 0u64..4u64 { sig[i] = ver[i] }
+    for i in 0u64..8u64 { sig[4u64 + i] = mac[i] }
+    for i in 0u64..4u64 { sig[12u64 + i] = seqb[i] }
+    .Some(sig)
+}
+
+pub fn ntlm_sp_get_info(
+    mut st: Win32T3CryptoSec2State,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(info_va, 32u64, true) { return STATUS_INVALID_PARAMETER }
+    if st.ntlm_name_va == 0u64 {
+        st.ntlm_name_va = alloc_wstr_pinned(mut st, "NTLM")
+    }
+    if st.ntlm_comment_va == 0u64 {
+        st.ntlm_comment_va = alloc_wstr_pinned(mut st, "NTLM Security Package")
+    }
+    write_secpkg_info(
+        info_va,
+        NTLM_CAPS,
+        RPC_C_AUTHN_WINNT,
+        NTLM_MAX_TOKEN,
+        st.ntlm_name_va,
+        st.ntlm_comment_va,
+    )
+}
+
+pub fn ntlm_sp_init_user_ctx(
+    mut st: Win32T3CryptoSec2State,
+    handle: u64,
+    packed_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if handle == 0u64 { return SEC_E_INVALID_HANDLE }
+    let key: [u8; 16] = [0u8; 16]
+    if packed_va != 0u64 && accessible_bytes(packed_va, 16u64, false) {
+        let cb = rd_u32(packed_va).to_u64()
+        let pv = rd_u64(packed_va + 8u64)
+        if pv != 0u64 && cb >= 16u64 {
+            let off = cb - 16u64
+            if checked_add64(pv, off) is .Some(src) && accessible_bytes(src, 16u64, false) {
+                let raw = rd_bytes(src, 16u64)
+                for i in 0u64..16u64 { key[i] = raw[i] }
+            }
+        }
+    }
+    if st.ntlm_user_ctxs.remove(handle) is .Some(old) {
+        if old.send_rc4_handle != 0u64 { CryptoSec2Host.rc4_stream_destroy(old.send_rc4_handle) }
+        if old.recv_rc4_handle != 0u64 { CryptoSec2Host.rc4_stream_destroy(old.recv_rc4_handle) }
+    }
+    st.ntlm_user_ctxs.insert(handle, NtlmUserCtx {
+        sign_key: key
+        send_seq: 0u32
+        recv_seq: 0u32
+        send_rc4_handle: 0u64
+        recv_rc4_handle: 0u64
+    })
+    SEC_E_OK
+}
+
+pub fn ntlm_sp_make_signature(
+    mut st: Win32T3CryptoSec2State,
+    handle: u64,
+    msg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    let .Some(ctx) = st.ntlm_user_ctxs.remove(handle) else { return SEC_E_INVALID_HANDLE }
+    let .Some((tok_cb, tok_pv)) = ntlm_find_sec_buffer(msg_va, SECBUFFER_TOKEN) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_INVALID_TOKEN
+    }
+    let .Some((dat_cb, dat_pv)) = ntlm_find_sec_buffer(msg_va, SECBUFFER_DATA) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_INVALID_TOKEN
+    }
+    if tok_cb < 16u32 || !accessible_bytes(tok_pv, 16u64, true) {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_BUFFER_TOO_SMALL
+    }
+    let data: Vec<u8> = if dat_cb == 0u32 || dat_pv == 0u64 {
+        []
+    } else {
+        let .Some(b) = read_checked_bytes(dat_pv, dat_cb.to_u64(), 16u64 * 1024u64 * 1024u64) else {
+            st.ntlm_user_ctxs.insert(handle, move ctx)
+            return SEC_E_INVALID_TOKEN
+        }
+        move b
+    }
+    let .Some(sig) = ntlm2_mac(ctx.sign_key, ctx.send_seq, data.view_of()) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_UNSUPPORTED_FUNCTION
+    }
+    ctx.send_seq = wrapping_add_u32(ctx.send_seq, 1u32)
+    st.ntlm_user_ctxs.insert(handle, move ctx)
+    wr_bytes(tok_pv, sig)
+    SEC_E_OK
+}
+
+pub fn ntlm_sp_verify_signature(
+    mut st: Win32T3CryptoSec2State,
+    handle: u64,
+    msg_va: u64,
+    pf_qop_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    let .Some(ctx) = st.ntlm_user_ctxs.remove(handle) else { return SEC_E_INVALID_HANDLE }
+    let .Some((tok_cb, tok_pv)) = ntlm_find_sec_buffer(msg_va, SECBUFFER_TOKEN) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_INVALID_TOKEN
+    }
+    let .Some((dat_cb, dat_pv)) = ntlm_find_sec_buffer(msg_va, SECBUFFER_DATA) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_INVALID_TOKEN
+    }
+    if tok_cb < 16u32 || !accessible_bytes(tok_pv, 16u64, false) {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_BUFFER_TOO_SMALL
+    }
+    let data: Vec<u8> = if dat_cb == 0u32 || dat_pv == 0u64 {
+        []
+    } else {
+        let .Some(b) = read_checked_bytes(dat_pv, dat_cb.to_u64(), 16u64 * 1024u64 * 1024u64) else {
+            st.ntlm_user_ctxs.insert(handle, move ctx)
+            return SEC_E_INVALID_TOKEN
+        }
+        move b
+    }
+    let .Some(expected) = ntlm2_mac(ctx.sign_key, ctx.recv_seq, data.view_of()) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_UNSUPPORTED_FUNCTION
+    }
+    let actual = rd_bytes(tok_pv, 16u64)
+    if !win32_bcrypt.consttime_eq(actual.view_of(), expected) {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_MESSAGE_ALTERED
+    }
+    ctx.recv_seq = wrapping_add_u32(ctx.recv_seq, 1u32)
+    st.ntlm_user_ctxs.insert(handle, move ctx)
+    if pf_qop_va != 0u64 && accessible_bytes(pf_qop_va, 4u64, true) {
+        wr_u32(pf_qop_va, 0u32)
+    }
+    SEC_E_OK
+}
+
+pub fn ntlm_sp_seal_message(
+    mut st: Win32T3CryptoSec2State,
+    handle: u64,
+    msg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    let .Some(ctx) = st.ntlm_user_ctxs.remove(handle) else { return SEC_E_INVALID_HANDLE }
+    let .Some((tok_cb, tok_pv)) = ntlm_find_sec_buffer(msg_va, SECBUFFER_TOKEN) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_INVALID_TOKEN
+    }
+    let .Some((dat_cb, dat_pv)) = ntlm_find_sec_buffer(msg_va, SECBUFFER_DATA) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_INVALID_TOKEN
+    }
+    if tok_cb < 16u32 || !accessible_bytes(tok_pv, 16u64, true) {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_BUFFER_TOO_SMALL
+    }
+    let plain: Vec<u8> = if dat_cb == 0u32 || dat_pv == 0u64 {
+        []
+    } else {
+        if !accessible_bytes(dat_pv, dat_cb.to_u64(), true) {
+            st.ntlm_user_ctxs.insert(handle, move ctx)
+            return SEC_E_INVALID_TOKEN
+        }
+        let .Some(b) = read_checked_bytes(dat_pv, dat_cb.to_u64(), 16u64 * 1024u64 * 1024u64) else {
+            st.ntlm_user_ctxs.insert(handle, move ctx)
+            return SEC_E_INVALID_TOKEN
+        }
+        move b
+    }
+    let .Some(sig) = ntlm2_mac(ctx.sign_key, ctx.send_seq, plain.view_of()) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_UNSUPPORTED_FUNCTION
+    }
+    if !plain.is_empty() {
+        if ctx.send_rc4_handle == 0u64 {
+            let .Some(rh) = CryptoSec2Host.rc4_stream_create(ctx.sign_key) else {
+                st.ntlm_user_ctxs.insert(handle, move ctx)
+                return SEC_E_UNSUPPORTED_FUNCTION
+            }
+            ctx.send_rc4_handle = rh
+        }
+        let .Some(enc) = CryptoSec2Host.rc4_stream_apply(ctx.send_rc4_handle, plain.view_of()) else {
+            st.ntlm_user_ctxs.insert(handle, move ctx)
+            return SEC_E_UNSUPPORTED_FUNCTION
+        }
+        wr_bytes(dat_pv, enc.view_of())
+    }
+    ctx.send_seq = wrapping_add_u32(ctx.send_seq, 1u32)
+    st.ntlm_user_ctxs.insert(handle, move ctx)
+    wr_bytes(tok_pv, sig)
+    SEC_E_OK
+}
+
+pub fn ntlm_sp_unseal_message(
+    mut st: Win32T3CryptoSec2State,
+    handle: u64,
+    msg_va: u64,
+    pf_qop_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    let .Some(ctx) = st.ntlm_user_ctxs.remove(handle) else { return SEC_E_INVALID_HANDLE }
+    let .Some((tok_cb, tok_pv)) = ntlm_find_sec_buffer(msg_va, SECBUFFER_TOKEN) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_INVALID_TOKEN
+    }
+    let .Some((dat_cb, dat_pv)) = ntlm_find_sec_buffer(msg_va, SECBUFFER_DATA) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_INVALID_TOKEN
+    }
+    if tok_cb < 16u32 || !accessible_bytes(tok_pv, 16u64, false) {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_BUFFER_TOO_SMALL
+    }
+    let plain: Vec<u8> = if dat_cb == 0u32 || dat_pv == 0u64 {
+        []
+    } else {
+        if !accessible_bytes(dat_pv, dat_cb.to_u64(), true) {
+            st.ntlm_user_ctxs.insert(handle, move ctx)
+            return SEC_E_INVALID_TOKEN
+        }
+        let .Some(enc) = read_checked_bytes(dat_pv, dat_cb.to_u64(), 16u64 * 1024u64 * 1024u64) else {
+            st.ntlm_user_ctxs.insert(handle, move ctx)
+            return SEC_E_INVALID_TOKEN
+        }
+        if ctx.recv_rc4_handle == 0u64 {
+            let .Some(rh) = CryptoSec2Host.rc4_stream_create(ctx.sign_key) else {
+                st.ntlm_user_ctxs.insert(handle, move ctx)
+                return SEC_E_UNSUPPORTED_FUNCTION
+            }
+            ctx.recv_rc4_handle = rh
+        }
+        let .Some(dec) = CryptoSec2Host.rc4_stream_apply(ctx.recv_rc4_handle, enc.view_of()) else {
+            st.ntlm_user_ctxs.insert(handle, move ctx)
+            return SEC_E_UNSUPPORTED_FUNCTION
+        }
+        move dec
+    }
+    let .Some(expected) = ntlm2_mac(ctx.sign_key, ctx.recv_seq, plain.view_of()) else {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_UNSUPPORTED_FUNCTION
+    }
+    let actual = rd_bytes(tok_pv, 16u64)
+    if !win32_bcrypt.consttime_eq(actual.view_of(), expected) {
+        st.ntlm_user_ctxs.insert(handle, move ctx)
+        return SEC_E_MESSAGE_ALTERED
+    }
+    if !plain.is_empty() {
+        wr_bytes(dat_pv, plain.view_of())
+    }
+    ctx.recv_seq = wrapping_add_u32(ctx.recv_seq, 1u32)
+    st.ntlm_user_ctxs.insert(handle, move ctx)
+    if pf_qop_va != 0u64 && accessible_bytes(pf_qop_va, 4u64, true) {
+        wr_u32(pf_qop_va, 0u32)
+    }
+    SEC_E_OK
+}
+
+pub fn ntlm_sp_delete_user_ctx(
+    mut st: Win32T3CryptoSec2State,
+    handle: u64,
+) -> i32 needs { CryptoSec2Host } {
+    if st.ntlm_user_ctxs.remove(handle) is .Some(c) {
+        if c.send_rc4_handle != 0u64 { CryptoSec2Host.rc4_stream_destroy(c.send_rc4_handle) }
+        if c.recv_rc4_handle != 0u64 { CryptoSec2Host.rc4_stream_destroy(c.recv_rc4_handle) }
+    }
+    STATUS_SUCCESS
+}
+
+pub fn ntlm_sp_lsa_mode_initialize(
+    mut st: Win32T3CryptoSec2State,
+    pkg_ver_va: u64,
+    pp_tables_va: u64,
+    pc_tables_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pkg_ver_va, 4u64, true)
+        || !accessible_bytes(pp_tables_va, 8u64, true)
+        || !accessible_bytes(pc_tables_va, 4u64, true)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if st.ntlm_lsa_table_va == 0u64 {
+        let va = state_heap_alloc(mut st, SECPKG_LSA_TABLE_BYTES, true)
+        if va == 0u64 { return STATUS_INSUFFICIENT_RESOURCES }
+        let b = st.dispatch_base
+        let s = st.dispatch_stride
+        wr_u64(va + 2u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_UNSUPPORTED))
+        wr_u64(va + 8u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_INIT))
+        wr_u64(va + 9u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_SHUTDOWN))
+        wr_u64(va + 10u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_GET_INFO))
+        st.ntlm_lsa_table_va = va
+    }
+    wr_u32(pkg_ver_va, SECPKG_INTERFACE_VERSION)
+    wr_u64(pp_tables_va, st.ntlm_lsa_table_va)
+    wr_u32(pc_tables_va, 1u32)
+    STATUS_SUCCESS
+}
+
+pub fn ntlm_sp_user_mode_initialize(
+    mut st: Win32T3CryptoSec2State,
+    pkg_ver_va: u64,
+    pp_tables_va: u64,
+    pc_tables_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pkg_ver_va, 4u64, true)
+        || !accessible_bytes(pp_tables_va, 8u64, true)
+        || !accessible_bytes(pc_tables_va, 4u64, true)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if st.ntlm_user_table_va == 0u64 {
+        let va = state_heap_alloc(mut st, SECPKG_USER_TABLE_BYTES, true)
+        if va == 0u64 { return STATUS_INSUFFICIENT_RESOURCES }
+        let b = st.dispatch_base
+        let s = st.dispatch_stride
+        wr_u64(va + 0u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_INSTANCE_INIT))
+        wr_u64(va + 1u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_INIT_USER_CTX))
+        wr_u64(va + 2u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_MAKE_SIG))
+        wr_u64(va + 3u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_VERIFY_SIG))
+        wr_u64(va + 4u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_SEAL))
+        wr_u64(va + 5u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_UNSEAL))
+        wr_u64(va + 9u64 * 8u64, internal_token_at(b, s, INT_NTLM_SP_DELETE_USER_CTX))
+        st.ntlm_user_table_va = va
+    }
+    wr_u32(pkg_ver_va, SECPKG_INTERFACE_VERSION)
+    wr_u64(pp_tables_va, st.ntlm_user_table_va)
+    wr_u32(pc_tables_va, 1u32)
+    STATUS_SUCCESS
+}
+
+pub fn msv_write_not_impl_status(
+    out_status_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if out_status_va != 0u64 && accessible_bytes(out_status_va, 4u64, true) {
+        wr_i32(out_status_va, STATUS_NOT_IMPLEMENTED)
+    }
+    STATUS_NOT_IMPLEMENTED
+}
+
+pub fn msv_is_ip_address_local(
+    sockaddr_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if sockaddr_va == 0u64 || !accessible_bytes(sockaddr_va, 2u64, false) { return 0u64 }
+    let family = rd_u16(sockaddr_va)
+    if family == 2u16 {
+        if !accessible_bytes(sockaddr_va, 8u64, false) { return 0u64 }
+        return if rd_u8(sockaddr_va + 4u64) == 127u8 { 1u64 } else { 0u64 }
+    }
+    if family == 23u16 {
+        if !accessible_bytes(sockaddr_va, 24u64, false) { return 0u64 }
+        for i in 0u64..15u64 {
+            if rd_u8(sockaddr_va + 8u64 + i) != 0u8 { return 0u64 }
+        }
+        return if rd_u8(sockaddr_va + 23u64) == 1u8 { 1u64 } else { 0u64 }
+    }
+    0u64
+}
+
+pub fn msv_is_localhost_aliases(
+    ustr_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(s) = read_unicode_string_utf8(ustr_va) else { return 0u64 }
+    let lo = ascii_lower_str(s)
+    if lo == "localhost" || lo == "127.0.0.1" || lo == "::1" { 1u64 } else { 0u64 }
+}
+
+// ---------------------------------------------------------------------------
+// sccbase.dll (4 `.FnPtr` exports; remaining 22 forward to `rsaenh.dll`)
+// ---------------------------------------------------------------------------
+
+priv const PP_IMPTYPE: u32 = 3u32
+priv const PP_NAME: u32 = 4u32
+priv const PP_VERSION: u32 = 5u32
+priv const CRYPT_IMPL_MIXED: u32 = 3u32
+priv const SCCBASE_VERSION: u32 = 0x0000_0200u32
+priv const SCCBASE_PROVIDER_NAME: str = "Infineon SICRYPT Base Smart Card CSP"
+
+priv fn alloc_cstr_temp(
+    mut st: Win32T3CryptoSec2State,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let va = state_heap_alloc(mut st, raw.len() + 1u64, true)
+    if va != 0u64 {
+        if !raw.is_empty() { wr_bytes(va, raw.view_of()) }
+        wr_u8(va + raw.len(), 0u8)
+    }
+    va
+}
+
+pub fn sccbase_cp_acquire_context_w(
+    mut st: Win32T3CryptoSec2State,
+    ph_prov: u64,
+    psz_container_w: u64,
+    dw_flags: u32,
+    p_vtable_w: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let container_a: u64 = 0u64
+    if psz_container_w != 0u64 {
+        let .Some(s) = read_wide_opt(psz_container_w) else {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        container_a = alloc_cstr_temp(mut st, s)
+        if container_a == 0u64 {
+            win32_rt_base.tls_set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+    }
+    let vtable_a: u64 = 0u64
+    let prov_name_a: u64 = 0u64
+    if p_vtable_w != 0u64 {
+        if !accessible_bytes(p_vtable_w, 4u64, false) {
+            state_heap_free(mut st, container_a)
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let ver = rd_u32(p_vtable_w)
+        let f_verify: u64 = 0u64
+        let f_hwnd: u64 = 0u64
+        let prov_type: u32 = 0u32
+        let pb_ctx: u64 = 0u64
+        let cb_ctx: u32 = 0u32
+        if ver >= 1u32 {
+            if !accessible_bytes(p_vtable_w, 24u64, false) {
+                state_heap_free(mut st, container_a)
+                win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            f_verify = rd_u64(p_vtable_w + 8u64)
+            f_hwnd = rd_u64(p_vtable_w + 16u64)
+        }
+        if ver >= 2u32 {
+            if !accessible_bytes(p_vtable_w, 48u64, false) {
+                state_heap_free(mut st, container_a)
+                win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            prov_type = rd_u32(p_vtable_w + 24u64)
+            pb_ctx = rd_u64(p_vtable_w + 32u64)
+            cb_ctx = rd_u32(p_vtable_w + 40u64)
+        }
+        if ver >= 3u32 {
+            if !accessible_bytes(p_vtable_w, 56u64, false) {
+                state_heap_free(mut st, container_a)
+                win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            let pn_w = rd_u64(p_vtable_w + 48u64)
+            if pn_w != 0u64 {
+                let .Some(pn) = read_wide_opt(pn_w) else {
+                    state_heap_free(mut st, container_a)
+                    win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+                    return 0u64
+                }
+                prov_name_a = alloc_cstr_temp(mut st, pn)
+                if prov_name_a == 0u64 {
+                    state_heap_free(mut st, container_a)
+                    win32_rt_base.tls_set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+                    return 0u64
+                }
+            }
+        }
+        vtable_a = state_heap_alloc(mut st, 56u64, true)
+        if vtable_a == 0u64 {
+            state_heap_free(mut st, container_a)
+            state_heap_free(mut st, prov_name_a)
+            win32_rt_base.tls_set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        wr_u32(vtable_a, ver)
+        wr_u64(vtable_a + 8u64, f_verify)
+        wr_u64(vtable_a + 16u64, f_hwnd)
+        wr_u32(vtable_a + 24u64, prov_type)
+        wr_u64(vtable_a + 32u64, pb_ctx)
+        wr_u32(vtable_a + 40u64, cb_ctx)
+        wr_u64(vtable_a + 48u64, prov_name_a)
+    }
+    let res = CryptoSec2Host.rsaenh_cp_acquire_context(ph_prov, container_a, dw_flags, vtable_a)
+    state_heap_free(mut st, vtable_a)
+    state_heap_free(mut st, prov_name_a)
+    state_heap_free(mut st, container_a)
+    if !res.ok { win32_rt_base.tls_set_last_error(res.last_error) }
+    ret_bool(res.ok)
+}
+
+pub fn sccbase_cp_get_prov_param(
+    mut st: Win32T3CryptoSec2State,
+    h_prov: u64,
+    dw_param: u32,
+    pb_data: u64,
+    pdw_data_len: u64,
+    dw_flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pdw_data_len, 4u64, true) {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if dw_param == PP_NAME || dw_param == PP_IMPTYPE || dw_param == PP_VERSION {
+        let probe_va = state_heap_alloc(mut st, 4u64, true)
+        if probe_va == 0u64 {
+            win32_rt_base.tls_set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        let probe = CryptoSec2Host.rsaenh_cp_get_prov_param(h_prov, PP_VERSION, 0u64, probe_va, 0u32)
+        state_heap_free(mut st, probe_va)
+        if !probe.ok {
+            win32_rt_base.tls_set_last_error(probe.last_error)
+            return 0u64
+        }
+        if dw_param == PP_NAME {
+            let raw = std.bytes.of_str(SCCBASE_PROVIDER_NAME)
+            let need = (raw.len() + 1u64).to_u32()
+            if pb_data == 0u64 {
+                wr_u32(pdw_data_len, need)
+                return 1u64
+            }
+            let cap = rd_u32(pdw_data_len)
+            wr_u32(pdw_data_len, need)
+            if cap < need {
+                win32_rt_base.tls_set_last_error(ERROR_MORE_DATA)
+                return 0u64
+            }
+            if !accessible_bytes(pb_data, need.to_u64(), true) {
+                win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            wr_bytes(pb_data, raw.view_of())
+            wr_u8(pb_data + raw.len(), 0u8)
+            return 1u64
+        }
+        let val = if dw_param == PP_IMPTYPE { CRYPT_IMPL_MIXED } else { SCCBASE_VERSION }
+        if pb_data == 0u64 {
+            wr_u32(pdw_data_len, 4u32)
+            return 1u64
+        }
+        let cap = rd_u32(pdw_data_len)
+        wr_u32(pdw_data_len, 4u32)
+        if cap < 4u32 {
+            win32_rt_base.tls_set_last_error(ERROR_MORE_DATA)
+            return 0u64
+        }
+        if !accessible_bytes(pb_data, 4u64, true) {
+            win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        wr_u32(pb_data, val)
+        return 1u64
+    }
+    let res = CryptoSec2Host.rsaenh_cp_get_prov_param(h_prov, dw_param, pb_data, pdw_data_len, dw_flags)
+    if !res.ok { win32_rt_base.tls_set_last_error(res.last_error) }
+    ret_bool(res.ok)
+}

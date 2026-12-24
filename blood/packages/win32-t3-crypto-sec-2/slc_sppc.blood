@@ -1,0 +1,864 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/slc.rs, slc/{events,evt175,inventory,
+// policies,queries}.rs, sppc.rs, and sppc/spp58.rs (Wine 11.23 / 12.0-rc2
+// dlls/{slc,sppc}/; Copyright the Wine project authors).
+
+/// Shared Software Licensing Client / Software Protection Platform runtime for
+/// `slc.dll` (21 exports, fixed dual ordinals `@34` & `@40`) and `sppc.dll`
+/// (19 exports). Both share the exact `HSLC` / event / policy state in
+/// `Win32T3CryptoSec2State`.
+namespace win32_t3_crypto_sec_2
+
+pub const SL_DATA_NONE: u32 = 0u32
+pub const SL_DATA_SZ: u32 = 1u32
+pub const SL_DATA_BINARY: u32 = 3u32
+pub const SL_DATA_DWORD: u32 = 4u32
+pub const SL_DATA_MULTI_SZ: u32 = 7u32
+
+pub const SL_LICENSING_STATUS_LICENSED: u32 = 1u32
+pub const SL_GEN_STATE_IS_GENUINE: u32 = 0u32
+
+pub const SL_E_LICENSE_FILE_NOT_INSTALLED: i32 = -1073418223       // 0xC004_F011
+pub const SL_E_VALUE_NOT_FOUND: i32 = -1073418222                  // 0xC004_F012
+pub const SL_E_RIGHT_NOT_GRANTED: i32 = -1073418221                // 0xC004_F013
+pub const SL_E_PRODUCT_SKU_NOT_INSTALLED: i32 = -1073418219        // 0xC004_F015
+pub const SL_E_NOT_SUPPORTED: i32 = -1073418218                    // 0xC004_F016
+pub const SL_E_INVALID_EVENT_ID: i32 = -1073418215                 // 0xC004_F019
+pub const SL_E_EVENT_NOT_REGISTERED: i32 = -1073418214             // 0xC004_F01A
+pub const SL_E_EVENT_ALREADY_REGISTERED: i32 = -1073418213         // 0xC004_F01B
+pub const SL_E_DATATYPE_MISMATCHED: i32 = -1073418210              // 0xC004_F01E
+pub const SL_E_LUA_ACCESSDENIED: i32 = -1073418203                 // 0xC004_F025
+pub const SL_E_OPERATION_NOT_ALLOWED: i32 = -1073418134            // 0xC004_F06A
+pub const SL_E_APPLICATION_POLICIES_MISSING: i32 = -1073418126     // 0xC004_F072
+pub const SL_E_APPLICATION_POLICIES_NOT_LOADED: i32 = -1073418125  // 0xC004_F073
+
+priv fn sl_windows_app_id() -> Guid {
+    make_guid(0x55C9_2734u32, 0xD682u16, 0x4D71u16, [0x98u8, 0x3Eu8, 0xD6u8, 0xECu8, 0x3Fu8, 0x16u8, 0x05u8, 0x9Fu8])
+}
+
+priv fn sl_windows_sku_id() -> Guid {
+    make_guid(0x2DE6_7392u32, 0xB7A7u16, 0x462Au16, [0xB1u8, 0xCAu8, 0x10u8, 0x8Du8, 0xD1u8, 0x89u8, 0xF5u8, 0x88u8])
+}
+
+priv fn sl_valid_hslc(st: Win32T3CryptoSec2State, h: u64) -> bool {
+    h != 0u64 && h <= 0xFFFF_FFFFu64 && st.sl_handles.contains(low_u32(h))
+}
+
+priv fn sl_valid_output(kind_va: u64, bytes_va: u64, val_va: u64) -> bool needs { CryptoSec2Host } {
+    if kind_va == 0u64 {
+        let s: [(u64, u64); 2] = [(bytes_va, 4u64), (val_va, 8u64)]
+        return outputs_disjoint_valid(s)
+    }
+    let s: [(u64, u64); 3] = [(bytes_va, 4u64), (val_va, 8u64), (kind_va, 4u64)]
+    outputs_disjoint_valid(s)
+}
+
+priv enum SlPolicyVal {
+    Dword(u32)
+    Sz(str)
+    ZeroBin8
+    EmptyMultiSz
+}
+
+priv fn sl_lookup_windows_policy(name: str) -> Option<SlPolicyVal> needs { CryptoSec2Host } {
+    let lo = ascii_lower_str(name)
+    match lo {
+        "kernel-mui-number-allowed" => .Some(.Dword(1u32))
+        "kernel-mui-language-allowed" => .Some(.Sz(""))
+        "kernel-mui-language-disallowed" => .Some(.Sz(""))
+        "kernel-mui-language-sku" => .Some(.Sz("en-US"))
+        "kernel-maxphysicalpage" => .Some(.Dword(0x1000_0000u32))
+        "kernel-registeredprocessors" => {
+            let n = CryptoSec2Host.num_cpus()
+            .Some(.Dword(if n == 0u32 { 1u32 } else { n }))
+        }
+        "kernel-productinfo" => .Some(.Dword(48u32))
+        "kernel-onecore-devicefamilyid" => .Some(.Dword(3u32))
+        "kernel-licensing-edition" => .Some(.Sz("Professional"))
+        "security-spp-genuinelocalstatus" => .Some(.Dword(1u32))
+        "security-spp-genuine-local-status" => .Some(.Dword(1u32))
+        "microsoft-windows-core-allowdesktop" => .Some(.Dword(1u32))
+        "microsoft-windows-core-maxusersessions" => .Some(.Dword(1u32))
+        "microsoft-windows-core-allowdirectx" => .Some(.Dword(1u32))
+        "shell-inboxgames-freecell-enablegame" => .Some(.Dword(1u32))
+        "kernel-expirationdate" => .Some(.ZeroBin8)
+        _ => .None
+    }
+}
+
+priv fn sl_lookup_desktop_policy(name: str) -> Option<SlPolicyVal> needs { CryptoSec2Host } {
+    if ascii_lower_str(name).starts_with("security-spp-") { return .None }
+    sl_lookup_windows_policy(name)
+}
+
+priv fn sl_write_output(
+    mut st: Win32T3CryptoSec2State,
+    kind_va: u64,
+    bytes_va: u64,
+    val_va: u64,
+    val: SlPolicyVal,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let (dtype, raw) = match val {
+        .Dword(v) => (SL_DATA_DWORD, vec_from_slice(u32_le_bytes(v)))
+        .Sz(s) => (SL_DATA_SZ, win32_rt_base.utf8_to_utf16le_z(s))
+        .ZeroBin8 => (SL_DATA_BINARY, Vec.zeroed_u8(8u64))
+        .EmptyMultiSz => (SL_DATA_MULTI_SZ, Vec.zeroed_u8(4u64))
+    }
+    let mem = alloc_local_mem(mut st, raw.len(), true)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(mem, raw.view_of())
+    if kind_va != 0u64 { wr_u32(kind_va, dtype) }
+    wr_u32(bytes_va, low_u32(raw.len()))
+    wr_u64(val_va, mem)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Core session & Windows policy queries
+// ---------------------------------------------------------------------------
+
+pub fn sl_open(
+    mut st: Win32T3CryptoSec2State,
+    ph_slc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let s: [(u64, u64); 1] = [(ph_slc, 8u64)]
+    if !outputs_disjoint_valid(s) { return E_INVALIDARG }
+    let id = st.sl_next_hslc
+    st.sl_next_hslc = wrapping_add_u32(id, 4u32)
+    if st.sl_next_hslc == 0u32 { st.sl_next_hslc = 1u32 }
+    let _ = st.sl_handles.insert(id)
+    wr_u64(ph_slc, id.to_u64())
+    S_OK
+}
+
+pub fn sl_close(mut st: Win32T3CryptoSec2State, h_slc: u64) -> i32 {
+    if h_slc == 0u64 || h_slc > 0xFFFF_FFFFu64 { return E_INVALIDARG }
+    if st.sl_handles.remove(low_u32(h_slc)) { S_OK } else { E_INVALIDARG }
+}
+
+pub fn sl_get_windows_information(
+    mut st: Win32T3CryptoSec2State,
+    name_va: u64,
+    kind_va: u64,
+    bytes_va: u64,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !sl_valid_output(kind_va, bytes_va, val_va) { return E_INVALIDARG }
+    let .Some(name) = read_wide_strict(name_va, 32768u64) else { return E_INVALIDARG }
+    if name.is_empty() { return SL_E_RIGHT_NOT_GRANTED }
+    let .Some(val) = sl_lookup_windows_policy(name) else { return SL_E_VALUE_NOT_FOUND }
+    sl_write_output(mut st, kind_va, bytes_va, val_va, val)
+}
+
+pub fn sl_get_windows_information_dword(
+    name_va: u64,
+    pdw_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let s: [(u64, u64); 1] = [(pdw_va, 4u64)]
+    if !outputs_disjoint_valid(s) { return E_INVALIDARG }
+    let .Some(name) = read_wide_strict(name_va, 32768u64) else { return E_INVALIDARG }
+    if name.is_empty() { return SL_E_RIGHT_NOT_GRANTED }
+    match sl_lookup_windows_policy(name) {
+        .None => SL_E_VALUE_NOT_FOUND
+        .Some(.Dword(v)) => {
+            wr_u32(pdw_va, v)
+            S_OK
+        }
+        .Some(_) => SL_E_DATATYPE_MISMATCHED
+    }
+}
+
+pub fn sl_is_windows_genuine_local(
+    app_va: u64,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if app_va == 0u64 || !accessible_bytes(state_va, 4u64, true) { return E_INVALIDARG }
+    wr_u32(state_va, SL_GEN_STATE_IS_GENUINE)
+    S_OK
+}
+
+pub fn sl_get_licensing_status_information(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let pn_count = a.arg(4u64)
+    let pp_status = a.arg(5u64)
+    if !sl_valid_hslc(st, a.rcx)
+        || !accessible_bytes(pn_count, 4u64, true)
+        || !accessible_bytes(pp_status, 8u64, true)
+    {
+        return E_INVALIDARG
+    }
+    let sku = if a.r8 == 0u64 {
+        sl_windows_sku_id()
+    } else {
+        let .Some(g) = read_checked_guid(a.r8) else { return E_INVALIDARG }
+        g
+    }
+    let mem = alloc_local_mem(mut st, 40u64, true)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(mem, sku)
+    wr_u32(mem + 16u64, SL_LICENSING_STATUS_LICENSED)
+    wr_u32(pn_count, 1u32)
+    wr_u64(pp_status, mem)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// SLID list & scoped information queries
+// ---------------------------------------------------------------------------
+
+pub fn sl_get_slid_list(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let query = low_u32(a.rdx)
+    let id_va = a.r8
+    let req = low_u32(a.r9)
+    let count_va = a.arg(4u64)
+    let ids_va = a.arg(5u64)
+    let sp: [(u64, u64); 2] = [(count_va, 4u64), (ids_va, 8u64)]
+    if !sl_valid_hslc(st, a.rcx) || query >= 8u32 || req >= 8u32 || !outputs_disjoint_valid(sp) {
+        return E_INVALIDARG
+    }
+    let has_in = id_va != 0u64
+    let in_id = if has_in {
+        let .Some(g) = read_checked_guid(id_va) else { return E_INVALIDARG }
+        g
+    } else {
+        Guid {}
+    }
+    let app = sl_windows_app_id()
+    let sku = sl_windows_sku_id()
+    let found: Option<Guid> = if query == 0u32 && !has_in && req == 0u32 {
+        .Some(app)
+    } else if query == 1u32 && !has_in && req == 1u32 {
+        .Some(sku)
+    } else if query == 0u32 && has_in && req == 1u32 {
+        if in_id == app { .Some(sku) } else { .None }
+    } else if query == 1u32 && has_in && req == 0u32 {
+        if in_id == sku { .Some(app) } else { .None }
+    } else {
+        return SL_E_NOT_SUPPORTED
+    }
+    let .Some(item) = found else {
+        wr_u32(count_va, 0u32)
+        wr_u64(ids_va, 0u64)
+        return SL_E_VALUE_NOT_FOUND
+    }
+    let mem = alloc_local_mem(mut st, 16u64, true)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_guid(mem, item)
+    wr_u32(count_va, 1u32)
+    wr_u64(ids_va, mem)
+    S_OK
+}
+
+pub fn sl_get_scoped_info(
+    mut st: Win32T3CryptoSec2State,
+    scope: u8, // 0=service, 1=app, 2=sku
+    session: u64,
+    id_va: u64,
+    prop_va: u64,
+    kind_va: u64,
+    bytes_va: u64,
+    val_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !sl_valid_hslc(st, session) || !sl_valid_output(kind_va, bytes_va, val_va) {
+        return E_INVALIDARG
+    }
+    let .Some(prop) = read_wide_strict(prop_va, 32768u64) else { return E_INVALIDARG }
+    let lo = ascii_lower_str(prop)
+    if scope == 0u8 {
+        if lo != "activeplugins" { return SL_E_VALUE_NOT_FOUND }
+        return sl_write_output(mut st, kind_va, bytes_va, val_va, .EmptyMultiSz)
+    }
+    let .Some(gid) = read_checked_guid(id_va) else { return E_INVALIDARG }
+    if scope == 1u8 {
+        if gid != sl_windows_app_id() || lo != "iskeymanagementservice" { return SL_E_VALUE_NOT_FOUND }
+        return sl_write_output(mut st, kind_va, bytes_va, val_va, .Dword(0u32))
+    }
+    if gid != sl_windows_sku_id() { return SL_E_VALUE_NOT_FOUND }
+    if lo == "name" {
+        return sl_write_output(mut st, kind_va, bytes_va, val_va, .Sz("Windows(R), Professional edition"))
+    }
+    if lo == "author" {
+        return sl_write_output(mut st, kind_va, bytes_va, val_va, .Sz("Microsoft Corporation"))
+    }
+    SL_E_VALUE_NOT_FOUND
+}
+
+// ---------------------------------------------------------------------------
+// Events (SLRegisterEvent / SLUnregisterEvent / SLFireEvent / *WindowsEvent)
+// ---------------------------------------------------------------------------
+
+priv fn sl_parse_event_kind(id_va: u64) -> Result<u8, i32>
+    needs { port_guest_mem.GuestMemSys, CryptoSec2Host }
+{
+    let .Some(s) = read_wide_strict(id_va, 32768u64) else { return .Err(E_INVALIDARG) }
+    match s {
+        "msft:rm/event/licensingstatechanged" => .Ok(0u8)
+        "msft:rm/event/policychanged" => .Ok(1u8)
+        "msft:rm/event/usernotification" => .Ok(2u8)
+        _ => .Err(SL_E_INVALID_EVENT_ID)
+    }
+}
+
+priv fn sl_prune_listeners(mut st: Win32T3CryptoSec2State) needs { CryptoSec2Host } {
+    let kept: Vec<SlEventListener> = []
+    for i in 0u64..st.sl_listeners.len() {
+        let l = st.sl_listeners[i]
+        if CryptoSec2Host.event_object_id(l.handle) == .Some(l.object_id) {
+            kept.push(l)
+        }
+    }
+    st.sl_listeners = move kept
+}
+
+priv fn sl_reg_event_impl(
+    mut st: Win32T3CryptoSec2State,
+    session: u64,
+    id_va: u64,
+    app: Guid,
+    event_h: u64,
+    add: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if session != 0u64 && !sl_valid_hslc(st, session) { return E_INVALIDARG }
+    let kind = match sl_parse_event_kind(id_va) {
+        .Ok(k) => k
+        .Err(e) => return e
+    }
+    let .Some(obj_id) = CryptoSec2Host.event_object_id(event_h) else { return E_INVALIDARG }
+    sl_prune_listeners(mut st)
+    let found_idx: Option<u64> = .None
+    for i in 0u64..st.sl_listeners.len() {
+        let l = st.sl_listeners[i]
+        if l.app == app && l.kind == kind && l.object_id == obj_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if add {
+        if found_idx.is_some() { return SL_E_EVENT_ALREADY_REGISTERED }
+        if st.sl_listeners.len() >= 4096u64 { return E_OUTOFMEMORY }
+        st.sl_listeners.push(SlEventListener { app, kind, handle: event_h, object_id: obj_id })
+        return S_OK
+    }
+    let .Some(idx) = found_idx else { return SL_E_EVENT_NOT_REGISTERED }
+    let kept: Vec<SlEventListener> = []
+    for i in 0u64..st.sl_listeners.len() {
+        if i != idx { kept.push(st.sl_listeners[i]) }
+    }
+    st.sl_listeners = move kept
+    S_OK
+}
+
+pub fn sl_register_event(
+    mut st: Win32T3CryptoSec2State,
+    session: u64,
+    id_va: u64,
+    app_va: u64,
+    event_h: u64,
+    add: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if session != 0u64 && !sl_valid_hslc(st, session) { return E_INVALIDARG }
+    let .Some(app) = read_checked_guid(app_va) else { return E_INVALIDARG }
+    sl_reg_event_impl(mut st, session, id_va, app, event_h, add)
+}
+
+pub fn sl_register_windows_event(
+    mut st: Win32T3CryptoSec2State,
+    id_va: u64,
+    event_h: u64,
+    add: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if id_va == 0u64 || event_h == 0u64 { return E_INVALIDARG }
+    sl_reg_event_impl(mut st, 0u64, id_va, sl_windows_app_id(), event_h, add)
+}
+
+pub fn sl_fire_event(
+    mut st: Win32T3CryptoSec2State,
+    session: u64,
+    id_va: u64,
+    app_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !sl_valid_hslc(st, session) { return E_INVALIDARG }
+    let .Some(app) = read_checked_guid(app_va) else { return E_INVALIDARG }
+    let kind = match sl_parse_event_kind(id_va) {
+        .Ok(k) => k
+        .Err(e) => return e
+    }
+    if !CryptoSec2Host.is_administrator() { return E_ACCESSDENIED }
+    sl_prune_listeners(mut st)
+    let targets: Vec<SlEventListener> = []
+    for i in 0u64..st.sl_listeners.len() {
+        let l = st.sl_listeners[i]
+        if l.app == app && l.kind == kind { targets.push(l) }
+    }
+    if targets.is_empty() { return SL_E_EVENT_NOT_REGISTERED }
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        let _ = CryptoSec2Host.event_set_by_id(t.handle, t.object_id)
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Policy context APIs (slc + sppc)
+// ---------------------------------------------------------------------------
+
+pub fn sl_get_policy_info(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let kind_va = a.r8
+    let bytes_va = a.r9
+    let val_va = a.arg(4u64)
+    if !sl_valid_hslc(st, a.rcx) || !sl_valid_output(kind_va, bytes_va, val_va) {
+        return E_INVALIDARG
+    }
+    let .Some(name) = read_wide_strict(a.rdx, 32768u64) else { return E_INVALIDARG }
+    if name.is_empty() { return SL_E_RIGHT_NOT_GRANTED }
+    let .Some(val) = sl_lookup_desktop_policy(name) else { return SL_E_VALUE_NOT_FOUND }
+    sl_write_output(mut st, kind_va, bytes_va, val_va, val)
+}
+
+pub fn sl_get_policy_info_dword(
+    st: Win32T3CryptoSec2State,
+    session: u64,
+    name_va: u64,
+    pdw_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let s: [(u64, u64); 1] = [(pdw_va, 4u64)]
+    if !sl_valid_hslc(st, session) || !outputs_disjoint_valid(s) { return E_INVALIDARG }
+    let .Some(name) = read_wide_strict(name_va, 32768u64) else { return E_INVALIDARG }
+    if name.is_empty() { return SL_E_RIGHT_NOT_GRANTED }
+    match sl_lookup_desktop_policy(name) {
+        .None => SL_E_VALUE_NOT_FOUND
+        .Some(.Dword(v)) => {
+            wr_u32(pdw_va, v)
+            S_OK
+        }
+        .Some(_) => SL_E_DATATYPE_MISMATCHED
+    }
+}
+
+pub fn sl_persist_app_policies(
+    mut st: Win32T3CryptoSec2State,
+    app_va: u64,
+    sku_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if flags != 0u32 { return E_INVALIDARG }
+    let .Some(app) = read_checked_guid(app_va) else { return E_INVALIDARG }
+    if sku_va != 0u64 {
+        let .Some(sku) = read_checked_guid(sku_va) else { return E_INVALIDARG }
+        if sku != sl_windows_sku_id() { return SL_E_NOT_SUPPORTED }
+    }
+    if app != sl_windows_app_id() { return SL_E_NOT_SUPPORTED }
+    st.sl_desktop_persisted = true
+    S_OK
+}
+
+pub fn sl_load_app_policies(
+    mut st: Win32T3CryptoSec2State,
+    app_va: u64,
+    sku_va: u64,
+    flags: u32,
+    ph_ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sp: [(u64, u64); 1] = [(ph_ctx, 8u64)]
+    if flags != 0u32 || !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let .Some(app) = read_checked_guid(app_va) else { return E_INVALIDARG }
+    let sku_ok = true
+    if sku_va != 0u64 {
+        let .Some(sku) = read_checked_guid(sku_va) else { return E_INVALIDARG }
+        sku_ok = sku == sl_windows_sku_id()
+    }
+    if app != sl_windows_app_id() || !sku_ok || !st.sl_desktop_persisted {
+        return SL_E_APPLICATION_POLICIES_MISSING
+    }
+    let id = st.sl_next_hslp
+    st.sl_next_hslp = wrapping_add_u32(id, 4u32)
+    if st.sl_next_hslp == 0u32 { st.sl_next_hslp = 2u32 }
+    let _ = st.sl_policy_contexts.insert(id)
+    wr_u64(ph_ctx, id.to_u64())
+    S_OK
+}
+
+pub fn sl_get_app_policy(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let ctx_h = a.rcx
+    let kind_va = a.r8
+    let bytes_va = a.r9
+    let val_va = a.arg(4u64)
+    if ctx_h == 0u64 || !sl_valid_output(kind_va, bytes_va, val_va) { return E_INVALIDARG }
+    let .Some(name) = read_wide_strict(a.rdx, 32768u64) else { return E_INVALIDARG }
+    if ctx_h > 0xFFFF_FFFFu64 || !st.sl_policy_contexts.contains(low_u32(ctx_h)) {
+        return SL_E_APPLICATION_POLICIES_NOT_LOADED
+    }
+    if name.is_empty() { return SL_E_RIGHT_NOT_GRANTED }
+    if name == "*" { return SL_E_NOT_SUPPORTED }
+    let .Some(val) = sl_lookup_desktop_policy(name) else { return SL_E_VALUE_NOT_FOUND }
+    sl_write_output(mut st, kind_va, bytes_va, val_va, val)
+}
+
+pub fn sl_unload_app_policies(mut st: Win32T3CryptoSec2State, ctx_h: u64, flags: u32) -> i32 {
+    if ctx_h == 0u64 || flags != 0u32 { return E_INVALIDARG }
+    if ctx_h <= 0xFFFF_FFFFu64 && st.sl_policy_contexts.remove(low_u32(ctx_h)) {
+        S_OK
+    } else {
+        SL_E_APPLICATION_POLICIES_NOT_LOADED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict XML well-formedness check & SAM inventory (`slc.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn xml_is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+priv fn xml_is_name_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 58u8 || c >= 0x80u8
+}
+
+priv fn xml_is_name_char(c: u8) -> bool {
+    xml_is_name_start(c) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8
+}
+
+priv fn xml_decode_bytes(raw: [u8]) -> Option<str> {
+    if raw.len() >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+        let rest = vec_slice_copy(raw, 3u64, raw.len())
+        return (try std.text.from_utf8_slice(rest.view_of())).ok()
+    }
+    if raw.len() >= 2u64 && raw[0u64] == 0xFFu8 && raw[1u64] == 0xFEu8 {
+        if ((raw.len() - 2u64) % 2u64) != 0u64 { return .None }
+        let rest = vec_slice_copy(raw, 2u64, raw.len())
+        return (try win32_rt_base.utf16le_to_utf8(rest.view_of())).ok()
+    }
+    if raw.len() >= 2u64 && raw[0u64] == 0xFEu8 && raw[1u64] == 0xFFu8 {
+        if ((raw.len() - 2u64) % 2u64) != 0u64 { return .None }
+        let swapped = Vec.with_capacity(raw.len() - 2u64)
+        let i: u64 = 2u64
+        while i < raw.len() {
+            swapped.push(raw[i + 1u64])
+            swapped.push(raw[i])
+            i += 2u64
+        }
+        return (try win32_rt_base.utf16le_to_utf8(swapped.view_of())).ok()
+    }
+    (try std.text.from_utf8_slice(raw)).ok()
+}
+
+priv fn xml_substr(s: str, a: u64, b: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b { out.push_byte(s.byte(i)) }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn sl_valid_xml_document(raw: [u8]) -> bool {
+    let .Some(decoded) = xml_decode_bytes(raw) else { return false }
+    let end = if decoded.len() > 0u64 && decoded.byte(decoded.len() - 1u64) == 0u8 {
+        decoded.len() - 1u64
+    } else {
+        decoded.len()
+    }
+    let text = xml_substr(decoded, 0u64, end)
+    let lt_count: u64 = 0u64
+    for i in 0u64..text.len() {
+        let c = text.byte(i)
+        if c == 0u8 { return false }
+        if c == 60u8 { lt_count += 1u64 }
+    }
+    if lt_count > 512u64 || text.contains("<!DOCTYPE") || text.contains("<!ENTITY") { return false }
+    let xmlns_count: u64 = 0u64
+    let scan: u64 = 0u64
+    while scan + 5u64 <= text.len() {
+        if xml_substr(text, scan, scan + 5u64) == "xmlns" {
+            xmlns_count += 1u64
+            if xmlns_count > 64u64 { return false }
+            scan += 5u64
+        } else {
+            scan += 1u64
+        }
+    }
+    let stack: Vec<str> = []
+    let has_root = false
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        if text.byte(pos) != 60u8 {
+            if stack.is_empty() && !xml_is_ws(text.byte(pos)) { return false }
+            pos += 1u64
+            continue
+        }
+        if pos + 1u64 >= n { return false }
+        let nxt = text.byte(pos + 1u64)
+        if nxt == 63u8 { // <? ... ?>
+            let .Some(k) = (try text.find_from("?>", pos + 2u64)).ok() else { return false }
+            pos = k + 2u64
+            continue
+        }
+        if nxt == 33u8 {
+            if pos + 4u64 <= n && xml_substr(text, pos, pos + 4u64) == "<!--" {
+                let .Some(k) = (try text.find_from("-->", pos + 4u64)).ok() else { return false }
+                pos = k + 3u64
+                continue
+            }
+            if pos + 9u64 <= n && xml_substr(text, pos, pos + 9u64) == "<![CDATA[" {
+                if stack.is_empty() { return false }
+                let .Some(k) = (try text.find_from("]]>", pos + 9u64)).ok() else { return false }
+                pos = k + 3u64
+                continue
+            }
+            return false
+        }
+        if nxt == 47u8 { // </name>
+            let ns = pos + 2u64
+            if ns >= n || !xml_is_name_start(text.byte(ns)) { return false }
+            let ne = ns + 1u64
+            while ne < n && xml_is_name_char(text.byte(ne)) { ne += 1u64 }
+            let cname = xml_substr(text, ns, ne)
+            while ne < n && xml_is_ws(text.byte(ne)) { ne += 1u64 }
+            if ne >= n || text.byte(ne) != 62u8 { return false }
+            let .Some(top) = (try stack.pop()).ok() else { return false }
+            if top != cname { return false }
+            pos = ne + 1u64
+            continue
+        }
+        let ns = pos + 1u64
+        if !xml_is_name_start(text.byte(ns)) { return false }
+        let ne = ns + 1u64
+        while ne < n && xml_is_name_char(text.byte(ne)) { ne += 1u64 }
+        let tname = xml_substr(text, ns, ne)
+        let p = ne
+        let self_close = false
+        let closed = false
+        while p < n {
+            while p < n && xml_is_ws(text.byte(p)) { p += 1u64 }
+            if p >= n { return false }
+            let c = text.byte(p)
+            if c == 62u8 {
+                p += 1u64
+                closed = true
+                break
+            }
+            if c == 47u8 {
+                if p + 1u64 >= n || text.byte(p + 1u64) != 62u8 { return false }
+                self_close = true
+                p += 2u64
+                closed = true
+                break
+            }
+            if !xml_is_name_start(c) { return false }
+            p += 1u64
+            while p < n && xml_is_name_char(text.byte(p)) { p += 1u64 }
+            while p < n && xml_is_ws(text.byte(p)) { p += 1u64 }
+            if p >= n || text.byte(p) != 61u8 { return false }
+            p += 1u64
+            while p < n && xml_is_ws(text.byte(p)) { p += 1u64 }
+            if p >= n { return false }
+            let q = text.byte(p)
+            if q != 34u8 && q != 39u8 { return false }
+            p += 1u64
+            while p < n && text.byte(p) != q {
+                if text.byte(p) == 60u8 { return false }
+                p += 1u64
+            }
+            if p >= n { return false }
+            p += 1u64
+        }
+        if !closed { return false }
+        if stack.is_empty() && has_root { return false }
+        has_root = true
+        if !self_close { stack.push(move tname) }
+        pos = p
+    }
+    has_root && stack.is_empty()
+}
+
+pub fn sl_install_sam_license(
+    mut st: Win32T3CryptoSec2State,
+    app_va: u64,
+    len: u32,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(app) = read_checked_guid(app_va) else { return E_INVALIDARG }
+    if len == 0u32 || len.to_u64() > 65536u64 { return E_INVALIDARG }
+    let .Some(bytes) = read_checked_bytes(data_va, len.to_u64(), 65536u64) else { return E_INVALIDARG }
+    if !sl_valid_xml_document(bytes.view_of()) { return SL_E_LICENSE_FILE_NOT_INSTALLED }
+    if st.sl_sam_inventory.len() >= 256u64 && !st.sl_sam_inventory.contains(app) {
+        return E_OUTOFMEMORY
+    }
+    st.sl_sam_inventory.insert(app, move bytes)
+    S_OK
+}
+
+pub fn sl_get_sam_license(
+    mut st: Win32T3CryptoSec2State,
+    app_va: u64,
+    len_va: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(app) = read_checked_guid(app_va) else { return E_INVALIDARG }
+    let sp: [(u64, u64); 2] = [(len_va, 4u64), (data_va, 8u64)]
+    if !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let .Some(bytes) = st.sl_sam_inventory.get_cloned(app) else { return SL_E_LICENSE_FILE_NOT_INSTALLED }
+    let mem = alloc_local_mem(mut st, bytes.len(), true)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(mem, bytes.view_of())
+    wr_u32(len_va, low_u32(bytes.len()))
+    wr_u64(data_va, mem)
+    S_OK
+}
+
+pub fn sl_get_installed_sam_apps(
+    mut st: Win32T3CryptoSec2State,
+    count_va: u64,
+    ids_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sp: [(u64, u64); 2] = [(count_va, 4u64), (ids_va, 8u64)]
+    if !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let keys: Vec<Guid> = []
+    for k in st.sl_sam_inventory.keys_view() { keys.push(k) }
+    let list_va: u64 = 0u64
+    if !keys.is_empty() {
+        list_va = alloc_local_mem(mut st, keys.len() * 16u64, true)
+        if list_va == 0u64 { return E_OUTOFMEMORY }
+        for i in 0u64..keys.len() {
+            wr_guid(list_va + i * 16u64, keys[i])
+        }
+    }
+    wr_u32(count_va, low_u32(keys.len()))
+    wr_u64(ids_va, list_va)
+    S_OK
+}
+
+pub fn sl_uninstall_sam_license(
+    mut st: Win32T3CryptoSec2State,
+    app_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(app) = read_checked_guid(app_va) else { return E_INVALIDARG }
+    let admin = CryptoSec2Host.is_administrator()
+    if !st.sl_sam_inventory.contains(app) { return SL_E_LICENSE_FILE_NOT_INSTALLED }
+    if !admin { return SL_E_LUA_ACCESSDENIED }
+    let _ = st.sl_sam_inventory.remove(app)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// sppc.dll-only metadata & product key inventory (`spp58`)
+// ---------------------------------------------------------------------------
+
+priv fn sl_is_protected_key(lower: str) -> bool {
+    if lower.starts_with("security-spp-") { return true }
+    match lower {
+        "sl_genuine_result"
+        | "sl_get_genuine_authz"
+        | "sl_get_genuine_server_authz"
+        | "sl_nongenuine_grace_flag"
+        | "sl_activation_validation_in_progress"
+        | "sl_brt_commit"
+        | "sl_brt_data"
+        | "sl_last_act_attempt_hresult"
+        | "sl_last_act_attempt_server_flags"
+        | "sl_last_act_attempt_time" => true
+        _ => false
+    }
+}
+
+priv fn sl_meta_key(app: Guid, lower: str) -> str {
+    let g = format_guid_upper(app)
+    "$g:$lower"
+}
+
+pub fn sl_set_genuine_information(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(app) = read_checked_guid(a.rcx) else { return E_INVALIDARG }
+    let .Some(raw_name) = read_wide_strict(a.rdx, 1024u64) else { return E_INVALIDARG }
+    if raw_name.is_empty() { return E_INVALIDARG }
+    let dtype = low_u32(a.r8)
+    let cb = low_u32(a.r9).to_u64()
+    let pb = a.arg(4u64)
+    let key_name = ascii_lower_str(raw_name)
+    let mkey = sl_meta_key(app, key_name)
+
+    if dtype == SL_DATA_NONE {
+        if cb != 0u64 || pb != 0u64 { return E_INVALIDARG }
+        if sl_is_protected_key(key_name) { return SL_E_OPERATION_NOT_ALLOWED }
+        return if st.sl_genuine_meta.remove(mkey).is_some() { S_OK } else { SL_E_VALUE_NOT_FOUND }
+    }
+    if cb == 0u64 || cb > 65536u64 { return E_INVALIDARG }
+    if dtype == SL_DATA_DWORD {
+        if cb != 4u64 { return E_INVALIDARG }
+    } else if dtype == SL_DATA_SZ {
+        if cb < 2u64 || (cb % 2u64) != 0u64 { return E_INVALIDARG }
+    } else if dtype == SL_DATA_MULTI_SZ {
+        if cb < 4u64 || (cb % 2u64) != 0u64 { return E_INVALIDARG }
+    } else if dtype != SL_DATA_BINARY {
+        return E_INVALIDARG
+    }
+    let .Some(bytes) = read_checked_bytes(pb, cb, 65536u64) else { return E_INVALIDARG }
+    if dtype == SL_DATA_SZ {
+        if (slice_u16_le(bytes.view_of(), cb - 2u64) ?? 1u16) != 0u16 { return E_INVALIDARG }
+        let units = cb / 2u64
+        for i in 0u64..(units - 1u64) {
+            if (slice_u16_le(bytes.view_of(), i * 2u64) ?? 0u16) == 0u16 { return E_INVALIDARG }
+        }
+    } else if dtype == SL_DATA_MULTI_SZ {
+        if (slice_u32_le(bytes.view_of(), cb - 4u64) ?? 1u32) != 0u32 { return E_INVALIDARG }
+    }
+    if sl_is_protected_key(key_name) { return SL_E_OPERATION_NOT_ALLOWED }
+    if !st.sl_genuine_meta.contains_str(mkey) && st.sl_genuine_meta.len() >= 256u64 {
+        return E_OUTOFMEMORY
+    }
+    st.sl_genuine_meta.insert(move mkey, SlMetadataEntry { kind: dtype, data: move bytes })
+    S_OK
+}
+
+pub fn sl_get_genuine_information(
+    mut st: Win32T3CryptoSec2State,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let kind_va = a.r8
+    let bytes_va = a.r9
+    let val_va = a.arg(4u64)
+    if !sl_valid_output(kind_va, bytes_va, val_va) { return E_INVALIDARG }
+    let .Some(app) = read_checked_guid(a.rcx) else { return E_INVALIDARG }
+    let .Some(raw_name) = read_wide_strict(a.rdx, 1024u64) else { return E_INVALIDARG }
+    if raw_name.is_empty() { return E_INVALIDARG }
+    let mkey = sl_meta_key(app, ascii_lower_str(raw_name))
+    let (dtype, data) = match st.sl_genuine_meta.get_view_str(mkey) {
+        .Some(e) => (e.kind, vec_from_slice(e.data.view_of()))
+        .None => return SL_E_VALUE_NOT_FOUND
+    }
+    let mem = alloc_local_mem(mut st, data.len(), true)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    wr_bytes(mem, data.view_of())
+    if kind_va != 0u64 { wr_u32(kind_va, dtype) }
+    wr_u32(bytes_va, low_u32(data.len()))
+    wr_u64(val_va, mem)
+    S_OK
+}
+
+pub fn sl_get_installed_product_key_ids(
+    st: Win32T3CryptoSec2State,
+    h_slc: u64,
+    sku_va: u64,
+    pn_va: u64,
+    pp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sp: [(u64, u64); 2] = [(pn_va, 4u64), (pp_va, 8u64)]
+    if !sl_valid_hslc(st, h_slc) || !outputs_disjoint_valid(sp) { return E_INVALIDARG }
+    let .Some(sku) = read_checked_guid(sku_va) else { return E_INVALIDARG }
+    if sku != sl_windows_sku_id() { return SL_E_PRODUCT_SKU_NOT_INSTALLED }
+    wr_u32(pn_va, 0u32)
+    wr_u64(pp_va, 0u64)
+    S_OK
+}

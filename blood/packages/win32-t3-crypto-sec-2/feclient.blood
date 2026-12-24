@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/feclient.rs
+// (Wine 11.23 dlls/feclient/; Copyright the Wine project authors).
+
+/// `feclient.dll`: Windows NT File Encryption Client Interfaces (EFS & EDP/WIP,
+/// all 52 exports). Filesystem existence/readonly checks delegate through
+/// `CryptoSec2Host.stat_file` (default `.NotFound`, fail-closed).
+namespace win32_t3_crypto_sec_2
+
+priv const FILE_ENCRYPTABLE: u32 = 0u32
+priv const FILE_IS_ENCRYPTED: u32 = 1u32
+priv const FILE_READ_ONLY: u32 = 8u32
+
+pub const ERROR_NO_USER_KEYS: u32 = 6006u32
+priv const ERROR_FILE_NOT_ENCRYPTED: u32 = 6007u32
+priv const FE_CLIENT_VERSION_CURRENT: u32 = 1u32
+
+priv fn fe_fallback_key(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw.byte(i)
+        if c == 47u8 {
+            b.push_byte(92u8)
+        } else if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    (try b.to_str()).ok() ?? raw.clone()
+}
+
+priv fn fe_resolve_key(raw: str) -> str needs { CryptoSec2Host } {
+    if CryptoSec2Host.canonical_path_key(raw) is .Some(k) {
+        return ascii_lower_str(k)
+    }
+    if CryptoSec2Host.stat_file(raw) is .Found { canonical_key, .. } {
+        return ascii_lower_str(canonical_key)
+    }
+    fe_fallback_key(raw)
+}
+
+priv fn fe_stat(raw: str) -> Result<(str, bool, bool), u32> needs { CryptoSec2Host } {
+    if raw.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    match CryptoSec2Host.stat_file(raw) {
+        .Found { canonical_key, is_dir, readonly } => .Ok((ascii_lower_str(canonical_key), is_dir, readonly))
+        .NotFound => .Err(ERROR_FILE_NOT_FOUND)
+        .Error(code) => .Err(code)
+    }
+}
+
+priv fn fe_cred_key(svc: str, ident: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(svc.len() + ident.len() + 1u64)
+    b.push_str(ascii_lower_str(svc))
+    b.push_byte(0u8)
+    b.push_str(ascii_lower_str(ident))
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn fe_alloc_wstr_z(
+    mut st: Win32T3CryptoSec2State,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let wb = win32_rt_base.utf8_to_utf16le_z(text)
+    let (va, _) = alloc_guest_heap(mut st, wb.len(), false)
+    if va != 0u64 { wr_bytes(va, wb.view_of()) }
+    va
+}
+
+priv fn fe_alloc_protector_list(
+    mut st: Win32T3CryptoSec2State,
+    descriptors: [str],
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let n = descriptors.len()
+    let list_sz: u64 = 16u64
+    let ptrs_off = list_sz
+    let ptrs_sz = n * 8u64
+    let structs_off = (ptrs_off + ptrs_sz + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    let structs_sz = n * 24u64
+    let strings_off = (structs_off + structs_sz + 1u64) & 0xFFFF_FFFF_FFFF_FFFEu64
+
+    let wide_vecs: Vec<Vec<u8>> = Vec.with_capacity(n)
+    let str_offs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let wb = win32_rt_base.utf8_to_utf16le_z(descriptors[i])
+        str_offs.push(strings_off)
+        strings_off += wb.len()
+        wide_vecs.push(move wb)
+    }
+    let total = max64(strings_off, list_sz)
+    let (base, _) = alloc_guest_heap(mut st, total, true)
+    if base == 0u64 { return 0u64 }
+
+    let ptrs_base = base + ptrs_off
+    let structs_base = base + structs_off
+    wr_u32(base, low_u32(n))
+    wr_u32(base + 4u64, 0u32)
+    wr_u64(base + 8u64, if n > 0u64 { ptrs_base } else { 0u64 })
+
+    for i in 0u64..n {
+        let sp = base + str_offs[i]
+        if wide_vecs.get_view(i) is .Some(wv) {
+            wr_bytes(sp, wv.view_of())
+            let prot_ptr = structs_base + i * 24u64
+            wr_u32(prot_ptr, low_u32(24u64 + wv.len()))
+            wr_u32(prot_ptr + 4u64, 0u32)
+            wr_u64(prot_ptr + 8u64, 0u64)
+            wr_u64(prot_ptr + 16u64, sp)
+            wr_u64(ptrs_base + i * 8u64, prot_ptr)
+        }
+    }
+    base
+}
+
+pub fn fe_client_initialize(
+    mut st: Win32T3CryptoSec2State,
+    pp_client_info: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pp_client_info, 8u64, true) {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if st.fe_client_info_va == 0u64 {
+        let va = state_heap_alloc(mut st, 16u64, true)
+        if va == 0u64 {
+            win32_rt_base.tls_set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0u64
+        }
+        wr_u32(va, FE_CLIENT_VERSION_CURRENT)
+        wr_u32(va + 4u64, 0u32)
+        wr_u64(va + 8u64, 0u64)
+        st.fe_client_info_va = va
+    }
+    wr_u64(pp_client_info, st.fe_client_info_va)
+    win32_rt_base.tls_set_last_error(ERROR_SUCCESS)
+    1u64
+}
+
+pub fn efs_encrypt_file_ex(
+    mut st: Win32T3CryptoSec2State,
+    file_va: u64,
+    prot_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(name) = read_wide_opt(file_va) else { return ERROR_INVALID_PARAMETER }
+    let (key, readonly) = match fe_stat(name) {
+        .Ok((k, _, ro)) => (move k, ro)
+        .Err(code) => return code
+    }
+    if readonly { return ERROR_ACCESS_DENIED }
+    let desc = match read_wide_opt(prot_va) {
+        .Some(s) => if s.is_empty() { "LOCAL=user" } else { move s }
+        .None => "LOCAL=user"
+    }
+    let list = st.fe_encrypted_files.remove(key) ?? []
+    let exists = for i in 0u64..list.len() {
+        if list[i] == desc { break true }
+    } else { false }
+    if !exists { list.push(move desc) }
+    st.fe_encrypted_files.insert(move key, move list)
+    ERROR_SUCCESS
+}
+
+pub fn efs_decrypt_file(
+    mut st: Win32T3CryptoSec2State,
+    file_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(name) = read_wide_opt(file_va) else { return ERROR_INVALID_PARAMETER }
+    let key = match fe_stat(name) {
+        .Ok((k, _, _)) => move k
+        .Err(code) => return code
+    }
+    let _ = st.fe_encrypted_files.remove(key)
+    ERROR_SUCCESS
+}
+
+pub fn efs_file_encryption_status(
+    st: Win32T3CryptoSec2State,
+    file_va: u64,
+    lp_status: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if file_va == 0u64 || !accessible_bytes(lp_status, 4u64, true) {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(name) = read_wide_opt(file_va) else {
+        win32_rt_base.tls_set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let (key, readonly) = match fe_stat(name) {
+        .Ok((k, _, ro)) => (move k, ro)
+        .Err(code) => {
+            win32_rt_base.tls_set_last_error(code)
+            return 0u64
+        }
+    }
+    let status = if st.fe_encrypted_files.contains_str(key) {
+        FILE_IS_ENCRYPTED
+    } else if readonly {
+        FILE_READ_ONLY
+    } else {
+        FILE_ENCRYPTABLE
+    }
+    wr_u32(lp_status, status)
+    win32_rt_base.tls_set_last_error(ERROR_SUCCESS)
+    1u64
+}
+
+pub fn efs_query_protectors(
+    mut st: Win32T3CryptoSec2State,
+    file_va: u64,
+    pp_list: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if file_va == 0u64 || !accessible_bytes(pp_list, 8u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    wr_u64(pp_list, 0u64)
+    let .Some(name) = read_wide_opt(file_va) else { return ERROR_INVALID_PARAMETER }
+    let key = match fe_stat(name) {
+        .Ok((k, _, _)) => move k
+        .Err(code) => return code
+    }
+    let .Some(descs) = st.fe_encrypted_files.get_cloned_str(key) else {
+        return ERROR_FILE_NOT_ENCRYPTED
+    }
+    let ptr = fe_alloc_protector_list(mut st, descs.view_of())
+    if ptr == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    wr_u64(pp_list, ptr)
+    ERROR_SUCCESS
+}
+
+pub fn efs_get_encrypted_file_version(
+    st: Win32T3CryptoSec2State,
+    file_va: u64,
+    p_version: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if file_va == 0u64 || !accessible_bytes(p_version, 4u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(name) = read_wide_opt(file_va) else { return ERROR_INVALID_PARAMETER }
+    let key = match fe_stat(name) {
+        .Ok((k, _, _)) => move k
+        .Err(code) => return code
+    }
+    if st.fe_encrypted_files.contains_str(key) {
+        wr_u32(p_version, 2u32)
+        ERROR_SUCCESS
+    } else {
+        ERROR_FILE_NOT_ENCRYPTED
+    }
+}
+
+pub fn efs_duplicate_encryption_info(
+    mut st: Win32T3CryptoSec2State,
+    src_va: u64,
+    dst_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(src) = read_wide_opt(src_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(dst) = read_wide_opt(dst_va) else { return ERROR_INVALID_PARAMETER }
+    let src_key = match fe_stat(src) {
+        .Ok((k, _, _)) => move k
+        .Err(code) => return code
+    }
+    let dst_key = fe_resolve_key(dst)
+    let .Some(prots) = st.fe_encrypted_files.get_cloned_str(src_key) else {
+        return ERROR_FILE_NOT_ENCRYPTED
+    }
+    st.fe_encrypted_files.insert(move dst_key, move prots)
+    ERROR_SUCCESS
+}
+
+pub fn efs_open_file_raw(
+    mut st: Win32T3CryptoSec2State,
+    file_va: u64,
+    pp_ctx: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if file_va == 0u64 || !accessible_bytes(pp_ctx, 8u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(name) = read_wide_opt(file_va) else { return ERROR_INVALID_PARAMETER }
+    if fe_stat(name) is .Err(code) { return code }
+    let h = st.fe_next_raw
+    st.fe_next_raw = wrapping_add_u32(h, 4u32)
+    if st.fe_next_raw == 0u32 { st.fe_next_raw = 4u32 }
+    let _ = st.fe_raw_handles.insert(h)
+    wr_u64(pp_ctx, h.to_u64())
+    ERROR_SUCCESS
+}
+
+pub fn efs_close_file_raw(mut st: Win32T3CryptoSec2State, ctx_h: u64) {
+    if ctx_h != 0u64 && ctx_h <= 0xFFFF_FFFFu64 {
+        let _ = st.fe_raw_handles.remove(low_u32(ctx_h))
+    }
+}
+
+pub fn edp_allow_file_access(mut st: Win32T3CryptoSec2State, pid: u32) -> i32 {
+    let _ = st.fe_allowed_pids.insert(pid)
+    S_OK
+}
+
+pub fn edp_write_false_hr(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(out_va, 4u64, true) { return E_POINTER }
+    wr_u32(out_va, 0u32)
+    S_OK
+}
+
+pub fn edp_credential_create(
+    mut st: Win32T3CryptoSec2State,
+    svc_va: u64,
+    ident_va: u64,
+    key_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(svc) = read_wide_opt(svc_va) else { return E_INVALIDARG }
+    let .Some(ident) = read_wide_opt(ident_va) else { return E_INVALIDARG }
+    let val = read_wide_opt(key_va) ?? ""
+    st.fe_edp_creds.insert(fe_cred_key(svc, ident), move val)
+    S_OK
+}
+
+pub fn edp_credential_delete(
+    mut st: Win32T3CryptoSec2State,
+    svc_va: u64,
+    ident_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(svc) = read_wide_opt(svc_va) else { return E_INVALIDARG }
+    let .Some(ident) = read_wide_opt(ident_va) else { return E_INVALIDARG }
+    let _ = st.fe_edp_creds.remove(fe_cred_key(svc, ident))
+    S_OK
+}
+
+pub fn edp_credential_exists(
+    st: Win32T3CryptoSec2State,
+    svc_va: u64,
+    ident_va: u64,
+    pf_exists: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pf_exists, 4u64, true) { return E_POINTER }
+    let .Some(svc) = read_wide_opt(svc_va) else { return E_INVALIDARG }
+    let .Some(ident) = read_wide_opt(ident_va) else { return E_INVALIDARG }
+    let found = st.fe_edp_creds.contains_str(fe_cred_key(svc, ident))
+    wr_u32(pf_exists, if found { 1u32 } else { 0u32 })
+    S_OK
+}
+
+pub fn edp_credential_query(
+    mut st: Win32T3CryptoSec2State,
+    svc_va: u64,
+    ident_va: u64,
+    pp_val: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pp_val, 8u64, true) { return E_POINTER }
+    wr_u64(pp_val, 0u64)
+    let .Some(svc) = read_wide_opt(svc_va) else { return E_INVALIDARG }
+    let .Some(ident) = read_wide_opt(ident_va) else { return E_INVALIDARG }
+    let .Some(val) = st.fe_edp_creds.get_cloned_str(fe_cred_key(svc, ident)) else {
+        return HR_NOT_FOUND
+    }
+    let p = fe_alloc_wstr_z(mut st, val)
+    if p == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_val, p)
+    S_OK
+}
+
+pub fn edp_get_container_identity(
+    mut st: Win32T3CryptoSec2State,
+    file_va: u64,
+    pp_ident: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if file_va == 0u64 || !accessible_bytes(pp_ident, 8u64, true) { return E_INVALIDARG }
+    wr_u64(pp_ident, 0u64)
+    let .Some(name) = read_wide_opt(file_va) else { return E_INVALIDARG }
+    let key = fe_resolve_key(name)
+    let .Some(list) = st.fe_encrypted_files.get_cloned_str(key) else { return S_OK }
+    if list.is_empty() { return S_OK }
+    let p = fe_alloc_wstr_z(mut st, list[0u64])
+    if p == 0u64 { return E_OUTOFMEMORY }
+    wr_u64(pp_ident, p)
+    S_OK
+}

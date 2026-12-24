@@ -1,0 +1,1072 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptdll.rs and cryptdll/retail51.rs
+// (Windows x64 cryptdll.dll Kerberos crypto manager + Wine 12.0-rc2 cryptdll.spec;
+// Copyright the Wine project authors).
+
+/// `cryptdll.dll` registry (11 `.FnPtr` exports; `MD5{Init,Update,Final}` forward
+/// to `advapi32.dll`), guest-heap `KERB_ECRYPT` / `KERB_CHECKSUM` / `KERB_RNG`
+/// tables (16 + 16 + 1 builtins), non-cryptographic CRC-32, RFC 3961/3962
+/// composition helpers built on `win32_bcrypt.BcryptAppleFfi`, RNG callback,
+/// and all 16 builtin checksum callbacks (legacy MD4/DES delegate fail-closed
+/// through `CryptoSec2Host`).
+namespace win32_t3_crypto_sec_2
+
+pub const STATUS_KERB_ETYPE_NOT_SUPPORTED: i32 = -2146958527    // 0x8008_0341
+pub const STATUS_KERB_CHECKSUM_NOT_SUPPORTED: i32 = -2146958526 // 0x8008_0342
+
+pub const CD_MAX_CSYSTEMS: u64 = 23u64
+pub const CD_MAX_CHECKSUMS: u64 = 24u64
+pub const CD_MAX_RNGS: u64 = 4u64
+pub const CD_MAX_INPUT: u64 = 16u64 * 1024u64 * 1024u64
+pub const CD_ECRYPT_SIZE: u64 = 0x80u64
+pub const CD_CKSUM_SIZE: u64 = 0x40u64
+pub const CD_RNG_SIZE: u64 = 0x18u64
+
+priv const CSYSTEM_INTEGRITY_PROTECTED: u32 = 0x0000_0004u32
+
+// Checksum context kind codes
+pub const CK_CRC32: u8 = 0u8
+pub const CK_MD4: u8 = 1u8
+pub const CK_MD5: u8 = 2u8
+pub const CK_SHA1: u8 = 3u8
+pub const CK_HMAC_MD5: u8 = 4u8
+pub const CK_HMAC_SHA1_AES: u8 = 5u8
+pub const CK_DES_MAC: u8 = 6u8
+pub const CK_DES_MAC_EX2: u8 = 7u8
+pub const CK_MD25: u8 = 8u8
+pub const CK_MD5_DES8: u8 = 9u8
+
+// Crypt context kind codes
+pub const CR_AES: u8 = 0u8
+pub const CR_AES_PLAIN: u8 = 1u8
+pub const CR_RC4_HMAC: u8 = 2u8
+pub const CR_RC4_MD4: u8 = 3u8
+pub const CR_RC4_PLAIN: u8 = 4u8
+pub const CR_DES_MD5: u8 = 5u8
+pub const CR_DES_CRC: u8 = 6u8
+pub const CR_DES_PLAIN: u8 = 7u8
+
+// ---------------------------------------------------------------------------
+// Non-cryptographic CRC-32 & RFC 3961 / DES key parity helpers
+// ---------------------------------------------------------------------------
+
+pub fn cd_crc32_update(crc_in: u32, data: [u8]) -> u32 {
+    let crc = crc_in
+    for i in 0u64..data.len() {
+        crc ^= data[i].to_u32()
+        for _ in 0u64..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc >>= 1u32
+            }
+        }
+    }
+    crc
+}
+
+priv fn gcd64(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0u64 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    a
+}
+
+/// RFC 3961 Section 5.1 n-fold.
+pub fn cd_nfold(src: [u8], out_len: u64) -> Vec<u8> {
+    if src.is_empty() || out_len == 0u64 { return Vec.zeroed_u8(out_len) }
+    let in_len = src.len()
+    let in_bits = in_len * 8u64
+    let lcm_bytes = (in_len / gcd64(in_len, out_len)) * out_len
+    let expanded = Vec.zeroed_u8(lcm_bytes)
+    let copies = lcm_bytes / in_len
+    for k in 0u64..copies {
+        let rot = (13u64 * k) % in_bits
+        for j in 0u64..in_bits {
+            let sbit = (j + in_bits - rot) % in_bits
+            let sb = (src[sbit / 8u64] >> (7u64 - (sbit % 8u64)).to_u8()) & 1u8
+            if sb != 0u8 {
+                let dbit = k * in_bits + j
+                expanded[dbit / 8u64] |= 1u8 << (7u64 - (dbit % 8u64)).to_u8()
+            }
+        }
+    }
+    let acc = Vec.zeroed_u8(out_len)
+    let off: u64 = 0u64
+    while off < lcm_bytes {
+        let carry: u16 = 0u16
+        let rev: u64 = out_len
+        while rev > 0u64 {
+            let idx = rev - 1u64
+            let sum = acc[idx].to_u16() + expanded[off + idx].to_u16() + carry
+            acc[idx] = (sum & 0xFFu16).to_u8()
+            carry = sum >> 8u16
+            rev -= 1u64
+        }
+        while carry != 0u16 {
+            let r2: u64 = out_len
+            while r2 > 0u64 {
+                let idx = r2 - 1u64
+                let sum = acc[idx].to_u16() + carry
+                acc[idx] = (sum & 0xFFu16).to_u8()
+                carry = sum >> 8u16
+                if carry == 0u16 { break }
+                r2 -= 1u64
+            }
+        }
+        off += out_len
+    }
+    move acc
+}
+
+pub fn cd_nfold16(src: [u8]) -> [u8; 16] {
+    let v = cd_nfold(src, 16u64)
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = v[i] }
+    out
+}
+
+pub fn cd_aes_usage_constant(usage: u32, suffix: u8) -> [u8; 16] {
+    let raw: [u8; 5] = [
+        ((usage >> 24u32) & 0xFFu32).to_u8(),
+        ((usage >> 16u32) & 0xFFu32).to_u8(),
+        ((usage >> 8u32) & 0xFFu32).to_u8(),
+        (usage & 0xFFu32).to_u8(),
+        suffix,
+    ]
+    cd_nfold16(raw)
+}
+
+pub fn cd_aes_dk(base_key: [u8], c16: [u8; 16]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if base_key.len() != 16u64 && base_key.len() != 32u64 { return .None }
+    let derived: Vec<u8> = Vec.with_capacity(base_key.len())
+    let blk = c16
+    while derived.len() < base_key.len() {
+        let .Some(nb) = crypto_aes_ecb_block(true, base_key, blk) else { return .None }
+        blk = nb
+        vec_push_bytes(mut derived, blk)
+    }
+    .Some(vec_slice_copy(derived.view_of(), 0u64, base_key.len()))
+}
+
+pub fn cd_aes_cts_encrypt(
+    key: [u8],
+    iv: [u8; 16],
+    pt: [u8],
+) -> Option<(Vec<u8>, [u8; 16])> needs { win32_bcrypt.BcryptAppleFfi } {
+    let len = pt.len()
+    if len < 16u64 { return .None }
+    if len == 16u64 {
+        let blk: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { blk[i] = pt[i] ^ iv[i] }
+        let .Some(ct) = crypto_aes_ecb_block(true, key, blk) else { return .None }
+        return .Some((vec_from_slice(ct), ct))
+    }
+    let rem = len % 16u64
+    let last_len = if rem == 0u64 { 16u64 } else { rem }
+    let penult_off = len - last_len - 16u64
+    let out = Vec.zeroed_u8(len)
+    let chain = iv
+    let off: u64 = 0u64
+    while off < penult_off {
+        let blk: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { blk[i] = pt[off + i] ^ chain[i] }
+        let .Some(nb) = crypto_aes_ecb_block(true, key, blk) else { return .None }
+        chain = nb
+        for i in 0u64..16u64 { out[off + i] = chain[i] }
+        off += 16u64
+    }
+    let p_pen: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { p_pen[i] = pt[penult_off + i] ^ chain[i] }
+    let .Some(e_pen) = crypto_aes_ecb_block(true, key, p_pen) else { return .None }
+    let p_last: [u8; 16] = [0u8; 16]
+    for i in 0u64..last_len { p_last[i] = pt[penult_off + 16u64 + i] }
+    for i in 0u64..16u64 { p_last[i] ^= e_pen[i] }
+    let .Some(e_last) = crypto_aes_ecb_block(true, key, p_last) else { return .None }
+    for i in 0u64..16u64 { out[penult_off + i] = e_last[i] }
+    for i in 0u64..last_len { out[penult_off + 16u64 + i] = e_pen[i] }
+    .Some((move out, e_last))
+}
+
+pub fn cd_aes_cts_decrypt(
+    key: [u8],
+    iv: [u8; 16],
+    ct: [u8],
+) -> Option<(Vec<u8>, [u8; 16])> needs { win32_bcrypt.BcryptAppleFfi } {
+    let len = ct.len()
+    if len < 16u64 { return .None }
+    if len == 16u64 {
+        let blk: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { blk[i] = ct[i] }
+        let .Some(dec) = crypto_aes_ecb_block(false, key, blk) else { return .None }
+        let pt: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { pt[i] = dec[i] ^ iv[i] }
+        return .Some((vec_from_slice(pt), blk))
+    }
+    let rem = len % 16u64
+    let last_len = if rem == 0u64 { 16u64 } else { rem }
+    let penult_off = len - last_len - 16u64
+    let out = Vec.zeroed_u8(len)
+    let chain = iv
+    let off: u64 = 0u64
+    while off < penult_off {
+        let cblk: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 { cblk[i] = ct[off + i] }
+        let .Some(dec) = crypto_aes_ecb_block(false, key, cblk) else { return .None }
+        for i in 0u64..16u64 { out[off + i] = dec[i] ^ chain[i] }
+        chain = cblk
+        off += 16u64
+    }
+    let c_pen: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { c_pen[i] = ct[penult_off + i] }
+    let .Some(d_pen) = crypto_aes_ecb_block(false, key, c_pen) else { return .None }
+    for i in 0u64..last_len { out[penult_off + 16u64 + i] = d_pen[i] ^ ct[penult_off + 16u64 + i] }
+    let e_pen: [u8; 16] = [0u8; 16]
+    for i in 0u64..last_len { e_pen[i] = ct[penult_off + 16u64 + i] }
+    for i in last_len..16u64 { e_pen[i] = d_pen[i] }
+    let .Some(p_pen_raw) = crypto_aes_ecb_block(false, key, e_pen) else { return .None }
+    for i in 0u64..16u64 { out[penult_off + i] = p_pen_raw[i] ^ chain[i] }
+    .Some((move out, c_pen))
+}
+
+pub fn cd_des_cbc(
+    encrypt: bool,
+    key: [u8],
+    iv: [u8],
+    data: [u8],
+) -> Result<(Vec<u8>, Vec<u8>), i32> needs { CryptoSec2Host } {
+    if data.is_empty() { return .Ok(([], vec_from_slice(iv))) }
+    match CryptoSec2Host.des_crypt(encrypt, key, iv, data) {
+        .Some((out, niv)) => if niv.len() == 8u64 { .Ok((move out, move niv)) } else { .Err(STATUS_INTERNAL_ERROR) }
+        .None => .Err(STATUS_NOT_SUPPORTED)
+    }
+}
+
+pub fn cd_des_ecb(encrypt: bool, key: [u8], blk: [u8]) -> Result<Vec<u8>, i32> needs { CryptoSec2Host } {
+    let empty: [u8; 0] = []
+    match CryptoSec2Host.des_crypt(encrypt, key, empty, blk) {
+        .Some((out, _)) => if out.len() == 8u64 { .Ok(move out) } else { .Err(STATUS_INTERNAL_ERROR) }
+        .None => .Err(STATUS_NOT_SUPPORTED)
+    }
+}
+
+priv fn cd_popcount8(b_in: u8) -> u32 {
+    let b = b_in
+    let c: u32 = 0u32
+    while b != 0u8 {
+        c += (b & 1u8).to_u32()
+        b >>= 1u8
+    }
+    c
+}
+
+priv const DES_WEAK_LO: [u64; 16] = [
+    0x0101_0101_0101_0101u64
+    0xFEFE_FEFE_FEFE_FEFEu64
+    0x0E0E_0E0E_1F1F_1F1Fu64
+    0xF1F1_F1F1_E0E0_E0E0u64
+    0xFE01_FE01_FE01_FE01u64
+    0x01FE_01FE_01FE_01FEu64
+    0xF10E_F10E_E01F_E01Fu64
+    0x0EF1_0EF1_1FE0_1FE0u64
+    0xF101_F101_E001_E001u64
+    0x01F1_01F1_01E0_01E0u64
+    0xFE0E_FE0E_FE1F_FE1Fu64
+    0x0EFE_0EFE_1FFE_1FFEu64
+    0x0E01_0E01_1F01_1F01u64
+    0x010E_010E_011F_011Fu64
+    0xFEF1_FEF1_FEE0_FEE0u64
+    0xF1FE_F1FE_E0FE_E0FEu64
+]
+
+pub fn cd_des_is_weak_key(k: [u8]) -> bool {
+    if k.len() != 8u64 { return false }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 { v |= k[i].to_u64() << (i * 8u64) }
+    for i in 0u64..16u64 {
+        if DES_WEAK_LO[i] == v { return true }
+    }
+    false
+}
+
+pub fn cd_des_fix_key(move k: Vec<u8>) -> Vec<u8> {
+    if k.len() != 8u64 { return move k }
+    for i in 0u64..8u64 {
+        let top = k[i] & 0xFEu8
+        let odd = if (cd_popcount8(top) & 1u32) == 0u32 { 1u8 } else { 0u8 }
+        k[i] = top | odd
+    }
+    if cd_des_is_weak_key(k.view_of()) {
+        k[7u64] ^= 0xF0u8
+    }
+    move k
+}
+
+priv fn cd_reverse_7bits(b: u8) -> u8 {
+    let v = b & 0x7Fu8
+    let r: u8 = 0u8
+    for _ in 0u64..7u64 {
+        r = (r << 1u8) | (v & 1u8)
+        v >>= 1u8
+    }
+    r
+}
+
+pub fn cd_mit_des_string_to_key(data: [u8]) -> Result<Vec<u8>, i32> needs { CryptoSec2Host } {
+    let plen = if data.is_empty() { 8u64 } else { (data.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64 }
+    let padded = Vec.zeroed_u8(plen)
+    for i in 0u64..data.len() { padded[i] = data[i] }
+    let temp = Vec.zeroed_u8(8u64)
+    let fwd = true
+    let off: u64 = 0u64
+    while off < plen {
+        if fwd {
+            for i in 0u64..8u64 { temp[i] ^= (padded[off + i] & 0x7Fu8) << 1u8 }
+        } else {
+            for i in 0u64..8u64 { temp[7u64 - i] ^= cd_reverse_7bits(padded[off + i]) << 1u8 }
+        }
+        fwd = !fwd
+        off += 8u64
+    }
+    let fixed = cd_des_fix_key(move temp)
+    let iv = vec_from_slice(fixed.view_of())
+    let (enc, _) = match cd_des_cbc(true, fixed.view_of(), iv.view_of(), padded.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let tail = vec_slice_copy(enc.view_of(), enc.len() - 8u64, enc.len())
+    .Ok(cd_des_fix_key(move tail))
+}
+
+// ---------------------------------------------------------------------------
+// Handle allocation, active RNG, and builtin table initialization
+// ---------------------------------------------------------------------------
+
+pub fn cd_next_handle(mut st: Win32T3CryptoSec2State) -> u32 {
+    let h = st.cd_next_handle
+    st.cd_next_handle = wrapping_add_u32(h, 1u32)
+    if st.cd_next_handle == 0u32 { st.cd_next_handle = 1u32 }
+    h
+}
+
+pub fn cd_is_valid_callback(st: Win32T3CryptoSec2State, addr: u64) -> bool needs { CryptoSec2Host } {
+    if addr == 0u64 { return false }
+    if internal_id_from_va_at(st.dispatch_base, st.dispatch_stride, addr) is .Some(id) {
+        if id >= INT_CD_FIRST && id < INT_CD_END { return true }
+    }
+    CryptoSec2Host.is_valid_callback(addr)
+}
+
+pub fn cd_rng_builtin_generate(
+    buf_va: u64,
+    len: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if len == 0u32 { return 1u64 }
+    let n = len.to_u64()
+    if n > CD_MAX_INPUT || !accessible_bytes(buf_va, n, true) { return 0u64 }
+    if CryptoSec2Host.det_entropy_fill(n) is .Some(det) {
+        if det.len() != n { return 0u64 }
+        wr_bytes(buf_va, det.view_of())
+        return 1u64
+    }
+    let .Some(rnd) = crypto_random_bytes(n) else { return 0u64 }
+    wr_bytes(buf_va, rnd.view_of())
+    1u64
+}
+
+pub fn cd_generate_random_bits(
+    mut st: Win32T3CryptoSec2State,
+    buf_va: u64,
+    len: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return 0u64 }
+    let n = len.to_u64()
+    if n > CD_MAX_INPUT || (n != 0u64 && !accessible_bytes(buf_va, n, true)) { return 0u64 }
+    if st.cd_rng_count == 0u64 { return 0u64 }
+    let cb = rd_u64(st.cd_rngs_va + (st.cd_rng_count - 1u64) * CD_RNG_SIZE + 0x10u64)
+    if cb == 0u64 { return 0u64 }
+    if cb == internal_token_at(st.dispatch_base, st.dispatch_stride, INT_CD_RNG_BUILTIN) {
+        return cd_rng_builtin_generate(buf_va, len)
+    }
+    if !CryptoSec2Host.is_valid_callback(cb) { return 0u64 }
+    let args: [u64; 2] = [buf_va, n]
+    let .Some(r) = CryptoSec2Host.call_guest(cb, args) else { return 0u64 }
+    r & 0xFFu64
+}
+
+pub fn cd_active_random_bytes(
+    mut st: Win32T3CryptoSec2State,
+    len: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if len == 0u64 { return .Ok([]) }
+    let tmp = state_heap_alloc(mut st, len, true)
+    if tmp == 0u64 { return .Err(STATUS_INTERNAL_ERROR) }
+    let ok = cd_generate_random_bits(mut st, tmp, low_u32(len))
+    if ok == 0u64 {
+        state_heap_free(mut st, tmp)
+        return .Err(STATUS_INTERNAL_ERROR)
+    }
+    let out = rd_bytes(tmp, len)
+    wr_zero(tmp, len)
+    state_heap_free(mut st, tmp)
+    .Ok(move out)
+}
+
+priv fn cd_tok(st: Win32T3CryptoSec2State, id: u32) -> u64 {
+    if id == 0xFFFF_FFFFu32 { return 0u64 }
+    internal_token_at(st.dispatch_base, st.dispatch_stride, id)
+}
+
+priv fn cd_write_ecrypt(
+    st: Win32T3CryptoSec2State,
+    idx: u64,
+    etype: i32,
+    bsize: u32,
+    exp_etype: i32,
+    ksize: u32,
+    size: u32,
+    pref_ck: i32,
+    attrs: u32,
+    name_va: u64,
+    cbs: [u32; 11],
+) needs { port_guest_mem.GuestMemSys } {
+    let va = st.cd_csystems_va + idx * CD_ECRYPT_SIZE
+    wr_i32(va + 0x00u64, etype)
+    wr_u32(va + 0x04u64, bsize)
+    wr_i32(va + 0x08u64, exp_etype)
+    wr_u32(va + 0x0Cu64, ksize)
+    wr_u32(va + 0x10u64, size)
+    wr_i32(va + 0x14u64, pref_ck)
+    wr_u32(va + 0x18u64, attrs)
+    wr_u32(va + 0x1Cu64, 0u32)
+    wr_u64(va + 0x20u64, name_va)
+    for i in 0u64..11u64 {
+        wr_u64(va + 0x28u64 + i * 8u64, cd_tok(st, cbs[i]))
+    }
+}
+
+priv fn cd_write_cksum(
+    st: Win32T3CryptoSec2State,
+    idx: u64,
+    ck_type: i32,
+    ck_size: u32,
+    attrs: u32,
+    init_id: u32,
+    init_ex_id: u32,
+    init_ex2_id: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let va = st.cd_checksums_va + idx * CD_CKSUM_SIZE
+    wr_i32(va + 0x00u64, ck_type)
+    wr_u32(va + 0x04u64, ck_size)
+    wr_u32(va + 0x08u64, attrs)
+    wr_u32(va + 0x0Cu64, 0u32)
+    wr_u64(va + 0x10u64, cd_tok(st, init_id))
+    wr_u64(va + 0x18u64, cd_tok(st, INT_CD_CK_SUM))
+    wr_u64(va + 0x20u64, cd_tok(st, INT_CD_CK_FINALIZE))
+    wr_u64(va + 0x28u64, cd_tok(st, INT_CD_CK_FINISH))
+    wr_u64(va + 0x30u64, cd_tok(st, init_ex_id))
+    wr_u64(va + 0x38u64, cd_tok(st, init_ex2_id))
+}
+
+pub fn cd_ensure_init(mut st: Win32T3CryptoSec2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.cd_ready { return true }
+    let cs_va = state_heap_alloc(mut st, CD_MAX_CSYSTEMS * CD_ECRYPT_SIZE, true)
+    let ck_va = state_heap_alloc(mut st, CD_MAX_CHECKSUMS * CD_CKSUM_SIZE, true)
+    let rg_va = state_heap_alloc(mut st, CD_MAX_RNGS * CD_RNG_SIZE, true)
+    if cs_va == 0u64 || ck_va == 0u64 || rg_va == 0u64 { return false }
+    st.cd_csystems_va = cs_va
+    st.cd_checksums_va = ck_va
+    st.cd_rngs_va = rg_va
+
+    let n_a256 = alloc_wstr_pinned(mut st, "Kerberos AES256-CTS-HMAC-SHA1-96")
+    let n_a128 = alloc_wstr_pinned(mut st, "Kerberos AES128-CTS-HMAC-SHA1-96")
+    let n_a256p = alloc_wstr_pinned(mut st, "Kerberos AES256-CTS-HMAC-SHA1-96-PLAIN")
+    let n_a128p = alloc_wstr_pinned(mut st, "Kerberos AES128-CTS-HMAC-SHA1-96-PLAIN")
+    let n_rc4h = alloc_wstr_pinned(mut st, "RSADSI RC4-HMAC")
+    let n_rc4m = alloc_wstr_pinned(mut st, "RSADSI RC4-MD4")
+    let n_rc4 = alloc_wstr_pinned(mut st, "RSADSI RC4")
+    let n_rc4e = alloc_wstr_pinned(mut st, "RSADSI RC4-EXP")
+    let n_dmd5 = alloc_wstr_pinned(mut st, "Kerberos DES-CBC-MD5")
+    let n_dcrc = alloc_wstr_pinned(mut st, "Kerberos DES-CBC-CRC")
+    let n_dpln = alloc_wstr_pinned(mut st, "Kerberos DES-Plain")
+    let z = 0xFFFF_FFFFu32
+    let fin = INT_CD_CRYPT_FINISH
+
+    cd_write_ecrypt(st, 0u64, 18i32, 1u32, 18i32, 32u32, 28u32, 16i32, 0x0Du32, n_a256,
+        [INT_CD_AES_INIT, INT_CD_AES_ENCRYPT, INT_CD_AES_DECRYPT, fin, INT_CD_AES256_HASH_PW, INT_CD_AES256_RAND_KEY, INT_CD_AES_CONTROL_UNSUP, z, z, INT_CD_AES_PRF, INT_CD_AES_PRF_PLUS])
+    cd_write_ecrypt(st, 1u64, 17i32, 1u32, 17i32, 16u32, 28u32, 15i32, 0x0Du32, n_a128,
+        [INT_CD_AES_INIT, INT_CD_AES_ENCRYPT, INT_CD_AES_DECRYPT, fin, INT_CD_AES128_HASH_PW, INT_CD_AES128_RAND_KEY, INT_CD_AES_CONTROL_UNSUP, z, z, INT_CD_AES_PRF, INT_CD_AES_PRF_PLUS])
+    cd_write_ecrypt(st, 2u64, 23i32, 1u32, 24i32, 16u32, 24u32, 2i32, 0x04u32, n_rc4h,
+        [INT_CD_RC4_HMAC_INIT, INT_CD_RC4_ENCRYPT, INT_CD_RC4_DECRYPT, fin, INT_CD_RC4_HASH_PW, INT_CD_RC4_RAND_KEY, INT_CD_RC4_CONTROL, z, z, INT_CD_RC4_PRF, INT_CD_RC4_PRF_PLUS])
+    cd_write_ecrypt(st, 3u64, -133i32, 1u32, -135i32, 16u32, 24u32, 2i32, 0x04u32, n_rc4h,
+        [INT_CD_RC4_HMAC_OLD_INIT, INT_CD_RC4_ENCRYPT, INT_CD_RC4_DECRYPT, fin, INT_CD_RC4_HASH_PW, INT_CD_RC4_RAND_KEY, INT_CD_RC4_CONTROL, z, z, z, z])
+    cd_write_ecrypt(st, 4u64, -128i32, 1u32, 0i32, 16u32, 24u32, 2i32, 0x04u32, n_rc4m,
+        [INT_CD_RC4_MD4_INIT, INT_CD_RC4_ENCRYPT, INT_CD_RC4_DECRYPT, fin, INT_CD_RC4_HASH_PW, INT_CD_RC4_MD4_RAND_KEY, INT_CD_RC4_CONTROL, z, z, z, z])
+    cd_write_ecrypt(st, 5u64, 3i32, 8u32, 3i32, 8u32, 24u32, 7i32, 0x07u32, n_dmd5,
+        [INT_CD_DES_MD5_INIT, INT_CD_DES_ENCRYPT, INT_CD_DES_DECRYPT, fin, INT_CD_DES_HASH_PW, INT_CD_DES_RAND_KEY, INT_CD_DES_CONTROL, z, z, INT_CD_DES_PRF, INT_CD_DES_PRF_PLUS])
+    cd_write_ecrypt(st, 6u64, 1i32, 8u32, 1i32, 8u32, 24u32, 1i32, 0x07u32, n_dcrc,
+        [INT_CD_DES_CRC_INIT, INT_CD_DES_ENCRYPT, INT_CD_DES_DECRYPT, fin, INT_CD_DES_HASH_PW, INT_CD_DES_RAND_KEY, INT_CD_DES_CONTROL, z, z, INT_CD_DES_PRF, INT_CD_DES_PRF_PLUS])
+    cd_write_ecrypt(st, 7u64, -140i32, 1u32, -141i32, 16u32, 0u32, 2i32, 0x00u32, n_rc4,
+        [INT_CD_RC4_PLAIN_INIT, INT_CD_RC4_ENCRYPT, INT_CD_RC4_DECRYPT, fin, INT_CD_RC4_HASH_PW, INT_CD_RC4_RAND_KEY, INT_CD_RC4_CONTROL, z, z, z, z])
+    cd_write_ecrypt(st, 8u64, -141i32, 1u32, -141i32, 16u32, 0u32, 2i32, 0x02u32, n_rc4e,
+        [INT_CD_RC4_PLAIN_EXP_INIT, INT_CD_RC4_ENCRYPT, INT_CD_RC4_DECRYPT, fin, INT_CD_RC4_HASH_PW, INT_CD_RC4_RAND_KEY, INT_CD_RC4_CONTROL, z, z, z, z])
+    cd_write_ecrypt(st, 9u64, 24i32, 1u32, 24i32, 16u32, 24u32, 2i32, 0x06u32, n_rc4h,
+        [INT_CD_RC4_HMAC_EXP_INIT, INT_CD_RC4_ENCRYPT, INT_CD_RC4_DECRYPT, fin, INT_CD_RC4_HASH_PW, INT_CD_RC4_RAND_KEY, INT_CD_RC4_CONTROL, z, z, INT_CD_RC4_PRF, INT_CD_RC4_PRF_PLUS])
+    cd_write_ecrypt(st, 10u64, -135i32, 1u32, -135i32, 16u32, 24u32, 2i32, 0x06u32, n_rc4h,
+        [INT_CD_RC4_HMAC_OLD_EXP_INIT, INT_CD_RC4_ENCRYPT, INT_CD_RC4_DECRYPT, fin, INT_CD_RC4_HASH_PW, INT_CD_RC4_RAND_KEY, INT_CD_RC4_CONTROL, z, z, z, z])
+    cd_write_ecrypt(st, 11u64, -134i32, 1u32, -136i32, 16u32, 0u32, 2i32, 0x00u32, n_rc4,
+        [INT_CD_RC4_PLAIN_INIT, INT_CD_RC4_ENCRYPT, INT_CD_RC4_DECRYPT, fin, INT_CD_RC4_HASH_PW, INT_CD_RC4_RAND_KEY, INT_CD_RC4_CONTROL, z, z, z, z])
+    cd_write_ecrypt(st, 12u64, -136i32, 1u32, -136i32, 16u32, 0u32, 2i32, 0x02u32, n_rc4e,
+        [INT_CD_RC4_PLAIN_EXP_INIT, INT_CD_RC4_ENCRYPT, INT_CD_RC4_DECRYPT, fin, INT_CD_RC4_HASH_PW, INT_CD_RC4_RAND_KEY, INT_CD_RC4_CONTROL, z, z, z, z])
+    cd_write_ecrypt(st, 13u64, -132i32, 8u32, -132i32, 8u32, 0u32, 1i32, 0x03u32, n_dpln,
+        [INT_CD_DES_PLAIN_INIT, INT_CD_DES_ENCRYPT, INT_CD_DES_DECRYPT, fin, INT_CD_DES_HASH_PW, INT_CD_DES_RAND_KEY, INT_CD_DES_CONTROL, z, z, z, z])
+    cd_write_ecrypt(st, 14u64, -149i32, 16u32, -149i32, 32u32, 0u32, 16i32, 0x09u32, n_a256p,
+        [INT_CD_AES_PLAIN_INIT, z, z, fin, INT_CD_AES256_HASH_PW, INT_CD_AES256_RAND_KEY, INT_CD_AES_PLAIN_CONTROL, INT_CD_AES_PLAIN_ENCRYPT, INT_CD_AES_PLAIN_DECRYPT, z, z])
+    cd_write_ecrypt(st, 15u64, -148i32, 16u32, -148i32, 16u32, 0u32, 15i32, 0x09u32, n_a128p,
+        [INT_CD_AES_PLAIN_INIT, z, z, fin, INT_CD_AES128_HASH_PW, INT_CD_AES128_RAND_KEY, INT_CD_AES_PLAIN_CONTROL, INT_CD_AES_PLAIN_ENCRYPT, INT_CD_AES_PLAIN_DECRYPT, z, z])
+    st.cd_csystem_count = 16u64
+
+    let ni = INT_CD_CK_NOT_IMPL
+    cd_write_cksum(st, 0u64, -137i32, 16u32, 0x02u32, ni, INT_CD_CK_HMAC_MD5_OLD_INIT_EX, z)
+    cd_write_cksum(st, 1u64, -138i32, 16u32, 0x02u32, ni, INT_CD_CK_HMAC_MD5_INIT_EX, z)
+    cd_write_cksum(st, 2u64, 2i32, 16u32, 0x00u32, INT_CD_CK_MD4_INIT, INT_CD_CK_MD4_INIT_EX, z)
+    cd_write_cksum(st, 3u64, 7i32, 16u32, 0x00u32, INT_CD_CK_MD5_INIT, INT_CD_CK_MD5_INIT_EX, z)
+    cd_write_cksum(st, 4u64, 1i32, 4u32, 0x00u32, INT_CD_CK_CRC32_INIT, INT_CD_CK_CRC32_INIT_EX, z)
+    cd_write_cksum(st, 5u64, -134i32, 8u32, 0x02u32, ni, INT_CD_CK_MD25_INIT_EX, z)
+    cd_write_cksum(st, 6u64, -135i32, 8u32, 0x02u32, ni, INT_CD_CK_MD5_DES8_INIT_EX, z)
+    cd_write_cksum(st, 7u64, -133i32, 8u32, 0x02u32, ni, INT_CD_CK_DES_MAC_ZERO_INIT_EX, z)
+    cd_write_cksum(st, 8u64, -132i32, 4u32, 0x00u32, INT_CD_CK_REAL_CRC32_INIT, INT_CD_CK_REAL_CRC32_INIT_EX, z)
+    cd_write_cksum(st, 9u64, 4i32, 16u32, 0x02u32, ni, ni, INT_CD_CK_DES_MAC_INIT_EX2)
+    cd_write_cksum(st, 10u64, 5i32, 8u32, 0x02u32, ni, INT_CD_CK_DES_MAC_K_INIT_EX, z)
+    cd_write_cksum(st, 11u64, 15i32, 12u32, 0x02u32, ni, INT_CD_CK_AES_KC_INIT_EX, z)
+    cd_write_cksum(st, 12u64, 16i32, 12u32, 0x02u32, ni, INT_CD_CK_AES_KC_INIT_EX, z)
+    cd_write_cksum(st, 13u64, -150i32, 12u32, 0x02u32, ni, INT_CD_CK_AES_KI_INIT_EX, z)
+    cd_write_cksum(st, 14u64, -151i32, 12u32, 0x02u32, ni, INT_CD_CK_AES_KI_INIT_EX, z)
+    cd_write_cksum(st, 15u64, -131i32, 20u32, 0x01u32, INT_CD_CK_SHA1_INIT, INT_CD_CK_SHA1_INIT_EX, z)
+    st.cd_checksum_count = 16u64
+
+    wr_u32(rg_va + 0x00u64, 1u32)
+    wr_u32(rg_va + 0x04u64, 1u32)
+    wr_u64(rg_va + 0x08u64, 0u64)
+    wr_u64(rg_va + 0x10u64, cd_tok(st, INT_CD_RNG_BUILTIN))
+    st.cd_rng_count = 1u64
+    st.cd_ready = true
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Public cryptdll.dll APIs (11 exports)
+// ---------------------------------------------------------------------------
+
+pub fn cd_register_csystem(
+    mut st: Win32T3CryptoSec2State,
+    entry_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return STATUS_INTERNAL_ERROR }
+    let .Some(raw) = read_checked_bytes(entry_va, CD_ECRYPT_SIZE, CD_ECRYPT_SIZE) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let name_ptr = rd_u64(entry_va + 0x20u64)
+    if name_ptr != 0u64 && !accessible_bytes(name_ptr, 2u64, false) {
+        return STATUS_INVALID_PARAMETER
+    }
+    for i in 0u64..11u64 {
+        let slot = rd_u64(entry_va + 0x28u64 + i * 8u64)
+        if slot != 0u64 && !cd_is_valid_callback(st, slot) { return STATUS_INVALID_PARAMETER }
+    }
+    if st.cd_csystem_count >= CD_MAX_CSYSTEMS { return STATUS_INSUFFICIENT_RESOURCES }
+    wr_bytes(st.cd_csystems_va + st.cd_csystem_count * CD_ECRYPT_SIZE, raw.view_of())
+    st.cd_csystem_count += 1u64
+    STATUS_SUCCESS
+}
+
+pub fn cd_build_vect(
+    mut st: Win32T3CryptoSec2State,
+    count_va: u64,
+    arr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return STATUS_INTERNAL_ERROR }
+    if !accessible_bytes(count_va, 4u64, true) { return STATUS_INVALID_PARAMETER }
+    let cnt = st.cd_csystem_count
+    if arr_va != 0u64 && cnt > 0u64 {
+        if !accessible_bytes(arr_va, cnt * 4u64, true) { return STATUS_INVALID_PARAMETER }
+        for i in 0u64..cnt {
+            wr_i32(arr_va + i * 4u64, rd_i32(st.cd_csystems_va + i * CD_ECRYPT_SIZE))
+        }
+    }
+    wr_u32(count_va, low_u32(cnt))
+    STATUS_SUCCESS
+}
+
+pub fn cd_build_integrity_vect(
+    mut st: Win32T3CryptoSec2State,
+    count_va: u64,
+    arr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return STATUS_INTERNAL_ERROR }
+    if !accessible_bytes(count_va, 4u64, true) { return STATUS_INVALID_PARAMETER }
+    let in_cap = rd_u32(count_va).to_u64()
+    let matches: Vec<i32> = []
+    for i in 0u64..st.cd_csystem_count {
+        let base = st.cd_csystems_va + i * CD_ECRYPT_SIZE
+        if (rd_u32(base + 0x18u64) & CSYSTEM_INTEGRITY_PROTECTED) != 0u32 {
+            matches.push(rd_i32(base))
+        }
+    }
+    let found = matches.len()
+    if arr_va != 0u64 {
+        if in_cap < found { return STATUS_BUFFER_TOO_SMALL }
+        if found > 0u64 {
+            if !accessible_bytes(arr_va, found * 4u64, true) { return STATUS_INVALID_PARAMETER }
+            for i in 0u64..found { wr_i32(arr_va + i * 4u64, matches[i]) }
+        }
+    }
+    wr_u32(count_va, low_u32(found))
+    STATUS_SUCCESS
+}
+
+pub fn cd_locate_csystem(
+    mut st: Win32T3CryptoSec2State,
+    etype: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return STATUS_INTERNAL_ERROR }
+    if !accessible_bytes(out_va, 8u64, true) { return STATUS_INVALID_PARAMETER }
+    let rev = st.cd_csystem_count
+    while rev > 0u64 {
+        let idx = rev - 1u64
+        let ptr = st.cd_csystems_va + idx * CD_ECRYPT_SIZE
+        if rd_i32(ptr) == etype {
+            wr_u64(out_va, ptr)
+            return STATUS_SUCCESS
+        }
+        rev -= 1u64
+    }
+    STATUS_KERB_ETYPE_NOT_SUPPORTED
+}
+
+priv fn cd_has_etype(st: Win32T3CryptoSec2State, et: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..st.cd_csystem_count {
+        if rd_i32(st.cd_csystems_va + i * CD_ECRYPT_SIZE) == et { return true }
+    }
+    false
+}
+
+pub fn cd_find_common_csystem(
+    mut st: Win32T3CryptoSec2State,
+    client_count: u32,
+    client_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return STATUS_INTERNAL_ERROR }
+    if !write_checked_i32(out_va, 0i32) { return STATUS_INVALID_PARAMETER }
+    if client_count == 0u32 { return STATUS_KERB_ETYPE_NOT_SUPPORTED }
+    let .Some(bytes) = checked_mul64(client_count.to_u64(), 4u64) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(raw) = read_checked_bytes(client_va, bytes, CD_MAX_INPUT) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    for i in 0u64..client_count.to_u64() {
+        let cand = (slice_u32_le(raw.view_of(), i * 4u64) ?? 0u32).cast_signed()
+        if cd_has_etype(st, cand) {
+            wr_i32(out_va, cand)
+            return STATUS_SUCCESS
+        }
+    }
+    STATUS_KERB_ETYPE_NOT_SUPPORTED
+}
+
+pub fn cd_find_common_csystem_with_key(
+    mut st: Win32T3CryptoSec2State,
+    client_count: u32,
+    client_va: u64,
+    server_count: u32,
+    server_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return STATUS_INTERNAL_ERROR }
+    if !write_checked_i32(out_va, 0i32) { return STATUS_INVALID_PARAMETER }
+    if client_count == 0u32 || server_count == 0u32 { return STATUS_KERB_ETYPE_NOT_SUPPORTED }
+    let .Some(cb) = checked_mul64(client_count.to_u64(), 4u64) else { return STATUS_INVALID_PARAMETER }
+    let .Some(sb) = checked_mul64(server_count.to_u64(), 4u64) else { return STATUS_INVALID_PARAMETER }
+    let .Some(rc) = read_checked_bytes(client_va, cb, CD_MAX_INPUT) else { return STATUS_INVALID_PARAMETER }
+    let .Some(rs) = read_checked_bytes(server_va, sb, CD_MAX_INPUT) else { return STATUS_INVALID_PARAMETER }
+    let srv: Set<i32> = Set.new()
+    for i in 0u64..server_count.to_u64() {
+        let _ = srv.insert((slice_u32_le(rs.view_of(), i * 4u64) ?? 0u32).cast_signed())
+    }
+    for i in 0u64..client_count.to_u64() {
+        let cand = (slice_u32_le(rc.view_of(), i * 4u64) ?? 0u32).cast_signed()
+        if srv.contains(cand) && cd_has_etype(st, cand) {
+            wr_i32(out_va, cand)
+            return STATUS_SUCCESS
+        }
+    }
+    STATUS_KERB_ETYPE_NOT_SUPPORTED
+}
+
+pub fn cd_register_rng(
+    mut st: Win32T3CryptoSec2State,
+    entry_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return 0u64 }
+    let .Some(raw) = read_checked_bytes(entry_va, CD_RNG_SIZE, CD_RNG_SIZE) else { return 0u64 }
+    let init_cb = rd_u64(entry_va + 0x08u64)
+    let gen_cb = rd_u64(entry_va + 0x10u64)
+    if !cd_is_valid_callback(st, gen_cb) { return 0u64 }
+    if init_cb != 0u64 && !cd_is_valid_callback(st, init_cb) { return 0u64 }
+    if st.cd_rng_count >= CD_MAX_RNGS { return 0u64 }
+    wr_bytes(st.cd_rngs_va + st.cd_rng_count * CD_RNG_SIZE, raw.view_of())
+    st.cd_rng_count += 1u64
+    1u64
+}
+
+pub fn cd_locate_rng(
+    mut st: Win32T3CryptoSec2State,
+    rng_type: u32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return 0u64 }
+    if !accessible_bytes(out_va, 8u64, true) { return 0u64 }
+    for i in 0u64..st.cd_rng_count {
+        let ptr = st.cd_rngs_va + i * CD_RNG_SIZE
+        if rd_u32(ptr) == rng_type {
+            wr_u64(out_va, ptr)
+            return 1u64
+        }
+    }
+    wr_u64(out_va, 0u64)
+    0u64
+}
+
+pub fn cd_register_checksum(
+    mut st: Win32T3CryptoSec2State,
+    entry_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return STATUS_INTERNAL_ERROR }
+    let .Some(raw) = read_checked_bytes(entry_va, CD_CKSUM_SIZE, CD_CKSUM_SIZE) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    for i in 0u64..6u64 {
+        let slot = rd_u64(entry_va + 0x10u64 + i * 8u64)
+        if slot != 0u64 && !cd_is_valid_callback(st, slot) { return STATUS_INVALID_PARAMETER }
+    }
+    if st.cd_checksum_count >= CD_MAX_CHECKSUMS { return STATUS_INSUFFICIENT_RESOURCES }
+    wr_bytes(st.cd_checksums_va + st.cd_checksum_count * CD_CKSUM_SIZE, raw.view_of())
+    st.cd_checksum_count += 1u64
+    STATUS_SUCCESS
+}
+
+pub fn cd_locate_checksum(
+    mut st: Win32T3CryptoSec2State,
+    ck_type: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !cd_ensure_init(mut st) { return STATUS_INTERNAL_ERROR }
+    if !accessible_bytes(out_va, 8u64, true) { return STATUS_INVALID_PARAMETER }
+    let rev = st.cd_checksum_count
+    while rev > 0u64 {
+        let idx = rev - 1u64
+        let ptr = st.cd_checksums_va + idx * CD_CKSUM_SIZE
+        if rd_i32(ptr) == ck_type {
+            wr_u64(out_va, ptr)
+            return STATUS_SUCCESS
+        }
+        rev -= 1u64
+    }
+    STATUS_KERB_CHECKSUM_NOT_SUPPORTED
+}
+
+// ---------------------------------------------------------------------------
+// Builtin KERB_CHECKSUM callbacks (all 16 checksum types)
+// ---------------------------------------------------------------------------
+
+priv fn cd_store_cksum(
+    mut st: Win32T3CryptoSec2State,
+    move ctx: CdCheckSumCtx,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(out_va, 8u64, true) { return STATUS_INVALID_PARAMETER }
+    let h = cd_next_handle(mut st)
+    wr_u64(out_va, h.to_u64())
+    st.cd_cksums.insert(h, move ctx)
+    STATUS_SUCCESS
+}
+
+priv fn cd_empty_cksum(kind: u8) -> CdCheckSumCtx {
+    CdCheckSumCtx { kind, crc_state: 0u32, final_invert: false, key: [], key_xor: [], confounder: [], iv: [], data: [] }
+}
+
+pub fn cd_ck_init_simple(
+    mut st: Win32T3CryptoSec2State,
+    kind: u8,
+    crc_init: u32,
+    invert: bool,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let c = cd_empty_cksum(kind)
+    c.crc_state = crc_init
+    c.final_invert = invert
+    cd_store_cksum(mut st, move c, out_va)
+}
+
+pub fn cd_ck_hmac_md5_init_ex(
+    mut st: Win32T3CryptoSec2State,
+    key_va: u64,
+    key_len: u32,
+    usage: u32,
+    old_mode: bool,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    let .Some(rk) = read_checked_bytes(key_va, key_len.to_u64(), CD_MAX_INPUT) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let k = if old_mode {
+        move rk
+    } else {
+        let label = std.bytes.Bytes.new()
+        label.push_str("signaturekey")
+        label.push_byte(0u8)
+        let lv = std.bytes.Bytes.into_vec(move label)
+        let .Some(ks) = crypto_hmac(.Md5, rk.view_of(), lv.view_of()) else {
+            return STATUS_INTERNAL_ERROR
+        }
+        move ks
+    }
+    let c = cd_empty_cksum(CK_HMAC_MD5)
+    c.key = move k
+    vec_push_u32_le(mut c.data, usage)
+    cd_store_cksum(mut st, move c, out_va)
+}
+
+pub fn cd_ck_aes_init_ex(
+    mut st: Win32T3CryptoSec2State,
+    key_va: u64,
+    key_len: u32,
+    usage: u32,
+    suffix: u8,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if key_len != 16u32 && key_len != 32u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(rk) = read_checked_bytes(key_va, key_len.to_u64(), 32u64) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let derived = if usage == 0u32 {
+        move rk
+    } else {
+        let .Some(dk) = cd_aes_dk(rk.view_of(), cd_aes_usage_constant(usage, suffix)) else {
+            return STATUS_INTERNAL_ERROR
+        }
+        move dk
+    }
+    let c = cd_empty_cksum(CK_HMAC_SHA1_AES)
+    c.key = move derived
+    cd_store_cksum(mut st, move c, out_va)
+}
+
+pub fn cd_ck_des_mac_init_ex(
+    mut st: Win32T3CryptoSec2State,
+    key_va: u64,
+    key_len: u32,
+    zero_iv: bool,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if key_len != 8u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(rk) = read_checked_bytes(key_va, 8u64, 8u64) else { return STATUS_INVALID_PARAMETER }
+    let c = cd_empty_cksum(CK_DES_MAC)
+    c.iv = if zero_iv { Vec.zeroed_u8(8u64) } else { vec_from_slice(rk.view_of()) }
+    c.key = move rk
+    cd_store_cksum(mut st, move c, out_va)
+}
+
+pub fn cd_ck_des_mac_init_ex2(
+    mut st: Win32T3CryptoSec2State,
+    key_va: u64,
+    key_len: u32,
+    verify_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if key_len != 8u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(rk) = read_checked_bytes(key_va, 8u64, 8u64) else { return STATUS_INVALID_PARAMETER }
+    let kx = vec_from_slice(rk.view_of())
+    for i in 0u64..8u64 { kx[i] ^= 0xF0u8 }
+    let conf = if verify_va != 0u64 {
+        let .Some(ec) = read_checked_bytes(verify_va, 8u64, 8u64) else { return STATUS_INVALID_PARAMETER }
+        match cd_des_ecb(false, kx.view_of(), ec.view_of()) {
+            .Ok(v) => move v
+            .Err(e) => return e
+        }
+    } else {
+        match cd_active_random_bytes(mut st, 8u64) {
+            .Ok(v) => move v
+            .Err(e) => return e
+        }
+    }
+    let ziv = Vec.zeroed_u8(8u64)
+    let (_, niv) = match cd_des_cbc(true, rk.view_of(), ziv.view_of(), conf.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let c = cd_empty_cksum(CK_DES_MAC_EX2)
+    c.key = move rk
+    c.key_xor = move kx
+    c.confounder = move conf
+    c.iv = move niv
+    cd_store_cksum(mut st, move c, out_va)
+}
+
+pub fn cd_ck_md25_init_ex(
+    mut st: Win32T3CryptoSec2State,
+    key_va: u64,
+    key_len: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if key_len != 8u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(rk) = read_checked_bytes(key_va, 8u64, 8u64) else { return STATUS_INVALID_PARAMETER }
+    let c = cd_empty_cksum(CK_MD25)
+    c.key = move rk
+    cd_store_cksum(mut st, move c, out_va)
+}
+
+pub fn cd_ck_md5_des8_init_ex(
+    mut st: Win32T3CryptoSec2State,
+    key_va: u64,
+    key_len: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if key_len != 8u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(rk) = read_checked_bytes(key_va, 8u64, 8u64) else { return STATUS_INVALID_PARAMETER }
+    let rev = Vec.zeroed_u8(8u64)
+    for i in 0u64..8u64 { rev[i] = rk[7u64 - i] }
+    let ziv = Vec.zeroed_u8(8u64)
+    let zeros = Vec.zeroed_u8(16u64)
+    let (seed, _) = match cd_des_cbc(true, rev.view_of(), ziv.view_of(), zeros.view_of()) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let c = cd_empty_cksum(CK_MD5_DES8)
+    c.data = move seed
+    cd_store_cksum(mut st, move c, out_va)
+}
+
+pub fn cd_ck_sum(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    size: u32,
+    buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(input) = read_checked_bytes(buf_va, size.to_u64(), CD_MAX_INPUT) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if ctx_h == 0u64 || ctx_h > 0xFFFF_FFFFu64 { return STATUS_INVALID_PARAMETER }
+    let hid = low_u32(ctx_h)
+    let .Some(c) = st.cd_cksums.remove(hid) else { return STATUS_INVALID_PARAMETER }
+    let rc = STATUS_SUCCESS
+    if c.kind == CK_CRC32 {
+        c.crc_state = cd_crc32_update(c.crc_state, input.view_of())
+    } else if c.kind == CK_DES_MAC || c.kind == CK_DES_MAC_EX2 {
+        if !input.is_empty() {
+            let plen = (input.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+            let padded = Vec.zeroed_u8(plen)
+            for i in 0u64..input.len() { padded[i] = input[i] }
+            match cd_des_cbc(true, c.key.view_of(), c.iv.view_of(), padded.view_of()) {
+                .Ok((_, niv)) => c.iv = move niv
+                .Err(e) => rc = e
+            }
+        }
+    } else {
+        vec_push_bytes(mut c.data, input.view_of())
+    }
+    st.cd_cksums.insert(hid, move c)
+    rc
+}
+
+pub fn cd_ck_finalize(
+    st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if ctx_h == 0u64 || ctx_h > 0xFFFF_FFFFu64 { return STATUS_INVALID_PARAMETER }
+    let .Some(c) = st.cd_cksums.get_view(low_u32(ctx_h)) else { return STATUS_INVALID_PARAMETER }
+    let digest: Vec<u8> = match c.kind {
+        CK_CRC32 => {
+            let v = if c.final_invert { c.crc_state ^ 0xFFFF_FFFFu32 } else { c.crc_state }
+            vec_from_slice(u32_le_bytes(v))
+        }
+        CK_MD4 => {
+            let .Some(d) = CryptoSec2Host.md4_hash(c.data.view_of()) else { return STATUS_NOT_SUPPORTED }
+            move d
+        }
+        CK_MD5 => {
+            let .Some(d) = crypto_hash(.Md5, c.data.view_of()) else { return STATUS_INTERNAL_ERROR }
+            move d
+        }
+        CK_SHA1 => {
+            let .Some(d) = crypto_hash(.Sha1, c.data.view_of()) else { return STATUS_INTERNAL_ERROR }
+            move d
+        }
+        CK_HMAC_MD5 => {
+            let .Some(inner) = crypto_hash(.Md5, c.data.view_of()) else { return STATUS_INTERNAL_ERROR }
+            let .Some(mac) = crypto_hmac(.Md5, c.key.view_of(), inner.view_of()) else {
+                return STATUS_INTERNAL_ERROR
+            }
+            move mac
+        }
+        CK_HMAC_SHA1_AES => {
+            let .Some(mac) = crypto_hmac(.Sha1, c.key.view_of(), c.data.view_of()) else {
+                return STATUS_INTERNAL_ERROR
+            }
+            vec_slice_copy(mac.view_of(), 0u64, 12u64)
+        }
+        CK_DES_MAC => vec_from_slice(c.iv.view_of())
+        CK_DES_MAC_EX2 => {
+            let comb: Vec<u8> = Vec.with_capacity(16u64)
+            vec_push_bytes(mut comb, c.confounder.view_of())
+            vec_push_bytes(mut comb, c.iv.view_of())
+            let ziv = Vec.zeroed_u8(8u64)
+            match cd_des_cbc(true, c.key_xor.view_of(), ziv.view_of(), comb.view_of()) {
+                .Ok((v, _)) => move v
+                .Err(e) => return e
+            }
+        }
+        CK_MD25 => {
+            let .Some(md) = crypto_hash(.Md5, c.data.view_of()) else { return STATUS_INTERNAL_ERROR }
+            let ziv = Vec.zeroed_u8(8u64)
+            match cd_des_cbc(true, c.key.view_of(), ziv.view_of(), md.view_of()) {
+                .Ok((v, _)) => vec_slice_copy(v.view_of(), 8u64, 16u64)
+                .Err(e) => return e
+            }
+        }
+        _ => {
+            let .Some(md) = crypto_hash(.Md5, c.data.view_of()) else { return STATUS_INTERNAL_ERROR }
+            vec_slice_copy(md.view_of(), 0u64, 8u64)
+        }
+    }
+    if !write_checked_bytes(out_va, digest.view_of()) { return STATUS_INVALID_PARAMETER }
+    STATUS_SUCCESS
+}
+
+pub fn cd_ck_finish(
+    mut st: Win32T3CryptoSec2State,
+    ctx_ptr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if !accessible_bytes(ctx_ptr_va, 8u64, true) { return STATUS_INVALID_PARAMETER }
+    let h = rd_u64(ctx_ptr_va)
+    if h != 0u64 && h <= 0xFFFF_FFFFu64 {
+        if st.cd_cksums.remove(low_u32(h)) is .Some(c) {
+            let k = move c.key
+            let kx = move c.key_xor
+            win32_bcrypt.secure_zero(mut k)
+            win32_bcrypt.secure_zero(mut kx)
+        }
+    }
+    wr_u64(ctx_ptr_va, 0u64)
+    STATUS_SUCCESS
+}

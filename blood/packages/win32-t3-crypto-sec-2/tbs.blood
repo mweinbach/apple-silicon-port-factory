@@ -1,0 +1,837 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/tbs.rs, tbs/digest611.rs, and
+// tbs/retail.rs (Wine 12.0-rc2 dlls/tbs/{tbs.spec,tbs.c} and include/tbs.h;
+// Copyright 2021 Alex Henrie and the Wine project authors).
+
+/// `tbs.dll`: TPM Base Services (18 `impl` exports; 3 `stub` rows remain on
+/// `wine12_exports.tsv`). Implements TPM-absent TBS APIs, cached `GetDeviceID*`
+/// reads via `CryptoSec2Host.reg_query_hklm_values`, `Tbsi_ShaHash` via
+/// `win32_bcrypt.BcryptAppleFfi`, WBCL TPM 1.2 / TPM 2.0 Crypto-Agile event log
+/// parsing (`Tbsi_FilterLog`), and SIPA `0xC0010004` trust-point attestation
+/// blob assembly with PCR 0..23 replay (`Tbsi_Create_Attestation_From_Log`).
+namespace win32_t3_crypto_sec_2
+
+pub const TBS_E_BAD_PARAMETER: u32 = 0x8028_4002u32
+pub const TBS_E_INVALID_OUTPUT_POINTER: u32 = 0x8028_4003u32
+pub const TBS_E_INVALID_CONTEXT: u32 = 0x8028_4004u32
+pub const TBS_E_INVALID_CONTEXT_PARAM: u32 = 0x8028_4007u32
+pub const TBS_E_TPM_NOT_FOUND: u32 = 0x8028_400Fu32
+
+priv const STATUS_WIN32_INVALID_DATA: i32 = -1073283059      // 0xC007_000D
+priv const STATUS_WIN32_NOT_SUPPORTED: i32 = -1073283022     // 0xC007_0032
+priv const STATUS_WIN32_INVALID_PARAMETER: i32 = -1073282985 // 0xC007_0057
+
+priv const EV_NO_ACTION: u32 = 0x0000_0003u32
+priv const EV_EFI_HCRTM_EVENT: u32 = 0x8000_0010u32
+priv const PCR_NO_ACTION_SIPA: u32 = 0xFFFF_FFFFu32
+priv const SIPA_TRUSTPOINT_AGG: u32 = 0xC001_0004u32
+priv const SIPA_REC_QUOTE: u32 = 0x8008_0001u32
+priv const SIPA_REC_SIGNATURE: u32 = 0x8008_0002u32
+priv const SIPA_REC_KEY_NAME: u32 = 0x8008_0003u32
+priv const SIPA_REC_KEY_HASH: u32 = 0x8008_0004u32
+
+priv const TPM_ALG_SHA1: u16 = 0x0004u16
+priv const TPM_ALG_SHA256: u16 = 0x000Bu16
+priv const TPM_ALG_SHA384: u16 = 0x000Cu16
+priv const TPM_ALG_SHA512: u16 = 0x000Du16
+priv const TPM_ALG_SM3_256: u16 = 0x0012u16
+priv const TPM_ALG_SHA3_256: u16 = 0x0027u16
+priv const TPM_ALG_SHA3_384: u16 = 0x0028u16
+priv const TPM_ALG_SHA3_512: u16 = 0x0029u16
+
+priv const PCR_COUNT: u64 = 24u64
+priv const PCR_MASK_ATTESTATION: u32 = 0x0000_F77Fu32
+priv const PCP_ATTESTATION_MAGIC: u32 = 0x5344_4150u32
+
+// ---------------------------------------------------------------------------
+// Base TPM-absent TBS APIs
+// ---------------------------------------------------------------------------
+
+priv fn tbs_invalid_out(va: u64, sz: u64) -> bool needs { CryptoSec2Host } {
+    va == 0u64 || !accessible_bytes(va, sz, true)
+}
+
+pub fn tbs_context_create(
+    params_va: u64,
+    ph_ctx: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if tbs_invalid_out(ph_ctx, 8u64) { return TBS_E_INVALID_OUTPUT_POINTER }
+    let status = if params_va == 0u64 {
+        TBS_E_TPM_NOT_FOUND
+    } else if !accessible_bytes(params_va, 4u64, false) {
+        TBS_E_BAD_PARAMETER
+    } else {
+        let v = rd_u32(params_va)
+        if v == 1u32 || v == 2u32 { TBS_E_TPM_NOT_FOUND } else { TBS_E_INVALID_CONTEXT_PARAM }
+    }
+    wr_u64(ph_ctx, 0u64)
+    status
+}
+
+pub fn tbs_submit_command(res_len_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if tbs_invalid_out(res_len_va, 4u64) { return TBS_E_INVALID_OUTPUT_POINTER }
+    wr_u32(res_len_va, 0u32)
+    TBS_E_TPM_NOT_FOUND
+}
+
+pub fn tbs_get_device_info(size: u32, info_va: u64) -> u32 needs { CryptoSec2Host } {
+    if size == 0u32 && info_va == 0u64 { return TBS_E_TPM_NOT_FOUND }
+    if info_va == 0u64 || size < 16u32 || !accessible_bytes(info_va, 16u64, true) {
+        return TBS_E_BAD_PARAMETER
+    }
+    TBS_E_TPM_NOT_FOUND
+}
+
+pub fn tbs_get_owner_auth(auth: u32, size_va: u64) -> u32 needs { CryptoSec2Host } {
+    if tbs_invalid_out(size_va, 4u64) { return TBS_E_INVALID_OUTPUT_POINTER }
+    if !((auth >= 1u32 && auth <= 4u32) || auth == 12u32 || auth == 13u32) {
+        return TBS_E_BAD_PARAMETER
+    }
+    TBS_E_INVALID_CONTEXT
+}
+
+pub fn tbs_get_tcg_log(size_va: u64) -> u32 needs { CryptoSec2Host } {
+    if tbs_invalid_out(size_va, 4u64) { return TBS_E_INVALID_OUTPUT_POINTER }
+    TBS_E_INVALID_CONTEXT
+}
+
+pub fn tbs_phys_presence(input_va: u64, len: u32, size_va: u64) -> u32 needs { CryptoSec2Host } {
+    if tbs_invalid_out(size_va, 4u64) { return TBS_E_INVALID_OUTPUT_POINTER }
+    if input_va == 0u64 || len == 0u32 { return TBS_E_BAD_PARAMETER }
+    TBS_E_INVALID_CONTEXT
+}
+
+pub fn tbs_get_tcg_log_ex(kind: u32, size_va: u64) -> u32 needs { CryptoSec2Host } {
+    if tbs_invalid_out(size_va, 4u64) { return TBS_E_INVALID_OUTPUT_POINTER }
+    if kind > 5u32 { return TBS_E_BAD_PARAMETER }
+    TBS_E_TPM_NOT_FOUND
+}
+
+pub fn tbs_get_tcg_logs(
+    next_va: u64,
+    out_va: u64,
+    size: u32,
+    res_va: u64,
+    flags: u32,
+) -> u32 needs { CryptoSec2Host } {
+    if tbs_invalid_out(res_va, 4u64)
+        || (next_va != 0u64 && tbs_invalid_out(next_va, 4u64))
+        || (out_va == 0u64 && size != 0u32)
+        || (flags & 0xFFFF_FFFEu32) != 0u32
+    {
+        return TBS_E_BAD_PARAMETER
+    }
+    TBS_E_TPM_NOT_FOUND
+}
+
+// ---------------------------------------------------------------------------
+// Cached WindowsAIKHash reads (`digest611`: GetDeviceID*)
+// ---------------------------------------------------------------------------
+
+priv fn tbs_read_cached_digest(check_backing: bool, backing_cap: u64) -> Result<Vec<u8>, i32>
+    needs { CryptoSec2Host }
+{
+    let key = "System\\CurrentControlSet\\Services\\TPM\\WMI"
+    let vals = if check_backing {
+        let names: [str; 3] = ["WindowsAIKHash", "WindowsAIKPub", "TpmBackedDeviceID"]
+        CryptoSec2Host.reg_query_hklm_values(key, names)
+    } else {
+        let names: [str; 1] = ["WindowsAIKHash"]
+        CryptoSec2Host.reg_query_hklm_values(key, names)
+    }
+    let hash: Vec<u8> = if vals.is_empty() {
+        return .Err(E_NOTIMPL)
+    } else {
+        match vals.get_view(0u64) {
+            .Some(.Missing) | .None => return .Err(E_NOTIMPL)
+            .Some(.Present { reg_type, data }) => {
+                if reg_type != 3u32 { return .Err(hresult_from_win32(ERROR_UNSUPPORTED_TYPE)) }
+                vec_from_slice(data.view_of())
+            }
+        }
+    }
+    if hash.is_empty() || hash.len() > 4096u64 {
+        return .Err(hresult_from_win32(ERROR_INVALID_DATA))
+    }
+    if check_backing && backing_cap >= hash.len() && vals.len() >= 3u64 {
+        match vals.get_view(1u64) {
+            .Some(.Missing) | .None => {}
+            .Some(.Present { reg_type, .. }) => {
+                if reg_type == 3u32 { return .Err(E_NOTIMPL) }
+                return .Err(hresult_from_win32(ERROR_UNSUPPORTED_TYPE))
+            }
+        }
+        match vals.get_view(2u64) {
+            .Some(.Missing) | .None => {}
+            .Some(.Present { reg_type, data }) => {
+                if reg_type != 4u32 { return .Err(hresult_from_win32(ERROR_UNSUPPORTED_TYPE)) }
+                if data.len() > 4u64 { return .Err(hresult_from_win32(ERROR_MORE_DATA)) }
+                for i in 0u64..data.len() {
+                    if data[i] != 0u8 { return .Err(E_NOTIMPL) }
+                }
+            }
+        }
+    }
+    .Ok(move hash)
+}
+
+priv fn tbs_publish3(
+    a0: u64, d0: [u8],
+    a1: u64, d1: [u8],
+    a2: u64, d2: [u8],
+    status: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let spans: Vec<(u64, u64)> = []
+    if a0 != 0u64 { spans.push((a0, d0.len())) }
+    if a1 != 0u64 { spans.push((a1, d1.len())) }
+    if a2 != 0u64 { spans.push((a2, d2.len())) }
+    if !outputs_disjoint_valid(spans.view_of()) { return E_INVALIDARG }
+    if a0 != 0u64 { wr_bytes(a0, d0) }
+    if a1 != 0u64 { wr_bytes(a1, d1) }
+    if a2 != 0u64 { wr_bytes(a2, d2) }
+    status
+}
+
+pub fn tbs_get_device_id_with_timeout(
+    buf_va: u64,
+    size: u32,
+    used_va: u64,
+    prot_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if used_va == 0u64 { return E_INVALIDARG }
+    let check_backing = buf_va != 0u64 && prot_va != 0u64
+    let hash = match tbs_read_cached_digest(check_backing, size.to_u64()) {
+        .Ok(h) => move h
+        .Err(hr) => return hr
+    }
+    let cnt = u32_le_bytes(low_u32(hash.len()))
+    let empty: [u8; 0] = []
+    if buf_va == 0u64 || size.to_u64() < hash.len() {
+        return tbs_publish3(used_va, cnt, 0u64, empty, 0u64, empty, if buf_va == 0u64 { S_OK } else { HR_INSUFFICIENT_BUFFER })
+    }
+    let z4: [u8; 4] = [0u8; 4]
+    tbs_publish3(used_va, cnt, buf_va, hash.view_of(), prot_va, z4, S_OK)
+}
+
+pub fn tbs_get_device_id_string(
+    buf_va: u64,
+    count: u32,
+    used_va: u64,
+    prot_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let z4: [u8; 4] = [0u8; 4]
+    let z2: [u8; 2] = [0u8; 2]
+    let hash = match tbs_read_cached_digest(prot_va != 0u64, std.u64.MAX) {
+        .Ok(h) => move h
+        .Err(hr) => return tbs_publish3(used_va, z4, buf_va, z2, prot_va, z4, hr)
+    }
+    let text_units = ((hash.len() + 2u64) / 3u64) * 4u64 + 1u64
+    if buf_va == 0u64 && count.to_u64() >= text_units { return E_INVALIDARG }
+    let bytes: Vec<u8> = []
+    let status = if count.to_u64() >= text_units {
+        let enc = base64_encode(hash.view_of())
+        bytes = win32_rt_base.utf8_to_utf16le_z(enc)
+        S_OK
+    } else {
+        if buf_va != 0u64 {
+            bytes.push(0u8)
+            bytes.push(0u8)
+        }
+        if buf_va == 0u64 || count == 0u32 { S_OK } else { HR_INSUFFICIENT_BUFFER }
+    }
+    let cnt = u32_le_bytes(low_u32(text_units))
+    tbs_publish3(used_va, cnt, buf_va, bytes.view_of(), prot_va, z4, status)
+}
+
+// ---------------------------------------------------------------------------
+// `Tbsi_ShaHash` (backed by `win32_bcrypt.BcryptAppleFfi`)
+// ---------------------------------------------------------------------------
+
+pub fn tbs_sha_hash(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    let alg_va = a.rcx
+    let secret_va = a.rdx
+    let secret_len = low_u32(a.r8)
+    let input_va = a.r9
+    let input_len = low_u32(a.arg(4u64))
+    let out_va = a.arg(5u64)
+    let out_len = low_u32(a.arg(6u64))
+    let res_len_va = a.arg(7u64)
+    let .Some(alg_s) = read_wide_strict(alg_va, 16u64) else { return STATUS_INVALID_PARAMETER }
+    let alg = match alg_s {
+        "SHA1" => DigestAlg.Sha1
+        "SHA256" => DigestAlg.Sha256
+        "SHA384" => DigestAlg.Sha384
+        _ => return STATUS_INVALID_PARAMETER
+    }
+    if !accessible_bytes(res_len_va, 4u64, true) { return STATUS_INVALID_PARAMETER }
+    let has_secret = secret_va != 0u64 && secret_len != 0u32
+    let secret: Vec<u8> = if has_secret {
+        let .Some(sb) = read_checked_bytes(secret_va, secret_len.to_u64(), 64u64 * 1024u64 * 1024u64) else {
+            return STATUS_INVALID_PARAMETER
+        }
+        move sb
+    } else {
+        []
+    }
+    let dlen = alg.len().to_u32()
+    if out_va == 0u64 || out_len == 0u32 {
+        wr_u32(res_len_va, dlen)
+        return STATUS_SUCCESS
+    }
+    if out_len < dlen {
+        wr_u32(res_len_va, dlen)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if out_len != dlen || !accessible_bytes(out_va, dlen.to_u64(), true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(input) = read_checked_bytes(input_va, input_len.to_u64(), 64u64 * 1024u64 * 1024u64) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let digest = if has_secret {
+        crypto_hmac(alg, secret.view_of(), input.view_of())
+    } else {
+        crypto_hash(alg, input.view_of())
+    }
+    let .Some(d) = move digest else { return STATUS_INTERNAL_ERROR }
+    wr_bytes(out_va, d.view_of())
+    wr_u32(res_len_va, dlen)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// WBCL TPM 1.2 / TPM 2.0 parser, `Tbsi_FilterLog`, attestation replay
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct WbclEvent {
+    raw_start: u64
+    raw_end: u64
+    pcr_index: u32
+    event_type: u32
+    has_digest: bool
+    dig_start: u64
+    dig_end: u64
+    data_start: u64
+    data_end: u64
+}
+
+priv struct ParsedWbcl {
+    log_format: u16
+    hash_alg: u16
+    digest_size: u16
+    events: Vec<WbclEvent>
+}
+
+priv fn wbcl_alg_bit(id: u16) -> u32 {
+    match id {
+        TPM_ALG_SHA1 => 0x01u32
+        TPM_ALG_SHA256 => 0x02u32
+        TPM_ALG_SHA384 => 0x04u32
+        TPM_ALG_SHA512 => 0x08u32
+        TPM_ALG_SM3_256 => 0x10u32
+        TPM_ALG_SHA3_256 => 0x20u32
+        TPM_ALG_SHA3_384 => 0x40u32
+        TPM_ALG_SHA3_512 => 0x80u32
+        _ => 0u32
+    }
+}
+
+priv fn wbcl_lookup_dsize(tbl: [(u16, u16)], id: u16) -> u64 {
+    for i in 0u64..tbl.len() {
+        if tbl[i].0 == id { return tbl[i].1.to_u64() }
+    }
+    20u64
+}
+
+priv fn wbcl_eq_sig16(log: [u8], off: u64, sig: str) -> bool {
+    if off + 16u64 > log.len() || sig.len() != 15u64 { return false }
+    for i in 0u64..15u64 {
+        if log[off + i] != sig.byte(i) { return false }
+    }
+    log[off + 15u64] == 0u8
+}
+
+priv fn wbcl_parse_sha1(log: [u8], off: u64) -> Option<(WbclEvent, u64)> {
+    let .Some(ds) = checked_add64(off, 32u64) else { return .None }
+    if ds > log.len() { return .None }
+    let pcr = slice_u32_le(log, off) ?? 0u32
+    let et = slice_u32_le(log, off + 4u64) ?? 0u32
+    let esz = (slice_u32_le(log, off + 28u64) ?? 0u32).to_u64()
+    let .Some(end) = checked_add64(ds, esz) else { return .None }
+    if end > log.len() { return .None }
+    .Some((WbclEvent {
+        raw_start: off, raw_end: end, pcr_index: pcr, event_type: et,
+        has_digest: true, dig_start: off + 8u64, dig_end: off + 28u64,
+        data_start: ds, data_end: end,
+    }, end))
+}
+
+priv fn wbcl_parse_agile(
+    log: [u8],
+    off: u64,
+    tbl: [(u16, u16)],
+    sel_alg: u16,
+    sel_dsz: u64,
+) -> Option<(WbclEvent, u64)> {
+    let .Some(min_len) = checked_add64(18u64, sel_dsz) else { return .None }
+    let .Some(min_end) = checked_add64(off, min_len) else { return .None }
+    if min_end > log.len() { return .None }
+    let pcr = slice_u32_le(log, off) ?? 0u32
+    let et = slice_u32_le(log, off + 4u64) ?? 0u32
+    let dcnt = (slice_u32_le(log, off + 8u64) ?? 0u32).to_u64()
+    if dcnt > 5u64 { return .None }
+    let pos = off + 12u64
+    let has_dig = false
+    let dstart: u64 = 0u64
+    let dend: u64 = 0u64
+    for _ in 0u64..dcnt {
+        let .Some(aid) = slice_u16_le(log, pos) else { return .None }
+        let .Some(p2) = checked_add64(pos, 2u64) else { return .None }
+        let dlen = wbcl_lookup_dsize(tbl, aid)
+        let .Some(np) = checked_add64(p2, dlen) else { return .None }
+        if np > log.len() { return .None }
+        if !has_dig && aid == sel_alg {
+            has_dig = true
+            dstart = p2
+            dend = np
+        }
+        pos = np
+    }
+    let .Some(esz32) = slice_u32_le(log, pos) else { return .None }
+    let .Some(ds) = checked_add64(pos, 4u64) else { return .None }
+    let .Some(end) = checked_add64(ds, esz32.to_u64()) else { return .None }
+    if end > log.len() { return .None }
+    .Some((WbclEvent {
+        raw_start: off, raw_end: end, pcr_index: pcr, event_type: et,
+        has_digest: has_dig, dig_start: dstart, dig_end: dend,
+        data_start: ds, data_end: end,
+    }, end))
+}
+
+priv fn wbcl_parse(log: [u8]) -> Result<ParsedWbcl, i32> {
+    if log.len() < 32u64 { return .Err(STATUS_WIN32_INVALID_PARAMETER) }
+    let .Some((first, after_first)) = wbcl_parse_sha1(log, 0u64) else {
+        return .Err(STATUS_WIN32_INVALID_DATA)
+    }
+    let fdlen = first.data_end - first.data_start
+    let is_spec = first.pcr_index == 0u32 && first.event_type == EV_NO_ACTION && fdlen >= 33u64
+        && (wbcl_eq_sig16(log, first.data_start, "Spec ID Event03")
+            || wbcl_eq_sig16(log, first.data_start, "Spec ID Event02"))
+    if !is_spec {
+        let evs: Vec<WbclEvent> = [first]
+        let off = after_first
+        while off < log.len() {
+            if evs.len() >= 65536u64 { return .Err(STATUS_WIN32_NOT_SUPPORTED) }
+            let .Some((ev, nxt)) = wbcl_parse_sha1(log, off) else {
+                return .Err(STATUS_WIN32_INVALID_DATA)
+            }
+            evs.push(ev)
+            off = nxt
+        }
+        return .Ok(ParsedWbcl { log_format: 1u16, hash_alg: TPM_ALG_SHA1, digest_size: 20u16, events: move evs })
+    }
+    let h = first.data_start
+    let minor = log[h + 0x14u64]
+    let major = log[h + 0x15u64]
+    if major < 1u8 || (major == 1u8 && minor < 2u8) { return .Err(STATUS_WIN32_NOT_SUPPORTED) }
+    let num_algs = (slice_u32_le(log, h + 0x18u64) ?? 0u32).to_u64()
+    if num_algs > 5u64 { return .Err(STATUS_WIN32_NOT_SUPPORTED) }
+    if fdlen < 0x1Cu64 + num_algs * 4u64 { return .Err(STATUS_WIN32_INVALID_DATA) }
+    let tbl: Vec<(u16, u16)> = []
+    let mask: u32 = 0u32
+    for i in 0u64..num_algs {
+        let aid = slice_u16_le(log, h + 0x1Cu64 + i * 4u64) ?? 0u16
+        let dsz = slice_u16_le(log, h + 0x1Eu64 + i * 4u64) ?? 0u16
+        if dsz == 0u16 { return .Err(STATUS_WIN32_INVALID_DATA) }
+        for j in 0u64..tbl.len() {
+            if tbl[j].0 == aid { return .Err(STATUS_WIN32_INVALID_DATA) }
+        }
+        mask |= wbcl_alg_bit(aid)
+        tbl.push((aid, dsz))
+    }
+    let (sel_alg, sel_dsz) = if (mask & 0x02u32) != 0u32 {
+        (TPM_ALG_SHA256, 32u16)
+    } else if (mask & 0x01u32) != 0u32 {
+        (TPM_ALG_SHA1, 20u16)
+    } else if (mask & 0x04u32) != 0u32 {
+        (TPM_ALG_SHA384, 48u16)
+    } else if (mask & 0x08u32) != 0u32 {
+        (TPM_ALG_SHA512, 64u16)
+    } else {
+        return .Err(STATUS_WIN32_NOT_SUPPORTED)
+    }
+    let .Some((fa, off0)) = wbcl_parse_agile(log, after_first, tbl.view_of(), sel_alg, sel_dsz.to_u64()) else {
+        return .Err(STATUS_WIN32_INVALID_DATA)
+    }
+    let evs: Vec<WbclEvent> = [fa]
+    let off = off0
+    while off < log.len() {
+        if evs.len() >= 65536u64 { return .Err(STATUS_WIN32_NOT_SUPPORTED) }
+        let .Some((ev, nxt)) = wbcl_parse_agile(log, off, tbl.view_of(), sel_alg, sel_dsz.to_u64()) else {
+            return .Err(STATUS_WIN32_INVALID_DATA)
+        }
+        evs.push(ev)
+        off = nxt
+    }
+    .Ok(ParsedWbcl { log_format: 2u16, hash_alg: sel_alg, digest_size: sel_dsz, events: move evs })
+}
+
+pub fn tbs_filter_log(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let in_va = a.rcx
+    let in_len = low_u32(a.rdx)
+    let pcr_mask = low_u32(a.r8)
+    let out_va = a.r9
+    let out_len = low_u32(a.arg(4u64))
+    let res_va = a.arg(5u64)
+    if in_va == 0u64 || in_len == 0u32 || pcr_mask == 0u32 || !write_checked_u32(res_va, 0u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(log) = read_checked_bytes(in_va, in_len.to_u64(), 64u64 * 1024u64 * 1024u64) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let parsed = match wbcl_parse(log.view_of()) {
+        .Ok(p) => move p
+        .Err(st) => return st
+    }
+    let needed: u32 = 0u32
+    for i in 0u64..parsed.events.len() {
+        if parsed.events.get_view(i) is .Some(ev) {
+            if ev.pcr_index < 24u32 && ((pcr_mask >> ev.pcr_index) & 1u32) != 0u32 {
+                let .Some(nxt) = checked_add32(needed, low_u32(ev.raw_end - ev.raw_start)) else {
+                    return STATUS_INVALID_PARAMETER
+                }
+                needed = nxt
+            }
+        }
+    }
+    if out_va == 0u64 || out_len == 0u32 {
+        wr_u32(res_va, needed)
+        return STATUS_SUCCESS
+    }
+    if out_len < needed {
+        wr_u32(res_va, needed)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if !accessible_bytes(out_va, out_len.to_u64(), true) { return STATUS_INVALID_PARAMETER }
+    let filt: Vec<u8> = Vec.with_capacity(needed.to_u64())
+    for i in 0u64..parsed.events.len() {
+        if parsed.events.get_view(i) is .Some(ev) {
+            if ev.pcr_index < 24u32 && ((pcr_mask >> ev.pcr_index) & 1u32) != 0u32 {
+                for j in ev.raw_start..ev.raw_end { filt.push(log[j]) }
+            }
+        }
+    }
+    wr_bytes(out_va, filt.view_of())
+    wr_u32(res_va, needed)
+    STATUS_SUCCESS
+}
+
+@derive(Copy, Eq, Show)
+priv struct MatchedTp {
+    key_name_off: u64
+    has_key_hash: bool
+    key_hash_off: u64
+    quote_start: u64
+    quote_end: u64
+    sig_start: u64
+    sig_end: u64
+}
+
+priv fn sipa_parse_record(
+    log: [u8],
+    start: u64,
+    end: u64,
+    has_wanted: bool,
+    wanted: [u16],
+) -> Result<Option<MatchedTp>, i32> {
+    let off = start
+    let has_kn = false
+    let kn_off: u64 = 0u64
+    let kn_units: Vec<u16> = []
+    let has_kh = false
+    let kh_off: u64 = 0u64
+    let has_q = false
+    let qs: u64 = 0u64
+    let qe: u64 = 0u64
+    let has_s = false
+    let ss: u64 = 0u64
+    let se: u64 = 0u64
+    while off < end {
+        if off + 8u64 > end { return .Err(STATUS_INVALID_PARAMETER) }
+        let rec = slice_u32_le(log, off) ?? 0u32
+        let len = (slice_u32_le(log, off + 4u64) ?? 0u32).to_u64()
+        let vs = off + 8u64
+        let .Some(ve) = checked_add64(vs, len) else { return .Err(STATUS_INVALID_PARAMETER) }
+        if ve > end { return .Err(STATUS_INVALID_PARAMETER) }
+        if rec == SIPA_REC_KEY_NAME {
+            if len > 0x206u64 || (len % 2u64) != 0u64 || len < 2u64
+                || log[ve - 2u64] != 0u8 || log[ve - 1u64] != 0u8
+            {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            kn_units = []
+            let p = vs
+            while p + 2u64 <= ve {
+                let u = slice_u16_le(log, p) ?? 0u16
+                if u == 0u16 { break }
+                kn_units.push(u)
+                p += 2u64
+            }
+            has_kn = true
+            kn_off = vs
+        } else if rec == SIPA_REC_KEY_HASH && len == 20u64 {
+            has_kh = true
+            kh_off = vs
+        } else if rec == SIPA_REC_QUOTE {
+            has_q = true
+            qs = vs
+            qe = ve
+        } else if rec == SIPA_REC_SIGNATURE {
+            has_s = true
+            ss = vs
+            se = ve
+        }
+        off = ve
+    }
+    if !has_kn || !has_q || !has_s { return .Ok(.None) }
+    if has_wanted {
+        if kn_units.len() != wanted.len() { return .Ok(.None) }
+        for i in 0u64..wanted.len() {
+            if kn_units[i] != wanted[i] { return .Ok(.None) }
+        }
+    }
+    .Ok(.Some(MatchedTp {
+        key_name_off: kn_off, has_key_hash: has_kh, key_hash_off: kh_off,
+        quote_start: qs, quote_end: qe, sig_start: ss, sig_end: se,
+    }))
+}
+
+priv fn sipa_find_trustpoint(
+    log: [u8],
+    events: [WbclEvent],
+    has_wanted: bool,
+    wanted: [u16],
+) -> Result<Option<MatchedTp>, i32> {
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.pcr_index != PCR_NO_ACTION_SIPA || ev.event_type != EV_NO_ACTION { continue }
+        let dlen = ev.data_end - ev.data_start
+        if dlen < 8u64 { continue }
+        if (slice_u32_le(log, ev.data_start) ?? 0u32) != SIPA_TRUSTPOINT_AGG { continue }
+        let osz = (slice_u32_le(log, ev.data_start + 4u64) ?? 0u32).to_u64()
+        if osz < 8u64 { continue }
+        let ob = ev.data_start + 8u64
+        let .Some(oe) = checked_add64(ob, osz) else { return .Err(STATUS_INVALID_PARAMETER) }
+        if oe > ev.data_end { return .Err(STATUS_INVALID_PARAMETER) }
+        let first_inner = slice_u32_le(log, ob) ?? 0u32
+        if first_inner != SIPA_TRUSTPOINT_AGG {
+            match sipa_parse_record(log, ob, oe, has_wanted, wanted) {
+                .Ok(.Some(m)) => return .Ok(.Some(m))
+                .Ok(.None) => {}
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            let subs: Vec<(u64, u64)> = []
+            let p = ob
+            while p < oe {
+                if p + 8u64 > oe { return .Err(STATUS_INVALID_PARAMETER) }
+                if (slice_u32_le(log, p) ?? 0u32) != SIPA_TRUSTPOINT_AGG {
+                    return .Err(STATUS_INVALID_PARAMETER)
+                }
+                let ssz = (slice_u32_le(log, p + 4u64) ?? 0u32).to_u64()
+                let ss = p + 8u64
+                let .Some(se) = checked_add64(ss, ssz) else { return .Err(STATUS_INVALID_PARAMETER) }
+                if se > oe { return .Err(STATUS_INVALID_PARAMETER) }
+                subs.push((ss, se))
+                p = se
+            }
+            if subs.is_empty() { return .Err(STATUS_INVALID_PARAMETER) }
+            for j in 0u64..subs.len() {
+                match sipa_parse_record(log, subs[j].0, subs[j].1, has_wanted, wanted) {
+                    .Ok(.Some(m)) => return .Ok(.Some(m))
+                    .Ok(.None) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn tbs_eq_prefix6(log: [u8], off: u64, end: u64, p: [u8; 6]) -> bool {
+    if end - off < 6u64 { return false }
+    for i in 0u64..6u64 {
+        if log[off + i] != p[i] { return false }
+    }
+    true
+}
+
+priv fn tbs_replay_pcrs(
+    log: [u8],
+    events: [WbclEvent],
+    hash_alg: u16,
+) -> Result<Vec<u8>, i32> needs { win32_bcrypt.BcryptAppleFfi } {
+    let (alg, dsz) = if hash_alg == TPM_ALG_SHA1 {
+        (DigestAlg.Sha1, 20u64)
+    } else if hash_alg == TPM_ALG_SHA256 {
+        (DigestAlg.Sha256, 32u64)
+    } else {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let pcrs = Vec.zeroed_u8(PCR_COUNT * dsz)
+    for i in (17u64 * dsz)..(23u64 * dsz) { pcrs[i] = 0xFFu8 }
+    let concat = Vec.zeroed_u8(dsz * 2u64)
+    for i in 0u64..events.len() {
+        let ev = events[i]
+        if ev.pcr_index >= 24u32 { continue }
+        let pcr = ev.pcr_index.to_u64()
+        if ev.event_type == EV_NO_ACTION {
+            if pcr == 0u64 && (ev.data_end - ev.data_start) == 17u64
+                && wbcl_eq_sig16(log, ev.data_start, "StartupLocality")
+            {
+                for b in 0u64..dsz { if pcrs[b] != 0u8 { return .Err(STATUS_UNSUCCESSFUL) } }
+                let loc = log[ev.data_start + 16u64]
+                if loc > 8u8 || ((0x109u32 >> loc.to_u32()) & 1u32) == 0u32 {
+                    return .Err(STATUS_UNSUCCESSFUL)
+                }
+                pcrs[dsz - 1u64] = loc
+            }
+            continue
+        }
+        if ev.event_type == EV_EFI_HCRTM_EVENT && pcr == 0u64 {
+            for b in 0u64..dsz { if pcrs[b] != 0u8 { return .Err(STATUS_UNSUCCESSFUL) } }
+            pcrs[dsz - 1u64] = 4u8
+        }
+        if !ev.has_digest || (ev.dig_end - ev.dig_start) != dsz {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        let poff = pcr * dsz
+        for j in 0u64..dsz {
+            concat[j] = pcrs[poff + j]
+            concat[dsz + j] = log[ev.dig_start + j]
+        }
+        let .Some(nd) = crypto_hash(alg, concat.view_of()) else { return .Err(STATUS_INTERNAL_ERROR) }
+        for j in 0u64..dsz { pcrs[poff + j] = nd[j] }
+    }
+    .Ok(move pcrs)
+}
+
+pub fn tbs_create_attestation_from_log(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    let in_va = a.rcx
+    let in_len = low_u32(a.rdx)
+    let kn_va = a.r8
+    let out_kn_va = a.r9
+    let out_kh_va = a.arg(4u64)
+    let out_blob_va = a.arg(5u64)
+    let out_blob_len = low_u32(a.arg(6u64))
+    let res_va = a.arg(7u64)
+    let flags = low_u32(a.arg(8u64))
+    if in_va == 0u64 || in_len == 0u32 || !accessible_bytes(res_va, 4u64, true) || (flags & 0xFFFF_FFFEu32) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let has_wanted = kn_va != 0u64
+    let wanted: Vec<u16> = if has_wanted {
+        let .Some(u) = read_wide_units_strict(kn_va, 260u64) else { return STATUS_INVALID_PARAMETER }
+        move u
+    } else {
+        []
+    }
+    let .Some(log) = read_checked_bytes(in_va, in_len.to_u64(), 64u64 * 1024u64 * 1024u64) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let parsed = match wbcl_parse(log.view_of()) {
+        .Ok(p) => move p
+        .Err(st) => return st
+    }
+    if parsed.hash_alg != TPM_ALG_SHA1 && parsed.hash_alg != TPM_ALG_SHA256 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let matched = match sipa_find_trustpoint(log.view_of(), parsed.events.view_of(), has_wanted, wanted.view_of()) {
+        .Ok(.Some(m)) => m
+        .Ok(.None) => return STATUS_INVALID_PARAMETER
+        .Err(st) => return st
+    }
+    let tpm12_pfx: [u8; 6] = [0x00u8, 0x36u8, 81u8, 85u8, 84u8, 50u8]
+    let tpm20_pfx: [u8; 6] = [0xFFu8, 84u8, 67u8, 71u8, 0x80u8, 0x18u8]
+    let platform: u32 = if tbs_eq_prefix6(log.view_of(), matched.quote_start, matched.quote_end, tpm12_pfx) {
+        1u32
+    } else if tbs_eq_prefix6(log.view_of(), matched.quote_start, matched.quote_end, tpm20_pfx) {
+        2u32
+    } else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let filt: Vec<WbclEvent> = []
+    let filt_len: u32 = 0u32
+    for i in 0u64..parsed.events.len() {
+        let ev = parsed.events[i]
+        if ev.pcr_index < 24u32 && ((PCR_MASK_ATTESTATION >> ev.pcr_index) & 1u32) != 0u32 {
+            let .Some(nxt) = checked_add32(filt_len, low_u32(ev.raw_end - ev.raw_start)) else {
+                return STATUS_INVALID_PARAMETER
+            }
+            filt_len = nxt
+            filt.push(ev)
+        }
+    }
+    let is_blob2 = platform == 2u32 && parsed.log_format == 2u16
+    let hdr_sz: u32 = if is_blob2 { 0x20u32 } else { 0x1Cu32 }
+    let cb_pcrs: u32 = 24u32 * parsed.digest_size.to_u32()
+    let cb_quote = low_u32(matched.quote_end - matched.quote_start)
+    let cb_sig = low_u32(matched.sig_end - matched.sig_start)
+    let .Some(t1) = checked_add32(hdr_sz, cb_pcrs) else { return STATUS_INVALID_PARAMETER }
+    let .Some(t2) = checked_add32(t1, cb_quote) else { return STATUS_INVALID_PARAMETER }
+    let .Some(t3) = checked_add32(t2, cb_sig) else { return STATUS_INVALID_PARAMETER }
+    let .Some(total) = checked_add32(t3, filt_len) else { return STATUS_INVALID_PARAMETER }
+    if out_blob_va == 0u64 || out_blob_len == 0u32 {
+        wr_u32(res_va, total)
+        return STATUS_SUCCESS
+    }
+    if out_blob_len < total {
+        wr_u32(res_va, total)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if out_kn_va != 0u64 {
+        let in_end = std.u64.saturating_add(in_va, in_len.to_u64())
+        let out_end = std.u64.saturating_add(out_blob_va, total.to_u64())
+        if out_blob_va < in_end && in_va < out_end { return STATUS_INVALID_PARAMETER }
+    }
+    if !accessible_bytes(out_blob_va, total.to_u64(), true) { return STATUS_INVALID_PARAMETER }
+    if out_kn_va != 0u64 && !accessible_bytes(out_kn_va, 8u64, true) { return STATUS_INVALID_PARAMETER }
+    if out_kh_va != 0u64 && matched.has_key_hash && !accessible_bytes(out_kh_va, 20u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let pcrs = match tbs_replay_pcrs(log.view_of(), filt.view_of(), parsed.hash_alg) {
+        .Ok(p) => move p
+        .Err(st) => return st
+    }
+    let blob: Vec<u8> = Vec.with_capacity(total.to_u64())
+    vec_push_u32_le(mut blob, PCP_ATTESTATION_MAGIC)
+    vec_push_u32_le(mut blob, platform)
+    vec_push_u32_le(mut blob, hdr_sz)
+    vec_push_u32_le(mut blob, cb_pcrs)
+    vec_push_u32_le(mut blob, cb_quote)
+    vec_push_u32_le(mut blob, cb_sig)
+    vec_push_u32_le(mut blob, filt_len)
+    if is_blob2 { vec_push_u32_le(mut blob, parsed.hash_alg.to_u32()) }
+    vec_push_bytes(mut blob, pcrs.view_of())
+    for i in matched.quote_start..matched.quote_end { blob.push(log[i]) }
+    for i in matched.sig_start..matched.sig_end { blob.push(log[i]) }
+    for i in 0u64..filt.len() {
+        let ev = filt[i]
+        for j in ev.raw_start..ev.raw_end { blob.push(log[j]) }
+    }
+    wr_bytes(out_blob_va, blob.view_of())
+    wr_u32(res_va, total)
+    if out_kn_va != 0u64 { wr_u64(out_kn_va, in_va + matched.key_name_off) }
+    if out_kh_va != 0u64 && matched.has_key_hash {
+        let kh = vec_slice_copy(log.view_of(), matched.key_hash_off, matched.key_hash_off + 20u64)
+        wr_bytes(out_kh_va, kh.view_of())
+    }
+    STATUS_SUCCESS
+}

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{amsi,cryptext,ctapi32}.rs
+// (Wine 11.23 dlls/{amsi,cryptext,ctapi32}/ and include/amsi.idl;
+// Copyright the Wine project authors).
+
+/// Implementations for `amsi.dll` (13 exports), `cryptext.dll` (30 exports),
+/// and `ctapi32.dll` (3 exports).
+namespace win32_t3_crypto_sec_2
+
+// ---------------------------------------------------------------------------
+// amsi.dll (13 exports)
+// ---------------------------------------------------------------------------
+
+pub const AMSI_RESULT_CLEAN: u32 = 0x0000u32
+pub const AMSI_RESULT_NOT_DETECTED: u32 = 0x0001u32
+
+priv fn amsi_next_id(mut st: Win32T3CryptoSec2State) -> u32 {
+    let id = st.next_amsi_id
+    st.next_amsi_id = wrapping_add_u32(id, 1u32)
+    if st.next_amsi_id == 0u32 { st.next_amsi_id = 1u32 }
+    id
+}
+
+pub fn amsi_initialize(
+    mut st: Win32T3CryptoSec2State,
+    app_name_va: u64,
+    out_ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if app_name_va == 0u64 || !accessible_bytes(out_ctx_va, 8u64, true) {
+        return E_INVALIDARG
+    }
+    let .Some(name) = read_wide_opt(app_name_va) else { return E_INVALIDARG }
+    let h = amsi_next_id(mut st)
+    st.amsi_contexts.insert(h, AmsiCtx { app_name: move name, sessions: Set.new() })
+    wr_u64(out_ctx_va, h.to_u64())
+    S_OK
+}
+
+pub fn amsi_uninitialize(mut st: Win32T3CryptoSec2State, ctx_h: u64) {
+    if ctx_h == 0u64 || ctx_h > 0xFFFF_FFFFu64 { return }
+    let _ = st.amsi_contexts.remove(low_u32(ctx_h))
+}
+
+pub fn amsi_open_session(
+    mut st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    out_sess_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if ctx_h == 0u64 || ctx_h > 0xFFFF_FFFFu64 || !accessible_bytes(out_sess_va, 8u64, true) {
+        return E_INVALIDARG
+    }
+    let cid = low_u32(ctx_h)
+    let .Some(ctx) = st.amsi_contexts.remove(cid) else { return E_INVALIDARG }
+    let sid = amsi_next_id(mut st)
+    let _ = ctx.sessions.insert(sid)
+    st.amsi_contexts.insert(cid, move ctx)
+    wr_u64(out_sess_va, sid.to_u64())
+    S_OK
+}
+
+pub fn amsi_close_session(mut st: Win32T3CryptoSec2State, ctx_h: u64, sess_h: u64) {
+    if ctx_h == 0u64 || ctx_h > 0xFFFF_FFFFu64 || sess_h == 0u64 || sess_h > 0xFFFF_FFFFu64 {
+        return
+    }
+    let cid = low_u32(ctx_h)
+    if st.amsi_contexts.remove(cid) is .Some(ctx) {
+        let _ = ctx.sessions.remove(low_u32(sess_h))
+        st.amsi_contexts.insert(cid, move ctx)
+    }
+}
+
+priv fn amsi_validate_ctx_session(st: Win32T3CryptoSec2State, ctx_h: u64, sess_h: u64) -> bool {
+    if ctx_h == 0u64 || ctx_h > 0xFFFF_FFFFu64 { return false }
+    let .Some(ctx) = st.amsi_contexts.get_view(low_u32(ctx_h)) else { return false }
+    if sess_h != 0u64 {
+        if sess_h > 0xFFFF_FFFFu64 || !ctx.sessions.contains(low_u32(sess_h)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn amsi_scan_buffer(
+    st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    buffer_va: u64,
+    length: u32,
+    _content_name: u64,
+    sess_h: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(result_va, 4u64, true) || (length > 0u32 && buffer_va == 0u64) {
+        return E_INVALIDARG
+    }
+    if !amsi_validate_ctx_session(st, ctx_h, sess_h) { return E_INVALIDARG }
+    wr_u32(result_va, if length == 0u32 { AMSI_RESULT_CLEAN } else { AMSI_RESULT_NOT_DETECTED })
+    S_OK
+}
+
+pub fn amsi_scan_string(
+    st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    string_va: u64,
+    _content_name: u64,
+    sess_h: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if string_va == 0u64 || !accessible_bytes(result_va, 4u64, true) { return E_INVALIDARG }
+    if !amsi_validate_ctx_session(st, ctx_h, sess_h) { return E_INVALIDARG }
+    wr_u32(result_va, AMSI_RESULT_NOT_DETECTED)
+    S_OK
+}
+
+pub fn amsi_uac_initialize(
+    mut st: Win32T3CryptoSec2State,
+    out_ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(out_ctx_va, 8u64, true) { return E_INVALIDARG }
+    let h = amsi_next_id(mut st)
+    let _ = st.amsi_uac_contexts.insert(h)
+    wr_u64(out_ctx_va, h.to_u64())
+    S_OK
+}
+
+pub fn amsi_uac_scan(
+    st: Win32T3CryptoSec2State,
+    ctx_h: u64,
+    req_va: u64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if ctx_h == 0u64 || ctx_h > 0xFFFF_FFFFu64 || req_va == 0u64
+        || !accessible_bytes(result_va, 4u64, true)
+    {
+        return E_INVALIDARG
+    }
+    if !st.amsi_uac_contexts.contains(low_u32(ctx_h)) { return E_INVALIDARG }
+    wr_u32(result_va, AMSI_RESULT_NOT_DETECTED)
+    S_OK
+}
+
+pub fn amsi_uac_uninitialize(mut st: Win32T3CryptoSec2State, ctx_h: u64) {
+    if ctx_h == 0u64 || ctx_h > 0xFFFF_FFFFu64 { return }
+    let _ = st.amsi_uac_contexts.remove(low_u32(ctx_h))
+}
+
+pub fn dll_get_class_object_not_avail(
+    ppv: u64,
+    null_is_e_pointer: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if ppv == 0u64 {
+        return if null_is_e_pointer { E_POINTER } else { CLASS_E_CLASSNOTAVAILABLE }
+    }
+    if accessible_bytes(ppv, 8u64, true) {
+        wr_u64(ppv, 0u64)
+    }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+// ---------------------------------------------------------------------------
+// cryptext.dll (30 exports)
+// ---------------------------------------------------------------------------
+
+pub fn cryptext_open_cer_w(
+    hwnd: u64,
+    filename_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(path) = read_wide_opt(filename_va) else { return S_OK }
+    CryptoSec2Host.cryptext_open_cer(hwnd, path)
+}
+
+pub fn cryptext_open_cer_a(
+    hwnd: u64,
+    filename_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(path) = read_ansi_opt(filename_va) else { return S_OK }
+    CryptoSec2Host.cryptext_open_cer(hwnd, path)
+}
+
+// ---------------------------------------------------------------------------
+// ctapi32.dll (3 exports)
+// ---------------------------------------------------------------------------
+
+pub const CT_OK: i8 = 0i8
+pub const CT_ERR_INVALID: i8 = -1i8
+pub const CT_ERR_CT: i8 = -8i8
+
+pub fn ct_init(_ctn: u16, _pn: u16) -> i8 {
+    CT_ERR_CT
+}
+
+pub fn ct_data(
+    _ctn: u16,
+    dad: u64,
+    sad: u64,
+    lenc: u16,
+    command: u64,
+    lenr: u64,
+    response: u64,
+) -> i8 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if lenr != 0u64 && accessible_bytes(lenr, 2u64, true) {
+        wr_u16(lenr, 0u16)
+    }
+    let _ = (dad, sad, lenc, command, response)
+    CT_ERR_INVALID
+}
+
+pub fn ct_close(_ctn: u16) -> i8 {
+    CT_ERR_INVALID
+}

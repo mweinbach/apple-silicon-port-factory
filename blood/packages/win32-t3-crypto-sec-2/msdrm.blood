@@ -1,0 +1,688 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msdrm.rs
+// (Wine 11.23 dlls/msdrm/; Copyright the Wine project authors).
+
+/// `msdrm.dll` core: constants, handle management, client version, environment,
+/// client & license storage sessions, activation checks, window protection,
+/// UTC time (via `CryptoSec2Host.system_time_utc`), Base64 encode/decode,
+/// certificate chains, unbound license parsing, and honest server/lockbox errors.
+namespace win32_t3_crypto_sec_2
+
+pub const DRMCLIENTSTRUCTVERSION: u32 = 1u32
+
+pub const DRM_ACTIVATE_MACHINE: u32 = 0x01u32
+pub const DRM_ACTIVATE_GROUPIDENTITY: u32 = 0x02u32
+
+pub const DRMENCODINGTYPE_STRING: u32 = 1u32
+pub const DRMENCODINGTYPE_UINT: u32 = 4u32
+
+pub const E_DRM_INVALID_LICENSE: i32 = -2147168512                // 0x8004_CF00
+pub const E_DRM_INFO_NOT_IN_LICENSE: i32 = -2147168511            // 0x8004_CF01
+pub const E_DRM_INVALID_VERSION: i32 = -2147168506                // 0x8004_CF06
+pub const E_DRM_INVALID_ENCODING_TYPE: i32 = -2147168505          // 0x8004_CF07
+pub const E_DRM_INFO_NOT_FOUND: i32 = -2147168495                 // 0x8004_CF11
+pub const E_DRM_INVALID_HANDLE: i32 = -2147168473                 // 0x8004_CF27
+pub const E_DRM_NO_MORE_DATA: i32 = -2147168461                   // 0x8004_CF33
+pub const E_DRM_NEEDS_MACHINE_ACTIVATION: i32 = -2147168451       // 0x8004_CF3D
+pub const E_DRM_NEEDS_GROUPIDENTITY_ACTIVATION: i32 = -2147168450 // 0x8004_CF3E
+pub const E_DRM_SERVER_NOT_FOUND: i32 = -2147168432               // 0x8004_CF50
+pub const E_DRM_NOT_SET: i32 = -2147168423                        // 0x8004_CF59
+pub const E_DRM_METADATA_NOT_SET: i32 = -2147168422               // 0x8004_CF5A
+pub const E_DRM_REVOCATIONINFO_NOT_SET: i32 = -2147168421         // 0x8004_CF5B
+
+pub fn drm_alloc_id(mut st: Win32T3CryptoSec2State, kind: u8) -> u32 {
+    loop (i: u32 = 0u32) {
+        let h = st.drm_next_handle
+        st.drm_next_handle = wrapping_add_u32(h, 1u32)
+        if h != 0u32 && !st.drm_kinds.contains(h) {
+            st.drm_kinds.insert(h, kind)
+            return h
+        }
+        if i == 0xFFFF_FFFFu32 { return 0u32 }
+        continue(i + 1u32)
+    }
+}
+
+pub fn drm_kind_of(st: Win32T3CryptoSec2State, h: u32) -> u8 {
+    st.drm_kinds.get_cloned(h) ?? 0u8
+}
+
+pub fn drm_write_wide_sized(
+    s: str,
+    pc_len_va: u64,
+    wsz_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pc_len_va, 4u64, true) { return E_INVALIDARG }
+    let wb = win32_rt_base.utf8_to_utf16le_z(s)
+    let needed = (wb.len() / 2u64).to_u32()
+    let cap = rd_u32(pc_len_va)
+    wr_u32(pc_len_va, needed)
+    if wsz_out_va == 0u64 { return S_OK }
+    if cap < needed { return HR_INSUFFICIENT_BUFFER }
+    if !write_checked_bytes(wsz_out_va, wb.view_of()) { return E_INVALIDARG }
+    S_OK
+}
+
+pub fn drm_write_bytes_sized(
+    data: [u8],
+    pc_len_va: u64,
+    pb_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pc_len_va, 4u64, true) { return E_INVALIDARG }
+    let needed = low_u32(data.len())
+    let cap = rd_u32(pc_len_va)
+    wr_u32(pc_len_va, needed)
+    if pb_out_va == 0u64 { return S_OK }
+    if cap < needed { return HR_INSUFFICIENT_BUFFER }
+    if !data.is_empty() && !write_checked_bytes(pb_out_va, data) { return E_INVALIDARG }
+    S_OK
+}
+
+priv fn drm_write_fixed_wide(
+    dst_va: u64,
+    cap_units: u64,
+    s: str,
+) needs { port_guest_mem.GuestMemSys } {
+    let wb = win32_rt_base.utf8_to_utf16le_z(s)
+    let max_bytes = cap_units * 2u64
+    let take = min64(wb.len(), max_bytes)
+    if take > 0u64 {
+        let part = vec_slice_copy(wb.view_of(), 0u64, take)
+        wr_bytes(dst_va, part.view_of())
+    }
+    if max_bytes >= 2u64 {
+        wr_u16(dst_va + max_bytes - 2u64, 0u16)
+    }
+}
+
+pub fn drm_get_client_version(
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(info_va, 1556u64, true) { return E_INVALIDARG }
+    let ver = rd_u32(info_va)
+    if ver != 0u32 && ver != DRMCLIENTSTRUCTVERSION { return E_DRM_INVALID_VERSION }
+    wr_zero(info_va, 1556u64)
+    wr_u32(info_va, DRMCLIENTSTRUCTVERSION)
+    wr_u32(info_va + 4u64, 6u32)
+    wr_u32(info_va + 8u64, 1u32)
+    wr_u32(info_va + 12u64, 7601u32)
+    wr_u32(info_va + 16u64, 17514u32)
+    drm_write_fixed_wide(info_va + 20u64, 256u64, "Production")
+    drm_write_fixed_wide(info_va + 532u64, 256u64, "00000-00000-00000-00000")
+    drm_write_fixed_wide(info_va + 1044u64, 256u64, "Windows Rights Management Services Client")
+    S_OK
+}
+
+pub fn drm_init_environment(
+    mut st: Win32T3CryptoSec2State,
+    prov_type: u32,
+    spec_type: u32,
+    prov_va: u64,
+    mach_va: u64,
+    ph_env: u64,
+    ph_lib: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(ph_env, 4u64, true) || !accessible_bytes(ph_lib, 4u64, true) {
+        return E_INVALIDARG
+    }
+    let provider = match read_wide_opt(prov_va) {
+        .Some(s) => if s.is_empty() { "Software" } else { move s }
+        .None => "Software"
+    }
+    let machine_cert = read_wide_opt(mach_va) ?? ""
+    let env_h = drm_alloc_id(mut st, DRM_KIND_ENV)
+    let lib_h = drm_alloc_id(mut st, DRM_KIND_LIB)
+    st.drm_envs.insert(env_h, DrmEnvRecord {
+        security_provider_type: prov_type
+        spec_type
+        security_provider: provider.clone()
+        machine_cert: move machine_cert
+    })
+    st.drm_libs.insert(lib_h, move provider)
+    wr_u32(ph_env, env_h)
+    wr_u32(ph_lib, lib_h)
+    S_OK
+}
+
+priv fn drm_remove_handle(mut st: Win32T3CryptoSec2State, h: u32, kind: u8) {
+    let _ = st.drm_kinds.remove(h)
+    match kind {
+        DRM_KIND_ENV => { let _ = st.drm_envs.remove(h) }
+        DRM_KIND_LIB => { let _ = st.drm_libs.remove(h) }
+        DRM_KIND_CLIENT => { let _ = st.drm_clients.remove(h) }
+        DRM_KIND_STORAGE => { let _ = st.drm_storages.remove(h) }
+        DRM_KIND_USER => { let _ = st.drm_users.remove(h) }
+        DRM_KIND_RIGHT => { let _ = st.drm_rights.remove(h) }
+        DRM_KIND_ISSUANCE => { let _ = st.drm_issuances.remove(h) }
+        DRM_KIND_UNBOUND => { let _ = st.drm_unbounds.remove(h) }
+        _ => {}
+    }
+}
+
+pub fn drm_close_handle_kind(mut st: Win32T3CryptoSec2State, h: u32, mask: u8) -> i32 {
+    if h == 0u32 { return E_DRM_INVALID_HANDLE }
+    let k = drm_kind_of(st, h)
+    if k == 0u8 { return E_DRM_INVALID_HANDLE }
+    let ok = match mask {
+        0u8 => true
+        1u8 => k == DRM_KIND_ENV
+        2u8 => k == DRM_KIND_USER || k == DRM_KIND_RIGHT || k == DRM_KIND_ISSUANCE
+        3u8 => k == DRM_KIND_UNBOUND
+        4u8 => k == DRM_KIND_CLIENT || k == DRM_KIND_STORAGE
+        _ => false
+    }
+    if !ok { return E_DRM_INVALID_HANDLE }
+    drm_remove_handle(mut st, h, k)
+    S_OK
+}
+
+pub fn drm_clone_right(r: DrmRightRecord) -> DrmRightRecord {
+    let ext: Map<str, str> = Map.new()
+    for k in r.extended_info.keys_view() {
+        if r.extended_info.get_cloned_str(k) is .Some(v) {
+            ext.insert(k.clone(), move v)
+        }
+    }
+    DrmRightRecord {
+        name: r.name.clone()
+        has_from: r.has_from
+        valid_from: r.valid_from
+        has_until: r.has_until
+        valid_until: r.valid_until
+        extended_info: move ext
+    }
+}
+
+priv fn drm_clone_issuance(il: DrmIssuanceLicense) -> DrmIssuanceLicense {
+    let ad: Vec<(str, str)> = []
+    for i in 0u64..il.app_data.len() {
+        ad.push((il.app_data[i].0.clone(), il.app_data[i].1.clone()))
+    }
+    let nd: Vec<DrmNameDesc> = []
+    for i in 0u64..il.names_descs.len() {
+        if il.names_descs.get_view(i) is .Some(x) {
+            nd.push(DrmNameDesc { lcid: x.lcid, name: x.name.clone(), description: x.description.clone() })
+        }
+    }
+    let ur: Vec<DrmUserRight> = []
+    for i in 0u64..il.user_rights.len() {
+        if il.user_rights.get_view(i) is .Some(x) {
+            ur.push(DrmUserRight {
+                user: DrmUserRecord { name: x.user.name.clone(), id_type: x.user.id_type.clone(), id: x.user.id.clone() }
+                right: drm_clone_right(x.right)
+            })
+        }
+    }
+    let rp: Option<DrmRevocationPoint> = match il.revocation_point {
+        .Some(p) => .Some(DrmRevocationPoint {
+            id: p.id.clone(), id_type: p.id_type.clone(), url: p.url.clone(),
+            frequency: p.frequency, name: p.name.clone(), public_key: p.public_key.clone(),
+        })
+        .None => .None
+    }
+    let up: Option<DrmUsagePolicy> = match il.usage_policy {
+        .Some(p) => .Some(DrmUsagePolicy {
+            policy_type: p.policy_type,
+            application_name: p.application_name.clone(),
+            min_version: p.min_version.clone(),
+            max_version: p.max_version.clone(),
+            public_key: p.public_key.clone(),
+            digest_algorithm: p.digest_algorithm.clone(),
+            digest: vec_from_slice(p.digest.view_of()),
+        })
+        .None => .None
+    }
+    DrmIssuanceLicense {
+        has_from: il.has_from, valid_from: il.valid_from,
+        has_until: il.has_until, valid_until: il.valid_until,
+        referral_info_name: il.referral_info_name.clone(),
+        referral_info_url: il.referral_info_url.clone(),
+        content_id: il.content_id.clone(),
+        content_id_type: il.content_id_type.clone(),
+        sku_id: il.sku_id.clone(),
+        sku_id_type: il.sku_id_type.clone(),
+        content_type: il.content_type.clone(),
+        content_name: il.content_name.clone(),
+        has_metadata: il.has_metadata,
+        app_data: move ad,
+        names_descs: move nd,
+        user_rights: move ur,
+        interval_days: il.interval_days,
+        revocation_point: move rp,
+        usage_policy: move up,
+    }
+}
+
+pub fn drm_duplicate_handle_kind(
+    mut st: Win32T3CryptoSec2State,
+    h_in: u32,
+    ph_out: u64,
+    mask: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(ph_out, 4u64, true) { return E_INVALIDARG }
+    let k = drm_kind_of(st, h_in)
+    if k == 0u8 { return E_DRM_INVALID_HANDLE }
+    let ok = match mask {
+        0u8 => true
+        1u8 => k == DRM_KIND_ENV
+        2u8 => k == DRM_KIND_USER || k == DRM_KIND_RIGHT || k == DRM_KIND_ISSUANCE
+        4u8 => k == DRM_KIND_CLIENT || k == DRM_KIND_STORAGE
+        _ => false
+    }
+    if !ok { return E_DRM_INVALID_HANDLE }
+    let nh = drm_alloc_id(mut st, k)
+    match k {
+        DRM_KIND_ENV => if st.drm_envs.get_view(h_in) is .Some(e) {
+            let rec = DrmEnvRecord {
+                security_provider_type: e.security_provider_type,
+                spec_type: e.spec_type,
+                security_provider: e.security_provider.clone(),
+                machine_cert: e.machine_cert.clone(),
+            }
+            st.drm_envs.insert(nh, move rec)
+        }
+        DRM_KIND_LIB => if st.drm_libs.get_cloned(h_in) is .Some(s) { st.drm_libs.insert(nh, move s) }
+        DRM_KIND_CLIENT => if st.drm_clients.get_view(h_in) is .Some(c) {
+            let rec = DrmClientSession {
+                group_id_provider_type: c.group_id_provider_type.clone(),
+                group_id: c.group_id.clone(),
+                machine_activated: c.machine_activated,
+                user_activated: c.user_activated,
+            }
+            st.drm_clients.insert(nh, move rec)
+        }
+        DRM_KIND_STORAGE => if st.drm_storages.get_view(h_in) is .Some(s) {
+            let lics: Vec<str> = []
+            for i in 0u64..s.licenses.len() { lics.push(s.licenses[i].clone()) }
+            st.drm_storages.insert(nh, DrmStorageSession { licenses: move lics })
+        }
+        DRM_KIND_USER => if st.drm_users.get_view(h_in) is .Some(u) {
+            st.drm_users.insert(nh, DrmUserRecord { name: u.name.clone(), id_type: u.id_type.clone(), id: u.id.clone() })
+        }
+        DRM_KIND_RIGHT => if st.drm_rights.get_view(h_in) is .Some(r) {
+            let copy = drm_clone_right(r)
+            st.drm_rights.insert(nh, move copy)
+        }
+        DRM_KIND_ISSUANCE => if st.drm_issuances.get_view(h_in) is .Some(il) {
+            let copy = drm_clone_issuance(il)
+            st.drm_issuances.insert(nh, move copy)
+        }
+        DRM_KIND_UNBOUND => if st.drm_unbounds.get_cloned(h_in) is .Some(s) { st.drm_unbounds.insert(nh, move s) }
+        _ => {}
+    }
+    wr_u32(ph_out, nh)
+    S_OK
+}
+
+pub fn drm_create_client_session(
+    mut st: Win32T3CryptoSec2State,
+    cb_ver: u32,
+    pt_va: u64,
+    gid_va: u64,
+    ph_client: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(ph_client, 4u64, true) { return E_INVALIDARG }
+    if cb_ver != 0u32 && cb_ver != 1u32 { return E_DRM_INVALID_VERSION }
+    let pt = read_wide_opt(pt_va) ?? ""
+    let gid = read_wide_opt(gid_va) ?? ""
+    let h = drm_alloc_id(mut st, DRM_KIND_CLIENT)
+    st.drm_clients.insert(h, DrmClientSession {
+        group_id_provider_type: move pt
+        group_id: move gid
+        machine_activated: false
+        user_activated: false
+    })
+    wr_u32(ph_client, h)
+    S_OK
+}
+
+pub fn drm_create_license_storage_session(
+    mut st: Win32T3CryptoSec2State,
+    h_env: u32,
+    h_client: u32,
+    il_va: u64,
+    ph_storage: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(ph_storage, 4u64, true) { return E_INVALIDARG }
+    if drm_kind_of(st, h_env) != DRM_KIND_ENV || drm_kind_of(st, h_client) != DRM_KIND_CLIENT {
+        return E_DRM_INVALID_HANDLE
+    }
+    let lics: Vec<str> = []
+    if read_wide_opt(il_va) is .Some(s) && !s.is_empty() {
+        lics.push(move s)
+    }
+    let h = drm_alloc_id(mut st, DRM_KIND_STORAGE)
+    st.drm_storages.insert(h, DrmStorageSession { licenses: move lics })
+    wr_u32(ph_storage, h)
+    S_OK
+}
+
+pub fn drm_is_activated(st: Win32T3CryptoSec2State, h_client: u32, flags: u32) -> i32 {
+    let .Some(c) = st.drm_clients.get_view(h_client) else { return E_DRM_INVALID_HANDLE }
+    if (flags & DRM_ACTIVATE_MACHINE) != 0u32 && !c.machine_activated {
+        return E_DRM_NEEDS_MACHINE_ACTIVATION
+    }
+    if (flags & DRM_ACTIVATE_GROUPIDENTITY) != 0u32 && !c.user_activated {
+        return E_DRM_NEEDS_GROUPIDENTITY_ACTIVATION
+    }
+    if (flags & (DRM_ACTIVATE_MACHINE | DRM_ACTIVATE_GROUPIDENTITY)) == 0u32 {
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+pub fn drm_register_protected_window(mut st: Win32T3CryptoSec2State, h_env: u32, hwnd: u64) -> i32 {
+    if hwnd == 0u64 { return E_INVALIDARG }
+    if drm_kind_of(st, h_env) != DRM_KIND_ENV { return E_DRM_INVALID_HANDLE }
+    let _ = st.drm_protected_windows.insert(hwnd)
+    S_OK
+}
+
+pub fn drm_is_window_protected(
+    st: Win32T3CryptoSec2State,
+    hwnd: u64,
+    pf_prot: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(pf_prot, 4u64, true) { return E_INVALIDARG }
+    let p = hwnd != 0u64 && st.drm_protected_windows.contains(hwnd)
+    wr_u32(pf_prot, if p { 1u32 } else { 0u32 })
+    S_OK
+}
+
+pub fn drm_get_time(
+    st: Win32T3CryptoSec2State,
+    h_env: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(out_va, 16u64, true) { return E_INVALIDARG }
+    if drm_kind_of(st, h_env) != DRM_KIND_ENV { return E_DRM_INVALID_HANDLE }
+    let .Some(now) = CryptoSec2Host.system_time_utc() else { return E_NOTIMPL }
+    wr_systime(out_va, now)
+    S_OK
+}
+
+pub fn drm_encode(
+    alg_va: u64,
+    data_len: u32,
+    data_va: u64,
+    pc_len: u64,
+    wsz_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if pc_len == 0u64 || (data_len > 0u32 && data_va == 0u64) { return E_INVALIDARG }
+    let alg = read_wide_opt(alg_va) ?? "base64"
+    if !alg.is_empty() && !std.text.eq_ignore_ascii_case(alg, "base64") {
+        return E_DRM_INVALID_ENCODING_TYPE
+    }
+    let .Some(raw) = read_checked_bytes(data_va, data_len.to_u64(), 64u64 * 1024u64 * 1024u64) else {
+        return E_INVALIDARG
+    }
+    let enc = base64_encode(raw.view_of())
+    drm_write_wide_sized(enc, pc_len, wsz_out)
+}
+
+pub fn drm_decode(
+    alg_va: u64,
+    enc_va: u64,
+    pc_len: u64,
+    pb_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if enc_va == 0u64 || pc_len == 0u64 { return E_INVALIDARG }
+    let alg = read_wide_opt(alg_va) ?? "base64"
+    if !alg.is_empty() && !std.text.eq_ignore_ascii_case(alg, "base64") {
+        return E_DRM_INVALID_ENCODING_TYPE
+    }
+    let .Some(enc) = read_wide_opt(enc_va) else { return E_INVALIDARG }
+    let .Some(dec) = base64_decode(enc) else { return E_INVALIDARG }
+    drm_write_bytes_sized(dec.view_of(), pc_len, pb_out)
+}
+
+pub fn drm_get_security_provider(
+    pu_type_len: u64,
+    wsz_type: u64,
+    pu_path_len: u64,
+    wsz_path: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if pu_type_len == 0u64 || pu_path_len == 0u64 { return E_INVALIDARG }
+    let hr1 = drm_write_wide_sized("Software", pu_type_len, wsz_type)
+    let hr2 = drm_write_wide_sized("msdrm.dll", pu_path_len, wsz_path)
+    if hr1 != S_OK { hr1 } else { hr2 }
+}
+
+priv fn drm_write_encoded_wstr(
+    val: str,
+    pe_enc: u64,
+    pc_buf: u64,
+    pb_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    wr_u32(pe_enc, DRMENCODINGTYPE_STRING)
+    let wb = win32_rt_base.utf8_to_utf16le_z(val)
+    drm_write_bytes_sized(wb.view_of(), pc_buf, pb_buf)
+}
+
+pub fn drm_get_environment_info(
+    st: Win32T3CryptoSec2State,
+    h_env: u32,
+    attr_va: u64,
+    pe_enc: u64,
+    pc_buf: u64,
+    pb_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if attr_va == 0u64 || !accessible_bytes(pe_enc, 4u64, true) || pc_buf == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(attr) = read_wide_opt(attr_va) else { return E_INVALIDARG }
+    let .Some(e) = st.drm_envs.get_view(h_env) else { return E_DRM_INVALID_HANDLE }
+    let lo = ascii_lower_str(attr)
+    if lo == "security-provider" || lo == "provider-name" {
+        return drm_write_encoded_wstr(e.security_provider.clone(), pe_enc, pc_buf, pb_buf)
+    }
+    if lo == "machine-certificate" {
+        return drm_write_encoded_wstr(e.machine_cert.clone(), pe_enc, pc_buf, pb_buf)
+    }
+    if lo == "hierarchy" {
+        return drm_write_encoded_wstr("Production", pe_enc, pc_buf, pb_buf)
+    }
+    if lo == "security-provider-type" {
+        wr_u32(pe_enc, DRMENCODINGTYPE_UINT)
+        return drm_write_bytes_sized(u32_le_bytes(e.security_provider_type), pc_buf, pb_buf)
+    }
+    if lo == "specification" {
+        wr_u32(pe_enc, DRMENCODINGTYPE_UINT)
+        return drm_write_bytes_sized(u32_le_bytes(e.spec_type), pc_buf, pb_buf)
+    }
+    E_DRM_INFO_NOT_FOUND
+}
+
+pub fn drm_get_info(
+    st: Win32T3CryptoSec2State,
+    h: u32,
+    attr_va: u64,
+    pe_enc: u64,
+    pc_buf: u64,
+    pb_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if attr_va == 0u64 || !accessible_bytes(pe_enc, 4u64, true) || pc_buf == 0u64 {
+        return E_INVALIDARG
+    }
+    let k = drm_kind_of(st, h)
+    if k == 0u8 { return E_DRM_INVALID_HANDLE }
+    if k == DRM_KIND_ENV {
+        return drm_get_environment_info(st, h, attr_va, pe_enc, pc_buf, pb_buf)
+    }
+    let .Some(attr) = read_wide_opt(attr_va) else { return E_INVALIDARG }
+    let lo = ascii_lower_str(attr)
+    if k == DRM_KIND_CLIENT {
+        if st.drm_clients.get_view(h) is .Some(c) {
+            if lo == "group-identity" {
+                return drm_write_encoded_wstr(c.group_id.clone(), pe_enc, pc_buf, pb_buf)
+            }
+            if lo == "group-identity-provider-type" {
+                return drm_write_encoded_wstr(c.group_id_provider_type.clone(), pe_enc, pc_buf, pb_buf)
+            }
+        }
+        return E_DRM_INFO_NOT_FOUND
+    }
+    if k == DRM_KIND_LIB {
+        if (lo == "library-name" || lo == "provider-name") {
+            if st.drm_libs.get_view(h) is .Some(name) {
+                return drm_write_encoded_wstr(name, pe_enc, pc_buf, pb_buf)
+            }
+        }
+    }
+    E_DRM_INFO_NOT_FOUND
+}
+
+pub fn drm_add_license(
+    mut st: Win32T3CryptoSec2State,
+    h_stor: u32,
+    lic_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(lic) = read_wide_opt(lic_va) else { return E_INVALIDARG }
+    let .Some(s) = st.drm_storages.remove(h_stor) else { return E_DRM_INVALID_HANDLE }
+    s.licenses.push(move lic)
+    st.drm_storages.insert(h_stor, move s)
+    S_OK
+}
+
+pub fn drm_enumerate_license(
+    st: Win32T3CryptoSec2State,
+    h_sess: u32,
+    idx: u32,
+    pf_shared: u64,
+    pc_len: u64,
+    wsz_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if pc_len == 0u64 { return E_INVALIDARG }
+    let .Some(s) = st.drm_storages.get_view(h_sess) else { return E_DRM_INVALID_HANDLE }
+    let .Some(lic) = s.licenses.get_cloned(idx.to_u64()) else { return E_DRM_NO_MORE_DATA }
+    if pf_shared != 0u64 && accessible_bytes(pf_shared, 4u64, true) { wr_u32(pf_shared, 0u32) }
+    drm_write_wide_sized(lic, pc_len, wsz_out)
+}
+
+pub fn drm_delete_license(
+    mut st: Win32T3CryptoSec2State,
+    h_sess: u32,
+    id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(id) = read_wide_opt(id_va) else { return E_INVALIDARG }
+    let .Some(s) = st.drm_storages.remove(h_sess) else { return E_DRM_INVALID_HANDLE }
+    let kept: Vec<str> = []
+    let removed = false
+    for i in 0u64..s.licenses.len() {
+        let cur = s.licenses[i].clone()
+        if cur == id || cur.contains(id) {
+            removed = true
+        } else {
+            kept.push(move cur)
+        }
+    }
+    s.licenses = move kept
+    st.drm_storages.insert(h_sess, move s)
+    if removed { S_OK } else { E_DRM_INVALID_LICENSE }
+}
+
+priv fn drm_split_cert_chain(chain: str) -> Vec<str> {
+    let trimmed = chain.trim()
+    let open = "<CERTIFICATECHAIN>"
+    let close = "</CERTIFICATECHAIN>"
+    if trimmed.starts_with(open) && trimmed.ends_with(close) && trimmed.len() >= open.len() + close.len() {
+        let inner = trimmed[open.len()..(trimmed.len() - close.len())].clone()
+        if inner.is_empty() { return [] }
+        return inner.split("<!--CERT-->")
+    }
+    if trimmed.is_empty() { return [] }
+    [trimmed.clone()]
+}
+
+pub fn drm_construct_cert_chain(
+    count: u32,
+    arr_va: u64,
+    pc_chain: u64,
+    wsz_chain: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if pc_chain == 0u64 || (count > 0u32 && arr_va == 0u64) { return E_INVALIDARG }
+    let .Some(span) = checked_mul64(count.to_u64(), 8u64) else { return E_INVALIDARG }
+    if count > 0u32 && !accessible_bytes(arr_va, span, false) { return E_INVALIDARG }
+    let parts: Vec<str> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let p = rd_u64(arr_va + i * 8u64)
+        let .Some(s) = read_wide_opt(p) else { return E_INVALIDARG }
+        parts.push(move s)
+    }
+    let joined = std.text.join(parts, "<!--CERT-->")
+    let chain = "<CERTIFICATECHAIN>$joined</CERTIFICATECHAIN>"
+    drm_write_wide_sized(chain, pc_chain, wsz_chain)
+}
+
+pub fn drm_get_cert_chain_count(
+    chain_va: u64,
+    pc_count: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if chain_va == 0u64 || !accessible_bytes(pc_count, 4u64, true) { return E_INVALIDARG }
+    let .Some(chain) = read_wide_opt(chain_va) else { return E_INVALIDARG }
+    let parts = drm_split_cert_chain(chain)
+    wr_u32(pc_count, low_u32(parts.len()))
+    S_OK
+}
+
+pub fn drm_deconstruct_cert_chain(
+    chain_va: u64,
+    which: u32,
+    pc_cert: u64,
+    wsz_cert: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if chain_va == 0u64 || pc_cert == 0u64 { return E_INVALIDARG }
+    let .Some(chain) = read_wide_opt(chain_va) else { return E_INVALIDARG }
+    let parts = drm_split_cert_chain(chain)
+    let .Some(cert) = parts.get_view(which.to_u64()) else { return E_DRM_NO_MORE_DATA }
+    drm_write_wide_sized(cert, pc_cert, wsz_cert)
+}
+
+pub fn drm_parse_unbound_license(
+    mut st: Win32T3CryptoSec2State,
+    cert_va: u64,
+    ph_root: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if cert_va == 0u64 || !accessible_bytes(ph_root, 4u64, true) { return E_INVALIDARG }
+    let .Some(xml) = read_wide_opt(cert_va) else { return E_INVALIDARG }
+    if xml.trim().is_empty() { return E_DRM_INVALID_LICENSE }
+    let h = drm_alloc_id(mut st, DRM_KIND_UNBOUND)
+    st.drm_unbounds.insert(h, move xml)
+    wr_u32(ph_root, h)
+    S_OK
+}
+
+pub fn drm_get_unbound_attr(
+    st: Win32T3CryptoSec2State,
+    h_root: u32,
+    attr_va: u64,
+    which: u32,
+    pe_enc: u64,
+    pc_buf: u64,
+    pb_buf: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if attr_va == 0u64 || !accessible_bytes(pe_enc, 4u64, true) || pc_buf == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(attr) = read_wide_opt(attr_va) else { return E_INVALIDARG }
+    let .Some(xml) = st.drm_unbounds.get_view(h_root) else { return E_DRM_INVALID_HANDLE }
+    if which == 0u32 && std.text.eq_ignore_ascii_case(attr, "raw-xml") {
+        return drm_write_encoded_wstr(xml, pe_enc, pc_buf, pb_buf)
+    }
+    E_DRM_INFO_NOT_IN_LICENSE
+}
+
+pub fn drm_load_library(
+    mut st: Win32T3CryptoSec2State,
+    h_env: u32,
+    prov_va: u64,
+    ph_lib: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if !accessible_bytes(ph_lib, 4u64, true) { return E_INVALIDARG }
+    if drm_kind_of(st, h_env) != DRM_KIND_ENV { return E_DRM_INVALID_HANDLE }
+    let name = read_wide_opt(prov_va) ?? "default"
+    let h = drm_alloc_id(mut st, DRM_KIND_LIB)
+    st.drm_libs.insert(h, move name)
+    wr_u32(ph_lib, h)
+    S_OK
+}

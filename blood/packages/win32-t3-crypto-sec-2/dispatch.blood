@@ -1,0 +1,860 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{amsi,cryptdll,cryptext,ctapi32,feclient,
+// kerberos,mscat32,msdrm,msv1_0,sccbase,slc,sppc,tbs,winscard}.rs and submodules
+// (Wine 11.23 / 12.0-rc2; Copyright 2021 Alex Henrie and the Wine project authors).
+
+/// Top-level public export dispatch (`0..349`) and internal callback dispatch
+/// (`0..83`: `kerberos` 8 + `msv1_0` 11 + `cryptdll` 64) for slot `0xA2`
+/// (`win32_t3_crypto_sec_2`). Every `match` stays well under the 128-arm limit.
+namespace win32_t3_crypto_sec_2
+
+priv fn write_zero_u32_opt(va: u64) needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if va != 0u64 && accessible_bytes(va, 4u64, true) {
+        wr_u32(va, 0u32)
+    }
+}
+
+priv fn write_zero_u64_opt(va: u64) needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if va != 0u64 && accessible_bytes(va, 8u64, true) {
+        wr_u64(va, 0u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-DLL public export routers (0..349)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_amsi(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        0u32 => {
+            amsi_close_session(mut st, a.rcx, a.rdx)
+            0u64
+        }
+        1u32 => ret_i32(amsi_initialize(mut st, a.rcx, a.rdx))
+        2u32 => ret_i32(amsi_open_session(mut st, a.rcx, a.rdx))
+        3u32 => ret_i32(amsi_scan_buffer(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64)))
+        4u32 => ret_i32(amsi_scan_string(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        5u32 => ret_i32(amsi_uac_initialize(mut st, a.rcx))
+        6u32 => ret_i32(amsi_uac_scan(st, a.rcx, a.rdx, a.r8))
+        7u32 => {
+            amsi_uac_uninitialize(mut st, a.rcx)
+            0u64
+        }
+        8u32 => {
+            amsi_uninitialize(mut st, a.rcx)
+            0u64
+        }
+        9u32 => ret_i32(S_FALSE)
+        10u32 => ret_i32(dll_get_class_object_not_avail(a.r8, false))
+        11u32 => ret_i32(S_OK)
+        12u32 => ret_i32(S_OK)
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_cryptdll(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    match id {
+        13u32 => ret_i32(cd_build_integrity_vect(mut st, a.rcx, a.rdx))
+        14u32 => ret_i32(cd_build_vect(mut st, a.rcx, a.rdx))
+        15u32 => ret_i32(cd_find_common_csystem(mut st, low_u32(a.rcx), a.rdx, a.r8))
+        16u32 => ret_i32(cd_find_common_csystem_with_key(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        17u32 => cd_generate_random_bits(mut st, a.rcx, low_u32(a.rdx))
+        18u32 => ret_i32(cd_locate_csystem(mut st, low_u32(a.rcx).cast_signed(), a.rdx))
+        19u32 => ret_i32(cd_locate_checksum(mut st, low_u32(a.rcx).cast_signed(), a.rdx))
+        20u32 => cd_locate_rng(mut st, low_u32(a.rcx), a.rdx)
+        21u32 => ret_i32(cd_register_csystem(mut st, a.rcx))
+        22u32 => ret_i32(cd_register_checksum(mut st, a.rcx))
+        23u32 => cd_register_rng(mut st, a.rcx)
+        _ => ret_i32(STATUS_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn dispatch_cryptext_ctapi(
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        38u32 => ret_i32(cryptext_open_cer_a(a.rcx, a.r8))
+        39u32 => ret_i32(cryptext_open_cer_w(a.rcx, a.r8))
+        50u32 => ret_i32(S_FALSE)
+        51u32 => ret_i32(dll_get_class_object_not_avail(a.r8, false))
+        52u32 => ret_i32(S_OK)
+        53u32 => ret_i32(S_OK)
+        54u32 => ret_i8(ct_close(low_u16(a.rcx)))
+        55u32 => ret_i8(ct_data(low_u16(a.rcx), a.rdx, a.r8, low_u16(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        56u32 => ret_i8(ct_init(low_u16(a.rcx), low_u16(a.rdx)))
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_feclient(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        57u32 => ret_i32(edp_allow_file_access(mut st, low_u32(a.rcx)))
+        58u32 => ret_i32(edp_credential_create(mut st, a.rcx, a.rdx, a.r8))
+        59u32 => ret_i32(edp_credential_query(mut st, a.rcx, a.rdx, a.r8))
+        60u32 => ret_i32(hresult_from_win32(efs_encrypt_file_ex(mut st, a.rcx, a.rdx)))
+        61u32 => ret_i32(edp_credential_create(mut st, a.rcx, a.rdx, a.r8))
+        62u32 => ret_i32(edp_credential_delete(mut st, a.rdx, a.r8))
+        63u32 => ret_i32(edp_credential_exists(st, a.rcx, a.rdx, a.r8))
+        64u32 => ret_i32(edp_credential_query(mut st, a.rcx, a.rdx, a.r8))
+        65u32 => ret_i32(hresult_from_win32(efs_decrypt_file(mut st, a.rcx)))
+        66u32 => ret_i32(edp_write_false_hr(a.rdx))
+        67u32 => ret_i32(S_OK)
+        68u32 => ret_i32(E_NOTIMPL)
+        69u32 => ret_i32(E_NOTIMPL)
+        70u32 => ret_i32(E_NOTIMPL)
+        71u32 => ret_i32(E_NOTIMPL)
+        72u32 => ret_i32(E_NOTIMPL)
+        73u32 => {
+            free_guest_heap(mut st, a.rcx)
+            0u64
+        }
+        74u32 => ret_i32(edp_get_container_identity(mut st, a.rcx, a.rdx))
+        75u32 => ret_i32(edp_write_false_hr(a.rdx))
+        76u32 => ret_i32(edp_write_false_hr(a.rcx))
+        77u32 => ret_i32(edp_write_false_hr(a.rcx))
+        78u32 => ret_i32(S_OK)
+        79u32 => {
+            write_zero_u64_opt(a.r8)
+            ret_i32(E_NOTIMPL)
+        }
+        80u32 => {
+            write_zero_u64_opt(a.rdx)
+            ret_i32(S_OK)
+        }
+        81u32 => {
+            write_zero_u64_opt(a.rdx)
+            ret_i32(S_OK)
+        }
+        82u32 => ret_i32(S_OK)
+        83u32 => ret_i32(E_NOTIMPL)
+        84u32 => ret_i32(hresult_from_win32(efs_decrypt_file(mut st, a.rcx)))
+        85u32 => ret_i32(S_OK)
+        86u32 => {
+            efs_close_file_raw(mut st, a.rcx)
+            0u64
+        }
+        87u32 => ret_u32(ERROR_NOT_SUPPORTED)
+        88u32 => ret_u32(efs_decrypt_file(mut st, a.rcx))
+        89u32 => ret_u32(efs_decrypt_file(mut st, a.rdx))
+        90u32 => ret_u32(efs_duplicate_encryption_info(mut st, a.rcx, a.rdx))
+        91u32 => ret_u32(efs_encrypt_file_ex(mut st, a.rcx, a.rdx))
+        92u32 => ret_u32(efs_encrypt_file_ex(mut st, a.rdx, a.r8))
+        93u32 => efs_file_encryption_status(st, a.rcx, a.rdx)
+        94u32 => {
+            free_guest_heap(mut st, a.rcx)
+            0u64
+        }
+        95u32 => {
+            free_guest_heap(mut st, a.rcx)
+            0u64
+        }
+        96u32 => ret_u32(efs_get_encrypted_file_version(st, a.rcx, a.rdx))
+        97u32 => {
+            if a.rcx == 0u64 || a.r8 == 0u64 {
+                ret_u32(ERROR_INVALID_PARAMETER)
+            } else {
+                write_zero_u64_opt(a.r8)
+                ret_u32(ERROR_NOT_SUPPORTED)
+            }
+        }
+        98u32 => ret_u32(efs_open_file_raw(mut st, a.rcx, a.r8))
+        99u32 => ret_u32(efs_query_protectors(mut st, a.rcx, a.rdx))
+        100u32 => ret_u32(if a.r8 == 0u64 { ERROR_INVALID_PARAMETER } else { ERROR_NOT_SUPPORTED })
+        101u32 => ret_u32(if a.r8 == 0u64 { ERROR_INVALID_PARAMETER } else { ERROR_NOT_SUPPORTED })
+        102u32 => ret_u32(if a.r8 == 0u64 { ERROR_INVALID_PARAMETER } else { ERROR_NOT_SUPPORTED })
+        103u32 => ret_u32(if a.rcx == 0u64 { ERROR_INVALID_PARAMETER } else { ERROR_NOT_SUPPORTED })
+        104u32 => ret_u32(ERROR_NO_USER_KEYS)
+        105u32 => fe_client_initialize(mut st, a.rdx)
+        106u32 => ret_i32(E_NOTIMPL)
+        107u32 => ret_i32(E_NOTIMPL)
+        108u32 => {
+            write_zero_u32_opt(a.rdx)
+            ret_u32(ERROR_NOT_SUPPORTED)
+        }
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_kerberos(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        109u32 => 1u64
+        110u32 => ret_i32(STATUS_NOT_IMPLEMENTED)
+        111u32 => ret_i32(STATUS_SUCCESS)
+        112u32 => ret_bool(st.kerb_initialized)
+        113u32 => ret_i32(STATUS_NOT_IMPLEMENTED)
+        114u32 => ret_i32(STATUS_NOT_IMPLEMENTED)
+        115u32 => ret_i32(STATUS_NOT_IMPLEMENTED)
+        116u32 => ret_i32(kerb_sp_initialize(mut st))
+        117u32 => ret_i32(STATUS_SUCCESS)
+        118u32 => ret_i32(kerb_sp_lsa_mode_initialize(mut st, a.rdx, a.r8, a.r9))
+        119u32 => ret_i32(kerb_sp_user_mode_initialize(mut st, a.rdx, a.r8, a.r9))
+        _ => ret_i32(STATUS_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn drm_require_any_handle(st: Win32T3CryptoSec2State, h: u64, ok_hr: i32) -> u64 {
+    if drm_kind_of(st, low_u32(h)) == 0u8 {
+        ret_i32(E_DRM_INVALID_HANDLE)
+    } else {
+        ret_i32(ok_hr)
+    }
+}
+
+priv fn dispatch_msdrm_lo(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        120u32 => if a.rdx == 0u64 {
+            ret_i32(E_INVALIDARG)
+        } else {
+            drm_require_any_handle(st, a.rcx, E_DRM_SERVER_NOT_FOUND)
+        }
+        121u32 => drm_require_any_handle(st, a.rcx, E_DRM_SERVER_NOT_FOUND)
+        122u32 => drm_require_any_handle(st, a.rcx, E_DRM_SERVER_NOT_FOUND)
+        123u32 => if drm_kind_of(st, low_u32(a.rcx)) != DRM_KIND_CLIENT {
+            ret_i32(E_DRM_INVALID_HANDLE)
+        } else {
+            ret_i32(E_DRM_SERVER_NOT_FOUND)
+        }
+        124u32 => ret_i32(drm_add_license(mut st, low_u32(a.rcx), a.r8))
+        125u32 => ret_i32(drm_add_right_with_user(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8)))
+        126u32 => ret_i32(E_NOTIMPL)
+        127u32 => if drm_kind_of(st, low_u32(a.rcx)) != DRM_KIND_ENV {
+            ret_i32(E_DRM_INVALID_HANDLE)
+        } else {
+            ret_i32(S_OK)
+        }
+        128u32 => ret_i32(drm_clear_all_rights(mut st, low_u32(a.rcx)))
+        129u32 => ret_i32(drm_close_handle_kind(mut st, low_u32(a.rcx), 1u8))
+        130u32 => ret_i32(drm_close_handle_kind(mut st, low_u32(a.rcx), 0u8))
+        131u32 => ret_i32(drm_close_handle_kind(mut st, low_u32(a.rcx), 2u8))
+        132u32 => ret_i32(drm_close_handle_kind(mut st, low_u32(a.rcx), 3u8))
+        133u32 => ret_i32(drm_close_handle_kind(mut st, low_u32(a.rcx), 4u8))
+        134u32 => ret_i32(drm_construct_cert_chain(low_u32(a.rcx), a.rdx, a.r8, a.r9))
+        135u32 => if a.r9 == 0u64 {
+            ret_i32(E_INVALIDARG)
+        } else if drm_kind_of(st, low_u32(a.rcx)) == 0u8 {
+            ret_i32(E_DRM_INVALID_HANDLE)
+        } else {
+            write_zero_u32_opt(a.r9)
+            ret_i32(E_NOTIMPL)
+        }
+        136u32 => ret_i32(drm_create_client_session(mut st, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64)))
+        137u32 => {
+            write_zero_u32_opt(a.arg(4u64))
+            ret_i32(E_NOTIMPL)
+        }
+        138u32 => {
+            write_zero_u32_opt(a.arg(4u64))
+            ret_i32(E_NOTIMPL)
+        }
+        139u32 => {
+            let ph = a.arg(5u64)
+            if ph == 0u64 {
+                ret_i32(E_INVALIDARG)
+            } else if drm_kind_of(st, low_u32(a.rcx)) == 0u8 {
+                ret_i32(E_DRM_INVALID_HANDLE)
+            } else {
+                write_zero_u32_opt(ph)
+                ret_i32(E_NOTIMPL)
+            }
+        }
+        140u32 => ret_i32(drm_create_issuance_license(mut st, a))
+        141u32 => ret_i32(drm_create_license_storage_session(mut st, low_u32(a.rcx), low_u32(a.r8), a.arg(4u64), a.arg(5u64)))
+        142u32 => ret_i32(drm_create_right(mut st, a))
+        143u32 => ret_i32(drm_create_user(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        144u32 => ret_i32(drm_decode(a.rcx, a.rdx, a.r8, a.r9))
+        145u32 => ret_i32(drm_deconstruct_cert_chain(a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        146u32 => ret_i32(E_NOTIMPL)
+        147u32 => ret_i32(drm_delete_license(mut st, low_u32(a.rcx), a.rdx))
+        148u32 => ret_i32(drm_duplicate_handle_kind(mut st, low_u32(a.rcx), a.rdx, 1u8))
+        149u32 => ret_i32(drm_duplicate_handle_kind(mut st, low_u32(a.rcx), a.rdx, 0u8))
+        150u32 => ret_i32(drm_duplicate_handle_kind(mut st, low_u32(a.rcx), a.rdx, 2u8))
+        151u32 => ret_i32(drm_duplicate_handle_kind(mut st, low_u32(a.rcx), a.rdx, 4u8))
+        152u32 => ret_i32(drm_encode(a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64)))
+        153u32 => ret_i32(E_NOTIMPL)
+        154u32 => ret_i32(drm_enumerate_license(st, low_u32(a.rcx), low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64)))
+        155u32 => ret_i32(drm_get_app_data(st, a))
+        156u32 => ret_i32(E_DRM_INVALID_HANDLE)
+        157u32 => ret_i32(if a.r8 == 0u64 { E_INVALIDARG } else { E_DRM_INVALID_HANDLE })
+        158u32 => ret_i32(if a.r9 == 0u64 { E_INVALIDARG } else { E_DRM_INVALID_HANDLE })
+        159u32 => ret_i32(if a.r8 == 0u64 { E_INVALIDARG } else { E_DRM_INVALID_HANDLE })
+        160u32 => ret_i32(drm_get_cert_chain_count(a.rcx, a.rdx))
+        161u32 => ret_i32(drm_get_client_version(a.rcx))
+        162u32 => ret_i32(drm_get_environment_info(st, low_u32(a.rcx), a.rdx, a.r8, a.r9, a.arg(4u64)))
+        163u32 => ret_i32(drm_get_info(st, low_u32(a.rcx), a.rdx, a.r8, a.r9, a.arg(4u64)))
+        164u32 => ret_i32(drm_get_interval_time(st, low_u32(a.rcx), a.rdx))
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_msdrm_hi(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        165u32 => ret_i32(drm_get_issuance_license_info(st, a))
+        166u32 => ret_i32(drm_get_issuance_license_template(st, low_u32(a.rcx), a.rdx, a.r8))
+        167u32 => ret_i32(drm_get_metadata(st, a))
+        168u32 => ret_i32(drm_get_name_and_desc(st, a))
+        169u32 => ret_i32(E_NOTIMPL)
+        170u32 => if a.rdx == 0u64 || a.r8 == 0u64 {
+            ret_i32(E_INVALIDARG)
+        } else if drm_kind_of(st, low_u32(a.rcx)) != DRM_KIND_LIB {
+            ret_i32(E_DRM_INVALID_HANDLE)
+        } else {
+            write_zero_u64_opt(a.r8)
+            ret_i32(E_NOTIMPL)
+        }
+        171u32 => ret_i32(drm_get_revocation_point(st, a))
+        172u32 => ret_i32(drm_get_right_extended_info(st, a))
+        173u32 => ret_i32(drm_get_right_info(st, a))
+        174u32 => ret_i32(drm_get_security_provider(a.rdx, a.r8, a.r9, a.arg(4u64)))
+        175u32 => if a.arg(4u64) == 0u64 {
+            ret_i32(E_INVALIDARG)
+        } else {
+            drm_require_any_handle(st, a.rcx, E_DRM_SERVER_NOT_FOUND)
+        }
+        176u32 => ret_i32(E_NOTIMPL)
+        177u32 => ret_i32(E_NOTIMPL)
+        178u32 => ret_i32(drm_get_time(st, low_u32(a.rcx), a.r8))
+        179u32 => ret_i32(drm_get_unbound_attr(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64)))
+        180u32 => if a.rdx == 0u64 || a.r8 == 0u64 {
+            ret_i32(E_INVALIDARG)
+        } else if drm_kind_of(st, low_u32(a.rcx)) != DRM_KIND_UNBOUND {
+            ret_i32(E_DRM_INVALID_HANDLE)
+        } else {
+            write_zero_u32_opt(a.r8)
+            ret_i32(S_OK)
+        }
+        181u32 => if a.rdx == 0u64 || a.r9 == 0u64 {
+            ret_i32(E_INVALIDARG)
+        } else if drm_kind_of(st, low_u32(a.rcx)) != DRM_KIND_UNBOUND {
+            ret_i32(E_DRM_INVALID_HANDLE)
+        } else {
+            ret_i32(E_DRM_NO_MORE_DATA)
+        }
+        182u32 => if a.rdx == 0u64 || a.r8 == 0u64 {
+            ret_i32(E_INVALIDARG)
+        } else if drm_kind_of(st, low_u32(a.rcx)) != DRM_KIND_UNBOUND {
+            ret_i32(E_DRM_INVALID_HANDLE)
+        } else {
+            write_zero_u32_opt(a.r8)
+            ret_i32(S_OK)
+        }
+        183u32 => ret_i32(drm_get_usage_policy(st, a))
+        184u32 => ret_i32(drm_get_user_info(st, low_u32(a.rcx), a))
+        185u32 => ret_i32(drm_get_user_rights(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9))
+        186u32 => ret_i32(drm_get_users(mut st, low_u32(a.rcx), low_u32(a.rdx), a.r8))
+        187u32 => ret_i32(drm_init_environment(mut st, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        188u32 => ret_i32(drm_is_activated(st, low_u32(a.rcx), low_u32(a.rdx)))
+        189u32 => ret_i32(drm_is_window_protected(st, a.rcx, a.rdx))
+        190u32 => ret_i32(drm_load_library(mut st, low_u32(a.rcx), a.r8, a.arg(4u64)))
+        191u32 => ret_i32(drm_parse_unbound_license(mut st, a.rcx, a.rdx))
+        192u32 => {
+            st.drm_content_registered = low_u32(a.rcx) != 0u32
+            ret_i32(S_OK)
+        }
+        193u32 => ret_i32(drm_register_protected_window(mut st, low_u32(a.rcx), a.rdx))
+        194u32 => if drm_kind_of(st, low_u32(a.rcx)) != DRM_KIND_ENV {
+            ret_i32(E_DRM_INVALID_HANDLE)
+        } else {
+            ret_i32(S_OK)
+        }
+        195u32 => ret_i32(S_OK)
+        196u32 => ret_i32(drm_set_app_data(mut st, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9))
+        197u32 => {
+            st.drm_global_options = low_u32(a.rcx)
+            ret_i32(S_OK)
+        }
+        198u32 => ret_i32(drm_set_interval_time(mut st, low_u32(a.rcx), low_u32(a.rdx)))
+        199u32 => ret_i32(drm_set_metadata(mut st, a))
+        200u32 => ret_i32(drm_set_name_and_desc(mut st, a))
+        201u32 => ret_i32(drm_set_revocation_point(mut st, a))
+        202u32 => ret_i32(drm_set_usage_policy(mut st, a))
+        203u32 => ret_i32(E_NOTIMPL)
+        204u32 => ret_i32(S_OK)
+        205u32 => ret_i32(dll_get_class_object_not_avail(a.r8, true))
+        206u32 => ret_i32(S_OK)
+        207u32 => ret_i32(S_OK)
+        208u32 => ret_i32(E_NOTIMPL)
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_msv_scc(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        209u32 => 1u64
+        210u32 => ret_i32(msv_write_not_impl_status(a.arg(6u64)))
+        211u32 => ret_i32(msv_write_not_impl_status(a.arg(6u64)))
+        212u32 => ret_i32(msv_write_not_impl_status(a.arg(6u64)))
+        213u32 => ret_i32(STATUS_SUCCESS)
+        214u32 => 0u64
+        215u32 => ret_i32(msv_write_not_impl_status(a.arg(8u64)))
+        216u32 => ret_i32(STATUS_NOT_IMPLEMENTED)
+        217u32 => 0u64
+        218u32 => 0u64
+        219u32 => msv_is_ip_address_local(a.rcx)
+        220u32 => msv_is_localhost_aliases(a.rcx)
+        221u32 => ret_i32(STATUS_SUCCESS)
+        222u32 => ret_i32(STATUS_NOT_IMPLEMENTED)
+        223u32 => ret_i32(if a.rcx == 0u64 { STATUS_INVALID_PARAMETER } else { STATUS_SUCCESS })
+        224u32 => ret_i32(STATUS_SUCCESS)
+        225u32 => ret_i32(STATUS_SUCCESS)
+        226u32 => ret_i32(ntlm_sp_lsa_mode_initialize(mut st, a.rdx, a.r8, a.r9))
+        227u32 => ret_i32(ntlm_sp_user_mode_initialize(mut st, a.rdx, a.r8, a.r9))
+        228u32 => sccbase_cp_acquire_context_w(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9)
+        229u32 => sccbase_cp_get_prov_param(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, low_u32(a.arg(4u64)))
+        230u32 => ret_i32(S_OK)
+        231u32 => ret_i32(S_OK)
+        _ => ret_i32(STATUS_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn dispatch_slc_sppc(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        // slc.dll (232..253)
+        232u32 => ret_i32(sl_close(mut st, a.rcx))
+        233u32 => ret_i32(sl_fire_event(mut st, a.rcx, a.rdx, a.r8))
+        234u32 => ret_i32(sl_get_installed_sam_apps(mut st, a.rcx, a.rdx))
+        235u32 => ret_i32(sl_get_licensing_status_information(mut st, a))
+        236u32 => ret_i32(sl_get_policy_info(mut st, a))
+        237u32 => ret_i32(sl_get_policy_info_dword(st, a.rcx, a.rdx, a.r8))
+        238u32 => ret_i32(sl_get_scoped_info(mut st, 2u8, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))
+        239u32 => ret_i32(sl_get_sam_license(mut st, a.rcx, a.rdx, a.r8))
+        240u32 => ret_i32(sl_get_slid_list(mut st, a))
+        241u32 => ret_i32(sl_get_scoped_info(mut st, 0u8, a.rcx, 0u64, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        242u32 => ret_i32(sl_get_windows_information(mut st, a.rcx, a.rdx, a.r8, a.r9))
+        243u32 => ret_i32(sl_get_windows_information_dword(a.rcx, a.rdx))
+        244u32 => ret_i32(sl_install_sam_license(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        245u32 => ret_i32(sl_is_windows_genuine_local(a.rcx, a.rdx))
+        246u32 => ret_i32(sl_open(mut st, a.rcx))
+        247u32 => ret_i32(sl_persist_app_policies(mut st, a.rcx, a.rdx, low_u32(a.r8)))
+        248u32 => ret_i32(sl_register_event(mut st, a.rcx, a.rdx, a.r8, a.r9, true))
+        249u32 => ret_i32(sl_register_windows_event(mut st, a.rcx, a.rdx, true))
+        250u32 => ret_i32(sl_uninstall_sam_license(mut st, a.rcx))
+        251u32 => ret_i32(sl_register_event(mut st, a.rcx, a.rdx, a.r8, a.r9, false))
+        252u32 => ret_i32(sl_register_windows_event(mut st, a.rcx, a.rdx, false))
+        // sppc.dll (253..272)
+        253u32 => ret_i32(sl_close(mut st, a.rcx))
+        254u32 => ret_i32(sl_fire_event(mut st, a.rcx, a.rdx, a.r8))
+        255u32 => ret_i32(sl_get_scoped_info(mut st, 1u8, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))
+        256u32 => ret_i32(sl_get_app_policy(mut st, a))
+        257u32 => ret_i32(sl_get_genuine_information(mut st, a))
+        258u32 => ret_i32(sl_get_installed_product_key_ids(st, a.rcx, a.rdx, a.r8, a.r9))
+        259u32 => ret_i32(sl_get_licensing_status_information(mut st, a))
+        260u32 => ret_i32(sl_get_policy_info(mut st, a))
+        261u32 => ret_i32(sl_get_policy_info_dword(st, a.rcx, a.rdx, a.r8))
+        262u32 => ret_i32(sl_get_scoped_info(mut st, 2u8, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))
+        263u32 => ret_i32(sl_get_slid_list(mut st, a))
+        264u32 => ret_i32(sl_get_scoped_info(mut st, 0u8, a.rcx, 0u64, a.rdx, a.r8, a.r9, a.arg(4u64)))
+        265u32 => ret_i32(sl_load_app_policies(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9))
+        266u32 => ret_i32(sl_open(mut st, a.rcx))
+        267u32 => ret_i32(sl_persist_app_policies(mut st, a.rcx, a.rdx, low_u32(a.r8)))
+        268u32 => ret_i32(sl_register_event(mut st, a.rcx, a.rdx, a.r8, a.r9, true))
+        269u32 => ret_i32(sl_set_genuine_information(mut st, a))
+        270u32 => ret_i32(sl_unload_app_policies(mut st, a.rcx, low_u32(a.rdx)))
+        271u32 => ret_i32(sl_register_event(mut st, a.rcx, a.rdx, a.r8, a.r9, false))
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_tbs(
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    match id {
+        272u32 => ret_i32(tbs_get_device_id_with_timeout(a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        273u32 => ret_i32(tbs_get_device_id_string(a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        274u32 => ret_i32(tbs_get_device_id_with_timeout(a.rcx, low_u32(a.rdx), a.r8, a.arg(4u64)))
+        275u32 => ret_u32(tbs_context_create(a.rcx, a.rdx))
+        276u32 => ret_i32(tbs_create_attestation_from_log(a))
+        277u32 => ret_u32(TBS_E_TPM_NOT_FOUND)
+        278u32 => ret_i32(tbs_filter_log(a))
+        279u32 => ret_u32(tbs_get_device_info(low_u32(a.rcx), a.rdx))
+        280u32 => ret_u32(tbs_get_owner_auth(low_u32(a.rdx), a.r9))
+        281u32 => ret_u32(tbs_get_tcg_log(a.r8))
+        282u32 => ret_u32(tbs_get_tcg_log_ex(low_u32(a.rcx), a.r8))
+        283u32 => ret_u32(tbs_get_tcg_logs(a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), low_u32(a.arg(5u64))))
+        284u32 => ret_u32(tbs_phys_presence(a.rdx, low_u32(a.r8), a.arg(4u64)))
+        285u32 => ret_u32(TBS_E_TPM_NOT_FOUND)
+        286u32 => ret_i32(tbs_sha_hash(a))
+        287u32 => ret_u32(TBS_E_INVALID_CONTEXT)
+        288u32 => ret_u32(TBS_E_INVALID_CONTEXT)
+        289u32 => ret_u32(tbs_submit_command(a.arg(6u64)))
+        _ => ret_u32(TBS_E_TPM_NOT_FOUND)
+    }
+}
+
+priv fn dispatch_winscard_lo(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        290u32 => sc_access_event(mut st, false)
+        291u32 => sc_access_event(mut st, true)
+        292u32 => ret_i32(sc_add_reader_to_group(mut st, a.rcx, a.rdx, a.r8, false))
+        293u32 => ret_i32(sc_add_reader_to_group(mut st, a.rcx, a.rdx, a.r8, true))
+        294u32 => ret_i32(sc_begin_transaction(mut st, a.rcx))
+        295u32 => ret_i32(sc_cancel(mut st, a.rcx))
+        296u32 => ret_i32(sc_connect(mut st, a, false))
+        297u32 => ret_i32(sc_connect(mut st, a, true))
+        298u32 => ret_i32(sc_control(st, a.rcx, a.arg(6u64)))
+        299u32 => ret_i32(sc_disconnect(mut st, a.rcx))
+        300u32 => ret_i32(sc_end_transaction(mut st, a.rcx))
+        301u32 => ret_i32(sc_establish_context(mut st, low_u32(a.rcx), a.r9))
+        302u32 => ret_i32(sc_forget_card_type(mut st, a.rcx, a.rdx, false))
+        303u32 => ret_i32(sc_forget_card_type(mut st, a.rcx, a.rdx, true))
+        304u32 => ret_i32(sc_forget_reader(mut st, a.rcx, a.rdx, false))
+        305u32 => ret_i32(sc_forget_reader_group(mut st, a.rcx, a.rdx, false))
+        306u32 => ret_i32(sc_forget_reader_group(mut st, a.rcx, a.rdx, true))
+        307u32 => ret_i32(sc_forget_reader(mut st, a.rcx, a.rdx, true))
+        308u32 => ret_i32(sc_free_memory(mut st, a.rcx, a.rdx))
+        309u32 => ret_i32(sc_get_attrib(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+        310u32 => ret_i32(sc_get_card_provider_name(mut st, a, false))
+        311u32 => ret_i32(sc_get_card_provider_name(mut st, a, true))
+        312u32 => ret_i32(sc_get_provider_id(st, a.rcx, a.rdx, a.r8, false))
+        313u32 => ret_i32(sc_get_provider_id(st, a.rcx, a.rdx, a.r8, true))
+        314u32 => ret_i32(sc_get_status_change(mut st, a.rcx, a.r8, low_u32(a.r9), false))
+        315u32 => ret_i32(sc_get_status_change(mut st, a.rcx, a.r8, low_u32(a.r9), true))
+        316u32 => ret_i32(sc_introduce_card_type(mut st, a, false))
+        317u32 => ret_i32(sc_introduce_card_type(mut st, a, true))
+        318u32 => ret_i32(sc_introduce_reader(mut st, a.rcx, a.rdx, false))
+        319u32 => ret_i32(sc_introduce_reader_group(mut st, a.rcx, a.rdx, false))
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_winscard_hi(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match id {
+        320u32 => ret_i32(sc_introduce_reader_group(mut st, a.rcx, a.rdx, true))
+        321u32 => ret_i32(sc_introduce_reader(mut st, a.rcx, a.rdx, true))
+        322u32 => ret_i32(sc_is_valid_context(st, a.rcx))
+        323u32 => ret_i32(sc_list_cards(mut st, a, false))
+        324u32 => ret_i32(sc_list_cards(mut st, a, true))
+        325u32 => ret_i32(sc_list_interfaces(mut st, a.rcx, a.rdx, a.r8, a.r9, false))
+        326u32 => ret_i32(sc_list_interfaces(mut st, a.rcx, a.rdx, a.r8, a.r9, true))
+        327u32 => ret_i32(sc_list_reader_groups(mut st, a.rcx, a.rdx, a.r8, false))
+        328u32 => ret_i32(sc_list_reader_groups(mut st, a.rcx, a.rdx, a.r8, true))
+        329u32 => ret_i32(sc_list_readers(mut st, a.rcx, a.rdx, a.r8, a.r9, false))
+        330u32 => ret_i32(sc_list_readers(mut st, a.rcx, a.rdx, a.r8, a.r9, true))
+        331u32 => ret_i32(sc_locate_cards(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false))
+        332u32 => ret_i32(sc_locate_cards_by_atr(st, a, false))
+        333u32 => ret_i32(sc_locate_cards_by_atr(st, a, true))
+        334u32 => ret_i32(sc_locate_cards(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true))
+        335u32 => ret_i32(sc_reconnect(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.arg(4u64)))
+        336u32 => {
+            sc_release_all_events(mut st)
+            0u64
+        }
+        337u32 => ret_i32(sc_release_context(mut st, a.rcx))
+        338u32 => {
+            sc_release_event(mut st, false)
+            0u64
+        }
+        339u32 => {
+            sc_release_event(mut st, true)
+            0u64
+        }
+        340u32 => ret_i32(sc_remove_reader_from_group(mut st, a.rcx, a.rdx, a.r8, false))
+        341u32 => ret_i32(sc_remove_reader_from_group(mut st, a.rcx, a.rdx, a.r8, true))
+        342u32 => ret_i32(sc_set_attrib(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)))
+        343u32 => ret_i32(sc_set_card_provider_name(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false))
+        344u32 => ret_i32(sc_set_card_provider_name(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, true))
+        345u32 => ret_i32(sc_state(st, a))
+        346u32 => ret_i32(sc_status(mut st, a, false))
+        347u32 => ret_i32(sc_status(mut st, a, true))
+        348u32 => ret_i32(sc_transmit(st, a.rcx, a.rdx, a.arg(6u64)))
+        _ => ret_i32(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal callback dispatch (`0..83`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_internal_sspi(
+    mut st: Win32T3CryptoSec2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    match slot {
+        INT_KERB_SP_INIT => ret_i32(kerb_sp_initialize(mut st))
+        INT_KERB_SP_SHUTDOWN => ret_i32(kerb_sp_shutdown(mut st))
+        INT_KERB_SP_GET_INFO => ret_i32(kerb_sp_get_info(mut st, a.rcx))
+        INT_KERB_SP_ACQUIRE_CRED => ret_i32(SEC_E_NO_CREDENTIALS)
+        INT_KERB_SP_INVALID_HANDLE => ret_i32(SEC_E_INVALID_HANDLE)
+        INT_KERB_SP_UNSUPPORTED => ret_i32(SEC_E_UNSUPPORTED_FUNCTION)
+        INT_KERB_SP_INSTANCE_INIT => ret_i32(STATUS_SUCCESS)
+        INT_KERB_SP_DELETE_USER_CTX => ret_i32(STATUS_SUCCESS)
+        INT_NTLM_SP_INIT => ret_i32(STATUS_SUCCESS)
+        INT_NTLM_SP_SHUTDOWN => ret_i32(STATUS_SUCCESS)
+        INT_NTLM_SP_GET_INFO => ret_i32(ntlm_sp_get_info(mut st, a.rcx))
+        INT_NTLM_SP_UNSUPPORTED => ret_i32(SEC_E_UNSUPPORTED_FUNCTION)
+        INT_NTLM_SP_INSTANCE_INIT => ret_i32(STATUS_SUCCESS)
+        INT_NTLM_SP_INIT_USER_CTX => ret_i32(ntlm_sp_init_user_ctx(mut st, a.rcx, a.rdx))
+        INT_NTLM_SP_MAKE_SIG => ret_i32(ntlm_sp_make_signature(mut st, a.rcx, a.r8))
+        INT_NTLM_SP_VERIFY_SIG => ret_i32(ntlm_sp_verify_signature(mut st, a.rcx, a.rdx, a.r9))
+        INT_NTLM_SP_SEAL => ret_i32(ntlm_sp_seal_message(mut st, a.rcx, a.r8))
+        INT_NTLM_SP_UNSEAL => ret_i32(ntlm_sp_unseal_message(mut st, a.rcx, a.rdx, a.r9))
+        INT_NTLM_SP_DELETE_USER_CTX => ret_i32(ntlm_sp_delete_user_ctx(mut st, a.rcx))
+        _ => ret_i32(STATUS_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn dispatch_internal_cd_cksum(
+    mut st: Win32T3CryptoSec2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    match slot {
+        INT_CD_RNG_BUILTIN => cd_rng_builtin_generate(a.rcx, low_u32(a.rdx))
+        INT_CD_CK_NOT_IMPL => ret_i32(STATUS_NOT_IMPLEMENTED)
+        INT_CD_CK_SUM => ret_i32(cd_ck_sum(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        INT_CD_CK_FINALIZE => ret_i32(cd_ck_finalize(st, a.rcx, a.rdx))
+        INT_CD_CK_FINISH => ret_i32(cd_ck_finish(mut st, a.rcx))
+        INT_CD_CK_CRC32_INIT => ret_i32(cd_ck_init_simple(mut st, CK_CRC32, 0u32, false, a.rdx))
+        INT_CD_CK_CRC32_INIT_EX => ret_i32(cd_ck_init_simple(mut st, CK_CRC32, 0u32, false, a.r9))
+        INT_CD_CK_REAL_CRC32_INIT => ret_i32(cd_ck_init_simple(mut st, CK_CRC32, 0xFFFF_FFFFu32, true, a.rdx))
+        INT_CD_CK_REAL_CRC32_INIT_EX => ret_i32(cd_ck_init_simple(mut st, CK_CRC32, 0xFFFF_FFFFu32, true, a.r9))
+        INT_CD_CK_MD4_INIT => ret_i32(cd_ck_init_simple(mut st, CK_MD4, 0u32, false, a.rdx))
+        INT_CD_CK_MD4_INIT_EX => ret_i32(cd_ck_init_simple(mut st, CK_MD4, 0u32, false, a.r9))
+        INT_CD_CK_MD5_INIT => ret_i32(cd_ck_init_simple(mut st, CK_MD5, 0u32, false, a.rdx))
+        INT_CD_CK_MD5_INIT_EX => ret_i32(cd_ck_init_simple(mut st, CK_MD5, 0u32, false, a.r9))
+        INT_CD_CK_SHA1_INIT => ret_i32(cd_ck_init_simple(mut st, CK_SHA1, 0u32, false, a.rdx))
+        INT_CD_CK_SHA1_INIT_EX => ret_i32(cd_ck_init_simple(mut st, CK_SHA1, 0u32, false, a.r9))
+        INT_CD_CK_HMAC_MD5_INIT_EX => ret_i32(cd_ck_hmac_md5_init_ex(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), false, a.r9))
+        INT_CD_CK_HMAC_MD5_OLD_INIT_EX => ret_i32(cd_ck_hmac_md5_init_ex(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), true, a.r9))
+        INT_CD_CK_AES_KC_INIT_EX => ret_i32(cd_ck_aes_init_ex(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), 0x99u8, a.r9))
+        INT_CD_CK_AES_KI_INIT_EX => ret_i32(cd_ck_aes_init_ex(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), 0x55u8, a.r9))
+        INT_CD_CK_DES_MAC_K_INIT_EX => ret_i32(cd_ck_des_mac_init_ex(mut st, a.rcx, low_u32(a.rdx), false, a.r9))
+        INT_CD_CK_DES_MAC_ZERO_INIT_EX => ret_i32(cd_ck_des_mac_init_ex(mut st, a.rcx, low_u32(a.rdx), true, a.r9))
+        INT_CD_CK_DES_MAC_INIT_EX2 => ret_i32(cd_ck_des_mac_init_ex2(mut st, a.rcx, low_u32(a.rdx), a.r8, a.arg(4u64)))
+        INT_CD_CK_MD25_INIT_EX => ret_i32(cd_ck_md25_init_ex(mut st, a.rcx, low_u32(a.rdx), a.r9))
+        INT_CD_CK_MD5_DES8_INIT_EX => ret_i32(cd_ck_md5_des8_init_ex(mut st, a.rcx, low_u32(a.rdx), a.r9))
+        _ => ret_i32(STATUS_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn dispatch_internal_cd_cipher(
+    mut st: Win32T3CryptoSec2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    match slot {
+        INT_CD_CRYPT_FINISH => ret_i32(cd_crypt_finish(mut st, a.rcx))
+        INT_CD_AES_INIT => ret_i32(cd_aes_init(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, false))
+        INT_CD_AES_PLAIN_INIT => ret_i32(cd_aes_init(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, true))
+        INT_CD_AES_ENCRYPT => ret_i32(cd_aes_encrypt(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        INT_CD_AES_DECRYPT => ret_i32(cd_aes_decrypt(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        INT_CD_AES_PLAIN_ENCRYPT => ret_i32(cd_aes_plain_crypt(mut st, true, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        INT_CD_AES_PLAIN_DECRYPT => ret_i32(cd_aes_plain_crypt(mut st, false, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        INT_CD_AES_CONTROL_UNSUP => ret_i32(STATUS_NOT_SUPPORTED)
+        INT_CD_AES_PLAIN_CONTROL => ret_i32(cd_aes_plain_control(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9)))
+        INT_CD_AES128_HASH_PW => ret_i32(cd_aes_hash_password(a.rcx, a.rdx, low_u32(a.r8), a.r9, 16u64))
+        INT_CD_AES256_HASH_PW => ret_i32(cd_aes_hash_password(a.rcx, a.rdx, low_u32(a.r8), a.r9, 32u64))
+        INT_CD_AES128_RAND_KEY => ret_i32(cd_aes_random_key(mut st, a.rcx, low_u32(a.rdx), a.r8, 16u64))
+        INT_CD_AES256_RAND_KEY => ret_i32(cd_aes_random_key(mut st, a.rcx, low_u32(a.rdx), a.r8, 32u64))
+        INT_CD_AES_PRF => ret_i32(cd_aes_prf(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64)))
+        INT_CD_AES_PRF_PLUS => ret_i32(cd_aes_prf_plus(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), low_u32(a.arg(5u64))))
+        INT_CD_RC4_HMAC_INIT => ret_i32(cd_rc4_hmac_init(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, false))
+        INT_CD_RC4_HMAC_EXP_INIT => ret_i32(cd_rc4_hmac_init(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, true))
+        INT_CD_RC4_HMAC_OLD_INIT => ret_i32(cd_rc4_hmac_init(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, false))
+        INT_CD_RC4_HMAC_OLD_EXP_INIT => ret_i32(cd_rc4_hmac_init(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, true))
+        INT_CD_RC4_MD4_INIT => ret_i32(cd_rc4_md4_init(mut st, a.rcx, low_u32(a.rdx), a.r9))
+        INT_CD_RC4_PLAIN_INIT => ret_i32(cd_rc4_plain_init(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, false))
+        INT_CD_RC4_PLAIN_EXP_INIT => ret_i32(cd_rc4_plain_init(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, true))
+        INT_CD_RC4_ENCRYPT => ret_i32(cd_rc4_encrypt(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        INT_CD_RC4_DECRYPT => ret_i32(cd_rc4_decrypt(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        INT_CD_RC4_HASH_PW => ret_i32(cd_rc4_hash_password(a.rcx, a.r9))
+        INT_CD_RC4_RAND_KEY => ret_i32(cd_aes_random_key(mut st, a.rcx, low_u32(a.rdx), a.r8, 16u64))
+        INT_CD_RC4_MD4_RAND_KEY => ret_i32(cd_rc4_md4_random_key(mut st, a.r8))
+        INT_CD_RC4_CONTROL => ret_i32(STATUS_NOT_SUPPORTED)
+        INT_CD_RC4_PRF => ret_i32(cd_rc4_prf(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64)))
+        INT_CD_RC4_PRF_PLUS => ret_i32(cd_rc4_prf_plus(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), low_u32(a.arg(5u64))))
+        INT_CD_DES_MD5_INIT => ret_i32(cd_des_init(mut st, a.rcx, low_u32(a.rdx), a.r9, CR_DES_MD5))
+        INT_CD_DES_CRC_INIT => ret_i32(cd_des_init(mut st, a.rcx, low_u32(a.rdx), a.r9, CR_DES_CRC))
+        INT_CD_DES_PLAIN_INIT => ret_i32(cd_des_init(mut st, a.rcx, low_u32(a.rdx), a.r9, CR_DES_PLAIN))
+        INT_CD_DES_ENCRYPT => ret_i32(cd_des_encrypt(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        INT_CD_DES_DECRYPT => ret_i32(cd_des_decrypt(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64)))
+        INT_CD_DES_HASH_PW => ret_i32(cd_des_hash_password(a.rcx, a.rdx, a.r9))
+        INT_CD_DES_RAND_KEY => ret_i32(cd_des_random_key(mut st, a.rcx, low_u32(a.rdx), a.r8))
+        INT_CD_DES_CONTROL => ret_i32(STATUS_NOT_SUPPORTED)
+        INT_CD_DES_PRF => ret_i32(cd_des_prf(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64)))
+        INT_CD_DES_PRF_PLUS => ret_i32(cd_des_prf_plus(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), low_u32(a.arg(5u64))))
+        _ => ret_i32(STATUS_NOT_IMPLEMENTED)
+    }
+}
+
+/// Dispatch an internal SSPI or `cryptdll` callback slot (`0..83`).
+pub fn dispatch_internal_with_host(
+    mut st: Win32T3CryptoSec2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if st.destroyed || slot >= INT_CD_END { return .None }
+    if slot < INT_CD_FIRST {
+        return .Some(dispatch_internal_sspi(mut st, slot, a))
+    }
+    if slot < INT_CD_CRYPT_FINISH {
+        return .Some(dispatch_internal_cd_cksum(mut st, slot, a))
+    }
+    .Some(dispatch_internal_cd_cipher(mut st, slot, a))
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points (ID, VA, name, token)
+// ---------------------------------------------------------------------------
+
+/// Dispatch a public export by dense slot ID (`0..349`) under an active `CryptoSec2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id < 13u32 { return .Some(dispatch_amsi(mut st, id, a)) }
+    if id < 24u32 { return .Some(dispatch_cryptdll(mut st, id, a)) }
+    if id < 57u32 { return .Some(dispatch_cryptext_ctapi(id, a)) }
+    if id < 109u32 { return .Some(dispatch_feclient(mut st, id, a)) }
+    if id < 120u32 { return .Some(dispatch_kerberos(mut st, id, a)) }
+    if id < 165u32 { return .Some(dispatch_msdrm_lo(mut st, id, a)) }
+    if id < 209u32 { return .Some(dispatch_msdrm_hi(mut st, id, a)) }
+    if id < 232u32 { return .Some(dispatch_msv_scc(mut st, id, a)) }
+    if id < 272u32 { return .Some(dispatch_slc_sppc(mut st, id, a)) }
+    if id < 290u32 { return .Some(dispatch_tbs(id, a)) }
+    if id < 320u32 { return .Some(dispatch_winscard_lo(mut st, id, a)) }
+    .Some(dispatch_winscard_hi(mut st, id, a))
+}
+
+/// Dispatch a public export by dense slot ID under `CryptoSec2Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Win32T3CryptoSec2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec2Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a public export or internal callback VA relative to `(base, stride)`.
+pub fn dispatch_va_at_with_host(
+    mut st: Win32T3CryptoSec2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if internal_id_from_va_at(base, stride, va) is .Some(slot) {
+        return dispatch_internal_with_host(mut st, slot, a)
+    }
+    .None
+}
+
+pub fn dispatch_va_at(
+    mut st: Win32T3CryptoSec2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a public export or internal callback VA at default `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn dispatch_va_with_host(
+    mut st: Win32T3CryptoSec2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a public export or internal callback VA under `CryptoSec2Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: Win32T3CryptoSec2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    }
+}
+
+pub fn dispatch_token_with_host(
+    mut st: Win32T3CryptoSec2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    dispatch_va_at_with_host(mut st, st.dispatch_base, st.dispatch_stride, va, a)
+}
+
+pub fn dispatch_token(
+    mut st: Win32T3CryptoSec2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, st.dispatch_base, st.dispatch_stride, va, a)
+    }
+}
+
+pub fn dispatch_by_name_with_host(
+    mut st: Win32T3CryptoSec2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+pub fn dispatch_by_name(
+    mut st: Win32T3CryptoSec2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec2Host.Unavailable } {
+        dispatch_by_name_with_host(mut st, dll, name, a)
+    }
+}

@@ -1,0 +1,960 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit and integration tests for win32_t3_crypto_sec_2 (slot 0xA2).
+// Derived from crates/win32-rt/src/misc/{amsi,cryptdll,cryptext,ctapi32,feclient,
+// kerberos,mscat32,msdrm,msv1_0,sccbase,slc,sppc,tbs,winscard}.rs and submodules
+// (Wine 11.23 / 12.0-rc2; Copyright 2021 Alex Henrie and the Wine project authors).
+
+/// Comprehensive unit and integration tests for `win32_t3_crypto_sec_2` (slot
+/// `0xA2`, `0xFFFF_4000_A200_0000`, 14 DLLs): registration & upgrade contract,
+/// `Win32T3CryptoSec2State` lifecycle, `DataPtr` PCI globals, real
+/// `win32_bcrypt.BcryptAppleFfi` AES-128/256 CTS-HMAC-SHA1-96 roundtrip &
+/// tamper checks, `Tbsi_ShaHash` FIPS SHA-256/HMAC KATs, `msv1_0` signing &
+/// fail-closed sealing, `cryptdll` registry & fail-closed legacy MD4/DES/RC4,
+/// `msdrm` 13-arg/16-arg Win64 stack dispatch & fail-closed clock, `slc`/`sppc`
+/// shared session ABI & XML validation, `tbs` WBCL filter & attestation replay,
+/// `feclient` EFS/EDP, `winscard` lifecycle & `SCARD_AUTOALLOCATE`, `amsi`,
+/// `cryptext`, `ctapi32`, `kerberos`, `sccbase`, and mock `CryptoSec2Host`.
+namespace win32_t3_crypto_sec_2
+
+priv fn t_heap() -> win32_rt_base.GuestHeap needs { port_guest_mem.GuestMemSys } {
+    let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 65536u64, 0u64)) else {
+        assert false
+        return t_heap()
+    }
+    move h
+}
+
+priv fn t_alloc(mut h: win32_rt_base.GuestHeap, sz: u64) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let req = if sz == 0u64 { 1u64 } else { sz }
+    let .Ok(va) = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, req)) else {
+        assert false
+        return 0u64
+    }
+    va
+}
+
+priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let wb = win32_rt_base.utf8_to_utf16le_z(s)
+    let va = t_alloc(mut h, wb.len())
+    wr_bytes(va, wb.view_of())
+    va
+}
+
+priv fn t_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let va = t_alloc(mut h, v.len())
+    wr_bytes(va, v.view_of())
+    va
+}
+
+priv fn t_bytes(mut h: win32_rt_base.GuestHeap, src: [u8]) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let va = t_alloc(mut h, max64(src.len(), 1u64))
+    if !src.is_empty() { wr_bytes(va, src) }
+    va
+}
+
+priv fn t_ustr(mut h: win32_rt_base.GuestHeap, s: str) -> u64
+    needs { port_guest_mem.GuestMemSys }
+{
+    let wb = win32_rt_base.utf8_to_utf16le_z(s)
+    let blen = if wb.len() >= 2u64 { wb.len() - 2u64 } else { 0u64 }
+    let buf = t_bytes(mut h, wb.view_of())
+    let us = t_alloc(mut h, 16u64)
+    wr_u16(us, low_u16(blen))
+    wr_u16(us + 2u64, low_u16(wb.len()))
+    wr_u64(us + 8u64, buf)
+    us
+}
+
+priv fn t_args(
+    mut h: win32_rt_base.GuestHeap,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    stack: [u64],
+) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    if stack.is_empty() {
+        return Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)
+    }
+    let rsp = t_alloc(mut h, WIN64_STACK_ARG_OFFSET + stack.len() * 8u64)
+    for i in 0u64..stack.len() {
+        wr_u64(rsp + WIN64_STACK_ARG_OFFSET + i * 8u64, stack[i])
+    }
+    Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+}
+
+priv fn t_state() -> Win32T3CryptoSec2State needs { port_guest_mem.GuestMemSys } {
+    let .Ok(st) = (try Win32T3CryptoSec2State.new()) else {
+        assert false
+        return t_state()
+    }
+    move st
+}
+
+priv fn t_call(
+    mut st: Win32T3CryptoSec2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    let .Some(r) = dispatch_by_name(mut st, dll, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_host(
+    mut st: Win32T3CryptoSec2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    let .Some(r) = dispatch_by_name_with_host(mut st, dll, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 87u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 55u8 }
+    0u8
+}
+
+priv fn t_hex(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(hex.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < hex.len() {
+        out.push((t_nibble(hex.byte(i)) << 4u8) | t_nibble(hex.byte(i + 1u64)))
+        i += 2u64
+    }
+    move out
+}
+
+// Stateless mock host verifying wiring (symmetric 0x5A XOR for mock stream only;
+// zero hand-rolled crypto primitives).
+priv layer MockCryptoHost: CryptoSec2Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_valid_callback(_addr: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn det_entropy_fill(_len: u64) -> Option<Vec<u8>> { .None }
+    fn md4_hash(_data: [u8]) -> Option<Vec<u8>> {
+        let out: Vec<u8> = Vec.zeroed_u8(16u64)
+        out[0u64] = 0x4Du8
+        out[15u64] = 0x34u8
+        .Some(move out)
+    }
+    fn des_crypt(encrypt: bool, _key: [u8], iv: [u8], data: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let _ = encrypt
+        let out: Vec<u8> = Vec.with_capacity(data.len())
+        for i in 0u64..data.len() { out.push(data[i] ^ 0xA5u8) }
+        let niv: Vec<u8> = if iv.is_empty() { [] } else { vec_from_slice(iv) }
+        .Some((move out, move niv))
+    }
+    fn rc4_apply(_key: [u8], data: [u8]) -> Option<Vec<u8>> {
+        let out: Vec<u8> = Vec.with_capacity(data.len())
+        for i in 0u64..data.len() { out.push(data[i] ^ 0x5Au8) }
+        .Some(move out)
+    }
+    fn rc4_stream_create(_key: [u8]) -> Option<u64> { .Some(0x7777u64) }
+    fn rc4_stream_apply(handle: u64, data: [u8]) -> Option<Vec<u8>> {
+        if handle != 0x7777u64 { return .None }
+        let out: Vec<u8> = Vec.with_capacity(data.len())
+        for i in 0u64..data.len() { out.push(data[i] ^ 0x5Au8) }
+        .Some(move out)
+    }
+    fn rc4_stream_destroy(_handle: u64) {}
+    fn stat_file(win_path: str) -> HostFileStat {
+        let lo = ascii_lower_str(win_path)
+        if lo == "c:\\temp\\secret.txt" {
+            return .Found { canonical_key: "c:\\temp\\secret.txt", is_dir: false, readonly: false }
+        }
+        if lo == "c:\\temp\\ro.txt" {
+            return .Found { canonical_key: "c:\\temp\\ro.txt", is_dir: false, readonly: true }
+        }
+        .NotFound
+    }
+    fn canonical_path_key(win_path: str) -> Option<str> { .Some(ascii_lower_str(win_path)) }
+    fn cryptext_open_cer(_hwnd: u64, path: str) -> i32 {
+        if path == "c:\\cert.cer" { S_OK } else { E_FAIL }
+    }
+    fn rsaenh_cp_acquire_context(
+        ph_prov: u64,
+        _psz_container_a: u64,
+        _dw_flags: u32,
+        _p_vtable_a: u64,
+    ) -> HostBoolResult {
+        if ph_prov != 0u64 {
+            wr_u64(ph_prov, 0x0042_0001u64)
+            return HostBoolResult { ok: true, last_error: 0u32 }
+        }
+        HostBoolResult { ok: false, last_error: ERROR_INVALID_PARAMETER }
+    }
+    fn rsaenh_cp_get_prov_param(
+        h_prov: u64,
+        dw_param: u32,
+        pb_data: u64,
+        pdw_data_len: u64,
+        _dw_flags: u32,
+    ) -> HostBoolResult {
+        if h_prov != 0x0042_0001u64 {
+            return HostBoolResult { ok: false, last_error: ERROR_INVALID_HANDLE }
+        }
+        let _ = (dw_param, pb_data, pdw_data_len)
+        HostBoolResult { ok: true, last_error: 0u32 }
+    }
+    fn event_object_id(handle: u64) -> Option<u64> {
+        if handle == 0x101u64 { .Some(9001u64) } else { .None }
+    }
+    fn event_set_by_id(handle: u64, object_id: u64) -> bool {
+        handle == 0x101u64 && object_id == 9001u64
+    }
+    fn event_create(_manual_reset: bool, initial_state: bool) -> Option<u64> {
+        .Some(if initial_state { 0x201u64 } else { 0x202u64 })
+    }
+    fn event_set(handle: u64) -> bool { handle == 0x201u64 || handle == 0x202u64 }
+    fn event_close(handle: u64) -> bool { handle == 0x201u64 || handle == 0x202u64 }
+    fn is_administrator() -> bool { true }
+    fn num_cpus() -> u32 { 8u32 }
+    fn system_time_utc() -> Option<SystemTime> {
+        .Some(SystemTime {
+            year: 2026u16, month: 6u16, day_of_week: 1u16, day: 15u16,
+            hour: 12u16, minute: 30u16, second: 45u16, milliseconds: 123u16,
+        })
+    }
+    fn reg_query_hklm_values(subkey: str, value_names: [str]) -> Vec<HostRegValue> {
+        let _ = subkey
+        let out: Vec<HostRegValue> = Vec.with_capacity(value_names.len())
+        for i in 0u64..value_names.len() {
+            if value_names[i] == "WindowsAIKHash" {
+                let d: Vec<u8> = Vec.zeroed_u8(20u64)
+                for j in 0u64..20u64 { d[j] = (j + 1u64).to_u8() }
+                out.push(.Present { reg_type: 3u32, data: move d })
+            } else if value_names[i] == "TpmBackedDeviceID" {
+                let d: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+                out.push(.Present { reg_type: 4u32, data: move d })
+            } else {
+                out.push(.Missing)
+            }
+        }
+        move out
+    }
+}
+
+test "registration contract band bounds ordinals forwards and data exports" {
+    assert DISPATCH_BASE == 0xFFFF_4000_A200_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert BAND_END == 0xFFFF_4000_A300_0000u64
+    assert EXPORT_COUNT == 349u64
+    assert DATA_EXPORT_COUNT == 3u64
+    assert FORWARD_COUNT == 57u64
+    assert ORDINAL_EXPORT_COUNT == 7u64
+    assert INTERNAL_COUNT == 83u64
+    assert DISPATCH_END <= BAND_END
+    assert SLICE_DLL_NAMES.len() == 14u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 14u64
+
+    // Strictly sorted and unique across all 349 FnPtr + 57 Forward entries.
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let e = EXPORT_ENTRIES[i]
+        if i > 0u64 {
+            let p = EXPORT_ENTRIES[i - 1u64]
+            assert p.0 < e.0 || (p.0 == e.0 && p.1 < e.1)
+        }
+        let key = "${e.0}!${e.1}"
+        assert seen.insert(move key)
+        assert export_name_by_id(i.to_u32()) == .Some(e.1.clone())
+        assert export_dll_by_id(i.to_u32()) == .Some(e.0.clone())
+        assert export_id_by_name(e.0, e.1) == .Some(i.to_u32())
+        let .Some(tok) = export_token(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert is_export_va(tok)
+        assert is_dispatch_va(tok)
+    }
+    assert export_name_by_id(349u32).is_none()
+    assert export_token(349u32).is_none()
+    assert !is_export_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_dispatch_va(internal_token(0u32))
+    assert is_dispatch_va(internal_token(82u32))
+    assert !is_dispatch_va(internal_token(83u32))
+
+    let fwds = forward_exports()
+    assert fwds.len() == 57u64
+    for i in 0u64..fwds.len() {
+        let key = "${fwds[i].dll}!${fwds[i].name}"
+        assert seen.insert(move key)
+    }
+    assert seen.len() == 406u64
+
+    // Fixed dual ordinals (7 total, 0 ordinal-only).
+    let ords = ordinal_exports()
+    assert ords.len() == 7u64
+    assert ordinal_for_id(116u32) == .Some(1u16)
+    assert ordinal_for_id(111u32) == .Some(2u16)
+    assert ordinal_for_id(118u32) == .Some(3u16)
+    assert ordinal_for_id(119u32) == .Some(4u16)
+    assert ordinal_for_id(117u32) == .Some(32u16)
+    assert ordinal_for_id(249u32) == .Some(34u16)
+    assert ordinal_for_id(252u32) == .Some(40u16)
+    assert ordinal_for_id(0u32).is_none()
+
+    // Atomic validation on bad base/stride/overflow.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, 0xFFFF_FFFF_FFFF_FFE0u64, 16u64)) == .Err(.AddressOverflow)
+
+    // Seed WineStub + Forward (both upgraded) and concrete FnPtr (preserved).
+    reg.register_export(
+        "amsi.dll",
+        .Name("AmsiInitialize"),
+        .WineStub { module: "amsi.dll", key: .Name("AmsiInitialize"), syscall: false },
+    )
+    reg.register_forward("amsi.dll", .Name("AmsiOpenSession"), "other.dll", .Name("Foo"))
+    reg.register_export("amsi.dll", .Name("AmsiCloseSession"), .FnPtr(0x1111_2222u64))
+
+    let stats = register_exports_with_stats(mut reg)
+    assert stats.fn_added == 348u64
+    assert stats.fwd_added == 57u64
+    assert stats.ord_added == 7u64
+    assert stats.skipped_existing == 1u64
+    assert stats.total_written() == 412u64
+
+    // Concrete entry stayed preserved; stub and forward were upgraded.
+    let .Ok(kept) = (try reg.resolve_detailed("amsi.dll", .Name("AmsiCloseSession"))) else {
+        assert false
+        return
+    }
+    assert kept.target == .FnPtr(0x1111_2222u64)
+
+    // Idempotent second pass.
+    let stats2 = register_exports_with_stats(mut reg)
+    assert stats2.total_written() == 0u64
+    assert stats2.skipped_existing == 413u64
+
+    // Clean registry counts: 413 without state, 416 with state (+3 winscard DataPtr).
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = t_state()
+        let reg2 = win32_abi_core.DllRegistry.new()
+        assert register_exports(mut reg2) == 413u64
+        let reg3 = win32_abi_core.DllRegistry.new()
+        let .Ok(n3) = (try register_exports_with_state(mut reg3, st)) else {
+            assert false
+            return
+        }
+        assert n3 == 416u64
+
+        // Verify the 3 SCARD_IO_REQUEST PCI globals (8 bytes each).
+        let des = data_exports(st)
+        assert des.len() == 3u64
+        assert rd_u32(st.sc_pci_t0_va) == 1u32 && rd_u32(st.sc_pci_t0_va + 4u64) == 8u32
+        assert rd_u32(st.sc_pci_t1_va) == 2u32 && rd_u32(st.sc_pci_t1_va + 4u64) == 8u32
+        assert rd_u32(st.sc_pci_raw_va) == 0x10000u32 && rd_u32(st.sc_pci_raw_va + 4u64) == 8u32
+
+        // Verify ordinal binding resolves identically to named binding.
+        let .Ok(r_ord) = (try reg3.resolve_detailed("slc.dll", .Ordinal(34u16))) else {
+            assert false
+            return
+        }
+        let .Ok(r_nam) = (try reg3.resolve_detailed("slc.dll", .Name("SLRegisterWindowsEvent"))) else {
+            assert false
+            return
+        }
+        assert r_ord.target == r_nam.target
+
+        // Verify idempotent destroy and post-destroy dispatch returning .None.
+        assert !st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert dispatch_by_id(mut st, 9u32, Win64Args {}).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+    }
+}
+
+test "cryptdll registry aes cts roundtrip tamper and fail closed legacy" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = t_state()
+        let h = t_heap()
+
+        // CDBuildVect (16) and CDBuildIntegrityVect (9).
+        let cnt_va = t_alloc(mut h, 4u64)
+        let arr_va = t_alloc(mut h, 32u64 * 4u64)
+        assert t_call(mut st, "cryptdll.dll", "CDBuildVect", t_args(mut h, cnt_va, arr_va, 0u64, 0u64, [])) == 0u64
+        assert rd_u32(cnt_va) == 16u32
+        assert t_call(mut st, "cryptdll.dll", "CDBuildIntegrityVect", t_args(mut h, cnt_va, arr_va, 0u64, 0u64, [])) == 0u64
+        assert rd_u32(cnt_va) == 9u32
+
+        // CDGenerateRandomBits via BcryptAppleFfi.
+        let rnd_va = t_alloc(mut h, 32u64)
+        assert t_call(mut st, "cryptdll.dll", "CDGenerateRandomBits", t_args(mut h, rnd_va, 32u64, 0u64, 0u64, [])) == 1u64
+
+        // Locate AES-128 (etype 17) & AES-256 (etype 18) and roundtrip encrypt/decrypt + tamper.
+        for ei in 0u64..2u64 {
+            let etype: u64 = if ei == 0u64 { 17u64 } else { 18u64 }
+            let klen: u64 = if ei == 0u64 { 16u64 } else { 32u64 }
+            let pec_va = t_alloc(mut h, 8u64)
+            assert t_call(mut st, "cryptdll.dll", "CDLocateCSystem", t_args(mut h, etype, pec_va, 0u64, 0u64, [])) == 0u64
+            let ec_va = rd_u64(pec_va)
+            let fn_init = rd_u64(ec_va + 0x28u64)
+            let fn_enc = rd_u64(ec_va + 0x30u64)
+            let fn_dec = rd_u64(ec_va + 0x38u64)
+            let fn_fin = rd_u64(ec_va + 0x40u64)
+
+            let key: Vec<u8> = Vec.zeroed_u8(klen)
+            for j in 0u64..klen { key[j] = (j * 3u64 + 1u64).to_u8() }
+            let key_va = t_bytes(mut h, key.view_of())
+            let pctx = t_alloc(mut h, 8u64)
+            assert dispatch_va(mut st, fn_init, t_args(mut h, key_va, klen, 2u64, pctx, [])) == .Some(0u64)
+            let ctx = rd_u64(pctx)
+            assert ctx != 0u64 && (ctx >> 56u64) == 0u64
+
+            let pt = std.bytes.of_str("Hello Kerberos AES CTS-HMAC-SHA1-96!")
+            let pt_va = t_bytes(mut h, pt.view_of())
+            let ct_va = t_alloc(mut h, 128u64)
+            let ct_len_va = t_alloc(mut h, 4u64)
+            wr_u32(ct_len_va, 128u32)
+            assert dispatch_va(mut st, fn_enc, t_args(mut h, ctx, pt_va, pt.len(), ct_va, [ct_len_va])) == .Some(0u64)
+            let ct_len = rd_u32(ct_len_va).to_u64()
+            assert ct_len == 16u64 + pt.len() + 12u64
+
+            let out_va = t_alloc(mut h, 128u64)
+            let out_len_va = t_alloc(mut h, 4u64)
+            wr_u32(out_len_va, 128u32)
+            assert dispatch_va(mut st, fn_dec, t_args(mut h, ctx, ct_va, ct_len, out_va, [out_len_va])) == .Some(0u64)
+            assert rd_u32(out_len_va).to_u64() == pt.len()
+            let dec = rd_bytes(out_va, pt.len())
+            assert dec.view_of() == pt.view_of()
+
+            // Tamper with ciphertext and verify rejection.
+            wr_u8(ct_va + 17u64, rd_u8(ct_va + 17u64) ^ 0xFFu8)
+            let .Some(tr) = dispatch_va(mut st, fn_dec, t_args(mut h, ctx, ct_va, ct_len, out_va, [out_len_va])) else {
+                assert false
+                return
+            }
+            assert tr != 0u64
+
+            assert dispatch_va(mut st, fn_fin, t_args(mut h, pctx, 0u64, 0u64, 0u64, [])) == .Some(0u64)
+        }
+
+        // Legacy RC4-HMAC (23), DES-CBC-MD5 (3), MD4 checksum (2) fail closed under Unavailable.
+        let rc4_out = t_alloc(mut h, 16u64)
+        let pw_us = t_ustr(mut h, "password")
+        assert dispatch_va(mut st, internal_token(INT_CD_RC4_HASH_PW), t_args(mut h, pw_us, 0u64, 0u64, rc4_out, [])) == .Some(ret_i32(STATUS_NOT_SUPPORTED))
+        let salt_us = t_ustr(mut h, "REALMuser")
+        assert dispatch_va(mut st, internal_token(INT_CD_DES_HASH_PW), t_args(mut h, pw_us, salt_us, 0u64, rc4_out, [])) == .Some(ret_i32(STATUS_NOT_SUPPORTED))
+
+        let pck = t_alloc(mut h, 8u64)
+        assert dispatch_va(mut st, internal_token(INT_CD_CK_MD4_INIT), t_args(mut h, 0u64, pck, 0u64, 0u64, [])) == .Some(0u64)
+        let ckh = rd_u64(pck)
+        assert dispatch_va(mut st, internal_token(INT_CD_CK_FINALIZE), t_args(mut h, ckh, rc4_out, 0u64, 0u64, [])) == .Some(ret_i32(STATUS_NOT_SUPPORTED))
+        assert dispatch_va(mut st, internal_token(INT_CD_CK_FINISH), t_args(mut h, pck, 0u64, 0u64, 0u64, [])) == .Some(0u64)
+
+        // CRC-32 checksum works offline.
+        assert dispatch_va(mut st, internal_token(INT_CD_CK_REAL_CRC32_INIT), t_args(mut h, 0u64, pck, 0u64, 0u64, [])) == .Some(0u64)
+        let ckh2 = rd_u64(pck)
+        let msg = std.bytes.of_str("123456789")
+        let msg_va = t_bytes(mut h, msg.view_of())
+        assert dispatch_va(mut st, internal_token(INT_CD_CK_SUM), t_args(mut h, ckh2, 9u64, msg_va, 0u64, [])) == .Some(0u64)
+        let crc_va = t_alloc(mut h, 4u64)
+        assert dispatch_va(mut st, internal_token(INT_CD_CK_FINALIZE), t_args(mut h, ckh2, crc_va, 0u64, 0u64, [])) == .Some(0u64)
+        assert rd_u32(crc_va) == 0xCBF4_3926u32
+        assert dispatch_va(mut st, internal_token(INT_CD_CK_FINISH), t_args(mut h, pck, 0u64, 0u64, 0u64, [])) == .Some(0u64)
+
+        // LIFO override in CDRegisterCSystem / CDLocateCSystem.
+        let custom = t_alloc(mut h, CD_ECRYPT_SIZE)
+        wr_i32(custom, 17i32)
+        wr_u32(custom + 0x0Cu64, 16u32)
+        wr_u64(custom + 0x28u64, internal_token(INT_CD_AES_INIT))
+        wr_u64(custom + 0x30u64, internal_token(INT_CD_AES_ENCRYPT))
+        wr_u64(custom + 0x38u64, internal_token(INT_CD_AES_DECRYPT))
+        wr_u64(custom + 0x40u64, internal_token(INT_CD_CRYPT_FINISH))
+        assert t_call(mut st, "cryptdll.dll", "CDRegisterCSystem", t_args(mut h, custom, 0u64, 0u64, 0u64, [])) == 0u64
+        let pec_va = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "cryptdll.dll", "CDLocateCSystem", t_args(mut h, 17u64, pec_va, 0u64, 0u64, [])) == 0u64
+        assert rd_u32(rd_u64(pec_va) + 0x04u64) == 0u32
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+test "msv1_0 kerberos sccbase amsi cryptext ctapi32" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = t_state()
+        let h = t_heap()
+
+        // AMSI lifecycle & scan.
+        let app = t_wstr(mut h, "TestApp")
+        let pctx = t_alloc(mut h, 8u64)
+        let psess = t_alloc(mut h, 8u64)
+        let pres = t_alloc(mut h, 4u64)
+        assert t_call(mut st, "amsi.dll", "AmsiInitialize", t_args(mut h, app, pctx, 0u64, 0u64, [])) == 0u64
+        let actx = rd_u64(pctx)
+        assert t_call(mut st, "amsi.dll", "AmsiOpenSession", t_args(mut h, actx, psess, 0u64, 0u64, [])) == 0u64
+        let asess = rd_u64(psess)
+        let s = t_wstr(mut h, "hello")
+        assert t_call(mut st, "amsi.dll", "AmsiScanString", t_args(mut h, actx, s, 0u64, asess, [pres])) == 0u64
+        let _ = t_call(mut st, "amsi.dll", "AmsiCloseSession", t_args(mut h, actx, asess, 0u64, 0u64, []))
+        let _ = t_call(mut st, "amsi.dll", "AmsiUninitialize", t_args(mut h, actx, 0u64, 0u64, 0u64, []))
+
+        // cryptext & ctapi32.
+        assert t_call(mut st, "cryptext.dll", "CryptExtOpenCERW", Win64Args {}) == 0u64
+        let cer = t_wstr(mut h, "c:\\cert.cer")
+        assert t_call(mut st, "cryptext.dll", "CryptExtOpenCERW", t_args(mut h, 0u64, 0u64, cer, 0u64, [])) == ret_i32(E_NOTIMPL)
+        assert t_call(mut st, "cryptext.dll", "DllCanUnloadNow", Win64Args {}) == ret_i32(S_FALSE)
+        assert t_call(mut st, "ctapi32.dll", "CT_init", t_args(mut h, 1u64, 1u64, 0u64, 0u64, [])) == ret_i8(-8i8)
+        let lenr = t_alloc(mut h, 2u64)
+        wr_u16(lenr, 99u16)
+        assert t_call(mut st, "ctapi32.dll", "CT_data", t_args(mut h, 1u64, 0u64, 0u64, 0u64, [0u64, lenr, 0u64])) == ret_i8(-1i8)
+        assert rd_u16(lenr) == 0u16
+
+        // kerberos SpLsaModeInitialize & KerbIsInitialized.
+        assert t_call(mut st, "kerberos.dll", "KerbIsInitialized", Win64Args {}) == 0u64
+        let pver = t_alloc(mut h, 4u64)
+        let ptbl = t_alloc(mut h, 8u64)
+        let pcnt = t_alloc(mut h, 4u64)
+        assert t_call(mut st, "kerberos.dll", "SpLsaModeInitialize", t_args(mut h, 1u64, pver, ptbl, pcnt, [])) == 0u64
+        assert t_call(mut st, "kerberos.dll", "KerbIsInitialized", Win64Args {}) == 1u64
+        assert rd_u32(pcnt) == 1u32
+
+        // msv1_0 MakeSignature / VerifySignature / tamper / fail-closed SealMessage.
+        let key_va = t_bytes(mut h, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+        let packed = t_alloc(mut h, 16u64)
+        wr_u32(packed, 16u32)
+        wr_u64(packed + 8u64, key_va)
+        assert dispatch_va(mut st, internal_token(INT_NTLM_SP_INIT_USER_CTX), t_args(mut h, 10u64, packed, 0u64, 0u64, [])) == .Some(0u64)
+        let payload = t_bytes(mut h, [0x41u8, 0x42u8, 0x43u8, 0x44u8])
+        let sigbuf = t_alloc(mut h, 16u64)
+        let bufs = t_alloc(mut h, 32u64)
+        wr_u32(bufs, 4u32)
+        wr_u32(bufs + 4u64, 1u32)
+        wr_u64(bufs + 8u64, payload)
+        wr_u32(bufs + 16u64, 16u32)
+        wr_u32(bufs + 20u64, 2u32)
+        wr_u64(bufs + 24u64, sigbuf)
+        let desc = t_alloc(mut h, 16u64)
+        wr_u32(desc, 0u32)
+        wr_u32(desc + 4u64, 2u32)
+        wr_u64(desc + 8u64, bufs)
+        assert dispatch_va(mut st, internal_token(INT_NTLM_SP_MAKE_SIG), t_args(mut h, 10u64, 0u64, desc, 0u64, [])) == .Some(0u64)
+        let pqop = t_alloc(mut h, 4u64)
+        assert dispatch_va(mut st, internal_token(INT_NTLM_SP_VERIFY_SIG), t_args(mut h, 10u64, desc, 0u64, pqop, [])) == .Some(0u64)
+        // Tamper fails verification.
+        wr_u8(payload, 0xFFu8)
+        assert dispatch_va(mut st, internal_token(INT_NTLM_SP_VERIFY_SIG), t_args(mut h, 10u64, desc, 0u64, pqop, [])) == .Some(ret_i32(SEC_E_MESSAGE_ALTERED))
+        // SealMessage fails closed without host RC4.
+        assert dispatch_va(mut st, internal_token(INT_NTLM_SP_SEAL), t_args(mut h, 10u64, 0u64, desc, 0u64, [])) == .Some(ret_i32(SEC_E_UNSUPPORTED_FUNCTION))
+        assert dispatch_va(mut st, internal_token(INT_NTLM_SP_DELETE_USER_CTX), t_args(mut h, 10u64, 0u64, 0u64, 0u64, [])) == .Some(0u64)
+
+        // msv1_0 loopback helpers & LsaApCallPackage.
+        let lh = t_ustr(mut h, "LOCALHOST")
+        assert t_call(mut st, "msv1_0.dll", "MsvIsLocalhostAliases", t_args(mut h, lh, 0u64, 0u64, 0u64, [])) == 1u64
+        let sa = t_alloc(mut h, 16u64)
+        wr_u16(sa, 2u16)
+        wr_u8(sa + 4u64, 127u8)
+        assert t_call(mut st, "msv1_0.dll", "MsvIsIpAddressLocal", t_args(mut h, sa, 0u64, 0u64, 0u64, [])) == 1u64
+        let pstat = t_alloc(mut h, 4u64)
+        assert t_call(mut st, "msv1_0.dll", "LsaApCallPackage", t_args(mut h, 0u64, 0u64, 0u64, 0u64, [0u64, 0u64, pstat])) == ret_i32(STATUS_NOT_IMPLEMENTED)
+        assert rd_i32(pstat) == STATUS_NOT_IMPLEMENTED
+
+        // sccbase fails closed without host rsaenh.
+        let phprov = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "sccbase.dll", "CPAcquireContextW", t_args(mut h, phprov, 0u64, 0u64, 0u64, [])) == 0u64
+
+        // Mock host checks: cryptext, sccbase, and msv1_0 Seal/Unseal roundtrip.
+        provide { MockCryptoHost } {
+            assert t_call_host(mut st, "cryptext.dll", "CryptExtOpenCERW", t_args(mut h, 0u64, 0u64, cer, 0u64, [])) == 0u64
+            assert t_call_host(mut st, "sccbase.dll", "CPAcquireContextW", t_args(mut h, phprov, 0u64, 0u64, 0u64, [])) == 1u64
+            let hp = rd_u64(phprov)
+            assert hp == 0x0042_0001u64
+            let p_plen = t_alloc(mut h, 4u64)
+            assert t_call_host(mut st, "sccbase.dll", "CPGetProvParam", t_args(mut h, hp, 0u64, 0u64, p_plen, [0u64])) == 1u64
+
+            wr_u8(payload, 0x41u8)
+            assert dispatch_va_with_host(mut st, internal_token(INT_NTLM_SP_INIT_USER_CTX), t_args(mut h, 11u64, packed, 0u64, 0u64, [])) == .Some(0u64)
+            assert dispatch_va_with_host(mut st, internal_token(INT_NTLM_SP_SEAL), t_args(mut h, 11u64, 0u64, desc, 0u64, [])) == .Some(0u64)
+            assert rd_u8(payload) == (0x41u8 ^ 0x5Au8)
+            assert dispatch_va_with_host(mut st, internal_token(INT_NTLM_SP_UNSEAL), t_args(mut h, 11u64, desc, 0u64, pqop, [])) == .Some(0u64)
+            assert rd_u8(payload) == 0x41u8
+            assert dispatch_va_with_host(mut st, internal_token(INT_NTLM_SP_DELETE_USER_CTX), t_args(mut h, 11u64, 0u64, 0u64, 0u64, [])) == .Some(0u64)
+        }
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+test "msdrm stack args base64 cert chain and fail closed clock" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = t_state()
+        let h = t_heap()
+
+        // Base64 encode/decode roundtrip.
+        let raw = std.bytes.of_str("Man")
+        let raw_va = t_bytes(mut h, raw.view_of())
+        let alg = t_wstr(mut h, "base64")
+        let plen = t_alloc(mut h, 4u64)
+        let out_w = t_alloc(mut h, 32u64)
+        wr_u32(plen, 16u32)
+        assert t_call(mut st, "msdrm.dll", "DRMEncode", t_args(mut h, alg, 3u64, raw_va, plen, [out_w])) == 0u64
+        provide { CryptoSec2Host.Unavailable } {
+            assert read_wide_opt(out_w) == .Some("TWFu")
+        }
+        let dlen = t_alloc(mut h, 4u64)
+        let dbuf = t_alloc(mut h, 16u64)
+        wr_u32(dlen, 16u32)
+        assert t_call(mut st, "msdrm.dll", "DRMDecode", t_args(mut h, alg, out_w, dlen, dbuf, [])) == 0u64
+        assert rd_u32(dlen) == 3u32
+        assert rd_bytes(dbuf, 3u64).view_of() == raw.view_of()
+
+        // Init environment, DRMGetTime fails closed under Unavailable and succeeds under MockCryptoHost.
+        let phenv = t_alloc(mut h, 4u64)
+        let phlib = t_alloc(mut h, 4u64)
+        assert t_call(mut st, "msdrm.dll", "DRMInitEnvironment", t_args(mut h, 0u64, 0u64, 0u64, 0u64, [0u64, phenv, phlib])) == 0u64
+        let henv = rd_u32(phenv).to_u64()
+        let hlib = rd_u32(phlib).to_u64()
+        let tm_va = t_alloc(mut h, 16u64)
+        assert t_call(mut st, "msdrm.dll", "DRMGetTime", t_args(mut h, henv, 0u64, tm_va, 0u64, [])) == ret_i32(E_NOTIMPL)
+        provide { MockCryptoHost } {
+            assert t_call_host(mut st, "msdrm.dll", "DRMGetTime", t_args(mut h, henv, 0u64, tm_va, 0u64, [])) == 0u64
+            assert rd_u16(tm_va) == 2026u16
+        }
+
+        // Certificate chain construct / count / deconstruct.
+        let c0 = t_wstr(mut h, "<CERT>A</CERT>")
+        let c1 = t_wstr(mut h, "<CERT>B</CERT>")
+        let carr = t_alloc(mut h, 16u64)
+        wr_u64(carr, c0)
+        wr_u64(carr + 8u64, c1)
+        let pclen = t_alloc(mut h, 4u64)
+        assert t_call(mut st, "msdrm.dll", "DRMConstructCertificateChain", t_args(mut h, 2u64, carr, pclen, 0u64, [])) == 0u64
+        let cbuf = t_alloc(mut h, rd_u32(pclen).to_u64() * 2u64)
+        assert t_call(mut st, "msdrm.dll", "DRMConstructCertificateChain", t_args(mut h, 2u64, carr, pclen, cbuf, [])) == 0u64
+        let pcnt = t_alloc(mut h, 4u64)
+        assert t_call(mut st, "msdrm.dll", "DRMGetCertificateChainCount", t_args(mut h, cbuf, pcnt, 0u64, 0u64, [])) == 0u64
+        assert rd_u32(pcnt) == 2u32
+        let one_len = t_alloc(mut h, 4u64)
+        let one_buf = t_alloc(mut h, 64u64)
+        wr_u32(one_len, 32u32)
+        assert t_call(mut st, "msdrm.dll", "DRMDeconstructCertificateChain", t_args(mut h, cbuf, 1u64, one_len, one_buf, [])) == 0u64
+        provide { CryptoSec2Host.Unavailable } {
+            assert read_wide_opt(one_buf) == .Some("<CERT>B</CERT>")
+        }
+
+        // Issuance license: 13-arg DRMGetMetaData & 16-arg DRMGetUsagePolicy.
+        let phil = t_alloc(mut h, 4u64)
+        assert t_call(mut st, "msdrm.dll", "DRMCreateIssuanceLicense", t_args(mut h, 0u64, 0u64, 0u64, 0u64, [0u64, 0u64, 0u64, phil])) == 0u64
+        let hil = rd_u32(phil).to_u64()
+        let cid = t_wstr(mut h, "CID-1")
+        let cname = t_wstr(mut h, "TrackOne")
+        assert t_call(mut st, "msdrm.dll", "DRMSetMetaData", t_args(mut h, hil, cid, 0u64, 0u64, [0u64, 0u64, cname])) == 0u64
+        let l1 = t_alloc(mut h, 4u64)
+        let b1 = t_alloc(mut h, 64u64)
+        wr_u32(l1, 32u32)
+        let l6 = t_alloc(mut h, 4u64)
+        let b6 = t_alloc(mut h, 64u64)
+        wr_u32(l6, 32u32)
+        assert t_call(mut st, "msdrm.dll", "DRMGetMetaData", t_args(mut h, hil, l1, b1, 0u64, [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, l6, b6])) == 0u64
+        provide { CryptoSec2Host.Unavailable } {
+            assert read_wide_opt(b1) == .Some("CID-1")
+            assert read_wide_opt(b6) == .Some("TrackOne")
+        }
+
+        let aname = t_wstr(mut h, "Player")
+        let dig = t_bytes(mut h, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+        assert t_call(mut st, "msdrm.dll", "DRMSetUsagePolicy", t_args(mut h, hil, 1u64, 0u64, 0u64, [aname, 0u64, 0u64, 0u64, 0u64, dig, 4u64])) == 0u64
+        let ptype = t_alloc(mut h, 4u64)
+        let pcb = t_alloc(mut h, 4u64)
+        let pb = t_alloc(mut h, 16u64)
+        wr_u32(pcb, 16u32)
+        assert t_call(mut st, "msdrm.dll", "DRMGetUsagePolicy", t_args(mut h, hil, 0u64, ptype, 0u64, [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, pcb, pb])) == 0u64
+        assert rd_u32(ptype) == 1u32
+        assert rd_u32(pcb) == 4u32
+        assert rd_bytes(pb, 4u64).view_of() == [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+
+        assert t_call(mut st, "msdrm.dll", "DRMClosePubHandle", t_args(mut h, hil, 0u64, 0u64, 0u64, [])) == 0u64
+        assert t_call(mut st, "msdrm.dll", "DRMCloseHandle", t_args(mut h, hlib, 0u64, 0u64, 0u64, [])) == 0u64
+        assert t_call(mut st, "msdrm.dll", "DRMCloseEnvironmentHandle", t_args(mut h, henv, 0u64, 0u64, 0u64, [])) == 0u64
+        assert t_call(mut st, "msdrm.dll", "DllGetClassObject", Win64Args {}) == ret_i32(E_POINTER)
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+test "slc sppc shared handle xml validation events and genuine metadata" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = t_state()
+        let h = t_heap()
+
+        // Shared session handle opened via slc.dll and closed via sppc.dll.
+        let ph = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "slc.dll", "SLOpen", t_args(mut h, ph, 0u64, 0u64, 0u64, [])) == 0u64
+        let hslc = rd_u64(ph)
+        assert hslc != 0u64 && (hslc >> 56u64) == 0u64
+        assert t_call(mut st, "sppc.dll", "SLClose", t_args(mut h, hslc, 0u64, 0u64, 0u64, [])) == 0u64
+
+        // SAM license XML validation; uninstall requires admin (SL_E_LUA_ACCESSDENIED under Unavailable).
+        let app = t_alloc(mut h, 16u64)
+        wr_u32(app, 0x1234_5678u32)
+        let bad_xml = std.bytes.of_str("<r><unclosed>")
+        let bad_va = t_bytes(mut h, bad_xml.view_of())
+        let ok_xml = std.bytes.of_str("<?xml version=\"1.0\"?><r>ok</r>")
+        let ok_va = t_bytes(mut h, ok_xml.view_of())
+        assert t_call(mut st, "slc.dll", "SLInstallSAMLicense", t_args(mut h, app, bad_xml.len(), bad_va, 0u64, [])) != 0u64
+        assert t_call(mut st, "slc.dll", "SLInstallSAMLicense", t_args(mut h, app, ok_xml.len(), ok_va, 0u64, [])) == 0u64
+        let plen = t_alloc(mut h, 4u64)
+        let pp = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "slc.dll", "SLGetSAMLicense", t_args(mut h, app, plen, pp, 0u64, [])) == 0u64
+        assert rd_u32(plen).to_u64() == ok_xml.len()
+        assert st.free_heap_ptr(rd_u64(pp))
+        assert t_call(mut st, "slc.dll", "SLUninstallSAMLicense", t_args(mut h, app, 0u64, 0u64, 0u64, [])) == ret_i32(SL_E_LUA_ACCESSDENIED)
+        provide { MockCryptoHost } {
+            assert t_call_host(mut st, "slc.dll", "SLUninstallSAMLicense", t_args(mut h, app, 0u64, 0u64, 0u64, [])) == 0u64
+        }
+
+        // Events fail closed under Unavailable, succeed under MockCryptoHost.
+        let ev_id = t_wstr(mut h, "msft:rm/event/licensingstatechanged")
+        assert t_call(mut st, "slc.dll", "SLRegisterWindowsEvent", t_args(mut h, ev_id, 0x101u64, 0u64, 0u64, [])) == ret_i32(E_INVALIDARG)
+        provide { MockCryptoHost } {
+            assert t_call_host(mut st, "slc.dll", "SLRegisterWindowsEvent", t_args(mut h, ev_id, 0x101u64, 0u64, 0u64, [])) == 0u64
+            assert t_call_host(mut st, "slc.dll", "SLUnregisterWindowsEvent", t_args(mut h, ev_id, 0x101u64, 0u64, 0u64, [])) == 0u64
+            // sppc genuine metadata requires admin.
+            let vname = t_wstr(mut h, "TestMeta")
+            let vdata = t_bytes(mut h, [7u8, 8u8, 9u8])
+            assert t_call_host(mut st, "sppc.dll", "SLSetGenuineInformation", t_args(mut h, app, vname, SL_DATA_BINARY.to_u64(), 3u64, [vdata])) == 0u64
+            let pk = t_alloc(mut h, 4u64)
+            assert t_call_host(mut st, "sppc.dll", "SLGetGenuineInformation", t_args(mut h, app, vname, pk, plen, [pp])) == 0u64
+            assert rd_u32(pk) == SL_DATA_BINARY && rd_u32(plen) == 3u32
+            assert st.free_heap_ptr(rd_u64(pp))
+        }
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+test "tbs sha hash kat filter log attestation and device id" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = t_state()
+        let h = t_heap()
+
+        // TPM-absent APIs.
+        let pctx = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "tbs.dll", "Tbsi_Context_Create", t_args(mut h, 0u64, pctx, 0u64, 0u64, [])) == TBS_E_TPM_NOT_FOUND.to_u64()
+        assert t_call(mut st, "tbs.dll", "Tbsip_Context_Close", t_args(mut h, 1u64, 0u64, 0u64, 0u64, [])) == TBS_E_INVALID_CONTEXT.to_u64()
+
+        // Tbsi_ShaHash FIPS 180-4 SHA-256("abc").
+        let alg = t_wstr(mut h, "SHA256")
+        let abc = t_bytes(mut h, [97u8, 98u8, 99u8])
+        let out = t_alloc(mut h, 32u64)
+        let rlen = t_alloc(mut h, 4u64)
+        assert t_call(mut st, "tbs.dll", "Tbsi_ShaHash", t_args(mut h, alg, 0u64, 0u64, abc, [3u64, out, 32u64, rlen])) == 0u64
+        assert rd_u32(rlen) == 32u32
+        let exp = t_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        assert rd_bytes(out, 32u64).view_of() == exp.view_of()
+
+        // Tbsi_ShaHash RFC 4231 HMAC-SHA256 TC1 (key = 0x0b*20, data = "Hi There").
+        let hk = Vec.zeroed_u8(20u64)
+        for i in 0u64..20u64 { hk[i] = 0x0Bu8 }
+        let hk_va = t_bytes(mut h, hk.view_of())
+        let hd = std.bytes.of_str("Hi There")
+        let hd_va = t_bytes(mut h, hd.view_of())
+        assert t_call(mut st, "tbs.dll", "Tbsi_ShaHash", t_args(mut h, alg, hk_va, 20u64, hd_va, [8u64, out, 32u64, rlen])) == 0u64
+        let hexp = t_hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+        assert rd_bytes(out, 32u64).view_of() == hexp.view_of()
+
+        // Build TPM 1.2 WBCL log: PCR 0 event + PCR 8 event + SIPA 0xC0010004 trustpoint.
+        let log: Vec<u8> = []
+        // Event 0: PCR 0
+        vec_push_u32_le(mut log, 0u32)
+        vec_push_u32_le(mut log, 1u32)
+        for _ in 0u64..20u64 { log.push(0x11u8) }
+        vec_push_u32_le(mut log, 0u32)
+        // Event 1: PCR 8 (excluded by mask 0x1 and by PCR_MASK_ATTESTATION 0xF77F? bit 8 is 0x100)
+        vec_push_u32_le(mut log, 7u32)
+        vec_push_u32_le(mut log, 1u32)
+        for _ in 0u64..20u64 { log.push(0x22u8) }
+        vec_push_u32_le(mut log, 0u32)
+        // Event 2: SIPA trustpoint aggregate (PCR 0xFFFF_FFFF, EV_NO_ACTION 3, SIPA header 0xC0010004)
+        let sipa: Vec<u8> = []
+        vec_push_u32_le(mut sipa, 0x8008_0001u32)
+        vec_push_u32_le(mut sipa, 6u32)
+        let q: [u8; 6] = [0x00u8, 0x36u8, 81u8, 85u8, 84u8, 50u8]
+        vec_push_bytes(mut sipa, q)
+        vec_push_u32_le(mut sipa, 0x8008_0002u32)
+        vec_push_u32_le(mut sipa, 2u32)
+        log_append_u16_dummy(mut sipa, 0xCAFEu16)
+        vec_push_u32_le(mut sipa, 0x8008_0003u32)
+        vec_push_u32_le(mut sipa, 8u32)
+        log_append_u16_dummy(mut sipa, 65u16)
+        log_append_u16_dummy(mut sipa, 73u16)
+        log_append_u16_dummy(mut sipa, 75u16)
+        log_append_u16_dummy(mut sipa, 0u16)
+        vec_push_u32_le(mut sipa, 0x8008_0004u32)
+        vec_push_u32_le(mut sipa, 20u32)
+        for j in 0u64..20u64 { sipa.push((0x90u64 + j).to_u8()) }
+        let outer: Vec<u8> = []
+        vec_push_u32_le(mut outer, 0xC001_0004u32)
+        vec_push_u32_le(mut outer, low_u32(sipa.len()))
+        vec_push_bytes(mut outer, sipa.view_of())
+
+        vec_push_u32_le(mut log, 0xFFFF_FFFFu32)
+        vec_push_u32_le(mut log, 0x0000_0003u32)
+        for _ in 0u64..20u64 { log.push(0u8) }
+        vec_push_u32_le(mut log, low_u32(outer.len()))
+        vec_push_bytes(mut log, outer.view_of())
+
+        let log_va = t_bytes(mut h, log.view_of())
+        let flen = t_alloc(mut h, 4u64)
+        let fbuf = t_alloc(mut h, 256u64)
+        assert t_call(mut st, "tbs.dll", "Tbsi_FilterLog", t_args(mut h, log_va, log.len(), 0x1u64, fbuf, [256u64, flen])) == 0u64
+        assert rd_u32(flen) == 32u32
+
+        let alen = t_alloc(mut h, 4u64)
+        assert t_call(mut st, "tbs.dll", "Tbsi_Create_Attestation_From_Log", t_args(mut h, log_va, log.len(), 0u64, 0u64, [0u64, 0u64, 0u64, alen, 0u64])) == 0u64
+        let need = rd_u32(alen).to_u64()
+        assert need > 0x1Cu64
+        let abuf = t_alloc(mut h, need)
+        assert t_call(mut st, "tbs.dll", "Tbsi_Create_Attestation_From_Log", t_args(mut h, log_va, log.len(), 0u64, 0u64, [0u64, abuf, need, alen, 0u64])) == 0u64
+        assert rd_u32(abuf) == 0x5344_4150u32
+        assert rd_u32(abuf + 4u64) == 1u32
+
+        // GetDeviceID under Unavailable (fails) vs MockCryptoHost (returns 20-byte AIK hash + protected=0).
+        let used = t_alloc(mut h, 4u64)
+        let prot = t_alloc(mut h, 4u64)
+        let did = t_alloc(mut h, 32u64)
+        assert t_call(mut st, "tbs.dll", "GetDeviceID", t_args(mut h, did, 32u64, used, prot, [])) != 0u64
+        provide { MockCryptoHost } {
+            assert t_call_host(mut st, "tbs.dll", "GetDeviceID", t_args(mut h, did, 32u64, used, prot, [])) == 0u64
+            assert rd_u32(used) == 20u32 && rd_u32(prot) == 0u32
+        }
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+priv fn log_append_u16_dummy(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFFu16).to_u8())
+    v.push((x >> 8u16).to_u8())
+}
+
+test "feclient vfs fail closed and edp credentials" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = t_state()
+        let h = t_heap()
+
+        let p = t_wstr(mut h, "c:\\temp\\secret.txt")
+        let ro = t_wstr(mut h, "c:\\temp\\ro.txt")
+        let prot = t_wstr(mut h, "LOCAL=user")
+        // Fails closed with ERROR_FILE_NOT_FOUND under Unavailable.
+        assert t_call(mut st, "feclient.dll", "EfsClientEncryptFileEx", t_args(mut h, p, prot, 0u64, 0u64, [])) == ERROR_FILE_NOT_FOUND.to_u64()
+        assert t_call(mut st, "feclient.dll", "EfsUtilGetCurrentKey", Win64Args {}) == ERROR_NO_USER_KEYS.to_u64()
+
+        provide { MockCryptoHost } {
+            assert t_call_host(mut st, "feclient.dll", "EfsClientEncryptFileEx", t_args(mut h, ro, prot, 0u64, 0u64, [])) == ERROR_ACCESS_DENIED.to_u64()
+            assert t_call_host(mut st, "feclient.dll", "EfsClientEncryptFileEx", t_args(mut h, p, prot, 0u64, 0u64, [])) == 0u64
+            let pplist = t_alloc(mut h, 8u64)
+            assert t_call_host(mut st, "feclient.dll", "EfsClientQueryProtectors", t_args(mut h, p, pplist, 0u64, 0u64, [])) == 0u64
+            let plist = rd_u64(pplist)
+            assert rd_u32(plist) == 1u32
+            let _ = t_call_host(mut st, "feclient.dll", "EfsClientFreeProtectorList", t_args(mut h, plist, 0u64, 0u64, 0u64, []))
+            assert t_call_host(mut st, "feclient.dll", "EfsClientDecryptFile", t_args(mut h, p, 0u64, 0u64, 0u64, [])) == 0u64
+        }
+
+        // EDP credential roundtrip.
+        let svc = t_wstr(mut h, "svc")
+        let ident = t_wstr(mut h, "corp")
+        let kval = t_wstr(mut h, "k123")
+        let pex = t_alloc(mut h, 4u64)
+        let ppv = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "feclient.dll", "EdpCredentialCreate", t_args(mut h, svc, ident, kval, 0u64, [])) == 0u64
+        assert t_call(mut st, "feclient.dll", "EdpCredentialExists", t_args(mut h, svc, ident, pex, 0u64, [])) == 0u64
+        assert rd_u32(pex) == 1u32
+        assert t_call(mut st, "feclient.dll", "EdpCredentialQuery", t_args(mut h, svc, ident, ppv, 0u64, [])) == 0u64
+        let pv = rd_u64(ppv)
+        provide { CryptoSec2Host.Unavailable } {
+            assert read_wide_opt(pv) == .Some("k123")
+        }
+        let _ = t_call(mut st, "feclient.dll", "EdpFree", t_args(mut h, pv, 0u64, 0u64, 0u64, []))
+        assert t_call(mut st, "feclient.dll", "EdpCredentialDelete", t_args(mut h, 0u64, svc, ident, 0u64, [])) == 0u64
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+test "winscard lifecycle autoallocate status change and events" {
+    provide { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+        let st = t_state()
+        let h = t_heap()
+
+        // Events fail closed (0) under Unavailable.
+        assert t_call(mut st, "winscard.dll", "SCardAccessStartedEvent", Win64Args {}) == 0u64
+
+        let ph = t_alloc(mut h, 8u64)
+        assert t_call(mut st, "winscard.dll", "SCardEstablishContext", t_args(mut h, 0u64, 0u64, 0u64, ph, [])) == 0u64
+        let ctx = rd_u64(ph)
+        assert t_call(mut st, "winscard.dll", "SCardIsValidContext", t_args(mut h, ctx, 0u64, 0u64, 0u64, [])) == 0u64
+
+        let rname = t_cstr(mut h, "Virtual Reader 0")
+        assert t_call(mut st, "winscard.dll", "SCardIntroduceReaderA", t_args(mut h, ctx, rname, rname, 0u64, [])) == 0u64
+
+        // SCARD_AUTOALLOCATE list readers + SCardFreeMemory.
+        let pp = t_alloc(mut h, 8u64)
+        let pcch = t_alloc(mut h, 4u64)
+        wr_u32(pcch, 0xFFFF_FFFFu32)
+        assert t_call(mut st, "winscard.dll", "SCardListReadersA", t_args(mut h, ctx, 0u64, pp, pcch, [])) == 0u64
+        let buf = rd_u64(pp)
+        assert buf != 0u64 && rd_u32(pcch) == 18u32
+        assert t_call(mut st, "winscard.dll", "SCardFreeMemory", t_args(mut h, ctx, buf, 0u64, 0u64, [])) == 0u64
+
+        // SCardGetStatusChangeA reports SCARD_STATE_EMPTY | SCARD_STATE_CHANGED.
+        let rs = t_alloc(mut h, 64u64)
+        wr_u64(rs, rname)
+        wr_u32(rs + 16u64, 0u32)
+        assert t_call(mut st, "winscard.dll", "SCardGetStatusChangeA", t_args(mut h, ctx, 0u64, rs, 1u64, [])) == 0u64
+        assert rd_u32(rs + 20u64) == 0x12u32
+
+        // Mock host event access/release.
+        provide { MockCryptoHost } {
+            let ev = t_call_host(mut st, "winscard.dll", "SCardAccessStartedEvent", Win64Args {})
+            assert ev == 0x201u64
+            let _ = t_call_host(mut st, "winscard.dll", "SCardReleaseStartedEvent", Win64Args {})
+        }
+
+        assert t_call(mut st, "winscard.dll", "SCardReleaseContext", t_args(mut h, ctx, 0u64, 0u64, 0u64, [])) == 0u64
+        assert t_call(mut st, "winscard.dll", "SCardIsValidContext", t_args(mut h, ctx, 0u64, 0u64, 0u64, [])) != 0u64
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}

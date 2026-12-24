@@ -1,0 +1,901 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{amsi,cryptdll,cryptext,ctapi32,feclient,
+// kerberos,mscat32,msdrm,msv1_0,sccbase,slc,sppc,tbs,winscard}.rs and submodules
+// (Wine 11.23 / 12.0-rc2; Copyright 2021 Alex Henrie and the Wine project authors).
+
+/// Core slot `0xA2` dispatch band bounds, `Win64Args` (GPR + unbounded stack
+/// slot reader), uniform export descriptor structs, internal callback token
+/// indices, subsystem record types, and caller-owned `Win32T3CryptoSec2State`
+/// with idempotent `.destroy()` / `.destroy_with_host()`.
+namespace win32_t3_crypto_sec_2
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W5 slot `0xA2`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A200_0000u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0xA2` band.
+pub const BAND_END: u64 = 0xFFFF_4000_A300_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total concrete `.FnPtr` exports in `[DISPATCH_BASE, EXPORT_DISPATCH_END)`.
+pub const EXPORT_COUNT: u64 = 349u64
+/// Total `.DataPtr` exports (`winscard.dll`: `g_rgSCard{Raw,T0,T1}Pci`).
+pub const DATA_EXPORT_COUNT: u64 = 3u64
+/// Total `.Forward` exports (`3` `cryptdll`, `32` `mscat32`, `22` `sccbase`).
+pub const FORWARD_COUNT: u64 = 57u64
+/// Total fixed dual `.Ordinal` entries (`5` `kerberos.dll`, `2` `slc.dll`).
+pub const ORDINAL_EXPORT_COUNT: u64 = 7u64
+/// Exclusive upper bound of populated public export tokens.
+pub const EXPORT_DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Starting token index for internal SSPI and `cryptdll` callback tokens.
+pub const INTERNAL_BASE_INDEX: u64 = 0x1000u64
+/// Default base VA of internal callback tokens (`0xFFFF_4000_A201_0000`).
+pub const INTERNAL_DISPATCH_BASE: u64 = DISPATCH_BASE + (INTERNAL_BASE_INDEX * DISPATCH_STRIDE)
+/// Total internal callback dispatch tokens (`kerberos` 8 + `msv1_0` 11 + `cryptdll` 64).
+pub const INTERNAL_COUNT: u64 = 83u64
+/// Exclusive upper token index covering public exports and internal callbacks.
+pub const INTERNAL_DISPATCH_END_INDEX: u64 = INTERNAL_BASE_INDEX + INTERNAL_COUNT
+/// Exclusive upper bound of all populated synthetic tokens in slot `0xA2`.
+pub const DISPATCH_END: u64 = INTERNAL_DISPATCH_BASE + (INTERNAL_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `HostCall` `rsp` to the 5th Win64 argument (`index == 4`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Internal callback dispatch token indices (`0..83`)
+// ---------------------------------------------------------------------------
+
+// kerberos.dll (0..8)
+pub const INT_KERB_SP_INIT: u32 = 0u32
+pub const INT_KERB_SP_SHUTDOWN: u32 = 1u32
+pub const INT_KERB_SP_GET_INFO: u32 = 2u32
+pub const INT_KERB_SP_ACQUIRE_CRED: u32 = 3u32
+pub const INT_KERB_SP_INVALID_HANDLE: u32 = 4u32
+pub const INT_KERB_SP_UNSUPPORTED: u32 = 5u32
+pub const INT_KERB_SP_INSTANCE_INIT: u32 = 6u32
+pub const INT_KERB_SP_DELETE_USER_CTX: u32 = 7u32
+
+// msv1_0.dll (8..19)
+pub const INT_NTLM_SP_INIT: u32 = 8u32
+pub const INT_NTLM_SP_SHUTDOWN: u32 = 9u32
+pub const INT_NTLM_SP_GET_INFO: u32 = 10u32
+pub const INT_NTLM_SP_UNSUPPORTED: u32 = 11u32
+pub const INT_NTLM_SP_INSTANCE_INIT: u32 = 12u32
+pub const INT_NTLM_SP_INIT_USER_CTX: u32 = 13u32
+pub const INT_NTLM_SP_MAKE_SIG: u32 = 14u32
+pub const INT_NTLM_SP_VERIFY_SIG: u32 = 15u32
+pub const INT_NTLM_SP_SEAL: u32 = 16u32
+pub const INT_NTLM_SP_UNSEAL: u32 = 17u32
+pub const INT_NTLM_SP_DELETE_USER_CTX: u32 = 18u32
+
+// cryptdll.dll (19..83)
+pub const INT_CD_FIRST: u32 = 19u32
+pub const INT_CD_RNG_BUILTIN: u32 = 19u32
+pub const INT_CD_CK_NOT_IMPL: u32 = 20u32
+pub const INT_CD_CK_SUM: u32 = 21u32
+pub const INT_CD_CK_FINALIZE: u32 = 22u32
+pub const INT_CD_CK_FINISH: u32 = 23u32
+pub const INT_CD_CK_CRC32_INIT: u32 = 24u32
+pub const INT_CD_CK_CRC32_INIT_EX: u32 = 25u32
+pub const INT_CD_CK_REAL_CRC32_INIT: u32 = 26u32
+pub const INT_CD_CK_REAL_CRC32_INIT_EX: u32 = 27u32
+pub const INT_CD_CK_MD4_INIT: u32 = 28u32
+pub const INT_CD_CK_MD4_INIT_EX: u32 = 29u32
+pub const INT_CD_CK_MD5_INIT: u32 = 30u32
+pub const INT_CD_CK_MD5_INIT_EX: u32 = 31u32
+pub const INT_CD_CK_SHA1_INIT: u32 = 32u32
+pub const INT_CD_CK_SHA1_INIT_EX: u32 = 33u32
+pub const INT_CD_CK_HMAC_MD5_INIT_EX: u32 = 34u32
+pub const INT_CD_CK_HMAC_MD5_OLD_INIT_EX: u32 = 35u32
+pub const INT_CD_CK_AES_KC_INIT_EX: u32 = 36u32
+pub const INT_CD_CK_AES_KI_INIT_EX: u32 = 37u32
+pub const INT_CD_CK_DES_MAC_K_INIT_EX: u32 = 38u32
+pub const INT_CD_CK_DES_MAC_ZERO_INIT_EX: u32 = 39u32
+pub const INT_CD_CK_DES_MAC_INIT_EX2: u32 = 40u32
+pub const INT_CD_CK_MD25_INIT_EX: u32 = 41u32
+pub const INT_CD_CK_MD5_DES8_INIT_EX: u32 = 42u32
+pub const INT_CD_CRYPT_FINISH: u32 = 43u32
+pub const INT_CD_AES_INIT: u32 = 44u32
+pub const INT_CD_AES_PLAIN_INIT: u32 = 45u32
+pub const INT_CD_AES_ENCRYPT: u32 = 46u32
+pub const INT_CD_AES_DECRYPT: u32 = 47u32
+pub const INT_CD_AES_PLAIN_ENCRYPT: u32 = 48u32
+pub const INT_CD_AES_PLAIN_DECRYPT: u32 = 49u32
+pub const INT_CD_AES_CONTROL_UNSUP: u32 = 50u32
+pub const INT_CD_AES_PLAIN_CONTROL: u32 = 51u32
+pub const INT_CD_AES128_HASH_PW: u32 = 52u32
+pub const INT_CD_AES256_HASH_PW: u32 = 53u32
+pub const INT_CD_AES128_RAND_KEY: u32 = 54u32
+pub const INT_CD_AES256_RAND_KEY: u32 = 55u32
+pub const INT_CD_AES_PRF: u32 = 56u32
+pub const INT_CD_AES_PRF_PLUS: u32 = 57u32
+pub const INT_CD_RC4_HMAC_INIT: u32 = 58u32
+pub const INT_CD_RC4_HMAC_EXP_INIT: u32 = 59u32
+pub const INT_CD_RC4_HMAC_OLD_INIT: u32 = 60u32
+pub const INT_CD_RC4_HMAC_OLD_EXP_INIT: u32 = 61u32
+pub const INT_CD_RC4_MD4_INIT: u32 = 62u32
+pub const INT_CD_RC4_PLAIN_INIT: u32 = 63u32
+pub const INT_CD_RC4_PLAIN_EXP_INIT: u32 = 64u32
+pub const INT_CD_RC4_ENCRYPT: u32 = 65u32
+pub const INT_CD_RC4_DECRYPT: u32 = 66u32
+pub const INT_CD_RC4_HASH_PW: u32 = 67u32
+pub const INT_CD_RC4_RAND_KEY: u32 = 68u32
+pub const INT_CD_RC4_MD4_RAND_KEY: u32 = 69u32
+pub const INT_CD_RC4_CONTROL: u32 = 70u32
+pub const INT_CD_RC4_PRF: u32 = 71u32
+pub const INT_CD_RC4_PRF_PLUS: u32 = 72u32
+pub const INT_CD_DES_MD5_INIT: u32 = 73u32
+pub const INT_CD_DES_CRC_INIT: u32 = 74u32
+pub const INT_CD_DES_PLAIN_INIT: u32 = 75u32
+pub const INT_CD_DES_ENCRYPT: u32 = 76u32
+pub const INT_CD_DES_DECRYPT: u32 = 77u32
+pub const INT_CD_DES_HASH_PW: u32 = 78u32
+pub const INT_CD_DES_RAND_KEY: u32 = 79u32
+pub const INT_CD_DES_CONTROL: u32 = 80u32
+pub const INT_CD_DES_PRF: u32 = 81u32
+pub const INT_CD_DES_PRF_PLUS: u32 = 82u32
+pub const INT_CD_END: u32 = 83u32
+
+// ---------------------------------------------------------------------------
+// Public errors, descriptors & ABI value types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+pub fn RegisterStats.total_written(s: RegisterStats) -> u64 {
+    s.fn_added + s.fwd_added + s.ord_added + s.data_added
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// 128-bit Windows `GUID` stored as two little-endian `u64` words.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+/// Win32 `SYSTEMTIME` (16 bytes, 8 `u16` fields).
+@derive(Copy, Default, Eq, Show)
+pub struct SystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot (GPRs + HostCall stack args up to 16+)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: adj
+    }
+}
+
+pub fn Win64Args.try_arg(
+    a: Win64Args,
+    index: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !accessible_bytes(va, 8u64, false) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(
+    a: Win64Args,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    a.try_arg(index) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem record types (dense u32 IDs, zero global state)
+// ---------------------------------------------------------------------------
+
+pub struct AmsiCtx {
+    pub app_name: str
+    pub sessions: Set<u32>
+}
+
+@derive(Copy)
+pub struct NtlmUserCtx {
+    pub sign_key: [u8; 16]
+    pub send_seq: u32
+    pub recv_seq: u32
+    pub send_rc4_handle: u64
+    pub recv_rc4_handle: u64
+}
+
+// cryptdll checksum & crypt context records
+pub struct CdCheckSumCtx {
+    pub kind: u8           // 0=crc32,1=md4,2=md5,3=sha1,4=hmac_md5,5=hmac_sha1_aes,6=des_mac,7=des_mac_ex2,8=md25,9=md5_des8
+    pub crc_state: u32
+    pub final_invert: bool
+    pub key: Vec<u8>
+    pub key_xor: Vec<u8>
+    pub confounder: Vec<u8>
+    pub iv: Vec<u8>
+    pub data: Vec<u8>
+}
+
+pub struct CdCryptCtx {
+    pub kind: u8           // 0=aes,1=aes_plain,2=rc4_hmac,3=rc4_md4,4=rc4_plain,5=des_md5,6=des_crc,7=des_plain
+    pub export_mode: bool
+    pub ke: Vec<u8>
+    pub ki: Vec<u8>
+    pub iv: Vec<u8>
+    pub rc4_stream: u64
+}
+
+// msdrm records
+pub struct DrmRevocationPoint {
+    pub id: str
+    pub id_type: str
+    pub url: str
+    pub frequency: SystemTime
+    pub name: str
+    pub public_key: str
+}
+
+pub struct DrmUsagePolicy {
+    pub policy_type: u32
+    pub application_name: str
+    pub min_version: str
+    pub max_version: str
+    pub public_key: str
+    pub digest_algorithm: str
+    pub digest: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct DrmUserRecord {
+    pub name: str
+    pub id_type: str
+    pub id: str
+}
+
+pub struct DrmRightRecord {
+    pub name: str
+    pub has_from: bool
+    pub valid_from: SystemTime
+    pub has_until: bool
+    pub valid_until: SystemTime
+    pub extended_info: Map<str, str>
+}
+
+pub struct DrmNameDesc {
+    pub lcid: u32
+    pub name: str
+    pub description: str
+}
+
+pub struct DrmUserRight {
+    pub user: DrmUserRecord
+    pub right: DrmRightRecord
+}
+
+pub struct DrmIssuanceLicense {
+    pub has_from: bool
+    pub valid_from: SystemTime
+    pub has_until: bool
+    pub valid_until: SystemTime
+    pub referral_info_name: str
+    pub referral_info_url: str
+    pub content_id: str
+    pub content_id_type: str
+    pub sku_id: str
+    pub sku_id_type: str
+    pub content_type: str
+    pub content_name: str
+    pub has_metadata: bool
+    pub app_data: Vec<(str, str)>
+    pub names_descs: Vec<DrmNameDesc>
+    pub user_rights: Vec<DrmUserRight>
+    pub interval_days: Option<u32>
+    pub revocation_point: Option<DrmRevocationPoint>
+    pub usage_policy: Option<DrmUsagePolicy>
+}
+
+pub struct DrmEnvRecord {
+    pub security_provider_type: u32
+    pub spec_type: u32
+    pub security_provider: str
+    pub machine_cert: str
+}
+
+pub struct DrmClientSession {
+    pub group_id_provider_type: str
+    pub group_id: str
+    pub machine_activated: bool
+    pub user_activated: bool
+}
+
+pub struct DrmStorageSession {
+    pub licenses: Vec<str>
+}
+
+// 1=env, 2=lib, 3=client, 4=storage, 5=user, 6=right, 7=issuance, 8=unbound
+pub const DRM_KIND_ENV: u8 = 1u8
+pub const DRM_KIND_LIB: u8 = 2u8
+pub const DRM_KIND_CLIENT: u8 = 3u8
+pub const DRM_KIND_STORAGE: u8 = 4u8
+pub const DRM_KIND_USER: u8 = 5u8
+pub const DRM_KIND_RIGHT: u8 = 6u8
+pub const DRM_KIND_ISSUANCE: u8 = 7u8
+pub const DRM_KIND_UNBOUND: u8 = 8u8
+
+// slc / sppc records
+@derive(Copy, Eq, Show)
+pub struct SlEventListener {
+    pub app: Guid
+    pub kind: u8           // 0=state, 1=policy, 2=notification
+    pub handle: u64
+    pub object_id: u64
+}
+
+pub struct SlMetadataEntry {
+    pub kind: u32
+    pub data: Vec<u8>
+}
+
+// winscard records
+@derive(Copy)
+pub struct ScardAutoAlloc {
+    pub host_owned: bool
+}
+
+pub struct ScardContext {
+    pub scope: u32
+    pub cancelled: bool
+    pub auto_allocs: Map<u64, ScardAutoAlloc>
+}
+
+pub struct ScardConnection {
+    pub context: u32
+    pub reader: str
+    pub share_mode: u32
+    pub protocol: u32
+    pub in_transaction: bool
+    pub attrs: Map<u32, Vec<u8>>
+}
+
+pub struct ScardCardType {
+    pub primary_provider: Option<Guid>
+    pub interfaces: Vec<Guid>
+    pub atr: Vec<u8>
+    pub atr_mask: Vec<u8>
+    pub providers: Map<u32, str>
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned package state (zero globals, zero new TLS slots)
+// ---------------------------------------------------------------------------
+
+pub struct Win32T3CryptoSec2State {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    pub heap: win32_rt_base.GuestHeap
+    /// Tracks guest allocations owned by `st.heap` (vs host `heap_alloc`/`local_alloc`).
+    pub owned_allocs: Set<u64>
+
+    // amsi.dll
+    pub next_amsi_id: u32
+    pub amsi_contexts: Map<u32, AmsiCtx>
+    pub amsi_uac_contexts: Set<u32>
+
+    // kerberos.dll
+    pub kerb_initialized: bool
+    pub kerb_lsa_table_va: u64
+    pub kerb_user_table_va: u64
+    pub kerb_name_va: u64
+    pub kerb_comment_va: u64
+
+    // msv1_0.dll
+    pub ntlm_lsa_table_va: u64
+    pub ntlm_user_table_va: u64
+    pub ntlm_name_va: u64
+    pub ntlm_comment_va: u64
+    pub ntlm_user_ctxs: Map<u64, NtlmUserCtx>
+
+    // cryptdll.dll
+    pub cd_ready: bool
+    pub cd_csystems_va: u64
+    pub cd_csystem_count: u64
+    pub cd_checksums_va: u64
+    pub cd_checksum_count: u64
+    pub cd_rngs_va: u64
+    pub cd_rng_count: u64
+    pub cd_next_handle: u32
+    pub cd_cksums: Map<u32, CdCheckSumCtx>
+    pub cd_crypts: Map<u32, CdCryptCtx>
+
+    // feclient.dll
+    pub fe_client_info_va: u64
+    pub fe_next_raw: u32
+    pub fe_encrypted_files: Map<str, Vec<str>>
+    pub fe_raw_handles: Set<u32>
+    pub fe_edp_creds: Map<str, str>
+    pub fe_allowed_pids: Set<u32>
+
+    // msdrm.dll
+    pub drm_next_handle: u32
+    pub drm_kinds: Map<u32, u8>
+    pub drm_envs: Map<u32, DrmEnvRecord>
+    pub drm_libs: Map<u32, str>
+    pub drm_clients: Map<u32, DrmClientSession>
+    pub drm_storages: Map<u32, DrmStorageSession>
+    pub drm_users: Map<u32, DrmUserRecord>
+    pub drm_rights: Map<u32, DrmRightRecord>
+    pub drm_issuances: Map<u32, DrmIssuanceLicense>
+    pub drm_unbounds: Map<u32, str>
+    pub drm_protected_windows: Set<u64>
+    pub drm_global_options: u32
+    pub drm_content_registered: bool
+
+    // slc.dll & sppc.dll (shared session ABI)
+    pub sl_next_hslc: u32
+    pub sl_next_hslp: u32
+    pub sl_handles: Set<u32>
+    pub sl_policy_contexts: Set<u32>
+    pub sl_desktop_persisted: bool
+    pub sl_listeners: Vec<SlEventListener>
+    pub sl_sam_inventory: Map<Guid, Vec<u8>>
+    pub sl_genuine_meta: Map<str, SlMetadataEntry>
+
+    // winscard.dll
+    pub sc_pci_t0_va: u64
+    pub sc_pci_t1_va: u64
+    pub sc_pci_raw_va: u64
+    pub sc_next_handle: u32
+    pub sc_contexts: Map<u32, ScardContext>
+    pub sc_connections: Map<u32, ScardConnection>
+    pub sc_readers: Map<str, Set<str>>
+    pub sc_reader_cards: Map<str, Vec<u8>>
+    pub sc_groups: Set<str>
+    pub sc_cards: Map<str, ScardCardType>
+    pub sc_started_event: u64
+    pub sc_started_refs: u32
+    pub sc_new_reader_event: u64
+    pub sc_new_reader_refs: u32
+}
+
+/// Create a fresh `Win32T3CryptoSec2State` bound to `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Win32T3CryptoSec2State.new() -> Win32T3CryptoSec2State
+    needs { port_guest_mem.GuestMemSys }
+    fails { StateError }
+{
+    Win32T3CryptoSec2State.with_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Create a fresh `Win32T3CryptoSec2State` bound to a custom `(base, stride)`.
+pub fn Win32T3CryptoSec2State.with_band(
+    base: u64,
+    stride: u64,
+) -> Win32T3CryptoSec2State
+    needs { port_guest_mem.GuestMemSys }
+    fails { StateError }
+{
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    // Allocate the three exported 8-byte `SCARD_IO_REQUEST` PCI globals upfront.
+    let pci_va = try {
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 24u64)?
+    } catch {
+        e => {
+            let _ = (try heap.destroy()).is_ok()
+            fail .Heap(e)
+        }
+    }
+    let t0_va = pci_va
+    let t1_va = pci_va + 8u64
+    let raw_va = pci_va + 16u64
+    wr_u32(t0_va, 0x0000_0001u32)      // SCARD_PROTOCOL_T0
+    wr_u32(t0_va + 4u64, 8u32)         // cbPciLength = 8
+    wr_u32(t1_va, 0x0000_0002u32)      // SCARD_PROTOCOL_T1
+    wr_u32(t1_va + 4u64, 8u32)
+    wr_u32(raw_va, 0x0001_0000u32)     // SCARD_PROTOCOL_RAW
+    wr_u32(raw_va + 4u64, 8u32)
+
+    let groups: Set<str> = Set.new()
+    let _ = groups.insert("SCard$$DefaultReaders")
+
+    Win32T3CryptoSec2State {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: move heap
+        owned_allocs: Set.new()
+        next_amsi_id: 0x0001_0001u32
+        amsi_contexts: Map.new()
+        amsi_uac_contexts: Set.new()
+        kerb_initialized: false
+        kerb_lsa_table_va: 0u64
+        kerb_user_table_va: 0u64
+        kerb_name_va: 0u64
+        kerb_comment_va: 0u64
+        ntlm_lsa_table_va: 0u64
+        ntlm_user_table_va: 0u64
+        ntlm_name_va: 0u64
+        ntlm_comment_va: 0u64
+        ntlm_user_ctxs: Map.new()
+        cd_ready: false
+        cd_csystems_va: 0u64
+        cd_csystem_count: 0u64
+        cd_checksums_va: 0u64
+        cd_checksum_count: 0u64
+        cd_rngs_va: 0u64
+        cd_rng_count: 0u64
+        cd_next_handle: 0x0002_0001u32
+        cd_cksums: Map.new()
+        cd_crypts: Map.new()
+        fe_client_info_va: 0u64
+        fe_next_raw: 0x0003_0001u32
+        fe_encrypted_files: Map.new()
+        fe_raw_handles: Set.new()
+        fe_edp_creds: Map.new()
+        fe_allowed_pids: Set.new()
+        drm_next_handle: 0x0004_0001u32
+        drm_kinds: Map.new()
+        drm_envs: Map.new()
+        drm_libs: Map.new()
+        drm_clients: Map.new()
+        drm_storages: Map.new()
+        drm_users: Map.new()
+        drm_rights: Map.new()
+        drm_issuances: Map.new()
+        drm_unbounds: Map.new()
+        drm_protected_windows: Set.new()
+        drm_global_options: 0u32
+        drm_content_registered: false
+        sl_next_hslc: 0x0005_0001u32
+        sl_next_hslp: 0x0006_0002u32
+        sl_handles: Set.new()
+        sl_policy_contexts: Set.new()
+        sl_desktop_persisted: false
+        sl_listeners: []
+        sl_sam_inventory: Map.new()
+        sl_genuine_meta: Map.new()
+        sc_pci_t0_va: t0_va
+        sc_pci_t1_va: t1_va
+        sc_pci_raw_va: raw_va
+        sc_next_handle: 0x0007_0001u32
+        sc_contexts: Map.new()
+        sc_connections: Map.new()
+        sc_readers: Map.new()
+        sc_reader_cards: Map.new()
+        sc_groups: move groups
+        sc_cards: Map.new()
+        sc_started_event: 0u64
+        sc_started_refs: 0u32
+        sc_new_reader_event: 0u64
+        sc_new_reader_refs: 0u32
+    }
+}
+
+pub fn Win32T3CryptoSec2State.is_destroyed(st: Win32T3CryptoSec2State) -> bool {
+    st.destroyed
+}
+
+/// Idempotently destroy `st`, releasing all host-created RC4 streams, WinSCard
+/// events, tracked guest allocations, tables, and the owned `GuestHeap`.
+pub fn Win32T3CryptoSec2State.destroy_with_host(
+    mut st: Win32T3CryptoSec2State,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi, CryptoSec2Host } {
+    if st.destroyed { return }
+    // Release host RC4 stream handles and scrub NTLM keys.
+    let ntlm_keys: Vec<u64> = []
+    for k in st.ntlm_user_ctxs.keys_view() {
+        ntlm_keys.push(k)
+    }
+    for k in ntlm_keys.view_of() {
+        if st.ntlm_user_ctxs.remove(k) is .Some(c) {
+            if c.send_rc4_handle != 0u64 {
+                CryptoSec2Host.rc4_stream_destroy(c.send_rc4_handle)
+            }
+            if c.recv_rc4_handle != 0u64 {
+                CryptoSec2Host.rc4_stream_destroy(c.recv_rc4_handle)
+            }
+        }
+    }
+    // Release cryptdll RC4 stream handles and zero key material.
+    let cd_keys: Vec<u32> = []
+    for k in st.cd_crypts.keys_view() {
+        cd_keys.push(k)
+    }
+    for k in cd_keys.view_of() {
+        if st.cd_crypts.remove(k) is .Some(c) {
+            if c.rc4_stream != 0u64 {
+                CryptoSec2Host.rc4_stream_destroy(c.rc4_stream)
+            }
+            let ke = move c.ke
+            let ki = move c.ki
+            win32_bcrypt.secure_zero(mut ke)
+            win32_bcrypt.secure_zero(mut ki)
+        }
+    }
+    let ck_keys: Vec<u32> = []
+    for k in st.cd_cksums.keys_view() {
+        ck_keys.push(k)
+    }
+    for k in ck_keys.view_of() {
+        if st.cd_cksums.remove(k) is .Some(c) {
+            let key = move c.key
+            let kx = move c.key_xor
+            win32_bcrypt.secure_zero(mut key)
+            win32_bcrypt.secure_zero(mut kx)
+        }
+    }
+    // Release host-allocated WinSCard auto-alloc buffers & events.
+    let sc_keys: Vec<u32> = []
+    for k in st.sc_contexts.keys_view() {
+        sc_keys.push(k)
+    }
+    for k in sc_keys.view_of() {
+        if st.sc_contexts.remove(k) is .Some(c) {
+            for p in c.auto_allocs.keys_view() {
+                if c.auto_allocs.get_view(p) is .Some(aa) && aa.host_owned {
+                    let _ = CryptoSec2Host.heap_free(p)
+                }
+            }
+        }
+    }
+    if st.sc_started_event != 0u64 {
+        let _ = CryptoSec2Host.event_close(st.sc_started_event)
+        st.sc_started_event = 0u64
+        st.sc_started_refs = 0u32
+    }
+    if st.sc_new_reader_event != 0u64 {
+        let _ = CryptoSec2Host.event_close(st.sc_new_reader_event)
+        st.sc_new_reader_event = 0u64
+        st.sc_new_reader_refs = 0u32
+    }
+    st.owned_allocs.clear()
+    st.amsi_contexts.clear()
+    st.amsi_uac_contexts.clear()
+    st.kerb_initialized = false
+    st.kerb_lsa_table_va = 0u64
+    st.kerb_user_table_va = 0u64
+    st.kerb_name_va = 0u64
+    st.kerb_comment_va = 0u64
+    st.ntlm_lsa_table_va = 0u64
+    st.ntlm_user_table_va = 0u64
+    st.ntlm_name_va = 0u64
+    st.ntlm_comment_va = 0u64
+    st.cd_ready = false
+    st.cd_csystems_va = 0u64
+    st.cd_csystem_count = 0u64
+    st.cd_checksums_va = 0u64
+    st.cd_checksum_count = 0u64
+    st.cd_rngs_va = 0u64
+    st.cd_rng_count = 0u64
+    st.fe_client_info_va = 0u64
+    st.fe_encrypted_files.clear()
+    st.fe_raw_handles.clear()
+    st.fe_edp_creds.clear()
+    st.fe_allowed_pids.clear()
+    st.drm_kinds.clear()
+    st.drm_envs.clear()
+    st.drm_libs.clear()
+    st.drm_clients.clear()
+    st.drm_storages.clear()
+    st.drm_users.clear()
+    st.drm_rights.clear()
+    st.drm_issuances.clear()
+    st.drm_unbounds.clear()
+    st.drm_protected_windows.clear()
+    st.drm_global_options = 0u32
+    st.drm_content_registered = false
+    st.sl_handles.clear()
+    st.sl_policy_contexts.clear()
+    st.sl_desktop_persisted = false
+    st.sl_listeners.clear()
+    st.sl_sam_inventory.clear()
+    st.sl_genuine_meta.clear()
+    st.sc_connections.clear()
+    st.sc_readers.clear()
+    st.sc_reader_cards.clear()
+    st.sc_groups.clear()
+    st.sc_cards.clear()
+    st.sc_pci_t0_va = 0u64
+    st.sc_pci_t1_va = 0u64
+    st.sc_pci_raw_va = 0u64
+    let _ = (try st.heap.destroy()).is_ok()
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` under `CryptoSec2Host.Unavailable`.
+pub fn Win32T3CryptoSec2State.destroy(
+    mut st: Win32T3CryptoSec2State,
+) needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
+    provide { CryptoSec2Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// True if `ptr` was allocated from `st`'s private fallback `GuestHeap`.
+pub fn Win32T3CryptoSec2State.owns_heap_ptr(st: Win32T3CryptoSec2State, ptr: u64) -> bool {
+    !st.destroyed && ptr != 0u64 && st.owned_allocs.contains(ptr)
+}
+
+/// Free `ptr` if it was allocated from `st`'s private fallback `GuestHeap`.
+pub fn Win32T3CryptoSec2State.free_heap_ptr(
+    mut st: Win32T3CryptoSec2State,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return false }
+    if !st.owned_allocs.remove(ptr) { return false }
+    let _ = (try st.heap.free(ptr)).is_ok()
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Internal GuestHeap & host-delegated allocation helpers
+// ---------------------------------------------------------------------------
+
+pub fn state_heap_alloc(
+    mut st: Win32T3CryptoSec2State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { win32_rt_base.HEAP_ZERO_MEMORY } else { 0u32 }
+    let .Ok(va) = (try st.heap.alloc(flags, sz)) else { return 0u64 }
+    va
+}
+
+pub fn state_heap_free(
+    mut st: Win32T3CryptoSec2State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return }
+    let _ = (try st.heap.free(ptr)).is_ok()
+}
+
+pub fn alloc_wstr_pinned(
+    mut st: Win32T3CryptoSec2State,
+    text: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let wb = win32_rt_base.utf8_to_utf16le_z(text)
+    let va = state_heap_alloc(mut st, wb.len(), true)
+    if va != 0u64 {
+        wr_bytes(va, wb.view_of())
+    }
+    va
+}
+
+pub fn alloc_guest_heap(
+    mut st: Win32T3CryptoSec2State,
+    bytes: u64,
+    zero: bool,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let hp = CryptoSec2Host.heap_alloc(sz, zero)
+    if hp != 0u64 {
+        return (hp, true)
+    }
+    let lp = state_heap_alloc(mut st, sz, zero)
+    if lp != 0u64 {
+        let _ = st.owned_allocs.insert(lp)
+    }
+    (lp, false)
+}
+
+pub fn free_guest_heap(
+    mut st: Win32T3CryptoSec2State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if ptr == 0u64 { return }
+    if st.owned_allocs.remove(ptr) {
+        state_heap_free(mut st, ptr)
+        return
+    }
+    let _ = CryptoSec2Host.heap_free(ptr)
+}
+
+pub fn alloc_local_mem(
+    mut st: Win32T3CryptoSec2State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let hp = CryptoSec2Host.local_alloc(sz, zero)
+    if hp != 0u64 { return hp }
+    let lp = state_heap_alloc(mut st, sz, zero)
+    if lp != 0u64 {
+        let _ = st.owned_allocs.insert(lp)
+    }
+    lp
+}

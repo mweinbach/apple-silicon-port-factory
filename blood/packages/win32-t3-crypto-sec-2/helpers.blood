@@ -1,0 +1,832 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{amsi,cryptdll,feclient,msdrm,msv1_0,
+// slc,sppc,tbs,winscard}.rs (Wine 11.23 / 12.0-rc2; Copyright 2021 Alex Henrie
+// and the Wine project authors).
+
+/// Shared Win32/NTSTATUS/HRESULT constants, checked/wrapping arithmetic,
+/// unaligned-safe `port_guest_mem` (`align 1`) accessors, disjoint output
+/// batch validation, UTF-16/ANSI/UNICODE_STRING/MULTI_SZ helpers, RFC 4648
+/// Base64 encoding/decoding, and `win32_bcrypt.BcryptAppleFfi` wrappers
+/// (zero `std.crypto`, zero `pkg/tls`, zero hand-rolled crypto primitives).
+namespace win32_t3_crypto_sec_2
+
+// ---------------------------------------------------------------------------
+// Standard Win32 / HRESULT / NTSTATUS constants (zero `*_TAG` u64 constants)
+// ---------------------------------------------------------------------------
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_NOTIMPL: i32 = -2147467263                 // 0x8000_4001
+pub const E_POINTER: i32 = -2147467261                 // 0x8000_4003
+pub const E_FAIL: i32 = -2147467259                    // 0x8000_4005
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -2147221231 // 0x8004_0111
+pub const E_ACCESSDENIED: i32 = -2147024891            // 0x8007_0005
+pub const E_OUTOFMEMORY: i32 = -2147024882             // 0x8007_000E
+pub const E_INVALIDARG: i32 = -2147024809              // 0x8007_0057
+pub const HR_INSUFFICIENT_BUFFER: i32 = -2147024774    // 0x8007_007A
+pub const HR_NOT_FOUND: i32 = -2147023728              // 0x8007_0490
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_UNSUCCESSFUL: i32 = -1073741823           // 0xC000_0001
+pub const STATUS_NOT_IMPLEMENTED: i32 = -1073741822        // 0xC000_0002
+pub const STATUS_INVALID_PARAMETER: i32 = -1073741811      // 0xC000_000D
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -1073741789       // 0xC000_0023
+pub const STATUS_INSUFFICIENT_RESOURCES: i32 = -1073741670 // 0xC000_009A
+pub const STATUS_NOT_SUPPORTED: i32 = -1073741637          // 0xC000_00BB
+pub const STATUS_INTERNAL_ERROR: i32 = -1073741595         // 0xC000_00E5
+
+pub const SEC_E_OK: i32 = 0i32
+pub const SEC_E_INVALID_HANDLE: i32 = -2146893055          // 0x8009_0301
+pub const SEC_E_UNSUPPORTED_FUNCTION: i32 = -2146893054    // 0x8009_0302
+pub const SEC_E_INVALID_TOKEN: i32 = -2146893048           // 0x8009_0308
+pub const SEC_E_NO_CREDENTIALS: i32 = -2146893042          // 0x8009_030E
+pub const SEC_E_MESSAGE_ALTERED: i32 = -2146893041         // 0x8009_030F
+pub const SEC_E_BUFFER_TOO_SMALL: i32 = -2146893023        // 0x8009_0321
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_UNSUPPORTED_TYPE: u32 = 1630u32
+pub const NTE_PROVIDER_DLL_FAIL: u32 = 0x8009_001Du32
+
+pub const MAX_STR_UNITS: u64 = 65536u64
+pub const MAX_STR_BYTES: u64 = 65536u64
+
+// ---------------------------------------------------------------------------
+// Arithmetic & ABI return conversions
+// ---------------------------------------------------------------------------
+
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+
+pub fn ret_i32(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn ret_u32(v: u32) -> u64 { v.to_u64() }
+pub fn ret_i8(v: i8) -> u64 { v.to_i32().cast_unsigned().to_u64() & 0xFFu64 }
+pub fn ret_bool(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+pub fn hresult_from_win32(code: u32) -> i32 {
+    if code == 0u32 { return 0i32 }
+    (0x8007_0000u32 | (code & 0xFFFFu32)).cast_signed()
+}
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    if a > std.u64.MAX - b { .None } else { .Some(a + b) }
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 { return .Some(0u64) }
+    if a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+pub fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    if a > 0xFFFF_FFFFu32 - b { .None } else { .Some(a + b) }
+}
+
+pub fn min64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+pub fn max64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+@overflow(wrap)
+pub fn wrapping_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` (`align 1`) memory accessors
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if addr <= 0xFFFFu64 { return false }
+    if len == 0u64 { return true }
+    checked_add64(addr, len).is_some()
+}
+
+pub fn accessible_bytes(addr: u64, len: u64, write: bool) -> bool needs { CryptoSec2Host } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
+    CryptoSec2Host.is_accessible(addr, len, write)
+}
+
+pub fn rd_u8(addr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(addr)
+}
+pub fn rd_u16(addr: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(addr)
+}
+pub fn rd_u32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr)
+}
+pub fn rd_i32(addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+}
+pub fn rd_u64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(addr)
+}
+
+pub fn wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+}
+pub fn wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+}
+pub fn wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+}
+pub fn wr_i32(addr: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(addr, v.cast_unsigned())
+}
+pub fn wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+}
+
+pub fn wr_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len != 0u64 && addr != 0u64 && checked_add64(addr, len).is_some() {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+}
+
+pub fn rd_bytes(addr: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 || addr == 0u64 { return [] }
+    let buf = Vec.zeroed_u8(len)
+    let _ = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_ok()
+    move buf
+}
+
+pub fn wr_bytes(addr: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if src.len() != 0u64 && addr != 0u64 && checked_add64(addr, src.len()).is_some() {
+        let _ = (try port_guest_mem.write_from(addr, src)).is_ok()
+    }
+}
+
+pub fn read_checked_bytes(
+    addr: u64,
+    len: u64,
+    max_len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if len == 0u64 { return .Some([]) }
+    if len > max_len || addr == 0u64 || !accessible_bytes(addr, len, false) { return .None }
+    .Some(rd_bytes(addr, len))
+}
+
+pub fn write_checked_bytes(
+    addr: u64,
+    src: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if src.is_empty() { return true }
+    if addr == 0u64 || !accessible_bytes(addr, src.len(), true) { return false }
+    wr_bytes(addr, src)
+    true
+}
+
+pub fn write_checked_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if addr == 0u64 || !accessible_bytes(addr, 4u64, true) { return false }
+    wr_u32(addr, v)
+    true
+}
+
+pub fn write_checked_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    write_checked_u32(addr, v.cast_unsigned())
+}
+
+pub fn write_checked_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if addr == 0u64 || !accessible_bytes(addr, 8u64, true) { return false }
+    wr_u64(addr, v)
+    true
+}
+
+pub fn rd_guid(addr: u64) -> Guid needs { port_guest_mem.GuestMemSys } {
+    Guid { lo: rd_u64(addr), hi: rd_u64(addr + 8u64) }
+}
+
+pub fn wr_guid(addr: u64, g: Guid) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(addr, g.lo)
+    wr_u64(addr + 8u64, g.hi)
+}
+
+pub fn read_checked_guid(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if addr == 0u64 || !accessible_bytes(addr, 16u64, false) { return .None }
+    .Some(rd_guid(addr))
+}
+
+pub fn rd_systime(addr: u64) -> SystemTime needs { port_guest_mem.GuestMemSys } {
+    SystemTime {
+        year: rd_u16(addr)
+        month: rd_u16(addr + 2u64)
+        day_of_week: rd_u16(addr + 4u64)
+        day: rd_u16(addr + 6u64)
+        hour: rd_u16(addr + 8u64)
+        minute: rd_u16(addr + 10u64)
+        second: rd_u16(addr + 12u64)
+        milliseconds: rd_u16(addr + 14u64)
+    }
+}
+
+pub fn wr_systime(addr: u64, t: SystemTime) needs { port_guest_mem.GuestMemSys } {
+    wr_u16(addr, t.year)
+    wr_u16(addr + 2u64, t.month)
+    wr_u16(addr + 4u64, t.day_of_week)
+    wr_u16(addr + 6u64, t.day)
+    wr_u16(addr + 8u64, t.hour)
+    wr_u16(addr + 10u64, t.minute)
+    wr_u16(addr + 12u64, t.second)
+    wr_u16(addr + 14u64, t.milliseconds)
+}
+
+pub fn make_guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> Guid {
+    let lo = d1.to_u64() | (d2.to_u64() << 32u64) | (d3.to_u64() << 48u64)
+    let hi: u64 = 0u64
+    for i in 0u64..8u64 {
+        hi |= d4[i].to_u64() << (i * 8u64)
+    }
+    Guid { lo, hi }
+}
+
+/// Validate that all `(addr, len)` output spans are non-null, writable, and pairwise disjoint.
+pub fn outputs_disjoint_valid(spans: [(u64, u64)]) -> bool needs { CryptoSec2Host } {
+    let n = spans.len()
+    for i in 0u64..n {
+        let a = spans[i].0
+        let la = spans[i].1
+        if a == 0u64 { return false }
+        let .Some(ea) = checked_add64(a, la) else { return false }
+        if !accessible_bytes(a, la, true) { return false }
+        for j in 0u64..i {
+            let b = spans[j].0
+            let lb = spans[j].1
+            let .Some(eb) = checked_add64(b, lb) else { return false }
+            if !(eb <= a || ea <= b) { return false }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Byte-slice & string helpers
+// ---------------------------------------------------------------------------
+
+pub fn slice_u16_le(buf: [u8], off: u64) -> Option<u16> {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16))
+}
+
+pub fn slice_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(
+        buf[off].to_u32()
+            | (buf[off + 1u64].to_u32() << 8u32)
+            | (buf[off + 2u64].to_u32() << 16u32)
+            | (buf[off + 3u64].to_u32() << 24u32),
+    )
+}
+
+pub fn u32_le_bytes(v: u32) -> [u8; 4] {
+    [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+pub fn u64_le_bytes(v: u64) -> [u8; 8] {
+    [
+        low_u8(v),
+        low_u8(v >> 8u64),
+        low_u8(v >> 16u64),
+        low_u8(v >> 24u64),
+        low_u8(v >> 32u64),
+        low_u8(v >> 40u64),
+        low_u8(v >> 48u64),
+        low_u8(v >> 56u64),
+    ]
+}
+
+pub fn vec_from_slice(s: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn vec_push_bytes(mut v: Vec<u8>, s: [u8]) {
+    for i in 0u64..s.len() {
+        v.push(s[i])
+    }
+}
+
+pub fn vec_push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn vec_push_u32_be(mut v: Vec<u8>, x: u32) {
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push((x & 0xFFu32).to_u8())
+}
+
+pub fn vec_slice_copy(s: [u8], start: u64, end: u64) -> Vec<u8> {
+    if start >= end || start >= s.len() { return [] }
+    let stop = min64(end, s.len())
+    let b = std.bytes.Bytes.with_capacity(stop - start)
+    for i in start..stop {
+        b.push_byte(s[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+pub fn sort_strings_ascii(move items: Vec<str>) -> Vec<str> {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let .Some(prev) = items.get_cloned(j - 1u64) else { break }
+            let .Some(cur) = items.get_cloned(j) else { break }
+            if prev <= cur { break }
+            items[j - 1u64] = move cur
+            items[j] = move prev
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    move items
+}
+
+priv fn push_hex_nibble(mut b: std.bytes.Bytes, nib: u8) {
+    let ch = if nib < 10u8 { 48u8 + nib } else { 55u8 + nib }
+    b.push_byte(ch)
+}
+
+priv fn push_hex_u64(mut b: std.bytes.Bytes, v: u64, digits: u64) {
+    for i in 0u64..digits {
+        let shift = (digits - 1u64 - i) * 4u64
+        push_hex_nibble(mut b, low_u8((v >> shift) & 0xFu64))
+    }
+}
+
+/// Format a `Guid` as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` (uppercase).
+pub fn format_guid_upper(g: Guid) -> str {
+    let b = std.bytes.Bytes.with_capacity(38u64)
+    b.push_byte('{')
+    push_hex_u64(mut b, low_u32(g.lo).to_u64(), 8u64)
+    b.push_byte('-')
+    push_hex_u64(mut b, low_u16(g.lo >> 32u64).to_u64(), 4u64)
+    b.push_byte('-')
+    push_hex_u64(mut b, low_u16(g.lo >> 48u64).to_u64(), 4u64)
+    b.push_byte('-')
+    push_hex_u64(mut b, low_u8(g.hi).to_u64(), 2u64)
+    push_hex_u64(mut b, low_u8(g.hi >> 8u64).to_u64(), 2u64)
+    b.push_byte('-')
+    for i in 2u64..8u64 {
+        push_hex_u64(mut b, low_u8(g.hi >> (i * 8u64)).to_u64(), 2u64)
+    }
+    b.push_byte('}')
+    (try b.to_str()).ok() ?? ""
+}
+
+/// Read a NUL-terminated UTF-16LE string from guest memory (lossy).
+pub fn read_wide_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if addr == 0u64 { return .None }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < MAX_STR_UNITS {
+        let .Some(p) = checked_add64(addr, i * 2u64) else { return .None }
+        if !accessible_bytes(p, 2u64, false) { return .None }
+        let u = rd_u16(p)
+        if u == 0u16 { break }
+        b.push_u16_le(u)
+        i += 1u64
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    .Some((try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? "")
+}
+
+/// Read a strict NUL-terminated UTF-16LE string (requires terminator within `max_units` and valid UTF-16).
+pub fn read_wide_strict(
+    addr: u64,
+    max_units: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if addr == 0u64 || max_units == 0u64 { return .None }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let found = false
+    while i < max_units {
+        let .Some(p) = checked_add64(addr, i * 2u64) else { return .None }
+        if !accessible_bytes(p, 2u64, false) { return .None }
+        let u = rd_u16(p)
+        if u == 0u16 {
+            found = true
+            break
+        }
+        b.push_u16_le(u)
+        i += 1u64
+    }
+    if !found { return .None }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+}
+
+/// Read raw UTF-16LE code units up to NUL (strict terminator within `max_units`).
+pub fn read_wide_units_strict(
+    addr: u64,
+    max_units: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if addr == 0u64 || max_units == 0u64 { return .None }
+    let out: Vec<u16> = []
+    let i: u64 = 0u64
+    let found = false
+    while i < max_units {
+        let .Some(p) = checked_add64(addr, i * 2u64) else { return .None }
+        if !accessible_bytes(p, 2u64, false) { return .None }
+        let u = rd_u16(p)
+        if u == 0u16 {
+            found = true
+            break
+        }
+        out.push(u)
+        i += 1u64
+    }
+    if !found { return .None }
+    .Some(move out)
+}
+
+/// Read a NUL-terminated ANSI/Latin-1 string from guest memory.
+pub fn read_ansi_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if addr == 0u64 { return .None }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < MAX_STR_BYTES {
+        let .Some(p) = checked_add64(addr, i) else { return .None }
+        if !accessible_bytes(p, 1u64, false) { return .None }
+        let c = rd_u8(p)
+        if c == 0u8 { break }
+        b.push_byte(c)
+        i += 1u64
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    if (try std.text.from_utf8_slice(raw.view_of())).ok() is .Some(s) {
+        return .Some(move s)
+    }
+    // Latin-1 fallback for 0x80..0xFF bytes.
+    let u = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    for k in 0u64..raw.len() {
+        u.push_u16_le(raw[k].to_u16())
+    }
+    let ub = std.bytes.Bytes.into_vec(move u)
+    .Some((try win32_rt_base.utf16le_to_utf8_lossy(ub.view_of())).ok() ?? "")
+}
+
+/// Read a Win64 `UNICODE_STRING` (16 bytes) as raw UTF-16LE bytes.
+pub fn read_unicode_string_bytes(
+    ustr_va: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    if ustr_va == 0u64 || !accessible_bytes(ustr_va, 16u64, false) { return .None }
+    let len = rd_u16(ustr_va).to_u64()
+    if len == 0u64 { return .Some([]) }
+    let buf = rd_u64(ustr_va + 8u64)
+    read_checked_bytes(buf, len, 16u64 * 1024u64 * 1024u64)
+}
+
+/// Read a Win64 `UNICODE_STRING` as UTF-8 bytes (lossy).
+pub fn read_unicode_string_utf8(
+    ustr_va: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let .Some(raw) = read_unicode_string_bytes(ustr_va) else { return .None }
+    if raw.is_empty() { return .Some("") }
+    let even = (raw.len() / 2u64) * 2u64
+    let trimmed = vec_slice_copy(raw.view_of(), 0u64, even)
+    .Some((try win32_rt_base.utf16le_to_utf8_lossy(trimmed.view_of())).ok() ?? "")
+}
+
+/// Parse a double-NUL-terminated ANSI `MULTI_SZ` string.
+pub fn parse_multisz_a(addr: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let out: Vec<str> = []
+    if addr == 0u64 { return move out }
+    let cur = addr
+    let total: u64 = 0u64
+    while total < MAX_STR_BYTES {
+        if !accessible_bytes(cur, 1u64, false) { break }
+        if rd_u8(cur) == 0u8 { break }
+        let .Some(s) = read_ansi_opt(cur) else { break }
+        let step: u64 = 0u64
+        while total + step < MAX_STR_BYTES {
+            let .Some(p) = checked_add64(cur, step) else { break }
+            if !accessible_bytes(p, 1u64, false) { break }
+            if rd_u8(p) == 0u8 { break }
+            step += 1u64
+        }
+        out.push(move s)
+        let .Some(next) = checked_add64(cur, step + 1u64) else { break }
+        cur = next
+        total += step + 1u64
+    }
+    move out
+}
+
+/// Parse a double-NUL-terminated UTF-16LE `MULTI_SZ` string.
+pub fn parse_multisz_w(addr: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, CryptoSec2Host } {
+    let out: Vec<str> = []
+    if addr == 0u64 { return move out }
+    let cur = addr
+    let total: u64 = 0u64
+    while total < MAX_STR_UNITS {
+        if !accessible_bytes(cur, 2u64, false) { break }
+        if rd_u16(cur) == 0u16 { break }
+        let .Some(s) = read_wide_opt(cur) else { break }
+        let step: u64 = 0u64
+        while total + step < MAX_STR_UNITS {
+            let .Some(p) = checked_add64(cur, step * 2u64) else { break }
+            if !accessible_bytes(p, 2u64, false) { break }
+            if rd_u16(p) == 0u16 { break }
+            step += 1u64
+        }
+        out.push(move s)
+        let .Some(next) = checked_add64(cur, (step + 1u64) * 2u64) else { break }
+        cur = next
+        total += step + 1u64
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4648 Base64 encoding & decoding (non-cryptographic data encoding)
+// ---------------------------------------------------------------------------
+
+priv const B64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+pub fn base64_encode(input: [u8]) -> str {
+    let n = input.len()
+    let groups = (n + 2u64) / 3u64
+    let out = std.bytes.Bytes.with_capacity(groups * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = input[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { input[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { input[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(B64_ALPHABET.byte(((triple >> 18u32) & 0x3Fu32).to_u64()))
+        out.push_byte(B64_ALPHABET.byte(((triple >> 12u32) & 0x3Fu32).to_u64()))
+        if has1 {
+            out.push_byte(B64_ALPHABET.byte(((triple >> 6u32) & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(B64_ALPHABET.byte((triple & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn b64_val(b: u8) -> Option<u32> {
+    if b >= 65u8 && b <= 90u8 { return .Some((b - 65u8).to_u32()) }
+    if b >= 97u8 && b <= 122u8 { return .Some((b - 71u8).to_u32()) }
+    if b >= 48u8 && b <= 57u8 { return .Some((b + 4u8).to_u32()) }
+    if b == 43u8 { return .Some(62u32) }
+    if b == 47u8 { return .Some(63u32) }
+    .None
+}
+
+pub fn base64_decode(input: str) -> Option<Vec<u8>> {
+    let filt = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0u64..input.len() {
+        let c = input.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 11u8 || c == 12u8 || c == 13u8 {
+            continue
+        }
+        filt.push_byte(c)
+    }
+    let fv = std.bytes.Bytes.into_vec(move filt)
+    if (fv.len() % 4u64) != 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity((fv.len() / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < fv.len() {
+        let .Some(a) = b64_val(fv[i]) else { return .None }
+        let .Some(b) = b64_val(fv[i + 1u64]) else { return .None }
+        let pad2 = fv[i + 2u64] == 61u8
+        let pad3 = fv[i + 3u64] == 61u8
+        if pad2 && !pad3 { return .None }
+        let c = if pad2 {
+            0u32
+        } else {
+            let .Some(v) = b64_val(fv[i + 2u64]) else { return .None }
+            v
+        }
+        let d = if pad3 {
+            0u32
+        } else {
+            let .Some(v) = b64_val(fv[i + 3u64]) else { return .None }
+            v
+        }
+        let triple = (a << 18u32) | (b << 12u32) | (c << 6u32) | d
+        out.push_byte(((triple >> 16u32) & 0xFFu32).to_u8())
+        if !pad2 { out.push_byte(((triple >> 8u32) & 0xFFu32).to_u8()) }
+        if !pad3 { out.push_byte((triple & 0xFFu32).to_u8()) }
+        i += 4u64
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---------------------------------------------------------------------------
+// `win32_bcrypt.BcryptAppleFfi` wrappers (Apple CommonCrypto + arc4random_buf)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum DigestAlg {
+    Md5
+    Sha1
+    Sha256
+    Sha384
+    Sha512
+}
+
+pub fn DigestAlg.len(d: DigestAlg) -> u64 {
+    match d {
+        .Md5 => 16u64
+        .Sha1 => 20u64
+        .Sha256 => 32u64
+        .Sha384 => 48u64
+        .Sha512 => 64u64
+    }
+}
+
+priv fn DigestAlg.shim(d: DigestAlg) -> i32 {
+    match d {
+        .Md5 => win32_bcrypt.SHIM_HASH_MD5
+        .Sha1 => win32_bcrypt.SHIM_HASH_SHA1
+        .Sha256 => win32_bcrypt.SHIM_HASH_SHA256
+        .Sha384 => win32_bcrypt.SHIM_HASH_SHA384
+        .Sha512 => win32_bcrypt.SHIM_HASH_SHA512
+    }
+}
+
+pub fn crypto_random_bytes(len: u64) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+    if len == 0u64 { return .Some([]) }
+    if len > 0xFFFF_FFFFu64 { return .None }
+    let out = Vec.zeroed_u8(len)
+    if win32_bcrypt.BcryptAppleFfi.random(mut out, len.to_u32()) != win32_bcrypt.SHIM_OK {
+        return .None
+    }
+    .Some(move out)
+}
+
+pub fn crypto_hash(d: DigestAlg, data: [u8]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if data.len() > 0xFFFF_FFFFu64 { return .None }
+    let dummy: [u8; 1] = [0u8]
+    let h: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.hash_create(d.shim(), 0i32, 0i32, dummy, 0u32, mut h)
+        != win32_bcrypt.SHIM_OK
+    {
+        return .None
+    }
+    let ok = true
+    if data.len() > 0u64 {
+        if win32_bcrypt.BcryptAppleFfi.hash_update(h, data, data.len().to_u32())
+            != win32_bcrypt.SHIM_OK
+        {
+            ok = false
+        }
+    }
+    let out = Vec.zeroed_u8(d.len())
+    if ok {
+        if win32_bcrypt.BcryptAppleFfi.hash_finish(h, mut out, d.len().to_u32())
+            != win32_bcrypt.SHIM_OK
+        {
+            ok = false
+        }
+    }
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+    if !ok { return .None }
+    .Some(move out)
+}
+
+pub fn crypto_hmac(d: DigestAlg, key: [u8], data: [u8]) -> Option<Vec<u8>>
+    needs { win32_bcrypt.BcryptAppleFfi }
+{
+    if key.len() > 0xFFFF_FFFFu64 || data.len() > 0xFFFF_FFFFu64 { return .None }
+    let dummy: [u8; 1] = [0u8]
+    let kref: [u8] = if key.is_empty() { dummy } else { key }
+    let h: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.hash_create(d.shim(), 1i32, 0i32, kref, key.len().to_u32(), mut h)
+        != win32_bcrypt.SHIM_OK
+    {
+        return .None
+    }
+    let ok = true
+    if data.len() > 0u64 {
+        if win32_bcrypt.BcryptAppleFfi.hash_update(h, data, data.len().to_u32())
+            != win32_bcrypt.SHIM_OK
+        {
+            ok = false
+        }
+    }
+    let out = Vec.zeroed_u8(d.len())
+    if ok {
+        if win32_bcrypt.BcryptAppleFfi.hash_finish(h, mut out, d.len().to_u32())
+            != win32_bcrypt.SHIM_OK
+        {
+            ok = false
+        }
+    }
+    let _ = win32_bcrypt.BcryptAppleFfi.hash_destroy(h)
+    if !ok { return .None }
+    .Some(move out)
+}
+
+pub fn crypto_pbkdf2_sha1(
+    password: [u8],
+    salt: [u8],
+    iters: u32,
+    out_len: u64,
+) -> Option<Vec<u8>> needs { win32_bcrypt.BcryptAppleFfi } {
+    if iters == 0u32 || out_len == 0u64 || out_len > 0xFFFF_FFFFu64 { return .None }
+    if password.len() > 0xFFFF_FFFFu64 || salt.len() > 0xFFFF_FFFFu64 { return .None }
+    let dummy: [u8; 1] = [0u8]
+    let pref: [u8] = if password.is_empty() { dummy } else { password }
+    let sref: [u8] = if salt.is_empty() { dummy } else { salt }
+    let out = Vec.zeroed_u8(out_len)
+    let rc = win32_bcrypt.BcryptAppleFfi.pbkdf2(
+        win32_bcrypt.SHIM_HASH_SHA1,
+        pref,
+        password.len().to_u32(),
+        sref,
+        salt.len().to_u32(),
+        iters.to_u64(),
+        mut out,
+        out_len.to_u32(),
+    )
+    if rc != win32_bcrypt.SHIM_OK { return .None }
+    .Some(move out)
+}
+
+pub fn crypto_aes_ecb_block(
+    encrypt: bool,
+    key: [u8],
+    block: [u8; 16],
+) -> Option<[u8; 16]> needs { win32_bcrypt.BcryptAppleFfi } {
+    if key.len() != 16u64 && key.len() != 32u64 { return .None }
+    let h: u64 = 0u64
+    if win32_bcrypt.BcryptAppleFfi.cipher_create(
+        win32_bcrypt.SHIM_CIPHER_AES,
+        win32_bcrypt.SHIM_MODE_ECB,
+        key,
+        key.len().to_u32(),
+        mut h,
+    ) != win32_bcrypt.SHIM_OK
+    {
+        return .None
+    }
+    let iv: [u8; 1] = [0u8]
+    let out: [u8; 16] = [0u8; 16]
+    let out_len: u32 = 0u32
+    let rc = win32_bcrypt.BcryptAppleFfi.cipher_crypt(
+        h,
+        if encrypt { 1i32 } else { 0i32 },
+        0i32,
+        0i32,
+        mut iv,
+        0u32,
+        block,
+        16u32,
+        mut out,
+        16u32,
+        mut out_len,
+    )
+    let _ = win32_bcrypt.BcryptAppleFfi.cipher_destroy(h)
+    if rc != win32_bcrypt.SHIM_OK || out_len != 16u32 { return .None }
+    .Some(out)
+}
