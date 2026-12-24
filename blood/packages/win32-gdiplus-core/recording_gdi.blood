@@ -1,0 +1,767 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/{recording.rs,metafile.rs},
+// adapted from Wine 12.0-rc2 dlls/gdiplus/{metafile,graphicspath,image}.c,
+// include/wingdi.h, and dlls/gdi32/emfdc.c.
+// Copyright (C) 1999 Huw D M Davies, 2007 Google (Evan Stade),
+// 2011 Vincent Povirk for CodeWeavers, 2012, 2016 Dmitry Timoshkov,
+// 2016 Alexandre Julliard, 2021 Jacek Caban for CodeWeavers and the Wine authors.
+
+/// EMF/EMF+ record framing, validation, and down-level GDI body synthesis
+/// (exact vector fast-path + balanced horizontal strip rasterization) for
+/// `EmfOnly` and `EmfPlusDual` recorded metafiles.
+namespace win32_gdiplus_core
+
+pub const EMR_HEADER: u32 = 1u32
+pub const EMR_EOF: u32 = 14u32
+pub const EMR_GDICOMMENT: u32 = 70u32
+
+pub fn emf_word(data: [u8], off: u64) -> u16 fails { StatusErr } {
+    let .Some(v) = rd_le_u16(data, off) else { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    v
+}
+
+pub fn emf_dword(data: [u8], off: u64) -> u32 fails { StatusErr } {
+    let .Some(v) = rd_le_u32(data, off) else { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    v
+}
+
+/// Return `(record_type, start, end)` for the EMF record beginning at `pos`.
+pub fn emf_next_record(data: [u8], pos: u64) -> (u32, u64, u64) fails { StatusErr } {
+    let kind = emf_dword(data, pos)?
+    let size = emf_dword(data, pos + 4u64)?.to_u64()
+    if size < 8u64 || (size & 3u64) != 0u64 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    let .Some(end) = checked_add64(pos, size) else { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    if end > data.len() { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    (kind, pos, end)
+}
+
+priv fn comment_payload_span(data: [u8], start: u64, end: u64) -> (u64, u64) fails { StatusErr } {
+    if start + 4u64 > end { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    let count = emf_dword(data, start)?.to_u64()
+    let body_start = start + 4u64
+    let .Some(body_end) = checked_add64(body_start, count) else {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    if body_end > end || (end - body_end) > 3u64 {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    (body_start, body_end)
+}
+
+/// Return `.Some((start, end))` of the inner EMF+ stream inside an `EMR_GDICOMMENT`
+/// record `[rec_start..rec_end)`, or `.None` if it is not an `"EMF+"` comment.
+pub fn emf_plus_comment(data: [u8], rec_start: u64, rec_end: u64) -> Option<(u64, u64)> fails { StatusErr } {
+    if rec_start + 8u64 > rec_end { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    let (bs, be) = comment_payload_span(data, rec_start + 8u64, rec_end)?
+    if be - bs >= 4u64 && data[bs] == 0x45u8 && data[bs + 1u64] == 0x4Du8
+        && data[bs + 2u64] == 0x46u8 && data[bs + 3u64] == 0x2Bu8
+    {
+        return .Some((bs + 4u64, be))
+    }
+    .None
+}
+
+priv fn validate_multiformat(data: [u8], bs: u64, be: u64) fails { StatusErr } {
+    let sub = data[bs..be]
+    let count = emf_dword(sub, 24u64)?.to_u64()
+    if count == 0u64 || sub.len() < 28u64 || count > (sub.len() - 28u64) / 16u64 {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    let first_data = 28u64 + 16u64 * count
+    let has_emf = false
+    let sel_off = 0u64
+    let sel_sz = 0u64
+    for i in 0u64..count {
+        let f_off = 28u64 + i * 16u64
+        let sig = emf_dword(sub, f_off)?
+        let sz = emf_dword(sub, f_off + 8u64)?.to_u64()
+        let off = emf_dword(sub, f_off + 12u64)?.to_u64()
+        let .Some(end) = checked_add64(off, sz) else { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        if sz == 0u64 || (off & 3u64) != 0u64 || off < first_data || end > sub.len() {
+            fail StatusErr { status: STATUS_GENERIC_ERROR }
+        }
+        if sig == 0x464D_4520u32 && !has_emf {
+            has_emf = true
+            sel_off = off
+            sel_sz = sz
+        }
+    }
+    if !has_emf { fail StatusErr { status: STATUS_NOT_IMPLEMENTED } }
+    let pic = sub[sel_off..sel_off + sel_sz]
+    let src = emf_validate_and_bounds(pic)?
+    let pic_nbytes = emf_dword(pic, 48u64)?.to_u64()
+    let x = emf_dword(sub, 8u64)?.cast_signed().to_i64()
+    let y = emf_dword(sub, 12u64)?.cast_signed().to_i64()
+    let r = emf_dword(sub, 16u64)?.cast_signed().to_i64()
+    let b = emf_dword(sub, 20u64)?.cast_signed().to_i64()
+    if pic_nbytes != sel_sz || !(src.width > 0.0f32) || !(src.height > 0.0f32) || (r - x) <= 0i64 || (b - y) <= 0i64 {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+}
+
+/// Validate a non-EMF+ `EMR_GDICOMMENT` payload `[start..end)` (starting at `cbData`).
+/// Returns `2` for `GDIC` `BEGINGROUP`, `3` for `ENDGROUP`, `0` otherwise.
+pub fn emf_check_comment(data: [u8], start: u64, end: u64) -> u32 fails { StatusErr } {
+    let (bs, be) = comment_payload_span(data, start, end)?
+    let len = be - bs
+    if len == 0u64 { return 0u32 }
+    if len < 4u64 || data[bs] != 0x47u8 || data[bs + 1u64] != 0x44u8
+        || data[bs + 2u64] != 0x49u8 || data[bs + 3u64] != 0x43u8
+    {
+        return 0u32
+    }
+    let sub = data[bs..be]
+    let kind = emf_dword(sub, 4u64)?
+    if kind == 0x8000_0001u32 {
+        let sz = emf_dword(sub, 20u64)?.to_u64()
+        if len < 24u64 || sz != len - 24u64 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        return 0u32
+    }
+    if kind == 2u32 {
+        let units = emf_dword(sub, 24u64)?.to_u64()
+        if len < 28u64 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        let dlen = len - 28u64
+        if units > dlen / 2u64 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        if units != 0u64 {
+            let last = emf_word(sub, 28u64 + 2u64 * (units - 1u64))?
+            if last != 0u16 && emf_word(sub, 28u64 + 2u64 * units)? != 0u16 {
+                fail StatusErr { status: STATUS_GENERIC_ERROR }
+            }
+        }
+        return 2u32
+    }
+    if kind == 3u32 {
+        if len != 8u64 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        return 3u32
+    }
+    if kind == 0x40u32 || kind == 0x80u32 { return 0u32 }
+    if kind == 0x4000_0004u32 {
+        validate_multiformat(data, bs, be)?
+        return 0u32
+    }
+    fail StatusErr { status: STATUS_NOT_IMPLEMENTED }
+}
+
+priv fn pixel_bound_axis(v: i64, dpi: f32) -> f32 fails { StatusErr } {
+    let raw = (v.to_f64() / 2540.0f64) * dpi.to_f64()
+    let rounded = std.f64.floor(raw + 0.5f64)
+    if rounded < -2147483648.0f64 || rounded > 2147483647.0f64 {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    raw.to_f32()
+}
+
+/// Validate an EMF stream (matching `metafile::emf`) and return its pixel bounds.
+pub fn emf_validate_and_bounds(data: [u8]) -> GpRectF fails { StatusErr } {
+    let head_size = emf_dword(data, 4u64)?.to_u64()
+    let nbytes = emf_dword(data, 48u64)?.to_u64()
+    if emf_dword(data, 0u64)? != EMR_HEADER || head_size < 88u64 || (head_size & 3u64) != 0u64
+        || (nbytes & 3u64) != 0u64 || emf_dword(data, 40u64)? != 0x464D_4520u32
+        || nbytes > data.len() || head_size > nbytes
+    {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    let desc_len = emf_dword(data, 60u64)?.to_u64()
+    if desc_len != 0u64 {
+        let off = emf_dword(data, 64u64)?.to_u64()
+        if off < 88u64 || (off & 1u64) != 0u64 || off > head_size || desc_len > (head_size - off) / 2u64 {
+            fail StatusErr { status: STATUS_GENERIC_ERROR }
+        }
+    }
+    let px_x = emf_dword(data, 72u64)?.cast_signed()
+    let px_y = emf_dword(data, 76u64)?.cast_signed()
+    let mm_x = emf_dword(data, 80u64)?.cast_signed()
+    let mm_y = emf_dword(data, 84u64)?.cast_signed()
+    if px_x <= 0i32 || mm_x <= 0i32 || px_y <= 0i32 || mm_y <= 0i32 {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    let dpi_x = (px_x.to_f64() * 25.4f64 / mm_x.to_f64()).to_f32()
+    let dpi_y = (px_y.to_f64() * 25.4f64 / mm_y.to_f64()).to_f32()
+    let fl = emf_dword(data, 24u64)?.cast_signed().to_i64()
+    let ft = emf_dword(data, 28u64)?.cast_signed().to_i64()
+    let fr = emf_dword(data, 32u64)?.cast_signed().to_i64()
+    let fb = emf_dword(data, 36u64)?.cast_signed().to_i64()
+    let fx = pixel_bound_axis(fl, dpi_x)?
+    let fy = pixel_bound_axis(ft, dpi_y)?
+    let fw = pixel_bound_axis(fr - fl, dpi_x)?
+    let fh = pixel_bound_axis(fb - ft, dpi_y)?
+
+    let pos = head_size
+    let records = 1u32
+    let plus_state = 0u32 // 0=Absent, 1=Active, 2=Finished
+    let expected_records = emf_dword(data, 52u64)?
+    while pos < nbytes {
+        let (kind, rs, re) = emf_next_record(data[0u64..nbytes], pos)?
+        let sz = re - rs
+        pos = re
+        records += 1u32
+        if kind == EMR_HEADER { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        if kind == EMR_GDICOMMENT {
+            if emf_plus_comment(data, rs, re)? is .Some((ps, pe)) {
+                if ps == pe { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+                if records == 2u32 {
+                    let hkind = emf_word(data, ps)?
+                    let hsz = emf_dword(data, ps + 4u64)?
+                    let hdsz = emf_dword(data, ps + 8u64)?
+                    if hkind != 0x4001u16 || hsz != 28u32 || hdsz != 16u32 || (pe - ps) < 28u64 {
+                        fail StatusErr { status: STATUS_GENERIC_ERROR }
+                    }
+                }
+                let p = ps
+                while p < pe {
+                    let pk = emf_word(data, p)?
+                    let psz = emf_dword(data, p + 4u64)?.to_u64()
+                    let pdsz = emf_dword(data, p + 8u64)?.to_u64()
+                    if psz < 12u64 || (psz & 3u64) != 0u64 || pdsz > psz - 12u64 || (psz - 12u64 - pdsz) > 3u64 || p + psz > pe {
+                        fail StatusErr { status: STATUS_GENERIC_ERROR }
+                    }
+                    if plus_state == 0u32 && pk == 0x4001u16 && records == 2u32 {
+                        plus_state = 1u32
+                    } else if plus_state == 1u32 && pk == 0x4002u16 && pdsz == 0u64 {
+                        plus_state = 2u32
+                    } else if plus_state == 1u32 && pk >= 0x4003u16 {
+                        ()
+                    } else {
+                        fail StatusErr { status: STATUS_GENERIC_ERROR }
+                    }
+                    p += psz
+                }
+            }
+        } else if kind == EMR_EOF {
+            if sz < 20u64 || pos != nbytes || records != expected_records || plus_state == 1u32 {
+                fail StatusErr { status: STATUS_GENERIC_ERROR }
+            }
+            let pal_n = emf_dword(data, rs + 8u64)?.to_u64()
+            if pal_n != 0u64 {
+                let pal_off = emf_dword(data, rs + 12u64)?.to_u64()
+                if pal_off < 16u64 || (pal_off & 3u64) != 0u64 || pal_off > sz - 4u64 || pal_n > (sz - 4u64 - pal_off) / 4u64 {
+                    fail StatusErr { status: STATUS_GENERIC_ERROR }
+                }
+            }
+            return GpRectF { x: fx, y: fy, width: fw, height: fh }
+        }
+    }
+    fail StatusErr { status: STATUS_GENERIC_ERROR }
+}
+
+@derive(Copy)
+pub struct EmfRecordSpan {
+    pub kind: u32
+    pub flags: u32
+    pub start: u64
+    pub end: u64
+}
+
+pub fn emf_collect_records(data: [u8]) -> Vec<EmfRecordSpan> fails { StatusErr } {
+    let out: Vec<EmfRecordSpan> = Vec.new()
+    let pos = 0u64
+    while pos < data.len() {
+        let (kind, rs, re) = emf_next_record(data, pos)?
+        pos = re
+        if kind == EMR_GDICOMMENT {
+            if emf_plus_comment(data, rs, re)? is .Some((ps, pe)) {
+                let p = ps
+                while p < pe {
+                    let pk = emf_word(data, p)?.to_u32()
+                    let pf = emf_word(data, p + 2u64)?.to_u32()
+                    let psz = emf_dword(data, p + 4u64)?.to_u64()
+                    let pdsz = emf_dword(data, p + 8u64)?.to_u64()
+                    if psz < 12u64 || (psz & 3u64) != 0u64 || pdsz > psz - 12u64 || (psz - 12u64 - pdsz) > 3u64 || p + psz > pe {
+                        fail StatusErr { status: STATUS_GENERIC_ERROR }
+                    }
+                    out.push(EmfRecordSpan { kind: pk, flags: pf, start: p + 12u64, end: p + 12u64 + pdsz })
+                    p += psz
+                }
+                continue
+            }
+        }
+        out.push(EmfRecordSpan { kind, flags: 0u32, start: rs + 8u64, end: re })
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Down-level GDI body generator (recording.rs::GdiBody)
+// ---------------------------------------------------------------------------
+
+priv struct GdiBody {
+    bytes: Vec<u8>
+    count: u32
+    has_bounds: bool
+    bounds: [i32; 4]
+    brush_slot: bool
+}
+
+priv fn gdi_body_new() -> GdiBody {
+    GdiBody { bytes: Vec.new(), count: 0u32, has_bounds: false, bounds: [0i32, 0i32, 0i32, 0i32], brush_slot: false }
+}
+
+priv fn unpack_short_point(pair: u32) -> (i32, i32) {
+    let x_raw = (pair & 0xFFFFu32).cast_signed()
+    let y_raw = ((pair >> 16u32) & 0xFFFFu32).cast_signed()
+    let x = if x_raw >= 0x8000i32 { x_raw - 0x10000i32 } else { x_raw }
+    let y = if y_raw >= 0x8000i32 { y_raw - 0x10000i32 } else { y_raw }
+    (x, y)
+}
+
+priv fn clipped_emf_rect(data: [u8], short: bool, clip: [i32; 4]) -> Option<[i32; 4]> fails { StatusErr } {
+    let (x, y, w, h) = if short {
+        let (px, py) = unpack_short_point(emf_dword(data, 0u64)?)
+        let (pw, ph) = unpack_short_point(emf_dword(data, 4u64)?)
+        (px, py, pw, ph)
+    } else {
+        let rx = [0i32, 0i32, 0i32, 0i32]
+        for i in 0u64..4u64 {
+            let f = std.f32.from_bits(emf_dword(data, 4u64 * i)?)
+            let iv = f.to_i32_sat()
+            if !std.f32.is_finite(f) || iv.to_f64() != f.to_f64() { return .None }
+            rx[i] = iv
+        }
+        (rx[0u64], rx[1u64], rx[2u64], rx[3u64])
+    }
+    if w <= 0i32 || h <= 0i32 { return .Some([0i32, 0i32, -1i32, -1i32]) }
+    let r = std.num.min(sat_add_i32(x, w - 1i32), clip[2u64])
+    let b = std.num.min(sat_add_i32(y, h - 1i32), clip[3u64])
+    .Some([std.num.max(x, clip[0u64]), std.num.max(y, clip[1u64]), r, b])
+}
+
+priv fn device_area(bounds: GpRectF) -> GpRect {
+    GpRect {
+        x: std.f32.floor(bounds.x + 0.5f32).to_i32_sat()
+        y: std.f32.floor(bounds.y + 0.5f32).to_i32_sat()
+        width: std.f32.floor(bounds.width + 0.5f32).to_i32_sat()
+        height: std.f32.floor(bounds.height + 0.5f32).to_i32_sat()
+    }
+}
+
+priv fn inclusive_bounds(area: GpRect) -> [i32; 4] fails { StatusErr } {
+    let .Some(r) = checked_add_i32(area.x, area.width - 1i32) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let .Some(b) = checked_add_i32(area.y, area.height - 1i32) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    [area.x, area.y, r, b]
+}
+
+priv fn gdi_alloc_record(mut g: GdiBody, kind: u32, size: u64) -> u64 fails { StatusErr } {
+    let .Some(end) = checked_add64(g.bytes.len(), size) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if size < 8u64 || (size & 3u64) != 0u64 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    if size - 8u64 > MAX_REC_RECORD || end > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let start = g.bytes.len()
+    vec_resize_u8(mut g.bytes, end, 0u8)?
+    g.count += 1u32
+    wr_le_words(mut g.bytes, start, [kind, size.to_u32()])
+    start
+}
+
+priv fn gdi_emit_comment(mut g: GdiBody, payload: [u8]) fails { StatusErr } {
+    let n = payload.len()
+    let sz = 12u64 + ((n + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64)
+    let start = gdi_alloc_record(mut g, 70u32, sz)?
+    wr_le_u32(mut g.bytes, start + 8u64, n.to_u32())
+    for i in 0u64..n { g.bytes[start + 12u64 + i] = payload[i] }
+}
+
+priv fn gdi_emit_cmd(mut g: GdiBody, kind: u32, vals: [u32]) fails { StatusErr } {
+    let start = gdi_alloc_record(mut g, kind, 8u64 + 4u64 * vals.len())?
+    wr_le_words(mut g.bytes, start + 8u64, vals)
+}
+
+priv fn gdi_select_solid(mut g: GdiBody, color: u32, b: [i32; 4]) fails { StatusErr } {
+    if !g.brush_slot {
+        let empty: [u32; 0] = []
+        gdi_emit_cmd(mut g, 33u32, empty)?
+        gdi_emit_cmd(mut g, 37u32, [0x8000_0008u32])?
+        gdi_emit_cmd(mut g, 19u32, [1u32])?
+        g.brush_slot = true
+    }
+    if g.has_bounds {
+        g.bounds = [
+            std.num.min(g.bounds[0u64], b[0u64]),
+            std.num.min(g.bounds[1u64], b[1u64]),
+            std.num.max(g.bounds[2u64], b[2u64]),
+            std.num.max(g.bounds[3u64], b[3u64]),
+        ]
+    } else {
+        g.has_bounds = true
+        g.bounds = b
+    }
+    gdi_emit_cmd(mut g, 39u32, [1u32, 0u32, bswap_u32(color) >> 8u32, 0u32])?
+    gdi_emit_cmd(mut g, 37u32, [1u32])?
+}
+
+priv fn gdi_delete_solid(mut g: GdiBody) fails { StatusErr } {
+    gdi_emit_cmd(mut g, 37u32, [0x8000_0005u32])?
+    gdi_emit_cmd(mut g, 40u32, [1u32])?
+}
+
+priv fn gdi_emit_rect(mut g: GdiBody, color: u32, b: [i32; 4]) fails { StatusErr } {
+    if b[0u64] <= b[2u64] && b[1u64] <= b[3u64] {
+        gdi_select_solid(mut g, color, b)?
+        gdi_emit_cmd(mut g, 43u32, [b[0u64].cast_unsigned(), b[1u64].cast_unsigned(), b[2u64].cast_unsigned(), b[3u64].cast_unsigned()])?
+        gdi_delete_solid(mut g)?
+    }
+}
+
+priv fn gdi_emit_polygon(mut g: GdiBody, color: u32, path: [u8], clip: [i32; 4]) -> bool fails { StatusErr } {
+    let n = emf_dword(path, 4u64)?.to_u64()
+    if n < 3u64 || n > MAX_REC_VERTICES { return false }
+    let pflags = emf_dword(path, 8u64)?
+    let short = if pflags == 0x4000u32 { true } else if pflags == 0u32 { false } else { return false }
+    let coords = n * (if short { 4u64 } else { 8u64 })
+    let end = 12u64 + coords
+    if end + n > path.len() { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let counts: Vec<u32> = Vec.new()
+    let first = 0u64
+    let b = [2147483647i32, 2147483647i32, -2147483647i32 - 1i32, -2147483647i32 - 1i32]
+    let scale = 1.0f32
+    for i in 0u64..n {
+        let ty = path[end + i] & 7u8
+        if ty > 1u8 || (i == 0u64 && ty != 0u8) { return false }
+        if i > 0u64 && ty == 0u8 {
+            if i - first < 3u64 { return false }
+            counts.push((i - first).to_u32())
+            first = i
+        }
+        let (x, y) = if short {
+            let (px, py) = unpack_short_point(emf_dword(path, 12u64 + 4u64 * i)?)
+            (px.to_f32(), py.to_f32())
+        } else {
+            let fx = std.f32.from_bits(emf_dword(path, 12u64 + 8u64 * i)?)
+            let fy = std.f32.from_bits(emf_dword(path, 16u64 + 8u64 * i)?)
+            if !std.f32.is_finite(fx) || !std.f32.is_finite(fy) {
+                fail StatusErr { status: STATUS_INVALID_PARAMETER }
+            }
+            while std.f32.fract(fx * scale) != 0.0f32 {
+                scale *= 2.0f32
+                if !std.f32.is_finite(scale) { return false }
+            }
+            while std.f32.fract(fy * scale) != 0.0f32 {
+                scale *= 2.0f32
+                if !std.f32.is_finite(scale) { return false }
+            }
+            (fx, fy)
+        }
+        b[0u64] = std.num.min(b[0u64], std.f32.floor(x).to_i32_sat())
+        b[1u64] = std.num.min(b[1u64], std.f32.floor(y).to_i32_sat())
+        b[2u64] = std.num.max(b[2u64], std.f32.ceil(x).to_i32_sat())
+        b[3u64] = std.num.max(b[3u64], std.f32.ceil(y).to_i32_sat())
+    }
+    if n - first < 3u64 { return false }
+    let vis = [
+        std.num.max(b[0u64], clip[0u64]),
+        std.num.max(b[1u64], clip[1u64]),
+        std.num.min(b[2u64], clip[2u64]),
+        std.num.min(b[3u64], clip[3u64]),
+    ]
+    if vis[0u64] > vis[2u64] || vis[1u64] > vis[3u64] { return true }
+    let clipped = vis[0u64] != b[0u64] || vis[1u64] != b[1u64] || vis[2u64] != b[2u64] || vis[3u64] != b[3u64]
+    let scoped = clipped || scale != 1.0f32
+    gdi_select_solid(mut g, color, vis)?
+    if scoped {
+        let empty: [u32; 0] = []
+        gdi_emit_cmd(mut g, 33u32, empty)?
+    }
+    if clipped {
+        let .Some(cr) = checked_add_i32(clip[2u64], 1i32) else { return false }
+        let .Some(cb) = checked_add_i32(clip[3u64], 1i32) else { return false }
+        gdi_emit_cmd(mut g, 30u32, [clip[0u64].cast_unsigned(), clip[1u64].cast_unsigned(), cr.cast_unsigned(), cb.cast_unsigned()])?
+    }
+    if scale != 1.0f32 {
+        let unit = std.f32.to_bits(1.0f32 / scale)
+        gdi_emit_cmd(mut g, 35u32, [unit, 0u32, 0u32, unit, 0u32, 0u32])?
+    }
+    let rec_start = if counts.is_empty() {
+        let kind = if short { 86u32 } else { 3u32 }
+        let rs = gdi_alloc_record(mut g, kind, 28u64 + coords)?
+        wr_le_u32(mut g.bytes, rs + 24u64, n.to_u32())
+        rs
+    } else {
+        counts.push((n - first).to_u32())
+        let kind = if short { 91u32 } else { 8u32 }
+        let rs = gdi_alloc_record(mut g, kind, 32u64 + 4u64 * counts.len() + coords)?
+        wr_le_words(mut g.bytes, rs + 24u64, [counts.len().to_u32(), n.to_u32()])
+        wr_le_words(mut g.bytes, rs + 32u64, counts.view_of())
+        rs
+    }
+    wr_le_words(mut g.bytes, rec_start + 8u64, [vis[0u64].cast_unsigned(), vis[1u64].cast_unsigned(), vis[2u64].cast_unsigned(), vis[3u64].cast_unsigned()])
+    let c_dst = g.bytes.len() - coords
+    if short {
+        for i in 0u64..coords { g.bytes[c_dst + i] = path[12u64 + i] }
+    } else {
+        let i = 0u64
+        while i < coords {
+            let v = std.f32.from_bits(emf_dword(path, 12u64 + i)?) * scale
+            let lv = v.to_i32_sat()
+            if !std.f32.is_finite(v) || lv.to_f64() != v.to_f64() { return false }
+            wr_le_u32(mut g.bytes, c_dst + i, lv.cast_unsigned())
+            i += 4u64
+        }
+    }
+    if scoped { gdi_emit_cmd(mut g, 34u32, [0xFFFF_FFFFu32])? }
+    gdi_delete_solid(mut g)?
+    true
+}
+
+priv fn gdi_body_vectors(raw: [u8], spans: [EmfRecordSpan], bounds: GpRectF, dual: bool) -> Option<GdiBody> fails { StatusErr } {
+    let area = device_area(bounds)
+    if area.width <= 0i32 || area.height <= 0i32 { return .None }
+    let frame = inclusive_bounds(area)?
+    let clip = frame
+    let gdi = gdi_body_new()
+    let has_pending = false
+    let pending_id = 0u32
+    let pending_start = 0u64
+    let pending_end = 0u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        let kind = sp.kind
+        let flags = sp.flags
+        let payload = raw[sp.start..sp.end]
+        if kind == 1u32 || kind == 14u32 || kind == 0x4001u32 || kind == 0x4002u32
+            || kind == 0x401Du32 || kind == 0x401Fu32 || kind == 0x4020u32
+            || kind == 0x4021u32 || kind == 0x4023u32 || kind == 0x4024u32
+        {
+            continue
+        }
+        if kind == 0x401Eu32 && (flags & 1u32) == 0u32 { continue }
+        if kind == 0x4031u32 {
+            clip = frame
+            continue
+        }
+        if kind == 0x4032u32 && flags == 0u32 {
+            let .Some(next_c) = clipped_emf_rect(payload, false, frame)? else { return .None }
+            clip = next_c
+            continue
+        }
+        if kind == 0x4003u32 {
+            if !dual { gdi_emit_comment(mut gdi, payload)? }
+            continue
+        }
+        if kind == 0x4008u32 && (flags >> 8u32) == 3u32 && !has_pending {
+            has_pending = true
+            pending_id = flags & 255u32
+            pending_start = sp.start
+            pending_end = sp.end
+            continue
+        }
+        if kind == 0x4009u32 || kind == 0x400Au32 || kind == 0x4014u32 {
+            let color = emf_dword(payload, 0u64)?
+            if (color >> 24u32) != 255u32 { return .None }
+            if kind == 0x4009u32 {
+                gdi_emit_rect(mut gdi, color, clip)?
+            } else if kind == 0x400Au32 && (flags == 0xC000u32 || flags == 0x8000u32) && emf_dword(payload, 4u64)? == 1u32 {
+                let .Some(rb) = clipped_emf_rect(raw[sp.start + 8u64..sp.end], (flags & 0x4000u32) != 0u32, clip)? else {
+                    return .None
+                }
+                gdi_emit_rect(mut gdi, color, rb)?
+            } else if kind == 0x4014u32 {
+                if !has_pending { return .None }
+                has_pending = false
+                if flags != (0x8000u32 | pending_id) { return .None }
+                if !gdi_emit_polygon(mut gdi, color, raw[pending_start..pending_end], clip)? {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+            continue
+        }
+        return .None
+    }
+    if has_pending { return .None }
+    if gdi.brush_slot { gdi_emit_cmd(mut gdi, 34u32, [0xFFFF_FFFFu32])? }
+    .Some(move gdi)
+}
+
+priv fn gdi_emit_bitmap(mut g: GdiBody, area: GpRect, w: u32, h: u32, pixels: [u8]) fails { StatusErr } {
+    let b = inclusive_bounds(area)?
+    let opaque = true
+    let i = 3u64
+    while i < pixels.len() {
+        if pixels[i] != 255u8 {
+            opaque = false
+            break
+        }
+        i += 4u64
+    }
+    let kind = if opaque { 81u32 } else { 114u32 }
+    let off = if opaque { 80u64 } else { 108u64 }
+    let n = pixels.len().to_u32()
+    let start = off + 40u64
+    let rs = gdi_alloc_record(mut g, kind, start + pixels.len())?
+    wr_le_words(mut g.bytes, rs + 8u64, [b[0u64].cast_unsigned(), b[1u64].cast_unsigned(), b[2u64].cast_unsigned(), b[3u64].cast_unsigned()])
+    wr_le_words(mut g.bytes, rs + 24u64, [area.x.cast_unsigned(), area.y.cast_unsigned()])
+    if opaque {
+        wr_le_words(mut g.bytes, rs + 32u64, [0u32, 0u32, w, h, 80u32, 40u32, 120u32, n, 0u32, 0x00CC_0020u32, area.width.cast_unsigned(), area.height.cast_unsigned()])
+    } else {
+        wr_le_words(mut g.bytes, rs + 32u64, [area.width.cast_unsigned(), area.height.cast_unsigned(), 0x01FF_0000u32, 0u32, 0u32])
+        let one = std.f32.to_bits(1.0f32)
+        wr_le_words(mut g.bytes, rs + 52u64, [one, 0u32, 0u32, one, 0u32, 0u32])
+        wr_le_words(mut g.bytes, rs + 76u64, [0u32, 0u32, 108u32, 40u32, 148u32, n, w, h])
+    }
+    wr_le_words(mut g.bytes, rs + off, [40u32, w, wrap_neg_i32(h.cast_signed()).cast_unsigned(), 0x0020_0001u32, 0u32, n, 0u32, 0u32, 0u32, 0u32])
+    for k in 0u64..pixels.len() { g.bytes[rs + start + k] = pixels[k] }
+}
+
+priv fn gdi_raster_strip(
+    mut g: GdiBody,
+    file: u64,
+    area: GpRect,
+    tile: GpRect,
+    w: u32,
+    full_h: u32,
+    first_row: u32,
+    end_row: u32,
+) needs { GdiplusCoreHost } fails { StatusErr } {
+    let h = end_row - first_row
+    let y = 0.0f32 - first_row.to_f32()
+    let bmp = GdiplusCoreHost.create_bitmap_from_scan0(w.cast_signed(), h.cast_signed(), 0i32, PIXEL_FORMAT_32BPP_PARGB, 0u64)
+    if bmp.status != STATUS_OK { fail StatusErr { status: bmp.status } }
+    let res = try {
+        let ctx = GdiplusCoreHost.get_image_graphics_context(bmp.handle)
+        if ctx.status != STATUS_OK { fail StatusErr { status: ctx.status } }
+        let p0 = GpPointF { x: 0.0f32, y }
+        let p1 = GpPointF { x: w.to_f32(), y }
+        let p2 = GpPointF { x: 0.0f32, y: y + full_h.to_f32() }
+        let draw_st = GdiplusCoreHost.metafile_draw(ctx.handle, file, p0, p1, p2, area.to_f32(), UNIT_PIXEL)
+        let close_st = GdiplusCoreHost.delete_graphics(ctx.handle)
+        if draw_st != STATUS_OK { fail StatusErr { status: draw_st } }
+        if close_st != STATUS_OK { fail StatusErr { status: close_st } }
+        let snap = match GdiplusCoreHost.image_snapshot(bmp.handle) {
+            .Bitmap(sn) => move sn
+            _ => fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        match snap.backing {
+            .Owned(bytes) => {
+                if snap.stride.cast_unsigned() != w * 4u32 || bytes.len() != w.to_u64() * 4u64 * h.to_u64() {
+                    fail StatusErr { status: STATUS_WRONG_STATE }
+                }
+                gdi_emit_bitmap(mut g, tile, w, h, bytes.view_of())?
+            }
+            .External(_) => fail StatusErr { status: STATUS_WRONG_STATE }
+        }
+    }
+    let disp = GdiplusCoreHost.dispose_image(bmp.handle)
+    if res is .Err(e) { fail e }
+    if disp != STATUS_OK { fail StatusErr { status: disp } }
+}
+
+pub fn gdi_rasterize_limited(
+    mut g: GdiBody,
+    file: u64,
+    bounds: GpRectF,
+    xres: f32,
+    yres: f32,
+    limit_dpi: u32,
+    rec_limit: u64,
+) needs { GdiplusCoreHost } fails { StatusErr } {
+    let area = device_area(bounds)
+    if area.width <= 0i32 || area.height <= 0i32 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let sx = std.f64.min(limit_dpi.to_f64() / xres.to_f64(), 1.0f64)
+    let sy = std.f64.min(limit_dpi.to_f64() / yres.to_f64(), 1.0f64)
+    let w = std.num.max(std.f64.round(area.width.to_f64() * sx).to_u32_sat(), 1u32)
+    let h = std.num.max(std.f64.round(area.height.to_f64() * sy).to_u32_sat(), 1u32)
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if rec_limit <= 148u64 { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let max_rows = (rec_limit - 148u64) / (4u64 * w.to_u64())
+    if max_rows == 0u64 { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let count = div_ceil64(h.to_u64(), max_rows)
+    let budget = 4u64 * w.to_u64() * h.to_u64() + 148u64 * count
+    if budget > MAX_OWNED_BYTES - g.bytes.len() { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    g.has_bounds = true
+    g.bounds = inclusive_bounds(area)?
+    let ah = area.height.cast_unsigned().to_u64()
+    let hu = h.to_u64()
+    for i in 0u64..count {
+        let first = (i * hu) / count
+        let end = ((i + 1u64) * hu) / count
+        let dy0 = ((first * ah + hu / 2u64) / hu).to_i32()
+        let dy1 = ((end * ah + hu / 2u64) / hu).to_i32()
+        let tile = GpRect { x: area.x, y: area.y + dy0, width: area.width, height: dy1 - dy0 }
+        gdi_raster_strip(mut g, file, area, tile, w, h, first.to_u32(), end.to_u32())?
+    }
+}
+
+priv fn gdi_body_generate(
+    file: u64,
+    raw: [u8],
+    bounds: GpRectF,
+    xres: f32,
+    yres: f32,
+    dual: bool,
+    limit_dpi: u32,
+) -> GdiBody needs { GdiplusCoreHost } fails { StatusErr } {
+    let spans = emf_collect_records(raw)?
+    if gdi_body_vectors(raw, spans.view_of(), bounds, dual)? is .Some(vec_body) {
+        return move vec_body
+    }
+    let gdi = gdi_body_new()
+    let drawable = false
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.kind == 0x4003u32 && !dual {
+            gdi_emit_comment(mut gdi, raw[sp.start..sp.end])?
+        } else if (sp.kind >= 0x4009u32 && sp.kind <= 0x401Cu32) || sp.kind == 0x4036u32 {
+            drawable = true
+        }
+    }
+    if drawable {
+        gdi_rasterize_limited(mut gdi, file, bounds, xres, yres, limit_dpi, MAX_REC_RECORD)?
+    }
+    move gdi
+}
+
+priv fn gdi_body_merge(g: GdiBody, move bytes: Vec<u8>, dual: bool) -> Vec<u8> fails { StatusErr } {
+    let header = emf_dword(bytes.view_of(), 4u64)?.to_u64()
+    let (at, count) = if dual {
+        bytes[header + 18u64] |= 1u8
+        (bytes.len() - PLUS_RECORD_BYTES - EMR_EOF_BYTES, emf_dword(bytes.view_of(), 52u64)?)
+    } else {
+        let eof = bytes.len() - EMR_EOF_BYTES
+        vec_copy_within_u8(mut bytes, eof, EMR_EOF_BYTES, header)
+        vec_truncate_u8(mut bytes, header + EMR_EOF_BYTES)
+        (header, 2u32)
+    }
+    let old = bytes.len()
+    let .Some(size) = checked_add64(old, g.bytes.len()) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    vec_resize_u8(mut bytes, size, 0u8)?
+    let tail = at + g.bytes.len()
+    vec_copy_within_u8(mut bytes, at, old - at, tail)
+    for i in 0u64..g.bytes.len() { bytes[at + i] = g.bytes[i] }
+    if g.has_bounds {
+        wr_le_words(mut bytes, 8u64, [g.bounds[0u64].cast_unsigned(), g.bounds[1u64].cast_unsigned(), g.bounds[2u64].cast_unsigned(), g.bounds[3u64].cast_unsigned()])
+    }
+    if g.brush_slot { wr_le_u32(mut bytes, 56u64, 2u32) }
+    wr_le_words(mut bytes, 48u64, [size.to_u32(), count + g.count])
+    move bytes
+}
+
+pub fn recording_legacy_output(
+    owner: u64,
+    kind: u32,
+    move bytes: Vec<u8>,
+) -> Vec<u8> needs { GdiplusCoreHost } fails { StatusErr } {
+    if kind == 4u32 { return move bytes }
+    let dual = kind == 5u32
+    let lim = GdiplusCoreHost.metafile_get_downlevel_limit(owner)
+    if lim.status != STATUS_OK { fail StatusErr { status: lim.status } }
+    let loaded = GdiplusCoreHost.metafile_load(move bytes)
+    if loaded.status != STATUS_OK { fail StatusErr { status: loaded.status } }
+    let file = loaded.handle
+    let gen_res = try {
+        let .Some(mf) = GdiplusCoreHost.metafile_get(file) else {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        let raw = match mf.enhanced {
+            .Some(b) => move b
+            .None => fail StatusErr { status: mf.enhanced_status }
+        }
+        let gdi = gdi_body_generate(file, raw.view_of(), mf.bounds, mf.xres, mf.yres, dual, lim.value)?
+        (move gdi, move raw)
+    }
+    let disp = GdiplusCoreHost.dispose_image(file)
+    let (gdi, raw) = match gen_res {
+        .Ok(pair) => move pair
+        .Err(e) => fail e
+    }
+    if disp != STATUS_OK { fail StatusErr { status: disp } }
+    gdi_body_merge(gdi, move raw, dual)?
+}

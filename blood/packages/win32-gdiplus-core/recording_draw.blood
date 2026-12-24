@@ -1,0 +1,813 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/recording.rs, adapted from Wine
+// 12.0-rc2 dlls/gdiplus/{metafile,graphicspath}.c, include/wingdi.h, and
+// dlls/gdi32/emfdc.c.
+// Copyright (C) 1999 Huw D M Davies, 2007 Google (Evan Stade),
+// 2011 Vincent Povirk for CodeWeavers, 2016 Alexandre Julliard,
+// 2021 Jacek Caban for CodeWeavers and the Wine authors.
+
+/// EMF+ drawing serialization (`recording_clear`, `recording_fill_rect`,
+/// `recording_fill_path`, `recording_draw_image`, `recording_image_points`,
+/// `recording_draw_text`), path/brush/font/string-format encoding, and
+/// blend-ramp composition.
+namespace win32_gdiplus_core
+
+pub enum RecorderBrush {
+    Solid(u32)
+    Hatch { pub style: u32, pub fg: u32, pub bg: u32 }
+    Texture { pub width: u32, pub height: u32, pub pixels: Vec<u32>, pub wrap: u32, pub transform: Matrix6, pub outside: u32 }
+    Line { pub rect: GpRectF, pub c0: u32, pub c1: u32, pub wrap: u32, pub gamma: i32, pub transform: Matrix6, pub blend: GpBlend }
+    Gradient {
+        pub path: GpPathData
+        pub surround: Vec<u32>
+        pub color: u32
+        pub center: GpPointF
+        pub focus_x: f32
+        pub focus_y: f32
+        pub wrap: u32
+        pub gamma: i32
+        pub transform: Matrix6
+        pub blend: GpBlend
+    }
+}
+
+@derive(Copy, Default)
+pub struct RecImageWrap {
+    pub wrap: u32 = 0u32
+    pub outside: u32 = 0u32
+}
+
+pub struct RecStringFormat {
+    pub flags: i32
+    pub language: u16
+    pub align: i32
+    pub line_align: i32
+    pub digit_substitution: i32
+    pub digit_language: u16
+    pub first_tab: f32
+    pub hotkey: i32
+    pub trimming: i32
+    pub typographic: bool
+    pub tabs: Vec<f32>
+    pub ranges: Vec<(i32, i32)>
+}
+
+pub enum RecTextRecord {
+    String { pub units: Vec<u16>, pub rect: GpRectF, pub format: Option<RecStringFormat> }
+    Driver { pub units: Vec<u16>, pub positions: Vec<GpPointF>, pub flags: i32, pub matrix: Matrix6 }
+}
+
+priv const MAX_STRING_RANGES: u64 = 32u64
+
+priv fn fits_short(v: f32) -> bool {
+    if !std.f32.is_finite(v) || v < -32768.0f32 || v > 32767.0f32 { return false }
+    v == v.to_i16().to_f32()
+}
+
+priv fn short_pair(x: f32, y: f32) -> u32 {
+    let xi = x.to_i32_sat().cast_unsigned() & 0xFFFFu32
+    let yi = y.to_i32_sat().cast_unsigned() & 0xFFFFu32
+    xi | (yi << 16u32)
+}
+
+priv fn wr_matrix_le(mut buf: Vec<u8>, off: u64, m: Matrix6) {
+    wr_le_words(mut buf, off, [
+        std.f32.to_bits(m.m0), std.f32.to_bits(m.m1), std.f32.to_bits(m.m2),
+        std.f32.to_bits(m.m3), std.f32.to_bits(m.m4), std.f32.to_bits(m.m5),
+    ])
+}
+
+priv fn encode_path_bytes(path: GpPathData) -> Vec<u8> fails { StatusErr } {
+    let n = path.entries.len()
+    if n > MAX_REC_VERTICES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if n == 0u64 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let short = true
+    for i in 0u64..n {
+        let v = path.entries[i]
+        if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        if short && (!fits_short(v.x) || !fits_short(v.y)) { short = false }
+    }
+    let entry_sz = if short { 5u64 } else { 9u64 }
+    let total = (12u64 + entry_sz * n + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let out = zero_vec(total)?
+    let pitch = if short { 4u64 } else { 8u64 }
+    let type_off = 12u64 + n * pitch
+    wr_le_words(mut out, 0u64, [GRAPHICS_VERSION, n.to_u32(), if short { 0x4000u32 } else { 0u32 }])
+    for i in 0u64..n {
+        let v = path.entries[i]
+        let pt_off = 12u64 + i * pitch
+        if short {
+            wr_le_u32(mut out, pt_off, short_pair(v.x, v.y))
+        } else {
+            wr_le_words(mut out, pt_off, [std.f32.to_bits(v.x), std.f32.to_bits(v.y)])
+        }
+        out[type_off + i] = v.kind
+    }
+    move out
+}
+
+pub fn rec_emit_path(mut r: Recorder, path: GpPathData) -> u16 fails { StatusErr } {
+    let encoded = encode_path_bytes(path)?
+    rec_emit_object(mut r, 3u16, encoded.view_of())?
+}
+
+priv fn part_point_lt(stops: [(f32, u32)], val: f32) -> u64 {
+    let lo = 0u64
+    let hi = stops.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if stops[mid].0 < val { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn part_point_le(stops: [(f32, u32)], val: f32) -> u64 {
+    let lo = 0u64
+    let hi = stops.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if stops[mid].0 <= val { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn sample_color_stops(colors: [(f32, u32)], t_in: f32, gamma: bool) -> u32 {
+    let t = clamp_unit(t_in)
+    let right = std.num.clamp(part_point_lt(colors, t), 1u64, colors.len() - 1u64)
+    let lo = colors[right - 1u64]
+    let hi = colors[right]
+    if t == lo.0 || hi.0 == lo.0 { return lo.1 }
+    if t == hi.0 { return hi.1 }
+    blend_colors(lo.1, hi.1, (t - lo.0) / (hi.0 - lo.0), gamma)
+}
+
+priv fn push_unique_stop(mut res: Vec<(f32, u32)>, x: f32, c: u32) fails { StatusErr } {
+    let n = res.len()
+    if n > 0u64 {
+        let last = res[n - 1u64]
+        if last.0 == x && last.1 == c { return }
+    }
+    if n == MAX_REC_VERTICES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    res.push((x, c))
+}
+
+/// Compose mutually exclusive `BlendFactorsH` and `PresetColors` arrays into
+/// a single sorted preset-color ramp.
+pub fn compose_ramp(factors: [(f32, f32)], colors: [(f32, u32)], gamma: bool) -> Vec<(f32, u32)> fails { StatusErr } {
+    let res: Vec<(f32, u32)> = Vec.new()
+    push_unique_stop(mut res, factors[0u64].0, sample_color_stops(colors, factors[0u64].1, gamma))?
+    let budget = 4u64 * MAX_REC_VERTICES
+    for w in 0u64..(factors.len() - 1u64) {
+        let x0 = factors[w].0
+        let a = factors[w].1
+        let x1 = factors[w + 1u64].0
+        let b = factors[w + 1u64].1
+        if x1 > x0 && a != b {
+            let first = part_point_lt(colors, std.f32.min(a, b))
+            let end = part_point_le(colors, std.f32.max(a, b))
+            let span = end - first
+            if span > budget { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+            budget -= span
+            for i in 0u64..span {
+                let idx = if a < b { first + i } else { end - 1u64 - i }
+                let tc = colors[idx]
+                let u = (tc.0.to_f64() - a.to_f64()) / (b.to_f64() - a.to_f64())
+                let px = (x0.to_f64() + u * (x1.to_f64() - x0.to_f64())).to_f32()
+                push_unique_stop(mut res, px, tc.1)?
+            }
+        }
+        push_unique_stop(mut res, x1, sample_color_stops(colors, b, gamma))?
+    }
+    move res
+}
+
+priv enum EncodedRamp {
+    None
+    Preset(Vec<(f32, u32)>)
+    Factors(Vec<(f32, f32)>)
+}
+
+priv fn make_ramp(blend: GpBlend, gamma: bool) -> EncodedRamp fails { StatusErr } {
+    if blend.factors.len() > MAX_REC_VERTICES || blend.colors.len() > MAX_REC_VERTICES {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    if blend.factors.len() > 1u64 && blend.colors.len() > 1u64 {
+        return .Preset(compose_ramp(blend.factors.view_of(), blend.colors.view_of(), gamma)?)
+    }
+    if blend.colors.len() >= 2u64 {
+        let v: Vec<(f32, u32)> = Vec.with_capacity(blend.colors.len())
+        for i in 0u64..blend.colors.len() { v.push(blend.colors[i]) }
+        return .Preset(move v)
+    }
+    if blend.factors.len() >= 2u64 {
+        let v: Vec<(f32, f32)> = Vec.with_capacity(blend.factors.len())
+        for i in 0u64..blend.factors.len() { v.push(blend.factors[i]) }
+        return .Factors(move v)
+    }
+    .None
+}
+
+priv fn ramp_flags(r: EncodedRamp) -> u32 {
+    match r {
+        .None => 0u32
+        .Preset(_) => 4u32
+        .Factors(_) => 8u32
+    }
+}
+
+priv fn ramp_size(r: EncodedRamp) -> u64 {
+    match r {
+        .None => 0u64
+        .Preset(s) => 4u64 + 8u64 * s.len()
+        .Factors(s) => 4u64 + 8u64 * s.len()
+    }
+}
+
+priv fn ramp_write(r: EncodedRamp, mut out: Vec<u8>, off: u64) {
+    match r {
+        .None => ()
+        .Preset(stops) => {
+            let n = stops.len()
+            wr_le_u32(mut out, off, n.to_u32())
+            for i in 0u64..n {
+                wr_le_u32(mut out, off + 4u64 + 4u64 * i, std.f32.to_bits(stops[i].0))
+                wr_le_u32(mut out, off + 4u64 + 4u64 * (n + i), stops[i].1)
+            }
+        }
+        .Factors(stops) => {
+            let n = stops.len()
+            wr_le_u32(mut out, off, n.to_u32())
+            for i in 0u64..n {
+                wr_le_u32(mut out, off + 4u64 + 4u64 * i, std.f32.to_bits(stops[i].0))
+                wr_le_u32(mut out, off + 4u64 + 4u64 * (n + i), std.f32.to_bits(stops[i].1))
+            }
+        }
+    }
+}
+
+@derive(Copy, Default)
+priv struct Footprint {
+    has: bool = false
+    l: f32 = 0.0f32
+    t: f32 = 0.0f32
+    r: f32 = 0.0f32
+    b: f32 = 0.0f32
+}
+
+priv fn fp_include(mut fp: Footprint, x: f32, y: f32) {
+    if !fp.has {
+        fp.has = true
+        fp.l = x
+        fp.t = y
+        fp.r = x
+        fp.b = y
+    } else {
+        fp.l = std.f32.min(fp.l, x)
+        fp.t = std.f32.min(fp.t, y)
+        fp.r = std.f32.max(fp.r, x)
+        fp.b = std.f32.max(fp.b, y)
+    }
+}
+
+priv fn clip_extents(rects: [GdiRect]) -> GdiRect {
+    if rects.is_empty() { return GdiRect.default() }
+    let e = rects[0u64]
+    for i in 1u64..rects.len() {
+        let rc = rects[i]
+        e.left = std.num.min(e.left, rc.left)
+        e.top = std.num.min(e.top, rc.top)
+        e.right = std.num.max(e.right, rc.right)
+        e.bottom = std.num.max(e.bottom, rc.bottom)
+    }
+    e
+}
+
+priv fn texture_padding(
+    fp: Footprint,
+    gs: HostGraphicsSnapshot,
+    tex_m: Matrix6,
+    w: u32,
+    h: u32,
+) -> Option<[u32; 4]> fails { StatusErr } {
+    if !fp.has { return .None }
+    let l = fp.l - 1.0f32
+    let t = fp.t - 1.0f32
+    let r = fp.r + 1.0f32
+    let b = fp.b + 1.0f32
+    if gs.state.clip is .Some(rs) {
+        let ext = clip_extents(rs.view_of())
+        l = std.f32.max(l, ext.left.to_f32())
+        t = std.f32.max(t, ext.top.to_f32())
+        r = std.f32.min(r, ext.right.to_f32())
+        b = std.f32.min(b, ext.bottom.to_f32())
+        if l >= r || t >= b { return .None }
+    }
+    let .Some(inv_w) = matrix_invert(gs.state.device_transform(gs.dpi_x, gs.dpi_y)) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let .Some(inv_t) = matrix_invert(tex_m) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let src = Footprint.default()
+    let xs: [f32; 2] = [l, r]
+    let ys: [f32; 2] = [t, b]
+    for ix in 0u64..2u64 {
+        for iy in 0u64..2u64 {
+            let (wx, wy) = matrix_transform_pt(inv_w, xs[ix], ys[iy])
+            let (tx, ty) = matrix_transform_pt(inv_t, wx, wy)
+            if !std.f32.is_finite(tx) || !std.f32.is_finite(ty) {
+                fail StatusErr { status: STATUS_INVALID_PARAMETER }
+            }
+            fp_include(mut src, tx, ty)
+        }
+    }
+    if !src.has || src.r < -1.0f32 || src.b < -1.0f32 || src.l >= w.to_f32() || src.t >= h.to_f32() {
+        return .None
+    }
+    let raw: [f32; 4] = [0.0f32 - src.l, 0.0f32 - src.t, src.r - w.to_f32() + 2.0f32, src.b - h.to_f32() + 2.0f32]
+    let pad = [0u32, 0u32, 0u32, 0u32]
+    for i in 0u64..4u64 {
+        let c = std.f32.max(std.f32.ceil(raw[i]), 0.0f32).to_u32_sat()
+        if c > MAX_IMAGE_DIM { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+        pad[i] = c
+    }
+    .Some(pad)
+}
+
+priv fn emf_bitmap_bytes(w: u32, h: u32) -> u64 fails { StatusErr } {
+    let len = w.to_u64() * h.to_u64()
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || len > MAX_OWNED_BYTES / 4u64 {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    28u64 + len * 4u64
+}
+
+priv fn emf_bitmap_header(mut out: Vec<u8>, off: u64, w: u32, h: u32) {
+    wr_le_words(mut out, off, [GRAPHICS_VERSION, 1u32, w, h, w * 4u32, PIXEL_FORMAT_32BPP_ARGB, 0u32])
+}
+
+priv fn resolve_brush_matrix(m: Matrix6, gs: HostGraphicsSnapshot, device_space: bool) -> Matrix6 fails { StatusErr } {
+    let dev = if device_space {
+        matrix_multiply(m, gs.state.device_transform(gs.dpi_x, gs.dpi_y))
+    } else {
+        m
+    }
+    if !dev.all_finite() { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    dev
+}
+
+priv fn rec_emit_brush(
+    mut r: Recorder,
+    gs: HostGraphicsSnapshot,
+    brush: RecorderBrush,
+    device_space: bool,
+    fp: Footprint,
+) -> (u16, u32) fails { StatusErr } {
+    match brush {
+        .Solid(c) => (0x8000u16, c)
+        .Hatch { style, fg, bg } => {
+            let data = zero_vec(20u64)?
+            wr_le_words(mut data, 0u64, [GRAPHICS_VERSION, 1u32, style, fg, bg])
+            let id = rec_emit_object(mut r, 1u16, data.view_of())?
+            (0u16, id.to_u32())
+        }
+        .Texture { width, height, pixels, wrap, transform, outside } => {
+            rec_interpolation(mut r, gs.state.interpolation_mode)?
+            let pad = if outside != 0u32 {
+                let .Some(p) = texture_padding(fp, gs, transform, width, height)? else {
+                    return (0x8000u16, outside)
+                }
+                p
+            } else {
+                [0u32, 0u32, 0u32, 0u32]
+            }
+            if width == 0u32 || height == 0u32 || checked_mul64(width.to_u64(), height.to_u64()) != .Some(pixels.len()) {
+                fail StatusErr { status: STATUS_INVALID_PARAMETER }
+            }
+            let _ = emf_bitmap_bytes(width, height)?
+            let nw = width + pad[0u64] + pad[2u64]
+            let nh = height + pad[1u64] + pad[3u64]
+            let bsz = emf_bitmap_bytes(nw, nh)?
+            let (tx, ty) = matrix_transform_pt(transform, 0.0f32 - pad[0u64].to_f32(), 0.0f32 - pad[1u64].to_f32())
+            let tr = Matrix6 { m0: transform.m0, m1: transform.m1, m2: transform.m2, m3: transform.m3, m4: tx, m5: ty }
+            let mat = resolve_brush_matrix(tr, gs, device_space)?
+            let data = zero_vec(40u64 + bsz)?
+            wr_le_words(mut data, 0u64, [GRAPHICS_VERSION, 2u32, 2u32, wrap])
+            wr_matrix_le(mut data, 16u64, mat)
+            emf_bitmap_header(mut data, 40u64, nw, nh)
+            if nw == width && nh == height {
+                wr_le_words(mut data, 68u64, pixels.view_of())
+            } else {
+                let total_px = nw.to_u64() * nh.to_u64()
+                for i in 0u64..total_px { wr_le_u32(mut data, 68u64 + i * 4u64, outside) }
+                let wu = width.to_u64()
+                for row in 0u64..height.to_u64() {
+                    let dst_base = 68u64 + ((row + pad[1u64].to_u64()) * nw.to_u64() + pad[0u64].to_u64()) * 4u64
+                    for col in 0u64..wu {
+                        wr_le_u32(mut data, dst_base + col * 4u64, pixels[row * wu + col])
+                    }
+                }
+            }
+            let id = rec_emit_object(mut r, 1u16, data.view_of())?
+            (0u16, id.to_u32())
+        }
+        .Line { rect, c0, c1, wrap, gamma, transform, blend } => {
+            let mat = resolve_brush_matrix(transform, gs, device_space)?
+            let ramp = make_ramp(blend, gamma != 0i32)?
+            let flags = 2u32 | ramp_flags(ramp) | (if gamma != 0i32 { 0x80u32 } else { 0u32 })
+            let data = zero_vec(72u64 + ramp_size(ramp))?
+            wr_le_words(mut data, 0u64, [GRAPHICS_VERSION, 4u32, flags, wrap])
+            wr_le_words(mut data, 16u64, [std.f32.to_bits(rect.x), std.f32.to_bits(rect.y), std.f32.to_bits(rect.width), std.f32.to_bits(rect.height)])
+            wr_le_words(mut data, 32u64, [c0, c1, 0u32, 0u32])
+            wr_matrix_le(mut data, 48u64, mat)
+            ramp_write(ramp, mut data, 72u64)
+            let id = rec_emit_object(mut r, 1u16, data.view_of())?
+            (0u16, id.to_u32())
+        }
+        .Gradient { path, surround, color, center, focus_x, focus_y, wrap, gamma, transform, blend } => {
+            let mat = resolve_brush_matrix(transform, gs, device_space)?
+            let ramp = make_ramp(blend, gamma != 0i32)?
+            let pbytes = encode_path_bytes(path)?
+            let n = surround.len()
+            if n > MAX_REC_VERTICES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+            if n == 0u64 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+            let fx = clamp_unit(focus_x)
+            let fy = clamp_unit(focus_y)
+            let with_focus = fx != 0.0f32 || fy != 0.0f32
+            let flags = 3u32 | ramp_flags(ramp) | (if gamma != 0i32 { 0x80u32 } else { 0u32 }) | (if with_focus { 0x40u32 } else { 0u32 })
+            let path_start = 36u64 + 4u64 * n
+            let tr_start = path_start + pbytes.len()
+            let ramp_start = tr_start + 24u64
+            let focus_start = ramp_start + ramp_size(ramp)
+            let total = focus_start + (if with_focus { 12u64 } else { 0u64 })
+            let data = zero_vec(total)?
+            wr_le_words(mut data, 0u64, [
+                GRAPHICS_VERSION, 3u32, flags, wrap, color,
+                std.f32.to_bits(center.x), std.f32.to_bits(center.y), n.to_u32(),
+            ])
+            wr_le_words(mut data, 32u64, surround.view_of())
+            wr_le_u32(mut data, path_start - 4u64, pbytes.len().to_u32())
+            for i in 0u64..pbytes.len() { data[path_start + i] = pbytes[i] }
+            wr_matrix_le(mut data, tr_start, mat)
+            ramp_write(ramp, mut data, ramp_start)
+            if with_focus {
+                wr_le_words(mut data, focus_start, [2u32, std.f32.to_bits(fx), std.f32.to_bits(fy)])
+            }
+            let id = rec_emit_object(mut r, 1u16, data.view_of())?
+            (0u16, id.to_u32())
+        }
+    }
+}
+
+pub fn recording_clear(mut s: GdipCoreState, gs: HostGraphicsSnapshot, color: u32) -> u32 {
+    if !gs.is_recording || gs.recorder_id == 0u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(r) = s.recorders.remove(gs.recorder_id) else { return STATUS_INVALID_PARAMETER }
+    if r.phase != .Drawing {
+        s.recorders.insert(gs.recorder_id, move r)
+        return STATUS_INVALID_PARAMETER
+    }
+    let cp = rec_checkpoint(r)
+    let res = try {
+        rec_sync_state(mut r, gs.state)?
+        let off = rec_alloc_plus(mut r, 0x4009u16, 0u16, 4u64)?
+        wr_le_u32(mut r.bytes, off, color)
+    }
+    if res is .Err(e) {
+        rec_restore(mut r, move cp)
+        s.recorders.insert(gs.recorder_id, move r)
+        return e.status
+    }
+    s.recorders.insert(gs.recorder_id, move r)
+    STATUS_OK
+}
+
+pub fn recording_fill_path(
+    mut s: GdipCoreState,
+    gs: HostGraphicsSnapshot,
+    brush: RecorderBrush,
+    path_in: GpPathData,
+) -> u32 needs { GdiplusCoreHost } {
+    let path = if path_in.fill != 0i32 {
+        match GdiplusCoreHost.outline_alternate_contours(path_in) {
+            .Ok(alt) => move alt
+            .Err(st) => return st
+        }
+    } else {
+        path_in
+    }
+    if path.entries.len() < 3u64 { return STATUS_OK }
+    if !gs.is_recording || gs.recorder_id == 0u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(r) = s.recorders.remove(gs.recorder_id) else { return STATUS_INVALID_PARAMETER }
+    if r.phase != .Drawing {
+        s.recorders.insert(gs.recorder_id, move r)
+        return STATUS_INVALID_PARAMETER
+    }
+    let cp = rec_checkpoint(r)
+    let res = try {
+        rec_sync_state(mut r, gs.state)?
+        let fp = Footprint.default()
+        for i in 0u64..path.entries.len() {
+            let v = path.entries[i]
+            rec_adjust_frame(mut r, v.x, v.y)?
+            fp_include(mut fp, v.x, v.y)
+        }
+        let (flags, bid) = rec_emit_brush(mut r, gs, brush, true, fp)?
+        let id = rec_emit_path(mut r, path)?
+        let off = rec_alloc_plus(mut r, 0x4014u16, flags | id, 4u64)?
+        wr_le_u32(mut r.bytes, off, bid)
+    }
+    if res is .Err(e) {
+        rec_restore(mut r, move cp)
+        s.recorders.insert(gs.recorder_id, move r)
+        return e.status
+    }
+    s.recorders.insert(gs.recorder_id, move r)
+    STATUS_OK
+}
+
+pub fn recording_fill_rect(
+    mut s: GdipCoreState,
+    gs: HostGraphicsSnapshot,
+    brush: RecorderBrush,
+    rect: GpRectF,
+) -> u32 needs { GdiplusCoreHost } {
+    let m = gs.state.device_transform(gs.dpi_x, gs.dpi_y)
+    if m.m1 != 0.0f32 || m.m2 != 0.0f32 {
+        let p = GpPathData.new(0i32)
+        let (x0, y0) = matrix_transform_pt(m, rect.x, rect.y)
+        let (x1, y1) = matrix_transform_pt(m, rect.x + rect.width, rect.y)
+        let (x2, y2) = matrix_transform_pt(m, rect.x + rect.width, rect.y + rect.height)
+        let (x3, y3) = matrix_transform_pt(m, rect.x, rect.y + rect.height)
+        p.entries.push(GpVertex { x: x0, y: y0, kind: 0u8 })
+        p.entries.push(GpVertex { x: x1, y: y1, kind: 1u8 })
+        p.entries.push(GpVertex { x: x2, y: y2, kind: 1u8 })
+        p.entries.push(GpVertex { x: x3, y: y3, kind: 0x81u8 })
+        return recording_fill_path(mut s, gs, brush, p)
+    }
+    if !gs.is_recording || gs.recorder_id == 0u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(r) = s.recorders.remove(gs.recorder_id) else { return STATUS_INVALID_PARAMETER }
+    if r.phase != .Drawing {
+        s.recorders.insert(gs.recorder_id, move r)
+        return STATUS_INVALID_PARAMETER
+    }
+    let cp = rec_checkpoint(r)
+    let res = try {
+        rec_sync_state(mut r, gs.state)?
+        let (ax, ay) = matrix_transform_pt(m, rect.x, rect.y)
+        let (bx, by) = matrix_transform_pt(m, rect.x + rect.width, rect.y + rect.height)
+        rec_adjust_frame(mut r, ax, ay)?
+        rec_adjust_frame(mut r, bx, by)?
+        let x = std.f32.min(ax, bx)
+        let y = std.f32.min(ay, by)
+        let w = std.f32.abs(bx - ax)
+        let h = std.f32.abs(by - ay)
+        if !std.f32.is_finite(w) || !std.f32.is_finite(h) { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+        let fp = Footprint { has: true, l: x, t: y, r: x + w, b: y + h }
+        let (flags, bid) = rec_emit_brush(mut r, gs, brush, true, fp)?
+        if fits_short(x) && fits_short(y) && fits_short(w) && fits_short(h) {
+            let off = rec_alloc_plus(mut r, 0x400Au16, flags | 0x4000u16, 16u64)?
+            wr_le_words(mut r.bytes, off, [bid, 1u32, short_pair(x, y), short_pair(w, h)])
+        } else {
+            let off = rec_alloc_plus(mut r, 0x400Au16, flags, 24u64)?
+            wr_le_words(mut r.bytes, off, [bid, 1u32, std.f32.to_bits(x), std.f32.to_bits(y), std.f32.to_bits(w), std.f32.to_bits(h)])
+        }
+    }
+    if res is .Err(e) {
+        rec_restore(mut r, move cp)
+        s.recorders.insert(gs.recorder_id, move r)
+        return e.status
+    }
+    s.recorders.insert(gs.recorder_id, move r)
+    STATUS_OK
+}
+
+pub fn recording_image_points(
+    mut s: GdipCoreState,
+    gs: HostGraphicsSnapshot,
+    width: u32,
+    height: u32,
+    pixels: [u32],
+    p0: GpPointF,
+    p1: GpPointF,
+    p2: GpPointF,
+    src: GpRectF,
+    wrap_opt: Option<RecImageWrap>,
+) -> u32 {
+    if !gs.is_recording || gs.recorder_id == 0u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(r) = s.recorders.remove(gs.recorder_id) else { return STATUS_INVALID_PARAMETER }
+    if r.phase != .Drawing {
+        s.recorders.insert(gs.recorder_id, move r)
+        return STATUS_INVALID_PARAMETER
+    }
+    let cp = rec_checkpoint(r)
+    let res = try {
+        rec_sync_state(mut r, gs.state)?
+        rec_interpolation(mut r, gs.state.interpolation_mode)?
+        if width == 0u32 || height == 0u32 || checked_mul64(width.to_u64(), height.to_u64()) != .Some(pixels.len()) {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        let bsz = emf_bitmap_bytes(width, height)?
+        if !std.f32.is_finite(src.x) || !std.f32.is_finite(src.y) || !std.f32.is_finite(src.width) || !std.f32.is_finite(src.height) {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        rec_adjust_frame(mut r, p0.x, p0.y)?
+        rec_adjust_frame(mut r, p1.x, p1.y)?
+        rec_adjust_frame(mut r, p2.x, p2.y)?
+        rec_adjust_frame(mut r, p1.x + (p2.x - p0.x), p1.y + (p2.y - p0.y))?
+        let attrs = match wrap_opt {
+            .None => 0xFFFF_FFFFu32
+            .Some(e) => {
+                let adata = zero_vec(24u64)?
+                wr_le_words(mut adata, 0u64, [GRAPHICS_VERSION, 0u32, e.wrap, if e.wrap == 4u32 { e.outside } else { 0u32 }, 0u32, 0u32])
+                rec_emit_object(mut r, 8u16, adata.view_of())?.to_u32()
+            }
+        }
+        let bdata = zero_vec(bsz)?
+        emf_bitmap_header(mut bdata, 0u64, width, height)
+        wr_le_words(mut bdata, 28u64, pixels)
+        let id = rec_emit_object(mut r, 5u16, bdata.view_of())?
+        let off = rec_alloc_plus(mut r, 0x401Bu16, id, 52u64)?
+        wr_le_words(mut r.bytes, off, [
+            attrs, UNIT_PIXEL,
+            std.f32.to_bits(src.x), std.f32.to_bits(src.y), std.f32.to_bits(src.width), std.f32.to_bits(src.height),
+            3u32,
+            std.f32.to_bits(p0.x), std.f32.to_bits(p0.y),
+            std.f32.to_bits(p1.x), std.f32.to_bits(p1.y),
+            std.f32.to_bits(p2.x), std.f32.to_bits(p2.y),
+        ])
+    }
+    if res is .Err(e) {
+        rec_restore(mut r, move cp)
+        s.recorders.insert(gs.recorder_id, move r)
+        return e.status
+    }
+    s.recorders.insert(gs.recorder_id, move r)
+    STATUS_OK
+}
+
+pub fn recording_draw_image(
+    mut s: GdipCoreState,
+    gs: HostGraphicsSnapshot,
+    sw: u32,
+    sh: u32,
+    pixels: [u32],
+    dst: GpRectF,
+    src: GpRectF,
+    wrap_opt: Option<RecImageWrap>,
+) -> u32 {
+    let m = gs.state.device_transform(gs.dpi_x, gs.dpi_y)
+    let (ax, ay) = matrix_transform_pt(m, dst.x, dst.y)
+    let (bx, by) = matrix_transform_pt(m, dst.x + dst.width, dst.y)
+    let (cx, cy) = matrix_transform_pt(m, dst.x, dst.y + dst.height)
+    recording_image_points(
+        mut s, gs, sw, sh, pixels,
+        GpPointF { x: ax, y: ay }, GpPointF { x: bx, y: by }, GpPointF { x: cx, y: cy },
+        src, wrap_opt,
+    )
+}
+
+priv fn rec_emit_font(mut r: Recorder, name: str, size: f32, style: i32, unit: u32) -> u16 fails { StatusErr } {
+    let units = win32_rt_base.utf8_to_utf16_units(name)
+    let n = units.len()
+    if n == 0u64 || n > 1024u64 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let total = (24u64 + 2u64 * n + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let data = zero_vec(total)?
+    wr_le_words(mut data, 0u64, [GRAPHICS_VERSION, std.f32.to_bits(size), unit, style.cast_unsigned(), 0u32, n.to_u32()])
+    for i in 0u64..n { wr_le_u16(mut data, 24u64 + 2u64 * i, units[i]) }
+    rec_emit_object(mut r, 6u16, data.view_of())?
+}
+
+priv fn rec_emit_string_format(mut r: Recorder, f: RecStringFormat) -> u16 fails { StatusErr } {
+    if f.tabs.len() > MAX_REC_VERTICES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if f.ranges.len() > MAX_STRING_RANGES || f.align < 0i32 || f.align > 2i32
+        || f.line_align < 0i32 || f.line_align > 2i32
+        || f.trimming < 0i32 || f.trimming > 5i32
+        || f.digit_substitution < 0i32 || f.digit_substitution > 3i32
+        || !std.f32.is_finite(f.first_tab)
+    {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    for i in 0u64..f.tabs.len() {
+        if !std.f32.is_finite(f.tabs[i]) { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    }
+    let margin = if f.typographic { 0.0f32 } else { 1.0f32 / 6.0f32 }
+    let tracking = if f.typographic { 1.0f32 } else { 1.03f32 }
+    let tc = f.tabs.len()
+    let rc = f.ranges.len()
+    let data = zero_vec(60u64 + 4u64 * tc + 8u64 * rc)?
+    wr_le_words(mut data, 0u64, [
+        GRAPHICS_VERSION, f.flags.cast_unsigned(), f.language.to_u32(),
+        f.align.cast_unsigned(), f.line_align.cast_unsigned(), f.digit_substitution.cast_unsigned(),
+        f.digit_language.to_u32(), std.f32.to_bits(f.first_tab), f.hotkey.cast_unsigned(),
+        std.f32.to_bits(margin), std.f32.to_bits(margin), std.f32.to_bits(tracking),
+        f.trimming.cast_unsigned(), tc.to_u32(), rc.to_u32(),
+    ])
+    for i in 0u64..tc { wr_le_u32(mut data, 60u64 + 4u64 * i, std.f32.to_bits(f.tabs[i])) }
+    for i in 0u64..rc {
+        let rg = f.ranges[i]
+        wr_le_words(mut data, 60u64 + 4u64 * tc + 8u64 * i, [rg.0.cast_unsigned(), rg.1.cast_unsigned()])
+    }
+    rec_emit_object(mut r, 7u16, data.view_of())?
+}
+
+pub fn recording_draw_text(
+    mut s: GdipCoreState,
+    gs: HostGraphicsSnapshot,
+    brush: RecorderBrush,
+    font: u64,
+    em_size: f32,
+    bounds: GpRectF,
+    content: RecTextRecord,
+) -> u32 needs { GdiplusCoreHost } {
+    let fi = match GdiplusCoreHost.font_recording_info(font) {
+        .Ok(info) => move info
+        .Err(st) => return st
+    }
+    let world = gs.state.device_transform(gs.dpi_x, gs.dpi_y)
+    if !world.all_finite() { return STATUS_INVALID_PARAMETER }
+    let size = fi.size
+    let unit = fi.unit
+    if unit != UNIT_WORLD && unit != UNIT_PIXEL
+        && ((gs.state.page_unit != UNIT_DISPLAY && gs.state.page_unit != UNIT_PIXEL)
+            || (gs.state.page_unit == UNIT_PIXEL && gs.state.page_scale != 1.0f32))
+    {
+        size = em_size
+        unit = UNIT_PIXEL
+    }
+    if !gs.is_recording || gs.recorder_id == 0u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(r) = s.recorders.remove(gs.recorder_id) else { return STATUS_INVALID_PARAMETER }
+    if r.phase != .Drawing {
+        s.recorders.insert(gs.recorder_id, move r)
+        return STATUS_INVALID_PARAMETER
+    }
+    let cp = rec_checkpoint(r)
+    let res = try {
+        rec_sync_state(mut r, gs.state)?
+        let fp = Footprint.default()
+        if bounds.width > 0.0f32 && bounds.height > 0.0f32 {
+            let xs: [f32; 2] = [bounds.x, bounds.x + bounds.width]
+            let ys: [f32; 2] = [bounds.y, bounds.y + bounds.height]
+            for ix in 0u64..2u64 {
+                for iy in 0u64..2u64 {
+                    let (wx, wy) = matrix_transform_pt(world, xs[ix], ys[iy])
+                    rec_adjust_frame(mut r, wx, wy)?
+                    fp_include(mut fp, wx, wy)
+                }
+            }
+        }
+        let font_id = rec_emit_font(mut r, fi.family_name, size, fi.style, unit)?
+        let (inline_flag, bid) = rec_emit_brush(mut r, gs, brush, false, fp)?
+        let has_world = !world.is_identity()
+        if has_world {
+            let off = rec_alloc_plus(mut r, 0x402Au16, 0u16, 24u64)?
+            wr_matrix_le(mut r.bytes, off, world)
+        }
+        match content {
+            .String { units, rect, format } => {
+                if units.len() > MAX_REC_VERTICES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+                let fmt_id = match format {
+                    .None => 0xFFFF_FFFFu32
+                    .Some(f) => rec_emit_string_format(mut r, f)?.to_u32()
+                }
+                let len = (28u64 + 2u64 * units.len() + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+                let off = rec_alloc_plus(mut r, 0x401Cu16, inline_flag | font_id, len)?
+                wr_le_words(mut r.bytes, off, [
+                    bid, fmt_id, units.len().to_u32(),
+                    std.f32.to_bits(rect.x), std.f32.to_bits(rect.y), std.f32.to_bits(rect.width), std.f32.to_bits(rect.height),
+                ])
+                for i in 0u64..units.len() { wr_le_u16(mut r.bytes, off + 28u64 + 2u64 * i, units[i]) }
+            }
+            .Driver { units, positions, flags, matrix } => {
+                let n = units.len()
+                if n > MAX_REC_VERTICES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+                if (flags & (0i32 - 16i32)) != 0i32 || n == 0u64 || positions.len() != n {
+                    fail StatusErr { status: STATUS_INVALID_PARAMETER }
+                }
+                for i in 0u64..n {
+                    if !std.f32.is_finite(positions[i].x) || !std.f32.is_finite(positions[i].y) {
+                        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+                    }
+                }
+                let has_mat = !matrix.is_identity()
+                let len = (16u64 + 10u64 * n + (if has_mat { 24u64 } else { 0u64 }) + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+                let off = rec_alloc_plus(mut r, 0x4036u16, inline_flag | font_id, len)?
+                wr_le_words(mut r.bytes, off, [bid, flags.cast_unsigned(), if has_mat { 1u32 } else { 0u32 }, n.to_u32()])
+                for i in 0u64..n { wr_le_u16(mut r.bytes, off + 16u64 + 2u64 * i, units[i]) }
+                for i in 0u64..n {
+                    wr_le_words(mut r.bytes, off + 16u64 + 2u64 * n + 8u64 * i, [std.f32.to_bits(positions[i].x), std.f32.to_bits(positions[i].y)])
+                }
+                if has_mat { wr_matrix_le(mut r.bytes, off + 16u64 + 10u64 * n, matrix) }
+            }
+        }
+        if has_world { let _ = rec_alloc_plus(mut r, 0x402Bu16, 0u16, 0u64)? }
+    }
+    if res is .Err(e) {
+        rec_restore(mut r, move cp)
+        s.recorders.insert(gs.recorder_id, move r)
+        return e.status
+    }
+    s.recorders.insert(gs.recorder_id, move r)
+    STATUS_OK
+}

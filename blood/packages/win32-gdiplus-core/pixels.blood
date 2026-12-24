@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus.rs and
+// crates/win32-rt/src/misc/gdiplus/{indexed,pixels,convert}.rs, adapted from
+// Wine 12.0-rc2 include/gdipluspixelformats.h and
+// dlls/gdiplus/{image,matrix}.c.
+// Copyright (C) 2007 Google (Evan Stade), 2011 Huw Davies,
+// 2012, 2016 Dmitry Timoshkov and the Wine authors.
+
+/// Pixel-format sizing, indexed bit-packing, extended 48/64-bit sample decode/
+/// encode, scanline reads, row-bounds validation, and 2D affine matrix math.
+namespace win32_gdiplus_core
+
+pub fn pixel_format_bpp(fmt: u32) -> Option<u32> {
+    match fmt {
+        0x0003_0101u32 => .Some(1u32)
+        0x0003_0402u32 => .Some(4u32)
+        0x0003_0803u32 => .Some(8u32)
+        0x0010_1004u32 | 0x0002_1005u32 | 0x0002_1006u32 | 0x0006_1007u32 => .Some(16u32)
+        0x0002_1808u32 => .Some(24u32)
+        0x0002_2009u32 | 0x0026_200Au32 | 0x000E_200Bu32 | 0x0000_200Fu32 => .Some(32u32)
+        0x0010_300Cu32 => .Some(48u32)
+        0x0034_400Du32 | 0x001C_400Eu32 => .Some(64u32)
+        _ => .None
+    }
+}
+
+pub fn min_row_bytes(width: u32, bpp: u32) -> Option<u64> {
+    let bits = checked_mul64(width.to_u64(), bpp.to_u64())?
+    let padded = checked_add64(bits, 7u64)?
+    .Some(padded / 8u64)
+}
+
+pub fn aligned_stride(width: u32, bpp: u32) -> Option<u64> {
+    let min = min_row_bytes(width, bpp)?
+    let padded = checked_add64(min, 3u64)?
+    .Some(padded & (0xFFFF_FFFF_FFFF_FFFCu64))
+}
+
+pub fn is_indexed(fmt: u32) -> bool {
+    fmt == PIXEL_FORMAT_1BPP_INDEXED
+        || fmt == PIXEL_FORMAT_4BPP_INDEXED
+        || fmt == PIXEL_FORMAT_8BPP_INDEXED
+}
+
+pub fn default_image_flags(fmt: u32) -> u32 {
+    if is_indexed(fmt)
+        || fmt == PIXEL_FORMAT_32BPP_ARGB
+        || fmt == PIXEL_FORMAT_32BPP_PARGB
+        || fmt == PIXEL_FORMAT_16BPP_ARGB1555
+        || fmt == PIXEL_FORMAT_64BPP_ARGB
+        || fmt == PIXEL_FORMAT_64BPP_PARGB
+    {
+        IMAGE_FLAGS_HAS_ALPHA
+    } else {
+        0u32
+    }
+}
+
+/// Transfer palette rule matching `indexed::transfer_palette`.
+pub fn transfer_palette(src_fmt: u32, src_pal: GpPalette, dst_fmt: u32) -> GpPalette {
+    let cap = match dst_fmt {
+        0x0003_0101u32 => 2u64
+        0x0003_0402u32 => 16u64
+        0x0003_0803u32 => 256u64
+        _ => return clone_palette(src_pal)
+    }
+    let n = src_pal.entries.len()
+    if src_fmt == dst_fmt || (n >= 1u64 && n <= cap) {
+        clone_palette(src_pal)
+    } else {
+        palette_for_format(dst_fmt)
+    }
+}
+
+pub fn clone_palette(p: GpPalette) -> GpPalette {
+    let entries: Vec<u32> = Vec.with_capacity(p.entries.len())
+    for i in 0u64..p.entries.len() {
+        entries.push(p.entries[i])
+    }
+    GpPalette { flags: p.flags, entries: move entries, is_scan0_eight: p.is_scan0_eight }
+}
+
+priv fn indexed_loc(fmt: u32, x: u64) -> Option<(u64, u8, u8)> {
+    match fmt {
+        0x0003_0101u32 => .Some((x / 8u64, (7u64 - (x % 8u64)).to_u8(), 1u8))
+        0x0003_0402u32 => .Some((x / 2u64, (4u64 - (x % 2u64) * 4u64).to_u8(), 15u8))
+        0x0003_0803u32 => .Some((x, 0u8, 255u8))
+        _ => .None
+    }
+}
+
+pub fn indexed_get(fmt: u32, row: [u8], x: u64) -> Option<u8> {
+    let (off, shift, mask) = indexed_loc(fmt, x)?
+    if off >= row.len() { return .None }
+    .Some((row[off] >> shift) & mask)
+}
+
+pub fn indexed_put(fmt: u32, mut row: Vec<u8>, row_base: u64, row_len: u64, x: u64, index: u8) -> bool {
+    let .Some((off, shift, mask)) = indexed_loc(fmt, x) else { return false }
+    if off >= row_len || row_base + off >= row.len() { return false }
+    let cur = row[row_base + off]
+    let clear_mask = 255u8 ^ (mask << shift)
+    row[row_base + off] = (cur & clear_mask) | ((index & mask) << shift)
+    true
+}
+
+pub fn read_wide(fmt: u32, row: [u8], x: u64) -> Option<[u16; 4]> {
+    let bpp_bytes = match fmt {
+        0x0010_300Cu32 => 6u64
+        0x0034_400Du32 | 0x001C_400Eu32 => 8u64
+        _ => return .None
+    }
+    let off = checked_mul64(x, bpp_bytes)?
+    let end = checked_add64(off, bpp_bytes)?
+    if end > row.len() { return .None }
+    let b = rd_le_u16(row, off)?
+    let g = rd_le_u16(row, off + 2u64)?
+    let r = rd_le_u16(row, off + 4u64)?
+    let a = if bpp_bytes == 8u64 { rd_le_u16(row, off + 6u64)? } else { 65535u16 }
+    if fmt == PIXEL_FORMAT_64BPP_PARGB {
+        let a32 = a.to_u32()
+        if a32 == 0u32 {
+            return .Some([0u16, 0u16, 0u16, 0u16])
+        }
+        let nb = std.num.min((b.to_u32() * 65535u32 + a32 / 2u32) / a32, 65535u32).to_u16()
+        let ng = std.num.min((g.to_u32() * 65535u32 + a32 / 2u32) / a32, 65535u32).to_u16()
+        let nr = std.num.min((r.to_u32() * 65535u32 + a32 / 2u32) / a32, 65535u32).to_u16()
+        return .Some([nb, ng, nr, a])
+    }
+    .Some([b, g, r, a])
+}
+
+pub fn decode_pixel_from_row(fmt: u32, row: [u8], x: u64) -> Option<u32> {
+    if fmt == PIXEL_FORMAT_16BPP_GRAYSCALE {
+        let o = checked_mul64(x, 2u64)?
+        let hi = checked_add64(o, 1u64)?
+        if hi >= row.len() { return .None }
+        let gray = row[hi].to_u32()
+        return .Some(0xFF00_0000u32 | (gray << 16u32) | (gray << 8u32) | gray)
+    }
+    if fmt == PIXEL_FORMAT_32BPP_CMYK {
+        let o = checked_mul64(x, 4u64)?
+        let end = checked_add64(o, 4u64)?
+        if end > row.len() { return .None }
+        let c = row[o].to_u32()
+        let m = row[o + 1u64].to_u32()
+        let y = row[o + 2u64].to_u32()
+        let k = row[o + 3u64].to_u32()
+        let ik = 255u32 - k
+        let r = ((255u32 - c) * ik + 127u32) / 255u32
+        let g = ((255u32 - m) * ik + 127u32) / 255u32
+        let b = ((255u32 - y) * ik + 127u32) / 255u32
+        return .Some(0xFF00_0000u32 | (r << 16u32) | (g << 8u32) | b)
+    }
+    if fmt == PIXEL_FORMAT_48BPP_RGB
+        || fmt == PIXEL_FORMAT_64BPP_ARGB
+        || fmt == PIXEL_FORMAT_64BPP_PARGB
+    {
+        let bgra = read_wide(fmt, row, x)?
+        let b = (bgra[0u64] >> 8u16).to_u32()
+        let g = (bgra[1u64] >> 8u16).to_u32()
+        let r = (bgra[2u64] >> 8u16).to_u32()
+        let a = (bgra[3u64] >> 8u16).to_u32()
+        return .Some((a << 24u32) | (r << 16u32) | (g << 8u32) | b)
+    }
+    if fmt == PIXEL_FORMAT_32BPP_ARGB {
+        let o = checked_mul64(x, 4u64)?
+        if o + 4u64 > row.len() { return .None }
+        return .Some(
+            (row[o + 3u64].to_u32() << 24u32)
+                | (row[o + 2u64].to_u32() << 16u32)
+                | (row[o + 1u64].to_u32() << 8u32)
+                | row[o].to_u32(),
+        )
+    }
+    if fmt == PIXEL_FORMAT_32BPP_PARGB {
+        let o = checked_mul64(x, 4u64)?
+        if o + 4u64 > row.len() { return .None }
+        let a = row[o + 3u64].to_u32()
+        if a == 0u32 { return .Some(0u32) }
+        if a == 255u32 {
+            return .Some(
+                0xFF00_0000u32
+                    | (row[o + 2u64].to_u32() << 16u32)
+                    | (row[o + 1u64].to_u32() << 8u32)
+                    | row[o].to_u32(),
+            )
+        }
+        let r = std.num.min((row[o + 2u64].to_u32() * 255u32 + a / 2u32) / a, 255u32)
+        let g = std.num.min((row[o + 1u64].to_u32() * 255u32 + a / 2u32) / a, 255u32)
+        let b = std.num.min((row[o].to_u32() * 255u32 + a / 2u32) / a, 255u32)
+        return .Some((a << 24u32) | (r << 16u32) | (g << 8u32) | b)
+    }
+    if fmt == PIXEL_FORMAT_32BPP_RGB {
+        let o = checked_mul64(x, 4u64)?
+        if o + 4u64 > row.len() { return .None }
+        return .Some(
+            0xFF00_0000u32
+                | (row[o + 2u64].to_u32() << 16u32)
+                | (row[o + 1u64].to_u32() << 8u32)
+                | row[o].to_u32(),
+        )
+    }
+    if fmt == PIXEL_FORMAT_24BPP_RGB {
+        let o = checked_mul64(x, 3u64)?
+        if o + 3u64 > row.len() { return .None }
+        return .Some(
+            0xFF00_0000u32
+                | (row[o + 2u64].to_u32() << 16u32)
+                | (row[o + 1u64].to_u32() << 8u32)
+                | row[o].to_u32(),
+        )
+    }
+    if fmt == PIXEL_FORMAT_16BPP_RGB555 || fmt == PIXEL_FORMAT_16BPP_ARGB1555 {
+        let o = checked_mul64(x, 2u64)?
+        let v = rd_le_u16(row, o)?.to_u32()
+        let r = (((v >> 10u32) & 31u32) * 255u32 + 15u32) / 31u32
+        let g = (((v >> 5u32) & 31u32) * 255u32 + 15u32) / 31u32
+        let b = ((v & 31u32) * 255u32 + 15u32) / 31u32
+        let a = if fmt == PIXEL_FORMAT_16BPP_RGB555 || (v & 0x8000u32) != 0u32 { 255u32 } else { 0u32 }
+        return .Some((a << 24u32) | (r << 16u32) | (g << 8u32) | b)
+    }
+    if fmt == PIXEL_FORMAT_16BPP_RGB565 {
+        let o = checked_mul64(x, 2u64)?
+        let v = rd_le_u16(row, o)?.to_u32()
+        let r = (((v >> 11u32) & 31u32) * 255u32 + 15u32) / 31u32
+        let g = (((v >> 5u32) & 63u32) * 255u32 + 31u32) / 63u32
+        let b = ((v & 31u32) * 255u32 + 15u32) / 31u32
+        return .Some(0xFF00_0000u32 | (r << 16u32) | (g << 8u32) | b)
+    }
+    .None
+}
+
+pub fn decode_image_pixel(fmt: u32, pal: GpPalette, row: [u8], x: u64) -> Option<u32> {
+    if !is_indexed(fmt) {
+        return decode_pixel_from_row(fmt, row, x)
+    }
+    let idx = indexed_get(fmt, row, x)?.to_u64()
+    if idx >= pal.entries.len() { return .None }
+    .Some(pal.entries[idx])
+}
+
+/// Premultiply straight ARGB into `32bppPARGB` word (`0xAARRGGBB` little-endian BGRA).
+pub fn argb_to_pargb_word(argb: u32) -> u32 {
+    let a = (argb >> 24u32) & 0xFFu32
+    let r = (argb >> 16u32) & 0xFFu32
+    let g = (argb >> 8u32) & 0xFFu32
+    let b = argb & 0xFFu32
+    let rp = (r * a + 127u32) / 255u32
+    let gp = (g * a + 127u32) / 255u32
+    let bp = (b * a + 127u32) / 255u32
+    (a << 24u32) | (rp << 16u32) | (gp << 8u32) | bp
+}
+
+pub fn blend_argb_no_bkgnd_alpha(premul_src: u32, bkgnd: u32) -> u32 {
+    let b = premul_src & 0xFFu32
+    let g = (premul_src >> 8u32) & 0xFFu32
+    let r = (premul_src >> 16u32) & 0xFFu32
+    let alpha = (premul_src >> 24u32) & 0xFFu32
+    let inv = 255u32 - alpha
+    let ob = std.num.min(b + ((bkgnd & 0xFFu32) * inv + 127u32) / 255u32, 255u32)
+    let og = std.num.min(g + (((bkgnd >> 8u32) & 0xFFu32) * inv + 127u32) / 255u32, 255u32)
+    let or_ = std.num.min(r + (((bkgnd >> 16u32) & 0xFFu32) * inv + 127u32) / 255u32, 255u32)
+    (alpha << 24u32) | (or_ << 16u32) | (og << 8u32) | ob
+}
+
+/// Read scanline `y` (`row_bytes` active bytes) of `img` into `out[dst_off..dst_off + row_bytes]`.
+pub fn read_scanline_into(
+    img: ImageSnapshot,
+    y: u32,
+    row_bytes: u64,
+    mut out: Vec<u8>,
+    dst_off: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if y >= img.height || dst_off + row_bytes > out.len() { return false }
+    if row_bytes == 0u64 { return true }
+    match img.backing {
+        .Owned(bytes) => {
+            if img.stride < 0i32 { return false }
+            let stride = img.stride.cast_unsigned().to_u64()
+            let .Some(off) = checked_mul64(y.to_u64(), stride) else { return false }
+            let .Some(end) = checked_add64(off, row_bytes) else { return false }
+            if end > bytes.len() { return false }
+            for i in 0u64..row_bytes {
+                out[dst_off + i] = bytes[off + i]
+            }
+            true
+        }
+        .External(scan0) => {
+            let .Some(addr) = guest_offset_signed(scan0, img.stride, y.to_u64()) else { return false }
+            guest_read_into(addr, mut out.items.slice_mut(dst_off, dst_off + row_bytes))
+        }
+    }
+}
+
+/// Read a single scanline into a freshly allocated buffer.
+pub fn read_scanline_vec(
+    img: ImageSnapshot,
+    y: u32,
+    row_bytes: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let buf = (try zero_vec(row_bytes)).ok()?
+    if !read_scanline_into(img, y, row_bytes, mut buf, 0u64) { return .None }
+    .Some(move buf)
+}
+
+/// Convert the full `img` snapshot into top-down `32bppPARGB` BGRA bytes (`w * h * 4`).
+pub fn copy_image_to_pargb(
+    img: ImageSnapshot,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let bpp = pixel_format_bpp(img.format)?
+    let src_row_bytes = min_row_bytes(img.width, bpp)?
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let dst_stride = checked_mul64(w, 4u64)?
+    let total = checked_mul64(dst_stride, h)?
+    if total > MAX_OWNED_BYTES { return .None }
+    let out = (try zero_vec(total)).ok()?
+    let src_row = (try zero_vec(src_row_bytes)).ok()?
+    for y in 0u64..h {
+        if !read_scanline_into(img, y.to_u32(), src_row_bytes, mut src_row, 0u64) { return .None }
+        let dst_y = y * dst_stride
+        if img.format == PIXEL_FORMAT_32BPP_PARGB {
+            for i in 0u64..dst_stride {
+                out[dst_y + i] = src_row[i]
+            }
+        } else {
+            for x in 0u64..w {
+                let argb = decode_image_pixel(img.format, img.palette, src_row.view_of(), x)?
+                let word = argb_to_pargb_word(argb)
+                wr_le_u32(mut out, dst_y + x * 4u64, word)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// Compute `(start, span)` of `height` strided rows of length `row` starting at `scan0`.
+pub fn rows_bounds(scan0: u64, stride: i32, height: u32, row: u64) -> Option<(u64, u64)> {
+    if scan0 == 0u64 || height == 0u32 || row == 0u64 || stride == 0i32 { return .None }
+    let last = guest_offset_signed(scan0, stride, (height - 1u32).to_u64())?
+    let start = std.num.min(scan0, last)
+    let hi = std.num.max(scan0, last)
+    let end = checked_add64(hi, row)?
+    .Some((start, end - start))
+}
+
+/// Validate a caller-supplied strided row layout (`pixels::rows`).
+pub fn rows_accessible(
+    scan0: u64,
+    stride: i32,
+    height: u32,
+    row: u64,
+    write: bool,
+) -> bool needs { GdiplusCoreHost } {
+    let abs_stride = abs_i32_to_u32(stride).to_u64()
+    if abs_stride < row { return false }
+    let .Some((start, span)) = rows_bounds(scan0, stride, height, row) else { return false }
+    if guest_buf_ok(start, span, 1u64, write) { return true }
+    if abs_stride == row { return false }
+    for y in 0u64..height.to_u64() {
+        let .Some(addr) = guest_offset_signed(scan0, stride, y) else { return false }
+        if !guest_buf_ok(addr, row, 1u64, write) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 2D affine matrix helpers (Wine dlls/gdiplus/matrix.c)
+// ---------------------------------------------------------------------------
+
+pub fn matrix_multiply(l: Matrix6, r: Matrix6) -> Matrix6 {
+    Matrix6 {
+        m0: l.m0 * r.m0 + l.m1 * r.m2
+        m1: l.m0 * r.m1 + l.m1 * r.m3
+        m2: l.m2 * r.m0 + l.m3 * r.m2
+        m3: l.m2 * r.m1 + l.m3 * r.m3
+        m4: l.m4 * r.m0 + l.m5 * r.m2 + r.m4
+        m5: l.m4 * r.m1 + l.m5 * r.m3 + r.m5
+    }
+}
+
+pub fn matrix_invert(m: Matrix6) -> Option<Matrix6> {
+    if m.m1 == 0.0f32 && m.m2 == 0.0f32 {
+        if m.m0 != 0.0f32 && m.m3 != 0.0f32 {
+            return .Some(Matrix6 {
+                m0: 1.0f32 / m.m0
+                m1: 0.0f32
+                m2: 0.0f32
+                m3: 1.0f32 / m.m3
+                m4: (0.0f32 - m.m4) / m.m0
+                m5: (0.0f32 - m.m5) / m.m3
+            })
+        }
+        return .None
+    }
+    let det = m.m0 * m.m3 - m.m1 * m.m2
+    if !(std.f32.abs(det) >= 1.0e-5f32) { return .None }
+    let inv = 1.0f32 / det
+    .Some(Matrix6 {
+        m0: m.m3 * inv
+        m1: (0.0f32 - m.m1) * inv
+        m2: (0.0f32 - m.m2) * inv
+        m3: m.m0 * inv
+        m4: (m.m2 * m.m5 - m.m3 * m.m4) * inv
+        m5: (0.0f32 - (m.m0 * m.m5 - m.m1 * m.m4)) * inv
+    })
+}
+
+pub fn matrix_transform_pt(m: Matrix6, x: f32, y: f32) -> (f32, f32) {
+    (x * m.m0 + y * m.m2 + m.m4, x * m.m1 + y * m.m3 + m.m5)
+}

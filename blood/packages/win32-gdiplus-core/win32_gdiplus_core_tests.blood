@@ -1,0 +1,1220 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests (part 1: registry contract, ordinals, lifecycle, fail-closed host,
+/// shared `TestGdipHost` harness, matrix vector transform, HBITMAP/DIB/icon/
+/// resource interchange, streams, palettes, GIF/TIFF indexed codecs, blend
+/// ramps, and DirectDraw 7 + FOURCC).
+namespace win32_gdiplus_core
+
+priv const TEST_SLAB_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+
+priv const TCB_BASE: u64 = 0x0000_0000_5600_0000u64
+priv const TCB_STM_ADDREF: u64 = 0x5600_0010u64
+priv const TCB_STM_RELEASE: u64 = 0x5600_0020u64
+priv const TCB_STM_READ: u64 = 0x5600_0030u64
+priv const TCB_STM_WRITE: u64 = 0x5600_0040u64
+priv const TCB_STM_SEEK: u64 = 0x5600_0050u64
+priv const TCB_DD_QI: u64 = 0x5600_0100u64
+priv const TCB_DD_RELEASE: u64 = 0x5600_0110u64
+priv const TCB_DD_GETPAL: u64 = 0x5600_0120u64
+priv const TCB_DD_LOCK: u64 = 0x5600_0130u64
+priv const TCB_DD_UNLOCK: u64 = 0x5600_0140u64
+priv const TCB_DDP_RELEASE: u64 = 0x5600_0200u64
+priv const TCB_DDP_GETCAPS: u64 = 0x5600_0210u64
+priv const TCB_DDP_GETENT: u64 = 0x5600_0220u64
+priv const TCB_END: u64 = 0x5600_0300u64
+
+priv struct MockStream {
+    data: Vec<u8>
+    pos: u64
+    refs: u32
+}
+
+priv struct MockDib {
+    width: u32
+    height: u32
+    bpp: u32
+    bytes: Vec<u8>
+    extra: Vec<u32>
+}
+
+priv struct MockIcon {
+    f_icon: i32
+    color_hbm: u64
+    mask_hbm: u64
+    mask_bits: Vec<u8>
+}
+
+priv struct MockDdSurface {
+    desc_bytes: Vec<u8>
+    pal_obj: u64
+    refs: u32
+    locks: u32
+    unlocks: u32
+    qi_ok: bool
+}
+
+priv struct MockDdPalette {
+    caps: u32
+    entries: Vec<u32>
+    refs: u32
+}
+
+priv struct MockMetafile {
+    kind: u32
+    bounds: GpRectF
+    xres: f32
+    yres: f32
+    recorder_id: u32
+    enhanced: Option<Vec<u8>>
+    enhanced_status: u32
+    downlevel_limit: u32
+    palette: GpPalette
+}
+
+priv struct MockFile {
+    path: str
+    data: Vec<u8>
+    closed: bool
+}
+
+priv struct MockHost {
+    initialized: bool
+    slab_base: u64
+    slab_pos: u64
+    next_handle: u64
+    next_fid: u32
+    deny_path_substr: str
+    heap_sizes: Map<u64, u64>
+    matrices: Map<u64, Matrix6>
+    images: Map<u64, ImageSnapshot>
+    locked_images: Set<u64>
+    dibs: Map<u64, MockDib>
+    icons: Map<u64, MockIcon>
+    res_bitmaps: Map<u64, u64>
+    dcs: Set<u64>
+    dc_px: i32
+    dc_mm: i32
+    dc_dpi: i32
+    bounds_status: u32
+    bounds_rect: GdiRect
+    next_bounds_set: Option<GdiRect>
+    graphics: Map<u64, HostGraphicsSnapshot>
+    metafiles: Map<u64, MockMetafile>
+    hemfs: Map<u64, Vec<u8>>
+    streams: Map<u64, MockStream>
+    dd_surfs: Map<u64, MockDdSurface>
+    dd_pals: Map<u64, MockDdPalette>
+    files: Map<u32, MockFile>
+    deleted_objects: Vec<u64>
+    play_log: Vec<(u32, u32, u64)>
+    tiff_check_status: u32
+    created_icons: Vec<(i32, i32, Vec<u8>, Vec<u8>)>
+    last_encoded_codec: u32
+    last_encoded_frames: u64
+    font_name: str
+    font_size: f32
+    font_unit: u32
+}
+
+priv fn mock_new() -> std.sync.Shared<std.sync.Mutex<MockHost>> needs { port_guest_mem.GuestMemSys } {
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, TEST_SLAB_BYTES, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, TEST_SLAB_BYTES)
+    std.sync.Shared.new_mutex(MockHost {
+        initialized: true
+        slab_base: base
+        slab_pos: 16u64
+        next_handle: 0x1000u64
+        next_fid: 1u32
+        deny_path_substr: "secret"
+        heap_sizes: Map.new()
+        matrices: Map.new()
+        images: Map.new()
+        locked_images: Set.new()
+        dibs: Map.new()
+        icons: Map.new()
+        res_bitmaps: Map.new()
+        dcs: Set.new()
+        dc_px: 960i32
+        dc_mm: 254i32
+        dc_dpi: 96i32
+        bounds_status: DCB_RESET
+        bounds_rect: GdiRect.default()
+        next_bounds_set: .None
+        graphics: Map.new()
+        metafiles: Map.new()
+        hemfs: Map.new()
+        streams: Map.new()
+        dd_surfs: Map.new()
+        dd_pals: Map.new()
+        files: Map.new()
+        deleted_objects: Vec.new()
+        play_log: Vec.new()
+        tiff_check_status: STATUS_OK
+        created_icons: Vec.new()
+        last_encoded_codec: 0u32
+        last_encoded_frames: 0u64
+        font_name: "Arial"
+        font_size: 12.0f32
+        font_unit: UNIT_POINT
+    })
+}
+
+priv fn mock_destroy(move h: std.sync.Shared<std.sync.Mutex<MockHost>>) needs { port_guest_mem.GuestMemSys } {
+    let base = std.sync.Shared.with_mutex(h) { mut m =>
+        let b = m.slab_base
+        m.slab_base = 0u64
+        b
+    }
+    if base != 0u64 { let _ = port_guest_mem.GuestMemSys.vm_free(base, TEST_SLAB_BYTES) }
+    std.sync.Shared.release_mutex(move h)
+}
+
+priv fn mock_rel(move h: std.sync.Shared<std.sync.Mutex<MockHost>>) {
+    std.sync.Shared.release_mutex(move h)
+}
+
+priv fn mock_alloc(mut m: MockHost, n: u64) -> u64 {
+    let aligned = (m.slab_pos + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    assert aligned + n <= TEST_SLAB_BYTES
+    m.slab_pos = aligned + n
+    m.slab_base + aligned
+}
+
+priv fn mock_next_h(mut m: MockHost) -> u64 {
+    let h = m.next_handle
+    m.next_handle += 0x10u64
+    h
+}
+
+priv fn mock_make_com(mut m: MockHost, slots: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vt = mock_alloc(mut m, slots.len() * 8u64)
+    let obj = mock_alloc(mut m, 8u64)
+    for i in 0u64..slots.len() { port_guest_mem.GuestMemSys.wr_u64(vt + i * 8u64, slots[i]) }
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    obj
+}
+
+priv fn mock_make_stream(mut m: MockHost, initial: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let slots: [u64; 6] = [0u64, TCB_STM_ADDREF, TCB_STM_RELEASE, TCB_STM_READ, TCB_STM_WRITE, TCB_STM_SEEK]
+    let obj = mock_make_com(mut m, slots)
+    let data: Vec<u8> = Vec.with_capacity(initial.len())
+    for i in 0u64..initial.len() { data.push(initial[i]) }
+    m.streams.insert(obj, MockStream { data: move data, pos: 0u64, refs: 1u32 })
+    obj
+}
+
+priv fn mock_write_wstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    port_guest_mem.GuestMemSys.write_from(va, raw.view_of(), raw.len())
+}
+
+priv fn mock_clone_props(p: ImagePropsSummary) -> ImagePropsSummary {
+    let ts: Option<TiffSamples> = match p.tiff_samples {
+        .None => .None
+        .Some(t) => match t {
+            .Indexed { bits, map } => .Some(.Indexed { bits, map: map.clone() })
+            .Gray { bits, white_zero } => .Some(.Gray { bits, white_zero })
+        }
+    }
+    ImagePropsSummary {
+        has_any: p.has_any
+        has_png_histogram: p.has_png_histogram
+        gif_background: p.gif_background
+        gif_transparent: p.gif_transparent
+        tiff_samples: move ts
+    }
+}
+
+priv fn mock_clone_snap(sn: ImageSnapshot) -> ImageSnapshot {
+    let backing = match sn.backing {
+        .Owned(b) => SnapshotBacking.Owned(b.clone())
+        .External(va) => SnapshotBacking.External(va)
+    }
+    ImageSnapshot {
+        width: sn.width
+        height: sn.height
+        format: sn.format
+        stride: sn.stride
+        backing: move backing
+        xres: sn.xres
+        yres: sn.yres
+        flags: sn.flags
+        raw_format: sn.raw_format
+        frame_count: sn.frame_count
+        palette: clone_palette(sn.palette)
+        props: mock_clone_props(sn.props)
+    }
+}
+
+priv fn mock_clone_gs(gs: HostGraphicsSnapshot) -> HostGraphicsSnapshot {
+    HostGraphicsSnapshot {
+        state: clone_graphics_state(gs.state)
+        is_recording: gs.is_recording
+        recorder_id: gs.recorder_id
+        target_bounds: gs.target_bounds
+        dpi_x: gs.dpi_x
+        dpi_y: gs.dpi_y
+    }
+}
+
+priv fn mock_call_guest(
+    mut m: MockHost,
+    target: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if target == TCB_STM_ADDREF {
+        let .Some(st) = m.streams.remove(a0) else { return .Some(0u64) }
+        st.refs += 1u32
+        let r = st.refs
+        m.streams.insert(a0, move st)
+        return .Some(r.to_u64())
+    }
+    if target == TCB_STM_RELEASE {
+        let .Some(st) = m.streams.remove(a0) else { return .Some(0u64) }
+        if st.refs > 0u32 { st.refs -= 1u32 }
+        let r = st.refs
+        m.streams.insert(a0, move st)
+        return .Some(r.to_u64())
+    }
+    if target == TCB_STM_SEEK {
+        let .Some(st) = m.streams.remove(a0) else { return .Some(win32_abi_core.E_FAIL.cast_unsigned().to_u64()) }
+        st.pos = a1
+        if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u64(a3, st.pos) }
+        m.streams.insert(a0, move st)
+        return .Some(0u64)
+    }
+    if target == TCB_STM_READ {
+        let .Some(st) = m.streams.remove(a0) else { return .Some(win32_abi_core.E_FAIL.cast_unsigned().to_u64()) }
+        let avail = if st.pos < st.data.len() { st.data.len() - st.pos } else { 0u64 }
+        let n = std.num.min(avail, a2)
+        if n > 0u64 { port_guest_mem.GuestMemSys.write_from(a1, st.data.view_of()[st.pos..st.pos + n], n) }
+        st.pos += n
+        if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, n.to_u32()) }
+        m.streams.insert(a0, move st)
+        return .Some(if n < a2 { 1u64 } else { 0u64 })
+    }
+    if target == TCB_STM_WRITE {
+        let .Some(st) = m.streams.remove(a0) else { return .Some(win32_abi_core.E_FAIL.cast_unsigned().to_u64()) }
+        for i in 0u64..a2 { st.data.push(port_guest_mem.GuestMemSys.rd_u8(a1 + i)) }
+        st.pos = st.data.len()
+        if a3 != 0u64 { port_guest_mem.GuestMemSys.wr_u32(a3, a2.to_u32()) }
+        m.streams.insert(a0, move st)
+        return .Some(0u64)
+    }
+    if target == TCB_DD_QI {
+        let .Some(sf) = m.dd_surfs.remove(a0) else { return .Some(0x8000_4002u64) }
+        if !sf.qi_ok {
+            m.dd_surfs.insert(a0, move sf)
+            return .Some(0x8000_4002u64)
+        }
+        sf.refs += 1u32
+        port_guest_mem.GuestMemSys.wr_u64(a2, a0)
+        m.dd_surfs.insert(a0, move sf)
+        return .Some(0u64)
+    }
+    if target == TCB_DD_RELEASE {
+        let .Some(sf) = m.dd_surfs.remove(a0) else { return .Some(0u64) }
+        if sf.refs > 0u32 { sf.refs -= 1u32 }
+        let r = sf.refs
+        m.dd_surfs.insert(a0, move sf)
+        return .Some(r.to_u64())
+    }
+    if target == TCB_DD_LOCK {
+        let .Some(sf) = m.dd_surfs.remove(a0) else { return .Some(0x8876_0082u64) }
+        sf.locks += 1u32
+        port_guest_mem.GuestMemSys.write_from(a2, sf.desc_bytes.view_of(), sf.desc_bytes.len())
+        m.dd_surfs.insert(a0, move sf)
+        return .Some(0u64)
+    }
+    if target == TCB_DD_UNLOCK {
+        let .Some(sf) = m.dd_surfs.remove(a0) else { return .Some(0x8876_0082u64) }
+        sf.unlocks += 1u32
+        m.dd_surfs.insert(a0, move sf)
+        return .Some(0u64)
+    }
+    if target == TCB_DD_GETPAL {
+        let .Some(sf) = m.dd_surfs.remove(a0) else { return .Some(0x8876_0082u64) }
+        let p = sf.pal_obj
+        m.dd_surfs.insert(a0, move sf)
+        if p == 0u64 { return .Some(0x8876_023Cu64) }
+        if m.dd_pals.remove(p) is .Some(dp) {
+            dp.refs += 1u32
+            m.dd_pals.insert(p, move dp)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(a1, p)
+        return .Some(0u64)
+    }
+    if target == TCB_DDP_RELEASE {
+        let .Some(dp) = m.dd_pals.remove(a0) else { return .Some(0u64) }
+        if dp.refs > 0u32 { dp.refs -= 1u32 }
+        let r = dp.refs
+        m.dd_pals.insert(a0, move dp)
+        return .Some(r.to_u64())
+    }
+    if target == TCB_DDP_GETCAPS {
+        let .Some(dp) = m.dd_pals.get_view(a0) else { return .Some(0x8876_0082u64) }
+        port_guest_mem.GuestMemSys.wr_u32(a1, dp.caps)
+        return .Some(0u64)
+    }
+    if target == TCB_DDP_GETENT {
+        let .Some(dp) = m.dd_pals.get_view(a0) else { return .Some(0x8876_0082u64) }
+        for i in 0u64..a3 {
+            let v = if i < dp.entries.len() { dp.entries[i] } else { 0u32 }
+            port_guest_mem.GuestMemSys.wr_u32(a4 + i * 4u64, v)
+        }
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv layer TestGdipHost(move mh: std.sync.Shared<std.sync.Mutex<MockHost>>): GdiplusCoreHost needs { port_guest_mem.GuestMemSys } {
+    defer mock_rel(move mh)
+
+    fn is_initialized() -> bool { std.sync.Shared.with_mutex(mh) { m => m.initialized } }
+    fn check_guest_range(addr: u64, _len: u64, _write: bool) -> Option<bool> { .Some(addr != 0u64) }
+    fn heap_alloc_size(ptr: u64) -> Option<u64> { std.sync.Shared.with_mutex(mh) { m => m.heap_sizes.lookup(ptr) } }
+    fn is_valid_callback(target: u64) -> bool { target >= TCB_BASE && target < TCB_END }
+    fn call_guest5(t: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64> {
+        std.sync.Shared.with_mutex(mh) { mut m => mock_call_guest(mut m, t, a0, a1, a2, a3, a4) }
+    }
+
+    fn get_matrix(handle: u64) -> Option<Matrix6> {
+        std.sync.Shared.with_mutex(mh) { m => m.matrices.lookup(handle) }
+    }
+    fn image_exists(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { m => m.images.contains(handle) }
+    }
+    fn image_info(handle: u64) -> Option<HostImageInfo> {
+        std.sync.Shared.with_mutex(mh) { m =>
+            if m.images.get_view(handle) is .Some(im) {
+                .Some(HostImageInfo { width: im.width, height: im.height, format: im.format, is_bitmap: true })
+            } else if m.metafiles.contains(handle) {
+                .Some(HostImageInfo { width: 1u32, height: 1u32, format: 0u32, is_bitmap: false })
+            } else {
+                .None
+            }
+        }
+    }
+    fn image_snapshot(handle: u64) -> ImageLookup {
+        std.sync.Shared.with_mutex(mh) { m =>
+            if m.locked_images.contains(handle) { return ImageLookup.Locked }
+            if m.images.get_view(handle) is .Some(im) { return ImageLookup.Bitmap(mock_clone_snap(im)) }
+            if m.metafiles.contains(handle) { return ImageLookup.Metafile }
+            ImageLookup.NotFound
+        }
+    }
+    fn insert_bitmap(move spec: NewBitmapSpec) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let h = mock_next_h(mut m)
+            m.images.insert(h, ImageSnapshot {
+                width: spec.width, height: spec.height, format: spec.format, stride: spec.stride.cast_signed(),
+                backing: .Owned(move spec.bytes), xres: spec.xres, yres: spec.yres, flags: spec.flags,
+                raw_format: spec.raw_format, frame_count: 1u32, palette: move spec.palette, props: ImagePropsSummary.empty(),
+            })
+            h
+        }
+    }
+    fn create_bitmap_from_scan0(w: i32, h: i32, stride: i32, fmt: u32, scan0: u64) -> HostStatusHandle {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if w <= 0i32 || h <= 0i32 { return HostStatusHandle { status: STATUS_INVALID_PARAMETER, handle: 0u64 } }
+            let handle = mock_next_h(mut m)
+            let (st, backing) = if scan0 != 0u64 {
+                (stride, SnapshotBacking.External(scan0))
+            } else {
+                let s = (aligned_stride(w.cast_unsigned(), pixel_format_bpp(fmt) ?? 32u32) ?? 0u64)
+                let buf = (try zero_vec(s * h.cast_unsigned().to_u64())).ok() ?? Vec.new()
+                (s.to_i32(), SnapshotBacking.Owned(move buf))
+            }
+            m.images.insert(handle, ImageSnapshot {
+                width: w.cast_unsigned(), height: h.cast_unsigned(), format: fmt, stride: st,
+                backing: move backing, xres: 96.0f32, yres: 96.0f32, flags: default_image_flags(fmt),
+                raw_format: IMAGE_FORMAT_MEMORY_BMP, frame_count: 1u32, palette: palette_for_format(fmt),
+                props: ImagePropsSummary.empty(),
+            })
+            HostStatusHandle { status: STATUS_OK, handle }
+        }
+    }
+    fn set_image_palette(handle: u64, palette: GpPalette) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if m.images.remove(handle) is .Some(im) {
+                im.palette = clone_palette(palette)
+                m.images.insert(handle, move im)
+                return STATUS_OK
+            }
+            if m.metafiles.remove(handle) is .Some(mf) {
+                mf.palette = clone_palette(palette)
+                m.metafiles.insert(handle, move mf)
+                return STATUS_OK
+            }
+            STATUS_INVALID_PARAMETER
+        }
+    }
+    fn dispose_image(handle: u64) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let a = m.images.remove(handle).is_some()
+            let b = m.metafiles.remove(handle).is_some()
+            if a || b { STATUS_OK } else { STATUS_INVALID_PARAMETER }
+        }
+    }
+    fn encoding_frame(handle: u64) -> HostEncodingFrameResult {
+        std.sync.Shared.with_mutex(mh) { m =>
+            let .Some(im) = m.images.get_view(handle) else { return HostEncodingFrameResult.Err(STATUS_INVALID_PARAMETER) }
+            let n = im.width.to_u64() * im.height.to_u64() * 4u64
+            let rgba = (try zero_vec(n)).ok() ?? Vec.new()
+            let i = 3u64
+            while i < rgba.len() { rgba[i] = 255u8; i += 4u64 }
+            HostEncodingFrameResult.Ok(HostEncodingFrame {
+                width: im.width, height: im.height, format: im.format, xres: im.xres, yres: im.yres,
+                rgba: move rgba, props: mock_clone_props(im.props),
+            })
+        }
+    }
+
+    fn graphics_get_state(g: u64) -> Option<HostGraphicsSnapshot> {
+        std.sync.Shared.with_mutex(mh) { m =>
+            if m.graphics.get_view(g) is .Some(gs) { .Some(mock_clone_gs(gs)) } else { .None }
+        }
+    }
+    fn graphics_set_state(g: u64, state: GraphicsState) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let .Some(gs) = m.graphics.remove(g) else { return STATUS_INVALID_PARAMETER }
+            gs.state = clone_graphics_state(state)
+            m.graphics.insert(g, move gs)
+            STATUS_OK
+        }
+    }
+    fn graphics_set_clip(g: u64, clip: Option<Vec<GdiRect>>) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let .Some(gs) = m.graphics.remove(g) else { return STATUS_INVALID_PARAMETER }
+            gs.state.clip = match clip {
+                .None => .None
+                .Some(rs) => {
+                    let v: Vec<GdiRect> = Vec.with_capacity(rs.len())
+                    for i in 0u64..rs.len() { v.push(rs[i]) }
+                    .Some(move v)
+                }
+            }
+            m.graphics.insert(g, move gs)
+            STATUS_OK
+        }
+    }
+    fn create_graphics_from_hdc(hdc: u64) -> HostStatusHandle {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if !m.dcs.contains(hdc) { return HostStatusHandle { status: STATUS_GENERIC_ERROR, handle: 0u64 } }
+            let h = mock_next_h(mut m)
+            m.graphics.insert(h, HostGraphicsSnapshot {
+                state: GraphicsState.default_state(), is_recording: false, recorder_id: 0u32,
+                target_bounds: GdiRect { left: 0i32, top: 0i32, right: 100i32, bottom: 100i32 },
+                dpi_x: 96.0f32, dpi_y: 96.0f32,
+            })
+            HostStatusHandle { status: STATUS_OK, handle: h }
+        }
+    }
+    fn get_image_graphics_context(image: u64) -> HostStatusHandle {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if m.metafiles.get_view(image) is .Some(mf) {
+                let h = mock_next_h(mut m)
+                m.graphics.insert(h, HostGraphicsSnapshot {
+                    state: GraphicsState.default_state(), is_recording: mf.recorder_id != 0u32,
+                    recorder_id: mf.recorder_id,
+                    target_bounds: GdiRect { left: 0i32, top: 0i32, right: 100i32, bottom: 100i32 },
+                    dpi_x: mf.xres, dpi_y: mf.yres,
+                })
+                return HostStatusHandle { status: STATUS_OK, handle: h }
+            }
+            if m.images.get_view(image) is .Some(im) {
+                let h = mock_next_h(mut m)
+                m.graphics.insert(h, HostGraphicsSnapshot {
+                    state: GraphicsState.default_state(), is_recording: false, recorder_id: 0u32,
+                    target_bounds: GdiRect { left: 0i32, top: 0i32, right: im.width.cast_signed(), bottom: im.height.cast_signed() },
+                    dpi_x: im.xres, dpi_y: im.yres,
+                })
+                return HostStatusHandle { status: STATUS_OK, handle: h }
+            }
+            HostStatusHandle { status: STATUS_INVALID_PARAMETER, handle: 0u64 }
+        }
+    }
+    fn delete_graphics(g: u64) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if m.graphics.remove(g).is_some() { STATUS_OK } else { STATUS_INVALID_PARAMETER }
+        }
+    }
+    fn metafile_get(handle: u64) -> Option<HostMetafileSnapshot> {
+        std.sync.Shared.with_mutex(mh) { m =>
+            let .Some(mf) = m.metafiles.get_view(handle) else { return .None }
+            let enh: Option<Vec<u8>> = match mf.enhanced {
+                .None => .None
+                .Some(b) => .Some(b.clone())
+            }
+            .Some(HostMetafileSnapshot {
+                kind: mf.kind, bounds: mf.bounds, xres: mf.xres, yres: mf.yres,
+                recorder_id: mf.recorder_id, enhanced: move enh, enhanced_status: mf.enhanced_status,
+            })
+        }
+    }
+    fn metafile_begin_recording(rid: u32, kind: u32, bounds: GpRectF, xr: f32, yr: f32, _lx: i32, _ly: i32, _fl: u32) -> HostStatusHandle {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let h = mock_next_h(mut m)
+            m.metafiles.insert(h, MockMetafile {
+                kind, bounds, xres: xr, yres: yr, recorder_id: rid, enhanced: .None,
+                enhanced_status: STATUS_INVALID_PARAMETER, downlevel_limit: 96u32, palette: GpPalette.empty(),
+            })
+            HostStatusHandle { status: STATUS_OK, handle: h }
+        }
+    }
+    fn metafile_finish_recording(handle: u64, move bytes: Vec<u8>) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let .Some(mf) = m.metafiles.remove(handle) else { return STATUS_INVALID_PARAMETER }
+            mf.recorder_id = 0u32
+            let br = try emf_validate_and_bounds(bytes.view_of())
+            if br is .Ok(b) { mf.bounds = b }
+            mf.enhanced = .Some(move bytes)
+            mf.enhanced_status = STATUS_OK
+            m.metafiles.insert(handle, move mf)
+            STATUS_OK
+        }
+    }
+    fn metafile_load(move bytes: Vec<u8>) -> HostStatusHandle {
+        let bounds = try { emf_validate_and_bounds(bytes.view_of())? } catch { e => {
+            return HostStatusHandle { status: e.status, handle: 0u64 }
+        } }
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let h = mock_next_h(mut m)
+            let kind = 3u32
+            let hs = (rd_le_u32(bytes.view_of(), 4u64) ?? 0u32).to_u64()
+            if bytes.len() >= hs + 16u64 && (rd_le_u32(bytes.view_of(), hs) ?? 0u32) == EMR_GDICOMMENT
+                && (rd_le_u32(bytes.view_of(), hs + 12u64) ?? 0u32) == 0x2B46_4D45u32
+            {
+                kind = if (bytes[hs + 18u64] & 1u8) != 0u8 { 5u32 } else { 4u32 }
+            }
+            m.metafiles.insert(h, MockMetafile {
+                kind, bounds, xres: 96.0f32, yres: 96.0f32, recorder_id: 0u32,
+                enhanced: .Some(move bytes), enhanced_status: STATUS_OK, downlevel_limit: 96u32, palette: GpPalette.empty(),
+            })
+            HostStatusHandle { status: STATUS_OK, handle: h }
+        }
+    }
+    fn metafile_create_from_emf(hemf: u64, _del: bool) -> HostStatusHandle {
+        let opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(mh) { m =>
+            m.hemfs.get_cloned(hemf)
+        }
+        let .Some(bytes) = opt else { return HostStatusHandle { status: STATUS_INVALID_PARAMETER, handle: 0u64 } }
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let h = mock_next_h(mut m)
+            m.metafiles.insert(h, MockMetafile {
+                kind: 3u32, bounds: GpRectF { x: 0.0f32, y: 0.0f32, width: 96.0f32, height: 96.0f32 },
+                xres: 96.0f32, yres: 96.0f32, recorder_id: 0u32, enhanced: .Some(move bytes),
+                enhanced_status: STATUS_OK, downlevel_limit: 96u32, palette: GpPalette.empty(),
+            })
+            HostStatusHandle { status: STATUS_OK, handle: h }
+        }
+    }
+    fn metafile_get_downlevel_limit(handle: u64) -> HostStatusU32 {
+        std.sync.Shared.with_mutex(mh) { m =>
+            if m.metafiles.get_view(handle) is .Some(mf) {
+                HostStatusU32 { status: STATUS_OK, value: mf.downlevel_limit }
+            } else {
+                HostStatusU32 { status: STATUS_INVALID_PARAMETER, value: 0u32 }
+            }
+        }
+    }
+    fn metafile_draw(_g: u64, _mf: u64, _p0: GpPointF, _p1: GpPointF, _p2: GpPointF, _src: GpRectF, _u: u32) -> u32 {
+        STATUS_OK
+    }
+    fn playback_begin(_g: u64, _mf: u64, _src: GpRectF, _p0: GpPointF, _p1: GpPointF, _p2: GpPointF) -> u32 { STATUS_OK }
+    fn playback_play(_mf: u64, ty: u32, flags: u32, payload: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m => m.play_log.push((ty, flags, payload.len())) }
+        STATUS_OK
+    }
+    fn playback_end(_mf: u64) -> u32 { STATUS_OK }
+    fn font_recording_info(font: u64) -> HostFontInfoResult {
+        std.sync.Shared.with_mutex(mh) { m =>
+            if font == 0u64 { return HostFontInfoResult.Err(STATUS_INVALID_PARAMETER) }
+            HostFontInfoResult.Ok(HostFontInfo { family_name: m.font_name.clone(), size: m.font_size, style: 0i32, unit: m.font_unit })
+        }
+    }
+    fn outline_alternate_contours(path: GpPathData) -> HostPathResult {
+        let out = GpPathData.new(0i32)
+        for i in 0u64..path.entries.len() { out.entries.push(path.entries[i]) }
+        HostPathResult.Ok(move out)
+    }
+
+    fn gdi_get_object_type(h: u64) -> u32 {
+        std.sync.Shared.with_mutex(mh) { m => if m.dcs.contains(h) { 10u32 } else { 0u32 } }
+    }
+    fn gdi_get_device_caps(hdc: u64, index: i32) -> i32 {
+        std.sync.Shared.with_mutex(mh) { m =>
+            if !m.dcs.contains(hdc) { return 0i32 }
+            match index {
+                2i32 => 1i32
+                4i32 | 6i32 => m.dc_mm
+                8i32 | 10i32 => m.dc_px
+                88i32 | 90i32 => m.dc_dpi
+                _ => 0i32
+            }
+        }
+    }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let h = mock_next_h(mut m)
+            let _ = m.dcs.insert(h)
+            h
+        }
+    }
+    fn gdi_delete_dc(hdc: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.dcs.remove(hdc) }
+    }
+    fn gdi_delete_object(h: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.deleted_objects.push(h) }
+        true
+    }
+    fn gdi_create_halftone_palette(_hdc: u64) -> u64 { 0xCAFE_0089u64 }
+    fn gdi_get_dibits_header(hbm: u64) -> Option<HostDibHeader> {
+        std.sync.Shared.with_mutex(mh) { m =>
+            let .Some(d) = m.dibs.get_view(hbm) else { return .None }
+            .Some(HostDibHeader { width: d.width, height: d.height, bpp: d.bpp })
+        }
+    }
+    fn gdi_get_dibits_topdown(hbm: u64, _w: u32, _h: u32, _bpp: u32, _comp: u32) -> Option<HostDibData> {
+        std.sync.Shared.with_mutex(mh) { m =>
+            let .Some(d) = m.dibs.get_view(hbm) else { return .None }
+            let ex: Vec<u32> = Vec.with_capacity(d.extra.len())
+            for i in 0u64..d.extra.len() { ex.push(d.extra[i]) }
+            .Some(HostDibData { bytes: d.bytes.clone(), extra: move ex })
+        }
+    }
+    fn gdi_create_dib_section_32(w: i32, h: i32) -> Option<HostDibSection> {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let sz = w.cast_unsigned().to_u64() * h.cast_unsigned().to_u64() * 4u64
+            let va = mock_alloc(mut m, sz)
+            let hbm = mock_next_h(mut m)
+            .Some(HostDibSection { hbm, bits_va: va })
+        }
+    }
+    fn gdi_create_bitmap_1bpp(_w: i32, _h: i32, _data: [u8]) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m => mock_next_h(mut m) }
+    }
+    fn gdi_get_palette_entries(_hpal: u64, max_count: u32) -> Option<Vec<u32>> {
+        let out: Vec<u32> = Vec.new()
+        let n = std.num.min(max_count, 2u32)
+        if n >= 1u32 { out.push(0x0011_2233u32) } // R=0x33, G=0x22, B=0x11
+        if n >= 2u32 { out.push(0x00AA_BBCCu32) }
+        .Some(move out)
+    }
+    fn gdi_copy_bitmap_bgra_opaque(hbm: u64) -> Option<HostBgraBitmap> {
+        std.sync.Shared.with_mutex(mh) { m =>
+            let .Some(d) = m.dibs.get_view(hbm) else { return .None }
+            .Some(HostBgraBitmap { width: d.width, height: d.height, bytes: d.bytes.clone() })
+        }
+    }
+    fn gdi_get_bitmap_bits(hbm: u64, count: u32) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(mh) { m =>
+            let .Some(ic) = m.icons.get_view(hbm) else { return .None }
+            if ic.mask_bits.len() != count.to_u64() { return .None }
+            .Some(ic.mask_bits.clone())
+        }
+    }
+    fn gdi_set_enh_metafile_bits(bytes: [u8]) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let h = mock_next_h(mut m)
+            let v: Vec<u8> = Vec.with_capacity(bytes.len())
+            for i in 0u64..bytes.len() { v.push(bytes[i]) }
+            m.hemfs.insert(h, move v)
+            h
+        }
+    }
+    fn gdi_delete_enh_metafile(hemf: u64) -> bool {
+        std.sync.Shared.with_mutex(mh) { mut m => m.hemfs.remove(hemf).is_some() }
+    }
+    fn gdi_get_bounds_rect(_hdc: u64) -> HostBoundsResult {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if m.next_bounds_set is .Some(r) {
+                return HostBoundsResult { status: DCB_SET, rect: r }
+            }
+            HostBoundsResult { status: m.bounds_status, rect: m.bounds_rect }
+        }
+    }
+    fn gdi_set_bounds_rect(_hdc: u64, rect: Option<GdiRect>, flags: u32) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let prev = m.bounds_status
+            if (flags & DCB_RESET) != 0u32 { m.bounds_status = flags }
+            if rect is .Some(r) { m.bounds_rect = r; m.bounds_status = flags }
+            if prev == 0u32 { DCB_DISABLE } else { prev }
+        }
+    }
+    fn gdi_lp_to_dp2(_hdc: u64, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<GdiRect> {
+        .Some(GdiRect { left: x0 * 2i32, top: y0 * 2i32, right: x1 * 2i32, bottom: y1 * 2i32 })
+    }
+
+    fn user_load_bitmap_resource(_inst: u64, name_va: u64) -> u64 {
+        std.sync.Shared.with_mutex(mh) { m => m.res_bitmaps.lookup(name_va) ?? 0u64 }
+    }
+    fn user_get_icon_info(hicon: u64) -> Option<HostIconInfo> {
+        std.sync.Shared.with_mutex(mh) { m =>
+            let .Some(ic) = m.icons.get_view(hicon) else { return .None }
+            .Some(HostIconInfo { f_icon: ic.f_icon, hbm_mask: ic.mask_hbm, hbm_color: ic.color_hbm })
+        }
+    }
+    fn user_create_icon_32(w: i32, h: i32, mask: [u8], colors: [u8]) -> u64 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let mv: Vec<u8> = Vec.new()
+            for i in 0u64..mask.len() { mv.push(mask[i]) }
+            let cv: Vec<u8> = Vec.new()
+            for i in 0u64..colors.len() { cv.push(colors[i]) }
+            m.created_icons.push((w, h, move mv, move cv))
+            mock_next_h(mut m)
+        }
+    }
+    fn check_path_policy(win_path: str, _write: bool) -> PathPolicy {
+        std.sync.Shared.with_mutex(mh) { m =>
+            if win_path.contains(m.deny_path_substr) { return PathPolicy.Denied }
+            if win_path.contains("invalid_path") { return PathPolicy.Invalid }
+            PathPolicy.Allowed
+        }
+    }
+    fn shcore_create_stream_on_file(_units: [u16], _mode: u32, out_va: u64) -> i32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let empty: [u8; 0] = []
+            let stm = mock_make_stream(mut m, empty)
+            port_guest_mem.GuestMemSys.wr_u64(out_va, stm)
+        }
+        0i32
+    }
+    fn file_open_write(win_path: str) -> HostFileOpenResult {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let fid = m.next_fid
+            m.next_fid += 1u32
+            m.files.insert(fid, MockFile { path: win_path.clone(), data: Vec.new(), closed: false })
+            HostFileOpenResult.Ok(fid)
+        }
+    }
+    fn file_write_all(fid: u32, bytes: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            let .Some(f) = m.files.remove(fid) else { return STATUS_GENERIC_ERROR }
+            for i in 0u64..bytes.len() { f.data.push(bytes[i]) }
+            m.files.insert(fid, move f)
+            STATUS_OK
+        }
+    }
+    fn file_close(fid: u32) {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            if m.files.remove(fid) is .Some(f) {
+                f.closed = true
+                m.files.insert(fid, move f)
+            }
+        }
+    }
+    fn wic_decode_indexed(_is_png: bool, _bytes: [u8]) -> Option<HostWicFrame> { .None }
+    fn wic_encode_image(_png: bool, _w: u32, _h: u32, fmt: u32, _s: u32, px: [u8], _pal: [u32], _xr: f64, _yr: f64) -> Option<Vec<u8>> {
+        let out: Vec<u8> = Vec.with_capacity(4u64 + px.len())
+        push_le_u32(mut out, fmt)
+        for i in 0u64..px.len() { out.push(px[i]) }
+        .Some(move out)
+    }
+    fn codec_encode_frames(cid: u32, frames: [HostEncodingFrame], _sk: u32, _sq: f64, st: u16) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(mh) { mut m =>
+            m.last_encoded_codec = cid
+            m.last_encoded_frames = frames.len()
+        }
+        let out: Vec<u8> = Vec.new()
+        push_le_u32(mut out, cid)
+        push_le_u32(mut out, frames.len().to_u32())
+        push_le_u16(mut out, st)
+        .Some(move out)
+    }
+    fn codec_decode_frame0(_bytes: [u8]) -> Option<HostBgraBitmap> { .None }
+    fn props_postencode(_cid: u32, _frames: [HostEncodingFrame], move bytes: Vec<u8>) -> HostBytesResult { .Ok(move bytes) }
+    fn props_postencode_png(move bytes: Vec<u8>, _p: ImagePropsSummary, _h: Option<Vec<u32>>) -> HostBytesResult { .Ok(move bytes) }
+    fn props_postencode_gif(move bytes: Vec<u8>, _p: ImagePropsSummary) -> HostBytesResult { .Ok(move bytes) }
+    fn props_encode_indexed_tiff(_w: u32, _h: u32, _d: u32, move px: Vec<u8>, _c: [u32], _xr: f64, _yr: f64, _p: ImagePropsSummary, _cm: u16) -> HostBytesResult {
+        .Ok(move px)
+    }
+    fn props_check_tiff_compression(_bytes: [u8], _fc: u64, _exp: u16) -> u32 {
+        std.sync.Shared.with_mutex(mh) { m => m.tiff_check_status }
+    }
+}
+
+priv fn t_call(
+    mut st: GdipCoreState,
+    name: str,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let .Some(r) = dispatch_by_name(mut st, name, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return res_gp(STATUS_GENERIC_ERROR)
+    }
+    r
+}
+
+priv fn t_call7(
+    mut st: GdipCoreState,
+    name: str,
+    stack_va: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    port_guest_mem.GuestMemSys.wr_u64(stack_va, a4)
+    port_guest_mem.GuestMemSys.wr_u64(stack_va + 8u64, a5)
+    port_guest_mem.GuestMemSys.wr_u64(stack_va + 16u64, a6)
+    let .Some(r) = dispatch_by_name(mut st, name, Win64Args.from_regs(a0, a1, a2, a3, stack_va)) else {
+        assert false
+        return res_gp(STATUS_GENERIC_ERROR)
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Tests (part 1)
+// ---------------------------------------------------------------------------
+
+test "registry bounds sorting ordinals and concrete preservation" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_3000_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 26u64
+    assert ORDINAL_COUNT == 26u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 26u64 * 16u64
+    assert DISPATCH_END <= BAND_LIMIT
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    let seen_ords: Set<u16> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(i.to_u32()) else { assert false; return }
+        if i > 0u64 {
+            let prev = export_name_by_id((i - 1u64).to_u32()) ?? ""
+            assert prev < nm
+        }
+        assert export_id_by_name(nm) == .Some(i.to_u32())
+        let .Some(tok) = export_token(i.to_u32()) else { assert false; return }
+        assert is_dispatch_va(tok)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+        let .Some(ord) = ordinal_for_id(i.to_u32()) else { assert false; return }
+        assert ord >= 1u16 && ord <= 630u16
+        assert seen_ords.insert(ord)
+        assert export_id_by_ordinal(ord) == .Some(i.to_u32())
+    }
+    assert export_name_by_id(26u32).is_none()
+    assert ordinal_for_id(26u32).is_none()
+    assert export_id_by_ordinal(609u16).is_none() // GdiplusStartup belongs to win32-gdiplus
+    assert ordinal_for_id(export_id_by_name("GdipComment") ?? 99u32) == .Some(63u16)
+    assert ordinal_for_id(export_id_by_name("GdipCreateBitmapFromDirectDrawSurface") ?? 99u32) == .Some(65u16)
+    assert ordinal_for_id(export_id_by_name("GdipPlayTSClientRecord") ?? 99u32) == .Some(630u16)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    let e_null = try register_exports_at(mut reg, 0u64, 16u64)
+    assert e_null is .Err(RegisterError.NullBase)
+    let e_zero = try register_exports_at(mut reg, DISPATCH_BASE, 0u64)
+    assert e_zero is .Err(RegisterError.ZeroStride)
+    let e_ovf = try register_exports_at(mut reg, 0xFFFF_FFFF_FFFF_FFF0u64, 16u64)
+    assert e_ovf is .Err(RegisterError.AddressOverflow)
+
+    // Pre-register a concrete entry to ensure it is preserved.
+    reg.register_export(GDIPLUS_DLL, .Name("GdipComment"), .FnPtr(0x1111_2222u64))
+    let added = register_exports(mut reg)
+    assert added == 51u64
+    let r = reg.resolve_detailed(GDIPLUS_DLL, .Name("GdipComment"))?
+    assert r.target == .FnPtr(0x1111_2222u64)
+    let ro = reg.resolve_detailed(GDIPLUS_DLL, .Ordinal(630u16))?
+    let ts_tok = export_token(export_id_by_name("GdipPlayTSClientRecord") ?? 99u32) ?? 0u64
+    assert ro.target == .FnPtr(ts_tok)
+    assert register_exports(mut reg) == 0u64
+}
+
+test "lifecycle idempotent destroy and fail closed unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+        for i in 0u64..EXPORT_COUNT {
+            let tok = export_token(i.to_u32()) ?? 0u64
+            let .Some(res) = dispatch_va(mut st, tok, Win64Args.default()) else { assert false; return }
+            let nm = export_name_by_id(i.to_u32()) ?? ""
+            if nm == "GdipCreateHalftonePalette" {
+                assert res.rax == 0u64
+            } else {
+                assert res.rax == STATUS_GDIPLUS_NOT_INITIALIZED.to_u64()
+            }
+        }
+        assert dispatch_va(mut st, DISPATCH_END, Win64Args.default()).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy() // idempotent
+        let tok0 = export_token(0u32) ?? 0u64
+        assert dispatch_va(mut st, tok0, Win64Args.default()).is_none()
+    }
+}
+
+test "matrix vector transform hbitmap dib resource icon and stream exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let (slab, hbm_in, hbm_res, name_va, icon_in) = std.sync.Shared.with_mutex(mh) { mut m =>
+            let s = mock_alloc(mut m, 4096u64)
+            m.matrices.insert(0x200u64, Matrix6 { m0: 2.0f32, m1: 0.0f32, m2: 0.0f32, m3: -3.0f32, m4: 99.0f32, m5: -50.0f32 })
+            let px32: Vec<u8> = Vec.new()
+            vec_extend_slice(mut px32, [0x10u8, 0x20u8, 0x30u8, 0x55u8])
+            let hb = mock_next_h(mut m)
+            m.dibs.insert(hb, MockDib { width: 1u32, height: 1u32, bpp: 32u32, bytes: move px32, extra: Vec.new() })
+            let nv = mock_alloc(mut m, 64u64)
+            mock_write_wstr(nv, "BMP_1")
+            m.res_bitmaps.insert(nv, hb)
+            let c_hbm = mock_next_h(mut m)
+            let m_hbm = mock_next_h(mut m)
+            let ic_px: Vec<u8> = Vec.new()
+            vec_extend_slice(mut ic_px, [1u8, 2u8, 3u8, 255u8, 4u8, 5u8, 6u8, 255u8])
+            m.dibs.insert(c_hbm, MockDib { width: 2u32, height: 1u32, bpp: 32u32, bytes: move ic_px, extra: Vec.new() })
+            let ic_mask: Vec<u8> = Vec.new()
+            vec_extend_slice(mut ic_mask, [0x80u8, 0x00u8]) // pixel 0 transparent, pixel 1 opaque
+            let ic = mock_next_h(mut m)
+            let m_copy = ic_mask.clone()
+            m.icons.insert(ic, MockIcon { f_icon: 1i32, color_hbm: c_hbm, mask_hbm: m_hbm, mask_bits: move ic_mask })
+            m.icons.insert(m_hbm, MockIcon { f_icon: 1i32, color_hbm: 0u64, mask_hbm: m_hbm, mask_bits: move m_copy })
+            (s, hb, hb, nv, ic)
+        }
+        let mh_ref = mh.share()
+        provide { TestGdipHost(move mh_ref) } {
+            // Unaligned GdipVectorTransformMatrixPoints (ignores translation)
+            let pt_va = slab + 1u64
+            let _ = guest_wr_f32(pt_va, 1.5f32)
+            let _ = guest_wr_f32(pt_va + 4u64, 2.0f32)
+            assert t_call(mut st, "GdipVectorTransformMatrixPoints", 0x200u64, pt_va, 1u64, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_f32(pt_va) ?? 0.0f32) == 3.0f32
+            assert (guest_rd_f32(pt_va + 4u64) ?? 0.0f32) == -6.0f32
+            assert t_call(mut st, "GdipVectorTransformMatrixPoints", 0x200u64, pt_va, 0u64, 0u64).rax == STATUS_INVALID_PARAMETER.to_u64()
+
+            let pti_va = slab + 17u64
+            let _ = guest_wr_i32(pti_va, 3i32)
+            let _ = guest_wr_i32(pti_va + 4u64, -2i32)
+            assert t_call(mut st, "GdipVectorTransformMatrixPointsI", 0x200u64, pti_va, 1u64, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_i32(pti_va) ?? 0i32) == 6i32
+            assert (guest_rd_i32(pti_va + 4u64) ?? 0i32) == 6i32
+
+            // HBITMAP -> GpBitmap (clears alpha to 0xFF, 32bppRGB)
+            let out_va = slab + 64u64
+            assert t_call(mut st, "GdipCreateBitmapFromHBITMAP", hbm_in, 0u64, out_va, 0u64).rax == STATUS_OK.to_u64()
+            let bmp = guest_rd_u64(out_va) ?? 0u64
+            assert bmp != 0u64
+
+            // GpBitmap -> HBITMAP (bottom-up 32bpp DIB)
+            assert t_call(mut st, "GdipCreateHBITMAPFromBitmap", bmp, out_va, 0x0000_00FFu64, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_u64(out_va) ?? 0u64) != 0u64
+
+            // GdipCreateBitmapFromResource deletes temporary hbm
+            assert t_call(mut st, "GdipCreateBitmapFromResource", 0x400000u64, name_va, out_va, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_u64(out_va) ?? 0u64) != 0u64
+            let _ = hbm_res
+
+            // GdipCreateBitmapFromHICON & GdipCreateHICONFromBitmap
+            assert t_call(mut st, "GdipCreateBitmapFromHICON", icon_in, out_va, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            let ibmp = guest_rd_u64(out_va) ?? 0u64
+            assert ibmp != 0u64
+            assert t_call(mut st, "GdipCreateHICONFromBitmap", ibmp, out_va, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_u64(out_va) ?? 0u64) != 0u64
+
+            // GdipCreateBitmapFromGdiDib (bottom-up 24bpp packed)
+            let bmi = slab + 256u64
+            let _ = guest_wr_u32(bmi, 40u32)
+            let _ = guest_wr_i32(bmi + 4u64, 2i32)
+            let _ = guest_wr_i32(bmi + 8u64, 2i32)
+            let _ = guest_wr_u32(bmi + 12u64, 0x0018_0001u32)
+            let bits = bmi + 40u64
+            assert t_call(mut st, "GdipCreateBitmapFromGdiDib", bmi, bits, out_va, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_u64(out_va) ?? 0u64) != 0u64
+
+            // GdipCreateStreamOnFile (read, write, denied, bad access)
+            let ok_p = slab + 513u64 // odd address!
+            mock_write_wstr(ok_p, "C:\\temp\\a.png")
+            assert t_call(mut st, "GdipCreateStreamOnFile", ok_p, 0x8000_0000u64, out_va, 0u64).rax == STATUS_OK.to_u64()
+            assert t_call(mut st, "GdipCreateStreamOnFile", ok_p, 0x0000_0001u64, out_va, 0u64).rax == STATUS_INVALID_PARAMETER.to_u64()
+            let deny_p = slab + 600u64
+            mock_write_wstr(deny_p, "C:\\secret\\k")
+            assert t_call(mut st, "GdipCreateStreamOnFile", deny_p, 0x8000_0000u64, out_va, 0u64).rax == STATUS_ACCESS_DENIED.to_u64()
+        }
+        std.sync.Shared.with_mutex(mh) { m =>
+            assert m.created_icons.len() == 1u64
+            assert m.created_icons[0u64].2[0u64] == 0x80u8 // pixel 0 alpha=0 -> mask bit set
+        }
+    }
+}
+
+test "palette exports gif lzw roundtrip tiff restore blend and rle dib" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let (slab, bmp) = std.sync.Shared.with_mutex(mh) { mut m =>
+            let s = mock_alloc(mut m, 4096u64)
+            let px: Vec<u8> = Vec.new()
+            vec_extend_slice(mut px, [0u8, 0u8, 255u8, 255u8, 0u8, 255u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8])
+            let h = mock_next_h(mut m)
+            m.images.insert(h, ImageSnapshot {
+                width: 4u32, height: 1u32, format: PIXEL_FORMAT_32BPP_ARGB, stride: 16i32,
+                backing: .Owned(move px), xres: 96.0f32, yres: 96.0f32, flags: IMAGE_FLAGS_HAS_ALPHA,
+                raw_format: IMAGE_FORMAT_MEMORY_BMP, frame_count: 1u32, palette: GpPalette.empty(),
+                props: ImagePropsSummary.empty(),
+            })
+            (s, h)
+        }
+        let mh_ref = mh.share()
+        provide { TestGdipHost(move mh_ref) } {
+            assert t_call(mut st, "GdipCreateHalftonePalette", 0u64, 0u64, 0u64, 0u64).rax == 0xCAFE_0089u64
+            let pal_va = slab
+            let stk = slab + 2048u64
+            let _ = guest_wr_u32(pal_va, 7u32)
+            let _ = guest_wr_u32(pal_va + 4u64, 300u32)
+            // Custom preserves flags/count
+            assert t_call7(mut st, "GdipInitializePalette", stk, pal_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_u32(pal_va) ?? 0u32) == 7u32
+            // FixedBW + transparent -> 3 entries
+            assert t_call7(mut st, "GdipInitializePalette", stk, pal_va, 2u64, 0u64, 1u64, 0u64, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_u32(pal_va + 4u64) ?? 0u32) == 3u32
+            assert (guest_rd_u32(pal_va + 16u64) ?? 1u32) == 0u32
+            // FixedHalftone27 (kind=4 -> 3^3 + 1 = 28): rejects undersized Count=3, succeeds with Count=300
+            assert t_call7(mut st, "GdipInitializePalette", stk, pal_va, 4u64, 0u64, 0u64, 0u64, 0u64, 0u64).rax == STATUS_GENERIC_ERROR.to_u64()
+            let _ = guest_wr_u32(pal_va + 4u64, 300u32)
+            assert t_call7(mut st, "GdipInitializePalette", stk, pal_va, 4u64, 0u64, 0u64, 0u64, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_u32(pal_va + 4u64) ?? 0u32) == 28u32
+            // Optimal 3 colors (2 + transparent)
+            assert t_call7(mut st, "GdipInitializePalette", stk, pal_va, 1u64, 3u64, 1u64, bmp, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            assert (guest_rd_u32(pal_va + 4u64) ?? 0u32) == 3u32
+            assert (guest_rd_u32(pal_va + 16u64) ?? 1u32) == 0u32
+            // SetImagePalette on bitmap
+            assert t_call(mut st, "GdipSetImagePalette", bmp, pal_va, 0u64, 0u64).rax == STATUS_OK.to_u64()
+
+            // GIF LZW encode -> restore_indexed round-trip
+            let indices: [u8; 4] = [0u8, 1u8, 1u8, 0u8]
+            let colors: [u32; 2] = [0xFFFF_0000u32, 0x0000_FF00u32]
+            let .Some(gif_bytes) = gif_encode_indexed(2u32, 2u32, indices, colors, 1.0f64, ImagePropsSummary.empty())? else {
+                assert false
+                return
+            }
+            let snap = ImageSnapshot {
+                width: 2u32, height: 2u32, format: PIXEL_FORMAT_32BPP_ARGB, stride: 8i32,
+                backing: .Owned(zero_vec(16u64)?), xres: 96.0f32, yres: 96.0f32, flags: 0u32,
+                raw_format: IMAGE_FORMAT_GIF, frame_count: 1u32, palette: GpPalette.empty(),
+                props: ImagePropsSummary.empty(),
+            }
+            assert restore_indexed(gif_bytes.view_of(), mut snap)?
+            assert snap.format == PIXEL_FORMAT_8BPP_INDEXED
+            assert snap.palette.entries.len() == 2u64
+            assert snap.palette.entries[1u64] == 0x0000_FF00u32
+
+            // TIFF 1bpp gray WhiteIsZero restore
+            let tmap: Vec<u8> = Vec.new()
+            vec_extend_slice(mut tmap, [0u8, 255u8])
+            let tsnap = ImageSnapshot {
+                width: 2u32, height: 1u32, format: PIXEL_FORMAT_32BPP_ARGB, stride: 8i32,
+                backing: .Owned(zero_vec(8u64)?), xres: 96.0f32, yres: 96.0f32, flags: 0u32,
+                raw_format: IMAGE_FORMAT_TIFF, frame_count: 1u32, palette: GpPalette.empty(),
+                props: ImagePropsSummary {
+                    has_any: true, has_png_histogram: false, gif_background: .None, gif_transparent: .None,
+                    tiff_samples: .Some(.Gray { bits: 1u32, white_zero: true }),
+                },
+            }
+            assert restore_tiff(mut tsnap, .Some(move tmap))?
+            assert tsnap.format == PIXEL_FORMAT_1BPP_INDEXED
+
+            // Blend ramp (linear & sigma & sample)
+            let b = GpBlend.default_blend()
+            assert b.linear(0.5f32, 1.0f32) == STATUS_OK
+            assert b.count() == 3i32
+            assert b.sample(0xFF00_0000u32, 0xFFFF_FFFFu32, 0.5f32, false) == 0xFFFF_FFFFu32
+            assert b.sigma(0.5f32, 0.8f32) == STATUS_OK
+            assert b.count() == 33i32
+
+            // RLE8 DIB record decoding
+            let rle_info = zero_vec(48u64)?
+            wr_le_words(mut rle_info, 0u64, [40u32, 2u32, 1u32, 0x0008_0001u32, 1u32, 4u32, 0u32, 0u32, 2u32, 0u32, 0x0011_2233u32, 0x0044_5566u32])
+            let rle_bits: [u8; 4] = [2u8, 1u8, 0u8, 1u8] // 2 pixels of index 1, EOB
+            let rb = dib_record_bitmap(rle_info.view_of(), rle_bits, false, 255u8, .None)?
+            assert !rb.sparse
+            assert (rd_le_u32(rb.spec.bytes.view_of(), 0u64) ?? 0u32) == 0xFF44_5566u32
+        }
+    }
+}
+
+test "directdraw surface rgb expand indexed palette and fourcc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let (surf_pal, pal_obj, surf_dxt, out_va) = std.sync.Shared.with_mutex(mh) { mut m =>
+            let ov = mock_alloc(mut m, 64u64)
+            // 2x1 2bpp indexed surface
+            let px_va = mock_alloc(mut m, 16u64)
+            port_guest_mem.GuestMemSys.wr_u8(px_va, 0x40u8) // pixel0=1, pixel1=0
+            let d1 = (try zero_vec(136u64)).ok() ?? Vec.new()
+            wr_le_words(mut d1, 0u64, [136u32, 0x100Eu32, 1u32, 2u32, 4u32])
+            wr_le_u32(mut d1, 40u64, (px_va & 0xFFFF_FFFFu64).to_u32())
+            wr_le_u32(mut d1, 44u64, (px_va >> 32u64).to_u32())
+            wr_le_words(mut d1, 80u64, [32u32, 0x1040u32, 0u32, 2u32, 0u32, 0u32, 0u32, 0u32])
+            let p_slots: [u64; 5] = [0u64, 0u64, TCB_DDP_RELEASE, TCB_DDP_GETCAPS, TCB_DDP_GETENT]
+            let po = mock_make_com(mut m, p_slots)
+            let pe: Vec<u32> = Vec.new()
+            pe.push(0x0000_00FFu32) // R=255
+            pe.push(0x0000_FF00u32) // G=255
+            pe.push(0x00FF_0000u32)
+            pe.push(0u32)
+            m.dd_pals.insert(po, MockDdPalette { caps: 0x0200u32, entries: move pe, refs: 1u32 })
+            let s_slots = [0u64; 33]
+            s_slots[0u64] = TCB_DD_QI
+            s_slots[2u64] = TCB_DD_RELEASE
+            s_slots[20u64] = TCB_DD_GETPAL
+            s_slots[25u64] = TCB_DD_LOCK
+            s_slots[32u64] = TCB_DD_UNLOCK
+            let s1 = mock_make_com(mut m, s_slots)
+            m.dd_surfs.insert(s1, MockDdSurface { desc_bytes: move d1, pal_obj: po, refs: 1u32, locks: 0u32, unlocks: 0u32, qi_ok: true })
+
+            // 4x4 DXT1 linear surface (solid 1-bit transparent via 3-color mode)
+            let dxt_va = mock_alloc(mut m, 16u64)
+            port_guest_mem.GuestMemSys.wr_u64(dxt_va, 0xFFFF_FFFF_FFFF_0000u64) // c0=0, c1=0xFFFF, sel=3 everywhere -> transparent
+            let d2 = (try zero_vec(136u64)).ok() ?? Vec.new()
+            wr_le_words(mut d2, 0u64, [136u32, 0x81006u32, 4u32, 4u32, 8u32])
+            wr_le_u32(mut d2, 40u64, (dxt_va & 0xFFFF_FFFFu64).to_u32())
+            wr_le_u32(mut d2, 44u64, (dxt_va >> 32u64).to_u32())
+            wr_le_words(mut d2, 80u64, [32u32, 4u32, 0x3154_5844u32, 0u32, 0u32, 0u32, 0u32, 0u32])
+            let s2 = mock_make_com(mut m, s_slots)
+            m.dd_surfs.insert(s2, MockDdSurface { desc_bytes: move d2, pal_obj: 0u64, refs: 1u32, locks: 0u32, unlocks: 0u32, qi_ok: true })
+            (s1, po, s2, ov)
+        }
+        let mh_ref = mh.share()
+        provide { TestGdipHost(move mh_ref) } {
+            assert t_call(mut st, "GdipCreateBitmapFromDirectDrawSurface", surf_pal, out_va, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            let b1 = guest_rd_u64(out_va) ?? 0u64
+            assert b1 != 0u64
+            assert t_call(mut st, "GdipCreateBitmapFromDirectDrawSurface", surf_dxt, out_va, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            let b2 = guest_rd_u64(out_va) ?? 0u64
+            assert b2 != 0u64
+            dispose_image_resources(mut st, b1)
+            clear_all_resources(mut st)
+        }
+        std.sync.Shared.with_mutex(mh) { m =>
+            let sf1 = m.dd_surfs.get_view(surf_pal)
+            assert sf1 is .Some(v) && v.refs == 1u32 && v.locks == 1u32 && v.unlocks == 1u32
+            let dp = m.dd_pals.get_view(pal_obj)
+            assert dp is .Some(v) && v.refs == 1u32
+            let sf2 = m.dd_surfs.get_view(surf_dxt)
+            assert sf2 is .Some(v) && v.refs == 1u32
+        }
+    }
+}

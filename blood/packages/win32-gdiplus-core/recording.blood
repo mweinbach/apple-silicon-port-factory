@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/recording.rs, adapted from Wine
+// 12.0-rc2 dlls/gdiplus/{metafile,graphicspath}.c, include/wingdi.h, and
+// dlls/gdi32/emfdc.c.
+// Copyright (C) 1999 Huw D M Davies, 2007 Google (Evan Stade),
+// 2011 Vincent Povirk for CodeWeavers, 2016 Alexandre Julliard,
+// 2021 Jacek Caban for CodeWeavers and the Wine authors.
+
+/// EMF and EMF+ recording lifecycle, `GdipRecordMetafile{,I,FileName,FileNameI,
+/// Stream,StreamI}`, `GdipComment`, object continuation (`EmfPlusContinuedObjectRecord`),
+/// state synchronization, `recording_snapshot`, and `recording_finish`.
+namespace win32_gdiplus_core
+
+pub const MAX_REC_RECORD: u64 = 64u64 << 20u64
+pub const MAX_REC_VERTICES: u64 = 1u64 << 20u64
+pub const GRAPHICS_VERSION: u32 = 0xDBC0_1002u32
+pub const EMR_HEADER_BYTES: u64 = 108u64
+pub const EMR_EOF_BYTES: u64 = 20u64
+pub const PLUS_RECORD_BYTES: u64 = 28u64
+
+@derive(Copy, Default)
+pub struct RecDevice {
+    pub px_x: i32 = 0i32
+    pub px_y: i32 = 0i32
+    pub mm_x: i32 = 0i32
+    pub mm_y: i32 = 0i32
+    pub dpi_x: f32 = 96.0f32
+    pub dpi_y: f32 = 96.0f32
+    pub log_x: i32 = 96i32
+    pub log_y: i32 = 96i32
+    pub flags: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum RecPhase {
+    Created
+    Drawing
+    Closed
+}
+
+pub struct Recorder {
+    pub owner: u64
+    pub kind: u32
+    pub phase: RecPhase
+    pub stream: Option<u64>
+    pub device: RecDevice
+    pub has_frame: bool
+    pub frame: [i32; 4]
+    pub has_content: bool
+    pub content: [f32; 4]
+    pub bytes: Vec<u8>
+    pub records: u32
+    pub next_object: u16
+    pub interpolation_recorded: bool
+    pub state: GraphicsState
+}
+
+pub struct RecCheckpoint {
+    pub bytes_len: u64
+    pub records: u32
+    pub next_object: u16
+    pub has_content: bool
+    pub content: [f32; 4]
+    pub interpolation_recorded: bool
+    pub state: GraphicsState
+}
+
+pub fn clone_graphics_state(st: GraphicsState) -> GraphicsState {
+    let clip: Option<Vec<GdiRect>> = match st.clip {
+        .None => .None
+        .Some(rs) => {
+            let v: Vec<GdiRect> = Vec.with_capacity(rs.len())
+            for i in 0u64..rs.len() { v.push(rs[i]) }
+            .Some(move v)
+        }
+    }
+    GraphicsState {
+        clip: move clip
+        world_transform: st.world_transform
+        smoothing_mode: st.smoothing_mode
+        interpolation_mode: st.interpolation_mode
+        compositing_mode: st.compositing_mode
+        pixel_offset: st.pixel_offset
+        page_scale: st.page_scale
+        page_unit: st.page_unit
+        quality: st.quality
+        origin_x: st.origin_x
+        origin_y: st.origin_y
+        text_contrast: st.text_contrast
+        text_hint: st.text_hint
+    }
+}
+
+pub fn rec_checkpoint(r: Recorder) -> RecCheckpoint {
+    RecCheckpoint {
+        bytes_len: r.bytes.len()
+        records: r.records
+        next_object: r.next_object
+        has_content: r.has_content
+        content: r.content
+        interpolation_recorded: r.interpolation_recorded
+        state: clone_graphics_state(r.state)
+    }
+}
+
+pub fn rec_restore(mut r: Recorder, move cp: RecCheckpoint) {
+    vec_truncate_u8(mut r.bytes, cp.bytes_len)
+    r.records = cp.records
+    r.next_object = cp.next_object
+    r.has_content = cp.has_content
+    r.content = cp.content
+    r.interpolation_recorded = cp.interpolation_recorded
+    r.state = move cp.state
+}
+
+priv fn checked_frame4(vals: [f32; 4]) -> [i32; 4] fails { StatusErr } {
+    let out = [0i32, 0i32, 0i32, 0i32]
+    for i in 0u64..4u64 {
+        let v = vals[i]
+        let d = v.to_f64()
+        if !std.f32.is_finite(v) || d < -2147483648.0f64 || d > 2147483647.0f64 {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        out[i] = v.to_i32_sat()
+    }
+    out
+}
+
+priv fn device_query(hdc: u64) -> RecDevice needs { GdiplusCoreHost } fails { StatusErr } {
+    let ot = GdiplusCoreHost.gdi_get_object_type(hdc)
+    if ot != 3u32 && ot != 10u32 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let px_x = GdiplusCoreHost.gdi_get_device_caps(hdc, 8i32)
+    let px_y = GdiplusCoreHost.gdi_get_device_caps(hdc, 10i32)
+    let mm_x = GdiplusCoreHost.gdi_get_device_caps(hdc, 4i32)
+    let mm_y = GdiplusCoreHost.gdi_get_device_caps(hdc, 6i32)
+    let log_x = GdiplusCoreHost.gdi_get_device_caps(hdc, 88i32)
+    let log_y = GdiplusCoreHost.gdi_get_device_caps(hdc, 90i32)
+    if px_x <= 0i32 || px_y <= 0i32 || mm_x <= 0i32 || mm_y <= 0i32 || log_x <= 0i32 || log_y <= 0i32 {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    let dpi_x = (px_x.to_f64() * 25.4f64 / mm_x.to_f64()).to_f32()
+    let dpi_y = (px_y.to_f64() * 25.4f64 / mm_y.to_f64()).to_f32()
+    let flags = if GdiplusCoreHost.gdi_get_device_caps(hdc, 2i32) == 1i32 { 1u32 } else { 0u32 }
+    RecDevice { px_x, px_y, mm_x, mm_y, dpi_x, dpi_y, log_x, log_y, flags }
+}
+
+priv fn device_frame(dev: RecDevice, rect: GpRectF, unit: u32) -> [i32; 4] fails { StatusErr } {
+    let (sx, sy) = match unit {
+        2u32 => (2540.0f32 / dev.dpi_x, 2540.0f32 / dev.dpi_y)
+        3u32 => (2540.0f32 / 72.0f32, 2540.0f32 / 72.0f32)
+        4u32 => (2540.0f32, 2540.0f32)
+        5u32 => (2540.0f32 / 300.0f32, 2540.0f32 / 300.0f32)
+        6u32 => (100.0f32, 100.0f32)
+        7u32 => (1.0f32, 1.0f32)
+        _ => fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let left = std.f32.trunc(rect.x * sx)
+    let top = std.f32.trunc(rect.y * sy)
+    checked_frame4([left, top, left + rect.width * sx, top + rect.height * sy])?
+}
+
+pub fn write_plus_record_header(mut buf: Vec<u8>, start: u64, size: u64, kind: u16, flags: u16, payload_len: u64) {
+    wr_le_words(mut buf, start, [
+        70u32,
+        size.to_u32(),
+        (size - 12u64).to_u32(),
+        0x2B46_4D45u32, // "EMF+"
+        kind.to_u32() | (flags.to_u32() << 16u32),
+        (size - 16u64).to_u32(),
+        payload_len.to_u32(),
+    ])
+}
+
+/// Append an EMF+ comment record, returning the starting byte offset of its
+/// `len`-byte payload (zero-initialized, reserving room for both EOF records).
+pub fn rec_alloc_plus(mut r: Recorder, kind: u16, flags: u16, len: u64) -> u64 fails { StatusErr } {
+    if len > MAX_REC_RECORD { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let padded = (len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let size = PLUS_RECORD_BYTES + padded
+    let start = r.bytes.len()
+    let tail = PLUS_RECORD_BYTES + EMR_EOF_BYTES
+    if start + size + tail > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    vec_resize_u8(mut r.bytes, start + size, 0u8)?
+    write_plus_record_header(mut r.bytes, start, size, kind, flags, len)
+    r.records += 1u32
+    start + PLUS_RECORD_BYTES
+}
+
+/// Write an `EmfPlusObject` (`0x4008`) record (splitting across continued records
+/// when `data.len() > limit`). `limit` must satisfy `limit > 4 && (limit & 3) == 0`.
+pub fn rec_emit_object_bytes_limited(
+    mut r: Recorder,
+    obj_flags: u16,
+    data: [u8],
+    limit: u64,
+) fails { StatusErr } {
+    let len = data.len()
+    if len <= limit {
+        let off = rec_alloc_plus(mut r, 0x4008u16, obj_flags, len)?
+        for i in 0u64..len { r.bytes[off + i] = data[i] }
+        return
+    }
+    if len > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let chunk = limit - 4u64
+    let continued = div_ceil64(len - limit, chunk)
+    let prefix = continued * (PLUS_RECORD_BYTES + 4u64) + PLUS_RECORD_BYTES
+    let padded = (len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let total = prefix + padded
+    let start = r.bytes.len()
+    let tail = PLUS_RECORD_BYTES + EMR_EOF_BYTES
+    if start + total + tail > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    vec_resize_u8(mut r.bytes, start + total, 0u8)?
+    let stride = PLUS_RECORD_BYTES + limit
+    for i in 0u64..continued {
+        let src_off = i * chunk
+        let dst = start + i * stride
+        write_plus_record_header(mut r.bytes, dst, stride, 0x4008u16, 0x8000u16 | obj_flags, limit)
+        wr_le_u32(mut r.bytes, dst + PLUS_RECORD_BYTES, len.to_u32())
+        for k in 0u64..chunk { r.bytes[dst + PLUS_RECORD_BYTES + 4u64 + k] = data[src_off + k] }
+    }
+    let rem_off = continued * chunk
+    let rem_len = len - rem_off
+    let rem_sz = (start + total) - (start + continued * stride)
+    let last_dst = start + continued * stride
+    write_plus_record_header(mut r.bytes, last_dst, rem_sz, 0x4008u16, obj_flags, rem_len)
+    for k in 0u64..rem_len { r.bytes[last_dst + PLUS_RECORD_BYTES + k] = data[rem_off + k] }
+    r.records += continued.to_u32() + 1u32
+}
+
+pub fn rec_emit_object(mut r: Recorder, kind: u16, data: [u8]) -> u16 fails { StatusErr } {
+    let id = r.next_object
+    rec_emit_object_bytes_limited(mut r, (kind << 8u16) | id, data, MAX_REC_RECORD)?
+    r.next_object = (id + 1u16) % 64u16
+    id
+}
+
+pub fn rec_adjust_frame(mut r: Recorder, x: f32, y: f32) fails { StatusErr } {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    if !r.has_frame {
+        let sx = 2540.0f32 / r.device.dpi_x
+        let sy = 2540.0f32 / r.device.dpi_y
+        let b = if r.has_content {
+            [std.f32.min(x, r.content[0u64]), std.f32.min(y, r.content[1u64]), std.f32.max(x, r.content[2u64]), std.f32.max(y, r.content[3u64])]
+        } else {
+            [x, y, x, y]
+        }
+        let _ = checked_frame4([
+            std.f32.floor(b[0u64] * sx),
+            std.f32.floor(b[1u64] * sy),
+            std.f32.ceil(b[2u64] * sx),
+            std.f32.ceil(b[3u64] * sy),
+        ])?
+        r.has_content = true
+        r.content = b
+    }
+}
+
+priv fn rec_frame_rect(r: Recorder) -> [i32; 4] fails { StatusErr } {
+    if r.has_frame { return r.frame }
+    let sx = 2540.0f32 / r.device.dpi_x
+    let sy = 2540.0f32 / r.device.dpi_y
+    let c = if r.has_content { r.content } else { [0.0f32, 0.0f32, -1.0f32, -1.0f32] }
+    checked_frame4([
+        std.f32.floor(c[0u64] * sx),
+        std.f32.floor(c[1u64] * sy),
+        std.f32.ceil(c[2u64] * sx),
+        std.f32.ceil(c[3u64] * sy),
+    ])?
+}
+
+priv fn rec_seal(move bytes: Vec<u8>, frame: [i32; 4], records: u32) -> Vec<u8> fails { StatusErr } {
+    let at = bytes.len()
+    let end = at + PLUS_RECORD_BYTES
+    let size = end + EMR_EOF_BYTES
+    vec_resize_u8(mut bytes, size, 0u8)?
+    write_plus_record_header(mut bytes, at, PLUS_RECORD_BYTES, 0x4002u16, 0u16, 0u64)
+    wr_le_words(mut bytes, end, [14u32, EMR_EOF_BYTES.to_u32(), 0u32, 16u32, EMR_EOF_BYTES.to_u32()])
+    wr_le_words(mut bytes, 24u64, [frame[0u64].cast_unsigned(), frame[1u64].cast_unsigned(), frame[2u64].cast_unsigned(), frame[3u64].cast_unsigned()])
+    wr_le_words(mut bytes, 48u64, [size.to_u32(), records + 2u32])
+    move bytes
+}
+
+priv fn recorder_new(
+    dev: RecDevice,
+    kind: u32,
+    has_frame: bool,
+    frame: [i32; 4],
+    desc: [u16],
+) -> Recorder fails { StatusErr } {
+    let size = (EMR_HEADER_BYTES + desc.len() * 2u64 + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    let bytes = zero_vec(size)?
+    wr_le_words(mut bytes, 0u64, [1u32, size.to_u32(), 0u32, 0u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32])
+    wr_le_words(mut bytes, 40u64, [0x464D_4520u32, 0x0001_0000u32])
+    wr_le_u32(mut bytes, 56u64, 1u32)
+    if !desc.is_empty() {
+        wr_le_words(mut bytes, 60u64, [desc.len().to_u32(), EMR_HEADER_BYTES.to_u32()])
+        for i in 0u64..desc.len() { wr_le_u16(mut bytes, EMR_HEADER_BYTES + i * 2u64, desc[i]) }
+    }
+    let .Some(ux) = checked_mul_i32(dev.mm_x, 1000i32) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let .Some(uy) = checked_mul_i32(dev.mm_y, 1000i32) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    wr_le_u32(mut bytes, 72u64, dev.px_x.cast_unsigned())
+    wr_le_u32(mut bytes, 76u64, dev.px_y.cast_unsigned())
+    wr_le_u32(mut bytes, 80u64, dev.mm_x.cast_unsigned())
+    wr_le_u32(mut bytes, 84u64, dev.mm_y.cast_unsigned())
+    wr_le_u32(mut bytes, 100u64, ux.cast_unsigned())
+    wr_le_u32(mut bytes, 104u64, uy.cast_unsigned())
+    let r = Recorder {
+        owner: 0u64
+        kind
+        phase: .Created
+        stream: .None
+        device: dev
+        has_frame
+        frame
+        has_content: false
+        content: [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        bytes: move bytes
+        records: 1u32
+        next_object: 0u16
+        interpolation_recorded: false
+        state: GraphicsState.default_state()
+    }
+    let off = rec_alloc_plus(mut r, 0x4001u16, 0u16, 16u64)?
+    wr_le_words(mut r.bytes, off, [GRAPHICS_VERSION, dev.flags, dev.log_x.cast_unsigned(), dev.log_y.cast_unsigned()])
+    move r
+}
+
+pub fn rec_interpolation(mut r: Recorder, mode: i32) fails { StatusErr } {
+    if !r.interpolation_recorded || r.state.interpolation_mode != mode {
+        let _ = rec_alloc_plus(mut r, 0x4021u16, (mode & 0xFFFFi32).to_u16(), 0u64)?
+        r.interpolation_recorded = true
+    }
+}
+
+priv fn clips_equal(a: Option<Vec<GdiRect>>, b: Option<Vec<GdiRect>>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(va) => match b {
+            .None => false
+            .Some(vb) => {
+                if va.len() != vb.len() { return false }
+                for i in 0u64..va.len() {
+                    let ra = va[i]
+                    let rb = vb[i]
+                    if ra.left != rb.left || ra.top != rb.top || ra.right != rb.right || ra.bottom != rb.bottom {
+                        return false
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+pub fn rec_sync_state(mut r: Recorder, st: GraphicsState) fails { StatusErr } {
+    if !clips_equal(r.state.clip, st.clip) {
+        match st.clip {
+            .None => { let _ = rec_alloc_plus(mut r, 0x4031u16, 0u16, 0u64)? }
+            .Some(rs) => {
+                if rs.len() <= 1u64 {
+                    let rf = if rs.len() == 1u64 {
+                        let rc = rs[0u64]
+                        GpRectF {
+                            x: rc.left.to_f32()
+                            y: rc.top.to_f32()
+                            width: (rc.right.to_i64() - rc.left.to_i64()).to_f32()
+                            height: (rc.bottom.to_i64() - rc.top.to_i64()).to_f32()
+                        }
+                    } else {
+                        GpRectF.default()
+                    }
+                    let off = rec_alloc_plus(mut r, 0x4032u16, 0u16, 16u64)?
+                    wr_le_words(mut r.bytes, off, [std.f32.to_bits(rf.x), std.f32.to_bits(rf.y), std.f32.to_bits(rf.width), std.f32.to_bits(rf.height)])
+                } else {
+                    if rs.len() > MAX_REC_VERTICES / 4u64 { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+                    let path = GpPathData.new(0i32)
+                    for i in 0u64..rs.len() {
+                        let rc = rs[i]
+                        let x = rc.left.to_f32()
+                        let y = rc.top.to_f32()
+                        let w = (rc.right.to_i64() - rc.left.to_i64()).to_f32()
+                        let h = (rc.bottom.to_i64() - rc.top.to_i64()).to_f32()
+                        path.entries.push(GpVertex { x, y, kind: 0u8 })
+                        path.entries.push(GpVertex { x: x + w, y, kind: 1u8 })
+                        path.entries.push(GpVertex { x: x + w, y: y + h, kind: 1u8 })
+                        path.entries.push(GpVertex { x, y: y + h, kind: 0x81u8 })
+                    }
+                    let id = rec_emit_path(mut r, path)?
+                    let _ = rec_alloc_plus(mut r, 0x4033u16, id, 0u64)?
+                }
+            }
+        }
+    }
+    if st.origin_x != r.state.origin_x || st.origin_y != r.state.origin_y {
+        let off = rec_alloc_plus(mut r, 0x401Du16, 0u16, 8u64)?
+        wr_le_words(mut r.bytes, off, [st.origin_x.cast_unsigned(), st.origin_y.cast_unsigned()])
+    }
+    if st.smoothing_mode != r.state.smoothing_mode {
+        let m = st.smoothing_mode
+        let aa = if m == 0i32 || m == 1i32 || m == 3i32 { 0u16 } else { 1u16 }
+        let flags = (((m & 0xFFFFi32).to_u16()) << 1u16) | aa
+        let _ = rec_alloc_plus(mut r, 0x401Eu16, flags, 0u64)?
+    }
+    if st.text_hint != r.state.text_hint {
+        let _ = rec_alloc_plus(mut r, 0x401Fu16, (st.text_hint & 0xFFFFu32).to_u16(), 0u64)?
+    }
+    if st.text_contrast != r.state.text_contrast {
+        if st.text_contrast > 0x0FFFu32 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+        let _ = rec_alloc_plus(mut r, 0x4020u16, st.text_contrast.to_u16(), 0u64)?
+    }
+    if st.interpolation_mode != r.state.interpolation_mode {
+        rec_interpolation(mut r, st.interpolation_mode)?
+    }
+    if st.pixel_offset != r.state.pixel_offset {
+        if st.pixel_offset < -1i32 || st.pixel_offset > 255i32 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+        let _ = rec_alloc_plus(mut r, 0x4022u16, (st.pixel_offset & 0xFFFFi32).to_u16(), 0u64)?
+    }
+    if st.compositing_mode != r.state.compositing_mode {
+        let _ = rec_alloc_plus(mut r, 0x4023u16, (st.compositing_mode & 0xFFFFu32).to_u16(), 0u64)?
+    }
+    if st.quality != r.state.quality {
+        if st.quality < -1i32 || st.quality > 255i32 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+        let _ = rec_alloc_plus(mut r, 0x4024u16, (st.quality & 0xFFFFi32).to_u16(), 0u64)?
+    }
+    r.state = clone_graphics_state(st)
+}
+
+@derive(Copy)
+priv enum RecSink {
+    File(u64)
+    Stream(u64)
+}
+
+priv fn retain_rec_sink(
+    mut s: GdipCoreState,
+    sink: RecSink,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    match sink {
+        .File(va) => {
+            if va == 0u64 { return .None }
+            let .Some(slot) = alloc_scratch(mut s, 8u64) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+            let st = gdip_create_stream_on_file(va, 0x4000_0000u32, slot)
+            let stream = guest_rd_u64(slot) ?? 0u64
+            free_scratch(mut s, slot)
+            if st != STATUS_OK { fail StatusErr { status: st } }
+            .Some(stream)
+        }
+        .Stream(stream) => {
+            let _ = com_method_target(stream, 2u64)?
+            let _ = com_method_target(stream, 4u64)?
+            let _ = com_invoke4(stream, 1u64, 0u64, 0u64, 0u64)?
+            .Some(stream)
+        }
+    }
+}
+
+priv fn read_rec_description(ptr: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    if ptr == 0u64 { return Vec.new() }
+    if !guest_buf_ok(ptr, 1u64, 2u64, false) { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    if (guest_rd_u16(ptr) ?? 0u16) == 0u16 { return Vec.new() }
+    let .Some(desc) = read_guest_filename_units(ptr) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    desc.push(0u16)
+    desc.push(0u16)
+    move desc
+}
+
+priv fn alloc_recorder_id(mut s: GdipCoreState) -> u32 {
+    let id = if s.next_recorder_id == 0u32 { 1u32 } else { s.next_recorder_id }
+    while s.recorders.contains(id) {
+        id = wrap_add_u32(id, 1u32)
+        if id == 0u32 { id = 1u32 }
+    }
+    let next = wrap_add_u32(id, 1u32)
+    s.next_recorder_id = if next == 0u32 { 1u32 } else { next }
+    id
+}
+
+priv fn recording_begin(
+    mut s: GdipCoreState,
+    sink: RecSink,
+    hdc: u64,
+    kind: u32,
+    frame_va: u64,
+    frame_is_int: bool,
+    unit: u32,
+    desc_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if hdc == 0u64 || kind < 3u32 || kind > 5u32 || !guest_buf_ok(out_va, 1u64, 8u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if sink is .Stream(sv) && sv == 0u64 { return STATUS_INVALID_PARAMETER }
+    let res = try {
+        let dev = device_query(hdc)?
+        let has_frame = false
+        let frame = [0i32, 0i32, 0i32, 0i32]
+        if frame_va != 0u64 {
+            if !guest_buf_ok(frame_va, 16u64, 1u64, false) { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+            let rf = if frame_is_int {
+                GpRectF {
+                    x: (guest_rd_i32(frame_va) ?? 0i32).to_f32()
+                    y: (guest_rd_i32(frame_va + 4u64) ?? 0i32).to_f32()
+                    width: (guest_rd_i32(frame_va + 8u64) ?? 0i32).to_f32()
+                    height: (guest_rd_i32(frame_va + 12u64) ?? 0i32).to_f32()
+                }
+            } else {
+                GpRectF {
+                    x: guest_rd_f32(frame_va) ?? 0.0f32
+                    y: guest_rd_f32(frame_va + 4u64) ?? 0.0f32
+                    width: guest_rd_f32(frame_va + 8u64) ?? 0.0f32
+                    height: guest_rd_f32(frame_va + 12u64) ?? 0.0f32
+                }
+            }
+            frame = device_frame(dev, rf, unit)?
+            has_frame = true
+        }
+        let desc = read_rec_description(desc_va)?
+        let rec = recorder_new(dev, kind, has_frame, frame, desc.view_of())?
+        rec.stream = retain_rec_sink(mut s, sink)?
+        if !GdiplusCoreHost.is_initialized() || !guest_buf_ok(out_va, 1u64, 8u64, true) {
+            if rec.stream is .Some(st) { com_release(st) }
+            if GdiplusCoreHost.is_initialized() {
+                fail StatusErr { status: STATUS_INVALID_PARAMETER }
+            }
+            fail StatusErr { status: STATUS_GDIPLUS_NOT_INITIALIZED }
+        }
+        let rid = alloc_recorder_id(mut s)
+        s.recorders.insert(rid, move rec)
+        let initial = GpRectF { x: 0.0f32, y: 0.0f32, width: 1.0f32, height: 1.0f32 }
+        let mf = GdiplusCoreHost.metafile_begin_recording(rid, kind, initial, dev.dpi_x, dev.dpi_y, dev.log_x, dev.log_y, dev.flags)
+        if mf.status != STATUS_OK {
+            recording_abandon(mut s, rid)
+            fail StatusErr { status: mf.status }
+        }
+        let .Some(r2) = s.recorders.remove(rid) else { fail StatusErr { status: STATUS_WRONG_STATE } }
+        if r2.phase != .Created {
+            s.recorders.insert(rid, move r2)
+            fail StatusErr { status: STATUS_WRONG_STATE }
+        }
+        r2.owner = mf.handle
+        s.recorders.insert(rid, move r2)
+        let _ = guest_wr_u64(out_va, mf.handle)
+    }
+    match res {
+        .Ok(_) => STATUS_OK
+        .Err(e) => e.status
+    }
+}
+
+pub fn gdip_record_metafile(mut s: GdipCoreState, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    recording_begin(mut s, .File(0u64), hdc, kind, frame, false, unit, desc, out)
+}
+
+pub fn gdip_record_metafile_i(mut s: GdipCoreState, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    recording_begin(mut s, .File(0u64), hdc, kind, frame, true, unit, desc, out)
+}
+
+pub fn gdip_record_metafile_filename(mut s: GdipCoreState, filename: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    recording_begin(mut s, .File(filename), hdc, kind, frame, false, unit, desc, out)
+}
+
+pub fn gdip_record_metafile_filename_i(mut s: GdipCoreState, filename: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    recording_begin(mut s, .File(filename), hdc, kind, frame, true, unit, desc, out)
+}
+
+pub fn gdip_record_metafile_stream(mut s: GdipCoreState, stream: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    recording_begin(mut s, .Stream(stream), hdc, kind, frame, false, unit, desc, out)
+}
+
+pub fn gdip_record_metafile_stream_i(mut s: GdipCoreState, stream: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    recording_begin(mut s, .Stream(stream), hdc, kind, frame, true, unit, desc, out)
+}
+
+/// Abandon and remove recorder `rid`, releasing any retained output `IStream`.
+pub fn recording_abandon(mut s: GdipCoreState, rid: u32) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if s.recorders.remove(rid) is .Some(r) {
+        if r.stream is .Some(st) { com_release(st) }
+    }
+}
+
+pub fn recording_clear_all(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let keys = s.recorders.keys_view()
+    let ids: Vec<u32> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() { ids.push(keys[i]) }
+    let streams: Vec<u64> = Vec.new()
+    for i in 0u64..ids.len() {
+        if s.recorders.remove(ids[i]) is .Some(r) {
+            if r.stream is .Some(st) { streams.push(st) }
+        }
+    }
+    for i in 0u64..streams.len() { com_release(streams[i]) }
+}
+
+/// Transition a `Created` recorder owned by `metafile` into `Drawing` phase and
+/// return its initial logical DPI `(dpi_x, dpi_y)`.
+pub fn recording_open_graphics(mut s: GdipCoreState, metafile: u64, rid: u32) -> Option<(f32, f32)> {
+    let .Some(r) = s.recorders.remove(rid) else { return .None }
+    if r.phase != .Created || r.owner != metafile {
+        s.recorders.insert(rid, move r)
+        return .None
+    }
+    r.phase = .Drawing
+    let dpi = (r.device.log_x.to_f32(), r.device.log_y.to_f32())
+    s.recorders.insert(rid, move r)
+    .Some(dpi)
+}
+
+pub fn recording_frame_bounds(s: GdipCoreState, rid: u32) -> Option<GdiRect> {
+    let .Some(r) = s.recorders.get_view(rid) else { return .None }
+    if !r.has_frame { return .None }
+    let sx = r.device.dpi_x / 2540.0f32
+    let sy = r.device.dpi_y / 2540.0f32
+    .Some(GdiRect {
+        left: std.f32.round(r.frame[0u64].to_f32() * sx).to_i32_sat()
+        top: std.f32.round(r.frame[1u64].to_f32() * sy).to_i32_sat()
+        right: std.f32.round(r.frame[2u64].to_f32() * sx).to_i32_sat()
+        bottom: std.f32.round(r.frame[3u64].to_f32() * sy).to_i32_sat()
+    })
+}
+
+pub fn recording_bounds(s: GdipCoreState, rid: u32) -> GdiRect {
+    recording_frame_bounds(s, rid) ?? GdiRect {
+        left: -0x0040_0000i32, top: -0x0040_0000i32, right: 0x0040_0000i32, bottom: 0x0040_0000i32,
+    }
+}
+
+/// Snapshot a live `EmfOnly` recorder without closing it or flushing its stream.
+pub fn recording_snapshot(mut s: GdipCoreState, rid: u32) -> Vec<u8> needs { GdiplusCoreHost } fails { StatusErr } {
+    let (owner, sealed) = match s.recorders.get_view(rid) {
+        .None => fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        .Some(r) => {
+            if r.kind != 3u32 || r.phase == .Closed {
+                fail StatusErr { status: STATUS_INVALID_PARAMETER }
+            }
+            let frame = rec_frame_rect(r)?
+            let copy = r.bytes.clone()
+            let sealed = rec_seal(move copy, frame, r.records)?
+            (r.owner, move sealed)
+        }
+    }
+    recording_legacy_output(owner, 3u32, move sealed)?
+}
+
+/// Finalize a `Drawing` recorder (called from `GdipDeleteGraphics`), generating
+/// down-level GDI output if needed, writing to its stream, and releasing the stream.
+pub fn recording_finish(mut s: GdipCoreState, rid: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let .Some(r) = s.recorders.remove(rid) else { return STATUS_INVALID_PARAMETER }
+    if r.phase != .Drawing {
+        s.recorders.insert(rid, move r)
+        return STATUS_INVALID_PARAMETER
+    }
+    let owner = r.owner
+    let stream = r.stream
+    let kind = r.kind
+    let records = r.records
+    let frame_res = try rec_frame_rect(r)
+    let raw = move r.bytes
+    let res = try {
+        let frame = frame_res?
+        let sealed = rec_seal(move raw, frame, records)?
+        let data = recording_legacy_output(owner, kind, move sealed)?
+        let written_res: Result<(), StatusErr> = match stream {
+            .None => .Ok(())
+            .Some(st_ptr) => try write_stream_all(mut s, st_ptr, data.view_of())
+        }
+        let fin_st = GdiplusCoreHost.metafile_finish_recording(owner, move data)
+        written_res?
+        if fin_st != STATUS_OK { fail StatusErr { status: fin_st } }
+    }
+    if stream is .Some(st_ptr) { com_release(st_ptr) }
+    match res {
+        .Ok(_) => STATUS_OK
+        .Err(e) => e.status
+    }
+}
+
+/// `GpStatus GdipComment(GpGraphics *graphics, UINT sizeData, GDIPCONST BYTE *data)` (ordinal 63).
+pub fn gdip_comment(
+    mut s: GdipCoreState,
+    graphics: u64,
+    size: u32,
+    bytes_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    let .Some(gs) = GdiplusCoreHost.graphics_get_state(graphics) else { return STATUS_INVALID_PARAMETER }
+    let len = size.to_u64()
+    if len > MAX_REC_RECORD { return STATUS_OUT_OF_MEMORY }
+    if len == 0u64 || !guest_buf_ok(bytes_va, len, 1u64, false) { return STATUS_INVALID_PARAMETER }
+    if !gs.is_recording || gs.recorder_id == 0u32 { return STATUS_INVALID_PARAMETER }
+    let .Some(payload) = guest_read_vec(bytes_va, len) else { return STATUS_INVALID_PARAMETER }
+    let .Some(r) = s.recorders.remove(gs.recorder_id) else { return STATUS_INVALID_PARAMETER }
+    if r.phase != .Drawing {
+        s.recorders.insert(gs.recorder_id, move r)
+        return STATUS_INVALID_PARAMETER
+    }
+    let cp = rec_checkpoint(r)
+    let res = try {
+        rec_sync_state(mut r, gs.state)?
+        if r.kind == 3u32 {
+            if len > MAX_REC_RECORD - 4u64 { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+            if len >= 4u64 && payload[0u64] == 0x45u8 && payload[1u64] == 0x4Du8 && payload[2u64] == 0x46u8 && payload[3u64] == 0x2Bu8 {
+                fail StatusErr { status: STATUS_INVALID_PARAMETER }
+            }
+        }
+        let off = rec_alloc_plus(mut r, 0x4003u16, 0u16, len)?
+        for i in 0u64..len { r.bytes[off + i] = payload[i] }
+    }
+    if res is .Err(e) {
+        rec_restore(mut r, move cp)
+        s.recorders.insert(gs.recorder_id, move r)
+        return e.status
+    }
+    s.recorders.insert(gs.recorder_id, move r)
+    STATUS_OK
+}

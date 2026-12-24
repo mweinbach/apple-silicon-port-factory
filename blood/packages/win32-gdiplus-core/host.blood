@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Decoupled host hook service (`GdiplusCoreHost`) and DTOs bridging
+/// `win32_gdiplus_core` to `win32_gdiplus`, sibling `win32_gdiplus_{b,c}`,
+/// `win32_gdi32`, `win32_user32`, `shcore`, VFS, and image codecs without
+/// cross-package dependency cycles or dual-`LazyCell` borrow conflicts.
+///
+/// The default `GdiplusCoreHost.Unavailable` layer is strictly fail-closed:
+/// it reports uninitialized/absent/error for every external operation and
+/// never fabricates handles or success.
+namespace win32_gdiplus_core
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostStatusHandle {
+    pub status: u32 = STATUS_GENERIC_ERROR
+    pub handle: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostStatusU32 {
+    pub status: u32 = STATUS_GENERIC_ERROR
+    pub value: u32 = 0u32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostImageInfo {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub format: u32 = 0u32
+    pub is_bitmap: bool = false
+}
+
+@derive(Show)
+pub enum ImageLookup {
+    NotFound
+    Locked
+    Bitmap(ImageSnapshot)
+    Metafile
+}
+
+@derive(Show)
+pub struct HostEncodingFrame {
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub xres: f32
+    pub yres: f32
+    /// Top-down straight `RGBA8` pixels (`width * height * 4` bytes).
+    pub rgba: Vec<u8>
+    pub props: ImagePropsSummary
+}
+
+@derive(Show)
+pub enum HostEncodingFrameResult {
+    Ok(HostEncodingFrame)
+    Err(u32)
+}
+
+@derive(Show)
+pub struct HostGraphicsSnapshot {
+    pub state: GraphicsState
+    pub is_recording: bool
+    /// Non-zero dense `u32` ID of the owning `Recorder` in `GdipCoreState`.
+    pub recorder_id: u32
+    pub target_bounds: GdiRect
+    pub dpi_x: f32
+    pub dpi_y: f32
+}
+
+@derive(Show)
+pub struct HostMetafileSnapshot {
+    pub kind: u32
+    pub bounds: GpRectF
+    pub xres: f32
+    pub yres: f32
+    /// Non-zero dense `u32` ID when this metafile is still actively recording.
+    pub recorder_id: u32
+    /// Closed enhanced EMF/EMF+ byte stream (`None` when unavailable).
+    pub enhanced: Option<Vec<u8>>
+    /// `GpStatus` to return when `enhanced` is `None`.
+    pub enhanced_status: u32
+}
+
+@derive(Show)
+pub struct HostFontInfo {
+    pub family_name: str
+    pub size: f32
+    pub style: i32
+    pub unit: u32
+}
+
+@derive(Show)
+pub enum HostFontInfoResult {
+    Ok(HostFontInfo)
+    Err(u32)
+}
+
+@derive(Show)
+pub enum HostPathResult {
+    Ok(GpPathData)
+    Err(u32)
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostDibHeader {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub bpp: u32 = 0u32
+}
+
+@derive(Eq, Show)
+pub struct HostDibData {
+    pub bytes: Vec<u8>
+    /// 3 channel masks (`BI_BITFIELDS` 16bpp) or `1 << bpp` `RGBQUAD` entries (`bpp <= 8`).
+    pub extra: Vec<u32>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostDibSection {
+    pub hbm: u64 = 0u64
+    pub bits_va: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct HostBgraBitmap {
+    pub width: u32
+    pub height: u32
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostIconInfo {
+    pub f_icon: i32 = 0i32
+    pub hbm_mask: u64 = 0u64
+    pub hbm_color: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct HostBoundsResult {
+    pub status: u32 = 0u32
+    pub rect: GdiRect = GdiRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PathPolicy {
+    Allowed
+    Invalid
+    Denied
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostFileOpenResult {
+    Ok(u32)
+    Err(u32)
+}
+
+@derive(Show)
+pub struct HostWicFrame {
+    pub width: u32
+    pub height: u32
+    pub stride: u32
+    pub bpp: u32
+    pub pixels: Vec<u8>
+    pub palette: Vec<u32>
+    pub dpi_x: f64
+    pub dpi_y: f64
+}
+
+@derive(Eq, Show)
+pub enum HostBytesResult {
+    Ok(Vec<u8>)
+    Err(u32)
+}
+
+/// Host bridge service for `win32_gdiplus_core`.
+pub service GdiplusCoreHost default GdiplusCoreHost.Unavailable {
+    // Lifecycle & guest memory / callback boundary
+    fn is_initialized() -> bool
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn heap_alloc_size(ptr: u64) -> Option<u64>
+    fn is_valid_callback(target: u64) -> bool
+    fn call_guest5(target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<u64>
+
+    // Shared GDI+ object tables (win32_gdiplus / siblings)
+    fn get_matrix(handle: u64) -> Option<Matrix6>
+    fn image_exists(handle: u64) -> bool
+    fn image_info(handle: u64) -> Option<HostImageInfo>
+    fn image_snapshot(handle: u64) -> ImageLookup
+    fn insert_bitmap(move spec: NewBitmapSpec) -> u64
+    fn create_bitmap_from_scan0(width: i32, height: i32, stride: i32, format: u32, scan0: u64) -> HostStatusHandle
+    fn set_image_palette(handle: u64, palette: GpPalette) -> u32
+    fn dispose_image(handle: u64) -> u32
+    fn encoding_frame(handle: u64) -> HostEncodingFrameResult
+
+    // Graphics, metafile, playback, font, and outline bridges
+    fn graphics_get_state(graphics: u64) -> Option<HostGraphicsSnapshot>
+    fn graphics_set_state(graphics: u64, state: GraphicsState) -> u32
+    fn graphics_set_clip(graphics: u64, clip: Option<Vec<GdiRect>>) -> u32
+    fn create_graphics_from_hdc(hdc: u64) -> HostStatusHandle
+    fn get_image_graphics_context(image: u64) -> HostStatusHandle
+    fn delete_graphics(graphics: u64) -> u32
+    fn metafile_get(handle: u64) -> Option<HostMetafileSnapshot>
+    fn metafile_begin_recording(
+        recorder_id: u32,
+        kind: u32,
+        bounds: GpRectF,
+        xres: f32,
+        yres: f32,
+        logical_x: i32,
+        logical_y: i32,
+        flags: u32,
+    ) -> HostStatusHandle
+    fn metafile_finish_recording(handle: u64, move bytes: Vec<u8>) -> u32
+    fn metafile_load(move bytes: Vec<u8>) -> HostStatusHandle
+    fn metafile_create_from_emf(hemf: u64, delete_on_dispose: bool) -> HostStatusHandle
+    fn metafile_get_downlevel_limit(handle: u64) -> HostStatusU32
+    fn metafile_draw(
+        graphics: u64,
+        metafile: u64,
+        p0: GpPointF,
+        p1: GpPointF,
+        p2: GpPointF,
+        src: GpRectF,
+        unit: u32,
+    ) -> u32
+    fn playback_begin(graphics: u64, metafile: u64, src: GpRectF, p0: GpPointF, p1: GpPointF, p2: GpPointF) -> u32
+    fn playback_play(metafile: u64, record_type: u32, flags: u32, payload: [u8]) -> u32
+    fn playback_end(metafile: u64) -> u32
+    fn font_recording_info(font: u64) -> HostFontInfoResult
+    fn outline_alternate_contours(path: GpPathData) -> HostPathResult
+
+    // GDI32 bridge
+    fn gdi_get_object_type(h: u64) -> u32
+    fn gdi_get_device_caps(hdc: u64, index: i32) -> i32
+    fn gdi_create_compatible_dc(hdc: u64) -> u64
+    fn gdi_delete_dc(hdc: u64) -> bool
+    fn gdi_delete_object(h: u64) -> bool
+    fn gdi_create_halftone_palette(hdc: u64) -> u64
+    fn gdi_get_dibits_header(hbm: u64) -> Option<HostDibHeader>
+    fn gdi_get_dibits_topdown(hbm: u64, width: u32, height: u32, bpp: u32, compression: u32) -> Option<HostDibData>
+    fn gdi_create_dib_section_32(width: i32, height: i32) -> Option<HostDibSection>
+    fn gdi_create_bitmap_1bpp(width: i32, height: i32, data: [u8]) -> u64
+    fn gdi_get_palette_entries(hpal: u64, max_count: u32) -> Option<Vec<u32>>
+    fn gdi_copy_bitmap_bgra_opaque(hbm: u64) -> Option<HostBgraBitmap>
+    fn gdi_get_bitmap_bits(hbm: u64, count: u32) -> Option<Vec<u8>>
+    fn gdi_set_enh_metafile_bits(bytes: [u8]) -> u64
+    fn gdi_delete_enh_metafile(hemf: u64) -> bool
+    fn gdi_get_bounds_rect(hdc: u64) -> HostBoundsResult
+    fn gdi_set_bounds_rect(hdc: u64, rect: Option<GdiRect>, flags: u32) -> u32
+    fn gdi_lp_to_dp2(hdc: u64, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<GdiRect>
+
+    // USER32, SHCORE, VFS, and image codec bridges
+    fn user_load_bitmap_resource(instance: u64, name_va: u64) -> u64
+    fn user_get_icon_info(hicon: u64) -> Option<HostIconInfo>
+    fn user_create_icon_32(w: i32, h: i32, mask: [u8], colors: [u8]) -> u64
+    fn check_path_policy(win_path: str, write: bool) -> PathPolicy
+    fn shcore_create_stream_on_file(name_units: [u16], mode: u32, out_va: u64) -> i32
+    fn file_open_write(win_path: str) -> HostFileOpenResult
+    fn file_write_all(file_id: u32, bytes: [u8]) -> u32
+    fn file_close(file_id: u32)
+    fn wic_decode_indexed(is_png: bool, bytes: [u8]) -> Option<HostWicFrame>
+    fn wic_encode_image(
+        is_png: bool,
+        width: u32,
+        height: u32,
+        wic_fmt: u32,
+        stride: u32,
+        pixels: [u8],
+        palette: [u32],
+        xres: f64,
+        yres: f64,
+    ) -> Option<Vec<u8>>
+    fn codec_encode_frames(
+        codec_id: u32,
+        frames: [HostEncodingFrame],
+        setting_kind: u32,
+        setting_quality: f64,
+        setting_tiff: u16,
+    ) -> Option<Vec<u8>>
+    fn codec_decode_frame0(bytes: [u8]) -> Option<HostBgraBitmap>
+    fn props_postencode(codec_id: u32, frames: [HostEncodingFrame], move bytes: Vec<u8>) -> HostBytesResult
+    fn props_postencode_png(move bytes: Vec<u8>, props: ImagePropsSummary, histogram: Option<Vec<u32>>) -> HostBytesResult
+    fn props_postencode_gif(move bytes: Vec<u8>, props: ImagePropsSummary) -> HostBytesResult
+    fn props_encode_indexed_tiff(
+        width: u32,
+        height: u32,
+        depth: u32,
+        move pixels: Vec<u8>,
+        colors: [u32],
+        xres: f64,
+        yres: f64,
+        props: ImagePropsSummary,
+        compression: u16,
+    ) -> HostBytesResult
+    fn props_check_tiff_compression(bytes: [u8], frame_count: u64, expected: u16) -> u32
+}
+
+/// Strictly fail-closed default `GdiplusCoreHost` layer.
+pub layer GdiplusCoreHost.Unavailable: GdiplusCoreHost {
+    fn is_initialized() -> bool { false }
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn heap_alloc_size(_ptr: u64) -> Option<u64> { .None }
+    fn is_valid_callback(_target: u64) -> bool { false }
+    fn call_guest5(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> Option<u64> { .None }
+
+    fn get_matrix(_handle: u64) -> Option<Matrix6> { .None }
+    fn image_exists(_handle: u64) -> bool { false }
+    fn image_info(_handle: u64) -> Option<HostImageInfo> { .None }
+    fn image_snapshot(_handle: u64) -> ImageLookup { .NotFound }
+    fn insert_bitmap(move _spec: NewBitmapSpec) -> u64 { 0u64 }
+    fn create_bitmap_from_scan0(_w: i32, _h: i32, _s: i32, _f: u32, _p: u64) -> HostStatusHandle {
+        HostStatusHandle { status: STATUS_GENERIC_ERROR, handle: 0u64 }
+    }
+    fn set_image_palette(_handle: u64, _palette: GpPalette) -> u32 { STATUS_INVALID_PARAMETER }
+    fn dispose_image(_handle: u64) -> u32 { STATUS_GENERIC_ERROR }
+    fn encoding_frame(_handle: u64) -> HostEncodingFrameResult { .Err(STATUS_INVALID_PARAMETER) }
+
+    fn graphics_get_state(_graphics: u64) -> Option<HostGraphicsSnapshot> { .None }
+    fn graphics_set_state(_graphics: u64, _state: GraphicsState) -> u32 { STATUS_INVALID_PARAMETER }
+    fn graphics_set_clip(_graphics: u64, _clip: Option<Vec<GdiRect>>) -> u32 { STATUS_INVALID_PARAMETER }
+    fn create_graphics_from_hdc(_hdc: u64) -> HostStatusHandle {
+        HostStatusHandle { status: STATUS_GENERIC_ERROR, handle: 0u64 }
+    }
+    fn get_image_graphics_context(_image: u64) -> HostStatusHandle {
+        HostStatusHandle { status: STATUS_GENERIC_ERROR, handle: 0u64 }
+    }
+    fn delete_graphics(_graphics: u64) -> u32 { STATUS_GENERIC_ERROR }
+    fn metafile_get(_handle: u64) -> Option<HostMetafileSnapshot> { .None }
+    fn metafile_begin_recording(
+        _rid: u32, _k: u32, _b: GpRectF, _xr: f32, _yr: f32, _lx: i32, _ly: i32, _fl: u32,
+    ) -> HostStatusHandle {
+        HostStatusHandle { status: STATUS_GENERIC_ERROR, handle: 0u64 }
+    }
+    fn metafile_finish_recording(_handle: u64, move _bytes: Vec<u8>) -> u32 { STATUS_GENERIC_ERROR }
+    fn metafile_load(move _bytes: Vec<u8>) -> HostStatusHandle {
+        HostStatusHandle { status: STATUS_GENERIC_ERROR, handle: 0u64 }
+    }
+    fn metafile_create_from_emf(_hemf: u64, _del: bool) -> HostStatusHandle {
+        HostStatusHandle { status: STATUS_GENERIC_ERROR, handle: 0u64 }
+    }
+    fn metafile_get_downlevel_limit(_handle: u64) -> HostStatusU32 {
+        HostStatusU32 { status: STATUS_GENERIC_ERROR, value: 0u32 }
+    }
+    fn metafile_draw(_g: u64, _m: u64, _p0: GpPointF, _p1: GpPointF, _p2: GpPointF, _s: GpRectF, _u: u32) -> u32 {
+        STATUS_NOT_IMPLEMENTED
+    }
+    fn playback_begin(_g: u64, _m: u64, _s: GpRectF, _p0: GpPointF, _p1: GpPointF, _p2: GpPointF) -> u32 {
+        STATUS_NOT_IMPLEMENTED
+    }
+    fn playback_play(_m: u64, _ty: u32, _fl: u32, _p: [u8]) -> u32 { STATUS_NOT_IMPLEMENTED }
+    fn playback_end(_m: u64) -> u32 { STATUS_OK }
+    fn font_recording_info(_font: u64) -> HostFontInfoResult { .Err(STATUS_INVALID_PARAMETER) }
+    fn outline_alternate_contours(_path: GpPathData) -> HostPathResult { .Err(STATUS_NOT_IMPLEMENTED) }
+
+    fn gdi_get_object_type(_h: u64) -> u32 { 0u32 }
+    fn gdi_get_device_caps(_hdc: u64, _index: i32) -> i32 { 0i32 }
+    fn gdi_create_compatible_dc(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_delete_dc(_hdc: u64) -> bool { false }
+    fn gdi_delete_object(_h: u64) -> bool { false }
+    fn gdi_create_halftone_palette(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_get_dibits_header(_hbm: u64) -> Option<HostDibHeader> { .None }
+    fn gdi_get_dibits_topdown(_hbm: u64, _w: u32, _h: u32, _bpp: u32, _comp: u32) -> Option<HostDibData> { .None }
+    fn gdi_create_dib_section_32(_w: i32, _h: i32) -> Option<HostDibSection> { .None }
+    fn gdi_create_bitmap_1bpp(_w: i32, _h: i32, _data: [u8]) -> u64 { 0u64 }
+    fn gdi_get_palette_entries(_hpal: u64, _max: u32) -> Option<Vec<u32>> { .None }
+    fn gdi_copy_bitmap_bgra_opaque(_hbm: u64) -> Option<HostBgraBitmap> { .None }
+    fn gdi_get_bitmap_bits(_hbm: u64, _count: u32) -> Option<Vec<u8>> { .None }
+    fn gdi_set_enh_metafile_bits(_bytes: [u8]) -> u64 { 0u64 }
+    fn gdi_delete_enh_metafile(_hemf: u64) -> bool { false }
+    fn gdi_get_bounds_rect(_hdc: u64) -> HostBoundsResult { HostBoundsResult.default() }
+    fn gdi_set_bounds_rect(_hdc: u64, _rect: Option<GdiRect>, _flags: u32) -> u32 { 0u32 }
+    fn gdi_lp_to_dp2(_hdc: u64, _x0: i32, _y0: i32, _x1: i32, _y1: i32) -> Option<GdiRect> { .None }
+
+    fn user_load_bitmap_resource(_inst: u64, _name_va: u64) -> u64 { 0u64 }
+    fn user_get_icon_info(_hicon: u64) -> Option<HostIconInfo> { .None }
+    fn user_create_icon_32(_w: i32, _h: i32, _mask: [u8], _colors: [u8]) -> u64 { 0u64 }
+    fn check_path_policy(_win_path: str, _write: bool) -> PathPolicy { .Invalid }
+    fn shcore_create_stream_on_file(_units: [u16], _mode: u32, _out_va: u64) -> i32 { win32_abi_core.E_NOTIMPL }
+    fn file_open_write(_win_path: str) -> HostFileOpenResult { .Err(STATUS_GENERIC_ERROR) }
+    fn file_write_all(_fid: u32, _bytes: [u8]) -> u32 { STATUS_GENERIC_ERROR }
+    fn file_close(_fid: u32) {}
+    fn wic_decode_indexed(_is_png: bool, _bytes: [u8]) -> Option<HostWicFrame> { .None }
+    fn wic_encode_image(
+        _png: bool, _w: u32, _h: u32, _fmt: u32, _s: u32, _px: [u8], _pal: [u32], _xr: f64, _yr: f64,
+    ) -> Option<Vec<u8>> { .None }
+    fn codec_encode_frames(
+        _cid: u32, _frames: [HostEncodingFrame], _sk: u32, _sq: f64, _st: u16,
+    ) -> Option<Vec<u8>> { .None }
+    fn codec_decode_frame0(_bytes: [u8]) -> Option<HostBgraBitmap> { .None }
+    fn props_postencode(_cid: u32, _frames: [HostEncodingFrame], move _bytes: Vec<u8>) -> HostBytesResult {
+        .Err(STATUS_NOT_IMPLEMENTED)
+    }
+    fn props_postencode_png(move _bytes: Vec<u8>, _props: ImagePropsSummary, _hist: Option<Vec<u32>>) -> HostBytesResult {
+        .Err(STATUS_NOT_IMPLEMENTED)
+    }
+    fn props_postencode_gif(move _bytes: Vec<u8>, _props: ImagePropsSummary) -> HostBytesResult {
+        .Err(STATUS_NOT_IMPLEMENTED)
+    }
+    fn props_encode_indexed_tiff(
+        _w: u32, _h: u32, _d: u32, move _px: Vec<u8>, _col: [u32], _xr: f64, _yr: f64, _pr: ImagePropsSummary, _c: u16,
+    ) -> HostBytesResult {
+        .Err(STATUS_NOT_IMPLEMENTED)
+    }
+    fn props_check_tiff_compression(_bytes: [u8], _fc: u64, _exp: u16) -> u32 { STATUS_NOT_IMPLEMENTED }
+}

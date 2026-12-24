@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/conversion.rs, adapted from
+// Wine 12.0-rc2 include/gdiplusflat.h and dlls/gdiplus/{metafile.c,
+// tests/metafile.c}.
+// Copyright (C) 2011 Vincent Povirk for CodeWeavers and the Wine authors.
+
+/// `GdipConvertToEmfPlus`, `GdipConvertToEmfPlusToFile`, and
+/// `GdipConvertToEmfPlusToStream`.
+namespace win32_gdiplus_core
+
+priv const CONV_EMF_PLUS_ONLY: u32 = 4u32
+priv const CONV_EMF_PLUS_DUAL: u32 = 5u32
+
+@derive(Copy)
+priv enum ConvOutput {
+    Memory
+    File(u64)
+    Stream(u64)
+}
+
+@derive(Copy)
+priv struct EmfLayout {
+    header: u64
+    eof: u64
+    has_plus_eof: bool
+    plus_eof: u64
+}
+
+priv fn conv_output_valid(out: ConvOutput) -> bool {
+    match out {
+        .Memory => true
+        .File(va) => va != 0u64
+        .Stream(h) => h != 0u64
+    }
+}
+
+priv fn conv_output_save(
+    mut s: GdipCoreState,
+    out: ConvOutput,
+    bytes: [u8],
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let is_file = out is .File(_)
+    let stream = match out {
+        .Memory => return ()
+        .File(name_va) => {
+            let .Some(slot) = alloc_scratch(mut s, 8u64) else {
+                fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+            }
+            let st = gdip_create_stream_on_file(name_va, 0x4000_0000u32, slot)
+            let h = guest_rd_u64(slot) ?? 0u64
+            free_scratch(mut s, slot)
+            if st != STATUS_OK { fail StatusErr { status: st } }
+            h
+        }
+        .Stream(h) => h
+    }
+    let res = try write_stream_all(mut s, stream, bytes)
+    if is_file { com_release(stream) }
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn conv_reference_state(graphics: u64) -> GraphicsState needs { GdiplusCoreHost } fails { StatusErr } {
+    let .Some(snap) = GdiplusCoreHost.graphics_get_state(graphics) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let st = move snap.state
+    st.clip = .None
+    st.world_transform = Matrix6.identity()
+    st.page_scale = 1.0f32
+    st.page_unit = UNIT_PIXEL
+    move st
+}
+
+priv fn conv_layout(bytes: [u8], is_plus: bool) -> EmfLayout fails { StatusErr } {
+    let (ty0, _r0_start, r0_end) = emf_next_record(bytes, 0u64)?
+    if ty0 != EMR_HEADER || r0_end < 88u64 {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    let pos = r0_end
+    let has_plus_eof = false
+    let plus_eof = 0u64
+    let groups = 0u64
+    while pos < bytes.len() {
+        let at = pos
+        let (ty, _rs, re) = emf_next_record(bytes, pos)?
+        let item_len = re - at
+        pos = re
+        if ty == EMR_EOF {
+            if pos != bytes.len() || item_len < 20u64 || is_plus != has_plus_eof || groups != 0u64 {
+                fail StatusErr { status: STATUS_GENERIC_ERROR }
+            }
+            return EmfLayout { header: r0_end, eof: at, has_plus_eof, plus_eof }
+        }
+        if ty != EMR_GDICOMMENT {
+            if is_plus { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+            continue
+        }
+        let comment = emf_plus_comment(bytes, at, re)?
+        if is_plus {
+            let .Some((cs, ce)) = comment else { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+            let kind = (emf_dword(bytes[cs..ce], 0u64)?) & 0xFFFFu32
+            if at == r0_end && kind != 0x4001u32 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+            if has_plus_eof { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+            if kind == 0x4002u32 {
+                has_plus_eof = true
+                plus_eof = at
+            }
+        } else if comment.is_some() {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        } else {
+            let kind = emf_check_comment(bytes, at + 8u64, re)?
+            if kind == 2u32 {
+                groups += 1u64
+            } else if kind == 3u32 {
+                if groups == 0u64 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+                groups -= 1u64
+            }
+        }
+    }
+    fail StatusErr { status: STATUS_GENERIC_ERROR }
+}
+
+priv fn conv_combine(original: [u8], src: EmfLayout, move plus: Vec<u8>, dual: bool) -> Vec<u8> fails { StatusErr } {
+    let dst = conv_layout(plus.view_of(), true)?
+    if dst.header < 108u64 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    for i in 24u64..40u64 { plus[i] = original[i] }
+    for i in 72u64..88u64 { plus[i] = original[i] }
+    for axis in 0u64..2u64 {
+        let mm = emf_dword(original, 80u64 + 4u64 * axis)?
+        let .Some(um) = checked_mul64(mm.to_u64(), 1000u64) else {
+            fail StatusErr { status: STATUS_GENERIC_ERROR }
+        }
+        if um > 0xFFFF_FFFFu64 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        wr_le_u32(mut plus, 100u64 + 4u64 * axis, um.to_u32())
+    }
+    if !dual { return move plus }
+    if !dst.has_plus_eof { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    let marker = dst.plus_eof
+    let body_len = src.eof - src.header
+    let eof_len = original.len() - src.eof
+    let end = dst.eof + body_len + eof_len
+    if end > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let orig_recs = emf_dword(original, 52u64)?
+    let plus_recs = emf_dword(plus.view_of(), 52u64)?
+    if orig_recs < 2u32 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    let .Some(records) = checked_add_u32(orig_recs - 2u32, plus_recs) else {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    vec_resize_u8(mut plus, end, 0u8)?
+    vec_copy_within_u8(mut plus, marker, dst.eof - marker, marker + body_len)
+    for i in 0u64..body_len { plus[marker + i] = original[src.header + i] }
+    for i in 0u64..eof_len { plus[dst.eof + body_len + i] = original[src.eof + i] }
+    for i in 8u64..24u64 { plus[i] = original[i] }
+    wr_le_u32(mut plus, 48u64, end.to_u32())
+    wr_le_u32(mut plus, 52u64, records)
+    for i in 56u64..60u64 { plus[i] = original[i] }
+    for i in 68u64..72u64 { plus[i] = original[i] }
+    plus[dst.header + 18u64] |= 1u8 // EMF+ Header.Flags.Dual
+    move plus
+}
+
+priv fn conv_record_plus(
+    mut s: GdipCoreState,
+    source: u64,
+    frame: GpRectF,
+    move settings: GraphicsState,
+    desc_va: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let right = frame.x + frame.width
+    let bottom = frame.y + frame.height
+    if !std.f32.is_finite(right) || !std.f32.is_finite(bottom) || right <= frame.x || bottom <= frame.y {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let dc = GdiplusCoreHost.gdi_create_compatible_dc(0u64)
+    if dc == 0u64 { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(scratch) = alloc_scratch(mut s, 24u64) else {
+        let _ = GdiplusCoreHost.gdi_delete_dc(dc)
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    let frame_va = scratch
+    let temp_va = scratch + 16u64
+    let _ = guest_wr_f32(frame_va, frame.x)
+    let _ = guest_wr_f32(frame_va + 4u64, frame.y)
+    let _ = guest_wr_f32(frame_va + 8u64, frame.width)
+    let _ = guest_wr_f32(frame_va + 12u64, frame.height)
+    let st = gdip_record_metafile(mut s, dc, CONV_EMF_PLUS_ONLY, frame_va, UNIT_PIXEL, desc_va, temp_va)
+    let temp = guest_rd_u64(temp_va) ?? 0u64
+    free_scratch(mut s, scratch)
+    let _ = GdiplusCoreHost.gdi_delete_dc(dc)
+    if st != STATUS_OK { fail StatusErr { status: st } }
+    let p0 = GpPointF { x: frame.x, y: frame.y }
+    let p1 = GpPointF { x: right, y: frame.y }
+    let p2 = GpPointF { x: frame.x, y: bottom }
+    let inner = try {
+        let ctx = GdiplusCoreHost.get_image_graphics_context(temp)
+        if ctx.status != STATUS_OK { fail StatusErr { status: ctx.status } }
+        let set_st = GdiplusCoreHost.graphics_set_state(ctx.handle, settings)
+        let drawn = if set_st == STATUS_OK {
+            GdiplusCoreHost.metafile_draw(ctx.handle, source, p0, p1, p2, frame, UNIT_PIXEL)
+        } else {
+            set_st
+        }
+        let closed = GdiplusCoreHost.delete_graphics(ctx.handle)
+        if drawn != STATUS_OK { fail StatusErr { status: drawn } }
+        if closed != STATUS_OK { fail StatusErr { status: closed } }
+        let .Some(m) = GdiplusCoreHost.metafile_get(temp) else {
+            fail StatusErr { status: STATUS_WRONG_STATE }
+        }
+        match m.enhanced {
+            .Some(b) => move b
+            .None => fail StatusErr { status: m.enhanced_status }
+        }
+    }
+    let _ = GdiplusCoreHost.dispose_image(temp)
+    match inner {
+        .Ok(b) => move b
+        .Err(e) => fail e
+    }
+}
+
+priv fn conv_ready(
+    mut s: GdipCoreState,
+    source: u64,
+    move m: HostMetafileSnapshot,
+    move settings: GraphicsState,
+    kind: u32,
+    desc_va: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let m_kind = m.kind
+    let m_bounds = m.bounds
+    let m_enh_st = m.enhanced_status
+    let original = match m.enhanced {
+        .Some(b) => move b
+        .None => fail StatusErr { status: if m_enh_st == STATUS_OK { STATUS_GENERIC_ERROR } else { m_enh_st } }
+    }
+    let src = conv_layout(original.view_of(), false)?
+    let bounds = if m_kind == 2u32 {
+        emf_validate_and_bounds(original.view_of())?
+    } else {
+        m_bounds
+    }
+    let plus = conv_record_plus(mut s, source, bounds, move settings, desc_va)?
+    conv_combine(original.view_of(), src, move plus, kind == CONV_EMF_PLUS_DUAL)?
+}
+
+priv fn conv_source(
+    mut s: GdipCoreState,
+    source: u64,
+    move settings: GraphicsState,
+    kind: u32,
+    desc_va: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let .Some(m) = GdiplusCoreHost.metafile_get(source) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    if m.kind >= CONV_EMF_PLUS_ONLY { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    if m.recorder_id == 0u32 {
+        return conv_ready(mut s, source, move m, move settings, kind, desc_va)?
+    }
+    let data = recording_snapshot(mut s, m.recorder_id)?
+    let loaded = GdiplusCoreHost.metafile_load(move data)
+    if loaded.status != STATUS_OK { fail StatusErr { status: loaded.status } }
+    let temp = loaded.handle
+    let inner = try {
+        let .Some(tm) = GdiplusCoreHost.metafile_get(temp) else {
+            fail StatusErr { status: STATUS_GENERIC_ERROR }
+        }
+        if tm.kind != 3u32 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        conv_ready(mut s, temp, move tm, move settings, kind, desc_va)?
+    }
+    let _ = GdiplusCoreHost.dispose_image(temp)
+    match inner {
+        .Ok(b) => move b
+        .Err(e) => fail e
+    }
+}
+
+priv fn conv_outputs_valid(result_va: u64, success_va: u64) -> bool needs { GdiplusCoreHost } {
+    if !guest_buf_ok(result_va, 1u64, 8u64, true) { return false }
+    if success_va == 0u64 { return true }
+    if !guest_buf_ok(success_va, 1u64, 4u64, true) { return false }
+    let s_end = checked_add64(success_va, 4u64) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    let r_end = checked_add64(result_va, 8u64) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    s_end <= result_va || r_end <= success_va
+}
+
+priv fn conv_run(
+    mut s: GdipCoreState,
+    graphics: u64,
+    source: u64,
+    success_va: u64,
+    output: ConvOutput,
+    kind: u32,
+    desc_va: u64,
+    result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if graphics == 0u64 || source == 0u64 || !conv_output_valid(output)
+        || !conv_outputs_valid(result_va, success_va)
+        || (kind != CONV_EMF_PLUS_ONLY && kind != CONV_EMF_PLUS_DUAL)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(result_va, 0u64)
+    if success_va != 0u64 { let _ = guest_wr_i32(success_va, 0i32) }
+    let res = try {
+        let reference = conv_reference_state(graphics)?
+        let converted = conv_source(mut s, source, move reference, kind, desc_va)?
+        conv_output_save(mut s, output, converted.view_of())?
+        if !GdiplusCoreHost.is_initialized() { fail StatusErr { status: STATUS_GDIPLUS_NOT_INITIALIZED } }
+        if !conv_outputs_valid(result_va, success_va) { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+        let loaded = GdiplusCoreHost.metafile_load(move converted)
+        if loaded.status != STATUS_OK { fail StatusErr { status: loaded.status } }
+        let _ = guest_wr_u64(result_va, loaded.handle)
+        if success_va != 0u64 { let _ = guest_wr_i32(success_va, 1i32) }
+    }
+    match res {
+        .Ok(_) => STATUS_OK
+        .Err(e) => e.status
+    }
+}
+
+/// `GpStatus GdipConvertToEmfPlus(...)` (ordinal 627).
+pub fn gdip_convert_to_emf_plus(
+    mut s: GdipCoreState,
+    graphics: u64,
+    source: u64,
+    success_va: u64,
+    kind: u32,
+    desc_va: u64,
+    result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    conv_run(mut s, graphics, source, success_va, .Memory, kind, desc_va, result_va)
+}
+
+/// `GpStatus GdipConvertToEmfPlusToFile(...)` (ordinal 628).
+pub fn gdip_convert_to_emf_plus_to_file(
+    mut s: GdipCoreState,
+    graphics: u64,
+    source: u64,
+    success_va: u64,
+    filename_va: u64,
+    kind: u32,
+    desc_va: u64,
+    result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    conv_run(mut s, graphics, source, success_va, .File(filename_va), kind, desc_va, result_va)
+}
+
+/// `GpStatus GdipConvertToEmfPlusToStream(...)` (ordinal 629).
+pub fn gdip_convert_to_emf_plus_to_stream(
+    mut s: GdipCoreState,
+    graphics: u64,
+    source: u64,
+    success_va: u64,
+    stream: u64,
+    kind: u32,
+    desc_va: u64,
+    result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    conv_run(mut s, graphics, source, success_va, .Stream(stream), kind, desc_va, result_va)
+}

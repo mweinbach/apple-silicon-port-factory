@@ -1,0 +1,853 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/palette/{decode,encode,gif,tiff}.rs,
+// adapted from Wine 12.0-rc2 dlls/gdiplus/{image,tests/image}.c and
+// dlls/windowscodecs/{gifformat,libtiff}.c.
+// Copyright (C) 2007 Google (Evan Stade), 2009, 2010 Vincent Povirk for
+// CodeWeavers, 2012, 2016 Dmitry Timoshkov and the Wine authors.
+
+/// Indexed raster preservation (`restore_indexed`, `restore_tiff`,
+/// `unpack_packed_indices`), single-frame LZW GIF encoding (`gif_encode_indexed`),
+/// and packed-index BMP/PNG/GIF/TIFF save helpers (`encode_indexed`,
+/// `encode_indexed_with_compression`).
+namespace win32_gdiplus_core
+
+pub fn gif_table_size(flags: u8) -> u64 {
+    if (flags & 0x80u8) == 0u8 { 0u64 } else { 6u64 << (flags & 7u8).to_u64() }
+}
+
+priv fn slice_take(src: [u8], pos: u64, count: u64) -> Option<(u64, u64)> {
+    let end = checked_add64(pos, count)?
+    if end > src.len() { return .None }
+    .Some((pos, end))
+}
+
+/// Read the next GIF data sub-block starting at `pos`.
+/// Returns `.None` on truncation, `.Some(.None)` on the `0x00` terminator
+/// (advancing `pos` past it), or `.Some(.Some((start, end)))`.
+pub fn gif_read_block(src: [u8], mut pos: u64) -> Option<Option<(u64, u64)>> {
+    if pos >= src.len() { return .None }
+    let len = src[pos].to_u64()
+    pos += 1u64
+    if len == 0u64 { return .Some(.None) }
+    let span = slice_take(src, pos, len)?
+    pos = span.1
+    .Some(.Some(span))
+}
+
+priv struct DecodedRaster {
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+    stride: u64
+    bpp: u32
+    colors: Vec<u32>
+    dpi_x: f32
+    dpi_y: f32
+    expand: bool
+}
+
+priv fn png_indexed_check(src: [u8], img_w: u32, img_h: u32) -> Option<bool> {
+    if src.len() < 33u64 { return .None }
+    if src[0u64] != 0x89u8 || src[1u64] != 0x50u8 || src[2u64] != 0x4Eu8 || src[3u64] != 0x47u8
+        || src[4u64] != 0x0Du8 || src[5u64] != 0x0Au8 || src[6u64] != 0x1Au8 || src[7u64] != 0x0Au8
+    {
+        return .None
+    }
+    if src[8u64] != 0u8 || src[9u64] != 0u8 || src[10u64] != 0u8 || src[11u64] != 13u8
+        || src[12u64] != 0x49u8 || src[13u64] != 0x48u8 || src[14u64] != 0x44u8 || src[15u64] != 0x52u8
+    {
+        return .None
+    }
+    let w = bswap_u32(rd_le_u32(src, 16u64)?)
+    let h = bswap_u32(rd_le_u32(src, 20u64)?)
+    if w != img_w || h != img_h { return .None }
+    let depth = src[24u64]
+    let ctype = src[25u64]
+    if (ctype != 0u8 && ctype != 3u8) || (depth != 1u8 && depth != 2u8 && depth != 4u8 && depth != 8u8) {
+        return .None
+    }
+    let pos = 33u64
+    let transparent = false
+    while pos + 8u64 <= src.len() {
+        let len = bswap_u32(rd_le_u32(src, pos)?).to_u64()
+        let c0 = src[pos + 4u64]
+        let c1 = src[pos + 5u64]
+        let c2 = src[pos + 6u64]
+        let c3 = src[pos + 7u64]
+        pos += 8u64
+        if c0 == 0x74u8 && c1 == 0x52u8 && c2 == 0x4Eu8 && c3 == 0x53u8 { // tRNS
+            transparent = true
+        } else if (c0 == 0x49u8 && c1 == 0x48u8 && c2 == 0x44u8 && c3 == 0x52u8)
+            || (c0 == 0x49u8 && c1 == 0x45u8 && c2 == 0x4Eu8 && c3 == 0x44u8)
+        {
+            return .None
+        } else if c0 == 0x49u8 && c1 == 0x44u8 && c2 == 0x41u8 && c3 == 0x54u8 { // IDAT
+            if ctype == 0u8 && depth != 1u8 && !transparent { return .None }
+            return .Some(depth == 2u8 || transparent)
+        }
+        let skip = checked_add64(len, 4u64)?
+        let next = checked_add64(pos, skip)?
+        if next > src.len() { return .None }
+        pos = next
+    }
+    .None
+}
+
+priv fn decode_gif_lzw(
+    src: [u8],
+    start_pos: u64,
+    width: u64,
+    height: u64,
+    stride: u64,
+    min_code: u8,
+    interlaced: bool,
+    mut out: Vec<u8>,
+) -> bool {
+    if width == 0u64 || width > stride || stride * height != out.len() { return false }
+    let pos = start_pos
+    let blk_pos = 0u64
+    let blk_end = 0u64
+    let bits = 0u32
+    let bit_count = 0u8
+
+    let row_order: Vec<u64> = Vec.with_capacity(height)
+    if interlaced {
+        let starts: [u64; 4] = [0u64, 4u64, 2u64, 1u64]
+        let steps: [u64; 4] = [8u64, 8u64, 4u64, 2u64]
+        for p in 0u64..4u64 {
+            let y = starts[p]
+            while y < height {
+                row_order.push(y)
+                y += steps[p]
+            }
+        }
+    } else {
+        for y in 0u64..height { row_order.push(y) }
+    }
+    let row_idx = 0u64
+    let out_pos = 0u64
+    let out_end = 0u64
+
+    let clear = 1u64 << min_code.to_u64()
+    let size = min_code + 1u8
+    let next = clear + 2u64
+    let prefix = [0u16; 4096]
+    let suffix = [0u8; 4096]
+    let reversed = [0u8; 4096]
+    let prev = 0xFFFF_FFFFu64
+    let first = 0u8
+
+    loop () {
+        while bit_count < size {
+            if blk_pos == blk_end {
+                let .Some(opt_blk) = gif_read_block(src, mut pos) else { return false }
+                let .Some(span) = opt_blk else { return false }
+                blk_pos = span.0
+                blk_end = span.1
+            }
+            bits |= src[blk_pos].to_u32() << bit_count.to_u32()
+            blk_pos += 1u64
+            bit_count += 8u8
+        }
+        let code = (bits & ((1u32 << size.to_u32()) - 1u32)).to_u64()
+        bits >>= size.to_u32()
+        bit_count -= size
+
+        if code == clear {
+            next = clear + 2u64
+            size = min_code + 1u8
+            prev = 0xFFFF_FFFFu64
+            continue()
+        }
+        if code == clear + 1u64 {
+            return out_pos == out_end && row_idx == row_order.len()
+        }
+        if code > next { return false }
+        let chain = code
+        let n = 0u64
+        if code == next {
+            if prev == 0xFFFF_FFFFu64 { return false }
+            reversed[0u64] = first
+            n = 1u64
+            chain = prev
+        }
+        while chain >= clear + 2u64 {
+            if n >= 4096u64 { return false }
+            reversed[n] = suffix[chain]
+            n += 1u64
+            chain = prefix[chain].to_u64()
+        }
+        if n >= 4096u64 { return false }
+        first = chain.to_u8()
+        reversed[n] = first
+        let k = n + 1u64
+        while k > 0u64 {
+            k -= 1u64
+            if out_pos == out_end {
+                if row_idx >= row_order.len() { return false }
+                out_pos = row_order[row_idx] * stride
+                out_end = out_pos + width
+                row_idx += 1u64
+            }
+            out[out_pos] = reversed[k]
+            out_pos += 1u64
+        }
+        if prev != 0xFFFF_FFFFu64 && next < 4096u64 {
+            prefix[next] = prev.to_u16()
+            suffix[next] = first
+            next += 1u64
+            if next == (1u64 << size.to_u64()) && size < 12u8 {
+                size += 1u8
+            }
+        }
+        prev = code
+        continue()
+    }
+    false
+}
+
+priv fn decode_gif_raster(src: [u8], img_w: u32, img_h: u32) -> Option<DecodedRaster> fails { StatusErr } {
+    if src.len() < 13u64 { return .None }
+    if src[0u64] != 0x47u8 || src[1u64] != 0x49u8 || src[2u64] != 0x46u8 || src[3u64] != 0x38u8
+        || (src[4u64] != 0x37u8 && src[4u64] != 0x39u8) || src[5u64] != 0x61u8
+    {
+        return .None
+    }
+    let pos = 13u64
+    let gsz = gif_table_size(src[10u64])
+    if pos + gsz > src.len() { return .None }
+    let g_start = pos
+    pos += gsz
+    let transparent: Option<u8> = .None
+    loop () {
+        if pos >= src.len() { return .None }
+        let intro = src[pos]
+        pos += 1u64
+        if intro == 0x21u8 {
+            if pos >= src.len() { return .None }
+            let kind = src[pos]
+            pos += 1u64
+            loop () {
+                let .Some(opt_b) = gif_read_block(src, mut pos) else { return .None }
+                let .Some(span) = opt_b else { break }
+                if kind == 0xF9u8 && (span.1 - span.0) == 4u64 {
+                    if (src[span.0] & 1u8) != 0u8 {
+                        transparent = .Some(src[span.0 + 3u64])
+                    } else {
+                        transparent = .None
+                    }
+                }
+                continue()
+            }
+            if kind == 1u8 { transparent = .None }
+            continue()
+        }
+        if intro == 0x2Cu8 { break }
+        return .None
+    }
+    if pos + 9u64 > src.len() { return .None }
+    let d_off = pos
+    pos += 9u64
+    let width = (src[d_off + 4u64].to_u32()) | (src[d_off + 5u64].to_u32() << 8u32)
+    let height = (src[d_off + 6u64].to_u32()) | (src[d_off + 7u64].to_u32() << 8u32)
+    if width == 0u32 || height == 0u32 { return .None }
+    if width != img_w || height != img_h {
+        let left = (src[d_off].to_u32()) | (src[d_off + 1u64].to_u32() << 8u32)
+        let top = (src[d_off + 2u64].to_u32()) | (src[d_off + 3u64].to_u32() << 8u32)
+        let sw = (src[6u64].to_u32()) | (src[7u64].to_u32() << 8u32)
+        let sh = (src[8u64].to_u32()) | (src[9u64].to_u32() << 8u32)
+        if sw != img_w || sh != img_h || left + width > sw || top + height > sh {
+            return .None
+        }
+    }
+    let dflags = src[d_off + 8u64]
+    let lsz = gif_table_size(dflags)
+    if pos + lsz >= src.len() { return .None }
+    let t_start = if lsz == 0u64 { g_start } else { pos }
+    let t_len_bytes = if lsz == 0u64 { gsz } else { lsz }
+    pos += lsz
+    let min_code = src[pos]
+    pos += 1u64
+    if min_code < 2u8 || min_code > 8u8 { return .None }
+    let .Some(stride) = aligned_stride(width, 8u32) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(size) = checked_mul64(stride, height.to_u64()) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if size > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let pixels = zero_vec(size)?
+    if !decode_gif_lzw(src, pos, width.to_u64(), height.to_u64(), stride, min_code, (dflags & 0x40u8) != 0u8, mut pixels) {
+        return .None
+    }
+    let table_len = if t_len_bytes == 0u64 { 2u64 << (src[10u64] & 7u8).to_u64() } else { t_len_bytes / 3u64 }
+    let colors: Vec<u32> = Vec.with_capacity(table_len)
+    if t_len_bytes == 0u64 {
+        colors.push(PALETTE_BW[0u64])
+        colors.push(PALETTE_BW[1u64])
+        while colors.len() < table_len { colors.push(PALETTE_BW[0u64]) }
+    } else {
+        for i in 0u64..table_len {
+            let o = t_start + i * 3u64
+            colors.push(0xFF00_0000u32 | (src[o].to_u32() << 16u32) | (src[o + 1u64].to_u32() << 8u32) | src[o + 2u64].to_u32())
+        }
+    }
+    if transparent is .Some(ti) {
+        let idx = ti.to_u64()
+        if idx < colors.len() { colors[idx] &= 0x00FF_FFFFu32 }
+    }
+    let aspect = if src[12u64] == 0u8 { 1.0f32 } else { (src[12u64].to_f32() + 15.0f32) / 64.0f32 }
+    .Some(DecodedRaster {
+        width
+        height
+        pixels: move pixels
+        stride
+        bpp: 8u32
+        colors: move colors
+        dpi_x: 96.0f32 / aspect
+        dpi_y: 96.0f32
+        expand: false
+    })
+}
+
+priv fn decode_wic_raster(
+    bytes: [u8],
+    is_png: bool,
+    img_w: u32,
+    img_h: u32,
+) -> Option<DecodedRaster> needs { GdiplusCoreHost } {
+    let expand = if is_png {
+        png_indexed_check(bytes, img_w, img_h)?
+    } else {
+        if bytes.len() < 18u64 { return .None }
+        let hdr = rd_le_u32(bytes, 14u64)?
+        let off = if hdr == 12u32 { 24u64 } else { 28u64 }
+        let bpp = rd_le_u16(bytes, off)?
+        if bpp != 1u16 && bpp != 4u16 && bpp != 8u16 { return .None }
+        false
+    }
+    let frame = GdiplusCoreHost.wic_decode_indexed(is_png, bytes)?
+    if frame.width != img_w || frame.height != img_h { return .None }
+    if frame.bpp != 1u32 && frame.bpp != 2u32 && frame.bpp != 4u32 && frame.bpp != 8u32 { return .None }
+    let pal = move frame.palette
+    if frame.bpp == 1u32 && pal.is_empty() {
+        pal.push(PALETTE_BW[0u64])
+        pal.push(PALETTE_BW[1u64])
+    }
+    .Some(DecodedRaster {
+        width: frame.width
+        height: frame.height
+        pixels: move frame.pixels
+        stride: frame.stride.to_u64()
+        bpp: frame.bpp
+        colors: move pal
+        dpi_x: frame.dpi_x.to_f32()
+        dpi_y: frame.dpi_y.to_f32()
+        expand
+    })
+}
+
+/// Restore packed indexed pixels and palette for single-frame GIF, PNG, or BMP.
+pub fn restore_indexed(
+    bytes: [u8],
+    mut img: ImageSnapshot,
+) -> bool needs { GdiplusCoreHost } fails { StatusErr } {
+    if img.frame_count != 1u32 || img.width == 0u32 || img.height == 0u32 { return false }
+    let opt_r: Option<DecodedRaster> = if guid_eq(img.raw_format, IMAGE_FORMAT_GIF) {
+        decode_gif_raster(bytes, img.width, img.height)?
+    } else if guid_eq(img.raw_format, IMAGE_FORMAT_PNG) {
+        decode_wic_raster(bytes, true, img.width, img.height)
+    } else if guid_eq(img.raw_format, IMAGE_FORMAT_BMP) {
+        decode_wic_raster(bytes, false, img.width, img.height)
+    } else {
+        .None
+    }
+    let .Some(raster) = opt_r else { return false }
+    let fmt = if raster.expand {
+        PIXEL_FORMAT_32BPP_ARGB
+    } else if raster.bpp == 1u32 {
+        PIXEL_FORMAT_1BPP_INDEXED
+    } else if raster.bpp == 4u32 {
+        PIXEL_FORMAT_4BPP_INDEXED
+    } else if raster.bpp == 8u32 {
+        PIXEL_FORMAT_8BPP_INDEXED
+    } else {
+        return false
+    }
+    let out_bpp = if raster.expand { 32u32 } else { raster.bpp }
+    let .Some(stride) = aligned_stride(raster.width, out_bpp) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(size) = checked_mul64(stride, raster.height.to_u64()) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if size > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(packed) = min_row_bytes(raster.width, raster.bpp) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(expect_in) = checked_mul64(raster.stride, raster.height.to_u64()) else { return false }
+    if raster.stride < packed || raster.stride > stride || raster.colors.is_empty()
+        || raster.colors.len() > 256u64 || expect_in != raster.pixels.len()
+    {
+        return false
+    }
+    let w = raster.width.to_u64()
+    let depth = raster.bpp.to_u64()
+    let mask = (1u64 << depth) - 1u64
+    let pixels = move raster.pixels
+    if raster.colors.len() <= mask {
+        for y in 0u64..raster.height.to_u64() {
+            let row_off = y * raster.stride
+            for x in 0u64..w {
+                let bit = x * depth
+                let idx = (pixels[row_off + bit / 8u64].to_u64() >> (8u64 - depth - (bit % 8u64))) & mask
+                if idx >= raster.colors.len() { return false }
+            }
+        }
+    }
+    vec_resize_u8(mut pixels, size, 0u8)?
+    if stride != raster.stride || raster.expand {
+        let y = raster.height.to_u64()
+        while y > 0u64 {
+            y -= 1u64
+            let src_off = y * raster.stride
+            let dst_off = y * stride
+            if raster.expand {
+                let x = w
+                while x > 0u64 {
+                    x -= 1u64
+                    let bit = x * depth
+                    let idx = (pixels[src_off + bit / 8u64].to_u64() >> (8u64 - depth - (bit % 8u64))) & mask
+                    wr_le_u32(mut pixels, dst_off + 4u64 * x, raster.colors[idx])
+                }
+            } else {
+                vec_copy_within_u8(mut pixels, src_off, packed, dst_off)
+                for p in packed..stride { pixels[dst_off + p] = 0u8 }
+            }
+        }
+    }
+    let has_alpha = false
+    for i in 0u64..raster.colors.len() {
+        if (raster.colors[i] >> 24u32) != 255u32 { has_alpha = true }
+    }
+    img.width = raster.width
+    img.height = raster.height
+    img.format = fmt
+    img.stride = stride.to_i32()
+    img.flags = default_image_flags(fmt)
+    img.xres = raster.dpi_x
+    img.yres = raster.dpi_y
+    img.palette = GpPalette {
+        flags: if has_alpha { PALETTE_FLAG_HAS_ALPHA } else { 0u32 }
+        entries: move raster.colors
+        is_scan0_eight: false
+    }
+    img.backing = .Owned(move pixels)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Single-frame indexed GIF encoder (LZW variable code width)
+// ---------------------------------------------------------------------------
+
+priv struct GifBitWriter {
+    block: [u8; 256]
+    bits: u32
+    used: u8
+}
+
+priv fn gif_bw_flush(mut bw: GifBitWriter, mut out: Vec<u8>) fails { StatusErr } {
+    let len = bw.block[0u64].to_u64()
+    if len == 0u64 { return }
+    if out.len() + len + 1u64 > MAX_OWNED_BYTES - 2u64 {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    for i in 0u64..=len { out.push(bw.block[i]) }
+    bw.block[0u64] = 0u8
+}
+
+priv fn gif_bw_byte(mut bw: GifBitWriter, mut out: Vec<u8>) fails { StatusErr } {
+    bw.block[0u64] += 1u8
+    bw.block[bw.block[0u64].to_u64()] = (bw.bits & 0xFFu32).to_u8()
+    bw.bits >>= 8u32
+    if bw.block[0u64] == 255u8 {
+        gif_bw_flush(mut bw, mut out)?
+    }
+}
+
+priv fn gif_bw_emit(mut bw: GifBitWriter, mut out: Vec<u8>, code: u16, width: u8) fails { StatusErr } {
+    bw.bits |= code.to_u32() << bw.used.to_u32()
+    bw.used += width
+    while bw.used >= 8u8 {
+        gif_bw_byte(mut bw, mut out)?
+        bw.used -= 8u8
+    }
+}
+
+priv fn gif_lzw_compress(mut out: Vec<u8>, pixels: [u8], depth: u8) fails { StatusErr } {
+    if pixels.is_empty() { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let dict: Map<u32, u16> = Map.new()
+    let min_c = if depth < 2u8 { 2u8 } else { depth }
+    let clear = 1u16 << min_c.to_u16()
+    let width = min_c + 1u8
+    let next = clear + 2u16
+    out.push(min_c)
+    let bw = GifBitWriter { block: [0u8; 256], bits: 0u32, used: 0u8 }
+    gif_bw_emit(mut bw, mut out, clear, width)?
+    let prefix = pixels[0u64].to_u16()
+    for i in 1u64..pixels.len() {
+        let suf = pixels[i]
+        let key = (prefix.to_u32() << 8u32) | suf.to_u32()
+        if dict.lookup(key) is .Some(code) {
+            prefix = code
+            continue
+        }
+        gif_bw_emit(mut bw, mut out, prefix, width)?
+        if next < 4096u16 {
+            dict.insert(key, next)
+            if next == (1u16 << width.to_u16()) { width += 1u8 }
+            next += 1u16
+        } else {
+            gif_bw_emit(mut bw, mut out, clear, width)?
+            dict = Map.new()
+            width = min_c + 1u8
+            next = clear + 2u16
+        }
+        prefix = suf.to_u16()
+    }
+    gif_bw_emit(mut bw, mut out, prefix, width)?
+    if width < 12u8 && next == (1u16 << width.to_u16()) { width += 1u8 }
+    gif_bw_emit(mut bw, mut out, clear + 1u16, width)?
+    if bw.used > 0u8 { gif_bw_byte(mut bw, mut out)? }
+    gif_bw_flush(mut bw, mut out)?
+    if out.len() + 2u64 > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    out.push(0u8)
+    out.push(0x3Bu8)
+}
+
+/// Encode a single-frame 8-bit-index-per-pixel GIF89a (`None` if alpha needs true-color fallback).
+pub fn gif_encode_indexed(
+    width: u32,
+    height: u32,
+    indices: [u8],
+    colors: [u32],
+    aspect: f64,
+    props: ImagePropsSummary,
+) -> Option<Vec<u8>> needs { GdiplusCoreHost } fails { StatusErr } {
+    if colors.is_empty() || colors.len() > 256u64 || width == 0u32 || height == 0u32
+        || width > 65535u32 || height > 65535u32
+        || indices.len() != width.to_u64() * height.to_u64()
+    {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let used = [false; 256]
+    for i in 0u64..indices.len() {
+        let idx = indices[i].to_u64()
+        if idx >= colors.len() { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        used[idx] = true
+    }
+    let background = props.gif_background
+    let transparent = props.gif_transparent
+    if transparent is .Some(ti) && ti.to_u64() >= colors.len() {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    if transparent.is_none() {
+        let zero_count = 0u32
+        let first_zero = 0u8
+        for i in 0u64..colors.len() {
+            if (colors[i] >> 24u32) == 0u32 {
+                if zero_count == 0u32 { first_zero = i.to_u8() }
+                zero_count += 1u32
+            }
+        }
+        if zero_count == 1u32 { transparent = .Some(first_zero) }
+        for i in 0u64..colors.len() {
+            if !used[i] { continue }
+            let a = colors[i] >> 24u32
+            if a == 255u32 { continue }
+            if a == 0u32 {
+                match transparent {
+                    .None => transparent = .Some(i.to_u8())
+                    .Some(ti) => if ti.to_u64() != i { return .None }
+                }
+            } else {
+                return .None
+            }
+        }
+    }
+    let count = next_pow2_u64(if colors.len() < 2u64 { 2u64 } else { colors.len() })
+    let depth = trailing_zeros_u32(count.to_u32()).to_u8()
+    let aspect_byte = if std.f64.is_finite(aspect) && std.f64.abs(aspect - 1.0f64) >= (1.0f64 / 128.0f64) {
+        let v = std.f64.round(aspect * 64.0f64 - 15.0f64)
+        if v <= 1.0f64 { 1u8 } else if v >= 255.0f64 { 255u8 } else { v.to_u8() }
+    } else {
+        0u8
+    }
+    let bg_byte = match background {
+        .Some(b) => if b.to_u64() < colors.len() { b } else { 0u8 }
+        .None => 0u8
+    }
+    let out: Vec<u8> = Vec.with_capacity(32u64 + count * 3u64)
+    vec_extend_slice(mut out, [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8])
+    push_le_u16(mut out, width.to_u16())
+    push_le_u16(mut out, height.to_u16())
+    out.push(0xF0u8 | (depth - 1u8))
+    out.push(bg_byte)
+    out.push(aspect_byte)
+    for i in 0u64..colors.len() {
+        let c = colors[i]
+        out.push(((c >> 16u32) & 0xFFu32).to_u8())
+        out.push(((c >> 8u32) & 0xFFu32).to_u8())
+        out.push((c & 0xFFu32).to_u8())
+    }
+    let pal_end = 13u64 + count * 3u64
+    if out.len() < pal_end { vec_resize_u8(mut out, pal_end, 0u8)? }
+    if transparent is .Some(ti) {
+        vec_extend_slice(mut out, [0x21u8, 0xF9u8, 4u8, 1u8, 0u8, 0u8, ti, 0u8])
+    }
+    out.push(0x2Cu8)
+    push_le_u16(mut out, 0u16)
+    push_le_u16(mut out, 0u16)
+    push_le_u16(mut out, width.to_u16())
+    push_le_u16(mut out, height.to_u16())
+    out.push(0u8)
+    gif_lzw_compress(mut out, indices, depth)?
+    if props.has_any {
+        match GdiplusCoreHost.props_postencode_gif(move out, props) {
+            .Ok(final_bytes) => out = move final_bytes
+            .Err(st) => fail StatusErr { status: st }
+        }
+    }
+    .Some(move out)
+}
+
+pub fn encode_indexed(
+    image: u64,
+    codec_id: u32,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    encode_indexed_with_compression(image, codec_id, 1u16)?
+}
+
+pub fn encode_indexed_with_compression(
+    image: u64,
+    codec_id: u32,
+    compression: u16,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    if codec_id != CODEC_BMP && codec_id != CODEC_PNG && codec_id != CODEC_GIF && codec_id != CODEC_TIFF {
+        return .None
+    }
+    let img = match GdiplusCoreHost.image_snapshot(image) {
+        .Bitmap(snap) => move snap
+        .Locked => fail StatusErr { status: STATUS_OBJECT_BUSY }
+        .NotFound | .Metafile => return .None
+    }
+    let (wic_fmt, depth) = match img.format {
+        0x0003_0101u32 => (WIC_FMT_1BPP_INDEXED, 1u32)
+        0x0003_0402u32 => (WIC_FMT_4BPP_INDEXED, 4u32)
+        0x0003_0803u32 => (WIC_FMT_8BPP_INDEXED, 8u32)
+        _ => return .None
+    }
+    let colors = move img.palette.entries
+    if colors.is_empty() { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+    let is_tiff = codec_id == CODEC_TIFF
+    let is_gif = codec_id == CODEC_GIF
+    let is_png = codec_id == CODEC_PNG
+    let limit = std.num.min(colors.len(), 1u64 << depth.to_u64())
+    if is_tiff {
+        for i in 0u64..limit {
+            if (colors[i] >> 24u32) != 255u32 { return .None }
+        }
+    }
+    let want_hist = is_png && img.props.has_png_histogram
+    let hist = [0u32; 256]
+    let .Some(packed) = min_row_bytes(img.width, depth) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let stride = if is_gif { img.width.to_u64() } else { packed }
+    if stride == 0u64 || img.height == 0u32 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let .Some(size) = checked_mul64(stride, img.height.to_u64()) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let pixels = zero_vec(size)?
+    let snap = ImageSnapshot {
+        width: img.width
+        height: img.height
+        format: img.format
+        stride: img.stride
+        backing: move img.backing
+        xres: img.xres
+        yres: img.yres
+        flags: img.flags
+        raw_format: img.raw_format
+        frame_count: img.frame_count
+        palette: GpPalette.empty()
+        props: ImagePropsSummary.empty()
+    }
+    let wu = img.width.to_u64()
+    for y in 0u64..img.height.to_u64() {
+        let row_off = y * stride
+        if !read_scanline_into(snap, y.to_u32(), packed, mut pixels, row_off) {
+            fail StatusErr { status: STATUS_GENERIC_ERROR }
+        }
+        if is_gif {
+            if depth != 8u32 {
+                let x = wu
+                while x > 0u64 {
+                    x -= 1u64
+                    let .Some(idx) = indexed_get(snap.format, pixels.view_of()[row_off..row_off + stride], x) else {
+                        fail StatusErr { status: STATUS_GENERIC_ERROR }
+                    }
+                    pixels[row_off + x] = idx
+                }
+            }
+        } else if colors.len() < (1u64 << depth.to_u64()) || want_hist {
+            for x in 0u64..wu {
+                let .Some(idx) = indexed_get(snap.format, pixels.view_of()[row_off..row_off + stride], x) else {
+                    fail StatusErr { status: STATUS_GENERIC_ERROR }
+                }
+                let iu = idx.to_u64()
+                if iu >= colors.len() { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+                if want_hist {
+                    let .Some(next_c) = checked_add_u32(hist[iu], 1u32) else {
+                        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+                    }
+                    hist[iu] = next_c
+                }
+            }
+        }
+    }
+    let xres = img.xres.to_f64()
+    let yres = img.yres.to_f64()
+    if is_gif {
+        return gif_encode_indexed(img.width, img.height, pixels.view_of(), colors.view_of(), yres / xres, img.props)?
+    }
+    if is_tiff {
+        match GdiplusCoreHost.props_encode_indexed_tiff(
+            img.width, img.height, depth, move pixels, colors.view_of(), xres, yres, img.props, compression,
+        ) {
+            .Ok(data) => return .Some(move data)
+            .Err(st) => fail StatusErr { status: st }
+        }
+    }
+    let .Some(data) = GdiplusCoreHost.wic_encode_image(
+        is_png, img.width, img.height, wic_fmt, stride.to_u32(), pixels.view_of(), colors.view_of(), xres, yres,
+    ) else {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    if data.len() > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if want_hist {
+        let hv: Vec<u32> = Vec.with_capacity(limit)
+        for i in 0u64..limit { hv.push(hist[i]) }
+        match GdiplusCoreHost.props_postencode_png(move data, img.props, .Some(move hv)) {
+            .Ok(d) => return .Some(move d)
+            .Err(st) => fail StatusErr { status: st }
+        }
+    }
+    if is_png && img.props.has_any {
+        match GdiplusCoreHost.props_postencode_png(move data, img.props, .None) {
+            .Ok(d) => return .Some(move d)
+            .Err(st) => fail StatusErr { status: st }
+        }
+    }
+    .Some(move data)
+}
+
+/// Pure-Blood equivalent of `palette/tiff.rs::tiff_indices` operating on raw
+/// packed bytes fetched by the host (zero direct CoreGraphics calls).
+pub fn unpack_packed_indices(
+    raw: [u8],
+    width: u64,
+    height: u64,
+    depth: u64,
+    stride: u64,
+    is_monochrome: bool,
+) -> Option<Vec<u8>> {
+    if width == 0u64 || height == 0u64 { return .None }
+    if depth != 1u64 && depth != 2u64 && depth != 4u64 && depth != 8u64 { return .None }
+    let packed = div_ceil64(checked_mul64(width, depth)?, 8u64)
+    if stride < packed || checked_mul64(stride, height)? > MAX_OWNED_BYTES { return .None }
+    let count = checked_mul64(width, height)?
+    if count > MAX_OWNED_BYTES { return .None }
+    let required = (height - 1u64) * stride + packed
+    if raw.len() < required { return .None }
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let mask = ((1u64 << depth) - 1u64).to_u8()
+    for y in 0u64..height {
+        let base = y * stride
+        if depth == 8u64 {
+            for x in 0u64..width { out.push(raw[base + x]) }
+        } else {
+            for x in 0u64..width {
+                let bit = x * depth
+                let idx = (raw[base + bit / 8u64] >> (8u64 - depth - (bit % 8u64)).to_u8()) & mask
+                out.push(if is_monochrome { idx * 255u8 } else { idx })
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// Restore TIFF indexed or grayscale samples using parsed `TiffSamples` metadata.
+pub fn restore_tiff(mut img: ImageSnapshot, opt_indices: Option<Vec<u8>>) -> bool fails { StatusErr } {
+    let .Some(indices) = opt_indices else { return false }
+    let .Some(samples) = img.props.tiff_samples else { return false }
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    if w == 0u64 || h == 0u64 || checked_mul64(w, h) != .Some(indices.len()) { return false }
+    let (bits, pal) = match samples {
+        .Indexed { bits, map } => {
+            let entries = 1u64 << bits.to_u64()
+            if map.len() < entries * 6u64 { return false }
+            for i in 0u64..indices.len() {
+                if indices[i].to_u64() >= entries { return false }
+            }
+            let colors: Vec<u32> = Vec.with_capacity(entries)
+            for i in 0u64..entries {
+                let r = map[i * 2u64 + 1u64].to_u32()
+                let g = map[(entries + i) * 2u64 + 1u64].to_u32()
+                let b = map[(2u64 * entries + i) * 2u64 + 1u64].to_u32()
+                colors.push(0xFF00_0000u32 | (r << 16u32) | (g << 8u32) | b)
+            }
+            (bits, GpPalette { flags: 0u32, entries: move colors, is_scan0_eight: false })
+        }
+        .Gray { bits, white_zero } => {
+            for i in 0u64..indices.len() {
+                let v = indices[i]
+                if white_zero { v = 255u8 - v }
+                if bits == 1u32 {
+                    if v != 0u8 && v != 255u8 { return false }
+                    v /= 255u8
+                }
+                indices[i] = v
+            }
+            let p = if bits == 1u32 {
+                let e: Vec<u32> = Vec.with_capacity(2u64)
+                e.push(PALETTE_BW[0u64])
+                e.push(PALETTE_BW[1u64])
+                GpPalette { flags: 0u32, entries: move e, is_scan0_eight: false }
+            } else {
+                palette_grayscale256()
+            }
+            (bits, move p)
+        }
+    }
+    let (fmt, bpp) = match bits {
+        1u32 => (PIXEL_FORMAT_1BPP_INDEXED, 1u32)
+        2u32 => (PIXEL_FORMAT_32BPP_ARGB, 32u32)
+        4u32 => (PIXEL_FORMAT_4BPP_INDEXED, 4u32)
+        8u32 => (PIXEL_FORMAT_8BPP_INDEXED, 8u32)
+        _ => return false
+    }
+    let .Some(stride) = aligned_stride(img.width, bpp) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(size) = checked_mul64(stride, h) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let bytes = zero_vec(size)?
+    for y in 0u64..h {
+        let s_off = y * w
+        let d_off = y * stride
+        if bpp == 8u32 {
+            for x in 0u64..w { bytes[d_off + x] = indices[s_off + x] }
+        } else if bpp == 32u32 {
+            for x in 0u64..w {
+                wr_le_u32(mut bytes, d_off + x * 4u64, pal.entries[indices[s_off + x].to_u64()])
+            }
+        } else {
+            for x in 0u64..w {
+                if !indexed_put(fmt, mut bytes, d_off, stride, x, indices[s_off + x]) {
+                    fail StatusErr { status: STATUS_GENERIC_ERROR }
+                }
+            }
+        }
+    }
+    img.format = fmt
+    img.stride = stride.to_i32()
+    img.flags = default_image_flags(fmt)
+    img.palette = move pal
+    img.backing = .Owned(move bytes)
+    true
+}

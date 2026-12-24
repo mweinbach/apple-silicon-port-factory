@@ -1,0 +1,526 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/{save.rs,save/direct.rs},
+// adapted from Wine 12.0-rc2 dlls/gdiplus/{image,tests/image}.c,
+// include/gdiplus{enums,imaging}.h, and dlls/windowscodecs/libpng.c.
+// Copyright (C) 2007 Google (Evan Stade), 2012, 2016 Dmitry Timoshkov,
+// 2020 Esme Povirk and the Wine authors.
+
+/// Deferred image saves, multi-frame TIFF/GIF encoding, direct PNG/BMP WIC
+/// fast-path (`save_direct_encode`), `GdipSaveAdd`, and `GdipSaveAddImage`.
+namespace win32_gdiplus_core
+
+pub const ENCODER_VAL_MULTI_FRAME: u32 = 18u32
+pub const ENCODER_VAL_FLUSH: u32 = 20u32
+pub const ENCODER_VAL_DIMENSION_PAGE: u32 = 23u32
+
+pub const SETTING_NONE: u32 = 0u32
+pub const SETTING_QUALITY: u32 = 1u32
+pub const SETTING_TIFF: u32 = 2u32
+
+@derive(Copy, Default)
+pub struct SaveSetting {
+    pub kind: u32 = SETTING_NONE
+    pub quality: f64 = 0.0f64
+    pub tiff_compression: u16 = 0u16
+}
+
+priv fn save_setting_eq(a: SaveSetting, b: SaveSetting) -> bool {
+    if a.kind != b.kind { return false }
+    match a.kind {
+        1u32 => a.quality == b.quality
+        2u32 => a.tiff_compression == b.tiff_compression
+        _ => true
+    }
+}
+
+@derive(Copy, Default)
+priv struct SaveParams {
+    has_quality: bool = false
+    quality: f64 = 0.0f64
+    has_compression: bool = false
+    compression: u32 = 0u32
+    multi: bool = false
+    page: bool = false
+    flush: bool = false
+}
+
+priv fn save_params_setting(p: SaveParams, codec_id: u32) -> SaveSetting fails { StatusErr } {
+    if codec_id == CODEC_JPEG && p.has_quality {
+        return SaveSetting { kind: SETTING_QUALITY, quality: p.quality, tiff_compression: 0u16 }
+    }
+    if codec_id == CODEC_TIFF && p.has_compression {
+        let tag = match p.compression {
+            2u32 => 5u16     // LZW
+            3u32 => 3u16     // CCITT Group 3
+            4u32 => 4u16     // CCITT Group 4
+            5u32 => 32773u16 // PackBits
+            6u32 => 1u16     // Uncompressed
+            _ => fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        return SaveSetting { kind: SETTING_TIFF, quality: 0.0f64, tiff_compression: tag }
+    }
+    SaveSetting.default()
+}
+
+priv fn save_params_read(
+    ptr: u64,
+) -> SaveParams needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let out = SaveParams.default()
+    if ptr == 0u64 { return out }
+    if !guest_buf_ok(ptr, 4u64, 1u64, false) { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let count = guest_rd_u32(ptr) ?? 0u32
+    if count == 0u32 { return out }
+    if count > MAX_ENCODER_PARAMS { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let values_va = ptr + 8u64 // Win64 padding before 32-byte EncoderParameter array
+    if !guest_buf_ok(values_va, count.to_u64(), 32u64, false) {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    for i in 0u64..count.to_u64() {
+        let base = values_va + i * 32u64
+        let .Some(guid) = guest_rd_guid(base) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+        let p_count = guest_rd_u32(base + 16u64) ?? 0u32
+        let p_kind = guest_rd_u32(base + 20u64) ?? 0u32
+        let p_data = guest_rd_u64(base + 24u64) ?? 0u64
+        let is_sf = guid_eq(guid, ENCODER_SAVE_FLAG_GUID)
+        let is_q = guid_eq(guid, ENCODER_QUALITY_GUID)
+        let is_c = guid_eq(guid, ENCODER_COMPRESSION_GUID)
+        if (!is_sf && !is_q && !is_c) || p_kind != ENCODER_PARAM_VALUE_TYPE_LONG || p_count == 0u32 {
+            continue
+        }
+        if p_count > 1024u32 || !guest_buf_ok(p_data, p_count.to_u64(), 4u64, false) {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        if is_c {
+            if !out.has_compression {
+                out.has_compression = true
+                out.compression = guest_rd_u32(p_data) ?? 0u32
+            }
+        } else if is_q {
+            if !out.has_quality {
+                out.has_quality = true
+                let raw_q = std.num.min(guest_rd_u32(p_data) ?? 0u32, 100u32)
+                out.quality = raw_q.to_f64() / 100.0f64
+            }
+        } else {
+            for j in 0u64..p_count.to_u64() {
+                let v = guest_rd_u32(p_data + j * 4u64) ?? 0u32
+                if v == ENCODER_VAL_MULTI_FRAME { out.multi = true }
+                else if v == ENCODER_VAL_FLUSH { out.flush = true }
+                else if v == ENCODER_VAL_DIMENSION_PAGE { out.page = true }
+            }
+        }
+    }
+    out
+}
+
+pub enum SaveDestination {
+    File(str)
+    Stream(u64)
+}
+
+@derive(Copy)
+pub enum SaveSink {
+    File(u32)
+    Stream(u64)
+}
+
+pub enum SavePages {
+    Single(Vec<u8>)
+    Multiple { pub frames: Vec<HostEncodingFrame>, pub bytes: u64 }
+}
+
+pub struct ActiveEncoder {
+    pub sink: SaveSink
+    pub codec_id: u32
+    pub pages: SavePages
+    pub setting: SaveSetting
+}
+
+priv fn save_sink_close(sink: SaveSink) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    match sink {
+        .File(fid) => GdiplusCoreHost.file_close(fid)
+        .Stream(stream) => com_release(stream)
+    }
+}
+
+priv fn validate_encoding_frame(frame: HostEncodingFrame, setting: SaveSetting) fails { StatusErr } {
+    if setting.kind == SETTING_TIFF && (setting.tiff_compression == 3u16 || setting.tiff_compression == 4u16) {
+        if frame.format != PIXEL_FORMAT_1BPP_INDEXED || (frame.rgba.len() % 4u64) != 0u64 {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        let i = 0u64
+        while i < frame.rgba.len() {
+            let r = frame.rgba[i]
+            let g = frame.rgba[i + 1u64]
+            let b = frame.rgba[i + 2u64]
+            let a = frame.rgba[i + 3u64]
+            let black = r == 0u8 && g == 0u8 && b == 0u8 && a == 255u8
+            let white = r == 255u8 && g == 255u8 && b == 255u8 && a == 255u8
+            if !black && !white { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+            i += 4u64
+        }
+    }
+}
+
+/// Direct single-frame PNG/BMP WIC encoding preserving native bit depth
+/// (including 48/64-bit wide channels).
+pub fn save_direct_encode(
+    image: u64,
+    codec_id: u32,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    if codec_id != CODEC_PNG && codec_id != CODEC_BMP { return .None }
+    let img = match GdiplusCoreHost.image_snapshot(image) {
+        .Bitmap(snap) => move snap
+        .Locked => fail StatusErr { status: STATUS_OBJECT_BUSY }
+        .NotFound | .Metafile => return .None
+    }
+    let is_png = codec_id == CODEC_PNG
+    let fmt = img.format
+    let (wic_fmt, out_bpp_bytes) = if !is_png && fmt == PIXEL_FORMAT_16BPP_RGB555 {
+        (WIC_FMT_16BPP_BGR555, 2u64)
+    } else if !is_png && fmt == PIXEL_FORMAT_32BPP_RGB {
+        (WIC_FMT_32BPP_BGR, 4u64)
+    } else if fmt == PIXEL_FORMAT_24BPP_RGB {
+        (WIC_FMT_24BPP_BGR, 3u64)
+    } else if is_png && (fmt == PIXEL_FORMAT_32BPP_RGB || fmt == PIXEL_FORMAT_16BPP_RGB555 || fmt == PIXEL_FORMAT_16BPP_RGB565) {
+        (WIC_FMT_24BPP_BGR, 3u64)
+    } else if is_png && (fmt == PIXEL_FORMAT_32BPP_ARGB || fmt == PIXEL_FORMAT_32BPP_PARGB || fmt == PIXEL_FORMAT_16BPP_ARGB1555) {
+        (WIC_FMT_32BPP_BGRA, 4u64)
+    } else if is_png && fmt == PIXEL_FORMAT_48BPP_RGB {
+        (WIC_FMT_48BPP_RGB, 6u64)
+    } else if is_png && (fmt == PIXEL_FORMAT_64BPP_ARGB || fmt == PIXEL_FORMAT_64BPP_PARGB) {
+        (WIC_FMT_64BPP_RGBA, 8u64)
+    } else {
+        return .None
+    }
+    let wu = img.width.to_u64()
+    let hu = img.height.to_u64()
+    let .Some(stride) = checked_mul64(wu, out_bpp_bytes) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(size) = checked_mul64(stride, hu) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(bpp) = pixel_format_bpp(fmt) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let .Some(packed) = min_row_bytes(img.width, bpp) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let src_row = zero_vec(packed)?
+    let pixels = zero_vec(size)?
+    let is_wide = fmt == PIXEL_FORMAT_48BPP_RGB || fmt == PIXEL_FORMAT_64BPP_ARGB || fmt == PIXEL_FORMAT_64BPP_PARGB
+    let is_copy = fmt == PIXEL_FORMAT_24BPP_RGB || fmt == PIXEL_FORMAT_32BPP_ARGB
+        || (!is_png && (fmt == PIXEL_FORMAT_16BPP_RGB555 || fmt == PIXEL_FORMAT_32BPP_RGB))
+    for y in 0u64..hu {
+        if !read_scanline_into(img, y.to_u32(), packed, mut src_row, 0u64) {
+            fail StatusErr { status: STATUS_GENERIC_ERROR }
+        }
+        let d_row = y * stride
+        if is_wide {
+            for x in 0u64..wu {
+                let .Some(bgra) = read_wide(fmt, src_row.view_of(), x) else {
+                    fail StatusErr { status: STATUS_GENERIC_ERROR }
+                }
+                let d = d_row + x * out_bpp_bytes
+                wr_le_u16(mut pixels, d, bgra[2u64])
+                wr_le_u16(mut pixels, d + 2u64, bgra[1u64])
+                wr_le_u16(mut pixels, d + 4u64, bgra[0u64])
+                if out_bpp_bytes == 8u64 {
+                    wr_le_u16(mut pixels, d + 6u64, bgra[3u64])
+                }
+            }
+        } else if is_copy {
+            for i in 0u64..packed { pixels[d_row + i] = src_row[i] }
+        } else {
+            for x in 0u64..wu {
+                let .Some(c) = decode_pixel_from_row(fmt, src_row.view_of(), x) else {
+                    fail StatusErr { status: STATUS_GENERIC_ERROR }
+                }
+                let d = d_row + x * out_bpp_bytes
+                pixels[d] = (c & 0xFFu32).to_u8()
+                pixels[d + 1u64] = ((c >> 8u32) & 0xFFu32).to_u8()
+                pixels[d + 2u64] = ((c >> 16u32) & 0xFFu32).to_u8()
+                if out_bpp_bytes == 4u64 {
+                    pixels[d + 3u64] = ((c >> 24u32) & 0xFFu32).to_u8()
+                }
+            }
+        }
+    }
+    let empty_pal: [u32; 0] = []
+    let .Some(data) = GdiplusCoreHost.wic_encode_image(
+        is_png, img.width, img.height, wic_fmt, stride.to_u32(), pixels.view_of(), empty_pal, img.xres.to_f64(), img.yres.to_f64(),
+    ) else {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    if is_png && img.props.has_any {
+        match GdiplusCoreHost.props_postencode_png(move data, img.props, .None) {
+            .Ok(d) => {
+                if d.len() > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+                return .Some(move d)
+            }
+            .Err(st) => fail StatusErr { status: st }
+        }
+    }
+    if data.len() > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    .Some(move data)
+}
+
+pub fn save_encode_frames(
+    frames: [HostEncodingFrame],
+    codec_id: u32,
+    setting: SaveSetting,
+) -> Vec<u8> needs { GdiplusCoreHost } fails { StatusErr } {
+    for i in 0u64..frames.len() {
+        validate_encoding_frame(frames[i], setting)?
+    }
+    let .Some(bytes) = GdiplusCoreHost.codec_encode_frames(
+        codec_id, frames, setting.kind, setting.quality, setting.tiff_compression,
+    ) else {
+        fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    let any_props = false
+    for i in 0u64..frames.len() {
+        if frames[i].props.has_any { any_props = true }
+    }
+    if any_props {
+        match GdiplusCoreHost.props_postencode(codec_id, frames, move bytes) {
+            .Ok(d) => bytes = move d
+            .Err(st) => fail StatusErr { status: st }
+        }
+    }
+    if setting.kind == SETTING_TIFF {
+        let chk = GdiplusCoreHost.props_check_tiff_compression(bytes.view_of(), frames.len(), setting.tiff_compression)
+        if chk != STATUS_OK { fail StatusErr { status: chk } }
+    }
+    if bytes.len() > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    move bytes
+}
+
+priv fn save_single_image(
+    image: u64,
+    codec_id: u32,
+    setting: SaveSetting,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let indexed: Option<Vec<u8>> = if setting.kind == SETTING_TIFF && (setting.tiff_compression == 3u16 || setting.tiff_compression == 4u16) {
+        .None
+    } else if setting.kind == SETTING_TIFF {
+        encode_indexed_with_compression(image, codec_id, setting.tiff_compression)?
+    } else {
+        encode_indexed(image, codec_id)?
+    }
+    if indexed is .Some(b) { return move b }
+    if save_direct_encode(image, codec_id)? is .Some(b) { return move b }
+    let frame = match GdiplusCoreHost.encoding_frame(image) {
+        .Ok(f) => move f
+        .Err(st) => fail StatusErr { status: st }
+    }
+    let list: Vec<HostEncodingFrame> = Vec.new()
+    list.push(move frame)
+    save_encode_frames(list.view_of(), codec_id, setting)?
+}
+
+priv fn save_open_file(win_path: str) -> u32 needs { GdiplusCoreHost } fails { StatusErr } {
+    match GdiplusCoreHost.check_path_policy(win_path, true) {
+        .Allowed => {}
+        .Denied => fail StatusErr { status: STATUS_ACCESS_DENIED }
+        .Invalid => fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+    match GdiplusCoreHost.file_open_write(win_path) {
+        .Ok(fid) => fid
+        .Err(st) => fail StatusErr { status: st }
+    }
+}
+
+priv fn encoder_finish(
+    mut s: GdipCoreState,
+    move enc: ActiveEncoder,
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let sink = enc.sink
+    let data_res = try {
+        match enc.pages {
+            .Single(data) => move data
+            .Multiple { frames, .. } => save_encode_frames(frames.view_of(), enc.codec_id, enc.setting)?
+        }
+    }
+    let write_res: Result<(), StatusErr> = match data_res {
+        .Ok(bytes) => match sink {
+            .File(fid) => {
+                let st = GdiplusCoreHost.file_write_all(fid, bytes.view_of())
+                if st == STATUS_OK { .Ok(()) } else { .Err(StatusErr { status: st }) }
+            }
+            .Stream(stream) => try write_stream_all(mut s, stream, bytes.view_of())
+        }
+        .Err(e) => .Err(e)
+    }
+    save_sink_close(sink)
+    match write_res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Commit any unfinished deferred save attached to `image`.
+pub fn save_dispose(mut s: GdipCoreState, image: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if s.encoders.remove(image) is .Some(enc) {
+        let _ = (try encoder_finish(mut s, move enc)).is_ok()
+    }
+}
+
+/// Discard all active deferred encoders on `GdiplusShutdown` (closing sinks without committing).
+pub fn save_clear(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let keys = s.encoders.keys_view()
+    let list: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() { list.push(keys[i]) }
+    let sinks: Vec<SaveSink> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        if s.encoders.remove(list[i]) is .Some(enc) { sinks.push(enc.sink) }
+    }
+    for i in 0u64..sinks.len() { save_sink_close(sinks[i]) }
+}
+
+/// Begin an immediate or deferred (`EncoderValueMultiFrame`) save for `image`.
+pub fn save_begin(
+    mut s: GdipCoreState,
+    image: u64,
+    dest: SaveDestination,
+    codec_id: u32,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let res = try {
+        let params = save_params_read(params_va)?
+        save_dispose(mut s, image)
+        if !GdiplusCoreHost.is_initialized() { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+        let .Some(info) = GdiplusCoreHost.image_info(image) else {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        if codec_id == CODEC_PNG && info.format == PIXEL_FORMAT_16BPP_GRAYSCALE {
+            fail StatusErr { status: STATUS_GENERIC_ERROR }
+        }
+        let setting = save_params_setting(params, codec_id)?
+        if !params.multi {
+            let bytes = save_single_image(image, codec_id, setting)?
+            match dest {
+                .File(path) => {
+                    let fid = save_open_file(path)?
+                    let st = GdiplusCoreHost.file_write_all(fid, bytes.view_of())
+                    GdiplusCoreHost.file_close(fid)
+                    if st != STATUS_OK { fail StatusErr { status: st } }
+                }
+                .Stream(stream) => write_stream_all(mut s, stream, bytes.view_of())?
+            }
+            return STATUS_OK
+        }
+        if !GdiplusCoreHost.image_exists(image) { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+        let pages = if codec_id == CODEC_TIFF || codec_id == CODEC_GIF {
+            let frame = match GdiplusCoreHost.encoding_frame(image) {
+                .Ok(f) => move f
+                .Err(st) => fail StatusErr { status: st }
+            }
+            validate_encoding_frame(frame, setting)?
+            let .Some(total) = checked_add64(frame.rgba.len(), 64u64) else {
+                fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+            }
+            if total > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+            let list: Vec<HostEncodingFrame> = Vec.new()
+            list.push(move frame)
+            SavePages.Multiple { frames: move list, bytes: total }
+        } else {
+            SavePages.Single(save_single_image(image, codec_id, setting)?)
+        }
+        let sink = match dest {
+            .File(path) => SaveSink.File(save_open_file(path)?)
+            .Stream(stream) => {
+                let _ = com_method_target(stream, 2u64)?
+                let _ = com_method_target(stream, 4u64)?
+                let _ = com_invoke4(stream, 1u64, 0u64, 0u64, 0u64)?
+                SaveSink.Stream(stream)
+            }
+        }
+        if !GdiplusCoreHost.is_initialized() || !GdiplusCoreHost.image_exists(image) {
+            save_sink_close(sink)
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        if s.encoders.contains(image) {
+            save_sink_close(sink)
+            fail StatusErr { status: STATUS_OBJECT_BUSY }
+        }
+        s.encoders.insert(image, ActiveEncoder { sink, codec_id, pages: move pages, setting })
+    }
+    match res {
+        .Ok(_) => STATUS_OK
+        .Err(e) => e.status
+    }
+}
+
+/// `GpStatus GdipSaveAdd(GpImage *image, GDIPCONST EncoderParameters *encoderParams)`.
+pub fn gdip_save_add(
+    mut s: GdipCoreState,
+    image: u64,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    gdip_save_add_image(mut s, image, image, params_va)
+}
+
+/// `GpStatus GdipSaveAddImage(GpImage *image, GpImage *newImage, GDIPCONST EncoderParameters *encoderParams)`.
+pub fn gdip_save_add_image(
+    mut s: GdipCoreState,
+    image: u64,
+    additional: u64,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if params_va == 0u64 || !GdiplusCoreHost.image_exists(image) || !GdiplusCoreHost.image_exists(additional) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !s.encoders.contains(image) { return STATUS_WIN32_ERROR }
+    let flags = try { save_params_read(params_va)? } catch { e => return e.status }
+    if flags.flush {
+        let .Some(enc) = s.encoders.remove(image) else { return STATUS_WIN32_ERROR }
+        match try encoder_finish(mut s, move enc) {
+            .Ok(_) => return STATUS_OK
+            .Err(e) => return e.status
+        }
+    }
+    if !flags.page { return STATUS_INVALID_PARAMETER }
+    let frame = match GdiplusCoreHost.encoding_frame(additional) {
+        .Ok(f) => move f
+        .Err(st) => return st
+    }
+    let .Some(enc) = s.encoders.remove(image) else { return STATUS_WIN32_ERROR }
+    let append_res = try {
+        if flags.has_compression && enc.codec_id == CODEC_TIFF {
+            let next_set = save_params_setting(flags, enc.codec_id)?
+            if !save_setting_eq(next_set, enc.setting) {
+                fail StatusErr { status: STATUS_INVALID_PARAMETER }
+            }
+        }
+        match enc.pages {
+            .Single(data) => {
+                enc.pages = .Single(move data)
+                fail StatusErr { status: STATUS_GENERIC_ERROR }
+            }
+            .Multiple { frames, bytes } => {
+                let flist = frames
+                let vres = try {
+                    validate_encoding_frame(frame, enc.setting)?
+                    let .Some(t1) = checked_add64(bytes, frame.rgba.len()) else {
+                        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+                    }
+                    let .Some(t2) = checked_add64(t1, 64u64) else {
+                        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+                    }
+                    if t2 > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+                    t2
+                }
+                match vres {
+                    .Ok(total) => {
+                        flist.push(move frame)
+                        enc.pages = .Multiple { frames: move flist, bytes: total }
+                    }
+                    .Err(e) => {
+                        enc.pages = .Multiple { frames: move flist, bytes }
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+    s.encoders.insert(image, move enc)
+    match append_res {
+        .Ok(_) => STATUS_OK
+        .Err(e) => e.status
+    }
+}

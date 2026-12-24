@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/blend.rs, adapted from Wine
+// 12.0-rc2 dlls/gdiplus/{brush,graphics}.c.
+// Copyright (C) 2007 Google (Evan Stade), 2003-2004, 2007 Novell, Inc.
+// (Ravindra) and the Wine authors.
+
+/// Shared gradient ramps (`GpBlend`) and alpha-weighted (linear/sRGB) color
+/// interpolation.
+namespace win32_gdiplus_core
+
+@derive(Show)
+pub struct GpBlend {
+    /// `(position, factor)` stops.
+    pub factors: Vec<(f32, f32)>
+    /// `(position, argb)` preset color stops.
+    pub colors: Vec<(f32, u32)>
+}
+
+pub fn GpBlend.default_blend() -> GpBlend {
+    let factors: Vec<(f32, f32)> = Vec.new()
+    factors.push((1.0f32, 1.0f32))
+    GpBlend { factors: move factors, colors: Vec.new() }
+}
+
+pub fn GpBlend.count(b: GpBlend) -> i32 { b.factors.len().to_i32() }
+pub fn GpBlend.preset_count(b: GpBlend) -> i32 { b.colors.len().to_i32() }
+
+priv fn read_positions(pos_va: u64, n: u64) -> Vec<f32> needs { port_guest_mem.GuestMemSys } fails { StatusErr } {
+    if n > 1u64 {
+        let p0 = guest_rd_f32(pos_va) ?? std.f32.NAN
+        let pn = guest_rd_f32(pos_va + (n - 1u64) * 4u64) ?? std.f32.NAN
+        if p0 != 0.0f32 || pn != 1.0f32 {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let last = std.f32.NEG_INFINITY
+    for i in 0u64..n {
+        let p = guest_rd_f32(pos_va + i * 4u64) ?? std.f32.NAN
+        if !std.f32.is_finite(p) || p < last {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        last = p
+        out.push(p)
+    }
+    move out
+}
+
+pub fn GpBlend.set(
+    mut b: GpBlend,
+    vals_va: u64,
+    pos_va: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if count <= 0i32 || vals_va == 0u64 || pos_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let n = count.cast_unsigned().to_u64()
+    if n > MAX_OWNED_BYTES / 8u64 { return STATUS_OUT_OF_MEMORY }
+    if !guest_buf_ok(vals_va, n, 4u64, false) || !guest_buf_ok(pos_va, n, 4u64, false) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let positions = try { read_positions(pos_va, n)? } catch { e => return e.status }
+    let stops: Vec<(f32, f32)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let v = guest_rd_f32(vals_va + i * 4u64) ?? std.f32.NAN
+        if !std.f32.is_finite(v) { return STATUS_INVALID_PARAMETER }
+        stops.push((positions[i], v))
+    }
+    b.factors = move stops
+    STATUS_OK
+}
+
+pub fn GpBlend.get(
+    b: GpBlend,
+    vals_va: u64,
+    pos_va: u64,
+    count: i32,
+    is_path: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if count <= 0i32 || vals_va == 0u64 || pos_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let n = b.factors.len()
+    if count.cast_unsigned().to_u64() < n { return STATUS_INSUFFICIENT_BUFFER }
+    let skip_pos = is_path && n == 1u64
+    if !guest_buf_ok(vals_va, n, 4u64, true) || (!skip_pos && !guest_buf_ok(pos_va, n, 4u64, true)) {
+        return STATUS_INVALID_PARAMETER
+    }
+    for i in 0u64..n {
+        let pair = b.factors[i]
+        let _ = guest_wr_f32(vals_va + i * 4u64, pair.1)
+        if !skip_pos {
+            let _ = guest_wr_f32(pos_va + i * 4u64, pair.0)
+        }
+    }
+    STATUS_OK
+}
+
+pub fn GpBlend.set_preset(
+    mut b: GpBlend,
+    vals_va: u64,
+    pos_va: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if count < 2i32 || vals_va == 0u64 || pos_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let n = count.cast_unsigned().to_u64()
+    if n > MAX_OWNED_BYTES / 8u64 { return STATUS_OUT_OF_MEMORY }
+    if !guest_buf_ok(vals_va, n, 4u64, false) || !guest_buf_ok(pos_va, n, 4u64, false) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let positions = try { read_positions(pos_va, n)? } catch { e => return e.status }
+    let stops: Vec<(f32, u32)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let c = guest_rd_u32(vals_va + i * 4u64) ?? 0u32
+        stops.push((positions[i], c))
+    }
+    b.colors = move stops
+    STATUS_OK
+}
+
+pub fn GpBlend.get_preset(
+    b: GpBlend,
+    vals_va: u64,
+    pos_va: u64,
+    count: i32,
+    is_path: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if is_path && count < 0i32 { return STATUS_OUT_OF_MEMORY }
+    if count < 2i32 || vals_va == 0u64 || pos_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let n = b.colors.len()
+    if n == 0u64 { return STATUS_GENERIC_ERROR }
+    if is_path && count.cast_unsigned().to_u64() != n { return STATUS_INVALID_PARAMETER }
+    if count.cast_unsigned().to_u64() < n { return STATUS_INSUFFICIENT_BUFFER }
+    if !guest_buf_ok(vals_va, n, 4u64, true) || !guest_buf_ok(pos_va, n, 4u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    for i in 0u64..n {
+        let pair = b.colors[i]
+        let _ = guest_wr_u32(vals_va + i * 4u64, pair.1)
+        let _ = guest_wr_f32(pos_va + i * 4u64, pair.0)
+    }
+    STATUS_OK
+}
+
+pub fn GpBlend.linear(mut b: GpBlend, focus: f32, scale: f32) -> u32 {
+    if !(focus >= 0.0f32 && focus <= 1.0f32) || !std.f32.is_finite(scale) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let curve: Vec<(f32, f32)> = Vec.with_capacity(3u64)
+    if focus > 0.0f32 { curve.push((0.0f32, 0.0f32)) }
+    curve.push((focus, scale))
+    if focus < 1.0f32 { curve.push((1.0f32, 0.0f32)) }
+    b.factors = move curve
+    STATUS_OK
+}
+
+pub fn GpBlend.sigma(mut b: GpBlend, focus: f32, scale: f32) -> u32 {
+    if !(focus >= 0.0f32 && focus <= 1.0f32) || !(scale >= 0.0f32 && scale <= 1.0f32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let sqrt2 = std.f64.sqrt(2.0f64)
+    let top = std.f64.erf(sqrt2)
+    let curve: Vec<(f32, f32)> = Vec.with_capacity(33u64)
+    if focus > 0.0f32 {
+        for i in 0u64..16u64 {
+            let t = i.to_f32() / 16.0f32
+            let val = std.f64.erf(sqrt2 * (2.0f64 * t.to_f64() - 1.0f64))
+            let y = (scale.to_f64() * (val + top) / (2.0f64 * top)).to_f32()
+            curve.push((focus * t, y))
+        }
+    }
+    curve.push((focus, scale))
+    if focus < 1.0f32 {
+        for i in 1u64..=16u64 {
+            let t = i.to_f32() / 16.0f32
+            let u = 1.0f32 - t
+            let val = std.f64.erf(sqrt2 * (2.0f64 * u.to_f64() - 1.0f64))
+            let y = (scale.to_f64() * (val + top) / (2.0f64 * top)).to_f32()
+            curve.push((focus + (1.0f32 - focus) * t, y))
+        }
+    }
+    b.factors = move curve
+    STATUS_OK
+}
+
+pub fn bracket_f32(stops: [(f32, f32)], p: f32) -> (f32, f32, f32) {
+    let lo = 0u64
+    let hi = stops.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if stops[mid].0 < p { lo = mid + 1u64 } else { hi = mid }
+    }
+    let right = std.num.clamp(lo, 1u64, stops.len() - 1u64)
+    let a = stops[right - 1u64]
+    let b = stops[right]
+    let t = if b.0 > a.0 { (p - a.0) / (b.0 - a.0) } else { 0.0f32 }
+    (a.1, b.1, clamp_unit(t))
+}
+
+pub fn bracket_u32(stops: [(f32, u32)], p: f32) -> (u32, u32, f32) {
+    let lo = 0u64
+    let hi = stops.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if stops[mid].0 < p { lo = mid + 1u64 } else { hi = mid }
+    }
+    let right = std.num.clamp(lo, 1u64, stops.len() - 1u64)
+    let a = stops[right - 1u64]
+    let b = stops[right]
+    let t = if b.0 > a.0 { (p - a.0) / (b.0 - a.0) } else { 0.0f32 }
+    (a.1, b.1, clamp_unit(t))
+}
+
+pub fn clamp_unit(x: f32) -> f32 {
+    if !(x > 0.0f32) { return 0.0f32 }
+    if x >= 1.0f32 { return 1.0f32 }
+    x
+}
+
+priv fn srgb_decode(v: u32) -> f32 {
+    let x = v.to_f32() / 255.0f32
+    if x <= 0.04045f32 { x / 12.92f32 } else { std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+priv fn srgb_encode(v: f32) -> f32 {
+    if v <= 0.0031308f32 { 12.92f32 * v } else { 1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32 }
+}
+
+priv fn blend_channel(start: u32, end: u32, shift: u32, a: u32, b: u32, sum: u32, gamma: bool) -> u32 {
+    let x = (start >> shift) & 255u32
+    let y = (end >> shift) & 255u32
+    if !gamma {
+        return (x * a + y * b) / sum
+    }
+    let v = (srgb_decode(x) * a.to_f32() + srgb_decode(y) * b.to_f32()) / sum.to_f32()
+    let enc = srgb_encode(v) * 255.0f32
+    if !(enc > 0.0f32) { return 0u32 }
+    if enc >= 255.0f32 { return 255u32 }
+    std.f32.round(enc).to_u32_sat()
+}
+
+pub fn blend_colors(start: u32, end: u32, t: f32, gamma: bool) -> u32 {
+    let weight = std.f32.round(clamp_unit(t) * 255.0f32).to_u32_sat()
+    let a = (start >> 24u32) * (255u32 - weight)
+    let b = (end >> 24u32) * weight
+    let sum = a + b
+    if sum < 255u32 { return 0u32 }
+    let r = blend_channel(start, end, 16u32, a, b, sum, gamma)
+    let g = blend_channel(start, end, 8u32, a, b, sum, gamma)
+    let bl = blend_channel(start, end, 0u32, a, b, sum, gamma)
+    ((sum / 255u32) << 24u32) | (r << 16u32) | (g << 8u32) | bl
+}
+
+pub fn GpBlend.sample(b: GpBlend, start: u32, end: u32, t_in: f32, gamma: bool) -> u32 {
+    let t = clamp_unit(t_in)
+    if b.factors.len() > 1u64 {
+        let (fa, fb, u) = bracket_f32(b.factors.view_of(), t)
+        t = clamp_unit(fa * (1.0f32 - u) + fb * u)
+    }
+    if b.colors.is_empty() {
+        blend_colors(start, end, t, gamma)
+    } else {
+        let (ca, cb, u) = bracket_u32(b.colors.view_of(), t)
+        blend_colors(ca, cb, u, gamma)
+    }
+}

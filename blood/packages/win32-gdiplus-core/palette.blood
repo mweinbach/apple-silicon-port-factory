@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/palette.rs, adapted from Wine
+// 12.0-rc2 dlls/gdiplus/{image,graphics,tests/image}.c and
+// dlls/windowscodecs/palette.c.
+// Copyright (C) 2007 Google (Evan Stade), 2009 Vincent Povirk for CodeWeavers,
+// 2012, 2016 Dmitry Timoshkov, 2016 Sebastian Lackner and the Wine authors.
+
+/// Indexed bitmap palettes, fixed/default palettes, RGB565 median-cut
+/// quantization, `GdipSetImagePalette`, `GdipCreateHalftonePalette`, and
+/// `GdipInitializePalette`.
+namespace win32_gdiplus_core
+
+pub const PALETTE_FLAG_HAS_ALPHA: u32 = 1u32
+pub const PALETTE_FLAG_GRAYSCALE: u32 = 2u32
+pub const PALETTE_FLAG_HALFTONE: u32 = 4u32
+
+pub const PALETTE_BW: [u32; 2] = [0xFF00_0000u32, 0xFFFF_FFFFu32]
+
+priv const PALETTE_INDEXED_16: [u32; 16] = [
+    0xFF00_0000u32
+    0xFF80_0000u32
+    0xFF00_8000u32
+    0xFF80_8000u32
+    0xFF00_0080u32
+    0xFF80_0080u32
+    0xFF00_8080u32
+    0xFF80_8080u32
+    0xFFC0_C0C0u32
+    0xFFFF_0000u32
+    0xFF00_FF00u32
+    0xFFFF_FF00u32
+    0xFF00_00FFu32
+    0xFFFF_00FFu32
+    0xFF00_FFFFu32
+    0xFFFF_FFFFu32
+]
+
+priv const PALETTE_EXTRA_8: [u32; 8] = [
+    0xFFC0_C0C0u32
+    0xFF80_8080u32
+    0xFF80_0000u32
+    0xFF00_8000u32
+    0xFF00_0080u32
+    0xFF80_8000u32
+    0xFF80_0080u32
+    0xFF00_8080u32
+]
+
+priv fn append_cube(mut colors: Vec<u32>, red: u32, green: u32, blue: u32) {
+    for r in 0u64..red.to_u64() {
+        let rv = (r.to_u32() * 255u32 + (red - 1u32) / 2u32) / (red - 1u32)
+        for g in 0u64..green.to_u64() {
+            let gv = (g.to_u32() * 255u32 + (green - 1u32) / 2u32) / (green - 1u32)
+            let rg = 0xFF00_0000u32 | (rv << 16u32) | (gv << 8u32)
+            for b in 0u64..blue.to_u64() {
+                let bv = (b.to_u32() * 255u32 + (blue - 1u32) / 2u32) / (blue - 1u32)
+                colors.push(rg | bv)
+            }
+        }
+    }
+}
+
+/// Default `Scan0` palette for indexed formats (indices `16..40` are transparent
+/// in `8bppIndexed`, matching Wine/GDI+).
+pub fn palette_for_format(fmt: u32) -> GpPalette {
+    if fmt == PIXEL_FORMAT_1BPP_INDEXED {
+        let e: Vec<u32> = Vec.with_capacity(2u64)
+        e.push(PALETTE_BW[0u64])
+        e.push(PALETTE_BW[1u64])
+        return GpPalette { flags: PALETTE_FLAG_GRAYSCALE, entries: move e, is_scan0_eight: false }
+    }
+    if fmt == PIXEL_FORMAT_4BPP_INDEXED {
+        let e: Vec<u32> = Vec.with_capacity(16u64)
+        for i in 0u64..16u64 { e.push(PALETTE_INDEXED_16[i]) }
+        return GpPalette { flags: 0u32, entries: move e, is_scan0_eight: false }
+    }
+    if fmt == PIXEL_FORMAT_8BPP_INDEXED {
+        let e: Vec<u32> = Vec.with_capacity(256u64)
+        for i in 0u64..16u64 { e.push(PALETTE_INDEXED_16[i]) }
+        for _ in 16u64..40u64 { e.push(0u32) }
+        append_cube(mut e, 6u32, 6u32, 6u32)
+        return GpPalette { flags: PALETTE_FLAG_HALFTONE, entries: move e, is_scan0_eight: true }
+    }
+    GpPalette.empty()
+}
+
+pub fn palette_grayscale256() -> GpPalette {
+    let e: Vec<u32> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        let v = i.to_u32()
+        e.push(0xFF00_0000u32 | (v * 0x0001_0101u32))
+    }
+    GpPalette { flags: PALETTE_FLAG_GRAYSCALE, entries: move e, is_scan0_eight: false }
+}
+
+priv fn argb_l1(a: u32, b: u32) -> u32 {
+    abs_diff_u8(((a >> 24u32) & 0xFFu32).to_u8(), ((b >> 24u32) & 0xFFu32).to_u8())
+        + abs_diff_u8(((a >> 16u32) & 0xFFu32).to_u8(), ((b >> 16u32) & 0xFFu32).to_u8())
+        + abs_diff_u8(((a >> 8u32) & 0xFFu32).to_u8(), ((b >> 8u32) & 0xFFu32).to_u8())
+        + abs_diff_u8((a & 0xFFu32).to_u8(), (b & 0xFFu32).to_u8())
+}
+
+/// Nearest palette entry by L1 ARGB distance (lowest index wins ties).
+pub fn palette_nearest(pal: GpPalette, argb: u32) -> u64 {
+    let n = pal.entries.len()
+    if n == 0u64 { return 0u64 }
+    let best = 0u64
+    let min_d = 0xFFFF_FFFFu32
+    let scan_len = n
+    if n == 256u64 && pal.is_scan0_eight {
+        let r = ((argb >> 16u32) & 0xFFu32).to_u64()
+        let g = ((argb >> 8u32) & 0xFFu32).to_u64()
+        let b = (argb & 0xFFu32).to_u64()
+        best = 40u64 + ((r + 25u64) / 51u64) * 36u64 + ((g + 25u64) / 51u64) * 6u64 + ((b + 25u64) / 51u64)
+        min_d = argb_l1(argb, pal.entries[best])
+        scan_len = 17u64
+    }
+    for i in 0u64..scan_len {
+        let entry = pal.entries[i]
+        if entry == argb { return i }
+        let d = argb_l1(argb, entry)
+        if d < min_d || (d == min_d && i < best) {
+            min_d = d
+            best = i
+        }
+    }
+    best
+}
+
+pub fn palette_read_guest(
+    ptr: u64,
+) -> GpPalette needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    if !guest_buf_ok(ptr, 2u64, 4u64, false) {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let flags = guest_rd_u32(ptr) ?? 0u32
+    let count = (guest_rd_u32(ptr + 4u64) ?? 0u32).to_u64()
+    if count > 256u64 || !guest_buf_ok(ptr, 2u64 + count, 4u64, false) {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let entries: Vec<u32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        entries.push(guest_rd_u32(ptr + (2u64 + i) * 4u64) ?? 0u32)
+    }
+    GpPalette { flags, entries: move entries, is_scan0_eight: false }
+}
+
+pub fn palette_write_guest(
+    pal: GpPalette,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let n = pal.entries.len()
+    if !guest_buf_ok(out_va, 2u64 + n, 4u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u32(out_va, pal.flags)
+    let _ = guest_wr_u32(out_va + 4u64, n.to_u32())
+    for i in 0u64..n {
+        let _ = guest_wr_u32(out_va + (2u64 + i) * 4u64, pal.entries[i])
+    }
+    STATUS_OK
+}
+
+/// `GpStatus GdipSetImagePalette(GpImage *image, GDIPCONST ColorPalette *palette)`.
+pub fn gdip_set_image_palette(
+    image: u64,
+    pal_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if image == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(_) = GdiplusCoreHost.image_info(image) else { return STATUS_INVALID_PARAMETER }
+    let pal = try { palette_read_guest(pal_va)? } catch { e => return e.status }
+    GdiplusCoreHost.set_image_palette(image, pal)
+}
+
+/// `HPALETTE GdipCreateHalftonePalette(void)`.
+pub fn gdip_create_halftone_palette() -> u64 needs { GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return 0u64 }
+    GdiplusCoreHost.gdi_create_halftone_palette(0u64)
+}
+
+/// Build a fixed GDI+ `PaletteType` (`2..=9`), optionally appending transparent black.
+pub fn palette_fixed(kind: u32, transparent: bool) -> GpPalette fails { StatusErr } {
+    let colors: Vec<u32> = Vec.with_capacity(257u64)
+    if kind == 2u32 {
+        colors.push(PALETTE_BW[0u64])
+        colors.push(PALETTE_BW[1u64])
+    } else if kind >= 3u32 && kind <= 7u32 {
+        let n = kind - 1u32
+        append_cube(mut colors, n, n, n)
+        let extra_n = if (n % 2u32) == 0u32 { 8u64 } else { 1u64 }
+        for i in 0u64..extra_n { colors.push(PALETTE_EXTRA_8[i]) }
+    } else if kind == 8u32 {
+        append_cube(mut colors, 6u32, 7u32, 6u32)
+    } else if kind == 9u32 {
+        append_cube(mut colors, 8u32, 8u32, 4u32)
+    } else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    if transparent { colors.push(0u32) }
+    GpPalette { flags: kind << 8u32, entries: move colors, is_scan0_eight: false }
+}
+
+// ---------------------------------------------------------------------------
+// RGB565 median-cut quantization (PaletteTypeOptimal)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct HistBin {
+    r: u8
+    g: u8
+    b: u8
+    pixels: u32
+}
+
+@derive(Copy)
+priv struct ColorBox {
+    start: u64
+    end: u64
+    lo_r: u8
+    lo_g: u8
+    lo_b: u8
+    hi_r: u8
+    hi_g: u8
+    hi_b: u8
+    sp_r: u32
+    sp_g: u32
+    sp_b: u32
+}
+
+priv fn make_color_box(bins: [HistBin], start: u64, end: u64) -> ColorBox {
+    let lr = 255u8
+    let lg = 255u8
+    let lb = 255u8
+    let hr = 0u8
+    let hg = 0u8
+    let hb = 0u8
+    for i in start..end {
+        let bin = bins[i]
+        if bin.r < lr { lr = bin.r }
+        if bin.g < lg { lg = bin.g }
+        if bin.b < lb { lb = bin.b }
+        if bin.r > hr { hr = bin.r }
+        if bin.g > hg { hg = bin.g }
+        if bin.b > hb { hb = bin.b }
+    }
+    ColorBox {
+        start
+        end
+        lo_r: lr
+        lo_g: lg
+        lo_b: lb
+        hi_r: hr
+        hi_g: hg
+        hi_b: hb
+        sp_r: (hr - lr).to_u32() * 16u32
+        sp_g: (hg - lg).to_u32() * 12u32
+        sp_b: (hb - lb).to_u32() * 8u32
+    }
+}
+
+priv fn bin_axis(bin: HistBin, axis: u32) -> u8 {
+    match axis {
+        0u32 => bin.r
+        1u32 => bin.g
+        _ => bin.b
+    }
+}
+
+priv fn split_color_box(cb: ColorBox, mut bins: Vec<HistBin>) -> (ColorBox, ColorBox) {
+    let axis = if cb.sp_r > cb.sp_g { 0u32 } else { 1u32 }
+    let best_sp = if axis == 0u32 { cb.sp_r } else { cb.sp_g }
+    if cb.sp_b > best_sp { axis = 2u32 }
+    let cut = match axis {
+        0u32 => ((cb.lo_r.to_u32() + cb.hi_r.to_u32()) / 2u32).to_u8()
+        1u32 => ((cb.lo_g.to_u32() + cb.hi_g.to_u32()) / 2u32).to_u8()
+        _ => ((cb.lo_b.to_u32() + cb.hi_b.to_u32()) / 2u32).to_u8()
+    }
+    let mid = cb.start
+    for i in cb.start..cb.end {
+        if bin_axis(bins[i], axis) > cut {
+            let tmp = bins[i]
+            bins[i] = bins[mid]
+            bins[mid] = tmp
+            mid += 1u64
+        }
+    }
+    let upper = make_color_box(bins.view_of(), cb.start, mid)
+    let lower = make_color_box(bins.view_of(), mid, cb.end)
+    (upper, lower)
+}
+
+priv fn box_representative(cb: ColorBox, bins: [HistBin]) -> u32 {
+    let sr = 0u64
+    let sg = 0u64
+    let sb = 0u64
+    let total = 0u64
+    for i in cb.start..cb.end {
+        let bin = bins[i]
+        let w = bin.pixels.to_u64()
+        total += w
+        sr += (bin.r.to_u64() * 8u64 + 4u64) * w
+        sg += (bin.g.to_u64() * 4u64 + 2u64) * w
+        sb += (bin.b.to_u64() * 8u64 + 4u64) * w
+    }
+    if total == 0u64 { return 0xFF00_0000u32 }
+    let r = ((sr + total / 2u64) / total).to_u32()
+    let g = ((sg + total / 2u64) / total).to_u32()
+    let b = ((sb + total / 2u64) / total).to_u32()
+    0xFF00_0000u32 | (r << 16u32) | (g << 8u32) | b
+}
+
+pub fn palette_optimal(
+    bitmap: u64,
+    desired: u64,
+    transparent: bool,
+) -> GpPalette needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    if desired < 2u64 || desired > 256u64 {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let img = match GdiplusCoreHost.image_snapshot(bitmap) {
+        .Bitmap(snap) => move snap
+        .Locked => fail StatusErr { status: STATUS_WRONG_STATE }
+        .NotFound | .Metafile => fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let .Some(bpp) = pixel_format_bpp(img.format) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let .Some(row_bytes) = min_row_bytes(img.width, bpp) else {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    let row = zero_vec(row_bytes)?
+    let counts: Vec<u32> = Vec.with_capacity(65536u64)
+    for _ in 0u64..65536u64 { counts.push(0u32) }
+    for y in 0u64..img.height.to_u64() {
+        if !read_scanline_into(img, y.to_u32(), row_bytes, mut row, 0u64) {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        for x in 0u64..img.width.to_u64() {
+            let .Some(c) = decode_image_pixel(img.format, img.palette, row.view_of(), x) else {
+                fail StatusErr { status: STATUS_INVALID_PARAMETER }
+            }
+            let idx = (((c >> 8u32) & 0xF800u32) | ((c >> 5u32) & 0x07E0u32) | ((c >> 3u32) & 0x001Fu32)).to_u64()
+            counts[idx] += 1u32
+        }
+    }
+    let bins: Vec<HistBin> = Vec.new()
+    for i in 0u64..65536u64 {
+        let px = counts[i]
+        if px != 0u32 {
+            bins.push(HistBin {
+                r: (i >> 11u64).to_u8()
+                g: ((i >> 5u64) & 63u64).to_u8()
+                b: (i & 31u64).to_u8()
+                pixels: px
+            })
+        }
+    }
+    if bins.is_empty() { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let target = desired - (if transparent { 1u64 } else { 0u64 })
+    let boxes: Vec<ColorBox> = Vec.with_capacity(target)
+    boxes.push(make_color_box(bins.view_of(), 0u64, bins.len()))
+    while boxes.len() < target {
+        let best_idx = 0u64
+        let has_best = false
+        let highest = 0u32
+        let by_count = boxes.len() <= target / 2u64
+        for i in 0u64..boxes.len() {
+            let r = boxes[i]
+            let score = if by_count {
+                let cnt = r.end - r.start
+                if cnt <= 1u64 { continue }
+                cnt.to_u32()
+            } else {
+                r.sp_r * r.sp_r + r.sp_g * r.sp_g + r.sp_b * r.sp_b
+            }
+            if score > highest {
+                best_idx = i
+                has_best = true
+                highest = score
+            }
+        }
+        if !has_best { break }
+        let (upper, lower) = split_color_box(boxes[best_idx], mut bins)
+        boxes[best_idx] = upper
+        boxes.push(lower)
+    }
+    let colors: Vec<u32> = Vec.with_capacity(desired)
+    for i in 0u64..boxes.len() {
+        colors.push(box_representative(boxes[i], bins.view_of()))
+    }
+    if transparent { colors.push(0u32) }
+    GpPalette { flags: 0u32, entries: move colors, is_scan0_eight: false }
+}
+
+/// `GpStatus GdipInitializePalette(ColorPalette *palette, PaletteType palettetype, INT optimalColors, BOOL useTransparentColor, GpBitmap *bitmap)`.
+pub fn gdip_initialize_palette(
+    palette_va: u64,
+    kind: u32,
+    desired: i32,
+    transparent: i32,
+    bitmap: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(palette_va, 2u64, 4u64, false) { return STATUS_INVALID_PARAMETER }
+    let capacity = (guest_rd_u32(palette_va + 4u64) ?? 0u32).to_u64()
+    if kind == 0u32 {
+        // PaletteTypeCustom preserves caller flags, capacity, and entries.
+        return STATUS_OK
+    }
+    let pal = if kind == 1u32 {
+        if bitmap == 0u64 || desired < 2i32 || desired > 256i32 {
+            return STATUS_INVALID_PARAMETER
+        }
+        let d = desired.cast_unsigned().to_u64()
+        if capacity < d { return STATUS_GENERIC_ERROR }
+        try { palette_optimal(bitmap, d, transparent != 0i32)? } catch { e => return e.status }
+    } else {
+        try { palette_fixed(kind, transparent != 0i32)? } catch { e => return e.status }
+    }
+    if pal.entries.len() > capacity { return STATUS_GENERIC_ERROR }
+    palette_write_guest(pal, palette_va)
+}

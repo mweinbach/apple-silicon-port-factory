@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus.rs and
+// crates/win32-rt/src/misc/gdiplus/hbitmap.rs, adapted from Wine 11.23 /
+// 12.0-rc2 dlls/gdiplus/{matrix,image,tests/image}.c.
+// Copyright (C) 2007 Google (Evan Stade), 2012, 2016 Dmitry Timoshkov
+// and the Wine authors.
+
+/// `GdipVectorTransformMatrixPoints`, `GdipVectorTransformMatrixPointsI`,
+/// `GdipCreateBitmapFromHBITMAP` (via `hbitmap_snapshot`), and
+/// `GdipCreateHBITMAPFromBitmap`.
+namespace win32_gdiplus_core
+
+/// `GpStatus GdipVectorTransformMatrixPoints(GpMatrix *matrix, GpPointF *pts, INT count)`.
+pub fn gdip_vector_transform_matrix_points(
+    matrix: u64,
+    pts_va: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if matrix == 0u64 || count <= 0i32 { return STATUS_INVALID_PARAMETER }
+    let n = count.cast_unsigned().to_u64()
+    if !guest_buf_ok(pts_va, n, 8u64, false) || !guest_buf_ok(pts_va, n, 8u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(m) = GdiplusCoreHost.get_matrix(matrix) else { return STATUS_INVALID_PARAMETER }
+    for i in 0u64..n {
+        let base = pts_va + i * 8u64
+        let .Some(px) = guest_rd_f32(base) else { return STATUS_INVALID_PARAMETER }
+        let .Some(py) = guest_rd_f32(base + 4u64) else { return STATUS_INVALID_PARAMETER }
+        let _ = guest_wr_f32(base, px * m.m0 + py * m.m2)
+        let _ = guest_wr_f32(base + 4u64, px * m.m1 + py * m.m3)
+    }
+    STATUS_OK
+}
+
+/// `GpStatus GdipVectorTransformMatrixPointsI(GpMatrix *matrix, GpPoint *pts, INT count)`.
+pub fn gdip_vector_transform_matrix_points_i(
+    matrix: u64,
+    pts_va: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if matrix == 0u64 || count <= 0i32 { return STATUS_INVALID_PARAMETER }
+    let n = count.cast_unsigned().to_u64()
+    if !guest_buf_ok(pts_va, n, 8u64, false) || !guest_buf_ok(pts_va, n, 8u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(m) = GdiplusCoreHost.get_matrix(matrix) else { return STATUS_INVALID_PARAMETER }
+    for i in 0u64..n {
+        let base = pts_va + i * 8u64
+        let .Some(px) = guest_rd_i32(base) else { return STATUS_INVALID_PARAMETER }
+        let .Some(py) = guest_rd_i32(base + 4u64) else { return STATUS_INVALID_PARAMETER }
+        let fx = px.to_f32()
+        let fy = py.to_f32()
+        let nx = std.f32.round(fx * m.m0 + fy * m.m2).to_i32_sat()
+        let ny = std.f32.round(fx * m.m1 + fy * m.m3).to_i32_sat()
+        let _ = guest_wr_i32(base, nx)
+        let _ = guest_wr_i32(base + 4u64, ny)
+    }
+    STATUS_OK
+}
+
+/// Snapshot a GDI `HBITMAP` at its native bit depth (top-down, DWORD-aligned).
+/// The source bitmap's color table wins over any optional logical `HPALETTE`.
+pub fn hbitmap_snapshot(hbm: u64) -> NewBitmapSpec needs { GdiplusCoreHost } fails { StatusErr } {
+    let .Some(hdr) = GdiplusCoreHost.gdi_get_dibits_header(hbm) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let w = hdr.width
+    let h = hdr.height
+    let bpp = hdr.bpp
+    let valid_bpp = bpp == 1u32 || bpp == 4u32 || bpp == 8u32 || bpp == 16u32 || bpp == 24u32 || bpp == 32u32
+    if w == 0u32 || h == 0u32 || !valid_bpp {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    let .Some(stride) = aligned_stride(w, bpp) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(size) = checked_mul64(stride, h.to_u64()) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if size > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let comp = if bpp == 16u32 { 3u32 } else { 0u32 }
+    let .Some(data) = GdiplusCoreHost.gdi_get_dibits_topdown(hbm, w, h, bpp, comp) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let bytes = move data.bytes
+    let extra = move data.extra
+    if bytes.len() != size {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let format = if bpp == 1u32 {
+        PIXEL_FORMAT_1BPP_INDEXED
+    } else if bpp == 4u32 {
+        PIXEL_FORMAT_4BPP_INDEXED
+    } else if bpp == 8u32 {
+        PIXEL_FORMAT_8BPP_INDEXED
+    } else if bpp == 16u32 {
+        if extra.len() < 3u64 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+        let m0 = extra[0u64]
+        let m1 = extra[1u64]
+        let m2 = extra[2u64]
+        if m0 == 0x7C00u32 && m1 == 0x03E0u32 && m2 == 0x001Fu32 {
+            PIXEL_FORMAT_16BPP_RGB555
+        } else if m0 == 0xF800u32 && m1 == 0x07E0u32 && m2 == 0x001Fu32 {
+            PIXEL_FORMAT_16BPP_RGB565
+        } else {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+    } else if bpp == 24u32 {
+        PIXEL_FORMAT_24BPP_RGB
+    } else {
+        // An HBITMAP has no GDI+ alpha plane; force alpha byte to 0xFF.
+        let i = 3u64
+        while i < bytes.len() {
+            bytes[i] = 0xFFu8
+            i += 4u64
+        }
+        PIXEL_FORMAT_32BPP_RGB
+    }
+    let pal = if bpp <= 8u32 {
+        let count = 1u64 << bpp.to_u64()
+        let entries: Vec<u32> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let v = if i < extra.len() { extra[i] } else { 0u32 }
+            entries.push(v | 0xFF00_0000u32)
+        }
+        GpPalette { flags: 0u32, entries: move entries, is_scan0_eight: false }
+    } else {
+        GpPalette.empty()
+    }
+    NewBitmapSpec {
+        width: w
+        height: h
+        format
+        stride: stride.to_u32()
+        bytes: move bytes
+        raw_format: IMAGE_FORMAT_MEMORY_BMP
+        flags: default_image_flags(format)
+        xres: 96.0f32
+        yres: 96.0f32
+        palette: move pal
+    }
+}
+
+/// `GpStatus GdipCreateBitmapFromHBITMAP(HBITMAP hbm, HPALETTE hpal, GpBitmap **bitmap)`.
+pub fn gdip_create_bitmap_from_hbitmap(
+    hbm: u64,
+    _hpal: u64,
+    bitmap_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(bitmap_out, 1u64, 8u64, true) { return STATUS_INVALID_PARAMETER }
+    let _ = guest_wr_u64(bitmap_out, 0u64)
+    let spec = try { hbitmap_snapshot(hbm)? } catch { e => return e.status }
+    let handle = GdiplusCoreHost.insert_bitmap(move spec)
+    if handle == 0u64 { return STATUS_OUT_OF_MEMORY }
+    let _ = guest_wr_u64(bitmap_out, handle)
+    STATUS_OK
+}
+
+/// `GpStatus GdipCreateHBITMAPFromBitmap(GpBitmap *bitmap, HBITMAP *hbmReturn, ARGB background)`.
+pub fn gdip_create_hbitmap_from_bitmap(
+    bitmap: u64,
+    hbm_return: u64,
+    background: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if bitmap == 0u64 || !guest_buf_ok(hbm_return, 1u64, 8u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(hbm_return, 0u64)
+    let img = match GdiplusCoreHost.image_snapshot(bitmap) {
+        .Bitmap(snap) => move snap
+        .Locked => return STATUS_OBJECT_BUSY
+        .NotFound | .Metafile => return STATUS_INVALID_PARAMETER
+    }
+    if img.format == PIXEL_FORMAT_16BPP_GRAYSCALE || img.format == PIXEL_FORMAT_32BPP_CMYK {
+        return STATUS_INVALID_PARAMETER
+    }
+    let w = img.width
+    let h = img.height
+    if w == 0u32 || h == 0u32 { return STATUS_GENERIC_ERROR }
+    let .Some(bpp) = pixel_format_bpp(img.format) else { return STATUS_GENERIC_ERROR }
+    let .Some(src_row_bytes) = min_row_bytes(w, bpp) else { return STATUS_GENERIC_ERROR }
+    let .Some(row_bytes) = checked_mul64(w.to_u64(), 4u64) else { return STATUS_GENERIC_ERROR }
+    let .Some(total) = checked_mul64(row_bytes, h.to_u64()) else { return STATUS_GENERIC_ERROR }
+    let .Some(sec) = GdiplusCoreHost.gdi_create_dib_section_32(w.cast_signed(), h.cast_signed()) else {
+        return STATUS_GENERIC_ERROR
+    }
+    if sec.hbm == 0u64 || sec.bits_va == 0u64 || !is_valid_guest_span(sec.bits_va, total) {
+        if sec.hbm != 0u64 { let _ = GdiplusCoreHost.gdi_delete_object(sec.hbm) }
+        return STATUS_GENERIC_ERROR
+    }
+    let src_row = try { zero_vec(src_row_bytes)? } catch { e => {
+        let _ = GdiplusCoreHost.gdi_delete_object(sec.hbm)
+        return e.status
+    } }
+    let blend_bg = (background & 0x00FF_FFFFu32) != 0u32
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    for y in 0u64..hu {
+        if !read_scanline_into(img, y.to_u32(), src_row_bytes, mut src_row, 0u64) {
+            let _ = GdiplusCoreHost.gdi_delete_object(sec.hbm)
+            return STATUS_GENERIC_ERROR
+        }
+        let dst_row_va = sec.bits_va + (hu - 1u64 - y) * row_bytes
+        for x in 0u64..wu {
+            let .Some(argb) = decode_image_pixel(img.format, img.palette, src_row.view_of(), x) else {
+                let _ = GdiplusCoreHost.gdi_delete_object(sec.hbm)
+                return STATUS_GENERIC_ERROR
+            }
+            let a = (argb >> 24u32) & 0xFFu32
+            let px = argb_to_pargb_word(argb)
+            if blend_bg && a < 255u32 {
+                px = blend_argb_no_bkgnd_alpha(px, background)
+            }
+            let _ = guest_wr_u32(dst_row_va + x * 4u64, px)
+        }
+    }
+    let _ = guest_wr_u64(hbm_return, sec.hbm)
+    STATUS_OK
+}

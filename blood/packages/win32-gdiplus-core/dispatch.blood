@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Export table (`EXPORT_NAMES`, 26 ascending-ASCII `gdiplus.dll` `FnPtr` exports),
+/// registry installation (`register_exports`, `register_exports_at`, binding both
+/// `.Name` and fixed `.Ordinal` while preserving existing direct concrete entries),
+/// token helpers, and Win64 ABI dispatch for `win32_gdiplus_core` (slot `0x30`).
+namespace win32_gdiplus_core
+
+/// All 26 `gdiplus.dll` export names owned by `win32_gdiplus_core` in ascending
+/// ASCII order. Indices `0..26` map 1:1 to `DISPATCH_BASE + id * DISPATCH_STRIDE`.
+pub const EXPORT_NAMES: [str; 26] = [
+    "GdipComment"
+    "GdipConvertToEmfPlus"
+    "GdipConvertToEmfPlusToFile"
+    "GdipConvertToEmfPlusToStream"
+    "GdipCreateBitmapFromDirectDrawSurface"
+    "GdipCreateBitmapFromGdiDib"
+    "GdipCreateBitmapFromHBITMAP"
+    "GdipCreateBitmapFromHICON"
+    "GdipCreateBitmapFromResource"
+    "GdipCreateHBITMAPFromBitmap"
+    "GdipCreateHICONFromBitmap"
+    "GdipCreateHalftonePalette"
+    "GdipCreateStreamOnFile"
+    "GdipInitializePalette"
+    "GdipPlayTSClientRecord"
+    "GdipRecordMetafile"
+    "GdipRecordMetafileFileName"
+    "GdipRecordMetafileFileNameI"
+    "GdipRecordMetafileI"
+    "GdipRecordMetafileStream"
+    "GdipRecordMetafileStreamI"
+    "GdipSaveAdd"
+    "GdipSaveAddImage"
+    "GdipSetImagePalette"
+    "GdipVectorTransformMatrixPoints"
+    "GdipVectorTransformMatrixPointsI"
+]
+
+/// Return the canonical `gdiplus.dll` export name for dispatch index `id` (`0..26`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Binary-search `EXPORT_NAMES` for `name` (exact case-sensitive ASCII match).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    let lo = 0u64
+    let hi = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = EXPORT_NAMES[mid]
+        if cur == name { return .Some(mid.to_u32()) }
+        if cur < name {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch token for export index `id` (`0..26`).
+pub fn export_token(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode an export index `0..26` from a synthetic VA at `(base, stride)`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if delta % stride != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True when `va` falls on an aligned slot inside `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn has_direct_concrete_name(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    if !reg.contains_direct(GDIPLUS_DLL, .Name(name.clone())) { return false }
+    match try reg.resolve_detailed(GDIPLUS_DLL, .Name(name.clone())) {
+        .Ok(r) => r.hops == 0u64 && (r.target is .FnPtr(_) | .DataPtr(_))
+        .Err(_) => false
+    }
+}
+
+priv fn has_direct_concrete_ord(reg: win32_abi_core.DllRegistry, ord: u16) -> bool {
+    if !reg.contains_direct(GDIPLUS_DLL, .Ordinal(ord)) { return false }
+    match try reg.resolve_detailed(GDIPLUS_DLL, .Ordinal(ord)) {
+        .Ok(r) => r.hops == 0u64 && (r.target is .FnPtr(_) | .DataPtr(_))
+        .Err(_) => false
+    }
+}
+
+/// Register all 26 named `FnPtr` exports and their 26 fixed ordinals on
+/// `gdiplus.dll` at `(base, stride)`, preserving any existing direct 0-hop
+/// `.FnPtr`/`.DataPtr` entries while upgrading unimplemented stub slots.
+///
+/// Returns the total number of `(name + ordinal)` entries written (`52` on a
+/// clean `DllRegistry`).
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let added = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        let va = base + i * stride
+        if !has_direct_concrete_name(reg, name) {
+            reg.register_export(GDIPLUS_DLL, .Name(name.clone()), .FnPtr(va))
+            added += 1u64
+        }
+        if ordinal_for_id(i.to_u32()) is .Some(ord) {
+            if !has_direct_concrete_ord(reg, ord) {
+                reg.register_export(GDIPLUS_DLL, .Ordinal(ord), .FnPtr(va))
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+/// Register all 26 named exports + 26 fixed ordinals at the default slot `0x30` band.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE) catch {
+        RegisterError.NullBase | RegisterError.ZeroStride | RegisterError.AddressOverflow => 0u64
+    }
+}
+
+/// Dispatch export slot `id` (`0..26`) under the active `GdiplusCoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut s: GdipCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if s.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    let r = match id {
+        0u32 => res_gp(gdip_comment(mut s, a.rcx, low_u32(a.rdx), a.r8))
+        1u32 => res_gp(gdip_convert_to_emf_plus(mut s, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64)))
+        2u32 => res_gp(gdip_convert_to_emf_plus_to_file(mut s, a.rcx, a.rdx, a.r8, a.r9, low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64)))
+        3u32 => res_gp(gdip_convert_to_emf_plus_to_stream(mut s, a.rcx, a.rdx, a.r8, a.r9, low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64)))
+        4u32 => res_gp(gdip_create_bitmap_from_directdraw_surface(mut s, a.rcx, a.rdx))
+        5u32 => res_gp(gdip_create_bitmap_from_gdi_dib(a.rcx, a.rdx, a.r8))
+        6u32 => res_gp(gdip_create_bitmap_from_hbitmap(a.rcx, a.rdx, a.r8))
+        7u32 => res_gp(gdip_create_bitmap_from_hicon(a.rcx, a.rdx))
+        8u32 => res_gp(gdip_create_bitmap_from_resource(a.rcx, a.rdx, a.r8))
+        9u32 => res_gp(gdip_create_hbitmap_from_bitmap(a.rcx, a.rdx, low_u32(a.r8)))
+        10u32 => res_gp(gdip_create_hicon_from_bitmap(a.rcx, a.rdx))
+        11u32 => res_u64(gdip_create_halftone_palette())
+        12u32 => res_gp(gdip_create_stream_on_file(a.rcx, low_u32(a.rdx), a.r8))
+        13u32 => res_gp(gdip_initialize_palette(a.rcx, low_u32(a.rdx), low_i32(a.r8), low_i32(a.r9), a.arg(4u64)))
+        14u32 => res_gp(gdip_play_ts_client_record(mut s, a.rcx, low_i32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64)))
+        15u32 => res_gp(gdip_record_metafile(mut s, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64)))
+        16u32 => res_gp(gdip_record_metafile_filename(mut s, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64)))
+        17u32 => res_gp(gdip_record_metafile_filename_i(mut s, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64)))
+        18u32 => res_gp(gdip_record_metafile_i(mut s, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64)))
+        19u32 => res_gp(gdip_record_metafile_stream(mut s, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64)))
+        20u32 => res_gp(gdip_record_metafile_stream_i(mut s, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64)))
+        21u32 => res_gp(gdip_save_add(mut s, a.rcx, a.rdx))
+        22u32 => res_gp(gdip_save_add_image(mut s, a.rcx, a.rdx, a.r8))
+        23u32 => res_gp(gdip_set_image_palette(a.rcx, a.rdx))
+        24u32 => res_gp(gdip_vector_transform_matrix_points(a.rcx, a.rdx, low_i32(a.r8)))
+        25u32 => res_gp(gdip_vector_transform_matrix_points_i(a.rcx, a.rdx, low_i32(a.r8)))
+        _ => return .None
+    }
+    .Some(r)
+}
+
+/// Dispatch a synthetic slot `0x30` VA under the active `GdiplusCoreHost`.
+/// Returns `.None` if `va` is outside this package or `s` has been destroyed.
+pub fn dispatch_va_with_host(
+    mut s: GdipCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if s.destroyed { return .None }
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .None }
+    dispatch_by_id_with_host(mut s, id, a)
+}
+
+/// Dispatch a synthetic slot `0x30` VA under the fail-closed `GdiplusCoreHost.Unavailable` layer.
+pub fn dispatch_va(
+    mut s: GdipCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { GdiplusCoreHost.Unavailable } {
+        dispatch_va_with_host(mut s, va, a)
+    }
+}
+
+/// Alias matching sibling `win32-*` packages.
+pub fn dispatch_token(
+    mut s: GdipCoreState,
+    token: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut s, token, a)
+}
+
+/// Dispatch a `gdiplus.dll` export by exact ASCII name under the active `GdiplusCoreHost`.
+pub fn dispatch_by_name(
+    mut s: GdipCoreState,
+    name: str,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut s, id, a)
+}

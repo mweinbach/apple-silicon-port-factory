@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/streams.rs, adapted from Wine
+// 12.0-rc2 dlls/gdiplus/{image,graphics,gdiplus}.c.
+// Copyright (C) 2007 Google (Evan Stade), 2012, 2016 Dmitry Timoshkov
+// and the Wine authors.
+
+/// `GdipCreateStreamOnFile`, page-validated guest UTF-16LE filename reading,
+/// and guest COM `IStream` / `IUnknown` vtable dispatch helpers.
+namespace win32_gdiplus_core
+
+pub fn status_from_hr(hr: i32) -> u32 {
+    match hr.cast_unsigned() {
+        0u32 => STATUS_OK
+        0x8007_000Eu32 => STATUS_OUT_OF_MEMORY
+        0x8007_0057u32 => STATUS_INVALID_PARAMETER
+        _ => STATUS_GENERIC_ERROR
+    }
+}
+
+/// Read a NUL-terminated UTF-16LE guest string (max 32,768 units incl. NUL),
+/// validating every touched 4 KiB page (including odd addresses straddling a
+/// page boundary). Returns `.None` for empty strings or unreadable pages.
+pub fn read_guest_filename_units(
+    ptr: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if ptr == 0u64 { return .None }
+    let out: Vec<u16> = Vec.new()
+    while out.len() < 32768u64 {
+        let start = checked_add64(ptr, out.len() * 2u64)?
+        let page_rem = (4096u64 - (start & 4095u64)) / 2u64
+        let step = if page_rem == 0u64 { 1u64 } else { page_rem }
+        let rem = 32768u64 - out.len()
+        let count = std.num.min(step, rem)
+        if !guest_buf_ok(start, count, 2u64, false) { return .None }
+        for i in 0u64..count {
+            let u = guest_rd_u16(start + i * 2u64)?
+            out.push(u)
+            if u == 0u16 {
+                if out.len() > 1u64 {
+                    return .Some(move out)
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Convert UTF-16 code units (excluding any trailing NUL) to lossy UTF-8.
+pub fn units_to_utf8_lossy(units: [u16]) -> Option<str> {
+    let n = units.len()
+    let raw: Vec<u8> = Vec.with_capacity(n * 2u64)
+    for i in 0u64..n {
+        let u = units[i]
+        raw.push((u & 0xFFu16).to_u8())
+        raw.push(((u >> 8u16) & 0xFFu16).to_u8())
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+}
+
+/// `GpStatus GdipCreateStreamOnFile(GDIPCONST WCHAR *filename, UINT access, IStream **stream)`.
+pub fn gdip_create_stream_on_file(
+    name_va: u64,
+    access: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_va, 1u64, 8u64, true) { return STATUS_INVALID_PARAMETER }
+    let .Some(units) = read_guest_filename_units(name_va) else { return STATUS_INVALID_PARAMETER }
+    let mode = if (access & 0x4000_0000u32) != 0u32 {
+        0x1021u32 // STGM_CREATE | STGM_SHARE_DENY_WRITE | STGM_WRITE
+    } else if (access & 0x8000_0000u32) != 0u32 {
+        0x0020u32 // STGM_SHARE_DENY_WRITE | STGM_READ
+    } else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let body_len = units.len() - 1u64
+    let body = units.slice(0u64, body_len)
+    let .Some(win_path) = units_to_utf8_lossy(body.view_of()) else { return STATUS_INVALID_PARAMETER }
+    match GdiplusCoreHost.check_path_policy(win_path, (mode & 1u32) != 0u32) {
+        .Allowed => {}
+        .Invalid => return STATUS_GENERIC_ERROR
+        .Denied => return STATUS_ACCESS_DENIED
+    }
+    status_from_hr(GdiplusCoreHost.shcore_create_stream_on_file(units.view_of(), mode, out_va))
+}
+
+/// Re-read and validate `obj->lpVtbl[slot]` without caching across callbacks.
+pub fn com_method_target(
+    obj: u64,
+    slot: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    if !guest_buf_ok(obj, 1u64, 8u64, false) {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let .Some(vtbl) = guest_rd_u64(obj) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let .Some(count) = checked_add64(slot, 1u64) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    if !guest_buf_ok(vtbl, count, 8u64, false) {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let .Some(target) = guest_rd_u64(vtbl + slot * 8u64) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    if !guest_buf_ok(target, 1u64, 1u64, false) || !GdiplusCoreHost.is_valid_callback(target) {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    target
+}
+
+pub fn com_invoke4(
+    obj: u64,
+    slot: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let target = com_method_target(obj, slot)?
+    let .Some(ret) = GdiplusCoreHost.call_guest5(target, obj, a, b, c, 0u64) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    low_i32(ret)
+}
+
+pub fn com_invoke5(
+    obj: u64,
+    slot: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let target = com_method_target(obj, slot)?
+    let .Some(ret) = GdiplusCoreHost.call_guest5(target, obj, a, b, c, d) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    low_i32(ret)
+}
+
+pub fn com_release(obj: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if obj == 0u64 { return }
+    let _ = (try com_invoke4(obj, 2u64, 0u64, 0u64, 0u64)).is_ok()
+}
+
+/// Seek `stream` to offset 0 and read all bytes into an owned `Vec<u8>`.
+pub fn read_stream_all(
+    mut s: GdipCoreState,
+    stream: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let chunk_cap = 64u64 * 1024u64
+    let .Some(scratch) = alloc_scratch(mut s, chunk_cap + 16u64) else {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    let pos_va = scratch
+    let read_va = scratch + 8u64
+    let buf_va = scratch + 16u64
+    let result = try {
+        let hr_seek = com_invoke4(stream, 5u64, 0u64, 0u64, pos_va)?
+        if hr_seek != 0i32 { fail StatusErr { status: status_from_hr(hr_seek) } }
+        let pos = guest_rd_u64(pos_va) ?? 1u64
+        if pos != 0u64 { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+        let out: Vec<u8> = Vec.new()
+        let block = zero_vec(chunk_cap)?
+        loop () {
+            let _ = guest_wr_u32(read_va, 0u32)
+            let hr = com_invoke4(stream, 3u64, buf_va, chunk_cap, read_va)?
+            if hr < 0i32 { fail StatusErr { status: status_from_hr(hr) } }
+            let n = (guest_rd_u32(read_va) ?? 0u32).to_u64()
+            if n > chunk_cap { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+            if n > MAX_OWNED_BYTES - out.len() { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+            if n > 0u64 {
+                port_guest_mem.GuestMemSys.read_into(buf_va, mut block.items.slice_mut(0u64, n), n)
+                for i in 0u64..n {
+                    out.push(block[i])
+                }
+            }
+            if n == 0u64 || hr == 1i32 {
+                break
+            }
+            continue()
+        }
+        move out
+    }
+    free_scratch(mut s, scratch)
+    match result {
+        .Ok(v) => move v
+        .Err(e) => fail e
+    }
+}
+
+/// Write `bytes` completely to `stream` in bounded 64 KiB guest staging chunks.
+pub fn write_stream_all(
+    mut s: GdipCoreState,
+    stream: u64,
+    bytes: [u8],
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    if bytes.is_empty() { return }
+    let chunk_cap = std.num.min(bytes.len(), 64u64 * 1024u64)
+    let .Some(scratch) = alloc_scratch(mut s, chunk_cap + 8u64) else {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    let written_va = scratch
+    let buf_va = scratch + 8u64
+    let res = try {
+        let off = 0u64
+        while off < bytes.len() {
+            let req = std.num.min(bytes.len() - off, chunk_cap)
+            port_guest_mem.GuestMemSys.write_from(buf_va, bytes[off..off + req], req)
+            let _ = guest_wr_u32(written_va, 0u32)
+            let hr = com_invoke4(stream, 4u64, buf_va, req, written_va)?
+            if hr < 0i32 { fail StatusErr { status: status_from_hr(hr) } }
+            let written = (guest_rd_u32(written_va) ?? 0u32).to_u64()
+            if written == 0u64 || written > req { fail StatusErr { status: STATUS_GENERIC_ERROR } }
+            off += written
+        }
+    }
+    free_scratch(mut s, scratch)
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}

@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests (part 2: deferred multi-frame `GdipSaveAdd`/`GdipSaveAddImage`,
+/// `GdipRecordMetafile{,I,FileName,FileNameI,Stream,StreamI}`, `GdipComment`,
+/// EMF+ drawing/continuation & GDI vector fast-path, `GdipConvertToEmfPlus*`,
+/// and `GdipPlayTSClientRecord`).
+namespace win32_gdiplus_core
+
+priv fn write_enc_param_u32(
+    base: u64,
+    guid: [u8; 16],
+    val_va: u64,
+    val: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(base, 1u32)
+    let _ = guest_wr_u32(base + 4u64, 0u32)
+    let _ = guest_wr_guid(base + 8u64, guid)
+    let _ = guest_wr_u32(base + 24u64, 1u32)
+    let _ = guest_wr_u32(base + 28u64, ENCODER_PARAM_VALUE_TYPE_LONG)
+    let _ = guest_wr_u64(base + 32u64, val_va)
+    let _ = guest_wr_u32(val_va, val)
+}
+
+priv fn push_ts_rec(mut buf: Vec<u8>, ty: u16, flags: u16, payload: [u8]) {
+    push_le_u16(mut buf, ty)
+    push_le_u16(mut buf, flags)
+    push_le_u32(mut buf, (8u64 + payload.len()).to_u32())
+    for i in 0u64..payload.len() { buf.push(payload[i]) }
+}
+
+test "deferred multiframe save add image flush and implicit dispose" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let (slab, bmp1, bmp2, stm) = std.sync.Shared.with_mutex(mh) { mut m =>
+            let s = mock_alloc(mut m, 4096u64)
+            let h1 = mock_next_h(mut m)
+            let h2 = mock_next_h(mut m)
+            m.images.insert(h1, ImageSnapshot {
+                width: 2u32, height: 2u32, format: PIXEL_FORMAT_32BPP_ARGB, stride: 8i32,
+                backing: .Owned((try zero_vec(16u64)).ok() ?? Vec.new()), xres: 96.0f32, yres: 96.0f32,
+                flags: IMAGE_FLAGS_HAS_ALPHA, raw_format: IMAGE_FORMAT_MEMORY_BMP, frame_count: 1u32,
+                palette: GpPalette.empty(), props: ImagePropsSummary.empty(),
+            })
+            m.images.insert(h2, ImageSnapshot {
+                width: 2u32, height: 2u32, format: PIXEL_FORMAT_32BPP_ARGB, stride: 8i32,
+                backing: .Owned((try zero_vec(16u64)).ok() ?? Vec.new()), xres: 96.0f32, yres: 96.0f32,
+                flags: IMAGE_FLAGS_HAS_ALPHA, raw_format: IMAGE_FORMAT_MEMORY_BMP, frame_count: 1u32,
+                palette: GpPalette.empty(), props: ImagePropsSummary.empty(),
+            })
+            let empty: [u8; 0] = []
+            let sm = mock_make_stream(mut m, empty)
+            (s, h1, h2, sm)
+        }
+        let mh_ref = mh.share()
+        provide { TestGdipHost(move mh_ref) } {
+            let p_multi = slab
+            let p_page = slab + 64u64
+            let p_flush = slab + 128u64
+            write_enc_param_u32(p_multi, ENCODER_SAVE_FLAG_GUID, slab + 256u64, ENCODER_VAL_MULTI_FRAME)
+            write_enc_param_u32(p_page, ENCODER_SAVE_FLAG_GUID, slab + 260u64, ENCODER_VAL_DIMENSION_PAGE)
+            write_enc_param_u32(p_flush, ENCODER_SAVE_FLAG_GUID, slab + 264u64, ENCODER_VAL_FLUSH)
+
+            // SaveAdd before save_begin -> Win32Error (7)
+            assert t_call(mut st, "GdipSaveAdd", bmp1, p_flush, 0u64, 0u64).rax == STATUS_WIN32_ERROR.to_u64()
+
+            assert save_begin(mut st, bmp1, .Stream(stm), CODEC_TIFF, p_multi) == STATUS_OK
+            assert t_call(mut st, "GdipSaveAddImage", bmp1, bmp2, p_page, 0u64).rax == STATUS_OK.to_u64()
+            assert t_call(mut st, "GdipSaveAdd", bmp1, p_flush, 0u64, 0u64).rax == STATUS_OK.to_u64()
+
+            // Single-frame codec (PNG) rejects 2nd page, still flushes on dispose
+            assert save_begin(mut st, bmp2, .File("C:\\temp\\out.png"), CODEC_PNG, p_multi) == STATUS_OK
+            assert t_call(mut st, "GdipSaveAddImage", bmp2, bmp1, p_page, 0u64).rax == STATUS_GENERIC_ERROR.to_u64()
+            dispose_image_resources(mut st, bmp2)
+        }
+        std.sync.Shared.with_mutex(mh) { m =>
+            assert m.last_encoded_codec == CODEC_TIFF
+            assert m.last_encoded_frames == 2u64
+            assert m.streams.get_view(stm) is .Some(v) && v.refs == 1u32 && v.data.len() == 10u64
+            assert m.files.get_view(1u32) is .Some(f) && f.closed && !f.data.is_empty()
+        }
+    }
+}
+
+test "recording metafiles comments vector fastpath continuation and convert" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let (slab, hdc, stm) = std.sync.Shared.with_mutex(mh) { mut m =>
+            let s = mock_alloc(mut m, 4096u64)
+            let dc = mock_next_h(mut m)
+            let _ = m.dcs.insert(dc)
+            let empty: [u8; 0] = []
+            let sm = mock_make_stream(mut m, empty)
+            (s, dc, sm)
+        }
+        let mh_ref = mh.share()
+        provide { TestGdipHost(move mh_ref) } {
+            let stk = slab + 1024u64
+            let out_va = slab
+            let frame_i = slab + 16u64
+            let _ = guest_wr_i32(frame_i, 0i32)
+            let _ = guest_wr_i32(frame_i + 4u64, 0i32)
+            let _ = guest_wr_i32(frame_i + 8u64, 16i32)
+            let _ = guest_wr_i32(frame_i + 12u64, 16i32)
+            let desc_va = slab + 64u64
+            mock_write_wstr(desc_va, "demo")
+            let fn_va = slab + 128u64
+            mock_write_wstr(fn_va, "C:\\temp\\rec.emf")
+
+            // Record EmfPlusDual to memory (GdipRecordMetafileI)
+            assert t_call7(mut st, "GdipRecordMetafileI", stk, hdc, 5u64, frame_i, UNIT_PIXEL.to_u64(), desc_va, out_va, 0u64).rax == STATUS_OK.to_u64()
+            let mf = guest_rd_u64(out_va) ?? 0u64
+            assert mf != 0u64
+            let rid = match GdiplusCoreHost.metafile_get(mf) {
+                .Some(ms) => ms.recorder_id
+                .None => 0u32
+            }
+            assert rid != 0u32
+            let ctx = GdiplusCoreHost.get_image_graphics_context(mf)
+            assert ctx.status == STATUS_OK
+            assert recording_open_graphics(mut st, mf, rid).is_some()
+
+            // Emit comment & solid rectangle & verify continuation object splitting
+            let c_va = slab + 200u64
+            port_guest_mem.GuestMemSys.write_from(c_va, [0x48u8, 0x49u8, 0x21u8], 3u64)
+            assert t_call(mut st, "GdipComment", ctx.handle, 3u64, c_va, 0u64).rax == STATUS_OK.to_u64()
+            let .Some(gs) = GdiplusCoreHost.graphics_get_state(ctx.handle) else { assert false; return }
+            assert recording_fill_rect(mut st, gs, .Solid(0xFF11_2233u32), GpRectF { x: 1.0f32, y: 2.0f32, width: 4.0f32, height: 5.0f32 }) == STATUS_OK
+            assert recording_finish(mut st, rid) == STATUS_OK
+            let _ = GdiplusCoreHost.delete_graphics(ctx.handle)
+
+            // Verify dual EMF+ has Dual flag bit and EMR_RECTANGLE fast-path
+            let .Some(fin) = GdiplusCoreHost.metafile_get(mf) else { assert false; return }
+            assert fin.kind == 5u32
+            let .Some(b) = fin.enhanced else { assert false; return }
+            let hs = (rd_le_u32(b.view_of(), 4u64) ?? 0u32).to_u64()
+            assert (b[hs + 18u64] & 1u8) == 1u8
+
+            // Record EmfOnly -> rejects "EMF+" prefix in GdipComment
+            assert t_call7(mut st, "GdipRecordMetafileStreamI", stk, stm, hdc, 3u64, frame_i, UNIT_PIXEL.to_u64(), 0u64, out_va).rax == STATUS_OK.to_u64()
+            let mf_emf = guest_rd_u64(out_va) ?? 0u64
+            let .Some(ms2) = GdiplusCoreHost.metafile_get(mf_emf) else { assert false; return }
+            let rid2 = ms2.recorder_id
+            let ctx2 = GdiplusCoreHost.get_image_graphics_context(mf_emf)
+            assert recording_open_graphics(mut st, mf_emf, rid2).is_some()
+            let bad_c = slab + 220u64
+            let _ = guest_wr_u32(bad_c, 0x2B46_4D45u32)
+            assert t_call(mut st, "GdipComment", ctx2.handle, 4u64, bad_c, 0u64).rax == STATUS_INVALID_PARAMETER.to_u64()
+            assert recording_finish(mut st, rid2) == STATUS_OK
+            let _ = GdiplusCoreHost.delete_graphics(ctx2.handle)
+
+            // Also cover float/filename variants of GdipRecordMetafile*
+            let frame_f = slab + 32u64
+            let _ = guest_wr_f32(frame_f, 0.0f32)
+            let _ = guest_wr_f32(frame_f + 4u64, 0.0f32)
+            let _ = guest_wr_f32(frame_f + 8u64, 8.0f32)
+            let _ = guest_wr_f32(frame_f + 12u64, 8.0f32)
+            assert t_call7(mut st, "GdipRecordMetafile", stk, hdc, 4u64, frame_f, UNIT_PIXEL.to_u64(), 0u64, out_va, 0u64).rax == STATUS_OK.to_u64()
+            assert t_call7(mut st, "GdipRecordMetafileFileName", stk, fn_va, hdc, 4u64, frame_f, UNIT_PIXEL.to_u64(), 0u64, out_va).rax == STATUS_OK.to_u64()
+            assert t_call7(mut st, "GdipRecordMetafileFileNameI", stk, fn_va, hdc, 4u64, frame_i, UNIT_PIXEL.to_u64(), 0u64, out_va).rax == STATUS_OK.to_u64()
+            assert t_call7(mut st, "GdipRecordMetafileStream", stk, stm, hdc, 4u64, frame_f, UNIT_PIXEL.to_u64(), 0u64, out_va).rax == STATUS_OK.to_u64()
+
+            // Object continuation test with small limit=12 (chunk=8)
+            let .Some(mst) = GdiplusCoreHost.metafile_get(guest_rd_u64(out_va) ?? 0u64) else { assert false; return }
+            let r_test = mst.recorder_id
+            if st.recorders.remove(r_test) is .Some(rec) {
+                let big = zero_vec(20u64)?
+                rec_emit_object_bytes_limited(mut rec, 0x0501u16, big.view_of(), 12u64)?
+                assert rec.records == 4u32 // EMR_HEADER + EmfPlusHeader + 1 continued + 1 final
+                st.recorders.insert(r_test, move rec)
+            }
+
+            // GdipConvertToEmfPlus overlap check (success overlaps result)
+            let ref_g = GdiplusCoreHost.create_graphics_from_hdc(hdc).handle
+            assert t_call7(mut st, "GdipConvertToEmfPlus", stk, ref_g, mf_emf, out_va + 4u64, 4u64, 0u64, out_va, 0u64).rax == STATUS_INVALID_PARAMETER.to_u64()
+            // Convert EmfOnly -> EmfPlusDual (note mock metafile_draw is a no-op; verify validation + conversion path)
+            let conv_out = slab + 300u64
+            let conv_ok = slab + 312u64
+            // Reject already-EMF+ source
+            assert t_call7(mut st, "GdipConvertToEmfPlus", stk, ref_g, mf, conv_ok, 4u64, 0u64, conv_out, 0u64).rax == STATUS_INVALID_PARAMETER.to_u64()
+            assert t_call7(mut st, "GdipConvertToEmfPlusToFile", stk, ref_g, mf, conv_ok, fn_va, 4u64, 0u64, conv_out).rax == STATUS_INVALID_PARAMETER.to_u64()
+            assert t_call7(mut st, "GdipConvertToEmfPlusToStream", stk, ref_g, mf, conv_ok, stm, 4u64, 0u64, conv_out).rax == STATUS_INVALID_PARAMETER.to_u64()
+
+            clear_all_resources(mut st)
+        }
+    }
+}
+
+test "retail GdipPlayTSClientRecord actions clip reorder and dirty rect" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mh = mock_new()
+        defer mock_destroy(move mh)
+        let st = new()?
+        defer st.destroy()
+        let (slab, hdc1, hdc2) = std.sync.Shared.with_mutex(mh) { mut m =>
+            let s = mock_alloc(mut m, 4096u64)
+            let d1 = mock_next_h(mut m)
+            let d2 = mock_next_h(mut m)
+            let _ = m.dcs.insert(d1)
+            let _ = m.dcs.insert(d2)
+            (s, d1, d2)
+        }
+        let mh_ref = mh.share()
+        provide { TestGdipHost(move mh_ref) } {
+            let stk = slab + 2048u64
+            // Action 0: version 0x271b
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).rax == TS_CLIENT_VERSION.to_u64()
+            // Action 3: set 8bpp depth
+            let bpp_va = slab
+            let _ = guest_wr_u32(bpp_va, 8u32)
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, 0u64, 3u64, bpp_va, 4u64, 0u64, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            // Action 1: init (and idempotent re-init)
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, hdc1, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, hdc1, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            // Action 4: 0x400-byte palette
+            let pal_va = slab + 64u64
+            let _ = guest_zero(pal_va, 0x400u64)
+            port_guest_mem.GuestMemSys.wr_u8(pal_va, 0x12u8)
+            port_guest_mem.GuestMemSys.wr_u8(pal_va + 1u64, 0x34u8)
+            port_guest_mem.GuestMemSys.wr_u8(pal_va + 2u64, 0x56u8)
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, hdc1, 4u64, pal_va, 0x400u64, 0u64, 0u64, 0u64).rax == STATUS_OK.to_u64()
+
+            // Action 5: continued EmfPlusObject (slot 3) + SetTSClip reorder
+            let stream: Vec<u8> = Vec.new()
+            push_ts_rec(mut stream, 0x4008u16, 0x8103u16, [1u8, 2u8, 3u8, 4u8])
+            push_ts_rec(mut stream, 0x4008u16, 0x0103u16, [5u8, 6u8])
+            // Compressed 1-rect clip: dl=1, dt=2, dr=10, db=5 (all 7-bit signed with MSB=1)
+            push_ts_rec(mut stream, 0x403Au16, 0x8001u16, [0x81u8, 0x82u8, 0x8Au8, 0x85u8])
+            let rec_va = slab + 1200u64
+            let _ = guest_write_bytes(rec_va, stream.view_of())
+            let dirty_va = slab + 1400u64
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, hdc1, 5u64, rec_va, stream.len(), dirty_va, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            // No bounds accumulated -> INT_MAX, INT_MAX, INT_MIN, INT_MIN
+            assert (guest_rd_i32(dirty_va) ?? 0i32) == 2147483647i32
+            assert (guest_rd_i32(dirty_va + 8u64) ?? 0i32) == (-2147483647i32 - 1i32)
+
+            // Switch to hdc2: replays persistent slot 3 (2 chunks) + new SetTSGraphics + Clear
+            std.sync.Shared.with_mutex(mh) { mut m =>
+                m.next_bounds_set = .Some(GdiRect { left: 1i32, top: 2i32, right: 5i32, bottom: 6i32 })
+                m.play_log.clear()
+            }
+            let s2: Vec<u8> = Vec.new()
+            let tsg = zero_vec(40u64)?
+            wr_le_u32(mut tsg, 16u64, std.f32.to_bits(1.0f32))
+            wr_le_u32(mut tsg, 28u64, std.f32.to_bits(1.0f32))
+            push_ts_rec(mut s2, 0x4039u16, 0u16, tsg.view_of())
+            push_ts_rec(mut s2, 0x4009u16, 0u16, [0u8, 0u8, 0u8, 255u8])
+            let _ = guest_write_bytes(rec_va, s2.view_of())
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, hdc2, 5u64, rec_va, s2.len(), dirty_va, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            // LPtoDP2 mock doubles coordinates
+            assert (guest_rd_i32(dirty_va) ?? 0i32) == 2i32
+            assert (guest_rd_i32(dirty_va + 8u64) ?? 0i32) == 10i32
+
+            // Action 2: shutdown (and idempotent)
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, 0u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, 0u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64).rax == STATUS_OK.to_u64()
+            // Unknown action -> InvalidParameter
+            assert t_call7(mut st, "GdipPlayTSClientRecord", stk, 0u64, 99u64, 0u64, 0u64, 0u64, 0u64, 0u64).rax == STATUS_INVALID_PARAMETER.to_u64()
+        }
+        std.sync.Shared.with_mutex(mh) { m =>
+            // 2 replayed chunks for slot 3 + SetWorldTransform (0x402a) + Clear (0x4009)
+            assert m.play_log.len() == 4u64
+            assert m.play_log[0u64].0 == 0x4008u32
+            assert m.play_log[1u64].0 == 0x4008u32
+            assert m.play_log[2u64].0 == 0x402Au32
+            assert m.play_log[3u64].0 == 0x4009u32
+        }
+    }
+}

@@ -1,0 +1,766 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdiplus/{directdraw.rs,directdraw/fourcc.rs}
+// and crates/win32-rt/src/misc/d3dx9_43/dxt.rs, adapted from Wine 12.0-rc2
+// include/ddraw.h, dlls/ddraw/{surface,palette,utils}.c, and
+// dlls/d3dx9_36/surface.c.
+// Copyright (C) 1997-2000 Marcus Meissner, 1998-2000 Lionel Ulmer,
+// 2000-2001 TransGaming Technologies Inc., 2002 Raphael Junqueira,
+// 2005 Antoine Chavasse, 2006, 2008, 2011-2014 Stefan Dösinger,
+// 2008 David Adam, 2008-2010 Tony Wasserka, 2011 Ričardas Barkauskas,
+// 2011-2014 Henri Verbeet, 2012 Józef Kucia, 2024-2025 Connor McAdams
+// for CodeWeavers and the Wine authors.
+
+/// `GdipCreateBitmapFromDirectDrawSurface` (ordinal 65), including RGB/
+/// indexed/packed-channel layouts, `IDirectDrawPalette` capture, retained
+/// `IDirectDrawSurface7` reference tracking, and FOURCC (YUY2/UYVY/YVYU/AYUV/
+/// NV12/YV12/I420/IYUV/DXT1..DXT5) decoding.
+namespace win32_gdiplus_core
+
+priv const DDSURFACEDESC2_SIZE: u32 = 136u32
+priv const DDPIXELFORMAT_SIZE: u32 = 32u32
+priv const MAX_DD_SURFACE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+priv const DDSD_PITCH: u32 = 0x0000_0008u32
+priv const DDSD_LINEARSIZE: u32 = 0x0008_0000u32
+priv const DDSD_REQUIRED: u32 = 0x0000_1006u32 // HEIGHT | WIDTH | PIXELFORMAT
+
+priv const DDPF_ALPHAPIXELS: u32 = 0x0000_0001u32
+priv const DDPF_FOURCC: u32 = 0x0000_0004u32
+priv const DDPF_PALETTEINDEXED4: u32 = 0x0000_0008u32
+priv const DDPF_PALETTEINDEXED8: u32 = 0x0000_0020u32
+priv const DDPF_RGB: u32 = 0x0000_0040u32
+priv const DDPF_YUV: u32 = 0x0000_0200u32
+priv const DDPF_PALETTEINDEXED1: u32 = 0x0000_0800u32
+priv const DDPF_PALETTEINDEXED2: u32 = 0x0000_1000u32
+priv const DDPF_ALPHAPREMULT: u32 = 0x0000_8000u32
+priv const DDPF_LUMINANCE: u32 = 0x0002_0000u32
+
+priv const DDPCAPS_4BIT: u32 = 0x0001u32
+priv const DDPCAPS_8BITENTRIES: u32 = 0x0002u32
+priv const DDPCAPS_8BIT: u32 = 0x0004u32
+priv const DDPCAPS_1BIT: u32 = 0x0100u32
+priv const DDPCAPS_2BIT: u32 = 0x0200u32
+priv const DDPCAPS_ALPHA: u32 = 0x0400u32
+
+priv const DD_SLOT_QI: u64 = 0u64
+priv const DD_SLOT_RELEASE: u64 = 2u64
+priv const DD_SLOT_GET_PALETTE: u64 = 20u64
+priv const DD_SLOT_LOCK: u64 = 25u64
+priv const DD_SLOT_UNLOCK: u64 = 32u64
+priv const DDLOCK_WAIT_READONLY: u64 = 0x11u64
+
+priv const FOURCC_YUY2: u32 = 0x3259_5559u32
+priv const FOURCC_UYVY: u32 = 0x5956_5955u32
+priv const FOURCC_YVYU: u32 = 0x5559_5659u32
+priv const FOURCC_AYUV: u32 = 0x5655_5941u32
+priv const FOURCC_NV12: u32 = 0x3231_564Eu32
+priv const FOURCC_YV12: u32 = 0x3231_5659u32
+priv const FOURCC_I420: u32 = 0x3032_3449u32
+priv const FOURCC_IYUV: u32 = 0x5655_5949u32
+priv const FOURCC_DXT1: u32 = 0x3154_5844u32
+priv const FOURCC_DXT2: u32 = 0x3254_5844u32
+priv const FOURCC_DXT3: u32 = 0x3354_5844u32
+priv const FOURCC_DXT4: u32 = 0x3454_5844u32
+priv const FOURCC_DXT5: u32 = 0x3554_5844u32
+
+@derive(Copy, Default)
+priv struct DdPixelFormat {
+    size: u32 = 0u32
+    flags: u32 = 0u32
+    four_cc: u32 = 0u32
+    rgb_bit_count: u32 = 0u32
+    r_mask: u32 = 0u32
+    g_mask: u32 = 0u32
+    b_mask: u32 = 0u32
+    a_mask: u32 = 0u32
+}
+
+@derive(Copy, Default)
+priv struct DdSurfaceDesc2 {
+    size: u32 = 0u32
+    flags: u32 = 0u32
+    height: u32 = 0u32
+    width: u32 = 0u32
+    pitch_or_linear: i32 = 0i32
+    surface: u64 = 0u64
+    pf: DdPixelFormat = DdPixelFormat {
+        size: 0u32, flags: 0u32, four_cc: 0u32, rgb_bit_count: 0u32,
+        r_mask: 0u32, g_mask: 0u32, b_mask: 0u32, a_mask: 0u32,
+    }
+}
+
+/// Release any retained `IDirectDrawSurface7` attached to `image`.
+pub fn dd_dispose(mut s: GdipCoreState, image: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if s.dd_surfaces.remove(image) is .Some(surf) {
+        com_release(surf)
+    }
+}
+
+/// Release all retained `IDirectDrawSurface7` references on shutdown.
+pub fn dd_clear(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let keys = s.dd_surfaces.keys_view()
+    let list: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() { list.push(keys[i]) }
+    let ptrs: Vec<u64> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        if s.dd_surfaces.remove(list[i]) is .Some(surf) { ptrs.push(surf) }
+    }
+    for i in 0u64..ptrs.len() { com_release(ptrs[i]) }
+}
+
+priv fn dd_invoke(
+    obj: u64,
+    slot: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let hr = com_invoke5(obj, slot, a, b, c, d)?.cast_unsigned()
+    match hr {
+        0u32 => ()
+        0x8000_4002u32 | 0x8000_4003u32 | 0x8007_0057u32 | 0x8876_0082u32 => {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        0x8007_000Eu32 | 0x8876_017Cu32 => {
+            fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+        }
+        0x8876_00A0u32 | 0x8876_01AEu32 | 0x8876_021Cu32 => {
+            fail StatusErr { status: STATUS_OBJECT_BUSY }
+        }
+        _ => fail StatusErr { status: STATUS_GENERIC_ERROR }
+    }
+}
+
+priv fn dd_verify_release(obj: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    if obj == 0u64 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let _ = com_method_target(obj, DD_SLOT_RELEASE)?
+}
+
+// ---------------------------------------------------------------------------
+// Packed RGB / luminance / indexed layout unpacking
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DdChannel {
+    shift: u32
+    max_v: u32
+}
+
+priv fn dd_chan_read(ch: DdChannel, word: u32) -> u8 {
+    let raw = ((word >> ch.shift) & ch.max_v).to_u64()
+    let m = ch.max_v.to_u64()
+    ((raw * 255u64 + m / 2u64) / m).to_u8()
+}
+
+@derive(Copy)
+priv enum DdLayout {
+    Native(u32)
+    TwoBit
+    Expand {
+        r: DdChannel
+        g: DdChannel
+        b: DdChannel
+        alpha: Option<DdChannel>
+        premult: bool
+    }
+}
+
+priv fn dd_layout_format(l: DdLayout) -> u32 {
+    match l {
+        .Native(f) => f
+        .TwoBit => PIXEL_FORMAT_4BPP_INDEXED
+        .Expand { alpha, premult, .. } => {
+            if alpha.is_none() {
+                PIXEL_FORMAT_32BPP_RGB
+            } else if premult {
+                PIXEL_FORMAT_32BPP_PARGB
+            } else {
+                PIXEL_FORMAT_32BPP_ARGB
+            }
+        }
+    }
+}
+
+priv fn dd_parse_channel(mask: u32, occupied: u32, bpp: u32) -> (DdChannel, u32) fails { StatusErr } {
+    if mask == 0u32 || (mask & occupied) != 0u32 || (mask.to_u64() >> bpp.to_u64()) != 0u64 {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let shift = trailing_zeros_u32(mask)
+    let max_v = mask >> shift
+    if (max_v & wrap_add_u32(max_v, 1u32)) != 0u32 {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    (DdChannel { shift, max_v }, occupied | mask)
+}
+
+priv fn dd_expand_layout(p: DdPixelFormat) -> DdLayout fails { StatusErr } {
+    if (p.flags & DDPF_LUMINANCE) != 0u32 {
+        let (c, occ) = dd_parse_channel(p.r_mask, 0u32, p.rgb_bit_count)?
+        let alpha: Option<DdChannel> = if (p.flags & DDPF_ALPHAPIXELS) != 0u32 {
+            let (ac, _) = dd_parse_channel(p.a_mask, occ, p.rgb_bit_count)?
+            .Some(ac)
+        } else {
+            .None
+        }
+        return .Expand { r: c, g: c, b: c, alpha, premult: (p.flags & DDPF_ALPHAPREMULT) != 0u32 }
+    }
+    let (rc, o1) = dd_parse_channel(p.r_mask, 0u32, p.rgb_bit_count)?
+    let (gc, o2) = dd_parse_channel(p.g_mask, o1, p.rgb_bit_count)?
+    let (bc, o3) = dd_parse_channel(p.b_mask, o2, p.rgb_bit_count)?
+    let alpha: Option<DdChannel> = if (p.flags & DDPF_ALPHAPIXELS) != 0u32 {
+        let (ac, _) = dd_parse_channel(p.a_mask, o3, p.rgb_bit_count)?
+        .Some(ac)
+    } else {
+        .None
+    }
+    .Expand { r: rc, g: gc, b: bc, alpha, premult: (p.flags & DDPF_ALPHAPREMULT) != 0u32 }
+}
+
+priv fn dd_surface_layout(p: DdPixelFormat) -> DdLayout fails { StatusErr } {
+    let argb = DDPF_RGB | DDPF_ALPHAPIXELS
+    let pargb = argb | DDPF_ALPHAPREMULT
+    let la = DDPF_LUMINANCE | DDPF_ALPHAPIXELS
+    let indexed = DDPF_PALETTEINDEXED1 | DDPF_PALETTEINDEXED2 | DDPF_PALETTEINDEXED4 | DDPF_PALETTEINDEXED8
+    if (p.flags & indexed) != 0u32 && (p.flags & (0xFFFF_FFFFu32 ^ (indexed | DDPF_RGB))) == 0u32 {
+        let ib = p.flags & indexed
+        if ib == DDPF_PALETTEINDEXED1 && p.rgb_bit_count == 1u32 { return .Native(PIXEL_FORMAT_1BPP_INDEXED) }
+        if ib == DDPF_PALETTEINDEXED2 && p.rgb_bit_count == 2u32 { return .TwoBit }
+        if ib == DDPF_PALETTEINDEXED4 && p.rgb_bit_count == 4u32 { return .Native(PIXEL_FORMAT_4BPP_INDEXED) }
+        if ib == DDPF_PALETTEINDEXED8 && p.rgb_bit_count == 8u32 { return .Native(PIXEL_FORMAT_8BPP_INDEXED) }
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    if p.flags == DDPF_RGB && p.rgb_bit_count == 16u32 && p.r_mask == 0x7C00u32 && p.g_mask == 0x03E0u32 && p.b_mask == 0x001Fu32 && p.a_mask == 0u32 {
+        return .Native(PIXEL_FORMAT_16BPP_RGB555)
+    }
+    if p.flags == DDPF_RGB && p.rgb_bit_count == 16u32 && p.r_mask == 0xF800u32 && p.g_mask == 0x07E0u32 && p.b_mask == 0x001Fu32 && p.a_mask == 0u32 {
+        return .Native(PIXEL_FORMAT_16BPP_RGB565)
+    }
+    if p.flags == argb && p.rgb_bit_count == 16u32 && p.r_mask == 0x7C00u32 && p.g_mask == 0x03E0u32 && p.b_mask == 0x001Fu32 && p.a_mask == 0x8000u32 {
+        return .Native(PIXEL_FORMAT_16BPP_ARGB1555)
+    }
+    if p.flags == DDPF_RGB && p.rgb_bit_count == 24u32 && p.r_mask == 0x00FF_0000u32 && p.g_mask == 0x0000_FF00u32 && p.b_mask == 0x0000_00FFu32 && p.a_mask == 0u32 {
+        return .Native(PIXEL_FORMAT_24BPP_RGB)
+    }
+    if p.flags == DDPF_RGB && p.rgb_bit_count == 32u32 && p.r_mask == 0x00FF_0000u32 && p.g_mask == 0x0000_FF00u32 && p.b_mask == 0x0000_00FFu32 && p.a_mask == 0u32 {
+        return .Native(PIXEL_FORMAT_32BPP_RGB)
+    }
+    if p.flags == argb && p.rgb_bit_count == 32u32 && p.r_mask == 0x00FF_0000u32 && p.g_mask == 0x0000_FF00u32 && p.b_mask == 0x0000_00FFu32 && p.a_mask == 0xFF00_0000u32 {
+        return .Native(PIXEL_FORMAT_32BPP_ARGB)
+    }
+    if p.flags == pargb && p.rgb_bit_count == 32u32 && p.r_mask == 0x00FF_0000u32 && p.g_mask == 0x0000_FF00u32 && p.b_mask == 0x0000_00FFu32 && p.a_mask == 0xFF00_0000u32 {
+        return .Native(PIXEL_FORMAT_32BPP_PARGB)
+    }
+    let valid_flags = p.flags == DDPF_RGB || p.flags == argb || p.flags == pargb || p.flags == DDPF_LUMINANCE || p.flags == la
+    let valid_bpp = p.rgb_bit_count == 8u32 || p.rgb_bit_count == 16u32 || p.rgb_bit_count == 24u32 || p.rgb_bit_count == 32u32
+    if valid_flags && valid_bpp {
+        return dd_expand_layout(p)?
+    }
+    fail StatusErr { status: STATUS_NOT_IMPLEMENTED }
+}
+
+priv fn dd_unpack_row(
+    layout: DdLayout,
+    mut buf: Vec<u8>,
+    row_base: u64,
+    stride: u64,
+    src_bytes: u64,
+    width: u64,
+) fails { StatusErr } {
+    match layout {
+        .Native(_) => ()
+        .TwoBit => {
+            let x = width
+            while x > 0u64 {
+                x -= 1u64
+                let shift = (6u64 - 2u64 * (x % 4u64)).to_u8()
+                let idx = (buf[row_base + x / 4u64] >> shift) & 3u8
+                if !indexed_put(PIXEL_FORMAT_4BPP_INDEXED, mut buf, row_base, stride, x, idx) {
+                    fail StatusErr { status: STATUS_INVALID_PARAMETER }
+                }
+            }
+            if (width % 2u64) != 0u64 {
+                buf[row_base + width / 2u64] &= 0xF0u8
+            }
+        }
+        .Expand { r, g, b, alpha, .. } => {
+            let sz = src_bytes / width
+            let x = width
+            while x > 0u64 {
+                x -= 1u64
+                let word = 0u32
+                for k in 0u64..sz {
+                    word |= buf[row_base + x * sz + k].to_u32() << (k.to_u32() * 8u32)
+                }
+                let rv = dd_chan_read(r, word)
+                let gv = dd_chan_read(g, word)
+                let bv = dd_chan_read(b, word)
+                let av = match alpha {
+                    .Some(ac) => dd_chan_read(ac, word)
+                    .None => 255u8
+                }
+                let d = row_base + x * 4u64
+                buf[d] = bv
+                buf[d + 1u64] = gv
+                buf[d + 2u64] = rv
+                buf[d + 3u64] = av
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FOURCC decoding (BT.601 YUV + DXT1..DXT5)
+// ---------------------------------------------------------------------------
+
+pub fn yuv_to_rgb_bt601(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let c = y.to_i32() - 16i32
+    let d = u.to_i32() - 128i32
+    let e = v.to_i32() - 128i32
+    let r = std.num.clamp((298i32 * c + 409i32 * e + 128i32) >> 8i32, 0i32, 255i32).to_u8()
+    let g = std.num.clamp((298i32 * c - 100i32 * d - 208i32 * e + 128i32) >> 8i32, 0i32, 255i32).to_u8()
+    let b = std.num.clamp((298i32 * c + 516i32 * d + 128i32) >> 8i32, 0i32, 255i32).to_u8()
+    (r, g, b)
+}
+
+priv fn write_yuv_bgra(mut out: Vec<u8>, off: u64, y: u8, u: u8, v: u8, a: u8) {
+    let (r, g, b) = yuv_to_rgb_bt601(y, u, v)
+    out[off] = b
+    out[off + 1u64] = g
+    out[off + 2u64] = r
+    out[off + 3u64] = a
+}
+
+priv fn dxt_alpha_table(a: u8, b: u8) -> [u8; 8] {
+    let n = if a > b { 7u16 } else { 5u16 }
+    let pal = [a, b, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8]
+    for i in 1u64..n.to_u64() {
+        let iu = i.to_u16()
+        pal[i + 1u64] = (((n - iu) * a.to_u16() + iu * b.to_u16() + n / 2u16) / n).to_u8()
+    }
+    pal
+}
+
+priv fn f32_to_u8_unit(v: f32) -> u8 {
+    let c = clamp_unit(v) * 255.0f32
+    std.f32.round(c).to_u32_sat().to_u8()
+}
+
+pub fn dxt_pixel_bgra(code: u32, src: [u8], blk_off: u64, blk_len: u64, texel: u64) -> [u8; 4] {
+    let c_off = blk_off + blk_len - 8u64
+    let first = (src[c_off].to_u16()) | (src[c_off + 1u64].to_u16() << 8u16)
+    let second = (src[c_off + 2u64].to_u16()) | (src[c_off + 3u64].to_u16() << 8u16)
+    let ar = (first >> 11u16).to_f32() / 31.0f32
+    let ag = ((first >> 5u16) & 63u16).to_f32() / 63.0f32
+    let ab = (first & 31u16).to_f32() / 31.0f32
+    let br = (second >> 11u16).to_f32() / 31.0f32
+    let bg = ((second >> 5u16) & 63u16).to_f32() / 63.0f32
+    let bb = (second & 31u16).to_f32() / 31.0f32
+    let sel = (src[c_off + 4u64 + texel / 4u64] >> ((texel % 4u64) * 2u64).to_u8()) & 3u8
+    let three = code == FOURCC_DXT1 && first <= second
+    if three && sel == 3u8 { return [0u8, 0u8, 0u8, 0u8] }
+    let alpha = if code == FOURCC_DXT1 {
+        255u8
+    } else if code == FOURCC_DXT2 || code == FOURCC_DXT3 {
+        ((src[blk_off + texel / 2u64] >> ((texel % 2u64) * 4u64).to_u8()) & 15u8) * 17u8
+    } else {
+        let bits = 0u64
+        for k in 0u64..8u64 {
+            bits |= src[blk_off + k].to_u64() << (k * 8u64)
+        }
+        let a_idx = (bits >> (16u64 + texel * 3u64)) & 7u64
+        dxt_alpha_table(src[blk_off], src[blk_off + 1u64])[a_idx]
+    }
+    let premult = code == FOURCC_DXT2 || code == FOURCC_DXT4
+    if premult && alpha == 0u8 { return [0u8, 0u8, 0u8, 0u8] }
+    let cr = match sel {
+        0u8 => ar
+        1u8 => br
+        2u8 => if three { (ar + br) * 0.5f32 } else { (2.0f32 * ar + br) / 3.0f32 }
+        _ => (ar + 2.0f32 * br) / 3.0f32
+    }
+    let cg = match sel {
+        0u8 => ag
+        1u8 => bg
+        2u8 => if three { (ag + bg) * 0.5f32 } else { (2.0f32 * ag + bg) / 3.0f32 }
+        _ => (ag + 2.0f32 * bg) / 3.0f32
+    }
+    let cb = match sel {
+        0u8 => ab
+        1u8 => bb
+        2u8 => if three { (ab + bb) * 0.5f32 } else { (2.0f32 * ab + bb) / 3.0f32 }
+        _ => (ab + 2.0f32 * bb) / 3.0f32
+    }
+    if premult {
+        let inv = 255.0f32 / alpha.to_f32()
+        cr *= inv
+        cg *= inv
+        cb *= inv
+    }
+    [f32_to_u8_unit(cb), f32_to_u8_unit(cg), f32_to_u8_unit(cr), alpha]
+}
+
+priv fn dd_fourcc_copy(desc: DdSurfaceDesc2) -> NewBitmapSpec needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let p = desc.pf
+    let code = p.four_cc
+    let w = desc.width.to_u64()
+    let h = desc.height.to_u64()
+    let .Some(pixels) = checked_mul64(w, h) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(size) = checked_mul64(pixels, 4u64) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if size > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let pitch_flags = desc.flags & (DDSD_LINEARSIZE | DDSD_PITCH)
+    let linear = if pitch_flags == DDSD_LINEARSIZE {
+        true
+    } else if pitch_flags == DDSD_PITCH {
+        false
+    } else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let is_dxt = code == FOURCC_DXT1 || code == FOURCC_DXT2 || code == FOURCC_DXT3 || code == FOURCC_DXT4 || code == FOURCC_DXT5
+    let is_planar = code == FOURCC_NV12 || code == FOURCC_YV12 || code == FOURCC_I420 || code == FOURCC_IYUV
+    let (bits, row_bytes, rows, allowed) = if (code == FOURCC_YUY2 || code == FOURCC_UYVY || code == FOURCC_YVYU) && (w % 2u64) == 0u64 {
+        (16u32, w * 2u64, h, DDPF_YUV)
+    } else if code == FOURCC_AYUV {
+        (32u32, w * 4u64, h, DDPF_YUV | DDPF_ALPHAPIXELS)
+    } else if is_planar && (w % 2u64) == 0u64 && (h % 2u64) == 0u64 && linear {
+        (12u32, pixels + pixels / 2u64, 1u64, DDPF_YUV)
+    } else if code == FOURCC_DXT1 {
+        (4u32, div_ceil64(w, 4u64) * 8u64, div_ceil64(h, 4u64), DDPF_ALPHAPIXELS)
+    } else if code == FOURCC_DXT2 || code == FOURCC_DXT4 {
+        (8u32, div_ceil64(w, 4u64) * 16u64, div_ceil64(h, 4u64), DDPF_ALPHAPIXELS | DDPF_ALPHAPREMULT)
+    } else if code == FOURCC_DXT3 || code == FOURCC_DXT5 {
+        (8u32, div_ceil64(w, 4u64) * 16u64, div_ceil64(h, 4u64), DDPF_ALPHAPIXELS)
+    } else if code == FOURCC_YUY2 || code == FOURCC_UYVY || code == FOURCC_YVYU || is_planar {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    } else {
+        fail StatusErr { status: STATUS_NOT_IMPLEMENTED }
+    }
+    if (p.rgb_bit_count != 0u32 && p.rgb_bit_count != bits) || (p.flags & (0xFFFF_FFFFu32 ^ (allowed | DDPF_FOURCC))) != 0u32 {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let pitch = if linear {
+        let .Some(total) = checked_mul64(row_bytes, rows) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+        if desc.pitch_or_linear <= 0i32 || desc.pitch_or_linear.cast_unsigned().to_u64() != total {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        row_bytes.to_i32()
+    } else {
+        desc.pitch_or_linear
+    }
+    let .Some((_, span)) = rows_bounds(desc.surface, pitch, rows.to_u32(), row_bytes) else {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    if span > MAX_DD_SURFACE_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if !rows_accessible(desc.surface, pitch, rows.to_u32(), row_bytes, false) {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let bytes = zero_vec(size)?
+    let src = zero_vec(row_bytes)?
+    let stride = w * 4u64
+    let group = if is_dxt { 4u64 } else if is_planar { h } else { 1u64 }
+    let i = 0u64
+    let out_row_start = 0u64
+    while out_row_start < h {
+        let .Some(addr) = guest_offset_signed(desc.surface, pitch, i) else {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        if !guest_read_into(addr, mut src.items.slice_mut(0u64, row_bytes)) {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        let rows_here = std.num.min(group, h - out_row_start)
+        let out_base = out_row_start * stride
+        if is_dxt {
+            let bsz = if code == FOURCC_DXT1 { 8u64 } else { 16u64 }
+            let blocks_x = div_ceil64(w, 4u64)
+            for by in 0u64..rows_here {
+                for bx_blk in 0u64..blocks_x {
+                    let cols = std.num.min(4u64, w - bx_blk * 4u64)
+                    for bx in 0u64..cols {
+                        let px = dxt_pixel_bgra(code, src.view_of(), bx_blk * bsz, bsz, by * 4u64 + bx)
+                        let d = out_base + by * stride + (bx_blk * 4u64 + bx) * 4u64
+                        bytes[d] = px[0u64]
+                        bytes[d + 1u64] = px[1u64]
+                        bytes[d + 2u64] = px[2u64]
+                        bytes[d + 3u64] = px[3u64]
+                    }
+                }
+            }
+        } else if is_planar {
+            let plane = (w * h) / 4u64
+            let chroma_off = w * h
+            for py in 0u64..h {
+                for px in 0u64..w {
+                    let li = py * w + px
+                    let ci = (py / 2u64) * (w / 2u64) + (px / 2u64)
+                    let (u, v) = if code == FOURCC_NV12 {
+                        (src[chroma_off + ci * 2u64], src[chroma_off + ci * 2u64 + 1u64])
+                    } else if code == FOURCC_YV12 {
+                        (src[chroma_off + plane + ci], src[chroma_off + ci])
+                    } else {
+                        (src[chroma_off + ci], src[chroma_off + plane + ci])
+                    }
+                    write_yuv_bgra(mut bytes, li * 4u64, src[li], u, v, 255u8)
+                }
+            }
+        } else if code == FOURCC_AYUV {
+            for px in 0u64..w {
+                let s0 = px * 4u64
+                write_yuv_bgra(mut bytes, out_base + s0, src[s0 + 2u64], src[s0 + 1u64], src[s0], src[s0 + 3u64])
+            }
+        } else {
+            let pairs = w / 2u64
+            for k in 0u64..pairs {
+                let s0 = k * 4u64
+                let (y0, y1, u, v) = if code == FOURCC_UYVY {
+                    (src[s0 + 1u64], src[s0 + 3u64], src[s0], src[s0 + 2u64])
+                } else if code == FOURCC_YVYU {
+                    (src[s0], src[s0 + 2u64], src[s0 + 3u64], src[s0 + 1u64])
+                } else {
+                    (src[s0], src[s0 + 2u64], src[s0 + 1u64], src[s0 + 3u64])
+                }
+                let d0 = out_base + k * 8u64
+                write_yuv_bgra(mut bytes, d0, y0, u, v, 255u8)
+                write_yuv_bgra(mut bytes, d0 + 4u64, y1, u, v, 255u8)
+            }
+        }
+        i += 1u64
+        out_row_start += group
+    }
+    let fmt = if is_dxt || code == FOURCC_AYUV { PIXEL_FORMAT_32BPP_ARGB } else { PIXEL_FORMAT_32BPP_RGB }
+    NewBitmapSpec {
+        width: desc.width
+        height: desc.height
+        format: fmt
+        stride: stride.to_u32()
+        bytes: move bytes
+        raw_format: IMAGE_FORMAT_MEMORY_BMP
+        flags: default_image_flags(fmt)
+        xres: 96.0f32
+        yres: 96.0f32
+        palette: GpPalette.empty()
+    }
+}
+
+priv fn dd_copy_pixels(desc: DdSurfaceDesc2) -> NewBitmapSpec needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    if desc.size != DDSURFACEDESC2_SIZE || (desc.flags & DDSD_REQUIRED) != DDSD_REQUIRED
+        || desc.surface == 0u64 || desc.width == 0u32 || desc.height == 0u32
+    {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    if desc.width > MAX_IMAGE_DIM || desc.height > MAX_IMAGE_DIM {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    if desc.pf.size != DDPIXELFORMAT_SIZE { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    if (desc.pf.flags & DDPF_FOURCC) != 0u32 {
+        return dd_fourcc_copy(desc)?
+    }
+    if (desc.flags & (DDSD_PITCH | DDSD_LINEARSIZE)) != DDSD_PITCH {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let layout = dd_surface_layout(desc.pf)?
+    let fmt = dd_layout_format(layout)
+    let .Some(row_bytes) = min_row_bytes(desc.width, desc.pf.rgb_bit_count) else {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    let step = abs_i32_to_u32(desc.pitch_or_linear).to_u64()
+    if step < row_bytes { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let .Some(span_a) = checked_mul64(step, (desc.height - 1u32).to_u64()) else {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    let .Some(span) = checked_add64(span_a, row_bytes) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if span > MAX_DD_SURFACE_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if !rows_accessible(desc.surface, desc.pitch_or_linear, desc.height, row_bytes, false) {
+        fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let .Some(out_bits) = pixel_format_bpp(fmt) else { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
+    let .Some(stride) = aligned_stride(desc.width, out_bits) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let .Some(size) = checked_mul64(stride, desc.height.to_u64()) else { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let bytes = zero_vec(size)?
+    for y in 0u64..desc.height.to_u64() {
+        let .Some(addr) = guest_offset_signed(desc.surface, desc.pitch_or_linear, y) else {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        let row_base = y * stride
+        if !guest_read_into(addr, mut bytes.items.slice_mut(row_base, row_base + row_bytes)) {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        dd_unpack_row(layout, mut bytes, row_base, stride, row_bytes, desc.width.to_u64())?
+    }
+    NewBitmapSpec {
+        width: desc.width
+        height: desc.height
+        format: fmt
+        stride: stride.to_u32()
+        bytes: move bytes
+        raw_format: IMAGE_FORMAT_MEMORY_BMP
+        flags: default_image_flags(fmt)
+        xres: 96.0f32
+        yres: 96.0f32
+        palette: GpPalette.empty()
+    }
+}
+
+priv fn dd_read_palette(
+    mut s: GdipCoreState,
+    surface: u64,
+    bits: u32,
+) -> GpPalette needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let expected = match bits {
+        1u32 => DDPCAPS_1BIT
+        2u32 => DDPCAPS_2BIT
+        4u32 => DDPCAPS_4BIT
+        8u32 => DDPCAPS_8BIT
+        _ => fail StatusErr { status: STATUS_INVALID_PARAMETER }
+    }
+    let count = 1u64 << bits.to_u64()
+    let .Some(scratch) = alloc_scratch(mut s, 16u64 + count * 4u64) else {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    let ptr_va = scratch
+    let caps_va = scratch + 8u64
+    let ent_va = scratch + 16u64
+    let pal_obj = 0u64
+    let res = try {
+        dd_invoke(surface, DD_SLOT_GET_PALETTE, ptr_va, 0u64, 0u64, 0u64)?
+        pal_obj = guest_rd_u64(ptr_va) ?? 0u64
+        dd_verify_release(pal_obj)?
+        dd_invoke(pal_obj, 3u64, caps_va, 0u64, 0u64, 0u64)?
+        let caps = guest_rd_u32(caps_va) ?? 0u32
+        if (caps & (DDPCAPS_1BIT | DDPCAPS_2BIT | DDPCAPS_4BIT | DDPCAPS_8BIT)) != expected {
+            fail StatusErr { status: STATUS_INVALID_PARAMETER }
+        }
+        if (caps & DDPCAPS_8BITENTRIES) != 0u32 {
+            fail StatusErr { status: STATUS_NOT_IMPLEMENTED }
+        }
+        dd_invoke(pal_obj, 4u64, 0u64, 0u64, count, ent_va)?
+        let has_alpha = (caps & DDPCAPS_ALPHA) != 0u32
+        let entries: Vec<u32> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let pe = guest_rd_u32(ent_va + i * 4u64) ?? 0u32
+            let r = pe & 0xFFu32
+            let g = (pe >> 8u32) & 0xFFu32
+            let b = (pe >> 16u32) & 0xFFu32
+            let a = if has_alpha { (pe >> 24u32) & 0xFFu32 } else { 255u32 }
+            entries.push((a << 24u32) | (r << 16u32) | (g << 8u32) | b)
+        }
+        GpPalette {
+            flags: if has_alpha { PALETTE_FLAG_HAS_ALPHA } else { 0u32 }
+            entries: move entries
+            is_scan0_eight: false
+        }
+    }
+    if pal_obj != 0u64 { com_release(pal_obj) }
+    free_scratch(mut s, scratch)
+    match res {
+        .Ok(p) => move p
+        .Err(e) => fail e
+    }
+}
+
+priv fn dd_read_desc2(va: u64) -> DdSurfaceDesc2 needs { port_guest_mem.GuestMemSys } {
+    DdSurfaceDesc2 {
+        size: guest_rd_u32(va) ?? 0u32
+        flags: guest_rd_u32(va + 4u64) ?? 0u32
+        height: guest_rd_u32(va + 8u64) ?? 0u32
+        width: guest_rd_u32(va + 12u64) ?? 0u32
+        pitch_or_linear: guest_rd_i32(va + 16u64) ?? 0i32
+        surface: guest_rd_u64(va + 40u64) ?? 0u64
+        pf: DdPixelFormat {
+            size: guest_rd_u32(va + 80u64) ?? 0u32
+            flags: guest_rd_u32(va + 84u64) ?? 0u32
+            four_cc: guest_rd_u32(va + 88u64) ?? 0u32
+            rgb_bit_count: guest_rd_u32(va + 92u64) ?? 0u32
+            r_mask: guest_rd_u32(va + 96u64) ?? 0u32
+            g_mask: guest_rd_u32(va + 100u64) ?? 0u32
+            b_mask: guest_rd_u32(va + 104u64) ?? 0u32
+            a_mask: guest_rd_u32(va + 108u64) ?? 0u32
+        }
+    }
+}
+
+priv fn dd_snapshot(
+    mut s: GdipCoreState,
+    surface: u64,
+) -> NewBitmapSpec needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+    let _ = com_method_target(surface, DD_SLOT_UNLOCK)?
+    let .Some(desc_va) = alloc_scratch(mut s, DDSURFACEDESC2_SIZE.to_u64()) else {
+        fail StatusErr { status: STATUS_OUT_OF_MEMORY }
+    }
+    let _ = guest_wr_u32(desc_va, DDSURFACEDESC2_SIZE)
+    let _ = guest_wr_u32(desc_va + 80u64, DDPIXELFORMAT_SIZE)
+    let _ = guest_wr_u32(desc_va + 84u64, DDPF_RGB)
+    let _ = guest_wr_u32(desc_va + 92u64, 32u32)
+    let _ = guest_wr_u32(desc_va + 96u64, 0x00FF_0000u32)
+    let _ = guest_wr_u32(desc_va + 100u64, 0x0000_FF00u32)
+    let _ = guest_wr_u32(desc_va + 104u64, 0x0000_00FFu32)
+    let lock_res = try dd_invoke(surface, DD_SLOT_LOCK, 0u64, desc_va, DDLOCK_WAIT_READONLY, 0u64)
+    if lock_res is .Err(e) {
+        free_scratch(mut s, desc_va)
+        fail e
+    }
+    let desc = dd_read_desc2(desc_va)
+    free_scratch(mut s, desc_va)
+    let copy_res = try dd_copy_pixels(desc)
+    let unlock_res = try dd_invoke(surface, DD_SLOT_UNLOCK, 0u64, 0u64, 0u64, 0u64)
+    if unlock_res is .Err(e) { fail e }
+    let spec = match copy_res {
+        .Ok(v) => move v
+        .Err(e) => fail e
+    }
+    if is_indexed(spec.format) {
+        spec.palette = dd_read_palette(mut s, surface, desc.pf.rgb_bit_count)?
+    }
+    move spec
+}
+
+/// `GpStatus GdipCreateBitmapFromDirectDrawSurface(IDirectDrawSurface7 *surface, GpBitmap **bitmap)`.
+pub fn gdip_create_bitmap_from_directdraw_surface(
+    mut s: GdipCoreState,
+    surface: u64,
+    bitmap_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(bitmap_out, 1u64, 8u64, true) { return STATUS_INVALID_PARAMETER }
+    let _ = guest_wr_u64(bitmap_out, 0u64)
+    let .Some(scratch) = alloc_scratch(mut s, 24u64) else { return STATUS_OUT_OF_MEMORY }
+    let iid_va = scratch
+    let ptr_va = scratch + 16u64
+    let _ = guest_wr_guid(iid_va, IID_IDIRECTDRAWSURFACE7)
+    let qi_res = try {
+        dd_invoke(surface, DD_SLOT_QI, iid_va, ptr_va, 0u64, 0u64)?
+        let retained = guest_rd_u64(ptr_va) ?? 0u64
+        dd_verify_release(retained)?
+        retained
+    }
+    free_scratch(mut s, scratch)
+    let retained = match qi_res {
+        .Ok(p) => p
+        .Err(e) => return e.status
+    }
+    let snap_res = try dd_snapshot(mut s, retained)
+    let spec = match snap_res {
+        .Ok(v) => move v
+        .Err(e) => {
+            com_release(retained)
+            return e.status
+        }
+    }
+    if !guest_buf_ok(bitmap_out, 1u64, 8u64, true) {
+        com_release(retained)
+        return STATUS_INVALID_PARAMETER
+    }
+    if !GdiplusCoreHost.is_initialized() {
+        com_release(retained)
+        return STATUS_GDIPLUS_NOT_INITIALIZED
+    }
+    let id = GdiplusCoreHost.insert_bitmap(move spec)
+    if id == 0u64 {
+        com_release(retained)
+        return STATUS_OUT_OF_MEMORY
+    }
+    let prev = s.dd_surfaces.remove(id)
+    s.dd_surfaces.insert(id, retained)
+    let _ = guest_wr_u64(bitmap_out, id)
+    if prev is .Some(old) { com_release(old) }
+    STATUS_OK
+}

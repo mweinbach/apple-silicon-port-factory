@@ -1,0 +1,921 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Core contract constants, Win64 ABI argument envelope, dispatch outcome types,
+/// GDI+ status/format/GUID constants, value structs, caller-owned `GdipCoreState`,
+/// checked/wrapping arithmetic, byte-buffer helpers, and unaligned-safe
+/// `port_guest_mem` (`align 1`) memory helpers for `win32_gdiplus_core` (slot `0x30`).
+///
+/// Zero new TLS or process-global slots; zero top-byte handle tag constants
+/// (internal tables use dense `u32` recorder IDs or `u64` guest/host handles).
+namespace win32_gdiplus_core
+
+// ---------------------------------------------------------------------------
+// Package contract & dispatch band (slot 0x30, 16 MiB)
+// ---------------------------------------------------------------------------
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const GDIPLUS_DLL: str = "gdiplus.dll"
+
+/// Reserved 16 MiB synthetic dispatch base for slice `0x30`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_3000_0000u64
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of `gdiplus.dll` `FnPtr` exports owned by this package (`0..26`).
+pub const EXPORT_COUNT: u64 = 26u64
+
+/// Exclusive upper bound of the exported-function dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Number of `DataPtr` exports owned by this package (always `0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Exclusive upper limit of the reserved 16 MiB `0x30` slot band.
+pub const BAND_LIMIT: u64 = 0xFFFF_4000_3100_0000u64
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument envelope & dispatch outcome
+// ---------------------------------------------------------------------------
+
+/// Offset from `RSP` to the 5th Win64 argument at `InterpStop.HostCall`.
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+
+/// Offset from `RSP` to the 5th Win64 argument on raw callee entry.
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Win64 integer/pointer argument envelope (all 26 `0x30` exports are
+/// integer/pointer-only in their register and stack parameter slots).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    /// Guest VA of positional argument index 4 (past the 32-byte shadow area).
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+/// Outcome returned by a `win32_gdiplus_core` export.
+@derive(Copy, Eq, Show)
+pub enum GdipOutcome {
+    /// 32-bit `GpStatus` return value.
+    Return(u32)
+    /// Full 64-bit return value (`HPALETTE` from `GdipCreateHalftonePalette`).
+    Return64(u64)
+}
+
+/// Dispatch result envelope matching sibling `win32-*` packages.
+@derive(Copy, Eq, Show)
+pub struct DispatchResult {
+    pub outcome: GdipOutcome
+    pub rax: u64
+}
+
+pub fn res_gp(status: u32) -> DispatchResult {
+    DispatchResult { outcome: .Return(status), rax: status.to_u64() }
+}
+
+pub fn res_u64(v: u64) -> DispatchResult {
+    DispatchResult { outcome: .Return64(v), rax: v }
+}
+
+/// Empty `DataPtr` export descriptor for the uniform package contract.
+@derive(Eq, Show)
+pub struct GdipDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Errors returned by `GdipCoreState.new` / `new`.
+@derive(Copy, Eq, Show)
+pub enum GdipCoreError {
+    OutOfMemory
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Nominal `GpStatus` failure wrapper for internal `fails { StatusErr }` helpers.
+@derive(Copy, Eq, Show)
+pub struct StatusErr {
+    pub status: u32
+}
+
+// ---------------------------------------------------------------------------
+// GDI+ Flat API status codes, formats, units, limits, and GUIDs
+// ---------------------------------------------------------------------------
+
+pub const STATUS_OK: u32 = 0u32
+pub const STATUS_GENERIC_ERROR: u32 = 1u32
+pub const STATUS_INVALID_PARAMETER: u32 = 2u32
+pub const STATUS_OUT_OF_MEMORY: u32 = 3u32
+pub const STATUS_OBJECT_BUSY: u32 = 4u32
+pub const STATUS_INSUFFICIENT_BUFFER: u32 = 5u32
+pub const STATUS_NOT_IMPLEMENTED: u32 = 6u32
+pub const STATUS_WIN32_ERROR: u32 = 7u32
+pub const STATUS_WRONG_STATE: u32 = 8u32
+pub const STATUS_FILE_NOT_FOUND: u32 = 10u32
+pub const STATUS_ACCESS_DENIED: u32 = 12u32
+pub const STATUS_UNKNOWN_IMAGE_FORMAT: u32 = 13u32
+pub const STATUS_GDIPLUS_NOT_INITIALIZED: u32 = 18u32
+
+pub const UNIT_WORLD: u32 = 0u32
+pub const UNIT_DISPLAY: u32 = 1u32
+pub const UNIT_PIXEL: u32 = 2u32
+pub const UNIT_POINT: u32 = 3u32
+pub const UNIT_INCH: u32 = 4u32
+pub const UNIT_DOCUMENT: u32 = 5u32
+pub const UNIT_MILLIMETER: u32 = 6u32
+pub const UNIT_GDI: u32 = 7u32
+
+pub const IMAGE_FLAGS_HAS_ALPHA: u32 = 0x0002u32
+
+pub const PIXEL_FORMAT_1BPP_INDEXED: u32 = 0x0003_0101u32
+pub const PIXEL_FORMAT_4BPP_INDEXED: u32 = 0x0003_0402u32
+pub const PIXEL_FORMAT_8BPP_INDEXED: u32 = 0x0003_0803u32
+pub const PIXEL_FORMAT_16BPP_GRAYSCALE: u32 = 0x0010_1004u32
+pub const PIXEL_FORMAT_16BPP_RGB555: u32 = 0x0002_1005u32
+pub const PIXEL_FORMAT_16BPP_RGB565: u32 = 0x0002_1006u32
+pub const PIXEL_FORMAT_16BPP_ARGB1555: u32 = 0x0006_1007u32
+pub const PIXEL_FORMAT_24BPP_RGB: u32 = 0x0002_1808u32
+pub const PIXEL_FORMAT_32BPP_RGB: u32 = 0x0002_2009u32
+pub const PIXEL_FORMAT_32BPP_ARGB: u32 = 0x0026_200Au32
+pub const PIXEL_FORMAT_32BPP_PARGB: u32 = 0x000E_200Bu32
+pub const PIXEL_FORMAT_48BPP_RGB: u32 = 0x0010_300Cu32
+pub const PIXEL_FORMAT_64BPP_ARGB: u32 = 0x0034_400Du32
+pub const PIXEL_FORMAT_64BPP_PARGB: u32 = 0x001C_400Eu32
+pub const PIXEL_FORMAT_32BPP_CMYK: u32 = 0x0000_200Fu32
+
+pub const MAX_IMAGE_DIM: u32 = 32_768u32
+pub const MAX_OWNED_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const MAX_ENCODER_PARAMS: u32 = 64u32
+pub const ENCODER_PARAM_VALUE_TYPE_LONG: u32 = 4u32
+
+// Compact built-in codec identifiers.
+pub const CODEC_NONE: u32 = 0u32
+pub const CODEC_BMP: u32 = 1u32
+pub const CODEC_JPEG: u32 = 2u32
+pub const CODEC_GIF: u32 = 3u32
+pub const CODEC_TIFF: u32 = 4u32
+pub const CODEC_PNG: u32 = 5u32
+
+// Compact WIC pixel-format identifiers for host codec bridge.
+pub const WIC_FMT_1BPP_INDEXED: u32 = 1u32
+pub const WIC_FMT_4BPP_INDEXED: u32 = 2u32
+pub const WIC_FMT_8BPP_INDEXED: u32 = 3u32
+pub const WIC_FMT_16BPP_BGR555: u32 = 4u32
+pub const WIC_FMT_24BPP_BGR: u32 = 5u32
+pub const WIC_FMT_32BPP_BGR: u32 = 6u32
+pub const WIC_FMT_32BPP_BGRA: u32 = 7u32
+pub const WIC_FMT_48BPP_RGB: u32 = 8u32
+pub const WIC_FMT_64BPP_RGBA: u32 = 9u32
+
+// Built-in GDI+ codec CLSIDs (little-endian wire bytes).
+pub const CLSID_BMP_CODEC: [u8; 16] = [0x00u8, 0xF4u8, 0x7Cu8, 0x55u8, 0x04u8, 0x1Au8, 0xD3u8, 0x11u8, 0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+pub const CLSID_JPEG_CODEC: [u8; 16] = [0x01u8, 0xF4u8, 0x7Cu8, 0x55u8, 0x04u8, 0x1Au8, 0xD3u8, 0x11u8, 0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+pub const CLSID_GIF_CODEC: [u8; 16] = [0x02u8, 0xF4u8, 0x7Cu8, 0x55u8, 0x04u8, 0x1Au8, 0xD3u8, 0x11u8, 0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+pub const CLSID_TIFF_CODEC: [u8; 16] = [0x05u8, 0xF4u8, 0x7Cu8, 0x55u8, 0x04u8, 0x1Au8, 0xD3u8, 0x11u8, 0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+pub const CLSID_PNG_CODEC: [u8; 16] = [0x06u8, 0xF4u8, 0x7Cu8, 0x55u8, 0x04u8, 0x1Au8, 0xD3u8, 0x11u8, 0x9Au8, 0x73u8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+
+// Standard GDI+ ImageFormat GUIDs.
+pub const IMAGE_FORMAT_MEMORY_BMP: [u8; 16] = [0xAAu8, 0x3Cu8, 0x6Bu8, 0xB9u8, 0x28u8, 0x07u8, 0xD3u8, 0x11u8, 0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+pub const IMAGE_FORMAT_BMP: [u8; 16] = [0xABu8, 0x3Cu8, 0x6Bu8, 0xB9u8, 0x28u8, 0x07u8, 0xD3u8, 0x11u8, 0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+pub const IMAGE_FORMAT_JPEG: [u8; 16] = [0xAEu8, 0x3Cu8, 0x6Bu8, 0xB9u8, 0x28u8, 0x07u8, 0xD3u8, 0x11u8, 0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+pub const IMAGE_FORMAT_PNG: [u8; 16] = [0xAFu8, 0x3Cu8, 0x6Bu8, 0xB9u8, 0x28u8, 0x07u8, 0xD3u8, 0x11u8, 0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+pub const IMAGE_FORMAT_GIF: [u8; 16] = [0xB0u8, 0x3Cu8, 0x6Bu8, 0xB9u8, 0x28u8, 0x07u8, 0xD3u8, 0x11u8, 0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+pub const IMAGE_FORMAT_TIFF: [u8; 16] = [0xB1u8, 0x3Cu8, 0x6Bu8, 0xB9u8, 0x28u8, 0x07u8, 0xD3u8, 0x11u8, 0x9Du8, 0x7Bu8, 0x00u8, 0x00u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+
+// Encoder parameter GUIDs.
+pub const ENCODER_COMPRESSION_GUID: [u8; 16] = [0x9Du8, 0x73u8, 0x9Du8, 0xE0u8, 0xD4u8, 0xCCu8, 0xEEu8, 0x44u8, 0x8Eu8, 0xBAu8, 0x3Fu8, 0xBFu8, 0x8Bu8, 0xE4u8, 0xFCu8, 0x58u8]
+pub const ENCODER_SAVE_FLAG_GUID: [u8; 16] = [0xFCu8, 0x66u8, 0x22u8, 0x29u8, 0x40u8, 0xACu8, 0xBFu8, 0x47u8, 0x8Cu8, 0xFCu8, 0xA8u8, 0x5Bu8, 0x89u8, 0xA6u8, 0x55u8, 0xDEu8]
+pub const ENCODER_QUALITY_GUID: [u8; 16] = [0xB5u8, 0xE4u8, 0x5Bu8, 0x1Du8, 0x4Au8, 0xFAu8, 0x2Du8, 0x45u8, 0x9Cu8, 0xDDu8, 0x5Du8, 0xB3u8, 0x51u8, 0x05u8, 0xE7u8, 0xEBu8]
+
+// `IID_IDirectDrawSurface7` = `{06675a80-3b9b-11d2-b92f-00609797ea5b}`.
+pub const IID_IDIRECTDRAWSURFACE7: [u8; 16] = [0x80u8, 0x5Au8, 0x67u8, 0x06u8, 0x9Bu8, 0x3Bu8, 0xD2u8, 0x11u8, 0xB9u8, 0x2Fu8, 0x00u8, 0x60u8, 0x97u8, 0x97u8, 0xEAu8, 0x5Bu8]
+
+pub fn guid_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn codec_id_from_clsid(clsid: [u8; 16]) -> u32 {
+    if guid_eq(clsid, CLSID_BMP_CODEC) { return CODEC_BMP }
+    if guid_eq(clsid, CLSID_JPEG_CODEC) { return CODEC_JPEG }
+    if guid_eq(clsid, CLSID_GIF_CODEC) { return CODEC_GIF }
+    if guid_eq(clsid, CLSID_TIFF_CODEC) { return CODEC_TIFF }
+    if guid_eq(clsid, CLSID_PNG_CODEC) { return CODEC_PNG }
+    CODEC_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Geometry, palette, graphics state, and bitmap value types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct GpPoint {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default, Show)
+pub struct GpPointF {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct GpRect {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+}
+
+@derive(Copy, Default, Show)
+pub struct GpRectF {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+}
+
+pub fn GpRect.to_f32(r: GpRect) -> GpRectF {
+    GpRectF {
+        x: r.x.to_f32()
+        y: r.y.to_f32()
+        width: r.width.to_f32()
+        height: r.height.to_f32()
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct GdiRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// 2D affine matrix `[m11, m12, m21, m22, dx, dy]`.
+@derive(Copy, Show)
+pub struct Matrix6 {
+    pub m0: f32
+    pub m1: f32
+    pub m2: f32
+    pub m3: f32
+    pub m4: f32
+    pub m5: f32
+}
+
+pub fn Matrix6.identity() -> Matrix6 {
+    Matrix6 { m0: 1.0f32, m1: 0.0f32, m2: 0.0f32, m3: 1.0f32, m4: 0.0f32, m5: 0.0f32 }
+}
+
+pub fn Matrix6.is_identity(m: Matrix6) -> bool {
+    m.m0 == 1.0f32 && m.m1 == 0.0f32 && m.m2 == 0.0f32 && m.m3 == 1.0f32 && m.m4 == 0.0f32 && m.m5 == 0.0f32
+}
+
+pub fn Matrix6.all_finite(m: Matrix6) -> bool {
+    std.f32.is_finite(m.m0)
+        && std.f32.is_finite(m.m1)
+        && std.f32.is_finite(m.m2)
+        && std.f32.is_finite(m.m3)
+        && std.f32.is_finite(m.m4)
+        && std.f32.is_finite(m.m5)
+}
+
+@derive(Eq, Show)
+pub struct GpPalette {
+    pub flags: u32
+    pub entries: Vec<u32>
+    /// True only when created by `palette_for_format(PIXEL_FORMAT_8BPP_INDEXED)`.
+    pub is_scan0_eight: bool
+}
+
+pub fn GpPalette.empty() -> GpPalette {
+    GpPalette { flags: 0u32, entries: Vec.new(), is_scan0_eight: false }
+}
+
+@derive(Eq, Show)
+pub enum TiffSamples {
+    Indexed { pub bits: u32, pub map: Vec<u8> }
+    Gray { pub bits: u32, pub white_zero: bool }
+}
+
+/// Summary of optional image metadata needed by `palette_codec` and `save`.
+@derive(Eq, Show)
+pub struct ImagePropsSummary {
+    pub has_any: bool
+    pub has_png_histogram: bool
+    pub gif_background: Option<u8>
+    pub gif_transparent: Option<u8>
+    pub tiff_samples: Option<TiffSamples>
+}
+
+pub fn ImagePropsSummary.empty() -> ImagePropsSummary {
+    ImagePropsSummary {
+        has_any: false
+        has_png_histogram: false
+        gif_background: .None
+        gif_transparent: .None
+        tiff_samples: .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum SnapshotBacking {
+    Owned(Vec<u8>)
+    External(u64)
+}
+
+/// Snapshot of a GDI+ `GpBitmap` passed across the host boundary.
+@derive(Show)
+pub struct ImageSnapshot {
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub stride: i32
+    pub backing: SnapshotBacking
+    pub xres: f32
+    pub yres: f32
+    pub flags: u32
+    pub raw_format: [u8; 16]
+    pub frame_count: u32
+    pub palette: GpPalette
+    pub props: ImagePropsSummary
+}
+
+/// Owned bitmap payload handed to `GdiplusCoreHost.insert_bitmap`.
+@derive(Show)
+pub struct NewBitmapSpec {
+    pub width: u32
+    pub height: u32
+    pub format: u32
+    pub stride: u32
+    pub bytes: Vec<u8>
+    pub raw_format: [u8; 16]
+    pub flags: u32
+    pub xres: f32
+    pub yres: f32
+    pub palette: GpPalette
+}
+
+/// Serializable `GpGraphics` state matching `crates/win32-rt/src/misc/gdiplus/state.rs`.
+@derive(Show)
+pub struct GraphicsState {
+    pub clip: Option<Vec<GdiRect>>
+    pub world_transform: Matrix6
+    pub smoothing_mode: i32
+    pub interpolation_mode: i32
+    pub compositing_mode: u32
+    pub pixel_offset: i32
+    pub page_scale: f32
+    pub page_unit: u32
+    pub quality: i32
+    pub origin_x: i32
+    pub origin_y: i32
+    pub text_contrast: u32
+    pub text_hint: u32
+}
+
+pub fn GraphicsState.default_state() -> GraphicsState {
+    GraphicsState {
+        clip: .None
+        world_transform: Matrix6.identity()
+        smoothing_mode: 0i32
+        interpolation_mode: 3i32
+        compositing_mode: 0u32
+        pixel_offset: 0i32
+        page_scale: 1.0f32
+        page_unit: UNIT_DISPLAY
+        quality: 0i32
+        origin_x: 0i32
+        origin_y: 0i32
+        text_contrast: 4u32
+        text_hint: 0u32
+    }
+}
+
+pub fn unit_factor(unit: u32, dpi: f32) -> f32 {
+    match unit {
+        3u32 => dpi / 72.0f32
+        4u32 => dpi
+        5u32 => dpi / 300.0f32
+        6u32 => dpi / 25.4f32
+        _ => 1.0f32
+    }
+}
+
+pub fn GraphicsState.page_transform(st: GraphicsState, dpi_x: f32, dpi_y: f32) -> Matrix6 {
+    let scale = if st.page_unit == UNIT_DISPLAY { 1.0f32 } else { st.page_scale }
+    Matrix6 {
+        m0: scale * unit_factor(st.page_unit, dpi_x)
+        m1: 0.0f32
+        m2: 0.0f32
+        m3: scale * unit_factor(st.page_unit, dpi_y)
+        m4: 0.0f32
+        m5: 0.0f32
+    }
+}
+
+pub fn GraphicsState.device_transform(st: GraphicsState, dpi_x: f32, dpi_y: f32) -> Matrix6 {
+    matrix_multiply(st.world_transform, st.page_transform(dpi_x, dpi_y))
+}
+
+@derive(Copy, Default, Show)
+pub struct GpVertex {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub kind: u8 = 0u8
+}
+
+@derive(Show)
+pub struct GpPathData {
+    pub fill: i32
+    pub entries: Vec<GpVertex>
+}
+
+pub fn GpPathData.new(fill: i32) -> GpPathData {
+    GpPathData { fill, entries: Vec.new() }
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned `GdipCoreState`
+// ---------------------------------------------------------------------------
+
+/// Owned mutable state for `win32_gdiplus_core` (slot `0x30`).
+///
+/// Holds:
+/// - `heap`: private `GuestHeap` for temporary guest scratch buffers across
+///   COM vtable callbacks (`IStream`, `IDirectDrawSurface7`, `IDirectDrawPalette`).
+/// - `dd_surfaces`: retained `IDirectDrawSurface7` COM pointers keyed by
+///   published `GpBitmap` handle (released via `dispose_image_resources` / `clear_all_resources`).
+/// - `encoders`: active deferred multi-frame save sessions keyed by `GpBitmap` handle.
+/// - `recorders`: active EMF/EMF+ metafile recorders keyed by dense `u32` ID (`1..`).
+/// - `ts`: persistent Terminal Services playback session (`GdipPlayTSClientRecord`).
+pub struct GdipCoreState {
+    pub heap: win32_rt_base.GuestHeap
+    pub destroyed: bool
+    pub dd_surfaces: Map<u64, u64>
+    pub encoders: Map<u64, ActiveEncoder>
+    pub recorders: Map<u32, Recorder>
+    pub next_recorder_id: u32
+    pub ts: TsState
+}
+
+/// Construct a fresh `GdipCoreState`.
+pub fn GdipCoreState.new() -> GdipCoreState needs { port_guest_mem.GuestMemSys } fails { GdipCoreError } {
+    let heap = try { win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)? } catch { e => {
+        fail .Heap(e)
+    } }
+    GdipCoreState {
+        heap: move heap
+        destroyed: false
+        dd_surfaces: Map.new()
+        encoders: Map.new()
+        recorders: Map.new()
+        next_recorder_id: 1u32
+        ts: ts_state_default()
+    }
+}
+
+/// Package-level constructor alias matching the uniform `win32-*` contract.
+pub fn new() -> GdipCoreState needs { port_guest_mem.GuestMemSys } fails { GdipCoreError } {
+    GdipCoreState.new()?
+}
+
+pub fn GdipCoreState.is_destroyed(s: GdipCoreState) -> bool { s.destroyed }
+
+/// Destroy `GdipCoreState` and release its private scratch heap. Idempotent.
+///
+/// Call `clear_all_resources(mut s)` while `GdiplusCoreHost` is still active
+/// before calling `.destroy()` when shutting down a live session so retained
+/// COM surfaces/streams and TS handles are released cleanly.
+pub fn GdipCoreState.destroy(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    s.dd_surfaces = Map.new()
+    s.encoders = Map.new()
+    s.recorders = Map.new()
+    s.ts = ts_state_default()
+    let _ = (try s.heap.destroy()).is_ok()
+}
+
+/// Commit any deferred save encoder and release any retained DirectDraw surface
+/// attached to `image`. Invoke from `GdipDisposeImage` before removing `image`.
+pub fn dispose_image_resources(
+    mut s: GdipCoreState,
+    image: u64,
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if s.destroyed { return }
+    save_dispose(mut s, image)
+    dd_dispose(mut s, image)
+}
+
+/// Clear all active encoders, DirectDraw surface references, recorders, and TS
+/// session state on `GdiplusShutdown`.
+pub fn clear_all_resources(
+    mut s: GdipCoreState,
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if s.destroyed { return }
+    save_clear(mut s)
+    dd_clear(mut s)
+    recording_clear_all(mut s)
+    ts_clear(mut s)
+}
+
+/// Return global `DataPtr` exports owned by `win32_gdiplus_core` (always empty).
+pub fn data_exports(_s: GdipCoreState) -> Vec<GdipDataExport> {
+    Vec.new()
+}
+
+priv fn alloc_scratch(mut s: GdipCoreState, bytes: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return .None }
+    let need = if bytes == 0u64 { 8u64 } else { bytes }
+    let va = (try s.heap.alloc(0u32, need)).ok() ?? 0u64
+    if va == 0u64 { return .None }
+    let _ = guest_zero(va, need)
+    .Some(va)
+}
+
+priv fn free_scratch(mut s: GdipCoreState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 || s.destroyed { return }
+    let _ = (try s.heap.free(va)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Checked / wrapping arithmetic & byte helpers
+// ---------------------------------------------------------------------------
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_sub_u64(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn checked_add_u32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_add_u32(a, b)).ok()
+}
+
+pub fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let sum = a.to_i64() + b.to_i64()
+    if sum < -2147483648i64 || sum > 2147483647i64 { return .None }
+    .Some(sum.to_i32())
+}
+
+pub fn checked_sub_i32(a: i32, b: i32) -> Option<i32> {
+    let diff = a.to_i64() - b.to_i64()
+    if diff < -2147483648i64 || diff > 2147483647i64 { return .None }
+    .Some(diff.to_i32())
+}
+
+pub fn checked_mul_i32(a: i32, b: i32) -> Option<i32> {
+    let prod = a.to_i64() * b.to_i64()
+    if prod < -2147483648i64 || prod > 2147483647i64 { return .None }
+    .Some(prod.to_i32())
+}
+
+pub fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let sum = a.to_i64() + b.to_i64()
+    if sum < -2147483648i64 { return -2147483647i32 - 1i32 }
+    if sum > 2147483647i64 { return 2147483647i32 }
+    sum.to_i32()
+}
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+pub fn wrap_add_i16(a: i16, b: i16) -> i16 { a + b }
+
+@overflow(wrap)
+pub fn wrap_neg_i32(a: i32) -> i32 { 0i32 - a }
+
+pub fn abs_i32_to_u32(v: i32) -> u32 {
+    if v >= 0i32 { v.cast_unsigned() } else { (0i64 - v.to_i64()).to_u32() }
+}
+
+pub fn abs_diff_u8(a: u8, b: u8) -> u32 {
+    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+}
+
+pub fn div_ceil64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { return 0u64 }
+    (a - 1u64) / b + 1u64
+}
+
+pub fn trailing_zeros_u32(v: u32) -> u32 {
+    if v == 0u32 { return 32u32 }
+    let x = v
+    let n = 0u32
+    while (x & 1u32) == 0u32 {
+        x >>= 1u32
+        n += 1u32
+    }
+    n
+}
+
+pub fn next_pow2_u64(v: u64) -> u64 {
+    if v <= 1u64 { return 1u64 }
+    let p = 1u64
+    while p < v {
+        p <<= 1u64
+    }
+    p
+}
+
+pub fn bswap_u32(v: u32) -> u32 {
+    ((v & 0x0000_00FFu32) << 24u32)
+        | ((v & 0x0000_FF00u32) << 8u32)
+        | ((v & 0x00FF_0000u32) >> 8u32)
+        | ((v & 0xFF00_0000u32) >> 24u32)
+}
+
+pub fn zero_vec(len: u64) -> Vec<u8> fails { StatusErr } {
+    if len > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    move out
+}
+
+pub fn vec_truncate_u8(mut v: Vec<u8>, new_len: u64) {
+    while v.len() > new_len {
+        let _ = (try v.pop()).is_ok()
+    }
+}
+
+pub fn vec_resize_u8(mut v: Vec<u8>, new_len: u64, fill: u8) fails { StatusErr } {
+    if new_len > MAX_OWNED_BYTES { fail StatusErr { status: STATUS_OUT_OF_MEMORY } }
+    if new_len < v.len() {
+        vec_truncate_u8(mut v, new_len)
+        return
+    }
+    let add = new_len - v.len()
+    for _ in 0u64..add {
+        v.push(fill)
+    }
+}
+
+pub fn vec_extend_slice(mut v: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        v.push(src[i])
+    }
+}
+
+pub fn vec_copy_within_u8(mut v: Vec<u8>, src: u64, len: u64, dst: u64) {
+    if len == 0u64 || src == dst { return }
+    if dst < src {
+        for i in 0u64..len {
+            v[dst + i] = v[src + i]
+        }
+    } else {
+        let i = len
+        while i > 0u64 {
+            i -= 1u64
+            v[dst + i] = v[src + i]
+        }
+    }
+}
+
+pub fn rd_le_u16(b: [u8], off: u64) -> Option<u16> {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16))
+}
+
+pub fn rd_le_u32(b: [u8], off: u64) -> Option<u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(
+        b[off].to_u32()
+            | (b[off + 1u64].to_u32() << 8u32)
+            | (b[off + 2u64].to_u32() << 16u32)
+            | (b[off + 3u64].to_u32() << 24u32),
+    )
+}
+
+pub fn rd_le_i32(b: [u8], off: u64) -> Option<i32> {
+    .Some(rd_le_u32(b, off)?.cast_signed())
+}
+
+pub fn wr_le_u16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn wr_le_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn wr_le_words(mut b: Vec<u8>, off: u64, vals: [u32]) {
+    for i in 0u64..vals.len() {
+        wr_le_u32(mut b, off + i * 4u64, vals[i])
+    }
+}
+
+pub fn push_le_u16(mut b: Vec<u8>, v: u16) {
+    b.push((v & 0xFFu16).to_u8())
+    b.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+pub fn push_le_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v & 0xFFu32).to_u8())
+    b.push(((v >> 8u32) & 0xFFu32).to_u8())
+    b.push(((v >> 16u32) & 0xFFu32).to_u8())
+    b.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest-memory helpers (`port_guest_mem`, align 1)
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+/// Check guest range `[addr, addr + count * elem_size)` (non-null, no overflow,
+/// and approved by `GdiplusCoreHost.check_guest_range` when wired).
+pub fn guest_buf_ok(addr: u64, count: u64, elem_size: u64, write: bool) -> bool needs { GdiplusCoreHost } {
+    if addr == 0u64 { return false }
+    let .Some(total) = checked_mul64(count, elem_size) else { return false }
+    if total == 0u64 { return true }
+    if checked_add64(addr, total - 1u64).is_none() { return false }
+    match GdiplusCoreHost.check_guest_range(addr, total, write) {
+        .Some(ok) => ok
+        .None => true
+    }
+}
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    .Some(guest_rd_u32(addr)?.cast_signed())
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    .Some(std.f32.from_bits(guest_rd_u32(addr)?))
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, std.f32.to_bits(v))
+}
+
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, len) { return false }
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.zero(addr, len)
+    }
+    true
+}
+
+pub fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if !is_valid_guest_span(addr, n) { return false }
+    if n > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    }
+    true
+}
+
+pub fn guest_read_into(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    let n = dst.len()
+    if n == 0u64 { return true }
+    if !guest_buf_ok(addr, n, 1u64, false) { return false }
+    port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
+    true
+}
+
+pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if len > MAX_OWNED_BYTES { return .None }
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !guest_buf_ok(addr, len, 1u64, false) { return .None }
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        buf.push(0u8)
+    }
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.items.slice_mut(0u64, len), len)
+    .Some(move buf)
+}
+
+pub fn guest_rd_guid(addr: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    if !guest_buf_ok(addr, 16u64, 1u64, false) { return .None }
+    let out = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = port_guest_mem.GuestMemSys.rd_u8(addr + i)
+    }
+    .Some(out)
+}
+
+pub fn guest_wr_guid(addr: u64, g: [u8; 16]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 16u64) { return false }
+    for i in 0u64..16u64 {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, g[i])
+    }
+    true
+}
+
+/// Add a signed 32-bit offset (`step * count`) to a 64-bit guest address without overflow.
+pub fn guest_offset_signed(base: u64, step: i32, count: u64) -> Option<u64> {
+    if step >= 0i32 {
+        let .Some(delta) = checked_mul64(count, step.cast_unsigned().to_u64()) else { return .None }
+        checked_add64(base, delta)
+    } else {
+        let .Some(delta) = checked_mul64(count, abs_i32_to_u32(step).to_u64()) else { return .None }
+        checked_sub64(base, delta)
+    }
+}
