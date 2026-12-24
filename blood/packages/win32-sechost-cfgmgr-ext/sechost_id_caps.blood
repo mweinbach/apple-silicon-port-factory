@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/sechost/{id71,caps376}.rs.
+// Copyright (C) 2026 Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `sechost.dll` identity-provider registry exports (`5`:
+/// `EnumerateIdentityProviders`, `ReleaseIdentityProviderEnumContext`,
+/// `GetDefaultIdentityProvider`, `GetIdentityProviderInfoByGUID`,
+/// `GetIdentityProviderInfoByName`) and capability checks (`2`:
+/// `CapabilityCheck`, `CapabilityCheckForSingleSessionSku`).
+namespace win32_sechost_cfgmgr_ext
+
+// ---------------------------------------------------------------------------
+// Identity providers (`id71.rs`, 5 exports)
+// ---------------------------------------------------------------------------
+
+priv const ID_PROVIDERS_SUBKEY: str = "Software\\Microsoft\\IdentityStore\\Providers"
+priv const ID_INFO_HDR_SIZE: u64 = 0x28u64
+priv const ID_VALID_FLAGS: u32 = 0x3u32
+priv const ID_FLAG_CONNECTED: u32 = 0x1u32
+priv const ID_FLAG_BASE: u32 = 0x2u32
+priv const ID_MAX_NAME_REG_BYTES: u64 = 0xFEu64
+priv const ID_MAX_DEFAULT_REG_BYTES: u64 = 0x80u64
+priv const ID_MAX_QUERY_CHARS: u64 = 0x7Fu64
+priv const ID_MAX_SESSIONS: u64 = 256u64
+priv const ID_MAX_KEYS: u32 = 4096u32
+
+priv fn id_info_size(rec: ProviderRecord) -> u64 {
+    let raw = ID_INFO_HDR_SIZE + (rec.name_units.len() + 1u64) * 2u64
+    align_up_8(raw)
+}
+
+priv fn id_serialize_info(rec: ProviderRecord, guest_buf_va: u64) -> Vec<u8> {
+    let total = id_info_size(rec)
+    let out = Vec.with_capacity(total)
+    for _ in 0u64..total { out.push(0u8) }
+    write_u32_le_at(mut out, 0u64, ID_INFO_HDR_SIZE.to_u32())
+    write_u64_le_at(mut out, 8u64, guest_buf_va + ID_INFO_HDR_SIZE)
+    for i in 0u64..16u64 { out[16u64 + i] = rec.guid[i] }
+    write_u32_le_at(mut out, 32u64, rec.flags)
+    for i in 0u64..rec.name_units.len() {
+        write_u16_le_at(mut out, ID_INFO_HDR_SIZE + i * 2u64, rec.name_units[i])
+    }
+    out
+}
+
+priv fn id_encode_ctx(session_id: u32, index: u64, flags: u32) -> u64 {
+    ID_ENUM_PREFIX
+        | ((session_id.to_u64() & 0x00FF_FFFFu64) << 24u64)
+        | ((index & 0x003F_FFFFu64) << 2u64)
+        | (flags.to_u64() & 0x3u64)
+}
+
+priv fn id_decode_ctx(ctx: u64) -> Option<(u32, u64, u32)> {
+    if (ctx & 0xFFFF_FFFF_FFFF_FFFCu64) == 0u64 { return .None }
+    if (ctx & 0xFFFF_0000_0000_0000u64) != ID_ENUM_PREFIX { return .None }
+    let sid = low_u32((ctx >> 24u64) & 0x00FF_FFFFu64)
+    let idx = (ctx >> 2u64) & 0x003F_FFFFu64
+    let flags = low_u32(ctx & 0x3u64)
+    if sid == 0u32 { return .None }
+    .Some((sid, idx, flags))
+}
+
+priv fn id_fold_wide(u: u16) -> u16 {
+    if u >= 0x41u16 && u <= 0x5Au16 { return u + 32u16 }
+    if u >= 0xC0u16 && u <= 0xDEu16 && u != 0xD7u16 { return u + 32u16 }
+    u
+}
+
+priv fn id_wide_eq_ci(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if id_fold_wide(a[i]) != id_fold_wide(b[i]) { return false }
+    }
+    true
+}
+
+priv fn id_read_query_name(
+    va: u64,
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if va == 0u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let out: Vec<u16> = Vec.with_capacity(32u64)
+    for i in 0u64..=ID_MAX_QUERY_CHARS {
+        let .Some(addr) = checked_add64(va, i * 2u64) else { fail HostErr.of(ERROR_NOACCESS) }
+        if !mem_accessible(addr, 2u64, false) { fail HostErr.of(ERROR_NOACCESS) }
+        let .Some(u) = guest_read_u16(addr) else { fail HostErr.of(ERROR_NOACCESS) }
+        if u == 0u16 { return move out }
+        out.push(u)
+    }
+    fail HostErr.of(ERROR_INVALID_PARAMETER)
+}
+
+priv fn id_query_reg_sz_units(
+    key: u64,
+    value_name: str,
+    max_bytes: u64,
+) -> Vec<u16> needs { SechostCfgmgrHost } fails { HostErr } {
+    let rv = match (try SechostCfgmgrHost.reg_query_value(key, value_name)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND {
+                fail HostErr.of(ERROR_NOT_FOUND)
+            }
+            fail e
+        }
+    }
+    let len = rv.data.len()
+    if rv.reg_type != REG_SZ || len < 2u64 || len > max_bytes || (len & 1u64) != 0u64 {
+        fail HostErr.of(ERROR_INVALID_DATA)
+    }
+    let dv = rv.data.view_of()
+    let last_u = std.bytes.load_u16_le(dv, len - 2u64)
+    if last_u != 0u16 { fail HostErr.of(ERROR_INVALID_DATA) }
+    let pairs = len / 2u64
+    let out: Vec<u16> = Vec.with_capacity(pairs)
+    for i in 0u64..pairs {
+        let u = std.bytes.load_u16_le(dv, i * 2u64)
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    out
+}
+
+priv fn id_query_opt_dword(key: u64, value_name: str) -> u32 needs { SechostCfgmgrHost } fails { HostErr } {
+    let rv = match (try SechostCfgmgrHost.reg_query_value(key, value_name)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND { return 0u32 }
+            fail e
+        }
+    }
+    if rv.reg_type != REG_DWORD || rv.data.len() > 4u64 {
+        fail HostErr.of(ERROR_INVALID_DATA)
+    }
+    let buf: [u8; 4] = [0u8; 4]
+    for i in 0u64..rv.data.len() { buf[i] = rv.data[i] }
+    std.bytes.load_u32_le(buf, 0u64)
+}
+
+priv fn id_load_snapshot() -> Vec<ProviderRecord> needs { SechostCfgmgrHost } fails { HostErr } {
+    let root = match (try SechostCfgmgrHost.reg_open_key(HKEY_LOCAL_MACHINE, ID_PROVIDERS_SUBKEY, KEY_READ)) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND || e.code == ERROR_PATH_NOT_FOUND {
+                fail HostErr.of(ERROR_NOT_SUPPORTED)
+            }
+            fail e
+        }
+    }
+    let providers: Vec<ProviderRecord> = Vec.new()
+    for idx in 0u32..=ID_MAX_KEYS {
+        let sub_name = match (try SechostCfgmgrHost.reg_enum_key(root, idx)) {
+            .Ok(s) => move s
+            .Err(e) => {
+                if e.code == ERROR_NO_MORE_ITEMS { break }
+                if e.code == ERROR_MORE_DATA { continue }
+                let _ = SechostCfgmgrHost.reg_close_key(root)
+                fail e
+            }
+        }
+        if idx >= ID_MAX_KEYS {
+            let _ = SechostCfgmgrHost.reg_close_key(root)
+            fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let sub_units = str_to_wide_units(sub_name)
+        if sub_units.len() >= 64u64 { continue }
+        let .Some(guid) = parse_braced_guid_units(sub_units.view_of()) else { continue }
+        let .Ok(sub_key) = (try SechostCfgmgrHost.reg_open_key(root, sub_name, KEY_READ)) else { continue }
+        let name_res = try id_query_reg_sz_units(sub_key, "Name", ID_MAX_NAME_REG_BYTES)
+        let conn_res = try id_query_opt_dword(sub_key, "Connected")
+        let _ = SechostCfgmgrHost.reg_close_key(sub_key)
+        let .Ok(name_units) = name_res else { continue }
+        let .Ok(connected) = conn_res else { continue }
+        let flags = if connected != 0u32 { ID_FLAG_BASE | ID_FLAG_CONNECTED } else { ID_FLAG_BASE }
+        providers.push(ProviderRecord { guid, name_units: move name_units, flags, is_default: false })
+    }
+    if !providers.is_empty() {
+        let def_guid: Option<[u8; 16]> = match (try id_query_reg_sz_units(root, "DefaultProvider", ID_MAX_DEFAULT_REG_BYTES)) {
+            .Ok(u) => parse_braced_guid_units(u.view_of())
+            .Err(_) => .None
+        }
+        let chosen: u64 = 0u64
+        if def_guid is .Some(target) {
+            let exact: Option<u64> = .None
+            let last_conn: Option<u64> = .None
+            for i in 0u64..providers.len() {
+                if (providers[i].flags & ID_FLAG_CONNECTED) != 0u32 {
+                    last_conn = .Some(i)
+                    if guid_eq(providers[i].guid, target) {
+                        exact = .Some(i)
+                        break
+                    }
+                }
+            }
+            if exact is .Some(ei) {
+                chosen = ei
+            } else if last_conn is .Some(li) {
+                chosen = li
+            }
+        }
+        providers[chosen].is_default = true
+    }
+    let _ = SechostCfgmgrHost.reg_close_key(root)
+    providers
+}
+
+priv fn id_write_info(
+    rec: ProviderRecord,
+    buf_va: u64,
+    size_va: u64,
+    cap: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let needed = id_info_size(rec)
+    if needed > cap {
+        return if guest_io_write_u32(size_va, needed.to_u32()) {
+            ERROR_INSUFFICIENT_BUFFER
+        } else {
+            ERROR_NOACCESS
+        }
+    }
+    if ranges_overlap(buf_va, needed, size_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    let payload = id_serialize_info(rec, buf_va)
+    if !guest_io_write_bytes(buf_va, payload.view_of()) { return ERROR_NOACCESS }
+    ERROR_SUCCESS
+}
+
+/// `EnumerateIdentityProviders(p_enum_ctx, flags, p_guid) -> DWORD`.
+pub fn op_enumerate_identity_providers(
+    mut st: SechostCfgmgrState,
+    ctx_va: u64,
+    flags: u32,
+    guid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if ctx_va == 0u64 || guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if (flags & (0xFFFF_FFFFu32 ^ ID_VALID_FLAGS)) != 0u32 { return ERROR_INVALID_PARAMETER }
+    if ranges_overlap(ctx_va, 8u64, guid_va, 16u64) { return ERROR_INVALID_PARAMETER }
+    if !mem_accessible(ctx_va, 8u64, true) || !mem_accessible(guid_va, 16u64, true) {
+        return ERROR_NOACCESS
+    }
+    let .Some(cur_ctx) = guest_read_u64(ctx_va) else { return ERROR_NOACCESS }
+    if cur_ctx == 0u64 {
+        let providers = match (try id_load_snapshot()) {
+            .Ok(p) => move p
+            .Err(e) => {
+                if e.code == ERROR_NOT_SUPPORTED { return ERROR_NO_MORE_ITEMS }
+                return e.code
+            }
+        }
+        let first_idx: Option<u64> = .None
+        for i in 0u64..providers.len() {
+            if (providers[i].flags & flags) == flags {
+                first_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(fi) = first_idx else { return ERROR_NO_MORE_ITEMS }
+        if st.id_sessions.len() >= ID_MAX_SESSIONS { return ERROR_NOT_ENOUGH_MEMORY }
+        let sid: u32 = 0u32
+        for _ in 0u64..0x0001_0000u64 {
+            st.next_id_session = wrap_add_u32(st.next_id_session, 1u32) & 0x00FF_FFFFu32
+            if st.next_id_session == 0u32 { st.next_id_session = 1u32 }
+            if !st.id_sessions.contains(st.next_id_session) {
+                sid = st.next_id_session
+                break
+            }
+        }
+        if sid == 0u32 { return ERROR_NOT_ENOUGH_MEMORY }
+        let g = providers[fi].guid
+        st.id_sessions.insert(sid, ProviderEnumSession { providers: move providers, flags })
+        let next_ctx = id_encode_ctx(sid, fi, flags)
+        if !guest_io_write_bytes(guid_va, g) || !guest_io_write_u64(ctx_va, next_ctx) {
+            let _ = st.id_sessions.remove(sid)
+            return ERROR_NOACCESS
+        }
+        return ERROR_SUCCESS
+    }
+    let .Some((sid, cur_idx, saved_flags)) = id_decode_ctx(cur_ctx) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if saved_flags != flags { return ERROR_INVALID_PARAMETER }
+    let .Some(sess) = st.id_sessions.get_view(sid) else { return ERROR_INVALID_PARAMETER }
+    if sess.flags != flags || cur_idx >= sess.providers.len() { return ERROR_INVALID_PARAMETER }
+    let next_idx: Option<u64> = .None
+    for i in (cur_idx + 1u64)..sess.providers.len() {
+        if (sess.providers[i].flags & flags) == flags {
+            next_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ni) = next_idx else { return ERROR_NO_MORE_ITEMS }
+    let g = sess.providers[ni].guid
+    let next_ctx = id_encode_ctx(sid, ni, flags)
+    if !guest_io_write_bytes(guid_va, g) || !guest_io_write_u64(ctx_va, next_ctx) {
+        return ERROR_NOACCESS
+    }
+    ERROR_SUCCESS
+}
+
+/// `ReleaseIdentityProviderEnumContext(enum_context)`.
+pub fn op_release_identity_provider_enum_context(mut st: SechostCfgmgrState, ctx: u64) {
+    if id_decode_ctx(ctx) is .Some((sid, _, _)) {
+        let _ = st.id_sessions.remove(sid)
+    }
+}
+
+/// `GetDefaultIdentityProvider(p_guid) -> DWORD`.
+pub fn op_get_default_identity_provider(
+    guid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !mem_accessible(guid_va, 16u64, true) { return ERROR_NOACCESS }
+    let providers = match (try id_load_snapshot()) {
+        .Ok(p) => move p
+        .Err(e) => return e.code
+    }
+    for i in 0u64..providers.len() {
+        if providers[i].is_default {
+            return if guest_io_write_bytes(guid_va, providers[i].guid) { ERROR_SUCCESS } else { ERROR_NOACCESS }
+        }
+    }
+    ERROR_NOT_FOUND
+}
+
+/// `GetIdentityProviderInfoByGUID(p_guid, p_buffer, pcb_buffer) -> DWORD`.
+pub fn op_get_identity_provider_info_by_guid(
+    guid_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if size_va == 0u64 || guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(cap32) = guest_io_read_u32(size_va) else { return ERROR_NOACCESS }
+    let cap = cap32.to_u64()
+    if buf_va == 0u64 && cap != 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(target) = guest_io_read_guid(guid_va) else { return ERROR_NOACCESS }
+    let providers = match (try id_load_snapshot()) {
+        .Ok(p) => move p
+        .Err(e) => return e.code
+    }
+    for i in 0u64..providers.len() {
+        if guid_eq(providers[i].guid, target) {
+            return id_write_info(providers[i], buf_va, size_va, cap)
+        }
+    }
+    ERROR_NO_MATCH
+}
+
+/// `GetIdentityProviderInfoByName(pwsz_name, p_buffer, pcb_buffer) -> DWORD`.
+pub fn op_get_identity_provider_info_by_name(
+    name_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if size_va == 0u64 || name_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let q = match (try id_read_query_name(name_va)) {
+        .Ok(u) => move u
+        .Err(e) => return e.code
+    }
+    let .Some(cap32) = guest_io_read_u32(size_va) else { return ERROR_NOACCESS }
+    let cap = cap32.to_u64()
+    if buf_va == 0u64 && cap != 0u64 { return ERROR_INVALID_PARAMETER }
+    let providers = match (try id_load_snapshot()) {
+        .Ok(p) => move p
+        .Err(e) => return e.code
+    }
+    for i in 0u64..providers.len() {
+        if id_wide_eq_ci(providers[i].name_units.view_of(), q.view_of()) {
+            return id_write_info(providers[i], buf_va, size_va, cap)
+        }
+    }
+    ERROR_NO_MATCH
+}
+
+// ---------------------------------------------------------------------------
+// Capability checks (`caps376.rs`, 2 exports)
+// ---------------------------------------------------------------------------
+
+priv const CAP_MAX_UNITS: u64 = 0x7FFFu64
+priv const CAP_CTMF_INCLUDE_LPAC: u32 = 0x2u32
+priv const CAP_SID_INTERACTIVE: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 4u8, 0u8, 0u8, 0u8]
+priv const CAP_SID_LOCAL_SYSTEM: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]
+priv const CAP_SID_ADMINS: [u8; 16] = [1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 32u8, 0u8, 0u8, 0u8, 0x20u8, 0x02u8, 0u8, 0u8]
+priv const CAP_SID_DEV_OWNERS: [u8; 16] = [1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 32u8, 0u8, 0u8, 0u8, 0x47u8, 0x02u8, 0u8, 0u8]
+
+priv fn cap_write_bool(va: u64, val: bool) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let b: [u8; 1] = [if val { 1u8 } else { 0u8 }]
+    guest_io_write_bytes(va, b)
+}
+
+priv fn cap_is_capability_sid(sid: [u8]) -> bool {
+    sid.len() >= 12u64
+        && sid[0u64] == 1u8
+        && sid[1u64] >= 2u8
+        && sid[2u64] == 0u8 && sid[3u64] == 0u8 && sid[4u64] == 0u8
+        && sid[5u64] == 0u8 && sid[6u64] == 0u8 && sid[7u64] == 15u8
+        && (rd_u32_le(sid, 8u64) ?? 0u32) == 3u32
+}
+
+priv fn cap_is_multi_session_admin(units: [u16]) -> bool needs { SechostCfgmgrHost } {
+    let .Ok(key) = (try SechostCfgmgrHost.reg_open_key(
+        HKEY_LOCAL_MACHINE,
+        "Software\\Microsoft\\SecurityManager\\AdminCapabilities",
+        KEY_QUERY_VALUE,
+    )) else {
+        return false
+    }
+    let name = wide_units_to_str_lossy(units)
+    let ok = match (try SechostCfgmgrHost.reg_query_value(key, name)) {
+        .Ok(_) => true
+        .Err(e) => e.code == ERROR_MORE_DATA
+    }
+    let _ = SechostCfgmgrHost.reg_close_key(key)
+    ok
+}
+
+priv fn cap_check_license_override(token: u64, units: [u16]) -> bool needs { SechostCfgmgrHost } fails { HostErr } {
+    let full = str_to_wide_units("Security-System-Capability-")
+    extend_units(mut full, units)
+    if wide_units_to_str_strict(full.view_of()).is_none() { return true }
+    if full.len() * 2u64 > 65_533u64 { return true }
+    let rv = match (try SechostCfgmgrHost.nt_query_license_value(full.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if e.code == STATUS_OBJECT_NAME_NOT_FOUND || e.code == STATUS_OBJECT_PATH_NOT_FOUND {
+                return true
+            }
+            fail e
+        }
+    }
+    if rv.reg_type != REG_SZ || rv.data.len() < 2u64 || (rv.data.len() & 1u64) != 0u64 || rv.data.len() > 65_536u64 {
+        fail HostErr.of(STATUS_UNSUCCESSFUL)
+    }
+    let p_units = bytes_to_wide_units(rv.data.view_of())
+    let cut = p_units.len()
+    for i in 0u64..p_units.len() {
+        if p_units[i] == 0u16 {
+            cut = i
+            break
+        }
+    }
+    let is_do = cut == 2u64 && p_units[0u64] == 0x44u16 && p_units[1u64] == 0x4Fu16
+    let is_iu = cut == 2u64 && p_units[0u64] == 0x49u16 && p_units[1u64] == 0x55u16
+    let member = if is_do {
+        SechostCfgmgrHost.token_check_membership(token, CAP_SID_DEV_OWNERS, CAP_CTMF_INCLUDE_LPAC)?
+    } else if is_iu {
+        SechostCfgmgrHost.token_check_membership(token, CAP_SID_INTERACTIVE, CAP_CTMF_INCLUDE_LPAC)?
+    } else {
+        fail HostErr.of(STATUS_UNSUCCESSFUL)
+    }
+    if !member { return false }
+    SechostCfgmgrHost.token_is_appcontainer(token)?
+}
+
+priv fn cap_rtl_check(
+    token: u64,
+    units: [u16],
+    has_cap_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if !cap_write_bool(has_cap_va, false) { return STATUS_ACCESS_VIOLATION }
+    let derived = match (try SechostCfgmgrHost.derive_capability_sids(units)) {
+        .Ok(d) => move d
+        .Err(e) => return e.code
+    }
+    let is_system = false
+    let is_admin = false
+    let eligible = false
+    if SechostCfgmgrHost.is_multi_session_sku() && cap_is_multi_session_admin(units) {
+        match (try SechostCfgmgrHost.token_check_membership(token, CAP_SID_LOCAL_SYSTEM, 0u32)) {
+            .Ok(true) => {
+                is_system = true
+                eligible = true
+            }
+            .Ok(false) => {
+                match (try SechostCfgmgrHost.token_check_membership(token, CAP_SID_ADMINS, 0u32)) {
+                    .Ok(v) => {
+                        is_admin = v
+                        eligible = v
+                    }
+                    .Err(e) => return e.code
+                }
+            }
+            .Err(e) => return e.code
+        }
+    } else {
+        match (try SechostCfgmgrHost.token_check_membership(token, derived.group_sid.view_of(), CAP_CTMF_INCLUDE_LPAC)) {
+            .Ok(true) => { eligible = true }
+            .Ok(false) => {
+                match (try SechostCfgmgrHost.token_check_membership(token, CAP_SID_LOCAL_SYSTEM, 0u32)) {
+                    .Ok(true) => {
+                        is_system = true
+                        eligible = true
+                    }
+                    .Ok(false) => {
+                        match (try SechostCfgmgrHost.token_check_membership(token, CAP_SID_ADMINS, 0u32)) {
+                            .Ok(true) => {
+                                is_admin = true
+                                eligible = true
+                            }
+                            .Ok(false) => {
+                                match (try SechostCfgmgrHost.token_check_membership(token, CAP_SID_INTERACTIVE, CAP_CTMF_INCLUDE_LPAC)) {
+                                    .Ok(v) => { eligible = v }
+                                    .Err(e) => return e.code
+                                }
+                            }
+                            .Err(e) => return e.code
+                        }
+                    }
+                    .Err(e) => return e.code
+                }
+            }
+            .Err(e) => return e.code
+        }
+    }
+    if !eligible { return STATUS_SUCCESS }
+    if !cap_is_capability_sid(derived.cap_sid.view_of()) { return STATUS_INVALID_PARAMETER }
+    match (try SechostCfgmgrHost.token_check_capability(token, derived.cap_sid.view_of())) {
+        .Ok(true) => {}
+        .Ok(false) => return STATUS_SUCCESS
+        .Err(e) => return e.code
+    }
+    if !is_admin && !is_system {
+        match (try cap_check_license_override(token, units)) {
+            .Ok(true) => {}
+            .Ok(false) => return STATUS_SUCCESS
+            .Err(e) => return e.code
+        }
+    }
+    if cap_write_bool(has_cap_va, true) { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION }
+}
+
+/// `CapabilityCheck(token, capability_name, has_capability) -> NTSTATUS`.
+pub fn op_capability_check(
+    token: u64,
+    name_va: u64,
+    has_cap_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let saved = get_err()
+    if name_va == 0u64 || has_cap_va == 0u64 {
+        set_err(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    let units = match (try guest_read_wide_units(name_va, CAP_MAX_UNITS)) {
+        .Ok(u) => move u
+        .Err(e) => {
+            set_err(saved)
+            return if e.code == ERROR_INSUFFICIENT_BUFFER { STATUS_INVALID_PARAMETER } else { STATUS_ACCESS_VIOLATION }
+        }
+    }
+    if !mem_accessible(has_cap_va, 1u64, true) {
+        set_err(saved)
+        return STATUS_ACCESS_VIOLATION
+    }
+    let st = cap_rtl_check(token, units.view_of(), has_cap_va)
+    set_err(saved)
+    st
+}
+
+/// `CapabilityCheckForSingleSessionSku(token, capability_name, has_capability) -> NTSTATUS`.
+pub fn op_capability_check_single_session(
+    token: u64,
+    name_va: u64,
+    has_cap_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let saved = get_err()
+    let units: Vec<u16> = if name_va == 0u64 {
+        Vec.new()
+    } else {
+        match (try guest_read_wide_units(name_va, CAP_MAX_UNITS)) {
+            .Ok(u) => move u
+            .Err(e) => {
+                if e.code == ERROR_INSUFFICIENT_BUFFER {
+                    Vec.new()
+                } else {
+                    set_err(saved)
+                    return STATUS_ACCESS_VIOLATION
+                }
+            }
+        }
+    }
+    if has_cap_va == 0u64 {
+        set_err(saved)
+        return STATUS_INVALID_PARAMETER
+    }
+    if !mem_accessible(has_cap_va, 1u64, true) {
+        set_err(saved)
+        return STATUS_ACCESS_VIOLATION
+    }
+    let st = if SechostCfgmgrHost.is_multi_session_sku() {
+        if cap_write_bool(has_cap_va, false) { STATUS_SUCCESS } else { STATUS_ACCESS_VIOLATION }
+    } else {
+        cap_rtl_check(token, units.view_of(), has_cap_va)
+    }
+    set_err(saved)
+    st
+}

@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/cfgmgr32/pkg301.rs.
+// Copyright (C) 2026 Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Strict guest `C:\` path validation, FNV-1a package directory hashing, and
+/// bounded in-memory INF snapshot parser/validator for `CM_Add_Driver_PackageW`
+/// and `CM_Delete_Driver_PackageW` (zero disk re-reads after snapshotting).
+namespace win32_sechost_cfgmgr_ext
+
+priv const PKG_MAX_INF_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const PKG_MAX_INF_ENTRIES: u64 = 262_144u64
+priv const PKG_MAX_MANUFACTURERS: u64 = 256u64
+priv const PKG_MAX_MODEL_LINES: u64 = 2_048u64
+priv const PKG_MAX_LINE_FIELDS: u64 = 64u64
+
+pub fn pkg_is_reserved_dos_device(name: str) -> bool {
+    let dot = name.len()
+    for i in 0u64..name.len() {
+        if name.byte(i) == 0x2Eu8 {
+            dot = i
+            break
+        }
+    }
+    let upper = ascii_to_upper(str_slice_owned(name, 0u64, dot))
+    match upper {
+        "CON" => true
+        "PRN" => true
+        "AUX" => true
+        "NUL" => true
+        "COM1" => true
+        "COM2" => true
+        "COM3" => true
+        "COM4" => true
+        "COM5" => true
+        "COM6" => true
+        "COM7" => true
+        "COM8" => true
+        "COM9" => true
+        "LPT1" => true
+        "LPT2" => true
+        "LPT3" => true
+        "LPT4" => true
+        "LPT5" => true
+        "LPT6" => true
+        "LPT7" => true
+        "LPT8" => true
+        "LPT9" => true
+        _ => false
+    }
+}
+
+pub fn pkg_is_valid_component(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || name == "." || name == ".." { return false }
+    let last = name.byte(n - 1u64)
+    if last == 0x2Eu8 || last == 0x20u8 { return false }
+    for i in 0u64..n {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return false }
+        if b == 0x2Fu8 || b == 0x5Cu8 || b == 0x3Au8 || b == 0x2Au8 || b == 0x3Fu8
+            || b == 0x22u8 || b == 0x3Cu8 || b == 0x3Eu8 || b == 0x7Cu8 || b == 0x25u8
+        {
+            return false
+        }
+    }
+    !pkg_is_reserved_dos_device(name)
+}
+
+pub fn pkg_is_inf_leaf(leaf: str) -> bool {
+    if leaf.len() <= 4u64 || !pkg_is_valid_component(leaf) { return false }
+    let lower = ascii_to_lower(leaf)
+    lower.ends_with(".inf")
+}
+
+pub fn pkg_is_oem_published_leaf(leaf: str) -> bool {
+    if !pkg_is_valid_component(leaf) { return false }
+    let lower = ascii_to_lower(leaf)
+    if !lower.starts_with("oem") || !lower.ends_with(".inf") || lower.len() <= 7u64 {
+        return false
+    }
+    let digits = str_slice_owned(lower, 3u64, lower.len() - 4u64)
+    for i in 0u64..digits.len() {
+        if !is_ascii_digit(digits.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn pkg_is_amd64_package_dir(dir: str, leaf: str) -> bool {
+    if !pkg_is_inf_leaf(leaf) || !pkg_is_valid_component(dir) { return false }
+    let lower = ascii_to_lower(dir)
+    let name = ascii_to_lower(leaf)
+    let stem = str_slice_owned(name, 0u64, name.len() - 4u64)
+    let rest: str = ""
+    let matched = false
+    if lower.starts_with(name) {
+        rest = str_slice_owned(lower, name.len(), lower.len())
+        matched = true
+    } else if lower.starts_with(stem) {
+        rest = str_slice_owned(lower, stem.len(), lower.len())
+        matched = true
+    }
+    if !matched || !rest.starts_with("_") { return false }
+    let suffix = str_slice_owned(rest, 1u64, rest.len())
+    let hash = if suffix.starts_with("amd64_") {
+        str_slice_owned(suffix, 6u64, suffix.len())
+    } else if suffix.starts_with("neutral_") {
+        str_slice_owned(suffix, 8u64, suffix.len())
+    } else {
+        suffix.clone()
+    }
+    if hash.is_empty() { return false }
+    for i in 0u64..hash.len() {
+        if !is_ascii_hexdigit(hash.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn pkg_validate_guest_c_path(
+    p: str,
+    allow_trailing_sep: bool,
+) -> str needs { SechostCfgmgrHost } fails { HostErr } {
+    if p.is_empty() { fail HostErr.of(ERROR_FILE_NOT_FOUND) }
+    if str_contains_byte(p, 0x2Fu8) || str_contains_byte(p, 0x25u8) || p.byte(0u64) == 0x5Cu8 {
+        fail HostErr.of(ERROR_INVALID_PARAMETER)
+    }
+    if p.len() < 3u64 || !is_ascii_alpha(p.byte(0u64)) || p.byte(1u64) != 0x3Au8 || p.byte(2u64) != 0x5Cu8 {
+        fail HostErr.of(ERROR_INVALID_PARAMETER)
+    }
+    if ascii_lower_byte(p.byte(0u64)) != 0x63u8 {
+        fail HostErr.of(ERROR_ACCESS_DENIED)
+    }
+    let trimmed = if p.len() > 3u64 && p.byte(p.len() - 1u64) == 0x5Cu8 {
+        if !allow_trailing_sep { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+        str_slice_owned(p, 0u64, p.len() - 1u64)
+    } else {
+        p.clone()
+    }
+    if trimmed.len() > 3u64 {
+        let tail = str_slice_owned(trimmed, 3u64, trimmed.len())
+        let parts = tail.split("\\")
+        for i in 0u64..parts.len() {
+            if !pkg_is_valid_component(parts[i]) {
+                fail HostErr.of(ERROR_INVALID_PARAMETER)
+            }
+        }
+    }
+    let canonical = "C:"
+    canonical.push(str_slice_owned(trimmed, 2u64, trimmed.len()))
+    if SechostCfgmgrHost.pkg_is_removable(canonical) {
+        fail HostErr.of(ERROR_ACCESS_DENIED)
+    }
+    let dos = SechostCfgmgrHost.pkg_dos_target(canonical)
+    if !ascii_eq_ci(dos, canonical) {
+        fail HostErr.of(ERROR_ACCESS_DENIED)
+    }
+    canonical
+}
+
+pub fn pkg_fnv1a_64_hash(arch: u16, leaf_lower: str, inf: [u8]) -> u64 {
+    let h = 0xCBF2_9CE4_8422_2325u64
+    let ab: [u8; 2] = [(arch & 0xFFu16).to_u8(), (arch >> 8u16).to_u8()]
+    h = fnv1a_64_update(h, ab)
+    let lb = std.bytes.of_str(leaf_lower)
+    h = fnv1a_64_update(h, lb.view_of())
+    let sep: [u8; 1] = [0xFFu8]
+    h = fnv1a_64_update(h, sep)
+    fnv1a_64_update(h, inf)
+}
+
+// ---------------------------------------------------------------------------
+// In-memory INF snapshot parser
+// ---------------------------------------------------------------------------
+
+priv struct PkgInfLine {
+    has_key: bool
+    key: str
+    values: Vec<str>
+}
+
+priv fn pkg_inf_line_field(line: PkgInfLine, index: u64) -> Option<str> {
+    if index == 0u64 {
+        if line.has_key { return .Some(line.key.clone()) }
+        if line.values.len() == 1u64 { return .Some(line.values[0u64].clone()) }
+        return .None
+    }
+    let vi = index - 1u64
+    if vi < line.values.len() { .Some(line.values[vi].clone()) } else { .None }
+}
+
+priv struct PkgInfSection {
+    lines: Vec<PkgInfLine>
+}
+
+/// Parsed in-memory Windows INF document snapshot.
+pub struct ParsedPkgInf {
+    priv sections: Vec<PkgInfSection>
+    priv section_map: Map<str, u64>
+    priv strings: Map<str, str>
+}
+
+priv fn pkg_truncate_bytes_utf16(text: str, max_units: u64) -> str {
+    if text.len() <= max_units { return text.clone() }
+    let limit = if max_units < text.len() { text.floor_char_boundary(max_units) } else { text.len() }
+    str_slice_owned(text, 0u64, limit)
+}
+
+priv fn pkg_decode_inf_bytes(bytes: [u8]) -> str {
+    let n = bytes.len()
+    let is_wide = n >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8
+    if !is_wide && n >= 4u64 && (n & 1u64) == 0u64 {
+        let sample = if n < 128u64 { n } else { 128u64 }
+        let zeros: u64 = 0u64
+        let i: u64 = 1u64
+        while i < sample {
+            if bytes[i] == 0u8 { zeros += 1u64 }
+            i += 2u64
+        }
+        if zeros > sample / 4u64 { is_wide = true }
+    }
+    let text: str = ""
+    if is_wide {
+        let start: u64 = if n >= 2u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xFEu8 { 2u64 } else { 0u64 }
+        let raw = Vec.with_capacity(n - start)
+        for i in start..n { raw.push(bytes[i]) }
+        text = (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+    } else {
+        let start: u64 = if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 { 3u64 } else { 0u64 }
+        let b = std.bytes.Bytes.with_capacity(n - start)
+        for i in start..n {
+            let c = bytes[i]
+            if c == 0u8 {
+                b.push_byte(0x20u8)
+            } else if c < 0x80u8 {
+                b.push_byte(c)
+            } else {
+                b.push_byte(0xC0u8 | (c >> 6u8))
+                b.push_byte(0x80u8 | (c & 0x3Fu8))
+            }
+        }
+        text = (try b.to_str()).ok() ?? ""
+    }
+    // Truncate at ASCII SUB (0x1A / Ctrl-Z) and replace NULs with spaces.
+    let cut = text.len()
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0x1Au8 {
+            cut = i
+            break
+        }
+    }
+    let sliced = str_slice_owned(text, 0u64, cut)
+    let out = std.bytes.Bytes.with_capacity(sliced.len())
+    for i in 0u64..sliced.len() {
+        let c = sliced.byte(i)
+        out.push_byte(if c == 0u8 { 0x20u8 } else { c })
+    }
+    (try out.to_str()).ok() ?? sliced
+}
+
+priv fn pkg_trim_start_ws(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Bu8 || b == 0x0Cu8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    str_slice_owned(s, i, s.len())
+}
+
+priv fn pkg_trim_end_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x0Bu8 || b == 0x0Cu8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    str_slice_owned(s, 0u64, end)
+}
+
+priv fn pkg_inf_physical_line(raw: str) -> (str, bool) {
+    let part = pkg_trim_start_ws(raw)
+    let quoted = false
+    let cut = part.len()
+    for i in 0u64..part.len() {
+        let b = part.byte(i)
+        if b == 0x22u8 {
+            quoted = !quoted
+        } else if b == 0x3Bu8 && !quoted {
+            cut = i
+            break
+        }
+    }
+    let body = str_slice_owned(part, 0u64, cut)
+    if quoted {
+        let e = body.len()
+        while e > 0u64 && body.byte(e - 1u64) == 0x0Du8 { e -= 1u64 }
+        return (str_slice_owned(body, 0u64, e), false)
+    }
+    let trimmed = pkg_trim_end_ws(body)
+    if !trimmed.is_empty() && trimmed.byte(trimmed.len() - 1u64) == 0x5Cu8 {
+        let e = trimmed.len()
+        while e > 0u64 {
+            let b = trimmed.byte(e - 1u64)
+            if b == 0x20u8 || b == 0x09u8 || b == 0x0Du8 || b == 0x5Cu8 { e -= 1u64 } else { break }
+        }
+        return (str_slice_owned(trimmed, 0u64, e), true)
+    }
+    (move trimmed, false)
+}
+
+priv fn pkg_parse_inf_line(text: str, mut budget: u64) -> PkgInfLine fails { HostErr } {
+    let has_key = false
+    let key: str = ""
+    let values: Vec<str> = Vec.new()
+    let field = std.bytes.Bytes.new()
+    let end_len: u64 = 0u64
+    let quoted = false
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 0x22u8 && quoted && (i + 1u64) < n && text.byte(i + 1u64) == 0x22u8 {
+            field.push_byte(0x22u8)
+            end_len = field.len()
+            i += 2u64
+        } else if b == 0x22u8 {
+            quoted = !quoted
+            end_len = field.len()
+            i += 1u64
+        } else if !quoted && (b == 0x2Cu8 || (b == 0x3Du8 && !has_key && values.is_empty())) {
+            if budget == 0u64 { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+            budget -= 1u64
+            let fv = (try field.to_str()).ok() ?? ""
+            let parsed = pkg_truncate_bytes_utf16(str_slice_owned(fv, 0u64, end_len), 511u64)
+            if b == 0x3Du8 {
+                has_key = true
+                key = move parsed
+            } else {
+                values.push(move parsed)
+            }
+            field.clear()
+            end_len = 0u64
+            i += 1u64
+        } else if !quoted && (b == 0x20u8 || b == 0x09u8 || b == 0x0Du8) {
+            if !field.is_empty() { field.push_byte(b) }
+            i += 1u64
+        } else {
+            field.push_byte(b)
+            end_len = field.len()
+            i += 1u64
+        }
+    }
+    if budget == 0u64 { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+    budget -= 1u64
+    let fv = (try field.to_str()).ok() ?? ""
+    values.push(pkg_truncate_bytes_utf16(str_slice_owned(fv, 0u64, end_len), 511u64))
+    PkgInfLine { has_key, key, values }
+}
+
+/// Parse and validate an in-memory INF byte snapshot.
+pub fn ParsedPkgInf.parse(bytes: [u8]) -> ParsedPkgInf fails { HostErr } {
+    let sections: Vec<PkgInfSection> = Vec.new()
+    let section_map: Map<str, u64> = Map.new()
+    let strings: Map<str, str> = Map.new()
+    let text = pkg_decode_inf_bytes(bytes)
+    let raw_lines = text.split("\n")
+    let has_cur = false
+    let cur_idx: u64 = 0u64
+    let had_stray = false
+    let budget = PKG_MAX_INF_ENTRIES
+    let li: u64 = 0u64
+    while li < raw_lines.len() {
+        let raw = raw_lines[li]
+        li += 1u64
+        let trimmed = pkg_trim_start_ws(raw)
+        if !trimmed.is_empty() && trimmed.byte(0u64) == 0x5Bu8 {
+            let close: Option<u64> = .None
+            for ci in 1u64..trimmed.len() {
+                if trimmed.byte(ci) == 0x5Du8 {
+                    close = .Some(ci)
+                    break
+                }
+            }
+            let .Some(ci) = close else { fail HostErr.of(ERROR_BAD_SECTION_NAME_LINE) }
+            let sname = str_slice_owned(trimmed, 1u64, ci)
+            if win32_rt_base.utf16_code_unit_len(sname) > 255u64 {
+                fail HostErr.of(ERROR_SECTION_NAME_TOO_LONG)
+            }
+            if budget == 0u64 { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+            budget -= 1u64
+            let lower = ascii_to_lower(sname)
+            if section_map.get_cloned_str(lower) is .Some(existing) {
+                cur_idx = existing
+            } else {
+                cur_idx = sections.len()
+                sections.push(PkgInfSection { lines: Vec.new() })
+                section_map.insert(move lower, cur_idx)
+            }
+            has_cur = true
+            continue
+        }
+        let (first, more) = pkg_inf_physical_line(raw)
+        if first.is_empty() && !more { continue }
+        let joined = first.clone()
+        while more && li < raw_lines.len() {
+            let (part, cont) = pkg_inf_physical_line(raw_lines[li])
+            li += 1u64
+            joined.push(part)
+            more = cont
+            if joined.len() > 65_536u64 { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+        }
+        if joined.is_empty() { continue }
+        if !has_cur {
+            had_stray = true
+            continue
+        }
+        let line = pkg_parse_inf_line(joined, mut budget)?
+        sections[cur_idx].lines.push(move line)
+    }
+
+    if section_map.get_cloned_str("strings") is .Some(sidx) {
+        for i in 0u64..sections[sidx].lines.len() {
+            let line = sections[sidx].lines[i]
+            if pkg_inf_line_field(line, 0u64) is .Some(k) {
+                if pkg_inf_line_field(line, 1u64) is .Some(v) {
+                    let kl = ascii_to_lower(k)
+                    if !strings.contains_str(kl) {
+                        strings.insert(move kl, move v)
+                    }
+                }
+            }
+        }
+    } else if had_stray {
+        fail HostErr.of(ERROR_EXPECTED_SECTION_NAME)
+    }
+
+    let inf = ParsedPkgInf { sections, section_map, strings }
+    let sig = inf.value("version", "signature") ?? ""
+    if !ascii_eq_ci(sig, "$$Chicago$$") && !ascii_eq_ci(sig, "$$Windows NT$$") && !ascii_eq_ci(sig, "$$Windows 95$$") {
+        fail HostErr.of(ERROR_WRONG_INF_STYLE)
+    }
+    inf
+}
+
+pub fn ParsedPkgInf.expand(inf: ParsedPkgInf, text: str) -> str {
+    let out = ""
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let p1: Option<u64> = .None
+        for i in pos..n {
+            if text.byte(i) == 0x25u8 {
+                p1 = .Some(i)
+                break
+            }
+        }
+        let .Some(i1) = p1 else { break }
+        let p2: Option<u64> = .None
+        for i in (i1 + 1u64)..n {
+            if text.byte(i) == 0x25u8 {
+                p2 = .Some(i)
+                break
+            }
+        }
+        let .Some(i2) = p2 else { break }
+        out.push(str_slice_owned(text, pos, i1))
+        let k = str_slice_owned(text, i1 + 1u64, i2)
+        if k.is_empty() {
+            out.push("%")
+        } else if inf.strings.get_cloned_str(ascii_to_lower(k)) is .Some(v) {
+            out.push(v)
+        } else {
+            out.push("%")
+            out.push(k)
+            out.push("%")
+        }
+        pos = i2 + 1u64
+        if out.len() > 16_388u64 { break }
+    }
+    out.push(str_slice_owned(text, pos, n))
+    pkg_truncate_bytes_utf16(out, 4097u64)
+}
+
+pub fn ParsedPkgInf.value(inf: ParsedPkgInf, section: str, key: str) -> Option<str> {
+    let .Some(idx) = inf.section_map.get_cloned_str(ascii_to_lower(section)) else { return .None }
+    for i in 0u64..inf.sections[idx].lines.len() {
+        let line = inf.sections[idx].lines[i]
+        if pkg_inf_line_field(line, 0u64) is .Some(k) {
+            if ascii_eq_ci(inf.expand(k), key) {
+                if pkg_inf_line_field(line, 1u64) is .Some(v) {
+                    return .Some(inf.expand(v))
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// True if `[Version]` declares any non-empty `CatalogFile` or `CatalogFile.*` directive.
+pub fn ParsedPkgInf.has_catalog_directive(inf: ParsedPkgInf) -> bool {
+    let .Some(idx) = inf.section_map.get_cloned_str("version") else { return false }
+    for i in 0u64..inf.sections[idx].lines.len() {
+        let line = inf.sections[idx].lines[i]
+        let .Some(rk) = pkg_inf_line_field(line, 0u64) else { continue }
+        let k = inf.expand(rk).trim()
+        let is_cat = ascii_eq_ci(k, "CatalogFile")
+            || (k.len() >= 12u64 && ascii_eq_ci(str_slice_owned(k, 0u64, 12u64), "CatalogFile."))
+        if !is_cat { continue }
+        if pkg_inf_line_field(line, 1u64) is .Some(rv) {
+            if !inf.expand(rv).trim().is_empty() { return true }
+        }
+    }
+    false
+}
+
+/// True if any `[Manufacturer]` model line targets a HWID in `host_hwids`.
+pub fn ParsedPkgInf.targets_host_device(inf: ParsedPkgInf, host_hwids: Set<str>) -> bool fails { HostErr } {
+    let .Some(midx) = inf.section_map.get_cloned_str("manufacturer") else { return false }
+    let mlines = inf.sections[midx].lines
+    if mlines.len() > PKG_MAX_MANUFACTURERS { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+    let model_secs: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for i in 0u64..mlines.len() {
+        let line = mlines[i]
+        if line.values.len() > PKG_MAX_LINE_FIELDS { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+        if line.values.is_empty() { continue }
+        let base = inf.expand(line.values[0u64]).trim()
+        if base.is_empty() { continue }
+        if seen.insert(ascii_to_lower(base)) {
+            model_secs.push(base.clone())
+        }
+        for di in 1u64..line.values.len() {
+            let deco = inf.expand(line.values[di]).trim()
+            if !deco.is_empty() {
+                let decorated = base.clone()
+                decorated.push(".")
+                decorated.push(deco)
+                if seen.insert(ascii_to_lower(decorated)) {
+                    model_secs.push(move decorated)
+                }
+            }
+        }
+    }
+    let total_lines: u64 = 0u64
+    for si in 0u64..model_secs.len() {
+        let .Some(sidx) = inf.section_map.get_cloned_str(ascii_to_lower(model_secs[si])) else { continue }
+        let lines = inf.sections[sidx].lines
+        for i in 0u64..lines.len() {
+            total_lines += 1u64
+            let line = lines[i]
+            if total_lines > PKG_MAX_MODEL_LINES || line.values.len() > PKG_MAX_LINE_FIELDS {
+                fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            for hi in 1u64..line.values.len() {
+                let norm = ascii_to_lower(inf.expand(line.values[hi]).trim())
+                if !norm.is_empty() && host_hwids.contains(norm) { return true }
+            }
+        }
+    }
+    false
+}

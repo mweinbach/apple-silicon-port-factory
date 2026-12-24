@@ -1,0 +1,1193 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit test expectations of crates/win32-rt/src/misc/{cfgmgr32,sechost}.rs
+// and submodules (Wave W4 slot 0x6A, 80 local exports + 366 forwards).
+// Copyright 1995 Sven Verdoolaege, 2003 CodeWeavers Inc. (Ulrich Czekalla),
+// 2005 Mike McCormack, 2007 Rolf Kalbermatter, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit and integration tests for `win32_sechost_cfgmgr_ext`.
+namespace win32_sechost_cfgmgr_ext
+
+priv const MOCK_CB_OK: u64 = 0x1_4000_1000u64
+priv const MOCK_CB_FAIL: u64 = 0x1_4000_2000u64
+priv const MOCK_CB_DROP: u64 = 0x1_4000_3000u64
+priv const MOCK_TOK_ADMIN: u64 = 0x7001u64
+priv const MOCK_TOK_USER: u64 = 0x7002u64
+priv const MOCK_TOK_SOURCE: u64 = 0x7003u64
+priv const MOCK_SCM: u64 = 0x8001u64
+priv const MOCK_SVC_GOOD: u64 = 0x8002u64
+priv const MOCK_SVC_EX: u64 = 0x8003u64
+priv const MOCK_STATUS_LIVE: u64 = 0x8010u64
+priv const MOCK_RPC_BIND: u64 = 0x8020u64
+priv const MOCK_REG_IDP_ROOT: u64 = 0x9001u64
+priv const MOCK_REG_IDP_ONE: u64 = 0x9002u64
+priv const MOCK_REG_IDP_TWO: u64 = 0x9003u64
+priv const MOCK_NT_TRANSIENT_BIN: u64 = 0x9101u64
+priv const MOCK_NT_TRANSIENT_CAP: u64 = 0x9102u64
+priv const MOCK_ETW_TRACE: u64 = 0xA001u64
+priv const MOCK_LSA_POLICY: u64 = 0xB001u64
+
+priv const MOCK_GUID_IDP1_STR: str = "{11111111-2222-3333-4444-555555555555}"
+priv const MOCK_GUID_IDP2_STR: str = "{66666666-7777-8888-9999-AAAAAAAAAAAA}"
+
+priv fn t_alloc(mut st: SechostCfgmgrState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = state_vm_alloc(mut st, bytes) else {
+        assert false
+        return 0u64
+    }
+    let zeros = Vec.filled(bytes, 0u8)
+    assert(guest_write_exact(p, zeros.view_of()))
+    p
+}
+
+priv fn t_put_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_wide_units(s)
+    u.push(0u16)
+    let raw = units_to_utf16le_bytes(u.view_of())
+    assert(guest_write_exact(va, raw.view_of()))
+}
+
+priv fn t_put_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    assert(guest_write_exact(va, b.view_of()))
+}
+
+priv fn t_get_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let .Ok(u) = (try guest_read_wide_units(va, 4096u64)) else {
+        assert false
+        return ""
+    }
+    wide_units_to_str_lossy(u.view_of())
+}
+
+priv fn t_put_stack(rsp: u64, k: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+    assert(guest_write_u64(rsp + WIN64_STACK_ARG_BASE + k * 8u64, val))
+}
+
+priv fn t_call(
+    mut st: SechostCfgmgrState,
+    name: str,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(va) = export_va(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(rv) = dispatch_va(mut st, va, args) else {
+        assert false
+        return 0u64
+    }
+    rv
+}
+
+priv fn t_call_host(
+    mut st: SechostCfgmgrState,
+    name: str,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(va) = export_va(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(rv) = dispatch_va_with_host(mut st, va, args) else {
+        assert false
+        return 0u64
+    }
+    rv
+}
+
+priv fn t_utf16_reg_sz(s: str) -> HostRegValue {
+    let u = str_to_wide_units(s)
+    u.push(0u16)
+    HostRegValue { reg_type: REG_SZ, data: units_to_utf16le_bytes(u.view_of()) }
+}
+
+priv fn t_reg_dword(v: u32) -> HostRegValue {
+    let b: Vec<u8> = Vec.with_capacity(4u64)
+    push_u32_le_vec(mut b, v)
+    HostRegValue { reg_type: REG_DWORD, data: move b }
+}
+
+priv fn t_min_sd() -> Vec<u8> {
+    let sd = Vec.filled(20u64, 0u8)
+    sd[0u64] = 1u8
+    write_u16_le_at(mut sd, 2u64, 0x8004u16)
+    sd
+}
+
+priv fn t_str_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb { return ca < cb }
+    }
+    a.len() < b.len()
+}
+
+priv fn t_contains_str(arr: [str], target: str) -> bool {
+    for i in 0u64..arr.len() {
+        if arr[i] == target { return true }
+    }
+    false
+}
+
+priv layer MockHost(multi_session: bool, lsa_scratch: u64, pow_guid: [u8; 16]): SechostCfgmgrHost needs { port_guest_mem.GuestMemSys } {
+    fn check_memory(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn system_dir() -> str { "C:\\Windows\\system32" }
+    fn computer_name() -> str { "TESTBOX" }
+    fn computer_name_ex(_fmt: u32) -> Option<str> { .Some("TESTBOX.local") }
+    fn is_multi_session_sku() -> bool { multi_session }
+    fn available_physical_memory() -> u64 { 0x1_0000_0000u64 }
+    fn is_valid_callback(addr: u64) -> bool {
+        addr == MOCK_CB_OK || addr == MOCK_CB_FAIL || addr == MOCK_CB_DROP
+    }
+    fn call_guest8(
+        proc_addr: u64,
+        _a0: u64,
+        _a1: u64,
+        a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> u64 fails { HostErr } {
+        if proc_addr == MOCK_CB_FAIL { fail HostErr.of(ERROR_GEN_FAILURE) }
+        if proc_addr == MOCK_CB_OK && a2 != 0u64 {
+            let _ = guest_write_u32(a2 + 8u64, 1u32)
+        }
+        if proc_addr == MOCK_CB_DROP && a2 != 0u64 {
+            let _ = guest_write_u32(a2 + 8u64, 0u32)
+        }
+        0u64
+    }
+    fn submit_device_change_worker() {}
+    fn local_alloc(_bytes: u64, _zero: bool) -> Option<u64> { .None }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn register_cred_free_owner(_ptr: u64) {}
+    fn process_heap_alloc(_bytes: u64) -> Option<u64> { .None }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+
+    fn reg_open_key(root: u64, subkey: str, _access: u32) -> u64 fails { HostErr } {
+        if root == HKEY_LOCAL_MACHINE && subkey == "Software\\Microsoft\\IdentityStore\\Providers" {
+            return MOCK_REG_IDP_ROOT
+        }
+        if root == MOCK_REG_IDP_ROOT && ascii_eq_ci(subkey, MOCK_GUID_IDP1_STR) {
+            return MOCK_REG_IDP_ONE
+        }
+        if root == MOCK_REG_IDP_ROOT && ascii_eq_ci(subkey, MOCK_GUID_IDP2_STR) {
+            return MOCK_REG_IDP_TWO
+        }
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_SUCCESS }
+    fn reg_enum_key(hkey: u64, index: u32) -> str fails { HostErr } {
+        if hkey == MOCK_REG_IDP_ROOT {
+            if index == 0u32 { return MOCK_GUID_IDP1_STR }
+            if index == 1u32 { return MOCK_GUID_IDP2_STR }
+        }
+        fail HostErr.of(ERROR_NO_MORE_ITEMS)
+    }
+    fn reg_query_value(hkey: u64, name: str) -> HostRegValue fails { HostErr } {
+        if hkey == MOCK_REG_IDP_ROOT && name == "DefaultProvider" {
+            return t_utf16_reg_sz(MOCK_GUID_IDP2_STR)
+        }
+        if hkey == MOCK_REG_IDP_ONE {
+            if name == "Name" { return t_utf16_reg_sz("LocalProvider") }
+            if name == "Connected" { return t_reg_dword(0u32) }
+        }
+        if hkey == MOCK_REG_IDP_TWO {
+            if name == "Name" { return t_utf16_reg_sz("CloudProvider") }
+            if name == "Connected" { return t_reg_dword(1u32) }
+        }
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn nt_open_key_read(nt_path_units: [u16]) -> u64 fails { HostErr } {
+        let s = wide_units_to_str_lossy(nt_path_units)
+        if s.ends_with("BinObj") { return MOCK_NT_TRANSIENT_BIN }
+        if s.ends_with("CapObj") { return MOCK_NT_TRANSIENT_CAP }
+        fail HostErr.of(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    fn nt_query_value_partial(hkey: u64, _name: str) -> HostRegValue fails { HostErr } {
+        if hkey == MOCK_NT_TRANSIENT_BIN {
+            return HostRegValue { reg_type: REG_BINARY, data: t_min_sd() }
+        }
+        if hkey == MOCK_NT_TRANSIENT_CAP {
+            return t_utf16_reg_sz("{cap}D:(A;;GA;;;SY)")
+        }
+        fail HostErr.of(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    fn nt_close(_handle: u64) {}
+    fn nt_query_license_value(_name_units: [u16]) -> HostRegValue fails { HostErr } {
+        fail HostErr.of(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+
+    fn cm_local_machine(machine: u64) -> bool { machine == 0u64 }
+    fn cm_locate_root_devnode(_machine: u64) -> u32 { CR_SUCCESS }
+    fn cm_get_device_id_w(devinst: u32) -> Option<Vec<u16>> {
+        if devinst == 1u32 { .Some(str_to_wide_units("ROOT\\TEST\\0000")) } else { .None }
+    }
+    fn cm_get_devnode_status(_devinst: u32) -> Option<(u32, u32)> { .Some((0u32, 0u32)) }
+    fn cm_register_notification(_filter_va: u64, _ctx: u64, _callback: u64, out_va: u64) -> u32 {
+        if guest_write_u64(out_va, 0x1234u64) { CR_SUCCESS } else { CR_INVALID_POINTER }
+    }
+    fn dev_lookup_object(object_type: u32, object_id: str) -> DevObjectTarget fails { HostErr } {
+        if object_type == 1u32 && object_id == "DEV1" {
+            return DevObjectTarget { kind: 1u32, token: 42u64 }
+        }
+        if object_type == 4u32 {
+            return DevObjectTarget { kind: 4u32, token: 43u64 }
+        }
+        fail HostErr.of(E_INVALIDARG_U32)
+    }
+    fn dev_set_object_property(_target: DevObjectTarget, _fmtid: [u8; 16], _pid: u32, _ty: u32, _data: [u8]) -> u32 {
+        S_OK_U32
+    }
+    fn install_devnode_via_setupapi(_devinst: u32, _device_id_units: [u16], _inf_path_units: [u16]) -> u32 {
+        ERROR_SUCCESS
+    }
+    fn pow_apply() -> u32 { ERROR_SUCCESS }
+    fn pow_write_index(_is_dc: bool, _scheme: [u8; 16], _subgroup: [u8; 16], _setting: [u8; 16], _value: u32) -> u32 {
+        ERROR_SUCCESS
+    }
+    fn pow_write_text(_scheme: [u8; 16], _value_name: str, _utf16le_z: [u8]) -> u32 { ERROR_SUCCESS }
+    fn pow_set_active(_scheme: [u8; 16]) -> u32 { ERROR_SUCCESS }
+    fn pow_restore_default(_scheme: [u8; 16]) -> u32 { ERROR_SUCCESS }
+    fn pow_restore_all() -> u32 { ERROR_SUCCESS }
+    fn pow_duplicate(_src: [u8; 16], has_dst: bool, dst: [u8; 16]) -> [u8; 16] fails { HostErr } {
+        if has_dst { dst } else { pow_guid }
+    }
+    fn pow_delete(_scheme: [u8; 16]) -> u32 { ERROR_SUCCESS }
+    fn pow_import(
+        has_dst: bool,
+        dst: [u8; 16],
+        _friendly_name: Option<Vec<u8>>,
+        _description: Option<Vec<u8>>,
+        _settings: Vec<PowSettingEntry>,
+    ) -> [u8; 16] fails { HostErr } {
+        if has_dst { dst } else { pow_guid }
+    }
+    fn pow_read_guest_file(win_path: str) -> Vec<u8> fails { HostErr } {
+        if win_path == "C:\\valid.pow" { return t_build_minimal_pow_hive() }
+        fail HostErr.of(ERROR_PATH_NOT_FOUND)
+    }
+    fn primary_display_pci_id() -> str { "PCI\\VEN_10DE&DEV_0001" }
+    fn setup_collect_present_hwids() -> Vec<str> fails { HostErr } {
+        let v: Vec<str> = Vec.new()
+        v
+    }
+    fn setup_verify_staged_inf(_staged_guest_inf: str, _oem_leaf: str) -> u32 { ERROR_SUCCESS }
+    fn setup_display_inf_paths() -> Vec<str> fails { HostErr } {
+        let v: Vec<str> = Vec.new()
+        v
+    }
+
+    fn pkg_check_store_boundaries(_inf_root: str, _store_root: str) -> u32 { ERROR_SUCCESS }
+    fn pkg_is_removable(_canonical_c: str) -> bool { false }
+    fn pkg_dos_target(canonical_c: str) -> str { canonical_c.clone() }
+    fn pkg_open_vroot() -> HostVroot fails { HostErr } { fail HostErr.of(ERROR_PATH_NOT_FOUND) }
+    fn pkg_open_mount_c(_canonical_c: str) -> HostMountOpen fails { HostErr } { fail HostErr.of(ERROR_PATH_NOT_FOUND) }
+    fn pkg_open_child_dir(_parent_fd: u64, _comp: str, _vroot_dev: u64, _vroot_canon: str) -> HostDirOpen fails { HostErr } { fail HostErr.of(ERROR_FILE_NOT_FOUND) }
+    fn pkg_ensure_shared_dir(_guest_c: str) -> HostDirOpen fails { HostErr } { fail HostErr.of(ERROR_PATH_NOT_FOUND) }
+    fn pkg_create_dir_exclusive(_parent_fd: u64, _name: str, _vroot_dev: u64, _vroot_canon: str) -> HostDirOpen fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn pkg_close_dir(_dir_fd: u64) {}
+    fn pkg_list_dir(_dir_fd: u64, _max_entries: u64) -> Vec<str> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn pkg_stat_entry(_dir_fd: u64, _name: str) -> HostEntryStat fails { HostErr } { fail HostErr.of(ERROR_FILE_NOT_FOUND) }
+    fn pkg_read_file(_dir_fd: u64, _name: str, _max_bytes: u64, _vroot_dev: u64, _vroot_canon: str) -> HostFileRead fails { HostErr } { fail HostErr.of(ERROR_FILE_NOT_FOUND) }
+    fn pkg_write_file_exclusive(_dir_fd: u64, _name: str, _data: [u8], _vroot_dev: u64, _vroot_canon: str) -> (u64, u64) fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn pkg_unlink_verified(_dir_fd: u64, _name: str, _dev: u64, _ino: u64, _vroot_dev: u64, _vroot_canon: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn pkg_rmdir_verified(_dir_fd: u64, _name: str, _dev: u64, _ino: u64, _vroot_dev: u64, _vroot_canon: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn vfs_create_dir_all(_win_path: str) -> u32 { ERROR_SUCCESS }
+
+    fn effective_user_sid() -> Vec<u8> fails { HostErr } {
+        build_sid(5u8, [21u32, 1000u32, 2000u32, 3000u32, 1001u32])
+    }
+    fn effective_token_identity() -> TokenIdentity fails { HostErr } {
+        TokenIdentity { sid_units: str_to_wide_units("S-1-5-21-1000-2000-3000-1001"), session_id: 1u32, auth_id: 0x3E7u64 }
+    }
+    fn open_effective_impersonation_token() -> u64 fails { HostErr } { MOCK_TOK_ADMIN }
+    fn is_token_elevated(_token: u64) -> bool { true }
+    fn token_user_sid(token: u64) -> Vec<u8> fails { HostErr } {
+        if token == MOCK_TOK_SOURCE {
+            return build_sid(5u8, [21u32, 1000u32, 2000u32, 3000u32, 1002u32])
+        }
+        build_sid(5u8, [21u32, 1000u32, 2000u32, 3000u32, 1001u32])
+    }
+    fn token_appcontainer_sid(_token: u64) -> Option<Vec<u8>> fails { HostErr } { .None }
+    fn token_integrity_rid(_token: u64) -> u32 fails { HostErr } { 0x2000u32 }
+    fn token_is_appcontainer(_token: u64) -> bool fails { HostErr } { false }
+    fn token_check_membership(token: u64, sid: [u8], _flags: u32) -> bool fails { HostErr } {
+        if token == MOCK_TOK_ADMIN && sid.len() == 16u64 && sid[12u64] == 0x20u8 { return true }
+        false
+    }
+    fn token_check_capability(token: u64, _cap_sid: [u8]) -> bool fails { HostErr } {
+        token == MOCK_TOK_ADMIN
+    }
+    fn open_process_token_query() -> u64 fails { HostErr } { MOCK_TOK_USER }
+    fn derive_capability_sids(_name_units: [u16]) -> DerivedCapSids fails { HostErr } {
+        DerivedCapSids {
+            group_sid: build_sid(5u8, [32u32, 544u32])
+            cap_sid: build_sid(15u8, [3u32, 1024u32])
+        }
+    }
+    fn access_check_sd(_sd: [u8], _token: u64, _desired: u32, _generic: [u32; 4]) -> bool { true }
+    fn rtl_valid_relative_sd(sd: [u8]) -> bool { is_valid_self_relative_sd_basic(sd) }
+    fn sddl_to_sd_w(_sddl_units: [u16]) -> Vec<u8> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn ansi_to_wide(_ansi: [u8]) -> Vec<u8> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn wide_to_ansi(_wide_units: [u16]) -> Vec<u8> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn advapi_lookup_account_name_a(_account: u64, _sid: u64, _bytes: u64, _domain: u64, _chars: u64, _usage: u64) -> i32 { WIN32_FALSE }
+    fn advapi_lookup_account_name_w(_account: u64, _sid: u64, _bytes: u64, _domain: u64, _chars: u64, _usage: u64) -> i32 { WIN32_FALSE }
+    fn advapi_lsa_open_local_policy(_oa: u64, _access: u32, out_handle: u64) -> u32 {
+        let _ = guest_write_u64(out_handle, MOCK_LSA_POLICY)
+        STATUS_SUCCESS
+    }
+    fn advapi_lsa_query_domain_info(_policy: u64, _info_class: u32, _out_info: u64) -> u32 { STATUS_NOT_SUPPORTED }
+    fn advapi_lsa_lookup_names2(_policy: u64, _flags: u32, count: u32, _names: Vec<Vec<u8>>) -> HostLsaLookupResult {
+        if lsa_scratch == 0u64 {
+            return HostLsaLookupResult { status: STATUS_NOT_SUPPORTED, domains_va: 0u64, entries_va: 0u64 }
+        }
+        let dom = lsa_scratch
+        let ent = lsa_scratch + 64u64
+        for i in 0u64..count.to_u64() {
+            let use_val = if i == 0u64 { 1u32 } else { 8u32 }
+            let _ = guest_write_u32(ent + i * 24u64, use_val)
+        }
+        let st = if count <= 1u32 { STATUS_SUCCESS } else { STATUS_SOME_NOT_MAPPED }
+        HostLsaLookupResult { status: st, domains_va: dom, entries_va: ent }
+    }
+    fn advapi_lsa_lookup_sids(_policy: u64, count: u32, _sids: Vec<Vec<u8>>) -> HostLsaLookupResult {
+        if lsa_scratch == 0u64 {
+            return HostLsaLookupResult { status: STATUS_NOT_SUPPORTED, domains_va: 0u64, entries_va: 0u64 }
+        }
+        let dom = lsa_scratch
+        let ent = lsa_scratch + 64u64
+        for i in 0u64..count.to_u64() {
+            let _ = guest_write_u32(ent + i * 32u64, 1u32)
+        }
+        HostLsaLookupResult { status: STATUS_SUCCESS, domains_va: dom, entries_va: ent }
+    }
+    fn advapi_lsa_free_memory(_ptr: u64) {}
+    fn advapi_convert_string_sd_domain(
+        _has_domain: bool,
+        _domain: u64,
+        _root: u64,
+        _text: u64,
+        _wide: bool,
+        _revision: u32,
+        _output: u64,
+        _size: u64,
+    ) -> i32 { WIN32_FALSE }
+    fn advapi_convert_sd_to_string_root_domain_w(
+        _root: u64,
+        _sd: u64,
+        _revision: u32,
+        _info: u32,
+        _output: u64,
+        _len: u64,
+    ) -> i32 { WIN32_FALSE }
+    fn advapi_lsa_manage_sid_name_mapping(_op_type: u32, _op_input: u64, _op_output: u64) -> u32 { STATUS_NOT_SUPPORTED }
+
+    fn scm_open_manager(_access: u32) -> u64 fails { HostErr } { MOCK_SCM }
+    fn scm_close(_handle: u64) {}
+    fn scm_open_service(_scm: u64, name: str, _access: u32) -> u64 fails { HostErr } {
+        if ascii_eq_ci(name, "GoodSvc") { return MOCK_SVC_GOOD }
+        fail HostErr.of(ERROR_SERVICE_DOES_NOT_EXIST)
+    }
+    fn scm_create_service(
+        _scm: u64,
+        _name: str,
+        _display: Option<str>,
+        _access: u32,
+        _service_type: u32,
+        _start_type: u32,
+        _error_control: u32,
+        _binary_path: Option<str>,
+        _load_group: Option<str>,
+        _tag_id_va: u64,
+        _deps: Option<Vec<u16>>,
+    ) -> u64 fails { HostErr } { MOCK_SVC_GOOD }
+    fn scm_delete_service(_svc: u64) -> u32 { ERROR_SUCCESS }
+    fn scm_change_config(
+        _svc: u64,
+        _service_type: u32,
+        _start_type: u32,
+        _error_control: u32,
+        _binary_path: Option<str>,
+        _load_group: Option<str>,
+        _deps: Option<Vec<u16>>,
+        _display: Option<str>,
+    ) -> u32 { ERROR_SUCCESS }
+    fn scm_change_description(_svc: u64, _desc: str) -> u32 { ERROR_SUCCESS }
+    fn scm_query_config(svc: u64) -> HostServiceConfig fails { HostErr } {
+        if svc == MOCK_SVC_GOOD {
+            return HostServiceConfig {
+                service_type: 0x10u32
+                display_name: "Good Display"
+                description: "Good Desc"
+                image_path: "C:\\Windows\\good.exe"
+            }
+        }
+        fail HostErr.of(ERROR_INVALID_HANDLE)
+    }
+    fn scm_query_status_process(_svc: u64) -> HostServiceStatus fails { HostErr } {
+        HostServiceStatus { service_type: 0x10u32, current_state: 4u32, controls_accepted: 0x121u32 }
+    }
+    fn scm_query_security(_svc: u64, _info: u32) -> Vec<u8> fails { HostErr } { t_min_sd() }
+    fn scm_enum_active_win32(_scm: u64) -> Vec<HostActiveService> fails { HostErr } {
+        let v: Vec<HostActiveService> = Vec.new()
+        v
+    }
+    fn scm_enum_probe(_handle: u64) -> u32 { ERROR_SUCCESS }
+    fn scm_wait_service_state(_handle: u64, _state_mask: u32, _timeout: u32) -> u32 { ERROR_SUCCESS }
+    fn scm_control_service(_svc: u64, _control: u32) -> u32 { ERROR_SUCCESS }
+    fn scm_service_sequence(svc: u64) -> Option<u32> {
+        if svc == MOCK_SVC_GOOD { .Some(7u32) } else { .None }
+    }
+    fn scm_service_handler(svc: u64, _required_accept: u32) -> Option<(u64, u64)> {
+        if svc == MOCK_SVC_GOOD { .Some((MOCK_CB_OK, 0x55u64)) } else { .None }
+    }
+    fn scm_status_handle_info(status_handle: u64) -> Option<HostStatusHandleInfo> {
+        if status_handle == MOCK_STATUS_LIVE {
+            return .Some(HostStatusHandleInfo { service_name: "GoodSvc", live: true, start_type: 2u32, delayed: false })
+        }
+        .None
+    }
+    fn scm_svc_handle_info(svc: u64) -> Option<HostSvcHandleInfo> {
+        if svc == MOCK_SVC_EX {
+            return .Some(HostSvcHandleInfo {
+                access: 0x1000_0000u32
+                has_handler: true
+                is_handler_ex: true
+                handler_proc: MOCK_CB_OK
+                handler_ctx: 0x77u64
+                status: HostServiceStatus { service_type: 0x10u32, current_state: 4u32, controls_accepted: 0x1u32 }
+            })
+        }
+        if svc == MOCK_SVC_GOOD {
+            return .Some(HostSvcHandleInfo {
+                access: 0x1000_0000u32
+                has_handler: true
+                is_handler_ex: false
+                handler_proc: MOCK_CB_FAIL
+                handler_ctx: 0u64
+                status: HostServiceStatus { service_type: 0x10u32, current_state: 4u32, controls_accepted: 0x1u32 }
+            })
+        }
+        .None
+    }
+    fn scm_subscribe_change(_handle: u64, _event_type: u32, _callback: u64, _context: u64, _out_va: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn scm_unsubscribe_change(_sub_handle: u64) {}
+    fn rpc_bind_local_scm() -> u64 { MOCK_RPC_BIND }
+    fn rpc_current_call_handle() -> u64 { 0u64 }
+    fn rpc_impersonate_client(_binding: u64) -> u32 { ERROR_SUCCESS }
+    fn rpc_revert_to_self() -> u32 { ERROR_SUCCESS }
+    fn etw_query_realtime_consumer(trace_handle: u64) -> (u32, u32) fails { HostErr } {
+        if trace_handle == MOCK_ETW_TRACE { return (3u32, 1u32) }
+        fail HostErr.of(ERROR_INVALID_HANDLE)
+    }
+    fn etw_registered_guids(_all: bool) -> Vec<[u8; 16]> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn etw_group_guids() -> Vec<[u8; 16]> fails { HostErr } { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    fn etw_session_disallowed(_handle: u64) -> Vec<[u8; 16]> fails { HostErr } { fail HostErr.of(ERROR_INVALID_HANDLE) }
+    fn etw_consumer_alive(handle: u64) -> bool { handle == MOCK_ETW_TRACE }
+}
+
+priv fn t_build_minimal_pow_hive() -> Vec<u8> {
+    let hive = Vec.filled(8192u64, 0u8)
+    // "regf"
+    hive[0u64] = 0x72u8
+    hive[1u64] = 0x65u8
+    hive[2u64] = 0x67u8
+    hive[3u64] = 0x66u8
+    write_u32_le_at(mut hive, 4u64, 1u32)
+    write_u32_le_at(mut hive, 8u64, 1u32)
+    write_u32_le_at(mut hive, 20u64, 1u32)
+    write_u32_le_at(mut hive, 24u64, 5u32)
+    write_u32_le_at(mut hive, 28u64, 0u32)
+    write_u32_le_at(mut hive, 32u64, 1u32)
+    write_u32_le_at(mut hive, 36u64, 32u32)
+    write_u32_le_at(mut hive, 40u64, 4096u32)
+    let csum = regf_checksum(hive.view_of())
+    write_u32_le_at(mut hive, 508u64, csum)
+    // "hbin" at 4096
+    let hb: u64 = 4096u64
+    hive[hb] = 0x68u8
+    hive[hb + 1u64] = 0x62u8
+    hive[hb + 2u64] = 0x69u8
+    hive[hb + 3u64] = 0x6Eu8
+    write_u32_le_at(mut hive, hb + 4u64, 0u32)
+    write_u32_le_at(mut hive, hb + 8u64, 4096u32)
+    // Root nk cell at hbin+32 (size 96 => -96 = 0xFFFF_FFA0)
+    let nk = hb + 32u64
+    write_u32_le_at(mut hive, nk, 0xFFFF_FFA0u32)
+    hive[nk + 4u64] = 0x6Eu8
+    hive[nk + 5u64] = 0x6Bu8
+    write_u16_le_at(mut hive, nk + 6u64, 0x002Cu16)
+    write_u32_le_at(mut hive, nk + 4u64 + 28u64, 0xFFFF_FFFFu32)
+    write_u32_le_at(mut hive, nk + 4u64 + 36u64, 1u32)
+    write_u32_le_at(mut hive, nk + 4u64 + 40u64, 128u32)
+    write_u16_le_at(mut hive, nk + 4u64 + 72u64, 4u16)
+    hive[nk + 80u64] = 0x72u8
+    hive[nk + 81u64] = 0x6Fu8
+    hive[nk + 82u64] = 0x6Fu8
+    hive[nk + 83u64] = 0x74u8
+    // Value list at hbin+128 (size 8 => -8)
+    let vl = hb + 128u64
+    write_u32_le_at(mut hive, vl, 0xFFFF_FFF8u32)
+    write_u32_le_at(mut hive, vl + 4u64, 136u32)
+    // vk cell "FriendlyName" (12 bytes) at hbin+136 (size 40 => -40 = 0xFFFF_FFD8)
+    let vk = hb + 136u64
+    write_u32_le_at(mut hive, vk, 0xFFFF_FFD8u32)
+    hive[vk + 4u64] = 0x76u8
+    hive[vk + 5u64] = 0x6Bu8
+    write_u16_le_at(mut hive, vk + 6u64, 12u16)
+    // "Hi\0" = 6 bytes at hbin+176
+    write_u32_le_at(mut hive, vk + 8u64, 6u32)
+    write_u32_le_at(mut hive, vk + 12u64, 176u32)
+    write_u32_le_at(mut hive, vk + 16u64, REG_SZ)
+    write_u16_le_at(mut hive, vk + 20u64, 0x0001u16)
+    let fname = std.bytes.of_str("FriendlyName")
+    for i in 0u64..12u64 { hive[vk + 24u64 + i] = fname[i] }
+    // Data cell at hbin+176 (size 16 => -16 = 0xFFFF_FFF0)
+    let dc = hb + 176u64
+    write_u32_le_at(mut hive, dc, 0xFFFF_FFF0u32)
+    write_u16_le_at(mut hive, dc + 4u64, 0x0048u16)
+    write_u16_le_at(mut hive, dc + 6u64, 0x0069u16)
+    write_u16_le_at(mut hive, dc + 8u64, 0x0000u16)
+    hive
+}
+
+test "band constants sorted unique tables and win32-setupapi exclusion" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert(DISPATCH_BASE == 0xFFFF_4000_6A00_0000u64)
+        assert(DISPATCH_STRIDE == 16u64)
+        assert(DISPATCH_BAND_END == 0xFFFF_4000_6B00_0000u64)
+        assert(CFGMGR32_EXPORT_COUNT == 19u64)
+        assert(SECHOST_EXPORT_COUNT == 61u64)
+        assert(EXPORT_COUNT == 80u64)
+        assert(DISPATCH_END == DISPATCH_BASE + 80u64 * 16u64)
+        assert(DISPATCH_END <= DISPATCH_BAND_END)
+        assert(CFGMGR32_FORWARD_COUNT == 238u64)
+        assert(SECHOST_FORWARD_W12_COUNT == 87u64)
+        assert(SECHOST_FORWARD_SAME_COUNT == 36u64)
+        assert(SECHOST_FORWARD_RENAMED_COUNT == 5u64)
+        assert(SECHOST_FORWARD_COUNT == 128u64)
+        assert(FORWARD_COUNT == 366u64)
+        assert(DATA_EXPORT_COUNT == 0u64)
+        assert(FIXED_ORDINAL_COUNT == 0u64)
+        assert(!is_dispatch_va(DISPATCH_BASE - 16u64))
+        assert(is_dispatch_va(DISPATCH_BASE))
+        assert(!is_dispatch_va(DISPATCH_BASE + 1u64))
+        assert(is_dispatch_va(DISPATCH_END - 16u64))
+        assert(!is_dispatch_va(DISPATCH_END))
+
+        for i in 1u64..19u64 { assert(t_str_lt(CFGMGR32_EXPORT_NAMES[i - 1u64], CFGMGR32_EXPORT_NAMES[i])) }
+        for i in 1u64..61u64 { assert(t_str_lt(SECHOST_EXPORT_NAMES[i - 1u64], SECHOST_EXPORT_NAMES[i])) }
+        for i in 1u64..238u64 { assert(t_str_lt(CFGMGR32_FORWARDS[i - 1u64], CFGMGR32_FORWARDS[i])) }
+        for i in 1u64..87u64 { assert(t_str_lt(SECHOST_FORWARDS_W12[i - 1u64], SECHOST_FORWARDS_W12[i])) }
+        for i in 1u64..36u64 { assert(t_str_lt(SECHOST_FORWARDS_SAME[i - 1u64], SECHOST_FORWARDS_SAME[i])) }
+        for i in 1u64..5u64 { assert(t_str_lt(SECHOST_FORWARDS_RENAMED[i - 1u64].0, SECHOST_FORWARDS_RENAMED[i].0)) }
+
+        for i in 0u32..80u32 {
+            assert(ordinal_for_id(i).is_none())
+            let .Some(nm) = export_name_by_id(i) else { assert false; break }
+            assert(export_id_by_name(nm) == .Some(i))
+            let .Some(va) = export_va(i) else { assert false; break }
+            assert(export_id_from_va(va) == .Some(i))
+            assert(export_token(i) == .Some(va))
+        }
+        assert(export_name_by_id(80u32).is_none())
+        assert(export_dll_by_id(0u32) == .Some(CFGMGR32_DLL))
+        assert(export_dll_by_id(19u32) == .Some(SECHOST_DLL))
+
+        let wsa_owned: [str; 13] = [
+            "CM_Get_Child", "CM_Get_DevNode_PropertyW", "CM_Get_Device_IDA",
+            "CM_Get_Device_IDW", "CM_Get_Device_ID_Size", "CM_Get_Device_Interface_ListA",
+            "CM_Get_Device_Interface_ListW", "CM_Get_Device_Interface_List_SizeA",
+            "CM_Get_Device_Interface_List_SizeW", "CM_Get_Parent", "CM_Get_Sibling",
+            "CM_Locate_DevNodeA", "CM_Locate_DevNodeW",
+        ]
+        for i in 0u64..13u64 {
+            assert(!t_contains_str(CFGMGR32_EXPORT_NAMES, wsa_owned[i]))
+            assert(!t_contains_str(CFGMGR32_FORWARDS, wsa_owned[i]))
+        }
+        let st = SechostCfgmgrState.new()
+        assert(data_exports(st).is_empty())
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy()
+    }
+}
+
+test "register_exports preserves concrete and preloaded forwards upgrades stubs and terminates cycles" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        assert((try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase))
+        assert((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) == .Err(.ZeroStride))
+        assert((try register_exports_at(mut reg, 0xFFFF_FFFF_FFFF_FF00u64, 16u64)) == .Err(.AddressOverflow))
+
+        let s1 = register_exports(mut reg)
+        assert(s1.cfgmgr_fn_added == 19u64)
+        assert(s1.sechost_fn_added == 61u64)
+        assert(s1.cfgmgr_fwd_added == 238u64)
+        assert(s1.sechost_fwd_added == 128u64)
+        assert(s1.skipped_existing == 0u64)
+
+        // advapi32 -> sechost forward closes cleanly on our local .FnPtr (zero cycle).
+        reg.register_forward(ADVAPI32_DLL, .Name("LsaICLookupNames"), SECHOST_DLL, .Name("LsaICLookupNames"))
+        let .Some(ic_id) = export_id_by_name("LsaICLookupNames") else { assert false; return }
+        let .Some(ic_va) = export_va(ic_id) else { assert false; return }
+        let .Ok(res) = (try reg.resolve_detailed(ADVAPI32_DLL, .Name("LsaICLookupNames"))) else { assert false; return }
+        assert(res.hops == 1u64)
+        assert(res.target == .FnPtr(ic_va))
+
+        // Re-registering preserves existing concrete and preloaded forwards.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        reg2.register_export(SECHOST_DLL, .Name("CM_MapCrToSpErr"), .FnPtr(0x1111u64))
+        reg2.register_export(CFGMGR32_DLL, .Name("CM_MapCrToSpErr"), .FnPtr(0x2222u64))
+        reg2.register_forward(SECHOST_DLL, .Name("CloseServiceHandle"), ADVAPI32_DLL, .Name("CustomTarget"))
+        reg2.register_export(SECHOST_DLL, .Name("CapabilityCheck"), .WineStub { module: "sechost", key: .Name("CapabilityCheck"), syscall: false })
+        let s2 = register_exports(mut reg2)
+        assert(s2.skipped_existing == 2u64)
+        assert(s2.cfgmgr_fn_added == 18u64)
+        assert(s2.sechost_fn_added == 61u64)
+        assert(s2.sechost_fwd_added == 127u64)
+        let .Ok(kept) = (try reg2.resolve_detailed(CFGMGR32_DLL, .Name("CM_MapCrToSpErr"))) else { assert false; return }
+        assert(kept.target == .FnPtr(0x2222u64))
+        let .Ok(upgraded) = (try reg2.resolve_detailed(SECHOST_DLL, .Name("CapabilityCheck"))) else { assert false; return }
+        assert(upgraded.target is .FnPtr(_))
+
+        // Post-destroy dispatch returns .None and frees fallback allocations cleanly.
+        let st = SechostCfgmgrState.new()
+        provide { SechostCfgmgrHost.Unavailable } {
+            let p = alloc_local_mem(mut st, 64u64, true)
+            assert(p != 0u64)
+            assert(st.try_free_alloc(p))
+            let p2 = alloc_heap_mem(mut st, 32u64)
+            assert(p2 != 0u64)
+        }
+        st.destroy()
+        assert(dispatch_va(mut st, ic_va, Win64Args.default()).is_none())
+    }
+}
+
+test "cfgmgr pnp power hive and devnode install" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = SechostCfgmgrState.new()
+        let sc = t_alloc(mut st, 4096u64)
+        let rsp = sc + 2048u64
+
+        // CM_MapCrToSpErr
+        assert(t_call(mut st, "CM_MapCrToSpErr", Win64Args.from_regs(0u64, 99u64, 0u64, 0u64, 0u64)) == 0u64)
+        assert(t_call(mut st, "CM_MapCrToSpErr", Win64Args.from_regs(CR_NO_SUCH_DEVNODE.to_u64(), 99u64, 0u64, 0u64, 0u64)) == ERROR_NO_SUCH_DEVINST.to_u64())
+        assert(t_call(mut st, "CM_MapCrToSpErr", Win64Args.from_regs(0xFEu64, 777u64, 0u64, 0u64, 0u64)) == 777u64)
+
+        // CMP_WaitServicesAvailable fail-closed on Unavailable
+        assert(t_call(mut st, "CMP_WaitServicesAvailable", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == CR_CALL_NOT_IMPLEMENTED.to_u64())
+        assert(t_call(mut st, "CMP_GetServerSideDeviceInstallFlags", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == CR_INVALID_POINTER.to_u64())
+
+        // Synthetic REGF hive parse + bad checksum/magic
+        let hive = t_build_minimal_pow_hive()
+        let .Ok(parsed) = (try parse_pow_hive(hive.view_of())) else { assert false; st.destroy(); return }
+        assert(parsed.friendly_name.is_some())
+        let bad = clone_bytes(hive.view_of())
+        bad[508u64] = bad[508u64] ^ 1u8
+        assert((try parse_pow_hive(bad.view_of())) is .Err(_))
+        bad[0u64] = 0u8
+        assert((try parse_pow_hive(bad.view_of())) is .Err(_))
+
+        let out_guid: [u8; 16] = [9u8; 16]
+        provide { MockHost(false, 0u64, out_guid) } {
+            assert(t_call_host(mut st, "CMP_WaitServicesAvailable", Win64Args.default()) == CR_SUCCESS.to_u64())
+            // Unaligned +1 DEVPROPERTY array for DevSetObjectProperties
+            let id_va = sc + 16u64
+            t_put_wstr(id_va, "DEV1")
+            let prop_va = sc + 129u64
+            let _ = guest_write_u32(prop_va + 16u64, 2u32)
+            let _ = guest_write_u32(prop_va + 32u64, 7u32) // DEVPROP_TYPE_UINT32
+            let _ = guest_write_u32(prop_va + 36u64, 4u32)
+            let val_va = sc + 257u64
+            let _ = guest_write_u32(val_va, 123u32)
+            let _ = guest_write_u64(prop_va + 40u64, val_va)
+            // Zero FMTID is rejected -> E_INVALIDARG
+            assert(t_call_host(mut st, "DevSetObjectProperties", Win64Args.from_regs(1u64, id_va, 1u64, prop_va, 0u64)) == E_INVALIDARG_U32.to_u64())
+            let _ = guest_write_u32(prop_va, 1u32)
+            assert(t_call_host(mut st, "DevSetObjectProperties", Win64Args.from_regs(1u64, id_va, 1u64, prop_va, 0u64)) == S_OK_U32.to_u64())
+            // Container object is read-only -> E_ACCESSDENIED
+            assert(t_call_host(mut st, "DevSetObjectProperties", Win64Args.from_regs(4u64, id_va, 1u64, prop_va, 0u64)) == E_ACCESSDENIED_U32.to_u64())
+
+            // CM_Duplicate_PowerScheme allocate mode + CM_Import_PowerScheme
+            let src_g = sc + 300u64
+            let dst_pp = sc + 321u64
+            let err_va = sc + 341u64
+            assert(guest_write_u64(dst_pp, 0u64))
+            assert(t_call_host(mut st, "CM_Duplicate_PowerScheme", Win64Args.from_regs(src_g, dst_pp, err_va, 0u64, 0u64)) == CR_SUCCESS.to_u64())
+            assert(guest_read_u32(err_va) == .Some(ERROR_SUCCESS))
+            let alloc_g = guest_read_u64(dst_pp) ?? 0u64
+            assert(alloc_g != 0u64)
+            let gbytes = guest_read_bytes_vec(alloc_g, 16u64) ?? Vec.new()
+            assert(gbytes.len() == 16u64 && gbytes[0u64] == 9u8)
+            assert(st.try_free_alloc(alloc_g))
+
+            let pow_path = sc + 400u64
+            t_put_wstr(pow_path, "C:\\valid.pow")
+            assert(guest_write_u64(dst_pp, 0u64))
+            assert(t_call_host(mut st, "CM_Import_PowerScheme", Win64Args.from_regs(pow_path, dst_pp, err_va, 0u64, 0u64)) == CR_SUCCESS.to_u64())
+            assert(guest_read_u32(err_va) == .Some(ERROR_SUCCESS))
+
+            // CM_Install_DevNodeW validation preserves LastError
+            set_err(0x1234u32)
+            t_put_stack(rsp, 0u64, 0u64)
+            t_put_stack(rsp, 1u64, 0u64)
+            t_put_stack(rsp, 2u64, 0u64)
+            assert(t_call_host(mut st, "CM_Install_DevNodeW", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, rsp)) == CR_INVALID_DEVNODE.to_u64())
+            assert(get_err() == 0x1234u32)
+        }
+        st.destroy()
+    }
+}
+
+test "cfgmgr package path and inf parsing helpers" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert(pkg_is_reserved_dos_device("CON"))
+        assert(pkg_is_reserved_dos_device("nul.inf"))
+        assert(!pkg_is_reserved_dos_device("driver.inf"))
+        assert(pkg_is_oem_published_leaf("oem0.inf"))
+        assert(pkg_is_oem_published_leaf("OEM42.INF"))
+        assert(pkg_is_oem_published_leaf("oem01.inf"))
+        assert(!pkg_is_oem_published_leaf("oem.inf"))
+        assert(!pkg_is_oem_published_leaf("foo.inf"))
+        assert(pkg_is_amd64_package_dir("foo.inf_amd64_0123456789abcdef", "foo.inf"))
+        assert(!pkg_is_amd64_package_dir("foo.inf_x86_0123456789abcdef", "foo.inf"))
+        provide { SechostCfgmgrHost.Unavailable } {
+            assert((try pkg_validate_guest_c_path("C:\\drv\\foo.inf", true)) is .Ok(_))
+            assert((try pkg_validate_guest_c_path("D:\\drv\\foo.inf", true)) is .Err(_))
+            assert((try pkg_validate_guest_c_path("C:\\drv\\..\\foo.inf", true)) is .Err(_))
+        }
+        assert(pkg_fnv1a_64_hash(0x8664u16, "a.inf", std.bytes.of_str("x").view_of()) != 0u64)
+
+        let good_inf = "[Version]\r\nSignature=\"$$Windows NT$$\"\r\nProvider=%Mfg%\r\n[Manufacturer]\r\n%Mfg%=Models,NTamd64\r\n[Models.NTamd64]\r\nDev=Inst,PCI\\VEN_10DE&DEV_0001\r\n[Strings]\r\nMfg=\"Acme\"\r\n"
+        let .Ok(parsed) = (try ParsedPkgInf.parse(std.bytes.of_str(good_inf).view_of())) else { assert false; return }
+        assert(parsed.expand("%Mfg%") == "Acme")
+        assert(!parsed.has_catalog_directive())
+        let hw: Set<str> = Set.new()
+        let _ = hw.insert("pci\\ven_10de&dev_0001")
+        assert((try parsed.targets_host_device(hw)) == .Ok(true))
+
+        let cat_inf = "[Version]\r\nSignature=\"$$Chicago$$\"\r\nCatalogFile=foo.cat\r\n"
+        let .Ok(cp) = (try ParsedPkgInf.parse(std.bytes.of_str(cat_inf).view_of())) else { assert false; return }
+        assert(cp.has_catalog_directive())
+
+        let bad_sig = "[Version]\r\nSignature=\"$$Bogus$$\"\r\n"
+        assert((try ParsedPkgInf.parse(std.bytes.of_str(bad_sig).view_of())) is .Err(_))
+
+        let st = SechostCfgmgrState.new()
+        let rsp = t_alloc(mut st, 256u64)
+        t_put_stack(rsp, 0u64, 0u64)
+        assert(t_call(mut st, "CM_Delete_Driver_PackageW", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, rsp)) == CR_INVALID_POINTER.to_u64())
+        st.destroy()
+    }
+}
+
+test "sechost cred parse convert and lsa account type and ic lookup" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = SechostCfgmgrState.new()
+        let sc = t_alloc(mut st, 4096u64)
+        let rsp = sc + 2048u64
+
+        // LsaLookupUserAccountType
+        let out_ty = sc + 1u64 // unaligned
+        let s_aad = build_sid(12u8, [1u32, 2u32])
+        let s_bi = build_sid(5u8, [32u32, 544u32])
+        let s_loc = build_sid(5u8, [21u32, 1000u32, 2000u32, 3000u32, 500u32])
+        let s_ext = build_sid(5u8, [21u32, 9u32, 8u32, 7u32, 500u32])
+        let sid_va = sc + 16u64
+        assert(guest_write_exact(sid_va, s_aad.view_of()))
+        assert(t_call(mut st, "LsaLookupUserAccountType", Win64Args.from_regs(sid_va, out_ty, 0u64, 0u64, 0u64)) == 0u64)
+        assert(guest_read_u32(out_ty) == .Some(5u32))
+        assert(guest_write_exact(sid_va, s_bi.view_of()))
+        assert(t_call(mut st, "LsaLookupUserAccountType", Win64Args.from_regs(sid_va, out_ty, 0u64, 0u64, 0u64)) == 0u64)
+        assert(guest_read_u32(out_ty) == .Some(1u32))
+        assert(guest_write_exact(sid_va, s_loc.view_of()))
+        assert(t_call(mut st, "LsaLookupUserAccountType", Win64Args.from_regs(sid_va, out_ty, 0u64, 0u64, 0u64)) == 0u64)
+        assert(guest_read_u32(out_ty) == .Some(1u32))
+        assert(guest_write_exact(sid_va, s_ext.view_of()))
+        assert(t_call(mut st, "LsaLookupUserAccountType", Win64Args.from_regs(sid_va, out_ty, 0u64, 0u64, 0u64)) == 0u64)
+        assert(guest_read_u32(out_ty) == .Some(3u32))
+        assert(t_call(mut st, "LsaLookupUserAccountType", Win64Args.from_regs(sid_va, 0u64, 0u64, 0u64, 0u64)) == STATUS_ACCESS_VIOLATION.to_u64())
+
+        // CredParseUserNameWithType: NULL kind -> STATUS_ACCESS_VIOLATION without mutating input
+        let in_va = sc + 100u64
+        let u_va = sc + 200u64
+        let d_va = sc + 300u64
+        let k_va = sc + 401u64
+        t_put_wstr(in_va, "DOM\\alice")
+        assert(t_call(mut st, "CredParseUserNameWithType", Win64Args.from_regs(in_va, u_va, d_va, 0u64, 0u64)) == STATUS_ACCESS_VIOLATION.to_u64())
+        assert(guest_read_u16(in_va + 6u64) == .Some(0x005Cu16))
+        assert(t_call(mut st, "CredParseUserNameWithType", Win64Args.from_regs(in_va, u_va, d_va, k_va, 0u64)) == 0u64)
+        assert(guest_read_u32(k_va) == .Some(2u32))
+        assert(guest_read_u16(in_va + 6u64) == .Some(0u16))
+        assert(guest_read_u16(d_va) == .Some(6u16))
+        assert(guest_read_u64(d_va + 8u64) == .Some(in_va))
+        assert(guest_read_u16(u_va) == .Some(10u16))
+        assert(guest_read_u64(u_va + 8u64) == .Some(in_va + 8u64))
+        assert(get_err() == ERROR_INVALID_PARAMETER)
+        t_put_wstr(in_va, "a@b.com")
+        assert(t_call(mut st, "CredParseUserNameWithType", Win64Args.from_regs(in_va, u_va, d_va, k_va, 0u64)) == 0u64)
+        assert(guest_read_u32(k_va) == .Some(1u32))
+        t_put_wstr(in_va, "alice")
+        assert(t_call(mut st, "CredParseUserNameWithType", Win64Args.from_regs(in_va, u_va, d_va, k_va, 0u64)) == 0u64)
+        assert(guest_read_u32(k_va) == .Some(4u32))
+        t_put_wstr(in_va, "@@foo")
+        assert(t_call(mut st, "CredParseUserNameWithType", Win64Args.from_regs(in_va, u_va, d_va, k_va, 0u64)) == STATUS_NOT_SUPPORTED.to_u64())
+
+        // CredpConvertTargetInfo mode 3 (empty vs NULL) + mode 1 non-ASCII fail-closed + CredpConvertCredential
+        let ti_va = sc + 500u64
+        let s_name = sc + 600u64
+        let s_empty = sc + 640u64
+        t_put_wstr(s_name, "svc")
+        t_put_wstr(s_empty, "")
+        assert(guest_write_u64(ti_va, s_name))
+        assert(guest_write_u64(ti_va + 8u64, s_empty))
+        let out_ptr = sc + 700u64
+        let out_sz = sc + 708u64
+        assert(t_call(mut st, "CredpConvertTargetInfo", Win64Args.from_regs(3u64, ti_va, out_ptr, out_sz, 0u64)) == 0u64)
+        let blk = guest_read_u64(out_ptr) ?? 0u64
+        assert(blk != 0u64)
+        assert((guest_read_u64(blk) ?? 0u64) != 0u64)
+        assert((guest_read_u64(blk + 8u64) ?? 0u64) != 0u64)
+        assert((guest_read_u64(blk + 16u64) ?? 0u64) == 0u64)
+        assert(st.try_free_alloc(blk))
+        // Non-ASCII ANSI mode 1 fails closed with ERROR_NOT_SUPPORTED when host ACP is unavailable.
+        assert(guest_write_u16(s_name, 0x00E9u16))
+        assert(guest_write_u16(s_name + 2u64, 0u16))
+        assert(t_call(mut st, "CredpConvertTargetInfo", Win64Args.from_regs(1u64, ti_va, out_ptr, out_sz, 0u64)) == ERROR_NOT_SUPPORTED.to_u64())
+        // CredpConvertOneCredentialSize rejects non-empty blob
+        let cred_va = sc + 800u64
+        assert(guest_write_u32(cred_va + 32u64, 4u32))
+        assert(t_call(mut st, "CredpConvertCredential", Win64Args.from_regs(3u64, 0u64, cred_va, out_ptr, 0u64)) == ERROR_NOT_SUPPORTED.to_u64())
+        assert(guest_write_u32(cred_va + 32u64, 0u32))
+        assert(t_call(mut st, "CredpConvertOneCredentialSize", Win64Args.from_regs(3u64, cred_va, 0u64, 0u64, 0u64)) == 88u64)
+        assert(t_call(mut st, "CredpConvertCredential", Win64Args.from_regs(3u64, 0u64, cred_va, out_ptr, 0u64)) == 0u64)
+
+        // LsaICLookupNames via MockHost (2 names, 1 mapped + 1 unknown)
+        let lsa_sc = sc + 1200u64
+        let us_va = sc + 1000u64
+        let n1 = sc + 1040u64
+        let n2 = sc + 1060u64
+        t_put_wstr(n1, "alice")
+        t_put_wstr(n2, "ghost")
+        assert(guest_write_u16(us_va, 10u16))
+        assert(guest_write_u16(us_va + 2u16.to_u64(), 12u16))
+        assert(guest_write_u64(us_va + 8u64, n1))
+        assert(guest_write_u16(us_va + 16u64, 10u16))
+        assert(guest_write_u16(us_va + 18u64, 12u16))
+        assert(guest_write_u64(us_va + 24u64, n2))
+        let dom_out = sc + 1100u64
+        let sids_out = sc + 1108u64
+        let map_out = sc + 1116u64
+        let rev_out = sc + 1121u64
+        t_put_stack(rsp, 0u64, dom_out)
+        t_put_stack(rsp, 1u64, sids_out)
+        t_put_stack(rsp, 2u64, 1u64) // LsaLookupWksta
+        t_put_stack(rsp, 3u64, 0u64)
+        t_put_stack(rsp, 4u64, map_out)
+        t_put_stack(rsp, 5u64, rev_out)
+        provide { MockHost(false, lsa_sc, [0u8; 16]) } {
+            let rc = t_call_host(mut st, "LsaICLookupNames", Win64Args.from_regs(MOCK_LSA_POLICY, 0u64, 2u64, us_va, rsp))
+            assert(rc == STATUS_SOME_NOT_MAPPED.to_u64())
+            assert(guest_read_u32(map_out) == .Some(1u32))
+            assert(guest_read_u32(rev_out) == .Some(2u32))
+            // Overlap rejection
+            t_put_stack(rsp, 1u64, dom_out)
+            assert(t_call_host(mut st, "LsaICLookupNames", Win64Args.from_regs(MOCK_LSA_POLICY, 0u64, 2u64, us_va, rsp)) == STATUS_INVALID_PARAMETER.to_u64())
+        }
+        st.destroy()
+    }
+}
+
+test "sechost event access etw device notify and svchost callback" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = SechostCfgmgrState.new()
+        let sc = t_alloc(mut st, 4096u64)
+        let rsp = sc + 2048u64
+        let guid_va = sc + 1u64
+        let _ = guest_write_u32(guid_va, 0xAABB_CCDDu32)
+        let sd_va = sc + 64u64
+        let sz_va = sc + 32u64
+        let _ = guest_write_u32(sz_va, 0u32)
+
+        assert(t_call(mut st, "EventAccessQuery", Win64Args.from_regs(guid_va, 0u64, sz_va, 0u64, 0u64)) == ERROR_MORE_DATA.to_u64())
+        let need = guest_read_u32(sz_va) ?? 0u32
+        assert(need >= 20u32)
+        assert(t_call(mut st, "EventAccessQuery", Win64Args.from_regs(guid_va, sd_va, sz_va, 0u64, 0u64)) == 0u64)
+
+        let sid_va = sc + 512u64
+        let wd = build_sid(1u8, [0u32])
+        assert(guest_write_exact(sid_va, wd.view_of()))
+        // Add allow then add deny -> deny sorts before allow in DACL
+        t_put_stack(rsp, 0u64, 1u64)
+        assert(t_call(mut st, "EventAccessControl", Win64Args.from_regs(guid_va, 2u64, sid_va, 0x10u64, rsp)) == 0u64)
+        t_put_stack(rsp, 0u64, 0u64)
+        assert(t_call(mut st, "EventAccessControl", Win64Args.from_regs(guid_va, 2u64, sid_va, 0x20u64, rsp)) == 0u64)
+        let _ = guest_write_u32(sz_va, 256u32)
+        assert(t_call(mut st, "EventAccessQuery", Win64Args.from_regs(guid_va, sd_va, sz_va, 0u64, 0u64)) == 0u64)
+        let dacl_off = (guest_read_u32(sd_va + 16u64) ?? 0u32).to_u64()
+        assert(dacl_off != 0u64)
+        let first_ace_type = (guest_read_bytes_vec(sd_va + dacl_off + 8u64, 1u64) ?? Vec.new())[0u64]
+        assert(first_ace_type == 1u8) // ACCESS_DENIED_ACE_TYPE first
+        assert(t_call(mut st, "EventAccessRemove", Win64Args.from_regs(guid_va, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+
+        // TraceQueryInformation class 11 (version 1.0)
+        let tbuf = sc + 600u64
+        let rlen = sc + 616u64
+        t_put_stack(rsp, 0u64, rlen)
+        assert(t_call(mut st, "TraceQueryInformation", Win64Args.from_regs(0u64, 11u64, tbuf, 8u64, rsp)) == 0u64)
+        assert(guest_read_u32(rlen) == .Some(8u32))
+        assert(guest_read_u32(tbuf) == .Some(1u32))
+
+        provide { MockHost(false, 0u64, [0u8; 16]) } {
+            let ev_va = sc + 640u64
+            let bf_va = sc + 644u64
+            assert(t_call_host(mut st, "EtwQueryRealtimeConsumer", Win64Args.from_regs(MOCK_ETW_TRACE, ev_va, bf_va, 0u64, 0u64)) == 0u64)
+            assert(guest_read_u32(ev_va) == .Some(3u32))
+            assert(guest_read_u32(bf_va) == .Some(1u32))
+
+            // Device notification register/unregister (NULL filter rejected; 0x00 top byte on success)
+            assert(t_call_host(mut st, "I_ScRegisterDeviceNotification", Win64Args.from_regs(0x99u64, 0u64, MOCK_CB_OK, 0u64, 0u64)) == 0u64)
+            let flt_va = sc + 660u64
+            let _ = guest_write_u32(flt_va, 12u32)
+            let _ = guest_write_u32(flt_va + 4u64, 5u32) // DBT_DEVTYP_DEVICEINTERFACE
+            let hdev = t_call_host(mut st, "I_ScRegisterDeviceNotification", Win64Args.from_regs(0x99u64, flt_va, MOCK_CB_OK, 0u64, 0u64))
+            assert(hdev != 0u64 && (hdev >> 56u64) == 0u64)
+            assert(t_call_host(mut st, "I_ScUnregisterDeviceNotification", Win64Args.from_regs(hdev, 0u64, 0u64, 0u64, 0u64)) == 1u64)
+
+            // I_RegisterSvchostNotificationCallback + should_forward_low_resources (odd-length service name)
+            assert(t_call_host(mut st, "I_RegisterSvchostNotificationCallback", Win64Args.from_regs(MOCK_CB_OK, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(should_forward_low_resources(mut st, "abc"))
+            assert(t_call_host(mut st, "I_RegisterSvchostNotificationCallback", Win64Args.from_regs(MOCK_CB_DROP, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(!should_forward_low_resources(mut st, "abc"))
+            assert(t_call_host(mut st, "I_RegisterSvchostNotificationCallback", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(should_forward_low_resources(mut st, "abc"))
+        }
+        st.destroy()
+    }
+}
+
+test "sechost identity providers and capability checks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = SechostCfgmgrState.new()
+        let sc = t_alloc(mut st, 4096u64)
+        provide { MockHost(false, 0u64, [0u8; 16]) } {
+            let ctx_va = sc
+            let g_va = sc + 16u64
+            let _ = guest_write_u64(ctx_va, 0u64)
+            assert(t_call_host(mut st, "EnumerateIdentityProviders", Win64Args.from_regs(ctx_va, 0u64, g_va, 0u64, 0u64)) == 0u64)
+            let h = guest_read_u64(ctx_va) ?? 0u64
+            assert(h != 0u64 && (h >> 56u64) == 0u64)
+            assert(t_call_host(mut st, "EnumerateIdentityProviders", Win64Args.from_regs(ctx_va, 0u64, g_va, 0u64, 0u64)) == 0u64)
+            assert(t_call_host(mut st, "EnumerateIdentityProviders", Win64Args.from_regs(ctx_va, 0u64, g_va, 0u64, 0u64)) == ERROR_NO_MORE_ITEMS.to_u64())
+            let _ = t_call_host(mut st, "ReleaseIdentityProviderEnumContext", Win64Args.from_regs(h, 0u64, 0u64, 0u64, 0u64))
+
+            // DefaultProvider is CloudProvider (connected)
+            assert(t_call_host(mut st, "GetDefaultIdentityProvider", Win64Args.from_regs(g_va, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(guest_read_u32(g_va) == .Some(0x6666_6666u32))
+
+            // CapabilityCheck granted for admin, denied for plain user without license
+            let cap_va = sc + 64u64
+            let has_va = sc + 129u64
+            t_put_wstr(cap_va, "internetClient")
+            set_err(0x5555u32)
+            assert(t_call_host(mut st, "CapabilityCheck", Win64Args.from_regs(MOCK_TOK_ADMIN, cap_va, has_va, 0u64, 0u64)) == 0u64)
+            assert((guest_read_bytes_vec(has_va, 1u64) ?? Vec.new())[0u64] == 1u8)
+            assert(get_err() == 0x5555u32)
+            assert(t_call_host(mut st, "CapabilityCheck", Win64Args.from_regs(MOCK_TOK_USER, cap_va, has_va, 0u64, 0u64)) == 0u64)
+            assert((guest_read_bytes_vec(has_va, 1u64) ?? Vec.new())[0u64] == 0u8)
+        }
+        provide { MockHost(true, 0u64, [0u8; 16]) } {
+            let cap_va = sc + 64u64
+            let has_va = sc + 129u64
+            t_put_wstr(cap_va, "internetClient")
+            assert(t_call_host(mut st, "CapabilityCheckForSingleSessionSku", Win64Args.from_regs(MOCK_TOK_ADMIN, cap_va, has_va, 0u64, 0u64)) == 0u64)
+            assert((guest_read_bytes_vec(has_va, 1u64) ?? Vec.new())[0u64] == 0u8)
+        }
+        st.destroy()
+    }
+}
+
+test "sechost scm rpc bind query config and user service name" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = SechostCfgmgrState.new()
+        let sc = t_alloc(mut st, 4096u64)
+        let rsp = sc + 2048u64
+
+        // QueryUserServiceNameForContext sizing & format
+        let tpl_va = sc
+        let out_va = sc + 64u64
+        let len_va = sc + 700u64
+        t_put_wstr(tpl_va, "MySvc")
+        assert(guest_write_u32(len_va, 0u32))
+        assert(t_call(mut st, "QueryUserServiceNameForContext", Win64Args.from_regs(tpl_va, 0x1Au64, 0u64, len_va, 0u64)) == ERROR_INSUFFICIENT_BUFFER.to_u64())
+        assert(guest_read_u32(len_va) == .Some(257u32))
+        assert(t_call(mut st, "QueryUserServiceNameForContext", Win64Args.from_regs(tpl_va, 0x1Au64, out_va, len_va, 0u64)) == 0u64)
+        provide { SechostCfgmgrHost.Unavailable } {
+            assert(t_get_wstr(out_va) == "MySvc_1a")
+        }
+
+        // CreateServiceEx rejects bad create_info revision
+        let ci_va = sc + 800u64
+        let _ = guest_write_u32(ci_va, 99u32)
+        t_put_stack(rsp, 0u64, 0x10u64)
+        t_put_stack(rsp, 1u64, 3u64)
+        t_put_stack(rsp, 2u64, 1u64)
+        t_put_stack(rsp, 3u64, 0u64)
+        t_put_stack(rsp, 4u64, 0u64)
+        t_put_stack(rsp, 5u64, 0u64)
+        t_put_stack(rsp, 6u64, 0u64)
+        t_put_stack(rsp, 7u64, 0u64)
+        t_put_stack(rsp, 8u64, 0u64)
+        t_put_stack(rsp, 9u64, ci_va)
+        assert(t_call(mut st, "CreateServiceEx", Win64Args.from_regs(MOCK_SCM, tpl_va, 0u64, 0x1000_0000u64, rsp)) == 0u64)
+
+        provide { MockHost(false, 0u64, [0u8; 16]) } {
+            let a_va = sc + 900u64
+            t_put_cstr(a_va, "localhost")
+            assert(t_call_host(mut st, "I_ScRpcBindA", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == MOCK_RPC_BIND)
+            assert(t_call_host(mut st, "I_ScRpcBindA", Win64Args.from_regs(a_va, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            let w_va = sc + 920u64
+            t_put_wstr(w_va, "\\\\localhost")
+            assert(t_call_host(mut st, "I_ScRpcBindW", Win64Args.from_regs(w_va, 0u64, 0u64, 0u64, 0u64)) == MOCK_RPC_BIND)
+            t_put_wstr(w_va, "remote.invalid")
+            assert(t_call_host(mut st, "I_ScRpcBindW", Win64Args.from_regs(w_va, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+
+            // I_ScQueryServiceConfig level 1 pack & invalid level
+            let cfg_pp = sc + 1000u64
+            assert(t_call_host(mut st, "I_ScQueryServiceConfig", Win64Args.from_regs(MOCK_SVC_GOOD, 99u64, cfg_pp, 0u64, 0u64)) == ERROR_INVALID_LEVEL.to_u64())
+            assert(t_call_host(mut st, "I_ScQueryServiceConfig", Win64Args.from_regs(MOCK_SVC_GOOD, 2u64, cfg_pp, 0u64, 0u64)) == ERROR_NOT_SUPPORTED.to_u64())
+            assert(t_call_host(mut st, "I_ScQueryServiceConfig", Win64Args.from_regs(MOCK_SVC_GOOD, 1u64, cfg_pp, 0u64, 0u64)) == 0u64)
+            let cfg_p = guest_read_u64(cfg_pp) ?? 0u64
+            assert(cfg_p != 0u64)
+            assert(t_get_wstr(guest_read_u64(cfg_p) ?? 0u64) == "Good Display")
+            assert(st.try_free_alloc(cfg_p))
+
+            // I_ScValidatePnPService + I_ScSendPnPMessage + I_ScPnPGetServiceName + ControlServiceExW fail-closed
+            let svc_name = sc + 1100u64
+            t_put_wstr(svc_name, "GoodSvc")
+            let ph_va = sc + 1140u64
+            assert(t_call_host(mut st, "I_ScValidatePnPService", Win64Args.from_regs(0u64, svc_name, 0u64, ph_va, 0u64)) == 0u64)
+            let pctx = guest_read_u64(ph_va) ?? 0u64
+            assert(pctx != 0u64 && (pctx >> 56u64) == 0u64)
+            assert(t_call_host(mut st, "I_ScValidatePnPService", Win64Args.from_regs(0u64, svc_name, 1u64, ph_va, 0u64)) == RPC_S_NO_CALL_ACTIVE.to_u64())
+            let res_va = sc + 1152u64
+            t_put_stack(rsp, 0u64, 0u64)
+            t_put_stack(rsp, 1u64, res_va)
+            assert(t_call_host(mut st, "I_ScSendPnPMessage", Win64Args.from_regs(0u64, pctx, 0x0Cu64, 0u64, rsp)) == 0u64)
+            let sname_out = sc + 1200u64
+            assert(t_call_host(mut st, "I_ScPnPGetServiceName", Win64Args.from_regs(MOCK_STATUS_LIVE, sname_out, 32u64, 0u64, 0u64)) == 0u64)
+            assert(t_get_wstr(sname_out) == "GoodSvc")
+
+            let cparams = sc + 1300u64
+            assert(t_call_host(mut st, "ControlServiceExW", Win64Args.from_regs(MOCK_SVC_EX, 4u64, 0u64, cparams, 0u64)) == 0u64)
+            assert(get_err() == ERROR_INVALID_LEVEL)
+            assert(t_call_host(mut st, "ControlServiceExW", Win64Args.from_regs(MOCK_SVC_EX, 4u64, 1u64, cparams, 0u64)) == 1u64)
+            // Non-Ex handler whose call_guest8 fails must fail closed (WIN32_FALSE)
+            assert(t_call_host(mut st, "ControlServiceExW", Win64Args.from_regs(MOCK_SVC_GOOD, 4u64, 1u64, cparams, 0u64)) == 0u64)
+            assert(get_err() == ERROR_GEN_FAILURE)
+        }
+        st.destroy()
+    }
+}
+
+test "sechost retail sharing sd transient sd and artx condition round trip" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = SechostCfgmgrState.new()
+        let sc = t_alloc(mut st, 4096u64)
+        let rsp = sc + 2048u64
+
+        provide { MockHost(false, 0u64, [0u8; 16]) } {
+            let sd_pp = sc
+            assert(t_call_host(mut st, "BuildSecurityDescriptorForSharingAccess", Win64Args.from_regs(MOCK_TOK_ADMIN, MOCK_TOK_SOURCE, 0x001F_0001u64, sd_pp, 0u64)) == 0u64)
+            let sd1 = guest_read_u64(sd_pp) ?? 0u64
+            assert(sd1 != 0u64)
+            assert(st.try_free_alloc(sd1))
+
+            t_put_stack(rsp, 0u64, sd_pp)
+            assert(t_call_host(mut st, "BuildSecurityDescriptorForSharingAccessEx", Win64Args.from_regs(MOCK_TOK_ADMIN, MOCK_TOK_SOURCE, 0x001F_0001u64, 1u64, rsp)) == 0u64)
+            let sd2 = guest_read_u64(sd_pp) ?? 0u64
+            assert(sd2 != 0u64)
+            assert(st.try_free_alloc(sd2))
+
+            let oname = sc + 32u64
+            t_put_wstr(oname, "BinObj")
+            assert(t_call_host(mut st, "QueryTransientObjectSecurityDescriptor", Win64Args.from_regs(7u64, oname, sd_pp, 0u64, 0u64)) == STATUS_INVALID_PARAMETER.to_u64())
+            assert(t_call_host(mut st, "QueryTransientObjectSecurityDescriptor", Win64Args.from_regs(0u64, oname, sd_pp, 0u64, 0u64)) == 0u64)
+            let tsd = guest_read_u64(sd_pp) ?? 0u64
+            assert(tsd != 0u64)
+            let _ = t_call_host(mut st, "FreeTransientObjectSecurityDescriptor", Win64Args.from_regs(tsd, 0u64, 0u64, 0u64, 0u64))
+            t_put_wstr(oname, "CapObj")
+            assert(t_call_host(mut st, "QueryTransientObjectSecurityDescriptor", Win64Args.from_regs(0u64, oname, sd_pp, 0u64, 0u64)) == STATUS_NOT_SUPPORTED.to_u64())
+
+            // LocalGetConditionForString / LocalGetStringForCondition / LocalGetReferencedTokenTypesForCondition
+            let cstr_va = sc + 128u64
+            let end_va = sc + 512u64
+            let out_c = sc + 520u64
+            let out_len = sc + 528u64
+            let dom_va = sc + 540u64
+            let dom_sid = build_sid(5u8, [21u32, 1000u32, 2000u32, 3000u32])
+            assert(guest_write_exact(dom_va, dom_sid.view_of()))
+            let expr = "((@USER.Dept == \"Eng\") && (Exists @RESOURCE.Tag) && (Device_Member_of {SID(WD), SID(DA)}))"
+            t_put_wstr(cstr_va, expr)
+            t_put_stack(rsp, 0u64, 0u64)
+            t_put_stack(rsp, 1u64, dom_va)
+            t_put_stack(rsp, 2u64, 0u64)
+            t_put_stack(rsp, 3u64, 0u64)
+            t_put_stack(rsp, 4u64, 1u64)
+            assert(t_call_host(mut st, "LocalGetConditionForString", Win64Args.from_regs(cstr_va, end_va, out_c, out_len, rsp)) == 0u64)
+            let cptr = guest_read_u64(out_c) ?? 0u64
+            let clen = guest_read_u32(out_len) ?? 0u32
+            assert(cptr != 0u64 && clen >= 4u32)
+            let hdr = guest_read_bytes_vec(cptr, 4u64) ?? Vec.new()
+            assert(hdr[0u64] == 0x61u8 && hdr[1u64] == 0x72u8 && hdr[2u64] == 0x74u8 && hdr[3u64] == 0x78u8) // "artx"
+
+            // Referenced token types ORs into existing mask (0x4 for Device_Member_of)
+            let mask_va = sc + 601u64
+            assert(guest_write_u32(mask_va, 0x100u32))
+            assert(t_call_host(mut st, "LocalGetReferencedTokenTypesForCondition", Win64Args.from_regs(cptr, clen.to_u64(), mask_va, 0u64, 0u64)) == 0u64)
+            let mask = guest_read_u32(mask_va) ?? 0u32
+            assert((mask & 0x104u32) == 0x104u32)
+
+            // Decompile back to string
+            let out_s = sc + 620u64
+            t_put_stack(rsp, 0u64, dom_va)
+            t_put_stack(rsp, 1u64, 0u64)
+            t_put_stack(rsp, 2u64, 0u64)
+            assert(t_call_host(mut st, "LocalGetStringForCondition", Win64Args.from_regs(cptr, clen.to_u64(), out_s, 0u64, rsp)) == 0u64)
+            let sptr = guest_read_u64(out_s) ?? 0u64
+            assert(sptr != 0u64)
+            let decomp = t_get_wstr(sptr)
+            assert(decomp.contains("Dept") && decomp.contains("Eng") && decomp.contains("WD") && decomp.contains("DA"))
+            assert(st.try_free_alloc(sptr))
+            assert(st.try_free_alloc(cptr))
+
+            // Reject invalid Exists on @USER attribute
+            t_put_wstr(cstr_va, "(Exists @USER.X)")
+            t_put_stack(rsp, 1u64, 0u64)
+            t_put_stack(rsp, 4u64, 1u64)
+            assert(t_call_host(mut st, "LocalGetConditionForString", Win64Args.from_regs(cstr_va, end_va, out_c, out_len, rsp)) == ERROR_INVALID_ACL.to_u64())
+        }
+        st.destroy()
+    }
+}

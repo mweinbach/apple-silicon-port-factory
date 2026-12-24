@@ -1,0 +1,1185 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/cfgmgr32/pkg301.rs.
+// Copyright (C) 2026 Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `cfgmgr32.dll` guest-local AMD64 driver-package staging and deletion exports:
+/// `CM_Add_Driver_PackageW`, `CM_Add_Driver_Package_ExW`,
+/// `CM_Delete_Driver_PackageW`, `CM_Delete_Driver_Package_ExW`.
+/// All verified directory-fd VFS operations route through `SechostCfgmgrHost`;
+/// owned-package tracking lives inside `SechostCfgmgrState.owned_packages`.
+namespace win32_sechost_cfgmgr_ext
+
+priv const ARCH_INTEL: u16 = 0u16
+priv const ARCH_ARM: u16 = 5u16
+priv const ARCH_IA64: u16 = 6u16
+priv const ARCH_AMD64: u16 = 9u16
+priv const ARCH_ARM64: u16 = 12u16
+
+priv const PKG_MAX_PATH_UNITS: u64 = 0x104u64
+priv const PKG_MAX_MEDIA_UNITS: u64 = 0x20Au64
+priv const PKG_MAX_SCAN_ENTRIES: u64 = 8_192u64
+priv const PKG_MAX_SCAN_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const PKG_MAX_OEM_INDEX: u64 = 65_536u64
+priv const PKG_MAX_CLASS_KEYS: u32 = 256u32
+priv const PKG_MAX_CLASS_SUBKEYS: u32 = 256u32
+priv const PKG_MAX_REG_SZ_BYTES: u64 = 4096u64
+priv const PKG_KNOWN_ADD_FLAGS: u32 = 0x0000_D56Du32
+priv const SUOI_FORCEDELETE: u32 = 0x0000_0001u32
+priv const CLASS_REG_ROOT: str = "SYSTEM\\CurrentControlSet\\Control\\Class"
+priv const DISPLAY_CLASS_GUID_STR: str = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+priv const HID_CLASS_GUID_STR: str = "{745a17a0-74d3-11d0-b6fe-00a0c90f57da}"
+
+priv fn pkg_store_root() -> str needs { SechostCfgmgrHost } {
+    let s = SechostCfgmgrHost.system_dir()
+    s.push("\\DriverStore")
+    s
+}
+
+priv fn pkg_repo_root() -> str needs { SechostCfgmgrHost } {
+    let s = SechostCfgmgrHost.system_dir()
+    s.push("\\DriverStore\\FileRepository")
+    s
+}
+
+priv fn pkg_inf_root() -> str needs { SechostCfgmgrHost } {
+    let s = SechostCfgmgrHost.windows_dir()
+    s.push("\\inf")
+    s
+}
+
+priv fn pkg_is_valid_arch(arch: u16) -> bool {
+    arch == ARCH_INTEL || arch == ARCH_ARM || arch == ARCH_IA64 || arch == ARCH_AMD64 || arch == ARCH_ARM64
+}
+
+priv fn pkg_open_existing_dir(
+    guest: str,
+    allow_trailing: bool,
+) -> (HostVroot, u64) needs { SechostCfgmgrHost } fails { HostErr } {
+    let canon = pkg_validate_guest_c_path(guest, allow_trailing)?
+    let m = SechostCfgmgrHost.pkg_open_mount_c(canon)?
+    let cur = m.dir_fd
+    let vdev = m.vroot.dev
+    let vcan = m.vroot.canon_root.clone()
+    for i in 0u64..m.rel_components.len() {
+        let next = match (try SechostCfgmgrHost.pkg_open_child_dir(cur, m.rel_components[i], vdev, vcan)) {
+            .Ok(d) => move d
+            .Err(e) => {
+                SechostCfgmgrHost.pkg_close_dir(cur)
+                fail e
+            }
+        }
+        SechostCfgmgrHost.pkg_close_dir(cur)
+        cur = next.dir_fd
+    }
+    (move m.vroot, cur)
+}
+
+priv fn pkg_read_c_snapshot(
+    guest: str,
+    max_bytes: u64,
+) -> (HostVroot, Vec<u8>) needs { SechostCfgmgrHost } fails { HostErr } {
+    let canon = pkg_validate_guest_c_path(guest, false)?
+    let .Some(slash) = str_rfind_byte(canon, 0x5Cu8) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let leaf = str_slice_owned(canon, slash + 1u64, canon.len())
+    if !pkg_is_valid_component(leaf) { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let parent = if slash == 2u64 { str_slice_owned(canon, 0u64, 3u64) } else { str_slice_owned(canon, 0u64, slash) }
+    let (vroot, pfd) = pkg_open_existing_dir(parent, true)?
+    let rd = match (try SechostCfgmgrHost.pkg_read_file(pfd, leaf, max_bytes, vroot.dev, vroot.canon_root)) {
+        .Ok(r) => move r
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(pfd)
+            fail e
+        }
+    }
+    SechostCfgmgrHost.pkg_close_dir(pfd)
+    (move vroot, move rd.data)
+}
+
+priv struct StagedHit {
+    guest_inf: str
+    leaf: str
+    dir_dev: u64
+    dir_ino: u64
+    inf_dev: u64
+    inf_ino: u64
+    entry_count: u64
+}
+
+priv struct PubHit {
+    oem_leaf: str
+    dev: u64
+    ino: u64
+}
+
+priv fn pkg_scan_staged(
+    vdev: u64,
+    vcan: str,
+    repo_fd: u64,
+    inf_bytes: [u8],
+) -> Vec<StagedHit> needs { SechostCfgmgrHost } fails { HostErr } {
+    let repo_root = pkg_repo_root()
+    let seen: u64 = 0u64
+    let bytes_left = PKG_MAX_SCAN_BYTES
+    let hits: Vec<StagedHit> = Vec.new()
+    let dirs = SechostCfgmgrHost.pkg_list_dir(repo_fd, PKG_MAX_SCAN_ENTRIES)?
+    for di in 0u64..dirs.len() {
+        seen += 1u64
+        if seen > PKG_MAX_SCAN_ENTRIES { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+        let dname = dirs[di]
+        if !pkg_is_valid_component(dname) { continue }
+        let st = match (try SechostCfgmgrHost.pkg_stat_entry(repo_fd, dname)) {
+            .Ok(s) => s
+            .Err(e) => {
+                if e.code == ERROR_FILE_NOT_FOUND { continue }
+                fail e
+            }
+        }
+        if st.is_symlink { fail HostErr.of(ERROR_ACCESS_DENIED) }
+        if !st.is_dir { continue }
+        let child = SechostCfgmgrHost.pkg_open_child_dir(repo_fd, dname, vdev, vcan)?
+        let files = match (try SechostCfgmgrHost.pkg_list_dir(child.dir_fd, PKG_MAX_SCAN_ENTRIES)) {
+            .Ok(f) => move f
+            .Err(e) => {
+                SechostCfgmgrHost.pkg_close_dir(child.dir_fd)
+                fail e
+            }
+        }
+        let ecount = files.len()
+        for fi in 0u64..ecount {
+            seen += 1u64
+            if seen > PKG_MAX_SCAN_ENTRIES {
+                SechostCfgmgrHost.pkg_close_dir(child.dir_fd)
+                fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            let leaf = files[fi]
+            if !pkg_is_amd64_package_dir(dname, leaf) { continue }
+            let fst = match (try SechostCfgmgrHost.pkg_stat_entry(child.dir_fd, leaf)) {
+                .Ok(s) => s
+                .Err(e) => {
+                    if e.code == ERROR_FILE_NOT_FOUND { continue }
+                    SechostCfgmgrHost.pkg_close_dir(child.dir_fd)
+                    fail e
+                }
+            }
+            if fst.is_symlink {
+                SechostCfgmgrHost.pkg_close_dir(child.dir_fd)
+                fail HostErr.of(ERROR_ACCESS_DENIED)
+            }
+            if !fst.is_reg || fst.size != inf_bytes.len() { continue }
+            let cap = if bytes_left < PKG_MAX_INF_BYTES { bytes_left } else { PKG_MAX_INF_BYTES }
+            if cap < inf_bytes.len() {
+                SechostCfgmgrHost.pkg_close_dir(child.dir_fd)
+                fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            let rd = match (try SechostCfgmgrHost.pkg_read_file(child.dir_fd, leaf, cap, vdev, vcan)) {
+                .Ok(r) => move r
+                .Err(e) => {
+                    SechostCfgmgrHost.pkg_close_dir(child.dir_fd)
+                    fail e
+                }
+            }
+            bytes_left -= rd.data.len()
+            if bytes_eq(rd.data.view_of(), inf_bytes) {
+                let gp = repo_root.clone()
+                gp.push("\\")
+                gp.push(dname)
+                gp.push("\\")
+                gp.push(rd.actual_name)
+                hits.push(StagedHit {
+                    guest_inf: move gp
+                    leaf: move rd.actual_name
+                    dir_dev: child.dev
+                    dir_ino: child.ino
+                    inf_dev: rd.dev
+                    inf_ino: rd.ino
+                    entry_count: ecount
+                })
+            }
+        }
+        SechostCfgmgrHost.pkg_close_dir(child.dir_fd)
+    }
+    hits
+}
+
+priv fn pkg_scan_published_oem(
+    vdev: u64,
+    vcan: str,
+    infs_fd: u64,
+    inf_bytes: [u8],
+) -> Vec<PubHit> needs { SechostCfgmgrHost } fails { HostErr } {
+    let bytes_left = PKG_MAX_SCAN_BYTES
+    let hits: Vec<PubHit> = Vec.new()
+    let names = SechostCfgmgrHost.pkg_list_dir(infs_fd, PKG_MAX_SCAN_ENTRIES)?
+    for i in 0u64..names.len() {
+        let leaf = names[i]
+        if !pkg_is_oem_published_leaf(leaf) { continue }
+        let st = match (try SechostCfgmgrHost.pkg_stat_entry(infs_fd, leaf)) {
+            .Ok(s) => s
+            .Err(e) => {
+                if e.code == ERROR_FILE_NOT_FOUND { continue }
+                fail e
+            }
+        }
+        if st.is_symlink { fail HostErr.of(ERROR_ACCESS_DENIED) }
+        if !st.is_reg || st.size != inf_bytes.len() { continue }
+        let cap = if bytes_left < PKG_MAX_INF_BYTES { bytes_left } else { PKG_MAX_INF_BYTES }
+        if cap < inf_bytes.len() { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+        let rd = SechostCfgmgrHost.pkg_read_file(infs_fd, leaf, cap, vdev, vcan)?
+        bytes_left -= rd.data.len()
+        if bytes_eq(rd.data.view_of(), inf_bytes) {
+            hits.push(PubHit { oem_leaf: move rd.actual_name, dev: rd.dev, ino: rd.ino })
+        }
+    }
+    hits
+}
+
+priv fn pkg_has_inbox_match(
+    vdev: u64,
+    vcan: str,
+    infs_fd: u64,
+    leaf: str,
+    inf_bytes: [u8],
+) -> bool needs { SechostCfgmgrHost } fails { HostErr } {
+    if pkg_is_oem_published_leaf(leaf) { return false }
+    match (try SechostCfgmgrHost.pkg_read_file(infs_fd, leaf, PKG_MAX_INF_BYTES, vdev, vcan)) {
+        .Ok(rd) => bytes_eq(rd.data.view_of(), inf_bytes)
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND { false } else { fail e }
+        }
+    }
+}
+
+priv fn pkg_inf_path_matches(installed: str, oem_leaf: str, staged_guest: str) -> bool needs { SechostCfgmgrHost } {
+    let t = installed.trim()
+    if t.is_empty() { return false }
+    if ascii_eq_ci(t, staged_guest) { return true }
+    if !oem_leaf.is_empty() {
+        if ascii_eq_ci(t, oem_leaf) { return true }
+        let full = pkg_inf_root()
+        full.push("\\")
+        full.push(oem_leaf)
+        if ascii_eq_ci(t, full) { return true }
+    }
+    false
+}
+
+priv fn pkg_query_reg_sz(key: u64, name: str) -> Option<str> needs { SechostCfgmgrHost } fails { HostErr } {
+    let rv = match (try SechostCfgmgrHost.reg_query_value(key, name)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND { return .None }
+            fail e
+        }
+    }
+    if rv.reg_type != REG_SZ || rv.data.is_empty() { return .None }
+    if rv.data.len() > PKG_MAX_REG_SZ_BYTES || (rv.data.len() & 1u64) != 0u64 {
+        fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let units = bytes_to_wide_units(rv.data.view_of())
+    let cut = units.len()
+    for i in 0u64..units.len() {
+        if units[i] == 0u16 {
+            cut = i
+            break
+        }
+    }
+    let trimmed_u: Vec<u16> = Vec.with_capacity(cut)
+    for i in 0u64..cut { trimmed_u.push(units[i]) }
+    let s = wide_units_to_str_lossy(trimmed_u.view_of()).trim()
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+/// `0` = unused, `1` = synthetic guest device, `2` = host device.
+priv fn pkg_check_device_usage(oem_leaf: str, staged_guest: str) -> u32 needs { SechostCfgmgrHost } fails { HostErr } {
+    let disp = SechostCfgmgrHost.setup_display_inf_paths()?
+    for i in 0u64..disp.len() {
+        if pkg_inf_path_matches(disp[i], oem_leaf, staged_guest) { return 2u32 }
+    }
+    let found_guest = false
+    let root_h = match (try SechostCfgmgrHost.reg_open_key(HKEY_LOCAL_MACHINE, CLASS_REG_ROOT, KEY_ENUMERATE_SUB_KEYS)) {
+        .Ok(h) => h
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND { return 0u32 }
+            fail e
+        }
+    }
+    for ci in 0u32..=PKG_MAX_CLASS_KEYS {
+        let cls = match (try SechostCfgmgrHost.reg_enum_key(root_h, ci)) {
+            .Ok(s) => move s
+            .Err(e) => {
+                if e.code == ERROR_NO_MORE_ITEMS { break }
+                let _ = SechostCfgmgrHost.reg_close_key(root_h)
+                fail if e.code == ERROR_MORE_DATA { HostErr.of(ERROR_NOT_ENOUGH_MEMORY) } else { e }
+            }
+        }
+        if ci == PKG_MAX_CLASS_KEYS {
+            let _ = SechostCfgmgrHost.reg_close_key(root_h)
+            fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let is_host = ascii_eq_ci(cls, DISPLAY_CLASS_GUID_STR) || ascii_eq_ci(cls, HID_CLASS_GUID_STR)
+        let cls_path = CLASS_REG_ROOT.clone()
+        cls_path.push("\\")
+        cls_path.push(cls)
+        let cls_h = match (try SechostCfgmgrHost.reg_open_key(HKEY_LOCAL_MACHINE, cls_path, KEY_ENUMERATE_SUB_KEYS)) {
+            .Ok(h) => h
+            .Err(e) => {
+                if e.code == ERROR_FILE_NOT_FOUND { continue }
+                let _ = SechostCfgmgrHost.reg_close_key(root_h)
+                fail e
+            }
+        }
+        for si in 0u32..=PKG_MAX_CLASS_SUBKEYS {
+            let sub = match (try SechostCfgmgrHost.reg_enum_key(cls_h, si)) {
+                .Ok(s) => move s
+                .Err(e) => {
+                    if e.code == ERROR_NO_MORE_ITEMS { break }
+                    let _ = SechostCfgmgrHost.reg_close_key(cls_h)
+                    let _ = SechostCfgmgrHost.reg_close_key(root_h)
+                    fail if e.code == ERROR_MORE_DATA { HostErr.of(ERROR_NOT_ENOUGH_MEMORY) } else { e }
+                }
+            }
+            if si == PKG_MAX_CLASS_SUBKEYS {
+                let _ = SechostCfgmgrHost.reg_close_key(cls_h)
+                let _ = SechostCfgmgrHost.reg_close_key(root_h)
+                fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            let drv_path = cls_path.clone()
+            drv_path.push("\\")
+            drv_path.push(sub)
+            let drv_h = match (try SechostCfgmgrHost.reg_open_key(HKEY_LOCAL_MACHINE, drv_path, KEY_QUERY_VALUE)) {
+                .Ok(h) => h
+                .Err(e) => {
+                    if e.code == ERROR_FILE_NOT_FOUND { continue }
+                    let _ = SechostCfgmgrHost.reg_close_key(cls_h)
+                    let _ = SechostCfgmgrHost.reg_close_key(root_h)
+                    fail e
+                }
+            }
+            let inf_opt = match (try pkg_query_reg_sz(drv_h, "InfPath")) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    let _ = SechostCfgmgrHost.reg_close_key(drv_h)
+                    let _ = SechostCfgmgrHost.reg_close_key(cls_h)
+                    let _ = SechostCfgmgrHost.reg_close_key(root_h)
+                    fail e
+                }
+            }
+            let _ = SechostCfgmgrHost.reg_close_key(drv_h)
+            if inf_opt is .Some(inf_val) && pkg_inf_path_matches(inf_val, oem_leaf, staged_guest) {
+                if is_host {
+                    let _ = SechostCfgmgrHost.reg_close_key(cls_h)
+                    let _ = SechostCfgmgrHost.reg_close_key(root_h)
+                    return 2u32
+                }
+                found_guest = true
+            }
+        }
+        let _ = SechostCfgmgrHost.reg_close_key(cls_h)
+    }
+    let _ = SechostCfgmgrHost.reg_close_key(root_h)
+    if found_guest { 1u32 } else { 0u32 }
+}
+
+priv fn pkg_collect_host_hwids() -> Set<str> needs { SechostCfgmgrHost } fails { HostErr } {
+    let hwids: Set<str> = Set.new()
+    let pci = SechostCfgmgrHost.primary_display_pci_id()
+    if !pci.is_empty() { let _ = hwids.insert(ascii_to_lower(pci)) }
+    let list = SechostCfgmgrHost.setup_collect_present_hwids()?
+    for i in 0u64..list.len() {
+        let s = ascii_to_lower(list[i].trim())
+        if !s.is_empty() { let _ = hwids.insert(move s) }
+    }
+    hwids
+}
+
+priv fn pkg_write_out_path(dst_va: u64, len_va: u64, cap: u64, text: str) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let units = str_to_wide_units(text)
+    let needed = units.len() + 1u64
+    if needed > PKG_MAX_PATH_UNITS { return ERROR_FILENAME_EXCED_RANGE }
+    if needed > cap { return ERROR_INSUFFICIENT_BUFFER }
+    if !guest_write_wide_z(dst_va, units.view_of()) { return 0xFFFF_FFFFu32 }
+    if !guest_io_write_u32(len_va, needed.to_u32()) { return 0xFFFF_FFFFu32 }
+    ERROR_SUCCESS
+}
+
+priv fn pkg_add_impl(
+    mut st: SechostCfgmgrState,
+    inf_raw: str,
+    media_raw: Option<str>,
+    out_path_va: u64,
+    out_len_va: u64,
+    cap: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let inf_root = pkg_inf_root()
+    let store_root = pkg_store_root()
+    let repo_root = pkg_repo_root()
+    let brc = SechostCfgmgrHost.pkg_check_store_boundaries(inf_root, store_root)
+    if brc != ERROR_SUCCESS { return brc }
+    let full_inf = match (try pkg_validate_guest_c_path(inf_raw, false)) {
+        .Ok(p) => move p
+        .Err(e) => return e.code
+    }
+    let .Some(sl) = str_rfind_byte(full_inf, 0x5Cu8) else { return ERROR_INVALID_PARAMETER }
+    let inf_leaf = str_slice_owned(full_inf, sl + 1u64, full_inf.len())
+    if !pkg_is_inf_leaf(inf_leaf) { return ERROR_INVALID_PARAMETER }
+
+    if media_raw is .Some(m) && !m.is_empty() {
+        match (try pkg_open_existing_dir(m, true)) {
+            .Ok((_, mfd)) => SechostCfgmgrHost.pkg_close_dir(mfd)
+            .Err(e) => return if e.code == ERROR_FILE_NOT_FOUND { ERROR_PATH_NOT_FOUND } else { e.code }
+        }
+    }
+
+    let (vroot, inf_bytes) = match (try pkg_read_c_snapshot(full_inf, PKG_MAX_INF_BYTES)) {
+        .Ok(pair) => move pair
+        .Err(e) => return e.code
+    }
+    let parsed = match (try ParsedPkgInf.parse(inf_bytes.view_of())) {
+        .Ok(p) => move p
+        .Err(e) => return e.code
+    }
+    if parsed.has_catalog_directive() { return ERROR_NOT_SUPPORTED }
+    let host_hwids = match (try pkg_collect_host_hwids()) {
+        .Ok(h) => move h
+        .Err(e) => return e.code
+    }
+    match (try parsed.targets_host_device(host_hwids)) {
+        .Ok(true) => return ERROR_ACCESS_DENIED
+        .Ok(false) => {}
+        .Err(e) => return e.code
+    }
+
+    let leaf_lower = ascii_to_lower(inf_leaf)
+    let hash = pkg_fnv1a_64_hash(ARCH_AMD64, leaf_lower, inf_bytes.view_of())
+
+    let existing_staged: Vec<StagedHit> = match (try pkg_open_existing_dir(repo_root, false)) {
+        .Ok((rv, rfd)) => {
+            if rv.canon_root != vroot.canon_root || rv.dev != vroot.dev {
+                SechostCfgmgrHost.pkg_close_dir(rfd)
+                return ERROR_ACCESS_DENIED
+            }
+            let h = match (try pkg_scan_staged(vroot.dev, vroot.canon_root, rfd, inf_bytes.view_of())) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    SechostCfgmgrHost.pkg_close_dir(rfd)
+                    return e.code
+                }
+            }
+            SechostCfgmgrHost.pkg_close_dir(rfd)
+            move h
+        }
+        .Err(e) => {
+            if e.code == ERROR_FILE_NOT_FOUND { Vec.new() } else { return e.code }
+        }
+    }
+
+    let existing_pub: Vec<PubHit> = Vec.new()
+    let inbox_conflict = false
+    match (try pkg_open_existing_dir(inf_root, false)) {
+        .Ok((iv, ifd)) => {
+            if iv.canon_root != vroot.canon_root || iv.dev != vroot.dev {
+                SechostCfgmgrHost.pkg_close_dir(ifd)
+                return ERROR_ACCESS_DENIED
+            }
+            existing_pub = match (try pkg_scan_published_oem(vroot.dev, vroot.canon_root, ifd, inf_bytes.view_of())) {
+                .Ok(v) => move v
+                .Err(e) => {
+                    SechostCfgmgrHost.pkg_close_dir(ifd)
+                    return e.code
+                }
+            }
+            inbox_conflict = match (try pkg_has_inbox_match(vroot.dev, vroot.canon_root, ifd, inf_leaf, inf_bytes.view_of())) {
+                .Ok(b) => b
+                .Err(e) => {
+                    SechostCfgmgrHost.pkg_close_dir(ifd)
+                    return e.code
+                }
+            }
+            SechostCfgmgrHost.pkg_close_dir(ifd)
+        }
+        .Err(e) => {
+            if e.code != ERROR_FILE_NOT_FOUND { return e.code }
+        }
+    }
+    if inbox_conflict { return ERROR_ACCESS_DENIED }
+
+    if !existing_staged.is_empty() || !existing_pub.is_empty() {
+        if existing_staged.len() != 1u64 || existing_pub.len() != 1u64 { return ERROR_ACCESS_DENIED }
+        let stg = existing_staged[0u64]
+        let ph = existing_pub[0u64]
+        if stg.entry_count != 1u64 || !ascii_eq_ci(stg.leaf, inf_leaf) { return ERROR_ACCESS_DENIED }
+        let is_owned = for i in 0u64..st.owned_packages.len() {
+            let rec = st.owned_packages[i]
+            if rec.vroot_canon == vroot.canon_root && rec.dir_dev == stg.dir_dev && rec.dir_ino == stg.dir_ino
+                && rec.inf_dev == stg.inf_dev && rec.inf_ino == stg.inf_ino
+                && rec.oem_dev == ph.dev && rec.oem_ino == ph.ino
+                && ascii_eq_ci(rec.oem_leaf, ph.oem_leaf)
+                && ascii_eq_ci(rec.staged_guest_inf, stg.guest_inf)
+                && rec.inf_hash == hash && rec.inf_len == inf_bytes.len()
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !is_owned { return ERROR_ACCESS_DENIED }
+        let vrc = SechostCfgmgrHost.setup_verify_staged_inf(stg.guest_inf, ph.oem_leaf)
+        if vrc != ERROR_SUCCESS { return vrc }
+        return pkg_write_out_path(out_path_va, out_len_va, cap, stg.guest_inf)
+    }
+
+    let predicted = repo_root.clone()
+    predicted.push("\\")
+    predicted.push(leaf_lower)
+    predicted.push("_amd64_")
+    predicted.push(format_u64_hex(hash, 16u64))
+    predicted.push("\\")
+    predicted.push(leaf_lower)
+    let pred_need = win32_rt_base.utf16_code_unit_len(predicted) + 1u64
+    if pred_need > PKG_MAX_PATH_UNITS { return ERROR_FILENAME_EXCED_RANGE }
+    if pred_need > cap { return ERROR_INSUFFICIENT_BUFFER }
+    if !mem_accessible(out_path_va, pred_need * 2u64, true) { return 0xFFFF_FFFFu32 }
+
+    let repo_dir = match (try SechostCfgmgrHost.pkg_ensure_shared_dir(repo_root)) {
+        .Ok(d) => move d
+        .Err(e) => return e.code
+    }
+    if repo_dir.dev != vroot.dev {
+        SechostCfgmgrHost.pkg_close_dir(repo_dir.dir_fd)
+        return ERROR_ACCESS_DENIED
+    }
+
+    let pkg_dir_name = ""
+    let pkg_dir_fd = 0u64
+    let dir_dev = 0u64
+    let dir_ino = 0u64
+    let created_dir = for salt in 0u64..64u64 {
+        let cand = leaf_lower.clone()
+        cand.push("_amd64_")
+        cand.push(format_u64_hex(wrap_add_u64(hash, salt), 16u64))
+        match (try SechostCfgmgrHost.pkg_create_dir_exclusive(repo_dir.dir_fd, cand, vroot.dev, vroot.canon_root)) {
+            .Ok(d) => {
+                pkg_dir_name = move cand
+                pkg_dir_fd = d.dir_fd
+                dir_dev = d.dev
+                dir_ino = d.ino
+                break true
+            }
+            .Err(e) => {
+                if e.code == ERROR_ALREADY_EXISTS { continue }
+                SechostCfgmgrHost.pkg_close_dir(repo_dir.dir_fd)
+                return e.code
+            }
+        }
+    } else {
+        false
+    }
+    if !created_dir {
+        SechostCfgmgrHost.pkg_close_dir(repo_dir.dir_fd)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+
+    let (inf_dev, inf_ino) = match (try SechostCfgmgrHost.pkg_write_file_exclusive(pkg_dir_fd, leaf_lower, inf_bytes.view_of(), vroot.dev, vroot.canon_root)) {
+        .Ok(di) => di
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(pkg_dir_fd)
+            let _ = SechostCfgmgrHost.pkg_rmdir_verified(repo_dir.dir_fd, pkg_dir_name, dir_dev, dir_ino, vroot.dev, vroot.canon_root)
+            SechostCfgmgrHost.pkg_close_dir(repo_dir.dir_fd)
+            return e.code
+        }
+    }
+
+    let infs_dir = match (try SechostCfgmgrHost.pkg_ensure_shared_dir(inf_root)) {
+        .Ok(d) => move d
+        .Err(e) => {
+            let _ = SechostCfgmgrHost.pkg_unlink_verified(pkg_dir_fd, leaf_lower, inf_dev, inf_ino, vroot.dev, vroot.canon_root)
+            SechostCfgmgrHost.pkg_close_dir(pkg_dir_fd)
+            let _ = SechostCfgmgrHost.pkg_rmdir_verified(repo_dir.dir_fd, pkg_dir_name, dir_dev, dir_ino, vroot.dev, vroot.canon_root)
+            SechostCfgmgrHost.pkg_close_dir(repo_dir.dir_fd)
+            return e.code
+        }
+    }
+
+    let oem_leaf = ""
+    let oem_dev = 0u64
+    let oem_ino = 0u64
+    let published = false
+    for n in 0u64..PKG_MAX_OEM_INDEX {
+        let cand = "oem"
+        std.text.push_u64(mut cand, n)
+        cand.push(".inf")
+        match (try SechostCfgmgrHost.pkg_write_file_exclusive(infs_dir.dir_fd, cand, inf_bytes.view_of(), vroot.dev, vroot.canon_root)) {
+            .Ok(di) => {
+                oem_leaf = move cand
+                oem_dev = di.0
+                oem_ino = di.1
+                published = true
+                break
+            }
+            .Err(e) => {
+                if e.code == ERROR_ALREADY_EXISTS { continue }
+                break
+            }
+        }
+    }
+    if !published {
+        SechostCfgmgrHost.pkg_close_dir(infs_dir.dir_fd)
+        let _ = SechostCfgmgrHost.pkg_unlink_verified(pkg_dir_fd, leaf_lower, inf_dev, inf_ino, vroot.dev, vroot.canon_root)
+        SechostCfgmgrHost.pkg_close_dir(pkg_dir_fd)
+        let _ = SechostCfgmgrHost.pkg_rmdir_verified(repo_dir.dir_fd, pkg_dir_name, dir_dev, dir_ino, vroot.dev, vroot.canon_root)
+        SechostCfgmgrHost.pkg_close_dir(repo_dir.dir_fd)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+
+    let staged_guest = repo_root.clone()
+    staged_guest.push("\\")
+    staged_guest.push(pkg_dir_name)
+    staged_guest.push("\\")
+    staged_guest.push(leaf_lower)
+
+    let vrc = SechostCfgmgrHost.setup_verify_staged_inf(staged_guest, oem_leaf)
+    let wrc = if vrc == ERROR_SUCCESS {
+        pkg_write_out_path(out_path_va, out_len_va, cap, staged_guest)
+    } else {
+        vrc
+    }
+    if wrc != ERROR_SUCCESS {
+        let _ = SechostCfgmgrHost.pkg_unlink_verified(infs_dir.dir_fd, oem_leaf, oem_dev, oem_ino, vroot.dev, vroot.canon_root)
+        SechostCfgmgrHost.pkg_close_dir(infs_dir.dir_fd)
+        let _ = SechostCfgmgrHost.pkg_unlink_verified(pkg_dir_fd, leaf_lower, inf_dev, inf_ino, vroot.dev, vroot.canon_root)
+        SechostCfgmgrHost.pkg_close_dir(pkg_dir_fd)
+        let _ = SechostCfgmgrHost.pkg_rmdir_verified(repo_dir.dir_fd, pkg_dir_name, dir_dev, dir_ino, vroot.dev, vroot.canon_root)
+        SechostCfgmgrHost.pkg_close_dir(repo_dir.dir_fd)
+        return wrc
+    }
+
+    SechostCfgmgrHost.pkg_close_dir(infs_dir.dir_fd)
+    SechostCfgmgrHost.pkg_close_dir(pkg_dir_fd)
+    SechostCfgmgrHost.pkg_close_dir(repo_dir.dir_fd)
+    st.owned_packages.push(OwnedPackage {
+        vroot_canon: move vroot.canon_root
+        staged_guest_inf: move staged_guest
+        pkg_dir_name: move pkg_dir_name
+        staged_leaf: move leaf_lower
+        oem_leaf: move oem_leaf
+        dir_dev
+        dir_ino
+        inf_dev
+        inf_ino
+        oem_dev
+        oem_ino
+        inf_hash: hash
+        inf_len: inf_bytes.len()
+    })
+    ERROR_SUCCESS
+}
+
+priv fn pkg_remove_owned_at(mut list: Vec<OwnedPackage>, idx: u64) {
+    let tail: Vec<OwnedPackage> = Vec.new()
+    while list.len() > idx + 1u64 {
+        if (try list.pop()) is .Ok(item) {
+            tail.push(move item)
+        } else {
+            break
+        }
+    }
+    if (try list.pop()).is_err() { return }
+    while !tail.is_empty() {
+        if (try tail.pop()) is .Ok(item) {
+            list.push(move item)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pkg_delete_impl(
+    mut st: SechostCfgmgrState,
+    target_raw: str,
+    flags: u32,
+) -> u32 needs { SechostCfgmgrHost } {
+    if target_raw.is_empty() { return ERROR_FILE_NOT_FOUND }
+    if str_contains_byte(target_raw, 0x2Fu8) || str_contains_byte(target_raw, 0x25u8) || target_raw.byte(0u64) == 0x5Cu8 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let inf_root = pkg_inf_root()
+    let store_root = pkg_store_root()
+    let repo_root = pkg_repo_root()
+    let brc = SechostCfgmgrHost.pkg_check_store_boundaries(inf_root, store_root)
+    if brc != ERROR_SUCCESS { return brc }
+
+    let is_oem = false
+    let oem_name = ""
+    let full_staged = ""
+    let pkg_dir_q = ""
+    let leaf_q = ""
+    if !str_contains_byte(target_raw, 0x5Cu8) && !str_contains_byte(target_raw, 0x3Au8) {
+        if !pkg_is_valid_component(target_raw) { return ERROR_INVALID_PARAMETER }
+        if !pkg_is_oem_published_leaf(target_raw) {
+            let probe = inf_root.clone()
+            probe.push("\\")
+            probe.push(target_raw)
+            if (try pkg_read_c_snapshot(probe, PKG_MAX_INF_BYTES)) is .Err(e) { return e.code }
+            return ERROR_NOT_AN_INSTALLED_OEM_INF
+        }
+        is_oem = true
+        oem_name = target_raw.clone()
+    } else {
+        let full = match (try pkg_validate_guest_c_path(target_raw, false)) {
+            .Ok(p) => move p
+            .Err(e) => return e.code
+        }
+        let .Some(sl) = str_rfind_byte(full, 0x5Cu8) else { return ERROR_INVALID_PARAMETER }
+        let parent = str_slice_owned(full, 0u64, sl)
+        let leaf = str_slice_owned(full, sl + 1u64, full.len())
+        if !pkg_is_inf_leaf(leaf) { return ERROR_INVALID_PARAMETER }
+        if ascii_eq_ci(parent, inf_root) {
+            if !pkg_is_oem_published_leaf(leaf) {
+                if (try pkg_read_c_snapshot(full, PKG_MAX_INF_BYTES)) is .Err(e) { return e.code }
+                return ERROR_NOT_AN_INSTALLED_OEM_INF
+            }
+            is_oem = true
+            oem_name = move leaf
+        } else {
+            let .Some(gsl) = str_rfind_byte(parent, 0x5Cu8) else { return ERROR_FILE_NOT_FOUND }
+            let gp = str_slice_owned(parent, 0u64, gsl)
+            let dname = str_slice_owned(parent, gsl + 1u64, parent.len())
+            if !ascii_eq_ci(gp, repo_root) || !pkg_is_amd64_package_dir(dname, leaf) {
+                return ERROR_FILE_NOT_FOUND
+            }
+            full_staged = move full
+            pkg_dir_q = move dname
+            leaf_q = move leaf
+        }
+    }
+
+    let (vroot, infs_fd) = match (try pkg_open_existing_dir(inf_root, false)) {
+        .Ok(v) => move v
+        .Err(e) => return e.code
+    }
+    let (rv, repo_fd) = match (try pkg_open_existing_dir(repo_root, false)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+    if rv.canon_root != vroot.canon_root || rv.dev != vroot.dev {
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return ERROR_ACCESS_DENIED
+    }
+
+    let tgt_rd = if is_oem {
+        match (try SechostCfgmgrHost.pkg_read_file(infs_fd, oem_name, PKG_MAX_INF_BYTES, vroot.dev, vroot.canon_root)) {
+            .Ok(r) => move r
+            .Err(e) => {
+                SechostCfgmgrHost.pkg_close_dir(repo_fd)
+                SechostCfgmgrHost.pkg_close_dir(infs_fd)
+                return e.code
+            }
+        }
+    } else {
+        let pdir = match (try SechostCfgmgrHost.pkg_open_child_dir(repo_fd, pkg_dir_q, vroot.dev, vroot.canon_root)) {
+            .Ok(d) => move d
+            .Err(e) => {
+                SechostCfgmgrHost.pkg_close_dir(repo_fd)
+                SechostCfgmgrHost.pkg_close_dir(infs_fd)
+                return e.code
+            }
+        }
+        let r = match (try SechostCfgmgrHost.pkg_read_file(pdir.dir_fd, leaf_q, PKG_MAX_INF_BYTES, vroot.dev, vroot.canon_root)) {
+            .Ok(v) => move v
+            .Err(e) => {
+                SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+                SechostCfgmgrHost.pkg_close_dir(repo_fd)
+                SechostCfgmgrHost.pkg_close_dir(infs_fd)
+                return e.code
+            }
+        }
+        SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+        move r
+    }
+
+    let parsed = match (try ParsedPkgInf.parse(tgt_rd.data.view_of())) {
+        .Ok(p) => move p
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+    if parsed.has_catalog_directive() {
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return ERROR_NOT_SUPPORTED
+    }
+
+    let found_idx: Option<u64> = .None
+    for i in 0u64..st.owned_packages.len() {
+        let rec = st.owned_packages[i]
+        if rec.vroot_canon != vroot.canon_root || rec.inf_len != tgt_rd.data.len() { continue }
+        let matched = if is_oem {
+            ascii_eq_ci(rec.oem_leaf, oem_name) && rec.oem_dev == tgt_rd.dev && rec.oem_ino == tgt_rd.ino
+        } else {
+            ascii_eq_ci(rec.staged_guest_inf, full_staged) && rec.inf_dev == tgt_rd.dev && rec.inf_ino == tgt_rd.ino
+        }
+        if matched {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(oidx) = found_idx else {
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return ERROR_ACCESS_DENIED
+    }
+    let rec_pkg_dir = st.owned_packages[oidx].pkg_dir_name.clone()
+    let rec_staged_leaf = st.owned_packages[oidx].staged_leaf.clone()
+    let rec_oem_leaf = st.owned_packages[oidx].oem_leaf.clone()
+    let rec_staged_guest = st.owned_packages[oidx].staged_guest_inf.clone()
+    let rec_dir_dev = st.owned_packages[oidx].dir_dev
+    let rec_dir_ino = st.owned_packages[oidx].dir_ino
+    let rec_inf_dev = st.owned_packages[oidx].inf_dev
+    let rec_inf_ino = st.owned_packages[oidx].inf_ino
+    let rec_oem_dev = st.owned_packages[oidx].oem_dev
+    let rec_oem_ino = st.owned_packages[oidx].oem_ino
+
+    let pdir = match (try SechostCfgmgrHost.pkg_open_child_dir(repo_fd, rec_pkg_dir, vroot.dev, vroot.canon_root)) {
+        .Ok(d) => move d
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+    if pdir.dev != rec_dir_dev || pdir.ino != rec_dir_ino {
+        SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return ERROR_ACCESS_DENIED
+    }
+    let srd = match (try SechostCfgmgrHost.pkg_read_file(pdir.dir_fd, rec_staged_leaf, PKG_MAX_INF_BYTES, vroot.dev, vroot.canon_root)) {
+        .Ok(r) => move r
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+    if srd.dev != rec_inf_dev || srd.ino != rec_inf_ino || !bytes_eq(srd.data.view_of(), tgt_rd.data.view_of()) {
+        SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return ERROR_ACCESS_DENIED
+    }
+    let ord = match (try SechostCfgmgrHost.pkg_read_file(infs_fd, rec_oem_leaf, PKG_MAX_INF_BYTES, vroot.dev, vroot.canon_root)) {
+        .Ok(r) => move r
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+    if ord.dev != rec_oem_dev || ord.ino != rec_oem_ino || !bytes_eq(ord.data.view_of(), tgt_rd.data.view_of()) {
+        SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return ERROR_ACCESS_DENIED
+    }
+
+    let sh = match (try pkg_scan_staged(vroot.dev, vroot.canon_root, repo_fd, tgt_rd.data.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+    if sh.len() != 1u64 || sh[0u64].dir_dev != rec_dir_dev || sh[0u64].dir_ino != rec_dir_ino {
+        SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return ERROR_INVALID_DATA
+    }
+    let ph = match (try pkg_scan_published_oem(vroot.dev, vroot.canon_root, infs_fd, tgt_rd.data.view_of())) {
+        .Ok(v) => move v
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+    if ph.len() != 1u64 || ph[0u64].dev != rec_oem_dev || ph[0u64].ino != rec_oem_ino {
+        SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return ERROR_ACCESS_DENIED
+    }
+    match (try pkg_has_inbox_match(vroot.dev, vroot.canon_root, infs_fd, rec_staged_leaf, tgt_rd.data.view_of())) {
+        .Ok(true) => {
+            SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return ERROR_ACCESS_DENIED
+        }
+        .Ok(false) => {}
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+
+    match (try pkg_check_device_usage(ord.actual_name, rec_staged_guest)) {
+        .Ok(2u32) => {
+            SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return ERROR_ACCESS_DENIED
+        }
+        .Ok(1u32) => {
+            if (flags & SUOI_FORCEDELETE) == 0u32 {
+                SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+                SechostCfgmgrHost.pkg_close_dir(repo_fd)
+                SechostCfgmgrHost.pkg_close_dir(infs_fd)
+                return ERROR_INF_IN_USE_BY_DEVICES
+            }
+        }
+        .Ok(_) => {}
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+
+    let entries = match (try SechostCfgmgrHost.pkg_list_dir(pdir.dir_fd, PKG_MAX_SCAN_ENTRIES)) {
+        .Ok(e) => move e
+        .Err(e) => {
+            SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+            SechostCfgmgrHost.pkg_close_dir(repo_fd)
+            SechostCfgmgrHost.pkg_close_dir(infs_fd)
+            return e.code
+        }
+    }
+    if entries.len() != 1u64 || !ascii_eq_ci(entries[0u64], srd.actual_name) {
+        SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return ERROR_DIR_NOT_EMPTY
+    }
+
+    let u1 = SechostCfgmgrHost.pkg_unlink_verified(pdir.dir_fd, srd.actual_name, srd.dev, srd.ino, vroot.dev, vroot.canon_root)
+    if u1 != ERROR_SUCCESS {
+        SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return u1
+    }
+    let r1 = SechostCfgmgrHost.pkg_rmdir_verified(repo_fd, pdir.actual_name, pdir.dev, pdir.ino, vroot.dev, vroot.canon_root)
+    if r1 != ERROR_SUCCESS {
+        if (try SechostCfgmgrHost.pkg_write_file_exclusive(pdir.dir_fd, srd.actual_name, tgt_rd.data.view_of(), vroot.dev, vroot.canon_root)) is .Ok(di) {
+            st.owned_packages[oidx].inf_dev = di.0
+            st.owned_packages[oidx].inf_ino = di.1
+        }
+        SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return r1
+    }
+    SechostCfgmgrHost.pkg_close_dir(pdir.dir_fd)
+    let u2 = SechostCfgmgrHost.pkg_unlink_verified(infs_fd, ord.actual_name, ord.dev, ord.ino, vroot.dev, vroot.canon_root)
+    if u2 != ERROR_SUCCESS {
+        if (try SechostCfgmgrHost.pkg_create_dir_exclusive(repo_fd, pdir.actual_name, vroot.dev, vroot.canon_root)) is .Ok(rd_dir) {
+            st.owned_packages[oidx].dir_dev = rd_dir.dev
+            st.owned_packages[oidx].dir_ino = rd_dir.ino
+            if (try SechostCfgmgrHost.pkg_write_file_exclusive(rd_dir.dir_fd, srd.actual_name, tgt_rd.data.view_of(), vroot.dev, vroot.canon_root)) is .Ok(di) {
+                st.owned_packages[oidx].inf_dev = di.0
+                st.owned_packages[oidx].inf_ino = di.1
+            }
+            SechostCfgmgrHost.pkg_close_dir(rd_dir.dir_fd)
+        }
+        SechostCfgmgrHost.pkg_close_dir(repo_fd)
+        SechostCfgmgrHost.pkg_close_dir(infs_fd)
+        return u2
+    }
+    SechostCfgmgrHost.pkg_close_dir(repo_fd)
+    SechostCfgmgrHost.pkg_close_dir(infs_fd)
+    pkg_remove_owned_at(mut st.owned_packages, oidx)
+    ERROR_SUCCESS
+}
+
+/// `CM_Add_Driver_PackageW(...) -> CONFIGRET`.
+pub fn op_cm_add_driver_package_w(
+    mut st: SechostCfgmgrState,
+    driver_inf_va: u64,
+    media_loc_va: u64,
+    arch: u16,
+    client_desktop_va: u64,
+    _log_token: u64,
+    out_path_va: u64,
+    out_len_va: u64,
+    add_status_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let saved = get_err()
+    let cr = pkg_add_entry(mut st, driver_inf_va, media_loc_va, arch, client_desktop_va, out_path_va, out_len_va, add_status_va, flags)
+    set_err(saved)
+    cr
+}
+
+priv fn pkg_add_entry(
+    mut st: SechostCfgmgrState,
+    driver_inf_va: u64,
+    media_loc_va: u64,
+    arch: u16,
+    client_desktop_va: u64,
+    out_path_va: u64,
+    out_len_va: u64,
+    add_status_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if driver_inf_va == 0u64 || out_len_va == 0u64 || out_path_va == 0u64 || add_status_va == 0u64 {
+        return CR_INVALID_POINTER
+    }
+    if !mem_accessible(out_len_va, 4u64, true) { return CR_FAILURE }
+    let .Some(cap32) = guest_read_u32(out_len_va) else { return CR_FAILURE }
+    let cap = cap32.to_u64()
+    if cap < PKG_MAX_PATH_UNITS { return CR_BUFFER_SMALL }
+    if !guest_write_u32(out_len_va, 0u32) { return CR_FAILURE }
+    if !pkg_is_valid_arch(arch) { return CR_INVALID_DATA }
+    if !guest_io_write_u32(add_status_va, ERROR_SUCCESS) { return CR_FAILURE }
+    if !mem_accessible(out_path_va, 2u64, true) || !guest_write_u16(out_path_va, 0u16) {
+        return CR_FAILURE
+    }
+    let inf_path = match (try guest_read_wide_units(driver_inf_va, PKG_MAX_PATH_UNITS)) {
+        .Ok(u) => wide_units_to_str_lossy(u.view_of())
+        .Err(e) => {
+            if e.code == ERROR_INSUFFICIENT_BUFFER {
+                return if guest_io_write_u32(add_status_va, ERROR_INVALID_DATA) { CR_SUCCESS } else { CR_FAILURE }
+            }
+            return CR_FAILURE
+        }
+    }
+    let media_loc: Option<str> = if media_loc_va == 0u64 {
+        .None
+    } else {
+        match (try guest_read_wide_units(media_loc_va, PKG_MAX_MEDIA_UNITS)) {
+            .Ok(u) => .Some(wide_units_to_str_lossy(u.view_of()))
+            .Err(e) => {
+                if e.code == ERROR_INSUFFICIENT_BUFFER {
+                    return if guest_io_write_u32(add_status_va, ERROR_INVALID_DATA) { CR_SUCCESS } else { CR_FAILURE }
+                }
+                return CR_FAILURE
+            }
+        }
+    }
+    if client_desktop_va != 0u64 {
+        if (try guest_read_wide_units(client_desktop_va, PKG_MAX_PATH_UNITS)) is .Err(e) {
+            if e.code == ERROR_INSUFFICIENT_BUFFER {
+                return if guest_io_write_u32(add_status_va, ERROR_INVALID_DATA) { CR_SUCCESS } else { CR_FAILURE }
+            }
+            return CR_FAILURE
+        }
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ PKG_KNOWN_ADD_FLAGS)) != 0u32 {
+        return if guest_io_write_u32(add_status_va, ERROR_INVALID_FLAGS) { CR_SUCCESS } else { CR_FAILURE }
+    }
+    if flags != 0u32 {
+        return if guest_io_write_u32(add_status_va, ERROR_NOT_SUPPORTED) { CR_SUCCESS } else { CR_FAILURE }
+    }
+    if arch != ARCH_AMD64 {
+        return if guest_io_write_u32(add_status_va, ERROR_NOT_SUPPORTED) { CR_SUCCESS } else { CR_FAILURE }
+    }
+    let status = pkg_add_impl(mut st, inf_path, media_loc, out_path_va, out_len_va, cap)
+    if status == 0xFFFF_FFFFu32 { return CR_FAILURE }
+    if guest_io_write_u32(add_status_va, status) { CR_SUCCESS } else { CR_FAILURE }
+}
+
+/// `CM_Add_Driver_Package_ExW(..., machine) -> CONFIGRET`.
+pub fn op_cm_add_driver_package_ex_w(
+    mut st: SechostCfgmgrState,
+    driver_inf_va: u64,
+    media_loc_va: u64,
+    arch: u16,
+    client_desktop_va: u64,
+    log_token: u64,
+    out_path_va: u64,
+    out_len_va: u64,
+    add_status_va: u64,
+    flags: u32,
+    machine: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if !SechostCfgmgrHost.cm_local_machine(machine) { return CR_INVALID_POINTER }
+    op_cm_add_driver_package_w(mut st, driver_inf_va, media_loc_va, arch, client_desktop_va, log_token, out_path_va, out_len_va, add_status_va, flags)
+}
+
+/// `CM_Delete_Driver_PackageW(driver_inf, client_desktop, log_token, delete_status, flags) -> CONFIGRET`.
+pub fn op_cm_delete_driver_package_w(
+    mut st: SechostCfgmgrState,
+    driver_inf_va: u64,
+    client_desktop_va: u64,
+    _log_token: u64,
+    delete_status_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let saved = get_err()
+    let cr = pkg_del_entry(mut st, driver_inf_va, client_desktop_va, delete_status_va, flags)
+    set_err(saved)
+    cr
+}
+
+priv fn pkg_del_entry(
+    mut st: SechostCfgmgrState,
+    driver_inf_va: u64,
+    client_desktop_va: u64,
+    delete_status_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if driver_inf_va == 0u64 || delete_status_va == 0u64 { return CR_INVALID_POINTER }
+    if !guest_io_write_u32(delete_status_va, ERROR_SUCCESS) { return CR_FAILURE }
+    let target = match (try guest_read_wide_units(driver_inf_va, PKG_MAX_PATH_UNITS)) {
+        .Ok(u) => wide_units_to_str_lossy(u.view_of())
+        .Err(e) => {
+            if e.code == ERROR_INSUFFICIENT_BUFFER {
+                return if guest_io_write_u32(delete_status_va, ERROR_INVALID_DATA) { CR_SUCCESS } else { CR_FAILURE }
+            }
+            return CR_FAILURE
+        }
+    }
+    if client_desktop_va != 0u64 {
+        if (try guest_read_wide_units(client_desktop_va, PKG_MAX_PATH_UNITS)) is .Err(e) {
+            if e.code == ERROR_INSUFFICIENT_BUFFER {
+                return if guest_io_write_u32(delete_status_va, ERROR_INVALID_DATA) { CR_SUCCESS } else { CR_FAILURE }
+            }
+            return CR_FAILURE
+        }
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ SUOI_FORCEDELETE)) != 0u32 {
+        return if guest_io_write_u32(delete_status_va, ERROR_INVALID_FLAGS) { CR_SUCCESS } else { CR_FAILURE }
+    }
+    let status = pkg_delete_impl(mut st, target, flags)
+    if guest_io_write_u32(delete_status_va, status) { CR_SUCCESS } else { CR_FAILURE }
+}
+
+/// `CM_Delete_Driver_Package_ExW(..., machine) -> CONFIGRET`.
+pub fn op_cm_delete_driver_package_ex_w(
+    mut st: SechostCfgmgrState,
+    driver_inf_va: u64,
+    client_desktop_va: u64,
+    log_token: u64,
+    delete_status_va: u64,
+    flags: u32,
+    machine: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if !SechostCfgmgrHost.cm_local_machine(machine) { return CR_INVALID_POINTER }
+    op_cm_delete_driver_package_w(mut st, driver_inf_va, client_desktop_va, log_token, delete_status_va, flags)
+}

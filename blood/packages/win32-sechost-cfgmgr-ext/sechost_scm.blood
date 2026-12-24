@@ -1,0 +1,1140 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/sechost/{sc54,svc110}.rs.
+// Copyright (C) 2026 Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `sechost.dll` SCM/PnP internal and user-service exports (`13` functions):
+/// `CreateServiceEx`, `I_ScRpcBindA`, `I_ScRpcBindW`,
+/// `QueryUserServiceNameForContext`, `QueryUserServiceName`,
+/// `QueryLocalUserServiceName`, `I_ScQueryServiceConfig`,
+/// `I_ScValidatePnPService`, `I_ScSendPnPMessage`,
+/// `I_ScBroadcastServiceControlMessage`, `I_ScSendTSMessage`,
+/// `I_ScRegisterPreshutdownRestart`, and `I_ScReparseServiceDatabase`.
+namespace win32_sechost_cfgmgr_ext
+
+// ---------------------------------------------------------------------------
+// Shared SCM helpers (`sc54.rs` + `svc110.rs`)
+// ---------------------------------------------------------------------------
+
+priv const SC_MANAGER_CONNECT: u32 = 0x0001u32
+priv const SC_MANAGER_ALL_ACCESS: u32 = 0x000F_003Fu32
+priv const SERVICE_QUERY_CONFIG: u32 = 0x0001u32
+priv const SERVICE_QUERY_STATUS: u32 = 0x0004u32
+priv const SERVICE_INTERROGATE: u32 = 0x0080u32
+priv const SERVICE_USER_DEFINED_CONTROL: u32 = 0x0100u32
+priv const READ_CONTROL: u32 = 0x0002_0000u32
+priv const SERVICE_ALL_ACCESS: u32 = 0x000F_01FFu32
+priv const SERVICE_WIN32: u32 = 0x0000_0030u32
+priv const SERVICE_USER_SERVICE: u32 = 0x0000_0040u32
+priv const SERVICE_USERSERVICE_INSTANCE: u32 = 0x0000_0080u32
+priv const SERVICE_TYPE_KNOWN_MASK: u32 = 0x0000_01FFu32
+priv const SERVICE_STOPPED: u32 = 1u32
+priv const SERVICE_RUNNING: u32 = 4u32
+priv const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFFu32
+priv const SERVICE_CTRL_DEVICEEVENT: u32 = 11u32
+priv const SERVICE_CTRL_HWPROFILECHANGE: u32 = 12u32
+priv const SERVICE_CTRL_POWEREVENT: u32 = 13u32
+priv const SERVICE_CTRL_SESSIONCHANGE: u32 = 14u32
+priv const SERVICE_CTRL_PRESHUTDOWN: u32 = 15u32
+priv const SERVICE_CTRL_USERMODEREBOOT: u32 = 0x21u32
+priv const ACCEPT_HWPROFILECHANGE: u32 = 0x0020u32
+priv const ACCEPT_POWEREVENT: u32 = 0x0040u32
+priv const ACCEPT_SESSIONCHANGE: u32 = 0x0080u32
+priv const ACCEPT_PRESHUTDOWN: u32 = 0x0100u32
+priv const ACCEPT_USER_LOGOFF: u32 = 0x1000u32
+priv const USER_SVC_MIN_CCH: u64 = 0x101u64
+priv const SCM_MAX_NAME_UNITS: u64 = 257u64
+priv const SCM_MAX_EVENT_DATA: u64 = 0x0010_0000u64
+priv const SCM_MAX_TABLE: u64 = 4096u64
+priv const SVC_GENERIC_MAPPING: [u32; 4] = [0x0002_008Du32, 0x0002_0002u32, 0x0002_0170u32, 0x000F_01FFu32]
+
+priv fn scm_read_multi_wide_opt(
+    va: u64,
+    max_units: u64,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if va == 0u64 { return .None }
+    let out: Vec<u16> = Vec.new()
+    let prev_zero = false
+    for i in 0u64..max_units {
+        let .Some(addr) = checked_add64(va, i * 2u64) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+        if !mem_accessible(addr, 2u64, false) { fail HostErr.of(ERROR_NOACCESS) }
+        let .Some(u) = guest_read_u16(addr) else { fail HostErr.of(ERROR_NOACCESS) }
+        out.push(u)
+        if u == 0u16 {
+            if i == 0u64 {
+                out.push(0u16)
+                return .Some(move out)
+            }
+            if prev_zero { return .Some(move out) }
+            prev_zero = true
+        } else {
+            prev_zero = false
+        }
+    }
+    fail HostErr.of(ERROR_INVALID_PARAMETER)
+}
+
+priv fn scm_read_opt_str(
+    va: u64,
+    max_units: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if va == 0u64 { return .None }
+    let u = guest_read_wide_units(va, max_units)?
+    .Some(wide_units_to_str_lossy(u.view_of()))
+}
+
+priv fn scm_is_local_machine(name: str) -> bool needs { SechostCfgmgrHost } {
+    if name.is_empty() { return true }
+    let stripped = if name.starts_with("\\\\") {
+        let rest = str_slice_owned(name, 2u64, name.len())
+        if rest.is_empty() { return false }
+        move rest
+    } else {
+        name.clone()
+    }
+    if ascii_eq_ci(stripped, "localhost") || stripped == "." { return true }
+    if ascii_eq_ci(stripped, SechostCfgmgrHost.computer_name()) { return true }
+    if stripped.len() <= 15u64 {
+        if SechostCfgmgrHost.computer_name_ex(0u32) is .Some(nb) && ascii_eq_ci(stripped, nb) {
+            return true
+        }
+    }
+    let no_dot = if !stripped.is_empty() && stripped.byte(stripped.len() - 1u64) == 0x2Eu8 {
+        str_slice_owned(stripped, 0u64, stripped.len() - 1u64)
+    } else {
+        stripped.clone()
+    }
+    if SechostCfgmgrHost.computer_name_ex(3u32) is .Some(fqdn) && ascii_eq_ci(no_dot, fqdn) {
+        return true
+    }
+    false
+}
+
+priv fn scm_format_user_service(template: [u16], context: u64) -> Vec<u16> {
+    let suffix = "_"
+    suffix.push(format_u64_hex(context, 1u64))
+    let out = clone_units(template)
+    push_str_as_units(mut out, suffix)
+    out
+}
+
+priv fn scm_fail_user_query(len_va: u64, code: u32) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let _ = guest_io_write_u32(len_va, USER_SVC_MIN_CCH.to_u32())
+    code
+}
+
+priv fn scm_resolve_user_service(
+    template: [u16],
+    sid_units: [u16],
+    session_id: u32,
+    out_va: u64,
+    cap: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let sid_str = wide_units_to_str_lossy(sid_units)
+    if parse_sid_string(sid_str).is_none() {
+        return scm_fail_user_query(len_va, ERROR_INVALID_PARAMETER)
+    }
+    let scm = match (try SechostCfgmgrHost.scm_open_manager(SC_MANAGER_CONNECT)) {
+        .Ok(h) => h
+        .Err(e) => return scm_fail_user_query(len_va, e.code)
+    }
+    let tname = wide_units_to_str_lossy(template)
+    let svc = match (try SechostCfgmgrHost.scm_open_service(scm, tname, SERVICE_QUERY_CONFIG)) {
+        .Ok(h) => h
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(scm)
+            return scm_fail_user_query(len_va, e.code)
+        }
+    }
+    let cfg = match (try SechostCfgmgrHost.scm_query_config(svc)) {
+        .Ok(c) => move c
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(svc)
+            SechostCfgmgrHost.scm_close(scm)
+            return scm_fail_user_query(len_va, e.code)
+        }
+    }
+    SechostCfgmgrHost.scm_close(svc)
+    SechostCfgmgrHost.scm_close(scm)
+    if (cfg.service_type & SERVICE_USER_SERVICE) == 0u32 || (cfg.service_type & SERVICE_USERSERVICE_INSTANCE) != 0u32 {
+        return scm_fail_user_query(len_va, ERROR_SERVICE_DOES_NOT_EXIST)
+    }
+    let id = match (try SechostCfgmgrHost.effective_token_identity()) {
+        .Ok(v) => move v
+        .Err(e) => return scm_fail_user_query(len_va, e.code)
+    }
+    if session_id != id.session_id || !wide_eq_ascii_ci(sid_units, id.sid_units.view_of()) || id.auth_id == 0u64 {
+        return scm_fail_user_query(len_va, ERROR_SERVICE_DOES_NOT_EXIST)
+    }
+    let formatted = scm_format_user_service(template, id.auth_id)
+    let needed = formatted.len() + 1u64
+    if needed > USER_SVC_MIN_CCH {
+        return scm_fail_user_query(len_va, ERROR_INVALID_NAME)
+    }
+    if cap < needed {
+        let _ = guest_io_write_u32(len_va, needed.to_u32())
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if !guest_write_wide_z(out_va, formatted.view_of()) {
+        return scm_fail_user_query(len_va, ERROR_NOACCESS)
+    }
+    let _ = guest_io_write_u32(len_va, needed.to_u32())
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `sc54.rs` exports (6)
+// ---------------------------------------------------------------------------
+
+/// `CreateServiceEx` (14 Win64 args) -> `SC_HANDLE`.
+pub fn op_create_service_ex(
+    scm: u64,
+    svc_name_va: u64,
+    disp_name_va: u64,
+    desired_access: u32,
+    service_type: u32,
+    start_type: u32,
+    error_control: u32,
+    bin_path_va: u64,
+    load_group_va: u64,
+    tag_id_va: u64,
+    deps_va: u64,
+    start_name_va: u64,
+    password_va: u64,
+    create_info_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if create_info_va != 0u64 {
+        let .Some(hdr) = guest_io_read_bytes(create_info_va, 4u64) else {
+            set_err(ERROR_NOACCESS)
+            return 0u64
+        }
+        let hv = hdr.view_of()
+        if hv[0u64] != 1u8 {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+        let arch = rd_u16_le(hv, 2u64) ?? 0xFFFFu16
+        if arch != 0x0000u16 && arch != 0x014Cu16 && arch != 0x8664u16 {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    if (service_type & (0xFFFF_FFFFu32 ^ SERVICE_TYPE_KNOWN_MASK)) != 0u32 || start_type > 4u32 || error_control > 3u32 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let svc_name = match (try guest_read_wide_units(svc_name_va, SCM_MAX_NAME_UNITS)) {
+        .Ok(u) => {
+            if u.is_empty() {
+                set_err(ERROR_INVALID_PARAMETER)
+                return 0u64
+            }
+            wide_units_to_str_lossy(u.view_of())
+        }
+        .Err(e) => {
+            set_err(if e.code == ERROR_INSUFFICIENT_BUFFER { ERROR_INVALID_NAME } else { e.code })
+            return 0u64
+        }
+    }
+    let disp = match (try scm_read_opt_str(disp_name_va, SCM_MAX_NAME_UNITS)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_err(if e.code == ERROR_INSUFFICIENT_BUFFER { ERROR_INVALID_NAME } else { e.code })
+            return 0u64
+        }
+    }
+    let bin = match (try scm_read_opt_str(bin_path_va, 4097u64)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_err(e.code)
+            return 0u64
+        }
+    }
+    let group = match (try scm_read_opt_str(load_group_va, SCM_MAX_NAME_UNITS)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_err(e.code)
+            return 0u64
+        }
+    }
+    if tag_id_va != 0u64 {
+        if !mem_accessible(tag_id_va, 4u64, true) {
+            set_err(ERROR_NOACCESS)
+            return 0u64
+        }
+        let empty_group = match group {
+            .Some(g) => g.is_empty()
+            .None => true
+        }
+        if empty_group {
+            set_err(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    let deps = match (try scm_read_multi_wide_opt(deps_va, 4096u64)) {
+        .Ok(v) => move v
+        .Err(e) => {
+            set_err(e.code)
+            return 0u64
+        }
+    }
+    if start_name_va != 0u64 || password_va != 0u64 {
+        set_err(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    match (try SechostCfgmgrHost.scm_create_service(
+        scm, svc_name, disp, desired_access, service_type, start_type, error_control,
+        bin, group, tag_id_va, deps,
+    )) {
+        .Ok(h) => h
+        .Err(e) => {
+            set_err(e.code)
+            0u64
+        }
+    }
+}
+
+/// `I_ScRpcBindA(machine_name) -> HANDLE`.
+pub fn op_i_sc_rpc_bind_a(machine_va: u64) -> u64 needs { SechostCfgmgrHost } {
+    if machine_va != 0u64 { return 0u64 }
+    SechostCfgmgrHost.rpc_bind_local_scm()
+}
+
+/// `I_ScRpcBindW(machine_name) -> HANDLE`.
+pub fn op_i_sc_rpc_bind_w(machine_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if machine_va != 0u64 {
+        let .Ok(u) = (try guest_read_wide_units(machine_va, 260u64)) else { return 0u64 }
+        let .Some(name) = wide_units_to_str_strict(u.view_of()) else { return 0u64 }
+        if !scm_is_local_machine(name) { return 0u64 }
+    }
+    SechostCfgmgrHost.rpc_bind_local_scm()
+}
+
+/// `QueryUserServiceNameForContext(template, context, service_name, len_ptr) -> DWORD`.
+pub fn op_query_user_service_name_for_context(
+    template_va: u64,
+    context: u64,
+    out_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if template_va == 0u64 || context == 0u64 || len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(cap32) = guest_io_read_u32(len_va) else { return ERROR_NOACCESS }
+    let cap = cap32.to_u64()
+    if !mem_accessible(len_va, 4u64, true) { return ERROR_NOACCESS }
+    if out_va == 0u64 {
+        if cap != 0u64 { return ERROR_INVALID_PARAMETER }
+        let _ = guest_write_u32(len_va, USER_SVC_MIN_CCH.to_u32())
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if cap < USER_SVC_MIN_CCH {
+        let _ = guest_write_u32(len_va, USER_SVC_MIN_CCH.to_u32())
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let tpl = match (try guest_read_wide_units(template_va, 4097u64)) {
+        .Ok(u) => move u
+        .Err(e) => return e.code
+    }
+    let formatted = scm_format_user_service(tpl.view_of(), context)
+    let total = formatted.len() + 1u64
+    if total > USER_SVC_MIN_CCH { return ERROR_INSUFFICIENT_BUFFER }
+    if !guest_write_wide_z(out_va, formatted.view_of()) { return ERROR_NOACCESS }
+    let _ = guest_write_u32(len_va, total.to_u32())
+    ERROR_SUCCESS
+}
+
+/// `QueryUserServiceName(template, user_sid_str, session_id, service_name, len_ptr) -> DWORD`.
+pub fn op_query_user_service_name(
+    template_va: u64,
+    sid_va: u64,
+    session_id: u32,
+    out_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(cap32) = guest_io_read_u32(len_va) else { return ERROR_NOACCESS }
+    let cap = cap32.to_u64()
+    if !mem_accessible(len_va, 4u64, true) { return ERROR_NOACCESS }
+    if template_va == 0u64 || sid_va == 0u64 || (out_va == 0u64 && cap != 0u64) {
+        return scm_fail_user_query(len_va, ERROR_INVALID_PARAMETER)
+    }
+    let tpl = match (try guest_read_wide_units(template_va, SCM_MAX_NAME_UNITS)) {
+        .Ok(u) => {
+            if u.is_empty() { return scm_fail_user_query(len_va, ERROR_INVALID_PARAMETER) }
+            move u
+        }
+        .Err(e) => return scm_fail_user_query(len_va, if e.code == ERROR_INSUFFICIENT_BUFFER { ERROR_INVALID_NAME } else { e.code })
+    }
+    let sid_u = match (try guest_read_wide_units(sid_va, 512u64)) {
+        .Ok(u) => {
+            if u.is_empty() { return scm_fail_user_query(len_va, ERROR_INVALID_PARAMETER) }
+            move u
+        }
+        .Err(e) => return scm_fail_user_query(len_va, e.code)
+    }
+    scm_resolve_user_service(tpl.view_of(), sid_u.view_of(), session_id, out_va, cap, len_va)
+}
+
+/// `QueryLocalUserServiceName(template, service_name, len_ptr) -> DWORD`.
+pub fn op_query_local_user_service_name(
+    template_va: u64,
+    out_va: u64,
+    len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if len_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(cap32) = guest_io_read_u32(len_va) else { return ERROR_NOACCESS }
+    let cap = cap32.to_u64()
+    if !mem_accessible(len_va, 4u64, true) { return ERROR_NOACCESS }
+    if template_va == 0u64 || (out_va == 0u64 && cap != 0u64) {
+        return scm_fail_user_query(len_va, ERROR_INVALID_PARAMETER)
+    }
+    let tpl = match (try guest_read_wide_units(template_va, SCM_MAX_NAME_UNITS)) {
+        .Ok(u) => {
+            if u.is_empty() { return scm_fail_user_query(len_va, ERROR_INVALID_PARAMETER) }
+            move u
+        }
+        .Err(e) => return scm_fail_user_query(len_va, if e.code == ERROR_INSUFFICIENT_BUFFER { ERROR_INVALID_NAME } else { e.code })
+    }
+    let id = match (try SechostCfgmgrHost.effective_token_identity()) {
+        .Ok(v) => move v
+        .Err(e) => return scm_fail_user_query(len_va, e.code)
+    }
+    scm_resolve_user_service(tpl.view_of(), id.sid_units.view_of(), id.session_id, out_va, cap, len_va)
+}
+
+// ---------------------------------------------------------------------------
+// `svc110.rs` exports (7; `I_ScSendTSMessage` shares `I_ScBroadcastServiceControlMessage`)
+// ---------------------------------------------------------------------------
+
+priv fn svc_read_valid_name(va: u64) -> str needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if va == 0u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let units = match (try guest_read_wide_units(va, SCM_MAX_NAME_UNITS)) {
+        .Ok(u) => move u
+        .Err(e) => fail if e.code == ERROR_INSUFFICIENT_BUFFER { HostErr.of(ERROR_INVALID_NAME) } else { e }
+    }
+    if units.is_empty() || units.len() > 256u64 { fail HostErr.of(ERROR_INVALID_NAME) }
+    for i in 0u64..units.len() {
+        if units[i] == 0x2Fu16 || units[i] == 0x5Cu16 { fail HostErr.of(ERROR_INVALID_NAME) }
+    }
+    wide_units_to_str_lossy(units.view_of())
+}
+
+priv fn svc_check_acl(svc: u64, desired: u32) -> u32 needs { SechostCfgmgrHost } {
+    let tok = match (try SechostCfgmgrHost.open_effective_impersonation_token()) {
+        .Ok(t) => t
+        .Err(e) => return e.code
+    }
+    let sd = match (try SechostCfgmgrHost.scm_query_security(svc, 0x7u32)) {
+        .Ok(b) => move b
+        .Err(e) => {
+            SechostCfgmgrHost.nt_close(tok)
+            return e.code
+        }
+    }
+    if sd.len() < 20u64 || sd.len() > 65_536u64 {
+        SechostCfgmgrHost.nt_close(tok)
+        return ERROR_ACCESS_DENIED
+    }
+    let ok = SechostCfgmgrHost.access_check_sd(sd.view_of(), tok, desired, SVC_GENERIC_MAPPING)
+    SechostCfgmgrHost.nt_close(tok)
+    if ok { ERROR_SUCCESS } else { ERROR_ACCESS_DENIED }
+}
+
+/// `I_ScQueryServiceConfig(h_service, info_level, pp_buf) -> DWORD`.
+pub fn op_i_sc_query_service_config(
+    mut st: SechostCfgmgrState,
+    h_service: u64,
+    info_level: u32,
+    out_pp: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if out_pp == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !mem_accessible(out_pp, 8u64, true) { return ERROR_NOACCESS }
+    if info_level == 1u32 {
+        let cfg = match (try SechostCfgmgrHost.scm_query_config(h_service)) {
+            .Ok(c) => move c
+            .Err(e) => return e.code
+        }
+        let d_u = if cfg.display_name.is_empty() { Vec.new() } else { str_to_wide_units(cfg.display_name) }
+        let desc_u = if cfg.description.is_empty() { Vec.new() } else { str_to_wide_units(cfg.description) }
+        let img_u = if cfg.image_path.is_empty() { Vec.new() } else { str_to_wide_units(cfg.image_path) }
+        let total: u64 = 24u64
+        if !d_u.is_empty() { total += (d_u.len() + 1u64) * 2u64 }
+        if !desc_u.is_empty() { total += (desc_u.len() + 1u64) * 2u64 }
+        if !img_u.is_empty() { total += (img_u.len() + 1u64) * 2u64 }
+        let raw = alloc_local_mem(mut st, total, true)
+        if raw == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+        let cursor = 24u64
+        if !d_u.is_empty() {
+            let _ = guest_write_u64(raw, raw + cursor)
+            let _ = guest_write_wide_z(raw + cursor, d_u.view_of())
+            cursor += (d_u.len() + 1u64) * 2u64
+        }
+        if !desc_u.is_empty() {
+            let _ = guest_write_u64(raw + 8u64, raw + cursor)
+            let _ = guest_write_wide_z(raw + cursor, desc_u.view_of())
+            cursor += (desc_u.len() + 1u64) * 2u64
+        }
+        if !img_u.is_empty() {
+            let _ = guest_write_u64(raw + 16u64, raw + cursor)
+            let _ = guest_write_wide_z(raw + cursor, img_u.view_of())
+        }
+        if !guest_io_write_u64(out_pp, raw) {
+            free_local_mem(mut st, raw)
+            return ERROR_NOACCESS
+        }
+        return ERROR_SUCCESS
+    }
+    if info_level == 2u32 {
+        let rc = SechostCfgmgrHost.scm_enum_probe(h_service)
+        if rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA && rc != ERROR_INSUFFICIENT_BUFFER {
+            return rc
+        }
+        return ERROR_NOT_SUPPORTED
+    }
+    if info_level == 3u32 {
+        let rc = SechostCfgmgrHost.scm_wait_service_state(h_service, 0x7Fu32, 0u32)
+        if rc != ERROR_SUCCESS { return rc }
+        return ERROR_NOT_SUPPORTED
+    }
+    if info_level == 4u32 {
+        match (try SechostCfgmgrHost.scm_query_config(h_service)) {
+            .Ok(_) => return ERROR_NOT_SUPPORTED
+            .Err(e) => return e.code
+        }
+    }
+    ERROR_INVALID_LEVEL
+}
+
+/// `I_ScValidatePnPService(machine_name, service_name, impersonate, ph_service) -> DWORD`.
+pub fn op_i_sc_validate_pnp_service(
+    mut st: SechostCfgmgrState,
+    machine_va: u64,
+    svc_name_va: u64,
+    impersonate: i32,
+    ph_service_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if machine_va != 0u64 { return ERROR_NOT_SUPPORTED }
+    if ph_service_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !mem_accessible(ph_service_va, 8u64, true) { return ERROR_NOACCESS }
+    let svc_name = match (try svc_read_valid_name(svc_name_va)) {
+        .Ok(s) => move s
+        .Err(e) => return e.code
+    }
+    let need_revert = false
+    if impersonate != 0i32 {
+        if SechostCfgmgrHost.rpc_current_call_handle() == 0u64 { return RPC_S_NO_CALL_ACTIVE }
+        let irc = SechostCfgmgrHost.rpc_impersonate_client(0u64)
+        if irc != ERROR_SUCCESS { return irc }
+        need_revert = true
+    }
+    let rc = svc_validate_pnp_inner(mut st, svc_name, ph_service_va)
+    if need_revert { let _ = SechostCfgmgrHost.rpc_revert_to_self() }
+    rc
+}
+
+priv fn svc_validate_pnp_inner(
+    mut st: SechostCfgmgrState,
+    svc_name: str,
+    ph_service_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let scm = match (try SechostCfgmgrHost.scm_open_manager(SC_MANAGER_CONNECT)) {
+        .Ok(h) => h
+        .Err(e) => return e.code
+    }
+    let svc = match (try SechostCfgmgrHost.scm_open_service(scm, svc_name, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | READ_CONTROL)) {
+        .Ok(h) => h
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(scm)
+            return e.code
+        }
+    }
+    let ssp = match (try SechostCfgmgrHost.scm_query_status_process(svc)) {
+        .Ok(s) => s
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(svc)
+            SechostCfgmgrHost.scm_close(scm)
+            return e.code
+        }
+    }
+    if ssp.current_state == SERVICE_STOPPED {
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        return ERROR_SERVICE_NOT_ACTIVE
+    }
+    let arc = svc_check_acl(svc, SERVICE_QUERY_STATUS | SERVICE_INTERROGATE)
+    if arc != ERROR_SUCCESS {
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        return arc
+    }
+    let .Some(seq) = SechostCfgmgrHost.scm_service_sequence(svc) else {
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        return ERROR_INVALID_DATA
+    }
+    SechostCfgmgrHost.scm_close(svc)
+    SechostCfgmgrHost.scm_close(scm)
+
+    let canon = ascii_to_lower(svc_name)
+    if st.pnp_by_name.get_cloned_str(canon) is .Some(old_tok) {
+        let same_seq = match st.pnp_by_token.get_view(old_tok) {
+            .Some(ent) => ent.sequence == seq
+            .None => false
+        }
+        if same_seq {
+            return if guest_io_write_u64(ph_service_va, old_tok) { ERROR_SUCCESS } else { ERROR_NOACCESS }
+        }
+        let _ = st.pnp_by_name.remove(canon)
+        let _ = st.pnp_by_token.remove(old_tok)
+    }
+    if st.pnp_by_token.len() >= SCM_MAX_TABLE || st.next_pnp_ctx >= 0xFFFF_FFFFu64 {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    st.next_pnp_ctx += 1u64
+    let tok = PNP_CTX_PREFIX | st.next_pnp_ctx
+    st.pnp_by_token.insert(tok, PnpContextEntry { canonical_name: canon.clone(), sequence: seq })
+    st.pnp_by_name.insert(move canon, tok)
+    if guest_io_write_u64(ph_service_va, tok) { ERROR_SUCCESS } else { ERROR_NOACCESS }
+}
+
+/// `I_ScSendPnPMessage(status_h, svc_ctx, control, event_type, event_data, result_va) -> DWORD`.
+pub fn op_i_sc_send_pnp_message(
+    mut st: SechostCfgmgrState,
+    status_h: u64,
+    service_ctx: u64,
+    control: u32,
+    event_type: u32,
+    event_data_va: u64,
+    result_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if status_h != 0u64 { return ERROR_NOT_SUPPORTED }
+    if service_ctx == 0u64 || control == 0u32 || result_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !mem_accessible(result_va, 4u64, true) { return ERROR_NOACCESS }
+
+    let payload: Option<Vec<u8>> = if control == SERVICE_CTRL_DEVICEEVENT {
+        if event_data_va == 0u64 { return ERROR_INVALID_PARAMETER }
+        let .Some(cb32) = guest_io_read_u32(event_data_va) else { return ERROR_NOACCESS }
+        let cb = cb32.to_u64()
+        if cb < 4u64 || cb > SCM_MAX_EVENT_DATA { return ERROR_INVALID_PARAMETER }
+        let .Some(b) = guest_io_read_bytes(event_data_va, cb) else { return ERROR_NOACCESS }
+        .Some(move b)
+    } else if control == SERVICE_CTRL_HWPROFILECHANGE {
+        .None
+    } else if control == SERVICE_CTRL_POWEREVENT {
+        if (event_type & 0x8000u32) != 0u32 && event_data_va != 0u64 {
+            let .Some(d_addr) = checked_add64(event_data_va, 16u64) else { return ERROR_NOACCESS }
+            let .Some(dlen32) = guest_io_read_u32(d_addr) else { return ERROR_NOACCESS }
+            let .Some(cb) = checked_add64(dlen32.to_u64(), 20u64) else { return ERROR_INVALID_PARAMETER }
+            if cb > SCM_MAX_EVENT_DATA { return ERROR_INVALID_PARAMETER }
+            let .Some(b) = guest_io_read_bytes(event_data_va, cb) else { return ERROR_NOACCESS }
+            .Some(move b)
+        } else {
+            .None
+        }
+    } else {
+        return ERROR_INVALID_PARAMETER
+    }
+
+    let .Some(ent) = st.pnp_by_token.get_view(service_ctx) else { return ERROR_INVALID_DATA }
+    let svc_name = ent.canonical_name.clone()
+    let expected_seq = ent.sequence
+    let scm = match (try SechostCfgmgrHost.scm_open_manager(SC_MANAGER_CONNECT)) {
+        .Ok(h) => h
+        .Err(e) => return e.code
+    }
+    let svc = match (try SechostCfgmgrHost.scm_open_service(
+        scm, svc_name, SERVICE_QUERY_STATUS | SERVICE_INTERROGATE | SERVICE_USER_DEFINED_CONTROL | READ_CONTROL,
+    )) {
+        .Ok(h) => h
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(scm)
+            if e.code == ERROR_SERVICE_DOES_NOT_EXIST {
+                let _ = st.pnp_by_token.remove(service_ctx)
+                if st.pnp_by_name.get_cloned_str(svc_name) is .Some(t) && t == service_ctx {
+                    let _ = st.pnp_by_name.remove(svc_name)
+                }
+                return ERROR_INVALID_DATA
+            }
+            return e.code
+        }
+    }
+    let seq_ok = match SechostCfgmgrHost.scm_service_sequence(svc) {
+        .Some(sq) => sq == expected_seq
+        .None => false
+    }
+    if !seq_ok {
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        return ERROR_INVALID_DATA
+    }
+    let ssp = match (try SechostCfgmgrHost.scm_query_status_process(svc)) {
+        .Ok(s) => s
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(svc)
+            SechostCfgmgrHost.scm_close(scm)
+            return e.code
+        }
+    }
+    if ssp.current_state == SERVICE_STOPPED {
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        return ERROR_SERVICE_NOT_ACTIVE
+    }
+    let arc = svc_check_acl(svc, SERVICE_QUERY_STATUS | SERVICE_INTERROGATE)
+    if arc != ERROR_SUCCESS {
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        return arc
+    }
+    let accepts = if control == SERVICE_CTRL_DEVICEEVENT {
+        (ssp.service_type & SERVICE_WIN32) != 0u32
+    } else if control == SERVICE_CTRL_HWPROFILECHANGE {
+        (ssp.controls_accepted & ACCEPT_HWPROFILECHANGE) != 0u32
+    } else {
+        (ssp.controls_accepted & ACCEPT_POWEREVENT) != 0u32
+    }
+    if !accepts {
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        return ERROR_INVALID_SERVICE_CONTROL
+    }
+    let req_acc: u32 = if control == SERVICE_CTRL_HWPROFILECHANGE {
+        ACCEPT_HWPROFILECHANGE
+    } else if control == SERVICE_CTRL_POWEREVENT {
+        ACCEPT_POWEREVENT
+    } else {
+        0u32
+    }
+    if SechostCfgmgrHost.scm_service_handler(svc, req_acc) is .Some((proc_va, ctx_va)) {
+        if !SechostCfgmgrHost.is_valid_callback(proc_va) {
+            SechostCfgmgrHost.scm_close(svc)
+            SechostCfgmgrHost.scm_close(scm)
+            return ERROR_INVALID_DATA
+        }
+        let data_ptr: u64 = 0u64
+        if payload is .Some(pb) && !pb.is_empty() {
+            let .Some(buf) = state_vm_alloc(mut st, pb.len()) else {
+                SechostCfgmgrHost.scm_close(svc)
+                SechostCfgmgrHost.scm_close(scm)
+                return ERROR_NOT_ENOUGH_MEMORY
+            }
+            let _ = guest_write_exact(buf, pb.view_of())
+            data_ptr = buf
+        }
+        let rc_res = try SechostCfgmgrHost.call_guest8(
+            proc_va, control.to_u64(), event_type.to_u64(), data_ptr, ctx_va, 0u64, 0u64, 0u64, 0u64,
+        )
+        if data_ptr != 0u64 { let _ = st.try_free_alloc(data_ptr) }
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        match rc_res {
+            .Ok(v) => return if guest_io_write_u32(result_va, low_u32(v)) { ERROR_SUCCESS } else { ERROR_NOACCESS }
+            .Err(e) => return e.code
+        }
+    }
+    if control == SERVICE_CTRL_HWPROFILECHANGE && event_type == 0u32 {
+        let crc = SechostCfgmgrHost.scm_control_service(svc, control)
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        if crc == ERROR_SERVICE_NOT_ACTIVE || crc == ERROR_INVALID_SERVICE_CONTROL { return crc }
+        return if guest_io_write_u32(result_va, crc) { ERROR_SUCCESS } else { ERROR_NOACCESS }
+    }
+    SechostCfgmgrHost.scm_close(svc)
+    SechostCfgmgrHost.scm_close(scm)
+    if control == SERVICE_CTRL_POWEREVENT { ERROR_CALL_NOT_IMPLEMENTED } else { ERROR_NOT_SUPPORTED }
+}
+
+priv fn svc_deliver_broadcast(
+    mut st: SechostCfgmgrState,
+    scm: u64,
+    name: str,
+    control: u32,
+    event_type: u32,
+    has_payload: bool,
+    payload: [u8],
+) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let .Ok(svc) = (try SechostCfgmgrHost.scm_open_service(scm, name, SERVICE_ALL_ACCESS)) else { return }
+    if svc_check_acl(svc, SERVICE_QUERY_STATUS | SERVICE_INTERROGATE) != ERROR_SUCCESS {
+        SechostCfgmgrHost.scm_close(svc)
+        return
+    }
+    let req = if control == SERVICE_CTRL_SESSIONCHANGE {
+        ACCEPT_SESSIONCHANGE
+    } else if control == SERVICE_CTRL_PRESHUTDOWN {
+        ACCEPT_PRESHUTDOWN
+    } else {
+        ACCEPT_USER_LOGOFF
+    }
+    if SechostCfgmgrHost.scm_service_handler(svc, req) is .Some((proc_va, ctx_va)) {
+        if SechostCfgmgrHost.is_valid_callback(proc_va) {
+            let data_ptr: u64 = 0u64
+            if has_payload && !payload.is_empty() {
+                if state_vm_alloc(mut st, payload.len()) is .Some(buf) {
+                    let _ = guest_write_exact(buf, payload)
+                    data_ptr = buf
+                }
+            }
+            match (try SechostCfgmgrHost.call_guest8(
+                proc_va, control.to_u64(), event_type.to_u64(), data_ptr, ctx_va, 0u64, 0u64, 0u64, 0u64,
+            )) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            if data_ptr != 0u64 { let _ = st.try_free_alloc(data_ptr) }
+        }
+        SechostCfgmgrHost.scm_close(svc)
+        return
+    }
+    if control == SERVICE_CTRL_PRESHUTDOWN || (event_type == 0u32 && payload.is_empty()) {
+        let _ = SechostCfgmgrHost.scm_control_service(svc, control)
+    }
+    SechostCfgmgrHost.scm_close(svc)
+}
+
+/// `I_ScBroadcastServiceControlMessage` / `I_ScSendTSMessage` -> `DWORD`.
+pub fn op_i_sc_broadcast_service_control_message(
+    mut st: SechostCfgmgrState,
+    control: u32,
+    event_type: u32,
+    cb_data: u32,
+    data_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let cb = cb_data.to_u64()
+    let req_acc: u32 = 0u32
+    let has_payload = false
+    let payload: Vec<u8> = Vec.new()
+    if control == SERVICE_CTRL_SESSIONCHANGE {
+        if cb < 8u64 || data_va == 0u64 || cb > SCM_MAX_EVENT_DATA { return ERROR_INVALID_PARAMETER }
+        let .Some(b) = guest_io_read_bytes(data_va, cb) else { return ERROR_NOACCESS }
+        req_acc = ACCEPT_SESSIONCHANGE
+        has_payload = true
+        payload = move b
+    } else if control == SERVICE_CTRL_PRESHUTDOWN {
+        req_acc = ACCEPT_PRESHUTDOWN
+        if cb != 0u64 {
+            if data_va == 0u64 || cb > SCM_MAX_EVENT_DATA { return ERROR_INVALID_PARAMETER }
+            let .Some(b) = guest_io_read_bytes(data_va, cb) else { return ERROR_NOACCESS }
+            has_payload = true
+            payload = move b
+        }
+    } else if control == SERVICE_CTRL_USERMODEREBOOT {
+        if cb < 16u64 || data_va == 0u64 || cb > SCM_MAX_EVENT_DATA { return ERROR_INVALID_PARAMETER }
+        let .Some(b) = guest_io_read_bytes(data_va, cb) else { return ERROR_NOACCESS }
+        req_acc = ACCEPT_USER_LOGOFF
+        has_payload = true
+        payload = move b
+    } else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let tok = match (try SechostCfgmgrHost.open_effective_impersonation_token()) {
+        .Ok(t) => t
+        .Err(e) => return e.code
+    }
+    SechostCfgmgrHost.nt_close(tok)
+    if control == SERVICE_CTRL_SESSIONCHANGE && (event_type == 0xFFFF_FFFFu32 || event_type == 0xFFFF_FFFEu32) {
+        return ERROR_SUCCESS
+    }
+    let scm = match (try SechostCfgmgrHost.scm_open_manager(SC_MANAGER_ALL_ACCESS)) {
+        .Ok(h) => h
+        .Err(e) => return e.code
+    }
+    let active = match (try SechostCfgmgrHost.scm_enum_active_win32(scm)) {
+        .Ok(list) => move list
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(scm)
+            return e.code
+        }
+    }
+    if control == SERVICE_CTRL_PRESHUTDOWN {
+        if st.preshutdown_in_progress {
+            SechostCfgmgrHost.scm_close(scm)
+            return ERROR_SHUTDOWN_IN_PROGRESS
+        }
+        st.preshutdown_in_progress = true
+        let registered = std.mem.replace(mut st.preshutdown_restart, Set.new())
+        let delivered: Set<str> = Set.new()
+        for i in 0u64..active.len() {
+            let item = active[i]
+            if (item.controls_accepted & req_acc) == 0u32 { continue }
+            let low = ascii_to_lower(item.name)
+            if registered.contains(low) && delivered.insert(move low) {
+                svc_deliver_broadcast(mut st, scm, item.name, control, event_type, has_payload, payload.view_of())
+            }
+        }
+        for i in 0u64..active.len() {
+            let item = active[i]
+            if (item.controls_accepted & req_acc) == 0u32 { continue }
+            let low = ascii_to_lower(item.name)
+            if delivered.insert(move low) {
+                svc_deliver_broadcast(mut st, scm, item.name, control, event_type, has_payload, payload.view_of())
+            }
+        }
+        st.preshutdown_in_progress = false
+        SechostCfgmgrHost.scm_close(scm)
+        return ERROR_SUCCESS
+    }
+    for i in 0u64..active.len() {
+        let item = active[i]
+        if (item.controls_accepted & req_acc) != 0u32 {
+            svc_deliver_broadcast(mut st, scm, item.name, control, event_type, has_payload, payload.view_of())
+        }
+    }
+    SechostCfgmgrHost.scm_close(scm)
+    ERROR_SUCCESS
+}
+
+/// `I_ScRegisterPreshutdownRestart(service_name, flags) -> DWORD`.
+pub fn op_i_sc_register_preshutdown_restart(
+    mut st: SechostCfgmgrState,
+    name_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let svc_name = match (try svc_read_valid_name(name_va)) {
+        .Ok(s) => move s
+        .Err(e) => return e.code
+    }
+    if flags != 0u32 { return ERROR_INVALID_PARAMETER }
+    let scm = match (try SechostCfgmgrHost.scm_open_manager(SC_MANAGER_CONNECT)) {
+        .Ok(h) => h
+        .Err(e) => return e.code
+    }
+    let svc = match (try SechostCfgmgrHost.scm_open_service(scm, svc_name, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | READ_CONTROL)) {
+        .Ok(h) => h
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(scm)
+            return e.code
+        }
+    }
+    let arc = svc_check_acl(svc, SERVICE_QUERY_STATUS | SERVICE_INTERROGATE)
+    if arc != ERROR_SUCCESS {
+        SechostCfgmgrHost.scm_close(svc)
+        SechostCfgmgrHost.scm_close(scm)
+        return arc
+    }
+    let ssp = match (try SechostCfgmgrHost.scm_query_status_process(svc)) {
+        .Ok(s) => s
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(svc)
+            SechostCfgmgrHost.scm_close(scm)
+            return e.code
+        }
+    }
+    SechostCfgmgrHost.scm_close(svc)
+    SechostCfgmgrHost.scm_close(scm)
+    if (ssp.controls_accepted & ACCEPT_PRESHUTDOWN) == 0u32 || (ssp.service_type & SERVICE_WIN32) == 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if ssp.current_state != SERVICE_RUNNING { return ERROR_SERVICE_NOT_ACTIVE }
+    if st.preshutdown_in_progress { return ERROR_SHUTDOWN_IN_PROGRESS }
+    let low = ascii_to_lower(svc_name)
+    if !st.preshutdown_restart.contains(low) && st.preshutdown_restart.len() >= SCM_MAX_TABLE {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let _ = st.preshutdown_restart.insert(move low)
+    ERROR_SUCCESS
+}
+
+priv fn reg_opt_dword(key: u64, name: str) -> Option<u32> needs { SechostCfgmgrHost } {
+    let .Ok(rv) = (try SechostCfgmgrHost.reg_query_value(key, name)) else { return .None }
+    if rv.reg_type != REG_DWORD || rv.data.len() != 4u64 { return .None }
+    rd_u32_le(rv.data.view_of(), 0u64)
+}
+
+priv fn reg_opt_wstr(key: u64, name: str) -> Option<str> needs { SechostCfgmgrHost } {
+    let .Ok(rv) = (try SechostCfgmgrHost.reg_query_value(key, name)) else { return .None }
+    if (rv.reg_type != REG_SZ && rv.reg_type != REG_EXPAND_SZ)
+        || rv.data.len() < 2u64 || rv.data.len() > 8192u64 || (rv.data.len() & 1u64) != 0u64
+    {
+        return .None
+    }
+    let units = bytes_to_wide_units(rv.data.view_of())
+    let cut = units.len()
+    for i in 0u64..units.len() {
+        if units[i] == 0u16 {
+            cut = i
+            break
+        }
+    }
+    let trimmed: Vec<u16> = Vec.with_capacity(cut)
+    for i in 0u64..cut { trimmed.push(units[i]) }
+    .Some(wide_units_to_str_lossy(trimmed.view_of()))
+}
+
+priv fn reg_multi_sz_units(key: u64, name: str) -> Option<Vec<u16>> needs { SechostCfgmgrHost } {
+    let .Ok(rv) = (try SechostCfgmgrHost.reg_query_value(key, name)) else { return .None }
+    if rv.reg_type != REG_MULTI_SZ || rv.data.len() < 4u64 || rv.data.len() > 65_536u64 || (rv.data.len() & 1u64) != 0u64 {
+        return .None
+    }
+    let units = bytes_to_wide_units(rv.data.view_of())
+    let n = units.len()
+    if n < 2u64 || units[n - 1u64] != 0u16 || units[n - 2u64] != 0u16 { return .None }
+    .Some(move units)
+}
+
+priv fn parse_reparse_names(units: [u16]) -> Option<Vec<str>> {
+    let names: Vec<str> = Vec.new()
+    let idx: u64 = 0u64
+    let n = units.len()
+    while idx < n {
+        if units[idx] == 0u16 { break }
+        let start = idx
+        while idx < n && units[idx] != 0u16 { idx += 1u64 }
+        if idx >= n { return .None }
+        let len = idx - start
+        if len > 256u64 { return .None }
+        let seg: Vec<u16> = Vec.with_capacity(len)
+        for i in start..idx {
+            let c = units[i]
+            if c == 0x2Fu16 || c == 0x5Cu16 { return .None }
+            seg.push(c)
+        }
+        names.push(wide_units_to_str_lossy(seg.view_of()))
+        idx += 1u64
+    }
+    .Some(move names)
+}
+
+/// `I_ScReparseServiceDatabase(flags) -> DWORD`.
+pub fn op_i_sc_reparse_service_database(flags: u32) -> u32 needs { SechostCfgmgrHost } {
+    if flags >= 2u32 { return ERROR_INVALID_PARAMETER }
+    let tok = match (try SechostCfgmgrHost.open_effective_impersonation_token()) {
+        .Ok(t) => t
+        .Err(_) => return ERROR_ACCESS_DENIED
+    }
+    let elevated = SechostCfgmgrHost.is_token_elevated(tok)
+    SechostCfgmgrHost.nt_close(tok)
+    if !elevated { return ERROR_ACCESS_DENIED }
+    let .Ok(skey) = (try SechostCfgmgrHost.reg_open_key(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services", KEY_READ)) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let vname = if flags == 0u32 { "TransactedServices" } else { "TransactedServices01" }
+    let .Some(multi) = reg_multi_sz_units(skey, vname) else {
+        let _ = SechostCfgmgrHost.reg_close_key(skey)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(names) = parse_reparse_names(multi.view_of()) else {
+        let _ = SechostCfgmgrHost.reg_close_key(skey)
+        return ERROR_INVALID_PARAMETER
+    }
+    let scm = match (try SechostCfgmgrHost.scm_open_manager(SC_MANAGER_ALL_ACCESS)) {
+        .Ok(h) => h
+        .Err(e) => {
+            let _ = SechostCfgmgrHost.reg_close_key(skey)
+            return e.code
+        }
+    }
+    let result_code = ERROR_SUCCESS
+    for i in 0u64..names.len() {
+        let sname = names[i]
+        let existing: u64 = 0u64
+        match (try SechostCfgmgrHost.scm_open_service(scm, sname, SERVICE_ALL_ACCESS)) {
+            .Ok(h) => { existing = h }
+            .Err(e) => {
+                if e.code != ERROR_SERVICE_DOES_NOT_EXIST {
+                    SechostCfgmgrHost.scm_close(scm)
+                    let _ = SechostCfgmgrHost.reg_close_key(skey)
+                    return e.code
+                }
+            }
+        }
+        let subkey: u64 = 0u64
+        match (try SechostCfgmgrHost.reg_open_key(skey, sname, KEY_READ)) {
+            .Ok(kh) => {
+                if kh == 0u64 {
+                    if existing != 0u64 { SechostCfgmgrHost.scm_close(existing) }
+                    SechostCfgmgrHost.scm_close(scm)
+                    let _ = SechostCfgmgrHost.reg_close_key(skey)
+                    return ERROR_INVALID_HANDLE
+                }
+                subkey = kh
+            }
+            .Err(e) => {
+                if e.code != ERROR_FILE_NOT_FOUND {
+                    if existing != 0u64 { SechostCfgmgrHost.scm_close(existing) }
+                    SechostCfgmgrHost.scm_close(scm)
+                    let _ = SechostCfgmgrHost.reg_close_key(skey)
+                    return e.code
+                }
+            }
+        }
+        if existing != 0u64 {
+            let stopped = match (try SechostCfgmgrHost.scm_query_status_process(existing)) {
+                .Ok(ssp) => ssp.current_state == SERVICE_STOPPED
+                .Err(_) => false
+            }
+            if !stopped {
+                result_code = ERROR_SUCCESS_REBOOT_REQUIRED
+            } else if subkey == 0u64 {
+                if SechostCfgmgrHost.scm_delete_service(existing) != ERROR_SUCCESS {
+                    result_code = ERROR_SUCCESS_REBOOT_REQUIRED
+                }
+            } else {
+                let stype = reg_opt_dword(subkey, "Type") ?? SERVICE_NO_CHANGE
+                let start_t = reg_opt_dword(subkey, "Start") ?? SERVICE_NO_CHANGE
+                let ectrl = reg_opt_dword(subkey, "ErrorControl") ?? SERVICE_NO_CHANGE
+                let img = reg_opt_wstr(subkey, "ImagePath")
+                let disp_raw = reg_opt_wstr(subkey, "DisplayName")
+                let disp: Option<str> = match disp_raw {
+                    .Some(s) => if s.is_empty() { .None } else { .Some(move s) }
+                    .None => .None
+                }
+                let grp = reg_opt_wstr(subkey, "Group")
+                let deps = reg_multi_sz_units(subkey, "DependOnService")
+                if SechostCfgmgrHost.scm_change_config(existing, stype, start_t, ectrl, img, grp, deps, disp) != ERROR_SUCCESS {
+                    result_code = ERROR_SUCCESS_REBOOT_REQUIRED
+                } else if reg_opt_wstr(subkey, "Description") is .Some(desc) {
+                    let drc = SechostCfgmgrHost.scm_change_description(existing, desc)
+                    if drc != ERROR_SUCCESS {
+                        let _ = SechostCfgmgrHost.reg_close_key(subkey)
+                        SechostCfgmgrHost.scm_close(existing)
+                        SechostCfgmgrHost.scm_close(scm)
+                        let _ = SechostCfgmgrHost.reg_close_key(skey)
+                        return drc
+                    }
+                }
+            }
+            if subkey != 0u64 { let _ = SechostCfgmgrHost.reg_close_key(subkey) }
+            SechostCfgmgrHost.scm_close(existing)
+        } else if subkey != 0u64 {
+            let stype_opt = reg_opt_dword(subkey, "Type")
+            let stype = stype_opt ?? 0u32
+            if stype == 0u32 {
+                result_code = ERROR_SUCCESS_REBOOT_REQUIRED
+            } else {
+                let start_t = reg_opt_dword(subkey, "Start") ?? 3u32
+                let ectrl = reg_opt_dword(subkey, "ErrorControl") ?? 1u32
+                let img = reg_opt_wstr(subkey, "ImagePath")
+                let disp_raw = reg_opt_wstr(subkey, "DisplayName")
+                let disp: Option<str> = match disp_raw {
+                    .Some(s) => if s.is_empty() { .None } else { .Some(move s) }
+                    .None => .None
+                }
+                let grp = reg_opt_wstr(subkey, "Group")
+                let deps = reg_multi_sz_units(subkey, "DependOnService")
+                match (try SechostCfgmgrHost.scm_create_service(
+                    scm, sname, disp, SERVICE_ALL_ACCESS, stype, start_t, ectrl,
+                    img, grp, 0u64, deps,
+                )) {
+                    .Ok(created) => {
+                        if reg_opt_wstr(subkey, "Description") is .Some(desc) {
+                            let drc = SechostCfgmgrHost.scm_change_description(created, desc)
+                            if drc != ERROR_SUCCESS {
+                                SechostCfgmgrHost.scm_close(created)
+                                let _ = SechostCfgmgrHost.reg_close_key(subkey)
+                                SechostCfgmgrHost.scm_close(scm)
+                                let _ = SechostCfgmgrHost.reg_close_key(skey)
+                                return drc
+                            }
+                        }
+                        SechostCfgmgrHost.scm_close(created)
+                    }
+                    .Err(_) => { result_code = ERROR_SUCCESS_REBOOT_REQUIRED }
+                }
+            }
+            let _ = SechostCfgmgrHost.reg_close_key(subkey)
+        }
+    }
+    SechostCfgmgrHost.scm_close(scm)
+    let _ = SechostCfgmgrHost.reg_close_key(skey)
+    result_code
+}

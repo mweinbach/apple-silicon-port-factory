@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/sechost/{parse514,convert515,luid187}.rs.
+// Copyright (C) 2026 Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `sechost.dll` credential parsing/packing and LSA IC lookup exports (`6` functions):
+/// `CredParseUserNameWithType`, `CredpConvertTargetInfo`,
+/// `CredpConvertOneCredentialSize`, `CredpConvertCredential`,
+/// `LsaICLookupNames`, and `LsaICLookupSids`.
+namespace win32_sechost_cfgmgr_ext
+
+// ---------------------------------------------------------------------------
+// `CredParseUserNameWithType` (`parse514.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn unicode_desc_bytes(buf_va: u64, units: u64) -> [u8; 16] {
+    let b: [u8; 16] = [0u8; 16]
+    if buf_va != 0u64 {
+        let len = (2u64 * units).to_u16()
+        std.bytes.store_u16_le_slice(mut b, 0u64, len)
+        std.bytes.store_u16_le_slice(mut b, 2u64, len + 2u16)
+        std.bytes.store_u64_le_slice(mut b, 8u64, buf_va)
+    }
+    b
+}
+
+/// `CredParseUserNameWithType(input, user, domain, kind) -> NTSTATUS`.
+pub fn op_cred_parse_user_name_with_type(
+    input_va: u64,
+    user_va: u64,
+    domain_va: u64,
+    kind_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if input_va == 0u64 { return STATUS_INVALID_ACCOUNT_NAME }
+    let name = match (try guest_read_wide_units(input_va, 514u64)) {
+        .Ok(u) => move u
+        .Err(e) => {
+            if e.code == ERROR_NOACCESS { return STATUS_ACCESS_VIOLATION }
+            return STATUS_INVALID_ACCOUNT_NAME
+        }
+    }
+    let split: Option<u64> = .None
+    let has_at = false
+    for i in 0u64..name.len() {
+        if name[i] == 0x5Cu16 { split = .Some(i) }
+        if name[i] == 0x40u16 { has_at = true }
+    }
+    let start: u64 = 0u64
+    let ty: u32 = 0u32
+    if split is .Some(i) {
+        start = i + 1u64
+        ty = 2u32
+    } else if has_at {
+        start = 0u64
+        ty = 1u32
+    } else if name.len() >= 1u64 && name.len() <= 256u64 {
+        start = 0u64
+        ty = 4u32
+    } else {
+        return STATUS_INVALID_ACCOUNT_NAME
+    }
+    if (name.len() - start) >= 2u64 && name[start] == 0x40u16 && name[start + 1u64] == 0x40u16 {
+        return STATUS_NOT_SUPPORTED
+    }
+    let sep_va: u64 = match split {
+        .Some(i) => input_va + i * 2u64
+        .None => 0u64
+    }
+    if kind_va == 0u64 || !mem_accessible(kind_va, 4u64, true)
+        || (user_va != 0u64 && !mem_accessible(user_va, 16u64, true))
+        || (domain_va != 0u64 && !mem_accessible(domain_va, 16u64, true))
+        || (sep_va != 0u64 && !mem_accessible(sep_va, 2u64, true))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let u_desc = unicode_desc_bytes(input_va + start * 2u64, name.len() - start)
+    let d_desc = match split {
+        .Some(i) => unicode_desc_bytes(input_va, i)
+        .None => [0u8; 16]
+    }
+    if sep_va != 0u64 && !guest_write_u16(sep_va, 0u16) { return STATUS_ACCESS_VIOLATION }
+    if user_va != 0u64 && !guest_write_exact(user_va, u_desc) { return STATUS_ACCESS_VIOLATION }
+    if domain_va != 0u64 && !guest_write_exact(domain_va, d_desc) { return STATUS_ACCESS_VIOLATION }
+    if !guest_write_u32(kind_va, ty) { return STATUS_ACCESS_VIOLATION }
+    set_err(ERROR_INVALID_PARAMETER)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `CredpConvert*` (`convert515.rs`)
+// ---------------------------------------------------------------------------
+
+priv const TI_HEADER: u64 = 0x48u64
+priv const TI_MAX_TYPES: u64 = 1007u64
+priv const CRED_MAX_NAME: u64 = 1024u64
+
+priv fn cred_convert_text(mode: u32, ptr_va: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if mode == 2u32 {
+        let src = match (try guest_read_ansi_bytes(ptr_va, CRED_MAX_NAME)) {
+            .Ok(b) => move b
+            .Err(_) => fail HostErr.of(ERROR_INVALID_PARAMETER)
+        }
+        let converted = match (try SechostCfgmgrHost.ansi_to_wide(src.view_of())) {
+            .Ok(w) => move w
+            .Err(e) => {
+                if e.code != ERROR_NOT_SUPPORTED { fail e }
+                // ASCII-only fallback when host ACP bridge is unavailable; fail closed on non-ASCII.
+                let w = Vec.with_capacity(src.len() * 2u64)
+                for i in 0u64..src.len() {
+                    if src[i] >= 0x80u8 { fail e }
+                    push_u16_le_vec(mut w, src[i].to_u16())
+                }
+                move w
+            }
+        }
+        push_u16_le_vec(mut converted, 0u16)
+        return move converted
+    }
+    let src = match (try guest_read_wide_units(ptr_va, CRED_MAX_NAME)) {
+        .Ok(u) => move u
+        .Err(_) => fail HostErr.of(ERROR_INVALID_PARAMETER)
+    }
+    if mode == 3u32 {
+        let out = units_to_utf16le_bytes(src.view_of())
+        push_u16_le_vec(mut out, 0u16)
+        return move out
+    }
+    let ansi = match (try SechostCfgmgrHost.wide_to_ansi(src.view_of())) {
+        .Ok(a) => move a
+        .Err(e) => {
+            if e.code != ERROR_NOT_SUPPORTED { fail e }
+            // ASCII-only fallback when host ACP bridge is unavailable; fail closed on non-ASCII.
+            let a = Vec.with_capacity(src.len())
+            for i in 0u64..src.len() {
+                let u = src[i]
+                if u > 0x7Fu16 { fail e }
+                a.push(u.to_u8())
+            }
+            move a
+        }
+    }
+    ansi.push(0u8)
+    ansi
+}
+
+priv struct CredPacked {
+    bytes: Vec<u8>
+    links: Vec<(u64, u64)>
+}
+
+priv fn cred_packed_append_text(
+    mut p: CredPacked,
+    mode: u32,
+    at: u64,
+    name_va: u64,
+) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if name_va != 0u64 {
+        p.links.push((at, p.bytes.len()))
+        let t = cred_convert_text(mode, name_va)?
+        extend_bytes(mut p.bytes, t.view_of())
+    }
+}
+
+priv fn cred_packed_alloc(
+    mut st: SechostCfgmgrState,
+    mut p: CredPacked,
+) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    let block = alloc_local_mem(mut st, p.bytes.len(), true)
+    if block == 0u64 { fail HostErr.of(ERROR_NOT_ENOUGH_MEMORY) }
+    for i in 0u64..p.links.len() {
+        let lk = p.links[i]
+        write_u64_le_at(mut p.bytes, lk.0, block + lk.1)
+    }
+    if !guest_write_exact(block, p.bytes.view_of()) {
+        free_local_mem(mut st, block)
+        fail HostErr.of(ERROR_INVALID_PARAMETER)
+    }
+    SechostCfgmgrHost.register_cred_free_owner(block)
+    block
+}
+
+priv fn cred_pack_target_info(
+    mode: u32,
+    info_va: u64,
+) -> CredPacked needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if mode < 1u32 || mode > 3u32 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let .Some(raw) = guest_io_read_bytes(info_va, TI_HEADER) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let rv = raw.view_of()
+    let count = (rd_u32_le(rv, 60u64) ?? 0u32).to_u64()
+    if count > TI_MAX_TYPES { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let bytes = Vec.with_capacity(TI_HEADER + count * 4u64)
+    for _ in 0u64..(TI_HEADER + count * 4u64) { bytes.push(0u8) }
+    for i in 56u64..64u64 { bytes[i] = rv[i] }
+    let links: Vec<(u64, u64)> = Vec.new()
+    if count != 0u64 {
+        let types_va = rd_u64_le(rv, 64u64) ?? 0u64
+        for i in 0u64..count {
+            let .Some(slot_addr) = checked_add64(types_va, i * 4u64) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+            let .Some(v) = guest_io_read_u32(slot_addr) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+            write_u32_le_at(mut bytes, TI_HEADER + i * 4u64, v)
+        }
+        links.push((64u64, TI_HEADER))
+    }
+    let packed = CredPacked { bytes, links }
+    let at: u64 = 0u64
+    while at < 56u64 {
+        let ptr_va = rd_u64_le(rv, at) ?? 0u64
+        cred_packed_append_text(mut packed, mode, at, ptr_va)?
+        at += 8u64
+    }
+    packed
+}
+
+/// `CredpConvertTargetInfo(mode, info, out, size) -> DWORD`.
+pub fn op_credp_convert_target_info(
+    mut st: SechostCfgmgrState,
+    mode: u32,
+    info_va: u64,
+    out_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if out_va == 0u64 || !mem_accessible(out_va, 8u64, true) || !guest_write_u64(out_va, 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if size_va != 0u64 {
+        if !mem_accessible(size_va, 4u64, true) || ranges_overlap(out_va, 8u64, size_va, 4u64) {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let packed = match (try cred_pack_target_info(mode, info_va)) {
+        .Ok(p) => move p
+        .Err(e) => return e.code
+    }
+    let total = packed.bytes.len().to_u32()
+    let block = match (try cred_packed_alloc(mut st, mut packed)) {
+        .Ok(b) => b
+        .Err(e) => return e.code
+    }
+    if (size_va != 0u64 && !guest_io_write_u32(size_va, total)) || !guest_io_write_u64(out_va, block) {
+        free_local_mem(mut st, block)
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+priv fn cred_pack_metadata(
+    mode: u32,
+    input_va: u64,
+    copy_values: bool,
+) -> CredPacked needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if mode < 1u32 || mode > 3u32 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let .Some(raw) = guest_io_read_bytes(input_va, 80u64) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let rv = raw.view_of()
+    if (rd_u32_le(rv, 32u64) ?? 0u32) != 0u32 { fail HostErr.of(ERROR_NOT_SUPPORTED) }
+    let count = (rd_u32_le(rv, 52u64) ?? 0u32).to_u64()
+    if count > (0xFFFF_FFFFu64 - 88u64) / 24u64 { fail HostErr.of(ERROR_ARITHMETIC_OVERFLOW) }
+    if count > 64u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let init_len = 88u64 + count * 24u64
+    let bytes = Vec.with_capacity(init_len)
+    for _ in 0u64..init_len { bytes.push(0u8) }
+    let copy_offs: [u64; 3] = [0u64, 24u64, 48u64]
+    for ci in 0u64..3u64 {
+        let base = copy_offs[ci]
+        for j in 0u64..8u64 { bytes[base + j] = rv[base + j] }
+    }
+    let links: Vec<(u64, u64)> = Vec.new()
+    let keywords: Vec<(u64, u64)> = Vec.with_capacity(count)
+    if count != 0u64 { links.push((56u64, 88u64)) }
+    let attrs_va = rd_u64_le(rv, 56u64) ?? 0u64
+    for i in 0u64..count {
+        let at = 88u64 + i * 24u64
+        let .Some(a_addr) = checked_add64(attrs_va, i * 24u64) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+        let .Some(attr) = guest_io_read_bytes(a_addr, 24u64) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+        let av = attr.view_of()
+        let vlen = (rd_u32_le(av, 12u64) ?? 0u32).to_u64()
+        if vlen > 256u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+        for j in 8u64..16u64 { bytes[at + j] = av[j] }
+        keywords.push((at, rd_u64_le(av, 0u64) ?? 0u64))
+        if vlen != 0u64 {
+            let start = bytes.len()
+            links.push((at + 16u64, start))
+            let padded = align_up_8(vlen)
+            if copy_values {
+                let src_va = rd_u64_le(av, 16u64) ?? 0u64
+                let .Some(vb) = guest_io_read_bytes(src_va, vlen) else { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+                extend_bytes(mut bytes, vb.view_of())
+                for _ in vlen..padded { bytes.push(0u8) }
+            } else {
+                for _ in 0u64..padded { bytes.push(0u8) }
+            }
+        }
+    }
+    let packed = CredPacked { bytes, links }
+    let str_offs: [u64; 4] = [8u64, 16u64, 64u64, 72u64]
+    for si in 0u64..4u64 {
+        let so = str_offs[si]
+        cred_packed_append_text(mut packed, mode, so, rd_u64_le(rv, so) ?? 0u64)?
+    }
+    for ki in 0u64..keywords.len() {
+        let kw = keywords[ki]
+        cred_packed_append_text(mut packed, mode, kw.0, kw.1)?
+    }
+    let final_len = align_up_8(packed.bytes.len())
+    if final_len > packed.bytes.len() { packed.bytes.resize_u8(final_len, 0u8) }
+    packed
+}
+
+/// `CredpConvertOneCredentialSize(mode, input) -> DWORD`.
+pub fn op_credp_convert_one_credential_size(
+    mode: u32,
+    input_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    match (try cred_pack_metadata(mode, input_va, false)) {
+        .Ok(p) => p.bytes.len().to_u32()
+        .Err(_) => 0u32
+    }
+}
+
+/// `CredpConvertCredential(mode, blob_action, input, out) -> DWORD`.
+pub fn op_credp_convert_credential(
+    mut st: SechostCfgmgrState,
+    mode: u32,
+    _blob_action: u32,
+    input_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if out_va == 0u64 || !mem_accessible(out_va, 8u64, true) { return ERROR_INVALID_PARAMETER }
+    let packed = match (try cred_pack_metadata(mode, input_va, true)) {
+        .Ok(p) => move p
+        .Err(e) => return e.code
+    }
+    let block = match (try cred_packed_alloc(mut st, mut packed)) {
+        .Ok(b) => b
+        .Err(e) => {
+            let _ = guest_io_write_u64(out_va, 0u64)
+            return e.code
+        }
+    }
+    if !guest_io_write_u64(out_va, block) {
+        free_local_mem(mut st, block)
+        return ERROR_INVALID_PARAMETER
+    }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `LsaICLookupNames` / `LsaICLookupSids` (`luid187.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn lsa_validate_outputs(ranges: [(u64, u64)]) -> bool needs { SechostCfgmgrHost } {
+    for i in 0u64..ranges.len() {
+        let r = ranges[i]
+        if r.0 == 0u64 { continue }
+        if checked_add64(r.0, r.1).is_none() || !mem_accessible(r.0, r.1, true) { return false }
+        for j in 0u64..i {
+            let o = ranges[j]
+            if ranges_overlap(r.0, r.1, o.0, o.1) { return false }
+        }
+    }
+    true
+}
+
+priv fn lsa_count_mapped(entries_va: u64, count: u64, stride: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if entries_va == 0u64 { return 0u32 }
+    let mapped: u32 = 0u32
+    for i in 0u64..count {
+        let usage = guest_read_u32(entries_va + i * stride) ?? 8u32
+        if usage != 8u32 { mapped += 1u32 }
+    }
+    mapped
+}
+
+priv fn lsa_is_publish_status(st: u32) -> bool {
+    st == STATUS_SUCCESS || st == STATUS_SOME_NOT_MAPPED || st == STATUS_NONE_MAPPED
+}
+
+/// `LsaICLookupNames` (10 Win64 args) -> `NTSTATUS`.
+pub fn op_lsa_ic_lookup_names(
+    policy: u64,
+    flags: u32,
+    count: u32,
+    names_va: u64,
+    domains_va: u64,
+    sids_va: u64,
+    lookup_level: u32,
+    options: u32,
+    mapped_va: u64,
+    client_rev_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if domains_va == 0u64 || sids_va == 0u64 || mapped_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let ranges: [(u64, u64); 4] = [(domains_va, 8u64), (sids_va, 8u64), (mapped_va, 4u64), (client_rev_va, 4u64)]
+    if !lsa_validate_outputs(ranges) { return STATUS_INVALID_PARAMETER }
+    if !guest_io_write_u64(domains_va, 0u64) || !guest_io_write_u64(sids_va, 0u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if policy == 0u64 { return STATUS_INVALID_HANDLE }
+    if count > 1000u32 { return STATUS_TOO_MANY_NAMES }
+    if (options & 0xFFFF_FFF8u32) != 0u32 { return STATUS_NOT_SUPPORTED }
+    if client_rev_va != 0u64 {
+        let rev: u32 = if (options & 2u32) != 0u32 { 1u32 } else { 2u32 }
+        if !guest_io_write_u32(client_rev_va, rev) { return STATUS_INVALID_PARAMETER }
+    }
+    if lookup_level != 1u32 || count == 0u32 || names_va == 0u64 || (flags & 0x7FFF_FFFFu32) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let n = count.to_u64()
+    let .Some(tbl_bytes) = checked_mul64(n, 16u64) else { return STATUS_INVALID_PARAMETER }
+    let .Some(raw_tbl) = guest_io_read_bytes(names_va, tbl_bytes) else { return STATUS_INVALID_PARAMETER }
+    let rtv = raw_tbl.view_of()
+    let snap: Vec<Vec<u8>> = Vec.with_capacity(n)
+    let total_bytes: u64 = 0u64
+    for i in 0u64..n {
+        let off = i * 16u64
+        let len = (rd_u16_le(rtv, off) ?? 0u16).to_u64()
+        let max_len = (rd_u16_le(rtv, off + 2u64) ?? 0u16).to_u64()
+        let buf_va = rd_u64_le(rtv, off + 8u64) ?? 0u64
+        if len == 0u64 {
+            snap.push(Vec.new())
+            continue
+        }
+        if len > max_len || (len & 1u64) != 0u64 || buf_va == 0u64 { return STATUS_INVALID_PARAMETER }
+        total_bytes += len
+        if total_bytes > 4u64 * 1024u64 * 1024u64 { return STATUS_NO_MEMORY }
+        let .Some(nb) = guest_io_read_bytes(buf_va, len) else { return STATUS_INVALID_PARAMETER }
+        snap.push(move nb)
+    }
+    let res = SechostCfgmgrHost.advapi_lsa_lookup_names2(policy, flags, count, snap)
+    if !lsa_is_publish_status(res.status) {
+        if res.domains_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.domains_va) }
+        if res.entries_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.entries_va) }
+        return res.status
+    }
+    let mapped = lsa_count_mapped(res.entries_va, n, 24u64)
+    let pub_ranges: [(u64, u64); 3] = [(domains_va, 8u64), (sids_va, 8u64), (mapped_va, 4u64)]
+    if !lsa_validate_outputs(pub_ranges)
+        || !guest_io_write_u64(domains_va, res.domains_va)
+        || !guest_io_write_u64(sids_va, res.entries_va)
+        || !guest_io_write_u32(mapped_va, mapped)
+    {
+        let _ = guest_io_write_u64(domains_va, 0u64)
+        let _ = guest_io_write_u64(sids_va, 0u64)
+        if res.domains_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.domains_va) }
+        if res.entries_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.entries_va) }
+        return STATUS_INVALID_PARAMETER
+    }
+    res.status
+}
+
+/// `LsaICLookupSids` (9 Win64 args) -> `NTSTATUS`.
+pub fn op_lsa_ic_lookup_sids(
+    policy: u64,
+    count: u32,
+    sids_va: u64,
+    domains_va: u64,
+    names_va: u64,
+    lookup_level: u32,
+    options: u32,
+    mapped_va: u64,
+    client_rev_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if domains_va == 0u64 || names_va == 0u64 || mapped_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let ranges: [(u64, u64); 4] = [(domains_va, 8u64), (names_va, 8u64), (mapped_va, 4u64), (client_rev_va, 4u64)]
+    if !lsa_validate_outputs(ranges) { return STATUS_INVALID_PARAMETER }
+    if client_rev_va != 0u64 && !guest_io_write_u32(client_rev_va, 2u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if policy == 0u64 { return STATUS_INVALID_HANDLE }
+    if count == 0u32 { return STATUS_INVALID_PARAMETER }
+    if count > 20_480u32 { return STATUS_TOO_MANY_SIDS }
+    if lookup_level != 1u32 { return STATUS_INVALID_PARAMETER }
+    if !guest_io_write_u64(domains_va, 0u64) || !guest_io_write_u64(names_va, 0u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if (options & 0xFFFF_FFF8u32) != 0u32 { return STATUS_NOT_SUPPORTED }
+    if (options & 2u32) != 0u32 && client_rev_va != 0u64 && !guest_io_write_u32(client_rev_va, 1u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if sids_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let n = count.to_u64()
+    let .Some(tbl_bytes) = checked_mul64(n, 8u64) else { return STATUS_INVALID_PARAMETER }
+    let .Some(raw_ptrs) = guest_io_read_bytes(sids_va, tbl_bytes) else { return STATUS_INVALID_PARAMETER }
+    let rpv = raw_ptrs.view_of()
+    let snap: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let sp = rd_u64_le(rpv, i * 8u64) ?? 0u64
+        if sp == 0u64 { return STATUS_INVALID_SID }
+        let .Some(hdr) = guest_io_read_bytes(sp, 8u64) else { return STATUS_INVALID_SID }
+        let hv = hdr.view_of()
+        if hv[0u64] != 1u8 || hv[1u64] > 15u8 { return STATUS_INVALID_SID }
+        let slen = 8u64 + hv[1u64].to_u64() * 4u64
+        let .Some(sb) = guest_io_read_bytes(sp, slen) else { return STATUS_INVALID_SID }
+        for j in 0u64..8u64 {
+            if sb[j] != hv[j] { return STATUS_INVALID_SID }
+        }
+        snap.push(move sb)
+    }
+    let res = SechostCfgmgrHost.advapi_lsa_lookup_sids(policy, count, snap)
+    if !lsa_is_publish_status(res.status) {
+        if res.domains_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.domains_va) }
+        if res.entries_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.entries_va) }
+        return res.status
+    }
+    let mapped = lsa_count_mapped(res.entries_va, n, 32u64)
+    let pub_ranges: [(u64, u64); 3] = [(domains_va, 8u64), (names_va, 8u64), (mapped_va, 4u64)]
+    if !lsa_validate_outputs(pub_ranges)
+        || !guest_io_write_u64(domains_va, res.domains_va)
+        || !guest_io_write_u64(names_va, res.entries_va)
+        || !guest_io_write_u32(mapped_va, mapped)
+    {
+        let _ = guest_io_write_u64(domains_va, 0u64)
+        let _ = guest_io_write_u64(names_va, 0u64)
+        if res.domains_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.domains_va) }
+        if res.entries_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.entries_va) }
+        return STATUS_INVALID_PARAMETER
+    }
+    res.status
+}

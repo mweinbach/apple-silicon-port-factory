@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{cfgmgr32,sechost}.rs and submodules,
+// db/win32_apis.tsv, db/wine12_exports.tsv, and Wine 12.0-rc2
+// dlls/{cfgmgr32/cfgmgr32.spec,sechost/sechost.spec} (zero fixed ordinals).
+// Copyright 1995 Sven Verdoolaege, 2003 CodeWeavers Inc. (Ulrich Czekalla),
+// 2005 Mike McCormack, 2007 Rolf Kalbermatter, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Authoritative export tables, `DllRegistry` registration (`80` local `.FnPtr`
+/// + `366` `.Forward` = `446` entries across `cfgmgr32.dll` and `sechost.dll`),
+/// VA/token decoding, and range-split Win64 ABI dispatch (`19` + `61` arms,
+/// both strictly `<= 128`).
+namespace win32_sechost_cfgmgr_ext
+
+/// Sorted ASCII table of the `19` locally dispatched `cfgmgr32.dll` exports (`0..19`).
+pub const CFGMGR32_EXPORT_NAMES: [str; 19] = [
+    "CMP_GetServerSideDeviceInstallFlags",
+    "CMP_Register_Notification",
+    "CMP_WaitServicesAvailable",
+    "CM_Add_Driver_PackageW",
+    "CM_Add_Driver_Package_ExW",
+    "CM_Apply_PowerScheme",
+    "CM_Delete_Driver_PackageW",
+    "CM_Delete_Driver_Package_ExW",
+    "CM_Delete_PowerScheme",
+    "CM_Duplicate_PowerScheme",
+    "CM_Import_PowerScheme",
+    "CM_Install_DevNodeW",
+    "CM_Install_DevNode_ExW",
+    "CM_MapCrToSpErr",
+    "CM_RestoreAll_DefaultPowerSchemes",
+    "CM_Restore_DefaultPowerScheme",
+    "CM_Set_ActiveScheme",
+    "CM_Write_UserPowerKey",
+    "DevSetObjectProperties",
+]
+
+/// Sorted ASCII table of the `61` locally dispatched `sechost.dll` exports (`19..80`).
+pub const SECHOST_EXPORT_NAMES: [str; 61] = [
+    "BuildSecurityDescriptorForSharingAccess",
+    "BuildSecurityDescriptorForSharingAccessEx",
+    "CapabilityCheck",
+    "CapabilityCheckForSingleSessionSku",
+    "ControlServiceExA",
+    "ControlServiceExW",
+    "ConvertSDToStringSDRootDomainW",
+    "ConvertStringSDToSDDomainA",
+    "ConvertStringSDToSDDomainW",
+    "ConvertStringSDToSDRootDomainW",
+    "CreateServiceEx",
+    "CredParseUserNameWithType",
+    "CredpConvertCredential",
+    "CredpConvertOneCredentialSize",
+    "CredpConvertTargetInfo",
+    "EnumerateIdentityProviders",
+    "EtwQueryRealtimeConsumer",
+    "EventAccessControl",
+    "EventAccessQuery",
+    "EventAccessRemove",
+    "FreeTransientObjectSecurityDescriptor",
+    "GetDefaultIdentityProvider",
+    "GetIdentityProviderInfoByGUID",
+    "GetIdentityProviderInfoByName",
+    "GetServiceDirectory",
+    "GetServiceRegistryStateKey",
+    "I_RegisterSvchostNotificationCallback",
+    "I_ScBroadcastServiceControlMessage",
+    "I_ScPnPGetServiceName",
+    "I_ScQueryServiceConfig",
+    "I_ScRegisterDeviceNotification",
+    "I_ScRegisterPreshutdownRestart",
+    "I_ScReparseServiceDatabase",
+    "I_ScRpcBindA",
+    "I_ScRpcBindW",
+    "I_ScSendPnPMessage",
+    "I_ScSendTSMessage",
+    "I_ScUnregisterDeviceNotification",
+    "I_ScValidatePnPService",
+    "LocalGetConditionForString",
+    "LocalGetReferencedTokenTypesForCondition",
+    "LocalGetStringForCondition",
+    "LookupAccountNameLocalA",
+    "LookupAccountNameLocalW",
+    "LsaICLookupNames",
+    "LsaICLookupSids",
+    "LsaLookupGetDomainInfo",
+    "LsaLookupManageSidNameMapping",
+    "LsaLookupOpenLocalPolicy",
+    "LsaLookupSids2",
+    "LsaLookupUserAccountType",
+    "QueryLocalUserServiceName",
+    "QueryServiceDynamicInformation",
+    "QueryTraceProcessingHandle",
+    "QueryTransientObjectSecurityDescriptor",
+    "QueryUserServiceName",
+    "QueryUserServiceNameForContext",
+    "ReleaseIdentityProviderEnumContext",
+    "SubscribeServiceChangeNotifications",
+    "TraceQueryInformation",
+    "UnsubscribeServiceChangeNotifications",
+]
+
+/// Return the exact symbol name for local slot `id` (`0..80`), or `.None`.
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < CFGMGR32_EXPORT_COUNT {
+        return .Some(CFGMGR32_EXPORT_NAMES[idx].clone())
+    }
+    if idx < EXPORT_COUNT {
+        return .Some(SECHOST_EXPORT_NAMES[idx - CFGMGR32_EXPORT_COUNT].clone())
+    }
+    .None
+}
+
+/// Return the canonical DLL name (`"cfgmgr32.dll"` or `"sechost.dll"`) for slot `id`.
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < CFGMGR32_EXPORT_COUNT { return .Some(CFGMGR32_DLL) }
+    if idx < EXPORT_COUNT { return .Some(SECHOST_DLL) }
+    .None
+}
+
+/// Return `(dll, name)` for local slot `id` (`0..80`).
+pub fn export_entry_by_id(id: u32) -> Option<(str, str)> {
+    let .Some(dll) = export_dll_by_id(id) else { return .None }
+    let .Some(name) = export_name_by_id(id) else { return .None }
+    .Some((move dll, move name))
+}
+
+/// Fixed PE32+ ordinal for slot `id` (always `.None`; both specs assign zero fixed ordinals).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Return exported `DataPtr` descriptors (empty; this package exports `0` data symbols).
+pub fn data_exports(_state: SechostCfgmgrState) -> Vec<DataExport> {
+    Vec.new()
+}
+
+/// Look up local slot `id` by exact case-sensitive symbol name (all 80 names are globally unique).
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..CFGMGR32_EXPORT_COUNT {
+        if CFGMGR32_EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    for i in 0u64..SECHOST_EXPORT_COUNT {
+        if SECHOST_EXPORT_NAMES[i] == name { return .Some((CFGMGR32_EXPORT_COUNT + i).to_u32()) }
+    }
+    .None
+}
+
+/// Look up local slot `id` by `(dll, name)` (case-insensitive DLL, exact symbol).
+pub fn export_id_by_dll_name(dll: str, name: str) -> Option<u32> {
+    if ascii_eq_ci(dll, CFGMGR32_DLL) {
+        for i in 0u64..CFGMGR32_EXPORT_COUNT {
+            if CFGMGR32_EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+        }
+        return .None
+    }
+    if ascii_eq_ci(dll, SECHOST_DLL) {
+        for i in 0u64..SECHOST_EXPORT_COUNT {
+            if SECHOST_EXPORT_NAMES[i] == name { return .Some((CFGMGR32_EXPORT_COUNT + i).to_u32()) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for local slot `id` (`0..80`).
+pub fn export_va(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Alias of `export_va`.
+pub fn export_token(id: u32) -> Option<u64> {
+    export_va(id)
+}
+
+/// Decode a synthetic VA relative to `(base, stride)` back into its local slot ID.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(low_u32(idx))
+}
+
+/// Decode a default-band synthetic VA back into its local slot ID.
+pub fn export_id_from_va(va: u64) -> Option<u32> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// True iff `va` is a valid aligned default dispatch token in `[DISPATCH_BASE, DISPATCH_END)`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some()
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, win32_abi_core.ExportKey.Name(name.clone()))) else {
+        return false
+    }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, win32_abi_core.ExportKey.Name(name.clone()))) else {
+        return true
+    }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Validate `(base, stride)` and register all `80` local `.FnPtr` exports and
+/// `366` `.Forward` exports across `cfgmgr32.dll` and `sechost.dll`.
+///
+/// Existing direct `.FnPtr`/`.DataPtr` entries are preserved; `.WineStub` rows
+/// are upgraded. Existing direct non-stub forwards (such as those preloaded
+/// from `port_dll_tables` `wine12_exports.tsv`) are preserved without clobbering.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+
+    let stats = RegisterStats {}
+    for i in 0u64..CFGMGR32_EXPORT_COUNT {
+        let name = CFGMGR32_EXPORT_NAMES[i]
+        if has_direct_concrete(reg, CFGMGR32_DLL, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(CFGMGR32_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.cfgmgr_fn_added += 1u64
+        }
+    }
+    for i in 0u64..SECHOST_EXPORT_COUNT {
+        let name = SECHOST_EXPORT_NAMES[i]
+        let slot = CFGMGR32_EXPORT_COUNT + i
+        if has_direct_concrete(reg, SECHOST_DLL, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(SECHOST_DLL, .Name(name.clone()), .FnPtr(base + slot * stride))
+            stats.sechost_fn_added += 1u64
+        }
+    }
+    for i in 0u64..CFGMGR32_FORWARD_COUNT {
+        let name = CFGMGR32_FORWARDS[i]
+        if has_direct_non_stub(reg, CFGMGR32_DLL, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(CFGMGR32_DLL, .Name(name.clone()), SETUPAPI_DLL, .Name(name.clone()))
+            stats.cfgmgr_fwd_added += 1u64
+        }
+    }
+    for i in 0u64..SECHOST_FORWARD_W12_COUNT {
+        let name = SECHOST_FORWARDS_W12[i]
+        if has_direct_non_stub(reg, SECHOST_DLL, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(SECHOST_DLL, .Name(name.clone()), ADVAPI32_DLL, .Name(name.clone()))
+            stats.sechost_fwd_added += 1u64
+        }
+    }
+    for i in 0u64..SECHOST_FORWARD_SAME_COUNT {
+        let name = SECHOST_FORWARDS_SAME[i]
+        if has_direct_non_stub(reg, SECHOST_DLL, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(SECHOST_DLL, .Name(name.clone()), ADVAPI32_DLL, .Name(name.clone()))
+            stats.sechost_fwd_added += 1u64
+        }
+    }
+    for i in 0u64..SECHOST_FORWARD_RENAMED_COUNT {
+        let pair = SECHOST_FORWARDS_RENAMED[i]
+        if has_direct_non_stub(reg, SECHOST_DLL, pair.0) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(SECHOST_DLL, .Name(pair.0.clone()), ADVAPI32_DLL, .Name(pair.1.clone()))
+            stats.sechost_fwd_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all `80` local `.FnPtr` and `366` `.Forward` exports at
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+// ---------------------------------------------------------------------------
+// Range-split dispatch (`19` + `61` arms, both `<= 128`)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_cfgmgr_0_18(
+    mut st: SechostCfgmgrState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    match id {
+        0u32 => .Some(u32_to_rax(op_cmp_get_server_side_device_install_flags(a.rcx, a.u32(1u64), a.r8)))
+        1u32 => .Some(u32_to_rax(op_cmp_register_notification(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
+        2u32 => .Some(u32_to_rax(op_cmp_wait_services_available(a.rcx)))
+        3u32 => .Some(u32_to_rax(op_cm_add_driver_package_w(
+            mut st, a.rcx, a.rdx, low_u16(a.r8), a.r9, a.arg(4u64),
+            a.arg(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64),
+        )))
+        4u32 => .Some(u32_to_rax(op_cm_add_driver_package_ex_w(
+            mut st, a.rcx, a.rdx, low_u16(a.r8), a.r9, a.arg(4u64),
+            a.arg(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64), a.arg(9u64),
+        )))
+        5u32 => .Some(u32_to_rax(op_cm_apply_power_scheme()))
+        6u32 => .Some(u32_to_rax(op_cm_delete_driver_package_w(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64),
+        )))
+        7u32 => .Some(u32_to_rax(op_cm_delete_driver_package_ex_w(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64),
+        )))
+        8u32 => .Some(u32_to_rax(op_cm_delete_power_scheme(a.rcx, a.rdx)))
+        9u32 => .Some(u32_to_rax(op_cm_duplicate_power_scheme(mut st, a.rcx, a.rdx, a.r8)))
+        10u32 => .Some(u32_to_rax(op_cm_import_power_scheme(mut st, a.rcx, a.rdx, a.r8)))
+        11u32 => .Some(u32_to_rax(op_cm_install_devnode_w(
+            a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64),
+        )))
+        12u32 => .Some(u32_to_rax(op_cm_install_devnode_ex_w(
+            a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64),
+        )))
+        13u32 => .Some(u32_to_rax(op_cm_map_cr_to_sp_err(a.u32(0u64), a.u32(1u64))))
+        14u32 => .Some(u32_to_rax(op_cm_restore_all_default_power_schemes(a.rcx)))
+        15u32 => .Some(u32_to_rax(op_cm_restore_default_power_scheme(a.rcx, a.rdx)))
+        16u32 => .Some(u32_to_rax(op_cm_set_active_scheme(a.rcx, a.rdx)))
+        17u32 => .Some(u32_to_rax(op_cm_write_user_power_key(
+            a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.arg(5u64), a.u32(6u64), a.arg(7u64),
+        )))
+        18u32 => .Some(u32_to_rax(op_dev_set_object_properties(a.u32(0u64), a.rdx, a.u32(2u64), a.r9)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_sechost_19_79(
+    mut st: SechostCfgmgrState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    match id {
+        19u32 => .Some(ntstatus_to_rax(op_build_sd_for_sharing_access(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9)))
+        20u32 => .Some(ntstatus_to_rax(op_build_sd_for_sharing_access_ex(mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64))))
+        21u32 => .Some(ntstatus_to_rax(op_capability_check(a.rcx, a.rdx, a.r8)))
+        22u32 => .Some(ntstatus_to_rax(op_capability_check_single_session(a.rcx, a.rdx, a.r8)))
+        23u32 => .Some(i32_to_rax(op_control_service_ex(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, false)))
+        24u32 => .Some(i32_to_rax(op_control_service_ex(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, true)))
+        25u32 => .Some(i32_to_rax(op_convert_sd_to_string_sd_root_domain_w(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        26u32 => .Some(i32_to_rax(op_convert_string_sd_to_sd_domain(true, a.rcx, a.rdx, a.r8, false, a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        27u32 => .Some(i32_to_rax(op_convert_string_sd_to_sd_domain(true, a.rcx, a.rdx, a.r8, true, a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        28u32 => .Some(i32_to_rax(op_convert_string_sd_to_sd_domain(false, 0u64, a.rcx, a.rdx, true, a.u32(2u64), a.r9, a.arg(4u64))))
+        29u32 => .Some(op_create_service_ex(
+            a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.u32(5u64), a.u32(6u64),
+            a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64), a.arg(11u64), a.arg(12u64), a.arg(13u64),
+        ))
+        30u32 => .Some(ntstatus_to_rax(op_cred_parse_user_name_with_type(a.rcx, a.rdx, a.r8, a.r9)))
+        31u32 => .Some(u32_to_rax(op_credp_convert_credential(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9)))
+        32u32 => .Some(u32_to_rax(op_credp_convert_one_credential_size(a.u32(0u64), a.rdx)))
+        33u32 => .Some(u32_to_rax(op_credp_convert_target_info(mut st, a.u32(0u64), a.rdx, a.r8, a.r9)))
+        34u32 => .Some(u32_to_rax(op_enumerate_identity_providers(mut st, a.rcx, a.u32(1u64), a.r8)))
+        35u32 => .Some(u32_to_rax(op_etw_query_realtime_consumer(a.rcx, a.rdx, a.r8)))
+        36u32 => .Some(u32_to_rax(op_event_access_control(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64), low_u8(a.arg(4u64)))))
+        37u32 => .Some(u32_to_rax(op_event_access_query(st, a.rcx, a.rdx, a.r8)))
+        38u32 => .Some(u32_to_rax(op_event_access_remove(mut st, a.rcx)))
+        39u32 => {
+            op_free_transient_object_sd(mut st, a.rcx)
+            .Some(0u64)
+        }
+        40u32 => .Some(u32_to_rax(op_get_default_identity_provider(a.rcx)))
+        41u32 => .Some(u32_to_rax(op_get_identity_provider_info_by_guid(a.rcx, a.rdx, a.r8)))
+        42u32 => .Some(u32_to_rax(op_get_identity_provider_info_by_name(a.rcx, a.rdx, a.r8)))
+        43u32 => .Some(u32_to_rax(op_get_service_directory(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))))
+        44u32 => .Some(u32_to_rax(op_get_service_registry_state_key(a.rcx, a.u32(1u64), a.u32(2u64), a.r9)))
+        45u32 => .Some(u32_to_rax(op_i_register_svchost_notification_callback(mut st, a.rcx)))
+        46u32 => .Some(u32_to_rax(op_i_sc_broadcast_service_control_message(mut st, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9)))
+        47u32 => .Some(u32_to_rax(op_i_sc_pnp_get_service_name(a.rcx, a.rdx, a.u32(2u64))))
+        48u32 => .Some(u32_to_rax(op_i_sc_query_service_config(mut st, a.rcx, a.u32(1u64), a.r8)))
+        49u32 => .Some(op_i_sc_register_device_notification(mut st, a.rcx, a.rdx, a.r8))
+        50u32 => .Some(u32_to_rax(op_i_sc_register_preshutdown_restart(mut st, a.rcx, a.u32(1u64))))
+        51u32 => .Some(u32_to_rax(op_i_sc_reparse_service_database(a.u32(0u64))))
+        52u32 => .Some(op_i_sc_rpc_bind_a(a.rcx))
+        53u32 => .Some(op_i_sc_rpc_bind_w(a.rcx))
+        54u32 => .Some(u32_to_rax(op_i_sc_send_pnp_message(mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64))))
+        55u32 => .Some(u32_to_rax(op_i_sc_broadcast_service_control_message(mut st, a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9)))
+        56u32 => .Some(i32_to_rax(op_i_sc_unregister_device_notification(mut st, a.rcx)))
+        57u32 => .Some(u32_to_rax(op_i_sc_validate_pnp_service(mut st, a.rcx, a.rdx, a.i32(2u64), a.r9)))
+        58u32 => .Some(u32_to_rax(op_local_get_condition_for_string(
+            mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
+        )))
+        59u32 => .Some(u32_to_rax(op_local_get_referenced_token_types_for_condition(a.rcx, a.u32(1u64), a.r8)))
+        60u32 => .Some(u32_to_rax(op_local_get_string_for_condition(
+            mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        )))
+        61u32 => .Some(i32_to_rax(op_lookup_account_name_local_a(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        62u32 => .Some(i32_to_rax(op_lookup_account_name_local_w(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        63u32 => .Some(ntstatus_to_rax(op_lsa_ic_lookup_names(
+            a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+            a.u32(6u64), a.u32(7u64), a.arg(8u64), a.arg(9u64),
+        )))
+        64u32 => .Some(ntstatus_to_rax(op_lsa_ic_lookup_sids(
+            a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64),
+            a.u32(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64),
+        )))
+        65u32 => .Some(ntstatus_to_rax(op_lsa_lookup_get_domain_info(a.rcx, a.u32(1u64), a.r8)))
+        66u32 => .Some(ntstatus_to_rax(op_lsa_lookup_manage_sid_name_mapping(a.u32(0u64), a.rdx, a.r8)))
+        67u32 => .Some(ntstatus_to_rax(op_lsa_lookup_open_local_policy(a.rcx, a.u32(1u64), a.r8)))
+        68u32 => .Some(ntstatus_to_rax(op_lsa_lookup_sids2(a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64))))
+        69u32 => .Some(ntstatus_to_rax(op_lsa_lookup_user_account_type(a.rcx, a.rdx)))
+        70u32 => .Some(u32_to_rax(op_query_local_user_service_name(a.rcx, a.rdx, a.r8)))
+        71u32 => .Some(i32_to_rax(op_query_service_dynamic_information(mut st, a.rcx, a.u32(1u64), a.r8)))
+        72u32 => .Some(u32_to_rax(op_query_trace_processing_handle(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64))))
+        73u32 => .Some(ntstatus_to_rax(op_query_transient_object_sd(mut st, a.u32(0u64), a.rdx, a.r8)))
+        74u32 => .Some(u32_to_rax(op_query_user_service_name(a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64))))
+        75u32 => .Some(u32_to_rax(op_query_user_service_name_for_context(a.rcx, a.rdx, a.r8, a.r9)))
+        76u32 => {
+            op_release_identity_provider_enum_context(mut st, a.rcx)
+            .Some(0u64)
+        }
+        77u32 => .Some(u32_to_rax(op_subscribe_service_change_notifications(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64))))
+        78u32 => .Some(u32_to_rax(op_trace_query_information(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64))))
+        79u32 => {
+            op_unsubscribe_service_change_notifications(a.rcx)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+/// Dispatch local slot `id` (`0..80`) using the active `SechostCfgmgrHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: SechostCfgmgrState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if state.destroyed { return .None }
+    if id < 19u32 {
+        dispatch_cfgmgr_0_18(mut state, id, args)
+    } else if id.to_u64() < EXPORT_COUNT {
+        dispatch_sechost_19_79(mut state, id, args)
+    } else {
+        .None
+    }
+}
+
+/// Dispatch local slot `id` (`0..80`) under `SechostCfgmgrHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: SechostCfgmgrState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { SechostCfgmgrHost.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, args)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `SechostCfgmgrHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: SechostCfgmgrState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut state, id, args)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under `SechostCfgmgrHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: SechostCfgmgrState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { SechostCfgmgrHost.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, args)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with active `SechostCfgmgrHost`.
+pub fn dispatch_va_with_host(
+    mut state: SechostCfgmgrState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
+/// Dispatch a default-band synthetic VA under `SechostCfgmgrHost.Unavailable`.
+pub fn dispatch_va(
+    mut state: SechostCfgmgrState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { SechostCfgmgrHost.Unavailable } {
+        dispatch_va_with_host(mut state, va, args)
+    }
+}
+
+/// Dispatch a default-band token with active `SechostCfgmgrHost`.
+pub fn dispatch_token_with_host(
+    mut state: SechostCfgmgrState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    dispatch_va_with_host(mut state, token, args)
+}
+
+/// Dispatch a default-band token under `SechostCfgmgrHost.Unavailable`.
+pub fn dispatch_token(
+    mut state: SechostCfgmgrState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, args)
+}
+
+/// Dispatch by exact case-sensitive symbol name with active `SechostCfgmgrHost`.
+pub fn dispatch_by_name_with_host(
+    mut state: SechostCfgmgrState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, args)
+}
+
+/// Dispatch by exact case-sensitive symbol name under `SechostCfgmgrHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut state: SechostCfgmgrState,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut state, id, args)
+}

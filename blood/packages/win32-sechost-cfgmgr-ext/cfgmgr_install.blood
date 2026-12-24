@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/cfgmgr32/install294.rs.
+// Copyright (C) 2026 Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `cfgmgr32.dll` device-node installation exports (`CM_Install_DevNodeW`,
+/// `CM_Install_DevNode_ExW`), preserving exact retail validation order,
+/// `LastError` restoration, and fail-closed delegation to SetupAPI via
+/// `SechostCfgmgrHost`.
+namespace win32_sechost_cfgmgr_ext
+
+priv const INSTALL_ALLOWED_FLAGS: u32 = 0x0000_03FFu32
+priv const DN_NEED_RESTART: u32 = 0x0000_0100u32
+priv const INSTALL_MAX_DEVICE_ID: u64 = 200u64
+priv const INSTALL_MAX_INF_PATH: u64 = 0x104u64
+priv const INSTALL_MAX_DRIVER_NODE: u64 = 0x7FFFu64
+
+priv enum OptWideResult {
+    Absent
+    Present(Vec<u16>)
+    TooLong
+    Fault
+}
+
+priv fn read_opt_wide_checked(
+    va: u64,
+    max_units: u64,
+) -> OptWideResult needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if va == 0u64 { return .Absent }
+    match (try guest_read_wide_units(va, max_units)) {
+        .Ok(u) => .Present(move u)
+        .Err(e) => {
+            if e.code == ERROR_INSUFFICIENT_BUFFER { .TooLong } else { .Fault }
+        }
+    }
+}
+
+priv fn write_install_status_checked(
+    va: u64,
+    code: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if !mem_accessible(va, 4u64, true) { return false }
+    guest_write_u32(va, code)
+}
+
+priv fn cm_install_devnode_inner(
+    dev_inst: u32,
+    driver_inf_va: u64,
+    driver_node_va: u64,
+    reserved_va: u64,
+    install_status_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if dev_inst == 0u32 { return CR_INVALID_DEVNODE }
+    let .Some(id_units) = SechostCfgmgrHost.cm_get_device_id_w(dev_inst) else {
+        return CR_INVALID_DEVNODE
+    }
+    if id_units.is_empty() || id_units.len() >= INSTALL_MAX_DEVICE_ID {
+        return CR_INVALID_DEVNODE
+    }
+    if (flags & (0xFFFF_FFFFu32 ^ INSTALL_ALLOWED_FLAGS)) != 0u32 {
+        return CR_INVALID_FLAG
+    }
+    if install_status_va == 0u64 { return CR_INVALID_POINTER }
+    if !write_install_status_checked(install_status_va, ERROR_SUCCESS) {
+        return CR_FAILURE
+    }
+
+    let inf_units: Vec<u16> = match read_opt_wide_checked(driver_inf_va, INSTALL_MAX_INF_PATH) {
+        .Present(u) => move u
+        .Absent => Vec.new()
+        .TooLong => {
+            return if write_install_status_checked(install_status_va, ERROR_INVALID_PARAMETER) {
+                CR_SUCCESS
+            } else {
+                CR_FAILURE
+            }
+        }
+        .Fault => return CR_FAILURE
+    }
+    let has_driver_node = match read_opt_wide_checked(driver_node_va, INSTALL_MAX_DRIVER_NODE) {
+        .Present(u) => !u.is_empty()
+        .Absent => false
+        .TooLong => {
+            return if write_install_status_checked(install_status_va, ERROR_INVALID_PARAMETER) {
+                CR_SUCCESS
+            } else {
+                CR_FAILURE
+            }
+        }
+        .Fault => return CR_FAILURE
+    }
+    let has_reserved = match read_opt_wide_checked(reserved_va, INSTALL_MAX_DRIVER_NODE) {
+        .Present(u) => !u.is_empty()
+        .Absent => false
+        .TooLong => {
+            return if write_install_status_checked(install_status_va, ERROR_INVALID_PARAMETER) {
+                CR_SUCCESS
+            } else {
+                CR_FAILURE
+            }
+        }
+        .Fault => return CR_FAILURE
+    }
+
+    if inf_units.is_empty() || flags != 0u32 || has_driver_node || has_reserved {
+        return if write_install_status_checked(install_status_va, ERROR_NOT_SUPPORTED) {
+            CR_SUCCESS
+        } else {
+            CR_FAILURE
+        }
+    }
+    if inf_units.len() >= 260u64 {
+        return if write_install_status_checked(install_status_va, ERROR_INVALID_PARAMETER) {
+            CR_SUCCESS
+        } else {
+            CR_FAILURE
+        }
+    }
+
+    let rc = SechostCfgmgrHost.install_devnode_via_setupapi(dev_inst, id_units.view_of(), inf_units.view_of())
+    if rc == ERROR_SUCCESS {
+        if !write_install_status_checked(install_status_va, ERROR_SUCCESS) {
+            return CR_FAILURE
+        }
+        if SechostCfgmgrHost.cm_get_devnode_status(dev_inst) is .Some((status, _)) {
+            if (status & DN_NEED_RESTART) != 0u32 { return CR_NEED_RESTART }
+        }
+        return CR_SUCCESS
+    }
+    if !write_install_status_checked(install_status_va, rc) { return CR_FAILURE }
+    CR_SUCCESS
+}
+
+/// `CM_Install_DevNodeW(dev_inst, inf_path, driver_node, reserved, log_token, install_status, flags) -> CONFIGRET`.
+pub fn op_cm_install_devnode_w(
+    dev_inst: u32,
+    driver_inf_va: u64,
+    driver_node_va: u64,
+    reserved_va: u64,
+    _log_token: u64,
+    install_status_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let saved = get_err()
+    let cr = cm_install_devnode_inner(dev_inst, driver_inf_va, driver_node_va, reserved_va, install_status_va, flags)
+    set_err(saved)
+    cr
+}
+
+/// `CM_Install_DevNode_ExW(..., machine) -> CONFIGRET`.
+pub fn op_cm_install_devnode_ex_w(
+    dev_inst: u32,
+    driver_inf_va: u64,
+    driver_node_va: u64,
+    reserved_va: u64,
+    log_token: u64,
+    install_status_va: u64,
+    flags: u32,
+    machine: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if !SechostCfgmgrHost.cm_local_machine(machine) { return CR_INVALID_POINTER }
+    op_cm_install_devnode_w(dev_inst, driver_inf_va, driver_node_va, reserved_va, log_token, install_status_va, flags)
+}

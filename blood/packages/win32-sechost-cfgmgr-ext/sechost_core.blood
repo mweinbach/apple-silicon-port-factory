@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/sechost.rs,
+// crates/win32-rt/src/misc/sechost/{account543,etw_security,event124}.rs,
+// crates/win32-rt/src/advapi32.rs (control_service_ex, query_service_dynamic_information,
+// get_service_directory, get_service_registry_state_key), and
+// crates/win32-rt/src/advapi32/etw.rs (trace_query_information, query_trace_processing_handle).
+// Adapted from Wine 12.0-rc2 dlls/sechost/service.c and include/wine/plugplay.idl.
+// Copyright 1995 Sven Verdoolaege, 2005 Mike McCormack, 2007 Rolf Kalbermatter.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core `sechost.dll` exports (`28` functions): device-notification lifecycle,
+/// `LookupAccountNameLocalA/W`, `LsaLookupSids2`, `LsaLookupOpenLocalPolicy`,
+/// `LsaLookupGetDomainInfo`, `ControlServiceExA/W`, `QueryServiceDynamicInformation`,
+/// `GetServiceDirectory`, `GetServiceRegistryStateKey`,
+/// `SubscribeServiceChangeNotifications`, `UnsubscribeServiceChangeNotifications`,
+/// `TraceQueryInformation`, `QueryTraceProcessingHandle`, 5 `sechost.dll`-only
+/// scoped SDDL / SID-name-mapping host bridges, `LsaLookupUserAccountType`,
+/// `EventAccess{Control,Query,Remove}`, `EtwQueryRealtimeConsumer`,
+/// `I_ScPnPGetServiceName`, and `I_RegisterSvchostNotificationCallback`.
+namespace win32_sechost_cfgmgr_ext
+
+// ---------------------------------------------------------------------------
+// Device notification hub (`sechost.rs`)
+// ---------------------------------------------------------------------------
+
+priv const HID_IFACE_GUID: [u8; 16] = [
+    0xB2u8, 0x55u8, 0x1Eu8, 0x4Du8, 0x6Fu8, 0xF1u8, 0xCFu8, 0x11u8,
+    0x88u8, 0xCBu8, 0x00u8, 0x11u8, 0x11u8, 0x00u8, 0x00u8, 0x30u8,
+]
+priv const DBT_DEVTYP_DEVICEINTERFACE: u32 = 5u32
+
+priv fn read_dev_notify_filter(
+    filter_va: u64,
+) -> (bool, [u8; 16]) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if filter_va == 0u64 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    let .Some(hdr) = guest_io_read_bytes(filter_va, 12u64) else { fail HostErr.of(ERROR_NOACCESS) }
+    let size = rd_u32_le(hdr.view_of(), 0u64) ?? 0u32
+    let kind = rd_u32_le(hdr.view_of(), 4u64) ?? 0u32
+    let check_sz = if size < 12u32 { 12u64 } else { size.to_u64() }
+    if size > 65_536u32 || !mem_accessible(filter_va, check_sz, false) {
+        fail HostErr.of(ERROR_INVALID_DATA)
+    }
+    if (kind == 0u32 && (size == 0u32 || size >= 12u32)) || (kind == DBT_DEVTYP_DEVICEINTERFACE && size == 12u32) {
+        return (false, [0u8; 16])
+    }
+    if kind == DBT_DEVTYP_DEVICEINTERFACE && size >= 28u32 {
+        let .Some(g) = guest_io_read_guid(filter_va + 12u64) else { fail HostErr.of(ERROR_NOACCESS) }
+        return (true, g)
+    }
+    if kind == 6u32 && size >= 52u32 {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fail HostErr.of(ERROR_INVALID_DATA)
+}
+
+/// `I_ScRegisterDeviceNotification(context, filter, callback) -> HANDLE`.
+pub fn op_i_sc_register_device_notification(
+    mut st: SechostCfgmgrState,
+    context: u64,
+    filter_va: u64,
+    callback: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if !SechostCfgmgrHost.is_valid_callback(callback) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let (has_class, class_guid) = match (try read_dev_notify_filter(filter_va)) {
+        .Ok(v) => v
+        .Err(e) => {
+            set_err(e.code)
+            return 0u64
+        }
+    }
+    if st.dev_listeners.len() >= 4096u64 {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if st.next_dev_listener >= 0xFFFF_FFFFu64 {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    st.next_dev_listener += 1u64
+    let key = DEV_NOTIFY_PREFIX | st.next_dev_listener
+    st.dev_listeners.insert(key, DeviceListener { context, callback, has_class, class_guid })
+    key
+}
+
+/// `I_ScUnregisterDeviceNotification(handle) -> BOOL`.
+pub fn op_i_sc_unregister_device_notification(
+    mut st: SechostCfgmgrState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if st.dev_listeners.remove(handle).is_none() {
+        set_err(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+/// Enqueue a HID arrival/removal broadcast for matching listeners (caller drains on worker).
+pub fn notify_device_change(
+    mut st: SechostCfgmgrState,
+    arrived: bool,
+) needs { SechostCfgmgrHost } {
+    if st.destroyed { return }
+    let targets: Vec<u64> = Vec.new()
+    let keys = st.dev_listeners.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if st.dev_listeners.lookup(k) is .Some(lst) {
+            if !lst.has_class || guid_eq(lst.class_guid, HID_IFACE_GUID) {
+                targets.push(k)
+            }
+        }
+    }
+    if targets.is_empty() || st.dev_events.len() >= 256u64 { return }
+    st.dev_events.push(DeviceChangeEvent { arrived, listener_keys: move targets })
+    if !st.dev_worker_running {
+        st.dev_worker_running = true
+        SechostCfgmgrHost.submit_device_change_worker()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Account / LSA / SDDL / Service / ETW wrappers (`sechost.rs` + `advapi32`)
+// ---------------------------------------------------------------------------
+
+pub fn op_lookup_account_name_local_a(account: u64, sid: u64, bytes: u64, domain: u64, chars: u64, usage: u64) -> i32 needs { SechostCfgmgrHost } {
+    SechostCfgmgrHost.advapi_lookup_account_name_a(account, sid, bytes, domain, chars, usage)
+}
+
+pub fn op_lookup_account_name_local_w(account: u64, sid: u64, bytes: u64, domain: u64, chars: u64, usage: u64) -> i32 needs { SechostCfgmgrHost } {
+    SechostCfgmgrHost.advapi_lookup_account_name_w(account, sid, bytes, domain, chars, usage)
+}
+
+pub fn op_lsa_lookup_sids2(
+    policy: u64,
+    options: u32,
+    count: u32,
+    sids_va: u64,
+    domains_va: u64,
+    names_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if options != 0u32 { return STATUS_NOT_SUPPORTED }
+    if domains_va == 0u64 || names_va == 0u64 || !mem_accessible(domains_va, 8u64, true) || !mem_accessible(names_va, 8u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let _ = guest_write_u64(domains_va, 0u64)
+    let _ = guest_write_u64(names_va, 0u64)
+    let n = count.to_u64()
+    if n == 0u64 || sids_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(tbl) = checked_mul64(n, 8u64) else { return STATUS_INVALID_PARAMETER }
+    if !mem_accessible(sids_va, tbl, false) { return STATUS_INVALID_PARAMETER }
+    let snap: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(sp) = guest_read_u64(sids_va + i * 8u64) else { return STATUS_INVALID_SID }
+        let .Some(hdr) = guest_io_read_bytes(sp, 8u64) else { return STATUS_INVALID_SID }
+        let hv = hdr.view_of()
+        if hv[0u64] != 1u8 || hv[1u64] > 15u8 { return STATUS_INVALID_SID }
+        let slen = 8u64 + hv[1u64].to_u64() * 4u64
+        let .Some(sb) = guest_io_read_bytes(sp, slen) else { return STATUS_INVALID_SID }
+        snap.push(move sb)
+    }
+    let res = SechostCfgmgrHost.advapi_lsa_lookup_sids(policy, count, snap)
+    if res.status == STATUS_SUCCESS || res.status == STATUS_SOME_NOT_MAPPED || res.status == STATUS_NONE_MAPPED {
+        let _ = guest_write_u64(domains_va, res.domains_va)
+        let _ = guest_write_u64(names_va, res.entries_va)
+    } else {
+        if res.domains_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.domains_va) }
+        if res.entries_va != 0u64 { SechostCfgmgrHost.advapi_lsa_free_memory(res.entries_va) }
+    }
+    res.status
+}
+
+pub fn op_lsa_lookup_open_local_policy(oa: u64, access: u32, out_handle: u64) -> u32 needs { SechostCfgmgrHost } {
+    SechostCfgmgrHost.advapi_lsa_open_local_policy(oa, access, out_handle)
+}
+
+pub fn op_lsa_lookup_get_domain_info(
+    policy: u64,
+    info_class: u32,
+    domain_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if domain_info_va == 0u64 || !mem_accessible(domain_info_va, 8u64, true) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if info_class != 5u32 && info_class != 12u32 {
+        let _ = guest_write_u64(domain_info_va, 0u64)
+        return STATUS_INVALID_PARAMETER
+    }
+    SechostCfgmgrHost.advapi_lsa_query_domain_info(policy, info_class, domain_info_va)
+}
+
+priv fn op_convert_string_sd_to_sd_domain(
+    has_domain: bool,
+    domain: u64,
+    root: u64,
+    text: u64,
+    wide: bool,
+    revision: u32,
+    output: u64,
+    size: u64,
+) -> i32 needs { SechostCfgmgrHost } {
+    SechostCfgmgrHost.advapi_convert_string_sd_domain(has_domain, domain, root, text, wide, revision, output, size)
+}
+
+pub fn op_convert_sd_to_string_sd_root_domain_w(
+    root: u64,
+    sd: u64,
+    revision: u32,
+    info: u32,
+    output: u64,
+    len: u64,
+) -> i32 needs { SechostCfgmgrHost } {
+    SechostCfgmgrHost.advapi_convert_sd_to_string_root_domain_w(root, sd, revision, info, output, len)
+}
+
+pub fn op_lsa_lookup_manage_sid_name_mapping(op_type: u32, op_input: u64, op_output: u64) -> u32 needs { SechostCfgmgrHost } {
+    SechostCfgmgrHost.advapi_lsa_manage_sid_name_mapping(op_type, op_input, op_output)
+}
+
+priv fn write_ssp_at(va: u64, s: HostServiceStatus) needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 36] = [0u8; 36]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, s.service_type)
+    std.bytes.store_u32_le_slice(mut buf, 4u64, s.current_state)
+    std.bytes.store_u32_le_slice(mut buf, 8u64, s.controls_accepted)
+    std.bytes.store_u32_le_slice(mut buf, 12u64, s.win32_exit_code)
+    std.bytes.store_u32_le_slice(mut buf, 16u64, s.service_specific_exit_code)
+    std.bytes.store_u32_le_slice(mut buf, 20u64, s.check_point)
+    std.bytes.store_u32_le_slice(mut buf, 24u64, s.wait_hint)
+    std.bytes.store_u32_le_slice(mut buf, 28u64, s.process_id)
+    std.bytes.store_u32_le_slice(mut buf, 32u64, s.service_flags)
+    let _ = guest_write_exact(va, buf)
+}
+
+priv fn svc_may_read(access: u32, req: u32) -> bool {
+    (access & req) == req || (access & 0x1000_0000u32) != 0u32
+}
+
+/// `ControlServiceExA/W(service, control, info_level, params) -> BOOL`.
+pub fn op_control_service_ex(
+    service: u64,
+    control: u32,
+    info_level: u32,
+    params_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if info_level != 1u32 {
+        set_err(ERROR_INVALID_LEVEL)
+        return WIN32_FALSE
+    }
+    if params_va == 0u64 || !mem_accessible(params_va, 56u64, true) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(info) = SechostCfgmgrHost.scm_svc_handle_info(service) else {
+        set_err(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let req: u32 = if control == 1u32 {
+        0x0020u32
+    } else if control == 2u32 || control == 3u32 || (control >= 6u32 && control <= 10u32) {
+        0x0040u32
+    } else if control == 4u32 {
+        0x0080u32
+    } else if control >= 128u32 && control <= 255u32 {
+        0x0100u32
+    } else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !svc_may_read(info.access, req) {
+        set_err(ERROR_ACCESS_DENIED)
+        return WIN32_FALSE
+    }
+    if control == 1u32 {
+        let comment = guest_read_u64(params_va + 8u64) ?? 0u64
+        if comment != 0u64 {
+            let ok = if wide {
+                (try guest_read_wide_units(comment, 128u64)).is_ok()
+            } else {
+                (try guest_read_ansi_bytes(comment, 128u64)).is_ok()
+            }
+            if !ok {
+                set_err(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+        }
+    }
+    if !info.has_handler || info.status.current_state == 1u32 {
+        set_err(ERROR_SERVICE_NOT_ACTIVE)
+        return WIN32_FALSE
+    }
+    let acc = info.status.controls_accepted
+    let accepted = if control == 4u32 || (control >= 128u32 && control <= 255u32) {
+        true
+    } else if control == 1u32 {
+        (acc & 0x01u32) != 0u32
+    } else if control == 2u32 || control == 3u32 {
+        (acc & 0x02u32) != 0u32
+    } else if control == 5u32 {
+        (acc & 0x04u32) != 0u32
+    } else {
+        true
+    }
+    if !accepted {
+        set_err(ERROR_INVALID_SERVICE_CONTROL)
+        return WIN32_FALSE
+    }
+    if info.is_handler_ex {
+        let rc_res = try SechostCfgmgrHost.call_guest8(
+            info.handler_proc, control.to_u64(), 0u64, 0u64, info.handler_ctx, 0u64, 0u64, 0u64, 0u64,
+        )
+        let upd = match SechostCfgmgrHost.scm_svc_handle_info(service) {
+            .Some(u) => u.status
+            .None => info.status
+        }
+        write_ssp_at(params_va + 16u64, upd)
+        match rc_res {
+            .Ok(v) => {
+                let rc = low_u32(v)
+                if rc != ERROR_SUCCESS {
+                    set_err(rc)
+                    return WIN32_FALSE
+                }
+                return WIN32_TRUE
+            }
+            .Err(e) => {
+                set_err(e.code)
+                return WIN32_FALSE
+            }
+        }
+    }
+    let rc_res = try SechostCfgmgrHost.call_guest8(
+        info.handler_proc, control.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    )
+    let upd = match SechostCfgmgrHost.scm_svc_handle_info(service) {
+        .Some(u) => u.status
+        .None => info.status
+    }
+    write_ssp_at(params_va + 16u64, upd)
+    match rc_res {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => {
+            set_err(e.code)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `QueryServiceDynamicInformation(status_handle, info_level, dynamic_info) -> BOOL`.
+pub fn op_query_service_dynamic_information(
+    mut st: SechostCfgmgrState,
+    status_handle: u64,
+    info_level: u32,
+    out_pp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if info_level != 1u32 || out_pp == 0u64 || !mem_accessible(out_pp, 8u64, true) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(info) = SechostCfgmgrHost.scm_status_handle_info(status_handle) else {
+        set_err(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if !info.live {
+        set_err(ERROR_SERVICE_MARKED_FOR_DELETE)
+        return WIN32_FALSE
+    }
+    let reason: u32 = if info.start_type == 2u32 {
+        if info.delayed { 0x10u32 } else { 0x02u32 }
+    } else {
+        0x01u32
+    }
+    let buf = alloc_local_mem(mut st, 4u64, false)
+    if buf == 0u64 {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    if !guest_write_u32(buf, reason) || !guest_write_u64(out_pp, buf) {
+        free_local_mem(mut st, buf)
+        set_err(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn sanitize_service_component(name: str) -> Option<str> {
+    if name.is_empty() || name.len() > 256u64 || name.contains("..")
+        || str_contains_byte(name, 0x2Fu8) || str_contains_byte(name, 0x5Cu8) || str_contains_byte(name, 0u8)
+    {
+        return .None
+    }
+    let b = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if is_ascii_alnum(c) || c == 0x5Fu8 || c == 0x2Du8 || c == 0x2Eu8 {
+            b.push_byte(c)
+        } else {
+            b.push_byte(0x5Fu8)
+        }
+    }
+    (try b.to_str()).ok()
+}
+
+/// `GetServiceDirectory(status_handle, dir_type, path_buf, path_len, required_len) -> DWORD`.
+pub fn op_get_service_directory(
+    status_handle: u64,
+    dir_type: u32,
+    buf_va: u64,
+    buf_len: u32,
+    req_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let bl = buf_len.to_u64()
+    if dir_type != 0u32 || req_va == 0u64 || !mem_accessible(req_va, 4u64, true)
+        || (bl != 0u64 && (buf_va == 0u64 || !mem_accessible(buf_va, bl * 2u64, true)))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(info) = SechostCfgmgrHost.scm_status_handle_info(status_handle) else {
+        return ERROR_INVALID_HANDLE
+    }
+    if !info.live { return ERROR_SERVICE_MARKED_FOR_DELETE }
+    let .Some(clean) = sanitize_service_component(info.service_name) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let win_path = "C:\\ProgramData\\Services\\"
+    win_path.push(clean)
+    win_path.push("\\State")
+    let crc = SechostCfgmgrHost.vfs_create_dir_all(win_path)
+    if crc != ERROR_SUCCESS { return crc }
+    let units = str_to_wide_units(win_path)
+    let needed = units.len() + 1u64
+    let _ = guest_write_u32(req_va, needed.to_u32())
+    if buf_va == 0u64 || bl < needed { return ERROR_INSUFFICIENT_BUFFER }
+    if !guest_write_wide_z(buf_va, units.view_of()) { return ERROR_NOACCESS }
+    ERROR_SUCCESS
+}
+
+/// `GetServiceRegistryStateKey(status_handle, state_type, access_mask, out_key) -> DWORD`.
+pub fn op_get_service_registry_state_key(
+    status_handle: u64,
+    state_type: u32,
+    access_mask: u32,
+    out_key_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let leaf = if state_type == 0u32 {
+        "Parameters"
+    } else if state_type == 1u32 {
+        "State"
+    } else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if out_key_va == 0u64 || !mem_accessible(out_key_va, 8u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(info) = SechostCfgmgrHost.scm_status_handle_info(status_handle) else {
+        return ERROR_INVALID_HANDLE
+    }
+    if !info.live { return ERROR_SERVICE_MARKED_FOR_DELETE }
+    let .Some(clean) = sanitize_service_component(info.service_name) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let subkey = "SYSTEM\\CurrentControlSet\\Services\\"
+    subkey.push(clean)
+    subkey.push("\\")
+    subkey.push(leaf)
+    match (try SechostCfgmgrHost.reg_create_key(HKEY_LOCAL_MACHINE, subkey, access_mask)) {
+        .Ok(kh) => {
+            if !guest_write_u64(out_key_va, kh) {
+                let _ = SechostCfgmgrHost.reg_close_key(kh)
+                return ERROR_NOACCESS
+            }
+            ERROR_SUCCESS
+        }
+        .Err(e) => e.code
+    }
+}
+
+pub fn op_subscribe_service_change_notifications(
+    handle: u64,
+    event_type: u32,
+    callback: u64,
+    context: u64,
+    out_va: u64,
+) -> u32 needs { SechostCfgmgrHost } {
+    SechostCfgmgrHost.scm_subscribe_change(handle, event_type, callback, context, out_va)
+}
+
+pub fn op_unsubscribe_service_change_notifications(sub: u64) needs { SechostCfgmgrHost } {
+    SechostCfgmgrHost.scm_unsubscribe_change(sub)
+}
+
+priv fn flatten_guids(gs: [[u8; 16]]) -> Vec<u8> {
+    let out = Vec.with_capacity(gs.len() * 16u64)
+    for i in 0u64..gs.len() {
+        let g = gs[i]
+        for j in 0u64..16u64 { out.push(g[j]) }
+    }
+    out
+}
+
+/// `TraceQueryInformation(session_handle, info_class, trace_info, info_len, return_len) -> DWORD`.
+pub fn op_trace_query_information(
+    handle: u64,
+    info_class: u32,
+    info_va: u64,
+    info_len: u32,
+    ret_len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let il = info_len.to_u64()
+    if (ret_len_va != 0u64 && !mem_accessible(ret_len_va, 4u64, true))
+        || (il != 0u64 && (info_va == 0u64 || !mem_accessible(info_va, il, true)))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let result: Vec<u8> = if info_class == 0u32 || info_class == 2u32 {
+        match (try SechostCfgmgrHost.etw_registered_guids(info_class == 0u32)) {
+            .Ok(gs) => flatten_guids(gs.view_of())
+            .Err(e) => return e.code
+        }
+    } else if info_class == 11u32 {
+        let v: Vec<u8> = Vec.with_capacity(8u64)
+        push_u32_le_vec(mut v, 1u32)
+        push_u32_le_vec(mut v, 0u32)
+        move v
+    } else if info_class == 12u32 {
+        match (try SechostCfgmgrHost.etw_group_guids()) {
+            .Ok(gs) => flatten_guids(gs.view_of())
+            .Err(e) => return e.code
+        }
+    } else if info_class == 14u32 {
+        match (try SechostCfgmgrHost.etw_session_disallowed(handle)) {
+            .Ok(gs) => flatten_guids(gs.view_of())
+            .Err(e) => return e.code
+        }
+    } else {
+        return ERROR_NOT_SUPPORTED
+    }
+    if ret_len_va != 0u64 { let _ = guest_write_u32(ret_len_va, result.len().to_u32()) }
+    if il < result.len() { return ERROR_BAD_LENGTH }
+    if !result.is_empty() && !guest_write_exact(info_va, result.view_of()) {
+        return ERROR_NOACCESS
+    }
+    ERROR_SUCCESS
+}
+
+/// `QueryTraceProcessingHandle(...) -> DWORD`.
+pub fn op_query_trace_processing_handle(
+    handle: u64,
+    info_class: u32,
+    in_va: u64,
+    in_len: u32,
+    out_va: u64,
+    out_len: u32,
+    ret_len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let il = in_len.to_u64()
+    let ol = out_len.to_u64()
+    if (ret_len_va != 0u64 && !mem_accessible(ret_len_va, 4u64, true))
+        || (il != 0u64 && (in_va == 0u64 || !mem_accessible(in_va, il, false)))
+        || (ol != 0u64 && (out_va == 0u64 || !mem_accessible(out_va, ol, true)))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if handle == 0u64 || handle == INVALID_HANDLE_U64 || !SechostCfgmgrHost.etw_consumer_alive(handle) {
+        return ERROR_INVALID_HANDLE
+    }
+    if info_class != 1u32 || in_len != 0u32 { return ERROR_INVALID_PARAMETER }
+    if ret_len_va != 0u64 { let _ = guest_write_u32(ret_len_va, 48u32) }
+    if ol < 48u64 || out_va == 0u64 { return ERROR_BAD_LENGTH }
+    let part: [u8; 48] = [0u8; 48]
+    let pid: [u8; 16] = [
+        0x50u8, 0x46u8, 0x45u8, 0x54u8, 0x57u8, 0x4Cu8, 0x4Fu8, 0x43u8,
+        0x80u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ]
+    for i in 0u64..16u64 { part[i] = pid[i] }
+    std.bytes.store_u32_le_slice(mut part, 40u64, 1u32)
+    if !guest_write_exact(out_va, part) { return ERROR_NOACCESS }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `LsaLookupUserAccountType` (`account543.rs`)
+// ---------------------------------------------------------------------------
+
+priv const DEF_APPS_SUBS: [u32; 5] = [21u32, 2_702_878_673u32, 795_188_819u32, 444_038_987u32, 2781u32]
+
+priv fn classify_sid_account_type(sid: [u8]) -> Option<u32> {
+    if sid.len() < 8u64 || sid[0u64] != 1u8 || sid[1u64] > 15u8 { return .None }
+    let count = sid[1u64].to_u64()
+    if sid.len() != 8u64 + count * 4u64 { return .None }
+    let hi_zero = sid[2u64] == 0u8 && sid[3u64] == 0u8 && sid[4u64] == 0u8 && sid[5u64] == 0u8 && sid[6u64] == 0u8
+    if hi_zero && sid[7u64] == 12u8 { return .Some(5u32) }
+    if hi_zero && sid[7u64] == 5u8 && count >= 1u64 {
+        let s0 = rd_u32_le(sid, 8u64) ?? 0u32
+        if s0 == 32u32 { return .Some(1u32) }
+        if count > 1u64 && s0 == 21u32 {
+            if count == 5u64 {
+                let is_def = for i in 0u64..5u64 {
+                    if (rd_u32_le(sid, 8u64 + i * 4u64) ?? 0u32) != DEF_APPS_SUBS[i] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if is_def { return .Some(0u32) }
+            }
+            if count == 5u64 {
+                let is_local = for i in 0u64..4u64 {
+                    if (rd_u32_le(sid, 8u64 + i * 4u64) ?? 0u32) != ACCOUNT_DOMAIN_SUBS[i] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if is_local { return .Some(1u32) }
+            }
+            return .Some(3u32)
+        }
+    }
+    .Some(0u32)
+}
+
+/// `LsaLookupUserAccountType(sid, account_type_out) -> NTSTATUS`.
+pub fn op_lsa_lookup_user_account_type(
+    sid_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if out_va == 0u64 || !mem_accessible(out_va, 4u64, true) || !guest_write_u32(out_va, 0u32) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let sid_bytes: Vec<u8> = if sid_va == 0u64 {
+        match (try SechostCfgmgrHost.effective_user_sid()) {
+            .Ok(b) => move b
+            .Err(e) => return e.code
+        }
+    } else {
+        let .Some(hdr) = guest_io_read_bytes(sid_va, 8u64) else { return STATUS_ACCESS_VIOLATION }
+        let hv = hdr.view_of()
+        if hv[0u64] != 1u8 || hv[1u64] > 15u8 { return STATUS_INVALID_PARAMETER }
+        let len = 8u64 + hv[1u64].to_u64() * 4u64
+        if len == 8u64 {
+            move hdr
+        } else {
+            let .Some(full) = guest_io_read_bytes(sid_va, len) else { return STATUS_ACCESS_VIOLATION }
+            for i in 0u64..8u64 {
+                if full[i] != hv[i] { return STATUS_INVALID_PARAMETER }
+            }
+            move full
+        }
+    }
+    let .Some(kind) = classify_sid_account_type(sid_bytes.view_of()) else {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_io_write_u32(out_va, kind) { return STATUS_ACCESS_VIOLATION }
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// ETW provider security (`etw_security.rs`, 3 exports)
+// ---------------------------------------------------------------------------
+
+priv fn etw_default_security() -> EtwProviderSecurity {
+    let sys_subs: [u32; 1] = [18u32]
+    let adm_subs: [u32; 2] = [32u32, 544u32]
+    let ev_subs: [u32; 1] = [0u32]
+    let dacl: Vec<EtwAce> = Vec.new()
+    dacl.push(EtwAce { ace_type: 0u8, ace_flags: 0u8, rights: 0x001F_0FFFu32, sid: build_sid(5u8, sys_subs) })
+    dacl.push(EtwAce { ace_type: 0u8, ace_flags: 0u8, rights: 0x001F_0FFFu32, sid: build_sid(5u8, adm_subs) })
+    dacl.push(EtwAce { ace_type: 0u8, ace_flags: 0u8, rights: 0x0000_0800u32, sid: build_sid(1u8, ev_subs) })
+    EtwProviderSecurity { has_dacl: true, dacl, has_sacl: false, sacl: Vec.new() }
+}
+
+priv fn etw_serialize_acl(aces: [EtwAce]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for _ in 0u64..8u64 { out.push(0u8) }
+    for i in 0u64..aces.len() {
+        let a = aces[i]
+        let ace_len = align_up_4(8u64 + a.sid.len())
+        let start = out.len()
+        out.push(a.ace_type)
+        out.push(a.ace_flags)
+        push_u16_le_vec(mut out, ace_len.to_u16())
+        push_u32_le_vec(mut out, a.rights)
+        extend_bytes(mut out, a.sid.view_of())
+        let end_len = start + ace_len
+        if end_len > out.len() { out.resize_u8(end_len, 0u8) }
+    }
+    out[0u64] = 2u8
+    write_u16_le_at(mut out, 2u64, out.len().to_u16())
+    write_u16_le_at(mut out, 4u64, aces.len().to_u16())
+    out
+}
+
+priv fn etw_to_sd(sec: EtwProviderSecurity) -> Vec<u8> {
+    let sys_subs: [u32; 1] = [18u32]
+    let owner = build_sid(5u8, sys_subs)
+    let group = build_sid(5u8, sys_subs)
+    let ctrl: u16 = 0x8000u16
+    if sec.has_sacl { ctrl = ctrl | 0x0010u16 }
+    if sec.has_dacl { ctrl = ctrl | 0x0004u16 }
+    let sd: Vec<u8> = Vec.new()
+    for _ in 0u64..20u64 { sd.push(0u8) }
+    sd[0u64] = 1u8
+    write_u16_le_at(mut sd, 2u64, ctrl)
+    let sacl_off: u32 = 0u32
+    if sec.has_sacl {
+        sacl_off = sd.len().to_u32()
+        let sb = etw_serialize_acl(sec.sacl.view_of())
+        extend_bytes(mut sd, sb.view_of())
+    }
+    let dacl_off: u32 = 0u32
+    if sec.has_dacl {
+        dacl_off = sd.len().to_u32()
+        let db = etw_serialize_acl(sec.dacl.view_of())
+        extend_bytes(mut sd, db.view_of())
+    }
+    let owner_off = sd.len().to_u32()
+    extend_bytes(mut sd, owner.view_of())
+    let group_off = sd.len().to_u32()
+    extend_bytes(mut sd, group.view_of())
+    write_u32_le_at(mut sd, 4u64, owner_off)
+    write_u32_le_at(mut sd, 8u64, group_off)
+    write_u32_le_at(mut sd, 12u64, sacl_off)
+    write_u32_le_at(mut sd, 16u64, dacl_off)
+    sd
+}
+
+priv fn read_guest_sid_checked(sid_va: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let .Some(hdr) = guest_io_read_bytes(sid_va, 8u64) else { return .None }
+    let hv = hdr.view_of()
+    if hv[0u64] != 1u8 || hv[1u64] > 15u8 { return .None }
+    let len = 8u64 + hv[1u64].to_u64() * 4u64
+    let .Some(full) = guest_io_read_bytes(sid_va, len) else { return .None }
+    if full[0u64] != 1u8 || full[1u64] != hv[1u64] { return .None }
+    .Some(move full)
+}
+
+/// `EventAccessControl(guid, operation, sid, rights, allow_or_deny) -> ULONG`.
+pub fn op_event_access_control(
+    mut st: SechostCfgmgrState,
+    guid_va: u64,
+    op: u32,
+    sid_va: u64,
+    rights: u32,
+    allow_or_deny: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(guid) = guest_io_read_guid(guid_va) else { return ERROR_NOACCESS }
+    if op > 3u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(sid) = read_guest_sid_checked(sid_va) else { return ERROR_INVALID_SID }
+    let ace = if op == 0u32 || op == 2u32 {
+        EtwAce { ace_type: if allow_or_deny != 0u8 { 0u8 } else { 1u8 }, ace_flags: 0u8, rights, sid: move sid }
+    } else {
+        EtwAce { ace_type: 2u8, ace_flags: if allow_or_deny != 0u8 { 0x40u8 } else { 0x80u8 }, rights, sid: move sid }
+    }
+    let key = format_guid_hex(guid)
+    if !st.etw_security.contains_str(key) && st.etw_security.len() >= 4096u64 {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let entry = match st.etw_security.remove(key) {
+        .Some(e) => move e
+        .None => etw_default_security()
+    }
+    if op == 0u32 {
+        entry.has_dacl = true
+        entry.dacl.clear()
+        entry.dacl.push(move ace)
+    } else if op == 1u32 {
+        entry.has_sacl = true
+        entry.sacl.clear()
+        entry.sacl.push(move ace)
+    } else if op == 2u32 {
+        entry.has_dacl = true
+        if entry.dacl.len() >= 256u64 {
+            st.etw_security.insert(move key, move entry)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        if ace.ace_type == 1u8 {
+            let pos = entry.dacl.len()
+            for i in 0u64..entry.dacl.len() {
+                if entry.dacl[i].ace_type != 1u8 {
+                    pos = i
+                    break
+                }
+            }
+            entry.dacl.push(move ace)
+            let j = entry.dacl.len() - 1u64
+            while j > pos {
+                let tmp = std.mem.replace(mut entry.dacl[j - 1u64], EtwAce { ace_type: 0u8, ace_flags: 0u8, rights: 0u32, sid: Vec.new() })
+                let cur = std.mem.replace(mut entry.dacl[j], move tmp)
+                entry.dacl[j - 1u64] = move cur
+                j -= 1u64
+            }
+        } else {
+            entry.dacl.push(move ace)
+        }
+    } else {
+        entry.has_sacl = true
+        if entry.sacl.len() >= 256u64 {
+            st.etw_security.insert(move key, move entry)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        entry.sacl.push(move ace)
+    }
+    st.etw_security.insert(move key, move entry)
+    ERROR_SUCCESS
+}
+
+/// `EventAccessQuery(guid, buffer, buffer_size) -> ULONG`.
+pub fn op_event_access_query(
+    st: SechostCfgmgrState,
+    guid_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(guid) = guest_io_read_guid(guid_va) else { return ERROR_NOACCESS }
+    if size_va == 0u64 || !mem_accessible(size_va, 4u64, true) { return ERROR_INVALID_PARAMETER }
+    let .Some(cap32) = guest_read_u32(size_va) else { return ERROR_INVALID_PARAMETER }
+    let cap = cap32.to_u64()
+    let key = format_guid_hex(guid)
+    let sd = match st.etw_security.get_view_str(key) {
+        .Some(sec) => etw_to_sd(sec)
+        .None => etw_to_sd(etw_default_security())
+    }
+    let _ = guest_write_u32(size_va, sd.len().to_u32())
+    if buf_va == 0u64 || cap < sd.len() { return ERROR_MORE_DATA }
+    if !guest_io_write_bytes(buf_va, sd.view_of()) { return ERROR_NOACCESS }
+    ERROR_SUCCESS
+}
+
+/// `EventAccessRemove(guid) -> ULONG`.
+pub fn op_event_access_remove(
+    mut st: SechostCfgmgrState,
+    guid_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(guid) = guest_io_read_guid(guid_va) else { return ERROR_NOACCESS }
+    let _ = st.etw_security.remove(format_guid_hex(guid))
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// `event124.rs` (3 exports + `should_forward_low_resources` hook)
+// ---------------------------------------------------------------------------
+
+/// `EtwQueryRealtimeConsumer(trace_handle, events_lost_out, buffers_lost_out) -> ULONG`.
+pub fn op_etw_query_realtime_consumer(
+    trace_handle: u64,
+    events_va: u64,
+    buffers_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if trace_handle == 0u64 || trace_handle == INVALID_HANDLE_U64 {
+        return ERROR_INVALID_HANDLE
+    }
+    if events_va == 0u64 || buffers_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let (ev, bufs) = match (try SechostCfgmgrHost.etw_query_realtime_consumer(trace_handle)) {
+        .Ok(c) => c
+        .Err(e) => return e.code
+    }
+    if !mem_accessible(events_va, 4u64, true) || !mem_accessible(buffers_va, 4u64, true) {
+        return ERROR_NOACCESS
+    }
+    if !guest_write_u32(events_va, ev) || !guest_write_u32(buffers_va, bufs) {
+        return ERROR_NOACCESS
+    }
+    ERROR_SUCCESS
+}
+
+/// `I_ScPnPGetServiceName(status_handle, name_out, cch) -> DWORD`.
+pub fn op_i_sc_pnp_get_service_name(
+    status_handle: u64,
+    out_va: u64,
+    cch: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if status_handle == 0u64 { return ERROR_SERVICE_NOT_IN_EXE }
+    let .Some(info) = SechostCfgmgrHost.scm_status_handle_info(status_handle) else {
+        return ERROR_SERVICE_NOT_IN_EXE
+    }
+    if !info.live { return ERROR_SERVICE_NOT_IN_EXE }
+    if cch == 0u32 { return ERROR_SUCCESS }
+    if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if cch > 0x7FFF_FFFFu32 {
+        return if mem_accessible(out_va, 2u64, true) && guest_write_u16(out_va, 0u16) {
+            ERROR_SUCCESS
+        } else {
+            ERROR_NOACCESS
+        }
+    }
+    let max_chars = (cch - 1u32).to_u64()
+    let units = str_to_wide_units(info.service_name)
+    let take = if units.len() < max_chars { units.len() } else { max_chars }
+    let buf = Vec.with_capacity((take + 1u64) * 2u64)
+    for i in 0u64..take { push_u16_le_vec(mut buf, units[i]) }
+    push_u16_le_vec(mut buf, 0u16)
+    if !guest_io_write_bytes(out_va, buf.view_of()) { return ERROR_NOACCESS }
+    ERROR_SUCCESS
+}
+
+/// `I_RegisterSvchostNotificationCallback(callback) -> DWORD`.
+pub fn op_i_register_svchost_notification_callback(
+    mut st: SechostCfgmgrState,
+    callback: u64,
+) -> u32 needs { SechostCfgmgrHost } {
+    if callback != 0u64 && !SechostCfgmgrHost.is_valid_callback(callback) {
+        return ERROR_INVALID_PARAMETER
+    }
+    st.svchost_notify_cb = callback
+    ERROR_SUCCESS
+}
+
+/// Shared hook for `ControlService(..., SERVICE_CONTROL_LOWRESOURCES = 0x60)`.
+pub fn should_forward_low_resources(
+    mut st: SechostCfgmgrState,
+    service_name: str,
+) -> bool needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if st.destroyed { return false }
+    let cb = st.svchost_notify_cb
+    if cb == 0u64 { return true }
+    if !SechostCfgmgrHost.is_valid_callback(cb) { return false }
+    if st.svchost_notify_active { return false }
+    st.svchost_notify_active = true
+    let wunits = str_to_wide_units(service_name)
+    let wbytes = (wunits.len() + 1u64) * 2u64
+    let scratch_opt = state_vm_alloc(mut st, align_up_8(wbytes) + 16u64)
+    let .Some(scratch) = scratch_opt else {
+        st.svchost_notify_active = false
+        return false
+    }
+    let _ = guest_write_wide_z(scratch, wunits.view_of())
+    let notif_va = scratch + align_up_8(wbytes)
+    let _ = guest_write_u64(notif_va, SechostCfgmgrHost.available_physical_memory())
+    let _ = guest_write_u32(notif_va + 8u64, 0u32)
+    let _ = guest_write_u32(notif_va + 12u64, 0u32)
+    let rc_res = try SechostCfgmgrHost.call_guest8(cb, 0x60u64, scratch, notif_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let fwd = guest_read_u32(notif_va + 8u64) ?? 0u32
+    let _ = st.try_free_alloc(scratch)
+    st.svchost_notify_active = false
+    match rc_res {
+        .Ok(v) => low_u32(v) == ERROR_SUCCESS && fwd != 0u32
+        .Err(_) => false
+    }
+}

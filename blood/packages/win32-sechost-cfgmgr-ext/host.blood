@@ -1,0 +1,690 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{cfgmgr32,sechost}.rs and submodules
+// (21 source files), defining the decoupled host service boundary for slot 0x6A.
+// Copyright 1995 Sven Verdoolaege, 2003 CodeWeavers Inc. (Ulrich Czekalla),
+// 2005 Mike McCormack, 2007 Rolf Kalbermatter, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled host hook service (`SechostCfgmgrHost`) and fail-closed default
+/// layer (`SechostCfgmgrHost.Unavailable`) bridging `win32_sechost_cfgmgr_ext`
+/// to guest memory probing, allocators, callbacks, registry, NT registry/license,
+/// SetupAPI/CfgMgr/powercfg, verified driver-store directory-fd VFS, tokens/LSA/
+/// SDDL, SCM, RPC, and ETW state owned by sibling packages or `port_runner`.
+namespace win32_sechost_cfgmgr_ext
+
+/// Win32 or NTSTATUS error payload returned by failing host hooks.
+@derive(Copy, Eq, Show)
+pub struct HostErr {
+    pub code: u32
+}
+
+/// Construct a `HostErr` carrying `code`.
+pub fn HostErr.of(code: u32) -> HostErr {
+    HostErr { code }
+}
+
+/// Registry value returned by `reg_query_value` / `nt_query_value_partial`.
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Snapshot of a single power scheme setting imported from a `.pow` REGF hive.
+@derive(Copy, Eq, Show)
+pub struct PowSettingEntry {
+    pub subgroup: [u8; 16]
+    pub setting: [u8; 16]
+    pub has_ac: bool
+    pub ac_value: u32
+    pub has_dc: bool
+    pub dc_value: u32
+}
+
+/// Verified virtual `C:` root descriptor returned by `pkg_open_vroot`.
+@derive(Eq, Show)
+pub struct HostVroot {
+    pub canon_root: str
+    pub dev: u64
+    pub root_fd: u64
+}
+
+/// Verified mount walk returned by `pkg_open_mount_c`.
+@derive(Eq, Show)
+pub struct HostMountOpen {
+    pub vroot: HostVroot
+    pub dir_fd: u64
+    pub rel_components: Vec<str>
+}
+
+/// Opened child directory descriptor returned by `pkg_open_child_dir`.
+@derive(Eq, Show)
+pub struct HostDirOpen {
+    pub dir_fd: u64
+    pub actual_name: str
+    pub dev: u64
+    pub ino: u64
+}
+
+/// Metadata returned by `pkg_stat_entry` (`fstatat(..., AT_SYMLINK_NOFOLLOW)`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostEntryStat {
+    pub is_dir: bool = false
+    pub is_reg: bool = false
+    pub is_symlink: bool = false
+    pub size: u64 = 0u64
+    pub dev: u64 = 0u64
+    pub ino: u64 = 0u64
+}
+
+/// File snapshot returned by `pkg_read_file`.
+@derive(Eq, Show)
+pub struct HostFileRead {
+    pub data: Vec<u8>
+    pub dev: u64
+    pub ino: u64
+    pub actual_name: str
+}
+
+/// Resolved target kind from `dev_lookup_object` (`DevSetObjectProperties`).
+@derive(Copy, Eq, Show)
+pub struct DevObjectTarget {
+    /// `1` = device, `2` = interface, `3` = setup/interface class, `4` = container (read-only).
+    pub kind: u32
+    pub token: u64
+}
+
+/// Effective caller token identity returned by `effective_token_identity`.
+@derive(Eq, Show)
+pub struct TokenIdentity {
+    pub sid_units: Vec<u16>
+    pub session_id: u32
+    pub auth_id: u64
+}
+
+/// Pair of derived capability SIDs (`GroupSid`, `CapabilitySid`).
+@derive(Eq, Show)
+pub struct DerivedCapSids {
+    pub group_sid: Vec<u8>
+    pub cap_sid: Vec<u8>
+}
+
+/// `SERVICE_STATUS_PROCESS` fields returned by `scm_query_status_process`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostServiceStatus {
+    pub service_type: u32 = 0u32
+    pub current_state: u32 = 0u32
+    pub controls_accepted: u32 = 0u32
+    pub win32_exit_code: u32 = 0u32
+    pub service_specific_exit_code: u32 = 0u32
+    pub check_point: u32 = 0u32
+    pub wait_hint: u32 = 0u32
+    pub process_id: u32 = 0u32
+    pub service_flags: u32 = 0u32
+}
+
+/// Live service configuration strings returned by `scm_query_config`.
+@derive(Eq, Show)
+pub struct HostServiceConfig {
+    pub service_type: u32
+    pub display_name: str
+    pub description: str
+    pub image_path: str
+}
+
+/// Active Win32 service entry returned by `scm_enum_active_win32`.
+@derive(Eq, Show)
+pub struct HostActiveService {
+    pub name: str
+    pub controls_accepted: u32
+}
+
+/// Resolved `SERVICE_STATUS_HANDLE` metadata for `sechost` status-handle APIs.
+@derive(Eq, Show)
+pub struct HostStatusHandleInfo {
+    pub service_name: str
+    pub live: bool
+    pub start_type: u32
+    pub delayed: bool
+}
+
+/// Resolved `SC_HANDLE` metadata for `ControlServiceExA/W`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostSvcHandleInfo {
+    pub access: u32 = 0u32
+    pub has_handler: bool = false
+    pub is_handler_ex: bool = false
+    pub handler_proc: u64 = 0u64
+    pub handler_ctx: u64 = 0u64
+    pub status: HostServiceStatus = HostServiceStatus {}
+}
+
+/// Result of `advapi_lsa_lookup_names2` / `advapi_lsa_lookup_sids`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostLsaLookupResult {
+    /// Raw `NTSTATUS` bit pattern (`i32` cast to `u32`).
+    pub status: u32 = 0u32
+    pub domains_va: u64 = 0u64
+    pub entries_va: u64 = 0u64
+}
+
+/// Decoupled host hook service for `win32_sechost_cfgmgr_ext`.
+///
+/// The default `.Unavailable` layer fails closed (never fakes success, never
+/// mutates host state). For `local_alloc` and `process_heap_alloc`, `.None`
+/// signals that no host allocator is wired (allowing pure in-memory callers to
+/// fall back to `SechostCfgmgrState`'s owned `vm_allocs`), whereas `.Some(0)`
+/// signals genuine host OOM.
+pub service SechostCfgmgrHost default SechostCfgmgrHost.Unavailable {
+    // 1. Memory probing, guest identity, heap, and callbacks
+    fn check_memory(addr: u64, len: u64, write: bool) -> bool
+    fn windows_dir() -> str
+    fn system_dir() -> str
+    fn computer_name() -> str
+    fn computer_name_ex(fmt: u32) -> Option<str>
+    fn is_multi_session_sku() -> bool
+    fn available_physical_memory() -> u64
+    fn is_valid_callback(addr: u64) -> bool
+    fn call_guest8(
+        proc_addr: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> u64 fails { HostErr }
+    fn submit_device_change_worker()
+    fn local_alloc(bytes: u64, zero: bool) -> Option<u64>
+    fn local_free(ptr: u64) -> bool
+    fn register_cred_free_owner(ptr: u64)
+    fn process_heap_alloc(bytes: u64) -> Option<u64>
+    fn process_heap_free(ptr: u64) -> bool
+
+    // 2. Guest Win32 / NT registry and license store
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> u64 fails { HostErr }
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> u64 fails { HostErr }
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_enum_key(hkey: u64, index: u32) -> str fails { HostErr }
+    fn reg_query_value(hkey: u64, name: str) -> HostRegValue fails { HostErr }
+    /// Open an NT registry path read-only; `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn nt_open_key_read(nt_path_units: [u16]) -> u64 fails { HostErr }
+    /// Query `KeyValuePartialInformation`; `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn nt_query_value_partial(hkey: u64, name: str) -> HostRegValue fails { HostErr }
+    fn nt_close(handle: u64)
+    /// Query `NtQueryLicenseValue`; `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn nt_query_license_value(name_units: [u16]) -> HostRegValue fails { HostErr }
+
+    // 3. SetupAPI / CfgMgr / powercfg bridges
+    fn cm_local_machine(machine: u64) -> bool
+    fn cm_locate_root_devnode(machine: u64) -> u32
+    fn cm_get_device_id_w(devinst: u32) -> Option<Vec<u16>>
+    fn cm_get_devnode_status(devinst: u32) -> Option<(u32, u32)>
+    fn cm_register_notification(filter_va: u64, ctx: u64, callback: u64, out_va: u64) -> u32
+    /// Resolve `(object_type, object_id)`; `HostErr.code` is raw `HRESULT` (`u32`).
+    fn dev_lookup_object(object_type: u32, object_id: str) -> DevObjectTarget fails { HostErr }
+    /// Write or delete one validated `DEVPROPERTY`; returns raw `HRESULT` (`u32`).
+    fn dev_set_object_property(target: DevObjectTarget, fmtid: [u8; 16], pid: u32, ty: u32, data: [u8]) -> u32
+    /// Execute compatible-driver install for `(devinst, device_id, inf_path)`; returns Win32 error (`0` = ok).
+    fn install_devnode_via_setupapi(devinst: u32, device_id_units: [u16], inf_path_units: [u16]) -> u32
+    fn pow_apply() -> u32
+    fn pow_write_index(is_dc: bool, scheme: [u8; 16], subgroup: [u8; 16], setting: [u8; 16], value: u32) -> u32
+    fn pow_write_text(scheme: [u8; 16], value_name: str, utf16le_z: [u8]) -> u32
+    fn pow_set_active(scheme: [u8; 16]) -> u32
+    fn pow_restore_default(scheme: [u8; 16]) -> u32
+    fn pow_restore_all() -> u32
+    fn pow_duplicate(src: [u8; 16], has_dst: bool, dst: [u8; 16]) -> [u8; 16] fails { HostErr }
+    fn pow_delete(scheme: [u8; 16]) -> u32
+    fn pow_import(
+        has_dst: bool,
+        dst: [u8; 16],
+        friendly_name: Option<Vec<u8>>,
+        description: Option<Vec<u8>>,
+        settings: Vec<PowSettingEntry>,
+    ) -> [u8; 16] fails { HostErr }
+    fn pow_read_guest_file(win_path: str) -> Vec<u8> fails { HostErr }
+    fn primary_display_pci_id() -> str
+    fn setup_collect_present_hwids() -> Vec<str> fails { HostErr }
+    fn setup_verify_staged_inf(staged_guest_inf: str, oem_leaf: str) -> u32
+    fn setup_display_inf_paths() -> Vec<str> fails { HostErr }
+
+    // 4. Verified driver-store directory-fd VFS (`pkg301`)
+    fn pkg_check_store_boundaries(inf_root: str, store_root: str) -> u32
+    fn pkg_is_removable(canonical_c: str) -> bool
+    fn pkg_dos_target(canonical_c: str) -> str
+    fn pkg_open_vroot() -> HostVroot fails { HostErr }
+    fn pkg_open_mount_c(canonical_c: str) -> HostMountOpen fails { HostErr }
+    fn pkg_open_child_dir(parent_fd: u64, comp: str, vroot_dev: u64, vroot_canon: str) -> HostDirOpen fails { HostErr }
+    fn pkg_ensure_shared_dir(guest_c: str) -> HostDirOpen fails { HostErr }
+    fn pkg_create_dir_exclusive(parent_fd: u64, name: str, vroot_dev: u64, vroot_canon: str) -> HostDirOpen fails { HostErr }
+    fn pkg_close_dir(dir_fd: u64)
+    fn pkg_list_dir(dir_fd: u64, max_entries: u64) -> Vec<str> fails { HostErr }
+    fn pkg_stat_entry(dir_fd: u64, name: str) -> HostEntryStat fails { HostErr }
+    fn pkg_read_file(dir_fd: u64, name: str, max_bytes: u64, vroot_dev: u64, vroot_canon: str) -> HostFileRead fails { HostErr }
+    fn pkg_write_file_exclusive(dir_fd: u64, name: str, data: [u8], vroot_dev: u64, vroot_canon: str) -> (u64, u64) fails { HostErr }
+    fn pkg_unlink_verified(dir_fd: u64, name: str, dev: u64, ino: u64, vroot_dev: u64, vroot_canon: str) -> u32
+    fn pkg_rmdir_verified(dir_fd: u64, name: str, dev: u64, ino: u64, vroot_dev: u64, vroot_canon: str) -> u32
+    fn vfs_create_dir_all(win_path: str) -> u32
+
+    // 5. Tokens, LSA, SDDL, security, and ANSI/Unicode conversion
+    /// `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn effective_user_sid() -> Vec<u8> fails { HostErr }
+    /// `HostErr.code` is Win32 error.
+    fn effective_token_identity() -> TokenIdentity fails { HostErr }
+    /// Open/duplicate caller impersonation token (`>= SecurityImpersonation`); Win32 error on failure.
+    fn open_effective_impersonation_token() -> u64 fails { HostErr }
+    fn is_token_elevated(token: u64) -> bool
+    /// `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn token_user_sid(token: u64) -> Vec<u8> fails { HostErr }
+    /// `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn token_appcontainer_sid(token: u64) -> Option<Vec<u8>> fails { HostErr }
+    /// `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn token_integrity_rid(token: u64) -> u32 fails { HostErr }
+    /// `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn token_is_appcontainer(token: u64) -> bool fails { HostErr }
+    /// `RtlCheckTokenMembershipEx`; `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn token_check_membership(token: u64, sid: [u8], flags: u32) -> bool fails { HostErr }
+    /// `RtlCheckTokenCapability`; `HostErr.code` is raw `NTSTATUS` (`u32`).
+    fn token_check_capability(token: u64, cap_sid: [u8]) -> bool fails { HostErr }
+    /// `NtOpenProcessTokenEx(CURRENT_PROCESS, TOKEN_QUERY)`; raw `NTSTATUS`.
+    fn open_process_token_query() -> u64 fails { HostErr }
+    /// `RtlDeriveCapabilitySidsFromName`; raw `NTSTATUS`.
+    fn derive_capability_sids(name_units: [u16]) -> DerivedCapSids fails { HostErr }
+    /// `AccessCheck` on a self-relative SD against an impersonation token; returns `true` iff granted.
+    fn access_check_sd(sd: [u8], token: u64, desired: u32, generic: [u32; 4]) -> bool
+    fn rtl_valid_relative_sd(sd: [u8]) -> bool
+    /// `ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl_units, 1)`; `HostErr.code` = Win32 error.
+    fn sddl_to_sd_w(sddl_units: [u16]) -> Vec<u8> fails { HostErr }
+    /// `RtlAnsiStringToUnicodeString`; returns UTF-16LE bytes (without NUL) or Win32 error.
+    fn ansi_to_wide(ansi: [u8]) -> Vec<u8> fails { HostErr }
+    /// `RtlUnicodeStringToAnsiString`; returns ANSI bytes (without NUL) or Win32 error.
+    fn wide_to_ansi(wide_units: [u16]) -> Vec<u8> fails { HostErr }
+    fn advapi_lookup_account_name_a(account: u64, sid: u64, bytes: u64, domain: u64, chars: u64, usage: u64) -> i32
+    fn advapi_lookup_account_name_w(account: u64, sid: u64, bytes: u64, domain: u64, chars: u64, usage: u64) -> i32
+    fn advapi_lsa_open_local_policy(oa: u64, access: u32, out_handle: u64) -> u32
+    fn advapi_lsa_query_domain_info(policy: u64, info_class: u32, out_info: u64) -> u32
+    fn advapi_lsa_lookup_names2(policy: u64, flags: u32, count: u32, names: Vec<Vec<u8>>) -> HostLsaLookupResult
+    fn advapi_lsa_lookup_sids(policy: u64, count: u32, sids: Vec<Vec<u8>>) -> HostLsaLookupResult
+    fn advapi_lsa_free_memory(ptr: u64)
+    fn advapi_convert_string_sd_domain(
+        has_domain: bool,
+        domain: u64,
+        root: u64,
+        text: u64,
+        wide: bool,
+        revision: u32,
+        output: u64,
+        size: u64,
+    ) -> i32
+    fn advapi_convert_sd_to_string_root_domain_w(
+        root: u64,
+        sd: u64,
+        revision: u32,
+        info: u32,
+        output: u64,
+        len: u64,
+    ) -> i32
+    fn advapi_lsa_manage_sid_name_mapping(op_type: u32, op_input: u64, op_output: u64) -> u32
+
+    // 6. SCM, RPC, and ETW bridges
+    fn scm_open_manager(access: u32) -> u64 fails { HostErr }
+    fn scm_close(handle: u64)
+    fn scm_open_service(scm: u64, name: str, access: u32) -> u64 fails { HostErr }
+    fn scm_create_service(
+        scm: u64,
+        name: str,
+        display: Option<str>,
+        access: u32,
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        binary_path: Option<str>,
+        load_group: Option<str>,
+        tag_id_va: u64,
+        deps: Option<Vec<u16>>,
+    ) -> u64 fails { HostErr }
+    fn scm_delete_service(svc: u64) -> u32
+    fn scm_change_config(
+        svc: u64,
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        binary_path: Option<str>,
+        load_group: Option<str>,
+        deps: Option<Vec<u16>>,
+        display: Option<str>,
+    ) -> u32
+    fn scm_change_description(svc: u64, desc: str) -> u32
+    fn scm_query_config(svc: u64) -> HostServiceConfig fails { HostErr }
+    fn scm_query_status_process(svc: u64) -> HostServiceStatus fails { HostErr }
+    fn scm_query_security(svc: u64, info: u32) -> Vec<u8> fails { HostErr }
+    fn scm_enum_active_win32(scm: u64) -> Vec<HostActiveService> fails { HostErr }
+    fn scm_enum_probe(handle: u64) -> u32
+    fn scm_wait_service_state(handle: u64, state_mask: u32, timeout: u32) -> u32
+    fn scm_control_service(svc: u64, control: u32) -> u32
+    fn scm_service_sequence(svc: u64) -> Option<u32>
+    fn scm_service_handler(svc: u64, required_accept: u32) -> Option<(u64, u64)>
+    fn scm_status_handle_info(status_handle: u64) -> Option<HostStatusHandleInfo>
+    fn scm_svc_handle_info(svc: u64) -> Option<HostSvcHandleInfo>
+    fn scm_subscribe_change(handle: u64, event_type: u32, callback: u64, context: u64, out_va: u64) -> u32
+    fn scm_unsubscribe_change(sub_handle: u64)
+    fn rpc_bind_local_scm() -> u64
+    fn rpc_current_call_handle() -> u64
+    fn rpc_impersonate_client(binding: u64) -> u32
+    fn rpc_revert_to_self() -> u32
+    fn etw_query_realtime_consumer(trace_handle: u64) -> (u32, u32) fails { HostErr }
+    fn etw_registered_guids(all: bool) -> Vec<[u8; 16]> fails { HostErr }
+    fn etw_group_guids() -> Vec<[u8; 16]> fails { HostErr }
+    fn etw_session_disallowed(handle: u64) -> Vec<[u8; 16]> fails { HostErr }
+    fn etw_consumer_alive(handle: u64) -> bool
+}
+
+/// Honest fail-closed default layer for `SechostCfgmgrHost`.
+pub layer SechostCfgmgrHost.Unavailable: SechostCfgmgrHost {
+    fn check_memory(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn system_dir() -> str { "C:\\Windows\\system32" }
+    fn computer_name() -> str { "WIN64PORT" }
+    fn computer_name_ex(_fmt: u32) -> Option<str> { .None }
+    fn is_multi_session_sku() -> bool { false }
+    fn available_physical_memory() -> u64 { 0u64 }
+    fn is_valid_callback(_addr: u64) -> bool { false }
+    fn call_guest8(
+        _proc_addr: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn submit_device_change_worker() {}
+    fn local_alloc(_bytes: u64, _zero: bool) -> Option<u64> { .None }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn register_cred_free_owner(_ptr: u64) {}
+    fn process_heap_alloc(_bytes: u64) -> Option<u64> { .None }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn reg_enum_key(_hkey: u64, _index: u32) -> str fails { HostErr } {
+        fail HostErr.of(ERROR_NO_MORE_ITEMS)
+    }
+    fn reg_query_value(_hkey: u64, _name: str) -> HostRegValue fails { HostErr } {
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn nt_open_key_read(_nt_path_units: [u16]) -> u64 fails { HostErr } {
+        fail HostErr.of(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    fn nt_query_value_partial(_hkey: u64, _name: str) -> HostRegValue fails { HostErr } {
+        fail HostErr.of(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+    fn nt_close(_handle: u64) {}
+    fn nt_query_license_value(_name_units: [u16]) -> HostRegValue fails { HostErr } {
+        fail HostErr.of(STATUS_OBJECT_NAME_NOT_FOUND)
+    }
+
+    fn cm_local_machine(machine: u64) -> bool { machine == 0u64 }
+    fn cm_locate_root_devnode(_machine: u64) -> u32 { CR_CALL_NOT_IMPLEMENTED }
+    fn cm_get_device_id_w(_devinst: u32) -> Option<Vec<u16>> { .None }
+    fn cm_get_devnode_status(_devinst: u32) -> Option<(u32, u32)> { .None }
+    fn cm_register_notification(_filter_va: u64, _ctx: u64, _callback: u64, _out_va: u64) -> u32 {
+        CR_CALL_NOT_IMPLEMENTED
+    }
+    fn dev_lookup_object(_object_type: u32, _object_id: str) -> DevObjectTarget fails { HostErr } {
+        fail HostErr.of(E_NOTIMPL_U32)
+    }
+    fn dev_set_object_property(_target: DevObjectTarget, _fmtid: [u8; 16], _pid: u32, _ty: u32, _data: [u8]) -> u32 {
+        E_NOTIMPL_U32
+    }
+    fn install_devnode_via_setupapi(_devinst: u32, _device_id_units: [u16], _inf_path_units: [u16]) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn pow_apply() -> u32 { ERROR_NOT_SUPPORTED }
+    fn pow_write_index(_is_dc: bool, _scheme: [u8; 16], _subgroup: [u8; 16], _setting: [u8; 16], _value: u32) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn pow_write_text(_scheme: [u8; 16], _value_name: str, _utf16le_z: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn pow_set_active(_scheme: [u8; 16]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn pow_restore_default(_scheme: [u8; 16]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn pow_restore_all() -> u32 { ERROR_NOT_SUPPORTED }
+    fn pow_duplicate(_src: [u8; 16], _has_dst: bool, _dst: [u8; 16]) -> [u8; 16] fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn pow_delete(_scheme: [u8; 16]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn pow_import(
+        _has_dst: bool,
+        _dst: [u8; 16],
+        _friendly_name: Option<Vec<u8>>,
+        _description: Option<Vec<u8>>,
+        _settings: Vec<PowSettingEntry>,
+    ) -> [u8; 16] fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn pow_read_guest_file(_win_path: str) -> Vec<u8> fails { HostErr } {
+        fail HostErr.of(ERROR_PATH_NOT_FOUND)
+    }
+    fn primary_display_pci_id() -> str { "" }
+    fn setup_collect_present_hwids() -> Vec<str> fails { HostErr } {
+        fail HostErr.of(ERROR_ACCESS_DENIED)
+    }
+    fn setup_verify_staged_inf(_staged_guest_inf: str, _oem_leaf: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn setup_display_inf_paths() -> Vec<str> fails { HostErr } {
+        fail HostErr.of(ERROR_ACCESS_DENIED)
+    }
+
+    fn pkg_check_store_boundaries(_inf_root: str, _store_root: str) -> u32 { ERROR_SUCCESS }
+    fn pkg_is_removable(_canonical_c: str) -> bool { false }
+    fn pkg_dos_target(canonical_c: str) -> str { canonical_c.clone() }
+    fn pkg_open_vroot() -> HostVroot fails { HostErr } { fail HostErr.of(ERROR_PATH_NOT_FOUND) }
+    fn pkg_open_mount_c(_canonical_c: str) -> HostMountOpen fails { HostErr } {
+        fail HostErr.of(ERROR_PATH_NOT_FOUND)
+    }
+    fn pkg_open_child_dir(_parent_fd: u64, _comp: str, _vroot_dev: u64, _vroot_canon: str) -> HostDirOpen fails { HostErr } {
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn pkg_ensure_shared_dir(_guest_c: str) -> HostDirOpen fails { HostErr } {
+        fail HostErr.of(ERROR_PATH_NOT_FOUND)
+    }
+    fn pkg_create_dir_exclusive(_parent_fd: u64, _name: str, _vroot_dev: u64, _vroot_canon: str) -> HostDirOpen fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn pkg_close_dir(_dir_fd: u64) {}
+    fn pkg_list_dir(_dir_fd: u64, _max_entries: u64) -> Vec<str> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn pkg_stat_entry(_dir_fd: u64, _name: str) -> HostEntryStat fails { HostErr } {
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn pkg_read_file(_dir_fd: u64, _name: str, _max_bytes: u64, _vroot_dev: u64, _vroot_canon: str) -> HostFileRead fails { HostErr } {
+        fail HostErr.of(ERROR_FILE_NOT_FOUND)
+    }
+    fn pkg_write_file_exclusive(_dir_fd: u64, _name: str, _data: [u8], _vroot_dev: u64, _vroot_canon: str) -> (u64, u64) fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn pkg_unlink_verified(_dir_fd: u64, _name: str, _dev: u64, _ino: u64, _vroot_dev: u64, _vroot_canon: str) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn pkg_rmdir_verified(_dir_fd: u64, _name: str, _dev: u64, _ino: u64, _vroot_dev: u64, _vroot_canon: str) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn vfs_create_dir_all(_win_path: str) -> u32 { ERROR_NOT_SUPPORTED }
+
+    fn effective_user_sid() -> Vec<u8> fails { HostErr } { fail HostErr.of(STATUS_NOT_SUPPORTED) }
+    fn effective_token_identity() -> TokenIdentity fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn open_effective_impersonation_token() -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_ACCESS_DENIED)
+    }
+    fn is_token_elevated(_token: u64) -> bool { false }
+    fn token_user_sid(_token: u64) -> Vec<u8> fails { HostErr } {
+        fail HostErr.of(STATUS_NOT_SUPPORTED)
+    }
+    fn token_appcontainer_sid(_token: u64) -> Option<Vec<u8>> fails { HostErr } {
+        fail HostErr.of(STATUS_NOT_SUPPORTED)
+    }
+    fn token_integrity_rid(_token: u64) -> u32 fails { HostErr } {
+        fail HostErr.of(STATUS_NOT_SUPPORTED)
+    }
+    fn token_is_appcontainer(_token: u64) -> bool fails { HostErr } {
+        fail HostErr.of(STATUS_NOT_SUPPORTED)
+    }
+    fn token_check_membership(_token: u64, _sid: [u8], _flags: u32) -> bool fails { HostErr } {
+        fail HostErr.of(STATUS_NOT_SUPPORTED)
+    }
+    fn token_check_capability(_token: u64, _cap_sid: [u8]) -> bool fails { HostErr } {
+        fail HostErr.of(STATUS_NOT_SUPPORTED)
+    }
+    fn open_process_token_query() -> u64 fails { HostErr } {
+        fail HostErr.of(STATUS_NOT_SUPPORTED)
+    }
+    fn derive_capability_sids(_name_units: [u16]) -> DerivedCapSids fails { HostErr } {
+        fail HostErr.of(STATUS_NOT_SUPPORTED)
+    }
+    fn access_check_sd(_sd: [u8], _token: u64, _desired: u32, _generic: [u32; 4]) -> bool { false }
+    fn rtl_valid_relative_sd(sd: [u8]) -> bool { is_valid_self_relative_sd_basic(sd) }
+    fn sddl_to_sd_w(_sddl_units: [u16]) -> Vec<u8> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn ansi_to_wide(_ansi: [u8]) -> Vec<u8> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn wide_to_ansi(_wide_units: [u16]) -> Vec<u8> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn advapi_lookup_account_name_a(_account: u64, _sid: u64, _bytes: u64, _domain: u64, _chars: u64, _usage: u64) -> i32 {
+        WIN32_FALSE
+    }
+    fn advapi_lookup_account_name_w(_account: u64, _sid: u64, _bytes: u64, _domain: u64, _chars: u64, _usage: u64) -> i32 {
+        WIN32_FALSE
+    }
+    fn advapi_lsa_open_local_policy(_oa: u64, _access: u32, _out_handle: u64) -> u32 {
+        STATUS_NOT_SUPPORTED
+    }
+    fn advapi_lsa_query_domain_info(_policy: u64, _info_class: u32, _out_info: u64) -> u32 {
+        STATUS_NOT_SUPPORTED
+    }
+    fn advapi_lsa_lookup_names2(_policy: u64, _flags: u32, _count: u32, _names: Vec<Vec<u8>>) -> HostLsaLookupResult {
+        HostLsaLookupResult { status: STATUS_NOT_SUPPORTED, domains_va: 0u64, entries_va: 0u64 }
+    }
+    fn advapi_lsa_lookup_sids(_policy: u64, _count: u32, _sids: Vec<Vec<u8>>) -> HostLsaLookupResult {
+        HostLsaLookupResult { status: STATUS_NOT_SUPPORTED, domains_va: 0u64, entries_va: 0u64 }
+    }
+    fn advapi_lsa_free_memory(_ptr: u64) {}
+    fn advapi_convert_string_sd_domain(
+        _has_domain: bool,
+        _domain: u64,
+        _root: u64,
+        _text: u64,
+        _wide: bool,
+        _revision: u32,
+        _output: u64,
+        _size: u64,
+    ) -> i32 {
+        WIN32_FALSE
+    }
+    fn advapi_convert_sd_to_string_root_domain_w(
+        _root: u64,
+        _sd: u64,
+        _revision: u32,
+        _info: u32,
+        _output: u64,
+        _len: u64,
+    ) -> i32 {
+        WIN32_FALSE
+    }
+    fn advapi_lsa_manage_sid_name_mapping(_op_type: u32, _op_input: u64, _op_output: u64) -> u32 {
+        STATUS_NOT_SUPPORTED
+    }
+
+    fn scm_open_manager(_access: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn scm_close(_handle: u64) {}
+    fn scm_open_service(_scm: u64, _name: str, _access: u32) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_SERVICE_DOES_NOT_EXIST)
+    }
+    fn scm_create_service(
+        _scm: u64,
+        _name: str,
+        _display: Option<str>,
+        _access: u32,
+        _service_type: u32,
+        _start_type: u32,
+        _error_control: u32,
+        _binary_path: Option<str>,
+        _load_group: Option<str>,
+        _tag_id_va: u64,
+        _deps: Option<Vec<u16>>,
+    ) -> u64 fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn scm_delete_service(_svc: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn scm_change_config(
+        _svc: u64,
+        _service_type: u32,
+        _start_type: u32,
+        _error_control: u32,
+        _binary_path: Option<str>,
+        _load_group: Option<str>,
+        _deps: Option<Vec<u16>>,
+        _display: Option<str>,
+    ) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn scm_change_description(_svc: u64, _desc: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn scm_query_config(_svc: u64) -> HostServiceConfig fails { HostErr } {
+        fail HostErr.of(ERROR_INVALID_HANDLE)
+    }
+    fn scm_query_status_process(_svc: u64) -> HostServiceStatus fails { HostErr } {
+        fail HostErr.of(ERROR_INVALID_HANDLE)
+    }
+    fn scm_query_security(_svc: u64, _info: u32) -> Vec<u8> fails { HostErr } {
+        fail HostErr.of(ERROR_ACCESS_DENIED)
+    }
+    fn scm_enum_active_win32(_scm: u64) -> Vec<HostActiveService> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn scm_enum_probe(_handle: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn scm_wait_service_state(_handle: u64, _state_mask: u32, _timeout: u32) -> u32 {
+        ERROR_INVALID_HANDLE
+    }
+    fn scm_control_service(_svc: u64, _control: u32) -> u32 { ERROR_NOT_SUPPORTED }
+    fn scm_service_sequence(_svc: u64) -> Option<u32> { .None }
+    fn scm_service_handler(_svc: u64, _required_accept: u32) -> Option<(u64, u64)> { .None }
+    fn scm_status_handle_info(_status_handle: u64) -> Option<HostStatusHandleInfo> { .None }
+    fn scm_svc_handle_info(_svc: u64) -> Option<HostSvcHandleInfo> { .None }
+    fn scm_subscribe_change(_handle: u64, _event_type: u32, _callback: u64, _context: u64, _out_va: u64) -> u32 {
+        ERROR_NOT_SUPPORTED
+    }
+    fn scm_unsubscribe_change(_sub_handle: u64) {}
+    fn rpc_bind_local_scm() -> u64 { 0u64 }
+    fn rpc_current_call_handle() -> u64 { 0u64 }
+    fn rpc_impersonate_client(_binding: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn rpc_revert_to_self() -> u32 { ERROR_NOT_SUPPORTED }
+    fn etw_query_realtime_consumer(_trace_handle: u64) -> (u32, u32) fails { HostErr } {
+        fail HostErr.of(ERROR_INVALID_HANDLE)
+    }
+    fn etw_registered_guids(_all: bool) -> Vec<[u8; 16]> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn etw_group_guids() -> Vec<[u8; 16]> fails { HostErr } {
+        fail HostErr.of(ERROR_NOT_SUPPORTED)
+    }
+    fn etw_session_disallowed(_handle: u64) -> Vec<[u8; 16]> fails { HostErr } {
+        fail HostErr.of(ERROR_INVALID_HANDLE)
+    }
+    fn etw_consumer_alive(_handle: u64) -> bool { false }
+}

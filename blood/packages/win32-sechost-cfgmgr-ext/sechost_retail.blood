@@ -1,0 +1,1376 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/sechost/retail50.rs.
+// Copyright (C) 2026 Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `sechost.dll` transient-object SD, sharing-access SD, and MS-DTYP 2.4.4.17
+/// conditional ACE `"artx"` compiler/decompiler/token-type exports (`7` functions):
+/// `FreeTransientObjectSecurityDescriptor`, `QueryTransientObjectSecurityDescriptor`,
+/// `BuildSecurityDescriptorForSharingAccess`, `BuildSecurityDescriptorForSharingAccessEx`,
+/// `LocalGetConditionForString`, `LocalGetStringForCondition`, and
+/// `LocalGetReferencedTokenTypesForCondition`.
+namespace win32_sechost_cfgmgr_ext
+
+priv const COND_MAX_WIDE_UNITS: u64 = 32_768u64
+priv const COND_MAX_BYTES: u64 = 256u64 * 1024u64
+priv const COND_MAX_DEPTH: u64 = 255u64
+priv const GENERIC_ALL_MASK: u32 = 0x1000_0000u32
+priv const RET_LOCAL_SYSTEM_SID: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]
+
+// ---------------------------------------------------------------------------
+// Transient object security descriptors (2 exports)
+// ---------------------------------------------------------------------------
+
+priv fn transient_obj_prefix(object_type: u32) -> Option<str> {
+    match object_type {
+        0u32 => .Some("%5C%5C.%5CMutex%5C")
+        1u32 => .Some("%5C%5C.%5CEvent%5C")
+        2u32 => .Some("%5C%5C.%5CSemaphore%5C")
+        3u32 => .Some("%5C%5C.%5CWaitableTimer%5C")
+        4u32 => .Some("%5C%5C.%5CJobObject%5C")
+        5u32 => .Some("%5C%5C.%5CFileMapping%5C")
+        6u32 => .Some("%5C%5C.%5CNamedPipe%5C")
+        8u32 => .Some("%5C%5C.%5CAlpcPort%5C")
+        9u32 => .Some("%5C%5C.%5CRpc%5C")
+        10u32 => .Some("%5C%5C.%5CWnf%5C")
+        11u32 => .Some("%5C%5C.%5CTemplate%5C")
+        12u32 => .Some("%5C%5C.%5CPrivate%5C")
+        _ => .None
+    }
+}
+
+priv fn replace_percent_s_units(tpl: [u16], repl: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(tpl.len())
+    let i: u64 = 0u64
+    let n = tpl.len()
+    while i < n {
+        if i + 1u64 < n && tpl[i] == 0x25u16 && tpl[i + 1u64] == 0x73u16 {
+            extend_units(mut out, repl)
+            i += 2u64
+        } else {
+            out.push(tpl[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn alloc_heap_copy(
+    mut st: SechostCfgmgrState,
+    bytes: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let ptr = alloc_heap_mem(mut st, bytes.len())
+    if ptr == 0u64 { return 0u64 }
+    if !bytes.is_empty() && !guest_write_exact(ptr, bytes) {
+        free_heap_mem(mut st, ptr)
+        return 0u64
+    }
+    ptr
+}
+
+/// `FreeTransientObjectSecurityDescriptor(sd)`.
+pub fn op_free_transient_object_sd(
+    mut st: SechostCfgmgrState,
+    sd_va: u64,
+) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if sd_va != 0u64 { free_heap_mem(mut st, sd_va) }
+}
+
+/// `QueryTransientObjectSecurityDescriptor(object_type, object_name, out_sd) -> NTSTATUS`.
+pub fn op_query_transient_object_sd(
+    mut st: SechostCfgmgrState,
+    object_type: u32,
+    name_va: u64,
+    out_sd_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if name_va == 0u64 || out_sd_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    if !mem_accessible(out_sd_va, 8u64, true) { return STATUS_ACCESS_VIOLATION }
+    let .Some(prefix) = transient_obj_prefix(object_type) else { return STATUS_INVALID_PARAMETER }
+    let name_units = match (try guest_read_wide_units(name_va, COND_MAX_WIDE_UNITS)) {
+        .Ok(u) => move u
+        .Err(e) => return if e.code == ERROR_NOACCESS { STATUS_ACCESS_VIOLATION } else { STATUS_INVALID_PARAMETER }
+    }
+    let key_units = str_to_wide_units("\\REGISTRY\\MACHINE\\Software\\Microsoft\\SecurityManager\\TransientObjects\\")
+    push_str_as_units(mut key_units, prefix)
+    for i in 0u64..name_units.len() {
+        let u = name_units[i]
+        if u == 0x5Cu16 {
+            key_units.push(0x25u16)
+            key_units.push(0x35u16)
+            key_units.push(0x43u16)
+        } else {
+            key_units.push(u)
+        }
+    }
+    if key_units.len() * 2u64 > 65_533u64 { return STATUS_INVALID_PARAMETER }
+    let kh = match (try SechostCfgmgrHost.nt_open_key_read(key_units.view_of())) {
+        .Ok(h) => h
+        .Err(e) => return e.code
+    }
+    let rv = match (try SechostCfgmgrHost.nt_query_value_partial(kh, "SecurityDescriptor")) {
+        .Ok(v) => move v
+        .Err(e) => {
+            SechostCfgmgrHost.nt_close(kh)
+            return e.code
+        }
+    }
+    SechostCfgmgrHost.nt_close(kh)
+    if rv.data.len() <= 4u64 || rv.data.len() + 12u64 > COND_MAX_BYTES {
+        return STATUS_INVALID_TRANSIENT_SD
+    }
+    if rv.reg_type == REG_BINARY {
+        if !SechostCfgmgrHost.rtl_valid_relative_sd(rv.data.view_of()) {
+            return STATUS_INVALID_TRANSIENT_SD
+        }
+        let ptr = alloc_heap_copy(mut st, rv.data.view_of())
+        if ptr == 0u64 { return STATUS_NO_MEMORY }
+        if !guest_io_write_u64(out_sd_va, ptr) {
+            free_heap_mem(mut st, ptr)
+            return STATUS_ACCESS_VIOLATION
+        }
+        return STATUS_SUCCESS
+    }
+    if rv.reg_type == REG_SZ {
+        if rv.data.len() < 2u64 || (rv.data.len() & 1u64) != 0u64 { return STATUS_INVALID_TRANSIENT_SD }
+        let units = bytes_to_wide_units(rv.data.view_of())
+        while !units.is_empty() && units[units.len() - 1u64] == 0u16 {
+            if (try units.pop()).is_err() { break }
+        }
+        if units.is_empty() { return STATUS_INVALID_TRANSIENT_SD }
+        let has_close_brace = false
+        for i in 0u64..units.len() {
+            if units[i] == 0u16 { return STATUS_INVALID_TRANSIENT_SD }
+            if units[i] == 0x7Du16 { has_close_brace = true }
+        }
+        if units[0u64] == 0x7Bu16 {
+            return if has_close_brace { STATUS_NOT_SUPPORTED } else { STATUS_INVALID_TRANSIENT_SD }
+        }
+        let user_sid = match (try SechostCfgmgrHost.token_user_sid(EFFECTIVE_TOKEN_PSEUDO)) {
+            .Ok(s) => move s
+            .Err(e) => return e.code
+        }
+        let .Some(sid_str) = format_sid_string(user_sid.view_of()) else { return STATUS_UNSUCCESSFUL }
+        let sid_units = str_to_wide_units(sid_str)
+        let expanded = replace_percent_s_units(units.view_of(), sid_units.view_of())
+        let sd_bytes = match (try SechostCfgmgrHost.sddl_to_sd_w(expanded.view_of())) {
+            .Ok(b) => move b
+            .Err(_) => return STATUS_UNSUCCESSFUL
+        }
+        if sd_bytes.is_empty() { return STATUS_UNSUCCESSFUL }
+        let ptr = alloc_heap_copy(mut st, sd_bytes.view_of())
+        if ptr == 0u64 { return STATUS_NO_MEMORY }
+        if !guest_io_write_u64(out_sd_va, ptr) {
+            free_heap_mem(mut st, ptr)
+            return STATUS_ACCESS_VIOLATION
+        }
+        return STATUS_SUCCESS
+    }
+    STATUS_INVALID_TRANSIENT_SD
+}
+
+// ---------------------------------------------------------------------------
+// Sharing access SD builders (2 exports)
+// ---------------------------------------------------------------------------
+
+priv fn finish_sharing_st(st: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if (st & 0x8000_0000u32) != 0u32 {
+        set_err(ntstatus_to_win32(st))
+    }
+    st
+}
+
+priv fn push_ace_to_acl(mut acl: Vec<u8>, ace_type: u8, mask: u32, sid: [u8]) {
+    let ace_len = align_up_4(8u64 + sid.len())
+    let start = acl.len()
+    acl.push(ace_type)
+    acl.push(0u8)
+    push_u16_le_vec(mut acl, ace_len.to_u16())
+    push_u32_le_vec(mut acl, mask)
+    extend_bytes(mut acl, sid)
+    let end_len = start + ace_len
+    if end_len > acl.len() { acl.resize_u8(end_len, 0u8) }
+}
+
+priv fn finalize_acl(mut acl: Vec<u8>, count: u16) {
+    acl[0u64] = 2u8
+    write_u16_le_at(mut acl, 2u64, acl.len().to_u16())
+    write_u16_le_at(mut acl, 4u64, count)
+}
+
+/// `BuildSecurityDescriptorForSharingAccess(...) -> NTSTATUS`.
+pub fn op_build_sd_for_sharing_access(
+    mut st: SechostCfgmgrState,
+    target_tok: u64,
+    source_tok: u64,
+    access_mask: u32,
+    out_sd_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    op_build_sd_for_sharing_access_ex(mut st, target_tok, source_tok, access_mask, 0u32, out_sd_va)
+}
+
+/// `BuildSecurityDescriptorForSharingAccessEx(...) -> NTSTATUS`.
+pub fn op_build_sd_for_sharing_access_ex(
+    mut st: SechostCfgmgrState,
+    target_tok: u64,
+    source_tok: u64,
+    access_mask: u32,
+    mandatory_policy: u32,
+    out_sd_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if target_tok == 0u64 || access_mask == 0u32 || out_sd_va == 0u64 {
+        return finish_sharing_st(STATUS_INVALID_PARAMETER)
+    }
+    if !guest_io_write_u64(out_sd_va, 0u64) {
+        return finish_sharing_st(STATUS_ACCESS_VIOLATION)
+    }
+    let target_user = match (try SechostCfgmgrHost.token_user_sid(target_tok)) {
+        .Ok(s) => move s
+        .Err(e) => return finish_sharing_st(e.code)
+    }
+    let target_ac = match (try SechostCfgmgrHost.token_appcontainer_sid(target_tok)) {
+        .Ok(s) => move s
+        .Err(e) => return finish_sharing_st(e.code)
+    }
+    let owned_src = 0u64
+    let eff_src = if source_tok == 0u64 {
+        let h = match (try SechostCfgmgrHost.open_process_token_query()) {
+            .Ok(v) => v
+            .Err(e) => return finish_sharing_st(e.code)
+        }
+        owned_src = h
+        h
+    } else {
+        source_tok
+    }
+    let res = build_sharing_inner(
+        mut st, target_tok, eff_src, target_user.view_of(), move target_ac,
+        access_mask, mandatory_policy, out_sd_va,
+    )
+    if owned_src != 0u64 { SechostCfgmgrHost.nt_close(owned_src) }
+    finish_sharing_st(res)
+}
+
+priv fn build_sharing_inner(
+    mut st: SechostCfgmgrState,
+    target_tok: u64,
+    source_tok: u64,
+    target_user: [u8],
+    move target_ac: Option<Vec<u8>>,
+    access_mask: u32,
+    mandatory_policy: u32,
+    out_sd_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    let source_user = match (try SechostCfgmgrHost.token_user_sid(source_tok)) {
+        .Ok(s) => move s
+        .Err(e) => return e.code
+    }
+    let source_ac = match (try SechostCfgmgrHost.token_appcontainer_sid(source_tok)) {
+        .Ok(s) => move s
+        .Err(e) => return e.code
+    }
+    let same_ac = false
+    if bytes_eq(target_user, source_user.view_of()) {
+        if target_ac is .Some(ta) && source_ac is .Some(sa) && bytes_eq(ta.view_of(), sa.view_of()) {
+            same_ac = true
+        }
+    }
+    let has_sacl = false
+    let sacl: Vec<u8> = Vec.new()
+    let il_equal = true
+    if mandatory_policy != 0u32 {
+        let src_il = match (try SechostCfgmgrHost.token_integrity_rid(source_tok)) {
+            .Ok(v) => v
+            .Err(e) => return e.code
+        }
+        let tgt_il = match (try SechostCfgmgrHost.token_integrity_rid(target_tok)) {
+            .Ok(v) => v
+            .Err(e) => return e.code
+        }
+        il_equal = src_il == tgt_il
+        let min_il = if src_il < tgt_il { src_il } else { tgt_il }
+        let label: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8]
+        std.bytes.store_u32_le_slice(mut label, 8u64, min_il)
+        for _ in 0u64..8u64 { sacl.push(0u8) }
+        push_ace_to_acl(mut sacl, 0x11u8, mandatory_policy, label)
+        finalize_acl(mut sacl, 1u16)
+        has_sacl = true
+    }
+    if il_equal && same_ac { return STATUS_SUCCESS }
+
+    let dacl: Vec<u8> = Vec.new()
+    for _ in 0u64..8u64 { dacl.push(0u8) }
+    let dcount: u16 = 0u16
+    push_ace_to_acl(mut dacl, 0u8, GENERIC_ALL_MASK, source_user.view_of())
+    dcount += 1u16
+    if source_ac is .Some(sa) {
+        push_ace_to_acl(mut dacl, 0u8, GENERIC_ALL_MASK, sa.view_of())
+        dcount += 1u16
+    }
+    if !bytes_eq(source_user.view_of(), RET_LOCAL_SYSTEM_SID) {
+        push_ace_to_acl(mut dacl, 0u8, GENERIC_ALL_MASK, RET_LOCAL_SYSTEM_SID)
+        dcount += 1u16
+    }
+    if !bytes_eq(target_user, RET_LOCAL_SYSTEM_SID) && !bytes_eq(target_user, source_user.view_of()) {
+        push_ace_to_acl(mut dacl, 0u8, access_mask, target_user)
+        dcount += 1u16
+    }
+    if target_ac is .Some(ta) {
+        push_ace_to_acl(mut dacl, 0u8, access_mask, ta.view_of())
+        dcount += 1u16
+    }
+    finalize_acl(mut dacl, dcount)
+
+    let sd: Vec<u8> = Vec.new()
+    for _ in 0u64..20u64 { sd.push(0u8) }
+    sd[0u64] = 1u8
+    let ctrl: u16 = 0x8004u16 // SE_SELF_RELATIVE | SE_DACL_PRESENT
+    if has_sacl { ctrl = ctrl | 0x0010u16 }
+    write_u16_le_at(mut sd, 2u64, ctrl)
+    let sacl_off: u32 = 0u32
+    if has_sacl {
+        sacl_off = sd.len().to_u32()
+        extend_bytes(mut sd, sacl.view_of())
+    }
+    let dacl_off = sd.len().to_u32()
+    extend_bytes(mut sd, dacl.view_of())
+    let owner_off = sd.len().to_u32()
+    extend_bytes(mut sd, source_user.view_of())
+    write_u32_le_at(mut sd, 4u64, owner_off)
+    write_u32_le_at(mut sd, 8u64, 0u32)
+    write_u32_le_at(mut sd, 12u64, sacl_off)
+    write_u32_le_at(mut sd, 16u64, dacl_off)
+
+    let ptr = alloc_heap_copy(mut st, sd.view_of())
+    if ptr == 0u64 { return STATUS_NO_MEMORY }
+    if !guest_io_write_u64(out_sd_va, ptr) {
+        free_heap_mem(mut st, ptr)
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// SDDL Conditional ACE bytecode compiler & decompiler (3 exports)
+// ---------------------------------------------------------------------------
+
+priv fn cond_domain_rid(alias: str) -> Option<u32> {
+    match ascii_to_upper(alias) {
+        "LA" => .Some(500u32)
+        "LG" => .Some(501u32)
+        "DA" => .Some(512u32)
+        "DU" => .Some(513u32)
+        "DG" => .Some(514u32)
+        "DC" => .Some(515u32)
+        "DD" => .Some(516u32)
+        "CA" => .Some(517u32)
+        "PA" => .Some(520u32)
+        "CN" => .Some(522u32)
+        "KA" => .Some(526u32)
+        "RS" => .Some(553u32)
+        _ => .None
+    }
+}
+
+priv fn cond_domain_alias(rid: u32) -> Option<str> {
+    match rid {
+        500u32 => .Some("LA")
+        501u32 => .Some("LG")
+        512u32 => .Some("DA")
+        513u32 => .Some("DU")
+        514u32 => .Some("DG")
+        515u32 => .Some("DC")
+        516u32 => .Some("DD")
+        517u32 => .Some("CA")
+        520u32 => .Some("PA")
+        522u32 => .Some("CN")
+        526u32 => .Some("KA")
+        553u32 => .Some("RS")
+        _ => .None
+    }
+}
+
+priv fn cond_root_rid(alias: str) -> Option<u32> {
+    match ascii_to_upper(alias) {
+        "RO" => .Some(498u32)
+        "SA" => .Some(518u32)
+        "EA" => .Some(519u32)
+        "EK" => .Some(527u32)
+        _ => .None
+    }
+}
+
+priv fn cond_root_alias(rid: u32) -> Option<str> {
+    match rid {
+        498u32 => .Some("RO")
+        518u32 => .Some("SA")
+        519u32 => .Some("EA")
+        527u32 => .Some("EK")
+        _ => .None
+    }
+}
+
+priv fn cond_wk_sid_1(auth: u8, r0: u32) -> Vec<u8> {
+    let s: [u32; 1] = [r0]
+    build_sid(auth, s)
+}
+
+priv fn cond_wk_sid_2(auth: u8, r0: u32, r1: u32) -> Vec<u8> {
+    let s: [u32; 2] = [r0, r1]
+    build_sid(auth, s)
+}
+
+priv fn cond_wk_sid_by_alias(alias: str) -> Option<Vec<u8>> {
+    match ascii_to_upper(alias) {
+        "WD" => .Some(cond_wk_sid_1(1u8, 0u32))
+        "CO" => .Some(cond_wk_sid_1(3u8, 0u32))
+        "CG" => .Some(cond_wk_sid_1(3u8, 1u32))
+        "OW" => .Some(cond_wk_sid_1(3u8, 4u32))
+        "NU" => .Some(cond_wk_sid_1(5u8, 2u32))
+        "IU" => .Some(cond_wk_sid_1(5u8, 4u32))
+        "SU" => .Some(cond_wk_sid_1(5u8, 6u32))
+        "AN" => .Some(cond_wk_sid_1(5u8, 7u32))
+        "ED" => .Some(cond_wk_sid_1(5u8, 9u32))
+        "PS" => .Some(cond_wk_sid_1(5u8, 10u32))
+        "AU" => .Some(cond_wk_sid_1(5u8, 11u32))
+        "RC" => .Some(cond_wk_sid_1(5u8, 12u32))
+        "SY" => .Some(cond_wk_sid_1(5u8, 18u32))
+        "LS" => .Some(cond_wk_sid_1(5u8, 19u32))
+        "NS" => .Some(cond_wk_sid_1(5u8, 20u32))
+        "BA" => .Some(cond_wk_sid_2(5u8, 32u32, 544u32))
+        "BU" => .Some(cond_wk_sid_2(5u8, 32u32, 545u32))
+        "BG" => .Some(cond_wk_sid_2(5u8, 32u32, 546u32))
+        "PU" => .Some(cond_wk_sid_2(5u8, 32u32, 547u32))
+        "AO" => .Some(cond_wk_sid_2(5u8, 32u32, 548u32))
+        "SO" => .Some(cond_wk_sid_2(5u8, 32u32, 549u32))
+        "PO" => .Some(cond_wk_sid_2(5u8, 32u32, 550u32))
+        "BO" => .Some(cond_wk_sid_2(5u8, 32u32, 551u32))
+        "RE" => .Some(cond_wk_sid_2(5u8, 32u32, 552u32))
+        "RU" => .Some(cond_wk_sid_2(5u8, 32u32, 554u32))
+        "RD" => .Some(cond_wk_sid_2(5u8, 32u32, 555u32))
+        "NO" => .Some(cond_wk_sid_2(5u8, 32u32, 556u32))
+        "LW" => .Some(cond_wk_sid_1(16u8, 0x1000u32))
+        "ME" => .Some(cond_wk_sid_1(16u8, 0x2000u32))
+        "HI" => .Some(cond_wk_sid_1(16u8, 0x3000u32))
+        "SI" => .Some(cond_wk_sid_1(16u8, 0x4000u32))
+        "AC" => .Some(cond_wk_sid_2(15u8, 2u32, 1u32))
+        _ => .None
+    }
+}
+
+priv fn cond_wk_alias_for_sid(sid: [u8]) -> Option<str> {
+    if sid.len() < 12u64 || sid[0u64] != 1u8 { return .None }
+    if sid[2u64] != 0u8 || sid[3u64] != 0u8 || sid[4u64] != 0u8 || sid[5u64] != 0u8 || sid[6u64] != 0u8 {
+        return .None
+    }
+    let cnt = sid[1u64]
+    let auth = sid[7u64]
+    let r0 = rd_u32_le(sid, 8u64) ?? 0u32
+    if cnt == 1u8 && sid.len() == 12u64 {
+        if auth == 1u8 && r0 == 0u32 { return .Some("WD") }
+        if auth == 3u8 {
+            if r0 == 0u32 { return .Some("CO") }
+            if r0 == 1u32 { return .Some("CG") }
+            if r0 == 4u32 { return .Some("OW") }
+        }
+        if auth == 5u8 {
+            return match r0 {
+                2u32 => .Some("NU")
+                4u32 => .Some("IU")
+                6u32 => .Some("SU")
+                7u32 => .Some("AN")
+                9u32 => .Some("ED")
+                10u32 => .Some("PS")
+                11u32 => .Some("AU")
+                12u32 => .Some("RC")
+                18u32 => .Some("SY")
+                19u32 => .Some("LS")
+                20u32 => .Some("NS")
+                _ => .None
+            }
+        }
+        if auth == 16u8 {
+            return match r0 {
+                0x1000u32 => .Some("LW")
+                0x2000u32 => .Some("ME")
+                0x3000u32 => .Some("HI")
+                0x4000u32 => .Some("SI")
+                _ => .None
+            }
+        }
+    }
+    if cnt == 2u8 && sid.len() == 16u64 {
+        let r1 = rd_u32_le(sid, 12u64) ?? 0u32
+        if auth == 5u8 && r0 == 32u32 {
+            return match r1 {
+                544u32 => .Some("BA")
+                545u32 => .Some("BU")
+                546u32 => .Some("BG")
+                547u32 => .Some("PU")
+                548u32 => .Some("AO")
+                549u32 => .Some("SO")
+                550u32 => .Some("PO")
+                551u32 => .Some("BO")
+                552u32 => .Some("RE")
+                554u32 => .Some("RU")
+                555u32 => .Some("RD")
+                556u32 => .Some("NO")
+                _ => .None
+            }
+        }
+        if auth == 15u8 && r0 == 2u32 && r1 == 1u32 { return .Some("AC") }
+    }
+    .None
+}
+
+priv struct CondDomains {
+    has_root: bool
+    root: Vec<u8>
+    has_domain: bool
+    domain: Vec<u8>
+}
+
+priv fn cond_read_opt_sid(va: u64) -> (bool, Vec<u8>) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if va == 0u64 { return (false, Vec.new()) }
+    let .Some(hdr) = guest_io_read_bytes(va, 8u64) else { fail HostErr.of(ERROR_NOACCESS) }
+    let hv = hdr.view_of()
+    if hv[0u64] != 1u8 || hv[1u64] > 15u8 { fail HostErr.of(ERROR_INVALID_SID) }
+    let len = 8u64 + hv[1u64].to_u64() * 4u64
+    let .Some(full) = guest_io_read_bytes(va, len) else { fail HostErr.of(ERROR_NOACCESS) }
+    if full[0u64] != 1u8 || full[1u64] != hv[1u64] { fail HostErr.of(ERROR_INVALID_SID) }
+    (true, move full)
+}
+
+priv fn cond_resolve_sid(text: str, doms: CondDomains) -> Vec<u8> fails { HostErr } {
+    let t = text.trim()
+    if t.is_empty() { fail HostErr.of(ERROR_INVALID_ACL) }
+    if t.len() == 2u64 {
+        if cond_domain_rid(t) is .Some(rid) {
+            if !doms.has_domain { fail HostErr.of(ERROR_NONE_MAPPED) }
+            let sid = clone_bytes(doms.domain.view_of())
+            if sid[1u64] >= 15u8 { fail HostErr.of(ERROR_INVALID_SID) }
+            sid[1u64] += 1u8
+            push_u32_le_vec(mut sid, rid)
+            return move sid
+        }
+        if cond_root_rid(t) is .Some(rid) {
+            if !doms.has_root { fail HostErr.of(ERROR_NONE_MAPPED) }
+            let sid = clone_bytes(doms.root.view_of())
+            if sid[1u64] >= 15u8 { fail HostErr.of(ERROR_INVALID_SID) }
+            sid[1u64] += 1u8
+            push_u32_le_vec(mut sid, rid)
+            return move sid
+        }
+        if cond_wk_sid_by_alias(t) is .Some(sid) { return move sid }
+    }
+    let .Some(sid) = parse_sid_string(t) else { fail HostErr.of(ERROR_INVALID_ACL) }
+    move sid
+}
+
+priv fn cond_format_sid(sid: [u8], doms: CondDomains) -> str fails { HostErr } {
+    if sid.len() < 8u64 || sid.len() > 68u64 || sid[0u64] != 1u8 || sid[1u64] > 15u8
+        || sid.len() != 8u64 + sid[1u64].to_u64() * 4u64
+    {
+        fail HostErr.of(ERROR_INVALID_ACL)
+    }
+    if cond_wk_alias_for_sid(sid) is .Some(alias) { return move alias }
+    if doms.has_domain && sid.len() == doms.domain.len() + 4u64 {
+        let same = for i in 2u64..doms.domain.len() {
+            if sid[i] != doms.domain[i] { break false }
+        } else {
+            true
+        }
+        if same {
+            let rid = rd_u32_le(sid, doms.domain.len()) ?? 0u32
+            if cond_domain_alias(rid) is .Some(a) { return move a }
+        }
+    }
+    if doms.has_root && sid.len() == doms.root.len() + 4u64 {
+        let same = for i in 2u64..doms.root.len() {
+            if sid[i] != doms.root[i] { break false }
+        } else {
+            true
+        }
+        if same {
+            let rid = rd_u32_le(sid, doms.root.len()) ?? 0u32
+            if cond_root_alias(rid) is .Some(a) { return move a }
+        }
+    }
+    let .Some(s) = format_sid_string(sid) else { fail HostErr.of(ERROR_INVALID_ACL) }
+    move s
+}
+
+priv fn cond_attr_needs_escape(u: u16) -> bool {
+    if u >= 0x7Fu16 { return true }
+    let b = u.to_u8()
+    if is_ascii_alnum(b) { return false }
+    // "#$'*+-./:;?@[\]^_`{}~"
+    b != 0x23u8 && b != 0x24u8 && b != 0x27u8 && b != 0x2Au8 && b != 0x2Bu8
+        && b != 0x2Du8 && b != 0x2Eu8 && b != 0x2Fu8 && b != 0x3Au8 && b != 0x3Bu8
+        && b != 0x3Fu8 && b != 0x40u8 && b != 0x5Bu8 && b != 0x5Cu8 && b != 0x5Du8
+        && b != 0x5Eu8 && b != 0x5Fu8 && b != 0x60u8 && b != 0x7Bu8 && b != 0x7Du8
+        && b != 0x7Eu8
+}
+
+priv fn cond_encode_attr(utf16_bytes: [u8]) -> Vec<u16> fails { HostErr } {
+    if (utf16_bytes.len() & 1u64) != 0u64 { fail HostErr.of(ERROR_INVALID_ACL) }
+    let pairs = utf16_bytes.len() / 2u64
+    let out: Vec<u16> = Vec.with_capacity(pairs)
+    for i in 0u64..pairs {
+        let u = std.bytes.load_u16_le(utf16_bytes, i * 2u64)
+        if cond_attr_needs_escape(u) {
+            out.push(0x25u16)
+            out.push(hex_char_lower(((u >> 12u16) & 0xFu16).to_u8()).to_u16())
+            out.push(hex_char_lower(((u >> 8u16) & 0xFu16).to_u8()).to_u16())
+            out.push(hex_char_lower(((u >> 4u16) & 0xFu16).to_u8()).to_u16())
+            out.push(hex_char_lower((u & 0xFu16).to_u8()).to_u16())
+        } else {
+            out.push(u)
+        }
+    }
+    out
+}
+
+priv fn cond_decode_attr(units: [u16]) -> Vec<u8> fails { HostErr } {
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        if units[i] == 0x25u16 {
+            if i + 4u64 >= n { fail HostErr.of(ERROR_INVALID_ACL) }
+            let .Some(d0) = hex_nibble_u16(units[i + 1u64]) else { fail HostErr.of(ERROR_INVALID_ACL) }
+            let .Some(d1) = hex_nibble_u16(units[i + 2u64]) else { fail HostErr.of(ERROR_INVALID_ACL) }
+            let .Some(d2) = hex_nibble_u16(units[i + 3u64]) else { fail HostErr.of(ERROR_INVALID_ACL) }
+            let .Some(d3) = hex_nibble_u16(units[i + 4u64]) else { fail HostErr.of(ERROR_INVALID_ACL) }
+            let val = (d0 << 12u16) | (d1 << 8u16) | (d2 << 4u16) | d3
+            push_u16_le_vec(mut out, val)
+            i += 5u64
+        } else {
+            push_u16_le_vec(mut out, units[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn cond_is_delim(u: u16) -> bool {
+    (u >= 0x09u16 && u <= 0x0Du16) || u == 0x20u16 || u == 0x21u16 || u == 0x22u16
+        || u == 0x26u16 || u == 0x28u16 || u == 0x29u16 || u == 0x2Cu16
+        || u == 0x3Cu16 || u == 0x3Du16 || u == 0x3Eu16
+        || u == 0x7Bu16 || u == 0x7Cu16 || u == 0x7Du16
+}
+
+priv fn cond_push_sized(mut out: Vec<u8>, tag: u8, payload: [u8]) {
+    out.push(tag)
+    push_u32_le_vec(mut out, payload.len().to_u32())
+    extend_bytes(mut out, payload)
+}
+
+priv fn cond_units_ascii(units: [u16]) -> str fails { HostErr } {
+    let b = std.bytes.Bytes.with_capacity(units.len())
+    for i in 0u64..units.len() {
+        if units[i] > 0x7Fu16 { fail HostErr.of(ERROR_INVALID_ACL) }
+        b.push_byte(units[i].to_u8())
+    }
+    let .Ok(s) = (try b.to_str()) else { fail HostErr.of(ERROR_INVALID_ACL) }
+    move s
+}
+
+priv fn cond_skip_ws(units: [u16], mut pos: u64) {
+    while pos < units.len() {
+        let u = units[pos]
+        if (u >= 0x09u16 && u <= 0x0Du16) || u == 0x20u16 {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn cond_take_ascii(units: [u16], mut pos: u64, lit: str) -> bool {
+    cond_skip_ws(units, mut pos)
+    if pos + lit.len() > units.len() { return false }
+    for i in 0u64..lit.len() {
+        if units[pos + i] != lit.byte(i).to_u16() { return false }
+    }
+    pos += lit.len()
+    true
+}
+
+priv fn cond_take_kw(units: [u16], mut pos: u64, kw: str) -> bool {
+    cond_skip_ws(units, mut pos)
+    if pos + kw.len() > units.len() { return false }
+    for i in 0u64..kw.len() {
+        let u = units[pos + i]
+        if u > 0x7Fu16 || ascii_lower_byte(u.to_u8()) != ascii_lower_byte(kw.byte(i)) {
+            return false
+        }
+    }
+    if pos + kw.len() < units.len() && !cond_is_delim(units[pos + kw.len()]) {
+        return false
+    }
+    pos += kw.len()
+    true
+}
+
+priv fn cond_read_tok(units: [u16], mut pos: u64) -> Vec<u16> fails { HostErr } {
+    cond_skip_ws(units, mut pos)
+    let start = pos
+    while pos < units.len() && !cond_is_delim(units[pos]) {
+        pos += 1u64
+    }
+    if pos == start { fail HostErr.of(ERROR_INVALID_ACL) }
+    let out = Vec.with_capacity(pos - start)
+    for i in start..pos { out.push(units[i]) }
+    out
+}
+
+priv fn cond_emit_attr(tok: [u16], mut out: Vec<u8>) -> u8 fails { HostErr } {
+    if tok.is_empty() { fail HostErr.of(ERROR_INVALID_ACL) }
+    if tok[0u64] == 0x40u16 {
+        let dot: Option<u64> = .None
+        for i in 1u64..tok.len() {
+            if tok[i] == 0x2Eu16 {
+                dot = .Some(i)
+                break
+            }
+        }
+        let .Some(di) = dot else { fail HostErr.of(ERROR_INVALID_ACL) }
+        let scope_u: Vec<u16> = Vec.with_capacity(di - 1u64)
+        for i in 1u64..di { scope_u.push(tok[i]) }
+        let scope = ascii_to_lower(cond_units_ascii(scope_u.view_of())?)
+        let tag: u8 = match scope {
+            "user" => 0xF9u8
+            "resource" => 0xFAu8
+            "device" => 0xFBu8
+            "token" => 0xFCu8
+            _ => fail HostErr.of(ERROR_INVALID_ACL)
+        }
+        let flen = tok.len() - (di + 1u64)
+        if flen == 0u64 { fail HostErr.of(ERROR_INVALID_ACL) }
+        let field: Vec<u16> = Vec.with_capacity(flen)
+        for i in (di + 1u64)..tok.len() { field.push(tok[i]) }
+        if field[0u64] == 0x2Bu16 || field[0u64] == 0x2Du16 { fail HostErr.of(ERROR_INVALID_ACL) }
+        let decoded = cond_decode_attr(field.view_of())?
+        if decoded.is_empty() { fail HostErr.of(ERROR_INVALID_ACL) }
+        cond_push_sized(mut out, tag, decoded.view_of())
+        return tag
+    }
+    let f0 = tok[0u64]
+    if f0 == 0x2Bu16 || f0 == 0x2Du16 || (f0 >= 0x30u16 && f0 <= 0x39u16) {
+        fail HostErr.of(ERROR_INVALID_ACL)
+    }
+    let raw = units_to_utf16le_bytes(tok)
+    cond_push_sized(mut out, 0xF8u8, raw.view_of())
+    0xF8u8
+}
+
+priv fn cond_emit_int(word: str, mut out: Vec<u8>) fails { HostErr } {
+    if word.is_empty() { fail HostErr.of(ERROR_INVALID_ACL) }
+    let sign: u8 = 3u8
+    let digits = word.clone()
+    let b0 = word.byte(0u64)
+    if b0 == 0x2Bu8 {
+        sign = 1u8
+        digits = str_slice_owned(word, 1u64, word.len())
+    } else if b0 == 0x2Du8 {
+        sign = 2u8
+        digits = str_slice_owned(word, 1u64, word.len())
+    }
+    if digits.is_empty() || digits.byte(0u64) == 0x2Bu8 || digits.byte(0u64) == 0x2Du8 {
+        fail HostErr.of(ERROR_INVALID_ACL)
+    }
+    let base: u8 = 2u8
+    let radix: u64 = 10u64
+    let body = digits.clone()
+    if digits.starts_with("0x") || digits.starts_with("0X") {
+        base = 3u8
+        radix = 16u64
+        body = str_slice_owned(digits, 2u64, digits.len())
+    } else if digits.byte(0u64) == 0x30u8 && digits.len() > 1u64 {
+        base = 1u8
+        radix = 8u64
+        body = str_slice_owned(digits, 1u64, digits.len())
+    }
+    let .Some(mag) = parse_u64_radix(body, radix) else { fail HostErr.of(ERROR_INVALID_ACL) }
+    let raw_bits: u64 = if sign == 2u8 {
+        if mag == 0x8000_0000_0000_0000u64 {
+            0x8000_0000_0000_0000u64
+        } else if mag > 0x7FFF_FFFF_FFFF_FFFFu64 {
+            fail HostErr.of(ERROR_INVALID_ACL)
+        } else {
+            wrap_neg_u64(mag)
+        }
+    } else {
+        if mag > 0x7FFF_FFFF_FFFF_FFFFu64 { fail HostErr.of(ERROR_INVALID_ACL) }
+        mag
+    }
+    out.push(0x04u8)
+    push_u64_le_vec(mut out, raw_bits)
+    out.push(sign)
+    out.push(base)
+}
+
+priv fn cond_emit_literal(units: [u16], mut pos: u64, doms: CondDomains, mut out: Vec<u8>) -> u8 fails { HostErr } {
+    if cond_take_ascii(units, mut pos, "\"") {
+        let start = pos
+        while pos < units.len() {
+            if units[pos] == 0x22u16 {
+                let raw: Vec<u8> = Vec.with_capacity((pos - start) * 2u64)
+                for i in start..pos { push_u16_le_vec(mut raw, units[i]) }
+                pos += 1u64
+                cond_push_sized(mut out, 0x10u8, raw.view_of())
+                return 0x10u8
+            }
+            pos += 1u64
+        }
+        fail HostErr.of(ERROR_INVALID_ACL)
+    }
+    if cond_take_ascii(units, mut pos, "#") {
+        let start = pos
+        while pos < units.len() && hex_nibble_u16(units[pos]).is_some() {
+            pos += 1u64
+        }
+        let count = pos - start
+        if count == 0u64 || (count & 1u64) != 0u64 { fail HostErr.of(ERROR_INVALID_ACL) }
+        let raw: Vec<u8> = Vec.with_capacity(count / 2u64)
+        let i = start
+        while i < pos {
+            let hi = (hex_nibble_u16(units[i]) ?? 0u16).to_u8()
+            let lo = (hex_nibble_u16(units[i + 1u64]) ?? 0u16).to_u8()
+            raw.push((hi << 4u8) | lo)
+            i += 2u64
+        }
+        cond_push_sized(mut out, 0x18u8, raw.view_of())
+        return 0x18u8
+    }
+    let tok = cond_read_tok(units, mut pos)?
+    if tok.len() == 3u64 && tok[0u64] <= 0x7Fu16 && tok[1u64] <= 0x7Fu16 && tok[2u64] <= 0x7Fu16
+        && ascii_lower_byte(tok[0u64].to_u8()) == 0x73u8
+        && ascii_lower_byte(tok[1u64].to_u8()) == 0x69u8
+        && ascii_lower_byte(tok[2u64].to_u8()) == 0x64u8
+        && cond_take_ascii(units, mut pos, "(")
+    {
+        let sid_u = cond_read_tok(units, mut pos)?
+        if !cond_take_ascii(units, mut pos, ")") { fail HostErr.of(ERROR_INVALID_ACL) }
+        let sid_text = cond_units_ascii(sid_u.view_of())?
+        let sid_bytes = cond_resolve_sid(sid_text, doms)?
+        cond_push_sized(mut out, 0x51u8, sid_bytes.view_of())
+        return 0x51u8
+    }
+    if tok[0u64] == 0x40u16 {
+        return cond_emit_attr(tok.view_of(), mut out)?
+    }
+    let word = cond_units_ascii(tok.view_of())?
+    cond_emit_int(word, mut out)?
+    0x04u8
+}
+
+priv fn cond_emit_operand(units: [u16], mut pos: u64, doms: CondDomains, mut out: Vec<u8>, membership: bool) -> u8 fails { HostErr } {
+    if cond_take_ascii(units, mut pos, "{") {
+        let group: Vec<u8> = Vec.new()
+        let has_elem = false
+        let elem_tag: u8 = 0u8
+        while true {
+            cond_skip_ws(units, mut pos)
+            if pos < units.len() && units[pos] == 0x7Bu16 { fail HostErr.of(ERROR_INVALID_ACL) }
+            let tag = cond_emit_literal(units, mut pos, doms, mut group)?
+            if tag >= 0xF8u8 || (membership && tag != 0x51u8) { fail HostErr.of(ERROR_INVALID_ACL) }
+            if has_elem && elem_tag != tag { fail HostErr.of(ERROR_INVALID_ACL) }
+            has_elem = true
+            elem_tag = tag
+            if cond_take_ascii(units, mut pos, "}") { break }
+            if !cond_take_ascii(units, mut pos, ",") { fail HostErr.of(ERROR_INVALID_ACL) }
+        }
+        cond_push_sized(mut out, 0x50u8, group.view_of())
+        return 0x50u8
+    }
+    let tag = cond_emit_literal(units, mut pos, doms, mut out)?
+    if membership && tag != 0x51u8 { fail HostErr.of(ERROR_INVALID_ACL) }
+    tag
+}
+
+priv fn cond_parse_expr(units: [u16], mut pos: u64, doms: CondDomains, mut out: Vec<u8>, depth: u64) fails { HostErr } {
+    cond_parse_or(units, mut pos, doms, mut out, depth)?
+    while true {
+        cond_skip_ws(units, mut pos)
+        if pos < units.len() && units[pos] == 0x26u16 && (pos + 1u64 >= units.len() || units[pos + 1u64] != 0x26u16) {
+            pos += 1u64
+            cond_parse_or(units, mut pos, doms, mut out, depth)?
+            out.push(0xA3u8)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn cond_parse_or(units: [u16], mut pos: u64, doms: CondDomains, mut out: Vec<u8>, depth: u64) fails { HostErr } {
+    cond_parse_and(units, mut pos, doms, mut out, depth)?
+    while cond_take_ascii(units, mut pos, "||") {
+        cond_parse_and(units, mut pos, doms, mut out, depth)?
+        out.push(0xA1u8)
+    }
+}
+
+priv fn cond_parse_and(units: [u16], mut pos: u64, doms: CondDomains, mut out: Vec<u8>, depth: u64) fails { HostErr } {
+    cond_parse_unary(units, mut pos, doms, mut out, depth)?
+    while cond_take_ascii(units, mut pos, "&&") {
+        cond_parse_unary(units, mut pos, doms, mut out, depth)?
+        out.push(0xA0u8)
+    }
+}
+
+priv fn cond_parse_unary(units: [u16], mut pos: u64, doms: CondDomains, mut out: Vec<u8>, depth: u64) fails { HostErr } {
+    if depth >= COND_MAX_DEPTH { fail HostErr.of(ERROR_STACK_OVERFLOW) }
+    if cond_take_ascii(units, mut pos, "!") {
+        cond_parse_unary(units, mut pos, doms, mut out, depth + 1u64)?
+        out.push(0xA2u8)
+        return
+    }
+    cond_parse_primary(units, mut pos, doms, mut out, depth)?
+}
+
+priv fn cond_parse_primary(units: [u16], mut pos: u64, doms: CondDomains, mut out: Vec<u8>, depth: u64) fails { HostErr } {
+    if depth >= COND_MAX_DEPTH { fail HostErr.of(ERROR_STACK_OVERFLOW) }
+    if cond_take_ascii(units, mut pos, "(") {
+        cond_parse_expr(units, mut pos, doms, mut out, depth + 1u64)?
+        if !cond_take_ascii(units, mut pos, ")") { fail HostErr.of(ERROR_INVALID_ACL) }
+        return
+    }
+    let ukws: [(str, u8, bool); 10] = [
+        ("Exists", 0x87u8, true),
+        ("Not_Exists", 0x8Du8, true),
+        ("Member_of", 0x89u8, false),
+        ("Not_Member_of", 0x90u8, false),
+        ("Device_Member_of", 0x8Au8, false),
+        ("Not_Device_Member_of", 0x91u8, false),
+        ("Member_of_any", 0x8Bu8, false),
+        ("Not_Member_of_any", 0x92u8, false),
+        ("Device_Member_of_any", 0x8Cu8, false),
+        ("Not_Device_Member_of_any", 0x93u8, false),
+    ]
+    for i in 0u64..10u64 {
+        let entry = ukws[i]
+        if cond_take_kw(units, mut pos, entry.0) {
+            if entry.2 {
+                let attr = cond_read_tok(units, mut pos)?
+                let tag = cond_emit_attr(attr.view_of(), mut out)?
+                if tag != 0xF8u8 && tag != 0xFAu8 { fail HostErr.of(ERROR_INVALID_ACL) }
+            } else {
+                let _ = cond_emit_operand(units, mut pos, doms, mut out, true)?
+            }
+            out.push(entry.1)
+            return
+        }
+    }
+    let lhs = cond_read_tok(units, mut pos)?
+    let _ = cond_emit_attr(lhs.view_of(), mut out)?
+    let op: u8 = if cond_take_ascii(units, mut pos, "==") { 0x80u8 }
+        else if cond_take_ascii(units, mut pos, "!=") { 0x81u8 }
+        else if cond_take_ascii(units, mut pos, "<=") { 0x83u8 }
+        else if cond_take_ascii(units, mut pos, ">=") { 0x85u8 }
+        else if cond_take_ascii(units, mut pos, "<") { 0x82u8 }
+        else if cond_take_ascii(units, mut pos, ">") { 0x84u8 }
+        else if cond_take_kw(units, mut pos, "Contains") { 0x86u8 }
+        else if cond_take_kw(units, mut pos, "Not_Contains") { 0x8Eu8 }
+        else if cond_take_kw(units, mut pos, "Any_of") { 0x88u8 }
+        else if cond_take_kw(units, mut pos, "Not_Any_of") { 0x8Fu8 }
+        else { fail HostErr.of(ERROR_INVALID_ACL) }
+    let rhs_tag = cond_emit_operand(units, mut pos, doms, mut out, false)?
+    if op >= 0x82u8 && op <= 0x85u8 && (rhs_tag == 0x50u8 || rhs_tag == 0x51u8) {
+        fail HostErr.of(ERROR_INVALID_ACL)
+    }
+    out.push(op)
+}
+
+/// `LocalGetConditionForString` (9 Win64 args) -> `DWORD`.
+pub fn op_local_get_condition_for_string(
+    mut st: SechostCfgmgrState,
+    cond_str_va: u64,
+    end_ptr_va: u64,
+    cond_out_va: u64,
+    cond_len_va: u64,
+    root_sid_va: u64,
+    dom_sid_va: u64,
+    _reserved: u64,
+    _allow_domain_lookup: u64,
+    complete_string: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if cond_str_va == 0u64 || end_ptr_va == 0u64 || cond_out_va == 0u64 || cond_len_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !mem_accessible(end_ptr_va, 8u64, true) || !mem_accessible(cond_out_va, 8u64, true)
+        || !mem_accessible(cond_len_va, 4u64, true)
+    {
+        return ERROR_NOACCESS
+    }
+    if !guest_write_u64(cond_out_va, 0u64) || !guest_write_u32(cond_len_va, 0u32) {
+        return ERROR_NOACCESS
+    }
+    let units = match (try guest_read_wide_units(cond_str_va, COND_MAX_WIDE_UNITS)) {
+        .Ok(u) => move u
+        .Err(e) => return e.code
+    }
+    if units.len() < 3u64 || units[0u64] != 0x28u16 { return ERROR_INVALID_ACL }
+    let (hr, rs) = match (try cond_read_opt_sid(root_sid_va)) {
+        .Ok(v) => move v
+        .Err(e) => return e.code
+    }
+    let (hd, ds) = match (try cond_read_opt_sid(dom_sid_va)) {
+        .Ok(v) => move v
+        .Err(e) => return e.code
+    }
+    let doms = CondDomains { has_root: hr, root: move rs, has_domain: hd, domain: move ds }
+    let out: Vec<u8> = Vec.new()
+    out.push(0x61u8)
+    out.push(0x72u8)
+    out.push(0x74u8)
+    out.push(0x78u8)
+    let pos: u64 = 0u64
+    if (try cond_parse_primary(units.view_of(), mut pos, doms, mut out, 0u64)) is .Err(e) {
+        return e.code
+    }
+    if out.len() <= 4u64 { return ERROR_INVALID_ACL }
+    if low_u8(complete_string) != 0u8 && pos < units.len() { return ERROR_INVALID_ACL }
+
+    let alloc = alloc_local_mem(mut st, out.len(), true)
+    if alloc == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    if !guest_write_exact(alloc, out.view_of())
+        || !guest_io_write_u64(cond_out_va, alloc)
+        || !guest_io_write_u32(cond_len_va, out.len().to_u32())
+        || !guest_io_write_u64(end_ptr_va, cond_str_va + pos * 2u64)
+    {
+        free_local_mem(mut st, alloc)
+        let _ = guest_io_write_u64(cond_out_va, 0u64)
+        let _ = guest_io_write_u32(cond_len_va, 0u32)
+        return ERROR_NOACCESS
+    }
+    ERROR_SUCCESS
+}
+
+priv fn cond_op_info(op: u8) -> Option<(str, bool)> {
+    match op {
+        0x87u8 => .Some(("Exists", true))
+        0x8Du8 => .Some(("Not_Exists", true))
+        0x80u8 => .Some(("==", false))
+        0x85u8 => .Some((">=", false))
+        0x81u8 => .Some(("!=", false))
+        0x83u8 => .Some(("<=", false))
+        0xA0u8 => .Some(("&&", false))
+        0xA1u8 => .Some(("||", false))
+        0xA3u8 => .Some(("&", false))
+        0x82u8 => .Some(("<", false))
+        0x84u8 => .Some((">", false))
+        0x86u8 => .Some(("Contains", false))
+        0x8Eu8 => .Some(("Not_Contains", false))
+        0x88u8 => .Some(("Any_of", false))
+        0x8Fu8 => .Some(("Not_Any_of", false))
+        0xA2u8 => .Some(("!", true))
+        0x89u8 => .Some(("Member_of", true))
+        0x90u8 => .Some(("Not_Member_of", true))
+        0x8Au8 => .Some(("Device_Member_of", true))
+        0x91u8 => .Some(("Not_Device_Member_of", true))
+        0x8Bu8 => .Some(("Member_of_any", true))
+        0x92u8 => .Some(("Not_Member_of_any", true))
+        0x8Cu8 => .Some(("Device_Member_of_any", true))
+        0x93u8 => .Some(("Not_Device_Member_of_any", true))
+        _ => .None
+    }
+}
+
+priv fn cond_ensure_parens(s: [u16]) -> Vec<u16> {
+    if !s.is_empty() && s[0u64] == 0x28u16 { return clone_units(s) }
+    let w = Vec.with_capacity(s.len() + 2u64)
+    w.push(0x28u16)
+    extend_units(mut w, s)
+    w.push(0x29u16)
+    w
+}
+
+priv fn cond_starts_ci(u: [u16], pref: str) -> bool {
+    if u.len() < pref.len() { return false }
+    for i in 0u64..pref.len() {
+        if u[i] > 0x7Fu16 || ascii_lower_byte(u[i].to_u8()) != ascii_lower_byte(pref.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cond_decode_operand(data: [u8], mut pos: u64, doms: CondDomains, in_comp: bool) -> Vec<u16> fails { HostErr } {
+    if pos >= data.len() { fail HostErr.of(ERROR_INVALID_ACL) }
+    let tag = data[pos]
+    pos += 1u64
+    if tag >= 0x01u8 && tag <= 0x04u8 {
+        if pos + 10u64 > data.len() { fail HostErr.of(ERROR_INVALID_ACL) }
+        let raw = rd_u64_le(data, pos) ?? 0u64
+        let sign = data[pos + 8u64]
+        let base = data[pos + 9u64]
+        pos += 10u64
+        let s = ""
+        let mag = if sign == 2u8 {
+            s.push("-")
+            wrap_neg_u64(raw)
+        } else {
+            if sign == 1u8 { s.push("+") }
+            raw
+        }
+        if base == 1u8 {
+            if raw == 0u64 {
+                s.push("0")
+            } else {
+                s.push("0")
+                s.push(format_u64_oct(mag))
+            }
+        } else if base == 3u8 {
+            s.push("0x")
+            s.push(format_u64_hex(mag, 1u64))
+        } else {
+            std.text.push_u64(mut s, mag)
+        }
+        return str_to_wide_units(s)
+    }
+    if tag == 0x10u8 {
+        let .Some(l32) = rd_u32_le(data, pos) else { fail HostErr.of(ERROR_INVALID_ACL) }
+        pos += 4u64
+        let len = l32.to_u64()
+        if (len & 1u64) != 0u64 || pos + len > data.len() { fail HostErr.of(ERROR_INVALID_ACL) }
+        let pairs = len / 2u64
+        let out = Vec.with_capacity(pairs + 2u64)
+        out.push(0x22u16)
+        for i in 0u64..pairs { out.push(std.bytes.load_u16_le(data, pos + i * 2u64)) }
+        out.push(0x22u16)
+        pos += len
+        return move out
+    }
+    if tag == 0x18u8 {
+        let .Some(l32) = rd_u32_le(data, pos) else { fail HostErr.of(ERROR_INVALID_ACL) }
+        pos += 4u64
+        let len = l32.to_u64()
+        if pos + len > data.len() { fail HostErr.of(ERROR_INVALID_ACL) }
+        let out = Vec.with_capacity(1u64 + len * 2u64)
+        out.push(0x23u16)
+        for i in 0u64..len {
+            let b = data[pos + i]
+            out.push(hex_char_lower(b >> 4u8).to_u16())
+            out.push(hex_char_lower(b & 0xFu8).to_u16())
+        }
+        pos += len
+        return move out
+    }
+    if tag == 0x50u8 {
+        if in_comp { fail HostErr.of(ERROR_INVALID_ACL) }
+        let .Some(l32) = rd_u32_le(data, pos) else { fail HostErr.of(ERROR_INVALID_ACL) }
+        pos += 4u64
+        let len = l32.to_u64()
+        if len == 0u64 || pos + len > data.len() { fail HostErr.of(ERROR_INVALID_ACL) }
+        let sub = Vec.with_capacity(len)
+        for i in 0u64..len { sub.push(data[pos + i]) }
+        pos += len
+        let out: Vec<u16> = Vec.new()
+        out.push(0x7Bu16)
+        let spos: u64 = 0u64
+        let first = true
+        while spos < sub.len() {
+            if !first {
+                out.push(0x2Cu16)
+                out.push(0x20u16)
+            }
+            first = false
+            let elem = cond_decode_operand(sub.view_of(), mut spos, doms, true)?
+            extend_units(mut out, elem.view_of())
+        }
+        out.push(0x7Du16)
+        return move out
+    }
+    if tag == 0x51u8 {
+        let .Some(l32) = rd_u32_le(data, pos) else { fail HostErr.of(ERROR_INVALID_ACL) }
+        pos += 4u64
+        let len = l32.to_u64()
+        if len > 68u64 || pos + len > data.len() { fail HostErr.of(ERROR_INVALID_ACL) }
+        let sid = Vec.with_capacity(len)
+        for i in 0u64..len { sid.push(data[pos + i]) }
+        pos += len
+        let text = cond_format_sid(sid.view_of(), doms)?
+        let out = str_to_wide_units("SID(")
+        push_str_as_units(mut out, text)
+        out.push(0x29u16)
+        return move out
+    }
+    fail HostErr.of(ERROR_INVALID_ACL)
+}
+
+priv fn cond_decompile(data: [u8], doms: CondDomains) -> (Vec<u16>, u32) fails { HostErr } {
+    if data.len() < 6u64 || data[0u64] != 0x61u8 || data[1u64] != 0x72u8 || data[2u64] != 0x74u8 || data[3u64] != 0x78u8 {
+        fail HostErr.of(ERROR_INVALID_ACE_CONDITION)
+    }
+    let stack: Vec<Vec<u16>> = Vec.new()
+    let token_types: u32 = 0u32
+    let pos: u64 = 4u64
+    while pos < data.len() {
+        if stack.len() >= COND_MAX_DEPTH { fail HostErr.of(ERROR_STACK_OVERFLOW) }
+        let tag = data[pos]
+        if tag == 0u8 {
+            for i in pos..data.len() {
+                if data[i] != 0u8 { fail HostErr.of(ERROR_INVALID_ACL) }
+            }
+            break
+        }
+        if (tag >= 0x01u8 && tag <= 0x04u8) || tag == 0x10u8 || tag == 0x18u8 || tag == 0x50u8 || tag == 0x51u8 {
+            let s = cond_decode_operand(data, mut pos, doms, false)?
+            stack.push(move s)
+            continue
+        }
+        if tag >= 0xF8u8 && tag <= 0xFCu8 {
+            let .Some(l32) = rd_u32_le(data, pos + 1u64) else { fail HostErr.of(ERROR_INVALID_ACL) }
+            let len = l32.to_u64()
+            if len == 0u64 || pos + 5u64 + len > data.len() { fail HostErr.of(ERROR_INVALID_ACL) }
+            let payload = Vec.with_capacity(len)
+            for i in 0u64..len { payload.push(data[pos + 5u64 + i]) }
+            pos += 5u64 + len
+            let attr: Vec<u16> = Vec.new()
+            if tag == 0xF8u8 {
+                if (len & 1u64) != 0u64 { fail HostErr.of(ERROR_INVALID_ACL) }
+                let pairs = len / 2u64
+                for i in 0u64..pairs { attr.push(std.bytes.load_u16_le(payload.view_of(), i * 2u64)) }
+            } else {
+                if tag == 0xF9u8 {
+                    token_types = token_types | 0x01u32
+                    push_str_as_units(mut attr, "@USER.")
+                } else if tag == 0xFAu8 {
+                    token_types = token_types | 0x02u32
+                    push_str_as_units(mut attr, "@RESOURCE.")
+                } else if tag == 0xFBu8 {
+                    token_types = token_types | 0x04u32
+                    push_str_as_units(mut attr, "@DEVICE.")
+                } else {
+                    token_types = token_types | 0x08u32
+                    push_str_as_units(mut attr, "@TOKEN.")
+                }
+                let enc = cond_encode_attr(payload.view_of())?
+                extend_units(mut attr, enc.view_of())
+            }
+            stack.push(move attr)
+            continue
+        }
+        let .Some((op_str, is_unary)) = cond_op_info(tag) else { fail HostErr.of(ERROR_INVALID_ACL) }
+        pos += 1u64
+        if tag == 0x8Au8 || tag == 0x8Cu8 || tag == 0x91u8 || tag == 0x93u8 {
+            token_types = token_types | 0x04u32
+        }
+        if is_unary {
+            let .Ok(raw_op) = (try stack.pop()) else { fail HostErr.of(ERROR_INVALID_ACL) }
+            if tag == 0xA2u8 {
+                let inner = cond_ensure_parens(raw_op.view_of())
+                let comb = Vec.with_capacity(inner.len() + 3u64)
+                comb.push(0x28u16)
+                comb.push(0x21u16)
+                extend_units(mut comb, inner.view_of())
+                comb.push(0x29u16)
+                stack.push(move comb)
+            } else {
+                if (tag == 0x87u8 || tag == 0x8Du8)
+                    && (cond_starts_ci(raw_op.view_of(), "@USER.")
+                        || cond_starts_ci(raw_op.view_of(), "@DEVICE.")
+                        || cond_starts_ci(raw_op.view_of(), "@TOKEN."))
+                {
+                    fail HostErr.of(ERROR_INVALID_ACL)
+                }
+                let comb: Vec<u16> = Vec.new()
+                comb.push(0x28u16)
+                push_str_as_units(mut comb, op_str)
+                comb.push(0x20u16)
+                extend_units(mut comb, raw_op.view_of())
+                comb.push(0x29u16)
+                stack.push(move comb)
+            }
+        } else {
+            if stack.len() < 2u64 { fail HostErr.of(ERROR_INVALID_ACL) }
+            let .Ok(raw_rhs) = (try stack.pop()) else { fail HostErr.of(ERROR_INVALID_ACL) }
+            let .Ok(raw_lhs) = (try stack.pop()) else { fail HostErr.of(ERROR_INVALID_ACL) }
+            let lhs = if tag == 0xA0u8 || tag == 0xA1u8 { cond_ensure_parens(raw_lhs.view_of()) } else { move raw_lhs }
+            let rhs = if tag == 0xA0u8 || tag == 0xA1u8 { cond_ensure_parens(raw_rhs.view_of()) } else { move raw_rhs }
+            let comb: Vec<u16> = Vec.new()
+            comb.push(0x28u16)
+            extend_units(mut comb, lhs.view_of())
+            comb.push(0x20u16)
+            push_str_as_units(mut comb, op_str)
+            comb.push(0x20u16)
+            extend_units(mut comb, rhs.view_of())
+            comb.push(0x29u16)
+            stack.push(move comb)
+        }
+    }
+    if stack.len() != 1u64 { fail HostErr.of(ERROR_INVALID_ACL) }
+    let .Ok(top) = (try stack.pop()) else { fail HostErr.of(ERROR_INVALID_ACL) }
+    (cond_ensure_parens(top.view_of()), token_types)
+}
+
+priv fn cond_read_bytes(va: u64, len: u32) -> Vec<u8> needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } fails { HostErr } {
+    if va == 0u64 || len == 0u32 { fail HostErr.of(ERROR_INVALID_PARAMETER) }
+    if len.to_u64() > COND_MAX_BYTES { fail HostErr.of(ERROR_INVALID_ACE_CONDITION) }
+    let .Some(b) = guest_io_read_bytes(va, len.to_u64()) else { fail HostErr.of(ERROR_NOACCESS) }
+    move b
+}
+
+/// `LocalGetStringForCondition` (7 Win64 args) -> `DWORD`.
+pub fn op_local_get_string_for_condition(
+    mut st: SechostCfgmgrState,
+    cond_va: u64,
+    cond_len: u32,
+    out_str_va: u64,
+    root_sid_va: u64,
+    dom_sid_va: u64,
+    _reserved: u64,
+    _is_domain_sid: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if cond_va == 0u64 || cond_len == 0u32 || out_str_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !mem_accessible(out_str_va, 8u64, true) { return ERROR_NOACCESS }
+    let bytes = match (try cond_read_bytes(cond_va, cond_len)) {
+        .Ok(b) => move b
+        .Err(e) => return e.code
+    }
+    let (hr, rs) = match (try cond_read_opt_sid(root_sid_va)) {
+        .Ok(v) => move v
+        .Err(e) => return e.code
+    }
+    let (hd, ds) = match (try cond_read_opt_sid(dom_sid_va)) {
+        .Ok(v) => move v
+        .Err(e) => return e.code
+    }
+    let doms = CondDomains { has_root: hr, root: move rs, has_domain: hd, domain: move ds }
+    let (units, _) = match (try cond_decompile(bytes.view_of(), doms)) {
+        .Ok(v) => move v
+        .Err(e) => return e.code
+    }
+    let alloc = alloc_local_mem(mut st, (units.len() + 1u64) * 2u64, true)
+    if alloc == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    if !guest_write_wide_z(alloc, units.view_of()) || !guest_io_write_u64(out_str_va, alloc) {
+        free_local_mem(mut st, alloc)
+        return ERROR_NOACCESS
+    }
+    ERROR_SUCCESS
+}
+
+/// `LocalGetReferencedTokenTypesForCondition(condition, condition_len, out_mask) -> DWORD`.
+pub fn op_local_get_referenced_token_types_for_condition(
+    cond_va: u64,
+    cond_len: u32,
+    out_mask_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost } {
+    if cond_va == 0u64 || cond_len == 0u32 { return ERROR_INVALID_PARAMETER }
+    if out_mask_va != 0u64 && !mem_accessible(out_mask_va, 4u64, true) { return ERROR_NOACCESS }
+    let bytes = match (try cond_read_bytes(cond_va, cond_len)) {
+        .Ok(b) => move b
+        .Err(e) => return e.code
+    }
+    let empty = CondDomains { has_root: false, root: Vec.new(), has_domain: false, domain: Vec.new() }
+    let (_, mask) = match (try cond_decompile(bytes.view_of(), empty)) {
+        .Ok(v) => move v
+        .Err(e) => return e.code
+    }
+    if out_mask_va != 0u64 {
+        let .Some(existing) = guest_read_u32(out_mask_va) else { return ERROR_NOACCESS }
+        if !guest_write_u32(out_mask_va, existing | mask) { return ERROR_NOACCESS }
+    }
+    ERROR_SUCCESS
+}
