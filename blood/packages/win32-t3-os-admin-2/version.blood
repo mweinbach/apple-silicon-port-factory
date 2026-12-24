@@ -1,0 +1,741 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/version.rs and version/{info,install,pe}.rs.
+// Adapted from Wine 12.0-rc2 dlls/version/version.c and dlls/kernelbase/{version,locale}.c.
+// Copyright 1995 Martin von Loewis, 1996,1997 Marcus Meissner, 1997 David Cuthbert,
+// 1998 David Lee Lambert, 1999 Ulrich Weigand, 2000 Julio Cesar Gazquez,
+// 2003 Jon Griffiths, 2004 Stefan Leichter, 2005 Paul Vriens, 2005 Dmitry Timoshkov,
+// 2002,2019 Alexandre Julliard, 2017 Akihiro Sagawa (LGPL-2.1-or-later).
+
+/// `version.dll` (`6` missing `impl` exports: `VerFindFile{A,W}`,
+/// `VerInstallFile{A,W}`, `VerLanguageName{A,W}`; skips the `10` exports already
+/// registered by `win32-com-shell`), plus internal PE32/PE32+ `RT_VERSION` and
+/// `VS_VERSIONINFO` helpers shared with `advpack.dll!GetVersionFromFile*`.
+namespace win32_t3_os_admin_2
+
+priv const LOCALE_SENGLANGUAGE: u32 = 0x1001u32
+priv const VFFF_ISSHAREDFILE: u32 = 1u32
+priv const VFF_CURNEDEST: u32 = 1u32
+priv const VFF_FILEINUSE: u32 = 2u32
+priv const VFF_BUFFTOOSMALL: u32 = 4u32
+
+priv const VIFF_FORCEINSTALL: u32 = 1u32
+priv const VIFF_DONTDELETEOLD: u32 = 2u32
+priv const VIF_TEMPFILE: u32 = 1u32
+priv const VIF_MISMATCH: u32 = 2u32
+priv const VIF_SRCOLD: u32 = 4u32
+priv const VIF_DIFFLANG: u32 = 8u32
+priv const VIF_DIFFCODEPG: u32 = 16u32
+priv const VIF_DIFFTYPE: u32 = 32u32
+priv const VIF_WRITEPROT: u32 = 64u32
+priv const VIF_FILEINUSE: u32 = 128u32
+priv const VIF_OUTOFSPACE: u32 = 256u32
+priv const VIF_ACCESSVIOLATION: u32 = 512u32
+priv const VIF_SHARINGVIOLATION: u32 = 1024u32
+priv const VIF_CANNOTCREATE: u32 = 0x0800u32
+priv const VIF_CANNOTRENAME: u32 = 0x2000u32
+priv const VIF_CANNOTDELETECUR: u32 = 0x4000u32
+priv const VIF_OUTOFMEMORY: u32 = 0x8000u32
+priv const VIF_CANNOTREADSRC: u32 = 0x1_0000u32
+priv const VIF_CANNOTREADDST: u32 = 0x2_0000u32
+priv const VIF_BUFFTOOSMALL: u32 = 0x4_0000u32
+
+// ---------------------------------------------------------------------------
+// PE32/PE32+ RT_VERSION extractor & VS_VERSIONINFO parser (shared w/ advpack)
+// ---------------------------------------------------------------------------
+
+priv fn pe_rva_to_off(data: [u8], sec_off: u64, nsec: u64, rva: u32, length: u32) -> Option<u64> {
+    let rva64 = rva.to_u64()
+    let len64 = length.to_u64()
+    for i in 0u64..nsec {
+        let s = sec_off + i * 40u64
+        if s + 40u64 > data.len() { break }
+        let va = rd_slice_u32_le(data, s + 12u64).to_u64()
+        let raw_sz = rd_slice_u32_le(data, s + 16u64).to_u64()
+        let raw_ptr = rd_slice_u32_le(data, s + 20u64).to_u64()
+        if rva64 >= va {
+            let delta = rva64 - va
+            let .Some(end_rel) = checked_add64(delta, len64) else { continue }
+            if end_rel <= raw_sz {
+                let .Some(pos) = checked_add64(raw_ptr, delta) else { continue }
+                let .Some(end_pos) = checked_add64(pos, len64) else { continue }
+                if end_pos <= data.len() { return .Some(pos) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn pe_res_entry(
+    data: [u8],
+    root: u64,
+    rsize: u64,
+    dir: u64,
+    ids: [u32],
+    fallback: bool,
+    subdir: bool,
+) -> Option<u64> {
+    let .Some(hdr_end) = checked_add64(dir, 16u64) else { return .None }
+    if hdr_end > rsize || root + hdr_end > data.len() { return .None }
+    let named = rd_slice_u16_le(data, root + dir + 12u64).to_u64()
+    let numbered = rd_slice_u16_le(data, root + dir + 14u64).to_u64()
+    let count = named + numbered
+    let .Some(ent_bytes) = checked_mul64(count, 8u64) else { return .None }
+    let .Some(ent_end) = checked_add64(hdr_end, ent_bytes) else { return .None }
+    if ent_end > rsize || root + ent_end > data.len() { return .None }
+    let best: Option<u32> = .None
+    let rank = ids.len() + (if fallback { 1u64 } else { 0u64 })
+    for i in 0u64..count {
+        let e = root + hdr_end + i * 8u64
+        let key = rd_slice_u32_le(data, e)
+        let prio = ids.len()
+        for j in 0u64..ids.len() {
+            if ids[j] == key { prio = j; break }
+        }
+        if prio < rank {
+            rank = prio
+            best = .Some(rd_slice_u32_le(data, e + 4u64))
+        }
+    }
+    let .Some(val) = best else { return .None }
+    if ((val & 0x8000_0000u32) != 0u32) != subdir { return .None }
+    .Some((val & 0x7FFF_FFFFu32).to_u64())
+}
+
+priv fn pe_extract_version_resource(data: [u8], preferred: [u32]) -> Result<Vec<u8>, u32> {
+    if data.len() < 64u64 || data[0u64] != 77u8 || data[1u64] != 90u8 {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let pe = rd_slice_u32_le(data, 60u64).to_u64()
+    if pe < 64u64 || pe + 24u64 > data.len() { return .Err(ERROR_FILE_INVALID) }
+    if data[pe] != 80u8 || data[pe + 1u64] != 69u8 || data[pe + 2u64] != 0u8 || data[pe + 3u64] != 0u8 {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let nsec = rd_slice_u16_le(data, pe + 6u64).to_u64()
+    let opt_sz = rd_slice_u16_le(data, pe + 20u64).to_u64()
+    if nsec == 0u64 || nsec > 96u64 { return .Err(ERROR_FILE_INVALID) }
+    let opt = pe + 24u64
+    if opt + opt_sz > data.len() || opt_sz < 2u64 { return .Err(ERROR_FILE_INVALID) }
+    let magic = rd_slice_u16_le(data, opt)
+    let dirs: u64 = if magic == 0x10Bu16 { 96u64 } else if magic == 0x20Bu16 { 112u64 } else { return .Err(ERROR_FILE_INVALID) }
+    if opt_sz < dirs + 24u64 { return .Err(ERROR_FILE_INVALID) }
+    let nrva = rd_slice_u32_le(data, opt + dirs - 4u64)
+    let root_rva = rd_slice_u32_le(data, opt + dirs + 16u64)
+    let extent = rd_slice_u32_le(data, opt + dirs + 20u64)
+    if nrva <= 2u32 || root_rva == 0u32 || checked_add32(root_rva, extent).is_none() {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let sec_off = opt + opt_sz
+    let .Some(root_off) = pe_rva_to_off(data, sec_off, nsec, root_rva, extent) else {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let rsize = extent.to_u64()
+    let t16: [u32; 1] = [16u32]
+    let n1: [u32; 1] = [1u32]
+    let .Some(names) = pe_res_entry(data, root_off, rsize, 0u64, t16, false, true) else {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let .Some(langs) = pe_res_entry(data, root_off, rsize, names, n1, true, true) else {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let .Some(entry) = pe_res_entry(data, root_off, rsize, langs, preferred, true, false) else {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let .Some(de_end) = checked_add64(entry, 16u64) else { return .Err(ERROR_FILE_INVALID) }
+    if de_end > rsize || root_off + de_end > data.len() { return .Err(ERROR_FILE_INVALID) }
+    let rva = rd_slice_u32_le(data, root_off + entry)
+    let length = rd_slice_u32_le(data, root_off + entry + 4u64)
+    if length < 6u32 || checked_add32(rva, length).is_none() { return .Err(ERROR_FILE_INVALID) }
+    let .Some(off) = pe_rva_to_off(data, sec_off, nsec, rva, length) else {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let sz = rd_slice_u16_le(data, off).to_u64()
+    let wtype = rd_slice_u16_le(data, off + 4u64)
+    if sz < 6u64 || sz > length.to_u64() || wtype != 0u16 || off + sz > data.len() {
+        return .Err(ERROR_FILE_INVALID)
+    }
+    let sig = win32_rt_base.utf8_to_utf16le_z("VS_VERSION_INFO")
+    if sz < 6u64 + sig.len() { return .Err(ERROR_FILE_INVALID) }
+    for i in 0u64..sig.len() {
+        if data[off + 6u64 + i] != sig[i] { return .Err(ERROR_FILE_INVALID) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(sz)
+    for i in 0u64..sz { out.push(data[off + i]) }
+    .Ok(move out)
+}
+
+priv fn align4_u64(v: u64) -> u64 { (v + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64 }
+
+priv struct VerNode {
+    key: str
+    value_off: u64
+    value_len_raw: u64
+    is_string: bool
+    children_off: u64
+    end_off: u64
+}
+
+priv fn parse_ver_node(block: [u8], off: u64, limit: u64) -> Option<VerNode> {
+    if off + 6u64 > limit || off + 6u64 > block.len() { return .None }
+    let w_len = rd_slice_u16_le(block, off).to_u64()
+    if w_len < 6u64 { return .None }
+    let w_val_len = rd_slice_u16_le(block, off + 2u64).to_u64()
+    let w_type = rd_slice_u16_le(block, off + 4u64)
+    let .Some(end_off) = checked_add64(off, w_len) else { return .None }
+    if end_off > limit || end_off > block.len() || w_type > 1u16 { return .None }
+    let pos = off + 6u64
+    let key_bytes = std.bytes.Bytes.new()
+    loop {
+        if pos + 2u64 > end_off { return .None }
+        let ch = rd_slice_u16_le(block, pos)
+        pos += 2u64
+        if ch == 0u16 { break }
+        key_bytes.push_u16_le(ch)
+    }
+    let key = utf16le_to_str(key_bytes.view_of())
+    let value_off = align4_u64(pos)
+    let is_string = w_type == 1u16
+    let value_bytes = if is_string { w_val_len * 2u64 } else { w_val_len }
+    let .Some(ve) = checked_add64(value_off, value_bytes) else { return .None }
+    if value_bytes != 0u64 && ve > end_off { return .None }
+    let raw_ch = align4_u64(ve)
+    let children_off = if raw_ch < end_off { raw_ch } else { end_off }
+    if value_off >= end_off { value_off = pos - 2u64 }
+    .Some(VerNode { key: move key, value_off, value_len_raw: w_val_len, is_string, children_off, end_off })
+}
+
+priv fn query_ver_node(block: [u8], sub: str) -> Option<(u64, u64, bool)> {
+    let .Some(root) = parse_ver_node(block, 0u64, block.len()) else { return .None }
+    let trimmed = str_trim_start_slashes(sub)
+    if trimmed.is_empty() {
+        if root.value_len_raw == 0u64 || root.value_off + root.value_len_raw > root.end_off {
+            return .None
+        }
+        return .Some((root.value_off, root.value_len_raw, false))
+    }
+    let raw_parts = trimmed.split("\\")
+    let parts: Vec<str> = []
+    for i in 0u64..raw_parts.len() {
+        if !raw_parts[i].is_empty() { parts.push(raw_parts[i].clone()) }
+    }
+    let cur_start = root.children_off
+    let cur_end = root.end_off
+    for depth in 0u64..parts.len() {
+        let want = parts[depth].clone()
+        let p = align4_u64(cur_start)
+        let found: Option<VerNode> = .None
+        while p + 6u64 <= cur_end {
+            let .Some(node) = parse_ver_node(block, p, cur_end) else { break }
+            if eq_ci(node.key, want) {
+                found = .Some(move node)
+                break
+            }
+            let next = align4_u64(node.end_off)
+            if next <= p { break }
+            p = next
+        }
+        let .Some(node) = found else { return .None }
+        if depth + 1u64 == parts.len() {
+            return .Some((node.value_off, node.value_len_raw, node.is_string))
+        }
+        cur_start = node.children_off
+        cur_end = node.end_off
+    }
+    .None
+}
+
+priv fn load_file_version_blob(win_path: str) -> Result<Option<Vec<u8>>, u32> needs { OsAdmin2Host } {
+    if OsAdmin2Host.read_version_resource(win_path) is .Some(blob) {
+        return .Ok(.Some(move blob))
+    }
+    let res = OsAdmin2Host.read_file_result(win_path, 32u64 * 1024u64 * 1024u64)
+    if !res.ok { return .Err(if res.error == 0u32 { ERROR_FILE_NOT_FOUND } else { res.error }) }
+    let langs = OsAdmin2Host.resource_language_order()
+    let ext = pe_extract_version_resource(res.data.view_of(), langs.view_of())
+    if ext is .Ok(blob) {
+        return .Ok(.Some(blob.clone()))
+    }
+    if ext is .Err(e) {
+        if e == ERROR_FILE_INVALID || (e >= 1812u32 && e <= 1815u32) {
+            return .Ok(.None)
+        }
+        return .Err(e)
+    }
+    .Ok(.None)
+}
+
+// ---------------------------------------------------------------------------
+// VerLanguageNameA/W
+// ---------------------------------------------------------------------------
+
+priv fn ver_language_name(lang: u32, dst_va: u64, wide: bool, cap: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if (cap != 0u32 && dst_va == 0u64) || cap > 0x7FFF_FFFFu32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(text) = OsAdmin2Host.get_locale_info(lang & 0xFFFFu32, LOCALE_SENGLANGUAGE) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let bytes: Vec<u8> = if wide {
+        win32_rt_base.utf8_to_utf16le_z(text)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+        b.push_str(text)
+        b.push_byte(0u8)
+        std.bytes.Bytes.into_vec(move b)
+    }
+    let needed = (if wide { bytes.len() / 2u64 } else { bytes.len() }).to_u32()
+    if needed == 0u32 || cap == 0u32 { return needed }
+    if cap < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    if !guest_accessible(dst_va, bytes.len(), true) || !guest_write_bytes(dst_va, bytes.view_of()) {
+        set_last_error(ERROR_NOACCESS)
+        return 0u32
+    }
+    needed
+}
+
+// ---------------------------------------------------------------------------
+// VerFindFileA/W
+// ---------------------------------------------------------------------------
+
+priv fn ver_file_exists_probe(dir_opt: Option<str>, filename: str, exclusive: bool) -> bool needs {
+    OsAdmin2Host
+} {
+    let path: str = match dir_opt {
+        .Some(dir) => {
+            if dir.is_empty() || dir.ends_with("\\") {
+                let s = dir.clone()
+                s.push(filename)
+                move s
+            } else {
+                let s = dir.clone()
+                s.push("\\")
+                s.push(filename)
+                move s
+            }
+        }
+        .None => {
+            let .Some(found) = OsAdmin2Host.search_path(filename) else { return false }
+            if found.len() >= 260u64 { return false }
+            move found
+        }
+    }
+    match OsAdmin2Host.probe_file_in_use(path) {
+        .Missing => false
+        .Free => true
+        .InUse => !exclusive
+    }
+}
+
+priv struct PreparedVerDir {
+    dst: u64
+    size: u64
+    bytes: Vec<u8>
+    needed: u32
+    status: u32
+}
+
+priv fn ver_prepare_dir(dst: u64, size: u64, text: str, wide: bool) -> Result<Option<PreparedVerDir>, u32> needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if dst == 0u64 || size == 0u64 { return .Ok(.None) }
+    if !guest_accessible(size, 4u64, false) || !guest_accessible(size, 4u64, true) {
+        return .Err(ERROR_NOACCESS)
+    }
+    let .Some(cap) = guest_rd_u32(size) else { return .Err(ERROR_NOACCESS) }
+    let raw: Vec<u8> = if wide {
+        win32_rt_base.utf8_to_utf16le(text)
+    } else {
+        std.bytes.of_str(text)
+    }
+    let stride: u64 = if wide { 2u64 } else { 1u64 }
+    let needed = (raw.len() / stride + 1u64).to_u32()
+    let used = (if cap < needed { cap } else { needed }).to_u64() * stride
+    if used != 0u64 && !guest_accessible(dst, used, true) { return .Err(ERROR_NOACCESS) }
+    let out: Vec<u8> = Vec.with_capacity(used)
+    let copy_len = if raw.len() < used { raw.len() } else { used }
+    for i in 0u64..copy_len { out.push(raw[i]) }
+    if used > out.len() { out.resize_u8(used, 0u8) }
+    if used >= stride {
+        for k in 0u64..stride { out[used - stride + k] = 0u8 }
+    }
+    let status = if cap < needed { VFF_BUFFTOOSMALL } else { 0u32 }
+    .Ok(.Some(PreparedVerDir { dst, size, bytes: move out, needed, status }))
+}
+
+priv fn ver_find_file(
+    flags: u32,
+    wide: bool,
+    filename_va: u64,
+    app_dir_va: u64,
+    cur_va: u64,
+    cur_len_va: u64,
+    dest_va: u64,
+    dest_len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let file_opt: Option<str> = if filename_va == 0u64 {
+        .None
+    } else if wide {
+        match read_terminated_wide_units(filename_va, 32768u64) {
+            .Ok(u) => .Some(utf16_units_to_str(u.view_of()))
+            .Err(c) => { set_last_error(c); return VFF_BUFFTOOSMALL }
+        }
+    } else {
+        match read_terminated_ansi_str(filename_va, 3u64 * 32768u64) {
+            .Ok(s) => .Some(move s)
+            .Err(c) => { set_last_error(c); return VFF_BUFFTOOSMALL }
+        }
+    }
+    let app_opt: Option<str> = if app_dir_va == 0u64 {
+        .None
+    } else if wide {
+        match read_terminated_wide_units(app_dir_va, 32768u64) {
+            .Ok(u) => .Some(utf16_units_to_str(u.view_of()))
+            .Err(c) => { set_last_error(c); return VFF_BUFFTOOSMALL }
+        }
+    } else {
+        match read_terminated_ansi_str(app_dir_va, 3u64 * 32768u64) {
+            .Ok(s) => .Some(move s)
+            .Err(c) => { set_last_error(c); return VFF_BUFFTOOSMALL }
+        }
+    }
+    let system = OsAdmin2Host.get_system_directory() ?? ""
+    let windows = OsAdmin2Host.get_windows_directory() ?? ""
+    let shared = (flags & VFFF_ISSHAREDFILE) != 0u32
+    let ansi = !wide
+    let dest: str = if shared { system.clone() } else { app_opt.clone() ?? "" }
+    let current: str = ""
+    let status: u32 = 0u32
+    if file_opt is .Some(file) {
+        let in_dest = ver_file_exists_probe(.Some(dest.clone()), file, false)
+        if in_dest {
+            current = dest.clone()
+        } else if shared {
+            if app_opt is .Some(app) {
+                if ver_file_exists_probe(.Some(app.clone()), file, false) {
+                    current = app.clone()
+                    status = status | VFF_CURNEDEST
+                }
+            }
+        } else if ver_file_exists_probe(.Some(windows.clone()), file, false) {
+            current = windows.clone()
+            status = status | VFF_CURNEDEST
+        } else if ver_file_exists_probe(.Some(system.clone()), file, false) {
+            current = system.clone()
+            status = status | VFF_CURNEDEST
+        }
+        if ansi {
+            let different = if shared || !dest.is_empty() {
+                !in_dest
+            } else {
+                ver_file_exists_probe(.None, file, false)
+            }
+            status = if different { VFF_CURNEDEST } else { 0u32 }
+        }
+        if (!ansi || ver_file_exists_probe(.Some(current.clone()), file, false))
+            && !ver_file_exists_probe(.Some(current.clone()), file, true)
+        {
+            status = status | VFF_FILEINUSE
+        }
+    }
+    let prep_dest = match ver_prepare_dir(dest_va, dest_len_va, dest, wide) {
+        .Ok(p) => move p
+        .Err(c) => { set_last_error(c); return VFF_BUFFTOOSMALL }
+    }
+    let prep_cur = match ver_prepare_dir(cur_va, cur_len_va, current, wide) {
+        .Ok(p) => move p
+        .Err(c) => { set_last_error(c); return VFF_BUFFTOOSMALL }
+    }
+    if prep_dest is .Some(pd) {
+        if !pd.bytes.is_empty() && !guest_write_bytes(pd.dst, pd.bytes.view_of()) {
+            set_last_error(ERROR_NOACCESS); return VFF_BUFFTOOSMALL
+        }
+        if !guest_wr_u32(pd.size, pd.needed) {
+            set_last_error(ERROR_NOACCESS); return VFF_BUFFTOOSMALL
+        }
+        status = status | pd.status
+    }
+    if prep_cur is .Some(pc) {
+        if !pc.bytes.is_empty() && !guest_write_bytes(pc.dst, pc.bytes.view_of()) {
+            set_last_error(ERROR_NOACCESS); return VFF_BUFFTOOSMALL
+        }
+        if !guest_wr_u32(pc.size, pc.needed) {
+            set_last_error(ERROR_NOACCESS); return VFF_BUFFTOOSMALL
+        }
+        status = status | pc.status
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// VerInstallFileA/W
+// ---------------------------------------------------------------------------
+
+priv fn vif_error(code: u32, op: u32) -> u32 {
+    if code == ERROR_ACCESS_DENIED || code == ERROR_NOACCESS {
+        op | VIF_ACCESSVIOLATION
+    } else if code == ERROR_SHARING_VIOLATION || code == 33u32 {
+        op | VIF_FILEINUSE | VIF_SHARINGVIOLATION
+    } else if code == ERROR_WRITE_PROTECT {
+        VIF_WRITEPROT
+    } else if code == ERROR_NOT_ENOUGH_MEMORY {
+        VIF_OUTOFMEMORY
+    } else if code == ERROR_DISK_FULL {
+        VIF_OUTOFSPACE
+    } else {
+        op
+    }
+}
+
+priv struct ParsedVersion {
+    ms: u32
+    ls: u32
+    flags_mask: u32
+    file_os: u32
+    file_type: u32
+    translations: Vec<(u16, u16)>
+}
+
+priv fn parse_fixed_version(blob: [u8]) -> Option<ParsedVersion> {
+    let .Some((start, sz, _)) = query_ver_node(blob, "\\") else { return .None }
+    if sz < 52u64 || start + 52u64 > blob.len() { return .None }
+    if rd_slice_u32_le(blob, start) != 0xFEEF_04BDu32 { return .None }
+    let translations: Vec<(u16, u16)> = []
+    if query_ver_node(blob, "\\VarFileInfo\\Translation") is .Some((toff, tsz, false)) {
+        if toff + tsz <= blob.len() {
+            let cnt = tsz / 4u64
+            for i in 0u64..cnt {
+                let p = toff + i * 4u64
+                translations.push((rd_slice_u16_le(blob, p), rd_slice_u16_le(blob, p + 2u64)))
+            }
+        }
+    }
+    .Some(ParsedVersion {
+        ms: rd_slice_u32_le(blob, start + 8u64)
+        ls: rd_slice_u32_le(blob, start + 12u64)
+        flags_mask: rd_slice_u32_le(blob, start + 32u64)
+        file_os: rd_slice_u32_le(blob, start + 36u64)
+        file_type: rd_slice_u32_le(blob, start + 40u64)
+        translations: move translations
+    })
+}
+
+priv fn compare_versions(old: ParsedVersion, incoming: Option<ParsedVersion>) -> u32 needs { OsAdmin2Host } {
+    let .Some(nw) = incoming else { return VIF_SRCOLD | VIF_MISMATCH }
+    let flags: u32 = 0u32
+    if nw.ms < old.ms || (nw.ms == old.ms && nw.ls < old.ls) {
+        flags = flags | VIF_SRCOLD
+    }
+    if nw.flags_mask != old.flags_mask || nw.file_os != old.file_os || nw.file_type != old.file_type {
+        flags = flags | VIF_DIFFTYPE
+    }
+    if !old.translations.is_empty() && !nw.translations.is_empty() {
+        let matched = false
+        for i in 0u64..nw.translations.len() {
+            for j in 0u64..old.translations.len() {
+                if nw.translations[i].0 == old.translations[j].0 && nw.translations[i].1 == old.translations[j].1 {
+                    matched = true
+                    break
+                }
+            }
+            if matched { break }
+        }
+        if !matched { flags = flags | VIF_DIFFLANG }
+    }
+    if !nw.translations.is_empty() {
+        let all_bad = for i in 0u64..nw.translations.len() {
+            let cp = nw.translations[i].1
+            if cp == 0u16 || cp == 1200u16 || cp == 1201u16 { break false }
+            if (OsAdmin2Host.is_valid_code_page(cp.to_u32()) ?? false) { break false }
+        } else { true }
+        if all_bad { flags = flags | VIF_DIFFCODEPG }
+    }
+    if flags == 0u32 { 0u32 } else { flags | VIF_MISMATCH }
+}
+
+priv fn ver_valid_filename(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 || b == 47u8 || b == 58u8 || b == 37u8 || b == 63u8 || b == 42u8 {
+            return false
+        }
+    }
+    let last = s.byte(s.len() - 1u64)
+    last != 46u8 && last != 32u8
+}
+
+priv fn ver_read_input(addr: u64, wide: bool, limit: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if addr == 0u64 { return .None }
+    if wide {
+        match read_terminated_wide_units(addr, limit) {
+            .Ok(u) => .Some(utf16_units_to_str(u.view_of()))
+            .Err(_) => .None
+        }
+    } else {
+        match read_terminated_ansi_str(addr, limit) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => .None
+        }
+    }
+}
+
+priv fn ver_install_file(
+    mut state: OsAdmin2State,
+    flags: u32,
+    src_va: u64,
+    dst_va: u64,
+    from_va: u64,
+    to_va: u64,
+    cur_va: u64,
+    tmp_va: u64,
+    cnt_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if (flags & 0xFFFF_FFFCu32) != 0u32 { return VIF_CANNOTREADSRC }
+    let .Some(source) = ver_read_input(src_va, wide, 32768u64) else { return VIF_CANNOTREADSRC }
+    let .Some(file) = ver_read_input(dst_va, wide, 32768u64) else { return VIF_CANNOTREADDST }
+    if !ver_valid_filename(source) { return VIF_CANNOTREADSRC }
+    if !ver_valid_filename(file) { return VIF_CANNOTREADDST }
+    let .Some(from) = ver_read_input(from_va, wide, 32768u64) else { return VIF_CANNOTREADSRC }
+    if from.is_empty() { return VIF_CANNOTREADSRC }
+    if cnt_va == 0u64 || !guest_accessible(cnt_va, 4u64, false) || !guest_accessible(cnt_va, 4u64, true) {
+        return VIF_BUFFTOOSMALL
+    }
+    let capacity = guest_rd_u32(cnt_va) ?? 0u32
+    let to: str = if to_va == 0u64 { "" } else {
+        let .Some(t) = ver_read_input(to_va, wide, 32768u64) else { return VIF_CANNOTREADDST }
+        move t
+    }
+    let dir = if to.is_empty() { from.clone() } else { to.clone() }
+    let old: str = if cur_va == 0u64 || (flags & VIFF_DONTDELETEOLD) != 0u32 { "" } else {
+        let .Some(o) = ver_read_input(cur_va, wide, 32768u64) else { return VIF_CANNOTDELETECUR }
+        move o
+    }
+    let dest = join_win_path(dir, file)
+    let dst_stat = OsAdmin2Host.file_stat(dest)
+    let reused: Option<HostStagedTemp> = .None
+    if (flags & VIFF_FORCEINSTALL) != 0u32 && tmp_va != 0u64 && capacity > 0u32 {
+        let lim = if capacity.to_u64() < 32768u64 { capacity.to_u64() } else { 32768u64 }
+        let .Some(tname_raw) = ver_read_input(tmp_va, wide, lim) else { return VIF_BUFFTOOSMALL }
+        if !tname_raw.is_empty() {
+            let tname = str_strip_prefix(tname_raw, "\\") ?? tname_raw.clone()
+            if !ver_valid_filename(tname) { return VIF_ACCESSVIOLATION | VIF_CANNOTREADSRC }
+            let tpath = join_win_path(dir, tname)
+            let key = to_ascii_upper(tpath)
+            let .Some(pend) = state.version_pending.get_view(key) else {
+                return VIF_ACCESSVIOLATION | VIF_CANNOTREADSRC
+            }
+            if !eq_ci(pend.dest_upper, dest) { return VIF_ACCESSVIOLATION | VIF_CANNOTREADSRC }
+            let stamp = pend.stamp
+            let st = OsAdmin2Host.stage_reuse_temp(tpath, stamp)
+            if !st.ok { return vif_error(st.error, VIF_CANNOTREADSRC) }
+            let _ = state.version_pending.remove(key)
+            reused = .Some(move st)
+        }
+    }
+    let staged: HostStagedTemp = match move reused {
+        .Some(st) => move st
+        .None => {
+            let src_path = join_win_path(from, source)
+            let src_stat = OsAdmin2Host.file_stat(src_path)
+            if !src_stat.exists || !src_stat.is_file {
+                return vif_error(src_stat.error, VIF_CANNOTREADSRC)
+            }
+            if dst_stat.exists && src_stat.stamp == dst_stat.stamp && src_stat.stamp.ino != 0u64 {
+                return VIF_ACCESSVIOLATION | VIF_CANNOTREADSRC
+            }
+            let st = OsAdmin2Host.stage_create_temp_from_source(src_path, dir, "ver")
+            if !st.ok { return vif_error(st.error, VIF_CANNOTCREATE) }
+            move st
+        }
+    }
+    if (flags & VIFF_FORCEINSTALL) == 0u32 && dst_stat.exists {
+        let prev_blob = match load_file_version_blob(dest) {
+            .Ok(b) => move b
+            .Err(e) => { OsAdmin2Host.stage_discard_temp(staged.token); return vif_error(e, VIF_CANNOTREADDST) }
+        }
+        if prev_blob is .Some(pb) {
+            if parse_fixed_version(pb.view_of()) is .Some(prev_ver) {
+                let inc_blob = match load_file_version_blob(staged.temp_path) {
+                    .Ok(b) => move b
+                    .Err(e) => { OsAdmin2Host.stage_discard_temp(staged.token); return vif_error(e, VIF_CANNOTREADSRC) }
+                }
+                let inc_ver: Option<ParsedVersion> = match inc_blob {
+                    .Some(ib) => parse_fixed_version(ib.view_of())
+                    .None => .None
+                }
+                let mismatch = compare_versions(prev_ver, inc_ver)
+                if mismatch != 0u32 {
+                    let needed = (staged.temp_name.len() + 1u64).to_u32()
+                    let _ = guest_wr_u32(cnt_va, needed)
+                    if tmp_va == 0u64 || capacity < needed {
+                        OsAdmin2Host.stage_discard_temp(staged.token)
+                        return mismatch | VIF_BUFFTOOSMALL
+                    }
+                    let out_bytes: Vec<u8> = if wide {
+                        win32_rt_base.utf8_to_utf16le_z(staged.temp_name)
+                    } else {
+                        let b = std.bytes.Bytes.with_capacity(staged.temp_name.len() + 1u64)
+                        b.push_str(staged.temp_name)
+                        b.push_byte(0u8)
+                        std.bytes.Bytes.into_vec(move b)
+                    }
+                    if !guest_accessible(tmp_va, out_bytes.len(), true) {
+                        OsAdmin2Host.stage_discard_temp(staged.token)
+                        return mismatch | VIF_BUFFTOOSMALL
+                    }
+                    let key = to_ascii_upper(join_win_path(dir, staged.temp_name))
+                    if state.version_pending.len() >= 256u64 && !state.version_pending.contains(key) {
+                        OsAdmin2Host.stage_discard_temp(staged.token)
+                        return mismatch | VIF_OUTOFMEMORY
+                    }
+                    let kept = OsAdmin2Host.stage_keep_temp(staged.token)
+                    if !kept.ok { return mismatch | vif_error(kept.error, VIF_CANNOTCREATE) }
+                    state.version_pending.insert(move key, PendingVerTemp {
+                        dest_upper: to_ascii_upper(dest)
+                        stamp: kept.stamp
+                        path: kept.temp_path.clone()
+                    })
+                    let _ = guest_write_bytes(tmp_va, out_bytes.view_of())
+                    return mismatch | VIF_TEMPFILE
+                }
+            }
+        }
+    }
+    let inst_err = OsAdmin2Host.stage_install_temp(staged.token, dest)
+    if inst_err != ERROR_SUCCESS {
+        return vif_error(inst_err, VIF_CANNOTRENAME)
+    }
+    if !old.is_empty() && !eq_ci(old, dir) {
+        let old_path = join_win_path(old, file)
+        let old_stat = OsAdmin2Host.file_stat(old_path)
+        let new_stat = OsAdmin2Host.file_stat(dest)
+        if old_stat.exists && (old_stat.stamp != new_stat.stamp || old_stat.stamp.ino == 0u64) {
+            let rm_err = OsAdmin2Host.remove_file(old_path)
+            if rm_err != ERROR_SUCCESS { return vif_error(rm_err, VIF_CANNOTDELETECUR) }
+        }
+    }
+    0u32
+}
+
+priv fn version_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    match rel_id {
+        0u32 => .Some(ver_find_file(a.u32(0u64), false, a.rdx, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).to_u64()) // VerFindFileA
+        1u32 => .Some(ver_find_file(a.u32(0u64), true, a.rdx, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).to_u64()) // VerFindFileW
+        2u32 => .Some(ver_install_file(mut state, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), false).to_u64()) // VerInstallFileA
+        3u32 => .Some(ver_install_file(mut state, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), true).to_u64()) // VerInstallFileW
+        4u32 => .Some(ver_language_name(a.u32(0u64), a.rdx, false, a.u32(2u64)).to_u64()) // VerLanguageNameA
+        5u32 => .Some(ver_language_name(a.u32(0u64), a.rdx, true, a.u32(2u64)).to_u64()) // VerLanguageNameW
+        _ => .None
+    }
+}

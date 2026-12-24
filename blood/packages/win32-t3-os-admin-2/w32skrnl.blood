@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/w32skrnl.rs.
+// Ported from Wine 11.23 dlls/w32skrnl/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `w32skrnl.dll`: Win32s kernel compatibility library (`94` `.FnPtr` exports +
+/// `2` `.DataPtr` exports `WIN32SYSDLL` @21 and `_lmaUserBase` @272, `95` fixed
+/// dual named+ordinal bindings).
+namespace win32_t3_os_admin_2
+
+priv const W32S_LOCAL_HEAP_BASE: u64 = 0x0000_0000_3250_0001u64
+
+priv struct W32sHeapSlot {
+    handle: u64
+    alive: bool
+    heap: win32_rt_base.GuestHeap
+}
+
+priv struct W32sState {
+    next_handle: u64
+    local_heaps: Vec<W32sHeapSlot>
+}
+
+priv fn w32s_state_empty() -> W32sState {
+    W32sState { next_handle: W32S_LOCAL_HEAP_BASE, local_heaps: [] }
+}
+
+priv fn w32s_find_local_heap(state: OsAdmin2State, handle: u64) -> Option<u64> {
+    for i in 0u64..state.w32s.local_heaps.len() {
+        if state.w32s.local_heaps[i].alive && state.w32s.local_heaps[i].handle == handle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn w32s_get_current_task32() -> u64 needs { OsAdmin2Host } {
+    let tid = OsAdmin2Host.current_tid() ?? 1u32
+    let low = (tid & 0xFFFFu32).to_u64()
+    if low == 0u64 { 1u64 } else { low }
+}
+
+priv fn w32s_get_win32s_directory(mut state: OsAdmin2State) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let sys = OsAdmin2Host.get_system_directory() ?? ""
+    let out = sys.clone()
+    out.push("\\win32s")
+    let total = out.len() + 1u64
+    let buf = heap_alloc_mem(mut state, total, true)
+    if buf == 0u64 { return 0u64 }
+    write_ansi_z(buf, total, out)
+    buf
+}
+
+priv fn w32s_ntstatus_to_dos_error(status: i32) -> u64 needs { OsAdmin2Host } {
+    if OsAdmin2Host.rtl_ntstatus_to_dos_error(status) is .Some(code) {
+        return code.to_u64()
+    }
+    if status == 0i32 { return 0u64 }
+    match status.cast_unsigned() {
+        0xC000_0002u32 => ERROR_CALL_NOT_IMPLEMENTED.to_u64()
+        0xC000_0005u32 => ERROR_NOACCESS.to_u64()
+        0xC000_0008u32 => ERROR_INVALID_HANDLE.to_u64()
+        0xC000_000Du32 => ERROR_INVALID_PARAMETER.to_u64()
+        0xC000_000Fu32 => ERROR_FILE_NOT_FOUND.to_u64()
+        0xC000_0017u32 => ERROR_OUTOFMEMORY.to_u64()
+        0xC000_0022u32 => ERROR_ACCESS_DENIED.to_u64()
+        0xC000_0023u32 => ERROR_INSUFFICIENT_BUFFER.to_u64()
+        0xC000_0034u32 => ERROR_FILE_NOT_FOUND.to_u64()
+        0xC000_003Au32 => ERROR_PATH_NOT_FOUND.to_u64()
+        0xC000_00BBu32 => ERROR_NOT_SUPPORTED.to_u64()
+        _ => 317u64 // ERROR_MR_MID_NOT_FOUND
+    }
+}
+
+priv fn w32s_alloc_kernel_heap(mut state: OsAdmin2State, size: u32, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let req = if size == 0u32 { 1u64 } else { size.to_u64() }
+    heap_alloc_mem(mut state, req, (flags & 0x08u32) != 0u32)
+}
+
+priv fn w32s_resize_kernel_heap(mut state: OsAdmin2State, ptr: u64, size: u32, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let req = if size == 0u32 { 1u64 } else { size.to_u64() }
+    heap_realloc_mem(mut state, ptr, req, (flags & 0x08u32) != 0u32)
+}
+
+priv fn w32s_free_kernel_heap(mut state: OsAdmin2State, ptr: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    bool_to_rax(if heap_free_mem(mut state, ptr) { WIN32_TRUE } else { WIN32_FALSE })
+}
+
+priv fn w32s_heap_create(mut state: OsAdmin2State, opts: u32, init: u32, max: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if OsAdmin2Host.heap_create(opts, init.to_u64(), max.to_u64()) is .Handled(h) { return h }
+    if state.destroyed { return 0u64 }
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(opts, init.to_u64(), max.to_u64())) else {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let handle = state.w32s.next_handle
+    state.w32s.next_handle = wrap_add64(handle, 4u64)
+    state.w32s.local_heaps.push(W32sHeapSlot { handle, alive: true, heap: move heap })
+    handle
+}
+
+priv fn w32s_heap_destroy(mut state: OsAdmin2State, h: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if w32s_find_local_heap(state, h) is .Some(idx) {
+        state.w32s.local_heaps[idx].alive = false
+        let _ = (try state.w32s.local_heaps[idx].heap.destroy()).is_ok()
+        return bool_to_rax(WIN32_TRUE)
+    }
+    match OsAdmin2Host.heap_destroy(h) {
+        .Handled(ok) => bool_to_rax(if ok { WIN32_TRUE } else { WIN32_FALSE })
+        .Unavailable => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            bool_to_rax(WIN32_FALSE)
+        }
+    }
+}
+
+priv fn w32s_heap_alloc(mut state: OsAdmin2State, h: u64, flags: u32, size: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if h == W32S_LOCAL_HEAP_BASE - 1u64 {
+        return heap_alloc_mem(mut state, size.to_u64(), (flags & 0x08u32) != 0u32)
+    }
+    if w32s_find_local_heap(state, h) is .Some(idx) {
+        let req = if size == 0u32 { 1u64 } else { size.to_u64() }
+        return (try state.w32s.local_heaps[idx].heap.alloc(flags, req)).ok() ?? 0u64
+    }
+    if OsAdmin2Host.heap_alloc_in(h, flags, size.to_u64()) is .Handled(p) { return p }
+    set_last_error(ERROR_INVALID_HANDLE)
+    0u64
+}
+
+priv fn w32s_heap_realloc(mut state: OsAdmin2State, h: u64, flags: u32, ptr: u64, size: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if h == W32S_LOCAL_HEAP_BASE - 1u64 {
+        return heap_realloc_mem(mut state, ptr, size.to_u64(), (flags & 0x08u32) != 0u32)
+    }
+    if w32s_find_local_heap(state, h) is .Some(idx) {
+        let req = if size == 0u32 { 1u64 } else { size.to_u64() }
+        if ptr == 0u64 {
+            return (try state.w32s.local_heaps[idx].heap.alloc(flags, req)).ok() ?? 0u64
+        }
+        return (try state.w32s.local_heaps[idx].heap.realloc(flags, ptr, req)).ok() ?? 0u64
+    }
+    if OsAdmin2Host.heap_realloc_in(h, flags, ptr, size.to_u64()) is .Handled(p) { return p }
+    set_last_error(ERROR_INVALID_HANDLE)
+    0u64
+}
+
+priv fn w32s_heap_free(mut state: OsAdmin2State, h: u64, flags: u32, ptr: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if h == W32S_LOCAL_HEAP_BASE - 1u64 {
+        return bool_to_rax(if heap_free_mem(mut state, ptr) { WIN32_TRUE } else { WIN32_FALSE })
+    }
+    if w32s_find_local_heap(state, h) is .Some(idx) {
+        if ptr == 0u64 { return bool_to_rax(WIN32_TRUE) }
+        return bool_to_rax(if (try state.w32s.local_heaps[idx].heap.free(ptr)).is_ok() { WIN32_TRUE } else { WIN32_FALSE })
+    }
+    match OsAdmin2Host.heap_free_in(h, flags, ptr) {
+        .Handled(ok) => bool_to_rax(if ok { WIN32_TRUE } else { WIN32_FALSE })
+        .Unavailable => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            bool_to_rax(WIN32_FALSE)
+        }
+    }
+}
+
+priv fn w32s_query_perf_counter(counter_va: u64, freq_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if counter_va == 0u64 { return bool_to_rax(WIN32_FALSE) }
+    let hr = OsAdmin2Host.nt_query_perf_counter()
+    if hr.handled {
+        if hr.status != 0i32 { return bool_to_rax(WIN32_FALSE) }
+        let _ = guest_wr_u64(counter_va, hr.counter.cast_unsigned())
+        if freq_va != 0u64 { let _ = guest_wr_u64(freq_va, hr.freq.cast_unsigned()) }
+        return bool_to_rax(WIN32_TRUE)
+    }
+    let (c, f) = perf_counter_pair()
+    let _ = guest_wr_u64(counter_va, c.cast_unsigned())
+    if freq_va != 0u64 { let _ = guest_wr_u64(freq_va, f.cast_unsigned()) }
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn w32s_create_process_heap() -> u64 needs { OsAdmin2Host } {
+    if OsAdmin2Host.get_process_heap() is .Handled(h) { return h }
+    W32S_LOCAL_HEAP_BASE - 1u64
+}
+
+priv fn w32s_unsupported_zero() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_CALL_NOT_IMPLEMENTED)
+    0u64
+}
+
+priv fn w32s_unsupported_ntstatus() -> u64 {
+    ntstatus_to_rax(STATUS_NOT_IMPLEMENTED)
+}
+
+priv fn w32s_dispatch(mut state: OsAdmin2State, name: str, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    match name {
+        "GetCurrentTask32" => .Some(w32s_get_current_task32())
+        "GetWin32sDirectory" | "_kGetWin32sDirectory@0" => .Some(w32s_get_win32s_directory(mut state))
+        "_RtlNtStatusToDosError" => .Some(w32s_ntstatus_to_dos_error(a.i32(0u64)))
+        "W32S_BackTo32" | "_W32S_BackTo32" | "_DbgBackTo32" | "_RtlRaiseException" | "_RtlUnwind" | "_RtlUnwind4" => .Some(0u64)
+        "DebugPrintf" | "_DebugPrintf" | "_KGetDbgFlags32" => .Some(0u64)
+        "SelToFlat" | "_SelToFlat" | "SelOffsetToLinear" | "_SelOffsetToLinear@4" => .Some(a.u32(0u64).to_u64())
+        "_sprintf" | "_snprintf" => .Some(i32_to_rax(-1i32))
+        "SetVirtMemProcess" => .Some(w32s_unsupported_zero())
+        "_ExitPEApp" => {
+            set_last_error(a.u32(0u64))
+            .Some(0u64)
+        }
+        "_AllocKernelHeap@8" => .Some(w32s_alloc_kernel_heap(mut state, a.u32(0u64), a.u32(1u64)))
+        "_ResizeKernelHeap@12" => .Some(w32s_resize_kernel_heap(mut state, a.rcx, a.u32(1u64), a.u32(2u64)))
+        "_FreeKernelHeap@4" => .Some(w32s_free_kernel_heap(mut state, a.rcx))
+        "_HHeapCreateHeap@12" => .Some(w32s_heap_create(mut state, a.u32(0u64), a.u32(1u64), a.u32(2u64)))
+        "_FHeapDestroy@4" => .Some(w32s_heap_destroy(mut state, a.rcx))
+        "_PvAllocHeapMem@12" => .Some(w32s_heap_alloc(mut state, a.rcx, a.u32(1u64), a.u32(2u64)))
+        "_PvResizeHeapMem@16" => .Some(w32s_heap_realloc(mut state, a.rcx, a.u32(1u64), a.r8, a.u32(3u64)))
+        "_FFreeHeapMem@8" => .Some(w32s_heap_free(mut state, a.rcx, a.u32(1u64), a.r8))
+        "_ErcGetError@0" | "_KErcGetError32@0" => .Some(get_last_error().to_u64())
+        "_SetError@4" => {
+            set_last_error(a.u32(0u64))
+            .Some(0u64)
+        }
+        "_KrnOutputDebugString@4" => {
+            if read_ansi_z_opt(a.rcx, 4096u64) is .Some(msg) {
+                OsAdmin2Host.output_debug_string(msg)
+            }
+            .Some(0u64)
+        }
+        "_KQueryPerformanceCounter@8" => .Some(w32s_query_perf_counter(a.rcx, a.rdx))
+        "_KCreateProcessHeap@4" => .Some(w32s_create_process_heap())
+        "_KGetSystemInfo@8" => {
+            if a.rcx != 0u64 { let _ = OsAdmin2Host.fill_system_info(a.rcx) }
+            .Some(0u64)
+        }
+        "_KGlobalMemStat@4" => {
+            if a.rcx != 0u64 { let _ = OsAdmin2Host.fill_global_memory_status(a.rcx) }
+            .Some(0u64)
+        }
+        "_NtCloseSection@8"
+        | "_NtCreateSection@28"
+        | "_NtOpenSection@12"
+        | "_NtDupSection@4"
+        | "_NtFlushVirtualMemory@16"
+        | "_NtUnmapViewOfSection@8" => .Some(w32s_unsupported_ntstatus())
+        _ => .Some(w32s_unsupported_zero())
+    }
+}

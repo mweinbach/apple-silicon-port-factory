@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{sas,msimsg,wuaueng,winbrand,hvsimanagementapi}.rs.
+// Ported from Wine 11.23 dlls/{sas,msimsg,wuaueng,winbrand,hvsimanagementapi}/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `sas.dll` (1), `msimsg.dll` (2), `wuaueng.dll` (15), `winbrand.dll` (15),
+/// and `hvsimanagementapi.dll` (3) implementations.
+namespace win32_t3_os_admin_2
+
+// ---------------------------------------------------------------------------
+// sas.dll (1 export)
+// ---------------------------------------------------------------------------
+
+priv fn sas_send_sas(mut state: OsAdmin2State, _as_user: i32) needs { port_guest_mem.GuestMemSys } {
+    state.sas_call_count = wrap_add64(state.sas_call_count, 1u64)
+    set_last_error(ERROR_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// msimsg.dll (2 exports + canonical MSI message/RCDATA helpers)
+// ---------------------------------------------------------------------------
+
+pub const MSI_MSG_CANNOT_CREATE_FILE: u32 = 1301u32
+pub const MSI_MSG_INSERT_DISK: u32 = 1302u32
+pub const MSI_MSG_INSUFFICIENT_PRIVILEGES: u32 = 1303u32
+pub const MSI_MSG_ERROR_WRITING_FILE: u32 = 1304u32
+pub const MSI_MSG_ERROR_READING_FILE: u32 = 1305u32
+pub const MSI_MSG_OUT_OF_DISK_SPACE: u32 = 1307u32
+pub const MSI_MSG_SOURCE_FILE_NOT_FOUND: u32 = 1308u32
+pub const MSI_MSG_FILE_NOT_FOUND: u32 = 1309u32
+pub const MSI_MSG_ANOTHER_INSTALL_IN_PROGRESS: u32 = 1500u32
+pub const MSI_MSG_USER_CANCELLED: u32 = 1602u32
+pub const MSI_MSG_FATAL_ERROR: u32 = 1603u32
+pub const MSI_MSG_PRODUCT_UNKNOWN: u32 = 1605u32
+pub const MSI_MSG_INVALID_COMMAND_LINE: u32 = 1639u32
+pub const MSI_MSG_REBOOT_REQUIRED: u32 = 1703u32
+pub const MSI_MSG_INSTALL_SUCCESS: u32 = 1707u32
+pub const MSI_MSG_INSTALL_FAILED: u32 = 1708u32
+
+/// Look up a canonical Windows Installer message template by resource ID.
+pub fn msimsg_lookup_message(id: u32) -> Option<str> {
+    match id {
+        1301u32 => .Some("Cannot create the file '[2]'. A directory with this name already exists.")
+        1302u32 => .Some("Please insert the disk: [2]")
+        1303u32 => .Some("The installer has insufficient privileges to access this directory: [2].")
+        1304u32 => .Some("Error writing to file: [2]. Verify that you have access to that directory.")
+        1305u32 => .Some("Error reading from file [2]. Verify that the file exists and that you can access it.")
+        1307u32 => .Some("There is not enough disk space to install this file: [2].")
+        1308u32 => .Some("Source file not found: [2].")
+        1309u32 => .Some("Error reading from file: [3]. System error [2].")
+        1500u32 => .Some("Another installation is in progress. You must complete that installation before continuing this one.")
+        1602u32 => .Some("User cancelled installation.")
+        1603u32 => .Some("Fatal error during installation.")
+        1605u32 => .Some("This action is only valid for products that are currently installed.")
+        1639u32 => .Some("Invalid command line argument.")
+        1703u32 => .Some("You must simulate a Windows reboot to complete the installation of [2]. Click Yes to do this now or No if you want to restart later.")
+        1707u32 => .Some("Installation completed successfully.")
+        1708u32 => .Some("Installation failed.")
+        _ => .None
+    }
+}
+
+/// Look up a raw double-NUL-terminated `RCDATA` payload carried by `msimsg.dll`.
+pub fn msimsg_lookup_rcdata(id: u32) -> Option<Vec<u8>> {
+    if id != MSI_MSG_REBOOT_REQUIRED { return .None }
+    let text = "You must simulate a Windows reboot to complete the installation of [2]. Click Yes to do this now or No if you want to restart later."
+    let b = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    b.push_str(text)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn msimsg_dll_can_unload_now() -> i32 { S_OK }
+
+priv fn msimsg_dll_get_class_object(rclsid: u64, riid: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv)
+    if rclsid == 0u64 || riid == 0u64 { return E_INVALIDARG }
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+// ---------------------------------------------------------------------------
+// wuaueng.dll (15 exports; fixed ordinals 1..=5)
+// ---------------------------------------------------------------------------
+
+priv fn wuaueng_dispatch(rel_id: u32) -> Option<u64> {
+    // 0: DSRunStoreAsComServer @2
+    // 1: DllInstall
+    // 2: DllMain
+    // 3: DllRegisterServer
+    // 4: DllUnregisterServer
+    // 5: GeneralizeForImaging
+    // 6: GetAUOptionsEx @1
+    // 7: GetEngineStatusInfo
+    // 8: RegisterServiceVersion
+    // 9: ServiceHandler
+    // 10: ServiceMain
+    // 11: UHRunRemoteHandlerServer @3
+    // 12: WUAutoUpdateAtShutdown @5
+    // 13: WUCheckForUpdatesAtShutdown @4
+    // 14: WUServiceMain
+    match rel_id {
+        0u32 | 5u32 | 6u32 | 7u32 | 8u32 | 11u32 | 12u32 => .Some(hresult_to_rax(E_NOTIMPL))
+        1u32 | 3u32 | 4u32 => .Some(hresult_to_rax(S_OK))
+        2u32 => .Some(bool_to_rax(WIN32_TRUE))
+        9u32 => .Some(ERROR_CALL_NOT_IMPLEMENTED.to_u64())
+        10u32 | 14u32 => .Some(0u64)
+        13u32 => .Some(bool_to_rax(WIN32_FALSE))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// winbrand.dll (15 exports)
+// ---------------------------------------------------------------------------
+
+priv const WINBRAND_COPYRIGHT: str = "© Microsoft Corporation. All rights reserved."
+
+priv fn resolve_brand_var(name: str, edition_override: Option<str>) -> Option<str> {
+    let raw_ed: str = match edition_override {
+        .Some(e) => {
+            let t = e.trim()
+            if t.is_empty() { "Pro" } else { t }
+        }
+        .None => "Pro"
+    }
+    let ed_low = to_ascii_lower(raw_ed)
+    let edition_display: str = match ed_low {
+        "professional" | "pro" => "Pro"
+        "enterprise" => "Enterprise"
+        "core" | "home" => "Home"
+        "education" => "Education"
+        _ => raw_ed.clone()
+    }
+    let up = to_ascii_upper(name)
+    match up {
+        "WINDOWS_LONG" | "WINDOWS_PRODUCTNAME" => {
+            let out: str = "Windows 10 "
+            out.push(edition_display)
+            .Some(move out)
+        }
+        "WINDOWS_SHORT" => .Some("Windows 10")
+        "WINDOWS_GENERIC" => .Some("Windows")
+        "WINDOWS_COPYRIGHT" => .Some(WINBRAND_COPYRIGHT)
+        "WINDOWS_EDITION" => .Some(move edition_display)
+        "MICROSOFT_COMPANYNAME" => .Some("Microsoft Corporation")
+        "MICROSOFT_COMPANYNAME_SHORT" => .Some("Microsoft")
+        _ => .None
+    }
+}
+
+priv fn expand_branding_string(format: str, edition_override: Option<str>) -> str {
+    let out: str = ""
+    let rest = format.clone()
+    loop {
+        let start = rest.find("%") catch { NotFound { .. } => { out.push(rest); return move out } }
+        if start > 0u64 {
+            out.push(rest[0u64..start])
+        }
+        let after = rest[start + 1u64..rest.len()].clone()
+        let end = after.find("%") catch {
+            NotFound { .. } => {
+                out.push("%")
+                out.push(after)
+                return move out
+            }
+        }
+        if end == 0u64 {
+            out.push("%")
+            rest = after[1u64..after.len()].clone()
+            continue
+        }
+        let token = after[0u64..end].clone()
+        let ed_copy: Option<str> = match edition_override {
+            .Some(e) => .Some(e.clone())
+            .None => .None
+        }
+        if resolve_brand_var(token, ed_copy) is .Some(val) {
+            out.push(val)
+        } else {
+            out.push("%")
+            out.push(token)
+            out.push("%")
+        }
+        rest = after[end + 1u64..after.len()].clone()
+    }
+}
+
+priv fn alloc_wide_heap_string(mut state: OsAdmin2State, s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let byte_len = (units.len() + 1u64) * 2u64
+    let p = heap_alloc_mem(mut state, byte_len, false)
+    if p == 0u64 {
+        set_last_error(ERROR_OUTOFMEMORY)
+        return 0u64
+    }
+    for i in 0u64..units.len() {
+        let _ = guest_wr_u16(p + i * 2u64, units[i])
+    }
+    let _ = guest_wr_u16(p + units.len() * 2u64, 0u16)
+    set_last_error(ERROR_SUCCESS)
+    p
+}
+
+priv fn winbrand_format_string(mut state: OsAdmin2State, fmt_va: u64, edition_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(fmt) = read_wide_z_opt(fmt_va, 65536u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let ed = read_wide_z_opt(edition_va, 1024u64)
+    let expanded = expand_branding_string(fmt, ed)
+    alloc_wide_heap_string(mut state, expanded)
+}
+
+priv fn winbrand_load_string(u_id: u32, buf_va: u64, cch_buf: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if buf_va == 0u64 || cch_buf <= 0i32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let text: str = match u_id {
+        10u32 => "Windows 10 Pro"
+        11u32 => "Windows 10"
+        12u32 => "Windows"
+        13u32 => WINBRAND_COPYRIGHT
+        _ => {
+            set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND)
+            return WIN32_FALSE
+        }
+    }
+    write_wide_z(buf_va, cch_buf.to_u64(), text)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn winbrand_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    match rel_id {
+        0u32 => .Some(winbrand_format_string(mut state, a.rcx, 0u64)) // BrandingFormatString
+        1u32 => .Some(winbrand_format_string(mut state, a.rcx, a.rdx)) // BrandingFormatStringForEdition
+        2u32 | 3u32 | 4u32 | 5u32 => {
+            set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND)
+            .Some(0u64)
+        } // BrandingLoadBitmap/Cursor/Icon/Image
+        6u32 | 8u32 => .Some(bool_to_rax(winbrand_load_string(a.u32(2u64), a.r9, a.i32(4u64)))) // Neutral/ForEdition
+        7u32 => .Some(bool_to_rax(winbrand_load_string(a.u32(1u64), a.r8, a.i32(3u64)))) // BrandingLoadString
+        9u32 | 10u32 | 11u32 | 13u32 | 14u32 => .Some(hresult_to_rax(E_NOTIMPL)) // GetEULA* / InstallEULA
+        12u32 => {
+            set_last_error(ERROR_MOD_NOT_FOUND)
+            .Some(0u64)
+        } // GetHinstanceByNamespace
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hvsimanagementapi.dll (3 exports + dual-vtable IsolatedWindowsEnvironmentHost)
+// ---------------------------------------------------------------------------
+
+priv const CLASS_ISOLATED_HOST: str = "Windows.Security.Isolation.IsolatedWindowsEnvironmentHost"
+
+priv fn hvsi_dll_get_activation_factory(
+    mut state: OsAdmin2State,
+    class_id: u64,
+    factory_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if factory_out == 0u64 { return E_POINTER }
+    guest_wr_null_out(factory_out)
+    let cname = hstring_read(state, class_id)
+    if cname != CLASS_ISOLATED_HOST {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let obj = com_alloc_dual(mut state, CK_HVSI_FAC, VOFF_HVSI_FAC, VOFF_HVSI_STATICS, 0u32)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    state.hvsi_live_objects = wrap_add32(state.hvsi_live_objects, 1u32)
+    let _ = guest_wr_u64(factory_out, obj)
+    S_OK
+}
+
+priv fn hvsi_dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null_out(ppv)
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+priv fn hvsi_dll_can_unload_now(state: OsAdmin2State) -> i32 {
+    if state.hvsi_live_objects == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn hvsi_dispatch_com(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    match tok {
+        VT_TOK_HVSI_GET_IIDS => {
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let mem = task_alloc(mut state, 32u64)
+            if mem == 0u64 {
+                let _ = guest_wr_u32(a.rdx, 0u32)
+                let _ = guest_wr_u64(a.r8, 0u64)
+                return hresult_to_rax(E_OUTOFMEMORY)
+            }
+            let _ = guest_write_guid(mem, IID_IACTIVATIONFACTORY)
+            let _ = guest_write_guid(mem + 16u64, IID_IISOLATEDWINDOWSENVIRONMENTHOSTSTATICS)
+            let _ = guest_wr_u32(a.rdx, 2u32)
+            let _ = guest_wr_u64(a.r8, mem)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_HVSI_GET_RUNTIME_CLASS_NAME => {
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let h = hstring_create(mut state, CLASS_ISOLATED_HOST)
+            if h == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, h)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_HVSI_GET_TRUST_LEVEL => {
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_HVSI_ACTIVATE_INSTANCE => {
+            guest_wr_null_out(a.rdx)
+            hresult_to_rax(E_NOTIMPL)
+        }
+        VT_TOK_HVSI_GET_IS_READY => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            // Hyper-V Isolated Windows Environment is absent on Apple platforms.
+            let _ = guest_wr_u8(a.rdx, 0u8)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_HVSI_GET_HOST_ERRORS => {
+            guest_wr_null_out(a.rdx)
+            hresult_to_rax(E_NOTIMPL)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}

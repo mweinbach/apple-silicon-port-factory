@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/sxs.rs.
+// Ported from Wine 11.23 dlls/sxs/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `sxs.dll`: Side-by-Side (WinSxS) Assembly Cache (`IAssemblyCache`),
+/// Assembly Name (`IAssemblyName`), `SxspGenerateManifestPathOnAssemblyIdentity`,
+/// and `SxsLookupClrGuid` (`4` exports).
+namespace win32_t3_os_admin_2
+
+pub const CANOF_PARSE_DISPLAY_NAME: u32 = 0x1u32
+pub const ASSEMBLYINFO_FLAG_INSTALLED: u32 = 0x1u32
+
+priv const ERROR_SXS_MANIFEST_FORMAT_ERROR: u32 = 14004u32
+priv const ERROR_SXS_MISSING_ASSEMBLY_IDENTITY_ATTRIBUTE: u32 = 14079u32
+priv const ERROR_SXS_INVALID_ASSEMBLY_IDENTITY_ATTRIBUTE_NAME: u32 = 14080u32
+priv const ERROR_SXS_INVALID_IDENTITY_ATTRIBUTE_VALUE: u32 = 14081u32
+
+@derive(Default, Eq, Show)
+priv struct SxsAssemblyNameData {
+    name: str = ""
+    arch: Option<str> = .None
+    token: Option<str> = .None
+    asm_type: Option<str> = .None
+    version: Option<str> = .None
+    language: Option<str> = .None
+}
+
+priv fn escape_sxs(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for ch in s.chars() {
+        if ch < 128u32 {
+            let b = ch.to_u8()
+            if is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8 {
+                out.push_byte(b)
+            } else if b == 60u8 { out.push_str("&lt;") }
+            else if b == 62u8 { out.push_str("&gt;") }
+            else if b == 38u8 { out.push_str("&amp;") }
+            else if b == 34u8 { out.push_str("&quot;") }
+            else if b == 39u8 { out.push_str("&apos;") }
+            else {
+                out.push_str("&#x")
+                out.push_str(format_u32_hex_lower(ch))
+                out.push_byte(59u8)
+            }
+        } else {
+            out.push_str("&#x")
+            out.push_str(format_u32_hex_lower(ch))
+            out.push_byte(59u8)
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn push_unicode_scalar(mut b: std.bytes.Bytes, code: u32) {
+    let cp = if code > 0x10_FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        code
+    }
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn unescape_sxs(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        if s.byte(i) != 38u8 {
+            out.push_byte(s.byte(i))
+            i += 1u64
+            continue
+        }
+        let rest = s[i..n]
+        if rest.starts_with("&lt;") { out.push_byte(60u8); i += 4u64 }
+        else if rest.starts_with("&gt;") { out.push_byte(62u8); i += 4u64 }
+        else if rest.starts_with("&amp;") { out.push_byte(38u8); i += 5u64 }
+        else if rest.starts_with("&quot;") { out.push_byte(34u8); i += 6u64 }
+        else if rest.starts_with("&apos;") { out.push_byte(39u8); i += 6u64 }
+        else if rest.starts_with("&#") {
+            let after = rest[2u64..rest.len()]
+            let semi = after.find(";") catch { NotFound { .. } => return .None }
+            let num_str = after[0u64..semi]
+            let code_opt: Option<u64> = if num_str.starts_with("x") || num_str.starts_with("X") {
+                parse_hex_u64(num_str[1u64..num_str.len()])
+            } else {
+                (try std.num.parse_u64(num_str)).ok()
+            }
+            let .Some(code64) = code_opt else { return .None }
+            if code64 > 0xFFFF_FFFFu64 { return .None }
+            push_unicode_scalar(mut out, code64.to_u32())
+            i += 2u64 + semi + 1u64
+        } else {
+            let semi = rest.find(";") catch { NotFound { .. } => return .None }
+            if semi > 2u64 { return .None }
+            i += semi + 1u64
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn append_sxs_component(mut out: str, s: str, max_len: u64) {
+    if s.is_empty() { return }
+    let filt = std.bytes.Bytes.new()
+    for ch in s.chars() {
+        if ch < 128u32 {
+            let b = ch.to_u8()
+            if is_ascii_alnum(b) || b == 45u8 || b == 46u8 {
+                filt.push_byte(std.text.ascii_lower(b))
+            }
+        }
+    }
+    let fs = (try filt.to_str()).ok() ?? ""
+    if fs.len() > max_len && max_len >= 4u64 {
+        let pos = max_len / 2u64
+        out.push(fs[0u64..pos - 1u64])
+        out.push("..")
+        out.push(fs[fs.len() - (pos - 1u64)..fs.len()])
+    } else {
+        out.push(fs)
+    }
+    out.push("_")
+}
+
+priv fn build_sxs_dir_name(data: SxsAssemblyNameData, ver: str) -> str {
+    let arch = match data.arch { .Some(a) => a.clone(), .None => "none" }
+    let tok = match data.token { .Some(t) => t.clone(), .None => "none" }
+    let lang = match data.language {
+        .None => "none"
+        .Some(l) => if eq_ci(l, "neutral") || l == "*" { "none" } else { l.clone() }
+    }
+    let out: str = ""
+    append_sxs_component(mut out, arch, 16u64)
+    append_sxs_component(mut out, data.name, 40u64)
+    out.push(to_ascii_lower(tok))
+    out.push("_")
+    out.push(ver)
+    out.push("_")
+    append_sxs_component(mut out, lang, 8u64)
+    out.push("deadbeef")
+    move out
+}
+
+priv fn sxs_name_parse(display: str) -> Result<SxsAssemblyNameData, i32> {
+    let data = SxsAssemblyNameData {}
+    let n = display.len()
+    let first_comma: u64 = 0u64
+    while first_comma < n && display.byte(first_comma) != 44u8 {
+        first_comma += 1u64
+    }
+    let .Some(nm) = unescape_sxs(display[0u64..first_comma]) else { return .Err(E_INVALIDARG) }
+    data.name = move nm
+    if first_comma == n { return .Ok(move data) }
+    let pos = first_comma + 1u64
+    while pos < n {
+        let eq = pos
+        while eq < n && display.byte(eq) != 61u8 { eq += 1u64 }
+        if eq == n { return .Err(E_INVALIDARG) }
+        let key = display[pos..eq].trim()
+        pos = eq + 1u64
+        if pos >= n || display.byte(pos) != 34u8 { return .Err(E_INVALIDARG) }
+        pos += 1u64
+        let q = pos
+        while q < n && display.byte(q) != 34u8 { q += 1u64 }
+        if q == n { return .Err(E_INVALIDARG) }
+        let .Some(val) = unescape_sxs(display[pos..q]) else { return .Err(E_INVALIDARG) }
+        pos = q + 1u64
+        match key {
+            "processorArchitecture" => data.arch = .Some(move val)
+            "publicKeyToken" => data.token = .Some(move val)
+            "type" => data.asm_type = .Some(move val)
+            "version" => data.version = .Some(move val)
+            "language" => data.language = .Some(move val)
+            _ => return .Err(hresult_from_win32(ERROR_SXS_INVALID_ASSEMBLY_IDENTITY_ATTRIBUTE_NAME))
+        }
+        while pos < n && display.byte(pos) != 44u8 { pos += 1u64 }
+        if pos < n && display.byte(pos) == 44u8 { pos += 1u64 }
+    }
+    .Ok(move data)
+}
+
+priv fn sxs_name_format(data: SxsAssemblyNameData) -> str {
+    let out = escape_sxs(data.name)
+    if data.language is .Some(l) { out.push(",language=\""); out.push(escape_sxs(l)); out.push("\"") }
+    if data.arch is .Some(a) { out.push(",processorArchitecture=\""); out.push(escape_sxs(a)); out.push("\"") }
+    if data.token is .Some(t) { out.push(",publicKeyToken=\""); out.push(escape_sxs(t)); out.push("\"") }
+    if data.asm_type is .Some(ty) { out.push(",type=\""); out.push(escape_sxs(ty)); out.push("\"") }
+    if data.version is .Some(v) { out.push(",version=\""); out.push(escape_sxs(v)); out.push("\"") }
+    move out
+}
+
+priv fn sxs_parse_version_parts(data: SxsAssemblyNameData) -> Option<(u32, u32)> {
+    let .Some(v) = data.version else { return .None }
+    let parts = v.split(".")
+    let p: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let limit = if parts.len() < 4u64 { parts.len() } else { 4u64 }
+    for i in 0u64..limit {
+        let num = (try std.num.parse_u64(parts[i])).ok() ?? 0u64
+        p[i] = if num <= 65535u64 { num.to_u32() } else { 0u32 }
+    }
+    .Some(((p[0u64] << 16u32) | p[1u64], (p[2u64] << 16u32) | p[3u64]))
+}
+
+priv fn sxs_parse_manifest_attr(tag: str, attr: str) -> Option<str> {
+    let n = tag.len()
+    let al = attr.len()
+    let i: u64 = 0u64
+    while i + al + 2u64 < n {
+        if tag[i..n].starts_with(attr)
+            && (i == 0u64 || is_ascii_ws(tag.byte(i - 1u64)))
+            && tag.byte(i + al) == 61u8
+        {
+            let qpos = i + al + 1u64
+            let q = tag.byte(qpos)
+            if q != 34u8 && q != 39u8 { i += 1u64; continue }
+            let start = qpos + 1u64
+            let end = start
+            while end < n && tag.byte(end) != q { end += 1u64 }
+            if end == n { return .None }
+            return .Some(tag[start..end].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sxs_create_assembly_cache(mut state: OsAdmin2State, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_va == 0u64 { return E_INVALIDARG }
+    guest_wr_null_out(out_va)
+    let p = com_alloc_single(mut state, CK_SXS_CACHE, VOFF_SXS_CACHE, 0u32, 0u64, 0i32)
+    if p == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, p)
+    S_OK
+}
+
+priv fn sxs_create_assembly_name_object(
+    mut state: OsAdmin2State,
+    out_va: u64,
+    asm_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    guest_wr_null_out(out_va)
+    if flags != CANOF_PARSE_DISPLAY_NAME { return E_INVALIDARG }
+    let .Some(disp) = read_wide_z_opt(asm_va, 4096u64) else { return E_INVALIDARG }
+    if disp.is_empty() { return E_INVALIDARG }
+    let parsed = match sxs_name_parse(disp) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let did = next_dense_id(mut state)
+    state.sxs_names.insert(did, move parsed)
+    let p = com_alloc_single(mut state, CK_SXS_NAME, VOFF_SXS_NAME, did, 0u64, 0i32)
+    if p == 0u64 {
+        let _ = state.sxs_names.remove(did)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, p)
+    S_OK
+}
+
+priv fn sxs_generate_manifest_path(id_va: u64, buf_va: u64, size_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if size_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
+    let .Some(id_str) = read_wide_z_opt(id_va, 4096u64) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Ok(parsed) = sxs_name_parse(id_str) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(ver) = parsed.version else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if parsed.name.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let tok_too_long = match parsed.token { .Some(t) => t.len() > 100u64, .None => false }
+    if ver.len() > 103u64 || tok_too_long {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let path = build_sxs_dir_name(parsed, ver)
+    let ulen = win32_rt_base.utf16_code_unit_len(path).to_u32()
+    let cap = guest_rd_u32(size_va) ?? 0u32
+    if cap <= ulen || buf_va == 0u64 {
+        let _ = guest_wr_u32(size_va, ulen + 1u32)
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    write_wide_z(buf_va, cap.to_u64(), path)
+    WIN32_TRUE
+}
+
+priv fn sxs_lookup_clr_guid(clsid_va: u64, req_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if guest_read_guid(clsid_va).is_none() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if req_va != 0u64 { let _ = guest_wr_u64(req_va, 0u64) }
+    set_last_error(ERROR_NOT_FOUND)
+    WIN32_FALSE
+}
+
+priv fn sxs_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match rel_id {
+        0u32 => .Some(hresult_to_rax(sxs_create_assembly_cache(mut state, a.rcx))) // CreateAssemblyCache
+        1u32 => .Some(hresult_to_rax(sxs_create_assembly_name_object(mut state, a.rcx, a.rdx, a.u32(2u64)))) // CreateAssemblyNameObject
+        2u32 => .Some(bool_to_rax(sxs_lookup_clr_guid(a.rdx, a.arg(5u64)))) // SxsLookupClrGuid
+        3u32 => .Some(bool_to_rax(sxs_generate_manifest_path(a.rcx, a.rdx, a.r8))) // SxspGenerateManifestPathOnAssemblyIdentity
+        _ => .None
+    }
+}
+
+priv fn sxs_dispatch_com(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    match tok {
+        VT_TOK_SXS_NAME_GET_DISPLAY_NAME => {
+            if a.rcx == 0u64 || a.r8 == 0u64 || a.u32(3u64) != 0u32 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some((_, ent)) = com_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(d) = state.sxs_names.get_view(ent.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let disp = sxs_name_format(d.clone())
+            let needed = (win32_rt_base.utf16_code_unit_len(disp) + 1u64).to_u32()
+            let cap = guest_rd_u32(a.r8) ?? 0u32
+            if needed > cap || a.rdx == 0u64 {
+                let _ = guest_wr_u32(a.r8, needed)
+                return hresult_to_rax(hresult_from_win32(ERROR_INSUFFICIENT_BUFFER))
+            }
+            write_wide_z(a.rdx, cap.to_u64(), disp)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_SXS_NAME_GET_NAME => {
+            if a.rcx == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some((_, ent)) = com_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(d) = state.sxs_names.get_view(ent.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let nm = d.name.clone()
+            let needed = (win32_rt_base.utf16_code_unit_len(nm) + 1u64).to_u32()
+            let cap = guest_rd_u32(a.rdx) ?? 0u32
+            if needed > cap {
+                let _ = guest_wr_u32(a.rdx, needed)
+                return hresult_to_rax(hresult_from_win32(ERROR_INSUFFICIENT_BUFFER))
+            }
+            write_wide_z(a.r8, cap.to_u64(), nm)
+            let _ = guest_wr_u32(a.rdx, needed)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_SXS_NAME_GET_VERSION => {
+            let .Some((_, ent)) = com_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(d) = state.sxs_names.get_view(ent.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some((hi, lo)) = sxs_parse_version_parts(d.clone()) else {
+                return hresult_to_rax(hresult_from_win32(ERROR_NOT_FOUND))
+            }
+            if a.rdx != 0u64 { let _ = guest_wr_u32(a.rdx, hi) }
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, lo) }
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_SXS_NAME_IS_EQUAL => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some((_, e1)) = com_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some((_, e2)) = com_lookup(state, a.rdx) else { return hresult_to_rax(S_FALSE) }
+            if e2.kind != CK_SXS_NAME { return hresult_to_rax(S_FALSE) }
+            let .Some(d1) = state.sxs_names.get_view(e1.data_id) else { return hresult_to_rax(S_FALSE) }
+            let .Some(d2) = state.sxs_names.get_view(e2.data_id) else { return hresult_to_rax(S_FALSE) }
+            if eq_ci(sxs_name_format(d1.clone()), sxs_name_format(d2.clone())) {
+                hresult_to_rax(S_OK)
+            } else {
+                hresult_to_rax(S_FALSE)
+            }
+        }
+        VT_TOK_SXS_NAME_CLONE => {
+            if a.rcx == 0u64 || a.rdx == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some((_, ent)) = com_lookup(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(d) = state.sxs_names.get_view(ent.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let cloned = d.to_owned()
+            let did = next_dense_id(mut state)
+            state.sxs_names.insert(did, move cloned)
+            let p = com_alloc_single(mut state, CK_SXS_NAME, VOFF_SXS_NAME, did, 0u64, 0i32)
+            if p == 0u64 { let _ = state.sxs_names.remove(did); return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, p)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_SXS_CACHE_UNINSTALL => hresult_to_rax(sxs_cache_uninstall(state, a.rcx, a.r8, a.r9, a.arg(4u64)))
+        VT_TOK_SXS_CACHE_QUERY_INFO => hresult_to_rax(sxs_cache_query_info(state, a.rcx, a.u32(1u64), a.r8, a.r9))
+        VT_TOK_SXS_CACHE_CREATE_ITEM => { guest_wr_null_out(a.r9); hresult_to_rax(E_NOTIMPL) }
+        VT_TOK_SXS_CACHE_RESERVED => { guest_wr_null_out(a.rdx); hresult_to_rax(E_NOTIMPL) }
+        VT_TOK_SXS_CACHE_INSTALL => hresult_to_rax(sxs_cache_install(state, a.rcx, a.r8))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn sxs_cache_uninstall(
+    state: OsAdmin2State,
+    this_va: u64,
+    asm_va: u64,
+    ref_va: u64,
+    disp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if com_lookup(state, this_va).is_none() { return E_INVALIDARG }
+    if ref_va != 0u64 { return E_NOTIMPL }
+    let .Some(asm_str) = read_wide_z_opt(asm_va, 4096u64) else { return E_INVALIDARG }
+    let parsed = match sxs_name_parse(asm_str) { .Ok(p) => move p, .Err(hr) => return hr }
+    if parsed.arch.is_none() || parsed.token.is_none() || parsed.asm_type.is_none() || parsed.version.is_none() {
+        return E_INVALIDARG
+    }
+    let ty = parsed.asm_type.clone() ?? ""
+    let ver = parsed.version.clone() ?? ""
+    if ty != "win32" && ty != "win32-policy" { return E_INVALIDARG }
+    let dir_name = build_sxs_dir_name(parsed, ver)
+    let man: str = "C:\\Windows\\winsxs\\manifests\\"
+    man.push(dir_name)
+    man.push(".manifest")
+    let dir: str = "C:\\Windows\\winsxs\\"
+    dir.push(dir_name)
+    let removed = false
+    if OsAdmin2Host.remove_file(man) == ERROR_SUCCESS { removed = true }
+    if OsAdmin2Host.remove_dir_all(dir) == ERROR_SUCCESS { removed = true }
+    if disp_va != 0u64 { let _ = guest_wr_u32(disp_va, if removed { 1u32 } else { 3u32 }) }
+    if removed { S_OK } else { S_FALSE }
+}
+
+priv fn sxs_cache_query_info(
+    state: OsAdmin2State,
+    this_va: u64,
+    flags: u32,
+    asm_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if com_lookup(state, this_va).is_none() || flags != 0u32 { return E_INVALIDARG }
+    if info_va != 0u64 {
+        if (guest_rd_u32(info_va) ?? 0u32) != 32u32 { return E_INVALIDARG }
+    }
+    let .Some(asm_str) = read_wide_z_opt(asm_va, 4096u64) else { return E_INVALIDARG }
+    if asm_str.is_empty() { return E_INVALIDARG }
+    let parsed = match sxs_name_parse(asm_str) { .Ok(p) => move p, .Err(hr) => return hr }
+    if parsed.arch.is_none() || parsed.token.is_none() || parsed.asm_type.is_none() || parsed.version.is_none() {
+        return hresult_from_win32(ERROR_SXS_MISSING_ASSEMBLY_IDENTITY_ATTRIBUTE)
+    }
+    if info_va == 0u64 { return S_OK }
+    let ty = parsed.asm_type.clone() ?? ""
+    let ver = parsed.version.clone() ?? ""
+    if ty != "win32" && ty != "win32-policy" {
+        return hresult_from_win32(ERROR_SXS_INVALID_IDENTITY_ATTRIBUTE_VALUE)
+    }
+    let dir_name = build_sxs_dir_name(parsed, ver)
+    let win_path: str = "C:\\Windows\\winsxs\\"
+    win_path.push(dir_name)
+    win_path.push("\\")
+    let st = OsAdmin2Host.file_stat(win_path)
+    if st.exists {
+        let _ = guest_wr_u32(info_va + 4u64, ASSEMBLYINFO_FLAG_INSTALLED)
+    }
+    let path_buf = guest_rd_u64(info_va + 16u64) ?? 0u64
+    let cch = guest_rd_u32(info_va + 24u64) ?? 0u32
+    let hr = S_OK
+    if path_buf != 0u64 {
+        let needed = (win32_rt_base.utf16_code_unit_len(win_path) + 1u64).to_u32()
+        if cch < needed {
+            let _ = guest_wr_u32(info_va + 24u64, needed)
+            hr = hresult_from_win32(ERROR_INSUFFICIENT_BUFFER)
+        } else {
+            write_wide_z(path_buf, cch.to_u64(), win_path)
+        }
+    }
+    hr
+}
+
+priv fn sxs_cache_install(state: OsAdmin2State, this_va: u64, man_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if com_lookup(state, this_va).is_none() { return E_INVALIDARG }
+    let .Some(win_path) = read_wide_z_opt(man_va, 4096u64) else { return E_INVALIDARG }
+    let res = OsAdmin2Host.read_file_result(win_path, 4u64 * 1024u64 * 1024u64)
+    if !res.ok { return hresult_from_win32(ERROR_FILE_NOT_FOUND) }
+    let xml = bytes_to_ascii_lossy(res.data.view_of())
+    let id_tag: Option<str> = .None
+    let files: Vec<str> = []
+    let pos: u64 = 0u64
+    let n = xml.len()
+    while pos < n {
+        let open = xml[pos..n].find("<") catch { NotFound { .. } => break }
+        let start = pos + open
+        let close = xml[start..n].find(">") catch { NotFound { .. } => break }
+        let end = start + close + 1u64
+        let tag = xml[start..end].clone()
+        pos = end
+        if id_tag.is_none() && tag.starts_with("<assemblyIdentity ") {
+            id_tag = .Some(move tag)
+        } else if tag.starts_with("<file ") {
+            if sxs_parse_manifest_attr(tag, "name") is .Some(fname) {
+                files.push(move fname)
+            }
+        }
+    }
+    let .Some(tag) = id_tag else { return hresult_from_win32(ERROR_SXS_MANIFEST_FORMAT_ERROR) }
+    let .Some(ty) = sxs_parse_manifest_attr(tag, "type") else { return hresult_from_win32(ERROR_SXS_MANIFEST_FORMAT_ERROR) }
+    let .Some(name) = sxs_parse_manifest_attr(tag, "name") else { return hresult_from_win32(ERROR_SXS_MANIFEST_FORMAT_ERROR) }
+    let .Some(ver) = sxs_parse_manifest_attr(tag, "version") else { return hresult_from_win32(ERROR_SXS_MANIFEST_FORMAT_ERROR) }
+    let .Some(arch) = sxs_parse_manifest_attr(tag, "processorArchitecture") else { return hresult_from_win32(ERROR_SXS_MANIFEST_FORMAT_ERROR) }
+    let .Some(tok) = sxs_parse_manifest_attr(tag, "publicKeyToken") else { return hresult_from_win32(ERROR_SXS_MANIFEST_FORMAT_ERROR) }
+    if (ty != "win32" && ty != "win32-policy") || (ty == "win32" && files.is_empty()) {
+        return hresult_from_win32(ERROR_SXS_MANIFEST_FORMAT_ERROR)
+    }
+    let lang = sxs_parse_manifest_attr(tag, "language")
+    let data = SxsAssemblyNameData { name: move name, arch: .Some(move arch), token: .Some(move tok), asm_type: .Some(move ty), version: .Some(ver.clone()), language: move lang }
+    let dir_name = build_sxs_dir_name(data, ver)
+    let _ = OsAdmin2Host.create_dir_all("C:\\Windows\\winsxs\\manifests")
+    let dst_man: str = "C:\\Windows\\winsxs\\manifests\\"
+    dst_man.push(dir_name)
+    dst_man.push(".manifest")
+    if !OsAdmin2Host.file_stat(dst_man).exists {
+        if OsAdmin2Host.copy_file(win_path, dst_man) != ERROR_SUCCESS { return E_FAIL }
+    }
+    let src_dir: str = match str_rfind_byte(win_path.replace("/", "\\"), 92u8) {
+        .Some(idx) => win_path[0u64..idx].clone()
+        .None => "."
+    }
+    let dst_dir: str = "C:\\Windows\\winsxs\\"
+    dst_dir.push(dir_name)
+    let _ = OsAdmin2Host.create_dir_all(dst_dir)
+    for i in 0u64..files.len() {
+        let sf = join_win_path(src_dir, files[i])
+        if OsAdmin2Host.file_stat(sf).exists {
+            let df = join_win_path(dst_dir, to_ascii_lower(files[i]))
+            if OsAdmin2Host.copy_file(sf, df) != ERROR_SUCCESS { return E_FAIL }
+        }
+    }
+    S_OK
+}

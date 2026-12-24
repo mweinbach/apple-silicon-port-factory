@@ -1,0 +1,749 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wtsapi32.rs.
+// Ported from Wine 11.23 dlls/wtsapi32/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `wtsapi32.dll`: Windows Terminal Services / RDS session & process APIs
+/// (`46` missing `impl` exports; skips the `7` already registered by
+/// `win32-dbghelp-imm`: `WTSEnumerateSessions{A,W}`, `WTSFreeMemory`,
+/// `WTSQuerySessionInformation{A,W}`, `WTSRegisterSessionNotification`,
+/// `WTSUnRegisterSessionNotification`). Also provides non-registered public
+/// helpers so `port-runner` may query shared `session_props`.
+namespace win32_t3_os_admin_2
+
+pub const WTS_CURRENT_SESSION: u32 = 0xFFFF_FFFFu32
+pub const WTS_ANY_SESSION: u32 = 0xFFFF_FFFEu32
+pub const NOTIFY_FOR_THIS_SESSION: u32 = 0u32
+pub const NOTIFY_FOR_ALL_SESSIONS: u32 = 1u32
+pub const WTS_PROTOCOL_TYPE_CONSOLE: u16 = 0u16
+pub const WTS_ACTIVE: u32 = 0u32
+pub const WTS_DISCONNECTED: u32 = 4u32
+
+pub const WTS_INITIAL_PROGRAM: u32 = 0u32
+pub const WTS_APPLICATION_NAME: u32 = 1u32
+pub const WTS_WORKING_DIRECTORY: u32 = 2u32
+pub const WTS_OEM_ID: u32 = 3u32
+pub const WTS_SESSION_ID: u32 = 4u32
+pub const WTS_USER_NAME: u32 = 5u32
+pub const WTS_WIN_STATION_NAME: u32 = 6u32
+pub const WTS_DOMAIN_NAME: u32 = 7u32
+pub const WTS_CONNECT_STATE: u32 = 8u32
+pub const WTS_CLIENT_BUILD_NUMBER: u32 = 9u32
+pub const WTS_CLIENT_NAME: u32 = 10u32
+pub const WTS_CLIENT_DIRECTORY: u32 = 11u32
+pub const WTS_CLIENT_PRODUCT_ID: u32 = 12u32
+pub const WTS_CLIENT_HARDWARE_ID: u32 = 13u32
+pub const WTS_CLIENT_ADDRESS: u32 = 14u32
+pub const WTS_CLIENT_DISPLAY: u32 = 15u32
+pub const WTS_CLIENT_PROTOCOL_TYPE: u32 = 16u32
+pub const WTS_SESSION_INFO: u32 = 24u32
+pub const WTS_CONFIG_INFO: u32 = 26u32
+pub const WTS_IS_REMOTE_SESSION: u32 = 29u32
+
+priv const WTS_MAX_PATH: u64 = 260u64
+priv const WTS_CONFIGINFOW_SIZE: u64 = 1668u64
+priv const WTS_CONFIGINFOA_SIZE: u64 = 848u64
+priv const WTS_INFOA_SIZE: u64 = 144u64
+priv const WTS_INFOW_SIZE: u64 = 216u64
+priv const WTS_SERVER_HANDLE_BASE: u64 = 0x0000_0000_5754_0001u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct WtsClientDisplay {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub color_depth: u32 = 0u32
+}
+
+@derive(Default, Eq, Show)
+pub struct WtsSessionProps {
+    pub initial_program: str = ""
+    pub application_name: str = ""
+    pub working_directory: str = ""
+    pub oem_id: str = ""
+    pub client_name: str = ""
+    pub client_directory: str = ""
+    pub client_display: Option<WtsClientDisplay> = .None
+    pub config_version: u32 = 0u32
+    pub connect_client_drives: u32 = 0u32
+    pub connect_printer: u32 = 0u32
+    pub disable_printer_redirection: u32 = 0u32
+    pub disable_default_main_printer: u32 = 0u32
+    pub shadow_settings: u32 = 0u32
+    pub logon_user_name: Option<str> = .None
+    pub logon_domain: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv struct WtsServerEntry {
+    is_local: bool
+}
+
+priv struct WtsState {
+    next_server: u64
+    servers: Map<u64, WtsServerEntry>
+    notifications: Map<u64, u32>
+    session_props: Map<u32, WtsSessionProps>
+    child_sessions_enabled: bool
+    boot_filetime: u64
+    boot_init: bool
+}
+
+priv fn wts_state_empty() -> WtsState {
+    WtsState {
+        next_server: WTS_SERVER_HANDLE_BASE
+        servers: Map.new()
+        notifications: Map.new()
+        session_props: Map.new()
+        child_sessions_enabled: false
+        boot_filetime: 0u64
+        boot_init: false
+    }
+}
+
+priv fn wts_computer_name() -> str needs { OsAdmin2Host } {
+    OsAdmin2Host.computer_name() ?? "APPLE-SILICON"
+}
+
+priv fn wts_user_name() -> str needs { OsAdmin2Host } {
+    OsAdmin2Host.user_name() ?? "player"
+}
+
+priv fn wts_proc_basename() -> str needs { OsAdmin2Host } {
+    let raw = OsAdmin2Host.process_basename() ?? "process.exe"
+    let norm = raw.replace("/", "\\")
+    match str_rfind_byte(norm, 92u8) {
+        .Some(idx) => norm[idx + 1u64..norm.len()].clone()
+        .None => norm
+    }
+}
+
+priv fn wts_current_sid() -> u32 needs { OsAdmin2Host } {
+    OsAdmin2Host.current_session_id() ?? 1u32
+}
+
+priv fn wts_is_local_name(name: str) -> bool needs { OsAdmin2Host } {
+    let trimmed = str_trim_start_slashes(name.trim())
+    if trimmed.is_empty() || trimmed == "." || eq_ci(trimmed, "localhost") || trimmed == "127.0.0.1" {
+        return true
+    }
+    eq_ci(trimmed, wts_computer_name())
+}
+
+priv fn wts_validate_server(state: OsAdmin2State, server: u64) -> Result<(), u32> {
+    if server == 0u64 { return .Ok(()) }
+    match state.wts.servers.lookup(server) {
+        .Some(e) => if e.is_local { .Ok(()) } else { .Err(RPC_S_SERVER_UNAVAILABLE) }
+        .None => .Err(ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn wts_resolve_session(session_id: u32) -> Result<(u32, str, u32), u32> needs { OsAdmin2Host } {
+    let console_id = wts_current_sid()
+    let eff = if session_id == WTS_CURRENT_SESSION { console_id } else { session_id }
+    if eff == console_id {
+        let nm = OsAdmin2Host.winstation_name(console_id) ?? "Console"
+        return .Ok((console_id, move nm, WTS_ACTIVE))
+    }
+    if eff == 0u32 {
+        let nm = OsAdmin2Host.winstation_name(0u32) ?? "Services"
+        return .Ok((0u32, move nm, WTS_DISCONNECTED))
+    }
+    .Err(ERROR_CTX_WINSTATION_NOT_FOUND)
+}
+
+priv fn wts_open_server(mut state: OsAdmin2State, name: str) -> u64 needs { OsAdmin2Host } {
+    let is_local = wts_is_local_name(name)
+    let id = state.wts.next_server
+    state.wts.next_server = wrap_add64(id, 4u64)
+    state.wts.servers.insert(id, WtsServerEntry { is_local })
+    id
+}
+
+priv fn wts_close_server(mut state: OsAdmin2State, server: u64) {
+    if server != 0u64 { let _ = state.wts.servers.remove(server) }
+}
+
+priv fn wts_set_session_info(
+    mut state: OsAdmin2State,
+    server: u64,
+    session_id: u32,
+    info_class: u32,
+    buf_va: u64,
+    data_len: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if wts_validate_server(state, server) is .Err(e) {
+        set_last_error(e); return WIN32_FALSE
+    }
+    let sid = match wts_resolve_session(session_id) {
+        .Ok((s, _, _)) => s
+        .Err(e) => { set_last_error(e); return WIN32_FALSE }
+    }
+    if buf_va == 0u64 { set_last_error(ERROR_INVALID_USER_BUFFER); return WIN32_FALSE }
+    let blen = data_len.to_u64()
+    if blen == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
+    if !guest_accessible(buf_va, blen, false) {
+        set_last_error(ERROR_INVALID_USER_BUFFER); return WIN32_FALSE
+    }
+    match info_class {
+        WTS_INITIAL_PROGRAM | WTS_APPLICATION_NAME | WTS_WORKING_DIRECTORY
+        | WTS_OEM_ID | WTS_CLIENT_NAME | WTS_CLIENT_DIRECTORY => {
+            if wide && (blen < 2u64 || (blen % 2u64) != 0u64 || blen > (WTS_MAX_PATH + 1u64) * 2u64) {
+                set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
+            }
+            if !wide && blen > WTS_MAX_PATH + 1u64 {
+                set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
+            }
+            let val = if wide { read_fixed_wide_str(buf_va, blen / 2u64) } else { read_fixed_ansi_str(buf_va, blen) }
+            let props = state.wts.session_props.remove(sid) ?? WtsSessionProps {}
+            match info_class {
+                WTS_INITIAL_PROGRAM => props.initial_program = move val
+                WTS_APPLICATION_NAME => props.application_name = move val
+                WTS_WORKING_DIRECTORY => props.working_directory = move val
+                WTS_OEM_ID => props.oem_id = move val
+                WTS_CLIENT_NAME => props.client_name = move val
+                WTS_CLIENT_DIRECTORY => props.client_directory = move val
+                _ => {}
+            }
+            state.wts.session_props.insert(sid, move props)
+            set_last_error(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        WTS_CLIENT_DISPLAY => {
+            if blen < 12u64 { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
+            let disp = WtsClientDisplay {
+                width: guest_rd_u32(buf_va) ?? 0u32
+                height: guest_rd_u32(buf_va + 4u64) ?? 0u32
+                color_depth: guest_rd_u32(buf_va + 8u64) ?? 0u32
+            }
+            let props = state.wts.session_props.remove(sid) ?? WtsSessionProps {}
+            props.client_display = .Some(disp)
+            state.wts.session_props.insert(sid, move props)
+            set_last_error(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        WTS_CONFIG_INFO => {
+            let need = if wide { WTS_CONFIGINFOW_SIZE } else { WTS_CONFIGINFOA_SIZE }
+            if blen < need { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
+            let ver = guest_rd_u32(buf_va) ?? 0u32
+            let props = state.wts.session_props.remove(sid) ?? WtsSessionProps {}
+            props.config_version = if ver == 0u32 { 1u32 } else { ver }
+            props.connect_client_drives = guest_rd_u32(buf_va + 4u64) ?? 0u32
+            props.connect_printer = guest_rd_u32(buf_va + 8u64) ?? 0u32
+            props.disable_printer_redirection = guest_rd_u32(buf_va + 12u64) ?? 0u32
+            props.disable_default_main_printer = guest_rd_u32(buf_va + 16u64) ?? 0u32
+            props.shadow_settings = guest_rd_u32(buf_va + 20u64) ?? 0u32
+            if wide {
+                props.logon_user_name = .Some(read_fixed_wide_str(buf_va + 24u64, 21u64))
+                props.logon_domain = .Some(read_fixed_wide_str(buf_va + 66u64, 18u64))
+                props.working_directory = read_fixed_wide_str(buf_va + 102u64, 261u64)
+                props.initial_program = read_fixed_wide_str(buf_va + 624u64, 261u64)
+                props.application_name = read_fixed_wide_str(buf_va + 1146u64, 261u64)
+            } else {
+                props.logon_user_name = .Some(read_fixed_ansi_str(buf_va + 24u64, 21u64))
+                props.logon_domain = .Some(read_fixed_ansi_str(buf_va + 45u64, 18u64))
+                props.working_directory = read_fixed_ansi_str(buf_va + 63u64, 261u64)
+                props.initial_program = read_fixed_ansi_str(buf_va + 324u64, 261u64)
+                props.application_name = read_fixed_ansi_str(buf_va + 585u64, 261u64)
+            }
+            state.wts.session_props.insert(sid, move props)
+            set_last_error(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        _ => { set_last_error(ERROR_NOT_SUPPORTED); WIN32_FALSE }
+    }
+}
+
+priv fn wts_encode_str_z(s: str, wide: bool) -> Vec<u8> {
+    if wide {
+        win32_rt_base.utf8_to_utf16le_z(s)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+        b.push_str(s)
+        b.push_byte(0u8)
+        std.bytes.Bytes.into_vec(move b)
+    }
+}
+
+priv fn wts_enum_sessions_ex(
+    mut state: OsAdmin2State,
+    server: u64,
+    p_level_va: u64,
+    filter: u32,
+    pp_info_va: u64,
+    p_count_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if p_level_va == 0u64 || filter != 0u32 || pp_info_va == 0u64 || p_count_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
+    }
+    if (guest_rd_u32(p_level_va) ?? 0u32) != 1u32 {
+        set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
+    }
+    if wts_validate_server(state, server) is .Err(e) {
+        set_last_error(e); return WIN32_FALSE
+    }
+    let console_id = wts_current_sid()
+    let svc_name = OsAdmin2Host.winstation_name(0u32) ?? "Services"
+    let con_name = OsAdmin2Host.winstation_name(console_id) ?? "Console"
+    let host = wts_computer_name()
+    let user = wts_user_name()
+    let sids: [u32; 2] = [0u32, console_id]
+    let states: [u32; 2] = [WTS_DISCONNECTED, WTS_ACTIVE]
+    let snames: [str; 2] = [svc_name.clone(), con_name.clone()]
+    let unames: [str; 2] = ["", user.clone()]
+    let dnames: [str; 2] = ["", host.clone()]
+
+    let pool: Vec<Vec<u8>> = []
+    let str_bytes: u64 = 0u64
+    for i in 0u64..2u64 {
+        let a = wts_encode_str_z(snames[i], wide)
+        str_bytes += a.len()
+        pool.push(move a)
+        let b = wts_encode_str_z(host, wide)
+        str_bytes += b.len()
+        pool.push(move b)
+        let c = wts_encode_str_z(unames[i], wide)
+        str_bytes += c.len()
+        pool.push(move c)
+        let d = wts_encode_str_z(dnames[i], wide)
+        str_bytes += d.len()
+        pool.push(move d)
+    }
+    let hdr_bytes: u64 = 2u64 * 56u64 // WTS_SESSION_INFO_1{A,W} = 56 bytes
+    let base = heap_alloc_mem(mut state, hdr_bytes + str_bytes, true)
+    if base == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+    let cursor = base + hdr_bytes
+    for i in 0u64..2u64 {
+        let p_sess = cursor
+        let _ = guest_write_bytes(cursor, pool[i * 4u64].view_of()); cursor += pool[i * 4u64].len()
+        let p_host = cursor
+        let _ = guest_write_bytes(cursor, pool[i * 4u64 + 1u64].view_of()); cursor += pool[i * 4u64 + 1u64].len()
+        let p_user: u64 = if unames[i].is_empty() { 0u64 } else {
+            let p = cursor
+            let _ = guest_write_bytes(cursor, pool[i * 4u64 + 2u64].view_of()); cursor += pool[i * 4u64 + 2u64].len()
+            p
+        }
+        let p_dom: u64 = if dnames[i].is_empty() { 0u64 } else {
+            let p = cursor
+            let _ = guest_write_bytes(cursor, pool[i * 4u64 + 3u64].view_of()); cursor += pool[i * 4u64 + 3u64].len()
+            p
+        }
+        let dst = base + i * 56u64
+        let _ = guest_wr_u32(dst, 0u32) // ExecEnvId
+        let _ = guest_wr_u32(dst + 4u64, states[i])
+        let _ = guest_wr_u32(dst + 8u64, sids[i])
+        let _ = guest_wr_u64(dst + 16u64, p_sess)
+        let _ = guest_wr_u64(dst + 24u64, p_host)
+        let _ = guest_wr_u64(dst + 32u64, p_user)
+        let _ = guest_wr_u64(dst + 40u64, p_dom)
+        let _ = guest_wr_u64(dst + 48u64, 0u64) // pFarmName
+    }
+    let _ = guest_wr_u64(pp_info_va, base)
+    let _ = guest_wr_u32(p_count_va, 2u32)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn wts_enum_processes_ex(
+    mut state: OsAdmin2State,
+    server: u64,
+    level: u32,
+    session_filter: u32,
+    pp_info_va: u64,
+    p_count_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if level > 1u32 || pp_info_va == 0u64 || p_count_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
+    }
+    if wts_validate_server(state, server) is .Err(e) {
+        set_last_error(e); return WIN32_FALSE
+    }
+    let pid = OsAdmin2Host.current_pid() ?? 1u32
+    let sid = wts_current_sid()
+    if session_filter != WTS_ANY_SESSION && session_filter != WTS_CURRENT_SESSION && session_filter != sid {
+        guest_wr_null_out(pp_info_va)
+        let _ = guest_wr_u32(p_count_va, 0u32)
+        set_last_error(ERROR_SUCCESS)
+        return WIN32_TRUE
+    }
+    let nm = wts_proc_basename()
+    let name_bytes: Vec<u8> = if wide {
+        win32_rt_base.utf8_to_utf16le_z(nm)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(nm.len() + 1u64)
+        b.push_str(nm); b.push_byte(0u8)
+        std.bytes.Bytes.into_vec(move b)
+    }
+    let user_sid = OsAdmin2Host.current_user_sid()
+    let sid_len = match user_sid { .Some(v) => v.len(), .None => 0u64 }
+    let entry_sz: u64 = if level == 0u32 { 24u64 } else { 64u64 }
+    let sid_off = (entry_sz + name_bytes.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    let base = heap_alloc_mem(mut state, sid_off + sid_len, true)
+    if base == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+    let name_ptr = base + entry_sz
+    let _ = guest_write_bytes(name_ptr, name_bytes.view_of())
+    let sid_ptr: u64 = match user_sid {
+        .Some(sb) => {
+            if sb.is_empty() { 0u64 } else {
+                let _ = guest_write_bytes(base + sid_off, sb.view_of())
+                base + sid_off
+            }
+        }
+        .None => 0u64
+    }
+    let _ = guest_wr_u32(base, sid)
+    let _ = guest_wr_u32(base + 4u64, pid)
+    let _ = guest_wr_u64(base + 8u64, name_ptr)
+    let _ = guest_wr_u64(base + 16u64, sid_ptr)
+    if level == 1u32 {
+        let threads = OsAdmin2Host.thread_count() ?? 1u32
+        let handles = OsAdmin2Host.handle_count() ?? 0u32
+        let _ = guest_wr_u32(base + 24u64, if threads == 0u32 { 1u32 } else { threads })
+        let _ = guest_wr_u32(base + 28u64, handles)
+    }
+    let _ = guest_wr_u64(pp_info_va, base)
+    let _ = guest_wr_u32(p_count_va, 1u32)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+priv fn wts_enum_servers(
+    mut state: OsAdmin2State,
+    reserved: u32,
+    version: u32,
+    pp_info_va: u64,
+    p_count_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if reserved != 0u32 || version != 1u32 || pp_info_va == 0u64 || p_count_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
+    }
+    let nm = wts_computer_name()
+    let nb: Vec<u8> = if wide {
+        win32_rt_base.utf8_to_utf16le_z(nm)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(nm.len() + 1u64)
+        b.push_str(nm); b.push_byte(0u8)
+        std.bytes.Bytes.into_vec(move b)
+    }
+    let base = heap_alloc_mem(mut state, 8u64 + nb.len(), true)
+    if base == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+    let _ = guest_write_bytes(base + 8u64, nb.view_of())
+    let _ = guest_wr_u64(base, base + 8u64)
+    let _ = guest_wr_u64(pp_info_va, base)
+    let _ = guest_wr_u32(p_count_va, 1u32)
+    WIN32_TRUE
+}
+
+priv fn wts_register_notif_ex(
+    mut state: OsAdmin2State,
+    server: u64,
+    hwnd: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if wts_validate_server(state, server) is .Err(e) {
+        set_last_error(e); return WIN32_FALSE
+    }
+    if hwnd == 0u64 { set_last_error(ERROR_INVALID_WINDOW_HANDLE); return WIN32_FALSE }
+    if flags != NOTIFY_FOR_THIS_SESSION && flags != NOTIFY_FOR_ALL_SESSIONS {
+        set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
+    }
+    state.wts.notifications.insert(hwnd, flags)
+    WIN32_TRUE
+}
+
+priv fn wts_unregister_notif_ex(mut state: OsAdmin2State, server: u64, hwnd: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if wts_validate_server(state, server) is .Err(e) {
+        set_last_error(e); return WIN32_FALSE
+    }
+    if hwnd == 0u64 { set_last_error(ERROR_INVALID_WINDOW_HANDLE); return WIN32_FALSE }
+    if state.wts.notifications.remove(hwnd).is_some() {
+        WIN32_TRUE
+    } else {
+        set_last_error(ERROR_NOT_FOUND)
+        WIN32_FALSE
+    }
+}
+
+priv fn wts_query_user_token(session_id: u32, ph_token_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if ph_token_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
+    let console_id = wts_current_sid()
+    if session_id != WTS_CURRENT_SESSION && session_id != console_id {
+        guest_wr_null_out(ph_token_va)
+        set_last_error(ERROR_NO_TOKEN)
+        return WIN32_FALSE
+    }
+    let res = OsAdmin2Host.open_current_process_token(0x000F_01FFu32)
+    if res.error != ERROR_SUCCESS || res.handle == 0u64 {
+        guest_wr_null_out(ph_token_va)
+        set_last_error(if res.error == 0u32 { ERROR_NOT_SUPPORTED } else { res.error })
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u64(ph_token_va, res.handle)
+    WIN32_TRUE
+}
+
+/// Optional non-registered helper exposing `WTSSetSessionInformation{A,W}` state
+/// for `port-runner` coordination with `win32-dbghelp-imm`.
+pub fn wts_get_session_props(state: OsAdmin2State, session_id: u32) -> WtsSessionProps {
+    if state.wts.session_props.get_view(session_id) is .Some(p) { return p.to_owned() }
+    WtsSessionProps {}
+}
+
+/// Optional non-registered helper querying `WTS_INFO_CLASS` using shared `session_props`.
+pub fn wts_query_session_info(
+    mut state: OsAdmin2State,
+    server: u64,
+    session_id: u32,
+    info_class: u32,
+    pp_buf_va: u64,
+    p_bytes_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if pp_buf_va == 0u64 || p_bytes_va == 0u64 {
+        set_last_error(ERROR_INVALID_USER_BUFFER); return WIN32_FALSE
+    }
+    if wts_validate_server(state, server) is .Err(e) {
+        guest_wr_null_out(pp_buf_va); let _ = guest_wr_u32(p_bytes_va, 0u32)
+        set_last_error(e); return WIN32_FALSE
+    }
+    let (sid, winstation, st) = match wts_resolve_session(session_id) {
+        .Ok(v) => move v
+        .Err(e) => {
+            guest_wr_null_out(pp_buf_va); let _ = guest_wr_u32(p_bytes_va, 0u32)
+            set_last_error(e); return WIN32_FALSE
+        }
+    }
+    let props = wts_get_session_props(state, sid)
+    let _ = (WTS_INFOA_SIZE, WTS_INFOW_SIZE, WTS_SESSION_INFO, WTS_CLIENT_ADDRESS, WTS_CLIENT_BUILD_NUMBER, WTS_CLIENT_HARDWARE_ID, WTS_CLIENT_PRODUCT_ID)
+    match info_class {
+        WTS_INITIAL_PROGRAM | WTS_APPLICATION_NAME | WTS_WORKING_DIRECTORY
+        | WTS_OEM_ID | WTS_CLIENT_NAME | WTS_CLIENT_DIRECTORY => {
+            let val = match info_class {
+                WTS_INITIAL_PROGRAM => props.initial_program.clone()
+                WTS_APPLICATION_NAME => props.application_name.clone()
+                WTS_WORKING_DIRECTORY => props.working_directory.clone()
+                WTS_OEM_ID => props.oem_id.clone()
+                WTS_CLIENT_NAME => props.client_name.clone()
+                _ => props.client_directory.clone()
+            }
+            wts_write_alloc_str(mut state, pp_buf_va, p_bytes_va, val, wide)
+        }
+        WTS_USER_NAME => wts_write_alloc_str(mut state, pp_buf_va, p_bytes_va, if sid == 0u32 { "" } else { wts_user_name() }, wide)
+        WTS_WIN_STATION_NAME => wts_write_alloc_str(mut state, pp_buf_va, p_bytes_va, winstation, wide)
+        WTS_DOMAIN_NAME => wts_write_alloc_str(mut state, pp_buf_va, p_bytes_va, wts_computer_name(), wide)
+        WTS_SESSION_ID => wts_write_alloc_u32(mut state, pp_buf_va, p_bytes_va, sid)
+        WTS_CONNECT_STATE => wts_write_alloc_u32(mut state, pp_buf_va, p_bytes_va, st)
+        WTS_CLIENT_PROTOCOL_TYPE => {
+            let p = heap_alloc_mem(mut state, 2u64, true)
+            if p == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+            let _ = guest_wr_u16(p, WTS_PROTOCOL_TYPE_CONSOLE)
+            let _ = guest_wr_u64(pp_buf_va, p); let _ = guest_wr_u32(p_bytes_va, 2u32)
+            WIN32_TRUE
+        }
+        WTS_CLIENT_DISPLAY => {
+            let d = props.client_display ?? WtsClientDisplay {}
+            let p = heap_alloc_mem(mut state, 12u64, true)
+            if p == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+            let _ = guest_wr_u32(p, d.width)
+            let _ = guest_wr_u32(p + 4u64, d.height)
+            let _ = guest_wr_u32(p + 8u64, d.color_depth)
+            let _ = guest_wr_u64(pp_buf_va, p); let _ = guest_wr_u32(p_bytes_va, 12u32)
+            WIN32_TRUE
+        }
+        WTS_IS_REMOTE_SESSION => {
+            let p = heap_alloc_mem(mut state, 1u64, true)
+            if p == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+            let _ = guest_wr_u8(p, 0u8)
+            let _ = guest_wr_u64(pp_buf_va, p); let _ = guest_wr_u32(p_bytes_va, 1u32)
+            WIN32_TRUE
+        }
+        WTS_CONFIG_INFO => {
+            let def_user = if sid == 0u32 { "" } else { wts_user_name() }
+            let def_dom = wts_computer_name()
+            let u = props.logon_user_name ?? def_user
+            let dom = props.logon_domain ?? def_dom
+            let sz = if wide { WTS_CONFIGINFOW_SIZE } else { WTS_CONFIGINFOA_SIZE }
+            let p = heap_alloc_mem(mut state, sz, true)
+            if p == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+            let _ = guest_wr_u32(p, if props.config_version == 0u32 { 1u32 } else { props.config_version })
+            let _ = guest_wr_u32(p + 4u64, props.connect_client_drives)
+            let _ = guest_wr_u32(p + 8u64, props.connect_printer)
+            let _ = guest_wr_u32(p + 12u64, props.disable_printer_redirection)
+            let _ = guest_wr_u32(p + 16u64, props.disable_default_main_printer)
+            let _ = guest_wr_u32(p + 20u64, props.shadow_settings)
+            if wide {
+                write_wide_fixed(p + 24u64, 21u64, u)
+                write_wide_fixed(p + 66u64, 18u64, dom)
+                write_wide_fixed(p + 102u64, 261u64, props.working_directory)
+                write_wide_fixed(p + 624u64, 261u64, props.initial_program)
+                write_wide_fixed(p + 1146u64, 261u64, props.application_name)
+            } else {
+                write_ansi_fixed(p + 24u64, 21u64, u)
+                write_ansi_fixed(p + 45u64, 18u64, dom)
+                write_ansi_fixed(p + 63u64, 261u64, props.working_directory)
+                write_ansi_fixed(p + 324u64, 261u64, props.initial_program)
+                write_ansi_fixed(p + 585u64, 261u64, props.application_name)
+            }
+            let _ = guest_wr_u64(pp_buf_va, p); let _ = guest_wr_u32(p_bytes_va, sz.to_u32())
+            WIN32_TRUE
+        }
+        _ => {
+            guest_wr_null_out(pp_buf_va); let _ = guest_wr_u32(p_bytes_va, 0u32)
+            set_last_error(ERROR_NOT_SUPPORTED); WIN32_FALSE
+        }
+    }
+}
+
+priv fn wts_write_alloc_str(
+    mut state: OsAdmin2State,
+    pp_buf: u64,
+    p_bytes: u64,
+    s: str,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let raw: Vec<u8> = if wide {
+        win32_rt_base.utf8_to_utf16le_z(s)
+    } else {
+        let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+        b.push_str(s); b.push_byte(0u8)
+        std.bytes.Bytes.into_vec(move b)
+    }
+    let p = heap_alloc_mem(mut state, raw.len(), true)
+    if p == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+    let _ = guest_write_bytes(p, raw.view_of())
+    let _ = guest_wr_u64(pp_buf, p)
+    let _ = guest_wr_u32(p_bytes, raw.len().to_u32())
+    WIN32_TRUE
+}
+
+priv fn wts_write_alloc_u32(
+    mut state: OsAdmin2State,
+    pp_buf: u64,
+    p_bytes: u64,
+    val: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let p = heap_alloc_mem(mut state, 4u64, true)
+    if p == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+    let _ = guest_wr_u32(p, val)
+    let _ = guest_wr_u64(pp_buf, p)
+    let _ = guest_wr_u32(p_bytes, 4u32)
+    WIN32_TRUE
+}
+
+priv fn wts_fail_after_server(state: OsAdmin2State, server: u64, err: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if wts_validate_server(state, server) is .Err(e) {
+        set_last_error(e); return WIN32_FALSE
+    }
+    set_last_error(err)
+    WIN32_FALSE
+}
+
+priv fn wts_dispatch(mut state: OsAdmin2State, name: str, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    match name {
+        "WTSCloseServer" => { wts_close_server(mut state, a.rcx); .Some(0u64) }
+        "WTSConnectSessionA" | "WTSConnectSessionW"
+        | "WTSSetUserConfigA" | "WTSSetUserConfigW"
+        | "WTSStartRemoteControlSessionA" | "WTSStartRemoteControlSessionW"
+        | "WTSStopRemoteControlSession" => {
+            set_last_error(ERROR_NOT_SUPPORTED); .Some(bool_to_rax(WIN32_FALSE))
+        }
+        "WTSDisconnectSession" | "WTSLogoffSession" | "WTSSendMessageA" | "WTSSendMessageW" => {
+            .Some(bool_to_rax(wts_fail_after_server(state, a.rcx, ERROR_NOT_SUPPORTED)))
+        }
+        "WTSEnableChildSessions" => {
+            state.wts.child_sessions_enabled = a.i32(0u64) != WIN32_FALSE
+            .Some(bool_to_rax(WIN32_TRUE))
+        }
+        "WTSEnumerateProcessesA" | "WTSEnumerateProcessesW" => {
+            let wide = name.ends_with("W")
+            if a.u32(1u64) != 0u32 || a.u32(2u64) != 1u32 {
+                set_last_error(ERROR_INVALID_PARAMETER); return .Some(bool_to_rax(WIN32_FALSE))
+            }
+            .Some(bool_to_rax(wts_enum_processes_ex(mut state, a.rcx, 0u32, WTS_ANY_SESSION, a.r9, a.arg(4u64), wide)))
+        }
+        "WTSEnumerateProcessesExA" | "WTSEnumerateProcessesExW" => {
+            let wide = name.ends_with("W")
+            if a.rdx == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return .Some(bool_to_rax(WIN32_FALSE)) }
+            let lvl = guest_rd_u32(a.rdx) ?? 0xFFFF_FFFFu32
+            .Some(bool_to_rax(wts_enum_processes_ex(mut state, a.rcx, lvl, a.u32(2u64), a.r9, a.arg(4u64), wide)))
+        }
+        "WTSEnumerateServersA" | "WTSEnumerateServersW" => {
+            .Some(bool_to_rax(wts_enum_servers(mut state, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), name.ends_with("W"))))
+        }
+        "WTSEnumerateSessionsExA" | "WTSEnumerateSessionsExW" => {
+            .Some(bool_to_rax(wts_enum_sessions_ex(mut state, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), name.ends_with("W"))))
+        }
+        "WTSFreeMemoryExA" | "WTSFreeMemoryExW" => {
+            if a.rdx != 0u64 { let _ = heap_free_mem(mut state, a.rdx) }
+            .Some(bool_to_rax(WIN32_TRUE))
+        }
+        "WTSGetActiveConsoleSessionId" => {
+            .Some((OsAdmin2Host.active_console_session_id() ?? 1u32).to_u64())
+        }
+        "WTSOpenServerA" | "WTSOpenServerExA" => {
+            .Some(wts_open_server(mut state, read_ansi_z_opt(a.rcx, 512u64) ?? ""))
+        }
+        "WTSOpenServerW" | "WTSOpenServerExW" => {
+            .Some(wts_open_server(mut state, read_wide_z_opt(a.rcx, 512u64) ?? ""))
+        }
+        "WTSQueryUserConfigA" | "WTSQueryUserConfigW" => {
+            guest_wr_null_out(a.r9)
+            let pb = a.arg(4u64)
+            if pb != 0u64 { let _ = guest_wr_u32(pb, 0u32) }
+            set_last_error(ERROR_NOT_SUPPORTED)
+            .Some(bool_to_rax(WIN32_FALSE))
+        }
+        "WTSQueryUserToken" => .Some(bool_to_rax(wts_query_user_token(a.u32(0u64), a.rdx)))
+        "WTSRegisterSessionNotificationEx" => .Some(bool_to_rax(wts_register_notif_ex(mut state, a.rcx, a.rdx, a.u32(2u64))))
+        "WTSUnRegisterSessionNotificationEx" => .Some(bool_to_rax(wts_unregister_notif_ex(mut state, a.rcx, a.rdx)))
+        "WTSSetSessionInformationA" => .Some(bool_to_rax(wts_set_session_info(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.u32(4u64), false)))
+        "WTSSetSessionInformationW" => .Some(bool_to_rax(wts_set_session_info(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.u32(4u64), true)))
+        "WTSShutdownSystem" => .Some(bool_to_rax(wts_fail_after_server(state, a.rcx, ERROR_ACCESS_DENIED)))
+        "WTSTerminateProcess" => {
+            if wts_validate_server(state, a.rcx) is .Err(e) {
+                set_last_error(e); return .Some(bool_to_rax(WIN32_FALSE))
+            }
+            if a.u32(1u64) == 0u32 {
+                set_last_error(ERROR_INVALID_PARAMETER); return .Some(bool_to_rax(WIN32_FALSE))
+            }
+            set_last_error(ERROR_ACCESS_DENIED)
+            .Some(bool_to_rax(WIN32_FALSE))
+        }
+        "WTSVirtualChannelOpen" => {
+            if wts_validate_server(state, a.rcx) is .Err(e) {
+                set_last_error(e); return .Some(0u64)
+            }
+            set_last_error(ERROR_NOT_SUPPORTED)
+            .Some(0u64)
+        }
+        "WTSVirtualChannelOpenEx" => {
+            set_last_error(ERROR_NOT_SUPPORTED)
+            .Some(0u64)
+        }
+        "WTSVirtualChannelClose" | "WTSVirtualChannelPurgeInput" | "WTSVirtualChannelPurgeOutput"
+        | "WTSVirtualChannelQuery" | "WTSVirtualChannelRead" | "WTSVirtualChannelWrite" => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            .Some(bool_to_rax(WIN32_FALSE))
+        }
+        "WTSWaitSystemEvent" => {
+            if wts_validate_server(state, a.rcx) is .Err(e) {
+                set_last_error(e); return .Some(bool_to_rax(WIN32_FALSE))
+            }
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, 0u32) }
+            set_last_error(ERROR_NOT_SUPPORTED)
+            .Some(bool_to_rax(WIN32_FALSE))
+        }
+        _ => .None
+    }
+}

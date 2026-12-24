@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_t3_os_admin_2` (Wave W5 slot `0xB6`).
+
+namespace win32_t3_os_admin_2
+
+priv fn t_eq<T: Eq>(a: T, b: T) {
+    assert(a == b)
+}
+
+priv fn t_hr(raw: u64) -> i32 {
+    low_u32(raw).cast_signed()
+}
+
+priv fn t_alloc(mut h: win32_rt_base.GuestHeap, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = (try h.alloc(0u32, bytes)).ok() ?? 0u64
+    if p != 0u64 { port_guest_mem.GuestMemSys.zero(p, bytes) }
+    p
+}
+
+priv fn t_free_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.GuestMemSys } {
+    if (try h.destroy()) is .Err(_) {}
+}
+
+priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = t_alloc(mut h, enc.len() + 2u64)
+    let _ = guest_write_bytes(p, enc.view_of())
+    p
+}
+
+priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut h, s.len() + 2u64)
+    write_ansi_z(p, s.len() + 1u64, s)
+    p
+}
+
+priv fn t_guid(mut h: win32_rt_base.GuestHeap, g: port_bytes.Guid) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = t_alloc(mut h, 20u64)
+    let _ = guest_write_guid(p, g)
+    p
+}
+
+priv fn t_stack(mut h: win32_rt_base.GuestHeap, vals: [u64]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = t_alloc(mut h, (vals.len() + 1u64) * 8u64)
+    for i in 0u64..vals.len() {
+        port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, vals[i])
+    }
+    p
+}
+
+priv fn t_call(mut s: OsAdmin2State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_by_dll_and_name(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_call_h(mut s: OsAdmin2State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    dispatch_by_dll_and_name_with_host(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com(mut s: OsAdmin2State, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, 0u64)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com_s(mut s: OsAdmin2State, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64, sva: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, sva)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_var_bstr(mut h: win32_rt_base.GuestHeap, text: str) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let ws = t_wstr(mut h, text)
+    let v = t_alloc(mut h, 24u64)
+    let _ = guest_wr_u16(v, 8u16)
+    let _ = guest_wr_u64(v + 8u64, ws)
+    v
+}
+
+priv fn t_var_i4(mut h: win32_rt_base.GuestHeap, val: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let v = t_alloc(mut h, 24u64)
+    let _ = guest_wr_u16(v, 3u16)
+    let _ = guest_wr_u32(v + 8u64, val.cast_unsigned())
+    v
+}
+
+// Minimal VS_VERSIONINFO blob with VS_FIXEDFILEINFO (version 2.3.4.5).
+priv fn t_make_ver_blob(ms: u32, ls: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // header: wLength=92, wValueLength=52, wType=0, key="VS_VERSION_INFO\0" (32B), pad to 40, ffi (52B)
+    b.push_u16_le(92u16)
+    b.push_u16_le(52u16)
+    b.push_u16_le(0u16)
+    let kw = win32_rt_base.utf8_to_utf16le_z("VS_VERSION_INFO")
+    b.push_bytes(kw.view_of())
+    b.push_u16_le(0u16) // align 38 -> 40
+    // VS_FIXEDFILEINFO (52 bytes)
+    b.push_u32_le(0xFEEF_04BDu32) // dwSignature
+    b.push_u32_le(0x0001_0000u32) // dwStrucVersion
+    b.push_u32_le(ms)
+    b.push_u32_le(ls)
+    b.push_u32_le(ms)
+    b.push_u32_le(ls)
+    b.push_u32_le(0x3Fu32) // dwFileFlagsMask
+    b.push_u32_le(0u32)    // dwFileFlags
+    b.push_u32_le(0x0004_0004u32) // VOS_NT_WINDOWS32
+    b.push_u32_le(2u32)    // VFT_DLL
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Minimal PcmH v1 CDF binary with 1 entry ("alpha.dll").
+priv fn t_make_pcmh_v1() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // 20-byte header: magic "PcmH", version=1, flags=0, count=1, str_off=20+40=60
+    b.push_str("PcmH")
+    b.push_u32_le(1u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(60u32)
+    // 40-byte entry record: rel_off=0 at +0, rest zero
+    for _ in 0u64..10u64 { b.push_u32_le(0u32) }
+    b.push_str("alpha.dll")
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv const MOCK_SAMPLE_INF: str = "[Version]\r\nSignature=\"$$Windows NT$$\"\r\n[DefaultInstall]\r\nCustomDestination=MyDest\r\nAddReg=MyAddReg\r\n[MyDest]\r\n49000=CustomSec,5\r\n[CustomSec]\r\nHKLM,Software\\Missing,Dir,,\"C:\\Fallback\"\r\n[MyAddReg]\r\nHKCU,Software\\Demo,Ver,0x00010001,7\r\n[Strings]\r\nAPP=\"TestApp\"\r\nGREET=\"Hi %APP% in %10% and %49000%\"\r\n"
+
+// Stateless deterministic mock host for unit tests.
+priv layer OsAdmin2Host.Mock: OsAdmin2Host {
+    fn probe_memory(addr: u64, _l: u64, _w: bool) -> Option<bool> {
+        .Some(addr != 0xDEADu64)
+    }
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .Some(0u64) }
+
+    fn heap_alloc(_b: u64, _z: bool) -> HostPtrResult { .Unavailable }
+    fn heap_realloc(_p: u64, _b: u64, _z: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_p: u64) -> HostBoolResult { .Unavailable }
+    fn heap_create(_o: u32, _i: u64, _m: u64) -> HostPtrResult { .Unavailable }
+    fn heap_destroy(_h: u64) -> HostBoolResult { .Unavailable }
+    fn heap_alloc_in(_h: u64, _f: u32, _b: u64) -> HostPtrResult { .Unavailable }
+    fn heap_realloc_in(_h: u64, _f: u32, _p: u64, _b: u64) -> HostPtrResult { .Unavailable }
+    fn heap_free_in(_h: u64, _f: u32, _p: u64) -> HostBoolResult { .Unavailable }
+    fn get_process_heap() -> HostPtrResult { .Handled(0x5555_0000u64) }
+
+    fn co_task_mem_alloc(_b: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn sys_alloc_string(_t: str) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_b: u64) -> bool { false }
+    fn create_hstring(_t: str) -> HostPtrResult { .Unavailable }
+    fn delete_hstring(_h: u64) -> bool { false }
+    fn read_hstring(_h: u64) -> Option<str> { .None }
+
+    fn current_pid() -> Option<u32> { .Some(4242u32) }
+    fn current_tid() -> Option<u32> { .Some(101u32) }
+    fn current_session_id() -> Option<u32> { .Some(1u32) }
+    fn active_console_session_id() -> Option<u32> { .Some(1u32) }
+    fn thread_count() -> Option<u32> { .Some(4u32) }
+    fn handle_count() -> Option<u32> { .Some(12u32) }
+    fn computer_name() -> Option<str> { .Some("TESTBOX") }
+    fn user_name() -> Option<str> { .Some("tester") }
+    fn process_basename() -> Option<str> { .Some("demo.exe") }
+    fn winstation_name(sid: u32) -> Option<str> {
+        if sid == 0u32 { .Some("Services") } else { .Some("Console") }
+    }
+    fn current_user_sid() -> Option<Vec<u8>> { .None }
+    fn open_current_process_token(_a: u32) -> HostHandleResult {
+        HostHandleResult { error: ERROR_SUCCESS, handle: 0x7777u64 }
+    }
+    fn is_nt_admin() -> Option<bool> { .Some(true) }
+
+    fn get_windows_directory() -> Option<str> { .Some("C:\\Windows") }
+    fn get_system_windows_directory() -> Option<str> { .Some("C:\\Windows") }
+    fn get_system_directory() -> Option<str> { .Some("C:\\Windows\\System32") }
+    fn get_current_directory() -> Option<str> { .Some("C:\\Work") }
+    fn get_full_path_name(p: str) -> Option<str> { .Some(p.clone()) }
+    fn search_path(_f: str) -> Option<str> { .None }
+    fn get_locale_info(lcid: u32, _t: u32) -> Option<str> {
+        if lcid == 0x0409u32 { .Some("English") } else { .None }
+    }
+    fn is_valid_code_page(_c: u32) -> Option<bool> { .Some(true) }
+    fn resource_language_order() -> Vec<u32> { [0x0409u32, 0u32] }
+    fn now_filetime() -> Option<u64> { .Some(133_000_000_000_000_000u64) }
+    fn fill_system_info(_o: u64) -> bool { true }
+    fn fill_global_memory_status(_o: u64) -> bool { true }
+    fn rtl_ntstatus_to_dos_error(st: i32) -> Option<u32> {
+        if st == STATUS_NOT_IMPLEMENTED { .Some(ERROR_CALL_NOT_IMPLEMENTED) } else { .Some(0u32) }
+    }
+    fn output_debug_string(_m: str) {}
+
+    fn file_stat(p: str) -> HostFileStat {
+        if p == "C:\\Work\\sample.inf" || p == "C:\\src\\foo.dll" {
+            return HostFileStat {
+                exists: true, is_file: true, is_dir: false, is_symlink: false,
+                readonly: false, stamp: FileStamp { dev: 1u64, ino: 10u64, ctime_ns: 100i64, size: 64u64 }, error: 0u32,
+            }
+        }
+        if p == "C:\\dst" || p == "C:\\cab_out" || p == "C:\\Work" || p == "C:\\Windows\\System32\\FileMaps" {
+            return HostFileStat { exists: true, is_file: false, is_dir: true, error: 0u32 }
+        }
+        if p == "C:\\Work\\delme.txt" {
+            return HostFileStat { exists: true, is_file: true, error: 0u32 }
+        }
+        HostFileStat { error: ERROR_FILE_NOT_FOUND }
+    }
+    fn get_file_attributes(p: str) -> u32 {
+        if p == "C:\\dst" { FILE_ATTRIBUTE_DIRECTORY } else if p == "C:\\src\\foo.dll" { FILE_ATTRIBUTE_NORMAL } else { INVALID_FILE_ATTRIBUTES }
+    }
+    fn set_file_attributes(_p: str, _a: u32) -> bool { true }
+    fn set_file_writable(_p: str) -> bool { true }
+    fn is_protected_write(_p: str) -> bool { false }
+    fn list_dir(p: str) -> Option<Vec<HostDirEntry>> {
+        if eq_ci(p, "C:\\Windows\\System32\\FileMaps") {
+            let out: Vec<HostDirEntry> = []
+            out.push(HostDirEntry { name: "test.cdf-ms", is_dir: false, is_symlink: false })
+            return .Some(move out)
+        }
+        .Some([])
+    }
+    fn read_file_result(p: str, _m: u64) -> HostBytesResult {
+        if p == "C:\\Work\\sample.inf" {
+            return HostBytesResult { ok: true, error: 0u32, data: std.bytes.of_str(MOCK_SAMPLE_INF) }
+        }
+        if eq_ci(p, "C:\\Windows\\System32\\FileMaps\\test.cdf-ms") {
+            return HostBytesResult { ok: true, error: 0u32, data: t_make_pcmh_v1() }
+        }
+        HostBytesResult { ok: false, error: ERROR_FILE_NOT_FOUND, data: [] }
+    }
+    fn write_file_bytes(_p: str, _d: [u8]) -> u32 { ERROR_SUCCESS }
+    fn copy_file(_s: str, _d: str) -> u32 { ERROR_SUCCESS }
+    fn create_dir_all(_p: str) -> u32 { ERROR_SUCCESS }
+    fn remove_file(_p: str) -> u32 { ERROR_SUCCESS }
+    fn remove_dir(_p: str) -> u32 { ERROR_SUCCESS }
+    fn remove_dir_all(_p: str) -> u32 { ERROR_SUCCESS }
+    fn probe_file_in_use(_p: str) -> FileUseProbe { .Missing }
+    fn read_version_resource(p: str) -> Option<Vec<u8>> {
+        if p == "C:\\src\\foo.dll" { .Some(t_make_ver_blob(0x0002_0003u32, 0x0004_0005u32)) } else { .None }
+    }
+    fn extract_cab_files(cab: str, _d: str, files: [str]) -> i32 {
+        if cab == "C:\\Work\\pkg.cab" && files.len() == 2u64 { S_OK } else { E_FAIL }
+    }
+
+    fn stage_create_temp_from_source(_s: str, _d: str, _p: str) -> HostStagedTemp {
+        HostStagedTemp {
+            ok: true, error: 0u32, temp_name: "VER1.TMP", temp_path: "C:\\dst\\VER1.TMP",
+            stamp: FileStamp { dev: 1u64, ino: 20u64, ctime_ns: 200i64, size: 64u64 }, token: 77u64,
+        }
+    }
+    fn stage_reuse_temp(t: str, s: FileStamp) -> HostStagedTemp {
+        HostStagedTemp { ok: true, error: 0u32, temp_name: "VER1.TMP", temp_path: t.clone(), stamp: s, token: 78u64 }
+    }
+    fn stage_keep_temp(tok: u64) -> HostStagedTemp {
+        HostStagedTemp {
+            ok: true, error: 0u32, temp_name: "VER1.TMP", temp_path: "C:\\dst\\VER1.TMP",
+            stamp: FileStamp { dev: 1u64, ino: 20u64, ctime_ns: 200i64, size: 64u64 }, token: tok,
+        }
+    }
+    fn stage_install_temp(_t: u64, _d: str) -> u32 { ERROR_SUCCESS }
+    fn stage_discard_temp(_t: u64) {}
+
+    fn reg_open_key(_r: u64, sub: str, _a: u32) -> HostHandleResult {
+        if sub == "Software\\Demo" { HostHandleResult { error: 0u32, handle: 0x8001u64 } }
+        else { HostHandleResult { error: ERROR_FILE_NOT_FOUND, handle: 0u64 } }
+    }
+    fn reg_create_key(_r: u64, _s: str, _a: u32) -> HostHandleResult {
+        HostHandleResult { error: 0u32, handle: 0x8002u64 }
+    }
+    fn reg_close_key(_h: u64) {}
+    fn reg_query_value(hkey: u64, name: Option<str>) -> Option<HostRegValue> {
+        if hkey == 0x8001u64 && name is .Some(n) {
+            if n == "Ver" {
+                let b = std.bytes.Bytes.new()
+                b.push_u32_le(5u32)
+                return .Some(HostRegValue { reg_type: 4u32, data: std.bytes.Bytes.into_vec(move b) })
+            }
+        }
+        if hkey == 0x9001u64 && name is .Some(n) {
+            if n == "HKCU|Software\\Demo|Ver" {
+                let payload: Vec<u8> = [5u8, 0u8, 0u8, 0u8]
+                let blob = adv_encode_reg_backup(true, 4u32, "HKCU", "Software\\Demo", "Ver", payload.view_of())
+                return .Some(HostRegValue { reg_type: 3u32, data: move blob })
+            }
+        }
+        .None
+    }
+    fn reg_set_value(_h: u64, _n: Option<str>, _t: u32, _d: [u8]) -> u32 { ERROR_SUCCESS }
+    fn reg_delete_value(_h: u64, _n: Option<str>) -> u32 { ERROR_SUCCESS }
+    fn reg_delete_tree(_r: u64, _s: str) -> u32 { ERROR_SUCCESS }
+    fn reg_enum_values(hkey: u64) -> Option<Vec<HostRegEnumValue>> {
+        if hkey == 0x9001u64 {
+            let payload: Vec<u8> = [5u8, 0u8, 0u8, 0u8]
+            let blob = adv_encode_reg_backup(true, 4u32, "HKCU", "Software\\Demo", "Ver", payload.view_of())
+            let out: Vec<HostRegEnumValue> = []
+            out.push(HostRegEnumValue { name: "HKCU|Software\\Demo|Ver", reg_type: 3u32, data: move blob })
+            return .Some(move out)
+        }
+        .Some([])
+    }
+
+    fn load_library_ex(_p: str, _f: u32) -> u64 { 0u64 }
+    fn free_library(_h: u64) {}
+    fn get_proc_address(_h: u64, _n: str) -> u64 { 0u64 }
+    fn get_module_file_name(_h: u64) -> Option<str> { .None }
+    fn find_and_read_resource(_h: u64, _n: str, _k: str) -> Option<Vec<u8>> { .None }
+    fn create_process(_c: str, _d: Option<str>, _f: u32) -> HostProcessResult {
+        HostProcessResult { ok: false, error: ERROR_NOT_SUPPORTED, process_handle: 0u64 }
+    }
+    fn wait_for_single_object(_h: u64, _t: u32) -> u32 { 0u32 }
+    fn close_handle(_h: u64) -> bool { true }
+
+    fn nt_yield_execution() -> Option<i32> { .Some(STATUS_SUCCESS) }
+    fn nt_close(_h: u64) -> Option<i32> { .Some(STATUS_SUCCESS) }
+    fn nt_query_perf_counter() -> HostPerfResult {
+        HostPerfResult { handled: true, status: STATUS_SUCCESS, counter: 12345i64, freq: 1000000i64 }
+    }
+    fn nt_allocate_virtual_memory(_p: u64, _b: u64, _z: u64, _s: u64, _at: u32, _pr: u32) -> Option<i32> {
+        .Some(STATUS_SUCCESS)
+    }
+    fn nt_query_information_thread(_t: u64, _ic: u32, _i: u64, _l: u32, _rl: u64) -> Option<i32> {
+        .Some(STATUS_SUCCESS)
+    }
+    fn btcpu_process_init() -> Option<i32> { .Some(STATUS_SUCCESS) }
+    fn btcpu_thread_init() -> Option<i32> { .Some(STATUS_SUCCESS) }
+    fn btcpu_get_context(_t: u64, _c: u64) -> Option<i32> { .Some(STATUS_SUCCESS) }
+    fn btcpu_set_context(_t: u64, _c: u64) -> Option<i32> { .Some(STATUS_SUCCESS) }
+    fn btcpu_suspend_local_thread(_t: u64, _p: u64) -> Option<i32> { .Some(STATUS_SUCCESS) }
+    fn btcpu_reset_to_consistent_state(_r: u64, _c: u64) -> Option<i32> { .Some(STATUS_SUCCESS) }
+    fn wow64win_call(_i: u32, _a: u64) -> Option<i32> { .Some(STATUS_SUCCESS) }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Catalog, registration, overlap, ordinals, data exports & destroy
+// ---------------------------------------------------------------------------
+
+test "os_admin_2 catalog layout, ordinals, aliases and destroy idempotency" {
+    t_eq(ABI_VERSION, 1u32)
+    t_eq(DISPATCH_BASE, 0xFFFF_4000_B600_0000u64)
+    t_eq(DISPATCH_STRIDE, 16u64)
+    t_eq(DISPATCH_BAND_END, 0xFFFF_4000_B700_0000u64)
+    t_eq(EXPORT_COUNT, 341u64)
+    t_eq(DATA_EXPORT_COUNT, 2u64)
+    t_eq(FN_ORDINAL_COUNT, 98u64)
+    t_eq(DATA_ORDINAL_COUNT, 2u64)
+    t_eq(FIXED_ORDINAL_COUNT, 100u64)
+    t_eq(ORDINAL_ONLY_COUNT, 0u64)
+    t_eq(FORWARD_COUNT, 0u64)
+    t_eq(DISPATCH_END, DISPATCH_BASE + 341u64 * 16u64)
+    assert(COM_VTABLE_BASE >= DISPATCH_END && COM_VTABLE_END <= DISPATCH_BAND_END)
+    t_eq(NEW_BUILTIN_DLL_NAMES.len(), 14u64)
+    t_eq(NEW_BUILTIN_DLL_ALIASES.len(), 1u64)
+
+    let ord_count: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        assert(!is_ordinal_only(id))
+        let .Some(dll) = export_dll_by_id(id) else {
+            assert(false)
+            return
+        }
+        let .Some(name) = export_name_by_id(id) else {
+            assert(false)
+            return
+        }
+        assert(!name.starts_with("#"))
+        t_eq(export_id_by_dll_and_name(dll, name), .Some(id))
+        let .Some(tok) = export_token(id) else {
+            assert(false)
+            return
+        }
+        t_eq(tok, DISPATCH_BASE + i * 16u64)
+        assert(is_dispatch_va(tok))
+        assert(!is_dispatch_va(tok + 1u64))
+        t_eq(export_id_from_va(DISPATCH_BASE, 16u64, tok), .Some(id))
+        if ordinal_for_id(id) is .Some(ord) {
+            ord_count += 1u64
+            t_eq(export_id_by_dll_and_ordinal(dll, ord), .Some(id))
+        }
+    }
+    t_eq(ord_count, 98u64)
+    t_eq(ordinal_exports().len(), 98u64)
+    t_eq(export_name_by_id(341u32), .None)
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(is_dispatch_va(COM_VTABLE_END - 16u64))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+    assert(!is_dispatch_va(DISPATCH_END))
+
+    // sfc_os.dll has 0 fixed ordinals; wuaueng.dll has 1..=5; tzres.dll.mui folds to tzres.dll
+    for o in 1u16..10u16 {
+        t_eq(export_id_by_dll_and_ordinal(DLL_SFC_OS, o), .None)
+    }
+    for o in 1u16..=5u16 {
+        assert(export_id_by_dll_and_ordinal(DLL_WUAUENG, o).is_some())
+    }
+    assert(export_id_by_dll_and_name(PE_ALIAS_TZRES_MUI, "DllGetVersion").is_some())
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        t_eq(data_exports(s).len(), 0u64)
+        let de = ensure_data_exports(mut s)
+        t_eq(de.len(), 2u64)
+        t_eq(de[0u64].name, "WIN32SYSDLL")
+        t_eq(de[0u64].ordinal, .Some(21u16))
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(de[0u64].va), 0u64)
+        t_eq(de[1u64].name, "_lmaUserBase")
+        t_eq(de[1u64].ordinal, .Some(272u16))
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(de[1u64].va), 0x0001_0000u64)
+
+        s.destroy()
+        assert(s.is_destroyed())
+        s.destroy()
+        t_eq(data_exports(s).len(), 0u64)
+        t_eq(dispatch_va(mut s, DISPATCH_BASE, Win64Args {}), .None)
+        t_eq(dispatch_by_id(mut s, 0u32, Win64Args {}), .None)
+    }
+}
+
+test "os_admin_2 register_all counts, overlap preservation and upgrades" {
+    let clean = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut clean, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut clean, 0x1000u64, 0u64)).is_err())
+    assert((try register_exports_at(mut clean, std.u64.MAX - 16u64, 16u64)).is_err())
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let st = register_all(mut s, mut clean)
+        t_eq(st.fn_added, 341u64)
+        t_eq(st.data_added, 2u64)
+        t_eq(st.ord_added, 100u64)
+        t_eq(st.fwd_added, 0u64)
+        t_eq(st.total_added(), 443u64)
+        let st2 = register_all(mut s, mut clean)
+        t_eq(st2.total_added(), 0u64)
+        t_eq(st2.skipped_existing, 443u64)
+
+        // Pre-populate 10 version.dll + 7 wtsapi32.dll existing concrete exports (0 overlap)
+        let reg = win32_abi_core.DllRegistry.new()
+        let ver_existing: [str; 10] = [
+            "GetFileVersionInfoA", "GetFileVersionInfoW"
+            "GetFileVersionInfoExA", "GetFileVersionInfoExW"
+            "GetFileVersionInfoSizeA", "GetFileVersionInfoSizeW"
+            "GetFileVersionInfoSizeExA", "GetFileVersionInfoSizeExW"
+            "VerQueryValueA", "VerQueryValueW"
+        ]
+        for i in 0u64..10u64 {
+            reg.register_export(DLL_VERSION, .Name(ver_existing[i].clone()), .FnPtr(0xAAA0_0000u64 + i * 16u64))
+        }
+        let wts_existing: [str; 7] = [
+            "WTSQuerySessionInformationA", "WTSQuerySessionInformationW"
+            "WTSFreeMemory", "WTSRegisterSessionNotification"
+            "WTSUnRegisterSessionNotification", "WTSEnumerateSessionsA", "WTSEnumerateSessionsW"
+        ]
+        for i in 0u64..7u64 {
+            reg.register_export(DLL_WTSAPI32, .Name(wts_existing[i].clone()), .FnPtr(0xBBB0_0000u64 + i * 16u64))
+        }
+        // Existing concrete FnPtr + DataPtr must be preserved; WineStub + Forward must be upgraded
+        reg.register_export(DLL_SAS, .Name("SendSAS"), .FnPtr(0xCCC0_0001u64))
+        reg.register_export(DLL_W32SKRNL, .Name("WIN32SYSDLL"), .DataPtr(0xCCC0_0002u64))
+        reg.register_export(
+            DLL_ADVPACK,
+            .Name("NeedReboot"),
+            .WineStub { module: DLL_ADVPACK, key: .Name("NeedReboot"), syscall: false },
+        )
+        reg.register_forward(DLL_ADVPACK, .Name("NeedRebootInit"), "missing.dll", .Name("X"))
+
+        let st3 = register_exports_with_state(mut s, mut reg)
+        t_eq(st3.fn_added, 340u64)
+        t_eq(st3.data_added, 1u64)
+        t_eq(st3.ord_added, 100u64)
+        t_eq(st3.skipped_existing, 2u64)
+
+        let .Ok(rsas) = (try reg.resolve_detailed(DLL_SAS, .Name("SendSAS"))) else {
+            assert(false)
+            s.destroy()
+            return
+        }
+        t_eq(rsas.target, .FnPtr(0xCCC0_0001u64))
+        let .Ok(rwd) = (try reg.resolve_detailed(DLL_W32SKRNL, .Name("WIN32SYSDLL"))) else {
+            assert(false)
+            s.destroy()
+            return
+        }
+        t_eq(rwd.target, .DataPtr(0xCCC0_0002u64))
+        let .Ok(rnr) = (try reg.resolve_detailed(DLL_ADVPACK, .Name("NeedReboot"))) else {
+            assert(false)
+            s.destroy()
+            return
+        }
+        assert(rnr.target is .FnPtr(_))
+        let .Ok(rnri) = (try reg.resolve_detailed(DLL_ADVPACK, .Name("NeedRebootInit"))) else {
+            assert(false)
+            s.destroy()
+            return
+        }
+        assert(rnri.target is .FnPtr(_))
+        s.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Simple DLLs: tzres, msimsg, sas, winbrand, wuaueng, hvsi, wpc
+// ---------------------------------------------------------------------------
+
+test "os_admin_2 tzres, msimsg, sas, winbrand and wuaueng behavior" {
+    assert(tzres_load_resource_string(160u16).is_some())
+    assert(tzres_resolve_mui_string("@tzres.dll,-160").is_some())
+    assert(msimsg_lookup_rcdata(1703u32).is_some())
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        t_eq(sas_call_count(s), 0u64)
+        let _ = t_call(mut s, DLL_SAS, "SendSAS", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64))
+        t_eq(sas_call_count(s), 1u64)
+
+        let fmt = t_wstr(mut h, "%WINDOWS_LONG%")
+        let p_out = t_call(mut s, DLL_WINBRAND, "BrandingFormatString", Win64Args.from_regs(fmt, 0u64, 0u64, 0u64, 0u64))
+        assert(p_out != 0u64)
+        let out_s = read_wide_z_opt(p_out, 128u64) ?? ""
+        assert(out_s.contains("Windows"))
+
+        t_eq(t_hr(t_call(mut s, DLL_WUAUENG, "DllRegisterServer", Win64Args {})), S_OK)
+        t_eq(t_call(mut s, DLL_WUAUENG, "DllMain", Win64Args {}), 1u64)
+        t_eq(t_hr(t_call(mut s, DLL_WUAUENG, "GetAUOptionsEx", Win64Args {})), E_NOTIMPL)
+        t_eq(t_hr(t_call(mut s, DLL_MSIMSG, "DllCanUnloadNow", Win64Args {})), S_OK)
+        t_eq(t_hr(t_call(mut s, DLL_TZRES, "DllCanUnloadNow", Win64Args {})), S_OK)
+
+        t_free_heap(mut h)
+        s.destroy()
+    }
+}
+
+test "os_admin_2 hvsi dual vtable and wpc parental controls" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let hs = provide { OsAdmin2Host.Unavailable } {
+            hstring_create(mut s, "Windows.Security.Isolation.IsolatedWindowsEnvironmentHost")
+        }
+        assert(hs != 0u64)
+        let pp_fac = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_call(mut s, DLL_HVSI, "DllGetActivationFactory", Win64Args.from_regs(hs, pp_fac, 0u64, 0u64, 0u64))), S_OK)
+        let fac = port_guest_mem.GuestMemSys.rd_u64(pp_fac)
+        assert(fac != 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_HVSI, "DllCanUnloadNow", Win64Args {})), S_FALSE)
+
+        let iid_stat = t_guid(mut h, IID_IISOLATEDWINDOWSENVIRONMENTHOSTSTATICS)
+        let pp_stat = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, fac, 0u64, iid_stat, pp_stat, 0u64)), S_OK)
+        let stat = port_guest_mem.GuestMemSys.rd_u64(pp_stat)
+        assert(stat == fac + 8u64)
+        let ready = t_alloc(mut h, 4u64)
+        let _ = guest_wr_u8(ready, 1u8)
+        t_eq(t_hr(t_com(mut s, stat, 6u64, ready, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(ready), 0u8)
+        let _ = t_com(mut s, stat, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, fac, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_HVSI, "DllCanUnloadNow", Win64Args {})), S_OK)
+
+        // wpc factory + lock + instance
+        let clsid = t_guid(mut h, CLSID_WINDOWSPARENTALCONTROLS)
+        let iid_cf = t_guid(mut h, IID_ICLASSFACTORY)
+        let pp_cf = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_call(mut s, DLL_WPC, "DllGetClassObject", Win64Args.from_regs(clsid, iid_cf, pp_cf, 0u64, 0u64))), S_OK)
+        let cf = port_guest_mem.GuestMemSys.rd_u64(pp_cf)
+        t_eq(t_hr(t_com(mut s, cf, 4u64, 1u64, 0u64, 0u64)), S_OK)
+        t_eq(t_com(mut s, cf, 2u64, 0u64, 0u64, 0u64), 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_WPC, "DllCanUnloadNow", Win64Args {})), S_FALSE)
+
+        t_free_heap(mut h)
+        s.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. sxs, rstrtmgr, sfc_os, version, wow64, w32skrnl, wtsapi32
+// ---------------------------------------------------------------------------
+
+test "os_admin_2 sxs assembly name and rstrtmgr session lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let disp = t_wstr(mut h, "Microsoft.VC90.CRT,version=\"9.0.0.1\",processorArchitecture=\"amd64\"")
+        let pp_nm = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_call(mut s, DLL_SXS, "CreateAssemblyNameObject", Win64Args.from_regs(pp_nm, disp, 1u64, 0u64, 0u64))), S_OK)
+        let nm = port_guest_mem.GuestMemSys.rd_u64(pp_nm)
+        let pp_cl = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, nm, 11u64, pp_cl, 0u64, 0u64)), S_OK)
+        let cl = port_guest_mem.GuestMemSys.rd_u64(pp_cl)
+        t_eq(t_hr(t_com(mut s, nm, 10u64, cl, 0xFFFF_FFFFu64, 0u64)), S_OK)
+        let _ = t_com(mut s, cl, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, nm, 2u64, 0u64, 0u64, 0u64)
+
+        // rstrtmgr
+        let p_sess = t_alloc(mut h, 4u64)
+        let key_buf = t_alloc(mut h, 128u64)
+        t_eq(t_call(mut s, DLL_RSTRTMGR, "RmStartSession", Win64Args.from_regs(p_sess, 0u64, key_buf, 0u64, 0u64)), 0u64)
+        let sh = port_guest_mem.GuestMemSys.rd_u32(p_sess).to_u64()
+        let p_sess2 = t_alloc(mut h, 4u64)
+        t_eq(t_call(mut s, DLL_RSTRTMGR, "RmJoinSession", Win64Args.from_regs(p_sess2, key_buf, 0u64, 0u64, 0u64)), 0u64)
+        let sh2 = port_guest_mem.GuestMemSys.rd_u32(p_sess2).to_u64()
+        let f_arr = t_alloc(mut h, 8u64)
+        let _ = guest_wr_u64(f_arr, t_wstr(mut h, "C:\\temp\\a.dll"))
+        let sv = t_stack(mut h, [0u64, 0u64, 0u64])
+        t_eq(t_call(mut s, DLL_RSTRTMGR, "RmRegisterResources", Win64Args.from_regs(sh, 1u64, f_arr, 0u64, sv)), 0u64)
+        t_eq(t_call(mut s, DLL_RSTRTMGR, "RmCancelCurrentTask", Win64Args.from_regs(sh, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(t_call(mut s, DLL_RSTRTMGR, "RmEndSession", Win64Args.from_regs(sh2, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(t_call(mut s, DLL_RSTRTMGR, "RmEndSession", Win64Args.from_regs(sh, 0u64, 0u64, 0u64, 0u64)), 0u64)
+
+        t_free_heap(mut h)
+        s.destroy()
+    }
+}
+
+test "os_admin_2 sfc_os, version, wow64, w32skrnl and wtsapi32 with mock host" {
+    provide { port_guest_mem.GuestMemSys, OsAdmin2Host.Mock } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        // sfc_os WRP + FileMap PcmH v1 enum
+        let fp = t_wstr(mut h, "C:\\Work\\sample.inf")
+        t_eq(t_call_h(mut s, DLL_SFC_OS, "SfcIsFileProtected", Win64Args.from_regs(0u64, fp, 0u64, 0u64, 0u64)), 0u64)
+        let p_enum = t_alloc(mut h, 8u64)
+        t_eq(t_call_h(mut s, DLL_SFC_OS, "BeginFileMapEnumeration", Win64Args.from_regs(0u64, 0u64, p_enum, 0u64, 0u64)), 0u64)
+        let he = port_guest_mem.GuestMemSys.rd_u64(p_enum)
+        let fmbuf = t_alloc(mut h, 256u64)
+        let fmreq = t_alloc(mut h, 8u64)
+        let _ = t_call_h(mut s, DLL_SFC_OS, "GetNextFileMapContent", Win64Args.from_regs(he, 0u64, 256u64, fmbuf, t_stack(mut h, [fmreq])))
+        let _ = t_call_h(mut s, DLL_SFC_OS, "CloseFileMapEnumeration", Win64Args.from_regs(he, 0u64, 0u64, 0u64, 0u64))
+
+        // version VerLanguageNameW + VerInstallFileW
+        let lbuf = t_alloc(mut h, 128u64)
+        let ln = t_call_h(mut s, DLL_VERSION, "VerLanguageNameW", Win64Args.from_regs(0x0409u64, lbuf, 64u64, 0u64, 0u64))
+        assert(ln > 0u64)
+        let sfile = t_wstr(mut h, "foo.dll")
+        let sdir = t_wstr(mut h, "C:\\src")
+        let ddir = t_wstr(mut h, "C:\\dst")
+        let tmp = t_alloc(mut h, 64u64)
+        let tlen = t_alloc(mut h, 4u64)
+        let _ = guest_wr_u32(tlen, 32u32)
+        let sv = t_stack(mut h, [ddir, ddir, tmp, tlen])
+        assert(t_call_h(mut s, DLL_VERSION, "VerInstallFileW", Win64Args.from_regs(0u64, sfile, sfile, sdir, sv)) == 0u64)
+
+        // wow64
+        let tp = t_call_h(mut s, DLL_WOW64, "Wow64AllocateTemp", Win64Args.from_regs(64u64, 0u64, 0u64, 0u64, 0u64))
+        assert(tp != 0u64)
+        let _ = t_call_h(mut s, DLL_WOW64, "Wow64FreeTempList", Win64Args {})
+        assert(t_hr(t_call_h(mut s, DLL_WOW64, "Wow64SystemServiceEx", Win64Args.from_regs(SSN_NT_YIELD_EXECUTION.to_u64(), 0u64, 0u64, 0u64, 0u64))) == STATUS_SUCCESS)
+
+        // w32skrnl
+        assert(t_call_h(mut s, DLL_W32SKRNL, "_KCreateProcessHeap@4", Win64Args {}) == 0x5555_0000u64)
+        assert(t_call_h(mut s, DLL_W32SKRNL, "_RtlNtStatusToDosError", Win64Args.from_regs(STATUS_NOT_IMPLEMENTED.cast_unsigned().to_u64(), 0u64, 0u64, 0u64, 0u64)) == ERROR_CALL_NOT_IMPLEMENTED.to_u64())
+
+        // wtsapi32
+        let srv = t_call_h(mut s, DLL_WTSAPI32, "WTSOpenServerW", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64))
+        assert(srv != 0u64)
+        let _ = t_call_h(mut s, DLL_WTSAPI32, "WTSCloseServer", Win64Args.from_regs(srv, 0u64, 0u64, 0u64, 0u64))
+        let p_lv = t_alloc(mut h, 4u64)
+        let _ = guest_wr_u32(p_lv, 1u32)
+        let pp_info = t_alloc(mut h, 8u64)
+        let p_cnt = t_alloc(mut h, 4u64)
+        let wsv = t_stack(mut h, [p_cnt])
+        assert(t_call_h(mut s, DLL_WTSAPI32, "WTSEnumerateSessionsExW", Win64Args.from_regs(0u64, p_lv, 0u64, pp_info, wsv)) == 1u64)
+        assert(port_guest_mem.GuestMemSys.rd_u32(p_cnt) == 2u32)
+        assert(t_call_h(mut s, DLL_WTSAPI32, "WTSEnumerateSessionsExW", Win64Args.from_regs(0x9999u64, p_lv, 0u64, pp_info, wsv)) == 0u64)
+        assert(wts_query_session_info(mut s, 0u64, 1u32, 0u32, pp_info, p_cnt, true) != 0i32)
+
+        t_free_heap(mut h)
+        s.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. taskschd & advpack
+// ---------------------------------------------------------------------------
+
+test "os_admin_2 taskschd service, folder, task CRUD and enumerator" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let dvi = t_alloc(mut h, 20u64)
+        let _ = guest_wr_u32(dvi, 20u32)
+        t_eq(t_hr(t_call(mut s, DLL_TASKSCHD, "DllGetVersion", Win64Args.from_regs(dvi, 0u64, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(dvi + 4u64), 10u32)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(dvi + 12u64), 19045u32)
+
+        let clsid = t_guid(mut h, CLSID_TASKSCHEDULER)
+        let iid_cf = t_guid(mut h, IID_ICLASSFACTORY)
+        let pp_cf = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_call(mut s, DLL_TASKSCHD, "DllGetClassObject", Win64Args.from_regs(clsid, iid_cf, pp_cf, 0u64, 0u64))), S_OK)
+        let cf = port_guest_mem.GuestMemSys.rd_u64(pp_cf)
+        // Factory does not increment live_objects
+        t_eq(t_hr(t_call(mut s, DLL_TASKSCHD, "DllCanUnloadNow", Win64Args {})), S_OK)
+
+        let iid_svc = t_guid(mut h, IID_ITASKSERVICE)
+        let pp_svc = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, cf, 3u64, 0u64, iid_svc, pp_svc)), S_OK)
+        let svc = port_guest_mem.GuestMemSys.rd_u64(pp_svc)
+        t_eq(t_hr(t_call(mut s, DLL_TASKSCHD, "DllCanUnloadNow", Win64Args {})), S_FALSE)
+
+        let root_w = t_wstr(mut h, "\\")
+        let pp_fld = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, svc, 7u64, root_w, pp_fld, 0u64)), SCHED_E_NOT_CONNECTED)
+        let csv = t_stack(mut h, [0u64])
+        t_eq(t_hr(t_com_s(mut s, svc, 10u64, 0u64, 0u64, 0u64, csv)), S_OK)
+        t_eq(t_hr(t_com(mut s, svc, 7u64, root_w, pp_fld, 0u64)), S_OK)
+        let fld = port_guest_mem.GuestMemSys.rd_u64(pp_fld)
+
+        let tname = t_wstr(mut h, "Job1")
+        let xml = t_wstr(mut h, "<Task/>")
+        let pp_rt = t_alloc(mut h, 8u64)
+        let rsv = t_stack(mut h, [0u64, 0u64, 0u64, 0u64, pp_rt])
+        t_eq(t_hr(t_com_s(mut s, fld, 16u64, tname, xml, TASK_CREATE.cast_unsigned().to_u64(), rsv)), S_OK)
+        let rt = port_guest_mem.GuestMemSys.rd_u64(pp_rt)
+        t_eq(t_hr(t_com_s(mut s, fld, 16u64, tname, xml, TASK_CREATE.cast_unsigned().to_u64(), rsv)), HRESULT_ALREADY_EXISTS)
+
+        let pp_coll = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, fld, 14u64, 0u64, pp_coll, 0u64)), S_OK)
+        let coll = port_guest_mem.GuestMemSys.rd_u64(pp_coll)
+        let cnt = t_alloc(mut h, 4u64)
+        t_eq(t_hr(t_com(mut s, coll, 7u64, cnt, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(cnt), 1u32)
+
+        // get_Item via 1-based VT_I4 & name VT_BSTR + IEnumVARIANT
+        let v1 = t_var_i4(mut h, 1i32)
+        let pp_rt1 = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, coll, 8u64, v1, pp_rt1, 0u64)), S_OK)
+        let rt1 = port_guest_mem.GuestMemSys.rd_u64(pp_rt1)
+        let vb = t_var_bstr(mut h, "job1")
+        let pp_rt2 = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, coll, 8u64, vb, pp_rt2, 0u64)), S_OK)
+        let rt2 = port_guest_mem.GuestMemSys.rd_u64(pp_rt2)
+        let pp_en = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_com(mut s, coll, 9u64, pp_en, 0u64, 0u64)), S_OK)
+        let en = port_guest_mem.GuestMemSys.rd_u64(pp_en)
+        let var_out = t_alloc(mut h, 24u64)
+        let fetched = t_alloc(mut h, 4u64)
+        t_eq(t_hr(t_com(mut s, en, 3u64, 1u64, var_out, fetched)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(fetched), 1u32)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(var_out), 9u16)
+        let rt3 = port_guest_mem.GuestMemSys.rd_u64(var_out + 8u64)
+        let _ = t_com(mut s, rt3, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, en, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, rt2, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, rt1, 2u64, 0u64, 0u64, 0u64)
+
+        let _ = t_com(mut s, coll, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, rt, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, fld, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, svc, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, cf, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_TASKSCHD, "DllCanUnloadNow", Win64Args {})), S_OK)
+
+        t_free_heap(mut h)
+        s.destroy()
+    }
+}
+
+test "os_admin_2 advpack INF expand, version, DelNode, ExtractFiles and RegSaveRestore" {
+    provide { port_guest_mem.GuestMemSys, OsAdmin2Host.Mock } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+            assert(false)
+            return
+        }
+        let inf = t_wstr(mut h, "C:\\Work\\sample.inf")
+        let sec = t_wstr(mut h, "DefaultInstall")
+        let ph = t_alloc(mut h, 8u64)
+        let osv = t_stack(mut h, [0u64])
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "OpenINFEngineW", Win64Args.from_regs(inf, sec, 0u64, ph, osv))), S_OK)
+        let hinf = port_guest_mem.GuestMemSys.rd_u64(ph)
+        assert(hinf != 0u64)
+
+        let ssec = t_wstr(mut h, "Strings")
+        let skey = t_wstr(mut h, "GREET")
+        let obuf = t_alloc(mut h, 256u64)
+        let req = t_alloc(mut h, 4u64)
+        let tsv = t_stack(mut h, [obuf, 128u64, req, 0u64])
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "TranslateInfStringExW", Win64Args.from_regs(hinf, inf, ssec, skey, tsv))), S_OK)
+        let got = read_wide_z_opt(obuf, 128u64) ?? ""
+        t_eq(got, "Hi TestApp in C:\\Windows and C:\\Fallback")
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "CloseINFEngine", Win64Args.from_regs(hinf, 0u64, 0u64, 0u64, 0u64))), S_OK)
+
+        // Reboot & IsNTAdmin
+        let tok = t_call_h(mut s, DLL_ADVPACK, "NeedRebootInit", Win64Args {})
+        t_eq(t_call_h(mut s, DLL_ADVPACK, "NeedReboot", Win64Args.from_regs(tok, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(t_call_h(mut s, DLL_ADVPACK, "IsNTAdmin", Win64Args {}), 1u64)
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "RebootCheckOnInstallW", Win64Args.from_regs(0u64, inf, sec, 0u64, 0u64))), S_FALSE)
+
+        // GetVersionFromFileW
+        let fp = t_wstr(mut h, "C:\\src\\foo.dll")
+        let pms = t_alloc(mut h, 4u64)
+        let pls = t_alloc(mut h, 4u64)
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "GetVersionFromFileW", Win64Args.from_regs(fp, pms, pls, 1u64, 0u64))), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(pms), 0x0002_0003u32)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(pls), 0x0004_0005u32)
+
+        // DelNode protected path rejected; normal file succeeds
+        let prot = t_wstr(mut h, "C:\\Windows\\System32")
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "DelNodeW", Win64Args.from_regs(prot, 0u64, 0u64, 0u64, 0u64))), E_FAIL)
+        let del = t_wstr(mut h, "C:\\Work\\delme.txt")
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "DelNodeW", Win64Args.from_regs(del, 0u64, 0u64, 0u64, 0u64))), S_OK)
+
+        // ExtractFilesA (colon-separated list)
+        let cab = t_astr(mut h, "C:\\Work\\pkg.cab")
+        let cdir = t_astr(mut h, "C:\\cab_out")
+        let flist = t_astr(mut h, "a.dll:b.dll")
+        let esv = t_stack(mut h, [0u64, 0u64])
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "ExtractFilesA", Win64Args.from_regs(cab, cdir, 0u64, flist, esv))), S_OK)
+        let bad = t_astr(mut h, "a.dll::b.dll")
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "ExtractFilesA", Win64Args.from_regs(cab, cdir, 0u64, bad, esv))), E_FAIL)
+
+        // RegSaveRestoreW + RegRestoreAllW
+        let rk = t_wstr(mut h, "HKCU")
+        let sk = t_wstr(mut h, "Software\\Demo")
+        let vn = t_wstr(mut h, "Ver")
+        let rsv = t_stack(mut h, [sk, vn, 0u64])
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "RegSaveRestoreW", Win64Args.from_regs(0u64, 0u64, 0x9001u64, rk, rsv))), S_OK)
+        let rsv2 = t_stack(mut h, [sk, vn, IE4_RESTORE.to_u64()])
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "RegSaveRestoreW", Win64Args.from_regs(0u64, 0u64, 0x9001u64, rk, rsv2))), S_OK)
+        t_eq(t_hr(t_call_h(mut s, DLL_ADVPACK, "RegRestoreAllW", Win64Args.from_regs(0u64, 0u64, 0x9001u64, 0u64, 0u64))), S_OK)
+
+        t_free_heap(mut h)
+        s.destroy()
+    }
+}

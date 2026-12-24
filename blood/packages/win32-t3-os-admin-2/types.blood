@@ -1,0 +1,937 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Dispatch band constants, canonical DLL keys, internal COM vtable slot layout,
+/// standard Win32/COM/NTSTATUS error codes, GUIDs, host-hook transfer structs,
+/// and Win64 argument/result ABI structures for `win32_t3_os_admin_2` (slot `0xB6`).
+namespace win32_t3_os_admin_2
+
+// ---------------------------------------------------------------------------
+// Package ABI & dispatch band layout (slot 0xB6, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_B600_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_B700_0000u64
+
+/// Total callable `.FnPtr` exports across all 16 DLLs (`343` total minus `2` `.DataPtr`).
+pub const EXPORT_COUNT: u64 = 341u64
+/// Total `.DataPtr` exports (`w32skrnl.dll!WIN32SYSDLL` @21, `_lmaUserBase` @272).
+pub const DATA_EXPORT_COUNT: u64 = 2u64
+/// Fixed dual named+ordinal entries on `.FnPtr` exports (`93` `w32skrnl` + `5` `wuaueng`).
+pub const FN_ORDINAL_COUNT: u64 = 98u64
+/// Fixed dual named+ordinal entries on `.DataPtr` exports (`2` `w32skrnl`).
+pub const DATA_ORDINAL_COUNT: u64 = 2u64
+/// Total fixed dual named+ordinal entries (`95` `w32skrnl` + `5` `wuaueng`).
+pub const FIXED_ORDINAL_COUNT: u64 = 100u64
+pub const ORDINAL_ONLY_COUNT: u64 = 0u64
+pub const FORWARD_COUNT: u64 = 0u64
+pub const XMM_EXPORT_COUNT: u64 = 0u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (stride `16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total distinct internal COM vtable dispatch token slots.
+pub const COM_VTABLE_COUNT: u64 = 150u64
+/// Exclusive upper bound of internal COM vtable dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Canonical DLL keys (matching `port_manifest.dll_map.canonical_dll` & TSV)
+// ---------------------------------------------------------------------------
+
+pub const DLL_ADVPACK: str = "advpack.dll"
+pub const DLL_HVSI: str = "hvsimanagementapi.dll"
+pub const DLL_MSIMSG: str = "msimsg.dll"
+pub const DLL_RSTRTMGR: str = "rstrtmgr.dll"
+pub const DLL_SAS: str = "sas.dll"
+pub const DLL_SFC_OS: str = "sfc_os.dll"
+pub const DLL_SXS: str = "sxs.dll"
+pub const DLL_TASKSCHD: str = "taskschd.dll"
+pub const DLL_TZRES: str = "tzres.dll"
+pub const DLL_VERSION: str = "version.dll"
+pub const DLL_W32SKRNL: str = "w32skrnl.dll"
+pub const DLL_WINBRAND: str = "winbrand.dll"
+pub const DLL_WOW64: str = "wow64.dll"
+pub const DLL_WPC: str = "wpc.dll"
+pub const DLL_WTSAPI32: str = "wtsapi32.dll"
+pub const DLL_WUAUENG: str = "wuaueng.dll"
+
+/// PE-facing alias folded to `tzres.dll` by `port_manifest.dll_map.canonical_dll`.
+pub const PE_ALIAS_TZRES_MUI: str = "tzres.dll.mui"
+
+/// Canonical DLL names owned by this slice not yet listed in `port-runner/bands.blood`'s
+/// `BUILTIN_DLL_NAMES` (`version.dll` and `wtsapi32.dll` are already present).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 14] = [
+    "advpack.dll"
+    "hvsimanagementapi.dll"
+    "msimsg.dll"
+    "rstrtmgr.dll"
+    "sas.dll"
+    "sfc_os.dll"
+    "sxs.dll"
+    "taskschd.dll"
+    "tzres.dll"
+    "w32skrnl.dll"
+    "winbrand.dll"
+    "wow64.dll"
+    "wpc.dll"
+    "wuaueng.dll"
+]
+
+/// Optional PE-facing alias not yet listed in `BUILTIN_DLL_NAMES`.
+pub const NEW_BUILTIN_DLL_ALIASES: [str; 1] = ["tzres.dll.mui"]
+
+// Per-DLL dense `.FnPtr` export ranges inside `0..341`
+pub const RANGE_ADVPACK_START: u64 = 0u64      // 81 (0..81)
+pub const RANGE_HVSI_START: u64 = 81u64        // 3  (81..84)
+pub const RANGE_MSIMSG_START: u64 = 84u64      // 2  (84..86)
+pub const RANGE_RSTRTMGR_START: u64 = 86u64    // 12 (86..98)
+pub const RANGE_SAS_START: u64 = 98u64         // 1  (98..99)
+pub const RANGE_SFC_OS_START: u64 = 99u64      // 17 (99..116)
+pub const RANGE_SXS_START: u64 = 116u64        // 4  (116..120)
+pub const RANGE_TASKSCHD_START: u64 = 120u64   // 5  (120..125)
+pub const RANGE_TZRES_START: u64 = 125u64      // 3  (125..128)
+pub const RANGE_VERSION_START: u64 = 128u64    // 6  (128..134)
+pub const RANGE_W32SKRNL_START: u64 = 134u64   // 94 (134..228)
+pub const RANGE_WINBRAND_START: u64 = 228u64   // 15 (228..243)
+pub const RANGE_WOW64_START: u64 = 243u64      // 32 (243..275)
+pub const RANGE_WPC_START: u64 = 275u64        // 5  (275..280)
+pub const RANGE_WTSAPI32_START: u64 = 280u64   // 46 (280..326)
+pub const RANGE_WUAUENG_START: u64 = 326u64    // 15 (326..341)
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable token indices (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+priv const VT_TOK_QI: u64 = 0u64
+priv const VT_TOK_ADDREF: u64 = 1u64
+priv const VT_TOK_RELEASE: u64 = 2u64
+priv const VT_TOK_NOTIMPL: u64 = 3u64
+priv const VT_TOK_DISP_GET_TYPE_INFO_COUNT: u64 = 4u64
+priv const VT_TOK_DISP_GET_TYPE_INFO: u64 = 5u64
+priv const VT_TOK_DISP_GET_IDS_OF_NAMES: u64 = 6u64
+priv const VT_TOK_DISP_INVOKE: u64 = 7u64
+priv const VT_TOK_CF_CREATE_INSTANCE: u64 = 8u64
+priv const VT_TOK_CF_LOCK_SERVER: u64 = 9u64
+
+// hvsimanagementapi (10..16)
+priv const VT_TOK_HVSI_GET_IIDS: u64 = 10u64
+priv const VT_TOK_HVSI_GET_RUNTIME_CLASS_NAME: u64 = 11u64
+priv const VT_TOK_HVSI_GET_TRUST_LEVEL: u64 = 12u64
+priv const VT_TOK_HVSI_ACTIVATE_INSTANCE: u64 = 13u64
+priv const VT_TOK_HVSI_GET_IS_READY: u64 = 14u64
+priv const VT_TOK_HVSI_GET_HOST_ERRORS: u64 = 15u64
+
+// wpc (16..27)
+priv const VT_TOK_WPC_GET_VISIBILITY: u64 = 16u64
+priv const VT_TOK_WPC_GET_USER_SETTINGS: u64 = 17u64
+priv const VT_TOK_WPC_GET_WEB_SETTINGS: u64 = 18u64
+priv const VT_TOK_WPC_GET_WEB_FILTER_INFO: u64 = 19u64
+priv const VT_TOK_WPC_GET_GAMES_SETTINGS: u64 = 20u64
+priv const VT_TOK_WPC_SET_IS_LOGGING_REQUIRED: u64 = 21u64
+priv const VT_TOK_WPC_SET_GET_LAST_CHANGE_TIME: u64 = 22u64
+priv const VT_TOK_WPC_SET_GET_RESTRICTIONS: u64 = 23u64
+priv const VT_TOK_WPC_GAMES_IS_BLOCKED: u64 = 24u64
+priv const VT_TOK_WPC_WEB_GET_SETTINGS: u64 = 25u64
+priv const VT_TOK_WPC_WEB_REQUEST_URL_OVERRIDE: u64 = 26u64
+
+// sxs (27..37)
+priv const VT_TOK_SXS_NAME_GET_DISPLAY_NAME: u64 = 27u64
+priv const VT_TOK_SXS_NAME_GET_NAME: u64 = 28u64
+priv const VT_TOK_SXS_NAME_GET_VERSION: u64 = 29u64
+priv const VT_TOK_SXS_NAME_IS_EQUAL: u64 = 30u64
+priv const VT_TOK_SXS_NAME_CLONE: u64 = 31u64
+priv const VT_TOK_SXS_CACHE_UNINSTALL: u64 = 32u64
+priv const VT_TOK_SXS_CACHE_QUERY_INFO: u64 = 33u64
+priv const VT_TOK_SXS_CACHE_CREATE_ITEM: u64 = 34u64
+priv const VT_TOK_SXS_CACHE_RESERVED: u64 = 35u64
+priv const VT_TOK_SXS_CACHE_INSTALL: u64 = 36u64
+
+// taskschd IEnumVARIANT (37..41)
+priv const VT_TOK_TS_ENUM_NEXT: u64 = 37u64
+priv const VT_TOK_TS_ENUM_SKIP: u64 = 38u64
+priv const VT_TOK_TS_ENUM_RESET: u64 = 39u64
+priv const VT_TOK_TS_ENUM_CLONE: u64 = 40u64
+
+// taskschd ITaskService (41..50)
+priv const VT_TOK_TS_SVC_GET_FOLDER: u64 = 41u64
+priv const VT_TOK_TS_SVC_GET_RUNNING: u64 = 42u64
+priv const VT_TOK_TS_SVC_NEW_TASK: u64 = 43u64
+priv const VT_TOK_TS_SVC_CONNECT: u64 = 44u64
+priv const VT_TOK_TS_SVC_GET_CONNECTED: u64 = 45u64
+priv const VT_TOK_TS_SVC_GET_SERVER: u64 = 46u64
+priv const VT_TOK_TS_SVC_GET_USER: u64 = 47u64
+priv const VT_TOK_TS_SVC_GET_DOMAIN: u64 = 48u64
+priv const VT_TOK_TS_SVC_GET_VERSION: u64 = 49u64
+
+// taskschd ITaskFolder (50..63)
+priv const VT_TOK_TS_FLD_GET_NAME: u64 = 50u64
+priv const VT_TOK_TS_FLD_GET_PATH: u64 = 51u64
+priv const VT_TOK_TS_FLD_GET_FOLDER: u64 = 52u64
+priv const VT_TOK_TS_FLD_GET_FOLDERS: u64 = 53u64
+priv const VT_TOK_TS_FLD_CREATE_FOLDER: u64 = 54u64
+priv const VT_TOK_TS_FLD_DELETE_FOLDER: u64 = 55u64
+priv const VT_TOK_TS_FLD_GET_TASK: u64 = 56u64
+priv const VT_TOK_TS_FLD_GET_TASKS: u64 = 57u64
+priv const VT_TOK_TS_FLD_DELETE_TASK: u64 = 58u64
+priv const VT_TOK_TS_FLD_REGISTER_TASK: u64 = 59u64
+priv const VT_TOK_TS_FLD_REGISTER_TASK_DEF: u64 = 60u64
+priv const VT_TOK_TS_FLD_GET_SDDL: u64 = 61u64
+priv const VT_TOK_TS_FLD_SET_SDDL: u64 = 62u64
+
+// taskschd ITaskFolderCollection (63..66)
+priv const VT_TOK_TS_FCOLL_COUNT: u64 = 63u64
+priv const VT_TOK_TS_FCOLL_ITEM: u64 = 64u64
+priv const VT_TOK_TS_FCOLL_ENUM: u64 = 65u64
+
+// taskschd IRegisteredTask (66..78)
+priv const VT_TOK_TS_RT_GET_NAME: u64 = 66u64
+priv const VT_TOK_TS_RT_GET_PATH: u64 = 67u64
+priv const VT_TOK_TS_RT_GET_STATE: u64 = 68u64
+priv const VT_TOK_TS_RT_GET_ENABLED: u64 = 69u64
+priv const VT_TOK_TS_RT_PUT_ENABLED: u64 = 70u64
+priv const VT_TOK_TS_RT_GET_LAST_RESULT: u64 = 71u64
+priv const VT_TOK_TS_RT_GET_MISSED: u64 = 72u64
+priv const VT_TOK_TS_RT_GET_DEF: u64 = 73u64
+priv const VT_TOK_TS_RT_GET_XML: u64 = 74u64
+priv const VT_TOK_TS_RT_GET_SDDL: u64 = 75u64
+priv const VT_TOK_TS_RT_SET_SDDL: u64 = 76u64
+priv const VT_TOK_TS_RT_STOP: u64 = 77u64
+
+// taskschd IRegisteredTaskCollection (78..81)
+priv const VT_TOK_TS_RTCOLL_COUNT: u64 = 78u64
+priv const VT_TOK_TS_RTCOLL_ITEM: u64 = 79u64
+priv const VT_TOK_TS_RTCOLL_ENUM: u64 = 80u64
+
+// taskschd ITaskDefinition (81..90)
+priv const VT_TOK_TS_TD_GET_REGINFO: u64 = 81u64
+priv const VT_TOK_TS_TD_GET_TRIGGERS: u64 = 82u64
+priv const VT_TOK_TS_TD_GET_SETTINGS: u64 = 83u64
+priv const VT_TOK_TS_TD_GET_DATA: u64 = 84u64
+priv const VT_TOK_TS_TD_PUT_DATA: u64 = 85u64
+priv const VT_TOK_TS_TD_GET_PRINCIPAL: u64 = 86u64
+priv const VT_TOK_TS_TD_GET_ACTIONS: u64 = 87u64
+priv const VT_TOK_TS_TD_GET_XML: u64 = 88u64
+priv const VT_TOK_TS_TD_PUT_XML: u64 = 89u64
+
+// taskschd IRegistrationInfo (90..104)
+priv const VT_TOK_TS_RI_GET_DESC: u64 = 90u64
+priv const VT_TOK_TS_RI_PUT_DESC: u64 = 91u64
+priv const VT_TOK_TS_RI_GET_AUTHOR: u64 = 92u64
+priv const VT_TOK_TS_RI_PUT_AUTHOR: u64 = 93u64
+priv const VT_TOK_TS_RI_GET_VERSION: u64 = 94u64
+priv const VT_TOK_TS_RI_PUT_VERSION: u64 = 95u64
+priv const VT_TOK_TS_RI_GET_DATE: u64 = 96u64
+priv const VT_TOK_TS_RI_PUT_DATE: u64 = 97u64
+priv const VT_TOK_TS_RI_GET_DOC: u64 = 98u64
+priv const VT_TOK_TS_RI_PUT_DOC: u64 = 99u64
+priv const VT_TOK_TS_RI_GET_URI: u64 = 100u64
+priv const VT_TOK_TS_RI_PUT_URI: u64 = 101u64
+priv const VT_TOK_TS_RI_GET_SOURCE: u64 = 102u64
+priv const VT_TOK_TS_RI_PUT_SOURCE: u64 = 103u64
+
+// taskschd ITaskSettings (104..112)
+priv const VT_TOK_TS_SET_GET_START_AVAIL: u64 = 104u64
+priv const VT_TOK_TS_SET_PUT_START_AVAIL: u64 = 105u64
+priv const VT_TOK_TS_SET_GET_ENABLED: u64 = 106u64
+priv const VT_TOK_TS_SET_PUT_ENABLED: u64 = 107u64
+priv const VT_TOK_TS_SET_GET_PRIORITY: u64 = 108u64
+priv const VT_TOK_TS_SET_PUT_PRIORITY: u64 = 109u64
+priv const VT_TOK_TS_SET_GET_HIDDEN: u64 = 110u64
+priv const VT_TOK_TS_SET_PUT_HIDDEN: u64 = 111u64
+
+// taskschd IPrincipal (112..120)
+priv const VT_TOK_TS_PR_GET_ID: u64 = 112u64
+priv const VT_TOK_TS_PR_PUT_ID: u64 = 113u64
+priv const VT_TOK_TS_PR_GET_USERID: u64 = 114u64
+priv const VT_TOK_TS_PR_PUT_USERID: u64 = 115u64
+priv const VT_TOK_TS_PR_GET_LOGON: u64 = 116u64
+priv const VT_TOK_TS_PR_PUT_LOGON: u64 = 117u64
+priv const VT_TOK_TS_PR_GET_RUNLEVEL: u64 = 118u64
+priv const VT_TOK_TS_PR_PUT_RUNLEVEL: u64 = 119u64
+
+// taskschd IActionCollection (120..127)
+priv const VT_TOK_TS_AC_COUNT: u64 = 120u64
+priv const VT_TOK_TS_AC_ITEM: u64 = 121u64
+priv const VT_TOK_TS_AC_CREATE: u64 = 122u64
+priv const VT_TOK_TS_AC_REMOVE: u64 = 123u64
+priv const VT_TOK_TS_AC_CLEAR: u64 = 124u64
+priv const VT_TOK_TS_AC_GET_CTX: u64 = 125u64
+priv const VT_TOK_TS_AC_PUT_CTX: u64 = 126u64
+
+// taskschd IExecAction (127..136)
+priv const VT_TOK_TS_ACT_GET_ID: u64 = 127u64
+priv const VT_TOK_TS_ACT_PUT_ID: u64 = 128u64
+priv const VT_TOK_TS_ACT_GET_TYPE: u64 = 129u64
+priv const VT_TOK_TS_ACT_GET_PATH: u64 = 130u64
+priv const VT_TOK_TS_ACT_PUT_PATH: u64 = 131u64
+priv const VT_TOK_TS_ACT_GET_ARGS: u64 = 132u64
+priv const VT_TOK_TS_ACT_PUT_ARGS: u64 = 133u64
+priv const VT_TOK_TS_ACT_GET_WORKDIR: u64 = 134u64
+priv const VT_TOK_TS_ACT_PUT_WORKDIR: u64 = 135u64
+
+// taskschd ITriggerCollection (136..141)
+priv const VT_TOK_TS_TC_COUNT: u64 = 136u64
+priv const VT_TOK_TS_TC_ITEM: u64 = 137u64
+priv const VT_TOK_TS_TC_CREATE: u64 = 138u64
+priv const VT_TOK_TS_TC_REMOVE: u64 = 139u64
+priv const VT_TOK_TS_TC_CLEAR: u64 = 140u64
+
+// taskschd ITrigger (141..150)
+priv const VT_TOK_TS_TR_GET_TYPE: u64 = 141u64
+priv const VT_TOK_TS_TR_GET_ID: u64 = 142u64
+priv const VT_TOK_TS_TR_PUT_ID: u64 = 143u64
+priv const VT_TOK_TS_TR_GET_START: u64 = 144u64
+priv const VT_TOK_TS_TR_PUT_START: u64 = 145u64
+priv const VT_TOK_TS_TR_GET_END: u64 = 146u64
+priv const VT_TOK_TS_TR_PUT_END: u64 = 147u64
+priv const VT_TOK_TS_TR_GET_ENABLED: u64 = 148u64
+priv const VT_TOK_TS_TR_PUT_ENABLED: u64 = 149u64
+
+// Vtable table offsets (in 8-byte pointer entries) inside the sealed PROT_READ page
+priv const VTBL_PAGE_BYTES: u64 = 0x4000u64
+priv const DATA_PAGE_BYTES: u64 = 0x4000u64
+priv const VOFF_HVSI_FAC: u64 = 0u64         // 7
+priv const VOFF_HVSI_STATICS: u64 = 7u64     // 8
+priv const VOFF_CF: u64 = 15u64              // 5
+priv const VOFF_WPC: u64 = 20u64             // 8
+priv const VOFF_WPC_SET_USER: u64 = 28u64    // 6
+priv const VOFF_WPC_SET_GAMES: u64 = 34u64   // 7
+priv const VOFF_WPC_SET_WEB: u64 = 41u64     // 8
+priv const VOFF_SXS_NAME: u64 = 49u64        // 12
+priv const VOFF_SXS_CACHE: u64 = 61u64       // 8
+priv const VOFF_TS_ENUM: u64 = 69u64         // 7
+priv const VOFF_TS_SVC: u64 = 76u64          // 16
+priv const VOFF_TS_FLD: u64 = 92u64          // 20
+priv const VOFF_TS_FCOLL: u64 = 112u64       // 10
+priv const VOFF_TS_RTASK: u64 = 122u64       // 25
+priv const VOFF_TS_RTCOLL: u64 = 147u64      // 10
+priv const VOFF_TS_TDEF: u64 = 157u64        // 21
+priv const VOFF_TS_REGINFO: u64 = 178u64     // 25
+priv const VOFF_TS_SETTINGS: u64 = 203u64    // 55
+priv const VOFF_TS_PRINCIPAL: u64 = 258u64   // 21
+priv const VOFF_TS_ACOLL: u64 = 279u64       // 17
+priv const VOFF_TS_ACTION: u64 = 296u64      // 16
+priv const VOFF_TS_TCOLL: u64 = 312u64       // 14
+priv const VOFF_TS_TRIGGER: u64 = 326u64     // 24
+priv const VTBL_TOTAL_ENTRIES: u64 = 350u64
+
+// COM object kind discriminants (dense u32)
+priv const CK_HVSI_FAC: u32 = 1u32
+priv const CK_WPC_CF: u32 = 2u32
+priv const CK_WPC: u32 = 3u32
+priv const CK_WPC_SET_USER: u32 = 4u32
+priv const CK_WPC_SET_GAMES: u32 = 5u32
+priv const CK_WPC_SET_WEB: u32 = 6u32
+priv const CK_SXS_NAME: u32 = 7u32
+priv const CK_SXS_CACHE: u32 = 8u32
+priv const CK_TS_CF: u32 = 9u32
+priv const CK_TS_ENUM: u32 = 10u32
+priv const CK_TS_SVC: u32 = 11u32
+priv const CK_TS_FLD: u32 = 12u32
+priv const CK_TS_FCOLL: u32 = 13u32
+priv const CK_TS_RTASK: u32 = 14u32
+priv const CK_TS_RTCOLL: u32 = 15u32
+priv const CK_TS_TDEF: u32 = 16u32
+priv const CK_TS_REGINFO: u32 = 17u32
+priv const CK_TS_SETTINGS: u32 = 18u32
+priv const CK_TS_PRINCIPAL: u32 = 19u32
+priv const CK_TS_ACOLL: u32 = 20u32
+priv const CK_TS_ACTION: u32 = 21u32
+priv const CK_TS_TCOLL: u32 = 22u32
+priv const CK_TS_TRIGGER: u32 = 23u32
+
+// ---------------------------------------------------------------------------
+// Standard HRESULTs, NTSTATUS, Win32 error codes & handles
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001u32
+pub const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002u32
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080u32
+
+pub const HKEY_CLASSES_ROOT_32: u32 = 0x8000_0000u32
+pub const HKEY_CURRENT_USER_32: u32 = 0x8000_0001u32
+pub const HKEY_LOCAL_MACHINE_32: u32 = 0x8000_0002u32
+pub const HKEY_USERS_32: u32 = 0x8000_0003u32
+pub const HKEY_CLASSES_ROOT: u64 = 0xFFFF_FFFF_8000_0000u64
+pub const HKEY_CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0xFFFF_FFFF_8000_0002u64
+pub const HKEY_USERS: u64 = 0xFFFF_FFFF_8000_0003u64
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const S_ASYNCHRONOUS: i32 = 0x0004_01E8i32
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+
+pub const DISP_E_BADINDEX: i32 = -0x7FFD_FFF5i32             // 0x8002_000B
+pub const CLASS_E_NOAGGREGATION: i32 = -0x7FFB_FEF0i32       // 0x8004_0110
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEFi32   // 0x8004_0111
+pub const SCHED_E_NOT_CONNECTED: i32 = -0x7FFB_ECEBi32       // 0x8004_1315
+pub const HRESULT_FILE_NOT_FOUND: i32 = -0x7FF8_FFFEi32      // 0x8007_0002
+pub const HRESULT_PATH_NOT_FOUND: i32 = -0x7FF8_FFFDi32      // 0x8007_0003
+pub const E_NOT_SUFFICIENT_BUFFER: i32 = -0x7FF8_FF86i32     // 0x8007_007A
+pub const HRESULT_ALREADY_EXISTS: i32 = -0x7FF8_FF49i32      // 0x8007_00B7
+pub const SPAPI_E_SECTION_NOT_FOUND: i32 = -0x7FF0_FEFFi32   // 0x800F_0101
+pub const SPAPI_E_LINE_NOT_FOUND: i32 = -0x7FF0_FEFEi32      // 0x800F_0102
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_NOT_IMPLEMENTED: i32 = -0x3FFF_FFFEi32        // 0xC000_0002
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3i32      // 0xC000_000D
+pub const STATUS_INVALID_SYSTEM_SERVICE: i32 = -0x3FFF_FFE4i32 // 0xC000_001C
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45i32          // 0xC000_00BB
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_PATH_NOT_FOUND: u32 = win32_abi_core.ERROR_PATH_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERROR_NO_MORE_FILES: u32 = win32_abi_core.ERROR_NO_MORE_FILES
+pub const ERROR_WRITE_PROTECT: u32 = win32_abi_core.ERROR_WRITE_PROTECT
+pub const ERROR_SHARING_VIOLATION: u32 = win32_abi_core.ERROR_SHARING_VIOLATION
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_FILE_EXISTS: u32 = win32_abi_core.ERROR_FILE_EXISTS
+pub const ERROR_CANNOT_MAKE: u32 = 82u32
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_DISK_FULL: u32 = 112u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_INVALID_NAME: u32 = win32_abi_core.ERROR_INVALID_NAME
+pub const ERROR_MOD_NOT_FOUND: u32 = win32_abi_core.ERROR_MOD_NOT_FOUND
+pub const ERROR_BAD_ARGUMENTS: u32 = win32_abi_core.ERROR_BAD_ARGUMENTS
+pub const ERROR_BAD_PATHNAME: u32 = 161u32
+pub const ERROR_ALREADY_EXISTS: u32 = win32_abi_core.ERROR_ALREADY_EXISTS
+pub const ERROR_SEM_NOT_FOUND: u32 = 187u32
+pub const ERROR_MORE_DATA: u32 = win32_abi_core.ERROR_MORE_DATA
+pub const ERROR_NO_MORE_ITEMS: u32 = win32_abi_core.ERROR_NO_MORE_ITEMS
+pub const ERROR_DIRECTORY: u32 = 267u32
+pub const ERROR_MAX_SESSIONS_REACHED: u32 = 353u32
+pub const ERROR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERROR_NOACCESS: u32 = win32_abi_core.ERROR_NOACCESS
+pub const ERROR_FILE_INVALID: u32 = 1006u32
+pub const ERROR_NO_TOKEN: u32 = 1008u32
+pub const ERROR_SERVICE_DISABLED: u32 = 1058u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = win32_abi_core.ERROR_NO_UNICODE_TRANSLATION
+pub const ERROR_NOT_FOUND: u32 = win32_abi_core.ERROR_NOT_FOUND
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_INTERNAL_ERROR: u32 = 1359u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+pub const RPC_S_SERVER_UNAVAILABLE: u32 = 1722u32
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784u32
+pub const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = win32_abi_core.ERROR_RESOURCE_DATA_NOT_FOUND
+pub const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = win32_abi_core.ERROR_RESOURCE_NAME_NOT_FOUND
+pub const ERROR_CTX_WINSTATION_NOT_FOUND: u32 = 7022u32
+
+// Standard COM / WinRT IIDs
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICLASSFACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0001u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IDISPATCH: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0400u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IENUMVARIANT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0404u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IINSPECTABLE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xAF86_E2E0u32
+    data2: 0xB12Du16
+    data3: 0x4C6Au16
+    data4: [0x9Cu8, 0x5Au8, 0xD7u8, 0xAAu8, 0x65u8, 0x10u8, 0x1Eu8, 0x90u8]
+}
+pub const IID_IAGILEOBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x94EA_2B94u32
+    data2: 0xE9CCu16
+    data3: 0x49E0u16
+    data4: [0xC0u8, 0xFFu8, 0xEEu8, 0x64u8, 0xCAu8, 0x8Fu8, 0x5Bu8, 0x90u8]
+}
+pub const IID_IACTIVATIONFACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0035u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IISOLATEDWINDOWSENVIRONMENTHOSTSTATICS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2C0E_22C7u32
+    data2: 0x05A0u16
+    data3: 0x517Au16
+    data4: [0xB8u8, 0x1Cu8, 0x6Eu8, 0xE8u8, 0x79u8, 0x0Cu8, 0x38u8, 0x1Fu8]
+}
+pub const CLSID_WINDOWSPARENTALCONTROLS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE77C_C89Bu32
+    data2: 0x7401u16
+    data3: 0x4C04u16
+    data4: [0x8Cu8, 0xEDu8, 0x14u8, 0x9Du8, 0xB3u8, 0x5Au8, 0xDDu8, 0x04u8]
+}
+pub const IID_IWINDOWSPARENTALCONTROLSCORE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4FF4_0A0Fu32
+    data2: 0x3F3Bu16
+    data3: 0x4D7Cu16
+    data4: [0xA4u8, 0x1Bu8, 0x4Fu8, 0x39u8, 0xD7u8, 0xB4u8, 0x4Du8, 0x05u8]
+}
+pub const IID_IWINDOWSPARENTALCONTROLS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x28B4_D88Bu32
+    data2: 0xE072u16
+    data3: 0x49E6u16
+    data4: [0x80u8, 0x4Du8, 0x26u8, 0xEDu8, 0xBEu8, 0x21u8, 0xA7u8, 0xB9u8]
+}
+pub const IID_IWPCSETTINGS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8FDF_6CA1u32
+    data2: 0x0189u16
+    data3: 0x47E4u16
+    data4: [0xB6u8, 0x70u8, 0x1Au8, 0x8Au8, 0x46u8, 0x36u8, 0xE3u8, 0x40u8]
+}
+pub const IID_IWPCGAMESSETTINGS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x95E8_7780u32
+    data2: 0xE158u16
+    data3: 0x489Eu16
+    data4: [0xB4u8, 0x52u8, 0xBBu8, 0xB8u8, 0x50u8, 0x79u8, 0x07u8, 0x15u8]
+}
+pub const IID_IWPCWEBSETTINGS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFFCC_BDB8u32
+    data2: 0x0992u16
+    data3: 0x4C30u16
+    data4: [0xB0u8, 0xF1u8, 0x1Cu8, 0xBBu8, 0x09u8, 0xC2u8, 0x40u8, 0xAAu8]
+}
+pub const IID_IASSEMBLYCACHE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE707_DCDEu32
+    data2: 0xD1CDu16
+    data3: 0x11D2u16
+    data4: [0xBAu8, 0xB9u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xCEu8, 0xAEu8]
+}
+pub const IID_IASSEMBLYNAME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xCD19_3BC0u32
+    data2: 0xB4BCu16
+    data3: 0x11D2u16
+    data4: [0x98u8, 0x33u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC3u8, 0x1Du8, 0x2Eu8]
+}
+pub const CLSID_TASKSCHEDULER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0F87_369Fu32
+    data2: 0xA4E5u16
+    data3: 0x4CFCu16
+    data4: [0xBDu8, 0x3Eu8, 0x73u8, 0xE6u8, 0x15u8, 0x45u8, 0x72u8, 0xDDu8]
+}
+pub const IID_ITASKSERVICE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2FAB_A4C7u32
+    data2: 0x4DA9u16
+    data3: 0x4013u16
+    data4: [0x96u8, 0x97u8, 0x20u8, 0xCCu8, 0x3Fu8, 0xD4u8, 0x0Fu8, 0x85u8]
+}
+pub const IID_ITASKFOLDER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8CFA_C062u32
+    data2: 0xA080u16
+    data3: 0x4C15u16
+    data4: [0x9Au8, 0x88u8, 0xAAu8, 0x7Cu8, 0x2Au8, 0xF8u8, 0x0Du8, 0xFCu8]
+}
+pub const IID_ITASKFOLDERCOLLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7918_4A66u32
+    data2: 0x8664u16
+    data3: 0x423Fu16
+    data4: [0x97u8, 0xF1u8, 0x63u8, 0x73u8, 0x56u8, 0xA5u8, 0xD8u8, 0x12u8]
+}
+pub const IID_IREGISTEREDTASK: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9C86_F320u32
+    data2: 0xDEE3u16
+    data3: 0x4DD1u16
+    data4: [0xB9u8, 0x72u8, 0xA3u8, 0x03u8, 0xF2u8, 0x6Bu8, 0x06u8, 0x1Eu8]
+}
+pub const IID_IREGISTEREDTASKCOLLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8662_7EB4u32
+    data2: 0x42A7u16
+    data3: 0x41E4u16
+    data4: [0xA4u8, 0xD9u8, 0xACu8, 0x33u8, 0xA7u8, 0x2Fu8, 0x2Du8, 0x52u8]
+}
+pub const IID_ITASKDEFINITION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF5BC_8FC5u32
+    data2: 0x536Du16
+    data3: 0x4F77u16
+    data4: [0xB8u8, 0x52u8, 0xFBu8, 0xC1u8, 0x35u8, 0x6Fu8, 0xDEu8, 0xB6u8]
+}
+pub const IID_IREGISTRATIONINFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x416D_8B73u32
+    data2: 0xCB41u16
+    data3: 0x4EA1u16
+    data4: [0x80u8, 0x5Cu8, 0x9Bu8, 0xE9u8, 0xA5u8, 0xACu8, 0x4Au8, 0x74u8]
+}
+pub const IID_ITASKSETTINGS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8FD4_711Du32
+    data2: 0x2D02u16
+    data3: 0x4C8Cu16
+    data4: [0x87u8, 0xE3u8, 0xEFu8, 0xF6u8, 0x99u8, 0xDEu8, 0x12u8, 0x7Eu8]
+}
+pub const IID_IPRINCIPAL: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD98D_51E5u32
+    data2: 0xC9B4u16
+    data3: 0x496Au16
+    data4: [0xA9u8, 0xC1u8, 0x18u8, 0x98u8, 0x02u8, 0x61u8, 0xCFu8, 0x0Fu8]
+}
+pub const IID_IACTIONCOLLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0282_0E19u32
+    data2: 0x7B98u16
+    data3: 0x4ED2u16
+    data4: [0xB2u8, 0xE8u8, 0xFDu8, 0xCCu8, 0xCEu8, 0xFFu8, 0x61u8, 0x9Bu8]
+}
+pub const IID_IACTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xBAE5_4997u32
+    data2: 0x48B1u16
+    data3: 0x4CBEu16
+    data4: [0x99u8, 0x65u8, 0xD6u8, 0xBEu8, 0x26u8, 0x3Eu8, 0xBEu8, 0xA4u8]
+}
+pub const IID_IEXECACTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4C3D_624Du32
+    data2: 0xFD6Bu16
+    data3: 0x49A3u16
+    data4: [0xB9u8, 0xB7u8, 0x09u8, 0xCBu8, 0x3Cu8, 0xD3u8, 0xF0u8, 0x47u8]
+}
+pub const IID_ITRIGGERCOLLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x85DF_5081u32
+    data2: 0x1B24u16
+    data3: 0x4F32u16
+    data4: [0x87u8, 0x8Au8, 0xD9u8, 0xD1u8, 0x4Du8, 0xF4u8, 0xCBu8, 0x77u8]
+}
+pub const IID_ITRIGGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0994_1815u32
+    data2: 0xEA89u16
+    data3: 0x4B5Bu16
+    data4: [0x89u8, 0xE0u8, 0x2Au8, 0x77u8, 0x38u8, 0x01u8, 0xFAu8, 0xC3u8]
+}
+pub const IID_ITIMETRIGGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB457_47E0u32
+    data2: 0xEBA7u16
+    data3: 0x4276u16
+    data4: [0x9Fu8, 0x29u8, 0x85u8, 0xC5u8, 0xBBu8, 0x30u8, 0x00u8, 0x06u8]
+}
+pub const IID_IDAILYTRIGGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x126C_5CD8u32
+    data2: 0xB288u16
+    data3: 0x41D5u16
+    data4: [0x8Du8, 0xBFu8, 0xE4u8, 0x91u8, 0x44u8, 0x6Au8, 0xDCu8, 0x5Cu8]
+}
+pub const IID_IBOOTTRIGGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2A9C_35DAu32
+    data2: 0xD357u16
+    data3: 0x41F4u16
+    data4: [0xBBu8, 0xC1u8, 0x20u8, 0x7Au8, 0xC1u8, 0xB1u8, 0xF3u8, 0xCBu8]
+}
+pub const IID_ILOGONTRIGGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x72DA_DE38u32
+    data2: 0xFAE4u16
+    data3: 0x4B3Eu16
+    data4: [0xBAu8, 0xF4u8, 0x5Du8, 0x00u8, 0x9Au8, 0xF0u8, 0x2Bu8, 0x1Cu8]
+}
+pub const IID_IREGISTRATIONTRIGGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4C8F_EC3Au32
+    data2: 0xC218u16
+    data3: 0x4E0Cu16
+    data4: [0xB2u8, 0x3Du8, 0x62u8, 0x90u8, 0x24u8, 0xDBu8, 0x91u8, 0xA2u8]
+}
+pub const IID_IIDLETRIGGER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD537_D2B0u32
+    data2: 0x9FB3u16
+    data3: 0x4D34u16
+    data4: [0x97u8, 0x39u8, 0x1Fu8, 0xF5u8, 0xCEu8, 0x7Bu8, 0x1Eu8, 0xF3u8]
+}
+
+// ---------------------------------------------------------------------------
+// Public errors, registration stats, export descriptors, host structs & ABI
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+pub fn RegisterStats.total_added(s: RegisterStats) -> u64 {
+    s.fn_added + s.data_added + s.ord_added + s.fwd_added
+}
+
+@derive(Eq, Show)
+pub struct OsAdmin2DataExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: Option<u16>
+    pub va: u64
+    pub size: u64
+}
+
+/// Distinguishes a host-handled allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `BOOL` result from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult {
+    Handled(bool)
+    Unavailable
+}
+
+/// File identity stamp (inode/device/ctime) for `VerInstallFile` temp validation.
+@derive(Copy, Default, Eq, Show)
+pub struct FileStamp {
+    pub dev: u64 = 0u64
+    pub ino: u64 = 0u64
+    pub ctime_ns: i64 = 0i64
+    pub size: u64 = 0u64
+}
+
+/// Result of a host file-metadata query.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFileStat {
+    pub exists: bool = false
+    pub is_file: bool = false
+    pub is_dir: bool = false
+    pub is_symlink: bool = false
+    pub readonly: bool = false
+    pub stamp: FileStamp = FileStamp {}
+    pub error: u32 = 0u32
+}
+
+/// Single directory entry returned by `OsAdmin2Host.list_dir`.
+@derive(Eq, Show)
+pub struct HostDirEntry {
+    pub name: str
+    pub is_dir: bool
+    pub is_symlink: bool
+}
+
+/// Result of a host registry value query.
+@derive(Eq, Show)
+pub struct HostRegValue {
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Single enumerated registry value returned by `OsAdmin2Host.reg_enum_values`.
+@derive(Eq, Show)
+pub struct HostRegEnumValue {
+    pub name: str
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+/// Result of `OsAdmin2Host.probe_file_in_use`.
+@derive(Copy, Eq, Show)
+pub enum FileUseProbe {
+    Missing
+    Free
+    InUse
+}
+
+/// Result of `OsAdmin2Host.stage_create_temp_from_source`.
+@derive(Eq, Show)
+pub struct HostStagedTemp {
+    pub ok: bool
+    pub error: u32
+    pub temp_name: str
+    pub temp_path: str
+    pub stamp: FileStamp
+    pub token: u64
+}
+
+/// Result of `OsAdmin2Host.read_file_result`.
+@derive(Eq, Show)
+pub struct HostBytesResult {
+    pub ok: bool
+    pub error: u32
+    pub data: Vec<u8>
+}
+
+/// Result of `OsAdmin2Host.create_process`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostProcessResult {
+    pub ok: bool = false
+    pub error: u32 = 0u32
+    pub process_handle: u64 = 0u64
+}
+
+/// Win32 error-bearing `u64` result (e.g. `RegOpenKeyExW` / `RegCreateKeyExW`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostHandleResult {
+    pub error: u32 = 0u32
+    pub handle: u64 = 0u64
+}
+
+/// Result of `OsAdmin2Host.nt_query_perf_counter`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostPerfResult {
+    pub handled: bool = false
+    pub status: i32 = 0i32
+    pub counter: i64 = 0i64
+    pub freq: i64 = 0i64
+}
+
+/// Win64 integer/pointer arguments (`rcx`, `rdx`, `r8`, `r9`, and stack arg base).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.i16(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let v = (a.arg(index) & 0xFFFFu64).to_u32()
+    if v >= 0x8000u32 { (v.to_i32() - 0x1_0000i32).to_i16() } else { v.to_i16() }
+}
+
+/// Win64 scalar XMM register low 64-bit lanes (`xmm0..xmm3`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64XmmArgs {
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64XmmArgs.new(xmm0: u64, xmm1: u64, xmm2: u64, xmm3: u64) -> Win64XmmArgs {
+    Win64XmmArgs { xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64XmmArgs.from_context(ctx: win32_abi_core.Context) -> Win64XmmArgs {
+    let base = win32_abi_core.CTX_FLT_SAVE_XMM_OFFSET
+    Win64XmmArgs {
+        xmm0: std.bytes.load_u64_le(ctx.flt_save, base)
+        xmm1: std.bytes.load_u64_le(ctx.flt_save, base + 16u64)
+        xmm2: std.bytes.load_u64_le(ctx.flt_save, base + 32u64)
+        xmm3: std.bytes.load_u64_le(ctx.flt_save, base + 48u64)
+    }
+}
+
+/// Dispatch result carrying `rax` and optional scalar `xmm0` return lane.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn ntstatus_to_rax(st: i32) -> u64 {
+    st.cast_unsigned().to_u64()
+}
+
+priv fn bool_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn hresult_from_win32(code: u32) -> i32 {
+    if code == 0u32 {
+        S_OK
+    } else {
+        (0x8007_0000u32 | (code & 0xFFFFu32)).cast_signed()
+    }
+}

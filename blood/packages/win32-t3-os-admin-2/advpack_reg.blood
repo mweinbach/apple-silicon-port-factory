@@ -1,0 +1,1024 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/advpack.rs.
+// Ported from Wine 11.23 dlls/advpack/ and include/advpub.h (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `advpack.dll` registry, Active Setup, OCX, CAB/INF/EXE execution, `"ADVR"`
+/// registry backup/restore, and the 81-export dispatcher.
+namespace win32_t3_os_admin_2
+
+pub const RSC_FLAG_INF: u32 = 0x0000_0001u32
+pub const RSC_FLAG_SKIPDISKSPACECHECK: u32 = 0x0000_0002u32
+pub const RSC_FLAG_QUIET: u32 = 0x0000_0004u32
+pub const RSC_FLAG_NGCONV: u32 = 0x0000_0008u32
+pub const RSC_FLAG_UPDHLPDLLS: u32 = 0x0000_0010u32
+pub const RSC_FLAG_DELAYREGISTEROCX: u32 = 0x0000_0200u32
+pub const RSC_FLAG_SETUPAPI: u32 = 0x0000_0400u32
+
+pub const LIS_QUIET: u32 = 0x0000_0001u32
+pub const LIS_NOGRPCONV: u32 = 0x0000_0002u32
+
+priv const ADV_SUCCESS: i32 = 0i32
+priv const ADV_FAILURE: i32 = 1i32
+
+priv const ADV_KEY_READ: u32 = 0x0002_0019u32
+priv const ADV_KEY_WRITE: u32 = 0x0002_0006u32
+priv const ADV_KEY_ALL_ACCESS: u32 = 0x000F_003Fu32
+
+priv const ADV_REG_SZ: u32 = 1u32
+priv const ADV_REG_EXPAND_SZ: u32 = 2u32
+priv const ADV_REG_BINARY: u32 = 3u32
+priv const ADV_REG_DWORD: u32 = 4u32
+priv const ADV_REG_MULTI_SZ: u32 = 7u32
+
+priv const ADV_ACTIVE_SETUP_KEY: str = "SOFTWARE\\Microsoft\\Active Setup\\Installed Components"
+priv const ADV_LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008u32
+priv const ADV_INFINITE: u32 = 0xFFFF_FFFFu32
+
+priv struct AdvRegBackup {
+    existed: bool
+    reg_type: u32
+    root: str
+    subkey: str
+    value_name: str
+    data: Vec<u8>
+}
+
+priv fn adv_root_key_from_inf(name: str) -> Option<u64> {
+    match to_ascii_upper(name.trim()) {
+        "HKCR" | "HKEY_CLASSES_ROOT" => .Some(HKEY_CLASSES_ROOT)
+        "HKCU" | "HKEY_CURRENT_USER" => .Some(HKEY_CURRENT_USER)
+        "HKLM" | "HKEY_LOCAL_MACHINE" => .Some(HKEY_LOCAL_MACHINE)
+        "HKU" | "HKEY_USERS" => .Some(HKEY_USERS)
+        _ => .None
+    }
+}
+
+priv fn adv_parse_inf_u32(s: str) -> Option<u32> {
+    let t = s.trim()
+    if str_strip_prefix(t, "0x") is .Some(hex) {
+        let .Some(v) = parse_hex_u64(hex) else { return .None }
+        if v <= 0xFFFF_FFFFu64 { return .Some(v.to_u32()) }
+        return .None
+    }
+    if str_strip_prefix(t, "0X") is .Some(hex) {
+        let .Some(v) = parse_hex_u64(hex) else { return .None }
+        if v <= 0xFFFF_FFFFu64 { return .Some(v.to_u32()) }
+        return .None
+    }
+    let .Some(v) = (try std.num.parse_u64(t)).ok() else { return .None }
+    if v <= 0xFFFF_FFFFu64 { .Some(v.to_u32()) } else { .None }
+}
+
+priv fn adv_opt_val_name(s: str) -> Option<str> {
+    if s.is_empty() { .None } else { .Some(s.clone()) }
+}
+
+priv fn adv_apply_add_reg_section(doc: AdvInfDoc, section: str) -> i32 needs { OsAdmin2Host } {
+    let .Some(lines) = adv_inf_section_lines(doc, section) else { return S_OK }
+    for i in 0u64..lines.len() {
+        let f = lines[i].fields
+        let root_s = if f.len() > 0u64 { adv_inf_expand(doc, f[0u64]) } else { "" }
+        let .Some(root) = adv_root_key_from_inf(root_s) else { continue }
+        let subkey = if f.len() > 1u64 { adv_inf_expand(doc, f[1u64]) } else { "" }
+        let val_name = if f.len() > 2u64 { adv_inf_expand(doc, f[2u64]) } else { "" }
+        let flags = if f.len() > 3u64 { adv_parse_inf_u32(f[3u64]) ?? 0u32 } else { 0u32 }
+
+        let cr = OsAdmin2Host.reg_create_key(root, subkey, ADV_KEY_ALL_ACCESS)
+        if cr.error != ERROR_SUCCESS || cr.handle == 0u64 { continue }
+        let hkey = cr.handle
+
+        // FLG_ADDREG_DELVAL = 0x0000_0004
+        if (flags & 0x0000_0004u32) != 0u32 {
+            let _ = OsAdmin2Host.reg_delete_value(hkey, adv_opt_val_name(val_name))
+            OsAdmin2Host.reg_close_key(hkey)
+            continue
+        }
+        // FLG_ADDREG_KEYONLY = 0x0000_0010
+        if (flags & 0x0000_0010u32) != 0u32 || f.len() <= 2u64 {
+            OsAdmin2Host.reg_close_key(hkey)
+            continue
+        }
+        // FLG_ADDREG_NOCLOBBER = 0x0000_0002
+        if (flags & 0x0000_0002u32) != 0u32 {
+            if OsAdmin2Host.reg_query_value(hkey, adv_opt_val_name(val_name)).is_some() {
+                OsAdmin2Host.reg_close_key(hkey)
+                continue
+            }
+        }
+        let reg_type = match flags & 0x0003_0001u32 {
+            0x0000_0001u32 => ADV_REG_BINARY
+            0x0001_0000u32 => ADV_REG_MULTI_SZ
+            0x0002_0000u32 => ADV_REG_EXPAND_SZ
+            0x0001_0001u32 => ADV_REG_DWORD
+            _ => ADV_REG_SZ
+        }
+        match reg_type {
+            ADV_REG_DWORD => {
+                let raw_val = if f.len() > 4u64 { adv_inf_expand(doc, f[4u64]) } else { "0" }
+                let dw = adv_parse_inf_u32(raw_val) ?? 0u32
+                let b = std.bytes.Bytes.with_capacity(4u64)
+                b.push_u32_le(dw)
+                let _ = OsAdmin2Host.reg_set_value(hkey, adv_opt_val_name(val_name), ADV_REG_DWORD, b.view_of())
+            }
+            ADV_REG_BINARY => {
+                let b = std.bytes.Bytes.new()
+                for j in 4u64..f.len() {
+                    if parse_hex_u64(f[j].trim()) is .Some(v) {
+                        if v <= 0xFFu64 { b.push_byte(v.to_u8()) }
+                    }
+                }
+                let _ = OsAdmin2Host.reg_set_value(hkey, adv_opt_val_name(val_name), ADV_REG_BINARY, b.view_of())
+            }
+            ADV_REG_MULTI_SZ => {
+                let b = std.bytes.Bytes.new()
+                for j in 4u64..f.len() {
+                    let s = adv_inf_expand(doc, f[j])
+                    let w = win32_rt_base.utf8_to_utf16le_z(s)
+                    b.push_bytes(w.view_of())
+                }
+                b.push_u16_le(0u16)
+                let _ = OsAdmin2Host.reg_set_value(hkey, adv_opt_val_name(val_name), ADV_REG_MULTI_SZ, b.view_of())
+            }
+            _ => {
+                let val_str = if f.len() > 4u64 { adv_inf_expand(doc, f[4u64]) } else { "" }
+                let w = win32_rt_base.utf8_to_utf16le_z(val_str)
+                let _ = OsAdmin2Host.reg_set_value(hkey, adv_opt_val_name(val_name), reg_type, w.view_of())
+            }
+        }
+        OsAdmin2Host.reg_close_key(hkey)
+    }
+    S_OK
+}
+
+priv fn adv_apply_del_reg_section(doc: AdvInfDoc, section: str) -> i32 needs { OsAdmin2Host } {
+    let .Some(lines) = adv_inf_section_lines(doc, section) else { return S_OK }
+    for i in 0u64..lines.len() {
+        let f = lines[i].fields
+        let root_s = if f.len() > 0u64 { adv_inf_expand(doc, f[0u64]) } else { "" }
+        let .Some(root) = adv_root_key_from_inf(root_s) else { continue }
+        let subkey = if f.len() > 1u64 { adv_inf_expand(doc, f[1u64]) } else { "" }
+        let val_name = if f.len() > 2u64 { adv_inf_expand(doc, f[2u64]) } else { "" }
+        if val_name.is_empty() {
+            let _ = OsAdmin2Host.reg_delete_tree(root, subkey)
+        } else {
+            let or = OsAdmin2Host.reg_open_key(root, subkey, ADV_KEY_WRITE)
+            if or.error == ERROR_SUCCESS && or.handle != 0u64 {
+                let _ = OsAdmin2Host.reg_delete_value(or.handle, .Some(val_name))
+                OsAdmin2Host.reg_close_key(or.handle)
+            }
+        }
+    }
+    S_OK
+}
+
+priv fn adv_apply_copy_files_section(doc: AdvInfDoc, section: str, working_dir: str) -> i32 needs {
+    OsAdmin2Host
+} {
+    let .Some(lines) = adv_inf_section_lines(doc, section) else { return S_OK }
+    let dest_dir = adv_inf_dest_dir_for_section(doc, section)
+    for i in 0u64..lines.len() {
+        let f = lines[i].fields
+        let dst_name = if f.len() > 0u64 { adv_inf_expand(doc, f[0u64]) } else { "" }
+        if dst_name.is_empty() { continue }
+        let src_name = if f.len() > 1u64 {
+            let s = adv_inf_expand(doc, f[1u64])
+            if s.is_empty() { dst_name.clone() } else { move s }
+        } else { dst_name.clone() }
+        let hr = adv_install_file_str(working_dir, src_name, dest_dir, .Some(dst_name), AIF_QUIET)
+        if hr < 0i32 { return hr }
+    }
+    S_OK
+}
+
+priv fn adv_apply_del_files_section(doc: AdvInfDoc, section: str) -> i32 needs { OsAdmin2Host } {
+    let .Some(lines) = adv_inf_section_lines(doc, section) else { return S_OK }
+    let dest_dir = adv_inf_dest_dir_for_section(doc, section)
+    for i in 0u64..lines.len() {
+        if lines[i].fields.len() == 0u64 { continue }
+        let name = adv_inf_expand(doc, lines[i].fields[0u64])
+        if name.is_empty() { continue }
+        let full = join_win_path(dest_dir, name)
+        let _ = OsAdmin2Host.remove_file(full)
+    }
+    S_OK
+}
+
+priv fn adv_do_ocx_reg(
+    mut state: OsAdmin2State,
+    hm: u64,
+    do_reg: bool,
+    flags_opt: Option<str>,
+    param_opt: Option<str>,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if hm == 0u64 { return E_FAIL }
+    let flags_up = if flags_opt is .Some(fs) { to_ascii_upper(fs) } else { "" }
+    let call_install_only = flags_up.contains("N")
+    let call_both = flags_up.contains("I")
+    let hr: i32 = S_OK
+    if !call_install_only {
+        let sym = if do_reg { "DllRegisterServer" } else { "DllUnregisterServer" }
+        let proc = OsAdmin2Host.get_proc_address(hm, sym)
+        if proc == 0u64 { return E_FAIL }
+        let .Some(raw) = OsAdmin2Host.call_guest8(proc, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            return E_FAIL
+        }
+        hr = low_u32(raw).cast_signed()
+        if hr < 0i32 { return hr }
+    }
+    if call_install_only || call_both {
+        let proc = OsAdmin2Host.get_proc_address(hm, "DllInstall")
+        if proc == 0u64 { return E_FAIL }
+        let p_buf: u64 = 0u64
+        if param_opt is .Some(ps) {
+            let wb = win32_rt_base.utf8_to_utf16le_z(ps)
+            p_buf = priv_alloc(mut state, wb.len())
+            if p_buf == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_write_bytes(p_buf, wb.view_of())
+        }
+        let b_reg = if do_reg { 1u64 } else { 0u64 }
+        let call_res = OsAdmin2Host.call_guest8(proc, b_reg, p_buf, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        if p_buf != 0u64 { priv_free(mut state, p_buf) }
+        let .Some(raw) = call_res else { return E_FAIL }
+        hr = low_u32(raw).cast_signed()
+    }
+    hr
+}
+
+priv fn adv_launch_exe(
+    cmd: str,
+    dir_opt: Option<str>,
+    ph_exe_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    guest_wr_null_out(ph_exe_va)
+    let clean_dir: Option<str> = match dir_opt {
+        .Some(d) => {
+            if d.is_empty() {
+                .None
+            } else {
+                let st = OsAdmin2Host.file_stat(d)
+                if !st.exists || !st.is_dir { return hresult_from_win32(ERROR_DIRECTORY) }
+                .Some(d.clone())
+            }
+        }
+        .None => .None
+    }
+    // CREATE_DEFAULT_ERROR_MODE | CREATE_NEW_PROCESS_GROUP
+    let pr = OsAdmin2Host.create_process(cmd, clean_dir, 0x0400_0200u32)
+    if !pr.ok {
+        let err = if pr.error == 0u32 { ERROR_FILE_NOT_FOUND } else { pr.error }
+        return hresult_from_win32(err)
+    }
+    if ph_exe_va != 0u64 {
+        let _ = guest_wr_u64(ph_exe_va, pr.process_handle)
+        return S_ASYNCHRONOUS
+    }
+    if pr.process_handle != 0u64 {
+        let _ = OsAdmin2Host.wait_for_single_object(pr.process_handle, ADV_INFINITE)
+        let _ = OsAdmin2Host.close_handle(pr.process_handle)
+    }
+    S_OK
+}
+
+priv fn adv_collect_refs(doc: AdvInfDoc, lines: [AdvInfLine], directive: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..lines.len() {
+        if lines[i].key is .Some(k) {
+            if eq_ci(k, directive) {
+                for j in 0u64..lines[i].fields.len() {
+                    let expanded = adv_inf_expand(doc, lines[i].fields[j]).trim()
+                    if !expanded.is_empty() { out.push(move expanded) }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn adv_run_ocx_sections(
+    mut state: OsAdmin2State,
+    doc: AdvInfDoc,
+    refs: [str],
+    do_reg: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    for i in 0u64..refs.len() {
+        let .Some(ocx_lines) = adv_inf_section_lines(doc, refs[i]) else { continue }
+        for j in 0u64..ocx_lines.len() {
+            if ocx_lines[j].fields.len() == 0u64 { continue }
+            let target = adv_inf_expand(doc, ocx_lines[j].fields[0u64])
+            if target.is_empty() || target.starts_with("@") { continue }
+            let hm = OsAdmin2Host.load_library_ex(target, ADV_LOAD_WITH_ALTERED_SEARCH_PATH)
+            if hm == 0u64 { return E_FAIL }
+            let hr = adv_do_ocx_reg(mut state, hm, do_reg, .None, .None)
+            OsAdmin2Host.free_library(hm)
+            if hr < 0i32 { return E_FAIL }
+        }
+    }
+    S_OK
+}
+
+priv fn adv_run_cmd_sections(doc: AdvInfDoc, refs: [str], working_dir: str) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    for i in 0u64..refs.len() {
+        let .Some(cmd_lines) = adv_inf_section_lines(doc, refs[i]) else { continue }
+        for j in 0u64..cmd_lines.len() {
+            let cmd = adv_inf_expand(doc, cmd_lines[j].raw_value)
+            if !cmd.is_empty() {
+                let hr = adv_launch_exe(cmd, .Some(working_dir.clone()), 0u64)
+                if hr < 0i32 { return E_FAIL }
+            }
+        }
+    }
+    S_OK
+}
+
+priv fn adv_execute_inf_section(
+    mut state: OsAdmin2State,
+    doc: AdvInfDoc,
+    section: str,
+    working_dir: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let .Some(lines) = adv_inf_section_lines(doc, section) else { return SPAPI_E_SECTION_NOT_FOUND }
+    if adv_inf_get_line_text(doc, section, "CheckAdminRights") is .Some(chk) {
+        if chk.trim() == "1" && !(OsAdmin2Host.is_nt_admin() ?? false) {
+            return E_FAIL
+        }
+    }
+    let copy_refs = adv_collect_refs(doc, lines.view_of(), "CopyFiles")
+    for i in 0u64..copy_refs.len() {
+        let sec = copy_refs[i]
+        let hr: i32 = if str_strip_prefix(sec, "@") is .Some(single) {
+            let dst = adv_inf_dest_dir_for_section(doc, "DefaultDestDir")
+            adv_install_file_str(working_dir, single.clone(), dst, .Some(single), AIF_QUIET)
+        } else {
+            adv_apply_copy_files_section(doc, sec, working_dir)
+        }
+        if hr < 0i32 { return hr }
+    }
+    let del_refs = adv_collect_refs(doc, lines.view_of(), "DelFiles")
+    for i in 0u64..del_refs.len() {
+        let _ = adv_apply_del_files_section(doc, del_refs[i])
+    }
+    let add_reg = adv_collect_refs(doc, lines.view_of(), "AddReg")
+    for i in 0u64..add_reg.len() {
+        let hr = adv_apply_add_reg_section(doc, add_reg[i])
+        if hr < 0i32 { return hr }
+    }
+    let del_reg = adv_collect_refs(doc, lines.view_of(), "DelReg")
+    for i in 0u64..del_reg.len() {
+        let hr = adv_apply_del_reg_section(doc, del_reg[i])
+        if hr < 0i32 { return hr }
+    }
+    let pre_cmds = adv_collect_refs(doc, lines.view_of(), "RunPreSetupCommands")
+    let hr_pre = adv_run_cmd_sections(doc, pre_cmds.view_of(), working_dir)
+    if hr_pre < 0i32 { return hr_pre }
+
+    let reg_ocx = adv_collect_refs(doc, lines.view_of(), "RegisterOCXs")
+    let hr_ro = adv_run_ocx_sections(mut state, doc, reg_ocx.view_of(), true)
+    if hr_ro < 0i32 { return hr_ro }
+    let unreg_ocx = adv_collect_refs(doc, lines.view_of(), "UnregisterOCXs")
+    let hr_uo = adv_run_ocx_sections(mut state, doc, unreg_ocx.view_of(), false)
+    if hr_uo < 0i32 { return hr_uo }
+
+    let per_user = adv_collect_refs(doc, lines.view_of(), "PerUserInstall")
+    for i in 0u64..per_user.len() {
+        let ps = per_user[i]
+        let guid_s = adv_inf_get_line_text(doc, ps, "GUID") ?? ""
+        let disp_s = adv_inf_get_line_text(doc, ps, "DisplayName") ?? ""
+        let loc_s = adv_inf_get_line_text(doc, ps, "Locale") ?? ""
+        let stub_s = adv_inf_get_line_text(doc, ps, "StubPath") ?? ""
+        let ver_s = adv_inf_get_line_text(doc, ps, "Version") ?? ""
+        let comp_s = adv_inf_get_line_text(doc, ps, "ComponentID") ?? ""
+        let inst = if adv_inf_get_line_text(doc, ps, "IsInstalled") is .Some(v) {
+            adv_parse_inf_u32(v) ?? 0u32
+        } else { 0u32 }
+        let hr = adv_set_per_user_impl(AdvPerUserSec {
+            guid: move guid_s
+            disp: move disp_s
+            locale: move loc_s
+            stub: move stub_s
+            version: move ver_s
+            comp_id: move comp_s
+            dw_installed: inst
+        })
+        if hr < 0i32 { return hr }
+    }
+    let post_cmds = adv_collect_refs(doc, lines.view_of(), "RunPostSetupCommands")
+    let hr_post = adv_run_cmd_sections(doc, post_cmds.view_of(), working_dir)
+    if hr_post < 0i32 { return hr_post }
+
+    let del_dirs = adv_collect_refs(doc, lines.view_of(), "DelDirs")
+    for i in 0u64..del_dirs.len() {
+        let .Some(dlines) = adv_inf_section_lines(doc, del_dirs[i]) else { continue }
+        for j in 0u64..dlines.len() {
+            let dir = adv_inf_expand(doc, dlines[j].raw_value)
+            if !dir.is_empty() && adv_delnode_str(dir, ADN_DEL_IF_EMPTY) != S_OK {
+                return E_FAIL
+            }
+        }
+    }
+    S_OK
+}
+
+priv fn adv_resolve_inf_and_workdir(
+    inf_filename: str,
+    working_dir_opt: Option<str>,
+    rsc_inf_mode: bool,
+) -> (str, str) needs { OsAdmin2Host } {
+    if rsc_inf_mode {
+        let wd = match working_dir_opt {
+            .Some(d) => if !d.is_empty() { d.clone() } else {
+                adv_parent_win_dir(inf_filename) ?? adv_cwd()
+            }
+            .None => adv_parent_win_dir(inf_filename) ?? adv_cwd()
+        }
+        return (inf_filename.clone(), move wd)
+    }
+    if adv_parent_win_dir(inf_filename) is .Some(par) {
+        return (inf_filename.clone(), move par)
+    }
+    if working_dir_opt is .Some(wd) {
+        if !wd.is_empty() {
+            return (join_win_path(wd, inf_filename), wd.clone())
+        }
+    }
+    let cwd = adv_cwd()
+    let in_cwd = join_win_path(cwd, inf_filename)
+    if OsAdmin2Host.file_stat(in_cwd).exists {
+        return (move in_cwd, move cwd)
+    }
+    let inf_dir = join_win_path(adv_windows_dir(), "INF")
+    (join_win_path(inf_dir, inf_filename), move inf_dir)
+}
+
+priv fn adv_install_inf_file(
+    mut state: OsAdmin2State,
+    inf_filename: str,
+    install_sec_opt: Option<str>,
+    working_dir_opt: Option<str>,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let sec = match install_sec_opt {
+        .Some(s) => if s.is_empty() { "DefaultInstall" } else { s.clone() }
+        .None => "DefaultInstall"
+    }
+    let (inf_path, wd) = adv_resolve_inf_and_workdir(inf_filename, working_dir_opt, (flags & RSC_FLAG_INF) != 0u32)
+    let doc = match adv_inf_from_win_path(inf_path) {
+        .Ok(d) => move d
+        .Err(e) => return hresult_from_win32(e)
+    }
+    if doc.sections.is_empty() { return SPAPI_E_SECTION_NOT_FOUND }
+    adv_inf_set_ldids(mut doc, .Some(sec.clone()), .Some(wd.clone()))
+    adv_execute_inf_section(mut state, doc, sec, wd)
+}
+
+priv fn adv_register_ocx(mut state: OsAdmin2State, cmdline_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(line) = read_ansi_z_opt(cmdline_va, 65536u64) else { return E_FAIL }
+    let params = adv_split_params(line, 44u8, true)
+    if params.is_empty() { return E_FAIL }
+    let .Some(ocx) = params[0u64] else { return E_FAIL }
+    let flags_opt: Option<str> = if params.len() > 1u64 {
+        if params[1u64] is .Some(s) { .Some(s.clone()) } else { .None }
+    } else { .None }
+    let param_opt: Option<str> = if params.len() > 2u64 {
+        if params[2u64] is .Some(s) { .Some(s.clone()) } else { .None }
+    } else { .None }
+    let hm = OsAdmin2Host.load_library_ex(ocx, ADV_LOAD_WITH_ALTERED_SEARCH_PATH)
+    if hm == 0u64 { return E_FAIL }
+    let hr = adv_do_ocx_reg(mut state, hm, true, flags_opt, param_opt)
+    OsAdmin2Host.free_library(hm)
+    hr
+}
+
+priv fn adv_write_reg_sz_if_nonempty(hkey: u64, name: Option<str>, val: str) needs { OsAdmin2Host } {
+    if val.is_empty() { return }
+    let w = win32_rt_base.utf8_to_utf16le_z(val)
+    let _ = OsAdmin2Host.reg_set_value(hkey, name, ADV_REG_SZ, w.view_of())
+}
+
+priv struct AdvPerUserSec {
+    guid: str
+    disp: str
+    locale: str
+    stub: str
+    version: str
+    comp_id: str
+    dw_installed: u32
+}
+
+priv fn adv_set_per_user_impl(pu: AdvPerUserSec) -> i32 needs { OsAdmin2Host } {
+    if pu.guid.is_empty() { return S_OK }
+    let sr = OsAdmin2Host.reg_create_key(HKEY_LOCAL_MACHINE, ADV_ACTIVE_SETUP_KEY, ADV_KEY_WRITE)
+    if sr.error != ERROR_SUCCESS || sr.handle == 0u64 { return E_FAIL }
+    let gr = OsAdmin2Host.reg_create_key(sr.handle, pu.guid, ADV_KEY_ALL_ACCESS)
+    if gr.error != ERROR_SUCCESS || gr.handle == 0u64 {
+        OsAdmin2Host.reg_close_key(sr.handle)
+        return E_FAIL
+    }
+    adv_write_reg_sz_if_nonempty(gr.handle, .Some("StubPath"), pu.stub)
+    adv_write_reg_sz_if_nonempty(gr.handle, .Some("Version"), pu.version)
+    adv_write_reg_sz_if_nonempty(gr.handle, .Some("Locale"), pu.locale)
+    adv_write_reg_sz_if_nonempty(gr.handle, .Some("ComponentID"), pu.comp_id)
+    adv_write_reg_sz_if_nonempty(gr.handle, .None, pu.disp)
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(pu.dw_installed)
+    let _ = OsAdmin2Host.reg_set_value(gr.handle, .Some("IsInstalled"), ADV_REG_DWORD, b.view_of())
+    OsAdmin2Host.reg_close_key(gr.handle)
+    OsAdmin2Host.reg_close_key(sr.handle)
+    S_OK
+}
+
+priv fn adv_set_per_user_sec_values(p_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if p_va == 0u64 {
+        return if wide { S_OK } else { E_INVALIDARG }
+    }
+    if wide {
+        let guid_s = read_fixed_wide_str(p_va, 59u64)
+        let disp_s = read_fixed_wide_str(p_va + 118u64, 128u64)
+        let loc_s = read_fixed_wide_str(p_va + 374u64, 10u64)
+        let stub_s = read_fixed_wide_str(p_va + 394u64, 1040u64)
+        let ver_s = read_fixed_wide_str(p_va + 2474u64, 32u64)
+        let comp_s = read_fixed_wide_str(p_va + 2538u64, 128u64)
+        let inst = guest_rd_u32(p_va + 2796u64) ?? 0u32
+        adv_set_per_user_impl(AdvPerUserSec {
+            guid: move guid_s
+            disp: move disp_s
+            locale: move loc_s
+            stub: move stub_s
+            version: move ver_s
+            comp_id: move comp_s
+            dw_installed: inst
+        })
+    } else {
+        let guid_s = read_fixed_ansi_str(p_va, 59u64)
+        let disp_s = read_fixed_ansi_str(p_va + 59u64, 128u64)
+        let loc_s = read_fixed_ansi_str(p_va + 187u64, 10u64)
+        let stub_s = read_fixed_ansi_str(p_va + 197u64, 1040u64)
+        let ver_s = read_fixed_ansi_str(p_va + 1237u64, 32u64)
+        let comp_s = read_fixed_ansi_str(p_va + 1269u64, 128u64)
+        let inst = guest_rd_u32(p_va + 1400u64) ?? 0u32
+        adv_set_per_user_impl(AdvPerUserSec {
+            guid: move guid_s
+            disp: move disp_s
+            locale: move loc_s
+            stub: move stub_s
+            version: move ver_s
+            comp_id: move comp_s
+            dw_installed: inst
+        })
+    }
+}
+
+priv fn adv_user_inst_stub_wrapper(parms_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(parms) = read_str_opt(parms_va, 4096u64, wide) else { return E_INVALIDARG }
+    if parms.is_empty() { return E_INVALIDARG }
+    let sr = OsAdmin2Host.reg_open_key(HKEY_LOCAL_MACHINE, ADV_ACTIVE_SETUP_KEY, ADV_KEY_READ)
+    if sr.error != ERROR_SUCCESS || sr.handle == 0u64 { return E_FAIL }
+    let gr = OsAdmin2Host.reg_open_key(sr.handle, parms, ADV_KEY_READ)
+    if gr.error != ERROR_SUCCESS || gr.handle == 0u64 {
+        OsAdmin2Host.reg_close_key(sr.handle)
+        return E_FAIL
+    }
+    let q = OsAdmin2Host.reg_query_value(gr.handle, .Some("RealStubPath"))
+    OsAdmin2Host.reg_close_key(gr.handle)
+    OsAdmin2Host.reg_close_key(sr.handle)
+    let .Some(rv) = q else { return S_OK }
+    if rv.data.len() < 2u64 { return S_OK }
+    let stub = adv_decode_reg_wstr(rv.data.view_of())
+    if stub.is_empty() { return S_OK }
+    adv_launch_exe(stub, .None, 0u64)
+}
+
+priv fn adv_user_uninst_stub_wrapper(parms_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(parms) = read_str_opt(parms_va, 4096u64, wide) else { return E_INVALIDARG }
+    if parms.is_empty() { return E_INVALIDARG }
+    let sub = ADV_ACTIVE_SETUP_KEY.clone()
+    sub.push("\\")
+    sub.push(parms)
+    if OsAdmin2Host.reg_delete_tree(HKEY_CURRENT_USER, sub) == ERROR_SUCCESS { S_OK } else { E_FAIL }
+}
+
+priv fn adv_run_setup_command(mut state: OsAdmin2State, a: Win64Args, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if a.rdx == 0u64 || a.r9 == 0u64 { return E_INVALIDARG }
+    let cmd = read_str_opt(a.rdx, 65536u64, wide) ?? ""
+    let dir = read_str_opt(a.r9, 4096u64, wide) ?? ""
+    let ph_exe_va = a.arg(5u64)
+    let flags = a.u32(6u64)
+    if (flags & RSC_FLAG_INF) == 0u32 {
+        return adv_launch_exe(cmd, .Some(dir), ph_exe_va)
+    }
+    let sec_opt = read_str_opt(a.r8, 4096u64, wide)
+    adv_install_inf_file(mut state, cmd, sec_opt, .Some(dir), flags)
+}
+
+priv fn adv_do_inf_install(mut state: OsAdmin2State, setup_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if setup_va == 0u64 { return E_INVALIDARG }
+    let inf_va = guest_rd_u64(setup_va + 16u64) ?? 0u64
+    if inf_va == 0u64 { return E_INVALIDARG }
+    let inf = read_ansi_z_opt(inf_va, 4096u64) ?? ""
+    let dir_opt = read_ansi_z_opt(guest_rd_u64(setup_va + 24u64) ?? 0u64, 4096u64)
+    let sec_opt = read_ansi_z_opt(guest_rd_u64(setup_va + 32u64) ?? 0u64, 4096u64)
+    adv_install_inf_file(mut state, inf, sec_opt, dir_opt, 0u32)
+}
+
+priv fn adv_execute_cab_impl(
+    mut state: OsAdmin2State,
+    cab_opt: Option<str>,
+    inf_opt: Option<str>,
+    sec_opt: Option<str>,
+    src_path: str,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if cab_opt is .Some(cn) {
+        if inf_opt is .Some(inf) {
+            if !cn.is_empty() && !inf.is_empty() && !src_path.is_empty() {
+                let _ = adv_extract_files_str(cn, src_path, .Some(inf.clone()))
+            }
+        }
+    }
+    let .Some(inf) = inf_opt else { return E_INVALIDARG }
+    if inf.is_empty() { return E_INVALIDARG }
+    adv_install_inf_file(mut state, inf, sec_opt, .Some(src_path.clone()), flags)
+}
+
+priv fn adv_execute_cab(mut state: OsAdmin2State, cab_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if cab_va == 0u64 { return E_INVALIDARG }
+    let cab_opt = read_str_opt(guest_rd_u64(cab_va) ?? 0u64, 4096u64, wide)
+    let inf_opt = read_str_opt(guest_rd_u64(cab_va + 8u64) ?? 0u64, 4096u64, wide)
+    let sec_opt = read_str_opt(guest_rd_u64(cab_va + 16u64) ?? 0u64, 4096u64, wide)
+    let src_path = if wide { read_fixed_wide_str(cab_va + 24u64, 260u64) } else { read_fixed_ansi_str(cab_va + 24u64, 260u64) }
+    let flags = guest_rd_u32(if wide { cab_va + 544u64 } else { cab_va + 284u64 }) ?? 0u32
+    adv_execute_cab_impl(mut state, cab_opt, inf_opt, sec_opt, src_path, flags)
+}
+
+priv fn adv_launch_inf_section(mut state: OsAdmin2State, cmdline_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(line) = read_str_opt(cmdline_va, 65536u64, wide) else { return ADV_FAILURE }
+    let params = adv_split_params(line, 44u8, true)
+    if params.is_empty() { return ADV_FAILURE }
+    let .Some(inf) = params[0u64] else { return ADV_FAILURE }
+    let sec_opt: Option<str> = if params.len() > 1u64 {
+        if params[1u64] is .Some(s) { .Some(s.clone()) } else { .None }
+    } else { .None }
+    let flags: u32 = 0u32
+    if params.len() > 2u64 {
+        if params[2u64] is .Some(fs) {
+            if (try std.num.parse_u64(fs.trim())).ok() is .Some(lf64) {
+                let lf = lf64.to_u32()
+                if (lf & LIS_QUIET) != 0u32 { flags = flags | RSC_FLAG_QUIET }
+                if (lf & LIS_NOGRPCONV) != 0u32 { flags = flags | RSC_FLAG_NGCONV }
+            }
+        }
+    }
+    let hr = adv_install_inf_file(mut state, inf, sec_opt, .None, flags)
+    if hr >= 0i32 { ADV_SUCCESS } else { ADV_FAILURE }
+}
+
+priv fn adv_launch_inf_section_ex(mut state: OsAdmin2State, cmdline_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(line) = read_str_opt(cmdline_va, 65536u64, wide) else { return ADV_FAILURE }
+    let params = adv_split_params(line, 44u8, true)
+    let inf_opt: Option<str> = if params.len() > 0u64 {
+        if params[0u64] is .Some(s) { .Some(s.clone()) } else { .None }
+    } else { .None }
+    let sec_opt: Option<str> = if params.len() > 1u64 {
+        if params[1u64] is .Some(s) { .Some(s.clone()) } else { .None }
+    } else { .None }
+    let cab_opt: Option<str> = if params.len() > 2u64 {
+        if params[2u64] is .Some(s) { .Some(s.clone()) } else { .None }
+    } else { .None }
+    let flags: u32 = if params.len() > 3u64 {
+        if params[3u64] is .Some(fs) {
+            if (try std.num.parse_u64(fs.trim())).ok() is .Some(v) { v.to_u32() } else { 0u32 }
+        } else { 0u32 }
+    } else { 0u32 }
+    let cab_full = if cab_opt is .Some(c) { adv_is_full_win_path(c) } else { false }
+    let inf_full = if inf_opt is .Some(p) { adv_is_full_win_path(p) } else { false }
+    if !cab_full && !inf_full { return E_INVALIDARG }
+    let src_path: str = ""
+    if cab_opt is .Some(c) {
+        if !c.is_empty() {
+            let src = if cab_full { c.clone() } else {
+                if inf_opt is .Some(p) { p.clone() } else { "" }
+            }
+            if adv_rfind_slash(src) is .Some(pos) {
+                src_path = src[0u64..pos + 1u64].clone()
+            }
+        }
+    }
+    let hr = adv_execute_cab_impl(mut state, cab_opt, inf_opt, sec_opt, src_path, flags)
+    if hr >= 0i32 { ADV_SUCCESS } else { ADV_FAILURE }
+}
+
+priv fn adv_reg_install(
+    mut state: OsAdmin2State,
+    hm: u64,
+    sec_va: u64,
+    tbl_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let .Some(raw) = OsAdmin2Host.find_and_read_resource(hm, "REGINST", "REGINST") else { return E_FAIL }
+    if raw.is_empty() { return E_FAIL }
+    let text = adv_decode_inf_bytes(raw.view_of())
+    let doc = adv_inf_parse(text)
+    if OsAdmin2Host.get_module_file_name(hm) is .Some(mod_path) {
+        if !mod_path.is_empty() {
+            let win_dir = adv_windows_dir()
+            let sys_mod_path = if mod_path.len() >= win_dir.len()
+                && mod_path.is_char_boundary(win_dir.len())
+                && eq_ci(mod_path[0u64..win_dir.len()], win_dir)
+            {
+                let s: str = "%SystemRoot%"
+                s.push(mod_path[win_dir.len()..mod_path.len()])
+                move s
+            } else { mod_path.clone() }
+            doc.strings.insert("_MOD_PATH", mod_path)
+            doc.strings.insert("_SYS_MOD_PATH", move sys_mod_path)
+        }
+    }
+    if tbl_va != 0u64 {
+        let count = (guest_rd_u32(tbl_va) ?? 0u32).to_u64()
+        let pse = guest_rd_u64(tbl_va + 8u64) ?? 0u64
+        if pse != 0u64 {
+            let capped = if count > 4096u64 { 4096u64 } else { count }
+            for i in 0u64..capped {
+                let kn_va = guest_rd_u64(pse + i * 16u64) ?? 0u64
+                let kv_va = guest_rd_u64(pse + i * 16u64 + 8u64) ?? 0u64
+                if kn_va != 0u64 && kv_va != 0u64 {
+                    let k = to_ascii_upper(read_str_opt(kn_va, 4096u64, wide) ?? "")
+                    let v = read_str_opt(kv_va, 65536u64, wide) ?? ""
+                    doc.strings.insert(move k, move v)
+                }
+            }
+        }
+    }
+    let sec_raw = read_str_opt(sec_va, 4096u64, wide) ?? ""
+    let sec = if sec_raw.is_empty() { "DefaultInstall" } else { move sec_raw }
+    adv_inf_set_ldids(mut doc, .Some(sec.clone()), .None)
+    adv_execute_inf_section(mut state, doc, sec, adv_cwd())
+}
+
+priv fn adv_encode_reg_backup(
+    existed: bool,
+    reg_type: u32,
+    root: str,
+    subkey: str,
+    value_name: str,
+    data: [u8],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ADVR")
+    b.push_byte(if existed { 1u8 } else { 0u8 })
+    b.push_u32_le(reg_type)
+    b.push_u32_le(root.len().to_u32())
+    b.push_str(root)
+    b.push_u32_le(subkey.len().to_u32())
+    b.push_str(subkey)
+    b.push_u32_le(value_name.len().to_u32())
+    b.push_str(value_name)
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn adv_read_chunk(blob: [u8], off: u64) -> Option<(u64, u64)> {
+    let .Some(len_end) = checked_add64(off, 4u64) else { return .None }
+    if len_end > blob.len() { return .None }
+    let n = rd_slice_u32_le(blob, off).to_u64()
+    let .Some(end) = checked_add64(len_end, n) else { return .None }
+    if end > blob.len() { return .None }
+    .Some((len_end, n))
+}
+
+priv fn adv_decode_reg_backup(blob: [u8]) -> Option<AdvRegBackup> {
+    if blob.len() < 9u64 { return .None }
+    if blob[0u64] != 65u8 || blob[1u64] != 68u8 || blob[2u64] != 86u8 || blob[3u64] != 82u8 {
+        return .None
+    }
+    let existed = blob[4u64] != 0u8
+    let reg_type = rd_slice_u32_le(blob, 5u64)
+    let .Some((o0, n0)) = adv_read_chunk(blob, 9u64) else { return .None }
+    let .Some((o1, n1)) = adv_read_chunk(blob, o0 + n0) else { return .None }
+    let .Some((o2, n2)) = adv_read_chunk(blob, o1 + n1) else { return .None }
+    let .Some((o3, n3)) = adv_read_chunk(blob, o2 + n2) else { return .None }
+    let data: Vec<u8> = Vec.with_capacity(n3)
+    for i in 0u64..n3 { data.push(blob[o3 + i]) }
+    .Some(AdvRegBackup {
+        existed
+        reg_type
+        root: bytes_to_ascii_lossy(blob[o0..o0 + n0])
+        subkey: bytes_to_ascii_lossy(blob[o1..o1 + n1])
+        value_name: bytes_to_ascii_lossy(blob[o2..o2 + n2])
+        data: move data
+    })
+}
+
+priv fn adv_backup_slot_name(root: str, subkey: str, value_name: str) -> str {
+    let s = to_ascii_upper(root)
+    s.push("|")
+    s.push(subkey)
+    s.push("|")
+    s.push(value_name)
+    move s
+}
+
+priv fn adv_restore_backup_blob(blob: [u8]) -> i32 needs { OsAdmin2Host } {
+    let .Some(bk) = adv_decode_reg_backup(blob) else { return E_FAIL }
+    let .Some(root) = adv_root_key_from_inf(bk.root) else { return E_FAIL }
+    if bk.existed {
+        let cr = OsAdmin2Host.reg_create_key(root, bk.subkey, ADV_KEY_WRITE)
+        if cr.error != ERROR_SUCCESS || cr.handle == 0u64 { return E_FAIL }
+        let rc = OsAdmin2Host.reg_set_value(cr.handle, adv_opt_val_name(bk.value_name), bk.reg_type, bk.data.view_of())
+        OsAdmin2Host.reg_close_key(cr.handle)
+        if rc == ERROR_SUCCESS { S_OK } else { E_FAIL }
+    } else {
+        let or = OsAdmin2Host.reg_open_key(root, bk.subkey, ADV_KEY_WRITE)
+        if or.error == ERROR_SUCCESS && or.handle != 0u64 {
+            let _ = OsAdmin2Host.reg_delete_value(or.handle, adv_opt_val_name(bk.value_name))
+            OsAdmin2Host.reg_close_key(or.handle)
+        }
+        S_OK
+    }
+}
+
+priv fn adv_reg_save_restore_impl(
+    hk_backup: u64,
+    root_s: str,
+    subkey: str,
+    value_name: str,
+    flags: u32,
+) -> i32 needs { OsAdmin2Host } {
+    if hk_backup == 0u64 { return E_INVALIDARG }
+    let .Some(root) = adv_root_key_from_inf(root_s) else { return E_INVALIDARG }
+    let slot_name = adv_backup_slot_name(root_s, subkey, value_name)
+    if (flags & IE4_RESTORE) == 0u32 {
+        let existed = false
+        let reg_type = ADV_REG_SZ
+        let data: Vec<u8> = []
+        let or = OsAdmin2Host.reg_open_key(root, subkey, ADV_KEY_READ)
+        if or.error == ERROR_SUCCESS && or.handle != 0u64 {
+            if OsAdmin2Host.reg_query_value(or.handle, adv_opt_val_name(value_name)) is .Some(rv) {
+                existed = true
+                reg_type = rv.reg_type
+                data = move rv.data
+            }
+            OsAdmin2Host.reg_close_key(or.handle)
+        }
+        if !existed && (flags & IE4_BACKNEW) == 0u32 { return S_OK }
+        let blob = adv_encode_reg_backup(existed, reg_type, root_s, subkey, value_name, data.view_of())
+        let rc = OsAdmin2Host.reg_set_value(hk_backup, .Some(slot_name), ADV_REG_BINARY, blob.view_of())
+        if rc == ERROR_SUCCESS { S_OK } else { E_FAIL }
+    } else {
+        let .Some(rv) = OsAdmin2Host.reg_query_value(hk_backup, .Some(slot_name)) else { return E_FAIL }
+        adv_restore_backup_blob(rv.data.view_of())
+    }
+}
+
+priv fn adv_reg_save_restore(a: Win64Args, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let hk_backup = a.r8
+    if hk_backup == 0u64 || a.r9 == 0u64 || a.arg(4u64) == 0u64 { return E_INVALIDARG }
+    let root_s = read_str_opt(a.r9, 256u64, wide) ?? ""
+    let subkey = read_str_opt(a.arg(4u64), 4096u64, wide) ?? ""
+    let value_name = read_str_opt(a.arg(5u64), 4096u64, wide) ?? ""
+    adv_reg_save_restore_impl(hk_backup, root_s, subkey, value_name, a.u32(6u64))
+}
+
+priv fn adv_reg_restore_all(hk_backup: u64) -> i32 needs { OsAdmin2Host } {
+    if hk_backup == 0u64 { return E_INVALIDARG }
+    let .Some(vals) = OsAdmin2Host.reg_enum_values(hk_backup) else { return E_FAIL }
+    for i in 0u64..vals.len() {
+        if vals[i].reg_type == ADV_REG_BINARY {
+            let hr = adv_restore_backup_blob(vals[i].data.view_of())
+            if hr < 0i32 { return hr }
+        }
+    }
+    S_OK
+}
+
+priv fn adv_reg_save_restore_on_inf(a: Win64Args, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if a.r8 == 0u64 { return E_INVALIDARG }
+    let inf = read_str_opt(a.r8, 4096u64, wide) ?? ""
+    let sec_raw = read_str_opt(a.r9, 4096u64, wide) ?? ""
+    let sec = if sec_raw.is_empty() { "DefaultInstall" } else { move sec_raw }
+    let h_hklm = a.arg(4u64)
+    let h_hkcu = a.arg(5u64)
+    let flags = a.u32(6u64)
+    let doc = match adv_inf_from_win_path(inf) {
+        .Ok(d) => move d
+        .Err(e) => return hresult_from_win32(e)
+    }
+    adv_inf_set_ldids(mut doc, .Some(sec.clone()), .None)
+    let reg_secs: Vec<str> = []
+    if adv_inf_section_lines(doc, sec) is .Some(lines) {
+        for i in 0u64..lines.len() {
+            if lines[i].key is .Some(k) {
+                if eq_ci(k, "AddReg") || eq_ci(k, "DelReg") {
+                    for j in 0u64..lines[i].fields.len() {
+                        reg_secs.push(adv_inf_expand(doc, lines[i].fields[j]))
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..reg_secs.len() {
+        let .Some(rlines) = adv_inf_section_lines(doc, reg_secs[i]) else { continue }
+        for j in 0u64..rlines.len() {
+            let f = rlines[j].fields
+            let root_s = if f.len() > 0u64 { adv_inf_expand(doc, f[0u64]) } else { "" }
+            let sub_s = if f.len() > 1u64 { adv_inf_expand(doc, f[1u64]) } else { "" }
+            let val_s = if f.len() > 2u64 { adv_inf_expand(doc, f[2u64]) } else { "" }
+            let up = to_ascii_upper(root_s)
+            let bak_key = if up == "HKCU" || up == "HKEY_CURRENT_USER" { h_hkcu } else { h_hklm }
+            if bak_key == 0u64 || sub_s.is_empty() { continue }
+            let hr = adv_reg_save_restore_impl(bak_key, root_s, sub_s, val_s, flags)
+            if hr < 0i32 { return hr }
+        }
+    }
+    S_OK
+}
+
+priv fn advpack_dispatch(mut state: OsAdmin2State, name: str, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    match name {
+        "AddDelBackupEntry" | "AddDelBackupEntryA" => .Some(hresult_to_rax(adv_add_del_backup_entry(a.rcx, a.rdx, a.r8, a.u32(3u64), false)))
+        "AddDelBackupEntryW" => .Some(hresult_to_rax(adv_add_del_backup_entry(a.rcx, a.rdx, a.r8, a.u32(3u64), true)))
+        "AdvInstallFile" | "AdvInstallFileA" => .Some(hresult_to_rax(adv_install_file(a, false)))
+        "AdvInstallFileW" => .Some(hresult_to_rax(adv_install_file(a, true)))
+        "CloseINFEngine" => .Some(hresult_to_rax(adv_close_inf_engine(mut state, a.rcx)))
+        "DelNode" | "DelNodeA" => .Some(hresult_to_rax(adv_delnode(a.rcx, a.u32(1u64), false)))
+        "DelNodeW" => .Some(hresult_to_rax(adv_delnode(a.rcx, a.u32(1u64), true)))
+        "DelNodeRunDLL32" | "DelNodeRunDLL32A" => .Some(hresult_to_rax(adv_delnode_rundll32(a.r8, false)))
+        "DelNodeRunDLL32W" => .Some(hresult_to_rax(adv_delnode_rundll32(a.r8, true)))
+        "DoInfInstall" => .Some(hresult_to_rax(adv_do_inf_install(mut state, a.rcx)))
+        "ExecuteCab" | "ExecuteCabA" => .Some(hresult_to_rax(adv_execute_cab(mut state, a.rdx, false)))
+        "ExecuteCabW" => .Some(hresult_to_rax(adv_execute_cab(mut state, a.rdx, true)))
+        "ExtractFiles" | "ExtractFilesA" => .Some(hresult_to_rax(adv_extract_files(a, false)))
+        "ExtractFilesW" => .Some(hresult_to_rax(adv_extract_files(a, true)))
+        "FileSaveMarkNotExist" | "FileSaveMarkNotExistA" => .Some(hresult_to_rax(adv_add_del_backup_entry(a.rcx, a.rdx, a.r8, AADBE_DEL_ENTRY, false)))
+        "FileSaveMarkNotExistW" => .Some(hresult_to_rax(adv_add_del_backup_entry(a.rcx, a.rdx, a.r8, AADBE_DEL_ENTRY, true)))
+        "FileSaveRestore" | "FileSaveRestoreA" => .Some(hresult_to_rax(adv_file_save_restore(a.rdx, a.r8, a.r9, a.u32(4u64), false)))
+        "FileSaveRestoreW" => .Some(hresult_to_rax(adv_file_save_restore(a.rdx, a.r8, a.r9, a.u32(4u64), true)))
+        "FileSaveRestoreOnINF" | "FileSaveRestoreOnINFA" => .Some(hresult_to_rax(adv_file_save_restore_on_inf(a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), false)))
+        "FileSaveRestoreOnINFW" => .Some(hresult_to_rax(adv_file_save_restore_on_inf(a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64), true)))
+        "GetVersionFromFile" | "GetVersionFromFileA" | "GetVersionFromFileEx" | "GetVersionFromFileExA" => {
+            .Some(hresult_to_rax(adv_get_version_from_file(a.rcx, a.rdx, a.r8, a.i32(3u64), false)))
+        }
+        "GetVersionFromFileW" | "GetVersionFromFileExW" => {
+            .Some(hresult_to_rax(adv_get_version_from_file(a.rcx, a.rdx, a.r8, a.i32(3u64), true)))
+        }
+        "IsNTAdmin" => .Some(bool_to_rax(if OsAdmin2Host.is_nt_admin() ?? false { WIN32_TRUE } else { WIN32_FALSE }))
+        "LaunchINFSection" | "LaunchINFSectionA" => .Some(i32_to_rax(adv_launch_inf_section(mut state, a.r8, false)))
+        "LaunchINFSectionW" => .Some(i32_to_rax(adv_launch_inf_section(mut state, a.r8, true)))
+        "LaunchINFSectionEx" | "LaunchINFSectionExA" => .Some(hresult_to_rax(adv_launch_inf_section_ex(mut state, a.r8, false)))
+        "LaunchINFSectionExW" => .Some(hresult_to_rax(adv_launch_inf_section_ex(mut state, a.r8, true)))
+        "NeedReboot" => .Some(bool_to_rax(if state.advpack.reboot_counter != a.u32(0u64) { WIN32_TRUE } else { WIN32_FALSE }))
+        "NeedRebootInit" => .Some(state.advpack.reboot_counter.to_u64())
+        "OpenINFEngine" | "OpenINFEngineA" => .Some(hresult_to_rax(adv_open_inf_engine(mut state, a.rcx, a.rdx, a.r9, false)))
+        "OpenINFEngineW" => .Some(hresult_to_rax(adv_open_inf_engine(mut state, a.rcx, a.rdx, a.r9, true)))
+        "RebootCheckOnInstall" | "RebootCheckOnInstallA" => .Some(hresult_to_rax(adv_reboot_check_on_install(a.rdx, a.r8, false)))
+        "RebootCheckOnInstallW" => .Some(hresult_to_rax(adv_reboot_check_on_install(a.rdx, a.r8, true)))
+        "RegInstall" | "RegInstallA" => .Some(hresult_to_rax(adv_reg_install(mut state, a.rcx, a.rdx, a.r8, false)))
+        "RegInstallW" => .Some(hresult_to_rax(adv_reg_install(mut state, a.rcx, a.rdx, a.r8, true)))
+        "RegRestoreAll" | "RegRestoreAllA" | "RegRestoreAllW" => .Some(hresult_to_rax(adv_reg_restore_all(a.r8)))
+        "RegSaveRestore" | "RegSaveRestoreA" => .Some(hresult_to_rax(adv_reg_save_restore(a, false)))
+        "RegSaveRestoreW" => .Some(hresult_to_rax(adv_reg_save_restore(a, true)))
+        "RegSaveRestoreOnINF" | "RegSaveRestoreOnINFA" => .Some(hresult_to_rax(adv_reg_save_restore_on_inf(a, false)))
+        "RegSaveRestoreOnINFW" => .Some(hresult_to_rax(adv_reg_save_restore_on_inf(a, true)))
+        "RegisterOCX" => .Some(hresult_to_rax(adv_register_ocx(mut state, a.r8)))
+        "RunSetupCommand" | "RunSetupCommandA" => .Some(hresult_to_rax(adv_run_setup_command(mut state, a, false)))
+        "RunSetupCommandW" => .Some(hresult_to_rax(adv_run_setup_command(mut state, a, true)))
+        "SetPerUserSecValues" | "SetPerUserSecValuesA" => .Some(hresult_to_rax(adv_set_per_user_sec_values(a.rcx, false)))
+        "SetPerUserSecValuesW" => .Some(hresult_to_rax(adv_set_per_user_sec_values(a.rcx, true)))
+        "TranslateInfString" | "TranslateInfStringA" => .Some(hresult_to_rax(adv_translate_inf_string(a, false)))
+        "TranslateInfStringW" => .Some(hresult_to_rax(adv_translate_inf_string(a, true)))
+        "TranslateInfStringEx" | "TranslateInfStringExA" => .Some(hresult_to_rax(adv_translate_inf_string_ex(state, a, false)))
+        "TranslateInfStringExW" => .Some(hresult_to_rax(adv_translate_inf_string_ex(state, a, true)))
+        "UserInstStubWrapper" | "UserInstStubWrapperA" => .Some(hresult_to_rax(adv_user_inst_stub_wrapper(a.r8, false)))
+        "UserInstStubWrapperW" => .Some(hresult_to_rax(adv_user_inst_stub_wrapper(a.r8, true)))
+        "UserUnInstStubWrapper" | "UserUnInstStubWrapperA" => .Some(hresult_to_rax(adv_user_uninst_stub_wrapper(a.r8, false)))
+        "UserUnInstStubWrapperW" => .Some(hresult_to_rax(adv_user_uninst_stub_wrapper(a.r8, true)))
+        _ => .None
+    }
+}

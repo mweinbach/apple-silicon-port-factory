@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/advpack.rs.
+// Ported from Wine 11.23 dlls/advpack/ and include/advpub.h (LGPL-2.1-or-later).
+// Wine 12.0-rc2 dlls/advpack/files.c ExtractFilesA, Copyright 2006 James Hawkins.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `advpack.dll` file operations: `DelNode{,A,W}`, `DelNodeRunDLL32{,A,W}`,
+/// `AddDelBackupEntry{,A,W}`, `FileSaveMarkNotExist{,A,W}`,
+/// `FileSaveRestore{,A,W}`, `FileSaveRestoreOnINF{,A,W}`,
+/// `AdvInstallFile{,A,W}`, and `ExtractFiles{,A,W}`.
+namespace win32_t3_os_admin_2
+
+pub const AADBE_ADD_ENTRY: u32 = 0x01u32
+pub const AADBE_DEL_ENTRY: u32 = 0x02u32
+
+pub const AIF_WARNIFSKIP: u32 = 0x0000_0001u32
+pub const AIF_NOSKIP: u32 = 0x0000_0002u32
+pub const AIF_NOVERSIONCHECK: u32 = 0x0000_0004u32
+pub const AIF_FORCE_FILE_IN_USE: u32 = 0x0000_0008u32
+pub const AIF_NOOVERWRITE: u32 = 0x0000_0010u32
+pub const AIF_NO_VERSION_DIALOG: u32 = 0x0000_0020u32
+pub const AIF_REPLACEONLY: u32 = 0x0000_0400u32
+pub const AIF_NOLANGUAGECHECK: u32 = 0x1000_0000u32
+pub const AIF_QUIET: u32 = 0x2000_0000u32
+
+pub const ADN_DEL_IF_EMPTY: u32 = 0x0000_0001u32
+pub const ADN_DONT_DEL_SUBDIRS: u32 = 0x0000_0002u32
+pub const ADN_DONT_DEL_DIR: u32 = 0x0000_0004u32
+pub const ADN_DEL_UNC_PATHS: u32 = 0x0000_0008u32
+
+pub const IE4_RESTORE: u32 = 0x0000_0001u32
+pub const IE4_BACKNEW: u32 = 0x0000_0002u32
+pub const IE4_NODELETENEW: u32 = 0x0000_0004u32
+pub const AFSR_RESTORE: u32 = IE4_RESTORE
+
+priv fn adv_is_protected_system_path(win_path: str) -> bool {
+    let norm = to_ascii_upper(str_trim_end_slashes(win_path.trim().replace("/", "\\")))
+    norm.is_empty()
+        || norm.len() <= 2u64
+        || norm == "C:\\WINDOWS"
+        || norm == "C:\\WINDOWS\\SYSTEM32"
+        || norm == "C:\\WINDOWS\\SYSWOW64"
+}
+
+priv fn adv_delnode_recursive(win_path: str, flags: u32, is_root: bool) -> bool needs {
+    OsAdmin2Host
+} {
+    let st = OsAdmin2Host.file_stat(win_path)
+    if !st.exists || st.error != 0u32 { return false }
+    if st.is_dir && !st.is_symlink {
+        if (flags & ADN_DEL_IF_EMPTY) != 0u32 {
+            let _ = OsAdmin2Host.set_file_writable(win_path)
+            return OsAdmin2Host.remove_dir(win_path) == ERROR_SUCCESS
+        }
+        let _ = OsAdmin2Host.set_file_writable(win_path)
+        let .Some(entries) = OsAdmin2Host.list_dir(win_path) else { return false }
+        let all_ok = true
+        for i in 0u64..entries.len() {
+            let ep = join_win_path(win_path, entries[i].name)
+            if entries[i].is_dir && !entries[i].is_symlink && (flags & ADN_DONT_DEL_SUBDIRS) != 0u32 {
+                continue
+            }
+            if !adv_delnode_recursive(ep, flags, false) {
+                all_ok = false
+            }
+        }
+        if is_root && (flags & ADN_DONT_DEL_DIR) != 0u32 {
+            return all_ok
+        }
+        if (flags & ADN_DONT_DEL_SUBDIRS) != 0u32 {
+            let _ = OsAdmin2Host.remove_dir(win_path)
+            return all_ok
+        }
+        all_ok && OsAdmin2Host.remove_dir(win_path) == ERROR_SUCCESS
+    } else {
+        if !st.is_symlink {
+            let _ = OsAdmin2Host.set_file_writable(win_path)
+        }
+        OsAdmin2Host.remove_file(win_path) == ERROR_SUCCESS
+    }
+}
+
+priv fn adv_delnode_str(name: str, flags: u32) -> i32 needs { OsAdmin2Host } {
+    if name.is_empty() || adv_is_protected_system_path(name) { return E_FAIL }
+    if name.starts_with("\\\\") && (flags & ADN_DEL_UNC_PATHS) == 0u32 { return E_FAIL }
+    if OsAdmin2Host.is_protected_write(name) { return E_FAIL }
+    if adv_delnode_recursive(name, flags, true) { S_OK } else { E_FAIL }
+}
+
+priv fn adv_delnode(path_va: u64, flags: u32, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(name) = read_str_opt(path_va, 65536u64, wide) else { return E_FAIL }
+    adv_delnode_str(name, flags)
+}
+
+priv fn adv_delnode_rundll32(cmdline_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(line) = read_str_opt(cmdline_va, 65536u64, wide) else { return E_FAIL }
+    let params = adv_split_params(line, 44u8, true)
+    if params.is_empty() { return E_FAIL }
+    let .Some(target) = params[0u64] else { return E_FAIL }
+    let flags: u32 = if params.len() > 1u64 {
+        if params[1u64] is .Some(fs) {
+            (try std.num.parse_u64(fs.trim())).ok().map { move v => v.to_u32() } ?? 0u32
+        } else { 0u32 }
+    } else { 0u32 }
+    adv_delnode_str(target, flags)
+}
+
+priv fn adv_add_del_backup_entry(
+    list_va: u64,
+    dir_va: u64,
+    base_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let files = read_double_nul_strings(list_va, wide)
+    if files.is_empty() || base_va == 0u64 { return S_OK }
+    let base_name = read_str_opt(base_va, 4096u64, wide) ?? ""
+    if base_name.is_empty() { return S_OK }
+    if (flags & (AADBE_ADD_ENTRY | AADBE_DEL_ENTRY)) == 0u32 { return S_OK }
+    let dir_raw = read_str_opt(dir_va, 4096u64, wide) ?? ""
+    let dir = if dir_raw.is_empty() { adv_windows_dir() } else { move dir_raw }
+    let dst = OsAdmin2Host.file_stat(dir)
+    if !dst.exists || !dst.is_dir { return S_OK }
+    let ini_name = base_name.clone()
+    ini_name.push(".ini")
+    let ini_win = join_win_path(dir, ini_name)
+    let _ = OsAdmin2Host.set_file_attributes(ini_win, FILE_ATTRIBUTE_NORMAL)
+    let _ = OsAdmin2Host.set_file_writable(ini_win)
+    let val: Option<str> = if (flags & AADBE_ADD_ENTRY) != 0u32 { .Some("-1,0,0,0,0,0,-1") } else { .None }
+    for i in 0u64..files.len() {
+        let v_arg: Option<str> = if val is .Some(s) { .Some(s.clone()) } else { .None }
+        let _ = adv_ini_set_key(ini_win, "backup", files[i], v_arg)
+    }
+    let _ = OsAdmin2Host.set_file_attributes(ini_win, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)
+    S_OK
+}
+
+priv fn adv_file_save_restore_impl(
+    files: Vec<str>,
+    dir_opt: Option<str>,
+    base_name: str,
+    flags: u32,
+) -> i32 needs { OsAdmin2Host } {
+    if base_name.is_empty() { return E_INVALIDARG }
+    let dir = match dir_opt {
+        .Some(d) => if d.is_empty() { adv_windows_dir() } else { d.clone() }
+        .None => adv_windows_dir()
+    }
+    let dst = OsAdmin2Host.file_stat(dir)
+    if !dst.exists || !dst.is_dir {
+        if OsAdmin2Host.create_dir_all(dir) != ERROR_SUCCESS { return E_FAIL }
+    }
+    let ini_leaf = base_name.clone()
+    ini_leaf.push(".ini")
+    let ini_win = join_win_path(dir, ini_leaf)
+
+    if (flags & AFSR_RESTORE) == 0u32 {
+        let _ = OsAdmin2Host.set_file_writable(ini_win)
+        for i in 0u64..files.len() {
+            let wf = files[i]
+            let fst = OsAdmin2Host.file_stat(wf)
+            if fst.exists && fst.is_file {
+                let bak_name = base_name.clone()
+                bak_name.push("_")
+                std.text.push_u64(mut bak_name, i)
+                bak_name.push(".bak")
+                let bak_win = join_win_path(dir, bak_name)
+                if OsAdmin2Host.copy_file(wf, bak_win) != ERROR_SUCCESS { return E_FAIL }
+                let _ = adv_ini_set_key(ini_win, "files", wf, .Some(bak_name))
+            }
+        }
+        S_OK
+    } else {
+        let ist = OsAdmin2Host.file_stat(ini_win)
+        if !ist.exists || !ist.is_file { return E_FAIL }
+        let sections = adv_read_ini_sections(ini_win)
+        let found_idx: Option<u64> = .None
+        for i in 0u64..sections.len() {
+            if eq_ci(sections[i].name, "files") {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(sidx) = found_idx else { return S_OK }
+        for i in 0u64..sections[sidx].entries.len() {
+            let orig_win = sections[sidx].entries[i].key
+            let bak_name = sections[sidx].entries[i].value
+            if !files.is_empty() {
+                let matched = for j in 0u64..files.len() {
+                    if eq_ci(files[j], orig_win) { break true }
+                } else { false }
+                if !matched { continue }
+            }
+            let bak_win = join_win_path(dir, bak_name)
+            let bst = OsAdmin2Host.file_stat(bak_win)
+            if bst.exists && bst.is_file {
+                if adv_parent_win_dir(orig_win) is .Some(par) {
+                    let _ = OsAdmin2Host.create_dir_all(par)
+                }
+                let _ = OsAdmin2Host.set_file_writable(orig_win)
+                if OsAdmin2Host.copy_file(bak_win, orig_win) != ERROR_SUCCESS { return E_FAIL }
+            }
+        }
+        S_OK
+    }
+}
+
+priv fn adv_file_save_restore(
+    list_va: u64,
+    dir_va: u64,
+    base_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if base_va == 0u64 { return E_INVALIDARG }
+    let base = read_str_opt(base_va, 4096u64, wide) ?? ""
+    let dir_opt = read_str_opt(dir_va, 4096u64, wide)
+    let files = read_double_nul_strings(list_va, wide)
+    adv_file_save_restore_impl(files, dir_opt, base, flags)
+}
+
+priv fn adv_file_save_restore_on_inf(
+    inf_va: u64,
+    sec_va: u64,
+    dir_va: u64,
+    base_va: u64,
+    flags: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if inf_va == 0u64 || base_va == 0u64 { return E_INVALIDARG }
+    let inf = read_str_opt(inf_va, 4096u64, wide) ?? ""
+    let sec_raw = read_str_opt(sec_va, 4096u64, wide) ?? ""
+    let sec = if sec_raw.is_empty() { "DefaultInstall" } else { move sec_raw }
+    let base = read_str_opt(base_va, 4096u64, wide) ?? ""
+    let dir_opt = read_str_opt(dir_va, 4096u64, wide)
+    let doc = match adv_inf_from_win_path(inf) {
+        .Ok(d) => move d
+        .Err(e) => return hresult_from_win32(e)
+    }
+    adv_inf_set_ldids(mut doc, .Some(sec.clone()), .None)
+    let target_files: Vec<str> = []
+    if adv_inf_section_lines(doc, sec) is .Some(lines) {
+        for i in 0u64..lines.len() {
+            if lines[i].key is .Some(k) {
+                if eq_ci(k, "CopyFiles") {
+                    for j in 0u64..lines[i].fields.len() {
+                        let cf_sec = adv_inf_expand(doc, lines[i].fields[j])
+                        let dest_dir = adv_inf_dest_dir_for_section(doc, cf_sec)
+                        if adv_inf_section_lines(doc, cf_sec) is .Some(flines) {
+                            for m in 0u64..flines.len() {
+                                if flines[m].fields.len() > 0u64 {
+                                    let name = adv_inf_expand(doc, flines[m].fields[0u64])
+                                    if !name.is_empty() {
+                                        target_files.push(join_win_path(dest_dir, name))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    adv_file_save_restore_impl(target_files, dir_opt, base, flags)
+}
+
+priv fn adv_install_file_str(
+    src_dir: str,
+    src_file: str,
+    dst_dir: str,
+    dst_file_opt: Option<str>,
+    flags: u32,
+) -> i32 needs { OsAdmin2Host } {
+    let dst_file = match dst_file_opt {
+        .Some(df) => if df.is_empty() { src_file.clone() } else { df.clone() }
+        .None => src_file.clone()
+    }
+    let src_win = join_win_path(src_dir, src_file)
+    let dst_win = join_win_path(dst_dir, dst_file)
+    let sst = OsAdmin2Host.file_stat(src_win)
+    if !sst.exists || !sst.is_file { return hresult_from_win32(ERROR_FILE_NOT_FOUND) }
+    let dst = OsAdmin2Host.file_stat(dst_win)
+    let dst_exists = dst.exists
+    if (flags & AIF_REPLACEONLY) != 0u32 && !dst_exists { return S_OK }
+    if (flags & AIF_NOOVERWRITE) != 0u32 && dst_exists { return S_OK }
+
+    if dst_exists && (flags & AIF_NOVERSIONCHECK) == 0u32 {
+        let (s_ms, s_ls) = adv_query_file_version_pair(src_win, true)
+        let (d_ms, d_ls) = adv_query_file_version_pair(dst_win, true)
+        let s_ver = (s_ms.to_u64() << 32u64) | s_ls.to_u64()
+        let d_ver = (d_ms.to_u64() << 32u64) | d_ls.to_u64()
+        if d_ver > 0u64 && s_ver > 0u64 && s_ver < d_ver { return S_OK }
+    }
+    if adv_parent_win_dir(dst_win) is .Some(par) {
+        let mk = OsAdmin2Host.create_dir_all(par)
+        if mk != ERROR_SUCCESS { return hresult_from_win32(mk) }
+    }
+    let _ = OsAdmin2Host.set_file_writable(dst_win)
+    let cp = OsAdmin2Host.copy_file(src_win, dst_win)
+    if cp == ERROR_SUCCESS { S_OK } else { hresult_from_win32(cp) }
+}
+
+priv fn adv_install_file(a: Win64Args, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return E_INVALIDARG }
+    let src_dir = read_str_opt(a.rdx, 4096u64, wide) ?? ""
+    let src_file = read_str_opt(a.r8, 4096u64, wide) ?? ""
+    let dst_dir = read_str_opt(a.r9, 4096u64, wide) ?? ""
+    let dst_file_opt = read_str_opt(a.arg(4u64), 4096u64, wide)
+    let flags = a.u32(5u64)
+    adv_install_file_str(src_dir, src_file, dst_dir, dst_file_opt, flags)
+}
+
+priv fn adv_parse_extract_file_list(raw: str) -> Option<Vec<str>> {
+    let start: u64 = 0u64
+    let end = raw.len()
+    while start < end && (raw.byte(start) == 32u8 || raw.byte(start) == 9u8 || raw.byte(start) == 58u8) {
+        start += 1u64
+    }
+    while end > start && (raw.byte(end - 1u64) == 32u8 || raw.byte(end - 1u64) == 9u8 || raw.byte(end - 1u64) == 58u8) {
+        end -= 1u64
+    }
+    if start >= end { return .None }
+    let trimmed = raw[start..end].clone()
+    let parts = trimmed.split(":")
+    let items: Vec<str> = Vec.with_capacity(parts.len())
+    for i in 0u64..parts.len() {
+        if parts[i].is_empty() { return .None }
+        items.push(parts[i].clone())
+    }
+    .Some(move items)
+}
+
+priv fn adv_extract_files_str(
+    cab_name: str,
+    expand_dir: str,
+    file_list_opt: Option<str>,
+) -> i32 needs { OsAdmin2Host } {
+    if cab_name.is_empty() || expand_dir.is_empty() { return E_INVALIDARG }
+    let est = OsAdmin2Host.file_stat(expand_dir)
+    if !est.exists || !est.is_dir { return hresult_from_win32(ERROR_PATH_NOT_FOUND) }
+    // Wine 12.0-rc2 dlls/advpack/files.c ExtractFilesA, Copyright 2006
+    // James Hawkins, LGPL-2.1-or-later.
+    let requested: Vec<str> = match file_list_opt {
+        .None => []
+        .Some(raw) => {
+            let .Some(items) = adv_parse_extract_file_list(raw) else { return E_FAIL }
+            move items
+        }
+    }
+    OsAdmin2Host.extract_cab_files(cab_name, expand_dir, requested.view_of())
+}
+
+priv fn adv_extract_files(a: Win64Args, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if a.rcx == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
+    let cab_name = read_str_opt(a.rcx, 4096u64, wide) ?? ""
+    let expand_dir = read_str_opt(a.rdx, 4096u64, wide) ?? ""
+    let list_opt = read_str_opt(a.r9, 65536u64, wide)
+    adv_extract_files_str(cab_name, expand_dir, list_opt)
+}

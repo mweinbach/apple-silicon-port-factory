@@ -1,0 +1,617 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/rstrtmgr.rs and rstrtmgr/retail.rs.
+// Ported from Wine 11.23 dlls/rstrtmgr/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `rstrtmgr.dll`: Windows Restart Manager API (`12` exports, including retail
+/// `RmReserveHeap` with size-first validation and one-shot heap binding).
+namespace win32_t3_os_admin_2
+
+pub const RM_SESSION_KEY_LEN: u64 = 16u64
+pub const CCH_RM_SESSION_KEY: u64 = 32u64
+pub const CCH_RM_MAX_APP_NAME: u64 = 255u64
+pub const CCH_RM_MAX_SVC_NAME: u64 = 63u64
+pub const RM_MAX_SESSIONS: u64 = 64u64
+priv const RM_RESERVE_HEAP_MAX_BYTES: u32 = 0x0050_0000u32
+
+pub const RM_UNKNOWN_APP: u32 = 0u32
+pub const RM_MAIN_WINDOW: u32 = 1u32
+pub const RM_STATUS_RUNNING: u32 = 0x1u32
+pub const RM_STATUS_STOPPED: u32 = 0x2u32
+pub const RM_STATUS_SHUTDOWN_MASKED: u32 = 0x40u32
+pub const RM_STATUS_RESTART_MASKED: u32 = 0x80u32
+pub const RM_REBOOT_REASON_NONE: u32 = 0x0u32
+pub const RM_REBOOT_REASON_DETECTED_SELF: u32 = 0x10u32
+pub const RM_NO_RESTART: u32 = 0x1u32
+pub const RM_NO_SHUTDOWN: u32 = 0x2u32
+pub const RM_FILTER_TRIGGER_FILE: u32 = 1u32
+pub const RM_FILTER_TRIGGER_PROCESS: u32 = 2u32
+pub const RM_FILTER_TRIGGER_SERVICE: u32 = 3u32
+
+// RM_HEAP_BINDING: 0 = Unbound, 1 = ProcessDefault, 2 = ReservedHost, 3 = ReservedLocal
+priv const RM_HEAP_UNBOUND: u32 = 0u32
+priv const RM_HEAP_PROCESS_DEFAULT: u32 = 1u32
+priv const RM_HEAP_RESERVED_HOST: u32 = 2u32
+priv const RM_HEAP_RESERVED_LOCAL: u32 = 3u32
+
+@derive(Copy, Eq, Show)
+priv struct RmUniqueProcess {
+    pid: u32
+    start_lo: u32
+    start_hi: u32
+}
+
+priv fn rm_up_u64(p: RmUniqueProcess) -> u64 {
+    p.start_lo.to_u64() | (p.start_hi.to_u64() << 32u64)
+}
+
+@derive(Eq, Show)
+priv enum RmFilterTarget {
+    File(str)
+    Process(u32, u64)
+    Service(str)
+}
+
+@derive(Eq, Show)
+priv struct RmFilterEntry {
+    target: RmFilterTarget
+    action: u32
+}
+
+priv struct RmSessionSlot {
+    refs: u32
+    key_upper: str
+    key_alloc_ptr: u64
+    key_alloc_kind: u32 // 0=none, 1=reserved_host, 2=reserved_local, 3=host_default, 4=priv_fallback
+    files: Vec<str>
+    processes: Vec<RmUniqueProcess>
+    services: Vec<str>
+    filters: Vec<RmFilterEntry>
+    shutdown_done: bool
+    cancelled: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct RmHandleEntry {
+    session_id: u32
+    is_primary: bool
+}
+
+priv struct RmState {
+    next_handle: u32
+    next_session_id: u32
+    handles: Map<u32, RmHandleEntry>
+    sessions: Map<u32, RmSessionSlot>
+    by_key: Map<str, u32>
+    heap_binding: u32
+    reserved_host_heap: u64
+    reserved_local_heap: Vec<win32_rt_base.GuestHeap>
+}
+
+priv fn rm_state_empty() -> RmState {
+    RmState {
+        next_handle: 1u32
+        next_session_id: 1u32
+        handles: Map.new()
+        sessions: Map.new()
+        by_key: Map.new()
+        heap_binding: RM_HEAP_UNBOUND
+        reserved_host_heap: 0u64
+        reserved_local_heap: []
+    }
+}
+
+priv fn rm_alloc_session_key_buf(mut state: OsAdmin2State, key: str) -> (u64, u32) needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let bytes = (CCH_RM_SESSION_KEY + 1u64) * 2u64
+    let ptr: u64 = 0u64
+    let kind: u32 = 0u32
+    if state.rm.heap_binding == RM_HEAP_RESERVED_HOST && state.rm.reserved_host_heap != 0u64 {
+        match OsAdmin2Host.heap_alloc_in(state.rm.reserved_host_heap, 0u32, bytes) {
+            .Handled(p) => { ptr = p; kind = 1u32 }
+            .Unavailable => { ptr = 0u64 }
+        }
+    } else if state.rm.heap_binding == RM_HEAP_RESERVED_LOCAL && state.rm.reserved_local_heap.len() > 0u64 {
+        ptr = (try state.rm.reserved_local_heap[0u64].alloc(0u32, bytes)).ok() ?? 0u64
+        kind = 2u32
+    } else {
+        state.rm.heap_binding = RM_HEAP_PROCESS_DEFAULT
+        match OsAdmin2Host.heap_alloc(bytes, false) {
+            .Handled(p) => { ptr = p; kind = 3u32 }
+            .Unavailable => {
+                ptr = priv_alloc(mut state, bytes)
+                kind = 4u32
+            }
+        }
+    }
+    if ptr != 0u64 {
+        write_wide_z(ptr, CCH_RM_SESSION_KEY + 1u64, key)
+    }
+    (ptr, kind)
+}
+
+priv fn rm_free_session_key_buf(mut state: OsAdmin2State, ptr: u64, kind: u32) needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if ptr == 0u64 { return }
+    match kind {
+        1u32 => {
+            if state.rm.reserved_host_heap != 0u64 {
+                let _ = OsAdmin2Host.heap_free_in(state.rm.reserved_host_heap, 0u32, ptr)
+            }
+        }
+        2u32 => {
+            if state.rm.reserved_local_heap.len() > 0u64 {
+                let _ = (try state.rm.reserved_local_heap[0u64].free(ptr)).is_ok()
+            }
+        }
+        3u32 => { let _ = OsAdmin2Host.heap_free(ptr) }
+        4u32 => { priv_free(mut state, ptr) }
+        _ => {}
+    }
+}
+
+priv fn rm_generate_session_key() -> str needs { port_guest_mem.GuestMemSys } {
+    let hi = port_guest_mem.random_u64()
+    let lo = port_guest_mem.random_u64()
+    let s = format_u64_hex16_upper(hi)
+    s.push(format_u64_hex16_upper(lo))
+    move s
+}
+
+priv fn rm_reserve_heap(mut state: OsAdmin2State, size: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    // Retail rstrtmgr.dll validates size before the one-shot / prior-use gate.
+    if size == 0u32 || size > RM_RESERVE_HEAP_MAX_BYTES {
+        return ERROR_BAD_ARGUMENTS
+    }
+    if state.rm.heap_binding != RM_HEAP_UNBOUND {
+        return ERROR_ACCESS_DENIED
+    }
+    match OsAdmin2Host.heap_create(0u32, size.to_u64(), 0u64) {
+        .Handled(h) => {
+            if h == 0u64 { return ERROR_CANNOT_MAKE }
+            state.rm.reserved_host_heap = h
+            state.rm.heap_binding = RM_HEAP_RESERVED_HOST
+            ERROR_SUCCESS
+        }
+        .Unavailable => {
+            let .Ok(lh) = (try win32_rt_base.GuestHeap.create(0u32, size.to_u64(), 0u64)) else {
+                return ERROR_CANNOT_MAKE
+            }
+            state.rm.reserved_local_heap.push(move lh)
+            state.rm.heap_binding = RM_HEAP_RESERVED_LOCAL
+            ERROR_SUCCESS
+        }
+    }
+}
+
+priv fn rm_start_session(
+    mut state: OsAdmin2State,
+    p_handle_va: u64,
+    flags: u32,
+    key_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if p_handle_va == 0u64 || key_va == 0u64 || flags != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let primary_count: u64 = 0u64
+    let hkeys = state.rm.handles.keys_view()
+    for i in 0u64..hkeys.len() {
+        if state.rm.handles.lookup(hkeys[i]) is .Some(e) {
+            if e.is_primary { primary_count += 1u64 }
+        }
+    }
+    if primary_count >= RM_MAX_SESSIONS {
+        return ERROR_MAX_SESSIONS_REACHED
+    }
+    let key = rm_generate_session_key()
+    let (kptr, kkind) = rm_alloc_session_key_buf(mut state, key)
+    if kptr == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    write_wide_z(key_va, CCH_RM_SESSION_KEY + 1u64, key)
+
+    let sid = state.rm.next_session_id
+    state.rm.next_session_id = wrap_add32(sid, 1u32)
+    let handle = state.rm.next_handle
+    state.rm.next_handle = wrap_add32(handle, 1u32)
+    if state.rm.next_handle == 0u32 { state.rm.next_handle = 1u32 }
+
+    let key_upper = to_ascii_upper(key)
+    state.rm.by_key.insert(key_upper.clone(), sid)
+    state.rm.sessions.insert(sid, RmSessionSlot {
+        refs: 1u32
+        key_upper: move key_upper
+        key_alloc_ptr: kptr
+        key_alloc_kind: kkind
+        files: []
+        processes: []
+        services: []
+        filters: []
+        shutdown_done: false
+        cancelled: false
+    })
+    state.rm.handles.insert(handle, RmHandleEntry { session_id: sid, is_primary: true })
+    let _ = guest_wr_u32(p_handle_va, handle)
+    ERROR_SUCCESS
+}
+
+priv fn rm_join_session(
+    mut state: OsAdmin2State,
+    p_handle_va: u64,
+    key_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_handle_va == 0u64 || key_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let key = read_wide_z_opt(key_va, 128u64) ?? ""
+    if key.len() != CCH_RM_SESSION_KEY { return ERROR_INVALID_PARAMETER }
+    let .Some(sid) = state.rm.by_key.lookup(to_ascii_upper(key)) else {
+        return ERROR_SEM_NOT_FOUND
+    }
+    let .Some(slot) = state.rm.sessions.remove(sid) else {
+        return ERROR_SEM_NOT_FOUND
+    }
+    slot.refs = wrap_add32(slot.refs, 1u32)
+    state.rm.sessions.insert(sid, move slot)
+
+    let handle = state.rm.next_handle
+    state.rm.next_handle = wrap_add32(handle, 1u32)
+    if state.rm.next_handle == 0u32 { state.rm.next_handle = 1u32 }
+    state.rm.handles.insert(handle, RmHandleEntry { session_id: sid, is_primary: false })
+    let _ = guest_wr_u32(p_handle_va, handle)
+    ERROR_SUCCESS
+}
+
+priv fn rm_end_session(mut state: OsAdmin2State, handle: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(entry) = state.rm.handles.remove(handle) else { return ERROR_INVALID_HANDLE }
+    if state.rm.sessions.remove(entry.session_id) is .Some(slot) {
+        if entry.is_primary {
+            let _ = state.rm.by_key.remove(slot.key_upper)
+        }
+        if slot.refs > 1u32 {
+            slot.refs -= 1u32
+            state.rm.sessions.insert(entry.session_id, move slot)
+        } else {
+            rm_free_session_key_buf(mut state, slot.key_alloc_ptr, slot.key_alloc_kind)
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn rm_register_resources(
+    mut state: OsAdmin2State,
+    handle: u32,
+    n_files: u32,
+    files_va: u64,
+    n_apps: u32,
+    apps_va: u64,
+    n_svcs: u32,
+    svcs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
+    if (n_files > 0u32 && files_va == 0u64)
+        || (n_apps > 0u32 && apps_va == 0u64)
+        || (n_svcs > 0u32 && svcs_va == 0u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let new_files: Vec<str> = []
+    for i in 0u64..n_files.to_u64() {
+        let p = guest_rd_u64(files_va + i * 8u64) ?? 0u64
+        if p == 0u64 { return ERROR_INVALID_PARAMETER }
+        new_files.push(read_wide_z_opt(p, 4096u64) ?? "")
+    }
+    let new_procs: Vec<RmUniqueProcess> = []
+    for i in 0u64..n_apps.to_u64() {
+        let base = apps_va + i * 12u64
+        let pid = guest_rd_u32(base) ?? 0u32
+        let lo = guest_rd_u32(base + 4u64) ?? 0u32
+        let hi = guest_rd_u32(base + 8u64) ?? 0u32
+        new_procs.push(RmUniqueProcess { pid, start_lo: lo, start_hi: hi })
+    }
+    let new_svcs: Vec<str> = []
+    for i in 0u64..n_svcs.to_u64() {
+        let p = guest_rd_u64(svcs_va + i * 8u64) ?? 0u64
+        if p == 0u64 { return ERROR_INVALID_PARAMETER }
+        new_svcs.push(read_wide_z_opt(p, 4096u64) ?? "")
+    }
+    let .Some(slot) = state.rm.sessions.remove(entry.session_id) else { return ERROR_INVALID_HANDLE }
+    for i in 0u64..new_files.len() {
+        let f = new_files[i].clone()
+        let found = for j in 0u64..slot.files.len() {
+            if eq_ci(slot.files[j], f) { break true }
+        } else { false }
+        if !found { slot.files.push(move f) }
+    }
+    for i in 0u64..new_procs.len() {
+        let p = new_procs[i]
+        if !slot.processes.contains(p) { slot.processes.push(p) }
+    }
+    for i in 0u64..new_svcs.len() {
+        let s = new_svcs[i].clone()
+        let found = for j in 0u64..slot.services.len() {
+            if eq_ci(slot.services[j], s) { break true }
+        } else { false }
+        if !found { slot.services.push(move s) }
+    }
+    state.rm.sessions.insert(entry.session_id, move slot)
+    ERROR_SUCCESS
+}
+
+priv fn rm_get_list(
+    state: OsAdmin2State,
+    handle: u32,
+    p_needed_va: u64,
+    p_count_va: u64,
+    apps_va: u64,
+    p_reasons_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if p_needed_va == 0u64 || p_count_va == 0u64 || p_reasons_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(slot) = state.rm.sessions.get_view(entry.session_id) else { return ERROR_INVALID_HANDLE }
+    let self_pid = OsAdmin2Host.current_pid() ?? 1u32
+    let self_sid = OsAdmin2Host.active_console_session_id() ?? 1u32
+    let self_name = OsAdmin2Host.process_basename() ?? "CurrentProcess"
+
+    let reboot_reasons = RM_REBOOT_REASON_NONE
+    let n = slot.processes.len()
+    for i in 0u64..n {
+        if slot.processes[i].pid == self_pid {
+            reboot_reasons = reboot_reasons | RM_REBOOT_REASON_DETECTED_SELF
+        }
+    }
+    let needed = n.to_u32()
+    let capacity = guest_rd_u32(p_count_va) ?? 0u32
+    let _ = guest_wr_u32(p_needed_va, needed)
+    let _ = guest_wr_u32(p_reasons_va, reboot_reasons)
+    if needed == 0u32 {
+        let _ = guest_wr_u32(p_count_va, 0u32)
+        return ERROR_SUCCESS
+    }
+    if apps_va == 0u64 || capacity < needed {
+        let _ = guest_wr_u32(p_count_va, 0u32)
+        return ERROR_MORE_DATA
+    }
+    // RM_PROCESS_INFO is 668 bytes:
+    //   0..12   RM_UNIQUE_PROCESS (pid, start_lo, start_hi)
+    //   12..524 strAppName ([u16; 256])
+    //   524..652 strServiceShortName ([u16; 64])
+    //   652     ApplicationType (u32)
+    //   656     AppStatus (u32)
+    //   660     TSSessionID (u32)
+    //   664     bRestartable (i32)
+    for i in 0u64..n {
+        let pe = slot.processes[i]
+        let status = if slot.shutdown_done { RM_STATUS_STOPPED } else { RM_STATUS_RUNNING }
+        let pts = rm_up_u64(pe)
+        for j in 0u64..slot.filters.len() {
+            let flt = slot.filters[j].clone()
+            if flt.target is .Process(fpid, fts) {
+                if fpid == pe.pid && fts == pts {
+                    if flt.action == RM_NO_SHUTDOWN { status = status | RM_STATUS_SHUTDOWN_MASKED }
+                    else if flt.action == RM_NO_RESTART { status = status | RM_STATUS_RESTART_MASKED }
+                }
+            }
+        }
+        let is_self = pe.pid == self_pid
+        let dst = apps_va + i * 668u64
+        let _ = guest_zero(dst, 668u64)
+        let _ = guest_wr_u32(dst, pe.pid)
+        let _ = guest_wr_u32(dst + 4u64, pe.start_lo)
+        let _ = guest_wr_u32(dst + 8u64, pe.start_hi)
+        if is_self {
+            write_wide_z(dst + 12u64, CCH_RM_MAX_APP_NAME + 1u64, self_name)
+        } else {
+            let s: str = "Process "
+            s.push(format_u32_dec(pe.pid))
+            write_wide_z(dst + 12u64, CCH_RM_MAX_APP_NAME + 1u64, s)
+        }
+        let _ = guest_wr_u32(dst + 652u64, if is_self { RM_MAIN_WINDOW } else { RM_UNKNOWN_APP })
+        let _ = guest_wr_u32(dst + 656u64, status)
+        let _ = guest_wr_u32(dst + 660u64, self_sid)
+        let _ = guest_wr_u32(dst + 664u64, WIN32_TRUE.cast_unsigned())
+    }
+    let _ = guest_wr_u32(p_count_va, needed)
+    ERROR_SUCCESS
+}
+
+priv fn rm_shutdown(mut state: OsAdmin2State, handle: u32, _flags: u32, fn_status: u64) -> u32 needs {
+    OsAdmin2Host
+} {
+    let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(slot) = state.rm.sessions.remove(entry.session_id) else { return ERROR_INVALID_HANDLE }
+    if slot.cancelled {
+        slot.cancelled = false
+        state.rm.sessions.insert(entry.session_id, move slot)
+        return ERROR_CANCELLED
+    }
+    slot.shutdown_done = true
+    state.rm.sessions.insert(entry.session_id, move slot)
+    if fn_status != 0u64 {
+        let _ = OsAdmin2Host.call_guest8(fn_status, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = OsAdmin2Host.call_guest8(fn_status, 100u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn rm_restart(mut state: OsAdmin2State, handle: u32, flags: u32, fn_status: u64) -> u32 needs {
+    OsAdmin2Host
+} {
+    if flags != 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(slot) = state.rm.sessions.remove(entry.session_id) else { return ERROR_INVALID_HANDLE }
+    if slot.cancelled {
+        slot.cancelled = false
+        state.rm.sessions.insert(entry.session_id, move slot)
+        return ERROR_CANCELLED
+    }
+    slot.shutdown_done = false
+    state.rm.sessions.insert(entry.session_id, move slot)
+    if fn_status != 0u64 {
+        let _ = OsAdmin2Host.call_guest8(fn_status, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let _ = OsAdmin2Host.call_guest8(fn_status, 100u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    ERROR_SUCCESS
+}
+
+priv fn rm_cancel_current_task(mut state: OsAdmin2State, handle: u32) -> u32 {
+    let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(slot) = state.rm.sessions.remove(entry.session_id) else { return ERROR_INVALID_HANDLE }
+    slot.cancelled = true
+    state.rm.sessions.insert(entry.session_id, move slot)
+    ERROR_SUCCESS
+}
+
+priv fn rm_parse_filter_target(file_va: u64, proc_va: u64, svc_va: u64) -> Option<RmFilterTarget> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let cnt: u32 = (if file_va != 0u64 { 1u32 } else { 0u32 })
+        + (if proc_va != 0u64 { 1u32 } else { 0u32 })
+        + (if svc_va != 0u64 { 1u32 } else { 0u32 })
+    if cnt != 1u32 { return .None }
+    if file_va != 0u64 {
+        let s = read_wide_z_opt(file_va, 4096u64) ?? ""
+        if s.is_empty() { return .None }
+        return .Some(.File(move s))
+    }
+    if proc_va != 0u64 {
+        let pid = guest_rd_u32(proc_va) ?? 0u32
+        let lo = guest_rd_u32(proc_va + 4u64) ?? 0u32
+        let hi = guest_rd_u32(proc_va + 8u64) ?? 0u32
+        return .Some(.Process(pid, lo.to_u64() | (hi.to_u64() << 32u64)))
+    }
+    let s = read_wide_z_opt(svc_va, 4096u64) ?? ""
+    if s.is_empty() { return .None }
+    .Some(.Service(move s))
+}
+
+priv fn rm_add_filter(
+    mut state: OsAdmin2State,
+    handle: u32,
+    file_va: u64,
+    proc_va: u64,
+    svc_va: u64,
+    action: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if action != RM_NO_RESTART && action != RM_NO_SHUTDOWN { return ERROR_INVALID_PARAMETER }
+    let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(target) = rm_parse_filter_target(file_va, proc_va, svc_va) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(slot) = state.rm.sessions.remove(entry.session_id) else { return ERROR_INVALID_HANDLE }
+    let updated = for i in 0u64..slot.filters.len() {
+        if slot.filters[i].target == target {
+            slot.filters[i].action = action
+            break true
+        }
+    } else { false }
+    if !updated {
+        slot.filters.push(RmFilterEntry { target: move target, action })
+    }
+    state.rm.sessions.insert(entry.session_id, move slot)
+    ERROR_SUCCESS
+}
+
+priv fn rm_remove_filter(
+    mut state: OsAdmin2State,
+    handle: u32,
+    file_va: u64,
+    proc_va: u64,
+    svc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(target) = rm_parse_filter_target(file_va, proc_va, svc_va) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(slot) = state.rm.sessions.remove(entry.session_id) else { return ERROR_INVALID_HANDLE }
+    let kept: Vec<RmFilterEntry> = []
+    for i in 0u64..slot.filters.len() {
+        if slot.filters[i].target != target {
+            kept.push(slot.filters[i].clone())
+        }
+    }
+    slot.filters = move kept
+    state.rm.sessions.insert(entry.session_id, move slot)
+    ERROR_SUCCESS
+}
+
+priv fn rm_get_filter_list(
+    state: OsAdmin2State,
+    handle: u32,
+    buf_va: u64,
+    cb_buf: u32,
+    p_needed_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_needed_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
+    let .Some(slot) = state.rm.sessions.get_view(entry.session_id) else { return ERROR_INVALID_HANDLE }
+    let info_sz: u64 = 32u64
+    let needed: u64 = 0u64
+    for i in 0u64..slot.filters.len() {
+        let extra: u64 = match slot.filters[i].target {
+            .File(s) | .Service(s) => (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64
+            .Process(_, _) => 0u64
+        }
+        needed += (info_sz + extra + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    }
+    let _ = guest_wr_u32(p_needed_va, needed.to_u32())
+    if needed == 0u64 { return ERROR_SUCCESS }
+    if buf_va == 0u64 || cb_buf.to_u64() < needed { return ERROR_MORE_DATA }
+
+    let offset: u64 = 0u64
+    let count = slot.filters.len()
+    for i in 0u64..count {
+        let flt = slot.filters[i].clone()
+        let (trigger, text_opt): (u32, Option<str>) = match move flt.target {
+            .File(s) => (RM_FILTER_TRIGGER_FILE, .Some(move s))
+            .Service(s) => (RM_FILTER_TRIGGER_SERVICE, .Some(move s))
+            .Process(_, _) => (RM_FILTER_TRIGGER_PROCESS, .None)
+        }
+        let extra: u64 = match text_opt {
+            .Some(s) => (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64
+            .None => 0u64
+        }
+        let entry_sz = (info_sz + extra + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+        let next_off = if i + 1u64 < count { entry_sz.to_u32() } else { 0u32 }
+        let dst = buf_va + offset
+        let _ = guest_zero(dst, entry_sz)
+        let _ = guest_wr_u32(dst, flt.action)
+        let _ = guest_wr_u32(dst + 4u64, trigger)
+        let _ = guest_wr_u32(dst + 8u64, next_off)
+        if text_opt is .Some(s) {
+            let str_dst = dst + info_sz
+            write_wide_z(str_dst, extra / 2u64, s)
+            let _ = guest_wr_u64(dst + 16u64, str_dst)
+        } else if slot.filters[i].target is .Process(pid, ft) {
+            let _ = guest_wr_u32(dst + 16u64, pid)
+            let _ = guest_wr_u32(dst + 20u64, low_u32(ft))
+            let _ = guest_wr_u32(dst + 24u64, low_u32(ft >> 32u64))
+        }
+        offset += entry_sz
+    }
+    ERROR_SUCCESS
+}
+
+priv fn rstrtmgr_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    match rel_id {
+        0u32 => .Some(rm_add_filter(mut state, a.u32(0u64), a.rdx, a.r8, a.r9, a.u32(4u64)).to_u64()) // RmAddFilter
+        1u32 => .Some(rm_cancel_current_task(mut state, a.u32(0u64)).to_u64()) // RmCancelCurrentTask
+        2u32 => .Some(rm_end_session(mut state, a.u32(0u64)).to_u64()) // RmEndSession
+        3u32 => .Some(rm_get_filter_list(state, a.u32(0u64), a.rdx, a.u32(2u64), a.r9).to_u64()) // RmGetFilterList
+        4u32 => .Some(rm_get_list(state, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64)).to_u64()) // RmGetList
+        5u32 => .Some(rm_join_session(mut state, a.rcx, a.rdx).to_u64()) // RmJoinSession
+        6u32 => .Some(rm_register_resources(mut state, a.u32(0u64), a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64), a.u32(5u64), a.arg(6u64)).to_u64()) // RmRegisterResources
+        7u32 => .Some(rm_remove_filter(mut state, a.u32(0u64), a.rdx, a.r8, a.r9).to_u64()) // RmRemoveFilter
+        8u32 => .Some(rm_reserve_heap(mut state, a.u32(0u64)).to_u64()) // RmReserveHeap
+        9u32 => .Some(rm_restart(mut state, a.u32(0u64), a.u32(1u64), a.r8).to_u64()) // RmRestart
+        10u32 => .Some(rm_shutdown(mut state, a.u32(0u64), a.u32(1u64), a.r8).to_u64()) // RmShutdown
+        11u32 => .Some(rm_start_session(mut state, a.rcx, a.u32(1u64), a.r8).to_u64()) // RmStartSession
+        _ => .None
+    }
+}

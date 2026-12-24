@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{advpack,hvsimanagementapi,msimsg,
+// rstrtmgr,sas,sfc_os,sxs,taskschd,tzres,version,w32skrnl,winbrand,wow64,wpc,
+// wtsapi32,wuaueng}.rs.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Primary Win64 export dispatcher (`0..341`) and internal COM vtable token
+/// dispatcher (`0..150`) for `win32_t3_os_admin_2` (slot `0xB6`).
+namespace win32_t3_os_admin_2
+
+priv fn dispatch_primary(mut state: OsAdmin2State, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    if idx < RANGE_HVSI_START {
+        advpack_dispatch(mut state, EXPORT_NAMES[idx], a)
+    } else if idx < RANGE_MSIMSG_START {
+        match (idx - RANGE_HVSI_START).to_u32() {
+            0u32 => .Some(hresult_to_rax(hvsi_dll_can_unload_now(state)))
+            1u32 => .Some(hresult_to_rax(hvsi_dll_get_activation_factory(mut state, a.rcx, a.rdx)))
+            2u32 => .Some(hresult_to_rax(hvsi_dll_get_class_object(a.r8)))
+            _ => .None
+        }
+    } else if idx < RANGE_RSTRTMGR_START {
+        match (idx - RANGE_MSIMSG_START).to_u32() {
+            0u32 => .Some(hresult_to_rax(msimsg_dll_can_unload_now()))
+            1u32 => .Some(hresult_to_rax(msimsg_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+            _ => .None
+        }
+    } else if idx < RANGE_SAS_START {
+        rstrtmgr_dispatch(mut state, (idx - RANGE_RSTRTMGR_START).to_u32(), a)
+    } else if idx < RANGE_SFC_OS_START {
+        sas_send_sas(mut state, a.i32(0u64))
+        .Some(0u64)
+    } else if idx < RANGE_SXS_START {
+        sfc_os_dispatch(mut state, (idx - RANGE_SFC_OS_START).to_u32(), a)
+    } else if idx < RANGE_TASKSCHD_START {
+        sxs_dispatch(mut state, (idx - RANGE_SXS_START).to_u32(), a)
+    } else if idx < RANGE_TZRES_START {
+        ts_dispatch(mut state, (idx - RANGE_TASKSCHD_START).to_u32(), a)
+    } else if idx < RANGE_VERSION_START {
+        match (idx - RANGE_TZRES_START).to_u32() {
+            0u32 => .Some(hresult_to_rax(tzres_dll_can_unload_now()))
+            1u32 => .Some(hresult_to_rax(tzres_dll_get_class_object(a.rcx, a.rdx, a.r8)))
+            2u32 => .Some(hresult_to_rax(tzres_dll_get_version(a.rcx)))
+            _ => .None
+        }
+    } else if idx < RANGE_W32SKRNL_START {
+        version_dispatch(mut state, (idx - RANGE_VERSION_START).to_u32(), a)
+    } else if idx < RANGE_WINBRAND_START {
+        w32s_dispatch(mut state, EXPORT_NAMES[idx], a)
+    } else if idx < RANGE_WOW64_START {
+        winbrand_dispatch(mut state, (idx - RANGE_WINBRAND_START).to_u32(), a)
+    } else if idx < RANGE_WPC_START {
+        wow64_dispatch(mut state, EXPORT_NAMES[idx], a)
+    } else if idx < RANGE_WTSAPI32_START {
+        wpc_dispatch(mut state, (idx - RANGE_WPC_START).to_u32(), a)
+    } else if idx < RANGE_WUAUENG_START {
+        wts_dispatch(mut state, EXPORT_NAMES[idx], a)
+    } else {
+        wuaueng_dispatch((idx - RANGE_WUAUENG_START).to_u32())
+    }
+}
+
+priv fn dispatch_com_shared(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match tok {
+        VT_TOK_QI => hresult_to_rax(com_qi_iface(mut state, a.rcx, a.rdx, a.r8))
+        VT_TOK_ADDREF => com_add_ref_iface(mut state, a.rcx).to_u64()
+        VT_TOK_RELEASE => com_release_iface(mut state, a.rcx).to_u64()
+        VT_TOK_NOTIMPL => hresult_to_rax(E_NOTIMPL)
+        VT_TOK_DISP_GET_TYPE_INFO_COUNT => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_DISP_GET_TYPE_INFO => {
+            guest_wr_null_out(a.r9)
+            hresult_to_rax(E_NOTIMPL)
+        }
+        VT_TOK_DISP_GET_IDS_OF_NAMES | VT_TOK_DISP_INVOKE => hresult_to_rax(E_NOTIMPL)
+        VT_TOK_CF_CREATE_INSTANCE => {
+            let .Some((_, entry)) = com_lookup(state, a.rcx) else {
+                guest_wr_null_out(a.r9)
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            if entry.kind == CK_WPC_CF {
+                hresult_to_rax(wpc_cf_create_instance(mut state, a.rcx, a.rdx, a.r8, a.r9))
+            } else if entry.kind == CK_TS_CF {
+                hresult_to_rax(ts_cf_create_instance(mut state, a.rcx, a.rdx, a.r8, a.r9))
+            } else {
+                guest_wr_null_out(a.r9)
+                hresult_to_rax(E_INVALIDARG)
+            }
+        }
+        VT_TOK_CF_LOCK_SERVER => {
+            if com_lookup(state, a.rcx) is .Some((_, entry)) {
+                if entry.kind == CK_WPC_CF {
+                    return hresult_to_rax(wpc_cf_lock_server(mut state, a.i32(1u64)))
+                }
+            }
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn dispatch_com_vtable(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if tok < 10u64 {
+        dispatch_com_shared(mut state, tok, a)
+    } else if tok < 16u64 {
+        hvsi_dispatch_com(mut state, tok, a)
+    } else if tok < 27u64 {
+        wpc_dispatch_com(mut state, tok, a)
+    } else if tok < 37u64 {
+        sxs_dispatch_com(mut state, tok, a)
+    } else {
+        ts_dispatch_com(mut state, tok, a)
+    }
+}
+
+/// Dispatch a synthetic VA at `(base, stride)` (or an internal COM vtable token)
+/// using the caller-provided `OsAdmin2Host` service layer.
+pub fn dispatch_va_at_with_host(
+    mut state: OsAdmin2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_primary(mut state, id, args)
+    }
+    if is_com_vtable_va(va) {
+        let tok = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return .Some(dispatch_com_vtable(mut state, tok, args))
+    }
+    .None
+}
+
+/// Dispatch a synthetic VA at `(base, stride)` using `OsAdmin2Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: OsAdmin2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin2Host.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, args)
+    }
+}
+
+/// Dispatch a synthetic VA using `state`'s configured `(dispatch_base, dispatch_stride)`
+/// and the caller-provided `OsAdmin2Host` service layer.
+pub fn dispatch_va_with_host(
+    mut state: OsAdmin2State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let base = state.dispatch_base
+    let stride = state.dispatch_stride
+    dispatch_va_at_with_host(mut state, base, stride, va, args)
+}
+
+/// Dispatch a synthetic VA using `state`'s configured band and `OsAdmin2Host.Unavailable`.
+pub fn dispatch_va(
+    mut state: OsAdmin2State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin2Host.Unavailable } {
+        dispatch_va_with_host(mut state, va, args)
+    }
+}
+
+/// Dispatch dense primary `.FnPtr` export `id` (`0..341`) with `OsAdmin2Host`.
+pub fn dispatch_by_id_with_host(
+    mut state: OsAdmin2State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
+/// Dispatch dense primary `.FnPtr` export `id` (`0..341`) with `OsAdmin2Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: OsAdmin2State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin2Host.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, args)
+    }
+}
+
+/// Dispatch `(dll, name)` with `OsAdmin2Host`.
+pub fn dispatch_by_dll_and_name_with_host(
+    mut state: OsAdmin2State,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let .Some(id) = export_id_by_dll_and_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut state, id, args)
+}
+
+/// Dispatch `(dll, name)` with `OsAdmin2Host.Unavailable`.
+pub fn dispatch_by_dll_and_name(
+    mut state: OsAdmin2State,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin2Host.Unavailable } {
+        dispatch_by_dll_and_name_with_host(mut state, dll, name, args)
+    }
+}
+
+/// Dispatch dense export `id` returning `DispatchResult` (no XMM-returning exports).
+pub fn dispatch_by_id_xmm_with_host(
+    mut state: OsAdmin2State,
+    id: u32,
+    args: Win64Args,
+    _xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let .Some(rax) = dispatch_by_id_with_host(mut state, id, args) else { return .None }
+    .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
+}
+
+/// Dispatch synthetic VA returning `DispatchResult` with `OsAdmin2Host`.
+pub fn dispatch_va_xmm_with_host(
+    mut state: OsAdmin2State,
+    va: u64,
+    args: Win64Args,
+    _xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    let .Some(rax) = dispatch_va_with_host(mut state, va, args) else { return .None }
+    .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
+}
+
+/// Dispatch synthetic VA returning `DispatchResult` with `OsAdmin2Host.Unavailable`.
+pub fn dispatch_va_xmm(
+    mut state: OsAdmin2State,
+    va: u64,
+    args: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin2Host.Unavailable } {
+        dispatch_va_xmm_with_host(mut state, va, args, xmm)
+    }
+}

@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Host service boundary for `win32_t3_os_admin_2` (Wave W5 slot `0xB6`).
+
+/// Decoupled host service bridging `win32_t3_os_admin_2` to `port-runner`,
+/// `kernel32` (heaps, directories, files, processes, modules, locales, handles),
+/// `ntdll` (syscalls, status conversion, perf counter), `advapi32` (registry,
+/// user name, tokens, admin SID check), `ole32` (`CoTaskMem*`), `oleaut32`
+/// (`SysAllocString`/`SysFreeString`), `combase` (`HSTRING`), `cabinet`
+/// (`ExtractFiles`), `version` (PE resource helper / codepage check), `winsta`
+/// (session names), and sibling `wow64cpu`/`wow64win`.
+///
+/// The default `OsAdmin2Host.Unavailable` layer fails closed without faking
+/// success. Allocators (`heap_alloc`, `co_task_mem_alloc`, `sys_alloc_string`,
+/// `create_hstring`) return `.Unavailable` when unwired so `OsAdmin2State`
+/// falls back to its owned private `GuestHeap` (tracked and released on
+/// `.destroy()`); returning `.Handled(0)` from a wired host injects a real OOM.
+namespace win32_t3_os_admin_2
+
+/// External runtime service consumed by `win32_t3_os_admin_2`.
+pub service OsAdmin2Host default OsAdmin2Host.Unavailable {
+    // -----------------------------------------------------------------------
+    // Memory probing & outbound Win64 dispatch
+    // -----------------------------------------------------------------------
+
+    /// Probe whether `[addr, addr + len)` is accessible. `.None` means unavailable.
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    /// Invoke an external Win64 callable VA with up to 8 integer/pointer args.
+    fn call_guest8(
+        fn_va: u64,
+        a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // -----------------------------------------------------------------------
+    // Allocators & string runtimes
+    // -----------------------------------------------------------------------
+
+    fn heap_alloc(bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_realloc(ptr: u64, bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_free(ptr: u64) -> HostBoolResult
+    fn heap_create(options: u32, initial_size: u64, max_size: u64) -> HostPtrResult
+    fn heap_destroy(handle: u64) -> HostBoolResult
+    fn heap_alloc_in(handle: u64, flags: u32, bytes: u64) -> HostPtrResult
+    fn heap_realloc_in(handle: u64, flags: u32, ptr: u64, bytes: u64) -> HostPtrResult
+    fn heap_free_in(handle: u64, flags: u32, ptr: u64) -> HostBoolResult
+    fn get_process_heap() -> HostPtrResult
+
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn sys_alloc_string(text: str) -> HostPtrResult
+    fn sys_free_string(bstr: u64) -> bool
+    fn create_hstring(text: str) -> HostPtrResult
+    fn delete_hstring(h: u64) -> bool
+    fn read_hstring(h: u64) -> Option<str>
+
+    // -----------------------------------------------------------------------
+    // System, process, thread, time & locale info
+    // -----------------------------------------------------------------------
+
+    fn current_pid() -> Option<u32>
+    fn current_tid() -> Option<u32>
+    fn current_session_id() -> Option<u32>
+    fn active_console_session_id() -> Option<u32>
+    fn thread_count() -> Option<u32>
+    fn handle_count() -> Option<u32>
+    fn computer_name() -> Option<str>
+    fn user_name() -> Option<str>
+    fn process_basename() -> Option<str>
+    fn winstation_name(session_id: u32) -> Option<str>
+    fn current_user_sid() -> Option<Vec<u8>>
+    fn open_current_process_token(desired_access: u32) -> HostHandleResult
+    fn is_nt_admin() -> Option<bool>
+
+    fn get_windows_directory() -> Option<str>
+    fn get_system_windows_directory() -> Option<str>
+    fn get_system_directory() -> Option<str>
+    fn get_current_directory() -> Option<str>
+    fn get_full_path_name(win_path: str) -> Option<str>
+    fn search_path(filename: str) -> Option<str>
+    fn get_locale_info(lcid: u32, lctype: u32) -> Option<str>
+    fn is_valid_code_page(cp: u32) -> Option<bool>
+    fn resource_language_order() -> Vec<u32>
+    fn now_filetime() -> Option<u64>
+    fn fill_system_info(out_va: u64) -> bool
+    fn fill_global_memory_status(out_va: u64) -> bool
+    fn rtl_ntstatus_to_dos_error(status: i32) -> Option<u32>
+    fn output_debug_string(msg: str)
+
+    // -----------------------------------------------------------------------
+    // Guest VFS & version/cabinet staging (Windows paths only; host enforces
+    // protected-path denial and traversal containment)
+    // -----------------------------------------------------------------------
+
+    fn file_stat(win_path: str) -> HostFileStat
+    fn get_file_attributes(win_path: str) -> u32
+    fn set_file_attributes(win_path: str, attrs: u32) -> bool
+    fn set_file_writable(win_path: str) -> bool
+    fn is_protected_write(win_path: str) -> bool
+    fn list_dir(win_path: str) -> Option<Vec<HostDirEntry>>
+    fn read_file_result(win_path: str, max_bytes: u64) -> HostBytesResult
+    fn write_file_bytes(win_path: str, data: [u8]) -> u32
+    fn copy_file(src_win: str, dst_win: str) -> u32
+    fn create_dir_all(win_path: str) -> u32
+    fn remove_file(win_path: str) -> u32
+    fn remove_dir(win_path: str) -> u32
+    fn remove_dir_all(win_path: str) -> u32
+    fn probe_file_in_use(win_path: str) -> FileUseProbe
+    fn read_version_resource(win_path: str) -> Option<Vec<u8>>
+    fn extract_cab_files(cab_win: str, expand_dir_win: str, files: [str]) -> i32
+
+    // Atomic `VerInstallFile` staging hooks
+    fn stage_create_temp_from_source(src_win: str, dst_dir_win: str, prefix: str) -> HostStagedTemp
+    fn stage_reuse_temp(temp_win: str, expected_stamp: FileStamp) -> HostStagedTemp
+    fn stage_keep_temp(token: u64) -> HostStagedTemp
+    fn stage_install_temp(token: u64, dst_win: str) -> u32
+    fn stage_discard_temp(token: u64)
+
+    // -----------------------------------------------------------------------
+    // Registry, modules & processes (`advpack`)
+    // -----------------------------------------------------------------------
+
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> HostHandleResult
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> HostHandleResult
+    fn reg_close_key(hkey: u64)
+    fn reg_query_value(hkey: u64, name: Option<str>) -> Option<HostRegValue>
+    fn reg_set_value(hkey: u64, name: Option<str>, reg_type: u32, data: [u8]) -> u32
+    fn reg_delete_value(hkey: u64, name: Option<str>) -> u32
+    fn reg_delete_tree(root: u64, subkey: str) -> u32
+    fn reg_enum_values(hkey: u64) -> Option<Vec<HostRegEnumValue>>
+
+    fn load_library_ex(path: str, flags: u32) -> u64
+    fn free_library(hmod: u64)
+    fn get_proc_address(hmod: u64, name: str) -> u64
+    fn get_module_file_name(hmod: u64) -> Option<str>
+    fn find_and_read_resource(hmod: u64, name: str, kind: str) -> Option<Vec<u8>>
+    fn create_process(cmdline: str, dir: Option<str>, flags: u32) -> HostProcessResult
+    fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32
+    fn close_handle(handle: u64) -> bool
+
+    // -----------------------------------------------------------------------
+    // NT syscall & WoW64 CPU/Win32 bridges (`wow64`)
+    // -----------------------------------------------------------------------
+
+    fn nt_yield_execution() -> Option<i32>
+    fn nt_close(handle: u64) -> Option<i32>
+    fn nt_query_perf_counter() -> HostPerfResult
+    fn nt_allocate_virtual_memory(
+        process: u64,
+        base_va: u64,
+        zero_bits: u64,
+        size_va: u64,
+        alloc_type: u32,
+        protect: u32,
+    ) -> Option<i32>
+    fn nt_query_information_thread(
+        thread: u64,
+        info_class: u32,
+        info_va: u64,
+        len: u32,
+        ret_len_va: u64,
+    ) -> Option<i32>
+    fn btcpu_process_init() -> Option<i32>
+    fn btcpu_thread_init() -> Option<i32>
+    fn btcpu_get_context(thread: u64, ctx_va: u64) -> Option<i32>
+    fn btcpu_set_context(thread: u64, ctx_va: u64) -> Option<i32>
+    fn btcpu_suspend_local_thread(thread: u64, prev_count_va: u64) -> Option<i32>
+    fn btcpu_reset_to_consistent_state(rec_va: u64, ctx_va: u64) -> Option<i32>
+    fn wow64win_call(id: u32, args_va: u64) -> Option<i32>
+}
+
+/// Fail-closed default `OsAdmin2Host` layer used by `dispatch_va`.
+pub layer OsAdmin2Host.Unavailable: OsAdmin2Host {
+    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+    fn call_guest8(
+        _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn heap_alloc(_b: u64, _z: bool) -> HostPtrResult { .Unavailable }
+    fn heap_realloc(_p: u64, _b: u64, _z: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_p: u64) -> HostBoolResult { .Unavailable }
+    fn heap_create(_o: u32, _i: u64, _m: u64) -> HostPtrResult { .Unavailable }
+    fn heap_destroy(_h: u64) -> HostBoolResult { .Unavailable }
+    fn heap_alloc_in(_h: u64, _f: u32, _b: u64) -> HostPtrResult { .Unavailable }
+    fn heap_realloc_in(_h: u64, _f: u32, _p: u64, _b: u64) -> HostPtrResult { .Unavailable }
+    fn heap_free_in(_h: u64, _f: u32, _p: u64) -> HostBoolResult { .Unavailable }
+    fn get_process_heap() -> HostPtrResult { .Unavailable }
+
+    fn co_task_mem_alloc(_b: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_p: u64) -> bool { false }
+    fn sys_alloc_string(_t: str) -> HostPtrResult { .Unavailable }
+    fn sys_free_string(_b: u64) -> bool { false }
+    fn create_hstring(_t: str) -> HostPtrResult { .Unavailable }
+    fn delete_hstring(_h: u64) -> bool { false }
+    fn read_hstring(_h: u64) -> Option<str> { .None }
+
+    fn current_pid() -> Option<u32> { .None }
+    fn current_tid() -> Option<u32> { .None }
+    fn current_session_id() -> Option<u32> { .None }
+    fn active_console_session_id() -> Option<u32> { .None }
+    fn thread_count() -> Option<u32> { .None }
+    fn handle_count() -> Option<u32> { .None }
+    fn computer_name() -> Option<str> { .None }
+    fn user_name() -> Option<str> { .None }
+    fn process_basename() -> Option<str> { .None }
+    fn winstation_name(_s: u32) -> Option<str> { .None }
+    fn current_user_sid() -> Option<Vec<u8>> { .None }
+    fn open_current_process_token(_a: u32) -> HostHandleResult {
+        HostHandleResult { error: ERROR_NOT_SUPPORTED, handle: 0u64 }
+    }
+    fn is_nt_admin() -> Option<bool> { .None }
+
+    fn get_windows_directory() -> Option<str> { .None }
+    fn get_system_windows_directory() -> Option<str> { .None }
+    fn get_system_directory() -> Option<str> { .None }
+    fn get_current_directory() -> Option<str> { .None }
+    fn get_full_path_name(_p: str) -> Option<str> { .None }
+    fn search_path(_f: str) -> Option<str> { .None }
+    fn get_locale_info(_l: u32, _t: u32) -> Option<str> { .None }
+    fn is_valid_code_page(_c: u32) -> Option<bool> { .None }
+    fn resource_language_order() -> Vec<u32> { [0x0409u32, 0u32] }
+    fn now_filetime() -> Option<u64> { .None }
+    fn fill_system_info(_o: u64) -> bool { false }
+    fn fill_global_memory_status(_o: u64) -> bool { false }
+    fn rtl_ntstatus_to_dos_error(_s: i32) -> Option<u32> { .None }
+    fn output_debug_string(_m: str) {}
+
+    fn file_stat(_p: str) -> HostFileStat { HostFileStat { error: ERROR_FILE_NOT_FOUND } }
+    fn get_file_attributes(_p: str) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn set_file_attributes(_p: str, _a: u32) -> bool { false }
+    fn set_file_writable(_p: str) -> bool { false }
+    fn is_protected_write(_p: str) -> bool { false }
+    fn list_dir(_p: str) -> Option<Vec<HostDirEntry>> { .None }
+    fn read_file_result(_p: str, _m: u64) -> HostBytesResult {
+        HostBytesResult { ok: false, error: ERROR_FILE_NOT_FOUND, data: [] }
+    }
+    fn write_file_bytes(_p: str, _d: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn copy_file(_s: str, _d: str) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn create_dir_all(_p: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn remove_file(_p: str) -> u32 { ERROR_FILE_NOT_FOUND }
+    fn remove_dir(_p: str) -> u32 { ERROR_PATH_NOT_FOUND }
+    fn remove_dir_all(_p: str) -> u32 { ERROR_PATH_NOT_FOUND }
+    fn probe_file_in_use(_p: str) -> FileUseProbe { .Missing }
+    fn read_version_resource(_p: str) -> Option<Vec<u8>> { .None }
+    fn extract_cab_files(_c: str, _d: str, _f: [str]) -> i32 { E_NOTIMPL }
+
+    fn stage_create_temp_from_source(_s: str, _d: str, _p: str) -> HostStagedTemp {
+        HostStagedTemp {
+            ok: false
+            error: ERROR_NOT_SUPPORTED
+            temp_name: ""
+            temp_path: ""
+            stamp: FileStamp {}
+            token: 0u64
+        }
+    }
+    fn stage_reuse_temp(_t: str, _s: FileStamp) -> HostStagedTemp {
+        HostStagedTemp {
+            ok: false
+            error: ERROR_NOT_SUPPORTED
+            temp_name: ""
+            temp_path: ""
+            stamp: FileStamp {}
+            token: 0u64
+        }
+    }
+    fn stage_keep_temp(_t: u64) -> HostStagedTemp {
+        HostStagedTemp {
+            ok: false
+            error: ERROR_NOT_SUPPORTED
+            temp_name: ""
+            temp_path: ""
+            stamp: FileStamp {}
+            token: 0u64
+        }
+    }
+    fn stage_install_temp(_t: u64, _d: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn stage_discard_temp(_t: u64) {}
+
+    fn reg_open_key(_r: u64, _s: str, _a: u32) -> HostHandleResult {
+        HostHandleResult { error: ERROR_FILE_NOT_FOUND, handle: 0u64 }
+    }
+    fn reg_create_key(_r: u64, _s: str, _a: u32) -> HostHandleResult {
+        HostHandleResult { error: ERROR_NOT_SUPPORTED, handle: 0u64 }
+    }
+    fn reg_close_key(_h: u64) {}
+    fn reg_query_value(_h: u64, _n: Option<str>) -> Option<HostRegValue> { .None }
+    fn reg_set_value(_h: u64, _n: Option<str>, _t: u32, _d: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_value(_h: u64, _n: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree(_r: u64, _s: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_values(_h: u64) -> Option<Vec<HostRegEnumValue>> { .None }
+
+    fn load_library_ex(_p: str, _f: u32) -> u64 { 0u64 }
+    fn free_library(_h: u64) {}
+    fn get_proc_address(_h: u64, _n: str) -> u64 { 0u64 }
+    fn get_module_file_name(_h: u64) -> Option<str> { .None }
+    fn find_and_read_resource(_h: u64, _n: str, _k: str) -> Option<Vec<u8>> { .None }
+    fn create_process(_c: str, _d: Option<str>, _f: u32) -> HostProcessResult {
+        HostProcessResult { ok: false, error: ERROR_NOT_SUPPORTED, process_handle: 0u64 }
+    }
+    fn wait_for_single_object(_h: u64, _t: u32) -> u32 { win32_abi_core.WAIT_FAILED }
+    fn close_handle(_h: u64) -> bool { false }
+
+    fn nt_yield_execution() -> Option<i32> { .None }
+    fn nt_close(_h: u64) -> Option<i32> { .None }
+    fn nt_query_perf_counter() -> HostPerfResult { HostPerfResult {} }
+    fn nt_allocate_virtual_memory(_p: u64, _b: u64, _z: u64, _s: u64, _at: u32, _pr: u32) -> Option<i32> {
+        .None
+    }
+    fn nt_query_information_thread(_t: u64, _ic: u32, _i: u64, _l: u32, _rl: u64) -> Option<i32> {
+        .None
+    }
+    fn btcpu_process_init() -> Option<i32> { .None }
+    fn btcpu_thread_init() -> Option<i32> { .None }
+    fn btcpu_get_context(_t: u64, _c: u64) -> Option<i32> { .None }
+    fn btcpu_set_context(_t: u64, _c: u64) -> Option<i32> { .None }
+    fn btcpu_suspend_local_thread(_t: u64, _p: u64) -> Option<i32> { .None }
+    fn btcpu_reset_to_consistent_state(_r: u64, _c: u64) -> Option<i32> { .None }
+    fn wow64win_call(_i: u32, _a: u64) -> Option<i32> { .None }
+}

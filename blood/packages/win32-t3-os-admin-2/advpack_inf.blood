@@ -1,0 +1,754 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/advpack.rs.
+// Ported from Wine 11.23 dlls/advpack/ and include/advpub.h (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `advpack.dll` INF parsing, macro/LDID expansion, INI helpers, PE version
+/// queries, INF engine handle lifecycle, and reboot checks.
+namespace win32_t3_os_admin_2
+
+priv struct AdvInfLine {
+    key: Option<str>
+    raw_value: str
+    fields: Vec<str>
+}
+
+priv struct AdvInfDoc {
+    sections: Map<str, Vec<AdvInfLine>>
+    strings: Map<str, str>
+    ldids: Map<i32, str>
+}
+
+priv struct AdvIniEntry {
+    key: str
+    value: str
+}
+
+priv struct AdvIniSection {
+    name: str
+    entries: Vec<AdvIniEntry>
+}
+
+priv struct AdvpackState {
+    next_hinf: u64
+    infs: Map<u64, AdvInfDoc>
+    reboot_counter: u32
+}
+
+priv fn advpack_state_empty() -> AdvpackState {
+    AdvpackState {
+        next_hinf: 0x494E_4601u64
+        infs: Map.new()
+        reboot_counter: 0u32
+    }
+}
+
+priv fn adv_windows_dir() -> str needs { OsAdmin2Host } {
+    if OsAdmin2Host.get_windows_directory() is .Some(d) {
+        if !d.is_empty() { return move d }
+    }
+    "C:\\Windows"
+}
+
+priv fn adv_cwd() -> str needs { OsAdmin2Host } {
+    if OsAdmin2Host.get_current_directory() is .Some(d) {
+        if !d.is_empty() { return move d }
+    }
+    "C:\\"
+}
+
+priv fn adv_rfind_slash(p: str) -> Option<u64> {
+    let i = p.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = p.byte(i)
+        if c == 92u8 || c == 47u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn adv_parent_win_dir(p: str) -> Option<str> {
+    let .Some(pos) = adv_rfind_slash(p) else { return .None }
+    if pos == 0u64 { return .None }
+    let par = p[0u64..pos].clone()
+    if par.len() == 2u64 && par.byte(1u64) == 58u8 {
+        par.push("\\")
+    }
+    .Some(move par)
+}
+
+priv fn adv_is_full_win_path(p: str) -> bool {
+    if p.len() < 3u64 { return false }
+    let b0 = p.byte(0u64)
+    let b1 = p.byte(1u64)
+    let b2 = p.byte(2u64)
+    (b1 == 58u8 && (b2 == 92u8 || b2 == 47u8)) || (b0 == 92u8 && b1 == 92u8)
+}
+
+priv fn adv_strip_single_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == 39u8 && t.byte(t.len() - 1u64) == 39u8 {
+        return t[1u64..t.len() - 1u64].clone()
+    }
+    move t
+}
+
+priv fn adv_strip_double_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
+        return t[1u64..t.len() - 1u64].clone()
+    }
+    move t
+}
+
+priv fn adv_decode_reg_wstr(data: [u8]) -> str {
+    let s = utf16le_to_str(data)
+    let end = s.len()
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 {
+            end = i
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+/// Split separator-delimited parameter string (supporting optional `"..."` quotes),
+/// matching Wine `get_parameter`.
+priv fn adv_split_params(cmdline: str, sep: u8, quoted: bool) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    let i: u64 = 0u64
+    let n = cmdline.len()
+    while i < n {
+        let tok = std.bytes.Bytes.new()
+        if quoted && cmdline.byte(i) == 34u8 {
+            i += 1u64
+            while i < n {
+                let c = cmdline.byte(i)
+                i += 1u64
+                if c == 34u8 { break }
+                tok.push_byte(c)
+            }
+            while i < n {
+                let c = cmdline.byte(i)
+                i += 1u64
+                if c == sep { break }
+            }
+        } else {
+            while i < n {
+                let c = cmdline.byte(i)
+                i += 1u64
+                if c == sep { break }
+                tok.push_byte(c)
+            }
+        }
+        if tok.is_empty() {
+            out.push(.None)
+        } else {
+            out.push(.Some(bytes_to_ascii_lossy(tok.view_of())))
+        }
+    }
+    move out
+}
+
+priv fn adv_write_wide_exact_or_size(
+    text: str,
+    buf_va: u64,
+    buf_chars: u32,
+    req_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let req = (units.len() + 1u64).to_u32()
+    if req_va != 0u64 { let _ = guest_wr_u32(req_va, req) }
+    if buf_va == 0u64 { return S_OK }
+    if buf_chars < req { return E_NOT_SUFFICIENT_BUFFER }
+    for i in 0u64..units.len() {
+        let _ = guest_wr_u16(buf_va + i * 2u64, units[i])
+    }
+    let _ = guest_wr_u16(buf_va + units.len() * 2u64, 0u16)
+    S_OK
+}
+
+priv fn adv_write_ansi_exact_or_size(
+    text: str,
+    buf_va: u64,
+    buf_bytes: u32,
+    req_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let req = (text.len() + 1u64).to_u32()
+    if req_va != 0u64 { let _ = guest_wr_u32(req_va, req) }
+    if buf_va == 0u64 { return S_OK }
+    if buf_bytes < req { return E_NOT_SUFFICIENT_BUFFER }
+    for i in 0u64..text.len() {
+        let _ = guest_wr_u8(buf_va + i, text.byte(i))
+    }
+    let _ = guest_wr_u8(buf_va + text.len(), 0u8)
+    S_OK
+}
+
+priv fn adv_decode_inf_bytes(data: [u8]) -> str {
+    if data.len() >= 2u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xFEu8 {
+        return utf16le_to_str(data[2u64..data.len()])
+    }
+    if data.len() >= 2u64 && data[0u64] == 0xFEu8 && data[1u64] == 0xFFu8 {
+        let count = (data.len() - 2u64) / 2u64
+        let units: Vec<u16> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let hi = data[2u64 + i * 2u64].to_u16()
+            let lo = data[3u64 + i * 2u64].to_u16()
+            units.push((hi << 8u16) | lo)
+        }
+        return utf16_units_to_str(units.view_of())
+    }
+    if data.len() >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        return bytes_to_ascii_lossy(data[3u64..data.len()])
+    }
+    bytes_to_ascii_lossy(data)
+}
+
+priv fn adv_strip_inf_comment(line: str) -> str {
+    let in_quotes = false
+    for i in 0u64..line.len() {
+        let c = line.byte(i)
+        if c == 34u8 {
+            in_quotes = !in_quotes
+        } else if c == 59u8 && !in_quotes {
+            return line[0u64..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn adv_split_inf_kv(line: str) -> (Option<str>, str) {
+    let in_quotes = false
+    for i in 0u64..line.len() {
+        let c = line.byte(i)
+        if c == 34u8 {
+            in_quotes = !in_quotes
+        } else if c == 61u8 && !in_quotes {
+            let lhs = adv_strip_double_quotes(line[0u64..i])
+            let rhs = line[i + 1u64..line.len()].trim()
+            return (.Some(move lhs), move rhs)
+        }
+    }
+    (.None, line.trim())
+}
+
+priv fn adv_parse_inf_fields(raw: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let c = raw.byte(i)
+        if c == 34u8 {
+            if in_quotes && i + 1u64 < n && raw.byte(i + 1u64) == 34u8 {
+                cur.push_byte(34u8)
+                i += 2u64
+                continue
+            }
+            in_quotes = !in_quotes
+        } else if c == 44u8 && !in_quotes {
+            fields.push(bytes_to_ascii_lossy(cur.view_of()).trim())
+            cur.clear()
+        } else {
+            cur.push_byte(c)
+        }
+        i += 1u64
+    }
+    fields.push(bytes_to_ascii_lossy(cur.view_of()).trim())
+    move fields
+}
+
+priv fn adv_default_ldids() -> Map<i32, str> needs { OsAdmin2Host } {
+    let win_dir = adv_windows_dir()
+    let drive = if win_dir.len() >= 2u64 && win_dir.byte(1u64) == 58u8 {
+        win_dir[0u64..2u64].clone()
+    } else { "C:" }
+    let m: Map<i32, str> = Map.new()
+    m.insert(10i32, win_dir.clone())
+    m.insert(11i32, join_win_path(win_dir, "System32"))
+    m.insert(12i32, join_win_path(win_dir, "System32\\drivers"))
+    m.insert(17i32, join_win_path(win_dir, "INF"))
+    m.insert(18i32, join_win_path(win_dir, "Help"))
+    m.insert(20i32, join_win_path(win_dir, "Fonts"))
+    m.insert(23i32, join_win_path(win_dir, "System32\\spool\\drivers\\color"))
+    let drv_root = drive.clone()
+    drv_root.push("\\")
+    m.insert(24i32, drv_root.clone())
+    m.insert(25i32, win_dir.clone())
+    m.insert(30i32, move drv_root)
+    m.insert(50i32, join_win_path(win_dir, "System"))
+    m.insert(16422i32, join_win_path(drive, "Program Files"))
+    m.insert(16426i32, join_win_path(drive, "Program Files (x86)"))
+    m.insert(16427i32, join_win_path(drive, "Program Files\\Common Files"))
+    move m
+}
+
+priv fn adv_inf_parse(text: str) -> AdvInfDoc needs { OsAdmin2Host } {
+    let doc = AdvInfDoc {
+        sections: Map.new()
+        strings: Map.new()
+        ldids: adv_default_ldids()
+    }
+    let raw_lines = text.lines()
+    let logical: Vec<str> = []
+    let accum: str = ""
+    for i in 0u64..raw_lines.len() {
+        let cleaned = adv_strip_inf_comment(raw_lines[i])
+        let trimmed = cleaned.trim()
+        if trimmed.is_empty() {
+            if !accum.is_empty() {
+                logical.push(accum.clone())
+                accum = ""
+            }
+            continue
+        }
+        if str_strip_suffix(trimmed, "\\") is .Some(prefix) {
+            accum.push(prefix)
+        } else {
+            accum.push(trimmed)
+            logical.push(accum.clone())
+            accum = ""
+        }
+    }
+    if !accum.is_empty() { logical.push(move accum) }
+
+    let cur_sec: str = ""
+    for i in 0u64..logical.len() {
+        let t = logical[i].trim()
+        if t.len() >= 2u64 && t.byte(0u64) == 91u8 && t.byte(t.len() - 1u64) == 93u8 {
+            cur_sec = to_ascii_upper(t[1u64..t.len() - 1u64].trim())
+            if !doc.sections.contains(cur_sec) {
+                doc.sections.insert(cur_sec.clone(), [])
+            }
+            continue
+        }
+        if cur_sec.is_empty() { continue }
+        let (key_opt, raw_value) = adv_split_inf_kv(t)
+        let fields = adv_parse_inf_fields(raw_value)
+        if cur_sec == "STRINGS" || cur_sec.starts_with("STRINGS.") {
+            if key_opt is .Some(k) {
+                doc.strings.insert(to_ascii_upper(k), adv_strip_double_quotes(raw_value))
+            }
+        }
+        let existing = doc.sections.remove(cur_sec) ?? []
+        existing.push(AdvInfLine { key: move key_opt, raw_value: move raw_value, fields: move fields })
+        doc.sections.insert(cur_sec.clone(), move existing)
+    }
+    move doc
+}
+
+priv fn adv_inf_from_win_path(win_path: str) -> Result<AdvInfDoc, u32> needs { OsAdmin2Host } {
+    let res = OsAdmin2Host.read_file_result(win_path, 16u64 * 1024u64 * 1024u64)
+    if !res.ok {
+        return .Err(if res.error == 0u32 { ERROR_FILE_NOT_FOUND } else { res.error })
+    }
+    .Ok(adv_inf_parse(adv_decode_inf_bytes(res.data.view_of())))
+}
+
+priv fn adv_inf_expand_once(doc: AdvInfDoc, input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        if input.byte(i) == 37u8 {
+            if i + 1u64 < n && input.byte(i + 1u64) == 37u8 {
+                out.push_byte(37u8)
+                i += 2u64
+                continue
+            }
+            let end_opt: Option<u64> = .None
+            let j = i + 1u64
+            while j < n {
+                if input.byte(j) == 37u8 {
+                    end_opt = .Some(j)
+                    break
+                }
+                j += 1u64
+            }
+            if end_opt is .Some(end) {
+                let token = input[i + 1u64..end].clone()
+                if (try std.num.parse_i64(token)).ok() is .Some(lv64) {
+                    if lv64 >= -2147483648i64 && lv64 <= 2147483647i64 {
+                        if doc.ldids.get_view(lv64.to_i32()) is .Some(dir) {
+                            let next_sep = end + 1u64 < n && (input.byte(end + 1u64) == 92u8 || input.byte(end + 1u64) == 47u8)
+                            if next_sep && dir.ends_with("\\") && dir.len() > 2u64 {
+                                out.push_str(str_trim_end_slashes(dir))
+                            } else {
+                                out.push_str(dir)
+                            }
+                            i = end + 1u64
+                            continue
+                        }
+                    }
+                } else {
+                    let upper = to_ascii_upper(token)
+                    if doc.strings.get_view(upper) is .Some(val) {
+                        out.push_str(val)
+                        i = end + 1u64
+                        continue
+                    }
+                }
+                out.push_byte(37u8)
+                out.push_str(token)
+                out.push_byte(37u8)
+                i = end + 1u64
+                continue
+            }
+        }
+        out.push_byte(input.byte(i))
+        i += 1u64
+    }
+    bytes_to_ascii_lossy(out.view_of())
+}
+
+priv fn adv_inf_expand(doc: AdvInfDoc, input: str) -> str {
+    let cur = input.clone()
+    for _ in 0u64..8u64 {
+        let next = adv_inf_expand_once(doc, cur)
+        if next == cur { break }
+        cur = move next
+    }
+    move cur
+}
+
+priv fn adv_clone_inf_line(l: AdvInfLine) -> AdvInfLine {
+    let k: Option<str> = if l.key is .Some(s) { .Some(s.clone()) } else { .None }
+    let fs: Vec<str> = Vec.with_capacity(l.fields.len())
+    for i in 0u64..l.fields.len() { fs.push(l.fields[i].clone()) }
+    AdvInfLine { key: move k, raw_value: l.raw_value.clone(), fields: move fs }
+}
+
+priv fn adv_inf_section_lines(doc: AdvInfDoc, section: str) -> Option<Vec<AdvInfLine>> {
+    let .Some(lines) = doc.sections.get_view(to_ascii_upper(section)) else { return .None }
+    let out: Vec<AdvInfLine> = Vec.with_capacity(lines.len())
+    for i in 0u64..lines.len() { out.push(adv_clone_inf_line(lines[i])) }
+    .Some(move out)
+}
+
+priv fn adv_inf_get_line_text(doc: AdvInfDoc, section: str, key: str) -> Option<str> {
+    let .Some(lines) = doc.sections.get_view(to_ascii_upper(section)) else { return .None }
+    for i in 0u64..lines.len() {
+        if lines[i].key is .Some(k) {
+            if eq_ci(k, key) {
+                let unquoted = if lines[i].fields.len() == 1u64 {
+                    lines[i].fields[0u64].clone()
+                } else {
+                    adv_strip_double_quotes(lines[i].raw_value)
+                }
+                return .Some(adv_inf_expand(doc, unquoted))
+            }
+        }
+    }
+    .None
+}
+
+priv fn adv_inf_resolve_dest_dir(doc: AdvInfDoc, section: str) -> Option<str> needs { OsAdmin2Host } {
+    let .Some(lines) = adv_inf_section_lines(doc, section) else { return .None }
+    if lines.is_empty() { return .None }
+    let f = lines[0u64].fields
+    let root_s = adv_strip_single_quotes(if f.len() > 0u64 { f[0u64] } else { "" })
+    let key_s = adv_strip_single_quotes(if f.len() > 1u64 { f[1u64] } else { "" })
+    let val_s = adv_strip_single_quotes(if f.len() > 2u64 { f[2u64] } else { "" })
+    let fallback = adv_strip_single_quotes(if f.len() > 4u64 { f[4u64] } else { "" })
+    if adv_root_key_from_inf(root_s) is .Some(root) {
+        let sub = adv_inf_expand(doc, key_s)
+        let vn = adv_inf_expand(doc, val_s)
+        let or = OsAdmin2Host.reg_open_key(root, sub, ADV_KEY_READ)
+        if or.error == ERROR_SUCCESS && or.handle != 0u64 {
+            let q = OsAdmin2Host.reg_query_value(or.handle, .Some(vn))
+            OsAdmin2Host.reg_close_key(or.handle)
+            if q is .Some(rv) {
+                if rv.data.len() >= 2u64 {
+                    let s = adv_decode_reg_wstr(rv.data.view_of())
+                    if !s.is_empty() { return .Some(move s) }
+                }
+            }
+        }
+    }
+    .Some(adv_inf_expand(doc, fallback))
+}
+
+priv fn adv_insert_ldid_list(mut ldids: Map<i32, str>, key_list: str, dest: str) {
+    let parts = key_list.split(",")
+    for j in 0u64..parts.len() {
+        if (try std.num.parse_i64(parts[j].trim())).ok() is .Some(lv64) {
+            if lv64 >= -2147483648i64 && lv64 <= 2147483647i64 {
+                ldids.insert(lv64.to_i32(), dest.clone())
+            }
+        }
+    }
+}
+
+priv fn adv_inf_set_ldids(
+    mut doc: AdvInfDoc,
+    install_sec_opt: Option<str>,
+    working_dir_opt: Option<str>,
+) needs { OsAdmin2Host } {
+    let .Some(sec) = install_sec_opt else { return }
+    if sec.is_empty() { return }
+    let .Some(custom_sec) = adv_inf_get_line_text(doc, sec, "CustomDestination") else { return }
+    let .Some(lines) = adv_inf_section_lines(doc, custom_sec) else { return }
+    let wd = if working_dir_opt is .Some(w) { w.clone() } else { "" }
+    for i in 0u64..lines.len() {
+        let .Some(key_list) = lines[i].key else { continue }
+        let target_sec = if lines[i].fields.len() > 0u64 { lines[i].fields[0u64].trim() } else { "" }
+        if target_sec.is_empty() { continue }
+        if eq_ci(target_sec, "SourceDir") {
+            adv_insert_ldid_list(mut doc.ldids, key_list, wd)
+        } else {
+            let dest = adv_inf_resolve_dest_dir(doc, target_sec) ?? ""
+            adv_insert_ldid_list(mut doc.ldids, key_list, dest)
+        }
+    }
+}
+
+priv fn adv_inf_dest_dir_for_section(doc: AdvInfDoc, file_section: str) -> str needs { OsAdmin2Host } {
+    if doc.sections.get_view("DESTINATIONDIRS") is .Some(lines) {
+        for pass in 0u64..2u64 {
+            let target = if pass == 0u64 { file_section } else { "DefaultDestDir" }
+            for i in 0u64..lines.len() {
+                if lines[i].key is .Some(k) {
+                    if eq_ci(k, target) {
+                        let f = lines[i].fields
+                        let ldid_s = if f.len() > 0u64 { f[0u64].trim() } else { "" }
+                        let subdir = if f.len() > 1u64 { adv_inf_expand(doc, f[1u64].trim()) } else { "" }
+                        if (try std.num.parse_i64(ldid_s)).ok() is .Some(lv64) {
+                            if lv64 >= -2147483648i64 && lv64 <= 2147483647i64 {
+                                if doc.ldids.get_view(lv64.to_i32()) is .Some(base) {
+                                    if subdir.is_empty() { return base.to_owned() }
+                                    return join_win_path(base, subdir)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    adv_windows_dir()
+}
+
+// ---------------------------------------------------------------------------
+// INI file helpers
+// ---------------------------------------------------------------------------
+
+priv fn adv_read_ini_sections(win_path: str) -> Vec<AdvIniSection> needs { OsAdmin2Host } {
+    let res = OsAdmin2Host.read_file_result(win_path, 4u64 * 1024u64 * 1024u64)
+    if !res.ok { return [] }
+    let text = bytes_to_ascii_lossy(res.data.view_of())
+    let raw_lines = text.lines()
+    let sections: Vec<AdvIniSection> = []
+    let cur_idx: Option<u64> = .None
+    for i in 0u64..raw_lines.len() {
+        let t = raw_lines[i].trim()
+        if t.is_empty() || t.byte(0u64) == 59u8 { continue }
+        if t.len() >= 2u64 && t.byte(0u64) == 91u8 && t.byte(t.len() - 1u64) == 93u8 {
+            let name = t[1u64..t.len() - 1u64].trim()
+            let found: Option<u64> = .None
+            for j in 0u64..sections.len() {
+                if eq_ci(sections[j].name, name) {
+                    found = .Some(j)
+                    break
+                }
+            }
+            if found is .Some(pos) {
+                cur_idx = .Some(pos)
+            } else {
+                sections.push(AdvIniSection { name: move name, entries: [] })
+                cur_idx = .Some(sections.len() - 1u64)
+            }
+        } else if cur_idx is .Some(idx) {
+            if str_split_once(t, "=") is .Some((k, v)) {
+                sections[idx].entries.push(AdvIniEntry { key: k.trim(), value: v.trim() })
+            }
+        }
+    }
+    move sections
+}
+
+priv fn adv_write_ini_sections(win_path: str, sections: [AdvIniSection]) -> u32 needs { OsAdmin2Host } {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..sections.len() {
+        b.push_byte(91u8)
+        b.push_str(sections[i].name)
+        b.push_str("]\r\n")
+        for j in 0u64..sections[i].entries.len() {
+            b.push_str(sections[i].entries[j].key)
+            b.push_byte(61u8)
+            b.push_str(sections[i].entries[j].value)
+            b.push_str("\r\n")
+        }
+    }
+    OsAdmin2Host.write_file_bytes(win_path, b.view_of())
+}
+
+priv fn adv_ini_set_key(win_path: str, section: str, key: str, value: Option<str>) -> u32 needs {
+    OsAdmin2Host
+} {
+    let sections = adv_read_ini_sections(win_path)
+    let found: Option<u64> = .None
+    for i in 0u64..sections.len() {
+        if eq_ci(sections[i].name, section) {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        if value is .Some(val) {
+            let replaced = for j in 0u64..sections[idx].entries.len() {
+                if eq_ci(sections[idx].entries[j].key, key) {
+                    sections[idx].entries[j].value = val.clone()
+                    break true
+                }
+            } else { false }
+            if !replaced {
+                sections[idx].entries.push(AdvIniEntry { key: key.clone(), value: val.clone() })
+            }
+        } else {
+            let kept: Vec<AdvIniEntry> = []
+            for j in 0u64..sections[idx].entries.len() {
+                if !eq_ci(sections[idx].entries[j].key, key) {
+                    kept.push(AdvIniEntry {
+                        key: sections[idx].entries[j].key.clone()
+                        value: sections[idx].entries[j].value.clone()
+                    })
+                }
+            }
+            sections[idx].entries = move kept
+        }
+    } else if value is .Some(val) {
+        let entries: Vec<AdvIniEntry> = []
+        entries.push(AdvIniEntry { key: key.clone(), value: val.clone() })
+        sections.push(AdvIniSection { name: section.clone(), entries: move entries })
+    }
+    adv_write_ini_sections(win_path, sections.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Exported INF engine, version query & reboot check implementations
+// ---------------------------------------------------------------------------
+
+priv fn adv_open_inf_engine(
+    mut state: OsAdmin2State,
+    file_va: u64,
+    sec_va: u64,
+    ph_inf_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if file_va == 0u64 || ph_inf_va == 0u64 { return E_INVALIDARG }
+    let filename = read_str_opt(file_va, 4096u64, wide) ?? ""
+    if filename.is_empty() { return hresult_from_win32(ERROR_FILE_NOT_FOUND) }
+    let install_sec = read_str_opt(sec_va, 4096u64, wide)
+    let doc = match adv_inf_from_win_path(filename) {
+        .Ok(d) => move d
+        .Err(e) => return hresult_from_win32(e)
+    }
+    adv_inf_set_ldids(mut doc, install_sec, .None)
+    let id = state.advpack.next_hinf
+    state.advpack.next_hinf = wrap_add64(id, 1u64)
+    state.advpack.infs.insert(id, move doc)
+    let _ = guest_wr_u64(ph_inf_va, id)
+    S_OK
+}
+
+priv fn adv_close_inf_engine(mut state: OsAdmin2State, h_inf: u64) -> i32 {
+    if h_inf == 0u64 || h_inf == INVALID_HANDLE_VALUE { return E_INVALIDARG }
+    if state.advpack.infs.remove(h_inf).is_some() { S_OK } else { E_INVALIDARG }
+}
+
+priv fn adv_translate_inf_string(a: Win64Args, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let req_va = a.arg(6u64)
+    if a.rcx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 || req_va == 0u64 { return E_INVALIDARG }
+    let filename = read_str_opt(a.rcx, 4096u64, wide) ?? ""
+    let install_sec = read_str_opt(a.rdx, 4096u64, wide)
+    let section = read_str_opt(a.r8, 4096u64, wide) ?? ""
+    let key = read_str_opt(a.r9, 4096u64, wide) ?? ""
+    let doc = match adv_inf_from_win_path(filename) {
+        .Ok(d) => move d
+        .Err(e) => return hresult_from_win32(e)
+    }
+    adv_inf_set_ldids(mut doc, install_sec, .None)
+    let .Some(translated) = adv_inf_get_line_text(doc, section, key) else { return SPAPI_E_LINE_NOT_FOUND }
+    let buf_va = a.arg(4u64)
+    let buf_sz = a.u32(5u64)
+    if wide {
+        adv_write_wide_exact_or_size(translated, buf_va, buf_sz, req_va)
+    } else {
+        adv_write_ansi_exact_or_size(translated, buf_va, buf_sz, req_va)
+    }
+}
+
+priv fn adv_translate_inf_string_ex(state: OsAdmin2State, a: Win64Args, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let h_inf = a.rcx
+    let req_va = a.arg(6u64)
+    if h_inf == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return E_INVALIDARG }
+    if !wide && req_va == 0u64 { return E_INVALIDARG }
+    let section = read_str_opt(a.r8, 4096u64, wide) ?? ""
+    let key = read_str_opt(a.r9, 4096u64, wide) ?? ""
+    let .Some(doc) = state.advpack.infs.get_view(h_inf) else { return E_INVALIDARG }
+    let .Some(translated) = adv_inf_get_line_text(doc, section, key) else { return SPAPI_E_LINE_NOT_FOUND }
+    let buf_va = a.arg(4u64)
+    let buf_sz = a.u32(5u64)
+    if wide {
+        adv_write_wide_exact_or_size(translated, buf_va, buf_sz, req_va)
+    } else {
+        adv_write_ansi_exact_or_size(translated, buf_va, buf_sz, req_va)
+    }
+}
+
+priv fn adv_query_file_version_pair(win_path: str, b_version: bool) -> (u32, u32) needs {
+    OsAdmin2Host
+} {
+    let .Ok(blob_opt) = load_file_version_blob(win_path) else { return (0u32, 0u32) }
+    let .Some(blob) = blob_opt else { return (0u32, 0u32) }
+    let bv = blob.view_of()
+    if b_version {
+        if query_ver_node(bv, "\\") is .Some((off, len, is_str)) {
+            if !is_str && len >= 16u64 && off + 16u64 <= bv.len() {
+                return (rd_slice_u32_le(bv, off + 8u64), rd_slice_u32_le(bv, off + 12u64))
+            }
+        }
+    } else {
+        if query_ver_node(bv, "\\VarFileInfo\\Translation") is .Some((off, len, is_str)) {
+            if !is_str && len >= 4u64 && off + 4u64 <= bv.len() {
+                return (rd_slice_u16_le(bv, off).to_u32(), rd_slice_u16_le(bv, off + 2u64).to_u32())
+            }
+        }
+    }
+    (0u32, 0u32)
+}
+
+priv fn adv_get_version_from_file(
+    file_va: u64,
+    ms_va: u64,
+    ls_va: u64,
+    b_version: i32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if ms_va != 0u64 { let _ = guest_wr_u32(ms_va, 0u32) }
+    if ls_va != 0u64 { let _ = guest_wr_u32(ls_va, 0u32) }
+    let .Some(name) = read_str_opt(file_va, 4096u64, wide) else { return S_OK }
+    let (ms, ls) = adv_query_file_version_pair(name, b_version != 0i32)
+    if ms_va != 0u64 { let _ = guest_wr_u32(ms_va, ms) }
+    if ls_va != 0u64 { let _ = guest_wr_u32(ls_va, ls) }
+    S_OK
+}
+
+priv fn adv_reboot_check_on_install(inf_va: u64, sec_va: u64, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if inf_va == 0u64 { return E_INVALIDARG }
+    if !wide && sec_va == 0u64 { return E_INVALIDARG }
+    let inf = read_str_opt(inf_va, 4096u64, wide) ?? ""
+    match adv_inf_from_win_path(inf) {
+        .Ok(_) => S_FALSE
+        .Err(e) => hresult_from_win32(e)
+    }
+}

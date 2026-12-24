@@ -1,0 +1,1469 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/taskschd.rs.
+// Ported from Wine 11.23 dlls/taskschd/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `taskschd.dll`: Windows Task Scheduler 2.0 COM API (`CLSID_TaskScheduler`,
+/// `ITaskService`, `ITaskFolder`, `ITaskFolderCollection`, `IRegisteredTask`,
+/// `IRegisteredTaskCollection`, `ITaskDefinition`, `IRegistrationInfo`,
+/// `ITaskSettings`, `IPrincipal`, `IActionCollection`, `IExecAction`,
+/// `ITriggerCollection`, `ITrigger`, and `IEnumVARIANT`).
+namespace win32_t3_os_admin_2
+
+pub const TASK_ACTION_EXEC: i32 = 0i32
+pub const TASK_STATE_UNKNOWN: i32 = 0i32
+pub const TASK_STATE_DISABLED: i32 = 1i32
+pub const TASK_STATE_QUEUED: i32 = 2i32
+pub const TASK_STATE_READY: i32 = 3i32
+pub const TASK_STATE_RUNNING: i32 = 4i32
+pub const TASK_CREATE: i32 = 2i32
+pub const TASK_UPDATE: i32 = 4i32
+pub const TASK_CREATE_OR_UPDATE: i32 = 6i32
+pub const TASK_DISABLE: i32 = 8i32
+
+priv const TS_VARIANT_TRUE: u16 = 0xFFFFu16
+priv const TS_VARIANT_FALSE: u16 = 0u16
+priv const TS_VT_I2: u16 = 2u16
+priv const TS_VT_I4: u16 = 3u16
+priv const TS_VT_BSTR: u16 = 8u16
+priv const TS_VT_DISPATCH: u16 = 9u16
+priv const TS_VT_UI4: u16 = 19u16
+
+priv struct TsRegInfo {
+    description: str = ""
+    author: str = ""
+    version: str = ""
+    date: str = ""
+    documentation: str = ""
+    uri: str = ""
+    source: str = ""
+}
+
+@derive(Copy)
+priv struct TsSettings {
+    start_when_available: bool = false
+    enabled: bool = true
+    priority: i32 = 7i32
+    hidden: bool = false
+}
+
+priv struct TsPrincipal {
+    id: str = ""
+    user_id: str = ""
+    logon_type: i32 = 0i32
+    run_level: i32 = 0i32
+}
+
+priv struct TsAction {
+    id: str = ""
+    action_type: i32 = 0i32
+    path: str = ""
+    arguments: str = ""
+    working_dir: str = ""
+}
+
+priv struct TsTrigger {
+    trigger_type: i32 = 0i32
+    id: str = ""
+    start_boundary: str = ""
+    end_boundary: str = ""
+    enabled: bool = true
+}
+
+priv struct TsTaskDef {
+    reg_info: TsRegInfo
+    settings: TsSettings
+    principal: TsPrincipal
+    actions: Vec<TsAction>
+    actions_context: str
+    triggers: Vec<TsTrigger>
+    data: str
+    raw_xml: Option<str>
+}
+
+priv struct TsDefSlot {
+    refs: u32
+    def: TsTaskDef
+}
+
+priv struct TsRegTaskEntry {
+    enabled: bool
+    last_result: i32
+    sddl: str
+    def: TsTaskDef
+}
+
+priv struct TsServiceData {
+    connected: bool
+    server: str
+    user: str
+    domain: str
+}
+
+priv struct TsEnumData {
+    items: Vec<u64>
+    pos: u64
+}
+
+priv struct TaskSchdState {
+    live_objects: u32
+    folders: Map<str, str>
+    tasks: Map<str, TsRegTaskEntry>
+    defs: Map<u32, TsDefSlot>
+    services: Map<u32, TsServiceData>
+    paths: Map<u32, str>
+    colls: Map<u32, Vec<str>>
+    enums: Map<u32, TsEnumData>
+}
+
+priv fn ts_state_empty() -> TaskSchdState {
+    let folders: Map<str, str> = Map.new()
+    folders.insert("\\", "")
+    TaskSchdState {
+        live_objects: 0u32
+        folders: move folders
+        tasks: Map.new()
+        defs: Map.new()
+        services: Map.new()
+        paths: Map.new()
+        colls: Map.new()
+        enums: Map.new()
+    }
+}
+
+priv fn ts_def_default() -> TsTaskDef {
+    TsTaskDef {
+        reg_info: TsRegInfo {}
+        settings: TsSettings {}
+        principal: TsPrincipal {}
+        actions: []
+        actions_context: ""
+        triggers: []
+        data: ""
+        raw_xml: .None
+    }
+}
+
+priv fn ts_def_clone(d: TsTaskDef) -> TsTaskDef {
+    let acts: Vec<TsAction> = Vec.with_capacity(d.actions.len())
+    for i in 0u64..d.actions.len() {
+        acts.push(TsAction {
+            id: d.actions[i].id.clone()
+            action_type: d.actions[i].action_type
+            path: d.actions[i].path.clone()
+            arguments: d.actions[i].arguments.clone()
+            working_dir: d.actions[i].working_dir.clone()
+        })
+    }
+    let trigs: Vec<TsTrigger> = Vec.with_capacity(d.triggers.len())
+    for i in 0u64..d.triggers.len() {
+        trigs.push(TsTrigger {
+            trigger_type: d.triggers[i].trigger_type
+            id: d.triggers[i].id.clone()
+            start_boundary: d.triggers[i].start_boundary.clone()
+            end_boundary: d.triggers[i].end_boundary.clone()
+            enabled: d.triggers[i].enabled
+        })
+    }
+    let raw: Option<str> = if d.raw_xml is .Some(x) { .Some(x.clone()) } else { .None }
+    TsTaskDef {
+        reg_info: TsRegInfo {
+            description: d.reg_info.description.clone()
+            author: d.reg_info.author.clone()
+            version: d.reg_info.version.clone()
+            date: d.reg_info.date.clone()
+            documentation: d.reg_info.documentation.clone()
+            uri: d.reg_info.uri.clone()
+            source: d.reg_info.source.clone()
+        }
+        settings: d.settings
+        principal: TsPrincipal {
+            id: d.principal.id.clone()
+            user_id: d.principal.user_id.clone()
+            logon_type: d.principal.logon_type
+            run_level: d.principal.run_level
+        }
+        actions: move acts
+        actions_context: d.actions_context.clone()
+        triggers: move trigs
+        data: d.data.clone()
+        raw_xml: move raw
+    }
+}
+
+priv fn ts_bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn ts_def_to_xml(d: TsTaskDef) -> str {
+    if d.raw_xml is .Some(xml) {
+        return xml.clone()
+    }
+    let s: str = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n"
+    s.push("  <RegistrationInfo>\n")
+    if !d.reg_info.author.is_empty() {
+        s.push("    <Author>")
+        s.push(d.reg_info.author)
+        s.push("</Author>\n")
+    }
+    if !d.reg_info.description.is_empty() {
+        s.push("    <Description>")
+        s.push(d.reg_info.description)
+        s.push("</Description>\n")
+    }
+    if !d.reg_info.uri.is_empty() {
+        s.push("    <URI>")
+        s.push(d.reg_info.uri)
+        s.push("</URI>\n")
+    }
+    s.push("  </RegistrationInfo>\n")
+    s.push("  <Settings>\n")
+    s.push("    <Enabled>")
+    s.push(ts_bool_str(d.settings.enabled))
+    s.push("</Enabled>\n    <Hidden>")
+    s.push(ts_bool_str(d.settings.hidden))
+    s.push("</Hidden>\n    <Priority>")
+    s.push(format_i32_dec(d.settings.priority))
+    s.push("</Priority>\n")
+    s.push("  </Settings>\n")
+    s.push("  <Actions>\n")
+    for i in 0u64..d.actions.len() {
+        s.push("    <Exec>\n")
+        s.push("      <Command>")
+        s.push(d.actions[i].path)
+        s.push("</Command>\n")
+        if !d.actions[i].arguments.is_empty() {
+            s.push("      <Arguments>")
+            s.push(d.actions[i].arguments)
+            s.push("</Arguments>\n")
+        }
+        if !d.actions[i].working_dir.is_empty() {
+            s.push("      <WorkingDirectory>")
+            s.push(d.actions[i].working_dir)
+            s.push("</WorkingDirectory>\n")
+        }
+        s.push("    </Exec>\n")
+    }
+    s.push("  </Actions>\n</Task>\n")
+    move s
+}
+
+priv fn ts_variant_to_opt_str(v_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if v_va == 0u64 { return .None }
+    let .Some(vt) = guest_rd_u16(v_va) else { return .None }
+    if vt != TS_VT_BSTR { return .None }
+    let p = guest_rd_u64(v_va + 8u64) ?? 0u64
+    if p == 0u64 { return .Some("") }
+    .Some(read_wide_z_opt(p, 65536u64) ?? "")
+}
+
+priv fn ts_variant_to_index_0based(v_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if v_va == 0u64 { return .None }
+    let .Some(vt) = guest_rd_u16(v_va) else { return .None }
+    let idx: i64 = match vt {
+        TS_VT_I2 => {
+            let raw = (guest_rd_u16(v_va + 8u64) ?? 0u16).to_i64()
+            if raw >= 0x8000i64 { raw - 0x1_0000i64 } else { raw }
+        }
+        TS_VT_I4 => (guest_rd_i32(v_va + 8u64) ?? 0i32).to_i64()
+        TS_VT_UI4 => (guest_rd_u32(v_va + 8u64) ?? 0u32).to_i64()
+        _ => return .None
+    }
+    if idx >= 1i64 { .Some((idx - 1i64).to_u64()) } else { .None }
+}
+
+priv fn ts_normalize_path(base: str, rel: str) -> str {
+    let trimmed = rel.trim().replace("/", "\\")
+    let combined: str = if trimmed.is_empty() || trimmed == "\\" {
+        base.clone()
+    } else if trimmed.starts_with("\\") {
+        move trimmed
+    } else if base == "\\" {
+        let s: str = "\\"
+        s.push(trimmed)
+        move s
+    } else {
+        let s = base.clone()
+        s.push("\\")
+        s.push(trimmed)
+        move s
+    }
+    let segs = combined.split("\\")
+    let parts: Vec<str> = []
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            let _ = (try parts.pop()).is_ok()
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    if parts.is_empty() { return "\\" }
+    let out: str = "\\"
+    out.push(std.text.join(parts, "\\"))
+    move out
+}
+
+priv fn ts_split_parent_name(p: str) -> (str, str) {
+    if p == "\\" { return ("\\", "\\") }
+    match str_rfind_byte(p, 92u8) {
+        .Some(0u64) => ("\\", p[1u64..p.len()].clone())
+        .Some(pos) => (p[0u64..pos].clone(), p[pos + 1u64..p.len()].clone())
+        .None => ("\\", p.clone())
+    }
+}
+
+priv fn ts_def_insert(mut state: OsAdmin2State, move def: TsTaskDef) -> u32 {
+    let id = next_dense_id(mut state)
+    state.ts.defs.insert(id, TsDefSlot { refs: 1u32, def: move def })
+    id
+}
+
+priv fn ts_def_retain(mut state: OsAdmin2State, def_id: u32) -> bool {
+    let .Some(slot) = state.ts.defs.remove(def_id) else { return false }
+    let refs = wrap_add32(slot.refs, 1u32)
+    state.ts.defs.insert(def_id, TsDefSlot { refs, def: move slot.def })
+    true
+}
+
+priv fn ts_def_release(mut state: OsAdmin2State, def_id: u32) {
+    let .Some(slot) = state.ts.defs.remove(def_id) else { return }
+    if slot.refs > 1u32 {
+        state.ts.defs.insert(def_id, TsDefSlot { refs: slot.refs - 1u32, def: move slot.def })
+    }
+}
+
+priv fn ts_alloc_def_iface(
+    mut state: OsAdmin2State,
+    kind: u32,
+    voff: u64,
+    def_id: u32,
+    sub_idx: u64,
+    extra: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !ts_def_retain(mut state, def_id) { return 0u64 }
+    let p = com_alloc_single(mut state, kind, voff, def_id, sub_idx, extra)
+    if p == 0u64 {
+        ts_def_release(mut state, def_id)
+        return 0u64
+    }
+    state.ts.live_objects = wrap_add32(state.ts.live_objects, 1u32)
+    p
+}
+
+priv fn ts_new_task_def_obj(mut state: OsAdmin2State, move model: TsTaskDef) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let def_id = ts_def_insert(mut state, move model)
+    let p = com_alloc_single(mut state, CK_TS_TDEF, VOFF_TS_TDEF, def_id, 0u64, 0i32)
+    if p == 0u64 {
+        ts_def_release(mut state, def_id)
+        return 0u64
+    }
+    state.ts.live_objects = wrap_add32(state.ts.live_objects, 1u32)
+    p
+}
+
+priv fn ts_new_path_obj(mut state: OsAdmin2State, kind: u32, voff: u64, p_str: str) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let did = next_dense_id(mut state)
+    state.ts.paths.insert(did, p_str.clone())
+    let p = com_alloc_single(mut state, kind, voff, did, 0u64, 0i32)
+    if p == 0u64 {
+        let _ = state.ts.paths.remove(did)
+        return 0u64
+    }
+    state.ts.live_objects = wrap_add32(state.ts.live_objects, 1u32)
+    p
+}
+
+priv fn ts_new_coll_obj(mut state: OsAdmin2State, kind: u32, voff: u64, move list: Vec<str>) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let did = next_dense_id(mut state)
+    state.ts.colls.insert(did, move list)
+    let p = com_alloc_single(mut state, kind, voff, did, 0u64, 0i32)
+    if p == 0u64 {
+        let _ = state.ts.colls.remove(did)
+        return 0u64
+    }
+    state.ts.live_objects = wrap_add32(state.ts.live_objects, 1u32)
+    p
+}
+
+priv fn ts_new_enum_obj(mut state: OsAdmin2State, move items: Vec<u64>, pos: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let did = next_dense_id(mut state)
+    state.ts.enums.insert(did, TsEnumData { items: move items, pos })
+    let p = com_alloc_single(mut state, CK_TS_ENUM, VOFF_TS_ENUM, did, 0u64, 0i32)
+    if p == 0u64 {
+        if state.ts.enums.remove(did) is .Some(ed) {
+            for i in 0u64..ed.items.len() {
+                if ed.items[i] != 0u64 {
+                    let _ = com_release_iface(mut state, ed.items[i])
+                }
+            }
+        }
+        return 0u64
+    }
+    state.ts.live_objects = wrap_add32(state.ts.live_objects, 1u32)
+    p
+}
+
+priv fn ts_matches_iid(kind: u32, iid: port_bytes.Guid) -> bool {
+    if iid == IID_IUNKNOWN { return true }
+    if kind == CK_TS_ENUM { return iid == IID_IENUMVARIANT }
+    if iid == IID_IDISPATCH { return true }
+    match kind {
+        CK_TS_SVC => iid == IID_ITASKSERVICE
+        CK_TS_FLD => iid == IID_ITASKFOLDER
+        CK_TS_FCOLL => iid == IID_ITASKFOLDERCOLLECTION
+        CK_TS_RTASK => iid == IID_IREGISTEREDTASK
+        CK_TS_RTCOLL => iid == IID_IREGISTEREDTASKCOLLECTION
+        CK_TS_TDEF => iid == IID_ITASKDEFINITION
+        CK_TS_REGINFO => iid == IID_IREGISTRATIONINFO
+        CK_TS_SETTINGS => iid == IID_ITASKSETTINGS
+        CK_TS_PRINCIPAL => iid == IID_IPRINCIPAL
+        CK_TS_ACOLL => iid == IID_IACTIONCOLLECTION
+        CK_TS_ACTION => iid == IID_IACTION || iid == IID_IEXECACTION
+        CK_TS_TCOLL => iid == IID_ITRIGGERCOLLECTION
+        CK_TS_TRIGGER => {
+            iid == IID_ITRIGGER
+                || iid == IID_ITIMETRIGGER
+                || iid == IID_IDAILYTRIGGER
+                || iid == IID_IBOOTTRIGGER
+                || iid == IID_ILOGONTRIGGER
+                || iid == IID_IREGISTRATIONTRIGGER
+                || iid == IID_IIDLETRIGGER
+        }
+        _ => false
+    }
+}
+
+priv fn ts_on_com_drop(mut state: OsAdmin2State, entry: ComObjEntry) needs {
+    port_guest_mem.GuestMemSys
+} {
+    match entry.kind {
+        CK_TS_ENUM => {
+            if state.ts.enums.remove(entry.data_id) is .Some(ed) {
+                for i in 0u64..ed.items.len() {
+                    if ed.items[i] != 0u64 {
+                        let _ = com_release_iface(mut state, ed.items[i])
+                    }
+                }
+            }
+            state.ts.live_objects = sat_sub32(state.ts.live_objects, 1u32)
+        }
+        CK_TS_SVC => {
+            let _ = state.ts.services.remove(entry.data_id)
+            state.ts.live_objects = sat_sub32(state.ts.live_objects, 1u32)
+        }
+        CK_TS_FLD | CK_TS_RTASK => {
+            let _ = state.ts.paths.remove(entry.data_id)
+            state.ts.live_objects = sat_sub32(state.ts.live_objects, 1u32)
+        }
+        CK_TS_FCOLL | CK_TS_RTCOLL => {
+            let _ = state.ts.colls.remove(entry.data_id)
+            state.ts.live_objects = sat_sub32(state.ts.live_objects, 1u32)
+        }
+        CK_TS_TDEF | CK_TS_REGINFO | CK_TS_SETTINGS | CK_TS_PRINCIPAL
+            | CK_TS_ACOLL | CK_TS_ACTION | CK_TS_TCOLL | CK_TS_TRIGGER => {
+            ts_def_release(mut state, entry.data_id)
+            state.ts.live_objects = sat_sub32(state.ts.live_objects, 1u32)
+        }
+        _ => {}
+    }
+}
+
+priv fn ts_cf_create_instance(
+    mut state: OsAdmin2State,
+    this_va: u64,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    if com_lookup(state, this_va).is_none() { return E_INVALIDARG }
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    let did = next_dense_id(mut state)
+    state.ts.services.insert(did, TsServiceData {
+        connected: false
+        server: ""
+        user: ""
+        domain: ""
+    })
+    let svc = com_alloc_single(mut state, CK_TS_SVC, VOFF_TS_SVC, did, 0u64, 0i32)
+    if svc == 0u64 {
+        let _ = state.ts.services.remove(did)
+        return E_OUTOFMEMORY
+    }
+    state.ts.live_objects = wrap_add32(state.ts.live_objects, 1u32)
+    let hr = com_qi_iface(mut state, svc, riid_va, ppv_va)
+    let _ = com_release_iface(mut state, svc)
+    hr
+}
+
+priv fn ts_dll_get_class_object(
+    mut state: OsAdmin2State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null_out(ppv_va)
+    if rclsid_va == 0u64 || riid_va == 0u64 || ppv_va == 0u64 { return E_INVALIDARG }
+    let .Some(clsid) = guest_read_guid(rclsid_va) else { return E_INVALIDARG }
+    if clsid != CLSID_TASKSCHEDULER { return CLASS_E_CLASSNOTAVAILABLE }
+    // TaskSchedFactory intentionally does not increment live_objects.
+    let cf = com_alloc_single(mut state, CK_TS_CF, VOFF_CF, 0u32, 0u64, 0i32)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    let hr = com_qi_iface(mut state, cf, riid_va, ppv_va)
+    let _ = com_release_iface(mut state, cf)
+    hr
+}
+
+priv fn ts_dll_get_version(dvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dvi_va == 0u64 { return E_INVALIDARG }
+    let cb = guest_rd_u32(dvi_va) ?? 0u32
+    if cb < 20u32 { return E_INVALIDARG }
+    let _ = guest_wr_u32(dvi_va + 4u64, 10u32)
+    let _ = guest_wr_u32(dvi_va + 8u64, 0u32)
+    let _ = guest_wr_u32(dvi_va + 12u64, 19045u32)
+    let _ = guest_wr_u32(dvi_va + 16u64, 2u32)
+    S_OK
+}
+
+priv fn ts_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match rel_id {
+        0u32 => {
+            let hr = if state.ts.live_objects == 0u32 { S_OK } else { S_FALSE }
+            .Some(hresult_to_rax(hr))
+        }
+        1u32 => .Some(hresult_to_rax(ts_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        2u32 => .Some(hresult_to_rax(ts_dll_get_version(a.rcx)))
+        3u32 | 4u32 => .Some(hresult_to_rax(S_OK))
+        _ => .None
+    }
+}
+
+priv fn ts_dispatch_com(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if tok < 66u64 {
+        ts_com_enum_svc_fld(mut state, tok, a)
+    } else if tok < 104u64 {
+        ts_com_rtask_tdef_ri(mut state, tok, a)
+    } else {
+        ts_com_settings_act_trig(mut state, tok, a)
+    }
+}
+
+priv fn ts_get_entry(state: OsAdmin2State, this_va: u64) -> Option<ComObjEntry> {
+    let .Some((_, e)) = com_lookup(state, this_va) else { return .None }
+    .Some(e)
+}
+
+priv fn ts_get_path(state: OsAdmin2State, this_va: u64) -> Option<str> {
+    let .Some(e) = ts_get_entry(state, this_va) else { return .None }
+    let .Some(s) = state.ts.paths.get_view(e.data_id) else { return .None }
+    .Some(s.to_owned())
+}
+
+priv fn ts_register_task_common(
+    mut state: OsAdmin2State,
+    base_folder: str,
+    path_va: u64,
+    move model: TsTaskDef,
+    flags: i32,
+    sddl_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null_out(out_va)
+    let rel: str = match read_wide_z_opt(path_va, 2048u64) {
+        .Some(s) => move s
+        .None => {
+            let s: str = "Task_"
+            s.push(format_u32_dec(state.ts.live_objects))
+            move s
+        }
+    }
+    let full = ts_normalize_path(base_folder, rel)
+    let (parent, _) = ts_split_parent_name(full)
+    let sddl = ts_variant_to_opt_str(sddl_va) ?? ""
+    let enabled = (flags & TASK_DISABLE) == 0i32 && model.settings.enabled
+    if !state.ts.folders.contains(parent) { return HRESULT_PATH_NOT_FOUND }
+    let exists = state.ts.tasks.contains(full)
+    let mode = flags & TASK_CREATE_OR_UPDATE
+    if mode == TASK_CREATE && exists { return HRESULT_ALREADY_EXISTS }
+    if mode == TASK_UPDATE && !exists { return HRESULT_FILE_NOT_FOUND }
+    model.reg_info.uri = full.clone()
+    state.ts.tasks.insert(full.clone(), TsRegTaskEntry {
+        enabled
+        last_result: 0i32
+        sddl: move sddl
+        def: move model
+    })
+    if out_va != 0u64 {
+        let obj = ts_new_path_obj(mut state, CK_TS_RTASK, VOFF_TS_RTASK, full)
+        if obj == 0u64 { return E_OUTOFMEMORY }
+        let _ = guest_wr_u64(out_va, obj)
+    }
+    S_OK
+}
+
+priv fn ts_coll_find_item(state: OsAdmin2State, this_va: u64, idx_va: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(e) = ts_get_entry(state, this_va) else { return .None }
+    let .Some(paths) = state.ts.colls.get_view(e.data_id) else { return .None }
+    if ts_variant_to_index_0based(idx_va) is .Some(idx) {
+        if idx < paths.len() { return .Some(paths[idx].clone()) }
+        return .None
+    }
+    if ts_variant_to_opt_str(idx_va) is .Some(name) {
+        for i in 0u64..paths.len() {
+            let (_, leaf) = ts_split_parent_name(paths[i])
+            if eq_ci(leaf, name) { return .Some(paths[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn ts_com_enum_svc_fld(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let hr: i32 = match tok {
+        VT_TOK_TS_ENUM_NEXT => {
+            let celt = a.u32(1u64).to_u64()
+            let rgvar = a.r8
+            let fetched_va = a.r9
+            if rgvar == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(ed) = state.ts.enums.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let batch: Vec<u64> = []
+            let pos = ed.pos
+            while batch.len() < celt && pos < ed.items.len() {
+                batch.push(ed.items[pos])
+                pos += 1u64
+            }
+            state.ts.enums.insert(e.data_id, TsEnumData { items: move ed.items, pos })
+            for i in 0u64..batch.len() {
+                let p = batch[i]
+                let _ = com_add_ref_iface(mut state, p)
+                let dst = rgvar + i * 24u64
+                let _ = guest_zero(dst, 24u64)
+                let _ = guest_wr_u16(dst, TS_VT_DISPATCH)
+                let _ = guest_wr_u64(dst + 8u64, p)
+            }
+            if fetched_va != 0u64 { let _ = guest_wr_u32(fetched_va, batch.len().to_u32()) }
+            if batch.len() == celt { S_OK } else { S_FALSE }
+        }
+        VT_TOK_TS_ENUM_SKIP => {
+            let celt = a.u32(1u64).to_u64()
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(ed) = state.ts.enums.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let next = sat_add64(ed.pos, celt)
+            let len = ed.items.len()
+            let (new_pos, res) = if next <= len { (next, S_OK) } else { (len, S_FALSE) }
+            state.ts.enums.insert(e.data_id, TsEnumData { items: move ed.items, pos: new_pos })
+            res
+        }
+        VT_TOK_TS_ENUM_RESET => {
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(ed) = state.ts.enums.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            state.ts.enums.insert(e.data_id, TsEnumData { items: move ed.items, pos: 0u64 })
+            S_OK
+        }
+        VT_TOK_TS_ENUM_CLONE => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_POINTER) }
+            let .Some(ed) = state.ts.enums.get_view(e.data_id) else { return hresult_to_rax(E_POINTER) }
+            let cur = ed.pos
+            let items: Vec<u64> = Vec.with_capacity(ed.items.len())
+            for i in 0u64..ed.items.len() {
+                items.push(ed.items[i])
+            }
+            for i in 0u64..items.len() {
+                let _ = com_add_ref_iface(mut state, items[i])
+            }
+            let obj = ts_new_enum_obj(mut state, move items, cur)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            S_OK
+        }
+        VT_TOK_TS_SVC_GET_FOLDER => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let conn = if state.ts.services.get_view(e.data_id) is .Some(s) { s.connected } else { false }
+            if !conn { return hresult_to_rax(SCHED_E_NOT_CONNECTED) }
+            let rel = read_wide_z_opt(a.rdx, 2048u64) ?? "\\"
+            let full = ts_normalize_path("\\", rel)
+            if !state.ts.folders.contains(full) { return hresult_to_rax(HRESULT_PATH_NOT_FOUND) }
+            let obj = ts_new_path_obj(mut state, CK_TS_FLD, VOFF_TS_FLD, full)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_SVC_GET_RUNNING => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let conn = if state.ts.services.get_view(e.data_id) is .Some(s) { s.connected } else { false }
+            if !conn { SCHED_E_NOT_CONNECTED } else { E_NOTIMPL }
+        }
+        VT_TOK_TS_SVC_NEW_TASK => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            if a.u32(1u64) != 0u32 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let conn = if state.ts.services.get_view(e.data_id) is .Some(s) { s.connected } else { false }
+            if !conn { return hresult_to_rax(SCHED_E_NOT_CONNECTED) }
+            let def = ts_def_default()
+            let obj = ts_new_task_def_obj(mut state, move def)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_SVC_CONNECT => {
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let srv = ts_variant_to_opt_str(a.rdx) ?? ""
+            let usr = ts_variant_to_opt_str(a.r8) ?? (OsAdmin2Host.user_name() ?? "player")
+            let dom = ts_variant_to_opt_str(a.r9) ?? "LOCALHOST"
+            let server = if srv.is_empty() { "LOCALHOST" } else { move srv }
+            state.ts.services.insert(e.data_id, TsServiceData {
+                connected: true
+                server: move server
+                user: move usr
+                domain: move dom
+            })
+            S_OK
+        }
+        VT_TOK_TS_SVC_GET_CONNECTED => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let conn = if state.ts.services.get_view(e.data_id) is .Some(s) { s.connected } else { false }
+            let _ = guest_wr_u16(a.rdx, if conn { TS_VARIANT_TRUE } else { TS_VARIANT_FALSE })
+            S_OK
+        }
+        VT_TOK_TS_SVC_GET_SERVER | VT_TOK_TS_SVC_GET_USER | VT_TOK_TS_SVC_GET_DOMAIN => {
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(sv) = state.ts.services.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            if !sv.connected { return hresult_to_rax(SCHED_E_NOT_CONNECTED) }
+            let val = if tok == VT_TOK_TS_SVC_GET_SERVER { sv.server.clone() }
+                else if tok == VT_TOK_TS_SVC_GET_USER { sv.user.clone() }
+                else { sv.domain.clone() }
+            write_bstr_out(mut state, a.rdx, val)
+        }
+        VT_TOK_TS_SVC_GET_VERSION => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0x0001_0003u32)
+            S_OK
+        }
+        VT_TOK_TS_FLD_GET_NAME => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let (_, name) = ts_split_parent_name(p)
+            write_bstr_out(mut state, a.rdx, name)
+        }
+        VT_TOK_TS_FLD_GET_PATH => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            write_bstr_out(mut state, a.rdx, p)
+        }
+        VT_TOK_TS_FLD_GET_FOLDER => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let .Some(base) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(rel) = read_wide_z_opt(a.rdx, 2048u64) else { return hresult_to_rax(E_INVALIDARG) }
+            let full = ts_normalize_path(base, rel)
+            if !state.ts.folders.contains(full) { return hresult_to_rax(HRESULT_PATH_NOT_FOUND) }
+            let obj = ts_new_path_obj(mut state, CK_TS_FLD, VOFF_TS_FLD, full)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_FLD_GET_FOLDERS => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(parent) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let keys = state.ts.folders.keys_view()
+            let children: Vec<str> = []
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                if k != "\\" {
+                    let (par, _) = ts_split_parent_name(k)
+                    if par == parent { children.push(k.clone()) }
+                }
+            }
+            let sorted = sort_strings_ascii(move children)
+            let obj = ts_new_coll_obj(mut state, CK_TS_FCOLL, VOFF_TS_FCOLL, move sorted)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_FLD_CREATE_FOLDER => {
+            guest_wr_null_out(a.r9)
+            let .Some(base) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(rel) = read_wide_z_opt(a.rdx, 2048u64) else { return hresult_to_rax(E_INVALIDARG) }
+            let full = ts_normalize_path(base, rel)
+            let sddl = ts_variant_to_opt_str(a.r8) ?? ""
+            if state.ts.folders.contains(full) { return hresult_to_rax(HRESULT_ALREADY_EXISTS) }
+            let segs = full.split("\\")
+            let cur: str = ""
+            for i in 0u64..segs.len() {
+                if segs[i].is_empty() { continue }
+                cur.push("\\")
+                cur.push(segs[i])
+                if !state.ts.folders.contains(cur) {
+                    state.ts.folders.insert(cur.clone(), "")
+                }
+            }
+            state.ts.folders.insert(full.clone(), move sddl)
+            if a.r9 != 0u64 {
+                let obj = ts_new_path_obj(mut state, CK_TS_FLD, VOFF_TS_FLD, full)
+                if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+                let _ = guest_wr_u64(a.r9, obj)
+            }
+            S_OK
+        }
+        VT_TOK_TS_FLD_DELETE_FOLDER => {
+            let .Some(base) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(rel) = read_wide_z_opt(a.rdx, 2048u64) else { return hresult_to_rax(E_INVALIDARG) }
+            let full = ts_normalize_path(base, rel)
+            if full == "\\" { return hresult_to_rax(E_INVALIDARG) }
+            if state.ts.folders.remove(full).is_some() { S_OK } else { HRESULT_FILE_NOT_FOUND }
+        }
+        VT_TOK_TS_FLD_GET_TASK => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let .Some(base) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(rel) = read_wide_z_opt(a.rdx, 2048u64) else { return hresult_to_rax(E_INVALIDARG) }
+            let full = ts_normalize_path(base, rel)
+            if !state.ts.tasks.contains(full) { return hresult_to_rax(HRESULT_FILE_NOT_FOUND) }
+            let obj = ts_new_path_obj(mut state, CK_TS_RTASK, VOFF_TS_RTASK, full)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_FLD_GET_TASKS => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(parent) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let include_hidden = (a.i32(1u64) & 1i32) != 0i32
+            let keys = state.ts.tasks.keys_view()
+            let list: Vec<str> = []
+            for i in 0u64..keys.len() {
+                let k = keys[i]
+                let (par, _) = ts_split_parent_name(k)
+                if par == parent {
+                    if include_hidden {
+                        list.push(k.clone())
+                    } else if state.ts.tasks.get_view(k) is .Some(tv) {
+                        if !tv.def.settings.hidden { list.push(k.clone()) }
+                    }
+                }
+            }
+            let sorted = sort_strings_ascii(move list)
+            let obj = ts_new_coll_obj(mut state, CK_TS_RTCOLL, VOFF_TS_RTCOLL, move sorted)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_FLD_DELETE_TASK => {
+            let .Some(base) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(rel) = read_wide_z_opt(a.rdx, 2048u64) else { return hresult_to_rax(E_INVALIDARG) }
+            let full = ts_normalize_path(base, rel)
+            if state.ts.tasks.remove(full).is_some() { S_OK } else { HRESULT_FILE_NOT_FOUND }
+        }
+        VT_TOK_TS_FLD_REGISTER_TASK => {
+            let out_va = a.arg(8u64)
+            guest_wr_null_out(out_va)
+            let .Some(base) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(xml) = read_wide_z_opt(a.r8, 65536u64) else { return hresult_to_rax(E_INVALIDARG) }
+            let model = ts_def_default()
+            model.raw_xml = .Some(move xml)
+            ts_register_task_common(mut state, base, a.rdx, move model, a.i32(3u64), a.arg(7u64), out_va)
+        }
+        VT_TOK_TS_FLD_REGISTER_TASK_DEF => {
+            let out_va = a.arg(8u64)
+            guest_wr_null_out(out_va)
+            let .Some(base) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let p_def = a.r8
+            if p_def == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(de) = ts_get_entry(state, p_def) else { return hresult_to_rax(E_INVALIDARG) }
+            if de.kind != CK_TS_TDEF { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(slot) = state.ts.defs.get_view(de.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let model = ts_def_clone(slot.def)
+            ts_register_task_common(mut state, base, a.rdx, move model, a.i32(3u64), a.arg(7u64), out_va)
+        }
+        VT_TOK_TS_FLD_GET_SDDL => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let s = if state.ts.folders.get_view(p) is .Some(v) { v.to_owned() } else { "" }
+            write_bstr_out(mut state, a.r8, s)
+        }
+        VT_TOK_TS_FLD_SET_SDDL => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            if !state.ts.folders.contains(p) { return hresult_to_rax(HRESULT_PATH_NOT_FOUND) }
+            let s = read_wide_z_opt(a.rdx, 4096u64) ?? ""
+            state.ts.folders.insert(p, move s)
+            S_OK
+        }
+        VT_TOK_TS_FCOLL_COUNT => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let n = if state.ts.colls.get_view(e.data_id) is .Some(v) { v.len() } else { 0u64 }
+            let _ = guest_wr_u32(a.rdx, n.to_u32())
+            S_OK
+        }
+        VT_TOK_TS_FCOLL_ITEM => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let .Some(p) = ts_coll_find_item(state, a.rcx, a.rdx) else { return hresult_to_rax(DISP_E_BADINDEX) }
+            let obj = ts_new_path_obj(mut state, CK_TS_FLD, VOFF_TS_FLD, p)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_FCOLL_ENUM => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let paths = if state.ts.colls.get_view(e.data_id) is .Some(v) {
+                let c: Vec<str> = Vec.with_capacity(v.len())
+                for i in 0u64..v.len() { c.push(v[i].clone()) }
+                move c
+            } else { [] }
+            let items: Vec<u64> = Vec.with_capacity(paths.len())
+            for i in 0u64..paths.len() {
+                let o = ts_new_path_obj(mut state, CK_TS_FLD, VOFF_TS_FLD, paths[i].clone())
+                if o != 0u64 { items.push(o) }
+            }
+            let en = ts_new_enum_obj(mut state, move items, 0u64)
+            if en == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+    hresult_to_rax(hr)
+}
+
+priv fn ts_com_rtask_tdef_ri(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let hr: i32 = match tok {
+        VT_TOK_TS_RT_GET_NAME => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let (_, name) = ts_split_parent_name(p)
+            write_bstr_out(mut state, a.rdx, name)
+        }
+        VT_TOK_TS_RT_GET_PATH => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            write_bstr_out(mut state, a.rdx, p)
+        }
+        VT_TOK_TS_RT_GET_STATE => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let st = match state.ts.tasks.get_view(p) {
+                .Some(t) => if t.enabled { TASK_STATE_READY } else { TASK_STATE_DISABLED }
+                .None => TASK_STATE_UNKNOWN
+            }
+            let _ = guest_wr_u32(a.rdx, st.cast_unsigned())
+            S_OK
+        }
+        VT_TOK_TS_RT_GET_ENABLED => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let en = if state.ts.tasks.get_view(p) is .Some(t) { t.enabled } else { false }
+            let _ = guest_wr_u16(a.rdx, if en { TS_VARIANT_TRUE } else { TS_VARIANT_FALSE })
+            S_OK
+        }
+        VT_TOK_TS_RT_PUT_ENABLED => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(entry) = state.ts.tasks.remove(p) else { return hresult_to_rax(HRESULT_FILE_NOT_FOUND) }
+            let en = a.i16(1u64) != 0i16
+            let def = entry.def
+            def.settings.enabled = en
+            state.ts.tasks.insert(p, TsRegTaskEntry {
+                enabled: en
+                last_result: entry.last_result
+                sddl: move entry.sddl
+                def: move def
+            })
+            S_OK
+        }
+        VT_TOK_TS_RT_GET_LAST_RESULT => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let res = if state.ts.tasks.get_view(p) is .Some(t) { t.last_result } else { 0i32 }
+            let _ = guest_wr_u32(a.rdx, res.cast_unsigned())
+            S_OK
+        }
+        VT_TOK_TS_RT_GET_MISSED => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            S_OK
+        }
+        VT_TOK_TS_RT_GET_DEF => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.rdx)
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(t) = state.ts.tasks.get_view(p) else { return hresult_to_rax(HRESULT_FILE_NOT_FOUND) }
+            let model = ts_def_clone(t.def)
+            let obj = ts_new_task_def_obj(mut state, move model)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            S_OK
+        }
+        VT_TOK_TS_RT_GET_XML => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(t) = state.ts.tasks.get_view(p) else { return hresult_to_rax(HRESULT_FILE_NOT_FOUND) }
+            let xml = ts_def_to_xml(t.def)
+            write_bstr_out(mut state, a.rdx, xml)
+        }
+        VT_TOK_TS_RT_GET_SDDL => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let s = if state.ts.tasks.get_view(p) is .Some(t) { t.sddl.clone() } else { "" }
+            write_bstr_out(mut state, a.r8, s)
+        }
+        VT_TOK_TS_RT_SET_SDDL => {
+            let .Some(p) = ts_get_path(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(entry) = state.ts.tasks.remove(p) else { return hresult_to_rax(HRESULT_FILE_NOT_FOUND) }
+            let s = read_wide_z_opt(a.rdx, 4096u64) ?? ""
+            state.ts.tasks.insert(p, TsRegTaskEntry {
+                enabled: entry.enabled
+                last_result: entry.last_result
+                sddl: move s
+                def: move entry.def
+            })
+            S_OK
+        }
+        VT_TOK_TS_RT_STOP => S_OK
+        VT_TOK_TS_RTCOLL_COUNT => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let n = if state.ts.colls.get_view(e.data_id) is .Some(v) { v.len() } else { 0u64 }
+            let _ = guest_wr_u32(a.rdx, n.to_u32())
+            S_OK
+        }
+        VT_TOK_TS_RTCOLL_ITEM => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let .Some(p) = ts_coll_find_item(state, a.rcx, a.rdx) else { return hresult_to_rax(DISP_E_BADINDEX) }
+            let obj = ts_new_path_obj(mut state, CK_TS_RTASK, VOFF_TS_RTASK, p)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_RTCOLL_ENUM => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let paths = if state.ts.colls.get_view(e.data_id) is .Some(v) {
+                let c: Vec<str> = Vec.with_capacity(v.len())
+                for i in 0u64..v.len() { c.push(v[i].clone()) }
+                move c
+            } else { [] }
+            let items: Vec<u64> = Vec.with_capacity(paths.len())
+            for i in 0u64..paths.len() {
+                let o = ts_new_path_obj(mut state, CK_TS_RTASK, VOFF_TS_RTASK, paths[i].clone())
+                if o != 0u64 { items.push(o) }
+            }
+            let en = ts_new_enum_obj(mut state, move items, 0u64)
+            if en == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, en)
+            S_OK
+        }
+        VT_TOK_TS_TD_GET_REGINFO | VT_TOK_TS_TD_GET_TRIGGERS | VT_TOK_TS_TD_GET_SETTINGS
+            | VT_TOK_TS_TD_GET_PRINCIPAL | VT_TOK_TS_TD_GET_ACTIONS => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let (kind, voff) = if tok == VT_TOK_TS_TD_GET_REGINFO { (CK_TS_REGINFO, VOFF_TS_REGINFO) }
+                else if tok == VT_TOK_TS_TD_GET_TRIGGERS { (CK_TS_TCOLL, VOFF_TS_TCOLL) }
+                else if tok == VT_TOK_TS_TD_GET_SETTINGS { (CK_TS_SETTINGS, VOFF_TS_SETTINGS) }
+                else if tok == VT_TOK_TS_TD_GET_PRINCIPAL { (CK_TS_PRINCIPAL, VOFF_TS_PRINCIPAL) }
+                else { (CK_TS_ACOLL, VOFF_TS_ACOLL) }
+            let obj = ts_alloc_def_iface(mut state, kind, voff, e.data_id, 0u64, 0i32)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, obj)
+            S_OK
+        }
+        VT_TOK_TS_TD_GET_DATA => {
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let s = if state.ts.defs.get_view(e.data_id) is .Some(sl) { sl.def.data.clone() } else { "" }
+            write_bstr_out(mut state, a.rdx, s)
+        }
+        VT_TOK_TS_TD_PUT_DATA => {
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            d.data = read_wide_z_opt(a.rdx, 4096u64) ?? ""
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_TD_GET_XML => {
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let xml = if state.ts.defs.get_view(e.data_id) is .Some(sl) { ts_def_to_xml(sl.def) } else { "" }
+            write_bstr_out(mut state, a.rdx, xml)
+        }
+        VT_TOK_TS_TD_PUT_XML => {
+            let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(s) = read_wide_z_opt(a.rdx, 65536u64) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            d.raw_xml = .Some(move s)
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        _ => ts_com_reginfo(mut state, tok, a)
+    }
+    hresult_to_rax(hr)
+}
+
+priv fn ts_com_reginfo(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> i32 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(e) = ts_get_entry(state, a.rcx) else { return E_INVALIDARG }
+    if tok == VT_TOK_TS_RI_GET_DESC || tok == VT_TOK_TS_RI_GET_AUTHOR
+        || tok == VT_TOK_TS_RI_GET_VERSION || tok == VT_TOK_TS_RI_GET_DATE
+        || tok == VT_TOK_TS_RI_GET_DOC || tok == VT_TOK_TS_RI_GET_URI
+        || tok == VT_TOK_TS_RI_GET_SOURCE {
+        let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return E_INVALIDARG }
+        let val = match tok {
+            VT_TOK_TS_RI_GET_DESC => sl.def.reg_info.description.clone()
+            VT_TOK_TS_RI_GET_AUTHOR => sl.def.reg_info.author.clone()
+            VT_TOK_TS_RI_GET_VERSION => sl.def.reg_info.version.clone()
+            VT_TOK_TS_RI_GET_DATE => sl.def.reg_info.date.clone()
+            VT_TOK_TS_RI_GET_DOC => sl.def.reg_info.documentation.clone()
+            VT_TOK_TS_RI_GET_URI => sl.def.reg_info.uri.clone()
+            _ => sl.def.reg_info.source.clone()
+        }
+        return write_bstr_out(mut state, a.rdx, val)
+    }
+    let .Some(sl) = state.ts.defs.remove(e.data_id) else { return E_INVALIDARG }
+    let s = read_wide_z_opt(a.rdx, 4096u64) ?? ""
+    let d = sl.def
+    let hr: i32 = match tok {
+        VT_TOK_TS_RI_PUT_DESC => {
+            d.reg_info.description = move s
+            S_OK
+        }
+        VT_TOK_TS_RI_PUT_AUTHOR => {
+            d.reg_info.author = move s
+            S_OK
+        }
+        VT_TOK_TS_RI_PUT_VERSION => {
+            d.reg_info.version = move s
+            S_OK
+        }
+        VT_TOK_TS_RI_PUT_DATE => {
+            d.reg_info.date = move s
+            S_OK
+        }
+        VT_TOK_TS_RI_PUT_DOC => {
+            d.reg_info.documentation = move s
+            S_OK
+        }
+        VT_TOK_TS_RI_PUT_URI => {
+            d.reg_info.uri = move s
+            S_OK
+        }
+        VT_TOK_TS_RI_PUT_SOURCE => {
+            d.reg_info.source = move s
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+    state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+    hr
+}
+
+priv fn ts_remove_action_at(xs: Vec<TsAction>, idx: u64) -> Vec<TsAction> {
+    let out: Vec<TsAction> = Vec.with_capacity(sat_sub64(xs.len(), 1u64))
+    for i in 0u64..xs.len() {
+        if i == idx { continue }
+        out.push(TsAction {
+            id: xs[i].id.clone()
+            action_type: xs[i].action_type
+            path: xs[i].path.clone()
+            arguments: xs[i].arguments.clone()
+            working_dir: xs[i].working_dir.clone()
+        })
+    }
+    move out
+}
+
+priv fn ts_remove_trigger_at(xs: Vec<TsTrigger>, idx: u64) -> Vec<TsTrigger> {
+    let out: Vec<TsTrigger> = Vec.with_capacity(sat_sub64(xs.len(), 1u64))
+    for i in 0u64..xs.len() {
+        if i == idx { continue }
+        out.push(TsTrigger {
+            trigger_type: xs[i].trigger_type
+            id: xs[i].id.clone()
+            start_boundary: xs[i].start_boundary.clone()
+            end_boundary: xs[i].end_boundary.clone()
+            enabled: xs[i].enabled
+        })
+    }
+    move out
+}
+
+priv fn ts_com_settings_act_trig(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
+    let hr: i32 = match tok {
+        VT_TOK_TS_SET_GET_START_AVAIL | VT_TOK_TS_SET_GET_ENABLED | VT_TOK_TS_SET_GET_HIDDEN => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let v = if tok == VT_TOK_TS_SET_GET_START_AVAIL { sl.def.settings.start_when_available }
+                else if tok == VT_TOK_TS_SET_GET_ENABLED { sl.def.settings.enabled }
+                else { sl.def.settings.hidden }
+            let _ = guest_wr_u16(a.rdx, if v { TS_VARIANT_TRUE } else { TS_VARIANT_FALSE })
+            S_OK
+        }
+        VT_TOK_TS_SET_PUT_START_AVAIL | VT_TOK_TS_SET_PUT_ENABLED | VT_TOK_TS_SET_PUT_HIDDEN => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let v = a.i16(1u64) != 0i16
+            let d = sl.def
+            if tok == VT_TOK_TS_SET_PUT_START_AVAIL { d.settings.start_when_available = v }
+            else if tok == VT_TOK_TS_SET_PUT_ENABLED { d.settings.enabled = v }
+            else { d.settings.hidden = v }
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_SET_GET_PRIORITY => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, sl.def.settings.priority.cast_unsigned())
+            S_OK
+        }
+        VT_TOK_TS_SET_PUT_PRIORITY => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            d.settings.priority = a.i32(1u64)
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_PR_GET_ID | VT_TOK_TS_PR_GET_USERID => {
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let s = if tok == VT_TOK_TS_PR_GET_ID { sl.def.principal.id.clone() } else { sl.def.principal.user_id.clone() }
+            write_bstr_out(mut state, a.rdx, s)
+        }
+        VT_TOK_TS_PR_PUT_ID | VT_TOK_TS_PR_PUT_USERID => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let s = read_wide_z_opt(a.rdx, 1024u64) ?? ""
+            let d = sl.def
+            if tok == VT_TOK_TS_PR_PUT_ID { d.principal.id = move s } else { d.principal.user_id = move s }
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_PR_GET_LOGON | VT_TOK_TS_PR_GET_RUNLEVEL => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let v = if tok == VT_TOK_TS_PR_GET_LOGON { sl.def.principal.logon_type } else { sl.def.principal.run_level }
+            let _ = guest_wr_u32(a.rdx, v.cast_unsigned())
+            S_OK
+        }
+        VT_TOK_TS_PR_PUT_LOGON | VT_TOK_TS_PR_PUT_RUNLEVEL => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            let v = a.i32(1u64)
+            if tok == VT_TOK_TS_PR_PUT_LOGON { d.principal.logon_type = v } else { d.principal.run_level = v }
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_AC_COUNT => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, sl.def.actions.len().to_u32())
+            S_OK
+        }
+        VT_TOK_TS_AC_ITEM => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let idx1 = a.i32(1u64)
+            if idx1 < 1i32 { return hresult_to_rax(E_INVALIDARG) }
+            let idx = (idx1 - 1i32).to_u64()
+            let len = if state.ts.defs.get_view(e.data_id) is .Some(sl) { sl.def.actions.len() } else { 0u64 }
+            if idx >= len { return hresult_to_rax(E_INVALIDARG) }
+            let obj = ts_alloc_def_iface(mut state, CK_TS_ACTION, VOFF_TS_ACTION, e.data_id, idx, TASK_ACTION_EXEC)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_AC_CREATE => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            if a.i32(1u64) != TASK_ACTION_EXEC { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            let idx = d.actions.len()
+            d.actions.push(TsAction {})
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            let obj = ts_alloc_def_iface(mut state, CK_TS_ACTION, VOFF_TS_ACTION, e.data_id, idx, TASK_ACTION_EXEC)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_AC_REMOVE => {
+            let .Some(idx) = ts_variant_to_index_0based(a.rdx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            let res: i32 = if idx < d.actions.len() {
+                d.actions = ts_remove_action_at(d.actions, idx)
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            res
+        }
+        VT_TOK_TS_AC_CLEAR => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            d.actions.clear()
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_AC_GET_CTX => {
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            write_bstr_out(mut state, a.rdx, sl.def.actions_context.clone())
+        }
+        VT_TOK_TS_AC_PUT_CTX => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            d.actions_context = read_wide_z_opt(a.rdx, 1024u64) ?? ""
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_ACT_GET_ID | VT_TOK_TS_ACT_GET_PATH | VT_TOK_TS_ACT_GET_ARGS | VT_TOK_TS_ACT_GET_WORKDIR => {
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let s = if e.sub_idx < sl.def.actions.len() {
+                if tok == VT_TOK_TS_ACT_GET_ID { sl.def.actions[e.sub_idx].id.clone() }
+                else if tok == VT_TOK_TS_ACT_GET_PATH { sl.def.actions[e.sub_idx].path.clone() }
+                else if tok == VT_TOK_TS_ACT_GET_ARGS { sl.def.actions[e.sub_idx].arguments.clone() }
+                else { sl.def.actions[e.sub_idx].working_dir.clone() }
+            } else { "" }
+            write_bstr_out(mut state, a.rdx, s)
+        }
+        VT_TOK_TS_ACT_PUT_ID | VT_TOK_TS_ACT_PUT_PATH | VT_TOK_TS_ACT_PUT_ARGS | VT_TOK_TS_ACT_PUT_WORKDIR => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let max_u = if tok == VT_TOK_TS_ACT_PUT_ID { 1024u64 } else { 4096u64 }
+            let s = read_wide_z_opt(a.rdx, max_u) ?? ""
+            let d = sl.def
+            if e.sub_idx < d.actions.len() {
+                if tok == VT_TOK_TS_ACT_PUT_ID { d.actions[e.sub_idx].id = move s }
+                else if tok == VT_TOK_TS_ACT_PUT_PATH { d.actions[e.sub_idx].path = move s }
+                else if tok == VT_TOK_TS_ACT_PUT_ARGS { d.actions[e.sub_idx].arguments = move s }
+                else { d.actions[e.sub_idx].working_dir = move s }
+            }
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_ACT_GET_TYPE => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let ty = if e.sub_idx < sl.def.actions.len() { sl.def.actions[e.sub_idx].action_type } else { TASK_ACTION_EXEC }
+            let _ = guest_wr_u32(a.rdx, ty.cast_unsigned())
+            S_OK
+        }
+        VT_TOK_TS_TC_COUNT => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, sl.def.triggers.len().to_u32())
+            S_OK
+        }
+        VT_TOK_TS_TC_ITEM => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let idx1 = a.i32(1u64)
+            if idx1 < 1i32 { return hresult_to_rax(E_INVALIDARG) }
+            let idx = (idx1 - 1i32).to_u64()
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            if idx >= sl.def.triggers.len() { return hresult_to_rax(E_INVALIDARG) }
+            let ty = sl.def.triggers[idx].trigger_type
+            let obj = ts_alloc_def_iface(mut state, CK_TS_TRIGGER, VOFF_TS_TRIGGER, e.data_id, idx, ty)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_TC_CREATE => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            let ty = a.i32(1u64)
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            let idx = d.triggers.len()
+            d.triggers.push(TsTrigger { trigger_type: ty, id: "", start_boundary: "", end_boundary: "", enabled: true })
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            let obj = ts_alloc_def_iface(mut state, CK_TS_TRIGGER, VOFF_TS_TRIGGER, e.data_id, idx, ty)
+            if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, obj)
+            S_OK
+        }
+        VT_TOK_TS_TC_REMOVE => {
+            let .Some(idx) = ts_variant_to_index_0based(a.rdx) else { return hresult_to_rax(E_INVALIDARG) }
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            let res: i32 = if idx < d.triggers.len() {
+                d.triggers = ts_remove_trigger_at(d.triggers, idx)
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            res
+        }
+        VT_TOK_TS_TC_CLEAR => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let d = sl.def
+            d.triggers.clear()
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_TR_GET_TYPE => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, e.extra.cast_unsigned())
+            S_OK
+        }
+        VT_TOK_TS_TR_GET_ID | VT_TOK_TS_TR_GET_START | VT_TOK_TS_TR_GET_END => {
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let s = if e.sub_idx < sl.def.triggers.len() {
+                if tok == VT_TOK_TS_TR_GET_ID { sl.def.triggers[e.sub_idx].id.clone() }
+                else if tok == VT_TOK_TS_TR_GET_START { sl.def.triggers[e.sub_idx].start_boundary.clone() }
+                else { sl.def.triggers[e.sub_idx].end_boundary.clone() }
+            } else { "" }
+            write_bstr_out(mut state, a.rdx, s)
+        }
+        VT_TOK_TS_TR_PUT_ID | VT_TOK_TS_TR_PUT_START | VT_TOK_TS_TR_PUT_END => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let s = read_wide_z_opt(a.rdx, 1024u64) ?? ""
+            let d = sl.def
+            if e.sub_idx < d.triggers.len() {
+                if tok == VT_TOK_TS_TR_PUT_ID { d.triggers[e.sub_idx].id = move s }
+                else if tok == VT_TOK_TS_TR_PUT_START { d.triggers[e.sub_idx].start_boundary = move s }
+                else { d.triggers[e.sub_idx].end_boundary = move s }
+            }
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        VT_TOK_TS_TR_GET_ENABLED => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(sl) = state.ts.defs.get_view(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let en = e.sub_idx < sl.def.triggers.len() && sl.def.triggers[e.sub_idx].enabled
+            let _ = guest_wr_u16(a.rdx, if en { TS_VARIANT_TRUE } else { TS_VARIANT_FALSE })
+            S_OK
+        }
+        VT_TOK_TS_TR_PUT_ENABLED => {
+            let .Some(sl) = state.ts.defs.remove(e.data_id) else { return hresult_to_rax(E_INVALIDARG) }
+            let v = a.i16(1u64) != 0i16
+            let d = sl.def
+            if e.sub_idx < d.triggers.len() { d.triggers[e.sub_idx].enabled = v }
+            state.ts.defs.insert(e.data_id, TsDefSlot { refs: sl.refs, def: move d })
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+    hresult_to_rax(hr)
+}

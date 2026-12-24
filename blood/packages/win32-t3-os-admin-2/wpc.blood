@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wpc.rs.
+// Ported from Wine 11.23 dlls/wpc/ (LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `wpc.dll`: Windows Parental Controls COM server (`CLSID_WindowsParentalControls`,
+/// `IWindowsParentalControlsCore`, `IWindowsParentalControls`, `IWPCSettings`,
+/// `IWPCGamesSettings`, `IWPCWebSettings`).
+namespace win32_t3_os_admin_2
+
+pub const WPCFLAG_WPC_VISIBLE: i32 = 0i32
+pub const WPCFLAG_WPC_HIDDEN: i32 = 1i32
+pub const WPCFLAG_NO_RESTRICTION: u32 = 0u32
+pub const WPCFLAG_WEB_SETTING_NOTBLOCKED: u32 = 0u32
+
+priv fn wpc_create_settings(mut state: OsAdmin2State, kind: u32, voff: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let obj = com_alloc_single(mut state, kind, voff, 0u32, 0u64, 0i32)
+    if obj != 0u64 {
+        state.wpc_live_objects = wrap_add32(state.wpc_live_objects, 1u32)
+    }
+    obj
+}
+
+priv fn wpc_cf_create_instance(
+    mut state: OsAdmin2State,
+    this_va: u64,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    if com_lookup(state, this_va).is_none() { return E_INVALIDARG }
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    let obj = com_alloc_single(mut state, CK_WPC, VOFF_WPC, 0u32, 0u64, 0i32)
+    if obj == 0u64 { return E_OUTOFMEMORY }
+    state.wpc_live_objects = wrap_add32(state.wpc_live_objects, 1u32)
+    let hr = com_qi_iface(mut state, obj, riid_va, ppv_va)
+    let _ = com_release_iface(mut state, obj)
+    hr
+}
+
+priv fn wpc_cf_lock_server(mut state: OsAdmin2State, lock: i32) -> i32 {
+    if lock != 0i32 {
+        state.wpc_server_locks = wrap_add32(state.wpc_server_locks, 1u32)
+    } else {
+        state.wpc_server_locks = sat_sub32(state.wpc_server_locks, 1u32)
+    }
+    S_OK
+}
+
+priv fn wpc_dll_get_class_object(
+    mut state: OsAdmin2State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null_out(ppv_va)
+    let .Some(clsid) = guest_read_guid(rclsid_va) else { return E_INVALIDARG }
+    if clsid != CLSID_WINDOWSPARENTALCONTROLS { return CLASS_E_CLASSNOTAVAILABLE }
+    let cf = com_alloc_single(mut state, CK_WPC_CF, VOFF_CF, 0u32, 0u64, 0i32)
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    state.wpc_live_objects = wrap_add32(state.wpc_live_objects, 1u32)
+    let hr = com_qi_iface(mut state, cf, riid_va, ppv_va)
+    let _ = com_release_iface(mut state, cf)
+    hr
+}
+
+priv fn wpc_dll_can_unload_now(state: OsAdmin2State) -> i32 {
+    if state.wpc_live_objects == 0u32 && state.wpc_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn wpc_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    match rel_id {
+        0u32 => .Some(hresult_to_rax(E_NOTIMPL)) // ApplyParentalControlsW
+        1u32 => .Some(hresult_to_rax(wpc_dll_can_unload_now(state))) // DllCanUnloadNow
+        2u32 => .Some(hresult_to_rax(wpc_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8))) // DllGetClassObject
+        3u32 | 4u32 => .Some(hresult_to_rax(S_OK)) // DllRegisterServer / DllUnregisterServer
+        _ => .None
+    }
+}
+
+priv fn wpc_dispatch_com(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match tok {
+        VT_TOK_WPC_GET_VISIBILITY => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, WPCFLAG_WPC_HIDDEN.cast_unsigned())
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_WPC_GET_USER_SETTINGS => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            let p = wpc_create_settings(mut state, CK_WPC_SET_USER, VOFF_WPC_SET_USER)
+            if p == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, p)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_WPC_GET_WEB_SETTINGS => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            let p = wpc_create_settings(mut state, CK_WPC_SET_WEB, VOFF_WPC_SET_WEB)
+            if p == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, p)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_WPC_GET_WEB_FILTER_INFO => {
+            if a.rdx != 0u64 { let _ = guest_write_guid(a.rdx, port_bytes.Guid.nil()) }
+            guest_wr_null_out(a.r8)
+            hresult_to_rax(E_NOTIMPL)
+        }
+        VT_TOK_WPC_GET_GAMES_SETTINGS => {
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(a.r8)
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            let p = wpc_create_settings(mut state, CK_WPC_SET_GAMES, VOFF_WPC_SET_GAMES)
+            if p == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, p)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_WPC_SET_IS_LOGGING_REQUIRED => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_WPC_SET_GET_LAST_CHANGE_TIME => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            // SYSTEMTIME: 2020-01-01 (Wednesday = 3) 00:00:00.000
+            let _ = guest_wr_u16(a.rdx, 2020u16)
+            let _ = guest_wr_u16(a.rdx + 2u64, 1u16)
+            let _ = guest_wr_u16(a.rdx + 4u64, 3u16)
+            let _ = guest_wr_u16(a.rdx + 6u64, 1u16)
+            let _ = guest_wr_u16(a.rdx + 8u64, 0u16)
+            let _ = guest_wr_u16(a.rdx + 10u64, 0u16)
+            let _ = guest_wr_u16(a.rdx + 12u64, 0u16)
+            let _ = guest_wr_u16(a.rdx + 14u64, 0u16)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_WPC_SET_GET_RESTRICTIONS => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, WPCFLAG_NO_RESTRICTION)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_WPC_GAMES_IS_BLOCKED => {
+            // Win64 ABI passes 16-byte GUID by hidden pointer in rdx; pdwReasons is in r8.
+            if a.r8 == 0u64 { return hresult_to_rax(E_POINTER) }
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.r8, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_WPC_WEB_GET_SETTINGS => {
+            if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
+            if com_lookup(state, a.rcx).is_none() { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, WPCFLAG_WEB_SETTING_NOTBLOCKED)
+            hresult_to_rax(S_OK)
+        }
+        VT_TOK_WPC_WEB_REQUEST_URL_OVERRIDE => {
+            let pf_changed = a.arg(5u64)
+            if pf_changed != 0u64 { let _ = guest_wr_u32(pf_changed, 0u32) }
+            hresult_to_rax(E_NOTIMPL)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}

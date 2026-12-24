@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{advpack,hvsimanagementapi,msimsg,
+// rstrtmgr,sas,sfc_os,sxs,taskschd,tzres,version,w32skrnl,winbrand,wow64,wpc,
+// wtsapi32,wuaueng}.rs.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Caller-owned package state (`OsAdmin2State`) with infallible `new()`,
+/// idempotent `destroy()` / `destroy_with_host()`, zero global/TLS slots,
+/// lazy private `GuestHeap` fallback tracking, `data_exports()`,
+/// `ensure_data_exports()`, and fallback-free helpers.
+namespace win32_t3_os_admin_2
+
+@derive(Copy, Eq, Show)
+priv struct ComObjEntry {
+    kind: u32
+    refs: u32
+    base_va: u64
+    faces: u32
+    data_id: u32
+    sub_idx: u64
+    extra: i32
+}
+
+@derive(Eq, Show)
+priv struct PendingVerTemp {
+    dest_upper: str
+    stamp: FileStamp
+    path: str
+}
+
+/// Caller-owned state for `win32_t3_os_admin_2` (slot `0xB6`).
+pub struct OsAdmin2State {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv data_page_va: u64
+    priv data_page_len: u64
+    priv task_ptrs: Map<u64, u64>
+    priv local_bstrs: Map<u64, u64>
+    priv local_hstrings: Map<u64, str>
+    priv next_id: u32
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv destroyed: bool
+
+    // Shared COM face tables (`hvsi`, `wpc`, `sxs`, `taskschd`)
+    priv com_objs: Map<u32, ComObjEntry>
+    priv com_faces: Map<u64, u32>
+    priv hvsi_live_objects: u32
+    priv wpc_live_objects: u32
+    priv wpc_server_locks: u32
+    priv sxs_names: Map<u32, SxsAssemblyNameData>
+
+    // Substates
+    priv sas_call_count: u64
+    priv rm: RmState
+    priv sfc: SfcState
+    priv ts: TaskSchdState
+    priv version_pending: Map<str, PendingVerTemp>
+    priv w32s: W32sState
+    priv wow64: Wow64State
+    priv wts: WtsState
+    priv advpack: AdvpackState
+}
+
+/// Construct a fresh, infallible `OsAdmin2State` (all allocations are lazy).
+pub fn OsAdmin2State.new() -> OsAdmin2State {
+    OsAdmin2State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `OsAdmin2State` bound to custom `(base, stride)`.
+pub fn OsAdmin2State.with_dispatch_base(base: u64, stride: u64) -> OsAdmin2State {
+    OsAdmin2State {
+        heaps: []
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        data_page_va: 0u64
+        data_page_len: 0u64
+        task_ptrs: Map.new()
+        local_bstrs: Map.new()
+        local_hstrings: Map.new()
+        next_id: 1u32
+        dispatch_base: base
+        dispatch_stride: stride
+        destroyed: false
+        com_objs: Map.new()
+        com_faces: Map.new()
+        hvsi_live_objects: 0u32
+        wpc_live_objects: 0u32
+        wpc_server_locks: 0u32
+        sxs_names: Map.new()
+        sas_call_count: 0u64
+        rm: rm_state_empty()
+        sfc: sfc_state_empty()
+        ts: ts_state_empty()
+        version_pending: Map.new()
+        w32s: w32s_state_empty()
+        wow64: wow64_state_empty()
+        wts: wts_state_empty()
+        advpack: advpack_state_empty()
+    }
+}
+
+/// Package-level constructor alias for `OsAdmin2State.new()`.
+pub fn new() -> OsAdmin2State {
+    OsAdmin2State.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn OsAdmin2State.is_destroyed(state: OsAdmin2State) -> bool {
+    state.destroyed
+}
+
+/// Idempotently tear down `state` using the default `OsAdmin2Host.Unavailable` layer.
+pub fn OsAdmin2State.destroy(mut state: OsAdmin2State) needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin2Host.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently release reserved/private heaps, unmap the sealed `PROT_READ`
+/// COM vtable page and the `PROT_RW` `w32skrnl.dll` data page, clear all
+/// substate tables, and destroy the private `GuestHeap`.
+pub fn OsAdmin2State.destroy_with_host(mut state: OsAdmin2State) needs {
+    port_guest_mem.GuestMemSys, OsAdmin2Host
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    // Release Restart Manager reserved heap (if created via host).
+    if state.rm.reserved_host_heap != 0u64 {
+        let h = state.rm.reserved_host_heap
+        state.rm.reserved_host_heap = 0u64
+        let _ = OsAdmin2Host.heap_destroy(h)
+    }
+    if state.rm.reserved_local_heap.len() > 0u64 {
+        while state.rm.reserved_local_heap.len() > 0u64 {
+            if (try state.rm.reserved_local_heap.pop()) is .Ok(lh) {
+                let _ = (try lh.destroy()).is_ok()
+            }
+        }
+    }
+
+    // Release local `w32skrnl` heaps created when host was unavailable.
+    while state.w32s.local_heaps.len() > 0u64 {
+        if (try state.w32s.local_heaps.pop()) is .Ok(slot) {
+            if slot.alive {
+                let _ = (try slot.heap.destroy()).is_ok()
+            }
+        }
+    }
+
+    state.com_objs.clear()
+    state.com_faces.clear()
+    state.hvsi_live_objects = 0u32
+    state.wpc_live_objects = 0u32
+    state.wpc_server_locks = 0u32
+    state.sxs_names.clear()
+    state.rm = rm_state_empty()
+    state.sfc = sfc_state_empty()
+    state.ts = ts_state_empty()
+    state.version_pending.clear()
+    state.w32s = w32s_state_empty()
+    state.wow64 = wow64_state_empty()
+    state.wts = wts_state_empty()
+    state.advpack = advpack_state_empty()
+    state.task_ptrs.clear()
+    state.local_bstrs.clear()
+    state.local_hstrings.clear()
+
+    if state.vtbl_page_va != 0u64 {
+        let p = state.vtbl_page_va
+        let len = state.vtbl_page_len
+        state.vtbl_page_va = 0u64
+        state.vtbl_page_len = 0u64
+        let _ = (try port_guest_mem.vm_free(p, len)).is_ok()
+    }
+    if state.data_page_va != 0u64 {
+        let p = state.data_page_va
+        let len = state.data_page_len
+        state.data_page_va = 0u64
+        state.data_page_len = 0u64
+        let _ = (try port_guest_mem.vm_free(p, len)).is_ok()
+    }
+    while state.heaps.len() > 0u64 {
+        if (try state.heaps.pop()) is .Ok(h) {
+            let _ = (try h.destroy()).is_ok()
+        }
+    }
+}
+
+/// Return the `2` `w32skrnl.dll` `.DataPtr` exports (`WIN32SYSDLL` @21,
+/// `_lmaUserBase` @272) once initialized (empty before `ensure_data_exports`
+/// or after `.destroy()`).
+pub fn data_exports(state: OsAdmin2State) -> Vec<OsAdmin2DataExport> {
+    if state.destroyed || state.data_page_va == 0u64 {
+        return []
+    }
+    let page = state.data_page_va
+    let out: Vec<OsAdmin2DataExport> = Vec.with_capacity(DATA_EXPORT_COUNT)
+    out.push(OsAdmin2DataExport {
+        dll: DLL_W32SKRNL
+        name: "WIN32SYSDLL"
+        ordinal: .Some(21u16)
+        va: page
+        size: 8u64
+    })
+    out.push(OsAdmin2DataExport {
+        dll: DLL_W32SKRNL
+        name: "_lmaUserBase"
+        ordinal: .Some(272u16)
+        va: page + 8u64
+        size: 8u64
+    })
+    move out
+}
+
+/// Lazily allocate the `PROT_RW` data page for `w32skrnl.dll` and return both
+/// `.DataPtr` descriptors (`WIN32SYSDLL` @21 = `0`, `_lmaUserBase` @272 = `0x0001_0000`).
+pub fn ensure_data_exports(mut state: OsAdmin2State) -> Vec<OsAdmin2DataExport> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_data_page(mut state) { return [] }
+    data_exports(state)
+}
+
+/// Free a pointer returned by the private `GuestHeap` fallback.
+pub fn try_free_alloc(mut state: OsAdmin2State, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Free a BSTR payload pointer returned by the private `GuestHeap` fallback.
+pub fn try_free_bstr(mut state: OsAdmin2State, bstr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if bstr == 0u64 || state.destroyed { return false }
+    if state.local_bstrs.remove(bstr) is .Some(base) {
+        priv_free(mut state, base)
+        return true
+    }
+    false
+}
+
+/// Free an HSTRING returned by the private `GuestHeap` fallback.
+pub fn try_free_hstring(mut state: OsAdmin2State, h: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h == 0u64 || state.destroyed { return false }
+    if state.local_hstrings.remove(h).is_some() {
+        priv_free(mut state, h)
+        return true
+    }
+    false
+}
+
+/// Return the requested byte size if `ptr` is a live private fallback allocation.
+pub fn owns_task_alloc(state: OsAdmin2State, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 || state.destroyed { return .None }
+    state.task_ptrs.lookup(ptr)
+}
+
+/// Return the number of `sas.dll!SendSAS` calls recorded on `state`.
+pub fn sas_call_count(state: OsAdmin2State) -> u64 {
+    state.sas_call_count
+}
