@@ -1,0 +1,795 @@
+/// Clean-room MIT/Apache-2.0 legacy `std::basic_string<char>` (VC60 COW and
+/// VC80/90 SSO), `std::allocator<unsigned short>`, and `std::complex<{float,
+/// double,long double}>` (all 33 `msvcp90.exports` entries plus `pow(z, T)`,
+/// `sin(z)`, `arg(z)`, and VC6 alternate decorations).
+///
+/// On Win64 MSVC ABI, `long double` is 64-bit IEEE-754 `double`, and every
+/// `std::complex<T>` value return (including 8-byte `complex<float>`, which
+/// has user-defined constructors) uses a hidden sret pointer in `RCX` and
+/// returns `RCX` in `RAX`. Scalar returns (`real`, `imag`, `abs`, `_Fabs`,
+/// `arg`) are delivered in `XMM0`.
+namespace win32_msvcp
+
+// ---------------------------------------------------------------------------
+// Legacy `std::basic_string<char>` (VC60 32 B COW; VC80/90 40 B SSO)
+// ---------------------------------------------------------------------------
+
+/// Maximum supported string length before throwing `std::length_error`.
+pub const BSTR_MAX_SIZE: u64 = 0x7FFF_FFFEu64
+priv const BSTR_SSO_CAP: u64 = 15u64
+priv const BSTR_VC6_SIZE: u64 = 32u64
+priv const BSTR_VC8_SIZE: u64 = 40u64
+
+priv fn bstr_init_empty(s_va: u64, ver: u8) needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 { return }
+    if ver == 60 {
+        let _ = guest_zero(s_va, BSTR_VC6_SIZE)
+    } else {
+        let _ = guest_zero(s_va, BSTR_VC8_SIZE)
+        let _ = guest_write_u64(s_va + 0x20, BSTR_SSO_CAP)
+    }
+}
+
+priv fn bstr_len(state: MsvcpState, s_va: u64, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = state.destroyed
+    if s_va == 0 { return 0 }
+    if ver == 60 {
+        guest_read_u64(s_va + 0x10) ?? 0
+    } else {
+        guest_read_u64(s_va + 0x18) ?? 0
+    }
+}
+
+priv fn bstr_cap(s_va: u64, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 { return 0 }
+    if ver == 60 {
+        guest_read_u64(s_va + 0x18) ?? 0
+    } else {
+        guest_read_u64(s_va + 0x20) ?? BSTR_SSO_CAP
+    }
+}
+
+priv fn bstr_cstr(state: MsvcpState, s_va: u64, ver: u8) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s_va == 0 { return state.meta.str_empty }
+    if ver == 60 {
+        let ptr = guest_read_u64(s_va + 0x08) ?? 0
+        if ptr != 0 { ptr } else { state.meta.str_empty }
+    } else {
+        let cap = guest_read_u64(s_va + 0x20) ?? BSTR_SSO_CAP
+        if cap > BSTR_SSO_CAP {
+            let ptr = guest_read_u64(s_va + 0x08) ?? 0
+            if ptr != 0 { ptr } else { state.meta.str_empty }
+        } else {
+            s_va + 0x08
+        }
+    }
+}
+
+priv fn bstr_destroy(
+    mut state: MsvcpState,
+    s_va: u64,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if s_va == 0 { return }
+    if ver == 60 {
+        let ptr = guest_read_u64(s_va + 0x08) ?? 0
+        if ptr != 0 {
+            let raw = ptr - 1
+            let rc = guest_read_u8(raw) ?? 0u8
+            if rc == 0u8 || rc == 0xFEu8 || rc == 0xFFu8 {
+                host_free(mut state, raw)
+            } else {
+                let _ = guest_write_u8(raw, rc - 1u8)
+            }
+        }
+        let _ = guest_write_u64(s_va + 0x08, 0)
+        let _ = guest_write_u64(s_va + 0x10, 0)
+        let _ = guest_write_u64(s_va + 0x18, 0)
+    } else {
+        let cap = guest_read_u64(s_va + 0x20) ?? BSTR_SSO_CAP
+        if cap > BSTR_SSO_CAP {
+            let ptr = guest_read_u64(s_va + 0x08) ?? 0
+            if ptr != 0 {
+                host_free(mut state, ptr)
+            }
+        }
+        let _ = guest_write_u8(s_va + 0x08, 0u8)
+        let _ = guest_write_u64(s_va + 0x18, 0)
+        let _ = guest_write_u64(s_va + 0x20, BSTR_SSO_CAP)
+    }
+}
+
+priv fn bstr_round_cap(need: u64) -> u64 {
+    let c = (need | 31u64)
+    if c > BSTR_MAX_SIZE { BSTR_MAX_SIZE } else { c }
+}
+
+priv fn bstr_grow(
+    mut state: MsvcpState,
+    s_va: u64,
+    need: u64,
+    trim: bool,
+    ver: u8,
+) -> Option<MsvcpOutcome> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if need > BSTR_MAX_SIZE {
+        return .Some(throw_ex_str(
+            mut state,
+            ex_cid_length_error(ver),
+            "std::length_error",
+            "string too long",
+            true,
+            0,
+            0,
+        ))
+    }
+    let cur_len = bstr_len(state, s_va, ver)
+    let cur_cap = bstr_cap(s_va, ver)
+    let copy_n = if cur_len < need { cur_len } else { need }
+    if ver == 60 {
+        if need == 0 && trim {
+            bstr_destroy(mut state, s_va, 60u8)
+            return .None
+        }
+        if cur_cap >= need && need > 0 {
+            let ptr = guest_read_u64(s_va + 0x08) ?? 0
+            if ptr != 0 && (guest_read_u8(ptr - 1) ?? 0u8) == 0u8 {
+                return .None
+            }
+        }
+        if need == 0 {
+            return .None
+        }
+        let new_cap = bstr_round_cap(need)
+        let .Some(raw) = host_alloc(mut state, new_cap + 2, false) else {
+            return .Some(throw_ex_str(
+                mut state,
+                ex_cid_bad_alloc(ver),
+                "std::bad_alloc",
+                "bad allocation",
+                true,
+                0,
+                0,
+            ))
+        }
+        let _ = guest_write_u8(raw, 0u8)
+        let new_ptr = raw + 1
+        let old_ptr = guest_read_u64(s_va + 0x08) ?? 0
+        if old_ptr != 0 && copy_n > 0 {
+            let _ = guest_copy_bytes(new_ptr, old_ptr, copy_n)
+        }
+        let _ = guest_write_u8(new_ptr + copy_n, 0u8)
+        bstr_destroy(mut state, s_va, 60u8)
+        let _ = guest_write_u64(s_va + 0x08, new_ptr)
+        let _ = guest_write_u64(s_va + 0x10, copy_n)
+        let _ = guest_write_u64(s_va + 0x18, new_cap)
+        return .None
+    }
+    if cur_cap >= need {
+        if trim && need <= BSTR_SSO_CAP && cur_cap > BSTR_SSO_CAP {
+            let old_ptr = guest_read_u64(s_va + 0x08) ?? 0
+            let buf: Vec<u8> = Vec.with_capacity(copy_n)
+            for i in 0u64..copy_n {
+                buf.push(guest_read_u8(old_ptr + i) ?? 0u8)
+            }
+            for i in 0u64..copy_n {
+                let _ = guest_write_u8(s_va + 0x08 + i, buf[i])
+            }
+            let _ = guest_write_u8(s_va + 0x08 + copy_n, 0u8)
+            let _ = guest_write_u64(s_va + 0x20, BSTR_SSO_CAP)
+            let _ = guest_write_u64(s_va + 0x18, copy_n)
+            host_free(mut state, old_ptr)
+        }
+        return .None
+    }
+    if need <= BSTR_SSO_CAP {
+        let _ = guest_write_u64(s_va + 0x20, BSTR_SSO_CAP)
+        return .None
+    }
+    let doubled = if cur_cap <= BSTR_MAX_SIZE / 2 { cur_cap + (cur_cap / 2) } else { BSTR_MAX_SIZE }
+    let base_cap = if doubled > need { doubled } else { need }
+    let new_cap = bstr_round_cap(base_cap)
+    let .Some(new_ptr) = host_alloc(mut state, new_cap + 1, false) else {
+        return .Some(throw_ex_str(
+            mut state,
+            ex_cid_bad_alloc(ver),
+            "std::bad_alloc",
+            "bad allocation",
+            true,
+            0,
+            0,
+        ))
+    }
+    let old_data = bstr_cstr(state, s_va, ver)
+    if copy_n > 0 {
+        let _ = guest_copy_bytes(new_ptr, old_data, copy_n)
+    }
+    let _ = guest_write_u8(new_ptr + copy_n, 0u8)
+    if cur_cap > BSTR_SSO_CAP {
+        let old_ptr = guest_read_u64(s_va + 0x08) ?? 0
+        host_free(mut state, old_ptr)
+    }
+    let _ = guest_write_u64(s_va + 0x08, new_ptr)
+    let _ = guest_write_u64(s_va + 0x18, copy_n)
+    let _ = guest_write_u64(s_va + 0x20, new_cap)
+    .None
+}
+
+priv fn bstr_set_len(state: MsvcpState, s_va: u64, n: u64, ver: u8) needs { port_guest_mem.GuestMemSys } {
+    if ver == 60 {
+        let _ = guest_write_u64(s_va + 0x10, n)
+        let ptr = guest_read_u64(s_va + 0x08) ?? 0
+        if ptr != 0 {
+            let _ = guest_write_u8(ptr + n, 0u8)
+        }
+    } else {
+        let _ = guest_write_u64(s_va + 0x18, n)
+        let data = bstr_cstr(state, s_va, ver)
+        let _ = guest_write_u8(data + n, 0u8)
+    }
+}
+
+priv fn bstr_init_bytes(
+    mut state: MsvcpState,
+    s_va: u64,
+    bytes: [u8],
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    bstr_init_empty(s_va, ver)
+    if bytes.len() == 0 { return }
+    if bstr_grow(mut state, s_va, bytes.len(), false, ver).is_some() { return }
+    let data = bstr_cstr(state, s_va, ver)
+    for i in 0u64..bytes.len() {
+        let _ = guest_write_u8(data + i, bytes[i])
+    }
+    bstr_set_len(state, s_va, bytes.len(), ver)
+}
+
+priv fn bstr_init_from_guest(
+    mut state: MsvcpState,
+    s_va: u64,
+    src_va: u64,
+    n: u64,
+    ver: u8,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    bstr_init_empty(s_va, ver)
+    if n == 0 || src_va == 0 { return }
+    if bstr_grow(mut state, s_va, n, false, ver).is_some() { return }
+    let data = bstr_cstr(state, s_va, ver)
+    let _ = guest_copy_bytes(data, src_va, n)
+    bstr_set_len(state, s_va, n, ver)
+}
+
+priv fn bstr_assign_ptr_n(
+    mut state: MsvcpState,
+    s_va: u64,
+    src_va: u64,
+    n: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if n > BSTR_MAX_SIZE {
+        return throw_ex_str(mut state, ex_cid_length_error(ver), "std::length_error", "string too long", true, 0, 0)
+    }
+    if n == 0 {
+        bstr_set_len(state, s_va, 0, ver)
+        return .Return(s_va)
+    }
+    if src_va == 0 {
+        return .Return(s_va)
+    }
+    let tmp: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        tmp.push(guest_read_u8(src_va + i) ?? 0u8)
+    }
+    if bstr_grow(mut state, s_va, n, false, ver) is .Some(err) {
+        return move err
+    }
+    let data = bstr_cstr(state, s_va, ver)
+    for i in 0u64..n {
+        let _ = guest_write_u8(data + i, tmp[i])
+    }
+    bstr_set_len(state, s_va, n, ver)
+    .Return(s_va)
+}
+
+priv fn bstr_assign_cstr(
+    mut state: MsvcpState,
+    s_va: u64,
+    src_va: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if src_va == 0 {
+        bstr_set_len(state, s_va, 0, ver)
+        return .Return(s_va)
+    }
+    let raw = read_guest_cstr_bytes_raw(src_va, MAX_CSTR_SCAN)
+    bstr_assign_ptr_n(mut state, s_va, src_va, raw.len(), ver)
+}
+
+priv fn bstr_assign_fill(
+    mut state: MsvcpState,
+    s_va: u64,
+    count: u64,
+    ch: u8,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if count > BSTR_MAX_SIZE {
+        return throw_ex_str(mut state, ex_cid_length_error(ver), "std::length_error", "string too long", true, 0, 0)
+    }
+    if bstr_grow(mut state, s_va, count, false, ver) is .Some(err) {
+        return move err
+    }
+    let data = bstr_cstr(state, s_va, ver)
+    for i in 0u64..count {
+        let _ = guest_write_u8(data + i, ch)
+    }
+    bstr_set_len(state, s_va, count, ver)
+    .Return(s_va)
+}
+
+priv fn bstr_append_fill(
+    mut state: MsvcpState,
+    s_va: u64,
+    count: u64,
+    ch: u8,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let cur = bstr_len(state, s_va, ver)
+    let .Some(total) = checked_add64(cur, count) else {
+        return throw_ex_str(mut state, ex_cid_length_error(ver), "std::length_error", "string too long", true, 0, 0)
+    }
+    if total > BSTR_MAX_SIZE {
+        return throw_ex_str(mut state, ex_cid_length_error(ver), "std::length_error", "string too long", true, 0, 0)
+    }
+    if count == 0 { return .Return(s_va) }
+    if bstr_grow(mut state, s_va, total, false, ver) is .Some(err) {
+        return move err
+    }
+    let data = bstr_cstr(state, s_va, ver)
+    for i in 0u64..count {
+        let _ = guest_write_u8(data + cur + i, ch)
+    }
+    bstr_set_len(state, s_va, total, ver)
+    .Return(s_va)
+}
+
+priv fn bstr_append_ptr_n(
+    mut state: MsvcpState,
+    s_va: u64,
+    src_va: u64,
+    count: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let cur = bstr_len(state, s_va, ver)
+    let .Some(total) = checked_add64(cur, count) else {
+        return throw_ex_str(mut state, ex_cid_length_error(ver), "std::length_error", "string too long", true, 0, 0)
+    }
+    if total > BSTR_MAX_SIZE {
+        return throw_ex_str(mut state, ex_cid_length_error(ver), "std::length_error", "string too long", true, 0, 0)
+    }
+    if count == 0 || src_va == 0 { return .Return(s_va) }
+    let tmp: Vec<u8> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        tmp.push(guest_read_u8(src_va + i) ?? 0u8)
+    }
+    if bstr_grow(mut state, s_va, total, false, ver) is .Some(err) {
+        return move err
+    }
+    let data = bstr_cstr(state, s_va, ver)
+    for i in 0u64..count {
+        let _ = guest_write_u8(data + cur + i, tmp[i])
+    }
+    bstr_set_len(state, s_va, total, ver)
+    .Return(s_va)
+}
+
+priv fn bstr_at(
+    mut state: MsvcpState,
+    s_va: u64,
+    pos: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let cur = bstr_len(state, s_va, ver)
+    if pos >= cur {
+        return throw_ex_str(
+            mut state,
+            ex_cid_out_of_range(ver),
+            "std::out_of_range",
+            "invalid string position",
+            true,
+            0,
+            0,
+        )
+    }
+    .Return(bstr_cstr(state, s_va, ver) + pos)
+}
+
+priv fn bstr_erase(
+    mut state: MsvcpState,
+    s_va: u64,
+    off: u64,
+    count: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let cur = bstr_len(state, s_va, ver)
+    if off > cur {
+        return throw_ex_str(
+            mut state,
+            ex_cid_out_of_range(ver),
+            "std::out_of_range",
+            "invalid string position",
+            true,
+            0,
+            0,
+        )
+    }
+    let rem = cur - off
+    let drop_n = if count < rem { count } else { rem }
+    let tail = rem - drop_n
+    if tail > 0 {
+        let data = bstr_cstr(state, s_va, ver)
+        let _ = guest_move_bytes(data + off, data + off + drop_n, tail)
+    }
+    bstr_set_len(state, s_va, cur - drop_n, ver)
+    .Return(s_va)
+}
+
+priv fn bstr_reserve(
+    mut state: MsvcpState,
+    s_va: u64,
+    new_cap: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let cur = bstr_len(state, s_va, ver)
+    if cur <= new_cap && bstr_cap(s_va, ver) != new_cap {
+        if bstr_grow(mut state, s_va, new_cap, true, ver) is .Some(err) {
+            return move err
+        }
+        bstr_set_len(state, s_va, cur, ver)
+    }
+    .Return(0)
+}
+
+priv fn bstr_resize(
+    mut state: MsvcpState,
+    s_va: u64,
+    new_size: u64,
+    ch: u8,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let cur = bstr_len(state, s_va, ver)
+    if new_size <= cur {
+        bstr_set_len(state, s_va, new_size, ver)
+        .Return(0)
+    } else {
+        match bstr_append_fill(mut state, s_va, new_size - cur, ch, ver) {
+            .Throw { kind, msg } => .Throw { kind, msg }
+            .Unsupported { symbol } => .Unsupported { symbol }
+            .Return(_) => .Return(0)
+        }
+    }
+}
+
+priv fn bstr_substr(
+    mut state: MsvcpState,
+    s_va: u64,
+    out_va: u64,
+    off: u64,
+    count: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let cur = bstr_len(state, s_va, ver)
+    if off > cur {
+        return throw_ex_str(
+            mut state,
+            ex_cid_out_of_range(ver),
+            "std::out_of_range",
+            "invalid string position",
+            true,
+            0,
+            0,
+        )
+    }
+    let rem = cur - off
+    let take_n = if count < rem { count } else { rem }
+    let src = bstr_cstr(state, s_va, ver) + off
+    bstr_init_from_guest(mut state, out_va, src, take_n, ver)
+    .Return(out_va)
+}
+
+/// `std::allocator<unsigned short>::allocate(size_t count)`.
+priv fn alloc_u16_allocate(
+    mut state: MsvcpState,
+    count: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if count >= 0x8000_0000u64 {
+        return throw_ex_str(mut state, ex_cid_bad_alloc(ver), "std::bad_alloc", "bad allocation", true, 0, 0)
+    }
+    let .Some(bytes) = checked_mul64(count, 2) else {
+        return throw_ex_str(mut state, ex_cid_bad_alloc(ver), "std::bad_alloc", "bad allocation", true, 0, 0)
+    }
+    let req = if bytes == 0 { 1u64 } else { bytes }
+    let .Some(ptr) = host_alloc(mut state, req, false) else {
+        return throw_ex_str(mut state, ex_cid_bad_alloc(ver), "std::bad_alloc", "bad allocation", true, 0, 0)
+    }
+    .Return(ptr)
+}
+
+// ---------------------------------------------------------------------------
+// `std::complex<{float, double, long double}>`
+// ---------------------------------------------------------------------------
+
+priv fn f64_is_neg_sign(x: f64) -> bool {
+    (std.f64.to_bits(x) >> 63) != 0u64
+}
+
+priv fn cpx_read(va: u64, is_f32: bool) -> (f64, f64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return (0.0, 0.0) }
+    if is_f32 {
+        let re = (guest_read_f32(va) ?? 0.0f32).to_f64()
+        let im = (guest_read_f32(va + 4) ?? 0.0f32).to_f64()
+        (re, im)
+    } else {
+        let re = guest_read_f64(va) ?? 0.0
+        let im = guest_read_f64(va + 8) ?? 0.0
+        (re, im)
+    }
+}
+
+priv fn cpx_write(va: u64, re: f64, im: f64, is_f32: bool) needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return }
+    if is_f32 {
+        let _ = guest_write_f32(va, re.to_f32())
+        let _ = guest_write_f32(va + 4, im.to_f32())
+    } else {
+        let _ = guest_write_f64(va, re)
+        let _ = guest_write_f64(va + 8, im)
+    }
+}
+
+priv fn cpx_read_scalar(va: u64, is_f32: bool) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return 0.0 }
+    if is_f32 { (guest_read_f32(va) ?? 0.0f32).to_f64() } else { guest_read_f64(va) ?? 0.0 }
+}
+
+priv fn cpx_ret_scalar(mut frame: port_guest_mem.CallFrame, val: f64, is_f32: bool) -> MsvcpOutcome {
+    if is_f32 {
+        let bits = std.f32.to_bits(val.to_f32()).to_u64()
+        frame.xmm[0] = bits
+        frame.xmm[1] = 0
+        .Return(bits)
+    } else {
+        let bits = std.f64.to_bits(val)
+        frame.xmm[0] = bits
+        frame.xmm[1] = 0
+        .Return(bits)
+    }
+}
+
+/// Complex multiplication `(a + bi)(c + di)`.
+pub fn complex_mul(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    ((a * c) - (b * d), (a * d) + (b * c))
+}
+
+/// Complex division `(a + bi) / (c + di)` using Smith's overflow-safe scaling.
+/// Returns `(NaN, NaN)` when `c == 0 && d == 0` per MSVC STL contract.
+pub fn complex_div(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_nan(c) || std.f64.is_nan(d) {
+        return (std.f64.NAN, std.f64.NAN)
+    }
+    if c == 0.0 && d == 0.0 {
+        return (std.f64.NAN, std.f64.NAN)
+    }
+    if std.f64.abs(d) < std.f64.abs(c) {
+        let r = d / c
+        let den = c + (d * r)
+        ((a + (b * r)) / den, (b - (a * r)) / den)
+    } else {
+        let r = c / d
+        let den = d + (c * r)
+        (((a * r) + b) / den, ((b * r) - a) / den)
+    }
+}
+
+/// Principal complex square root preserving the sign of `im` (including `-0.0`).
+pub fn complex_sqrt(a: f64, b: f64) -> (f64, f64) {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        return (std.f64.NAN, std.f64.NAN)
+    }
+    let mag = std.f64.hypot(a, b)
+    if mag == 0.0 {
+        return (0.0, if f64_is_neg_sign(b) { -0.0 } else { 0.0 })
+    }
+    if a >= 0.0 {
+        let r = std.f64.sqrt(0.5 * (mag + a))
+        if r == 0.0 { (0.0, 0.0) } else { (r, b / (2.0 * r)) }
+    } else {
+        let im_abs = std.f64.sqrt(0.5 * (mag - a))
+        let im = if f64_is_neg_sign(b) { -im_abs } else { im_abs }
+        (b / (2.0 * im), im)
+    }
+}
+
+/// Complex integer power `z^n` via binary exponentiation.
+pub fn complex_pow_int(a: f64, b: f64, n: i32) -> (f64, f64) {
+    if n == 0 { return (1.0, 0.0) }
+    let neg = n < 0
+    let exp: u64 = if neg {
+        (0i64 - n.to_i64()).cast_unsigned()
+    } else {
+        n.to_i64().cast_unsigned()
+    }
+    let acc_r = 1.0
+    let acc_i = 0.0
+    let base_r = a
+    let base_i = b
+    let e = exp
+    while e > 0 {
+        if (e & 1u64) != 0 {
+            let (nr, ni) = complex_mul(acc_r, acc_i, base_r, base_i)
+            acc_r = nr
+            acc_i = ni
+        }
+        e = e >> 1
+        if e > 0 {
+            let (br, bi) = complex_mul(base_r, base_i, base_r, base_i)
+            base_r = br
+            base_i = bi
+        }
+    }
+    if neg { complex_div(1.0, 0.0, acc_r, acc_i) } else { (acc_r, acc_i) }
+}
+
+/// Complex real power `z^y = exp(y * ln(z))`.
+pub fn complex_pow_real(a: f64, b: f64, y: f64) -> (f64, f64) {
+    if y == 0.0 { return (1.0, 0.0) }
+    if b == 0.0 && a >= 0.0 {
+        return (std.f64.pow(a, y), 0.0)
+    }
+    let r = std.f64.hypot(a, b)
+    if r == 0.0 { return (0.0, 0.0) }
+    let theta = std.f64.atan2(b, a)
+    let nr = std.f64.pow(r, y)
+    let ang = y * theta
+    let (s, c) = std.f64.sin_cos(ang)
+    (nr * c, nr * s)
+}
+
+/// Complex sine `sin(a + bi) = sin(a) cosh(b) + i cos(a) sinh(b)`.
+pub fn complex_sin(a: f64, b: f64) -> (f64, f64) {
+    let (sa, ca) = std.f64.sin_cos(a)
+    (sa * std.f64.cosh(b), ca * std.f64.sinh(b))
+}
+
+/// MSVC STL `_Fabs(z, &exp)`: scaled modulus where `|z| = ret * 2^exp`.
+/// Sets `*exp = 0` on `NaN` or zero, and `*exp = 2` with `hypot(re*0.25, im*0.25)`
+/// (or `+Inf` on infinite inputs) matching MSVC `xcomplex`.
+pub fn complex_fabs(a: f64, b: f64) -> (f64, i32) {
+    let ax = std.f64.abs(a)
+    let ay = std.f64.abs(b)
+    if std.f64.is_infinite(ax) || std.f64.is_infinite(ay) {
+        return (std.f64.INFINITY, 2)
+    }
+    if std.f64.is_nan(ax) || std.f64.is_nan(ay) {
+        return (std.f64.NAN, 0)
+    }
+    if ax == 0.0 && ay == 0.0 {
+        return (0.0, 0)
+    }
+    (std.f64.hypot(ax * 0.25, ay * 0.25), 2)
+}
+
+/// Complex operation tags used by the legacy export dispatcher.
+priv const CPX_OP_CTOR: u8 = 0
+priv const CPX_OP_REAL_GET: u8 = 1
+priv const CPX_OP_IMAG_GET: u8 = 2
+priv const CPX_OP_IMAG_SET: u8 = 3
+priv const CPX_OP_MUL: u8 = 4
+priv const CPX_OP_DIV: u8 = 5
+priv const CPX_OP_MUL_ASSIGN: u8 = 6
+priv const CPX_OP_ABS: u8 = 7
+priv const CPX_OP_FABS: u8 = 8
+priv const CPX_OP_POW_INT: u8 = 9
+priv const CPX_OP_POW_REAL: u8 = 10
+priv const CPX_OP_SQRT: u8 = 11
+priv const CPX_OP_SIN: u8 = 12
+priv const CPX_OP_ARG: u8 = 13
+
+priv fn dispatch_complex_op(
+    op: u8,
+    is_f32: bool,
+    args: Win64Args,
+    mut frame: port_guest_mem.CallFrame,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    match op {
+        CPX_OP_CTOR => {
+            let re = cpx_read_scalar(args.rdx, is_f32)
+            let im = cpx_read_scalar(args.r8, is_f32)
+            cpx_write(args.rcx, re, im, is_f32)
+            .Return(args.rcx)
+        }
+        CPX_OP_REAL_GET => {
+            let (re, _) = cpx_read(args.rcx, is_f32)
+            cpx_ret_scalar(mut frame, re, is_f32)
+        }
+        CPX_OP_IMAG_GET => {
+            let (_, im) = cpx_read(args.rcx, is_f32)
+            cpx_ret_scalar(mut frame, im, is_f32)
+        }
+        CPX_OP_IMAG_SET => {
+            let nv = cpx_read_scalar(args.rdx, is_f32)
+            if args.rcx != 0 {
+                if is_f32 {
+                    let _ = guest_write_f32(args.rcx + 4, nv.to_f32())
+                } else {
+                    let _ = guest_write_f64(args.rcx + 8, nv)
+                }
+            }
+            cpx_ret_scalar(mut frame, nv, is_f32)
+        }
+        CPX_OP_MUL => {
+            let (ar, ai) = cpx_read(args.rdx, is_f32)
+            let (br, bi) = cpx_read(args.r8, is_f32)
+            let (rr, ri) = complex_mul(ar, ai, br, bi)
+            cpx_write(args.rcx, rr, ri, is_f32)
+            .Return(args.rcx)
+        }
+        CPX_OP_DIV => {
+            let (ar, ai) = cpx_read(args.rdx, is_f32)
+            let (br, bi) = cpx_read(args.r8, is_f32)
+            let (rr, ri) = complex_div(ar, ai, br, bi)
+            cpx_write(args.rcx, rr, ri, is_f32)
+            .Return(args.rcx)
+        }
+        CPX_OP_MUL_ASSIGN => {
+            let (ar, ai) = cpx_read(args.rcx, is_f32)
+            let (br, bi) = cpx_read(args.rdx, is_f32)
+            let (rr, ri) = complex_mul(ar, ai, br, bi)
+            cpx_write(args.rcx, rr, ri, is_f32)
+            .Return(args.rcx)
+        }
+        CPX_OP_ABS => {
+            let (ar, ai) = cpx_read(args.rcx, is_f32)
+            cpx_ret_scalar(mut frame, std.f64.hypot(ar, ai), is_f32)
+        }
+        CPX_OP_FABS => {
+            let (ar, ai) = cpx_read(args.rcx, is_f32)
+            let (mag, exp) = complex_fabs(ar, ai)
+            if args.rdx != 0 {
+                let _ = guest_write_i32(args.rdx, exp)
+            }
+            cpx_ret_scalar(mut frame, mag, is_f32)
+        }
+        CPX_OP_POW_INT => {
+            let (ar, ai) = cpx_read(args.rdx, is_f32)
+            let n = args.i32(2)
+            let (rr, ri) = complex_pow_int(ar, ai, n)
+            cpx_write(args.rcx, rr, ri, is_f32)
+            .Return(args.rcx)
+        }
+        CPX_OP_POW_REAL => {
+            let (ar, ai) = cpx_read(args.rdx, is_f32)
+            let y = cpx_read_scalar(args.r8, is_f32)
+            let (rr, ri) = complex_pow_real(ar, ai, y)
+            cpx_write(args.rcx, rr, ri, is_f32)
+            .Return(args.rcx)
+        }
+        CPX_OP_SQRT => {
+            let (ar, ai) = cpx_read(args.rdx, is_f32)
+            let (rr, ri) = complex_sqrt(ar, ai)
+            cpx_write(args.rcx, rr, ri, is_f32)
+            .Return(args.rcx)
+        }
+        CPX_OP_SIN => {
+            let (ar, ai) = cpx_read(args.rdx, is_f32)
+            let (rr, ri) = complex_sin(ar, ai)
+            cpx_write(args.rcx, rr, ri, is_f32)
+            .Return(args.rcx)
+        }
+        CPX_OP_ARG => {
+            let (ar, ai) = cpx_read(args.rcx, is_f32)
+            cpx_ret_scalar(mut frame, std.f64.atan2(ai, ar), is_f32)
+        }
+        _ => .Unsupported { symbol: "std::complex" }
+    }
+}

@@ -1,0 +1,312 @@
+/// Clean-room MIT/Apache-2.0 Win64 MSVC `std::_Yarn`, `std::_Locinfo`,
+/// `std::locale` (plus `facet`, `id`, `_Locimp`), and named locale facets
+/// (`collate<D/G/_W>`, `numpunct<D/G/_W>`, `time_put<G/_W>`) across
+/// `msvcp{60,80,90,100,110,120,140,_win}`.
+///
+/// Only the classic `"C"` and `""` locales are accepted (matching `win32-crt`
+/// `setlocale`); null or unrecognized locale names throw version-appropriate
+/// `std::runtime_error("bad locale name")` without writing to the caller's
+/// uninitialized object storage.
+namespace win32_msvcp
+
+// ---------------------------------------------------------------------------
+// Locale name validation
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_locale_name(name_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0 { return false }
+    let raw = read_guest_cstr_bytes_raw(name_va, 256)
+    if raw.len() == 0 { return true }
+    if raw.len() == 1 && raw[0] == 'C' { return true }
+    false
+}
+
+priv fn throw_bad_locale_name(
+    mut state: MsvcpState,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    throw_ex_str(
+        mut state,
+        ex_cid_runtime_error(ver),
+        "std::runtime_error",
+        "bad locale name",
+        true,
+        0,
+        0,
+    )
+}
+
+priv fn locinfo_size_for_ver(ver: u8) -> u64 {
+    if ver == 60 {
+        136
+    } else if ver < 100 {
+        168
+    } else if ver == 100 {
+        72
+    } else {
+        104
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `std::_Yarn<E>` (16 bytes: `{ _Myptr: u64, _Nul: u8/u16, pad }`)
+// ---------------------------------------------------------------------------
+
+priv fn yarn_tidy(
+    mut state: MsvcpState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return }
+    let ptr = guest_read_u64(this_va) ?? 0
+    if ptr != 0 {
+        host_free(mut state, ptr)
+        let _ = guest_write_u64(this_va, 0)
+    }
+}
+
+priv fn yarn_assign_cstr(
+    mut state: MsvcpState,
+    this_va: u64,
+    src_va: u64,
+    elem_size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return 0 }
+    if src_va == 0 {
+        yarn_tidy(mut state, this_va)
+        return this_va
+    }
+    let count: u64 = 0
+    while count < MAX_CSTR_SCAN {
+        if elem_size == 1 {
+            if (guest_read_u8(src_va + count) ?? 0u8) == 0u8 { break }
+        } else {
+            if (guest_read_u16(src_va + count * 2) ?? 0u16) == 0u16 { break }
+        }
+        count += 1
+    }
+    let bytes = (count + 1) * elem_size
+    let buf: Vec<u8> = Vec.with_capacity(bytes)
+    for i in 0u64..(count * elem_size) {
+        buf.push(guest_read_u8(src_va + i) ?? 0u8)
+    }
+    yarn_tidy(mut state, this_va)
+    if host_alloc(mut state, bytes, true) is .Some(dst) {
+        for i in 0u64..buf.len() {
+            let _ = guest_write_u8(dst + i, buf[i])
+        }
+        let _ = guest_write_u64(this_va, dst)
+    }
+    this_va
+}
+
+priv fn yarn_cstr(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0 { return 0 }
+    let ptr = guest_read_u64(this_va) ?? 0
+    if ptr != 0 { ptr } else { this_va + 8 }
+}
+
+priv fn yarn_empty(this_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0 { return true }
+    (guest_read_u64(this_va) ?? 0) == 0
+}
+
+// ---------------------------------------------------------------------------
+// `std::_Locinfo`
+// ---------------------------------------------------------------------------
+
+priv fn locinfo_ctor(
+    mut state: MsvcpState,
+    this_va: u64,
+    name_va: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if !is_valid_locale_name(name_va) {
+        return throw_bad_locale_name(mut state, ver)
+    }
+    if this_va != 0 {
+        let _ = guest_zero(this_va, locinfo_size_for_ver(ver))
+    }
+    .Return(this_va)
+}
+
+priv fn locinfo_dtor(_this_va: u64) -> MsvcpOutcome {
+    .Return(0)
+}
+
+priv fn locinfo_addcats(
+    mut state: MsvcpState,
+    this_va: u64,
+    name_va: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if !is_valid_locale_name(name_va) {
+        return throw_bad_locale_name(mut state, ver)
+    }
+    .Return(this_va)
+}
+
+priv fn locinfo_getctype(state: MsvcpState, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return 0 }
+    let _ = guest_zero(out_va, 32)
+    let _ = guest_write_u32(out_va + 0, 0u32)
+    let _ = guest_write_u64(out_va + 8, state.meta.ctype_table_va)
+    let _ = guest_write_i32(out_va + 16, 0)
+    let _ = guest_write_u64(out_va + 24, 0u64)
+    out_va
+}
+
+priv fn locinfo_getcvt(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return 0 }
+    let _ = guest_zero(out_va, 44)
+    let _ = guest_write_u32(out_va + 4, 1u32) // _Mbcurmax = 1
+    out_va
+}
+
+priv fn locinfo_getcoll(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return 0 }
+    let _ = guest_zero(out_va, 16)
+    out_va
+}
+
+priv fn locinfo_gettnames(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0 { return 0 }
+    let _ = guest_write_u64(out_va, 0u64)
+    out_va
+}
+
+// ---------------------------------------------------------------------------
+// `std::locale` (8 bytes: `{ _Ptr: _Locimp* }`), `id`, `facet`, `_Locimp`
+// ---------------------------------------------------------------------------
+
+priv fn locale_ctor_default(state: MsvcpState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0 {
+        let ptr = if state.meta.global_locimp != 0 {
+            state.meta.global_locimp
+        } else {
+            state.meta.classic_locimp
+        }
+        let _ = guest_write_u64(this_va, ptr)
+    }
+    this_va
+}
+
+priv fn locale_ctor_named(
+    mut state: MsvcpState,
+    this_va: u64,
+    name_va: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if !is_valid_locale_name(name_va) {
+        return throw_bad_locale_name(mut state, ver)
+    }
+    if this_va != 0 {
+        let _ = guest_write_u64(this_va, state.meta.classic_locimp)
+    }
+    .Return(this_va)
+}
+
+priv fn locale_ctor_copy(state: MsvcpState, this_va: u64, other_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0 {
+        let ptr = if other_va != 0 {
+            guest_read_u64(other_va) ?? state.meta.classic_locimp
+        } else {
+            state.meta.classic_locimp
+        }
+        let _ = guest_write_u64(this_va, ptr)
+    }
+    this_va
+}
+
+priv fn locale_empty(state: MsvcpState, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0 {
+        let _ = guest_write_u64(out_va, state.meta.classic_locimp)
+    }
+    out_va
+}
+
+priv fn locale_global(
+    mut state: MsvcpState,
+    out_va: u64,
+    new_loc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let prev = if state.meta.global_locimp != 0 {
+        state.meta.global_locimp
+    } else {
+        state.meta.classic_locimp
+    }
+    if new_loc_va != 0 {
+        let next = guest_read_u64(new_loc_va) ?? prev
+        if next != 0 {
+            state.meta.global_locimp = next
+        }
+    }
+    if out_va != 0 {
+        let _ = guest_write_u64(out_va, prev)
+    }
+    out_va
+}
+
+priv fn locale_name_sret(
+    mut state: MsvcpState,
+    out_va: u64,
+    ver: u8,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let c_bytes = std.bytes.of_str("C")
+    bstr_init_bytes(mut state, out_va, c_bytes.view_of(), ver)
+    out_va
+}
+
+priv fn locale_id_ctor(this_va: u64, val: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0 {
+        let _ = guest_write_u64(this_va, val)
+    }
+    this_va
+}
+
+priv fn locale_id_to_size(
+    mut state: MsvcpState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0 { return 0 }
+    let cur = guest_read_u64(this_va) ?? 0
+    if cur != 0 { return cur }
+    let next = state.next_locale_id
+    state.next_locale_id += 1
+    let _ = guest_write_u64(this_va, next)
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Named facets (`collate`, `numpunct`, `time_put`)
+// ---------------------------------------------------------------------------
+
+priv fn facet_ctor_named(
+    mut state: MsvcpState,
+    this_va: u64,
+    name_va: u64,
+    refs: u64,
+    obj_size: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if !is_valid_locale_name(name_va) {
+        return throw_bad_locale_name(mut state, ver)
+    }
+    if this_va != 0 {
+        let _ = guest_zero(this_va, obj_size)
+        let _ = guest_write_u64(this_va + 0, state.meta.vt_facet)
+        let _ = guest_write_u64(this_va + 8, refs)
+    }
+    .Return(this_va)
+}
+
+priv fn facet_ctor_refs(
+    state: MsvcpState,
+    this_va: u64,
+    refs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0 {
+        let _ = guest_write_u64(this_va + 0, state.meta.vt_facet)
+        let _ = guest_write_u64(this_va + 8, refs)
+    }
+    this_va
+}

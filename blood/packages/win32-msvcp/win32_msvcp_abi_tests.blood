@@ -1,0 +1,1048 @@
+/// Comprehensive unit tests for the clean-room MSVC STL ABI parity modules:
+/// - `std::exception_ptr` (`10` `?__ExceptionPtr*` exports + `?_Rethrow_future_exception`)
+/// - `ThreadSpawnHook` & `dispatch_with_threads` (`_Thrd_{start,create,join,detach}`)
+/// - `?_MP_*` multiprecision arithmetic (odd-address unaligned + divide-by-zero SEH)
+/// - `std::_X*` / `_Throw_*` / `ThrowInfo` RTTI & sliced copy/dtor across VC60..VC140
+/// - `ios_base`, `basic_streambuf`, `basic_ostream`, `basic_istream`, `strstreambuf`,
+///   `ostrstream`, `strstream`, and `msvcp60` `unsigned short` extraction
+/// - `std::locale`, `_Locinfo`, `_Yarn`, named facets (`collate`, `numpunct`, `time_put`)
+/// - Legacy `basic_string<char>` (VC60 COW, VC80/90 SSO) & `allocator<G>`
+/// - All 33 `std::complex<{M,N,O}>` symbols + `pow(z, T)` / `sin` / `arg`
+/// - `concrt140` task collections, `SchedulerPolicy`, `Scheduler`/`Context`,
+///   `Alloc`/`NFS_Allocate`, `_Concurrent_queue_base_v4`, `_Concurrent_vector_base_v4`,
+///   `set_task_execution_resources`, `agent`, and `_ContextCallback::_CallInContext`
+/// - `msvcp_data_exports` and `register_msvcp_all_exports`
+namespace win32_msvcp
+
+priv fn call_reg_fn(
+    mut st: MsvcpState,
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    sym: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    s0: u64,
+    xmm1: u64,
+) -> (MsvcpOutcome, u64) needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    MsvcpCallbackRunner,
+    MsvcpHostHooks,
+    ThreadSpawnHook,
+    TaskSpawnHook,
+} {
+    let target = (try reg.resolve_name(dll, sym)).ok()
+    assert target is .Some(win32_abi_core.ExportTarget.FnPtr(_))
+    let .Some(win32_abi_core.ExportTarget.FnPtr(tok)) = target else {
+        return (.Unsupported { symbol: sym.clone() }, 0)
+    }
+    let frame = port_guest_mem.CallFrame.zero()
+    frame.gpr[0] = rcx
+    frame.gpr[1] = rdx
+    frame.gpr[2] = r8
+    frame.gpr[3] = r9
+    frame.xmm[2] = xmm1
+    let sp_page = if s0 != 0 { alloc_test_page() } else { 0 }
+    if sp_page != 0 {
+        port_guest_mem.GuestMemSys.wr_u64(sp_page, s0)
+    }
+    let res = dispatch_msvcp_any_frame(mut st, tok, mut frame, sp_page)
+    if sp_page != 0 { free_test_page(sp_page) }
+    assert res.is_some()
+    let .Some(out) = move res else { return (.Unsupported { symbol: sym.clone() }, 0) }
+    (move out, frame.xmm[0])
+}
+
+/// Test `ThreadSpawnHook` recording calls into a guest scratch page:
+/// `[0] = spawn_count`, `[8] = last_entry`, `[16] = last_arg`,
+/// `[24] = join_count`, `[32] = detach_count`, `[40] = exit_code_to_return`.
+priv layer MockThreadHook(scratch: u64): ThreadSpawnHook needs { port_guest_mem.GuestMemSys } {
+    fn spawn(entry_va: u64, arg: u64) -> (u64, u32) fails { ThreadSpawnError } {
+        let n = port_guest_mem.GuestMemSys.rd_u64(scratch) + 1
+        port_guest_mem.GuestMemSys.wr_u64(scratch, n)
+        port_guest_mem.GuestMemSys.wr_u64(scratch + 8, entry_va)
+        port_guest_mem.GuestMemSys.wr_u64(scratch + 16, arg)
+        (0x1000 + n, (40 + n).to_u32())
+    }
+    fn join(handle: u64, _tid: u32) -> i32 fails { ThreadSpawnError } {
+        if handle == 0 { fail .Invalid }
+        let n = port_guest_mem.GuestMemSys.rd_u64(scratch + 24) + 1
+        port_guest_mem.GuestMemSys.wr_u64(scratch + 24, n)
+        port_guest_mem.GuestMemSys.rd_u32(scratch + 40).cast_signed()
+    }
+    fn detach(handle: u64, _tid: u32) -> () fails { ThreadSpawnError } {
+        if handle == 0 { fail .Invalid }
+        let n = port_guest_mem.GuestMemSys.rd_u64(scratch + 32) + 1
+        port_guest_mem.GuestMemSys.wr_u64(scratch + 32, n)
+    }
+}
+
+/// Test `MsvcpHostHooks` with configurable active exception record, uncaught
+/// count, and mock guest callback handling:
+/// `[0] = active_rec`, `[8] = uncaught`, `[16] = image_base`,
+/// `[24] = call_count`, `[32] = event_trace`, `[40] = alloc_pool_base`,
+/// `[48] = alloc_count`, `[56] = free_count`, `[64] = reject_alloc`.
+priv const MOCK_FN_COPY_SAMPLE: u64 = 0x0000_0000_0000_1000
+priv const MOCK_FN_DTOR_SAMPLE: u64 = 0x0000_0000_0000_1010
+priv const MOCK_FN_CHORE: u64 = 0x0000_0000_0000_1020
+priv const MOCK_FN_LOCK: u64 = 0x0000_0000_0000_1030
+priv const MOCK_FN_UNLOCK: u64 = 0x0000_0000_0000_1040
+priv const MOCK_FN_SHOWMANYC: u64 = 0x0000_0000_0000_1050
+priv const MOCK_FN_XSGETN: u64 = 0x0000_0000_0000_1060
+priv const MOCK_FN_FAIL_SYNC: u64 = 0x0000_0000_0000_1070
+priv const MOCK_FN_ERASE_CB: u64 = 0x0000_0000_0000_1080
+priv const MOCK_FN_PALLOC: u64 = 0x0000_0000_0000_1090
+priv const MOCK_FN_PFREE: u64 = 0x0000_0000_0000_10A0
+priv const MOCK_FN_CTX_INVOKE: u64 = 0x0000_0000_0000_10B0
+priv const MOCK_FN_CTX_TIDY: u64 = 0x0000_0000_0000_10C0
+priv const MOCK_FN_MANIP: u64 = 0x0000_0000_0000_10D0
+
+priv layer MockHostHooks(ctrl: u64): MsvcpHostHooks needs { port_guest_mem.GuestMemSys } {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn current_exception_record() -> u64 { port_guest_mem.GuestMemSys.rd_u64(ctrl + 0) }
+    fn uncaught_exceptions() -> u32 { port_guest_mem.GuestMemSys.rd_u32(ctrl + 8) }
+    fn resolve_image_base(_va: u64) -> u64 { port_guest_mem.GuestMemSys.rd_u64(ctrl + 16) }
+    fn call_guest(fn_va: u64, rcx: u64, rdx: u64, r8: u64, _r9: u64) -> u64 fails { CallbackError } {
+        let base = port_guest_mem.GuestMemSys.rd_u64(ctrl + 16)
+        let cnt = port_guest_mem.GuestMemSys.rd_u64(ctrl + 24) + 1
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 24, cnt)
+        if base != 0 && fn_va == base + 0x100 {
+            // copy ctor for 8-byte Sample { u32, u32 }
+            let a = port_guest_mem.GuestMemSys.rd_u32(rdx)
+            let b = port_guest_mem.GuestMemSys.rd_u32(rdx + 4)
+            port_guest_mem.GuestMemSys.wr_u32(rcx, a)
+            port_guest_mem.GuestMemSys.wr_u32(rcx + 4, b)
+            let copies = port_guest_mem.GuestMemSys.rd_u64(ctrl + 72) + 1
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 72, copies)
+            return rcx
+        }
+        if base != 0 && fn_va == base + 0x120 {
+            // dtor for Sample
+            let dtors = port_guest_mem.GuestMemSys.rd_u64(ctrl + 80) + 1
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 80, dtors)
+            return 0
+        }
+        if fn_va == MOCK_FN_CHORE {
+            let runs = port_guest_mem.GuestMemSys.rd_u64(ctrl + 88) + 1
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 88, runs)
+            return 0
+        }
+        if fn_va == MOCK_FN_LOCK {
+            let ev = port_guest_mem.GuestMemSys.rd_u64(ctrl + 32)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 32, ev * 10 + 1)
+            return 0
+        }
+        if fn_va == MOCK_FN_UNLOCK {
+            let ev = port_guest_mem.GuestMemSys.rd_u64(ctrl + 32)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 32, ev * 10 + 4)
+            return 0
+        }
+        if fn_va == MOCK_FN_SHOWMANYC {
+            let ev = port_guest_mem.GuestMemSys.rd_u64(ctrl + 32)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 32, ev * 10 + 2)
+            return 3u64
+        }
+        if fn_va == MOCK_FN_XSGETN {
+            let ev = port_guest_mem.GuestMemSys.rd_u64(ctrl + 32)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 32, ev * 10 + 3)
+            port_guest_mem.GuestMemSys.wr_u8(rdx, 0xF2u8)
+            return 1u64
+        }
+        if fn_va == MOCK_FN_FAIL_SYNC {
+            let s = port_guest_mem.GuestMemSys.rd_u64(ctrl + 96) + 1
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 96, s)
+            return 0xFFFF_FFFFu64
+        }
+        if fn_va == MOCK_FN_ERASE_CB {
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 104, rcx * 1000 + r8)
+            let ec = port_guest_mem.GuestMemSys.rd_u64(ctrl + 112) + 1
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 112, ec)
+            return 0
+        }
+        if fn_va == MOCK_FN_PALLOC {
+            let idx = port_guest_mem.GuestMemSys.rd_u64(ctrl + 48)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 48, idx + 1)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 128 + idx * 8, rcx)
+            if port_guest_mem.GuestMemSys.rd_u64(ctrl + 64) != 0 {
+                return 0u64
+            }
+            let pool = port_guest_mem.GuestMemSys.rd_u64(ctrl + 40)
+            return pool + idx * 128 + 1
+        }
+        if fn_va == MOCK_FN_PFREE {
+            let fc = port_guest_mem.GuestMemSys.rd_u64(ctrl + 56) + 1
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 56, fc)
+            return 0
+        }
+        if fn_va == MOCK_FN_CTX_INVOKE {
+            let v = port_guest_mem.GuestMemSys.rd_u64(ctrl + 120)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 120, v + 10)
+            return 0
+        }
+        if fn_va == MOCK_FN_CTX_TIDY {
+            let v = port_guest_mem.GuestMemSys.rd_u64(ctrl + 120)
+            port_guest_mem.GuestMemSys.wr_u64(ctrl + 120, v + 1 + rdx * 100)
+            return 0
+        }
+        if fn_va == MOCK_FN_MANIP {
+            return 0xDEAD_BEEFu64
+        }
+        fail .Unavailable
+    }
+}
+
+test "register_msvcp_all_exports and msvcp_data_exports cover core legacy and data" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+        let (slab_base, slab_size) = st.data_slab_span()
+        assert slab_base == st.byte_reverse_table()
+        assert slab_size == DATA_SLAB_BYTES
+        let (mt_start, mt_end) = st.meta_thunk_range()
+        assert mt_start == slab_base + META_THUNK_OFFSET
+        assert mt_end > mt_start
+
+        let data = msvcp_data_exports(st)
+        // 5 original + 8*12 streams + 3 strstreambuf vtables + 6 ios/facet/locimp vtables + 2*23 locale::id = 156
+        assert data.len() == 156
+
+        let reg = win32_abi_core.DllRegistry.new()
+        let total = register_msvcp_all_exports(mut reg, mut st)
+        assert total == MSVCP_TOTAL_EXPORT_COUNT + legacy_export_count() + (data.len() - MSVCP_DATA_EXPORT_COUNT)
+        assert legacy_export_count() == 2433
+        assert total == 3270
+        assert legacy_dispatch_end() < LEGACY_DISPATCH_LIMIT
+        assert reg.builtin_count() == total
+        assert (try reg.resolve_name("msvcp140.dll", "?__ExceptionPtrCreate@@YAXPEAX@Z")) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_name("msvcr110.dll", "?__ExceptionPtrCreate@@YAXPEAX@Z")) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_name("msvcr120.dll", "?__ExceptionPtrCreate@@YAXPEAX@Z")) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_name("msvcp80.dll", "??_7strstreambuf@std@@6B@")) is .Ok(.DataPtr(_))
+        assert (try reg.resolve_name("msvcp90.dll", "??_7strstreambuf@std@@6B@")) is .Ok(.DataPtr(_))
+        assert (try reg.resolve_name("msvcp140.dll", r#"?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"#)) is .Ok(.DataPtr(_))
+        assert (try reg.resolve_name("msvcp140.dll", r#"?id@?$ctype@D@std@@2V0locale@2@A"#)) is .Ok(.DataPtr(_))
+        assert (try reg.resolve_name("msvcp60.dll", r#"??$?5GU?$char_traits@G@std@@@std@@YAAEAV?$basic_istream@GU?$char_traits@G@std@@@0@AEAV10@AEAG@Z"#)) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_name("msvcp60.dll", r#"??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAG@Z"#)) is .Ok(.FnPtr(_))
+    }
+}
+
+test "thread spawn hook wires _Thrd_start create join detach additively" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        MsvcpCallbackRunner.Unavailable,
+    } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+
+        let thr = page + 1
+        let res_va = page + 33
+        // Legacy helpers still return THRD_ERROR without hook.
+        assert thrd_start(thr, 0x1234, 99) == THRD_ERROR
+        assert thrd_join(thr, res_va) == THRD_ERROR
+        assert thrd_detach(thr) == THRD_ERROR
+
+        let scratch = page + 256
+        port_guest_mem.GuestMemSys.wr_u32(scratch + 40, 77u32)
+        provide { MockThreadHook(scratch) } {
+            assert dispatch_with_threads(mut st, "_Thrd_start", thr, 0xABCD, 42, 0, 0) == .Return(0)
+            assert port_guest_mem.GuestMemSys.rd_u64(thr) == 0x1001
+            assert port_guest_mem.GuestMemSys.rd_u32(thr + 8) == 41u32
+            assert dispatch_with_threads(mut st, "_Thrd_join", thr, res_va, 0, 0, 0) == .Return(0)
+            assert port_guest_mem.GuestMemSys.rd_u32(res_va) == 77u32
+            assert dispatch_with_threads(mut st, "_Thrd_create", thr, 0xBEEF, 7, 0, 0) == .Return(0)
+            assert dispatch_with_threads(mut st, "_Thrd_detach", thr, 0, 0, 0, 0) == .Return(0)
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(scratch) == 2
+        assert port_guest_mem.GuestMemSys.rd_u64(scratch + 24) == 1
+        assert port_guest_mem.GuestMemSys.rd_u64(scratch + 32) == 1
+    }
+}
+
+test "multprec _MP_Mul Add Get Rem unaligned odd address and divide by zero" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+
+        for i in 0u64..42u64 {
+            port_guest_mem.GuestMemSys.wr_u8(page + i, 0x9Cu8)
+        }
+        let p = page + 1
+        mp_mul(p, std.u64.MAX, std.u64.MAX)
+        assert port_guest_mem.GuestMemSys.rd_u64(p + 0) == 1
+        assert port_guest_mem.GuestMemSys.rd_u64(p + 8) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(p + 16) == 0xFFFF_FFFEu64
+        assert port_guest_mem.GuestMemSys.rd_u64(p + 24) == 0xFFFF_FFFFu64
+        assert port_guest_mem.GuestMemSys.rd_u64(p + 32) == 0
+        mp_add(p, std.u64.MAX)
+        assert mp_get(p) == 0
+        assert port_guest_mem.GuestMemSys.rd_u64(p + 16) == 0xFFFF_FFFFu64
+        assert port_guest_mem.GuestMemSys.rd_u64(p + 24) == 0xFFFF_FFFFu64
+
+        // Divide by zero preserves limbs and records 0xC0000094 with flags=0, count=0.
+        let out0 = mp_rem(mut st, p, 0, 0x5555)
+        assert out0.is_throw()
+        let .Some(ex) = take_pending_exception(mut st) else {
+        assert false
+        return
+    }
+        assert ex.code == STATUS_INTEGER_DIVIDE_BY_ZERO_U32
+        assert ex.flags == 0u32 && ex.num_params == 0u32 && ex.address == 0x5555
+        assert port_guest_mem.GuestMemSys.rd_u64(p + 16) == 0xFFFF_FFFFu64
+
+        // Exact modulo 2^64 - 59 -> 0xd5e
+        assert mp_rem(mut st, p, std.u64.MAX - 58, 0) == .Return(0)
+        assert mp_get(p) == 0xD5Eu64
+        for i in 1u64..5u64 {
+            assert port_guest_mem.GuestMemSys.rd_u64(p + i * 8) == 0
+        }
+
+        // LCG sequence matching multprec.c
+        let expected: [u64; 6] = [
+            0x146de7005b5dccf0u64, 0x2ddde2d23a8b4de2u64, 0xb0229ef540ddb91fu64,
+            0x826eb87386fe7267u64, 0xcf9ebde07a4c2832u64, 0xfab6b2da17317656u64,
+        ]
+        let seed: u64 = 0x123456789abcdef0u64
+        for i in 0u64..6u64 {
+            mp_mul(p, seed, 6364136223846793005u64)
+            mp_add(p, 1442695040888963407u64)
+            assert mp_rem(mut st, p, std.u64.MAX - 58, 0) == .Return(0)
+            seed = mp_get(p)
+            assert seed == expected[i]
+        }
+        assert port_guest_mem.GuestMemSys.rd_u8(page + 0) == 0x9Cu8
+        assert port_guest_mem.GuestMemSys.rd_u8(page + 41) == 0x9Cu8
+    }
+}
+
+test "exception_ptr lifecycle refcounting copy_ctor dtor alias-safety and rethrow" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        provide { MockHostHooks(ctrl) } {
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+
+        let base = page
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 16, base)
+        // Build CatchableType at base+0x200, CTA at base+0x240, ThrowInfo at base+0x260
+        port_guest_mem.GuestMemSys.wr_u32(base + 0x200 + 20, 8u32) // size = 8
+        port_guest_mem.GuestMemSys.wr_u32(base + 0x200 + 24, 0x100u32) // copy_ctor RVA
+        port_guest_mem.GuestMemSys.wr_u32(base + 0x240 + 0, 1u32) // count = 1
+        port_guest_mem.GuestMemSys.wr_u32(base + 0x240 + 4, 0x200u32) // ct[0] RVA
+        port_guest_mem.GuestMemSys.wr_u32(base + 0x260 + 4, 0x120u32) // dtor RVA
+        port_guest_mem.GuestMemSys.wr_u32(base + 0x260 + 12, 0x240u32) // cta RVA
+
+        // Sample { 101, 125 } at base+0x300
+        let sample = base + 0x300
+        port_guest_mem.GuestMemSys.wr_u32(sample, 101u32)
+        port_guest_mem.GuestMemSys.wr_u32(sample + 4, 125u32)
+
+        // Active EXCEPTION_RECORD at base+0x400
+        let rec = base + 0x400
+        port_guest_mem.GuestMemSys.wr_u32(rec + 0x00, STATUS_CPP_EH_EXCEPTION)
+        port_guest_mem.GuestMemSys.wr_u32(rec + 0x18, 4u32)
+        port_guest_mem.GuestMemSys.wr_u64(rec + 0x20, CXX_EH_MAGIC_NUMBER1)
+        port_guest_mem.GuestMemSys.wr_u64(rec + 0x28, sample)
+        port_guest_mem.GuestMemSys.wr_u64(rec + 0x30, base + 0x260)
+        port_guest_mem.GuestMemSys.wr_u64(rec + 0x38, base)
+
+        // Unaligned packed EP with canaries
+        let ep_x = base + 0x501
+        let ep_y = base + 0x521
+        let ep_z = base + 0x541
+        let ep_e = base + 0x561
+        port_guest_mem.GuestMemSys.wr_u8(base + 0x500, 0xA5u8)
+        port_guest_mem.GuestMemSys.wr_u8(base + 0x511, 0x5Au8)
+        exception_ptr_create(ep_x)
+        exception_ptr_create(ep_y)
+        exception_ptr_current(mut st, ep_e)
+        assert !exception_ptr_to_bool(ep_e)
+        assert exception_ptr_compare(ep_x, ep_e)
+
+        // Capture via current + copy_exception
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 0, rec)
+        exception_ptr_current(mut st, ep_x)
+        exception_ptr_copy_exception(mut st, ep_y, sample, base + 0x260)
+        assert exception_ptr_to_bool(ep_x) && exception_ptr_to_bool(ep_y)
+        assert !exception_ptr_compare(ep_x, ep_y)
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 72) == 2 // 2 copies
+
+        exception_ptr_copy(ep_z, ep_x)
+        let ctrl_ptr = port_guest_mem.GuestMemSys.rd_u64(ep_x + 8)
+        assert port_guest_mem.GuestMemSys.rd_u32(ctrl_ptr) == 2u32
+        exception_ptr_assign(mut st, ep_y, ep_z)
+        assert port_guest_mem.GuestMemSys.rd_u32(ctrl_ptr) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 80) == 1 // old y destroyed
+        exception_ptr_assign(mut st, ep_y, ep_y) // self-assign
+        assert port_guest_mem.GuestMemSys.rd_u32(ctrl_ptr) == 3u32
+
+        // Alias-safe copy_exception from y's own payload
+        let y_rec = port_guest_mem.GuestMemSys.rd_u64(ep_y)
+        let y_obj = port_guest_mem.GuestMemSys.rd_u64(y_rec + 0x28)
+        let y_ti = port_guest_mem.GuestMemSys.rd_u64(y_rec + 0x30)
+        exception_ptr_copy_exception(mut st, ep_y, y_obj, y_ti)
+        assert port_guest_mem.GuestMemSys.rd_u32(ctrl_ptr) == 2u32
+
+        exception_ptr_swap(ep_e, ep_x)
+        assert !exception_ptr_to_bool(ep_x) && exception_ptr_compare(ep_e, ep_z)
+        exception_ptr_destroy(mut st, ep_x)
+        exception_ptr_destroy(mut st, ep_z)
+        assert port_guest_mem.GuestMemSys.rd_u32(ctrl_ptr) == 1u32
+
+        // Rethrow yields transient clone leaving ep_e intact
+        assert exception_ptr_rethrow(mut st, ep_e).is_throw()
+        let .Some(pex) = take_pending_exception(mut st) else {
+        assert false
+        return
+    }
+        assert pex.code == STATUS_CPP_EH_EXCEPTION && pex.num_params == 4
+        assert pex.object_va != 0 && port_guest_mem.GuestMemSys.rd_u32(pex.object_va) == 101u32
+        assert port_guest_mem.GuestMemSys.rd_u32(ctrl_ptr) == 1u32
+
+        exception_ptr_destroy(mut st, ep_e)
+        exception_ptr_destroy(mut st, ep_y)
+        assert port_guest_mem.GuestMemSys.rd_u8(base + 0x500) == 0xA5u8
+        assert port_guest_mem.GuestMemSys.rd_u8(base + 0x511) == 0x5Au8
+
+        // Empty rethrow throws std::bad_exception
+        let empty_out = exception_ptr_rethrow(mut st, ep_x)
+        assert empty_out == .Throw { kind: "std::bad_exception", msg: "bad exception" }
+        }
+    }
+}
+
+test "ios_base streambuf ostream istream strstreambuf and unsigned short extraction" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        let pool = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        defer free_test_page(pool)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            MockHostHooks(ctrl),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_msvcp_all_exports(mut reg, mut st)
+
+        // 1. ios_base throw metadata across VC60 (3 types, 56 B) and VC140 (5 types, 40 B)
+        let ios = page + 3
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "??0ios_base@std@@IEAA@XZ", ios, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "?_Init@ios_base@std@@IEAAXXZ", ios, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "?exceptions@ios_base@std@@QEAAXH@Z", ios, 2, 0, 0, 0, 0)
+        let (o1, _) = call_reg_fn(mut st, reg, "msvcp140.dll", "?clear@ios_base@std@@QEAAXH@Z", ios, 2, 0, 0, 0, 0)
+        assert o1.is_throw()
+        let .Some(ex14) = take_pending_exception(mut st) else {
+        assert false
+        return
+    }
+        let cta14 = ex14.image_base + port_guest_mem.GuestMemSys.rd_u32(ex14.throw_info_va + 12).to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(cta14) == 5u32
+
+        // VC60 sliced copy to ::exception yields ""
+        let (o6, _) = call_reg_fn(mut st, reg, "msvcp60.dll", "?clear@ios_base@std@@QEAAXH_N@Z", ios, 2, 0, 0, 0, 0)
+        assert o6.is_throw()
+        let .Some(ex6) = take_pending_exception(mut st) else {
+        assert false
+        return
+    }
+        let cta6 = ex6.image_base + port_guest_mem.GuestMemSys.rd_u32(ex6.throw_info_va + 12).to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(cta6) == 3u32
+        let ct_base6 = ex6.image_base + port_guest_mem.GuestMemSys.rd_u32(cta6 + 12).to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u32(ct_base6 + 20) == 24u32
+        let copy6_va = ex6.image_base + port_guest_mem.GuestMemSys.rd_u32(ct_base6 + 24).to_u64()
+        let slice_dst = page + 129
+        let _ = dispatch_msvcp_token(mut st, copy6_va, slice_dst, ex6.object_va, 0, 0, 0)
+        let slice_vt = port_guest_mem.GuestMemSys.rd_u64(slice_dst)
+        let what_va = port_guest_mem.GuestMemSys.rd_u64(slice_vt + 8)
+        let what_out = dispatch_msvcp_token(mut st, what_va, slice_dst, 0, 0, 0, 0)
+        assert what_out is .Some(.Return(_))
+        if what_out is .Some(.Return(wp)) { assert read_test_cstr(wp) == "" }
+
+        // _Addstd refcount + erase callback
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?exceptions@ios_base@std@@QEAAXH@Z", ios, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?register_callback@ios_base@std@@QEAAXP6AXW4event@12@AEAV12@H@ZH@Z", ios, MOCK_FN_ERASE_CB, 37, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?_Addstd@ios_base@std@@IEAAXXZ", ios, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "?_Addstd@ios_base@std@@IEAAXXZ", ios, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "??1ios_base@std@@UEAA@XZ", ios, 0, 0, 0, 0, 0)
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 112) == 0
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", "??1ios_base@std@@UEAA@XZ", ios, 0, 0, 0, 0, 0)
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 112) == 1
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 104) == 37
+
+        // 2. istream readsome nested lock/unlock event trace 121344
+        let sb = page + 257
+        let ist = page + 513
+        let dst = page + 700
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", r#"??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ"#, sb, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", r#"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N1@Z"#, ist, sb, 0, 0, 1, 0)
+        let orig_vt = port_guest_mem.GuestMemSys.rd_u64(sb)
+        let custom_vt = page + 800
+        let _ = guest_copy_bytes(custom_vt, orig_vt, 15 * 8)
+        port_guest_mem.GuestMemSys.wr_u64(custom_vt + 8, MOCK_FN_LOCK)
+        port_guest_mem.GuestMemSys.wr_u64(custom_vt + 16, MOCK_FN_UNLOCK)
+        port_guest_mem.GuestMemSys.wr_u64(custom_vt + 40, MOCK_FN_SHOWMANYC)
+        port_guest_mem.GuestMemSys.wr_u64(custom_vt + 64, MOCK_FN_XSGETN)
+        port_guest_mem.GuestMemSys.wr_u64(sb, custom_vt)
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "?exceptions@ios_base@std@@QEAAXH@Z", ist + 24, 2, 0, 0, 0, 0)
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 32, 0)
+        let (r_out, _) = call_reg_fn(mut st, reg, "msvcp140.dll", r#"?readsome@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_JPEAD_J@Z"#, ist, dst, 2, 0, 0, 0)
+        assert r_out == .Throw { kind: "std::ios_base::failure", msg: "failbit is set" }
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 32) == 121344
+        assert port_guest_mem.GuestMemSys.rd_u8(dst) == 0xF2u8
+        assert call_reg_fn(mut st, reg, "msvcp140.dll", r#"?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ"#, ist, 0, 0, 0, 0, 0).0 == .Return(1)
+
+        // 3. ostream float formatting + width padding + complex insertion + _Osfx
+        let os_buf = page + 1025
+        let out_mem = page + 1201
+        let ost = page + 1401
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", r#"??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ"#, os_buf, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", r#"?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z"#, os_buf, out_mem, out_mem + 32, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", r#"??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z"#, ost, os_buf, 0, 1, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", r#"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z"#, ost, 0, 0, 0, 0, std.f64.to_bits(-2.5))
+        port_guest_mem.GuestMemSys.wr_u8(out_mem + 4, 0u8)
+        assert read_test_cstr(out_mem) == "-2.5"
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", r#"?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z"#, ost + 8, 0x23u64, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", "?width@ios_base@std@@QEAA_J_J@Z", ost + 8, 14, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", r#"?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z"#, os_buf, out_mem, out_mem + 32, 0, 0, 0)
+        let cpx_va = page + 1601
+        port_guest_mem.GuestMemSys.wr_f64(cpx_va, 1.25)
+        port_guest_mem.GuestMemSys.wr_f64(cpx_va + 8, -2.5)
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", r#"??$?6NDU?$char_traits@D@std@@@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@0@AEAV10@AEBV?$complex@N@0@@Z"#, ost, cpx_va, 0, 0, 0, 0)
+        port_guest_mem.GuestMemSys.wr_u8(out_mem + 14, 0u8)
+        assert read_test_cstr(out_mem) == "###(1.25,-2.5)"
+
+        // 4. strstreambuf custom alloc (32 -> 48), freeze, seekoff/pos, pbackfail
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 40, pool)
+        let ssb = page + 1801
+        let src = page + 2000
+        for i in 0u64..32u64 { port_guest_mem.GuestMemSys.wr_u8(src + i, (0x80u64 + i).to_u8()) }
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", "??0strstreambuf@std@@QEAA@P6APEAX_K@ZP6AXPEAX@Z@Z", ssb, MOCK_FN_PALLOC, MOCK_FN_PFREE, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", r#"?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z"#, ssb, src, 32, 0, 0, 0).0 == .Return(32)
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", r#"?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"#, ssb, 0, 0, 0, 0, 0).0 == .Return(0x80)
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 64, 1) // reject growth
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", r#"?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z"#, ssb, 0xC0, 0, 0, 0, 0).0 == .Return(0xFFFF_FFFFu64)
+        port_guest_mem.GuestMemSys.wr_u64(ctrl + 64, 0)
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", r#"?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z"#, ssb, 0xC0, 0, 0, 0, 0).0 == .Return(0xC0)
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 48) == 3
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 128) == 32
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 136) == 48
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 144) == 48
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 56) == 1
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", "?pcount@strstreambuf@std@@QEBA_JXZ", ssb, 0, 0, 0, 0, 0).0 == .Return(33)
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", "?freeze@strstreambuf@std@@QEAAX_N@Z", ssb, 1, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", r#"?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z"#, ssb, src, 3, 0, 0, 0).0 == .Return(0)
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", "?freeze@strstreambuf@std@@QEAAX_N@Z", ssb, 0, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", r#"?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z"#, ssb, src, 3, 0, 0, 0).0 == .Return(3)
+        let fpos_ret = page + 2100
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", r#"?pubseekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@H@2@_JHH@Z"#, ssb, fpos_ret, (-1i64).cast_unsigned(), 2, 1, 0)
+        assert port_guest_mem.GuestMemSys.rd_u64(fpos_ret) == 35
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", r#"?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"#, ssb, 0, 0, 0, 0, 0).0 == .Return(0x82)
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", "?pbackfail@strstreambuf@std@@MEAAHH@Z", ssb, 0xDA, 0, 0, 0, 0).0 == .Return(0xDA)
+        let _ = call_reg_fn(mut st, reg, "msvcp90.dll", "??1strstreambuf@std@@UEAA@XZ", ssb, 0, 0, 0, 0, 0)
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 56) == 2
+
+        // 5. msvcp60 basic_istream<unsigned short> member vs free operator>> (abi #24)
+        let wsrc = page + 2200
+        let txt = std.bytes.of_str(" 65535 123!")
+        for i in 0u64..txt.len() { port_guest_mem.GuestMemSys.wr_u16(wsrc + i * 2, txt[i].to_u16()) }
+        let wsb = page + 2401
+        let wist = page + 2600
+        let val_va = page + 2800
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", r#"??0?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAA@XZ"#, wsb, 0, 0, 0, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", r#"?setg@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXPEAG00@Z"#, wsb, wsrc, wsrc, wsrc + 22, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", r#"??0?$basic_istream@GU?$char_traits@G@std@@@std@@QEAA@PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@_N@Z"#, wist, wsb, 0, 1, 0, 0)
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", r#"??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAG@Z"#, wist, val_va, 0, 0, 0, 0)
+        assert port_guest_mem.GuestMemSys.rd_u16(val_va) == 65535u16
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", r#"??$?5GU?$char_traits@G@std@@@std@@YAAEAV?$basic_istream@GU?$char_traits@G@std@@@0@AEAV10@AEAG@Z"#, wist, val_va, 0, 0, 0, 0)
+        assert port_guest_mem.GuestMemSys.rd_u16(val_va) == 0x31u16
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", r#"??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAG@Z"#, wist, val_va, 0, 0, 0, 0)
+        assert port_guest_mem.GuestMemSys.rd_u16(val_va) == 23u16
+        let _ = call_reg_fn(mut st, reg, "msvcp60.dll", r#"??$?5GU?$char_traits@G@std@@@std@@YAAEAV?$basic_istream@GU?$char_traits@G@std@@@0@AEAV10@AEAG@Z"#, wist, val_va, 0, 0, 0, 0)
+        assert port_guest_mem.GuestMemSys.rd_u16(val_va) == 0x21u16
+        }
+    }
+}
+
+test "locale _Locinfo _Yarn facets and legacy basic_string errors" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            MockHostHooks(ctrl),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_msvcp_all_exports(mut reg, mut st)
+
+        // _Locinfo rejects NULL without touching canaries, accepts "C"
+        let li = page + 1
+        port_guest_mem.GuestMemSys.wr_u8(page, 0xA5u8)
+        port_guest_mem.GuestMemSys.wr_u8(page + 105, 0x5Au8)
+        let (bad_li, _) = call_reg_fn(mut st, reg, "msvcp140.dll", "??0_Locinfo@std@@QEAA@PEBD@Z", li, 0, 0, 0, 0, 0)
+        assert bad_li == .Throw { kind: "std::runtime_error", msg: "bad locale name" }
+        let c_str = page + 200
+        write_test_cstr(c_str, "C")
+        assert call_reg_fn(mut st, reg, "msvcp140.dll", "??0_Locinfo@std@@QEAA@PEBD@Z", li, c_str, 0, 0, 0, 0).0 == .Return(li)
+        let (days_out, _) = call_reg_fn(mut st, reg, "msvcp140.dll", "?_Getdays@_Locinfo@std@@QEBAPEBDXZ", li, 0, 0, 0, 0, 0)
+        assert days_out is .Return(_)
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", "??1_Locinfo@std@@QEAA@XZ", li, 0, 0, 0, 0, 0)
+        assert port_guest_mem.GuestMemSys.rd_u8(page) == 0xA5u8
+        assert port_guest_mem.GuestMemSys.rd_u8(page + 105) == 0x5Au8
+
+        // Named facet (time_put<G>) stores refs at +8 and rejects null name
+        let fac = page + 301
+        let (bad_f, _) = call_reg_fn(mut st, reg, "msvcp90.dll", r#"??0?$numpunct@D@std@@IEAA@PEBD_K_N@Z"#, fac, 0, 7, 0, 0, 0)
+        assert bad_f == .Throw { kind: "std::runtime_error", msg: "bad locale name" }
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", r#"??0?$numpunct@D@std@@IEAA@PEBD_K_N@Z"#, fac, c_str, 7, 0, 0, 0).0 == .Return(fac)
+        assert port_guest_mem.GuestMemSys.rd_u64(fac + 8) == 7
+
+        // _Yarn<char>
+        let y = page + 400
+        let hi = page + 430
+        write_test_cstr(hi, "hello")
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", r#"??0?$_Yarn@D@std@@QEAA@PEBD@Z"#, y, hi, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "msvcp140.dll", r#"?_Empty@?$_Yarn@D@std@@QEBA_NXZ"#, y, 0, 0, 0, 0, 0).0 == .Return(0)
+        let _ = call_reg_fn(mut st, reg, "msvcp140.dll", r#"??1?$_Yarn@D@std@@QEAA@XZ"#, y, 0, 0, 0, 0, 0)
+
+        // Legacy basic_string VC60 & VC90
+        let s_txt = page + 500
+        write_test_cstr(s_txt, "the original remains live")
+        let dlls = ["msvcp60.dll", "msvcp80.dll", "msvcp90.dll"]
+        for i in 0u64..3u64 {
+            let d = dlls[i]
+            let s = page + 601
+            assert call_reg_fn(mut st, reg, d, r#"??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAA@PEBDAEBV?$allocator@D@1@@Z"#, s, s_txt, page + 700, 0, 0, 0).0 == .Return(s)
+            assert call_reg_fn(mut st, reg, d, r#"?at@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAD_K@Z"#, s, 25, 0, 0, 0, 0).0 == .Throw { kind: "std::out_of_range", msg: "invalid string position" }
+            assert call_reg_fn(mut st, reg, d, r#"?append@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV12@_KD@Z"#, s, std.u64.MAX, 0x58u64, 0, 0, 0).0 == .Throw { kind: "std::length_error", msg: "string too long" }
+            let _ = call_reg_fn(mut st, reg, d, r#"?erase@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV12@_K0@Z"#, s, 3, std.u64.MAX, 0, 0, 0)
+            let _ = call_reg_fn(mut st, reg, d, r#"?append@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV12@_KD@Z"#, s, 2, 0x21u64, 0, 0, 0)
+            let (cs, _) = call_reg_fn(mut st, reg, d, r#"?c_str@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEBAPEBDXZ"#, s, 0, 0, 0, 0, 0)
+            if cs is .Return(cp) { assert read_test_cstr(cp) == "the!!" } else { assert false }
+            let _ = call_reg_fn(mut st, reg, d, r#"??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAA@XZ"#, s, 0, 0, 0, 0, 0)
+        }
+        }
+    }
+}
+
+test "std::complex all 33 msvcp90 exports plus sin arg pow and edge cases" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = alloc_test_page()
+        defer free_test_page(page)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            MsvcpHostHooks.Unavailable,
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_msvcp_all_exports(mut reg, mut st)
+
+        // Verify all 33 msvcp90.exports symbols resolve as FnPtr
+        let syms: [str; 33] = [
+            r#"??$?DM@std@@YA?AV?$complex@M@0@AEBV10@0@Z"#
+            r#"??$?DN@std@@YA?AV?$complex@N@0@AEBV10@0@Z"#
+            r#"??$?DO@std@@YA?AV?$complex@O@0@AEBV10@0@Z"#
+            r#"??$?KM@std@@YA?AV?$complex@M@0@AEBV10@0@Z"#
+            r#"??$?KN@std@@YA?AV?$complex@N@0@AEBV10@0@Z"#
+            r#"??$?KO@std@@YA?AV?$complex@O@0@AEBV10@0@Z"#
+            r#"??$_Fabs@M@std@@YAMAEBV?$complex@M@0@PEAH@Z"#
+            r#"??$_Fabs@N@std@@YANAEBV?$complex@N@0@PEAH@Z"#
+            r#"??$_Fabs@O@std@@YAOAEBV?$complex@O@0@PEAH@Z"#
+            r#"??$abs@M@std@@YAMAEBV?$complex@M@0@@Z"#
+            r#"??$abs@N@std@@YANAEBV?$complex@N@0@@Z"#
+            r#"??$abs@O@std@@YAOAEBV?$complex@O@0@@Z"#
+            r#"??$pow@M@std@@YA?AV?$complex@M@0@AEBV10@H@Z"#
+            r#"??$pow@N@std@@YA?AV?$complex@N@0@AEBV10@H@Z"#
+            r#"??$pow@O@std@@YA?AV?$complex@O@0@AEBV10@H@Z"#
+            r#"??$sqrt@M@std@@YA?AV?$complex@M@0@AEBV10@@Z"#
+            r#"??$sqrt@N@std@@YA?AV?$complex@N@0@AEBV10@@Z"#
+            r#"??$sqrt@O@std@@YA?AV?$complex@O@0@AEBV10@@Z"#
+            r#"??0?$complex@M@std@@QEAA@AEBM0@Z"#
+            r#"??0?$complex@N@std@@QEAA@AEBN0@Z"#
+            r#"??0?$complex@O@std@@QEAA@AEBO0@Z"#
+            r#"??X?$complex@M@std@@QEAAAEAV01@AEBV01@@Z"#
+            r#"??X?$complex@N@std@@QEAAAEAV01@AEBV01@@Z"#
+            r#"??X?$complex@O@std@@QEAAAEAV01@AEBV01@@Z"#
+            r#"?imag@?$_Complex_base@MU_C_float_complex@@@std@@QEAAMAEBM@Z"#
+            r#"?imag@?$_Complex_base@MU_C_float_complex@@@std@@QEBAMXZ"#
+            r#"?imag@?$_Complex_base@NU_C_double_complex@@@std@@QEAANAEBN@Z"#
+            r#"?imag@?$_Complex_base@NU_C_double_complex@@@std@@QEBANXZ"#
+            r#"?imag@?$_Complex_base@OU_C_ldouble_complex@@@std@@QEAAOAEBO@Z"#
+            r#"?imag@?$_Complex_base@OU_C_ldouble_complex@@@std@@QEBAOXZ"#
+            r#"?real@?$_Complex_base@MU_C_float_complex@@@std@@QEBAMXZ"#
+            r#"?real@?$_Complex_base@NU_C_double_complex@@@std@@QEBANXZ"#
+            r#"?real@?$_Complex_base@OU_C_ldouble_complex@@@std@@QEBAOXZ"#
+        ]
+        for i in 0u64..33u64 {
+            assert (try reg.resolve_name("msvcp90.dll", syms[i])) is .Ok(.FnPtr(_))
+        }
+
+        // Unaligned complex<double> & float checks
+        let z = page + 1
+        let w = page + 33
+        let out = page + 65
+        let exp_va = page + 97
+        port_guest_mem.GuestMemSys.wr_f64(z, 3.0)
+        port_guest_mem.GuestMemSys.wr_f64(z + 8, 4.0)
+        port_guest_mem.GuestMemSys.wr_f64(w, 2.0)
+        port_guest_mem.GuestMemSys.wr_f64(w + 8, -1.0)
+        let (_, fabs_x) = call_reg_fn(mut st, reg, "msvcp90.dll", r#"??$_Fabs@N@std@@YANAEBV?$complex@N@0@PEAH@Z"#, z, exp_va, 0, 0, 0, 0)
+        assert std.f64.from_bits(fabs_x) == 1.25 && port_guest_mem.GuestMemSys.rd_u32(exp_va) == 2u32
+        let (mr, im) = complex_div(3.0, 4.0, 0.0, 0.0)
+        assert std.f64.is_nan(mr) && std.f64.is_nan(im)
+        let (fm, fe) = complex_fabs(mr, im)
+        assert std.f64.is_nan(fm) && fe == 0
+        let (ifm, ife) = complex_fabs(std.f64.INFINITY, 1.0)
+        assert std.f64.is_infinite(ifm) && ife == 2
+        let (sr, si) = complex_sqrt(-4.0, -0.0)
+        assert std.f64.abs(sr) < 1e-12 && std.f64.abs(si - (-2.0)) < 1e-12
+        let (pr, pi) = complex_pow_int(2.0, -1.0, -2)
+        assert std.f64.abs(pr - 0.12) < 1e-12 && std.f64.abs(pi - 0.16) < 1e-12
+        assert call_reg_fn(mut st, reg, "msvcp90.dll", r#"??$?DN@std@@YA?AV?$complex@N@0@AEBV10@0@Z"#, out, z, w, 0, 0, 0).0 == .Return(out)
+        assert port_guest_mem.GuestMemSys.rd_f64(out) == 10.0 && port_guest_mem.GuestMemSys.rd_f64(out + 8) == 5.0
+        }
+    }
+}
+
+test "concrt140 task collections policy scheduler context alloc queue and agents" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            MockHostHooks(ctrl),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+        let .Some(st) = (try MsvcpState.default_new()).ok() else {
+        assert false
+        return
+    }
+        defer st.destroy()
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = register_msvcp_all_exports(mut reg, mut st)
+
+        // _TaskCollection lifecycle, duplicate schedule, cancel, missing_wait, unwind suppression
+        let tc = page + 16
+        let chore = page + 300
+        port_guest_mem.GuestMemSys.wr_u64(chore + 8, MOCK_FN_CHORE)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "??0_TaskCollection@details@Concurrency@@QEAA@XZ", tc, 0, 0, 0, 0, 0).0 == .Return(tc)
+        assert port_guest_mem.GuestMemSys.rd_u32(tc + 8) == 0x0FFF_FFFFu32
+        assert port_guest_mem.GuestMemSys.rd_u64(tc + 168) == tc
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", tc, chore, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", tc, chore, 0, 0, 0, 0).0 == .Throw {
+            kind: "Concurrency::invalid_multiple_scheduling"
+            msg: "Chore scheduled multiple times"
+        }
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?_RunAndWait@_TaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z", tc, 0, 0, 0, 0, 0).0 == .Return(1)
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 88) == 1
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "?_Cancel@_TaskCollection@details@Concurrency@@QEAAXXZ", tc, 0, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?_RunAndWait@_TaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z", tc, 0, 0, 0, 0, 0).0 == .Return(2)
+
+        // Missing wait throws when uncaught == 0, suppresses when uncaught > 0
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", tc, chore, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "??1_TaskCollection@details@Concurrency@@QEAA@XZ", tc, 0, 0, 0, 0, 0).0 == .Throw {
+            kind: "Concurrency::missing_wait"
+            msg: "Missing call to _RunAndWait"
+        }
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "?_Schedule@_TaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", tc, chore, 0, 0, 0, 0)
+        port_guest_mem.GuestMemSys.wr_u32(ctrl + 8, 1u32)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "??1_TaskCollection@details@Concurrency@@QEAA@XZ", tc, 0, 0, 0, 0, 0).0 == .Return(0)
+        port_guest_mem.GuestMemSys.wr_u32(ctrl + 8, 0u32)
+
+        // SchedulerPolicy validation
+        let pol = page + 400
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "??0SchedulerPolicy@Concurrency@@QEAA@XZ", pol, 0, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?SetConcurrencyLimits@SchedulerPolicy@Concurrency@@QEAAXII@Z", pol, 2, 4, 0, 0, 0).0 == .Return(0)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?GetPolicyValue@SchedulerPolicy@Concurrency@@QEBAIW4PolicyElementKey@2@@Z", pol, 10, 0, 0, 0, 0).0 == .Throw {
+            kind: "Concurrency::invalid_scheduler_policy_key"
+            msg: "Invalid policy"
+        }
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?SetPolicyValue@SchedulerPolicy@Concurrency@@QEAAIW4PolicyElementKey@2@I@Z", pol, 1, 1, 0, 0, 0).0 == .Throw {
+            kind: "Concurrency::invalid_scheduler_policy_key"
+            msg: "MaxConcurrency"
+        }
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?SetConcurrencyLimits@SchedulerPolicy@Concurrency@@QEAAXII@Z", pol, 2, 1, 0, 0, 0).0 == .Throw {
+            kind: "Concurrency::invalid_scheduler_policy_thread_specification"
+            msg: "Unknown exception"
+        }
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "??1SchedulerPolicy@Concurrency@@QEAA@XZ", pol, 0, 0, 0, 0, 0)
+
+        // Alloc / NFS_Allocate overflow
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?Alloc@Concurrency@@YAPEAX_K@Z", std.u64.MAX, 0, 0, 0, 0, 0).0 == .Throw {
+            kind: "std::bad_alloc"
+            msg: "bad allocation"
+        }
+        assert call_reg_fn(mut st, reg, "msvcp100.dll", "?NFS_Allocate@details@Concurrency@@YAPEAX_K0PEAX@Z", std.u64.MAX, 2, 0, 0, 0, 0).0 == .Throw {
+            kind: "std::bad_alloc"
+            msg: "bad allocation"
+        }
+
+        // _Concurrent_queue_base_v4 push/pop & _Concurrent_vector_base_v4 throw
+        let q = page + 500
+        let in_v = page + 520
+        let out_v = page + 536
+        port_guest_mem.GuestMemSys.wr_u64(in_v, 0xCAFE_BABEu64)
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "??0_Concurrent_queue_base_v4@details@Concurrency@@IEAA@_K@Z", q, 8, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?_Internal_empty@_Concurrent_queue_base_v4@details@Concurrency@@IEBA_NXZ", q, 0, 0, 0, 0, 0).0 == .Return(1)
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "?_Internal_push@_Concurrent_queue_base_v4@details@Concurrency@@IEAAXPEBX@Z", q, in_v, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?_Internal_size@_Concurrent_queue_base_v4@details@Concurrency@@IEBA_KXZ", q, 0, 0, 0, 0, 0).0 == .Return(1)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?_Internal_pop_if_present@_Concurrent_queue_base_v4@details@Concurrency@@IEAA_NPEAX@Z", q, out_v, 0, 0, 0, 0).0 == .Return(1)
+        assert port_guest_mem.GuestMemSys.rd_u64(out_v) == 0xCAFE_BABEu64
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "??1_Concurrent_queue_base_v4@details@Concurrency@@MEAA@XZ", q, 0, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?_Internal_throw_exception@_Concurrent_vector_base_v4@details@Concurrency@@IEBAX_K@Z", q, 2, 0, 0, 0, 0).0 == .Throw {
+            kind: "std::range_error"
+            msg: "Index is inside segment which failed to be allocated"
+        }
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?_Internal_throw_exception@_Concurrent_vector_base_v4@details@Concurrency@@IEBAX_K@Z", q, 1u64 << 32, 0, 0, 0, 0).0 == .Return(0)
+
+        // Agent cancel & wait
+        let ag = page + 600
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "??0agent@Concurrency@@QEAA@XZ", ag, 0, 0, 0, 0, 0)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?wait@agent@Concurrency@@SA?AW4agent_status@2@PEAV12@I@Z", ag, 0, 0, 0, 0, 0).0 == .Throw {
+            kind: "Concurrency::operation_timed_out"
+            msg: "Unknown exception"
+        }
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?cancel@agent@Concurrency@@QEAA_NXZ", ag, 0, 0, 0, 0, 0).0 == .Return(1)
+        assert call_reg_fn(mut st, reg, "concrt140.dll", "?wait@agent@Concurrency@@SA?AW4agent_status@2@PEAV12@I@Z", ag, 0, 0, 0, 0, 0).0 == .Return(4)
+        let _ = call_reg_fn(mut st, reg, "concrt140.dll", "??1agent@Concurrency@@UEAA@XZ", ag, 0, 0, 0, 0, 0)
+
+        // _ContextCallback::_CallInContext
+        let fn_obj = page + 701
+        let fn_vt = page + 801
+        port_guest_mem.GuestMemSys.wr_u64(fn_vt + 16, MOCK_FN_CTX_INVOKE)
+        port_guest_mem.GuestMemSys.wr_u64(fn_vt + 32, MOCK_FN_CTX_TIDY)
+        port_guest_mem.GuestMemSys.wr_u64(fn_obj, fn_vt)
+        port_guest_mem.GuestMemSys.wr_u64(fn_obj + 56, fn_obj)
+        assert call_reg_fn(mut st, reg, "msvcp140.dll", r#"?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z"#, page + 900, fn_obj, 1, 0, 0, 0).0 == .Return(0)
+        assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 120) == 11
+        assert port_guest_mem.GuestMemSys.rd_u64(fn_obj + 56) == 0
+        assert call_reg_fn(mut st, reg, "msvcp140.dll", r#"?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z"#, page + 900, fn_obj, 0, 0, 0, 0).0 == .Throw {
+            kind: "std::bad_function_call"
+            msg: "bad function call"
+        }
+
+        // Versioned _Throw_C_error / _Throw_future_error / _Xregex_error (abi #15)
+        assert call_reg_fn(mut st, reg, "msvcp110.dll", "?_Throw_C_error@std@@YAXH@Z", 0, 0, 0, 0, 0, 0).0 == .Return(0)
+        assert call_reg_fn(mut st, reg, "msvcp110.dll", "?_Throw_C_error@std@@YAXH@Z", 4, 0, 0, 0, 0, 0).0 == .Throw {
+            kind: "std::system_error"
+            msg: "invalid argument"
+        }
+        assert call_reg_fn(mut st, reg, "msvcp120.dll", "?_Throw_C_error@std@@YAXH@Z", 4, 0, 0, 0, 0, 0).0 == .Throw {
+            kind: "std::system_error"
+            msg: "invalid argument: invalid argument"
+        }
+        assert call_reg_fn(mut st, reg, "msvcp140.dll", "?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", 2, 0, 0, 0, 0, 0).0 == .Throw {
+            kind: "std::regex_error"
+            msg: "regex_error(error_escape)"
+        }
+        }
+    }
+}
+
+priv fn read_cstr_eq(va: u64, expected: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0 { return false }
+    let want = std.bytes.of_str(expected)
+    for i in 0u64..want.len() {
+        if port_guest_mem.GuestMemSys.rd_u8(va + i) != want[i] {
+            return false
+        }
+    }
+    port_guest_mem.GuestMemSys.rd_u8(va + want.len()) == 0u8
+}
+
+test "legacy ios_base failure RTTI chains sliced copy_ctor canaries and vc6 strstream" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctrl = alloc_test_page()
+        let page = alloc_test_page()
+        defer free_test_page(ctrl)
+        defer free_test_page(page)
+        provide {
+            std.sys.Clock.Fixed,
+            win32_abi_core.RuntimeClock.Zero,
+            MsvcpCallbackRunner.Unavailable,
+            MockHostHooks(ctrl),
+            ThreadSpawnHook.Unsupported,
+            TaskSpawnHook.Inline,
+        } {
+            let .Some(st) = (try MsvcpState.default_new()).ok() else {
+                assert false
+                return
+            }
+            defer st.destroy()
+            let fake_ti_vt: u64 = 0x1234_5678_9ABC_0000u64
+            st.set_type_info_vftable(fake_ti_vt)
+            let reg = win32_abi_core.DllRegistry.new()
+            let _ = register_msvcp_all_exports(mut reg, mut st)
+
+            let dlls: [str; 4] = ["msvcp60.dll", "msvcp80.dll", "msvcp100.dll", "msvcp140.dll"]
+            let counts: [u32; 4] = [3u32, 3u32, 4u32, 5u32]
+            let sizes0: [u32; 4] = [56u32, 64u32, 40u32, 40u32]
+            let base_names: [str; 4] = [".?AVexception@@", ".?AVexception@std@@", ".?AVexception@std@@", ".?AVexception@std@@"]
+            let base_whats: [str; 4] = ["", "Unknown exception", "failbit is set", "failbit is set"]
+
+            let ios = page + 3
+            let copy_buf = page + 256
+            let frame = port_guest_mem.CallFrame.zero()
+            for di in 0u64..4u64 {
+                let dll = dlls[di]
+                assert call_reg_fn(mut st, reg, dll, "??0ios_base@std@@IEAA@XZ", ios, 0, 0, 0, 0, 0).0 == .Return(ios)
+                let _ = call_reg_fn(mut st, reg, dll, "?_Init@ios_base@std@@IEAAXXZ", ios, 0, 0, 0, 0, 0)
+                let _ = call_reg_fn(mut st, reg, dll, "?exceptions@ios_base@std@@QEAAXH@Z", ios, 2, 0, 0, 0, 0)
+                let _ = call_reg_fn(mut st, reg, dll, "?clear@ios_base@std@@QEAAXH@Z", ios, 2, 0, 0, 0, 0)
+                let .Some(pe) = take_pending_exception(mut st) else {
+                    assert false
+                    return
+                }
+                assert pe.code == 0xE06D_7363u32
+                let base = pe.image_base
+                let dtor_rva = port_guest_mem.GuestMemSys.rd_u32(pe.throw_info_va + 4)
+                let cta_rva = port_guest_mem.GuestMemSys.rd_u32(pe.throw_info_va + 12)
+                assert dtor_rva != 0u32 && cta_rva != 0u32
+                let cnt = port_guest_mem.GuestMemSys.rd_u32(base + cta_rva.to_u64())
+                assert cnt == counts[di]
+                for ci in 0u64..cnt.to_u64() {
+                    let ct_rva = port_guest_mem.GuestMemSys.rd_u32(base + cta_rva.to_u64() + 4 + ci * 4)
+                    let ct = base + ct_rva.to_u64()
+                    let td_rva = port_guest_mem.GuestMemSys.rd_u32(ct + 4)
+                    let sz = port_guest_mem.GuestMemSys.rd_u32(ct + 20)
+                    let cc_rva = port_guest_mem.GuestMemSys.rd_u32(ct + 24)
+                    if ci == 0 { assert sz == sizes0[di] }
+                    assert port_guest_mem.GuestMemSys.rd_u64(base + td_rva.to_u64()) == fake_ti_vt
+                    // Odd-address sliced copy + canary check + CompleteObjectLocator check
+                    for k in 0u64..70u64 {
+                        port_guest_mem.GuestMemSys.wr_u8(copy_buf + k, 0xA5u8)
+                    }
+                    let dst_obj = copy_buf + 1
+                    frame.gpr[0] = dst_obj
+                    frame.gpr[1] = pe.object_va
+                    assert dispatch_msvcp_any_frame(mut st, base + cc_rva.to_u64(), mut frame, 0) == .Some(.Return(dst_obj))
+                    let vptr = port_guest_mem.GuestMemSys.rd_u64(dst_obj)
+                    let col = port_guest_mem.GuestMemSys.rd_u64(vptr - 8)
+                    assert port_guest_mem.GuestMemSys.rd_u32(col) == 1u32
+                    let col_td = port_guest_mem.GuestMemSys.rd_u32(col + 12).to_u64()
+                    let col_self = port_guest_mem.GuestMemSys.rd_u32(col + 20).to_u64()
+                    let dyn_name = (col - col_self) + col_td + 16
+                    if ci == cnt.to_u64() - 1 {
+                        assert read_cstr_eq(dyn_name, base_names[di])
+                        let what_va = port_guest_mem.GuestMemSys.rd_u64(vptr + 8)
+                        frame.gpr[0] = dst_obj
+                        let .Some(.Return(wptr)) = dispatch_msvcp_any_frame(mut st, what_va, mut frame, 0) else {
+                            assert false
+                            return
+                        }
+                        assert read_cstr_eq(wptr, base_whats[di])
+                    }
+                    let del_va = port_guest_mem.GuestMemSys.rd_u64(vptr)
+                    frame.gpr[0] = dst_obj
+                    frame.gpr[1] = 0u64
+                    assert dispatch_msvcp_any_frame(mut st, del_va, mut frame, 0) == .Some(.Return(dst_obj))
+                    assert port_guest_mem.GuestMemSys.rd_u8(copy_buf) == 0xA5u8
+                    for k in (1u64 + sz.to_u64())..70u64 {
+                        assert port_guest_mem.GuestMemSys.rd_u8(copy_buf + k) == 0xA5u8
+                    }
+                }
+                frame.gpr[0] = pe.object_va
+                let _ = dispatch_msvcp_any_frame(mut st, base + dtor_rva.to_u64(), mut frame, 0)
+                let _ = call_reg_fn(mut st, reg, dll, "??1ios_base@std@@UEAA@XZ", ios, 0, 0, 0, 0, 0)
+            }
+
+            // VC6 ostrstream & strstream layout + ate append + overflow + canaries
+            for both in 0u64..2u64 {
+                let raw = page + 1024
+                for k in 0u64..280u64 {
+                    port_guest_mem.GuestMemSys.wr_u8(raw + k, 0xADu8)
+                }
+                let stream = raw + 1
+                let output = stream + (if both != 0 { 16u64 } else { 0u64 })
+                let s_ios = stream + (if both != 0 { 176u64 } else { 160u64 })
+                let dest = page + 1400
+                port_guest_mem.GuestMemSys.wr_u8(dest + 0, 0x61u8) // 'a'
+                port_guest_mem.GuestMemSys.wr_u8(dest + 1, 0x62u8) // 'b'
+                port_guest_mem.GuestMemSys.wr_u8(dest + 2, 0x63u8) // 'c'
+                port_guest_mem.GuestMemSys.wr_u8(dest + 3, 0u8)
+                port_guest_mem.GuestMemSys.wr_u8(dest + 8, 0x21u8) // '!'
+                let ctor_sym = if both != 0 { "??0strstream@std@@QEAA@PEAD_JH@Z" } else { "??0ostrstream@std@@QEAA@PEAD_JH@Z" }
+                let dtor_sym = if both != 0 { "??1strstream@std@@UEAA@XZ" } else { "??1ostrstream@std@@UEAA@XZ" }
+                assert call_reg_fn(mut st, reg, "msvcp60.dll", ctor_sym, stream, dest, 8, 8, 1, 0).0 == .Return(stream)
+                let vb0 = port_guest_mem.GuestMemSys.rd_u64(stream)
+                let vbo = port_guest_mem.GuestMemSys.rd_u64(output)
+                assert port_guest_mem.GuestMemSys.rd_u32(vb0 + 4) == (if both != 0 { 176u32 } else { 160u32 })
+                assert port_guest_mem.GuestMemSys.rd_u32(vbo + 4) == 160u32
+                assert port_guest_mem.GuestMemSys.rd_u64(s_ios + 72) == output + 8
+                let src5 = page + 1500
+                for k in 0u64..5u64 {
+                    port_guest_mem.GuestMemSys.wr_u8(src5 + k, (0x31u64 + k).to_u8())
+                }
+                let src6 = page + 1520
+                port_guest_mem.GuestMemSys.wr_u8(src6, 0x36u8)
+                assert call_reg_fn(mut st, reg, "msvcp60.dll", r#"?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z"#, output, src5, 5, 0, 0, 0).0 == .Return(output)
+                assert port_guest_mem.GuestMemSys.rd_u8(dest + 3) == 0x31u8 && port_guest_mem.GuestMemSys.rd_u8(dest + 7) == 0x35u8
+                assert call_reg_fn(mut st, reg, "msvcp60.dll", r#"?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z"#, output, src6, 1, 0, 0, 0).0 == .Return(output)
+                assert call_reg_fn(mut st, reg, "msvcp60.dll", "?rdstate@ios_base@std@@QEBAHXZ", s_ios, 0, 0, 0, 0, 0).0 == .Return(4)
+                assert port_guest_mem.GuestMemSys.rd_u8(dest + 8) == 0x21u8
+                assert call_reg_fn(mut st, reg, "msvcp60.dll", r#"?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ"#, output + 8, 0, 0, 0, 0, 0).0 == .Return(0x61)
+                let _ = call_reg_fn(mut st, reg, "msvcp60.dll", dtor_sym, s_ios, 0, 0, 0, 0, 0)
+                let _ = call_reg_fn(mut st, reg, "msvcp60.dll", r#"??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ"#, s_ios, 0, 0, 0, 0, 0)
+                assert port_guest_mem.GuestMemSys.rd_u8(raw) == 0xADu8
+                assert port_guest_mem.GuestMemSys.rd_u8(s_ios + 96) == 0xADu8
+            }
+        }
+    }
+}

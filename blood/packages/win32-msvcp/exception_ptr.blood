@@ -1,0 +1,361 @@
+/// Clean-room MIT/Apache-2.0 Win64 MSVC `std::exception_ptr` ABI
+/// (`?__ExceptionPtr*`, 10 exports) and `std::_Rethrow_future_exception`.
+///
+/// Layout (16 bytes, unaligned-safe via align-1 `port_guest_mem`):
+/// - `+0x00`: `EXCEPTION_RECORD*` (`0x98` bytes)
+/// - `+0x08`: `uint32_t*` atomic reference counter (shared control block)
+///
+/// All payload copies, `EXCEPTION_RECORD`s, and control blocks are allocated
+/// via `host_alloc` (delegating to `GetProcessHeap` when `MsvcpHostHooks` is
+/// wired, falling back to `MsvcpState.heap` otherwise) and freed atomically
+/// when the reference count drops from 1 to 0.
+namespace win32_msvcp
+
+/// Byte size of Win64 `std::exception_ptr` (`{ record, control }`).
+pub const EXCEPTION_PTR_SIZE: u64 = 16
+
+priv const CT_FLAG_HAS_VIRTUAL_BASE: u32 = 0x04
+
+/// Resolve the Win64 `image_base` for a `ThrowInfo*` (recognizing `state`'s
+/// own synthetic RTTI slab directly before consulting `MsvcpHostHooks`).
+priv fn resolve_throw_image_base(
+    state: MsvcpState,
+    throw_info_va: u64,
+) -> u64 needs { MsvcpHostHooks } {
+    if throw_info_va == 0 { return 0 }
+    if state.meta.ready
+        && throw_info_va >= state.meta.base
+        && throw_info_va < state.meta.base + DATA_SLAB_BYTES
+    {
+        return state.meta.base
+    }
+    MsvcpHostHooks.resolve_image_base(throw_info_va)
+}
+
+/// Deep-copy a C++ exception object described by `(throw_info_va, image_base)`
+/// onto the guest process heap. Returns the new object VA, or `.None`.
+priv fn clone_cxx_exception_object(
+    mut state: MsvcpState,
+    src_obj: u64,
+    throw_info_va: u64,
+    image_base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if src_obj == 0 || throw_info_va == 0 {
+        return .None
+    }
+    let cta_rva = guest_read_u32(throw_info_va + 12)?
+    if cta_rva == 0 { return .None }
+    let cta_va = checked_add64(image_base, cta_rva.to_u64())?
+    let count = guest_read_u32(cta_va)?
+    if count == 0 { return .None }
+    let ct0_rva = guest_read_u32(cta_va + 4)?
+    if ct0_rva == 0 { return .None }
+    let ct0_va = checked_add64(image_base, ct0_rva.to_u64())?
+    let ct_flags = guest_read_u32(ct0_va + 0)?
+    let obj_size = guest_read_u32(ct0_va + 20)?.to_u64()
+    let copy_rva = guest_read_u32(ct0_va + 24)?
+    let alloc_size = if obj_size == 0 { 8u64 } else { obj_size }
+    let dst_obj = host_alloc(mut state, alloc_size, true)?
+    if copy_rva != 0 {
+        let .Some(copy_va) = checked_add64(image_base, copy_rva.to_u64()) else {
+            host_free(mut state, dst_obj)
+            return .None
+        }
+        let vbase_arg: u64 = if (ct_flags & CT_FLAG_HAS_VIRTUAL_BASE) != 0 { 1u64 } else { 0u64 }
+        let _ = invoke_guest_or_thunk(mut state, copy_va, dst_obj, src_obj, vbase_arg, 0u64)
+    } else if obj_size > 0 {
+        let _ = guest_copy_bytes(dst_obj, src_obj, obj_size)
+    }
+    .Some(dst_obj)
+}
+
+/// Allocate a fresh `(EXCEPTION_RECORD*, control*)` pair holding a deep copy
+/// of `(src_obj, throw_info_va, image_base)`.
+priv fn alloc_exception_ptr_pair(
+    mut state: MsvcpState,
+    src_obj: u64,
+    throw_info_va: u64,
+    image_base: u64,
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let .Some(cloned_obj) = clone_cxx_exception_object(mut state, src_obj, throw_info_va, image_base) else {
+        return (0u64, 0u64)
+    }
+    let .Some(rec_va) = host_alloc(mut state, win32_abi_core.EXCEPTION_RECORD_SIZE, true) else {
+        destroy_cxx_exception_object(mut state, cloned_obj, throw_info_va, image_base)
+        return (0u64, 0u64)
+    }
+    let .Some(ctrl_va) = host_alloc(mut state, 8u64, true) else {
+        host_free(mut state, rec_va)
+        destroy_cxx_exception_object(mut state, cloned_obj, throw_info_va, image_base)
+        return (0u64, 0u64)
+    }
+    let _ = guest_write_u32(rec_va + 0x00, STATUS_CPP_EH_EXCEPTION)
+    let _ = guest_write_u32(rec_va + 0x04, win32_abi_core.EXCEPTION_NONCONTINUABLE)
+    let _ = guest_write_u64(rec_va + 0x08, 0u64)
+    let _ = guest_write_u64(rec_va + 0x10, 0u64)
+    let _ = guest_write_u32(rec_va + 0x18, 4u32)
+    let _ = guest_write_u64(rec_va + 0x20, CXX_EH_MAGIC_NUMBER1)
+    let _ = guest_write_u64(rec_va + 0x28, cloned_obj)
+    let _ = guest_write_u64(rec_va + 0x30, throw_info_va)
+    let _ = guest_write_u64(rec_va + 0x38, image_base)
+    if (ctrl_va & 3u64) == 0u64 {
+        let _ = (try port_guest_mem.atomic_store_u32(ctrl_va, 1u32, .Release)).is_ok()
+    } else {
+        let _ = guest_write_u32(ctrl_va, 1u32)
+    }
+    (rec_va, ctrl_va)
+}
+
+priv fn destroy_cxx_exception_object(
+    mut state: MsvcpState,
+    obj_va: u64,
+    throw_info_va: u64,
+    image_base: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if obj_va == 0 { return }
+    if throw_info_va != 0 {
+        let dtor_rva = guest_read_u32(throw_info_va + 4) ?? 0u32
+        if dtor_rva != 0 {
+            if checked_add64(image_base, dtor_rva.to_u64()) is .Some(dtor_va) {
+                let _ = invoke_guest_or_thunk(mut state, dtor_va, obj_va, 0u64, 0u64, 0u64)
+            }
+        }
+    }
+    host_free(mut state, obj_va)
+}
+
+priv fn ep_read_pair(ep_va: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if ep_va == 0 || checked_add64(ep_va, EXCEPTION_PTR_SIZE).is_none() {
+        return (0u64, 0u64)
+    }
+    let rec = guest_read_u64(ep_va) ?? 0u64
+    let ctrl = guest_read_u64(ep_va + 8) ?? 0u64
+    (rec, ctrl)
+}
+
+priv fn ep_write_pair(ep_va: u64, rec: u64, ctrl: u64) needs { port_guest_mem.GuestMemSys } {
+    if ep_va == 0 || checked_add64(ep_va, EXCEPTION_PTR_SIZE).is_none() {
+        return
+    }
+    let _ = guest_write_u64(ep_va, rec)
+    let _ = guest_write_u64(ep_va + 8, ctrl)
+}
+
+priv fn ep_inc_ref(ctrl: u64) needs { port_guest_mem.GuestMemSys } {
+    if ctrl == 0 { return }
+    if (ctrl & 3u64) == 0u64 {
+        let _ = (try port_guest_mem.atomic_fetch_add_u32(ctrl, 1u32, .AcqRel)).is_ok()
+    } else {
+        let cur = guest_read_u32(ctrl) ?? 0u32
+        let _ = guest_write_u32(ctrl, std.u32.saturating_add(cur, 1u32))
+    }
+}
+
+priv fn ep_release_pair(
+    mut state: MsvcpState,
+    rec: u64,
+    ctrl: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if ctrl == 0 { return }
+    let prev: u32 = if (ctrl & 3u64) == 0u64 {
+        (try port_guest_mem.atomic_fetch_sub_u32(ctrl, 1u32, .AcqRel)).ok() ?? 0u32
+    } else {
+        let cur = guest_read_u32(ctrl) ?? 0u32
+        if cur > 0 {
+            let _ = guest_write_u32(ctrl, cur - 1u32)
+        }
+        cur
+    }
+    if prev != 1u32 { return }
+    if rec != 0 {
+        let code = guest_read_u32(rec + 0x00) ?? 0u32
+        let count = guest_read_u32(rec + 0x18) ?? 0u32
+        if code == STATUS_CPP_EH_EXCEPTION && count >= 4 {
+            let obj = guest_read_u64(rec + 0x28) ?? 0u64
+            let ti = guest_read_u64(rec + 0x30) ?? 0u64
+            let base = guest_read_u64(rec + 0x38) ?? 0u64
+            destroy_cxx_exception_object(mut state, obj, ti, base)
+        }
+        host_free(mut state, rec)
+    }
+    host_free(mut state, ctrl)
+}
+
+/// `__ExceptionPtrCreate(void* ep)`: initialize `ep` to the empty state.
+pub fn exception_ptr_create(ep_va: u64) needs { port_guest_mem.GuestMemSys } {
+    ep_write_pair(ep_va, 0u64, 0u64)
+}
+
+/// `__ExceptionPtrDestroy(void* ep)`: release one reference and clear `ep`.
+pub fn exception_ptr_destroy(
+    mut state: MsvcpState,
+    ep_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if ep_va == 0 { return }
+    let (rec, ctrl) = ep_read_pair(ep_va)
+    ep_write_pair(ep_va, 0u64, 0u64)
+    ep_release_pair(mut state, rec, ctrl)
+}
+
+/// `__ExceptionPtrCopy(void* dst, const void* src)`: copy-construct `dst`.
+pub fn exception_ptr_copy(
+    dst_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0 { return }
+    if src_va == 0 {
+        ep_write_pair(dst_va, 0u64, 0u64)
+        return
+    }
+    let (rec, ctrl) = ep_read_pair(src_va)
+    ep_inc_ref(ctrl)
+    ep_write_pair(dst_va, rec, ctrl)
+}
+
+/// `__ExceptionPtrAssign(void* dst, const void* src)`: copy-assign `dst`
+/// (self-assignment and alias-safe).
+pub fn exception_ptr_assign(
+    mut state: MsvcpState,
+    dst_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if dst_va == 0 || dst_va == src_va { return }
+    let (srec, sctrl) = ep_read_pair(src_va)
+    ep_inc_ref(sctrl)
+    let (drec, dctrl) = ep_read_pair(dst_va)
+    ep_write_pair(dst_va, srec, sctrl)
+    ep_release_pair(mut state, drec, dctrl)
+}
+
+/// `__ExceptionPtrSwap(void* a, void* b)`: exchange two `exception_ptr`s.
+pub fn exception_ptr_swap(a_va: u64, b_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if a_va == 0 || b_va == 0 || a_va == b_va { return }
+    let (ar, ac) = ep_read_pair(a_va)
+    let (br, bc) = ep_read_pair(b_va)
+    ep_write_pair(a_va, br, bc)
+    ep_write_pair(b_va, ar, ac)
+}
+
+/// `__ExceptionPtrToBool(const void* ep) -> bool`.
+pub fn exception_ptr_to_bool(ep_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let (rec, ctrl) = ep_read_pair(ep_va)
+    rec != 0u64 && ctrl != 0u64
+}
+
+/// `__ExceptionPtrCompare(const void* a, const void* b) -> bool`.
+pub fn exception_ptr_compare(a_va: u64, b_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let (ar, _) = ep_read_pair(a_va)
+    let (br, _) = ep_read_pair(b_va)
+    ar == br
+}
+
+/// `__ExceptionPtrCurrentException(void* dst)`: capture the calling thread's
+/// currently active C++ exception into `dst` (or null if none).
+pub fn exception_ptr_current(
+    mut state: MsvcpState,
+    dst_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if dst_va == 0 { return }
+    let active_rec = MsvcpHostHooks.current_exception_record()
+    if active_rec == 0 {
+        ep_write_pair(dst_va, 0u64, 0u64)
+        return
+    }
+    let code = guest_read_u32(active_rec + 0x00) ?? 0u32
+    let count = guest_read_u32(active_rec + 0x18) ?? 0u32
+    if code == STATUS_CPP_EH_EXCEPTION && count >= 4 {
+        let obj = guest_read_u64(active_rec + 0x28) ?? 0u64
+        let ti = guest_read_u64(active_rec + 0x30) ?? 0u64
+        let raw_base = guest_read_u64(active_rec + 0x38) ?? 0u64
+        let base = if raw_base != 0 { raw_base } else { resolve_throw_image_base(state, ti) }
+        let (nrec, nctrl) = alloc_exception_ptr_pair(mut state, obj, ti, base)
+        ep_write_pair(dst_va, nrec, nctrl)
+        return
+    }
+    ep_write_pair(dst_va, 0u64, 0u64)
+}
+
+/// `__ExceptionPtrCopyException(void* dst, const void* obj, const void* throw_info)`:
+/// deep-copy `obj` described by `throw_info` and assign into `dst` (releasing
+/// any previously held reference in `dst` after constructing the new copy so
+/// self-referential `obj`/`throw_info` stay live during copy-construction).
+pub fn exception_ptr_copy_exception(
+    mut state: MsvcpState,
+    dst_va: u64,
+    obj_va: u64,
+    throw_info_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if dst_va == 0 { return }
+    let (old_rec, old_ctrl) = ep_read_pair(dst_va)
+    if obj_va == 0 || throw_info_va == 0 {
+        ep_write_pair(dst_va, 0u64, 0u64)
+        ep_release_pair(mut state, old_rec, old_ctrl)
+        return
+    }
+    let base = resolve_throw_image_base(state, throw_info_va)
+    let (new_rec, new_ctrl) = alloc_exception_ptr_pair(mut state, obj_va, throw_info_va, base)
+    ep_write_pair(dst_va, new_rec, new_ctrl)
+    ep_release_pair(mut state, old_rec, old_ctrl)
+}
+
+/// `__ExceptionPtrRethrow(const void* ep)` (also backing `_Rethrow_future_exception`):
+/// rethrow a fresh transient clone of the captured exception, or throw
+/// `std::bad_exception` when `ep` is empty.
+pub fn exception_ptr_rethrow(
+    mut state: MsvcpState,
+    ep_va: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let (rec, ctrl) = ep_read_pair(ep_va)
+    if rec == 0 || ctrl == 0 {
+        return throw_ex_str(
+            mut state,
+            EX_STD_BAD_EXCEPTION,
+            "std::bad_exception",
+            "bad exception",
+            true,
+            0,
+            0,
+        )
+    }
+    let code = guest_read_u32(rec + 0x00) ?? 0u32
+    let count = guest_read_u32(rec + 0x18) ?? 0u32
+    if code == STATUS_CPP_EH_EXCEPTION && count >= 4 {
+        let obj = guest_read_u64(rec + 0x28) ?? 0u64
+        let ti = guest_read_u64(rec + 0x30) ?? 0u64
+        let base = guest_read_u64(rec + 0x38) ?? 0u64
+        let .Some(transient) = clone_cxx_exception_object(mut state, obj, ti, base) else {
+            return throw_ex_str(
+                mut state,
+                EX_STD_BAD_EXCEPTION,
+                "std::bad_exception",
+                "bad exception",
+                true,
+                0,
+                0,
+            )
+        }
+        state.pending_exception = .Some(MsvcpPendingException {
+            code: STATUS_CPP_EH_EXCEPTION
+            flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+            address: 0u64
+            num_params: 4u32
+            param0: CXX_EH_MAGIC_NUMBER1
+            object_va: transient
+            throw_info_va: ti
+            image_base: base
+            owns_object: true
+            kind: "std::exception_ptr"
+            msg: "rethrow"
+        })
+        return .Throw { kind: "std::exception_ptr", msg: "rethrow" }
+    }
+    throw_ex_str(
+        mut state,
+        EX_STD_BAD_EXCEPTION,
+        "std::bad_exception",
+        "bad exception",
+        true,
+        0,
+        0,
+    )
+}

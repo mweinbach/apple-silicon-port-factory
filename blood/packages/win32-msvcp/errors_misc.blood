@@ -519,7 +519,7 @@ priv fn concrt_lock_acquire(
     if owner == tid && !entry.recursive {
         return .Throw {
             kind: "Concurrency::improper_lock"
-            msg: "non-reentrant lock already held by calling thread"
+            msg: "Already locked"
         }
     }
     let _ = entry.lock.wait_as(tid, win32_abi_core.INFINITE)
@@ -636,6 +636,78 @@ pub fn concrt_cs_unlock(state: MsvcpState, this_va: u64) needs { port_guest_mem.
     concrt_lock_release(state, this_va)
 }
 
+/// Dispatch helper that populates `pending_exception` for recursive-lock throws
+/// without changing the legacy `concrt_cs_lock` / `concrt_cs_try_lock_for` signatures.
+priv fn concrt_lock_acquire_typed(
+    mut state: MsvcpState,
+    this_va: u64,
+    recursive: bool,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if !recursive {
+        if concrt_lock_ensure(mut state, this_va, false) is .Some(entry) {
+            let tid = current_tid()
+            let owner = (try entry.lock.owner_tid()).ok() ?? 0
+            if owner == tid {
+                return throw_ex_str(
+                    mut state,
+                    EX_CONCRT_IMPROPER_LOCK,
+                    "Concurrency::improper_lock",
+                    "Already locked",
+                    true,
+                    0,
+                    0,
+                )
+            }
+        }
+    }
+    concrt_lock_acquire(mut state, this_va, recursive)
+}
+
+priv fn concrt_cs_try_lock_for_typed(
+    mut state: MsvcpState,
+    this_va: u64,
+    timeout_ms: u32,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if concrt_lock_ensure(mut state, this_va, false) is .Some(entry) {
+        let tid = current_tid()
+        let owner = (try entry.lock.owner_tid()).ok() ?? 0
+        if owner == tid && !entry.recursive {
+            return throw_ex_str(
+                mut state,
+                EX_CONCRT_IMPROPER_LOCK,
+                "Concurrency::improper_lock",
+                "Already locked",
+                true,
+                0,
+                0,
+            )
+        }
+    }
+    ret_bool(concrt_cs_try_lock_for(mut state, this_va, timeout_ms))
+}
+
+priv fn concrt_rwl_lock_typed(
+    mut state: MsvcpState,
+    this_va: u64,
+    read_mode: bool,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if concrt_rwl_ensure(mut state, this_va) is .Some(entry) {
+        if entry.writer_tid == current_tid() {
+            let msg = if read_mode { "Already locked as writer" } else { "Already locked" }
+            return throw_ex_str(
+                mut state,
+                EX_CONCRT_IMPROPER_LOCK,
+                "Concurrency::improper_lock",
+                msg,
+                true,
+                0,
+                0,
+            )
+        }
+    }
+    if read_mode { concrt_rwl_lock_read(mut state, this_va) } else { concrt_rwl_lock(mut state, this_va) }
+}
+
 // --- `Concurrency::reader_writer_lock` ---
 
 priv fn concrt_rwl_ensure(
@@ -684,7 +756,7 @@ pub fn concrt_rwl_lock(mut state: MsvcpState, this_va: u64) -> MsvcpOutcome need
     if entry.writer_tid == tid {
         return .Throw {
             kind: "Concurrency::improper_lock"
-            msg: "reader_writer_lock is non-reentrant"
+            msg: "Already locked"
         }
     }
     if (try entry.rw.acquire_exclusive()).is_ok() {
@@ -712,7 +784,7 @@ pub fn concrt_rwl_lock_read(mut state: MsvcpState, this_va: u64) -> MsvcpOutcome
     if entry.writer_tid == tid {
         return .Throw {
             kind: "Concurrency::improper_lock"
-            msg: "reader_writer_lock already held exclusively"
+            msg: "Already locked as writer"
         }
     }
     let _ = (try entry.rw.acquire_shared()).is_ok()

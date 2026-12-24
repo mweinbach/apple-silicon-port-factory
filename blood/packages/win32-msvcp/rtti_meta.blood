@@ -1,0 +1,1366 @@
+/// Clean-room MIT/Apache-2.0 Win64 MSVC RTTI, `ThrowInfo`, `error_category`,
+/// synthetic vtable/vbtable, and `DataPtr` export slab for `win32_msvcp`.
+///
+/// The entire slab is allocated contiguously at `data_slab_va` (which equals
+/// `byte_reverse_table_va`, keeping existing `port-runner` above-arena
+/// placement intact):
+/// - `[0x0000..0x0100)`: `Concurrency::details::_Byte_reverse_table` (256 B)
+/// - `[0x0100..0x0140)`: 4 `msvcp140_codecvt_ids.dll` `std::locale::id` slots
+/// - `[0x0140..0x0DC0)`: 200 reserved 16-byte `META_THUNK` dispatch slots
+///   so every `ThrowInfo.dtor` and `CatchableType.copy_ctor` holds a valid
+///   non-zero 32-bit unsigned RVA relative to `data_slab_va` without ever
+///   writing code to executable pages (strict W^X).
+/// - `[0x0DC0..0x10000)`: `error_category` singletons, vtables, vbtables,
+///   `TypeDescriptor`s, `CatchableType`s, `ThrowInfo`s, `RTTICompleteObjectLocator`s,
+///   `std::{w,}{cout,cin,cerr,clog}` objects, `std::locale::id` slots, C-locale
+///   `lconv` / `ctype` tables, and static strings.
+namespace win32_msvcp
+
+/// Total byte size of the contiguous `data_slab_va` (`meta_base`) allocation.
+pub const DATA_SLAB_BYTES: u64 = 64 * 1024
+/// Byte offset of the reserved `META_THUNK` slots from `data_slab_va`.
+pub const META_THUNK_OFFSET: u64 = 0x0140
+/// Byte stride between adjacent `META_THUNK` dispatch addresses.
+pub const META_THUNK_STRIDE: u64 = 16
+/// Number of reserved `META_THUNK` slots (`47 * 4 = 188` used, 200 reserved).
+pub const META_THUNK_COUNT: u64 = 200
+priv const META_BUMP_START: u64 = META_THUNK_OFFSET + (META_THUNK_COUNT * META_THUNK_STRIDE)
+
+/// Fixed synthetic vtable thunk base for non-RVA vtables (distinct from
+/// `DISPATCH_BASE`, `PMR_VTABLE_BASE`, and `LEGACY_DISPATCH_BASE`).
+pub const THUNK_VTABLE_BASE: u64 = 0xFFFF_4D53_5610_0000
+/// Byte stride between adjacent fixed vtable thunks.
+pub const THUNK_VTABLE_STRIDE: u64 = 16
+/// Number of fixed vtable thunks.
+pub const THUNK_VTABLE_COUNT: u32 = 96
+/// Exclusive upper bound of the fixed vtable thunk range.
+pub const THUNK_VTABLE_END: u64 = THUNK_VTABLE_BASE + (THUNK_VTABLE_COUNT.to_u64() * THUNK_VTABLE_STRIDE)
+
+/// MSVC C++ EH magic parameter (`params[0]` for `0xE06D_7363`).
+pub const CXX_EH_MAGIC_NUMBER1: u64 = 0x1993_0520u64
+
+/// Fixed vtable thunk indices.
+pub const TVT_SB_D_BASE: u32 = 0
+pub const TVT_SB_G_BASE: u32 = 15
+pub const TVT_SB_W_BASE: u32 = 30
+pub const TVT_STRSB_BASE: u32 = 45
+pub const TVT_STRINGBUF_BASE: u32 = 60
+pub const TVT_ERRCAT_DTOR: u32 = 75
+pub const TVT_ERRCAT_GENERIC_NAME: u32 = 76
+pub const TVT_ERRCAT_IOSTREAM_NAME: u32 = 77
+pub const TVT_ERRCAT_SYSTEM_NAME: u32 = 78
+pub const TVT_ERRCAT_FUTURE_NAME: u32 = 79
+pub const TVT_IOS_BASE_DTOR: u32 = 80
+pub const TVT_FACET_DTOR: u32 = 81
+pub const TVT_FACET_INCREF: u32 = 82
+pub const TVT_FACET_DECREF: u32 = 83
+pub const TVT_CTX_NOOP: u32 = 84
+pub const TVT_CTX_UNBLOCK: u32 = 85
+pub const TVT_CTX_IS_BLOCKED: u32 = 86
+pub const TVT_SCHED_ATTACH: u32 = 87
+pub const TVT_SCHED_NOOP: u32 = 88
+pub const TVT_CHORE_WRAPPER: u32 = 89
+
+/// Exception object ABI layout kinds.
+priv const EX_LAYOUT_MODERN: u8 = 0
+priv const EX_LAYOUT_REGEX: u8 = 1
+priv const EX_LAYOUT_ERROR_CODE: u8 = 2
+priv const EX_LAYOUT_VC6_BASE: u8 = 3
+priv const EX_LAYOUT_VC6_STR: u8 = 4
+priv const EX_LAYOUT_VC8_BASE: u8 = 5
+priv const EX_LAYOUT_VC8_STR: u8 = 6
+
+/// Exception class identifiers (`0..EX_CLASS_COUNT`).
+pub const EX_STD_EXCEPTION: u32 = 0
+pub const EX_STD_BAD_ALLOC: u32 = 1
+pub const EX_STD_BAD_EXCEPTION: u32 = 2
+pub const EX_STD_BAD_FUNCTION_CALL: u32 = 3
+pub const EX_STD_LOGIC_ERROR: u32 = 4
+pub const EX_STD_RUNTIME_ERROR: u32 = 5
+pub const EX_STD_INVALID_ARGUMENT: u32 = 6
+pub const EX_STD_LENGTH_ERROR: u32 = 7
+pub const EX_STD_OUT_OF_RANGE: u32 = 8
+pub const EX_STD_OVERFLOW_ERROR: u32 = 9
+pub const EX_STD_RANGE_ERROR: u32 = 10
+pub const EX_STD_REGEX_ERROR: u32 = 11
+pub const EX_STD_FUTURE_ERROR: u32 = 12
+pub const EX_STD_UNDER_SYSTEM_ERROR: u32 = 13
+pub const EX_STD_SYSTEM_ERROR_12: u32 = 14
+pub const EX_STD_SYSTEM_ERROR_10: u32 = 15
+pub const EX_STD_IOS_FAILURE_12: u32 = 16
+pub const EX_STD_IOS_FAILURE_10: u32 = 17
+pub const EX_CONCRT_INV_MULT_SCHED: u32 = 18
+pub const EX_CONCRT_MISSING_WAIT: u32 = 19
+pub const EX_CONCRT_INV_POLICY_KEY: u32 = 20
+pub const EX_CONCRT_INV_POLICY_THREAD: u32 = 21
+pub const EX_CONCRT_INV_POLICY_VAL: u32 = 22
+pub const EX_CONCRT_IMPROPER_LOCK: u32 = 23
+pub const EX_CONCRT_DEFAULT_SCHED_EXISTS: u32 = 24
+pub const EX_CONCRT_INV_OVERSUB: u32 = 25
+pub const EX_CONCRT_SELF_UNBLOCK: u32 = 26
+pub const EX_CONCRT_INV_OP: u32 = 27
+pub const EX_CONCRT_OP_TIMED_OUT: u32 = 28
+pub const EX_CONCRT_IMPROPER_ATTACH: u32 = 29
+pub const EX_CONCRT_IMPROPER_DETACH: u32 = 30
+pub const EX_VC6_EXCEPTION: u32 = 31
+pub const EX_VC6_BAD_ALLOC: u32 = 32
+pub const EX_VC6_LOGIC_ERROR: u32 = 33
+pub const EX_VC6_RUNTIME_ERROR: u32 = 34
+pub const EX_VC6_INVALID_ARGUMENT: u32 = 35
+pub const EX_VC6_LENGTH_ERROR: u32 = 36
+pub const EX_VC6_OUT_OF_RANGE: u32 = 37
+pub const EX_VC6_IOS_FAILURE: u32 = 38
+pub const EX_VC8_EXCEPTION: u32 = 39
+pub const EX_VC8_BAD_ALLOC: u32 = 40
+pub const EX_VC8_LOGIC_ERROR: u32 = 41
+pub const EX_VC8_RUNTIME_ERROR: u32 = 42
+pub const EX_VC8_INVALID_ARGUMENT: u32 = 43
+pub const EX_VC8_LENGTH_ERROR: u32 = 44
+pub const EX_VC8_OUT_OF_RANGE: u32 = 45
+pub const EX_VC8_IOS_FAILURE: u32 = 46
+pub const EX_CLASS_COUNT: u32 = 47
+
+/// Exported data symbol backed by `MsvcpState`'s above-arena slab
+/// (mirrors `win32_crt.CrtDataExport`).
+@derive(Eq, Show)
+pub struct MsvcpDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Recorded metadata for one synthetic MSVC exception class (`32` bytes).
+@derive(Copy, Default, Eq, Show)
+priv struct ExClassInfo {
+    size: u32 = 0
+    layout: u8 = 0
+    td_va: u64 = 0
+    vptr_va: u64 = 0
+    throw_info_va: u64 = 0
+}
+
+/// Contiguous RTTI/vtable/singleton metadata owned by `MsvcpState`.
+priv struct MsvcpMeta {
+    base: u64
+    ready: bool
+    type_info_vftable: u64
+    classes: Vec<ExClassInfo>
+    type_desc_vas: Vec<u64>
+    data_exports: Vec<MsvcpDataExport>
+    // Static C strings inside the slab
+    str_empty: u64
+    str_unknown_exception: u64
+    str_generic: u64
+    str_iostream: u64
+    str_system: u64
+    str_future: u64
+    str_c_locale: u64
+    str_days: u64
+    str_months: u64
+    str_true: u64
+    str_false: u64
+    str_dot: u64
+    wstr_days: u64
+    wstr_months: u64
+    lconv_va: u64
+    ctype_table_va: u64
+    // error_category singletons
+    cat_generic: u64
+    cat_iostream: u64
+    cat_system: u64
+    cat_future: u64
+    // vtables
+    vt_sb_d: u64
+    vt_sb_g: u64
+    vt_sb_w: u64
+    vt_strsb: u64
+    vt_stringbuf: u64
+    vt_ios_base: u64
+    vt_facet: u64
+    vt_context: u64
+    vt_scheduler: u64
+    // vbtables (`[0i32, ios_offset as i32]`)
+    vb_off_8: u64
+    vb_off_16: u64
+    vb_off_24: u64
+    vb_off_160: u64
+    vb_off_176: u64
+    // Standard singletons
+    classic_locimp: u64
+    classic_locale: u64
+    global_locimp: u64
+    sched_obj: u64
+    ctx_obj: u64
+    // Standard streams (`cout`/`cin`/`cerr`/`clog` narrow + wide `G` + wide `_W`)
+    cout_va: u64
+    cin_va: u64
+    cerr_va: u64
+    clog_va: u64
+    wcout_g_va: u64
+    wcin_g_va: u64
+    wcerr_g_va: u64
+    wclog_g_va: u64
+    wcout_w_va: u64
+    wcin_w_va: u64
+    wcerr_w_va: u64
+    wclog_w_va: u64
+}
+
+priv fn msvcp_meta_empty() -> MsvcpMeta {
+    MsvcpMeta {
+        base: 0
+        ready: false
+        type_info_vftable: 0
+        classes: Vec.new()
+        type_desc_vas: Vec.new()
+        data_exports: Vec.new()
+        str_empty: 0
+        str_unknown_exception: 0
+        str_generic: 0
+        str_iostream: 0
+        str_system: 0
+        str_future: 0
+        str_c_locale: 0
+        str_days: 0
+        str_months: 0
+        str_true: 0
+        str_false: 0
+        str_dot: 0
+        wstr_days: 0
+        wstr_months: 0
+        lconv_va: 0
+        ctype_table_va: 0
+        cat_generic: 0
+        cat_iostream: 0
+        cat_system: 0
+        cat_future: 0
+        vt_sb_d: 0
+        vt_sb_g: 0
+        vt_sb_w: 0
+        vt_strsb: 0
+        vt_stringbuf: 0
+        vt_ios_base: 0
+        vt_facet: 0
+        vt_context: 0
+        vt_scheduler: 0
+        vb_off_8: 0
+        vb_off_16: 0
+        vb_off_24: 0
+        vb_off_160: 0
+        vb_off_176: 0
+        classic_locimp: 0
+        classic_locale: 0
+        global_locimp: 0
+        sched_obj: 0
+        ctx_obj: 0
+        cout_va: 0
+        cin_va: 0
+        cerr_va: 0
+        clog_va: 0
+        wcout_g_va: 0
+        wcin_g_va: 0
+        wcerr_g_va: 0
+        wclog_g_va: 0
+        wcout_w_va: 0
+        wcin_w_va: 0
+        wcerr_w_va: 0
+        wclog_w_va: 0
+    }
+}
+
+/// Return the synthetic VA for fixed vtable thunk `idx`.
+pub fn thunk_vtable_token(idx: u32) -> u64 {
+    THUNK_VTABLE_BASE + (idx.to_u64() * THUNK_VTABLE_STRIDE)
+}
+
+/// Decode a fixed vtable thunk token back to its index.
+pub fn thunk_vtable_id_from_token(token: u64) -> Option<u32> {
+    if token < THUNK_VTABLE_BASE || token >= THUNK_VTABLE_END {
+        return .None
+    }
+    let off = token - THUNK_VTABLE_BASE
+    if (off % THUNK_VTABLE_STRIDE) != 0 {
+        return .None
+    }
+    .Some((off / THUNK_VTABLE_STRIDE).to_u32())
+}
+
+/// Return the non-zero 32-bit RVA of `META_THUNK` slot `slot`.
+priv fn meta_thunk_rva(slot: u32) -> u32 {
+    (META_THUNK_OFFSET + (slot.to_u64() * META_THUNK_STRIDE)).to_u32()
+}
+
+/// Return the guest VA of `META_THUNK` slot `slot` given `base`.
+priv fn meta_thunk_va(base: u64, slot: u32) -> u64 {
+    base + meta_thunk_rva(slot).to_u64()
+}
+
+/// Decode a `META_THUNK` VA relative to `state`'s data slab.
+pub fn meta_thunk_id_from_va(state: MsvcpState, va: u64) -> Option<u32> {
+    if state.destroyed || state.byte_reverse_table_va == 0 {
+        return .None
+    }
+    let start = state.byte_reverse_table_va + META_THUNK_OFFSET
+    let end = start + (META_THUNK_COUNT * META_THUNK_STRIDE)
+    if va < start || va >= end {
+        return .None
+    }
+    let off = va - start
+    if (off % META_THUNK_STRIDE) != 0 {
+        return .None
+    }
+    .Some((off / META_THUNK_STRIDE).to_u32())
+}
+
+/// Bump allocator inside `data_slab_va`.
+@derive(Copy, Eq, Show)
+priv struct SlabBump {
+    base: u64
+    cursor: u64
+    cap: u64
+}
+
+priv fn SlabBump.alloc(mut b: SlabBump, size: u64, align: u64) -> Option<u64> {
+    let eff = if align == 0 { 1u64 } else { align }
+    let mask = eff - 1
+    let aligned = (b.cursor + mask) & (std.u64.MAX ^ mask)
+    if aligned + size > b.cap {
+        return .None
+    }
+    b.cursor = aligned + size
+    .Some(b.base + aligned)
+}
+
+priv fn SlabBump.rva(b: SlabBump, va: u64) -> u32 {
+    if va < b.base { return 0u32 }
+    (va - b.base).to_u32()
+}
+
+priv fn slab_cstr(mut b: SlabBump, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let va = b.alloc(raw.len() + 1, 1)?
+    for i in 0u64..raw.len() {
+        port_guest_mem.GuestMemSys.wr_u8(va + i, raw[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + raw.len(), 0u8)
+    .Some(va)
+}
+
+priv fn slab_wstr(mut b: SlabBump, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let va = b.alloc((raw.len() + 1) * 2, 2)?
+    for i in 0u64..raw.len() {
+        port_guest_mem.GuestMemSys.wr_u16(va + i * 2, raw[i].to_u16())
+    }
+    port_guest_mem.GuestMemSys.wr_u16(va + raw.len() * 2, 0u16)
+    .Some(va)
+}
+
+priv fn slab_vbtable(mut b: SlabBump, ios_offset: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = b.alloc(8, 4)?
+    port_guest_mem.GuestMemSys.wr_u32(va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(va + 4, ios_offset.cast_unsigned())
+    .Some(va)
+}
+
+priv fn slab_type_desc(
+    mut b: SlabBump,
+    mut td_list: Vec<u64>,
+    vftable: u64,
+    decorated: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(decorated)
+    let va = b.alloc(16 + raw.len() + 1, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(va, vftable)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8, 0u64)
+    for i in 0u64..raw.len() {
+        port_guest_mem.GuestMemSys.wr_u8(va + 16 + i, raw[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u8(va + 16 + raw.len(), 0u8)
+    td_list.push(va)
+    .Some(va)
+}
+
+priv fn slab_ex_vtable(
+    mut b: SlabBump,
+    td_chain: [u64],
+    del_dtor_va: u64,
+    what_va: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = td_chain.len()
+    let bcds: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let bcd = b.alloc(28, 4)?
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 0, b.rva(td_chain[i]))
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 4, (n - 1 - i).to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 8, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 12, (-1i32).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 16, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 20, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(bcd + 24, 0u32)
+        bcds.push(bcd)
+    }
+    let bca = b.alloc(n * 4, 4)?
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(bca + i * 4, b.rva(bcds[i]))
+    }
+    let chd = b.alloc(16, 4)?
+    port_guest_mem.GuestMemSys.wr_u32(chd + 0, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(chd + 4, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(chd + 8, n.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(chd + 12, b.rva(bca))
+    let col = b.alloc(24, 4)?
+    port_guest_mem.GuestMemSys.wr_u32(col + 0, 1u32)
+    port_guest_mem.GuestMemSys.wr_u32(col + 4, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(col + 8, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(col + 12, b.rva(td_chain[0]))
+    port_guest_mem.GuestMemSys.wr_u32(col + 16, b.rva(chd))
+    port_guest_mem.GuestMemSys.wr_u32(col + 20, b.rva(col))
+    let raw_vt = b.alloc(24, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(raw_vt + 0, col)
+    port_guest_mem.GuestMemSys.wr_u64(raw_vt + 8, del_dtor_va)
+    port_guest_mem.GuestMemSys.wr_u64(raw_vt + 16, what_va)
+    .Some(raw_vt + 8)
+}
+
+priv fn slab_throw_info(
+    mut b: SlabBump,
+    dtor_rva: u32,
+    classes: Vec<ExClassInfo>,
+    chain: [u32],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = chain.len()
+    let ct_vas: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let cid = chain[i]
+        let info = classes[cid.to_u64()]
+        let copy_rva = meta_thunk_rva(cid * 4 + 3)
+        let ct = b.alloc(28, 4)?
+        port_guest_mem.GuestMemSys.wr_u32(ct + 0, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(ct + 4, b.rva(info.td_va))
+        port_guest_mem.GuestMemSys.wr_u32(ct + 8, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(ct + 12, (-1i32).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(ct + 16, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(ct + 20, info.size)
+        port_guest_mem.GuestMemSys.wr_u32(ct + 24, copy_rva)
+        ct_vas.push(ct)
+    }
+    let cta = b.alloc(4 + n * 4, 4)?
+    port_guest_mem.GuestMemSys.wr_u32(cta, n.to_u32())
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(cta + 4 + i * 4, b.rva(ct_vas[i]))
+    }
+    let ti = b.alloc(16, 4)?
+    port_guest_mem.GuestMemSys.wr_u32(ti + 0, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(ti + 4, dtor_rva)
+    port_guest_mem.GuestMemSys.wr_u32(ti + 8, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(ti + 12, b.rva(cta))
+    .Some(ti)
+}
+
+priv fn ex_class_name(cid: u32) -> str {
+    match cid {
+        EX_STD_EXCEPTION | EX_VC8_EXCEPTION => ".?AVexception@std@@"
+        EX_VC6_EXCEPTION => ".?AVexception@@"
+        EX_STD_BAD_ALLOC | EX_VC6_BAD_ALLOC | EX_VC8_BAD_ALLOC => ".?AVbad_alloc@std@@"
+        EX_STD_BAD_EXCEPTION => ".?AVbad_exception@std@@"
+        EX_STD_BAD_FUNCTION_CALL => ".?AVbad_function_call@std@@"
+        EX_STD_LOGIC_ERROR | EX_VC6_LOGIC_ERROR | EX_VC8_LOGIC_ERROR => ".?AVlogic_error@std@@"
+        EX_STD_RUNTIME_ERROR | EX_VC6_RUNTIME_ERROR | EX_VC8_RUNTIME_ERROR => ".?AVruntime_error@std@@"
+        EX_STD_INVALID_ARGUMENT | EX_VC6_INVALID_ARGUMENT | EX_VC8_INVALID_ARGUMENT => ".?AVinvalid_argument@std@@"
+        EX_STD_LENGTH_ERROR | EX_VC6_LENGTH_ERROR | EX_VC8_LENGTH_ERROR => ".?AVlength_error@std@@"
+        EX_STD_OUT_OF_RANGE | EX_VC6_OUT_OF_RANGE | EX_VC8_OUT_OF_RANGE => ".?AVout_of_range@std@@"
+        EX_STD_OVERFLOW_ERROR => ".?AVoverflow_error@std@@"
+        EX_STD_RANGE_ERROR => ".?AVrange_error@std@@"
+        EX_STD_REGEX_ERROR => ".?AVregex_error@std@@"
+        EX_STD_FUTURE_ERROR => ".?AVfuture_error@std@@"
+        EX_STD_UNDER_SYSTEM_ERROR => ".?AV_System_error@std@@"
+        EX_STD_SYSTEM_ERROR_12 | EX_STD_SYSTEM_ERROR_10 => ".?AVsystem_error@std@@"
+        EX_STD_IOS_FAILURE_12 | EX_STD_IOS_FAILURE_10 | EX_VC6_IOS_FAILURE | EX_VC8_IOS_FAILURE => {
+            ".?AVfailure@ios_base@std@@"
+        }
+        EX_CONCRT_INV_MULT_SCHED => ".?AVinvalid_multiple_scheduling@Concurrency@@"
+        EX_CONCRT_MISSING_WAIT => ".?AVmissing_wait@Concurrency@@"
+        EX_CONCRT_INV_POLICY_KEY => ".?AVinvalid_scheduler_policy_key@Concurrency@@"
+        EX_CONCRT_INV_POLICY_THREAD => ".?AVinvalid_scheduler_policy_thread_specification@Concurrency@@"
+        EX_CONCRT_INV_POLICY_VAL => ".?AVinvalid_scheduler_policy_value@Concurrency@@"
+        EX_CONCRT_IMPROPER_LOCK => ".?AVimproper_lock@Concurrency@@"
+        EX_CONCRT_DEFAULT_SCHED_EXISTS => ".?AVdefault_scheduler_exists@Concurrency@@"
+        EX_CONCRT_INV_OVERSUB => ".?AVinvalid_oversubscribe_operation@Concurrency@@"
+        EX_CONCRT_SELF_UNBLOCK => ".?AVcontext_self_unblock@Concurrency@@"
+        EX_CONCRT_INV_OP => ".?AVinvalid_operation@Concurrency@@"
+        EX_CONCRT_OP_TIMED_OUT => ".?AVoperation_timed_out@Concurrency@@"
+        EX_CONCRT_IMPROPER_ATTACH => ".?AVimproper_scheduler_attach@Concurrency@@"
+        EX_CONCRT_IMPROPER_DETACH => ".?AVimproper_scheduler_detach@Concurrency@@"
+        _ => ".?AVexception@std@@"
+    }
+}
+
+priv fn ex_class_layout_size(cid: u32) -> (u8, u32) {
+    if cid == EX_STD_REGEX_ERROR { return (EX_LAYOUT_REGEX, 32) }
+    if cid >= EX_STD_FUTURE_ERROR && cid <= EX_STD_IOS_FAILURE_10 {
+        return (EX_LAYOUT_ERROR_CODE, 40)
+    }
+    if cid == EX_VC6_EXCEPTION { return (EX_LAYOUT_VC6_BASE, 24) }
+    if cid == EX_VC8_EXCEPTION { return (EX_LAYOUT_VC8_BASE, 24) }
+    if cid >= EX_VC6_LOGIC_ERROR && cid <= EX_VC6_IOS_FAILURE {
+        return (EX_LAYOUT_VC6_STR, 56)
+    }
+    if cid >= EX_VC8_LOGIC_ERROR && cid <= EX_VC8_IOS_FAILURE {
+        return (EX_LAYOUT_VC8_STR, 64)
+    }
+    (EX_LAYOUT_MODERN, 24)
+}
+
+priv fn ex_class_chain(cid: u32) -> Vec<u32> {
+    match cid {
+        EX_STD_EXCEPTION => [EX_STD_EXCEPTION]
+        EX_STD_INVALID_ARGUMENT | EX_STD_LENGTH_ERROR | EX_STD_OUT_OF_RANGE => {
+            [cid, EX_STD_LOGIC_ERROR, EX_STD_EXCEPTION]
+        }
+        EX_STD_OVERFLOW_ERROR | EX_STD_RANGE_ERROR | EX_STD_REGEX_ERROR => {
+            [cid, EX_STD_RUNTIME_ERROR, EX_STD_EXCEPTION]
+        }
+        EX_STD_FUTURE_ERROR => [EX_STD_FUTURE_ERROR, EX_STD_LOGIC_ERROR, EX_STD_EXCEPTION]
+        EX_STD_UNDER_SYSTEM_ERROR => [EX_STD_UNDER_SYSTEM_ERROR, EX_STD_RUNTIME_ERROR, EX_STD_EXCEPTION]
+        EX_STD_SYSTEM_ERROR_12 => {
+            [EX_STD_SYSTEM_ERROR_12, EX_STD_UNDER_SYSTEM_ERROR, EX_STD_RUNTIME_ERROR, EX_STD_EXCEPTION]
+        }
+        EX_STD_SYSTEM_ERROR_10 => [EX_STD_SYSTEM_ERROR_10, EX_STD_RUNTIME_ERROR, EX_STD_EXCEPTION]
+        EX_STD_IOS_FAILURE_12 => [
+            EX_STD_IOS_FAILURE_12,
+            EX_STD_SYSTEM_ERROR_12,
+            EX_STD_UNDER_SYSTEM_ERROR,
+            EX_STD_RUNTIME_ERROR,
+            EX_STD_EXCEPTION,
+        ]
+        EX_STD_IOS_FAILURE_10 => [
+            EX_STD_IOS_FAILURE_10,
+            EX_STD_SYSTEM_ERROR_10,
+            EX_STD_RUNTIME_ERROR,
+            EX_STD_EXCEPTION,
+        ]
+        EX_VC6_EXCEPTION => [EX_VC6_EXCEPTION]
+        EX_VC6_BAD_ALLOC | EX_VC6_LOGIC_ERROR | EX_VC6_RUNTIME_ERROR => [cid, EX_VC6_EXCEPTION]
+        EX_VC6_INVALID_ARGUMENT | EX_VC6_LENGTH_ERROR | EX_VC6_OUT_OF_RANGE => {
+            [cid, EX_VC6_LOGIC_ERROR, EX_VC6_EXCEPTION]
+        }
+        EX_VC6_IOS_FAILURE => [EX_VC6_IOS_FAILURE, EX_VC6_RUNTIME_ERROR, EX_VC6_EXCEPTION]
+        EX_VC8_EXCEPTION => [EX_VC8_EXCEPTION]
+        EX_VC8_BAD_ALLOC | EX_VC8_LOGIC_ERROR | EX_VC8_RUNTIME_ERROR => [cid, EX_VC8_EXCEPTION]
+        EX_VC8_INVALID_ARGUMENT | EX_VC8_LENGTH_ERROR | EX_VC8_OUT_OF_RANGE => {
+            [cid, EX_VC8_LOGIC_ERROR, EX_VC8_EXCEPTION]
+        }
+        EX_VC8_IOS_FAILURE => [EX_VC8_IOS_FAILURE, EX_VC8_RUNTIME_ERROR, EX_VC8_EXCEPTION]
+        _ => [cid, EX_STD_EXCEPTION]
+    }
+}
+
+priv fn slab_vtable_range(
+    mut b: SlabBump,
+    base_idx: u32,
+    count: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = b.alloc(count.to_u64() * 8, 8)?
+    for i in 0u32..count {
+        port_guest_mem.GuestMemSys.wr_u64(va + i.to_u64() * 8, thunk_vtable_token(base_idx + i))
+    }
+    .Some(va)
+}
+
+priv fn slab_errcat(
+    mut b: SlabBump,
+    name_thunk: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let vt = b.alloc(16, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(vt + 0, thunk_vtable_token(TVT_ERRCAT_DTOR))
+    port_guest_mem.GuestMemSys.wr_u64(vt + 8, thunk_vtable_token(name_thunk))
+    let obj = b.alloc(8, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(obj, vt)
+    .Some(obj)
+}
+
+priv fn build_ctype_table(va: u64) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..256u64 {
+        let c = i.to_u8()
+        let flags: u16 = 0
+        if c >= 'A' && c <= 'Z' { flags = flags | 0x0101u16 }
+        if c >= 'a' && c <= 'z' { flags = flags | 0x0102u16 }
+        if c >= '0' && c <= '9' { flags = flags | 0x0084u16 }
+        if (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f') { flags = flags | 0x0080u16 }
+        if c == ' ' || (c >= 0x09u8 && c <= 0x0Du8) { flags = flags | 0x0008u16 }
+        if c == ' ' || c == 0x09u8 { flags = flags | 0x0040u16 }
+        if c < 0x20u8 || c == 0x7Fu8 { flags = flags | 0x0020u16 }
+        if c >= 0x21u8 && c <= 0x7Eu8 && (flags & 0x0007u16) == 0u16 {
+            flags = flags | 0x0010u16
+        }
+        port_guest_mem.GuestMemSys.wr_u16(va + i * 2, flags)
+    }
+}
+
+priv fn push_std_stream_exports(mut out: Vec<MsvcpDataExport>, dll: str, m: MsvcpMeta) {
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"#, va: m.cout_va, size: 112 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A"#, va: m.cin_va, size: 120 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"#, va: m.cerr_va, size: 112 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"#, va: m.clog_va, size: 112 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?wcout@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A"#, va: m.wcout_g_va, size: 112 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?wcin@std@@3V?$basic_istream@GU?$char_traits@G@std@@@1@A"#, va: m.wcin_g_va, size: 120 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?wcerr@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A"#, va: m.wcerr_g_va, size: 112 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?wclog@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A"#, va: m.wclog_g_va, size: 112 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?wcout@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A"#, va: m.wcout_w_va, size: 112 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?wcin@std@@3V?$basic_istream@_WU?$char_traits@_W@std@@@1@A"#, va: m.wcin_w_va, size: 120 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?wcerr@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A"#, va: m.wcerr_w_va, size: 112 })
+    out.push(MsvcpDataExport { dll: dll.clone(), name: r#"?wclog@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A"#, va: m.wclog_w_va, size: 112 })
+}
+
+/// Populate the RTTI/vtable/data-export metadata inside `base` (`DATA_SLAB_BYTES`).
+priv fn init_msvcp_meta(base: u64) -> Option<MsvcpMeta> needs { port_guest_mem.GuestMemSys } {
+    let b = SlabBump { base, cursor: META_BUMP_START, cap: DATA_SLAB_BYTES }
+    let m = msvcp_meta_empty()
+    m.base = base
+
+    let days = ":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday"
+    let months = ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December"
+    m.str_empty = slab_cstr(mut b, "")?
+    m.str_unknown_exception = slab_cstr(mut b, "Unknown exception")?
+    m.str_generic = slab_cstr(mut b, "generic")?
+    m.str_iostream = slab_cstr(mut b, "iostream")?
+    m.str_system = slab_cstr(mut b, "system")?
+    m.str_future = slab_cstr(mut b, "future")?
+    m.str_c_locale = slab_cstr(mut b, "C")?
+    m.str_days = slab_cstr(mut b, days)?
+    m.str_months = slab_cstr(mut b, months)?
+    m.str_true = slab_cstr(mut b, "true")?
+    m.str_false = slab_cstr(mut b, "false")?
+    m.str_dot = slab_cstr(mut b, ".")?
+    m.wstr_days = slab_wstr(mut b, days)?
+    m.wstr_months = slab_wstr(mut b, months)?
+
+    // Minimal C-locale `lconv` (152 bytes on UCRT/MSVC x64).
+    let lc = b.alloc(160, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(lc + 0, m.str_dot)
+    port_guest_mem.GuestMemSys.wr_u64(lc + 8, m.str_empty)
+    port_guest_mem.GuestMemSys.wr_u64(lc + 16, m.str_empty)
+    port_guest_mem.GuestMemSys.wr_u64(lc + 24, m.str_empty)
+    port_guest_mem.GuestMemSys.wr_u64(lc + 32, m.str_empty)
+    port_guest_mem.GuestMemSys.wr_u64(lc + 40, m.str_empty)
+    port_guest_mem.GuestMemSys.wr_u64(lc + 48, m.str_empty)
+    port_guest_mem.GuestMemSys.wr_u64(lc + 56, m.str_empty)
+    port_guest_mem.GuestMemSys.wr_u64(lc + 64, m.str_empty)
+    port_guest_mem.GuestMemSys.wr_u64(lc + 72, m.str_empty)
+    for off in 80u64..88u64 {
+        port_guest_mem.GuestMemSys.wr_u8(lc + off, 0x7Fu8)
+    }
+    m.lconv_va = lc
+
+    // C-locale ctype table (256 * u16).
+    let ct = b.alloc(512, 2)?
+    build_ctype_table(ct)
+    m.ctype_table_va = ct
+
+    // error_category singletons.
+    m.cat_generic = slab_errcat(mut b, TVT_ERRCAT_GENERIC_NAME)?
+    m.cat_iostream = slab_errcat(mut b, TVT_ERRCAT_IOSTREAM_NAME)?
+    m.cat_system = slab_errcat(mut b, TVT_ERRCAT_SYSTEM_NAME)?
+    m.cat_future = slab_errcat(mut b, TVT_ERRCAT_FUTURE_NAME)?
+
+    // Fixed vtables.
+    m.vt_sb_d = slab_vtable_range(mut b, TVT_SB_D_BASE, 15)?
+    m.vt_sb_g = slab_vtable_range(mut b, TVT_SB_G_BASE, 15)?
+    m.vt_sb_w = slab_vtable_range(mut b, TVT_SB_W_BASE, 15)?
+    m.vt_strsb = slab_vtable_range(mut b, TVT_STRSB_BASE, 15)?
+    m.vt_stringbuf = slab_vtable_range(mut b, TVT_STRINGBUF_BASE, 15)?
+    m.vt_ios_base = slab_vtable_range(mut b, TVT_IOS_BASE_DTOR, 1)?
+    m.vt_facet = slab_vtable_range(mut b, TVT_FACET_DTOR, 3)?
+
+    let vt_ctx = b.alloc(8 * 8, 8)?
+    for i in 0u64..8u64 {
+        port_guest_mem.GuestMemSys.wr_u64(vt_ctx + i * 8, thunk_vtable_token(TVT_CTX_NOOP))
+    }
+    port_guest_mem.GuestMemSys.wr_u64(vt_ctx + 3 * 8, thunk_vtable_token(TVT_CTX_UNBLOCK))
+    port_guest_mem.GuestMemSys.wr_u64(vt_ctx + 4 * 8, thunk_vtable_token(TVT_CTX_IS_BLOCKED))
+    m.vt_context = vt_ctx
+
+    let vt_sch = b.alloc(12 * 8, 8)?
+    for i in 0u64..12u64 {
+        port_guest_mem.GuestMemSys.wr_u64(vt_sch + i * 8, thunk_vtable_token(TVT_SCHED_NOOP))
+    }
+    port_guest_mem.GuestMemSys.wr_u64(vt_sch + 7 * 8, thunk_vtable_token(TVT_SCHED_ATTACH))
+    m.vt_scheduler = vt_sch
+
+    // Virtual-base offset tables.
+    m.vb_off_8 = slab_vbtable(mut b, 8)?
+    m.vb_off_16 = slab_vbtable(mut b, 16)?
+    m.vb_off_24 = slab_vbtable(mut b, 24)?
+    m.vb_off_160 = slab_vbtable(mut b, 160)?
+    m.vb_off_176 = slab_vbtable(mut b, 176)?
+
+    // Classic `_Locimp`, classic `locale`, default `Scheduler`, and default `Context`.
+    let locimp = b.alloc(64, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(locimp + 0, m.vt_facet)
+    port_guest_mem.GuestMemSys.wr_u64(locimp + 8, 1u64)
+    port_guest_mem.GuestMemSys.wr_u64(locimp + 40, m.str_c_locale)
+    m.classic_locimp = locimp
+    m.global_locimp = locimp
+
+    let loc = b.alloc(16, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(loc, locimp)
+    m.classic_locale = loc
+
+    let sched = b.alloc(16, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(sched, m.vt_scheduler)
+    m.sched_obj = sched
+
+    let ctx = b.alloc(16, 8)?
+    port_guest_mem.GuestMemSys.wr_u64(ctx, m.vt_context)
+    m.ctx_obj = ctx
+
+    // Pass 1: allocate `TypeDescriptor` for each exception class.
+    let classes: Vec<ExClassInfo> = Vec.with_capacity(EX_CLASS_COUNT.to_u64())
+    for cid in 0u32..EX_CLASS_COUNT {
+        let (layout, size) = ex_class_layout_size(cid)
+        let td = slab_type_desc(mut b, mut m.type_desc_vas, 0u64, ex_class_name(cid))?
+        classes.push(ExClassInfo {
+            size
+            layout
+            td_va: td
+            vptr_va: 0
+            throw_info_va: 0
+        })
+    }
+
+    // Pass 2: build RTTI vtables and `ThrowInfo` for each class.
+    for cid in 0u32..EX_CLASS_COUNT {
+        let chain = ex_class_chain(cid)
+        let td_chain: Vec<u64> = Vec.with_capacity(chain.len())
+        for i in 0u64..chain.len() {
+            td_chain.push(classes[chain[i].to_u64()].td_va)
+        }
+        let dtor_rva = meta_thunk_rva(cid * 4 + 0)
+        let del_dtor_va = meta_thunk_va(base, cid * 4 + 1)
+        let what_va = meta_thunk_va(base, cid * 4 + 2)
+        let vptr = slab_ex_vtable(mut b, td_chain.view_of(), del_dtor_va, what_va)?
+        let ti = slab_throw_info(mut b, dtor_rva, classes, chain.view_of())?
+        let prev = classes[cid.to_u64()]
+        classes[cid.to_u64()] = ExClassInfo {
+            size: prev.size
+            layout: prev.layout
+            td_va: prev.td_va
+            vptr_va: vptr
+            throw_info_va: ti
+        }
+    }
+    m.classes = move classes
+
+    // Standard global streams (`cout`, `cin`, `cerr`, `clog`, narrow + `G` + `_W`).
+    m.cout_va = b.alloc(112, 8)?
+    m.cin_va = b.alloc(120, 8)?
+    m.cerr_va = b.alloc(112, 8)?
+    m.clog_va = b.alloc(112, 8)?
+    m.wcout_g_va = b.alloc(112, 8)?
+    m.wcin_g_va = b.alloc(120, 8)?
+    m.wcerr_g_va = b.alloc(112, 8)?
+    m.wclog_g_va = b.alloc(112, 8)?
+    m.wcout_w_va = b.alloc(112, 8)?
+    m.wcin_w_va = b.alloc(120, 8)?
+    m.wcerr_w_va = b.alloc(112, 8)?
+    m.wclog_w_va = b.alloc(112, 8)?
+
+    // Initialize vbptrs + basic_ios headers for global streams.
+    let ostreams = [
+        m.cout_va, m.cerr_va, m.clog_va,
+        m.wcout_g_va, m.wcerr_g_va, m.wclog_g_va,
+        m.wcout_w_va, m.wcerr_w_va, m.wclog_w_va,
+    ]
+    for i in 0u64..ostreams.len() {
+        let s = ostreams[i]
+        port_guest_mem.GuestMemSys.wr_u64(s, m.vb_off_16)
+        let ios = s + 16
+        port_guest_mem.GuestMemSys.wr_u64(ios, m.vt_ios_base)
+        port_guest_mem.GuestMemSys.wr_u32(ios + 0x18, 0x0201u32)
+        port_guest_mem.GuestMemSys.wr_u64(ios + 0x20, 6u64)
+        port_guest_mem.GuestMemSys.wr_u64(ios + 0x40, m.classic_locale)
+        port_guest_mem.GuestMemSys.wr_u16(ios + 0x58, 0x20u16)
+    }
+    let istreams = [m.cin_va, m.wcin_g_va, m.wcin_w_va]
+    for i in 0u64..istreams.len() {
+        let s = istreams[i]
+        port_guest_mem.GuestMemSys.wr_u64(s, m.vb_off_24)
+        let ios = s + 24
+        port_guest_mem.GuestMemSys.wr_u64(ios, m.vt_ios_base)
+        port_guest_mem.GuestMemSys.wr_u32(ios + 0x18, 0x0201u32)
+        port_guest_mem.GuestMemSys.wr_u64(ios + 0x20, 6u64)
+        port_guest_mem.GuestMemSys.wr_u64(ios + 0x40, m.classic_locale)
+        port_guest_mem.GuestMemSys.wr_u16(ios + 0x58, 0x20u16)
+    }
+
+    // Build `data_exports` catalog (existing 5 + new streams, vtables, locale::id slots).
+    let de: Vec<MsvcpDataExport> = Vec.new()
+    de.push(MsvcpDataExport {
+        dll: CONCRT140_DLL
+        name: CONCRT_BYTE_REVERSE_TABLE_SYMBOL
+        va: base
+        size: BYTE_REVERSE_TABLE_SIZE
+    })
+    for ci in 0u64..CODECVT_ID_COUNT {
+        de.push(MsvcpDataExport {
+            dll: MSVCP140_CODECVT_IDS_DLL
+            name: CODECVT_ID_SYMBOLS[ci]
+            va: base + CODECVT_ID_OFFSET + (ci * CODECVT_ID_STRIDE)
+            size: CODECVT_ID_STRIDE
+        })
+    }
+
+    // Standard streams on msvcp140 & msvcp_win & legacy MSVCP DLLs.
+    let stream_dlls = [
+        MSVCP140_DLL, MSVCP_WIN_DLL,
+        MSVCP60_DLL, MSVCP80_DLL, MSVCP90_DLL, MSVCP100_DLL, MSVCP110_DLL, MSVCP120_DLL,
+    ]
+    for i in 0u64..stream_dlls.len() {
+        push_std_stream_exports(mut de, stream_dlls[i], m)
+    }
+
+    // `??_7strstreambuf@std@@6B@` (15 qwords = 120 B) on msvcp60/80/90.
+    let strsb_dlls = [MSVCP60_DLL, MSVCP80_DLL, MSVCP90_DLL]
+    for i in 0u64..strsb_dlls.len() {
+        de.push(MsvcpDataExport {
+            dll: strsb_dlls[i].clone()
+            name: "??_7strstreambuf@std@@6B@"
+            va: m.vt_strsb
+            size: 120
+        })
+    }
+
+    // Key `??_7*` vtables on msvcp140 & msvcp_win.
+    de.push(MsvcpDataExport { dll: MSVCP140_DLL, name: "??_7ios_base@std@@6B@", va: m.vt_ios_base, size: 8 })
+    de.push(MsvcpDataExport { dll: MSVCP_WIN_DLL, name: "??_7ios_base@std@@6B@", va: m.vt_ios_base, size: 8 })
+    de.push(MsvcpDataExport { dll: MSVCP140_DLL, name: "??_7facet@locale@std@@6B@", va: m.vt_facet, size: 24 })
+    de.push(MsvcpDataExport { dll: MSVCP_WIN_DLL, name: "??_7facet@locale@std@@6B@", va: m.vt_facet, size: 24 })
+    de.push(MsvcpDataExport { dll: MSVCP140_DLL, name: "??_7_Locimp@locale@std@@6B@", va: m.vt_facet, size: 24 })
+    de.push(MsvcpDataExport { dll: MSVCP_WIN_DLL, name: "??_7_Locimp@locale@std@@6B@", va: m.vt_facet, size: 24 })
+
+    // 23 standard `std::locale::id` slots (8 B each, 16-byte aligned).
+    let locale_id_names: [str; 23] = [
+        r#"?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A"#
+        r#"?id@?$codecvt@GDU_Mbstatet@@@std@@2V0locale@2@A"#
+        r#"?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A"#
+        r#"?id@?$collate@D@std@@2V0locale@2@A"#
+        r#"?id@?$collate@G@std@@2V0locale@2@A"#
+        r#"?id@?$collate@_W@std@@2V0locale@2@A"#
+        r#"?id@?$ctype@D@std@@2V0locale@2@A"#
+        r#"?id@?$ctype@G@std@@2V0locale@2@A"#
+        r#"?id@?$ctype@_W@std@@2V0locale@2@A"#
+        r#"?id@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$numpunct@D@std@@2V0locale@2@A"#
+        r#"?id@?$numpunct@G@std@@2V0locale@2@A"#
+        r#"?id@?$numpunct@_W@std@@2V0locale@2@A"#
+        r#"?id@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A"#
+        r#"?id@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A"#
+    ]
+    for i in 0u64..locale_id_names.len() {
+        let slot = b.alloc(16, 16)?
+        port_guest_mem.GuestMemSys.wr_u64(slot, i + 1)
+        de.push(MsvcpDataExport { dll: MSVCP140_DLL, name: locale_id_names[i].clone(), va: slot, size: 8 })
+        de.push(MsvcpDataExport { dll: MSVCP_WIN_DLL, name: locale_id_names[i].clone(), va: slot, size: 8 })
+    }
+
+    m.data_exports = move de
+    m.ready = true
+    .Some(move m)
+}
+
+/// Return all `DataPtr` exports allocated inside `state`'s above-arena slab.
+pub fn msvcp_data_exports(state: MsvcpState) -> Vec<MsvcpDataExport> {
+    if state.destroyed || !state.meta.ready {
+        return Vec.new()
+    }
+    state.meta.data_exports.clone()
+}
+
+/// Update `TypeDescriptor.pVFTable` across all synthetic exception RTTI records.
+pub fn MsvcpState.set_type_info_vftable(
+    mut state: MsvcpState,
+    vftable_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || !state.meta.ready { return }
+    state.meta.type_info_vftable = vftable_va
+    for i in 0u64..state.meta.type_desc_vas.len() {
+        port_guest_mem.GuestMemSys.wr_u64(state.meta.type_desc_vas[i], vftable_va)
+    }
+}
+
+/// Construct a guest `std::exception` (or subclass) on the host/process heap
+/// and record it in `state.pending_exception`.
+priv fn throw_ex_bytes(
+    mut state: MsvcpState,
+    cid: u32,
+    kind: str,
+    msg_bytes: [u8],
+    msg_display: str,
+    own_msg: bool,
+    extra_code: i32,
+    extra_cat: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if !state.destroyed && state.meta.ready && cid < EX_CLASS_COUNT {
+        let info = state.meta.classes[cid.to_u64()]
+        if host_alloc(mut state, info.size.to_u64(), true) is .Some(obj) {
+            let _ = guest_write_u64(obj, info.vptr_va)
+            match info.layout {
+                EX_LAYOUT_VC6_BASE => {
+                    let _ = guest_write_u64(obj + 8, state.meta.str_empty)
+                    let _ = guest_write_u64(obj + 16, 0u64)
+                }
+                EX_LAYOUT_VC8_BASE => {
+                    let _ = guest_write_u64(obj + 8, state.meta.str_unknown_exception)
+                    let _ = guest_write_u64(obj + 16, 0u64)
+                }
+                EX_LAYOUT_VC6_STR => {
+                    let _ = guest_write_u64(obj + 8, 0u64)
+                    let _ = guest_write_u64(obj + 16, 0u64)
+                    bstr_init_bytes(mut state, obj + 24, msg_bytes, 60u8)
+                }
+                EX_LAYOUT_VC8_STR => {
+                    let _ = guest_write_u64(obj + 8, 0u64)
+                    let _ = guest_write_u64(obj + 16, 0u64)
+                    bstr_init_bytes(mut state, obj + 24, msg_bytes, 80u8)
+                }
+                _ => {
+                    if own_msg {
+                        if host_alloc(mut state, msg_bytes.len() + 1, false) is .Some(mb) {
+                            for i in 0u64..msg_bytes.len() {
+                                let _ = guest_write_u8(mb + i, msg_bytes[i])
+                            }
+                            let _ = guest_write_u8(mb + msg_bytes.len(), 0u8)
+                            let _ = guest_write_u64(obj + 8, mb)
+                            let _ = guest_write_u64(obj + 16, 1u64)
+                        } else {
+                            let _ = guest_write_u64(obj + 8, state.meta.str_unknown_exception)
+                            let _ = guest_write_u64(obj + 16, 0u64)
+                        }
+                    } else {
+                        let _ = guest_write_u64(obj + 8, state.meta.str_unknown_exception)
+                        let _ = guest_write_u64(obj + 16, 0u64)
+                    }
+                    if info.layout == EX_LAYOUT_REGEX {
+                        let _ = guest_write_i32(obj + 24, extra_code)
+                    } else if info.layout == EX_LAYOUT_ERROR_CODE {
+                        let _ = guest_write_i32(obj + 24, extra_code)
+                        let _ = guest_write_u64(obj + 32, extra_cat)
+                    }
+                }
+            }
+            state.pending_exception = .Some(MsvcpPendingException {
+                code: STATUS_CPP_EH_EXCEPTION
+                flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+                address: 0u64
+                num_params: 4u32
+                param0: CXX_EH_MAGIC_NUMBER1
+                object_va: obj
+                throw_info_va: info.throw_info_va
+                image_base: state.meta.base
+                owns_object: true
+                kind: kind.clone()
+                msg: msg_display.clone()
+            })
+        }
+    }
+    .Throw { kind: kind.clone(), msg: msg_display.clone() }
+}
+
+priv fn throw_ex_str(
+    mut state: MsvcpState,
+    cid: u32,
+    kind: str,
+    msg: str,
+    own_msg: bool,
+    extra_code: i32,
+    extra_cat: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let raw = std.bytes.of_str(msg)
+    throw_ex_bytes(mut state, cid, kind, raw.view_of(), msg, own_msg, extra_code, extra_cat)
+}
+
+priv fn throw_ex_guest_cstr(
+    mut state: MsvcpState,
+    cid: u32,
+    kind: str,
+    msg_va: u64,
+    fallback: str,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if msg_va == 0 {
+        return throw_ex_str(mut state, cid, kind, fallback, true, 0, 0)
+    }
+    let raw = read_guest_cstr_bytes_raw(msg_va, MAX_CSTR_SCAN)
+    let display = (try std.text.from_utf8_slice(raw.view_of())).ok() ?? fallback
+    throw_ex_bytes(mut state, cid, kind, raw.view_of(), display, true, 0, 0)
+}
+
+/// Version-aware class selection helpers.
+priv fn ex_cid_bad_alloc(ver: u8) -> u32 {
+    if ver == 60 { EX_VC6_BAD_ALLOC } else if ver < 100 { EX_VC8_BAD_ALLOC } else { EX_STD_BAD_ALLOC }
+}
+priv fn ex_cid_runtime_error(ver: u8) -> u32 {
+    if ver == 60 { EX_VC6_RUNTIME_ERROR } else if ver < 100 { EX_VC8_RUNTIME_ERROR } else { EX_STD_RUNTIME_ERROR }
+}
+priv fn ex_cid_invalid_arg(ver: u8) -> u32 {
+    if ver == 60 { EX_VC6_INVALID_ARGUMENT } else if ver < 100 { EX_VC8_INVALID_ARGUMENT } else { EX_STD_INVALID_ARGUMENT }
+}
+priv fn ex_cid_length_error(ver: u8) -> u32 {
+    if ver == 60 { EX_VC6_LENGTH_ERROR } else if ver < 100 { EX_VC8_LENGTH_ERROR } else { EX_STD_LENGTH_ERROR }
+}
+priv fn ex_cid_out_of_range(ver: u8) -> u32 {
+    if ver == 60 { EX_VC6_OUT_OF_RANGE } else if ver < 100 { EX_VC8_OUT_OF_RANGE } else { EX_STD_OUT_OF_RANGE }
+}
+priv fn ex_cid_system_error(ver: u8) -> u32 {
+    if ver < 120 { EX_STD_SYSTEM_ERROR_10 } else { EX_STD_SYSTEM_ERROR_12 }
+}
+priv fn ex_cid_ios_failure(ver: u8) -> u32 {
+    if ver == 60 {
+        EX_VC6_IOS_FAILURE
+    } else if ver < 100 {
+        EX_VC8_IOS_FAILURE
+    } else if ver < 120 {
+        EX_STD_IOS_FAILURE_10
+    } else {
+        EX_STD_IOS_FAILURE_12
+    }
+}
+
+/// Destroy fields of an exception object of class `cid` (freeing `obj` iff `free_self`).
+priv fn ex_destroy_obj(
+    mut state: MsvcpState,
+    cid: u32,
+    obj: u64,
+    free_self: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if obj == 0 || cid >= EX_CLASS_COUNT || !state.meta.ready {
+        return obj
+    }
+    let info = state.meta.classes[cid.to_u64()]
+    match info.layout {
+        EX_LAYOUT_VC6_STR => bstr_destroy(mut state, obj + 24, 60u8)
+        EX_LAYOUT_VC8_STR => bstr_destroy(mut state, obj + 24, 80u8)
+        EX_LAYOUT_VC6_BASE | EX_LAYOUT_VC8_BASE => {}
+        _ => {
+            let own = guest_read_u8(obj + 16) ?? 0u8
+            let ptr = guest_read_u64(obj + 8) ?? 0u64
+            if own != 0u8 && ptr != 0u64 {
+                host_free(mut state, ptr)
+            }
+            let _ = guest_write_u64(obj + 8, 0u64)
+            let _ = guest_write_u64(obj + 16, 0u64)
+        }
+    }
+    if free_self {
+        host_free(mut state, obj)
+    }
+    obj
+}
+
+priv fn ex_what_obj(
+    state: MsvcpState,
+    cid: u32,
+    obj: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !state.meta.ready { return 0 }
+    if obj == 0 || cid >= EX_CLASS_COUNT { return state.meta.str_unknown_exception }
+    let info = state.meta.classes[cid.to_u64()]
+    match info.layout {
+        EX_LAYOUT_VC6_BASE => state.meta.str_empty
+        EX_LAYOUT_VC8_BASE => state.meta.str_unknown_exception
+        EX_LAYOUT_VC6_STR => bstr_cstr(state, obj + 24, 60u8)
+        EX_LAYOUT_VC8_STR => bstr_cstr(state, obj + 24, 80u8)
+        _ => {
+            let ptr = guest_read_u64(obj + 8) ?? 0u64
+            if ptr != 0 { ptr } else { state.meta.str_unknown_exception }
+        }
+    }
+}
+
+priv fn ex_copy_obj(
+    mut state: MsvcpState,
+    cid: u32,
+    dst: u64,
+    src: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if dst == 0 || src == 0 || cid >= EX_CLASS_COUNT || !state.meta.ready {
+        return dst
+    }
+    let info = state.meta.classes[cid.to_u64()]
+    let _ = guest_write_u64(dst, info.vptr_va)
+    match info.layout {
+        EX_LAYOUT_VC6_BASE => {
+            let _ = guest_write_u64(dst + 8, state.meta.str_empty)
+            let _ = guest_write_u64(dst + 16, 0u64)
+        }
+        EX_LAYOUT_VC8_BASE => {
+            let _ = guest_write_u64(dst + 8, state.meta.str_unknown_exception)
+            let _ = guest_write_u64(dst + 16, 0u64)
+        }
+        EX_LAYOUT_VC6_STR => {
+            let _ = guest_write_u64(dst + 8, 0u64)
+            let _ = guest_write_u64(dst + 16, 0u64)
+            let s_ptr = bstr_cstr(state, src + 24, 60u8)
+            let s_len = bstr_len(state, src + 24, 60u8)
+            bstr_init_from_guest(mut state, dst + 24, s_ptr, s_len, 60u8)
+        }
+        EX_LAYOUT_VC8_STR => {
+            let _ = guest_write_u64(dst + 8, 0u64)
+            let _ = guest_write_u64(dst + 16, 0u64)
+            let s_ptr = bstr_cstr(state, src + 24, 80u8)
+            let s_len = bstr_len(state, src + 24, 80u8)
+            bstr_init_from_guest(mut state, dst + 24, s_ptr, s_len, 80u8)
+        }
+        _ => {
+            let own = guest_read_u8(src + 16) ?? 0u8
+            let s_ptr = guest_read_u64(src + 8) ?? 0u64
+            if own != 0u8 && s_ptr != 0u64 {
+                let raw = read_guest_cstr_bytes_raw(s_ptr, MAX_CSTR_SCAN)
+                if host_alloc(mut state, raw.len() + 1, false) is .Some(mb) {
+                    for i in 0u64..raw.len() {
+                        let _ = guest_write_u8(mb + i, raw[i])
+                    }
+                    let _ = guest_write_u8(mb + raw.len(), 0u8)
+                    let _ = guest_write_u64(dst + 8, mb)
+                    let _ = guest_write_u64(dst + 16, 1u64)
+                } else {
+                    let _ = guest_write_u64(dst + 8, state.meta.str_unknown_exception)
+                    let _ = guest_write_u64(dst + 16, 0u64)
+                }
+            } else {
+                let _ = guest_write_u64(dst + 8, s_ptr)
+                let _ = guest_write_u64(dst + 16, 0u64)
+            }
+            if info.layout == EX_LAYOUT_REGEX {
+                let _ = guest_write_i32(dst + 24, guest_read_i32(src + 24) ?? 0)
+            } else if info.layout == EX_LAYOUT_ERROR_CODE {
+                let _ = guest_write_i32(dst + 24, guest_read_i32(src + 24) ?? 0)
+                let _ = guest_write_u32(dst + 28, 0u32)
+                let _ = guest_write_u64(dst + 32, guest_read_u64(src + 32) ?? 0u64)
+            }
+        }
+    }
+    dst
+}
+
+/// Dispatch a `META_THUNK` slot (`0..META_THUNK_COUNT`).
+priv fn dispatch_meta_thunk(
+    mut state: MsvcpState,
+    slot: u32,
+    rcx: u64,
+    rdx: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let cid = slot / 4
+    let op = slot % 4
+    if cid >= EX_CLASS_COUNT {
+        return .Unsupported { symbol: "<meta_thunk>" }
+    }
+    match op {
+        0 => .Return(ex_destroy_obj(mut state, cid, rcx, false))
+        1 => .Return(ex_destroy_obj(mut state, cid, rcx, (rdx & 1u64) != 0u64))
+        2 => .Return(ex_what_obj(state, cid, rcx))
+        _ => .Return(ex_copy_obj(mut state, cid, rcx, rdx))
+    }
+}
+
+/// Dispatch a fixed vtable thunk (`0..THUNK_VTABLE_COUNT`).
+priv fn dispatch_fixed_vthunk(
+    mut state: MsvcpState,
+    tid: u32,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    stack_arg0: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if tid < TVT_STRSB_BASE {
+        let elem_size: u64 = if tid < TVT_SB_G_BASE { 1 } else { 2 }
+        let slot = tid % 15
+        return sb_vcall_default(mut state, rcx, elem_size, slot, rdx, r8, r9, stack_arg0)
+    }
+    if tid < TVT_STRINGBUF_BASE {
+        let slot = tid - TVT_STRSB_BASE
+        return strsb_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0)
+    }
+    if tid < TVT_ERRCAT_DTOR {
+        let slot = tid - TVT_STRINGBUF_BASE
+        return stringbuf_vcall(mut state, rcx, slot, rdx, r8, r9, stack_arg0)
+    }
+    match tid {
+        TVT_ERRCAT_DTOR => .Return(rcx)
+        TVT_ERRCAT_GENERIC_NAME => .Return(state.meta.str_generic)
+        TVT_ERRCAT_IOSTREAM_NAME => .Return(state.meta.str_iostream)
+        TVT_ERRCAT_SYSTEM_NAME => .Return(state.meta.str_system)
+        TVT_ERRCAT_FUTURE_NAME => .Return(state.meta.str_future)
+        TVT_IOS_BASE_DTOR => {
+            ios_base_dtor(mut state, rcx)
+            .Return(rcx)
+        }
+        TVT_FACET_DTOR => .Return(rcx)
+        TVT_FACET_INCREF => .Return(0)
+        TVT_FACET_DECREF => .Return(0)
+        TVT_CTX_NOOP | TVT_SCHED_NOOP => .Return(0)
+        TVT_CTX_UNBLOCK => {
+            if rcx == state.meta.ctx_obj || rcx == 0 {
+                return throw_ex_str(
+                    mut state,
+                    EX_CONCRT_SELF_UNBLOCK,
+                    "Concurrency::context_self_unblock",
+                    "Unknown exception",
+                    false,
+                    0,
+                    0,
+                )
+            }
+            .Return(0)
+        }
+        TVT_CTX_IS_BLOCKED => .Return(0)
+        TVT_SCHED_ATTACH => {
+            throw_ex_str(
+                mut state,
+                EX_CONCRT_IMPROPER_ATTACH,
+                "Concurrency::improper_scheduler_attach",
+                "Unknown exception",
+                false,
+                0,
+                0,
+            )
+        }
+        TVT_CHORE_WRAPPER => {
+            if rcx != 0 {
+                let proc_va = guest_read_u64(rcx + 8) ?? 0
+                if proc_va != 0 {
+                    let _ = invoke_guest_or_thunk(mut state, proc_va, rcx, 0, 0, 0)
+                }
+            }
+            .Return(0)
+        }
+        _ => .Unsupported { symbol: "<vtable_thunk>" }
+    }
+}
+
+/// Version-aware `std::_X*` and `std::_Throw_*` entry points emitting catchable
+/// MSVC `ThrowInfo` records.
+priv fn regex_error_text(code: i32) -> str {
+    match code {
+        0 => "regex_error(error_collate)"
+        1 => "regex_error(error_ctype)"
+        2 => "regex_error(error_escape)"
+        3 => "regex_error(error_backref)"
+        4 => "regex_error(error_brack)"
+        5 => "regex_error(error_paren)"
+        6 => "regex_error(error_brace)"
+        7 => "regex_error(error_badbrace)"
+        8 => "regex_error(error_range)"
+        9 => "regex_error(error_space)"
+        10 => "regex_error(error_badrepeat)"
+        11 => "regex_error(error_complexity)"
+        12 => "regex_error(error_stack)"
+        13 => "regex_error(error_parse)"
+        14 => "regex_error(error_syntax)"
+        _ => "regex_error"
+    }
+}
+
+priv fn throw_regex_error_ver(
+    mut state: MsvcpState,
+    code: i32,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    throw_ex_str(mut state, EX_STD_REGEX_ERROR, "std::regex_error", regex_error_text(code), true, code, 0)
+}
+
+priv fn throw_future_error_ver(
+    mut state: MsvcpState,
+    ec_va: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let val = guest_read_i32(ec_va) ?? 0
+    let cat = guest_read_u64(ec_va + 8) ?? state.meta.cat_future
+    let msg: str = if ver == 110 {
+        match val {
+            0 => "broken promise"
+            1 => "future already retrieved"
+            2 => "promise already satisfied"
+            3 => "no state"
+            _ => "future error"
+        }
+    } else {
+        match val {
+            1 => "broken promise"
+            2 => "future already retrieved"
+            3 => "promise already satisfied"
+            4 => "no state"
+            _ => "future error"
+        }
+    }
+    throw_ex_str(mut state, EX_STD_FUTURE_ERROR, "std::future_error", msg, true, val, cat)
+}
+
+priv fn throw_cpp_error_ver(
+    mut state: MsvcpState,
+    code: i32,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let (errc, label): (i32, str) = match code {
+        0 => (16, "device or resource busy")
+        1 => (22, "invalid argument")
+        2 => (3, "no such process")
+        3 => (12, "not enough memory")
+        4 => (1, "operation not permitted")
+        5 => (36, "resource deadlock would occur")
+        6 => (11, "resource unavailable try again")
+        _ => (22, "invalid argument")
+    }
+    let msg: str = if ver <= 110 {
+        label.clone()
+    } else {
+        let s: str = label.clone()
+        s.push(": ")
+        s.push(syserror_text(errc))
+        s
+    }
+    let cat = state.meta.cat_generic
+    throw_ex_str(mut state, ex_cid_system_error(ver), "std::system_error", msg, true, errc, cat)
+}
+
+priv fn throw_c_error_ver(
+    mut state: MsvcpState,
+    code: i32,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if code == 0 && ver < 140 {
+        return .Return(0)
+    }
+    let cpp_code = match code {
+        1 => 3 // nomem -> ENOMEM
+        3 => 0 // busy -> EBUSY
+        4 => 1 // error -> EINVAL
+        _ => 1
+    }
+    if code == 2 {
+        let msg: str = if ver <= 110 { "timed out" } else { "timed out: timed out" }
+        let cat = state.meta.cat_generic
+        return throw_ex_str(mut state, ex_cid_system_error(ver), "std::system_error", msg, true, 138, cat)
+    }
+    throw_cpp_error_ver(mut state, cpp_code, ver)
+}
+
+priv fn throw_get_last_error_ver(
+    mut state: MsvcpState,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let code = win32_rt_base.tls_get_last_error()
+    let mapped = winerror_map(code.cast_signed())
+    let msg = if mapped != 0 { syserror_text(mapped) } else { "unknown error" }
+    let cat = state.meta.cat_system
+    throw_ex_str(mut state, ex_cid_system_error(ver), "std::system_error", msg, true, code.cast_signed(), cat)
+}

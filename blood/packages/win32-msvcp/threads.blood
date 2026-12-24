@@ -214,6 +214,113 @@ pub fn thrd_equal(a_va: u64, b_va: u64) -> i32 needs { port_guest_mem.GuestMemSy
     if id_a == id_b { 1 } else { 0 }
 }
 
+/// Errors returned by `ThreadSpawnHook` operations.
+@derive(Copy, Eq, Show)
+pub enum ThreadSpawnError {
+    Unsupported
+    NoMem
+    Busy
+    Invalid
+    Failed
+}
+
+/// Optional host hook enabling real guest thread lifecycle for MSVC
+/// `_Thrd_start`, `_Thrd_create`, `_Thrd_join`, and `_Thrd_detach`.
+pub service ThreadSpawnHook default ThreadSpawnHook.Unsupported {
+    /// Spawn a guest thread calling `entry_va(arg)` and return `(handle, tid)`.
+    fn spawn(entry_va: u64, arg: u64) -> (u64, u32) fails { ThreadSpawnError }
+    /// Join guest thread `(handle, tid)` and return its exit code.
+    fn join(handle: u64, tid: u32) -> i32 fails { ThreadSpawnError }
+    /// Detach guest thread `(handle, tid)`.
+    fn detach(handle: u64, tid: u32) fails { ThreadSpawnError }
+}
+
+/// Default fail-closed `ThreadSpawnHook` returning `.Unsupported`.
+pub layer ThreadSpawnHook.Unsupported: ThreadSpawnHook {
+    fn spawn(_entry_va: u64, _arg: u64) -> (u64, u32) fails { ThreadSpawnError } {
+        fail .Unsupported
+    }
+    fn join(_handle: u64, _tid: u32) -> i32 fails { ThreadSpawnError } {
+        fail .Unsupported
+    }
+    fn detach(_handle: u64, _tid: u32) fails { ThreadSpawnError } {
+        fail .Unsupported
+    }
+}
+
+priv fn thread_err_to_thrd(e: ThreadSpawnError) -> i32 {
+    match e {
+        .NoMem => THRD_NOMEM
+        .Busy => THRD_BUSY
+        _ => THRD_ERROR
+    }
+}
+
+/// `_Thrd_start` / `_Thrd_create` backed by `ThreadSpawnHook`.
+pub fn thrd_start_with_hook(
+    thr_out_va: u64,
+    entry_va: u64,
+    arg: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ThreadSpawnHook } {
+    if thr_out_va == 0 || entry_va == 0 || checked_add64(thr_out_va, THRD_T_SIZE).is_none() {
+        if thr_out_va != 0 { let _ = guest_zero(thr_out_va, THRD_T_SIZE) }
+        return THRD_ERROR
+    }
+    let res = try ThreadSpawnHook.spawn(entry_va, arg)
+    match res {
+        .Ok((hnd, tid)) => {
+            let _ = guest_write_u64(thr_out_va, hnd)
+            let _ = guest_write_u32(thr_out_va + 8, tid)
+            let _ = guest_write_u32(thr_out_va + 12, 0u32)
+            THRD_SUCCESS
+        }
+        .Err(e) => {
+            let _ = guest_zero(thr_out_va, THRD_T_SIZE)
+            thread_err_to_thrd(e)
+        }
+    }
+}
+
+/// `_Thrd_join(thr_va, res_va)` backed by `ThreadSpawnHook`.
+pub fn thrd_join_with_hook(
+    thr_va: u64,
+    res_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ThreadSpawnHook } {
+    if thr_va == 0 || checked_add64(thr_va, THRD_T_SIZE).is_none() {
+        return THRD_ERROR
+    }
+    let hnd = guest_read_u64(thr_va) ?? 0
+    let tid = guest_read_u32(thr_va + 8) ?? 0
+    if hnd == 0 && tid == 0 {
+        return THRD_ERROR
+    }
+    match (try ThreadSpawnHook.join(hnd, tid)) {
+        .Ok(code) => {
+            if res_va != 0 { let _ = guest_write_i32(res_va, code) }
+            THRD_SUCCESS
+        }
+        .Err(e) => thread_err_to_thrd(e)
+    }
+}
+
+/// `_Thrd_detach(thr_va)` backed by `ThreadSpawnHook`.
+pub fn thrd_detach_with_hook(
+    thr_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ThreadSpawnHook } {
+    if thr_va == 0 || checked_add64(thr_va, THRD_T_SIZE).is_none() {
+        return THRD_ERROR
+    }
+    let hnd = guest_read_u64(thr_va) ?? 0
+    let tid = guest_read_u32(thr_va + 8) ?? 0
+    if hnd == 0 && tid == 0 {
+        return THRD_ERROR
+    }
+    match (try ThreadSpawnHook.detach(hnd, tid)) {
+        .Ok(_) => THRD_SUCCESS
+        .Err(e) => thread_err_to_thrd(e)
+    }
+}
+
 /// `_Thrd_start` / `_Thrd_create`: returns honest `THRD_ERROR` when guest thread spawning
 /// is not wired (zeroing `*thr_out_va` when non-null).
 pub fn thrd_start(thr_out_va: u64, _entry_va: u64, _arg: u64) -> i32 needs { port_guest_mem.GuestMemSys } {

@@ -17,6 +17,16 @@ pub const MSVCP140_2_DLL: str = "msvcp140_2.dll"
 pub const MSVCP140_ATOMIC_WAIT_DLL: str = "msvcp140_atomic_wait.dll"
 pub const MSVCP140_CODECVT_IDS_DLL: str = "msvcp140_codecvt_ids.dll"
 pub const CONCRT140_DLL: str = "concrt140.dll"
+pub const MSVCP_WIN_DLL: str = "msvcp_win.dll"
+pub const MSVCP60_DLL: str = "msvcp60.dll"
+pub const MSVCP80_DLL: str = "msvcp80.dll"
+pub const MSVCP90_DLL: str = "msvcp90.dll"
+pub const MSVCP100_DLL: str = "msvcp100.dll"
+pub const MSVCP110_DLL: str = "msvcp110.dll"
+pub const MSVCP120_DLL: str = "msvcp120.dll"
+pub const MSVCR100_DLL: str = "msvcr100.dll"
+pub const MSVCR110_DLL: str = "msvcr110.dll"
+pub const MSVCR120_DLL: str = "msvcr120.dll"
 
 /// Byte offset and stride of the 4 zero-initialized `std::locale::id` slots
 /// placed immediately after `_Byte_reverse_table` in the same writable allocation.
@@ -95,7 +105,7 @@ pub const HNS_PER_SEC: i64 = 10_000_000
 /// Nanoseconds per second.
 pub const NS_PER_SEC: i64 = 1_000_000_000
 
-priv const INITIAL_HEAP_BYTES: u64 = 64 * 1024
+priv const INITIAL_HEAP_BYTES: u64 = 256 * 1024
 priv const LOW_U32_MASK: u64 = 0xFFFF_FFFF
 priv const MAX_CSTR_SCAN: u64 = 64 * 1024
 priv const SPIN_ITERS_BEFORE_SLEEP: u32 = 64
@@ -215,6 +225,59 @@ pub layer MsvcpCallbackRunner.Unavailable: MsvcpCallbackRunner {
     ) fails { CallbackError } {
         fail .Unavailable
     }
+}
+
+/// Optional host hooks connecting `win32_msvcp` to the runner's guest process
+/// heap (`GetProcessHeap`), active C++ exception state (`__current_exception` /
+/// `__uncaught_exceptions`), module image-base lookup, and guest Win64 callback
+/// invocation.
+///
+/// The default `.Unavailable` layer falls back to `MsvcpState`'s internal
+/// `GuestHeap` for allocations, reports no active/uncaught exceptions, and
+/// fails guest callback calls cleanly.
+pub service MsvcpHostHooks default MsvcpHostHooks.Unavailable {
+    /// Allocate `bytes` from the guest process heap (`0` = fallback to `state.heap`).
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    /// Free `ptr` returned by `heap_alloc`. Returns `true` if handled.
+    fn heap_free(ptr: u64) -> bool
+    /// Return the calling thread's active `EXCEPTION_RECORD*` (`0` if none).
+    fn current_exception_record() -> u64
+    /// Return the calling thread's uncaught exception count (`0` if none).
+    fn uncaught_exceptions() -> u32
+    /// Resolve the Win64 PE module image base containing `va` (`0` if unknown).
+    fn resolve_image_base(va: u64) -> u64
+    /// Invoke a Win64 guest function `(rcx, rdx, r8, r9) -> rax`.
+    fn call_guest(fn_va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 fails { CallbackError }
+}
+
+/// Default standalone layer for `MsvcpHostHooks` when no runner is attached.
+pub layer MsvcpHostHooks.Unavailable: MsvcpHostHooks {
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn current_exception_record() -> u64 { 0u64 }
+    fn uncaught_exceptions() -> u32 { 0u32 }
+    fn resolve_image_base(_va: u64) -> u64 { 0u64 }
+    fn call_guest(_fn_va: u64, _rcx: u64, _rdx: u64, _r8: u64, _r9: u64) -> u64 fails { CallbackError } {
+        fail .Unavailable
+    }
+}
+
+/// Pending structured exception recorded alongside `MsvcpOutcome.Throw` so
+/// `port-runner` can raise the exact Win64 `EXCEPTION_RECORD` (`0xE06D_7363`
+/// with `ThrowInfo` + `image_base`, or `0xC000_0094` for `?_MP_Rem(..., 0)`).
+@derive(Eq, Show)
+pub struct MsvcpPendingException {
+    pub code: u32
+    pub flags: u32
+    pub address: u64
+    pub num_params: u32
+    pub param0: u64
+    pub object_va: u64
+    pub throw_info_va: u64
+    pub image_base: u64
+    pub owns_object: bool
+    pub kind: str
+    pub msg: str
 }
 
 /// Outcome returned by `win32_msvcp` exports and dispatchers.
@@ -417,6 +480,16 @@ pub struct MsvcpState {
     priv concrt_locks: Map<u64, ConcrtLockEntry>
     priv concrt_rwls: Map<u64, ConcrtRwlEntry>
     priv concrt_events: Map<u64, ConcrtEventEntry>
+    priv meta: MsvcpMeta
+    priv concrt: ConcrtExtraState
+    priv pending_exception: Option<MsvcpPendingException>
+    priv std_stream_refs: Map<u64, u64>
+    priv next_std_stream_id: u64
+    priv next_ios_xalloc: i32
+    priv next_locale_id: u64
+    priv sync_with_stdio_flag: bool
+    priv legacy_specs: Vec<MsvcpLegacySpec>
+    priv host_heap_ptrs: Set<u64>
 }
 
 priv fn init_heap_mutex(
@@ -494,12 +567,15 @@ pub fn MsvcpState.new(
     }
 
     let rev_va = try {
-        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, BYTE_REVERSE_TABLE_SIZE + (CODECVT_ID_COUNT * CODECVT_ID_STRIDE))?
+        heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, DATA_SLAB_BYTES)?
     } catch {
         e => fail .HeapInitFailed { cause: e }
     }
     for i in 0u64..BYTE_REVERSE_TABLE_SIZE {
         port_guest_mem.GuestMemSys.wr_u8(rev_va + i, reverse_bits_u8(i.to_u8()))
+    }
+    let .Some(meta) = init_msvcp_meta(rev_va) else {
+        fail .OutOfMemory
     }
 
     let pmr_aligned = alloc_pmr_singleton(mut heap, PMR_VT_ALIGNED_DTOR)?
@@ -533,6 +609,16 @@ pub fn MsvcpState.new(
         concrt_locks: Map.new()
         concrt_rwls: Map.new()
         concrt_events: Map.new()
+        meta: move meta
+        concrt: concrt_extra_new()
+        pending_exception: .None
+        std_stream_refs: Map.new()
+        next_std_stream_id: 1
+        next_ios_xalloc: 1
+        next_locale_id: 24
+        sync_with_stdio_flag: true
+        legacy_specs: Vec.new()
+        host_heap_ptrs: Set.new()
     }
 }
 
@@ -558,6 +644,12 @@ pub fn MsvcpState.destroy(mut state: MsvcpState) needs { port_guest_mem.GuestMem
     state.concrt_locks.clear()
     state.concrt_rwls.clear()
     state.concrt_events.clear()
+    concrt_extra_clear(mut state.concrt)
+    state.meta = msvcp_meta_empty()
+    state.pending_exception = .None
+    state.std_stream_refs.clear()
+    state.legacy_specs.clear()
+    state.host_heap_ptrs.clear()
     let zero_mtx = win32_rt_base.Mutex { addr: 0 }
     state.lockit_slots = [zero_mtx, zero_mtx, zero_mtx, zero_mtx]
     state.shared_ptr_lock = zero_mtx
@@ -579,6 +671,35 @@ pub fn MsvcpState.is_destroyed(state: MsvcpState) -> bool {
 /// Guest VA of the 256-byte `Concurrency::details::_Byte_reverse_table` (`0` if destroyed).
 pub fn MsvcpState.byte_reverse_table(state: MsvcpState) -> u64 {
     state.byte_reverse_table_va
+}
+
+/// Guest `(base, size)` of the full contiguous above-arena data & RTTI slab
+/// (`(0, 0)` if destroyed). `base` equals `byte_reverse_table()`.
+pub fn MsvcpState.data_slab_span(state: MsvcpState) -> (u64, u64) {
+    if state.destroyed || state.byte_reverse_table_va == 0 {
+        return (0u64, 0u64)
+    }
+    (state.byte_reverse_table_va, DATA_SLAB_BYTES)
+}
+
+/// Guest `[start, end)` range of reserved `META_THUNK` synthetic addresses
+/// (`ThrowInfo.dtor`, `CatchableType.copy_ctor`, and `std::exception` vtables).
+pub fn MsvcpState.meta_thunk_range(state: MsvcpState) -> (u64, u64) {
+    if state.destroyed || state.byte_reverse_table_va == 0 {
+        return (0u64, 0u64)
+    }
+    let start = state.byte_reverse_table_va + META_THUNK_OFFSET
+    (start, start + (META_THUNK_COUNT * META_THUNK_STRIDE))
+}
+
+/// Consume the most recently recorded structured exception (populated on `.Throw`).
+pub fn take_pending_exception(mut state: MsvcpState) -> Option<MsvcpPendingException> {
+    std.mem.replace(mut state.pending_exception, .None)
+}
+
+/// Inspect (cloning) the most recently recorded structured exception without clearing it.
+pub fn peek_pending_exception(state: MsvcpState) -> Option<MsvcpPendingException> {
+    state.pending_exception.clone()
 }
 
 /// Return current accounting snapshot for the state's internal `GuestHeap`.
@@ -718,6 +839,143 @@ priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemS
     if addr == 0 || checked_add64(addr, len).is_none() { return false }
     port_guest_mem.GuestMemSys.zero(addr, len)
     true
+}
+
+priv fn guest_write_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+priv fn guest_write_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 2).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn guest_read_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    .Some(guest_read_u32(addr)?.cast_signed())
+}
+
+priv fn guest_write_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_write_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_read_i64(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    .Some(guest_read_u64(addr)?.cast_signed())
+}
+
+priv fn guest_write_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_write_u64(addr, v.cast_unsigned())
+}
+
+priv fn guest_read_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_f32(addr))
+}
+
+priv fn guest_write_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 4).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_f32(addr, v)
+    true
+}
+
+priv fn guest_read_f64(addr: u64) -> Option<f64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_f64(addr))
+}
+
+priv fn guest_write_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0 || checked_add64(addr, 8).is_none() { return false }
+    port_guest_mem.GuestMemSys.wr_f64(addr, v)
+    true
+}
+
+priv fn guest_copy_bytes(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0 { return true }
+    if dst == 0 || src == 0 || checked_add64(dst, len).is_none() || checked_add64(src, len).is_none() {
+        return false
+    }
+    port_guest_mem.GuestMemSys.copy(dst, src, len)
+    true
+}
+
+priv fn guest_move_bytes(dst: u64, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0 { return true }
+    if dst == 0 || src == 0 || checked_add64(dst, len).is_none() || checked_add64(src, len).is_none() {
+        return false
+    }
+    port_guest_mem.GuestMemSys.move_bytes(dst, src, len)
+    true
+}
+
+/// Read raw bytes from a NUL-terminated guest buffer byte-by-byte without
+/// crossing the NUL terminator or performing UTF-8 lossy replacement.
+priv fn read_guest_cstr_bytes_raw(
+    addr: u64,
+    max_len: u64,
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.new()
+    if addr == 0 { return out }
+    let i: u64 = 0
+    while i < max_len {
+        let .Some(b) = guest_read_u8(addr + i) else { break }
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+/// Allocate via `MsvcpHostHooks.heap_alloc` (guest `GetProcessHeap`) when wired,
+/// falling back to `state.heap`.
+priv fn host_alloc(
+    mut state: MsvcpState,
+    bytes: u64,
+    zero: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if state.destroyed { return .None }
+    let req = if bytes == 0 { 1u64 } else { bytes }
+    let ext = MsvcpHostHooks.heap_alloc(req, zero)
+    if ext != 0 {
+        if zero { let _ = guest_zero(ext, req) }
+        let _ = state.host_heap_ptrs.insert(ext)
+        return .Some(ext)
+    }
+    state_alloc(mut state, req, zero)
+}
+
+/// Free a pointer allocated by `host_alloc`.
+priv fn host_free(
+    mut state: MsvcpState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if state.destroyed || ptr == 0 { return }
+    if state.host_heap_ptrs.remove(ptr) {
+        if MsvcpHostHooks.heap_free(ptr) { return }
+    }
+    if MsvcpHostHooks.heap_free(ptr) { return }
+    state_free(mut state, ptr)
+}
+
+/// Invoke either one of `win32_msvcp`'s own synthetic `META_THUNK` /
+/// `THUNK_VTABLE` entries or an external guest Win64 function via `MsvcpHostHooks`.
+priv fn invoke_guest_or_thunk(
+    mut state: MsvcpState,
+    fn_va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if fn_va == 0 { return .None }
+    if meta_thunk_id_from_va(state, fn_va) is .Some(slot) {
+        return dispatch_meta_thunk(mut state, slot, rcx, rdx).to_rax()
+    }
+    if thunk_vtable_id_from_token(fn_va) is .Some(tid) {
+        return dispatch_fixed_vthunk(mut state, tid, rcx, rdx, r8, r9, 0).to_rax()
+    }
+    (try MsvcpHostHooks.call_guest(fn_va, rcx, rdx, r8, r9)).ok()
 }
 
 priv fn read_guest_cstr_or(

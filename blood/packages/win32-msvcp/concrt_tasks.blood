@@ -1,0 +1,827 @@
+/// Clean-room MIT/Apache-2.0 `concrt140.dll` (and legacy `msvcr{100,110,120}` /
+/// `msvcp{100,110,120}`) Concurrency Runtime task collections, schedulers,
+/// policies, contexts, allocators, concurrent queue/vector, task execution
+/// resources, agents, and `_ContextCallback::_CallInContext`.
+///
+/// Built strictly from public Win64 MSVC Concurrency Runtime API contracts
+/// (`<concrt.h>`, `<ppl.h>`, `<agents.h>`, `<concurrent_queue.h>`,
+/// `<concurrent_vector.h>`). Chores execute through the additive
+/// `TaskSpawnHook` service (defaulting to synchronous inline execution via
+/// `MsvcpHostHooks.call_guest`).
+namespace win32_msvcp
+
+// ---------------------------------------------------------------------------
+// Additive `TaskSpawnHook` service
+// ---------------------------------------------------------------------------
+
+/// Decoupled chore execution hook for `_StructuredTaskCollection` and
+/// `_TaskCollection`. The default `.Inline` layer runs chores synchronously
+/// through `MsvcpHostHooks.call_guest`.
+pub service TaskSpawnHook default TaskSpawnHook.Inline {
+    /// Execute a guest `_UnrealizedChore` by calling `procedure_va(chore_va)`.
+    /// Returns `true` when executed, `false` when no guest runner is available.
+    fn run_chore(chore_va: u64, procedure_va: u64) -> bool
+}
+
+/// Default synchronous inline execution layer for `TaskSpawnHook`.
+pub layer TaskSpawnHook.Inline: TaskSpawnHook needs { MsvcpHostHooks } {
+    fn run_chore(chore_va: u64, procedure_va: u64) -> bool {
+        if procedure_va == 0 { return false }
+        (try MsvcpHostHooks.call_guest(procedure_va, chore_va, 0, 0, 0)).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal state tracked inside `MsvcpState`
+// ---------------------------------------------------------------------------
+
+priv const STRUCTURED_COLL_SIZE: u64 = 56
+priv const UNSTRUCTURED_COLL_SIZE: u64 = 232
+priv const STRUCTURED_INIT_FLAGS: u32 = 0x1FFF_FFFFu32
+priv const UNSTRUCTURED_INIT_FLAGS: u32 = 0x0FFF_FFFFu32
+priv const COLL_INIT_FINISHED: u32 = 0x8000_0000u32
+priv const TASK_STATUS_COMPLETED: u64 = 1u64
+priv const TASK_STATUS_CANCELED: u64 = 2u64
+
+priv const AGENT_STATUS_CREATED: i32 = 0
+priv const AGENT_STATUS_DONE: i32 = 3
+priv const AGENT_STATUS_CANCELED: i32 = 4
+
+priv const CONCRT_MAX_ALLOC: u64 = 0x7FFF_FFFFu64
+priv const POLICY_KEY_COUNT: u64 = 10
+
+priv struct TaskCollectionEntry {
+    chores: Vec<u64>
+    canceling: bool
+    unstructured: bool
+}
+
+priv struct ConcrtQueueEntry {
+    item_size: u64
+    items: Vec<u64>
+}
+
+priv struct ConcrtExtraState {
+    default_scheduler_created: bool
+    task_collections: Map<u64, TaskCollectionEntry>
+    oversubscribe_depth: Map<u64, u64>
+    agents: Map<u64, i32>
+    queues: Map<u64, ConcrtQueueEntry>
+    affinity_mask: u64
+}
+
+priv fn concrt_extra_new() -> ConcrtExtraState {
+    ConcrtExtraState {
+        default_scheduler_created: false
+        task_collections: Map.new()
+        oversubscribe_depth: Map.new()
+        agents: Map.new()
+        queues: Map.new()
+        affinity_mask: 0
+    }
+}
+
+priv fn concrt_extra_clear(mut c: ConcrtExtraState) {
+    c.default_scheduler_created = false
+    c.task_collections.clear()
+    c.oversubscribe_depth.clear()
+    c.agents.clear()
+    c.queues.clear()
+    c.affinity_mask = 0
+}
+
+// ---------------------------------------------------------------------------
+// `_StructuredTaskCollection` & `_TaskCollection`
+// ---------------------------------------------------------------------------
+
+priv fn coll_ensure_context(mut state: MsvcpState) -> u64 {
+    state.concrt.default_scheduler_created = true
+    state.meta.ctx_obj
+}
+
+priv fn coll_ctor(
+    mut state: MsvcpState,
+    this_va: u64,
+    token_va: u64,
+    unstructured: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0 { return 0 }
+    let sz = if unstructured { UNSTRUCTURED_COLL_SIZE } else { STRUCTURED_COLL_SIZE }
+    let flags = if unstructured { UNSTRUCTURED_INIT_FLAGS } else { STRUCTURED_INIT_FLAGS }
+    let _ = guest_zero(this_va, sz)
+    let _ = guest_write_u32(this_va + 8, flags)
+    let _ = guest_write_u64(this_va + 16, token_va)
+    let ctx = coll_ensure_context(mut state)
+    let _ = guest_write_u64(this_va + 24, ctx)
+    let _ = guest_write_i32(this_va + 32, 0)
+    let _ = guest_write_u32(this_va + 36, COLL_INIT_FINISHED)
+    if unstructured {
+        let _ = guest_write_u64(this_va + 168, this_va)
+    }
+    state.concrt.task_collections.insert(this_va, TaskCollectionEntry {
+        chores: Vec.new()
+        canceling: false
+        unstructured
+    })
+    this_va
+}
+
+priv fn coll_schedule(
+    mut state: MsvcpState,
+    this_va: u64,
+    chore_va: u64,
+    unstructured: bool,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 || chore_va == 0 { return .Return(0) }
+    let owner = guest_read_u64(chore_va + 16) ?? 0
+    if owner != 0 {
+        return throw_ex_str(
+            mut state,
+            EX_CONCRT_INV_MULT_SCHED,
+            "Concurrency::invalid_multiple_scheduling",
+            "Chore scheduled multiple times",
+            true,
+            0,
+            0,
+        )
+    }
+    let _ = guest_write_u64(chore_va + 16, this_va)
+    let _ = guest_write_u64(chore_va + 24, thunk_vtable_token(TVT_CHORE_WRAPPER))
+    let cur_count = guest_read_i32(this_va + 32) ?? 0
+    let _ = guest_write_i32(this_va + 32, cur_count + 1)
+    let entry = match state.concrt.task_collections.remove(this_va) {
+        .Some(e) => move e
+        .None => TaskCollectionEntry { chores: Vec.new(), canceling: false, unstructured }
+    }
+    entry.chores.push(chore_va)
+    state.concrt.task_collections.insert(this_va, move entry)
+    .Return(0)
+}
+
+priv fn coll_run_and_wait(
+    mut state: MsvcpState,
+    this_va: u64,
+    inline_chore: u64,
+    unstructured: bool,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, TaskSpawnHook } {
+    if this_va == 0 { return .Return(TASK_STATUS_COMPLETED) }
+    if inline_chore != 0 {
+        let owner = guest_read_u64(inline_chore + 16) ?? 0
+        if owner != 0 {
+            return throw_ex_str(
+                mut state,
+                EX_CONCRT_INV_MULT_SCHED,
+                "Concurrency::invalid_multiple_scheduling",
+                "Chore scheduled multiple times",
+                true,
+                0,
+                0,
+            )
+        }
+    }
+    let entry = match state.concrt.task_collections.remove(this_va) {
+        .Some(e) => move e
+        .None => TaskCollectionEntry { chores: Vec.new(), canceling: false, unstructured }
+    }
+    let was_canceling = entry.canceling
+    if inline_chore != 0 && !was_canceling {
+        let _ = guest_write_u64(inline_chore + 16, this_va)
+        let _ = guest_write_u64(inline_chore + 24, thunk_vtable_token(TVT_CHORE_WRAPPER))
+        let proc_va = guest_read_u64(inline_chore + 8) ?? 0
+        let _ = TaskSpawnHook.run_chore(inline_chore, proc_va)
+        let _ = guest_write_u64(inline_chore + 16, 0)
+    }
+    for i in 0u64..entry.chores.len() {
+        let c = entry.chores[i]
+        if c != 0 {
+            if !was_canceling {
+                let proc_va = guest_read_u64(c + 8) ?? 0
+                let _ = TaskSpawnHook.run_chore(c, proc_va)
+            }
+            let _ = guest_write_u64(c + 16, 0)
+        }
+    }
+    let flags = if unstructured { UNSTRUCTURED_INIT_FLAGS } else { STRUCTURED_INIT_FLAGS }
+    let _ = guest_write_u32(this_va + 8, flags)
+    let _ = guest_write_i32(this_va + 32, 0)
+    let _ = guest_write_u32(this_va + 36, COLL_INIT_FINISHED)
+    state.concrt.task_collections.insert(this_va, TaskCollectionEntry {
+        chores: Vec.new()
+        canceling: false
+        unstructured
+    })
+    .Return(if was_canceling { TASK_STATUS_CANCELED } else { TASK_STATUS_COMPLETED })
+}
+
+priv fn coll_cancel(mut state: MsvcpState, this_va: u64, unstructured: bool) {
+    if this_va == 0 { return }
+    let entry = match state.concrt.task_collections.remove(this_va) {
+        .Some(e) => move e
+        .None => TaskCollectionEntry { chores: Vec.new(), canceling: true, unstructured }
+    }
+    entry.canceling = true
+    state.concrt.task_collections.insert(this_va, move entry)
+}
+
+priv fn coll_is_canceling(state: MsvcpState, this_va: u64) -> bool {
+    if this_va == 0 { return false }
+    match state.concrt.task_collections.get_view(this_va) {
+        .Some(e) => e.canceling
+        .None => false
+    }
+}
+
+priv fn coll_dtor(
+    mut state: MsvcpState,
+    this_va: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return .Return(0) }
+    let count = guest_read_i32(this_va + 32) ?? 0
+    let pending = count > 0
+    if state.concrt.task_collections.remove(this_va) is .Some(entry) {
+        if !entry.chores.is_empty() {
+            pending = true
+        }
+        for i in 0u64..entry.chores.len() {
+            let c = entry.chores[i]
+            if c != 0 {
+                let _ = guest_write_u64(c + 16, 0)
+            }
+        }
+    }
+    let _ = guest_write_i32(this_va + 32, 0)
+    if pending {
+        if MsvcpHostHooks.uncaught_exceptions() > 0 {
+            return .Return(0)
+        }
+        return throw_ex_str(
+            mut state,
+            EX_CONCRT_MISSING_WAIT,
+            "Concurrency::missing_wait",
+            "Missing call to _RunAndWait",
+            true,
+            0,
+            0,
+        )
+    }
+    .Return(0)
+}
+
+// ---------------------------------------------------------------------------
+// `Concurrency::SchedulerPolicy`
+// ---------------------------------------------------------------------------
+
+priv fn policy_alloc_defaults(
+    mut state: MsvcpState,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let .Some(buf) = host_alloc(mut state, POLICY_KEY_COUNT * 4, true) else { return 0 }
+    let _ = guest_write_u32(buf + 0, 0u32) // SchedulerKind = ThreadScheduler
+    let _ = guest_write_u32(buf + 4, state.config.num_cpus) // MaxConcurrency
+    let _ = guest_write_u32(buf + 8, 0u32) // MinConcurrency
+    let _ = guest_write_u32(buf + 12, 1u32) // TargetOversubscriptionFactor
+    let _ = guest_write_u32(buf + 16, 8u32) // LocalContextCacheSize
+    let _ = guest_write_u32(buf + 20, 0u32) // ContextStackSize
+    let _ = guest_write_u32(buf + 24, 0u32) // ContextPriority = NORMAL
+    let _ = guest_write_u32(buf + 28, 0u32) // SchedulingProtocol
+    let _ = guest_write_u32(buf + 32, 1u32) // DynamicProgressFeedback
+    let _ = guest_write_u32(buf + 36, 0u32) // WinRTInitialization
+    buf
+}
+
+priv fn policy_ctor(
+    mut state: MsvcpState,
+    this_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va != 0 {
+        let buf = policy_alloc_defaults(mut state)
+        let _ = guest_write_u64(this_va, buf)
+    }
+    this_va
+}
+
+priv fn policy_ctor_copy(
+    mut state: MsvcpState,
+    this_va: u64,
+    other_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return 0 }
+    let buf = policy_alloc_defaults(mut state)
+    if buf != 0 && other_va != 0 {
+        let src = guest_read_u64(other_va) ?? 0
+        if src != 0 {
+            let _ = guest_copy_bytes(buf, src, POLICY_KEY_COUNT * 4)
+        }
+    }
+    let _ = guest_write_u64(this_va, buf)
+    this_va
+}
+
+priv fn policy_dtor(
+    mut state: MsvcpState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return }
+    let buf = guest_read_u64(this_va) ?? 0
+    if buf != 0 {
+        host_free(mut state, buf)
+        let _ = guest_write_u64(this_va, 0)
+    }
+}
+
+priv fn policy_assign(
+    mut state: MsvcpState,
+    this_va: u64,
+    other_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 || this_va == other_va { return this_va }
+    let dst = guest_read_u64(this_va) ?? 0
+    let src = guest_read_u64(other_va) ?? 0
+    if dst != 0 && src != 0 {
+        let _ = guest_copy_bytes(dst, src, POLICY_KEY_COUNT * 4)
+    } else if dst == 0 {
+        let _ = policy_ctor_copy(mut state, this_va, other_va)
+    }
+    this_va
+}
+
+priv fn is_valid_context_priority(v: u32) -> bool {
+    let s = v.cast_signed()
+    s == -15 || s == -2 || s == -1 || s == 0 || s == 1 || s == 2 || s == 15 || v == 0x8000_0000u32
+}
+
+priv fn policy_get(
+    mut state: MsvcpState,
+    this_va: u64,
+    key: u32,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if key.to_u64() >= POLICY_KEY_COUNT {
+        return throw_ex_str(
+            mut state,
+            EX_CONCRT_INV_POLICY_KEY,
+            "Concurrency::invalid_scheduler_policy_key",
+            "Invalid policy",
+            true,
+            0,
+            0,
+        )
+    }
+    let buf = guest_read_u64(this_va) ?? 0
+    if buf == 0 { return .Return(0) }
+    .Return((guest_read_u32(buf + key.to_u64() * 4) ?? 0).to_u64())
+}
+
+priv fn policy_set(
+    mut state: MsvcpState,
+    this_va: u64,
+    key: u32,
+    val: u32,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if key.to_u64() >= POLICY_KEY_COUNT {
+        return throw_ex_str(mut state, EX_CONCRT_INV_POLICY_KEY, "Concurrency::invalid_scheduler_policy_key", "Invalid policy", true, 0, 0)
+    }
+    if key == 1 {
+        return throw_ex_str(mut state, EX_CONCRT_INV_POLICY_KEY, "Concurrency::invalid_scheduler_policy_key", "MaxConcurrency", true, 0, 0)
+    }
+    if key == 2 {
+        return throw_ex_str(mut state, EX_CONCRT_INV_POLICY_KEY, "Concurrency::invalid_scheduler_policy_key", "MinConcurrency", true, 0, 0)
+    }
+    let bad_msg: Option<str> = match key {
+        0 => if val != 0 { .Some("SchedulerKind") } else { .None }
+        3 => if val == 0 { .Some("TargetOversubscriptionFactor") } else { .None }
+        6 => if !is_valid_context_priority(val) { .Some("ContextPriority") } else { .None }
+        7 | 8 | 9 => if val > 1 { .Some("SchedulingProtocol") } else { .None }
+        _ => .None
+    }
+    if bad_msg is .Some(msg) {
+        return throw_ex_str(mut state, EX_CONCRT_INV_POLICY_VAL, "Concurrency::invalid_scheduler_policy_value", msg, true, 0, 0)
+    }
+    let buf = guest_read_u64(this_va) ?? 0
+    if buf == 0 { return .Return(0) }
+    let prev = guest_read_u32(buf + key.to_u64() * 4) ?? 0
+    let _ = guest_write_u32(buf + key.to_u64() * 4, val)
+    .Return(prev.to_u64())
+}
+
+priv fn policy_set_limits(
+    mut state: MsvcpState,
+    this_va: u64,
+    min_c: u32,
+    max_c: u32,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if max_c == 0 {
+        return throw_ex_str(mut state, EX_CONCRT_INV_POLICY_VAL, "Concurrency::invalid_scheduler_policy_value", "MaxConcurrency", true, 0, 0)
+    }
+    if max_c != 0xFFFF_FFFFu32 && min_c > max_c {
+        return throw_ex_str(mut state, EX_CONCRT_INV_POLICY_THREAD, "Concurrency::invalid_scheduler_policy_thread_specification", "Unknown exception", false, 0, 0)
+    }
+    let buf = guest_read_u64(this_va) ?? 0
+    if buf != 0 {
+        let _ = guest_write_u32(buf + 4, max_c)
+        let _ = guest_write_u32(buf + 8, min_c)
+    }
+    .Return(0)
+}
+
+// ---------------------------------------------------------------------------
+// `CurrentScheduler`, `Scheduler`, `Context`
+// ---------------------------------------------------------------------------
+
+priv fn current_scheduler_get(mut state: MsvcpState) -> u64 {
+    state.concrt.default_scheduler_created = true
+    state.meta.sched_obj
+}
+
+priv fn current_scheduler_detach(
+    mut state: MsvcpState,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    throw_ex_str(
+        mut state,
+        EX_CONCRT_IMPROPER_DETACH,
+        "Concurrency::improper_scheduler_detach",
+        "Unknown exception",
+        false,
+        0,
+        0,
+    )
+}
+
+priv fn scheduler_set_default_policy(
+    mut state: MsvcpState,
+    _policy_va: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if state.concrt.default_scheduler_created {
+        return throw_ex_str(
+            mut state,
+            EX_CONCRT_DEFAULT_SCHED_EXISTS,
+            "Concurrency::default_scheduler_exists",
+            "Unknown exception",
+            false,
+            0,
+            0,
+        )
+    }
+    .Return(0)
+}
+
+priv fn context_oversubscribe(
+    mut state: MsvcpState,
+    begin: bool,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let tid = current_tid()
+    let cur = state.concrt.oversubscribe_depth.get_cloned(tid) ?? 0
+    if begin {
+        state.concrt.oversubscribe_depth.insert(tid, cur + 1)
+        return .Return(0)
+    }
+    if cur == 0 {
+        return throw_ex_str(
+            mut state,
+            EX_CONCRT_INV_OVERSUB,
+            "Concurrency::invalid_oversubscribe_operation",
+            "Unknown exception",
+            false,
+            0,
+            0,
+        )
+    }
+    state.concrt.oversubscribe_depth.insert(tid, cur - 1)
+    .Return(0)
+}
+
+// ---------------------------------------------------------------------------
+// `Alloc` / `Free` / `NFS_Allocate` / `NFS_Free` / `NFS_GetLineSize`
+// ---------------------------------------------------------------------------
+
+priv fn concrt_alloc(
+    mut state: MsvcpState,
+    bytes: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if bytes > CONCRT_MAX_ALLOC {
+        return throw_ex_str(mut state, EX_STD_BAD_ALLOC, "std::bad_alloc", "bad allocation", true, 0, 0)
+    }
+    let req = if bytes == 0 { 1u64 } else { bytes }
+    let .Some(ptr) = host_alloc(mut state, req, false) else {
+        return throw_ex_str(mut state, EX_STD_BAD_ALLOC, "std::bad_alloc", "bad allocation", true, 0, 0)
+    }
+    .Return(ptr)
+}
+
+priv fn concrt_nfs_allocate(
+    mut state: MsvcpState,
+    count: u64,
+    elem_size: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let .Some(total) = checked_mul64(count, elem_size) else {
+        return throw_ex_str(mut state, EX_STD_BAD_ALLOC, "std::bad_alloc", "bad allocation", true, 0, 0)
+    }
+    concrt_alloc(mut state, total)
+}
+
+// ---------------------------------------------------------------------------
+// `_Concurrent_queue_base_v4` & `_Concurrent_vector_base_v4`
+// ---------------------------------------------------------------------------
+
+priv fn cqueue_ctor(mut state: MsvcpState, this_va: u64, item_size: u64) -> u64 {
+    if this_va != 0 {
+        state.concrt.queues.insert(this_va, ConcrtQueueEntry {
+            item_size
+            items: Vec.new()
+        })
+    }
+    this_va
+}
+
+priv fn cqueue_clear(
+    mut state: MsvcpState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return }
+    if state.concrt.queues.remove(this_va) is .Some(entry) {
+        for i in 0u64..entry.items.len() {
+            host_free(mut state, entry.items[i])
+        }
+        state.concrt.queues.insert(this_va, ConcrtQueueEntry {
+            item_size: entry.item_size
+            items: Vec.new()
+        })
+    }
+}
+
+priv fn cqueue_dtor(
+    mut state: MsvcpState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return }
+    if state.concrt.queues.remove(this_va) is .Some(entry) {
+        for i in 0u64..entry.items.len() {
+            host_free(mut state, entry.items[i])
+        }
+    }
+}
+
+priv fn cqueue_push(
+    mut state: MsvcpState,
+    this_va: u64,
+    src_va: u64,
+) needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 || src_va == 0 { return }
+    let entry = match state.concrt.queues.remove(this_va) {
+        .Some(e) => move e
+        .None => return
+    }
+    let req = if entry.item_size == 0 { 8u64 } else { entry.item_size }
+    if host_alloc(mut state, req, false) is .Some(copy_va) {
+        if entry.item_size > 0 {
+            let _ = guest_copy_bytes(copy_va, src_va, entry.item_size)
+        }
+        entry.items.push(copy_va)
+    }
+    state.concrt.queues.insert(this_va, move entry)
+}
+
+priv fn cqueue_pop(
+    mut state: MsvcpState,
+    this_va: u64,
+    dst_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if this_va == 0 { return false }
+    let entry = match state.concrt.queues.remove(this_va) {
+        .Some(e) => move e
+        .None => return false
+    }
+    if entry.items.is_empty() {
+        state.concrt.queues.insert(this_va, move entry)
+        return false
+    }
+    let head = entry.items[0]
+    let rest: Vec<u64> = Vec.with_capacity(entry.items.len() - 1)
+    for i in 1u64..entry.items.len() {
+        rest.push(entry.items[i])
+    }
+    if dst_va != 0 && entry.item_size > 0 {
+        let _ = guest_copy_bytes(dst_va, head, entry.item_size)
+    }
+    host_free(mut state, head)
+    state.concrt.queues.insert(this_va, ConcrtQueueEntry {
+        item_size: entry.item_size
+        items: move rest
+    })
+    true
+}
+
+priv fn cqueue_size(state: MsvcpState, this_va: u64) -> u64 {
+    match state.concrt.queues.get_view(this_va) {
+        .Some(e) => e.items.len()
+        .None => 0
+    }
+}
+
+priv fn cqueue_swap(mut state: MsvcpState, a_va: u64, b_va: u64) {
+    if a_va == 0 || b_va == 0 || a_va == b_va { return }
+    let a = state.concrt.queues.remove(a_va)
+    let b = state.concrt.queues.remove(b_va)
+    if move b is .Some(bv) { state.concrt.queues.insert(a_va, move bv) }
+    if move a is .Some(av) { state.concrt.queues.insert(b_va, move av) }
+}
+
+priv fn cvector_throw(
+    mut state: MsvcpState,
+    code: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if code == 0 {
+        return throw_ex_str(mut state, EX_STD_OUT_OF_RANGE, "std::out_of_range", "Index out of range", true, 0, 0)
+    }
+    if code == 1 {
+        return throw_ex_str(mut state, EX_STD_OUT_OF_RANGE, "std::out_of_range", "Index out of segments table range", true, 0, 0)
+    }
+    if code == 2 {
+        return throw_ex_str(mut state, EX_STD_RANGE_ERROR, "std::range_error", "Index is inside segment which failed to be allocated", true, 0, 0)
+    }
+    .Return(0)
+}
+
+// ---------------------------------------------------------------------------
+// `set_task_execution_resources`
+// ---------------------------------------------------------------------------
+
+priv fn set_exec_resources_mask(
+    mut state: MsvcpState,
+    mask: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if mask == 0 {
+        return throw_ex_str(mut state, EX_STD_INVALID_ARGUMENT, "std::invalid_argument", "dwAffinityMask", true, 0, 0)
+    }
+    if state.concrt.default_scheduler_created {
+        return throw_ex_str(mut state, EX_CONCRT_INV_OP, "Concurrency::invalid_operation", "Unknown exception", false, 0, 0)
+    }
+    state.concrt.affinity_mask = mask
+    .Return(0)
+}
+
+priv fn set_exec_resources_groups(
+    mut state: MsvcpState,
+    count: u16,
+    groups_va: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if count == 0 {
+        return throw_ex_str(mut state, EX_STD_INVALID_ARGUMENT, "std::invalid_argument", "count", true, 0, 0)
+    }
+    if groups_va == 0 {
+        return throw_ex_str(mut state, EX_STD_INVALID_ARGUMENT, "std::invalid_argument", "pGroupAffinity", true, 0, 0)
+    }
+    for i in 0u64..count.to_u64() {
+        let entry = groups_va + i * 16
+        let mask = guest_read_u64(entry) ?? 0
+        let grp = guest_read_u16(entry + 8) ?? 0xFFFFu16
+        if mask == 0 || grp != 0u16 {
+            return throw_ex_str(mut state, EX_STD_INVALID_ARGUMENT, "std::invalid_argument", "pGroupAffinity", true, 0, 0)
+        }
+    }
+    if state.concrt.default_scheduler_created {
+        return throw_ex_str(mut state, EX_CONCRT_INV_OP, "Concurrency::invalid_operation", "Unknown exception", false, 0, 0)
+    }
+    state.concrt.affinity_mask = guest_read_u64(groups_va) ?? 1
+    .Return(0)
+}
+
+// ---------------------------------------------------------------------------
+// `Concurrency::agent`
+// ---------------------------------------------------------------------------
+
+priv fn agent_ctor(mut state: MsvcpState, this_va: u64) -> u64 {
+    if this_va != 0 {
+        state.concrt.agents.insert(this_va, AGENT_STATUS_CREATED)
+    }
+    this_va
+}
+
+priv fn agent_dtor(mut state: MsvcpState, this_va: u64) {
+    let _ = state.concrt.agents.remove(this_va)
+}
+
+priv fn agent_cancel(mut state: MsvcpState, this_va: u64) -> bool {
+    if this_va == 0 { return false }
+    let cur = state.concrt.agents.get_cloned(this_va) ?? AGENT_STATUS_CREATED
+    if cur < 2 {
+        state.concrt.agents.insert(this_va, AGENT_STATUS_CANCELED)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn agent_is_terminal(status: i32) -> bool {
+    status == AGENT_STATUS_DONE || status == AGENT_STATUS_CANCELED
+}
+
+priv fn agent_wait(
+    mut state: MsvcpState,
+    agent_va: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if agent_va == 0 {
+        return throw_ex_str(mut state, EX_STD_INVALID_ARGUMENT, "std::invalid_argument", "pAgent", true, 0, 0)
+    }
+    let st = state.concrt.agents.get_cloned(agent_va) ?? AGENT_STATUS_CREATED
+    if agent_is_terminal(st) {
+        return ret_i32(st)
+    }
+    throw_ex_str(mut state, EX_CONCRT_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0, 0)
+}
+
+priv fn agent_wait_all(
+    mut state: MsvcpState,
+    count: u64,
+    list_va: u64,
+    out_status_va: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if count == 0 { return .Return(0) }
+    if list_va == 0 {
+        return throw_ex_str(mut state, EX_STD_INVALID_ARGUMENT, "std::invalid_argument", "pAgents", true, 0, 0)
+    }
+    let statuses: Vec<i32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let a = guest_read_u64(list_va + i * 8) ?? 0
+        if a == 0 {
+            return throw_ex_str(mut state, EX_STD_INVALID_ARGUMENT, "std::invalid_argument", "pAgents", true, 0, 0)
+        }
+        statuses.push(state.concrt.agents.get_cloned(a) ?? AGENT_STATUS_CREATED)
+    }
+    for i in 0u64..count {
+        if !agent_is_terminal(statuses[i]) {
+            return throw_ex_str(mut state, EX_CONCRT_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0, 0)
+        }
+    }
+    if out_status_va != 0 {
+        for i in 0u64..count {
+            let _ = guest_write_i32(out_status_va + i * 4, statuses[i])
+        }
+    }
+    .Return(0)
+}
+
+priv fn agent_wait_one(
+    mut state: MsvcpState,
+    count: u64,
+    list_va: u64,
+    out_status_va: u64,
+    out_index_va: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    if count == 0 { return .Return(0) }
+    if list_va == 0 {
+        return throw_ex_str(mut state, EX_STD_INVALID_ARGUMENT, "std::invalid_argument", "pAgents", true, 0, 0)
+    }
+    let found_idx: Option<u64> = .None
+    let found_st: i32 = AGENT_STATUS_CREATED
+    for i in 0u64..count {
+        let a = guest_read_u64(list_va + i * 8) ?? 0
+        if a == 0 {
+            return throw_ex_str(mut state, EX_STD_INVALID_ARGUMENT, "std::invalid_argument", "pAgents", true, 0, 0)
+        }
+        let st = state.concrt.agents.get_cloned(a) ?? AGENT_STATUS_CREATED
+        if found_idx.is_none() && agent_is_terminal(st) {
+            found_idx = .Some(i)
+            found_st = st
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return throw_ex_str(mut state, EX_CONCRT_OP_TIMED_OUT, "Concurrency::operation_timed_out", "Unknown exception", false, 0, 0)
+    }
+    if out_status_va != 0 {
+        let _ = guest_write_i32(out_status_va, found_st)
+    }
+    if out_index_va != 0 {
+        let _ = guest_write_u64(out_index_va, idx)
+    }
+    .Return(0)
+}
+
+// ---------------------------------------------------------------------------
+// `Concurrency::details::_ContextCallback::_CallInContext`
+// ---------------------------------------------------------------------------
+
+/// Invoke a by-value 64-byte `std::function<void()>` (passed by hidden pointer
+/// in `rdx`), calling vtable slot 2 (`_Do_call`) then slot 4 (`_Delete_this`)
+/// and clearing `function + 56`. Throws `std::bad_function_call` if empty.
+priv fn context_callback_call_in_context(
+    mut state: MsvcpState,
+    func_va: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let impl_va = if func_va != 0 { guest_read_u64(func_va + 56) ?? 0 } else { 0 }
+    if impl_va == 0 {
+        return throw_ex_str(mut state, EX_STD_BAD_FUNCTION_CALL, "std::bad_function_call", "bad function call", true, 0, 0)
+    }
+    let vt = guest_read_u64(impl_va) ?? 0
+    if vt != 0 {
+        let do_call = guest_read_u64(vt + 16) ?? 0
+        if do_call != 0 {
+            let _ = invoke_guest_or_thunk(mut state, do_call, impl_va, 0, 0, 0)
+        }
+        let tidy = guest_read_u64(vt + 32) ?? 0
+        if tidy != 0 {
+            let dealloc_flag: u64 = if impl_va != func_va { 1u64 } else { 0u64 }
+            let _ = invoke_guest_or_thunk(mut state, tidy, impl_va, dealloc_flag, 0, 0)
+        }
+    }
+    let _ = guest_write_u64(func_va + 56, 0u64)
+    .Return(0)
+}

@@ -1,0 +1,140 @@
+/// Clean-room MIT/Apache-2.0 MSVC STL multiprecision arithmetic helpers
+/// (`?_MP_Add`, `?_MP_Get`, `?_MP_Mul`, `?_MP_Rem`) derived from the public
+/// `microsoft/STL` `<random>` / `multprec.cpp` specification (Apache-2.0 with
+/// LLVM exception).
+///
+/// `_MP_arr` is five 64-bit slots (`u64[5]`, 40 bytes) storing base-`2^32`
+/// limbs in little-endian order. All reads and writes go through align-1
+/// `port_guest_mem` helpers so arbitrarily unaligned guest arrays are safe.
+/// `?_MP_Rem` with a zero divisor leaves the guest array untouched and records
+/// `STATUS_INTEGER_DIVIDE_BY_ZERO` (`0xC000_0094`).
+namespace win32_msvcp
+
+/// Number of `u64` limb slots in Win64 MSVC `_MP_arr`.
+pub const MP_LIMB_COUNT: u64 = 5
+/// Byte size of `_MP_arr` (`5 * 8 = 40`).
+pub const MP_ARR_BYTES: u64 = MP_LIMB_COUNT * 8
+
+/// Win32 `STATUS_INTEGER_DIVIDE_BY_ZERO` (`0xC000_0094`).
+pub const STATUS_INTEGER_DIVIDE_BY_ZERO_U32: u32 = 0xC000_0094u32
+
+priv const MP_LIMB_MASK: u64 = 0xFFFF_FFFFu64
+priv const MP_LIMB_BITS: u64 = 32
+
+priv fn mp_read_limbs(arr_va: u64) -> Option<[u64; 5]> needs { port_guest_mem.GuestMemSys } {
+    if arr_va == 0 || checked_add64(arr_va, MP_ARR_BYTES).is_none() {
+        return .None
+    }
+    let u0 = guest_read_u64(arr_va)?
+    let u1 = guest_read_u64(arr_va + 8)?
+    let u2 = guest_read_u64(arr_va + 16)?
+    let u3 = guest_read_u64(arr_va + 24)?
+    let u4 = guest_read_u64(arr_va + 32)?
+    .Some([u0, u1, u2, u3, u4])
+}
+
+priv fn mp_write_limbs(arr_va: u64, limbs: [u64; 5]) needs { port_guest_mem.GuestMemSys } {
+    if arr_va == 0 || checked_add64(arr_va, MP_ARR_BYTES).is_none() {
+        return
+    }
+    let _ = guest_write_u64(arr_va, limbs[0])
+    let _ = guest_write_u64(arr_va + 8, limbs[1])
+    let _ = guest_write_u64(arr_va + 16, limbs[2])
+    let _ = guest_write_u64(arr_va + 24, limbs[3])
+    let _ = guest_write_u64(arr_va + 32, limbs[4])
+}
+
+/// `std::_MP_Add(uint64_t u[5], uint64_t v)`: adds `v` into the 5-limb
+/// base-`2^32` accumulator `u` in place.
+@overflow(wrap)
+pub fn mp_add(arr_va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(u) = mp_read_limbs(arr_va) else { return }
+    let t0 = u[0] + (v & MP_LIMB_MASK)
+    let r0 = t0 & MP_LIMB_MASK
+    let c0 = t0 >> MP_LIMB_BITS
+
+    let t1 = u[1] + (v >> MP_LIMB_BITS) + c0
+    let r1 = t1 & MP_LIMB_MASK
+    let c1 = t1 >> MP_LIMB_BITS
+
+    let t2 = u[2] + c1
+    let r2 = t2 & MP_LIMB_MASK
+    let c2 = t2 >> MP_LIMB_BITS
+
+    let t3 = u[3] + c2
+    let r3 = t3 & MP_LIMB_MASK
+    let c3 = t3 >> MP_LIMB_BITS
+
+    let t4 = u[4] + c3
+    let r4 = t4 & MP_LIMB_MASK
+    mp_write_limbs(arr_va, [r0, r1, r2, r3, r4])
+}
+
+/// `std::_MP_Get(const uint64_t u[5]) -> uint64_t`: returns the low 64 bits
+/// `(u[1] << 32) + u[0]`.
+@overflow(wrap)
+pub fn mp_get(arr_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if arr_va == 0 || checked_add64(arr_va, 16).is_none() {
+        return 0
+    }
+    let u0 = guest_read_u64(arr_va) ?? 0
+    let u1 = guest_read_u64(arr_va + 8) ?? 0
+    (u1 << MP_LIMB_BITS) + u0
+}
+
+/// `std::_MP_Mul(uint64_t w[5], uint64_t u, uint64_t v)`: stores the exact
+/// 128-bit product `u * v` as four base-`2^32` limbs plus a zero fifth limb.
+pub fn mp_mul(arr_va: u64, u: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let prod = std.u64.mul_wide(u, v)
+    let r0 = prod.lo & MP_LIMB_MASK
+    let r1 = prod.lo >> MP_LIMB_BITS
+    let r2 = prod.hi & MP_LIMB_MASK
+    let r3 = prod.hi >> MP_LIMB_BITS
+    mp_write_limbs(arr_va, [r0, r1, r2, r3, 0u64])
+}
+
+/// `std::_MP_Rem(uint64_t u[5], uint64_t v)`: replaces `u` with `u mod v`.
+/// When `v == 0`, leaves `u` completely unmodified, records a pending
+/// `STATUS_INTEGER_DIVIDE_BY_ZERO` SEH exception referencing `callee_va`, and
+/// returns `MsvcpOutcome.Throw`.
+pub fn mp_rem(
+    mut state: MsvcpState,
+    arr_va: u64,
+    v: u64,
+    callee_va: u64,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys } {
+    if v == 0 {
+        state.pending_exception = .Some(MsvcpPendingException {
+            code: STATUS_INTEGER_DIVIDE_BY_ZERO_U32
+            flags: 0u32
+            address: callee_va
+            num_params: 0u32
+            param0: 0u64
+            object_va: 0u64
+            throw_info_va: 0u64
+            image_base: 0u64
+            owns_object: false
+            kind: "SEH::STATUS_INTEGER_DIVIDE_BY_ZERO"
+            msg: "integer division by zero"
+        })
+        return .Throw {
+            kind: "SEH::STATUS_INTEGER_DIVIDE_BY_ZERO"
+            msg: "integer division by zero"
+        }
+    }
+    let .Some(u) = mp_read_limbs(arr_va) else { return .Return(0) }
+    let rem: u64 = 0
+    for step in 0u64..MP_LIMB_COUNT {
+        let idx = (MP_LIMB_COUNT - 1) - step
+        let limb = u[idx]
+        let shifted_lo = (rem & MP_LIMB_MASK) << MP_LIMB_BITS
+        let shifted_hi = rem >> MP_LIMB_BITS
+        let (lo, carry) = std.u64.carrying_add(shifted_lo, limb, false)
+        let hi = shifted_hi + (if carry { 1u64 } else { 0u64 })
+        let w = std.u64.Wide { hi: hi % v, lo }
+        let (_, next_rem) = (try std.u64.div_rem_wide(w, v)).ok() ?? (0u64, 0u64)
+        rem = next_rem
+    }
+    mp_write_limbs(arr_va, [rem & MP_LIMB_MASK, rem >> MP_LIMB_BITS, 0u64, 0u64, 0u64])
+    .Return(0)
+}

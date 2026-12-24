@@ -1,0 +1,1853 @@
+/// Clean-room MIT/Apache-2.0 unified ABI op dispatcher and multi-generation
+/// legacy MSVCP/MSVCR export catalog covering `msvcp_win.dll`, `msvcp60.dll`,
+/// `msvcp80.dll`, `msvcp90.dll`, `msvcp100.dll`, `msvcp110.dll`, `msvcp120.dll`,
+/// `msvcr100.dll`, `msvcr110.dll`, and `msvcr120.dll`.
+///
+/// Distinct `(dll_version, symbol)` pairs receive distinct synthetic dispatch
+/// tokens starting at `LEGACY_DISPATCH_BASE` (`0xFFFF_4D53_5602_0000`, stride
+/// 16) inside the `"MSV"` 16 MiB band so version-specific ABI contracts
+/// (struct sizes, `ThrowInfo` chains, `_Throw_C_error` / `_Throw_future_error`
+/// formatting, VC6 COW vs VC8/9 SSO `basic_string`, `basic_ostream` vbptr
+/// offset) execute cleanly without colliding with `DISPATCH_BASE` or
+/// `PMR_VTABLE_BASE`.
+namespace win32_msvcp
+
+/// Numeric DLL identifiers extending `DLL_ID_MSVCP140..DLL_ID_CONCRT140`.
+pub const DLL_ID_MSVCP_WIN: u8 = 5
+pub const DLL_ID_MSVCP60: u8 = 6
+pub const DLL_ID_MSVCP80: u8 = 7
+pub const DLL_ID_MSVCP90: u8 = 8
+pub const DLL_ID_MSVCP100: u8 = 9
+pub const DLL_ID_MSVCP110: u8 = 10
+pub const DLL_ID_MSVCP120: u8 = 11
+pub const DLL_ID_MSVCR100: u8 = 12
+pub const DLL_ID_MSVCR110: u8 = 13
+pub const DLL_ID_MSVCR120: u8 = 14
+
+/// Synthetic `FnPtr` base for extended/legacy versioned MSVCP/MSVCR exports.
+pub const LEGACY_DISPATCH_BASE: u64 = 0xFFFF_4D53_5602_0000
+/// Upper reservation bound for `LEGACY_DISPATCH_BASE` (strictly below `THUNK_VTABLE_BASE`).
+pub const LEGACY_DISPATCH_LIMIT: u64 = THUNK_VTABLE_BASE
+
+/// Compact `(op, aux)` pair indexing the extended core `MSVCP_EXPORTS[171..]` table.
+@derive(Copy, Eq, Show)
+priv struct CoreExtOp {
+    op: u16
+    aux: u8
+}
+
+/// Catalog entry for one versioned legacy export at
+/// `LEGACY_DISPATCH_BASE + index * DISPATCH_STRIDE`.
+@derive(Eq, Show)
+pub struct MsvcpLegacySpec {
+    pub dll_id: u8
+    pub ver: u8
+    pub name: str
+    pub op: u16
+    pub aux: u8
+}
+
+/// Map any `DLL_ID_*` (`0..=14`) to its canonical lowercase DLL filename.
+pub fn msvcp_dll_name_for_id(dll_id: u8) -> str {
+    match dll_id {
+        DLL_ID_MSVCP140 => MSVCP140_DLL
+        DLL_ID_MSVCP140_1 => MSVCP140_1_DLL
+        DLL_ID_MSVCP140_2 => MSVCP140_2_DLL
+        DLL_ID_MSVCP140_ATOMIC_WAIT => MSVCP140_ATOMIC_WAIT_DLL
+        DLL_ID_CONCRT140 => CONCRT140_DLL
+        DLL_ID_MSVCP_WIN => MSVCP_WIN_DLL
+        DLL_ID_MSVCP60 => MSVCP60_DLL
+        DLL_ID_MSVCP80 => MSVCP80_DLL
+        DLL_ID_MSVCP90 => MSVCP90_DLL
+        DLL_ID_MSVCP100 => MSVCP100_DLL
+        DLL_ID_MSVCP110 => MSVCP110_DLL
+        DLL_ID_MSVCP120 => MSVCP120_DLL
+        DLL_ID_MSVCR100 => MSVCR100_DLL
+        DLL_ID_MSVCR110 => MSVCR110_DLL
+        DLL_ID_MSVCR120 => MSVCR120_DLL
+        _ => MSVCP140_DLL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified ABI operation codes (`OP_*`)
+// ---------------------------------------------------------------------------
+
+// exception_ptr (0..10)
+priv const OP_EP_CREATE: u16 = 0
+priv const OP_EP_DESTROY: u16 = 1
+priv const OP_EP_COPY: u16 = 2
+priv const OP_EP_ASSIGN: u16 = 3
+priv const OP_EP_RETHROW: u16 = 4
+priv const OP_EP_CURRENT: u16 = 5
+priv const OP_EP_TO_BOOL: u16 = 6
+priv const OP_EP_COMPARE: u16 = 7
+priv const OP_EP_COPY_EX: u16 = 8
+priv const OP_EP_SWAP: u16 = 9
+
+// multprec (10..14)
+priv const OP_MP_ADD: u16 = 10
+priv const OP_MP_GET: u16 = 11
+priv const OP_MP_MUL: u16 = 12
+priv const OP_MP_REM: u16 = 13
+
+// throw / error helpers (20..40)
+priv const OP_XLENGTH: u16 = 20
+priv const OP_XOUT_OF_RANGE: u16 = 21
+priv const OP_XINVALID_ARG: u16 = 22
+priv const OP_XOVERFLOW: u16 = 23
+priv const OP_XRUNTIME: u16 = 24
+priv const OP_XBAD_ALLOC: u16 = 25
+priv const OP_XBAD_FN: u16 = 26
+priv const OP_XREGEX: u16 = 27
+priv const OP_XGETLASTERR: u16 = 28
+priv const OP_THROW_C: u16 = 29
+priv const OP_THROW_CPP: u16 = 30
+priv const OP_THROW_FUTURE: u16 = 31
+priv const OP_RETHROW_FUTURE: u16 = 32
+priv const OP_XLEN_STATIC: u16 = 33
+priv const OP_XRAN_STATIC: u16 = 34
+priv const OP_XINVARG_STATIC: u16 = 35
+priv const OP_SYSERROR_MAP: u16 = 36
+priv const OP_WINERROR_MAP: u16 = 37
+priv const OP_WINERROR_MESSAGE: u16 = 38
+priv const OP_CALL_IN_CONTEXT: u16 = 39
+
+// ios_base (40..75)
+priv const OP_IOS_CTOR: u16 = 40
+priv const OP_IOS_INIT: u16 = 41
+priv const OP_IOS_DTOR: u16 = 42
+priv const OP_IOS_CLEAR: u16 = 43
+priv const OP_IOS_SETSTATE: u16 = 44
+priv const OP_IOS_RDSTATE: u16 = 45
+priv const OP_IOS_EXCEPT_GET: u16 = 46
+priv const OP_IOS_EXCEPT_SET: u16 = 47
+priv const OP_IOS_FLAGS_GET: u16 = 48
+priv const OP_IOS_FLAGS_SET: u16 = 49
+priv const OP_IOS_SETF1: u16 = 50
+priv const OP_IOS_SETF2: u16 = 51
+priv const OP_IOS_UNSETF: u16 = 52
+priv const OP_IOS_WIDTH_GET: u16 = 53
+priv const OP_IOS_WIDTH_SET: u16 = 54
+priv const OP_IOS_PREC_GET: u16 = 55
+priv const OP_IOS_PREC_SET: u16 = 56
+priv const OP_IOS_REG_CB: u16 = 57
+priv const OP_IOS_IMBUE: u16 = 58
+priv const OP_IOS_GETLOC: u16 = 59
+priv const OP_IOS_ADDSTD: u16 = 60
+priv const OP_IOS_GOOD: u16 = 61
+priv const OP_IOS_EOF: u16 = 62
+priv const OP_IOS_FAIL: u16 = 63
+priv const OP_IOS_BAD: u16 = 64
+priv const OP_IOS_NOT: u16 = 65
+priv const OP_IOS_BOOL: u16 = 66
+priv const OP_IOS_IWORD: u16 = 67
+priv const OP_IOS_PWORD: u16 = 68
+priv const OP_IOS_XALLOC: u16 = 69
+priv const OP_IOS_SYNC_STDIO: u16 = 70
+priv const OP_IOS_CALLFNS: u16 = 71
+priv const OP_IOS_TIDY: u16 = 72
+priv const OP_IOS_INIT_CTOR: u16 = 73
+priv const OP_IOS_INIT_DTOR: u16 = 74
+
+// basic_ios (75..88)
+priv const OP_BIOS_CTOR0: u16 = 75
+priv const OP_BIOS_CTOR_SB: u16 = 76
+priv const OP_BIOS_DTOR: u16 = 77
+priv const OP_BIOS_INIT: u16 = 78
+priv const OP_BIOS_RDBUF_GET: u16 = 79
+priv const OP_BIOS_RDBUF_SET: u16 = 80
+priv const OP_BIOS_SET_RDBUF: u16 = 81
+priv const OP_BIOS_FILL_GET: u16 = 82
+priv const OP_BIOS_FILL_SET: u16 = 83
+priv const OP_BIOS_TIE_GET: u16 = 84
+priv const OP_BIOS_TIE_SET: u16 = 85
+priv const OP_BIOS_CLEAR: u16 = 86
+priv const OP_BIOS_SETSTATE: u16 = 87
+
+// basic_streambuf (90..122)
+priv const OP_SB_CTOR: u16 = 90
+priv const OP_SB_DTOR: u16 = 91
+priv const OP_SB_INIT0: u16 = 92
+priv const OP_SB_SETG: u16 = 93
+priv const OP_SB_SETP2: u16 = 94
+priv const OP_SB_SETP3: u16 = 95
+priv const OP_SB_GPTR: u16 = 96
+priv const OP_SB_EGPTR: u16 = 97
+priv const OP_SB_EBACK: u16 = 98
+priv const OP_SB_PPTR: u16 = 99
+priv const OP_SB_EPPTR: u16 = 100
+priv const OP_SB_PBASE: u16 = 101
+priv const OP_SB_GBUMP: u16 = 102
+priv const OP_SB_PBUMP: u16 = 103
+priv const OP_SB_SGETC: u16 = 104
+priv const OP_SB_SBUMPC: u16 = 105
+priv const OP_SB_SNEXTC: u16 = 106
+priv const OP_SB_SPUTC: u16 = 107
+priv const OP_SB_SPUTN: u16 = 108
+priv const OP_SB_SGETN: u16 = 109
+priv const OP_SB_SPUTBACKC: u16 = 110
+priv const OP_SB_SUNGETC: u16 = 111
+priv const OP_SB_STOSSC: u16 = 112
+priv const OP_SB_PUBSEEKOFF: u16 = 113
+priv const OP_SB_PUBSEEKPOS: u16 = 114
+priv const OP_SB_PUBSYNC: u16 = 115
+priv const OP_SB_IN_AVAIL: u16 = 116
+priv const OP_SB_GETLOC: u16 = 117
+priv const OP_SB_PUBSETBUF: u16 = 118
+priv const OP_SB_NOOP: u16 = 119
+
+// basic_stringbuf & strstreambuf (125..148)
+priv const OP_SBUF_CTOR: u16 = 125
+priv const OP_SBUF_DTOR: u16 = 126
+priv const OP_SBUF_INIT: u16 = 127
+priv const OP_STRSB_CTOR_ALLOC: u16 = 130
+priv const OP_STRSB_CTOR_ALSIZE: u16 = 131
+priv const OP_STRSB_CTOR_DEF: u16 = 132
+priv const OP_STRSB_CTOR_CONST: u16 = 133
+priv const OP_STRSB_CTOR_EXT: u16 = 134
+priv const OP_STRSB_DTOR: u16 = 135
+priv const OP_STRSB_FREEZE: u16 = 136
+priv const OP_STRSB_STR: u16 = 137
+priv const OP_STRSB_PCOUNT: u16 = 138
+priv const OP_STRSB_PBACKFAIL: u16 = 139
+priv const OP_STRSB_OVERFLOW: u16 = 140
+priv const OP_STRSB_UNDERFLOW: u16 = 141
+priv const OP_STRSB_SEEKOFF: u16 = 142
+priv const OP_STRSB_SEEKPOS: u16 = 143
+priv const OP_STRSB_TIDY: u16 = 144
+priv const OP_OSTRSTREAM_CTOR: u16 = 145
+priv const OP_STRSTREAM_CTOR: u16 = 146
+priv const OP_STRSTREAM_DTOR: u16 = 147
+
+// basic_ostream (150..176)
+priv const OP_OS_CTOR4: u16 = 150
+priv const OP_OS_CTOR5: u16 = 151
+priv const OP_OS_CTOR_UNINIT: u16 = 152
+priv const OP_OS_DTOR: u16 = 153
+priv const OP_OS_VBASE_DTOR: u16 = 154
+priv const OP_OS_OSFX: u16 = 155
+priv const OP_OS_FLUSH: u16 = 156
+priv const OP_OS_PUT: u16 = 157
+priv const OP_OS_WRITE: u16 = 158
+priv const OP_OS_OPFX: u16 = 159
+priv const OP_OS_INS_BOOL: u16 = 160
+priv const OP_OS_INS_I16: u16 = 161
+priv const OP_OS_INS_U16: u16 = 162
+priv const OP_OS_INS_I32: u16 = 163
+priv const OP_OS_INS_U32: u16 = 164
+priv const OP_OS_INS_I64: u16 = 165
+priv const OP_OS_INS_U64: u16 = 166
+priv const OP_OS_INS_F32: u16 = 167
+priv const OP_OS_INS_F64: u16 = 168
+priv const OP_OS_INS_PTR: u16 = 169
+priv const OP_OS_INS_SB: u16 = 170
+priv const OP_OS_INS_MANIP_OS: u16 = 171
+priv const OP_OS_INS_MANIP_IOS: u16 = 172
+priv const OP_OS_INS_CPX_F32: u16 = 173
+priv const OP_OS_INS_CPX_F64: u16 = 174
+
+// basic_istream (180..212)
+priv const OP_IS_CTOR4: u16 = 180
+priv const OP_IS_CTOR5: u16 = 181
+priv const OP_IS_CTOR_UNINIT: u16 = 182
+priv const OP_IS_DTOR: u16 = 183
+priv const OP_IS_VBASE_DTOR: u16 = 184
+priv const OP_IS_GCOUNT: u16 = 185
+priv const OP_IS_READSOME: u16 = 186
+priv const OP_IS_READ: u16 = 187
+priv const OP_IS_GET0: u16 = 188
+priv const OP_IS_GET_CH: u16 = 189
+priv const OP_IS_GET_BUF: u16 = 190
+priv const OP_IS_GET_BUF_DELIM: u16 = 191
+priv const OP_IS_GETLINE: u16 = 192
+priv const OP_IS_GETLINE_DELIM: u16 = 193
+priv const OP_IS_IGNORE: u16 = 194
+priv const OP_IS_PEEK: u16 = 195
+priv const OP_IS_PUTBACK: u16 = 196
+priv const OP_IS_SYNC: u16 = 197
+priv const OP_IS_IPFX: u16 = 198
+priv const OP_IS_ISFX: u16 = 199
+priv const OP_IS_EXT_BOOL: u16 = 200
+priv const OP_IS_EXT_I16: u16 = 201
+priv const OP_IS_EXT_U16: u16 = 202
+priv const OP_IS_EXT_I32: u16 = 203
+priv const OP_IS_EXT_U32: u16 = 204
+priv const OP_IS_EXT_I64: u16 = 205
+priv const OP_IS_EXT_U64: u16 = 206
+priv const OP_IS_EXT_F32: u16 = 207
+priv const OP_IS_EXT_F64: u16 = 208
+priv const OP_IS_EXT_CHAR: u16 = 209
+priv const OP_IS_EXT_MANIP_IS: u16 = 210
+priv const OP_IS_EXT_MANIP_IOS: u16 = 211
+
+// _Yarn / _Locinfo / locale / facets (215..266)
+priv const OP_YARN_CTOR0: u16 = 215
+priv const OP_YARN_CTOR_PTR: u16 = 216
+priv const OP_YARN_CTOR_COPY: u16 = 217
+priv const OP_YARN_DTOR: u16 = 218
+priv const OP_YARN_ASSIGN_PTR: u16 = 219
+priv const OP_YARN_ASSIGN_COPY: u16 = 220
+priv const OP_YARN_CSTR: u16 = 221
+priv const OP_YARN_EMPTY: u16 = 222
+priv const OP_YARN_TIDY: u16 = 223
+priv const OP_LOCINFO_CTOR1: u16 = 224
+priv const OP_LOCINFO_CTOR2: u16 = 225
+priv const OP_LOCINFO_CTOR0: u16 = 226
+priv const OP_LOCINFO_DTOR: u16 = 227
+priv const OP_LOCINFO_ADDCATS: u16 = 228
+priv const OP_LOCINFO_GETNAME: u16 = 229
+priv const OP_LOCINFO_GETDAYS: u16 = 230
+priv const OP_LOCINFO_GETMONTHS: u16 = 231
+priv const OP_LOCINFO_WGETDAYS: u16 = 232
+priv const OP_LOCINFO_WGETMONTHS: u16 = 233
+priv const OP_LOCINFO_GETFALSE: u16 = 234
+priv const OP_LOCINFO_GETTRUE: u16 = 235
+priv const OP_LOCINFO_GETLCONV: u16 = 236
+priv const OP_LOCINFO_GETCTYPE: u16 = 237
+priv const OP_LOCINFO_GETCVT: u16 = 238
+priv const OP_LOCINFO_GETCOLL: u16 = 239
+priv const OP_LOCINFO_GETTNAMES: u16 = 240
+priv const OP_LOCINFO_GETDATEORDER: u16 = 241
+priv const OP_LOC_CTOR0: u16 = 242
+priv const OP_LOC_CTOR_NAMED: u16 = 243
+priv const OP_LOC_CTOR_COPY: u16 = 244
+priv const OP_LOC_CTOR_REPLACE: u16 = 245
+priv const OP_LOC_DTOR: u16 = 246
+priv const OP_LOC_CLASSIC: u16 = 247
+priv const OP_LOC_EMPTY: u16 = 248
+priv const OP_LOC_GLOBAL: u16 = 249
+priv const OP_LOC_NAME: u16 = 250
+priv const OP_LOC_GETGLOBAL: u16 = 251
+priv const OP_LOC_SETGLOBAL: u16 = 252
+priv const OP_LOC_INIT: u16 = 253
+priv const OP_LOC_GETFACET: u16 = 254
+priv const OP_LOC_ID_CTOR: u16 = 255
+priv const OP_LOC_ID_CTOR0: u16 = 256
+priv const OP_LOC_ID_SIZE: u16 = 257
+priv const OP_FACET_CTOR: u16 = 258
+priv const OP_FACET_CTOR0: u16 = 259
+priv const OP_FACET_DTOR: u16 = 260
+priv const OP_FACET_COLLATE_CTOR: u16 = 261
+priv const OP_FACET_NUMPUNCT_CTOR: u16 = 262
+priv const OP_FACET_TIMEPUT_CTOR: u16 = 263
+
+// basic_string & allocator<G> (270..298)
+priv const OP_BSTR_CTOR0: u16 = 270
+priv const OP_BSTR_CTOR_CSTR: u16 = 271
+priv const OP_BSTR_CTOR_CSTR_N: u16 = 272
+priv const OP_BSTR_CTOR_FILL: u16 = 273
+priv const OP_BSTR_CTOR_COPY: u16 = 274
+priv const OP_BSTR_DTOR: u16 = 275
+priv const OP_BSTR_CSTR: u16 = 276
+priv const OP_BSTR_SIZE: u16 = 277
+priv const OP_BSTR_CAP: u16 = 278
+priv const OP_BSTR_MAX_SIZE: u16 = 279
+priv const OP_BSTR_EMPTY: u16 = 280
+priv const OP_BSTR_CLEAR: u16 = 281
+priv const OP_BSTR_AT: u16 = 282
+priv const OP_BSTR_ERASE: u16 = 283
+priv const OP_BSTR_APPEND_FILL: u16 = 284
+priv const OP_BSTR_APPEND_CSTR: u16 = 285
+priv const OP_BSTR_APPEND_PTR_N: u16 = 286
+priv const OP_BSTR_ASSIGN_CSTR: u16 = 287
+priv const OP_BSTR_ASSIGN_PTR_N: u16 = 288
+priv const OP_BSTR_ASSIGN_FILL: u16 = 289
+priv const OP_BSTR_ASSIGN_COPY: u16 = 290
+priv const OP_BSTR_RESERVE: u16 = 291
+priv const OP_BSTR_RESIZE: u16 = 292
+priv const OP_BSTR_RESIZE_CH: u16 = 293
+priv const OP_BSTR_SUBSTR: u16 = 294
+priv const OP_BSTR_TIDY: u16 = 295
+priv const OP_ALLOC_G_ALLOC: u16 = 296
+priv const OP_ALLOC_G_DEALLOC: u16 = 297
+
+// std::complex (300..314)
+priv const OP_CPX_BASE: u16 = 300
+
+// concrt140 (320..366)
+priv const OP_STC_CTOR: u16 = 320
+priv const OP_STC_DTOR: u16 = 321
+priv const OP_STC_SCHED: u16 = 322
+priv const OP_STC_RUN_WAIT: u16 = 323
+priv const OP_STC_CANCEL: u16 = 324
+priv const OP_STC_IS_CANCELING: u16 = 325
+priv const OP_STC_NOOP: u16 = 326
+priv const OP_TC_CTOR0: u16 = 327
+priv const OP_TC_CTOR1: u16 = 328
+priv const OP_TC_DTOR: u16 = 329
+priv const OP_TC_SCHED: u16 = 330
+priv const OP_TC_RUN_WAIT: u16 = 331
+priv const OP_TC_CANCEL: u16 = 332
+priv const OP_TC_IS_CANCELING: u16 = 333
+priv const OP_POL_CTOR0: u16 = 334
+priv const OP_POL_CTOR_COPY: u16 = 335
+priv const OP_POL_DTOR: u16 = 336
+priv const OP_POL_ASSIGN: u16 = 337
+priv const OP_POL_GET: u16 = 338
+priv const OP_POL_SET: u16 = 339
+priv const OP_POL_LIMITS: u16 = 340
+priv const OP_CURSCHED_GET: u16 = 341
+priv const OP_CURSCHED_DETACH: u16 = 342
+priv const OP_SCHED_SET_DEFAULT: u16 = 343
+priv const OP_CTX_CURRENT: u16 = 344
+priv const OP_CTX_OVERSUB: u16 = 345
+priv const OP_CONCRT_ALLOC: u16 = 346
+priv const OP_CONCRT_FREE: u16 = 347
+priv const OP_CONCRT_NFS_ALLOC: u16 = 348
+priv const OP_CONCRT_NFS_FREE: u16 = 349
+priv const OP_CONCRT_NFS_LINE: u16 = 350
+priv const OP_CQ_CTOR: u16 = 351
+priv const OP_CQ_DTOR: u16 = 352
+priv const OP_CQ_EMPTY: u16 = 353
+priv const OP_CQ_SIZE: u16 = 354
+priv const OP_CQ_PUSH: u16 = 355
+priv const OP_CQ_POP: u16 = 356
+priv const OP_CQ_CLEAR: u16 = 357
+priv const OP_CQ_SWAP: u16 = 358
+priv const OP_CQ_THROW: u16 = 359
+priv const OP_CV_THROW: u16 = 360
+priv const OP_RES_MASK: u16 = 361
+priv const OP_RES_GROUPS: u16 = 362
+priv const OP_AGENT_CTOR: u16 = 363
+priv const OP_AGENT_DTOR: u16 = 364
+priv const OP_AGENT_CANCEL: u16 = 365
+priv const OP_AGENT_WAIT: u16 = 366
+priv const OP_AGENT_WAIT_ALL: u16 = 367
+priv const OP_AGENT_WAIT_ONE: u16 = 368
+
+// ---------------------------------------------------------------------------
+// Unified ABI op dispatcher
+// ---------------------------------------------------------------------------
+
+priv fn elem_bytes(aux: u8) -> u64 {
+    if aux == 0u8 { 1u64 } else { 2u64 }
+}
+
+priv fn dispatch_istream_buf_op(
+    mut state: MsvcpState,
+    stream: u64,
+    dst: u64,
+    count: i64,
+    delim: u64,
+    consume_delim: bool,
+    elem_size: u64,
+    ver: u8,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks } {
+    let ios = stream_ios_base(stream, istream_default_ios_off(ver))
+    let sb = basic_ios_rdbuf(ios)
+    let got: i64 = 0
+    let err: i32 = 0
+    if ios_rdstate(ios) == 0 && sb != 0 && dst != 0 && count > 0 {
+        while got + 1 < count {
+            let c = sb_sgetc(mut state, sb, elem_size)
+            if sb_is_eof(c, elem_size) {
+                err = err | IOS_EOFBIT
+                break
+            }
+            if c == delim {
+                if consume_delim { let _ = sb_sbumpc(mut state, sb, elem_size) }
+                break
+            }
+            let _ = sb_sbumpc(mut state, sb, elem_size)
+            let p = dst + (got.cast_unsigned() * elem_size)
+            if elem_size == 1 {
+                let _ = guest_write_u8(p, (c & 0xFFu64).to_u8())
+            } else {
+                let _ = guest_write_u16(p, (c & 0xFFFFu64).to_u16())
+            }
+            got += 1
+        }
+        let term = dst + (got.cast_unsigned() * elem_size)
+        if elem_size == 1 {
+            let _ = guest_write_u8(term, 0u8)
+        } else {
+            let _ = guest_write_u16(term, 0u16)
+        }
+    }
+    let _ = guest_write_i64(stream + 8, got)
+    if got == 0 && (err & IOS_EOFBIT) != 0 {
+        err = err | IOS_FAILBIT
+    }
+    if err != 0 {
+        return match ios_setstate(mut state, ios, err, ver) {
+            .Throw { kind, msg } => .Throw { kind, msg }
+            .Unsupported { symbol } => .Unsupported { symbol }
+            .Return(_) => .Return(stream)
+        }
+    }
+    .Return(stream)
+}
+
+priv fn dispatch_msvcp_op(
+    mut state: MsvcpState,
+    op: u16,
+    aux: u8,
+    ver: u8,
+    callee_va: u64,
+    args: Win64Args,
+    mut frame: port_guest_mem.CallFrame,
+) -> MsvcpOutcome needs { port_guest_mem.GuestMemSys, MsvcpHostHooks, TaskSpawnHook } {
+    if op >= OP_CPX_BASE && op < OP_CPX_BASE + 14 {
+        return dispatch_complex_op((op - OP_CPX_BASE).to_u8(), aux == 0u8, args, mut frame)
+    }
+    let es = elem_bytes(aux)
+    match op {
+        // exception_ptr
+        OP_EP_CREATE => {
+            exception_ptr_create(args.rcx)
+            .Return(0)
+        }
+        OP_EP_DESTROY => {
+            exception_ptr_destroy(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_EP_COPY => {
+            exception_ptr_copy(args.rcx, args.rdx)
+            .Return(0)
+        }
+        OP_EP_ASSIGN => {
+            exception_ptr_assign(mut state, args.rcx, args.rdx)
+            .Return(0)
+        }
+        OP_EP_RETHROW | OP_RETHROW_FUTURE => exception_ptr_rethrow(mut state, args.rcx)
+        OP_EP_CURRENT => {
+            exception_ptr_current(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_EP_TO_BOOL => ret_bool(exception_ptr_to_bool(args.rcx))
+        OP_EP_COMPARE => ret_bool(exception_ptr_compare(args.rcx, args.rdx))
+        OP_EP_COPY_EX => {
+            exception_ptr_copy_exception(mut state, args.rcx, args.rdx, args.r8)
+            .Return(0)
+        }
+        OP_EP_SWAP => {
+            exception_ptr_swap(args.rcx, args.rdx)
+            .Return(0)
+        }
+        // multprec
+        OP_MP_ADD => {
+            mp_add(args.rcx, args.rdx)
+            .Return(0)
+        }
+        OP_MP_GET => .Return(mp_get(args.rcx))
+        OP_MP_MUL => {
+            mp_mul(args.rcx, args.rdx, args.r8)
+            .Return(0)
+        }
+        OP_MP_REM => mp_rem(mut state, args.rcx, args.rdx, callee_va)
+        // throw / error helpers
+        OP_XLENGTH => throw_ex_guest_cstr(mut state, ex_cid_length_error(ver), "std::length_error", args.rcx, "length_error")
+        OP_XOUT_OF_RANGE => throw_ex_guest_cstr(mut state, ex_cid_out_of_range(ver), "std::out_of_range", args.rcx, "out_of_range")
+        OP_XINVALID_ARG => throw_ex_guest_cstr(mut state, ex_cid_invalid_arg(ver), "std::invalid_argument", args.rcx, "invalid_argument")
+        OP_XOVERFLOW => throw_ex_guest_cstr(mut state, EX_STD_OVERFLOW_ERROR, "std::overflow_error", args.rcx, "overflow_error")
+        OP_XRUNTIME => throw_ex_guest_cstr(mut state, ex_cid_runtime_error(ver), "std::runtime_error", args.rcx, "runtime_error")
+        OP_XBAD_ALLOC => throw_ex_str(mut state, ex_cid_bad_alloc(ver), "std::bad_alloc", "bad allocation", true, 0, 0)
+        OP_XBAD_FN => throw_ex_str(mut state, EX_STD_BAD_FUNCTION_CALL, "std::bad_function_call", "bad function call", true, 0, 0)
+        OP_XREGEX => throw_regex_error_ver(mut state, args.i32(0))
+        OP_XGETLASTERR => throw_get_last_error_ver(mut state, ver)
+        OP_THROW_C => throw_c_error_ver(mut state, args.i32(0), ver)
+        OP_THROW_CPP => throw_cpp_error_ver(mut state, args.i32(0), ver)
+        OP_THROW_FUTURE => throw_future_error_ver(mut state, args.rcx, ver)
+        OP_XLEN_STATIC => throw_ex_str(mut state, ex_cid_length_error(ver), "std::length_error", "string too long", true, 0, 0)
+        OP_XRAN_STATIC => throw_ex_str(mut state, ex_cid_out_of_range(ver), "std::out_of_range", "invalid string position", true, 0, 0)
+        OP_XINVARG_STATIC => throw_ex_str(mut state, ex_cid_invalid_arg(ver), "std::invalid_argument", "invalid string argument", true, 0, 0)
+        OP_SYSERROR_MAP => .Return(syserror_map(mut state, args.i32(0)))
+        OP_WINERROR_MAP => ret_i32(winerror_map(args.i32(0)))
+        OP_WINERROR_MESSAGE => ret_u32(winerror_message(args.u32(0), args.rdx, args.u32(2)))
+        OP_CALL_IN_CONTEXT => context_callback_call_in_context(mut state, args.rdx)
+        // ios_base
+        OP_IOS_CTOR => .Return(ios_base_ctor(state, args.rcx))
+        OP_IOS_INIT => {
+            ios_base_init(state, args.rcx)
+            .Return(0)
+        }
+        OP_IOS_DTOR => {
+            ios_base_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_IOS_CLEAR => ios_clear(mut state, args.rcx, args.i32(1), ver)
+        OP_IOS_SETSTATE => ios_setstate(mut state, args.rcx, args.i32(1), ver)
+        OP_IOS_RDSTATE => ret_i32(ios_rdstate(args.rcx))
+        OP_IOS_EXCEPT_GET => ret_i32(ios_except(args.rcx))
+        OP_IOS_EXCEPT_SET => ios_set_exceptions(mut state, args.rcx, args.i32(1), ver)
+        OP_IOS_FLAGS_GET => ret_i32(ios_flags_get(args.rcx))
+        OP_IOS_FLAGS_SET => ret_i32(ios_flags_set(args.rcx, args.i32(1)))
+        OP_IOS_SETF1 => ret_i32(ios_flags_set(args.rcx, ios_flags_get(args.rcx) | args.i32(1)))
+        OP_IOS_SETF2 => {
+            let mask = args.i32(2)
+            let old = ios_flags_get(args.rcx)
+            let nf = (old & (-1 ^ mask)) | (args.i32(1) & mask)
+            ret_i32(ios_flags_set(args.rcx, nf))
+        }
+        OP_IOS_UNSETF => {
+            let mask = args.i32(1)
+            let _ = ios_flags_set(args.rcx, ios_flags_get(args.rcx) & (-1 ^ mask))
+            .Return(0)
+        }
+        OP_IOS_WIDTH_GET => .Return(ios_width_get(args.rcx).cast_unsigned())
+        OP_IOS_WIDTH_SET => .Return(ios_width_set(args.rcx, args.rdx.cast_signed()).cast_unsigned())
+        OP_IOS_PREC_GET => .Return(ios_prec_get(args.rcx).cast_unsigned())
+        OP_IOS_PREC_SET => .Return(ios_prec_set(args.rcx, args.rdx.cast_signed()).cast_unsigned())
+        OP_IOS_REG_CB => {
+            ios_register_callback(mut state, args.rcx, args.rdx, args.i32(2))
+            .Return(0)
+        }
+        OP_IOS_IMBUE => .Return(ios_imbue(mut state, args.rcx, args.rdx, args.r8))
+        OP_IOS_GETLOC => .Return(ios_getloc(state, args.rcx, args.rdx))
+        OP_IOS_ADDSTD => {
+            ios_base_addstd(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_IOS_GOOD => ret_bool(ios_rdstate(args.rcx) == 0)
+        OP_IOS_EOF => ret_bool((ios_rdstate(args.rcx) & IOS_EOFBIT) != 0)
+        OP_IOS_FAIL => ret_bool((ios_rdstate(args.rcx) & (IOS_FAILBIT | IOS_BADBIT)) != 0)
+        OP_IOS_BAD => ret_bool((ios_rdstate(args.rcx) & IOS_BADBIT) != 0)
+        OP_IOS_NOT => ret_bool((ios_rdstate(args.rcx) & (IOS_FAILBIT | IOS_BADBIT)) != 0)
+        OP_IOS_BOOL => ret_bool((ios_rdstate(args.rcx) & (IOS_FAILBIT | IOS_BADBIT)) == 0)
+        OP_IOS_IWORD => {
+            let n = ios_findarr(mut state, args.rcx, args.i32(1))
+            .Return(if n != 0 { n + 16 } else { 0 })
+        }
+        OP_IOS_PWORD => {
+            let n = ios_findarr(mut state, args.rcx, args.i32(1))
+            .Return(if n != 0 { n + 24 } else { 0 })
+        }
+        OP_IOS_XALLOC => {
+            let id = state.next_ios_xalloc
+            state.next_ios_xalloc += 1
+            ret_i32(id)
+        }
+        OP_IOS_SYNC_STDIO => {
+            let prev = state.sync_with_stdio_flag
+            state.sync_with_stdio_flag = args.u8(0) != 0u8
+            ret_bool(prev)
+        }
+        OP_IOS_CALLFNS => {
+            ios_callfns(mut state, args.rcx, args.u32(1).to_u64())
+            .Return(0)
+        }
+        OP_IOS_TIDY => {
+            ios_base_tidy(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_IOS_INIT_CTOR => .Return(args.rcx)
+        OP_IOS_INIT_DTOR => .Return(0)
+        // basic_ios
+        OP_BIOS_CTOR0 => {
+            basic_ios_init(state, args.rcx, 0, false)
+            .Return(args.rcx)
+        }
+        OP_BIOS_CTOR_SB => {
+            basic_ios_init(state, args.rcx, args.rdx, false)
+            .Return(args.rcx)
+        }
+        OP_BIOS_DTOR => {
+            ios_base_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_BIOS_INIT => {
+            basic_ios_init(state, args.rcx, args.rdx, args.u8(2) != 0u8)
+            .Return(0)
+        }
+        OP_BIOS_RDBUF_GET => .Return(basic_ios_rdbuf(args.rcx))
+        OP_BIOS_RDBUF_SET => {
+            let old = basic_ios_rdbuf(args.rcx)
+            if args.rcx != 0 { let _ = guest_write_u64(args.rcx + IOS_OFF_STRBUF, args.rdx) }
+            let _ = ios_clear(mut state, args.rcx, if args.rdx == 0 { IOS_BADBIT } else { 0 }, ver)
+            .Return(old)
+        }
+        OP_BIOS_SET_RDBUF => {
+            if args.rcx != 0 { let _ = guest_write_u64(args.rcx + IOS_OFF_STRBUF, args.rdx) }
+            .Return(0)
+        }
+        OP_BIOS_FILL_GET => .Return(basic_ios_fill_get(args.rcx, es))
+        OP_BIOS_FILL_SET => .Return(basic_ios_fill_set(args.rcx, args.rdx, es))
+        OP_BIOS_TIE_GET => .Return(guest_read_u64(args.rcx + IOS_OFF_TIE) ?? 0)
+        OP_BIOS_TIE_SET => {
+            let old = guest_read_u64(args.rcx + IOS_OFF_TIE) ?? 0
+            if args.rcx != 0 { let _ = guest_write_u64(args.rcx + IOS_OFF_TIE, args.rdx) }
+            .Return(old)
+        }
+        OP_BIOS_CLEAR => {
+            let extra = if basic_ios_rdbuf(args.rcx) == 0 { IOS_BADBIT } else { 0 }
+            ios_clear(mut state, args.rcx, args.i32(1) | extra, ver)
+        }
+        OP_BIOS_SETSTATE => {
+            let extra = if basic_ios_rdbuf(args.rcx) == 0 { IOS_BADBIT } else { 0 }
+            ios_setstate(mut state, args.rcx, args.i32(1) | extra, ver)
+        }
+        // basic_streambuf
+        OP_SB_CTOR => .Return(sb_ctor(state, args.rcx, aux, ver))
+        OP_SB_DTOR => {
+            sb_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_SB_INIT0 => {
+            sb_init_ptrs(args.rcx)
+            .Return(0)
+        }
+        OP_SB_SETG => {
+            sb_setg(args.rcx, args.rdx, args.r8, args.r9, es)
+            .Return(0)
+        }
+        OP_SB_SETP2 => {
+            sb_setp3(args.rcx, args.rdx, args.rdx, args.r8, es)
+            .Return(0)
+        }
+        OP_SB_SETP3 => {
+            sb_setp3(args.rcx, args.rdx, args.r8, args.r9, es)
+            .Return(0)
+        }
+        OP_SB_GPTR => .Return(sb_gptr(args.rcx))
+        OP_SB_EGPTR => .Return(sb_egptr(args.rcx, es))
+        OP_SB_EBACK => .Return(sb_eback(args.rcx))
+        OP_SB_PPTR => .Return(sb_pptr(args.rcx))
+        OP_SB_EPPTR => .Return(sb_epptr(args.rcx, es))
+        OP_SB_PBASE => .Return(sb_pbase(args.rcx))
+        OP_SB_GBUMP => {
+            sb_gbump(args.rcx, args.i32(1), es)
+            .Return(0)
+        }
+        OP_SB_PBUMP => {
+            sb_pbump(args.rcx, args.i32(1), es)
+            .Return(0)
+        }
+        OP_SB_SGETC => .Return(sb_sgetc(mut state, args.rcx, es))
+        OP_SB_SBUMPC => .Return(sb_sbumpc(mut state, args.rcx, es))
+        OP_SB_SNEXTC => .Return(sb_snextc(mut state, args.rcx, es))
+        OP_SB_SPUTC => .Return(sb_sputc(mut state, args.rcx, args.rdx, es))
+        OP_SB_SPUTN => {
+            let n = sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_XSPUTN, args.rdx, args.r8, 0, 0) ?? 0
+            .Return(n)
+        }
+        OP_SB_SGETN => {
+            let n = sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_XSGETN, args.rdx, args.r8, 0, 0) ?? 0
+            .Return(n)
+        }
+        OP_SB_SPUTBACKC => .Return(sb_sputbackc(mut state, args.rcx, args.rdx, es))
+        OP_SB_SUNGETC => {
+            let eb = sb_eback(args.rcx)
+            let gp = sb_gptr(args.rcx)
+            if gp != 0 && eb < gp {
+                sb_gbump(args.rcx, -1, es)
+                .Return(sb_sgetc(mut state, args.rcx, es))
+            } else {
+                .Return(sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_PBACKFAIL, sb_eof(es), 0, 0, 0) ?? sb_eof(es))
+            }
+        }
+        OP_SB_STOSSC => {
+            let _ = sb_sbumpc(mut state, args.rcx, es)
+            .Return(0)
+        }
+        OP_SB_PUBSEEKOFF => .Return(sb_pubseekoff(mut state, args.rcx, args.rdx, args.r8, args.r9, args.arg(4)))
+        OP_SB_PUBSEEKPOS => .Return(sb_pubseekpos(mut state, args.rcx, args.rdx, args.r8, args.r9))
+        OP_SB_PUBSYNC => .Return(sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_SYNC, 0, 0, 0, 0) ?? 0)
+        OP_SB_IN_AVAIL => .Return(sb_in_avail(mut state, args.rcx).cast_unsigned())
+        OP_SB_GETLOC => {
+            let ploc = if args.rcx != 0 { guest_read_u64(args.rcx + SB_OFF_PLOCALE) ?? 0 } else { 0 }
+            .Return(locale_ctor_copy(state, args.rdx, if ploc != 0 { ploc } else { state.meta.classic_locale }))
+        }
+        OP_SB_PUBSETBUF => .Return(sb_dispatch_vslot(mut state, args.rcx, SB_SLOT_SETBUF, args.rdx, args.r8, 0, 0) ?? args.rcx)
+        OP_SB_NOOP => .Return(0)
+        // basic_stringbuf & strstreambuf
+        OP_SBUF_CTOR => .Return(stringbuf_ctor(state, args.rcx, args.i32(1), ver))
+        OP_SBUF_DTOR => {
+            strsb_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_SBUF_INIT => stringbuf_init(mut state, args.rcx, args.rdx, args.r8, args.i32(3), ver)
+        OP_STRSB_CTOR_ALLOC => .Return(strsb_init_common(state, args.rcx, 0, args.rdx, args.r8, STRSB_DYNAMIC))
+        OP_STRSB_CTOR_ALSIZE => .Return(strsb_init_common(state, args.rcx, args.rdx.cast_signed(), 0, 0, STRSB_DYNAMIC))
+        OP_STRSB_CTOR_DEF => .Return(strsb_init_common(state, args.rcx, 0, 0, 0, STRSB_DYNAMIC))
+        OP_STRSB_CTOR_CONST => .Return(strsb_ctor_buf(state, args.rcx, args.rdx, args.r8.cast_signed(), 0, true))
+        OP_STRSB_CTOR_EXT => .Return(strsb_ctor_buf(state, args.rcx, args.rdx, args.r8.cast_signed(), args.r9, false))
+        OP_STRSB_DTOR => {
+            strsb_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_STRSB_FREEZE => {
+            strsb_freeze(args.rcx, args.u8(1) != 0u8)
+            .Return(0)
+        }
+        OP_STRSB_STR => .Return(strsb_str(args.rcx))
+        OP_STRSB_PCOUNT => .Return(strsb_pcount(args.rcx).cast_unsigned())
+        OP_STRSB_PBACKFAIL => .Return(strsb_pbackfail(args.rcx, args.rdx))
+        OP_STRSB_OVERFLOW => .Return(strsb_overflow(mut state, args.rcx, args.rdx))
+        OP_STRSB_UNDERFLOW => .Return(strsb_underflow(args.rcx))
+        OP_STRSB_SEEKOFF => .Return(strsb_seekoff(args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.u32(4)))
+        OP_STRSB_SEEKPOS => .Return(strsb_seekpos(args.rcx, args.rdx, args.r8, args.u32(3)))
+        OP_STRSB_TIDY => {
+            strsb_tidy(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_OSTRSTREAM_CTOR => .Return(strstream_ctor(state, args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.i32(4), false))
+        OP_STRSTREAM_CTOR => .Return(strstream_ctor(state, args.rcx, args.rdx, args.r8.cast_signed(), args.i32(3), args.i32(4), true))
+        OP_STRSTREAM_DTOR => {
+            strstream_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        // basic_ostream
+        OP_OS_CTOR4 => .Return(ostream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(3), ver))
+        OP_OS_CTOR5 => .Return(ostream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(4), ver))
+        OP_OS_CTOR_UNINIT => .Return(ostream_ctor(mut state, args.rcx, 0, args.u8(2) != 0u8, args.i32(3), ver))
+        OP_OS_DTOR => .Return(0)
+        OP_OS_VBASE_DTOR => {
+            ostream_vbase_dtor(mut state, args.rcx, ver)
+            .Return(0)
+        }
+        OP_OS_OSFX => {
+            ostream_osfx(mut state, args.rcx, ver)
+            .Return(0)
+        }
+        OP_OS_FLUSH => ostream_flush(mut state, args.rcx, ver)
+        OP_OS_PUT => ostream_put(mut state, args.rcx, args.rdx, es, ver)
+        OP_OS_WRITE => ostream_write(mut state, args.rcx, args.rdx, args.r8.cast_signed(), es, ver)
+        OP_OS_OPFX => {
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            ret_bool(ios_rdstate(ios) == 0 && basic_ios_rdbuf(ios) != 0)
+        }
+        OP_OS_INS_BOOL => {
+            let s = if args.u8(1) != 0u8 { "1" } else { "0" }
+            ostream_write_ascii_padded(mut state, args.rcx, s, es, ver)
+        }
+        OP_OS_INS_I16 => {
+            let raw = args.rdx & 0xFFFFu64
+            let v = if raw >= 0x8000u64 { (raw | 0xFFFF_FFFF_FFFF_0000u64).cast_signed() } else { raw.cast_signed() }
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            ostream_write_ascii_padded(mut state, args.rcx, format_i64_flags(v, ios_flags_get(ios)), es, ver)
+        }
+        OP_OS_INS_U16 => {
+            let v = args.rdx & 0xFFFFu64
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            let bf = ios_flags_get(ios) & FMT_BASEFIELD
+            let base: u64 = if bf == FMT_HEX { 16 } else if bf == FMT_OCT { 8 } else { 10 }
+            ostream_write_ascii_padded(mut state, args.rcx, format_u64_base(v, base), es, ver)
+        }
+        OP_OS_INS_I32 => {
+            let v = args.i32(1).to_i64()
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            ostream_write_ascii_padded(mut state, args.rcx, format_i64_flags(v, ios_flags_get(ios)), es, ver)
+        }
+        OP_OS_INS_U32 => {
+            let v = args.u32(1).to_u64()
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            let bf = ios_flags_get(ios) & FMT_BASEFIELD
+            let base: u64 = if bf == FMT_HEX { 16 } else if bf == FMT_OCT { 8 } else { 10 }
+            ostream_write_ascii_padded(mut state, args.rcx, format_u64_base(v, base), es, ver)
+        }
+        OP_OS_INS_I64 => {
+            let v = args.rdx.cast_signed()
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            ostream_write_ascii_padded(mut state, args.rcx, format_i64_flags(v, ios_flags_get(ios)), es, ver)
+        }
+        OP_OS_INS_U64 => {
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            let bf = ios_flags_get(ios) & FMT_BASEFIELD
+            let base: u64 = if bf == FMT_HEX { 16 } else if bf == FMT_OCT { 8 } else { 10 }
+            ostream_write_ascii_padded(mut state, args.rcx, format_u64_base(args.rdx, base), es, ver)
+        }
+        OP_OS_INS_F32 => {
+            let v = std.f32.from_bits((frame.xmm[2] & LOW_U32_MASK).to_u32()).to_f64()
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            ostream_write_ascii_padded(mut state, args.rcx, format_f64_general(v, ios_prec_get(ios)), es, ver)
+        }
+        OP_OS_INS_F64 => {
+            let v = std.f64.from_bits(frame.xmm[2])
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            ostream_write_ascii_padded(mut state, args.rcx, format_f64_general(v, ios_prec_get(ios)), es, ver)
+        }
+        OP_OS_INS_PTR => {
+            let s: str = "0x"
+            s.push(format_u64_base(args.rdx, 16))
+            ostream_write_ascii_padded(mut state, args.rcx, s, es, ver)
+        }
+        OP_OS_INS_SB => ostream_insert_sb(mut state, args.rcx, args.rdx, es, ver)
+        OP_OS_INS_MANIP_OS => {
+            let r = invoke_guest_or_thunk(mut state, args.rdx, args.rcx, 0, 0, 0) ?? args.rcx
+            .Return(r)
+        }
+        OP_OS_INS_MANIP_IOS => {
+            let ios = stream_ios_base(args.rcx, ostream_default_ios_off(ver))
+            let _ = invoke_guest_or_thunk(mut state, args.rdx, ios, 0, 0, 0)
+            .Return(args.rcx)
+        }
+        OP_OS_INS_CPX_F32 => ostream_insert_complex(mut state, args.rcx, args.rdx, true, es, ver)
+        OP_OS_INS_CPX_F64 => ostream_insert_complex(mut state, args.rcx, args.rdx, false, es, ver)
+        // basic_istream
+        OP_IS_CTOR4 => .Return(istream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(3), ver))
+        OP_IS_CTOR5 => .Return(istream_ctor(mut state, args.rcx, args.rdx, args.u8(2) != 0u8, args.i32(4), ver))
+        OP_IS_CTOR_UNINIT => .Return(istream_ctor(mut state, args.rcx, 0, false, args.i32(2), ver))
+        OP_IS_DTOR => .Return(0)
+        OP_IS_VBASE_DTOR => {
+            istream_vbase_dtor(mut state, args.rcx, ver)
+            .Return(0)
+        }
+        OP_IS_GCOUNT => .Return((guest_read_i64(args.rcx + 8) ?? 0).cast_unsigned())
+        OP_IS_READSOME => istream_readsome(mut state, args.rcx, args.rdx, args.r8.cast_signed(), ver)
+        OP_IS_READ => {
+            if istream_read_impl(mut state, args.rcx, args.rdx, args.r8.cast_signed(), ver) is .Some(t) {
+                return move t
+            }
+            .Return(args.rcx)
+        }
+        OP_IS_GET0 => {
+            let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
+            let sb = basic_ios_rdbuf(ios)
+            let c = if ios_rdstate(ios) == 0 && sb != 0 { sb_sbumpc(mut state, sb, es) } else { sb_eof(es) }
+            if sb_is_eof(c, es) {
+                let _ = guest_write_i64(args.rcx + 8, 0)
+                if ios_setstate(mut state, ios, IOS_EOFBIT | IOS_FAILBIT, ver) is .Throw { kind, msg } {
+                    return .Throw { kind, msg }
+                }
+                .Return(sb_eof(es))
+            } else {
+                let _ = guest_write_i64(args.rcx + 8, 1)
+                .Return(c)
+            }
+        }
+        OP_IS_GET_CH => {
+            let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
+            let sb = basic_ios_rdbuf(ios)
+            let c = if ios_rdstate(ios) == 0 && sb != 0 { sb_sbumpc(mut state, sb, es) } else { sb_eof(es) }
+            if sb_is_eof(c, es) {
+                let _ = guest_write_i64(args.rcx + 8, 0)
+                if ios_setstate(mut state, ios, IOS_EOFBIT | IOS_FAILBIT, ver) is .Throw { kind, msg } {
+                    return .Throw { kind, msg }
+                }
+            } else {
+                let _ = guest_write_i64(args.rcx + 8, 1)
+                if args.rdx != 0 {
+                    if es == 1 { let _ = guest_write_u8(args.rdx, (c & 0xFFu64).to_u8()) }
+                    else { let _ = guest_write_u16(args.rdx, (c & 0xFFFFu64).to_u16()) }
+                }
+            }
+            .Return(args.rcx)
+        }
+        OP_IS_GET_BUF => dispatch_istream_buf_op(mut state, args.rcx, args.rdx, args.r8.cast_signed(), 10u64, false, es, ver)
+        OP_IS_GET_BUF_DELIM => dispatch_istream_buf_op(mut state, args.rcx, args.rdx, args.r8.cast_signed(), args.r9 & (if es == 1 { 0xFFu64 } else { 0xFFFFu64 }), false, es, ver)
+        OP_IS_GETLINE => dispatch_istream_buf_op(mut state, args.rcx, args.rdx, args.r8.cast_signed(), 10u64, true, es, ver)
+        OP_IS_GETLINE_DELIM => dispatch_istream_buf_op(mut state, args.rcx, args.rdx, args.r8.cast_signed(), args.r9 & (if es == 1 { 0xFFu64 } else { 0xFFFFu64 }), true, es, ver)
+        OP_IS_IGNORE => {
+            let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
+            let sb = basic_ios_rdbuf(ios)
+            let count = args.rdx.cast_signed()
+            let delim = args.r8
+            let got: i64 = 0
+            if ios_rdstate(ios) == 0 && sb != 0 {
+                while got < count {
+                    let c = sb_sbumpc(mut state, sb, es)
+                    if sb_is_eof(c, es) {
+                        let _ = ios_setstate(mut state, ios, IOS_EOFBIT, ver)
+                        break
+                    }
+                    got += 1
+                    if c == delim { break }
+                }
+            }
+            let _ = guest_write_i64(args.rcx + 8, got)
+            .Return(args.rcx)
+        }
+        OP_IS_PEEK => {
+            let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
+            let sb = basic_ios_rdbuf(ios)
+            let _ = guest_write_i64(args.rcx + 8, 0)
+            if ios_rdstate(ios) != 0 || sb == 0 { return .Return(sb_eof(es)) }
+            let c = sb_sgetc(mut state, sb, es)
+            if sb_is_eof(c, es) {
+                let _ = ios_setstate(mut state, ios, IOS_EOFBIT, ver)
+            }
+            .Return(c)
+        }
+        OP_IS_PUTBACK => {
+            let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
+            let sb = basic_ios_rdbuf(ios)
+            let _ = guest_write_i64(args.rcx + 8, 0)
+            if sb != 0 {
+                let r = sb_sputbackc(mut state, sb, args.rdx, es)
+                if sb_is_eof(r, es) {
+                    if ios_setstate(mut state, ios, IOS_BADBIT, ver) is .Throw { kind, msg } {
+                        return .Throw { kind, msg }
+                    }
+                }
+            }
+            .Return(args.rcx)
+        }
+        OP_IS_SYNC => {
+            let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
+            let sb = basic_ios_rdbuf(ios)
+            if sb == 0 { return .Return(0xFFFF_FFFFu64) }
+            let rc = (sb_dispatch_vslot(mut state, sb, SB_SLOT_SYNC, 0, 0, 0, 0) ?? 0).to_u32().cast_signed()
+            if rc == -1 {
+                let _ = ios_setstate(mut state, ios, IOS_BADBIT, ver)
+            }
+            ret_i32(rc)
+        }
+        OP_IS_IPFX => {
+            let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
+            let sb = basic_ios_rdbuf(ios)
+            if ios_rdstate(ios) == 0 && sb != 0 && args.u8(1) == 0u8 && (ios_flags_get(ios) & FMT_SKIPWS) != 0 {
+                if istream_skip_ws(mut state, sb, es) {
+                    let _ = ios_setstate(mut state, ios, IOS_EOFBIT, ver)
+                }
+            }
+            ret_bool(ios_rdstate(ios) == 0)
+        }
+        OP_IS_ISFX => .Return(0)
+        OP_IS_EXT_BOOL => istream_extract_uint(mut state, args.rcx, args.rdx, 1, false, es, ver)
+        OP_IS_EXT_I16 => istream_extract_uint(mut state, args.rcx, args.rdx, 2, true, es, ver)
+        OP_IS_EXT_U16 => istream_extract_uint(mut state, args.rcx, args.rdx, 2, false, es, ver)
+        OP_IS_EXT_I32 => istream_extract_uint(mut state, args.rcx, args.rdx, 4, true, es, ver)
+        OP_IS_EXT_U32 => istream_extract_uint(mut state, args.rcx, args.rdx, 4, false, es, ver)
+        OP_IS_EXT_I64 => istream_extract_uint(mut state, args.rcx, args.rdx, 8, true, es, ver)
+        OP_IS_EXT_U64 => istream_extract_uint(mut state, args.rcx, args.rdx, 8, false, es, ver)
+        OP_IS_EXT_F32 => istream_extract_float(mut state, args.rcx, args.rdx, true, es, ver)
+        OP_IS_EXT_F64 => istream_extract_float(mut state, args.rcx, args.rdx, false, es, ver)
+        OP_IS_EXT_CHAR => istream_extract_char(mut state, args.rcx, args.rdx, es, ver)
+        OP_IS_EXT_MANIP_IS => {
+            let r = invoke_guest_or_thunk(mut state, args.rdx, args.rcx, 0, 0, 0) ?? args.rcx
+            .Return(r)
+        }
+        OP_IS_EXT_MANIP_IOS => {
+            let ios = stream_ios_base(args.rcx, istream_default_ios_off(ver))
+            let _ = invoke_guest_or_thunk(mut state, args.rdx, ios, 0, 0, 0)
+            .Return(args.rcx)
+        }
+        // _Yarn / _Locinfo / locale / facets
+        OP_YARN_CTOR0 => {
+            if args.rcx != 0 { let _ = guest_zero(args.rcx, 16) }
+            .Return(args.rcx)
+        }
+        OP_YARN_CTOR_PTR => {
+            if args.rcx != 0 { let _ = guest_zero(args.rcx, 16) }
+            .Return(yarn_assign_cstr(mut state, args.rcx, args.rdx, es))
+        }
+        OP_YARN_CTOR_COPY => {
+            if args.rcx != 0 { let _ = guest_zero(args.rcx, 16) }
+            let src = if args.rdx != 0 { yarn_cstr(args.rdx) } else { 0 }
+            .Return(yarn_assign_cstr(mut state, args.rcx, src, es))
+        }
+        OP_YARN_DTOR | OP_YARN_TIDY => {
+            yarn_tidy(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_YARN_ASSIGN_PTR => .Return(yarn_assign_cstr(mut state, args.rcx, args.rdx, es))
+        OP_YARN_ASSIGN_COPY => {
+            let src = if args.rdx != 0 { yarn_cstr(args.rdx) } else { 0 }
+            .Return(yarn_assign_cstr(mut state, args.rcx, src, es))
+        }
+        OP_YARN_CSTR => .Return(yarn_cstr(args.rcx))
+        OP_YARN_EMPTY => ret_bool(yarn_empty(args.rcx))
+        OP_LOCINFO_CTOR1 => locinfo_ctor(mut state, args.rcx, args.rdx, ver)
+        OP_LOCINFO_CTOR2 => locinfo_ctor(mut state, args.rcx, args.r8, ver)
+        OP_LOCINFO_CTOR0 => locinfo_ctor(mut state, args.rcx, state.meta.str_c_locale, ver)
+        OP_LOCINFO_DTOR => locinfo_dtor(args.rcx)
+        OP_LOCINFO_ADDCATS => locinfo_addcats(mut state, args.rcx, args.r8, ver)
+        OP_LOCINFO_GETNAME => .Return(state.meta.str_c_locale)
+        OP_LOCINFO_GETDAYS => .Return(state.meta.str_days)
+        OP_LOCINFO_GETMONTHS => .Return(state.meta.str_months)
+        OP_LOCINFO_WGETDAYS => .Return(state.meta.wstr_days)
+        OP_LOCINFO_WGETMONTHS => .Return(state.meta.wstr_months)
+        OP_LOCINFO_GETFALSE => .Return(state.meta.str_false)
+        OP_LOCINFO_GETTRUE => .Return(state.meta.str_true)
+        OP_LOCINFO_GETLCONV => .Return(state.meta.lconv_va)
+        OP_LOCINFO_GETCTYPE => .Return(locinfo_getctype(state, args.rdx))
+        OP_LOCINFO_GETCVT => .Return(locinfo_getcvt(args.rdx))
+        OP_LOCINFO_GETCOLL => .Return(locinfo_getcoll(args.rdx))
+        OP_LOCINFO_GETTNAMES => .Return(locinfo_gettnames(args.rdx))
+        OP_LOCINFO_GETDATEORDER => ret_i32(1)
+        OP_LOC_CTOR0 => .Return(locale_ctor_default(state, args.rcx))
+        OP_LOC_CTOR_NAMED => locale_ctor_named(mut state, args.rcx, args.rdx, ver)
+        OP_LOC_CTOR_COPY => .Return(locale_ctor_copy(state, args.rcx, args.rdx))
+        OP_LOC_CTOR_REPLACE => locale_ctor_named(mut state, args.rcx, args.r8, ver)
+        OP_LOC_DTOR => .Return(0)
+        OP_LOC_CLASSIC => .Return(state.meta.classic_locale)
+        OP_LOC_EMPTY => .Return(locale_empty(state, args.rcx))
+        OP_LOC_GLOBAL => .Return(locale_global(mut state, args.rcx, args.rdx))
+        OP_LOC_NAME => .Return(locale_name_sret(mut state, args.rdx, ver))
+        OP_LOC_GETGLOBAL => .Return(state.meta.global_locimp)
+        OP_LOC_SETGLOBAL => {
+            if args.rcx != 0 { state.meta.global_locimp = args.rcx }
+            .Return(0)
+        }
+        OP_LOC_INIT => .Return(state.meta.global_locimp)
+        OP_LOC_GETFACET => .Return(0)
+        OP_LOC_ID_CTOR => .Return(locale_id_ctor(args.rcx, args.rdx))
+        OP_LOC_ID_CTOR0 => .Return(locale_id_ctor(args.rcx, 0))
+        OP_LOC_ID_SIZE => .Return(locale_id_to_size(mut state, args.rcx))
+        OP_FACET_CTOR => .Return(facet_ctor_refs(state, args.rcx, args.rdx))
+        OP_FACET_CTOR0 => .Return(facet_ctor_refs(state, args.rcx, 0))
+        OP_FACET_DTOR => .Return(0)
+        OP_FACET_COLLATE_CTOR => facet_ctor_named(mut state, args.rcx, args.rdx, args.r8, 24, ver)
+        OP_FACET_NUMPUNCT_CTOR => facet_ctor_named(mut state, args.rcx, args.rdx, args.r8, 48, ver)
+        OP_FACET_TIMEPUT_CTOR => facet_ctor_named(mut state, args.rcx, args.rdx, args.r8, if ver <= 100 { 32 } else { 24 }, ver)
+        // basic_string & allocator<G>
+        OP_BSTR_CTOR0 => {
+            bstr_init_empty(args.rcx, ver)
+            .Return(args.rcx)
+        }
+        OP_BSTR_CTOR_CSTR => {
+            bstr_init_empty(args.rcx, ver)
+            bstr_assign_cstr(mut state, args.rcx, args.rdx, ver)
+        }
+        OP_BSTR_CTOR_CSTR_N => {
+            bstr_init_empty(args.rcx, ver)
+            bstr_assign_ptr_n(mut state, args.rcx, args.rdx, args.r8, ver)
+        }
+        OP_BSTR_CTOR_FILL => {
+            bstr_init_empty(args.rcx, ver)
+            bstr_assign_fill(mut state, args.rcx, args.rdx, args.u8(2), ver)
+        }
+        OP_BSTR_CTOR_COPY => {
+            bstr_init_empty(args.rcx, ver)
+            let sp = bstr_cstr(state, args.rdx, ver)
+            let sl = bstr_len(state, args.rdx, ver)
+            bstr_assign_ptr_n(mut state, args.rcx, sp, sl, ver)
+        }
+        OP_BSTR_DTOR => {
+            bstr_destroy(mut state, args.rcx, ver)
+            .Return(0)
+        }
+        OP_BSTR_CSTR => .Return(bstr_cstr(state, args.rcx, ver))
+        OP_BSTR_SIZE => .Return(bstr_len(state, args.rcx, ver))
+        OP_BSTR_CAP => .Return(bstr_cap(args.rcx, ver))
+        OP_BSTR_MAX_SIZE => .Return(BSTR_MAX_SIZE)
+        OP_BSTR_EMPTY => ret_bool(bstr_len(state, args.rcx, ver) == 0)
+        OP_BSTR_CLEAR => {
+            bstr_set_len(state, args.rcx, 0, ver)
+            .Return(0)
+        }
+        OP_BSTR_AT => bstr_at(mut state, args.rcx, args.rdx, ver)
+        OP_BSTR_ERASE => bstr_erase(mut state, args.rcx, args.rdx, args.r8, ver)
+        OP_BSTR_APPEND_FILL => bstr_append_fill(mut state, args.rcx, args.rdx, args.u8(2), ver)
+        OP_BSTR_APPEND_CSTR => {
+            let n = if args.rdx != 0 { read_guest_cstr_bytes_raw(args.rdx, MAX_CSTR_SCAN).len() } else { 0 }
+            bstr_append_ptr_n(mut state, args.rcx, args.rdx, n, ver)
+        }
+        OP_BSTR_APPEND_PTR_N => bstr_append_ptr_n(mut state, args.rcx, args.rdx, args.r8, ver)
+        OP_BSTR_ASSIGN_CSTR => bstr_assign_cstr(mut state, args.rcx, args.rdx, ver)
+        OP_BSTR_ASSIGN_PTR_N => bstr_assign_ptr_n(mut state, args.rcx, args.rdx, args.r8, ver)
+        OP_BSTR_ASSIGN_FILL => bstr_assign_fill(mut state, args.rcx, args.rdx, args.u8(2), ver)
+        OP_BSTR_ASSIGN_COPY => {
+            let sp = bstr_cstr(state, args.rdx, ver)
+            let sl = bstr_len(state, args.rdx, ver)
+            bstr_assign_ptr_n(mut state, args.rcx, sp, sl, ver)
+        }
+        OP_BSTR_RESERVE => bstr_reserve(mut state, args.rcx, args.rdx, ver)
+        OP_BSTR_RESIZE => bstr_resize(mut state, args.rcx, args.rdx, 0u8, ver)
+        OP_BSTR_RESIZE_CH => bstr_resize(mut state, args.rcx, args.rdx, args.u8(2), ver)
+        OP_BSTR_SUBSTR => bstr_substr(mut state, args.rcx, args.rdx, args.r8, args.r9, ver)
+        OP_BSTR_TIDY => {
+            if args.u8(1) != 0u8 { bstr_destroy(mut state, args.rcx, ver) } else { bstr_init_empty(args.rcx, ver) }
+            .Return(0)
+        }
+        OP_ALLOC_G_ALLOC => alloc_u16_allocate(mut state, args.rdx, ver)
+        OP_ALLOC_G_DEALLOC => {
+            host_free(mut state, args.rdx)
+            .Return(0)
+        }
+        // concrt140
+        OP_STC_CTOR => .Return(coll_ctor(mut state, args.rcx, args.rdx, false))
+        OP_STC_DTOR | OP_TC_DTOR => coll_dtor(mut state, args.rcx)
+        OP_STC_SCHED => coll_schedule(mut state, args.rcx, args.rdx, false)
+        OP_STC_RUN_WAIT => coll_run_and_wait(mut state, args.rcx, args.rdx, false)
+        OP_STC_CANCEL => {
+            coll_cancel(mut state, args.rcx, false)
+            .Return(0)
+        }
+        OP_STC_IS_CANCELING | OP_TC_IS_CANCELING => ret_bool(coll_is_canceling(state, args.rcx))
+        OP_STC_NOOP => .Return(0)
+        OP_TC_CTOR0 => .Return(coll_ctor(mut state, args.rcx, 0, true))
+        OP_TC_CTOR1 => .Return(coll_ctor(mut state, args.rcx, args.rdx, true))
+        OP_TC_SCHED => coll_schedule(mut state, args.rcx, args.rdx, true)
+        OP_TC_RUN_WAIT => coll_run_and_wait(mut state, args.rcx, args.rdx, true)
+        OP_TC_CANCEL => {
+            coll_cancel(mut state, args.rcx, true)
+            .Return(0)
+        }
+        OP_POL_CTOR0 => .Return(policy_ctor(mut state, args.rcx))
+        OP_POL_CTOR_COPY => .Return(policy_ctor_copy(mut state, args.rcx, args.rdx))
+        OP_POL_DTOR => {
+            policy_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_POL_ASSIGN => .Return(policy_assign(mut state, args.rcx, args.rdx))
+        OP_POL_GET => policy_get(mut state, args.rcx, args.u32(1))
+        OP_POL_SET => policy_set(mut state, args.rcx, args.u32(1), args.u32(2))
+        OP_POL_LIMITS => policy_set_limits(mut state, args.rcx, args.u32(1), args.u32(2))
+        OP_CURSCHED_GET => .Return(current_scheduler_get(mut state))
+        OP_CURSCHED_DETACH => current_scheduler_detach(mut state)
+        OP_SCHED_SET_DEFAULT => scheduler_set_default_policy(mut state, args.rcx)
+        OP_CTX_CURRENT => .Return(coll_ensure_context(mut state))
+        OP_CTX_OVERSUB => context_oversubscribe(mut state, args.u8(0) != 0u8)
+        OP_CONCRT_ALLOC => concrt_alloc(mut state, args.rcx)
+        OP_CONCRT_FREE | OP_CONCRT_NFS_FREE => {
+            host_free(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_CONCRT_NFS_ALLOC => concrt_nfs_allocate(mut state, args.rcx, args.rdx)
+        OP_CONCRT_NFS_LINE => .Return(64)
+        OP_CQ_CTOR => .Return(cqueue_ctor(mut state, args.rcx, args.rdx))
+        OP_CQ_DTOR => {
+            cqueue_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_CQ_EMPTY => ret_bool(cqueue_size(state, args.rcx) == 0)
+        OP_CQ_SIZE => .Return(cqueue_size(state, args.rcx))
+        OP_CQ_PUSH => {
+            cqueue_push(mut state, args.rcx, args.rdx)
+            .Return(0)
+        }
+        OP_CQ_POP => ret_bool(cqueue_pop(mut state, args.rcx, args.rdx))
+        OP_CQ_CLEAR => {
+            cqueue_clear(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_CQ_SWAP => {
+            cqueue_swap(mut state, args.rcx, args.rdx)
+            .Return(0)
+        }
+        OP_CQ_THROW => throw_ex_str(mut state, EX_STD_BAD_ALLOC, "std::bad_alloc", "bad allocation", true, 0, 0)
+        OP_CV_THROW => cvector_throw(mut state, args.rdx)
+        OP_RES_MASK => set_exec_resources_mask(mut state, args.rcx)
+        OP_RES_GROUPS => set_exec_resources_groups(mut state, (args.rcx & 0xFFFFu64).to_u16(), args.rdx)
+        OP_AGENT_CTOR => .Return(agent_ctor(mut state, args.rcx))
+        OP_AGENT_DTOR => {
+            agent_dtor(mut state, args.rcx)
+            .Return(0)
+        }
+        OP_AGENT_CANCEL => ret_bool(agent_cancel(mut state, args.rcx))
+        OP_AGENT_WAIT => agent_wait(mut state, args.rcx)
+        OP_AGENT_WAIT_ALL => agent_wait_all(mut state, args.rcx, args.rdx, args.r8)
+        OP_AGENT_WAIT_ONE => agent_wait_one(mut state, args.rcx, args.rdx, args.r8, args.r9)
+        _ => .Unsupported { symbol: "<msvcp_op>" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy multi-DLL catalog builder
+// ---------------------------------------------------------------------------
+
+priv fn push_leg(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8, name: str, op: u16, aux: u8) {
+    out.push(MsvcpLegacySpec { dll_id, ver, name: name.clone(), op, aux })
+}
+
+priv fn push_leg_exception_ptr(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8) {
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrCreate@@YAXPEAX@Z", OP_EP_CREATE, 0)
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrDestroy@@YAXPEAX@Z", OP_EP_DESTROY, 0)
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrCopy@@YAXPEAXPEBX@Z", OP_EP_COPY, 0)
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrAssign@@YAXPEAXPEBX@Z", OP_EP_ASSIGN, 0)
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrRethrow@@YAXPEBX@Z", OP_EP_RETHROW, 0)
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrCurrentException@@YAXPEAX@Z", OP_EP_CURRENT, 0)
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrToBool@@YA_NPEBX@Z", OP_EP_TO_BOOL, 0)
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrCompare@@YA_NPEBX0@Z", OP_EP_COMPARE, 0)
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z", OP_EP_COPY_EX, 0)
+    push_leg(mut out, dll_id, ver, "?__ExceptionPtrSwap@@YAXPEAX0@Z", OP_EP_SWAP, 0)
+}
+
+priv fn push_leg_multprec(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8) {
+    let ns = if ver <= 100 { "@tr1@std@@" } else { "@std@@" }
+    push_leg(mut out, dll_id, ver, "?_MP_Add${ns}YAXQEA_K_K@Z", OP_MP_ADD, 0)
+    push_leg(mut out, dll_id, ver, "?_MP_Get${ns}YA_KQEA_K@Z", OP_MP_GET, 0)
+    push_leg(mut out, dll_id, ver, "?_MP_Mul${ns}YAXQEA_K_K1@Z", OP_MP_MUL, 0)
+    push_leg(mut out, dll_id, ver, "?_MP_Rem${ns}YAXQEA_K_K@Z", OP_MP_REM, 0)
+}
+
+priv fn push_leg_errors(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8) {
+    if ver <= 90 {
+        if ver == 60 {
+            push_leg(mut out, dll_id, ver, "?_Xlen@std@@YAXXZ", OP_XLEN_STATIC, 0)
+            push_leg(mut out, dll_id, ver, "?_Xran@std@@YAXXZ", OP_XRAN_STATIC, 0)
+        } else {
+            push_leg(mut out, dll_id, ver, "?_Xlen@_String_base@std@@SAXXZ", OP_XLEN_STATIC, 0)
+            push_leg(mut out, dll_id, ver, "?_Xran@_String_base@std@@SAXXZ", OP_XRAN_STATIC, 0)
+            push_leg(mut out, dll_id, ver, "?_Xinvarg@_String_base@std@@SAXXZ", OP_XINVARG_STATIC, 0)
+        }
+    }
+    if ver <= 100 {
+        push_leg(mut out, dll_id, ver, "?_Nomemory@std@@YAXXZ", OP_XBAD_ALLOC, 0)
+        if ver >= 90 {
+            push_leg(mut out, dll_id, ver, "?_Xmem@tr1@std@@YAXXZ", OP_XBAD_ALLOC, 0)
+        }
+    }
+    if ver >= 100 {
+        push_leg(mut out, dll_id, ver, "?_Xruntime_error@std@@YAXPEBD@Z", OP_XRUNTIME, 0)
+        push_leg(mut out, dll_id, ver, "?_Xinvalid_argument@std@@YAXPEBD@Z", OP_XINVALID_ARG, 0)
+        push_leg(mut out, dll_id, ver, "?_Xlength_error@std@@YAXPEBD@Z", OP_XLENGTH, 0)
+        push_leg(mut out, dll_id, ver, "?_Xout_of_range@std@@YAXPEBD@Z", OP_XOUT_OF_RANGE, 0)
+        push_leg(mut out, dll_id, ver, "?_Xoverflow_error@std@@YAXPEBD@Z", OP_XOVERFLOW, 0)
+        push_leg(mut out, dll_id, ver, "?_Syserror_map@std@@YAPEBDH@Z", OP_SYSERROR_MAP, 0)
+        push_leg(mut out, dll_id, ver, "?_Winerror_map@std@@YAHH@Z", OP_WINERROR_MAP, 0)
+    }
+    if ver >= 110 {
+        push_leg(mut out, dll_id, ver, "?_Xbad_alloc@std@@YAXXZ", OP_XBAD_ALLOC, 0)
+        push_leg(mut out, dll_id, ver, "?_Xbad_function_call@std@@YAXXZ", OP_XBAD_FN, 0)
+        push_leg(mut out, dll_id, ver, "?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", OP_XREGEX, 0)
+        push_leg(mut out, dll_id, ver, "?_XGetLastError@std@@YAXXZ", OP_XGETLASTERR, 0)
+        push_leg(mut out, dll_id, ver, "?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z", OP_THROW_FUTURE, 0)
+        push_leg(mut out, dll_id, ver, "?_Throw_C_error@std@@YAXH@Z", OP_THROW_C, 0)
+        push_leg(mut out, dll_id, ver, "?_Throw_Cpp_error@std@@YAXH@Z", OP_THROW_CPP, 0)
+        push_leg(mut out, dll_id, ver, "?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z", OP_RETHROW_FUTURE, 0)
+    }
+    if ver >= 140 {
+        push_leg(mut out, dll_id, ver, "?_Winerror_message@std@@YAKKPEADK@Z", OP_WINERROR_MESSAGE, 0)
+        push_leg(mut out, dll_id, ver, r#"?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z"#, OP_CALL_IN_CONTEXT, 0)
+    }
+}
+
+priv fn push_leg_ios_base(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8) {
+    push_leg(mut out, dll_id, ver, "??0ios_base@std@@IEAA@XZ", OP_IOS_CTOR, 0)
+    push_leg(mut out, dll_id, ver, "?_Init@ios_base@std@@IEAAXXZ", OP_IOS_INIT, 0)
+    push_leg(mut out, dll_id, ver, "??1ios_base@std@@UEAA@XZ", OP_IOS_DTOR, 0)
+    push_leg(mut out, dll_id, ver, "?_Tidy@ios_base@std@@AEAAXXZ", OP_IOS_TIDY, 0)
+    push_leg(mut out, dll_id, ver, "?_Callfns@ios_base@std@@AEAAXW4event@12@@Z", OP_IOS_CALLFNS, 0)
+    if ver == 60 {
+        push_leg(mut out, dll_id, ver, "?_Addstd@ios_base@std@@IEAAXXZ", OP_IOS_ADDSTD, 0)
+    } else {
+        push_leg(mut out, dll_id, ver, "?_Addstd@ios_base@std@@SAXPEAV12@@Z", OP_IOS_ADDSTD, 0)
+    }
+    push_leg(mut out, dll_id, ver, "?clear@ios_base@std@@QEAAXH@Z", OP_IOS_CLEAR, 0)
+    push_leg(mut out, dll_id, ver, "?clear@ios_base@std@@QEAAXH_N@Z", OP_IOS_CLEAR, 0)
+    push_leg(mut out, dll_id, ver, "?clear@ios_base@std@@QEAAXI@Z", OP_IOS_CLEAR, 0)
+    push_leg(mut out, dll_id, ver, "?setstate@ios_base@std@@QEAAXH@Z", OP_IOS_SETSTATE, 0)
+    push_leg(mut out, dll_id, ver, "?setstate@ios_base@std@@QEAAXH_N@Z", OP_IOS_SETSTATE, 0)
+    push_leg(mut out, dll_id, ver, "?setstate@ios_base@std@@QEAAXI@Z", OP_IOS_SETSTATE, 0)
+    push_leg(mut out, dll_id, ver, "?rdstate@ios_base@std@@QEBAHXZ", OP_IOS_RDSTATE, 0)
+    push_leg(mut out, dll_id, ver, "?exceptions@ios_base@std@@QEAAXH@Z", OP_IOS_EXCEPT_SET, 0)
+    push_leg(mut out, dll_id, ver, "?exceptions@ios_base@std@@QEAAXI@Z", OP_IOS_EXCEPT_SET, 0)
+    push_leg(mut out, dll_id, ver, "?exceptions@ios_base@std@@QEBAHXZ", OP_IOS_EXCEPT_GET, 0)
+    push_leg(mut out, dll_id, ver, "?flags@ios_base@std@@QEAAHH@Z", OP_IOS_FLAGS_SET, 0)
+    push_leg(mut out, dll_id, ver, "?flags@ios_base@std@@QEBAHXZ", OP_IOS_FLAGS_GET, 0)
+    push_leg(mut out, dll_id, ver, "?setf@ios_base@std@@QEAAHH@Z", OP_IOS_SETF1, 0)
+    push_leg(mut out, dll_id, ver, "?setf@ios_base@std@@QEAAHHH@Z", OP_IOS_SETF2, 0)
+    push_leg(mut out, dll_id, ver, "?unsetf@ios_base@std@@QEAAXH@Z", OP_IOS_UNSETF, 0)
+    push_leg(mut out, dll_id, ver, "?width@ios_base@std@@QEAA_J_J@Z", OP_IOS_WIDTH_SET, 0)
+    push_leg(mut out, dll_id, ver, "?width@ios_base@std@@QEBA_JXZ", OP_IOS_WIDTH_GET, 0)
+    push_leg(mut out, dll_id, ver, "?precision@ios_base@std@@QEAA_J_J@Z", OP_IOS_PREC_SET, 0)
+    push_leg(mut out, dll_id, ver, "?precision@ios_base@std@@QEBA_JXZ", OP_IOS_PREC_GET, 0)
+    push_leg(mut out, dll_id, ver, "?register_callback@ios_base@std@@QEAAXP6AXW4event@12@AEAV12@H@ZH@Z", OP_IOS_REG_CB, 0)
+    push_leg(mut out, dll_id, ver, "?imbue@ios_base@std@@QEAA?AVlocale@2@AEBV32@@Z", OP_IOS_IMBUE, 0)
+    push_leg(mut out, dll_id, ver, "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", OP_IOS_GETLOC, 0)
+    push_leg(mut out, dll_id, ver, "?good@ios_base@std@@QEBA_NXZ", OP_IOS_GOOD, 0)
+    push_leg(mut out, dll_id, ver, "?eof@ios_base@std@@QEBA_NXZ", OP_IOS_EOF, 0)
+    push_leg(mut out, dll_id, ver, "?fail@ios_base@std@@QEBA_NXZ", OP_IOS_FAIL, 0)
+    push_leg(mut out, dll_id, ver, "?bad@ios_base@std@@QEBA_NXZ", OP_IOS_BAD, 0)
+}
+
+priv fn push_leg_streams_for_char(
+    mut out: Vec<MsvcpLegacySpec>,
+    dll_id: u8,
+    ver: u8,
+    aux: u8,
+    t: str,
+    it: str,
+) {
+    let ct = "U?$$char_traits@${t}@std@@"
+    let bi = "?$$basic_ios@${t}${ct}@std@@"
+    let sb = "?$$basic_streambuf@${t}${ct}@std@@"
+    let sba = "?$$basic_streambuf@${t}${ct}"
+    let os = "?$$basic_ostream@${t}${ct}@std@@"
+    let is_t = "?$$basic_istream@${t}${ct}@std@@"
+    let fpos = if ver >= 140 { "?$$fpos@U_Mbstatet@@@" } else { "?$$fpos@H@" }
+
+    // basic_ios
+    push_leg(mut out, dll_id, ver, "??0${bi}IEAA@XZ", OP_BIOS_CTOR0, aux)
+    push_leg(mut out, dll_id, ver, "??0${bi}QEAA@PEAV${sba}@1@@Z", OP_BIOS_CTOR_SB, aux)
+    push_leg(mut out, dll_id, ver, "??1${bi}UEAA@XZ", OP_BIOS_DTOR, aux)
+    push_leg(mut out, dll_id, ver, "?init@${bi}IEAAXPEAV${sba}@2@_N@Z", OP_BIOS_INIT, aux)
+    push_leg(mut out, dll_id, ver, "?rdbuf@${bi}QEBAPEAV${sba}@2@XZ", OP_BIOS_RDBUF_GET, aux)
+    push_leg(mut out, dll_id, ver, "?fill@${bi}QEBA${t}XZ", OP_BIOS_FILL_GET, aux)
+    push_leg(mut out, dll_id, ver, "?fill@${bi}QEAA${t}${t}@Z", OP_BIOS_FILL_SET, aux)
+
+    // basic_streambuf
+    push_leg(mut out, dll_id, ver, "??0${sb}IEAA@XZ", OP_SB_CTOR, aux)
+    push_leg(mut out, dll_id, ver, "??1${sb}UEAA@XZ", OP_SB_DTOR, aux)
+    push_leg(mut out, dll_id, ver, "?_Lock@${sb}UEAAXXZ", OP_SB_NOOP, aux)
+    push_leg(mut out, dll_id, ver, "?_Unlock@${sb}UEAAXXZ", OP_SB_NOOP, aux)
+    push_leg(mut out, dll_id, ver, "?setg@${sb}IEAAXPEA${t}00@Z", OP_SB_SETG, aux)
+    push_leg(mut out, dll_id, ver, "?setp@${sb}IEAAXPEA${t}0@Z", OP_SB_SETP2, aux)
+    push_leg(mut out, dll_id, ver, "?setp@${sb}IEAAXPEA${t}00@Z", OP_SB_SETP3, aux)
+    push_leg(mut out, dll_id, ver, "?gptr@${sb}IEBAPEA${t}XZ", OP_SB_GPTR, aux)
+    push_leg(mut out, dll_id, ver, "?egptr@${sb}IEBAPEA${t}XZ", OP_SB_EGPTR, aux)
+    push_leg(mut out, dll_id, ver, "?eback@${sb}IEBAPEA${t}XZ", OP_SB_EBACK, aux)
+    push_leg(mut out, dll_id, ver, "?pptr@${sb}IEBAPEA${t}XZ", OP_SB_PPTR, aux)
+    push_leg(mut out, dll_id, ver, "?epptr@${sb}IEBAPEA${t}XZ", OP_SB_EPPTR, aux)
+    push_leg(mut out, dll_id, ver, "?pbase@${sb}IEBAPEA${t}XZ", OP_SB_PBASE, aux)
+    push_leg(mut out, dll_id, ver, "?gbump@${sb}IEAAXH@Z", OP_SB_GBUMP, aux)
+    push_leg(mut out, dll_id, ver, "?pbump@${sb}IEAAXH@Z", OP_SB_PBUMP, aux)
+    push_leg(mut out, dll_id, ver, "?sgetc@${sb}QEAA${it}XZ", OP_SB_SGETC, aux)
+    push_leg(mut out, dll_id, ver, "?sbumpc@${sb}QEAA${it}XZ", OP_SB_SBUMPC, aux)
+    push_leg(mut out, dll_id, ver, "?snextc@${sb}QEAA${it}XZ", OP_SB_SNEXTC, aux)
+    push_leg(mut out, dll_id, ver, "?sputc@${sb}QEAA${it}${t}@Z", OP_SB_SPUTC, aux)
+    push_leg(mut out, dll_id, ver, "?sputn@${sb}QEAA_JPEB${t}_J@Z", OP_SB_SPUTN, aux)
+    push_leg(mut out, dll_id, ver, "?sgetn@${sb}QEAA_JPEA${t}_J@Z", OP_SB_SGETN, aux)
+    push_leg(mut out, dll_id, ver, "?sputbackc@${sb}QEAA${it}${t}@Z", OP_SB_SPUTBACKC, aux)
+    push_leg(mut out, dll_id, ver, "?pubseekoff@${sb}QEAA?AV${fpos}2@_JHH@Z", OP_SB_PUBSEEKOFF, aux)
+    push_leg(mut out, dll_id, ver, "?pubseekpos@${sb}QEAA?AV${fpos}2@V32@H@Z", OP_SB_PUBSEEKPOS, aux)
+    if ver == 60 {
+        push_leg(mut out, dll_id, ver, "?pubseekoff@${sb}QEAA?AV${fpos}2@_JW4seekdir@ios_base@2@H@Z", OP_SB_PUBSEEKOFF, aux)
+    } else {
+        push_leg(mut out, dll_id, ver, "?pubseekoff@${sb}QEAA?AV${fpos}2@_JII@Z", OP_SB_PUBSEEKOFF, aux)
+        push_leg(mut out, dll_id, ver, "?pubseekpos@${sb}QEAA?AV${fpos}2@V32@I@Z", OP_SB_PUBSEEKPOS, aux)
+    }
+    push_leg(mut out, dll_id, ver, "?pubsync@${sb}QEAAHXZ", OP_SB_PUBSYNC, aux)
+    push_leg(mut out, dll_id, ver, "?in_avail@${sb}QEAA_JXZ", OP_SB_IN_AVAIL, aux)
+
+    // basic_ostream
+    push_leg(mut out, dll_id, ver, "??0${os}QEAA@PEAV${sba}@1@_N@Z", OP_OS_CTOR4, aux)
+    if ver == 60 {
+        push_leg(mut out, dll_id, ver, "??0${os}QEAA@PEAV${sba}@1@_N1@Z", OP_OS_CTOR5, aux)
+    }
+    push_leg(mut out, dll_id, ver, "??1${os}UEAA@XZ", OP_OS_DTOR, aux)
+    push_leg(mut out, dll_id, ver, "??_D${os}QEAAXXZ", OP_OS_VBASE_DTOR, aux)
+    push_leg(mut out, dll_id, ver, "?_Osfx@${os}QEAAXXZ", OP_OS_OSFX, aux)
+    push_leg(mut out, dll_id, ver, "?flush@${os}QEAAAEAV12@XZ", OP_OS_FLUSH, aux)
+    push_leg(mut out, dll_id, ver, "?put@${os}QEAAAEAV12@${t}@Z", OP_OS_PUT, aux)
+    push_leg(mut out, dll_id, ver, "?write@${os}QEAAAEAV12@PEB${t}_J@Z", OP_OS_WRITE, aux)
+    push_leg(mut out, dll_id, ver, "?opfx@${os}QEAA_NXZ", OP_OS_OPFX, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@_N@Z", OP_OS_INS_BOOL, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@F@Z", OP_OS_INS_I16, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@G@Z", OP_OS_INS_U16, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@H@Z", OP_OS_INS_I32, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@I@Z", OP_OS_INS_U32, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@_J@Z", OP_OS_INS_I64, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@_K@Z", OP_OS_INS_U64, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@M@Z", OP_OS_INS_F32, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@N@Z", OP_OS_INS_F64, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@O@Z", OP_OS_INS_F64, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@PEAV${sba}@1@@Z", OP_OS_INS_SB, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", OP_OS_INS_MANIP_OS, aux)
+    push_leg(mut out, dll_id, ver, "??6${os}QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", OP_OS_INS_MANIP_IOS, aux)
+
+    if ver <= 90 {
+        let fcodes = ["M", "N", "O"]
+        for fi in 0u64..3u64 {
+            let fc = fcodes[fi]
+            let cop = if fi == 0 { OP_OS_INS_CPX_F32 } else { OP_OS_INS_CPX_F64 }
+            let tail = "YAAEAV?$$basic_ostream@${t}${ct}@0@AEAV10@AEBV?$$complex@${fc}@0@@Z"
+            if ver == 60 {
+                push_leg(mut out, dll_id, ver, "??$$?6${t}${ct}${fc}@std@@${tail}", cop, aux)
+                push_leg(mut out, dll_id, ver, "??6std@@${tail}", cop, aux)
+            } else {
+                push_leg(mut out, dll_id, ver, "??$$?6${fc}${t}${ct}@std@@${tail}", cop, aux)
+            }
+        }
+    }
+
+    // basic_istream
+    push_leg(mut out, dll_id, ver, "??0${is_t}QEAA@PEAV${sba}@1@_N@Z", OP_IS_CTOR4, aux)
+    push_leg(mut out, dll_id, ver, "??0${is_t}QEAA@PEAV${sba}@1@_N1@Z", OP_IS_CTOR5, aux)
+    push_leg(mut out, dll_id, ver, "??1${is_t}UEAA@XZ", OP_IS_DTOR, aux)
+    push_leg(mut out, dll_id, ver, "??_D${is_t}QEAAXXZ", OP_IS_VBASE_DTOR, aux)
+    push_leg(mut out, dll_id, ver, "?gcount@${is_t}QEBA_JXZ", OP_IS_GCOUNT, aux)
+    push_leg(mut out, dll_id, ver, "?readsome@${is_t}QEAA_JPEA${t}_J@Z", OP_IS_READSOME, aux)
+    push_leg(mut out, dll_id, ver, "?read@${is_t}QEAAAEAV12@PEA${t}_J@Z", OP_IS_READ, aux)
+    push_leg(mut out, dll_id, ver, "?get@${is_t}QEAA${it}XZ", OP_IS_GET0, aux)
+    push_leg(mut out, dll_id, ver, "?get@${is_t}QEAAAEAV12@AEA${t}@Z", OP_IS_GET_CH, aux)
+    push_leg(mut out, dll_id, ver, "?peek@${is_t}QEAA${it}XZ", OP_IS_PEEK, aux)
+    push_leg(mut out, dll_id, ver, "?sync@${is_t}QEAAHXZ", OP_IS_SYNC, aux)
+    push_leg(mut out, dll_id, ver, "??5${is_t}QEAAAEAV01@AEAG@Z", OP_IS_EXT_U16, aux)
+    push_leg(mut out, dll_id, ver, "??5${is_t}QEAAAEAV01@AEAH@Z", OP_IS_EXT_I32, aux)
+    push_leg(mut out, dll_id, ver, "??5${is_t}QEAAAEAV01@AEAI@Z", OP_IS_EXT_U32, aux)
+    push_leg(mut out, dll_id, ver, "??5${is_t}QEAAAEAV01@AEA_J@Z", OP_IS_EXT_I64, aux)
+    push_leg(mut out, dll_id, ver, "??5${is_t}QEAAAEAV01@AEA_K@Z", OP_IS_EXT_U64, aux)
+    push_leg(mut out, dll_id, ver, "??5${is_t}QEAAAEAV01@AEAN@Z", OP_IS_EXT_F64, aux)
+    // Free `operator>>(basic_istream<T>&, T&)` (including `abi` #24 `unsigned short`).
+    push_leg(mut out, dll_id, ver, "??$$?5${t}${ct}@std@@YAAEAV?$$basic_istream@${t}${ct}@0@AEAV10@AEA${t}@Z", OP_IS_EXT_CHAR, aux)
+}
+
+priv fn push_leg_locale(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8) {
+    push_leg(mut out, dll_id, ver, "??0_Locinfo@std@@QEAA@PEBD@Z", OP_LOCINFO_CTOR1, 0)
+    push_leg(mut out, dll_id, ver, "??0_Locinfo@std@@QEAA@HPEBD@Z", OP_LOCINFO_CTOR2, 0)
+    push_leg(mut out, dll_id, ver, "??1_Locinfo@std@@QEAA@XZ", OP_LOCINFO_DTOR, 0)
+    push_leg(mut out, dll_id, ver, "?_Getname@_Locinfo@std@@QEBAPEBDXZ", OP_LOCINFO_GETNAME, 0)
+    push_leg(mut out, dll_id, ver, "?_Getdays@_Locinfo@std@@QEBAPEBDXZ", OP_LOCINFO_GETDAYS, 0)
+    push_leg(mut out, dll_id, ver, "?_Getmonths@_Locinfo@std@@QEBAPEBDXZ", OP_LOCINFO_GETMONTHS, 0)
+    push_leg(mut out, dll_id, ver, "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ", OP_LOCINFO_WGETDAYS, 0)
+    push_leg(mut out, dll_id, ver, "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ", OP_LOCINFO_WGETMONTHS, 0)
+    push_leg(mut out, dll_id, ver, "?_Getfalse@_Locinfo@std@@QEBAPEBDXZ", OP_LOCINFO_GETFALSE, 0)
+    push_leg(mut out, dll_id, ver, "?_Gettrue@_Locinfo@std@@QEBAPEBDXZ", OP_LOCINFO_GETTRUE, 0)
+    push_leg(mut out, dll_id, ver, "?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ", OP_LOCINFO_GETLCONV, 0)
+    push_leg(mut out, dll_id, ver, "?_Getctype@_Locinfo@std@@QEBA?AU_Ctypevec@@XZ", OP_LOCINFO_GETCTYPE, 0)
+    push_leg(mut out, dll_id, ver, "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ", OP_LOCINFO_GETCVT, 0)
+    push_leg(mut out, dll_id, ver, "?_Getcoll@_Locinfo@std@@QEBA?AU_Collvec@@XZ", OP_LOCINFO_GETCOLL, 0)
+    push_leg(mut out, dll_id, ver, "?classic@locale@std@@SAAEBV12@XZ", OP_LOC_CLASSIC, 0)
+    push_leg(mut out, dll_id, ver, "?empty@locale@std@@SA?AV12@XZ", OP_LOC_EMPTY, 0)
+    push_leg(mut out, dll_id, ver, "?global@locale@std@@SA?AV12@AEBV12@@Z", OP_LOC_GLOBAL, 0)
+    push_leg(mut out, dll_id, ver, "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", OP_LOC_GETGLOBAL, 0)
+    push_leg(mut out, dll_id, ver, "?_Setgloballocale@locale@std@@CAXPEAX@Z", OP_LOC_SETGLOBAL, 0)
+    if ver >= 140 {
+        push_leg(mut out, dll_id, ver, "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", OP_LOC_INIT, 0)
+    } else {
+        push_leg(mut out, dll_id, ver, "?_Init@locale@std@@CAPEAV_Locimp@12@XZ", OP_LOC_INIT, 0)
+    }
+    if ver < 100 {
+        push_leg(mut out, dll_id, ver, "??0locale@std@@QEAA@XZ", OP_LOC_CTOR0, 0)
+        push_leg(mut out, dll_id, ver, "??0locale@std@@QEAA@PEBDH@Z", OP_LOC_CTOR_NAMED, 0)
+        push_leg(mut out, dll_id, ver, "??0locale@std@@QEAA@AEBV01@@Z", OP_LOC_CTOR_COPY, 0)
+        push_leg(mut out, dll_id, ver, "??0locale@std@@QEAA@AEBV01@PEBDH@Z", OP_LOC_CTOR_REPLACE, 0)
+        push_leg(mut out, dll_id, ver, "??1locale@std@@QEAA@XZ", OP_LOC_DTOR, 0)
+        push_leg(mut out, dll_id, ver, r#"?name@locale@std@@QEBA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@XZ"#, OP_LOC_NAME, 0)
+        push_leg(mut out, dll_id, ver, "?_Getfacet@locale@std@@QEBAPEBVfacet@12@_K@Z", OP_LOC_GETFACET, 0)
+    }
+    if ver == 80 || ver == 90 {
+        let chars = ["D", "G", "_W"]
+        for i in 0u64..3u64 {
+            let c = chars[i]
+            push_leg(mut out, dll_id, ver, "??0?$$collate@${c}@std@@IEAA@PEBD_K@Z", OP_FACET_COLLATE_CTOR, 0)
+            push_leg(mut out, dll_id, ver, "??1?$$collate@${c}@std@@MEAA@XZ", OP_FACET_DTOR, 0)
+            if ver == 80 {
+                push_leg(mut out, dll_id, ver, "??0?$$numpunct@${c}@std@@IEAA@PEBD_K@Z", OP_FACET_NUMPUNCT_CTOR, 0)
+            } else {
+                push_leg(mut out, dll_id, ver, "??0?$$numpunct@${c}@std@@IEAA@PEBD_K_N@Z", OP_FACET_NUMPUNCT_CTOR, 0)
+            }
+            push_leg(mut out, dll_id, ver, "??1?$$numpunct@${c}@std@@MEAA@XZ", OP_FACET_DTOR, 0)
+        }
+    }
+    if ver >= 80 {
+        let wchars = ["G", "_W"]
+        for i in 0u64..2u64 {
+            let c = wchars[i]
+            let tp = "?$$time_put@${c}V?$$ostreambuf_iterator@${c}U?$$char_traits@${c}@std@@@std@@@std@@"
+            push_leg(mut out, dll_id, ver, "??0${tp}IEAA@PEBD_K@Z", OP_FACET_TIMEPUT_CTOR, 0)
+            push_leg(mut out, dll_id, ver, "??1${tp}MEAA@XZ", OP_FACET_DTOR, 0)
+        }
+    }
+    if ver >= 140 {
+        let ychars = ["D", "G", "_W"]
+        for i in 0u64..3u64 {
+            let c = ychars[i]
+            let y = "?$$_Yarn@${c}@std@@"
+            push_leg(mut out, dll_id, ver, "??0${y}QEAA@XZ", OP_YARN_CTOR0, i.to_u8())
+            push_leg(mut out, dll_id, ver, "??0${y}QEAA@PEB${c}@Z", OP_YARN_CTOR_PTR, i.to_u8())
+            push_leg(mut out, dll_id, ver, "??0${y}QEAA@AEBV01@@Z", OP_YARN_CTOR_COPY, i.to_u8())
+            push_leg(mut out, dll_id, ver, "??1${y}QEAA@XZ", OP_YARN_DTOR, i.to_u8())
+            push_leg(mut out, dll_id, ver, "??4${y}QEAAAEAV01@PEB${c}@Z", OP_YARN_ASSIGN_PTR, i.to_u8())
+            push_leg(mut out, dll_id, ver, "??4${y}QEAAAEAV01@AEBV01@@Z", OP_YARN_ASSIGN_COPY, i.to_u8())
+            push_leg(mut out, dll_id, ver, "?_C_str@${y}QEBAPEB${c}XZ", OP_YARN_CSTR, i.to_u8())
+            push_leg(mut out, dll_id, ver, "?_Empty@${y}QEBA_NXZ", OP_YARN_EMPTY, i.to_u8())
+            push_leg(mut out, dll_id, ver, "?_Tidy@${y}AEAAXXZ", OP_YARN_TIDY, i.to_u8())
+        }
+    }
+}
+
+priv fn push_leg_basic_string(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8) {
+    let s = r#"?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@"#
+    let a = r#"AEBV?$allocator@D@1@"#
+    push_leg(mut out, dll_id, ver, "??0${s}QEAA@XZ", OP_BSTR_CTOR0, 0)
+    push_leg(mut out, dll_id, ver, "??0${s}QEAA@${a}@Z", OP_BSTR_CTOR0, 0)
+    push_leg(mut out, dll_id, ver, "??0${s}QEAA@PEBD@Z", OP_BSTR_CTOR_CSTR, 0)
+    push_leg(mut out, dll_id, ver, "??0${s}QEAA@PEBD${a}@Z", OP_BSTR_CTOR_CSTR, 0)
+    push_leg(mut out, dll_id, ver, "??0${s}QEAA@PEBD_K@Z", OP_BSTR_CTOR_CSTR_N, 0)
+    push_leg(mut out, dll_id, ver, "??0${s}QEAA@PEBD_K${a}@Z", OP_BSTR_CTOR_CSTR_N, 0)
+    push_leg(mut out, dll_id, ver, "??0${s}QEAA@_KD@Z", OP_BSTR_CTOR_FILL, 0)
+    push_leg(mut out, dll_id, ver, "??0${s}QEAA@_KD${a}@Z", OP_BSTR_CTOR_FILL, 0)
+    push_leg(mut out, dll_id, ver, "??0${s}QEAA@AEBV01@@Z", OP_BSTR_CTOR_COPY, 0)
+    push_leg(mut out, dll_id, ver, "??1${s}QEAA@XZ", OP_BSTR_DTOR, 0)
+    push_leg(mut out, dll_id, ver, "?c_str@${s}QEBAPEBDXZ", OP_BSTR_CSTR, 0)
+    push_leg(mut out, dll_id, ver, "?data@${s}QEBAPEBDXZ", OP_BSTR_CSTR, 0)
+    push_leg(mut out, dll_id, ver, "?size@${s}QEBA_KXZ", OP_BSTR_SIZE, 0)
+    push_leg(mut out, dll_id, ver, "?length@${s}QEBA_KXZ", OP_BSTR_SIZE, 0)
+    push_leg(mut out, dll_id, ver, "?capacity@${s}QEBA_KXZ", OP_BSTR_CAP, 0)
+    push_leg(mut out, dll_id, ver, "?max_size@${s}QEBA_KXZ", OP_BSTR_MAX_SIZE, 0)
+    push_leg(mut out, dll_id, ver, "?empty@${s}QEBA_NXZ", OP_BSTR_EMPTY, 0)
+    push_leg(mut out, dll_id, ver, "?clear@${s}QEAAXXZ", OP_BSTR_CLEAR, 0)
+    push_leg(mut out, dll_id, ver, "?at@${s}QEAAAEAD_K@Z", OP_BSTR_AT, 0)
+    push_leg(mut out, dll_id, ver, "?at@${s}QEBAAEBD_K@Z", OP_BSTR_AT, 0)
+    push_leg(mut out, dll_id, ver, "?erase@${s}QEAAAEAV12@_K0@Z", OP_BSTR_ERASE, 0)
+    push_leg(mut out, dll_id, ver, "?append@${s}QEAAAEAV12@_KD@Z", OP_BSTR_APPEND_FILL, 0)
+    push_leg(mut out, dll_id, ver, "?append@${s}QEAAAEAV12@PEBD@Z", OP_BSTR_APPEND_CSTR, 0)
+    push_leg(mut out, dll_id, ver, "?append@${s}QEAAAEAV12@PEBD_K@Z", OP_BSTR_APPEND_PTR_N, 0)
+    push_leg(mut out, dll_id, ver, "?assign@${s}QEAAAEAV12@PEBD@Z", OP_BSTR_ASSIGN_CSTR, 0)
+    push_leg(mut out, dll_id, ver, "?assign@${s}QEAAAEAV12@PEBD_K@Z", OP_BSTR_ASSIGN_PTR_N, 0)
+    push_leg(mut out, dll_id, ver, "?assign@${s}QEAAAEAV12@_KD@Z", OP_BSTR_ASSIGN_FILL, 0)
+    push_leg(mut out, dll_id, ver, "?assign@${s}QEAAAEAV12@AEBV12@@Z", OP_BSTR_ASSIGN_COPY, 0)
+    push_leg(mut out, dll_id, ver, "?reserve@${s}QEAAX_K@Z", OP_BSTR_RESERVE, 0)
+    push_leg(mut out, dll_id, ver, "?resize@${s}QEAAX_K@Z", OP_BSTR_RESIZE, 0)
+    push_leg(mut out, dll_id, ver, "?resize@${s}QEAAX_KD@Z", OP_BSTR_RESIZE_CH, 0)
+    push_leg(mut out, dll_id, ver, "?substr@${s}QEBA?AV12@_K0@Z", OP_BSTR_SUBSTR, 0)
+    if ver == 60 {
+        push_leg(mut out, dll_id, ver, "?_Tidy@${s}AEAAX_N@Z", OP_BSTR_TIDY, 0)
+    } else {
+        push_leg(mut out, dll_id, ver, "?_Tidy@${s}IEAAX_N_K@Z", OP_BSTR_TIDY, 0)
+        push_leg(mut out, dll_id, ver, r#"?allocate@?$allocator@G@std@@QEAAPEAG_K@Z"#, OP_ALLOC_G_ALLOC, 0)
+        push_leg(mut out, dll_id, ver, r#"?deallocate@?$allocator@G@std@@QEAAXPEAG_K@Z"#, OP_ALLOC_G_DEALLOC, 0)
+    }
+    let sb = r#"?$basic_stringbuf@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@"#
+    push_leg(mut out, dll_id, ver, "??0${sb}QEAA@H@Z", OP_SBUF_CTOR, 0)
+    push_leg(mut out, dll_id, ver, "??1${sb}UEAA@XZ", OP_SBUF_DTOR, 0)
+    push_leg(mut out, dll_id, ver, "?_Init@${sb}IEAAXPEBD_KH@Z", OP_SBUF_INIT, 0)
+}
+
+priv fn push_leg_strstream(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8) {
+    push_leg(mut out, dll_id, ver, "??0strstreambuf@std@@QEAA@P6APEAX_K@ZP6AXPEAX@Z@Z", OP_STRSB_CTOR_ALLOC, 0)
+    push_leg(mut out, dll_id, ver, "??0strstreambuf@std@@QEAA@_J@Z", OP_STRSB_CTOR_ALSIZE, 0)
+    push_leg(mut out, dll_id, ver, "??_Fstrstreambuf@std@@QEAAXXZ", OP_STRSB_CTOR_DEF, 0)
+    push_leg(mut out, dll_id, ver, "??0strstreambuf@std@@QEAA@PEBD_J@Z", OP_STRSB_CTOR_CONST, 0)
+    push_leg(mut out, dll_id, ver, "??0strstreambuf@std@@QEAA@PEBC_J@Z", OP_STRSB_CTOR_CONST, 0)
+    push_leg(mut out, dll_id, ver, "??0strstreambuf@std@@QEAA@PEBE_J@Z", OP_STRSB_CTOR_CONST, 0)
+    push_leg(mut out, dll_id, ver, "??0strstreambuf@std@@QEAA@PEAD_J0@Z", OP_STRSB_CTOR_EXT, 0)
+    push_leg(mut out, dll_id, ver, "??0strstreambuf@std@@QEAA@PEAC_J0@Z", OP_STRSB_CTOR_EXT, 0)
+    push_leg(mut out, dll_id, ver, "??0strstreambuf@std@@QEAA@PEAE_J0@Z", OP_STRSB_CTOR_EXT, 0)
+    push_leg(mut out, dll_id, ver, "??1strstreambuf@std@@UEAA@XZ", OP_STRSB_DTOR, 0)
+    push_leg(mut out, dll_id, ver, "?freeze@strstreambuf@std@@QEAAX_N@Z", OP_STRSB_FREEZE, 0)
+    push_leg(mut out, dll_id, ver, "?str@strstreambuf@std@@QEAAPEADXZ", OP_STRSB_STR, 0)
+    push_leg(mut out, dll_id, ver, "?pcount@strstreambuf@std@@QEBA_JXZ", OP_STRSB_PCOUNT, 0)
+    push_leg(mut out, dll_id, ver, "?pbackfail@strstreambuf@std@@MEAAHH@Z", OP_STRSB_PBACKFAIL, 0)
+    push_leg(mut out, dll_id, ver, "?overflow@strstreambuf@std@@MEAAHH@Z", OP_STRSB_OVERFLOW, 0)
+    push_leg(mut out, dll_id, ver, "?underflow@strstreambuf@std@@MEAAHXZ", OP_STRSB_UNDERFLOW, 0)
+    push_leg(mut out, dll_id, ver, r#"?seekoff@strstreambuf@std@@MEAA?AV?$fpos@H@2@_JHH@Z"#, OP_STRSB_SEEKOFF, 0)
+    push_leg(mut out, dll_id, ver, r#"?seekpos@strstreambuf@std@@MEAA?AV?$fpos@H@2@V32@H@Z"#, OP_STRSB_SEEKPOS, 0)
+    push_leg(mut out, dll_id, ver, "?_Tidy@strstreambuf@std@@IEAAXXZ", OP_STRSB_TIDY, 0)
+    if ver == 60 {
+        push_leg(mut out, dll_id, ver, "??0ostrstream@std@@QEAA@PEAD_JH@Z", OP_OSTRSTREAM_CTOR, 0)
+        push_leg(mut out, dll_id, ver, "??0strstream@std@@QEAA@PEAD_JH@Z", OP_STRSTREAM_CTOR, 0)
+        push_leg(mut out, dll_id, ver, "??1ostrstream@std@@UEAA@XZ", OP_STRSTREAM_DTOR, 0)
+        push_leg(mut out, dll_id, ver, "??1strstream@std@@UEAA@XZ", OP_STRSTREAM_DTOR, 0)
+    }
+}
+
+priv fn push_leg_complex(mut out: Vec<MsvcpLegacySpec>, dll_id: u8, ver: u8) {
+    let tcodes = ["M", "N", "O"]
+    let carriers = ["_C_float_complex", "_C_double_complex", "_C_ldouble_complex"]
+    for i in 0u64..3u64 {
+        let t = tcodes[i]
+        let car = carriers[i]
+        let aux: u8 = if i == 0 { 0u8 } else { 1u8 }
+        let dec = "?$$complex@${t}@"
+        push_leg(mut out, dll_id, ver, "??$$?D${t}@std@@YA?AV${dec}0@AEBV10@0@Z", OP_CPX_BASE + CPX_OP_MUL.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "??$$?K${t}@std@@YA?AV${dec}0@AEBV10@0@Z", OP_CPX_BASE + CPX_OP_DIV.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "??$$_Fabs@${t}@std@@YA${t}AEBV${dec}0@PEAH@Z", OP_CPX_BASE + CPX_OP_FABS.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "??$$abs@${t}@std@@YA${t}AEBV${dec}0@@Z", OP_CPX_BASE + CPX_OP_ABS.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "??$$pow@${t}@std@@YA?AV${dec}0@AEBV10@H@Z", OP_CPX_BASE + CPX_OP_POW_INT.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "??$$pow@${t}@std@@YA?AV${dec}0@AEBV10@AEB${t}@Z", OP_CPX_BASE + CPX_OP_POW_REAL.to_u16(), aux)
+        if ver == 60 {
+            push_leg(mut out, dll_id, ver, "?pow@std@@YA?AV${dec}1@AEBV21@AEB${t}@Z", OP_CPX_BASE + CPX_OP_POW_REAL.to_u16(), aux)
+        }
+        push_leg(mut out, dll_id, ver, "??$$sqrt@${t}@std@@YA?AV${dec}0@AEBV10@@Z", OP_CPX_BASE + CPX_OP_SQRT.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "??$$sin@${t}@std@@YA?AV${dec}0@AEBV10@@Z", OP_CPX_BASE + CPX_OP_SIN.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "??$$arg@${t}@std@@YA${t}AEBV${dec}0@@Z", OP_CPX_BASE + CPX_OP_ARG.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "??0${dec}std@@QEAA@AEB${t}0@Z", OP_CPX_BASE + CPX_OP_CTOR.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "??X${dec}std@@QEAAAEAV01@AEBV01@@Z", OP_CPX_BASE + CPX_OP_MUL_ASSIGN.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "?imag@?$$_Complex_base@${t}U${car}@@@std@@QEAA${t}AEB${t}@Z", OP_CPX_BASE + CPX_OP_IMAG_SET.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "?imag@?$$_Complex_base@${t}U${car}@@@std@@QEBA${t}XZ", OP_CPX_BASE + CPX_OP_IMAG_GET.to_u16(), aux)
+        push_leg(mut out, dll_id, ver, "?real@?$$_Complex_base@${t}U${car}@@@std@@QEBA${t}XZ", OP_CPX_BASE + CPX_OP_REAL_GET.to_u16(), aux)
+    }
+}
+
+/// Build the deterministic ordered list of all extended/legacy versioned exports.
+pub fn legacy_export_list() -> Vec<MsvcpLegacySpec> {
+    let out: Vec<MsvcpLegacySpec> = Vec.with_capacity(2048)
+    let msvcp_dlls: [(u8, u8); 7] = [
+        (DLL_ID_MSVCP_WIN, 140),
+        (DLL_ID_MSVCP60, 60),
+        (DLL_ID_MSVCP80, 80),
+        (DLL_ID_MSVCP90, 90),
+        (DLL_ID_MSVCP100, 100),
+        (DLL_ID_MSVCP110, 110),
+        (DLL_ID_MSVCP120, 120),
+    ]
+    for i in 0u64..msvcp_dlls.len() {
+        let (did, ver) = msvcp_dlls[i]
+        push_leg_errors(mut out, did, ver)
+        push_leg_ios_base(mut out, did, ver)
+        push_leg_streams_for_char(mut out, did, ver, 0, "D", "H")
+        push_leg_streams_for_char(mut out, did, ver, 1, "G", "G")
+        if ver >= 80 {
+            push_leg_streams_for_char(mut out, did, ver, 2, "_W", "G")
+        }
+        push_leg_locale(mut out, did, ver)
+        if ver >= 90 {
+            push_leg_multprec(mut out, did, ver)
+        }
+        if ver >= 110 {
+            push_leg_exception_ptr(mut out, did, ver)
+        }
+        if ver <= 90 {
+            push_leg_basic_string(mut out, did, ver)
+            push_leg_strstream(mut out, did, ver)
+            push_leg_complex(mut out, did, ver)
+        }
+        if ver >= 100 && ver <= 120 {
+            push_leg(mut out, did, ver, "?NFS_Allocate@details@Concurrency@@YAPEAX_K0PEAX@Z", OP_CONCRT_NFS_ALLOC, 0)
+            push_leg(mut out, did, ver, "?NFS_Free@details@Concurrency@@YAXPEAX@Z", OP_CONCRT_NFS_FREE, 0)
+            push_leg(mut out, did, ver, "?_Internal_throw_exception@_Concurrent_queue_base_v4@details@Concurrency@@IEBAXXZ", OP_CQ_THROW, 0)
+            push_leg(mut out, did, ver, "?_Internal_throw_exception@_Concurrent_vector_base_v4@details@Concurrency@@IEBAX_K@Z", OP_CV_THROW, 0)
+        }
+    }
+    // `msvcr{100,110,120}.dll` `_StructuredTaskCollection` & `?__ExceptionPtr*`
+    let msvcr_dlls: [(u8, u8); 3] = [
+        (DLL_ID_MSVCR100, 100),
+        (DLL_ID_MSVCR110, 110),
+        (DLL_ID_MSVCR120, 120),
+    ]
+    for i in 0u64..msvcr_dlls.len() {
+        let (did, ver) = msvcr_dlls[i]
+        push_leg(mut out, did, ver, "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@@Z", OP_STC_SCHED, 0)
+        push_leg(mut out, did, ver, "?_RunAndWait@_StructuredTaskCollection@details@Concurrency@@QEAA?AW4_TaskCollectionStatus@23@PEAV_UnrealizedChore@23@@Z", OP_STC_RUN_WAIT, 0)
+        if ver >= 110 {
+            push_leg_exception_ptr(mut out, did, ver)
+            push_leg(mut out, did, ver, "??0_StructuredTaskCollection@details@Concurrency@@QEAA@PEAV_CancellationTokenState@12@@Z", OP_STC_CTOR, 0)
+            push_leg(mut out, did, ver, "?_Schedule@_StructuredTaskCollection@details@Concurrency@@QEAAXPEAV_UnrealizedChore@23@PEAVlocation@3@@Z", OP_STC_SCHED, 0)
+        }
+        if ver >= 120 {
+            push_leg(mut out, did, ver, "??1_StructuredTaskCollection@details@Concurrency@@QEAA@XZ", OP_STC_DTOR, 0)
+        }
+    }
+    out
+}
+
+/// Number of entries in `legacy_export_list()`.
+pub fn legacy_export_count() -> u64 {
+    legacy_export_list().len()
+}
+
+/// Tight exclusive upper bound of legacy dispatch tokens.
+pub fn legacy_dispatch_end() -> u64 {
+    LEGACY_DISPATCH_BASE + (legacy_export_count() * DISPATCH_STRIDE)
+}
+
+/// Return the synthetic `FnPtr` token for legacy export `index`.
+pub fn legacy_export_token(index: u64) -> u64 {
+    LEGACY_DISPATCH_BASE + (index * DISPATCH_STRIDE)
+}
+
+/// Decode a legacy dispatch token back to its index (if within `LEGACY_DISPATCH_BASE..LEGACY_DISPATCH_LIMIT`).
+pub fn legacy_index_from_token(token: u64) -> Option<u64> {
+    if token < LEGACY_DISPATCH_BASE || token >= LEGACY_DISPATCH_LIMIT {
+        return .None
+    }
+    let off = token - LEGACY_DISPATCH_BASE
+    if (off % DISPATCH_STRIDE) != 0 {
+        return .None
+    }
+    .Some(off / DISPATCH_STRIDE)
+}
+
+/// True iff `va` falls in any `win32_msvcp` synthetic token band (core, PMR,
+/// legacy versioned exports, or fixed vtable thunks; stride 16).
+pub fn is_msvcp_token(va: u64) -> bool {
+    if (va % DISPATCH_STRIDE) != 0 { return false }
+    if va >= DISPATCH_BASE && va < DISPATCH_END { return true }
+    let pmr_end = PMR_VTABLE_BASE + (PMR_VT_COUNT.to_u64() * PMR_VTABLE_STRIDE)
+    if va >= PMR_VTABLE_BASE && va < pmr_end { return true }
+    if va >= LEGACY_DISPATCH_BASE && va < LEGACY_DISPATCH_LIMIT { return true }
+    va >= THUNK_VTABLE_BASE && va < THUNK_VTABLE_END
+}
+
+priv fn ensure_legacy_specs(mut state: MsvcpState) {
+    if state.legacy_specs.is_empty() && !state.destroyed {
+        state.legacy_specs = legacy_export_list()
+    }
+}
+
+/// Register all extended/legacy versioned MSVCP/MSVCR function exports into `reg`
+/// and cache their dispatch table in `state`.
+pub fn register_msvcp_legacy_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    mut state: MsvcpState,
+) -> u64 {
+    ensure_legacy_specs(mut state)
+    let count = state.legacy_specs.len()
+    for i in 0u64..count {
+        let spec = state.legacy_specs[i]
+        let dll = msvcp_dll_name_for_id(spec.dll_id)
+        reg.register_export(dll, .Name(spec.name.clone()), .FnPtr(legacy_export_token(i)))
+    }
+    count
+}
+
+/// One-line registration helper for `port-runner`: registers all core exports,
+/// all legacy versioned exports (`msvcp_win`, `msvcp{60..120}`, `msvcr{100..120}`),
+/// and all `msvcp_data_exports(state)` (`DataPtr`s) into `reg`.
+pub fn register_msvcp_all_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    mut state: MsvcpState,
+) -> u64 {
+    let n_core = register_exports(mut reg, state)
+    let n_leg = register_msvcp_legacy_exports(mut reg, mut state)
+    let data = msvcp_data_exports(state)
+    let n_extra_data: u64 = 0
+    for i in MSVCP_DATA_EXPORT_COUNT..data.len() {
+        let d = data[i]
+        reg.register_export(d.dll.clone(), .Name(d.name.clone()), .DataPtr(d.va))
+        n_extra_data += 1
+    }
+    n_core + n_leg + n_extra_data
+}
+
+/// Dispatch any `win32_msvcp` token (core, PMR, legacy versioned, fixed vtable
+/// thunk, or per-state `META_THUNK`) against a full `port_guest_mem.CallFrame`
+/// with all additive hooks wired (`MsvcpCallbackRunner`, `MsvcpHostHooks`,
+/// `ThreadSpawnHook`, `TaskSpawnHook`).
+pub fn dispatch_msvcp_any_frame(
+    mut state: MsvcpState,
+    token: u64,
+    mut frame: port_guest_mem.CallFrame,
+    stack_args_va: u64,
+) -> Option<MsvcpOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+    MsvcpCallbackRunner,
+    MsvcpHostHooks,
+    ThreadSpawnHook,
+    TaskSpawnHook,
+} {
+    let rcx = frame.gpr[0]
+    let rdx = frame.gpr[1]
+    let r8 = frame.gpr[2]
+    let r9 = frame.gpr[3]
+    if meta_thunk_id_from_va(state, token) is .Some(slot) {
+        let out = dispatch_meta_thunk(mut state, slot, rcx, rdx)
+        if out is .Return(v) { frame.gpr[0] = v }
+        return .Some(move out)
+    }
+    if thunk_vtable_id_from_token(token) is .Some(tid) {
+        let s0 = if stack_args_va != 0 { guest_read_u64(stack_args_va) ?? 0 } else { 0 }
+        let out = dispatch_fixed_vthunk(mut state, tid, rcx, rdx, r8, r9, s0)
+        if out is .Return(v) { frame.gpr[0] = v }
+        return .Some(move out)
+    }
+    if dispatch_pmr_vcall(mut state, token, rcx, rdx, r8, r9) is .Some(pmr_out) {
+        if pmr_out is .Return(v) { frame.gpr[0] = v }
+        return .Some(move pmr_out)
+    }
+    let args = Win64Args.from_regs(rcx, rdx, r8, r9, stack_args_va)
+    if legacy_index_from_token(token) is .Some(idx) {
+        ensure_legacy_specs(mut state)
+        if idx >= state.legacy_specs.len() { return .None }
+        let spec = state.legacy_specs[idx]
+        let out = dispatch_msvcp_op(mut state, spec.op, spec.aux, spec.ver, token, args, mut frame)
+        if out is .Return(v) { frame.gpr[0] = v }
+        return .Some(move out)
+    }
+    if export_id_from_token(token) is .Some(id) {
+        let out = dispatch_msvcp_by_id_full(mut state, id, token, args, mut frame)
+        if out is .Return(v) { frame.gpr[0] = v }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// Dispatch any `win32_msvcp` export by synthetic token against a full `CallFrame`
+/// (with default hooks for standalone callers).
+pub fn dispatch_msvcp_any_token(
+    mut state: MsvcpState,
+    token: u64,
+    mut frame: port_guest_mem.CallFrame,
+    stack_args_va: u64,
+) -> Option<MsvcpOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Clock,
+    win32_abi_core.RuntimeClock,
+} {
+    provide {
+        MsvcpCallbackRunner.Unavailable,
+        MsvcpHostHooks.Unavailable,
+        ThreadSpawnHook.Unsupported,
+        TaskSpawnHook.Inline,
+    } {
+        dispatch_msvcp_any_frame(mut state, token, mut frame, stack_args_va)
+    }
+}
