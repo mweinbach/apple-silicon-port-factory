@@ -1,0 +1,516 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/rpl.rs (session, info,
+// adapter, vendor, boot, and config APIs).
+// References: Windows NT SDK `lmrpl.h`, `lmerr.h`, and Wine 12.0-rc2
+// dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Remoteboot (RPL) session, service info, adapter, vendor, boot block, and
+/// configuration exports (`NetRpl{Open,Close,GetInfo,SetInfo}`,
+/// `NetRpl{Adapter,Vendor,Boot,Config}{Add,Del,Enum}`).
+namespace win32_netapi32_b
+
+/// `NetRplOpen(ServerName, ServerHandle)`.
+pub fn op_net_rpl_open(mut st: NetApi32BState, server_va: u64, handle_out_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if !writable(handle_out_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(handle_out_va, 0u64)
+    if local_request(server_va) is .Err(code) { return code }
+    if st.rpl_handles.len() >= MAX_RPL_HANDLES { return ERROR_NOT_ENOUGH_MEMORY }
+    let seq = st.rpl_next_handle_seq
+    let nxt = wrap_add_u64(seq, 1u64)
+    st.rpl_next_handle_seq = if nxt == 0u64 { 1u64 } else { nxt }
+    let raw = wrap_add_u64(RPL_HANDLE_BASE, (seq << 4u64) & 0x00FF_FFFF_FFFF_FFF0u64)
+    let _ = st.rpl_handles.insert(raw)
+    let _ = guest_wr_u64(handle_out_va, raw)
+    NERR_SUCCESS
+}
+
+/// `NetRplClose(ServerHandle)`.
+pub fn op_net_rpl_close(mut st: NetApi32BState, handle: u64) -> u32 {
+    if handle == 0u64 { return ERROR_INVALID_HANDLE }
+    if st.rpl_handles.remove(handle) { NERR_SUCCESS } else { ERROR_INVALID_HANDLE }
+}
+
+/// `NetRplGetInfo(ServerHandle, Level, BufPtr)`.
+pub fn op_net_rpl_get_info(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    let p = match packer_alloc(mut st, 4u64, 4u64) {
+        .Ok(pk) => pk
+        .Err(code) => return code
+    }
+    let _ = guest_wr_u32(p.base, 0u32)
+    packer_publish(mut st, mut p, bufptr_va)
+}
+
+/// `NetRplSetInfo(ServerHandle, Level, Buf, ErrorParameter)`.
+pub fn op_net_rpl_set_info(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    buf_va: u64,
+    err_parm_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if level != 0u32 { return ERROR_INVALID_LEVEL }
+    if !readable(buf_va, 4u64, 1u64) { return ERROR_INVALID_PARAMETER }
+    let flags = guest_rd_u32(buf_va) ?? 0u32
+    if (flags & not32(RPL_SPECIAL_ACTIONS)) != 0u32 { return ERROR_INVALID_PARAMETER }
+    if flags != RPL_CHECK_CONFIGS { return ERROR_NOT_SUPPORTED }
+    for i in 0u64..st.rpl_configs.len() {
+        let cfg = rpl_clone_config(st.rpl_configs[i])
+        cfg.flags = rpl_config_availability(cfg.dir_name2)
+        st.rpl_configs[i] = move cfg
+    }
+    NERR_SUCCESS
+}
+
+// Adapters
+
+/// `NetRplAdapterAdd(ServerHandle, Level, Buf, ErrorParameter)`.
+pub fn op_net_rpl_adapter_add(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    buf_va: u64,
+    err_parm_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if level != 1u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 || !readable(buf_va, 24u64, 1u64) { return ERROR_INVALID_PARAMETER }
+    let name_va = guest_rd_u64(buf_va) ?? 0u64
+    let comment_va = guest_rd_u64(buf_va + 8u64) ?? 0u64
+    let flags = guest_rd_u32(buf_va + 16u64) ?? 0u32
+    if flags != 0u32 {
+        rpl_set_parm_err(err_parm_va, ADAPTER_PARM_FLAGS)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(comment) = rpl_read_opt_comment(comment_va) else {
+        rpl_set_parm_err(err_parm_va, ADAPTER_PARM_COMMENT)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(adapter_name) = rpl_read_hex_id(name_va, RPL_ADAPTER_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, ADAPTER_PARM_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    for i in 0u64..st.rpl_adapters.len() {
+        if ascii_eq_ci(st.rpl_adapters[i].adapter_name, adapter_name) {
+            return NERR_RPL_ADAPTER_NAME_UNAVAILABLE
+        }
+    }
+    if st.rpl_adapters.len() >= MAX_RPL_RECORDS { return ERROR_NOT_ENOUGH_MEMORY }
+    st.rpl_adapters.push(RplAdapterRecord { adapter_name, adapter_comment: move comment, flags })
+    NERR_SUCCESS
+}
+
+/// `NetRplAdapterDel(ServerHandle, AdapterName)`.
+pub fn op_net_rpl_adapter_del(mut st: NetApi32BState, handle: u64, name_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if name_va == 0u64 {
+        st.rpl_adapters = []
+        return NERR_SUCCESS
+    }
+    let .Some(id) = rpl_read_hex_id(name_va, RPL_ADAPTER_NAME_LEN) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let kept: Vec<RplAdapterRecord> = []
+    for i in 0u64..st.rpl_adapters.len() {
+        if !ascii_eq_ci(st.rpl_adapters[i].adapter_name, id) {
+            kept.push(rpl_clone_adapter(st.rpl_adapters[i]))
+        }
+    }
+    if kept.len() == st.rpl_adapters.len() { return NERR_RPL_ADAPTER_NOT_FOUND }
+    st.rpl_adapters = move kept
+    NERR_SUCCESS
+}
+
+/// `NetRplAdapterEnum(ServerHandle, Level, BufPtr, PrefMaxLen, EntriesRead, TotalEntries, ResumeHandle)`.
+pub fn op_net_rpl_adapter_enum(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if rpl_adapter_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    let names: Vec<str> = Vec.with_capacity(st.rpl_adapters.len())
+    let comments: Vec<Option<str>> = Vec.with_capacity(st.rpl_adapters.len())
+    let flags: Vec<u32> = Vec.with_capacity(st.rpl_adapters.len())
+    for i in 0u64..st.rpl_adapters.len() {
+        names.push(st.rpl_adapters[i].adapter_name.clone())
+        comments.push(clone_opt_str(st.rpl_adapters[i].adapter_comment))
+        flags.push(st.rpl_adapters[i].flags)
+    }
+    let eff_start = if start < names.len() { start } else { names.len() }
+    let rem = names.len() - eff_start
+    match rpl_pack_name_comment_flags(mut st, names.view_of(), comments.view_of(), flags.view_of(), eff_start, level, prefmaxlen) {
+        .Ok((ptr, cnt)) => rpl_finish_enum(ptr, cnt, start, rem, bufptr_va, entries_va, total_va, resume_va)
+        .Err(code) => code
+    }
+}
+
+// Vendors
+
+/// `NetRplVendorAdd(ServerHandle, Level, Buf, ErrorParameter)`.
+pub fn op_net_rpl_vendor_add(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    buf_va: u64,
+    err_parm_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if level != 1u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 || !readable(buf_va, 24u64, 1u64) { return ERROR_INVALID_PARAMETER }
+    let name_va = guest_rd_u64(buf_va) ?? 0u64
+    let comment_va = guest_rd_u64(buf_va + 8u64) ?? 0u64
+    let flags = guest_rd_u32(buf_va + 16u64) ?? 0u32
+    if flags != 0u32 {
+        rpl_set_parm_err(err_parm_va, VENDOR_PARM_FLAGS)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(comment) = rpl_read_opt_comment(comment_va) else {
+        rpl_set_parm_err(err_parm_va, VENDOR_PARM_COMMENT)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(vendor_name) = rpl_read_hex_id(name_va, RPL_VENDOR_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, VENDOR_PARM_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    if rpl_has_vendor(st, vendor_name) { return NERR_RPL_VENDOR_NAME_UNAVAILABLE }
+    if st.rpl_vendors.len() >= MAX_RPL_RECORDS { return ERROR_NOT_ENOUGH_MEMORY }
+    st.rpl_vendors.push(RplVendorRecord { vendor_name, vendor_comment: move comment, flags })
+    NERR_SUCCESS
+}
+
+/// `NetRplVendorDel(ServerHandle, VendorName)`.
+pub fn op_net_rpl_vendor_del(mut st: NetApi32BState, handle: u64, name_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    let .Some(id) = rpl_read_hex_id(name_va, RPL_VENDOR_NAME_LEN) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !rpl_has_vendor(st, id) { return NERR_RPL_VENDOR_NOT_FOUND }
+    let kept: Vec<RplVendorRecord> = []
+    for i in 0u64..st.rpl_vendors.len() {
+        if !ascii_eq_ci(st.rpl_vendors[i].vendor_name, id) {
+            kept.push(rpl_clone_vendor(st.rpl_vendors[i]))
+        }
+    }
+    st.rpl_vendors = move kept
+    NERR_SUCCESS
+}
+
+/// `NetRplVendorEnum(ServerHandle, Level, BufPtr, PrefMaxLen, EntriesRead, TotalEntries, ResumeHandle)`.
+pub fn op_net_rpl_vendor_enum(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if rpl_vendor_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    let names: Vec<str> = Vec.with_capacity(st.rpl_vendors.len())
+    let comments: Vec<Option<str>> = Vec.with_capacity(st.rpl_vendors.len())
+    let flags: Vec<u32> = Vec.with_capacity(st.rpl_vendors.len())
+    for i in 0u64..st.rpl_vendors.len() {
+        names.push(st.rpl_vendors[i].vendor_name.clone())
+        comments.push(clone_opt_str(st.rpl_vendors[i].vendor_comment))
+        flags.push(st.rpl_vendors[i].flags)
+    }
+    let eff_start = if start < names.len() { start } else { names.len() }
+    let rem = names.len() - eff_start
+    match rpl_pack_name_comment_flags(mut st, names.view_of(), comments.view_of(), flags.view_of(), eff_start, level, prefmaxlen) {
+        .Ok((ptr, cnt)) => rpl_finish_enum(ptr, cnt, start, rem, bufptr_va, entries_va, total_va, resume_va)
+        .Err(code) => code
+    }
+}
+
+// Boot blocks
+
+/// `NetRplBootAdd(ServerHandle, Level, Buf, ErrorParameter)`.
+pub fn op_net_rpl_boot_add(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    buf_va: u64,
+    err_parm_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if level != 2u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 || !readable(buf_va, 48u64, 1u64) { return ERROR_INVALID_PARAMETER }
+    let bname_va = guest_rd_u64(buf_va) ?? 0u64
+    let comment_va = guest_rd_u64(buf_va + 8u64) ?? 0u64
+    let flags = guest_rd_u32(buf_va + 16u64) ?? 0u32
+    let vname_va = guest_rd_u64(buf_va + 24u64) ?? 0u64
+    let bbc_va = guest_rd_u64(buf_va + 32u64) ?? 0u64
+    let win_sz = guest_rd_u32(buf_va + 40u64) ?? 0u32
+
+    let .Some(bbc_file) = rpl_read_rel_path(bbc_va) else {
+        rpl_set_parm_err(err_parm_va, BOOT_PARM_BBC_FILE)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(vendor_name) = rpl_read_hex_id(vname_va, RPL_VENDOR_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, BOOT_PARM_VENDOR_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    if !rpl_valid_boot_add_flags(flags) {
+        rpl_set_parm_err(err_parm_va, BOOT_PARM_FLAGS)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(boot_comment) = rpl_read_opt_comment(comment_va) else {
+        rpl_set_parm_err(err_parm_va, BOOT_PARM_COMMENT)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(boot_name) = rpl_read_record_name(bname_va, RPL_MAX_BOOT_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, BOOT_PARM_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    if rpl_has_boot_for_vendor(st, boot_name, vendor_name) { return NERR_RPL_BOOT_NAME_UNAVAILABLE }
+    if st.rpl_boots.len() >= MAX_RPL_RECORDS { return ERROR_NOT_ENOUGH_MEMORY }
+    st.rpl_boots.push(RplBootRecord {
+        boot_name
+        boot_comment: move boot_comment
+        flags
+        vendor_name
+        bbc_file
+        window_size: win_sz
+    })
+    NERR_SUCCESS
+}
+
+/// `NetRplBootDel(ServerHandle, BootName, VendorName)`.
+pub fn op_net_rpl_boot_del(
+    mut st: NetApi32BState,
+    handle: u64,
+    boot_va: u64,
+    vendor_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    let .Some(bname) = rpl_read_record_name(boot_va, RPL_MAX_BOOT_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    let .Some(vname) = rpl_read_hex_id(vendor_va, RPL_VENDOR_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    if !rpl_has_boot_for_vendor(st, bname, vname) { return NERR_RPL_BOOT_NOT_FOUND }
+    for i in 0u64..st.rpl_configs.len() {
+        if ascii_eq_ci(st.rpl_configs[i].boot_name, bname) { return NERR_RPL_BOOT_IN_USE }
+    }
+    for i in 0u64..st.rpl_profiles.len() {
+        if ascii_eq_ci(st.rpl_profiles[i].boot_name, bname) { return NERR_RPL_BOOT_IN_USE }
+    }
+    for i in 0u64..st.rpl_wkstas.len() {
+        if ascii_eq_ci(st.rpl_wkstas[i].boot_name, bname) { return NERR_RPL_BOOT_IN_USE }
+    }
+    let kept: Vec<RplBootRecord> = []
+    for i in 0u64..st.rpl_boots.len() {
+        if !(ascii_eq_ci(st.rpl_boots[i].boot_name, bname) && ascii_eq_ci(st.rpl_boots[i].vendor_name, vname)) {
+            kept.push(rpl_clone_boot(st.rpl_boots[i]))
+        }
+    }
+    st.rpl_boots = move kept
+    NERR_SUCCESS
+}
+
+/// `NetRplBootEnum(ServerHandle, Level, BufPtr, PrefMaxLen, EntriesRead, TotalEntries, ResumeHandle)`.
+pub fn op_net_rpl_boot_enum(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if rpl_boot_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    let rows: Vec<RplBootRecord> = Vec.with_capacity(st.rpl_boots.len())
+    for i in 0u64..st.rpl_boots.len() { rows.push(rpl_clone_boot(st.rpl_boots[i])) }
+    let eff_start = if start < rows.len() { start } else { rows.len() }
+    let rem = rows.len() - eff_start
+    match rpl_pack_boots(mut st, rows.view_of(), eff_start, level, prefmaxlen) {
+        .Ok((ptr, cnt)) => rpl_finish_enum(ptr, cnt, start, rem, bufptr_va, entries_va, total_va, resume_va)
+        .Err(code) => code
+    }
+}
+
+// Configurations
+
+/// `NetRplConfigAdd(ServerHandle, Level, Buf, ErrorParameter)`.
+pub fn op_net_rpl_config_add(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    buf_va: u64,
+    err_parm_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if level != 2u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 || !readable(buf_va, 80u64, 1u64) { return ERROR_INVALID_PARAMETER }
+    let cname_va = guest_rd_u64(buf_va) ?? 0u64
+    let comment_va = guest_rd_u64(buf_va + 8u64) ?? 0u64
+    let raw_flags = guest_rd_u32(buf_va + 16u64) ?? 0u32
+    let bname_va = guest_rd_u64(buf_va + 24u64) ?? 0u64
+    let d1_va = guest_rd_u64(buf_va + 32u64) ?? 0u64
+    let d2_va = guest_rd_u64(buf_va + 40u64) ?? 0u64
+    let d3_va = guest_rd_u64(buf_va + 48u64) ?? 0u64
+    let d4_va = guest_rd_u64(buf_va + 56u64) ?? 0u64
+    let fs_va = guest_rd_u64(buf_va + 64u64) ?? 0u64
+    let fp_va = guest_rd_u64(buf_va + 72u64) ?? 0u64
+
+    let .Some(fit_personal) = rpl_read_rel_path(fp_va) else {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_FIT_PERSONAL)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(fit_shared) = rpl_read_rel_path(fs_va) else {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_FIT_SHARED)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(dir_name4) = rpl_read_opt_rel_path(d4_va) else {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_DIR_NAME4)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(dir_name3) = rpl_read_opt_rel_path(d3_va) else {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_DIR_NAME3)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(dir_name2) = rpl_read_rel_path(d2_va) else {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_DIR_NAME2)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(dir_name) = rpl_read_rel_path(d1_va) else {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_DIR_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(boot_name) = rpl_read_record_name(bname_va, RPL_MAX_BOOT_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_BOOT_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    if !rpl_valid_config_add_flags(raw_flags) {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_FLAGS)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(config_comment) = rpl_read_opt_comment(comment_va) else {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_COMMENT)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(config_name) = rpl_read_record_name(cname_va, RPL_MAX_CONFIG_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, CONFIG_PARM_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    let flags = if raw_flags == 0u32 { rpl_config_availability(dir_name2) } else { raw_flags }
+    if rpl_find_config(st, config_name).is_some() { return NERR_RPL_CONFIG_NAME_UNAVAILABLE }
+    if st.rpl_configs.len() >= MAX_RPL_RECORDS { return ERROR_NOT_ENOUGH_MEMORY }
+    st.rpl_configs.push(RplConfigRecord {
+        config_name
+        config_comment: move config_comment
+        flags
+        boot_name
+        dir_name
+        dir_name2
+        dir_name3: move dir_name3
+        dir_name4: move dir_name4
+        fit_shared
+        fit_personal
+    })
+    NERR_SUCCESS
+}
+
+/// `NetRplConfigDel(ServerHandle, ConfigName)`.
+pub fn op_net_rpl_config_del(mut st: NetApi32BState, handle: u64, name_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    let .Some(name) = rpl_read_record_name(name_va, RPL_MAX_CONFIG_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    for i in 0u64..st.rpl_profiles.len() {
+        if ascii_eq_ci(st.rpl_profiles[i].config_name, name) { return NERR_RPL_CONFIG_NOT_EMPTY }
+    }
+    if rpl_find_config(st, name).is_none() { return NERR_RPL_CONFIG_NOT_FOUND }
+    let kept: Vec<RplConfigRecord> = []
+    for i in 0u64..st.rpl_configs.len() {
+        if !ascii_eq_ci(st.rpl_configs[i].config_name, name) {
+            kept.push(rpl_clone_config(st.rpl_configs[i]))
+        }
+    }
+    st.rpl_configs = move kept
+    NERR_SUCCESS
+}
+
+/// `NetRplConfigEnum(ServerHandle, AdapterName, Level, BufPtr, PrefMaxLen, EntriesRead, TotalEntries, ResumeHandle)`.
+pub fn op_net_rpl_config_enum(
+    mut st: NetApi32BState,
+    handle: u64,
+    adapter_va: u64,
+    level: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if rpl_config_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    let vendor_filter: Option<str> = if adapter_va == 0u64 {
+        .None
+    } else {
+        let .Some(id) = rpl_read_hex_id(adapter_va, RPL_ADAPTER_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+        .Some(id[0u64..RPL_VENDOR_NAME_LEN].clone())
+    }
+    let rows: Vec<RplConfigRecord> = []
+    for i in 0u64..st.rpl_configs.len() {
+        let keep = match vendor_filter {
+            .None => true
+            .Some(v) => rpl_has_boot_for_vendor(st, st.rpl_configs[i].boot_name, v)
+        }
+        if keep { rows.push(rpl_clone_config(st.rpl_configs[i])) }
+    }
+    let eff_start = if start < rows.len() { start } else { rows.len() }
+    let rem = rows.len() - eff_start
+    match rpl_pack_configs(mut st, rows.view_of(), eff_start, level, prefmaxlen) {
+        .Ok((ptr, cnt)) => rpl_finish_enum(ptr, cnt, start, rem, bufptr_va, entries_va, total_va, resume_va)
+        .Err(code) => code
+    }
+}

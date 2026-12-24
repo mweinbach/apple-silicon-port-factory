@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/forest_trust.rs.
+// References: Microsoft Learn dsgetdc.h (`DsMergeForestTrustInformationW`),
+// MinGW-w64 `ntsecapi.h`, and Wine 12.0-rc2 dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Pure in-memory forest trust record merging (`DsMergeForestTrustInformationW`).
+namespace win32_netapi32_b
+
+priv const FT_TOP_LEVEL_NAME: u32 = 0u32
+priv const FT_TOP_LEVEL_NAME_EX: u32 = 1u32
+priv const FT_DOMAIN_INFO: u32 = 2u32
+priv const FT_BINARY_INFO: u32 = 3u32
+
+priv const LSA_TLN_DISABLED_NEW: u32 = 0x0000_0001u32
+priv const LSA_TLN_DISABLED_ADMIN: u32 = 0x0000_0002u32
+priv const LSA_TLN_DISABLED_CONFLICT: u32 = 0x0000_0004u32
+priv const LSA_SID_DISABLED_ADMIN: u32 = 0x0000_0001u32
+priv const LSA_SID_DISABLED_CONFLICT: u32 = 0x0000_0002u32
+priv const LSA_NB_DISABLED_ADMIN: u32 = 0x0000_0004u32
+priv const LSA_NB_DISABLED_CONFLICT: u32 = 0x0000_0008u32
+
+priv const MAX_FT_BINARY_DATA_SIZE: u64 = 131_072u64
+priv const MAX_FT_RECORDS: u64 = 4096u64
+
+priv struct FtRecord {
+    kind: u32
+    flags: u32
+    time: u64
+    units_a: Vec<u16>
+    units_b: Vec<u16>
+    raw_bytes: Vec<u8>
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct LsaUstrRaw {
+    length: u16 = 0u16
+    maximum_length: u16 = 0u16
+    buffer: u64 = 0u64
+}
+
+priv fn clone_u16_vec(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn ft_read_lsa_ustr(va: u64) -> Result<Vec<u16>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let .Some(length) = guest_rd_u16(va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(max_len) = guest_rd_u16(va + 2u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(buf_va) = guest_rd_u64(va + 8u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if (length & 1u16) != 0u16 || (max_len != 0u16 && max_len < length) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let count = (length / 2u16).to_u64()
+    if count == 0u64 { return .Ok([]) }
+    if buf_va == 0u64 || !readable(buf_va, count, 2u64) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(u) = guest_rd_u16(buf_va + (i * 2u64)) else { return .Err(ERROR_INVALID_PARAMETER) }
+        out.push(u)
+    }
+    .Ok(move out)
+}
+
+priv fn ft_read_sid(va: u64) -> Result<Vec<u8>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 || !readable(va, 8u64, 1u64) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(rev) = guest_rd_u8(va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(sub_count) = guest_rd_u8(va + 1u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if rev != 1u8 || sub_count > 15u8 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let len = 8u32 + (sub_count.to_u32() * 4u32)
+    match guest_rd_bytes_checked(va, len) {
+        .Some(b) => .Ok(move b)
+        .None => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn ft_read_info(info_va: u64) -> Result<Vec<FtRecord>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if !readable(info_va, 16u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(count32) = guest_rd_u32(info_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(entries_va) = guest_rd_u64(info_va + 8u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let count = count32.to_u64()
+    if count > MAX_FT_RECORDS { return .Err(ERROR_INVALID_PARAMETER) }
+    if count == 0u64 { return .Ok([]) }
+    if entries_va == 0u64 || !readable(entries_va, count, 8u64) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let out: Vec<FtRecord> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let .Some(rec_va) = guest_rd_u64(entries_va + (i * 8u64)) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !readable(rec_va, 56u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(flags) = guest_rd_u32(rec_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(kind) = guest_rd_u32(rec_va + 4u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(time) = guest_rd_u64(rec_va + 8u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let data_va = rec_va + 16u64
+        match kind {
+            0u32 | 1u32 => {
+                let units = match ft_read_lsa_ustr(data_va) {
+                    .Ok(u) => move u
+                    .Err(e) => return .Err(e)
+                }
+                if units.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+                out.push(FtRecord { kind, flags, time, units_a: move units, units_b: [], raw_bytes: [] })
+            }
+            2u32 => {
+                let .Some(sid_va) = guest_rd_u64(data_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+                let sid = match ft_read_sid(sid_va) {
+                    .Ok(s) => move s
+                    .Err(e) => return .Err(e)
+                }
+                let dns = match ft_read_lsa_ustr(data_va + 8u64) {
+                    .Ok(u) => move u
+                    .Err(e) => return .Err(e)
+                }
+                let nb = match ft_read_lsa_ustr(data_va + 24u64) {
+                    .Ok(u) => move u
+                    .Err(e) => return .Err(e)
+                }
+                out.push(FtRecord { kind, flags, time, units_a: move dns, units_b: move nb, raw_bytes: move sid })
+            }
+            3u32 => {
+                let .Some(blen) = guest_rd_u32(data_va) else { return .Err(ERROR_INVALID_PARAMETER) }
+                let .Some(bptr) = guest_rd_u64(data_va + 8u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+                if blen.to_u64() > MAX_FT_BINARY_DATA_SIZE { return .Err(ERROR_INVALID_PARAMETER) }
+                let data: Vec<u8> = if blen == 0u32 {
+                    []
+                } else {
+                    match guest_rd_bytes_checked(bptr, blen) {
+                        .Some(d) => move d
+                        .None => return .Err(ERROR_INVALID_PARAMETER)
+                    }
+                }
+                out.push(FtRecord { kind, flags, time, units_a: [], units_b: [], raw_bytes: move data })
+            }
+            _ => return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn is_dns_subname_or_equal(child: [u16], parent: [u16]) -> bool needs { NetApi32BHost } {
+    if eq_wide_ci(child, parent) { return true }
+    if child.len() > parent.len() + 1u64 {
+        let split = child.len() - parent.len()
+        if child[split - 1u64] != 46u16 { return false }
+        for i in 0u64..parent.len() {
+            if wupper(child[split + i]) != wupper(parent[i]) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn ft_clone_rec(r: FtRecord) -> FtRecord {
+    FtRecord {
+        kind: r.kind
+        flags: r.flags
+        time: r.time
+        units_a: clone_u16_vec(r.units_a.view_of())
+        units_b: clone_u16_vec(r.units_b.view_of())
+        raw_bytes: clone_u8_vec(r.raw_bytes.view_of())
+    }
+}
+
+priv fn ft_merge_records(
+    domain_wide: [u16],
+    move new_recs: Vec<FtRecord>,
+    old_opt: Option<Vec<FtRecord>>,
+) -> Vec<FtRecord> needs { NetApi32BHost } {
+    let .Some(old_recs) = old_opt else { return new_recs }
+    let merged: Vec<FtRecord> = Vec.with_capacity(new_recs.len())
+    for i in 0u64..new_recs.len() {
+        let rec = ft_clone_rec(new_recs[i])
+        if rec.kind == FT_TOP_LEVEL_NAME {
+            let found = false
+            for j in 0u64..old_recs.len() {
+                if old_recs[j].kind == FT_TOP_LEVEL_NAME
+                    && eq_wide_ci(old_recs[j].units_a.view_of(), rec.units_a.view_of())
+                {
+                    rec.flags = rec.flags | (old_recs[j].flags & (LSA_TLN_DISABLED_ADMIN | LSA_TLN_DISABLED_CONFLICT))
+                    if rec.time == 0u64 { rec.time = old_recs[j].time }
+                    found = true
+                    break
+                }
+            }
+            if !found && !eq_wide_ci(rec.units_a.view_of(), domain_wide) {
+                rec.flags = rec.flags | LSA_TLN_DISABLED_NEW
+            }
+        } else if rec.kind == FT_TOP_LEVEL_NAME_EX {
+            for j in 0u64..old_recs.len() {
+                if old_recs[j].kind == FT_TOP_LEVEL_NAME_EX
+                    && eq_wide_ci(old_recs[j].units_a.view_of(), rec.units_a.view_of())
+                {
+                    rec.flags = rec.flags | old_recs[j].flags
+                    if rec.time == 0u64 { rec.time = old_recs[j].time }
+                    break
+                }
+            }
+        } else if rec.kind == FT_DOMAIN_INFO {
+            let mask = LSA_SID_DISABLED_ADMIN | LSA_SID_DISABLED_CONFLICT | LSA_NB_DISABLED_ADMIN | LSA_NB_DISABLED_CONFLICT
+            for j in 0u64..old_recs.len() {
+                if old_recs[j].kind == FT_DOMAIN_INFO {
+                    let same_sid = bytes_eq(old_recs[j].raw_bytes.view_of(), rec.raw_bytes.view_of())
+                    let same_dns = !rec.units_a.is_empty()
+                        && eq_wide_ci(old_recs[j].units_a.view_of(), rec.units_a.view_of())
+                    if same_sid || same_dns {
+                        rec.flags = rec.flags | (old_recs[j].flags & mask)
+                        if rec.time == 0u64 { rec.time = old_recs[j].time }
+                        break
+                    }
+                }
+            }
+        }
+        merged.push(move rec)
+    }
+    for j in 0u64..old_recs.len() {
+        if old_recs[j].kind != FT_TOP_LEVEL_NAME_EX { continue }
+        let ex_name = old_recs[j].units_a.view_of()
+        let present = false
+        let covered = false
+        for k in 0u64..merged.len() {
+            if merged[k].kind == FT_TOP_LEVEL_NAME_EX && eq_wide_ci(merged[k].units_a.view_of(), ex_name) {
+                present = true
+            }
+            if merged[k].kind == FT_TOP_LEVEL_NAME && is_dns_subname_or_equal(ex_name, merged[k].units_a.view_of()) {
+                covered = true
+            }
+        }
+        if !present && covered {
+            merged.push(ft_clone_rec(old_recs[j]))
+        }
+    }
+    merged
+}
+
+priv fn ft_push_wide(mut p: NetBufPacker, units: [u16]) -> Result<LsaUstrRaw, u32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if units.is_empty() { return .Ok(LsaUstrRaw {}) }
+    let len_b = units.len() * 2u64
+    let max_b = (units.len() + 1u64) * 2u64
+    if max_b > std.u16.MAX.to_u64() { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(raw_va) = packer_reserve(mut p, max_b) else { return .Err(NERR_INTERNAL_ERROR) }
+    let raw = std.bytes.Bytes.with_capacity(max_b)
+    for i in 0u64..units.len() { raw.push_u16_le(units[i]) }
+    raw.push_u16_le(0u16)
+    if !guest_wr_bytes(raw_va, raw.view_of()) {
+        p.cursor = .None
+        return .Err(NERR_INTERNAL_ERROR)
+    }
+    .Ok(LsaUstrRaw { length: len_b.to_u16(), maximum_length: max_b.to_u16(), buffer: raw_va })
+}
+
+priv fn ft_wr_lsa_ustr(va: u64, u: LsaUstrRaw) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u16(va, u.length)
+    let _ = guest_wr_u16(va + 2u64, u.maximum_length)
+    let _ = guest_wr_u64(va + 8u64, u.buffer)
+}
+
+priv fn ft_pack_merged(mut st: NetApi32BState, records: [FtRecord]) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let count = records.len()
+    let header_bytes = 16u64
+    let .Some(entries_bytes) = checked_mul64(count, 8u64) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(structs_bytes) = checked_mul64(count, 56u64) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(f1) = checked_add64(header_bytes, entries_bytes) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(fixed_bytes) = checked_add64(f1, structs_bytes) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+
+    let sid_bytes = 0u64
+    let wide_bytes = 0u64
+    let bin_bytes = 0u64
+    for i in 0u64..count {
+        let r = records[i]
+        if r.kind == FT_TOP_LEVEL_NAME || r.kind == FT_TOP_LEVEL_NAME_EX {
+            let .Some(nb) = checked_add64(wide_bytes, (r.units_a.len() + 1u64) * 2u64) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            wide_bytes = nb
+        } else if r.kind == FT_DOMAIN_INFO {
+            let .Some(sb) = checked_add64(sid_bytes, r.raw_bytes.len()) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            sid_bytes = sb
+            if !r.units_a.is_empty() {
+                let .Some(w1) = checked_add64(wide_bytes, (r.units_a.len() + 1u64) * 2u64) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+                wide_bytes = w1
+            }
+            if !r.units_b.is_empty() {
+                let .Some(w2) = checked_add64(wide_bytes, (r.units_b.len() + 1u64) * 2u64) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+                wide_bytes = w2
+            }
+        } else {
+            let .Some(bb) = checked_add64(bin_bytes, r.raw_bytes.len()) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            bin_bytes = bb
+        }
+    }
+    let .Some(t1) = checked_add64(fixed_bytes, sid_bytes) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(t2) = checked_add64(t1, wide_bytes) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let .Some(total) = checked_add64(t2, bin_bytes) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+
+    let p = match packer_alloc(mut st, total, fixed_bytes) {
+        .Ok(pk) => pk
+        .Err(code) => return .Err(code)
+    }
+    let entries_va = if count == 0u64 { 0u64 } else { p.base + header_bytes }
+    let _ = guest_wr_u32(p.base, count.to_u32())
+    let _ = guest_wr_u64(p.base + 8u64, entries_va)
+    let records_base = p.base + header_bytes + entries_bytes
+
+    // Pass 1: 4-byte-aligned SIDs.
+    let sid_ptrs: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        if records[i].kind == FT_DOMAIN_INFO {
+            sid_ptrs.push(packer_push_bytes(mut p, records[i].raw_bytes.view_of()))
+        } else {
+            sid_ptrs.push(0u64)
+        }
+    }
+
+    // Pass 2: 2-byte-aligned UTF-16 buffers.
+    let wide_a: Vec<LsaUstrRaw> = Vec.with_capacity(count)
+    let wide_b: Vec<LsaUstrRaw> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let k = records[i].kind
+        if k == FT_TOP_LEVEL_NAME || k == FT_TOP_LEVEL_NAME_EX {
+            match ft_push_wide(mut p, records[i].units_a.view_of()) {
+                .Ok(u) => {
+                    wide_a.push(u)
+                    wide_b.push(LsaUstrRaw {})
+                }
+                .Err(e) => {
+                    packer_abort(mut st, mut p)
+                    return .Err(e)
+                }
+            }
+        } else if k == FT_DOMAIN_INFO {
+            let ua = match ft_push_wide(mut p, records[i].units_a.view_of()) {
+                .Ok(u) => u
+                .Err(e) => {
+                    packer_abort(mut st, mut p)
+                    return .Err(e)
+                }
+            }
+            let ub = match ft_push_wide(mut p, records[i].units_b.view_of()) {
+                .Ok(u) => u
+                .Err(e) => {
+                    packer_abort(mut st, mut p)
+                    return .Err(e)
+                }
+            }
+            wide_a.push(ua)
+            wide_b.push(ub)
+        } else {
+            wide_a.push(LsaUstrRaw {})
+            wide_b.push(LsaUstrRaw {})
+        }
+    }
+
+    // Pass 3: binary payloads and record headers.
+    for i in 0u64..count {
+        let slot = records_base + (i * 56u64)
+        let _ = guest_wr_u64(entries_va + (i * 8u64), slot)
+        let _ = guest_wr_u32(slot, records[i].flags)
+        let _ = guest_wr_u32(slot + 4u64, records[i].kind)
+        let _ = guest_wr_u64(slot + 8u64, records[i].time)
+        let data_va = slot + 16u64
+        let k = records[i].kind
+        if k == FT_TOP_LEVEL_NAME || k == FT_TOP_LEVEL_NAME_EX {
+            ft_wr_lsa_ustr(data_va, wide_a[i])
+        } else if k == FT_DOMAIN_INFO {
+            let _ = guest_wr_u64(data_va, sid_ptrs[i])
+            ft_wr_lsa_ustr(data_va + 8u64, wide_a[i])
+            ft_wr_lsa_ustr(data_va + 24u64, wide_b[i])
+        } else {
+            let blen = records[i].raw_bytes.len()
+            let bptr = if blen == 0u64 { 0u64 } else { packer_push_bytes(mut p, records[i].raw_bytes.view_of()) }
+            let _ = guest_wr_u32(data_va, blen.to_u32())
+            let _ = guest_wr_u64(data_va + 8u64, bptr)
+        }
+    }
+    packer_finish(mut st, mut p)
+}
+
+/// `DsMergeForestTrustInformationW(DomainName, NewForestTrustInfo, OldForestTrustInfo, MergedForestTrustInfo)`.
+pub fn op_ds_merge_forest_trust_information_w(
+    mut st: NetApi32BState,
+    domain_name_va: u64,
+    new_info_va: u64,
+    old_info_va: u64,
+    merged_info_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(merged_info_va, 1u64, 8u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(merged_info_va, 0u64)
+    if domain_name_va == 0u64 || new_info_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(domain) = guest_string(domain_name_va, true) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if domain.is_empty() { return ERROR_INVALID_PARAMETER }
+    let new_recs = match ft_read_info(new_info_va) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let old_opt: Option<Vec<FtRecord>> = if old_info_va == 0u64 {
+        .None
+    } else {
+        match ft_read_info(old_info_va) {
+            .Ok(r) => .Some(move r)
+            .Err(e) => return e
+        }
+    }
+    let domain_wide = win32_rt_base.utf8_to_utf16_units(domain)
+    let merged = ft_merge_records(domain_wide.view_of(), move new_recs, old_opt)
+    match ft_pack_merged(mut st, merged.view_of()) {
+        .Ok(ptr) => {
+            let _ = guest_wr_u64(merged_info_va, ptr)
+            NERR_SUCCESS
+        }
+        .Err(e) => e
+    }
+}

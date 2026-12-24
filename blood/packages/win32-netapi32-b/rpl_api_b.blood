@@ -1,0 +1,635 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/rpl.rs (profile & wksta APIs).
+// References: Windows NT SDK `lmrpl.h`, `lmerr.h`, and Wine 12.0-rc2
+// dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Remoteboot (RPL) profile and workstation exports
+/// (`NetRplProfile{Add,Clone,Del,Enum,GetInfo,SetInfo}`,
+/// `NetRplWksta{Add,Clone,Del,Enum,GetInfo,SetInfo}`).
+namespace win32_netapi32_b
+
+// Profiles
+
+/// `NetRplProfileAdd(ServerHandle, Level, Buf, ErrorParameter)`.
+pub fn op_net_rpl_profile_add(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    buf_va: u64,
+    err_parm_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if level != 2u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 || !readable(buf_va, 56u64, 1u64) { return ERROR_INVALID_PARAMETER }
+    let pname_va = guest_rd_u64(buf_va) ?? 0u64
+    let comment_va = guest_rd_u64(buf_va + 8u64) ?? 0u64
+    let flags = guest_rd_u32(buf_va + 16u64) ?? 0u32
+    let cname_va = guest_rd_u64(buf_va + 24u64) ?? 0u64
+    let bname_va = guest_rd_u64(buf_va + 32u64) ?? 0u64
+    let fs_va = guest_rd_u64(buf_va + 40u64) ?? 0u64
+    let fp_va = guest_rd_u64(buf_va + 48u64) ?? 0u64
+
+    let .Ok(opt_fp) = rpl_read_opt_rel_path(fp_va) else {
+        rpl_set_parm_err(err_parm_va, PROFILE_PARM_FIT_PERSONAL)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(opt_fs) = rpl_read_opt_rel_path(fs_va) else {
+        rpl_set_parm_err(err_parm_va, PROFILE_PARM_FIT_SHARED)
+        return ERROR_INVALID_PARAMETER
+    }
+    let opt_boot: Option<str> = if bname_va == 0u64 {
+        .None
+    } else {
+        let .Some(b) = rpl_read_record_name(bname_va, RPL_MAX_BOOT_NAME_LEN) else {
+            rpl_set_parm_err(err_parm_va, PROFILE_PARM_BOOT_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(move b)
+    }
+    let .Some(config_name) = rpl_read_record_name(cname_va, RPL_MAX_CONFIG_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, PROFILE_PARM_CONFIG_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    if flags != 0u32 {
+        rpl_set_parm_err(err_parm_va, PROFILE_PARM_FLAGS)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(comment) = rpl_read_opt_comment(comment_va) else {
+        rpl_set_parm_err(err_parm_va, PROFILE_PARM_COMMENT)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(profile_name) = rpl_read_record_name(pname_va, RPL_MAX_PROFILE_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, PROFILE_PARM_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(cidx) = rpl_find_config(st, config_name) else { return NERR_RPL_CONFIG_NOT_FOUND }
+    let cfg = rpl_clone_config(st.rpl_configs[cidx])
+    if rpl_find_profile(st, profile_name).is_some() { return NERR_RPL_PROFILE_NAME_UNAVAILABLE }
+    let boot_name = opt_boot.unwrap_or(cfg.boot_name)
+    let fit_shared = match opt_fs {
+        .Some(p) => move p
+        .None => match rpl_ensure_fit_ext(cfg.fit_shared) {
+            .Ok(p) => move p
+            .Err(code) => return code
+        }
+    }
+    let fit_personal = match opt_fp {
+        .Some(p) => move p
+        .None => match rpl_ensure_fit_ext(cfg.fit_personal) {
+            .Ok(p) => move p
+            .Err(code) => return code
+        }
+    }
+    if st.rpl_profiles.len() >= MAX_RPL_RECORDS { return ERROR_NOT_ENOUGH_MEMORY }
+    st.rpl_profiles.push(RplProfileRecord {
+        profile_name
+        profile_comment: move comment
+        flags: 0u32
+        config_name: cfg.config_name
+        boot_name
+        fit_shared
+        fit_personal
+    })
+    NERR_SUCCESS
+}
+
+/// `NetRplProfileClone(ServerHandle, SourceProfileName, TargetProfileName, TargetProfileComment)`.
+pub fn op_net_rpl_profile_clone(
+    mut st: NetApi32BState,
+    handle: u64,
+    src_va: u64,
+    dst_va: u64,
+    comment_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    let .Some(src_name) = rpl_read_record_name(src_va, RPL_MAX_PROFILE_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    let .Some(dst_name) = rpl_read_record_name(dst_va, RPL_MAX_PROFILE_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    let .Ok(comment) = rpl_read_opt_comment(comment_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(sidx) = rpl_find_profile(st, src_name) else { return NERR_RPL_PROFILE_NOT_FOUND }
+    if rpl_find_profile(st, dst_name).is_some() { return NERR_RPL_PROFILE_NAME_UNAVAILABLE }
+    if st.rpl_profiles.len() >= MAX_RPL_RECORDS { return ERROR_NOT_ENOUGH_MEMORY }
+    let cloned = rpl_clone_profile(st.rpl_profiles[sidx])
+    cloned.profile_name = dst_name
+    cloned.profile_comment = move comment
+    st.rpl_profiles.push(move cloned)
+    NERR_SUCCESS
+}
+
+/// `NetRplProfileDel(ServerHandle, ProfileName)`.
+pub fn op_net_rpl_profile_del(mut st: NetApi32BState, handle: u64, name_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    let .Some(name) = rpl_read_record_name(name_va, RPL_MAX_PROFILE_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    for i in 0u64..st.rpl_wkstas.len() {
+        if ascii_eq_ci(st.rpl_wkstas[i].profile_name, name) { return NERR_RPL_PROFILE_NOT_EMPTY }
+    }
+    if rpl_find_profile(st, name).is_none() { return NERR_RPL_PROFILE_NOT_FOUND }
+    let kept: Vec<RplProfileRecord> = []
+    for i in 0u64..st.rpl_profiles.len() {
+        if !ascii_eq_ci(st.rpl_profiles[i].profile_name, name) {
+            kept.push(rpl_clone_profile(st.rpl_profiles[i]))
+        }
+    }
+    st.rpl_profiles = move kept
+    NERR_SUCCESS
+}
+
+/// `NetRplProfileEnum(ServerHandle, AdapterName, Level, BufPtr, PrefMaxLen, EntriesRead, TotalEntries, ResumeHandle)`.
+pub fn op_net_rpl_profile_enum(
+    mut st: NetApi32BState,
+    handle: u64,
+    adapter_va: u64,
+    level: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if rpl_profile_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    let vendor_filter: Option<str> = if adapter_va == 0u64 {
+        .None
+    } else {
+        let .Some(id) = rpl_read_hex_id(adapter_va, RPL_ADAPTER_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+        .Some(id[0u64..RPL_VENDOR_NAME_LEN].clone())
+    }
+    let rows: Vec<RplProfileRecord> = []
+    for i in 0u64..st.rpl_profiles.len() {
+        let keep = match vendor_filter {
+            .None => true
+            .Some(v) => rpl_has_boot_for_vendor(st, st.rpl_profiles[i].boot_name, v)
+        }
+        if keep { rows.push(rpl_clone_profile(st.rpl_profiles[i])) }
+    }
+    let eff_start = if start < rows.len() { start } else { rows.len() }
+    let rem = rows.len() - eff_start
+    match rpl_pack_profiles(mut st, rows.view_of(), eff_start, level, prefmaxlen) {
+        .Ok((ptr, cnt)) => rpl_finish_enum(ptr, cnt, start, rem, bufptr_va, entries_va, total_va, resume_va)
+        .Err(code) => code
+    }
+}
+
+/// `NetRplProfileGetInfo(ServerHandle, ProfileName, Level, BufPtr)`.
+pub fn op_net_rpl_profile_get_info(
+    mut st: NetApi32BState,
+    handle: u64,
+    name_va: u64,
+    level: u32,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if rpl_profile_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    let .Some(name) = rpl_read_record_name(name_va, RPL_MAX_PROFILE_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    let .Some(idx) = rpl_find_profile(st, name) else { return NERR_RPL_PROFILE_NOT_FOUND }
+    let rows: Vec<RplProfileRecord> = []
+    rows.push(rpl_clone_profile(st.rpl_profiles[idx]))
+    match rpl_pack_profiles(mut st, rows.view_of(), 0u64, level, MAX_PREFERRED_LENGTH) {
+        .Ok((ptr, _)) => {
+            let _ = guest_wr_u64(bufptr_va, ptr)
+            NERR_SUCCESS
+        }
+        .Err(code) => code
+    }
+}
+
+/// `NetRplProfileSetInfo(ServerHandle, ProfileName, Level, Buf, ErrorParameter)`.
+pub fn op_net_rpl_profile_set_info(
+    mut st: NetApi32BState,
+    handle: u64,
+    name_va: u64,
+    level: u32,
+    buf_va: u64,
+    err_parm_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    let width = match rpl_profile_width(level) {
+        .Ok(w) => w
+        .Err(code) => return code
+    }
+    let .Some(lookup) = rpl_read_record_name(name_va, RPL_MAX_PROFILE_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    if buf_va == 0u64 || !readable(buf_va, width, 1u64) { return ERROR_INVALID_PARAMETER }
+    let new_name_va = guest_rd_u64(buf_va) ?? 0u64
+    let comment_va = guest_rd_u64(buf_va + 8u64) ?? 0u64
+    let flags_opt: Option<u32> = if level >= 1u32 { .Some(guest_rd_u32(buf_va + 16u64) ?? 0u32) } else { .None }
+    let config_va = if level == 2u32 { guest_rd_u64(buf_va + 24u64) ?? 0u64 } else { 0u64 }
+    let boot_va = if level == 2u32 { guest_rd_u64(buf_va + 32u64) ?? 0u64 } else { 0u64 }
+    let fs_va = if level == 2u32 { guest_rd_u64(buf_va + 40u64) ?? 0u64 } else { 0u64 }
+    let fp_va = if level == 2u32 { guest_rd_u64(buf_va + 48u64) ?? 0u64 } else { 0u64 }
+
+    let .Ok(new_fp) = rpl_read_opt_rel_path(fp_va) else {
+        rpl_set_parm_err(err_parm_va, PROFILE_PARM_FIT_PERSONAL)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(new_fs) = rpl_read_opt_rel_path(fs_va) else {
+        rpl_set_parm_err(err_parm_va, PROFILE_PARM_FIT_SHARED)
+        return ERROR_INVALID_PARAMETER
+    }
+    let new_boot: Option<str> = if boot_va == 0u64 {
+        .None
+    } else {
+        let .Some(b) = rpl_read_record_name(boot_va, RPL_MAX_BOOT_NAME_LEN) else {
+            rpl_set_parm_err(err_parm_va, PROFILE_PARM_BOOT_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(move b)
+    }
+    let new_config: Option<str> = if config_va == 0u64 {
+        .None
+    } else {
+        let .Some(c) = rpl_read_record_name(config_va, RPL_MAX_CONFIG_NAME_LEN) else {
+            rpl_set_parm_err(err_parm_va, PROFILE_PARM_CONFIG_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(move c)
+    }
+    if flags_opt is .Some(f) {
+        if f != 0u32 && f != PROFILE_FLAGS_DISK_TRUE && f != PROFILE_FLAGS_DISK_FALSE {
+            rpl_set_parm_err(err_parm_va, PROFILE_PARM_FLAGS)
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let .Ok(new_comment) = rpl_read_opt_comment(comment_va) else {
+        rpl_set_parm_err(err_parm_va, PROFILE_PARM_COMMENT)
+        return ERROR_INVALID_PARAMETER
+    }
+    if new_name_va != 0u64 {
+        let ok = match rpl_read_record_name(new_name_va, RPL_MAX_PROFILE_NAME_LEN) {
+            .Some(n) => ascii_eq_ci(n, lookup)
+            .None => false
+        }
+        if !ok {
+            rpl_set_parm_err(err_parm_va, PROFILE_PARM_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let .Some(idx) = rpl_find_profile(st, lookup) else { return NERR_RPL_PROFILE_NOT_FOUND }
+    if new_config is .Some(cfg_name) {
+        if !ascii_eq_ci(cfg_name, st.rpl_profiles[idx].config_name) {
+            rpl_set_parm_err(err_parm_va, PROFILE_PARM_CONFIG_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let prof = rpl_clone_profile(st.rpl_profiles[idx])
+    if new_comment is .Some(c) { prof.profile_comment = .Some(move c) }
+    if new_boot is .Some(b) { prof.boot_name = move b }
+    if new_fs is .Some(s) { prof.fit_shared = move s }
+    if new_fp is .Some(p) { prof.fit_personal = move p }
+    st.rpl_profiles[idx] = move prof
+    NERR_SUCCESS
+}
+
+// Workstations
+
+/// `NetRplWkstaAdd(ServerHandle, Level, Buf, ErrorParameter)`.
+pub fn op_net_rpl_wksta_add(
+    mut st: NetApi32BState,
+    handle: u64,
+    level: u32,
+    buf_va: u64,
+    err_parm_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if level != 2u32 { return ERROR_INVALID_LEVEL }
+    if buf_va == 0u64 || !readable(buf_va, 72u64, 1u64) { return ERROR_INVALID_PARAMETER }
+    let wname_va = guest_rd_u64(buf_va) ?? 0u64
+    let comment_va = guest_rd_u64(buf_va + 8u64) ?? 0u64
+    let flags = guest_rd_u32(buf_va + 16u64) ?? 0u32
+    let pname_va = guest_rd_u64(buf_va + 24u64) ?? 0u64
+    let bname_va = guest_rd_u64(buf_va + 32u64) ?? 0u64
+    let fit_va = guest_rd_u64(buf_va + 40u64) ?? 0u64
+    let aname_va = guest_rd_u64(buf_va + 48u64) ?? 0u64
+    let ip = guest_rd_u32(buf_va + 56u64) ?? 0u32
+    let mask = guest_rd_u32(buf_va + 60u64) ?? 0u32
+    let gw = guest_rd_u32(buf_va + 64u64) ?? 0u32
+
+    let .Some(adapter_name) = rpl_read_hex_id(aname_va, RPL_ADAPTER_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, WKSTA_PARM_ADAPTER_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(profile_name) = rpl_read_record_name(pname_va, RPL_MAX_PROFILE_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, WKSTA_PARM_PROFILE_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    if !rpl_valid_wksta_add_flags(flags) {
+        rpl_set_parm_err(err_parm_va, WKSTA_PARM_FLAGS)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(comment) = rpl_read_opt_comment(comment_va) else {
+        rpl_set_parm_err(err_parm_va, WKSTA_PARM_COMMENT)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(wksta_name) = rpl_read_record_name(wname_va, RPL_MAX_WKSTA_NAME_LEN) else {
+        rpl_set_parm_err(err_parm_va, WKSTA_PARM_NAME)
+        return ERROR_INVALID_PARAMETER
+    }
+    let opt_boot: Option<str> = if bname_va == 0u64 {
+        .None
+    } else {
+        let .Some(b) = rpl_read_record_name(bname_va, RPL_MAX_BOOT_NAME_LEN) else {
+            rpl_set_parm_err(err_parm_va, WKSTA_PARM_BOOT_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(move b)
+    }
+    let .Ok(opt_fit) = rpl_read_opt_rel_path(fit_va) else {
+        rpl_set_parm_err(err_parm_va, WKSTA_PARM_FIT_FILE)
+        return ERROR_INVALID_PARAMETER
+    }
+    if rpl_find_wksta(st, wksta_name).is_some() { return NERR_RPL_WKSTA_NAME_UNAVAILABLE }
+    if rpl_adapter_in_use(st, adapter_name, .None) { return NERR_RPL_ADAPTER_NAME_UNAVAILABLE }
+    let .Some(pidx) = rpl_find_profile(st, profile_name) else { return NERR_RPL_PROFILE_NOT_FOUND }
+    let profile = rpl_clone_profile(st.rpl_profiles[pidx])
+    let vendor_prefix = adapter_name[0u64..RPL_VENDOR_NAME_LEN].clone()
+    let boot_name = opt_boot.unwrap_or(profile.boot_name)
+    if !rpl_has_boot_for_vendor(st, boot_name, vendor_prefix) { return NERR_RPL_INCOMPATIBLE_PROFILE }
+    let fit_file = match opt_fit {
+        .Some(f) => move f
+        .None => if (flags & WKSTA_FLAGS_MASK_SHARING) == WKSTA_FLAGS_SHARING_TRUE {
+            profile.fit_shared
+        } else {
+            profile.fit_personal
+        }
+    }
+    if st.rpl_wkstas.len() >= MAX_RPL_RECORDS { return ERROR_NOT_ENOUGH_MEMORY }
+    st.rpl_wkstas.push(RplWkstaRecord {
+        wksta_name
+        wksta_comment: move comment
+        flags
+        profile_name: profile.profile_name
+        boot_name
+        fit_file
+        adapter_name
+        tcpip_address: ip
+        tcpip_subnet: mask
+        tcpip_gateway: gw
+    })
+    NERR_SUCCESS
+}
+
+/// `NetRplWkstaClone(ServerHandle, SourceWkstaName, TargetWkstaName, TargetWkstaComment, TargetAdapterName, TargetTcpIpAddress)`.
+pub fn op_net_rpl_wksta_clone(
+    mut st: NetApi32BState,
+    handle: u64,
+    src_va: u64,
+    dst_va: u64,
+    comment_va: u64,
+    adapter_va: u64,
+    tcpip_addr: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    let .Some(src_name) = rpl_read_record_name(src_va, RPL_MAX_WKSTA_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    let .Some(dst_name) = rpl_read_record_name(dst_va, RPL_MAX_WKSTA_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    let .Some(dst_adapter) = rpl_read_hex_id(adapter_va, RPL_ADAPTER_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    let .Ok(comment) = rpl_read_opt_comment(comment_va) else { return ERROR_INVALID_PARAMETER }
+    if rpl_find_wksta(st, dst_name).is_some() { return NERR_RPL_WKSTA_NAME_UNAVAILABLE }
+    if rpl_adapter_in_use(st, dst_adapter, .None) { return NERR_RPL_ADAPTER_NAME_UNAVAILABLE }
+    let .Some(sidx) = rpl_find_wksta(st, src_name) else { return NERR_RPL_WKSTA_NOT_FOUND }
+    let cloned = rpl_clone_wksta(st.rpl_wkstas[sidx])
+    let .Some(pidx) = rpl_find_profile(st, cloned.profile_name) else { return NERR_RPL_PROFILE_NOT_FOUND }
+    let p_boot = st.rpl_profiles[pidx].boot_name.clone()
+    let vendor_prefix = dst_adapter[0u64..RPL_VENDOR_NAME_LEN].clone()
+    if !rpl_has_boot_for_vendor(st, p_boot, vendor_prefix) { return NERR_RPL_INCOMPATIBLE_PROFILE }
+    if st.rpl_wkstas.len() >= MAX_RPL_RECORDS { return ERROR_NOT_ENOUGH_MEMORY }
+    cloned.wksta_name = dst_name
+    cloned.wksta_comment = move comment
+    cloned.adapter_name = dst_adapter
+    cloned.tcpip_address = tcpip_addr
+    st.rpl_wkstas.push(move cloned)
+    NERR_SUCCESS
+}
+
+/// `NetRplWkstaDel(ServerHandle, WkstaName)`.
+pub fn op_net_rpl_wksta_del(mut st: NetApi32BState, handle: u64, name_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    let .Some(name) = rpl_read_record_name(name_va, RPL_MAX_WKSTA_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    let kept: Vec<RplWkstaRecord> = []
+    for i in 0u64..st.rpl_wkstas.len() {
+        if !ascii_eq_ci(st.rpl_wkstas[i].wksta_name, name) {
+            kept.push(rpl_clone_wksta(st.rpl_wkstas[i]))
+        }
+    }
+    if kept.len() == st.rpl_wkstas.len() { return NERR_RPL_WKSTA_NOT_FOUND }
+    st.rpl_wkstas = move kept
+    NERR_SUCCESS
+}
+
+/// `NetRplWkstaEnum(ServerHandle, ProfileName, Level, BufPtr, PrefMaxLen, EntriesRead, TotalEntries, ResumeHandle)`.
+pub fn op_net_rpl_wksta_enum(
+    mut st: NetApi32BState,
+    handle: u64,
+    profile_va: u64,
+    level: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if rpl_wksta_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    let prof_filter: Option<str> = if profile_va == 0u64 {
+        .None
+    } else {
+        let .Some(n) = rpl_read_record_name(profile_va, RPL_MAX_PROFILE_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+        .Some(move n)
+    }
+    let rows: Vec<RplWkstaRecord> = []
+    for i in 0u64..st.rpl_wkstas.len() {
+        let keep = match prof_filter {
+            .None => true
+            .Some(p) => ascii_eq_ci(st.rpl_wkstas[i].profile_name, p)
+        }
+        if keep { rows.push(rpl_clone_wksta(st.rpl_wkstas[i])) }
+    }
+    let eff_start = if start < rows.len() { start } else { rows.len() }
+    let rem = rows.len() - eff_start
+    match rpl_pack_wkstas(mut st, rows.view_of(), eff_start, level, prefmaxlen) {
+        .Ok((ptr, cnt)) => rpl_finish_enum(ptr, cnt, start, rem, bufptr_va, entries_va, total_va, resume_va)
+        .Err(code) => code
+    }
+}
+
+/// `NetRplWkstaGetInfo(ServerHandle, WkstaName, Level, BufPtr)`.
+pub fn op_net_rpl_wksta_get_info(
+    mut st: NetApi32BState,
+    handle: u64,
+    name_va: u64,
+    level: u32,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    if rpl_wksta_width(level).is_err() { return ERROR_INVALID_LEVEL }
+    let .Some(name) = rpl_read_record_name(name_va, RPL_MAX_WKSTA_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    let .Some(idx) = rpl_find_wksta(st, name) else { return NERR_RPL_WKSTA_NOT_FOUND }
+    let rows: Vec<RplWkstaRecord> = []
+    rows.push(rpl_clone_wksta(st.rpl_wkstas[idx]))
+    match rpl_pack_wkstas(mut st, rows.view_of(), 0u64, level, MAX_PREFERRED_LENGTH) {
+        .Ok((ptr, _)) => {
+            let _ = guest_wr_u64(bufptr_va, ptr)
+            NERR_SUCCESS
+        }
+        .Err(code) => code
+    }
+}
+
+/// `NetRplWkstaSetInfo(ServerHandle, WkstaName, Level, Buf, ErrorParameter)`.
+pub fn op_net_rpl_wksta_set_info(
+    mut st: NetApi32BState,
+    handle: u64,
+    name_va: u64,
+    level: u32,
+    buf_va: u64,
+    err_parm_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
+    if rpl_check_handle(st, handle) is .Err(code) { return code }
+    let width = match rpl_wksta_width(level) {
+        .Ok(w) => w
+        .Err(code) => return code
+    }
+    let .Some(lookup) = rpl_read_record_name(name_va, RPL_MAX_WKSTA_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
+    if buf_va == 0u64 || !readable(buf_va, width, 1u64) { return ERROR_INVALID_PARAMETER }
+    let new_name_va = guest_rd_u64(buf_va) ?? 0u64
+    let comment_va = guest_rd_u64(buf_va + 8u64) ?? 0u64
+    let flags_opt: Option<u32> = if level >= 1u32 { .Some(guest_rd_u32(buf_va + 16u64) ?? 0u32) } else { .None }
+    let profile_va = if level >= 1u32 { guest_rd_u64(buf_va + 24u64) ?? 0u64 } else { 0u64 }
+    let boot_va = if level == 2u32 { guest_rd_u64(buf_va + 32u64) ?? 0u64 } else { 0u64 }
+    let fit_va = if level == 2u32 { guest_rd_u64(buf_va + 40u64) ?? 0u64 } else { 0u64 }
+    let adapter_va = if level == 2u32 { guest_rd_u64(buf_va + 48u64) ?? 0u64 } else { 0u64 }
+    let has_tcpip = level == 2u32
+    let ip = if has_tcpip { guest_rd_u32(buf_va + 56u64) ?? 0u32 } else { 0u32 }
+    let mask = if has_tcpip { guest_rd_u32(buf_va + 60u64) ?? 0u32 } else { 0u32 }
+    let gw = if has_tcpip { guest_rd_u32(buf_va + 64u64) ?? 0u32 } else { 0u32 }
+
+    let .Ok(new_fit) = rpl_read_opt_rel_path(fit_va) else {
+        rpl_set_parm_err(err_parm_va, WKSTA_PARM_FIT_FILE)
+        return ERROR_INVALID_PARAMETER
+    }
+    let new_adapter: Option<str> = if adapter_va == 0u64 {
+        .None
+    } else {
+        let .Some(a) = rpl_read_hex_id(adapter_va, RPL_ADAPTER_NAME_LEN) else {
+            rpl_set_parm_err(err_parm_va, WKSTA_PARM_ADAPTER_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(move a)
+    }
+    let new_boot: Option<str> = if boot_va == 0u64 {
+        .None
+    } else {
+        let .Some(b) = rpl_read_record_name(boot_va, RPL_MAX_BOOT_NAME_LEN) else {
+            rpl_set_parm_err(err_parm_va, WKSTA_PARM_BOOT_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(move b)
+    }
+    let new_profile: Option<str> = if profile_va == 0u64 {
+        .None
+    } else {
+        let .Some(p) = rpl_read_record_name(profile_va, RPL_MAX_PROFILE_NAME_LEN) else {
+            rpl_set_parm_err(err_parm_va, WKSTA_PARM_PROFILE_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(move p)
+    }
+    if flags_opt is .Some(f) {
+        if !rpl_valid_wksta_set_flags(f) {
+            rpl_set_parm_err(err_parm_va, WKSTA_PARM_FLAGS)
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let .Ok(new_comment) = rpl_read_opt_comment(comment_va) else {
+        rpl_set_parm_err(err_parm_va, WKSTA_PARM_COMMENT)
+        return ERROR_INVALID_PARAMETER
+    }
+    let new_name: Option<str> = if new_name_va == 0u64 {
+        .None
+    } else {
+        let .Some(n) = rpl_read_record_name(new_name_va, RPL_MAX_WKSTA_NAME_LEN) else {
+            rpl_set_parm_err(err_parm_va, WKSTA_PARM_NAME)
+            return ERROR_INVALID_PARAMETER
+        }
+        .Some(move n)
+    }
+    let .Some(idx) = rpl_find_wksta(st, lookup) else { return NERR_RPL_WKSTA_NOT_FOUND }
+    let existing = rpl_clone_wksta(st.rpl_wkstas[idx])
+    let updated = rpl_clone_wksta(existing)
+
+    if new_name is .Some(renamed) {
+        if !ascii_eq_ci(renamed, existing.wksta_name) {
+            if rpl_find_wksta(st, renamed).is_some() { return NERR_RPL_WKSTA_NAME_UNAVAILABLE }
+            updated.wksta_name = move renamed
+        }
+    }
+    if new_comment is .Some(c) { updated.wksta_comment = .Some(move c) }
+    if flags_opt is .Some(f) { updated.flags = rpl_merge_wksta_flags(existing.flags, f) }
+    let had_new_adapter = new_adapter.is_some()
+    if new_adapter is .Some(a) {
+        if rpl_adapter_in_use(st, a, .Some(idx)) { return NERR_RPL_ADAPTER_NAME_UNAVAILABLE }
+        updated.adapter_name = move a
+    }
+    let profile_changed = match new_profile {
+        .Some(p) => !ascii_eq_ci(p, existing.profile_name)
+        .None => false
+    }
+    let sharing_changed = (updated.flags & WKSTA_FLAGS_MASK_SHARING) != (existing.flags & WKSTA_FLAGS_MASK_SHARING)
+    if profile_changed || sharing_changed {
+        let target_prof = if profile_changed {
+            match new_profile {
+                .Some(p) => p.clone()
+                .None => existing.profile_name.clone()
+            }
+        } else {
+            existing.profile_name.clone()
+        }
+        let .Some(pidx) = rpl_find_profile(st, target_prof) else { return NERR_RPL_PROFILE_NOT_FOUND }
+        let prof = rpl_clone_profile(st.rpl_profiles[pidx])
+        updated.profile_name = prof.profile_name
+        if profile_changed && new_boot.is_none() { updated.boot_name = prof.boot_name }
+        if new_fit.is_none() {
+            updated.fit_file = if (updated.flags & WKSTA_FLAGS_MASK_SHARING) == WKSTA_FLAGS_SHARING_TRUE {
+                prof.fit_shared
+            } else {
+                prof.fit_personal
+            }
+        }
+    }
+    let had_new_boot = new_boot.is_some()
+    if new_boot is .Some(b) { updated.boot_name = move b }
+    if new_fit is .Some(f) { updated.fit_file = move f }
+    if profile_changed || had_new_adapter || had_new_boot {
+        let vendor_prefix = updated.adapter_name[0u64..RPL_VENDOR_NAME_LEN].clone()
+        if !rpl_has_boot_for_vendor(st, updated.boot_name, vendor_prefix) {
+            return NERR_RPL_INCOMPATIBLE_PROFILE
+        }
+    }
+    if has_tcpip {
+        updated.tcpip_address = ip
+        updated.tcpip_subnet = mask
+        updated.tcpip_gateway = gw
+    }
+    st.rpl_wkstas[idx] = move updated
+    NERR_SUCCESS
+}

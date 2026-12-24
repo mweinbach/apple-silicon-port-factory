@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/legacy_log.rs (error & audit logs).
+// References: MinGW-w64 public-domain `lmerrlog.h`, `lmaudit.h`, `lmerr.h`, and
+// Wine 12.0-rc2 dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Bounded process-local LAN Manager error log and audit log APIs
+/// (`NetErrorLogWrite`, `NetErrorLogRead`, `NetErrorLogClear`,
+/// `NetAuditWrite`, `NetAuditRead`, `NetAuditClear`).
+namespace win32_netapi32_b
+
+priv const NERR_LOG_OVERFLOW: u32 = 2377u32
+priv const NERR_LOG_FILE_CHANGED: u32 = 2378u32
+priv const NERR_INVALID_LOG_SEEK: u32 = 2440u32
+
+priv const LOGFLAGS_BACKWARD: u32 = 1u32
+priv const LOGFLAGS_SEEK: u32 = 2u32
+priv const LOGFLAGS_VALID_MASK: u32 = 3u32
+
+priv const MAX_LOG_RECORDS: u64 = 4096u64
+priv const MAX_LOG_BYTES: u64 = 4_194_304u64
+priv const MAX_RECORD_DATA_BYTES: u32 = 65_536u32
+priv const MAX_ERROR_STRINGS: u32 = 64u32
+priv const MAX_ERROR_STRING_UNITS: u64 = 16_384u64
+
+priv const HLOG_SIZE: u64 = 16u64
+priv const ERROR_LOG_SIZE: u64 = 48u64
+priv const AUDIT_ENTRY_SIZE: u64 = 24u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct HLog {
+    time: u32 = 0u32
+    last_flags: u32 = 0u32
+    offset: u32 = 0u32
+    rec_offset: u32 = 0u32
+}
+
+priv struct ErrorLogRecord {
+    time: u32
+    error: u32
+    component: str
+    strings_utf16: Vec<u16>
+    strcount: u32
+    data: Vec<u8>
+}
+
+priv struct AuditRecord {
+    time: u32
+    audit_type: u32
+    data: Vec<u8>
+}
+
+priv fn next_nonzero_epoch(cur: u32) -> u32 {
+    let n = wrap_add_u32(cur, 1u32)
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn rd_hlog(va: u64) -> HLog needs { port_guest_mem.GuestMemSys } {
+    HLog {
+        time: guest_rd_u32(va) ?? 0u32
+        last_flags: guest_rd_u32(va + 4u64) ?? 0u32
+        offset: guest_rd_u32(va + 8u64) ?? 0u32
+        rec_offset: guest_rd_u32(va + 12u64) ?? 0u32
+    }
+}
+
+priv fn wr_hlog(va: u64, h: HLog) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(va, h.time)
+    let _ = guest_wr_u32(va + 4u64, h.last_flags)
+    let _ = guest_wr_u32(va + 8u64, h.offset)
+    let _ = guest_wr_u32(va + 12u64, h.rec_offset)
+}
+
+priv fn resolve_log_traversal(
+    hlog: HLog,
+    offset: u32,
+    offsetflag: u32,
+    epoch: u32,
+    len: u64,
+) -> Result<(Vec<u64>, bool), u32> {
+    if (offsetflag & not32(LOGFLAGS_VALID_MASK)) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let backward = (offsetflag & LOGFLAGS_BACKWARD) != 0u32
+    let seek = (offsetflag & LOGFLAGS_SEEK) != 0u32
+    let fresh = hlog.time == 0u32
+        && ((hlog.offset == std.u32.MAX && hlog.rec_offset == std.u32.MAX)
+            || (hlog.offset == 0u32 && hlog.rec_offset == 0u32))
+    let indices: Vec<u64> = []
+    if seek {
+        let idx = offset.to_u64()
+        if len == 0u64 {
+            if idx != 0u64 { return .Err(NERR_INVALID_LOG_SEEK) }
+        } else if idx >= len {
+            return .Err(NERR_INVALID_LOG_SEEK)
+        } else if backward {
+            let k = idx + 1u64
+            while k > 0u64 {
+                k -= 1u64
+                indices.push(k)
+            }
+        } else {
+            for k in idx..len { indices.push(k) }
+        }
+    } else if fresh {
+        if backward {
+            let k = len
+            while k > 0u64 {
+                k -= 1u64
+                indices.push(k)
+            }
+        } else {
+            for k in 0u64..len { indices.push(k) }
+        }
+    } else {
+        if hlog.time != epoch { return .Err(NERR_LOG_FILE_CHANGED) }
+        let pos = hlog.rec_offset.to_u64()
+        if pos > len { return .Err(NERR_LOG_FILE_CHANGED) }
+        if backward {
+            let k = pos
+            while k > 0u64 {
+                k -= 1u64
+                indices.push(k)
+            }
+        } else {
+            for k in pos..len { indices.push(k) }
+        }
+    }
+    .Ok((move indices, backward))
+}
+
+priv fn next_rec_offset_after_read(indices: [u64], read_count: u64, backward: bool, len: u64) -> u32 {
+    if read_count == 0u64 {
+        return if backward { 0u32 } else { len.to_u32() }
+    }
+    let last_idx = indices[read_count - 1u64]
+    if backward { last_idx.to_u32() } else { (last_idx + 1u64).to_u32() }
+}
+
+priv fn errlog_clone(r: ErrorLogRecord) -> ErrorLogRecord {
+    ErrorLogRecord {
+        time: r.time
+        error: r.error
+        component: r.component.clone()
+        strings_utf16: clone_u16_vec(r.strings_utf16.view_of())
+        strcount: r.strcount
+        data: clone_u8_vec(r.data.view_of())
+    }
+}
+
+priv fn errlog_packed_size(r: ErrorLogRecord) -> Option<u64> {
+    let comp_bytes = wstr_bytes(r.component)
+    let .Some(su1) = checked_add64(r.strings_utf16.len(), 1u64) else { return .None }
+    let .Some(text_bytes) = checked_mul64(su1, 2u64) else { return .None }
+    let .Some(a) = checked_add64(ERROR_LOG_SIZE, comp_bytes) else { return .None }
+    let .Some(b) = checked_add64(a, text_bytes) else { return .None }
+    let .Some(c) = checked_add64(b, r.data.len()) else { return .None }
+    let .Some(d) = checked_add64(c, 4u64) else { return .None }
+    align_up64(d, 8u64)
+}
+
+priv fn errlog_write_into(r: ErrorLogRecord, base_va: u64, offset: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let .Some(rec_len) = errlog_packed_size(r) else { return .None }
+    if rec_len > std.u32.MAX.to_u64() { return .None }
+    let rec_len_dw = rec_len.to_u32()
+    let rec_base = base_va + offset
+    let cur = ERROR_LOG_SIZE
+
+    let name_va = rec_base + cur
+    let comp_enc = win32_rt_base.utf8_to_utf16le_z(r.component)
+    let _ = guest_wr_bytes(name_va, comp_enc.view_of())
+    cur += comp_enc.len()
+
+    let text_va = rec_base + cur
+    let tbuf = std.bytes.Bytes.with_capacity((r.strings_utf16.len() + 1u64) * 2u64)
+    for i in 0u64..r.strings_utf16.len() { tbuf.push_u16_le(r.strings_utf16[i]) }
+    tbuf.push_u16_le(0u16)
+    let _ = guest_wr_bytes(text_va, tbuf.view_of())
+    cur += tbuf.len()
+
+    let data_va = if r.data.is_empty() {
+        0u64
+    } else {
+        let p = rec_base + cur
+        let _ = guest_wr_bytes(p, r.data.view_of())
+        p
+    }
+    let _ = guest_wr_u32(rec_base, rec_len_dw)
+    let _ = guest_wr_u32(rec_base + 4u64, 0u32)
+    let _ = guest_wr_u32(rec_base + 8u64, r.time)
+    let _ = guest_wr_u32(rec_base + 12u64, r.error)
+    let _ = guest_wr_u64(rec_base + 16u64, name_va)
+    let _ = guest_wr_u64(rec_base + 24u64, text_va)
+    let _ = guest_wr_u64(rec_base + 32u64, data_va)
+    let _ = guest_wr_u32(rec_base + 40u64, r.data.len().to_u32())
+    let _ = guest_wr_u32(rec_base + 44u64, r.strcount)
+    let _ = guest_wr_u32(rec_base + rec_len - 4u64, rec_len_dw)
+    .Some(rec_len)
+}
+
+priv fn read_error_log_strings(msgbuf_va: u64, strcount: u32) -> Result<Vec<u16>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if strcount == 0u32 { return .Ok([]) }
+    if strcount > MAX_ERROR_STRINGS || msgbuf_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let out: Vec<u16> = []
+    let cur = msgbuf_va
+    for _ in 0u32..strcount {
+        loop () {
+            if out.len() >= MAX_ERROR_STRING_UNITS { return .Err(ERROR_INVALID_PARAMETER) }
+            if !readable(cur, 2u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
+            let .Some(u) = guest_rd_u16(cur) else { return .Err(ERROR_INVALID_PARAMETER) }
+            let .Some(next) = checked_add64(cur, 2u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+            cur = next
+            out.push(u)
+            if u == 0u16 { break }
+            continue()
+        }
+    }
+    .Ok(move out)
+}
+
+/// `NetErrorLogWrite(Reserved1, Code, Component, Buffer, NumBytes, MsgBuf, StrCount, Reserved2)`.
+pub fn op_net_error_log_write(
+    mut st: NetApi32BState,
+    reserved1: u64,
+    code: u32,
+    comp_va: u64,
+    buf_va: u64,
+    numbytes: u32,
+    msgbuf_va: u64,
+    strcount: u32,
+    reserved2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if reserved1 != 0u64 || reserved2 != 0u64 || comp_va == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if numbytes > MAX_RECORD_DATA_BYTES || (numbytes > 0u32 && buf_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(comp) = guest_string(comp_va, true) else { return ERROR_INVALID_PARAMETER }
+    if comp.is_empty() || wstr_len(comp) > 256u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(data) = guest_rd_bytes_checked(buf_va, numbytes) else { return ERROR_INVALID_PARAMETER }
+    let strings_utf16 = match read_error_log_strings(msgbuf_va, strcount) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let rec = ErrorLogRecord {
+        time: NetApi32BHost.now_unix_secs()
+        error: code
+        component: comp
+        strings_utf16: move strings_utf16
+        strcount
+        data: move data
+    }
+    let .Some(packed) = errlog_packed_size(rec) else { return ERROR_NOT_ENOUGH_MEMORY }
+    if st.error_log_records.len() >= MAX_LOG_RECORDS
+        || sat_add_u64(st.error_log_bytes, packed) > MAX_LOG_BYTES
+    {
+        return NERR_LOG_OVERFLOW
+    }
+    st.error_log_bytes += packed
+    st.error_log_records.push(move rec)
+    NERR_SUCCESS
+}
+
+/// `NetErrorLogRead(Server, Reserved1, ErrLogHandle, Offset, Reserved2, Reserved3, OffsetFlag, BufPtr, PrefMaxSize, BytesRead, TotalAvailable)`.
+pub fn op_net_error_log_read(
+    mut st: NetApi32BState,
+    server_va: u64,
+    reserved1: u64,
+    hlog_va: u64,
+    offset: u32,
+    reserved2: u64,
+    reserved3: u32,
+    offsetflag: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    bytesread_va: u64,
+    totalbytes_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64)
+        || !writable(bytesread_va, 1u64, 4u64)
+        || !writable(totalbytes_va, 1u64, 4u64)
+        || !writable(hlog_va, 1u64, HLOG_SIZE)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    let _ = guest_wr_u32(bytesread_va, 0u32)
+    let _ = guest_wr_u32(totalbytes_va, 0u32)
+    if reserved1 != 0u64 || reserved2 != 0u64 || reserved3 != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if local_request(server_va) is .Err(code) { return code }
+    let hlog = rd_hlog(hlog_va)
+    let epoch = st.error_log_epoch
+    let total_len = st.error_log_records.len()
+    let (indices, backward) = match resolve_log_traversal(hlog, offset, offsetflag, epoch, total_len) {
+        .Ok(v) => v
+        .Err(code) => return code
+    }
+    let total_avail = 0u64
+    for i in 0u64..indices.len() {
+        let .Some(sz) = errlog_packed_size(st.error_log_records[indices[i]]) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let .Some(next) = checked_add64(total_avail, sz) else { return ERROR_NOT_ENOUGH_MEMORY }
+        total_avail = next
+    }
+    if total_avail > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY }
+    let total_avail_dw = total_avail.to_u32()
+    if indices.is_empty() {
+        wr_hlog(hlog_va, HLog {
+            time: epoch
+            last_flags: offsetflag & LOGFLAGS_BACKWARD
+            offset: 0u32
+            rec_offset: if backward { 0u32 } else { total_len.to_u32() }
+        })
+        return NERR_SUCCESS
+    }
+    let fit_bytes = 0u64
+    let fit_count = 0u64
+    for i in 0u64..indices.len() {
+        let sz = errlog_packed_size(st.error_log_records[indices[i]]) ?? 0u64
+        let next = fit_bytes + sz
+        if prefmaxlen != MAX_PREFERRED_LENGTH && next > prefmaxlen.to_u64() { break }
+        fit_bytes = next
+        fit_count += 1u64
+    }
+    if fit_count == 0u64 {
+        let _ = guest_wr_u32(totalbytes_va, total_avail_dw)
+        return NERR_BUF_TOO_SMALL
+    }
+    let selected: Vec<ErrorLogRecord> = Vec.with_capacity(fit_count)
+    for i in 0u64..fit_count {
+        selected.push(errlog_clone(st.error_log_records[indices[i]]))
+    }
+    let more = fit_count < indices.len()
+    let next_rec_off = next_rec_offset_after_read(indices.view_of(), fit_count, backward, total_len)
+    let pack_total_dw = fit_bytes.to_u32()
+    let p = match packer_alloc(mut st, fit_bytes, fit_bytes) {
+        .Ok(pk) => pk
+        .Err(code) => return code
+    }
+    let off = 0u64
+    for i in 0u64..selected.len() {
+        let .Some(w) = errlog_write_into(selected[i], p.base, off) else {
+            packer_abort(mut st, mut p)
+            return NERR_INTERNAL_ERROR
+        }
+        off += w
+    }
+    let status = packer_publish(mut st, mut p, bufptr_va)
+    if status != NERR_SUCCESS { return status }
+    let _ = guest_wr_u32(bytesread_va, pack_total_dw)
+    let _ = guest_wr_u32(totalbytes_va, total_avail_dw)
+    wr_hlog(hlog_va, HLog {
+        time: epoch
+        last_flags: offsetflag & LOGFLAGS_BACKWARD
+        offset: pack_total_dw
+        rec_offset: next_rec_off
+    })
+    if more { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+/// `NetErrorLogClear(Server, BackupFile, Reserved)`.
+pub fn op_net_error_log_clear(
+    mut st: NetApi32BState,
+    server_va: u64,
+    backup_va: u64,
+    reserved: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if reserved != 0u64 { return ERROR_INVALID_PARAMETER }
+    if local_request(server_va) is .Err(code) { return code }
+    let backup_opt: Option<str> = if backup_va == 0u64 {
+        .None
+    } else {
+        let .Some(p) = guest_string(backup_va, true) else { return ERROR_INVALID_PARAMETER }
+        if p.is_empty() { .None } else { .Some(move p) }
+    }
+    if backup_opt is .Some(path) {
+        let blob = std.bytes.Bytes.new()
+        blob.push_str("LMERRLOG")
+        blob.push_u32_le(st.error_log_records.len().to_u32())
+        for i in 0u64..st.error_log_records.len() {
+            let r = st.error_log_records[i]
+            let comp_u = win32_rt_base.utf8_to_utf16_units(r.component)
+            comp_u.push(0u16)
+            blob.push_u32_le(r.time)
+            blob.push_u32_le(r.error)
+            blob.push_u32_le(comp_u.len().to_u32())
+            blob.push_u32_le(r.strcount)
+            blob.push_u32_le(r.strings_utf16.len().to_u32())
+            blob.push_u32_le(r.data.len().to_u32())
+            for k in 0u64..comp_u.len() { blob.push_u16_le(comp_u[k]) }
+            for k in 0u64..r.strings_utf16.len() { blob.push_u16_le(r.strings_utf16[k]) }
+            blob.push_bytes(r.data.view_of())
+        }
+        let saved = get_last_error()
+        let res = NetApi32BHost.vfs_write_new(path, std.bytes.Bytes.into_vec(move blob))
+        set_last_error(saved)
+        if res is .Err(code) { return code }
+    }
+    st.error_log_records = []
+    st.error_log_bytes = 0u64
+    st.error_log_epoch = next_nonzero_epoch(st.error_log_epoch)
+    NERR_SUCCESS
+}
+
+// Audit log (`NetAuditWrite` / `NetAuditRead` / `NetAuditClear`)
+
+priv fn audit_clone(r: AuditRecord) -> AuditRecord {
+    AuditRecord { time: r.time, audit_type: r.audit_type, data: clone_u8_vec(r.data.view_of()) }
+}
+
+priv fn audit_packed_size(r: AuditRecord) -> Option<u64> {
+    let .Some(a) = checked_add64(AUDIT_ENTRY_SIZE, r.data.len()) else { return .None }
+    let .Some(b) = checked_add64(a, 4u64) else { return .None }
+    align_up64(b, 4u64)
+}
+
+priv fn audit_write_into(r: AuditRecord, base_va: u64, offset: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let .Some(rec_len) = audit_packed_size(r) else { return .None }
+    if rec_len > std.u32.MAX.to_u64() { return .None }
+    let rec_len_dw = rec_len.to_u32()
+    let rec_base = base_va + offset
+    let _ = guest_wr_u32(rec_base, rec_len_dw)
+    let _ = guest_wr_u32(rec_base + 4u64, 0u32)
+    let _ = guest_wr_u32(rec_base + 8u64, r.time)
+    let _ = guest_wr_u32(rec_base + 12u64, r.audit_type)
+    let _ = guest_wr_u32(rec_base + 16u64, AUDIT_ENTRY_SIZE.to_u32())
+    let _ = guest_wr_u32(rec_base + 20u64, r.data.len().to_u32())
+    if !r.data.is_empty() {
+        let _ = guest_wr_bytes(rec_base + AUDIT_ENTRY_SIZE, r.data.view_of())
+    }
+    let _ = guest_wr_u32(rec_base + rec_len - 4u64, rec_len_dw)
+    .Some(rec_len)
+}
+
+/// `NetAuditWrite(Type, Buf, NumBytes, Service, Reserved)`.
+pub fn op_net_audit_write(
+    mut st: NetApi32BState,
+    audit_type: u32,
+    buf_va: u64,
+    numbytes: u32,
+    service_va: u64,
+    reserved: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if service_va != 0u64 || reserved != 0u64 { return ERROR_INVALID_PARAMETER }
+    if numbytes > MAX_RECORD_DATA_BYTES || (numbytes > 0u32 && buf_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(data) = guest_rd_bytes_checked(buf_va, numbytes) else { return ERROR_INVALID_PARAMETER }
+    let rec = AuditRecord {
+        time: NetApi32BHost.now_unix_secs()
+        audit_type
+        data: move data
+    }
+    let .Some(packed) = audit_packed_size(rec) else { return ERROR_NOT_ENOUGH_MEMORY }
+    if st.audit_log_records.len() >= MAX_LOG_RECORDS
+        || sat_add_u64(st.audit_log_bytes, packed) > MAX_LOG_BYTES
+    {
+        return NERR_LOG_OVERFLOW
+    }
+    st.audit_log_bytes += packed
+    st.audit_log_records.push(move rec)
+    NERR_SUCCESS
+}
+
+/// `NetAuditRead(Server, Service, AuditLogHandle, Offset, Reserved1, Reserved2, OffsetFlag, BufPtr, PrefMaxSize, BytesRead, TotalAvailable)`.
+pub fn op_net_audit_read(
+    mut st: NetApi32BState,
+    server_va: u64,
+    service_va: u64,
+    hlog_va: u64,
+    offset: u32,
+    reserved1: u64,
+    reserved2: u32,
+    offsetflag: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    bytesread_va: u64,
+    totalavail_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64)
+        || !writable(bytesread_va, 1u64, 4u64)
+        || !writable(totalavail_va, 1u64, 4u64)
+        || !writable(hlog_va, 1u64, HLOG_SIZE)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    let _ = guest_wr_u32(bytesread_va, 0u32)
+    let _ = guest_wr_u32(totalavail_va, 0u32)
+    if service_va != 0u64 || reserved1 != 0u64 || reserved2 != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if local_request(server_va) is .Err(code) { return code }
+    let hlog = rd_hlog(hlog_va)
+    let epoch = st.audit_log_epoch
+    let total_len = st.audit_log_records.len()
+    let (indices, backward) = match resolve_log_traversal(hlog, offset, offsetflag, epoch, total_len) {
+        .Ok(v) => v
+        .Err(code) => return code
+    }
+    let total_avail = 0u64
+    for i in 0u64..indices.len() {
+        let .Some(sz) = audit_packed_size(st.audit_log_records[indices[i]]) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let .Some(next) = checked_add64(total_avail, sz) else { return ERROR_NOT_ENOUGH_MEMORY }
+        total_avail = next
+    }
+    if total_avail > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY }
+    let total_avail_dw = total_avail.to_u32()
+    if indices.is_empty() {
+        wr_hlog(hlog_va, HLog {
+            time: epoch
+            last_flags: offsetflag & LOGFLAGS_BACKWARD
+            offset: 0u32
+            rec_offset: if backward { 0u32 } else { total_len.to_u32() }
+        })
+        return NERR_SUCCESS
+    }
+    let fit_bytes = 0u64
+    let fit_count = 0u64
+    for i in 0u64..indices.len() {
+        let sz = audit_packed_size(st.audit_log_records[indices[i]]) ?? 0u64
+        let next = fit_bytes + sz
+        if prefmaxlen != MAX_PREFERRED_LENGTH && next > prefmaxlen.to_u64() { break }
+        fit_bytes = next
+        fit_count += 1u64
+    }
+    if fit_count == 0u64 {
+        let _ = guest_wr_u32(totalavail_va, total_avail_dw)
+        return NERR_BUF_TOO_SMALL
+    }
+    let selected: Vec<AuditRecord> = Vec.with_capacity(fit_count)
+    for i in 0u64..fit_count {
+        selected.push(audit_clone(st.audit_log_records[indices[i]]))
+    }
+    let more = fit_count < indices.len()
+    let next_rec_off = next_rec_offset_after_read(indices.view_of(), fit_count, backward, total_len)
+    let pack_total_dw = fit_bytes.to_u32()
+    let p = match packer_alloc(mut st, fit_bytes, fit_bytes) {
+        .Ok(pk) => pk
+        .Err(code) => return code
+    }
+    let off = 0u64
+    for i in 0u64..selected.len() {
+        let .Some(w) = audit_write_into(selected[i], p.base, off) else {
+            packer_abort(mut st, mut p)
+            return NERR_INTERNAL_ERROR
+        }
+        off += w
+    }
+    let status = packer_publish(mut st, mut p, bufptr_va)
+    if status != NERR_SUCCESS { return status }
+    let _ = guest_wr_u32(bytesread_va, pack_total_dw)
+    let _ = guest_wr_u32(totalavail_va, total_avail_dw)
+    wr_hlog(hlog_va, HLog {
+        time: epoch
+        last_flags: offsetflag & LOGFLAGS_BACKWARD
+        offset: pack_total_dw
+        rec_offset: next_rec_off
+    })
+    if more { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+/// `NetAuditClear(Server, BackupFile, Service)`.
+pub fn op_net_audit_clear(
+    mut st: NetApi32BState,
+    server_va: u64,
+    backup_va: u64,
+    service_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if service_va != 0u64 { return ERROR_INVALID_PARAMETER }
+    if local_request(server_va) is .Err(code) { return code }
+    let backup_opt: Option<str> = if backup_va == 0u64 {
+        .None
+    } else {
+        let .Some(p) = guest_string(backup_va, true) else { return ERROR_INVALID_PARAMETER }
+        if p.is_empty() { .None } else { .Some(move p) }
+    }
+    if backup_opt is .Some(path) {
+        let blob = std.bytes.Bytes.new()
+        for i in 0u64..st.audit_log_records.len() {
+            let r = st.audit_log_records[i]
+            let .Some(rec_len) = audit_packed_size(r) else { return ERROR_NOT_ENOUGH_MEMORY }
+            let rec_len_dw = rec_len.to_u32()
+            blob.push_u32_le(rec_len_dw)
+            blob.push_u32_le(0u32)
+            blob.push_u32_le(r.time)
+            blob.push_u32_le(r.audit_type)
+            blob.push_u32_le(AUDIT_ENTRY_SIZE.to_u32())
+            blob.push_u32_le(r.data.len().to_u32())
+            blob.push_bytes(r.data.view_of())
+            let pad = rec_len - AUDIT_ENTRY_SIZE - r.data.len() - 4u64
+            for _ in 0u64..pad { blob.push_byte(0u8) }
+            blob.push_u32_le(rec_len_dw)
+        }
+        let saved = get_last_error()
+        let res = NetApi32BHost.vfs_write_new(path, std.bytes.Bytes.into_vec(move blob))
+        set_last_error(saved)
+        if res is .Err(code) { return code }
+    }
+    st.audit_log_records = []
+    st.audit_log_bytes = 0u64
+    st.audit_log_epoch = next_nonzero_epoch(st.audit_log_epoch)
+    NERR_SUCCESS
+}

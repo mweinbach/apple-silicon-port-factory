@@ -1,0 +1,1187 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32.rs and netapi32/*.rs.
+// Adapted from Wine 11.23 and Wine 12.0-rc2 dlls/netapi32/ and include/{lmerr,lmcons}.h.
+// Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk, 2003 Juan Lang,
+// 2005-2006 Paul Vriens, 2006 Robert Reif, 2013 Hans Leidekker for CodeWeavers,
+// 2020 Dmitry Timoshkov, and the Wine project authors.
+
+/// Core constants, Win64 ABI contract types, `NetApi32BHost` fail-closed host
+/// hook, owned `NetApi32BState`, `NetBufPacker`, unaligned guest-memory
+/// primitives, and shared LAN Manager validation helpers for `win32_netapi32_b`.
+namespace win32_netapi32_b
+
+/// Package ABI version for `win32_netapi32_b`.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered in `DllRegistry`.
+pub const NETAPI32_DLL: str = "netapi32.dll"
+
+/// Reserved 16 MiB synthetic dispatch band base (`[0xFFFF_4000_5C00_0000, 0xFFFF_4000_5D00_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_5C00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total `.FnPtr` exports registered by `win32_netapi32_b` (`0..101`).
+pub const EXPORT_COUNT: u64 = 101u64
+/// Exclusive upper bound of the default export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the reserved 16 MiB slot `0x5C` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_5D00_0000u64
+/// Number of exported `.DataPtr` globals (`netapi32.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Byte offset from `rsp` to the 5th Win64 argument (`index = 4`) at `HostCall`.
+pub const WIN64_STACK_ARG_BASE: u64 = 0x20u64
+/// Default maximum character count scanned for bounded guest strings.
+pub const DEFAULT_MAX_STR_LEN: u64 = 1_048_576u64
+/// `MAX_PREFERRED_LENGTH` (`lmcons.h`).
+pub const MAX_PREFERRED_LENGTH: u32 = 0xFFFF_FFFFu32
+
+priv const GUEST_ADDR_MIN: u64 = 0x1000u64
+priv const GUEST_ADDR_MAX: u64 = 0xFFFF_0000_0000_0000u64
+
+// Win32 & LAN Manager (`lmerr.h` / `winerror.h`) status codes
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const NERR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_REM_NOT_LIST: u32 = 51u32
+pub const ERROR_BAD_NETPATH: u32 = 53u32
+pub const ERROR_BAD_NET_NAME: u32 = 67u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_INVALID_PASSWORD: u32 = 86u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_INVALID_LEVEL: u32 = 124u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_MR_MID_NOT_FOUND: u32 = 317u32
+pub const ERROR_INVALID_SERVICE_CONTROL: u32 = 1052u32
+pub const ERROR_SERVICE_REQUEST_TIMEOUT: u32 = 1053u32
+pub const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056u32
+pub const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060u32
+pub const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: u32 = 1061u32
+pub const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062u32
+pub const ERROR_SERVICE_SPECIFIC_ERROR: u32 = 1066u32
+pub const ERROR_FILEMARK_DETECTED: u32 = 1101u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_NO_LOGON_SERVERS: u32 = 1311u32
+pub const ERROR_PASSWORD_RESTRICTION: u32 = 1325u32
+pub const ERROR_NO_SUCH_DOMAIN: u32 = 1355u32
+pub const ERROR_NO_SUCH_ALIAS: u32 = 1376u32
+pub const ERROR_MEMBER_NOT_IN_ALIAS: u32 = 1377u32
+pub const ERROR_MEMBER_IN_ALIAS: u32 = 1378u32
+pub const ERROR_ALIAS_EXISTS: u32 = 1379u32
+pub const ERROR_NO_SITENAME: u32 = 1919u32
+pub const ERROR_CANT_ACCESS_FILE: u32 = 1920u32
+pub const ERROR_NO_BROWSER_SERVERS_FOUND: u32 = 6118u32
+
+pub const NERR_BASE: u32 = 2100u32
+pub const NERR_BUF_TOO_SMALL: u32 = 2123u32
+pub const NERR_INTERNAL_ERROR: u32 = 2140u32
+pub const NERR_GROUP_NOT_FOUND: u32 = 2220u32
+pub const NERR_USER_NOT_FOUND: u32 = 2221u32
+pub const NERR_GROUP_EXISTS: u32 = 2223u32
+pub const NERR_USER_EXISTS: u32 = 2224u32
+pub const NERR_PASSWORD_TOO_SHORT: u32 = 2245u32
+pub const NERR_NET_NAME_NOT_FOUND: u32 = 2310u32
+pub const NERR_INVALID_COMPUTER: u32 = 2351u32
+
+pub const NAMETYPE_USER: u32 = 1u32
+pub const NAMETYPE_GROUP: u32 = 3u32
+pub const NAMETYPE_COMPUTER: u32 = 4u32
+pub const NAMETYPE_DOMAIN: u32 = 6u32
+pub const NAMETYPE_SHARE: u32 = 9u32
+pub const NAMETYPE_MESSAGE: u32 = 10u32
+pub const NAMETYPE_MESSAGEDEST: u32 = 11u32
+
+pub const WIN_VER_MAJOR: u32 = 10u32
+pub const WIN_VER_MINOR: u32 = 0u32
+
+// Uniform Wave contract types
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (empty for `netapi32.dll`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer arguments passed from a `HostCall` stop.
+/// `rsp` points at the 32-byte shadow space (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from `HostCall` register values (alias).
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Guest SCM `SERVICE_STATUS_PROCESS` snapshot bridged through `NetApi32BHost`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostServiceStatus {
+    pub service_type: u32 = 0u32
+    pub current_state: u32 = 0u32
+    pub controls_accepted: u32 = 0u32
+    pub win32_exit_code: u32 = 0u32
+    pub service_specific_exit_code: u32 = 0u32
+    pub check_point: u32 = 0u32
+    pub wait_hint: u32 = 0u32
+    pub process_id: u32 = 0u32
+}
+
+/// Guest browser server row returned by `NetApi32BHost.browser_server_enum`.
+@derive(Eq, Show)
+pub struct HostServerRow {
+    pub platform_id: u32
+    pub name: str
+    pub version_major: u32
+    pub version_minor: u32
+    pub sv_type: u32
+    pub comment: str
+}
+
+/// Guest server transport row returned by `NetApi32BHost.server_transports`.
+@derive(Eq, Show)
+pub struct HostTransportRow {
+    pub transport_name: str
+    pub transport_address: Vec<u8>
+}
+
+/// Optional host-integration service bridging `win32_netapi32_b` to `port-runner`
+/// and sibling Win32 slices (memory probe, shared `NetApiBuffer*` allocator,
+/// identity/clock/timezone, Unicode case-folding, `ntdll` status mapping,
+/// `dnsapi` validation, debug sink, guest VFS/mailslots, sibling `0x5B` message
+/// names/transports/browser, SCM, SAM account queries, and NetBIOS event handles).
+///
+/// The default `NetApi32BHost.Unavailable` layer fails closed without faking
+/// success: `netapi_buffer_alloc` falls back to `NetApi32BState`'s private lazy
+/// `GuestHeap`, `check_memory` falls back to non-wrapping user-span bounds
+/// checking, `validate_dns_domain` falls back to the built-in RFC domain
+/// validator, and external callback/VFS/mailslot/SCM/SAM/browser/event hooks
+/// return documented failures.
+pub service NetApi32BHost default NetApi32BHost.Unavailable {
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn valid_callback(va: u64) -> bool
+    fn netapi_buffer_alloc(size: u32) -> u64
+    fn netapi_buffer_free(ptr: u64) -> bool
+
+    fn computer_name() -> str
+    fn workgroup_name() -> str
+    fn windows_dir() -> str
+    fn now_unix_secs() -> u32
+    fn timezone_bias_minutes() -> Option<i32>
+    fn upcase_u16(ch: u16) -> u16
+    fn nt_status_to_dos_error(status: i32) -> u32
+    fn validate_dns_domain(name: str) -> Option<bool>
+    fn debug_log(line: str)
+
+    fn vfs_is_file(win_path: str) -> bool
+    fn vfs_write_new(win_path: str, data: Vec<u8>) -> Result<(), u32>
+    fn mailslot_write(slot_path: str, packet: Vec<u8>) -> Result<(), u32>
+
+    fn message_name_exists(alias_upper: str) -> Result<bool, u32>
+    fn server_transports() -> Result<Vec<HostTransportRow>, u32>
+
+    fn scm_open() -> Result<u64, u32>
+    fn scm_open_service(hscm: u64, name: str, access: u32) -> Result<u64, u32>
+    fn scm_close(handle: u64)
+    fn scm_query_status(hsvc: u64) -> Result<HostServiceStatus, u32>
+    fn scm_query_display_name(hsvc: u64) -> Option<str>
+    fn scm_control_service(hsvc: u64, control: u32) -> Result<HostServiceStatus, u32>
+    fn scm_start_service(hsvc: u64, args: Vec<str>) -> Result<(), u32>
+
+    fn sam_user_exists(name: str) -> bool
+    fn sam_group_exists(name: str) -> bool
+    fn sam_user_groups(name: str) -> Vec<str>
+    fn browser_server_enum(
+        server: Option<str>,
+        transport: Option<str>,
+        level: u32,
+        server_type: u32,
+        domain: Option<str>,
+    ) -> Result<Vec<HostServerRow>, u32>
+
+    fn event_is_valid(handle: u64) -> bool
+    fn event_reset(handle: u64)
+    fn event_set(handle: u64)
+}
+
+/// Default fail-closed `NetApi32BHost` layer.
+pub layer NetApi32BHost.Unavailable: NetApi32BHost {
+    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn valid_callback(_va: u64) -> bool { false }
+    fn netapi_buffer_alloc(_size: u32) -> u64 { 0u64 }
+    fn netapi_buffer_free(_ptr: u64) -> bool { false }
+
+    fn computer_name() -> str { "WORKSTATION" }
+    fn workgroup_name() -> str { "WORKGROUP" }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn now_unix_secs() -> u32 { 0u32 }
+    fn timezone_bias_minutes() -> Option<i32> { .None }
+    fn upcase_u16(ch: u16) -> u16 { default_upcase_u16(ch) }
+    fn nt_status_to_dos_error(_status: i32) -> u32 { ERROR_MR_MID_NOT_FOUND }
+    fn validate_dns_domain(_name: str) -> Option<bool> { .None }
+    fn debug_log(_line: str) {}
+
+    fn vfs_is_file(_win_path: str) -> bool { false }
+    fn vfs_write_new(_win_path: str, _data: Vec<u8>) -> Result<(), u32> { .Err(ERROR_CANT_ACCESS_FILE) }
+    fn mailslot_write(_slot_path: str, _packet: Vec<u8>) -> Result<(), u32> { .Err(ERROR_FILE_NOT_FOUND) }
+
+    fn message_name_exists(_alias_upper: str) -> Result<bool, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn server_transports() -> Result<Vec<HostTransportRow>, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+
+    fn scm_open() -> Result<u64, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn scm_open_service(_hscm: u64, _name: str, _access: u32) -> Result<u64, u32> { .Err(ERROR_SERVICE_DOES_NOT_EXIST) }
+    fn scm_close(_handle: u64) {}
+    fn scm_query_status(_hsvc: u64) -> Result<HostServiceStatus, u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn scm_query_display_name(_hsvc: u64) -> Option<str> { .None }
+    fn scm_control_service(_hsvc: u64, _control: u32) -> Result<HostServiceStatus, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn scm_start_service(_hsvc: u64, _args: Vec<str>) -> Result<(), u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+
+    fn sam_user_exists(_name: str) -> bool { false }
+    fn sam_group_exists(_name: str) -> bool { false }
+    fn sam_user_groups(_name: str) -> Vec<str> { [] }
+    fn browser_server_enum(
+        _server: Option<str>,
+        _transport: Option<str>,
+        _level: u32,
+        _server_type: u32,
+        _domain: Option<str>,
+    ) -> Result<Vec<HostServerRow>, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+
+    fn event_is_valid(_handle: u64) -> bool { false }
+    fn event_reset(_handle: u64) {}
+    fn event_set(_handle: u64) {}
+}
+
+// Owned aggregate subsystem state
+
+/// Owned, global-free state for `win32_netapi32_b`.
+/// All opaque handles/tokens use `0x00` top bytes or dense `u32` IDs (no
+/// top-byte handle tag constants are defined).
+pub struct NetApi32BState {
+    priv destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv local_buf_sizes: Map<u64, u32>
+
+    priv dav_next: u32
+    priv dav_callbacks: Map<u32, u64>
+
+    priv dc_last: u64
+    priv dc_searches: Map<u64, bool>
+    priv emulated_domains: Vec<BrowserDomain>
+
+    priv dfs_guid_seq: u64
+    priv dfs_initialized: bool
+    priv dfs_links: Vec<DfsLink>
+    priv dfs_partitions: Vec<DfsLocalPartition>
+    priv dfs_generation_guid: port_bytes.Guid
+
+    priv error_log_epoch: u32
+    priv error_log_records: Vec<ErrorLogRecord>
+    priv error_log_bytes: u64
+    priv audit_log_epoch: u32
+    priv audit_log_records: Vec<AuditRecord>
+    priv audit_log_bytes: u64
+
+    priv svc_bits_primary: u32
+    priv svc_bits_scoped: Vec<ServiceBitsEntry>
+
+    priv nb_adapters: Map<u8, NbAdapterState>
+
+    priv rpl_next_handle_seq: u64
+    priv rpl_handles: Set<u64>
+    priv rpl_adapters: Vec<RplAdapterRecord>
+    priv rpl_vendors: Vec<RplVendorRecord>
+    priv rpl_boots: Vec<RplBootRecord>
+    priv rpl_configs: Vec<RplConfigRecord>
+    priv rpl_profiles: Vec<RplProfileRecord>
+    priv rpl_wkstas: Vec<RplWkstaRecord>
+
+    priv rx_access_records: Vec<AccessRecord>
+    priv last_assert: str
+}
+
+/// Construct an empty, lazy `NetApi32BState` (infallible; allocates guest heap on demand).
+pub fn NetApi32BState.new() -> NetApi32BState {
+    let adapters: Map<u8, NbAdapterState> = Map.new()
+    adapters.insert(0u8, nb_adapter_new())
+    NetApi32BState {
+        destroyed: false
+        heap: .None
+        local_buf_sizes: Map.new()
+        dav_next: 0u32
+        dav_callbacks: Map.new()
+        dc_last: 0u64
+        dc_searches: Map.new()
+        emulated_domains: []
+        dfs_guid_seq: 1u64
+        dfs_initialized: false
+        dfs_links: []
+        dfs_partitions: []
+        dfs_generation_guid: port_bytes.Guid.nil()
+        error_log_epoch: 1u32
+        error_log_records: []
+        error_log_bytes: 0u64
+        audit_log_epoch: 1u32
+        audit_log_records: []
+        audit_log_bytes: 0u64
+        svc_bits_primary: 0u32
+        svc_bits_scoped: []
+        nb_adapters: move adapters
+        rpl_next_handle_seq: 1u64
+        rpl_handles: Set.new()
+        rpl_adapters: []
+        rpl_vendors: []
+        rpl_boots: []
+        rpl_configs: []
+        rpl_profiles: []
+        rpl_wkstas: []
+        rx_access_records: []
+        last_assert: ""
+    }
+}
+
+/// Release the private fallback `GuestHeap` and clear all owned tables.
+/// Idempotent; safe to call multiple times. Dispatch returns `.None` afterward.
+pub fn NetApi32BState.destroy(mut st: NetApi32BState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.local_buf_sizes = Map.new()
+    st.dav_callbacks = Map.new()
+    st.dc_searches = Map.new()
+    st.emulated_domains = []
+    st.dfs_initialized = false
+    st.dfs_links = []
+    st.dfs_partitions = []
+    st.error_log_records = []
+    st.error_log_bytes = 0u64
+    st.audit_log_records = []
+    st.audit_log_bytes = 0u64
+    st.svc_bits_primary = 0u32
+    st.svc_bits_scoped = []
+    st.nb_adapters = Map.new()
+    st.rpl_handles = Set.new()
+    st.rpl_adapters = []
+    st.rpl_vendors = []
+    st.rpl_boots = []
+    st.rpl_configs = []
+    st.rpl_profiles = []
+    st.rpl_wkstas = []
+    st.rx_access_records = []
+    st.last_assert = ""
+}
+
+/// Return `true` iff `.destroy()` has been called on `st`.
+pub fn NetApi32BState.is_destroyed(st: NetApi32BState) -> bool {
+    st.destroyed
+}
+
+/// Free a pointer allocated from `st`'s private fallback `GuestHeap` (returns
+/// `true` if owned and freed, `false` otherwise). Call from `NetApiBufferFree`
+/// when `NetApi32BHost.netapi_buffer_alloc` is not bridged.
+pub fn NetApi32BState.try_free_buffer(mut st: NetApi32BState, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if st.destroyed || ptr == 0u64 {
+        return false
+    }
+    if st.local_buf_sizes.remove(ptr).is_none() {
+        return false
+    }
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.free(ptr)).is_ok()
+        st.heap = .Some(move h)
+    }
+    true
+}
+
+/// Return the requested byte size for a live pointer allocated from `st`'s
+/// private fallback `GuestHeap`, or `.None` if not owned by `st`.
+pub fn NetApi32BState.buffer_size(st: NetApi32BState, ptr: u64) -> Option<u32> {
+    if st.destroyed || ptr == 0u64 {
+        return .None
+    }
+    st.local_buf_sizes.lookup(ptr)
+}
+
+/// Return the most recent formatted line emitted by `NetpAssertFailed`.
+pub fn NetApi32BState.last_assert_line(st: NetApi32BState) -> str {
+    st.last_assert.clone()
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_st: NetApi32BState) -> Vec<DataExport> {
+    []
+}
+
+// Shared `NetApiBuffer` allocation & `NetBufPacker`
+
+priv fn netbuf_alloc_raw(mut st: NetApi32BState, size: u32) -> (u64, bool) needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if st.destroyed {
+        return (0u64, false)
+    }
+    let hosted = NetApi32BHost.netapi_buffer_alloc(size)
+    if hosted != 0u64 {
+        return (hosted, true)
+    }
+    let req = if size == 0u32 { 1u64 } else { size.to_u64() }
+    if st.heap is .None {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 65536u64, 0u64)) else {
+            return (0u64, false)
+        }
+        st.heap = .Some(move h)
+    }
+    let .Some(h) = std.mem.take(mut st.heap) else { return (0u64, false) }
+    let ptr = (try h.alloc(8u32, req)).ok() ?? 0u64
+    st.heap = .Some(move h)
+    if ptr != 0u64 {
+        st.local_buf_sizes.insert(ptr, size)
+    }
+    (ptr, false)
+}
+
+priv fn netbuf_free_raw(mut st: NetApi32BState, ptr: u64, from_host: bool) needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if ptr == 0u64 {
+        return
+    }
+    if from_host {
+        let _ = NetApi32BHost.netapi_buffer_free(ptr)
+    } else {
+        let _ = st.try_free_buffer(ptr)
+    }
+}
+
+priv struct NetBufPacker {
+    base: u64
+    from_host: bool
+    capacity: u64
+    cursor: Option<u64>
+}
+
+priv fn packer_alloc(
+    mut st: NetApi32BState,
+    total_bytes: u64,
+    header_bytes: u64,
+) -> Result<NetBufPacker, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if header_bytes > total_bytes {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if total_bytes > std.u32.MAX.to_u64() {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let (base, from_host) = netbuf_alloc_raw(mut st, total_bytes.to_u32())
+    if base == 0u64 {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if total_bytes > 0u64 {
+        if !guest_zero(base, total_bytes) {
+            netbuf_free_raw(mut st, base, from_host)
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+    }
+    .Ok(NetBufPacker {
+        base
+        from_host
+        capacity: total_bytes
+        cursor: .Some(header_bytes)
+    })
+}
+
+priv fn packer_reserve(mut p: NetBufPacker, len: u64) -> Option<u64> {
+    let .Some(start) = p.cursor else { return .None }
+    let .Ok(end) = (try port_bytes.checked_add_u64(start, len)) else {
+        p.cursor = .None
+        return .None
+    }
+    if end > p.capacity {
+        p.cursor = .None
+        return .None
+    }
+    p.cursor = .Some(end)
+    .Some(p.base + start)
+}
+
+priv fn packer_push_wstr(mut p: NetBufPacker, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let .Some(ptr) = packer_reserve(mut p, enc.len()) else { return 0u64 }
+    if !guest_wr_bytes(ptr, enc.view_of()) {
+        p.cursor = .None
+        return 0u64
+    }
+    ptr
+}
+
+priv fn packer_push_bytes(mut p: NetBufPacker, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ptr) = packer_reserve(mut p, data.len()) else { return 0u64 }
+    if !data.is_empty() && !guest_wr_bytes(ptr, data) {
+        p.cursor = .None
+        return 0u64
+    }
+    ptr
+}
+
+priv fn packer_abort(mut st: NetApi32BState, mut p: NetBufPacker) needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if p.base != 0u64 {
+        let b = p.base
+        let fh = p.from_host
+        p.base = 0u64
+        p.cursor = .None
+        netbuf_free_raw(mut st, b, fh)
+    }
+}
+
+priv fn packer_finish(mut st: NetApi32BState, mut p: NetBufPacker) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let ok = match p.cursor {
+        .Some(c) => c == p.capacity
+        .None => false
+    }
+    if !ok || p.base == 0u64 {
+        packer_abort(mut st, mut p)
+        return .Err(NERR_INTERNAL_ERROR)
+    }
+    let out = p.base
+    p.base = 0u64
+    p.cursor = .None
+    .Ok(out)
+}
+
+priv fn packer_publish(mut st: NetApi32BState, mut p: NetBufPacker, out_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    match packer_finish(mut st, mut p) {
+        .Ok(base) => {
+            let _ = guest_wr_u64(out_va, base)
+            NERR_SUCCESS
+        }
+        .Err(code) => {
+            let _ = guest_wr_u64(out_va, 0u64)
+            code
+        }
+    }
+}
+
+// Scalar, arithmetic, and LastError helpers
+
+/// Extract low 32 bits from a Win64 register argument.
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+/// Extract low 16 bits from a Win64 register argument.
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+/// Extract low 8 bits from a Win64 register argument.
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+/// Extract low 32 bits as signed `i32`.
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+priv fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+priv fn not32(x: u32) -> u32 { x ^ 0xFFFF_FFFFu32 }
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn align_up64(v: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(v, align)).ok()
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn parameter_error(out_va: u64, field: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_va != 0u64 {
+        let _ = guest_wr_u32(out_va, field)
+    }
+    ERROR_INVALID_PARAMETER
+}
+
+priv fn host_computer_name() -> str needs { NetApi32BHost } {
+    let cfg = NetApi32BHost.computer_name()
+    if !cfg.is_empty() { cfg } else { "WORKSTATION" }
+}
+
+priv fn host_workgroup_name() -> str needs { NetApi32BHost } {
+    let cfg = NetApi32BHost.workgroup_name()
+    if !cfg.is_empty() { cfg } else { "WORKGROUP" }
+}
+
+priv fn host_windows_dir() -> str needs { NetApi32BHost } {
+    let cfg = NetApi32BHost.windows_dir()
+    if !cfg.is_empty() { cfg } else { "C:\\Windows" }
+}
+
+// Unaligned-safe guest-memory helpers (`align 1`, never `Ptr.read`/`MutPtr.write`)
+
+/// Read Win64 argument `index` (`0..=3` from registers, `4+` at `[rsp + 0x20 + k*8]`).
+pub fn win64_arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(tot) = checked_add64(WIN64_STACK_ARG_BASE, off) else { return 0u64 }
+            let .Some(addr) = checked_add64(a.rsp, tot) else { return 0u64 }
+            guest_rd_u64(addr) ?? 0u64
+        }
+    }
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr < GUEST_ADDR_MIN { return false }
+    match checked_add64(addr, len) {
+        .Some(end) => end <= GUEST_ADDR_MAX
+        .None => false
+    }
+}
+
+priv fn accessible(addr: u64, len: u64, write: bool) -> bool needs { NetApi32BHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    match NetApi32BHost.check_memory(addr, len, write) {
+        .Some(ok) => ok
+        .None => is_valid_guest_span(addr, len)
+    }
+}
+
+/// Mirror `mswsock::storage::readable`: `count == 0` succeeds; otherwise `len <= u32::MAX`, non-null, readable.
+priv fn readable(addr: u64, count: u64, elem_size: u64) -> bool needs { NetApi32BHost } {
+    if count == 0u64 { return true }
+    let .Some(len) = checked_mul64(count, elem_size) else { return false }
+    if len > std.u32.MAX.to_u64() { return false }
+    addr != 0u64 && accessible(addr, len, false)
+}
+
+/// Mirror `mswsock::storage::writable`: rejects null even when `count == 0`.
+priv fn writable(addr: u64, count: u64, elem_size: u64) -> bool needs { NetApi32BHost } {
+    let .Some(len) = checked_mul64(count, elem_size) else { return false }
+    addr != 0u64 && (len == 0u64 || accessible(addr, len, true))
+}
+
+priv fn vec_zeroed(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0u64 { return true }
+    if !is_valid_guest_span(va, dst.len()) { return false }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+priv fn guest_wr_bytes(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 { return true }
+    if !is_valid_guest_span(va, src.len()) { return false }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+priv fn guest_zero(va: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(va, len) { return false }
+    port_guest_mem.GuestMemSys.zero(va, len)
+    true
+}
+
+priv fn guest_rd_bytes_checked(va: u64, len: u32) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if len == 0u32 { return .Some([]) }
+    let n = len.to_u64()
+    if !readable(va, n, 1u64) { return .None }
+    let buf = vec_zeroed(n)
+    if !guest_read_exact(va, mut buf.items.slice_mut(0u64, n)) { return .None }
+    .Some(move buf)
+}
+
+priv fn guest_rd_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 1] = [0u8; 1]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(b[0u64])
+}
+
+priv fn guest_wr_u8(va: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 1] = [v]
+    guest_wr_bytes(va, b)
+}
+
+priv fn guest_rd_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 2] = [0u8; 2]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(std.bytes.load_u16_le(b, 0u64))
+}
+
+priv fn guest_wr_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut b, 0u64, v)
+    guest_wr_bytes(va, b)
+}
+
+priv fn guest_rd_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(std.bytes.load_u32_le(b, 0u64))
+}
+
+priv fn guest_wr_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut b, 0u64, v)
+    guest_wr_bytes(va, b)
+}
+
+priv fn guest_rd_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(std.bytes.load_u64_le(b, 0u64))
+}
+
+priv fn guest_wr_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut b, 0u64, v)
+    guest_wr_bytes(va, b)
+}
+
+priv fn guest_rd_guid(va: u64) -> Option<port_bytes.Guid> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if !readable(va, 16u64, 1u64) { return .None }
+    let b: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(port_bytes.Guid.from_le_bytes(b))
+}
+
+priv fn guest_wr_guid(va: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b = g.to_le_bytes()
+    guest_wr_bytes(va, b)
+}
+
+// String & UTF-16 helpers
+
+priv fn default_upcase_u16(ch: u16) -> u16 {
+    if ch >= 0x0061u16 && ch <= 0x007Au16 {
+        return ch - 0x0020u16
+    }
+    if (ch >= 0x00E0u16 && ch <= 0x00F6u16) || (ch >= 0x00F8u16 && ch <= 0x00FEu16) {
+        return ch - 0x0020u16
+    }
+    ch
+}
+
+priv fn wupper(ch: u16) -> u16 needs { NetApi32BHost } {
+    if ch < 0x0080u16 {
+        if ch >= 0x0061u16 && ch <= 0x007Au16 { return ch - 0x0020u16 }
+        return ch
+    }
+    NetApi32BHost.upcase_u16(ch)
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn ascii_eq_ci_byte(a: u8, b: u8) -> bool {
+    let ua = if a >= 97u8 && a <= 122u8 { a - 32u8 } else { a }
+    let ub = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    ua == ub
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !ascii_eq_ci_byte(a.byte(i), b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if !ascii_eq_ci_byte(a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_ascii_alpha_u16(u: u16) -> bool {
+    (u >= 65u16 && u <= 90u16) || (u >= 97u16 && u <= 122u16)
+}
+
+priv fn u16_slice_to_le_bytes(units: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        out.push_u16_le(units[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn utf16_units_to_str_lossy(units: [u16]) -> str {
+    let raw = u16_slice_to_le_bytes(units)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+priv fn utf16_units_to_str_strict(units: [u16]) -> Option<str> {
+    let raw = u16_slice_to_le_bytes(units)
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+}
+
+priv fn utf8_bytes_lossy(raw: [u8]) -> str {
+    if (try std.text.from_utf8_slice(raw)) is .Ok(s) {
+        return move s
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            // Try 2/3/4 byte valid UTF-8 sequences; otherwise emit U+FFFD.
+            let step = if (b & 0xE0u8) == 0xC0u8 { 2u64 } else if (b & 0xF0u8) == 0xE0u8 { 3u64 } else if (b & 0xF8u8) == 0xF0u8 { 4u64 } else { 0u64 }
+            let ok = false
+            if step >= 2u64 && i + step <= n {
+                let seg: Vec<u8> = Vec.with_capacity(step)
+                for k in 0u64..step { seg.push(raw[i + k]) }
+                if (try std.text.from_utf8_slice(seg.view_of())).is_ok() {
+                    out.push_bytes(seg.view_of())
+                    i += step
+                    ok = true
+                }
+            }
+            if !ok {
+                out.push_byte(0xEFu8)
+                out.push_byte(0xBFu8)
+                out.push_byte(0xBDu8)
+                i += 1u64
+            }
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn wstr_len(s: str) -> u64 {
+    win32_rt_base.utf16_code_unit_len(s)
+}
+
+priv fn wstr_bytes(s: str) -> u64 {
+    (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64
+}
+
+priv fn compare_ci(a: str, b: str) -> Ordering needs { NetApi32BHost } {
+    let ua = win32_rt_base.utf8_to_utf16_units(a)
+    let ub = win32_rt_base.utf8_to_utf16_units(b)
+    let lim = if ua.len() < ub.len() { ua.len() } else { ub.len() }
+    for i in 0u64..lim {
+        let xa = wupper(ua[i])
+        let xb = wupper(ub[i])
+        if xa < xb { return .Less }
+        if xa > xb { return .Greater }
+    }
+    if ua.len() < ub.len() { return .Less }
+    if ua.len() > ub.len() { return .Greater }
+    .Equal
+}
+
+priv fn eq_ci(a: str, b: str) -> bool needs { NetApi32BHost } {
+    compare_ci(a, b) is .Equal
+}
+
+priv fn eq_wide_ci(a: [u16], b: [u16]) -> bool needs { NetApi32BHost } {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if wupper(a[i]) != wupper(b[i]) { return false }
+    }
+    true
+}
+
+/// Bounded NUL-terminated UTF-16LE read returning raw `u16` code units.
+/// Returns `[]` if `va == 0` or unreadable at offset 0.
+priv fn read_wide_units_z(va: u64, max_chars: u64) -> Vec<u16> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let out: Vec<u16> = []
+    if va == 0u64 || max_chars == 0u64 { return out }
+    for i in 0u64..max_chars {
+        let .Some(off) = checked_mul64(i, 2u64) else { break }
+        let .Some(addr) = checked_add64(va, off) else { break }
+        if !accessible(addr, 2u64, false) { break }
+        let .Some(u) = guest_rd_u16(addr) else { break }
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    out
+}
+
+/// Mirror `mswsock::storage::string`: `va == 0` -> `.Ok("")`; otherwise must find
+/// a NUL terminator within `DEFAULT_MAX_STR_LEN` accessible units/bytes.
+priv fn guest_string(va: u64, wide: bool) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .Some("") }
+    if wide {
+        let units: Vec<u16> = []
+        for i in 0u64..DEFAULT_MAX_STR_LEN {
+            let .Some(addr) = checked_add64(va, i * 2u64) else { return .None }
+            if !accessible(addr, 2u64, false) { return .None }
+            let .Some(u) = guest_rd_u16(addr) else { return .None }
+            if u == 0u16 {
+                return .Some(utf16_units_to_str_lossy(units.view_of()))
+            }
+            units.push(u)
+        }
+        .None
+    } else {
+        let raw: Vec<u8> = []
+        for i in 0u64..DEFAULT_MAX_STR_LEN {
+            let .Some(addr) = checked_add64(va, i) else { return .None }
+            if !accessible(addr, 1u64, false) { return .None }
+            let .Some(b) = guest_rd_u8(addr) else { return .None }
+            if b == 0u8 {
+                return .Some(utf8_bytes_lossy(raw.view_of()))
+            }
+            raw.push(b)
+        }
+        .None
+    }
+}
+
+priv fn allocate_name(mut st: NetApi32BState, value: str, out_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let enc = win32_rt_base.utf8_to_utf16le_z(value)
+    if enc.len() > std.u32.MAX.to_u64() {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let (raw, from_host) = netbuf_alloc_raw(mut st, enc.len().to_u32())
+    if raw == 0u64 {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    if !guest_wr_bytes(raw, enc.view_of()) {
+        netbuf_free_raw(mut st, raw, from_host)
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let _ = guest_wr_u64(out_va, raw)
+    NERR_SUCCESS
+}
+
+// Shared LAN Manager server & name validation helpers
+
+priv fn local_server_name(input: str, local: str) -> Result<bool, u32> needs { NetApi32BHost } {
+    if input.is_empty() {
+        return .Ok(true)
+    }
+    if input.starts_with("\\") && !input.starts_with("\\\\") {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let bare = if input.starts_with("\\\\") { input[2u64..input.len()].clone() } else { input.clone() }
+    if bare.is_empty() || wstr_len(bare) > 260u64 {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let is_local = eq_ci(bare, local)
+        || ascii_eq_ci(bare, "localhost")
+        || bare == "."
+        || bare == "127.0.0.1"
+    .Ok(is_local)
+}
+
+priv fn local_request(server_va: u64) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let .Some(name) = guest_string(server_va, true) else { return .Err(ERROR_INVALID_NAME) }
+    match local_server_name(name, host_computer_name()) {
+        .Ok(true) => .Ok(())
+        .Ok(false) => .Err(NERR_INVALID_COMPUTER)
+        .Err(code) => .Err(code)
+    }
+}
+
+priv fn is_invalid_lm_name_char(b: u8) -> bool {
+    // `" / \ [ ] : | < > + = ; , ?`
+    b == 34u8 || b == 47u8 || b == 92u8 || b == 91u8 || b == 93u8
+        || b == 58u8 || b == 124u8 || b == 60u8 || b == 62u8
+        || b == 43u8 || b == 61u8 || b == 59u8 || b == 44u8 || b == 63u8
+}
+
+priv fn checked_name_units(units: [u16], kind: u32) -> Result<Vec<u16>, u32> {
+    let limit: u64 = match kind {
+        1u32 | 3u32 => 256u64
+        2u32 | 12u32 => return .Err(ERROR_NOT_SUPPORTED)
+        4u32 | 8u32 | 11u32 => 260u64
+        5u32 => 16u64
+        6u32 | 10u32 | 13u32 => 15u64
+        7u32 | 9u32 => 80u64
+        _ => return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let space = 32u16
+    let dot = 46u16
+    let star = 42u16
+    if units.len() > limit {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let all_sp_dot = true
+    let has_star = false
+    let has_space = false
+    let star_before_end = false
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u != space && u != dot { all_sp_dot = false }
+        if u < 32u16 || (u < 128u16 && is_invalid_lm_name_char(u.to_u8())) {
+            return .Err(ERROR_INVALID_NAME)
+        }
+        if u == star {
+            has_star = true
+            if i + 1u64 < units.len() { star_before_end = true }
+        }
+        if u == space { has_space = true }
+    }
+    if all_sp_dot {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let last_u = units[units.len() - 1u64]
+    if kind == NAMETYPE_COMPUTER && (units[0u64] == space || last_u == space || has_star) {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    if kind == NAMETYPE_DOMAIN && (has_star || has_space) {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    if kind == NAMETYPE_MESSAGEDEST && (star_before_end || (units.len() == limit && last_u != star)) {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let out: Vec<u16> = Vec.with_capacity(units.len())
+    for i in 0u64..units.len() { out.push(units[i]) }
+    .Ok(move out)
+}
+
+priv fn checked_name_va(name_va: u64, kind: u32) -> Result<Vec<u16>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if name_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let limit: u64 = match kind {
+        1u32 | 3u32 => 256u64
+        2u32 | 12u32 => return .Err(ERROR_NOT_SUPPORTED)
+        4u32 | 8u32 | 11u32 => 260u64
+        5u32 => 16u64
+        6u32 | 10u32 | 13u32 => 15u64
+        7u32 | 9u32 => 80u64
+        _ => return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let units = read_wide_units_z(name_va, limit + 1u64)
+    checked_name_units(units.view_of(), kind)
+}
+
+priv fn checked_name_str(name: str, kind: u32) -> Result<Vec<u16>, u32> {
+    let units = win32_rt_base.utf8_to_utf16_units(name)
+    checked_name_units(units.view_of(), kind)
+}

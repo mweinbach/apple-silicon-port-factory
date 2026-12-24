@@ -1,0 +1,781 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/rx_local.rs.
+// References: SDK `lmaccess.h`, OpenNT `rxserver.h`, `[MS-RAP]`, and
+// Wine 12.0-rc2 dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Guest-local legacy down-level (`Rx*`) LAN Manager APIs (`RxNetAccessAdd`,
+/// `RxNetAccessDel`, `RxNetAccessGetInfo`, `RxNetAccessSetInfo`,
+/// `RxNetAccessEnum`, `RxNetAccessGetUserPerms`, `RxNetServerEnum`).
+namespace win32_netapi32_b
+
+priv const MAXPERMENTRIES: u32 = 64u32
+priv const ACCESS_ALL: u32 = 0x7Fu32
+priv const ACCESS_GROUP: u32 = 0x8000u32
+priv const ACCESS_ATTR_VALID_MASK: u32 = 0x0FF1u32
+
+priv const ACCESS_RESOURCE_NAME_PARMNUM: u32 = 1u32
+priv const ACCESS_ATTR_PARMNUM: u32 = 2u32
+priv const ACCESS_COUNT_PARMNUM: u32 = 3u32
+priv const ACCESS_ACCESS_LIST_PARMNUM: u32 = 4u32
+priv const ACCESS_ATTR_INFOLEVEL: u32 = 1002u32
+
+priv const NERR_RESOURCE_NOT_FOUND: u32 = 2222u32
+priv const NERR_RESOURCE_EXISTS: u32 = 2225u32
+priv const NERR_ACF_TOO_MANY_LISTS: u32 = 2230u32
+
+priv const ACCESS_INFO_0_SIZE: u64 = 8u64
+priv const ACCESS_INFO_1_SIZE: u64 = 16u64
+priv const ACCESS_LIST_SIZE: u64 = 16u64
+priv const SERVER_INFO_100_SIZE: u64 = 16u64
+priv const SERVER_INFO_101_SIZE: u64 = 40u64
+
+@derive(Eq, Show)
+priv struct AccessEntry {
+    ugname: str
+    access: u32
+}
+
+@derive(Eq, Show)
+priv struct AccessRecord {
+    resource: str
+    attr: u32
+    entries: Vec<AccessEntry>
+}
+
+priv fn clone_access_record(r: AccessRecord) -> AccessRecord {
+    let entries: Vec<AccessEntry> = Vec.with_capacity(r.entries.len())
+    for i in 0u64..r.entries.len() {
+        entries.push(AccessEntry {
+            ugname: r.entries[i].ugname.clone()
+            access: r.entries[i].access
+        })
+    }
+    AccessRecord { resource: r.resource.clone(), attr: r.attr, entries: move entries }
+}
+
+priv fn rx_normalize_resource_path(va: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(raw) = guest_string(va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if raw.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let (units, kind) = match paths_canonicalize_va(va) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if (kind & 1u32) != 0u32 { return .Err(ERROR_INVALID_NAME) }
+    while units.len() > 1u64 && units[units.len() - 1u64] == 92u16 {
+        if units.len() == 3u64 && units[1u64] == 58u16 { break }
+        let _ = (try units.pop()).is_ok()
+    }
+    match utf16_units_to_str_strict(units.view_of()) {
+        .Some(s) => .Ok(move s)
+        .None => .Err(ERROR_INVALID_NAME)
+    }
+}
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn str_rfind_backslash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 92u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rx_parent_resource(p: str) -> Option<str> {
+    if p == "\\" { return .None }
+    if p.len() == 3u64 && is_ascii_alpha_byte(p.byte(0u64)) && p.byte(1u64) == 58u8 && p.byte(2u64) == 92u8 {
+        return .None
+    }
+    if p.starts_with("\\\\") {
+        let slashes = 0u32
+        for i in 2u64..p.len() {
+            if p.byte(i) == 92u8 {
+                slashes += 1u32
+                if slashes == 2u32 { break }
+            }
+        }
+        if slashes < 2u32 { return .None }
+        let .Some(last) = str_rfind_backslash(p) else { return .None }
+        return .Some(p[0u64..last].clone())
+    }
+    let .Some(last) = str_rfind_backslash(p) else { return .None }
+    if last == 0u64 { return .Some("\\") }
+    if last == 2u64 && is_ascii_alpha_byte(p.byte(0u64)) && p.byte(1u64) == 58u8 {
+        return .Some(p[0u64..3u64].clone())
+    }
+    .Some(p[0u64..last].clone())
+}
+
+priv fn fold_utf16(s: str) -> Vec<u16> needs { NetApi32BHost } {
+    let u = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..u.len() {
+        u[i] = wupper(u[i])
+    }
+    u
+}
+
+priv fn rx_matches_base_path(resource: str, base_opt: Option<str>, recursive: bool) -> bool needs {
+    NetApi32BHost,
+} {
+    let .Some(base) = base_opt else {
+        return recursive || rx_parent_resource(resource).is_none()
+    }
+    let res_u = fold_utf16(resource)
+    let base_u = fold_utf16(base)
+    if res_u.len() == base_u.len() {
+        let eq = true
+        for i in 0u64..res_u.len() {
+            if res_u[i] != base_u[i] {
+                eq = false
+                break
+            }
+        }
+        if eq { return true }
+    }
+    let slash = 92u16
+    let tail_start: u64 = if !base_u.is_empty() && base_u[base_u.len() - 1u64] == slash {
+        if res_u.len() <= base_u.len() { return false }
+        for i in 0u64..base_u.len() {
+            if res_u[i] != base_u[i] { return false }
+        }
+        base_u.len()
+    } else {
+        if res_u.len() <= base_u.len() + 1u64 { return false }
+        for i in 0u64..base_u.len() {
+            if res_u[i] != base_u[i] { return false }
+        }
+        if res_u[base_u.len()] != slash { return false }
+        base_u.len() + 1u64
+    }
+    if recursive { return true }
+    for i in tail_start..res_u.len() {
+        if res_u[i] == slash { return false }
+    }
+    true
+}
+
+priv fn rx_validate_trustee(va: u64, kind: u32) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(text) = guest_string(va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if text.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
+    let units = match checked_name_va(va, kind) {
+        .Ok(u) => move u
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..units.len() {
+        if units[i] == 42u16 { return .Err(ERROR_INVALID_NAME) }
+    }
+    match utf16_units_to_str_strict(units.view_of()) {
+        .Some(s) => .Ok(move s)
+        .None => .Err(ERROR_INVALID_NAME)
+    }
+}
+
+priv fn rx_parse_access_list(
+    buf_va: u64,
+    count: u32,
+    parm_err_va: u64,
+) -> Result<Vec<AccessEntry>, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if count > MAXPERMENTRIES {
+        if parm_err_va != 0u64 { let _ = guest_wr_u32(parm_err_va, ACCESS_COUNT_PARMNUM) }
+        return .Err(NERR_ACF_TOO_MANY_LISTS)
+    }
+    let .Some(list_base) = checked_add64(buf_va, ACCESS_INFO_1_SIZE) else {
+        return .Err(parameter_error(parm_err_va, ACCESS_ACCESS_LIST_PARMNUM))
+    }
+    if count > 0u32 && !readable(list_base, count.to_u64(), ACCESS_LIST_SIZE) {
+        return .Err(parameter_error(parm_err_va, ACCESS_ACCESS_LIST_PARMNUM))
+    }
+    let entries: Vec<AccessEntry> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let item_va = list_base + (i * ACCESS_LIST_SIZE)
+        let .Some(ug_va) = guest_rd_u64(item_va) else {
+            return .Err(parameter_error(parm_err_va, ACCESS_ACCESS_LIST_PARMNUM))
+        }
+        let .Some(acc) = guest_rd_u32(item_va + 8u64) else {
+            return .Err(parameter_error(parm_err_va, ACCESS_ACCESS_LIST_PARMNUM))
+        }
+        if (acc & not32(ACCESS_ALL | ACCESS_GROUP)) != 0u32 {
+            return .Err(parameter_error(parm_err_va, ACCESS_ACCESS_LIST_PARMNUM))
+        }
+        let is_group = (acc & ACCESS_GROUP) != 0u32
+        let kind = if is_group { NAMETYPE_GROUP } else { NAMETYPE_USER }
+        let .Ok(ugname) = rx_validate_trustee(ug_va, kind) else {
+            return .Err(parameter_error(parm_err_va, ACCESS_ACCESS_LIST_PARMNUM))
+        }
+        for j in 0u64..entries.len() {
+            if ((entries[j].access & ACCESS_GROUP) != 0u32) == is_group
+                && eq_ci(entries[j].ugname, ugname)
+            {
+                return .Err(parameter_error(parm_err_va, ACCESS_ACCESS_LIST_PARMNUM))
+            }
+        }
+        let saved = get_last_error()
+        let exists = if is_group {
+            NetApi32BHost.sam_group_exists(ugname)
+        } else {
+            NetApi32BHost.sam_user_exists(ugname)
+        }
+        set_last_error(saved)
+        if !exists {
+            return .Err(if is_group { NERR_GROUP_NOT_FOUND } else { NERR_USER_NOT_FOUND })
+        }
+        entries.push(AccessEntry { ugname, access: acc })
+    }
+    .Ok(move entries)
+}
+
+priv fn rx_record_sizes(rec: AccessRecord, level: u32) -> Option<(u64, u64)> {
+    if level == 0u32 {
+        return .Some((ACCESS_INFO_0_SIZE, wstr_bytes(rec.resource)))
+    }
+    if level == 1u32 {
+        let .Some(lb) = checked_mul64(rec.entries.len(), ACCESS_LIST_SIZE) else { return .None }
+        let .Some(fixed) = checked_add64(ACCESS_INFO_1_SIZE, lb) else { return .None }
+        let strings = wstr_bytes(rec.resource)
+        for i in 0u64..rec.entries.len() {
+            let .Some(next) = checked_add64(strings, wstr_bytes(rec.entries[i].ugname)) else { return .None }
+            strings = next
+        }
+        return .Some((fixed, strings))
+    }
+    .None
+}
+
+priv fn rx_pack_access_records(
+    mut st: NetApi32BState,
+    records: [AccessRecord],
+    level: u32,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let header_bytes = 0u64
+    let string_bytes = 0u64
+    for i in 0u64..records.len() {
+        let .Some((fixed, strings)) = rx_record_sizes(records[i], level) else {
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        let .Some(nh) = checked_add64(header_bytes, fixed) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let .Some(ns) = checked_add64(string_bytes, strings) else { return ERROR_NOT_ENOUGH_MEMORY }
+        header_bytes = nh
+        string_bytes = ns
+    }
+    let .Some(total_bytes) = checked_add64(header_bytes, string_bytes) else {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let p = match packer_alloc(mut st, total_bytes, header_bytes) {
+        .Ok(pk) => pk
+        .Err(code) => return code
+    }
+    let offset = 0u64
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        if level == 0u32 {
+            let rptr = packer_push_wstr(mut p, rec.resource)
+            let _ = guest_wr_u64(p.base + offset, rptr)
+            offset += ACCESS_INFO_0_SIZE
+        } else if level == 1u32 {
+            let rptr = packer_push_wstr(mut p, rec.resource)
+            let _ = guest_wr_u64(p.base + offset, rptr)
+            let _ = guest_wr_u32(p.base + offset + 8u64, rec.attr)
+            let _ = guest_wr_u32(p.base + offset + 12u64, rec.entries.len().to_u32())
+            offset += ACCESS_INFO_1_SIZE
+            for j in 0u64..rec.entries.len() {
+                let uptr = packer_push_wstr(mut p, rec.entries[j].ugname)
+                let _ = guest_wr_u64(p.base + offset, uptr)
+                let _ = guest_wr_u32(p.base + offset + 8u64, rec.entries[j].access)
+                offset += ACCESS_LIST_SIZE
+            }
+        } else {
+            packer_abort(mut st, mut p)
+            return ERROR_INVALID_LEVEL
+        }
+    }
+    packer_publish(mut st, mut p, bufptr_va)
+}
+
+/// `RxNetAccessAdd(ServerName, Level, Buffer, ParmError)`.
+pub fn op_rx_net_access_add(
+    mut st: NetApi32BState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if parm_err_va != 0u64 {
+        if !writable(parm_err_va, 1u64, 4u64) { return ERROR_INVALID_PARAMETER }
+        let _ = guest_wr_u32(parm_err_va, 0u32)
+    }
+    if level != 1u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(code) { return code }
+    if !readable(buf_va, 1u64, ACCESS_INFO_1_SIZE) { return ERROR_INVALID_PARAMETER }
+    let .Some(res_va) = guest_rd_u64(buf_va) else { return ERROR_INVALID_PARAMETER }
+    let .Some(attr) = guest_rd_u32(buf_va + 8u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(cnt) = guest_rd_u32(buf_va + 12u64) else { return ERROR_INVALID_PARAMETER }
+    let .Ok(resource) = rx_normalize_resource_path(res_va) else {
+        return parameter_error(parm_err_va, ACCESS_RESOURCE_NAME_PARMNUM)
+    }
+    if (attr & not32(ACCESS_ATTR_VALID_MASK)) != 0u32 {
+        return parameter_error(parm_err_va, ACCESS_ATTR_PARMNUM)
+    }
+    let entries = match rx_parse_access_list(buf_va, cnt, parm_err_va) {
+        .Ok(v) => move v
+        .Err(code) => return code
+    }
+    for i in 0u64..st.rx_access_records.len() {
+        if eq_ci(st.rx_access_records[i].resource, resource) {
+            return NERR_RESOURCE_EXISTS
+        }
+    }
+    st.rx_access_records.push(AccessRecord { resource, attr, entries: move entries })
+    NERR_SUCCESS
+}
+
+/// `RxNetAccessDel(ServerName, Resource)`.
+pub fn op_rx_net_access_del(mut st: NetApi32BState, server_va: u64, res_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if local_request(server_va) is .Err(code) { return code }
+    let resource = match rx_normalize_resource_path(res_va) {
+        .Ok(r) => move r
+        .Err(code) => return code
+    }
+    let found = false
+    let kept: Vec<AccessRecord> = Vec.with_capacity(st.rx_access_records.len())
+    for i in 0u64..st.rx_access_records.len() {
+        if !found && eq_ci(st.rx_access_records[i].resource, resource) {
+            found = true
+        } else {
+            kept.push(clone_access_record(st.rx_access_records[i]))
+        }
+    }
+    if !found { return NERR_RESOURCE_NOT_FOUND }
+    st.rx_access_records = move kept
+    NERR_SUCCESS
+}
+
+/// `RxNetAccessGetInfo(ServerName, Resource, Level, BufPtr)`.
+pub fn op_rx_net_access_get_info(
+    mut st: NetApi32BState,
+    server_va: u64,
+    res_va: u64,
+    level: u32,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    if level != 0u32 && level != 1u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(code) { return code }
+    let resource = match rx_normalize_resource_path(res_va) {
+        .Ok(r) => move r
+        .Err(code) => return code
+    }
+    let found: Vec<AccessRecord> = []
+    for i in 0u64..st.rx_access_records.len() {
+        if eq_ci(st.rx_access_records[i].resource, resource) {
+            found.push(clone_access_record(st.rx_access_records[i]))
+            break
+        }
+    }
+    if found.is_empty() { return NERR_RESOURCE_NOT_FOUND }
+    rx_pack_access_records(mut st, found.view_of(), level, bufptr_va)
+}
+
+/// `RxNetAccessSetInfo(ServerName, Resource, Level, Buffer, ParmError)`.
+pub fn op_rx_net_access_set_info(
+    mut st: NetApi32BState,
+    server_va: u64,
+    res_va: u64,
+    level: u32,
+    buf_va: u64,
+    parm_err_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let pe = parm_err_va
+    if pe != 0u64 {
+        if !writable(pe, 1u64, 4u64) { return ERROR_INVALID_PARAMETER }
+        let _ = guest_wr_u32(pe, 0u32)
+    }
+    if level != 1u32 && level != ACCESS_ATTR_INFOLEVEL { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(code) { return code }
+    let resource = match rx_normalize_resource_path(res_va) {
+        .Ok(r) => move r
+        .Err(code) => return code
+    }
+    let new_attr = 0u32
+    let new_entries: Option<Vec<AccessEntry>> = .None
+    if level == ACCESS_ATTR_INFOLEVEL {
+        if !readable(buf_va, 1u64, 4u64) { return ERROR_INVALID_PARAMETER }
+        let .Some(a) = guest_rd_u32(buf_va) else { return ERROR_INVALID_PARAMETER }
+        if (a & not32(ACCESS_ATTR_VALID_MASK)) != 0u32 {
+            return parameter_error(pe, ACCESS_ATTR_PARMNUM)
+        }
+        new_attr = a
+    } else {
+        if !readable(buf_va, 1u64, ACCESS_INFO_1_SIZE) { return ERROR_INVALID_PARAMETER }
+        let .Some(a) = guest_rd_u32(buf_va + 8u64) else { return ERROR_INVALID_PARAMETER }
+        let .Some(cnt) = guest_rd_u32(buf_va + 12u64) else { return ERROR_INVALID_PARAMETER }
+        if (a & not32(ACCESS_ATTR_VALID_MASK)) != 0u32 {
+            return parameter_error(pe, ACCESS_ATTR_PARMNUM)
+        }
+        let entries = match rx_parse_access_list(buf_va, cnt, pe) {
+            .Ok(v) => move v
+            .Err(code) => return code
+        }
+        new_attr = a
+        new_entries = .Some(move entries)
+    }
+    for i in 0u64..st.rx_access_records.len() {
+        if eq_ci(st.rx_access_records[i].resource, resource) {
+            let cur = clone_access_record(st.rx_access_records[i])
+            cur.attr = new_attr
+            if new_entries is .Some(ents) {
+                cur.entries = move ents
+            }
+            st.rx_access_records[i] = move cur
+            return NERR_SUCCESS
+        }
+    }
+    NERR_RESOURCE_NOT_FOUND
+}
+
+/// `RxNetAccessEnum(ServerName, BasePath, Recursive, Level, BufPtr, PrefMaxLen, EntriesRead, TotalEntries, ResumeHandle)`.
+pub fn op_rx_net_access_enum(
+    mut st: NetApi32BState,
+    server_va: u64,
+    base_path_va: u64,
+    recursive: u32,
+    level: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    entriesread_va: u64,
+    totalentries_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64)
+        || !writable(entriesread_va, 1u64, 4u64)
+        || !writable(totalentries_va, 1u64, 4u64)
+        || (resume_va != 0u64 && !writable(resume_va, 1u64, 4u64))
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    let _ = guest_wr_u32(entriesread_va, 0u32)
+    let _ = guest_wr_u32(totalentries_va, 0u32)
+    if level != 0u32 && level != 1u32 { return ERROR_INVALID_LEVEL }
+    if local_request(server_va) is .Err(code) { return code }
+    let base_filter: Option<str> = if base_path_va == 0u64 {
+        .None
+    } else {
+        let .Some(raw) = guest_string(base_path_va, true) else { return ERROR_INVALID_PARAMETER }
+        if raw.is_empty() {
+            .None
+        } else {
+            match rx_normalize_resource_path(base_path_va) {
+                .Ok(p) => .Some(move p)
+                .Err(code) => return code
+            }
+        }
+    }
+    let matched: Vec<AccessRecord> = []
+    for i in 0u64..st.rx_access_records.len() {
+        if rx_matches_base_path(st.rx_access_records[i].resource, base_filter, recursive != 0u32) {
+            matched.push(clone_access_record(st.rx_access_records[i]))
+        }
+    }
+    // Insertion sort by `compare_ci` (stable and `NetApi32BHost`-safe).
+    for i in 1u64..matched.len() {
+        let j = i
+        while j > 0u64 {
+            if compare_ci(matched[j - 1u64].resource, matched[j].resource) is .Greater {
+                let tmp = clone_access_record(matched[j - 1u64])
+                matched[j - 1u64] = clone_access_record(matched[j])
+                matched[j] = move tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let start = if resume_va == 0u64 { 0u64 } else { (guest_rd_u32(resume_va) ?? 0u32).to_u64() }
+    if start >= matched.len() {
+        if resume_va != 0u64 { let _ = guest_wr_u32(resume_va, 0u32) }
+        return NERR_SUCCESS
+    }
+    let rem_len = matched.len() - start
+    let limit = if prefmaxlen == MAX_PREFERRED_LENGTH { std.u64.MAX } else { prefmaxlen.to_u64() }
+    let count = 0u64
+    let used = 0u64
+    for i in start..matched.len() {
+        let .Some((fixed, strings)) = rx_record_sizes(matched[i], level) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let .Some(cost) = checked_add64(fixed, strings) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let .Some(next) = checked_add64(used, cost) else { return ERROR_NOT_ENOUGH_MEMORY }
+        if next > limit { break }
+        used = next
+        count += 1u64
+    }
+    if count == 0u64 {
+        let _ = guest_wr_u32(totalentries_va, rem_len.to_u32())
+        return NERR_BUF_TOO_SMALL
+    }
+    let chosen: Vec<AccessRecord> = Vec.with_capacity(count)
+    for i in start..(start + count) {
+        chosen.push(clone_access_record(matched[i]))
+    }
+    let status = rx_pack_access_records(mut st, chosen.view_of(), level, bufptr_va)
+    if status != NERR_SUCCESS { return status }
+    let _ = guest_wr_u32(entriesread_va, count.to_u32())
+    let _ = guest_wr_u32(totalentries_va, rem_len.to_u32())
+    if start + count < matched.len() {
+        if resume_va != 0u64 { let _ = guest_wr_u32(resume_va, (start + count).to_u32()) }
+        ERROR_MORE_DATA
+    } else {
+        if resume_va != 0u64 { let _ = guest_wr_u32(resume_va, 0u32) }
+        NERR_SUCCESS
+    }
+}
+
+/// `RxNetAccessGetUserPerms(ServerName, UgName, Resource, Perms)`.
+pub fn op_rx_net_access_get_user_perms(
+    st: NetApi32BState,
+    server_va: u64,
+    ugname_va: u64,
+    res_va: u64,
+    perms_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(perms_va, 1u64, 4u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u32(perms_va, 0u32)
+    if local_request(server_va) is .Err(code) { return code }
+    let ugname = match rx_validate_trustee(ugname_va, NAMETYPE_USER) {
+        .Ok(n) => move n
+        .Err(code) => return code
+    }
+    let resource = match rx_normalize_resource_path(res_va) {
+        .Ok(r) => move r
+        .Err(code) => return code
+    }
+    let saved = get_last_error()
+    let is_user = false
+    let user_groups: Vec<str> = []
+    if NetApi32BHost.sam_user_exists(ugname) {
+        is_user = true
+        user_groups = NetApi32BHost.sam_user_groups(ugname)
+    } else if !NetApi32BHost.sam_group_exists(ugname) {
+        set_last_error(saved)
+        return NERR_USER_NOT_FOUND
+    }
+    set_last_error(saved)
+
+    let resolved: Option<AccessRecord> = .None
+    let cur: Option<str> = .Some(move resource)
+    while cur is .Some(path) {
+        for i in 0u64..st.rx_access_records.len() {
+            if eq_ci(st.rx_access_records[i].resource, path) {
+                resolved = .Some(clone_access_record(st.rx_access_records[i]))
+                break
+            }
+        }
+        if resolved.is_some() { break }
+        cur = rx_parent_resource(path)
+    }
+    let .Some(record) = resolved else { return NERR_RESOURCE_NOT_FOUND }
+
+    let effective = 0u32
+    if is_user {
+        let has_explicit = false
+        for i in 0u64..record.entries.len() {
+            if (record.entries[i].access & ACCESS_GROUP) == 0u32
+                && eq_ci(record.entries[i].ugname, ugname)
+            {
+                effective = record.entries[i].access & ACCESS_ALL
+                has_explicit = true
+                break
+            }
+        }
+        if !has_explicit {
+            for i in 0u64..record.entries.len() {
+                if (record.entries[i].access & ACCESS_GROUP) != 0u32 {
+                    for g in 0u64..user_groups.len() {
+                        if eq_ci(user_groups[g], record.entries[i].ugname) {
+                            effective = effective | (record.entries[i].access & ACCESS_ALL)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0u64..record.entries.len() {
+            if (record.entries[i].access & ACCESS_GROUP) != 0u32
+                && eq_ci(record.entries[i].ugname, ugname)
+            {
+                effective = record.entries[i].access & ACCESS_ALL
+                break
+            }
+        }
+    }
+    let _ = guest_wr_u32(perms_va, effective)
+    NERR_SUCCESS
+}
+
+priv fn has_ctrl_char(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) < 32u8 { return true }
+    }
+    false
+}
+
+/// `RxNetServerEnum(UncServerName, TransportName, Level, BufPtr, PrefMaxSize, EntriesRead, TotalEntries, ServerType, Domain, FirstNameToReturn)`.
+pub fn op_rx_net_server_enum(
+    mut st: NetApi32BState,
+    unc_server_va: u64,
+    transport_va: u64,
+    level: u32,
+    bufptr_va: u64,
+    prefmaxlen: u32,
+    entries_read_va: u64,
+    total_entries_va: u64,
+    server_type: u32,
+    domain_va: u64,
+    first_name_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64)
+        || !writable(entries_read_va, 1u64, 4u64)
+        || !writable(total_entries_va, 1u64, 4u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    let _ = guest_wr_u32(entries_read_va, 0u32)
+    let _ = guest_wr_u32(total_entries_va, 0u32)
+    if level != 100u32 && level != 101u32 { return ERROR_INVALID_LEVEL }
+    if local_request(unc_server_va) is .Err(code) { return code }
+
+    let first_name = if first_name_va == 0u64 {
+        ""
+    } else {
+        let .Some(s) = guest_string(first_name_va, true) else { return ERROR_INVALID_PARAMETER }
+        if wstr_len(s) > 260u64 || has_ctrl_char(s) { return ERROR_INVALID_PARAMETER }
+        move s
+    }
+    let server_opt: Option<str> = if unc_server_va == 0u64 {
+        .None
+    } else {
+        let .Some(s) = guest_string(unc_server_va, true) else { return ERROR_INVALID_NAME }
+        .Some(move s)
+    }
+    let transport_opt: Option<str> = if transport_va == 0u64 {
+        .None
+    } else {
+        let .Some(s) = guest_string(transport_va, true) else { return ERROR_INVALID_PARAMETER }
+        .Some(move s)
+    }
+    let domain_opt: Option<str> = if domain_va == 0u64 {
+        .None
+    } else {
+        let .Some(s) = guest_string(domain_va, true) else { return ERROR_INVALID_PARAMETER }
+        .Some(move s)
+    }
+
+    let raw_rows = match NetApi32BHost.browser_server_enum(server_opt, transport_opt, level, server_type, domain_opt) {
+        .Ok(r) => move r
+        .Err(code) => return code
+    }
+    let rows: Vec<HostServerRow> = []
+    for i in 0u64..raw_rows.len() {
+        let r = HostServerRow {
+            platform_id: raw_rows[i].platform_id
+            name: raw_rows[i].name.clone()
+            version_major: raw_rows[i].version_major
+            version_minor: raw_rows[i].version_minor
+            sv_type: raw_rows[i].sv_type
+            comment: raw_rows[i].comment.clone()
+        }
+        if first_name.is_empty() || !(compare_ci(r.name, first_name) is .Less) {
+            rows.push(move r)
+        }
+    }
+    for i in 1u64..rows.len() {
+        let j = i
+        while j > 0u64 {
+            if compare_ci(rows[j - 1u64].name, rows[j].name) is .Greater {
+                let tmp = HostServerRow {
+                    platform_id: rows[j - 1u64].platform_id
+                    name: rows[j - 1u64].name.clone()
+                    version_major: rows[j - 1u64].version_major
+                    version_minor: rows[j - 1u64].version_minor
+                    sv_type: rows[j - 1u64].sv_type
+                    comment: rows[j - 1u64].comment.clone()
+                }
+                rows[j - 1u64] = HostServerRow {
+                    platform_id: rows[j].platform_id
+                    name: rows[j].name.clone()
+                    version_major: rows[j].version_major
+                    version_minor: rows[j].version_minor
+                    sv_type: rows[j].sv_type
+                    comment: rows[j].comment.clone()
+                }
+                rows[j] = move tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if rows.is_empty() { return NERR_SUCCESS }
+
+    let fixed_size = if level == 100u32 { SERVER_INFO_100_SIZE } else { SERVER_INFO_101_SIZE }
+    let limit = if prefmaxlen == MAX_PREFERRED_LENGTH { std.u64.MAX } else { prefmaxlen.to_u64() }
+    let count = 0u64
+    let used_bytes = 0u64
+    for i in 0u64..rows.len() {
+        let .Some(c1) = checked_add64(fixed_size, wstr_bytes(rows[i].name)) else { return ERROR_NOT_ENOUGH_MEMORY }
+        let cost = if level == 100u32 {
+            c1
+        } else {
+            let .Some(c2) = checked_add64(c1, wstr_bytes(rows[i].comment)) else { return ERROR_NOT_ENOUGH_MEMORY }
+            c2
+        }
+        let .Some(next) = checked_add64(used_bytes, cost) else { return ERROR_NOT_ENOUGH_MEMORY }
+        if next > limit { break }
+        used_bytes = next
+        count += 1u64
+    }
+    if count == 0u64 {
+        let _ = guest_wr_u32(total_entries_va, rows.len().to_u32())
+        return NERR_BUF_TOO_SMALL
+    }
+    let .Some(hdr) = checked_mul64(fixed_size, count) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let p = match packer_alloc(mut st, used_bytes, hdr) {
+        .Ok(pk) => pk
+        .Err(code) => return code
+    }
+    for i in 0u64..count {
+        let slot = p.base + (i * fixed_size)
+        let nptr = packer_push_wstr(mut p, rows[i].name)
+        let _ = guest_wr_u32(slot, rows[i].platform_id)
+        let _ = guest_wr_u64(slot + 8u64, nptr)
+        if level == 101u32 {
+            let cptr = packer_push_wstr(mut p, rows[i].comment)
+            let _ = guest_wr_u32(slot + 16u64, rows[i].version_major)
+            let _ = guest_wr_u32(slot + 20u64, rows[i].version_minor)
+            let _ = guest_wr_u32(slot + 24u64, rows[i].sv_type)
+            let _ = guest_wr_u64(slot + 32u64, cptr)
+        }
+    }
+    let status = packer_publish(mut st, mut p, bufptr_va)
+    if status != NERR_SUCCESS { return status }
+    let _ = guest_wr_u32(entries_read_va, count.to_u32())
+    let _ = guest_wr_u32(total_entries_va, rows.len().to_u32())
+    if count < rows.len() { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}

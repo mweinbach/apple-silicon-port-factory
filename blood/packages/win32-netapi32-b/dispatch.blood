@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32.rs and netapi32/ (slice 0x5C).
+// Adapted from Wine 12.0-rc2 dlls/netapi32/netapi32.spec.
+// Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk, 2003 Juan Lang,
+// 2005-2006 Paul Vriens, 2006 Robert Reif, 2013 Hans Leidekker for CodeWeavers,
+// 2020 Dmitry Timoshkov, and the Wine project authors.
+
+/// Export catalog (`101` `.FnPtr` exports on `netapi32.dll`, `0` `.DataPtr`,
+/// `0` `.Forward`, `0` fixed ordinals), `DllRegistry` registration preserving
+/// existing direct concrete `.FnPtr`/`.DataPtr` bindings while upgrading
+/// `.WineStub`/`.Forward`, VA/token decoding, and range-split Win64 ABI
+/// dispatch (`<= 52` arms per `match`).
+namespace win32_netapi32_b
+
+/// Exact ASCII-sorted names of all `101` `netapi32.dll` exports owned by slot `0x5C`.
+pub const EXPORT_NAMES: [str; 101] = [
+    "DavGetHTTPFromUNCPath"
+    "DavGetUNCFromHTTPPath"
+    "DavRegisterAuthCallback"
+    "DavUnregisterAuthCallback"
+    "DsGetDcClose"
+    "DsGetDcCloseW"
+    "DsGetDcNext"
+    "DsGetDcNextA"
+    "DsGetDcNextW"
+    "DsGetDcOpenA"
+    "DsGetDcOpenW"
+    "DsGetSiteNameA"
+    "DsGetSiteNameW"
+    "DsMergeForestTrustInformationW"
+    "I_BrowserQueryEmulatedDomains"
+    "I_BrowserResetNetlogonState"
+    "I_BrowserSetNetlogonState"
+    "I_NetDfsCreateExitPoint"
+    "I_NetDfsCreateLocalPartition"
+    "I_NetDfsDeleteExitPoint"
+    "I_NetDfsDeleteLocalPartition"
+    "I_NetDfsFixLocalVolume"
+    "I_NetDfsGetVersion"
+    "I_NetDfsModifyPrefix"
+    "I_NetDfsSetLocalVolumeState"
+    "I_NetListTraverse"
+    "I_NetServerSetServiceBits"
+    "I_NetServerSetServiceBitsEx"
+    "NetAlertRaise"
+    "NetAlertRaiseEx"
+    "NetAuditClear"
+    "NetAuditRead"
+    "NetAuditWrite"
+    "NetDfsAdd"
+    "NetDfsEnum"
+    "NetDfsGetInfo"
+    "NetDfsManagerGetConfigInfo"
+    "NetDfsMove"
+    "NetDfsRemove"
+    "NetDfsRename"
+    "NetDfsSetInfo"
+    "NetErrorLogClear"
+    "NetErrorLogRead"
+    "NetErrorLogWrite"
+    "NetMessageBufferSend"
+    "NetRplAdapterAdd"
+    "NetRplAdapterDel"
+    "NetRplAdapterEnum"
+    "NetRplBootAdd"
+    "NetRplBootDel"
+    "NetRplBootEnum"
+    "NetRplClose"
+    "NetRplConfigAdd"
+    "NetRplConfigDel"
+    "NetRplConfigEnum"
+    "NetRplGetInfo"
+    "NetRplOpen"
+    "NetRplProfileAdd"
+    "NetRplProfileClone"
+    "NetRplProfileDel"
+    "NetRplProfileEnum"
+    "NetRplProfileGetInfo"
+    "NetRplProfileSetInfo"
+    "NetRplSetInfo"
+    "NetRplVendorAdd"
+    "NetRplVendorDel"
+    "NetRplVendorEnum"
+    "NetRplWkstaAdd"
+    "NetRplWkstaClone"
+    "NetRplWkstaDel"
+    "NetRplWkstaEnum"
+    "NetRplWkstaGetInfo"
+    "NetRplWkstaSetInfo"
+    "NetServiceControl"
+    "NetServiceInstall"
+    "NetpAllocConfigName"
+    "NetpApiStatusToNtStatus"
+    "NetpAssertFailed"
+    "NetpCopyStringToBuffer"
+    "NetpGetDomainName"
+    "NetpLocalTimeZoneOffset"
+    "NetpLogonPutUnicodeString"
+    "NetpNetBiosAddName"
+    "NetpNetBiosCall"
+    "NetpNetBiosDelName"
+    "NetpNetBiosGetAdapterNumbers"
+    "NetpNetBiosHangup"
+    "NetpNetBiosReceive"
+    "NetpNetBiosReset"
+    "NetpNetBiosSend"
+    "NetpNtStatusToApiStatus"
+    "NetpPackString"
+    "NetpSmbCheck"
+    "NetpStringToNetBiosName"
+    "RxNetAccessAdd"
+    "RxNetAccessDel"
+    "RxNetAccessEnum"
+    "RxNetAccessGetInfo"
+    "RxNetAccessGetUserPerms"
+    "RxNetAccessSetInfo"
+    "RxNetServerEnum"
+]
+
+/// Return the exact case-sensitive `netapi32.dll` export name for dense ID `0..101`.
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[id].clone())
+}
+
+/// Return the fixed ordinal for dense ID `id` (`netapi32.spec` has `0` fixed ordinals).
+pub fn ordinal_for_id(_id: u64) -> Option<u16> {
+    .None
+}
+
+/// Look up the dense export ID (`0..101`) for an exact case-sensitive symbol name.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense ID `0..101`.
+pub fn export_va_by_id(id: u64) -> Option<u64> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (id * DISPATCH_STRIDE))
+}
+
+/// Decode a synthetic VA relative to `(base_va, stride)` back into its dense ID.
+pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 || va < base_va { return .None }
+    let delta = va - base_va
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Return `true` iff `va` maps to one of the `101` default dispatch tokens.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(NETAPI32_DLL, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(NETAPI32_DLL, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+/// Validate `(base_va, stride)` and register all `101` `.FnPtr` exports on
+/// `netapi32.dll` only, preserving existing direct concrete `.FnPtr`/`.DataPtr`
+/// entries while upgrading `.WineStub` / `.Forward` entries.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base_va == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base_va, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(NETAPI32_DLL, .Name(name.clone()), .FnPtr(base_va + (i * stride)))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all `101` `.FnPtr` exports on `netapi32.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+// Range-split dispatch (`<= 52` arms per `match`)
+
+priv fn dispatch_0_50(
+    mut st: NetApi32BState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    match id {
+        0u64 => .Some(op_dav_get_http_from_unc_path(a.rcx, a.rdx, a.r8).to_u64())
+        1u64 => .Some(op_dav_get_unc_from_http_path(a.rcx, a.rdx, a.r8).to_u64())
+        2u64 => .Some(op_dav_register_auth_callback(mut st, a.rcx, low_u32(a.rdx)).to_u64())
+        3u64 => {
+            op_dav_unregister_auth_callback(mut st, low_u32(a.rcx))
+            .Some(0u64)
+        }
+        4u64 | 5u64 => {
+            op_ds_get_dc_close(mut st, a.rcx)
+            .Some(0u64)
+        }
+        6u64 | 7u64 | 8u64 => .Some(op_ds_get_dc_next(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        9u64 => .Some(op_ds_get_dc_open_a(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64)).to_u64())
+        10u64 => .Some(op_ds_get_dc_open_w(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64)).to_u64())
+        11u64 => .Some(op_ds_get_site_name_a(a.rcx, a.rdx).to_u64())
+        12u64 => .Some(op_ds_get_site_name_w(a.rcx, a.rdx).to_u64())
+        13u64 => .Some(op_ds_merge_forest_trust_information_w(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        14u64 => .Some(op_i_browser_query_emulated_domains(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        15u64 => .Some(op_i_browser_reset_netlogon_state(mut st, a.rcx).to_u64())
+        16u64 => .Some(op_i_browser_set_netlogon_state(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        17u64 => .Some(op_i_net_dfs_create_exit_point(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64)).to_u64())
+        18u64 => .Some(op_i_net_dfs_create_local_partition(mut st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64), low_i32(win64_arg(a, 6u64))).to_u64())
+        19u64 => .Some(op_i_net_dfs_delete_exit_point(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        20u64 => .Some(op_i_net_dfs_delete_local_partition(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        21u64 => .Some(op_i_net_dfs_fix_local_volume(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64), win64_arg(a, 7u64), low_u32(win64_arg(a, 8u64))).to_u64())
+        22u64 => .Some(op_i_net_dfs_get_version(a.rcx, a.rdx).to_u64())
+        23u64 => .Some(op_i_net_dfs_modify_prefix(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        24u64 => .Some(op_i_net_dfs_set_local_volume_state(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        25u64 => .Some(op_i_net_list_traverse(a.rcx, a.rdx, low_u32(a.r8)))
+        26u64 => .Some(op_i_net_server_set_service_bits(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)).to_u64())
+        27u64 => .Some(op_i_net_server_set_service_bits_ex(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64))).to_u64())
+        28u64 => .Some(op_net_alert_raise(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        29u64 => .Some(op_net_alert_raise_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9).to_u64())
+        30u64 => .Some(op_net_audit_clear(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        31u64 => .Some(op_net_audit_read(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), low_u32(win64_arg(a, 6u64)), win64_arg(a, 7u64), low_u32(win64_arg(a, 8u64)), win64_arg(a, 9u64), win64_arg(a, 10u64)).to_u64())
+        32u64 => .Some(op_net_audit_write(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64)).to_u64())
+        33u64 => .Some(op_net_dfs_add(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64))).to_u64())
+        34u64 => .Some(op_net_dfs_enum(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64)).to_u64())
+        35u64 => .Some(op_net_dfs_get_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64)).to_u64())
+        36u64 => .Some(op_net_dfs_manager_get_config_info(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        37u64 => .Some(op_net_dfs_move(mut st, a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        38u64 => .Some(op_net_dfs_remove(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        39u64 => .Some(op_net_dfs_rename(mut st, a.rcx, a.rdx).to_u64())
+        40u64 => .Some(op_net_dfs_set_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64)).to_u64())
+        41u64 => .Some(op_net_error_log_clear(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        42u64 => .Some(op_net_error_log_read(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), low_u32(win64_arg(a, 6u64)), win64_arg(a, 7u64), low_u32(win64_arg(a, 8u64)), win64_arg(a, 9u64), win64_arg(a, 10u64)).to_u64())
+        43u64 => .Some(op_net_error_log_write(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), low_u32(win64_arg(a, 6u64)), win64_arg(a, 7u64)).to_u64())
+        44u64 => .Some(op_net_message_buffer_send(a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64))).to_u64())
+        45u64 => .Some(op_net_rpl_adapter_add(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        46u64 => .Some(op_net_rpl_adapter_del(mut st, a.rcx, a.rdx).to_u64())
+        47u64 => .Some(op_net_rpl_adapter_enum(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64)).to_u64())
+        48u64 => .Some(op_net_rpl_boot_add(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        49u64 => .Some(op_net_rpl_boot_del(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        50u64 => .Some(op_net_rpl_boot_enum(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64)).to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_51_100(
+    mut st: NetApi32BState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    match id {
+        51u64 => .Some(op_net_rpl_close(mut st, a.rcx).to_u64())
+        52u64 => .Some(op_net_rpl_config_add(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        53u64 => .Some(op_net_rpl_config_del(mut st, a.rcx, a.rdx).to_u64())
+        54u64 => .Some(op_net_rpl_config_enum(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), win64_arg(a, 6u64), win64_arg(a, 7u64)).to_u64())
+        55u64 => .Some(op_net_rpl_get_info(mut st, a.rcx, low_u32(a.rdx), a.r8).to_u64())
+        56u64 => .Some(op_net_rpl_open(mut st, a.rcx, a.rdx).to_u64())
+        57u64 => .Some(op_net_rpl_profile_add(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        58u64 => .Some(op_net_rpl_profile_clone(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        59u64 => .Some(op_net_rpl_profile_del(mut st, a.rcx, a.rdx).to_u64())
+        60u64 => .Some(op_net_rpl_profile_enum(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), win64_arg(a, 6u64), win64_arg(a, 7u64)).to_u64())
+        61u64 => .Some(op_net_rpl_profile_get_info(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9).to_u64())
+        62u64 => .Some(op_net_rpl_profile_set_info(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64)).to_u64())
+        63u64 => .Some(op_net_rpl_set_info(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        64u64 => .Some(op_net_rpl_vendor_add(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        65u64 => .Some(op_net_rpl_vendor_del(mut st, a.rcx, a.rdx).to_u64())
+        66u64 => .Some(op_net_rpl_vendor_enum(mut st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64)).to_u64())
+        67u64 => .Some(op_net_rpl_wksta_add(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        68u64 => .Some(op_net_rpl_wksta_clone(mut st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64))).to_u64())
+        69u64 => .Some(op_net_rpl_wksta_del(mut st, a.rcx, a.rdx).to_u64())
+        70u64 => .Some(op_net_rpl_wksta_enum(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), win64_arg(a, 6u64), win64_arg(a, 7u64)).to_u64())
+        71u64 => .Some(op_net_rpl_wksta_get_info(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9).to_u64())
+        72u64 => .Some(op_net_rpl_wksta_set_info(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64)).to_u64())
+        73u64 => .Some(op_net_service_control(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64)).to_u64())
+        74u64 => .Some(op_net_service_install(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64)).to_u64())
+        75u64 => .Some(op_netp_alloc_config_name(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        76u64 => .Some(op_netp_api_status_to_nt_status(low_u32(a.rcx)).to_u64())
+        77u64 => {
+            op_netp_assert_failed(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9)
+            .Some(0u64)
+        }
+        78u64 => .Some(op_netp_copy_string_to_buffer(a.rcx, low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64)).to_u64())
+        79u64 => .Some(op_netp_get_domain_name(mut st, a.rcx).to_u64())
+        80u64 => .Some(i32_to_rax(op_netp_local_time_zone_offset()))
+        81u64 => {
+            op_netp_logon_put_unicode_string(a.rcx, low_u32(a.rdx), a.r8)
+            .Some(0u64)
+        }
+        82u64 => .Some(op_netp_netbios_add_name(mut st, a.rcx, low_u8(a.rdx), a.r8).to_u64())
+        83u64 => .Some(op_netp_netbios_call(mut st, low_u8(a.rcx), a.rdx, a.r8, a.r9).to_u64())
+        84u64 => .Some(op_netp_netbios_del_name(mut st, a.rcx, low_u8(a.rdx)).to_u64())
+        85u64 => .Some(op_netp_netbios_get_adapter_numbers(st, a.rcx, low_u16(a.rdx)).to_u64())
+        86u64 => .Some(op_netp_netbios_hangup(mut st, low_u8(a.rcx), low_u8(a.rdx)).to_u64())
+        87u64 => .Some(op_netp_netbios_receive(mut st, low_u8(a.rcx), low_u8(a.rdx), a.r8, low_u16(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64)).to_u64())
+        88u64 => .Some(op_netp_netbios_reset(mut st, low_u8(a.rcx)).to_u64())
+        89u64 => .Some(op_netp_netbios_send(mut st, low_u8(a.rcx), low_u8(a.rdx), a.r8, low_u16(a.r9)).to_u64())
+        90u64 => .Some(op_netp_nt_status_to_api_status(low_u32(a.rcx)).to_u64())
+        91u64 => .Some(op_netp_pack_string(a.rcx, a.rdx, a.r8).to_u64())
+        92u64 => .Some(i32_to_rax(op_netp_smb_check(a.rcx, low_u16(a.rdx), low_u8(a.r8), low_i32(a.r9), win64_arg(a, 4u64))))
+        93u64 => .Some(op_netp_string_to_netbios_name(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)).to_u64())
+        94u64 => .Some(op_rx_net_access_add(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        95u64 => .Some(op_rx_net_access_del(mut st, a.rcx, a.rdx).to_u64())
+        96u64 => .Some(op_rx_net_access_enum(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), win64_arg(a, 7u64), win64_arg(a, 8u64)).to_u64())
+        97u64 => .Some(op_rx_net_access_get_info(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9).to_u64())
+        98u64 => .Some(op_rx_net_access_get_user_perms(st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        99u64 => .Some(op_rx_net_access_set_info(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64)).to_u64())
+        100u64 => .Some(op_rx_net_server_enum(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), win64_arg(a, 6u64), low_u32(win64_arg(a, 7u64)), win64_arg(a, 8u64), win64_arg(a, 9u64)).to_u64())
+        _ => .None
+    }
+}
+
+/// Dispatch dense export ID `0..101` using the active `NetApi32BHost`.
+/// Returns `.None` if `st.destroyed` or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host(
+    mut st: NetApi32BState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if st.destroyed { return .None }
+    if id <= 50u64 { return dispatch_0_50(mut st, id, a) }
+    if id < EXPORT_COUNT { return dispatch_51_100(mut st, id, a) }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` using `NetApi32BHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: NetApi32BState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `NetApi32BHost`.
+pub fn dispatch_va_with_host(
+    mut st: NetApi32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` using `NetApi32BHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: NetApi32BState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetApi32BHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base_va, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `NetApi32BHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: NetApi32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetApi32BHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` using `NetApi32BHost`.
+pub fn dispatch_token_with_host(
+    mut st: NetApi32BState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` using `NetApi32BHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: NetApi32BState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch an exact case-sensitive `netapi32.dll` export name using `NetApi32BHost`.
+pub fn dispatch_by_name(
+    mut st: NetApi32BState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}

@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit test suites in crates/win32-rt/src/misc/netapi32/
+// ({dav_callbacks,dfs,dfs_more,directory,forest_trust,helpers,legacy_log,
+// netbios_helpers,rpl,rx_local,svc_local}.rs).
+// Copyright (c) Port Factory contributors and the Wine project authors.
+
+/// Unit and integration tests for `win32_netapi32_b` (`netapi32.dll` slice `0x5C`).
+namespace win32_netapi32_b
+
+priv const T_MEM_SIZE: u64 = 65_536u64
+priv const T_VALID_CB: u64 = 0x0000_7FF0_0000_1000u64
+priv const T_BAD_VA: u64 = 0x0000_0000_0000_0010u64
+priv const T_EVENT_OK: u64 = 0x0000_0000_0000_0100u64
+
+priv layer MockHost: NetApi32BHost {
+    fn check_memory(addr: u64, len: u64, _write: bool) -> Option<bool> {
+        if addr == T_BAD_VA { return .Some(false) }
+        .Some(is_valid_guest_span(addr, len))
+    }
+    fn valid_callback(va: u64) -> bool { va == T_VALID_CB }
+    fn netapi_buffer_alloc(_size: u32) -> u64 { 0u64 }
+    fn netapi_buffer_free(_ptr: u64) -> bool { false }
+    fn computer_name() -> str { "WORKSTATION" }
+    fn workgroup_name() -> str { "WORKGROUP" }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn now_unix_secs() -> u32 { 1_700_000_000u32 }
+    fn timezone_bias_minutes() -> Option<i32> { .Some(300i32) }
+    fn upcase_u16(ch: u16) -> u16 { default_upcase_u16(ch) }
+    fn nt_status_to_dos_error(status: i32) -> u32 {
+        if status.cast_unsigned() == 0xC000_000Du32 { return ERROR_INVALID_PARAMETER }
+        if status.cast_unsigned() == 0xC000_013Du32 { return ERROR_MR_MID_NOT_FOUND }
+        ERROR_MR_MID_NOT_FOUND
+    }
+    fn validate_dns_domain(_name: str) -> Option<bool> { .None }
+    fn debug_log(_line: str) {}
+    fn vfs_is_file(win_path: str) -> bool {
+        ascii_eq_ci(win_path, "C:\\Windows\\rpl\\RPLFILES\\BINFILES\\DOS622\\COMMAND.COM")
+    }
+    fn vfs_write_new(win_path: str, _data: Vec<u8>) -> Result<(), u32> {
+        if win_path.contains("exists") { return .Err(ERROR_FILE_EXISTS) }
+        .Ok(())
+    }
+    fn mailslot_write(slot_path: str, _packet: Vec<u8>) -> Result<(), u32> {
+        if slot_path == ALERTER_MAILSLOT || slot_path == MESSENGER_MAILSLOT { return .Ok(()) }
+        .Err(ERROR_FILE_NOT_FOUND)
+    }
+    fn message_name_exists(alias_upper: str) -> Result<bool, u32> {
+        .Ok(alias_upper == "ALICE" || alias_upper == "WORKSTATION")
+    }
+    fn server_transports() -> Result<Vec<HostTransportRow>, u32> {
+        let addr: [u8; 16] = [32u8; 16]
+        addr[0u64] = 65u8
+        addr[1u64] = 76u8
+        addr[2u64] = 73u8
+        addr[3u64] = 65u8
+        addr[4u64] = 83u8
+        let av: Vec<u8> = []
+        for i in 0u64..16u64 { av.push(addr[i]) }
+        let rows: Vec<HostTransportRow> = []
+        rows.push(HostTransportRow {
+            transport_name: "\\Device\\NetBT_Tcpip_1"
+            transport_address: move av
+        })
+        .Ok(move rows)
+    }
+    fn scm_open() -> Result<u64, u32> { .Ok(0x10u64) }
+    fn scm_open_service(_hscm: u64, name: str, _access: u32) -> Result<u64, u32> {
+        if ascii_eq_ci(name, "LanmanWorkstation") { return .Ok(0x20u64) }
+        if ascii_eq_ci(name, "StoppedSvc") { return .Ok(0x21u64) }
+        .Err(ERROR_SERVICE_DOES_NOT_EXIST)
+    }
+    fn scm_close(_handle: u64) {}
+    fn scm_query_status(hsvc: u64) -> Result<HostServiceStatus, u32> {
+        if hsvc == 0x20u64 {
+            return .Ok(HostServiceStatus {
+                service_type: 0x20u32
+                current_state: SERVICE_RUNNING
+                controls_accepted: SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PAUSE_CONTINUE
+                process_id: 4242u32
+            })
+        }
+        if hsvc == 0x21u64 {
+            return .Ok(HostServiceStatus { current_state: SERVICE_STOPPED })
+        }
+        .Err(ERROR_INVALID_HANDLE)
+    }
+    fn scm_query_display_name(hsvc: u64) -> Option<str> {
+        if hsvc == 0x20u64 { .Some("Workstation Service") } else { .None }
+    }
+    fn scm_control_service(hsvc: u64, control: u32) -> Result<HostServiceStatus, u32> {
+        if hsvc == 0x20u64 && control == SERVICE_CONTROL_PAUSE {
+            return .Ok(HostServiceStatus {
+                current_state: SERVICE_PAUSED
+                controls_accepted: SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_PAUSE_CONTINUE
+                process_id: 4242u32
+            })
+        }
+        .Err(ERROR_INVALID_SERVICE_CONTROL)
+    }
+    fn scm_start_service(hsvc: u64, _args: Vec<str>) -> Result<(), u32> {
+        if hsvc == 0x20u64 { return .Err(ERROR_SERVICE_ALREADY_RUNNING) }
+        if hsvc == 0x21u64 { return .Ok(()) }
+        .Err(ERROR_INVALID_HANDLE)
+    }
+    fn sam_user_exists(name: str) -> bool { ascii_eq_ci(name, "alice") || ascii_eq_ci(name, "bob") }
+    fn sam_group_exists(name: str) -> bool { ascii_eq_ci(name, "devs") || ascii_eq_ci(name, "admins") }
+    fn sam_user_groups(name: str) -> Vec<str> {
+        if ascii_eq_ci(name, "alice") { return ["devs"] }
+        if ascii_eq_ci(name, "bob") { return ["devs", "admins"] }
+        []
+    }
+    fn browser_server_enum(
+        _server: Option<str>,
+        _transport: Option<str>,
+        _level: u32,
+        _server_type: u32,
+        _domain: Option<str>,
+    ) -> Result<Vec<HostServerRow>, u32> {
+        let rows: Vec<HostServerRow> = []
+        rows.push(HostServerRow { platform_id: 500u32, name: "ZETA", version_major: 10u32, version_minor: 0u32, sv_type: 1u32, comment: "last" })
+        rows.push(HostServerRow { platform_id: 500u32, name: "ALPHA", version_major: 10u32, version_minor: 0u32, sv_type: 1u32, comment: "first" })
+        rows.push(HostServerRow { platform_id: 500u32, name: "BETA", version_major: 10u32, version_minor: 0u32, sv_type: 1u32, comment: "mid" })
+        .Ok(move rows)
+    }
+    fn event_is_valid(handle: u64) -> bool { handle == T_EVENT_OK }
+    fn event_reset(_handle: u64) {}
+    fn event_set(_handle: u64) {}
+}
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.vm_alloc(0u64, T_MEM_SIZE, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 { let _ = port_guest_mem.GuestMemSys.vm_free(va, T_MEM_SIZE) }
+}
+
+priv fn t_wr_w(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    port_guest_mem.GuestMemSys.write_from(va, enc.view_of(), enc.len())
+    va
+}
+
+priv fn t_wr_a(va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    if !b.is_empty() { port_guest_mem.GuestMemSys.write_from(va, b.view_of(), b.len()) }
+    port_guest_mem.GuestMemSys.wr_u8(va + b.len(), 0u8)
+    va
+}
+
+priv fn t_rd_w(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_wstr_u16_lossy(va, 4096u64)).ok() ?? ""
+}
+
+priv fn t_wr_stack(rsp: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..vals.len() {
+        port_guest_mem.GuestMemSys.wr_u64(rsp + WIN64_STACK_ARG_BASE + (i * 8u64), vals[i])
+    }
+}
+
+test "registry catalog bounds uniqueness exclusions and destroy lifecycle" {
+    assert DISPATCH_BASE == 0xFFFF_4000_5C00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 101u64
+    assert DISPATCH_END == DISPATCH_BASE + (101u64 * 16u64)
+    assert DISPATCH_END <= DISPATCH_BAND_END
+    assert DATA_EXPORT_COUNT == 0u64
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert false }
+        assert seen.insert(name.clone())
+        assert ordinal_for_id(i).is_none()
+        let .Some(id2) = export_id_by_name(name) else { assert false }
+        assert id2 == i
+        let .Some(va) = export_va_by_id(i) else { assert false }
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        let .Some(dec) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { assert false }
+        assert dec == i
+        if i > 0u64 {
+            let .Some(prev) = export_name_by_id(i - 1u64) else { assert false }
+            assert prev < name
+        }
+    }
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+
+    // None of the 11 win32-system-misc exports or 33 TSV stubs appear here.
+    let excluded: [str; 13] = [
+        "NetApiBufferAllocate", "NetApiBufferFree", "NetApiBufferReallocate", "NetApiBufferSize",
+        "NetGetJoinInformation", "NetWkstaGetInfo", "NetWkstaUserGetInfo", "NetUserGetInfo",
+        "NetUserEnum", "NetShareEnum", "Netbios", "DsAddressToSiteNames", "RxRemoteApi",
+    ]
+    for i in 0u64..excluded.len() {
+        assert export_id_by_name(excluded[i]).is_none()
+    }
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)).is_err()
+
+    // Existing direct concrete FnPtr preserved; WineStub upgraded.
+    reg.register_export(NETAPI32_DLL, .Name("NetDfsAdd"), .FnPtr(0x0000_0000_1234_0000u64))
+    reg.register_export(NETAPI32_DLL, .Name("NetRplOpen"), .WineStub { module: "netapi32", key: .Name("NetRplOpen"), syscall: false })
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 100u64
+    assert stats.skipped_existing == 1u64
+    assert stats.fwd_added == 0u64
+
+    let .Ok(kept) = (try reg.resolve_detailed(NETAPI32_DLL, .Name("NetDfsAdd"))) else { assert false }
+    assert kept.target == .FnPtr(0x0000_0000_1234_0000u64)
+    let .Ok(upg) = (try reg.resolve_detailed(NETAPI32_DLL, .Name("NetRplOpen"))) else { assert false }
+    let .Some(rpl_open_id) = export_id_by_name("NetRplOpen") else { assert false }
+    assert upg.target == .FnPtr(DISPATCH_BASE + (rpl_open_id * 16u64))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = NetApi32BState.new()
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+    }
+}
+
+test "dav paths callbacks directory and forest trust" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        assert mem != 0u64
+        let st = NetApi32BState.new()
+        let out_va = mem + 0x100u64
+        let sz_va = mem + 0x200u64
+
+        // DAV fail-closed callback under Unavailable.
+        provide { NetApi32BHost.Unavailable } {
+            let h0 = dispatch_by_name(mut st, "DavRegisterAuthCallback", Win64Args.from_regs(T_VALID_CB, 0u64, 0u64, 0u64, 0u64))
+            assert h0 == .Some(0u64)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+        }
+
+        provide { MockHost } {
+            let unc = t_wr_w(mem + 0x1000u64, "\\\\host.example@SSL@8443\\a\\b\\")
+            port_guest_mem.GuestMemSys.wr_u32(sz_va, 2u32)
+            assert dispatch_by_name(mut st, "DavGetHTTPFromUNCPath", Win64Args.from_regs(unc, out_va, sz_va, 0u64, 0u64)) == .Some(ERROR_INSUFFICIENT_BUFFER.to_u64())
+            assert dispatch_by_name(mut st, "DavGetHTTPFromUNCPath", Win64Args.from_regs(unc, out_va, sz_va, 0u64, 0u64)) == .Some(0u64)
+            assert t_rd_w(out_va) == "https://host.example:8443/a/b"
+
+            let http = t_wr_w(mem + 0x1200u64, "http://srv:80/dir/")
+            port_guest_mem.GuestMemSys.wr_u32(sz_va, 128u32)
+            assert dispatch_by_name(mut st, "DavGetUNCFromHTTPPath", Win64Args.from_regs(http, out_va, sz_va, 0u64, 0u64)) == .Some(0u64)
+            assert t_rd_w(out_va) == "\\\\srv\\DavWWWRoot\\dir"
+
+            let .Some(h1) = dispatch_by_name(mut st, "DavRegisterAuthCallback", Win64Args.from_regs(T_VALID_CB, 0u64, 0u64, 0u64, 0u64)) else { assert false }
+            let .Some(h2) = dispatch_by_name(mut st, "DavRegisterAuthCallback", Win64Args.from_regs(T_VALID_CB, 1u64, 0u64, 0u64, 0u64)) else { assert false }
+            assert h1 != 0u64 && h2 != 0u64 && h1 != h2
+            let _ = dispatch_by_name(mut st, "DavUnregisterAuthCallback", Win64Args.from_regs(h1, 0u64, 0u64, 0u64, 0u64))
+            let _ = dispatch_by_name(mut st, "DavUnregisterAuthCallback", Win64Args.from_regs(h2, 0u64, 0u64, 0u64, 0u64))
+
+            // Directory: DsGetSiteName + DsGetDcOpen/Next/Close with site boundary.
+            assert dispatch_by_name(mut st, "DsGetSiteNameW", Win64Args.from_regs(0u64, out_va, 0u64, 0u64, 0u64)) == .Some(ERROR_NO_SITENAME.to_u64())
+            let rem = t_wr_a(mem + 0x1400u64, "\\\\OTHERHOST")
+            assert dispatch_by_name(mut st, "DsGetSiteNameA", Win64Args.from_regs(rem, out_va, 0u64, 0u64, 0u64)) == .Some(NERR_INVALID_COMPUTER.to_u64())
+
+            let dom = t_wr_w(mem + 0x1500u64, "corp.example")
+            let rsp = mem + 0x800u64
+            t_wr_stack(rsp, [0u64, 0u64, out_va])
+            assert dispatch_by_name(mut st, "DsGetDcOpenW", Win64Args.from_regs(dom, 2u64, 0u64, 0u64, rsp)) == .Some(0u64)
+            let ctx = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert ctx != 0u64
+            assert dispatch_by_name(mut st, "DsGetDcNext", Win64Args.from_regs(ctx, 0u64, 0u64, 0u64, 0u64)) == .Some(ERROR_FILEMARK_DETECTED.to_u64())
+            assert dispatch_by_name(mut st, "DsGetDcNextA", Win64Args.from_regs(ctx, 0u64, 0u64, 0u64, 0u64)) == .Some(ERROR_NO_MORE_ITEMS.to_u64())
+            let _ = dispatch_by_name(mut st, "DsGetDcClose", Win64Args.from_regs(ctx, 0u64, 0u64, 0u64, 0u64))
+            assert dispatch_by_name(mut st, "DsGetDcNextW", Win64Args.from_regs(ctx, 0u64, 0u64, 0u64, 0u64)) == .Some(ERROR_INVALID_HANDLE.to_u64())
+
+            // Browser emulated domains.
+            let edom = t_wr_w(mem + 0x1600u64, "EMU")
+            let esrv = t_wr_w(mem + 0x1640u64, "SRV1")
+            assert dispatch_by_name(mut st, "I_BrowserSetNetlogonState", Win64Args.from_regs(0u64, edom, esrv, 7u64, 0u64)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "I_BrowserQueryEmulatedDomains", Win64Args.from_regs(0u64, out_va, sz_va, 0u64, 0u64)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(sz_va) == 1u32
+            let ebuf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert t_rd_w(port_guest_mem.GuestMemSys.rd_u64(ebuf)) == "EMU"
+            assert st.try_free_buffer(ebuf)
+            assert dispatch_by_name(mut st, "I_BrowserResetNetlogonState", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+            // Forest trust merge: old TLNEx preserved under active TLN; new TLN gets DISABLED_NEW.
+            let tln_s = t_wr_w(mem + 0x2000u64, "extra.example")
+            let ex_s = t_wr_w(mem + 0x2040u64, "sub.extra.example")
+            let rec_new = mem + 0x2100u64
+            port_guest_mem.GuestMemSys.wr_u32(rec_new + 4u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u16(rec_new + 16u64, 26u16)
+            port_guest_mem.GuestMemSys.wr_u16(rec_new + 18u64, 28u16)
+            port_guest_mem.GuestMemSys.wr_u64(rec_new + 24u64, tln_s)
+            let arr_new = mem + 0x2180u64
+            port_guest_mem.GuestMemSys.wr_u64(arr_new, rec_new)
+            let info_new = mem + 0x21A0u64
+            port_guest_mem.GuestMemSys.wr_u32(info_new, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(info_new + 8u64, arr_new)
+
+            let rec_old = mem + 0x2200u64
+            port_guest_mem.GuestMemSys.wr_u32(rec_old + 4u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u16(rec_old + 16u64, 34u16)
+            port_guest_mem.GuestMemSys.wr_u16(rec_old + 18u64, 36u16)
+            port_guest_mem.GuestMemSys.wr_u64(rec_old + 24u64, ex_s)
+            let arr_old = mem + 0x2280u64
+            port_guest_mem.GuestMemSys.wr_u64(arr_old, rec_old)
+            let info_old = mem + 0x22A0u64
+            port_guest_mem.GuestMemSys.wr_u32(info_old, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(info_old + 8u64, arr_old)
+
+            assert dispatch_by_name(mut st, "DsMergeForestTrustInformationW", Win64Args.from_regs(dom, info_new, info_old, out_va, 0u64)) == .Some(0u64)
+            let merged_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert port_guest_mem.GuestMemSys.rd_u32(merged_va) == 2u32
+            let m_ents = port_guest_mem.GuestMemSys.rd_u64(merged_va + 8u64)
+            let m0 = port_guest_mem.GuestMemSys.rd_u64(m_ents)
+            assert port_guest_mem.GuestMemSys.rd_u32(m0) == LSA_TLN_DISABLED_NEW
+            assert st.try_free_buffer(merged_va)
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "helpers status translation smb check and assert failed" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = NetApi32BState.new()
+        provide { MockHost } {
+            // Double-NUL list traversal.
+            let list = mem + 0x100u64
+            let _ = t_wr_w(list, "A")
+            let _ = t_wr_w(list + 4u64, "BC")
+            port_guest_mem.GuestMemSys.wr_u16(list + 10u64, 0u16)
+            let cur_va = mem + 0x180u64
+            port_guest_mem.GuestMemSys.wr_u64(cur_va, list)
+            assert dispatch_by_name(mut st, "I_NetListTraverse", Win64Args.from_regs(0u64, cur_va, 0u64, 0u64, 0u64)) == .Some(list)
+            assert dispatch_by_name(mut st, "I_NetListTraverse", Win64Args.from_regs(0u64, cur_va, 0u64, 0u64, 0u64)) == .Some(list + 4u64)
+            assert dispatch_by_name(mut st, "I_NetListTraverse", Win64Args.from_regs(0u64, cur_va, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+            // NetpCopyStringToBuffer / NetpPackString.
+            let src = t_wr_w(mem + 0x200u64, "HI")
+            let fixed = mem + 0x300u64
+            let end_va = mem + 0x280u64
+            let var_va = mem + 0x288u64
+            port_guest_mem.GuestMemSys.wr_u64(end_va, fixed + 32u64)
+            let rsp = mem + 0x400u64
+            t_wr_stack(rsp, [var_va])
+            assert dispatch_by_name(mut st, "NetpCopyStringToBuffer", Win64Args.from_regs(src, 2u64, fixed, end_va, rsp)) == .Some(1u64)
+            assert t_rd_w(port_guest_mem.GuestMemSys.rd_u64(var_va)) == "HI"
+            port_guest_mem.GuestMemSys.wr_u64(var_va, src)
+            assert dispatch_by_name(mut st, "NetpPackString", Win64Args.from_regs(var_va, fixed, end_va, 0u64, 0u64)) == .Some(1u64)
+
+            // NetpLogonPutUnicodeString unaligned odd cursor alignment.
+            let odd = mem + 0x501u64
+            port_guest_mem.GuestMemSys.wr_u64(cur_va, odd)
+            let _ = dispatch_by_name(mut st, "NetpLogonPutUnicodeString", Win64Args.from_regs(src, 10u64, cur_va, 0u64, 0u64))
+            assert port_guest_mem.GuestMemSys.rd_u64(cur_va) == odd + 1u64 + 6u64
+            assert port_guest_mem.GuestMemSys.rd_u8(odd) == 0u8
+            assert t_rd_w(odd + 1u64) == "HI"
+
+            // Status & timezone & domain & config & NetBIOS name.
+            assert dispatch_by_name(mut st, "NetpNtStatusToApiStatus", Win64Args.from_regs(0xC000_0064u64, 0u64, 0u64, 0u64, 0u64)) == .Some(NERR_USER_NOT_FOUND.to_u64())
+            assert dispatch_by_name(mut st, "NetpNtStatusToApiStatus", Win64Args.from_regs(0xC000_000Du64, 0u64, 0u64, 0u64, 0u64)) == .Some(ERROR_INVALID_PARAMETER.to_u64())
+            assert dispatch_by_name(mut st, "NetpApiStatusToNtStatus", Win64Args.from_regs(NERR_USER_NOT_FOUND.to_u64(), 0u64, 0u64, 0u64, 0u64)) == .Some(0xC000_0064u64)
+            assert dispatch_by_name(mut st, "NetpLocalTimeZoneOffset", Win64Args {}) == .Some(18000u64)
+
+            let out_va = mem + 0x600u64
+            assert dispatch_by_name(mut st, "NetpGetDomainName", Win64Args.from_regs(out_va, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let dp = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert t_rd_w(dp) == "WORKGROUP"
+            assert st.try_free_buffer(dp)
+
+            let svc = t_wr_w(mem + 0x640u64, "Netlogon")
+            assert dispatch_by_name(mut st, "NetpAllocConfigName", Win64Args.from_regs(0u64, svc, 0u64, out_va, 0u64)) == .Some(0u64)
+            let cp = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert t_rd_w(cp) == "System\\CurrentControlSet\\Services\\Netlogon\\Parameters"
+            assert st.try_free_buffer(cp)
+
+            let nb_out = mem + 0x680u64
+            assert dispatch_by_name(mut st, "NetpStringToNetBiosName", Win64Args.from_regs(nb_out, src, NAMETYPE_COMPUTER.to_u64(), 0x20u64, 0u64)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u8(nb_out) == 72u8
+            assert port_guest_mem.GuestMemSys.rd_u8(nb_out + 15u64) == 0x20u8
+
+            // NetpSmbCheck valid frame.
+            let frame = mem + 0x700u64
+            port_guest_mem.GuestMemSys.wr_u8(frame, 0xFFu8)
+            port_guest_mem.GuestMemSys.wr_u8(frame + 1u64, 83u8)
+            port_guest_mem.GuestMemSys.wr_u8(frame + 2u64, 77u8)
+            port_guest_mem.GuestMemSys.wr_u8(frame + 3u64, 66u8)
+            port_guest_mem.GuestMemSys.wr_u8(frame + 4u64, 0xD0u8)
+            port_guest_mem.GuestMemSys.wr_u8(frame + 32u64, 0u8)
+            port_guest_mem.GuestMemSys.wr_u8(frame + 35u64, 4u8)
+            port_guest_mem.GuestMemSys.wr_u8(frame + 36u64, 65u8)
+            port_guest_mem.GuestMemSys.wr_u8(frame + 37u64, 0u8)
+            let fields = t_wr_a(mem + 0x780u64, "s")
+            t_wr_stack(rsp, [fields])
+            assert dispatch_by_name(mut st, "NetpSmbCheck", Win64Args.from_regs(frame, 38u64, 0xD0u64, 0u64, rsp)) == .Some(0u64)
+
+            // NetpAssertFailed preserves LastError & escapes controls.
+            set_last_error(0x1357u32)
+            let expr = t_wr_a(mem + 0x800u64, "x > 0")
+            let file = t_wr_a(mem + 0x820u64, "a.c")
+            let msg = t_wr_a(mem + 0x840u64, "hi\n")
+            let _ = dispatch_by_name(mut st, "NetpAssertFailed", Win64Args.from_regs(expr, file, 42u64, msg, 0u64))
+            assert get_last_error() == 0x1357u32
+            assert st.last_assert_line().contains("x > 0")
+            assert st.last_assert_line().contains("\\n")
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+test "dfs legacy logs service control netbios rpl and rx_local" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let st = NetApi32BState.new()
+        let out_va = mem + 0x100u64
+        let n1_va = mem + 0x110u64
+        let n2_va = mem + 0x118u64
+        let res_va = mem + 0x120u64
+        let rsp = mem + 0x200u64
+
+        provide { MockHost } {
+            // DFS add / get / set / move / remove + internal DFS partition.
+            let root = t_wr_w(mem + 0x1000u64, "\\\\WORKSTATION\\DfsRoot")
+            let link = t_wr_w(mem + 0x1060u64, "\\\\WORKSTATION\\DfsRoot\\Docs")
+            let link2 = t_wr_w(mem + 0x10C0u64, "\\\\WORKSTATION\\DfsRoot\\Docs2")
+            let child = t_wr_w(mem + 0x1120u64, "\\\\WORKSTATION\\DfsRoot\\Docs\\Sub")
+            let srv = t_wr_w(mem + 0x1180u64, "FILESRV")
+            let shr = t_wr_w(mem + 0x11B0u64, "DocsShare")
+            let cmt = t_wr_w(mem + 0x11E0u64, "shared docs")
+            t_wr_stack(rsp, [1u64])
+            assert dispatch_by_name(mut st, "NetDfsAdd", Win64Args.from_regs(link, srv, shr, cmt, rsp)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "NetDfsAdd", Win64Args.from_regs(child, srv, shr, 0u64, rsp)) == .Some(2683u64)
+            t_wr_stack(rsp, [out_va])
+            assert dispatch_by_name(mut st, "NetDfsGetInfo", Win64Args.from_regs(link, 0u64, 0u64, 3u64, rsp)) == .Some(0u64)
+            assert st.try_free_buffer(port_guest_mem.GuestMemSys.rd_u64(out_va))
+            t_wr_stack(rsp, [n1_va, res_va])
+            assert dispatch_by_name(mut st, "NetDfsEnum", Win64Args.from_regs(root, 1u64, MAX_PREFERRED_LENGTH.to_u64(), out_va, rsp)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(n1_va) == 1u32
+            assert st.try_free_buffer(port_guest_mem.GuestMemSys.rd_u64(out_va))
+            assert dispatch_by_name(mut st, "NetDfsRename", Win64Args.from_regs(link, link2, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "NetDfsRemove", Win64Args.from_regs(link2, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+            assert dispatch_by_name(mut st, "I_NetDfsGetVersion", Win64Args.from_regs(0u64, n1_va, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(n1_va) == 4u32
+            let p_uid = mem + 0x1240u64
+            port_guest_mem.GuestMemSys.wr_u32(p_uid, 0x1122_3344u32)
+            let shname = t_wr_w(mem + 0x1260u64, "DfsRoot")
+            t_wr_stack(rsp, [shname, 0u64, 0u64])
+            assert dispatch_by_name(mut st, "I_NetDfsCreateLocalPartition", Win64Args.from_regs(0u64, shname, p_uid, root, rsp)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "NetDfsManagerGetConfigInfo", Win64Args.from_regs(0u64, root, p_uid, out_va, 0u64)) == .Some(0u64)
+            assert st.try_free_buffer(port_guest_mem.GuestMemSys.rd_u64(out_va))
+            assert dispatch_by_name(mut st, "I_NetDfsDeleteLocalPartition", Win64Args.from_regs(0u64, p_uid, root, 0u64, 0u64)) == .Some(0u64)
+
+            // Error log + Audit log + Alert + Message + Service + ServiceBits.
+            let comp = t_wr_w(mem + 0x2000u64, "NETAPI")
+            let hlog = mem + 0x2040u64
+            port_guest_mem.GuestMemSys.zero(hlog, 16u64)
+            t_wr_stack(rsp, [0u64, 0u64, 0u64, 0u64])
+            assert dispatch_by_name(mut st, "NetErrorLogWrite", Win64Args.from_regs(0u64, 99u64, comp, 0u64, rsp)) == .Some(0u64)
+            t_wr_stack(rsp, [0u64, 0u64, 0u64, out_va, MAX_PREFERRED_LENGTH.to_u64(), n1_va, n2_va])
+            assert dispatch_by_name(mut st, "NetErrorLogRead", Win64Args.from_regs(0u64, 0u64, hlog, 0u64, rsp)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(n1_va) > 0u32
+            assert st.try_free_buffer(port_guest_mem.GuestMemSys.rd_u64(out_va))
+            assert dispatch_by_name(mut st, "NetErrorLogClear", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "NetErrorLogRead", Win64Args.from_regs(0u64, 0u64, hlog, 0u64, rsp)) == .Some(NERR_LOG_FILE_CHANGED.to_u64())
+
+            let ev = t_wr_w(mem + 0x2100u64, "CUSTOM")
+            assert dispatch_by_name(mut st, "NetAlertRaiseEx", Win64Args.from_regs(ev, 0u64, 0u64, comp, 0u64)) == .Some(0u64)
+            let alice_w = t_wr_w(mem + 0x2140u64, "alice")
+            let body = t_wr_a(mem + 0x2160u64, "hello")
+            t_wr_stack(rsp, [5u64])
+            assert dispatch_by_name(mut st, "NetMessageBufferSend", Win64Args.from_regs(0u64, alice_w, 0u64, body, rsp)) == .Some(0u64)
+
+            let wksta_w = t_wr_w(mem + 0x2180u64, "WORKSTATION")
+            t_wr_stack(rsp, [out_va])
+            assert dispatch_by_name(mut st, "NetServiceControl", Win64Args.from_regs(0u64, wksta_w, 1u64, 0u64, rsp)) == .Some(0u64)
+            assert st.try_free_buffer(port_guest_mem.GuestMemSys.rd_u64(out_va))
+
+            assert dispatch_by_name(mut st, "I_NetServerSetServiceBits", Win64Args.from_regs(0u64, 0u64, 0x0004u64, 1u64, 0u64)) == .Some(0u64)
+            assert server_service_bits(st) == 0x0004u32
+            assert dispatch_by_name(mut st, "I_NetServerSetServiceBits", Win64Args.from_regs(0u64, 0u64, 0x8000_0000u64, 1u64, 0u64)) == .Some(ERROR_INVALID_DATA.to_u64())
+
+            // NetBIOS loopback: reset, add names, listen_begin, call, send, partial recv, hangup.
+            assert dispatch_by_name(mut st, "NetpNetBiosReset", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let lana_buf = mem + 0x3000u64
+            assert dispatch_by_name(mut st, "NetpNetBiosGetAdapterNumbers", Win64Args.from_regs(lana_buf, 256u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u8(lana_buf) == 1u8
+            let srv_nb: [u8; 16] = [32u8; 16]
+            srv_nb[0u64] = 83u8
+            srv_nb[15u64] = 0x03u8
+            let cli_nb: [u8; 16] = [32u8; 16]
+            cli_nb[0u64] = 67u8
+            cli_nb[15u64] = 0x03u8
+            port_guest_mem.GuestMemSys.write_from(mem + 0x3200u64, srv_nb, 16u64)
+            port_guest_mem.GuestMemSys.write_from(mem + 0x3220u64, cli_nb, 16u64)
+            assert dispatch_by_name(mut st, "NetpNetBiosAddName", Win64Args.from_regs(mem + 0x3200u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "NetpNetBiosAddName", Win64Args.from_regs(mem + 0x3220u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let .Ok((ep, lid)) = netbios_listen_begin(mut st, 0u8, srv_nb, .None, 0u8) else { assert false }
+            let sw = t_wr_w(mem + 0x3240u64, "S")
+            let cw = t_wr_w(mem + 0x3250u64, "C")
+            let lsn_va = mem + 0x3260u64
+            assert dispatch_by_name(mut st, "NetpNetBiosCall", Win64Args.from_regs(0u64, sw, cw, lsn_va, 0u64)) == .Some(0u64)
+            let c_lsn = port_guest_mem.GuestMemSys.rd_u8(lsn_va)
+            let .Matched { lsn: s_lsn, .. } = netbios_listen_poll(mut st, 0u8, ep, lid) else { assert false }
+            assert c_lsn != s_lsn
+            assert dispatch_by_name(mut st, "NetpNetBiosSend", Win64Args.from_regs(0u64, c_lsn.to_u64(), body, 5u64, 0u64)) == .Some(0u64)
+            let rbuf = mem + 0x3280u64
+            let rlen_va = mem + 0x32A0u64
+            t_wr_stack(rsp, [T_EVENT_OK, rlen_va])
+            assert dispatch_by_name(mut st, "NetpNetBiosReceive", Win64Args.from_regs(0u64, s_lsn.to_u64(), rbuf, 2u64, rsp)) == .Some(2136u64)
+            assert port_guest_mem.GuestMemSys.rd_u16(rlen_va) == 2u16
+            assert dispatch_by_name(mut st, "NetpNetBiosReceive", Win64Args.from_regs(0u64, s_lsn.to_u64(), rbuf, 8u64, rsp)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u16(rlen_va) == 3u16
+            assert dispatch_by_name(mut st, "NetpNetBiosHangup", Win64Args.from_regs(0u64, c_lsn.to_u64(), 0u64, 0u64, 0u64)) == .Some(0u64)
+
+            // RPL open -> boot -> config -> setinfo(CHECK_CONFIGS) -> profile -> wksta -> close.
+            assert dispatch_by_name(mut st, "NetRplOpen", Win64Args.from_regs(0u64, out_va, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let rh = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            let b_name = t_wr_w(mem + 0x4000u64, "DOSB")
+            let v_name = t_wr_w(mem + 0x4020u64, "00AA00")
+            let bbc = t_wr_w(mem + 0x4040u64, "BBLOCK\\DOS.BBC")
+            let bbuf = mem + 0x4100u64
+            port_guest_mem.GuestMemSys.zero(bbuf, 48u64)
+            port_guest_mem.GuestMemSys.wr_u64(bbuf, b_name)
+            port_guest_mem.GuestMemSys.wr_u32(bbuf + 16u64, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(bbuf + 24u64, v_name)
+            port_guest_mem.GuestMemSys.wr_u64(bbuf + 32u64, bbc)
+            assert dispatch_by_name(mut st, "NetRplBootAdd", Win64Args.from_regs(rh, 2u64, bbuf, 0u64, 0u64)) == .Some(0u64)
+
+            let c_name = t_wr_w(mem + 0x4200u64, "DOSCFG")
+            let d1 = t_wr_w(mem + 0x4220u64, "DOS")
+            let d2 = t_wr_w(mem + 0x4240u64, "DOS622")
+            let fs = t_wr_w(mem + 0x4260u64, "SHARED")
+            let fp = t_wr_w(mem + 0x4280u64, "PERS")
+            let cbuf = mem + 0x4300u64
+            port_guest_mem.GuestMemSys.zero(cbuf, 80u64)
+            port_guest_mem.GuestMemSys.wr_u64(cbuf, c_name)
+            port_guest_mem.GuestMemSys.wr_u32(cbuf + 16u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u64(cbuf + 24u64, b_name)
+            port_guest_mem.GuestMemSys.wr_u64(cbuf + 32u64, d1)
+            port_guest_mem.GuestMemSys.wr_u64(cbuf + 40u64, d2)
+            port_guest_mem.GuestMemSys.wr_u64(cbuf + 64u64, fs)
+            port_guest_mem.GuestMemSys.wr_u64(cbuf + 72u64, fp)
+            assert dispatch_by_name(mut st, "NetRplConfigAdd", Win64Args.from_regs(rh, 2u64, cbuf, 0u64, 0u64)) == .Some(0u64)
+            let sibuf = mem + 0x4380u64
+            port_guest_mem.GuestMemSys.wr_u32(sibuf, RPL_CHECK_CONFIGS)
+            assert dispatch_by_name(mut st, "NetRplSetInfo", Win64Args.from_regs(rh, 0u64, sibuf, 0u64, 0u64)) == .Some(0u64)
+
+            let p_name = t_wr_w(mem + 0x4400u64, "PROF1")
+            let pbuf = mem + 0x4440u64
+            port_guest_mem.GuestMemSys.zero(pbuf, 56u64)
+            port_guest_mem.GuestMemSys.wr_u64(pbuf, p_name)
+            port_guest_mem.GuestMemSys.wr_u64(pbuf + 24u64, c_name)
+            assert dispatch_by_name(mut st, "NetRplProfileAdd", Win64Args.from_regs(rh, 2u64, pbuf, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "NetRplProfileGetInfo", Win64Args.from_regs(rh, p_name, 2u64, out_va, 0u64)) == .Some(0u64)
+            let pg = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert t_rd_w(port_guest_mem.GuestMemSys.rd_u64(pg + 40u64)) == "SHARED.FIT"
+            assert st.try_free_buffer(pg)
+            assert dispatch_by_name(mut st, "NetRplClose", Win64Args.from_regs(rh, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+
+            // RxNetAccess inheritance + RxNetServerEnum sorting & FirstNameToReturn.
+            let dir_w = t_wr_w(mem + 0x5000u64, "C:\\Data\\")
+            let sub_w = t_wr_w(mem + 0x5040u64, "C:\\Data\\Sub\\file.txt")
+            let devs_w = t_wr_w(mem + 0x5080u64, "devs")
+            let abuf = mem + 0x5100u64
+            port_guest_mem.GuestMemSys.zero(abuf, 48u64)
+            port_guest_mem.GuestMemSys.wr_u64(abuf, dir_w)
+            port_guest_mem.GuestMemSys.wr_u32(abuf + 8u64, 0u32)
+            port_guest_mem.GuestMemSys.wr_u32(abuf + 12u64, 2u32)
+            port_guest_mem.GuestMemSys.wr_u64(abuf + 16u64, devs_w)
+            port_guest_mem.GuestMemSys.wr_u32(abuf + 24u64, 0x8003u32)
+            port_guest_mem.GuestMemSys.wr_u64(abuf + 32u64, alice_w)
+            port_guest_mem.GuestMemSys.wr_u32(abuf + 40u64, 0x0001u32)
+            assert dispatch_by_name(mut st, "RxNetAccessAdd", Win64Args.from_regs(0u64, 1u64, abuf, 0u64, 0u64)) == .Some(0u64)
+            assert dispatch_by_name(mut st, "RxNetAccessGetUserPerms", Win64Args.from_regs(0u64, alice_w, sub_w, n1_va, 0u64)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(n1_va) == 1u32
+            let bob_w = t_wr_w(mem + 0x50A0u64, "bob")
+            assert dispatch_by_name(mut st, "RxNetAccessGetUserPerms", Win64Args.from_regs(0u64, bob_w, sub_w, n1_va, 0u64)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(n1_va) == 3u32
+
+            let first_w = t_wr_w(mem + 0x50C0u64, "BETA")
+            t_wr_stack(rsp, [MAX_PREFERRED_LENGTH.to_u64(), n1_va, n2_va, 0xFFFF_FFFFu64, 0u64, first_w])
+            assert dispatch_by_name(mut st, "RxNetServerEnum", Win64Args.from_regs(0u64, 0u64, 100u64, out_va, rsp)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(n1_va) == 2u32
+            let sbuf = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            assert t_rd_w(port_guest_mem.GuestMemSys.rd_u64(sbuf + 8u64)) == "BETA"
+            assert t_rd_w(port_guest_mem.GuestMemSys.rd_u64(sbuf + 24u64)) == "ZETA"
+            assert st.try_free_buffer(sbuf)
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}

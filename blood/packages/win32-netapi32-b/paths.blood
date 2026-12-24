@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/paths.rs.
+// LAN Manager lexical path grammar per [MS-SRVS] 2.2.2.9, 3.1.1.9, and 3.1.4.29-31.
+// Copyright (c) Port Factory contributors.
+
+/// Internal lexical LAN Manager path classification and canonicalization helper
+/// (used by `RxNetAccess*` resource path normalization; not registered directly
+/// as `netapi32.dll` exports because `NetpwPath*` belong to `win32_netapi32_core`).
+namespace win32_netapi32_b
+
+priv const LM_PATH_UNC: u32 = 4096u32
+priv const LM_PATH_UNC_COMPUTER: u32 = 4144u32
+priv const LM_PATH_UNC_WILDCARD: u32 = 4145u32
+priv const LM_PATH_RELATIVE: u32 = 8192u32
+priv const LM_PATH_ROOTED: u32 = 8194u32
+priv const LM_PATH_ABSOLUTE: u32 = 8198u32
+priv const LM_PATH_DEVICE_DISK: u32 = 16384u32
+priv const LM_PATH_DEVICE_LPT: u32 = 16400u32
+priv const LM_PATH_DEVICE_COM: u32 = 16416u32
+priv const LM_PATH_WILDCARD: u32 = 1u32
+priv const LM_MAX_PATH: u64 = 260u64
+
+priv fn lp_is_drive(p: [u16], start: u64) -> bool {
+    start + 1u64 < p.len() && p[start + 1u64] == 58u16 && is_ascii_alpha_u16(p[start])
+}
+
+priv fn lp_prefix_is(p: [u16], start: u64, prefix: str) -> bool needs { NetApi32BHost } {
+    if start + prefix.len() > p.len() { return false }
+    for i in 0u64..prefix.len() {
+        if wupper(p[start + i]) != prefix.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+priv fn lp_port_type(p: [u16], start: u64) -> Option<u32> needs { NetApi32BHost } {
+    let end = p.len()
+    if end > start && p[end - 1u64] == 58u16 {
+        end -= 1u64
+    }
+    if end - start != 4u64 { return .None }
+    let digit = p[start + 3u64]
+    if digit < 49u16 || digit > 57u16 { return .None }
+    if lp_prefix_is(p, start, "COM") { return .Some(LM_PATH_DEVICE_COM) }
+    if lp_prefix_is(p, start, "LPT") { return .Some(LM_PATH_DEVICE_LPT) }
+    .None
+}
+
+priv fn lp_is_bad_comp_byte(b: u8) -> bool {
+    // `" [ ] : + | < > = ; ,`
+    b == 34u8 || b == 91u8 || b == 93u8 || b == 58u8 || b == 43u8
+        || b == 124u8 || b == 60u8 || b == 62u8 || b == 61u8 || b == 59u8 || b == 44u8
+}
+
+priv fn lp_valid_components(p: [u16]) -> bool needs { NetApi32BHost } {
+    if lp_port_type(p, 0u64).is_some() { return true }
+    if lp_prefix_is(p, 0u64, "\\DEV\\") && lp_port_type(p, 5u64).is_some() { return true }
+    let start = 0u64
+    if p.len() >= 4u64 && p[0u64] == 92u16 && p[1u64] == 92u16 && p[2u64] == 46u16 && p[3u64] == 92u16 {
+        start = 4u64
+    }
+    if lp_is_drive(p, start) {
+        start += 2u64
+    }
+    let comp_len = 0u64
+    for i in start..p.len() {
+        let u = p[i]
+        if u == 92u16 || u == 47u16 {
+            comp_len = 0u64
+        } else {
+            comp_len += 1u64
+            if comp_len >= 255u64 { return false }
+            if u < 32u16 || (u < 128u16 && lp_is_bad_comp_byte(u.to_u8())) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn lp_wildcard(p: [u16], start: u64) -> u32 {
+    for i in start..p.len() {
+        if p[i] == 42u16 || p[i] == 63u16 { return LM_PATH_WILDCARD }
+    }
+    0u32
+}
+
+priv fn lp_classify(p: [u16]) -> Result<u32, u32> needs { NetApi32BHost } {
+    if p.is_empty() || p.len() > LM_MAX_PATH || !lp_valid_components(p) {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    if p.len() >= 2u64 && p[0u64] == 92u16 && p[1u64] == 92u16 {
+        if p.len() >= 4u64 && p[2u64] == 46u16 && p[3u64] == 92u16 {
+            return .Ok(LM_PATH_ABSOLUTE | lp_wildcard(p, 4u64))
+        }
+        if p.len() == 3u64 && p[2u64] == 42u16 {
+            return .Ok(LM_PATH_UNC_WILDCARD)
+        }
+        let slash = p.len()
+        for i in 2u64..p.len() {
+            if p[i] == 92u16 {
+                slash = i
+                break
+            }
+        }
+        let host_len = slash - 2u64
+        if host_len == 0u64 || (host_len == 1u64 && p[2u64] == 46u16) {
+            return .Err(ERROR_INVALID_NAME)
+        }
+        for i in 2u64..slash {
+            if p[i] == 42u16 || p[i] == 63u16 { return .Err(ERROR_INVALID_NAME) }
+        }
+        if slash == p.len() {
+            return .Ok(LM_PATH_UNC_COMPUTER)
+        }
+        let tail_start = slash + 1u64
+        if tail_start >= p.len() || p[p.len() - 1u64] == 92u16 {
+            return .Err(ERROR_INVALID_NAME)
+        }
+        return .Ok(LM_PATH_UNC | lp_wildcard(p, tail_start))
+    }
+    if p[0u64] == 92u16 {
+        if lp_prefix_is(p, 0u64, "\\DEV\\") {
+            match lp_port_type(p, 5u64) {
+                .Some(t) => return .Ok(t)
+                .None => return .Err(ERROR_INVALID_NAME)
+            }
+        }
+        if p.len() == 4u64 && lp_prefix_is(p, 0u64, "\\DEV") {
+            return .Err(ERROR_INVALID_NAME)
+        }
+        return .Ok(LM_PATH_ROOTED | lp_wildcard(p, 0u64))
+    }
+    if lp_is_drive(p, 0u64) {
+        if p.len() == 2u64 { return .Ok(LM_PATH_DEVICE_DISK) }
+        return .Ok(LM_PATH_ABSOLUTE | lp_wildcard(p, 0u64))
+    }
+    match lp_port_type(p, 0u64) {
+        .Some(t) => .Ok(t)
+        .None => .Ok(LM_PATH_RELATIVE | lp_wildcard(p, 0u64))
+    }
+}
+
+priv fn lp_is_dot(p: [u16]) -> bool { p.len() == 1u64 && p[0u64] == 46u16 }
+priv fn lp_is_dotdot(p: [u16]) -> bool { p.len() == 2u64 && p[0u64] == 46u16 && p[1u64] == 46u16 }
+
+priv fn lp_normalize(p: [u16]) -> Vec<u16> {
+    let root_len = 0u64
+    let fixed_comps = 0u64
+    if p.len() >= 2u64 && p[0u64] == 92u16 && p[1u64] == 92u16 {
+        root_len = 2u64
+        fixed_comps = 2u64
+    } else if !p.is_empty() && p[0u64] == 92u16 {
+        root_len = 1u64
+    } else if lp_is_drive(p, 0u64) {
+        root_len = if p.len() >= 3u64 && p[2u64] == 92u16 { 3u64 } else { 2u64 }
+    }
+    let rooted = root_len > 0u64 && p[root_len - 1u64] == 92u16
+    let parts: Vec<Vec<u16>> = []
+    let seg_start = root_len
+    let i = root_len
+    while i <= p.len() {
+        if i == p.len() || p[i] == 92u16 {
+            if i > seg_start {
+                let seg = dav_slice_u16(p, seg_start, i)
+                if parts.len() < fixed_comps {
+                    parts.push(move seg)
+                } else if lp_is_dot(seg.view_of()) {
+                    // skip
+                } else if lp_is_dotdot(seg.view_of()) {
+                    if parts.len() > fixed_comps && !lp_is_dotdot(parts[parts.len() - 1u64].view_of()) {
+                        let _ = (try parts.pop()).is_ok()
+                    } else if !rooted {
+                        parts.push(move seg)
+                    }
+                } else {
+                    parts.push(move seg)
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let out: Vec<u16> = []
+    for r in 0u64..root_len { out.push(p[r]) }
+    for idx in 0u64..parts.len() {
+        if idx != 0u64 { out.push(92u16) }
+        let seg = parts[idx].view_of()
+        for k in 0u64..seg.len() { out.push(seg[k]) }
+    }
+    if out.is_empty() { out.push(46u16) }
+    out
+}
+
+/// Canonicalize a guest UTF-16LE LAN Manager path with no prefix or type hint.
+priv fn paths_canonicalize_va(name_va: u64) -> Result<(Vec<u16>, u32), u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if name_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let path = read_wide_units_z(name_va, LM_MAX_PATH + 1u64)
+    if path.is_empty() || path.len() > LM_MAX_PATH {
+        return .Err(ERROR_INVALID_NAME)
+    }
+    let .Ok(_) = lp_classify(path.view_of()) else { return .Err(ERROR_INVALID_NAME) }
+    for i in 0u64..path.len() {
+        if path[i] == 47u16 {
+            path[i] = 92u16
+        }
+    }
+    let out = lp_normalize(path.view_of())
+    let result_type = match lp_classify(out.view_of()) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if result_type == LM_PATH_DEVICE_DISK || result_type == LM_PATH_DEVICE_LPT || result_type == LM_PATH_DEVICE_COM {
+        for i in 0u64..out.len() {
+            out[i] = wupper(out[i])
+        }
+        if result_type != LM_PATH_DEVICE_DISK && !out.is_empty() && out[out.len() - 1u64] == 58u16 {
+            let _ = (try out.pop()).is_ok()
+        }
+    }
+    .Ok((move out, result_type))
+}

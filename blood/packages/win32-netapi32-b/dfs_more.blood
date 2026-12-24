@@ -1,0 +1,1001 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/dfs_more.rs.
+// References: `[MS-SRVS]` 3.1.4.35-43, `[MS-DFSNM]` Opnum 8, OpenNT dfsm,
+// MinGW-w64 `lmdfs.h`/`lmerr.h`, and Wine 12.0-rc2 dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Guest-local internal DFS management APIs (`I_NetDfsGetVersion`,
+/// `I_NetDfsCreateLocalPartition`, `I_NetDfsDeleteLocalPartition`,
+/// `I_NetDfsSetLocalVolumeState`, `I_NetDfsCreateExitPoint`,
+/// `I_NetDfsDeleteExitPoint`, `I_NetDfsModifyPrefix`, `I_NetDfsFixLocalVolume`,
+/// `NetDfsManagerGetConfigInfo`).
+namespace win32_netapi32_b
+
+priv const DFS_IMPLEMENTATION_VERSION: u32 = 4u32
+priv const NERR_DFS_NO_SUCH_VOLUME: u32 = 2662u32
+priv const NERR_DFS_VOLUME_ALREADY_EXISTS: u32 = 2663u32
+
+priv const PKT_ENTRY_TYPE_INSITE_ONLY: u32 = 0x0020u32
+priv const PKT_ENTRY_TYPE_OFFLINE: u32 = 0x2000u32
+priv const PKT_ENTRY_TYPE_VALID: u32 = 0x3DFFu32
+
+priv const DFS_SERVICE_TYPE_VALID: u32 = 0x0000_003Fu32
+priv const DFS_PROPERTY_FLAG_INSITE_REFERRALS: u32 = 0x0000_0001u32
+
+priv const FILE_OPEN: u32 = 1u32
+priv const FILE_CREATE: u32 = 2u32
+priv const FILE_OVERWRITE: u32 = 4u32
+priv const FILE_OVERWRITE_IF: u32 = 5u32
+priv const MAX_DFS_PARTITIONS: u64 = 64u64
+
+priv struct ParsedPrefix {
+    host: str
+    root: str
+    link_rel: str
+    canonical: str
+}
+
+priv fn dfs_guid_is_zero(g: port_bytes.Guid) -> bool {
+    g.data1 == 0u32 && g.data2 == 0u16 && g.data3 == 0u16 && g.data4 == [0u8; 8]
+}
+
+priv fn dfs_prefix_eq(ar: str, arel: str, br: str, brel: str) -> bool needs { NetApi32BHost } {
+    eq_ci(ar, br) && eq_ci(arel, brel)
+}
+
+priv fn dfs_strict_descendant_rel(
+    parent_root: str,
+    parent_rel: str,
+    child_root: str,
+    child_rel: str,
+) -> Option<str> needs { NetApi32BHost } {
+    if !eq_ci(parent_root, child_root) { return .None }
+    if parent_rel.is_empty() {
+        if child_rel.is_empty() { return .None }
+        return .Some(child_rel.clone())
+    }
+    let pp = parent_rel.split("\\")
+    let cp = child_rel.split("\\")
+    if cp.len() <= pp.len() { return .None }
+    for i in 0u64..pp.len() {
+        if !eq_ci(pp[i], cp[i]) { return .None }
+    }
+    let out = ""
+    for i in pp.len()..cp.len() {
+        if i > pp.len() { out.push("\\") }
+        out.push(cp[i])
+    }
+    .Some(move out)
+}
+
+priv fn dfs_read_req_wstr(va: u64, max_len: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(text) = guest_string(va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if text.is_empty() || wstr_len(text) > max_len { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(move text)
+}
+
+priv fn dfs_read_req_guid(va: u64) -> Result<port_bytes.Guid, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let .Some(g) = guest_rd_guid(va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if dfs_guid_is_zero(g) { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(g)
+}
+
+priv fn dfs_parse_prefix(raw_va: u64, allow_root: bool, require_link: bool) -> Result<ParsedPrefix, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let text = match dfs_read_req_wstr(raw_va, MAX_DFS_PATH_LEN) {
+        .Ok(t) => move t
+        .Err(e) => return .Err(e)
+    }
+    if text.contains("/") { return .Err(ERROR_INVALID_PARAMETER) }
+    let rest: str = if text.starts_with("\\\\") {
+        let after = text[2u64..text.len()].clone()
+        if after.starts_with("\\") { return .Err(ERROR_INVALID_PARAMETER) }
+        move after
+    } else if text.starts_with("\\") {
+        text[1u64..text.len()].clone()
+    } else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let trimmed = str_trim_end_backslash(rest)
+    let parts = trimmed.split("\\")
+    if parts.len() < 2u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." { return .Err(ERROR_INVALID_PARAMETER) }
+    }
+    let host = parts[0u64].clone()
+    match local_server_name(host, host_computer_name()) {
+        .Ok(true) => {}
+        .Ok(false) => return .Err(NERR_INVALID_COMPUTER)
+        .Err(code) => return .Err(code)
+    }
+    let root = parts[1u64].clone()
+    let link_rel = ""
+    if parts.len() >= 3u64 {
+        for i in 2u64..parts.len() {
+            if i > 2u64 { link_rel.push("\\") }
+            link_rel.push(parts[i])
+        }
+    }
+    if (require_link || !allow_root) && link_rel.is_empty() {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let canonical = if link_rel.is_empty() {
+        "\\\\$host\\$root"
+    } else {
+        "\\\\$host\\$root\\$link_rel"
+    }
+    .Ok(ParsedPrefix { host, root, link_rel, canonical })
+}
+
+priv fn dfs_read_share_comp(raw_va: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let text = match dfs_read_req_wstr(raw_va, MAX_DFS_PATH_LEN) {
+        .Ok(t) => move t
+        .Err(e) => return .Err(e)
+    }
+    let trimmed = str_trim_end_backslash(text)
+    if trimmed.is_empty() || trimmed.contains("\\") || trimmed.contains("/") {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(move trimmed)
+}
+
+priv fn dfs_read_relation_info(
+    raw_va: u64,
+    parent: ParsedPrefix,
+) -> Result<Vec<DfsSubordinate>, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if raw_va == 0u64 { return .Ok([]) }
+    if !readable(raw_va, 16u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
+    let count32 = guest_rd_u32(raw_va) ?? 0u32
+    let buf_va = guest_rd_u64(raw_va + 8u64) ?? 0u64
+    let count = count32.to_u64()
+    if count == 0u64 { return .Ok([]) }
+    if count > MAX_DFS_LINKS { return .Err(ERROR_INVALID_PARAMETER) }
+    if !readable(buf_va, count, 24u64) { return .Err(ERROR_INVALID_PARAMETER) }
+    let out: Vec<DfsSubordinate> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let eva = buf_va + (i * 24u64)
+        let .Some(uid) = guest_rd_guid(eva) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let prefix_va = guest_rd_u64(eva + 16u64) ?? 0u64
+        if dfs_guid_is_zero(uid) { return .Err(ERROR_INVALID_PARAMETER) }
+        let parsed = match dfs_parse_prefix(prefix_va, false, true) {
+            .Ok(p) => move p
+            .Err(e) => return .Err(e)
+        }
+        if dfs_strict_descendant_rel(parent.root, parent.link_rel, parsed.root, parsed.link_rel).is_none() {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        for j in 0u64..out.len() {
+            if dfs_guid_eq(out[j].uid, uid)
+                || dfs_prefix_eq(out[j].root, out[j].link_rel, parsed.root, parsed.link_rel)
+            {
+                return .Err(NERR_DFS_VOLUME_ALREADY_EXISTS)
+            }
+            if eq_ci(out[j].root, parsed.root) && dfs_is_prefix_link(out[j].link_rel, parsed.link_rel) {
+                return .Err(NERR_DFS_CHILD_OR_PARENT_IN_DFS)
+            }
+        }
+        out.push(DfsSubordinate {
+            uid
+            root: parsed.root
+            link_rel: parsed.link_rel
+            prefix: parsed.canonical
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn dfs_derive_share_from_stg_id(stg_id: str, fallback_root: str) -> str {
+    let trimmed = str_trim_backslash(stg_id)
+    let last_start = match str_rfind_backslash(trimmed) {
+        .Some(pos) => pos + 1u64
+        .None => 0u64
+    }
+    let last = trimmed[last_start..trimmed.len()].clone()
+    if !last.is_empty() && !last.contains("/") && !last.contains(":") {
+        return move last
+    }
+    fallback_root.clone()
+}
+
+priv fn dfs_sub_owns_link(subs: [DfsSubordinate], link: DfsLink) -> bool needs { NetApi32BHost } {
+    for i in 0u64..subs.len() {
+        if dfs_guid_eq(link.guid, subs[i].uid)
+            || dfs_same_link(link, subs[i].root, subs[i].link_rel)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dfs_remove_partition_owned_links(mut st: NetApi32BState, part_subs: [DfsSubordinate]) needs {
+    NetApi32BHost,
+} {
+    let kept: Vec<DfsLink> = []
+    for i in 0u64..st.dfs_links.len() {
+        if !dfs_sub_owns_link(part_subs, st.dfs_links[i]) {
+            kept.push(dfs_clone_link(st.dfs_links[i]))
+        }
+    }
+    st.dfs_links = move kept
+}
+
+priv fn dfs_validate_subs_against_links(
+    links: [DfsLink],
+    ignored_subs: [DfsSubordinate],
+    subs: [DfsSubordinate],
+) -> Result<(), u32> needs { NetApi32BHost } {
+    let new_count = 0u64
+    for si in 0u64..subs.len() {
+        let sub = subs[si]
+        let matched = false
+        for li in 0u64..links.len() {
+            if !ignored_subs.is_empty() && dfs_sub_owns_link(ignored_subs, links[li]) {
+                continue
+            }
+            if dfs_same_link(links[li], sub.root, sub.link_rel) {
+                matched = true
+                continue
+            }
+            if eq_ci(links[li].root, sub.root) && dfs_is_prefix_link(links[li].link_rel, sub.link_rel) {
+                return .Err(NERR_DFS_CHILD_OR_PARENT_IN_DFS)
+            }
+        }
+        if !matched { new_count += 1u64 }
+    }
+    let remaining = 0u64
+    for li in 0u64..links.len() {
+        if ignored_subs.is_empty() || !dfs_sub_owns_link(ignored_subs, links[li]) {
+            remaining += 1u64
+        }
+    }
+    if remaining + new_count > MAX_DFS_LINKS {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    .Ok(())
+}
+
+priv fn dfs_upsert_sub_links(
+    mut st: NetApi32BState,
+    host: str,
+    share_name: str,
+    state: u32,
+    prop_flags: u32,
+    subs: [DfsSubordinate],
+) needs { NetApi32BHost } {
+    for si in 0u64..subs.len() {
+        let sub = subs[si]
+        let updated = false
+        for li in 0u64..st.dfs_links.len() {
+            if dfs_same_link(st.dfs_links[li], sub.root, sub.link_rel) {
+                let link = dfs_clone_link(st.dfs_links[li])
+                link.guid = sub.uid
+                link.entry_path = sub.prefix.clone()
+                link.state = state | DFS_VOLUME_FLAVOR_STANDALONE
+                if prop_flags != 0u32 {
+                    link.property_flags = link.property_flags | prop_flags
+                }
+                st.dfs_links[li] = move link
+                updated = true
+                break
+            }
+        }
+        if !updated {
+            let targets: Vec<DfsTarget> = []
+            targets.push(DfsTarget {
+                server_name: host.clone()
+                share_name: share_name.clone()
+                state: DFS_STORAGE_STATE_ONLINE
+                priority: DfsTargetPriority {}
+            })
+            st.dfs_links.push(DfsLink {
+                root: sub.root.clone()
+                link_rel: sub.link_rel.clone()
+                entry_path: sub.prefix.clone()
+                comment: ""
+                state: state | DFS_VOLUME_FLAVOR_STANDALONE
+                timeout: DFS_DEFAULT_TIMEOUT
+                guid: sub.uid
+                property_flags: prop_flags
+                targets: move targets
+            })
+        }
+    }
+}
+
+priv fn dfs_find_partition_pair(
+    st: NetApi32BState,
+    uid: port_bytes.Guid,
+    root: str,
+    link_rel: str,
+) -> (Option<u64>, Option<u64>) needs { NetApi32BHost } {
+    let by_uid: Option<u64> = .None
+    let by_prefix: Option<u64> = .None
+    for i in 0u64..st.dfs_partitions.len() {
+        if by_uid.is_none() && dfs_guid_eq(st.dfs_partitions[i].uid, uid) { by_uid = .Some(i) }
+        if by_prefix.is_none() && dfs_prefix_eq(st.dfs_partitions[i].root, st.dfs_partitions[i].link_rel, root, link_rel) {
+            by_prefix = .Some(i)
+        }
+    }
+    (by_uid, by_prefix)
+}
+
+/// `I_NetDfsGetVersion(ServerName, Version)`.
+pub fn op_i_net_dfs_get_version(server_va: u64, version_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if !writable(version_va, 1u64, 4u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u32(version_va, 0u32)
+    if local_request(server_va) is .Err(code) { return code }
+    let _ = guest_wr_u32(version_va, DFS_IMPLEMENTATION_VERSION)
+    NERR_SUCCESS
+}
+
+/// `I_NetDfsCreateLocalPartition(ServerName, ShareName, EntryUid, EntryPrefix, ShortName, RelationInfo, Force)`.
+pub fn op_i_net_dfs_create_local_partition(
+    mut st: NetApi32BState,
+    server_va: u64,
+    share_va: u64,
+    uid_va: u64,
+    prefix_va: u64,
+    short_va: u64,
+    rel_va: u64,
+    force: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if local_request(server_va) is .Err(code) { return code }
+    let share = match dfs_read_share_comp(share_va) {
+        .Ok(s) => move s
+        .Err(code) => return code
+    }
+    let uid = match dfs_read_req_guid(uid_va) {
+        .Ok(g) => g
+        .Err(code) => return code
+    }
+    let parsed = match dfs_parse_prefix(prefix_va, true, false) {
+        .Ok(p) => move p
+        .Err(code) => return code
+    }
+    if dfs_read_req_wstr(short_va, MAX_DFS_PATH_LEN).is_err() { return ERROR_INVALID_PARAMETER }
+    let subs = match dfs_read_relation_info(rel_va, parsed) {
+        .Ok(v) => move v
+        .Err(code) => return code
+    }
+    dfs_ensure_init(mut st)
+    let (by_uid, by_prefix) = dfs_find_partition_pair(st, uid, parsed.root, parsed.link_rel)
+    let replace_idx: Option<u64> = match (by_uid, by_prefix) {
+        (.Some(a), .Some(b)) => {
+            if a != b { return NERR_DFS_VOLUME_ALREADY_EXISTS }
+            if force == 0i32 { return NERR_DFS_VOLUME_ALREADY_EXISTS }
+            .Some(a)
+        }
+        (.Some(idx), .None) => {
+            if force == 0i32 { return NERR_DFS_VOLUME_ALREADY_EXISTS }
+            .Some(idx)
+        }
+        (.None, .Some(idx)) => {
+            if force == 0i32 { return NERR_DFS_VOLUME_ALREADY_EXISTS }
+            .Some(idx)
+        }
+        (.None, .None) => .None
+    }
+    let ignored: Vec<DfsSubordinate> = match replace_idx {
+        .Some(i) => dfs_clone_subs(st.dfs_partitions[i].subordinates.view_of())
+        .None => []
+    }
+    if dfs_validate_subs_against_links(st.dfs_links.view_of(), ignored.view_of(), subs.view_of()) is .Err(code) {
+        return code
+    }
+    if replace_idx.is_none() && st.dfs_partitions.len() >= MAX_DFS_PARTITIONS {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let new_part = DfsLocalPartition {
+        uid
+        root: parsed.root
+        link_rel: parsed.link_rel
+        share_name: share.clone()
+        state: DFS_VOLUME_STATE_OK
+        subordinates: dfs_clone_subs(subs.view_of())
+    }
+    if replace_idx is .Some(idx) {
+        let old_subs = dfs_clone_subs(st.dfs_partitions[idx].subordinates.view_of())
+        dfs_remove_partition_owned_links(mut st, old_subs.view_of())
+        st.dfs_partitions[idx] = move new_part
+    } else {
+        st.dfs_partitions.push(move new_part)
+    }
+    dfs_upsert_sub_links(mut st, parsed.host, share, DFS_VOLUME_STATE_OK, 0u32, subs.view_of())
+    st.dfs_generation_guid = dfs_next_guid(mut st)
+    NERR_SUCCESS
+}
+
+/// `I_NetDfsDeleteLocalPartition(ServerName, Uid, Prefix)`.
+pub fn op_i_net_dfs_delete_local_partition(
+    mut st: NetApi32BState,
+    server_va: u64,
+    uid_va: u64,
+    prefix_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if local_request(server_va) is .Err(code) { return code }
+    let target_uid = match dfs_read_req_guid(uid_va) {
+        .Ok(g) => g
+        .Err(code) => return code
+    }
+    let parsed = match dfs_parse_prefix(prefix_va, true, false) {
+        .Ok(p) => move p
+        .Err(code) => return code
+    }
+    dfs_ensure_init(mut st)
+    let idx_opt: Option<u64> = .None
+    for i in 0u64..st.dfs_partitions.len() {
+        if dfs_guid_eq(st.dfs_partitions[i].uid, target_uid)
+            && dfs_prefix_eq(st.dfs_partitions[i].root, st.dfs_partitions[i].link_rel, parsed.root, parsed.link_rel)
+        {
+            idx_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = idx_opt else { return NERR_DFS_NO_SUCH_VOLUME }
+    let .Ok(removed) = (try st.dfs_partitions.remove(idx)) else { return NERR_DFS_NO_SUCH_VOLUME }
+    dfs_remove_partition_owned_links(mut st, removed.subordinates.view_of())
+    st.dfs_generation_guid = dfs_next_guid(mut st)
+    NERR_SUCCESS
+}
+
+/// `I_NetDfsSetLocalVolumeState(ServerName, Uid, Prefix, State)`.
+pub fn op_i_net_dfs_set_local_volume_state(
+    mut st: NetApi32BState,
+    server_va: u64,
+    uid_va: u64,
+    prefix_va: u64,
+    state: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if local_request(server_va) is .Err(code) { return code }
+    let target_uid = match dfs_read_req_guid(uid_va) {
+        .Ok(g) => g
+        .Err(code) => return code
+    }
+    let parsed = match dfs_parse_prefix(prefix_va, true, false) {
+        .Ok(p) => move p
+        .Err(code) => return code
+    }
+    if !dfs_valid_volume_state(state) { return ERROR_INVALID_PARAMETER }
+    dfs_ensure_init(mut st)
+    let updated = false
+    for i in 0u64..st.dfs_partitions.len() {
+        if dfs_guid_eq(st.dfs_partitions[i].uid, target_uid)
+            && dfs_prefix_eq(st.dfs_partitions[i].root, st.dfs_partitions[i].link_rel, parsed.root, parsed.link_rel)
+        {
+            let p = dfs_clone_part(st.dfs_partitions[i])
+            p.state = state
+            st.dfs_partitions[i] = move p
+            updated = true
+        }
+    }
+    for i in 0u64..st.dfs_links.len() {
+        if dfs_guid_eq(st.dfs_links[i].guid, target_uid)
+            && dfs_same_link(st.dfs_links[i], parsed.root, parsed.link_rel)
+        {
+            let l = dfs_clone_link(st.dfs_links[i])
+            l.state = state | DFS_VOLUME_FLAVOR_STANDALONE
+            st.dfs_links[i] = move l
+            updated = true
+        }
+    }
+    if !updated { return NERR_DFS_NO_SUCH_VOLUME }
+    st.dfs_generation_guid = dfs_next_guid(mut st)
+    NERR_SUCCESS
+}
+
+/// `I_NetDfsCreateExitPoint(ServerName, Uid, Prefix, Type, ShortPrefixLen, ShortPrefix)`.
+pub fn op_i_net_dfs_create_exit_point(
+    mut st: NetApi32BState,
+    server_va: u64,
+    uid_va: u64,
+    prefix_va: u64,
+    entry_type: u32,
+    short_len: u32,
+    short_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if local_request(server_va) is .Err(code) { return code }
+    let target_uid = match dfs_read_req_guid(uid_va) {
+        .Ok(g) => g
+        .Err(code) => return code
+    }
+    if (entry_type & not32(PKT_ENTRY_TYPE_VALID)) != 0u32 { return ERROR_INVALID_PARAMETER }
+    let sl = short_len.to_u64()
+    if short_va == 0u64 || sl == 0u64 || sl > MAX_DFS_PATH_LEN || !writable(short_va, sl, 2u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let parsed = match dfs_parse_prefix(prefix_va, false, true) {
+        .Ok(p) => move p
+        .Err(code) => return code
+    }
+    dfs_ensure_init(mut st)
+    let best_idx: Option<u64> = .None
+    let best_plen = 0u64
+    let best_rel = ""
+    for i in 0u64..st.dfs_partitions.len() {
+        let p = st.dfs_partitions[i]
+        if dfs_strict_descendant_rel(p.root, p.link_rel, parsed.root, parsed.link_rel) is .Some(rel) {
+            if best_idx.is_none() || p.link_rel.len() >= best_plen {
+                best_idx = .Some(i)
+                best_plen = p.link_rel.len()
+                best_rel = move rel
+            }
+        }
+    }
+    let .Some(part_idx) = best_idx else { return NERR_DFS_NO_SUCH_VOLUME }
+    let needed = wstr_len(best_rel) + 1u64
+    if sl < needed { return ERROR_INSUFFICIENT_BUFFER }
+
+    for pi in 0u64..st.dfs_partitions.len() {
+        if dfs_guid_eq(st.dfs_partitions[pi].uid, target_uid) {
+            return NERR_DFS_VOLUME_ALREADY_EXISTS
+        }
+        for si in 0u64..st.dfs_partitions[pi].subordinates.len() {
+            let s = st.dfs_partitions[pi].subordinates[si]
+            if dfs_guid_eq(s.uid, target_uid)
+                || dfs_prefix_eq(s.root, s.link_rel, parsed.root, parsed.link_rel)
+            {
+                return NERR_DFS_VOLUME_ALREADY_EXISTS
+            }
+        }
+    }
+    for li in 0u64..st.dfs_links.len() {
+        let l = st.dfs_links[li]
+        if dfs_guid_eq(l.guid, target_uid) || dfs_same_link(l, parsed.root, parsed.link_rel) {
+            return NERR_DFS_VOLUME_ALREADY_EXISTS
+        }
+        if eq_ci(l.root, parsed.root) && dfs_is_prefix_link(l.link_rel, parsed.link_rel) {
+            return NERR_DFS_CHILD_OR_PARENT_IN_DFS
+        }
+    }
+    if st.dfs_links.len() >= MAX_DFS_LINKS
+        || st.dfs_partitions[part_idx].subordinates.len() >= MAX_DFS_LINKS
+    {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let part = dfs_clone_part(st.dfs_partitions[part_idx])
+    let part_share = part.share_name.clone()
+    let part_state = if (entry_type & PKT_ENTRY_TYPE_OFFLINE) != 0u32 {
+        DFS_VOLUME_STATE_OFFLINE
+    } else {
+        part.state
+    }
+    let prop_flags = if (entry_type & PKT_ENTRY_TYPE_INSITE_ONLY) != 0u32 {
+        DFS_PROPERTY_FLAG_INSITE_REFERRALS
+    } else {
+        0u32
+    }
+    part.subordinates.push(DfsSubordinate {
+        uid: target_uid
+        root: parsed.root.clone()
+        link_rel: parsed.link_rel.clone()
+        prefix: parsed.canonical.clone()
+    })
+    st.dfs_partitions[part_idx] = move part
+    let targets: Vec<DfsTarget> = []
+    targets.push(DfsTarget {
+        server_name: parsed.host
+        share_name: part_share
+        state: DFS_STORAGE_STATE_ONLINE
+        priority: DfsTargetPriority {}
+    })
+    st.dfs_links.push(DfsLink {
+        root: parsed.root
+        link_rel: parsed.link_rel
+        entry_path: parsed.canonical
+        comment: ""
+        state: part_state | DFS_VOLUME_FLAVOR_STANDALONE
+        timeout: DFS_DEFAULT_TIMEOUT
+        guid: target_uid
+        property_flags: prop_flags
+        targets: move targets
+    })
+    st.dfs_generation_guid = dfs_next_guid(mut st)
+    let enc = win32_rt_base.utf8_to_utf16le_z(best_rel)
+    let _ = guest_wr_bytes(short_va, enc.view_of())
+    NERR_SUCCESS
+}
+
+/// `I_NetDfsDeleteExitPoint(ServerName, Uid, Prefix, Type)`.
+pub fn op_i_net_dfs_delete_exit_point(
+    mut st: NetApi32BState,
+    server_va: u64,
+    uid_va: u64,
+    prefix_va: u64,
+    entry_type: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if local_request(server_va) is .Err(code) { return code }
+    let target_uid = match dfs_read_req_guid(uid_va) {
+        .Ok(g) => g
+        .Err(code) => return code
+    }
+    if (entry_type & not32(PKT_ENTRY_TYPE_VALID)) != 0u32 { return ERROR_INVALID_PARAMETER }
+    let parsed = match dfs_parse_prefix(prefix_va, false, true) {
+        .Ok(p) => move p
+        .Err(code) => return code
+    }
+    dfs_ensure_init(mut st)
+    let removed = false
+    for pi in 0u64..st.dfs_partitions.len() {
+        let part = dfs_clone_part(st.dfs_partitions[pi])
+        let kept: Vec<DfsSubordinate> = []
+        for si in 0u64..part.subordinates.len() {
+            let s = part.subordinates[si]
+            if dfs_guid_eq(s.uid, target_uid)
+                && dfs_prefix_eq(s.root, s.link_rel, parsed.root, parsed.link_rel)
+            {
+                removed = true
+            } else {
+                kept.push(dfs_clone_sub(s))
+            }
+        }
+        part.subordinates = move kept
+        st.dfs_partitions[pi] = move part
+    }
+    let kept_links: Vec<DfsLink> = []
+    for li in 0u64..st.dfs_links.len() {
+        if dfs_guid_eq(st.dfs_links[li].guid, target_uid)
+            && dfs_same_link(st.dfs_links[li], parsed.root, parsed.link_rel)
+        {
+            removed = true
+        } else {
+            kept_links.push(dfs_clone_link(st.dfs_links[li]))
+        }
+    }
+    st.dfs_links = move kept_links
+    if !removed { return NERR_DFS_NO_SUCH_VOLUME }
+    st.dfs_generation_guid = dfs_next_guid(mut st)
+    NERR_SUCCESS
+}
+
+/// `I_NetDfsModifyPrefix(ServerName, Uid, Prefix)`.
+pub fn op_i_net_dfs_modify_prefix(
+    mut st: NetApi32BState,
+    server_va: u64,
+    uid_va: u64,
+    prefix_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if local_request(server_va) is .Err(code) { return code }
+    let target_uid = match dfs_read_req_guid(uid_va) {
+        .Ok(g) => g
+        .Err(code) => return code
+    }
+    let parsed = match dfs_parse_prefix(prefix_va, true, false) {
+        .Ok(p) => move p
+        .Err(code) => return code
+    }
+    dfs_ensure_init(mut st)
+
+    let pidx_opt: Option<u64> = .None
+    for i in 0u64..st.dfs_partitions.len() {
+        if dfs_guid_eq(st.dfs_partitions[i].uid, target_uid) {
+            pidx_opt = .Some(i)
+            break
+        }
+    }
+    if pidx_opt is .Some(pidx) {
+        for i in 0u64..st.dfs_partitions.len() {
+            if i != pidx
+                && dfs_prefix_eq(st.dfs_partitions[i].root, st.dfs_partitions[i].link_rel, parsed.root, parsed.link_rel)
+            {
+                return NERR_DFS_VOLUME_ALREADY_EXISTS
+            }
+        }
+        let old_part = dfs_clone_part(st.dfs_partitions[pidx])
+        let rebased: Vec<DfsSubordinate> = []
+        for si in 0u64..old_part.subordinates.len() {
+            let sub = old_part.subordinates[si]
+            let .Some(suffix) = dfs_strict_descendant_rel(old_part.root, old_part.link_rel, sub.root, sub.link_rel) else {
+                return ERROR_INVALID_PARAMETER
+            }
+            let new_rel = if parsed.link_rel.is_empty() {
+                suffix.clone()
+            } else {
+                "${parsed.link_rel}\\$suffix"
+            }
+            let new_canon = "\\\\${parsed.host}\\${parsed.root}\\$new_rel"
+            if wstr_len(new_canon) > MAX_DFS_PATH_LEN { return ERROR_INVALID_PARAMETER }
+            rebased.push(DfsSubordinate {
+                uid: sub.uid
+                root: parsed.root.clone()
+                link_rel: move new_rel
+                prefix: move new_canon
+            })
+        }
+        for ri in 0u64..rebased.len() {
+            let rb = rebased[ri]
+            for li in 0u64..st.dfs_links.len() {
+                if dfs_guid_eq(st.dfs_links[li].guid, rb.uid) { continue }
+                if dfs_same_link(st.dfs_links[li], rb.root, rb.link_rel) {
+                    return NERR_DFS_VOLUME_ALREADY_EXISTS
+                }
+                if eq_ci(st.dfs_links[li].root, rb.root) && dfs_is_prefix_link(st.dfs_links[li].link_rel, rb.link_rel) {
+                    return NERR_DFS_CHILD_OR_PARENT_IN_DFS
+                }
+            }
+        }
+        old_part.root = parsed.root
+        old_part.link_rel = parsed.link_rel
+        old_part.subordinates = dfs_clone_subs(rebased.view_of())
+        st.dfs_partitions[pidx] = move old_part
+        for ri in 0u64..rebased.len() {
+            let rb = rebased[ri]
+            for li in 0u64..st.dfs_links.len() {
+                if dfs_guid_eq(st.dfs_links[li].guid, rb.uid) {
+                    let l = dfs_clone_link(st.dfs_links[li])
+                    l.root = rb.root.clone()
+                    l.link_rel = rb.link_rel.clone()
+                    l.entry_path = rb.prefix.clone()
+                    st.dfs_links[li] = move l
+                    break
+                }
+            }
+        }
+        st.dfs_generation_guid = dfs_next_guid(mut st)
+        return NERR_SUCCESS
+    }
+
+    if parsed.link_rel.is_empty() { return ERROR_INVALID_PARAMETER }
+    let sub_owner: Option<(u64, u64)> = .None
+    for pi in 0u64..st.dfs_partitions.len() {
+        for si in 0u64..st.dfs_partitions[pi].subordinates.len() {
+            if dfs_guid_eq(st.dfs_partitions[pi].subordinates[si].uid, target_uid) {
+                sub_owner = .Some((pi, si))
+                break
+            }
+        }
+        if sub_owner.is_some() { break }
+    }
+    let link_idx: Option<u64> = .None
+    for li in 0u64..st.dfs_links.len() {
+        if dfs_guid_eq(st.dfs_links[li].guid, target_uid) {
+            link_idx = .Some(li)
+            break
+        }
+    }
+    if sub_owner.is_none() && link_idx.is_none() { return NERR_DFS_NO_SUCH_VOLUME }
+    if sub_owner is .Some((pi, _)) {
+        if dfs_strict_descendant_rel(st.dfs_partitions[pi].root, st.dfs_partitions[pi].link_rel, parsed.root, parsed.link_rel).is_none() {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    for li in 0u64..st.dfs_links.len() {
+        let same_i = match link_idx {
+            .Some(k) => k == li
+            .None => false
+        }
+        if !same_i && dfs_same_link(st.dfs_links[li], parsed.root, parsed.link_rel) {
+            return NERR_DFS_VOLUME_ALREADY_EXISTS
+        }
+        if !same_i && eq_ci(st.dfs_links[li].root, parsed.root) && dfs_is_prefix_link(st.dfs_links[li].link_rel, parsed.link_rel) {
+            return NERR_DFS_CHILD_OR_PARENT_IN_DFS
+        }
+    }
+    for pi in 0u64..st.dfs_partitions.len() {
+        for si in 0u64..st.dfs_partitions[pi].subordinates.len() {
+            let s = st.dfs_partitions[pi].subordinates[si]
+            if !dfs_guid_eq(s.uid, target_uid) && dfs_prefix_eq(s.root, s.link_rel, parsed.root, parsed.link_rel) {
+                return NERR_DFS_VOLUME_ALREADY_EXISTS
+            }
+        }
+    }
+    if sub_owner is .Some((pi, si)) {
+        let p = dfs_clone_part(st.dfs_partitions[pi])
+        p.subordinates[si] = DfsSubordinate {
+            uid: p.subordinates[si].uid
+            root: parsed.root.clone()
+            link_rel: parsed.link_rel.clone()
+            prefix: parsed.canonical.clone()
+        }
+        st.dfs_partitions[pi] = move p
+    }
+    if link_idx is .Some(li) {
+        let l = dfs_clone_link(st.dfs_links[li])
+        l.root = parsed.root
+        l.link_rel = parsed.link_rel
+        l.entry_path = parsed.canonical
+        st.dfs_links[li] = move l
+    }
+    st.dfs_generation_guid = dfs_next_guid(mut st)
+    NERR_SUCCESS
+}
+
+/// `I_NetDfsFixLocalVolume(ServerName, VolumeName, EntryType, ServiceType, StgId, EntryUid, EntryPrefix, RelationInfo, CreateDisposition)`.
+pub fn op_i_net_dfs_fix_local_volume(
+    mut st: NetApi32BState,
+    server_va: u64,
+    vol_va: u64,
+    entry_type: u32,
+    service_type: u32,
+    stg_va: u64,
+    uid_va: u64,
+    prefix_va: u64,
+    rel_va: u64,
+    disp: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if local_request(server_va) is .Err(code) { return code }
+    if dfs_read_req_wstr(vol_va, MAX_DFS_PATH_LEN).is_err() { return ERROR_INVALID_PARAMETER }
+    if (entry_type & not32(PKT_ENTRY_TYPE_VALID)) != 0u32 { return ERROR_INVALID_PARAMETER }
+    if service_type == 0u32 || (service_type & not32(DFS_SERVICE_TYPE_VALID)) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let stg = match dfs_read_req_wstr(stg_va, MAX_DFS_PATH_LEN) {
+        .Ok(s) => move s
+        .Err(code) => return code
+    }
+    let uid = match dfs_read_req_guid(uid_va) {
+        .Ok(g) => g
+        .Err(code) => return code
+    }
+    let parsed = match dfs_parse_prefix(prefix_va, true, false) {
+        .Ok(p) => move p
+        .Err(code) => return code
+    }
+    if disp > FILE_OVERWRITE_IF { return ERROR_INVALID_PARAMETER }
+    let subs = match dfs_read_relation_info(rel_va, parsed) {
+        .Ok(v) => move v
+        .Err(code) => return code
+    }
+    let share = dfs_derive_share_from_stg_id(stg, parsed.root)
+    let state = if (entry_type & PKT_ENTRY_TYPE_OFFLINE) != 0u32 {
+        DFS_VOLUME_STATE_OFFLINE
+    } else {
+        DFS_VOLUME_STATE_OK
+    }
+    let prop_flags = if (entry_type & PKT_ENTRY_TYPE_INSITE_ONLY) != 0u32 {
+        DFS_PROPERTY_FLAG_INSITE_REFERRALS
+    } else {
+        0u32
+    }
+    dfs_ensure_init(mut st)
+    let (by_uid, by_prefix) = dfs_find_partition_pair(st, uid, parsed.root, parsed.link_rel)
+    let existing_idx: Option<u64> = match (by_uid, by_prefix) {
+        (.Some(a), .Some(b)) => {
+            if a != b { return NERR_DFS_VOLUME_ALREADY_EXISTS }
+            .Some(a)
+        }
+        (.Some(i), .None) => .Some(i)
+        (.None, .Some(i)) => .Some(i)
+        (.None, .None) => .None
+    }
+    if disp == FILE_CREATE && existing_idx.is_some() { return NERR_DFS_VOLUME_ALREADY_EXISTS }
+    if (disp == FILE_OPEN || disp == FILE_OVERWRITE) && existing_idx.is_none() {
+        return NERR_DFS_NO_SUCH_VOLUME
+    }
+    let eff_subs: Vec<DfsSubordinate> = if disp == FILE_OPEN && rel_va == 0u64 {
+        match existing_idx {
+            .Some(i) => dfs_clone_subs(st.dfs_partitions[i].subordinates.view_of())
+            .None => []
+        }
+    } else {
+        move subs
+    }
+    let ignored: Vec<DfsSubordinate> = match existing_idx {
+        .Some(i) => dfs_clone_subs(st.dfs_partitions[i].subordinates.view_of())
+        .None => []
+    }
+    if dfs_validate_subs_against_links(st.dfs_links.view_of(), ignored.view_of(), eff_subs.view_of()) is .Err(code) {
+        return code
+    }
+    if existing_idx.is_none() && st.dfs_partitions.len() >= MAX_DFS_PARTITIONS {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    let new_part = DfsLocalPartition {
+        uid
+        root: parsed.root
+        link_rel: parsed.link_rel
+        share_name: share.clone()
+        state
+        subordinates: dfs_clone_subs(eff_subs.view_of())
+    }
+    if existing_idx is .Some(idx) {
+        let old_subs = dfs_clone_subs(st.dfs_partitions[idx].subordinates.view_of())
+        dfs_remove_partition_owned_links(mut st, old_subs.view_of())
+        st.dfs_partitions[idx] = move new_part
+    } else {
+        st.dfs_partitions.push(move new_part)
+    }
+    dfs_upsert_sub_links(mut st, parsed.host, share, state, prop_flags, eff_subs.view_of())
+    st.dfs_generation_guid = dfs_next_guid(mut st)
+    NERR_SUCCESS
+}
+
+/// `NetDfsManagerGetConfigInfo(wszServer, wszLocalVolumeEntryPath, guidLocalVolume, ppRelationInfo)`.
+pub fn op_net_dfs_manager_get_config_info(
+    mut st: NetApi32BState,
+    server_va: u64,
+    entry_va: u64,
+    guid_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(out_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if local_request(server_va) is .Err(code) { return code }
+    let target_uid = match dfs_read_req_guid(guid_va) {
+        .Ok(g) => g
+        .Err(code) => return code
+    }
+    let parsed = match dfs_parse_prefix(entry_va, true, false) {
+        .Ok(p) => move p
+        .Err(code) => return code
+    }
+    dfs_ensure_init(mut st)
+    let found = false
+    let entries: Vec<(port_bytes.Guid, str)> = []
+    for pi in 0u64..st.dfs_partitions.len() {
+        let part = st.dfs_partitions[pi]
+        if dfs_guid_eq(part.uid, target_uid)
+            && dfs_prefix_eq(part.root, part.link_rel, parsed.root, parsed.link_rel)
+        {
+            for si in 0u64..part.subordinates.len() {
+                entries.push((part.subordinates[si].uid, part.subordinates[si].prefix.clone()))
+            }
+            for li in 0u64..st.dfs_links.len() {
+                let l = st.dfs_links[li]
+                if dfs_strict_descendant_rel(part.root, part.link_rel, l.root, l.link_rel).is_some() {
+                    let dup = false
+                    for ei in 0u64..entries.len() {
+                        if dfs_guid_eq(entries[ei].0, l.guid) {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup { entries.push((l.guid, l.entry_path.clone())) }
+                }
+            }
+            found = true
+            break
+        }
+    }
+    if !found {
+        for li in 0u64..st.dfs_links.len() {
+            if dfs_guid_eq(st.dfs_links[li].guid, target_uid)
+                && dfs_same_link(st.dfs_links[li], parsed.root, parsed.link_rel)
+            {
+                found = true
+                break
+            }
+        }
+    }
+    if !found { return NERR_DFS_NO_SUCH_VOLUME }
+
+    let slots = if entries.is_empty() { 1u64 } else { entries.len() }
+    let eid_off = 8u64
+    let .Some(arr_bytes) = checked_mul64(slots, 24u64) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let .Some(header_bytes) = checked_add64(eid_off, arr_bytes) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let total_bytes = header_bytes
+    for i in 0u64..entries.len() {
+        let .Some(next) = checked_add64(total_bytes, wstr_bytes(entries[i].1)) else {
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        total_bytes = next
+    }
+    let p = match packer_alloc(mut st, total_bytes, header_bytes) {
+        .Ok(pk) => pk
+        .Err(code) => return code
+    }
+    let _ = guest_wr_u32(p.base, entries.len().to_u32())
+    for i in 0u64..entries.len() {
+        let sptr = packer_push_wstr(mut p, entries[i].1)
+        let dst = p.base + eid_off + (i * 24u64)
+        let _ = guest_wr_guid(dst, entries[i].0)
+        let _ = guest_wr_u64(dst + 16u64, sptr)
+    }
+    packer_publish(mut st, mut p, out_va)
+}

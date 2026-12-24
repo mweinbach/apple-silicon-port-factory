@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/netbios_helpers.rs.
+// References: OpenNT `public/internal/ds/inc/msgrutil.h` and Wine 12.0-rc2
+// include/nb30.h and dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Exported `netapi32.dll` `NetpNetBios*` helpers (`NetpNetBiosReset`,
+/// `NetpNetBiosGetAdapterNumbers`, `NetpNetBiosAddName`, `NetpNetBiosDelName`,
+/// `NetpNetBiosCall`, `NetpNetBiosHangup`, `NetpNetBiosSend`,
+/// `NetpNetBiosReceive`).
+namespace win32_netapi32_b
+
+priv fn nrc_to_api(nrc: u8) -> u32 {
+    netp_netbios_status_to_api_status(nrc.to_u32())
+}
+
+priv fn read_oem_netbios_name(va: u64) -> Result<[u8; 16], u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 || !readable(va, 1u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(first) = guest_rd_u8(va) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if first == 0u8 || first == 42u8 { return .Err(nrc_to_api(NRC_NOWILD)) }
+    let out: [u8; 16] = [32u8; 16]
+    out[0u64] = first
+    let saw_nul = false
+    for i in 1u64..15u64 {
+        let .Some(addr) = checked_add64(va, i) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !readable(addr, 1u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(b) = guest_rd_u8(addr) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if b == 0u8 {
+            saw_nul = true
+            out[15u64] = 0u8
+            break
+        }
+        out[i] = b
+    }
+    if !saw_nul {
+        let .Some(addr) = checked_add64(va, 15u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !readable(addr, 1u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(last) = guest_rd_u8(addr) else { return .Err(ERROR_INVALID_PARAMETER) }
+        out[15u64] = last
+    }
+    let all_space = true
+    for i in 0u64..15u64 {
+        if out[i] != 32u8 {
+            all_space = false
+            break
+        }
+    }
+    if all_space { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(out)
+}
+
+priv fn parse_wide_netbios_target(va: u64) -> Result<NbWideTarget, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let units: [u16; 17] = [0u16; 17]
+    let len = 0u64
+    while len <= NCBNAMSZ {
+        let .Some(addr) = checked_add64(va, len * 2u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if !readable(addr, 2u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(u) = guest_rd_u16(addr) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if u == 0u16 { break }
+        units[len] = u
+        len += 1u64
+    }
+    if len == 0u64 || len > NCBNAMSZ { return .Err(ERROR_INVALID_PARAMETER) }
+    if units[0u64] == 42u16 { return .Err(nrc_to_api(NRC_NOWILD)) }
+    let base_len = if len < 15u64 { len } else { 15u64 }
+    let base: [u8; 15] = [32u8; 15]
+    for i in 0u64..base_len {
+        let u = units[i]
+        if u < 0x20u16 || u > 0x7Fu16 { return .Err(ERROR_INVALID_PARAMETER) }
+        let b = u.to_u8()
+        base[i] = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+    }
+    let all_space = true
+    for i in 0u64..15u64 {
+        if base[i] != 32u8 {
+            all_space = false
+            break
+        }
+    }
+    if all_space { return .Err(ERROR_INVALID_PARAMETER) }
+    let has_suffix = false
+    let suffix = 0u8
+    if len == NCBNAMSZ {
+        if units[15u64] > 0xFFu16 { return .Err(ERROR_INVALID_PARAMETER) }
+        has_suffix = true
+        suffix = units[15u64].to_u8()
+    }
+    .Ok(NbWideTarget { base, has_suffix, suffix })
+}
+
+/// `NetpNetBiosReset(LanAdapterNumber) -> NET_API_STATUS`.
+pub fn op_netp_netbios_reset(mut st: NetApi32BState, lana: u8) -> u32 {
+    nrc_to_api(nb_reset_core(mut st, lana, true))
+}
+
+/// `NetpNetBiosGetAdapterNumbers(LanAdapterBuffer, LanAdapterBufferSize) -> NET_API_STATUS`.
+pub fn op_netp_netbios_get_adapter_numbers(
+    st: NetApi32BState,
+    buf_va: u64,
+    buf_size: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let sz = buf_size.to_u64()
+    if !writable(buf_va, sz, 1u64) { return ERROR_INVALID_PARAMETER }
+    if sz < LANA_ENUM_SIZE { return nrc_to_api(NRC_BUFLEN) }
+    let snap = nb_snapshot_lana_enum(st)
+    let _ = guest_wr_bytes(buf_va, snap.view_of())
+    NERR_SUCCESS
+}
+
+/// `NetpNetBiosAddName(NetBiosName, LanAdapterNumber, NetBiosNameNumber) -> NET_API_STATUS`.
+pub fn op_netp_netbios_add_name(
+    mut st: NetApi32BState,
+    name_va: u64,
+    lana: u8,
+    num_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if num_out_va != 0u64 && !writable(num_out_va, 1u64, 1u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let name = match read_oem_netbios_name(name_va) {
+        .Ok(n) => n
+        .Err(code) => return code
+    }
+    match nb_add_name_core(mut st, lana, name) {
+        .Ok(num) => {
+            if num_out_va != 0u64 { let _ = guest_wr_u8(num_out_va, num) }
+            NERR_SUCCESS
+        }
+        .Err(nrc) => nrc_to_api(nrc)
+    }
+}
+
+/// `NetpNetBiosDelName(NetBiosName, LanAdapterNumber) -> NET_API_STATUS`.
+pub fn op_netp_netbios_del_name(
+    mut st: NetApi32BState,
+    name_va: u64,
+    lana: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let name = match read_oem_netbios_name(name_va) {
+        .Ok(n) => n
+        .Err(code) => return code
+    }
+    nrc_to_api(nb_del_name_core(mut st, lana, name))
+}
+
+/// `NetpNetBiosCall(LanAdapterNumber, NameToCall, Sender, SessionNumber) -> NET_API_STATUS`.
+pub fn op_netp_netbios_call(
+    mut st: NetApi32BState,
+    lana: u8,
+    name_to_call_va: u64,
+    sender_va: u64,
+    session_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(session_out_va, 1u64, 1u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u8(session_out_va, 0u8)
+    let remote = match parse_wide_netbios_target(name_to_call_va) {
+        .Ok(t) => t
+        .Err(code) => return code
+    }
+    let local = match parse_wide_netbios_target(sender_va) {
+        .Ok(t) => t
+        .Err(code) => return code
+    }
+    match nb_call_wide_once(mut st, lana, local, remote) {
+        .Ok(lsn) => {
+            let _ = guest_wr_u8(session_out_va, lsn)
+            NERR_SUCCESS
+        }
+        .Err(nrc) => nrc_to_api(nrc)
+    }
+}
+
+/// `NetpNetBiosHangup(LanAdapterNumber, SessionNumber) -> NET_API_STATUS`.
+pub fn op_netp_netbios_hangup(mut st: NetApi32BState, lana: u8, lsn: u8) -> u32 {
+    nrc_to_api(nb_hangup_core(mut st, lana, lsn))
+}
+
+/// `NetpNetBiosSend(LanAdapterNumber, SessionNumber, SendBuffer, SendBufferSize) -> NET_API_STATUS`.
+pub fn op_netp_netbios_send(
+    mut st: NetApi32BState,
+    lana: u8,
+    lsn: u8,
+    buf_va: u64,
+    buf_size: u16,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(payload) = guest_rd_bytes_checked(buf_va, buf_size.to_u32()) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    nrc_to_api(nb_send_core(mut st, lana, lsn, move payload))
+}
+
+/// `NetpNetBiosReceive(LanAdapterNumber, SessionNumber, ReceiveBuffer, ReceiveBufferSize, EventHandle, NumberOfBytesReceived) -> NET_API_STATUS`.
+pub fn op_netp_netbios_receive(
+    mut st: NetApi32BState,
+    lana: u8,
+    lsn: u8,
+    buf_va: u64,
+    buf_size: u16,
+    event_handle: u64,
+    bytes_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bytes_out_va, 1u64, 2u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u16(bytes_out_va, 0u16)
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let max_len = buf_size.to_u64()
+    if max_len > 0u64 && !writable(buf_va, max_len, 1u64) { return ERROR_INVALID_PARAMETER }
+    if event_handle != 0u64 && !NetApi32BHost.event_is_valid(event_handle) {
+        return ERROR_INVALID_HANDLE
+    }
+    match netbios_recv_begin(mut st, lana, lsn, max_len) {
+        .Data { chunk, incomplete } => {
+            if !chunk.is_empty() { let _ = guest_wr_bytes(buf_va, chunk.view_of()) }
+            let _ = guest_wr_u16(bytes_out_va, chunk.len().to_u16())
+            if event_handle != 0u64 { NetApi32BHost.event_set(event_handle) }
+            if incomplete { nrc_to_api(NRC_INCOMP) } else { NERR_SUCCESS }
+        }
+        .Waiting { .. } => {
+            if event_handle != 0u64 {
+                NetApi32BHost.event_reset(event_handle)
+                NetApi32BHost.event_set(event_handle)
+            }
+            nrc_to_api(NRC_CMDTMO)
+        }
+        .Closed { nrc, signal_event } => {
+            if signal_event && event_handle != 0u64 { NetApi32BHost.event_set(event_handle) }
+            nrc_to_api(nrc)
+        }
+    }
+}

@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/{dav,dav_callbacks}.rs.
+// Adapted from Wine 12.0-rc2 dlls/netapi32/{netapi32.c,tests/access.c} and
+// include/davclnt.h. Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk,
+// 2003 Juan Lang, 2005-2006 Paul Vriens, 2006 Robert Reif, 2013 Hans Leidekker
+// for CodeWeavers, 2015 Austin English, 2020 Dmitry Timoshkov, and the Wine
+// project authors.
+
+/// WebDAV lexical UNC <-> HTTP(S) path conversion (`DavGetHTTPFromUNCPath`,
+/// `DavGetUNCFromHTTPPath`) and opaque auth-callback registration lifetime
+/// (`DavRegisterAuthCallback`, `DavUnregisterAuthCallback`).
+namespace win32_netapi32_b
+
+priv const DAV_SLASH: u16 = 47u16
+priv const DAV_BACKSLASH: u16 = 92u16
+priv const DAV_COLON: u16 = 58u16
+priv const DAV_AT: u16 = 64u16
+priv const DAV_DOT: u16 = 46u16
+
+priv fn dav_is_sep(u: u16) -> bool {
+    u == DAV_SLASH || u == DAV_BACKSLASH
+}
+
+priv fn dav_ascii_eq(units: [u16], lit: str) -> bool {
+    if units.len() != lit.len() { return false }
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u > 0xFFu16 { return false }
+        if !ascii_eq_ci_byte(u.to_u8(), lit.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn dav_port_number(units: [u16]) -> Option<u16> {
+    if units.is_empty() { return .None }
+    let n: u32 = 0u32
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u < 48u16 || u > 57u16 { return .None }
+        n = n * 10u32 + (u - 48u16).to_u32()
+        if n > 65535u32 { return .None }
+    }
+    if n == 0u32 { .None } else { .Some(n.to_u16()) }
+}
+
+priv fn dav_default_port(secure: bool) -> u16 {
+    if secure { 443u16 } else { 80u16 }
+}
+
+priv fn dav_push_ascii(mut out: Vec<u16>, s: str) {
+    for i in 0u64..s.len() {
+        out.push(s.byte(i).to_u16())
+    }
+}
+
+priv fn dav_push_u16_dec(mut out: Vec<u16>, v: u16) {
+    let s = ""
+    std.text.push_u64(mut s, v.to_u64())
+    dav_push_ascii(mut out, s)
+}
+
+priv fn dav_slice_u16(src: [u16], start: u64, end: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(if end > start { end - start } else { 0u64 })
+    let i = start
+    while i < end {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn dav_unc_to_http(unc: [u16]) -> Result<Vec<u16>, u32> {
+    if unc.len() < 2u64 {
+        return .Err(ERROR_BAD_NET_NAME)
+    }
+    let has_bs = unc[0u64] == DAV_BACKSLASH && unc[1u64] == DAV_BACKSLASH
+    let has_fs = unc[0u64] == DAV_SLASH && unc[1u64] == DAV_SLASH
+    if !has_bs && !has_fs {
+        return .Err(ERROR_BAD_NET_NAME)
+    }
+    let rest = dav_slice_u16(unc, 2u64, unc.len())
+    for i in 0u64..rest.len() {
+        if rest[i] == DAV_COLON {
+            return .Err(ERROR_BAD_NET_NAME)
+        }
+        if i + 1u64 < rest.len() && dav_is_sep(rest[i]) && dav_is_sep(rest[i + 1u64]) {
+            return .Err(ERROR_BAD_NET_NAME)
+        }
+    }
+    let sep_pos = rest.len()
+    for i in 0u64..rest.len() {
+        if dav_is_sep(rest[i]) {
+            sep_pos = i
+            break
+        }
+    }
+    let host_part = dav_slice_u16(rest.view_of(), 0u64, sep_pos)
+    // Split host_part on '@'.
+    let tags: Vec<Vec<u16>> = []
+    let seg_start = 0u64
+    for i in 0u64..host_part.len() {
+        if host_part[i] == DAV_AT {
+            tags.push(dav_slice_u16(host_part.view_of(), seg_start, i))
+            seg_start = i + 1u64
+        }
+    }
+    tags.push(dav_slice_u16(host_part.view_of(), seg_start, host_part.len()))
+    let server = tags[0u64].view_of()
+    if server.is_empty() || (server.len() == 1u64 && server[0u64] == DAV_DOT) {
+        return .Err(ERROR_BAD_NET_NAME)
+    }
+    let secure = tags.len() >= 2u64 && dav_ascii_eq(tags[1u64].view_of(), "SSL")
+    let port_idx = if secure { 2u64 } else { 1u64 }
+    if tags.len() > port_idx + 1u64 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let out: Vec<u16> = []
+    dav_push_ascii(mut out, if secure { "https://" } else { "http://" })
+    for i in 0u64..server.len() { out.push(server[i]) }
+    if tags.len() == port_idx + 1u64 {
+        let .Some(port) = dav_port_number(tags[port_idx].view_of()) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        if port != dav_default_port(secure) {
+            out.push(DAV_COLON)
+            dav_push_u16_dec(mut out, port)
+        }
+    }
+    if sep_pos < rest.len() {
+        let tail_start = sep_pos + 1u64
+        let tail_end = rest.len()
+        if tail_end > tail_start && dav_is_sep(rest[tail_end - 1u64]) {
+            tail_end -= 1u64
+        }
+        if tail_end > tail_start {
+            out.push(DAV_SLASH)
+            let k = tail_start
+            while k < tail_end {
+                let u = rest[k]
+                out.push(if u == DAV_BACKSLASH { DAV_SLASH } else { u })
+                k += 1u64
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn dav_http_to_unc(url: [u16]) -> Result<Vec<u16>, u32> {
+    let colon_pos = url.len()
+    for i in 0u64..url.len() {
+        if url[i] == DAV_COLON {
+            colon_pos = i
+            break
+        }
+    }
+    if colon_pos == url.len() {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let scheme = dav_slice_u16(url, 0u64, colon_pos)
+    let secure = dav_ascii_eq(scheme.view_of(), "https")
+    if !secure && !dav_ascii_eq(scheme.view_of(), "http") {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let after_colon = colon_pos + 1u64
+    if after_colon + 2u64 > url.len() || url[after_colon] != DAV_SLASH || url[after_colon + 1u64] != DAV_SLASH {
+        return .Err(ERROR_BAD_NET_NAME)
+    }
+    let rest = dav_slice_u16(url, after_colon + 2u64, url.len())
+    let slash_pos = rest.len()
+    for i in 0u64..rest.len() {
+        if rest[i] == DAV_SLASH {
+            slash_pos = i
+            break
+        }
+    }
+    let host_part = dav_slice_u16(rest.view_of(), 0u64, slash_pos)
+    let hcolon = host_part.len()
+    for i in 0u64..host_part.len() {
+        if host_part[i] == DAV_COLON {
+            hcolon = i
+            break
+        }
+    }
+    if hcolon == 0u64 {
+        return .Err(ERROR_BAD_NETPATH)
+    }
+    let out: Vec<u16> = []
+    out.push(DAV_BACKSLASH)
+    out.push(DAV_BACKSLASH)
+    for i in 0u64..hcolon { out.push(host_part[i]) }
+    if secure {
+        dav_push_ascii(mut out, "@SSL")
+    }
+    if hcolon < host_part.len() {
+        let raw_port = dav_slice_u16(host_part.view_of(), hcolon + 1u64, host_part.len())
+        let .Some(port) = dav_port_number(raw_port.view_of()) else {
+            return .Err(ERROR_BAD_NETPATH)
+        }
+        if port != dav_default_port(secure) {
+            out.push(DAV_AT)
+            dav_push_u16_dec(mut out, port)
+        }
+    }
+    dav_push_ascii(mut out, "\\DavWWWRoot")
+    if slash_pos < rest.len() {
+        let tail_start = slash_pos + 1u64
+        let tail_end = rest.len()
+        while tail_end > tail_start && rest[tail_end - 1u64] == DAV_SLASH {
+            tail_end -= 1u64
+        }
+        if tail_end > tail_start {
+            if rest[tail_start] == DAV_SLASH {
+                return .Err(ERROR_BAD_NET_NAME)
+            }
+            let k = tail_start
+            while k + 1u64 < tail_end {
+                if rest[k] == DAV_SLASH && rest[k + 1u64] == DAV_SLASH {
+                    return .Err(ERROR_BAD_NET_NAME)
+                }
+                k += 1u64
+            }
+            out.push(DAV_BACKSLASH)
+            let j = tail_start
+            while j < tail_end {
+                let u = rest[j]
+                out.push(if u == DAV_SLASH { DAV_BACKSLASH } else { u })
+                j += 1u64
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn dav_convert(path_va: u64, buf_va: u64, size_va: u64, to_unc: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if path_va == 0u64 || size_va == 0u64 || !writable(size_va, 1u64, 4u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let units = read_wide_units_z(path_va, DEFAULT_MAX_STR_LEN)
+    if units.len() == DEFAULT_MAX_STR_LEN {
+        return ERROR_BAD_NET_NAME
+    }
+    let out = match (if to_unc { dav_http_to_unc(units.view_of()) } else { dav_unc_to_http(units.view_of()) }) {
+        .Ok(v) => move v
+        .Err(status) => return status
+    }
+    let req64 = out.len() + 1u64
+    if req64 > std.u32.MAX.to_u64() {
+        return ERROR_BAD_NET_NAME
+    }
+    let required = req64.to_u32()
+    let capacity = guest_rd_u32(size_va) ?? 0u32
+    let _ = guest_wr_u32(size_va, required)
+    if buf_va == 0u64 || required > capacity {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if !writable(buf_va, req64, 2u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let raw = std.bytes.Bytes.with_capacity(req64 * 2u64)
+    for i in 0u64..out.len() { raw.push_u16_le(out[i]) }
+    raw.push_u16_le(0u16)
+    let _ = guest_wr_bytes(buf_va, raw.view_of())
+    ERROR_SUCCESS
+}
+
+/// `DavGetHTTPFromUNCPath(UncPath, HttpPath, lpSize) -> DWORD`.
+pub fn op_dav_get_http_from_unc_path(unc_path: u64, buf: u64, buflen: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    dav_convert(unc_path, buf, buflen, false)
+}
+
+/// `DavGetUNCFromHTTPPath(Url, UncPath, lpSize) -> DWORD`.
+pub fn op_dav_get_unc_from_http_path(http_path: u64, buf: u64, buflen: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    dav_convert(http_path, buf, buflen, true)
+}
+
+/// `DavRegisterAuthCallback(CallBack, Version) -> OPAQUE_HANDLE` (`DWORD`).
+pub fn op_dav_register_auth_callback(mut st: NetApi32BState, callback: u64, _version: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if !NetApi32BHost.valid_callback(callback) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    if st.dav_callbacks.len() >= std.u32.MAX.to_u64() {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u32
+    }
+    loop () {
+        let cand = wrap_add_u32(st.dav_next, 1u32)
+        let id = if cand == 0u32 { 1u32 } else { cand }
+        st.dav_next = id
+        if !st.dav_callbacks.contains(id) {
+            st.dav_callbacks.insert(id, callback)
+            return id
+        }
+        continue()
+    }
+}
+
+/// `DavUnregisterAuthCallback(hCallback)`.
+pub fn op_dav_unregister_auth_callback(mut st: NetApi32BState, handle: u32) {
+    let _ = st.dav_callbacks.remove(handle)
+}

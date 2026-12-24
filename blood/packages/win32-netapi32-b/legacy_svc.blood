@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/legacy_log.rs (alerts,
+// messenger, service control/install, and server service bits).
+// References: MinGW-w64 `lmalert.h`, `lmmsg.h`, `lmsvc.h`, `lmserver.h`,
+// `[MS-SRVS]` 3.1.4.49-50, and Wine 12.0-rc2 dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Guest-local legacy LAN Manager alerts (`NetAlertRaise`, `NetAlertRaiseEx`),
+/// messenger (`NetMessageBufferSend`), SCM-bridged service control/install
+/// (`NetServiceControl`, `NetServiceInstall`), and server service bits
+/// (`I_NetServerSetServiceBits`, `I_NetServerSetServiceBitsEx`).
+namespace win32_netapi32_b
+
+priv const NERR_SERVICE_INSTALLED: u32 = 2182u32
+priv const NERR_SERVICE_NOT_INSTALLED: u32 = 2184u32
+priv const NERR_BAD_SERVICE_NAME: u32 = 2185u32
+priv const NERR_SERVICE_CTL_TIMEOUT: u32 = 2186u32
+priv const NERR_SERVICE_NOT_CTRL: u32 = 2189u32
+priv const NERR_SERVICE_CTL_NOT_VALID: u32 = 2191u32
+priv const NERR_NAME_NOT_FOUND: u32 = 2273u32
+
+priv const EVLEN: u64 = 16u64
+priv const SNLEN: u64 = 80u64
+priv const STD_ALERT_SIZE: u64 = 200u64
+priv const MAX_ALERT_PAYLOAD: u32 = 65_536u32
+priv const MAX_MESSAGE_BYTES: u32 = 65_536u32
+priv const MAX_SERVICE_BITS_SCOPES: u64 = 256u64
+priv const ALERTER_MAILSLOT: str = "\\\\.\\MAILSLOT\\Alerter"
+priv const MESSENGER_MAILSLOT: str = "\\\\.\\MAILSLOT\\Messngr"
+
+priv const SERVICE_QUERY_CONFIG: u32 = 0x0001u32
+priv const SERVICE_QUERY_STATUS: u32 = 0x0004u32
+priv const SERVICE_START: u32 = 0x0010u32
+priv const SERVICE_STOP: u32 = 0x0020u32
+priv const SERVICE_PAUSE_CONTINUE: u32 = 0x0040u32
+priv const SERVICE_INTERROGATE: u32 = 0x0080u32
+priv const SERVICE_USER_DEFINED_CONTROL: u32 = 0x0100u32
+
+priv const SERVICE_CONTROL_STOP: u32 = 1u32
+priv const SERVICE_CONTROL_PAUSE: u32 = 2u32
+priv const SERVICE_CONTROL_CONTINUE: u32 = 3u32
+priv const SERVICE_CONTROL_INTERROGATE: u32 = 4u32
+
+priv const SERVICE_STOPPED: u32 = 1u32
+priv const SERVICE_START_PENDING: u32 = 2u32
+priv const SERVICE_STOP_PENDING: u32 = 3u32
+priv const SERVICE_RUNNING: u32 = 4u32
+priv const SERVICE_CONTINUE_PENDING: u32 = 5u32
+priv const SERVICE_PAUSE_PENDING: u32 = 6u32
+priv const SERVICE_PAUSED: u32 = 7u32
+
+priv const SERVICE_ACCEPT_STOP: u32 = 1u32
+priv const SERVICE_ACCEPT_PAUSE_CONTINUE: u32 = 2u32
+
+priv const LM_SERVICE_UNINSTALLED: u32 = 0x00u32
+priv const LM_SERVICE_INSTALL_PENDING: u32 = 0x01u32
+priv const LM_SERVICE_UNINSTALL_PENDING: u32 = 0x02u32
+priv const LM_SERVICE_INSTALLED: u32 = 0x03u32
+priv const LM20_SERVICE_CONTINUE_PENDING: u32 = 0x04u32
+priv const LM20_SERVICE_PAUSE_PENDING: u32 = 0x08u32
+priv const LM20_SERVICE_PAUSED: u32 = 0x0Cu32
+priv const LM_SERVICE_UNINSTALLABLE: u32 = 0x10u32
+priv const LM_SERVICE_PAUSABLE: u32 = 0x20u32
+priv const SERVICE_CCP_QUERY_HINT: u32 = 0x10000u32
+priv const SERVICE_UIC_SYSTEM: u32 = 3056u32
+
+priv const SV_TYPE_QUERY_ONLY_MASK: u32 = 0xC000_0000u32
+priv const SERVICE_INFO_2_SIZE: u64 = 48u64
+
+@derive(Eq, Show)
+priv struct ServiceBitsEntry {
+    emulated: str
+    transport: str
+    mask: u32
+}
+
+priv fn min_alert_var_size(event_name: str) -> u64 {
+    if ascii_eq_ci(event_name, "ADMIN")
+        || ascii_eq_ci(event_name, "ERRORLOG")
+        || ascii_eq_ci(event_name, "USER")
+    {
+        return 8u64
+    }
+    if ascii_eq_ci(event_name, "PRINTING") {
+        return 16u64
+    }
+    0u64
+}
+
+priv fn set_u16_le_in_vec(mut buf: Vec<u8>, byte_off: u64, v: u16) {
+    buf[byte_off] = (v & 0xFFu16).to_u8()
+    buf[byte_off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn set_u32_le_in_vec(mut buf: Vec<u8>, byte_off: u64, v: u32) {
+    buf[byte_off] = (v & 0xFFu32).to_u8()
+    buf[byte_off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[byte_off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[byte_off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn get_u16_le_in_vec(buf: [u8], byte_off: u64) -> u16 {
+    buf[byte_off].to_u16() | (buf[byte_off + 1u64].to_u16() << 8u16)
+}
+
+priv fn get_u32_le_in_vec(buf: [u8], byte_off: u64) -> u32 {
+    buf[byte_off].to_u32()
+        | (buf[byte_off + 1u64].to_u32() << 8u32)
+        | (buf[byte_off + 2u64].to_u32() << 16u32)
+        | (buf[byte_off + 3u64].to_u32() << 24u32)
+}
+
+priv fn fill_wide_fixed_in_vec(mut buf: Vec<u8>, base_off: u64, max_units: u64, text: str) {
+    for i in 0u64..max_units {
+        set_u16_le_in_vec(mut buf, base_off + (i * 2u64), 0u16)
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let lim = if max_units > 1u64 {
+        let cap = max_units - 1u64
+        if units.len() < cap { units.len() } else { cap }
+    } else {
+        0u64
+    }
+    for i in 0u64..lim {
+        set_u16_le_in_vec(mut buf, base_off + (i * 2u64), units[i])
+    }
+}
+
+priv fn deliver_mailslot(slot_path: str, move packet: Vec<u8>) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    let saved = get_last_error()
+    let res = NetApi32BHost.mailslot_write(slot_path, packet)
+    set_last_error(saved)
+    match res {
+        .Ok(_) => NERR_SUCCESS
+        .Err(code) => code
+    }
+}
+
+/// `NetAlertRaise(AlertEventName, Buffer, BufferSize)`.
+pub fn op_net_alert_raise(event_va: u64, buf_va: u64, buf_size: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if event_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(event_name) = guest_string(event_va, true) else { return ERROR_INVALID_PARAMETER }
+    let ev_units = wstr_len(event_name)
+    if ev_units == 0u64 || ev_units > EVLEN { return ERROR_INVALID_PARAMETER }
+    let min_size = STD_ALERT_SIZE + min_alert_var_size(event_name)
+    if buf_size.to_u64() < min_size || buf_size > MAX_ALERT_PAYLOAD {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(packet) = guest_rd_bytes_checked(buf_va, buf_size) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if get_u32_le_in_vec(packet.view_of(), 0u64) == 0u32 {
+        set_u32_le_in_vec(mut packet, 0u64, NetApi32BHost.now_unix_secs())
+    }
+    if get_u16_le_in_vec(packet.view_of(), 4u64) == 0u16 {
+        fill_wide_fixed_in_vec(mut packet, 4u64, EVLEN + 1u64, event_name)
+    } else {
+        set_u16_le_in_vec(mut packet, 4u64 + (EVLEN * 2u64), 0u16)
+    }
+    set_u16_le_in_vec(mut packet, 38u64 + (SNLEN * 2u64), 0u16)
+    deliver_mailslot(ALERTER_MAILSLOT, move packet)
+}
+
+/// `NetAlertRaiseEx(AlertEventName, VariableInfo, VariableInfoSize, ServiceName)`.
+pub fn op_net_alert_raise_ex(
+    event_va: u64,
+    var_va: u64,
+    var_size: u32,
+    svc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if event_va == 0u64 || svc_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(event_name) = guest_string(event_va, true) else { return ERROR_INVALID_PARAMETER }
+    let ev_units = wstr_len(event_name)
+    if ev_units == 0u64 || ev_units > EVLEN { return ERROR_INVALID_PARAMETER }
+    let .Some(svc_name) = guest_string(svc_va, true) else { return ERROR_INVALID_PARAMETER }
+    let svc_units = wstr_len(svc_name)
+    if svc_units == 0u64 || svc_units > SNLEN { return ERROR_INVALID_PARAMETER }
+    let min_var = min_alert_var_size(event_name)
+    let max_var = MAX_ALERT_PAYLOAD.to_u64() - STD_ALERT_SIZE
+    if var_size.to_u64() < min_var || var_size.to_u64() > max_var || (var_size > 0u32 && var_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(var_bytes) = guest_rd_bytes_checked(var_va, var_size) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    let hdr = vec_zeroed(STD_ALERT_SIZE)
+    set_u32_le_in_vec(mut hdr, 0u64, NetApi32BHost.now_unix_secs())
+    fill_wide_fixed_in_vec(mut hdr, 4u64, EVLEN + 1u64, event_name)
+    fill_wide_fixed_in_vec(mut hdr, 38u64, SNLEN + 1u64, svc_name)
+    for i in 0u64..var_bytes.len() {
+        hdr.push(var_bytes[i])
+    }
+    deliver_mailslot(ALERTER_MAILSLOT, move hdr)
+}
+
+// Messenger (`NetMessageBufferSend`)
+
+priv fn validate_msg_alias(raw_va: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if raw_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(text) = guest_string(raw_va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let units = match checked_name_str(text, NAMETYPE_MESSAGE) {
+        .Ok(u) => move u
+        .Err(code) => return .Err(code)
+    }
+    for i in 0u64..units.len() {
+        if units[i] == 42u16 { return .Err(ERROR_INVALID_NAME) }
+        units[i] = wupper(units[i])
+    }
+    match utf16_units_to_str_strict(units.view_of()) {
+        .Some(s) => .Ok(move s)
+        .None => .Err(ERROR_INVALID_NAME)
+    }
+}
+
+/// `NetMessageBufferSend(ServerName, MsgName, FromName, Buf, BufLen)`.
+pub fn op_net_message_buffer_send(
+    server_va: u64,
+    msg_va: u64,
+    from_va: u64,
+    buf_va: u64,
+    buflen: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if local_request(server_va) is .Err(code) { return code }
+    let to_alias = match validate_msg_alias(msg_va) {
+        .Ok(n) => move n
+        .Err(code) => return code
+    }
+    let from_alias: str = if from_va == 0u64 {
+        let cu = win32_rt_base.utf8_to_utf16_units(host_computer_name())
+        let lim = if cu.len() < 15u64 { cu.len() } else { 15u64 }
+        let out_u: Vec<u16> = Vec.with_capacity(lim)
+        for i in 0u64..lim { out_u.push(wupper(cu[i])) }
+        utf16_units_to_str_lossy(out_u.view_of())
+    } else {
+        match validate_msg_alias(from_va) {
+            .Ok(n) => move n
+            .Err(code) => return code
+        }
+    }
+    if buf_va == 0u64 || buflen > MAX_MESSAGE_BYTES { return ERROR_INVALID_PARAMETER }
+    let .Some(payload) = guest_rd_bytes_checked(buf_va, buflen) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    match NetApi32BHost.message_name_exists(to_alias) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_NAME_NOT_FOUND
+        .Err(code) => return code
+    }
+    let wire = std.bytes.Bytes.new()
+    let fu = win32_rt_base.utf8_to_utf16le_z(from_alias)
+    let tu = win32_rt_base.utf8_to_utf16le_z(to_alias)
+    wire.push_bytes(fu.view_of())
+    wire.push_bytes(tu.view_of())
+    wire.push_bytes(payload.view_of())
+    deliver_mailslot(MESSENGER_MAILSLOT, std.bytes.Bytes.into_vec(move wire))
+}
+
+// Service control / install (`NetServiceControl`, `NetServiceInstall`)
+
+priv fn canonical_lm_service(raw: str) -> str {
+    if ascii_eq_ci(raw, "WORKSTATION") { return "LanmanWorkstation" }
+    if ascii_eq_ci(raw, "SERVER") { return "LanmanServer" }
+    raw.clone()
+}
+
+priv fn parse_service_name(svc_va: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if svc_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(name) = guest_string(svc_va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if name.is_empty() || wstr_len(name) > 256u64 { return .Err(NERR_BAD_SERVICE_NAME) }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 92u8 || b == 47u8 { return .Err(NERR_BAD_SERVICE_NAME) }
+    }
+    .Ok(move name)
+}
+
+priv fn map_ssp_to_lm(ssp: HostServiceStatus) -> (u32, u32, u32) {
+    let status: u32 = match ssp.current_state {
+        1u32 => LM_SERVICE_UNINSTALLED
+        2u32 => LM_SERVICE_INSTALL_PENDING
+        3u32 => LM_SERVICE_UNINSTALL_PENDING
+        4u32 => LM_SERVICE_INSTALLED
+        5u32 => LM_SERVICE_INSTALLED | LM20_SERVICE_CONTINUE_PENDING
+        6u32 => LM_SERVICE_INSTALLED | LM20_SERVICE_PAUSE_PENDING
+        7u32 => LM_SERVICE_INSTALLED | LM20_SERVICE_PAUSED
+        _ => LM_SERVICE_UNINSTALLED
+    }
+    if (ssp.controls_accepted & SERVICE_ACCEPT_STOP) != 0u32 {
+        status = status | LM_SERVICE_UNINSTALLABLE
+    }
+    if (ssp.controls_accepted & SERVICE_ACCEPT_PAUSE_CONTINUE) != 0u32 {
+        status = status | LM_SERVICE_PAUSABLE
+    }
+    let pending = ssp.current_state == SERVICE_START_PENDING
+        || ssp.current_state == SERVICE_STOP_PENDING
+        || ssp.current_state == SERVICE_CONTINUE_PENDING
+        || ssp.current_state == SERVICE_PAUSE_PENDING
+    if pending {
+        let wt_raw = ssp.wait_hint / 100u32
+        let wait_tenths = if wt_raw > 0xFFFFu32 { 0xFFFFu32 } else { wt_raw }
+        let chkpt = ssp.check_point & 0xFFu32
+        let encoded = SERVICE_CCP_QUERY_HINT
+            | chkpt
+            | ((wait_tenths & 0x00FFu32) << 8u32)
+            | ((wait_tenths & 0xFF00u32) << 12u32)
+        return (status, encoded, 0u32)
+    }
+    if ssp.win32_exit_code == ERROR_SERVICE_SPECIFIC_ERROR {
+        return (status, SERVICE_UIC_SYSTEM << 16u32, ssp.service_specific_exit_code)
+    }
+    if ssp.win32_exit_code != 0u32 {
+        return (status, (SERVICE_UIC_SYSTEM << 16u32) | (ssp.win32_exit_code & 0xFFFFu32), ssp.win32_exit_code)
+    }
+    (status, 0u32, 0u32)
+}
+
+priv fn pack_service_info2(
+    mut st: NetApi32BState,
+    name: str,
+    display_name: str,
+    ssp: HostServiceStatus,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let (lm_status, lm_code, specific_err) = map_ssp_to_lm(ssp)
+    let .Some(t1) = checked_add64(SERVICE_INFO_2_SIZE, wstr_bytes(name)) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let .Some(t2) = checked_add64(t1, wstr_bytes("")) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let .Some(total) = checked_add64(t2, wstr_bytes(display_name)) else { return ERROR_NOT_ENOUGH_MEMORY }
+    let p = match packer_alloc(mut st, total, SERVICE_INFO_2_SIZE) {
+        .Ok(pk) => pk
+        .Err(code) => return code
+    }
+    let nptr = packer_push_wstr(mut p, name)
+    let tptr = packer_push_wstr(mut p, "")
+    let dptr = packer_push_wstr(mut p, display_name)
+    let _ = guest_wr_u64(p.base, nptr)
+    let _ = guest_wr_u32(p.base + 8u64, lm_status)
+    let _ = guest_wr_u32(p.base + 12u64, lm_code)
+    let _ = guest_wr_u32(p.base + 16u64, ssp.process_id)
+    let _ = guest_wr_u64(p.base + 24u64, tptr)
+    let _ = guest_wr_u32(p.base + 32u64, specific_err)
+    let _ = guest_wr_u64(p.base + 40u64, dptr)
+    packer_publish(mut st, mut p, bufptr_va)
+}
+
+priv fn open_guest_service(hscm: u64, requested: str, access: u32) -> Result<(u64, str), u32> needs {
+    NetApi32BHost,
+} {
+    match NetApi32BHost.scm_open_service(hscm, requested, access) {
+        .Ok(h) => .Ok((h, requested.clone()))
+        .Err(err) => {
+            let canon = canonical_lm_service(requested)
+            if err == ERROR_SERVICE_DOES_NOT_EXIST && !ascii_eq_ci(canon, requested) {
+                match NetApi32BHost.scm_open_service(hscm, canon, access) {
+                    .Ok(h2) => .Ok((h2, canon))
+                    .Err(e2) => .Err(e2)
+                }
+            } else {
+                .Err(err)
+            }
+        }
+    }
+}
+
+/// `NetServiceControl(ServerName, Service, OpCode, Arg, BufPtr)`.
+pub fn op_net_service_control(
+    mut st: NetApi32BState,
+    server_va: u64,
+    service_va: u64,
+    opcode: u32,
+    _arg: u32,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    if local_request(server_va) is .Err(code) { return code }
+    let requested = match parse_service_name(service_va) {
+        .Ok(s) => move s
+        .Err(code) => return code
+    }
+    let (sc_ctrl, ctrl_access) = match opcode {
+        0u32 => (SERVICE_CONTROL_INTERROGATE, SERVICE_INTERROGATE)
+        1u32 => (SERVICE_CONTROL_PAUSE, SERVICE_PAUSE_CONTINUE)
+        2u32 => (SERVICE_CONTROL_CONTINUE, SERVICE_PAUSE_CONTINUE)
+        3u32 => (SERVICE_CONTROL_STOP, SERVICE_STOP)
+        op if op >= 128u32 && op <= 255u32 => (op, SERVICE_USER_DEFINED_CONTROL)
+        _ => return NERR_SERVICE_CTL_NOT_VALID
+    }
+    let saved = get_last_error()
+    let hscm = match NetApi32BHost.scm_open() {
+        .Ok(h) => h
+        .Err(code) => {
+            set_last_error(saved)
+            return code
+        }
+    }
+    let access = ctrl_access | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG
+    let (hsvc, resolved) = match open_guest_service(hscm, requested, access) {
+        .Ok(v) => v
+        .Err(code) => {
+            NetApi32BHost.scm_close(hscm)
+            set_last_error(saved)
+            return if code == ERROR_SERVICE_DOES_NOT_EXIST { NERR_SERVICE_NOT_INSTALLED } else { code }
+        }
+    }
+    let cur_ssp = match NetApi32BHost.scm_query_status(hsvc) {
+        .Ok(s) => s
+        .Err(code) => {
+            NetApi32BHost.scm_close(hsvc)
+            NetApi32BHost.scm_close(hscm)
+            set_last_error(saved)
+            return code
+        }
+    }
+    if cur_ssp.current_state == SERVICE_STOPPED {
+        NetApi32BHost.scm_close(hsvc)
+        NetApi32BHost.scm_close(hscm)
+        set_last_error(saved)
+        return NERR_SERVICE_NOT_INSTALLED
+    }
+    let ctrl_ssp = match NetApi32BHost.scm_control_service(hsvc, sc_ctrl) {
+        .Ok(s) => s
+        .Err(code) => {
+            NetApi32BHost.scm_close(hsvc)
+            NetApi32BHost.scm_close(hscm)
+            set_last_error(saved)
+            return match code {
+                1062u32 => NERR_SERVICE_NOT_INSTALLED
+                1052u32 => NERR_SERVICE_CTL_NOT_VALID
+                1061u32 => NERR_SERVICE_NOT_CTRL
+                1053u32 => NERR_SERVICE_CTL_TIMEOUT
+                _ => code
+            }
+        }
+    }
+    let updated = match NetApi32BHost.scm_query_status(hsvc) {
+        .Ok(s) => s
+        .Err(_) => HostServiceStatus {
+            service_type: ctrl_ssp.service_type
+            current_state: ctrl_ssp.current_state
+            controls_accepted: ctrl_ssp.controls_accepted
+            win32_exit_code: ctrl_ssp.win32_exit_code
+            service_specific_exit_code: ctrl_ssp.service_specific_exit_code
+            check_point: ctrl_ssp.check_point
+            wait_hint: ctrl_ssp.wait_hint
+            process_id: cur_ssp.process_id
+        }
+    }
+    let disp = match NetApi32BHost.scm_query_display_name(hsvc) {
+        .Some(d) => if d.is_empty() { resolved.clone() } else { move d }
+        .None => resolved.clone()
+    }
+    NetApi32BHost.scm_close(hsvc)
+    NetApi32BHost.scm_close(hscm)
+    set_last_error(saved)
+    pack_service_info2(mut st, resolved, disp, updated, bufptr_va)
+}
+
+/// `NetServiceInstall(ServerName, Service, ArgC, ArgV, BufPtr)`.
+pub fn op_net_service_install(
+    mut st: NetApi32BState,
+    server_va: u64,
+    service_va: u64,
+    argc: u32,
+    argv_va: u64,
+    bufptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    if local_request(server_va) is .Err(code) { return code }
+    let requested = match parse_service_name(service_va) {
+        .Ok(s) => move s
+        .Err(code) => return code
+    }
+    if argc > 4096u32 || (argc > 0u32 && argv_va == 0u64) { return ERROR_INVALID_PARAMETER }
+    if argc > 0u32 && !readable(argv_va, argc.to_u64(), 8u64) { return ERROR_INVALID_PARAMETER }
+    let args: Vec<str> = Vec.with_capacity(argc.to_u64())
+    for i in 0u64..argc.to_u64() {
+        let pva = guest_rd_u64(argv_va + (i * 8u64)) ?? 0u64
+        if pva == 0u64 { return ERROR_INVALID_PARAMETER }
+        let .Some(s) = guest_string(pva, true) else { return ERROR_INVALID_PARAMETER }
+        args.push(move s)
+    }
+    let saved = get_last_error()
+    let hscm = match NetApi32BHost.scm_open() {
+        .Ok(h) => h
+        .Err(code) => {
+            set_last_error(saved)
+            return code
+        }
+    }
+    let access = SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG
+    let (hsvc, resolved) = match open_guest_service(hscm, requested, access) {
+        .Ok(v) => v
+        .Err(code) => {
+            NetApi32BHost.scm_close(hscm)
+            set_last_error(saved)
+            return if code == ERROR_SERVICE_DOES_NOT_EXIST { NERR_BAD_SERVICE_NAME } else { code }
+        }
+    }
+    if NetApi32BHost.scm_start_service(hsvc, args) is .Err(code) {
+        NetApi32BHost.scm_close(hsvc)
+        NetApi32BHost.scm_close(hscm)
+        set_last_error(saved)
+        return if code == ERROR_SERVICE_ALREADY_RUNNING { NERR_SERVICE_INSTALLED } else { code }
+    }
+    let ssp = match NetApi32BHost.scm_query_status(hsvc) {
+        .Ok(s) => s
+        .Err(code) => {
+            NetApi32BHost.scm_close(hsvc)
+            NetApi32BHost.scm_close(hscm)
+            set_last_error(saved)
+            return code
+        }
+    }
+    let disp = match NetApi32BHost.scm_query_display_name(hsvc) {
+        .Some(d) => if d.is_empty() { resolved.clone() } else { move d }
+        .None => resolved.clone()
+    }
+    NetApi32BHost.scm_close(hsvc)
+    NetApi32BHost.scm_close(hscm)
+    set_last_error(saved)
+    pack_service_info2(mut st, resolved, disp, ssp, bufptr_va)
+}
+
+// Server service announcement bits (`I_NetServerSetServiceBits{,Ex}`)
+
+/// Return active primary local server service bits set via
+/// `I_NetServerSetServiceBits` / `I_NetServerSetServiceBitsEx`.
+/// Intended to be ORed into `NetServerGetInfo` levels 101 and 102.
+pub fn server_service_bits(st: NetApi32BState) -> u32 {
+    if st.destroyed { return 0u32 }
+    let bits = st.svc_bits_primary
+    for i in 0u64..st.svc_bits_scoped.len() {
+        if st.svc_bits_scoped[i].emulated.is_empty() {
+            bits = bits | st.svc_bits_scoped[i].mask
+        }
+    }
+    bits
+}
+
+priv fn encode_netbios_16(name: str) -> Result<[u8; 16], u32> needs { NetApi32BHost } {
+    let units = match checked_name_str(name, NAMETYPE_COMPUTER) {
+        .Ok(u) => move u
+        .Err(code) => return .Err(code)
+    }
+    if units.is_empty() || units.len() > 15u64 { return .Err(ERROR_INVALID_NAME) }
+    let out: [u8; 16] = [32u8; 16]
+    for i in 0u64..units.len() {
+        let up = wupper(units[i])
+        if up > 0x7Fu16 { return .Err(ERROR_INVALID_NAME) }
+        out[i] = up.to_u8()
+    }
+    .Ok(out)
+}
+
+priv fn set_service_bits_impl(
+    mut st: NetApi32BState,
+    server_va: u64,
+    emulated_va: u64,
+    transport_va: u64,
+    interest: u32,
+    service_bits: u32,
+    _update_immediately: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if local_request(server_va) is .Err(code) { return code }
+    if (service_bits & interest & SV_TYPE_QUERY_ONLY_MASK) != 0u32 {
+        return ERROR_INVALID_DATA
+    }
+    let transport_key = if transport_va == 0u64 {
+        ""
+    } else {
+        let .Some(t) = guest_string(transport_va, true) else { return ERROR_INVALID_PARAMETER }
+        if wstr_len(t) > 260u64 || has_ctrl_char(t) { return ERROR_INVALID_PARAMETER }
+        move t
+    }
+    let emulated_key = ""
+    let has_emulated_nb = false
+    let emulated_nb: [u8; 16] = [32u8; 16]
+    if emulated_va != 0u64 {
+        let .Some(raw) = guest_string(emulated_va, true) else { return ERROR_INVALID_PARAMETER }
+        if !raw.is_empty() {
+            let bare = if raw.starts_with("\\\\") { raw[2u64..raw.len()].clone() } else { raw.clone() }
+            let nb = match encode_netbios_16(bare) {
+                .Ok(b) => b
+                .Err(code) => return code
+            }
+            if !eq_ci(bare, host_computer_name()) {
+                emulated_key = ascii_upper_str(bare)
+                has_emulated_nb = true
+                emulated_nb = nb
+            }
+        }
+    }
+    if !transport_key.is_empty() || has_emulated_nb {
+        let rows = match NetApi32BHost.server_transports() {
+            .Ok(r) => move r
+            .Err(code) => return code
+        }
+        let matched = false
+        for i in 0u64..rows.len() {
+            let t_ok = transport_key.is_empty() || eq_ci(rows[i].transport_name, transport_key)
+            let e_ok = !has_emulated_nb
+                || (rows[i].transport_address.len() == 16u64
+                    && bytes_eq(rows[i].transport_address.view_of(), emulated_nb))
+            if t_ok && e_ok {
+                matched = true
+                break
+            }
+        }
+        if !matched { return NERR_NET_NAME_NOT_FOUND }
+    }
+    let masked_in = service_bits & interest
+    if emulated_key.is_empty() && transport_key.is_empty() {
+        st.svc_bits_primary = (st.svc_bits_primary & not32(interest)) | masked_in
+        return NERR_SUCCESS
+    }
+    let t_upper = ascii_upper_str(transport_key)
+    let found_idx: Option<u64> = .None
+    for i in 0u64..st.svc_bits_scoped.len() {
+        if st.svc_bits_scoped[i].emulated == emulated_key
+            && st.svc_bits_scoped[i].transport == t_upper
+        {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(idx) {
+        let next = (st.svc_bits_scoped[idx].mask & not32(interest)) | masked_in
+        if next == 0u32 {
+            let .Ok(_) = (try st.svc_bits_scoped.remove(idx)) else { return NERR_INTERNAL_ERROR }
+        } else {
+            st.svc_bits_scoped[idx] = ServiceBitsEntry {
+                emulated: emulated_key
+                transport: t_upper
+                mask: next
+            }
+        }
+    } else {
+        if st.svc_bits_scoped.len() >= MAX_SERVICE_BITS_SCOPES {
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        if masked_in != 0u32 {
+            st.svc_bits_scoped.push(ServiceBitsEntry {
+                emulated: emulated_key
+                transport: t_upper
+                mask: masked_in
+            })
+        }
+    }
+    NERR_SUCCESS
+}
+
+/// `I_NetServerSetServiceBits(ServerName, TransportName, ServiceBits, UpdateImmediately)`.
+pub fn op_i_net_server_set_service_bits(
+    mut st: NetApi32BState,
+    server_va: u64,
+    transport_va: u64,
+    service_bits: u32,
+    update_imm: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    set_service_bits_impl(mut st, server_va, 0u64, transport_va, std.u32.MAX, service_bits, update_imm)
+}
+
+/// `I_NetServerSetServiceBitsEx(ServerName, EmulatedServerName, TransportName, ServiceBitsOfInterest, ServiceBits, UpdateImmediately)`.
+pub fn op_i_net_server_set_service_bits_ex(
+    mut st: NetApi32BState,
+    server_va: u64,
+    emulated_va: u64,
+    transport_va: u64,
+    interest: u32,
+    service_bits: u32,
+    update_imm: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    set_service_bits_impl(mut st, server_va, emulated_va, transport_va, interest, service_bits, update_imm)
+}

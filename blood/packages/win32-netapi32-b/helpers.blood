@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/{helpers,svc_local}.rs and
+// netapi32.rs (`NetpNetBiosStatusToApiStatus`).
+// Adapted from Wine 12.0-rc2 dlls/netapi32/netbios.c and include/{lmcons,lmerr,nb30}.h,
+// and ReactOS dll/win32/netapi32/misc.c.
+// Copyright (c) 2003 Juan Lang and the Wine project authors.
+
+/// In-memory NetAPI buffer packers, list traversal (`I_NetListTraverse`),
+/// status translation, timezone offset, domain/config path helpers, NetBIOS
+/// name canonicalization, SMB1 frame validator, and `NetpAssertFailed`.
+namespace win32_netapi32_b
+
+priv const NERR_USER_IN_GROUP: u32 = 2236u32
+priv const NERR_USER_NOT_IN_GROUP: u32 = 2237u32
+priv const NERR_LAST_ADMIN: u32 = 2252u32
+priv const NETBIOS_NAME_LEN: u64 = 16u64
+priv const MAX_ASSERT_BYTES: u64 = 1024u64
+
+/// Map a NetBIOS 3.0 `NRC_*` return code to `NET_API_STATUS` (internal helper;
+/// `NetpNetBiosStatusToApiStatus` itself is exported by `win32_netapi32_core`).
+pub fn netp_netbios_status_to_api_status(nb_status: u32) -> u32 {
+    match nb_status {
+        0x00u32 => NERR_SUCCESS
+        0x09u32 => NERR_BASE + 5u32
+        0x0Du32 => NERR_BASE + 176u32
+        0x0Eu32 => NERR_BASE + 177u32
+        0x0Fu32 => NERR_BASE + 198u32
+        0x12u32 => ERROR_REM_NOT_LIST
+        0x14u32 => NERR_BASE + 173u32
+        0x15u32 | 0x17u32 => ERROR_INVALID_PARAMETER
+        0x16u32 | 0x19u32 => NERR_BASE + 197u32
+        _ => NERR_BASE + 36u32
+    }
+}
+
+/// `I_NetListTraverse` (alias of `NetpwListTraverse`): advance a double-NUL UTF-16 list.
+pub fn op_i_net_list_traverse(reserved_va: u64, list_va: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if reserved_va != 0u64 || flags != 0u32 || !writable(list_va, 1u64, 8u64) {
+        return 0u64
+    }
+    let .Some(cur) = guest_rd_u64(list_va) else { return 0u64 }
+    if cur == 0u64 || !readable(cur, 1u64, 2u64) { return 0u64 }
+    let .Some(first) = guest_rd_u16(cur) else { return 0u64 }
+    if first == 0u16 { return 0u64 }
+    for len in 0u64..DEFAULT_MAX_STR_LEN {
+        let .Some(addr) = checked_add64(cur, len * 2u64) else { return 0u64 }
+        if !readable(addr, 1u64, 2u64) { return 0u64 }
+        let .Some(u) = guest_rd_u16(addr) else { return 0u64 }
+        if u == 0u16 {
+            let .Some(next) = checked_add64(cur, (len + 1u64) * 2u64) else { return 0u64 }
+            let _ = guest_wr_u64(list_va, next)
+            return cur
+        }
+    }
+    0u64
+}
+
+/// `NetpCopyStringToBuffer(String, CharacterCount, FixedDataEnd, EndOfVariableData, VariableDataPointer)`.
+pub fn op_netp_copy_string_to_buffer(
+    src_va: u64,
+    character_count: u32,
+    fixed_data_end: u64,
+    end_of_var_va: u64,
+    var_ptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if fixed_data_end == 0u64
+        || !writable(end_of_var_va, 1u64, 8u64)
+        || !writable(var_ptr_va, 1u64, 8u64)
+    {
+        return 0u32
+    }
+    let .Some(end_addr) = guest_rd_u64(end_of_var_va) else { return 0u32 }
+    if end_addr == 0u64 {
+        let _ = guest_wr_u64(var_ptr_va, 0u64)
+        return 0u32
+    }
+    let chars = if src_va == 0u64 { 0u64 } else { character_count.to_u64() }
+    if chars > 0u64 && !readable(src_va, chars, 2u64) {
+        let _ = guest_wr_u64(var_ptr_va, 0u64)
+        return 0u32
+    }
+    let .Some(units) = checked_add64(chars, 1u64) else {
+        let _ = guest_wr_u64(var_ptr_va, 0u64)
+        return 0u32
+    }
+    let .Some(nbytes) = checked_mul64(units, 2u64) else {
+        let _ = guest_wr_u64(var_ptr_va, 0u64)
+        return 0u32
+    }
+    if end_addr < fixed_data_end || (end_addr - fixed_data_end) < nbytes {
+        let _ = guest_wr_u64(var_ptr_va, 0u64)
+        return 0u32
+    }
+    let dest = end_addr - nbytes
+    if !writable(dest, units, 2u64) {
+        let _ = guest_wr_u64(var_ptr_va, 0u64)
+        return 0u32
+    }
+    if chars > 0u64 {
+        if (try port_guest_mem.move_bytes(dest, src_va, chars * 2u64)).is_err() {
+            let _ = guest_wr_u64(var_ptr_va, 0u64)
+            return 0u32
+        }
+    }
+    let _ = guest_wr_u16(dest + (chars * 2u64), 0u16)
+    let _ = guest_wr_u64(end_of_var_va, dest)
+    let _ = guest_wr_u64(var_ptr_va, dest)
+    1u32
+}
+
+/// `NetpLogonPutUnicodeString(Source, MaxBytes, Where)`.
+pub fn op_netp_logon_put_unicode_string(source_va: u64, max_bytes: u32, cursor_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if !readable(cursor_va, 1u64, 8u64) || !writable(cursor_va, 1u64, 8u64) {
+        return
+    }
+    let .Some(dest) = guest_rd_u64(cursor_va) else { return }
+    let pad = dest & 1u64
+    let mb = max_bytes.to_u64()
+    let units_cap = if mb > pad { (mb - pad) / 2u64 } else { 0u64 }
+    if dest == 0u64 || units_cap == 0u64 {
+        return
+    }
+    let payload = std.bytes.Bytes.new()
+    if source_va != 0u64 {
+        let lim = if units_cap < 32768u64 { units_cap } else { 32768u64 }
+        let found_nul = false
+        for i in 0u64..lim {
+            let .Some(addr) = checked_add64(source_va, i * 2u64) else { return }
+            if !readable(addr, 2u64, 1u64) { return }
+            let .Some(u) = guest_rd_u16(addr) else { return }
+            if u == 0u16 {
+                found_nul = true
+                break
+            }
+            payload.push_u16_le(u)
+        }
+        if !found_nul { return }
+    }
+    let len = pad + payload.len() + 2u64
+    let .Some(end) = checked_add64(dest, len) else { return }
+    let cursor_end = sat_add_u64(cursor_va, 8u64)
+    if (cursor_va < end && cursor_end > dest) || !writable(dest, len, 1u64) {
+        return
+    }
+    if pad == 1u64 {
+        let _ = guest_wr_u8(dest, 0u8)
+    }
+    if !payload.is_empty() {
+        let _ = guest_wr_bytes(dest + pad, payload.view_of())
+    }
+    let _ = guest_wr_u16(dest + len - 2u64, 0u16)
+    let _ = guest_wr_u64(cursor_va, dest + len)
+}
+
+/// `NetpPackString(StringPtr, FixedDataEnd, EndOfVariableData)`.
+pub fn op_netp_pack_string(string_ptr_va: u64, fixed_data_end: u64, end_of_var_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if fixed_data_end == 0u64
+        || !writable(string_ptr_va, 1u64, 8u64)
+        || !writable(end_of_var_va, 1u64, 8u64)
+    {
+        return 0u32
+    }
+    let .Some(src_va) = guest_rd_u64(string_ptr_va) else { return 0u32 }
+    if src_va == 0u64 { return 1u32 }
+    let len = 0u64
+    while len < DEFAULT_MAX_STR_LEN {
+        let .Some(addr) = checked_add64(src_va, len * 2u64) else {
+            let _ = guest_wr_u64(string_ptr_va, 0u64)
+            return 0u32
+        }
+        if !readable(addr, 1u64, 2u64) {
+            let _ = guest_wr_u64(string_ptr_va, 0u64)
+            return 0u32
+        }
+        let .Some(u) = guest_rd_u16(addr) else {
+            let _ = guest_wr_u64(string_ptr_va, 0u64)
+            return 0u32
+        }
+        if u == 0u16 {
+            return op_netp_copy_string_to_buffer(src_va, len.to_u32(), fixed_data_end, end_of_var_va, string_ptr_va)
+        }
+        len += 1u64
+    }
+    let _ = guest_wr_u64(string_ptr_va, 0u64)
+    0u32
+}
+
+/// `NetpNtStatusToApiStatus(NtStatus) -> NET_API_STATUS`.
+pub fn op_netp_nt_status_to_api_status(status: u32) -> u32 needs { NetApi32BHost } {
+    match status {
+        0x0000_0000u32 => NERR_SUCCESS
+        0x0000_0105u32 => ERROR_MORE_DATA
+        0xC000_0023u32 => NERR_BUF_TOO_SMALL
+        0xC000_0063u32 => NERR_USER_EXISTS
+        0xC000_0064u32 => NERR_USER_NOT_FOUND
+        0xC000_0065u32 => NERR_GROUP_EXISTS
+        0xC000_0066u32 => NERR_GROUP_NOT_FOUND
+        0xC000_0067u32 => NERR_USER_IN_GROUP
+        0xC000_0068u32 => NERR_USER_NOT_IN_GROUP
+        0xC000_0069u32 => NERR_LAST_ADMIN
+        0xC000_006Au32 => ERROR_INVALID_PASSWORD
+        0xC000_006Bu32 | 0xC000_006Cu32 => NERR_PASSWORD_TOO_SHORT
+        0xC000_00DFu32 => ERROR_NO_SUCH_DOMAIN
+        0xC000_0122u32 => NERR_INVALID_COMPUTER
+        0xC000_0151u32 => ERROR_ALIAS_EXISTS
+        0xC000_0152u32 => ERROR_NO_SUCH_ALIAS
+        0xC000_0153u32 => ERROR_MEMBER_IN_ALIAS
+        0xC000_0154u32 => ERROR_MEMBER_NOT_IN_ALIAS
+        0xC000_015Du32 => ERROR_NO_LOGON_SERVERS
+        _ => {
+            let dos = NetApi32BHost.nt_status_to_dos_error(status.cast_signed())
+            if dos == ERROR_MR_MID_NOT_FOUND && status != 0xC000_013Du32 {
+                NERR_INTERNAL_ERROR
+            } else {
+                dos
+            }
+        }
+    }
+}
+
+/// `NetpApiStatusToNtStatus(ApiStatus) -> NTSTATUS`.
+pub fn op_netp_api_status_to_nt_status(api_status: u32) -> u32 {
+    match api_status {
+        0u32 => 0x0000_0000u32
+        2u32 => 0xC000_000Fu32
+        3u32 => 0xC000_003Au32
+        5u32 => 0xC000_0022u32
+        6u32 => 0xC000_0008u32
+        8u32 | 14u32 => 0xC000_0017u32
+        32u32 => 0xC000_0043u32
+        50u32 => 0xC000_00BBu32
+        53u32 => 0xC000_00BEu32
+        67u32 => 0xC000_00CCu32
+        86u32 => 0xC000_006Au32
+        87u32 => 0xC000_000Du32
+        122u32 => 0xC000_0023u32
+        123u32 => 0xC000_0033u32
+        124u32 => 0xC000_0003u32
+        183u32 => 0xC000_0035u32
+        234u32 => 0x0000_0105u32
+        259u32 => 0x8000_001Au32
+        1311u32 => 0xC000_015Du32
+        1325u32 => 0xC000_006Cu32
+        1355u32 => 0xC000_00DFu32
+        1376u32 => 0xC000_0152u32
+        1377u32 => 0xC000_0154u32
+        1378u32 => 0xC000_0153u32
+        1379u32 => 0xC000_0151u32
+        2123u32 => 0xC000_0023u32
+        2220u32 => 0xC000_0066u32
+        2221u32 => 0xC000_0064u32
+        2223u32 => 0xC000_0065u32
+        2224u32 => 0xC000_0063u32
+        2236u32 => 0xC000_0067u32
+        2237u32 => 0xC000_0068u32
+        2245u32 => 0xC000_006Cu32
+        2252u32 => 0xC000_0069u32
+        2351u32 => 0xC000_0122u32
+        _ => 0xC000_0001u32
+    }
+}
+
+/// `NetpLocalTimeZoneOffset() -> LONG` (seconds west of UTC; 0 when unavailable).
+pub fn op_netp_local_time_zone_offset() -> i32 needs { NetApi32BHost } {
+    let .Some(minutes) = NetApi32BHost.timezone_bias_minutes() else { return 0i32 }
+    let prod = minutes.to_i64() * 60i64
+    if prod > std.i32.MAX.to_i64() { return std.i32.MAX }
+    if prod < std.i32.MIN.to_i64() { return std.i32.MIN }
+    prod.to_i32()
+}
+
+/// `NetpGetDomainName(DomainNamePtr) -> NET_API_STATUS`.
+pub fn op_netp_get_domain_name(mut st: NetApi32BState, out_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if !writable(out_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    allocate_name(mut st, host_workgroup_name(), out_va)
+}
+
+/// `NetpAllocConfigName(DatabaseName, ServiceName, AreaUnderServiceName, FullConfigName)`.
+pub fn op_netp_alloc_config_name(
+    mut st: NetApi32BState,
+    db_va: u64,
+    service_va: u64,
+    area_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(out_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if service_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(service) = guest_string(service_va, true) else { return ERROR_INVALID_PARAMETER }
+    if service.is_empty() { return ERROR_INVALID_PARAMETER }
+    if db_va != 0u64 {
+        let .Some(db) = guest_string(db_va, true) else { return ERROR_INVALID_PARAMETER }
+        if !db.is_empty() && !ascii_eq_ci(db, "ServicesActive") {
+            return ERROR_INVALID_PARAMETER
+        }
+    }
+    let sub: Option<str> = if area_va == 0u64 {
+        .Some("Parameters")
+    } else {
+        let .Some(a) = guest_string(area_va, true) else { return ERROR_INVALID_PARAMETER }
+        if a.is_empty() { .None } else { .Some(move a) }
+    }
+    let full = match sub {
+        .Some(a) => "System\\CurrentControlSet\\Services\\$service\\$a"
+        .None => "System\\CurrentControlSet\\Services\\$service"
+    }
+    allocate_name(mut st, full, out_va)
+}
+
+/// `NetpStringToNetBiosName(NetBiosName, String, CanonicalizeType, Type)`.
+pub fn op_netp_string_to_netbios_name(
+    out_va: u64,
+    src_va: u64,
+    canon_type: u32,
+    suffix: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(out_va, NETBIOS_NAME_LEN, 1u64) || src_va == 0u64 || suffix > 0xFFu32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(text) = guest_string(src_va, true) else { return ERROR_INVALID_NAME }
+    let units = match checked_name_str(text, canon_type) {
+        .Ok(u) => move u
+        .Err(e) => return e
+    }
+    if units.len() > NETBIOS_NAME_LEN - 1u64 {
+        return ERROR_INVALID_NAME
+    }
+    let out: [u8; 16] = [32u8; 16]
+    for i in 0u64..units.len() {
+        let up = wupper(units[i])
+        if up > 0x7Fu16 { return ERROR_NOT_SUPPORTED }
+        out[i] = up.to_u8()
+    }
+    out[15u64] = suffix.to_u8()
+    let _ = guest_wr_bytes(out_va, out)
+    NERR_SUCCESS
+}
+
+/// `NetpSmbCheck(buffer, size, command, words, fields) -> i32`.
+pub fn op_netp_smb_check(
+    buf_va: u64,
+    size: u16,
+    command: u8,
+    words: i32,
+    fields_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if size < 32u16 { return 2i32 }
+    let .Some(frame) = guest_rd_bytes_checked(buf_va, size.to_u32()) else { return 2i32 }
+    if frame[0u64] != 0xFFu8 { return 3i32 }
+    if frame[1u64] != 83u8 || frame[2u64] != 77u8 || frame[3u64] != 66u8 { return 4i32 }
+    if frame[4u64] != command { return 5i32 }
+    let w_byte = (words.cast_unsigned() & 0xFFu32).to_u8()
+    if frame.len() <= 32u64 || frame[32u64] != w_byte { return 6i32 }
+    let pos = 35u64 + (w_byte.to_u64() * 2u64)
+    if pos > frame.len() { return 7i32 }
+    let max_steps = (frame.len() - pos) + 1u64
+    for i in 0u64..max_steps {
+        let f_addr = wrap_add_u64(fields_va, i)
+        if !readable(f_addr, 1u64, 1u64) { return 12i32 }
+        let .Some(desc) = guest_rd_u8(f_addr) else { return 12i32 }
+        if desc == 0u8 {
+            return if pos < frame.len() { 1i32 } else { 0i32 }
+        }
+        if pos >= frame.len() { return 12i32 }
+        let tag = frame[pos]
+        pos += 1u64
+        if desc == 98u8 {
+            // 'b'
+            if tag != 1u8 && tag != 5u8 { return 8i32 }
+            if pos + 2u64 > frame.len() { return 12i32 }
+            let lo = frame[pos].to_u16()
+            let hi = frame[pos + 1u64].to_u16()
+            let blen = (lo | (hi << 8u16)).to_u64()
+            if pos + 2u64 + blen > frame.len() { return 12i32 }
+            pos += 2u64 + blen
+        } else if desc == 100u8 || desc == 112u8 || desc == 115u8 {
+            // 'd', 'p', 's'
+            let expected = if desc == 100u8 { 2u8 } else if desc == 112u8 { 3u8 } else { 4u8 }
+            if tag != expected { return 7i32 + expected.to_i32() }
+            let found = false
+            while pos < frame.len() {
+                let b = frame[pos]
+                pos += 1u64
+                if b == 0u8 {
+                    found = true
+                    break
+                }
+            }
+            if !found { return 12i32 }
+        } else {
+            return 12i32
+        }
+    }
+    12i32
+}
+
+priv fn push_hex_digit(mut s: str, n: u32) {
+    let d = (n & 0xFu32).to_u8()
+    let b = if d < 10u8 { 48u8 + d } else { 97u8 + (d - 10u8) }
+    let arr: [u8; 1] = [b]
+    if (try std.text.from_utf8_slice(arr)) is .Ok(ch) {
+        s.push(ch)
+    }
+}
+
+priv fn sanitize_assert_text(text: str) -> str {
+    let out = ""
+    let b = std.bytes.Bytes.new()
+    for ch in text.chars() {
+        if ch < 0x20u32 || (ch >= 0x7Fu32 && ch <= 0x9Fu32) {
+            if !b.is_empty() {
+                if (try b.to_str()) is .Ok(seg) { out.push(seg) }
+                b.clear()
+            }
+            if ch == 9u32 { out.push("\\t") }
+            else if ch == 10u32 { out.push("\\n") }
+            else if ch == 13u32 { out.push("\\r") }
+            else {
+                out.push("\\u{")
+                if ch >= 0x10u32 { push_hex_digit(mut out, ch >> 4u32) }
+                push_hex_digit(mut out, ch)
+                out.push("}")
+            }
+        } else if ch < 0x80u32 {
+            b.push_byte(ch.to_u8())
+        } else if ch < 0x800u32 {
+            b.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
+            b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        } else if ch < 0x10000u32 {
+            b.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
+            b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        } else {
+            b.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
+            b.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+        }
+    }
+    if !b.is_empty() {
+        if (try b.to_str()) is .Ok(seg) { out.push(seg) }
+    }
+    out
+}
+
+priv fn read_ansi_bounded(va: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .None }
+    let raw: Vec<u8> = []
+    for i in 0u64..MAX_ASSERT_BYTES {
+        let .Some(addr) = checked_add64(va, i) else { return .Some("<unreadable>") }
+        if !accessible(addr, 1u64, false) { return .Some("<unreadable>") }
+        let .Some(b) = guest_rd_u8(addr) else { return .Some("<unreadable>") }
+        if b == 0u8 {
+            return .Some(sanitize_assert_text(utf8_bytes_lossy(raw.view_of())))
+        }
+        raw.push(b)
+    }
+    // Reached MAX_ASSERT_BYTES without NUL: mirror svc_local.rs prefix (MAX-1) + "...".
+    let prefix = raw.slice(0u64, MAX_ASSERT_BYTES - 1u64)
+    let clean = sanitize_assert_text(utf8_bytes_lossy(prefix.view_of()))
+    clean.push("...")
+    .Some(move clean)
+}
+
+/// `NetpAssertFailed(FailedAssertion, FileName, LineNumber, Message)`.
+/// Preserves guest `LastError` and forwards to `NetApi32BHost.debug_log`.
+pub fn op_netp_assert_failed(
+    mut st: NetApi32BState,
+    failed_assertion: u64,
+    file_name: u64,
+    line_number: u32,
+    message: u64,
+) needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let saved = get_last_error()
+    let assertion = read_ansi_bounded(failed_assertion) ?? "(null)"
+    let file = read_ansi_bounded(file_name) ?? "(null)"
+    let msg_opt = read_ansi_bounded(message)
+    let line = match msg_opt {
+        .Some(msg) => {
+            if !msg.is_empty() {
+                "NetpAssertFailed: Assertion failed: $assertion in file $file line $line_number ($msg)"
+            } else {
+                "NetpAssertFailed: Assertion failed: $assertion in file $file line $line_number"
+            }
+        }
+        .None => "NetpAssertFailed: Assertion failed: $assertion in file $file line $line_number"
+    }
+    st.last_assert = line.clone()
+    NetApi32BHost.debug_log(line)
+    set_last_error(saved)
+}

@@ -1,0 +1,1129 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/netbios_helpers.rs.
+// References: public `nb30.h`, OpenNT `msgrutil.h`, and Wine 12.0-rc2
+// include/nb30.h and dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Process-local guest NetBIOS 3.0 loopback transport (`LANA 0`), `Netbios`
+/// helper (not registered directly on `netapi32.dll` because `win32_system_misc`
+/// owns the `Netbios` slot), and non-blocking split helpers for cross-thread
+/// `Mutex`/`Condvar` integration in `port-runner`.
+namespace win32_netapi32_b
+
+priv const NCBNAMSZ: u64 = 16u64
+priv const DEFAULT_LANA: u8 = 0u8
+priv const MIN_NAME_NUM: u8 = 2u8
+priv const MAX_NAME_NUM: u8 = 254u8
+priv const MIN_LSN: u8 = 1u8
+priv const MAX_LSN: u8 = 254u8
+priv const MAX_QUEUED_MESSAGES: u64 = 256u64
+priv const MAX_QUEUE_BYTES_PER_SESSION: u64 = 1_048_576u64
+
+priv const NCBCALL: u8 = 0x10u8
+priv const NCBLISTEN: u8 = 0x11u8
+priv const NCBHANGUP: u8 = 0x12u8
+priv const NCBSEND: u8 = 0x14u8
+priv const NCBRECV: u8 = 0x15u8
+priv const NCBADDNAME: u8 = 0x30u8
+priv const NCBDELNAME: u8 = 0x31u8
+priv const NCBRESET: u8 = 0x32u8
+priv const NCBASTAT: u8 = 0x33u8
+priv const NCBSSTAT: u8 = 0x34u8
+priv const NCBENUM: u8 = 0x37u8
+priv const NCBSENDNA: u8 = 0x71u8
+priv const NCB_ASYNCH: u8 = 0x80u8
+
+priv const NB_LISTEN_OUTSTANDING: u8 = 0x01u8
+priv const NB_SESSION_ESTABLISHED: u8 = 0x03u8
+priv const NB_HANGUP_COMPLETE: u8 = 0x05u8
+priv const NB_REGISTERED: u8 = 0x04u8
+priv const NB_DEREGISTERED: u8 = 0x05u8
+
+pub const NRC_GOODRET: u8 = 0x00u8
+pub const NRC_BUFLEN: u8 = 0x01u8
+pub const NRC_ILLCMD: u8 = 0x03u8
+pub const NRC_CMDTMO: u8 = 0x05u8
+pub const NRC_INCOMP: u8 = 0x06u8
+pub const NRC_BADDR: u8 = 0x07u8
+pub const NRC_SNUMOUT: u8 = 0x08u8
+pub const NRC_NORES: u8 = 0x09u8
+pub const NRC_SCLOSED: u8 = 0x0Au8
+pub const NRC_CMDCAN: u8 = 0x0Bu8
+pub const NRC_DUPNAME: u8 = 0x0Du8
+pub const NRC_NAMTFUL: u8 = 0x0Eu8
+pub const NRC_ACTSES: u8 = 0x0Fu8
+pub const NRC_LOCTFUL: u8 = 0x11u8
+pub const NRC_NOCALL: u8 = 0x14u8
+pub const NRC_NOWILD: u8 = 0x15u8
+pub const NRC_NAMERR: u8 = 0x17u8
+pub const NRC_BRIDGE: u8 = 0x23u8
+pub const NRC_ENVNOTDEF: u8 = 0x34u8
+pub const NRC_INVADDRESS: u8 = 0x39u8
+pub const NRC_PENDING: u8 = 0xFFu8
+
+priv const NCB_SIZE: u64 = 96u64
+priv const NCB_OFF_RETCODE: u64 = 1u64
+priv const NCB_OFF_LSN: u64 = 2u64
+priv const NCB_OFF_NUM: u64 = 3u64
+priv const NCB_OFF_BUFFER: u64 = 8u64
+priv const NCB_OFF_LENGTH: u64 = 16u64
+priv const NCB_OFF_CALLNAME: u64 = 18u64
+priv const NCB_OFF_NAME: u64 = 34u64
+priv const NCB_OFF_RTO: u64 = 50u64
+priv const NCB_OFF_LANA_NUM: u64 = 64u64
+priv const NCB_OFF_CMD_CPLT: u64 = 65u64
+
+priv const LANA_ENUM_SIZE: u64 = 256u64
+priv const ADAPTER_STATUS_SIZE: u64 = 60u64
+priv const NAME_BUFFER_SIZE: u64 = 18u64
+priv const SESSION_HEADER_SIZE: u64 = 4u64
+priv const SESSION_BUFFER_SIZE: u64 = 36u64
+
+@derive(Copy, Eq, Show)
+priv struct NbNameEntry {
+    num: u8
+    name: [u8; 16]
+    deregistered: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct NbPendingListen {
+    id: u64
+    local_name: [u8; 16]
+    has_filter: bool
+    callname_filter: [u8; 16]
+    rto_ticks: u8
+    matched: bool
+    matched_lsn: u8
+    matched_caller: [u8; 16]
+}
+
+priv struct NbSessionState {
+    lsn: u8
+    id: u64
+    peer_lsn: u8
+    peer_id: u64
+    local_name: [u8; 16]
+    remote_name: [u8; 16]
+    rto_ticks: u8
+    peer_closed: bool
+    queue: Vec<Vec<u8>>
+    queued_bytes: u64
+}
+
+priv struct NbAdapterState {
+    reset: bool
+    reset_epoch: u64
+    next_session_id: u64
+    next_listen_id: u64
+    names: Vec<NbNameEntry>
+    sessions: Vec<NbSessionState>
+    listeners: Vec<NbPendingListen>
+}
+
+@derive(Copy, Eq, Show)
+priv struct NbWideTarget {
+    base: [u8; 15]
+    has_suffix: bool
+    suffix: u8
+}
+
+/// Result of polling a pending NetBIOS `NCBLISTEN` registered via `netbios_listen_begin`.
+@derive(Copy, Eq, Show)
+pub enum NbListenPoll {
+    Waiting
+    Matched { pub lsn: u8, pub caller_name: [u8; 16] }
+    Cancelled
+}
+
+/// Result of a non-blocking `netbios_call_try` attempt.
+@derive(Copy, Eq, Show)
+pub enum NbCallPoll {
+    Connected { pub lsn: u8 }
+    Waiting
+    Error { pub nrc: u8 }
+}
+
+/// Result of a non-blocking `netbios_recv_begin` or `netbios_recv_poll` attempt.
+@derive(Eq, Show)
+pub enum NbRecvPoll {
+    Data { pub chunk: Vec<u8>, pub incomplete: bool }
+    Waiting { pub epoch: u64, pub session_id: u64, pub rto_ticks: u8 }
+    Closed { pub nrc: u8, pub signal_event: bool }
+}
+
+priv fn nb_adapter_new() -> NbAdapterState {
+    NbAdapterState {
+        reset: false
+        reset_epoch: 0u64
+        next_session_id: 1u64
+        next_listen_id: 1u64
+        names: []
+        sessions: []
+        listeners: []
+    }
+}
+
+priv fn nb_clone_session(s: NbSessionState) -> NbSessionState {
+    let q: Vec<Vec<u8>> = Vec.with_capacity(s.queue.len())
+    for i in 0u64..s.queue.len() {
+        q.push(clone_u8_vec(s.queue[i].view_of()))
+    }
+    NbSessionState {
+        lsn: s.lsn
+        id: s.id
+        peer_lsn: s.peer_lsn
+        peer_id: s.peer_id
+        local_name: s.local_name
+        remote_name: s.remote_name
+        rto_ticks: s.rto_ticks
+        peer_closed: s.peer_closed
+        queue: move q
+        queued_bytes: s.queued_bytes
+    }
+}
+
+priv fn nb_take_adapter(mut st: NetApi32BState, lana: u8) -> Option<NbAdapterState> {
+    st.nb_adapters.remove(lana)
+}
+
+priv fn nb_put_adapter(mut st: NetApi32BState, lana: u8, move a: NbAdapterState) {
+    st.nb_adapters.insert(lana, move a)
+}
+
+priv fn nb_name_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn nb_base_eq_ci(name: [u8; 16], base: [u8; 15]) -> bool {
+    for i in 0u64..15u64 {
+        if !ascii_eq_ci_byte(name[i], base[i]) { return false }
+    }
+    true
+}
+
+priv fn nb_has_name_num(a: NbAdapterState, num: u8) -> bool {
+    for i in 0u64..a.names.len() {
+        if a.names[i].num == num { return true }
+    }
+    false
+}
+
+priv fn nb_alloc_name_num(a: NbAdapterState) -> Option<u8> {
+    let n: u32 = MIN_NAME_NUM.to_u32()
+    while n <= MAX_NAME_NUM.to_u32() {
+        if !nb_has_name_num(a, n.to_u8()) { return .Some(n.to_u8()) }
+        n += 1u32
+    }
+    .None
+}
+
+priv fn nb_find_session(a: NbAdapterState, lsn: u8) -> Option<u64> {
+    for i in 0u64..a.sessions.len() {
+        if a.sessions[i].lsn == lsn { return .Some(i) }
+    }
+    .None
+}
+
+priv fn nb_alloc_lsn_pair(a: NbAdapterState) -> Option<(u8, u8)> {
+    let first: Option<u8> = .None
+    let n: u32 = MIN_LSN.to_u32()
+    while n <= MAX_LSN.to_u32() {
+        if nb_find_session(a, n.to_u8()).is_none() {
+            match first {
+                .None => first = .Some(n.to_u8())
+                .Some(f) => return .Some((f, n.to_u8()))
+            }
+        }
+        n += 1u32
+    }
+    .None
+}
+
+priv fn nb_alloc_session_id(mut a: NbAdapterState) -> u64 {
+    let id = a.next_session_id
+    let nxt = wrap_add_u64(id, 1u64)
+    a.next_session_id = if nxt == 0u64 { 1u64 } else { nxt }
+    id
+}
+
+priv fn nb_alloc_listen_id(mut a: NbAdapterState) -> u64 {
+    let id = a.next_listen_id
+    let nxt = wrap_add_u64(id, 1u64)
+    a.next_listen_id = if nxt == 0u64 { 1u64 } else { nxt }
+    id
+}
+
+priv fn nb_is_name_active(a: NbAdapterState, name: [u8; 16]) -> bool {
+    for i in 0u64..a.names.len() {
+        if !a.names[i].deregistered && nb_name_eq(a.names[i].name, name) { return true }
+    }
+    false
+}
+
+priv fn nb_name_num_of(a: NbAdapterState, name: [u8; 16]) -> Option<u8> {
+    for i in 0u64..a.names.len() {
+        if nb_name_eq(a.names[i].name, name) { return .Some(a.names[i].num) }
+    }
+    .None
+}
+
+priv fn nb_has_active_usage(a: NbAdapterState, name: [u8; 16]) -> bool {
+    for i in 0u64..a.sessions.len() {
+        if nb_name_eq(a.sessions[i].local_name, name) { return true }
+    }
+    for i in 0u64..a.listeners.len() {
+        if !a.listeners[i].matched && nb_name_eq(a.listeners[i].local_name, name) { return true }
+    }
+    false
+}
+
+priv fn nb_purge_deregistered(mut a: NbAdapterState) {
+    let kept: Vec<NbNameEntry> = []
+    for i in 0u64..a.names.len() {
+        let e = a.names[i]
+        if !e.deregistered || nb_has_active_usage(a, e.name) {
+            kept.push(e)
+        }
+    }
+    a.names = move kept
+}
+
+priv fn nb_validate_ncb_name(name: [u8; 16], allow_wildcard: bool) -> Result<(), u8> {
+    if name[0u64] == 42u8 {
+        return if allow_wildcard { .Ok(()) } else { .Err(NRC_NOWILD) }
+    }
+    if name[0u64] == 0u8 { return .Err(NRC_NOWILD) }
+    let blank = true
+    for i in 0u64..15u64 {
+        if name[i] != 32u8 && name[i] != 0u8 {
+            blank = false
+            break
+        }
+    }
+    if blank { return .Err(NRC_NAMERR) }
+    .Ok(())
+}
+
+priv fn nb_resolve_active_wide(a: NbAdapterState, target: NbWideTarget) -> Option<[u8; 16]> {
+    if target.has_suffix {
+        for i in 0u64..a.names.len() {
+            let e = a.names[i]
+            if !e.deregistered && e.name[15u64] == target.suffix && nb_base_eq_ci(e.name, target.base) {
+                return .Some(e.name)
+            }
+        }
+        return .None
+    }
+    let prefs: [u8; 3] = [0x03u8, 0x00u8, 0x20u8]
+    for pi in 0u64..3u64 {
+        let pref = prefs[pi]
+        for i in 0u64..a.names.len() {
+            let e = a.names[i]
+            if !e.deregistered && e.name[15u64] == pref && nb_base_eq_ci(e.name, target.base) {
+                return .Some(e.name)
+            }
+        }
+    }
+    for i in 0u64..a.names.len() {
+        let e = a.names[i]
+        if !e.deregistered && nb_base_eq_ci(e.name, target.base) {
+            return .Some(e.name)
+        }
+    }
+    .None
+}
+
+priv fn nb_listener_accepts(l: NbPendingListen, caller: [u8; 16]) -> bool {
+    !l.has_filter || nb_name_eq(l.callname_filter, caller)
+}
+
+priv fn nb_find_listener_exact(a: NbAdapterState, caller: [u8; 16], remote: [u8; 16]) -> Option<u64> {
+    for i in 0u64..a.listeners.len() {
+        let l = a.listeners[i]
+        if !l.matched && nb_name_eq(l.local_name, remote)
+            && nb_is_name_active(a, l.local_name)
+            && nb_listener_accepts(l, caller)
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn nb_find_listener_wide(a: NbAdapterState, caller: [u8; 16], target: NbWideTarget) -> Option<u64> {
+    if target.has_suffix {
+        for i in 0u64..a.listeners.len() {
+            let l = a.listeners[i]
+            if !l.matched && l.local_name[15u64] == target.suffix
+                && nb_base_eq_ci(l.local_name, target.base)
+                && nb_is_name_active(a, l.local_name)
+                && nb_listener_accepts(l, caller)
+            {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    let prefs: [u8; 3] = [0x03u8, 0x00u8, 0x20u8]
+    for pi in 0u64..3u64 {
+        let pref = prefs[pi]
+        for i in 0u64..a.listeners.len() {
+            let l = a.listeners[i]
+            if !l.matched && l.local_name[15u64] == pref
+                && nb_base_eq_ci(l.local_name, target.base)
+                && nb_is_name_active(a, l.local_name)
+                && nb_listener_accepts(l, caller)
+            {
+                return .Some(i)
+            }
+        }
+    }
+    for i in 0u64..a.listeners.len() {
+        let l = a.listeners[i]
+        if !l.matched && nb_base_eq_ci(l.local_name, target.base)
+            && nb_is_name_active(a, l.local_name)
+            && nb_listener_accepts(l, caller)
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn nb_insert_session_sorted(mut a: NbAdapterState, move s: NbSessionState) {
+    let pos = a.sessions.len()
+    for i in 0u64..a.sessions.len() {
+        if a.sessions[i].lsn > s.lsn {
+            pos = i
+            break
+        }
+    }
+    let out: Vec<NbSessionState> = Vec.with_capacity(a.sessions.len() + 1u64)
+    for i in 0u64..pos { out.push(nb_clone_session(a.sessions[i])) }
+    out.push(move s)
+    for i in pos..a.sessions.len() { out.push(nb_clone_session(a.sessions[i])) }
+    a.sessions = move out
+}
+
+priv fn nb_insert_name_sorted(mut a: NbAdapterState, entry: NbNameEntry) {
+    let pos = a.names.len()
+    for i in 0u64..a.names.len() {
+        if a.names[i].num > entry.num {
+            pos = i
+            break
+        }
+    }
+    let out: Vec<NbNameEntry> = Vec.with_capacity(a.names.len() + 1u64)
+    for i in 0u64..pos { out.push(a.names[i]) }
+    out.push(entry)
+    for i in pos..a.names.len() { out.push(a.names[i]) }
+    a.names = move out
+}
+
+priv fn nb_pair_listener(
+    mut a: NbAdapterState,
+    lidx: u64,
+    caller_name: [u8; 16],
+    rto_ticks: u8,
+) -> Result<u8, u8> {
+    let .Some((caller_lsn, listener_lsn)) = nb_alloc_lsn_pair(a) else { return .Err(NRC_LOCTFUL) }
+    let caller_id = nb_alloc_session_id(mut a)
+    let listener_id = nb_alloc_session_id(mut a)
+    let listener = a.listeners[lidx]
+    let listener_name = listener.local_name
+    let listener_rto = listener.rto_ticks
+    a.listeners[lidx] = NbPendingListen {
+        id: listener.id
+        local_name: listener.local_name
+        has_filter: listener.has_filter
+        callname_filter: listener.callname_filter
+        rto_ticks: listener.rto_ticks
+        matched: true
+        matched_lsn: listener_lsn
+        matched_caller: caller_name
+    }
+    nb_insert_session_sorted(mut a, NbSessionState {
+        lsn: caller_lsn
+        id: caller_id
+        peer_lsn: listener_lsn
+        peer_id: listener_id
+        local_name: caller_name
+        remote_name: listener_name
+        rto_ticks
+        peer_closed: false
+        queue: []
+        queued_bytes: 0u64
+    })
+    nb_insert_session_sorted(mut a, NbSessionState {
+        lsn: listener_lsn
+        id: listener_id
+        peer_lsn: caller_lsn
+        peer_id: caller_id
+        local_name: listener_name
+        remote_name: caller_name
+        rto_ticks: listener_rto
+        peer_closed: false
+        queue: []
+        queued_bytes: 0u64
+    })
+    .Ok(caller_lsn)
+}
+
+priv fn nb_pop_chunk(mut a: NbAdapterState, sidx: u64, max_len: u64) -> Option<(Vec<u8>, bool)> {
+    if a.sessions[sidx].queue.is_empty() { return .None }
+    let sess = nb_clone_session(a.sessions[sidx])
+    let flen = sess.queue[0u64].len()
+    if flen <= max_len {
+        let .Ok(msg) = (try sess.queue.remove(0u64)) else { return .None }
+        sess.queued_bytes = if sess.queued_bytes >= msg.len() { sess.queued_bytes - msg.len() } else { 0u64 }
+        a.sessions[sidx] = move sess
+        .Some((move msg, false))
+    } else {
+        let head = sess.queue[0u64].slice(0u64, max_len)
+        let tail = sess.queue[0u64].slice(max_len, flen)
+        sess.queue[0u64] = move tail
+        sess.queued_bytes = if sess.queued_bytes >= head.len() { sess.queued_bytes - head.len() } else { 0u64 }
+        a.sessions[sidx] = move sess
+        .Some((move head, true))
+    }
+}
+
+// Core operations
+
+priv fn nb_reset_core(mut st: NetApi32BState, lana: u8, enable: bool) -> u8 {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return NRC_BRIDGE }
+    a.reset = enable
+    a.reset_epoch = wrap_add_u64(a.reset_epoch, 1u64)
+    a.names = []
+    a.sessions = []
+    a.listeners = []
+    nb_put_adapter(mut st, lana, move a)
+    NRC_GOODRET
+}
+
+priv fn nb_add_name_core(mut st: NetApi32BState, lana: u8, name: [u8; 16]) -> Result<u8, u8> {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return .Err(NRC_BRIDGE) }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return .Err(NRC_ENVNOTDEF)
+    }
+    if nb_name_num_of(a, name).is_some() {
+        nb_put_adapter(mut st, lana, move a)
+        return .Err(NRC_DUPNAME)
+    }
+    let .Some(num) = nb_alloc_name_num(a) else {
+        nb_put_adapter(mut st, lana, move a)
+        return .Err(NRC_NAMTFUL)
+    }
+    nb_insert_name_sorted(mut a, NbNameEntry { num, name, deregistered: false })
+    nb_put_adapter(mut st, lana, move a)
+    .Ok(num)
+}
+
+priv fn nb_del_name_core(mut st: NetApi32BState, lana: u8, name: [u8; 16]) -> u8 {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return NRC_BRIDGE }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_ENVNOTDEF
+    }
+    let .Some(num) = nb_name_num_of(a, name) else {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_NAMERR
+    }
+    if nb_has_active_usage(a, name) {
+        for i in 0u64..a.names.len() {
+            if a.names[i].num == num {
+                a.names[i] = NbNameEntry { num, name: a.names[i].name, deregistered: true }
+                break
+            }
+        }
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_ACTSES
+    }
+    for i in 0u64..a.names.len() {
+        if a.names[i].num == num {
+            let .Ok(_) = (try a.names.remove(i)) else { break }
+            break
+        }
+    }
+    nb_put_adapter(mut st, lana, move a)
+    NRC_GOODRET
+}
+
+/// Register a pending NetBIOS listener without blocking (for cross-thread
+/// `Mutex`/`Condvar` loops in `port-runner`). Returns `(reset_epoch, listen_id)`.
+pub fn netbios_listen_begin(
+    mut st: NetApi32BState,
+    lana: u8,
+    local_name: [u8; 16],
+    callname_filter: Option<[u8; 16]>,
+    rto_ticks: u8,
+) -> Result<(u64, u64), u8> {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return .Err(NRC_BRIDGE) }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return .Err(NRC_ENVNOTDEF)
+    }
+    if !nb_is_name_active(a, local_name) {
+        nb_put_adapter(mut st, lana, move a)
+        return .Err(NRC_NAMERR)
+    }
+    if a.sessions.len() >= MAX_LSN.to_u64() {
+        nb_put_adapter(mut st, lana, move a)
+        return .Err(NRC_LOCTFUL)
+    }
+    let listen_id = nb_alloc_listen_id(mut a)
+    let (has_filter, flt) = match callname_filter {
+        .Some(f) => (true, f)
+        .None => (false, [32u8; 16])
+    }
+    a.listeners.push(NbPendingListen {
+        id: listen_id
+        local_name
+        has_filter
+        callname_filter: flt
+        rto_ticks
+        matched: false
+        matched_lsn: 0u8
+        matched_caller: [32u8; 16]
+    })
+    let epoch = a.reset_epoch
+    nb_put_adapter(mut st, lana, move a)
+    .Ok((epoch, listen_id))
+}
+
+/// Poll a pending listener created by `netbios_listen_begin`.
+pub fn netbios_listen_poll(
+    mut st: NetApi32BState,
+    lana: u8,
+    expected_epoch: u64,
+    listen_id: u64,
+) -> NbListenPoll {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return .Cancelled }
+    if !a.reset || a.reset_epoch != expected_epoch {
+        nb_put_adapter(mut st, lana, move a)
+        return .Cancelled
+    }
+    for i in 0u64..a.listeners.len() {
+        let l = a.listeners[i]
+        if l.id == listen_id {
+            if l.matched {
+                let removed = (try a.listeners.remove(i)).is_ok()
+                nb_put_adapter(mut st, lana, move a)
+                if !removed { return .Cancelled }
+                return .Matched { lsn: l.matched_lsn, caller_name: l.matched_caller }
+            }
+            nb_put_adapter(mut st, lana, move a)
+            return .Waiting
+        }
+    }
+    nb_put_adapter(mut st, lana, move a)
+    .Cancelled
+}
+
+/// Cancel a pending listener created by `netbios_listen_begin`.
+pub fn netbios_listen_cancel(mut st: NetApi32BState, lana: u8, listen_id: u64) {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return }
+    for i in 0u64..a.listeners.len() {
+        if a.listeners[i].id == listen_id {
+            let .Ok(_) = (try a.listeners.remove(i)) else { break }
+            break
+        }
+    }
+    nb_purge_deregistered(mut a)
+    nb_put_adapter(mut st, lana, move a)
+}
+
+/// Attempt a single non-blocking exact-name NetBIOS `NCBCALL` pairing.
+pub fn netbios_call_try(
+    mut st: NetApi32BState,
+    lana: u8,
+    caller_name: [u8; 16],
+    remote_name: [u8; 16],
+    rto_ticks: u8,
+) -> NbCallPoll {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return .Error { nrc: NRC_BRIDGE } }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return .Error { nrc: NRC_ENVNOTDEF }
+    }
+    if !nb_is_name_active(a, caller_name) {
+        nb_put_adapter(mut st, lana, move a)
+        return .Error { nrc: NRC_NAMERR }
+    }
+    if !nb_is_name_active(a, remote_name) {
+        nb_put_adapter(mut st, lana, move a)
+        return .Error { nrc: NRC_NOCALL }
+    }
+    let res: NbCallPoll = match nb_find_listener_exact(a, caller_name, remote_name) {
+        .Some(lidx) => match nb_pair_listener(mut a, lidx, caller_name, rto_ticks) {
+            .Ok(lsn) => .Connected { lsn }
+            .Err(nrc) => .Error { nrc }
+        }
+        .None => .Waiting
+    }
+    nb_put_adapter(mut st, lana, move a)
+    res
+}
+
+priv fn nb_call_wide_once(
+    mut st: NetApi32BState,
+    lana: u8,
+    caller: NbWideTarget,
+    remote: NbWideTarget,
+) -> Result<u8, u8> {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return .Err(NRC_BRIDGE) }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return .Err(NRC_ENVNOTDEF)
+    }
+    let .Some(caller_name) = nb_resolve_active_wide(a, caller) else {
+        nb_put_adapter(mut st, lana, move a)
+        return .Err(NRC_NAMERR)
+    }
+    let remote_exists = false
+    for i in 0u64..a.names.len() {
+        let e = a.names[i]
+        if !e.deregistered && nb_base_eq_ci(e.name, remote.base)
+            && (!remote.has_suffix || e.name[15u64] == remote.suffix)
+        {
+            remote_exists = true
+            break
+        }
+    }
+    if !remote_exists {
+        nb_put_adapter(mut st, lana, move a)
+        return .Err(NRC_NOCALL)
+    }
+    let res = match nb_find_listener_wide(a, caller_name, remote) {
+        .Some(lidx) => nb_pair_listener(mut a, lidx, caller_name, 0u8)
+        .None => .Err(NRC_NOCALL)
+    }
+    nb_put_adapter(mut st, lana, move a)
+    res
+}
+
+priv fn nb_hangup_core(mut st: NetApi32BState, lana: u8, lsn: u8) -> u8 {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return NRC_BRIDGE }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_ENVNOTDEF
+    }
+    if lsn < MIN_LSN {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_SNUMOUT
+    }
+    let .Some(idx) = nb_find_session(a, lsn) else {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_SNUMOUT
+    }
+    let .Ok(removed) = (try a.sessions.remove(idx)) else {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_SNUMOUT
+    }
+    if nb_find_session(a, removed.peer_lsn) is .Some(pidx) {
+        if a.sessions[pidx].id == removed.peer_id {
+            let peer = nb_clone_session(a.sessions[pidx])
+            peer.peer_closed = true
+            a.sessions[pidx] = move peer
+        }
+    }
+    nb_purge_deregistered(mut a)
+    nb_put_adapter(mut st, lana, move a)
+    NRC_GOODRET
+}
+
+priv fn nb_send_core(mut st: NetApi32BState, lana: u8, lsn: u8, move payload: Vec<u8>) -> u8 {
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return NRC_BRIDGE }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_ENVNOTDEF
+    }
+    let .Some(sidx) = nb_find_session(a, lsn) else {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_SNUMOUT
+    }
+    let peer_lsn = a.sessions[sidx].peer_lsn
+    let peer_id = a.sessions[sidx].peer_id
+    if a.sessions[sidx].peer_closed {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_SCLOSED
+    }
+    let .Some(pidx) = nb_find_session(a, peer_lsn) else {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_SCLOSED
+    }
+    if a.sessions[pidx].id != peer_id {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_SCLOSED
+    }
+    let plen = payload.len()
+    if a.sessions[pidx].queue.len() >= MAX_QUEUED_MESSAGES
+        || sat_add_u64(a.sessions[pidx].queued_bytes, plen) > MAX_QUEUE_BYTES_PER_SESSION
+    {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_NORES
+    }
+    let peer = nb_clone_session(a.sessions[pidx])
+    peer.queued_bytes += plen
+    peer.queue.push(move payload)
+    a.sessions[pidx] = move peer
+    nb_put_adapter(mut st, lana, move a)
+    NRC_GOODRET
+}
+
+/// Begin a non-blocking receive on `(lana, lsn)`.
+pub fn netbios_recv_begin(mut st: NetApi32BState, lana: u8, lsn: u8, max_len: u64) -> NbRecvPoll {
+    let .Some(a) = nb_take_adapter(mut st, lana) else {
+        return .Closed { nrc: NRC_BRIDGE, signal_event: false }
+    }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return .Closed { nrc: NRC_ENVNOTDEF, signal_event: false }
+    }
+    let epoch = a.reset_epoch
+    let .Some(sidx) = nb_find_session(a, lsn) else {
+        nb_put_adapter(mut st, lana, move a)
+        return .Closed { nrc: NRC_SNUMOUT, signal_event: false }
+    }
+    if nb_pop_chunk(mut a, sidx, max_len) is .Some((chunk, incomplete)) {
+        nb_put_adapter(mut st, lana, move a)
+        return .Data { chunk: move chunk, incomplete }
+    }
+    if a.sessions[sidx].peer_closed {
+        nb_put_adapter(mut st, lana, move a)
+        return .Closed { nrc: NRC_SCLOSED, signal_event: true }
+    }
+    let sid = a.sessions[sidx].id
+    let rto = a.sessions[sidx].rto_ticks
+    nb_put_adapter(mut st, lana, move a)
+    .Waiting { epoch, session_id: sid, rto_ticks: rto }
+}
+
+/// Poll an active receive started by `netbios_recv_begin`.
+pub fn netbios_recv_poll(
+    mut st: NetApi32BState,
+    lana: u8,
+    expected_epoch: u64,
+    expected_id: u64,
+    lsn: u8,
+    max_len: u64,
+) -> NbRecvPoll {
+    let .Some(a) = nb_take_adapter(mut st, lana) else {
+        return .Closed { nrc: NRC_SCLOSED, signal_event: true }
+    }
+    if !a.reset || a.reset_epoch != expected_epoch {
+        nb_put_adapter(mut st, lana, move a)
+        return .Closed { nrc: NRC_SCLOSED, signal_event: true }
+    }
+    let .Some(sidx) = nb_find_session(a, lsn) else {
+        nb_put_adapter(mut st, lana, move a)
+        return .Closed { nrc: NRC_SCLOSED, signal_event: true }
+    }
+    if a.sessions[sidx].id != expected_id {
+        nb_put_adapter(mut st, lana, move a)
+        return .Closed { nrc: NRC_SCLOSED, signal_event: true }
+    }
+    if nb_pop_chunk(mut a, sidx, max_len) is .Some((chunk, incomplete)) {
+        nb_put_adapter(mut st, lana, move a)
+        return .Data { chunk: move chunk, incomplete }
+    }
+    if a.sessions[sidx].peer_closed {
+        nb_put_adapter(mut st, lana, move a)
+        return .Closed { nrc: NRC_SCLOSED, signal_event: true }
+    }
+    let rto = a.sessions[sidx].rto_ticks
+    nb_put_adapter(mut st, lana, move a)
+    .Waiting { epoch: expected_epoch, session_id: expected_id, rto_ticks: rto }
+}
+
+priv fn nb_snapshot_lana_enum(st: NetApi32BState) -> Vec<u8> {
+    let out = vec_zeroed(LANA_ENUM_SIZE)
+    let keys = st.nb_adapters.keys_view()
+    let sorted: Vec<u8> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() { sorted.push(keys[i]) }
+    sorted.sort()
+    let cnt = if sorted.len() < 255u64 { sorted.len() } else { 255u64 }
+    out[0u64] = cnt.to_u8()
+    for i in 0u64..cnt { out[1u64 + i] = sorted[i] }
+    out
+}
+
+priv fn nb_wr_status(pncb: u64, rc: u8) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u8(pncb + NCB_OFF_RETCODE, rc)
+    let _ = guest_wr_u8(pncb + NCB_OFF_CMD_CPLT, rc)
+    rc
+}
+
+priv fn nb_rd_name16(va: u64) -> [u8; 16] needs { port_guest_mem.GuestMemSys } {
+    let out: [u8; 16] = [0u8; 16]
+    let _ = guest_read_exact(va, mut out)
+    out
+}
+
+priv fn nb_handle_astat(mut st: NetApi32BState, pncb: u64, lana: u8, buf_va: u64, size: u64, callname: [u8; 16]) -> u8 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if buf_va == 0u64 || (size > 0u64 && !writable(buf_va, size, 1u64)) { return NRC_BADDR }
+    if size < ADAPTER_STATUS_SIZE { return NRC_BUFLEN }
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return NRC_BRIDGE }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_ENVNOTDEF
+    }
+    if callname[0u64] != 42u8 && !nb_is_name_active(a, callname) {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_NOCALL
+    }
+    let sess_len = a.sessions.len()
+    let entries: Vec<NbNameEntry> = Vec.with_capacity(a.names.len())
+    for i in 0u64..a.names.len() { entries.push(a.names[i]) }
+    nb_put_adapter(mut st, lana, move a)
+
+    let max_names = (size - ADAPTER_STATUS_SIZE) / NAME_BUFFER_SIZE
+    let copy_cnt = if entries.len() < max_names { entries.len() } else { max_names }
+    let hdr = vec_zeroed(ADAPTER_STATUS_SIZE)
+    hdr[0u64] = 0x02u8
+    hdr[5u64] = lana
+    hdr[6u64] = 3u8
+    hdr[8u64] = 0xFEu8
+    set_u16_le_in_vec(mut hdr, 40u64, 254u16)
+    set_u16_le_in_vec(mut hdr, 42u64, 254u16)
+    set_u16_le_in_vec(mut hdr, 44u64, 254u16)
+    set_u16_le_in_vec(mut hdr, 48u64, 512u16)
+    let ps = if sess_len > 65535u64 { 65535u16 } else { sess_len.to_u16() }
+    set_u16_le_in_vec(mut hdr, 50u64, ps)
+    set_u16_le_in_vec(mut hdr, 52u64, 254u16)
+    set_u16_le_in_vec(mut hdr, 54u64, 254u16)
+    set_u16_le_in_vec(mut hdr, 56u64, 65535u16)
+    set_u16_le_in_vec(mut hdr, 58u64, copy_cnt.to_u16())
+    let _ = guest_wr_bytes(buf_va, hdr.view_of())
+    for i in 0u64..copy_cnt {
+        let dst = buf_va + ADAPTER_STATUS_SIZE + (i * NAME_BUFFER_SIZE)
+        let _ = guest_wr_bytes(dst, entries[i].name)
+        let _ = guest_wr_u8(dst + 16u64, entries[i].num)
+        let _ = guest_wr_u8(dst + 17u64, if entries[i].deregistered { NB_DEREGISTERED } else { NB_REGISTERED })
+    }
+    let written = ADAPTER_STATUS_SIZE + (copy_cnt * NAME_BUFFER_SIZE)
+    let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, written.to_u16())
+    if copy_cnt < entries.len() { NRC_INCOMP } else { NRC_GOODRET }
+}
+
+@derive(Copy, Eq, Show)
+priv struct NbSessRow {
+    lsn: u8
+    state: u8
+    local_name: [u8; 16]
+    remote_name: [u8; 16]
+}
+
+priv fn nb_handle_sstat(mut st: NetApi32BState, pncb: u64, lana: u8, buf_va: u64, size: u64, name: [u8; 16]) -> u8 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if buf_va == 0u64 || (size > 0u64 && !writable(buf_va, size, 1u64)) { return NRC_BADDR }
+    if size < SESSION_HEADER_SIZE { return NRC_BUFLEN }
+    let wildcard = name[0u64] == 42u8
+    let .Some(a) = nb_take_adapter(mut st, lana) else { return NRC_BRIDGE }
+    if !a.reset {
+        nb_put_adapter(mut st, lana, move a)
+        return NRC_ENVNOTDEF
+    }
+    let sess_name = if wildcard {
+        0u8
+    } else {
+        let .Some(num) = nb_name_num_of(a, name) else {
+            nb_put_adapter(mut st, lana, move a)
+            return NRC_NAMERR
+        }
+        num
+    }
+    let rows: Vec<NbSessRow> = []
+    for i in 0u64..a.sessions.len() {
+        let s = a.sessions[i]
+        if wildcard || nb_name_eq(s.local_name, name) {
+            rows.push(NbSessRow {
+                lsn: s.lsn
+                state: if s.peer_closed { NB_HANGUP_COMPLETE } else { NB_SESSION_ESTABLISHED }
+                local_name: s.local_name
+                remote_name: s.remote_name
+            })
+        }
+    }
+    let star_name: [u8; 16] = [32u8; 16]
+    star_name[0u64] = 42u8
+    for i in 0u64..a.listeners.len() {
+        let l = a.listeners[i]
+        if !l.matched && (wildcard || nb_name_eq(l.local_name, name)) {
+            rows.push(NbSessRow {
+                lsn: 0u8
+                state: NB_LISTEN_OUTSTANDING
+                local_name: l.local_name
+                remote_name: if l.has_filter { l.callname_filter } else { star_name }
+            })
+        }
+    }
+    nb_put_adapter(mut st, lana, move a)
+
+    let max_entries = (size - SESSION_HEADER_SIZE) / SESSION_BUFFER_SIZE
+    let overflow = rows.len() > max_entries
+    let c1 = if rows.len() < max_entries { rows.len() } else { max_entries }
+    let copy_cnt = if c1 > 255u64 { 255u64 } else { c1 }
+    let hdr: [u8; 4] = [sess_name, copy_cnt.to_u8(), 0u8, 0u8]
+    let _ = guest_wr_bytes(buf_va, hdr)
+    for i in 0u64..copy_cnt {
+        let dst = buf_va + SESSION_HEADER_SIZE + (i * SESSION_BUFFER_SIZE)
+        let _ = guest_wr_u8(dst, rows[i].lsn)
+        let _ = guest_wr_u8(dst + 1u64, rows[i].state)
+        let _ = guest_wr_bytes(dst + 2u64, rows[i].local_name)
+        let _ = guest_wr_bytes(dst + 18u64, rows[i].remote_name)
+        let _ = guest_wr_u8(dst + 34u64, 0u8)
+        let _ = guest_wr_u8(dst + 35u64, 0u8)
+    }
+    let written = SESSION_HEADER_SIZE + (copy_cnt * SESSION_BUFFER_SIZE)
+    let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, written.to_u16())
+    if overflow { NRC_BUFLEN } else { NRC_GOODRET }
+}
+
+/// Synchronous guest-local `Netbios(PNCB)` implementation sharing transport
+/// state with `NetpNetBios*` (exposed as a helper; not registered on
+/// `netapi32.dll` because `win32_system_misc` owns `Netbios`).
+/// Single-shot: blocking commands (`NCBLISTEN`, `NCBCALL`, `NCBRECV`) complete
+/// immediately when a peer/message is ready and otherwise return `NRC_CMDTMO` /
+/// `NRC_NOCALL`; use `netbios_{listen,recv}_{begin,poll}` + `netbios_call_try`
+/// with a host `Mutex`/`Condvar` for cross-thread waits.
+pub fn netbios(mut st: NetApi32BState, pncb: u64) -> u8 needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if st.destroyed || pncb == 0u64 || !writable(pncb, NCB_SIZE, 1u64) {
+        return NRC_INVADDRESS
+    }
+    let cmd = guest_rd_u8(pncb) ?? 0u8
+    let lsn = guest_rd_u8(pncb + NCB_OFF_LSN) ?? 0u8
+    let buf_va = guest_rd_u64(pncb + NCB_OFF_BUFFER) ?? 0u64
+    let length = guest_rd_u16(pncb + NCB_OFF_LENGTH) ?? 0u16
+    let callname = nb_rd_name16(pncb + NCB_OFF_CALLNAME)
+    let name = nb_rd_name16(pncb + NCB_OFF_NAME)
+    let rto = guest_rd_u8(pncb + NCB_OFF_RTO) ?? 0u8
+    let lana = guest_rd_u8(pncb + NCB_OFF_LANA_NUM) ?? 0u8
+
+    if (cmd & NCB_ASYNCH) != 0u8 { return nb_wr_status(pncb, NRC_ILLCMD) }
+    if cmd == NCBENUM {
+        let sz = length.to_u64()
+        if buf_va == 0u64 || (sz > 0u64 && !writable(buf_va, sz, 1u64)) {
+            return nb_wr_status(pncb, NRC_BADDR)
+        }
+        if sz < LANA_ENUM_SIZE { return nb_wr_status(pncb, NRC_BUFLEN) }
+        let snap = nb_snapshot_lana_enum(st)
+        let _ = guest_wr_bytes(buf_va, snap.view_of())
+        return nb_wr_status(pncb, NRC_GOODRET)
+    }
+    if !st.nb_adapters.contains(lana) { return nb_wr_status(pncb, NRC_BRIDGE) }
+
+    let rc: u8 = if cmd == NCBRESET {
+        nb_reset_core(mut st, lana, lsn == 0u8)
+    } else if cmd == NCBADDNAME {
+        if nb_validate_ncb_name(name, false) is .Err(e) {
+            e
+        } else {
+            match nb_add_name_core(mut st, lana, name) {
+                .Ok(num) => {
+                    let _ = guest_wr_u8(pncb + NCB_OFF_NUM, num)
+                    NRC_GOODRET
+                }
+                .Err(e) => e
+            }
+        }
+    } else if cmd == NCBDELNAME {
+        if nb_validate_ncb_name(name, false) is .Err(e) { e } else { nb_del_name_core(mut st, lana, name) }
+    } else if cmd == NCBLISTEN {
+        if nb_validate_ncb_name(name, false) is .Err(e) {
+            e
+        } else if nb_validate_ncb_name(callname, true) is .Err(e) {
+            e
+        } else {
+            let flt: Option<[u8; 16]> = if callname[0u64] == 42u8 { .None } else { .Some(callname) }
+            let _ = nb_wr_status(pncb, NRC_PENDING)
+            match netbios_listen_begin(mut st, lana, name, flt, rto) {
+                .Ok((epoch, lid)) => {
+                    let res = netbios_listen_poll(mut st, lana, epoch, lid)
+                    match res {
+                        .Matched { lsn: mlsn, caller_name } => {
+                            let _ = guest_wr_u8(pncb + NCB_OFF_LSN, mlsn)
+                            let _ = guest_wr_bytes(pncb + NCB_OFF_CALLNAME, caller_name)
+                            NRC_GOODRET
+                        }
+                        .Waiting => {
+                            netbios_listen_cancel(mut st, lana, lid)
+                            NRC_CMDTMO
+                        }
+                        .Cancelled => NRC_CMDCAN
+                    }
+                }
+                .Err(e) => e
+            }
+        }
+    } else if cmd == NCBCALL {
+        if nb_validate_ncb_name(name, false) is .Err(e) {
+            e
+        } else if nb_validate_ncb_name(callname, false) is .Err(e) {
+            e
+        } else {
+            let _ = nb_wr_status(pncb, NRC_PENDING)
+            match netbios_call_try(mut st, lana, name, callname, rto) {
+                .Connected { lsn: clsn } => {
+                    let _ = guest_wr_u8(pncb + NCB_OFF_LSN, clsn)
+                    NRC_GOODRET
+                }
+                .Waiting => NRC_NOCALL
+                .Error { nrc } => nrc
+            }
+        }
+    } else if cmd == NCBHANGUP {
+        nb_hangup_core(mut st, lana, lsn)
+    } else if cmd == NCBSEND || cmd == NCBSENDNA {
+        if buf_va == 0u64 {
+            NRC_BADDR
+        } else {
+            match guest_rd_bytes_checked(buf_va, length.to_u32()) {
+                .Some(payload) => nb_send_core(mut st, lana, lsn, move payload)
+                .None => NRC_BADDR
+            }
+        }
+    } else if cmd == NCBRECV {
+        let max_len = length.to_u64()
+        if buf_va == 0u64 || (max_len > 0u64 && !writable(buf_va, max_len, 1u64)) {
+            NRC_BADDR
+        } else {
+            let _ = nb_wr_status(pncb, NRC_PENDING)
+            match netbios_recv_begin(mut st, lana, lsn, max_len) {
+                .Data { chunk, incomplete } => {
+                    if !chunk.is_empty() { let _ = guest_wr_bytes(buf_va, chunk.view_of()) }
+                    let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, chunk.len().to_u16())
+                    if incomplete { NRC_INCOMP } else { NRC_GOODRET }
+                }
+                .Waiting { .. } => {
+                    let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, 0u16)
+                    NRC_CMDTMO
+                }
+                .Closed { nrc, .. } => {
+                    let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, 0u16)
+                    nrc
+                }
+            }
+        }
+    } else if cmd == NCBASTAT {
+        nb_handle_astat(mut st, pncb, lana, buf_va, length.to_u64(), callname)
+    } else if cmd == NCBSSTAT {
+        nb_handle_sstat(mut st, pncb, lana, buf_va, length.to_u64(), name)
+    } else {
+        NRC_ILLCMD
+    }
+    nb_wr_status(pncb, rc)
+}

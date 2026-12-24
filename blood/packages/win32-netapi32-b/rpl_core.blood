@@ -1,0 +1,816 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/netapi32/rpl.rs (types, validation, packers).
+// References: Windows NT SDK `lmrpl.h`, `lmerr.h`, `lmcons.h`, and
+// Wine 12.0-rc2 dlls/netapi32/netapi32.spec.
+// Copyright (c) Port Factory contributors.
+
+/// Shared Remoteboot (RPL) database constants, record models, validation
+/// helpers, flag combinators, and level-aware buffer packers.
+namespace win32_netapi32_b
+
+priv const NERR_RPL_WKSTA_NOT_FOUND: u32 = 2617u32
+priv const NERR_RPL_WKSTA_NAME_UNAVAILABLE: u32 = 2618u32
+priv const NERR_RPL_PROFILE_NOT_FOUND: u32 = 2620u32
+priv const NERR_RPL_PROFILE_NAME_UNAVAILABLE: u32 = 2621u32
+priv const NERR_RPL_PROFILE_NOT_EMPTY: u32 = 2622u32
+priv const NERR_RPL_CONFIG_NOT_FOUND: u32 = 2624u32
+priv const NERR_RPL_BOOT_NOT_FOUND: u32 = 2631u32
+priv const NERR_RPL_INCOMPATIBLE_PROFILE: u32 = 2632u32
+priv const NERR_RPL_ADAPTER_NAME_UNAVAILABLE: u32 = 2633u32
+priv const NERR_RPL_CONFIG_NOT_EMPTY: u32 = 2634u32
+priv const NERR_RPL_BOOT_IN_USE: u32 = 2635u32
+priv const NERR_RPL_ADAPTER_NOT_FOUND: u32 = 2637u32
+priv const NERR_RPL_VENDOR_NOT_FOUND: u32 = 2638u32
+priv const NERR_RPL_VENDOR_NAME_UNAVAILABLE: u32 = 2639u32
+priv const NERR_RPL_BOOT_NAME_UNAVAILABLE: u32 = 2640u32
+priv const NERR_RPL_CONFIG_NAME_UNAVAILABLE: u32 = 2641u32
+
+priv const BOOT_FLAGS_FINAL_ACK_TRUE: u32 = 1u32
+priv const BOOT_FLAGS_FINAL_ACK_FALSE: u32 = 2u32
+priv const CONFIG_FLAGS_ENABLED_TRUE: u32 = 1u32
+priv const CONFIG_FLAGS_ENABLED_FALSE: u32 = 2u32
+priv const RPL_CHECK_CONFIGS: u32 = 0x2000_0000u32
+priv const RPL_SPECIAL_ACTIONS: u32 = 0xF800_0000u32
+priv const PROFILE_FLAGS_DISK_TRUE: u32 = 1u32
+priv const PROFILE_FLAGS_DISK_FALSE: u32 = 2u32
+
+priv const WKSTA_FLAGS_LOGON_REQ: u32 = 0x0001u32
+priv const WKSTA_FLAGS_LOGON_OPT: u32 = 0x0002u32
+priv const WKSTA_FLAGS_LOGON_IMP: u32 = 0x0004u32
+priv const WKSTA_FLAGS_MASK_LOGON: u32 = 0x0007u32
+priv const WKSTA_FLAGS_SHARING_TRUE: u32 = 0x0008u32
+priv const WKSTA_FLAGS_SHARING_FALSE: u32 = 0x0010u32
+priv const WKSTA_FLAGS_MASK_SHARING: u32 = 0x0018u32
+priv const WKSTA_FLAGS_DHCP_TRUE: u32 = 0x0020u32
+priv const WKSTA_FLAGS_DHCP_FALSE: u32 = 0x0040u32
+priv const WKSTA_FLAGS_MASK_DHCP: u32 = 0x0060u32
+priv const WKSTA_FLAGS_DELETE_TRUE: u32 = 0x0080u32
+priv const WKSTA_FLAGS_DELETE_FALSE: u32 = 0x0100u32
+priv const WKSTA_FLAGS_MASK_DELETE: u32 = 0x0180u32
+priv const WKSTA_FLAGS_MASK: u32 = 0x01FFu32
+
+priv const RPL_MAX_WKSTA_NAME_LEN: u64 = 15u64
+priv const RPL_MAX_PROFILE_NAME_LEN: u64 = 16u64
+priv const RPL_MAX_CONFIG_NAME_LEN: u64 = 16u64
+priv const RPL_MAX_BOOT_NAME_LEN: u64 = 12u64
+priv const RPL_ADAPTER_NAME_LEN: u64 = 12u64
+priv const RPL_VENDOR_NAME_LEN: u64 = 6u64
+priv const RPL_MAX_STR_LEN: u64 = 126u64
+
+priv const MAX_RPL_HANDLES: u64 = 1024u64
+priv const MAX_RPL_RECORDS: u64 = 512u64
+/// Opaque 0x00-top-byte base for `NetRplOpen` session handles (no top-byte handle tag).
+priv const RPL_HANDLE_BASE: u64 = 0x0000_0000_5250_4C00u64
+
+priv const ADAPTER_PARM_NAME: u32 = 0u32
+priv const ADAPTER_PARM_COMMENT: u32 = 1u32
+priv const ADAPTER_PARM_FLAGS: u32 = 2u32
+
+priv const VENDOR_PARM_NAME: u32 = 0u32
+priv const VENDOR_PARM_COMMENT: u32 = 1u32
+priv const VENDOR_PARM_FLAGS: u32 = 2u32
+
+priv const BOOT_PARM_NAME: u32 = 0u32
+priv const BOOT_PARM_COMMENT: u32 = 1u32
+priv const BOOT_PARM_FLAGS: u32 = 2u32
+priv const BOOT_PARM_VENDOR_NAME: u32 = 3u32
+priv const BOOT_PARM_BBC_FILE: u32 = 4u32
+
+priv const CONFIG_PARM_NAME: u32 = 0u32
+priv const CONFIG_PARM_COMMENT: u32 = 1u32
+priv const CONFIG_PARM_FLAGS: u32 = 2u32
+priv const CONFIG_PARM_BOOT_NAME: u32 = 3u32
+priv const CONFIG_PARM_DIR_NAME: u32 = 4u32
+priv const CONFIG_PARM_DIR_NAME2: u32 = 5u32
+priv const CONFIG_PARM_DIR_NAME3: u32 = 6u32
+priv const CONFIG_PARM_DIR_NAME4: u32 = 7u32
+priv const CONFIG_PARM_FIT_SHARED: u32 = 8u32
+priv const CONFIG_PARM_FIT_PERSONAL: u32 = 9u32
+
+priv const PROFILE_PARM_NAME: u32 = 0u32
+priv const PROFILE_PARM_COMMENT: u32 = 1u32
+priv const PROFILE_PARM_CONFIG_NAME: u32 = 2u32
+priv const PROFILE_PARM_BOOT_NAME: u32 = 3u32
+priv const PROFILE_PARM_FIT_SHARED: u32 = 4u32
+priv const PROFILE_PARM_FIT_PERSONAL: u32 = 5u32
+priv const PROFILE_PARM_FLAGS: u32 = 6u32
+
+priv const WKSTA_PARM_NAME: u32 = 0u32
+priv const WKSTA_PARM_COMMENT: u32 = 1u32
+priv const WKSTA_PARM_PROFILE_NAME: u32 = 2u32
+priv const WKSTA_PARM_BOOT_NAME: u32 = 3u32
+priv const WKSTA_PARM_FIT_FILE: u32 = 4u32
+priv const WKSTA_PARM_ADAPTER_NAME: u32 = 5u32
+priv const WKSTA_PARM_FLAGS: u32 = 9u32
+
+@derive(Eq, Show)
+priv struct RplAdapterRecord {
+    adapter_name: str
+    adapter_comment: Option<str>
+    flags: u32
+}
+
+@derive(Eq, Show)
+priv struct RplVendorRecord {
+    vendor_name: str
+    vendor_comment: Option<str>
+    flags: u32
+}
+
+@derive(Eq, Show)
+priv struct RplBootRecord {
+    boot_name: str
+    boot_comment: Option<str>
+    flags: u32
+    vendor_name: str
+    bbc_file: str
+    window_size: u32
+}
+
+@derive(Eq, Show)
+priv struct RplConfigRecord {
+    config_name: str
+    config_comment: Option<str>
+    flags: u32
+    boot_name: str
+    dir_name: str
+    dir_name2: str
+    dir_name3: Option<str>
+    dir_name4: Option<str>
+    fit_shared: str
+    fit_personal: str
+}
+
+@derive(Eq, Show)
+priv struct RplProfileRecord {
+    profile_name: str
+    profile_comment: Option<str>
+    flags: u32
+    config_name: str
+    boot_name: str
+    fit_shared: str
+    fit_personal: str
+}
+
+@derive(Eq, Show)
+priv struct RplWkstaRecord {
+    wksta_name: str
+    wksta_comment: Option<str>
+    flags: u32
+    profile_name: str
+    boot_name: str
+    fit_file: str
+    adapter_name: str
+    tcpip_address: u32
+    tcpip_subnet: u32
+    tcpip_gateway: u32
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn rpl_clone_adapter(r: RplAdapterRecord) -> RplAdapterRecord {
+    RplAdapterRecord { adapter_name: r.adapter_name.clone(), adapter_comment: clone_opt_str(r.adapter_comment), flags: r.flags }
+}
+
+priv fn rpl_clone_vendor(r: RplVendorRecord) -> RplVendorRecord {
+    RplVendorRecord { vendor_name: r.vendor_name.clone(), vendor_comment: clone_opt_str(r.vendor_comment), flags: r.flags }
+}
+
+priv fn rpl_clone_boot(r: RplBootRecord) -> RplBootRecord {
+    RplBootRecord {
+        boot_name: r.boot_name.clone()
+        boot_comment: clone_opt_str(r.boot_comment)
+        flags: r.flags
+        vendor_name: r.vendor_name.clone()
+        bbc_file: r.bbc_file.clone()
+        window_size: r.window_size
+    }
+}
+
+priv fn rpl_clone_config(r: RplConfigRecord) -> RplConfigRecord {
+    RplConfigRecord {
+        config_name: r.config_name.clone()
+        config_comment: clone_opt_str(r.config_comment)
+        flags: r.flags
+        boot_name: r.boot_name.clone()
+        dir_name: r.dir_name.clone()
+        dir_name2: r.dir_name2.clone()
+        dir_name3: clone_opt_str(r.dir_name3)
+        dir_name4: clone_opt_str(r.dir_name4)
+        fit_shared: r.fit_shared.clone()
+        fit_personal: r.fit_personal.clone()
+    }
+}
+
+priv fn rpl_clone_profile(r: RplProfileRecord) -> RplProfileRecord {
+    RplProfileRecord {
+        profile_name: r.profile_name.clone()
+        profile_comment: clone_opt_str(r.profile_comment)
+        flags: r.flags
+        config_name: r.config_name.clone()
+        boot_name: r.boot_name.clone()
+        fit_shared: r.fit_shared.clone()
+        fit_personal: r.fit_personal.clone()
+    }
+}
+
+priv fn rpl_clone_wksta(r: RplWkstaRecord) -> RplWkstaRecord {
+    RplWkstaRecord {
+        wksta_name: r.wksta_name.clone()
+        wksta_comment: clone_opt_str(r.wksta_comment)
+        flags: r.flags
+        profile_name: r.profile_name.clone()
+        boot_name: r.boot_name.clone()
+        fit_file: r.fit_file.clone()
+        adapter_name: r.adapter_name.clone()
+        tcpip_address: r.tcpip_address
+        tcpip_subnet: r.tcpip_subnet
+        tcpip_gateway: r.tcpip_gateway
+    }
+}
+
+priv fn rpl_check_handle(st: NetApi32BState, handle: u64) -> Result<(), u32> {
+    if handle != 0u64 && st.rpl_handles.contains(handle) {
+        .Ok(())
+    } else {
+        .Err(ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn rpl_has_vendor(st: NetApi32BState, name: str) -> bool {
+    for i in 0u64..st.rpl_vendors.len() {
+        if ascii_eq_ci(st.rpl_vendors[i].vendor_name, name) { return true }
+    }
+    false
+}
+
+priv fn rpl_has_boot_for_vendor(st: NetApi32BState, boot_name: str, vendor_name: str) -> bool {
+    for i in 0u64..st.rpl_boots.len() {
+        if ascii_eq_ci(st.rpl_boots[i].boot_name, boot_name)
+            && ascii_eq_ci(st.rpl_boots[i].vendor_name, vendor_name)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rpl_find_config(st: NetApi32BState, name: str) -> Option<u64> {
+    for i in 0u64..st.rpl_configs.len() {
+        if ascii_eq_ci(st.rpl_configs[i].config_name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rpl_find_profile(st: NetApi32BState, name: str) -> Option<u64> {
+    for i in 0u64..st.rpl_profiles.len() {
+        if ascii_eq_ci(st.rpl_profiles[i].profile_name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rpl_find_wksta(st: NetApi32BState, name: str) -> Option<u64> {
+    for i in 0u64..st.rpl_wkstas.len() {
+        if ascii_eq_ci(st.rpl_wkstas[i].wksta_name, name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rpl_adapter_in_use(st: NetApi32BState, adapter_name: str, ignore_idx: Option<u64>) -> bool {
+    for i in 0u64..st.rpl_wkstas.len() {
+        let skip = match ignore_idx {
+            .Some(k) => k == i
+            .None => false
+        }
+        if !skip && ascii_eq_ci(st.rpl_wkstas[i].adapter_name, adapter_name) { return true }
+    }
+    false
+}
+
+priv fn rpl_set_parm_err(va: u64, idx: u32) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 { let _ = guest_wr_u32(va, idx) }
+}
+
+priv fn rpl_check_opt_err_parm(va: u64) -> Result<(), u32> needs { NetApi32BHost } {
+    if va != 0u64 && !writable(va, 1u64, 4u64) { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(())
+}
+
+priv fn rpl_is_whitespace_char(ch: u32) -> bool {
+    ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 11u32 || ch == 12u32 || ch == 13u32
+        || ch == 0x85u32 || ch == 0xA0u32 || ch == 0x1680u32
+        || (ch >= 0x2000u32 && ch <= 0x200Au32) || ch == 0x2028u32 || ch == 0x2029u32
+        || ch == 0x202Fu32 || ch == 0x205Fu32 || ch == 0x3000u32
+}
+
+priv fn rpl_is_bad_name_byte(b: u8) -> bool {
+    // `\ / : * ? " < > |`
+    b == 92u8 || b == 47u8 || b == 58u8 || b == 42u8 || b == 63u8
+        || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8
+}
+
+priv fn rpl_read_hex_id(va: u64, expected_len: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .None }
+    let .Some(text) = guest_string(va, true) else { return .None }
+    if text.len() != expected_len { return .None }
+    for i in 0u64..text.len() {
+        if !is_ascii_hex(text.byte(i)) { return .None }
+    }
+    .Some(ascii_upper_str(text))
+}
+
+priv fn rpl_read_record_name(va: u64, max_len: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .None }
+    let .Some(text) = guest_string(va, true) else { return .None }
+    let units = wstr_len(text)
+    if units == 0u64 || units > max_len || text.starts_with(".") || has_ctrl_char(text) {
+        return .None
+    }
+    for ch in text.chars() {
+        if rpl_is_whitespace_char(ch) || (ch < 128u32 && rpl_is_bad_name_byte(ch.to_u8())) {
+            return .None
+        }
+    }
+    .Some(ascii_upper_str(text))
+}
+
+priv fn rpl_read_opt_comment(va: u64) -> Result<Option<str>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .Ok(.None) }
+    let .Some(text) = guest_string(va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
+    if wstr_len(text) > RPL_MAX_STR_LEN || has_ctrl_char(text) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    .Ok(.Some(move text))
+}
+
+priv fn rpl_read_rel_path(va: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .None }
+    let .Some(text) = guest_string(va, true) else { return .None }
+    if text.is_empty() || wstr_len(text) > RPL_MAX_STR_LEN || has_ctrl_char(text) {
+        return .None
+    }
+    let first_b = text.byte(0u64)
+    if first_b == 46u8 || first_b == 92u8 || first_b == 47u8 { return .None }
+    let first_ch = true
+    for ch in text.chars() {
+        if first_ch {
+            first_ch = false
+            if rpl_is_whitespace_char(ch) { return .None }
+        }
+        if ch < 128u32 {
+            let b = ch.to_u8()
+            if b == 58u8 || b == 42u8 || b == 63u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8 {
+                return .None
+            }
+        }
+    }
+    let seg_start = 0u64
+    let i = 0u64
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == 92u8 || text.byte(i) == 47u8 {
+            let slen = i - seg_start
+            if slen == 0u64 { return .None }
+            if slen == 1u64 && text.byte(seg_start) == 46u8 { return .None }
+            if slen == 2u64 && text.byte(seg_start) == 46u8 && text.byte(seg_start + 1u64) == 46u8 {
+                return .None
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Some(move text)
+}
+
+priv fn rpl_read_opt_rel_path(va: u64) -> Result<Option<str>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+} {
+    if va == 0u64 { return .Ok(.None) }
+    match rpl_read_rel_path(va) {
+        .Some(p) => .Ok(.Some(move p))
+        .None => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn rpl_ensure_fit_ext(p: str) -> Result<str, u32> {
+    let i = p.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = p.byte(i)
+        if b == 92u8 || b == 47u8 { break }
+        if b == 46u8 { return .Ok(p.clone()) }
+    }
+    let out = p.clone()
+    out.push(".FIT")
+    if wstr_len(out) > RPL_MAX_STR_LEN { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(move out)
+}
+
+priv fn rpl_valid_boot_add_flags(f: u32) -> bool {
+    f == BOOT_FLAGS_FINAL_ACK_TRUE || f == BOOT_FLAGS_FINAL_ACK_FALSE
+}
+
+priv fn rpl_valid_config_add_flags(f: u32) -> bool {
+    f == 0u32 || f == CONFIG_FLAGS_ENABLED_TRUE || f == CONFIG_FLAGS_ENABLED_FALSE
+}
+
+priv fn rpl_valid_wksta_add_flags(f: u32) -> bool {
+    if (f & not32(WKSTA_FLAGS_MASK)) != 0u32 { return false }
+    let lo = f & WKSTA_FLAGS_MASK_LOGON
+    let sh = f & WKSTA_FLAGS_MASK_SHARING
+    let dh = f & WKSTA_FLAGS_MASK_DHCP
+    let dl = f & WKSTA_FLAGS_MASK_DELETE
+    (lo == WKSTA_FLAGS_LOGON_REQ || lo == WKSTA_FLAGS_LOGON_OPT || lo == WKSTA_FLAGS_LOGON_IMP)
+        && (sh == WKSTA_FLAGS_SHARING_TRUE || sh == WKSTA_FLAGS_SHARING_FALSE)
+        && (dh == WKSTA_FLAGS_DHCP_TRUE || dh == WKSTA_FLAGS_DHCP_FALSE)
+        && (dl == WKSTA_FLAGS_DELETE_TRUE || dl == WKSTA_FLAGS_DELETE_FALSE)
+}
+
+priv fn rpl_valid_wksta_set_flags(f: u32) -> bool {
+    if (f & not32(WKSTA_FLAGS_MASK)) != 0u32 { return false }
+    let lo = f & WKSTA_FLAGS_MASK_LOGON
+    let sh = f & WKSTA_FLAGS_MASK_SHARING
+    let dh = f & WKSTA_FLAGS_MASK_DHCP
+    let dl = f & WKSTA_FLAGS_MASK_DELETE
+    (lo == 0u32 || lo == WKSTA_FLAGS_LOGON_REQ || lo == WKSTA_FLAGS_LOGON_OPT || lo == WKSTA_FLAGS_LOGON_IMP)
+        && (sh == 0u32 || sh == WKSTA_FLAGS_SHARING_TRUE || sh == WKSTA_FLAGS_SHARING_FALSE)
+        && (dh == 0u32 || dh == WKSTA_FLAGS_DHCP_TRUE || dh == WKSTA_FLAGS_DHCP_FALSE)
+        && (dl == 0u32 || dl == WKSTA_FLAGS_DELETE_TRUE || dl == WKSTA_FLAGS_DELETE_FALSE)
+}
+
+priv fn rpl_merge_wksta_flags(existing: u32, update: u32) -> u32 {
+    let lo = if (update & WKSTA_FLAGS_MASK_LOGON) != 0u32 { update & WKSTA_FLAGS_MASK_LOGON } else { existing & WKSTA_FLAGS_MASK_LOGON }
+    let sh = if (update & WKSTA_FLAGS_MASK_SHARING) != 0u32 { update & WKSTA_FLAGS_MASK_SHARING } else { existing & WKSTA_FLAGS_MASK_SHARING }
+    let dh = if (update & WKSTA_FLAGS_MASK_DHCP) != 0u32 { update & WKSTA_FLAGS_MASK_DHCP } else { existing & WKSTA_FLAGS_MASK_DHCP }
+    let dl = if (update & WKSTA_FLAGS_MASK_DELETE) != 0u32 { update & WKSTA_FLAGS_MASK_DELETE } else { existing & WKSTA_FLAGS_MASK_DELETE }
+    lo | sh | dh | dl
+}
+
+priv fn opt_wstr_bytes(o: Option<str>) -> u64 {
+    match o {
+        .Some(s) => wstr_bytes(s)
+        .None => 0u64
+    }
+}
+
+priv fn packer_push_opt_wstr(mut p: NetBufPacker, o: Option<str>) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match o {
+        .Some(s) => packer_push_wstr(mut p, s)
+        .None => 0u64
+    }
+}
+
+priv fn rpl_validate_enum_outs(
+    bufptr_va: u64,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !writable(bufptr_va, 1u64, 8u64)
+        || !writable(entries_va, 1u64, 4u64)
+        || !writable(total_va, 1u64, 4u64)
+        || (resume_va != 0u64 && !writable(resume_va, 1u64, 4u64))
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let start = if resume_va == 0u64 { 0u64 } else { (guest_rd_u32(resume_va) ?? 0u32).to_u64() }
+    let _ = guest_wr_u64(bufptr_va, 0u64)
+    let _ = guest_wr_u32(entries_va, 0u32)
+    let _ = guest_wr_u32(total_va, 0u32)
+    .Ok(start)
+}
+
+priv fn rpl_finish_enum(
+    ptr: u64,
+    count: u64,
+    start: u64,
+    remaining_len: u64,
+    bufptr_va: u64,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(total_va, remaining_len.to_u32())
+    if remaining_len == 0u64 {
+        if resume_va != 0u64 { let _ = guest_wr_u32(resume_va, 0u32) }
+        return NERR_SUCCESS
+    }
+    let _ = guest_wr_u64(bufptr_va, ptr)
+    let _ = guest_wr_u32(entries_va, count.to_u32())
+    if count < remaining_len {
+        if resume_va != 0u64 { let _ = guest_wr_u32(resume_va, (start + count).to_u32()) }
+        ERROR_MORE_DATA
+    } else {
+        if resume_va != 0u64 { let _ = guest_wr_u32(resume_va, 0u32) }
+        NERR_SUCCESS
+    }
+}
+
+priv fn rpl_config_availability(dir: str) -> u32 needs { NetApi32BHost } {
+    let name = "${host_windows_dir()}\\rpl\\RPLFILES\\BINFILES\\$dir\\COMMAND.COM"
+    if NetApi32BHost.vfs_is_file(name) { CONFIG_FLAGS_ENABLED_TRUE } else { CONFIG_FLAGS_ENABLED_FALSE }
+}
+
+// Level widths & buffer packers
+
+priv fn rpl_adapter_width(level: u32) -> Result<u64, u32> {
+    if level == 0u32 { .Ok(16u64) } else if level == 1u32 { .Ok(24u64) } else { .Err(ERROR_INVALID_LEVEL) }
+}
+
+priv fn rpl_vendor_width(level: u32) -> Result<u64, u32> { rpl_adapter_width(level) }
+
+priv fn rpl_boot_width(level: u32) -> Result<u64, u32> {
+    if level == 0u32 { .Ok(16u64) } else if level == 1u32 { .Ok(32u64) } else if level == 2u32 { .Ok(48u64) } else { .Err(ERROR_INVALID_LEVEL) }
+}
+
+priv fn rpl_config_width(level: u32) -> Result<u64, u32> {
+    if level == 0u32 { .Ok(16u64) } else if level == 1u32 { .Ok(24u64) } else if level == 2u32 { .Ok(80u64) } else { .Err(ERROR_INVALID_LEVEL) }
+}
+
+priv fn rpl_profile_width(level: u32) -> Result<u64, u32> {
+    if level == 0u32 { .Ok(16u64) } else if level == 1u32 { .Ok(24u64) } else if level == 2u32 { .Ok(56u64) } else { .Err(ERROR_INVALID_LEVEL) }
+}
+
+priv fn rpl_wksta_width(level: u32) -> Result<u64, u32> {
+    if level == 0u32 { .Ok(16u64) } else if level == 1u32 { .Ok(32u64) } else if level == 2u32 { .Ok(72u64) } else { .Err(ERROR_INVALID_LEVEL) }
+}
+
+priv fn rpl_pack_name_comment_flags(
+    mut st: NetApi32BState,
+    names: [str],
+    comments: [Option<str>],
+    flags: [u32],
+    start: u64,
+    level: u32,
+    prefmaxlen: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let width = match rpl_adapter_width(level) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let bytes = 0u64
+    let count = 0u64
+    for i in start..names.len() {
+        let .Some(n1) = checked_add64(width, wstr_bytes(names[i])) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let .Some(needed) = checked_add64(n1, opt_wstr_bytes(comments[i])) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let .Some(next) = checked_add64(bytes, needed) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && count > 0u64 && next > prefmaxlen.to_u64() { break }
+        bytes = next
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u64)) }
+    let p = match packer_alloc(mut st, bytes, count * width) {
+        .Ok(pk) => pk
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..count {
+        let slot = p.base + (i * width)
+        let nptr = packer_push_wstr(mut p, names[start + i])
+        let cptr = packer_push_opt_wstr(mut p, comments[start + i])
+        let _ = guest_wr_u64(slot, nptr)
+        let _ = guest_wr_u64(slot + 8u64, cptr)
+        if level == 1u32 { let _ = guest_wr_u32(slot + 16u64, flags[start + i]) }
+    }
+    match packer_finish(mut st, mut p) {
+        .Ok(base) => .Ok((base, count))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn rpl_pack_boots(
+    mut st: NetApi32BState,
+    rows: [RplBootRecord],
+    start: u64,
+    level: u32,
+    prefmaxlen: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let width = match rpl_boot_width(level) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let bytes = 0u64
+    let count = 0u64
+    for i in start..rows.len() {
+        let r = rows[i]
+        let .Some(b1) = checked_add64(width, wstr_bytes(r.boot_name)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let .Some(base) = checked_add64(b1, opt_wstr_bytes(r.boot_comment)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let needed = if level == 0u32 {
+            base
+        } else if level == 1u32 {
+            let .Some(v) = checked_add64(base, wstr_bytes(r.vendor_name)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            v
+        } else {
+            let .Some(v1) = checked_add64(base, wstr_bytes(r.vendor_name)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            let .Some(v2) = checked_add64(v1, wstr_bytes(r.bbc_file)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            v2
+        }
+        let .Some(next) = checked_add64(bytes, needed) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && count > 0u64 && next > prefmaxlen.to_u64() { break }
+        bytes = next
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u64)) }
+    let p = match packer_alloc(mut st, bytes, count * width) {
+        .Ok(pk) => pk
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..count {
+        let r = rows[start + i]
+        let slot = p.base + (i * width)
+        let _ = guest_wr_u64(slot, packer_push_wstr(mut p, r.boot_name))
+        let _ = guest_wr_u64(slot + 8u64, packer_push_opt_wstr(mut p, r.boot_comment))
+        if level >= 1u32 {
+            let _ = guest_wr_u32(slot + 16u64, r.flags)
+            let _ = guest_wr_u64(slot + 24u64, packer_push_wstr(mut p, r.vendor_name))
+        }
+        if level == 2u32 {
+            let _ = guest_wr_u64(slot + 32u64, packer_push_wstr(mut p, r.bbc_file))
+            let _ = guest_wr_u32(slot + 40u64, r.window_size)
+        }
+    }
+    match packer_finish(mut st, mut p) {
+        .Ok(base) => .Ok((base, count))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn rpl_pack_configs(
+    mut st: NetApi32BState,
+    rows: [RplConfigRecord],
+    start: u64,
+    level: u32,
+    prefmaxlen: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let width = match rpl_config_width(level) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let bytes = 0u64
+    let count = 0u64
+    for i in start..rows.len() {
+        let r = rows[i]
+        let needed = width + wstr_bytes(r.config_name) + opt_wstr_bytes(r.config_comment)
+        if level == 2u32 {
+            needed += wstr_bytes(r.boot_name)
+                + wstr_bytes(r.dir_name)
+                + wstr_bytes(r.dir_name2)
+                + opt_wstr_bytes(r.dir_name3)
+                + opt_wstr_bytes(r.dir_name4)
+                + wstr_bytes(r.fit_shared)
+                + wstr_bytes(r.fit_personal)
+        }
+        let .Some(next) = checked_add64(bytes, needed) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && count > 0u64 && next > prefmaxlen.to_u64() { break }
+        bytes = next
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u64)) }
+    let p = match packer_alloc(mut st, bytes, count * width) {
+        .Ok(pk) => pk
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..count {
+        let r = rows[start + i]
+        let slot = p.base + (i * width)
+        let _ = guest_wr_u64(slot, packer_push_wstr(mut p, r.config_name))
+        let _ = guest_wr_u64(slot + 8u64, packer_push_opt_wstr(mut p, r.config_comment))
+        if level >= 1u32 { let _ = guest_wr_u32(slot + 16u64, r.flags) }
+        if level == 2u32 {
+            let _ = guest_wr_u64(slot + 24u64, packer_push_wstr(mut p, r.boot_name))
+            let _ = guest_wr_u64(slot + 32u64, packer_push_wstr(mut p, r.dir_name))
+            let _ = guest_wr_u64(slot + 40u64, packer_push_wstr(mut p, r.dir_name2))
+            let _ = guest_wr_u64(slot + 48u64, packer_push_opt_wstr(mut p, r.dir_name3))
+            let _ = guest_wr_u64(slot + 56u64, packer_push_opt_wstr(mut p, r.dir_name4))
+            let _ = guest_wr_u64(slot + 64u64, packer_push_wstr(mut p, r.fit_shared))
+            let _ = guest_wr_u64(slot + 72u64, packer_push_wstr(mut p, r.fit_personal))
+        }
+    }
+    match packer_finish(mut st, mut p) {
+        .Ok(base) => .Ok((base, count))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn rpl_pack_profiles(
+    mut st: NetApi32BState,
+    rows: [RplProfileRecord],
+    start: u64,
+    level: u32,
+    prefmaxlen: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let width = match rpl_profile_width(level) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let bytes = 0u64
+    let count = 0u64
+    for i in start..rows.len() {
+        let r = rows[i]
+        let needed = width + wstr_bytes(r.profile_name) + opt_wstr_bytes(r.profile_comment)
+        if level == 2u32 {
+            needed += wstr_bytes(r.config_name)
+                + wstr_bytes(r.boot_name)
+                + wstr_bytes(r.fit_shared)
+                + wstr_bytes(r.fit_personal)
+        }
+        let .Some(next) = checked_add64(bytes, needed) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && count > 0u64 && next > prefmaxlen.to_u64() { break }
+        bytes = next
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u64)) }
+    let p = match packer_alloc(mut st, bytes, count * width) {
+        .Ok(pk) => pk
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..count {
+        let r = rows[start + i]
+        let slot = p.base + (i * width)
+        let _ = guest_wr_u64(slot, packer_push_wstr(mut p, r.profile_name))
+        let _ = guest_wr_u64(slot + 8u64, packer_push_opt_wstr(mut p, r.profile_comment))
+        if level >= 1u32 { let _ = guest_wr_u32(slot + 16u64, r.flags) }
+        if level == 2u32 {
+            let _ = guest_wr_u64(slot + 24u64, packer_push_wstr(mut p, r.config_name))
+            let _ = guest_wr_u64(slot + 32u64, packer_push_wstr(mut p, r.boot_name))
+            let _ = guest_wr_u64(slot + 40u64, packer_push_wstr(mut p, r.fit_shared))
+            let _ = guest_wr_u64(slot + 48u64, packer_push_wstr(mut p, r.fit_personal))
+        }
+    }
+    match packer_finish(mut st, mut p) {
+        .Ok(base) => .Ok((base, count))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn rpl_pack_wkstas(
+    mut st: NetApi32BState,
+    rows: [RplWkstaRecord],
+    start: u64,
+    level: u32,
+    prefmaxlen: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    let width = match rpl_wksta_width(level) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let bytes = 0u64
+    let count = 0u64
+    for i in start..rows.len() {
+        let r = rows[i]
+        let needed = width + wstr_bytes(r.wksta_name) + opt_wstr_bytes(r.wksta_comment)
+        if level >= 1u32 { needed += wstr_bytes(r.profile_name) }
+        if level == 2u32 {
+            needed += wstr_bytes(r.boot_name)
+                + wstr_bytes(r.fit_file)
+                + wstr_bytes(r.adapter_name)
+        }
+        let .Some(next) = checked_add64(bytes, needed) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        if prefmaxlen != MAX_PREFERRED_LENGTH && count > 0u64 && next > prefmaxlen.to_u64() { break }
+        bytes = next
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u64)) }
+    let p = match packer_alloc(mut st, bytes, count * width) {
+        .Ok(pk) => pk
+        .Err(e) => return .Err(e)
+    }
+    for i in 0u64..count {
+        let r = rows[start + i]
+        let slot = p.base + (i * width)
+        let _ = guest_wr_u64(slot, packer_push_wstr(mut p, r.wksta_name))
+        let _ = guest_wr_u64(slot + 8u64, packer_push_opt_wstr(mut p, r.wksta_comment))
+        if level >= 1u32 {
+            let _ = guest_wr_u32(slot + 16u64, r.flags)
+            let _ = guest_wr_u64(slot + 24u64, packer_push_wstr(mut p, r.profile_name))
+        }
+        if level == 2u32 {
+            let _ = guest_wr_u64(slot + 32u64, packer_push_wstr(mut p, r.boot_name))
+            let _ = guest_wr_u64(slot + 40u64, packer_push_wstr(mut p, r.fit_file))
+            let _ = guest_wr_u64(slot + 48u64, packer_push_wstr(mut p, r.adapter_name))
+            let _ = guest_wr_u32(slot + 56u64, r.tcpip_address)
+            let _ = guest_wr_u32(slot + 60u64, r.tcpip_subnet)
+            let _ = guest_wr_u32(slot + 64u64, r.tcpip_gateway)
+        }
+    }
+    match packer_finish(mut st, mut p) {
+        .Ok(base) => .Ok((base, count))
+        .Err(e) => .Err(e)
+    }
+}
