@@ -65,12 +65,11 @@ priv fn read_str_chunk(
 @overflow(wrap)
 priv fn exec_movs(
     mut cpu: x86_cpu.Cpu,
-    insn: x86_ir.DecodedInsn,
+    is_a32: bool,
+    rep: bool,
     elem_bytes: u64,
     ctx: InterpCtx,
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    let is_a32 = insn.addr_size_bits == 32u8
-    let rep = insn.is_rep() || insn.is_repne()
     let count = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
     if count == 0u64 {
         return
@@ -165,12 +164,11 @@ priv fn exec_movs(
 @overflow(wrap)
 priv fn exec_stos(
     mut cpu: x86_cpu.Cpu,
-    insn: x86_ir.DecodedInsn,
+    is_a32: bool,
+    rep: bool,
     elem_bytes: u64,
     ctx: InterpCtx,
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    let is_a32 = insn.addr_size_bits == 32u8
-    let rep = insn.is_rep() || insn.is_repne()
     let count = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
     if count == 0u64 {
         return
@@ -253,12 +251,11 @@ priv fn exec_stos(
 @overflow(wrap)
 priv fn exec_lods(
     mut cpu: x86_cpu.Cpu,
-    insn: x86_ir.DecodedInsn,
+    is_a32: bool,
+    rep: bool,
     elem_bytes: u64,
     ctx: InterpCtx,
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    let is_a32 = insn.addr_size_bits == 32u8
-    let rep = insn.is_rep() || insn.is_repne()
     let count = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
     if count == 0u64 {
         return
@@ -278,13 +275,12 @@ priv fn exec_lods(
 @overflow(wrap)
 priv fn exec_cmps(
     mut cpu: x86_cpu.Cpu,
-    insn: x86_ir.DecodedInsn,
+    is_a32: bool,
+    has_repe: bool,
+    has_repne: bool,
     elem_bytes: u64,
     ctx: InterpCtx,
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    let is_a32 = insn.addr_size_bits == 32u8
-    let has_repe = insn.is_rep()
-    let has_repne = insn.is_repne()
     let rep = has_repe || has_repne
     let rem = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
     if rep && rem == 0u64 {
@@ -423,13 +419,12 @@ priv fn exec_cmps(
 @overflow(wrap)
 priv fn exec_scas(
     mut cpu: x86_cpu.Cpu,
-    insn: x86_ir.DecodedInsn,
+    is_a32: bool,
+    has_repe: bool,
+    has_repne: bool,
     elem_bytes: u64,
     ctx: InterpCtx,
 ) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    let is_a32 = insn.addr_size_bits == 32u8
-    let has_repe = insn.is_rep()
-    let has_repne = insn.is_repne()
     let rep = has_repe || has_repne
     let rem = if rep { read_str_reg(cpu, x86_cpu.GPR_RCX, is_a32) } else { 1u64 }
     if rep && rem == 0u64 {
@@ -527,6 +522,41 @@ priv fn exec_scas(
     }
 }
 
+/// String operation family tags for `exec_string_raw`.
+pub const STR_OP_MOVS: u8 = 0u8
+pub const STR_OP_STOS: u8 = 1u8
+pub const STR_OP_LODS: u8 = 2u8
+pub const STR_OP_CMPS: u8 = 3u8
+pub const STR_OP_SCAS: u8 = 4u8
+
+/// Mode flag bits for `exec_string_raw`.
+pub const STR_FLAG_A32: u8 = 1u8 << 0u8
+pub const STR_FLAG_REP: u8 = 1u8 << 1u8
+pub const STR_FLAG_REPNE: u8 = 1u8 << 2u8
+
+/// Execute a pre-decoded string instruction (`STR_OP_*`) directly without a `DecodedInsn`.
+/// `flags` is a bitwise OR of `STR_FLAG_A32`, `STR_FLAG_REP`, and `STR_FLAG_REPNE`.
+pub fn exec_string_raw(
+    mut cpu: x86_cpu.Cpu,
+    op_kind: u8,
+    elem_bytes: u64,
+    flags: u8,
+    ctx: InterpCtx,
+) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let is_a32 = (flags & STR_FLAG_A32) != 0u8
+    let has_rep = (flags & STR_FLAG_REP) != 0u8
+    let has_repne = (flags & STR_FLAG_REPNE) != 0u8
+    let rep = has_rep || has_repne
+    match op_kind {
+        STR_OP_MOVS => exec_movs(mut cpu, is_a32, rep, elem_bytes, ctx)?
+        STR_OP_STOS => exec_stos(mut cpu, is_a32, rep, elem_bytes, ctx)?
+        STR_OP_LODS => exec_lods(mut cpu, is_a32, rep, elem_bytes, ctx)?
+        STR_OP_CMPS => exec_cmps(mut cpu, is_a32, has_rep, has_repne, elem_bytes, ctx)?
+        STR_OP_SCAS => exec_scas(mut cpu, is_a32, has_rep, has_repne, elem_bytes, ctx)?
+        _ => {}
+    }
+}
+
 /// Dispatch string instructions. Returns `true` if handled (SSE2 `movsd`/`cmpsd` with an
 /// `XMM` register operand return `false` so `exec_sse` can handle or reject them).
 pub fn exec_string(
@@ -534,38 +564,42 @@ pub fn exec_string(
     insn: x86_ir.DecodedInsn,
     ctx: InterpCtx,
 ) -> bool needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
-    match insn.mnemonic {
-        .Movsb => exec_movs(mut cpu, insn, 1u64, ctx)?
-        .Movsw => exec_movs(mut cpu, insn, 2u64, ctx)?
+    let sflags: u8 = (if insn.addr_size_bits == 32u8 { STR_FLAG_A32 } else { 0u8 })
+        | (if insn.is_rep() { STR_FLAG_REP } else { 0u8 })
+        | (if insn.is_repne() { STR_FLAG_REPNE } else { 0u8 })
+    let (op_kind, elem_bytes): (u8, u64) = match insn.mnemonic {
+        .Movsb => (STR_OP_MOVS, 1u64)
+        .Movsw => (STR_OP_MOVS, 2u64)
         .Movsd => {
             if insn.op(0).kind == .Reg || insn.op(1).kind == .Reg {
                 return false
             }
-            exec_movs(mut cpu, insn, 4u64, ctx)?
+            (STR_OP_MOVS, 4u64)
         }
-        .Movsq => exec_movs(mut cpu, insn, 8u64, ctx)?
-        .Stosb => exec_stos(mut cpu, insn, 1u64, ctx)?
-        .Stosw => exec_stos(mut cpu, insn, 2u64, ctx)?
-        .Stosd => exec_stos(mut cpu, insn, 4u64, ctx)?
-        .Stosq => exec_stos(mut cpu, insn, 8u64, ctx)?
-        .Lodsb => exec_lods(mut cpu, insn, 1u64, ctx)?
-        .Lodsw => exec_lods(mut cpu, insn, 2u64, ctx)?
-        .Lodsd => exec_lods(mut cpu, insn, 4u64, ctx)?
-        .Lodsq => exec_lods(mut cpu, insn, 8u64, ctx)?
-        .Cmpsb => exec_cmps(mut cpu, insn, 1u64, ctx)?
-        .Cmpsw => exec_cmps(mut cpu, insn, 2u64, ctx)?
+        .Movsq => (STR_OP_MOVS, 8u64)
+        .Stosb => (STR_OP_STOS, 1u64)
+        .Stosw => (STR_OP_STOS, 2u64)
+        .Stosd => (STR_OP_STOS, 4u64)
+        .Stosq => (STR_OP_STOS, 8u64)
+        .Lodsb => (STR_OP_LODS, 1u64)
+        .Lodsw => (STR_OP_LODS, 2u64)
+        .Lodsd => (STR_OP_LODS, 4u64)
+        .Lodsq => (STR_OP_LODS, 8u64)
+        .Cmpsb => (STR_OP_CMPS, 1u64)
+        .Cmpsw => (STR_OP_CMPS, 2u64)
         .Cmpsd => {
             if insn.op(0).kind == .Reg || insn.op(1).kind == .Reg {
                 return false
             }
-            exec_cmps(mut cpu, insn, 4u64, ctx)?
+            (STR_OP_CMPS, 4u64)
         }
-        .Cmpsq => exec_cmps(mut cpu, insn, 8u64, ctx)?
-        .Scasb => exec_scas(mut cpu, insn, 1u64, ctx)?
-        .Scasw => exec_scas(mut cpu, insn, 2u64, ctx)?
-        .Scasd => exec_scas(mut cpu, insn, 4u64, ctx)?
-        .Scasq => exec_scas(mut cpu, insn, 8u64, ctx)?
+        .Cmpsq => (STR_OP_CMPS, 8u64)
+        .Scasb => (STR_OP_SCAS, 1u64)
+        .Scasw => (STR_OP_SCAS, 2u64)
+        .Scasd => (STR_OP_SCAS, 4u64)
+        .Scasq => (STR_OP_SCAS, 8u64)
         _ => return false
     }
+    exec_string_raw(mut cpu, op_kind, elem_bytes, sflags, ctx)?
     true
 }

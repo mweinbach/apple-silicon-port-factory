@@ -1,0 +1,640 @@
+/// Shared pure-integer IEEE-754 binary16 / bfloat16 / binary32 / binary64 rounding,
+/// conversion, and scalar commit helpers for `x86_avx512`.
+///
+/// Performs zero host `FPCR` mutation and avoids double rounding via normalized
+/// 128-bit `(hi, lo)` significands, `x86_x87_sse.Fp80`, and exact sticky bits.
+namespace x86_avx512
+
+priv const F16_SIGN_MASK: u16 = 0x8000u16
+priv const F16_ABS_MASK: u16 = 0x7FFFu16
+priv const F16_EXP_MASK: u16 = 0x7C00u16
+priv const F16_FRAC_MASK: u16 = 0x03FFu16
+priv const F16_QNAN_BIT: u16 = 0x0200u16
+priv const F16_QNAN_INDEF: u16 = 0xFE00u16
+priv const F16_MAX_FINITE: u16 = 0x7BFFu16
+priv const F16_ONE: u16 = 0x3C00u16
+
+priv const F32_EXP_MASK: u32 = 0x7F80_0000u32
+priv const F32_FRAC_MASK: u32 = 0x007F_FFFFu32
+priv const F32_MAX_FINITE: u32 = 0x7F7F_FFFFu32
+priv const F32_ONE: u32 = 0x3F80_0000u32
+
+priv const F64_EXP_MASK: u64 = 0x7FF0_0000_0000_0000u64
+priv const F64_FRAC_MASK: u64 = 0x000F_FFFF_FFFF_FFFFu64
+priv const F64_MAX_FINITE: u64 = 0x7FEF_FFFF_FFFF_FFFFu64
+priv const F64_ONE: u64 = 0x3FF0_0000_0000_0000u64
+
+priv fn avx_mxcsr_um(mxcsr: u32) -> bool {
+    (mxcsr & x86_avx.MXCSR_UM) != 0u32
+}
+
+priv fn avx_mxcsr_with_rc(mxcsr: u32, rc: u8) -> u32 {
+    (mxcsr & (std.u32.MAX ^ x86_cpu.MXCSR_RC_MASK)) | ((rc & 3u8).to_u32() << x86_cpu.MXCSR_RC_SHIFT)
+}
+
+priv fn avx_should_round_up(sign: u8, lsb_odd: bool, rbit: bool, sticky: bool, rc: u8) -> bool {
+    match rc & 3u8 {
+        0u8 => rbit && (sticky || lsb_odd)
+        1u8 => sign != 0u8 && (rbit || sticky)
+        2u8 => sign == 0u8 && (rbit || sticky)
+        _ => false
+    }
+}
+
+priv fn avx_overflow_to_inf(sign: u8, rc: u8) -> bool {
+    match rc & 3u8 {
+        3u8 => false
+        1u8 => sign != 0u8
+        2u8 => sign == 0u8
+        _ => true
+    }
+}
+
+priv fn avx_sticky_u64(cond: bool) -> u64 {
+    if cond { 1u64 } else { 0u64 }
+}
+
+@overflow(wrap)
+priv fn avx_shr_sticky_128(hi: u64, lo: u64, shift: u64) -> (u64, u64) {
+    if shift == 0u64 {
+        (hi, lo)
+    } else if shift >= 128u64 {
+        (0u64, avx_sticky_u64(hi != 0u64 || lo != 0u64))
+    } else if shift >= 64u64 {
+        let s = shift - 64u64
+        let lost_hi = if s > 0u64 { (hi & ((1u64 << s) - 1u64)) != 0u64 } else { false }
+        (0u64, (hi >> s) | avx_sticky_u64(lo != 0u64 || lost_hi))
+    } else {
+        let lost_lo = (lo & ((1u64 << shift) - 1u64)) != 0u64
+        (hi >> shift, (hi << (64u64 - shift)) | (lo >> shift) | avx_sticky_u64(lost_lo))
+    }
+}
+
+priv fn f16_is_nan(h: u16) -> bool {
+    (h & F16_ABS_MASK) > F16_EXP_MASK
+}
+
+priv fn f16_is_snan(h: u16) -> bool {
+    f16_is_nan(h) && (h & F16_QNAN_BIT) == 0u16
+}
+
+priv fn f16_is_inf(h: u16) -> bool {
+    (h & F16_ABS_MASK) == F16_EXP_MASK
+}
+
+priv fn f16_is_zero(h: u16) -> bool {
+    (h & F16_ABS_MASK) == 0u16
+}
+
+priv fn f16_is_subnormal(h: u16) -> bool {
+    (h & F16_EXP_MASK) == 0u16 && (h & F16_FRAC_MASK) != 0u16
+}
+
+priv fn flush_daz16(h: u16, enabled: bool) -> (u16, bool) {
+    if f16_is_subnormal(h) {
+        if enabled { (h & F16_SIGN_MASK, false) } else { (h, true) }
+    } else {
+        (h, false)
+    }
+}
+
+priv fn f32_is_nan(bits: u32) -> bool {
+    (bits & x86_x87_sse.F32_ABS_MASK) > F32_EXP_MASK
+}
+
+priv fn f32_is_snan(bits: u32) -> bool {
+    f32_is_nan(bits) && (bits & x86_x87_sse.F32_QNAN_BIT) == 0u32
+}
+
+priv fn f32_is_inf(bits: u32) -> bool {
+    (bits & x86_x87_sse.F32_ABS_MASK) == F32_EXP_MASK
+}
+
+priv fn f32_is_zero(bits: u32) -> bool {
+    (bits & x86_x87_sse.F32_ABS_MASK) == 0u32
+}
+
+priv fn f64_is_nan(bits: u64) -> bool {
+    (bits & x86_x87_sse.F64_ABS_MASK) > F64_EXP_MASK
+}
+
+priv fn f64_is_snan(bits: u64) -> bool {
+    f64_is_nan(bits) && (bits & x86_x87_sse.F64_QNAN_BIT) == 0u64
+}
+
+priv fn f64_is_inf(bits: u64) -> bool {
+    (bits & x86_x87_sse.F64_ABS_MASK) == F64_EXP_MASK
+}
+
+priv fn f64_is_zero(bits: u64) -> bool {
+    (bits & x86_x87_sse.F64_ABS_MASK) == 0u64
+}
+
+/// Convert normalized `(sign, exp, hi, lo)` (bit 63 of `hi` set) directly to IEEE-754 `f16` bits.
+@overflow(wrap)
+priv fn round_parts_f16_flags(
+    sign: u8,
+    exp_in: i32,
+    hi: u64,
+    lo: u64,
+    rc: u8,
+    ftz: bool,
+    um: bool,
+    mut flags: u32,
+) -> u16 {
+    let exp = exp_in
+    let s = (sign & 1u8).to_u16() << 15
+    if exp < -14i32 {
+        if ftz && um {
+            flags |= x86_avx.MXCSR_UE | x86_avx.MXCSR_PE
+            return s
+        }
+        let sh = (-14i32 - exp).to_u64()
+        let (sub_hi, sub_lo) = avx_shr_sticky_128(hi, lo, sh)
+        let q = (sub_hi >> 53).to_u16()
+        let rem = sub_hi & ((1u64 << 53) - 1u64)
+        let rbit = (rem & (1u64 << 52)) != 0u64
+        let sticky = (rem & ((1u64 << 52) - 1u64)) != 0u64 || sub_lo != 0u64
+        if !um {
+            flags |= x86_avx.MXCSR_UE
+        }
+        if rbit || sticky {
+            flags |= x86_avx.MXCSR_UE | x86_avx.MXCSR_PE
+            if avx_should_round_up(sign, (q & 1u16) != 0u16, rbit, sticky, rc) {
+                q += 1u16
+            }
+        }
+        return s | q
+    }
+    let rem = hi & ((1u64 << 53) - 1u64)
+    let rbit = (rem & (1u64 << 52)) != 0u64
+    let sticky = (rem & ((1u64 << 52) - 1u64)) != 0u64 || lo != 0u64
+    let inexact = rbit || sticky
+    let q = (hi >> 53).to_u16()
+    if inexact && avx_should_round_up(sign, (q & 1u16) != 0u16, rbit, sticky, rc) {
+        q += 1u16
+        if q == 2048u16 {
+            q = 1024u16
+            exp += 1i32
+        }
+    }
+    if exp > 15i32 {
+        flags |= x86_avx.MXCSR_OE | x86_avx.MXCSR_PE
+        return s | (if avx_overflow_to_inf(sign, rc) { F16_EXP_MASK } else { F16_MAX_FINITE })
+    }
+    if inexact {
+        flags |= x86_avx.MXCSR_PE
+    }
+    s | ((exp + 15i32).to_u16() << 10) | (q & F16_FRAC_MASK)
+}
+
+/// Convert normalized `(sign, exp, hi, lo)` (bit 63 of `hi` set) directly to IEEE-754 `f32` bits.
+@overflow(wrap)
+priv fn round_parts_f32_flags(
+    sign: u8,
+    exp_in: i32,
+    hi: u64,
+    lo: u64,
+    rc: u8,
+    ftz: bool,
+    um: bool,
+    mut flags: u32,
+) -> u32 {
+    let exp = exp_in
+    let s = (sign & 1u8).to_u32() << 31
+    if exp < -126i32 {
+        if ftz && um {
+            flags |= x86_avx.MXCSR_UE | x86_avx.MXCSR_PE
+            return s
+        }
+        let sh = (-126i32 - exp).to_u64()
+        let (sub_hi, sub_lo) = avx_shr_sticky_128(hi, lo, sh)
+        let q = (sub_hi >> 40).to_u32()
+        let rem = sub_hi & ((1u64 << 40) - 1u64)
+        let rbit = (rem & (1u64 << 39)) != 0u64
+        let sticky = (rem & ((1u64 << 39) - 1u64)) != 0u64 || sub_lo != 0u64
+        if !um {
+            flags |= x86_avx.MXCSR_UE
+        }
+        if rbit || sticky {
+            flags |= x86_avx.MXCSR_UE | x86_avx.MXCSR_PE
+            if avx_should_round_up(sign, (q & 1u32) != 0u32, rbit, sticky, rc) {
+                q += 1u32
+            }
+        }
+        return s | q
+    }
+    let rem = hi & ((1u64 << 40) - 1u64)
+    let rbit = (rem & (1u64 << 39)) != 0u64
+    let sticky = (rem & ((1u64 << 39) - 1u64)) != 0u64 || lo != 0u64
+    let inexact = rbit || sticky
+    let q = (hi >> 40).to_u32()
+    if inexact && avx_should_round_up(sign, (q & 1u32) != 0u32, rbit, sticky, rc) {
+        q += 1u32
+        if q == (1u32 << 24) {
+            q >>= 1
+            exp += 1i32
+        }
+    }
+    if exp > 127i32 {
+        flags |= x86_avx.MXCSR_OE | x86_avx.MXCSR_PE
+        return s | (if avx_overflow_to_inf(sign, rc) { F32_EXP_MASK } else { F32_MAX_FINITE })
+    }
+    if inexact {
+        flags |= x86_avx.MXCSR_PE
+    }
+    s | ((exp + 127i32).to_u32() << 23) | (q & F32_FRAC_MASK)
+}
+
+/// Convert normalized `(sign, exp, hi, lo)` (bit 63 of `hi` set) directly to IEEE-754 `f64` bits.
+@overflow(wrap)
+priv fn round_parts_f64_flags(
+    sign: u8,
+    exp_in: i32,
+    hi: u64,
+    lo: u64,
+    rc: u8,
+    ftz: bool,
+    um: bool,
+    mut flags: u32,
+) -> u64 {
+    let exp = exp_in
+    let s = (sign & 1u8).to_u64() << 63
+    if exp < -1022i32 {
+        if ftz && um {
+            flags |= x86_avx.MXCSR_UE | x86_avx.MXCSR_PE
+            return s
+        }
+        let sh = (-1022i32 - exp).to_u64()
+        let (sub_hi, sub_lo) = avx_shr_sticky_128(hi, lo, sh)
+        let q = sub_hi >> 11
+        let rem = sub_hi & 0x7FFu64
+        let rbit = (rem & 0x400u64) != 0u64
+        let sticky = (rem & 0x3FFu64) != 0u64 || sub_lo != 0u64
+        if !um {
+            flags |= x86_avx.MXCSR_UE
+        }
+        if rbit || sticky {
+            flags |= x86_avx.MXCSR_UE | x86_avx.MXCSR_PE
+            if avx_should_round_up(sign, (q & 1u64) != 0u64, rbit, sticky, rc) {
+                q += 1u64
+            }
+        }
+        return s | q
+    }
+    let rem = hi & 0x7FFu64
+    let rbit = (rem & 0x400u64) != 0u64
+    let sticky = (rem & 0x3FFu64) != 0u64 || lo != 0u64
+    let inexact = rbit || sticky
+    let q = hi >> 11
+    if inexact && avx_should_round_up(sign, (q & 1u64) != 0u64, rbit, sticky, rc) {
+        q += 1u64
+        if q == (1u64 << 53) {
+            q >>= 1
+            exp += 1i32
+        }
+    }
+    if exp > 1023i32 {
+        flags |= x86_avx.MXCSR_OE | x86_avx.MXCSR_PE
+        return s | (if avx_overflow_to_inf(sign, rc) { F64_EXP_MASK } else { F64_MAX_FINITE })
+    }
+    if inexact {
+        flags |= x86_avx.MXCSR_PE
+    }
+    s | ((exp + 1023i32).to_u64() << 52) | (q & F64_FRAC_MASK)
+}
+
+@overflow(wrap)
+priv fn fp80_from_u64(v: u64) -> x86_x87_sse.Fp80 {
+    if v == 0u64 {
+        return x86_x87_sse.Fp80.zero(0u8)
+    }
+    let clz = v.leading_zeros()
+    x86_x87_sse.Fp80 { kind: .Finite, sign: 0u8, exp: 63i32 - clz.to_i32(), sig: v << clz }
+}
+
+@overflow(wrap)
+priv fn f16_to_fp80_raw(h: u16) -> (x86_x87_sse.Fp80, bool) {
+    let sign = (h >> 15).to_u8()
+    let exp = ((h >> 10) & 0x1Fu16).to_i32()
+    let frac = (h & F16_FRAC_MASK).to_u64()
+    if exp == 0x1Fi32 {
+        if frac == 0u64 {
+            (x86_x87_sse.Fp80.inf(sign), false)
+        } else {
+            (x86_x87_sse.Fp80 { kind: .Nan, sign, exp: 0i32, sig: x86_x87_sse.FP80_J_BIT | (frac << 53) }, false)
+        }
+    } else if exp == 0i32 {
+        if frac == 0u64 {
+            (x86_x87_sse.Fp80.zero(sign), false)
+        } else {
+            let shifted = frac << 53
+            let clz = shifted.leading_zeros()
+            (x86_x87_sse.Fp80 { kind: .Finite, sign, exp: -14i32 - clz.to_i32(), sig: shifted << clz }, true)
+        }
+    } else {
+        (x86_x87_sse.Fp80 { kind: .Finite, sign, exp: exp - 15i32, sig: x86_x87_sse.FP80_J_BIT | (frac << 53) }, false)
+    }
+}
+
+/// Losslessly widen IEEE-754 `f16` bits to `f32` bits, honoring `MXCSR.DAZ` and `DE` (AVX512-FP16).
+priv fn f16_to_f32_avx512(h_raw: u16, mxcsr: u32) -> (u32, u32) {
+    let (h, de) = flush_daz16(h_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    let (r, f) = x86_avx.f16_to_f32_mxcsr(h)
+    (r, f | (if de { x86_avx.MXCSR_DE } else { 0u32 }))
+}
+
+/// Losslessly widen IEEE-754 `f16` bits to `f64` bits, honoring `MXCSR.DAZ` and `DE`.
+@overflow(wrap)
+priv fn f16_to_f64_avx512(h_raw: u16, mxcsr: u32) -> (u64, u32) {
+    let (h, de) = flush_daz16(h_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    let sign = (h & F16_SIGN_MASK).to_u64() << 48
+    let exp = ((h >> 10) & 0x1Fu16).to_u64()
+    let mant = (h & F16_FRAC_MASK).to_u64()
+    if exp == 0u64 {
+        if mant == 0u64 {
+            return (sign, 0u32)
+        }
+        let lz = mant.leading_zeros()
+        let shift = lz - 53u64
+        let norm = (mant << shift) & 0x03FFu64
+        let f64_exp = 1009u64 - shift
+        return (sign | (f64_exp << 52) | (norm << 42), if de { x86_avx.MXCSR_DE } else { 0u32 })
+    }
+    if exp == 0x1Fu64 {
+        if mant == 0u64 {
+            return (sign | F64_EXP_MASK, 0u32)
+        }
+        let ie = if (mant & 0x0200u64) == 0u64 { x86_avx.MXCSR_IE } else { 0u32 }
+        return (sign | F64_EXP_MASK | x86_x87_sse.F64_QNAN_BIT | (mant << 42), ie)
+    }
+    (sign | ((exp + 1008u64) << 52) | (mant << 42), 0u32)
+}
+
+/// Lossless `f32 -> f64` conversion honoring `MXCSR.DAZ`, `DE`, and `IE`.
+@overflow(wrap)
+priv fn f32_to_f64_mxcsr(a_raw: u32, mxcsr: u32) -> (u64, u32) {
+    let a_fl = x86_x87_sse.flush_daz32(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f32_is_nan(a_fl) {
+        let ie = if f32_is_snan(a_fl) { x86_avx.MXCSR_IE } else { 0u32 }
+        let s = (a_fl & x86_x87_sse.F32_SIGN_MASK).to_u64() << 32
+        let payload = (a_fl & F32_FRAC_MASK).to_u64() << 29
+        return (s | F64_EXP_MASK | x86_x87_sse.F64_QNAN_BIT | payload, ie)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f32_bits_raw(a_fl)
+    let flags = if da { x86_avx.MXCSR_DE } else { 0u32 }
+    let dummy: u16 = 0u16
+    (pa.to_f64_bits(x86_cpu.X87_RC_RN, mut dummy), flags)
+}
+
+/// Single-rounding `f64 -> f32` conversion honoring `RC`, `DAZ`, `FTZ`, `UM`, and flags.
+@overflow(wrap)
+priv fn f64_to_f32_mxcsr(a_raw: u64, mxcsr: u32) -> (u32, u32) {
+    let a_fl = x86_x87_sse.flush_daz64(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f64_is_nan(a_fl) {
+        let ie = if f64_is_snan(a_fl) { x86_avx.MXCSR_IE } else { 0u32 }
+        let s = ((a_fl >> 32) & 0x8000_0000u64).to_u32()
+        let payload = ((a_fl & F64_FRAC_MASK) >> 29).to_u32()
+        return (s | F32_EXP_MASK | x86_x87_sse.F32_QNAN_BIT | payload, ie)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f64_bits_raw(a_fl)
+    let flags = if da { x86_avx.MXCSR_DE } else { 0u32 }
+    match pa.kind {
+        .Zero => (pa.sign.to_u32() << 31, 0u32)
+        .Inf => ((pa.sign.to_u32() << 31) | F32_EXP_MASK, 0u32)
+        .Finite => {
+            let r = round_parts_f32_flags(
+                pa.sign,
+                pa.exp,
+                pa.sig,
+                0u64,
+                x86_x87_sse.mxcsr_rc(mxcsr),
+                x86_x87_sse.mxcsr_ftz(mxcsr),
+                avx_mxcsr_um(mxcsr),
+                mut flags,
+            )
+            (r, flags)
+        }
+        _ => (x86_x87_sse.F32_QNAN_INDEF, x86_avx.MXCSR_IE)
+    }
+}
+
+/// Single-rounding `f64 -> f16` conversion honoring `RC`, `DAZ`, `FTZ`, `UM`, and flags.
+@overflow(wrap)
+priv fn f64_to_f16_mxcsr(a_raw: u64, mxcsr: u32) -> (u16, u32) {
+    let a_fl = x86_x87_sse.flush_daz64(a_raw, x86_x87_sse.mxcsr_daz(mxcsr))
+    if f64_is_nan(a_fl) {
+        let ie = if f64_is_snan(a_fl) { x86_avx.MXCSR_IE } else { 0u32 }
+        let s = ((a_fl >> 48) & 0x8000u64).to_u16()
+        let payload = ((a_fl & F64_FRAC_MASK) >> 42).to_u16()
+        return (s | F16_EXP_MASK | F16_QNAN_BIT | payload, ie)
+    }
+    let (pa, da) = x86_x87_sse.Fp80.from_f64_bits_raw(a_fl)
+    let flags = if da { x86_avx.MXCSR_DE } else { 0u32 }
+    match pa.kind {
+        .Zero => (pa.sign.to_u16() << 15, 0u32)
+        .Inf => ((pa.sign.to_u16() << 15) | F16_EXP_MASK, 0u32)
+        .Finite => {
+            let r = round_parts_f16_flags(
+                pa.sign,
+                pa.exp,
+                pa.sig,
+                0u64,
+                x86_x87_sse.mxcsr_rc(mxcsr),
+                x86_x87_sse.mxcsr_ftz(mxcsr),
+                avx_mxcsr_um(mxcsr),
+                mut flags,
+            )
+            (r, flags)
+        }
+        _ => (F16_QNAN_INDEF, x86_avx.MXCSR_IE)
+    }
+}
+
+/// `f32 -> bf16` (Intel SDM `VCVTNEPS2BF16`/`VCVTNE2PS2BF16`: DAZ, RNE, quiet NaN, no MXCSR flags).
+@overflow(wrap)
+priv fn f32_to_bf16_rne(bits: u32) -> u16 {
+    let exp = bits & F32_EXP_MASK
+    let frac = bits & F32_FRAC_MASK
+    if exp == F32_EXP_MASK {
+        if frac != 0u32 {
+            return (bits >> 16).to_u16() | 0x0040u16
+        }
+        return (bits >> 16).to_u16()
+    }
+    if exp == 0u32 {
+        return ((bits >> 16) & 0x8000u32).to_u16()
+    }
+    let bias = 0x7FFFu32 + ((bits >> 16) & 1u32)
+    ((bits + bias) >> 16).to_u16()
+}
+
+/// `bf16 -> f32` with denormal flushed to signed zero (Intel SDM `VDPBF16PS`).
+priv fn bf16_to_f32_daz(b: u16) -> u32 {
+    if (b & 0x7F80u16) == 0u16 {
+        (b & 0x8000u16).to_u32() << 16
+    } else {
+        b.to_u32() << 16
+    }
+}
+
+priv fn fp_i64_to_f16_mxcsr(v: i64, mxcsr: u32) -> (u16, u32) {
+    if v == 0i64 { return (0u16, 0u32) }
+    let p = x86_x87_sse.Fp80.from_i64(v)
+    let flags: u32 = 0u32
+    let r = round_parts_f16_flags(p.sign, p.exp, p.sig, 0u64, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+    (r, flags)
+}
+
+priv fn fp_u64_to_f16_mxcsr(v: u64, mxcsr: u32) -> (u16, u32) {
+    if v == 0u64 { return (0u16, 0u32) }
+    let p = fp80_from_u64(v)
+    let flags: u32 = 0u32
+    let r = round_parts_f16_flags(0u8, p.exp, p.sig, 0u64, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+    (r, flags)
+}
+
+priv fn fp_i64_to_f32_mxcsr(v: i64, mxcsr: u32) -> (u32, u32) {
+    if v == 0i64 { return (0u32, 0u32) }
+    let p = x86_x87_sse.Fp80.from_i64(v)
+    let flags: u32 = 0u32
+    let r = round_parts_f32_flags(p.sign, p.exp, p.sig, 0u64, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+    (r, flags)
+}
+
+priv fn fp_u64_to_f32_mxcsr(v: u64, mxcsr: u32) -> (u32, u32) {
+    if v == 0u64 { return (0u32, 0u32) }
+    let p = fp80_from_u64(v)
+    let flags: u32 = 0u32
+    let r = round_parts_f32_flags(0u8, p.exp, p.sig, 0u64, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+    (r, flags)
+}
+
+priv fn fp_i64_to_f64_mxcsr(v: i64, mxcsr: u32) -> (u64, u32) {
+    if v == 0i64 { return (0u64, 0u32) }
+    let p = x86_x87_sse.Fp80.from_i64(v)
+    let flags: u32 = 0u32
+    let r = round_parts_f64_flags(p.sign, p.exp, p.sig, 0u64, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+    (r, flags)
+}
+
+priv fn fp_u64_to_f64_mxcsr(v: u64, mxcsr: u32) -> (u64, u32) {
+    if v == 0u64 { return (0u64, 0u32) }
+    let p = fp80_from_u64(v)
+    let flags: u32 = 0u32
+    let r = round_parts_f64_flags(0u8, p.exp, p.sig, 0u64, x86_x87_sse.mxcsr_rc(mxcsr), false, true, mut flags)
+    (r, flags)
+}
+
+/// Convert `Fp80` to signed `bits`-bit integer (`16`, `32`, or `64`), returning indefinite
+/// (`1 << (bits - 1)`) and `MXCSR.IE` (without `PE`) on NaN, Inf, or out-of-range.
+priv fn fp80_to_sint_mxcsr(
+    pa: x86_x87_sse.Fp80,
+    da: bool,
+    bits: u32,
+    trunc: bool,
+    mxcsr: u32,
+) -> (u64, u32) {
+    let rc = if trunc { x86_cpu.MXCSR_RC_RZ } else { x86_x87_sse.mxcsr_rc(mxcsr) }
+    let sw: u16 = 0u16
+    let r = pa.to_int_bits(bits, rc, mut sw)
+    let flags: u32 = 0u32
+    if (sw & x86_cpu.X87_SW_IE) != 0u16 { flags |= x86_avx.MXCSR_IE }
+    if (sw & x86_cpu.X87_SW_PE) != 0u16 { flags |= x86_avx.MXCSR_PE }
+    if da && pa.kind != .Nan { flags |= x86_avx.MXCSR_DE }
+    (r, flags)
+}
+
+/// Convert `Fp80` to unsigned `bits`-bit integer (`16`, `32`, or `64`), returning indefinite
+/// (`(1 << bits) - 1`) and `MXCSR.IE` (without `PE`) on NaN, Inf, `< 0` after rounding, or overflow.
+@overflow(wrap)
+priv fn fp80_to_uint_mxcsr(
+    pa: x86_x87_sse.Fp80,
+    da: bool,
+    bits: u32,
+    trunc: bool,
+    mxcsr: u32,
+) -> (u64, u32) {
+    let indef: u64 = if bits == 64u32 { std.u64.MAX } else { (1u64 << bits.to_u64()) - 1u64 }
+    let de_flag: u32 = if da && pa.kind != .Nan { x86_avx.MXCSR_DE } else { 0u32 }
+    match pa.kind {
+        .Zero => (0u64, 0u32)
+        .Inf | .Nan | .Unsupported => (indef, x86_avx.MXCSR_IE)
+        .Finite => {
+            let rc = if trunc { x86_cpu.MXCSR_RC_RZ } else { x86_x87_sse.mxcsr_rc(mxcsr) }
+            let pe = false
+            let mag: u64 = 0u64
+            let overflow = false
+            if pa.exp < 0i32 {
+                pe = true
+                let rbit = pa.exp == -1i32 && (pa.sig >> 63) != 0u64
+                let sticky = if pa.exp == -1i32 { (pa.sig & x86_x87_sse.FP80_FRAC_MASK) != 0u64 } else { true }
+                if avx_should_round_up(pa.sign, false, rbit, sticky, rc) {
+                    mag = 1u64
+                }
+            } else if pa.exp >= 64i32 {
+                overflow = true
+            } else if pa.exp == 63i32 {
+                mag = pa.sig
+            } else {
+                let shift = (63i32 - pa.exp).to_u64()
+                let m = pa.sig >> shift
+                let frac = pa.sig & ((1u64 << shift) - 1u64)
+                if frac != 0u64 {
+                    pe = true
+                    let half = 1u64 << (shift - 1u64)
+                    let rbit = (frac & half) != 0u64
+                    let sticky = (frac & (half - 1u64)) != 0u64
+                    if avx_should_round_up(pa.sign, (m & 1u64) != 0u64, rbit, sticky, rc) {
+                        if m == std.u64.MAX {
+                            overflow = true
+                        } else {
+                            m += 1u64
+                        }
+                    }
+                }
+                mag = m
+            }
+            if overflow || (pa.sign != 0u8 && mag != 0u64) || mag > indef {
+                (indef, de_flag | x86_avx.MXCSR_IE)
+            } else {
+                (mag, de_flag | (if pe { x86_avx.MXCSR_PE } else { 0u32 }))
+            }
+        }
+    }
+}
+
+/// Write a masked scalar EVEX result into `zmm[dst]`, copying bits `127:eb*8` from `upper_src`
+/// and zeroing bits `511:128`.
+priv fn commit_scalar_vec(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    dst: u8,
+    eb: u64,
+    insn: x86_ir.DecodedInsn,
+    upper_src: Zmm,
+    lane0: u64,
+    mask: u64,
+) {
+    let out = upper_src
+    if (mask & 1u64) != 0u64 {
+        set_lane(mut out, eb, 0u64, lane0)
+    } else if is_zeroing(insn) {
+        set_lane(mut out, eb, 0u64, 0u64)
+    } else {
+        set_lane(mut out, eb, 0u64, get_lane(read_zmm(cpu, st, dst), eb, 0u64))
+    }
+    write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+}
+
+/// Compute qword-level activity bitmask from a byte-level mask (`vl` bytes).
+priv fn byte_mask_to_qword_mask(byte_mask: u64, vl: u64) -> u64 {
+    let qm: u64 = 0u64
+    let nq = vl >> 3
+    for q in 0u64..nq {
+        if ((byte_mask >> (q * 8u64)) & 0xFFu64) != 0u64 {
+            qm |= 1u64 << q
+        }
+    }
+    qm
+}

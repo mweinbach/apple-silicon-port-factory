@@ -418,6 +418,60 @@ priv fn exec_cvtfp2fp(
     true
 }
 
+@overflow(wrap)
+priv fn exec_sse4a_extrq(mut cpu: x86_cpu.Cpu, insn: x86_ir.DecodedInsn) -> bool {
+    let op0 = insn.op(0)
+    if op0.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let (len_raw, idx_raw): (u64, u64) = if insn.op_count == 3u8
+        && insn.op(1).kind == .Imm && insn.op(2).kind == .Imm
+    {
+        (insn.op(1).imm & 0x3Fu64, insn.op(2).imm & 0x3Fu64)
+    } else if insn.op_count == 2u8 && insn.op(1).kind == .Reg {
+        let .Some(s) = xmm16_index(insn.op(1).reg) else { return false }
+        let (s_lo, _) = cpu.xmm_get(s)
+        (s_lo & 0x3Fu64, (s_lo >> 8) & 0x3Fu64)
+    } else {
+        return false
+    }
+    let len_eff = if len_raw == 0u64 { 64u64 } else { len_raw }
+    let mask = if len_eff >= 64u64 { std.u64.MAX } else { (1u64 << len_eff) - 1u64 }
+    let (d_lo, d_hi) = cpu.xmm_get(d)
+    let out_lo = (d_lo >> idx_raw) & mask
+    cpu.xmm_set(d, out_lo, d_hi)
+    true
+}
+
+@overflow(wrap)
+priv fn exec_sse4a_insertq(mut cpu: x86_cpu.Cpu, insn: x86_ir.DecodedInsn) -> bool {
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    if op0.kind != .Reg || op1.kind != .Reg {
+        return false
+    }
+    let .Some(d) = xmm16_index(op0.reg) else { return false }
+    let .Some(s) = xmm16_index(op1.reg) else { return false }
+    let (s_lo, s_hi) = cpu.xmm_get(s)
+    let (len_raw, idx_raw): (u64, u64) = if insn.op_count == 4u8
+        && insn.op(2).kind == .Imm && insn.op(3).kind == .Imm
+    {
+        (insn.op(2).imm & 0x3Fu64, insn.op(3).imm & 0x3Fu64)
+    } else if insn.op_count == 2u8 {
+        (s_hi & 0x3Fu64, (s_hi >> 8) & 0x3Fu64)
+    } else {
+        return false
+    }
+    let len_eff = if len_raw == 0u64 { 64u64 } else { len_raw }
+    let mask = if len_eff >= 64u64 { std.u64.MAX } else { (1u64 << len_eff) - 1u64 }
+    let shifted_mask = mask << idx_raw
+    let (d_lo, d_hi) = cpu.xmm_get(d)
+    let out_lo = (d_lo & (std.u64.MAX ^ shifted_mask)) | ((s_lo & mask) << idx_raw)
+    cpu.xmm_set(d, out_lo, d_hi)
+    true
+}
+
 priv fn to_sse_step(ok: bool) -> SseStep {
     if ok { .Handled } else { .Unhandled }
 }
@@ -447,6 +501,16 @@ priv fn exec_sse_detail(
     match insn.mnemonic {
         .Movss => return to_sse_step(exec_mov_scalar(mut cpu, insn, false, next_ip, ctx)?)
         .Movsd => return to_sse_step(exec_mov_scalar(mut cpu, insn, true, next_ip, ctx)?)
+        .Movntss => {
+            if insn.op(0).kind != .Mem { return .Unhandled }
+            return to_sse_step(exec_mov_scalar(mut cpu, insn, false, next_ip, ctx)?)
+        }
+        .Movntsd => {
+            if insn.op(0).kind != .Mem { return .Unhandled }
+            return to_sse_step(exec_mov_scalar(mut cpu, insn, true, next_ip, ctx)?)
+        }
+        .Extrq => return to_sse_step(exec_sse4a_extrq(mut cpu, insn))
+        .Insertq => return to_sse_step(exec_sse4a_insertq(mut cpu, insn))
         .Movd => return to_sse_step(exec_movdq_scalar(mut cpu, insn, false, next_ip, ctx)?)
         .Movq => return to_sse_step(exec_movdq_scalar(mut cpu, insn, true, next_ip, ctx)?)
         .Addss => return to_sse_step(exec_scalar_arith(mut cpu, insn, 0u8, false, next_ip, ctx)?)

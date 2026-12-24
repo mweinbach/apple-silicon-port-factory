@@ -1169,3 +1169,54 @@ test "lse2 region registry validation generation handles recycling and capacity"
         let _ = lse2_patch_count()
     }
 }
+
+test "interp_arm64_run executes all 24 handlers and validates bounds" {
+    provide { GuestMemSys } {
+        let regs: [u64; 16] = [0u64; 16]
+        regs[0] = 0xFFFF_FFFF_0000_0010u64
+        regs[1] = 0xAAAA_BBBB_0000_0005u64
+        let toks: [u16; 4] = [0u16; 4]
+        let imms: [u64; 4] = [0u64; 4]
+
+        // Zero count is a no-op.
+        interp_arm64_run(mut regs, toks, imms, 0u64)?
+        assert regs[0] == 0xFFFF_FFFF_0000_0010u64
+
+        // Bounds checks reject short slices.
+        let short_regs: [u64; 8] = [0u64; 8]
+        assert (try interp_arm64_run(mut short_regs, toks, imms, 1u64)) is .Err(.InvalidLength)
+        assert (try interp_arm64_run(mut regs, toks, imms, 5u64)) is .Err(.InvalidLength)
+
+        // Guard handler IDs 24..31 are rejected before entering the asm table.
+        for bad in 24u16..32u16 {
+            toks[0] = bad << 8
+            assert (try interp_arm64_run(mut regs, toks, imms, 1u64)) is .Err(.InvalidArgument)
+        }
+
+        // Verify all 24 handlers (RR32, RR64, RI32, RI64 x {add, sub, and, orr, eor, mov}).
+        let a_init = 0xDEAD_BEEF_1234_5678u64
+        let b_init = 0xCAFE_BABE_00FF_0F0Fu64
+        for id in 0u16..INTERP_ARM64_HANDLER_COUNT {
+            regs[2] = a_init
+            regs[3] = b_init
+            toks[0] = (id << 8) | (3u16 << 4) | 2u16
+            imms[0] = b_init
+            interp_arm64_run(mut regs, toks, imms, 1u64)?
+            let is_64 = (id % 12u16) >= 6u16
+            let op = id % 6u16
+            let lhs = if is_64 { a_init } else { a_init & 0xFFFF_FFFFu64 }
+            let rhs = if is_64 { b_init } else { b_init & 0xFFFF_FFFFu64 }
+            let raw = match op {
+                0u16 => std.u64.wrapping_add(lhs, rhs)
+                1u16 => std.u64.wrapping_sub(lhs, rhs)
+                2u16 => lhs & rhs
+                3u16 => lhs | rhs
+                4u16 => lhs ^ rhs
+                _ => rhs
+            }
+            let want = if is_64 { raw } else { raw & 0xFFFF_FFFFu64 }
+            assert regs[2] == want
+            assert regs[3] == b_init
+        }
+    }
+}

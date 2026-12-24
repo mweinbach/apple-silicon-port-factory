@@ -1,0 +1,141 @@
+/// Fault-accurate EVEX VSIB gather and scatter execution (16 mnemonics).
+///
+/// Rejects `k0` or `EVEX.z = 1` (and `dst == index` for gathers) with `.Fault(.InvalidOpcode)`.
+/// Skips masked-off lanes without touching memory, clears each `k1[i]` bit as lane `i` completes
+/// (so earlier lanes commit and clear their mask bits if a later lane faults), zeroes upper
+/// unused destination elements on narrowing `qd`/`qps` gathers, and zeroes `k1` completely
+/// (including bits `63:lanes`) upon success per Intel SDM.
+namespace x86_avx512
+
+priv fn classify_gather_scatter(mn: x86_ir.Mnemonic) -> Option<(bool, u64, u64)> {
+    // Returns `(is_scatter, elem_bytes, idx_bytes)`.
+    match mn {
+        .Vpgatherdd | .Vgatherdps => .Some((false, 4u64, 4u64))
+        .Vpgatherdq | .Vgatherdpd => .Some((false, 8u64, 4u64))
+        .Vpgatherqd | .Vgatherqps => .Some((false, 4u64, 8u64))
+        .Vpgatherqq | .Vgatherqpd => .Some((false, 8u64, 8u64))
+        .Vpscatterdd | .Vscatterdps => .Some((true, 4u64, 4u64))
+        .Vpscatterdq | .Vscatterdpd => .Some((true, 8u64, 4u64))
+        .Vpscatterqd | .Vscatterqps => .Some((true, 4u64, 8u64))
+        .Vpscatterqq | .Vscatterqpd => .Some((true, 8u64, 8u64))
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+priv fn exec_evex_gather_scatter(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    insn: x86_ir.DecodedInsn,
+    cfg: Avx512Config,
+) -> Avx512StepResult needs { port_guest_mem.GuestMemSys } {
+    let .Some((is_scatter, eb, ib)) = classify_gather_scatter(insn.mnemonic) else {
+        return .Unimplemented
+    }
+    let ki = insn.opmask_index()
+    if ki == 0u8 || is_zeroing(insn) {
+        return .Fault(.InvalidOpcode)
+    }
+    let vec_op = if is_scatter { insn.op(1) } else { insn.op(0) }
+    let mem_op = if is_scatter { insn.op(0) } else { insn.op(1) }
+    if vec_op.kind != .Reg || mem_op.kind != .Mem {
+        return .Unimplemented
+    }
+    let .Some(vr) = vec_op.reg.simd_index() else { return .Fault(.InvalidOpcode) }
+    let mem = mem_op.mem
+    let .Some(ir) = mem.index.simd_index() else { return .Fault(.InvalidOpcode) }
+    if !is_scatter && vr == ir {
+        return .Fault(.InvalidOpcode)
+    }
+    if mem.scale != 0u8 && mem.scale != 1u8 && mem.scale != 2u8 && mem.scale != 4u8 && mem.scale != 8u8 {
+        return .Fault(.InvalidOpcode)
+    }
+    let vvl = vec_bytes_of(vec_op.reg)
+    let ivl = vec_bytes_of(mem.index)
+    if vvl == 0u64 || ivl == 0u64 {
+        return .Fault(.InvalidOpcode)
+    }
+    let lanes: u64 = if eb == 4u64 && ib == 8u64 {
+        // `v(p)gather/scatter qd/qps`: `xmm, vm64x` has 2 lanes (`ivl=16`),
+        // `xmm, vm64y` has 4 lanes (`ivl=32`), `ymm, vm64z` has 8 lanes (`ivl=64`).
+        let expected_vvl = if ivl == 64u64 { 32u64 } else { 16u64 }
+        if vvl != expected_vvl { return .Fault(.InvalidOpcode) }
+        ivl >> 3
+    } else if eb == 8u64 && ib == 4u64 {
+        // `v(p)gather/scatter dq/dpd`: `xmm, vm32x` (2), `ymm, vm32x` (4), `zmm, vm32y` (8).
+        let expected_ivl = if vvl == 64u64 { 32u64 } else { 16u64 }
+        if ivl != expected_ivl { return .Fault(.InvalidOpcode) }
+        vvl >> 3
+    } else {
+        if vvl != ivl { return .Fault(.InvalidOpcode) }
+        vvl / eb
+    }
+
+    let is_a32 = insn.addr_size_bits == 32u8
+    let base_val: u64 = 0u64
+    if !mem.base.is_none() {
+        if !mem.base.is_gpr() {
+            return .Fault(.InvalidOpcode)
+        }
+        if mem.base.bit_width() == 32u16 {
+            is_a32 = true
+        }
+        base_val = cpu.read_gpr(mem.base)
+    }
+    let scale: u64 = if mem.scale == 0u8 { 1u64 } else { mem.scale.to_u64() }
+    let disp: u64 = mem.disp.cast_unsigned()
+    let seg: u64 = match mem.seg {
+        .GS => if cfg.gs_base != 0u64 { cfg.gs_base } else { cpu.jx.teb }
+        .FS => cfg.fs_base
+        _ => 0u64
+    }
+
+    let idx_vec = read_zmm(cpu, st, ir)
+    let data_vec = read_zmm(cpu, st, vr)
+    let k_slot = ki.to_u64()
+    let cur_k = st.k[k_slot]
+    for i in 0u64..lanes {
+        if ((cur_k >> i) & 1u64) == 0u64 {
+            continue
+        }
+        let sidx: u64 = if ib == 4u64 {
+            idx_vec.get_u32(i).to_i32().to_i64().cast_unsigned()
+        } else {
+            idx_vec.get_u64(i)
+        }
+        let ea = base_val + disp + sidx * scale
+        if is_a32 {
+            ea &= 0xFFFF_FFFFu64
+        }
+        ea += seg
+        if is_scatter {
+            let val = get_lane(data_vec, eb, i)
+            mem_wr_elem(ea, eb, val, cfg.tso) catch {
+                e => {
+                    st.k[k_slot] = cur_k
+                    return .Fault(e)
+                }
+            }
+            cur_k &= std.u64.MAX ^ (1u64 << i)
+        } else {
+            let val = mem_rd_elem(ea, eb, cfg.tso) catch {
+                e => {
+                    st.k[k_slot] = cur_k
+                    write_zmm_vl(mut cpu, mut st, vr, vvl, data_vec)
+                    return .Fault(e)
+                }
+            }
+            set_lane(mut data_vec, eb, i, val)
+            cur_k &= std.u64.MAX ^ (1u64 << i)
+        }
+    }
+    if !is_scatter {
+        let total_slots = vvl / eb
+        for j in lanes..total_slots {
+            set_lane(mut data_vec, eb, j, 0u64)
+        }
+        write_zmm_vl(mut cpu, mut st, vr, vvl, data_vec)
+    }
+    st.k[k_slot] = 0u64
+    .Handled
+}

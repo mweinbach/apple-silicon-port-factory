@@ -236,9 +236,11 @@ pub fn decode(bytes: [u8], rip: u64) -> Result<ExtDecoded, DecodeError> {
 }
 
 /// Return `true` iff `b` is a baseline 1-byte x86-64 opcode (neither a legacy/REX
-/// prefix, nor `0x0F`, `0x62` EVEX, `0x8F` XOP/pop, `0x9B` fwait, `0xC4`/`0xC5` VEX,
-/// nor `0xD8..=0xDF` x87). Such instructions can delegate directly to `x86_decode_mini`
-/// without scanning prefixes twice or round-tripping through `ExtDecoded`.
+/// prefix, nor `0x0F`, `0x62` EVEX, `0x8F` XOP/pop, `0x9B` fwait, `0xC0`/`0xC1`/
+/// `0xD0..=0xD3` shift groups with `/6` `sal` alias, `0xC4`/`0xC5` VEX, `0xC6`/`0xC7`
+/// (`xabort`/`xbegin`), `0xCA`/`0xCB` (`retf`), `0xCF` (`iret*`), nor `0xD8..=0xDF`
+/// x87). Such instructions can delegate directly to `x86_decode_mini` without scanning
+/// prefixes twice or round-tripping through `ExtDecoded`.
 @inline
 priv fn is_baseline_single_byte(b: u8) -> bool {
     if (b >= 0x40u8 && b <= 0x4Fu8) || (b >= 0xD8u8 && b <= 0xDFu8) {
@@ -247,9 +249,23 @@ priv fn is_baseline_single_byte(b: u8) -> bool {
     match b {
         0x0Fu8 | 0x26u8 | 0x2Eu8 | 0x36u8 | 0x3Eu8
         | 0x62u8 | 0x64u8 | 0x65u8 | 0x66u8 | 0x67u8
-        | 0x8Fu8 | 0x9Bu8 | 0xC4u8 | 0xC5u8
+        | 0x8Fu8 | 0x9Bu8
+        | 0xC0u8 | 0xC1u8 | 0xC4u8 | 0xC5u8 | 0xC6u8 | 0xC7u8
+        | 0xCAu8 | 0xCBu8 | 0xCFu8
+        | 0xD0u8 | 0xD1u8 | 0xD2u8 | 0xD3u8
         | 0xF0u8 | 0xF2u8 | 0xF3u8 => false
         _ => true
+    }
+}
+
+priv fn should_handle_1b_ext(c: Cursor, op: u8) -> bool {
+    match op {
+        0xCAu8 | 0xCBu8 | 0xCFu8 => true
+        0xC6u8 | 0xC7u8 => (cur_peek(c) ?? 0u8) == 0xF8u8
+        0xC0u8 | 0xC1u8 | 0xD0u8 | 0xD1u8 | 0xD2u8 | 0xD3u8 => {
+            ((cur_peek(c) ?? 0u8) & 0x38u8) == 0x30u8
+        }
+        _ => false
     }
 }
 
@@ -308,6 +324,12 @@ priv fn decode_ir_slow(bytes: [u8], rip: u64) -> Result<x86_ir.DecodedInsn, Deco
     }
     if op >= 0xD8u8 && op <= 0xDFu8 {
         return match (try decode_x87(mut cur, pfx, op)) {
+            .Ok(ext) => ext.to_ir()
+            .Err(e) => .Err(e)
+        }
+    }
+    if should_handle_1b_ext(cur, op) {
+        return match (try decode_1b_ext(mut cur, pfx, op)) {
             .Ok(ext) => ext.to_ir()
             .Err(e) => .Err(e)
         }
@@ -468,6 +490,9 @@ priv fn decode_inner(bytes: [u8], rip: u64) -> ExtDecoded fails { DecodeError } 
     if op >= 0xD8u8 && op <= 0xDFu8 {
         return decode_x87(mut cur, pfx, op)?
     }
+    if should_handle_1b_ext(cur, op) {
+        return decode_1b_ext(mut cur, pfx, op)?
+    }
     if op == 0x0Fu8 {
         let op2 = cur_u8(mut cur)?
         if op2 == 0x38u8 {
@@ -518,6 +543,17 @@ priv fn cur_u8(mut c: Cursor) -> u8 fails { DecodeError } {
 
 priv fn cur_i8(mut c: Cursor) -> i64 fails { DecodeError } {
     cur_u8(mut c)?.to_i8().to_i64()
+}
+
+priv fn cur_u16_le(mut c: Cursor) -> u16 fails { DecodeError } {
+    cur_need(c, 2)?
+    let v = std.bytes.load_u16_le(c.data, c.pos)
+    c.pos += 2
+    v
+}
+
+priv fn cur_i16_le(mut c: Cursor) -> i64 fails { DecodeError } {
+    cur_u16_le(mut c)?.to_i16().to_i64()
 }
 
 priv fn cur_u32_le(mut c: Cursor) -> u32 fails { DecodeError } {
@@ -667,6 +703,7 @@ priv fn parse_vex_prefix(mut c: Cursor, mut p: Prefixes, saw_rex: bool, lead: u8
 priv const BIT_RAX: u16 = 1u16 << 0
 priv const BIT_RCX: u16 = 1u16 << 1
 priv const BIT_RDX: u16 = 1u16 << 2
+priv const BIT_RSP: u16 = 1u16 << 4
 priv const BIT_RDI: u16 = 1u16 << 7
 
 priv const FM_OSZAPC: u8 = x86_ir.FLAG_MASK_OSZAPC

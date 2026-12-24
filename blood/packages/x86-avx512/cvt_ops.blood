@@ -1,0 +1,456 @@
+/// EVEX packed & scalar floating-point / integer / BF16 / FP16 conversions
+/// (all 47 EVEX conversion + BF16 mnemonics from the core decoded set plus all 28
+/// AVX-512 FP16 conversion mnemonics = 75 mnemonics total).
+///
+/// Honors EVEX static rounding (`eff_mxcsr`), SAE (`commit_mxcsr`), `DAZ`/`FTZ`/`UM`,
+/// per-lane merge/zero masking, embedded broadcast, and architectural indefinite
+/// outputs on NaN/Inf/out-of-range (`1 << (bits - 1)` signed, `(1 << bits) - 1` unsigned).
+namespace x86_avx512
+
+// Conversion kind codes returned by `classify_packed_cvt`.
+priv const CVT_DQ2PS: u8 = 1u8
+priv const CVT_DQ2PD: u8 = 2u8
+priv const CVT_UDQ2PS: u8 = 3u8
+priv const CVT_UDQ2PD: u8 = 4u8
+priv const CVT_QQ2PS: u8 = 5u8
+priv const CVT_QQ2PD: u8 = 6u8
+priv const CVT_UQQ2PS: u8 = 7u8
+priv const CVT_UQQ2PD: u8 = 8u8
+priv const CVT_PS2DQ: u8 = 9u8
+priv const CVT_TPS2DQ: u8 = 10u8
+priv const CVT_PS2UDQ: u8 = 11u8
+priv const CVT_TPS2UDQ: u8 = 12u8
+priv const CVT_PS2QQ: u8 = 13u8
+priv const CVT_TPS2QQ: u8 = 14u8
+priv const CVT_PS2UQQ: u8 = 15u8
+priv const CVT_TPS2UQQ: u8 = 16u8
+priv const CVT_PD2DQ: u8 = 17u8
+priv const CVT_TPD2DQ: u8 = 18u8
+priv const CVT_PD2UDQ: u8 = 19u8
+priv const CVT_TPD2UDQ: u8 = 20u8
+priv const CVT_PD2QQ: u8 = 21u8
+priv const CVT_TPD2QQ: u8 = 22u8
+priv const CVT_PD2UQQ: u8 = 23u8
+priv const CVT_TPD2UQQ: u8 = 24u8
+priv const CVT_PS2PD: u8 = 25u8
+priv const CVT_PD2PS: u8 = 26u8
+priv const CVT_PH2PSX: u8 = 27u8
+priv const CVT_PH2PD: u8 = 28u8
+priv const CVT_PS2PHX: u8 = 29u8
+priv const CVT_PD2PH: u8 = 30u8
+priv const CVT_NEPS2BF16: u8 = 31u8
+priv const CVT_W2PH: u8 = 32u8
+priv const CVT_UW2PH: u8 = 33u8
+priv const CVT_DQ2PH: u8 = 34u8
+priv const CVT_UDQ2PH: u8 = 35u8
+priv const CVT_QQ2PH: u8 = 36u8
+priv const CVT_UQQ2PH: u8 = 37u8
+priv const CVT_PH2W: u8 = 38u8
+priv const CVT_TPH2W: u8 = 39u8
+priv const CVT_PH2UW: u8 = 40u8
+priv const CVT_TPH2UW: u8 = 41u8
+priv const CVT_PH2DQ: u8 = 42u8
+priv const CVT_TPH2DQ: u8 = 43u8
+priv const CVT_PH2UDQ: u8 = 44u8
+priv const CVT_TPH2UDQ: u8 = 45u8
+priv const CVT_PH2QQ: u8 = 46u8
+priv const CVT_TPH2QQ: u8 = 47u8
+priv const CVT_PH2UQQ: u8 = 48u8
+priv const CVT_TPH2UQQ: u8 = 49u8
+
+priv fn classify_packed_cvt(mn: x86_ir.Mnemonic) -> Option<(u8, u64, u64)> {
+    // Returns `(kind, src_elem_bytes, dst_elem_bytes)`.
+    match mn {
+        .Vcvtdq2ps => .Some((CVT_DQ2PS, 4u64, 4u64))
+        .Vcvtdq2pd => .Some((CVT_DQ2PD, 4u64, 8u64))
+        .Vcvtudq2ps => .Some((CVT_UDQ2PS, 4u64, 4u64))
+        .Vcvtudq2pd => .Some((CVT_UDQ2PD, 4u64, 8u64))
+        .Vcvtqq2ps => .Some((CVT_QQ2PS, 8u64, 4u64))
+        .Vcvtqq2pd => .Some((CVT_QQ2PD, 8u64, 8u64))
+        .Vcvtuqq2ps => .Some((CVT_UQQ2PS, 8u64, 4u64))
+        .Vcvtuqq2pd => .Some((CVT_UQQ2PD, 8u64, 8u64))
+        .Vcvtps2dq => .Some((CVT_PS2DQ, 4u64, 4u64))
+        .Vcvttps2dq => .Some((CVT_TPS2DQ, 4u64, 4u64))
+        .Vcvtps2udq => .Some((CVT_PS2UDQ, 4u64, 4u64))
+        .Vcvttps2udq => .Some((CVT_TPS2UDQ, 4u64, 4u64))
+        .Vcvtps2qq => .Some((CVT_PS2QQ, 4u64, 8u64))
+        .Vcvttps2qq => .Some((CVT_TPS2QQ, 4u64, 8u64))
+        .Vcvtps2uqq => .Some((CVT_PS2UQQ, 4u64, 8u64))
+        .Vcvttps2uqq => .Some((CVT_TPS2UQQ, 4u64, 8u64))
+        .Vcvtpd2dq => .Some((CVT_PD2DQ, 8u64, 4u64))
+        .Vcvttpd2dq => .Some((CVT_TPD2DQ, 8u64, 4u64))
+        .Vcvtpd2udq => .Some((CVT_PD2UDQ, 8u64, 4u64))
+        .Vcvttpd2udq => .Some((CVT_TPD2UDQ, 8u64, 4u64))
+        .Vcvtpd2qq => .Some((CVT_PD2QQ, 8u64, 8u64))
+        .Vcvttpd2qq => .Some((CVT_TPD2QQ, 8u64, 8u64))
+        .Vcvtpd2uqq => .Some((CVT_PD2UQQ, 8u64, 8u64))
+        .Vcvttpd2uqq => .Some((CVT_TPD2UQQ, 8u64, 8u64))
+        .Vcvtps2pd => .Some((CVT_PS2PD, 4u64, 8u64))
+        .Vcvtpd2ps => .Some((CVT_PD2PS, 8u64, 4u64))
+        .Vcvtph2psx => .Some((CVT_PH2PSX, 2u64, 4u64))
+        .Vcvtph2pd => .Some((CVT_PH2PD, 2u64, 8u64))
+        .Vcvtps2phx => .Some((CVT_PS2PHX, 4u64, 2u64))
+        .Vcvtpd2ph => .Some((CVT_PD2PH, 8u64, 2u64))
+        .Vcvtneps2bf16 => .Some((CVT_NEPS2BF16, 4u64, 2u64))
+        .Vcvtw2ph => .Some((CVT_W2PH, 2u64, 2u64))
+        .Vcvtuw2ph => .Some((CVT_UW2PH, 2u64, 2u64))
+        .Vcvtdq2ph => .Some((CVT_DQ2PH, 4u64, 2u64))
+        .Vcvtudq2ph => .Some((CVT_UDQ2PH, 4u64, 2u64))
+        .Vcvtqq2ph => .Some((CVT_QQ2PH, 8u64, 2u64))
+        .Vcvtuqq2ph => .Some((CVT_UQQ2PH, 8u64, 2u64))
+        .Vcvtph2w => .Some((CVT_PH2W, 2u64, 2u64))
+        .Vcvttph2w => .Some((CVT_TPH2W, 2u64, 2u64))
+        .Vcvtph2uw => .Some((CVT_PH2UW, 2u64, 2u64))
+        .Vcvttph2uw => .Some((CVT_TPH2UW, 2u64, 2u64))
+        .Vcvtph2dq => .Some((CVT_PH2DQ, 2u64, 4u64))
+        .Vcvttph2dq => .Some((CVT_TPH2DQ, 2u64, 4u64))
+        .Vcvtph2udq => .Some((CVT_PH2UDQ, 2u64, 4u64))
+        .Vcvttph2udq => .Some((CVT_TPH2UDQ, 2u64, 4u64))
+        .Vcvtph2qq => .Some((CVT_PH2QQ, 2u64, 8u64))
+        .Vcvttph2qq => .Some((CVT_TPH2QQ, 2u64, 8u64))
+        .Vcvtph2uqq => .Some((CVT_PH2UQQ, 2u64, 8u64))
+        .Vcvttph2uqq => .Some((CVT_TPH2UQQ, 2u64, 8u64))
+        _ => .None
+    }
+}
+
+priv fn eval_cvt_lane(kind: u8, raw: u64, mx: u32) -> (u64, u32) {
+    let daz = x86_x87_sse.mxcsr_daz(mx)
+    match kind {
+        CVT_DQ2PS => {
+            let (r, f) = fp_i64_to_f32_mxcsr(raw.to_u32().to_i32().to_i64(), mx)
+            (r.to_u64(), f)
+        }
+        CVT_DQ2PD => fp_i64_to_f64_mxcsr(raw.to_u32().to_i32().to_i64(), mx)
+        CVT_UDQ2PS => {
+            let (r, f) = fp_u64_to_f32_mxcsr(raw & 0xFFFF_FFFFu64, mx)
+            (r.to_u64(), f)
+        }
+        CVT_UDQ2PD => fp_u64_to_f64_mxcsr(raw & 0xFFFF_FFFFu64, mx)
+        CVT_QQ2PS => {
+            let (r, f) = fp_i64_to_f32_mxcsr(raw.cast_signed(), mx)
+            (r.to_u64(), f)
+        }
+        CVT_QQ2PD => fp_i64_to_f64_mxcsr(raw.cast_signed(), mx)
+        CVT_UQQ2PS => {
+            let (r, f) = fp_u64_to_f32_mxcsr(raw, mx)
+            (r.to_u64(), f)
+        }
+        CVT_UQQ2PD => fp_u64_to_f64_mxcsr(raw, mx)
+        CVT_PS2DQ | CVT_TPS2DQ | CVT_PS2UDQ | CVT_TPS2UDQ
+        | CVT_PS2QQ | CVT_TPS2QQ | CVT_PS2UQQ | CVT_TPS2UQQ => {
+            let fl = x86_x87_sse.flush_daz32(raw.to_u32(), daz)
+            let (pa, da) = x86_x87_sse.Fp80.from_f32_bits_raw(fl)
+            let trunc = kind == CVT_TPS2DQ || kind == CVT_TPS2UDQ || kind == CVT_TPS2QQ || kind == CVT_TPS2UQQ
+            let is_u = kind == CVT_PS2UDQ || kind == CVT_TPS2UDQ || kind == CVT_PS2UQQ || kind == CVT_TPS2UQQ
+            let bits: u32 = if kind >= CVT_PS2QQ { 64u32 } else { 32u32 }
+            if is_u { fp80_to_uint_mxcsr(pa, da, bits, trunc, mx) } else { fp80_to_sint_mxcsr(pa, da, bits, trunc, mx) }
+        }
+        CVT_PD2DQ | CVT_TPD2DQ | CVT_PD2UDQ | CVT_TPD2UDQ
+        | CVT_PD2QQ | CVT_TPD2QQ | CVT_PD2UQQ | CVT_TPD2UQQ => {
+            let fl = x86_x87_sse.flush_daz64(raw, daz)
+            let (pa, da) = x86_x87_sse.Fp80.from_f64_bits_raw(fl)
+            let trunc = kind == CVT_TPD2DQ || kind == CVT_TPD2UDQ || kind == CVT_TPD2QQ || kind == CVT_TPD2UQQ
+            let is_u = kind == CVT_PD2UDQ || kind == CVT_TPD2UDQ || kind == CVT_PD2UQQ || kind == CVT_TPD2UQQ
+            let bits: u32 = if kind >= CVT_PD2QQ { 64u32 } else { 32u32 }
+            if is_u { fp80_to_uint_mxcsr(pa, da, bits, trunc, mx) } else { fp80_to_sint_mxcsr(pa, da, bits, trunc, mx) }
+        }
+        CVT_PS2PD => f32_to_f64_mxcsr(raw.to_u32(), mx)
+        CVT_PD2PS => {
+            let (r, f) = f64_to_f32_mxcsr(raw, mx)
+            (r.to_u64(), f)
+        }
+        CVT_PH2PSX => {
+            let (r, f) = f16_to_f32_avx512(raw.to_u16(), mx)
+            (r.to_u64(), f)
+        }
+        CVT_PH2PD => f16_to_f64_avx512(raw.to_u16(), mx)
+        CVT_PS2PHX => {
+            let (r, f) = x86_avx.f32_to_f16_mxcsr(raw.to_u32(), 0x04u8, mx)
+            (r.to_u64(), f)
+        }
+        CVT_PD2PH => {
+            let (r, f) = f64_to_f16_mxcsr(raw, mx)
+            (r.to_u64(), f)
+        }
+        CVT_NEPS2BF16 => (f32_to_bf16_rne(raw.to_u32()).to_u64(), 0u32)
+        CVT_W2PH => {
+            let (r, f) = fp_i64_to_f16_mxcsr(raw.to_u16().to_i16().to_i64(), mx)
+            (r.to_u64(), f)
+        }
+        CVT_UW2PH => {
+            let (r, f) = fp_u64_to_f16_mxcsr(raw & 0xFFFFu64, mx)
+            (r.to_u64(), f)
+        }
+        CVT_DQ2PH => {
+            let (r, f) = fp_i64_to_f16_mxcsr(raw.to_u32().to_i32().to_i64(), mx)
+            (r.to_u64(), f)
+        }
+        CVT_UDQ2PH => {
+            let (r, f) = fp_u64_to_f16_mxcsr(raw & 0xFFFF_FFFFu64, mx)
+            (r.to_u64(), f)
+        }
+        CVT_QQ2PH => {
+            let (r, f) = fp_i64_to_f16_mxcsr(raw.cast_signed(), mx)
+            (r.to_u64(), f)
+        }
+        CVT_UQQ2PH => {
+            let (r, f) = fp_u64_to_f16_mxcsr(raw, mx)
+            (r.to_u64(), f)
+        }
+        _ => {
+            let (fl, de) = flush_daz16(raw.to_u16(), daz)
+            let (pa, _) = f16_to_fp80_raw(fl)
+            let trunc = kind == CVT_TPH2W || kind == CVT_TPH2UW || kind == CVT_TPH2DQ || kind == CVT_TPH2UDQ || kind == CVT_TPH2QQ || kind == CVT_TPH2UQQ
+            let is_u = kind == CVT_PH2UW || kind == CVT_TPH2UW || kind == CVT_PH2UDQ || kind == CVT_TPH2UDQ || kind == CVT_PH2UQQ || kind == CVT_TPH2UQQ
+            let bits: u32 = if kind <= CVT_TPH2UW { 16u32 } else if kind <= CVT_TPH2UDQ { 32u32 } else { 64u32 }
+            if is_u { fp80_to_uint_mxcsr(pa, de, bits, trunc, mx) } else { fp80_to_sint_mxcsr(pa, de, bits, trunc, mx) }
+        }
+    }
+}
+
+priv fn narrow_src_vl(insn: x86_ir.DecodedInsn, op1: x86_ir.Operand, dvl: u64) -> u64 {
+    if op1.kind == .Reg {
+        vec_bytes_of(op1.reg)
+    } else if !is_broadcast(insn) && op1.mem.size_bytes != 0u8 {
+        op1.mem.size_bytes.to_u64()
+    } else if dvl == 32u64 {
+        64u64
+    } else if insn.op_size_bits == 512u16 {
+        64u64
+    } else if insn.op_size_bits == 256u16 {
+        32u64
+    } else {
+        16u64
+    }
+}
+
+priv fn dpbf16_lane(d_raw: u32, s1_raw: u32, s2_raw: u32) -> u32 {
+    let mx_rn = x86_cpu.MXCSR_DEFAULT
+    let mx_ftz = x86_cpu.MXCSR_DEFAULT | x86_cpu.MXCSR_FTZ_BIT | x86_cpu.MXCSR_DAZ_BIT
+    let (a0, _) = f32_to_f64_mxcsr(bf16_to_f32_daz(s1_raw.to_u16()), mx_rn)
+    let (a1, _) = f32_to_f64_mxcsr(bf16_to_f32_daz((s1_raw >> 16).to_u16()), mx_rn)
+    let (b0, _) = f32_to_f64_mxcsr(bf16_to_f32_daz(s2_raw.to_u16()), mx_rn)
+    let (b1, _) = f32_to_f64_mxcsr(bf16_to_f32_daz((s2_raw >> 16).to_u16()), mx_rn)
+    let (c, _) = f32_to_f64_mxcsr(x86_x87_sse.flush_daz32(d_raw, true), mx_rn)
+    let (p0, _) = x86_avx.fp_bin64_mxcsr(2u8, a0, b0, mx_rn)
+    let (p1, _) = x86_avx.fp_bin64_mxcsr(2u8, a1, b1, mx_rn)
+    // Order finite addends by descending magnitude so large cancellations keep the third term.
+    let x0 = c
+    let x1 = p0
+    let x2 = p1
+    if !f64_is_nan(x0) && !f64_is_nan(x1) && !f64_is_nan(x2)
+        && !f64_is_inf(x0) && !f64_is_inf(x1) && !f64_is_inf(x2) {
+        if (x1 & x86_x87_sse.F64_ABS_MASK) > (x0 & x86_x87_sse.F64_ABS_MASK) {
+            let t = x0
+            x0 = x1
+            x1 = t
+        }
+        if (x2 & x86_x87_sse.F64_ABS_MASK) > (x0 & x86_x87_sse.F64_ABS_MASK) {
+            let t = x0
+            x0 = x2
+            x2 = t
+        }
+        if (x2 & x86_x87_sse.F64_ABS_MASK) > (x1 & x86_x87_sse.F64_ABS_MASK) {
+            let t = x1
+            x1 = x2
+            x2 = t
+        }
+    }
+    let (t01, _) = x86_avx.fp_bin64_mxcsr(0u8, x0, x1, mx_rn)
+    let (sum, _) = x86_avx.fp_bin64_mxcsr(0u8, t01, x2, mx_rn)
+    let (out, _) = f64_to_f32_mxcsr(sum, mx_ftz)
+    out
+}
+
+priv fn exec_evex_cvt(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: Avx512Config,
+) -> Avx512StepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    let op0 = insn.op(0)
+    let op1 = insn.op(1)
+    let op2 = insn.op(2)
+    let mx = eff_mxcsr(cpu, insn)
+
+    if classify_packed_cvt(mn) is .Some((kind, seb, deb)) {
+        if op0.kind != .Reg { return .Unimplemented }
+        let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+        let dvl = vec_bytes_of(op0.reg)
+        if dvl == 0u64 { return .Unimplemented }
+        let narrow = seb > deb
+        let svl = if narrow { narrow_src_vl(insn, op1, dvl) } else { (dvl / deb) * seb }
+        if svl == 0u64 { return .Unimplemented }
+        let lanes = svl / seb
+        let mask = op_mask_raw(st, insn)
+        let src = load_vec_src(cpu, st, insn, 1, svl, seb, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+        let out = Zmm.zero()
+        let flags: u32 = 0u32
+        for i in 0u64..lanes {
+            if ((mask >> i) & 1u64) == 0u64 { continue }
+            let (r, f) = eval_cvt_lane(kind, get_lane(src, seb, i), mx)
+            set_lane(mut out, deb, i, r)
+            flags |= f
+        }
+        commit_mxcsr(mut cpu, insn, flags)
+        let prev = read_zmm(cpu, st, dst)
+        let merged = mask_merge(prev, out, deb, lanes, mask, is_zeroing(insn))
+        write_zmm_vl(mut cpu, mut st, dst, dvl, merged)
+        return .Handled
+    }
+
+    match mn {
+        // `vcvtne2ps2bf16 dst{k}{z}, s1, s2/m/m32bcst` (`s2` -> lower half, `s1` -> upper half)
+        .Vcvtne2ps2bf16 => {
+            if op0.kind != .Reg || op1.kind != .Reg { return .Unimplemented }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let half = vl >> 2
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2_mask = mask & lane_count_mask(half)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, 4u64, s2_mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = Zmm.zero()
+            for i in 0u64..half {
+                if ((mask >> i) & 1u64) != 0u64 {
+                    out.set_u16(i, f32_to_bf16_rne(s2.get_u32(i)))
+                }
+                if ((mask >> (half + i)) & 1u64) != 0u64 {
+                    out.set_u16(half + i, f32_to_bf16_rne(s1.get_u32(i)))
+                }
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, 2u64, insn, out)
+            .Handled
+        }
+        // `vdpbf16ps dst{k}{z}, s1, s2/m/m32bcst`
+        .Vdpbf16ps => {
+            if op0.kind != .Reg || op1.kind != .Reg { return .Unimplemented }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            let lanes = vl >> 2
+            let mask = op_mask_raw(st, insn)
+            let d0 = read_zmm(cpu, st, dst)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, 4u64, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = Zmm.zero()
+            for i in 0u64..lanes {
+                if ((mask >> i) & 1u64) == 0u64 { continue }
+                out.set_u32(i, dpbf16_lane(d0.get_u32(i), s1.get_u32(i), s2.get_u32(i)))
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, 4u64, insn, out)
+            .Handled
+        }
+        // Scalar float <-> float (`xmm{k}{z}, xmm, xmm/m`)
+        .Vcvtss2sd | .Vcvtsd2ss | .Vcvtsh2ss | .Vcvtsh2sd | .Vcvtss2sh | .Vcvtsd2sh => {
+            if op0.kind != .Reg || op1.kind != .Reg { return .Unimplemented }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let (kind, seb, deb): (u8, u64, u64) = match mn {
+                .Vcvtss2sd => (CVT_PS2PD, 4u64, 8u64)
+                .Vcvtsd2ss => (CVT_PD2PS, 8u64, 4u64)
+                .Vcvtsh2ss => (CVT_PH2PSX, 2u64, 4u64)
+                .Vcvtsh2sd => (CVT_PH2PD, 2u64, 8u64)
+                .Vcvtss2sh => (CVT_PS2PHX, 4u64, 2u64)
+                _ => (CVT_PD2PH, 8u64, 2u64)
+            }
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, seb, seb, mask & 1u64, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let lane0: u64 = 0u64
+            if (mask & 1u64) != 0u64 {
+                let (r, f) = eval_cvt_lane(kind, get_lane(s2, seb, 0u64), mx)
+                lane0 = r
+                commit_mxcsr(mut cpu, insn, f)
+            }
+            commit_scalar_vec(mut cpu, mut st, dst, deb, insn, s1, lane0, mask)
+            .Handled
+        }
+        // Scalar int -> float (`xmm, xmm, r/m32|64`, unmasked)
+        .Vcvtsi2ss | .Vcvtsi2sd | .Vcvtsi2sh | .Vcvtusi2ss | .Vcvtusi2sd | .Vcvtusi2sh => {
+            if op0.kind != .Reg || op1.kind != .Reg { return .Unimplemented }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let is_u = mn == .Vcvtusi2ss || mn == .Vcvtusi2sd || mn == .Vcvtusi2sh
+            let is_64 = if op2.kind == .Reg {
+                op2.reg.bit_width() == 64u16
+            } else if op2.kind == .Mem {
+                op2.mem.size_bytes == 8u8 || insn.op_size_bits == 64u16
+            } else {
+                return .Unimplemented
+            }
+            let raw: u64 = if op2.kind == .Reg {
+                cpu.read_gpr(op2.reg)
+            } else {
+                mem_rd_elem(eff_addr(cpu, insn, 2, next_ip, cfg), if is_64 { 8u64 } else { 4u64 }, cfg.tso) catch { e => return .Fault(e) }
+            }
+            let (kind, deb): (u8, u64) = match (mn, is_64) {
+                (.Vcvtsi2ss, false) => (CVT_DQ2PS, 4u64)
+                (.Vcvtsi2ss, true) => (CVT_QQ2PS, 4u64)
+                (.Vcvtsi2sd, false) => (CVT_DQ2PD, 8u64)
+                (.Vcvtsi2sd, true) => (CVT_QQ2PD, 8u64)
+                (.Vcvtsi2sh, false) => (CVT_DQ2PH, 2u64)
+                (.Vcvtsi2sh, true) => (CVT_QQ2PH, 2u64)
+                (.Vcvtusi2ss, false) => (CVT_UDQ2PS, 4u64)
+                (.Vcvtusi2ss, true) => (CVT_UQQ2PS, 4u64)
+                (.Vcvtusi2sd, false) => (CVT_UDQ2PD, 8u64)
+                (.Vcvtusi2sd, true) => (CVT_UQQ2PD, 8u64)
+                (.Vcvtusi2sh, false) => (CVT_UDQ2PH, 2u64)
+                _ => (if is_u { CVT_UQQ2PH } else { CVT_QQ2PH }, 2u64)
+            }
+            let (r, f) = eval_cvt_lane(kind, if is_64 { raw } else { raw & 0xFFFF_FFFFu64 }, mx)
+            commit_mxcsr(mut cpu, insn, f)
+            let out = read_zmm(cpu, st, s1i)
+            set_lane(mut out, deb, 0u64, r)
+            write_zmm_vl(mut cpu, mut st, dst, 16u64, out)
+            .Handled
+        }
+        // Scalar float -> int (`r32|64, xmm/m`, unmasked)
+        .Vcvtss2si | .Vcvttss2si | .Vcvtsd2si | .Vcvttsd2si | .Vcvtsh2si | .Vcvttsh2si
+        | .Vcvtss2usi | .Vcvttss2usi | .Vcvtsd2usi | .Vcvttsd2usi | .Vcvtsh2usi | .Vcvttsh2usi => {
+            if op0.kind != .Reg || !op0.reg.is_gpr() { return .Unimplemented }
+            let is_64 = op0.reg.bit_width() == 64u16
+            let seb: u64 = match mn {
+                .Vcvtsh2si | .Vcvttsh2si | .Vcvtsh2usi | .Vcvttsh2usi => 2u64
+                .Vcvtsd2si | .Vcvttsd2si | .Vcvtsd2usi | .Vcvttsd2usi => 8u64
+                _ => 4u64
+            }
+            let src = load_vec_src(cpu, st, insn, 1, seb, seb, 1u64, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let kind: u8 = match (mn, is_64) {
+                (.Vcvtss2si, false) => CVT_PS2DQ
+                (.Vcvtss2si, true) => CVT_PS2QQ
+                (.Vcvttss2si, false) => CVT_TPS2DQ
+                (.Vcvttss2si, true) => CVT_TPS2QQ
+                (.Vcvtsd2si, false) => CVT_PD2DQ
+                (.Vcvtsd2si, true) => CVT_PD2QQ
+                (.Vcvttsd2si, false) => CVT_TPD2DQ
+                (.Vcvttsd2si, true) => CVT_TPD2QQ
+                (.Vcvtsh2si, false) => CVT_PH2DQ
+                (.Vcvtsh2si, true) => CVT_PH2QQ
+                (.Vcvttsh2si, false) => CVT_TPH2DQ
+                (.Vcvttsh2si, true) => CVT_TPH2QQ
+                (.Vcvtss2usi, false) => CVT_PS2UDQ
+                (.Vcvtss2usi, true) => CVT_PS2UQQ
+                (.Vcvttss2usi, false) => CVT_TPS2UDQ
+                (.Vcvttss2usi, true) => CVT_TPS2UQQ
+                (.Vcvtsd2usi, false) => CVT_PD2UDQ
+                (.Vcvtsd2usi, true) => CVT_PD2UQQ
+                (.Vcvttsd2usi, false) => CVT_TPD2UDQ
+                (.Vcvttsd2usi, true) => CVT_TPD2UQQ
+                (.Vcvtsh2usi, false) => CVT_PH2UDQ
+                (.Vcvtsh2usi, true) => CVT_PH2UQQ
+                (.Vcvttsh2usi, false) => CVT_TPH2UDQ
+                _ => CVT_TPH2UQQ
+            }
+            let (r, f) = eval_cvt_lane(kind, get_lane(src, seb, 0u64), mx)
+            commit_mxcsr(mut cpu, insn, f)
+            cpu.write_gpr(op0.reg, r)
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}

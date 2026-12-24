@@ -895,14 +895,134 @@ priv fn decode_vex_maskmov(
     finish(c, pfx, v, d)?
 }
 
+priv fn cmpccxadd_mnemonic(cc: u8) -> x86_ir.Mnemonic {
+    match cc {
+        0u8 => .Cmpoxadd
+        1u8 => .Cmpnoxadd
+        2u8 => .Cmpbxadd
+        3u8 => .Cmpnbxadd
+        4u8 => .Cmpzxadd
+        5u8 => .Cmpnzxadd
+        6u8 => .Cmpbexadd
+        7u8 => .Cmpnbexadd
+        8u8 => .Cmpsxadd
+        9u8 => .Cmpnsxadd
+        10u8 => .Cmppxadd
+        11u8 => .Cmpnpxadd
+        12u8 => .Cmplxadd
+        13u8 => .Cmpnlxadd
+        14u8 => .Cmplexadd
+        _ => .Cmpnlexadd
+    }
+}
+
+priv fn decode_vex_map2_other_pp(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    let pp = v.vex_pp
+    let l = v.vex_l
+    match op {
+        0x50u8 | 0x51u8 => {
+            req_w0(c.rip, v)?
+            let sat = op == 0x51u8
+            let mn: x86_ir.Mnemonic = match (pp, sat) {
+                (0u8, false) => .Vpdpbuud
+                (0u8, true) => .Vpdpbuuds
+                (2u8, false) => .Vpdpbsud
+                (2u8, true) => .Vpdpbsuds
+                (3u8, false) => .Vpdpbssd
+                _ => .Vpdpbssds
+            }
+            v_rvrm_same(mut c, pfx, v, mn)?
+        }
+        0x72u8 => {
+            if pp != 2u8 { fail vex_fail(c.rip, pfx, v, op) }
+            req_w0(c.rip, v)?
+            v_rm2(mut c, pfx, v, .Vcvtneps2bf16, 0u8, l, vec_bytes(l), false, 0u8)?
+        }
+        0xB0u8 => {
+            req_w0(c.rip, v)?
+            let mn: x86_ir.Mnemonic = match pp {
+                0u8 => .Vcvtneoph2ps
+                2u8 => .Vcvtneebf162ps
+                _ => .Vcvtneobf162ps
+            }
+            v_mem_only_2(mut c, pfx, v, mn, l, vec_bytes(l), false)?
+        }
+        0xB1u8 => {
+            if pp != 2u8 { fail vex_fail(c.rip, pfx, v, op) }
+            req_w0(c.rip, v)?
+            v_mem_only_2(mut c, pfx, v, .Vbcstnebf162ps, l, 2u8, false)?
+        }
+        0xCBu8 | 0xCCu8 | 0xCDu8 => {
+            if pp != 3u8 { fail vex_fail(c.rip, pfx, v, op) }
+            req_w0(c.rip, v)?
+            req_l1(c.rip, v)?
+            if op != 0xCBu8 { req_v0(c.rip, v)? }
+            let m = decode_modrm(mut c, pfx)?
+            if m.is_mem { fail .InvalidModRm { rip: c.rip } }
+            let dst = x86_ir.Operand.reg(ymm_reg(m.reg))
+            if op == 0xCBu8 {
+                let d = draft_core(.Vsha512rnds2, 256u16)
+                set_op3(mut d, dst, x86_ir.Operand.reg(ymm_reg(v.vex_vvvv)), x86_ir.Operand.reg(xmm_reg(m.rm)))
+                finish(c, pfx, v, d)?
+            } else if op == 0xCCu8 {
+                let d = draft_core(.Vsha512msg1, 256u16)
+                set_op2(mut d, dst, x86_ir.Operand.reg(xmm_reg(m.rm)))
+                finish(c, pfx, v, d)?
+            } else {
+                let d = draft_core(.Vsha512msg2, 256u16)
+                set_op2(mut d, dst, x86_ir.Operand.reg(ymm_reg(m.rm)))
+                finish(c, pfx, v, d)?
+            }
+        }
+        0xD2u8 | 0xD3u8 => {
+            if pp != 0u8 && pp != 2u8 { fail vex_fail(c.rip, pfx, v, op) }
+            req_w0(c.rip, v)?
+            let sat = op == 0xD3u8
+            let mn: x86_ir.Mnemonic = match (pp, sat) {
+                (0u8, false) => .Vpdpwuud
+                (0u8, true) => .Vpdpwuuds
+                (2u8, false) => .Vpdpwsud
+                _ => .Vpdpwsuds
+            }
+            v_rvrm_same(mut c, pfx, v, mn)?
+        }
+        0xDAu8 => {
+            req_w0(c.rip, v)?
+            match pp {
+                0u8 => { req_l0(c.rip, v)?; v_rvrm_same(mut c, pfx, v, .Vsm3msg1)? }
+                2u8 => v_rvrm_same(mut c, pfx, v, .Vsm4key4)?
+                _ => v_rvrm_same(mut c, pfx, v, .Vsm4rnds4)?
+            }
+        }
+        _ => fail vex_fail(c.rip, pfx, v, op)
+    }
+}
+
 priv fn decode_vex_map2(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
     if op == 0xF2u8 || op == 0xF3u8 || op == 0xF5u8 || op == 0xF6u8 || op == 0xF7u8 {
         return decode_vex_bmi(mut c, pfx, v, op)?
     }
     if v.vex_pp != 1u8 {
-        fail vex_fail(c.rip, pfx, v, op)
+        return decode_vex_map2_other_pp(mut c, pfx, v, op)?
     }
     let l = v.vex_l
+    if op >= 0xE0u8 && op <= 0xEFu8 {
+        req_l0(c.rip, v)?
+        let m = decode_modrm(mut c, pfx)?
+        let gbits = v_gpr_bits(v)
+        let mem = rm_mem_only(c.rip, m, (gbits >> 3).to_u8())?
+        let r_cmp = x86_ir.Operand.reg(gpr_reg(m.reg, gbits, false))
+        let r_add = x86_ir.Operand.reg(gpr_reg(v.vex_vvvv, gbits, false))
+        let cc = op & 0x0Fu8
+        let d = draft_core(cmpccxadd_mnemonic(cc), gbits)
+        d.cond = x86_ir.CondCode.from_x86_nibble(cc) ?? .None
+        set_op3(mut d, mem, r_cmp, r_add)
+        note_read(mut d, mem)
+        note_rw(mut d, r_cmp)
+        note_read(mut d, r_add)
+        d.flag_write = FM_OSZAPC
+        return finish(c, pfx, v, d)?
+    }
     let lo = op & 0x0Fu8
     if op >= 0x96u8 && op <= 0xBFu8 && lo >= 6u8 {
         return decode_vex_fma3(mut c, pfx, v, op)?
@@ -955,7 +1075,14 @@ priv fn decode_vex_map2(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> Ext
         0x8Cu8 => decode_vex_maskmov(mut c, pfx, v, if v.vex_w == 1u8 { .Vpmaskmovq } else { .Vpmaskmovd }, false)?
         0x8Eu8 => decode_vex_maskmov(mut c, pfx, v, if v.vex_w == 1u8 { .Vpmaskmovq } else { .Vpmaskmovd }, true)?
         0x90u8 | 0x91u8 | 0x92u8 | 0x93u8 => decode_vex_gather(mut c, pfx, v, op)?
+        0xB0u8 => { req_w0(c.rip, v)?; v_mem_only_2(mut c, pfx, v, .Vcvtneeph2ps, l, vec_bytes(l), false)? }
+        0xB1u8 => { req_w0(c.rip, v)?; v_mem_only_2(mut c, pfx, v, .Vbcstnesh2ps, l, 2u8, false)? }
+        0xB4u8 => { req_w1(c.rip, v)?; v_rvrm_same(mut c, pfx, v, .Vpmadd52luq)? }
+        0xB5u8 => { req_w1(c.rip, v)?; v_rvrm_same(mut c, pfx, v, .Vpmadd52huq)? }
         0xCFu8 => { req_w0(c.rip, v)?; v_rvrm_same(mut c, pfx, v, .Vgf2p8mulb)? }
+        0xD2u8 => { req_w0(c.rip, v)?; v_rvrm_same(mut c, pfx, v, .Vpdpwusd)? }
+        0xD3u8 => { req_w0(c.rip, v)?; v_rvrm_same(mut c, pfx, v, .Vpdpwusds)? }
+        0xDAu8 => { req_w0(c.rip, v)?; req_l0(c.rip, v)?; v_rvrm_same(mut c, pfx, v, .Vsm3msg2)? }
         0xDBu8 => { req_l0(c.rip, v)?; v_rm2(mut c, pfx, v, .Vaesimc, 0u8, 0u8, 16u8, false, 0u8)? }
         0xDCu8 => v_rvrm_same(mut c, pfx, v, .Vaesenc)?
         0xDDu8 => v_rvrm_same(mut c, pfx, v, .Vaesenclast)?
@@ -1130,6 +1257,7 @@ priv fn decode_vex_map3(mut c: Cursor, pfx: Prefixes, v: VexInfo, op: u8) -> Ext
         0x63u8 => { req_l0(c.rip, v)?; v_rm2_i8(mut c, pfx, v, .Vpcmpistri, 0u8, 0u8, 16u8, false, 0u16, BIT_RCX, FM_OSZAPC)? }
         0xCEu8 => { req_w1(c.rip, v)?; v_rvrm_i8(mut c, pfx, v, .Vgf2p8affineqb, l, l, vec_bits(l), vec_bytes(l))? }
         0xCFu8 => { req_w1(c.rip, v)?; v_rvrm_i8(mut c, pfx, v, .Vgf2p8affineinvqb, l, l, vec_bits(l), vec_bytes(l))? }
+        0xDEu8 => { req_w0(c.rip, v)?; req_l0(c.rip, v)?; v_rvrm_i8(mut c, pfx, v, .Vsm3rnds2, 0u8, 0u8, 128u16, 16u8)? }
         0xDFu8 => { req_l0(c.rip, v)?; v_rm2_i8(mut c, pfx, v, .Vaeskeygenassist, 0u8, 0u8, 16u8, false, 0u16, 0u16, 0u8)? }
         _ => fail vex_fail(c.rip, pfx, v, op)
     }

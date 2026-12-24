@@ -1,0 +1,91 @@
+/// EVEX 128/256/512-bit VAES, VPCLMULQDQ, and GFNI (`vgf2p8*`) execution,
+/// reusing `x86_avx` 128-bit AES/CLMUL and `x86_x87_sse` 128-bit GFNI kernels.
+namespace x86_avx512
+
+priv fn exec_evex_crypto(
+    mut cpu: x86_cpu.Cpu,
+    mut st: Avx512State,
+    insn: x86_ir.DecodedInsn,
+    next_ip: u64,
+    cfg: Avx512Config,
+) -> Avx512StepResult needs { port_guest_mem.GuestMemSys } {
+    let mn = insn.mnemonic
+    match mn {
+        .Vaesenc | .Vaesenclast | .Vaesdec | .Vaesdeclast | .Vpclmulqdq => {
+            let op0 = insn.op(0)
+            let op1 = insn.op(1)
+            if op0.kind != .Reg || op1.kind != .Reg { return .Unimplemented }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            if vl == 0u64 { return .Unimplemented }
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, 8u64, std.u64.MAX, false, true, next_ip, cfg) catch { e => return .Fault(e) }
+            let imm = (insn.op(3).imm & 0xFFu64).to_u8()
+            let out = Zmm.zero()
+            let n128 = vl >> 4
+            for lane in 0u64..n128 {
+                let b = lane * 2u64
+                let a = x86_avx.Xmm.new(s1.w[b], s1.w[b + 1u64])
+                let k = x86_avx.Xmm.new(s2.w[b], s2.w[b + 1u64])
+                let r = match mn {
+                    .Vaesenc => x86_avx.aesenc_128(a, k)
+                    .Vaesenclast => x86_avx.aesenclast_128(a, k)
+                    .Vaesdec => x86_avx.aesdec_128(a, k)
+                    .Vaesdeclast => x86_avx.aesdeclast_128(a, k)
+                    _ => x86_avx.pclmulqdq_128(a, k, imm)
+                }
+                out.w[b] = r.lo
+                out.w[b + 1u64] = r.hi
+            }
+            write_zmm_vl(mut cpu, mut st, dst, vl, out)
+            .Handled
+        }
+        .Vgf2p8mulb => {
+            let op0 = insn.op(0)
+            let op1 = insn.op(1)
+            if op0.kind != .Reg || op1.kind != .Reg { return .Unimplemented }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            if vl == 0u64 { return .Unimplemented }
+            let mask = op_mask_raw(st, insn)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, 1u64, mask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let out = Zmm.zero()
+            for lane in 0u64..(vl >> 4) {
+                let b = lane * 2u64
+                let (lo, hi) = x86_x87_sse.gf2p8_mulb_128(s1.w[b], s1.w[b + 1u64], s2.w[b], s2.w[b + 1u64])
+                out.w[b] = lo
+                out.w[b + 1u64] = hi
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, 1u64, insn, out)
+            .Handled
+        }
+        .Vgf2p8affineqb | .Vgf2p8affineinvqb => {
+            let op0 = insn.op(0)
+            let op1 = insn.op(1)
+            if op0.kind != .Reg || op1.kind != .Reg { return .Unimplemented }
+            let .Some(dst) = op0.reg.simd_index() else { return .Unimplemented }
+            let .Some(s1i) = op1.reg.simd_index() else { return .Unimplemented }
+            let vl = vec_bytes_of(op0.reg)
+            if vl == 0u64 { return .Unimplemented }
+            let mask = op_mask_raw(st, insn)
+            let qmask = byte_mask_to_qword_mask(mask, vl)
+            let s1 = read_zmm(cpu, st, s1i)
+            let s2 = load_vec_src(cpu, st, insn, 2, vl, 8u64, qmask, false, false, next_ip, cfg) catch { e => return .Fault(e) }
+            let imm = (insn.op(3).imm & 0xFFu64).to_u8()
+            let invert = mn == .Vgf2p8affineinvqb
+            let out = Zmm.zero()
+            for lane in 0u64..(vl >> 4) {
+                let b = lane * 2u64
+                let (lo, hi) = x86_x87_sse.gf2p8_affine_128(s1.w[b], s1.w[b + 1u64], s2.w[b], s2.w[b + 1u64], imm, invert)
+                out.w[b] = lo
+                out.w[b + 1u64] = hi
+            }
+            commit_masked_vec(mut cpu, mut st, dst, vl, 1u64, insn, out)
+            .Handled
+        }
+        _ => .Unimplemented
+    }
+}

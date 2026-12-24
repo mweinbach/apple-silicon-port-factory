@@ -755,9 +755,9 @@ priv fn exec_int_detail(
     let branched = false
     match mn {
         .Nop | .Reservednop | .Pause | .Endbr64 | .Endbr32 | .Wait
-        | .Fneni | .Fndisi | .Fnsetpm | .Rdsspd | .Rdsspq
-        | .Clflush | .Clflushopt | .Clwb | .Prefetch | .Prefetcht0 | .Prefetcht1
-        | .Prefetcht2 | .Prefetchnta | .Prefetchw | .Prefetchwt1 => {}
+        | .Fneni | .Fndisi | .Fnsetpm | .Feni | .Fdisi | .Fsetpm | .Rdsspd | .Rdsspq
+        | .Clflush | .Clflushopt | .Clwb | .Cldemote | .Prefetch | .Prefetcht0 | .Prefetcht1
+        | .Prefetcht2 | .Prefetchnta | .Prefetchw | .Prefetchwt1 | .Prefetchit0 | .Prefetchit1 => {}
         .Mfence | .Lfence | .Sfence | .Serialize => port_guest_mem.fence(.SeqCst)
         .Xend | .Hlt => {
             cpu.rip = cur_ip
@@ -1387,6 +1387,69 @@ priv fn exec_int_detail(
             cpu.write_gpr(.EAX, t & 0xFFFF_FFFFu64)
             cpu.write_gpr(.EDX, t >> 32)
             cpu.write_gpr(.ECX, ctx.tsc_aux.to_u64())
+        }
+        .Rdpid => {
+            let op0 = insn.op(0)
+            if op0.kind != .Reg || !op0.reg.is_gpr() {
+                return .None
+            }
+            // Returns `IA32_TSC_AUX` (`0` by default in `InterpCtx.default()`).
+            cpu.write_gpr(op0.reg, ctx.tsc_aux.to_u64())
+        }
+        .Xtest => {
+            // Never inside an RTM transactional region: `ZF = 1`, `CF=OF=SF=PF=0`.
+            cpu.zf = true
+            cpu.cf = false
+            cpu.of = false
+            cpu.sf = false
+            cpu.set_pf(false)
+        }
+        .Sgdt => {
+            if insn.op(0).kind != .Mem {
+                return .None
+            }
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            // Standard 64-bit Windows GDT descriptor (matches Rust `generic_ops.rs`).
+            write_mem(addr, 16u32, 0x0057u64, ctx.tso)?
+            write_mem(addr + 2u64, 64u32, 0xFFFF_F800_0000_1000u64, ctx.tso)?
+        }
+        .Sidt => {
+            if insn.op(0).kind != .Mem {
+                return .None
+            }
+            let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+            // Standard 64-bit Windows IDT descriptor (matches Rust `generic_ops.rs`).
+            write_mem(addr, 16u32, 0x0FFFu64, ctx.tso)?
+            write_mem(addr + 2u64, 64u32, 0xFFFF_F800_0000_0000u64, ctx.tso)?
+        }
+        .Sldt | .Str | .Smsw => {
+            let op0 = insn.op(0)
+            let val: u64 = match mn {
+                .Sldt => 0u64
+                .Str => 0x0040u64
+                _ => 0x8005_0033u64
+            }
+            if op0.kind == .Mem {
+                let addr = op_addr(cpu, insn, 0, next_ip, ctx)
+                write_mem(addr, 16u32, val & 0xFFFFu64, ctx.tso)?
+            } else if op0.kind == .Reg && op0.reg.is_gpr() {
+                let bits = op_bits(insn, 0)
+                write_op(mut cpu, insn, 0, bits, val & width_mask(bits), next_ip, ctx)?
+            } else {
+                return .None
+            }
+        }
+        .Rdfsbase | .Rdgsbase | .Wrfsbase | .Wrgsbase => {
+            // `FSGSBASE` (CPUID leaf 7/0 EBX[0]) is unadvertised and `Cpu` has no
+            // mutable `fs_base`/`gs_base` register slots: raise `#UD` per Intel SDM.
+            cpu.rip = cur_ip
+            return .Some(.Ud2 { rip: cur_ip })
+        }
+        .Monitor | .Mwait | .Swapgs | .Sysenter | .Xsetbv => {
+            // Ring-0 privileged or unsupported in ring-3 64-bit mode: raise `#UD`
+            // (preserving `StepStop`'s 11-variant ABI and `InterpStop` conversion).
+            cpu.rip = cur_ip
+            return .Some(.Ud2 { rip: cur_ip })
         }
         .Jcxz | .Jecxz | .Jrcxz => {
             let count = match mn {

@@ -333,6 +333,14 @@ int32_t aspf_asm_probe_st8 (uint64_t addr, uint8_t val);
 // 128-bit CASPAL (requires 16-byte aligned addr; `.arch_extension lse`).
 void aspf_asm_caspal128(uint64_t addr, uint64_t *lo, uint64_t *hi, uint64_t rep_lo, uint64_t rep_hi);
 
+// Static 24-row ARM64 threaded interpreter for certified dead-flag GPR prefixes
+// (`PORT_INTERP_ARM64`; implemented in native/interp_arm64.S inside `__TEXT,__text`,
+// zero executable allocation). `regs` holds 16 guest GPRs; `tokens` and `imms` hold
+// `count` entries; token bits `12:8` select handler `0..23` (`24..31` trap via `brk #0`).
+void aspf_interp_arm64_run(
+    uint64_t *regs, const uint16_t *tokens, const uint64_t *imms, uint64_t count
+);
+
 // ---------------------------------------------------------------------------
 // 7. Signal altstack & sigaction helpers (SA_SIGINFO | SA_ONSTACK | SA_NODEFER).
 //    Compatible with Blood `@c_fn("...", signal_safe: true)` handlers.

@@ -519,7 +519,7 @@ priv fn ev_widen_narrow(
     scale_evex_disp8(mut m, mbytes)
     let imm = if has_imm { cur_u8(mut c)? } else { 0u8 }
     let mask_mode = if store && m.is_mem { MaskMode.MergeOnly } else { MaskMode.Any }
-    let d = draft_core(mn, vec_bits(if narrow { sub_vl } else { vl }))
+    let d = draft_core(mn, vec_bits(if narrow && !is_bcast { sub_vl } else { vl }))
     apply_evex_flags(c.rip, ev, mask_mode, is_bcast, is_sae, rc, mut d)?
     let vr = x86_ir.Operand.reg(vec_reg(m.reg_vec, if narrow && !store { sub_vl } else { vl }))
     let rm = evex_rm_vec(m, if narrow && !store { vl } else { sub_vl }, mbytes)
@@ -1623,6 +1623,7 @@ priv fn decode_evex_map2(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> 
 // -----------------------------------------------------------------------------
 
 priv fn decode_evex_map3(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    if ev.pp == 0u8 { return decode_evex_map3_fp16(mut c, pfx, ev, op)? }
     if ev.pp != 1u8 { fail evex_fail(c.rip, pfx, ev, op) }
     let w1 = ev.w == 1u8
     match op {
@@ -1681,78 +1682,7 @@ priv fn decode_evex_map3(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> 
     }
 }
 
-// -----------------------------------------------------------------------------
-// EVEX maps 5 & 6 (AVX-512 FP16 core subset)
-// -----------------------------------------------------------------------------
-
-priv fn decode_evex_map5(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
-    let pp = ev.pp
-    if pp == 0u8 {
-        req_evex_w0(c.rip, ev)?
-        match op {
-            0x51u8 => ev_rm2(mut c, pfx, ev, .Vsqrtph, .Any, 2u8, true, .Rounding, .Any, false, false, false, 0u8)?
-            0x58u8 => ev_alu(mut c, pfx, ev, .Vaddph, .Any, 2u8, true, .Rounding, .Any, false)?
-            0x59u8 => ev_alu(mut c, pfx, ev, .Vmulph, .Any, 2u8, true, .Rounding, .Any, false)?
-            0x5Cu8 => ev_alu(mut c, pfx, ev, .Vsubph, .Any, 2u8, true, .Rounding, .Any, false)?
-            0x5Du8 => ev_alu(mut c, pfx, ev, .Vminph, .Any, 2u8, true, .SaeOnly, .Any, false)?
-            0x5Eu8 => ev_alu(mut c, pfx, ev, .Vdivph, .Any, 2u8, true, .Rounding, .Any, false)?
-            0x5Fu8 => ev_alu(mut c, pfx, ev, .Vmaxph, .Any, 2u8, true, .SaeOnly, .Any, false)?
-            0x5Au8 => ev_widen_narrow(mut c, pfx, ev, .Vcvtph2pd, 4u8, 2u8, true, .SaeOnly, false, false, false)?
-            0xC2u8 => ev_cmp_k(mut c, pfx, ev, .Vcmpph, .Any, 2u8, true, .SaeOnly, true, true)?
-            _ => fail evex_fail(c.rip, pfx, ev, op)
-        }
-    } else if pp == 2u8 {
-        req_evex_w0(c.rip, ev)?
-        match op {
-            0x10u8 => ev_scalar3(mut c, pfx, ev, .Vmovsh, 2u8, .None, .Any, false)?
-            0x51u8 => ev_scalar3(mut c, pfx, ev, .Vsqrtsh, 2u8, .Rounding, .Any, false)?
-            0x58u8 => ev_scalar3(mut c, pfx, ev, .Vaddsh, 2u8, .Rounding, .Any, false)?
-            0x59u8 => ev_scalar3(mut c, pfx, ev, .Vmulsh, 2u8, .Rounding, .Any, false)?
-            0x5Cu8 => ev_scalar3(mut c, pfx, ev, .Vsubsh, 2u8, .Rounding, .Any, false)?
-            0x5Du8 => ev_scalar3(mut c, pfx, ev, .Vminsh, 2u8, .SaeOnly, .Any, false)?
-            0x5Eu8 => ev_scalar3(mut c, pfx, ev, .Vdivsh, 2u8, .Rounding, .Any, false)?
-            0x5Fu8 => ev_scalar3(mut c, pfx, ev, .Vmaxsh, 2u8, .SaeOnly, .Any, false)?
-            0xC2u8 => ev_cmp_k(mut c, pfx, ev, .Vcmpsh, .ScalarLig, 2u8, false, .SaeOnly, true, true)?
-            _ => fail evex_fail(c.rip, pfx, ev, op)
-        }
-    } else if pp == 1u8 {
-        match op {
-            0x1Du8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtps2phx, 2u8, 4u8, true, .Rounding, true, false, false)? }
-            0x5Au8 => { req_evex_w1(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtpd2ph, 4u8, 8u8, true, .Rounding, true, false, false)? }
-            0x6Eu8 => {
-                req_evex_w0(c.rip, ev)?
-                req_evex_v0(c.rip, ev)?
-                let m = decode_evex_modrm(mut c, pfx, ev)?
-                let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
-                scale_evex_disp8(mut m, 2u8)
-                let d = draft_core(.Vmovw, 16u16)
-                apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
-                let src = evex_rm_gpr(m, 32u16, 2u8)
-                set_op2(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), src)
-                note_read(mut d, src)
-                evex_finish(c, pfx, d)?
-            }
-            _ => fail evex_fail(c.rip, pfx, ev, op)
-        }
-    } else {
-        fail evex_fail(c.rip, pfx, ev, op)
-    }
-}
-
-priv fn decode_evex_map6(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
-    req_evex_w0(c.rip, ev)?
-    if ev.pp == 1u8 {
-        match op {
-            0x13u8 => ev_widen_narrow(mut c, pfx, ev, .Vcvtph2psx, 2u8, 2u8, true, .SaeOnly, false, false, false)?
-            0x98u8 => ev_alu(mut c, pfx, ev, .Vfmadd132ph, .Any, 2u8, true, .Rounding, .Any, false)?
-            0xA8u8 => ev_alu(mut c, pfx, ev, .Vfmadd213ph, .Any, 2u8, true, .Rounding, .Any, false)?
-            0xB8u8 => ev_alu(mut c, pfx, ev, .Vfmadd231ph, .Any, 2u8, true, .Rounding, .Any, false)?
-            _ => fail evex_fail(c.rip, pfx, ev, op)
-        }
-    } else {
-        fail evex_fail(c.rip, pfx, ev, op)
-    }
-}
+// EVEX maps 5, 6, and map-3 `pp=NP` AVX-512 FP16 decoders live in `evex_fp16.blood`.
 
 // -----------------------------------------------------------------------------
 // VEX-encoded opmask (`k0..k7`) instructions

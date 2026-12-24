@@ -111,6 +111,80 @@ priv fn finish_state_mem(
 }
 
 // -----------------------------------------------------------------------------
+// Legacy 1-byte extensions (`retf`, `iret*`, `xabort`, `xbegin`, `sal /6` -> `.Shl`)
+// -----------------------------------------------------------------------------
+
+priv fn decode_1b_ext(mut c: Cursor, pfx: Prefixes, op: u8) -> ExtDecoded fails { DecodeError } {
+    match op {
+        0xCAu8 | 0xCBu8 => {
+            let osz = op_size_d32(pfx)
+            let d = draft_core(.Retf, osz)
+            d.flow = .Return
+            if op == 0xCAu8 {
+                set_op1(mut d, x86_ir.Operand.imm(cur_u16_le(mut c)?.to_u64(), 16u16))
+            }
+            d.gpr_read = BIT_RSP
+            d.gpr_write = BIT_RSP
+            finish_legacy(c, pfx, d)?
+        }
+        0xCFu8 => {
+            let osz = op_size_d32(pfx)
+            let mn: x86_ir.Mnemonic = if osz == 64u16 {
+                .Iretq
+            } else if osz == 16u16 {
+                .Iret
+            } else {
+                .Iretd
+            }
+            let d = draft_core(mn, osz)
+            d.flow = .Return
+            d.gpr_read = BIT_RSP
+            d.gpr_write = BIT_RSP
+            d.flag_write = FM_OSZAPC | x86_ir.FLAG_MASK_DF
+            finish_legacy(c, pfx, d)?
+        }
+        0xC6u8 => {
+            let _ = cur_u8(mut c)? // consume 0xF8
+            let imm = x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            let d = draft_core(.Xabort, 8u16)
+            d.flow = .XbeginXabortXend
+            set_op1(mut d, imm)
+            finish_legacy(c, pfx, d)?
+        }
+        0xC7u8 => {
+            let _ = cur_u8(mut c)? // consume 0xF8
+            let is_16 = pfx.has_66 && !pfx.rex_w
+            let rel: i64 = if is_16 { cur_i16_le(mut c)? } else { cur_i32_le(mut c)? }
+            let next_ip = wrap_add_u64(c.rip, c.pos)
+            let target = wrap_add_u64(next_ip, rel.to_u64())
+            let d = draft_core(.Xbegin, if is_16 { 16u16 } else { 32u16 })
+            d.flow = .XbeginXabortXend
+            set_op1(mut d, x86_ir.Operand.near_branch(target, 64u16))
+            finish_legacy(c, pfx, d)?
+        }
+        _ => {
+            // Undocumented `sal` `/6` alias on `C0/C1/D0..=D3` emits `.Shl` per Intel SDM / iced-x86.
+            let bits: u16 = if (op & 1u8) == 0u8 { 8u16 } else { op_size_d32(pfx) }
+            let m = decode_modrm(mut c, pfx)?
+            let dst = rm_gpr(m, bits, pfx.has_rex)
+            let cnt = if (op & 0xF0u8) == 0xC0u8 {
+                x86_ir.Operand.imm(cur_u8(mut c)?.to_u64(), 8u16)
+            } else if (op & 2u8) == 0u8 {
+                x86_ir.Operand.imm(1u64, 8u16)
+            } else {
+                x86_ir.Operand.reg(.CL)
+            }
+            let d = draft_core(.Shl, bits)
+            set_op2(mut d, dst, cnt)
+            note_rw(mut d, dst)
+            note_read(mut d, cnt)
+            d.flag_write = FM_OSZAPC
+            finish_legacy(c, pfx, d)?
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // `0x0F` 2-byte extensions (leaving baseline forms to `x86_decode_mini`)
 // -----------------------------------------------------------------------------
 
@@ -118,18 +192,26 @@ priv fn finish_state_mem(
 priv fn should_handle_0f_ext(c: Cursor, pfx: Prefixes, op2: u8) -> bool {
     let mp = pfx.mand_prefix
     match op2 {
-        0x00u8 | 0x0Eu8 | 0x34u8 => true
+        0x00u8 | 0x02u8 | 0x03u8 | 0x0Eu8 | 0x1Cu8 | 0x33u8 | 0x34u8
+        | 0xB2u8 | 0xB4u8 | 0xB5u8 => true
         0x01u8 => {
-            if pfx.rep_prefix != 0u8 { return false }
             let .Some(b) = cur_peek(c) else { return false }
+            if b == 0xFCu8 { return true }
             let is_mem = ((b >> 6) & 3u8) != 3u8
             let reg_op = (b >> 3) & 7u8
+            if pfx.rep_prefix == 0xF3u8 {
+                return (is_mem && reg_op == 5u8) || b == 0xEAu8
+            }
+            if pfx.rep_prefix == 0xF2u8 {
+                return b == 0xE8u8 || b == 0xE9u8
+            }
             if mp == 0u8 {
                 if (is_mem && (reg_op == 0u8 || reg_op == 1u8)) || reg_op == 4u8 {
                     return true
                 }
                 match b {
-                    0xC8u8 | 0xC9u8 | 0xD0u8 | 0xD1u8 | 0xD5u8 | 0xD6u8 | 0xE8u8 | 0xF8u8 => true
+                    0xC8u8 | 0xC9u8 | 0xD0u8 | 0xD1u8 | 0xD5u8 | 0xD6u8
+                    | 0xE8u8 | 0xEEu8 | 0xEFu8 | 0xF8u8 => true
                     _ => false
                 }
             } else {
@@ -181,19 +263,42 @@ priv fn decode_0f_ext(mut c: Cursor, pfx: Prefixes, op2: u8) -> ExtDecoded fails
             let mn: x86_ir.Mnemonic = match m.reg_op {
                 0u8 => .Sldt
                 1u8 => .Str
+                4u8 => .Verr
+                5u8 => .Verw
                 _ => fail fail_unsup(c.rip, pfx, op2, m.raw, true)
             }
             let osz = op_size_d32(pfx)
-            let dst = rm_gpr_mem(m, osz, 2u8, pfx.has_rex)
+            let opnd = rm_gpr_mem(m, osz, 2u8, pfx.has_rex)
             let d = draft_core(mn, if m.is_mem { 16u16 } else { osz })
-            set_op1(mut d, dst)
-            note_write(mut d, dst)
+            set_op1(mut d, opnd)
+            if m.reg_op >= 4u8 {
+                note_read(mut d, opnd)
+                d.flag_write = x86_ir.FLAG_MASK_ZF
+            } else {
+                note_write(mut d, opnd)
+            }
             finish_legacy(c, pfx, d)?
         }
         0x01u8 => {
             let peek = cur_peek(c) ?? 0u8
+            if peek == 0xFCu8 {
+                let _ = cur_u8(mut c)?
+                let d = draft_core(.Clzero, 0u16)
+                d.gpr_read = BIT_RAX
+                return finish_legacy(c, pfx, d)?
+            }
+            if pfx.rep_prefix == 0xF2u8 && (peek == 0xE8u8 || peek == 0xE9u8) {
+                let b = cur_u8(mut c)?
+                let mn: x86_ir.Mnemonic = if b == 0xE8u8 { .Xsusldtrk } else { .Xresldtrk }
+                return finish_legacy(c, pfx, draft_core(mn, 0u16))?
+            }
+            if pfx.rep_prefix == 0xF3u8 && peek == 0xEAu8 {
+                let _ = cur_u8(mut c)?
+                return finish_legacy(c, pfx, draft_core(.Saveprevssp, 0u16))?
+            }
             if mp == 0u8 && (peek == 0xC8u8 || peek == 0xC9u8 || peek == 0xD0u8 || peek == 0xD1u8
-                || peek == 0xD5u8 || peek == 0xD6u8 || peek == 0xE8u8 || peek == 0xF8u8)
+                || peek == 0xD5u8 || peek == 0xD6u8 || peek == 0xE8u8 || peek == 0xEEu8
+                || peek == 0xEFu8 || peek == 0xF8u8)
             {
                 let b = cur_u8(mut c)?
                 return match b {
@@ -229,11 +334,24 @@ priv fn decode_0f_ext(mut c: Cursor, pfx: Prefixes, op2: u8) -> ExtDecoded fails
                         finish_legacy(c, pfx, d)?
                     }
                     0xE8u8 => finish_legacy(c, pfx, draft_core(.Serialize, 0u16))?
+                    0xEEu8 => {
+                        let d = draft_core(.Rdpkru, 0u16)
+                        d.gpr_read = BIT_RCX
+                        d.gpr_write = BIT_RAX | BIT_RDX
+                        finish_legacy(c, pfx, d)?
+                    }
+                    0xEFu8 => {
+                        let d = draft_core(.Wrpkru, 0u16)
+                        d.gpr_read = BIT_RAX | BIT_RCX | BIT_RDX
+                        finish_legacy(c, pfx, d)?
+                    }
                     _ => finish_legacy(c, pfx, draft_core(.Swapgs, 0u16))?
                 }
             }
             let m = decode_modrm(mut c, pfx)?
-            if mp == 0u8 && m.is_mem && m.reg_op == 0u8 {
+            if pfx.rep_prefix == 0xF3u8 && m.is_mem && m.reg_op == 5u8 {
+                finish_state_mem(c, pfx, .Rstorssp, m, 8u8, false)?
+            } else if mp == 0u8 && m.is_mem && m.reg_op == 0u8 {
                 finish_state_mem(c, pfx, .Sgdt, m, 10u8, false)?
             } else if mp == 0u8 && m.is_mem && m.reg_op == 1u8 {
                 finish_state_mem(c, pfx, .Sidt, m, 10u8, false)?
@@ -248,9 +366,27 @@ priv fn decode_0f_ext(mut c: Cursor, pfx: Prefixes, op2: u8) -> ExtDecoded fails
                 fail fail_unsup(c.rip, pfx, op2, m.raw, true)
             }
         }
+        0x02u8 | 0x03u8 => {
+            let m = decode_modrm(mut c, pfx)?
+            let osz = op_size_d32(pfx)
+            let dst = x86_ir.Operand.reg(gpr_reg(m.reg, osz, pfx.has_rex))
+            let src = rm_gpr_mem(m, osz, 2u8, pfx.has_rex)
+            let d = draft_core(if op2 == 0x02u8 { .Lar } else { .Lsl }, osz)
+            set_op2(mut d, dst, src)
+            note_write(mut d, dst)
+            note_read(mut d, src)
+            d.flag_write = x86_ir.FLAG_MASK_ZF
+            finish_legacy(c, pfx, d)?
+        }
         0x0Eu8 => {
             if mp != 0u8 { fail fail_unsup(c.rip, pfx, op2, 0u8, true) }
             finish_legacy(c, pfx, draft_core(.Femms, 0u16))?
+        }
+        0x33u8 => {
+            let d = draft_core(.Rdpmc, 0u16)
+            d.gpr_read = BIT_RCX
+            d.gpr_write = BIT_RAX | BIT_RDX
+            finish_legacy(c, pfx, d)?
         }
         0x34u8 => {
             if mp != 0u8 { fail fail_unsup(c.rip, pfx, op2, 0u8, true) }
@@ -283,6 +419,8 @@ priv fn decode_0f_ext(mut c: Cursor, pfx: Prefixes, op2: u8) -> ExtDecoded fails
                 1u8 => finish_state_mem(c, pfx, .Prefetcht0, m, 1u8, false)?
                 2u8 => finish_state_mem(c, pfx, .Prefetcht1, m, 1u8, false)?
                 3u8 => finish_state_mem(c, pfx, .Prefetcht2, m, 1u8, false)?
+                6u8 if m.is_mem => finish_state_mem(c, pfx, .Prefetchit1, m, 1u8, false)?
+                7u8 if m.is_mem => finish_state_mem(c, pfx, .Prefetchit0, m, 1u8, false)?
                 _ => {
                     let osz = op_size_d32(pfx)
                     let d = draft_core(.Reservednop, osz)
@@ -291,6 +429,12 @@ priv fn decode_0f_ext(mut c: Cursor, pfx: Prefixes, op2: u8) -> ExtDecoded fails
                     finish_legacy(c, pfx, d)?
                 }
             }
+        }
+        0x1Cu8 => {
+            if mp != 0u8 { fail fail_unsup(c.rip, pfx, op2, 0u8, true) }
+            let m = decode_modrm(mut c, pfx)?
+            if m.reg_op != 0u8 { fail fail_unsup(c.rip, pfx, op2, m.raw, true) }
+            finish_state_mem(c, pfx, .Cldemote, m, 1u8, false)?
         }
         0x2Au8 => {
             let m = decode_modrm(mut c, pfx)?
@@ -441,6 +585,23 @@ priv fn decode_0f_ext(mut c: Cursor, pfx: Prefixes, op2: u8) -> ExtDecoded fails
             finish_xmm_rm(mut c, pfx, mn, 128u16, 16u8, 0u8)?
         }
         0xAEu8 => decode_grp15_ext(mut c, pfx)?
+        0xB2u8 | 0xB4u8 | 0xB5u8 => {
+            let m = decode_modrm(mut c, pfx)?
+            let osz = op_size_d32(pfx)
+            let mbytes = ((osz >> 3) + 2u16).to_u8()
+            let src = rm_mem_only(c.rip, m, mbytes)?
+            let dst = x86_ir.Operand.reg(gpr_reg(m.reg, osz, pfx.has_rex))
+            let mn: x86_ir.Mnemonic = match op2 {
+                0xB2u8 => .Lss
+                0xB4u8 => .Lfs
+                _ => .Lgs
+            }
+            let d = draft_core(mn, osz)
+            set_op2(mut d, dst, src)
+            note_write(mut d, dst)
+            note_read(mut d, src)
+            finish_legacy(c, pfx, d)?
+        }
         0xB9u8 | 0xFFu8 => {
             let m = decode_modrm(mut c, pfx)?
             let osz = op_size_d32(pfx)
@@ -686,6 +847,14 @@ priv fn decode_grp15_ext(mut c: Cursor, pfx: Prefixes) -> ExtDecoded fails { Dec
             _ => fail fail_unsup(c.rip, pfx, 0xAEu8, m.raw, true)
         }
     }
+    if mp == 0xF3u8 && m.reg_op == 4u8 {
+        let gbits = gpr_size_32_64(pfx)
+        let src = rm_gpr(m, gbits, pfx.has_rex)
+        let d = draft_core(.Ptwrite, gbits)
+        set_op1(mut d, src)
+        note_read(mut d, src)
+        return finish_legacy(c, pfx, d)?
+    }
     if mp == 0xF3u8 && !m.is_mem && m.reg_op <= 3u8 {
         let gbits = gpr_size_32_64(pfx)
         let mn: x86_ir.Mnemonic = match m.reg_op {
@@ -700,8 +869,37 @@ priv fn decode_grp15_ext(mut c: Cursor, pfx: Prefixes) -> ExtDecoded fails { Dec
         if m.reg_op <= 1u8 { note_write(mut d, op) } else { note_read(mut d, op) }
         return finish_legacy(c, pfx, d)?
     }
+    if !m.is_mem {
+        if mp == 0xF3u8 && m.reg_op == 5u8 {
+            let gbits = gpr_size_32_64(pfx)
+            let src = x86_ir.Operand.reg(gpr_reg(m.rm, gbits, pfx.has_rex))
+            let d = draft_core(if pfx.rex_w { .Incsspq } else { .Incsspd }, gbits)
+            set_op1(mut d, src)
+            note_read(mut d, src)
+            return finish_legacy(c, pfx, d)?
+        }
+        if mp == 0xF3u8 && m.reg_op == 6u8 {
+            let abits: u16 = if pfx.has_67 { 32u16 } else { 64u16 }
+            let src = x86_ir.Operand.reg(gpr_reg(m.rm, abits, pfx.has_rex))
+            let d = draft_core(.Umonitor, abits)
+            set_op1(mut d, src)
+            note_read(mut d, src)
+            return finish_legacy(c, pfx, d)?
+        }
+        if (mp == 0x66u8 || mp == 0xF2u8) && m.reg_op == 6u8 {
+            let gbits = gpr_size_32_64(pfx)
+            let src = x86_ir.Operand.reg(gpr_reg(m.rm, gbits, pfx.has_rex))
+            let d = draft_core(if mp == 0x66u8 { .Tpause } else { .Umwait }, gbits)
+            set_op1(mut d, src)
+            note_read(mut d, src)
+            d.gpr_read |= BIT_RAX | BIT_RDX
+            d.flag_write = FM_OSZAPC
+            return finish_legacy(c, pfx, d)?
+        }
+    }
     if (mp == 0u8 && (m.reg_op == 0u8 || m.reg_op == 1u8 || m.reg_op == 4u8))
-        || (mp == 0x66u8 && (m.reg_op == 6u8 || m.reg_op == 7u8))
+        || (mp == 0x66u8 && m.reg_op == 7u8)
+        || (m.is_mem && ((mp == 0xF3u8 && (m.reg_op == 5u8 || m.reg_op == 6u8)) || (mp == 0xF2u8 && m.reg_op == 6u8)))
     {
         fail .InvalidModRm { rip: c.rip }
     }
@@ -793,6 +991,42 @@ priv fn decode_0f38(mut c: Cursor, pfx: Prefixes) -> ExtDecoded fails { DecodeEr
             return decode_adx(mut c, pfx, .Adox, x86_ir.FLAG_MASK_OF)?
         }
         fail fail_unsup(c.rip, pfx, 0x38u8, op3, true)
+    }
+
+    // `movdir64b` (`66 0F 38 F8`), `movdiri` (`NP 0F 38 F9`), and RAO-INT (`0F 38 FC`).
+    if op3 == 0xF8u8 {
+        if mp != 0x66u8 { fail fail_unsup(c.rip, pfx, 0x38u8, op3, true) }
+        let m = decode_modrm(mut c, pfx)?
+        let src = rm_mem_only(c.rip, m, 64u8)?
+        let abits: u16 = if pfx.has_67 { 32u16 } else { 64u16 }
+        let dst = x86_ir.Operand.reg(gpr_reg(m.reg, abits, pfx.has_rex))
+        let d = draft_core(.Movdir64b, 512u16)
+        set_op2(mut d, dst, src)
+        note_read(mut d, dst)
+        note_read(mut d, src)
+        return finish_legacy(c, pfx, d)?
+    }
+    if op3 == 0xF9u8 || op3 == 0xFCu8 {
+        if op3 == 0xF9u8 && mp != 0u8 { fail fail_unsup(c.rip, pfx, 0x38u8, op3, true) }
+        let mn: x86_ir.Mnemonic = if op3 == 0xF9u8 {
+            .Movdiri
+        } else {
+            match mp {
+                0u8 => .Aadd
+                0x66u8 => .Aand
+                0xF2u8 => .Aor
+                _ => .Axor
+            }
+        }
+        let m = decode_modrm(mut c, pfx)?
+        let gbits = gpr_size_32_64(pfx)
+        let dst = rm_mem_only(c.rip, m, (gbits >> 3).to_u8())?
+        let src = x86_ir.Operand.reg(gpr_reg(m.reg, gbits, pfx.has_rex))
+        let d = draft_core(mn, gbits)
+        set_op2(mut d, dst, src)
+        note_read(mut d, dst)
+        note_read(mut d, src)
+        return finish_legacy(c, pfx, d)?
     }
 
     // SHA-NI (`0x0F 0x38 C8..CD`, no mandatory prefix).

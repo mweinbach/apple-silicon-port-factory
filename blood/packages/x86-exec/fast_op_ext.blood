@@ -1,0 +1,1045 @@
+/// Extended `FastOp` lowering (`K_BSF_RR = 81` through `K_VMOV = 144`) keeping
+/// `FastOp` strictly 32 bytes by packing extra vector/BMI/string operands into
+/// `FastOp.imm2` and reusing the upper 4 bits of `FastOp.flags`.
+namespace x86_exec
+
+// Sub-op tags for `K_FLAG_OP`.
+priv const FOP_CLC: u8 = 0u8
+priv const FOP_STC: u8 = 1u8
+priv const FOP_CMC: u8 = 2u8
+priv const FOP_CLD: u8 = 3u8
+priv const FOP_STD: u8 = 4u8
+priv const FOP_LAHF: u8 = 5u8
+priv const FOP_SAHF: u8 = 6u8
+
+// Sub-op tags for `K_SEXT_ACC`.
+priv const SEXT_CBW: u8 = 0u8
+priv const SEXT_CWDE: u8 = 1u8
+priv const SEXT_CDQE: u8 = 2u8
+priv const SEXT_CWD: u8 = 3u8
+priv const SEXT_CDQ: u8 = 4u8
+priv const SEXT_CQO: u8 = 5u8
+
+// Sub-op tags for `K_VBIT_RR` / `K_VBIT_RM`.
+priv const VBIT_AND: u8 = 0u8
+priv const VBIT_ANDN: u8 = 1u8
+priv const VBIT_OR: u8 = 2u8
+priv const VBIT_XOR: u8 = 3u8
+
+// Sub-op tags for `K_VINT_RR` / `K_VINT_RM`.
+priv const VI_PADDB: u8 = 0u8
+priv const VI_PADDW: u8 = 1u8
+priv const VI_PADDD: u8 = 2u8
+priv const VI_PADDQ: u8 = 3u8
+priv const VI_PSUBB: u8 = 4u8
+priv const VI_PSUBW: u8 = 5u8
+priv const VI_PSUBD: u8 = 6u8
+priv const VI_PSUBQ: u8 = 7u8
+priv const VI_PCMPEQB: u8 = 8u8
+priv const VI_PCMPEQW: u8 = 9u8
+priv const VI_PCMPEQD: u8 = 10u8
+priv const VI_PCMPEQQ: u8 = 11u8
+priv const VI_PCMPGTB: u8 = 12u8
+priv const VI_PCMPGTW: u8 = 13u8
+priv const VI_PCMPGTD: u8 = 14u8
+priv const VI_PCMPGTQ: u8 = 15u8
+priv const VI_PMULLW: u8 = 16u8
+priv const VI_PMULLD: u8 = 17u8
+priv const VI_PMULUDQ: u8 = 18u8
+priv const VI_PMULDQ: u8 = 19u8
+priv const VI_PMINSB: u8 = 20u8
+priv const VI_PMINSW: u8 = 21u8
+priv const VI_PMINSD: u8 = 22u8
+priv const VI_PMINUB: u8 = 23u8
+priv const VI_PMINUW: u8 = 24u8
+priv const VI_PMINUD: u8 = 25u8
+priv const VI_PMAXSB: u8 = 26u8
+priv const VI_PMAXSW: u8 = 27u8
+priv const VI_PMAXSD: u8 = 28u8
+priv const VI_PMAXUB: u8 = 29u8
+priv const VI_PMAXUW: u8 = 30u8
+priv const VI_PMAXUD: u8 = 31u8
+
+// Sub-op tags for `K_VSHUF`.
+priv const VS_PSHUFD: u8 = 0u8
+priv const VS_PSHUFLW: u8 = 1u8
+priv const VS_PSHUFHW: u8 = 2u8
+priv const VS_PSHUFB: u8 = 3u8
+priv const VS_SHUFPS: u8 = 4u8
+priv const VS_SHUFPD: u8 = 5u8
+priv const VS_PUNPCKLBW: u8 = 6u8
+priv const VS_PUNPCKLWD: u8 = 7u8
+priv const VS_PUNPCKLDQ: u8 = 8u8
+priv const VS_PUNPCKLQDQ: u8 = 9u8
+priv const VS_PUNPCKHBW: u8 = 10u8
+priv const VS_PUNPCKHWD: u8 = 11u8
+priv const VS_PUNPCKHDQ: u8 = 12u8
+priv const VS_PUNPCKHQDQ: u8 = 13u8
+
+// Sub-op tags for `K_VBLENDV`.
+priv const VB_BLENDVPS: u8 = 0u8
+priv const VB_BLENDVPD: u8 = 1u8
+priv const VB_PBLENDVB: u8 = 2u8
+priv const VB_BLENDPS: u8 = 3u8
+priv const VB_BLENDPD: u8 = 4u8
+priv const VB_PBLENDW: u8 = 5u8
+priv const VB_VPBLENDD: u8 = 6u8
+
+// Sub-op tags for `K_BMI_R` (low 4 bits; bit 4 = `is_64`).
+priv const BMI_ANDN: u8 = 0u8
+priv const BMI_BEXTR: u8 = 1u8
+priv const BMI_BLSI: u8 = 2u8
+priv const BMI_BLSMSK: u8 = 3u8
+priv const BMI_BLSR: u8 = 4u8
+priv const BMI_BZHI: u8 = 5u8
+priv const BMI_MULX: u8 = 6u8
+priv const BMI_PDEP: u8 = 7u8
+priv const BMI_PEXT: u8 = 8u8
+priv const BMI_RORX: u8 = 9u8
+priv const BMI_SHLX: u8 = 10u8
+priv const BMI_SHRX: u8 = 11u8
+priv const BMI_SARX: u8 = 12u8
+
+priv fn make_op_i2(
+    kind: u8,
+    sub: u8,
+    dst: u8,
+    src: u8,
+    idx: u8,
+    len: u8,
+    flags: u16,
+    disp_or_imm: u64,
+    aux: u64,
+    rip_off: u32,
+    imm2: u32,
+) -> FastOp {
+    FastOp { kind, sub, dst, src, idx, len, flags, disp_or_imm, aux, rip_off, imm2 }
+}
+
+priv fn low_vec_info(r: x86_ir.Reg) -> Option<(u8, bool)> {
+    if r.is_xmm() {
+        let i = r.index()
+        if i < 16u8 { return .Some((i, false)) }
+    } else if r.is_ymm() {
+        let i = r.index()
+        if i < 16u8 { return .Some((i, true)) }
+    }
+    .None
+}
+
+priv fn lower_bitscan(
+    ins: x86_ir.DecodedInsn,
+    k_rr: u8,
+    k_rm: u8,
+    rip_off: u32,
+    next_ip: u64,
+) -> Option<FastOp> {
+    if ins.op_count != 2u8 { return .None }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    if op0.kind != .Reg { return .None }
+    let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+    if wc == FAST_W8 { return .None }
+    let zf = zext_flag(wc)
+    if op1.kind == .Reg {
+        let .Some((s, swc)) = low_gpr_info(op1.reg) else { return .None }
+        if swc != wc { return .None }
+        return .Some(make_op(k_rr, wc, d, s, FAST_REG_NONE, ins.len, zf, 0u64, 0u64, rip_off))
+    }
+    if op1.kind == .Mem {
+        let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        return .Some(make_op(k_rm, wc, d, m.base, m.idx, ins.len, m.flags | zf, m.disp, 0u64, rip_off))
+    }
+    .None
+}
+
+priv fn lower_bittest(
+    ins: x86_ir.DecodedInsn,
+    mode: u8,
+    rip_off: u32,
+    next_ip: u64,
+) -> Option<FastOp> {
+    if ins.op_count != 2u8 { return .None }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    let bits = x86_interp.op_bits(ins, 0u8)
+    let .Some(wc) = width_code(bits) else { return .None }
+    if wc == FAST_W8 { return .None }
+    let sub = wc | (mode << 2u8)
+    if op0.kind == .Reg {
+        let .Some((d, dwc)) = low_gpr_info(op0.reg) else { return .None }
+        if dwc != wc { return .None }
+        let zf = if mode != 0u8 { zext_flag(wc) } else { 0u16 }
+        if op1.kind == .Reg {
+            let .Some((s, swc)) = low_gpr_info(op1.reg) else { return .None }
+            if swc != wc { return .None }
+            let k = if mode == 0u8 { K_BT_RR } else { K_BIT_RR }
+            return .Some(make_op(k, sub, d, s, FAST_REG_NONE, ins.len, zf, 0u64, 0u64, rip_off))
+        }
+        if op1.kind == .Imm {
+            let k = if mode == 0u8 { K_BT_RI } else { K_BIT_RI }
+            return .Some(make_op(k, sub, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, zf, op1.imm & 0xFFu64, 0u64, rip_off))
+        }
+        return .None
+    }
+    if op0.kind == .Mem {
+        let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        if op1.kind == .Reg {
+            let .Some((s, swc)) = low_gpr_info(op1.reg) else { return .None }
+            if swc != wc { return .None }
+            return .Some(make_op_i2(K_BIT_MR, sub, FAST_REG_NONE, m.base, m.idx, ins.len, m.flags | FAST_FLAG_MEM, m.disp, 0u64, rip_off, s.to_u32()))
+        }
+        if op1.kind == .Imm {
+            return .Some(make_op_i2(K_BIT_MI, sub, FAST_REG_NONE, m.base, m.idx, ins.len, m.flags | FAST_FLAG_MEM, m.disp, 0u64, rip_off, (op1.imm & 0xFFu64).to_u32()))
+        }
+    }
+    .None
+}
+
+priv fn lower_dshift(ins: x86_ir.DecodedInsn, kind: u8, rip_off: u32) -> Option<FastOp> {
+    if ins.op_count != 3u8 { return .None }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    let op2 = ins.op(2u8)
+    if op0.kind != .Reg || op1.kind != .Reg { return .None }
+    let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+    let .Some((s, swc)) = low_gpr_info(op1.reg) else { return .None }
+    if wc == FAST_W8 || swc != wc { return .None }
+    if op2.kind == .Imm {
+        return .Some(make_op(kind, wc, d, s, FAST_REG_NONE, ins.len, zext_flag(wc), op2.imm & 0xFFu64, 0u64, rip_off))
+    }
+    if op2.kind == .Reg && op2.reg == .CL {
+        return .Some(make_op(kind, wc | 4u8, d, s, FAST_REG_NONE, ins.len, zext_flag(wc), 0u64, 0u64, rip_off))
+    }
+    .None
+}
+
+priv fn lower_unary_rm(ins: x86_ir.DecodedInsn, kind: u8, rip_off: u32, next_ip: u64) -> Option<FastOp> {
+    if ins.op_count != 1u8 { return .None }
+    let op0 = ins.op(0u8)
+    if op0.kind == .Reg {
+        let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+        return .Some(make_op(kind, wc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+    }
+    if op0.kind == .Mem {
+        let .Some(wc) = width_code(x86_interp.op_bits(ins, 0u8)) else { return .None }
+        let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        return .Some(make_op(kind, wc, FAST_REG_NONE, m.base, m.idx, ins.len, m.flags | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+    }
+    .None
+}
+
+/// Lower a 2-op legacy or 3-op VEX binary vector instruction into `(k_rr, k_rm)`.
+priv fn lower_vec_bin(
+    ins: x86_ir.DecodedInsn,
+    is_vex: bool,
+    k_rr: u8,
+    k_rm: u8,
+    sub: u8,
+    legacy_align: bool,
+    rip_off: u32,
+    next_ip: u64,
+) -> Option<FastOp> {
+    let want_ops: u8 = if is_vex { 3u8 } else { 2u8 }
+    if ins.op_count != want_ops { return .None }
+    let op0 = ins.op(0u8)
+    if op0.kind != .Reg { return .None }
+    let .Some((d, is_256)) = low_vec_info(op0.reg) else { return .None }
+    if !is_vex && is_256 { return .None }
+    let s1 = if is_vex {
+        let op1 = ins.op(1u8)
+        if op1.kind != .Reg { return .None }
+        let .Some((idx1, v1_256)) = low_vec_info(op1.reg) else { return .None }
+        if v1_256 != is_256 { return .None }
+        idx1
+    } else {
+        d
+    }
+    let op_rm = ins.op(if is_vex { 2u8 } else { 1u8 })
+    let vfl: u16 = (if is_vex { FAST_FLAG_VEX } else { 0u16 }) | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+    if op_rm.kind == .Reg {
+        let .Some((s2, v2_256)) = low_vec_info(op_rm.reg) else { return .None }
+        if v2_256 != is_256 { return .None }
+        return .Some(make_op_i2(k_rr, sub, d, s2, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off, s1.to_u32()))
+    }
+    if op_rm.kind == .Mem {
+        let .Some(m) = encode_mem(op_rm.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        let afl = if !is_vex && legacy_align { FAST_FLAG_ALIGNED } else { 0u16 }
+        return .Some(make_op_i2(k_rm, sub, d, m.base, m.idx, ins.len, m.flags | vfl | afl | FAST_FLAG_MEM, m.disp, 0u64, rip_off, s1.to_u32()))
+    }
+    .None
+}
+
+priv fn lower_vshuf_imm(
+    ins: x86_ir.DecodedInsn,
+    is_vex: bool,
+    sub: u8,
+    has_src1: bool,
+    rip_off: u32,
+    next_ip: u64,
+) -> Option<FastOp> {
+    let want_ops: u8 = if has_src1 { if is_vex { 4u8 } else { 3u8 } } else { 3u8 }
+    if ins.op_count != want_ops { return .None }
+    let op0 = ins.op(0u8)
+    if op0.kind != .Reg { return .None }
+    let .Some((d, is_256)) = low_vec_info(op0.reg) else { return .None }
+    if !is_vex && is_256 { return .None }
+    let s1 = d
+    let rm_idx: u8 = 1u8
+    let imm_idx: u8 = 2u8
+    if has_src1 && is_vex {
+        let op1 = ins.op(1u8)
+        if op1.kind != .Reg { return .None }
+        let .Some((idx1, v1_256)) = low_vec_info(op1.reg) else { return .None }
+        if v1_256 != is_256 { return .None }
+        s1 = idx1
+        rm_idx = 2u8
+        imm_idx = 3u8
+    }
+    let op_imm = ins.op(imm_idx)
+    if op_imm.kind != .Imm { return .None }
+    let imm8 = (op_imm.imm & 0xFFu64).to_u32()
+    let i2 = s1.to_u32() | (imm8 << 8u32)
+    let vfl: u16 = (if is_vex { FAST_FLAG_VEX } else { 0u16 }) | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+    let op_rm = ins.op(rm_idx)
+    if op_rm.kind == .Reg {
+        let .Some((s2, v2_256)) = low_vec_info(op_rm.reg) else { return .None }
+        if v2_256 != is_256 { return .None }
+        return .Some(make_op_i2(K_VSHUF, sub, d, s2, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off, i2))
+    }
+    if op_rm.kind == .Mem {
+        let .Some(m) = encode_mem(op_rm.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        let afl = if !is_vex { FAST_FLAG_ALIGNED } else { 0u16 }
+        return .Some(make_op_i2(K_VSHUF, sub, d, m.base, m.idx, ins.len, m.flags | vfl | afl | FAST_FLAG_MEM, m.disp, 0u64, rip_off, i2))
+    }
+    .None
+}
+
+priv fn lower_vmov_vex(
+    ins: x86_ir.DecodedInsn,
+    aligned: bool,
+    rip_off: u32,
+    next_ip: u64,
+) -> Option<FastOp> {
+    if ins.op_count != 2u8 { return .None }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    let afl = if aligned { FAST_FLAG_ALIGNED } else { 0u16 }
+    if op0.kind == .Reg {
+        let .Some((d, is_256)) = low_vec_info(op0.reg) else { return .None }
+        let vfl = FAST_FLAG_VEX | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+        if op1.kind == .Reg {
+            let .Some((s, s256)) = low_vec_info(op1.reg) else { return .None }
+            if s256 != is_256 { return .None }
+            return .Some(make_op(K_VMOV, FAST_SSE_RR, d, s, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off))
+        }
+        if op1.kind == .Mem {
+            let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+            return .Some(make_op(K_VMOV, FAST_SSE_RM, d, m.base, m.idx, ins.len, m.flags | vfl | afl | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+        }
+        return .None
+    }
+    if op0.kind == .Mem && op1.kind == .Reg {
+        let .Some((s, is_256)) = low_vec_info(op1.reg) else { return .None }
+        let vfl = FAST_FLAG_VEX | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+        let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        return .Some(make_op(K_VMOV, FAST_SSE_MR, s, m.base, m.idx, ins.len, m.flags | vfl | afl | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+    }
+    .None
+}
+
+priv fn lower_movdq_ext(ins: x86_ir.DecodedInsn, is_vex: bool, is_64: bool, rip_off: u32, next_ip: u64) -> Option<FastOp> {
+    if ins.op_count != 2u8 { return .None }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    let sub: u8 = if is_64 { 1u8 } else { 0u8 }
+    let want_wc: u8 = if is_64 { FAST_W64 } else { FAST_W32 }
+    let vfl: u16 = if is_vex { FAST_FLAG_VEX } else { 0u16 }
+    if op0.kind == .Reg && low_xmm_index(op0.reg) is .Some(d) {
+        if op1.kind == .Reg {
+            if is_64 && low_xmm_index(op1.reg) is .Some(sx) {
+                return .Some(make_op(K_MOVD_XG, sub | 2u8, d, sx, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off))
+            }
+            let .Some((sg, swc)) = low_gpr_info(op1.reg) else { return .None }
+            if swc != want_wc { return .None }
+            return .Some(make_op(K_MOVD_XG, sub, d, sg, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off))
+        }
+        if op1.kind == .Mem {
+            let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+            return .Some(make_op(K_MOVD_XG, sub, d, m.base, m.idx, ins.len, m.flags | vfl | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+        }
+        return .None
+    }
+    if op1.kind == .Reg && low_xmm_index(op1.reg) is .Some(sx) {
+        if op0.kind == .Reg {
+            let .Some((dg, dwc)) = low_gpr_info(op0.reg) else { return .None }
+            if dwc != want_wc { return .None }
+            return .Some(make_op(K_MOVD_GX, sub, sx, dg, FAST_REG_NONE, ins.len, vfl | zext_flag(dwc), 0u64, 0u64, rip_off))
+        }
+        if op0.kind == .Mem {
+            let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+            return .Some(make_op(K_MOVD_GX, sub, sx, m.base, m.idx, ins.len, m.flags | vfl | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+        }
+    }
+    .None
+}
+
+priv fn lower_pinsr(ins: x86_ir.DecodedInsn, is_vex: bool, wc: u8, rip_off: u32, next_ip: u64) -> Option<FastOp> {
+    let want_ops: u8 = if is_vex { 4u8 } else { 3u8 }
+    if ins.op_count != want_ops { return .None }
+    let op0 = ins.op(0u8)
+    if op0.kind != .Reg { return .None }
+    let .Some(d) = low_xmm_index(op0.reg) else { return .None }
+    let s1 = if is_vex {
+        if ins.op(1u8).kind != .Reg { return .None }
+        let .Some(x) = low_xmm_index(ins.op(1u8).reg) else { return .None }
+        x
+    } else {
+        d
+    }
+    let op_src = ins.op(if is_vex { 2u8 } else { 1u8 })
+    let op_imm = ins.op(if is_vex { 3u8 } else { 2u8 })
+    if op_imm.kind != .Imm { return .None }
+    let i2 = s1.to_u32() | ((op_imm.imm & 0xFFu64).to_u32() << 8u32)
+    let vfl: u16 = if is_vex { FAST_FLAG_VEX } else { 0u16 }
+    if op_src.kind == .Reg {
+        let .Some((sg, swc)) = low_gpr_info(op_src.reg) else { return .None }
+        if swc == FAST_W8 || swc == FAST_W16 { return .None }
+        return .Some(make_op_i2(K_PINSR, wc, d, sg, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off, i2))
+    }
+    if op_src.kind == .Mem {
+        let .Some(m) = encode_mem(op_src.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        return .Some(make_op_i2(K_PINSR, wc, d, m.base, m.idx, ins.len, m.flags | vfl | FAST_FLAG_MEM, m.disp, 0u64, rip_off, i2))
+    }
+    .None
+}
+
+priv fn lower_pextr(ins: x86_ir.DecodedInsn, is_vex: bool, wc: u8, rip_off: u32, next_ip: u64) -> Option<FastOp> {
+    if ins.op_count != 3u8 { return .None }
+    let op0 = ins.op(0u8)
+    let op1 = ins.op(1u8)
+    let op2 = ins.op(2u8)
+    if op1.kind != .Reg || op2.kind != .Imm { return .None }
+    let .Some(sx) = low_xmm_index(op1.reg) else { return .None }
+    let i2 = (op2.imm & 0xFFu64).to_u32() << 8u32
+    let vfl: u16 = if is_vex { FAST_FLAG_VEX } else { 0u16 }
+    if op0.kind == .Reg {
+        let .Some((dg, dwc)) = low_gpr_info(op0.reg) else { return .None }
+        if dwc != FAST_W32 && dwc != FAST_W64 { return .None }
+        return .Some(make_op_i2(K_PEXTR, wc, sx, dg, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off, i2))
+    }
+    if op0.kind == .Mem {
+        let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        return .Some(make_op_i2(K_PEXTR, wc, sx, m.base, m.idx, ins.len, m.flags | vfl | FAST_FLAG_MEM, m.disp, 0u64, rip_off, i2))
+    }
+    .None
+}
+
+priv fn lower_bmi(ins: x86_ir.DecodedInsn, bmi_op: u8, rip_off: u32, next_ip: u64) -> Option<FastOp> {
+    if !ins.is_vex() { return .None }
+    let op0 = ins.op(0u8)
+    if op0.kind != .Reg { return .None }
+    let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+    if wc != FAST_W32 && wc != FAST_W64 { return .None }
+    let sub = bmi_op | (if wc == FAST_W64 { 16u8 } else { 0u8 })
+    let zf = zext_flag(wc)
+    let is_unary = bmi_op == BMI_BLSI || bmi_op == BMI_BLSMSK || bmi_op == BMI_BLSR
+    let is_rm_first = bmi_op == BMI_BEXTR || bmi_op == BMI_BZHI
+        || bmi_op == BMI_RORX || bmi_op == BMI_SHLX || bmi_op == BMI_SHRX || bmi_op == BMI_SARX
+    if is_unary {
+        if ins.op_count != 2u8 { return .None }
+        let rm = ins.op(1u8)
+        if rm.kind == .Reg {
+            let .Some((s, swc)) = low_gpr_info(rm.reg) else { return .None }
+            if swc != wc { return .None }
+            return .Some(make_op(K_BMI_R, sub, d, s, FAST_REG_NONE, ins.len, FAST_FLAG_VEX | zf, 0u64, 0u64, rip_off))
+        }
+        if rm.kind == .Mem {
+            let .Some(m) = encode_mem(rm.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+            return .Some(make_op(K_BMI_R, sub, d, m.base, m.idx, ins.len, m.flags | FAST_FLAG_VEX | FAST_FLAG_MEM | zf, m.disp, 0u64, rip_off))
+        }
+        return .None
+    }
+    if ins.op_count != 3u8 { return .None }
+    let rm = ins.op(if is_rm_first { 1u8 } else { 2u8 })
+    let other = ins.op(if is_rm_first { 2u8 } else { 1u8 })
+    let i2: u32 = if bmi_op == BMI_RORX {
+        if other.kind != .Imm { return .None }
+        (other.imm & 0xFFu64).to_u32() << 8u32
+    } else {
+        if other.kind != .Reg { return .None }
+        let .Some((o, owc)) = low_gpr_info(other.reg) else { return .None }
+        if owc != wc { return .None }
+        o.to_u32()
+    }
+    if rm.kind == .Reg {
+        let .Some((s, swc)) = low_gpr_info(rm.reg) else { return .None }
+        if swc != wc { return .None }
+        return .Some(make_op_i2(K_BMI_R, sub, d, s, FAST_REG_NONE, ins.len, FAST_FLAG_VEX | zf, 0u64, 0u64, rip_off, i2))
+    }
+    if rm.kind == .Mem {
+        let .Some(m) = encode_mem(rm.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+        return .Some(make_op_i2(K_BMI_R, sub, d, m.base, m.idx, ins.len, m.flags | FAST_FLAG_VEX | FAST_FLAG_MEM | zf, m.disp, 0u64, rip_off, i2))
+    }
+    .None
+}
+
+priv fn classify_vint(mn: x86_ir.Mnemonic) -> Option<u8> {
+    match mn {
+        .Paddb | .Vpaddb => .Some(VI_PADDB)
+        .Paddw | .Vpaddw => .Some(VI_PADDW)
+        .Paddd | .Vpaddd => .Some(VI_PADDD)
+        .Paddq | .Vpaddq => .Some(VI_PADDQ)
+        .Psubb | .Vpsubb => .Some(VI_PSUBB)
+        .Psubw | .Vpsubw => .Some(VI_PSUBW)
+        .Psubd | .Vpsubd => .Some(VI_PSUBD)
+        .Psubq | .Vpsubq => .Some(VI_PSUBQ)
+        .Pcmpeqb | .Vpcmpeqb => .Some(VI_PCMPEQB)
+        .Pcmpeqw | .Vpcmpeqw => .Some(VI_PCMPEQW)
+        .Pcmpeqd | .Vpcmpeqd => .Some(VI_PCMPEQD)
+        .Pcmpeqq | .Vpcmpeqq => .Some(VI_PCMPEQQ)
+        .Pcmpgtb | .Vpcmpgtb => .Some(VI_PCMPGTB)
+        .Pcmpgtw | .Vpcmpgtw => .Some(VI_PCMPGTW)
+        .Pcmpgtd | .Vpcmpgtd => .Some(VI_PCMPGTD)
+        .Pcmpgtq | .Vpcmpgtq => .Some(VI_PCMPGTQ)
+        .Pmullw | .Vpmullw => .Some(VI_PMULLW)
+        .Pmulld | .Vpmulld => .Some(VI_PMULLD)
+        .Pmuludq | .Vpmuludq => .Some(VI_PMULUDQ)
+        .Pmuldq | .Vpmuldq => .Some(VI_PMULDQ)
+        .Pminsb | .Vpminsb => .Some(VI_PMINSB)
+        .Pminsw | .Vpminsw => .Some(VI_PMINSW)
+        .Pminsd | .Vpminsd => .Some(VI_PMINSD)
+        .Pminub | .Vpminub => .Some(VI_PMINUB)
+        .Pminuw | .Vpminuw => .Some(VI_PMINUW)
+        .Pminud | .Vpminud => .Some(VI_PMINUD)
+        .Pmaxsb | .Vpmaxsb => .Some(VI_PMAXSB)
+        .Pmaxsw | .Vpmaxsw => .Some(VI_PMAXSW)
+        .Pmaxsd | .Vpmaxsd => .Some(VI_PMAXSD)
+        .Pmaxub | .Vpmaxub => .Some(VI_PMAXUB)
+        .Pmaxuw | .Vpmaxuw => .Some(VI_PMAXUW)
+        .Pmaxud | .Vpmaxud => .Some(VI_PMAXUD)
+        _ => .None
+    }
+}
+
+/// Returns `(aop, is_f64, is_scalar)` for packed SSE/AVX and scalar VEX FP arithmetic.
+priv fn classify_vfp(mn: x86_ir.Mnemonic) -> Option<(u8, bool, bool)> {
+    match mn {
+        .Addps | .Vaddps => .Some((0u8, false, false))
+        .Subps | .Vsubps => .Some((1u8, false, false))
+        .Mulps | .Vmulps => .Some((2u8, false, false))
+        .Divps | .Vdivps => .Some((3u8, false, false))
+        .Minps | .Vminps => .Some((4u8, false, false))
+        .Maxps | .Vmaxps => .Some((5u8, false, false))
+        .Addpd | .Vaddpd => .Some((0u8, true, false))
+        .Subpd | .Vsubpd => .Some((1u8, true, false))
+        .Mulpd | .Vmulpd => .Some((2u8, true, false))
+        .Divpd | .Vdivpd => .Some((3u8, true, false))
+        .Minpd | .Vminpd => .Some((4u8, true, false))
+        .Maxpd | .Vmaxpd => .Some((5u8, true, false))
+        .Minss => .Some((4u8, false, true))
+        .Maxss => .Some((5u8, false, true))
+        .Minsd => .Some((4u8, true, true))
+        .Maxsd => .Some((5u8, true, true))
+        .Vaddss => .Some((0u8, false, true))
+        .Vsubss => .Some((1u8, false, true))
+        .Vmulss => .Some((2u8, false, true))
+        .Vdivss => .Some((3u8, false, true))
+        .Vminss => .Some((4u8, false, true))
+        .Vmaxss => .Some((5u8, false, true))
+        .Vaddsd => .Some((0u8, true, true))
+        .Vsubsd => .Some((1u8, true, true))
+        .Vmulsd => .Some((2u8, true, true))
+        .Vdivsd => .Some((3u8, true, true))
+        .Vminsd => .Some((4u8, true, true))
+        .Vmaxsd => .Some((5u8, true, true))
+        _ => .None
+    }
+}
+
+/// Returns `(order, kind, is_f64, is_scalar)` for FMA3 `{132,213,231}{ps,pd,ss,sd}`.
+priv fn classify_vfma(mn: x86_ir.Mnemonic) -> Option<(u8, u8, bool, bool)> {
+    match mn {
+        .Vfmadd132ps => .Some((0u8, 0u8, false, false))
+        .Vfmadd213ps => .Some((1u8, 0u8, false, false))
+        .Vfmadd231ps => .Some((2u8, 0u8, false, false))
+        .Vfmadd132pd => .Some((0u8, 0u8, true, false))
+        .Vfmadd213pd => .Some((1u8, 0u8, true, false))
+        .Vfmadd231pd => .Some((2u8, 0u8, true, false))
+        .Vfmadd132ss => .Some((0u8, 0u8, false, true))
+        .Vfmadd213ss => .Some((1u8, 0u8, false, true))
+        .Vfmadd231ss => .Some((2u8, 0u8, false, true))
+        .Vfmadd132sd => .Some((0u8, 0u8, true, true))
+        .Vfmadd213sd => .Some((1u8, 0u8, true, true))
+        .Vfmadd231sd => .Some((2u8, 0u8, true, true))
+        .Vfmsub132ps => .Some((0u8, 1u8, false, false))
+        .Vfmsub213ps => .Some((1u8, 1u8, false, false))
+        .Vfmsub231ps => .Some((2u8, 1u8, false, false))
+        .Vfmsub132pd => .Some((0u8, 1u8, true, false))
+        .Vfmsub213pd => .Some((1u8, 1u8, true, false))
+        .Vfmsub231pd => .Some((2u8, 1u8, true, false))
+        .Vfmsub132ss => .Some((0u8, 1u8, false, true))
+        .Vfmsub213ss => .Some((1u8, 1u8, false, true))
+        .Vfmsub231ss => .Some((2u8, 1u8, false, true))
+        .Vfmsub132sd => .Some((0u8, 1u8, true, true))
+        .Vfmsub213sd => .Some((1u8, 1u8, true, true))
+        .Vfmsub231sd => .Some((2u8, 1u8, true, true))
+        .Vfnmadd132ps => .Some((0u8, 2u8, false, false))
+        .Vfnmadd213ps => .Some((1u8, 2u8, false, false))
+        .Vfnmadd231ps => .Some((2u8, 2u8, false, false))
+        .Vfnmadd132pd => .Some((0u8, 2u8, true, false))
+        .Vfnmadd213pd => .Some((1u8, 2u8, true, false))
+        .Vfnmadd231pd => .Some((2u8, 2u8, true, false))
+        .Vfnmadd132ss => .Some((0u8, 2u8, false, true))
+        .Vfnmadd213ss => .Some((1u8, 2u8, false, true))
+        .Vfnmadd231ss => .Some((2u8, 2u8, false, true))
+        .Vfnmadd132sd => .Some((0u8, 2u8, true, true))
+        .Vfnmadd213sd => .Some((1u8, 2u8, true, true))
+        .Vfnmadd231sd => .Some((2u8, 2u8, true, true))
+        .Vfnmsub132ps => .Some((0u8, 3u8, false, false))
+        .Vfnmsub213ps => .Some((1u8, 3u8, false, false))
+        .Vfnmsub231ps => .Some((2u8, 3u8, false, false))
+        .Vfnmsub132pd => .Some((0u8, 3u8, true, false))
+        .Vfnmsub213pd => .Some((1u8, 3u8, true, false))
+        .Vfnmsub231pd => .Some((2u8, 3u8, true, false))
+        .Vfnmsub132ss => .Some((0u8, 3u8, false, true))
+        .Vfnmsub213ss => .Some((1u8, 3u8, false, true))
+        .Vfnmsub231ss => .Some((2u8, 3u8, false, true))
+        .Vfnmsub132sd => .Some((0u8, 3u8, true, true))
+        .Vfnmsub213sd => .Some((1u8, 3u8, true, true))
+        .Vfnmsub231sd => .Some((2u8, 3u8, true, true))
+        _ => .None
+    }
+}
+
+priv fn lower_try_ext(
+    ins: x86_ir.DecodedInsn,
+    rip_off: u32,
+    next_ip: u64,
+) -> Option<FastOp> {
+    let mn = ins.mnemonic
+    let is_vex = ins.is_vex()
+    let has_rep = ins.is_rep()
+    let has_repne = ins.is_repne()
+    if is_vex && (has_rep || has_repne) {
+        return .None
+    }
+    // String ops (`K_STRING`, with optional `REP`/`REPE`/`REPNE`, non-VEX).
+    if !is_vex {
+        let str_pair: Option<(u8, u8)> = match mn {
+            .Movsb => .Some((x86_interp.STR_OP_MOVS, FAST_W8))
+            .Movsw => .Some((x86_interp.STR_OP_MOVS, FAST_W16))
+            .Movsd if ins.op(0u8).kind != .Reg && ins.op(1u8).kind != .Reg => .Some((x86_interp.STR_OP_MOVS, FAST_W32))
+            .Movsq => .Some((x86_interp.STR_OP_MOVS, FAST_W64))
+            .Stosb => .Some((x86_interp.STR_OP_STOS, FAST_W8))
+            .Stosw => .Some((x86_interp.STR_OP_STOS, FAST_W16))
+            .Stosd => .Some((x86_interp.STR_OP_STOS, FAST_W32))
+            .Stosq => .Some((x86_interp.STR_OP_STOS, FAST_W64))
+            .Lodsb => .Some((x86_interp.STR_OP_LODS, FAST_W8))
+            .Lodsw => .Some((x86_interp.STR_OP_LODS, FAST_W16))
+            .Lodsd => .Some((x86_interp.STR_OP_LODS, FAST_W32))
+            .Lodsq => .Some((x86_interp.STR_OP_LODS, FAST_W64))
+            .Cmpsb => .Some((x86_interp.STR_OP_CMPS, FAST_W8))
+            .Cmpsw => .Some((x86_interp.STR_OP_CMPS, FAST_W16))
+            .Cmpsd if ins.op(0u8).kind != .Reg && ins.op(1u8).kind != .Reg => .Some((x86_interp.STR_OP_CMPS, FAST_W32))
+            .Cmpsq => .Some((x86_interp.STR_OP_CMPS, FAST_W64))
+            .Scasb => .Some((x86_interp.STR_OP_SCAS, FAST_W8))
+            .Scasw => .Some((x86_interp.STR_OP_SCAS, FAST_W16))
+            .Scasd => .Some((x86_interp.STR_OP_SCAS, FAST_W32))
+            .Scasq => .Some((x86_interp.STR_OP_SCAS, FAST_W64))
+            _ => .None
+        }
+        if str_pair is .Some((sop, wc)) {
+            if ins.addr_size_bits != 64u8 && ins.addr_size_bits != 32u8 { return .None }
+            let sub = sop | (wc << 3u8)
+                | (if has_rep { 1u8 << 5u8 } else { 0u8 })
+                | (if has_repne { 1u8 << 6u8 } else { 0u8 })
+                | (if ins.addr_size_bits == 32u8 { 1u8 << 7u8 } else { 0u8 })
+            return .Some(make_op(K_STRING, sub, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+        }
+    }
+    if has_rep || has_repne {
+        return .None
+    }
+
+    if !is_vex {
+        match mn {
+            .Bsf => return lower_bitscan(ins, K_BSF_RR, K_BSF_RM, rip_off, next_ip)
+            .Bsr => return lower_bitscan(ins, K_BSR_RR, K_BSR_RM, rip_off, next_ip)
+            .Tzcnt => return lower_bitscan(ins, K_TZCNT_RR, K_TZCNT_RM, rip_off, next_ip)
+            .Lzcnt => return lower_bitscan(ins, K_LZCNT_RR, K_LZCNT_RM, rip_off, next_ip)
+            .Popcnt => return lower_bitscan(ins, K_POPCNT_RR, K_POPCNT_RM, rip_off, next_ip)
+            .Bt => return lower_bittest(ins, 0u8, rip_off, next_ip)
+            .Bts => return lower_bittest(ins, 1u8, rip_off, next_ip)
+            .Btr => return lower_bittest(ins, 2u8, rip_off, next_ip)
+            .Btc => return lower_bittest(ins, 3u8, rip_off, next_ip)
+            .Shld => return lower_dshift(ins, K_SHLD_R, rip_off)
+            .Shrd => return lower_dshift(ins, K_SHRD_R, rip_off)
+            .Mul => return lower_unary_rm(ins, K_MUL1, rip_off, next_ip)
+            .Imul if ins.op_count == 1u8 => return lower_unary_rm(ins, K_IMUL1, rip_off, next_ip)
+            .Div => return lower_unary_rm(ins, K_DIV, rip_off, next_ip)
+            .Idiv => return lower_unary_rm(ins, K_IDIV, rip_off, next_ip)
+            .Xchg => {
+                if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Reg { return .None }
+                let .Some((d, dwc)) = low_gpr_info(ins.op(0u8).reg) else { return .None }
+                let .Some((s, swc)) = low_gpr_info(ins.op(1u8).reg) else { return .None }
+                if dwc != swc { return .None }
+                return .Some(make_op(K_XCHG_RR, dwc, d, s, FAST_REG_NONE, ins.len, zext_flag(dwc), 0u64, 0u64, rip_off))
+            }
+            .Bswap => {
+                if ins.op_count != 1u8 || ins.op(0u8).kind != .Reg { return .None }
+                let .Some((d, wc)) = low_gpr_info(ins.op(0u8).reg) else { return .None }
+                if wc == FAST_W8 { return .None }
+                return .Some(make_op(K_BSWAP_R, wc, d, FAST_REG_NONE, FAST_REG_NONE, ins.len, zext_flag(wc), 0u64, 0u64, rip_off))
+            }
+            .Leave => {
+                if ins.op_size_bits == 16u16 { return .None }
+                return .Some(make_op(K_LEAVE, FAST_W64, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+            }
+            .Movbe => {
+                if ins.op_count != 2u8 { return .None }
+                let op0 = ins.op(0u8)
+                let op1 = ins.op(1u8)
+                if op0.kind == .Reg && op1.kind == .Mem {
+                    let .Some((d, wc)) = low_gpr_info(op0.reg) else { return .None }
+                    if wc == FAST_W8 { return .None }
+                    let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                    return .Some(make_op(K_MOVBE_RM, wc, d, m.base, m.idx, ins.len, m.flags | zext_flag(wc) | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+                }
+                if op0.kind == .Mem && op1.kind == .Reg {
+                    let .Some((s, wc)) = low_gpr_info(op1.reg) else { return .None }
+                    if wc == FAST_W8 { return .None }
+                    let .Some(m) = encode_mem(op0.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                    return .Some(make_op(K_MOVBE_MR, wc, s, m.base, m.idx, ins.len, m.flags | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+                }
+                return .None
+            }
+            .Clc | .Stc | .Cmc | .Cld | .Std | .Lahf | .Sahf => {
+                let s: u8 = match mn {
+                    .Clc => FOP_CLC
+                    .Stc => FOP_STC
+                    .Cmc => FOP_CMC
+                    .Cld => FOP_CLD
+                    .Std => FOP_STD
+                    .Lahf => FOP_LAHF
+                    _ => FOP_SAHF
+                }
+                return .Some(make_op(K_FLAG_OP, s, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+            }
+            .Cbw | .Cwde | .Cdqe | .Cwd | .Cdq | .Cqo => {
+                let s: u8 = match mn {
+                    .Cbw => SEXT_CBW
+                    .Cwde => SEXT_CWDE
+                    .Cdqe => SEXT_CDQE
+                    .Cwd => SEXT_CWD
+                    .Cdq => SEXT_CDQ
+                    _ => SEXT_CQO
+                }
+                return .Some(make_op(K_SEXT_ACC, s, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, 0u16, 0u64, 0u64, rip_off))
+            }
+            .Loop | .Loope | .Loopne | .Jrcxz | .Jecxz => {
+                if ins.op_count != 1u8 || ins.flow != .ConditionalBranch { return .None }
+                let op0 = ins.op(0u8)
+                if op0.kind != .NearBranch && op0.kind != .Imm { return .None }
+                let s: u8 = match mn {
+                    .Loop => 0u8
+                    .Loope => 1u8
+                    .Loopne => 2u8
+                    .Jrcxz => 3u8
+                    _ => 4u8
+                }
+                let fl = if ins.addr_size_bits == 32u8 { FAST_FLAG_ADDR32 } else { 0u16 }
+                return .Some(make_op(K_LOOP, s, FAST_REG_NONE, FAST_REG_NONE, FAST_REG_NONE, ins.len, fl, 0u64, op0.imm, rip_off))
+            }
+            _ => {}
+        }
+    } else {
+        // VEX-only BMI1/2 & aligned/unaligned vector moves & FMA3 & broadcast.
+        match mn {
+            .Andn => return lower_bmi(ins, BMI_ANDN, rip_off, next_ip)
+            .Bextr => return lower_bmi(ins, BMI_BEXTR, rip_off, next_ip)
+            .Blsi => return lower_bmi(ins, BMI_BLSI, rip_off, next_ip)
+            .Blsmsk => return lower_bmi(ins, BMI_BLSMSK, rip_off, next_ip)
+            .Blsr => return lower_bmi(ins, BMI_BLSR, rip_off, next_ip)
+            .Bzhi => return lower_bmi(ins, BMI_BZHI, rip_off, next_ip)
+            .Mulx => return lower_bmi(ins, BMI_MULX, rip_off, next_ip)
+            .Pdep => return lower_bmi(ins, BMI_PDEP, rip_off, next_ip)
+            .Pext => return lower_bmi(ins, BMI_PEXT, rip_off, next_ip)
+            .Rorx => return lower_bmi(ins, BMI_RORX, rip_off, next_ip)
+            .Shlx => return lower_bmi(ins, BMI_SHLX, rip_off, next_ip)
+            .Shrx => return lower_bmi(ins, BMI_SHRX, rip_off, next_ip)
+            .Sarx => return lower_bmi(ins, BMI_SARX, rip_off, next_ip)
+            .Vmovaps | .Vmovapd | .Vmovdqa => return lower_vmov_vex(ins, true, rip_off, next_ip)
+            .Vmovups | .Vmovupd | .Vmovdqu => return lower_vmov_vex(ins, false, rip_off, next_ip)
+            .Vbroadcastss | .Vbroadcastsd | .Vpbroadcastb | .Vpbroadcastw | .Vpbroadcastd | .Vpbroadcastq => {
+                if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg { return .None }
+                let .Some((d, is_256)) = low_vec_info(ins.op(0u8).reg) else { return .None }
+                let wc: u8 = match mn {
+                    .Vpbroadcastb => FAST_W8
+                    .Vpbroadcastw => FAST_W16
+                    .Vbroadcastss | .Vpbroadcastd => FAST_W32
+                    _ => FAST_W64
+                }
+                let vfl = FAST_FLAG_VEX | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+                let op1 = ins.op(1u8)
+                if op1.kind == .Reg {
+                    let .Some(sx) = low_xmm_index(op1.reg) else { return .None }
+                    return .Some(make_op(K_VBROADCAST, wc, d, sx, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off))
+                }
+                if op1.kind == .Mem {
+                    let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                    return .Some(make_op(K_VBROADCAST, wc, d, m.base, m.idx, ins.len, m.flags | vfl | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+                }
+                return .None
+            }
+            _ => {}
+        }
+        if classify_vfma(mn) is .Some((order, kind, is_f64, is_scalar)) {
+            let sub = order | (kind << 2u8) | (if is_f64 { 16u8 } else { 0u8 }) | (if is_scalar { 32u8 } else { 0u8 })
+            return lower_vec_bin(ins, true, K_VFMA, K_VFMA, sub, false, rip_off, next_ip)
+        }
+    }
+
+    // Shared legacy SSE + VEX vector operations.
+    match mn {
+        .Movd | .Vmovd => return lower_movdq_ext(ins, is_vex, false, rip_off, next_ip)
+        .Movq | .Vmovq => return lower_movdq_ext(ins, is_vex, true, rip_off, next_ip)
+        .Cvtsi2ss | .Cvtsi2sd | .Vcvtsi2ss | .Vcvtsi2sd => {
+            let is_sd = mn == .Cvtsi2sd || mn == .Vcvtsi2sd
+            let want: u8 = if is_vex { 3u8 } else { 2u8 }
+            if ins.op_count != want || ins.op(0u8).kind != .Reg { return .None }
+            let .Some(d) = low_xmm_index(ins.op(0u8).reg) else { return .None }
+            let s1 = if is_vex {
+                if ins.op(1u8).kind != .Reg { return .None }
+                let .Some(x) = low_xmm_index(ins.op(1u8).reg) else { return .None }
+                x
+            } else {
+                d
+            }
+            let rm_i: u8 = if is_vex { 2u8 } else { 1u8 }
+            let rm = ins.op(rm_i)
+            let bits = x86_interp.op_bits(ins, rm_i)
+            if bits != 32u32 && bits != 64u32 { return .None }
+            let sub = (if is_sd { 1u8 } else { 0u8 }) | (if bits == 64u32 { 2u8 } else { 0u8 })
+            let vfl: u16 = if is_vex { FAST_FLAG_VEX } else { 0u16 }
+            if rm.kind == .Reg {
+                let .Some((sg, swc)) = low_gpr_info(rm.reg) else { return .None }
+                if swc != (if bits == 64u32 { FAST_W64 } else { FAST_W32 }) { return .None }
+                return .Some(make_op_i2(K_CVTSI, sub, d, sg, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off, s1.to_u32()))
+            }
+            if rm.kind == .Mem {
+                let .Some(m) = encode_mem(rm.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                return .Some(make_op_i2(K_CVTSI, sub, d, m.base, m.idx, ins.len, m.flags | vfl | FAST_FLAG_MEM, m.disp, 0u64, rip_off, s1.to_u32()))
+            }
+            return .None
+        }
+        .Cvtss2si | .Cvttss2si | .Cvtsd2si | .Cvttsd2si
+        | .Vcvtss2si | .Vcvttss2si | .Vcvtsd2si | .Vcvttsd2si => {
+            if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg { return .None }
+            let .Some((dg, dwc)) = low_gpr_info(ins.op(0u8).reg) else { return .None }
+            if dwc != FAST_W32 && dwc != FAST_W64 { return .None }
+            let is_sd = mn == .Cvtsd2si || mn == .Cvttsd2si || mn == .Vcvtsd2si || mn == .Vcvttsd2si
+            let trunc = mn == .Cvttss2si || mn == .Cvttsd2si || mn == .Vcvttss2si || mn == .Vcvttsd2si
+            let sub = (if is_sd { 1u8 } else { 0u8 }) | (if dwc == FAST_W64 { 2u8 } else { 0u8 }) | (if trunc { 4u8 } else { 0u8 })
+            let vfl: u16 = if is_vex { FAST_FLAG_VEX } else { 0u16 }
+            let rm = ins.op(1u8)
+            if rm.kind == .Reg {
+                let .Some(sx) = low_xmm_index(rm.reg) else { return .None }
+                return .Some(make_op(K_CVTF2I, sub, dg, sx, FAST_REG_NONE, ins.len, vfl | zext_flag(dwc), 0u64, 0u64, rip_off))
+            }
+            if rm.kind == .Mem {
+                let .Some(m) = encode_mem(rm.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                return .Some(make_op(K_CVTF2I, sub, dg, m.base, m.idx, ins.len, m.flags | vfl | zext_flag(dwc) | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+            }
+            return .None
+        }
+        .Cvtss2sd | .Cvtsd2ss | .Vcvtss2sd | .Vcvtsd2ss => {
+            let to_sd = mn == .Cvtss2sd || mn == .Vcvtss2sd
+            return lower_vec_bin(ins, is_vex, K_CVTF2F, K_CVTF2F, if to_sd { 1u8 } else { 0u8 }, false, rip_off, next_ip)
+        }
+        .Pand | .Vpand | .Andps | .Vandps | .Andpd | .Vandpd => return lower_vec_bin(ins, is_vex, K_VBIT_RR, K_VBIT_RM, VBIT_AND, true, rip_off, next_ip)
+        .Pandn | .Vpandn | .Andnps | .Vandnps | .Andnpd | .Vandnpd => return lower_vec_bin(ins, is_vex, K_VBIT_RR, K_VBIT_RM, VBIT_ANDN, true, rip_off, next_ip)
+        .Por | .Vpor | .Orps | .Vorps | .Orpd | .Vorpd => return lower_vec_bin(ins, is_vex, K_VBIT_RR, K_VBIT_RM, VBIT_OR, true, rip_off, next_ip)
+        .Pxor | .Vpxor | .Xorps | .Vxorps | .Xorpd | .Vxorpd => return lower_vec_bin(ins, is_vex, K_VBIT_RR, K_VBIT_RM, VBIT_XOR, true, rip_off, next_ip)
+        .Pshufd | .Vpshufd => return lower_vshuf_imm(ins, is_vex, VS_PSHUFD, false, rip_off, next_ip)
+        .Pshuflw | .Vpshuflw => return lower_vshuf_imm(ins, is_vex, VS_PSHUFLW, false, rip_off, next_ip)
+        .Pshufhw | .Vpshufhw => return lower_vshuf_imm(ins, is_vex, VS_PSHUFHW, false, rip_off, next_ip)
+        .Shufps | .Vshufps => return lower_vshuf_imm(ins, is_vex, VS_SHUFPS, true, rip_off, next_ip)
+        .Shufpd | .Vshufpd => return lower_vshuf_imm(ins, is_vex, VS_SHUFPD, true, rip_off, next_ip)
+        .Pshufb | .Vpshufb => return lower_vec_bin(ins, is_vex, K_VSHUF, K_VSHUF, VS_PSHUFB, true, rip_off, next_ip)
+        .Punpcklbw | .Vpunpcklbw => return lower_vec_bin(ins, is_vex, K_VSHUF, K_VSHUF, VS_PUNPCKLBW, true, rip_off, next_ip)
+        .Punpcklwd | .Vpunpcklwd => return lower_vec_bin(ins, is_vex, K_VSHUF, K_VSHUF, VS_PUNPCKLWD, true, rip_off, next_ip)
+        .Punpckldq | .Vpunpckldq | .Unpcklps | .Vunpcklps => return lower_vec_bin(ins, is_vex, K_VSHUF, K_VSHUF, VS_PUNPCKLDQ, true, rip_off, next_ip)
+        .Punpcklqdq | .Vpunpcklqdq | .Unpcklpd | .Vunpcklpd => return lower_vec_bin(ins, is_vex, K_VSHUF, K_VSHUF, VS_PUNPCKLQDQ, true, rip_off, next_ip)
+        .Punpckhbw | .Vpunpckhbw => return lower_vec_bin(ins, is_vex, K_VSHUF, K_VSHUF, VS_PUNPCKHBW, true, rip_off, next_ip)
+        .Punpckhwd | .Vpunpckhwd => return lower_vec_bin(ins, is_vex, K_VSHUF, K_VSHUF, VS_PUNPCKHWD, true, rip_off, next_ip)
+        .Punpckhdq | .Vpunpckhdq | .Unpckhps | .Vunpckhps => return lower_vec_bin(ins, is_vex, K_VSHUF, K_VSHUF, VS_PUNPCKHDQ, true, rip_off, next_ip)
+        .Punpckhqdq | .Vpunpckhqdq | .Unpckhpd | .Vunpckhpd => return lower_vec_bin(ins, is_vex, K_VSHUF, K_VSHUF, VS_PUNPCKHQDQ, true, rip_off, next_ip)
+        .Pmovmskb | .Vpmovmskb | .Movmskps | .Vmovmskps | .Movmskpd | .Vmovmskpd => {
+            if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg || ins.op(1u8).kind != .Reg { return .None }
+            let .Some((dg, dwc)) = low_gpr_info(ins.op(0u8).reg) else { return .None }
+            if dwc != FAST_W32 && dwc != FAST_W64 { return .None }
+            let .Some((sv, is_256)) = low_vec_info(ins.op(1u8).reg) else { return .None }
+            if !is_vex && is_256 { return .None }
+            let s: u8 = match mn {
+                .Pmovmskb | .Vpmovmskb => 0u8
+                .Movmskps | .Vmovmskps => 1u8
+                _ => 2u8
+            }
+            let vfl = (if is_vex { FAST_FLAG_VEX } else { 0u16 }) | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+            return .Some(make_op(K_MOVMSK, s, dg, sv, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off))
+        }
+        .Pinsrb | .Vpinsrb => return lower_pinsr(ins, is_vex, FAST_W8, rip_off, next_ip)
+        .Pinsrw | .Vpinsrw => return lower_pinsr(ins, is_vex, FAST_W16, rip_off, next_ip)
+        .Pinsrd | .Vpinsrd => return lower_pinsr(ins, is_vex, FAST_W32, rip_off, next_ip)
+        .Pinsrq | .Vpinsrq => return lower_pinsr(ins, is_vex, FAST_W64, rip_off, next_ip)
+        .Pextrb | .Vpextrb => return lower_pextr(ins, is_vex, FAST_W8, rip_off, next_ip)
+        .Pextrw | .Vpextrw => return lower_pextr(ins, is_vex, FAST_W16, rip_off, next_ip)
+        .Pextrd | .Vpextrd | .Extractps | .Vextractps => return lower_pextr(ins, is_vex, FAST_W32, rip_off, next_ip)
+        .Pextrq | .Vpextrq => return lower_pextr(ins, is_vex, FAST_W64, rip_off, next_ip)
+        .Pmovsxbw | .Pmovsxbd | .Pmovsxbq | .Pmovsxwd | .Pmovsxwq | .Pmovsxdq
+        | .Pmovzxbw | .Pmovzxbd | .Pmovzxbq | .Pmovzxwd | .Pmovzxwq | .Pmovzxdq
+        | .Vpmovsxbw | .Vpmovsxbd | .Vpmovsxbq | .Vpmovsxwd | .Vpmovsxwq | .Vpmovsxdq
+        | .Vpmovzxbw | .Vpmovzxbd | .Vpmovzxbq | .Vpmovzxwd | .Vpmovzxwq | .Vpmovzxdq => {
+            if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg { return .None }
+            let .Some((d, is_256)) = low_vec_info(ins.op(0u8).reg) else { return .None }
+            if !is_vex && is_256 { return .None }
+            let (is_signed, pair): (bool, u8) = match mn {
+                .Pmovsxbw | .Vpmovsxbw => (true, 0u8)
+                .Pmovsxbd | .Vpmovsxbd => (true, 1u8)
+                .Pmovsxbq | .Vpmovsxbq => (true, 2u8)
+                .Pmovsxwd | .Vpmovsxwd => (true, 3u8)
+                .Pmovsxwq | .Vpmovsxwq => (true, 4u8)
+                .Pmovsxdq | .Vpmovsxdq => (true, 5u8)
+                .Pmovzxbw | .Vpmovzxbw => (false, 0u8)
+                .Pmovzxbd | .Vpmovzxbd => (false, 1u8)
+                .Pmovzxbq | .Vpmovzxbq => (false, 2u8)
+                .Pmovzxwd | .Vpmovzxwd => (false, 3u8)
+                .Pmovzxwq | .Vpmovzxwq => (false, 4u8)
+                _ => (false, 5u8)
+            }
+            let sub = (if is_signed { 1u8 } else { 0u8 }) | (pair << 1u8)
+            let vfl = (if is_vex { FAST_FLAG_VEX } else { 0u16 }) | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+            let op1 = ins.op(1u8)
+            if op1.kind == .Reg {
+                let .Some(sx) = low_xmm_index(op1.reg) else { return .None }
+                return .Some(make_op(K_PMOVX, sub, d, sx, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off))
+            }
+            if op1.kind == .Mem {
+                let .Some(m) = encode_mem(op1.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                return .Some(make_op(K_PMOVX, sub, d, m.base, m.idx, ins.len, m.flags | vfl | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+            }
+            return .None
+        }
+        .Blendvps | .Blendvpd | .Pblendvb | .Vblendvps | .Vblendvpd | .Vpblendvb => {
+            let sub: u8 = match mn {
+                .Blendvps | .Vblendvps => VB_BLENDVPS
+                .Blendvpd | .Vblendvpd => VB_BLENDVPD
+                _ => VB_PBLENDVB
+            }
+            if ins.op(0u8).kind != .Reg { return .None }
+            let .Some((d, is_256)) = low_vec_info(ins.op(0u8).reg) else { return .None }
+            if !is_vex && is_256 { return .None }
+            let s1 = d
+            let rm_i: u8 = 1u8
+            let mreg: u8 = 0u8
+            if is_vex {
+                if ins.op_count != 4u8 || ins.op(1u8).kind != .Reg || ins.op(3u8).kind != .Reg { return .None }
+                let .Some((x1, v1)) = low_vec_info(ins.op(1u8).reg) else { return .None }
+                let .Some((xm, vm)) = low_vec_info(ins.op(3u8).reg) else { return .None }
+                if v1 != is_256 || vm != is_256 { return .None }
+                s1 = x1
+                rm_i = 2u8
+                mreg = xm
+            } else {
+                if ins.op_count != 2u8 && ins.op_count != 3u8 { return .None }
+                if ins.op_count == 3u8 && (ins.op(2u8).kind != .Reg || ins.op(2u8).reg != .XMM0) { return .None }
+            }
+            let i2 = s1.to_u32() | (mreg.to_u32() << 8u32)
+            let vfl = (if is_vex { FAST_FLAG_VEX } else { 0u16 }) | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+            let rm = ins.op(rm_i)
+            if rm.kind == .Reg {
+                let .Some((s2, v2)) = low_vec_info(rm.reg) else { return .None }
+                if v2 != is_256 { return .None }
+                return .Some(make_op_i2(K_VBLENDV, sub, d, s2, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off, i2))
+            }
+            if rm.kind == .Mem {
+                let .Some(m) = encode_mem(rm.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                let afl = if !is_vex { FAST_FLAG_ALIGNED } else { 0u16 }
+                return .Some(make_op_i2(K_VBLENDV, sub, d, m.base, m.idx, ins.len, m.flags | vfl | afl | FAST_FLAG_MEM, m.disp, 0u64, rip_off, i2))
+            }
+            return .None
+        }
+        .Blendps | .Vblendps | .Blendpd | .Vblendpd | .Pblendw | .Vpblendw | .Vpblendd => {
+            let sub: u8 = match mn {
+                .Blendps | .Vblendps => VB_BLENDPS
+                .Blendpd | .Vblendpd => VB_BLENDPD
+                .Pblendw | .Vpblendw => VB_PBLENDW
+                _ => VB_VPBLENDD
+            }
+            let want: u8 = if is_vex { 4u8 } else { 3u8 }
+            if ins.op_count != want || ins.op(0u8).kind != .Reg { return .None }
+            let .Some((d, is_256)) = low_vec_info(ins.op(0u8).reg) else { return .None }
+            if !is_vex && is_256 { return .None }
+            let s1 = d
+            let rm_i: u8 = 1u8
+            let imm_i: u8 = 2u8
+            if is_vex {
+                if ins.op(1u8).kind != .Reg { return .None }
+                let .Some((x1, v1)) = low_vec_info(ins.op(1u8).reg) else { return .None }
+                if v1 != is_256 { return .None }
+                s1 = x1
+                rm_i = 2u8
+                imm_i = 3u8
+            }
+            if ins.op(imm_i).kind != .Imm { return .None }
+            let i2 = s1.to_u32() | ((ins.op(imm_i).imm & 0xFFu64).to_u32() << 8u32)
+            let vfl = (if is_vex { FAST_FLAG_VEX } else { 0u16 }) | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+            let rm = ins.op(rm_i)
+            if rm.kind == .Reg {
+                let .Some((s2, v2)) = low_vec_info(rm.reg) else { return .None }
+                if v2 != is_256 { return .None }
+                return .Some(make_op_i2(K_VBLENDV, sub, d, s2, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off, i2))
+            }
+            if rm.kind == .Mem {
+                let .Some(m) = encode_mem(rm.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                let afl = if !is_vex { FAST_FLAG_ALIGNED } else { 0u16 }
+                return .Some(make_op_i2(K_VBLENDV, sub, d, m.base, m.idx, ins.len, m.flags | vfl | afl | FAST_FLAG_MEM, m.disp, 0u64, rip_off, i2))
+            }
+            return .None
+        }
+        .Ptest | .Vptest | .Vtestps | .Vtestpd => {
+            if ins.op_count != 2u8 || ins.op(0u8).kind != .Reg { return .None }
+            let .Some((d, is_256)) = low_vec_info(ins.op(0u8).reg) else { return .None }
+            if !is_vex && is_256 { return .None }
+            let s: u8 = match mn {
+                .Ptest | .Vptest => 0u8
+                .Vtestps => 1u8
+                _ => 2u8
+            }
+            let vfl = (if is_vex { FAST_FLAG_VEX } else { 0u16 }) | (if is_256 { FAST_FLAG_V256 } else { 0u16 })
+            let rm = ins.op(1u8)
+            if rm.kind == .Reg {
+                let .Some((s2, v2)) = low_vec_info(rm.reg) else { return .None }
+                if v2 != is_256 { return .None }
+                return .Some(make_op(K_VTEST, s, d, s2, FAST_REG_NONE, ins.len, vfl, 0u64, 0u64, rip_off))
+            }
+            if rm.kind == .Mem {
+                let .Some(m) = encode_mem(rm.mem, ins.addr_size_bits, next_ip, false) else { return .None }
+                let afl = if !is_vex { FAST_FLAG_ALIGNED } else { 0u16 }
+                return .Some(make_op(K_VTEST, s, d, m.base, m.idx, ins.len, m.flags | vfl | afl | FAST_FLAG_MEM, m.disp, 0u64, rip_off))
+            }
+            return .None
+        }
+        _ => {}
+    }
+
+    if classify_vint(mn) is .Some(vsub) {
+        return lower_vec_bin(ins, is_vex, K_VINT_RR, K_VINT_RM, vsub, true, rip_off, next_ip)
+    }
+    if classify_vfp(mn) is .Some((aop, is_f64, is_scalar)) {
+        let sub = aop | (if is_f64 { 8u8 } else { 0u8 }) | (if is_scalar { 16u8 } else { 0u8 })
+        return lower_vec_bin(ins, is_vex, K_VFP_RR, K_VFP_RM, sub, !is_scalar, rip_off, next_ip)
+    }
+    .None
+}

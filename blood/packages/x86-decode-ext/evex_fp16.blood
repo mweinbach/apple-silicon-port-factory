@@ -1,0 +1,267 @@
+/// Full AVX-512 FP16 EVEX decoder covering map 3 (`pp = NP`), map 5, and map 6.
+///
+/// Shares the EVEX prefix validation, `disp8*N` scaling, masking, broadcast, and
+/// embedded rounding/SAE builders defined in `evex.blood`.
+namespace x86_decode_ext
+
+priv fn ev_comish(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, mn: x86_ir.Mnemonic) -> ExtDecoded fails { DecodeError } {
+    req_evex_v0(c.rip, ev)?
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .ScalarLig, false, .SaeOnly)?
+    scale_evex_disp8(mut m, 2u8)
+    let d = draft_core(mn, 16u16)
+    apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+    let src = evex_rm_vec(m, 0u8, 2u8)
+    set_op2(mut d, x86_ir.Operand.reg(xmm_reg(m.reg_vec)), src)
+    note_read(mut d, src)
+    d.flag_write = FM_OSZAPC
+    evex_finish(c, pfx, d)?
+}
+
+priv fn ev_vmovsh(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, store: bool) -> ExtDecoded fails { DecodeError } {
+    req_evex_w0(c.rip, ev)?
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .ScalarLig, false, .None)?
+    scale_evex_disp8(mut m, 2u8)
+    let d = draft_core(.Vmovsh, 16u16)
+    if m.is_mem {
+        req_evex_v0(c.rip, ev)?
+        let mm: MaskMode = if store { .MergeOnly } else { .Any }
+        apply_evex_flags(c.rip, ev, mm, is_bcast, is_sae, rc, mut d)?
+        let mem = evex_rm_vec(m, 0u8, 2u8)
+        let xr = x86_ir.Operand.reg(xmm_reg(m.reg_vec))
+        if store { set_op2(mut d, mem, xr) } else { set_op2(mut d, xr, mem) }
+        note_read(mut d, mem)
+    } else {
+        apply_evex_flags(c.rip, ev, .Any, is_bcast, is_sae, rc, mut d)?
+        let a = x86_ir.Operand.reg(xmm_reg(m.reg_vec))
+        let b = x86_ir.Operand.reg(xmm_reg(ev.vvvv))
+        let e = x86_ir.Operand.reg(xmm_reg(m.rm_vec))
+        if store { set_op3(mut d, e, b, a) } else { set_op3(mut d, a, b, e) }
+    }
+    evex_finish(c, pfx, d)?
+}
+
+priv fn ev_vmovw(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, store: bool) -> ExtDecoded fails { DecodeError } {
+    req_evex_v0(c.rip, ev)?
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    let (_, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, .Only128, false, .None)?
+    scale_evex_disp8(mut m, 2u8)
+    let gbits: u16 = if ev.w == 1u8 { 64u16 } else { 32u16 }
+    let d = draft_core(.Vmovw, 16u16)
+    apply_evex_flags(c.rip, ev, .None, is_bcast, is_sae, rc, mut d)?
+    let rm = evex_rm_gpr(m, gbits, 2u8)
+    let xr = x86_ir.Operand.reg(xmm_reg(m.reg_vec))
+    if store {
+        set_op2(mut d, rm, xr)
+        note_write(mut d, rm)
+    } else {
+        set_op2(mut d, xr, rm)
+        note_read(mut d, rm)
+    }
+    evex_finish(c, pfx, d)?
+}
+
+priv fn ev_complex_fp16(
+    mut c: Cursor,
+    pfx: Prefixes,
+    ev: EvexInfo,
+    mn: x86_ir.Mnemonic,
+    is_scalar: bool,
+) -> ExtDecoded fails { DecodeError } {
+    let m = decode_evex_modrm(mut c, pfx, ev)?
+    if m.reg_vec == ev.vvvv || (!m.is_mem && m.reg_vec == m.rm_vec) {
+        fail .InvalidModRm { rip: c.rip }
+    }
+    let vl_mode: VlMode = if is_scalar { .ScalarLig } else { .Any }
+    let (vl, is_bcast, is_sae, rc) = resolve_evex_vl(c.rip, ev, m.is_mem, vl_mode, !is_scalar, .Rounding)?
+    let mbytes = if is_scalar || is_bcast { 4u8 } else { vec_bytes(vl) }
+    scale_evex_disp8(mut m, mbytes)
+    let d = draft_core(mn, if is_scalar { 32u16 } else { vec_bits(vl) })
+    apply_evex_flags(c.rip, ev, .Any, is_bcast, is_sae, rc, mut d)?
+    let s2 = evex_rm_vec(m, vl, mbytes)
+    set_op3(mut d, x86_ir.Operand.reg(vec_reg(m.reg_vec, vl)), x86_ir.Operand.reg(vec_reg(ev.vvvv, vl)), s2)
+    note_read(mut d, s2)
+    evex_finish(c, pfx, d)?
+}
+
+priv fn fma3_fp16_mnemonic(ord: u8, lo: u8) -> x86_ir.Mnemonic {
+    match (ord, lo) {
+        (0u8, 6u8) => .Vfmaddsub132ph
+        (0u8, 7u8) => .Vfmsubadd132ph
+        (0u8, 8u8) => .Vfmadd132ph
+        (0u8, 9u8) => .Vfmadd132sh
+        (0u8, 10u8) => .Vfmsub132ph
+        (0u8, 11u8) => .Vfmsub132sh
+        (0u8, 12u8) => .Vfnmadd132ph
+        (0u8, 13u8) => .Vfnmadd132sh
+        (0u8, 14u8) => .Vfnmsub132ph
+        (0u8, 15u8) => .Vfnmsub132sh
+        (1u8, 6u8) => .Vfmaddsub213ph
+        (1u8, 7u8) => .Vfmsubadd213ph
+        (1u8, 8u8) => .Vfmadd213ph
+        (1u8, 9u8) => .Vfmadd213sh
+        (1u8, 10u8) => .Vfmsub213ph
+        (1u8, 11u8) => .Vfmsub213sh
+        (1u8, 12u8) => .Vfnmadd213ph
+        (1u8, 13u8) => .Vfnmadd213sh
+        (1u8, 14u8) => .Vfnmsub213ph
+        (1u8, 15u8) => .Vfnmsub213sh
+        (2u8, 6u8) => .Vfmaddsub231ph
+        (2u8, 7u8) => .Vfmsubadd231ph
+        (2u8, 8u8) => .Vfmadd231ph
+        (2u8, 9u8) => .Vfmadd231sh
+        (2u8, 10u8) => .Vfmsub231ph
+        (2u8, 11u8) => .Vfmsub231sh
+        (2u8, 12u8) => .Vfnmadd231ph
+        (2u8, 13u8) => .Vfnmadd231sh
+        (2u8, 14u8) => .Vfnmsub231ph
+        _ => .Vfnmsub231sh
+    }
+}
+
+/// Decode EVEX map 3 (`0x0F 0x3A`) `pp = NP` AVX-512 FP16 instructions.
+priv fn decode_evex_map3_fp16(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    req_evex_w0(c.rip, ev)?
+    match op {
+        0x08u8 => ev_rm2(mut c, pfx, ev, .Vrndscaleph, .Any, 2u8, true, .SaeOnly, .Any, false, false, true, 0u8)?
+        0x0Au8 => ev_scalar3(mut c, pfx, ev, .Vrndscalesh, 2u8, .SaeOnly, .Any, true)?
+        0x26u8 => ev_rm2(mut c, pfx, ev, .Vgetmantph, .Any, 2u8, true, .SaeOnly, .Any, false, false, true, 0u8)?
+        0x27u8 => ev_scalar3(mut c, pfx, ev, .Vgetmantsh, 2u8, .SaeOnly, .Any, true)?
+        0x56u8 => ev_rm2(mut c, pfx, ev, .Vreduceph, .Any, 2u8, true, .SaeOnly, .Any, false, false, true, 0u8)?
+        0x57u8 => ev_scalar3(mut c, pfx, ev, .Vreducesh, 2u8, .SaeOnly, .Any, true)?
+        0x66u8 => ev_cmp_k(mut c, pfx, ev, .Vfpclassph, .Any, 2u8, true, .None, false, true)?
+        0x67u8 => ev_cmp_k(mut c, pfx, ev, .Vfpclasssh, .ScalarLig, 2u8, false, .None, false, true)?
+        _ => fail evex_fail(c.rip, pfx, ev, op)
+    }
+}
+
+/// Decode EVEX map 5 (AVX-512 FP16 arithmetic, comparisons, moves, and conversions).
+priv fn decode_evex_map5(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    let w1 = ev.w == 1u8
+    match ev.pp {
+        0u8 => {
+            if op == 0x5Bu8 {
+                if w1 {
+                    return ev_widen_narrow(mut c, pfx, ev, .Vcvtqq2ph, 4u8, 8u8, true, .Rounding, true, false, false)?
+                }
+                return ev_widen_narrow(mut c, pfx, ev, .Vcvtdq2ph, 2u8, 4u8, true, .Rounding, true, false, false)?
+            }
+            req_evex_w0(c.rip, ev)?
+            match op {
+                0x1Du8 => ev_scalar3(mut c, pfx, ev, .Vcvtss2sh, 4u8, .Rounding, .Any, false)?
+                0x2Eu8 => ev_comish(mut c, pfx, ev, .Vucomish)?
+                0x2Fu8 => ev_comish(mut c, pfx, ev, .Vcomish)?
+                0x51u8 => ev_rm2(mut c, pfx, ev, .Vsqrtph, .Any, 2u8, true, .Rounding, .Any, false, false, false, 0u8)?
+                0x58u8 => ev_alu(mut c, pfx, ev, .Vaddph, .Any, 2u8, true, .Rounding, .Any, false)?
+                0x59u8 => ev_alu(mut c, pfx, ev, .Vmulph, .Any, 2u8, true, .Rounding, .Any, false)?
+                0x5Au8 => ev_widen_narrow(mut c, pfx, ev, .Vcvtph2pd, 4u8, 2u8, true, .SaeOnly, false, false, false)?
+                0x5Cu8 => ev_alu(mut c, pfx, ev, .Vsubph, .Any, 2u8, true, .Rounding, .Any, false)?
+                0x5Du8 => ev_alu(mut c, pfx, ev, .Vminph, .Any, 2u8, true, .SaeOnly, .Any, false)?
+                0x5Eu8 => ev_alu(mut c, pfx, ev, .Vdivph, .Any, 2u8, true, .Rounding, .Any, false)?
+                0x5Fu8 => ev_alu(mut c, pfx, ev, .Vmaxph, .Any, 2u8, true, .SaeOnly, .Any, false)?
+                0x78u8 => ev_widen_narrow(mut c, pfx, ev, .Vcvttph2udq, 2u8, 2u8, true, .SaeOnly, false, false, false)?
+                0x79u8 => ev_widen_narrow(mut c, pfx, ev, .Vcvtph2udq, 2u8, 2u8, true, .Rounding, false, false, false)?
+                0x7Cu8 => ev_rm2(mut c, pfx, ev, .Vcvttph2uw, .Any, 2u8, true, .SaeOnly, .Any, false, false, false, 0u8)?
+                0x7Du8 => ev_rm2(mut c, pfx, ev, .Vcvtph2uw, .Any, 2u8, true, .Rounding, .Any, false, false, false, 0u8)?
+                0xC2u8 => ev_cmp_k(mut c, pfx, ev, .Vcmpph, .Any, 2u8, true, .SaeOnly, true, true)?
+                _ => fail evex_fail(c.rip, pfx, ev, op)
+            }
+        }
+        1u8 => match op {
+            0x1Du8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtps2phx, 2u8, 4u8, true, .Rounding, true, false, false)? }
+            0x5Au8 => { req_evex_w1(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtpd2ph, 4u8, 8u8, true, .Rounding, true, false, false)? }
+            0x5Bu8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtph2dq, 2u8, 2u8, true, .Rounding, false, false, false)? }
+            0x6Eu8 => ev_vmovw(mut c, pfx, ev, false)?
+            0x78u8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvttph2uqq, 4u8, 2u8, true, .SaeOnly, false, false, false)? }
+            0x79u8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtph2uqq, 4u8, 2u8, true, .Rounding, false, false, false)? }
+            0x7Au8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvttph2qq, 4u8, 2u8, true, .SaeOnly, false, false, false)? }
+            0x7Bu8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvtph2qq, 4u8, 2u8, true, .Rounding, false, false, false)? }
+            0x7Cu8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vcvttph2w, .Any, 2u8, true, .SaeOnly, .Any, false, false, false, 0u8)? }
+            0x7Du8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vcvtph2w, .Any, 2u8, true, .Rounding, .Any, false, false, false, 0u8)? }
+            0x7Eu8 => ev_vmovw(mut c, pfx, ev, true)?
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+        2u8 => match op {
+            0x10u8 => ev_vmovsh(mut c, pfx, ev, false)?
+            0x11u8 => ev_vmovsh(mut c, pfx, ev, true)?
+            0x2Au8 => ev_cvt_from_gpr(mut c, pfx, ev, .Vcvtsi2sh, true)?
+            0x2Cu8 => ev_cvt_to_gpr(mut c, pfx, ev, .Vcvttsh2si, 2u8, .SaeOnly)?
+            0x2Du8 => ev_cvt_to_gpr(mut c, pfx, ev, .Vcvtsh2si, 2u8, .Rounding)?
+            0x51u8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vsqrtsh, 2u8, .Rounding, .Any, false)? }
+            0x58u8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vaddsh, 2u8, .Rounding, .Any, false)? }
+            0x59u8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vmulsh, 2u8, .Rounding, .Any, false)? }
+            0x5Au8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vcvtsh2sd, 2u8, .SaeOnly, .Any, false)? }
+            0x5Bu8 => { req_evex_w0(c.rip, ev)?; ev_widen_narrow(mut c, pfx, ev, .Vcvttph2dq, 2u8, 2u8, true, .SaeOnly, false, false, false)? }
+            0x5Cu8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vsubsh, 2u8, .Rounding, .Any, false)? }
+            0x5Du8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vminsh, 2u8, .SaeOnly, .Any, false)? }
+            0x5Eu8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vdivsh, 2u8, .Rounding, .Any, false)? }
+            0x5Fu8 => { req_evex_w0(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vmaxsh, 2u8, .SaeOnly, .Any, false)? }
+            0x78u8 => ev_cvt_to_gpr(mut c, pfx, ev, .Vcvttsh2usi, 2u8, .SaeOnly)?
+            0x79u8 => ev_cvt_to_gpr(mut c, pfx, ev, .Vcvtsh2usi, 2u8, .Rounding)?
+            0x7Bu8 => ev_cvt_from_gpr(mut c, pfx, ev, .Vcvtusi2sh, true)?
+            0x7Du8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vcvtw2ph, .Any, 2u8, true, .Rounding, .Any, false, false, false, 0u8)? }
+            0xC2u8 => { req_evex_w0(c.rip, ev)?; ev_cmp_k(mut c, pfx, ev, .Vcmpsh, .ScalarLig, 2u8, false, .SaeOnly, true, true)? }
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+        _ => match op {
+            0x5Au8 => { req_evex_w1(c.rip, ev)?; ev_scalar3(mut c, pfx, ev, .Vcvtsd2sh, 8u8, .Rounding, .Any, false)? }
+            0x7Au8 => if w1 {
+                ev_widen_narrow(mut c, pfx, ev, .Vcvtuqq2ph, 4u8, 8u8, true, .Rounding, true, false, false)?
+            } else {
+                ev_widen_narrow(mut c, pfx, ev, .Vcvtudq2ph, 2u8, 4u8, true, .Rounding, true, false, false)?
+            }
+            0x7Du8 => { req_evex_w0(c.rip, ev)?; ev_rm2(mut c, pfx, ev, .Vcvtuw2ph, .Any, 2u8, true, .Rounding, .Any, false, false, false, 0u8)? }
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+    }
+}
+
+/// Decode EVEX map 6 (AVX-512 FP16 FMA3, complex FMA/mul, scale/exp/rcp/rsqrt, `vcvtph2psx`/`vcvtsh2ss`).
+priv fn decode_evex_map6(mut c: Cursor, pfx: Prefixes, ev: EvexInfo, op: u8) -> ExtDecoded fails { DecodeError } {
+    req_evex_w0(c.rip, ev)?
+    match ev.pp {
+        0u8 => match op {
+            0x13u8 => ev_scalar3(mut c, pfx, ev, .Vcvtsh2ss, 2u8, .SaeOnly, .Any, false)?
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+        1u8 => {
+            if (op >= 0x96u8 && op <= 0x9Fu8) || (op >= 0xA6u8 && op <= 0xAFu8) || (op >= 0xB6u8 && op <= 0xBFu8) {
+                let lo = op & 0x0Fu8
+                let ord = (op - 0x90u8) >> 4
+                let mn = fma3_fp16_mnemonic(ord, lo)
+                let is_scalar = (lo & 1u8) == 1u8 && lo >= 9u8
+                if is_scalar {
+                    return ev_scalar3(mut c, pfx, ev, mn, 2u8, .Rounding, .Any, false)?
+                }
+                return ev_alu(mut c, pfx, ev, mn, .Any, 2u8, true, .Rounding, .Any, false)?
+            }
+            match op {
+                0x13u8 => ev_widen_narrow(mut c, pfx, ev, .Vcvtph2psx, 2u8, 2u8, true, .SaeOnly, false, false, false)?
+                0x2Cu8 => ev_alu(mut c, pfx, ev, .Vscalefph, .Any, 2u8, true, .Rounding, .Any, false)?
+                0x2Du8 => ev_scalar3(mut c, pfx, ev, .Vscalefsh, 2u8, .Rounding, .Any, false)?
+                0x42u8 => ev_rm2(mut c, pfx, ev, .Vgetexpph, .Any, 2u8, true, .SaeOnly, .Any, false, false, false, 0u8)?
+                0x43u8 => ev_scalar3(mut c, pfx, ev, .Vgetexpsh, 2u8, .SaeOnly, .Any, false)?
+                0x4Cu8 => ev_rm2(mut c, pfx, ev, .Vrcpph, .Any, 2u8, true, .None, .Any, false, false, false, 0u8)?
+                0x4Du8 => ev_scalar3(mut c, pfx, ev, .Vrcpsh, 2u8, .None, .Any, false)?
+                0x4Eu8 => ev_rm2(mut c, pfx, ev, .Vrsqrtph, .Any, 2u8, true, .None, .Any, false, false, false, 0u8)?
+                0x4Fu8 => ev_scalar3(mut c, pfx, ev, .Vrsqrtsh, 2u8, .None, .Any, false)?
+                _ => fail evex_fail(c.rip, pfx, ev, op)
+            }
+        }
+        2u8 => match op {
+            0x56u8 => ev_complex_fp16(mut c, pfx, ev, .Vfmaddcph, false)?
+            0x57u8 => ev_complex_fp16(mut c, pfx, ev, .Vfmaddcsh, true)?
+            0xD6u8 => ev_complex_fp16(mut c, pfx, ev, .Vfmulcph, false)?
+            0xD7u8 => ev_complex_fp16(mut c, pfx, ev, .Vfmulcsh, true)?
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+        _ => match op {
+            0x56u8 => ev_complex_fp16(mut c, pfx, ev, .Vfcmaddcph, false)?
+            0x57u8 => ev_complex_fp16(mut c, pfx, ev, .Vfcmaddcsh, true)?
+            0xD6u8 => ev_complex_fp16(mut c, pfx, ev, .Vfcmulcph, false)?
+            0xD7u8 => ev_complex_fp16(mut c, pfx, ev, .Vfcmulcsh, true)?
+            _ => fail evex_fail(c.rip, pfx, ev, op)
+        }
+    }
+}

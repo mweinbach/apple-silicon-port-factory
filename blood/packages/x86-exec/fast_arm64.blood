@@ -1,0 +1,264 @@
+/// Opt-in static ARM64 threaded interpreter (`PORT_INTERP_ARM64`) for certified
+/// dead-flag prefixes of decoded `FastOp` basic blocks.
+///
+/// Mirrors `crates/x86-runtime/src/emu/fast/arm64.rs` with zero executable memory
+/// allocation (`MAP_JIT` / `PROT_EXEC` are never used): the per-cache side tables
+/// store only `u16` tokens and matching `u64` immediates, dispatched against the
+/// static 24-row x 4-instruction (+ 32 `brk #0` guard instructions = 512 B) table
+/// in `port-guest-mem/native/interp_arm64.S` inside `__TEXT,__text`.
+///
+/// Safety / equivalence invariants:
+/// - Only runs prefixes of length `>= FAST_ARM64_MIN_RUN` (`3`) consisting solely
+///   of 32/64-bit `MOV`/`ADD`/`SUB`/`AND`/`OR`/`XOR` `RR`/`RI` `FastOp`s whose
+///   destination is `0..15` and never `RSP` (`4`).
+/// - Whenever any arithmetic/logic op sets `dirty = true`, the prefix ends strictly
+///   before a subsequent non-faulting `RR`/`RI` `ADD`/`SUB`/`AND`/`OR`/`XOR`/`CMP`/
+///   `TEST` (or fused `CMPJ`/`TESTJ`) that unconditionally overwrites all arithmetic
+///   flags (`CF`/`PF`/`ZF`/`SF`/`OF`).
+/// - Always leaves at least one real instruction in the block to `fast_exec`, and
+///   `try_exec_fast_arm64` requires `rem_budget > count` so the following flag-
+///   restoring/terminating instruction executes within the same burst.
+/// - Pure `MOV` prefixes never end directly at a `K_GENERIC` op.
+/// - Updates `cpu.last_bits[r] = 64` for every written GPR bit in `writes` when
+///   `cpu.jx.lb_on != 0`.
+namespace x86_exec
+
+/// Environment knob name enabling the opt-in static ARM64 threaded interpreter.
+pub const ENV_PORT_INTERP_ARM64: str = "PORT_INTERP_ARM64"
+
+/// Minimum certified prefix length required to enter `aspf_interp_arm64_run`.
+pub const FAST_ARM64_MIN_RUN: u8 = 3u8
+
+/// Number of handler rows in the static ARM64 dispatch table (`RR32`/`RR64`/`RI32`/`RI64` x 6).
+pub const FAST_ARM64_HANDLER_COUNT: u8 = 24u8
+
+/// Per-block certified prefix metadata stored lazily in `FastBlockCache.arm64_meta`
+/// (12 bytes, `Copy`; `BlkEntry` remains 48 bytes unchanged).
+@derive(Copy, Eq)
+priv struct Arm64PrefixMeta {
+    gen: u32
+    tok_start: u32
+    writes: u16
+    count: u8
+    pad: u8
+}
+
+priv fn Arm64PrefixMeta.empty() -> Arm64PrefixMeta {
+    Arm64PrefixMeta { gen: 0u32, tok_start: 0u32, writes: 0u16, count: 0u8, pad: 0u8 }
+}
+
+/// Cumulative `PORT_INTERP_ARM64` compilation and execution counters (24 bytes).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct FastArm64Stats {
+    pub prefixes_compiled: u64 = 0u64
+    pub prefix_entries: u64 = 0u64
+    pub prefix_steps: u64 = 0u64
+}
+
+/// Return `true` iff `PORT_INTERP_ARM64` is set to an affirmative boolean token
+/// (`1`, `true`, `yes`, or `on`, case-insensitive for ASCII).
+pub fn interp_arm64_env_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(ENV_PORT_INTERP_ARM64) {
+        .Some(raw) => {
+            let t = raw.trim()
+            t == "1" || t == "true" || t == "TRUE" || t == "True"
+                || t == "yes" || t == "YES" || t == "Yes"
+                || t == "on" || t == "ON" || t == "On"
+        }
+        .None => false
+    }
+}
+
+/// Enable or disable the opt-in static ARM64 threaded interpreter on `bc`
+/// (defaults to `false`). Side tables remain unallocated while disabled.
+pub fn FastBlockCache.enable_interp_arm64(mut bc: FastBlockCache, enabled: bool) {
+    bc.interp_arm64_enabled = enabled
+}
+
+/// Return `true` iff the opt-in static ARM64 threaded interpreter is enabled on `bc`.
+pub fn FastBlockCache.is_interp_arm64_enabled(bc: FastBlockCache) -> bool {
+    bc.interp_arm64_enabled
+}
+
+/// Return cumulative `FastArm64Stats` for `bc`.
+pub fn FastBlockCache.interp_arm64_stats(bc: FastBlockCache) -> FastArm64Stats {
+    FastArm64Stats {
+        prefixes_compiled: bc.arm64_prefixes_compiled
+        prefix_entries: bc.arm64_prefix_entries
+        prefix_steps: bc.arm64_prefix_steps
+    }
+}
+
+/// Encode a certified `PORT_INTERP_ARM64` prefix of `ops[start..start + len]` into
+/// `out_tok` and `out_imm`. Returns `(count, written_gpr_mask)`, where `count == 0`
+/// means the block has no qualifying prefix (`< FAST_ARM64_MIN_RUN`).
+pub fn encode_arm64_prefix(
+    ops: [FastOp],
+    start: u64,
+    len: u64,
+    mut out_tok: [u16; 32],
+    mut out_imm: [u64; 32],
+) -> (u8, u16) {
+    if len <= FAST_ARM64_MIN_RUN.to_u64() {
+        return (0u8, 0u16)
+    }
+    let lim = if len > FAST_BLK_MAX_INSNS.to_u64() { FAST_BLK_MAX_INSNS.to_u64() } else { len }
+    let writes: u16 = 0u16
+    let dirty = false
+    let safe_count: u8 = 0u8
+    let safe_writes: u16 = 0u16
+    let i: u64 = 0u64
+    while i < lim {
+        let op = ops[start + i]
+        let k = op.kind
+        // Non-faulting register/immediate CMP/TEST (or fused CMPJ/TESTJ) unconditionally
+        // overwrite all arithmetic flags without writing `dst` (even when `dst == RSP`
+        // or width is 8/16/32/64).
+        if k == K_CMP_RI || k == K_TEST_RI || k == K_CMPJ_RI || k == K_TESTJ_RI
+            || ((k == K_CMP_RR || k == K_TEST_RR || k == K_CMPJ_RR || k == K_TESTJ_RR) && op.src < 16u8)
+        {
+            safe_count = i.to_u8()
+            safe_writes = writes
+            break
+        }
+        let is_64 = op.sub == FAST_W64
+        if (op.sub != FAST_W32 && !is_64) || op.dst >= 16u8 || op.dst == x86_cpu.GPR_RSP.to_u8() {
+            break
+        }
+        // `(imm, is_mov, handler)` where handler is `0=add,1=sub,2=and,3=or,4=xor,5=mov`.
+        let (imm, is_mov, handler): (bool, bool, u8) = match k {
+            K_ADD_RR if op.src < 16u8 => (false, false, 0u8)
+            K_SUB_RR if op.src < 16u8 => (false, false, 1u8)
+            K_AND_RR if op.src < 16u8 => (false, false, 2u8)
+            K_OR_RR if op.src < 16u8 => (false, false, 3u8)
+            K_XOR_RR if op.src < 16u8 => (false, false, 4u8)
+            K_MOV_RR if op.src < 16u8 => (false, true, 5u8)
+            K_ADD_RI => (true, false, 0u8)
+            K_SUB_RI => (true, false, 1u8)
+            K_AND_RI => (true, false, 2u8)
+            K_OR_RI => (true, false, 3u8)
+            K_XOR_RI => (true, false, 4u8)
+            K_MOV_RI => (true, true, 5u8)
+            _ => break
+        }
+        if !is_mov {
+            // This op overwrites all arithmetic flags unconditionally; run it in
+            // `fast_exec` unless a later such op kills its flags too.
+            safe_count = i.to_u8()
+            safe_writes = writes
+            dirty = true
+        }
+        // Always leave at least one real instruction to the main loop.
+        if i + 1u64 == lim {
+            break
+        }
+        let id = handler + (if is_64 { 6u8 } else { 0u8 }) + (if imm { 12u8 } else { 0u8 })
+        let src_bits = if imm { 0u16 } else { (op.src & 15u8).to_u16() << 4 }
+        out_tok[i] = (id.to_u16() << 8) | src_bits | (op.dst & 15u8).to_u16()
+        out_imm[i] = if imm {
+            if is_64 { op.disp_or_imm } else { op.disp_or_imm & 0xFFFF_FFFFu64 }
+        } else {
+            0u64
+        }
+        writes |= 1u16 << op.dst.to_u16()
+        if !dirty && ops[start + i + 1u64].kind != K_GENERIC {
+            safe_count = (i + 1u64).to_u8()
+            safe_writes = writes
+        }
+        i += 1u64
+    }
+    if safe_count >= FAST_ARM64_MIN_RUN {
+        (safe_count, safe_writes)
+    } else {
+        (0u8, 0u16)
+    }
+}
+
+priv fn clear_arm64_slot(mut bc: FastBlockCache, slot: u64) {
+    if slot < bc.arm64_meta.len() {
+        bc.arm64_meta[slot] = Arm64PrefixMeta.empty()
+    }
+}
+
+priv fn ensure_arm64_meta(mut bc: FastBlockCache) {
+    let cap = bc.blocks.len()
+    if bc.arm64_meta.len() == cap {
+        return
+    }
+    let tbl: Vec<Arm64PrefixMeta> = Vec.with_capacity(cap)
+    for _ in 0u64..cap {
+        tbl.push(Arm64PrefixMeta.empty())
+    }
+    bc.arm64_meta = move tbl
+}
+
+priv fn run_arm64_prefix_now(
+    bc: FastBlockCache,
+    tok_start: u64,
+    pcount: u64,
+    writes: u16,
+    mut cpu: x86_cpu.Cpu,
+) needs { port_guest_mem.GuestMemSys } {
+    let tok_end = tok_start + pcount
+    port_guest_mem.GuestMemSys.interp_arm64_run(
+        mut cpu.gpr,
+        bc.arm64_tokens[tok_start..tok_end],
+        bc.arm64_imms[tok_start..tok_end],
+        pcount,
+    )
+    // Always update `last_bits[r] = 64` to match `fast_rset` unconditionally.
+    let mask = writes
+    while mask != 0u16 {
+        let r = mask.trailing_zeros().to_u64()
+        cpu.last_bits[r] = 64u8
+        mask &= mask - 1u16
+    }
+}
+
+/// Lazily compile (on first entry for the block's generation) and execute a certified
+/// `PORT_INTERP_ARM64` prefix at `i == 0` of `bc.blocks[slot]`.
+/// Returns the number of instructions executed (`0` if ineligible or `rem_budget <= count`).
+priv fn try_exec_fast_arm64(
+    mut bc: FastBlockCache,
+    slot: u64,
+    blk_start: u64,
+    blk_count: u64,
+    gen: u32,
+    rem_budget: u64,
+    mut cpu: x86_cpu.Cpu,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if blk_count <= FAST_ARM64_MIN_RUN.to_u64() || rem_budget <= FAST_ARM64_MIN_RUN.to_u64() {
+        return 0u64
+    }
+    if slot >= bc.arm64_meta.len() {
+        ensure_arm64_meta(mut bc)
+    }
+    let meta = bc.arm64_meta[slot]
+    if meta.gen != gen {
+        let tok_buf: [u16; 32] = [0u16; 32]
+        let imm_buf: [u64; 32] = [0u64; 32]
+        let (cnt, writes) = encode_arm64_prefix(bc.ops, blk_start, blk_count, mut tok_buf, mut imm_buf)
+        if cnt == 0u8 {
+            bc.arm64_meta[slot] = Arm64PrefixMeta { gen, tok_start: 0u32, writes: 0u16, count: 0u8, pad: 0u8 }
+            return 0u64
+        }
+        let ts = bc.arm64_tokens.len()
+        let k: u64 = 0u64
+        while k < cnt.to_u64() {
+            bc.arm64_tokens.push(tok_buf[k])
+            bc.arm64_imms.push(imm_buf[k])
+            k += 1u64
+        }
+        meta = Arm64PrefixMeta { gen, tok_start: ts.to_u32(), writes, count: cnt, pad: 0u8 }
+        bc.arm64_meta[slot] = meta
+        bc.arm64_prefixes_compiled += 1u64
+    }
+    let pcount = meta.count.to_u64()
+    if pcount == 0u64 || rem_budget <= pcount {
+        return 0u64
+    }
+    run_arm64_prefix_now(bc, meta.tok_start.to_u64(), pcount, meta.writes, mut cpu)
+    bc.arm64_prefix_entries += 1u64
+    bc.arm64_prefix_steps += pcount
+    pcount
+}

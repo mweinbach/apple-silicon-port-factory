@@ -557,6 +557,15 @@ priv fn interp_burst_core(
                     }
                 }
             }
+            if i == 0u64 && bc.interp_arm64_enabled {
+                let rem_budget = budget - steps
+                let pcount = try_exec_fast_arm64(mut bc, slot, blk_start, blk_count, gen, rem_budget, mut cpu)
+                if pcount > 0u64 {
+                    i = pcount
+                    steps += pcount
+                    bc.fast_steps += pcount
+                }
+            }
             if i >= blk_count {
                 cur_rip = blk_rip + blk.len_bytes.to_u64()
                 hint_slot = blk.fall_slot.to_u64()
@@ -1573,9 +1582,89 @@ priv fn interp_burst_core(
                     bc.fast_steps += 1u64
                     i += 1u64
                 }
-                _ => {
+                K_GENERIC => {
                     run_generic = true
                     gen_hint = op.imm2
+                }
+                _ => {
+                    match exec_fast_ext(op, mut cpu, ctx, tso, gs_base) {
+                        .Done => {
+                            steps += 1u64
+                            bc.fast_steps += 1u64
+                            i += 1u64
+                        }
+                        .Branch { taken, target } => {
+                            if taken {
+                                if blk_has_hook && is_host_target(target) {
+                                    let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+                                    let ret_addr = match (try fast_rd(rsp, FAST_W64, tso)) {
+                                        .Ok(x) => x
+                                        .Err(err) => {
+                                            cpu.rip = op_rip
+                                            return .MemFault { rip: op_rip, err, steps }
+                                        }
+                                    }
+                                    fast_rset(mut cpu, x86_cpu.GPR_RSP.to_u8(), FAST_W64, rsp + 8u64)
+                                    cpu.rip = ret_addr
+                                    steps += 1u64
+                                    bc.fast_steps += 1u64
+                                    return .Stopped { stop: .HostCall { target_va: target, return_rip: ret_addr }, call_rip: op_rip, steps }
+                                }
+                                steps += 1u64
+                                bc.fast_steps += 1u64
+                                if target == blk_rip && !blk_has_hook && target != sentinel && steps < budget {
+                                    i = 0u64
+                                    from_backedge = true
+                                    bc.self_loops += 1u64
+                                } else {
+                                    cur_rip = target
+                                    hint_slot = blk.taken_slot.to_u64()
+                                    prev_slot = slot
+                                    prev_rip = blk_rip
+                                    prev_was_taken = true
+                                    break
+                                }
+                            } else {
+                                steps += 1u64
+                                bc.fast_steps += 1u64
+                                if i + 1u64 < blk_count {
+                                    i += 1u64
+                                } else {
+                                    cur_rip = op_rip + op.len.to_u64()
+                                    hint_slot = blk.fall_slot.to_u64()
+                                    prev_slot = slot
+                                    prev_rip = blk_rip
+                                    prev_was_taken = false
+                                    break
+                                }
+                            }
+                        }
+                        .Fallback => {
+                            run_generic = true
+                        }
+                        .GeneralProtection => {
+                            cpu.rip = op_rip
+                            steps += 1u64
+                            bc.fast_steps += 1u64
+                            return .Stopped { stop: .GeneralProtection { rip: op_rip }, call_rip: op_rip, steps }
+                        }
+                        .DivideByZero => {
+                            cpu.rip = op_rip
+                            steps += 1u64
+                            bc.fast_steps += 1u64
+                            return .Stopped { stop: .DivideByZero { rip: op_rip }, call_rip: op_rip, steps }
+                        }
+                        .DivideOverflow => {
+                            cpu.rip = op_rip
+                            steps += 1u64
+                            bc.fast_steps += 1u64
+                            return .Stopped { stop: .DivideOverflow { rip: op_rip }, call_rip: op_rip, steps }
+                        }
+                        .MemFault(err) => {
+                            cpu.rip = op_rip
+                            return .MemFault { rip: op_rip, err, steps }
+                        }
+                    }
                 }
             }
 

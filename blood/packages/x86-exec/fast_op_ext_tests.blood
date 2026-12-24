@@ -1,0 +1,445 @@
+/// Unit tests for extended `FastOp` lowering/execution (`K_BSF_RR..=K_VMOV`) and
+/// the static `PORT_INTERP_ARM64` threaded interpreter (`fast_arm64.blood`).
+namespace x86_exec
+
+priv fn ext_assert_parity(
+    code: u64,
+    bytes: [u8],
+    init: x86_cpu.Cpu,
+    want_kind: u8,
+    expect_fast: bool,
+) -> (x86_cpu.Cpu, x86_interp.StepStop) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError } {
+    port_guest_mem.write_from(code, bytes)?
+    let fop = lower_bytes(bytes, code)
+    assert fop.kind == want_kind
+
+    let ctx = x86_interp.InterpCtx.default().with_return_sentinel(DEFAULT_RETURN_SENTINEL)
+    let c_ref = init.clone()
+    c_ref.rip = code
+    let .Ok(ins) = x86_decode_ext.decode_ir(bytes, code) else {
+        assert false
+        return (move c_ref, .Step)
+    }
+    let ref_stop = x86_interp.step_detail(mut c_ref, ins, ctx)?
+
+    let c_fast = init.clone()
+    c_fast.rip = code
+    let bc = FastBlockCache.new()
+    let dc = DecodeCache.new()
+    let hooks = HookRegistry.new()
+    let out = bc.run_burst(mut c_fast, ctx, 1u64, hooks, mut dc)
+    let .Stopped { stop: fast_stop, steps, .. } = out else {
+        assert false
+        return (move c_ref, ref_stop)
+    }
+    assert steps == 1u64
+    let expected_burst_stop = if ref_stop == .Step { x86_interp.StepStop.StepLimit } else { ref_stop }
+    assert fast_stop == expected_burst_stop
+    assert c_fast.gpr == c_ref.gpr
+    assert c_fast.xmm == c_ref.xmm
+    assert c_fast.ymm_hi == c_ref.ymm_hi
+    assert c_fast.rip == c_ref.rip
+    assert c_fast.cf == c_ref.cf && c_fast.zf == c_ref.zf && c_fast.sf == c_ref.sf && c_fast.of == c_ref.of
+    assert c_fast.pf() == c_ref.pf() && c_fast.df == c_ref.df
+    assert c_fast.last_bits == c_ref.last_bits
+    assert c_fast.jx.mxcsr == c_ref.jx.mxcsr
+    assert c_fast.jx.ymm_dirty == c_ref.jx.ymm_dirty
+    let st = bc.stats()
+    if expect_fast {
+        assert st.fast_steps == 1u64 && st.generic_steps == 0u64
+    } else {
+        assert st.generic_steps == 1u64
+    }
+    (move c_ref, ref_stop)
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut s: u64) -> u64 {
+    s ^= s >> 11u64
+    s ^= s << 7u64
+    s ^= s >> 4u64
+    s
+}
+
+priv fn make_arm64_test_op(kind: u8, sub: u8, dst: u8, src: u8, imm: u64) -> FastOp {
+    FastOp {
+        kind
+        sub
+        dst
+        src
+        idx: FAST_REG_NONE
+        len: 3u8
+        flags: zext_flag(sub)
+        disp_or_imm: imm
+        aux: 0u64
+        rip_off: 0u32
+        imm2: 0u32
+    }
+}
+
+test "fast_op expanded scalar and simd parity with x86_interp" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (code, clen) = alloc_rw_page()?
+        let (data, dlen) = alloc_rw_page()?
+        let (stack, slen) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(data, dlen)
+            let _ = try port_guest_mem.vm_free(stack, slen)
+        }
+        assert std.mem.size_of<FastOp>() == 32u64
+        assert std.mem.size_of<BlkEntry>() == 48u64
+        assert FAST_OP_KIND_COUNT == 145u8
+
+        let base = x86_cpu.Cpu.new()
+        let rsp = stack + slen - 0x80u64
+        base.write_gpr(.RSP, rsp)
+        base.write_gpr(.RBP, rsp + 0x20u64)
+        base.write_gpr(.RAX, 0x0123_4567_89AB_CDEFu64)
+        base.write_gpr(.RBX, 0x0000_0000_0000_0007u64)
+        base.write_gpr(.RCX, 0x0000_0000_0000_0005u64)
+        base.write_gpr(.RDX, 0x0000_0000_0000_0003u64)
+        base.write_gpr(.RSI, data + 0x40u64)
+        base.write_gpr(.RDI, data + 0x80u64)
+        base.write_gpr(.R8, data + 0x100u64) // 16/32-byte aligned
+        base.write_gpr(.R9, 0xF0E1_D2C3_B4A5_9687u64)
+        base.cf = true
+        base.zf = false
+        base.sf = true
+        base.of = false
+        base.set_pf(true)
+        base.xmm_set(0u8, 0x3F80_0000_4000_0000u64, 0x4040_0000_4080_0000u64)
+        base.xmm_set(1u8, 0x40A0_0000_40C0_0000u64, 0x40E0_0000_4100_0000u64)
+        base.xmm_set(2u8, 0x8000_0000_0000_0001u64, 0x7FFF_FFFF_FFFF_FFFEu64)
+        base.ymm_hi_set(0u8, 0x4110_0000_4120_0000u64, 0x4130_0000_4140_0000u64)
+        base.ymm_hi_set(1u8, 0x3F00_0000_3E80_0000u64, 0x3F40_0000_3FA0_0000u64)
+        base.ymm_hi_set(2u8, 0x0102_0304_8586_8788u64, 0x1020_3040_5060_7080u64)
+
+        port_guest_mem.wr_u64(data + 0x100u64, 0x0010_0020_0030_0040u64)?
+        port_guest_mem.wr_u64(data + 0x108u64, 0x8090_A0B0_C0D0_E0F0u64)?
+        port_guest_mem.wr_u64(data + 0x110u64, 0x3F80_0000_3F80_0000u64)?
+        port_guest_mem.wr_u64(data + 0x118u64, 0x4000_0000_4000_0000u64)?
+        port_guest_mem.wr_u64(rsp, 0x1111_2222_3333_4444u64)?
+        port_guest_mem.wr_u64(rsp + 0x20u64, 0x5555_6666_7777_8888u64)?
+
+        // Bit scans & popcnt (RR, RM, zero input).
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xBCu8, 0xC1u8], base, K_BSF_RR, true)? // bsf rax, rcx
+        let _ = ext_assert_parity(code, [0x49u8, 0x0Fu8, 0xBCu8, 0x00u8], base, K_BSF_RM, true)? // bsf rax, [r8]
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xBDu8, 0xC1u8], base, K_BSR_RR, true)? // bsr rax, rcx
+        let _ = ext_assert_parity(code, [0xF3u8, 0x48u8, 0x0Fu8, 0xBCu8, 0xC1u8], base, K_TZCNT_RR, true)?
+        let _ = ext_assert_parity(code, [0xF3u8, 0x48u8, 0x0Fu8, 0xBDu8, 0xC1u8], base, K_LZCNT_RR, true)?
+        let _ = ext_assert_parity(code, [0xF3u8, 0x48u8, 0x0Fu8, 0xB8u8, 0xC1u8], base, K_POPCNT_RR, true)?
+        let zcpu = base.clone()
+        zcpu.write_gpr(.RCX, 0u64)
+        let _ = ext_assert_parity(code, [0x0Fu8, 0xBCu8, 0xC1u8], zcpu, K_BSF_RR, true)?
+        let _ = ext_assert_parity(code, [0xF3u8, 0x0Fu8, 0xBCu8, 0xC1u8], zcpu, K_TZCNT_RR, true)?
+        let _ = ext_assert_parity(code, [0xF3u8, 0x0Fu8, 0xBDu8, 0xC1u8], zcpu, K_LZCNT_RR, true)?
+
+        // BT / BTS / BTR / BTC (RR, RI, MI, MR).
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xA3u8, 0xC8u8], base, K_BT_RR, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xBAu8, 0xE0u8, 0x03u8], base, K_BT_RI, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xABu8, 0xC8u8], base, K_BIT_RR, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xBAu8, 0xF0u8, 0x03u8], base, K_BIT_RI, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xBAu8, 0xF8u8, 0x03u8], base, K_BIT_RI, true)?
+        let _ = ext_assert_parity(code, [0x49u8, 0x0Fu8, 0xBAu8, 0x20u8, 0x04u8], base, K_BIT_MI, true)? // bt qword ptr [r8], 4
+        let _ = ext_assert_parity(code, [0x49u8, 0x0Fu8, 0xA3u8, 0x08u8], base, K_BIT_MR, true)?
+
+        // Rotates & double shifts.
+        let _ = ext_assert_parity(code, [0x48u8, 0xC1u8, 0xC0u8, 0x0Du8], base, K_ROL_RI, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0xD3u8, 0xC0u8], base, K_ROL_RC, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0xC1u8, 0xC8u8, 0x0Du8], base, K_ROR_RI, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0xD3u8, 0xC8u8], base, K_ROR_RC, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xA4u8, 0xC8u8, 0x0Cu8], base, K_SHLD_R, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xADu8, 0xC8u8], base, K_SHRD_R, true)?
+
+        // MUL / IMUL1 / DIV / IDIV (incl. zero & overflow).
+        let _ = ext_assert_parity(code, [0x48u8, 0xF7u8, 0xE3u8], base, K_MUL1, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0xF7u8, 0xEBu8], base, K_IMUL1, true)?
+        let (_, ov8) = ext_assert_parity(code, [0xF6u8, 0xF3u8], base, K_DIV, true)? // div bl overflow
+        assert ov8 == .DivideOverflow { rip: code }
+        let d8cpu = base.clone()
+        d8cpu.write_gpr(.RAX, 100u64)
+        let _ = ext_assert_parity(code, [0xF6u8, 0xF3u8], d8cpu, K_DIV, true)? // div bl exact
+        let _ = ext_assert_parity(code, [0x48u8, 0xF7u8, 0xF3u8], base, K_DIV, true)? // div rbx
+        let _ = ext_assert_parity(code, [0x48u8, 0xF7u8, 0xFBu8], base, K_IDIV, true)? // idiv rbx
+        let (_, zstop) = ext_assert_parity(code, [0x48u8, 0xF7u8, 0xF1u8], zcpu, K_DIV, true)?
+        assert zstop == .DivideByZero { rip: code }
+
+        // XCHG_RR, BSWAP, SETCC_M, PUSH_M, POP_M, LEAVE, MOVBE, logic RM, FLAG_OP, SEXT_ACC.
+        let _ = ext_assert_parity(code, [0x48u8, 0x87u8, 0xC3u8], base, K_XCHG_RR, true)?
+        let _ = ext_assert_parity(code, [0x48u8, 0x0Fu8, 0xC8u8], base, K_BSWAP_R, true)?
+        let _ = ext_assert_parity(code, [0x0Fu8, 0xC8u8], base, K_BSWAP_R, true)?
+        let _ = ext_assert_parity(code, [0x41u8, 0x0Fu8, 0x92u8, 0x00u8], base, K_SETCC_M, true)?
+        let _ = ext_assert_parity(code, [0x41u8, 0xFFu8, 0x30u8], base, K_PUSH_M, true)?
+        let _ = ext_assert_parity(code, [0x41u8, 0x8Fu8, 0x00u8], base, K_POP_M, true)?
+        let _ = ext_assert_parity(code, [0x8Fu8, 0x44u8, 0x24u8, 0x08u8], base, K_POP_M, true)? // pop [rsp+8]
+        let _ = ext_assert_parity(code, [0xC9u8], base, K_LEAVE, true)?
+        let _ = ext_assert_parity(code, [0x49u8, 0x0Fu8, 0x38u8, 0xF0u8, 0x00u8], base, K_MOVBE_RM, true)?
+        let _ = ext_assert_parity(code, [0x49u8, 0x0Fu8, 0x38u8, 0xF1u8, 0x00u8], base, K_MOVBE_MR, true)?
+        let _ = ext_assert_parity(code, [0x49u8, 0x23u8, 0x00u8], base, K_AND_RM, true)?
+        let _ = ext_assert_parity(code, [0x49u8, 0x0Bu8, 0x00u8], base, K_OR_RM, true)?
+        let _ = ext_assert_parity(code, [0x49u8, 0x33u8, 0x00u8], base, K_XOR_RM, true)?
+        let _ = ext_assert_parity(code, [0x49u8, 0x85u8, 0x00u8], base, K_TEST_RM, true)? // test [r8], rax
+        let _ = ext_assert_parity(code, [0xF5u8], base, K_FLAG_OP, true)? // cmc
+        let _ = ext_assert_parity(code, [0x9Fu8], base, K_FLAG_OP, true)? // lahf
+        let _ = ext_assert_parity(code, [0x48u8, 0x99u8], base, K_SEXT_ACC, true)? // cqo
+        let _ = ext_assert_parity(code, [0x48u8, 0x98u8], base, K_SEXT_ACC, true)? // cdqe
+
+        // MOVD/MOVQ, CVT, VBIT, VINT, VFP, VSHUF, MOVMSK, PINSR, PEXTR, VBROADCAST, PMOVX, VFMA, VBLENDV, VTEST, VMOV.
+        let _ = ext_assert_parity(code, [0x66u8, 0x48u8, 0x0Fu8, 0x6Eu8, 0xC0u8], base, K_MOVD_XG, true)?
+        let _ = ext_assert_parity(code, [0x66u8, 0x48u8, 0x0Fu8, 0x7Eu8, 0xC0u8], base, K_MOVD_GX, true)?
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE1u8, 0xF9u8, 0x6Eu8, 0xC0u8], base, K_MOVD_XG, true)? // vmovq xmm0, rax
+        let _ = ext_assert_parity(code, [0xF3u8, 0x0Fu8, 0x2Au8, 0xC1u8], base, K_CVTSI, true)? // cvtsi2ss xmm0, ecx
+        let _ = ext_assert_parity(code, [0xF2u8, 0x48u8, 0x0Fu8, 0x2Au8, 0xC1u8], base, K_CVTSI, true)? // cvtsi2sd xmm0, rcx
+        let _ = ext_assert_parity(code, [0xF3u8, 0x0Fu8, 0x2Cu8, 0xC0u8], base, K_CVTF2I, true)? // cvttss2si eax, xmm0
+        let _ = ext_assert_parity(code, [0xF3u8, 0x0Fu8, 0x5Au8, 0xC1u8], base, K_CVTF2F, true)? // cvtss2sd xmm0, xmm1
+        let _ = ext_assert_parity(code, [0x66u8, 0x0Fu8, 0xEFu8, 0xC1u8], base, K_VBIT_RR, true)? // pxor xmm0, xmm1
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFDu8, 0xEFu8, 0xC1u8], base, K_VBIT_RR, true)? // vpxor ymm0, ymm0, ymm1
+        let _ = ext_assert_parity(code, [0xC4u8, 0xC1u8, 0x74u8, 0x5Cu8, 0x00u8], base, K_VFP_RM, true)? // vsubps ymm0, ymm1, [r8]
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFDu8, 0xFEu8, 0xC1u8], base, K_VINT_RR, true)? // vpaddd ymm0, ymm0, ymm1
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0x7Du8, 0x40u8, 0xC1u8], base, K_VINT_RR, true)? // vpmulld ymm0, ymm0, ymm1
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFCu8, 0x58u8, 0xC1u8], base, K_VFP_RR, true)? // vaddps ymm0, ymm0, ymm1
+        let _ = ext_assert_parity(code, [0x0Fu8, 0x58u8, 0xC1u8], base, K_VFP_RR, true)? // addps xmm0, xmm1
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFDu8, 0x70u8, 0xC1u8, 0x1Bu8], base, K_VSHUF, true)? // vpshufd ymm0, ymm1, 0x1b
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0x7Du8, 0x00u8, 0xC1u8], base, K_VSHUF, true)? // vpshufb ymm0, ymm0, ymm1
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFDu8, 0xD7u8, 0xC2u8], base, K_MOVMSK, true)? // vpmovmskb eax, ymm2
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFCu8, 0x50u8, 0xC2u8], base, K_MOVMSK, true)? // vmovmskps eax, ymm2
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE3u8, 0x71u8, 0x22u8, 0xC0u8, 0x02u8], base, K_PINSR, true)? // vpinsrd xmm0, xmm1, eax, 2
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE3u8, 0x79u8, 0x16u8, 0xC0u8, 0x01u8], base, K_PEXTR, true)? // vpextrd eax, xmm0, 1
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0x7Du8, 0x58u8, 0xC1u8], base, K_VBROADCAST, true)? // vpbroadcastd ymm0, xmm1
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0x7Du8, 0x20u8, 0xC2u8], base, K_PMOVX, true)? // vpmovsxbw ymm0, xmm2
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0x75u8, 0x98u8, 0xC2u8], base, K_VFMA, true)? // vfmadd132ps ymm0, ymm1, ymm2
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF1u8, 0xA9u8, 0xC2u8], base, K_VFMA, true)? // vfmadd213sd xmm0, xmm1, xmm2
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE3u8, 0x7Du8, 0x4Au8, 0xC1u8, 0x20u8], base, K_VBLENDV, true)? // vblendvps ymm0, ymm0, ymm1, ymm2
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE3u8, 0x7Du8, 0x02u8, 0xC1u8, 0x5Au8], base, K_VBLENDV, true)? // vpblendd ymm0, ymm0, ymm1, 0x5a
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0x7Du8, 0x17u8, 0xC2u8], base, K_VTEST, true)? // vptest ymm0, ymm2
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0x7Du8, 0x0Eu8, 0xC2u8], base, K_VTEST, true)? // vtestps ymm0, ymm2
+        let _ = ext_assert_parity(code, [0xC4u8, 0xC1u8, 0x7Cu8, 0x28u8, 0x00u8], base, K_VMOV, true)? // vmovaps ymm0, [r8]
+        // Unaligned `vmovaps ymm0, [r8]` raises `#GP`.
+        let ucpu = base.clone()
+        ucpu.write_gpr(.R8, data + 0x101u64)
+        let (_, gp) = ext_assert_parity(code, [0xC4u8, 0xC1u8, 0x7Cu8, 0x28u8, 0x00u8], ucpu, K_VMOV, true)?
+        assert gp == .GeneralProtection { rip: code }
+
+        // BMI1/2.
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF0u8, 0xF2u8, 0xC3u8], base, K_BMI_R, true)? // andn rax, rcx, rbx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF8u8, 0xF3u8, 0xDBu8], base, K_BMI_R, true)? // blsi rax, rbx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF3u8, 0xF5u8, 0xC1u8], base, K_BMI_R, true)? // pdep rax, rcx, rcx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF2u8, 0xF5u8, 0xC1u8], base, K_BMI_R, true)? // pext rax, rcx, rcx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF3u8, 0xF6u8, 0xC3u8], base, K_BMI_R, true)? // mulx rax, rcx, rbx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE3u8, 0xFBu8, 0xF0u8, 0xC0u8, 0x0Bu8], base, K_BMI_R, true)? // rorx rax, rax, 11
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF2u8, 0xF7u8, 0xC0u8], base, K_BMI_R, true)? // sarx rax, rax, rcx
+
+        // `K_STRING` & `K_LOOP`.
+        port_guest_mem.write_from(data + 0x40u64, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+        let _ = ext_assert_parity(code, [0xA5u8], base, K_STRING, true)? // movsd
+        let _ = ext_assert_parity(code, [0xF3u8, 0xA4u8], base, K_STRING, true)? // rep movsb
+        let _ = ext_assert_parity(code, [0xF3u8, 0xABu8], base, K_STRING, true)? // rep stosd
+        let _ = ext_assert_parity(code, [0xE2u8, 0xFEu8], base, K_LOOP, true)? // loop -2
+        let _ = ext_assert_parity(code, [0xE3u8, 0x04u8], zcpu, K_LOOP, true)? // jrcxz +4
+        let _ = ext_assert_parity(code, [0xE3u8, 0x04u8], base, K_LOOP, true)? // jrcxz not taken
+        let _ = ext_assert_parity(code, [0xF3u8, 0xA6u8], base, K_STRING, true)? // repe cmpsb
+        let _ = ext_assert_parity(code, [0xF2u8, 0xAEu8], base, K_STRING, true)? // repne scasb
+        let _ = ext_assert_parity(code, [0x48u8, 0xADu8], base, K_STRING, true)? // lodsq
+        let _ = ext_assert_parity(code, [0xE1u8, 0x02u8], base, K_LOOP, true)? // loope
+        let _ = ext_assert_parity(code, [0xE0u8, 0x02u8], base, K_LOOP, true)? // loopne
+
+        // Negative signed bit offset on `bt [r8], rcx`, `mulx rax, rax, rbx` alias, `zmm_hi_dirty` fallback,
+        // and VEX inexact `vcvtsi2ss` fallback preserving sticky `MXCSR.PE`.
+        let ncpu = base.clone()
+        ncpu.write_gpr(.RCX, std.u64.wrapping_sub(0u64, 4u64))
+        port_guest_mem.wr_u64(data + 0xF8u64, 0xF000_0000_0000_0000u64)?
+        let _ = ext_assert_parity(code, [0x49u8, 0x0Fu8, 0xA3u8, 0x08u8], ncpu, K_BIT_MR, true)?
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xFBu8, 0xF6u8, 0xC3u8], base, K_BMI_R, true)? // mulx rax, rax, rbx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF0u8, 0xF7u8, 0xC3u8], base, K_BMI_R, true)? // bextr rax, rbx, rcx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF8u8, 0xF3u8, 0xD3u8], base, K_BMI_R, true)? // blsmsk rax, rbx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF8u8, 0xF3u8, 0xCBu8], base, K_BMI_R, true)? // blsr rax, rbx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF0u8, 0xF5u8, 0xC3u8], base, K_BMI_R, true)? // bzhi rax, rbx, rcx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF1u8, 0xF7u8, 0xC3u8], base, K_BMI_R, true)? // shlx rax, rbx, rcx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE2u8, 0xF3u8, 0xF7u8, 0xC3u8], base, K_BMI_R, true)? // shrx rax, rbx, rcx
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE1u8, 0xFAu8, 0x2Au8, 0xC0u8], base, K_CVTSI, false)? // vcvtsi2ss xmm0, xmm0, rax (inexact -> fallback)
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFBu8, 0x2Au8, 0xC1u8], base, K_CVTSI, true)? // vcvtsi2sd xmm0, xmm0, ecx (exact -> fast)
+        let _ = ext_assert_parity(code, [0x66u8, 0x0Fu8, 0x38u8, 0x10u8, 0xC1u8], base, K_VBLENDV, true)? // pblendvb xmm0, xmm1
+        let _ = ext_assert_parity(code, [0xC4u8, 0xE3u8, 0x7Du8, 0x0Eu8, 0xC1u8, 0xA5u8], base, K_VBLENDV, true)? // vpblendw ymm0, ymm0, ymm1, 0xa5
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFDu8, 0xC6u8, 0xC1u8, 0x0Bu8], base, K_VSHUF, true)? // vshufpd ymm0, ymm0, ymm1, 0x0b
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFCu8, 0x14u8, 0xC1u8], base, K_VSHUF, true)? // vunpcklps ymm0, ymm0, ymm1
+        let _ = ext_assert_parity(code, [0x49u8, 0x0Fu8, 0xBDu8, 0x00u8], base, K_BSR_RM, true)? // bsr rax, [r8]
+        let _ = ext_assert_parity(code, [0xF3u8, 0x49u8, 0x0Fu8, 0xB8u8, 0x00u8], base, K_POPCNT_RM, true)? // popcnt rax, [r8]
+        let _ = ext_assert_parity(code, [0xC4u8, 0xC1u8, 0x75u8, 0xEFu8, 0x00u8], base, K_VBIT_RM, true)? // vpxor ymm0, ymm1, [r8]
+        let _ = ext_assert_parity(code, [0xC4u8, 0xC1u8, 0x75u8, 0xFEu8, 0x00u8], base, K_VINT_RM, true)? // vpaddd ymm0, ymm1, [r8]
+        // `zmm_hi_dirty != 0` cleanly falls back to `x86_interp` on VEX vector writes.
+        let (avx_pg, avx_len) = alloc_rw_page()?
+        defer { let _ = try port_guest_mem.vm_free(avx_pg, avx_len) }
+        let dirty_cpu = base.clone()
+        dirty_cpu.jx.avx512_state = avx_pg
+        dirty_cpu.jx.zmm_hi_dirty = 1u16
+        port_guest_mem.wr_u64(avx_pg, 0xDEAD_BEEFu64)?
+        let _ = ext_assert_parity(code, [0xC5u8, 0xFDu8, 0xEFu8, 0xC1u8], dirty_cpu, K_VBIT_RR, false)?
+    }
+}
+
+test "port_interp_arm64 gating threshold and randomized 24-handler parity" {
+    provide { port_guest_mem.GuestMemSys } {
+        // 1. Threshold & flag-liveness gating.
+        let add64 = make_arm64_test_op(K_ADD_RR, FAST_W64, 0u8, 1u8, 0u64)
+        let mov64 = make_arm64_test_op(K_MOV_RR, FAST_W64, 0u8, 1u8, 0u64)
+        let cmp64 = make_arm64_test_op(K_CMP_RR, FAST_W64, 0u8, 1u8, 0u64)
+        let tok: [u16; 32] = [0u16; 32]
+        let imm: [u64; 32] = [0u64; 32]
+
+        // Fewer than 3 ops before flag overwrite -> rejected.
+        let short_ops: [FastOp; 4] = [add64, add64, cmp64, FastOp.empty()]
+        assert encode_arm64_prefix(short_ops, 0u64, 3u64, mut tok, mut imm) == (0u8, 0u16)
+
+        // Exactly 3 ops + cmp -> certified (3, bit 0).
+        let ok_ops: [FastOp; 4] = [add64, add64, add64, cmp64]
+        assert encode_arm64_prefix(ok_ops, 0u64, 4u64, mut tok, mut imm) == (3u8, 1u16)
+
+        // Fences block dirty prefixes.
+        let fences: [FastOp; 10] = [
+            make_arm64_test_op(K_ADC_RR, FAST_W64, 0u8, 1u8, 0u64),
+            make_arm64_test_op(K_SBB_RR, FAST_W64, 0u8, 1u8, 0u64),
+            make_arm64_test_op(K_MOV_RM, FAST_W64, 0u8, 1u8, 0u64),
+            make_arm64_test_op(K_MOV_MR, FAST_W64, 0u8, 1u8, 0u64),
+            FastOp.empty(),
+            make_arm64_test_op(K_CALL_IND, FAST_W64, 0u8, FAST_REG_NONE, 0u64),
+            make_arm64_test_op(K_INC_R, FAST_W64, 0u8, FAST_REG_NONE, 0u64),
+            make_arm64_test_op(K_ADD_RR, FAST_W16, 0u8, 1u8, 0u64),
+            make_arm64_test_op(K_ADD_RR, FAST_W64, 4u8, 1u8, 0u64),
+            make_arm64_test_op(K_ADD_RR, FAST_W64, 0u8, 16u8, 0u64),
+        ]
+        for fi in 0u64..10u64 {
+            let fops: [FastOp; 6] = [add64, add64, add64, fences[fi], add64, cmp64]
+            assert encode_arm64_prefix(fops, 0u64, 6u64, mut tok, mut imm) == (0u8, 0u16)
+        }
+
+        // Pure MOV prefix leaves last MOV before `K_GENERIC`.
+        let mops: [FastOp; 6] = [mov64, mov64, mov64, mov64, mov64, FastOp.empty()]
+        assert encode_arm64_prefix(mops, 0u64, 6u64, mut tok, mut imm) == (4u8, 1u16)
+
+        // 2. Randomized 24-handler parity test against scalar `FastOp` execution.
+        let seed = 0xB724_390F_560D_EF17u64
+        let seen: u32 = 0u32
+        let rr_kinds: [u8; 6] = [K_ADD_RR, K_SUB_RR, K_AND_RR, K_OR_RR, K_XOR_RR, K_MOV_RR]
+        let ri_kinds: [u8; 6] = [K_ADD_RI, K_SUB_RI, K_AND_RI, K_OR_RI, K_XOR_RI, K_MOV_RI]
+        for trial in 0u64..512u64 {
+            let c_arm = x86_cpu.Cpu.new()
+            for r in 0u64..16u64 {
+                c_arm.gpr[r] = xorshift64(mut seed)
+                c_arm.last_bits[r] = if (xorshift64(mut seed) & 1u64) != 0u64 { 8u8 } else { 16u8 }
+            }
+            c_arm.jx.lb_on = (trial & 1u64).to_u8()
+            c_arm.cf = true
+            c_arm.df = true
+            c_arm.pfv = 0xF1u8
+            let c_ref = c_arm.clone()
+
+            let ops: [FastOp; 32] = [FastOp.empty(); 32]
+            let count = 3u64 + (xorshift64(mut seed) % 28u64)
+            for j in 0u64..count {
+                let is_64 = (xorshift64(mut seed) & 1u64) != 0u64
+                let is_imm = (xorshift64(mut seed) & 1u64) != 0u64
+                let h = xorshift64(mut seed) % 6u64
+                let dst = (xorshift64(mut seed) & 15u64).to_u8()
+                if dst == 4u8 { dst = 0u8 }
+                let src = (xorshift64(mut seed) & 15u64).to_u8()
+                let wc = if is_64 { FAST_W64 } else { FAST_W32 }
+                let iv = xorshift64(mut seed) & (if is_64 { std.u64.MAX } else { 0xFFFF_FFFFu64 })
+                ops[j] = make_arm64_test_op(if is_imm { ri_kinds[h] } else { rr_kinds[h] }, wc, dst, src, iv)
+            }
+            ops[count] = make_arm64_test_op(K_CMP_RR, FAST_W64, 1u8, 9u8, 0u64)
+            let (n, writes) = encode_arm64_prefix(ops, 0u64, count + 1u64, mut tok, mut imm)
+            assert n.to_u64() == count
+            for j in 0u64..count {
+                seen |= 1u32 << (tok[j] >> 8).to_u32()
+            }
+            port_guest_mem.interp_arm64_run(mut c_arm.gpr, tok, imm, count)?
+            let m = writes
+            while m != 0u16 {
+                c_arm.last_bits[m.trailing_zeros().to_u64()] = 64u8
+                m &= m - 1u16
+            }
+            for j in 0u64..count {
+                let op = ops[j]
+                let wc = op.sub
+                let a = fast_rget(c_ref, op.dst, wc)
+                let b = match op.kind {
+                    K_ADD_RI | K_SUB_RI | K_AND_RI | K_OR_RI | K_XOR_RI | K_MOV_RI => op.disp_or_imm
+                    _ => fast_rget(c_ref, op.src, wc)
+                }
+                let r = match op.kind {
+                    K_ADD_RR | K_ADD_RI => std.u64.wrapping_add(a, b)
+                    K_SUB_RR | K_SUB_RI => std.u64.wrapping_sub(a, b)
+                    K_AND_RR | K_AND_RI => a & b
+                    K_OR_RR | K_OR_RI => a | b
+                    K_XOR_RR | K_XOR_RI => a ^ b
+                    _ => b
+                }
+                fast_rset(mut c_ref, op.dst, wc, r)
+            }
+            assert c_arm.gpr == c_ref.gpr
+            assert c_arm.last_bits == c_ref.last_bits
+            assert c_arm.df == c_ref.df
+        }
+        assert seen == ((1u32 << 24u32) - 1u32)
+
+        // 3. End-to-end `ExecEngine.set_interp_arm64(true)` + budget boundary + parity.
+        let (code, clen) = alloc_rw_page()?
+        let (stack, slen) = alloc_rw_page()?
+        defer {
+            let _ = try port_guest_mem.vm_free(code, clen)
+            let _ = try port_guest_mem.vm_free(stack, slen)
+        }
+        // add rax, rcx; sub rax, rdx; xor rax, r8; or eax, 0x15; cmp rax, r9; ret
+        let prog: [u8; 20] = [
+            0x48u8, 0x01u8, 0xC8u8,
+            0x48u8, 0x29u8, 0xD0u8,
+            0x4Cu8, 0x31u8, 0xC0u8,
+            0x83u8, 0xC8u8, 0x15u8,
+            0x4Cu8, 0x39u8, 0xC8u8,
+            0xC3u8, 0x90u8, 0x90u8, 0x90u8, 0x90u8,
+        ]
+        port_guest_mem.write_from(code, prog)?
+        let rsp = (stack + slen - 0x40u64) & (std.u64.MAX ^ 15u64)
+
+        let eng_off = ExecEngine.new()
+        let eng_on = ExecEngine.new()
+        defer {
+            let _ = try eng_off.close()
+            let _ = try eng_on.close()
+        }
+        assert !eng_on.is_interp_arm64_enabled()
+        eng_on.set_interp_arm64(true)
+        assert eng_on.is_interp_arm64_enabled()
+
+        // Test every budget from 1..=8 so `budget <= count` cuts match identically.
+        for b in 1u64..=8u64 {
+            let c0 = x86_cpu.Cpu.new()
+            let c1 = x86_cpu.Cpu.new()
+            c0.write_gpr(.RSP, rsp)
+            c1.write_gpr(.RSP, rsp)
+            c0.write_gpr(.RAX, 12345u64)
+            c1.write_gpr(.RAX, 12345u64)
+            let s0 = eng_off.call_guest_no_hooks(mut c0, code, GuestArgs.regs(100u64, 30u64, 0x5Au64, 0x77u64), b)?
+            let s1 = eng_on.call_guest_no_hooks(mut c1, code, GuestArgs.regs(100u64, 30u64, 0x5Au64, 0x77u64), b)?
+            assert s0 == s1
+            assert c0.gpr == c1.gpr
+            assert c0.rflags() == c1.rflags()
+            assert c0.rip == c1.rip
+        }
+        let st = eng_on.interp_arm64_stats()
+        assert st.prefixes_compiled == 1u64
+        assert st.prefix_entries == 4u64 // budgets 5, 6, 7, 8 (strictly > 4)
+        assert st.prefix_steps == 16u64
+        assert eng_off.fast_cache.arm64_meta.is_empty()
+
+        // Invalidation clears `arm64_meta` so a subsequent fill recompiles cleanly.
+        let _ = eng_on.fast_cache.invalidate_range(code, 4u64)
+        let c2 = x86_cpu.Cpu.new()
+        c2.write_gpr(.RSP, rsp)
+        c2.write_gpr(.RAX, 12345u64)
+        assert eng_on.call_guest_no_hooks(mut c2, code, GuestArgs.regs(100u64, 30u64, 0x5Au64, 0x77u64), 8u64)?
+            is .Returned { .. }
+        assert eng_on.interp_arm64_stats().prefixes_compiled == 2u64
+    }
+}

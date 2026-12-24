@@ -1079,3 +1079,109 @@ test "ud0 ud1 and shared mmx routing through step_detail" {
         assert !uses_x87_state(mk2(.Paddb, op_r(.XMM0), op_r(.XMM1)))
     }
 }
+
+test "sse4a rdpid xtest descriptor stores and privileged ud2 ops" {
+    provide { port_guest_mem.GuestMemSys } {
+        let (page, plen) = alloc_scratch()?
+        defer { let _ = try port_guest_mem.vm_free(page, plen) }
+        let ctx = InterpCtx.default()
+        let cpu = x86_cpu.Cpu.new()
+        cpu.rip = TEST_BASE_IP
+
+        // `rdpid` returns 0 by default (and `ctx.tsc_aux` when set).
+        cpu.write_gpr(.R13, 0xFFFF_FFFF_FFFF_FFFFu64)
+        assert step_detail(mut cpu, mk1(.Rdpid, op_r(.R13)), ctx)? == .Step
+        assert cpu.read_gpr(.R13) == 0u64
+        let ctx_aux = InterpCtx.default()
+        ctx_aux.tsc_aux = 0x1234u32
+        assert step_detail(mut cpu, mk1(.Rdpid, op_r(.RAX)), ctx_aux)? == .Step
+        assert cpu.read_gpr(.RAX) == 0x1234u64
+
+        // `xtest` sets ZF=1 and clears CF/OF/SF/PF.
+        cpu.zf = false
+        cpu.cf = true
+        cpu.of = true
+        cpu.sf = true
+        cpu.set_pf(true)
+        assert step_detail(mut cpu, mk0(.Xtest), ctx)? == .Step
+        assert cpu.zf && !cpu.cf && !cpu.of && !cpu.sf && !cpu.pf()
+
+        // `sgdt`/`sidt`/`sldt`/`str`/`smsw` match Rust `generic_ops.rs`.
+        let mem10 = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RAX, index: .None, scale: 0u8, seg: .None, size_bytes: 10u8 })
+        let mem2 = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RAX, index: .None, scale: 0u8, seg: .None, size_bytes: 2u8 })
+        cpu.write_gpr(.RAX, page + 3u64)
+        assert step_detail(mut cpu, mk1(.Sgdt, mem10), ctx)? == .Step
+        assert port_guest_mem.rd_u16(page + 3u64)? == 0x0057u16
+        assert port_guest_mem.rd_u64(page + 5u64)? == 0xFFFF_F800_0000_1000u64
+        cpu.write_gpr(.RAX, page + 32u64)
+        assert step_detail(mut cpu, mk1(.Sidt, mem10), ctx)? == .Step
+        assert port_guest_mem.rd_u16(page + 32u64)? == 0x0FFFu16
+        assert port_guest_mem.rd_u64(page + 34u64)? == 0xFFFF_F800_0000_0000u64
+        cpu.write_gpr(.RBX, 0xFFFF_FFFF_FFFF_FFFFu64)
+        assert step_detail(mut cpu, mk1(.Sldt, op_r(.EBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RBX) == 0u64
+        assert step_detail(mut cpu, mk1(.Str, op_r(.EBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RBX) == 0x0040u64
+        assert step_detail(mut cpu, mk1(.Smsw, op_r(.BX)), ctx)? == .Step
+        assert cpu.read_gpr(.RBX) == 0x0033u64
+        assert step_detail(mut cpu, mk1(.Smsw, op_r(.EBX)), ctx)? == .Step
+        assert cpu.read_gpr(.RBX) == 0x8005_0033u64
+        cpu.write_gpr(.RAX, page + 64u64)
+        port_guest_mem.wr_u64(page + 64u64, 0xAAAA_AAAA_AAAA_AAAAu64)?
+        assert step_detail(mut cpu, mk1(.Smsw, mem2), ctx)? == .Step
+        assert port_guest_mem.rd_u16(page + 64u64)? == 0x0033u16
+
+        // Unadvertised `FSGSBASE` and privileged ops return `.Ud2` cleanly.
+        assert step_detail(mut cpu, mk1(.Rdfsbase, op_r(.RAX)), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        assert step_detail(mut cpu, mk1(.Rdgsbase, op_r(.RAX)), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        assert step_detail(mut cpu, mk1(.Wrfsbase, op_r(.RAX)), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        assert step_detail(mut cpu, mk1(.Wrgsbase, op_r(.RAX)), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        let priv_ops: [x86_ir.Mnemonic; 5] = [.Monitor, .Mwait, .Swapgs, .Sysenter, .Xsetbv]
+        for mn in priv_ops {
+            assert step_detail(mut cpu, mk0(mn), ctx)? == .Ud2 { rip: TEST_BASE_IP }
+        }
+
+        // Cache/prefetch/x87 hint ops act as clean no-ops.
+        let hints: [x86_ir.Mnemonic; 6] = [.Cldemote, .Prefetchit0, .Prefetchit1, .Feni, .Fdisi, .Fsetpm]
+        for mn in hints {
+            assert step_detail(mut cpu, mk0(mn), ctx)? == .Step
+        }
+
+        // AMD SSE4A: `extrq` (imm & reg, including len == 0 -> 64), `insertq` (imm & reg), `movntss`, `movntsd`.
+        cpu.xmm_set(1u8, 0x0123_4567_89AB_CDEFu64, 0x1111_2222_3333_4444u64)
+        let ex_imm = mk2(.Extrq, op_r(.XMM1), x86_ir.Operand.imm(12u64, 8u16))
+        ex_imm.op_count = 3u8
+        ex_imm.set_op(2u8, x86_ir.Operand.imm(8u64, 8u16))
+        assert step_detail(mut cpu, ex_imm, ctx)? == .Step
+        assert cpu.xmm_get(1u8) == (0x0000_0000_0000_0BCDu64, 0x1111_2222_3333_4444u64)
+
+        cpu.xmm_set(1u8, 0x0123_4567_89AB_CDEFu64, 0x9999u64)
+        cpu.xmm_set(2u8, 0x0000_0000_0000_0000u64, 0u64) // len=0 -> 64, idx=0
+        assert step_detail(mut cpu, mk2(.Extrq, op_r(.XMM1), op_r(.XMM2)), ctx)? == .Step
+        assert cpu.xmm_get(1u8) == (0x0123_4567_89AB_CDEFu64, 0x9999u64)
+
+        cpu.xmm_set(1u8, 0xAAAA_AAAA_AAAA_AAAAu64, 0x7777u64)
+        cpu.xmm_set(2u8, 0x0000_0000_0000_0555u64, 0u64)
+        let ins_imm = mk2(.Insertq, op_r(.XMM1), op_r(.XMM2))
+        ins_imm.op_count = 4u8
+        ins_imm.set_op(2u8, x86_ir.Operand.imm(8u64, 8u16))
+        ins_imm.set_op(3u8, x86_ir.Operand.imm(16u64, 8u16))
+        assert step_detail(mut cpu, ins_imm, ctx)? == .Step
+        assert cpu.xmm_get(1u8) == (0xAAAA_AAAA_AA55_AAAAu64, 0x7777u64)
+
+        cpu.xmm_set(1u8, 0xFFFF_FFFF_FFFF_FFFFu64, 0x8888u64)
+        cpu.xmm_set(2u8, 0x0000_0000_0000_0012u64, 0x0000_0000_0000_2008u64) // len=8, idx=32
+        assert step_detail(mut cpu, mk2(.Insertq, op_r(.XMM1), op_r(.XMM2)), ctx)? == .Step
+        assert cpu.xmm_get(1u8) == (0xFFFF_FF12_FFFF_FFFFu64, 0x8888u64)
+
+        cpu.write_gpr(.RAX, page + 97u64)
+        cpu.xmm_set(3u8, 0x1122_3344_5566_7788u64, 0u64)
+        let mem4 = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RAX, index: .None, scale: 0u8, seg: .None, size_bytes: 4u8 })
+        let mem8 = x86_ir.Operand.mem(x86_ir.MemOp { disp: 0i64, base: .RAX, index: .None, scale: 0u8, seg: .None, size_bytes: 8u8 })
+        assert step_detail(mut cpu, mk2(.Movntss, mem4, op_r(.XMM3)), ctx)? == .Step
+        assert port_guest_mem.rd_u32(page + 97u64)? == 0x5566_7788u32
+        cpu.write_gpr(.RAX, page + 113u64)
+        assert step_detail(mut cpu, mk2(.Movntsd, mem8, op_r(.XMM3)), ctx)? == .Step
+        assert port_guest_mem.rd_u64(page + 113u64)? == 0x1122_3344_5566_7788u64
+    }
+}

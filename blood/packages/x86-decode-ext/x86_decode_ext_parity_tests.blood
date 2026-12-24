@@ -1,0 +1,476 @@
+/// Golden-byte, semantic, negative, and `decode_scan_fast` parity tests covering
+/// all extended Legacy, VEX (IFMA/VNNI-INT8/INT16/NE-CONVERT/CMPccXADD/SHA512/SM3/SM4),
+/// and AVX-512 FP16 EVEX encodings.
+namespace x86_decode_ext
+
+priv fn check_parity_ok(hex: str, mn: x86_ir.Mnemonic, op_count: u8) -> ExtDecoded {
+    let buf = from_hex(hex)
+    let ins = check_ok(hex, 0x10000u64, mn, op_count)
+    let fast = decode_scan_fast(buf.view_of(), 0u64, buf.len())
+    let slow = decode_scan_slow(buf.view_of(), 0u64, buf.len())
+    assert fast != 0u64
+    assert fast == slow
+    assert (fast & 0xFFu64) == buf.len()
+    assert ((fast >> 8u32) & 0xFFFu64) == mn.to_u16().to_u64()
+    ins
+}
+
+priv fn check_pmn(hex: str, mn: x86_ir.Mnemonic, op_count: u8) {
+    let _ = check_parity_ok(hex, mn, op_count)
+}
+
+priv fn check_parity_err(hex: str, expected: DecodeError) {
+    assert check_err(hex, 0x10000u64) == expected
+    let buf = from_hex(hex)
+    if !buf.is_empty() {
+        let lim = if buf.len() > MAX_INSN_LEN { MAX_INSN_LEN } else { buf.len() }
+        assert decode_scan_fast(buf.view_of(), 0u64, buf.len()) == 0u64
+        assert decode_scan_slow(buf.view_of(), 0u64, lim) == 0u64
+    }
+}
+
+test "legacy advertised, JIT_ARM64 misc, extras, sal /6, and fwait parity" {
+    // `iret` / `iretd` / `iretq`
+    let ir16 = check_parity_ok("66 cf", .Iret, 0u8)
+    assert ir16.op_size_bits == 16u16 && ir16.flow == .Return && ir16.reg_read == BIT_RSP && ir16.reg_write == BIT_RSP
+    let ir32 = check_parity_ok("cf", .Iretd, 0u8)
+    assert ir32.op_size_bits == 32u16 && ir32.flow == .Return
+    let ir64 = check_parity_ok("48 cf", .Iretq, 0u8)
+    assert ir64.op_size_bits == 64u16 && ir64.flow == .Return
+    // `retf` (`0xCB` / `0xCA imm16`)
+    let rf32 = check_parity_ok("cb", .Retf, 0u8)
+    assert rf32.op_size_bits == 32u16 && rf32.flow == .Return
+    let rf16 = check_parity_ok("66 cb", .Retf, 0u8)
+    assert rf16.op_size_bits == 16u16
+    let rf64 = check_parity_ok("48 cb", .Retf, 0u8)
+    assert rf64.op_size_bits == 64u16
+    let rfi = check_parity_ok("ca 08 00", .Retf, 1u8)
+    assert rfi.operand(0u8).imm == 8u64 && rfi.flow == .Return
+    // `lar` / `lsl` / `verr` / `verw` / `lss` / `lfs` / `lgs`
+    let lar32 = check_parity_ok("0f 02 c3", .Lar, 2u8)
+    assert lar32.operand(0u8).reg == .EAX && lar32.operand(1u8).reg == .EBX && lar32.flag_write == x86_ir.FLAG_MASK_ZF
+    let lar64 = check_parity_ok("48 0f 02 01", .Lar, 2u8)
+    assert lar64.operand(0u8).reg == .RAX && lar64.operand(1u8).mem.size_bytes == 2u8
+    let lar16 = check_parity_ok("66 0f 02 c3", .Lar, 2u8)
+    assert lar16.operand(0u8).reg == .AX && lar16.operand(1u8).reg == .BX
+    let lsl32 = check_parity_ok("0f 03 c3", .Lsl, 2u8)
+    assert lsl32.operand(0u8).reg == .EAX && lsl32.operand(1u8).reg == .EBX
+    let lsl64 = check_parity_ok("48 0f 03 01", .Lsl, 2u8)
+    assert lsl64.operand(0u8).reg == .RAX && lsl64.operand(1u8).mem.size_bytes == 2u8
+    let verr_r = check_parity_ok("0f 00 e3", .Verr, 1u8)
+    assert verr_r.operand(0u8).reg == .EBX && verr_r.flag_write == x86_ir.FLAG_MASK_ZF && verr_r.reg_write == 0u16
+    let verr_16 = check_parity_ok("66 0f 00 e3", .Verr, 1u8)
+    assert verr_16.operand(0u8).reg == .BX && verr_16.flag_write == x86_ir.FLAG_MASK_ZF
+    let verr_m = check_parity_ok("0f 00 20", .Verr, 1u8)
+    assert verr_m.operand(0u8).mem.size_bytes == 2u8
+    let verw_r = check_parity_ok("0f 00 e9", .Verw, 1u8)
+    assert verw_r.operand(0u8).reg == .ECX && verw_r.flag_write == x86_ir.FLAG_MASK_ZF
+    let verw_16 = check_parity_ok("66 0f 00 e9", .Verw, 1u8)
+    assert verw_16.operand(0u8).reg == .CX
+    let verw_m = check_parity_ok("0f 00 28", .Verw, 1u8)
+    assert verw_m.operand(0u8).mem.size_bytes == 2u8
+    let lss16 = check_parity_ok("66 0f b2 03", .Lss, 2u8)
+    assert lss16.operand(0u8).reg == .AX && lss16.operand(1u8).mem.size_bytes == 4u8
+    let lss32 = check_parity_ok("0f b2 03", .Lss, 2u8)
+    assert lss32.operand(0u8).reg == .EAX && lss32.operand(1u8).mem.size_bytes == 6u8
+    let lss64 = check_parity_ok("48 0f b2 03", .Lss, 2u8)
+    assert lss64.operand(0u8).reg == .RAX && lss64.operand(1u8).mem.size_bytes == 10u8
+    let lfs32 = check_parity_ok("0f b4 03", .Lfs, 2u8)
+    assert lfs32.operand(0u8).reg == .EAX && lfs32.operand(1u8).mem.size_bytes == 6u8
+    let lgs64 = check_parity_ok("48 0f b5 03", .Lgs, 2u8)
+    assert lgs64.operand(0u8).reg == .RAX && lgs64.operand(1u8).mem.size_bytes == 10u8
+    check_parity_err("0f b2 c0", .InvalidModRm { rip: 0x10000u64 })
+    check_parity_err("0f b4 c0", .InvalidModRm { rip: 0x10000u64 })
+    check_parity_err("0f b5 c0", .InvalidModRm { rip: 0x10000u64 })
+    // `sal` `/6` alias emits `.Shl` across `C0/C1/D0..=D3`
+    let s_c0 = check_parity_ok("c0 f0 03", .Shl, 2u8)
+    assert s_c0.operand(0u8).reg == .AL && s_c0.operand(1u8).imm == 3u64 && s_c0.flag_write == FM_OSZAPC
+    let s_c1 = check_parity_ok("48 c1 f1 05", .Shl, 2u8)
+    assert s_c1.operand(0u8).reg == .RCX && s_c1.operand(1u8).imm == 5u64
+    let s_c1_16 = check_parity_ok("66 c1 f2 02", .Shl, 2u8)
+    assert s_c1_16.operand(0u8).reg == .DX && s_c1_16.operand(1u8).imm == 2u64
+    let s_d0 = check_parity_ok("d0 f3", .Shl, 2u8)
+    assert s_d0.operand(0u8).reg == .BL && s_d0.operand(1u8).imm == 1u64
+    let s_d1 = check_parity_ok("d1 30", .Shl, 2u8)
+    assert s_d1.operand(0u8).mem.base == .RAX && s_d1.operand(0u8).mem.size_bytes == 4u8 && s_d1.operand(1u8).imm == 1u64
+    let s_d2 = check_parity_ok("d2 f0", .Shl, 2u8)
+    assert s_d2.operand(0u8).reg == .AL && s_d2.operand(1u8).reg == .CL
+    let s_d3 = check_parity_ok("48 d3 f0", .Shl, 2u8)
+    assert s_d3.operand(0u8).reg == .RAX && s_d3.operand(1u8).reg == .CL
+    check_parity_err("f0 c0 f0 01", .InvalidLock { rip: 0x10000u64 })
+    // `JIT_ARM64` misc
+    let cld = check_parity_ok("0f 1c 00", .Cldemote, 1u8)
+    assert cld.operand(0u8).mem.size_bytes == 1u8
+    check_parity_err("0f 1c c0", .InvalidModRm { rip: 0x10000u64 })
+    let isd = check_parity_ok("f3 0f ae e8", .Incsspd, 1u8)
+    assert isd.operand(0u8).reg == .EAX
+    let isq = check_parity_ok("f3 49 0f ae e9", .Incsspq, 1u8)
+    assert isq.operand(0u8).reg == .R9
+    check_parity_err("f3 0f ae 28", .InvalidModRm { rip: 0x10000u64 })
+    let md64 = check_parity_ok("66 0f 38 f8 03", .Movdir64b, 2u8)
+    assert md64.operand(0u8).reg == .RAX && md64.operand(1u8).mem.size_bytes == 64u8 && md64.reg_write == 0u16
+    let md32 = check_parity_ok("67 66 0f 38 f8 03", .Movdir64b, 2u8)
+    assert md32.operand(0u8).reg == .EAX && md32.operand(1u8).mem.size_bytes == 64u8
+    let mdi32 = check_parity_ok("0f 38 f9 18", .Movdiri, 2u8)
+    assert mdi32.operand(0u8).mem.size_bytes == 4u8 && mdi32.operand(1u8).reg == .EBX
+    let mdi64 = check_parity_ok("48 0f 38 f9 18", .Movdiri, 2u8)
+    assert mdi64.operand(0u8).mem.size_bytes == 8u8 && mdi64.operand(1u8).reg == .RBX
+    let pi0 = check_parity_ok("0f 18 3d 10 00 00 00", .Prefetchit0, 1u8)
+    assert pi0.operand(0u8).mem.base == .RIP && pi0.operand(0u8).mem.size_bytes == 1u8
+    let pi1 = check_parity_ok("0f 18 35 20 00 00 00", .Prefetchit1, 1u8)
+    assert pi1.operand(0u8).mem.base == .RIP && pi1.operand(0u8).mem.size_bytes == 1u8
+    // `0F 18 /6` and `/7` with register operand remain `Reservednop`, and `/1` reg stays `InvalidModRm`.
+    check_pmn("0f 18 f0", .Reservednop, 1u8)
+    check_pmn("0f 18 f8", .Reservednop, 1u8)
+    check_parity_err("0f 18 c8", .InvalidModRm { rip: 0x10000u64 })
+    let rssp = check_parity_ok("f3 0f 01 28", .Rstorssp, 1u8)
+    assert rssp.operand(0u8).mem.size_bytes == 8u8
+    check_pmn("f3 0f 01 ea", .Saveprevssp, 0u8)
+    let xa = check_parity_ok("c6 f8 7f", .Xabort, 1u8)
+    assert xa.operand(0u8).imm == 0x7Fu64 && xa.flow == .XbeginXabortXend
+    let xb32 = check_parity_ok("c7 f8 10 00 00 00", .Xbegin, 1u8)
+    assert xb32.flow == .XbeginXabortXend && xb32.operand(0u8).kind == .NearBranch && xb32.operand(0u8).imm == 0x10016u64
+    let xb16 = check_parity_ok("66 c7 f8 fe ff", .Xbegin, 1u8)
+    assert xb16.flow == .XbeginXabortXend && xb16.op_size_bits == 16u16 && xb16.operand(0u8).imm == 0x10003u64
+    check_parity_err("c6 f9 00", .UnsupportedOpcode { rip: 0x10000u64, prefix: 0u8, opcode: 0xC6u8, opcode2: 0xF9u8, has_0f: false })
+    check_parity_err("c7 f9 00 00 00 00", .UnsupportedOpcode { rip: 0x10000u64, prefix: 0u8, opcode: 0xC7u8, opcode2: 0xF9u8, has_0f: false })
+    // Baseline `mov` on `C6/C7 /0` still works identically.
+    check_pmn("c6 c0 05", .Mov, 2u8)
+    check_pmn("c7 c0 01 00 00 00", .Mov, 2u8)
+    // RAO-INT, cache, PKRU, WAITPKG, TSXLDTRK, PTWRITE, RDPMC, waiting x87 NOPs
+    let aa32 = check_parity_ok("0f 38 fc 18", .Aadd, 2u8)
+    assert aa32.operand(0u8).mem.size_bytes == 4u8 && aa32.operand(1u8).reg == .EBX
+    let aa64 = check_parity_ok("48 0f 38 fc 18", .Aadd, 2u8)
+    assert aa64.operand(0u8).mem.size_bytes == 8u8 && aa64.operand(1u8).reg == .RBX
+    check_pmn("66 0f 38 fc 18", .Aand, 2u8)
+    check_pmn("f2 48 0f 38 fc 18", .Aor, 2u8)
+    check_pmn("f3 0f 38 fc 18", .Axor, 2u8)
+    check_parity_err("0f 38 fc c3", .InvalidModRm { rip: 0x10000u64 })
+    check_parity_err("f0 0f 38 fc 18", .InvalidLock { rip: 0x10000u64 })
+    check_pmn("0f 01 fc", .Clzero, 0u8)
+    let rdp = check_parity_ok("0f 01 ee", .Rdpkru, 0u8)
+    assert rdp.reg_read == BIT_RCX && rdp.reg_write == (BIT_RAX | BIT_RDX)
+    let wrp = check_parity_ok("0f 01 ef", .Wrpkru, 0u8)
+    assert wrp.reg_read == (BIT_RAX | BIT_RCX | BIT_RDX) && wrp.reg_write == 0u16
+    let tp32 = check_parity_ok("66 0f ae f0", .Tpause, 1u8)
+    assert tp32.operand(0u8).reg == .EAX
+    let tp_r9d = check_parity_ok("66 41 0f ae f1", .Tpause, 1u8)
+    assert tp_r9d.operand(0u8).reg == .R9D
+    let tp64 = check_parity_ok("66 49 0f ae f1", .Tpause, 1u8)
+    assert tp64.operand(0u8).reg == .R9
+    let um64 = check_parity_ok("f3 0f ae f0", .Umonitor, 1u8)
+    assert um64.operand(0u8).reg == .RAX
+    let um32 = check_parity_ok("67 f3 0f ae f0", .Umonitor, 1u8)
+    assert um32.operand(0u8).reg == .EAX
+    let uw32 = check_parity_ok("f2 0f ae f1", .Umwait, 1u8)
+    assert uw32.operand(0u8).reg == .ECX
+    let uw_r10d = check_parity_ok("f2 41 0f ae f2", .Umwait, 1u8)
+    assert uw_r10d.operand(0u8).reg == .R10D
+    let uw64 = check_parity_ok("f2 49 0f ae f2", .Umwait, 1u8)
+    assert uw64.operand(0u8).reg == .R10
+    // `clwb` (`66 0F AE /6` mem) still decodes without colliding with `tpause` (`66 0F AE /6` reg).
+    check_pmn("66 0f ae 30", .Clwb, 1u8)
+    check_pmn("f2 0f 01 e9", .Xresldtrk, 0u8)
+    check_pmn("f2 0f 01 e8", .Xsusldtrk, 0u8)
+    check_pmn("0f 01 e8", .Serialize, 0u8)
+    let ptw_r = check_parity_ok("f3 0f ae e0", .Ptwrite, 1u8)
+    assert ptw_r.operand(0u8).reg == .EAX
+    let ptw_m = check_parity_ok("f3 48 0f ae 20", .Ptwrite, 1u8)
+    assert ptw_m.operand(0u8).mem.size_bytes == 8u8
+    let rpmc = check_parity_ok("0f 33", .Rdpmc, 0u8)
+    assert rpmc.reg_read == BIT_RCX && rpmc.reg_write == (BIT_RAX | BIT_RDX)
+    check_pmn("9b db e0", .Feni, 0u8)
+    check_pmn("9b db e1", .Fdisi, 0u8)
+    check_pmn("9b db e4", .Fsetpm, 0u8)
+    check_pmn("db e0", .Fneni, 0u8)
+    check_pmn("db e1", .Fndisi, 0u8)
+    check_pmn("db e4", .Fnsetpm, 0u8)
+}
+
+test "vex IFMA, VNNI-INT8/INT16, NE-CONVERT, CMPccXADD, SHA512, SM3, SM4 parity" {
+    check_pmn("c4 e2 e9 b4 cb", .Vpmadd52luq, 3u8)
+    check_pmn("c4 e2 ed b5 cb", .Vpmadd52huq, 3u8)
+    check_pmn("c4 e2 6b 50 cb", .Vpdpbssd, 3u8)
+    check_pmn("c4 e2 6f 51 cb", .Vpdpbssds, 3u8)
+    check_pmn("c4 e2 6a 50 cb", .Vpdpbsud, 3u8)
+    check_pmn("c4 e2 6e 51 cb", .Vpdpbsuds, 3u8)
+    check_pmn("c4 e2 68 50 cb", .Vpdpbuud, 3u8)
+    check_pmn("c4 e2 6c 51 cb", .Vpdpbuuds, 3u8)
+    check_pmn("c4 e2 6a d2 cb", .Vpdpwsud, 3u8)
+    check_pmn("c4 e2 6e d3 cb", .Vpdpwsuds, 3u8)
+    check_pmn("c4 e2 69 d2 cb", .Vpdpwusd, 3u8)
+    check_pmn("c4 e2 6d d3 cb", .Vpdpwusds, 3u8)
+    check_pmn("c4 e2 68 d2 cb", .Vpdpwuud, 3u8)
+    check_pmn("c4 e2 6c d3 cb", .Vpdpwuuds, 3u8)
+    check_pmn("c4 e2 7a b1 08", .Vbcstnebf162ps, 2u8)
+    check_pmn("c4 e2 7d b1 08", .Vbcstnesh2ps, 2u8)
+    check_pmn("c4 e2 7a b0 08", .Vcvtneebf162ps, 2u8)
+    check_pmn("c4 e2 7d b0 08", .Vcvtneeph2ps, 2u8)
+    check_pmn("c4 e2 7b b0 08", .Vcvtneobf162ps, 2u8)
+    check_pmn("c4 e2 7c b0 08", .Vcvtneoph2ps, 2u8)
+    check_pmn("c4 e2 68 da cb", .Vsm3msg1, 3u8)
+    check_pmn("c4 e2 69 da cb", .Vsm3msg2, 3u8)
+    check_pmn("c4 e3 69 de cb 07", .Vsm3rnds2, 4u8)
+    check_pmn("c4 e2 6a da cb", .Vsm4key4, 3u8)
+    check_pmn("c4 e2 6f da cb", .Vsm4rnds4, 3u8)
+    check_pmn("c4 e2 71 e0 18", .Cmpoxadd, 3u8)
+    check_pmn("c4 e2 71 e1 18", .Cmpnoxadd, 3u8)
+    check_pmn("c4 e2 71 e2 18", .Cmpbxadd, 3u8)
+    check_pmn("c4 e2 71 e3 18", .Cmpnbxadd, 3u8)
+    check_pmn("c4 e2 71 e4 18", .Cmpzxadd, 3u8)
+    check_pmn("c4 e2 71 e5 18", .Cmpnzxadd, 3u8)
+    check_pmn("c4 e2 71 e6 18", .Cmpbexadd, 3u8)
+    check_pmn("c4 e2 71 e7 18", .Cmpnbexadd, 3u8)
+    check_pmn("c4 e2 71 e8 18", .Cmpsxadd, 3u8)
+    check_pmn("c4 e2 71 e9 18", .Cmpnsxadd, 3u8)
+    check_pmn("c4 e2 71 ea 18", .Cmppxadd, 3u8)
+    check_pmn("c4 e2 71 eb 18", .Cmpnpxadd, 3u8)
+    check_pmn("c4 e2 71 ec 18", .Cmplxadd, 3u8)
+    check_pmn("c4 e2 71 ed 18", .Cmpnlxadd, 3u8)
+    check_pmn("c4 e2 71 ee 18", .Cmplexadd, 3u8)
+    check_pmn("c4 e2 71 ef 18", .Cmpnlexadd, 3u8)
+    let cx32 = check_parity_ok("c4 e2 71 e0 18", .Cmpoxadd, 3u8)
+    assert cx32.operand(0u8).mem.base == .RAX && cx32.operand(0u8).mem.size_bytes == 4u8
+    assert cx32.operand(1u8).reg == .EBX && cx32.operand(2u8).reg == .ECX && cx32.cond == .O && cx32.flag_write == FM_OSZAPC
+    let cx64 = check_parity_ok("c4 42 a9 e4 08", .Cmpzxadd, 3u8)
+    assert cx64.operand(0u8).mem.base == .R8 && cx64.operand(0u8).mem.size_bytes == 8u8
+    assert cx64.operand(1u8).reg == .R9 && cx64.operand(2u8).reg == .R10 && cx64.cond == .E
+    let nbf_x = check_parity_ok("c4 e2 7a 72 ca", .Vcvtneps2bf16, 2u8)
+    assert nbf_x.operand(0u8).reg == .XMM1 && nbf_x.operand(1u8).reg == .XMM2
+    let nbf_y = check_parity_ok("c4 e2 7e 72 ca", .Vcvtneps2bf16, 2u8)
+    assert nbf_y.operand(0u8).reg == .XMM1 && nbf_y.operand(1u8).reg == .YMM2
+    let sr = check_parity_ok("c4 e2 6f cb cb", .Vsha512rnds2, 3u8)
+    assert sr.operand(0u8).reg == .YMM1 && sr.operand(1u8).reg == .YMM2 && sr.operand(2u8).reg == .XMM3
+    let sm1 = check_parity_ok("c4 e2 7f cc ca", .Vsha512msg1, 2u8)
+    assert sm1.operand(0u8).reg == .YMM1 && sm1.operand(1u8).reg == .XMM2
+    let sm2 = check_parity_ok("c4 e2 7f cd ca", .Vsha512msg2, 2u8)
+    assert sm2.operand(0u8).reg == .YMM1 && sm2.operand(1u8).reg == .YMM2
+    // VEX negative checks: mem-only, reg-only, W, L, vvvv.
+    check_parity_err("c4 e2 71 e0 cb", .InvalidModRm { rip: 0x10000u64 })
+    check_parity_err("c4 e2 75 e0 18", .InvalidVex { rip: 0x10000u64, reason: .InvalidVectorLength })
+    check_parity_err("c4 e2 79 b0 c8", .InvalidModRm { rip: 0x10000u64 })
+    check_parity_err("c4 e2 79 b1 c8", .InvalidModRm { rip: 0x10000u64 })
+    check_parity_err("c4 e2 6d b4 cb", .InvalidVex { rip: 0x10000u64, reason: .InvalidW })
+    check_parity_err("c4 e2 f7 cb c8", .InvalidVex { rip: 0x10000u64, reason: .InvalidW })
+    check_parity_err("c4 e2 7b cc c8", .InvalidVex { rip: 0x10000u64, reason: .InvalidVectorLength })
+    check_parity_err("c4 e2 77 cc c8", .InvalidVex { rip: 0x10000u64, reason: .InvalidVvvv })
+    check_parity_err("c4 e2 7f cc 08", .InvalidModRm { rip: 0x10000u64 })
+    check_parity_err("c4 e2 74 da cb", .InvalidVex { rip: 0x10000u64, reason: .InvalidVectorLength })
+    check_parity_err("c4 e3 75 de cb 01", .InvalidVex { rip: 0x10000u64, reason: .InvalidVectorLength })
+}
+
+test "evex AVX-512 FP16 all 81 new mnemonics plus vmovsh and vmovw parity" {
+    check_pmn("62 f5 7c 08 2f ca", .Vcomish, 2u8)
+    check_pmn("62 f5 7c 08 2f 48 01", .Vcomish, 2u8)
+    check_pmn("62 f5 7c 18 2f ca", .Vcomish, 2u8)
+    check_pmn("62 f5 7c 08 2e ca", .Vucomish, 2u8)
+    check_pmn("62 f5 7c 18 2e ca", .Vucomish, 2u8)
+    check_pmn("62 f5 7c 08 5b ca", .Vcvtdq2ph, 2u8)
+    check_pmn("62 f5 7c 28 5b ca", .Vcvtdq2ph, 2u8)
+    check_pmn("62 f5 7c 48 5b ca", .Vcvtdq2ph, 2u8)
+    check_pmn("62 f5 7c 38 5b 48 01", .Vcvtdq2ph, 2u8)
+    check_pmn("62 f5 7c 18 5b ca", .Vcvtdq2ph, 2u8)
+    check_pmn("62 f5 7f 28 7a ca", .Vcvtudq2ph, 2u8)
+    check_pmn("62 f5 7f c9 7a ca", .Vcvtudq2ph, 2u8)
+    check_pmn("62 f5 fc 08 5b ca", .Vcvtqq2ph, 2u8)
+    check_pmn("62 f5 fc 48 5b ca", .Vcvtqq2ph, 2u8)
+    check_pmn("62 f5 fc 58 5b 48 01", .Vcvtqq2ph, 2u8)
+    check_pmn("62 f5 ff 28 7a ca", .Vcvtuqq2ph, 2u8)
+    check_pmn("62 f5 ff 4a 7a ca", .Vcvtuqq2ph, 2u8)
+    check_pmn("62 f5 7d 08 5b ca", .Vcvtph2dq, 2u8)
+    check_pmn("62 f5 7d 08 5b 48 01", .Vcvtph2dq, 2u8)
+    check_pmn("62 f5 7d 28 5b ca", .Vcvtph2dq, 2u8)
+    check_pmn("62 f5 7d 48 5b ca", .Vcvtph2dq, 2u8)
+    check_pmn("62 f5 7d 58 5b 48 01", .Vcvtph2dq, 2u8)
+    check_pmn("62 f5 7e 18 5b ca", .Vcvttph2dq, 2u8)
+    check_pmn("62 f5 7c 28 79 ca", .Vcvtph2udq, 2u8)
+    check_pmn("62 f5 7c 48 78 ca", .Vcvttph2udq, 2u8)
+    check_pmn("62 f5 7d 08 7b ca", .Vcvtph2qq, 2u8)
+    check_pmn("62 f5 7d 08 7b 48 01", .Vcvtph2qq, 2u8)
+    check_pmn("62 f5 7d 28 7b 48 01", .Vcvtph2qq, 2u8)
+    check_pmn("62 f5 7d 48 7b 48 01", .Vcvtph2qq, 2u8)
+    check_pmn("62 f5 7d 18 7a ca", .Vcvttph2qq, 2u8)
+    check_pmn("62 f5 7d 48 79 ca", .Vcvtph2uqq, 2u8)
+    check_pmn("62 f5 7d 48 78 ca", .Vcvttph2uqq, 2u8)
+    check_pmn("62 f5 7d 48 7d ca", .Vcvtph2w, 2u8)
+    check_pmn("62 f5 7d 28 7c ca", .Vcvttph2w, 2u8)
+    check_pmn("62 f5 7c 48 7d ca", .Vcvtph2uw, 2u8)
+    check_pmn("62 f5 7c 08 7c ca", .Vcvttph2uw, 2u8)
+    check_pmn("62 f5 7e 48 7d ca", .Vcvtw2ph, 2u8)
+    check_pmn("62 f5 7f 28 7d ca", .Vcvtuw2ph, 2u8)
+    check_pmn("62 f5 ef 89 5a cb", .Vcvtsd2sh, 3u8)
+    check_pmn("62 f5 6e 08 5a 48 01", .Vcvtsh2sd, 3u8)
+    check_pmn("62 f6 6c 08 13 cb", .Vcvtsh2ss, 3u8)
+    check_pmn("62 f5 6c 08 1d 48 01", .Vcvtss2sh, 3u8)
+    check_pmn("62 f5 7e 08 2d c1", .Vcvtsh2si, 2u8)
+    check_pmn("62 f5 fe 08 2d c1", .Vcvtsh2si, 2u8)
+    check_pmn("62 f5 7e 08 2c 48 01", .Vcvttsh2si, 2u8)
+    check_pmn("62 f5 fe 18 2c c9", .Vcvttsh2si, 2u8)
+    check_pmn("62 f5 7e 08 79 d1", .Vcvtsh2usi, 2u8)
+    check_pmn("62 f5 fe 38 79 d1", .Vcvtsh2usi, 2u8)
+    check_pmn("62 f5 7e 08 78 d9", .Vcvttsh2usi, 2u8)
+    check_pmn("62 f5 fe 08 78 d9", .Vcvttsh2usi, 2u8)
+    check_pmn("62 f5 6e 08 2a c8", .Vcvtsi2sh, 3u8)
+    check_pmn("62 f5 ee 78 2a c8", .Vcvtsi2sh, 3u8)
+    check_pmn("62 f5 6e 08 7b 48 01", .Vcvtusi2sh, 3u8)
+    check_pmn("62 f5 ee 08 7b 48 01", .Vcvtusi2sh, 3u8)
+    check_pmn("62 f6 6f c9 56 cb", .Vfcmaddcph, 3u8)
+    check_pmn("62 f6 6f 58 56 48 01", .Vfcmaddcph, 3u8)
+    check_pmn("62 f6 6f 08 57 48 01", .Vfcmaddcsh, 3u8)
+    check_pmn("62 f6 6f 28 d6 cb", .Vfcmulcph, 3u8)
+    check_pmn("62 f6 6f 58 d7 cb", .Vfcmulcsh, 3u8)
+    check_pmn("62 f6 6e 08 56 cb", .Vfmaddcph, 3u8)
+    check_pmn("62 f6 6e 08 57 cb", .Vfmaddcsh, 3u8)
+    check_pmn("62 f6 6e 48 d6 cb", .Vfmulcph, 3u8)
+    check_pmn("62 f6 6e 08 d7 cb", .Vfmulcsh, 3u8)
+    check_pmn("62 f6 6d 08 99 cb", .Vfmadd132sh, 3u8)
+    check_pmn("62 f6 6d 08 a9 cb", .Vfmadd213sh, 3u8)
+    check_pmn("62 f6 6d 08 b9 cb", .Vfmadd231sh, 3u8)
+    check_pmn("62 f6 6d 48 96 cb", .Vfmaddsub132ph, 3u8)
+    check_pmn("62 f6 6d 28 a6 cb", .Vfmaddsub213ph, 3u8)
+    check_pmn("62 f6 6d 08 b6 cb", .Vfmaddsub231ph, 3u8)
+    check_pmn("62 f6 6d 48 9a cb", .Vfmsub132ph, 3u8)
+    check_pmn("62 f6 6d 08 9b cb", .Vfmsub132sh, 3u8)
+    check_pmn("62 f6 6d 28 aa cb", .Vfmsub213ph, 3u8)
+    check_pmn("62 f6 6d 08 ab cb", .Vfmsub213sh, 3u8)
+    check_pmn("62 f6 6d 08 ba cb", .Vfmsub231ph, 3u8)
+    check_pmn("62 f6 6d 08 bb cb", .Vfmsub231sh, 3u8)
+    check_pmn("62 f6 6d 48 97 cb", .Vfmsubadd132ph, 3u8)
+    check_pmn("62 f6 6d 28 a7 cb", .Vfmsubadd213ph, 3u8)
+    check_pmn("62 f6 6d 08 b7 cb", .Vfmsubadd231ph, 3u8)
+    check_pmn("62 f6 6d 48 9c cb", .Vfnmadd132ph, 3u8)
+    check_pmn("62 f6 6d 08 9d cb", .Vfnmadd132sh, 3u8)
+    check_pmn("62 f6 6d 28 ac cb", .Vfnmadd213ph, 3u8)
+    check_pmn("62 f6 6d 08 ad cb", .Vfnmadd213sh, 3u8)
+    check_pmn("62 f6 6d 08 bc cb", .Vfnmadd231ph, 3u8)
+    check_pmn("62 f6 6d 08 bd cb", .Vfnmadd231sh, 3u8)
+    check_pmn("62 f6 6d 48 9e cb", .Vfnmsub132ph, 3u8)
+    check_pmn("62 f6 6d 08 9f cb", .Vfnmsub132sh, 3u8)
+    check_pmn("62 f6 6d 28 ae cb", .Vfnmsub213ph, 3u8)
+    check_pmn("62 f6 6d 08 af cb", .Vfnmsub213sh, 3u8)
+    check_pmn("62 f6 6d 08 be cb", .Vfnmsub231ph, 3u8)
+    check_pmn("62 f6 6d 08 bf cb", .Vfnmsub231sh, 3u8)
+    check_pmn("62 f3 7c 4a 66 ca 05", .Vfpclassph, 3u8)
+    check_pmn("62 f3 7c 18 66 48 01 03", .Vfpclassph, 3u8)
+    check_pmn("62 f3 7c 0a 67 48 01 07", .Vfpclasssh, 3u8)
+    check_pmn("62 f6 7d 18 42 ca", .Vgetexpph, 2u8)
+    check_pmn("62 f6 6d 18 43 cb", .Vgetexpsh, 3u8)
+    check_pmn("62 f3 7c 49 26 ca 01", .Vgetmantph, 3u8)
+    check_pmn("62 f3 6c 18 27 cb 02", .Vgetmantsh, 4u8)
+    check_pmn("62 f6 7d 48 4c ca", .Vrcpph, 2u8)
+    check_pmn("62 f6 6d 08 4d cb", .Vrcpsh, 3u8)
+    check_pmn("62 f3 7c 28 56 ca 04", .Vreduceph, 3u8)
+    check_pmn("62 f3 6c 08 57 cb 05", .Vreducesh, 4u8)
+    check_pmn("62 f3 7c 18 08 ca 08", .Vrndscaleph, 3u8)
+    check_pmn("62 f3 6c 08 0a 48 01 09", .Vrndscalesh, 4u8)
+    check_pmn("62 f6 7d 08 4e ca", .Vrsqrtph, 2u8)
+    check_pmn("62 f6 6d 08 4f 48 01", .Vrsqrtsh, 3u8)
+    check_pmn("62 f6 6d 18 2c cb", .Vscalefph, 3u8)
+    check_pmn("62 f6 6d 08 2d cb", .Vscalefsh, 3u8)
+    // Spot-check width rules, disp8*N scaling, broadcast, rounding/SAE, and `vmovsh`/`vmovw`.
+    let dq_z = check_parity_ok("62 f5 7c 48 5b ca", .Vcvtdq2ph, 2u8)
+    assert dq_z.operand(0u8).reg == .YMM1 && dq_z.operand(1u8).reg == .ZMM2
+    let qq_z = check_parity_ok("62 f5 fc 48 5b ca", .Vcvtqq2ph, 2u8)
+    assert qq_z.operand(0u8).reg == .XMM1 && qq_z.operand(1u8).reg == .ZMM2
+    let p2q_xm = check_parity_ok("62 f5 7d 08 7b 48 01", .Vcvtph2qq, 2u8)
+    assert p2q_xm.operand(0u8).reg == .XMM1 && p2q_xm.operand(1u8).mem.size_bytes == 4u8 && p2q_xm.operand(1u8).mem.disp == 4i64
+    let p2q_ym = check_parity_ok("62 f5 7d 28 7b 48 01", .Vcvtph2qq, 2u8)
+    assert p2q_ym.operand(0u8).reg == .YMM1 && p2q_ym.operand(1u8).mem.size_bytes == 8u8 && p2q_ym.operand(1u8).mem.disp == 8i64
+    let p2q_zm = check_parity_ok("62 f5 7d 48 7b 48 01", .Vcvtph2qq, 2u8)
+    assert p2q_zm.operand(0u8).reg == .ZMM1 && p2q_zm.operand(1u8).mem.size_bytes == 16u8 && p2q_zm.operand(1u8).mem.disp == 16i64
+    let cm_bc = check_parity_ok("62 f6 6f 58 56 48 01", .Vfcmaddcph, 3u8)
+    assert cm_bc.has_flag(x86_ir.InsnFlags.BROADCAST) && cm_bc.operand(2u8).mem.size_bytes == 4u8 && cm_bc.operand(2u8).mem.disp == 4i64
+    let cms = check_parity_ok("62 f6 6f 08 57 48 01", .Vfcmaddcsh, 3u8)
+    assert cms.operand(2u8).mem.size_bytes == 4u8 && cms.operand(2u8).mem.disp == 4i64
+    let fpc = check_parity_ok("62 f3 7c 4a 66 ca 05", .Vfpclassph, 3u8)
+    assert fpc.operand(0u8).reg == .K1 && fpc.operand(1u8).reg == .ZMM2 && fpc.operand(2u8).imm == 5u64
+    let comi = check_parity_ok("62 f5 7c 18 2f ca", .Vcomish, 2u8)
+    assert comi.has_flag(x86_ir.InsnFlags.SUPPRESS_ALL_EXCEPTIONS) && comi.flag_write == FM_OSZAPC
+    let msh_rr = check_parity_ok("62 f5 6e 89 10 cb", .Vmovsh, 3u8)
+    assert msh_rr.operand(0u8).reg == .XMM1 && msh_rr.operand(1u8).reg == .XMM2 && msh_rr.operand(2u8).reg == .XMM3
+    assert msh_rr.has_flag(x86_ir.InsnFlags.ZEROING)
+    let msh_rm = check_parity_ok("62 f5 7e 09 10 48 01", .Vmovsh, 2u8)
+    assert msh_rm.operand(0u8).reg == .XMM1 && msh_rm.operand(1u8).mem.size_bytes == 2u8 && msh_rm.operand(1u8).mem.disp == 2i64
+    let msh_mr = check_parity_ok("62 f5 7e 09 11 48 01", .Vmovsh, 2u8)
+    assert msh_mr.operand(0u8).mem.size_bytes == 2u8 && msh_mr.operand(0u8).mem.disp == 2i64 && msh_mr.operand(1u8).reg == .XMM1
+    // `vmovsh` map 5 `0x11` reg-reg form (`op0=rm`, `op1=vvvv`, `op2=reg`).
+    let msh_rr11 = check_parity_ok("62 f5 6e 89 11 d9", .Vmovsh, 3u8)
+    assert msh_rr11.operand(0u8).reg == .XMM1 && msh_rr11.operand(1u8).reg == .XMM2 && msh_rr11.operand(2u8).reg == .XMM3
+    let mw32 = check_parity_ok("62 f5 7d 08 6e c8", .Vmovw, 2u8)
+    assert mw32.operand(0u8).reg == .XMM1 && mw32.operand(1u8).reg == .EAX
+    let mw64 = check_parity_ok("62 f5 fd 08 6e c8", .Vmovw, 2u8)
+    assert mw64.operand(0u8).reg == .XMM1 && mw64.operand(1u8).reg == .RAX
+    let mw_rm = check_parity_ok("62 f5 7d 08 6e 48 01", .Vmovw, 2u8)
+    assert mw_rm.operand(0u8).reg == .XMM1 && mw_rm.operand(1u8).mem.size_bytes == 2u8 && mw_rm.operand(1u8).mem.disp == 2i64
+    let mw32s = check_parity_ok("62 f5 7d 08 7e c8", .Vmovw, 2u8)
+    assert mw32s.operand(0u8).reg == .EAX && mw32s.operand(1u8).reg == .XMM1
+    let mw64s = check_parity_ok("62 f5 fd 08 7e c8", .Vmovw, 2u8)
+    assert mw64s.operand(0u8).reg == .RAX && mw64s.operand(1u8).reg == .XMM1
+    let mw_mr = check_parity_ok("62 f5 7d 08 7e 48 01", .Vmovw, 2u8)
+    assert mw_mr.operand(0u8).mem.size_bytes == 2u8 && mw_mr.operand(0u8).mem.disp == 2i64 && mw_mr.operand(1u8).reg == .XMM1
+    // FP16 negative checks: `vmovsh` mem vvvv!=0, `vmovsh` store zeroing, `vcomish` mask, `vrcpsh` SAE, complex dst aliasing.
+    check_parity_err("62 f5 6e 08 10 08", .InvalidEvex { rip: 0x10000u64, reason: .InvalidVvvv })
+    check_parity_err("62 f5 7e 89 11 08", .InvalidEvex { rip: 0x10000u64, reason: .ZeroingNotAllowed })
+    check_parity_err("62 f5 7c 09 2f ca", .InvalidEvex { rip: 0x10000u64, reason: .MaskNotAllowed })
+    check_parity_err("62 f6 6d 18 4d cb", .InvalidEvex { rip: 0x10000u64, reason: .InvalidBroadcast })
+    check_parity_err("62 f6 77 48 56 cb", .InvalidModRm { rip: 0x10000u64 })
+    check_parity_err("62 f6 6f 48 56 c9", .InvalidModRm { rip: 0x10000u64 })
+    check_parity_err("66 0f 01 ee", .UnsupportedOpcode { rip: 0x10000u64, prefix: 0x66u8, opcode: 0x01u8, opcode2: 0xEEu8, has_0f: true })
+    check_parity_err("f3 0f 01 e8", .UnsupportedOpcode { rip: 0x10000u64, prefix: 0xF3u8, opcode: 0x01u8, opcode2: 0xE8u8, has_0f: true })
+    check_pmn("48 c7 f8 fc ff ff ff", .Xbegin, 1u8)
+    assert check_parity_ok("48 c7 f8 fc ff ff ff", .Xbegin, 1u8).operand(0u8).imm == 0x10003u64
+}
+
+test "decode_scan_fast and decode_ir parity on extended 1-byte and 0x0F encodings" {
+    let rexes: [u8; 5] = [0x00u8, 0x40u8, 0x41u8, 0x48u8, 0x4Du8]
+    let modrms: [u8; 6] = [0x00u8, 0x30u8, 0x38u8, 0xF0u8, 0xF8u8, 0xF9u8]
+    let buf: [u8; 10] = [0u8; 10]
+    for ri in 0u64..5u64 {
+        let rex = rexes[ri]
+        for op in 0xC0u64..=0xD3u64 {
+            for mi in 0u64..6u64 {
+                let p: u64 = 0u64
+                if rex != 0u8 {
+                    buf[p] = rex
+                    p += 1u64
+                }
+                buf[p] = op.to_u8()
+                buf[p + 1u64] = modrms[mi]
+                buf[p + 2u64] = 0x12u8
+                buf[p + 3u64] = 0x34u8
+                buf[p + 4u64] = 0x56u8
+                buf[p + 5u64] = 0x78u8
+                buf[p + 6u64] = 0x9Au8
+                check_parity(buf[0..10])
+                check_ir_parity(buf[0..10], 0x20000u64)
+                for t in 1u64..=6u64 {
+                    check_parity(buf[0..t])
+                    check_ir_parity(buf[0..t], 0x20000u64)
+                }
+            }
+        }
+    }
+    let pfxs: [u8; 4] = [0x00u8, 0x66u8, 0xF2u8, 0xF3u8]
+    let ops2: [u8; 11] = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x18u8, 0x1Cu8, 0x33u8, 0xAEu8, 0xB2u8, 0xB4u8, 0xB5u8]
+    let m2: [u8; 12] = [0x00u8, 0x20u8, 0x28u8, 0x30u8, 0x35u8, 0x3Du8, 0xE0u8, 0xE8u8, 0xE9u8, 0xEAu8, 0xEEu8, 0xFCu8]
+    for pi in 0u64..4u64 {
+        for oi in 0u64..11u64 {
+            for mi in 0u64..12u64 {
+                let p: u64 = 0u64
+                if pfxs[pi] != 0u8 {
+                    buf[p] = pfxs[pi]
+                    p += 1u64
+                }
+                buf[p] = 0x0Fu8
+                buf[p + 1u64] = ops2[oi]
+                buf[p + 2u64] = m2[mi]
+                buf[p + 3u64] = 0x04u8
+                buf[p + 4u64] = 0x00u8
+                buf[p + 5u64] = 0x00u8
+                buf[p + 6u64] = 0x00u8
+                check_parity(buf[0..10])
+                check_ir_parity(buf[0..10], 0x20000u64)
+            }
+        }
+    }
+}

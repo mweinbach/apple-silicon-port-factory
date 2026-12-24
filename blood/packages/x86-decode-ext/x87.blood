@@ -105,8 +105,9 @@ priv fn x87_arith_int_mem(reg_op: u8) -> x86_ir.Mnemonic {
 }
 
 /// Decode `0x9B` (`wait` / `fwait`), fusing immediately following waiting x87 control
-/// encodings (`fstenv`, `fstcw`, `fsave`, `fstsw`, `fclex`, `finit`) when no prefix
-/// preceded `0x9B` and the combined instruction fits within `MAX_INSN_LEN`.
+/// encodings (`fstenv`, `fstcw`, `fsave`, `fstsw`, `feni`, `fdisi`, `fclex`, `finit`,
+/// `fsetpm`) when no prefix preceded `0x9B` and the combined instruction fits within
+/// `MAX_INSN_LEN`.
 priv fn decode_fwait(c: Cursor, pfx: Prefixes) -> ExtDecoded fails { DecodeError } {
     if pfx.has_lock {
         fail .InvalidLock { rip: c.rip }
@@ -136,7 +137,7 @@ priv fn try_decode_fwait_fused(mut sc: Cursor) -> Option<ExtDecoded> fails { Dec
     let can_fuse = match op {
         0xD9u8 => is_mem && (reg_op == 6u8 || reg_op == 7u8)
         0xDDu8 => is_mem && (reg_op == 6u8 || reg_op == 7u8)
-        0xDBu8 => modrm == 0xE2u8 || modrm == 0xE3u8
+        0xDBu8 => modrm >= 0xE0u8 && modrm <= 0xE4u8
         0xDFu8 => modrm == 0xE0u8
         _ => false
     }
@@ -234,11 +235,11 @@ priv fn decode_x87_inner(
             2u8 => finish_x87_fcmov(c, pfx, .Fcmovnbe, .A, cf | zf, idx)?
             3u8 => finish_x87_fcmov(c, pfx, .Fcmovnu, .NP, pf, idx)?
             4u8 => match m.raw {
-                0xE0u8 => finish_x87_0(c, pfx, .Fneni)?
-                0xE1u8 => finish_x87_0(c, pfx, .Fndisi)?
+                0xE0u8 => finish_x87_0(c, pfx, if waiting { .Feni } else { .Fneni })?
+                0xE1u8 => finish_x87_0(c, pfx, if waiting { .Fdisi } else { .Fndisi })?
                 0xE2u8 => finish_x87_0(c, pfx, if waiting { .Fclex } else { .Fnclex })?
                 0xE3u8 => finish_x87_0(c, pfx, if waiting { .Finit } else { .Fninit })?
-                0xE4u8 => finish_x87_0(c, pfx, .Fnsetpm)?
+                0xE4u8 => finish_x87_0(c, pfx, if waiting { .Fsetpm } else { .Fnsetpm })?
                 _ => fail fail_unsup(c.rip, pfx, op, m.raw, false)
             }
             5u8 => finish_x87_fcomi(c, pfx, .Fucomi, idx)?
