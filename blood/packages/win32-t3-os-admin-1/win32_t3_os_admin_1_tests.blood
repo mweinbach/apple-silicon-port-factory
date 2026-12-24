@@ -1,0 +1,1354 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for win32_t3_os_admin_1 (slot 0xB5) covering catalog integrity,
+// 16 MiB band layout, strict .Ordinal(N) registration, dual ordinal @1,
+// psapi.dll -> kernel32.dll!K32* forwards, 4 sealed PROT_READ .DataPtr exports,
+// 0 overlap with win32_shell_misc (29 exports), upgrade/preservation rules,
+// fail-closed OsAdmin1Host.Unavailable, unaligned guest memory access,
+// idempotent destroy() / destroy_with_host(), and functional behavior across
+// all 17 DLLs (apisetschema, mstask, pidgen, profapi, psapi, regapi, schedsvc,
+// sfc, updspapi, userenv, utildll, winsta, wow32, wow64cpu, wow64win, wuapi,
+// xtajit64).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+namespace win32_t3_os_admin_1
+
+priv const MOCK_EV_MAGIC: u32 = 0x4556_4E54u32
+priv const MOCK_MUTEX_USER: u64 = 0x006D_0001u64
+priv const MOCK_MUTEX_MACHINE: u64 = 0x006D_0002u64
+priv const MOCK_HWND_VALID: u64 = 0x1001u64
+
+priv fn t_eq<T: Eq>(a: T, b: T) {
+    assert(a == b)
+}
+
+priv fn t_hr(raw: u64) -> i32 {
+    low_u32(raw).cast_signed()
+}
+
+priv fn t_alloc(mut h: win32_rt_base.GuestHeap, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = (try h.alloc(0u32, bytes)).ok() ?? 0u64
+    assert(p != 0u64)
+    port_guest_mem.GuestMemSys.zero(p, bytes)
+    p
+}
+
+priv fn t_free_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.GuestMemSys } {
+    if (try h.destroy()) is .Err(_) {}
+}
+
+priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = t_alloc(mut h, enc.len() + 2u64)
+    let _ = guest_write_bytes(p, enc.view_of())
+    p
+}
+
+priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = t_alloc(mut h, s.len() + 2u64)
+    let _ = write_ansi_z(p, s.len() + 1u64, s)
+    p
+}
+
+priv fn t_bstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let enc = win32_rt_base.utf8_to_utf16le_z(s)
+    let body_bytes = if enc.len() >= 2u64 { enc.len() - 2u64 } else { 0u64 }
+    let base = t_alloc(mut h, 4u64 + enc.len())
+    port_guest_mem.GuestMemSys.wr_u32(base, body_bytes.to_u32())
+    let _ = guest_write_bytes(base + 4u64, enc.view_of())
+    base + 4u64
+}
+
+priv fn t_guid(mut h: win32_rt_base.GuestHeap, g: port_bytes.Guid) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = t_alloc(mut h, 20u64)
+    let _ = guest_write_guid(p, g)
+    p
+}
+
+priv fn t_stack(mut h: win32_rt_base.GuestHeap, vals: [u64]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = t_alloc(mut h, (vals.len() + 1u64) * 8u64)
+    for i in 0u64..vals.len() {
+        port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, vals[i])
+    }
+    p
+}
+
+priv fn t_sid(mut h: win32_rt_base.GuestHeap, raw: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let p = t_alloc(mut h, raw.len() + 4u64)
+    let _ = guest_write_bytes(p, raw)
+    p
+}
+
+priv fn t_call(mut s: OsAdmin1State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_by_dll_and_name(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_call_h(mut s: OsAdmin1State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    dispatch_by_dll_and_name_with_host(mut s, dll, name, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_id(mut s: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    dispatch_by_id(mut s, id, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_id_h(mut s: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    dispatch_by_id_with_host(mut s, id, a) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com(mut s: OsAdmin1State, obj: u64, slot: u64, rdx: u64, r8: u64, r9: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, 0u64)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_com_s(
+    mut s: OsAdmin1State,
+    obj: u64,
+    slot: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    sva: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    dispatch_va(mut s, fn_va, Win64Args.from_regs(obj, rdx, r8, r9, sva)) ?? 0xDEAD_BEEFu64
+}
+
+priv fn t_szdd_ababab() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let hdr: [u8; 10] = [
+        0x53u8, 0x5Au8, 0x44u8, 0x44u8, 0x88u8, 0xF0u8, 0x27u8, 0x33u8, 0x41u8, 0x74u8,
+    ]
+    b.push_bytes(hdr)
+    b.push_u32_le(6u32)
+    // ctrl=0x03: literal 'A', literal 'B', then match(pos=4080=0xFF0, len=4 => hi=0xF1)
+    let body: [u8; 5] = [0x03u8, 65u8, 66u8, 0xF0u8, 0xF1u8]
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_sample_inf() -> str {
+    "[Version]\r\nSignature=\"$$Windows NT$$\"\r\n[Strings]\r\nApp=\"Demo\"\r\n[DestinationDirs]\r\nDefaultDestDir=50000\r\n[Sec]\r\nKey=%App%,42,0A,1B\r\nMulti=one,two,three\r\n"
+}
+
+priv fn t_check_lnk_bytes(data: [u8]) -> bool {
+    if data.len() < 80u64 { return false }
+    if std.bytes.load_u32_le(data, 0u64) != 76u32 { return false }
+    if data[4u64] != 0x01u8 || data[5u64] != 0x14u8 || data[6u64] != 0x02u8 || data[7u64] != 0x00u8 {
+        return false
+    }
+    if std.bytes.load_u32_le(data, 20u64) != 0xDCu32 { return false }
+    if std.bytes.load_u32_le(data, 56u64) != 2u32 { return false }
+    if std.bytes.load_u32_le(data, 60u64) != 3u32 { return false }
+    if std.bytes.load_u16_le(data, 64u64) != 0x0141u16 { return false }
+    std.bytes.load_u32_le(data, data.len() - 4u64) == 0u32
+}
+
+priv layer MockOsAdminHost: OsAdmin1Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string(_text: str) -> HostPtrResult { .Unavailable }
+
+    fn get_computer_name() -> Option<str> { .Some("TESTBOX") }
+    fn get_user_name() -> Option<str> { .Some("player") }
+    fn get_process_basename() -> Option<str> { .Some("game.exe") }
+    fn get_current_process_id() -> u32 { 4242u32 }
+    fn get_current_session_id() -> u32 { 1u32 }
+    fn get_current_thread_id() -> u32 { 77u32 }
+    fn resolve_thread_id(thread_handle: u64) -> Option<u32> {
+        if thread_handle == CURRENT_THREAD_HANDLE || thread_handle == 0u64 { .Some(77u32) } else { .None }
+    }
+    fn current_filetime() -> u64 { 116_444_736_000_000_000u64 }
+    fn get_env(name: str) -> Option<str> {
+        if eq_ci(name, "CUSTOM_VAR") { .Some("ok") } else { .None }
+    }
+    fn list_env() -> Vec<(str, str)> {
+        let out: Vec<(str, str)> = []
+        out.push(("CUSTOM_VAR", "ok"))
+        move out
+    }
+    fn yield_thread() {}
+    fn flush_instruction_cache(_addr: u64, _size: u64) {}
+    fn is_processor_feature_present(feature: u32) -> bool { feature == 10u32 }
+    fn suspend_thread(_thread_handle: u64) -> u32 { 0xFFFF_FFFFu32 }
+    fn nt_get_context_thread(_thread_handle: u64, _ctx_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn format_system_message(_code: u32) -> Option<str> { .None }
+
+    fn get_current_user_sid() -> Option<Vec<u8>> {
+        let raw: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]
+        .Some(raw.to_vec())
+    }
+    fn get_token_user_sid() -> Option<Vec<u8>> {
+        let raw: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]
+        .Some(raw.to_vec())
+    }
+    fn validate_token(_token_handle: u64) -> u32 { ERROR_SUCCESS }
+    fn duplicate_current_user_primary_token() -> Result<u64, u32> { .Err(ERROR_NO_TOKEN) }
+    fn get_user_profile_dir(_token_handle: u64) -> Result<str, u32> { .Ok("C:\\Users\\player") }
+    fn is_valid_event(event_handle: u64) -> bool {
+        if event_handle < 0x1_0000u64 || !is_valid_guest_span(event_handle, 8u64) { return false }
+        (guest_rd_u32(event_handle) ?? 0u32) == MOCK_EV_MAGIC
+    }
+    fn set_event(event_handle: u64) {
+        if event_handle >= 0x1_0000u64 && is_valid_guest_span(event_handle, 8u64) {
+            if (guest_rd_u32(event_handle) ?? 0u32) == MOCK_EV_MAGIC {
+                let cur = guest_rd_u32(event_handle + 4u64) ?? 0u32
+                let _ = guest_wr_u32(event_handle + 4u64, cur + 1u32)
+            }
+        }
+    }
+    fn acquire_policy_mutex(machine: bool, _timeout_ms: u32) -> PolicyMutexWait {
+        .Acquired(if machine { MOCK_MUTEX_MACHINE } else { MOCK_MUTEX_USER })
+    }
+    fn release_policy_mutex(handle: u64) -> bool {
+        handle == MOCK_MUTEX_USER || handle == MOCK_MUTEX_MACHINE
+    }
+    fn close_handle(_handle: u64) {}
+
+    fn reg_read_wide(_root: u32, _subkey: str, _value_name: str) -> Option<str> { .None }
+    fn reg_read_dword(_root: u32, _subkey: str, _value_name: str) -> Option<u32> { .None }
+
+    fn vfs_create_dir_all(_win_path: str) -> bool { true }
+    fn vfs_file_exists(win_path: str) -> bool {
+        eq_ci(win_path, "C:\\src\\plain.txt")
+            || eq_ci(win_path, "C:\\src\\sample.tx_")
+            || eq_ci(win_path, "C:\\src\\update.inf")
+    }
+    fn vfs_read_file(win_path: str) -> Option<Vec<u8>> {
+        if eq_ci(win_path, "C:\\src\\plain.txt") {
+            return .Some(std.bytes.of_str("hello"))
+        }
+        if eq_ci(win_path, "C:\\src\\sample.tx_") {
+            return .Some(t_szdd_ababab())
+        }
+        if eq_ci(win_path, "C:\\src\\update.inf") {
+            return .Some(std.bytes.of_str(t_sample_inf()))
+        }
+        .None
+    }
+    fn vfs_write_file(win_path: str, data: [u8]) -> bool {
+        if eq_ci(win_path, "C:\\dst\\sample.txt") {
+            let want = std.bytes.of_str("ABABAB")
+            if data.len() != want.len() { return false }
+            for i in 0u64..want.len() {
+                if data[i] != want[i] { return false }
+            }
+            return true
+        }
+        if eq_ci(win_path, "C:\\dst\\plain_out.txt") {
+            let want = std.bytes.of_str("hello")
+            if data.len() != want.len() { return false }
+            for i in 0u64..want.len() {
+                if data[i] != want[i] { return false }
+            }
+            return true
+        }
+        false
+    }
+    fn vfs_write_file_create_new(win_path: str, data: [u8]) -> u32 {
+        if eq_ci(win_path, "C:\\Users\\player\\Desktop\\App.lnk") && t_check_lnk_bytes(data) {
+            ERROR_SUCCESS
+        } else {
+            ERROR_INVALID_DATA
+        }
+    }
+    fn vfs_remove_file(_win_path: str) -> bool { true }
+    fn sh_get_folder_path_and_subdir(csidl: i32, subdir: str) -> Result<str, i32> {
+        if csidl == 0x10i32 && subdir.is_empty() {
+            .Ok("C:\\Users\\player\\Desktop")
+        } else {
+            .Err(hresult_from_win32(ERROR_FILE_NOT_FOUND))
+        }
+    }
+
+    fn is_window(hwnd: u64) -> bool { hwnd == MOCK_HWND_VALID }
+    fn send_message_timeout(
+        _hwnd: u64,
+        _msg: u32,
+        _wparam: u64,
+        _lparam: u64,
+        _flags: u32,
+        _timeout_ms: u32,
+    ) -> Option<u64> { .Some(0u64) }
+    fn broadcast_system_message(
+        _flags: u32,
+        recipients: u32,
+        _msg: u32,
+        _wparam: u64,
+        _lparam: u64,
+    ) -> (i32, u32) { (1i32, recipients) }
+    fn get_foreground_window() -> u64 { MOCK_HWND_VALID }
+    fn get_desktop_window() -> u64 { 0x1002u64 }
+    fn get_dc(_hwnd: u64) -> u64 { 0x2001u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 { 1i32 }
+    fn gdi_delete_object(_hobj: u64) -> i32 { 1i32 }
+    fn nt_user_call_no_param(_code: u32) -> i32 { 0i32 }
+    fn nt_user_call_one_param(_arg: u64, _code: u32) -> i32 { 0i32 }
+    fn get_system_metrics(metric: i32) -> i32 { if metric == 0i32 { 1920i32 } else { 0i32 } }
+    fn nt_gdi_flush() {}
+
+    fn list_lan_adapter_names() -> Vec<str> {
+        let out: Vec<str> = []
+        out.push("eth0")
+        move out
+    }
+    fn net_get_any_dc_name(_server: u64, _domain: u64, _pp_buf: u64) -> u32 {
+        ERROR_NO_SUCH_DOMAIN
+    }
+    fn wts_query_config() -> Option<WtsConfigInfo> { .None }
+    fn wts_set_config(_cfg: WtsConfigInfo) {}
+}
+
+// ---------------------------------------------------------------------------
+// 1. Catalog, band layout, registration, ordinals, forwards, overlap & destroy
+// ---------------------------------------------------------------------------
+
+test "catalog layout, registration, ordinals, forwards, overlap and destroy" {
+    t_eq(ABI_VERSION, 1u32)
+    t_eq(DISPATCH_BASE, 0xFFFF_4000_B500_0000u64)
+    t_eq(DISPATCH_STRIDE, 16u64)
+    t_eq(DISPATCH_BAND_END, 0xFFFF_4000_B600_0000u64)
+    t_eq(EXPORT_COUNT, 397u64)
+    t_eq(FORWARD_COUNT, 13u64)
+    t_eq(DATA_EXPORT_COUNT, 4u64)
+    t_eq(TOTAL_TSV_EXPORTS, 414u64)
+    t_eq(FIXED_ORDINAL_COUNT, 28u64)
+    t_eq(ORDINAL_ONLY_COUNT, 27u64)
+    t_eq(DISPATCH_END, DISPATCH_BASE + 397u64 * 16u64)
+    t_eq(WOW64WIN_THUNK_COUNT, 10u64)
+    t_eq(COM_VTABLE_COUNT, 259u64)
+    t_eq(NEW_BUILTIN_DLL_NAMES.len(), 15u64)
+    assert(WOW64WIN_THUNK_BASE >= DISPATCH_END && WOW64WIN_THUNK_END <= COM_VTABLE_BASE)
+    assert(COM_VTABLE_END <= DISPATCH_BAND_END)
+    t_eq(ordinal_exports().len(), 28u64)
+    t_eq(forward_exports().len(), 13u64)
+    t_eq(export_name_by_id(397u32), .None)
+    t_eq(export_dll_by_id(397u32), .None)
+    t_eq(export_token(397u32), .None)
+    assert(!is_dispatch_va(DISPATCH_END))
+    assert(!is_dispatch_va(DISPATCH_BASE + 1u64))
+    assert(is_dispatch_va(WOW64WIN_THUNK_BASE))
+    assert(is_dispatch_va(COM_VTABLE_BASE))
+    assert(is_dispatch_va(COM_VTABLE_END - 16u64))
+    assert(!is_dispatch_va(COM_VTABLE_END))
+
+    let ord_only_n: u64 = 0u64
+    let fixed_ord_n: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let .Some(dll) = export_dll_by_id(id) else { assert(false); return }
+        let .Some(name) = export_name_by_id(id) else { assert(false); return }
+        t_eq(export_id_by_tsv_symbol(dll, name), .Some(id))
+        let .Some(tok) = export_token(id) else { assert(false); return }
+        t_eq(tok, DISPATCH_BASE + i * 16u64)
+        t_eq(export_id_from_va(DISPATCH_BASE, 16u64, tok), .Some(id))
+        if is_ordinal_only(id) {
+            ord_only_n += 1u64
+            t_eq(export_id_by_dll_name(dll, name), .None)
+        } else {
+            t_eq(export_id_by_dll_name(dll, name), .Some(id))
+        }
+        if ordinal_for_id(id) is .Some(ord) {
+            fixed_ord_n += 1u64
+            t_eq(export_id_by_ordinal(dll, ord), .Some(id))
+        }
+    }
+    t_eq(ord_only_n, 27u64)
+    t_eq(fixed_ord_n, 28u64)
+
+    // 4 duplicate COM names resolve to distinct DLL slots
+    t_eq(export_id_by_dll_name(DLL_APISETSCHEMA, "DllCanUnloadNow"), .Some(2u32))
+    t_eq(export_id_by_dll_name(DLL_MSTASK, "DllCanUnloadNow"), .Some(5u32))
+    t_eq(export_id_by_dll_name(DLL_WUAPI, "DllCanUnloadNow"), .Some(365u32))
+    t_eq(export_id_by_dll_name(DLL_APISETSCHEMA, "DllGetClassObject"), .Some(3u32))
+    t_eq(export_id_by_dll_name(DLL_MSTASK, "DllGetClassObject"), .Some(6u32))
+    t_eq(export_id_by_dll_name(DLL_WUAPI, "DllGetClassObject"), .Some(366u32))
+    t_eq(export_id_by_dll_name(DLL_MSTASK, "DllRegisterServer"), .Some(7u32))
+    t_eq(export_id_by_dll_name(DLL_WUAPI, "DllRegisterServer"), .Some(367u32))
+    t_eq(export_id_by_dll_name(DLL_MSTASK, "DllUnregisterServer"), .Some(8u32))
+    t_eq(export_id_by_dll_name(DLL_WUAPI, "DllUnregisterServer"), .Some(368u32))
+    t_eq(canonical_dll_name("ext-ms-win-profapi-l1-1-0.dll"), DLL_PROFAPI)
+
+    // Error paths on register_exports_at
+    let bad = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut bad, 0u64, 16u64)).is_err())
+    assert((try register_exports_at(mut bad, 0x1000u64, 0u64)).is_err())
+    assert((try register_exports_at(mut bad, std.u64.MAX - 16u64, 16u64)).is_err())
+
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        t_eq(data_exports(s).len(), 0u64)
+        let clean = win32_abi_core.DllRegistry.new()
+        let st1 = register_all(mut s, mut clean)
+        t_eq(st1.fn_added, 397u64)
+        t_eq(st1.ord_added, 28u64)
+        t_eq(st1.fwd_added, 13u64)
+        t_eq(st1.data_added, 4u64)
+        t_eq(st1.skipped_existing, 0u64)
+        let st2 = register_all(mut s, mut clean)
+        t_eq(st2.fn_added, 0u64)
+        t_eq(st2.ord_added, 0u64)
+        t_eq(st2.fwd_added, 0u64)
+        t_eq(st2.data_added, 0u64)
+        t_eq(st2.skipped_existing, 414u64)
+
+        // All 27 ordinal-only entries strictly via .Ordinal(N), never .Name
+        for ord in 101u16..=117u16 {
+            assert(clean.contains_direct(DLL_PROFAPI, .Ordinal(ord)))
+            let label = "#"
+            label.push(u32_to_str(ord.to_u32()))
+            assert(!clean.contains_direct(DLL_PROFAPI, .Name(move label)))
+        }
+        assert(!clean.contains_direct(DLL_PROFAPI, .Name("LoadProfileBasic")))
+        for ord in 1u16..=9u16 {
+            assert(clean.contains_direct(DLL_SFC, .Ordinal(ord)))
+            let label = "#"
+            label.push(u32_to_str(ord.to_u32()))
+            assert(!clean.contains_direct(DLL_SFC, .Name(move label)))
+        }
+        assert(clean.contains_direct(DLL_USERENV, .Ordinal(138u16)))
+        assert(!clean.contains_direct(DLL_USERENV, .Name("#138")))
+
+        // Dual ordinal wow32.dll!WOWGetDescriptor @1
+        let want_wow = DISPATCH_BASE + 326u64 * 16u64
+        let .Ok(rn) = (try clean.resolve_detailed(DLL_WOW32, .Name("WOWGetDescriptor"))) else {
+            assert(false); return
+        }
+        let .Ok(ro) = (try clean.resolve_detailed(DLL_WOW32, .Ordinal(1u16))) else {
+            assert(false); return
+        }
+        assert(rn.target is .FnPtr(vn) && vn == want_wow)
+        assert(ro.target is .FnPtr(vo) && vo == want_wow)
+
+        // Data exports inspection
+        let dex = data_exports(s)
+        t_eq(dex.len(), 4u64)
+        t_eq(dex[0u64].size, 16u64)
+        t_eq(dex[1u64].va, dex[0u64].va + 16u64)
+        t_eq(dex[1u64].size, 0u64)
+        for i in 0u64..16u64 {
+            t_eq(port_guest_mem.GuestMemSys.rd_u8(dex[0u64].va + i), 0x90u8)
+        }
+        t_eq(dex[2u64].size, 32u64)
+        t_eq(dex[3u64].size, 32u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(dex[2u64].va + 16u64), 10u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(dex[3u64].va + 16u64), 0u64)
+
+        // 0 overlap with all 29 win32-shell-misc exports + upgrade/preservation
+        let reg = win32_abi_core.DllRegistry.new()
+        let sm_ue: [str; 15] = [
+            "GetUserProfileDirectoryA", "GetUserProfileDirectoryW",
+            "GetProfilesDirectoryA", "GetProfilesDirectoryW",
+            "GetAllUsersProfileDirectoryA", "GetAllUsersProfileDirectoryW",
+            "GetDefaultUserProfileDirectoryA", "GetDefaultUserProfileDirectoryW",
+            "CreateEnvironmentBlock", "DestroyEnvironmentBlock",
+            "ExpandEnvironmentStringsForUserA", "ExpandEnvironmentStringsForUserW",
+            "LoadUserProfileA", "LoadUserProfileW", "UnloadUserProfile",
+        ]
+        let sm_ps: [str; 14] = [
+            "GetProcessMemoryInfo", "EnumProcesses", "EnumProcessModules",
+            "EnumProcessModulesEx", "GetModuleInformation",
+            "GetModuleBaseNameA", "GetModuleBaseNameW",
+            "GetModuleFileNameExA", "GetModuleFileNameExW",
+            "GetProcessImageFileNameA", "GetProcessImageFileNameW",
+            "QueryWorkingSetEx", "EmptyWorkingSet", "GetPerformanceInfo",
+        ]
+        for i in 0u64..15u64 {
+            reg.register_export(DLL_USERENV, .Name(sm_ue[i].clone()), .FnPtr(0xAAAA_0000u64 + i * 16u64))
+        }
+        for i in 0u64..14u64 {
+            reg.register_export(DLL_PSAPI, .Name(sm_ps[i].clone()), .FnPtr(0xAAAB_0000u64 + i * 16u64))
+        }
+        reg.register_export(DLL_KERNEL32, .Name("K32EnumDeviceDrivers"), .FnPtr(0xCCCC_0000u64))
+        reg.register_export(DLL_PIDGEN, .Name("PIDGenSimpA"), .FnPtr(0xBBBB_0001u64))
+        reg.register_export(DLL_WOW64WIN, .Name("sdwhcon"), .DataPtr(0xBBBB_0002u64))
+        reg.register_export(
+            DLL_REGAPI,
+            .Name("RegIsTServer"),
+            .WineStub { module: DLL_REGAPI, key: .Name("RegIsTServer"), syscall: false },
+        )
+        reg.register_forward(DLL_SFC, .Ordinal(1u16), "sfc_os.dll", .Name("SfcInitProt"))
+
+        let sr = register_all(mut s, mut reg)
+        t_eq(sr.fn_added, 396u64)
+        t_eq(sr.data_added, 3u64)
+        t_eq(sr.fwd_added, 13u64)
+        t_eq(sr.skipped_existing, 2u64)
+        for i in 0u64..15u64 {
+            let .Ok(r) = (try reg.resolve_detailed(DLL_USERENV, .Name(sm_ue[i].clone()))) else {
+                assert(false); return
+            }
+            assert(r.target is .FnPtr(v) && v == 0xAAAA_0000u64 + i * 16u64)
+        }
+        for i in 0u64..14u64 {
+            let .Ok(r) = (try reg.resolve_detailed(DLL_PSAPI, .Name(sm_ps[i].clone()))) else {
+                assert(false); return
+            }
+            assert(r.target is .FnPtr(v) && v == 0xAAAB_0000u64 + i * 16u64)
+        }
+        let .Ok(rk) = (try reg.resolve_detailed(DLL_PSAPI, .Name("EnumDeviceDrivers"))) else {
+            assert(false); return
+        }
+        assert(rk.hops == 1u64 && rk.target is .FnPtr(vk) && vk == 0xCCCC_0000u64)
+        let .Ok(rp) = (try reg.resolve_detailed(DLL_PIDGEN, .Name("PIDGenSimpA"))) else {
+            assert(false); return
+        }
+        assert(rp.target is .FnPtr(vp) && vp == 0xBBBB_0001u64)
+        let .Ok(rd) = (try reg.resolve_detailed(DLL_WOW64WIN, .Name("sdwhcon"))) else {
+            assert(false); return
+        }
+        assert(rd.target is .DataPtr(vd) && vd == 0xBBBB_0002u64)
+        let .Ok(rr) = (try reg.resolve_detailed(DLL_REGAPI, .Name("RegIsTServer"))) else {
+            assert(false); return
+        }
+        assert(rr.target is .FnPtr(vr) && vr == (export_va_for_dll(DLL_REGAPI, "RegIsTServer") ?? 0u64))
+        let .Ok(rs1) = (try reg.resolve_detailed(DLL_SFC, .Ordinal(1u16))) else {
+            assert(false); return
+        }
+        assert(rs1.target is .FnPtr(vs1) && vs1 == (export_token(120u32) ?? 0u64))
+
+        // Idempotent destroy & post-destroy dispatch rejection
+        assert(!s.is_destroyed())
+        assert(!try_free_alloc(mut s, 0u64))
+        t_eq(owns_task_alloc(s, 0x1234u64), .None)
+        s.destroy()
+        assert(s.is_destroyed())
+        s.destroy()
+        assert(s.is_destroyed())
+        t_eq(data_exports(s).len(), 0u64)
+        t_eq(dispatch_va(mut s, DISPATCH_BASE, Win64Args.default()), .None)
+        t_eq(dispatch_by_id(mut s, 0u32, Win64Args.default()), .None)
+        t_eq(dispatch_by_dll_and_name(mut s, DLL_REGAPI, "RegIsTServer", Win64Args.default()), .None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. apisetschema, sfc, schedsvc
+// ---------------------------------------------------------------------------
+
+test "apisetschema, sfc and schedsvc exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        t_eq(apiset_resolve(mut s, "api-ms-win-crt-runtime-l1-1-0.dll"), .Some("ucrtbase.dll"))
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+
+        // Unaligned UNICODE_STRING at base + 1
+        let ws_base = t_wstr(mut h, "api-ms-win-crt-runtime-l1-1-0.dll")
+        let us = t_alloc(mut h, 32u64) + 1u64
+        let _ = guest_wr_u16(us, 66u16)
+        let _ = guest_wr_u16(us + 2u64, 68u16)
+        let _ = guest_wr_u64(us + 8u64, ws_base)
+        let pres = t_alloc(mut h, 8u64)
+        let in_sch = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_call(mut s, DLL_APISETSCHEMA, "ApiSetQueryApiSetPresence", Win64Args.from_regs(us, pres, 0u64, 0u64, 0u64))), STATUS_SUCCESS)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(pres), 1u8)
+
+        // Ex rejects .dll suffix and handles odd Length (59 bytes = 29 chars + trailing odd byte)
+        t_eq(t_hr(t_call(mut s, DLL_APISETSCHEMA, "ApiSetQueryApiSetPresenceEx", Win64Args.from_regs(us, in_sch, pres, 0u64, 0u64))), STATUS_INVALID_PARAMETER)
+        let _ = guest_wr_u16(us, 59u16)
+        t_eq(t_hr(t_call(mut s, DLL_APISETSCHEMA, "ApiSetQueryApiSetPresenceEx", Win64Args.from_regs(us, in_sch, pres, 0u64, 0u64))), STATUS_SUCCESS)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(in_sch), 0u8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(pres), 0u8)
+
+        let ws_nodll = t_wstr(mut h, "api-ms-win-crt-runtime-l1-1-0")
+        let _ = guest_wr_u16(us, 58u16)
+        let _ = guest_wr_u16(us + 2u64, 60u16)
+        let _ = guest_wr_u64(us + 8u64, ws_nodll)
+        t_eq(t_hr(t_call(mut s, DLL_APISETSCHEMA, "ApiSetQueryApiSetPresenceEx", Win64Args.from_regs(us, in_sch, pres, 0u64, 0u64))), STATUS_SUCCESS)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(in_sch), 1u8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(pres), 1u8)
+
+        t_eq(t_hr(t_call(mut s, DLL_APISETSCHEMA, "DllCanUnloadNow", Win64Args.default())), S_OK)
+        let ppv = t_alloc(mut h, 8u64)
+        let _ = guest_wr_u64(ppv, 0x1111u64)
+        let g_unk = t_guid(mut h, IID_IUNKNOWN)
+        t_eq(t_hr(t_call(mut s, DLL_APISETSCHEMA, "DllGetClassObject", Win64Args.from_regs(g_unk, g_unk, ppv, 0u64, 0u64))), CLASS_E_CLASSNOTAVAILABLE)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(ppv), 0u64)
+
+        // sfc.dll ordinals #1..#9 preserve LastError
+        set_last_error(0x1234u32)
+        t_eq(t_id(mut s, 120u32, Win64Args.default()), ERROR_CALL_NOT_IMPLEMENTED.to_u64())
+        t_eq(t_id(mut s, 127u32, Win64Args.default()), ERROR_CALL_NOT_IMPLEMENTED.to_u64())
+        t_eq(t_id(mut s, 128u32, Win64Args.default()), ERROR_CALL_NOT_IMPLEMENTED.to_u64())
+        for id in 121u32..=126u32 {
+            t_eq(t_id(mut s, id, Win64Args.default()), 0u64)
+        }
+        t_eq(get_last_error(), 0x1234u32)
+
+        // SRSetRestorePointA/W preserve LastError
+        let rp = t_alloc(mut h, 600u64)
+        let sm = t_alloc(mut h, 16u64)
+        let _ = guest_wr_u32(rp, 100u32)
+        t_eq(t_call(mut s, DLL_SFC, "SRSetRestorePointA", Win64Args.from_regs(rp, sm, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sm), ERROR_SERVICE_DISABLED)
+        let _ = guest_wr_u32(rp, 99u32)
+        t_eq(t_call(mut s, DLL_SFC, "SRSetRestorePointW", Win64Args.from_regs(rp, sm, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sm), ERROR_INVALID_PARAMETER)
+        t_eq(get_last_error(), 0x1234u32)
+
+        // SfcGetNextProtectedFile preserves unaligned record bytes
+        let pfd = t_alloc(mut h, 540u64) + 1u64
+        let _ = guest_wr_u8(pfd, 0xABu8)
+        let _ = guest_wr_u32(pfd + 520u64, 7u32)
+        t_eq(t_call(mut s, DLL_SFC, "SfcGetNextProtectedFile", Win64Args.from_regs(0u64, pfd, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_NO_MORE_FILES)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(pfd), 0xABu8)
+
+        let empty_w = t_wstr(mut h, "")
+        let file_w = t_wstr(mut h, "C:\\Windows\\notepad.exe")
+        t_eq(t_call(mut s, DLL_SFC, "SfcIsFileProtected", Win64Args.from_regs(0u64, empty_w, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_INVALID_NAME)
+        t_eq(t_call(mut s, DLL_SFC, "SfcIsFileProtected", Win64Args.from_regs(0u64, file_w, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_FILE_NOT_FOUND)
+
+        let hklm_z: u64 = 0x0000_0000_8000_0002u64
+        let hklm_s: u64 = 0xFFFF_FFFF_8000_0002u64
+        t_eq(t_call(mut s, DLL_SFC, "SfcIsKeyProtected", Win64Args.from_regs(hklm_z, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_FILE_NOT_FOUND)
+        t_eq(t_call(mut s, DLL_SFC, "SfcIsKeyProtected", Win64Args.from_regs(hklm_s, 0u64, 0x0100u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_FILE_NOT_FOUND)
+        t_eq(t_call(mut s, DLL_SFC, "SfcIsKeyProtected", Win64Args.from_regs(0x1234u64, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_INVALID_HANDLE)
+        t_eq(t_call(mut s, DLL_SFC, "SfcIsKeyProtected", Win64Args.from_regs(hklm_z, 0u64, 0x0001u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_INVALID_PARAMETER)
+
+        // schedsvc.dll!ServiceMain
+        t_eq(s.sched_start_count(), 0u32)
+        t_eq(t_call(mut s, DLL_SCHEDSVC, "ServiceMain", Win64Args.default()), 0u64)
+        t_eq(s.sched_start_count(), 1u32)
+
+        t_free_heap(mut h)
+        s.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. pidgen, profapi, regapi
+// ---------------------------------------------------------------------------
+
+test "pidgen, profapi and regapi exports" {
+    provide { port_guest_mem.GuestMemSys, MockOsAdminHost } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+
+        // pidgen: 14-arg PIDGenW
+        let key_w = t_wstr(mut h, "BCDFG-HJKMP-QRTVW-XY234-6789B")
+        let bad_w = t_wstr(mut h, "INVALID-KEY")
+        let mpc_w = t_wstr(mut h, "55274")
+        let pid2_w = t_alloc(mut h, 64u64)
+        let dig = t_alloc(mut h, 180u64)
+        let _ = guest_wr_u32(dig, 164u32)
+        let seq = t_alloc(mut h, 4u64)
+        let ccp = t_alloc(mut h, 4u64)
+        let pss = t_alloc(mut h, 4u64)
+        let stk = t_stack(mut h, [0u64, 0u64, 0u64, 0u64, 1u64, pid2_w, dig, seq, ccp, pss])
+        t_eq(t_call(mut s, DLL_PIDGEN, "PIDGenW", Win64Args.from_regs(key_w, mpc_w, 0u64, 0u64, stk)), 1u64)
+        let pid_str = read_wide_z(pid2_w, 32u64)
+        assert(pid_str.starts_with("55274-OEM-"))
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(dig), 164u32)
+        t_eq(read_ansi_z(dig + 8u64, 24u64), pid_str)
+        t_eq(t_call(mut s, DLL_PIDGEN, "VerifyPIDSequenceW", Win64Args.from_regs(pid2_w, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_PIDGEN, "PIDGenW", Win64Args.from_regs(bad_w, mpc_w, 0u64, 0u64, stk)), 0u64)
+        t_eq(t_call(mut s, DLL_PIDGEN, "PIDGenSimpA", Win64Args.default()), 0u64)
+        t_eq(t_call(mut s, DLL_PIDGEN, "PIDGenSimpW", Win64Args.default()), 0u64)
+
+        let key_a = t_astr(mut h, "BCDFG-HJKMP-QRTVW-XY234-6789B")
+        let mpc_a = t_astr(mut h, "12345")
+        let pid2_a = t_alloc(mut h, 32u64)
+        let sstk = t_stack(mut h, [pid2_a, 0u64, ccp])
+        t_eq(t_call(mut s, DLL_PIDGEN, "SetupPIDGenA", Win64Args.from_regs(key_a, mpc_a, 0u64, 0u64, sstk)), 1u64)
+        assert(read_ansi_z(pid2_a, 32u64).starts_with("12345-"))
+
+        // profapi ordinal-only slots 33..49
+        let sid_sys = t_wstr(mut h, "S-1-5-18")
+        let hkey_out = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_id_h(mut s, 33u32, Win64Args.from_regs(sid_sys, hkey_out, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(t_hr(t_id_h(mut s, 33u32, Win64Args.from_regs(sid_sys, hkey_out, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(t_hr(t_id_h(mut s, 34u32, Win64Args.from_regs(sid_sys, 0u64, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(t_hr(t_id_h(mut s, 34u32, Win64Args.from_regs(sid_sys, 0u64, 0u64, 0u64, 0u64))), S_OK)
+        t_eq(t_hr(t_id_h(mut s, 34u32, Win64Args.from_regs(sid_sys, 0u64, 0u64, 0u64, 0u64))), hresult_from_win32(ERROR_NOT_FOUND))
+
+        let pbuf = t_alloc(mut h, 512u64)
+        t_eq(t_hr(t_id_h(mut s, 36u32, Win64Args.from_regs(2u64, 0u64, pbuf, 256u64, 0u64))), S_OK)
+        t_eq(read_wide_z(pbuf, 256u64), "C:\\Users\\Public")
+        t_eq(t_hr(t_id_h(mut s, 36u32, Win64Args.from_regs(2u64, 0u64, pbuf, 4u64, 0u64))), hresult_from_win32(ERROR_INSUFFICIENT_BUFFER))
+        let palloc = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_id_h(mut s, 35u32, Win64Args.from_regs(0u64, sid_sys, palloc, 0u64, 0u64))), S_OK)
+        let pa_ptr = port_guest_mem.GuestMemSys.rd_u64(palloc)
+        assert(pa_ptr != 0u64 && read_wide_z(pa_ptr, 256u64).contains("systemprofile"))
+        assert(try_free_alloc(mut s, pa_ptr))
+
+        let env_out = t_alloc(mut h, 8u64)
+        t_eq(t_id_h(mut s, 38u32, Win64Args.from_regs(env_out, 0u64, 1u64, 0u64, 0u64)), 1u64)
+        let env_ptr = port_guest_mem.GuestMemSys.rd_u64(env_out)
+        assert(env_ptr != 0u64)
+        t_eq(t_id_h(mut s, 39u32, Win64Args.from_regs(env_ptr, 0u64, 0u64, 0u64, 0u64)), 1u64)
+
+        let exp_src = t_wstr(mut h, "%CUSTOM_VAR%/x")
+        t_eq(t_id_h(mut s, 40u32, Win64Args.from_regs(0u64, exp_src, pbuf, 64u64, 0u64)), 1u64)
+        t_eq(read_wide_z(pbuf, 64u64), "ok/x")
+
+        let ac_sid = t_wstr(mut h, "S-1-15-2-1")
+        let ac_out = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_id_h(mut s, 41u32, Win64Args.from_regs(ac_sid, ac_out, 0u64, 0u64, 0u64))), S_OK)
+        let ac_ptr = port_guest_mem.GuestMemSys.rd_u64(ac_out)
+        assert(ac_ptr != 0u64)
+        t_eq(t_hr(t_id_h(mut s, 45u32, Win64Args.from_regs(ac_sid, pbuf, 256u64, 0u64, 0u64))), S_OK)
+        assert(read_wide_z(pbuf, 256u64).contains("S-1-15-2-1"))
+        let sub_w = t_wstr(mut h, "AC\\Temp")
+        t_eq(t_hr(t_id_h(mut s, 46u32, Win64Args.from_regs(ac_sid, sub_w, ac_out, 0u64, 0u64))), S_OK)
+        let en_out = t_alloc(mut h, 8u64)
+        t_eq(t_hr(t_id_h(mut s, 47u32, Win64Args.from_regs(0u64, en_out, 0u64, 0u64, 0u64))), S_OK)
+        let en_h = port_guest_mem.GuestMemSys.rd_u64(en_out)
+        t_eq(t_hr(t_id_h(mut s, 49u32, Win64Args.from_regs(en_h, ac_out, 0u64, 0u64, 0u64))), hresult_from_win32(ERROR_NO_MORE_ITEMS))
+        t_eq(t_hr(t_id_h(mut s, 48u32, Win64Args.from_regs(en_h, 0u64, 0u64, 0u64, 0u64))), S_OK)
+
+        // regapi
+        let build = t_alloc(mut h, 4u64)
+        t_eq(t_call(mut s, DLL_REGAPI, "RegBuildNumberQuery", Win64Args.from_regs(build, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(build), win32_abi_core.OS_BUILD)
+        let rem_w = t_wstr(mut h, "\\\\REMOTE")
+        t_eq(t_call_h(mut s, DLL_REGAPI, "RegOpenServerW", Win64Args.from_regs(rem_w, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), RPC_S_SERVER_UNAVAILABLE)
+        let hs = t_call_h(mut s, DLL_REGAPI, "RegOpenServerW", Win64Args.default())
+        assert(hs != 0u64)
+        let ver = t_alloc(mut h, 4u64)
+        t_eq(t_call(mut s, DLL_REGAPI, "RegGetTServerVersion", Win64Args.from_regs(hs, ver, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(ver), 0x000A_0000u32)
+        let ws_name = t_wstr(mut h, "TestWS")
+        t_eq(t_call(mut s, DLL_REGAPI, "RegWinStationCreateW", Win64Args.from_regs(hs, ws_name, 1u64, 0u64, 0u64)), 0u64)
+        let val_name = t_wstr(mut h, "Port")
+        t_eq(t_call(mut s, DLL_REGAPI, "RegWinStationSetNumValueW", Win64Args.from_regs(hs, ws_name, val_name, 3389u64, 0u64)), 0u64)
+        let num_out = t_alloc(mut h, 4u64)
+        t_eq(t_call(mut s, DLL_REGAPI, "RegWinStationQueryNumValueW", Win64Args.from_regs(hs, ws_name, val_name, num_out, 0u64)), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(num_out), 3389u32)
+        let con_w = t_wstr(mut h, "Console")
+        t_eq(t_call(mut s, DLL_REGAPI, "RegWinStationDeleteW", Win64Args.from_regs(hs, con_w, 0u64, 0u64, 0u64)), ERROR_ACCESS_DENIED.to_u64())
+        t_eq(t_call(mut s, DLL_REGAPI, "RegWinStationDeleteW", Win64Args.from_regs(hs, ws_name, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(t_call(mut s, DLL_REGAPI, "RegCloseServer", Win64Args.from_regs(hs, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_REGAPI, "RegCdCreateA", Win64Args.default()), ERROR_CALL_NOT_IMPLEMENTED.to_u64())
+        t_eq(t_call(mut s, DLL_REGAPI, "RegCdEnumerateA", Win64Args.default()), ERROR_NO_MORE_ITEMS.to_u64())
+        t_eq(t_call(mut s, DLL_REGAPI, "RegCdQueryA", Win64Args.default()), ERROR_FILE_NOT_FOUND.to_u64())
+        t_eq(t_call(mut s, DLL_REGAPI, "RegGetMachinePolicy", Win64Args.default()), ERROR_NOT_SUPPORTED.to_u64())
+
+        t_free_heap(mut h)
+        s.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. userenv (GetProfileType, GetAppliedGPOListW, #138 shortcut, GP mutex)
+// ---------------------------------------------------------------------------
+
+test "userenv exports, shortcut #138 and deferred GP notifications" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let flags = t_alloc(mut h, 4u64)
+        let _ = guest_wr_u32(flags, 0xFFFFu32)
+
+        // Fail-closed under OsAdmin1Host.Unavailable
+        t_eq(t_call(mut s, DLL_USERENV, "GetProfileType", Win64Args.from_regs(flags, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_NOT_SUPPORTED)
+
+        provide { MockOsAdminHost } {
+            t_eq(t_call_h(mut s, DLL_USERENV, "GetProfileType", Win64Args.from_regs(flags, 0u64, 0u64, 0u64, 0u64)), 1u64)
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(flags), 0u32)
+
+            // GetAppliedGPOListW
+            let list_out = t_alloc(mut h, 8u64)
+            let _ = guest_wr_u64(list_out, 99u64)
+            let rem = t_wstr(mut h, "\\\\OTHER")
+            let s1 = t_stack(mut h, [list_out])
+            t_eq(t_call_h(mut s, DLL_USERENV, "GetAppliedGPOListW", Win64Args.from_regs(0u64, rem, 0u64, 0u64, s1)), ERROR_BAD_NETPATH.to_u64())
+            let bad_sid = t_alloc(mut h, 16u64)
+            let _ = guest_wr_u8(bad_sid, 2u8)
+            t_eq(t_call_h(mut s, DLL_USERENV, "GetAppliedGPOListW", Win64Args.from_regs(0u64, 0u64, bad_sid, 0u64, s1)), ERROR_INVALID_SID.to_u64())
+            t_eq(t_call_h(mut s, DLL_USERENV, "GetAppliedGPOListW", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, s1)), ERROR_SUCCESS.to_u64())
+            t_eq(port_guest_mem.GuestMemSys.rd_u64(list_out), 0u64)
+
+            // Ordinal #138 (12 Win64 args, UTF-8/ANSI strings)
+            let nm = t_astr(mut h, "App")
+            let tgt = t_astr(mut h, "C:\\Users\\player\\bin\\app.exe")
+            let ico = t_astr(mut h, "C:\\Users\\player\\bin\\app.ico")
+            let wrk = t_astr(mut h, "C:\\Users\\player\\bin")
+            let cmt = t_astr(mut h, "Launch")
+            let bad_dot = t_astr(mut h, "..")
+            let bad_st = t_astr(mut h, "Startup")
+            let lnk_stk = t_stack(mut h, [ico, 2u64, wrk, 0x0141u64, 3u64, cmt, 0u64, 0u64])
+            t_eq(t_id_h(mut s, 217u32, Win64Args.from_regs(0x10u64, 0u64, 0u64, tgt, lnk_stk)), 0u64)
+            t_eq(get_last_error(), ERROR_INVALID_PARAMETER)
+            t_eq(t_id_h(mut s, 217u32, Win64Args.from_regs(0x07u64, 0u64, nm, tgt, lnk_stk)), 0u64)
+            t_eq(get_last_error(), ERROR_NOT_SUPPORTED)
+            t_eq(t_id_h(mut s, 217u32, Win64Args.from_regs(0x10u64, bad_dot, nm, tgt, lnk_stk)), 0u64)
+            t_eq(get_last_error(), ERROR_INVALID_NAME)
+            t_eq(t_id_h(mut s, 217u32, Win64Args.from_regs(0x10u64, bad_st, nm, tgt, lnk_stk)), 0u64)
+            t_eq(get_last_error(), ERROR_INVALID_NAME)
+            let bad_res = t_stack(mut h, [ico, 2u64, wrk, 0x0141u64, 3u64, cmt, 0u64, 1u64])
+            t_eq(t_id_h(mut s, 217u32, Win64Args.from_regs(0x10u64, 0u64, nm, tgt, bad_res)), 0u64)
+            t_eq(get_last_error(), ERROR_NOT_SUPPORTED)
+            t_eq(t_id_h(mut s, 217u32, Win64Args.from_regs(0x10u64, 0u64, nm, tgt, lnk_stk)), 1u64)
+
+            // Deferred GP notifications across nested Enter/LeaveCriticalPolicySection
+            let ev = t_alloc(mut h, 16u64)
+            let _ = guest_wr_u32(ev, MOCK_EV_MAGIC)
+            let _ = guest_wr_u32(ev + 4u64, 0u32)
+            t_eq(t_call_h(mut s, DLL_USERENV, "RegisterGPNotification", Win64Args.from_regs(0x1234u64, 0u64, 0u64, 0u64, 0u64)), 0u64)
+            t_eq(t_call_h(mut s, DLL_USERENV, "RegisterGPNotification", Win64Args.from_regs(ev, 0u64, 0u64, 0u64, 0u64)), 1u64)
+            let m1 = t_call_h(mut s, DLL_USERENV, "EnterCriticalPolicySection", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64))
+            let m2 = t_call_h(mut s, DLL_USERENV, "EnterCriticalPolicySection", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64))
+            t_eq(m1, MOCK_MUTEX_USER)
+            t_eq(m2, MOCK_MUTEX_USER)
+            notify_policy_registry_changed(mut s, ["HKCU\\Software\\Policies\\Test"])
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(ev + 4u64), 0u32)
+            t_eq(t_call_h(mut s, DLL_USERENV, "LeaveCriticalPolicySection", Win64Args.from_regs(m1, 0u64, 0u64, 0u64, 0u64)), 1u64)
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(ev + 4u64), 0u32)
+            t_eq(t_call_h(mut s, DLL_USERENV, "LeaveCriticalPolicySection", Win64Args.from_regs(m2, 0u64, 0u64, 0u64, 0u64)), 1u64)
+            t_eq(port_guest_mem.GuestMemSys.rd_u32(ev + 4u64), 1u32)
+            t_eq(t_call_h(mut s, DLL_USERENV, "UnregisterGPNotification", Win64Args.from_regs(ev, 0u64, 0u64, 0u64, 0u64)), 1u64)
+
+            // Hold a mutex and confirm destroy_with_host clears it
+            let m3 = t_call_h(mut s, DLL_USERENV, "EnterCriticalPolicySection", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64))
+            t_eq(m3, MOCK_MUTEX_MACHINE)
+            t_eq(s.userenv.held_machine.len(), 1u64)
+            s.destroy_with_host()
+            t_eq(s.userenv.held_machine.len(), 0u64)
+        }
+        t_free_heap(mut h)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. utildll and winsta (core + extensions)
+// ---------------------------------------------------------------------------
+
+test "utildll and winsta exports" {
+    provide { port_guest_mem.GuestMemSys, MockOsAdminHost } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+
+        // utildll static strings & helpers
+        let unk = t_call(mut s, DLL_UTILDLL, "GetUnknownString", Win64Args.default())
+        assert(unk != 0u64 && read_wide_z(unk, 64u64) == "Unknown")
+        assert(t_call(mut s, DLL_UTILDLL, "StrConnectState", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) != 0u64)
+        assert(t_call(mut s, DLL_UTILDLL, "StrConnectState", Win64Args.from_regs(0u64, 1u64, 0u64, 0u64, 0u64)) != 0u64)
+        assert(t_call(mut s, DLL_UTILDLL, "StrAsyncConnectState", Win64Args.default()) != 0u64)
+        assert(t_call(mut s, DLL_UTILDLL, "StrProcessState", Win64Args.default()) != 0u64)
+        assert(t_call(mut s, DLL_UTILDLL, "StrSystemWaitReason", Win64Args.default()) != 0u64)
+        assert(t_call(mut s, DLL_UTILDLL, "StrSdClass", Win64Args.default()) != 0u64)
+
+        let msg_w = t_alloc(mut h, 256u64)
+        let msg_a = t_alloc(mut h, 128u64)
+        assert(t_call(mut s, DLL_UTILDLL, "GetSystemMessageW", Win64Args.from_regs(5u64, msg_w, 128u64, 0u64, 0u64)) > 0u64)
+        assert(t_call(mut s, DLL_UTILDLL, "GetSystemMessageA", Win64Args.from_regs(5u64, msg_a, 128u64, 0u64, 0u64)) > 0u64)
+
+        let sid_sys = t_sid(mut h, [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8])
+        let sid_ev = t_sid(mut h, [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8])
+        let ubuf = t_alloc(mut h, 256u64)
+        let ucb = t_alloc(mut h, 4u64)
+        let _ = guest_wr_u32(ucb, 256u32)
+        t_eq(t_call_h(mut s, DLL_UTILDLL, "GetUserFromSid", Win64Args.from_regs(sid_sys, ubuf, ucb, 0u64, 0u64)), 1u64)
+        t_eq(read_wide_z(ubuf, 128u64), "NT AUTHORITY\\SYSTEM")
+        let _ = guest_wr_u32(ucb, 256u32)
+        t_eq(t_call_h(mut s, DLL_UTILDLL, "CachedGetUserFromSid", Win64Args.from_regs(sid_ev, ubuf, ucb, 0u64, 0u64)), 1u64)
+        t_eq(read_wide_z(ubuf, 128u64), "Everyone")
+
+        // Time helpers
+        let t0: u64 = 116_444_736_000_000_000u64
+        let t1: u64 = t0 + 90_061_000_000_000u64 / 100u64 // +90061s = 1d 01:01:01
+        t_eq(t_call(mut s, DLL_UTILDLL, "CalculateDiffTime", Win64Args.from_regs(t0, t1, 0u64, 0u64, 0u64)), 90_061u64)
+        let pt0 = t_alloc(mut h, 8u64)
+        let pt1 = t_alloc(mut h, 8u64)
+        let el1 = t_alloc(mut h, 8u64)
+        let el2 = t_alloc(mut h, 8u64)
+        let _ = guest_wr_u64(pt0, t0)
+        let _ = guest_wr_u64(pt1, t1)
+        t_eq(t_call(mut s, DLL_UTILDLL, "CalculateElapsedTime", Win64Args.from_regs(pt0, pt1, el1, 0u64, 0u64)), 1u64)
+        t_eq(t_hr(t_call(mut s, DLL_UTILDLL, "CompareElapsedTime", Win64Args.from_regs(el1, el2, 0u64, 0u64, 0u64))), 1i32)
+        assert(t_call(mut s, DLL_UTILDLL, "ElapsedTimeString", Win64Args.from_regs(el1, 1u64, ubuf, 64u64, 0u64)) > 0u64)
+        t_eq(read_wide_z(ubuf, 64u64), "1+01:01:01")
+        assert(t_call(mut s, DLL_UTILDLL, "DateTimeString", Win64Args.from_regs(pt0, ubuf, 64u64, 0u64, 0u64)) > 0u64)
+        t_eq(read_wide_z(ubuf, 64u64), "1970-01-01 00:00:00")
+
+        // Decorated async device name & misc flags
+        let dev = t_wstr(mut h, "COM1")
+        let svc = t_wstr(mut h, "Modem")
+        assert(t_call(mut s, DLL_UTILDLL, "FormDecoratedAsyncDeviceName", Win64Args.from_regs(dev, svc, ubuf, 64u64, 0u64)) != 0u64)
+        let p_out = t_alloc(mut h, 128u64)
+        let s_out = t_alloc(mut h, 128u64)
+        let pstk = t_stack(mut h, [64u64])
+        t_eq(t_call(mut s, DLL_UTILDLL, "ParseDecoratedAsyncDeviceName", Win64Args.from_regs(ubuf, p_out, 64u64, s_out, pstk)), 1u64)
+        t_eq(read_wide_z(p_out, 64u64), "COM1")
+        assert(t_call(mut s, DLL_UTILDLL, "TestUserForAdmin", Win64Args.default()) == 1u64)
+        let dom = t_alloc(mut h, 4u64)
+        t_eq(t_call(mut s, DLL_UTILDLL, "IsPartOfDomain", Win64Args.from_regs(dom, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(dom), 0u32)
+
+        // winsta core + extensions (remote handle opens, ping fails with RPC_S_SERVER_UNAVAILABLE)
+        let rem_w = t_wstr(mut h, "\\\\REMOTE")
+        let ws_rem = t_call_h(mut s, DLL_WINSTA, "WinStationOpenServerW", Win64Args.from_regs(rem_w, 0u64, 0u64, 0u64, 0u64))
+        assert(ws_rem != 0u64)
+        t_eq(t_call(mut s, DLL_WINSTA, "WinStationServerPing", Win64Args.from_regs(ws_rem, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), RPC_S_SERVER_UNAVAILABLE)
+        t_eq(t_call(mut s, DLL_WINSTA, "WinStationCloseServer", Win64Args.from_regs(ws_rem, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        let ws = t_call_h(mut s, DLL_WINSTA, "WinStationOpenServerW", Win64Args.default())
+        assert(ws != 0u64)
+        t_eq(t_call(mut s, DLL_WINSTA, "WinStationServerPing", Win64Args.from_regs(ws, 0u64, 0u64, 0u64, 0u64)), 1u64)
+
+        let pp_sess = t_alloc(mut h, 8u64)
+        let cnt = t_alloc(mut h, 4u64)
+        t_eq(t_call_h(mut s, DLL_WINSTA, "WinStationEnumerateW", Win64Args.from_regs(ws, pp_sess, cnt, 0u64, 0u64)), 1u64)
+        assert(port_guest_mem.GuestMemSys.rd_u32(cnt) >= 1u32)
+        let sess_ptr = port_guest_mem.GuestMemSys.rd_u64(pp_sess)
+        t_eq(t_call(mut s, DLL_WINSTA, "WinStationFreeMemory", Win64Args.from_regs(sess_ptr, 0u64, 0u64, 0u64, 0u64)), 1u64)
+
+        t_eq(t_call_h(mut s, DLL_WINSTA, "WinStationNameFromLogonIdW", Win64Args.from_regs(ws, 1u64, ubuf, 0u64, 0u64)), 1u64)
+        t_eq(read_wide_z(ubuf, 33u64), "Console")
+        let lid = t_alloc(mut h, 4u64)
+        t_eq(t_call_h(mut s, DLL_WINSTA, "LogonIdFromWinStationNameW", Win64Args.from_regs(ws, ubuf, lid, 0u64, 0u64)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(lid), 1u32)
+
+        let qbuf = t_alloc(mut h, 1280u64)
+        let qret = t_alloc(mut h, 4u64)
+        let qstk = t_stack(mut h, [1280u64, qret])
+        t_eq(t_call_h(mut s, DLL_WINSTA, "WinStationQueryInformationW", Win64Args.from_regs(ws, 1u64, 8u64, qbuf, qstk)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(qret), WINSTA_INFOW_SIZE.to_u32())
+        t_eq(t_call_h(mut s, DLL_WINSTA, "WinStationQueryInformationW", Win64Args.from_regs(ws, 1u64, 13u64, qbuf, qstk)), 1u64)
+        t_eq(t_call_h(mut s, DLL_WINSTA, "WinStationQueryInformationW", Win64Args.from_regs(ws, 1u64, 28u64, qbuf, qstk)), 1u64)
+
+        let pp_gap = t_alloc(mut h, 8u64)
+        t_eq(t_call_h(mut s, DLL_WINSTA, "WinStationGetAllProcesses", Win64Args.from_regs(ws, 0u64, cnt, pp_gap, 0u64)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(cnt), 1u32)
+        t_eq(t_call(mut s, DLL_WINSTA, "WinStationFreeGAPMemory", Win64Args.from_regs(0u64, port_guest_mem.GuestMemSys.rd_u64(pp_gap), 1u64, 0u64, 0u64)), 1u64)
+
+        // ServerLicensing*
+        let hl = t_call_h(mut s, DLL_WINSTA, "ServerLicensingOpenW", Win64Args.default())
+        assert(hl != 0u64)
+        let pp_ids = t_alloc(mut h, 8u64)
+        t_eq(t_call_h(mut s, DLL_WINSTA, "ServerLicensingGetAvailablePolicyIds", Win64Args.from_regs(hl, pp_ids, cnt, 0u64, 0u64)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(cnt), 3u32)
+        let pval = t_alloc(mut h, 4u64)
+        t_eq(t_call_h(mut s, DLL_WINSTA, "ServerLicensingSetPolicy", Win64Args.from_regs(hl, POLICY_ID_PER_USER.to_u64(), pval, 0u64, 0u64)), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(pval), ERROR_SUCCESS)
+        // Unloading active policy fails with ERROR_BUSY
+        t_eq(t_call_h(mut s, DLL_WINSTA, "ServerLicensingUnloadPolicy", Win64Args.from_regs(hl, POLICY_ID_PER_USER.to_u64(), 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_BUSY)
+        let pver = t_alloc(mut h, 4u64)
+        let pp_pi = t_alloc(mut h, 8u64)
+        t_eq(t_call_h(mut s, DLL_WINSTA, "ServerLicensingGetPolicyInformationW", Win64Args.from_regs(hl, POLICY_ID_PER_USER.to_u64(), pver, pp_pi, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_WINSTA, "ServerLicensingFreePolicyInformation", Win64Args.from_regs(pp_pi, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(t_call(mut s, DLL_WINSTA, "ServerLicensingDeactivateCurrentPolicy", Win64Args.from_regs(hl, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_WINSTA, "ServerLicensingUnloadPolicy", Win64Args.from_regs(hl, POLICY_ID_PER_USER.to_u64(), 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_WINSTA, "ServerLicensingClose", Win64Args.from_regs(hl, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(get_last_error(), ERROR_SUCCESS)
+
+        // _WinStationUpdateSettings, CheckLoopBack, GetLanAdapterNameW
+        let lb = t_alloc(mut h, 4u64)
+        t_eq(t_call_h(mut s, DLL_WINSTA, "WinStationCheckLoopBack", Win64Args.from_regs(ws, 1u64, 1u64, lb, 0u64)), 1u64)
+        let lan_len = t_alloc(mut h, 4u64)
+        let pp_lan = t_alloc(mut h, 8u64)
+        let lstk = t_stack(mut h, [lan_len, pp_lan])
+        t_eq(t_call_h(mut s, DLL_WINSTA, "WinStationGetLanAdapterNameW", Win64Args.from_regs(ws, 0u64, 0u64, 0u64, lstk)), 1u64)
+        let lan_p = port_guest_mem.GuestMemSys.rd_u64(pp_lan)
+        t_eq(read_wide_z(lan_p, 128u64), ALL_LAN_ADAPTERS_TEXT)
+        t_eq(t_call(mut s, DLL_WINSTA, "WinStationCloseServer", Win64Args.from_regs(ws, 0u64, 0u64, 0u64, 0u64)), 1u64)
+
+        t_free_heap(mut h)
+        s.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. wow32, wow64cpu, wow64win, xtajit64
+// ---------------------------------------------------------------------------
+
+test "wow32, wow64cpu, wow64win and xtajit64 exports" {
+    provide { port_guest_mem.GuestMemSys, MockOsAdminHost } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+
+        // wow32
+        let h16_out = t_alloc(mut h, 2u64)
+        let vp = t_call(mut s, DLL_WOW32, "WOWGlobalAllocLock16", Win64Args.from_regs(0x0040u64, 64u64, h16_out, 0u64, 0u64))
+        assert(vp != 0u64)
+        let h16 = port_guest_mem.GuestMemSys.rd_u16(h16_out)
+        let sz_out = t_alloc(mut h, 4u64)
+        t_eq(t_call(mut s, DLL_WOW32, "WOWGlobalLockSize16", Win64Args.from_regs(h16.to_u64(), sz_out, 0u64, 0u64, 0u64)), vp)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(sz_out), 64u32)
+        let flat = t_call(mut s, DLL_WOW32, "WOWGetVDMPointerFix", Win64Args.from_regs(vp, 64u64, 1u64, 0u64, 0u64))
+        assert(flat != 0u64)
+        let _ = guest_wr_u8(flat, 0x5Au8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(flat), 0x5Au8)
+        t_eq(t_call(mut s, DLL_WOW32, "WOWGetVDMPointer", Win64Args.from_regs(vp, 64u64, 0u64, 0u64, 0u64)), 0u64)
+        let ldt = t_alloc(mut h, 8u64)
+        t_eq(t_call(mut s, DLL_WOW32, "WOWGetDescriptor", Win64Args.from_regs(vp, ldt, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(ldt), 63u16)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(ldt + 5u64), 0xF2u8)
+        t_eq(t_call(mut s, DLL_WOW32, "WOWGlobalUnlock16", Win64Args.from_regs(h16.to_u64(), 0u64, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_WOW32, "WOWGlobalUnlockFree16", Win64Args.from_regs(vp, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        let big_h: u64 = 0x1234_5678u64
+        let wh = t_call(mut s, DLL_WOW32, "WOWHandle16", Win64Args.from_regs(big_h, 0u64, 0u64, 0u64, 0u64))
+        t_eq(t_call(mut s, DLL_WOW32, "WOWHandle32", Win64Args.from_regs(wh, 0u64, 0u64, 0u64, 0u64)), big_h)
+        t_eq(t_call(mut s, DLL_WOW32, "WOWCallback16", Win64Args.default()), 0u64)
+        t_eq(get_last_error(), ERROR_NOT_SUPPORTED)
+
+        // wow64cpu
+        t_eq(t_hr(t_call_h(mut s, DLL_WOW64CPU, "BTCpuProcessInit", Win64Args.default())), STATUS_SUCCESS)
+        t_eq(t_hr(t_call_h(mut s, DLL_WOW64CPU, "BTCpuThreadInit", Win64Args.default())), STATUS_SUCCESS)
+        let c32_in = t_alloc(mut h, WOW64_CTX_SIZE)
+        let c32_out = t_alloc(mut h, WOW64_CTX_SIZE)
+        let _ = guest_wr_u32(c32_in, CONTEXT_I386_ALL)
+        let _ = guest_wr_u32(c32_in + 0x0B0u64, 0xCAFE_1234u32) // Eax
+        t_eq(t_hr(t_call_h(mut s, DLL_WOW64CPU, "BTCpuSetContext", Win64Args.from_regs(CURRENT_THREAD_HANDLE, 0u64, 0u64, c32_in, 0u64))), STATUS_SUCCESS)
+        let _ = guest_wr_u32(c32_out, CONTEXT_I386_ALL)
+        t_eq(t_hr(t_call_h(mut s, DLL_WOW64CPU, "BTCpuGetContext", Win64Args.from_regs(CURRENT_THREAD_HANDLE, 0u64, 0u64, c32_out, 0u64))), STATUS_SUCCESS)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(c32_out + 0x0B0u64), 0xCAFE_1234u32)
+
+        // ResetToConsistentState from seg_cs=0x23 flips to 0x33 and clears TF/AC
+        let c64 = t_alloc(mut h, win32_abi_core.CONTEXT_SIZE)
+        let _ = guest_wr_u16(c64 + win32_abi_core.CTX_OFF_SEG_CS, 0x0023u16)
+        let _ = guest_wr_u32(c64 + win32_abi_core.CTX_OFF_EFLAGS, 0x0004_0346u32)
+        let ep = t_alloc(mut h, 16u64)
+        let _ = guest_wr_u64(ep + 8u64, c64)
+        t_eq(t_hr(t_call_h(mut s, DLL_WOW64CPU, "BTCpuResetToConsistentState", Win64Args.from_regs(ep, 0u64, 0u64, 0u64, 0u64))), STATUS_SUCCESS)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(c64 + win32_abi_core.CTX_OFF_SEG_CS), 0x0033u16)
+        t_eq(t_hr(t_call_h(mut s, DLL_WOW64CPU, "BTCpuGetContext", Win64Args.from_regs(CURRENT_THREAD_HANDLE, 0u64, 0u64, c32_out, 0u64))), STATUS_SUCCESS)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(c32_out + 0x0C0u64) & 0x0004_0100u32, 0u32)
+
+        assert(t_call(mut s, DLL_WOW64CPU, "BTCpuGetBopCode", Win64Args.default()) != 0u64)
+        t_eq(t_call(mut s, DLL_WOW64CPU, "__wine_get_unix_opcode", Win64Args.default()), 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_WOW64CPU, "BTCpuTurboThunkControl", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64))), STATUS_SUCCESS)
+        t_eq(t_hr(t_call(mut s, DLL_WOW64CPU, "BTCpuTurboThunkControl", Win64Args.from_regs(1u64, 0u64, 0u64, 0u64, 0u64))), STATUS_NOT_SUPPORTED)
+
+        // wow64win
+        let dex = ensure_data_exports(mut s)
+        let svc_tbl = port_guest_mem.GuestMemSys.rd_u64(dex[2u64].va)
+        let thunk9 = port_guest_mem.GuestMemSys.rd_u64(svc_tbl + 9u64 * 8u64)
+        t_eq(dispatch_va(mut s, thunk9, Win64Args.default()), .Some(0u64))
+        let zarg = t_alloc(mut h, 8u64)
+        t_eq(t_call_h(mut s, DLL_WOW64WIN, "Wow64Win32Call", Win64Args.from_regs(0x1002u64, zarg, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(t_hr(t_call_h(mut s, DLL_WOW64WIN, "Wow64Win32Call", Win64Args.from_regs(0x1FFFu64, 0u64, 0u64, 0u64, 0u64))), STATUS_INVALID_SYSTEM_SERVICE)
+
+        // xtajit64
+        t_eq(t_hr(t_call_h(mut s, DLL_XTAJIT64, "ProcessInit", Win64Args.default())), STATUS_SUCCESS)
+        t_eq(t_call(mut s, DLL_XTAJIT64, "BTCpu64IsProcessorFeaturePresent", Win64Args.from_regs(10u64, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_XTAJIT64, "BTCpu64IsProcessorFeaturePresent", Win64Args.from_regs(12u64, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_XTAJIT64, "BTCpu64IsProcessorFeaturePresent", Win64Args.from_regs(38u64, 0u64, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_XTAJIT64, "BTCpu64IsProcessorFeaturePresent", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(t_call(mut s, DLL_XTAJIT64, "BTCpu64IsProcessorFeaturePresent", Win64Args.from_regs(99u64, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        let pinfo = t_alloc(mut h, 16u64)
+        t_eq(t_call(mut s, DLL_XTAJIT64, "UpdateProcessorInformation", Win64Args.from_regs(pinfo, 0u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(pinfo), 9u16)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(pinfo + 2u64), 21u16)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(pinfo + 4u64), 1u16)
+        let _ = guest_wr_u32(c64 + win32_abi_core.CTX_OFF_EFLAGS, 0x0004_0346u32)
+        t_eq(t_call(mut s, DLL_XTAJIT64, "ResetToConsistentState", Win64Args.from_regs(0u64, c64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(c64 + win32_abi_core.CTX_OFF_EFLAGS) & 0x0004_0100u32, 0u32)
+        t_eq(t_call_h(mut s, DLL_XTAJIT64, "BTCpu64NotifyMemoryDirty", Win64Args.from_regs(0x1000u64, 64u64, 0u64, 0u64, 0u64)), 0u64)
+        t_eq(s.xtajit_dirty_count(), 1u64)
+
+        let prev_teb = win32_rt_base.tls_get_teb()
+        let teb = t_alloc(mut h, 0x2000u64)
+        win32_rt_base.tls_set_teb(teb)
+        t_eq(t_call(mut s, DLL_XTAJIT64, "BTCpu64Simulate", Win64Args.default()), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(teb + win32_abi_core.TEB_LAST_STATUS), STATUS_NOT_IMPLEMENTED.cast_unsigned())
+        win32_rt_base.tls_set_teb(prev_teb)
+
+        t_free_heap(mut h)
+        s.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. updspapi (SZDD LZSS decompression, INF parser, file queue, string table)
+// ---------------------------------------------------------------------------
+
+test "updspapi decompression, INF parser, queue and string table" {
+    provide { port_guest_mem.GuestMemSys, MockOsAdminHost } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+
+        let src_sz = t_wstr(mut h, "C:\\src\\sample.txt")
+        let act_buf = t_alloc(mut h, 256u64)
+        let req = t_alloc(mut h, 4u64)
+        let p_ssz = t_alloc(mut h, 4u64)
+        let p_dsz = t_alloc(mut h, 4u64)
+        let p_cmp = t_alloc(mut h, 4u64)
+        let cstk = t_stack(mut h, [p_ssz, p_dsz, p_cmp])
+        t_eq(t_call_h(mut s, DLL_UPDSPAPI, "UpdSpGetFileCompressionInfoExW", Win64Args.from_regs(src_sz, act_buf, 128u64, req, cstk)), 1u64)
+        t_eq(read_wide_z(act_buf, 128u64), "C:\\src\\sample.tx_")
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(p_dsz), 6u32)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(p_cmp), FILE_COMPRESSION_WINLZA)
+
+        let dst_sz = t_wstr(mut h, "C:\\dst\\sample.txt")
+        t_eq(t_call_h(mut s, DLL_UPDSPAPI, "UpdSpDecompressOrCopyFileW", Win64Args.from_regs(src_sz, dst_sz, p_cmp, 0u64, 0u64)), 0u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(p_cmp), FILE_COMPRESSION_WINLZA)
+
+        // INF parser + dynamic strings + DIRID
+        let inf_p = t_wstr(mut h, "C:\\src\\update.inf")
+        let h_inf = t_call_h(mut s, DLL_UPDSPAPI, "UpdSpOpenInfFileW", Win64Args.from_regs(inf_p, 0u64, 2u64, 0u64, 0u64))
+        assert(h_inf != INVALID_HANDLE_VALUE)
+        let dk = t_astr(mut h, "App")
+        let dv = t_astr(mut h, "Override")
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpSetDynamicStringA", Win64Args.from_regs(h_inf, dk, dv, 0u64, 0u64)), 1u64)
+        let sec = t_wstr(mut h, "Sec")
+        let key = t_wstr(mut h, "Key")
+        let ctx = t_alloc(mut h, 32u64)
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpFindFirstLineW", Win64Args.from_regs(h_inf, sec, key, ctx, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpGetFieldCount", Win64Args.from_regs(ctx, 0u64, 0u64, 0u64, 0u64)), 4u64)
+        let out_w = t_alloc(mut h, 256u64)
+        let fstk = t_stack(mut h, [req])
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpGetStringFieldW", Win64Args.from_regs(ctx, 1u64, out_w, 128u64, fstk)), 1u64)
+        t_eq(read_wide_z(out_w, 128u64), "Override")
+        let iv = t_alloc(mut h, 4u64)
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpGetIntField", Win64Args.from_regs(ctx, 2u64, iv, 0u64, 0u64)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(iv), 42u32)
+        let bin = t_alloc(mut h, 8u64)
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpGetBinaryField", Win64Args.from_regs(ctx, 3u64, bin, 8u64, fstk)), 1u64)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(bin), 0x0Au8)
+        t_eq(port_guest_mem.GuestMemSys.rd_u8(bin + 1u64), 0x1Bu8)
+        let dir_w = t_wstr(mut h, "C:\\CustomDir")
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpSetDirectoryIdW", Win64Args.from_regs(h_inf, 50000u64, dir_w, 0u64, 0u64)), 1u64)
+        let tstk = t_stack(mut h, [128u64, req])
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpGetTargetPathW", Win64Args.from_regs(h_inf, 0u64, sec, out_w, tstk)), 1u64)
+        t_eq(read_wide_z(out_w, 128u64), "C:\\CustomDir")
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpCloseInfFile", Win64Args.from_regs(h_inf, 0u64, 0u64, 0u64, 0u64)), 0u64)
+
+        // File queue
+        let hq = t_call(mut s, DLL_UPDSPAPI, "UpdSpOpenFileQueue", Win64Args.default())
+        assert(hq != INVALID_HANDLE_VALUE)
+        let sr = t_wstr(mut h, "C:\\src")
+        let sn = t_wstr(mut h, "plain.txt")
+        let dd = t_wstr(mut h, "C:\\dst")
+        let dn = t_wstr(mut h, "plain_out.txt")
+        let qstk = t_stack(mut h, [0u64, 0u64, dd, dn])
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpQueueCopyW", Win64Args.from_regs(hq, sr, 0u64, sn, qstk)), 1u64)
+        let scan_res = t_alloc(mut h, 4u64)
+        let sstk = t_stack(mut h, [0u64, scan_res])
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpScanFileQueueW", Win64Args.from_regs(hq, 0u64, 0u64, 0u64, sstk)), 1u64)
+        t_eq(t_call_h(mut s, DLL_UPDSPAPI, "UpdSpCommitFileQueueW", Win64Args.from_regs(0u64, hq, 0u64, 0u64, 0u64)), 1u64)
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpCloseFileQueue", Win64Args.from_regs(hq, 0u64, 0u64, 0u64, 0u64)), 1u64)
+
+        // String table
+        let tbl = t_call(mut s, DLL_UPDSPAPI, "UpdSpStringTableInitializeEx", Win64Args.from_regs(8u64, 0u64, 0u64, 0u64, 0u64))
+        assert(tbl != 0u64)
+        let ex_in = t_alloc(mut h, 8u64)
+        let ex_out = t_alloc(mut h, 8u64)
+        let _ = guest_wr_u32(ex_in, 0x1357u32)
+        let astk = t_stack(mut h, [4u64])
+        let sid = t_call(mut s, DLL_UPDSPAPI, "UpdSpStringTableAddStringEx", Win64Args.from_regs(tbl, sn, 0u64, ex_in, astk))
+        let sn_up = t_wstr(mut h, "PLAIN.TXT")
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpStringTableLookUpStringEx", Win64Args.from_regs(tbl, sn_up, 0u64, ex_out, astk)), sid)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(ex_out), 0x1357u32)
+        t_eq(t_call(mut s, DLL_UPDSPAPI, "UpdSpStringTableDestroy", Win64Args.from_regs(tbl, 0u64, 0u64, 0u64, 0u64)), 0u64)
+
+        t_free_heap(mut h)
+        s.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. mstask and wuapi COM interfaces
+// ---------------------------------------------------------------------------
+
+test "mstask and wuapi COM lifecycles" {
+    provide { port_guest_mem.GuestMemSys } {
+        let s = new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
+        let ppv = t_alloc(mut h, 8u64)
+        let iid_cf = t_guid(mut h, IID_ICLASSFACTORY)
+
+        // mstask COM
+        let clsid_ts = t_guid(mut h, CLSID_CTASKSCHEDULER)
+        let clsid_t = t_guid(mut h, CLSID_CTASK)
+        let iid_ts = t_guid(mut h, IID_ITASKSCHEDULER)
+        let iid_t = t_guid(mut h, IID_ITASK)
+        let iid_pf = t_guid(mut h, IID_IPERSISTFILE)
+        t_eq(t_hr(t_call(mut s, DLL_MSTASK, "DllGetClassObject", Win64Args.from_regs(clsid_ts, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let cf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, cf, 3u64, 0u64, iid_ts, ppv)), S_OK)
+        let sched = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let _ = t_com(mut s, cf, 2u64, 0u64, 0u64, 0u64)
+
+        let jname = t_wstr(mut h, "MyJob")
+        let nstk = t_stack(mut h, [ppv])
+        t_eq(t_hr(t_com_s(mut s, sched, 8u64, jname, clsid_t, iid_t, nstk)), S_OK)
+        let task = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let app = t_wstr(mut h, "C:\\app.exe")
+        t_eq(t_hr(t_com(mut s, task, 32u64, app, 0u64, 0u64)), S_OK)
+        t_eq(t_hr(t_com(mut s, task, 33u64, ppv, 0u64, 0u64)), S_OK)
+        t_eq(read_wide_z(port_guest_mem.GuestMemSys.rd_u64(ppv), 128u64), "C:\\app.exe")
+
+        let tidx = t_alloc(mut h, 2u64)
+        t_eq(t_hr(t_com(mut s, task, 3u64, tidx, ppv, 0u64)), S_OK)
+        let trig = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, trig, 5u64, ppv, 0u64, 0u64)), S_OK)
+        assert(read_wide_z(port_guest_mem.GuestMemSys.rd_u64(ppv), 128u64).starts_with("At "))
+        let _ = t_com(mut s, trig, 2u64, 0u64, 0u64, 0u64)
+
+        // Dual vtable IPersistFile at task + 8
+        t_eq(t_hr(t_com(mut s, task, 0u64, iid_pf, ppv, 0u64)), S_OK)
+        let pf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(pf, task + 8u64)
+        t_eq(t_hr(t_com(mut s, pf, 6u64, 0u64, 0u64, 0u64)), S_OK)
+        t_eq(t_hr(t_com(mut s, pf, 4u64, 0u64, 0u64, 0u64)), S_FALSE)
+        let _ = t_com(mut s, pf, 2u64, 0u64, 0u64, 0u64)
+
+        t_eq(t_hr(t_com(mut s, sched, 10u64, jname, iid_t, 0u64)), S_OK)
+        t_eq(t_hr(t_com(mut s, sched, 5u64, ppv, 0u64, 0u64)), S_OK)
+        let en = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let fetched = t_alloc(mut h, 4u64)
+        t_eq(t_hr(t_com(mut s, en, 3u64, 1u64, ppv, fetched)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(fetched), 1u32)
+        let _ = t_com(mut s, en, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_com(mut s, sched, 7u64, jname, 0u64, 0u64)), S_OK)
+        let _ = t_com(mut s, task, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, sched, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_MSTASK, "DllCanUnloadNow", Win64Args.default())), S_OK)
+
+        // AT jobs
+        let at_info = t_alloc(mut h, 32u64)
+        let _ = guest_wr_u64(at_info + 16u64, app)
+        let jid = t_alloc(mut h, 4u64)
+        t_eq(t_call(mut s, DLL_MSTASK, "NetrJobAdd", Win64Args.from_regs(0u64, at_info, jid, 0u64, 0u64)), 0u64)
+        let id1 = port_guest_mem.GuestMemSys.rd_u32(jid)
+        t_eq(t_call(mut s, DLL_MSTASK, "NetrJobGetInfo", Win64Args.from_regs(0u64, id1.to_u64(), ppv, 0u64, 0u64)), 0u64)
+        t_eq(t_call(mut s, DLL_MSTASK, "NetrJobDel", Win64Args.from_regs(0u64, id1.to_u64(), id1.to_u64(), 0u64, 0u64)), 0u64)
+
+        // wuapi COM (all 5 CLSIDs)
+        let clsid_us = t_guid(mut h, CLSID_UPDATE_SESSION)
+        let iid_us = t_guid(mut h, IID_IUPDATE_SESSION)
+        t_eq(t_hr(t_call(mut s, DLL_WUAPI, "DllGetClassObject", Win64Args.from_regs(clsid_us, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let wcf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, wcf, 4u64, 1u64, 0u64, 0u64)), S_OK)
+        t_eq(t_hr(t_call(mut s, DLL_WUAPI, "DllCanUnloadNow", Win64Args.default())), S_FALSE)
+        t_eq(t_hr(t_com(mut s, wcf, 3u64, 0u64, iid_us, ppv)), S_OK)
+        let us = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, wcf, 4u64, 0u64, 0u64, 0u64)), S_OK)
+        let _ = t_com(mut s, wcf, 2u64, 0u64, 0u64, 0u64)
+
+        let cid = t_bstr(mut h, "PortFactory")
+        t_eq(t_hr(t_com(mut s, us, 8u64, cid, 0u64, 0u64)), S_OK)
+        t_eq(t_hr(t_com(mut s, us, 7u64, ppv, 0u64, 0u64)), S_OK)
+        t_eq(read_wide_z(port_guest_mem.GuestMemSys.rd_u64(ppv), 64u64), "PortFactory")
+
+        t_eq(t_hr(t_com(mut s, us, 12u64, ppv, 0u64, 0u64)), S_OK)
+        let srch = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let raw_q = t_bstr(mut h, "Title='Foo'")
+        t_eq(t_hr(t_com(mut s, srch, 17u64, raw_q, ppv, 0u64)), S_OK)
+        t_eq(read_wide_z(port_guest_mem.GuestMemSys.rd_u64(ppv), 64u64), "Title=''Foo''")
+        t_eq(t_hr(t_com(mut s, srch, 19u64, 0u64, ppv, 0u64)), S_OK)
+        let sres = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let rc = t_alloc(mut h, 4u64)
+        t_eq(t_hr(t_com(mut s, sres, 7u64, rc, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(rc), 2u32)
+        t_eq(t_hr(t_com(mut s, sres, 9u64, ppv, 0u64, 0u64)), S_OK)
+        let ucoll = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, ucoll, 10u64, rc, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(rc), 0u32)
+
+        // Retained updates AddRef/Release on downloader & installer
+        t_eq(t_hr(t_com(mut s, us, 13u64, ppv, 0u64, 0u64)), S_OK)
+        let dl = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, dl, 14u64, ucoll, 0u64, 0u64)), S_OK)
+        t_eq(t_hr(t_com(mut s, dl, 13u64, ppv, 0u64, 0u64)), S_OK)
+        let dl_u = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(dl_u, ucoll)
+        let _ = t_com(mut s, dl_u, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, dl, 2u64, 0u64, 0u64, 0u64)
+
+        let clsid_inst = t_guid(mut h, CLSID_UPDATE_INSTALLER)
+        let iid_inst = t_guid(mut h, IID_IUPDATE_INSTALLER)
+        t_eq(t_hr(t_call(mut s, DLL_WUAPI, "DllGetClassObject", Win64Args.from_regs(clsid_inst, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let icf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, icf, 3u64, 0u64, iid_inst, ppv)), S_OK)
+        let inst = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let _ = t_com(mut s, icf, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_com(mut s, inst, 16u64, ucoll, 0u64, 0u64)), S_OK)
+        let _ = t_com(mut s, inst, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, ucoll, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, sres, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, srch, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, us, 2u64, 0u64, 0u64, 0u64)
+
+        // AutomaticUpdates, SystemInformation, WindowsUpdateAgentInfo
+        let clsid_au = t_guid(mut h, CLSID_AUTOMATIC_UPDATES)
+        let iid_au = t_guid(mut h, IID_IAUTOMATIC_UPDATES)
+        t_eq(t_hr(t_call(mut s, DLL_WUAPI, "DllGetClassObject", Win64Args.from_regs(clsid_au, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let acf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, acf, 3u64, 0u64, iid_au, ppv)), S_OK)
+        let au = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let _ = t_com(mut s, acf, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_com(mut s, au, 11u64, ppv, 0u64, 0u64)), S_OK)
+        let aus = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, aus, 7u64, rc, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u32(rc), 1u32)
+        let _ = t_com(mut s, aus, 2u64, 0u64, 0u64, 0u64)
+        let _ = t_com(mut s, au, 2u64, 0u64, 0u64, 0u64)
+
+        let clsid_si = t_guid(mut h, CLSID_SYSTEM_INFORMATION)
+        let iid_si = t_guid(mut h, IID_ISYSTEM_INFORMATION)
+        t_eq(t_hr(t_call(mut s, DLL_WUAPI, "DllGetClassObject", Win64Args.from_regs(clsid_si, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let scf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, scf, 3u64, 0u64, iid_si, ppv)), S_OK)
+        let si = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let _ = t_com(mut s, scf, 2u64, 0u64, 0u64, 0u64)
+        let rb = t_alloc(mut h, 2u64)
+        let _ = guest_wr_u16(rb, 1u16)
+        t_eq(t_hr(t_com(mut s, si, 8u64, rb, 0u64, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(rb), 0u16)
+        let _ = t_com(mut s, si, 2u64, 0u64, 0u64, 0u64)
+
+        let clsid_ai = t_guid(mut h, CLSID_WINDOWS_UPDATE_AGENT_INFO)
+        let iid_ai = t_guid(mut h, IID_IWINDOWS_UPDATE_AGENT_INFO)
+        t_eq(t_hr(t_call(mut s, DLL_WUAPI, "DllGetClassObject", Win64Args.from_regs(clsid_ai, iid_cf, ppv, 0u64, 0u64))), S_OK)
+        let aicf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        t_eq(t_hr(t_com(mut s, aicf, 3u64, 0u64, iid_ai, ppv)), S_OK)
+        let ai = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        let _ = t_com(mut s, aicf, 2u64, 0u64, 0u64, 0u64)
+        let vin = t_alloc(mut h, 24u64)
+        let vout = t_alloc(mut h, 24u64)
+        let _ = guest_wr_u16(vin, VT_BSTR)
+        let _ = guest_wr_u64(vin + 8u64, t_bstr(mut h, "ApiMajorVersion"))
+        t_eq(t_hr(t_com(mut s, ai, 7u64, vin, vout, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(vout), VT_I4)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(vout + 8u64), 2u64)
+        let _ = guest_wr_u64(vin + 8u64, t_bstr(mut h, "ApiMinorVersion"))
+        t_eq(t_hr(t_com(mut s, ai, 7u64, vin, vout, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u64(vout + 8u64), 0u64)
+        let _ = guest_wr_u64(vin + 8u64, t_bstr(mut h, "ProductVersionString"))
+        t_eq(t_hr(t_com(mut s, ai, 7u64, vin, vout, 0u64)), S_OK)
+        t_eq(port_guest_mem.GuestMemSys.rd_u16(vout), VT_BSTR)
+        t_eq(read_wide_z(port_guest_mem.GuestMemSys.rd_u64(vout + 8u64), 64u64), "10.0.19041.1")
+        let _ = t_com(mut s, ai, 2u64, 0u64, 0u64, 0u64)
+        t_eq(t_hr(t_call(mut s, DLL_WUAPI, "DllCanUnloadNow", Win64Args.default())), S_OK)
+
+        t_free_heap(mut h)
+        s.destroy()
+    }
+}

@@ -1,0 +1,684 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{wow32,wow64cpu,wow64win,xtajit64}.rs
+// (Ported from Wine 11.23 / 12.0-rc2 dlls/{wow32,krnl386.exe16,wow64cpu,
+// wow64win,xtajit64}/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `wow32.dll` (17 exports, incl. dual fixed ordinal `WOWGetDescriptor` `@1`),
+/// `wow64cpu.dll` (24 fn exports; 2 data exports in sealed `ro_page`),
+/// `wow64win.dll` (1 fn export + 10 `sdwhwin32` service thunks; 2 data exports
+/// in sealed `ro_page`), and `xtajit64.dll` (28 fn exports).
+namespace win32_t3_os_admin_1
+
+priv const ERROR_INVALID_ADDRESS: u32 = 487u32
+
+// ---------------------------------------------------------------------------
+// wow32.dll — 16-bit global memory, LDT descriptors, VDM ptrs, handle map
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct Global16Block {
+    va: u64
+    len: u32
+    lock_count: u32
+}
+
+priv struct Wow32State {
+    next_sel: u16
+    blocks: Map<u16, Global16Block>
+    next_h16: u16
+    to_16: Map<str, u16>
+    to_32: Map<str, u64>
+}
+
+priv fn wow32_state_empty() -> Wow32State {
+    Wow32State {
+        next_sel: 0x0107u16
+        blocks: Map.new()
+        next_h16: 0x0200u16
+        to_16: Map.new()
+        to_32: Map.new()
+    }
+}
+
+priv fn wow32_alloc_selector(mut state: OsAdmin1State) -> Option<u16> {
+    for _ in 0u64..8000u64 {
+        let sel = state.wow32.next_sel
+        let next = wrap_add16(state.wow32.next_sel, 8u16)
+        state.wow32.next_sel = if next < 0x0107u16 { 0x0107u16 } else { next }
+        if sel != 0u16 && !state.wow32.blocks.contains(sel) {
+            return .Some(sel)
+        }
+    }
+    .None
+}
+
+priv fn wow32_pair_key(ty: u32, h: u64) -> str {
+    let s = u32_to_str(ty)
+    s.push(":")
+    s.push(u64_to_str(h))
+    move s
+}
+
+priv fn wow32_get_descriptor(state: OsAdmin1State, segptr: u32, ldt_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ldt_va == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    let sel = (segptr >> 16u32).to_u16()
+    let .Some(blk) = state.wow32.blocks.lookup(sel) else {
+        return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE))
+    }
+    let base = low_u32(blk.va)
+    let raw_lim = if blk.len > 0u32 { blk.len - 1u32 } else { 0u32 }
+    let limit = std.num.min(raw_lim, 0x000F_FFFFu32)
+    let _ = guest_wr_u16(ldt_va, (limit & 0xFFFFu32).to_u16())
+    let _ = guest_wr_u16(ldt_va + 2u64, (base & 0xFFFFu32).to_u16())
+    let _ = guest_wr_u8(ldt_va + 4u64, ((base >> 16u32) & 0xFFu32).to_u8())
+    let _ = guest_wr_u8(ldt_va + 5u64, 0xF2u8)
+    let _ = guest_wr_u8(ldt_va + 6u64, (0x40u32 | ((limit >> 16u32) & 0x0Fu32)).to_u8())
+    let _ = guest_wr_u8(ldt_va + 7u64, ((base >> 24u32) & 0xFFu32).to_u8())
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn wow32_get_vdm_pointer(
+    state: OsAdmin1State,
+    vp: u32,
+    dw_bytes: u32,
+    f_prot: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if f_prot == 0i32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0u64
+    }
+    let sel = (vp >> 16u32).to_u16()
+    let off = (vp & 0xFFFFu32).to_u64()
+    let .Some(blk) = state.wow32.blocks.lookup(sel) else {
+        set_last_error(ERROR_INVALID_ADDRESS)
+        return 0u64
+    }
+    let .Some(end) = checked_add64(off, dw_bytes.to_u64()) else {
+        set_last_error(ERROR_INVALID_ADDRESS)
+        return 0u64
+    }
+    if end > blk.len.to_u64() {
+        set_last_error(ERROR_INVALID_ADDRESS)
+        return 0u64
+    }
+    blk.va + off
+}
+
+priv fn wow32_global_alloc16(mut state: OsAdmin1State, cb: u32) -> u16 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let size = std.num.max(cb.to_u64(), 1u64)
+    if size > 64u64 * 1024u64 * 1024u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u16
+    }
+    let va = priv_alloc_zero(mut state, size)
+    if va == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u16
+    }
+    let .Some(sel) = wow32_alloc_selector(mut state) else {
+        priv_free(mut state, va)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u16
+    }
+    state.wow32.blocks.insert(sel, Global16Block { va, len: size.to_u32(), lock_count: 0u32 })
+    sel
+}
+
+priv fn wow32_global_free16(mut state: OsAdmin1State, h_mem: u16) -> u16 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h_mem == 0u16 { return 0u16 }
+    let .Some(blk) = state.wow32.blocks.remove(h_mem) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return h_mem
+    }
+    priv_free(mut state, blk.va)
+    0u16
+}
+
+priv fn wow32_global_lock16(mut state: OsAdmin1State, h_mem: u16) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h_mem == 0u16 { return 0u32 }
+    let .Some(blk) = state.wow32.blocks.lookup(h_mem) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    state.wow32.blocks.insert(
+        h_mem,
+        Global16Block { va: blk.va, len: blk.len, lock_count: sat_add32(blk.lock_count, 1u32) },
+    )
+    h_mem.to_u32() << 16u32
+}
+
+priv fn wow32_global_lock_size16(mut state: OsAdmin1State, h_mem: u16, pcb: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(blk) = state.wow32.blocks.lookup(h_mem) else {
+        if pcb != 0u64 { let _ = guest_wr_u32(pcb, 0u32) }
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    let len = blk.len
+    state.wow32.blocks.insert(
+        h_mem,
+        Global16Block { va: blk.va, len, lock_count: sat_add32(blk.lock_count, 1u32) },
+    )
+    if pcb != 0u64 { let _ = guest_wr_u32(pcb, len) }
+    (h_mem.to_u32() << 16u32).to_u64()
+}
+
+priv fn wow32_global_unlock16(mut state: OsAdmin1State, h_mem: u16) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h_mem == 0u16 { return WIN32_FALSE }
+    let .Some(blk) = state.wow32.blocks.lookup(h_mem) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if blk.lock_count > 0u32 {
+        state.wow32.blocks.insert(
+            h_mem,
+            Global16Block { va: blk.va, len: blk.len, lock_count: blk.lock_count - 1u32 },
+        )
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+}
+
+priv fn wow32_global_alloc_lock16(mut state: OsAdmin1State, cb: u32, ph_mem: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let h = wow32_global_alloc16(mut state, cb)
+    if ph_mem != 0u64 { let _ = guest_wr_u16(ph_mem, h) }
+    if h == 0u16 { return 0u64 }
+    wow32_global_lock16(mut state, h).to_u64()
+}
+
+priv fn wow32_global_unlock_free16(mut state: OsAdmin1State, vp_mem: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let h = (vp_mem >> 16u32).to_u16()
+    if wow32_global_unlock16(mut state, h) == WIN32_FALSE { return h.to_u64() }
+    wow32_global_free16(mut state, h).to_u64()
+}
+
+priv fn wow32_handle16(mut state: OsAdmin1State, h32: u64, ty: u32) -> u64 {
+    if h32 == 0u64 { return 0u64 }
+    let k32 = wow32_pair_key(ty, h32)
+    if state.wow32.to_16.lookup(k32) is .Some(existing) { return existing.to_u64() }
+    if h32 <= std.u16.MAX.to_u64() {
+        let cand = h32.to_u16()
+        let k16 = wow32_pair_key(ty, cand.to_u64())
+        if !state.wow32.to_32.contains(k16) {
+            state.wow32.to_32.insert(move k16, h32)
+            state.wow32.to_16.insert(move k32, cand)
+            return cand.to_u64()
+        }
+    }
+    for _ in 0u64..60000u64 {
+        let h16 = state.wow32.next_h16
+        let next = wrap_add16(state.wow32.next_h16, 1u16)
+        state.wow32.next_h16 = if next < 0x0200u16 { 0x0200u16 } else { next }
+        let k16 = wow32_pair_key(ty, h16.to_u64())
+        if h16 != 0u16 && !state.wow32.to_32.contains(k16) {
+            state.wow32.to_32.insert(move k16, h32)
+            state.wow32.to_16.insert(move k32, h16)
+            return h16.to_u64()
+        }
+    }
+    h32 & 0xFFFFu64
+}
+
+priv fn wow32_handle32(state: OsAdmin1State, h16: u16, ty: u32) -> u64 {
+    if h16 == 0u16 { return 0u64 }
+    let k16 = wow32_pair_key(ty, h16.to_u64())
+    state.wow32.to_32.lookup(k16) ?? h16.to_u64()
+}
+
+priv fn wow32_callback16() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(ERROR_NOT_SUPPORTED)
+    0u64
+}
+
+priv fn wow32_callback16_ex(pdw_ret: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if pdw_ret != 0u64 { let _ = guest_wr_u32(pdw_ret, 0u32) }
+    bool_to_rax(fail_bool(ERROR_NOT_SUPPORTED))
+}
+
+// ---------------------------------------------------------------------------
+// wow64cpu.dll — WOW64_CONTEXT (0x2CC bytes) & 64-to-32 translation
+// ---------------------------------------------------------------------------
+
+priv const WOW64_CTX_SIZE: u64 = 0x2CCu64
+priv const CONTEXT_I386: u32 = 0x0001_0000u32
+priv const CONTEXT_I386_ALL: u32 = 0x0001_003Fu32
+priv const CS32_DEFAULT: u32 = 0x0023u32
+priv const DS32_DEFAULT: u32 = 0x002Bu32
+priv const FS32_DEFAULT: u32 = 0x0053u32
+priv const CS64_DEFAULT: u16 = 0x0033u16
+priv const DS64_DEFAULT: u16 = 0x002Bu16
+
+priv fn vec_wr_u32_le(mut dst: Vec<u8>, off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn vec_copy_range(mut dst: Vec<u8>, src: [u8], off: u64, len: u64) {
+    for i in 0u64..len {
+        dst[off + i] = src[off + i]
+    }
+}
+
+priv fn wow64_default_ctx() -> Vec<u8> {
+    let c = Vec.zeroed_u8(WOW64_CTX_SIZE)
+    vec_wr_u32_le(mut c, 0x000u64, CONTEXT_I386_ALL)
+    vec_wr_u32_le(mut c, 0x01Cu64, 0x027Fu32) // FloatSave.ControlWord
+    vec_wr_u32_le(mut c, 0x024u64, 0xFFFFu32) // FloatSave.TagWord
+    vec_wr_u32_le(mut c, 0x08Cu64, DS32_DEFAULT) // SegGs
+    vec_wr_u32_le(mut c, 0x090u64, FS32_DEFAULT) // SegFs
+    vec_wr_u32_le(mut c, 0x094u64, DS32_DEFAULT) // SegEs
+    vec_wr_u32_le(mut c, 0x098u64, DS32_DEFAULT) // SegDs
+    vec_wr_u32_le(mut c, 0x0BCu64, CS32_DEFAULT) // SegCs
+    vec_wr_u32_le(mut c, 0x0C0u64, 0x0202u32) // EFlags
+    vec_wr_u32_le(mut c, 0x0C8u64, DS32_DEFAULT) // SegSs
+    move c
+}
+
+priv fn wow64_fpux_to_fpu(mut dst: Vec<u8>, fpux: [u8]) {
+    let base = 0x01Cu64
+    let ctrl = std.bytes.load_u16_le(fpux, 0x00u64).to_u32()
+    let status = std.bytes.load_u16_le(fpux, 0x02u64).to_u32()
+    let tag_byte = fpux[0x04u64]
+    let err_op = std.bytes.load_u16_le(fpux, 0x06u64).to_u32()
+    let err_off = std.bytes.load_u32_le(fpux, 0x08u64)
+    let err_sel = std.bytes.load_u16_le(fpux, 0x0Cu64).to_u32()
+    let data_off = std.bytes.load_u32_le(fpux, 0x10u64)
+    let data_sel = std.bytes.load_u16_le(fpux, 0x14u64).to_u32()
+
+    vec_wr_u32_le(mut dst, base + 0x00u64, ctrl)
+    vec_wr_u32_le(mut dst, base + 0x04u64, status)
+    vec_wr_u32_le(mut dst, base + 0x0Cu64, err_off)
+    vec_wr_u32_le(mut dst, base + 0x10u64, err_sel | (err_op << 16u32))
+    vec_wr_u32_le(mut dst, base + 0x14u64, data_off)
+    vec_wr_u32_le(mut dst, base + 0x18u64, data_sel)
+    vec_wr_u32_le(mut dst, base + 0x6Cu64, status | 0xFFFF_0000u32)
+
+    let stack_top = ((status >> 11u32) & 7u32).to_u64()
+    let tag_word: u32 = 0xFFFF_0000u32
+    for i in 0u64..8u64 {
+        let reg_off = 0x20u64 + i * 16u64
+        for j in 0u64..10u64 {
+            dst[base + 0x1Cu64 + 10u64 * i + j] = fpux[reg_off + j]
+        }
+        let bit = (1u8 << i.to_u8())
+        let tag: u32 = if (tag_byte & bit) == 0u8 {
+            3u32
+        } else {
+            let idx = (i + 8u64 - stack_top) & 7u64
+            let phys_off = 0x20u64 + idx * 16u64
+            let low = std.bytes.load_u64_le(fpux, phys_off)
+            let high = std.bytes.load_u64_le(fpux, phys_off + 8u64)
+            let exp = high & 0x7FFFu64
+            if exp == 0x7FFFu64 {
+                2u32
+            } else if exp == 0u64 {
+                if low != 0u64 { 2u32 } else { 1u32 }
+            } else if (low >> 63u64) != 0u64 {
+                0u32
+            } else {
+                2u32
+            }
+        }
+        tag_word = tag_word | (tag << (2u32 * i.to_u32()))
+    }
+    vec_wr_u32_le(mut dst, base + 0x08u64, tag_word)
+}
+
+priv fn wow64_copy_context_64to32(mut c32: Vec<u8>, flags: u32, c64: win32_abi_core.Context) {
+    vec_wr_u32_le(mut c32, 0x000u64, flags)
+    let mask = flags & (std.u32.MAX ^ CONTEXT_I386)
+    if (mask & 0x0002u32) != 0u32 {
+        vec_wr_u32_le(mut c32, 0x0B0u64, low_u32(c64.gpr[win32_abi_core.RAX]))
+        vec_wr_u32_le(mut c32, 0x0A4u64, low_u32(c64.gpr[win32_abi_core.RBX]))
+        vec_wr_u32_le(mut c32, 0x0ACu64, low_u32(c64.gpr[win32_abi_core.RCX]))
+        vec_wr_u32_le(mut c32, 0x0A8u64, low_u32(c64.gpr[win32_abi_core.RDX]))
+        vec_wr_u32_le(mut c32, 0x0A0u64, low_u32(c64.gpr[win32_abi_core.RSI]))
+        vec_wr_u32_le(mut c32, 0x09Cu64, low_u32(c64.gpr[win32_abi_core.RDI]))
+    }
+    if (mask & 0x0001u32) != 0u32 {
+        vec_wr_u32_le(mut c32, 0x0C4u64, low_u32(c64.gpr[win32_abi_core.RSP]))
+        vec_wr_u32_le(mut c32, 0x0B4u64, low_u32(c64.gpr[win32_abi_core.RBP]))
+        vec_wr_u32_le(mut c32, 0x0B8u64, low_u32(c64.rip))
+        vec_wr_u32_le(mut c32, 0x0C0u64, c64.eflags)
+        vec_wr_u32_le(mut c32, 0x0BCu64, c64.seg_cs.to_u32())
+        vec_wr_u32_le(mut c32, 0x0C8u64, c64.seg_ss.to_u32())
+    }
+    if (mask & 0x0004u32) != 0u32 {
+        vec_wr_u32_le(mut c32, 0x098u64, c64.seg_ds.to_u32())
+        vec_wr_u32_le(mut c32, 0x094u64, c64.seg_es.to_u32())
+        vec_wr_u32_le(mut c32, 0x090u64, FS32_DEFAULT)
+        vec_wr_u32_le(mut c32, 0x08Cu64, DS64_DEFAULT.to_u32())
+    }
+    if (mask & 0x0010u32) != 0u32 {
+        for i in 0u64..6u64 {
+            vec_wr_u32_le(mut c32, 0x004u64 + i * 4u64, low_u32(c64.dr[i]))
+        }
+    }
+    if (mask & 0x0008u32) != 0u32 {
+        wow64_fpux_to_fpu(mut c32, c64.flt_save)
+    }
+    if (mask & 0x0020u32) != 0u32 {
+        for i in 0u64..512u64 {
+            c32[0x0CCu64 + i] = c64.flt_save[i]
+        }
+    }
+}
+
+priv fn wow64_copy_masked(mut dst: Vec<u8>, src: [u8], flags: u32) {
+    let mask = flags & (std.u32.MAX ^ CONTEXT_I386)
+    if (mask & 0x0001u32) != 0u32 { vec_copy_range(mut dst, src, 0x0B4u64, 24u64) }
+    if (mask & 0x0002u32) != 0u32 { vec_copy_range(mut dst, src, 0x09Cu64, 24u64) }
+    if (mask & 0x0004u32) != 0u32 { vec_copy_range(mut dst, src, 0x08Cu64, 16u64) }
+    if (mask & 0x0008u32) != 0u32 { vec_copy_range(mut dst, src, 0x01Cu64, 112u64) }
+    if (mask & 0x0010u32) != 0u32 { vec_copy_range(mut dst, src, 0x004u64, 24u64) }
+    if (mask & 0x0020u32) != 0u32 { vec_copy_range(mut dst, src, 0x0CCu64, 512u64) }
+}
+
+priv fn wow64cpu_thread_init(mut state: OsAdmin1State) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let tid = current_tid_with_host()
+    if !state.wow64cpu_ctxs.contains(tid) {
+        state.wow64cpu_ctxs.insert(tid, wow64_default_ctx())
+    }
+    ntstatus_to_rax(STATUS_SUCCESS)
+}
+
+priv fn wow64cpu_thread_term(mut state: OsAdmin1State, thread: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if resolve_thread_tid_with_host(thread) is .Some(tid) {
+        let _ = state.wow64cpu_ctxs.remove(tid)
+    }
+    0u64
+}
+
+priv fn wow64cpu_get_context(state: OsAdmin1State, thread: u64, ctx_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if ctx_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let .Some(tid) = resolve_thread_tid_with_host(thread) else {
+        return ntstatus_to_rax(STATUS_INVALID_HANDLE)
+    }
+    let out = guest_read_bytes(ctx_va, WOW64_CTX_SIZE)
+    if out.len() != WOW64_CTX_SIZE { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let flags = std.bytes.load_u32_le(out.view_of(), 0u64)
+    match state.wow64cpu_ctxs.get_view(tid) {
+        .Some(stored) => wow64_copy_masked(mut out, stored.view_of(), flags)
+        .None => {
+            let def = wow64_default_ctx()
+            wow64_copy_masked(mut out, def.view_of(), flags)
+        }
+    }
+    vec_wr_u32_le(mut out, 0u64, flags)
+    let _ = guest_write_bytes(ctx_va, out.view_of())
+    ntstatus_to_rax(STATUS_SUCCESS)
+}
+
+priv fn wow64cpu_set_context(mut state: OsAdmin1State, thread: u64, ctx_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if ctx_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let .Some(tid) = resolve_thread_tid_with_host(thread) else {
+        return ntstatus_to_rax(STATUS_INVALID_HANDLE)
+    }
+    let src = guest_read_bytes(ctx_va, WOW64_CTX_SIZE)
+    if src.len() != WOW64_CTX_SIZE { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let flags = std.bytes.load_u32_le(src.view_of(), 0u64)
+    let entry = state.wow64cpu_ctxs.remove(tid) ?? wow64_default_ctx()
+    wow64_copy_masked(mut entry, src.view_of(), flags)
+    state.wow64cpu_ctxs.insert(tid, move entry)
+    ntstatus_to_rax(STATUS_SUCCESS)
+}
+
+priv fn wow64cpu_reset_to_consistent_state(mut state: OsAdmin1State, ptrs_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if ptrs_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let ctx_va = guest_rd_u64(ptrs_va + 8u64) ?? 0u64
+    if ctx_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let raw64 = guest_read_bytes(ctx_va, win32_abi_core.CONTEXT_SIZE)
+    if raw64.len() != win32_abi_core.CONTEXT_SIZE { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let .Ok(ctx64) = (try win32_abi_core.Context.from_le_slice(raw64.view_of())) else {
+        return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
+    }
+    if ctx64.seg_cs == CS64_DEFAULT { return ntstatus_to_rax(STATUS_SUCCESS) }
+    let wow_ctx = wow64_default_ctx()
+    wow64_copy_context_64to32(mut wow_ctx, CONTEXT_I386_ALL, ctx64)
+    let eflags = std.bytes.load_u32_le(wow_ctx.view_of(), 0x0C0u64)
+    vec_wr_u32_le(mut wow_ctx, 0x0C0u64, eflags & (std.u32.MAX ^ 0x0004_0100u32))
+    let tid = current_tid_with_host()
+    state.wow64cpu_ctxs.insert(tid, move wow_ctx)
+    let _ = guest_wr_u16(ctx_va + win32_abi_core.CTX_OFF_SEG_CS, CS64_DEFAULT)
+    let _ = guest_wr_u16(ctx_va + win32_abi_core.CTX_OFF_SEG_SS, DS64_DEFAULT)
+    ntstatus_to_rax(STATUS_SUCCESS)
+}
+
+priv fn wow64cpu_suspend_local_thread(thread: u64, prev_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let prev = OsAdmin1Host.suspend_thread(thread)
+    if prev == std.u32.MAX { return ntstatus_to_rax(STATUS_INVALID_HANDLE) }
+    if prev_va != 0u64 { let _ = guest_wr_u32(prev_va, prev) }
+    ntstatus_to_rax(STATUS_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// wow64win.dll — 10 Win32k service thunks + Wow64Win32Call
+// ---------------------------------------------------------------------------
+
+priv fn wow64win_rd32(args_va: u64, idx: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if args_va == 0u64 { return 0u32 }
+    guest_rd_u32(args_va + idx * 4u64) ?? 0u32
+}
+
+priv fn dispatch_wow64win_thunk(slot: u64, args_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match slot {
+        0u64 => low_u32(OsAdmin1Host.get_foreground_window()).to_u64()
+        1u64 => low_u32(OsAdmin1Host.get_desktop_window()).to_u64()
+        2u64 => {
+            let hwnd = wow64win_rd32(args_va, 0u64).to_u64()
+            bool_to_rax(if OsAdmin1Host.is_window(hwnd) { WIN32_TRUE } else { WIN32_FALSE })
+        }
+        3u64 => {
+            let hwnd = wow64win_rd32(args_va, 0u64).to_u64()
+            low_u32(OsAdmin1Host.get_dc(hwnd)).to_u64()
+        }
+        4u64 => {
+            let hwnd = wow64win_rd32(args_va, 0u64).to_u64()
+            let hdc = wow64win_rd32(args_va, 1u64).to_u64()
+            i32_to_rax(OsAdmin1Host.release_dc(hwnd, hdc))
+        }
+        5u64 => {
+            let hobj = wow64win_rd32(args_va, 0u64).to_u64()
+            i32_to_rax(OsAdmin1Host.gdi_delete_object(hobj))
+        }
+        6u64 => {
+            if args_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+            i32_to_rax(OsAdmin1Host.nt_user_call_no_param(wow64win_rd32(args_va, 0u64)))
+        }
+        7u64 => {
+            if args_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+            let arg = wow64win_rd32(args_va, 0u64).to_u64()
+            let code = wow64win_rd32(args_va, 1u64)
+            i32_to_rax(OsAdmin1Host.nt_user_call_one_param(arg, code))
+        }
+        8u64 => {
+            if args_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+            let metric = wow64win_rd32(args_va, 0u64).cast_signed()
+            i32_to_rax(OsAdmin1Host.get_system_metrics(metric))
+        }
+        9u64 => {
+            OsAdmin1Host.nt_gdi_flush()
+            ntstatus_to_rax(STATUS_SUCCESS)
+        }
+        _ => ntstatus_to_rax(STATUS_INVALID_SYSTEM_SERVICE)
+    }
+}
+
+priv fn wow64win_call(service_id: u32, args_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let idx = (service_id & 0x0FFFu32).to_u64()
+    if idx >= WOW64WIN_THUNK_COUNT { return ntstatus_to_rax(STATUS_INVALID_SYSTEM_SERVICE) }
+    dispatch_wow64win_thunk(idx, args_va)
+}
+
+// ---------------------------------------------------------------------------
+// xtajit64.dll — x86-64-on-ARM64 JIT runtime interface (28 exports)
+// ---------------------------------------------------------------------------
+
+priv const X86_64_FEATURES: u64 =
+    (1u64 << 2u64) | (1u64 << 3u64) | (1u64 << 6u64) | (1u64 << 8u64)
+    | (1u64 << 10u64) | (1u64 << 12u64) | (1u64 << 13u64) | (1u64 << 14u64)
+    | (1u64 << 23u64) | (1u64 << 32u64) | (1u64 << 36u64) | (1u64 << 37u64)
+    | (1u64 << 38u64)
+
+priv const PAGE_EXECUTE_MASK: u32 = 0xF0u32
+
+priv fn xtajit_copy_masked(mut dst: Vec<u8>, src: [u8], flags: u32) {
+    let mask = flags & (std.u32.MAX ^ win32_abi_core.CONTEXT_AMD64)
+    if (mask & 0x01u32) != 0u32 {
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_SEG_CS, 2u64)
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_SEG_SS, 2u64)
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_EFLAGS, 4u64)
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_RSP, 8u64)
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_RIP, 8u64)
+    }
+    if (mask & 0x02u32) != 0u32 {
+        let saved_rsp = std.bytes.load_u64_le(dst.view_of(), win32_abi_core.CTX_OFF_RSP)
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_GPR, 128u64)
+        if (mask & 0x01u32) == 0u32 {
+            for b in 0u64..8u64 {
+                dst[win32_abi_core.CTX_OFF_RSP + b] = ((saved_rsp >> (b * 8u64)) & 0xFFu64).to_u8()
+            }
+        }
+    }
+    if (mask & 0x04u32) != 0u32 {
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_SEG_DS, 8u64)
+    }
+    if (mask & 0x08u32) != 0u32 {
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_MX_CSR, 4u64)
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_FLT_SAVE, 512u64)
+    }
+    if (mask & 0x10u32) != 0u32 {
+        vec_copy_range(mut dst, src, win32_abi_core.CTX_OFF_DR, 48u64)
+    }
+}
+
+priv fn xtajit_thread_init(mut state: OsAdmin1State) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let tid = current_tid_with_host()
+    if !state.xtajit_ctxs.contains(tid) {
+        state.xtajit_ctxs.insert(tid, Vec.zeroed_u8(win32_abi_core.CONTEXT_SIZE))
+    }
+    ntstatus_to_rax(STATUS_SUCCESS)
+}
+
+priv fn xtajit_thread_term(mut state: OsAdmin1State, thread: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if resolve_thread_tid_with_host(thread) is .Some(tid) {
+        let _ = state.xtajit_ctxs.remove(tid)
+    }
+    0u64
+}
+
+priv fn xtajit_unimpl_sim() -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_status(STATUS_NOT_IMPLEMENTED.cast_unsigned())
+    0u64
+}
+
+priv fn xtajit_get_context(mut state: OsAdmin1State, thread: u64, ctx_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if ctx_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let .Some(tid) = resolve_thread_tid_with_host(thread) else {
+        return ntstatus_to_rax(STATUS_INVALID_HANDLE)
+    }
+    let out = guest_read_bytes(ctx_va, win32_abi_core.CONTEXT_SIZE)
+    if out.len() != win32_abi_core.CONTEXT_SIZE { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let flags = std.bytes.load_u32_le(out.view_of(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS)
+    if state.xtajit_ctxs.get_view(tid) is .Some(saved) {
+        xtajit_copy_masked(mut out, saved.view_of(), flags)
+        vec_wr_u32_le(mut out, win32_abi_core.CTX_OFF_CONTEXT_FLAGS, flags)
+        let _ = guest_write_bytes(ctx_va, out.view_of())
+        return ntstatus_to_rax(STATUS_SUCCESS)
+    }
+    let tmp = priv_alloc_zero(mut state, win32_abi_core.CONTEXT_SIZE)
+    if tmp == 0u64 { return ntstatus_to_rax(STATUS_NOT_SUPPORTED) }
+    let _ = guest_wr_u32(tmp + win32_abi_core.CTX_OFF_CONTEXT_FLAGS, flags)
+    let rc = OsAdmin1Host.nt_get_context_thread(thread, tmp)
+    if rc == STATUS_SUCCESS {
+        let cap = guest_read_bytes(tmp, win32_abi_core.CONTEXT_SIZE)
+        if cap.len() == win32_abi_core.CONTEXT_SIZE {
+            xtajit_copy_masked(mut out, cap.view_of(), flags)
+            vec_wr_u32_le(mut out, win32_abi_core.CTX_OFF_CONTEXT_FLAGS, flags)
+            let _ = guest_write_bytes(ctx_va, out.view_of())
+        }
+    }
+    priv_free(mut state, tmp)
+    ntstatus_to_rax(rc)
+}
+
+priv fn xtajit_set_context(mut state: OsAdmin1State, thread: u64, ctx_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if ctx_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let .Some(tid) = resolve_thread_tid_with_host(thread) else {
+        return ntstatus_to_rax(STATUS_INVALID_HANDLE)
+    }
+    let src = guest_read_bytes(ctx_va, win32_abi_core.CONTEXT_SIZE)
+    if src.len() != win32_abi_core.CONTEXT_SIZE { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    let flags = std.bytes.load_u32_le(src.view_of(), win32_abi_core.CTX_OFF_CONTEXT_FLAGS)
+    let entry = state.xtajit_ctxs.remove(tid) ?? Vec.zeroed_u8(win32_abi_core.CONTEXT_SIZE)
+    xtajit_copy_masked(mut entry, src.view_of(), flags)
+    state.xtajit_ctxs.insert(tid, move entry)
+    ntstatus_to_rax(STATUS_SUCCESS)
+}
+
+priv fn xtajit_reset_to_consistent_state(ctx_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ctx_va != 0u64 {
+        let ef = guest_rd_u32(ctx_va + win32_abi_core.CTX_OFF_EFLAGS) ?? 0u32
+        let _ = guest_wr_u32(ctx_va + win32_abi_core.CTX_OFF_EFLAGS, ef & (std.u32.MAX ^ 0x0004_0100u32))
+    }
+    0u64
+}
+
+priv fn xtajit_notify_memory_dirty(mut state: OsAdmin1State, addr: u64, size: u64) -> u64 needs {
+    OsAdmin1Host
+} {
+    state.xtajit_dirty_count = wrap_add64(state.xtajit_dirty_count, 1u64)
+    if addr != 0u64 && size > 0u64 { OsAdmin1Host.flush_instruction_cache(addr, size) }
+    0u64
+}
+
+priv fn xtajit_update_processor_info(info_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if info_va != 0u64 {
+        let _ = guest_wr_u16(info_va, 9u16) // PROCESSOR_ARCHITECTURE_AMD64
+        let _ = guest_wr_u16(info_va + 2u64, 21u16)
+        let _ = guest_wr_u16(info_va + 4u64, 1u16)
+    }
+    0u64
+}

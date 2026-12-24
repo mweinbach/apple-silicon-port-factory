@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{apisetschema,mstask,pidgen,profapi,
+// psapi,regapi,schedsvc,sfc,updspapi,userenv,utildll,winsta,wow32,wow64cpu,
+// wow64win,wuapi,xtajit64}.rs (Ported from Wine 11.23 / 12.0-rc2; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Caller-owned package state (`OsAdmin1State`) with infallible `new()`,
+/// idempotent `destroy()` / `destroy_with_host()`, zero global/TLS slots,
+/// lazy private `GuestHeap` fallback tracking, `data_exports()` /
+/// `ensure_data_exports()`, and cross-slice helpers (`apiset_*`,
+/// `notify_policy_registry_changed`).
+namespace win32_t3_os_admin_1
+
+/// Caller-owned state for `win32_t3_os_admin_1` (slot `0xB5`).
+pub struct OsAdmin1State {
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv ro_page_va: u64
+    priv ro_page_len: u64
+    priv util_str_vas: Vec<u64>
+    priv task_ptrs: Map<u64, u64>
+    priv bstr_bases: Map<u64, u64>
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv destroyed: bool
+
+    // Substates (all zero-initialized lazily; zero global/TLS slots)
+    priv apiset_blob: Vec<u8>
+    priv sched_running: bool
+    priv sched_start_count: u32
+    priv prof: ProfState
+    priv regapi: RegApiState
+    priv userenv: UserEnvState
+    priv util_sid_cache: Map<str, str>
+    priv winsta: WinStaState
+    priv wow32: Wow32State
+    priv wow64cpu_init: bool
+    priv wow64cpu_ctxs: Map<u32, Vec<u8>>
+    priv xtajit_init: bool
+    priv xtajit_dirty_count: u64
+    priv xtajit_ctxs: Map<u32, Vec<u8>>
+    priv updsp: UpdSpState
+    priv mstask: MsTaskState
+    priv wuapi: WuApiState
+}
+
+/// Construct a fresh, infallible `OsAdmin1State` (all VM allocations are lazy).
+pub fn OsAdmin1State.new() -> OsAdmin1State {
+    OsAdmin1State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `OsAdmin1State` bound to custom `(base, stride)`.
+pub fn OsAdmin1State.with_dispatch_base(base: u64, stride: u64) -> OsAdmin1State {
+    OsAdmin1State {
+        heaps: []
+        ro_page_va: 0u64
+        ro_page_len: 0u64
+        util_str_vas: []
+        task_ptrs: Map.new()
+        bstr_bases: Map.new()
+        dispatch_base: base
+        dispatch_stride: stride
+        destroyed: false
+        apiset_blob: []
+        sched_running: false
+        sched_start_count: 0u32
+        prof: prof_state_empty()
+        regapi: regapi_state_new()
+        userenv: userenv_state_empty()
+        util_sid_cache: Map.new()
+        winsta: winsta_state_empty()
+        wow32: wow32_state_empty()
+        wow64cpu_init: false
+        wow64cpu_ctxs: Map.new()
+        xtajit_init: false
+        xtajit_dirty_count: 0u64
+        xtajit_ctxs: Map.new()
+        updsp: updsp_state_empty()
+        mstask: mstask_state_empty()
+        wuapi: wuapi_state_empty()
+    }
+}
+
+/// Package-level constructor alias for `OsAdmin1State.new()`.
+pub fn new() -> OsAdmin1State {
+    OsAdmin1State.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn OsAdmin1State.is_destroyed(state: OsAdmin1State) -> bool {
+    state.destroyed
+}
+
+/// Return the count of `schedsvc.dll!ServiceMain` invocations recorded on `state`.
+pub fn OsAdmin1State.sched_start_count(state: OsAdmin1State) -> u32 {
+    state.sched_start_count
+}
+
+/// Return the count of `xtajit64.dll!BTCpu64NotifyMemoryDirty` calls recorded on `state`.
+pub fn OsAdmin1State.xtajit_dirty_count(state: OsAdmin1State) -> u64 {
+    state.xtajit_dirty_count
+}
+
+/// Idempotently tear down `state` using the default `OsAdmin1Host.Unavailable` layer.
+pub fn OsAdmin1State.destroy(mut state: OsAdmin1State) needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin1Host.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently release host-owned Group Policy mutex handles (without
+/// re-entering foreign guest COM callbacks), unmap the sealed `PROT_READ`
+/// static/vtable page, clear all substate tables, and destroy the private
+/// `GuestHeap`.
+pub fn OsAdmin1State.destroy_with_host(mut state: OsAdmin1State) needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    for i in 0u64..state.userenv.held_user.len() {
+        let h = state.userenv.held_user[i]
+        let _ = OsAdmin1Host.release_policy_mutex(h)
+        OsAdmin1Host.close_handle(h)
+    }
+    for i in 0u64..state.userenv.held_machine.len() {
+        let h = state.userenv.held_machine[i]
+        let _ = OsAdmin1Host.release_policy_mutex(h)
+        OsAdmin1Host.close_handle(h)
+    }
+
+    state.apiset_blob.clear()
+    state.sched_running = false
+    state.prof = prof_state_empty()
+    state.regapi = regapi_state_new()
+    state.userenv = userenv_state_empty()
+    state.util_sid_cache.clear()
+    state.winsta = winsta_state_empty()
+    state.wow32 = wow32_state_empty()
+    state.wow64cpu_init = false
+    state.wow64cpu_ctxs.clear()
+    state.xtajit_init = false
+    state.xtajit_ctxs.clear()
+    state.updsp = updsp_state_empty()
+    state.mstask = mstask_state_empty()
+    state.wuapi = wuapi_state_empty()
+    state.util_str_vas.clear()
+    state.task_ptrs.clear()
+    state.bstr_bases.clear()
+
+    if state.ro_page_va != 0u64 {
+        let p = state.ro_page_va
+        let len = state.ro_page_len
+        state.ro_page_va = 0u64
+        state.ro_page_len = 0u64
+        if (try port_guest_mem.vm_free(p, len)) is .Err(_) {}
+    }
+    while state.heaps.len() > 0u64 {
+        if (try state.heaps.pop()) is .Ok(h) {
+            if (try h.destroy()) is .Err(_) {}
+        }
+    }
+}
+
+/// Return the `4` `.DataPtr` exports once the read-only page has been sealed
+/// via `ensure_data_exports` / `register_data_exports` / `register_all`
+/// (empty before initialization or after `.destroy()`).
+pub fn data_exports(state: OsAdmin1State) -> Vec<OsAdmin1DataExport> {
+    if state.destroyed || state.ro_page_va == 0u64 { return [] }
+    let p = state.ro_page_va
+    let out: Vec<OsAdmin1DataExport> = Vec.with_capacity(DATA_EXPORT_COUNT)
+    out.push(OsAdmin1DataExport {
+        dll: DLL_WOW64CPU
+        name: "TurboDispatchJumpAddressStart"
+        va: p + RO_OFF_TURBO_JUMP
+        size: 16u64
+    })
+    out.push(OsAdmin1DataExport {
+        dll: DLL_WOW64CPU
+        name: "TurboDispatchJumpAddressEnd"
+        va: p + RO_OFF_TURBO_JUMP + 16u64
+        size: 0u64
+    })
+    out.push(OsAdmin1DataExport {
+        dll: DLL_WOW64WIN
+        name: "sdwhwin32"
+        va: p + RO_OFF_SDWHWIN32
+        size: 32u64
+    })
+    out.push(OsAdmin1DataExport {
+        dll: DLL_WOW64WIN
+        name: "sdwhcon"
+        va: p + RO_OFF_SDWHCON
+        size: 32u64
+    })
+    move out
+}
+
+/// Lazily seal the read-only static page and return the `4` `.DataPtr` exports.
+pub fn ensure_data_exports(mut state: OsAdmin1State) -> Vec<OsAdmin1DataExport> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_ro_page(mut state) { return [] }
+    data_exports(state)
+}
+
+/// Free a pointer returned by the private `GuestHeap` fallback (including
+/// fallback `BSTR` pointers allocated when `OsAdmin1Host` returned `.Unavailable`).
+pub fn try_free_alloc(mut state: OsAdmin1State, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.bstr_bases.remove(ptr) is .Some(base) {
+        let _ = state.task_ptrs.remove(ptr)
+        priv_free(mut state, base)
+        return true
+    }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Return the requested byte size if `ptr` is a live private fallback allocation.
+pub fn owns_task_alloc(state: OsAdmin1State, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 || state.destroyed { return .None }
+    state.task_ptrs.lookup(ptr)
+}

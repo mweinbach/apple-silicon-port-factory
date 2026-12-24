@@ -1,0 +1,947 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsta/{licensing,retail,station_ops,sta98}.rs
+// (Ported from Wine 11.23 / 12.0-rc2 dlls/winsta/ and phnt/include/winsta.h;
+// LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `winsta.dll` extension exports (30 exports): `ServerLicensing*` (10),
+/// retail policy residency (`ServerLicensingLoadPolicy`/`UnloadPolicy`, 2),
+/// session rename/loopback/update/messaging/shadow (`station_ops`, 9), and
+/// indexed enumeration/LAN adapter/logon-logoff/config reload (`sta98`, 9).
+namespace win32_t3_os_admin_1
+
+priv const STATE_NO_SHADOW: u32 = 0u32
+priv const STATE_SHADOWING: u32 = 1u32
+priv const STATE_SHADOWED: u32 = 2u32
+priv const SHADOW_ENABLE_INPUT_NOTIFY: u32 = 1u32
+priv const PROTOCOL_CONSOLE: u32 = 0u32
+priv const HOTKEY_MODIFIERS_MASK: u16 = 0x7u16
+priv const WINSTATIONCONFIG2W_LENGTH: u64 = 0x28E8u64
+priv const STACK_ADDRESS_LENGTH: u64 = 0x80u64
+
+priv const WM_WTSSESSION_CHANGE: u32 = 0x02B1u32
+priv const WTS_SESSION_LOGON: u64 = 5u64
+priv const WTS_SESSION_LOGOFF: u64 = 6u64
+priv const SMTO_ABORTIFHUNG: u32 = 0x0002u32
+
+priv const USERCONFIGW_LENGTH: u64 = 0x9E8u64
+priv const USERCONFIG_OFF_WORKDIR: u64 = 0x074u64
+priv const USERCONFIG_OFF_INITPROG: u64 = 0x276u64
+priv const USERCONFIG_OFF_SHADOW: u64 = 0x4E4u64
+priv const USERCONFIG_BIT_AUTO_DRIVES: u32 = 1u32 << 17u32
+priv const USERCONFIG_BIT_AUTO_LPTS: u32 = 1u32 << 18u32
+priv const USERCONFIG_BIT_DISABLE_CPM: u32 = 1u32 << 29u32
+priv const USERCONFIG_DIR_CHARS: u64 = 257u64
+
+priv const ALL_LAN_ADAPTERS_TEXT: str = "All network adapters configured with this protocol"
+
+// ---------------------------------------------------------------------------
+// ServerLicensing* (10) & Load/UnloadPolicy (2)
+// ---------------------------------------------------------------------------
+
+priv fn lic_policy_meta(id: u32) -> Option<(str, str)> {
+    match id {
+        2u32 => .Some(("Per Device", "RDS Per Device CAL Policy"))
+        4u32 => .Some(("Per User", "RDS Per User CAL Policy"))
+        5u32 => .Some(("Not Configured", "Default Local Workstation Policy"))
+        _ => .None
+    }
+}
+
+priv fn lic_load_id(mut state: OsAdmin1State, id: u32) -> Option<(str, str)> {
+    let .Some(meta) = lic_policy_meta(id) else { return .None }
+    let _ = state.winsta.loaded_policies.insert(id)
+    .Some(move meta)
+}
+
+priv fn lic_valid_handle(state: OsAdmin1State, h: u64) -> Result<(), u32> {
+    if h == 0u64 || state.winsta.lic_handles.contains(h) { .Ok(()) } else { .Err(ERROR_INVALID_HANDLE) }
+}
+
+priv fn lic_open_local(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let id = state.winsta.next_lic.to_u64()
+    state.winsta.next_lic = wrap_add32(state.winsta.next_lic, 4u32)
+    let _ = state.winsta.lic_handles.insert(id)
+    set_last_error(ERROR_SUCCESS)
+    id
+}
+
+priv fn winsta_lic_open(mut state: OsAdmin1State, name_va: u64, wide: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if name_va == 0u64 { return lic_open_local(mut state) }
+    let .Some(name) = guest_text_checked(name_va, !wide, 260u64) else {
+        set_last_error(RPC_S_SERVER_UNAVAILABLE)
+        return 0u64
+    }
+    if !winsta_is_local_server(name) {
+        set_last_error(RPC_S_SERVER_UNAVAILABLE)
+        return 0u64
+    }
+    lic_open_local(mut state)
+}
+
+priv fn winsta_lic_close(mut state: OsAdmin1State, h: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h == 0u64 {
+        set_last_error(ERROR_SUCCESS)
+    } else if state.winsta.lic_handles.remove(h) {
+        set_last_error(ERROR_SUCCESS)
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE)
+    }
+    0u64
+}
+
+priv fn winsta_lic_get_available_ids(
+    mut state: OsAdmin1State,
+    h: u64,
+    pp_ids: u64,
+    p_count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if pp_ids == 0u64 || p_count == 0u64
+        || !OsAdmin1Host.is_accessible(pp_ids, 8u64, true)
+        || !OsAdmin1Host.is_accessible(p_count, 4u64, true)
+    {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    guest_wr_null_out(pp_ids)
+    let _ = guest_wr_u32(p_count, 0u32)
+    if lic_valid_handle(state, h) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let buf = local_alloc_mem(mut state, 0x0040u32, 12u64)
+    if buf == 0u64 { return bool_to_rax(fail_bool(ERROR_OUTOFMEMORY)) }
+    let _ = guest_wr_u32(buf, POLICY_ID_PER_DEVICE)
+    let _ = guest_wr_u32(buf + 4u64, POLICY_ID_PER_USER)
+    let _ = guest_wr_u32(buf + 8u64, POLICY_ID_NOT_CONFIGURED)
+    let _ = guest_wr_u64(pp_ids, buf)
+    let _ = guest_wr_u32(p_count, 3u32)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_lic_get_policy(state: OsAdmin1State, h: u64, p_id: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if p_id == 0u64 || !OsAdmin1Host.is_accessible(p_id, 4u64, true) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if lic_valid_handle(state, h) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let _ = guest_wr_u32(p_id, state.winsta.active_policy_id)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_lic_set_policy(
+    mut state: OsAdmin1State,
+    h: u64,
+    policy_id: u32,
+    p_val: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if p_val == 0u64 || !OsAdmin1Host.is_accessible(p_val, 4u64, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    if lic_valid_handle(state, h) is .Err(e) {
+        set_last_error(e)
+        return e.to_u64()
+    }
+    if lic_load_id(mut state, policy_id).is_none() {
+        let _ = guest_wr_u32(p_val, ERROR_INVALID_PARAMETER)
+        set_last_error(ERROR_SUCCESS)
+        return ERROR_SUCCESS.to_u64()
+    }
+    state.winsta.active_policy_id = policy_id
+    let _ = guest_wr_u32(p_val, ERROR_SUCCESS)
+    set_last_error(ERROR_SUCCESS)
+    ERROR_SUCCESS.to_u64()
+}
+
+priv fn winsta_lic_deactivate(mut state: OsAdmin1State, h: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if lic_valid_handle(state, h) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    if state.winsta.active_policy_id == POLICY_ID_NONE {
+        return bool_to_rax(fail_bool(ERROR_NOT_FOUND))
+    }
+    state.winsta.active_policy_id = POLICY_ID_NONE
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_lic_get_policy_info(
+    mut state: OsAdmin1State,
+    h: u64,
+    policy_id: u32,
+    p_ver: u64,
+    pp_info: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if p_ver == 0u64 || pp_info == 0u64
+        || !OsAdmin1Host.is_accessible(p_ver, 4u64, true)
+        || !OsAdmin1Host.is_accessible(pp_info, 8u64, true)
+    {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    guest_wr_null_out(pp_info)
+    if lic_valid_handle(state, h) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let .Some(meta) = lic_load_id(mut state, policy_id) else {
+        return bool_to_rax(fail_bool(ERROR_NOT_FOUND))
+    }
+    let _ = guest_wr_u32(p_ver, 1u32)
+    let outer = local_alloc_mem(mut state, 0x0040u32, 24u64)
+    if outer == 0u64 { return bool_to_rax(fail_bool(ERROR_OUTOFMEMORY)) }
+    let name_ptr = if wide { alloc_wide_local(mut state, meta.0) } else { alloc_ansi_local(mut state, meta.0) }
+    if name_ptr == 0u64 {
+        local_free_mem(mut state, outer)
+        return bool_to_rax(fail_bool(ERROR_OUTOFMEMORY))
+    }
+    let val_ptr = if wide { alloc_wide_local(mut state, meta.1) } else { alloc_ansi_local(mut state, meta.1) }
+    if val_ptr == 0u64 {
+        local_free_mem(mut state, name_ptr)
+        local_free_mem(mut state, outer)
+        return bool_to_rax(fail_bool(ERROR_OUTOFMEMORY))
+    }
+    let _ = guest_wr_u32(outer, 1u32)
+    let _ = guest_wr_u64(outer + 8u64, name_ptr)
+    let _ = guest_wr_u64(outer + 16u64, val_ptr)
+    let _ = guest_wr_u64(pp_info, outer)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_lic_free_policy_info(mut state: OsAdmin1State, pp_info: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if pp_info == 0u64 || !OsAdmin1Host.is_accessible(pp_info, 8u64, false) { return 0u64 }
+    let inner = port_guest_mem.GuestMemSys.rd_u64(pp_info)
+    if inner == 0u64 || !OsAdmin1Host.is_accessible(inner, 24u64, false) { return 0u64 }
+    let ver = port_guest_mem.GuestMemSys.rd_u32(inner)
+    if ver != 1u32 { return 0u64 }
+    let name_ptr = port_guest_mem.GuestMemSys.rd_u64(inner + 8u64)
+    let val_ptr = port_guest_mem.GuestMemSys.rd_u64(inner + 16u64)
+    if name_ptr != 0u64 { local_free_mem(mut state, name_ptr) }
+    if val_ptr != 0u64 { local_free_mem(mut state, val_ptr) }
+    local_free_mem(mut state, inner)
+    0u64
+}
+
+priv fn winsta_lic_change_residency(
+    mut state: OsAdmin1State,
+    h: u64,
+    id: u32,
+    load: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if h != 0u64 && !state.winsta.lic_handles.contains(h) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE))
+    }
+    let status: u32 = if load {
+        if lic_load_id(mut state, id).is_some() { ERROR_SUCCESS } else { ERROR_NOT_FOUND }
+    } else if id != POLICY_ID_NONE && state.winsta.active_policy_id == id {
+        ERROR_BUSY
+    } else if state.winsta.loaded_policies.remove(id) {
+        ERROR_SUCCESS
+    } else {
+        ERROR_NOT_FOUND
+    }
+    set_last_error(status)
+    bool_to_rax(if status == ERROR_SUCCESS { WIN32_TRUE } else { WIN32_FALSE })
+}
+
+// ---------------------------------------------------------------------------
+// station_ops (9 exports)
+// ---------------------------------------------------------------------------
+
+priv fn winsta_query_shadow_tuple(state: OsAdmin1State, sid: u32) -> (u32, u32, u32, u32) {
+    match state.winsta.shadows.get_view(sid) {
+        .Some(e) => (e.state, e.class, e.peer_session_id, PROTOCOL_CONSOLE)
+        .None => (STATE_NO_SHADOW, SHADOW_ENABLE_INPUT_NOTIFY, sid, PROTOCOL_CONSOLE)
+    }
+}
+
+priv fn winsta_rename(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    session_id: u32,
+    new_name_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if new_name_va == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    let .Some(new_name) = guest_text_checked(new_name_va, !wide, WINSTA_NAME_LEN + 2u64) else {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    if new_name.is_empty() || win32_rt_base.utf16_code_unit_len(new_name) > WINSTA_NAME_LEN {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let info = match winsta_resolve_logon_id(state, session_id) {
+        .Ok(v) => move v
+        .Err(e) => return bool_to_rax(fail_bool(e))
+    }
+    let sid = info.0
+    let sessions = winsta_session_list(state)
+    for i in 0u64..sessions.len() {
+        let other = sessions[i]
+        if other.0 != sid && eq_ci(other.1, new_name) {
+            return bool_to_rax(fail_bool(ERROR_ALREADY_EXISTS))
+        }
+    }
+    state.winsta.session_names.insert(sid, move new_name)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_check_loopback(
+    state: OsAdmin1State,
+    h_server: u64,
+    src_id: u32,
+    dst_id: u32,
+    p_loopback: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if p_loopback == 0u64 || !OsAdmin1Host.is_accessible(p_loopback, 1u64, true) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let src = match winsta_resolve_logon_id(state, src_id) {
+        .Ok(v) => v.0
+        .Err(e) => return bool_to_rax(fail_bool(e))
+    }
+    let dst = match winsta_resolve_logon_id(state, dst_id) {
+        .Ok(v) => v.0
+        .Err(e) => return bool_to_rax(fail_bool(e))
+    }
+    let _ = guest_wr_u8(p_loopback, if src == dst { 1u8 } else { 0u8 })
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_query_update_required(
+    state: OsAdmin1State,
+    h_server: u64,
+    p_req: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if p_req == 0u64 || !OsAdmin1Host.is_accessible(p_req, 1u64, true) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let _ = guest_wr_u8(p_req, 0u8)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_broadcast_system_message(state: OsAdmin1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let h_server = a.arg(0u64)
+    let all_sessions = a.u32(1u64)
+    let session_id = a.u32(2u64)
+    let flags = a.u32(4u64)
+    let p_recips = a.arg(5u64)
+    let msg = a.u32(6u64)
+    let wparam = a.arg(7u64)
+    let lparam = a.arg(8u64)
+    let p_resp = a.arg(9u64)
+
+    if p_recips != 0u64 && !OsAdmin1Host.is_accessible(p_recips, 4u64, true) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if p_resp != 0u64 && !OsAdmin1Host.is_accessible(p_resp, 4u64, true) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let console_id = OsAdmin1Host.get_current_session_id()
+    let interactive: bool = if all_sessions != 0u32 {
+        true
+    } else {
+        match winsta_resolve_logon_id(state, session_id) {
+            .Ok(v) => v.0 == console_id
+            .Err(e) => return bool_to_rax(fail_bool(e))
+        }
+    }
+    let recips = if p_recips != 0u64 { guest_rd_u32(p_recips) ?? 0u32 } else { 0u32 }
+    if !interactive {
+        if p_resp != 0u64 { let _ = guest_wr_u32(p_resp, 1u32) }
+        set_last_error(ERROR_SUCCESS)
+        return bool_to_rax(WIN32_TRUE)
+    }
+    let (res, out_recips) = OsAdmin1Host.broadcast_system_message(flags, recips, msg, wparam, lparam)
+    if p_recips != 0u64 { let _ = guest_wr_u32(p_recips, out_recips) }
+    if p_resp != 0u64 { let _ = guest_wr_u32(p_resp, res.cast_unsigned()) }
+    if res < 0i32 { return bool_to_rax(WIN32_FALSE) }
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_send_window_message(state: OsAdmin1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let h_server = a.arg(0u64)
+    let session_id = a.u32(1u64)
+    let win_handle = a.u32(2u64)
+    let msg = a.u32(4u64)
+    let wparam = a.arg(5u64)
+    let lparam = a.arg(6u64)
+    let p_result = a.arg(7u64)
+
+    if p_result == 0u64 || !OsAdmin1Host.is_accessible(p_result, 4u64, true) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let _ = guest_wr_u32(p_result, 0u32)
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let sid = match winsta_resolve_logon_id(state, session_id) {
+        .Ok(v) => v.0
+        .Err(e) => return bool_to_rax(fail_bool(e))
+    }
+    if sid != OsAdmin1Host.get_current_session_id() || win_handle == 0u32 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_WINDOW_HANDLE))
+    }
+    let hwnd = win_handle.to_u64()
+    if !OsAdmin1Host.is_window(hwnd) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_WINDOW_HANDLE))
+    }
+    if lparam != 0u64 {
+        if msg == 26u32 || msg == 27u32 {
+            let .Some(s) = guest_text_checked(lparam, false, 2048u64) else {
+                return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+            }
+            if (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64 >= 4096u64 {
+                return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+            }
+        } else if msg != 256u32 && msg != 257u32 && msg != 536u32 && msg != 537u32 && msg != 793u32 {
+            return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+        }
+    }
+    let .Some(lres) = OsAdmin1Host.send_message_timeout(hwnd, msg, wparam, lparam, SMTO_ABORTIFHUNG, 5000u32) else {
+        return bool_to_rax(WIN32_FALSE)
+    }
+    let _ = guest_wr_u32(p_result, low_u32(lres))
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_is_shadow_active(state: OsAdmin1State, sid: u32) -> bool {
+    match state.winsta.shadows.get_view(sid) {
+        .Some(e) => e.state != STATE_NO_SHADOW
+        .None => false
+    }
+}
+
+priv fn winsta_shadow(mut state: OsAdmin1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let h_server = a.arg(0u64)
+    let target_srv = a.arg(1u64)
+    let target_sid_in = a.u32(2u64)
+    let hotkey_vk = a.u8(3u64)
+    let hotkey_mod = a.u16(4u64)
+
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    if target_srv != 0u64 {
+        let .Some(name) = guest_text_checked(target_srv, false, 260u64) else {
+            return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+        }
+        if !winsta_is_local_server(name) { return bool_to_rax(fail_bool(RPC_S_SERVER_UNAVAILABLE)) }
+    }
+    if (hotkey_mod & (std.u16.MAX ^ HOTKEY_MODIFIERS_MASK)) != 0u16 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let target_sid = match winsta_resolve_logon_id(state, target_sid_in) {
+        .Ok(v) => v.0
+        .Err(e) => return bool_to_rax(fail_bool(e))
+    }
+    let caller_sid = OsAdmin1Host.get_current_session_id()
+    if target_sid == caller_sid
+        || winsta_is_shadow_active(state, caller_sid)
+        || winsta_is_shadow_active(state, target_sid)
+    {
+        return bool_to_rax(fail_bool(ERROR_CTX_SHADOW_INVALID))
+    }
+    state.winsta.shadows.insert(
+        caller_sid,
+        WinStaShadowEntry {
+            state: STATE_SHADOWING
+            class: SHADOW_ENABLE_INPUT_NOTIFY
+            peer_session_id: target_sid
+            hotkey_vk
+            hotkey_modifiers: hotkey_mod
+            client_name: ""
+        },
+    )
+    state.winsta.shadows.insert(
+        target_sid,
+        WinStaShadowEntry {
+            state: STATE_SHADOWED
+            class: SHADOW_ENABLE_INPUT_NOTIFY
+            peer_session_id: caller_sid
+            hotkey_vk
+            hotkey_modifiers: hotkey_mod
+            client_name: ""
+        },
+    )
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_shadow_stop(mut state: OsAdmin1State, h_server: u64, session_id: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let sid = match winsta_resolve_logon_id(state, session_id) {
+        .Ok(v) => v.0
+        .Err(e) => return bool_to_rax(fail_bool(e))
+    }
+    let .Some(entry) = state.winsta.shadows.remove(sid) else {
+        return bool_to_rax(fail_bool(ERROR_CTX_SHADOW_NOT_RUNNING))
+    }
+    if entry.state == STATE_NO_SHADOW {
+        state.winsta.shadows.insert(sid, move entry)
+        return bool_to_rax(fail_bool(ERROR_CTX_SHADOW_NOT_RUNNING))
+    }
+    if entry.peer_session_id != sid {
+        if state.winsta.shadows.remove(entry.peer_session_id) is .Some(peer) {
+            if peer.peer_session_id != sid {
+                state.winsta.shadows.insert(entry.peer_session_id, move peer)
+            }
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_shadow_target(mut state: OsAdmin1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let h_server = a.arg(0u64)
+    let session_id = a.u32(1u64)
+    let p_config = a.arg(2u64)
+    let p_address = a.arg(3u64)
+    let p_mod = a.arg(4u64)
+    let mod_len = a.u32(5u64).to_u64()
+    let p_thin = a.arg(6u64)
+    let thin_len = a.u32(7u64).to_u64()
+    let p_client = a.arg(8u64)
+    let client_len = a.u32(9u64).to_u64()
+
+    match winsta_validate_server(state, h_server) {
+        .Ok(_) => {}
+        .Err(e) if e == RPC_S_SERVER_UNAVAILABLE => return ntstatus_to_rax(RPC_NT_SERVER_UNAVAILABLE)
+        .Err(_) => return ntstatus_to_rax(STATUS_INVALID_HANDLE)
+    }
+    let sid = match winsta_resolve_logon_id(state, session_id) {
+        .Ok(v) => v.0
+        .Err(e) if e == ERROR_CTX_WINSTATION_NOT_FOUND => return ntstatus_to_rax(STATUS_CTX_WINSTATION_NOT_FOUND)
+        .Err(_) => return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
+    }
+    if p_config == 0u64 || p_address == 0u64
+        || !OsAdmin1Host.is_accessible(p_config, WINSTATIONCONFIG2W_LENGTH, false)
+        || !OsAdmin1Host.is_accessible(p_address, STACK_ADDRESS_LENGTH, false)
+    {
+        return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
+    }
+    if mod_len > 0u64 && (p_mod == 0u64 || !OsAdmin1Host.is_accessible(p_mod, mod_len, false)) {
+        return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
+    }
+    if thin_len > 0u64 && (p_thin == 0u64 || !OsAdmin1Host.is_accessible(p_thin, thin_len, false)) {
+        return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
+    }
+    let client_name: str = if p_client != 0u64 && client_len > 0u64 {
+        let max_chars = std.num.min(client_len, 260u64)
+        if !OsAdmin1Host.is_accessible(p_client, max_chars * 2u64, false) {
+            return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
+        }
+        read_wide_z(p_client, max_chars)
+    } else {
+        ""
+    }
+    if winsta_is_shadow_active(state, sid) { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
+    state.winsta.shadows.insert(
+        sid,
+        WinStaShadowEntry {
+            state: STATE_SHADOWED
+            class: SHADOW_ENABLE_INPUT_NOTIFY
+            peer_session_id: sid
+            hotkey_vk: 0u8
+            hotkey_modifiers: 0u16
+            client_name: move client_name
+        },
+    )
+    ntstatus_to_rax(STATUS_SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
+// sta98 (9 exports)
+// ---------------------------------------------------------------------------
+
+priv fn winsta_enumerate_indexed(
+    state: OsAdmin1State,
+    h_server: u64,
+    p_entries: u64,
+    p_sessions: u64,
+    p_bytes: u64,
+    p_index: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if p_entries == 0u64 || p_sessions == 0u64 || p_bytes == 0u64 || p_index == 0u64
+        || !OsAdmin1Host.is_accessible(p_entries, 4u64, true)
+        || !OsAdmin1Host.is_accessible(p_bytes, 4u64, true)
+        || !OsAdmin1Host.is_accessible(p_index, 4u64, true)
+    {
+        return bool_to_rax(fail_bool(ERROR_INVALID_USER_BUFFER))
+    }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let max_entries = port_guest_mem.GuestMemSys.rd_u32(p_entries).to_u64()
+    let max_bytes = port_guest_mem.GuestMemSys.rd_u32(p_bytes).to_u64()
+    let cur_idx = port_guest_mem.GuestMemSys.rd_u32(p_index)
+    let esz = if wide { WINSTA_SESSIONIDW_SIZE } else { WINSTA_SESSIONIDA_SIZE }
+    let prod = checked_mul64(max_entries, esz) ?? max_bytes
+    let check_bytes = std.num.min(max_bytes, prod)
+    if check_bytes > 0u64 && !OsAdmin1Host.is_accessible(p_sessions, check_bytes, true) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_USER_BUFFER))
+    }
+    let _ = guest_wr_u32(p_entries, 0u32)
+    let _ = guest_wr_u32(p_bytes, 0u32)
+    let sessions = winsta_session_list(state)
+    let written: u64 = 0u64
+    let bytes_written: u64 = 0u64
+    for i in 0u64..sessions.len() {
+        if written >= max_entries || bytes_written + esz > max_bytes { break }
+        if cur_idx.to_u64() == i {
+            cur_idx = sat_add32(cur_idx, 1u32)
+            let item = sessions[i]
+            let dst = p_sessions + written * esz
+            if wide {
+                winsta_write_session_w(dst, item.0, item.1, item.2)
+            } else {
+                winsta_write_session_a(dst, item.0, item.1, item.2)
+            }
+            written += 1u64
+            bytes_written += esz
+        }
+    }
+    let _ = guest_wr_u32(p_entries, written.to_u32())
+    let _ = guest_wr_u32(p_bytes, bytes_written.to_u32())
+    let _ = guest_wr_u32(p_index, cur_idx)
+    if written == 0u64 {
+        bool_to_rax(fail_bool(ERROR_NO_MORE_ITEMS))
+    } else {
+        set_last_error(ERROR_SUCCESS)
+        bool_to_rax(WIN32_TRUE)
+    }
+}
+
+priv fn winsta_is_valid_lan_proto(proto: str) -> bool {
+    eq_ci(proto, "tcp") || eq_ci(proto, "netbios") || eq_ci(proto, "ipx") || eq_ci(proto, "spx")
+}
+
+priv fn winsta_get_lan_adapter_name(
+    mut state: OsAdmin1State,
+    a: Win64Args,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    let h_server = a.arg(0u64)
+    let lana_id = a.u32(1u64)
+    let pd_len = a.u32(2u64).to_u64()
+    let p_pd = a.arg(3u64)
+    let p_len = a.arg(4u64)
+    let pp_name = a.arg(5u64)
+
+    if p_len == 0u64 || pp_name == 0u64
+        || !OsAdmin1Host.is_accessible(p_len, 4u64, true)
+        || !OsAdmin1Host.is_accessible(pp_name, 8u64, true)
+    {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let _ = guest_wr_u32(p_len, 0u32)
+    guest_wr_null_out(pp_name)
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+
+    let name: str = if lana_id == 0u32 {
+        ALL_LAN_ADAPTERS_TEXT
+    } else {
+        if wide {
+            if p_pd == 0u64 || pd_len < 2u64 || (pd_len & 1u64) != 0u64 || pd_len > 512u64
+                || !OsAdmin1Host.is_accessible(p_pd, pd_len, false)
+            {
+                return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+            }
+            let cnt = pd_len / 2u64
+            let raw = std.bytes.Bytes.with_capacity(pd_len)
+            for i in 0u64..cnt {
+                let u = port_guest_mem.GuestMemSys.rd_u16(p_pd + i * 2u64)
+                if u == 0u16 { break }
+                raw.push_u16_le(u)
+            }
+            if raw.is_empty() { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+            let .Ok(proto) = (try win32_rt_base.utf16le_to_utf8(raw.view_of())) else {
+                return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+            }
+            if !winsta_is_valid_lan_proto(proto) { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+        } else {
+            if p_pd == 0u64 || pd_len == 0u64 || pd_len > 256u64
+                || !OsAdmin1Host.is_accessible(p_pd, pd_len, false)
+            {
+                return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+            }
+            let raw = std.bytes.Bytes.with_capacity(pd_len)
+            for i in 0u64..pd_len {
+                let b = port_guest_mem.GuestMemSys.rd_u8(p_pd + i)
+                if b == 0u8 { break }
+                raw.push_byte(b)
+            }
+            if raw.is_empty() { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+            let proto = bytes_to_utf8_lossy(raw.view_of())
+            if !winsta_is_valid_lan_proto(proto) { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+        }
+        let adapters = OsAdmin1Host.list_lan_adapter_names()
+        let idx = (lana_id - 1u32).to_u64()
+        if idx >= adapters.len() { return bool_to_rax(fail_bool(ERROR_GEN_FAILURE)) }
+        adapters[idx].clone()
+    }
+
+    if wide {
+        let raw = win32_rt_base.utf8_to_utf16le_z(name)
+        let buf = heap_alloc_mem(mut state, raw.len(), true)
+        if buf == 0u64 { return bool_to_rax(fail_bool(ERROR_OUTOFMEMORY)) }
+        let _ = guest_write_bytes(buf, raw.view_of())
+        let _ = guest_wr_u32(p_len, (raw.len() / 2u64).to_u32())
+        let _ = guest_wr_u64(pp_name, buf)
+    } else {
+        let total = name.len() + 1u64
+        let buf = heap_alloc_mem(mut state, total, true)
+        if buf == 0u64 { return bool_to_rax(fail_bool(ERROR_OUTOFMEMORY)) }
+        let _ = write_ansi_z(buf, total, name)
+        let _ = guest_wr_u32(p_len, total.to_u32())
+        let _ = guest_wr_u64(pp_name, buf)
+    }
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_load_wts_cfg(state: OsAdmin1State) -> WtsConfigInfo needs { OsAdmin1Host } {
+    match OsAdmin1Host.wts_query_config() {
+        .Some(c) => move c
+        .None => {
+            let l = state.winsta.local_wts_cfg
+            WtsConfigInfo {
+                version: if l.version == 0u32 { 1u32 } else { l.version }
+                connect_client_drives_at_logon: l.connect_client_drives_at_logon
+                connect_printer_at_logon: l.connect_printer_at_logon
+                disable_printer_redirection: l.disable_printer_redirection
+                disable_default_main_client_printer: l.disable_default_main_client_printer
+                shadow_settings: l.shadow_settings
+                logon_user_name: l.logon_user_name.clone()
+                logon_domain: l.logon_domain.clone()
+                work_directory: l.work_directory.clone()
+                initial_program: l.initial_program.clone()
+                application_name: l.application_name.clone()
+            }
+        }
+    }
+}
+
+priv fn winsta_save_wts_cfg(mut state: OsAdmin1State, cfg: WtsConfigInfo) needs { OsAdmin1Host } {
+    let ver = if cfg.version == 0u32 { 1u32 } else { cfg.version }
+    let copy = WtsConfigInfo {
+        version: ver
+        connect_client_drives_at_logon: cfg.connect_client_drives_at_logon
+        connect_printer_at_logon: cfg.connect_printer_at_logon
+        disable_printer_redirection: cfg.disable_printer_redirection
+        disable_default_main_client_printer: cfg.disable_default_main_client_printer
+        shadow_settings: cfg.shadow_settings
+        logon_user_name: cfg.logon_user_name.clone()
+        logon_domain: cfg.logon_domain.clone()
+        work_directory: cfg.work_directory.clone()
+        initial_program: cfg.initial_program.clone()
+        application_name: cfg.application_name.clone()
+    }
+    state.winsta.local_wts_cfg = move copy
+    OsAdmin1Host.wts_set_config(cfg)
+}
+
+priv fn winsta_is_notif_local(state: OsAdmin1State, srv: u64) -> bool {
+    if srv == 0u64 { return true }
+    match state.winsta.servers.get_view(srv) {
+        .Some(e) => e.is_local
+        .None => false
+    }
+}
+
+priv fn winsta_notify_console_windows(
+    mut state: OsAdmin1State,
+    event_code: u64,
+    sid: u32,
+) needs { OsAdmin1Host } {
+    let candidates: Vec<u64> = []
+    for i in 0u64..state.winsta.notifications.len() {
+        let n = state.winsta.notifications[i]
+        if winsta_is_notif_local(state, n.server) && !candidates.contains(n.hwnd) {
+            candidates.push(n.hwnd)
+        }
+    }
+    candidates.sort()
+    let dead: Vec<u64> = []
+    for i in 0u64..candidates.len() {
+        let hwnd = candidates[i]
+        if !OsAdmin1Host.is_window(hwnd) {
+            dead.push(hwnd)
+            continue
+        }
+        let still = for j in 0u64..state.winsta.notifications.len() {
+            let n = state.winsta.notifications[j]
+            if n.hwnd == hwnd && winsta_is_notif_local(state, n.server) { break true }
+        } else { false }
+        if !still { continue }
+        let _ = OsAdmin1Host.send_message_timeout(
+            hwnd,
+            WM_WTSSESSION_CHANGE,
+            event_code,
+            sid.to_u64(),
+            SMTO_ABORTIFHUNG,
+            5000u32,
+        )
+        if !OsAdmin1Host.is_window(hwnd) {
+            dead.push(hwnd)
+        }
+    }
+    if !dead.is_empty() {
+        let kept: Vec<WinStaNotif> = []
+        for i in 0u64..state.winsta.notifications.len() {
+            let n = state.winsta.notifications[i]
+            if !dead.contains(n.hwnd) { kept.push(n) }
+        }
+        state.winsta.notifications = move kept
+    }
+}
+
+priv fn winsta_notify_logon(mut state: OsAdmin1State, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let h_token = a.arg(1u64)
+    let p_domain = a.arg(2u64)
+    let p_user = a.arg(3u64)
+    let p_pass = a.arg(4u64)
+    let p_ucfg = a.arg(6u64)
+    let pf_redir = a.arg(7u64)
+
+    if h_token == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
+    let tok_err = OsAdmin1Host.validate_token(h_token)
+    if tok_err != ERROR_SUCCESS { return bool_to_rax(fail_bool(tok_err)) }
+
+    let domain: str = if p_domain != 0u64 {
+        let .Some(s) = guest_text_checked(p_domain, false, 260u64) else {
+            return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+        }
+        move s
+    } else { "" }
+    let user: str = if p_user != 0u64 {
+        let .Some(s) = guest_text_checked(p_user, false, 260u64) else {
+            return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+        }
+        move s
+    } else { "" }
+    if p_pass != 0u64 && guest_text_checked(p_pass, false, 260u64).is_none() {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if p_ucfg != 0u64 && !OsAdmin1Host.is_accessible(p_ucfg, USERCONFIGW_LENGTH, false) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if pf_redir != 0u64 && !OsAdmin1Host.is_accessible(pf_redir, 1u64, true) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+
+    let cfg = winsta_load_wts_cfg(state)
+    if !domain.is_empty() { cfg.logon_domain = move domain }
+    if !user.is_empty() { cfg.logon_user_name = move user }
+    if p_ucfg != 0u64 {
+        let flags0 = port_guest_mem.GuestMemSys.rd_u32(p_ucfg)
+        let work_dir = read_wide_z(p_ucfg + USERCONFIG_OFF_WORKDIR, USERCONFIG_DIR_CHARS)
+        let init_prog = read_wide_z(p_ucfg + USERCONFIG_OFF_INITPROG, USERCONFIG_DIR_CHARS)
+        let shadow = port_guest_mem.GuestMemSys.rd_u32(p_ucfg + USERCONFIG_OFF_SHADOW)
+        if !work_dir.is_empty() { cfg.work_directory = move work_dir }
+        if !init_prog.is_empty() { cfg.initial_program = move init_prog }
+        if shadow != 0u32 { cfg.shadow_settings = shadow }
+        if (flags0 & USERCONFIG_BIT_AUTO_DRIVES) != 0u32 { cfg.connect_client_drives_at_logon = 1u32 }
+        if (flags0 & USERCONFIG_BIT_AUTO_LPTS) != 0u32 { cfg.connect_printer_at_logon = 1u32 }
+        if (flags0 & USERCONFIG_BIT_DISABLE_CPM) != 0u32 { cfg.disable_printer_redirection = 1u32 }
+    }
+    winsta_save_wts_cfg(mut state, cfg)
+    if pf_redir != 0u64 { let _ = guest_wr_u8(pf_redir, 0u8) }
+    let sid = OsAdmin1Host.get_current_session_id()
+    winsta_notify_console_windows(mut state, WTS_SESSION_LOGON, sid)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_notify_logoff(mut state: OsAdmin1State) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let sid = OsAdmin1Host.get_current_session_id()
+    if state.winsta.shadows.remove(sid) is .Some(entry) {
+        if entry.peer_session_id != sid {
+            if state.winsta.shadows.remove(entry.peer_session_id) is .Some(peer) {
+                if peer.peer_session_id != sid {
+                    state.winsta.shadows.insert(entry.peer_session_id, move peer)
+                }
+            }
+        }
+    }
+    let cfg = winsta_load_wts_cfg(state)
+    cfg.logon_user_name = ""
+    cfg.logon_domain = ""
+    cfg.work_directory = ""
+    cfg.initial_program = ""
+    winsta_save_wts_cfg(mut state, cfg)
+    winsta_notify_console_windows(mut state, WTS_SESSION_LOGOFF, sid)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_reload_cfg_from_reg(mut state: OsAdmin1State, root: u32, subkey: str) needs {
+    OsAdmin1Host
+} {
+    let init_prog = OsAdmin1Host.reg_read_wide(root, subkey, "InitialProgram")
+    let work_dir = OsAdmin1Host.reg_read_wide(root, subkey, "WorkDirectory")
+    let shadow = OsAdmin1Host.reg_read_dword(root, subkey, "Shadow")
+    if init_prog.is_none() && work_dir.is_none() && shadow.is_none() { return }
+    let cfg = winsta_load_wts_cfg(state)
+    if init_prog is .Some(p) { cfg.initial_program = move p }
+    if work_dir is .Some(d) { cfg.work_directory = move d }
+    if shadow is .Some(s) { cfg.shadow_settings = s }
+    winsta_save_wts_cfg(mut state, cfg)
+}
+
+priv fn winsta_update_user_config(mut state: OsAdmin1State, h_token: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if h_token == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
+    let tok_err = OsAdmin1Host.validate_token(h_token)
+    if tok_err != ERROR_SUCCESS { return bool_to_rax(fail_bool(tok_err)) }
+    winsta_reload_cfg_from_reg(
+        mut state,
+        HKEY_CURRENT_USER,
+        "Software\\Policies\\Microsoft\\Windows NT\\Terminal Services",
+    )
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_update_settings(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    settings_class: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    match settings_class {
+        0u32 => {
+            winsta_reload_cfg_from_reg(
+                mut state,
+                HKEY_LOCAL_MACHINE,
+                "SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\Console",
+            )
+            set_last_error(ERROR_SUCCESS)
+            bool_to_rax(WIN32_TRUE)
+        }
+        1u32 => bool_to_rax(fail_bool(ERROR_NOT_SUPPORTED))
+        _ => bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+}

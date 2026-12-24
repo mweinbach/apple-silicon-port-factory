@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{apisetschema,mstask,pidgen,profapi,
+// regapi,schedsvc,sfc,updspapi,userenv,utildll,winsta,wow32,wow64cpu,wow64win,
+// wuapi,xtajit64}.rs (Ported from Wine 11.23 / 12.0-rc2; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// Top-level Win64 dispatchers for all `397` primary `.FnPtr` export slots,
+/// `10` internal `wow64win.dll` service thunks, and `259` internal COM vtable
+/// slots (`mstask` `0..82` + `wuapi` `82..259`). Every `match` has `<= 82` arms.
+namespace win32_t3_os_admin_1
+
+priv fn dispatch_com_vtable(
+    mut state: OsAdmin1State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if state.destroyed || slot >= COM_VTABLE_COUNT { return .None }
+    if slot < VT_MSTASK_END {
+        dispatch_mstask_com(mut state, slot, a)
+    } else {
+        dispatch_wuapi_com(mut state, slot, a)
+    }
+}
+
+priv fn dispatch_apiset(mut state: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        0u32 => apiset_query_presence(mut state, a.arg(0u64), a.arg(1u64))
+        1u32 => apiset_query_presence_ex(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        2u32 => hresult_to_rax(S_OK)
+        _ => apiset_dll_get_class_object(a.arg(0u64), a.arg(1u64), a.arg(2u64))
+    }
+}
+
+priv fn dispatch_mstask(mut state: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        4u32 | 19u32 => mstask_convert_at_jobs(mut state)
+        5u32 | 20u32 => mstask_dll_can_unload_now(state)
+        6u32 | 21u32 => mstask_dll_get_class_object(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        7u32 | 8u32 => hresult_to_rax(S_OK)
+        10u32 | 22u32 => mstask_netr_job_add(mut state, a.arg(1u64), a.arg(2u64))
+        11u32 | 23u32 => mstask_netr_job_del(mut state, a.u32(1u64), a.u32(2u64))
+        12u32 | 24u32 => mstask_netr_job_enum(mut state, a.arg(1u64), a.arg(3u64), a.arg(4u64))
+        13u32 | 25u32 => mstask_netr_job_get_info(mut state, a.u32(1u64), a.arg(2u64))
+        _ => hresult_to_rax(E_NOTIMPL) // 9, 14, 15, 16, 17, 18 account-info
+    }
+}
+
+priv fn dispatch_pidgen(id: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match id {
+        26u32 => pidgen_gen(a, false)
+        27u32 => pidgen_simp(a.arg(0u64), false)
+        28u32 => pidgen_simp(a.arg(0u64), true)
+        29u32 => pidgen_gen(a, true)
+        30u32 => pidgen_setup(a, false)
+        31u32 => pidgen_setup(a, true)
+        _ => pidgen_verify_sequence_w(a.arg(0u64))
+    }
+}
+
+priv fn dispatch_profapi(mut state: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        33u32 => prof_load_profile_basic(mut state, a.arg(0u64), a.arg(1u64))
+        34u32 => prof_unload_profile_basic(mut state, a.arg(0u64))
+        35u32 => prof_get_folder_path_alloc(mut state, a.u32(0u64), a.arg(1u64), a.arg(2u64))
+        36u32 => prof_get_folder_path_ex(a.u32(0u64), a.arg(1u64), 0u32, a.arg(2u64), a.u32(3u64))
+        37u32 => prof_get_folder_path_ex(a.u32(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64))
+        38u32 => prof_create_env_block(mut state, a.arg(0u64), a.i32(2u64))
+        39u32 => prof_destroy_env_block(mut state, a.arg(0u64))
+        40u32 => prof_expand_env_string(a.arg(1u64), a.arg(2u64), a.u32(3u64))
+        41u32 | 42u32 => prof_get_app_container_path(mut state, a.arg(0u64), a.arg(1u64))
+        43u32 => prof_get_app_container_reg_handle(a.arg(1u64))
+        44u32 => prof_get_app_container_reg_handle_from_name(a.arg(0u64), a.arg(2u64))
+        45u32 => prof_get_app_container_reg_path(a.arg(0u64), a.arg(1u64), a.u32(2u64))
+        46u32 => prof_get_app_container_sub_path(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        47u32 => prof_create_enumerator(mut state, a.arg(1u64))
+        48u32 => prof_delete_enumerator(mut state, a.arg(0u64))
+        _ => prof_get_next_sid(mut state, a.arg(0u64), a.arg(1u64))
+    }
+}
+
+priv fn dispatch_regapi(mut state: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        50u32 => regapi_build_number_query(a.arg(0u64))
+        59u32 => regapi_close_server(mut state, a.arg(0u64))
+        64u32 => bool_to_rax(WIN32_TRUE) // RegDenyTSConnectionsPolicy
+        65u32 => regapi_free_utility_command_list(mut state, a.arg(0u64))
+        68u32 => regapi_get_tserver_version(state, a.arg(0u64), a.arg(1u64))
+        71u32 => bool_to_rax(WIN32_FALSE) // RegIsMachineInHelpMode
+        72u32 => regapi_is_machine_policy_allow_help(a.arg(0u64))
+        73u32 => bool_to_rax(WIN32_FALSE) // RegIsTServer
+        75u32 => regapi_open_server(mut state, a.arg(0u64), false)
+        76u32 => regapi_open_server(mut state, a.arg(0u64), true)
+        85u32 => regapi_query_oem_id(a.arg(0u64), a.u32(1u64))
+        100u32 => regapi_ws_access_check(state, a.arg(0u64))
+        101u32 => regapi_ws_create(mut state, a.arg(0u64), a.arg(1u64), a.i32(2u64), false)
+        102u32 => regapi_ws_create(mut state, a.arg(0u64), a.arg(1u64), a.i32(2u64), true)
+        103u32 => regapi_ws_delete(mut state, a.arg(0u64), a.arg(1u64), false)
+        104u32 => regapi_ws_delete(mut state, a.arg(0u64), a.arg(1u64), true)
+        105u32 => regapi_ws_enumerate(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), false)
+        106u32 => regapi_ws_enumerate(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), true)
+        107u32 => regapi_ws_query(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.u32(5u64), false)
+        109u32 | 114u32 => regapi_ws_query(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), a.u32(5u64), true)
+        110u32 => regapi_ws_query_num_w(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        113u32 => regapi_ws_query_value_w(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.u32(4u64), a.arg(5u64))
+        115u32 => regapi_ws_set_num_w(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64))
+        51u32 | 52u32 | 53u32 | 54u32 | 77u32 | 78u32 | 79u32 | 80u32 | 92u32 | 93u32 | 94u32 | 95u32 => {
+            regapi_err(ERROR_CALL_NOT_IMPLEMENTED)
+        }
+        55u32 | 56u32 | 81u32 | 82u32 | 96u32 | 97u32 => regapi_err(ERROR_NO_MORE_ITEMS)
+        57u32 | 58u32 | 62u32 | 63u32 | 83u32 | 84u32 | 86u32 | 89u32 | 98u32 | 99u32 => {
+            regapi_err(ERROR_FILE_NOT_FOUND)
+        }
+        _ => regapi_err(ERROR_NOT_SUPPORTED) // 60,61,66,67,69,70,74,87,88,90,91,108,111,112,116,117,118
+    }
+}
+
+priv fn dispatch_sfc(id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        120u32 | 127u32 | 128u32 => ERROR_CALL_NOT_IMPLEMENTED.to_u64() // #1, #8, #9 (no LastError)
+        121u32 | 122u32 | 123u32 | 124u32 | 125u32 | 126u32 => 0u64 // #2..#7 (no LastError)
+        129u32 | 130u32 => sfc_restore_point(a.arg(0u64), 80u64, a.arg(1u64))
+        131u32 => sfc_restore_point(a.arg(0u64), 528u64, a.arg(1u64))
+        132u32 => sfc_get_next_protected_file(a.arg(0u64), a.arg(1u64))
+        133u32 => sfc_is_file_protected(a.arg(0u64), a.arg(1u64))
+        _ => sfc_is_key_protected(a.arg(0u64), a.arg(1u64), a.u32(2u64))
+    }
+}
+
+priv fn dispatch_updspapi(mut state: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        135u32 => updsp_close_file_queue(mut state, a.arg(0u64))
+        136u32 => updsp_close_inf(mut state, a.arg(0u64))
+        137u32 | 138u32 => bool_to_rax(updsp_commit_file_queue(mut state, a.arg(1u64)))
+        139u32 | 140u32 | 145u32 | 146u32 => DPROMPT_SKIPFILE.to_u64()
+        141u32 => updsp_decompress_or_copy(a.arg(0u64), a.arg(1u64), a.arg(2u64), false)
+        142u32 => updsp_decompress_or_copy(a.arg(0u64), a.arg(1u64), a.arg(2u64), true)
+        143u32 | 144u32 => 1u64 // FILEOP_DOIT
+        147u32 => updsp_enum_inf_sections(state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), false)
+        148u32 => updsp_enum_inf_sections(state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), true)
+        149u32 => updsp_find_first_line(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), false)
+        150u32 => updsp_find_first_line(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), true)
+        151u32 => updsp_find_next_line(state, a.arg(0u64), a.arg(1u64))
+        152u32 => updsp_find_next_match_line(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), false)
+        153u32 => updsp_find_next_match_line(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), true)
+        154u32 => updsp_get_binary_field(state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64))
+        155u32 => updsp_get_field_count(state, a.arg(0u64))
+        156u32 => updsp_get_comp_info(mut state, a, false)
+        157u32 => bool_to_rax(updsp_get_comp_info_ex(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), false))
+        158u32 => bool_to_rax(updsp_get_comp_info_ex(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64), true))
+        159u32 => updsp_get_comp_info(mut state, a, true)
+        160u32 => updsp_get_int_field(state, a.arg(0u64), a.u32(1u64), a.arg(2u64))
+        161u32 => updsp_get_line_by_index(state, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), false)
+        162u32 => updsp_get_line_by_index(state, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), true)
+        163u32 => updsp_get_line_count(state, a.arg(0u64), a.arg(1u64), false)
+        164u32 => updsp_get_line_count(state, a.arg(0u64), a.arg(1u64), true)
+        165u32 => updsp_get_line_text(state, a, false)
+        166u32 => updsp_get_line_text(state, a, true)
+        167u32 => updsp_get_multisz_field(state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), false)
+        168u32 => updsp_get_multisz_field(state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), true)
+        169u32 => updsp_get_source_file_location(state, a, false)
+        170u32 => updsp_get_source_file_location(state, a, true)
+        171u32 => updsp_get_source_info(state, a, false)
+        172u32 => updsp_get_source_info(state, a, true)
+        173u32 => updsp_get_string_field(state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), false)
+        174u32 => updsp_get_string_field(state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.u32(3u64), a.arg(4u64), true)
+        175u32 => updsp_get_target_path(state, a, false)
+        176u32 => updsp_get_target_path(state, a, true)
+        177u32 | 178u32 => updsp_init_default_cb(mut state, a.arg(0u64))
+        179u32 => bool_to_rax(updsp_queue_copy_section(mut state, a.arg(2u64), a.arg(4u64), a.arg(0u64), a.arg(3u64), false))
+        180u32 => bool_to_rax(updsp_queue_copy_section(mut state, a.arg(2u64), a.arg(4u64), a.arg(0u64), a.arg(3u64), true))
+        181u32 => updsp_install_from_inf_section(mut state, a.arg(1u64), a.arg(2u64), a.arg(5u64), false)
+        182u32 => updsp_install_from_inf_section(mut state, a.arg(1u64), a.arg(2u64), a.arg(5u64), true)
+        183u32 => updsp_iterate_cabinet(a.arg(0u64), false)
+        184u32 => updsp_iterate_cabinet(a.arg(0u64), true)
+        185u32 => updsp_open_append_inf(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), false)
+        186u32 => updsp_open_append_inf(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), true)
+        187u32 => updsp_open_file_queue(mut state)
+        188u32 => updsp_open_inf(mut state, a.arg(0u64), a.arg(3u64), false)
+        189u32 => updsp_open_inf(mut state, a.arg(0u64), a.arg(3u64), true)
+        190u32 | 191u32 => DPROMPT_CANCEL.to_u64()
+        192u32 => updsp_queue_copy(mut state, a, false)
+        193u32 => bool_to_rax(updsp_queue_copy_section(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(4u64), false))
+        194u32 => bool_to_rax(updsp_queue_copy_section(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(4u64), true))
+        195u32 => updsp_queue_copy(mut state, a, true)
+        196u32 => updsp_queue_delete(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), false)
+        197u32 => bool_to_rax(updsp_queue_delete_section(mut state, a.arg(0u64), a.arg(1u64), a.arg(3u64), false))
+        198u32 => bool_to_rax(updsp_queue_delete_section(mut state, a.arg(0u64), a.arg(1u64), a.arg(3u64), true))
+        199u32 => updsp_queue_delete(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), true)
+        200u32 | 201u32 => updsp_scan_file_queue(state, a.arg(0u64), a.arg(5u64))
+        202u32 => updsp_set_directory_id(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), false)
+        203u32 => updsp_set_directory_id(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), true)
+        204u32 | 205u32 => updsp_set_dynamic_string(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), false)
+        206u32 | 207u32 => updsp_set_dynamic_string(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), true)
+        208u32 => updsp_st_add_ex(mut state, a.arg(0u64), a.arg(1u64), a.u32(2u64), 0u64, 0u32)
+        209u32 => updsp_st_add_ex(mut state, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64))
+        210u32 => updsp_st_destroy(mut state, a.arg(0u64))
+        211u32 => updsp_st_enum(state, a.arg(0u64))
+        212u32 => updsp_st_init_ex(mut state, 0u32)
+        213u32 => updsp_st_init_ex(mut state, a.u32(0u64))
+        214u32 => updsp_st_lookup_ex(state, a.arg(0u64), a.arg(1u64), a.u32(2u64), 0u64, 0u32)
+        215u32 => updsp_st_lookup_ex(state, a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64))
+        _ => updsp_term_default_cb(mut state, a.arg(0u64))
+    }
+}
+
+priv fn dispatch_userenv(mut state: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        217u32 => userenv_shortcut_create(a)
+        218u32 => userenv_enter_critical_policy_section(mut state, a.i32(0u64))
+        219u32 => userenv_get_applied_gpo_list_w(a.u32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))
+        220u32 => userenv_get_profile_type(a.arg(0u64))
+        221u32 => userenv_leave_critical_policy_section(mut state, a.arg(0u64))
+        222u32 => userenv_register_gp_notification(mut state, a.arg(0u64), a.i32(1u64))
+        _ => userenv_unregister_gp_notification(mut state, a.arg(0u64))
+    }
+}
+
+priv fn dispatch_utildll(mut state: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        224u32 | 245u32 | 246u32 | 259u32 => ERROR_SUCCESS.to_u64()
+        225u32 => util_cached_get_user_from_sid(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        226u32 => util_calculate_diff_time(a.arg(0u64), a.arg(1u64))
+        227u32 => util_calculate_elapsed_time(a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        228u32 => util_compare_elapsed_time(a.arg(0u64), a.arg(1u64))
+        229u32 | 243u32 | 251u32 => ERROR_NOT_SUPPORTED.to_u64()
+        230u32 => OsAdmin1Host.net_get_any_dc_name(a.arg(0u64), a.arg(1u64), a.arg(2u64)).to_u64()
+        231u32 => util_current_date_time_string(a.arg(0u64), a.u32(1u64))
+        232u32 => util_date_time_string(a.arg(0u64), a.arg(1u64), a.u32(2u64))
+        233u32 => util_elapsed_time_string(a.arg(0u64), a.i32(1u64), a.arg(2u64), a.u32(3u64))
+        234u32 => util_enumerate_multi_user_servers(a.arg(1u64), a.arg(2u64))
+        235u32 => util_form_decorated_async_device_name(a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32(3u64))
+        236u32 => util_get_associated_port_name(a.arg(0u64), a.arg(1u64), a.u32(2u64))
+        237u32 => util_get_system_message_a(a.u32(0u64), a.arg(1u64), a.u32(2u64))
+        238u32 => util_get_system_message_w(a.u32(0u64), a.arg(1u64), a.u32(2u64))
+        239u32 => util_static_str(mut state, UTIL_STR_UNKNOWN)
+        240u32 => util_get_user_from_sid(a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        241u32 => bool_to_rax(WIN32_FALSE)
+        242u32 => util_init_anon_compare_list(a.arg(0u64))
+        244u32 => util_is_part_of_domain(a.arg(0u64))
+        247u32 => util_parse_decorated_async_device_name(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64))
+        248u32 => util_query_current_winstation(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64))
+        249u32 | 250u32 => ERROR_FILE_NOT_FOUND.to_u64()
+        252u32 => util_standard_error_message(a.arg(0u64), a.u32(1u64))
+        253u32 => util_str_async_connect_state(mut state, a.u32(0u64), a.i32(1u64))
+        254u32 => util_str_connect_state(mut state, a.u32(0u64), a.i32(1u64))
+        255u32 => util_str_process_state(mut state, a.u32(0u64))
+        256u32 => util_str_sd_class(mut state, a.u32(0u64))
+        257u32 => util_str_system_wait_reason(mut state, a.u32(0u64))
+        _ => bool_to_rax(WIN32_TRUE) // 258 TestUserForAdmin
+    }
+}
+
+priv fn dispatch_winsta(mut state: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        260u32 => winsta_logon_id_from_name(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), false)
+        261u32 => winsta_logon_id_from_name(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), true)
+        262u32 => winsta_lic_close(mut state, a.arg(0u64))
+        263u32 => winsta_lic_deactivate(mut state, a.arg(0u64))
+        264u32 => winsta_lic_free_policy_info(mut state, a.arg(0u64))
+        265u32 => winsta_lic_get_available_ids(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        266u32 => winsta_lic_get_policy(state, a.arg(0u64), a.arg(1u64))
+        267u32 => winsta_lic_get_policy_info(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64), false)
+        268u32 => winsta_lic_get_policy_info(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64), true)
+        269u32 => winsta_lic_change_residency(mut state, a.arg(0u64), a.u32(1u64), true)
+        270u32 => winsta_lic_open(mut state, a.arg(0u64), false)
+        271u32 => winsta_lic_open(mut state, a.arg(0u64), true)
+        272u32 => winsta_lic_set_policy(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64))
+        273u32 => winsta_lic_change_residency(mut state, a.arg(0u64), a.u32(1u64), false)
+        274u32 => winsta_broadcast_system_message(state, a)
+        275u32 => winsta_check_loopback(state, a.arg(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64))
+        276u32 => winsta_close_server(mut state, a.arg(0u64))
+        277u32 | 278u32 | 279u32 | 303u32 | 304u32 | 305u32 | 308u32 | 309u32 | 315u32 => {
+            winsta_unsupported(state, a.arg(0u64), ERROR_NOT_SUPPORTED)
+        }
+        280u32 => winsta_enumerate(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), false)
+        281u32 => winsta_enumerate_processes(mut state, a.arg(0u64), a.arg(1u64))
+        282u32 => winsta_enumerate(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64), true)
+        283u32 => winsta_enumerate_indexed(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), false)
+        284u32 => winsta_enumerate_indexed(state, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64), true)
+        285u32 => winsta_free_memory(mut state, a.arg(1u64))
+        286u32 => winsta_free_memory(mut state, a.arg(0u64))
+        287u32 => winsta_get_all_processes(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), a.arg(3u64))
+        288u32 => winsta_get_lan_adapter_name(mut state, a, false)
+        289u32 => winsta_get_lan_adapter_name(mut state, a, true)
+        290u32 => winsta_get_process_sid(state, a.arg(0u64), a.u32(1u64), a.arg(3u64), a.arg(4u64))
+        291u32 => winsta_get_termsrv_counters(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64))
+        292u32 => winsta_is_help_assistant(state, a.arg(0u64), a.u32(1u64))
+        293u32 => winsta_name_from_logon_id(state, a.arg(0u64), a.u32(1u64), a.arg(2u64), false)
+        294u32 => winsta_name_from_logon_id(state, a.arg(0u64), a.u32(1u64), a.arg(2u64), true)
+        295u32 => winsta_open_server(mut state, a.arg(0u64), false)
+        296u32 => winsta_open_server(mut state, a.arg(0u64), true)
+        297u32 => winsta_query_information(mut state, a.arg(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64), a.arg(5u64), false)
+        298u32 => winsta_query_information(mut state, a.arg(0u64), a.u32(1u64), a.u32(2u64), a.arg(3u64), a.u32(4u64), a.arg(5u64), true)
+        299u32 => winsta_query_update_required(state, a.arg(0u64), a.arg(1u64))
+        300u32 => winsta_register_console_notif(mut state, a.arg(0u64), a.arg(1u64), a.u32(2u64))
+        301u32 => winsta_rename(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), false)
+        302u32 => winsta_rename(mut state, a.arg(0u64), a.u32(1u64), a.arg(2u64), true)
+        306u32 => winsta_send_window_message(state, a)
+        307u32 => winsta_server_ping(state, a.arg(0u64))
+        310u32 => winsta_shadow(mut state, a)
+        311u32 => winsta_shadow_stop(mut state, a.arg(0u64), a.u32(1u64))
+        312u32 | 313u32 => winsta_unsupported(state, a.arg(0u64), ERROR_ACCESS_DENIED)
+        314u32 => winsta_unregister_console_notif(mut state, a.arg(0u64), a.arg(1u64))
+        316u32 => winsta_wait_system_event(state, a.arg(0u64), a.arg(2u64))
+        317u32 => winsta_notify_logoff(mut state)
+        318u32 => winsta_notify_logon(mut state, a)
+        319u32 => winsta_update_settings(mut state, a.arg(0u64), 0u32)
+        320u32 => winsta_shadow_target(mut state, a)
+        321u32 => winsta_update_settings(mut state, a.arg(0u64), a.u32(1u64))
+        _ => winsta_update_user_config(mut state, a.arg(0u64)) // 322
+    }
+}
+
+priv fn dispatch_wow_and_wuapi(mut state: OsAdmin1State, id: u32, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    match id {
+        // wow32.dll (323..340)
+        323u32 => wow32_callback16()
+        324u32 => wow32_callback16_ex(a.arg(4u64))
+        325u32 | 339u32 => { OsAdmin1Host.yield_thread(); 0u64 }
+        326u32 => wow32_get_descriptor(state, a.u32(0u64), a.arg(1u64))
+        327u32 | 328u32 => wow32_get_vdm_pointer(state, a.u32(0u64), a.u32(1u64), a.i32(2u64))
+        329u32 => 0u64
+        330u32 => wow32_global_alloc16(mut state, a.u32(1u64)).to_u64()
+        331u32 => wow32_global_alloc_lock16(mut state, a.u32(1u64), a.arg(2u64))
+        332u32 => wow32_global_free16(mut state, a.u16(0u64)).to_u64()
+        333u32 => wow32_global_lock16(mut state, a.u16(0u64)).to_u64()
+        334u32 => wow32_global_lock_size16(mut state, a.u16(0u64), a.arg(1u64))
+        335u32 => bool_to_rax(wow32_global_unlock16(mut state, a.u16(0u64)))
+        336u32 => wow32_global_unlock_free16(mut state, a.u32(0u64))
+        337u32 => wow32_handle16(mut state, a.arg(0u64), a.u32(1u64))
+        338u32 => wow32_handle32(state, a.u16(0u64), a.u32(1u64))
+        // wow64cpu.dll (340..364)
+        340u32 | 353u32 => { OsAdmin1Host.flush_instruction_cache(a.arg(0u64), a.arg(1u64)); 0u64 }
+        341u32 => if ensure_ro_page(mut state) { state.ro_page_va + RO_OFF_BOP_THUNK } else { 0u64 }
+        342u32 | 354u32 => wow64cpu_get_context(state, a.arg(0u64), a.arg(3u64))
+        343u32 => if OsAdmin1Host.is_processor_feature_present(a.u32(0u64)) { 1u64 } else { 0u64 }
+        344u32 | 355u32 => { state.wow64cpu_init = true; ntstatus_to_rax(STATUS_SUCCESS) }
+        345u32 | 356u32 => { state.wow64cpu_init = false; 0u64 }
+        346u32 | 357u32 => wow64cpu_reset_to_consistent_state(mut state, a.arg(0u64))
+        347u32 | 358u32 => wow64cpu_set_context(mut state, a.arg(0u64), a.arg(3u64))
+        348u32 | 359u32 => { let _ = wow64cpu_thread_init(mut state); 0u64 }
+        349u32 | 360u32 => wow64cpu_suspend_local_thread(a.arg(0u64), a.arg(3u64))
+        350u32 | 361u32 => wow64cpu_thread_init(mut state)
+        351u32 | 362u32 => wow64cpu_thread_term(mut state, a.arg(0u64))
+        352u32 => ntstatus_to_rax(if a.u32(0u64) != 0u32 { STATUS_NOT_SUPPORTED } else { STATUS_SUCCESS })
+        363u32 => 0u64 // __wine_get_unix_opcode
+        // wow64win.dll (364)
+        364u32 => wow64win_call(a.u32(0u64), a.arg(1u64))
+        // wuapi.dll (365..369)
+        365u32 => wuapi_dll_can_unload_now(state)
+        366u32 => wuapi_dll_get_class_object(mut state, a.arg(0u64), a.arg(1u64), a.arg(2u64))
+        367u32 | 368u32 => hresult_to_rax(S_OK)
+        // xtajit64.dll (369..397)
+        369u32 | 370u32 | 384u32 => { OsAdmin1Host.flush_instruction_cache(a.arg(0u64), a.arg(1u64)); 0u64 }
+        371u32 => xtajit_get_context(mut state, a.arg(0u64), a.arg(3u64))
+        372u32 => {
+            let f = a.u32(0u64)
+            if f < 64u32 && (X86_64_FEATURES & (1u64 << f.to_u64())) != 0u64 { 1u64 } else { 0u64 }
+        }
+        373u32 => xtajit_notify_memory_dirty(mut state, a.arg(0u64), a.arg(1u64))
+        374u32 | 387u32 => {
+            if a.i32(3u64) != 0i32 && a.i32(4u64) >= 0i32 && a.arg(0u64) != 0u64 && a.arg(1u64) > 0u64 {
+                OsAdmin1Host.flush_instruction_cache(a.arg(0u64), a.arg(1u64))
+            }
+            0u64
+        }
+        375u32 | 388u32 => {
+            if a.i32(3u64) != 0i32 && a.i32(4u64) >= 0i32 && (a.u32(2u64) & PAGE_EXECUTE_MASK) != 0u32
+                && a.arg(0u64) != 0u64 && a.arg(1u64) > 0u64
+            {
+                OsAdmin1Host.flush_instruction_cache(a.arg(0u64), a.arg(1u64))
+            }
+            0u64
+        }
+        376u32 => {
+            if a.i32(3u64) != 0i32 && a.i32(4u64) >= 0i32 && a.arg(1u64) != 0u64 && a.arg(2u64) > 0u64 {
+                OsAdmin1Host.flush_instruction_cache(a.arg(1u64), a.arg(2u64))
+            }
+            0u64
+        }
+        377u32 | 390u32 => { state.xtajit_init = true; ntstatus_to_rax(STATUS_SUCCESS) }
+        378u32 => xtajit_set_context(mut state, a.arg(0u64), a.arg(3u64))
+        379u32 | 381u32 | 382u32 | 383u32 | 393u32 => xtajit_unimpl_sim()
+        380u32 | 394u32 => xtajit_thread_init(mut state)
+        385u32 => {
+            if (a.u32(5u64) & PAGE_EXECUTE_MASK) != 0u32 && a.arg(1u64) != 0u64 && a.arg(3u64) > 0u64 {
+                OsAdmin1Host.flush_instruction_cache(a.arg(1u64), a.arg(3u64))
+            }
+            ntstatus_to_rax(STATUS_SUCCESS)
+        }
+        386u32 => {
+            if a.i32(4u64) != 0i32 && a.i32(5u64) >= 0i32 && (a.u32(3u64) & PAGE_EXECUTE_MASK) != 0u32
+                && a.arg(0u64) != 0u64 && a.arg(1u64) > 0u64
+            {
+                OsAdmin1Host.flush_instruction_cache(a.arg(0u64), a.arg(1u64))
+            }
+            0u64
+        }
+        389u32 => 0u64
+        391u32 => { state.xtajit_init = false; 0u64 }
+        392u32 => xtajit_reset_to_consistent_state(a.arg(1u64))
+        395u32 => xtajit_thread_term(mut state, a.arg(0u64))
+        _ => xtajit_update_processor_info(a.arg(0u64)) // 396
+    }
+}
+
+priv fn dispatch_primary(mut state: OsAdmin1State, id: u32, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    let rax: u64 = if id < 4u32 {
+        dispatch_apiset(mut state, id, a)
+    } else if id < 26u32 {
+        dispatch_mstask(mut state, id, a)
+    } else if id < 33u32 {
+        dispatch_pidgen(id, a)
+    } else if id < 50u32 {
+        dispatch_profapi(mut state, id, a)
+    } else if id < 119u32 {
+        dispatch_regapi(mut state, id, a)
+    } else if id == 119u32 {
+        schedsvc_service_main(mut state, a.u32(0u64), a.arg(1u64))
+    } else if id < 135u32 {
+        dispatch_sfc(id, a)
+    } else if id < 217u32 {
+        dispatch_updspapi(mut state, id, a)
+    } else if id < 224u32 {
+        dispatch_userenv(mut state, id, a)
+    } else if id < 260u32 {
+        dispatch_utildll(mut state, id, a)
+    } else if id < 323u32 {
+        dispatch_winsta(mut state, id, a)
+    } else {
+        dispatch_wow_and_wuapi(mut state, id, a)
+    }
+    .Some(rax)
+}
+
+/// Dispatch a synthetic token VA relative to `(base, stride)` (or an internal
+/// `wow64win` thunk / COM vtable token) using the caller's `OsAdmin1Host` layer.
+pub fn dispatch_va_at_with_host(
+    mut state: OsAdmin1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_primary(mut state, id, args)
+    }
+    if is_wow64win_thunk_va(va) {
+        let slot = (va - WOW64WIN_THUNK_BASE) / DISPATCH_STRIDE
+        return .Some(dispatch_wow64win_thunk(slot, args.arg(0u64)))
+    }
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return dispatch_com_vtable(mut state, slot, args)
+    }
+    .None
+}
+
+/// Dispatch a synthetic token VA at default `(DISPATCH_BASE, DISPATCH_STRIDE)`
+/// (or internal `wow64win` / COM vtable token) with the active `OsAdmin1Host`.
+pub fn dispatch_va_with_host(
+    mut state: OsAdmin1State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, va, args)
+}
+
+/// Dispatch a synthetic token VA relative to `(base, stride)` under fail-closed
+/// `OsAdmin1Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: OsAdmin1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin1Host.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, args)
+    }
+}
+
+/// Dispatch a synthetic token VA at default `(DISPATCH_BASE, DISPATCH_STRIDE)`
+/// under fail-closed `OsAdmin1Host.Unavailable`.
+pub fn dispatch_va(
+    mut state: OsAdmin1State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin1Host.Unavailable } {
+        dispatch_va_with_host(mut state, va, args)
+    }
+}
+
+/// Dispatch a primary export by dense ID (`0..397`) with the active `OsAdmin1Host`.
+pub fn dispatch_by_id_with_host(
+    mut state: OsAdmin1State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    dispatch_primary(mut state, id, args)
+}
+
+/// Dispatch a primary export by dense ID (`0..397`) under `OsAdmin1Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: OsAdmin1State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin1Host.Unavailable } {
+        dispatch_primary(mut state, id, args)
+    }
+}
+
+/// Dispatch a non-ordinal-only primary export by `(dll, name)` with `OsAdmin1Host`.
+pub fn dispatch_by_dll_and_name_with_host(
+    mut state: OsAdmin1State,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_by_dll_name(dll, name) else { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
+/// Dispatch a non-ordinal-only primary export by `(dll, name)` under `OsAdmin1Host.Unavailable`.
+pub fn dispatch_by_dll_and_name(
+    mut state: OsAdmin1State,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin1Host.Unavailable } {
+        dispatch_by_dll_and_name_with_host(mut state, dll, name, args)
+    }
+}
+
+/// Dispatch `va` directly against a Win64 `Context` (`HostCall` stack offset
+/// `0x20`), writing the return value into `ctx.gpr[RAX]` on match.
+pub fn dispatch_context_with_host(
+    mut state: OsAdmin1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    let args = Win64Args.from_context(ctx)
+    if dispatch_va_with_host(mut state, va, args) is .Some(rax) {
+        ctx.gpr[win32_abi_core.RAX] = rax
+        true
+    } else {
+        false
+    }
+}
+
+/// Dispatch `va` directly against a Win64 `Context` under `OsAdmin1Host.Unavailable`.
+pub fn dispatch_context(
+    mut state: OsAdmin1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { OsAdmin1Host.Unavailable } {
+        dispatch_context_with_host(mut state, va, mut ctx)
+    }
+}

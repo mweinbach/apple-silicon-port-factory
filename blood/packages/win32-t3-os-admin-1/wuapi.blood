@@ -1,0 +1,1272 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wuapi.rs
+// (Ported from Wine 11.23 dlls/wuapi/ and include/wuapi.idl; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `wuapi.dll` (4 DLL exports + 12 COM interfaces across 177 vtable slots
+/// starting at `COM_VTABLE_BASE + 82 * 16`).
+namespace win32_t3_os_admin_1
+
+priv const VARIANT_TRUE_U16: u16 = 0xFFFFu16
+priv const VARIANT_FALSE_U16: u16 = 0u16
+priv const VT_I4: u16 = 3u16
+priv const VT_BSTR: u16 = 8u16
+priv const WU_DP_NORMAL: i32 = 2i32
+priv const WU_SS_DEFAULT: i32 = 0i32
+priv const WU_AUNL_DISABLED: i32 = 1i32
+priv const WU_ORC_SUCCEEDED: i32 = 2i32
+
+priv const CLSID_AUTOMATIC_UPDATES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xBFE1_8E9Cu32, data2: 0x6D87u16, data3: 0x4450u16
+    data4: [0xB3u8, 0x7Cu8, 0xE0u8, 0x2Fu8, 0x0Bu8, 0x37u8, 0x38u8, 0x03u8]
+}
+priv const CLSID_UPDATE_INSTALLER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD2E0_FE7Fu32, data2: 0xD23Eu16, data3: 0x48E1u16
+    data4: [0x93u8, 0xC0u8, 0x6Fu8, 0xA8u8, 0xCCu8, 0x34u8, 0x64u8, 0x74u8]
+}
+priv const CLSID_UPDATE_SESSION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4CB4_3D7Fu32, data2: 0x7EEEu16, data3: 0x4906u16
+    data4: [0x86u8, 0x98u8, 0x60u8, 0xDAu8, 0x1Cu8, 0x38u8, 0xF2u8, 0xFEu8]
+}
+priv const CLSID_SYSTEM_INFORMATION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC01B_9BA0u32, data2: 0xBEA7u16, data3: 0x41BAu16
+    data4: [0xB6u8, 0x04u8, 0xD0u8, 0xA3u8, 0x6Fu8, 0x46u8, 0x91u8, 0x33u8]
+}
+priv const CLSID_WINDOWS_UPDATE_AGENT_INFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC2E8_8C2Fu32, data2: 0x6F5Bu16, data3: 0x4AAAu16
+    data4: [0x89u8, 0x4Bu8, 0x55u8, 0xC8u8, 0x47u8, 0xADu8, 0x3Au8, 0x2Du8]
+}
+
+priv const IID_IAUTOMATIC_UPDATES_SETTINGS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2EE4_8F22u32, data2: 0xAF3Cu16, data3: 0x405Fu16
+    data4: [0x89u8, 0x70u8, 0xF7u8, 0x1Bu8, 0xE1u8, 0x2Eu8, 0xE9u8, 0xA2u8]
+}
+priv const IID_IAUTOMATIC_UPDATES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6734_25BFu32, data2: 0xC082u16, data3: 0x4C7Cu16
+    data4: [0xBDu8, 0xFDu8, 0x56u8, 0x94u8, 0x64u8, 0xB8u8, 0xE0u8, 0xCEu8]
+}
+priv const IID_IUPDATE_SESSION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8168_58A4u32, data2: 0x260Du16, data3: 0x4260u16
+    data4: [0x93u8, 0x3Au8, 0x25u8, 0x85u8, 0xF1u8, 0xABu8, 0xC7u8, 0x6Bu8]
+}
+priv const IID_ICATEGORY_COLLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x3A56_BFB8u32, data2: 0x576Cu16, data3: 0x43F7u16
+    data4: [0x93u8, 0x35u8, 0xFEu8, 0x48u8, 0x38u8, 0xFDu8, 0x7Eu8, 0x37u8]
+}
+priv const IID_IUPDATE_EXCEPTION_COLLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5036_26A3u32, data2: 0x8E14u16, data3: 0x4729u16
+    data4: [0x93u8, 0x55u8, 0x0Fu8, 0xE6u8, 0x64u8, 0xBDu8, 0x23u8, 0x21u8]
+}
+priv const IID_IUPDATE_COLLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x07F7_438Cu32, data2: 0x7709u16, data3: 0x4CA5u16
+    data4: [0xB5u8, 0x18u8, 0x91u8, 0x27u8, 0x92u8, 0x88u8, 0x13u8, 0x4Eu8]
+}
+priv const IID_ISEARCH_RESULT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD40C_FF62u32, data2: 0xE08Cu16, data3: 0x4498u16
+    data4: [0x94u8, 0x1Au8, 0x01u8, 0xE2u8, 0x5Fu8, 0x0Fu8, 0xD3u8, 0x3Cu8]
+}
+priv const IID_IUPDATE_HISTORY_ENTRY_COLLECTION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA7F0_4F3Cu32, data2: 0xA290u16, data3: 0x435Bu16
+    data4: [0xAAu8, 0xDFu8, 0xA1u8, 0x16u8, 0xC3u8, 0x35u8, 0x7Au8, 0x5Cu8]
+}
+priv const IID_IUPDATE_SEARCHER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8F45_ABF1u32, data2: 0xF9AEu16, data3: 0x4B95u16
+    data4: [0xA9u8, 0x33u8, 0xF0u8, 0xF6u8, 0x6Eu8, 0x50u8, 0x56u8, 0xEAu8]
+}
+priv const IID_IUPDATE_DOWNLOADER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x68F1_C6F9u32, data2: 0x7ECCu16, data3: 0x4666u16
+    data4: [0xA4u8, 0x64u8, 0x24u8, 0x7Fu8, 0xE1u8, 0x24u8, 0x96u8, 0xC3u8]
+}
+priv const IID_IUPDATE_INSTALLER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7B92_9C68u32, data2: 0xCCDCu16, data3: 0x4226u16
+    data4: [0x96u8, 0xB1u8, 0x87u8, 0x24u8, 0x60u8, 0x0Bu8, 0x54u8, 0xC2u8]
+}
+priv const IID_ISYSTEM_INFORMATION: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xADE8_7BF7u32, data2: 0x7B56u16, data3: 0x4275u16
+    data4: [0x8Fu8, 0xABu8, 0xB9u8, 0xB0u8, 0xE5u8, 0x91u8, 0x84u8, 0x4Bu8]
+}
+priv const IID_IWINDOWS_UPDATE_AGENT_INFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8571_3FA1u32, data2: 0x7796u16, data3: 0x4FA2u16
+    data4: [0xBEu8, 0x3Bu8, 0xE2u8, 0xD6u8, 0x12u8, 0x4Du8, 0xD3u8, 0x73u8]
+}
+
+@derive(Copy, Eq)
+priv enum WuClass {
+    UpdateSession
+    AutomaticUpdates
+    SystemInformation
+    UpdateInstaller
+    AgentInfo
+}
+
+@derive(Copy, Eq)
+priv struct WuCf {
+    refs: u32
+    kind: WuClass
+}
+
+@derive(Copy, Eq)
+priv struct WuColl {
+    refs: u32
+    iid: port_bytes.Guid
+}
+
+priv struct WuSearcher {
+    refs: u32
+    can_upgrade: u16
+    client_app_id: str
+    include_superseded: u16
+    server_selection: i32
+    online: u16
+    service_id: str
+}
+
+priv struct WuDownloader {
+    refs: u32
+    client_app_id: str
+    is_forced: u16
+    priority: i32
+    updates: u64
+}
+
+priv struct WuInstaller {
+    refs: u32
+    client_app_id: str
+    is_forced: u16
+    parent_hwnd: u64
+    parent_window: u64
+    updates: u64
+    allow_source_prompts: u16
+}
+
+priv struct WuSession {
+    refs: u32
+    client_app_id: str
+    web_proxy: u64
+}
+
+@derive(Copy, Eq)
+priv struct WuAuSettings {
+    refs: u32
+    notification_level: i32
+    scheduled_day: i32
+    scheduled_time: i32
+}
+
+@derive(Copy, Eq)
+priv struct WuAu {
+    refs: u32
+    paused: bool
+}
+
+priv struct WuApiState {
+    active_objects: u32
+    server_locks: u32
+    cfs: Map<u64, WuCf>
+    colls: Map<u64, WuColl>
+    search_results: Map<u64, u32>
+    searchers: Map<u64, WuSearcher>
+    downloaders: Map<u64, WuDownloader>
+    installers: Map<u64, WuInstaller>
+    sessions: Map<u64, WuSession>
+    sysinfos: Map<u64, u32>
+    au_settings: Map<u64, WuAuSettings>
+    aus: Map<u64, WuAu>
+    agent_infos: Map<u64, u32>
+}
+
+priv fn wuapi_state_empty() -> WuApiState {
+    WuApiState {
+        active_objects: 0u32
+        server_locks: 0u32
+        cfs: Map.new()
+        colls: Map.new()
+        search_results: Map.new()
+        searchers: Map.new()
+        downloaders: Map.new()
+        installers: Map.new()
+        sessions: Map.new()
+        sysinfos: Map.new()
+        au_settings: Map.new()
+        aus: Map.new()
+        agent_infos: Map.new()
+    }
+}
+
+priv fn wu_dec_active(mut state: OsAdmin1State) {
+    if state.wuapi.active_objects > 0u32 { state.wuapi.active_objects -= 1u32 }
+}
+
+priv fn wu_alloc_obj(mut state: OsAdmin1State, vt_slot: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_ro_page(mut state) { return 0u64 }
+    let vtbls: [u64; 1] = [vtbl_addr(state, vt_slot)]
+    let p = alloc_com_header(mut state, vtbls)
+    if p != 0u64 { state.wuapi.active_objects = wrap_add32(state.wuapi.active_objects, 1u32) }
+    p
+}
+
+priv fn wu_new_coll(mut state: OsAdmin1State, iid: port_bytes.Guid) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let slot = if iid == IID_IUPDATE_COLLECTION { VT_WU_UCOLL } else { VT_WU_ROCOLL }
+    let p = wu_alloc_obj(mut state, slot)
+    if p != 0u64 { state.wuapi.colls.insert(p, WuColl { refs: 1u32, iid }) }
+    p
+}
+
+priv fn wu_new_search_result(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = wu_alloc_obj(mut state, VT_WU_SR)
+    if p != 0u64 { state.wuapi.search_results.insert(p, 1u32) }
+    p
+}
+
+priv fn wu_new_searcher(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = wu_alloc_obj(mut state, VT_WU_SEARCHER)
+    if p != 0u64 {
+        state.wuapi.searchers.insert(
+            p,
+            WuSearcher {
+                refs: 1u32
+                can_upgrade: VARIANT_FALSE_U16
+                client_app_id: ""
+                include_superseded: VARIANT_FALSE_U16
+                server_selection: WU_SS_DEFAULT
+                online: VARIANT_FALSE_U16
+                service_id: ""
+            },
+        )
+    }
+    p
+}
+
+priv fn wu_new_downloader(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = wu_alloc_obj(mut state, VT_WU_DOWNLOADER)
+    if p != 0u64 {
+        state.wuapi.downloaders.insert(
+            p,
+            WuDownloader {
+                refs: 1u32
+                client_app_id: ""
+                is_forced: VARIANT_FALSE_U16
+                priority: WU_DP_NORMAL
+                updates: 0u64
+            },
+        )
+    }
+    p
+}
+
+priv fn wu_new_installer(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = wu_alloc_obj(mut state, VT_WU_INSTALLER)
+    if p != 0u64 {
+        state.wuapi.installers.insert(
+            p,
+            WuInstaller {
+                refs: 1u32
+                client_app_id: ""
+                is_forced: VARIANT_FALSE_U16
+                parent_hwnd: 0u64
+                parent_window: 0u64
+                updates: 0u64
+                allow_source_prompts: VARIANT_TRUE_U16
+            },
+        )
+    }
+    p
+}
+
+priv fn wu_new_session(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = wu_alloc_obj(mut state, VT_WU_SESSION)
+    if p != 0u64 {
+        state.wuapi.sessions.insert(p, WuSession { refs: 1u32, client_app_id: "", web_proxy: 0u64 })
+    }
+    p
+}
+
+priv fn wu_new_sysinfo(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = wu_alloc_obj(mut state, VT_WU_SYSINFO)
+    if p != 0u64 { state.wuapi.sysinfos.insert(p, 1u32) }
+    p
+}
+
+priv fn wu_new_au_settings(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = wu_alloc_obj(mut state, VT_WU_AUSETTINGS)
+    if p != 0u64 {
+        state.wuapi.au_settings.insert(
+            p,
+            WuAuSettings {
+                refs: 1u32
+                notification_level: WU_AUNL_DISABLED
+                scheduled_day: 0i32
+                scheduled_time: 3i32
+            },
+        )
+    }
+    p
+}
+
+priv fn wu_new_au(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = wu_alloc_obj(mut state, VT_WU_AU)
+    if p != 0u64 { state.wuapi.aus.insert(p, WuAu { refs: 1u32, paused: false }) }
+    p
+}
+
+priv fn wu_new_agent_info(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = wu_alloc_obj(mut state, VT_WU_AGENTINFO)
+    if p != 0u64 { state.wuapi.agent_infos.insert(p, 1u32) }
+    p
+}
+
+priv fn wu_iid_matches(riid_va: u64, primary: port_bytes.Guid, is_disp: bool) -> Result<bool, i32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(iid) = guest_read_guid(riid_va) else { return .Err(E_POINTER) }
+    .Ok(iid == IID_IUNKNOWN || iid == primary || (is_disp && iid == IID_IDISPATCH))
+}
+
+priv fn wu_disp_slot(m: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match m {
+        3u64 => {
+            let p = a.arg(1u64)
+            if p == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(p, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        4u64 => {
+            guest_wr_null_out(a.arg(3u64))
+            hresult_to_rax(E_NOTIMPL)
+        }
+        5u64 => {
+            let c_names = a.u32(3u64).to_u64()
+            let dispids = a.arg(5u64)
+            if dispids != 0u64 {
+                for i in 0u64..c_names { let _ = guest_wr_u32(dispids + i * 4u64, 0xFFFF_FFFFu32) }
+            }
+            hresult_to_rax(DISP_E_UNKNOWNNAME)
+        }
+        _ => hresult_to_rax(DISP_E_MEMBERNOTFOUND)
+    }
+}
+
+priv fn wu_wr_bstr(mut state: OsAdmin1State, retval: u64, text: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if retval == 0u64 { return hresult_to_rax(E_POINTER) }
+    let b = alloc_bstr_mem(mut state, text)
+    if b == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(retval, b)
+    hresult_to_rax(S_OK)
+}
+
+priv fn wu_wr_obj(retval: u64, obj: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if retval == 0u64 { return hresult_to_rax(E_POINTER) }
+    if obj == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(retval, obj)
+    hresult_to_rax(S_OK)
+}
+
+priv fn wu_dispatch_cf(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this = a.arg(0u64)
+    match m {
+        0u64 => {
+            let ppv = a.arg(2u64)
+            if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(ppv)
+            let .Some(cf) = state.wuapi.cfs.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            match wu_iid_matches(a.arg(1u64), IID_ICLASSFACTORY, false) {
+                .Ok(true) => {
+                    state.wuapi.cfs.insert(this, WuCf { refs: wrap_add32(cf.refs, 1u32), kind: cf.kind })
+                    let _ = guest_wr_u64(ppv, this)
+                    hresult_to_rax(S_OK)
+                }
+                .Ok(false) => hresult_to_rax(E_NOINTERFACE)
+                .Err(e) => hresult_to_rax(e)
+            }
+        }
+        1u64 => {
+            let .Some(cf) = state.wuapi.cfs.lookup(this) else { return 0u64 }
+            let next = wrap_add32(cf.refs, 1u32)
+            state.wuapi.cfs.insert(this, WuCf { refs: next, kind: cf.kind })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(cf) = state.wuapi.cfs.remove(this) else { return 0u64 }
+            if cf.refs <= 1u32 {
+                wu_dec_active(mut state)
+                priv_free(mut state, this)
+                0u64
+            } else {
+                let next = cf.refs - 1u32
+                state.wuapi.cfs.insert(this, WuCf { refs: next, kind: cf.kind })
+                next.to_u64()
+            }
+        }
+        3u64 => {
+            let outer = a.arg(1u64)
+            let riid = a.arg(2u64)
+            let ppv = a.arg(3u64)
+            if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(ppv)
+            if outer != 0u64 { return hresult_to_rax(CLASS_E_NOAGGREGATION) }
+            let .Some(cf) = state.wuapi.cfs.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let primary: port_bytes.Guid = match cf.kind {
+                .UpdateSession => IID_IUPDATE_SESSION
+                .AutomaticUpdates => IID_IAUTOMATIC_UPDATES
+                .SystemInformation => IID_ISYSTEM_INFORMATION
+                .UpdateInstaller => IID_IUPDATE_INSTALLER
+                .AgentInfo => IID_IWINDOWS_UPDATE_AGENT_INFO
+            }
+            match wu_iid_matches(riid, primary, true) {
+                .Ok(false) => return hresult_to_rax(E_NOINTERFACE)
+                .Err(e) => return hresult_to_rax(e)
+                .Ok(true) => {}
+            }
+            let obj: u64 = match cf.kind {
+                .UpdateSession => wu_new_session(mut state)
+                .AutomaticUpdates => wu_new_au(mut state)
+                .SystemInformation => wu_new_sysinfo(mut state)
+                .UpdateInstaller => wu_new_installer(mut state)
+                .AgentInfo => wu_new_agent_info(mut state)
+            }
+            wu_wr_obj(ppv, obj)
+        }
+        4u64 => {
+            if a.i32(1u64) != 0i32 {
+                state.wuapi.server_locks = wrap_add32(state.wuapi.server_locks, 1u32)
+            } else if state.wuapi.server_locks > 0u32 {
+                state.wuapi.server_locks -= 1u32
+            }
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wu_dispatch_coll(mut state: OsAdmin1State, m: u64, is_update: bool, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this = a.arg(0u64)
+    if m == 0u64 {
+        let ppv = a.arg(2u64)
+        if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+        guest_wr_null_out(ppv)
+        let .Some(c) = state.wuapi.colls.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+        match wu_iid_matches(a.arg(1u64), c.iid, true) {
+            .Ok(true) => {
+                state.wuapi.colls.insert(this, WuColl { refs: wrap_add32(c.refs, 1u32), iid: c.iid })
+                let _ = guest_wr_u64(ppv, this)
+                return hresult_to_rax(S_OK)
+            }
+            .Ok(false) => return hresult_to_rax(E_NOINTERFACE)
+            .Err(e) => return hresult_to_rax(e)
+        }
+    }
+    if m == 1u64 {
+        let .Some(c) = state.wuapi.colls.lookup(this) else { return 0u64 }
+        let next = wrap_add32(c.refs, 1u32)
+        state.wuapi.colls.insert(this, WuColl { refs: next, iid: c.iid })
+        return next.to_u64()
+    }
+    if m == 2u64 {
+        let .Some(c) = state.wuapi.colls.remove(this) else { return 0u64 }
+        if c.refs <= 1u32 { wu_dec_active(mut state); priv_free(mut state, this); return 0u64 }
+        let next = c.refs - 1u32
+        state.wuapi.colls.insert(this, WuColl { refs: next, iid: c.iid })
+        return next.to_u64()
+    }
+    if m >= 3u64 && m <= 6u64 { return wu_disp_slot(m, a) }
+    if !is_update {
+        match m {
+            7u64 => { guest_wr_null_out(a.arg(2u64)); hresult_to_rax(E_INVALIDARG) }
+            8u64 => { guest_wr_null_out(a.arg(1u64)); hresult_to_rax(E_NOTIMPL) }
+            9u64 => {
+                let p = a.arg(1u64)
+                if p == 0u64 { return hresult_to_rax(E_POINTER) }
+                let _ = guest_wr_u32(p, 0u32)
+                hresult_to_rax(S_OK)
+            }
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+    } else {
+        match m {
+            7u64 => { guest_wr_null_out(a.arg(2u64)); hresult_to_rax(E_INVALIDARG) }
+            8u64 => hresult_to_rax(E_NOTIMPL)
+            9u64 => { guest_wr_null_out(a.arg(1u64)); hresult_to_rax(E_NOTIMPL) }
+            10u64 => {
+                let p = a.arg(1u64)
+                if p == 0u64 { return hresult_to_rax(E_POINTER) }
+                let _ = guest_wr_u32(p, 0u32)
+                hresult_to_rax(S_OK)
+            }
+            11u64 => {
+                let p = a.arg(1u64)
+                if p == 0u64 { return hresult_to_rax(E_POINTER) }
+                let _ = guest_wr_u16(p, VARIANT_TRUE_U16)
+                hresult_to_rax(S_OK)
+            }
+            12u64 => {
+                let p = a.arg(2u64)
+                if p != 0u64 { let _ = guest_wr_u32(p, 0u32) }
+                hresult_to_rax(E_NOTIMPL)
+            }
+            13u64 => hresult_to_rax(S_OK)
+            14u64 => {
+                let ppv = a.arg(1u64)
+                if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+                let obj = wu_new_coll(mut state, IID_IUPDATE_COLLECTION)
+                wu_wr_obj(ppv, obj)
+            }
+            15u64 => hresult_to_rax(E_NOTIMPL)
+            16u64 => hresult_to_rax(E_INVALIDARG)
+            _ => hresult_to_rax(E_NOTIMPL)
+        }
+    }
+}
+
+priv fn wu_simple_iunk(
+    mut state: OsAdmin1State,
+    kind: u8,
+    m: u64,
+    this: u64,
+    riid: u64,
+    ppv: u64,
+    primary: port_bytes.Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    // kind: 0 = search_results, 1 = sysinfos, 2 = agent_infos
+    let cur: Option<u32> = match kind {
+        0u8 => state.wuapi.search_results.lookup(this)
+        1u8 => state.wuapi.sysinfos.lookup(this)
+        _ => state.wuapi.agent_infos.lookup(this)
+    }
+    if m == 0u64 {
+        if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+        guest_wr_null_out(ppv)
+        let .Some(refs) = cur else { return hresult_to_rax(E_INVALIDARG) }
+        match wu_iid_matches(riid, primary, true) {
+            .Ok(true) => {
+                let next = wrap_add32(refs, 1u32)
+                if kind == 0u8 { state.wuapi.search_results.insert(this, next) }
+                else if kind == 1u8 { state.wuapi.sysinfos.insert(this, next) }
+                else { state.wuapi.agent_infos.insert(this, next) }
+                let _ = guest_wr_u64(ppv, this)
+                hresult_to_rax(S_OK)
+            }
+            .Ok(false) => hresult_to_rax(E_NOINTERFACE)
+            .Err(e) => hresult_to_rax(e)
+        }
+    } else if m == 1u64 {
+        let .Some(refs) = cur else { return 0u64 }
+        let next = wrap_add32(refs, 1u32)
+        if kind == 0u8 { state.wuapi.search_results.insert(this, next) }
+        else if kind == 1u8 { state.wuapi.sysinfos.insert(this, next) }
+        else { state.wuapi.agent_infos.insert(this, next) }
+        next.to_u64()
+    } else {
+        let .Some(refs) = cur else { return 0u64 }
+        if refs <= 1u32 {
+            if kind == 0u8 { let _ = state.wuapi.search_results.remove(this) }
+            else if kind == 1u8 { let _ = state.wuapi.sysinfos.remove(this) }
+            else { let _ = state.wuapi.agent_infos.remove(this) }
+            wu_dec_active(mut state)
+            priv_free(mut state, this)
+            0u64
+        } else {
+            let next = refs - 1u32
+            if kind == 0u8 { state.wuapi.search_results.insert(this, next) }
+            else if kind == 1u8 { state.wuapi.sysinfos.insert(this, next) }
+            else { state.wuapi.agent_infos.insert(this, next) }
+            next.to_u64()
+        }
+    }
+}
+
+priv fn wu_dispatch_sr(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if m <= 2u64 { return wu_simple_iunk(mut state, 0u8, m, a.arg(0u64), a.arg(1u64), a.arg(2u64), IID_ISEARCH_RESULT) }
+    if m <= 6u64 { return wu_disp_slot(m, a) }
+    let p = a.arg(1u64)
+    if p == 0u64 { return hresult_to_rax(E_POINTER) }
+    match m {
+        7u64 => { let _ = guest_wr_u32(p, WU_ORC_SUCCEEDED.cast_unsigned()); hresult_to_rax(S_OK) }
+        8u64 => wu_wr_obj(p, wu_new_coll(mut state, IID_ICATEGORY_COLLECTION))
+        9u64 => wu_wr_obj(p, wu_new_coll(mut state, IID_IUPDATE_COLLECTION))
+        10u64 => wu_wr_obj(p, wu_new_coll(mut state, IID_IUPDATE_EXCEPTION_COLLECTION))
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wu_dispatch_searcher(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let this = a.arg(0u64)
+    if m >= 3u64 && m <= 6u64 { return wu_disp_slot(m, a) }
+    match m {
+        0u64 => {
+            let ppv = a.arg(2u64)
+            if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(ppv)
+            let .Some(s) = state.wuapi.searchers.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let ok = wu_iid_matches(a.arg(1u64), IID_IUPDATE_SEARCHER, true)
+            let hr: i32 = match ok {
+                .Ok(true) => { s.refs = wrap_add32(s.refs, 1u32); let _ = guest_wr_u64(ppv, this); S_OK }
+                .Ok(false) => E_NOINTERFACE
+                .Err(e) => e
+            }
+            state.wuapi.searchers.insert(this, move s)
+            hresult_to_rax(hr)
+        }
+        1u64 => {
+            let .Some(s) = state.wuapi.searchers.remove(this) else { return 0u64 }
+            s.refs = wrap_add32(s.refs, 1u32)
+            let r = s.refs.to_u64()
+            state.wuapi.searchers.insert(this, move s)
+            r
+        }
+        2u64 => {
+            let .Some(s) = state.wuapi.searchers.remove(this) else { return 0u64 }
+            if s.refs <= 1u32 { wu_dec_active(mut state); priv_free(mut state, this); return 0u64 }
+            s.refs -= 1u32
+            let r = s.refs.to_u64()
+            state.wuapi.searchers.insert(this, move s)
+            r
+        }
+        15u64 => { guest_wr_null_out(a.arg(4u64)); hresult_to_rax(E_NOTIMPL) }
+        16u64 => { guest_wr_null_out(a.arg(2u64)); hresult_to_rax(E_NOTIMPL) }
+        17u64 => {
+            let unesc = a.arg(1u64)
+            let rv = a.arg(2u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(rv)
+            if unesc == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+            let raw = read_wide_z(unesc, MAX_GUEST_STR)
+            wu_wr_bstr(mut state, rv, raw.replace("'", "''"))
+        }
+        18u64 => {
+            let rv = a.arg(3u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(rv)
+            if a.i32(1u64) < 0i32 || a.i32(2u64) < 0i32 { return hresult_to_rax(E_INVALIDARG) }
+            wu_wr_obj(rv, wu_new_coll(mut state, IID_IUPDATE_HISTORY_ENTRY_COLLECTION))
+        }
+        19u64 => {
+            let rv = a.arg(2u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            wu_wr_obj(rv, wu_new_search_result(mut state))
+        }
+        22u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(rv, 0u32)
+            hresult_to_rax(S_OK)
+        }
+        7u64 | 9u64 | 11u64 | 13u64 | 20u64 | 23u64 => {
+            let rv = a.arg(1u64)
+            if this == 0u64 || rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(s) = state.wuapi.searchers.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            match m {
+                7u64 => { let _ = guest_wr_u16(rv, s.can_upgrade); hresult_to_rax(S_OK) }
+                9u64 => { let t = s.client_app_id.clone(); wu_wr_bstr(mut state, rv, t) }
+                11u64 => { let _ = guest_wr_u16(rv, s.include_superseded); hresult_to_rax(S_OK) }
+                13u64 => { let _ = guest_wr_u32(rv, s.server_selection.cast_unsigned()); hresult_to_rax(S_OK) }
+                20u64 => { let _ = guest_wr_u16(rv, s.online); hresult_to_rax(S_OK) }
+                _ => { let t = s.service_id.clone(); wu_wr_bstr(mut state, rv, t) }
+            }
+        }
+        8u64 | 10u64 | 12u64 | 14u64 | 21u64 | 24u64 => {
+            let .Some(s) = state.wuapi.searchers.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            if m == 8u64 { s.can_upgrade = a.u16(1u64) }
+            else if m == 10u64 { s.client_app_id = read_wide_z(a.arg(1u64), MAX_GUEST_STR) }
+            else if m == 12u64 { s.include_superseded = a.u16(1u64) }
+            else if m == 14u64 { s.server_selection = a.i32(1u64) }
+            else if m == 21u64 { s.online = a.u16(1u64) }
+            else { s.service_id = read_wide_z(a.arg(1u64), MAX_GUEST_STR) }
+            state.wuapi.searchers.insert(this, move s)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wu_dispatch_downloader(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let this = a.arg(0u64)
+    if m >= 3u64 && m <= 6u64 { return wu_disp_slot(m, a) }
+    match m {
+        0u64 => {
+            let ppv = a.arg(2u64)
+            if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(ppv)
+            let .Some(d) = state.wuapi.downloaders.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let hr: i32 = match wu_iid_matches(a.arg(1u64), IID_IUPDATE_DOWNLOADER, true) {
+                .Ok(true) => { d.refs = wrap_add32(d.refs, 1u32); let _ = guest_wr_u64(ppv, this); S_OK }
+                .Ok(false) => E_NOINTERFACE
+                .Err(e) => e
+            }
+            state.wuapi.downloaders.insert(this, move d)
+            hresult_to_rax(hr)
+        }
+        1u64 => {
+            let .Some(d) = state.wuapi.downloaders.remove(this) else { return 0u64 }
+            d.refs = wrap_add32(d.refs, 1u32)
+            let r = d.refs.to_u64()
+            state.wuapi.downloaders.insert(this, move d)
+            r
+        }
+        2u64 => {
+            let .Some(d) = state.wuapi.downloaders.remove(this) else { return 0u64 }
+            if d.refs <= 1u32 {
+                let u = d.updates
+                wu_dec_active(mut state)
+                priv_free(mut state, this)
+                if u != 0u64 { com_call_release(mut state, u) }
+                return 0u64
+            }
+            d.refs -= 1u32
+            let r = d.refs.to_u64()
+            state.wuapi.downloaders.insert(this, move d)
+            r
+        }
+        7u64 => {
+            let rv = a.arg(1u64)
+            if this == 0u64 || rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(d) = state.wuapi.downloaders.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let t = d.client_app_id.clone()
+            wu_wr_bstr(mut state, rv, t)
+        }
+        8u64 => {
+            let .Some(d) = state.wuapi.downloaders.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            d.client_app_id = read_wide_z(a.arg(1u64), MAX_GUEST_STR)
+            state.wuapi.downloaders.insert(this, move d)
+            hresult_to_rax(S_OK)
+        }
+        9u64 => {
+            let rv = a.arg(1u64)
+            if this == 0u64 || rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(d) = state.wuapi.downloaders.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u16(rv, d.is_forced)
+            hresult_to_rax(S_OK)
+        }
+        10u64 => {
+            let .Some(d) = state.wuapi.downloaders.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            d.is_forced = a.u16(1u64)
+            state.wuapi.downloaders.insert(this, move d)
+            hresult_to_rax(S_OK)
+        }
+        11u64 => {
+            let rv = a.arg(1u64)
+            if this == 0u64 || rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(d) = state.wuapi.downloaders.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(rv, d.priority.cast_unsigned())
+            hresult_to_rax(S_OK)
+        }
+        12u64 => {
+            let .Some(d) = state.wuapi.downloaders.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            d.priority = a.i32(1u64)
+            state.wuapi.downloaders.insert(this, move d)
+            hresult_to_rax(S_OK)
+        }
+        13u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(rv)
+            let .Some(d) = state.wuapi.downloaders.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let u = d.updates
+            if u != 0u64 {
+                com_call_add_ref(mut state, u)
+                let _ = guest_wr_u64(rv, u)
+            }
+            hresult_to_rax(S_OK)
+        }
+        14u64 => {
+            let new_u = a.arg(1u64)
+            if !state.wuapi.downloaders.contains(this) { return hresult_to_rax(E_INVALIDARG) }
+            if new_u != 0u64 { com_call_add_ref(mut state, new_u) }
+            let .Some(d) = state.wuapi.downloaders.remove(this) else {
+                if new_u != 0u64 { com_call_release(mut state, new_u) }
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let prev = d.updates
+            d.updates = new_u
+            state.wuapi.downloaders.insert(this, move d)
+            if prev != 0u64 { com_call_release(mut state, prev) }
+            hresult_to_rax(S_OK)
+        }
+        15u64 => { guest_wr_null_out(a.arg(4u64)); hresult_to_rax(E_NOTIMPL) }
+        16u64 => { guest_wr_null_out(a.arg(1u64)); hresult_to_rax(E_NOTIMPL) }
+        17u64 => { guest_wr_null_out(a.arg(2u64)); hresult_to_rax(E_NOTIMPL) }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wu_dispatch_installer(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let this = a.arg(0u64)
+    if m >= 3u64 && m <= 6u64 { return wu_disp_slot(m, a) }
+    match m {
+        0u64 => {
+            let ppv = a.arg(2u64)
+            if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(ppv)
+            let .Some(o) = state.wuapi.installers.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let hr: i32 = match wu_iid_matches(a.arg(1u64), IID_IUPDATE_INSTALLER, true) {
+                .Ok(true) => { o.refs = wrap_add32(o.refs, 1u32); let _ = guest_wr_u64(ppv, this); S_OK }
+                .Ok(false) => E_NOINTERFACE
+                .Err(e) => e
+            }
+            state.wuapi.installers.insert(this, move o)
+            hresult_to_rax(hr)
+        }
+        1u64 => {
+            let .Some(o) = state.wuapi.installers.remove(this) else { return 0u64 }
+            o.refs = wrap_add32(o.refs, 1u32)
+            let r = o.refs.to_u64()
+            state.wuapi.installers.insert(this, move o)
+            r
+        }
+        2u64 => {
+            let .Some(o) = state.wuapi.installers.remove(this) else { return 0u64 }
+            if o.refs <= 1u32 {
+                let pw = o.parent_window
+                let u = o.updates
+                wu_dec_active(mut state)
+                priv_free(mut state, this)
+                if pw != 0u64 { com_call_release(mut state, pw) }
+                if u != 0u64 { com_call_release(mut state, u) }
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs.to_u64()
+            state.wuapi.installers.insert(this, move o)
+            r
+        }
+        7u64 => {
+            let rv = a.arg(1u64)
+            if this == 0u64 || rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(o) = state.wuapi.installers.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let t = o.client_app_id.clone()
+            wu_wr_bstr(mut state, rv, t)
+        }
+        8u64 => {
+            let .Some(o) = state.wuapi.installers.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            o.client_app_id = read_wide_z(a.arg(1u64), MAX_GUEST_STR)
+            state.wuapi.installers.insert(this, move o)
+            hresult_to_rax(S_OK)
+        }
+        9u64 | 11u64 | 25u64 => {
+            let rv = a.arg(1u64)
+            if this == 0u64 || rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(o) = state.wuapi.installers.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            if m == 9u64 { let _ = guest_wr_u16(rv, o.is_forced) }
+            else if m == 11u64 { let _ = guest_wr_u64(rv, o.parent_hwnd) }
+            else { let _ = guest_wr_u16(rv, o.allow_source_prompts) }
+            hresult_to_rax(S_OK)
+        }
+        10u64 | 12u64 | 26u64 => {
+            let .Some(o) = state.wuapi.installers.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            if m == 10u64 { o.is_forced = a.u16(1u64) }
+            else if m == 12u64 { o.parent_hwnd = a.arg(1u64) }
+            else { o.allow_source_prompts = a.u16(1u64) }
+            state.wuapi.installers.insert(this, move o)
+            hresult_to_rax(S_OK)
+        }
+        13u64 | 16u64 => {
+            let new_p = a.arg(1u64)
+            if !state.wuapi.installers.contains(this) { return hresult_to_rax(E_INVALIDARG) }
+            if new_p != 0u64 { com_call_add_ref(mut state, new_p) }
+            let .Some(o) = state.wuapi.installers.remove(this) else {
+                if new_p != 0u64 { com_call_release(mut state, new_p) }
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let prev: u64 = if m == 13u64 { let p = o.parent_window; o.parent_window = new_p; p }
+            else { let p = o.updates; o.updates = new_p; p }
+            state.wuapi.installers.insert(this, move o)
+            if prev != 0u64 { com_call_release(mut state, prev) }
+            hresult_to_rax(S_OK)
+        }
+        14u64 | 15u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(rv)
+            let .Some(o) = state.wuapi.installers.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let p = if m == 14u64 { o.parent_window } else { o.updates }
+            if p != 0u64 { com_call_add_ref(mut state, p); let _ = guest_wr_u64(rv, p) }
+            hresult_to_rax(S_OK)
+        }
+        17u64 | 18u64 => { guest_wr_null_out(a.arg(4u64)); hresult_to_rax(E_NOTIMPL) }
+        19u64 | 20u64 | 22u64 => { guest_wr_null_out(a.arg(2u64)); hresult_to_rax(E_NOTIMPL) }
+        21u64 | 24u64 => { guest_wr_null_out(a.arg(1u64)); hresult_to_rax(E_NOTIMPL) }
+        23u64 | 27u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u16(rv, VARIANT_FALSE_U16)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wu_dispatch_session(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let this = a.arg(0u64)
+    if m >= 3u64 && m <= 6u64 { return wu_disp_slot(m, a) }
+    match m {
+        0u64 => {
+            let ppv = a.arg(2u64)
+            if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(ppv)
+            let .Some(s) = state.wuapi.sessions.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let hr: i32 = match wu_iid_matches(a.arg(1u64), IID_IUPDATE_SESSION, true) {
+                .Ok(true) => { s.refs = wrap_add32(s.refs, 1u32); let _ = guest_wr_u64(ppv, this); S_OK }
+                .Ok(false) => E_NOINTERFACE
+                .Err(e) => e
+            }
+            state.wuapi.sessions.insert(this, move s)
+            hresult_to_rax(hr)
+        }
+        1u64 => {
+            let .Some(s) = state.wuapi.sessions.remove(this) else { return 0u64 }
+            s.refs = wrap_add32(s.refs, 1u32)
+            let r = s.refs.to_u64()
+            state.wuapi.sessions.insert(this, move s)
+            r
+        }
+        2u64 => {
+            let .Some(s) = state.wuapi.sessions.remove(this) else { return 0u64 }
+            if s.refs <= 1u32 {
+                let wp = s.web_proxy
+                wu_dec_active(mut state)
+                priv_free(mut state, this)
+                if wp != 0u64 { com_call_release(mut state, wp) }
+                return 0u64
+            }
+            s.refs -= 1u32
+            let r = s.refs.to_u64()
+            state.wuapi.sessions.insert(this, move s)
+            r
+        }
+        7u64 => {
+            let rv = a.arg(1u64)
+            if this == 0u64 || rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(s) = state.wuapi.sessions.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let t = s.client_app_id.clone()
+            wu_wr_bstr(mut state, rv, t)
+        }
+        8u64 => {
+            let .Some(s) = state.wuapi.sessions.remove(this) else { return hresult_to_rax(E_INVALIDARG) }
+            s.client_app_id = read_wide_z(a.arg(1u64), MAX_GUEST_STR)
+            state.wuapi.sessions.insert(this, move s)
+            hresult_to_rax(S_OK)
+        }
+        9u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u16(rv, VARIANT_FALSE_U16)
+            hresult_to_rax(S_OK)
+        }
+        10u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(rv)
+            let .Some(s) = state.wuapi.sessions.get_view(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let wp = s.web_proxy
+            if wp != 0u64 { com_call_add_ref(mut state, wp); let _ = guest_wr_u64(rv, wp) }
+            hresult_to_rax(S_OK)
+        }
+        11u64 => {
+            let new_wp = a.arg(1u64)
+            if !state.wuapi.sessions.contains(this) { return hresult_to_rax(E_INVALIDARG) }
+            if new_wp != 0u64 { com_call_add_ref(mut state, new_wp) }
+            let .Some(s) = state.wuapi.sessions.remove(this) else {
+                if new_wp != 0u64 { com_call_release(mut state, new_wp) }
+                return hresult_to_rax(E_INVALIDARG)
+            }
+            let prev = s.web_proxy
+            s.web_proxy = new_wp
+            state.wuapi.sessions.insert(this, move s)
+            if prev != 0u64 { com_call_release(mut state, prev) }
+            hresult_to_rax(S_OK)
+        }
+        12u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            wu_wr_obj(rv, wu_new_searcher(mut state))
+        }
+        13u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            wu_wr_obj(rv, wu_new_downloader(mut state))
+        }
+        14u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            wu_wr_obj(rv, wu_new_installer(mut state))
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wu_dispatch_sysinfo(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if m <= 2u64 { return wu_simple_iunk(mut state, 1u8, m, a.arg(0u64), a.arg(1u64), a.arg(2u64), IID_ISYSTEM_INFORMATION) }
+    if m <= 6u64 { return wu_disp_slot(m, a) }
+    match m {
+        7u64 => wu_wr_bstr(mut state, a.arg(1u64), "")
+        8u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u16(rv, VARIANT_FALSE_U16)
+            hresult_to_rax(S_OK)
+        }
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wu_dispatch_aus(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this = a.arg(0u64)
+    if m >= 3u64 && m <= 6u64 { return wu_disp_slot(m, a) }
+    match m {
+        0u64 => {
+            let ppv = a.arg(2u64)
+            if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(ppv)
+            let .Some(s) = state.wuapi.au_settings.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            match wu_iid_matches(a.arg(1u64), IID_IAUTOMATIC_UPDATES_SETTINGS, true) {
+                .Ok(true) => {
+                    state.wuapi.au_settings.insert(
+                        this,
+                        WuAuSettings {
+                            refs: wrap_add32(s.refs, 1u32)
+                            notification_level: s.notification_level
+                            scheduled_day: s.scheduled_day
+                            scheduled_time: s.scheduled_time
+                        },
+                    )
+                    let _ = guest_wr_u64(ppv, this)
+                    hresult_to_rax(S_OK)
+                }
+                .Ok(false) => hresult_to_rax(E_NOINTERFACE)
+                .Err(e) => hresult_to_rax(e)
+            }
+        }
+        1u64 => {
+            let .Some(s) = state.wuapi.au_settings.lookup(this) else { return 0u64 }
+            let next = wrap_add32(s.refs, 1u32)
+            state.wuapi.au_settings.insert(
+                this,
+                WuAuSettings {
+                    refs: next
+                    notification_level: s.notification_level
+                    scheduled_day: s.scheduled_day
+                    scheduled_time: s.scheduled_time
+                },
+            )
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(s) = state.wuapi.au_settings.remove(this) else { return 0u64 }
+            if s.refs <= 1u32 { wu_dec_active(mut state); priv_free(mut state, this); return 0u64 }
+            let next = s.refs - 1u32
+            state.wuapi.au_settings.insert(
+                this,
+                WuAuSettings {
+                    refs: next
+                    notification_level: s.notification_level
+                    scheduled_day: s.scheduled_day
+                    scheduled_time: s.scheduled_time
+                },
+            )
+            next.to_u64()
+        }
+        7u64 | 11u64 | 13u64 => {
+            let rv = a.arg(1u64)
+            if this == 0u64 || rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let .Some(s) = state.wuapi.au_settings.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let v: i32 = if m == 7u64 { s.notification_level } else if m == 11u64 { s.scheduled_day } else { s.scheduled_time }
+            let _ = guest_wr_u32(rv, v.cast_unsigned())
+            hresult_to_rax(S_OK)
+        }
+        8u64 | 12u64 | 14u64 => {
+            let .Some(s) = state.wuapi.au_settings.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            let v = a.i32(1u64)
+            let nl = if m == 8u64 { v } else { s.notification_level }
+            let sd = if m == 12u64 { v } else { s.scheduled_day }
+            let st = if m == 14u64 { v } else { s.scheduled_time }
+            state.wuapi.au_settings.insert(this, WuAuSettings { refs: s.refs, notification_level: nl, scheduled_day: sd, scheduled_time: st })
+            hresult_to_rax(S_OK)
+        }
+        9u64 | 10u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u16(rv, VARIANT_FALSE_U16)
+            hresult_to_rax(S_OK)
+        }
+        15u64 | 16u64 => hresult_to_rax(S_OK)
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wu_dispatch_au(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let this = a.arg(0u64)
+    if m >= 3u64 && m <= 6u64 { return wu_disp_slot(m, a) }
+    match m {
+        0u64 => {
+            let ppv = a.arg(2u64)
+            if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+            guest_wr_null_out(ppv)
+            let .Some(o) = state.wuapi.aus.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            match wu_iid_matches(a.arg(1u64), IID_IAUTOMATIC_UPDATES, true) {
+                .Ok(true) => {
+                    state.wuapi.aus.insert(this, WuAu { refs: wrap_add32(o.refs, 1u32), paused: o.paused })
+                    let _ = guest_wr_u64(ppv, this)
+                    hresult_to_rax(S_OK)
+                }
+                .Ok(false) => hresult_to_rax(E_NOINTERFACE)
+                .Err(e) => hresult_to_rax(e)
+            }
+        }
+        1u64 => {
+            let .Some(o) = state.wuapi.aus.lookup(this) else { return 0u64 }
+            let next = wrap_add32(o.refs, 1u32)
+            state.wuapi.aus.insert(this, WuAu { refs: next, paused: o.paused })
+            next.to_u64()
+        }
+        2u64 => {
+            let .Some(o) = state.wuapi.aus.remove(this) else { return 0u64 }
+            if o.refs <= 1u32 { wu_dec_active(mut state); priv_free(mut state, this); return 0u64 }
+            let next = o.refs - 1u32
+            state.wuapi.aus.insert(this, WuAu { refs: next, paused: o.paused })
+            next.to_u64()
+        }
+        8u64 => {
+            let .Some(o) = state.wuapi.aus.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            state.wuapi.aus.insert(this, WuAu { refs: o.refs, paused: true })
+            hresult_to_rax(S_OK)
+        }
+        9u64 => {
+            let .Some(o) = state.wuapi.aus.lookup(this) else { return hresult_to_rax(E_INVALIDARG) }
+            state.wuapi.aus.insert(this, WuAu { refs: o.refs, paused: false })
+            hresult_to_rax(S_OK)
+        }
+        11u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            wu_wr_obj(rv, wu_new_au_settings(mut state))
+        }
+        12u64 => {
+            let rv = a.arg(1u64)
+            if rv == 0u64 { return hresult_to_rax(E_POINTER) }
+            let _ = guest_wr_u16(rv, VARIANT_FALSE_U16)
+            hresult_to_rax(S_OK)
+        }
+        7u64 | 10u64 | 13u64 => hresult_to_rax(E_NOTIMPL)
+        _ => hresult_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn wu_dispatch_agent_info(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if m <= 2u64 { return wu_simple_iunk(mut state, 2u8, m, a.arg(0u64), a.arg(1u64), a.arg(2u64), IID_IWINDOWS_UPDATE_AGENT_INFO) }
+    if m <= 6u64 { return wu_disp_slot(m, a) }
+    if m != 7u64 { return hresult_to_rax(E_NOTIMPL) }
+    let var_id = a.arg(1u64)
+    let rv = a.arg(2u64)
+    if var_id == 0u64 || rv == 0u64 { return hresult_to_rax(E_POINTER) }
+    let vt = guest_rd_u16(var_id) ?? 0u16
+    let ptr = guest_rd_u64(var_id + 8u64) ?? 0u64
+    if vt != VT_BSTR || ptr == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+    let key = read_wide_z(ptr, 256u64)
+    if eq_ci(key, "ApiMajorVersion") {
+        let _ = guest_zero(rv, 24u64)
+        let _ = guest_wr_u16(rv, VT_I4)
+        let _ = guest_wr_u64(rv + 8u64, 2u64)
+        hresult_to_rax(S_OK)
+    } else if eq_ci(key, "ApiMinorVersion") {
+        let _ = guest_zero(rv, 24u64)
+        let _ = guest_wr_u16(rv, VT_I4)
+        let _ = guest_wr_u64(rv + 8u64, 0u64)
+        hresult_to_rax(S_OK)
+    } else if eq_ci(key, "ProductVersionString") {
+        let b = alloc_bstr_mem(mut state, "10.0.19041.1")
+        if b == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+        let _ = guest_zero(rv, 24u64)
+        let _ = guest_wr_u16(rv, VT_BSTR)
+        let _ = guest_wr_u64(rv + 8u64, b)
+        hresult_to_rax(S_OK)
+    } else {
+        hresult_to_rax(E_INVALIDARG)
+    }
+}
+
+priv fn dispatch_wuapi_com(mut state: OsAdmin1State, slot: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if slot < VT_WU_CF || slot >= COM_VTABLE_COUNT { return .None }
+    if slot < VT_WU_ROCOLL { return .Some(wu_dispatch_cf(mut state, slot - VT_WU_CF, a)) }
+    if slot < VT_WU_UCOLL { return .Some(wu_dispatch_coll(mut state, slot - VT_WU_ROCOLL, false, a)) }
+    if slot < VT_WU_SR { return .Some(wu_dispatch_coll(mut state, slot - VT_WU_UCOLL, true, a)) }
+    if slot < VT_WU_SEARCHER { return .Some(wu_dispatch_sr(mut state, slot - VT_WU_SR, a)) }
+    if slot < VT_WU_DOWNLOADER { return .Some(wu_dispatch_searcher(mut state, slot - VT_WU_SEARCHER, a)) }
+    if slot < VT_WU_INSTALLER { return .Some(wu_dispatch_downloader(mut state, slot - VT_WU_DOWNLOADER, a)) }
+    if slot < VT_WU_SESSION { return .Some(wu_dispatch_installer(mut state, slot - VT_WU_INSTALLER, a)) }
+    if slot < VT_WU_SYSINFO { return .Some(wu_dispatch_session(mut state, slot - VT_WU_SESSION, a)) }
+    if slot < VT_WU_AUSETTINGS { return .Some(wu_dispatch_sysinfo(mut state, slot - VT_WU_SYSINFO, a)) }
+    if slot < VT_WU_AU { return .Some(wu_dispatch_aus(mut state, slot - VT_WU_AUSETTINGS, a)) }
+    if slot < VT_WU_AGENTINFO { return .Some(wu_dispatch_au(mut state, slot - VT_WU_AU, a)) }
+    .Some(wu_dispatch_agent_info(mut state, slot - VT_WU_AGENTINFO, a))
+}
+
+priv fn wuapi_dll_get_class_object(
+    mut state: OsAdmin1State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+    guest_wr_null_out(ppv)
+    let .Some(clsid) = guest_read_guid(rclsid) else { return hresult_to_rax(E_INVALIDARG) }
+    let kind: WuClass = if clsid == CLSID_UPDATE_SESSION {
+        .UpdateSession
+    } else if clsid == CLSID_AUTOMATIC_UPDATES {
+        .AutomaticUpdates
+    } else if clsid == CLSID_SYSTEM_INFORMATION {
+        .SystemInformation
+    } else if clsid == CLSID_UPDATE_INSTALLER {
+        .UpdateInstaller
+    } else if clsid == CLSID_WINDOWS_UPDATE_AGENT_INFO {
+        .AgentInfo
+    } else {
+        return hresult_to_rax(CLASS_E_CLASSNOTAVAILABLE)
+    }
+    match wu_iid_matches(riid, IID_ICLASSFACTORY, false) {
+        .Ok(false) => return hresult_to_rax(E_NOINTERFACE)
+        .Err(e) => return hresult_to_rax(e)
+        .Ok(true) => {}
+    }
+    let cf = wu_alloc_obj(mut state, VT_WU_CF)
+    if cf == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+    state.wuapi.cfs.insert(cf, WuCf { refs: 1u32, kind })
+    let _ = guest_wr_u64(ppv, cf)
+    hresult_to_rax(S_OK)
+}
+
+priv fn wuapi_dll_can_unload_now(state: OsAdmin1State) -> u64 {
+    if state.wuapi.active_objects == 0u32 && state.wuapi.server_locks == 0u32 {
+        hresult_to_rax(S_OK)
+    } else {
+        hresult_to_rax(S_FALSE)
+    }
+}

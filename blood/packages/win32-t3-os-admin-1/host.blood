@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Decoupled fail-closed host service contract (`OsAdmin1Host`, default
+/// `OsAdmin1Host.Unavailable`) bridging `win32_t3_os_admin_1` to
+/// `port-runner`, `kernel32`/`ntdll` (allocators, threads, events, cache flush,
+/// process/session/computer info, env, `FormatMessage`), `advapi32` (tokens,
+/// SIDs, username, registry), `ole32`/`oleaut32` (`CoTaskMem`, `BSTR`),
+/// `shell32` (CSIDL folder paths), `user32`/`gdi32`/`win32u` (windows/messages
+/// and `wow64win` thunks), `iphlpapi` (LAN adapter names), `netapi32`
+/// (`NetGetAnyDCName`), `wtsapi32` (`WTSCONFIGINFOW`), and guest VFS file I/O.
+namespace win32_t3_os_admin_1
+
+/// Host hook service for `win32_t3_os_admin_1`. Defaults to `OsAdmin1Host.Unavailable`.
+pub service OsAdmin1Host default OsAdmin1Host.Unavailable {
+    // Guest memory probing & Win64 COM/callback invocation
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+
+    // Allocators (returning `.Unavailable` enables private `GuestHeap` fallback)
+    fn heap_alloc(bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_free(ptr: u64) -> bool
+    fn local_alloc(flags: u32, bytes: u64) -> HostPtrResult
+    fn local_free(ptr: u64) -> bool
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn sys_alloc_string(text: str) -> HostPtrResult
+
+    // Identity, environment, clock, and process/thread/CPU helpers
+    fn get_computer_name() -> Option<str>
+    fn get_user_name() -> Option<str>
+    fn get_process_basename() -> Option<str>
+    fn get_current_process_id() -> u32
+    fn get_current_session_id() -> u32
+    fn get_current_thread_id() -> u32
+    fn resolve_thread_id(thread_handle: u64) -> Option<u32>
+    fn current_filetime() -> u64
+    fn get_env(name: str) -> Option<str>
+    fn list_env() -> Vec<(str, str)>
+    fn yield_thread()
+    fn flush_instruction_cache(addr: u64, size: u64)
+    fn is_processor_feature_present(feature: u32) -> bool
+    fn suspend_thread(thread_handle: u64) -> u32
+    fn nt_get_context_thread(thread_handle: u64, ctx_va: u64) -> i32
+    fn format_system_message(code: u32) -> Option<str>
+
+    // Tokens, SIDs, events, and Group Policy mutexes
+    fn get_current_user_sid() -> Option<Vec<u8>>
+    fn get_token_user_sid() -> Option<Vec<u8>>
+    fn validate_token(token_handle: u64) -> u32
+    fn duplicate_current_user_primary_token() -> Result<u64, u32>
+    fn get_user_profile_dir(token_handle: u64) -> Result<str, u32>
+    fn is_valid_event(event_handle: u64) -> bool
+    fn set_event(event_handle: u64)
+    fn acquire_policy_mutex(machine: bool, timeout_ms: u32) -> PolicyMutexWait
+    fn release_policy_mutex(handle: u64) -> bool
+    fn close_handle(handle: u64)
+
+    // Registry read helpers (root is predefined HKEY_* u32: 0x8000_0000..=3)
+    fn reg_read_wide(root: u32, subkey: str, value_name: str) -> Option<str>
+    fn reg_read_dword(root: u32, subkey: str, value_name: str) -> Option<u32>
+
+    // Guest VFS & Shell folder helpers (Windows paths)
+    fn vfs_create_dir_all(win_path: str) -> bool
+    fn vfs_file_exists(win_path: str) -> bool
+    fn vfs_read_file(win_path: str) -> Option<Vec<u8>>
+    fn vfs_write_file(win_path: str, data: [u8]) -> bool
+    fn vfs_write_file_create_new(win_path: str, data: [u8]) -> u32
+    fn vfs_remove_file(win_path: str) -> bool
+    /// Resolve existing CSIDL folder + optional relative subdirectory (no create).
+    fn sh_get_folder_path_and_subdir(csidl: i32, subdir: str) -> Result<str, i32>
+
+    // Windowing / GDI / Win32k (winsta + wow64win thunks)
+    fn is_window(hwnd: u64) -> bool
+    fn send_message_timeout(
+        hwnd: u64,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+        flags: u32,
+        timeout_ms: u32,
+    ) -> Option<u64>
+    fn broadcast_system_message(
+        flags: u32,
+        recipients: u32,
+        msg: u32,
+        wparam: u64,
+        lparam: u64,
+    ) -> (i32, u32)
+    fn get_foreground_window() -> u64
+    fn get_desktop_window() -> u64
+    fn get_dc(hwnd: u64) -> u64
+    fn release_dc(hwnd: u64, hdc: u64) -> i32
+    fn gdi_delete_object(hobj: u64) -> i32
+    fn nt_user_call_no_param(code: u32) -> i32
+    fn nt_user_call_one_param(arg: u64, code: u32) -> i32
+    fn get_system_metrics(metric: i32) -> i32
+    fn nt_gdi_flush()
+
+    // Networking & WTS session config interop
+    fn list_lan_adapter_names() -> Vec<str>
+    fn net_get_any_dc_name(server: u64, domain: u64, pp_buf: u64) -> u32
+    fn wts_query_config() -> Option<WtsConfigInfo>
+    fn wts_set_config(cfg: WtsConfigInfo)
+}
+
+/// Fail-closed default `OsAdmin1Host` layer when no external host is wired.
+pub layer OsAdmin1Host.Unavailable: OsAdmin1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn local_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn local_free(_ptr: u64) -> bool { false }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string(_text: str) -> HostPtrResult { .Unavailable }
+
+    fn get_computer_name() -> Option<str> { .None }
+    fn get_user_name() -> Option<str> { .None }
+    fn get_process_basename() -> Option<str> { .None }
+    fn get_current_process_id() -> u32 { 1u32 }
+    fn get_current_session_id() -> u32 { 1u32 }
+    fn get_current_thread_id() -> u32 { 1u32 }
+    fn resolve_thread_id(_thread_handle: u64) -> Option<u32> { .None }
+    fn current_filetime() -> u64 { 0u64 }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn list_env() -> Vec<(str, str)> { [] }
+    fn yield_thread() {}
+    fn flush_instruction_cache(_addr: u64, _size: u64) {}
+    fn is_processor_feature_present(_feature: u32) -> bool { false }
+    fn suspend_thread(_thread_handle: u64) -> u32 { 0xFFFF_FFFFu32 }
+    fn nt_get_context_thread(_thread_handle: u64, _ctx_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn format_system_message(_code: u32) -> Option<str> { .None }
+
+    fn get_current_user_sid() -> Option<Vec<u8>> { .None }
+    fn get_token_user_sid() -> Option<Vec<u8>> { .None }
+    fn validate_token(_token_handle: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn duplicate_current_user_primary_token() -> Result<u64, u32> { .Err(ERROR_NO_TOKEN) }
+    fn get_user_profile_dir(_token_handle: u64) -> Result<str, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn is_valid_event(_event_handle: u64) -> bool { false }
+    fn set_event(_event_handle: u64) {}
+    fn acquire_policy_mutex(_machine: bool, _timeout_ms: u32) -> PolicyMutexWait { .Unavailable }
+    fn release_policy_mutex(_handle: u64) -> bool { false }
+    fn close_handle(_handle: u64) {}
+
+    fn reg_read_wide(_root: u32, _subkey: str, _value_name: str) -> Option<str> { .None }
+    fn reg_read_dword(_root: u32, _subkey: str, _value_name: str) -> Option<u32> { .None }
+
+    fn vfs_create_dir_all(_win_path: str) -> bool { false }
+    fn vfs_file_exists(_win_path: str) -> bool { false }
+    fn vfs_read_file(_win_path: str) -> Option<Vec<u8>> { .None }
+    fn vfs_write_file(_win_path: str, _data: [u8]) -> bool { false }
+    fn vfs_write_file_create_new(_win_path: str, _data: [u8]) -> u32 { ERROR_ACCESS_DENIED }
+    fn vfs_remove_file(_win_path: str) -> bool { false }
+    fn sh_get_folder_path_and_subdir(_csidl: i32, _subdir: str) -> Result<str, i32> {
+        .Err(hresult_from_win32(ERROR_NOT_SUPPORTED))
+    }
+
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn send_message_timeout(
+        _hwnd: u64,
+        _msg: u32,
+        _wparam: u64,
+        _lparam: u64,
+        _flags: u32,
+        _timeout_ms: u32,
+    ) -> Option<u64> { .None }
+    fn broadcast_system_message(
+        _flags: u32,
+        recipients: u32,
+        _msg: u32,
+        _wparam: u64,
+        _lparam: u64,
+    ) -> (i32, u32) { (-1i32, recipients) }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) -> i32 { 0i32 }
+    fn gdi_delete_object(_hobj: u64) -> i32 { 0i32 }
+    fn nt_user_call_no_param(_code: u32) -> i32 { 0i32 }
+    fn nt_user_call_one_param(_arg: u64, _code: u32) -> i32 { 0i32 }
+    fn get_system_metrics(_metric: i32) -> i32 { 0i32 }
+    fn nt_gdi_flush() {}
+
+    fn list_lan_adapter_names() -> Vec<str> { [] }
+    fn net_get_any_dc_name(_server: u64, _domain: u64, pp_buf: u64) -> u32 {
+        let _ = pp_buf
+        ERROR_NO_SUCH_DOMAIN
+    }
+    fn wts_query_config() -> Option<WtsConfigInfo> { .None }
+    fn wts_set_config(_cfg: WtsConfigInfo) {}
+}

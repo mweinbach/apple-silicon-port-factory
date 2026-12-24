@@ -1,0 +1,579 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/utildll.rs
+// (Ported from Wine 11.23 dlls/utildll/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `utildll.dll` (36 exports): system error formatting, sealed UTF-16LE display
+/// string tables, SID-to-username resolution with cache, `QueryCurrentWinStation`,
+/// FILETIME / `ELAPSEDTIME` arithmetic and UTC formatting, decorated async device
+/// name helpers, domain/admin probes, and honest device/modem/registry returns.
+namespace win32_t3_os_admin_1
+
+priv const WINDOWS_EPOCH_OFFSET_SECS: i64 = 11_644_473_600i64
+priv const TICKS_PER_SECOND: i64 = 10_000_000i64
+
+priv const UTIL_STR_UNKNOWN: u64 = 0u64
+
+priv const UTIL_STRINGS: [str; 50] = [
+    "Unknown"
+    "Active"
+    "Conn"
+    "Connected"
+    "ConnQ"
+    "ConnectQuery"
+    "Shadow"
+    "Disc"
+    "Disconnected"
+    "Idle"
+    "Listen"
+    "Reset"
+    "Down"
+    "Init"
+    "Connecting"
+    "Disconnecting"
+    "Listening"
+    "Initialized"
+    "Ready"
+    "Running"
+    "Standby"
+    "Terminated"
+    "Wait"
+    "Transition"
+    "DeferredReady"
+    "Executive"
+    "FreePage"
+    "PageIn"
+    "PoolAllocation"
+    "DelayExecution"
+    "Suspended"
+    "UserRequest"
+    "WrExecutive"
+    "WrFreePage"
+    "WrPageIn"
+    "WrPoolAllocation"
+    "WrDelayExecution"
+    "WrSuspended"
+    "WrUserRequest"
+    "WrEventPair"
+    "WrQueue"
+    "WrLpcReceive"
+    "WrLpcReply"
+    "WrVirtualMemory"
+    "WrPageOut"
+    "WrRendezvous"
+    "Async"
+    "Network"
+    "Oem"
+    "Tcp"
+]
+
+/// Populate all 50 static NUL-terminated UTF-16LE display strings into the
+/// read-only static page starting at `base_va` (called by `ensure_ro_page`
+/// before sealing `PROT_READ`). Returns their guest VAs indexed by `UTIL_STRINGS`.
+priv fn populate_utildll_strings(base_va: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    let vas: Vec<u64> = Vec.with_capacity(50u64)
+    let cur = base_va
+    for i in 0u64..50u64 {
+        vas.push(cur)
+        let raw = win32_rt_base.utf8_to_utf16le_z(UTIL_STRINGS[i])
+        let _ = guest_write_bytes(cur, raw.view_of())
+        cur += raw.len()
+        if (cur & 3u64) != 0u64 {
+            cur += 4u64 - (cur & 3u64)
+        }
+    }
+    move vas
+}
+
+priv fn util_static_str(mut state: OsAdmin1State, idx: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_ro_page(mut state) { return 0u64 }
+    if idx < state.util_str_vas.len() {
+        state.util_str_vas[idx]
+    } else if !state.util_str_vas.is_empty() {
+        state.util_str_vas[UTIL_STR_UNKNOWN]
+    } else {
+        0u64
+    }
+}
+
+priv fn util_format_error(code: u32) -> str needs { OsAdmin1Host } {
+    if OsAdmin1Host.format_system_message(code) is .Some(msg) {
+        let trimmed = trim_end_crlf(msg)
+        if !trimmed.is_empty() { return move trimmed }
+    }
+    let out: str = "Error 0x"
+    out.push(format_hex_u32_upper(code))
+    out.push(" (")
+    out.push(u32_to_str(code))
+    out.push(")")
+    move out
+}
+
+priv fn util_get_system_message_w(code: u32, buf: u64, cch: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if buf == 0u64 || cch == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let text = util_format_error(code)
+    let _ = write_wide_z(buf, cch.to_u64(), text)
+    buf
+}
+
+priv fn util_get_system_message_a(code: u32, buf: u64, cch: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if buf == 0u64 || cch == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let text = util_format_error(code)
+    let _ = write_ansi_z(buf, cch.to_u64(), text)
+    buf
+}
+
+priv fn util_standard_error_message(prefix_va: u64, code: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let _ = read_wide_z_opt(prefix_va, 256u64)
+    let _ = util_format_error(code)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn util_str_connect_state(mut state: OsAdmin1State, st: u32, f_long: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let idx: u64 = match st {
+        0u32 => 1u64
+        1u32 => if f_long != 0i32 { 3u64 } else { 2u64 }
+        2u32 => if f_long != 0i32 { 5u64 } else { 4u64 }
+        3u32 => 6u64
+        4u32 => if f_long != 0i32 { 8u64 } else { 7u64 }
+        5u32 => 9u64
+        6u32 => 10u64
+        7u32 => 11u64
+        8u32 => 12u64
+        9u32 => 13u64
+        _ => UTIL_STR_UNKNOWN
+    }
+    util_static_str(mut state, idx)
+}
+
+priv fn util_str_async_connect_state(mut state: OsAdmin1State, st: u32, f_long: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    match st {
+        0u32 => util_static_str(mut state, 8u64)
+        1u32 => util_static_str(mut state, 14u64)
+        2u32 => util_static_str(mut state, 3u64)
+        3u32 => util_static_str(mut state, 15u64)
+        4u32 => util_static_str(mut state, 16u64)
+        _ => util_str_connect_state(mut state, st, f_long)
+    }
+}
+
+priv fn util_str_process_state(mut state: OsAdmin1State, st: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let idx: u64 = if st <= 7u32 { 17u64 + st.to_u64() } else { UTIL_STR_UNKNOWN }
+    util_static_str(mut state, idx)
+}
+
+priv fn util_str_system_wait_reason(mut state: OsAdmin1State, reason: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let idx: u64 = if reason <= 20u32 { 25u64 + reason.to_u64() } else { UTIL_STR_UNKNOWN }
+    util_static_str(mut state, idx)
+}
+
+priv fn util_str_sd_class(mut state: OsAdmin1State, sd_class: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let idx: u64 = if sd_class <= 3u32 { 46u64 + sd_class.to_u64() } else { UTIL_STR_UNKNOWN }
+    util_static_str(mut state, idx)
+}
+
+priv fn util_read_sid_bytes(p_sid: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if p_sid == 0u64 { return .None }
+    let .Some(rev) = guest_rd_u8(p_sid) else { return .None }
+    let .Some(sub_count) = guest_rd_u8(p_sid + 1u64) else { return .None }
+    if rev != 1u8 || sub_count > 15u8 { return .None }
+    let len = 8u64 + sub_count.to_u64() * 4u64
+    let bytes = guest_read_bytes(p_sid, len)
+    if bytes.len() != len { return .None }
+    .Some(move bytes)
+}
+
+priv fn util_sid_hex_key(sid: [u8]) -> str {
+    let digits = "0123456789ABCDEF"
+    let b = std.bytes.Bytes.with_capacity(sid.len() * 2u64)
+    for i in 0u64..sid.len() {
+        let v = sid[i]
+        b.push_byte(digits.byte(((v >> 4u8) & 0xFu8).to_u64()))
+        b.push_byte(digits.byte((v & 0xFu8).to_u64()))
+    }
+    bytes_to_utf8_lossy(b.view_of())
+}
+
+priv fn util_resolve_sid(sid: [u8]) -> str needs { OsAdmin1Host } {
+    if sid.len() < 8u64 { return "Unknown" }
+    let sub_count = sid[1u64].to_u64()
+    let auth: u64 = 0u64
+    for i in 2u64..8u64 {
+        auth = (auth << 8u64) | sid[i].to_u64()
+    }
+    let subs: Vec<u32> = Vec.with_capacity(sub_count)
+    for i in 0u64..sub_count {
+        let off = 8u64 + i * 4u64
+        if off + 4u64 <= sid.len() {
+            subs.push(std.bytes.load_u32_le(sid, off))
+        }
+    }
+    if auth == 1u64 && subs.len() == 1u64 && subs[0u64] == 0u32 { return "Everyone" }
+    if auth == 5u64 && subs.len() == 1u64 {
+        match subs[0u64] {
+            7u32 => return "NT AUTHORITY\\ANONYMOUS LOGON"
+            11u32 => return "NT AUTHORITY\\Authenticated Users"
+            18u32 => return "NT AUTHORITY\\SYSTEM"
+            19u32 => return "NT AUTHORITY\\LOCAL SERVICE"
+            20u32 => return "NT AUTHORITY\\NETWORK SERVICE"
+            _ => {}
+        }
+    }
+    if auth == 5u64 && subs.len() == 2u64 && subs[0u64] == 32u32 {
+        match subs[1u64] {
+            544u32 => return "BUILTIN\\Administrators"
+            545u32 => return "BUILTIN\\Users"
+            546u32 => return "BUILTIN\\Guests"
+            _ => {}
+        }
+    }
+    if auth == 5u64 && subs.len() >= 1u64 && subs[0u64] == 21u32 {
+        return host_user_name("User")
+    }
+    let out: str = "S-1-"
+    out.push(u64_to_str(auth))
+    for i in 0u64..subs.len() {
+        out.push("-")
+        out.push(u32_to_str(subs[i]))
+    }
+    move out
+}
+
+priv fn util_write_sid_user(resolved: str, p_user: u64, pcb_user: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let raw = win32_rt_base.utf8_to_utf16le_z(resolved)
+    let needed_units = raw.len() / 2u64
+    let cap = (guest_rd_u32(pcb_user) ?? 0u32).to_u64()
+    let _ = guest_wr_u32(pcb_user, needed_units.to_u32())
+    if p_user == 0u64 || cap < needed_units {
+        return bool_to_rax(fail_bool(ERROR_INSUFFICIENT_BUFFER))
+    }
+    let _ = guest_write_bytes(p_user, raw.view_of())
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn util_get_user_from_sid(p_sid: u64, p_user: u64, pcb_user: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if pcb_user == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    let .Some(sid) = util_read_sid_bytes(p_sid) else {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let resolved = util_resolve_sid(sid.view_of())
+    util_write_sid_user(resolved, p_user, pcb_user)
+}
+
+priv fn util_cached_get_user_from_sid(
+    mut state: OsAdmin1State,
+    p_sid: u64,
+    p_user: u64,
+    pcb_user: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if pcb_user == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    let .Some(sid) = util_read_sid_bytes(p_sid) else {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let key = util_sid_hex_key(sid.view_of())
+    let resolved: str = match state.util_sid_cache.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => {
+            let r = util_resolve_sid(sid.view_of())
+            state.util_sid_cache.insert(move key, r.clone())
+            move r
+        }
+    }
+    util_write_sid_user(resolved, p_user, pcb_user)
+}
+
+priv fn util_query_current_winstation(
+    state: OsAdmin1State,
+    p_ws_name: u64,
+    p_user_name: u64,
+    p_logon_id: u64,
+    p_flags: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    match winsta_resolve_logon_id(state, WINSTA_LOGONID_CURRENT) {
+        .Ok(info) => {
+            if p_ws_name != 0u64 { let _ = write_wide_z(p_ws_name, 33u64, info.1) }
+            if p_user_name != 0u64 {
+                let user: str = if info.0 == 0u32 { "" } else { host_user_name("player") }
+                let _ = write_wide_z(p_user_name, 21u64, user)
+            }
+            if p_logon_id != 0u64 { let _ = guest_wr_u32(p_logon_id, info.0) }
+            if p_flags != 0u64 { let _ = guest_wr_u32(p_flags, info.2) }
+        }
+        .Err(_) => {
+            if p_ws_name != 0u64 { let _ = write_wide_z(p_ws_name, 33u64, "Console") }
+            if p_user_name != 0u64 { let _ = write_wide_z(p_user_name, 21u64, host_user_name("User")) }
+            if p_logon_id != 0u64 { let _ = guest_wr_u32(p_logon_id, 1u32) }
+            if p_flags != 0u64 { let _ = guest_wr_u32(p_flags, 0u32) }
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn util_civil_from_days(z_in: i64) -> (i64, u32, u32) {
+    let z = z_in + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = (z - era * 146_097i64).cast_unsigned()
+    let yoe = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y = yoe.cast_signed() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = (doy - (153u64 * mp + 2u64) / 5u64 + 1u64).to_u32()
+    let m = (if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }).to_u32()
+    let year = y + (if m <= 2u32 { 1i64 } else { 0i64 })
+    (year, m, d)
+}
+
+priv fn util_format_filetime_utc(ft_100ns: i64) -> str {
+    let total_secs = div_euclid_i64(ft_100ns, TICKS_PER_SECOND) - WINDOWS_EPOCH_OFFSET_SECS
+    let days = div_euclid_i64(total_secs, 86_400i64)
+    let secs_of_day = rem_euclid_i64(total_secs, 86_400i64).cast_unsigned()
+    let (year, month, day) = util_civil_from_days(days)
+    let hour = secs_of_day / 3600u64
+    let minute = (secs_of_day % 3600u64) / 60u64
+    let second = secs_of_day % 60u64
+    let out = pad_i64_year(year)
+    out.push("-")
+    out.push(pad_u64(month.to_u64(), 2u64))
+    out.push("-")
+    out.push(pad_u64(day.to_u64(), 2u64))
+    out.push(" ")
+    out.push(pad_u64(hour, 2u64))
+    out.push(":")
+    out.push(pad_u64(minute, 2u64))
+    out.push(":")
+    out.push(pad_u64(second, 2u64))
+    move out
+}
+
+priv fn util_calculate_diff_time(first_u64: u64, second_u64: u64) -> u64 {
+    let first = first_u64.cast_signed()
+    let second = second_u64.cast_signed()
+    (sat_sub_i64(second, first) / TICKS_PER_SECOND).cast_unsigned()
+}
+
+priv fn util_calculate_elapsed_time(p_start: u64, p_end: u64, p_elapsed: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if p_start == 0u64 || p_end == 0u64 || p_elapsed == 0u64 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let start = (guest_rd_u64(p_start) ?? 0u64).cast_signed()
+    let end = (guest_rd_u64(p_end) ?? 0u64).cast_signed()
+    let diff = sat_sub_i64(end, start)
+    let diff_secs: u64 = if diff <= 0i64 { 0u64 } else { (diff / TICKS_PER_SECOND).cast_unsigned() }
+    let days = std.num.min(diff_secs / 86_400u64, std.u16.MAX.to_u64()).to_u16()
+    let rem = diff_secs % 86_400u64
+    let hours = (rem / 3_600u64).to_u16()
+    let minutes = ((rem % 3_600u64) / 60u64).to_u16()
+    let seconds = (rem % 60u64).to_u16()
+    let _ = guest_wr_u16(p_elapsed, days)
+    let _ = guest_wr_u16(p_elapsed + 2u64, hours)
+    let _ = guest_wr_u16(p_elapsed + 4u64, minutes)
+    let _ = guest_wr_u16(p_elapsed + 6u64, seconds)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn util_compare_elapsed_time(p1: u64, p2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p1 == 0u64 && p2 == 0u64 { return i32_to_rax(0i32) }
+    if p1 == 0u64 { return i32_to_rax(-1i32) }
+    if p2 == 0u64 { return i32_to_rax(1i32) }
+    for i in 0u64..4u64 {
+        let a = guest_rd_u16(p1 + i * 2u64) ?? 0u16
+        let b = guest_rd_u16(p2 + i * 2u64) ?? 0u16
+        if a < b { return i32_to_rax(-1i32) }
+        if a > b { return i32_to_rax(1i32) }
+    }
+    i32_to_rax(0i32)
+}
+
+priv fn util_elapsed_time_string(p_elapsed: u64, inc_sec: i32, buf: u64, cch: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if p_elapsed == 0u64 || buf == 0u64 || cch == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let days = (guest_rd_u16(p_elapsed) ?? 0u16).to_u64()
+    let hours = (guest_rd_u16(p_elapsed + 2u64) ?? 0u16).to_u64()
+    let minutes = (guest_rd_u16(p_elapsed + 4u64) ?? 0u16).to_u64()
+    let seconds = (guest_rd_u16(p_elapsed + 6u64) ?? 0u16).to_u64()
+    let out: str = ""
+    if days > 0u64 {
+        out.push(u64_to_str(days))
+        out.push("+")
+        out.push(pad_u64(hours, 2u64))
+        out.push(":")
+        out.push(pad_u64(minutes, 2u64))
+        if inc_sec != 0i32 {
+            out.push(":")
+            out.push(pad_u64(seconds, 2u64))
+        }
+    } else if hours > 0u64 {
+        out.push(pad_u64(hours, 2u64))
+        out.push(":")
+        out.push(pad_u64(minutes, 2u64))
+        if inc_sec != 0i32 {
+            out.push(":")
+            out.push(pad_u64(seconds, 2u64))
+        }
+    } else if inc_sec != 0i32 {
+        out.push(pad_u64(minutes, 2u64))
+        out.push(":")
+        out.push(pad_u64(seconds, 2u64))
+    } else {
+        out.push(u64_to_str(minutes))
+    }
+    write_wide_z(buf, cch.to_u64(), out)
+}
+
+priv fn util_date_time_string(p_ft: u64, buf: u64, cch: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if p_ft == 0u64 || buf == 0u64 || cch == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let ft = (guest_rd_u64(p_ft) ?? 0u64).cast_signed()
+    write_wide_z(buf, cch.to_u64(), util_format_filetime_utc(ft))
+}
+
+priv fn util_current_date_time_string(buf: u64, cch: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if buf == 0u64 || cch == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let ft = OsAdmin1Host.current_filetime().cast_signed()
+    write_wide_z(buf, cch.to_u64(), util_format_filetime_utc(ft))
+}
+
+priv fn util_is_part_of_domain(p_is_domain: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_is_domain == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    let _ = guest_wr_u32(p_is_domain, 0u32)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn util_enumerate_multi_user_servers(pp_servers: u64, p_count: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pp_servers != 0u64 { guest_wr_null_out(pp_servers) }
+    if p_count != 0u64 { let _ = guest_wr_u32(p_count, 0u32) }
+    if pp_servers == 0u64 || p_count == 0u64 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn util_split_decorated(raw: str) -> Option<(str, str)> {
+    if raw.len() < 3u64 || !raw.ends_with(")") { return .None }
+    let i = raw.len() - 2u64
+    while i > 0u64 {
+        if raw.byte(i - 1u64) == 32u8 && raw.byte(i) == 40u8 {
+            let dev = raw[0u64..i - 1u64].clone()
+            let port = raw[i + 1u64..raw.len() - 1u64].clone()
+            return .Some((move dev, move port))
+        }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn util_form_decorated_async_device_name(
+    p_dev: u64,
+    p_port: u64,
+    p_out: u64,
+    cch_out: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_dev == 0u64 || p_port == 0u64 || p_out == 0u64 || cch_out == 0u32 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let dev = read_wide_z(p_dev, 256u64)
+    let port = read_wide_z(p_port, 256u64)
+    let combined = dev.clone()
+    combined.push(" (")
+    combined.push(port)
+    combined.push(")")
+    if win32_rt_base.utf16_code_unit_len(combined) + 1u64 > cch_out.to_u64() {
+        return bool_to_rax(fail_bool(ERROR_INSUFFICIENT_BUFFER))
+    }
+    let _ = write_wide_z(p_out, cch_out.to_u64(), combined)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn util_parse_decorated_async_device_name(
+    p_dec: u64,
+    p_dev: u64,
+    cch_dev: u32,
+    p_port: u64,
+    cch_port: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw) = read_wide_z_opt(p_dec, 512u64) else {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let (dev, port): (str, str) = match util_split_decorated(raw) {
+        .Some(p) => move p
+        .None => (move raw, "")
+    }
+    if p_dev != 0u64 && cch_dev > 0u32 { let _ = write_wide_z(p_dev, cch_dev.to_u64(), dev) }
+    if p_port != 0u64 && cch_port > 0u32 { let _ = write_wide_z(p_port, cch_port.to_u64(), port) }
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn util_get_associated_port_name(p_dev: u64, p_port: u64, cch_port: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if p_dev == 0u64 || p_port == 0u64 || cch_port == 0u32 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let .Some(raw) = read_wide_z_opt(p_dev, 512u64) else {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let .Some(pair) = util_split_decorated(raw) else {
+        return bool_to_rax(fail_bool(ERROR_FILE_NOT_FOUND))
+    }
+    let _ = write_wide_z(p_port, cch_port.to_u64(), pair.1)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn util_init_anon_compare_list(pp_list: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if pp_list == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    let _ = guest_wr_u64(pp_list, 1u64)
+    set_last_error(ERROR_SUCCESS)
+    bool_to_rax(WIN32_TRUE)
+}

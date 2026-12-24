@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/// Dispatch band constants, canonical DLL keys, sealed read-only page layout,
+/// internal COM/thunk vtable slot layout, standard Win32/NTSTATUS/HRESULT codes,
+/// COM IIDs/CLSIDs, and Win64 argument/descriptor ABI structures for
+/// `win32_t3_os_admin_1` (slot `0xB5`).
+namespace win32_t3_os_admin_1
+
+// ---------------------------------------------------------------------------
+// Package ABI & dispatch band layout (slot 0xB5, 16 MiB band)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_B500_0000u64
+pub const DISPATCH_STRIDE: u64 = 16u64
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_B600_0000u64
+
+pub const EXPORT_COUNT: u64 = 397u64
+pub const FORWARD_COUNT: u64 = 13u64
+pub const DATA_EXPORT_COUNT: u64 = 4u64
+pub const TOTAL_TSV_EXPORTS: u64 = 414u64
+pub const FIXED_ORDINAL_COUNT: u64 = 28u64
+pub const ORDINAL_ONLY_COUNT: u64 = 27u64
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal `wow64win.dll` `sdwhwin32` service thunk tokens (10 slots).
+pub const WOW64WIN_THUNK_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+pub const WOW64WIN_THUNK_COUNT: u64 = 10u64
+pub const WOW64WIN_THUNK_END: u64 = WOW64WIN_THUNK_BASE + (WOW64WIN_THUNK_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (`mstask` 82 + `wuapi` 177 = 259 slots).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0002_0000u64
+pub const COM_VTABLE_COUNT: u64 = 259u64
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `HostCall` (`[RSP]` = 32-byte shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+// ---------------------------------------------------------------------------
+// Canonical DLL keys (matching `port_manifest.dll_map.canonical_dll` & TSV)
+// ---------------------------------------------------------------------------
+
+pub const DLL_APISETSCHEMA: str = "apisetschema.dll"
+pub const DLL_MSTASK: str = "mstask.dll"
+pub const DLL_PIDGEN: str = "pidgen.dll"
+pub const DLL_PROFAPI: str = "profapi.dll"
+pub const DLL_PSAPI: str = "psapi.dll"
+pub const DLL_REGAPI: str = "regapi.dll"
+pub const DLL_SCHEDSVC: str = "schedsvc.dll"
+pub const DLL_SFC: str = "sfc.dll"
+pub const DLL_UPDSPAPI: str = "updspapi.dll"
+pub const DLL_USERENV: str = "userenv.dll"
+pub const DLL_UTILDLL: str = "utildll.dll"
+pub const DLL_WINSTA: str = "winsta.dll"
+pub const DLL_WOW32: str = "wow32.dll"
+pub const DLL_WOW64CPU: str = "wow64cpu.dll"
+pub const DLL_WOW64WIN: str = "wow64win.dll"
+pub const DLL_WUAPI: str = "wuapi.dll"
+pub const DLL_XTAJIT64: str = "xtajit64.dll"
+pub const DLL_KERNEL32: str = "kernel32.dll"
+
+/// Canonical DLL names owned by this slice that are not yet present in
+/// `port-runner/bands.blood`'s `BUILTIN_DLL_NAMES` (`psapi.dll` and
+/// `userenv.dll` are already listed; 15 new entries required).
+pub const NEW_BUILTIN_DLL_NAMES: [str; 15] = [
+    "apisetschema.dll"
+    "mstask.dll"
+    "pidgen.dll"
+    "profapi.dll"
+    "regapi.dll"
+    "schedsvc.dll"
+    "sfc.dll"
+    "updspapi.dll"
+    "utildll.dll"
+    "winsta.dll"
+    "wow32.dll"
+    "wow64cpu.dll"
+    "wow64win.dll"
+    "wuapi.dll"
+    "xtajit64.dll"
+]
+
+// Per-DLL dense export ranges inside `0..397` (`psapi.dll` is forward-only)
+pub const RANGE_APISETSCHEMA_START: u64 = 0u64
+pub const RANGE_MSTASK_START: u64 = 4u64
+pub const RANGE_PIDGEN_START: u64 = 26u64
+pub const RANGE_PROFAPI_START: u64 = 33u64
+pub const RANGE_REGAPI_START: u64 = 50u64
+pub const RANGE_SCHEDSVC_START: u64 = 119u64
+pub const RANGE_SFC_START: u64 = 120u64
+pub const RANGE_UPDSPAPI_START: u64 = 135u64
+pub const RANGE_USERENV_START: u64 = 217u64
+pub const RANGE_UTILDLL_START: u64 = 224u64
+pub const RANGE_WINSTA_START: u64 = 260u64
+pub const RANGE_WOW32_START: u64 = 323u64
+pub const RANGE_WOW64CPU_START: u64 = 340u64
+pub const RANGE_WOW64WIN_START: u64 = 364u64
+pub const RANGE_WUAPI_START: u64 = 365u64
+pub const RANGE_XTAJIT64_START: u64 = 369u64
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable token slot bases (relative to COM_VTABLE_BASE / 16)
+// ---------------------------------------------------------------------------
+
+// mstask.dll (5 + 11 + 7 + 6 + 44 + 9 = 82 slots)
+priv const VT_MSTASK_CF: u64 = 0u64
+priv const VT_MSTASK_SCHED: u64 = 5u64
+priv const VT_MSTASK_ENUM: u64 = 16u64
+priv const VT_MSTASK_TRIG: u64 = 23u64
+priv const VT_MSTASK_TASK: u64 = 29u64
+priv const VT_MSTASK_PFILE: u64 = 73u64
+priv const VT_MSTASK_END: u64 = 82u64
+
+// wuapi.dll (5 + 10 + 17 + 11 + 25 + 18 + 28 + 15 + 9 + 17 + 14 + 8 = 177 slots)
+priv const VT_WU_CF: u64 = 82u64
+priv const VT_WU_ROCOLL: u64 = 87u64
+priv const VT_WU_UCOLL: u64 = 97u64
+priv const VT_WU_SR: u64 = 114u64
+priv const VT_WU_SEARCHER: u64 = 125u64
+priv const VT_WU_DOWNLOADER: u64 = 150u64
+priv const VT_WU_INSTALLER: u64 = 168u64
+priv const VT_WU_SESSION: u64 = 196u64
+priv const VT_WU_SYSINFO: u64 = 211u64
+priv const VT_WU_AUSETTINGS: u64 = 220u64
+priv const VT_WU_AU: u64 = 237u64
+priv const VT_WU_AGENTINFO: u64 = 251u64
+
+// Sealed PROT_READ static page layout (16 KiB)
+priv const RO_PAGE_BYTES: u64 = 0x4000u64
+priv const RO_OFF_WOW64WIN_PTRS: u64 = 0x0820u64
+priv const RO_OFF_WOW64WIN_ARGS: u64 = 0x0870u64
+priv const RO_OFF_SDWHWIN32: u64 = 0x0880u64
+priv const RO_OFF_SDWHCON: u64 = 0x08A0u64
+priv const RO_OFF_TURBO_JUMP: u64 = 0x08C0u64
+priv const RO_OFF_BOP_THUNK: u64 = 0x08D0u64
+priv const RO_OFF_UTIL_STRS: u64 = 0x0900u64
+
+// ---------------------------------------------------------------------------
+// Standard Win32 / NTSTATUS / HRESULT codes
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const CURRENT_PROCESS_TOKEN: u64 = 0xFFFF_FFFF_FFFF_FFFCu64
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const DISP_E_MEMBERNOTFOUND: i32 = -0x7FFD_FFFD // 0x8002_0003
+pub const DISP_E_UNKNOWNNAME: i32 = -0x7FFD_FFFA // 0x8002_0006
+pub const SCHED_S_TASK_READY: i32 = 0x0004_1300
+pub const SCHED_S_TASK_HAS_NOT_RUN: i32 = 0x0004_1303
+pub const HRESULT_FILE_NOT_FOUND: i32 = -0x7FF8_FFFE // 0x8007_0002
+pub const HRESULT_FILE_EXISTS: i32 = -0x7FF8_FFB0 // 0x8007_0050
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_NOT_IMPLEMENTED: i32 = -0x3FFF_FFFE // 0xC000_0002
+pub const STATUS_INVALID_HANDLE: i32 = -0x3FFF_FFF8 // 0xC000_0008
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3 // 0xC000_000D
+pub const STATUS_INVALID_SYSTEM_SERVICE: i32 = -0x3FFF_FFE4 // 0xC000_001C
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45 // 0xC000_00BB
+pub const STATUS_APISET_NOT_PRESENT: i32 = -0x3FFF_FB7E // 0xC000_0482
+pub const RPC_NT_SERVER_UNAVAILABLE: i32 = -0x3FFD_FFE9 // 0xC002_0017
+pub const STATUS_CTX_WINSTATION_NOT_FOUND: i32 = -0x3FF5_FFEA // 0xC00A_0016
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_NO_MORE_FILES: u32 = 18u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_BAD_NETPATH: u32 = 53u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_BUSY: u32 = 170u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_NO_TOKEN: u32 = 1008u32
+pub const ERROR_SERVICE_DISABLED: u32 = 1058u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_NO_SUCH_USER: u32 = 1317u32
+pub const ERROR_INVALID_SID: u32 = 1337u32
+pub const ERROR_NO_SUCH_DOMAIN: u32 = 1355u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERROR_TIMEOUT: u32 = 1460u32
+pub const RPC_S_SERVER_UNAVAILABLE: u32 = 1722u32
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784u32
+pub const APE_AT_ID_NOT_FOUND: u32 = 0x0000_0EDEu32
+pub const ERROR_CTX_WINSTATION_NOT_FOUND: u32 = 7022u32
+pub const ERROR_CTX_SHADOW_INVALID: u32 = 7050u32
+pub const ERROR_CTX_SHADOW_NOT_RUNNING: u32 = 7057u32
+pub const ERROR_SECTION_NOT_FOUND: u32 = 0xE000_0101u32
+pub const ERROR_LINE_NOT_FOUND: u32 = 0xE000_0102u32
+
+pub const HKEY_CLASSES_ROOT: u32 = 0x8000_0000u32
+pub const HKEY_CURRENT_USER: u32 = 0x8000_0001u32
+pub const HKEY_LOCAL_MACHINE: u32 = 0x8000_0002u32
+pub const HKEY_USERS: u32 = 0x8000_0003u32
+
+pub const WAIT_OBJECT_0: u32 = 0u32
+pub const WAIT_ABANDONED_0: u32 = 0x80u32
+pub const WAIT_TIMEOUT: u32 = 0x102u32
+
+// ---------------------------------------------------------------------------
+// Standard COM IIDs
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0000u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICLASSFACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_0001u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPERSIST: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_010Cu32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IPERSISTFILE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0000_010Bu32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IDISPATCH: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0002_0400u32
+    data2: 0x0000u16
+    data3: 0x0000u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+
+// ---------------------------------------------------------------------------
+// Public errors, export descriptors, and Win64 argument frames
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct OsAdmin1DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OsAdmin1ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Distinguishes a host-handled allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Result of a host `AcquirePolicyMutex` wait.
+@derive(Copy, Eq, Show)
+pub enum PolicyMutexWait {
+    Acquired(u64)
+    Abandoned(u64)
+    TimedOut
+    Unavailable
+}
+
+/// Snapshot of WTS session configuration mirrored across `winsta` & `wtsapi32`.
+@derive(Default, Eq, Show)
+pub struct WtsConfigInfo {
+    pub version: u32 = 1u32
+    pub connect_client_drives_at_logon: u32 = 0u32
+    pub connect_printer_at_logon: u32 = 0u32
+    pub disable_printer_redirection: u32 = 0u32
+    pub disable_default_main_client_printer: u32 = 0u32
+    pub shadow_settings: u32 = 0u32
+    pub logon_user_name: str = ""
+    pub logon_domain: str = ""
+    pub work_directory: str = ""
+    pub initial_program: str = ""
+    pub application_name: str = ""
+}
+
+/// Win64 integer/pointer arguments (`rcx`, `rdx`, `r8`, `r9`, and stack arg base).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn hresult_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+priv fn ntstatus_to_rax(st: i32) -> u64 {
+    st.cast_unsigned().to_u64()
+}
+
+priv fn bool_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn hresult_from_win32(code: u32) -> i32 {
+    if code == 0u32 { S_OK } else { (0x8007_0000u32 | (code & 0xFFFFu32)).cast_signed() }
+}

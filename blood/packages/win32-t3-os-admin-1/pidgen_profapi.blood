@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{pidgen,profapi}.rs
+// (Ported from Wine 11.23 dlls/{pidgen,profapi}/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `pidgen.dll` (7 exports: `PIDGen{A,W}`, `PIDGenSimp{A,W}`, `SetupPIDGen{A,W}`,
+/// `VerifyPIDSequenceW`) and `profapi.dll` (17 strictly ordinal-only exports
+/// `#101..#117`: basic user profile folders, environment block, and
+/// AppContainer path/registry/enumerator helpers).
+namespace win32_t3_os_admin_1
+
+// ---------------------------------------------------------------------------
+// pidgen.dll — Microsoft PID 2.0 / DigitalProductID generator & verifier
+// ---------------------------------------------------------------------------
+
+priv const DEFAULT_BASE24: str = "BCDFGHJKMPQRTVWXY2346789"
+priv const DIGITAL_PID_MIN_LEN: u64 = 164u64
+
+priv fn pidgen_normalize_cd_key(raw: str, alphabet: str) -> Option<str> {
+    let cleaned = std.bytes.Bytes.with_capacity(25u64)
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 45u8 || is_ascii_ws(b) { continue }
+        let up = ascii_upper(b)
+        if !str_contains_byte(alphabet, up) { return .None }
+        cleaned.push_byte(up)
+    }
+    if cleaned.len() != 25u64 { return .None }
+    (try cleaned.to_str()).ok()
+}
+
+priv fn pidgen_compute_pid2(clean_key: str, mpc: str, f_oem: bool) -> (str, u32) {
+    let acc: u64 = 0x517C_C1B7_2722_0A95u64
+    for i in 0u64..clean_key.len() {
+        acc = wrap_add64(wrap_mul64(acc, 6364136223846793005u64), clean_key.byte(i).to_u64())
+    }
+    let seq = low_u32(acc >> 16u64) % 999_999_999u32
+    let mpc_buf = std.bytes.Bytes.with_capacity(5u64)
+    for i in 0u64..mpc.len() {
+        if mpc_buf.len() >= 5u64 { break }
+        let b = mpc.byte(i)
+        if is_ascii_digit(b) { mpc_buf.push_byte(b) }
+    }
+    let mpc5: str = if mpc_buf.len() == 5u64 {
+        (try mpc_buf.to_str()).ok() ?? "55274"
+    } else {
+        "55274"
+    }
+    let mid: str = if f_oem {
+        "OEM"
+    } else {
+        pad_u64(((seq / 1_000_000u32) % 1000u32).to_u64(), 3u64)
+    }
+    let body7 = pad_u64((seq % 10_000_000u32).to_u64(), 7u64)
+    let tail5 = pad_u64((low_u32(acc >> 40u64) % 100_000u32).to_u64(), 5u64)
+    let out: str = ""
+    out.push(mpc5)
+    out.push("-")
+    out.push(mid)
+    out.push("-")
+    out.push(body7)
+    out.push("-")
+    out.push(tail5)
+    (move out, seq)
+}
+
+priv fn pidgen_write_digital_pid(lpb_dig_pid: u64, pid2: str) needs { port_guest_mem.GuestMemSys } {
+    if lpb_dig_pid == 0u64 { return }
+    let .Some(cap_u32) = guest_rd_u32(lpb_dig_pid) else { return }
+    let cap = cap_u32.to_u64()
+    if cap < 32u64 { return }
+    let write_len = std.num.min(cap, DIGITAL_PID_MIN_LEN)
+    let _ = guest_zero(lpb_dig_pid + 4u64, write_len - 4u64)
+    let _ = guest_wr_u32(lpb_dig_pid, write_len.to_u32())
+    let _ = guest_wr_u16(lpb_dig_pid + 4u64, 3u16)
+    let _ = guest_wr_u16(lpb_dig_pid + 6u64, 0u16)
+    let _ = write_ansi_z(lpb_dig_pid + 8u64, 24u64, pid2)
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn pidgen_validate_pid2_format(s: str) -> bool {
+    let trimmed = trim_ascii(s)
+    let parts = trimmed.split("-")
+    if parts.len() != 4u64 { return false }
+    parts[0u64].len() == 5u64
+        && is_all_ascii_digits(parts[0u64])
+        && parts[1u64].len() == 3u64
+        && (eq_ci(parts[1u64], "OEM") || is_all_ascii_digits(parts[1u64]))
+        && parts[2u64].len() == 7u64
+        && is_all_ascii_digits(parts[2u64])
+        && parts[3u64].len() == 5u64
+        && is_all_ascii_digits(parts[3u64])
+}
+
+priv fn pidgen_common(
+    key_va: u64,
+    mpc_va: u64,
+    local24_va: u64,
+    f_oem: bool,
+    pid2_va: u64,
+    dig_pid_va: u64,
+    seq_va: u64,
+    ccp_va: u64,
+    pss_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(raw_key) = read_str_opt(key_va, MAX_GUEST_STR, wide) else {
+        return bool_to_rax(WIN32_FALSE)
+    }
+    let alphabet: str = match read_str_opt(local24_va, 256u64, wide) {
+        .Some(s) if s.len() == 24u64 => move s
+        _ => DEFAULT_BASE24
+    }
+    let .Some(clean) = pidgen_normalize_cd_key(raw_key, alphabet) else {
+        return bool_to_rax(WIN32_FALSE)
+    }
+    let mpc = read_str_opt(mpc_va, 256u64, wide) ?? ""
+    let (pid2, seq) = pidgen_compute_pid2(clean, mpc, f_oem)
+    if pid2_va != 0u64 {
+        if wide {
+            let _ = write_wide_z(pid2_va, 24u64, pid2)
+        } else {
+            let _ = write_ansi_z(pid2_va, 24u64, pid2)
+        }
+    }
+    pidgen_write_digital_pid(dig_pid_va, pid2)
+    if seq_va != 0u64 { let _ = guest_wr_u32(seq_va, seq) }
+    if ccp_va != 0u64 { let _ = guest_wr_u32(ccp_va, 0u32) }
+    if pss_va != 0u64 { let _ = guest_wr_u32(pss_va, 0u32) }
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn pidgen_gen(a: Win64Args, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    pidgen_common(
+        a.arg(0u64),
+        a.arg(1u64),
+        a.arg(4u64),
+        a.i32(8u64) != 0i32,
+        a.arg(9u64),
+        a.arg(10u64),
+        a.arg(11u64),
+        a.arg(12u64),
+        a.arg(13u64),
+        wide,
+    )
+}
+
+priv fn pidgen_setup(a: Win64Args, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    pidgen_common(
+        a.arg(0u64),
+        a.arg(1u64),
+        0u64,
+        a.i32(3u64) != 0i32,
+        a.arg(4u64),
+        a.arg(5u64),
+        0u64,
+        a.arg(6u64),
+        0u64,
+        wide,
+    )
+}
+
+priv fn pidgen_simp(cd_key: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = read_str_opt(cd_key, MAX_GUEST_STR, wide)
+    0u64
+}
+
+priv fn pidgen_verify_sequence_w(pid_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(pid) = read_wide_z_opt(pid_va, 256u64) else {
+        return bool_to_rax(WIN32_FALSE)
+    }
+    bool_to_rax(if pidgen_validate_pid2_format(pid) { WIN32_TRUE } else { WIN32_FALSE })
+}
+
+// ---------------------------------------------------------------------------
+// profapi.dll — User Profile Basic API (ordinals 101..=117, ordinal-only)
+// ---------------------------------------------------------------------------
+
+priv const PROFAPI_FOLDER_CREATE: u32 = 0x0000_0001u32
+priv const PROF_ENUM_HANDLE_BASE: u32 = 0x5052_4601u32
+
+priv struct ProfState {
+    loaded_profiles: Map<str, u32>
+    next_enum_id: u32
+    enumerators: Map<u64, Vec<str>>
+}
+
+priv fn prof_state_empty() -> ProfState {
+    ProfState {
+        loaded_profiles: Map.new()
+        next_enum_id: PROF_ENUM_HANDLE_BASE
+        enumerators: Map.new()
+    }
+}
+
+priv fn prof_current_username() -> str needs { OsAdmin1Host } {
+    if OsAdmin1Host.get_env("USERNAME") is .Some(u) {
+        if !u.is_empty() { return move u }
+    }
+    host_user_name("player")
+}
+
+priv fn prof_current_user_root() -> str needs { OsAdmin1Host } {
+    if OsAdmin1Host.get_env("USERPROFILE") is .Some(p) {
+        if !p.is_empty() { return trim_end_slashes(p) }
+    }
+    let out: str = "C:\\Users\\"
+    out.push(prof_current_username())
+    move out
+}
+
+priv fn prof_root_for_sid(sid: Option<str>) -> str needs { OsAdmin1Host } {
+    if sid is .Some(raw) {
+        let s = trim_ascii(raw)
+        if eq_ci(s, "S-1-5-18") { return "C:\\Windows\\System32\\config\\systemprofile" }
+        if eq_ci(s, "S-1-5-19") { return "C:\\Windows\\ServiceProfiles\\LocalService" }
+        if eq_ci(s, "S-1-5-20") { return "C:\\Windows\\ServiceProfiles\\NetworkService" }
+    }
+    prof_current_user_root()
+}
+
+priv fn prof_join(base: str, suffix: str) -> str {
+    let out = base.clone()
+    out.push(suffix)
+    move out
+}
+
+priv fn prof_resolve_folder(folder_type: u32, sid: Option<str>) -> Option<str> needs {
+    OsAdmin1Host
+} {
+    let root = prof_root_for_sid(sid)
+    match folder_type {
+        0u32 => .Some(move root)
+        1u32 => .Some("C:\\Users\\Default")
+        2u32 => .Some("C:\\Users\\Public")
+        3u32 => .Some("C:\\ProgramData")
+        4u32 => .Some("C:\\Users")
+        5u32 => .Some(prof_join(root, "\\AppData\\Local"))
+        6u32 => .Some(prof_join(root, "\\AppData\\Roaming"))
+        7u32 => .Some(prof_join(root, "\\AppData\\LocalLow"))
+        8u32 => .Some(prof_join(root, "\\AppData\\Local\\Temp"))
+        _ => .None
+    }
+}
+
+priv fn prof_standard_env_pairs() -> Vec<(str, str)> needs { OsAdmin1Host } {
+    let user = prof_current_username()
+    let profile = prof_current_user_root()
+    let local_appdata = prof_join(profile, "\\AppData\\Local")
+    let roaming_appdata = prof_join(profile, "\\AppData\\Roaming")
+    let temp = prof_join(local_appdata, "\\Temp")
+    let comp = host_computer_name("WORKSTATION")
+    let homepath: str = "\\Users\\"
+    homepath.push(user)
+    let pairs: Vec<(str, str)> = Vec.with_capacity(15u64)
+    pairs.push(("ALLUSERSPROFILE", "C:\\ProgramData"))
+    pairs.push(("APPDATA", move roaming_appdata))
+    pairs.push(("COMPUTERNAME", move comp))
+    pairs.push(("HOMEDRIVE", "C:"))
+    pairs.push(("HOMEPATH", move homepath))
+    pairs.push(("LOCALAPPDATA", move local_appdata))
+    pairs.push(("ProgramData", "C:\\ProgramData"))
+    pairs.push(("PUBLIC", "C:\\Users\\Public"))
+    pairs.push(("SystemDrive", "C:"))
+    pairs.push(("SystemRoot", "C:\\Windows"))
+    pairs.push(("TEMP", temp.clone()))
+    pairs.push(("TMP", move temp))
+    pairs.push(("USERNAME", move user))
+    pairs.push(("USERPROFILE", move profile))
+    pairs.push(("windir", "C:\\Windows"))
+    move pairs
+}
+
+priv fn prof_lookup_env(name: str) -> Option<str> needs { OsAdmin1Host } {
+    let pairs = prof_standard_env_pairs()
+    for i in 0u64..pairs.len() {
+        let p = pairs[i]
+        if eq_ci(p.0, name) { return .Some(p.1.clone()) }
+    }
+    OsAdmin1Host.get_env(name)
+}
+
+priv fn prof_expand_percent_vars(input: str) -> str needs { OsAdmin1Host } {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0u64
+    let n = input.len()
+    while i < n {
+        let b = input.byte(i)
+        if b != 37u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        let rest_start = i + 1u64
+        let closing = n
+        let j = rest_start
+        while j < n {
+            if input.byte(j) == 37u8 {
+                closing = j
+                break
+            }
+            j += 1u64
+        }
+        if closing >= n {
+            out.push_byte(37u8)
+            i += 1u64
+            continue
+        }
+        if closing == rest_start {
+            out.push_byte(37u8)
+            i = closing + 1u64
+            continue
+        }
+        let key = input[rest_start..closing].clone()
+        if prof_lookup_env(key) is .Some(val) {
+            out.push_str(val)
+            i = closing + 1u64
+        } else {
+            out.push_byte(37u8)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => input.clone() }
+}
+
+priv fn prof_sanitize_component(raw: str) -> str {
+    let t = trim_slashes(trim_ascii(raw))
+    t.replace("/", "\\")
+}
+
+priv fn prof_load_profile_basic(mut state: OsAdmin1State, sid: u64, out_hkey: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let .Some(sid_str) = read_wide_z_opt(sid, MAX_GUEST_STR) else {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    if sid_str.is_empty() { return hresult_to_rax(E_INVALIDARG) }
+    let root = prof_root_for_sid(.Some(sid_str.clone()))
+    let _ = OsAdmin1Host.vfs_create_dir_all(root)
+    let cur = state.prof.loaded_profiles.lookup(sid_str) ?? 0u32
+    state.prof.loaded_profiles.insert(move sid_str, sat_add32(cur, 1u32))
+    if out_hkey != 0u64 {
+        let _ = guest_wr_u64(out_hkey, HKEY_CURRENT_USER.to_u64())
+    }
+    hresult_to_rax(S_OK)
+}
+
+priv fn prof_unload_profile_basic(mut state: OsAdmin1State, sid: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(sid_str) = read_wide_z_opt(sid, MAX_GUEST_STR) else {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    if sid_str.is_empty() { return hresult_to_rax(E_INVALIDARG) }
+    let .Some(cur) = state.prof.loaded_profiles.remove(sid_str) else {
+        return hresult_to_rax(hresult_from_win32(ERROR_NOT_FOUND))
+    }
+    if cur > 1u32 {
+        state.prof.loaded_profiles.insert(move sid_str, cur - 1u32)
+    }
+    hresult_to_rax(S_OK)
+}
+
+priv fn prof_get_folder_path_alloc(
+    mut state: OsAdmin1State,
+    folder_type: u32,
+    sid: u64,
+    out_path: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if out_path == 0u64 { return hresult_to_rax(E_POINTER) }
+    guest_wr_null_out(out_path)
+    let sid_opt = read_wide_z_opt(sid, MAX_GUEST_STR)
+    let .Some(dir) = prof_resolve_folder(folder_type, sid_opt) else {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    let buf = alloc_wide_heap(mut state, dir)
+    if buf == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(out_path, buf)
+    hresult_to_rax(S_OK)
+}
+
+priv fn prof_get_folder_path_ex(
+    folder_type: u32,
+    sid: u64,
+    flags: u32,
+    out_path: u64,
+    cch_out: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if out_path == 0u64 || cch_out == 0u32 { return hresult_to_rax(E_INVALIDARG) }
+    let sid_opt = read_wide_z_opt(sid, MAX_GUEST_STR)
+    let .Some(dir) = prof_resolve_folder(folder_type, sid_opt) else {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    if (flags & PROFAPI_FOLDER_CREATE) != 0u32 {
+        let _ = OsAdmin1Host.vfs_create_dir_all(dir)
+    }
+    let needed = win32_rt_base.utf16_code_unit_len(dir) + 1u64
+    if cch_out.to_u64() < needed {
+        let _ = guest_wr_u16(out_path, 0u16)
+        return hresult_to_rax(hresult_from_win32(ERROR_INSUFFICIENT_BUFFER))
+    }
+    let _ = write_wide_z(out_path, cch_out.to_u64(), dir)
+    hresult_to_rax(S_OK)
+}
+
+priv fn prof_create_env_block(
+    mut state: OsAdmin1State,
+    out_env: u64,
+    inherit: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if out_env == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    guest_wr_null_out(out_env)
+    let pairs = prof_standard_env_pairs()
+    if inherit != 0i32 {
+        let extra = OsAdmin1Host.list_env()
+        for i in 0u64..extra.len() {
+            let kv = extra[i]
+            let k = kv.0
+            if k.is_empty() || str_contains_byte(k, 61u8) { continue }
+            let exists = for j in 0u64..pairs.len() {
+                if eq_ci(pairs[j].0, k) { break true }
+            } else { false }
+            if !exists {
+                pairs.push((k.clone(), kv.1.clone()))
+            }
+        }
+    }
+    pairs.sort_by { a, b => cmp_str_ascii(to_ascii_upper(a.0), to_ascii_upper(b.0)) }
+
+    let block = std.bytes.Bytes.new()
+    for i in 0u64..pairs.len() {
+        let kv = pairs[i]
+        port_bytes.encode_utf16_le_into(kv.0, mut block)
+        block.push_u16_le(61u16)
+        port_bytes.encode_utf16_le_into(kv.1, mut block)
+        block.push_u16_le(0u16)
+    }
+    block.push_u16_le(0u16)
+
+    let raw = heap_alloc_mem(mut state, block.len(), false)
+    if raw == 0u64 { return bool_to_rax(fail_bool(ERROR_NOT_ENOUGH_MEMORY)) }
+    let _ = guest_write_bytes(raw, block.view_of())
+    let _ = guest_wr_u64(out_env, raw)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn prof_destroy_env_block(mut state: OsAdmin1State, env: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if env == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    heap_free_mem(mut state, env)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn prof_expand_env_string(src: u64, dst: u64, cch_dst: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if src == 0u64 || dst == 0u64 || cch_dst == 0u32 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let input = read_wide_z(src, MAX_GUEST_STR)
+    let expanded = prof_expand_percent_vars(input)
+    let needed = win32_rt_base.utf16_code_unit_len(expanded) + 1u64
+    if cch_dst.to_u64() < needed {
+        let _ = guest_wr_u16(dst, 0u16)
+        return bool_to_rax(fail_bool(ERROR_INSUFFICIENT_BUFFER))
+    }
+    let _ = write_wide_z(dst, cch_dst.to_u64(), expanded)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn prof_get_app_container_path(
+    mut state: OsAdmin1State,
+    name_va: u64,
+    out_path: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if out_path == 0u64 { return hresult_to_rax(E_POINTER) }
+    guest_wr_null_out(out_path)
+    let .Some(name) = read_wide_z_opt(name_va, MAX_GUEST_STR) else {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    let clean = prof_sanitize_component(name)
+    if clean.is_empty() { return hresult_to_rax(E_INVALIDARG) }
+    let full = prof_current_user_root()
+    full.push("\\AppData\\Local\\Packages\\")
+    full.push(clean)
+    let buf = alloc_wide_heap(mut state, full)
+    if buf == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(out_path, buf)
+    hresult_to_rax(S_OK)
+}
+
+priv fn prof_get_app_container_reg_handle(out_hkey: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_hkey == 0u64 { return hresult_to_rax(E_POINTER) }
+    guest_wr_null_out(out_hkey)
+    hresult_to_rax(hresult_from_win32(ERROR_NOT_SUPPORTED))
+}
+
+priv fn prof_get_app_container_reg_handle_from_name(name_va: u64, out_hkey: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_hkey == 0u64 { return hresult_to_rax(E_POINTER) }
+    guest_wr_null_out(out_hkey)
+    if name_va == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+    hresult_to_rax(hresult_from_win32(ERROR_NOT_SUPPORTED))
+}
+
+priv fn prof_get_app_container_reg_path(
+    sid_va: u64,
+    out_path: u64,
+    cch_out: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_path == 0u64 || cch_out == 0u32 { return hresult_to_rax(E_INVALIDARG) }
+    let .Some(sid) = read_wide_z_opt(sid_va, MAX_GUEST_STR) else {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    let clean = prof_sanitize_component(sid)
+    if clean.is_empty() { return hresult_to_rax(E_INVALIDARG) }
+    let reg: str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage\\"
+    reg.push(clean)
+    let needed = win32_rt_base.utf16_code_unit_len(reg) + 1u64
+    if cch_out.to_u64() < needed {
+        let _ = guest_wr_u16(out_path, 0u16)
+        return hresult_to_rax(hresult_from_win32(ERROR_INSUFFICIENT_BUFFER))
+    }
+    let _ = write_wide_z(out_path, cch_out.to_u64(), reg)
+    hresult_to_rax(S_OK)
+}
+
+priv fn prof_get_app_container_sub_path(
+    mut state: OsAdmin1State,
+    sid_va: u64,
+    sub_va: u64,
+    out_path: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if out_path == 0u64 { return hresult_to_rax(E_POINTER) }
+    guest_wr_null_out(out_path)
+    let .Some(sid) = read_wide_z_opt(sid_va, MAX_GUEST_STR) else {
+        return hresult_to_rax(E_INVALIDARG)
+    }
+    let clean_sid = prof_sanitize_component(sid)
+    if clean_sid.is_empty() { return hresult_to_rax(E_INVALIDARG) }
+    let sub: str = match read_wide_z_opt(sub_va, MAX_GUEST_STR) {
+        .Some(s) => prof_sanitize_component(s)
+        .None => ""
+    }
+    let full = prof_current_user_root()
+    full.push("\\AppData\\Local\\Packages\\")
+    full.push(clean_sid)
+    if !sub.is_empty() {
+        full.push("\\")
+        full.push(sub)
+    }
+    let buf = alloc_wide_heap(mut state, full)
+    if buf == 0u64 { return hresult_to_rax(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(out_path, buf)
+    hresult_to_rax(S_OK)
+}
+
+priv fn prof_create_enumerator(mut state: OsAdmin1State, out_enum: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_enum == 0u64 { return hresult_to_rax(E_POINTER) }
+    let id = state.prof.next_enum_id.to_u64()
+    state.prof.next_enum_id = wrap_add32(state.prof.next_enum_id, 1u32)
+    let empty: Vec<str> = []
+    state.prof.enumerators.insert(id, move empty)
+    let _ = guest_wr_u64(out_enum, id)
+    hresult_to_rax(S_OK)
+}
+
+priv fn prof_delete_enumerator(mut state: OsAdmin1State, h_enum: u64) -> u64 {
+    if h_enum == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+    if state.prof.enumerators.remove(h_enum).is_some() {
+        hresult_to_rax(S_OK)
+    } else {
+        hresult_to_rax(hresult_from_win32(ERROR_INVALID_HANDLE))
+    }
+}
+
+priv fn prof_get_next_sid(
+    mut state: OsAdmin1State,
+    h_enum: u64,
+    out_sid: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if out_sid == 0u64 { return hresult_to_rax(E_POINTER) }
+    guest_wr_null_out(out_sid)
+    if h_enum == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+    let .Some(items) = state.prof.enumerators.remove(h_enum) else {
+        return hresult_to_rax(hresult_from_win32(ERROR_INVALID_HANDLE))
+    }
+    let hr: i32 = match (try items.pop()) {
+        .Ok(next) => {
+            let buf = alloc_wide_heap(mut state, next)
+            if buf == 0u64 {
+                E_OUTOFMEMORY
+            } else {
+                let _ = guest_wr_u64(out_sid, buf)
+                S_OK
+            }
+        }
+        .Err(_) => hresult_from_win32(ERROR_NO_MORE_ITEMS)
+    }
+    state.prof.enumerators.insert(h_enum, move items)
+    hresult_to_rax(hr)
+}

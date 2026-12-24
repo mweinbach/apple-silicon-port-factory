@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/regapi.rs
+// (Ported from Wine 11.23 dlls/regapi/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `regapi.dll` (69 exports: 24 implemented server-handle, build/TS-version,
+/// and WinStation configuration store APIs plus 45 honest Win32 error returns).
+namespace win32_t3_os_admin_1
+
+priv const REGAPI_TS_VERSION_WIN10: u32 = 0x000A_0000u32
+priv const REGAPI_SERVER_HANDLE_BASE: u32 = 0x5247_0001u32
+
+priv struct WinStationRecord {
+    name: str
+    comment: str
+    num_values: Map<str, u32>
+    str_values: Map<str, str>
+}
+
+priv struct RegApiState {
+    next_server: u32
+    servers: Map<u64, str>
+    winstations: Map<str, WinStationRecord>
+}
+
+priv fn regapi_state_new() -> RegApiState {
+    let nums: Map<str, u32> = Map.new()
+    nums.insert("fenablewinstation", 1u32)
+    nums.insert("maxinstancecount", 1u32)
+    let ws: Map<str, WinStationRecord> = Map.new()
+    ws.insert(
+        "console",
+        WinStationRecord {
+            name: "Console"
+            comment: "Local Console"
+            num_values: move nums
+            str_values: Map.new()
+        },
+    )
+    RegApiState {
+        next_server: REGAPI_SERVER_HANDLE_BASE
+        servers: Map.new()
+        winstations: move ws
+    }
+}
+
+priv fn regapi_valid_server(state: OsAdmin1State, h_server: u64) -> bool {
+    h_server == 0u64 || state.regapi.servers.contains(h_server)
+}
+
+priv fn regapi_open_server(mut state: OsAdmin1State, name_va: u64, wide: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let name = read_str_opt(name_va, MAX_GUEST_STR, wide) ?? ""
+    if !is_local_server_basic(name) {
+        set_last_error(RPC_S_SERVER_UNAVAILABLE)
+        return 0u64
+    }
+    let h = state.regapi.next_server.to_u64()
+    state.regapi.next_server = wrap_add32(state.regapi.next_server, 1u32)
+    state.regapi.servers.insert(h, move name)
+    h
+}
+
+priv fn regapi_close_server(mut state: OsAdmin1State, h_server: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h_server == 0u64 { return bool_to_rax(WIN32_TRUE) }
+    if state.regapi.servers.remove(h_server).is_some() {
+        bool_to_rax(WIN32_TRUE)
+    } else {
+        bool_to_rax(fail_bool(ERROR_INVALID_HANDLE))
+    }
+}
+
+priv fn regapi_build_number_query(p_build: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_build == 0u64 { return ERROR_INVALID_PARAMETER.to_u64() }
+    let _ = guest_wr_u32(p_build, win32_abi_core.OS_BUILD)
+    ERROR_SUCCESS.to_u64()
+}
+
+priv fn regapi_get_tserver_version(
+    state: OsAdmin1State,
+    h_server: u64,
+    p_version: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_version == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    if !regapi_valid_server(state, h_server) { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
+    let _ = guest_wr_u32(p_version, REGAPI_TS_VERSION_WIN10)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn regapi_is_machine_policy_allow_help(p_allow: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if p_allow == 0u64 { return ERROR_INVALID_PARAMETER.to_u64() }
+    let _ = guest_wr_u32(p_allow, 0u32)
+    ERROR_SUCCESS.to_u64()
+}
+
+priv fn regapi_query_oem_id(p_oem: u64, cch_max: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if p_oem == 0u64 || cch_max == 0u32 { return ERROR_INVALID_PARAMETER.to_u64() }
+    let _ = guest_wr_u16(p_oem, 0u16)
+    ERROR_SUCCESS.to_u64()
+}
+
+priv fn regapi_free_utility_command_list(mut state: OsAdmin1State, p_list: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if p_list != 0u64 { heap_free_mem(mut state, p_list) }
+    0u64
+}
+
+priv fn regapi_ws_create(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    name_va: u64,
+    b_create: i32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_str_opt(name_va, MAX_GUEST_STR, wide) else {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    if name.is_empty() { return ERROR_INVALID_NAME.to_u64() }
+    if !regapi_valid_server(state, h_server) { return ERROR_INVALID_HANDLE.to_u64() }
+    let key = to_ascii_lower(name)
+    if b_create != 0i32 && state.regapi.winstations.contains(key) {
+        return ERROR_ALREADY_EXISTS.to_u64()
+    }
+    let rec = match state.regapi.winstations.remove(key) {
+        .Some(existing) => move existing
+        .None => WinStationRecord {
+            name: ""
+            comment: ""
+            num_values: Map.new()
+            str_values: Map.new()
+        }
+    }
+    rec.name = move name
+    state.regapi.winstations.insert(move key, move rec)
+    ERROR_SUCCESS.to_u64()
+}
+
+priv fn regapi_ws_delete(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    name_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = read_str_opt(name_va, MAX_GUEST_STR, wide) else {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    let key = to_ascii_lower(name)
+    if key == "console" { return ERROR_ACCESS_DENIED.to_u64() }
+    if !regapi_valid_server(state, h_server) { return ERROR_INVALID_HANDLE.to_u64() }
+    if state.regapi.winstations.remove(key).is_some() {
+        ERROR_SUCCESS.to_u64()
+    } else {
+        ERROR_FILE_NOT_FOUND.to_u64()
+    }
+}
+
+priv fn regapi_sorted_ws_names(state: OsAdmin1State) -> Vec<str> {
+    let keys: Vec<str> = []
+    let kv = state.regapi.winstations.keys_view()
+    for i in 0u64..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort_by { a, b => cmp_str_ascii(a, b) }
+    let names: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        if state.regapi.winstations.get_view(keys[i]) is .Some(rec) {
+            names.push(rec.name.clone())
+        }
+    }
+    move names
+}
+
+priv fn regapi_ws_enumerate(
+    state: OsAdmin1State,
+    h_server: u64,
+    p_index: u64,
+    p_entries: u64,
+    p_buffer: u64,
+    p_bytes: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_index == 0u64 || p_entries == 0u64 || p_bytes == 0u64 {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    if !regapi_valid_server(state, h_server) { return ERROR_INVALID_HANDLE.to_u64() }
+    let idx = (guest_rd_u32(p_index) ?? 0u32).to_u64()
+    let names = regapi_sorted_ws_names(state)
+    if idx >= names.len() {
+        let _ = guest_wr_u32(p_entries, 0u32)
+        return ERROR_NO_MORE_ITEMS.to_u64()
+    }
+    let cap_bytes = (guest_rd_u32(p_bytes) ?? 0u32).to_u64()
+    let name = names[idx]
+    let needed: u64 = if wide {
+        (win32_rt_base.utf16_code_unit_len(name) + 1u64) * 2u64
+    } else {
+        name.len() + 1u64
+    }
+    if p_buffer == 0u64 || cap_bytes < needed {
+        let _ = guest_wr_u32(p_bytes, needed.to_u32())
+        let _ = guest_wr_u32(p_entries, 0u32)
+        return ERROR_INSUFFICIENT_BUFFER.to_u64()
+    }
+    if wide {
+        let _ = write_wide_z(p_buffer, cap_bytes / 2u64, name)
+    } else {
+        let _ = write_ansi_z(p_buffer, cap_bytes, name)
+    }
+    let _ = guest_wr_u32(p_index, (idx + 1u64).to_u32())
+    let _ = guest_wr_u32(p_entries, 1u32)
+    let _ = guest_wr_u32(p_bytes, needed.to_u32())
+    ERROR_SUCCESS.to_u64()
+}
+
+priv fn regapi_ws_query_num_w(
+    state: OsAdmin1State,
+    h_server: u64,
+    st_va: u64,
+    val_va: u64,
+    p_val: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(st_name) = read_wide_z_opt(st_va, MAX_GUEST_STR) else {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    let .Some(val_name) = read_wide_z_opt(val_va, MAX_GUEST_STR) else {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    if p_val == 0u64 { return ERROR_INVALID_PARAMETER.to_u64() }
+    if !regapi_valid_server(state, h_server) { return ERROR_INVALID_HANDLE.to_u64() }
+    let .Some(ws) = state.regapi.winstations.get_view(to_ascii_lower(st_name)) else {
+        return ERROR_FILE_NOT_FOUND.to_u64()
+    }
+    let .Some(num) = ws.num_values.lookup(to_ascii_lower(val_name)) else {
+        return ERROR_FILE_NOT_FOUND.to_u64()
+    }
+    let _ = guest_wr_u32(p_val, num)
+    ERROR_SUCCESS.to_u64()
+}
+
+priv fn regapi_ws_set_num_w(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    st_va: u64,
+    val_va: u64,
+    dw_val: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(st_name) = read_wide_z_opt(st_va, MAX_GUEST_STR) else {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    let .Some(val_name) = read_wide_z_opt(val_va, MAX_GUEST_STR) else {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    if !regapi_valid_server(state, h_server) { return ERROR_INVALID_HANDLE.to_u64() }
+    let st_key = to_ascii_lower(st_name)
+    let .Some(ws) = state.regapi.winstations.remove(st_key) else {
+        return ERROR_FILE_NOT_FOUND.to_u64()
+    }
+    ws.num_values.insert(to_ascii_lower(val_name), dw_val)
+    state.regapi.winstations.insert(move st_key, move ws)
+    ERROR_SUCCESS.to_u64()
+}
+
+priv fn regapi_ws_query_value_w(
+    state: OsAdmin1State,
+    h_server: u64,
+    st_va: u64,
+    val_va: u64,
+    data_va: u64,
+    cb_size: u32,
+    pcb_ret: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(st_name) = read_wide_z_opt(st_va, MAX_GUEST_STR) else {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    let .Some(val_name) = read_wide_z_opt(val_va, MAX_GUEST_STR) else {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    if !regapi_valid_server(state, h_server) { return ERROR_INVALID_HANDLE.to_u64() }
+    let .Some(ws) = state.regapi.winstations.get_view(to_ascii_lower(st_name)) else {
+        return ERROR_FILE_NOT_FOUND.to_u64()
+    }
+    let val_key = to_ascii_lower(val_name)
+    if ws.num_values.lookup(val_key) is .Some(num) {
+        if pcb_ret != 0u64 { let _ = guest_wr_u32(pcb_ret, 4u32) }
+        if data_va == 0u64 || cb_size < 4u32 { return ERROR_INSUFFICIENT_BUFFER.to_u64() }
+        let _ = guest_wr_u32(data_va, num)
+        return ERROR_SUCCESS.to_u64()
+    }
+    if ws.str_values.get_view(val_key) is .Some(s) {
+        let raw = win32_rt_base.utf8_to_utf16le_z(s)
+        if pcb_ret != 0u64 { let _ = guest_wr_u32(pcb_ret, raw.len().to_u32()) }
+        if data_va == 0u64 || cb_size.to_u64() < raw.len() {
+            return ERROR_INSUFFICIENT_BUFFER.to_u64()
+        }
+        let _ = guest_write_bytes(data_va, raw.view_of())
+        return ERROR_SUCCESS.to_u64()
+    }
+    ERROR_FILE_NOT_FOUND.to_u64()
+}
+
+priv fn regapi_ws_query(
+    state: OsAdmin1State,
+    h_server: u64,
+    st_va: u64,
+    cfg_va: u64,
+    cb_cfg: u32,
+    comment_va: u64,
+    cch_comment: u32,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(st_name) = read_str_opt(st_va, MAX_GUEST_STR, wide) else {
+        return ERROR_INVALID_PARAMETER.to_u64()
+    }
+    if !regapi_valid_server(state, h_server) { return ERROR_INVALID_HANDLE.to_u64() }
+    let .Some(ws) = state.regapi.winstations.get_view(to_ascii_lower(st_name)) else {
+        return ERROR_FILE_NOT_FOUND.to_u64()
+    }
+    let comment = ws.comment.clone()
+    if cfg_va != 0u64 && cb_cfg > 0u32 {
+        let _ = guest_zero(cfg_va, cb_cfg.to_u64())
+    }
+    if comment_va != 0u64 && cch_comment > 0u32 {
+        if wide {
+            let _ = write_wide_z(comment_va, cch_comment.to_u64(), comment)
+        } else {
+            let _ = write_ansi_z(comment_va, cch_comment.to_u64(), comment)
+        }
+    }
+    ERROR_SUCCESS.to_u64()
+}
+
+priv fn regapi_ws_access_check(state: OsAdmin1State, h_server: u64) -> u64 {
+    if regapi_valid_server(state, h_server) {
+        ERROR_SUCCESS.to_u64()
+    } else {
+        ERROR_INVALID_HANDLE.to_u64()
+    }
+}
+
+priv fn regapi_err(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    code.to_u64()
+}

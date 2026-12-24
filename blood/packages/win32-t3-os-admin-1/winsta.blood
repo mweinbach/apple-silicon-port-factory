@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsta.rs
+// (Ported from Wine 11.23 dlls/winsta/; LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `winsta.dll` shared state and 33 core exports (server open/close, session
+/// enumeration, session name/ID lookup, `WinStationQueryInformation{A,W}`,
+/// `WinStationGetProcessSid`, `WinStationGetAllProcesses`,
+/// `WinStationEnumerateProcesses`, `WinStationGetTermSrvCountersValue`,
+/// console notifications, and honest unsupported/access-denied operations).
+namespace win32_t3_os_admin_1
+
+priv const WINSTA_LOGONID_CURRENT: u32 = 0xFFFF_FFFFu32
+priv const WINSTA_NAME_LEN: u64 = 32u64
+
+priv const WINSTA_STATE_ACTIVE: u32 = 0u32
+priv const WINSTA_STATE_DISCONNECTED: u32 = 4u32
+
+priv const WINSTA_INFO_INFORMATION: u32 = 8u32
+priv const WINSTA_INFO_NAME: u32 = 13u32
+priv const WINSTA_INFO_USER_TOKEN: u32 = 14u32
+priv const WINSTA_INFO_SHADOW: u32 = 26u32
+priv const WINSTA_INFO_LOCKED: u32 = 28u32
+priv const WINSTA_INFO_REMOTE_ADDR: u32 = 29u32
+priv const WINSTA_INFO_REMOTEABLE: u32 = 30u32
+
+priv const WINSTA_SESSIONIDW_SIZE: u64 = 76u64
+priv const WINSTA_SESSIONIDA_SIZE: u64 = 44u64
+priv const WINSTA_INFOW_SIZE: u64 = 1216u64
+priv const WINSTA_INFOA_SIZE: u64 = 1144u64
+priv const WINSTA_TS_PROC_SIZE: u64 = 0xB8u64
+priv const WINSTA_TS_ALL_SIZE: u64 = 24u64
+priv const WINSTA_TS_COUNTER_SIZE: u64 = 24u64
+
+priv const WINSTA_SERVER_BASE: u32 = 0x5753_0001u32
+priv const WINSTA_LIC_BASE: u32 = 0x5753_8001u32
+
+priv const POLICY_ID_NONE: u32 = 0u32
+priv const POLICY_ID_PER_DEVICE: u32 = 2u32
+priv const POLICY_ID_PER_USER: u32 = 4u32
+priv const POLICY_ID_NOT_CONFIGURED: u32 = 5u32
+
+priv struct WinStaServerEntry {
+    name: str
+    is_local: bool
+}
+
+@derive(Copy, Eq)
+priv struct WinStaNotif {
+    server: u64
+    hwnd: u64
+    flags: u32
+}
+
+priv struct WinStaShadowEntry {
+    state: u32
+    class: u32
+    peer_session_id: u32
+    hotkey_vk: u8
+    hotkey_modifiers: u16
+    client_name: str
+}
+
+priv struct WinStaState {
+    next_server: u32
+    servers: Map<u64, WinStaServerEntry>
+    notifications: Vec<WinStaNotif>
+    gap_allocs: Set<u64>
+    session_names: Map<u32, str>
+    shadows: Map<u32, WinStaShadowEntry>
+    boot_filetime: u64
+    next_lic: u32
+    lic_handles: Set<u64>
+    active_policy_id: u32
+    loaded_policies: Set<u32>
+    local_wts_cfg: WtsConfigInfo
+}
+
+priv fn winsta_state_empty() -> WinStaState {
+    let loaded: Set<u32> = Set.new()
+    let _ = loaded.insert(POLICY_ID_NOT_CONFIGURED)
+    WinStaState {
+        next_server: WINSTA_SERVER_BASE
+        servers: Map.new()
+        notifications: []
+        gap_allocs: Set.new()
+        session_names: Map.new()
+        shadows: Map.new()
+        boot_filetime: 0u64
+        next_lic: WINSTA_LIC_BASE
+        lic_handles: Set.new()
+        active_policy_id: POLICY_ID_NOT_CONFIGURED
+        loaded_policies: move loaded
+        local_wts_cfg: WtsConfigInfo {}
+    }
+}
+
+priv fn winsta_boot_ft(mut state: OsAdmin1State) -> u64 needs { OsAdmin1Host } {
+    if state.winsta.boot_filetime == 0u64 {
+        state.winsta.boot_filetime = OsAdmin1Host.current_filetime()
+    }
+    state.winsta.boot_filetime
+}
+
+priv fn winsta_is_local_server(name: str) -> bool needs { OsAdmin1Host } {
+    let trimmed = trim_start_backslash(trim_ascii(name))
+    if trimmed.is_empty()
+        || trimmed == "."
+        || eq_ci(trimmed, "localhost")
+        || trimmed == "127.0.0.1"
+    {
+        return true
+    }
+    eq_ci(trimmed, host_computer_name("APPLE-SILICON"))
+}
+
+priv fn winsta_validate_server(state: OsAdmin1State, h_server: u64) -> Result<(), u32> {
+    if h_server == 0u64 { return .Ok(()) }
+    match state.winsta.servers.get_view(h_server) {
+        .Some(entry) => {
+            if entry.is_local { .Ok(()) } else { .Err(RPC_S_SERVER_UNAVAILABLE) }
+        }
+        .None => .Err(ERROR_INVALID_HANDLE)
+    }
+}
+
+priv fn winsta_session_name(state: OsAdmin1State, sid: u32) -> Option<str> needs { OsAdmin1Host } {
+    let console_id = OsAdmin1Host.get_current_session_id()
+    let default_name: str = if sid == console_id {
+        "Console"
+    } else if sid == 0u32 {
+        "Services"
+    } else {
+        return .None
+    }
+    match state.winsta.session_names.get_view(sid) {
+        .Some(custom) => .Some(custom.to_owned())
+        .None => .Some(move default_name)
+    }
+}
+
+priv fn winsta_resolve_logon_id(
+    state: OsAdmin1State,
+    logon_id: u32,
+) -> Result<(u32, str, u32), u32> needs { OsAdmin1Host } {
+    let console_id = OsAdmin1Host.get_current_session_id()
+    let eff = if logon_id == WINSTA_LOGONID_CURRENT { console_id } else { logon_id }
+    if eff == console_id {
+        let name = winsta_session_name(state, console_id) ?? "Console"
+        .Ok((console_id, move name, WINSTA_STATE_ACTIVE))
+    } else if eff == 0u32 {
+        let name = winsta_session_name(state, 0u32) ?? "Services"
+        .Ok((0u32, move name, WINSTA_STATE_DISCONNECTED))
+    } else {
+        .Err(ERROR_CTX_WINSTATION_NOT_FOUND)
+    }
+}
+
+priv fn winsta_find_logon_id_by_name(state: OsAdmin1State, name: str) -> Option<u32> needs {
+    OsAdmin1Host
+} {
+    let console_id = OsAdmin1Host.get_current_session_id()
+    let console_name = winsta_session_name(state, console_id) ?? "Console"
+    if eq_ci(name, console_name) { return .Some(console_id) }
+    if console_id != 0u32 {
+        let svc_name = winsta_session_name(state, 0u32) ?? "Services"
+        if eq_ci(name, svc_name) { return .Some(0u32) }
+    }
+    .None
+}
+
+priv fn winsta_session_list(state: OsAdmin1State) -> Vec<(u32, str, u32)> needs { OsAdmin1Host } {
+    let console_id = OsAdmin1Host.get_current_session_id()
+    let console_name = winsta_session_name(state, console_id) ?? "Console"
+    let out: Vec<(u32, str, u32)> = []
+    if console_id == 0u32 {
+        out.push((0u32, move console_name, WINSTA_STATE_ACTIVE))
+    } else {
+        let svc_name = winsta_session_name(state, 0u32) ?? "Services"
+        out.push((0u32, move svc_name, WINSTA_STATE_DISCONNECTED))
+        out.push((console_id, move console_name, WINSTA_STATE_ACTIVE))
+    }
+    move out
+}
+
+priv fn winsta_write_session_w(addr: u64, sid: u32, name: str, st: u32) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let _ = guest_zero(addr, WINSTA_SESSIONIDW_SIZE)
+    let _ = guest_wr_u32(addr, sid)
+    let _ = write_wide_z(addr + 4u64, WINSTA_NAME_LEN + 1u64, name)
+    let _ = guest_wr_u32(addr + 72u64, st)
+}
+
+priv fn winsta_write_session_a(addr: u64, sid: u32, name: str, st: u32) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let _ = guest_zero(addr, WINSTA_SESSIONIDA_SIZE)
+    let _ = guest_wr_u32(addr, sid)
+    let _ = write_ansi_z(addr + 4u64, WINSTA_NAME_LEN + 1u64, name)
+    let _ = guest_wr_u32(addr + 40u64, st)
+}
+
+priv fn winsta_open_server(mut state: OsAdmin1State, name_va: u64, wide: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let name = read_str_opt(name_va, MAX_GUEST_STR, wide) ?? ""
+    let is_local = winsta_is_local_server(name)
+    let id = state.winsta.next_server.to_u64()
+    state.winsta.next_server = wrap_add32(state.winsta.next_server, 4u32)
+    state.winsta.servers.insert(id, WinStaServerEntry { name: move name, is_local })
+    id
+}
+
+priv fn winsta_close_server(mut state: OsAdmin1State, h_server: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if h_server == 0u64 { return bool_to_rax(WIN32_TRUE) }
+    if state.winsta.servers.remove(h_server).is_some() {
+        bool_to_rax(WIN32_TRUE)
+    } else {
+        bool_to_rax(fail_bool(ERROR_INVALID_HANDLE))
+    }
+}
+
+priv fn winsta_free_memory(mut state: OsAdmin1State, ptr: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if ptr != 0u64 {
+        let _ = state.winsta.gap_allocs.remove(ptr)
+        heap_free_mem(mut state, ptr)
+    }
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_enumerate(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    pp_ids: u64,
+    p_count: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if pp_ids == 0u64 || p_count == 0u64 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if winsta_validate_server(state, h_server) is .Err(e) {
+        guest_wr_null_out(pp_ids)
+        let _ = guest_wr_u32(p_count, 0u32)
+        return bool_to_rax(fail_bool(e))
+    }
+    let entries = winsta_session_list(state)
+    let esz = if wide { WINSTA_SESSIONIDW_SIZE } else { WINSTA_SESSIONIDA_SIZE }
+    let buf = heap_alloc_mem(mut state, entries.len() * esz, true)
+    if buf == 0u64 {
+        guest_wr_null_out(pp_ids)
+        let _ = guest_wr_u32(p_count, 0u32)
+        return bool_to_rax(fail_bool(ERROR_OUTOFMEMORY))
+    }
+    for i in 0u64..entries.len() {
+        let item = entries[i]
+        let dst = buf + i * esz
+        if wide {
+            winsta_write_session_w(dst, item.0, item.1, item.2)
+        } else {
+            winsta_write_session_a(dst, item.0, item.1, item.2)
+        }
+    }
+    let _ = guest_wr_u64(pp_ids, buf)
+    let _ = guest_wr_u32(p_count, entries.len().to_u32())
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_name_from_logon_id(
+    state: OsAdmin1State,
+    h_server: u64,
+    logon_id: u32,
+    p_name: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if p_name == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let info = match winsta_resolve_logon_id(state, logon_id) {
+        .Ok(v) => move v
+        .Err(e) => return bool_to_rax(fail_bool(e))
+    }
+    if wide {
+        write_wide_fixed(p_name, WINSTA_NAME_LEN + 1u64, info.1)
+    } else {
+        write_ansi_fixed(p_name, WINSTA_NAME_LEN + 1u64, info.1)
+    }
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_logon_id_from_name(
+    state: OsAdmin1State,
+    h_server: u64,
+    name_va: u64,
+    p_logon_id: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if name_va == 0u64 || p_logon_id == 0u64 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let name = read_str_opt(name_va, MAX_GUEST_STR, wide) ?? ""
+    let .Some(sid) = winsta_find_logon_id_by_name(state, name) else {
+        return bool_to_rax(fail_bool(ERROR_CTX_WINSTATION_NOT_FOUND))
+    }
+    let _ = guest_wr_u32(p_logon_id, sid)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_check_buf(p_info: u64, info_len: u32, need: u64, p_ret: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if p_ret != 0u64 { let _ = guest_wr_u32(p_ret, need.to_u32()) }
+    if p_info == 0u64 || info_len.to_u64() < need {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return false
+    }
+    true
+}
+
+priv fn winsta_query_information(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    logon_id: u32,
+    info_class: u32,
+    p_info: u64,
+    info_len: u32,
+    p_ret: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if winsta_validate_server(state, h_server) is .Err(e) {
+        if p_ret != 0u64 { let _ = guest_wr_u32(p_ret, 0u32) }
+        return bool_to_rax(fail_bool(e))
+    }
+    let info = match winsta_resolve_logon_id(state, logon_id) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if p_ret != 0u64 { let _ = guest_wr_u32(p_ret, 0u32) }
+            return bool_to_rax(fail_bool(e))
+        }
+    }
+    let sid = info.0
+    let ws_name = info.1
+    let conn_state = info.2
+    match info_class {
+        8u32 => {
+            let boot_ft = winsta_boot_ft(mut state)
+            let now_ft = OsAdmin1Host.current_filetime()
+            let domain = host_computer_name("APPLE-SILICON")
+            let user: str = if sid == 0u32 { "" } else { host_user_name("player") }
+            if wide {
+                if !winsta_check_buf(p_info, info_len, WINSTA_INFOW_SIZE, p_ret) {
+                    return bool_to_rax(WIN32_FALSE)
+                }
+                let _ = guest_zero(p_info, WINSTA_INFOW_SIZE)
+                let _ = guest_wr_u32(p_info, conn_state)
+                let _ = write_wide_z(p_info + 4u64, 33u64, ws_name)
+                let _ = guest_wr_u32(p_info + 72u64, sid)
+                let _ = guest_wr_u64(p_info + 80u64, boot_ft)
+                let _ = guest_wr_u64(p_info + 96u64, now_ft)
+                let _ = guest_wr_u64(p_info + 104u64, boot_ft)
+                let _ = write_wide_z(p_info + 1128u64, 18u64, domain)
+                let _ = write_wide_z(p_info + 1164u64, 21u64, user)
+                let _ = guest_wr_u64(p_info + 1208u64, now_ft)
+            } else {
+                if !winsta_check_buf(p_info, info_len, WINSTA_INFOA_SIZE, p_ret) {
+                    return bool_to_rax(WIN32_FALSE)
+                }
+                let _ = guest_zero(p_info, WINSTA_INFOA_SIZE)
+                let _ = guest_wr_u32(p_info, conn_state)
+                let _ = write_ansi_z(p_info + 4u64, 33u64, ws_name)
+                let _ = guest_wr_u32(p_info + 40u64, sid)
+                let _ = guest_wr_u64(p_info + 48u64, boot_ft)
+                let _ = guest_wr_u64(p_info + 64u64, now_ft)
+                let _ = guest_wr_u64(p_info + 72u64, boot_ft)
+                let _ = write_ansi_z(p_info + 1096u64, 18u64, domain)
+                let _ = write_ansi_z(p_info + 1114u64, 21u64, user)
+                let _ = guest_wr_u64(p_info + 1136u64, now_ft)
+            }
+            bool_to_rax(WIN32_TRUE)
+        }
+        13u32 => {
+            if wide {
+                if !winsta_check_buf(p_info, info_len, 66u64, p_ret) { return bool_to_rax(WIN32_FALSE) }
+                write_wide_fixed(p_info, 33u64, ws_name)
+            } else {
+                if !winsta_check_buf(p_info, info_len, 33u64, p_ret) { return bool_to_rax(WIN32_FALSE) }
+                write_ansi_fixed(p_info, 33u64, ws_name)
+            }
+            bool_to_rax(WIN32_TRUE)
+        }
+        26u32 => {
+            if !winsta_check_buf(p_info, info_len, 16u64, p_ret) { return bool_to_rax(WIN32_FALSE) }
+            let sh = winsta_query_shadow_tuple(state, sid)
+            let _ = guest_wr_u32(p_info, sh.0)
+            let _ = guest_wr_u32(p_info + 4u64, sh.1)
+            let _ = guest_wr_u32(p_info + 8u64, sh.2)
+            let _ = guest_wr_u32(p_info + 12u64, sh.3)
+            bool_to_rax(WIN32_TRUE)
+        }
+        29u32 => {
+            if !winsta_check_buf(p_info, info_len, 30u64, p_ret) { return bool_to_rax(WIN32_FALSE) }
+            let _ = guest_zero(p_info, 30u64)
+            bool_to_rax(WIN32_TRUE)
+        }
+        28u32 | 30u32 => {
+            if !winsta_check_buf(p_info, info_len, 4u64, p_ret) { return bool_to_rax(WIN32_FALSE) }
+            let _ = guest_wr_u32(p_info, 0u32)
+            bool_to_rax(WIN32_TRUE)
+        }
+        14u32 => {
+            if !winsta_check_buf(p_info, info_len, 24u64, p_ret) { return bool_to_rax(WIN32_FALSE) }
+            if sid == 0u32 { return bool_to_rax(fail_bool(ERROR_NO_TOKEN)) }
+            let dup = match OsAdmin1Host.duplicate_current_user_primary_token() {
+                .Ok(h) => h
+                .Err(e) => return bool_to_rax(fail_bool(e))
+            }
+            let _ = guest_wr_u64(p_info + 16u64, dup)
+            bool_to_rax(WIN32_TRUE)
+        }
+        _ => {
+            if p_ret != 0u64 { let _ = guest_wr_u32(p_ret, 0u32) }
+            bool_to_rax(fail_bool(ERROR_NOT_SUPPORTED))
+        }
+    }
+}
+
+priv fn winsta_get_process_sid(
+    state: OsAdmin1State,
+    h_server: u64,
+    pid: u32,
+    p_sid: u64,
+    p_size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if p_size == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let cur_pid = OsAdmin1Host.get_current_process_id()
+    if pid == 0u32 || pid != cur_pid { return bool_to_rax(fail_bool(ERROR_NOT_FOUND)) }
+    let .Some(sid) = OsAdmin1Host.get_current_user_sid() else {
+        return bool_to_rax(fail_bool(ERROR_NO_TOKEN))
+    }
+    let cap = (guest_rd_u32(p_size) ?? 0u32).to_u64()
+    let _ = guest_wr_u32(p_size, sid.len().to_u32())
+    if p_sid == 0u64 || cap < sid.len() {
+        return bool_to_rax(fail_bool(ERROR_INSUFFICIENT_BUFFER))
+    }
+    let _ = guest_write_bytes(p_sid, sid.view_of())
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_write_sys_proc(
+    proc_ptr: u64,
+    boot_ft: u64,
+    name_byte_len: u16,
+    name_ptr: u64,
+    pid: u32,
+    sid_id: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(proc_ptr, 0u32) // NextEntryOffset
+    let _ = guest_wr_u32(proc_ptr + 4u64, 1u32) // NumberOfThreads
+    let _ = guest_wr_u64(proc_ptr + 0x20u64, boot_ft) // CreateTime
+    let _ = guest_wr_u16(proc_ptr + 0x38u64, name_byte_len)
+    let _ = guest_wr_u16(proc_ptr + 0x3Au64, name_byte_len + 2u16)
+    let _ = guest_wr_u64(proc_ptr + 0x40u64, name_ptr)
+    let _ = guest_wr_u32(proc_ptr + 0x48u64, 8u32) // BasePriority
+    let _ = guest_wr_u32(proc_ptr + 0x4Cu64, pid) // UniqueProcessId
+    let _ = guest_wr_u32(proc_ptr + 0x58u64, sid_id) // SessionId
+}
+
+priv fn winsta_proc_basename() -> str needs { OsAdmin1Host } {
+    if OsAdmin1Host.get_process_basename() is .Some(n) {
+        let base = basename_win_or_posix(n)
+        if !base.is_empty() { return move base }
+    }
+    "process.exe"
+}
+
+priv fn winsta_align8(n: u64) -> u64 {
+    let r = n & 7u64
+    if r == 0u64 { n } else { n + (8u64 - r) }
+}
+
+priv fn winsta_get_all_processes(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    level: u32,
+    p_count: u64,
+    pp_info: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if p_count == 0u64 || pp_info == 0u64 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let _ = guest_wr_u32(p_count, 0u32)
+    guest_wr_null_out(pp_info)
+    if level != 0u32 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+
+    let pid = OsAdmin1Host.get_current_process_id()
+    let sid_id = OsAdmin1Host.get_current_session_id()
+    let name_raw = win32_rt_base.utf8_to_utf16le_z(winsta_proc_basename())
+    let sid_bytes: Vec<u8> = OsAdmin1Host.get_current_user_sid() ?? []
+
+    let proc_off = winsta_align8(WINSTA_TS_ALL_SIZE)
+    let name_off = winsta_align8(proc_off + WINSTA_TS_PROC_SIZE)
+    let sid_off = winsta_align8(name_off + name_raw.len())
+    let total = sid_off + std.num.max(sid_bytes.len(), 1u64)
+
+    let base = heap_alloc_mem(mut state, total, true)
+    if base == 0u64 { return bool_to_rax(fail_bool(ERROR_OUTOFMEMORY)) }
+
+    let name_ptr = base + name_off
+    let _ = guest_write_bytes(name_ptr, name_raw.view_of())
+    let sid_ptr: u64 = if sid_bytes.is_empty() {
+        0u64
+    } else {
+        let p = base + sid_off
+        let _ = guest_write_bytes(p, sid_bytes.view_of())
+        p
+    }
+    let proc_ptr = base + proc_off
+    let boot_ft = winsta_boot_ft(mut state)
+    winsta_write_sys_proc(proc_ptr, boot_ft, (name_raw.len() - 2u64).to_u16(), name_ptr, pid, sid_id)
+    let _ = guest_wr_u64(base, proc_ptr)
+    let _ = guest_wr_u32(base + 8u64, sid_bytes.len().to_u32())
+    let _ = guest_wr_u64(base + 16u64, sid_ptr)
+
+    let _ = state.winsta.gap_allocs.insert(base)
+    let _ = guest_wr_u32(p_count, 1u32)
+    let _ = guest_wr_u64(pp_info, base)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_enumerate_processes(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    pp_procs: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if pp_procs == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    guest_wr_null_out(pp_procs)
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+
+    let pid = OsAdmin1Host.get_current_process_id()
+    let sid_id = OsAdmin1Host.get_current_session_id()
+    let name_raw = win32_rt_base.utf8_to_utf16le_z(winsta_proc_basename())
+    let name_off = winsta_align8(WINSTA_TS_PROC_SIZE)
+    let total = name_off + name_raw.len()
+
+    let base = heap_alloc_mem(mut state, total, true)
+    if base == 0u64 { return bool_to_rax(fail_bool(ERROR_OUTOFMEMORY)) }
+
+    let name_ptr = base + name_off
+    let _ = guest_write_bytes(name_ptr, name_raw.view_of())
+    let boot_ft = winsta_boot_ft(mut state)
+    winsta_write_sys_proc(base, boot_ft, (name_raw.len() - 2u64).to_u16(), name_ptr, pid, sid_id)
+    let _ = guest_wr_u64(pp_procs, base)
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_get_termsrv_counters(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    count: u32,
+    p_counters: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if count > 0u32 && p_counters == 0u64 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    if count == 0u32 { return bool_to_rax(WIN32_TRUE) }
+    let .Some(byte_len) = checked_mul64(count.to_u64(), WINSTA_TS_COUNTER_SIZE) else {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if !OsAdmin1Host.is_accessible(p_counters, byte_len, true) {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    let has_svc = OsAdmin1Host.get_current_session_id() != 0u32
+    let boot_ft = winsta_boot_ft(mut state)
+    for i in 0u64..count.to_u64() {
+        let slot = p_counters + i * WINSTA_TS_COUNTER_SIZE
+        let cid = port_guest_mem.GuestMemSys.rd_u32(slot)
+        let mapped: Option<u32> = match cid {
+            1u32 => .Some(if has_svc { 2u32 } else { 1u32 })
+            2u32 => .Some(if has_svc { 1u32 } else { 0u32 })
+            3u32 => .Some(0u32)
+            4u32 => .Some(1u32)
+            5u32 => .Some(if has_svc { 1u32 } else { 0u32 })
+            6u32 => .Some(0u32)
+            7u32 => .Some(if has_svc { 2u32 } else { 1u32 })
+            8u32 => .Some(1u32)
+            9u32 => .Some(0u32)
+            10u32 => .Some(1u32)
+            11u32 => .Some(0u32)
+            12u32 => .Some(1u32)
+            _ => .None
+        }
+        let _ = guest_zero(slot + 4u64, 20u64)
+        if mapped is .Some(val) {
+            let _ = guest_wr_u8(slot + 4u64, 1u8)
+            let _ = guest_wr_u32(slot + 8u64, val)
+            let _ = guest_wr_u64(slot + 16u64, boot_ft)
+        }
+    }
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_register_console_notif(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    hwnd: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_WINDOW_HANDLE)) }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    for i in 0u64..state.winsta.notifications.len() {
+        let cur = state.winsta.notifications[i]
+        if cur.server == h_server && cur.hwnd == hwnd {
+            state.winsta.notifications[i] = WinStaNotif { server: h_server, hwnd, flags }
+            return bool_to_rax(WIN32_TRUE)
+        }
+    }
+    state.winsta.notifications.push(WinStaNotif { server: h_server, hwnd, flags })
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_unregister_console_notif(
+    mut state: OsAdmin1State,
+    h_server: u64,
+    hwnd: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_WINDOW_HANDLE)) }
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    let out: Vec<WinStaNotif> = []
+    let found = false
+    for i in 0u64..state.winsta.notifications.len() {
+        let cur = state.winsta.notifications[i]
+        if cur.server == h_server && cur.hwnd == hwnd {
+            found = true
+        } else {
+            out.push(cur)
+        }
+    }
+    state.winsta.notifications = move out
+    if found { bool_to_rax(WIN32_TRUE) } else { bool_to_rax(fail_bool(ERROR_NOT_FOUND)) }
+}
+
+priv fn winsta_server_ping(state: OsAdmin1State, h_server: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    bool_to_rax(WIN32_TRUE)
+}
+
+priv fn winsta_is_help_assistant(
+    state: OsAdmin1State,
+    h_server: u64,
+    logon_id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    if winsta_resolve_logon_id(state, logon_id) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    bool_to_rax(fail_bool(ERROR_SUCCESS))
+}
+
+priv fn winsta_unsupported(state: OsAdmin1State, h_server: u64, code: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
+    bool_to_rax(fail_bool(code))
+}
+
+priv fn winsta_wait_system_event(
+    state: OsAdmin1State,
+    h_server: u64,
+    p_event_flags: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_event_flags != 0u64 { let _ = guest_wr_u32(p_event_flags, 0u32) }
+    winsta_unsupported(state, h_server, ERROR_NOT_SUPPORTED)
+}

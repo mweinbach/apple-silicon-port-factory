@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{apisetschema,sfc,sfc_os,schedsvc}.rs
+// (Ported from Wine 11.23 / 12.0-rc2 dlls/{apisetschema,ntdll/loader.c,sfc,
+// sfc_os,schedsvc}/ and include/{sfc,srrestoreptapi}.h; LGPL-2.1-or-later).
+// Copyright 1995, 2003 Alexandre Julliard, 2002 Dmitry Timoshkov for CodeWeavers.
+// Copyright 2006 Detlef Riekenberg, 2008 Paul Vriens.
+// Copyright (C) 1993-2026 the Wine project authors.
+
+/// `apisetschema.dll` (4 exports + v6 `API_SET_NAMESPACE` binary builder and
+/// resolver), `sfc.dll` (15 exports: 9 strictly ordinal-only `#1..#9` plus 6
+/// named WRP/System Restore APIs; excludes `SfpVerifyFile` which is `failing`
+/// in `db/win32_apis.tsv`), and `schedsvc.dll` (`ServiceMain`).
+namespace win32_t3_os_admin_1
+
+// ---------------------------------------------------------------------------
+// apisetschema.dll — Windows 10/11 API Set Schema v6 (API_SET_NAMESPACE)
+// ---------------------------------------------------------------------------
+
+pub const API_SET_SCHEMA_VERSION_V6: u32 = 6u32
+pub const API_SET_HASH_FACTOR: u32 = 31u32
+pub const API_SET_SCHEMA_ENTRY_FLAG_SEALED: u32 = 1u32
+
+priv const API_SET_HEADER_SIZE: u64 = 28u64
+priv const API_SET_ENTRY_SIZE: u64 = 24u64
+priv const API_SET_VALUE_SIZE: u64 = 20u64
+priv const API_SET_HASH_SIZE: u64 = 8u64
+
+priv fn apiset_hash_len_str(name: str) -> u64 {
+    let dot_end = name.len()
+    for i in 0u64..name.len() {
+        if name.byte(i) == 46u8 {
+            dot_end = i
+            break
+        }
+    }
+    let last_dash: u64 = 0u64
+    for i in 0u64..dot_end {
+        if name.byte(i) == 45u8 {
+            last_dash = i
+        }
+    }
+    last_dash
+}
+
+priv fn apiset_hash_u16(units: [u16], hash_len: u64, factor: u32) -> u32 {
+    let h: u32 = 0u32
+    let n = std.num.min(units.len(), hash_len)
+    for i in 0u64..n {
+        let ch = units[i]
+        let lower: u32 = if ch >= 65u16 && ch <= 90u16 { (ch + 32u16).to_u32() } else { ch.to_u32() }
+        h = wrap_add32(wrap_mul32(h, factor), lower)
+    }
+    h
+}
+
+priv fn apiset_hash_str(name: str, factor: u32) -> (u32, u64) {
+    let hl = apiset_hash_len_str(name)
+    let h: u32 = 0u32
+    for i in 0u64..hl {
+        let lower = ascii_lower_byte(name.byte(i)).to_u32()
+        h = wrap_add32(wrap_mul32(h, factor), lower)
+    }
+    (h, hl)
+}
+
+priv fn buf_read_u32_le(buf: [u8], off: u64) -> Option<u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(std.bytes.load_u32_le(buf, off))
+}
+
+priv fn buf_read_u16_le(buf: [u8], off: u64) -> Option<u16> {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(std.bytes.load_u16_le(buf, off))
+}
+
+priv fn buf_append_utf16_aligned4(
+    mut pool: std.bytes.Bytes,
+    str_offset_base: u64,
+    s: str,
+) -> (u32, u32) {
+    if s.is_empty() { return (0u32, 0u32) }
+    let off = (str_offset_base + pool.len()).to_u32()
+    let start = pool.len()
+    let encoded = win32_rt_base.utf8_to_utf16le(s)
+    pool.push_bytes(encoded.view_of())
+    let byte_len = (pool.len() - start).to_u32()
+    while (pool.len() % 4u64) != 0u64 {
+        pool.push_byte(0u8)
+    }
+    (off, byte_len)
+}
+
+@derive(Copy, Eq)
+priv struct ApiSetHashRec {
+    hash: u32
+    index: u32
+}
+
+/// Construct a binary-exact Windows 10 `API_SET_NAMESPACE` v6 image from `(contract, host)` pairs.
+pub fn apiset_build_namespace_v6(entries: [(str, str)]) -> Vec<u8> {
+    let count = entries.len()
+    let entry_offset = API_SET_HEADER_SIZE
+    let value_offset_base = entry_offset + count * API_SET_ENTRY_SIZE
+    let hash_offset = value_offset_base + count * API_SET_VALUE_SIZE
+    let str_offset_base = hash_offset + count * API_SET_HASH_SIZE
+
+    let str_pool = std.bytes.Bytes.new()
+    let ns_buf = std.bytes.Bytes.with_capacity(count * API_SET_ENTRY_SIZE)
+    let val_buf = std.bytes.Bytes.with_capacity(count * API_SET_VALUE_SIZE)
+    let hashes: Vec<ApiSetHashRec> = Vec.with_capacity(count)
+
+    for idx in 0u64..count {
+        let pair = entries[idx]
+        let api = pair.0
+        let host = pair.1
+        let (hash, hash_len_chars) = apiset_hash_str(api, API_SET_HASH_FACTOR)
+        let (name_off, name_len) = buf_append_utf16_aligned4(mut str_pool, str_offset_base, api)
+        let (val_off, val_len) = buf_append_utf16_aligned4(mut str_pool, str_offset_base, host)
+        let val_entry_off = (value_offset_base + idx * API_SET_VALUE_SIZE).to_u32()
+        let val_count: u32 = if host.is_empty() { 0u32 } else { 1u32 }
+
+        ns_buf.push_u32_le(API_SET_SCHEMA_ENTRY_FLAG_SEALED)
+        ns_buf.push_u32_le(name_off)
+        ns_buf.push_u32_le(name_len)
+        ns_buf.push_u32_le((hash_len_chars * 2u64).to_u32())
+        ns_buf.push_u32_le(val_entry_off)
+        ns_buf.push_u32_le(val_count)
+
+        val_buf.push_u32_le(0u32)
+        val_buf.push_u32_le(0u32)
+        val_buf.push_u32_le(0u32)
+        val_buf.push_u32_le(val_off)
+        val_buf.push_u32_le(val_len)
+
+        hashes.push(ApiSetHashRec { hash, index: idx.to_u32() })
+    }
+
+    hashes.sort_by { a, b =>
+        if a.hash < b.hash {
+            .Less
+        } else if a.hash > b.hash {
+            .Greater
+        } else if a.index < b.index {
+            .Less
+        } else if a.index > b.index {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let raw_total = str_offset_base + str_pool.len()
+    let pad = (4u64 - (raw_total % 4u64)) % 4u64
+    let total_size = raw_total + pad
+    let out = std.bytes.Bytes.with_capacity(total_size)
+
+    // Header (28 bytes)
+    out.push_u32_le(API_SET_SCHEMA_VERSION_V6)
+    out.push_u32_le(total_size.to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(entry_offset.to_u32())
+    out.push_u32_le(hash_offset.to_u32())
+    out.push_u32_le(API_SET_HASH_FACTOR)
+
+    out.push_bytes(ns_buf.view_of())
+    out.push_bytes(val_buf.view_of())
+    for i in 0u64..hashes.len() {
+        let h = hashes[i]
+        out.push_u32_le(h.hash)
+        out.push_u32_le(h.index)
+    }
+    out.push_bytes(str_pool.view_of())
+    for _ in 0u64..pad {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Lazily build and cache the `API_SET_NAMESPACE` v6 image inside `state`.
+pub fn apiset_ensure_schema(mut state: OsAdmin1State) {
+    if state.apiset_blob.is_empty() {
+        let entries = port_manifest.api_sets.entries()
+        state.apiset_blob = apiset_build_namespace_v6(entries.view_of())
+    }
+}
+
+priv fn u16_ascii_lower(ch: u16) -> u16 {
+    if ch >= 65u16 && ch <= 90u16 { ch + 32u16 } else { ch }
+}
+
+priv fn units_starts_prefix4(units: [u16], b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    if units.len() < 4u64 { return false }
+    u16_ascii_lower(units[0u64]) == b0.to_u16()
+        && u16_ascii_lower(units[1u64]) == b1.to_u16()
+        && u16_ascii_lower(units[2u64]) == b2.to_u16()
+        && u16_ascii_lower(units[3u64]) == b3.to_u16()
+}
+
+/// Query a binary `API_SET_NAMESPACE` v6 image for `name_units` (UTF-16LE code units).
+/// Returns `.Ok((in_schema_exact, Option<resolved_host_dll>))` or `.Err(ntstatus)`.
+pub fn apiset_query_namespace_v6(
+    map: [u8],
+    name_units: [u16],
+    forbid_extension: bool,
+) -> Result<(bool, Option<str>), i32> {
+    if name_units.len() <= 4u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let is_api = units_starts_prefix4(name_units, 97u8, 112u8, 105u8, 45u8)
+    let is_ext = units_starts_prefix4(name_units, 101u8, 120u8, 116u8, 45u8)
+    if !is_api && !is_ext { return .Err(STATUS_INVALID_PARAMETER) }
+
+    let hash_len: u64 = 0u64
+    for i in 0u64..name_units.len() {
+        let u = name_units[i]
+        if u == 46u16 {
+            if forbid_extension { return .Err(STATUS_INVALID_PARAMETER) }
+            break
+        }
+        if u == 45u16 {
+            hash_len = i
+        }
+    }
+    if hash_len == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+
+    let .Some(version) = buf_read_u32_le(map, 0u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+    if version != API_SET_SCHEMA_VERSION_V6 { return .Err(STATUS_APISET_NOT_PRESENT) }
+    let .Some(count_u32) = buf_read_u32_le(map, 12u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+    let .Some(entry_off_u32) = buf_read_u32_le(map, 16u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+    let .Some(hash_off_u32) = buf_read_u32_le(map, 20u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+    let .Some(factor) = buf_read_u32_le(map, 24u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+
+    let count = count_u32.to_u64()
+    if count == 0u64 { return .Ok((false, .None)) }
+    let entry_offset = entry_off_u32.to_u64()
+    let hash_offset = hash_off_u32.to_u64()
+    let target_hash = apiset_hash_u16(name_units, hash_len, factor)
+
+    let lo: u64 = 0u64
+    let hi: u64 = count - 1u64
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2u64
+        let hoff = hash_offset + mid * API_SET_HASH_SIZE
+        let .Some(h) = buf_read_u32_le(map, hoff) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+        if h < target_hash {
+            lo = mid + 1u64
+        } else if h > target_hash {
+            if mid == 0u64 { return .Ok((false, .None)) }
+            hi = mid - 1u64
+        } else {
+            let .Some(idx_u32) = buf_read_u32_le(map, hoff + 4u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+            let idx = idx_u32.to_u64()
+            if idx >= count { return .Err(STATUS_APISET_NOT_PRESENT) }
+            let eoff = entry_offset + idx * API_SET_ENTRY_SIZE
+            let .Some(name_off_u32) = buf_read_u32_le(map, eoff + 4u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+            let .Some(name_len_u32) = buf_read_u32_le(map, eoff + 8u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+            let .Some(hashed_len_u32) = buf_read_u32_le(map, eoff + 12u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+            let .Some(val_off_u32) = buf_read_u32_le(map, eoff + 16u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+            let .Some(val_cnt) = buf_read_u32_le(map, eoff + 20u64) else { return .Err(STATUS_APISET_NOT_PRESENT) }
+
+            let name_off = name_off_u32.to_u64()
+            let name_len = name_len_u32.to_u64()
+            let hashed_len = hashed_len_u32.to_u64()
+            let val_off = val_off_u32.to_u64()
+
+            if (name_len % 2u64) != 0u64 || hashed_len > name_len {
+                return .Err(STATUS_APISET_NOT_PRESENT)
+            }
+            let .Some(name_end) = checked_add64(name_off, name_len) else {
+                return .Err(STATUS_APISET_NOT_PRESENT)
+            }
+            if name_end > map.len() { return .Err(STATUS_APISET_NOT_PRESENT) }
+            if hashed_len != hash_len * 2u64 { return .Ok((false, .None)) }
+
+            for i in 0u64..hash_len {
+                let .Some(su) = buf_read_u16_le(map, name_off + i * 2u64) else {
+                    return .Err(STATUS_APISET_NOT_PRESENT)
+                }
+                if u16_ascii_lower(su) != u16_ascii_lower(name_units[i]) {
+                    return .Ok((false, .None))
+                }
+            }
+
+            let exact = name_len == name_units.len() * 2u64
+            if exact {
+                for i in 0u64..name_units.len() {
+                    let .Some(su) = buf_read_u16_le(map, name_off + i * 2u64) else {
+                        return .Err(STATUS_APISET_NOT_PRESENT)
+                    }
+                    if u16_ascii_lower(su) != u16_ascii_lower(name_units[i]) {
+                        exact = false
+                        break
+                    }
+                }
+            }
+
+            if val_cnt == 0u32 { return .Ok((exact, .None)) }
+            let .Some(host_off_u32) = buf_read_u32_le(map, val_off + 12u64) else {
+                return .Err(STATUS_APISET_NOT_PRESENT)
+            }
+            let .Some(host_len_u32) = buf_read_u32_le(map, val_off + 16u64) else {
+                return .Err(STATUS_APISET_NOT_PRESENT)
+            }
+            let host_off = host_off_u32.to_u64()
+            let host_len = host_len_u32.to_u64()
+            if host_off == 0u64 || host_len == 0u64 { return .Ok((exact, .None)) }
+            if (host_len % 2u64) != 0u64 { return .Err(STATUS_APISET_NOT_PRESENT) }
+            let .Some(host_end) = checked_add64(host_off, host_len) else {
+                return .Err(STATUS_APISET_NOT_PRESENT)
+            }
+            if host_end > map.len() { return .Err(STATUS_APISET_NOT_PRESENT) }
+
+            let raw = std.bytes.Bytes.with_capacity(host_len)
+            for i in 0u64..host_len {
+                raw.push_byte(map[host_off + i])
+            }
+            let host_str = (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+            return .Ok((exact, .Some(move host_str)))
+        }
+    }
+    .Ok((false, .None))
+}
+
+/// Resolve an API-set contract name (case-insensitive, with or without `.dll`) to its host DLL.
+pub fn apiset_resolve(mut state: OsAdmin1State, name: str) -> Option<str> {
+    apiset_ensure_schema(mut state)
+    let units = win32_rt_base.utf8_to_utf16_units(name)
+    match apiset_query_namespace_v6(state.apiset_blob.view_of(), units.view_of(), false) {
+        .Ok(pair) => move pair.1
+        .Err(_) => .None
+    }
+}
+
+priv fn apiset_counted_contract(
+    mut state: OsAdmin1State,
+    name_va: u64,
+    extended: bool,
+) -> Result<(bool, Option<str>), i32> needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if name_va == 0u64 || !OsAdmin1Host.is_accessible(name_va, 16u64, false) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let len = port_guest_mem.GuestMemSys.rd_u16(name_va).to_u64()
+    let count = len / 2u64
+    if count == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let buf = port_guest_mem.GuestMemSys.rd_u64(name_va + 8u64)
+    if buf == 0u64 || !OsAdmin1Host.is_accessible(buf, count * 2u64, false) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        units.push(port_guest_mem.GuestMemSys.rd_u16(buf + i * 2u64))
+    }
+    apiset_ensure_schema(mut state)
+    match apiset_query_namespace_v6(state.apiset_blob.view_of(), units.view_of(), extended) {
+        .Ok(pair) => .Ok((pair.0 && (len % 2u64) == 0u64, move pair.1))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn apiset_query_presence(
+    mut state: OsAdmin1State,
+    name_va: u64,
+    present_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if name_va == 0u64 || present_va == 0u64 {
+        return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
+    }
+    let is_present = match apiset_counted_contract(mut state, name_va, false) {
+        .Ok(pair) => pair.1.is_some()
+        .Err(_) => false
+    }
+    let _ = guest_wr_u8(present_va, if is_present { 1u8 } else { 0u8 })
+    ntstatus_to_rax(STATUS_SUCCESS)
+}
+
+priv fn apiset_query_presence_ex(
+    mut state: OsAdmin1State,
+    name_va: u64,
+    in_schema_va: u64,
+    present_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+    if name_va == 0u64 || in_schema_va == 0u64 || present_va == 0u64 {
+        return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
+    }
+    match apiset_counted_contract(mut state, name_va, true) {
+        .Ok(pair) => {
+            let exact = pair.0
+            let has_host = pair.1.is_some()
+            let _ = guest_wr_u8(in_schema_va, if exact { 1u8 } else { 0u8 })
+            let _ = guest_wr_u8(present_va, if exact && has_host { 1u8 } else { 0u8 })
+            ntstatus_to_rax(STATUS_SUCCESS)
+        }
+        .Err(e) if e == STATUS_APISET_NOT_PRESENT => {
+            let _ = guest_wr_u8(in_schema_va, 0u8)
+            let _ = guest_wr_u8(present_va, 0u8)
+            ntstatus_to_rax(STATUS_SUCCESS)
+        }
+        .Err(e) => ntstatus_to_rax(e)
+    }
+}
+
+priv fn apiset_dll_get_class_object(rclsid: u64, riid: u64, ppv: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
+    guest_wr_null_out(ppv)
+    if rclsid == 0u64 || riid == 0u64 { return hresult_to_rax(E_INVALIDARG) }
+    hresult_to_rax(CLASS_E_CLASSNOTAVAILABLE)
+}
+
+// ---------------------------------------------------------------------------
+// sfc.dll — Windows Resource Protection & System Restore compatibility APIs
+// ---------------------------------------------------------------------------
+
+priv const SFC_MAX_NAME_UNITS: u64 = 32_768u64
+priv const SFC_PROTECTED_FILE_DATA_SIZE: u64 = 524u64
+priv const KEY_WOW64_64KEY: u32 = 0x0100u32
+priv const KEY_WOW64_32KEY: u32 = 0x0200u32
+
+priv fn sfc_read_name_bytes(name_va: u64) -> Result<Vec<u8>, u32> needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let res = read_terminated_checked(name_va, 2u64, SFC_MAX_NAME_UNITS)
+    if res is .Err(e) {
+        if e == ERROR_INSUFFICIENT_BUFFER { return .Err(ERROR_INVALID_NAME) }
+        return .Err(e)
+    }
+    move res
+}
+
+priv fn sfc_restore_point(spec: u64, size: u64, status: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if spec == 0u64 || status == 0u64 {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if !OsAdmin1Host.is_accessible(spec, size, false)
+        || !OsAdmin1Host.is_accessible(status, 12u64, true)
+    {
+        return bool_to_rax(fail_bool(ERROR_NOACCESS))
+    }
+    let event = port_guest_mem.GuestMemSys.rd_u32(spec)
+    let code: u32 = if event >= 100u32 && event <= 103u32 {
+        ERROR_SERVICE_DISABLED
+    } else {
+        ERROR_INVALID_PARAMETER
+    }
+    port_guest_mem.GuestMemSys.wr_u32(status, code)
+    // Intentionally does NOT touch LastError when writing STATEMGRSTATUS.nStatus.
+    bool_to_rax(WIN32_FALSE)
+}
+
+priv fn sfc_get_next_protected_file(rpc: u64, data: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if rpc != 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
+    if data == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    if !OsAdmin1Host.is_accessible(data, SFC_PROTECTED_FILE_DATA_SIZE, false)
+        || !OsAdmin1Host.is_accessible(data, SFC_PROTECTED_FILE_DATA_SIZE, true)
+    {
+        return bool_to_rax(fail_bool(ERROR_NOACCESS))
+    }
+    // Empty WRP catalog: preserve caller's unaligned record untouched.
+    let _ = port_guest_mem.GuestMemSys.rd_u32(data + 520u64)
+    bool_to_rax(fail_bool(ERROR_NO_MORE_FILES))
+}
+
+priv fn sfc_is_file_protected(rpc: u64, file: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if rpc != 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
+    if file == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
+    match sfc_read_name_bytes(file) {
+        .Err(code) => bool_to_rax(fail_bool(code))
+        .Ok(name) => {
+            if name.is_empty() {
+                bool_to_rax(fail_bool(ERROR_INVALID_NAME))
+            } else {
+                bool_to_rax(fail_bool(ERROR_FILE_NOT_FOUND))
+            }
+        }
+    }
+}
+
+priv fn sfc_is_key_protected(key: u64, subkey: u64, sam: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    let hi = key >> 32u64
+    let root = low_u32(key)
+    if (hi != 0u64 && hi != 0xFFFF_FFFFu64)
+        || root < HKEY_CLASSES_ROOT
+        || root > HKEY_USERS
+    {
+        return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE))
+    }
+    if sam != 0u32 && sam != KEY_WOW64_64KEY && sam != KEY_WOW64_32KEY {
+        return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
+    }
+    if subkey != 0u64 {
+        if sfc_read_name_bytes(subkey) is .Err(code) {
+            return bool_to_rax(fail_bool(code))
+        }
+    }
+    bool_to_rax(fail_bool(ERROR_FILE_NOT_FOUND))
+}
+
+// ---------------------------------------------------------------------------
+// schedsvc.dll — Windows Task Scheduler Service (`ServiceMain`)
+// ---------------------------------------------------------------------------
+
+priv fn schedsvc_service_main(mut state: OsAdmin1State, argc: u32, argv: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, OsAdmin1Host
+} {
+    if argc > 0u32 && argv != 0u64 {
+        let first = guest_rd_u64(argv) ?? 0u64
+        let _ = read_wide_z_opt(first, 256u64)
+    }
+    state.sched_running = true
+    state.sched_start_count = wrap_add32(state.sched_start_count, 1u32)
+    let _ = OsAdmin1Host.vfs_create_dir_all("C:\\Windows\\Tasks")
+    state.sched_running = false
+    0u64
+}
