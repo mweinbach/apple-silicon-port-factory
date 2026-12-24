@@ -133,6 +133,24 @@ pub fn CrtConfig.default_config() -> CrtConfig {
     CrtConfig.new(move args, Vec.new())
 }
 
+/// Descriptor for a global CRT data variable backed inside `CrtState`'s initial
+/// guest arena slab (for `ExportTarget.DataPtr` / `ImageExport.data` registration).
+@derive(Eq, Show)
+pub struct CrtDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Default Windows 10.0.19045 values published by `_osver`/`_winver`/`_winmajor`/`_winminor`.
+priv const CRT_DEFAULT_OSVER: u32 = 19045
+priv const CRT_DEFAULT_WINMAJOR: u32 = 10
+priv const CRT_DEFAULT_WINMINOR: u32 = 0
+priv const CRT_DEFAULT_WINVER: u32 = 0x0A00
+priv const CRT_DEFAULT_SYS_NERR: u32 = 43
+priv const CRT_HUGE_POS_INF_BITS: u64 = 0x7FF0_0000_0000_0000
+
 /// Owned per-process CRT state (zero new `port_guest_mem` TLS or global slots).
 /// Callers must call `CrtState.destroy()` to unmap the backing guest arena.
 pub struct CrtState {
@@ -195,6 +213,39 @@ pub struct CrtState {
     priv sys_nerr_va: u64
     priv sys_errlist_va: u64
     priv eh_tls_slots: Map<u64, u64>
+    priv eh_exc_stacks: Map<u64, Vec<ActiveCxxException>>
+    priv pending_throw_image_bases: Map<u64, u64>
+    priv module_ranges: Vec<(u64, u64)>
+    priv last_catch_plans: Map<u64, CxxCatchPlan>
+    priv acmdln_ptr_va: u64
+    priv wcmdln_ptr_va: u64
+    priv pctype_ptr_va: u64
+    priv pwctype_ptr_va: u64
+    priv daylight_va: u64
+    priv huge_va: u64
+    priv osver_va: u64
+    priv winver_va: u64
+    priv winmajor_va: u64
+    priv winminor_va: u64
+    priv std_exc_thunks: StdExceptionThunks
+    priv rtti_meta_ready: bool
+    priv rtti_meta_base: u64
+    priv rtti_ti_std_bad_cast: u64
+    priv rtti_ti_std_bad_typeid: u64
+    priv rtti_ti_std_non_rtti: u64
+    priv rtti_ti_leg_bad_cast: u64
+    priv rtti_ti_leg_bad_typeid: u64
+    priv rtti_ti_leg_non_rtti: u64
+    priv rtti_vt_std_bad_cast: u64
+    priv rtti_vt_std_bad_typeid: u64
+    priv rtti_vt_std_non_rtti: u64
+    priv rtti_vt_leg_bad_cast: u64
+    priv rtti_vt_leg_bad_typeid: u64
+    priv rtti_vt_leg_non_rtti: u64
+    priv rtti_msg_bad_cast: u64
+    priv rtti_msg_bad_typeid: u64
+    priv rtti_msg_non_rtti_read: u64
+    priv rtti_msg_non_rtti_access: u64
     priv destroyed: bool
 }
 
@@ -278,6 +329,37 @@ pub fn CrtState.new(
     let wenviron_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
     let commode_va = arena_alloc_or_oom(mut arena, 8, 8)?
     let fmode_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    // Allocate all fixed CRT `DataPtr` cells up front inside the very first slab
+    // alongside `fmode_va` so every exported VA stays above `PlacementArena`.
+    let acmdln_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let wcmdln_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let pctype_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let pwctype_ptr_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let tz_cell_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let daylight_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let sys_nerr_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let huge_va = arena_alloc_or_oom(mut arena, 8, 8)?
+    let osver_va = arena_alloc_or_oom(mut arena, 4, 4)?
+    let winver_va = arena_alloc_or_oom(mut arena, 4, 4)?
+    let winmajor_va = arena_alloc_or_oom(mut arena, 4, 4)?
+    let winminor_va = arena_alloc_or_oom(mut arena, 4, 4)?
+    // 257-entry C-locale ctype table with index `-1` (`EOF`) leading at `pctype_raw`.
+    let pctype_raw = arena_alloc_or_oom(mut arena, 257 * 2, 16)?
+    let _ = guest_write_u16(pctype_raw, 0u16)
+    for ci in 0u32..256u32 {
+        let _ = guest_write_u16(pctype_raw + (ci.to_u64() + 1u64) * 2u64, ctype_mask_ascii(ci))
+    }
+    let pctype_va = pctype_raw + 2u64
+    let _ = guest_write_u64(pctype_ptr_va, pctype_va)
+    let _ = guest_write_u64(pwctype_ptr_va, pctype_va)
+    let _ = guest_write_u64(tz_cell_va, 0u64)
+    let _ = guest_write_u64(daylight_va, 0u64)
+    let _ = guest_write_u32(sys_nerr_va, CRT_DEFAULT_SYS_NERR)
+    let _ = guest_write_u64(huge_va, CRT_HUGE_POS_INF_BITS)
+    let _ = guest_write_u32(osver_va, CRT_DEFAULT_OSVER)
+    let _ = guest_write_u32(winver_va, CRT_DEFAULT_WINVER)
+    let _ = guest_write_u32(winmajor_va, CRT_DEFAULT_WINMAJOR)
+    let _ = guest_write_u32(winminor_va, CRT_DEFAULT_WINMINOR)
     let exc_ptrs_pool_bytes = 16 + EXC_PTRS_POOL_SLOTS * win32_abi_core.EXCEPTION_POINTERS_SIZE
     let exc_ptrs_pool_va = arena_alloc_or_oom(mut arena, exc_ptrs_pool_bytes, 16)?
     let exc_ptrs_mask_va = exc_ptrs_pool_va
@@ -301,6 +383,17 @@ pub fn CrtState.new(
         arena.destroy()
         fail .OutOfMemory
     }
+    let joined_cmd = std.text.join(config.args, " ")
+    let .Some(winmain_cmd_a_va) = arena.alloc_cstr(joined_cmd) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    let .Some(winmain_cmd_w_va) = arena.alloc_wstr(joined_cmd) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    let _ = guest_write_u64(acmdln_ptr_va, winmain_cmd_a_va)
+    let _ = guest_write_u64(wcmdln_ptr_va, winmain_cmd_w_va)
     let .Some(c_locale_va) = arena.alloc_cstr("C") else {
         arena.destroy()
         fail .OutOfMemory
@@ -363,18 +456,51 @@ pub fn CrtState.new(
         stdin_eof: false
         strtok_slots: Map.new()
         getenv_cache: Map.new()
-        pctype_va: 0
+        pctype_va
         locale_name_arr_va: 0
         lconv_va: 0
-        winmain_cmd_a_va: 0
-        winmain_cmd_w_va: 0
+        winmain_cmd_a_va
+        winmain_cmd_w_va
         tm_buf_va: 0
         asctime_buf_va: 0
-        tz_cell_va: 0
+        tz_cell_va
         tzname_arr_va: 0
-        sys_nerr_va: 0
+        sys_nerr_va
         sys_errlist_va: 0
         eh_tls_slots: Map.new()
+        eh_exc_stacks: Map.new()
+        pending_throw_image_bases: Map.new()
+        module_ranges: Vec.new()
+        last_catch_plans: Map.new()
+        acmdln_ptr_va
+        wcmdln_ptr_va
+        pctype_ptr_va
+        pwctype_ptr_va
+        daylight_va
+        huge_va
+        osver_va
+        winver_va
+        winmajor_va
+        winminor_va
+        std_exc_thunks: StdExceptionThunks {}
+        rtti_meta_ready: false
+        rtti_meta_base: 0
+        rtti_ti_std_bad_cast: 0
+        rtti_ti_std_bad_typeid: 0
+        rtti_ti_std_non_rtti: 0
+        rtti_ti_leg_bad_cast: 0
+        rtti_ti_leg_bad_typeid: 0
+        rtti_ti_leg_non_rtti: 0
+        rtti_vt_std_bad_cast: 0
+        rtti_vt_std_bad_typeid: 0
+        rtti_vt_std_non_rtti: 0
+        rtti_vt_leg_bad_cast: 0
+        rtti_vt_leg_bad_typeid: 0
+        rtti_vt_leg_non_rtti: 0
+        rtti_msg_bad_cast: 0
+        rtti_msg_bad_typeid: 0
+        rtti_msg_non_rtti_read: 0
+        rtti_msg_non_rtti_access: 0
         destroyed: false
     }
 }
@@ -409,6 +535,65 @@ pub fn CrtState.argc_va(s: CrtState) -> u64 {
     s.argc_va
 }
 
+/// Guest VA of the 4-byte `_daylight` variable.
+pub fn CrtState.daylight_va(s: CrtState) -> u64 {
+    s.daylight_va
+}
+
+/// Return the contiguous `(min_va, byte_len)` span covering all global CRT data
+/// export cells in `s` (all reside in `s`'s initial 16 KiB arena slab alongside
+/// `fmode_va`), or `(0, 0)` after `destroy()`.
+pub fn CrtState.data_export_span(s: CrtState) -> (u64, u64) {
+    let items = crt_data_exports(s)
+    if items.is_empty() {
+        return (0u64, 0u64)
+    }
+    let lo = items[0].va
+    let hi = items[0].va + items[0].size
+    for i in 1u64..items.len() {
+        let a = items[i].va
+        let b = a + items[i].size
+        if a < lo { lo = a }
+        if b > hi { hi = b }
+    }
+    (lo, hi - lo)
+}
+
+/// Return all global CRT data exports backed by `s`'s initial guest arena slab
+/// (for `ExportTarget.DataPtr` and synthetic PE `ImageExport.data` wiring).
+/// Preserves `_fmode` on both `ucrtbase.dll` and `msvcrt.dll` sharing `fmode_va`
+/// and exposes all 20 classic CRT globals on `msvcrt.dll`, all synced with their
+/// accessor functions (`__p_*`, `__iob_func`, `__pctype_func`, `__sys_nerr`,
+/// `__timezone`, `__daylight`, `_get_*_winmain_command_line`).
+pub fn crt_data_exports(s: CrtState) -> Vec<CrtDataExport> {
+    if s.destroyed || s.fmode_va == 0u64 {
+        return Vec.new()
+    }
+    let out: Vec<CrtDataExport> = Vec.with_capacity(21)
+    out.push(CrtDataExport { dll: UCRTBASE_DLL_NAME, name: "_fmode", va: s.fmode_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_fmode", va: s.fmode_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_commode", va: s.commode_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "__argc", va: s.argc_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "__argv", va: s.argv_ptr_va, size: 8 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "__wargv", va: s.wargv_ptr_va, size: 8 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_environ", va: s.environ_ptr_va, size: 8 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_wenviron", va: s.wenviron_ptr_va, size: 8 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_acmdln", va: s.acmdln_ptr_va, size: 8 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_wcmdln", va: s.wcmdln_ptr_va, size: 8 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_iob", va: s.iob_base, size: CRT_IOB_COUNT * CRT_IOB_ENTRY_SIZE })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_pctype", va: s.pctype_ptr_va, size: 8 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_pwctype", va: s.pwctype_ptr_va, size: 8 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_sys_nerr", va: s.sys_nerr_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_timezone", va: s.tz_cell_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_daylight", va: s.daylight_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_HUGE", va: s.huge_va, size: 8 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_osver", va: s.osver_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_winver", va: s.winver_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_winmajor", va: s.winmajor_va, size: 4 })
+    out.push(CrtDataExport { dll: MSVCRT_DLL_NAME, name: "_winminor", va: s.winminor_va, size: 4 })
+    out
+}
+
 /// Unmap all guest arena slabs (`iob`, `argv`, `wargv`, `envp`, `wenvp`,
 /// `argc`, `commode`, `fmode`, per-thread `errno`/`doserrno`, and EH scratch).
 /// Safe to call more than once.
@@ -441,6 +626,39 @@ pub fn CrtState.destroy(mut s: CrtState) needs { port_guest_mem.GuestMemSys } {
     s.sys_nerr_va = 0
     s.sys_errlist_va = 0
     s.eh_tls_slots.clear()
+    s.eh_exc_stacks.clear()
+    s.pending_throw_image_bases.clear()
+    s.module_ranges.clear()
+    s.last_catch_plans.clear()
+    s.acmdln_ptr_va = 0
+    s.wcmdln_ptr_va = 0
+    s.pctype_ptr_va = 0
+    s.pwctype_ptr_va = 0
+    s.daylight_va = 0
+    s.huge_va = 0
+    s.osver_va = 0
+    s.winver_va = 0
+    s.winmajor_va = 0
+    s.winminor_va = 0
+    s.std_exc_thunks = StdExceptionThunks {}
+    s.rtti_meta_ready = false
+    s.rtti_meta_base = 0
+    s.rtti_ti_std_bad_cast = 0
+    s.rtti_ti_std_bad_typeid = 0
+    s.rtti_ti_std_non_rtti = 0
+    s.rtti_ti_leg_bad_cast = 0
+    s.rtti_ti_leg_bad_typeid = 0
+    s.rtti_ti_leg_non_rtti = 0
+    s.rtti_vt_std_bad_cast = 0
+    s.rtti_vt_std_bad_typeid = 0
+    s.rtti_vt_std_non_rtti = 0
+    s.rtti_vt_leg_bad_cast = 0
+    s.rtti_vt_leg_bad_typeid = 0
+    s.rtti_vt_leg_non_rtti = 0
+    s.rtti_msg_bad_cast = 0
+    s.rtti_msg_bad_typeid = 0
+    s.rtti_msg_non_rtti_read = 0
+    s.rtti_msg_non_rtti_access = 0
     s.arena.destroy()
     s.iob_base = 0
     s.argc_va = 0

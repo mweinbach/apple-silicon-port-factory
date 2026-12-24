@@ -1,0 +1,861 @@
+/// Clean-room MIT/Apache-2.0 Win64 MSVC RTTI runtime (`__RTCastToVoid`,
+/// `__RTDynamicCast`, `__RTtypeid`) derived from the public Win64 MSVC RTTI ABI
+/// (`RTTICompleteObjectLocator` with `signature == 1` self-RVA,
+/// `RTTIClassHierarchyDescriptor`, `RTTIBaseClassArray`,
+/// `RTTIBaseClassDescriptor`, and `TypeDescriptor`).
+///
+/// Synthetic `std::bad_cast`, `std::bad_typeid`, and `std::__non_rtti_object`
+/// (plus optional pre-VC80 global-namespace `::bad_cast` / `::bad_typeid` /
+/// `::__non_rtti_object` metadata) are lazily placed inside a single contiguous
+/// `CrtState` arena slab so every RVA inside `ThrowInfo` and
+/// `RTTICompleteObjectLocator` stays relative to `rtti_meta_base` with zero
+/// executable-page writes and zero new TLS or global slots.
+namespace win32_crt
+
+// `RTTICompleteObjectLocator.signature` for Win64 self-RVA layout.
+pub const RTTI_COL_SIG_REV1: u32 = 1
+
+// `RTTIClassHierarchyDescriptor.attributes` flags.
+pub const CHD_MULTINH: u32 = 0x0000_0001
+pub const CHD_VIRTINH: u32 = 0x0000_0002
+pub const CHD_AMBIGUOUS: u32 = 0x0000_0004
+
+// `RTTIBaseClassDescriptor.attributes` flags.
+pub const BCD_NOTVISIBLE: u32 = 0x0000_0001
+pub const BCD_AMBIGUOUS: u32 = 0x0000_0002
+pub const BCD_PRIVORPROTBASE: u32 = 0x0000_0004
+pub const BCD_PRIVORPROTINCOMPOBJ: u32 = 0x0000_0008
+pub const BCD_VBOFCONTAINEDOBJ: u32 = 0x0000_0010
+pub const BCD_NONPOLYMORPHIC: u32 = 0x0000_0020
+pub const BCD_HASPCHD: u32 = 0x0000_0040
+
+priv const BCD_INACCESSIBLE_MASK: u32 = BCD_NOTVISIBLE | BCD_PRIVORPROTBASE
+priv const MAX_RTTI_BASES: u32 = 65_536
+priv const RTTI_META_SLAB_BYTES: u64 = 4096
+priv const STD_EXCEPTION_OBJ_SIZE: u64 = 24
+
+/// Kind of synthetic MSVC RTTI exception raised on invalid cast or null `typeid`.
+@derive(Copy, Eq, Show)
+pub enum RttiExceptionKind {
+    BadCast
+    BadTypeid
+    NonRttiRead
+    NonRttiAccess
+}
+
+/// Decoded Win64 `RTTICompleteObjectLocator` (24 bytes, `signature == 1`).
+@derive(Copy, Default, Eq, Show)
+pub struct RttiCompleteObjectLocator {
+    pub signature: u32 = 0
+    pub offset: u32 = 0
+    pub cd_offset: u32 = 0
+    pub p_type_descriptor: i32 = 0
+    pub p_class_descriptor: i32 = 0
+    pub p_self: i32 = 0
+}
+
+/// Decoded Win64 `RTTIClassHierarchyDescriptor` (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct RttiClassHierarchyDescriptor {
+    pub signature: u32 = 0
+    pub attributes: u32 = 0
+    pub num_base_classes: u32 = 0
+    pub p_base_class_array: i32 = 0
+}
+
+/// Decoded Win64 `RTTIBaseClassDescriptor` (28 bytes when `BCD_HASPCHD` is set).
+@derive(Copy, Default, Eq, Show)
+pub struct RttiBaseClassDescriptor {
+    pub p_type_descriptor: i32 = 0
+    pub num_contained_bases: u32 = 0
+    pub pmd: x86_eh.Pmd = x86_eh.Pmd {}
+    pub attributes: u32 = 0
+    pub p_class_descriptor: i32 = 0
+}
+
+/// Optional host-provided guest thunk VAs written into synthetic
+/// `std::exception` vtables and `TypeDescriptor` headers by `port-runner`.
+@derive(Copy, Default, Eq, Show)
+pub struct StdExceptionThunks {
+    pub dtor_va: u64 = 0
+    pub what_va: u64 = 0
+    pub copy_va: u64 = 0
+    pub type_info_vftable_va: u64 = 0
+}
+
+/// Offsets inside `CrtState`'s contiguous synthetic RTTI metadata block.
+priv struct RttiMetaBlock {
+    base: u64
+    cursor: u64
+    cap: u64
+    ti_std_bad_cast: u64
+    ti_std_bad_typeid: u64
+    ti_std_non_rtti: u64
+    ti_leg_bad_cast: u64
+    ti_leg_bad_typeid: u64
+    ti_leg_non_rtti: u64
+    vt_std_bad_cast: u64
+    vt_std_bad_typeid: u64
+    vt_std_non_rtti: u64
+    vt_leg_bad_cast: u64
+    vt_leg_bad_typeid: u64
+    vt_leg_non_rtti: u64
+    msg_bad_cast: u64
+    msg_bad_typeid: u64
+    msg_non_rtti_read: u64
+    msg_non_rtti_access: u64
+}
+
+priv fn RttiMetaBlock.alloc(
+    mut b: RttiMetaBlock,
+    size: u64,
+    align: u64,
+) -> Option<u64> {
+    let eff = if align < 4 { 4 } else { align }
+    let off = align_up64(b.cursor, eff)?
+    let end = checked_add64(off, size)?
+    if end > b.cap {
+        return .None
+    }
+    b.cursor = end
+    .Some(b.base + off)
+}
+
+priv fn RttiMetaBlock.rva(b: RttiMetaBlock, va: u64) -> i32 {
+    if va == 0u64 || va < b.base {
+        return 0
+    }
+    (va - b.base).to_u32().cast_signed()
+}
+
+priv fn rtti_write_cstr(
+    mut b: RttiMetaBlock,
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let va = b.alloc(raw.len() + 1, 1)?
+    if raw.len() > 0 && !guest_write_bytes(va, raw.view_of()) {
+        return .None
+    }
+    let _ = guest_write_u8(va + raw.len(), 0u8)
+    .Some(va)
+}
+
+priv fn rtti_write_type_desc(
+    mut b: RttiMetaBlock,
+    vftable: u64,
+    decorated_name: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(decorated_name)
+    let va = b.alloc(x86_eh.TYPE_DESCRIPTOR_NAME_OFFSET + raw.len() + 1, 8)?
+    let _ = guest_write_u64(va, vftable)
+    let _ = guest_write_u64(va + 8, 0u64)
+    if raw.len() > 0 && !guest_write_bytes(va + x86_eh.TYPE_DESCRIPTOR_NAME_OFFSET, raw.view_of()) {
+        return .None
+    }
+    let _ = guest_write_u8(va + x86_eh.TYPE_DESCRIPTOR_NAME_OFFSET + raw.len(), 0u8)
+    .Some(va)
+}
+
+priv fn rtti_write_catchable(
+    mut b: RttiMetaBlock,
+    td_va: u64,
+    copy_rva: i32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let va = b.alloc(x86_eh.CATCHABLE_TYPE_SIZE, 4)?
+    let _ = guest_write_u32(va + 0x00, 0u32)
+    let _ = guest_write_u32(va + 0x04, b.rva(td_va).cast_unsigned())
+    let _ = guest_write_u32(va + 0x08, 0u32)
+    let _ = guest_write_u32(va + 0x0C, (-1i32).cast_unsigned())
+    let _ = guest_write_u32(va + 0x10, 0u32)
+    let _ = guest_write_u32(va + 0x14, STD_EXCEPTION_OBJ_SIZE.to_u32())
+    let _ = guest_write_u32(va + 0x18, copy_rva.cast_unsigned())
+    .Some(va)
+}
+
+priv fn rtti_write_throw_info(
+    mut b: RttiMetaBlock,
+    dtor_rva: i32,
+    ct_vas: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let cta = b.alloc(4 + ct_vas.len() * 4, 4)?
+    let _ = guest_write_u32(cta, ct_vas.len().to_u32())
+    for i in 0u64..ct_vas.len() {
+        let _ = guest_write_u32(cta + 4 + i * 4, b.rva(ct_vas[i]).cast_unsigned())
+    }
+    let ti = b.alloc(x86_eh.THROW_INFO_SIZE, 4)?
+    let _ = guest_write_u32(ti + 0x00, 0u32)
+    let _ = guest_write_u32(ti + 0x04, dtor_rva.cast_unsigned())
+    let _ = guest_write_u32(ti + 0x08, 0u32)
+    let _ = guest_write_u32(ti + 0x0C, b.rva(cta).cast_unsigned())
+    .Some(ti)
+}
+
+priv fn rtti_write_vtable(
+    mut b: RttiMetaBlock,
+    td_chain: [u64],
+    thunks: StdExceptionThunks,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n = td_chain.len()
+    if n == 0u64 {
+        return .None
+    }
+    let bcds: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let bcd = b.alloc(28, 4)?
+        let _ = guest_write_u32(bcd + 0x00, b.rva(td_chain[i]).cast_unsigned())
+        let _ = guest_write_u32(bcd + 0x04, (n - 1u64 - i).to_u32())
+        let _ = guest_write_u32(bcd + 0x08, 0u32)
+        let _ = guest_write_u32(bcd + 0x0C, (-1i32).cast_unsigned())
+        let _ = guest_write_u32(bcd + 0x10, 0u32)
+        let _ = guest_write_u32(bcd + 0x14, 0u32)
+        let _ = guest_write_u32(bcd + 0x18, 0u32)
+        bcds.push(bcd)
+    }
+    let bca = b.alloc(n * 4, 4)?
+    for i in 0u64..n {
+        let _ = guest_write_u32(bca + i * 4, b.rva(bcds[i]).cast_unsigned())
+    }
+    let chd = b.alloc(16, 4)?
+    let _ = guest_write_u32(chd + 0x00, 0u32)
+    let _ = guest_write_u32(chd + 0x04, 0u32)
+    let _ = guest_write_u32(chd + 0x08, n.to_u32())
+    let _ = guest_write_u32(chd + 0x0C, b.rva(bca).cast_unsigned())
+    let col = b.alloc(24, 4)?
+    let _ = guest_write_u32(col + 0x00, RTTI_COL_SIG_REV1)
+    let _ = guest_write_u32(col + 0x04, 0u32)
+    let _ = guest_write_u32(col + 0x08, 0u32)
+    let _ = guest_write_u32(col + 0x0C, b.rva(td_chain[0]).cast_unsigned())
+    let _ = guest_write_u32(col + 0x10, b.rva(chd).cast_unsigned())
+    let _ = guest_write_u32(col + 0x14, b.rva(col).cast_unsigned())
+    // `[vftable - 8] = col`, `[vftable + 0] = dtor`, `[vftable + 8] = what`.
+    let raw_vt = b.alloc(24, 8)?
+    let _ = guest_write_u64(raw_vt + 0, col)
+    let _ = guest_write_u64(raw_vt + 8, thunks.dtor_va)
+    let _ = guest_write_u64(raw_vt + 16, thunks.what_va)
+    .Some(raw_vt + 8)
+}
+
+priv fn ensure_rtti_meta(
+    mut state: CrtState,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return false
+    }
+    if state.rtti_meta_ready {
+        return true
+    }
+    let .Some(base) = arena_alloc(mut state, RTTI_META_SLAB_BYTES, 16) else {
+        return false
+    }
+    let thunks = state.std_exc_thunks
+    let b = RttiMetaBlock {
+        base
+        cursor: 0
+        cap: RTTI_META_SLAB_BYTES
+        ti_std_bad_cast: 0
+        ti_std_bad_typeid: 0
+        ti_std_non_rtti: 0
+        ti_leg_bad_cast: 0
+        ti_leg_bad_typeid: 0
+        ti_leg_non_rtti: 0
+        vt_std_bad_cast: 0
+        vt_std_bad_typeid: 0
+        vt_std_non_rtti: 0
+        vt_leg_bad_cast: 0
+        vt_leg_bad_typeid: 0
+        vt_leg_non_rtti: 0
+        msg_bad_cast: 0
+        msg_bad_typeid: 0
+        msg_non_rtti_read: 0
+        msg_non_rtti_access: 0
+    }
+    let .Some(m_bc) = rtti_write_cstr(mut b, "Bad dynamic_cast!") else { return false }
+    let .Some(m_bt) = rtti_write_cstr(mut b, "Attempted a typeid of NULL pointer!") else { return false }
+    let .Some(m_nr) = rtti_write_cstr(mut b, "Bad read pointer - no RTTI data!") else { return false }
+    let .Some(m_na) = rtti_write_cstr(mut b, "Access violation - no RTTI data!") else { return false }
+    b.msg_bad_cast = m_bc
+    b.msg_bad_typeid = m_bt
+    b.msg_non_rtti_read = m_nr
+    b.msg_non_rtti_access = m_na
+
+    let ti_vt = thunks.type_info_vftable_va
+    let .Some(td_std_ex) = rtti_write_type_desc(mut b, ti_vt, ".?AVexception@std@@") else { return false }
+    let .Some(td_std_bc) = rtti_write_type_desc(mut b, ti_vt, ".?AVbad_cast@std@@") else { return false }
+    let .Some(td_std_bt) = rtti_write_type_desc(mut b, ti_vt, ".?AVbad_typeid@std@@") else { return false }
+    let .Some(td_std_nr) = rtti_write_type_desc(mut b, ti_vt, ".?AV__non_rtti_object@std@@") else { return false }
+    let .Some(td_leg_ex) = rtti_write_type_desc(mut b, ti_vt, ".?AVexception@@") else { return false }
+    let .Some(td_leg_bc) = rtti_write_type_desc(mut b, ti_vt, ".?AVbad_cast@@") else { return false }
+    let .Some(td_leg_bt) = rtti_write_type_desc(mut b, ti_vt, ".?AVbad_typeid@@") else { return false }
+    let .Some(td_leg_nr) = rtti_write_type_desc(mut b, ti_vt, ".?AV__non_rtti_object@@") else { return false }
+
+    let .Some(ct_std_ex) = rtti_write_catchable(mut b, td_std_ex, 0) else { return false }
+    let .Some(ct_std_bc) = rtti_write_catchable(mut b, td_std_bc, 0) else { return false }
+    let .Some(ct_std_bt) = rtti_write_catchable(mut b, td_std_bt, 0) else { return false }
+    let .Some(ct_std_nr) = rtti_write_catchable(mut b, td_std_nr, 0) else { return false }
+    let .Some(ct_leg_ex) = rtti_write_catchable(mut b, td_leg_ex, 0) else { return false }
+    let .Some(ct_leg_bc) = rtti_write_catchable(mut b, td_leg_bc, 0) else { return false }
+    let .Some(ct_leg_bt) = rtti_write_catchable(mut b, td_leg_bt, 0) else { return false }
+    let .Some(ct_leg_nr) = rtti_write_catchable(mut b, td_leg_nr, 0) else { return false }
+
+    let .Some(ti_sbc) = rtti_write_throw_info(mut b, 0, [ct_std_bc, ct_std_ex]) else { return false }
+    let .Some(ti_sbt) = rtti_write_throw_info(mut b, 0, [ct_std_bt, ct_std_ex]) else { return false }
+    let .Some(ti_snr) = rtti_write_throw_info(mut b, 0, [ct_std_nr, ct_std_bt, ct_std_ex]) else { return false }
+    let .Some(ti_lbc) = rtti_write_throw_info(mut b, 0, [ct_leg_bc, ct_leg_ex]) else { return false }
+    let .Some(ti_lbt) = rtti_write_throw_info(mut b, 0, [ct_leg_bt, ct_leg_ex]) else { return false }
+    let .Some(ti_lnr) = rtti_write_throw_info(mut b, 0, [ct_leg_nr, ct_leg_bt, ct_leg_ex]) else { return false }
+    b.ti_std_bad_cast = ti_sbc
+    b.ti_std_bad_typeid = ti_sbt
+    b.ti_std_non_rtti = ti_snr
+    b.ti_leg_bad_cast = ti_lbc
+    b.ti_leg_bad_typeid = ti_lbt
+    b.ti_leg_non_rtti = ti_lnr
+
+    let .Some(vt_sbc) = rtti_write_vtable(mut b, [td_std_bc, td_std_ex], thunks) else { return false }
+    let .Some(vt_sbt) = rtti_write_vtable(mut b, [td_std_bt, td_std_ex], thunks) else { return false }
+    let .Some(vt_snr) = rtti_write_vtable(mut b, [td_std_nr, td_std_bt, td_std_ex], thunks) else { return false }
+    let .Some(vt_lbc) = rtti_write_vtable(mut b, [td_leg_bc, td_leg_ex], thunks) else { return false }
+    let .Some(vt_lbt) = rtti_write_vtable(mut b, [td_leg_bt, td_leg_ex], thunks) else { return false }
+    let .Some(vt_lnr) = rtti_write_vtable(mut b, [td_leg_nr, td_leg_bt, td_leg_ex], thunks) else { return false }
+    b.vt_std_bad_cast = vt_sbc
+    b.vt_std_bad_typeid = vt_sbt
+    b.vt_std_non_rtti = vt_snr
+    b.vt_leg_bad_cast = vt_lbc
+    b.vt_leg_bad_typeid = vt_lbt
+    b.vt_leg_non_rtti = vt_lnr
+
+    state.rtti_meta_base = b.base
+    state.rtti_ti_std_bad_cast = b.ti_std_bad_cast
+    state.rtti_ti_std_bad_typeid = b.ti_std_bad_typeid
+    state.rtti_ti_std_non_rtti = b.ti_std_non_rtti
+    state.rtti_ti_leg_bad_cast = b.ti_leg_bad_cast
+    state.rtti_ti_leg_bad_typeid = b.ti_leg_bad_typeid
+    state.rtti_ti_leg_non_rtti = b.ti_leg_non_rtti
+    state.rtti_vt_std_bad_cast = b.vt_std_bad_cast
+    state.rtti_vt_std_bad_typeid = b.vt_std_bad_typeid
+    state.rtti_vt_std_non_rtti = b.vt_std_non_rtti
+    state.rtti_vt_leg_bad_cast = b.vt_leg_bad_cast
+    state.rtti_vt_leg_bad_typeid = b.vt_leg_bad_typeid
+    state.rtti_vt_leg_non_rtti = b.vt_leg_non_rtti
+    state.rtti_msg_bad_cast = b.msg_bad_cast
+    state.rtti_msg_bad_typeid = b.msg_bad_typeid
+    state.rtti_msg_non_rtti_read = b.msg_non_rtti_read
+    state.rtti_msg_non_rtti_access = b.msg_non_rtti_access
+    state.rtti_meta_ready = true
+    true
+}
+
+/// Configure optional guest thunk VAs for synthetic `std::exception` objects
+/// raised by RTTI routines (must be called before the first synthetic throw,
+/// or updates the vtable slots if already initialized).
+pub fn crt_set_std_exception_thunks(
+    mut state: CrtState,
+    thunks: StdExceptionThunks,
+) needs { port_guest_mem.GuestMemSys } {
+    state.std_exc_thunks = thunks
+    if !state.rtti_meta_ready {
+        return
+    }
+    let vts: [u64; 6] = [
+        state.rtti_vt_std_bad_cast,
+        state.rtti_vt_std_bad_typeid,
+        state.rtti_vt_std_non_rtti,
+        state.rtti_vt_leg_bad_cast,
+        state.rtti_vt_leg_bad_typeid,
+        state.rtti_vt_leg_non_rtti,
+    ]
+    for vt in vts {
+        if vt != 0u64 {
+            let _ = guest_write_u64(vt + 0, thunks.dtor_va)
+            let _ = guest_write_u64(vt + 8, thunks.what_va)
+        }
+    }
+}
+
+/// Allocate and raise a synthetic MSVC C++ RTTI exception (`std::bad_cast`,
+/// `std::bad_typeid`, or `std::__non_rtti_object`, or their pre-VC80 global
+/// equivalents when `legacy_namespace == true`).
+pub fn crt_rtti_raise_exception(
+    mut state: CrtState,
+    kind: RttiExceptionKind,
+    legacy_namespace: bool,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if !ensure_rtti_meta(mut state) {
+        return crt_terminate(mut state)
+    }
+    let (ti_va, vt_va, msg_va) = match kind {
+        .BadCast => if legacy_namespace {
+            (state.rtti_ti_leg_bad_cast, state.rtti_vt_leg_bad_cast, state.rtti_msg_bad_cast)
+        } else {
+            (state.rtti_ti_std_bad_cast, state.rtti_vt_std_bad_cast, state.rtti_msg_bad_cast)
+        }
+        .BadTypeid => if legacy_namespace {
+            (state.rtti_ti_leg_bad_typeid, state.rtti_vt_leg_bad_typeid, state.rtti_msg_bad_typeid)
+        } else {
+            (state.rtti_ti_std_bad_typeid, state.rtti_vt_std_bad_typeid, state.rtti_msg_bad_typeid)
+        }
+        .NonRttiRead => if legacy_namespace {
+            (state.rtti_ti_leg_non_rtti, state.rtti_vt_leg_non_rtti, state.rtti_msg_non_rtti_read)
+        } else {
+            (state.rtti_ti_std_non_rtti, state.rtti_vt_std_non_rtti, state.rtti_msg_non_rtti_read)
+        }
+        .NonRttiAccess => if legacy_namespace {
+            (state.rtti_ti_leg_non_rtti, state.rtti_vt_leg_non_rtti, state.rtti_msg_non_rtti_access)
+        } else {
+            (state.rtti_ti_std_non_rtti, state.rtti_vt_std_non_rtti, state.rtti_msg_non_rtti_access)
+        }
+    }
+    let obj_va = CrtAllocator.alloc(STD_EXCEPTION_OBJ_SIZE, true)
+    let heap_owned = obj_va != 0u64
+    if !heap_owned {
+        let .Some(fallback) = arena_alloc(mut state, STD_EXCEPTION_OBJ_SIZE, 8) else {
+            return crt_terminate(mut state)
+        }
+        obj_va = fallback
+    }
+    let what_ptr = msg_va
+    let do_free: u8 = 0u8
+    if heap_owned && msg_va != 0u64 {
+        let dup = crt_strdup(mut state, msg_va)
+        if dup != 0u64 {
+            what_ptr = dup
+            do_free = 1u8
+        }
+    }
+    let _ = guest_write_u64(obj_va + 0x00, vt_va)
+    let _ = guest_write_u64(obj_va + 0x08, what_ptr)
+    let _ = guest_write_u64(obj_va + 0x10, do_free.to_u64())
+    crt_cxx_throw_exception_with_base(mut state, obj_va, ti_va, state.rtti_meta_base)
+}
+
+// ---------------------------------------------------------------------------
+// Win64 RTTI metadata readers
+// ---------------------------------------------------------------------------
+
+priv fn rtti_read_col(col_va: u64) -> Option<RttiCompleteObjectLocator> needs { port_guest_mem.GuestMemSys } {
+    if col_va == 0u64 {
+        return .None
+    }
+    let signature = guest_read_u32(col_va + 0x00)?
+    let offset = guest_read_u32(col_va + 0x04)?
+    let cd_offset = guest_read_u32(col_va + 0x08)?
+    let p_type_descriptor = guest_read_u32(col_va + 0x0C)?.cast_signed()
+    let p_class_descriptor = guest_read_u32(col_va + 0x10)?.cast_signed()
+    let p_self = guest_read_u32(col_va + 0x14)?.cast_signed()
+    .Some(RttiCompleteObjectLocator {
+        signature
+        offset
+        cd_offset
+        p_type_descriptor
+        p_class_descriptor
+        p_self
+    })
+}
+
+priv fn rtti_read_chd(chd_va: u64) -> Option<RttiClassHierarchyDescriptor> needs { port_guest_mem.GuestMemSys } {
+    if chd_va == 0u64 {
+        return .None
+    }
+    let signature = guest_read_u32(chd_va + 0x00)?
+    let attributes = guest_read_u32(chd_va + 0x04)?
+    let num_base_classes = guest_read_u32(chd_va + 0x08)?
+    let p_base_class_array = guest_read_u32(chd_va + 0x0C)?.cast_signed()
+    .Some(RttiClassHierarchyDescriptor {
+        signature
+        attributes
+        num_base_classes
+        p_base_class_array
+    })
+}
+
+priv fn rtti_read_bcd(bcd_va: u64) -> Option<RttiBaseClassDescriptor> needs { port_guest_mem.GuestMemSys } {
+    if bcd_va == 0u64 {
+        return .None
+    }
+    let p_type_descriptor = guest_read_u32(bcd_va + 0x00)?.cast_signed()
+    let num_contained_bases = guest_read_u32(bcd_va + 0x04)?
+    let mdisp = guest_read_u32(bcd_va + 0x08)?.cast_signed()
+    let pdisp = guest_read_u32(bcd_va + 0x0C)?.cast_signed()
+    let vdisp = guest_read_u32(bcd_va + 0x10)?.cast_signed()
+    let attributes = guest_read_u32(bcd_va + 0x14)?
+    let p_class_descriptor: i32 = if (attributes & BCD_HASPCHD) != 0u32 {
+        guest_read_u32(bcd_va + 0x18)?.cast_signed()
+    } else {
+        0
+    }
+    .Some(RttiBaseClassDescriptor {
+        p_type_descriptor
+        num_contained_bases
+        pmd: x86_eh.Pmd { mdisp, pdisp, vdisp }
+        attributes
+        p_class_descriptor
+    })
+}
+
+priv fn rtti_locate_object(
+    inptr: u64,
+) -> Option<(u64, u64, RttiCompleteObjectLocator)> needs { port_guest_mem.GuestMemSys } {
+    let vftable = guest_read_u64(inptr)?
+    if vftable < 8u64 {
+        return .None
+    }
+    let col_va = guest_read_u64(vftable - 8u64)?
+    let col = rtti_read_col(col_va)?
+    if col.signature != RTTI_COL_SIG_REV1 {
+        return .None
+    }
+    let self_u64 = col.p_self.cast_unsigned().to_u64()
+    if self_u64 > col_va {
+        return .None
+    }
+    let image_base = col_va - self_u64
+    let complete = std.u64.wrapping_sub(inptr, col.offset.to_u64())
+    if col.cd_offset != 0u32 {
+        let cd_slot = std.u64.wrapping_sub(inptr, col.cd_offset.to_u64())
+        let cd_disp = guest_read_u32(cd_slot)?.cast_signed()
+        complete = std.u64.wrapping_sub(complete, cd_disp.to_i64().cast_unsigned())
+    }
+    .Some((complete, image_base, col))
+}
+
+priv fn rtti_type_eq(a: u64, b: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if a == 0u64 || b == 0u64 {
+        return false
+    }
+    (try x86_eh.type_descriptor_eq_with(a, b) { addr, mut dst => guest_read_bytes(addr, mut dst) }).ok() ?? false
+}
+
+priv fn rtti_adjust_ptr(base: u64, pmd: x86_eh.Pmd) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    (try x86_eh.pmd_adjust_pointer_with(base, pmd) { addr, mut dst => guest_read_bytes(addr, mut dst) }).ok()
+}
+
+/// Return `true` iff `(src_ptr, src_type_va)` is a publicly accessible base
+/// class subobject of the class at `sub_base_va` described by `sub_chd`.
+priv fn rtti_is_public_base_in_chd(
+    sub_base_va: u64,
+    sub_chd: RttiClassHierarchyDescriptor,
+    image_base: u64,
+    src_type_va: u64,
+    src_ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if sub_chd.num_base_classes == 0u32 || sub_chd.num_base_classes > MAX_RTTI_BASES {
+        return false
+    }
+    if sub_chd.p_base_class_array == 0 {
+        return false
+    }
+    let bca = x86_eh.cxx_resolve_rva(image_base, sub_chd.p_base_class_array)
+    let count = sub_chd.num_base_classes.to_u64()
+    let skip_until: u64 = 0u64
+    for i in 1u64..count {
+        if i <= skip_until {
+            continue
+        }
+        let .Some(bcd_rva) = guest_read_u32(bca + i * 4) else { return false }
+        if bcd_rva == 0u32 {
+            continue
+        }
+        let .Some(bcd) = rtti_read_bcd(x86_eh.cxx_resolve_rva(image_base, bcd_rva.cast_signed())) else {
+            return false
+        }
+        if (bcd.attributes & BCD_INACCESSIBLE_MASK) != 0u32 {
+            let end_skip = i + bcd.num_contained_bases.to_u64()
+            if end_skip > skip_until {
+                skip_until = end_skip
+            }
+            continue
+        }
+        if bcd.p_type_descriptor != 0 {
+            let td_va = x86_eh.cxx_resolve_rva(image_base, bcd.p_type_descriptor)
+            if rtti_type_eq(td_va, src_type_va) {
+                if rtti_adjust_ptr(sub_base_va, bcd.pmd) is .Some(va) && va == src_ptr {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fallback public-base check over a slice of the complete object's flattened
+/// `RTTIBaseClassArray` when `BCD_HASPCHD` is absent on `sub_bcd`.
+priv fn rtti_is_public_base_in_slice(
+    complete_va: u64,
+    bca: u64,
+    total_count: u64,
+    sub_idx: u64,
+    sub_bcd: RttiBaseClassDescriptor,
+    image_base: u64,
+    src_type_va: u64,
+    src_ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let sub_end = std.num.min(sub_idx + 1u64 + sub_bcd.num_contained_bases.to_u64(), total_count)
+    let skip_until: u64 = 0u64
+    for j in (sub_idx + 1u64)..sub_end {
+        if j <= skip_until {
+            continue
+        }
+        let .Some(bcd_rva) = guest_read_u32(bca + j * 4) else { return false }
+        if bcd_rva == 0u32 {
+            continue
+        }
+        let .Some(bcd) = rtti_read_bcd(x86_eh.cxx_resolve_rva(image_base, bcd_rva.cast_signed())) else {
+            return false
+        }
+        if (bcd.attributes & BCD_INACCESSIBLE_MASK) != 0u32 {
+            let end_skip = j + bcd.num_contained_bases.to_u64()
+            if end_skip > skip_until {
+                skip_until = end_skip
+            }
+            continue
+        }
+        if bcd.p_type_descriptor != 0 {
+            let td_va = x86_eh.cxx_resolve_rva(image_base, bcd.p_type_descriptor)
+            if rtti_type_eq(td_va, src_type_va) {
+                if rtti_adjust_ptr(complete_va, bcd.pmd) is .Some(va) && va == src_ptr {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` iff `(src_ptr, src_type_va)` is a public base of `(sub_base_va, sub_bcd)`.
+priv fn rtti_is_public_base_of(
+    complete_va: u64,
+    bca: u64,
+    total_count: u64,
+    sub_idx: u64,
+    sub_base_va: u64,
+    sub_bcd: RttiBaseClassDescriptor,
+    image_base: u64,
+    src_type_va: u64,
+    src_ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if (sub_bcd.attributes & BCD_HASPCHD) != 0u32 && sub_bcd.p_class_descriptor != 0 {
+        let sub_chd_va = x86_eh.cxx_resolve_rva(image_base, sub_bcd.p_class_descriptor)
+        if rtti_read_chd(sub_chd_va) is .Some(sub_chd) {
+            return rtti_is_public_base_in_chd(sub_base_va, sub_chd, image_base, src_type_va, src_ptr)
+        }
+    }
+    rtti_is_public_base_in_slice(
+        complete_va,
+        bca,
+        total_count,
+        sub_idx,
+        sub_bcd,
+        image_base,
+        src_type_va,
+        src_ptr,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Public Win64 RTTI entrypoints
+// ---------------------------------------------------------------------------
+
+/// MSVC `__RTCastToVoid(inptr)` (with selectable pre-VC80 exception namespace).
+pub fn crt_rt_cast_to_void_ex(
+    mut state: CrtState,
+    inptr: u64,
+    legacy_namespace: bool,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if inptr == 0u64 {
+        return .Return64(0u64)
+    }
+    let .Some((complete, _, _)) = rtti_locate_object(inptr) else {
+        return crt_rtti_raise_exception(mut state, .NonRttiAccess, legacy_namespace)
+    }
+    .Return64(complete)
+}
+
+/// MSVC `__RTCastToVoid(inptr)`.
+pub fn crt_rt_cast_to_void(
+    mut state: CrtState,
+    inptr: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    crt_rt_cast_to_void_ex(mut state, inptr, false)
+}
+
+/// MSVC `__RTtypeid(inptr)` (with selectable pre-VC80 exception namespace).
+pub fn crt_rt_typeid_ex(
+    mut state: CrtState,
+    inptr: u64,
+    legacy_namespace: bool,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if inptr == 0u64 {
+        return crt_rtti_raise_exception(mut state, .BadTypeid, legacy_namespace)
+    }
+    let .Some((_, image_base, col)) = rtti_locate_object(inptr) else {
+        return crt_rtti_raise_exception(mut state, .NonRttiRead, legacy_namespace)
+    }
+    if col.p_type_descriptor == 0 {
+        return crt_rtti_raise_exception(mut state, .NonRttiRead, legacy_namespace)
+    }
+    .Return64(x86_eh.cxx_resolve_rva(image_base, col.p_type_descriptor))
+}
+
+/// MSVC `__RTtypeid(inptr)`.
+pub fn crt_rt_typeid(
+    mut state: CrtState,
+    inptr: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    crt_rt_typeid_ex(mut state, inptr, false)
+}
+
+priv fn rtti_cast_failed(
+    mut state: CrtState,
+    is_reference: i32,
+    legacy_namespace: bool,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if is_reference != 0 {
+        return crt_rtti_raise_exception(mut state, .BadCast, legacy_namespace)
+    }
+    .Return64(0u64)
+}
+
+/// MSVC `__RTDynamicCast(inptr, vfDelta, srcType, targetType, isReference)`
+/// (with selectable pre-VC80 exception namespace).
+pub fn crt_rt_dynamic_cast_ex(
+    mut state: CrtState,
+    inptr: u64,
+    vf_delta: i32,
+    src_type_va: u64,
+    target_type_va: u64,
+    is_reference: i32,
+    legacy_namespace: bool,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    if inptr == 0u64 {
+        return .Return64(0u64)
+    }
+    let src_ptr = std.u64.wrapping_sub(inptr, vf_delta.to_i64().cast_unsigned())
+    if rtti_type_eq(src_type_va, target_type_va) {
+        return .Return64(src_ptr)
+    }
+    let .Some((complete, image_base, col)) = rtti_locate_object(inptr) else {
+        return crt_rtti_raise_exception(mut state, .NonRttiAccess, legacy_namespace)
+    }
+    if col.p_class_descriptor == 0 {
+        return rtti_cast_failed(mut state, is_reference, legacy_namespace)
+    }
+    let .Some(chd) = rtti_read_chd(x86_eh.cxx_resolve_rva(image_base, col.p_class_descriptor)) else {
+        return rtti_cast_failed(mut state, is_reference, legacy_namespace)
+    }
+    if chd.num_base_classes == 0u32 || chd.num_base_classes > MAX_RTTI_BASES || chd.p_base_class_array == 0 {
+        return rtti_cast_failed(mut state, is_reference, legacy_namespace)
+    }
+    let bca = x86_eh.cxx_resolve_rva(image_base, chd.p_base_class_array)
+    let count = chd.num_base_classes.to_u64()
+
+    // Phase 1: downcast (C++ [expr.dynamic.cast]/8.1) — find a unique `target`
+    // subobject for which `src_ptr` is a public base subobject. Deduplicates
+    // shared virtual bases pointing to the exact same address.
+    let down_match: Option<u64> = .None
+    for i in 0u64..count {
+        let .Some(bcd_rva) = guest_read_u32(bca + i * 4) else { break }
+        if bcd_rva == 0u32 {
+            continue
+        }
+        let .Some(bcd) = rtti_read_bcd(x86_eh.cxx_resolve_rva(image_base, bcd_rva.cast_signed())) else {
+            break
+        }
+        if bcd.p_type_descriptor == 0 {
+            continue
+        }
+        let td_va = x86_eh.cxx_resolve_rva(image_base, bcd.p_type_descriptor)
+        if !rtti_type_eq(td_va, target_type_va) {
+            continue
+        }
+        let .Some(cand_va) = rtti_adjust_ptr(complete, bcd.pmd) else {
+            continue
+        }
+        if down_match is .Some(prev) && prev == cand_va {
+            continue
+        }
+        let is_pub_base = if i == 0u64 {
+            rtti_is_public_base_in_chd(complete, chd, image_base, src_type_va, src_ptr)
+        } else {
+            rtti_is_public_base_of(complete, bca, count, i, cand_va, bcd, image_base, src_type_va, src_ptr)
+        }
+        if is_pub_base {
+            if down_match.is_some() {
+                return rtti_cast_failed(mut state, is_reference, legacy_namespace)
+            }
+            down_match = .Some(cand_va)
+        }
+    }
+    if down_match is .Some(va) {
+        return .Return64(va)
+    }
+
+    // Phase 2: crosscast / upcast (C++ [expr.dynamic.cast]/8.2) — `src_ptr`
+    // must be a public base (or the complete object itself) of `complete`, and
+    // `target` must be an unambiguous public base of `complete`.
+    let src_is_complete = col.p_type_descriptor != 0
+        && src_ptr == complete
+        && rtti_type_eq(x86_eh.cxx_resolve_rva(image_base, col.p_type_descriptor), src_type_va)
+    let src_public_in_complete = src_is_complete
+        || rtti_is_public_base_in_chd(complete, chd, image_base, src_type_va, src_ptr)
+    if !src_public_in_complete {
+        return rtti_cast_failed(mut state, is_reference, legacy_namespace)
+    }
+
+    let cross_match: Option<u64> = .None
+    let skip_until: u64 = 0u64
+    for i in 0u64..count {
+        if i <= skip_until && i > 0u64 {
+            continue
+        }
+        let .Some(bcd_rva) = guest_read_u32(bca + i * 4) else { break }
+        if bcd_rva == 0u32 {
+            continue
+        }
+        let .Some(bcd) = rtti_read_bcd(x86_eh.cxx_resolve_rva(image_base, bcd_rva.cast_signed())) else {
+            break
+        }
+        if i > 0u64 && (bcd.attributes & BCD_INACCESSIBLE_MASK) != 0u32 {
+            let end_skip = i + bcd.num_contained_bases.to_u64()
+            if end_skip > skip_until {
+                skip_until = end_skip
+            }
+            continue
+        }
+        if bcd.p_type_descriptor == 0 {
+            continue
+        }
+        let td_va = x86_eh.cxx_resolve_rva(image_base, bcd.p_type_descriptor)
+        if !rtti_type_eq(td_va, target_type_va) {
+            continue
+        }
+        if (bcd.attributes & BCD_AMBIGUOUS) != 0u32 {
+            return rtti_cast_failed(mut state, is_reference, legacy_namespace)
+        }
+        let .Some(cand_va) = rtti_adjust_ptr(complete, bcd.pmd) else {
+            continue
+        }
+        if cross_match is .Some(prev) {
+            if prev != cand_va {
+                return rtti_cast_failed(mut state, is_reference, legacy_namespace)
+            }
+            continue
+        }
+        cross_match = .Some(cand_va)
+    }
+    if cross_match is .Some(va) {
+        return .Return64(va)
+    }
+    rtti_cast_failed(mut state, is_reference, legacy_namespace)
+}
+
+/// MSVC `__RTDynamicCast(inptr, vfDelta, srcType, targetType, isReference)`.
+pub fn crt_rt_dynamic_cast(
+    mut state: CrtState,
+    inptr: u64,
+    vf_delta: i32,
+    src_type_va: u64,
+    target_type_va: u64,
+    is_reference: i32,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, CrtAllocator } {
+    crt_rt_dynamic_cast_ex(mut state, inptr, vf_delta, src_type_va, target_type_va, is_reference, false)
+}

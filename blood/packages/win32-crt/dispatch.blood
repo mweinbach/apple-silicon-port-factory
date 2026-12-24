@@ -492,12 +492,26 @@ pub const EXP_STD_TYPE_INFO_COMPARE: u32 = 442
 pub const EXP_STD_TYPE_INFO_DESTROY_LIST: u32 = 443
 pub const EXP_STD_TYPE_INFO_HASH: u32 = 444
 pub const EXP_STD_TYPE_INFO_NAME: u32 = 445
+// MSVC FH3 aliases, active-exception lifetime, RTTI, intrinsic setjmp, mangled new-handler (446..459)
+pub const EXP_CXX_FRAME_HANDLER: u32 = 446
+pub const EXP_CXX_FRAME_HANDLER2: u32 = 447
+pub const EXP_IS_EXCEPTION_OBJECT_TO_BE_DESTROYED: u32 = 448
+pub const EXP_RT_CAST_TO_VOID: u32 = 449
+pub const EXP_RT_DYNAMIC_CAST: u32 = 450
+pub const EXP_RT_TYPEID: u32 = 451
+pub const EXP_INTRINSIC_SETJMP: u32 = 452
+pub const EXP_INTRINSIC_SETJMPEX: u32 = 453
+pub const EXP_MANGLED_QUERY_NEW_HANDLER: u32 = 454
+pub const EXP_MANGLED_SET_NEW_HANDLER: u32 = 455
+pub const EXP_MANGLED_QUERY_NEW_MODE: u32 = 456
+pub const EXP_MANGLED_SET_NEW_MODE: u32 = 457
+pub const EXP_O_SET_NEW_HANDLER: u32 = 458
 
 /// Number of unique canonical CRT export symbols (`0..CRT_SYMBOL_COUNT`).
-pub const CRT_SYMBOL_COUNT: u32 = 446
+pub const CRT_SYMBOL_COUNT: u32 = 459
 
 /// Ordered catalog of unique CRT exports indexed by export ID.
-pub const CRT_EXPORTS: [CrtExportSpec; 446] = [
+pub const CRT_EXPORTS: [CrtExportSpec; 459] = [
     // Heap
     CrtExportSpec { name: "malloc", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "calloc", dll_mask: DLL_UCRT_MSVCRT },
@@ -941,18 +955,32 @@ pub const CRT_EXPORTS: [CrtExportSpec; 446] = [
     CrtExportSpec { name: "asctime", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "wcscat_s", dll_mask: DLL_UCRT_MSVCRT },
     CrtExportSpec { name: "_purecall", dll_mask: DLL_ALL_CORE },
-    CrtExportSpec { name: "__std_terminate", dll_mask: DLL_MASK_VCRUNTIME140 },
-    CrtExportSpec { name: "__current_exception", dll_mask: DLL_MASK_VCRUNTIME140 },
-    CrtExportSpec { name: "__current_exception_context", dll_mask: DLL_MASK_VCRUNTIME140 },
-    CrtExportSpec { name: "__processing_throw", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__std_terminate", dll_mask: DLL_UCRT_VCRT },
+    CrtExportSpec { name: "__current_exception", dll_mask: DLL_UCRT_VCRT },
+    CrtExportSpec { name: "__current_exception_context", dll_mask: DLL_UCRT_VCRT },
+    CrtExportSpec { name: "__processing_throw", dll_mask: DLL_UCRT_VCRT },
     CrtExportSpec { name: "__uncaught_exception", dll_mask: DLL_ALL_CORE },
-    CrtExportSpec { name: "__uncaught_exceptions", dll_mask: DLL_MASK_VCRUNTIME140 },
-    CrtExportSpec { name: "__std_exception_copy", dll_mask: DLL_MASK_VCRUNTIME140 },
-    CrtExportSpec { name: "__std_exception_destroy", dll_mask: DLL_MASK_VCRUNTIME140 },
+    CrtExportSpec { name: "__uncaught_exceptions", dll_mask: DLL_UCRT_VCRT },
+    CrtExportSpec { name: "__std_exception_copy", dll_mask: DLL_UCRT_VCRT },
+    CrtExportSpec { name: "__std_exception_destroy", dll_mask: DLL_UCRT_VCRT },
     CrtExportSpec { name: "__std_type_info_compare", dll_mask: DLL_MASK_VCRUNTIME140 },
     CrtExportSpec { name: "__std_type_info_destroy_list", dll_mask: DLL_MASK_VCRUNTIME140 },
     CrtExportSpec { name: "__std_type_info_hash", dll_mask: DLL_MASK_VCRUNTIME140 },
     CrtExportSpec { name: "__std_type_info_name", dll_mask: DLL_MASK_VCRUNTIME140 },
+    // MSVC FH3 aliases, active-exception lifetime, RTTI, intrinsic setjmp, mangled new-handler
+    CrtExportSpec { name: "__CxxFrameHandler", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__CxxFrameHandler2", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "_IsExceptionObjectToBeDestroyed", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__RTCastToVoid", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__RTDynamicCast", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__RTtypeid", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__intrinsic_setjmp", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "__intrinsic_setjmpex", dll_mask: DLL_ALL_CORE },
+    CrtExportSpec { name: "?_query_new_handler@@YAP6AH_K@ZXZ", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "?_query_new_mode@@YAHXZ", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "?_set_new_mode@@YAHH@Z", dll_mask: DLL_UCRT_MSVCRT },
+    CrtExportSpec { name: "_o__set_new_handler", dll_mask: DLL_MASK_UCRTBASE },
 ]
 
 /// Look up the numeric export ID for a CRT symbol name.
@@ -1250,19 +1278,37 @@ pub fn dispatch_crt_by_id(
             mut state, args.rcx, args.u32(1), args.r8, args.r9, args.u32(4), args.arg(5),
         ))
         // EH & setjmp/longjmp
-        EXP_SETJMP | EXP_U_SETJMP | EXP_SETJMPEX => ret_i32(crt_setjmp(args.rcx, args.rdx))
+        EXP_SETJMP | EXP_U_SETJMP | EXP_SETJMPEX | EXP_INTRINSIC_SETJMP | EXP_INTRINSIC_SETJMPEX => {
+            ret_i32(crt_setjmp(args.rcx, args.rdx))
+        }
         EXP_LONGJMP => crt_longjmp(args.rcx, args.i32(1))
         EXP_C_SPECIFIC_HANDLER => crt_c_specific_handler(
             state, args.rcx, args.rdx, args.r8, args.r9,
         )
-        EXP_CXX_FRAME_HANDLER3 => crt_cxx_frame_handler3()
-        EXP_CXX_FRAME_HANDLER4 => crt_cxx_frame_handler4(args.rcx, args.rdx, args.r8, args.r9)
-        EXP_CXX_THROW_EXCEPTION => crt_cxx_throw_exception(args.rcx, args.rdx)
+        EXP_CXX_FRAME_HANDLER | EXP_CXX_FRAME_HANDLER2 | EXP_CXX_FRAME_HANDLER3 => {
+            crt_cxx_frame_handler3_with_state(mut state, args.rcx, args.rdx, args.r8, args.r9)
+        }
+        EXP_CXX_FRAME_HANDLER4 => {
+            crt_cxx_frame_handler4_with_state(mut state, args.rcx, args.rdx, args.r8, args.r9)
+        }
+        EXP_CXX_THROW_EXCEPTION => crt_cxx_throw_exception_in_state(mut state, args.rcx, args.rdx)
+        EXP_IS_EXCEPTION_OBJECT_TO_BE_DESTROYED => {
+            ret_i32(crt_is_exception_object_to_be_destroyed(state, args.rcx))
+        }
+        EXP_RT_CAST_TO_VOID => crt_rt_cast_to_void(mut state, args.rcx)
+        EXP_RT_DYNAMIC_CAST => crt_rt_dynamic_cast(
+            mut state, args.rcx, args.i32(1), args.r8, args.r9, args.i32(4),
+        )
+        EXP_RT_TYPEID => crt_rt_typeid(mut state, args.rcx)
         // New/purecall/abort handlers, FP control, signals, quick-exit, file locks, locale
-        EXP_SET_NEW_MODE => ret_i32(crt_set_new_mode(mut state, args.i32(0)))
-        EXP_QUERY_NEW_MODE => ret_i32(crt_query_new_mode(state))
-        EXP_SET_NEW_HANDLER => .Return64(crt_set_new_handler(mut state, args.rcx))
-        EXP_QUERY_NEW_HANDLER => .Return64(crt_query_new_handler(state))
+        EXP_SET_NEW_MODE | EXP_MANGLED_SET_NEW_MODE => ret_i32(crt_set_new_mode(mut state, args.i32(0)))
+        EXP_QUERY_NEW_MODE | EXP_MANGLED_QUERY_NEW_MODE => ret_i32(crt_query_new_mode(state))
+        EXP_SET_NEW_HANDLER | EXP_MANGLED_SET_NEW_HANDLER | EXP_O_SET_NEW_HANDLER => {
+            .Return64(crt_set_new_handler(mut state, args.rcx))
+        }
+        EXP_QUERY_NEW_HANDLER | EXP_MANGLED_QUERY_NEW_HANDLER => {
+            .Return64(crt_query_new_handler(state))
+        }
         EXP_SIGNAL => .Return64(crt_signal(mut state, args.i32(0), args.rdx))
         EXP_RAISE => crt_raise(mut state, args.i32(0))
         EXP_SET_PURECALL_HANDLER => .Return64(crt_set_purecall_handler(mut state, args.rcx))
@@ -1443,7 +1489,8 @@ pub fn dispatch_crt_by_id(
         EXP_SETMODE => ret_i32(CRT_O_BINARY)
         EXP_SET_ERROR_MODE | EXP_CLEARFP | EXP_TZSET | EXP_SETBUF | EXP_CRT_LOCK | EXP_CRT_UNLOCK => .Return(0)
         EXP_HEAPCHK => ret_i32(-2)
-        EXP_DAYLIGHT | EXP_TIMEZONE => .Return64(crt_tz_zero_cell(mut state))
+        EXP_DAYLIGHT => .Return64(crt_daylight(mut state))
+        EXP_TIMEZONE => .Return64(crt_tz_zero_cell(mut state))
         EXP_TZNAME => .Return64(crt_tzname(mut state))
         EXP_MKTIME64 => .Return64(crt_mkgmtime64(args.rcx).cast_unsigned())
         EXP_FTIME64 => {

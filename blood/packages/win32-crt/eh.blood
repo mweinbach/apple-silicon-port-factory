@@ -224,6 +224,22 @@ pub fn crt_setjmp(
     if jb.write_raw(buf_va) { 0 } else { -1 }
 }
 
+/// MSVC compiler-intrinsic `__intrinsic_setjmp(buf, frame)` (delegates to `crt_setjmp`).
+pub fn crt_intrinsic_setjmp(
+    buf_va: u64,
+    frame: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.ChainHooks } {
+    crt_setjmp(buf_va, frame)
+}
+
+/// MSVC compiler-intrinsic `__intrinsic_setjmpex(buf, frame)` (delegates to `crt_setjmp`).
+pub fn crt_intrinsic_setjmpex(
+    buf_va: u64,
+    frame: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.ChainHooks } {
+    crt_setjmp(buf_va, frame)
+}
+
 /// C11 / Win64 `longjmp(buf, val)`.
 /// Never corrupts the host stack: decodes the 256-byte Win64 `_JUMP_BUFFER`,
 /// normalizes `val == 0` to `1` per C11 7.13.2.1, and returns
@@ -424,48 +440,351 @@ pub fn crt_c_specific_handler(
     }
 }
 
-/// MSVC C++ Frame Handler 4 (`__CxxFrameHandler4`, `vcruntime140_1.dll`).
-/// Decodes `FuncInfo4`, `IPtoStateMap4`, `UWMap4`, `TryBlockMap4`, and
-/// `HandlerMap4` via `x86_eh`, runs destructors during unwind, terminates on
-/// escaping exceptions from `noexcept` functions, and matches catch-all
-/// (`catch (...)`) handlers during the search pass.
-pub fn crt_cxx_frame_handler4(
+// Flags packed into `STATUS_UNWIND_CONSOLIDATE` `ExceptionInformation[12]`.
+pub const CXX_PLAN_FLAG_IS_REFERENCE: u64 = 0x01
+pub const CXX_PLAN_FLAG_IS_SIMPLE_TYPE: u64 = 0x02
+pub const CXX_PLAN_FLAG_IS_CATCH_ALL: u64 = 0x04
+pub const CXX_PLAN_FLAG_IS_RETHROW: u64 = 0x08
+pub const CXX_PLAN_FLAG_HAS_VBASE: u64 = 0x10
+pub const CXX_PLAN_FLAG_BY_VALUE_COPY: u64 = 0x20
+
+/// Maximum trivial catch-object copy byte length guarded by `crt_cxx_build_catch_object`.
+priv const MAX_CATCH_COPY_BYTES: u64 = 16 * 1024 * 1024
+
+/// Active C++ exception frame pushed onto the calling thread's exception stack
+/// while a `catch` block executes (supports nested catches, `throw;` rethrows,
+/// and `_IsExceptionObjectToBeDestroyed` with zero new TLS slots (64 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct ActiveCxxException {
+    pub exc_obj_va: u64 = 0
+    pub throw_info_va: u64 = 0
+    pub throw_image_base: u64 = 0
+    pub exc_rec_va: u64 = 0
+    pub ctx_va: u64 = 0
+    pub prev_exc_rec_va: u64 = 0
+    pub prev_ctx_va: u64 = 0
+    pub rethrown: bool = false
+}
+
+/// Complete catch-transfer and `STATUS_UNWIND_CONSOLIDATE` plan produced by
+/// `crt_cxx_frame_handler3_action` / `crt_cxx_frame_handler4_action`.
+/// Intentionally omits `Copy` because the payload exceeds 64 bytes.
+@derive(Default, Eq, Show)
+pub struct CxxCatchPlan {
+    /// Establisher frame passed to `RtlUnwindEx` as `TargetFrame`.
+    pub target_frame: u64 = 0
+    /// Primary (outermost) function establisher frame hosting catch-object slots.
+    pub primary_frame: u64 = 0
+    /// Catch funclet entry VA.
+    pub handler_va: u64 = 0
+    /// Original `CXX_EXCEPTION` `EXCEPTION_RECORD` VA.
+    pub exc_rec_va: u64 = 0
+    /// Original `CONTEXT` VA for `__current_exception_context()`.
+    pub ctx_va: u64 = 0
+    /// Target state to unwind to during `EXCEPTION_TARGET_UNWIND` (`try_low - 1`).
+    pub target_state: i32 = x86_eh.FH3_STATE_EMPTY
+    pub try_low: i32 = 0
+    pub try_high: i32 = 0
+    pub catch_high: i32 = 0
+    pub disp_catch_obj: i32 = 0
+    /// Resolved catch-object slot address (`primary_frame + disp_catch_obj`, or `0`).
+    pub catch_obj_slot_va: u64 = 0
+    /// Thrown exception object address (resolved from active frame on rethrow).
+    pub exc_obj_va: u64 = 0
+    /// PMD-adjusted subobject pointer (for class catches; `exc_obj_va` for simple types).
+    pub adjusted_obj_va: u64 = 0
+    pub pmd: x86_eh.Pmd = x86_eh.Pmd {}
+    pub throw_info_va: u64 = 0
+    pub throw_image_base: u64 = 0
+    pub adjectives: u32 = 0
+    /// Resolved copy-constructor VA (`0` for trivial bitwise copy or reference/catch-all).
+    pub copy_fn_va: u64 = 0
+    pub copy_size: u32 = 0
+    pub copy_has_vbase: bool = false
+    pub is_reference: bool = false
+    pub is_simple_type: bool = false
+    pub is_catch_all: bool = false
+    pub is_rethrow: bool = false
+}
+
+/// Pack `p`'s boolean match flags into a 64-bit bitmask for `STATUS_UNWIND_CONSOLIDATE`.
+pub fn CxxCatchPlan.flags(p: CxxCatchPlan) -> u64 {
+    let f: u64 = 0u64
+    if p.is_reference { f |= CXX_PLAN_FLAG_IS_REFERENCE }
+    if p.is_simple_type { f |= CXX_PLAN_FLAG_IS_SIMPLE_TYPE }
+    if p.is_catch_all { f |= CXX_PLAN_FLAG_IS_CATCH_ALL }
+    if p.is_rethrow { f |= CXX_PLAN_FLAG_IS_RETHROW }
+    if p.copy_has_vbase { f |= CXX_PLAN_FLAG_HAS_VBASE }
+    if !p.is_catch_all && !p.is_reference && (p.copy_fn_va != 0u64 || p.copy_size > 0u32) {
+        f |= CXX_PLAN_FLAG_BY_VALUE_COPY
+    }
+    f
+}
+
+/// Rich outcome returned by the additive FH3/FH4 dispatch entrypoints so callers
+/// (such as `port-runner`) can inspect the full `CxxCatchPlan` and drive
+/// `RtlUnwindEx` with `STATUS_UNWIND_CONSOLIDATE` without changing `CrtCallOutcome`.
+@derive(Eq, Show)
+pub enum CxxFrameAction {
+    ContinueSearch
+    Terminate(u32)
+    UnwindToCatch(CxxCatchPlan)
+}
+
+/// Build a Win64 `STATUS_UNWIND_CONSOLIDATE` (`0x80000029`) `EXCEPTION_RECORD`
+/// encoding `plan` and `callback_va` (invoked by `RtlUnwindEx` at target-frame
+/// consolidation with `rcx = &record`; `info[3]` holds `target_state` so the
+/// target frame unwinds down to `try_low - 1`).
+pub fn crt_cxx_build_consolidate_record(
+    plan: CxxCatchPlan,
+    callback_va: u64,
+) -> win32_abi_core.ExceptionRecord {
+    let info: [u64; 15] = [0u64; 15]
+    info[0] = callback_va
+    info[1] = plan.exc_rec_va
+    info[2] = plan.primary_frame
+    info[3] = plan.target_state.to_i64().cast_unsigned()
+    info[4] = plan.handler_va
+    info[5] = plan.catch_obj_slot_va
+    info[6] = plan.adjusted_obj_va
+    info[7] = plan.catch_high.to_i64().cast_unsigned()
+    info[8] = plan.ctx_va
+    info[9] = plan.copy_fn_va
+    info[10] = if plan.copy_has_vbase { 1u64 } else { 0u64 }
+    info[11] = plan.copy_size.to_u64()
+    info[12] = plan.flags()
+    info[13] = plan.throw_info_va
+    info[14] = plan.throw_image_base
+    win32_abi_core.ExceptionRecord {
+        code: STATUS_UNWIND_CONSOLIDATE_U32
+        flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+        record: 0u64
+        address: plan.handler_va
+        number_parameters: 15u32
+        reserved: 0u32
+        information: info
+    }
+}
+
+/// Serialize a `STATUS_UNWIND_CONSOLIDATE` `EXCEPTION_RECORD` for `plan` at `dst_va`.
+pub fn crt_cxx_write_consolidate_record(
+    dst_va: u64,
+    plan: CxxCatchPlan,
+    callback_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 {
+        return false
+    }
+    let rec = crt_cxx_build_consolidate_record(plan, callback_va)
+    (try x86_eh.write_exception_record_raw(dst_va, rec)).is_ok()
+}
+
+/// Materialize the catch parameter object described by `plan` into
+/// `plan.catch_obj_slot_va` (reference pointer write, simple/pointer copy with
+/// non-null PMD adjustment, by-value copy-constructor call with optional 3rd
+/// `is_most_derived = 1` argument for virtual bases, or trivial byte copy).
+/// Returns `true` on success (including unnamed/catch-all no-ops).
+pub fn crt_cxx_build_catch_object(
+    plan: CxxCatchPlan,
+) -> bool needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if plan.is_catch_all || plan.catch_obj_slot_va == 0u64 || plan.exc_obj_va == 0u64 {
+        return true
+    }
+    if plan.is_reference {
+        let ptr_val = if plan.is_simple_type { plan.exc_obj_va } else { plan.adjusted_obj_va }
+        return guest_write_u64(plan.catch_obj_slot_va, ptr_val)
+    }
+    let src = if plan.is_simple_type { plan.exc_obj_va } else { plan.adjusted_obj_va }
+    if plan.copy_fn_va != 0u64 {
+        let r8: u64 = if plan.copy_has_vbase { 1u64 } else { 0u64 }
+        return (try x86_eh.GuestDispatch.call_guest4(plan.copy_fn_va, plan.catch_obj_slot_va, src, r8, 0u64)).is_ok()
+    }
+    let sz = plan.copy_size.to_u64()
+    if sz == 0u64 {
+        return true
+    }
+    if sz > MAX_CATCH_COPY_BYTES {
+        return false
+    }
+    if checked_add64(plan.catch_obj_slot_va, sz).is_none() || checked_add64(src, sz).is_none() {
+        return false
+    }
+    port_guest_mem.GuestMemSys.copy(plan.catch_obj_slot_va, src, sz)
+    if plan.is_simple_type && sz == 8u64 && !plan.pmd.is_trivial() {
+        let raw_ptr = guest_read_u64(plan.catch_obj_slot_va) ?? 0u64
+        if raw_ptr != 0u64 {
+            let .Ok(adj) = try x86_eh.pmd_adjust_pointer_with(raw_ptr, plan.pmd) { a, mut dst =>
+                guest_read_bytes(a, mut dst)
+            } else {
+                return false
+            }
+            return guest_write_u64(plan.catch_obj_slot_va, adj)
+        }
+    }
+    true
+}
+
+/// Invoke `ThrowInfo.pmfnUnwind(exc_obj_va)` if non-zero (used when leaving the
+/// last active catch frame owning an exception object that was not rethrown).
+pub fn crt_cxx_destroy_exception_object(
+    exc_obj_va: u64,
+    throw_info_va: u64,
+    throw_image_base: u64,
+) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if exc_obj_va == 0u64 || throw_info_va == 0u64 || throw_image_base == 0u64 {
+        return
+    }
+    let .Ok(ti) = try x86_eh.decode_throw_info_with(throw_info_va) { a, mut dst =>
+        guest_read_bytes(a, mut dst)
+    } else {
+        return
+    }
+    if ti.pmfn_unwind == 0 {
+        return
+    }
+    let dtor_va = add_disp_i32(throw_image_base, ti.pmfn_unwind)
+    let _ = (try x86_eh.GuestDispatch.call_guest4(dtor_va, exc_obj_va, 0u64, 0u64, 0u64)).is_ok()
+}
+
+priv fn resolve_thrown_params(
+    exc: win32_abi_core.ExceptionRecord,
+    active_obj: u64,
+    active_throw_info: u64,
+    active_throw_base: u64,
+    fallback_throw_base: u64,
+) -> (bool, u64, u64, u64, bool) {
+    if exc.code != win32_abi_core.CXX_EXCEPTION || exc.number_parameters < 3u32 {
+        return (false, 0u64, 0u64, 0u64, false)
+    }
+    let magic = (exc.information[0] & 0xFFFF_FFFFu64).to_u32()
+    if !x86_eh.is_valid_eh_magic(magic) {
+        return (false, 0u64, 0u64, 0u64, false)
+    }
+    let obj = exc.information[1]
+    let ti = exc.information[2]
+    let base = if exc.number_parameters >= 4u32 { exc.information[3] } else { 0u64 }
+    if x86_eh.cxx_is_rethrow(obj, ti) {
+        let r_base = if active_throw_base != 0u64 { active_throw_base } else { fallback_throw_base }
+        return (true, active_obj, active_throw_info, r_base, true)
+    }
+    let eff_base = if base != 0u64 { base } else { fallback_throw_base }
+    (true, obj, ti, eff_base, false)
+}
+
+priv fn build_catch_plan_from_match(
+    m: x86_eh.CxxCatchMatch,
+    target_frame: u64,
+    primary_frame: u64,
+    exc_rec_va: u64,
+    ctx_va: u64,
+    exc_obj_va: u64,
+    throw_info_va: u64,
+    throw_image_base: u64,
+    is_rethrow: bool,
+) -> Option<CxxCatchPlan> needs { port_guest_mem.GuestMemSys } {
+    let tm = m.type_match
+    let is_ref = (m.adjectives & x86_eh.HT_IS_REFERENCE) != 0u32
+    let is_simple = tm.has_catchable && tm.catchable.is_simple_type()
+    let pmd = if tm.has_catchable { tm.catchable.this_displacement } else { x86_eh.Pmd {} }
+    let adjusted: u64 = if !tm.is_catch_all && tm.has_catchable && !is_simple && exc_obj_va != 0u64 {
+        (try x86_eh.pmd_adjust_pointer_with(exc_obj_va, pmd) { a, mut dst =>
+            guest_read_bytes(a, mut dst)
+        }).ok()?
+    } else {
+        exc_obj_va
+    }
+    let slot_va = if m.disp_catch_obj != 0 && primary_frame != 0u64 {
+        add_disp_i32(primary_frame, m.disp_catch_obj)
+    } else {
+        0u64
+    }
+    let copy_fn_va = if tm.has_catchable && tm.catchable.copy_function != 0 && throw_image_base != 0u64 {
+        add_disp_i32(throw_image_base, tm.catchable.copy_function)
+    } else {
+        0u64
+    }
+    let copy_size: u32 = if tm.has_catchable && tm.catchable.size_or_offset > 0 {
+        tm.catchable.size_or_offset.cast_unsigned()
+    } else {
+        0u32
+    }
+    .Some(CxxCatchPlan {
+        target_frame
+        primary_frame
+        handler_va: m.handler_va
+        exc_rec_va
+        ctx_va
+        target_state: m.target_state
+        try_low: m.try_low
+        try_high: m.try_high
+        catch_high: m.catch_high
+        disp_catch_obj: m.disp_catch_obj
+        catch_obj_slot_va: slot_va
+        exc_obj_va
+        adjusted_obj_va: adjusted
+        pmd
+        throw_info_va
+        throw_image_base
+        adjectives: m.adjectives
+        copy_fn_va
+        copy_size
+        copy_has_vbase: tm.has_catchable && tm.catchable.has_virtual_base()
+        is_reference: is_ref
+        is_simple_type: is_simple
+        is_catch_all: tm.is_catch_all
+        is_rethrow
+    })
+}
+
+/// Stateless Win64 MSVC FH4 personality routine returning a rich `CxxFrameAction`
+/// (supports both `catch (...)` and typed catches via `x86_eh.fh4_find_matching_handler_with`,
+/// safe to invoke outside `CrtState` locks during guest destructor callbacks).
+pub fn crt_cxx_frame_handler4_stateless_with_active(
     exc_rec_va: u64,
     establisher_frame: u64,
     ctx_va: u64,
     disp_ctx_va: u64,
-) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
-    if exc_rec_va == 0 || disp_ctx_va == 0 { return continue_search() }
-    let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else { return continue_search() }
-    let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else { return continue_search() }
-    if dc.handler_data == 0 || dc.function_entry == 0 { return continue_search() }
-    let .Ok(rf) = try x86_eh.read_runtime_function_raw(dc.function_entry) else { return continue_search() }
-    let .Some(fi_rva) = guest_read_u32(dc.handler_data) else { return continue_search() }
-    if fi_rva == 0u32 { return continue_search() }
+    active_obj: u64,
+    active_throw_info: u64,
+    active_throw_base: u64,
+    fallback_throw_base: u64,
+) -> CxxFrameAction needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if exc_rec_va == 0 || disp_ctx_va == 0 { return .ContinueSearch }
+    let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else { return .ContinueSearch }
+    let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else { return .ContinueSearch }
+    if dc.handler_data == 0 || dc.function_entry == 0 { return .ContinueSearch }
+    let .Ok(rf) = try x86_eh.read_runtime_function_raw(dc.function_entry) else { return .ContinueSearch }
+    let .Some(fi_rva) = guest_read_u32(dc.handler_data) else { return .ContinueSearch }
+    if fi_rva == 0u32 { return .ContinueSearch }
     let .Some(fi_addr) = checked_add64(dc.image_base, fi_rva.to_u64()) else {
-        return continue_search()
+        return .ContinueSearch
     }
     let .Ok(fi) = try x86_eh.decode_func_info4_with(fi_addr, dc.image_base, rf.begin_rva) { a, mut dst =>
         guest_read_bytes(a, mut dst)
     } else {
-        return continue_search()
+        return .ContinueSearch
     }
-    let .Ok(primary) = try x86_eh.fh4_primary_frame(establisher_frame, fi) else { return continue_search() }
+    let .Ok(primary) = try x86_eh.fh4_primary_frame(establisher_frame, fi) else { return .ContinueSearch }
     let .Ok(ip_state) = try x86_eh.fh4_state_from_ip_with(fi, dc.image_base, rf.begin_rva, dc.control_pc) { a, mut dst =>
         guest_read_bytes(a, mut dst)
     } else {
-        return continue_search()
+        return .ContinueSearch
     }
     let override_state = x86_eh.fh4_peek_state_override()
     let cur_state = x86_eh.fh4_select_current_state(dc.scope_index, override_state, ip_state)
 
     if (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32 {
         if fi.has_unwind_map() && fi.disp_unwind_map != 0 && cur_state >= 0 {
-            let target_state: i32 = if (exc.flags & win32_abi_core.EXCEPTION_TARGET_UNWIND) != 0u32
-                && exc.code == STATUS_UNWIND_CONSOLIDATE_U32
-                && exc.number_parameters >= 4u32
-            {
-                (exc.information[3] & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            let target_state: i32 = if (exc.flags & win32_abi_core.EXCEPTION_TARGET_UNWIND) != 0u32 {
+                if exc.code == STATUS_UNWIND_CONSOLIDATE_U32 && exc.number_parameters >= 4u32 {
+                    (exc.information[3] & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                } else if dc.target_ip != 0u64 {
+                    (try x86_eh.fh4_state_from_ip_with(fi, dc.image_base, rf.begin_rva, dc.target_ip) { a, mut dst =>
+                        guest_read_bytes(a, mut dst)
+                    }).ok() ?? x86_eh.FH4_STATE_EMPTY
+                } else {
+                    x86_eh.FH4_STATE_EMPTY
+                }
             } else {
                 x86_eh.FH4_STATE_EMPTY
             }
@@ -485,55 +804,714 @@ pub fn crt_cxx_frame_handler4(
                 let _ = guest_write_u32(disp_ctx_va + 0x48, scope_idx)
             }
         }
-        return continue_search()
+        return .ContinueSearch
     }
 
-    if exc.code == win32_abi_core.CXX_EXCEPTION
-        && fi.has_try_block_map()
-        && fi.disp_try_block_map != 0
-        && cur_state >= 0
-    {
-        let tb_addr = add_disp_i32(dc.image_base, fi.disp_try_block_map)
-        if (try x86_eh.decode_try_block_map4_with(tb_addr) { a, mut dst =>
-            guest_read_bytes(a, mut dst)
-        }) is .Ok(try_blocks) {
-            for tb in try_blocks {
-                if cur_state < tb.try_low || cur_state > tb.try_high || tb.disp_handler_array == 0 {
-                    continue
-                }
-                let h_addr = add_disp_i32(dc.image_base, tb.disp_handler_array)
-                if (try x86_eh.decode_handler_map4_with(h_addr, rf.begin_rva) { a, mut dst =>
-                    guest_read_bytes(a, mut dst)
-                }) is .Ok(handlers) {
-                    for h in handlers {
-                        if h.is_catch_all() {
-                            let handler_va = add_disp_i32(dc.image_base, h.disp_of_handler)
-                            return .UnwindToHandler(HandlerTarget {
-                                target_frame: primary
-                                target_ip: handler_va
-                                exception_record_va: exc_rec_va
-                                return_value: exc.information[1]
-                                context_va: ctx_va
-                            })
-                        }
-                    }
-                }
+    let (is_cxx, exc_obj, throw_info, throw_base, is_rethrow) = resolve_thrown_params(
+        exc,
+        active_obj,
+        active_throw_info,
+        active_throw_base,
+        fallback_throw_base,
+    )
+    if (is_cxx || !fi.is_ehs()) && fi.has_try_block_map() && fi.disp_try_block_map != 0 && cur_state >= 0 {
+        if (try x86_eh.fh4_find_matching_handler_with(
+            fi,
+            dc.image_base,
+            rf.begin_rva,
+            cur_state,
+            is_cxx,
+            exc_obj,
+            throw_info,
+            throw_base,
+        ) { a, mut dst => guest_read_bytes(a, mut dst) }) is .Ok(.Some(matched)) {
+            if build_catch_plan_from_match(
+                matched,
+                establisher_frame,
+                primary,
+                exc_rec_va,
+                ctx_va,
+                exc_obj,
+                throw_info,
+                throw_base,
+                is_rethrow,
+            ) is .Some(plan) {
+                return .UnwindToCatch(move plan)
             }
         }
     }
     if fi.is_noexcept() && exc.code == win32_abi_core.CXX_EXCEPTION {
-        return .ExitProcess(CRT_ABORT_EXIT_CODE)
+        return .Terminate(CRT_ABORT_EXIT_CODE)
     }
-    continue_search()
+    .ContinueSearch
 }
 
-/// MSVC C++ Frame Handler 3 (`__CxxFrameHandler3`).
-/// Honest M1 stub: FH3 metadata decoding is deferred until an FH3 parser lands in `x86_eh`.
+/// MSVC C++ Frame Handler 4 (`__CxxFrameHandler4`, `vcruntime140_1.dll`).
+/// Decodes `FuncInfo4`, `IPtoStateMap4`, `UWMap4`, `TryBlockMap4`, and
+/// `HandlerMap4` via `x86_eh`, runs destructors during unwind, terminates on
+/// escaping exceptions from `noexcept` functions, and matches both catch-all
+/// (`catch (...)`) and typed handlers during the search pass.
+pub fn crt_cxx_frame_handler4(
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    match crt_cxx_frame_handler4_stateless_with_active(
+        exc_rec_va,
+        establisher_frame,
+        ctx_va,
+        disp_ctx_va,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    ) {
+        .ContinueSearch => continue_search()
+        .Terminate(code) => .ExitProcess(code)
+        .UnwindToCatch(plan) => .UnwindToHandler(HandlerTarget {
+            target_frame: plan.primary_frame
+            target_ip: plan.handler_va
+            exception_record_va: exc_rec_va
+            return_value: plan.exc_obj_va
+            context_va: ctx_va
+        })
+    }
+}
+
+/// State-aware MSVC C++ Frame Handler 4 resolving rethrows and module bases
+/// from `state` and caching the matched `CxxCatchPlan` on the calling thread.
+pub fn crt_cxx_frame_handler4_with_state(
+    mut state: CrtState,
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let (a_obj, a_ti, a_base, fb_base) = peek_active_and_fallback_base(state, exc_rec_va)
+    let action = crt_cxx_frame_handler4_stateless_with_active(
+        exc_rec_va,
+        establisher_frame,
+        ctx_va,
+        disp_ctx_va,
+        a_obj,
+        a_ti,
+        a_base,
+        fb_base,
+    )
+    record_and_lower_cxx_action(mut state, move action, true)
+}
+
+/// Stateless Win64 MSVC FH3 personality routine (`__CxxFrameHandler3` / `2` / `1`)
+/// returning a rich `CxxFrameAction` without touching `CrtState` (safe to run
+/// outside `SLOT_CRT` while guest cleanup funclets execute).
+pub fn crt_cxx_frame_handler3_stateless_with_active(
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+    active_obj: u64,
+    active_throw_info: u64,
+    active_throw_base: u64,
+    fallback_throw_base: u64,
+) -> CxxFrameAction needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if exc_rec_va == 0u64 || disp_ctx_va == 0u64 { return .ContinueSearch }
+    let .Ok(exc) = try x86_eh.read_exception_record_raw(exc_rec_va) else { return .ContinueSearch }
+    let .Ok(dc) = try x86_eh.read_dispatcher_context_raw(disp_ctx_va) else { return .ContinueSearch }
+    if dc.handler_data == 0u64 || dc.image_base == 0u64 { return .ContinueSearch }
+    let .Some(fi_rva) = guest_read_u32(dc.handler_data) else { return .ContinueSearch }
+    if fi_rva == 0u32 { return .ContinueSearch }
+    let .Some(fi_addr) = checked_add64(dc.image_base, fi_rva.to_u64()) else {
+        return .ContinueSearch
+    }
+    let .Ok(fi) = try x86_eh.decode_func_info3_with(fi_addr) { a, mut dst =>
+        guest_read_bytes(a, mut dst)
+    } else {
+        return .ContinueSearch
+    }
+    let fn_begin_rva: u32 = if dc.function_entry != 0u64 {
+        match (try x86_eh.read_runtime_function_raw(dc.function_entry)) {
+            .Ok(rf) => rf.begin_rva
+            .Err(_) => 0u32
+        }
+    } else {
+        0u32
+    }
+    let enclosing: Option<x86_eh.Fh3EnclosingCatch> = (try x86_eh.fh3_find_enclosing_catch_with(
+        fi,
+        dc.image_base,
+        fn_begin_rva,
+    ) { a, mut dst => guest_read_bytes(a, mut dst) }).ok() ?? .None
+    let .Ok(primary) = try x86_eh.fh3_primary_frame_with(establisher_frame, enclosing) { a, mut dst =>
+        guest_read_bytes(a, mut dst)
+    } else {
+        return .ContinueSearch
+    }
+    let .Ok(ip_state) = try x86_eh.ip_to_state_with(fi, dc.image_base, dc.control_pc) { a, mut dst =>
+        guest_read_bytes(a, mut dst)
+    } else {
+        return .ContinueSearch
+    }
+    let unwind_help_va: u64 = if enclosing.is_none() && primary != 0u64 && fi.disp_unwind_help != 0 {
+        add_disp_i32(primary, fi.disp_unwind_help)
+    } else {
+        0u64
+    }
+
+    let is_unwinding = (exc.flags & win32_abi_core.EXCEPTION_UNWIND_MASK) != 0u32
+    if is_unwinding {
+        let cur_state: i32 = if dc.scope_index != 0u32 {
+            std.u32.wrapping_sub(dc.scope_index, 2u32).cast_signed()
+        } else if unwind_help_va != 0u64 {
+            let uh = (guest_read_u32(unwind_help_va) ?? x86_eh.FH3_STATE_UNINITIALIZED.cast_unsigned()).cast_signed()
+            if uh != x86_eh.FH3_STATE_UNINITIALIZED && uh >= x86_eh.FH3_STATE_EMPTY && uh < fi.max_state {
+                if (exc.flags & win32_abi_core.EXCEPTION_COLLIDED_UNWIND) != 0u32 || uh < ip_state {
+                    uh
+                } else {
+                    ip_state
+                }
+            } else {
+                ip_state
+            }
+        } else {
+            ip_state
+        }
+        let target_state: i32 = if (exc.flags & win32_abi_core.EXCEPTION_TARGET_UNWIND) != 0u32 {
+            if exc.code == STATUS_UNWIND_CONSOLIDATE_U32 && exc.number_parameters >= 4u32 {
+                (exc.information[3] & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            } else if dc.target_ip != 0u64 {
+                (try x86_eh.ip_to_state_with(fi, dc.image_base, dc.target_ip) { a, mut dst =>
+                    guest_read_bytes(a, mut dst)
+                }).ok() ?? x86_eh.FH3_STATE_EMPTY
+            } else {
+                x86_eh.FH3_STATE_EMPTY
+            }
+        } else {
+            x86_eh.FH3_STATE_EMPTY
+        }
+        if enclosing is .Some(enc) && target_state < enc.try_high {
+            target_state = enc.try_high
+        }
+        if fi.max_state > 0 && fi.disp_unwind_map != 0 && cur_state > target_state {
+            if (try x86_eh.decode_unwind_map3_with(fi, dc.image_base) { a, mut dst =>
+                guest_read_bytes(a, mut dst)
+            }) is .Ok(entries) {
+                let scope_idx = dc.scope_index
+                let _ = (try x86_eh.fh3_unwind_to_state_dispatch(
+                    entries.view_of(),
+                    dc.image_base,
+                    primary,
+                    cur_state,
+                    target_state,
+                    unwind_help_va,
+                    mut scope_idx,
+                )).is_ok()
+                let _ = guest_write_u32(disp_ctx_va + 0x48, scope_idx)
+            }
+        } else if unwind_help_va != 0u64 && cur_state <= target_state {
+            let _ = guest_write_u64(unwind_help_va, cur_state.to_i64().cast_unsigned())
+        }
+        return .ContinueSearch
+    }
+
+    let cur_state = if dc.scope_index != 0u32 {
+        std.u32.wrapping_sub(dc.scope_index, 2u32).cast_signed()
+    } else {
+        x86_eh.fh4_peek_state_override() ?? ip_state
+    }
+    let (is_cxx, exc_obj, throw_info, throw_base, is_rethrow) = resolve_thrown_params(
+        exc,
+        active_obj,
+        active_throw_info,
+        active_throw_base,
+        fallback_throw_base,
+    )
+    if (is_cxx || !fi.is_ehs()) && fi.n_try_blocks > 0u32 && fi.disp_try_block_map != 0 && cur_state >= 0 {
+        if (try x86_eh.find_matching_handler_in_range_with(
+            fi,
+            dc.image_base,
+            cur_state,
+            enclosing,
+            is_cxx,
+            exc_obj,
+            throw_info,
+            throw_base,
+        ) { a, mut dst => guest_read_bytes(a, mut dst) }) is .Ok(.Some(matched)) {
+            if build_catch_plan_from_match(
+                matched,
+                establisher_frame,
+                primary,
+                exc_rec_va,
+                ctx_va,
+                exc_obj,
+                throw_info,
+                throw_base,
+                is_rethrow,
+            ) is .Some(plan) {
+                return .UnwindToCatch(move plan)
+            }
+        }
+    }
+    if enclosing.is_none() && exc.code == win32_abi_core.CXX_EXCEPTION {
+        if fi.is_noexcept() {
+            return .Terminate(CRT_ABORT_EXIT_CODE)
+        }
+        if is_cxx && fi.has_es_type_list() && throw_info != 0u64 && throw_base != 0u64 {
+            let allowed = (try x86_eh.fh3_es_type_list_allows_with(
+                fi,
+                dc.image_base,
+                throw_info,
+                throw_base,
+                x86_eh.EST_FROM_ARRAY,
+            ) { a, mut dst => guest_read_bytes(a, mut dst) }).ok() ?? false
+            if !allowed {
+                return .Terminate(CRT_ABORT_EXIT_CODE)
+            }
+        }
+    }
+    .ContinueSearch
+}
+
+/// Stateless Win64 MSVC FH3 personality routine with no pre-resolved active exception.
+pub fn crt_cxx_frame_handler3_stateless(
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> CxxFrameAction needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    crt_cxx_frame_handler3_stateless_with_active(
+        exc_rec_va,
+        establisher_frame,
+        ctx_va,
+        disp_ctx_va,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+    )
+}
+
+priv fn peek_active_and_fallback_base(
+    state: CrtState,
+    exc_rec_va: u64,
+) -> (u64, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let (a_obj, a_ti, a_base) = match crt_cxx_peek_active_exception(state) {
+        .Some(top) => (top.exc_obj_va, top.throw_info_va, top.throw_image_base)
+        .None => (0u64, 0u64, 0u64)
+    }
+    let fb_base: u64 = if exc_rec_va != 0u64 {
+        match (try x86_eh.read_exception_record_raw(exc_rec_va)) {
+            .Ok(exc) => {
+                if exc.code == win32_abi_core.CXX_EXCEPTION && exc.number_parameters >= 3u32 {
+                    let ti = exc.information[2]
+                    if ti != 0u64 { crt_resolve_module_base(state, ti) } else { 0u64 }
+                } else {
+                    0u64
+                }
+            }
+            .Err(_) => 0u64
+        }
+    } else {
+        0u64
+    }
+    (a_obj, a_ti, a_base, fb_base)
+}
+
+priv fn record_and_lower_cxx_action(
+    mut state: CrtState,
+    move action: CxxFrameAction,
+    use_primary_target: bool,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid_u64()
+    match action {
+        .ContinueSearch => {
+            let _ = state.last_catch_plans.remove(tid)
+            continue_search()
+        }
+        .Terminate(code) => {
+            let _ = state.last_catch_plans.remove(tid)
+            state.exit_code = .Some(code)
+            .ExitProcess(code)
+        }
+        .UnwindToCatch(plan) => {
+            let ht = HandlerTarget {
+                target_frame: if use_primary_target { plan.primary_frame } else { plan.target_frame }
+                target_ip: plan.handler_va
+                exception_record_va: plan.exc_rec_va
+                return_value: plan.exc_obj_va
+                context_va: plan.ctx_va
+            }
+            state.last_catch_plans.insert(tid, move plan)
+            .UnwindToHandler(ht)
+        }
+    }
+}
+
+/// State-aware MSVC C++ Frame Handler 3 (`__CxxFrameHandler3` / `2` / `1`)
+/// returning a rich `CxxFrameAction` (resolving rethrows and registered module
+/// bases from `state`).
+pub fn crt_cxx_frame_handler3_action(
+    mut state: CrtState,
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> CxxFrameAction needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if state.destroyed {
+        return .ContinueSearch
+    }
+    let (a_obj, a_ti, a_base, fb_base) = peek_active_and_fallback_base(state, exc_rec_va)
+    crt_cxx_frame_handler3_stateless_with_active(
+        exc_rec_va,
+        establisher_frame,
+        ctx_va,
+        disp_ctx_va,
+        a_obj,
+        a_ti,
+        a_base,
+        fb_base,
+    )
+}
+
+/// State-aware MSVC C++ Frame Handler 3 (`__CxxFrameHandler3` / `2` / `1`)
+/// returning `CrtCallOutcome` and storing any matched `CxxCatchPlan` for the
+/// calling thread (`crt_cxx_last_catch_plan` / `crt_cxx_take_last_catch_plan`).
+pub fn crt_cxx_frame_handler3_with_state(
+    mut state: CrtState,
+    exc_rec_va: u64,
+    establisher_frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let action = crt_cxx_frame_handler3_action(
+        mut state,
+        exc_rec_va,
+        establisher_frame,
+        ctx_va,
+        disp_ctx_va,
+    )
+    record_and_lower_cxx_action(mut state, move action, false)
+}
+
+/// Legacy zero-argument MSVC C++ Frame Handler 3 stub kept for ABI compatibility
+/// with callers that have not yet switched to `crt_cxx_frame_handler3_with_state`
+/// or `crt_cxx_frame_handler3_stateless_with_active`.
 pub fn crt_cxx_frame_handler3() -> CrtCallOutcome {
     .Unimplemented
 }
 
-/// MSVC `_CxxThrowException(exception_object, throw_info)`.
+/// Return a clone of the calling thread's most recently matched `CxxCatchPlan`.
+pub fn crt_cxx_last_catch_plan(state: CrtState) -> Option<CxxCatchPlan> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    state.last_catch_plans.get_cloned(current_tid_u64())
+}
+
+/// Take and remove the calling thread's most recently matched `CxxCatchPlan`.
+pub fn crt_cxx_take_last_catch_plan(mut state: CrtState) -> Option<CxxCatchPlan> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    state.last_catch_plans.remove(current_tid_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Module image-base resolution, `_CxxThrowException`, and active exception stack
+// ---------------------------------------------------------------------------
+
+/// Register a loaded PE module's `[base, base + size)` virtual address span so
+/// `_CxxThrowException` and FH3/FH4 can recover `throw_image_base` (`param3`).
+pub fn crt_register_module_range(mut state: CrtState, base: u64, size: u64) {
+    if state.destroyed || base == 0u64 || size == 0u64 {
+        return
+    }
+    for i in 0u64..state.module_ranges.len() {
+        if state.module_ranges[i].0 == base {
+            state.module_ranges[i] = (base, size)
+            return
+        }
+    }
+    state.module_ranges.push((base, size))
+}
+
+/// Unregister a previously registered PE module base address.
+pub fn crt_unregister_module_range(mut state: CrtState, base: u64) {
+    let i: u64 = 0u64
+    while i < state.module_ranges.len() {
+        if state.module_ranges[i].0 == base {
+            let last = state.module_ranges.len() - 1u64
+            state.module_ranges[i] = state.module_ranges[last]
+            let _ = state.module_ranges.try_pop()
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Resolve the base VA of the registered module containing `addr` (`0` if none).
+/// Also recognizes `state`'s synthetic RTTI metadata block (`rtti_meta_base`).
+pub fn crt_resolve_module_base(state: CrtState, addr: u64) -> u64 {
+    if state.destroyed || addr == 0u64 {
+        return 0u64
+    }
+    if state.rtti_meta_ready && state.rtti_meta_base != 0u64 {
+        if checked_add64(state.rtti_meta_base, RTTI_META_SLAB_BYTES) is .Some(end) {
+            if addr >= state.rtti_meta_base && addr < end {
+                return state.rtti_meta_base
+            }
+        }
+    }
+    for r in state.module_ranges {
+        if checked_add64(r.0, r.1) is .Some(end) {
+            if addr >= r.0 && addr < end {
+                return r.0
+            }
+        }
+    }
+    0u64
+}
+
+/// Install a one-shot `throw_image_base` (`param3`) for the calling thread's
+/// next `crt_cxx_throw_exception_in_state` call (passing `0` clears it).
+pub fn crt_set_pending_throw_image_base(
+    mut state: CrtState,
+    base: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid_u64()
+    if base == 0u64 {
+        let _ = state.pending_throw_image_bases.remove(tid)
+    } else {
+        state.pending_throw_image_bases.insert(tid, base)
+    }
+}
+
+/// Increment the calling thread's `__processing_throw` / uncaught-exception count.
+pub fn crt_cxx_inc_processing_throw(mut state: CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cell = crt_processing_throw(mut state)
+    if cell == 0u64 {
+        return 0
+    }
+    let cur = (guest_read_u32(cell) ?? 0u32).cast_signed()
+    let next = std.i64.wrapping_add(cur.to_i64(), 1).to_i32()
+    let _ = guest_write_u32(cell, next.cast_unsigned())
+    next
+}
+
+/// Decrement the calling thread's `__processing_throw` / uncaught-exception count
+/// (clamped at `0`).
+pub fn crt_cxx_dec_processing_throw(mut state: CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cell = crt_processing_throw(mut state)
+    if cell == 0u64 {
+        return 0
+    }
+    let cur = (guest_read_u32(cell) ?? 0u32).cast_signed()
+    let next = if cur > 0 { cur - 1 } else { 0 }
+    let _ = guest_write_u32(cell, next.cast_unsigned())
+    next
+}
+
+/// Push an active C++ exception frame onto the calling thread's stack when
+/// entering a `catch` block, saving/updating `*__current_exception()` and
+/// `*__current_exception_context()` and decrementing `__processing_throw`.
+pub fn crt_cxx_push_active_exception(
+    mut state: CrtState,
+    exc_obj_va: u64,
+    throw_info_va: u64,
+    throw_image_base: u64,
+    exc_rec_va: u64,
+    ctx_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return
+    }
+    let cur_exc_slot = crt_current_exception(mut state)
+    let cur_ctx_slot = crt_current_exception_context(mut state)
+    let prev_exc = if cur_exc_slot != 0u64 { guest_read_u64(cur_exc_slot) ?? 0u64 } else { 0u64 }
+    let prev_ctx = if cur_ctx_slot != 0u64 { guest_read_u64(cur_ctx_slot) ?? 0u64 } else { 0u64 }
+    if cur_exc_slot != 0u64 {
+        let _ = guest_write_u64(cur_exc_slot, exc_rec_va)
+    }
+    if cur_ctx_slot != 0u64 {
+        let _ = guest_write_u64(cur_ctx_slot, ctx_va)
+    }
+    let _ = crt_cxx_dec_processing_throw(mut state)
+    let tid = current_tid_u64()
+    let stack = state.eh_exc_stacks.remove(tid) ?? Vec.new()
+    stack.push(ActiveCxxException {
+        exc_obj_va
+        throw_info_va
+        throw_image_base
+        exc_rec_va
+        ctx_va
+        prev_exc_rec_va: prev_exc
+        prev_ctx_va: prev_ctx
+        rethrown: false
+    })
+    state.eh_exc_stacks.insert(tid, move stack)
+}
+
+/// Pop the calling thread's innermost active C++ exception frame and restore
+/// the prior `*__current_exception()` and `*__current_exception_context()` slots.
+pub fn crt_cxx_pop_active_exception(
+    mut state: CrtState,
+) -> Option<ActiveCxxException> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    let tid = current_tid_u64()
+    let .Some(stack) = state.eh_exc_stacks.remove(tid) else {
+        return .None
+    }
+    let popped = stack.try_pop()
+    if !stack.is_empty() {
+        state.eh_exc_stacks.insert(tid, move stack)
+    }
+    if popped is .Some(entry) {
+        let cur_exc_slot = crt_current_exception(mut state)
+        let cur_ctx_slot = crt_current_exception_context(mut state)
+        if cur_exc_slot != 0u64 {
+            let _ = guest_write_u64(cur_exc_slot, entry.prev_exc_rec_va)
+        }
+        if cur_ctx_slot != 0u64 {
+            let _ = guest_write_u64(cur_ctx_slot, entry.prev_ctx_va)
+        }
+        return .Some(entry)
+    }
+    .None
+}
+
+/// Peek at a clone of the calling thread's innermost active C++ exception frame.
+pub fn crt_cxx_peek_active_exception(
+    state: CrtState,
+) -> Option<ActiveCxxException> needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return .None
+    }
+    let .Some(stack) = state.eh_exc_stacks.get_view(current_tid_u64()) else {
+        return .None
+    }
+    if stack.is_empty() {
+        return .None
+    }
+    .Some(stack[stack.len() - 1u64])
+}
+
+/// Mark the calling thread's innermost active C++ exception frame as rethrown.
+/// Returns `true` if a frame was active, `false` otherwise.
+pub fn crt_cxx_mark_top_rethrown(mut state: CrtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return false
+    }
+    let tid = current_tid_u64()
+    let .Some(stack) = state.eh_exc_stacks.remove(tid) else {
+        return false
+    }
+    let ok = if !stack.is_empty() {
+        let idx = stack.len() - 1u64
+        let top = stack[idx]
+        top.rethrown = true
+        stack[idx] = top
+        true
+    } else {
+        false
+    }
+    if !stack.is_empty() {
+        state.eh_exc_stacks.insert(tid, move stack)
+    }
+    ok
+}
+
+/// Return the calling thread's active C++ catch-frame nesting depth.
+pub fn crt_cxx_active_exception_depth(state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed {
+        return 0u64
+    }
+    match state.eh_exc_stacks.get_view(current_tid_u64()) {
+        .Some(stack) => stack.len()
+        .None => 0u64
+    }
+}
+
+/// MSVC `_IsExceptionObjectToBeDestroyed(const void *obj) -> int`.
+/// Returns `0` while `obj` is still referenced by any active catch frame on the
+/// calling thread, and `1` once no active catch frame holds `obj`.
+pub fn crt_is_exception_object_to_be_destroyed(
+    state: CrtState,
+    obj_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || obj_va == 0u64 {
+        return 1
+    }
+    let .Some(stack) = state.eh_exc_stacks.get_view(current_tid_u64()) else {
+        return 1
+    }
+    for i in 0u64..stack.len() {
+        if stack[i].exc_obj_va == obj_va {
+            return 0
+        }
+    }
+    1
+}
+
+/// MSVC `_CxxThrowException(exception_object, throw_info)` with explicit
+/// `throw_image_base` (`param3`), rethrow resolution (`0, 0`), and
+/// `__processing_throw` tracking.
+pub fn crt_cxx_throw_exception_with_base(
+    mut state: CrtState,
+    exc_obj_va: u64,
+    throw_info_va: u64,
+    throw_image_base: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    if x86_eh.cxx_is_rethrow(exc_obj_va, throw_info_va) {
+        let .Some(top) = crt_cxx_peek_active_exception(state) else {
+            return crt_terminate(mut state)
+        }
+        let _ = crt_cxx_mark_top_rethrown(mut state)
+        let _ = crt_cxx_inc_processing_throw(mut state)
+        return .RaiseException(RaiseTarget {
+            code: win32_abi_core.CXX_EXCEPTION
+            flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+            param_count: 4u32
+            param0: CXX_THROW_MAGIC
+            param1: top.exc_obj_va
+            param2: top.throw_info_va
+            param3: top.throw_image_base
+        })
+    }
+    let eff_base = if throw_info_va == 0u64 {
+        0u64
+    } else if throw_image_base != 0u64 {
+        throw_image_base
+    } else {
+        crt_resolve_module_base(state, throw_info_va)
+    }
+    let _ = crt_cxx_inc_processing_throw(mut state)
+    .RaiseException(RaiseTarget {
+        code: win32_abi_core.CXX_EXCEPTION
+        flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+        param_count: 4u32
+        param0: CXX_THROW_MAGIC
+        param1: exc_obj_va
+        param2: throw_info_va
+        param3: eff_base
+    })
+}
+
+/// MSVC `_CxxThrowException(exception_object, throw_info)` backed by `state`:
+/// consumes any one-shot `crt_set_pending_throw_image_base`, falls back to
+/// `crt_resolve_module_base`, and handles rethrow (`0, 0`).
+pub fn crt_cxx_throw_exception_in_state(
+    mut state: CrtState,
+    exc_obj_va: u64,
+    throw_info_va: u64,
+) -> CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid_u64()
+    let pending = state.pending_throw_image_bases.remove(tid) ?? 0u64
+    crt_cxx_throw_exception_with_base(mut state, exc_obj_va, throw_info_va, pending)
+}
+
+/// MSVC `_CxxThrowException(exception_object, throw_info)` (stateless).
 /// Emits `CrtCallOutcome.RaiseException` with `CXX_EXCEPTION` (`0xE06D7363`),
 /// `EXCEPTION_NONCONTINUABLE`, and the 4 Win64 parameters `[0x19930520, obj, info, 0]`.
 pub fn crt_cxx_throw_exception(exc_obj_va: u64, throw_info_va: u64) -> CrtCallOutcome {

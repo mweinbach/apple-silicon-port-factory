@@ -1440,19 +1440,33 @@ pub fn crt_modff(x: f32, iptr: u64) -> f32 needs { port_guest_mem.GuestMemSys } 
 
 pub fn crt_get_narrow_winmain_command_line(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
     if state.destroyed { return 0 }
+    if state.acmdln_ptr_va != 0 {
+        let cur = guest_read_u64(state.acmdln_ptr_va) ?? 0u64
+        if cur != 0 { return cur }
+    }
     if state.winmain_cmd_a_va != 0 { return state.winmain_cmd_a_va }
     let s = std.text.join(state.raw_args, " ")
     let .Some(va) = arena_alloc_cstr(mut state, s) else { return 0 }
     state.winmain_cmd_a_va = va
+    if state.acmdln_ptr_va != 0 {
+        let _ = guest_write_u64(state.acmdln_ptr_va, va)
+    }
     va
 }
 
 pub fn crt_get_wide_winmain_command_line(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
     if state.destroyed { return 0 }
+    if state.wcmdln_ptr_va != 0 {
+        let cur = guest_read_u64(state.wcmdln_ptr_va) ?? 0u64
+        if cur != 0 { return cur }
+    }
     if state.winmain_cmd_w_va != 0 { return state.winmain_cmd_w_va }
     let s = std.text.join(state.raw_args, " ")
     let .Some(va) = arena_alloc_wstr(mut state, s) else { return 0 }
     state.winmain_cmd_w_va = va
+    if state.wcmdln_ptr_va != 0 {
+        let _ = guest_write_u64(state.wcmdln_ptr_va, va)
+    }
     va
 }
 
@@ -1908,6 +1922,17 @@ pub fn crt_tz_zero_cell(mut state: CrtState) -> u64 needs { port_guest_mem.Guest
         state.tz_cell_va = va
     }
     state.tz_cell_va
+}
+
+/// UCRT / MSVCRT `__daylight()` returning the 4-byte `_daylight` cell VA.
+pub fn crt_daylight(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0 }
+    if state.daylight_va == 0 {
+        let .Some(va) = arena_alloc(mut state, 8, 8) else { return 0 }
+        let _ = guest_write_u64(va, 0u64)
+        state.daylight_va = va
+    }
+    state.daylight_va
 }
 
 pub fn crt_tzname(mut state: CrtState) -> u64 needs { port_guest_mem.GuestMemSys } {

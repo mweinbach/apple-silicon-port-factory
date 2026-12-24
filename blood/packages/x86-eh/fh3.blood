@@ -1,0 +1,1186 @@
+/// Clean-room MSVC C++ Frame Handler 3 (`__CxxFrameHandler3` / FH3) metadata
+/// decoders, IP-to-state lookup, unwind walker, PMD pointer adjustment, and
+/// shared `ThrowInfo` <-> `HandlerType` type matcher (reused by FH4).
+///
+/// Derived solely from the public Win64 MSVC x64 exception-handling ABI
+/// specification (`FuncInfo` magic `0x19930520`..`0x19930522`, relative RVAs
+/// from `image_base` and `throw_image_base`). All guest reads go through the
+/// caller-supplied unaligned-safe byte reader or `port_guest_mem.GuestMemSys`.
+namespace x86_eh
+
+// MSVC C++ exception code and `FuncInfo` / `ThrowInfo` magic numbers.
+pub const CXX_EXCEPTION_CODE: u32 = 0xE06D_7363
+pub const EH_MAGIC_NUMBER1: u32 = 0x1993_0520
+pub const EH_MAGIC_NUMBER2: u32 = 0x1993_0521
+pub const EH_MAGIC_NUMBER3: u32 = 0x1993_0522
+pub const EH_MAGIC_MASK: u32 = 0x1FFF_FFFF
+pub const EH_BBT_SHIFT: u32 = 29
+
+// `FuncInfo.eh_flags` (`EHFlags`, present when `magic >= 0x19930522`).
+pub const FI_EHS_FLAG: u32 = 0x0000_0001
+pub const FI_DYNSTKALIGN_FLAG: u32 = 0x0000_0002
+pub const FI_EHNOEXCEPT_FLAG: u32 = 0x0000_0004
+
+// `HandlerType.adjectives` flags (`HT_*`).
+pub const HT_IS_CONST: u32 = 0x0000_0001
+pub const HT_IS_VOLATILE: u32 = 0x0000_0002
+pub const HT_IS_UNALIGNED: u32 = 0x0000_0004
+pub const HT_IS_REFERENCE: u32 = 0x0000_0008
+pub const HT_IS_RESUMABLE: u32 = 0x0000_0010
+pub const HT_IS_STD_DOT_DOT: u32 = 0x0000_0040
+pub const HT_IS_BAD_ALLOC_COMPAT: u32 = 0x0000_0080
+pub const HT_IS_COMPLUS_EH: u32 = 0x8000_0000
+
+// `ThrowInfo.attributes` flags (`TI_*`).
+pub const TI_IS_CONST: u32 = 0x0000_0001
+pub const TI_IS_VOLATILE: u32 = 0x0000_0002
+pub const TI_IS_UNALIGNED: u32 = 0x0000_0004
+pub const TI_IS_PURE: u32 = 0x0000_0008
+pub const TI_IS_WINRT: u32 = 0x0000_0010
+
+// `CatchableType.properties` flags (`CT_*`).
+pub const CT_IS_SIMPLE_TYPE: u32 = 0x0000_0001
+pub const CT_BY_REFERENCE_ONLY: u32 = 0x0000_0002
+pub const CT_HAS_VIRTUAL_BASE: u32 = 0x0000_0004
+pub const CT_IS_WINRT_HANDLE: u32 = 0x0000_0008
+pub const CT_IS_STD_BAD_ALLOC: u32 = 0x0000_0010
+
+// `ESTypeList` exception-specification flag.
+pub const EST_FROM_ARRAY: u32 = 0x0000_0001
+
+// NLG notification codes passed in `R8` to Win64 FH3 cleanup/catch funclets.
+pub const NLG_CATCH_ENTER: u64 = 0x0100
+pub const NLG_DESTRUCTOR_ENTER: u64 = 0x0103
+
+/// Sentinel FH3 state indicating outside any unwindable state.
+pub const FH3_STATE_EMPTY: i32 = -1
+
+/// Sentinel stored in the Win64 stack `UnwindHelp` slot before unwinding.
+pub const FH3_STATE_UNINITIALIZED: i32 = -2
+
+// Fixed Win64 serialized record byte sizes (relative-offset ABI).
+pub const FUNC_INFO3_MIN_SIZE: u64 = 32
+pub const FUNC_INFO3_V2_SIZE: u64 = 36
+pub const FUNC_INFO3_V3_SIZE: u64 = 40
+pub const UNWIND_MAP_ENTRY3_SIZE: u64 = 8
+pub const TRY_BLOCK_MAP_ENTRY3_SIZE: u64 = 20
+pub const HANDLER_TYPE3_SIZE: u64 = 20
+pub const IP_TO_STATE_ENTRY3_SIZE: u64 = 8
+pub const ES_TYPE_LIST_SIZE: u64 = 8
+pub const PMD_SIZE: u64 = 12
+pub const THROW_INFO_SIZE: u64 = 16
+pub const CATCHABLE_TYPE_SIZE: u64 = 28
+pub const TYPE_DESCRIPTOR_NAME_OFFSET: u64 = 16
+
+priv const MAX_FH3_RECORDS: u32 = 1_048_576
+priv const MAX_CATCHABLE_TYPES: u32 = 4096
+priv const MAX_TYPE_NAME_LEN: u64 = 4096
+
+// ---------------------------------------------------------------------------
+// Decoded Win64 FH3 and C++ exception metadata records
+// ---------------------------------------------------------------------------
+
+/// Decoded Win64 MSVC `FuncInfo` (FH3, `magic` in `0x19930520..=0x19930522`).
+@derive(Copy, Default, Eq, Show)
+pub struct FuncInfo3 {
+    pub magic: u32 = 0
+    pub bbt_flags: u32 = 0
+    pub max_state: i32 = 0
+    pub disp_unwind_map: i32 = 0
+    pub n_try_blocks: u32 = 0
+    pub disp_try_block_map: i32 = 0
+    pub n_ip_map_entries: u32 = 0
+    pub disp_ip_to_state_map: i32 = 0
+    pub disp_unwind_help: i32 = 0
+    pub disp_es_type_list: i32 = 0
+    pub eh_flags: u32 = 0
+}
+
+pub fn FuncInfo3.is_ehs(fi: FuncInfo3) -> bool {
+    fi.magic >= EH_MAGIC_NUMBER3 && (fi.eh_flags & FI_EHS_FLAG) != 0u32
+}
+
+pub fn FuncInfo3.is_dynstkalign(fi: FuncInfo3) -> bool {
+    fi.magic >= EH_MAGIC_NUMBER3 && (fi.eh_flags & FI_DYNSTKALIGN_FLAG) != 0u32
+}
+
+pub fn FuncInfo3.is_noexcept(fi: FuncInfo3) -> bool {
+    fi.magic >= EH_MAGIC_NUMBER3 && (fi.eh_flags & FI_EHNOEXCEPT_FLAG) != 0u32
+}
+
+pub fn FuncInfo3.has_es_type_list(fi: FuncInfo3) -> bool {
+    fi.magic >= EH_MAGIC_NUMBER2 && fi.disp_es_type_list != 0
+}
+
+/// One Win64 FH3 `UnwindMapEntry` (8 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct UnwindMapEntry3 {
+    pub to_state: i32 = FH3_STATE_EMPTY
+    /// RVA from `image_base` to the cleanup funclet (`0` = no action).
+    pub disp_action: i32 = 0
+}
+
+/// One Win64 FH3 `TryBlockMapEntry` (20 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct TryBlockMapEntry3 {
+    pub try_low: i32 = 0
+    pub try_high: i32 = 0
+    pub catch_high: i32 = 0
+    pub n_catches: i32 = 0
+    /// RVA from `image_base` to `HandlerType3[n_catches]`.
+    pub disp_handler_array: i32 = 0
+}
+
+/// One Win64 FH3 `HandlerType` (20 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct HandlerType3 {
+    pub adjectives: u32 = 0
+    /// RVA from `image_base` to `TypeDescriptor` (`0` = catch-all).
+    pub disp_type: i32 = 0
+    /// Signed offset from establisher frame to catch-object slot (`0` = unnamed).
+    pub disp_catch_obj: i32 = 0
+    /// RVA from `image_base` to the catch funclet.
+    pub disp_of_handler: i32 = 0
+    /// Offset inside the catch funclet's frame storing the parent establisher frame.
+    pub disp_frame: u32 = 0
+}
+
+pub fn HandlerType3.is_const(h: HandlerType3) -> bool { (h.adjectives & HT_IS_CONST) != 0u32 }
+pub fn HandlerType3.is_volatile(h: HandlerType3) -> bool { (h.adjectives & HT_IS_VOLATILE) != 0u32 }
+pub fn HandlerType3.is_unaligned(h: HandlerType3) -> bool { (h.adjectives & HT_IS_UNALIGNED) != 0u32 }
+pub fn HandlerType3.is_reference(h: HandlerType3) -> bool { (h.adjectives & HT_IS_REFERENCE) != 0u32 }
+pub fn HandlerType3.is_std_dot_dot(h: HandlerType3) -> bool { (h.adjectives & HT_IS_STD_DOT_DOT) != 0u32 }
+pub fn HandlerType3.is_complus_eh(h: HandlerType3) -> bool { (h.adjectives & HT_IS_COMPLUS_EH) != 0u32 }
+pub fn HandlerType3.is_catch_all(h: HandlerType3) -> bool {
+    h.disp_type == 0 || h.is_std_dot_dot()
+}
+
+/// One Win64 FH3 `IPtoStateMapEntry` (8 bytes; `pc` is an RVA from `image_base`).
+@derive(Copy, Default, Eq, Show)
+pub struct IpToStateEntry3 {
+    pub pc: i32 = 0
+    pub state: i32 = FH3_STATE_EMPTY
+}
+
+/// Decoded Win64 `ESTypeList` (8 bytes, `magic >= 0x19930521`).
+@derive(Copy, Default, Eq, Show)
+pub struct EsTypeList {
+    pub count: i32 = 0
+    pub disp_type_array: i32 = 0
+}
+
+/// MSVC pointer-to-member / subobject displacement (`PMD`, 12 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct Pmd {
+    pub mdisp: i32 = 0
+    /// Offset of the vbtable pointer from the base object (`< 0` = no virtual base).
+    pub pdisp: i32 = -1
+    /// Offset within the vbtable of the `i32` virtual base displacement.
+    pub vdisp: i32 = 0
+}
+
+pub fn Pmd.has_vbase(p: Pmd) -> bool { p.pdisp >= 0 }
+pub fn Pmd.is_trivial(p: Pmd) -> bool { p.mdisp == 0 && p.pdisp < 0 }
+
+/// Decoded Win64 `ThrowInfo` (16 bytes; all RVAs relative to `throw_image_base`).
+@derive(Copy, Default, Eq, Show)
+pub struct ThrowInfo {
+    pub attributes: u32 = 0
+    pub pmfn_unwind: i32 = 0
+    pub p_forward_compat: i32 = 0
+    pub p_catchable_type_array: i32 = 0
+}
+
+pub fn ThrowInfo.is_const(t: ThrowInfo) -> bool { (t.attributes & TI_IS_CONST) != 0u32 }
+pub fn ThrowInfo.is_volatile(t: ThrowInfo) -> bool { (t.attributes & TI_IS_VOLATILE) != 0u32 }
+pub fn ThrowInfo.is_unaligned(t: ThrowInfo) -> bool { (t.attributes & TI_IS_UNALIGNED) != 0u32 }
+pub fn ThrowInfo.is_pure(t: ThrowInfo) -> bool { (t.attributes & TI_IS_PURE) != 0u32 }
+pub fn ThrowInfo.is_winrt(t: ThrowInfo) -> bool { (t.attributes & TI_IS_WINRT) != 0u32 }
+
+/// Decoded Win64 `CatchableType` (28 bytes; RVAs relative to `throw_image_base`).
+@derive(Copy, Default, Eq, Show)
+pub struct CatchableType {
+    pub properties: u32 = 0
+    pub p_type: i32 = 0
+    pub this_displacement: Pmd = Pmd {}
+    pub size_or_offset: i32 = 0
+    pub copy_function: i32 = 0
+}
+
+pub fn CatchableType.is_simple_type(c: CatchableType) -> bool {
+    (c.properties & CT_IS_SIMPLE_TYPE) != 0u32
+}
+
+pub fn CatchableType.by_reference_only(c: CatchableType) -> bool {
+    (c.properties & CT_BY_REFERENCE_ONLY) != 0u32
+}
+
+pub fn CatchableType.has_virtual_base(c: CatchableType) -> bool {
+    (c.properties & CT_HAS_VIRTUAL_BASE) != 0u32
+}
+
+pub fn CatchableType.is_winrt_handle(c: CatchableType) -> bool {
+    (c.properties & CT_IS_WINRT_HANDLE) != 0u32
+}
+
+pub fn CatchableType.is_std_bad_alloc(c: CatchableType) -> bool {
+    (c.properties & CT_IS_STD_BAD_ALLOC) != 0u32
+}
+
+/// Fixed 16-byte header of a Win64 `TypeDescriptor` (decorated ASCII name starts at `+0x10`).
+@derive(Copy, Default, Eq, Show)
+pub struct TypeDescriptorHeader {
+    pub p_vf_table: u64 = 0
+    pub spare: u64 = 0
+}
+
+/// One cleanup action produced by `find_unwind_actions`.
+@derive(Copy, Default, Eq, Show)
+pub struct Fh3UnwindStep {
+    pub from_state: i32 = FH3_STATE_EMPTY
+    pub to_state: i32 = FH3_STATE_EMPTY
+    /// Resolved cleanup funclet VA (`0` when `disp_action == 0`).
+    pub action_va: u64 = 0
+}
+
+/// Identifies the enclosing try block when a Win64 `RUNTIME_FUNCTION` is a catch funclet.
+@derive(Copy, Default, Eq, Show)
+pub struct Fh3EnclosingCatch {
+    pub try_block_index: u32 = 0
+    pub handler_index: u32 = 0
+    pub try_low: i32 = 0
+    pub try_high: i32 = 0
+    pub catch_high: i32 = 0
+    pub disp_frame: u32 = 0
+}
+
+/// Result of matching a single handler signature against a thrown exception's `ThrowInfo`.
+@derive(Copy, Default, Eq, Show)
+pub struct CxxTypeMatch {
+    pub is_catch_all: bool = false
+    pub has_catchable: bool = false
+    pub catchable_index: u32 = 0
+    pub catchable: CatchableType = CatchableType {}
+}
+
+/// Result of matching a try block and catch handler in FH3 or FH4.
+/// Intentionally omits `Copy` because the payload exceeds 64 bytes.
+@derive(Default, Eq, Show)
+pub struct CxxCatchMatch {
+    pub try_block_index: u32 = 0
+    pub handler_index: u32 = 0
+    pub try_low: i32 = 0
+    pub try_high: i32 = 0
+    pub catch_high: i32 = 0
+    /// Target state to unwind to before entering the handler (`try_low - 1`).
+    pub target_state: i32 = FH3_STATE_EMPTY
+    pub adjectives: u32 = 0
+    pub disp_catch_obj: i32 = 0
+    pub handler_va: u64 = 0
+    pub disp_frame: u32 = 0
+    pub type_match: CxxTypeMatch = CxxTypeMatch {}
+}
+
+// ---------------------------------------------------------------------------
+// Basic helpers
+// ---------------------------------------------------------------------------
+
+/// Resolve a signed 32-bit RVA/displacement against `base`.
+pub fn cxx_resolve_rva(base: u64, rva: i32) -> u64 {
+    add_signed_i32(base, rva)
+}
+
+/// Return `true` iff `magic` is a recognized FH3 `FuncInfo` magic (`0x19930520..=0x19930522`).
+pub fn is_valid_eh_magic(magic: u32) -> bool {
+    magic == EH_MAGIC_NUMBER1 || magic == EH_MAGIC_NUMBER2 || magic == EH_MAGIC_NUMBER3
+}
+
+/// Return `true` iff `(exc_obj_va, throw_info_va)` represents a C++ `throw;` rethrow.
+pub fn cxx_is_rethrow(exc_obj_va: u64, throw_info_va: u64) -> bool {
+    exc_obj_va == 0u64 && throw_info_va == 0u64
+}
+
+priv fn sub_one_i32(v: i32) -> i32 {
+    std.u32.wrapping_sub(v.cast_unsigned(), 1u32).cast_signed()
+}
+
+/// Apply an MSVC `PMD` (`{mdisp, pdisp, vdisp}`) subobject adjustment to `obj_va`.
+/// Returns `0` unchanged when `obj_va == 0` (null pointers convert to null).
+pub fn pmd_adjust_pointer_with(
+    obj_va: u64,
+    pmd: Pmd,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> u64 fails { EhError } {
+    if obj_va == 0u64 {
+        return 0u64
+    }
+    let res = add_signed_i32(obj_va, pmd.mdisp)
+    if pmd.pdisp >= 0 {
+        let vbptr_addr = add_signed_i32(obj_va, pmd.pdisp)
+        let vbtable = read_u64_with(vbptr_addr, read_mem)?
+        if vbtable == 0u64 {
+            fail .NullAddress
+        }
+        let vboff = read_i32_with(add_signed_i32(vbtable, pmd.vdisp), read_mem)?
+        res = add_signed_i32(res, vboff)
+        res = add_signed_i32(res, pmd.pdisp)
+    }
+    res
+}
+
+/// Apply an MSVC `PMD` subobject adjustment reading raw guest memory.
+pub fn pmd_adjust_pointer_raw(
+    obj_va: u64,
+    pmd: Pmd,
+) -> u64 needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    pmd_adjust_pointer_with(obj_va, pmd) { a, mut dst => raw_read_bytes(a, mut dst) }?
+}
+
+// ---------------------------------------------------------------------------
+// Decoders
+// ---------------------------------------------------------------------------
+
+/// Decode a Win64 FH3 `FuncInfo` at `fi_addr` via `read_mem`.
+pub fn decode_func_info3_with(
+    fi_addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> FuncInfo3 fails { EhError } {
+    require_non_null(fi_addr)?
+    let magic_and_bbt = read_u32_with(fi_addr, read_mem)?
+    let magic = magic_and_bbt & EH_MAGIC_MASK
+    let bbt_flags = magic_and_bbt >> EH_BBT_SHIFT
+    if !is_valid_eh_magic(magic) {
+        fail .InvalidArgument
+    }
+    let max_state = read_i32_with(add_u64(fi_addr, 0x04)?, read_mem)?
+    if max_state < 0 {
+        fail .OutOfBounds
+    }
+    let disp_unwind_map = read_i32_with(add_u64(fi_addr, 0x08)?, read_mem)?
+    let n_try_blocks = read_u32_with(add_u64(fi_addr, 0x0C)?, read_mem)?
+    let disp_try_block_map = read_i32_with(add_u64(fi_addr, 0x10)?, read_mem)?
+    let n_ip_map_entries = read_u32_with(add_u64(fi_addr, 0x14)?, read_mem)?
+    let disp_ip_to_state_map = read_i32_with(add_u64(fi_addr, 0x18)?, read_mem)?
+    let disp_unwind_help = read_i32_with(add_u64(fi_addr, 0x1C)?, read_mem)?
+    let disp_es_type_list: i32 = if magic >= EH_MAGIC_NUMBER2 {
+        read_i32_with(add_u64(fi_addr, 0x20)?, read_mem)?
+    } else {
+        0
+    }
+    let eh_flags: u32 = if magic >= EH_MAGIC_NUMBER3 {
+        read_u32_with(add_u64(fi_addr, 0x24)?, read_mem)?
+    } else {
+        0u32
+    }
+    FuncInfo3 {
+        magic
+        bbt_flags
+        max_state
+        disp_unwind_map
+        n_try_blocks
+        disp_try_block_map
+        n_ip_map_entries
+        disp_ip_to_state_map
+        disp_unwind_help
+        disp_es_type_list
+        eh_flags
+    }
+}
+
+/// Decode a Win64 FH3 `FuncInfo` from raw guest memory.
+pub fn decode_func_info3_raw(
+    fi_addr: u64,
+) -> FuncInfo3 needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    decode_func_info3_with(fi_addr) { a, mut dst => raw_read_bytes(a, mut dst) }?
+}
+
+/// Decode `fi.max_state` `UnwindMapEntry3` records for `fi`.
+pub fn decode_unwind_map3_with(
+    fi: FuncInfo3,
+    image_base: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Vec<UnwindMapEntry3> fails { EhError } {
+    if fi.max_state <= 0 || fi.disp_unwind_map == 0 {
+        return []
+    }
+    let count = fi.max_state.cast_unsigned()
+    if count > MAX_FH3_RECORDS {
+        fail .OutOfBounds
+    }
+    let base = add_signed_i32(image_base, fi.disp_unwind_map)
+    let count64 = count.to_u64()
+    let out: Vec<UnwindMapEntry3> = Vec.with_capacity(std.num.min(count64, 256))
+    for i in 0u64..count64 {
+        let p = add_u64(base, i * UNWIND_MAP_ENTRY3_SIZE)?
+        let to_state = read_i32_with(p, read_mem)?
+        let disp_action = read_i32_with(add_u64(p, 4)?, read_mem)?
+        out.push(UnwindMapEntry3 { to_state, disp_action })
+    }
+    out
+}
+
+/// Decode `fi.max_state` `UnwindMapEntry3` records from raw guest memory.
+pub fn decode_unwind_map3_raw(
+    fi: FuncInfo3,
+    image_base: u64,
+) -> Vec<UnwindMapEntry3> needs { port_guest_mem.GuestMemSys } fails { EhError } {
+    decode_unwind_map3_with(fi, image_base) { a, mut dst => raw_read_bytes(a, mut dst) }?
+}
+
+/// Decode `fi.n_try_blocks` `TryBlockMapEntry3` records for `fi`.
+pub fn decode_try_block_map3_with(
+    fi: FuncInfo3,
+    image_base: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Vec<TryBlockMapEntry3> fails { EhError } {
+    if fi.n_try_blocks == 0u32 || fi.disp_try_block_map == 0 {
+        return []
+    }
+    if fi.n_try_blocks > MAX_FH3_RECORDS {
+        fail .OutOfBounds
+    }
+    let base = add_signed_i32(image_base, fi.disp_try_block_map)
+    let count64 = fi.n_try_blocks.to_u64()
+    let out: Vec<TryBlockMapEntry3> = Vec.with_capacity(std.num.min(count64, 256))
+    for i in 0u64..count64 {
+        let p = add_u64(base, i * TRY_BLOCK_MAP_ENTRY3_SIZE)?
+        let try_low = read_i32_with(p, read_mem)?
+        let try_high = read_i32_with(add_u64(p, 0x04)?, read_mem)?
+        let catch_high = read_i32_with(add_u64(p, 0x08)?, read_mem)?
+        let n_catches = read_i32_with(add_u64(p, 0x0C)?, read_mem)?
+        let disp_handler_array = read_i32_with(add_u64(p, 0x10)?, read_mem)?
+        out.push(TryBlockMapEntry3 {
+            try_low
+            try_high
+            catch_high
+            n_catches
+            disp_handler_array
+        })
+    }
+    out
+}
+
+/// Decode `n_catches` `HandlerType3` records at `array_addr` via `read_mem`.
+pub fn decode_handler_array3_with(
+    array_addr: u64,
+    n_catches: i32,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Vec<HandlerType3> fails { EhError } {
+    if n_catches <= 0 {
+        return []
+    }
+    let count = n_catches.cast_unsigned()
+    if count > MAX_FH3_RECORDS {
+        fail .OutOfBounds
+    }
+    require_non_null(array_addr)?
+    let count64 = count.to_u64()
+    let out: Vec<HandlerType3> = Vec.with_capacity(std.num.min(count64, 256))
+    for i in 0u64..count64 {
+        let p = add_u64(array_addr, i * HANDLER_TYPE3_SIZE)?
+        let adjectives = read_u32_with(p, read_mem)?
+        let disp_type = read_i32_with(add_u64(p, 0x04)?, read_mem)?
+        let disp_catch_obj = read_i32_with(add_u64(p, 0x08)?, read_mem)?
+        let disp_of_handler = read_i32_with(add_u64(p, 0x0C)?, read_mem)?
+        let disp_frame = read_u32_with(add_u64(p, 0x10)?, read_mem)?
+        out.push(HandlerType3 {
+            adjectives
+            disp_type
+            disp_catch_obj
+            disp_of_handler
+            disp_frame
+        })
+    }
+    out
+}
+
+/// Decode `fi.n_ip_map_entries` `IpToStateEntry3` records for `fi`.
+pub fn decode_ip_to_state_map3_with(
+    fi: FuncInfo3,
+    image_base: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Vec<IpToStateEntry3> fails { EhError } {
+    if fi.n_ip_map_entries == 0u32 || fi.disp_ip_to_state_map == 0 {
+        return []
+    }
+    if fi.n_ip_map_entries > MAX_FH3_RECORDS {
+        fail .OutOfBounds
+    }
+    let base = add_signed_i32(image_base, fi.disp_ip_to_state_map)
+    let count64 = fi.n_ip_map_entries.to_u64()
+    let out: Vec<IpToStateEntry3> = Vec.with_capacity(std.num.min(count64, 256))
+    for i in 0u64..count64 {
+        let p = add_u64(base, i * IP_TO_STATE_ENTRY3_SIZE)?
+        let pc = read_i32_with(p, read_mem)?
+        let state = read_i32_with(add_u64(p, 4)?, read_mem)?
+        out.push(IpToStateEntry3 { pc, state })
+    }
+    out
+}
+
+/// Decode a Win64 `ESTypeList` at `addr` via `read_mem`.
+pub fn decode_es_type_list_with(
+    addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> EsTypeList fails { EhError } {
+    require_non_null(addr)?
+    let count = read_i32_with(addr, read_mem)?
+    let disp_type_array = read_i32_with(add_u64(addr, 4)?, read_mem)?
+    EsTypeList { count, disp_type_array }
+}
+
+/// Decode a Win64 `ThrowInfo` (16 bytes) at `addr` via `read_mem`.
+pub fn decode_throw_info_with(
+    addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> ThrowInfo fails { EhError } {
+    require_non_null(addr)?
+    ThrowInfo {
+        attributes: read_u32_with(addr, read_mem)?
+        pmfn_unwind: read_i32_with(add_u64(addr, 0x04)?, read_mem)?
+        p_forward_compat: read_i32_with(add_u64(addr, 0x08)?, read_mem)?
+        p_catchable_type_array: read_i32_with(add_u64(addr, 0x0C)?, read_mem)?
+    }
+}
+
+/// Decode a Win64 `CatchableTypeArray`'s RVA entries at `cta_addr` via `read_mem`.
+pub fn decode_catchable_type_rvas_with(
+    cta_addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Vec<i32> fails { EhError } {
+    require_non_null(cta_addr)?
+    let raw_count = read_i32_with(cta_addr, read_mem)?
+    if raw_count <= 0 {
+        return []
+    }
+    let count = raw_count.cast_unsigned()
+    if count > MAX_CATCHABLE_TYPES {
+        fail .OutOfBounds
+    }
+    let count64 = count.to_u64()
+    let out: Vec<i32> = Vec.with_capacity(std.num.min(count64, 64))
+    let base = add_u64(cta_addr, 4)?
+    for i in 0u64..count64 {
+        out.push(read_i32_with(add_u64(base, i * 4)?, read_mem)?)
+    }
+    out
+}
+
+/// Decode a Win64 `CatchableType` (28 bytes) at `ct_addr` via `read_mem`.
+pub fn decode_catchable_type_with(
+    ct_addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> CatchableType fails { EhError } {
+    require_non_null(ct_addr)?
+    let properties = read_u32_with(ct_addr, read_mem)?
+    let p_type = read_i32_with(add_u64(ct_addr, 0x04)?, read_mem)?
+    let mdisp = read_i32_with(add_u64(ct_addr, 0x08)?, read_mem)?
+    let pdisp = read_i32_with(add_u64(ct_addr, 0x0C)?, read_mem)?
+    let vdisp = read_i32_with(add_u64(ct_addr, 0x10)?, read_mem)?
+    let size_or_offset = read_i32_with(add_u64(ct_addr, 0x14)?, read_mem)?
+    let copy_function = read_i32_with(add_u64(ct_addr, 0x18)?, read_mem)?
+    CatchableType {
+        properties
+        p_type
+        this_displacement: Pmd { mdisp, pdisp, vdisp }
+        size_or_offset
+        copy_function
+    }
+}
+
+/// Decode the 16-byte header of a Win64 `TypeDescriptor` at `td_addr`.
+pub fn decode_type_descriptor_header_with(
+    td_addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> TypeDescriptorHeader fails { EhError } {
+    require_non_null(td_addr)?
+    TypeDescriptorHeader {
+        p_vf_table: read_u64_with(td_addr, read_mem)?
+        spare: read_u64_with(add_u64(td_addr, 0x08)?, read_mem)?
+    }
+}
+
+/// Read the NUL-terminated decorated ASCII name of a Win64 `TypeDescriptor` (`td_addr + 0x10`).
+pub fn read_type_descriptor_name_with(
+    td_addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Vec<u8> fails { EhError } {
+    require_non_null(td_addr)?
+    let start = add_u64(td_addr, TYPE_DESCRIPTOR_NAME_OFFSET)?
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < MAX_TYPE_NAME_LEN {
+        let b = read_u8_with(add_u64(start, i)?, read_mem)?
+        if b == 0u8 {
+            return out
+        }
+        out.push(b)
+        i += 1u64
+    }
+    fail .OutOfBounds
+}
+
+/// Return `true` iff the Win64 `TypeDescriptor` at `td_addr` has an empty name (`""`).
+pub fn type_descriptor_is_empty_with(
+    td_addr: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> bool fails { EhError } {
+    require_non_null(td_addr)?
+    let first = read_u8_with(add_u64(td_addr, TYPE_DESCRIPTOR_NAME_OFFSET)?, read_mem)?
+    first == 0u8
+}
+
+/// Return `true` iff two Win64 `TypeDescriptor`s share the same address or exact decorated name.
+pub fn type_descriptor_eq_with(
+    lhs_td: u64,
+    rhs_td: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> bool fails { EhError } {
+    if lhs_td == 0u64 || rhs_td == 0u64 {
+        return false
+    }
+    if lhs_td == rhs_td {
+        return true
+    }
+    let lp = add_u64(lhs_td, TYPE_DESCRIPTOR_NAME_OFFSET)?
+    let rp = add_u64(rhs_td, TYPE_DESCRIPTOR_NAME_OFFSET)?
+    let i: u64 = 0u64
+    while i < MAX_TYPE_NAME_LEN {
+        let lb = read_u8_with(add_u64(lp, i)?, read_mem)?
+        let rb = read_u8_with(add_u64(rp, i)?, read_mem)?
+        if lb != rb {
+            return false
+        }
+        if lb == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// IP-to-state lookup, unwind actions, and catch-funclet discovery
+// ---------------------------------------------------------------------------
+
+/// Look up the FH3 state for `ip` against decoded `IPtoStateMapEntry` rows
+/// (`entry.pc` is a signed RVA relative to `image_base`).
+pub fn ip_to_state(entries: [IpToStateEntry3], image_base: u64, ip: u64) -> i32 {
+    if entries.is_empty() {
+        return FH3_STATE_EMPTY
+    }
+    let prev = FH3_STATE_EMPTY
+    for i in 0u64..entries.len() {
+        let edge = add_signed_i32(image_base, entries[i].pc)
+        if ip < edge {
+            return if i == 0u64 { FH3_STATE_EMPTY } else { prev }
+        }
+        prev = entries[i].state
+    }
+    prev
+}
+
+/// Evaluate the FH3 IP-to-state map of `fi` directly through `read_mem`.
+pub fn ip_to_state_with(
+    fi: FuncInfo3,
+    image_base: u64,
+    ip: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> i32 fails { EhError } {
+    if fi.n_ip_map_entries == 0u32 || fi.disp_ip_to_state_map == 0 {
+        return FH3_STATE_EMPTY
+    }
+    if fi.n_ip_map_entries > MAX_FH3_RECORDS {
+        fail .OutOfBounds
+    }
+    let base = add_signed_i32(image_base, fi.disp_ip_to_state_map)
+    let count64 = fi.n_ip_map_entries.to_u64()
+    let prev = FH3_STATE_EMPTY
+    for i in 0u64..count64 {
+        let p = add_u64(base, i * IP_TO_STATE_ENTRY3_SIZE)?
+        let pc_rva = read_i32_with(p, read_mem)?
+        let edge = add_signed_i32(image_base, pc_rva)
+        if ip < edge {
+            return if i == 0u64 { FH3_STATE_EMPTY } else { prev }
+        }
+        prev = read_i32_with(add_u64(p, 4)?, read_mem)?
+    }
+    prev
+}
+
+/// Collect ordered FH3 unwind actions walking from `cur_state` down to
+/// `target_state` (exclusive). Rejects out-of-range states and non-decreasing
+/// `to_state` links (cycles).
+pub fn find_unwind_actions(
+    entries: [UnwindMapEntry3],
+    image_base: u64,
+    cur_state: i32,
+    target_state: i32,
+) -> Vec<Fh3UnwindStep> fails { EhError } {
+    let out: Vec<Fh3UnwindStep> = []
+    let cur = cur_state
+    let len = entries.len()
+    let steps: u64 = 0u64
+    while cur > target_state {
+        if cur < 0 {
+            break
+        }
+        let idx = cur.cast_unsigned().to_u64()
+        if idx >= len {
+            fail .OutOfBounds
+        }
+        let entry = entries[idx]
+        if entry.to_state >= cur {
+            fail .ChainCycle
+        }
+        let action_va = if entry.disp_action != 0 {
+            add_signed_i32(image_base, entry.disp_action)
+        } else {
+            0u64
+        }
+        out.push(Fh3UnwindStep {
+            from_state: cur
+            to_state: entry.to_state
+            action_va
+        })
+        cur = entry.to_state
+        steps += 1u64
+        if steps > len {
+            fail .ChainCycle
+        }
+    }
+    out
+}
+
+/// Execute FH3 unwind actions from `cur_state` down to `target_state` via
+/// `GuestDispatch`, updating `scope_index = (to_state + 2)` before each call.
+/// Returns the final reached state.
+pub fn fh3_unwind_to_state_dispatch(
+    entries: [UnwindMapEntry3],
+    image_base: u64,
+    primary_establisher: u64,
+    cur_state: i32,
+    target_state: i32,
+    unwind_help_va: u64,
+    mut scope_index: u32,
+) -> i32 needs { GuestDispatch, port_guest_mem.GuestMemSys } fails { EhError } {
+    let steps = find_unwind_actions(entries, image_base, cur_state, target_state)?
+    let final_state = cur_state
+    for step in steps {
+        final_state = step.to_state
+        scope_index = std.u32.wrapping_add(step.to_state.cast_unsigned(), 2u32)
+        if unwind_help_va != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(
+                unwind_help_va,
+                step.to_state.to_i64().cast_unsigned(),
+            )
+        }
+        if step.action_va != 0u64 {
+            let _ = GuestDispatch.call_guest4(
+                step.action_va,
+                step.action_va,
+                primary_establisher,
+                NLG_DESTRUCTOR_ENTER,
+                0u64,
+            )?
+        }
+    }
+    final_state
+}
+
+/// If `fn_begin_rva` is the entry RVA of a catch funclet declared in `fi`,
+/// return the enclosing try block / handler descriptor.
+pub fn fh3_find_enclosing_catch_with(
+    fi: FuncInfo3,
+    image_base: u64,
+    fn_begin_rva: u32,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Option<Fh3EnclosingCatch> fails { EhError } {
+    if fn_begin_rva == 0u32 || fi.n_try_blocks == 0u32 || fi.disp_try_block_map == 0 {
+        return .None
+    }
+    let try_blocks = decode_try_block_map3_with(fi, image_base, read_mem)?
+    let target_va = add_u64(image_base, fn_begin_rva.to_u64())?
+    for ti in 0u64..try_blocks.len() {
+        let tb = try_blocks[ti]
+        if tb.n_catches <= 0 || tb.disp_handler_array == 0 {
+            continue
+        }
+        let h_addr = add_signed_i32(image_base, tb.disp_handler_array)
+        let handlers = decode_handler_array3_with(h_addr, tb.n_catches, read_mem)?
+        for hi in 0u64..handlers.len() {
+            let h = handlers[hi]
+            if h.disp_of_handler != 0 && add_signed_i32(image_base, h.disp_of_handler) == target_va {
+                return .Some(Fh3EnclosingCatch {
+                    try_block_index: ti.to_u32()
+                    handler_index: hi.to_u32()
+                    try_low: tb.try_low
+                    try_high: tb.try_high
+                    catch_high: tb.catch_high
+                    disp_frame: h.disp_frame
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve the primary parent establisher frame for a catch funclet (when
+/// `enclosing` is `.Some` with a non-zero `disp_frame`, loads
+/// `*(u64*)(establisher_frame + disp_frame)`).
+pub fn fh3_primary_frame_with(
+    establisher_frame: u64,
+    enclosing: Option<Fh3EnclosingCatch>,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> u64 fails { EhError } {
+    let .Some(enc) = enclosing else {
+        return establisher_frame
+    }
+    if establisher_frame == 0u64 {
+        return 0u64
+    }
+    let slot = add_u64(establisher_frame, enc.disp_frame.to_u64())?
+    let parent = read_u64_with(slot, read_mem)?
+    if parent != 0u64 { parent } else { establisher_frame }
+}
+
+// ---------------------------------------------------------------------------
+// Shared `ThrowInfo` <-> `HandlerType` matcher (FH3 & FH4)
+// ---------------------------------------------------------------------------
+
+/// Match one `(adjectives, disp_type)` catch clause against one `CatchableType`
+/// under `throw_info`.
+pub fn cxx_match_catchable_with(
+    adjectives: u32,
+    disp_type: i32,
+    handler_image_base: u64,
+    throw_info: ThrowInfo,
+    catchable: CatchableType,
+    throw_image_base: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> bool fails { EhError } {
+    if disp_type == 0 || (adjectives & HT_IS_STD_DOT_DOT) != 0u32 {
+        return true
+    }
+    let ht_td = add_signed_i32(handler_image_base, disp_type)
+    if type_descriptor_is_empty_with(ht_td, read_mem)? {
+        return true
+    }
+    if (adjectives & HT_IS_COMPLUS_EH) != 0u32
+        && !throw_info.is_pure()
+        && !throw_info.is_winrt()
+    {
+        return false
+    }
+    if throw_info.is_pure() && (adjectives & HT_IS_COMPLUS_EH) == 0u32 {
+        return false
+    }
+    if catchable.is_winrt_handle() && !throw_info.is_winrt() {
+        return false
+    }
+    if catchable.p_type == 0 || throw_image_base == 0u64 {
+        return false
+    }
+    let ct_td = add_signed_i32(throw_image_base, catchable.p_type)
+    if !type_descriptor_eq_with(ht_td, ct_td, read_mem)? {
+        return false
+    }
+    if catchable.by_reference_only() && (adjectives & HT_IS_REFERENCE) == 0u32 {
+        return false
+    }
+    if throw_info.is_const() && (adjectives & HT_IS_CONST) == 0u32 {
+        return false
+    }
+    if throw_info.is_volatile() && (adjectives & HT_IS_VOLATILE) == 0u32 {
+        return false
+    }
+    if throw_info.is_unaligned() && (adjectives & HT_IS_UNALIGNED) == 0u32 {
+        return false
+    }
+    true
+}
+
+/// Selector for how `cxx_match_handler_with` treats the incoming exception.
+@derive(Copy, Eq, Show)
+pub enum CxxMatchMode {
+    /// Standard MSVC C++ exception (`0xE06D7363`) with typed + `catch (...)` matching.
+    Cxx
+    /// Non-C++ (SEH) exception where `catch (...)` is permitted (`/EHa`, no `FI_EHS_FLAG`).
+    NonCxxAllowSeh
+    /// Non-C++ (SEH) exception where `catch (...)` is forbidden (`/EHs`, `FI_EHS_FLAG` set).
+    NonCxxDisallowSeh
+}
+
+/// Build the `CxxMatchMode` for `(is_cxx_exception, is_ehs)`.
+priv fn cxx_match_mode(is_cxx_exception: bool, is_ehs: bool) -> CxxMatchMode {
+    if is_cxx_exception {
+        .Cxx
+    } else if is_ehs {
+        .NonCxxDisallowSeh
+    } else {
+        .NonCxxAllowSeh
+    }
+}
+
+/// Match a single catch handler (`adjectives`, `disp_type`, `handler_image_base`)
+/// against a thrown C++ exception (`throw_info_va`, `throw_image_base`).
+/// Shared by both FH3 and FH4.
+pub fn cxx_match_handler_with(
+    adjectives: u32,
+    disp_type: i32,
+    handler_image_base: u64,
+    mode: CxxMatchMode,
+    throw_info_va: u64,
+    throw_image_base: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Option<CxxTypeMatch> fails { EhError } {
+    let is_ellipsis = disp_type == 0
+        || (adjectives & HT_IS_STD_DOT_DOT) != 0u32
+        || (handler_image_base != 0u64
+            && type_descriptor_is_empty_with(add_signed_i32(handler_image_base, disp_type), read_mem)?)
+    if is_ellipsis {
+        match mode {
+            .NonCxxDisallowSeh => return .None
+            .NonCxxAllowSeh => if (adjectives & HT_IS_COMPLUS_EH) != 0u32 { return .None }
+            .Cxx => {}
+        }
+        return .Some(CxxTypeMatch {
+            is_catch_all: true
+            has_catchable: false
+            catchable_index: 0u32
+            catchable: CatchableType {}
+        })
+    }
+    if !(mode is .Cxx) || throw_info_va == 0u64 || throw_image_base == 0u64 {
+        return .None
+    }
+    let ti = decode_throw_info_with(throw_info_va, read_mem)?
+    if ti.p_catchable_type_array == 0 {
+        return .None
+    }
+    let cta_addr = add_signed_i32(throw_image_base, ti.p_catchable_type_array)
+    let rvas = decode_catchable_type_rvas_with(cta_addr, read_mem)?
+    for ci in 0u64..rvas.len() {
+        let ct_rva = rvas[ci]
+        if ct_rva == 0 {
+            continue
+        }
+        let ct = decode_catchable_type_with(add_signed_i32(throw_image_base, ct_rva), read_mem)?
+        if cxx_match_catchable_with(
+            adjectives,
+            disp_type,
+            handler_image_base,
+            ti,
+            ct,
+            throw_image_base,
+            read_mem,
+        )? {
+            return .Some(CxxTypeMatch {
+                is_catch_all: false
+                has_catchable: true
+                catchable_index: ci.to_u32()
+                catchable: ct
+            })
+        }
+    }
+    .None
+}
+
+/// Return `true` iff `fi`'s `ESTypeList` permits the thrown exception (always
+/// `true` when `fi` has no `ESTypeList`).
+pub fn fh3_es_type_list_allows_with(
+    fi: FuncInfo3,
+    handler_image_base: u64,
+    throw_info_va: u64,
+    throw_image_base: u64,
+    flags: u32,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> bool fails { EhError } {
+    if !fi.has_es_type_list() {
+        return true
+    }
+    let es_addr = add_signed_i32(handler_image_base, fi.disp_es_type_list)
+    let es = decode_es_type_list_with(es_addr, read_mem)?
+    let from_array = (flags & EST_FROM_ARRAY) != 0u32
+    let eff_count = if from_array && es.count < 0 { 0 } else { es.count }
+    if eff_count <= 0 || es.disp_type_array == 0 {
+        return false
+    }
+    let arr_addr = add_signed_i32(handler_image_base, es.disp_type_array)
+    let handlers = decode_handler_array3_with(arr_addr, eff_count, read_mem)?
+    for h in handlers {
+        if cxx_match_handler_with(
+            h.adjectives,
+            h.disp_type,
+            handler_image_base,
+            .Cxx,
+            throw_info_va,
+            throw_image_base,
+            read_mem,
+        )?.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Search `fi`'s `TryBlockMap` for the first matching handler covering `cur_state`,
+/// optionally restricted to try blocks strictly nested inside `enclosing` (when
+/// searching inside a Win64 catch funclet).
+pub fn find_matching_handler_in_range_with(
+    fi: FuncInfo3,
+    handler_image_base: u64,
+    cur_state: i32,
+    enclosing: Option<Fh3EnclosingCatch>,
+    is_cxx_exception: bool,
+    exc_obj_va: u64,
+    throw_info_va: u64,
+    throw_image_base: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Option<CxxCatchMatch> fails { EhError } {
+    if cur_state < 0 || fi.n_try_blocks == 0u32 || fi.disp_try_block_map == 0 {
+        return .None
+    }
+    // Unresolved rethrow has no throw metadata; caller must resolve it first.
+    let eff_throw_info = if is_cxx_exception && cxx_is_rethrow(exc_obj_va, throw_info_va) {
+        0u64
+    } else {
+        throw_info_va
+    }
+    let mode = cxx_match_mode(is_cxx_exception, fi.is_ehs())
+    let try_blocks = decode_try_block_map3_with(fi, handler_image_base, read_mem)?
+    for ti in 0u64..try_blocks.len() {
+        let tb = try_blocks[ti]
+        if enclosing is .Some(enc) {
+            if tb.try_low <= enc.try_high || tb.catch_high > enc.catch_high {
+                continue
+            }
+        }
+        if cur_state < tb.try_low || cur_state > tb.try_high {
+            continue
+        }
+        if tb.n_catches <= 0 || tb.disp_handler_array == 0 {
+            continue
+        }
+        let h_addr = add_signed_i32(handler_image_base, tb.disp_handler_array)
+        let handlers = decode_handler_array3_with(h_addr, tb.n_catches, read_mem)?
+        for hi in 0u64..handlers.len() {
+            let h = handlers[hi]
+            if h.disp_of_handler == 0 {
+                continue
+            }
+            if cxx_match_handler_with(
+                h.adjectives,
+                h.disp_type,
+                handler_image_base,
+                mode,
+                eff_throw_info,
+                throw_image_base,
+                read_mem,
+            )? is .Some(tm) {
+                return .Some(CxxCatchMatch {
+                    try_block_index: ti.to_u32()
+                    handler_index: hi.to_u32()
+                    try_low: tb.try_low
+                    try_high: tb.try_high
+                    catch_high: tb.catch_high
+                    target_state: sub_one_i32(tb.try_low)
+                    adjectives: h.adjectives
+                    disp_catch_obj: h.disp_catch_obj
+                    handler_va: add_signed_i32(handler_image_base, h.disp_of_handler)
+                    disp_frame: h.disp_frame
+                    type_match: tm
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Search `fi`'s `TryBlockMap` for the first matching handler covering `cur_state`.
+pub fn find_matching_handler(
+    fi: FuncInfo3,
+    handler_image_base: u64,
+    cur_state: i32,
+    is_cxx_exception: bool,
+    exc_obj_va: u64,
+    throw_info_va: u64,
+    throw_image_base: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Option<CxxCatchMatch> fails { EhError } {
+    find_matching_handler_in_range_with(
+        fi,
+        handler_image_base,
+        cur_state,
+        .None,
+        is_cxx_exception,
+        exc_obj_va,
+        throw_info_va,
+        throw_image_base,
+        read_mem,
+    )?
+}
+
+/// Search an FH4 `FuncInfo4`'s `TryBlockMap4` for the first matching handler
+/// (both `catch (...)` and typed catches via the shared `cxx_match_handler_with`).
+pub fn fh4_find_matching_handler_with(
+    fi: FuncInfo4,
+    handler_image_base: u64,
+    fn_begin_rva: u32,
+    cur_state: i32,
+    is_cxx_exception: bool,
+    exc_obj_va: u64,
+    throw_info_va: u64,
+    throw_image_base: u64,
+    read_mem: (u64, mut [u8]) -> bool,
+) -> Option<CxxCatchMatch> fails { EhError } {
+    if cur_state < 0 || !fi.has_try_block_map() || fi.disp_try_block_map == 0 {
+        return .None
+    }
+    let eff_throw_info = if is_cxx_exception && cxx_is_rethrow(exc_obj_va, throw_info_va) {
+        0u64
+    } else {
+        throw_info_va
+    }
+    let mode = cxx_match_mode(is_cxx_exception, fi.is_ehs())
+    let tb_addr = add_signed_i32(handler_image_base, fi.disp_try_block_map)
+    let try_blocks = decode_try_block_map4_with(tb_addr, read_mem)?
+    for ti in 0u64..try_blocks.len() {
+        let tb = try_blocks[ti]
+        if cur_state < tb.try_low || cur_state > tb.try_high || tb.disp_handler_array == 0 {
+            continue
+        }
+        let h_addr = add_signed_i32(handler_image_base, tb.disp_handler_array)
+        let handlers = decode_handler_map4_with(h_addr, fn_begin_rva, read_mem)?
+        for hi in 0u64..handlers.len() {
+            let h = handlers[hi]
+            if h.disp_of_handler == 0 {
+                continue
+            }
+            if cxx_match_handler_with(
+                h.adjectives,
+                h.disp_type,
+                handler_image_base,
+                mode,
+                eff_throw_info,
+                throw_image_base,
+                read_mem,
+            )? is .Some(tm) {
+                return .Some(CxxCatchMatch {
+                    try_block_index: ti.to_u32()
+                    handler_index: hi.to_u32()
+                    try_low: tb.try_low
+                    try_high: tb.try_high
+                    catch_high: tb.catch_high
+                    target_state: sub_one_i32(tb.try_low)
+                    adjectives: h.adjectives
+                    disp_catch_obj: h.disp_catch_obj.cast_signed()
+                    handler_va: add_signed_i32(handler_image_base, h.disp_of_handler)
+                    disp_frame: fi.disp_frame
+                    type_match: tm
+                })
+            }
+        }
+    }
+    .None
+}

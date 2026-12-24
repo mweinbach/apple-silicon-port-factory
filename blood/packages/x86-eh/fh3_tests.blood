@@ -1,0 +1,370 @@
+namespace x86_eh
+
+priv fn fh3_put_i32(mut dst: [u8], off: u64, v: i32) {
+    put_u32(mut dst, off, v.cast_unsigned())
+}
+
+priv fn fh3_put_cstr(mut dst: [u8], off: u64, text: str) {
+    let raw = std.bytes.of_str(text)
+    for i in 0u64..raw.len() {
+        dst[off + i] = raw[i]
+    }
+    dst[off + raw.len()] = 0u8
+}
+
+priv fn fh3_put_td(mut dst: [u8], off: u64, vft: u64, name: str) {
+    put_u64(mut dst, off + 0x00, vft)
+    put_u64(mut dst, off + 0x08, 0u64)
+    fh3_put_cstr(mut dst, off + 0x10, name)
+}
+
+priv fn fh3_put_ct(
+    mut dst: [u8],
+    off: u64,
+    props: u32,
+    p_type: i32,
+    mdisp: i32,
+    pdisp: i32,
+    vdisp: i32,
+    size: i32,
+    copy_fn: i32,
+) {
+    put_u32(mut dst, off + 0x00, props)
+    fh3_put_i32(mut dst, off + 0x04, p_type)
+    fh3_put_i32(mut dst, off + 0x08, mdisp)
+    fh3_put_i32(mut dst, off + 0x0C, pdisp)
+    fh3_put_i32(mut dst, off + 0x10, vdisp)
+    fh3_put_i32(mut dst, off + 0x14, size)
+    fh3_put_i32(mut dst, off + 0x18, copy_fn)
+}
+
+priv fn fh3_put_ht(
+    mut dst: [u8],
+    off: u64,
+    adj: u32,
+    disp_type: i32,
+    disp_catch: i32,
+    disp_handler: i32,
+    disp_frame: u32,
+) {
+    put_u32(mut dst, off + 0x00, adj)
+    fh3_put_i32(mut dst, off + 0x04, disp_type)
+    fh3_put_i32(mut dst, off + 0x08, disp_catch)
+    fh3_put_i32(mut dst, off + 0x0C, disp_handler)
+    put_u32(mut dst, off + 0x10, disp_frame)
+}
+
+priv layer Fh3RecDispatch(log_va: u64): GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(target_va: u64, rcx: u64, rdx: u64, r8: u64, _r9: u64) -> u64 fails { EhError } {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        let slot = log_va + 0x10 + count * 0x20
+        port_guest_mem.GuestMemSys.wr_u64(slot + 0x00, target_va)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 0x08, rcx)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 0x10, rdx)
+        port_guest_mem.GuestMemSys.wr_u64(slot + 0x18, r8)
+        port_guest_mem.GuestMemSys.wr_u64(log_va, count + 1u64)
+        0u64
+    }
+
+    fn is_executable_guest(_addr: u64) -> bool { true }
+}
+
+test "fh3 decode FuncInfo3 magics and validation" {
+    let base = 0x1_4000_0000u64
+    let mem: [u8; 256] = [0u8; 256]
+    // Place at odd offset `3` to confirm unaligned-safe decoding.
+    let off = 3u64
+    let bbt = 5u32 << EH_BBT_SHIFT
+    put_u32(mut mem, off + 0x00, EH_MAGIC_NUMBER1 | bbt)
+    fh3_put_i32(mut mem, off + 0x04, 3)
+    fh3_put_i32(mut mem, off + 0x08, 0x100)
+    put_u32(mut mem, off + 0x0C, 1u32)
+    fh3_put_i32(mut mem, off + 0x10, 0x200)
+    put_u32(mut mem, off + 0x14, 2u32)
+    fh3_put_i32(mut mem, off + 0x18, 0x300)
+    fh3_put_i32(mut mem, off + 0x1C, 0x40)
+    fh3_put_i32(mut mem, off + 0x20, 0x999)
+    put_u32(mut mem, off + 0x24, FI_EHS_FLAG | FI_EHNOEXCEPT_FLAG)
+
+    let spans = [MappedSpan { base, data: mem }]
+    let fi1 = decode_func_info3_with(base + off) { a, mut dst => read_from_spans(spans, a, mut dst) }?
+    assert fi1.magic == EH_MAGIC_NUMBER1
+    assert fi1.bbt_flags == 5u32
+    assert fi1.max_state == 3
+    assert fi1.disp_unwind_map == 0x100
+    assert fi1.n_try_blocks == 1u32
+    assert fi1.disp_try_block_map == 0x200
+    assert fi1.n_ip_map_entries == 2u32
+    assert fi1.disp_ip_to_state_map == 0x300
+    assert fi1.disp_unwind_help == 0x40
+    assert fi1.disp_es_type_list == 0
+    assert fi1.eh_flags == 0u32
+    assert !fi1.has_es_type_list() && !fi1.is_ehs() && !fi1.is_noexcept()
+
+    // Magic 2 enables `disp_es_type_list` only.
+    put_u32(mut mem, off + 0x00, EH_MAGIC_NUMBER2)
+    let spans2 = [MappedSpan { base, data: mem }]
+    let fi2 = decode_func_info3_with(base + off) { a, mut dst => read_from_spans(spans2, a, mut dst) }?
+    assert fi2.magic == EH_MAGIC_NUMBER2
+    assert fi2.has_es_type_list() && fi2.disp_es_type_list == 0x999
+    assert !fi2.is_ehs() && !fi2.is_noexcept()
+
+    // Magic 3 enables both `disp_es_type_list` and `eh_flags`.
+    put_u32(mut mem, off + 0x00, EH_MAGIC_NUMBER3)
+    let spans3 = [MappedSpan { base, data: mem }]
+    let fi3 = decode_func_info3_with(base + off) { a, mut dst => read_from_spans(spans3, a, mut dst) }?
+    assert fi3.magic == EH_MAGIC_NUMBER3
+    assert fi3.has_es_type_list() && fi3.is_ehs() && fi3.is_noexcept()
+    assert !fi3.is_dynstkalign()
+
+    // Invalid magic, null address, and negative `max_state` fail cleanly.
+    assert_eh_err(try decode_func_info3_with(0u64) { a, mut dst => read_from_spans(spans3, a, mut dst) }, .NullAddress)
+    put_u32(mut mem, off + 0x00, 0x1993_0519u32)
+    let spans_bad = [MappedSpan { base, data: mem }]
+    assert_eh_err(try decode_func_info3_with(base + off) { a, mut dst => read_from_spans(spans_bad, a, mut dst) }, .InvalidArgument)
+    put_u32(mut mem, off + 0x00, EH_MAGIC_NUMBER3)
+    fh3_put_i32(mut mem, off + 0x04, -1)
+    let spans_neg = [MappedSpan { base, data: mem }]
+    assert_eh_err(try decode_func_info3_with(base + off) { a, mut dst => read_from_spans(spans_neg, a, mut dst) }, .OutOfBounds)
+}
+
+test "fh3 ip_to_state, unwind actions, cycle guard, and PMD adjustment" {
+    let base = 0x2_0000_0000u64
+    let entries: [IpToStateEntry3; 3] = [
+        IpToStateEntry3 { pc: 0x100, state: 0 },
+        IpToStateEntry3 { pc: 0x120, state: 1 },
+        IpToStateEntry3 { pc: 0x150, state: -1 },
+    ]
+    assert ip_to_state([], base, base + 0x100) == FH3_STATE_EMPTY
+    assert ip_to_state(entries, base, base + 0x0FF) == FH3_STATE_EMPTY
+    assert ip_to_state(entries, base, base + 0x100) == 0
+    assert ip_to_state(entries, base, base + 0x11F) == 0
+    assert ip_to_state(entries, base, base + 0x120) == 1
+    assert ip_to_state(entries, base, base + 0x14F) == 1
+    assert ip_to_state(entries, base, base + 0x150) == -1
+    assert ip_to_state(entries, base, base + 0x999) == -1
+
+    let uw: [UnwindMapEntry3; 3] = [
+        UnwindMapEntry3 { to_state: -1, disp_action: 0x400 },
+        UnwindMapEntry3 { to_state: 0, disp_action: 0 },
+        UnwindMapEntry3 { to_state: 1, disp_action: 0x420 },
+    ]
+    let partial = find_unwind_actions(uw, base, 2, 0)?
+    assert partial.len() == 2u64
+    assert partial[0] == Fh3UnwindStep { from_state: 2, to_state: 1, action_va: base + 0x420 }
+    assert partial[1] == Fh3UnwindStep { from_state: 1, to_state: 0, action_va: 0u64 }
+    let full = find_unwind_actions(uw, base, 2, -1)?
+    assert full.len() == 3u64
+    assert full[2] == Fh3UnwindStep { from_state: 0, to_state: -1, action_va: base + 0x400 }
+    assert_eh_err(try find_unwind_actions(uw, base, 5, -1), .OutOfBounds)
+    let cyclic: [UnwindMapEntry3; 1] = [UnwindMapEntry3 { to_state: 0, disp_action: 0x400 }]
+    assert_eh_err(try find_unwind_actions(cyclic, base, 0, -1), .ChainCycle)
+
+    // PMD adjustment: null stays null, `mdisp`, and virtual base `pdisp`/`vdisp`.
+    let mem: [u8; 128] = [0u8; 128]
+    let obj = base + 0x10
+    let vbt = base + 0x40
+    put_u64(mut mem, 0x10 + 16, vbt)
+    fh3_put_i32(mut mem, 0x40 + 4, 24)
+    let spans = [MappedSpan { base, data: mem }]
+    assert pmd_adjust_pointer_with(0u64, Pmd { mdisp: 8, pdisp: 0, vdisp: 4 }) { a, mut dst => read_from_spans(spans, a, mut dst) }? == 0u64
+    assert pmd_adjust_pointer_with(obj, Pmd { mdisp: 12, pdisp: -1, vdisp: 0 }) { a, mut dst => read_from_spans(spans, a, mut dst) }? == obj + 12
+    assert pmd_adjust_pointer_with(obj, Pmd { mdisp: 4, pdisp: 16, vdisp: 4 }) { a, mut dst => read_from_spans(spans, a, mut dst) }? == obj + 4 + 16 + 24
+    // Null vbtable fails with `NullAddress`.
+    assert_eh_err(try pmd_adjust_pointer_with(obj, Pmd { mdisp: 0, pdisp: 0, vdisp: 4 }) { a, mut dst => read_from_spans(spans, a, mut dst) }, .NullAddress)
+}
+
+test "fh3 cross-module type matching, qualifiers, ESTypeList, nested catch, and FH4 share" {
+    let h_base = 0x1_0000_0000u64
+    let t_base = 0x2_0000_0000u64
+    let h_mem: [u8; 1024] = [0u8; 1024]
+    let t_mem: [u8; 1024] = [0u8; 1024]
+
+    // TypeDescriptors in handler image (separate from throw image).
+    fh3_put_td(mut h_mem, 0x200, 0x1111, ".?AVWrong@@")
+    fh3_put_td(mut h_mem, 0x230, 0x1111, ".?AVBase@@")
+    fh3_put_td(mut h_mem, 0x260, 0x1111, "")
+    fh3_put_td(mut h_mem, 0x290, 0x1111, ".?AVOther@@")
+
+    // TypeDescriptors and ThrowInfo in throw image.
+    fh3_put_td(mut t_mem, 0x200, 0x2222, ".?AVDerived@@")
+    fh3_put_td(mut t_mem, 0x230, 0x2222, ".?AVBase@@")
+    fh3_put_ct(mut t_mem, 0x100, CT_BY_REFERENCE_ONLY, 0x200, 0, -1, 0, 32, 0)
+    fh3_put_ct(mut t_mem, 0x120, CT_HAS_VIRTUAL_BASE, 0x230, 16, -1, 0, 16, 0x555)
+    // CatchableTypeArray at t_base + 0x080.
+    fh3_put_i32(mut t_mem, 0x080, 2)
+    fh3_put_i32(mut t_mem, 0x084, 0x100)
+    fh3_put_i32(mut t_mem, 0x088, 0x120)
+    // ThrowInfo at t_base + 0x040 (`TI_IS_CONST`).
+    put_u32(mut t_mem, 0x040 + 0x00, TI_IS_CONST)
+    fh3_put_i32(mut t_mem, 0x040 + 0x04, 0x700)
+    fh3_put_i32(mut t_mem, 0x040 + 0x08, 0)
+    fh3_put_i32(mut t_mem, 0x040 + 0x0C, 0x080)
+
+    // Handler array at h_base + 0x100: Wrong, non-const Base (rejected!), const Base& (matches!), ellipsis.
+    fh3_put_ht(mut h_mem, 0x100, HT_IS_CONST | HT_IS_REFERENCE, 0x200, 0x20, 0x800, 0x10)
+    fh3_put_ht(mut h_mem, 0x114, HT_IS_REFERENCE, 0x230, 0x28, 0x810, 0x10)
+    fh3_put_ht(mut h_mem, 0x128, HT_IS_CONST | HT_IS_REFERENCE, 0x230, 0x30, 0x820, 0x10)
+    fh3_put_ht(mut h_mem, 0x13C, 0u32, 0x260, 0, 0x830, 0x10)
+
+    // TryBlockMap at h_base + 0x080 (try 1..=2, catch_high 4).
+    fh3_put_i32(mut h_mem, 0x080 + 0x00, 1)
+    fh3_put_i32(mut h_mem, 0x080 + 0x04, 2)
+    fh3_put_i32(mut h_mem, 0x080 + 0x08, 4)
+    fh3_put_i32(mut h_mem, 0x080 + 0x0C, 4)
+    fh3_put_i32(mut h_mem, 0x080 + 0x10, 0x100)
+
+    // Nested inner try (3..=3, catch_high 4) inside handler 0x820's catch block.
+    fh3_put_ht(mut h_mem, 0x160, HT_IS_STD_DOT_DOT, 0, 0, 0x850, 0x10)
+    fh3_put_i32(mut h_mem, 0x094 + 0x00, 3)
+    fh3_put_i32(mut h_mem, 0x094 + 0x04, 3)
+    fh3_put_i32(mut h_mem, 0x094 + 0x08, 4)
+    fh3_put_i32(mut h_mem, 0x094 + 0x0C, 1)
+    fh3_put_i32(mut h_mem, 0x094 + 0x10, 0x160)
+
+    // ESTypeList at h_base + 0x1A0: 1 entry matching `Other` (rejects `Base`/`Derived`).
+    fh3_put_ht(mut h_mem, 0x1B0, HT_IS_CONST | HT_IS_REFERENCE, 0x290, 0, 0, 0)
+    fh3_put_i32(mut h_mem, 0x1A0, 1)
+    fh3_put_i32(mut h_mem, 0x1A4, 0x1B0)
+
+    // FuncInfo3 at h_base + 0x040.
+    put_u32(mut h_mem, 0x040 + 0x00, EH_MAGIC_NUMBER3)
+    fh3_put_i32(mut h_mem, 0x040 + 0x04, 5)
+    put_u32(mut h_mem, 0x040 + 0x0C, 2u32)
+    fh3_put_i32(mut h_mem, 0x040 + 0x10, 0x080)
+    fh3_put_i32(mut h_mem, 0x040 + 0x20, 0x1A0)
+    put_u32(mut h_mem, 0x040 + 0x24, FI_EHS_FLAG)
+
+    let spans = [MappedSpan { base: h_base, data: h_mem }, MappedSpan { base: t_base, data: t_mem }]
+    let fi = decode_func_info3_with(h_base + 0x040) { a, mut dst => read_from_spans(spans, a, mut dst) }?
+
+    let m = find_matching_handler(fi, h_base, 1, true, 0xCAFE, t_base + 0x040, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    let .Some(cm) = m else {
+        assert false
+        return
+    }
+    assert cm.handler_index == 2u32
+    assert cm.handler_va == h_base + 0x820
+    assert cm.target_state == 0
+    assert cm.disp_catch_obj == 0x30
+    assert cm.type_match.has_catchable && cm.type_match.catchable_index == 1u32
+    assert cm.type_match.catchable.this_displacement.mdisp == 16
+    assert cm.type_match.catchable.has_virtual_base()
+
+    // `CT_BY_REFERENCE_ONLY` requires `HT_IS_REFERENCE`.
+    let derived_td_ti = decode_throw_info_with(t_base + 0x040) { a, mut dst => read_from_spans(spans, a, mut dst) }?
+    let derived_ct = decode_catchable_type_with(t_base + 0x100) { a, mut dst => read_from_spans(spans, a, mut dst) }?
+    assert !cxx_match_catchable_with(HT_IS_CONST, 0x200, t_base, derived_td_ti, derived_ct, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    assert cxx_match_catchable_with(HT_IS_CONST | HT_IS_REFERENCE, 0x200, t_base, derived_td_ti, derived_ct, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+
+    // `volatile` / `unaligned` / `TI_IS_PURE` / `CT_IS_WINRT_HANDLE` checks.
+    let vol_ti = ThrowInfo { attributes: TI_IS_VOLATILE | TI_IS_UNALIGNED }
+    let base_ct = CatchableType { properties: 0u32, p_type: 0x230, this_displacement: Pmd {}, size_or_offset: 8, copy_function: 0 }
+    assert !cxx_match_catchable_with(HT_IS_VOLATILE, 0x230, h_base, vol_ti, base_ct, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    assert cxx_match_catchable_with(HT_IS_VOLATILE | HT_IS_UNALIGNED, 0x230, h_base, vol_ti, base_ct, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    let pure_ti = ThrowInfo { attributes: TI_IS_PURE }
+    assert !cxx_match_catchable_with(0u32, 0x230, h_base, pure_ti, base_ct, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    assert cxx_match_catchable_with(HT_IS_COMPLUS_EH, 0x230, h_base, pure_ti, base_ct, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    let winrt_ct = CatchableType { properties: CT_IS_WINRT_HANDLE, p_type: 0x230, this_displacement: Pmd {}, size_or_offset: 8, copy_function: 0 }
+    assert !cxx_match_catchable_with(0u32, 0x230, h_base, ThrowInfo {}, winrt_ct, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    assert cxx_match_catchable_with(0u32, 0x230, h_base, ThrowInfo { attributes: TI_IS_WINRT }, winrt_ct, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+
+    // `FI_EHS_FLAG` rejects SEH `catch (...)`; clearing it allows SEH.
+    assert (find_matching_handler(fi, h_base, 1, false, 0, 0, 0) { a, mut dst => read_from_spans(spans, a, mut dst) }?).is_none()
+    let fi_eha = fi
+    fi_eha.eh_flags = 0u32
+    let seh_m = find_matching_handler(fi_eha, h_base, 1, false, 0, 0, 0) { a, mut dst => read_from_spans(spans, a, mut dst) }?
+    assert seh_m is .Some(sm) && sm.handler_index == 3u32 && sm.type_match.is_catch_all
+
+    // Unresolved rethrow `(0, 0)` skips typed catches and matches only `catch (...)`.
+    assert cxx_is_rethrow(0u64, 0u64) && !cxx_is_rethrow(1u64, 0u64)
+    let rt_m = find_matching_handler(fi, h_base, 1, true, 0u64, 0u64, t_base) { a, mut dst => read_from_spans(spans, a, mut dst) }?
+    assert rt_m is .Some(rm) && rm.handler_index == 3u32 && rm.type_match.is_catch_all
+
+    // `ESTypeList` rejects `Base` when only `Other` is allowed.
+    assert !fh3_es_type_list_allows_with(fi, h_base, t_base + 0x040, t_base, EST_FROM_ARRAY) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+
+    // Catch-funclet enclosing detection and primary frame load.
+    let enc = fh3_find_enclosing_catch_with(fi, h_base, 0x820u32) { a, mut dst => read_from_spans(spans, a, mut dst) }?
+    assert enc is .Some(e) && e.try_low == 1 && e.try_high == 2 && e.catch_high == 4 && e.disp_frame == 0x10u32
+    // Inside handler 0x820, state 3 matches nested inner try (0x850), state 1 is ignored.
+    let inner_m = find_matching_handler_in_range_with(fi, h_base, 3, enc, true, 0xCAFE, t_base + 0x040, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?
+    assert inner_m is .Some(im) && im.handler_va == h_base + 0x850 && im.target_state == 2
+    assert (find_matching_handler_in_range_with(fi, h_base, 1, enc, true, 0xCAFE, t_base + 0x040, t_base) { a, mut dst =>
+        read_from_spans(spans, a, mut dst)
+    }?).is_none()
+
+    // Shared FH4 typed catch matching.
+    let fi4 = FuncInfo4 {
+        header: FH4_HAS_TRY_BLOCK_MAP
+        disp_try_block_map: 0x300
+    }
+    // TryBlockMap4 at h_base + 0x300: count=1, try_low=0, try_high=0, catch_high=1, disp_handler=0x320.
+    h_mem[0x300] = 0x02u8
+    h_mem[0x301] = 0x00u8
+    h_mem[0x302] = 0x00u8
+    h_mem[0x303] = 0x02u8
+    fh3_put_i32(mut h_mem, 0x304, 0x320)
+    // HandlerMap4 at h_base + 0x320: count=1, header=HAS_ADJ|HAS_TYPE|HAS_CATCH_OBJ (0x07), adj=9 (0x12), type=0x230, catch_obj=0x18 (0x30), handler=0x900.
+    h_mem[0x320] = 0x02u8
+    h_mem[0x321] = FH4_HANDLER_HAS_ADJECTIVES | FH4_HANDLER_HAS_TYPE | FH4_HANDLER_HAS_CATCH_OBJ
+    h_mem[0x322] = (9u8 << 1)
+    fh3_put_i32(mut h_mem, 0x323, 0x230)
+    h_mem[0x327] = (0x18u8 << 1)
+    fh3_put_i32(mut h_mem, 0x328, 0x900)
+    let spans4 = [MappedSpan { base: h_base, data: h_mem }, MappedSpan { base: t_base, data: t_mem }]
+    let m4 = fh4_find_matching_handler_with(fi4, h_base, 0x100u32, 0, true, 0xCAFE, t_base + 0x040, t_base) { a, mut dst =>
+        read_from_spans(spans4, a, mut dst)
+    }?
+    assert m4 is .Some(c4) && c4.handler_va == h_base + 0x900 && c4.disp_catch_obj == 0x18 && c4.type_match.has_catchable
+}
+
+test "fh3_unwind_to_state_dispatch calls cleanup funclets and updates UnwindHelp" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.GuestMemSys.vm_alloc(0, ps, port_guest_mem.PROT_RW, 0)
+        assert page != 0u64
+        defer { let _ = port_guest_mem.GuestMemSys.vm_free(page, ps) }
+        let log_va = page
+        let uh_va = page + 0x200
+        port_guest_mem.GuestMemSys.wr_u64(uh_va, FH3_STATE_UNINITIALIZED.to_i64().cast_unsigned())
+        let uw: [UnwindMapEntry3; 2] = [
+            UnwindMapEntry3 { to_state: -1, disp_action: 0x500 },
+            UnwindMapEntry3 { to_state: 0, disp_action: 0x510 },
+        ]
+        let scope_idx = 0u32
+        provide { Fh3RecDispatch(log_va) } {
+            let final_st = fh3_unwind_to_state_dispatch(uw, 0x3000_0000, 0x7000, 1, -1, uh_va, mut scope_idx)?
+            assert final_st == -1
+            assert scope_idx == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u64(uh_va) == (-1i64).cast_unsigned()
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 2u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10) == 0x3000_0510
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20) == 0x7000
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x28) == NLG_DESTRUCTOR_ENTER
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x30) == 0x3000_0500
+        }
+    }
+}

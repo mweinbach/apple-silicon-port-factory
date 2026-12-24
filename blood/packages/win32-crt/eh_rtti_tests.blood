@@ -1,0 +1,873 @@
+namespace win32_crt
+
+priv fn t_wr_i32(va: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u32(va, v.cast_unsigned())
+}
+
+priv fn t_wr_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > 0 {
+        let _ = guest_write_bytes(va, raw.view_of())
+    }
+    let _ = guest_write_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_wr_td(va: u64, name: str) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u64(va + 0x00, 0x1010_1010u64)
+    let _ = guest_write_u64(va + 0x08, 0u64)
+    t_wr_cstr(va + 0x10, name)
+}
+
+priv fn t_wr_bcd(
+    base: u64,
+    rva: u64,
+    td_rva: u32,
+    num_contained: u32,
+    mdisp: i32,
+    pdisp: i32,
+    vdisp: i32,
+    attrs: u32,
+    chd_rva: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let va = base + rva
+    let _ = guest_write_u32(va + 0x00, td_rva)
+    let _ = guest_write_u32(va + 0x04, num_contained)
+    t_wr_i32(va + 0x08, mdisp)
+    t_wr_i32(va + 0x0C, pdisp)
+    t_wr_i32(va + 0x10, vdisp)
+    let _ = guest_write_u32(va + 0x14, attrs)
+    let _ = guest_write_u32(va + 0x18, chd_rva)
+    rva.to_u32()
+}
+
+priv fn t_wr_chd(base: u64, chd_rva: u64, bca_rva: u64, attrs: u32, bcds: [u32]) -> u32 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..bcds.len() {
+        let _ = guest_write_u32(base + bca_rva + i * 4, bcds[i])
+    }
+    let va = base + chd_rva
+    let _ = guest_write_u32(va + 0x00, 0u32)
+    let _ = guest_write_u32(va + 0x04, attrs)
+    let _ = guest_write_u32(va + 0x08, bcds.len().to_u32())
+    let _ = guest_write_u32(va + 0x0C, bca_rva.to_u32())
+    chd_rva.to_u32()
+}
+
+priv fn t_wr_vft_col(
+    base: u64,
+    col_rva: u64,
+    vft_slot_rva: u64,
+    offset: u32,
+    cd_offset: u32,
+    td_rva: u32,
+    chd_rva: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let col_va = base + col_rva
+    let _ = guest_write_u32(col_va + 0x00, RTTI_COL_SIG_REV1)
+    let _ = guest_write_u32(col_va + 0x04, offset)
+    let _ = guest_write_u32(col_va + 0x08, cd_offset)
+    let _ = guest_write_u32(col_va + 0x0C, td_rva)
+    let _ = guest_write_u32(col_va + 0x10, chd_rva)
+    let _ = guest_write_u32(col_va + 0x14, col_rva.to_u32())
+    let _ = guest_write_u64(base + vft_slot_rva, col_va)
+    base + vft_slot_rva + 8u64
+}
+
+priv layer EhRttiRecDispatch(log_va: u64): x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn call_guest4(target_va: u64, rcx: u64, rdx: u64, r8: u64, _r9: u64) -> u64 fails { x86_eh.EhError } {
+        let n = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        let s = log_va + 0x10 + n * 0x20
+        port_guest_mem.GuestMemSys.wr_u64(s + 0x00, target_va)
+        port_guest_mem.GuestMemSys.wr_u64(s + 0x08, rcx)
+        port_guest_mem.GuestMemSys.wr_u64(s + 0x10, rdx)
+        port_guest_mem.GuestMemSys.wr_u64(s + 0x18, r8)
+        port_guest_mem.GuestMemSys.wr_u64(log_va, n + 1u64)
+        0u64
+    }
+
+    fn is_executable_guest(_addr: u64) -> bool { true }
+}
+
+test "fh3 handler runtime, consolidation, catch object build, unwind, and collided resume" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.GuestMemSys.vm_alloc(0, ps * 2, port_guest_mem.PROT_RW, 0)
+        assert page != 0u64
+        defer { let _ = port_guest_mem.GuestMemSys.vm_free(page, ps * 2) }
+        let state = CrtState.default_state()?
+        defer state.destroy()
+
+        let img = page
+        let log_va = page + 0x1000
+        let frame_va = page + 0x1400
+        let exc_va = page + 0x1600
+        let ctx_va = page + 0x1700
+        let dc_va = page + 0x1C00
+        let rf_va = page + 0x1C80
+        let hd_va = page + 0x1CA0
+        let obj_va = page + 0x1D00
+        let cons_va = page + 0x1E00
+
+        // UnwindHelp slot at frame + 0x40 initialized to -2.
+        let _ = guest_write_u64(frame_va + 0x40, x86_eh.FH3_STATE_UNINITIALIZED.to_i64().cast_unsigned())
+        // Thrown `Derived` at obj_va; payload at +16 is `Base`.
+        let _ = guest_write_u64(obj_va + 16, 0xDEAD_BEEF_1234_5678u64)
+        // TypeDescriptors & ThrowInfo inside `img`.
+        t_wr_td(img + 0x400, ".?AVBase@@")
+        // CatchableType at 0x300 (by-value/ref `Base` at mdisp=16, size=8, no copy ctor).
+        let _ = guest_write_u32(img + 0x300 + 0x00, 0u32)
+        let _ = guest_write_u32(img + 0x300 + 0x04, 0x400u32)
+        t_wr_i32(img + 0x300 + 0x08, 16)
+        t_wr_i32(img + 0x300 + 0x0C, -1)
+        t_wr_i32(img + 0x300 + 0x10, 0)
+        t_wr_i32(img + 0x300 + 0x14, 8)
+        t_wr_i32(img + 0x300 + 0x18, 0)
+        // CatchableTypeArray at 0x2E0.
+        let _ = guest_write_u32(img + 0x2E0, 1u32)
+        let _ = guest_write_u32(img + 0x2E4, 0x300u32)
+        // ThrowInfo at 0x2C0 (`pmfn_unwind = 0x990`).
+        let _ = guest_write_u32(img + 0x2C0 + 0x00, 0u32)
+        let _ = guest_write_u32(img + 0x2C0 + 0x04, 0x990u32)
+        let _ = guest_write_u32(img + 0x2C0 + 0x08, 0u32)
+        let _ = guest_write_u32(img + 0x2C0 + 0x0C, 0x2E0u32)
+
+        // UnwindMap at 0x100: state 0 -> -1 (0x700), state 1 -> 0 (0x710), state 2 -> 1 (0x720).
+        t_wr_i32(img + 0x100, -1)
+        t_wr_i32(img + 0x104, 0x700)
+        t_wr_i32(img + 0x108, 0)
+        t_wr_i32(img + 0x10C, 0x710)
+        t_wr_i32(img + 0x110, 1)
+        t_wr_i32(img + 0x114, 0x720)
+        // HandlerType at 0x140: `const Base&` at `disp_catch_obj = 0x60`, handler `0x800`.
+        let _ = guest_write_u32(img + 0x140 + 0x00, x86_eh.HT_IS_CONST | x86_eh.HT_IS_REFERENCE)
+        let _ = guest_write_u32(img + 0x140 + 0x04, 0x400u32)
+        t_wr_i32(img + 0x140 + 0x08, 0x60)
+        let _ = guest_write_u32(img + 0x140 + 0x0C, 0x800u32)
+        let _ = guest_write_u32(img + 0x140 + 0x10, 0x10u32)
+        // TryBlockMap at 0x180: try_low=1, try_high=2, catch_high=3, n_catches=1, handlers=0x140.
+        t_wr_i32(img + 0x180 + 0x00, 1)
+        t_wr_i32(img + 0x180 + 0x04, 2)
+        t_wr_i32(img + 0x180 + 0x08, 3)
+        t_wr_i32(img + 0x180 + 0x0C, 1)
+        t_wr_i32(img + 0x180 + 0x10, 0x140)
+        // IPtoStateMap at 0x1C0: 0x500 -> 0, 0x520 -> 1, 0x540 -> 2.
+        t_wr_i32(img + 0x1C0, 0x500)
+        t_wr_i32(img + 0x1C4, 0)
+        t_wr_i32(img + 0x1C8, 0x520)
+        t_wr_i32(img + 0x1CC, 1)
+        t_wr_i32(img + 0x1D0, 0x540)
+        t_wr_i32(img + 0x1D4, 2)
+        // FuncInfo3 at 0x040.
+        let _ = guest_write_u32(img + 0x040 + 0x00, x86_eh.EH_MAGIC_NUMBER3)
+        t_wr_i32(img + 0x040 + 0x04, 3)
+        t_wr_i32(img + 0x040 + 0x08, 0x100)
+        let _ = guest_write_u32(img + 0x040 + 0x0C, 1u32)
+        t_wr_i32(img + 0x040 + 0x10, 0x180)
+        let _ = guest_write_u32(img + 0x040 + 0x14, 3u32)
+        t_wr_i32(img + 0x040 + 0x18, 0x1C0)
+        t_wr_i32(img + 0x040 + 0x1C, 0x40)
+        let _ = guest_write_u32(img + 0x040 + 0x24, x86_eh.FI_EHS_FLAG)
+
+        let _ = guest_write_u32(rf_va + 0, 0x500u32)
+        let _ = guest_write_u32(rf_va + 4, 0x600u32)
+        let _ = guest_write_u32(hd_va, 0x040u32)
+
+        // Register module range so `param3` resolves automatically.
+        crt_register_module_range(mut state, img, ps)
+        let thrown = crt_cxx_throw_exception_in_state(mut state, obj_va, img + 0x2C0)
+        assert thrown == .RaiseException(RaiseTarget {
+            code: win32_abi_core.CXX_EXCEPTION
+            flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+            param_count: 4u32
+            param0: CXX_THROW_MAGIC
+            param1: obj_va
+            param2: img + 0x2C0
+            param3: img
+        })
+        assert crt_uncaught_exception(state) == 1u32
+
+        let exc = win32_abi_core.ExceptionRecord.for_guest(
+            win32_abi_core.CXX_EXCEPTION,
+            img + 0x548,
+            [CXX_THROW_MAGIC, obj_va, img + 0x2C0, img],
+        )
+        assert (try x86_eh.write_exception_record_raw(exc_va, exc)).is_ok()
+        let dc = win32_abi_core.DispatcherContext {
+            control_pc: img + 0x548
+            image_base: img
+            function_entry: rf_va
+            establisher_frame: frame_va
+            context_record: ctx_va
+            handler_data: hd_va
+        }
+        assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+
+        provide { CrtAllocator.Unavailable, CrtStdio.Buffered, CrtCallbackRunner.Unavailable, EhRttiRecDispatch(log_va), x86_eh.ChainHooks.Default } {
+            let out = dispatch_crt_by_id(mut state, EXP_CXX_FRAME_HANDLER3, Win64Args.from_regs(exc_va, frame_va, ctx_va, dc_va, 0))
+            assert out == .UnwindToHandler(HandlerTarget {
+                target_frame: frame_va
+                target_ip: img + 0x800
+                exception_record_va: exc_va
+                return_value: obj_va
+                context_va: ctx_va
+            })
+            let .Some(plan) = crt_cxx_take_last_catch_plan(mut state) else { assert false; return }
+            assert plan.target_state == 0
+            assert plan.primary_frame == frame_va
+            assert plan.catch_obj_slot_va == frame_va + 0x60
+            assert plan.adjusted_obj_va == obj_va + 16
+            assert plan.is_reference
+
+            // Consolidation record & catch object write (reference).
+            assert crt_cxx_write_consolidate_record(cons_va, plan.clone(), 0xFFFF_1234)
+            let crec = x86_eh.read_exception_record_raw(cons_va)?
+            assert crec.code == STATUS_UNWIND_CONSOLIDATE_U32
+            assert crec.information[0] == 0xFFFF_1234
+            assert crec.information[3] == 0u64
+            assert crec.information[4] == img + 0x800
+            assert crt_cxx_build_catch_object(plan.clone())
+            assert guest_read_u64(frame_va + 0x60) == .Some(obj_va + 16)
+
+            // Target unwind with `STATUS_UNWIND_CONSOLIDATE` runs states 2 and 1, leaving state 0 alive.
+            crec.flags = win32_abi_core.EXCEPTION_UNWINDING | win32_abi_core.EXCEPTION_TARGET_UNWIND
+            assert (try x86_eh.write_exception_record_raw(cons_va, crec)).is_ok()
+            assert crt_cxx_frame_handler3_with_state(mut state, cons_va, frame_va, ctx_va, dc_va) == .Return(
+                win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP,
+            )
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 2u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10) == img + 0x720
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x30) == img + 0x710
+            assert guest_read_u64(frame_va + 0x40) == .Some(0u64)
+
+            // Collided unwind resumes from `UnwindHelp == 0` -> runs only state 0 (`0x700`).
+            let col_exc = win32_abi_core.ExceptionRecord.for_guest(win32_abi_core.CXX_EXCEPTION, 0u64, [])
+            col_exc.flags = win32_abi_core.EXCEPTION_UNWINDING | win32_abi_core.EXCEPTION_COLLIDED_UNWIND
+            assert (try x86_eh.write_exception_record_raw(exc_va, col_exc)).is_ok()
+            assert crt_cxx_frame_handler3_with_state(mut state, exc_va, frame_va, ctx_va, dc_va) == .Return(
+                win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP,
+            )
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 3u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x50) == img + 0x700
+
+            // `STATUS_LONGJMP` target unwind resets to state at `dc.target_ip` (`0x528` -> state 1).
+            let _ = guest_write_u64(frame_va + 0x40, x86_eh.FH3_STATE_UNINITIALIZED.to_i64().cast_unsigned())
+            let lj_exc = win32_abi_core.ExceptionRecord.for_guest(STATUS_LONGJMP_U32, 0u64, [])
+            lj_exc.flags = win32_abi_core.EXCEPTION_UNWINDING | win32_abi_core.EXCEPTION_TARGET_UNWIND
+            assert (try x86_eh.write_exception_record_raw(exc_va, lj_exc)).is_ok()
+            dc.target_ip = img + 0x528
+            assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+            assert crt_cxx_frame_handler3_with_state(mut state, exc_va, frame_va, ctx_va, dc_va) == .Return(
+                win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP,
+            )
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 4u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x70) == img + 0x720
+
+            // By-value trivial copy, virtual-base copy ctor (`r8 == 1`), and pointer-with-null adjustment.
+            let val_plan = plan.clone()
+            val_plan.is_reference = false
+            val_plan.catch_obj_slot_va = frame_va + 0x70
+            assert crt_cxx_build_catch_object(val_plan)
+            assert guest_read_u64(frame_va + 0x70) == .Some(0xDEAD_BEEF_1234_5678u64)
+
+            let ctor_plan = plan.clone()
+            ctor_plan.is_reference = false
+            ctor_plan.catch_obj_slot_va = frame_va + 0x80
+            ctor_plan.copy_fn_va = img + 0x910
+            ctor_plan.copy_has_vbase = true
+            assert crt_cxx_build_catch_object(ctor_plan)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x90) == img + 0x910
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x98) == frame_va + 0x80
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0xA0) == obj_va + 16
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0xA8) == 1u64
+
+            let ptr_slot = frame_va + 0xA0
+            let _ = guest_write_u64(ptr_slot, 0x5000u64)
+            let p_plan = CxxCatchPlan {
+                catch_obj_slot_va: frame_va + 0xB0
+                exc_obj_va: ptr_slot
+                pmd: x86_eh.Pmd { mdisp: 24, pdisp: -1, vdisp: 0 }
+                copy_size: 8u32
+                is_simple_type: true
+            }
+            assert crt_cxx_build_catch_object(p_plan)
+            assert guest_read_u64(frame_va + 0xB0) == .Some(0x5018u64)
+            let _ = guest_write_u64(ptr_slot, 0u64)
+            assert crt_cxx_build_catch_object(p_plan)
+            assert guest_read_u64(frame_va + 0xB0) == .Some(0u64)
+
+            // `crt_cxx_destroy_exception_object` invokes `pmfn_unwind`.
+            crt_cxx_destroy_exception_object(obj_va, img + 0x2C0, img)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0xB0) == img + 0x990
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0xB8) == obj_va
+
+            // `noexcept` terminates when no handler matches (control_pc at state 0).
+            let _ = guest_write_u32(img + 0x040 + 0x24, x86_eh.FI_EHS_FLAG | x86_eh.FI_EHNOEXCEPT_FLAG)
+            let search_exc = win32_abi_core.ExceptionRecord.for_guest(
+                win32_abi_core.CXX_EXCEPTION,
+                img + 0x508,
+                [CXX_THROW_MAGIC, obj_va, img + 0x2C0, img],
+            )
+            assert (try x86_eh.write_exception_record_raw(exc_va, search_exc)).is_ok()
+            dc.control_pc = img + 0x508
+            assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+            assert dispatch_crt_by_id(mut state, EXP_CXX_FRAME_HANDLER2, Win64Args.from_regs(exc_va, frame_va, ctx_va, dc_va, 0))
+                == .ExitProcess(CRT_ABORT_EXIT_CODE)
+        }
+    }
+}
+
+test "nested exception stack, rethrow, and _IsExceptionObjectToBeDestroyed" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = CrtState.default_state()?
+        defer state.destroy()
+
+        let obj1 = 0xA000u64
+        let obj2 = 0xB000u64
+        let ce_slot = crt_current_exception(mut state)
+        let cc_slot = crt_current_exception_context(mut state)
+
+        // Idle: nothing tracked -> `_IsExceptionObjectToBeDestroyed` returns 1; rethrow terminates.
+        assert crt_is_exception_object_to_be_destroyed(state, obj1) == 1
+        assert crt_cxx_throw_exception_in_state(mut state, 0u64, 0u64) == .ExitProcess(CRT_ABORT_EXIT_CODE)
+
+        // Pending one-shot image base consumed on throw.
+        crt_set_pending_throw_image_base(mut state, 0x1000_0000u64)
+        let r1 = crt_cxx_throw_exception_in_state(mut state, obj1, 0x1000_0200u64)
+        assert r1 is .RaiseException(rt1) && rt1.param3 == 0x1000_0000u64
+        assert crt_uncaught_exceptions(state) == 1
+
+        // Enter outer catch -> uncaught drops to 0, obj1 is active (returns 0).
+        crt_cxx_push_active_exception(mut state, obj1, 0x1000_0200u64, 0x1000_0000u64, 0xE100u64, 0xC100u64)
+        assert crt_uncaught_exceptions(state) == 0
+        assert crt_is_exception_object_to_be_destroyed(state, obj1) == 0
+        assert guest_read_u64(ce_slot) == .Some(0xE100u64)
+        assert guest_read_u64(cc_slot) == .Some(0xC100u64)
+
+        // Nested throw & inner catch -> both obj1 and obj2 return 0; current exception switches.
+        let _ = crt_cxx_throw_exception_with_base(mut state, obj2, 0x2000_0200u64, 0x2000_0000u64)
+        crt_cxx_push_active_exception(mut state, obj2, 0x2000_0200u64, 0x2000_0000u64, 0xE200u64, 0xC200u64)
+        assert crt_cxx_active_exception_depth(state) == 2u64
+        assert crt_is_exception_object_to_be_destroyed(state, obj1) == 0
+        assert crt_is_exception_object_to_be_destroyed(state, obj2) == 0
+        assert guest_read_u64(ce_slot) == .Some(0xE200u64)
+
+        // Leave inner catch (not rethrown) -> obj2 returns 1, outer restored.
+        let popped_inner = crt_cxx_pop_active_exception(mut state)
+        assert popped_inner is .Some(pi) && pi.exc_obj_va == obj2 && !pi.rethrown
+        assert crt_is_exception_object_to_be_destroyed(state, obj2) == 1
+        assert crt_is_exception_object_to_be_destroyed(state, obj1) == 0
+        assert guest_read_u64(ce_slot) == .Some(0xE100u64)
+        assert guest_read_u64(cc_slot) == .Some(0xC100u64)
+
+        // Rethrow outer (`0, 0`) -> marks top rethrown and re-emits original triple.
+        let re = crt_cxx_throw_exception_in_state(mut state, 0u64, 0u64)
+        assert re is .RaiseException(rtr)
+            && rtr.param1 == obj1
+            && rtr.param2 == 0x1000_0200u64
+            && rtr.param3 == 0x1000_0000u64
+        let popped_outer = crt_cxx_pop_active_exception(mut state)
+        assert popped_outer is .Some(po) && po.exc_obj_va == obj1 && po.rethrown
+        assert guest_read_u64(ce_slot) == .Some(0u64)
+        assert guest_read_u64(cc_slot) == .Some(0u64)
+        assert crt_is_exception_object_to_be_destroyed(state, obj1) == 1
+    }
+}
+
+test "rtti single, MI, virtual diamond, private BCD_HASPCHD, vfDelta, null, and synthetic bad_cast" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { CrtAllocator.GuestHeap, CrtStdio.Buffered, CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable, x86_eh.ChainHooks.Default } {
+            let ps = port_guest_mem.page_size()
+            let base = port_guest_mem.GuestMemSys.vm_alloc(0, ps * 2, port_guest_mem.PROT_RW, 0)
+            assert base != 0u64
+            defer { let _ = port_guest_mem.GuestMemSys.vm_free(base, ps * 2) }
+            let state = CrtState.default_state()?
+            defer state.destroy()
+
+            // TypeDescriptors (RVAs 0x100..).
+            t_wr_td(base + 0x100, ".?AUBase@@")
+            t_wr_td(base + 0x130, ".?AUChain@@")
+            t_wr_td(base + 0x160, ".?AULeft@@")
+            t_wr_td(base + 0x190, ".?AURight@@")
+            t_wr_td(base + 0x1C0, ".?AUPeer@@")
+            t_wr_td(base + 0x1F0, ".?AUBoth@@")
+            t_wr_td(base + 0x220, ".?AUShield@@")
+            t_wr_td(base + 0x250, ".?AUOpaque@@")
+            t_wr_td(base + 0x280, ".?AUShared@@")
+            t_wr_td(base + 0x2B0, ".?AUFork@@")
+            t_wr_td(base + 0x2E0, ".?AUFirst@@")
+            t_wr_td(base + 0x310, ".?AUSecond@@")
+            t_wr_td(base + 0x340, ".?AUDiamond@@")
+            t_wr_td(base + 0x370, ".?AVbad_cast@std@@")
+            t_wr_td(base + 0x3A0, ".?AVexception@std@@")
+            t_wr_td(base + 0x3D0, ".?AVbad_cast@@")
+
+            // `Chain` own CHD (Base is public inside Chain!).
+            let bcd_base_pub = t_wr_bcd(base, 0x400, 0x100, 0, 0, -1, 0, 0u32, 0u32)
+            let bcd_chain_self = t_wr_bcd(base, 0x420, 0x130, 1, 0, -1, 0, 0u32, 0u32)
+            let chd_chain = t_wr_chd(base, 0x440, 0x450, 0u32, [bcd_chain_self, bcd_base_pub])
+
+            // `Both : Left (+0), Right (+16), Peer (+32)` where `Left/Right : Chain : Base`.
+            let b_both = t_wr_bcd(base, 0x500, 0x1F0, 7, 0, -1, 0, 0u32, 0u32)
+            let b_left = t_wr_bcd(base, 0x520, 0x160, 2, 0, -1, 0, 0u32, 0u32)
+            let b_lc = t_wr_bcd(base, 0x540, 0x130, 1, 0, -1, 0, BCD_AMBIGUOUS | BCD_HASPCHD, chd_chain)
+            let b_lb = t_wr_bcd(base, 0x560, 0x100, 0, 0, -1, 0, BCD_AMBIGUOUS, 0u32)
+            let b_right = t_wr_bcd(base, 0x580, 0x190, 2, 16, -1, 0, 0u32, 0u32)
+            let b_rc = t_wr_bcd(base, 0x5A0, 0x130, 1, 16, -1, 0, BCD_AMBIGUOUS | BCD_HASPCHD, chd_chain)
+            let b_rb = t_wr_bcd(base, 0x5C0, 0x100, 0, 16, -1, 0, BCD_AMBIGUOUS, 0u32)
+            let b_peer = t_wr_bcd(base, 0x5E0, 0x1C0, 0, 32, -1, 0, 0u32, 0u32)
+            let chd_both = t_wr_chd(base, 0x600, 0x610, CHD_MULTINH | CHD_AMBIGUOUS, [b_both, b_left, b_lc, b_lb, b_right, b_rc, b_rb, b_peer])
+            let vft_both_0 = t_wr_vft_col(base, 0x640, 0x660, 0u32, 0u32, 0x1F0, chd_both)
+            let vft_both_16 = t_wr_vft_col(base, 0x680, 0x6A0, 16u32, 0u32, 0x1F0, chd_both)
+            let vft_both_32 = t_wr_vft_col(base, 0x6C0, 0x6E0, 32u32, 0u32, 0x1F0, chd_both)
+            let both_obj = base + 0x1000
+            let _ = guest_write_u64(both_obj + 0, vft_both_0)
+            let _ = guest_write_u64(both_obj + 16, vft_both_16)
+            let _ = guest_write_u64(both_obj + 32, vft_both_32)
+
+            assert crt_rt_dynamic_cast(mut state, both_obj + 0, 0, base + 0x100, base + 0x130, 0) == .Return64(both_obj + 0)
+            assert crt_rt_dynamic_cast(mut state, both_obj + 16, 0, base + 0x100, base + 0x130, 0) == .Return64(both_obj + 16)
+            assert crt_rt_dynamic_cast(mut state, both_obj + 32, 0, base + 0x1C0, base + 0x130, 0) == .Return64(0u64)
+            assert crt_rt_dynamic_cast(mut state, both_obj + 32, 0, base + 0x1C0, base + 0x100, 0) == .Return64(0u64)
+            assert crt_rt_dynamic_cast(mut state, both_obj + 0, 0, base + 0x100, base + 0x190, 0) == .Return64(both_obj + 16)
+            assert crt_rt_dynamic_cast(mut state, both_obj + 16, 0, base + 0x100, base + 0x160, 0) == .Return64(both_obj + 0)
+            assert crt_rt_dynamic_cast(mut state, both_obj + 16, 0, base + 0x100, base + 0x1F0, 0) == .Return64(both_obj)
+            assert crt_rt_cast_to_void(mut state, both_obj + 16) == .Return64(both_obj)
+            assert crt_rt_typeid(mut state, both_obj + 16) == .Return64(base + 0x1F0)
+
+            // `Opaque : Shield, Peer` where `Shield : private Chain`, `Chain : public Base`.
+            let o_op = t_wr_bcd(base, 0x700, 0x250, 4, 0, -1, 0, 0u32, 0u32)
+            let o_sh = t_wr_bcd(base, 0x720, 0x220, 2, 0, -1, 0, 0u32, 0u32)
+            let o_ch = t_wr_bcd(base, 0x740, 0x130, 1, 0, -1, 0, BCD_NOTVISIBLE | BCD_PRIVORPROTBASE | BCD_HASPCHD, chd_chain)
+            let o_ba = t_wr_bcd(base, 0x760, 0x100, 0, 0, -1, 0, BCD_NOTVISIBLE | BCD_PRIVORPROTINCOMPOBJ, 0u32)
+            let o_pr = t_wr_bcd(base, 0x780, 0x1C0, 0, 16, -1, 0, 0u32, 0u32)
+            let chd_op = t_wr_chd(base, 0x7A0, 0x7B0, CHD_MULTINH, [o_op, o_sh, o_ch, o_ba, o_pr])
+            let vft_op = t_wr_vft_col(base, 0x7D0, 0x7F0, 0u32, 0u32, 0x250, chd_op)
+            let op_obj = base + 0x1100
+            let _ = guest_write_u64(op_obj, vft_op)
+            // `Base -> Chain` succeeds via `Chain`'s own CHD; `Base -> Shield/Opaque/Peer` fail.
+            assert crt_rt_dynamic_cast(mut state, op_obj, 0, base + 0x100, base + 0x130, 0) == .Return64(op_obj)
+            assert crt_rt_dynamic_cast(mut state, op_obj, 0, base + 0x100, base + 0x220, 0) == .Return64(0u64)
+            assert crt_rt_dynamic_cast(mut state, op_obj, 0, base + 0x100, base + 0x250, 0) == .Return64(0u64)
+            assert crt_rt_dynamic_cast(mut state, op_obj, 0, base + 0x100, base + 0x1C0, 0) == .Return64(0u64)
+            assert crt_rt_cast_to_void(mut state, op_obj) == .Return64(op_obj)
+
+            // Virtual diamond: `Diamond : First (+0), Second (+16), Peer (+32)`, `First/Second : Fork : virtual Shared (+48)`.
+            // vbtable at 0x800 (`First`: +48), 0x810 (`Second`: +32).
+            t_wr_i32(base + 0x800, 0)
+            t_wr_i32(base + 0x804, 48)
+            t_wr_i32(base + 0x810, 0)
+            t_wr_i32(base + 0x814, 32)
+            let d_dm = t_wr_bcd(base, 0x820, 0x340, 7, 0, -1, 0, 0u32, 0u32)
+            let d_f1 = t_wr_bcd(base, 0x840, 0x2E0, 2, 0, -1, 0, 0u32, 0u32)
+            let d_k1 = t_wr_bcd(base, 0x860, 0x2B0, 1, 0, -1, 0, BCD_AMBIGUOUS, 0u32)
+            let d_s1 = t_wr_bcd(base, 0x880, 0x280, 0, 0, 0, 4, 0u32, 0u32)
+            let d_f2 = t_wr_bcd(base, 0x8A0, 0x310, 2, 16, -1, 0, 0u32, 0u32)
+            let d_k2 = t_wr_bcd(base, 0x8C0, 0x2B0, 1, 16, -1, 0, BCD_AMBIGUOUS, 0u32)
+            let d_s2 = t_wr_bcd(base, 0x8E0, 0x280, 0, 0, 16, 4, 0u32, 0u32)
+            let d_pr = t_wr_bcd(base, 0x900, 0x1C0, 0, 32, -1, 0, 0u32, 0u32)
+            let chd_dm = t_wr_chd(base, 0x920, 0x930, CHD_MULTINH | CHD_VIRTINH | CHD_AMBIGUOUS, [d_dm, d_f1, d_k1, d_s1, d_f2, d_k2, d_s2, d_pr])
+            let vft_dm_sh = t_wr_vft_col(base, 0x960, 0x980, 48u32, 0u32, 0x340, chd_dm)
+            let vft_dm_pr = t_wr_vft_col(base, 0x9A0, 0x9C0, 32u32, 0u32, 0x340, chd_dm)
+            let dm_obj = base + 0x1200
+            let _ = guest_write_u64(dm_obj + 0, base + 0x800)
+            let _ = guest_write_u64(dm_obj + 16, base + 0x810)
+            let _ = guest_write_u64(dm_obj + 32, vft_dm_pr)
+            let _ = guest_write_u64(dm_obj + 48, vft_dm_sh)
+            // `Shared -> Fork` is ambiguous -> 0; `Shared -> First/Second/Peer/Diamond` succeed.
+            assert crt_rt_dynamic_cast(mut state, dm_obj + 48, 0, base + 0x280, base + 0x2B0, 0) == .Return64(0u64)
+            assert crt_rt_dynamic_cast(mut state, dm_obj + 48, 0, base + 0x280, base + 0x2E0, 0) == .Return64(dm_obj + 0)
+            assert crt_rt_dynamic_cast(mut state, dm_obj + 48, 0, base + 0x280, base + 0x310, 0) == .Return64(dm_obj + 16)
+            assert crt_rt_dynamic_cast(mut state, dm_obj + 48, 0, base + 0x280, base + 0x1C0, 0) == .Return64(dm_obj + 32)
+            assert crt_rt_dynamic_cast(mut state, dm_obj + 48, 0, base + 0x280, base + 0x340, 0) == .Return64(dm_obj)
+            // `Peer -> Shared` deduplicates the shared virtual base; `Peer -> Fork` fails (ambiguous).
+            assert crt_rt_dynamic_cast(mut state, dm_obj + 32, 0, base + 0x1C0, base + 0x280, 0) == .Return64(dm_obj + 48)
+            assert crt_rt_dynamic_cast(mut state, dm_obj + 32, 0, base + 0x1C0, base + 0x2B0, 0) == .Return64(0u64)
+            // Indirect `vfDelta`: `First*` at `dm_obj + 0` uses `Shared`'s vfptr at `dm_obj + 48` (`vfDelta = 48`).
+            assert crt_rt_dynamic_cast(mut state, dm_obj + 48, 48, base + 0x2E0, base + 0x310, 0) == .Return64(dm_obj + 16)
+
+            // Null `inptr` handling & synthetic `std::bad_cast` / `std::bad_typeid` / `::bad_cast`.
+            assert crt_rt_cast_to_void(mut state, 0u64) == .Return64(0u64)
+            assert crt_rt_dynamic_cast(mut state, 0u64, 0, base + 0x100, base + 0x130, 1) == .Return64(0u64)
+            let bc_out = crt_rt_dynamic_cast(mut state, op_obj, 0, base + 0x100, base + 0x220, 1)
+            assert bc_out is .RaiseException(_)
+            if bc_out is .RaiseException(bc) {
+                assert bc.code == win32_abi_core.CXX_EXCEPTION && bc.param0 == CXX_THROW_MAGIC
+                assert bc.param1 != 0u64 && bc.param2 != 0u64 && bc.param3 != 0u64
+                let what_va = guest_read_u64(bc.param1 + 8) ?? 0u64
+                assert win32_rt_base.read_cstr_u8(what_va, 64)? == "Bad dynamic_cast!"
+                // Matches `.?AVbad_cast@std@@` and `.?AVexception@std@@` via `x86_eh`.
+                let m_bc = x86_eh.cxx_match_handler_with(x86_eh.HT_IS_CONST | x86_eh.HT_IS_REFERENCE, 0x370, base, .Cxx, bc.param2, bc.param3) { a, mut dst =>
+                    guest_read_bytes(a, mut dst)
+                }?
+                let m_ex = x86_eh.cxx_match_handler_with(x86_eh.HT_IS_CONST | x86_eh.HT_IS_REFERENCE, 0x3A0, base, .Cxx, bc.param2, bc.param3) { a, mut dst =>
+                    guest_read_bytes(a, mut dst)
+                }?
+                let m_leg = x86_eh.cxx_match_handler_with(x86_eh.HT_IS_CONST | x86_eh.HT_IS_REFERENCE, 0x3D0, base, .Cxx, bc.param2, bc.param3) { a, mut dst =>
+                    guest_read_bytes(a, mut dst)
+                }?
+                assert m_bc.is_some() && m_ex.is_some() && m_leg.is_none()
+            }
+            let bt_out = crt_rt_typeid(mut state, 0u64)
+            assert bt_out is .RaiseException(_)
+            if bt_out is .RaiseException(bt) {
+                let what_va = guest_read_u64(bt.param1 + 8) ?? 0u64
+                assert win32_rt_base.read_cstr_u8(what_va, 64)? == "Attempted a typeid of NULL pointer!"
+            }
+            // Corrupt null vftable raises `std::__non_rtti_object`.
+            let bad_obj = base + 0x1300
+            let _ = guest_write_u64(bad_obj, 0u64)
+            let nr_out = crt_rt_typeid(mut state, bad_obj)
+            assert nr_out is .RaiseException(_)
+            if nr_out is .RaiseException(nr) {
+                let what_va = guest_read_u64(nr.param1 + 8) ?? 0u64
+                assert win32_rt_base.read_cstr_u8(what_va, 64)? == "Bad read pointer - no RTTI data!"
+            }
+            // Legacy namespace matches `.?AVbad_cast@@`.
+            let leg_out = crt_rt_dynamic_cast_ex(mut state, op_obj, 0, base + 0x100, base + 0x220, 1, true)
+            assert leg_out is .RaiseException(_)
+            if leg_out is .RaiseException(lbc) {
+                let m_leg2 = x86_eh.cxx_match_handler_with(x86_eh.HT_IS_CONST | x86_eh.HT_IS_REFERENCE, 0x3D0, base, .Cxx, lbc.param2, lbc.param3) { a, mut dst =>
+                    guest_read_bytes(a, mut dst)
+                }?
+                assert m_leg2.is_some()
+            }
+        }
+    }
+}
+
+test "UCRT EH mask, intrinsic setjmp, mangled new handlers, and crt_data_exports" {
+    provide { port_guest_mem.GuestMemSys } {
+        provide { CrtAllocator.Unavailable, CrtStdio.Buffered, CrtCallbackRunner.Unavailable, x86_eh.GuestDispatch.Unavailable, x86_eh.ChainHooks.Default } {
+            let reg = win32_abi_core.DllRegistry.new()
+            let base = 0x7200_0000u64
+            let stride = 16u64
+            let _ = register_exports_table(mut reg, base, stride)
+
+            // 6 existing EH exports + `__processing_throw` + `__uncaught_exception` on `ucrtbase` & `vcruntime140`.
+            let ucrt_eh: [str; 9] = [
+                "__std_terminate",
+                "__current_exception",
+                "__current_exception_context",
+                "__processing_throw",
+                "__uncaught_exception",
+                "__uncaught_exceptions",
+                "__std_exception_copy",
+                "__std_exception_destroy",
+                "_IsExceptionObjectToBeDestroyed",
+            ]
+            for sym in ucrt_eh {
+                assert reg.resolve_name("ucrtbase.dll", sym)? is .FnPtr(_)
+                assert reg.resolve_name("vcruntime140.dll", sym)? is .FnPtr(_)
+            }
+            // FH3 aliases, RTTI, and `__intrinsic_setjmp{,ex}` on all 3 core CRT DLLs.
+            let core_syms: [str; 7] = [
+                "__CxxFrameHandler",
+                "__CxxFrameHandler2",
+                "__RTCastToVoid",
+                "__RTDynamicCast",
+                "__RTtypeid",
+                "__intrinsic_setjmp",
+                "__intrinsic_setjmpex",
+            ]
+            for sym in core_syms {
+                assert reg.resolve_name("ucrtbase.dll", sym)? is .FnPtr(_)
+                assert reg.resolve_name("msvcrt.dll", sym)? is .FnPtr(_)
+                assert reg.resolve_name("vcruntime140.dll", sym)? is .FnPtr(_)
+            }
+            // Mangled new handlers on `ucrtbase` & `msvcrt` + `_o__set_new_handler` on `ucrtbase`.
+            let new_syms: [str; 4] = [
+                "?_query_new_handler@@YAP6AH_K@ZXZ",
+                "?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z",
+                "?_query_new_mode@@YAHXZ",
+                "?_set_new_mode@@YAHH@Z",
+            ]
+            for sym in new_syms {
+                assert reg.resolve_name("ucrtbase.dll", sym)? is .FnPtr(_)
+                assert reg.resolve_name("msvcrt.dll", sym)? is .FnPtr(_)
+            }
+            assert reg.resolve_name("ucrtbase.dll", "_o__set_new_handler")? is .FnPtr(_)
+
+            let state = CrtState.new(CrtConfig.new(["game.exe", "--arg"], ["FOO=bar"]))?
+            // Mangled new handler/mode dispatch synced with unmangled APIs.
+            assert dispatch_crt_by_id(mut state, EXP_MANGLED_SET_NEW_HANDLER, Win64Args.from_regs(0x4444u64, 0, 0, 0, 0)) == .Return64(0u64)
+            assert dispatch_crt_by_id(mut state, EXP_MANGLED_QUERY_NEW_HANDLER, Win64Args {}) == .Return64(0x4444u64)
+            assert crt_query_new_handler(state) == 0x4444u64
+            assert dispatch_crt_by_id(mut state, EXP_MANGLED_SET_NEW_MODE, Win64Args.from_regs(1u64, 0, 0, 0, 0)) == .Return(0u32)
+            assert dispatch_crt_by_id(mut state, EXP_MANGLED_QUERY_NEW_MODE, Win64Args {}) == .Return(1u32)
+            assert crt_query_new_mode(state) == 1
+
+            // `__intrinsic_setjmp{,ex}` writes to unaligned guest buffer.
+            let ps = port_guest_mem.page_size()
+            let jb_page = port_guest_mem.GuestMemSys.vm_alloc(0, ps, port_guest_mem.PROT_RW, 0)
+            assert jb_page != 0u64
+            defer { let _ = port_guest_mem.GuestMemSys.vm_free(jb_page, ps) }
+            assert dispatch_crt_by_id(mut state, EXP_INTRINSIC_SETJMP, Win64Args.from_regs(jb_page + 1, 0x9999u64, 0, 0, 0)) == .Return(0u32)
+            assert guest_read_u64(jb_page + 1 + JB_OFF_FRAME) == .Some(0x9999u64)
+            assert dispatch_crt_by_id(mut state, EXP_INTRINSIC_SETJMPEX, Win64Args.from_regs(jb_page + 1, 0x8888u64, 0, 0, 0)) == .Return(0u32)
+            assert guest_read_u64(jb_page + 1 + JB_OFF_FRAME) == .Some(0x8888u64)
+
+            // `crt_data_exports`: 21 entries (`_fmode` on both DLLs + 19 more on `msvcrt.dll`).
+            let exports = crt_data_exports(state)
+            assert exports.len() == 21u64
+            let (span_lo, span_len) = state.data_export_span()
+            assert span_lo != 0u64 && span_len > 0u64 && span_len < 16_384u64
+            let mut_fmode = 0u64
+            let acmd_va = 0u64
+            let wcmd_va = 0u64
+            let pctype_ptr = 0u64
+            let pwctype_ptr = 0u64
+            let tz_va = 0u64
+            let dl_va = 0u64
+            let huge_va = 0u64
+            let nerr_va = 0u64
+            for i in 0u64..exports.len() {
+                let e = exports[i]
+                assert e.va >= span_lo && e.va + e.size <= span_lo + span_len
+                if e.name == "_fmode" {
+                    assert e.va == state.fmode_va()
+                    mut_fmode = e.va
+                } else if e.name == "_acmdln" { acmd_va = e.va }
+                else if e.name == "_wcmdln" { wcmd_va = e.va }
+                else if e.name == "_pctype" { pctype_ptr = e.va }
+                else if e.name == "_pwctype" { pwctype_ptr = e.va }
+                else if e.name == "_timezone" { tz_va = e.va }
+                else if e.name == "_daylight" { dl_va = e.va }
+                else if e.name == "_HUGE" { huge_va = e.va }
+                else if e.name == "_sys_nerr" { nerr_va = e.va }
+            }
+            assert mut_fmode == state.fmode_va()
+            assert tz_va != 0u64 && dl_va != 0u64 && tz_va != dl_va
+            assert tz_va == crt_tz_zero_cell(mut state) && dl_va == crt_daylight(mut state)
+            assert guest_read_u64(huge_va) == .Some(0x7FF0_0000_0000_0000u64)
+            assert guest_read_u32(nerr_va) == .Some(43u32)
+            assert nerr_va == crt_sys_nerr(mut state)
+            let pctype_tbl = guest_read_u64(pctype_ptr) ?? 0u64
+            assert pctype_tbl != 0u64 && pctype_tbl == crt_pctype_func(mut state)
+            assert guest_read_u64(pwctype_ptr) == .Some(pctype_tbl)
+            let acmd_s = guest_read_u64(acmd_va) ?? 0u64
+            assert acmd_s == crt_get_narrow_winmain_command_line(mut state)
+            assert win32_rt_base.read_cstr_u8(acmd_s, 64)? == "game.exe --arg"
+            let wcmd_s = guest_read_u64(wcmd_va) ?? 0u64
+            assert wcmd_s == crt_get_wide_winmain_command_line(mut state)
+            assert win32_rt_base.read_wstr_u16(wcmd_s, 64)? == "game.exe --arg"
+
+            state.destroy()
+            assert crt_data_exports(state).is_empty()
+            assert state.data_export_span() == (0u64, 0u64)
+
+            // Verify zero duplicate export names across `CRT_EXPORTS`.
+            let seen: Set<str> = Set.new()
+            for i in 0u64..CRT_SYMBOL_COUNT.to_u64() {
+                assert seen.insert(CRT_EXPORTS[i].name.clone())
+            }
+            assert seen.len() == CRT_SYMBOL_COUNT.to_u64()
+        }
+    }
+}
+
+test "fh3 catch-funclet unwind limit, rethrow resolution, ESTypeList, fh4 typed catch, and rtti cd_offset" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.GuestMemSys.vm_alloc(0, ps * 2, port_guest_mem.PROT_RW, 0)
+        assert page != 0u64
+        defer { let _ = port_guest_mem.GuestMemSys.vm_free(page, ps * 2) }
+        let state = CrtState.new(CrtConfig.new(["app.exe"], []))?
+        defer state.destroy()
+
+        // Check remaining CRT data export cells & `_acmdln` / `_fmode` mutation sync.
+        let exports = crt_data_exports(state)
+        let seen_names: Set<str> = Set.new()
+        let mut_acmd = 0u64
+        let mut_osver = 0u64
+        let mut_winver = 0u64
+        let mut_winmaj = 0u64
+        let mut_winmin = 0u64
+        let mut_iob = 0u64
+        let mut_argc = 0u64
+        let mut_commode = 0u64
+        for i in 0u64..exports.len() {
+            let e = exports[i]
+            let _ = seen_names.insert(e.name.clone())
+            if e.name == "_acmdln" { mut_acmd = e.va }
+            else if e.name == "_osver" { mut_osver = e.va }
+            else if e.name == "_winver" { mut_winver = e.va }
+            else if e.name == "_winmajor" { mut_winmaj = e.va }
+            else if e.name == "_winminor" { mut_winmin = e.va }
+            else if e.name == "_iob" { mut_iob = e.va }
+            else if e.name == "__argc" { mut_argc = e.va }
+            else if e.name == "_commode" { mut_commode = e.va }
+        }
+        assert seen_names.len() == 20u64
+        assert mut_iob == crt_iob_func(state)
+        assert mut_argc == crt_p_argc(state)
+        assert mut_commode == crt_p_commode(state)
+        assert guest_read_u32(mut_osver) == .Some(19045u32)
+        assert guest_read_u32(mut_winver) == .Some(0x0A00u32)
+        assert guest_read_u32(mut_winmaj) == .Some(10u32)
+        assert guest_read_u32(mut_winmin) == .Some(0u32)
+        t_wr_cstr(page + 0x1800, "custom.exe")
+        let _ = guest_write_u64(mut_acmd, page + 0x1800)
+        assert crt_get_narrow_winmain_command_line(mut state) == page + 0x1800
+
+        // RTTI `cd_offset` vtordisp subtraction.
+        let img = page
+        t_wr_td(img + 0x40, ".?AUVD@@")
+        let b_vd = t_wr_bcd(img, 0x80, 0x40, 0, 0, -1, 0, 0u32, 0u32)
+        let chd_vd = t_wr_chd(img, 0xA0, 0xB0, 0u32, [b_vd])
+        let vft_vd = t_wr_vft_col(img, 0xC0, 0xE0, 16u32, 4u32, 0x40, chd_vd)
+        let vd_complete = img + 0x100
+        let vd_in = vd_complete + 24u64
+        t_wr_i32(vd_in - 4u64, 8)
+        let _ = guest_write_u64(vd_in, vft_vd)
+        provide { CrtAllocator.Unavailable } {
+            assert crt_rt_cast_to_void(mut state, vd_in) == .Return64(vd_complete)
+        }
+
+        // FH3 catch-funclet unwind stops at `enclosing.try_high` (0), preserving parent state 0.
+        let log_va = page + 0x1000
+        let parent_frame = page + 0x1400
+        let catch_frame = page + 0x1500
+        let _ = guest_write_u64(catch_frame + 0x20, parent_frame)
+        let _ = guest_write_u64(parent_frame + 0x40, 0u64)
+        // UnwindMap at 0x200: 0 -> -1 (0x600), 1 -> 0 (0x610).
+        t_wr_i32(img + 0x200, -1)
+        t_wr_i32(img + 0x204, 0x600)
+        t_wr_i32(img + 0x208, 0)
+        t_wr_i32(img + 0x20C, 0x610)
+        // HandlerType at 0x220: `catch (Base)` at `disp_of_handler = 0x500`, `disp_frame = 0x20`.
+        t_wr_td(img + 0x260, ".?AVBase@@")
+        t_wr_td(img + 0x290, ".?AVWrong@@")
+        let _ = guest_write_u32(img + 0x220 + 0x00, 0u32)
+        let _ = guest_write_u32(img + 0x220 + 0x04, 0x260u32)
+        t_wr_i32(img + 0x220 + 0x08, 0)
+        let _ = guest_write_u32(img + 0x220 + 0x0C, 0x500u32)
+        let _ = guest_write_u32(img + 0x220 + 0x10, 0x20u32)
+        // TryBlockMap at 0x240: try_low=0, try_high=0, catch_high=1.
+        t_wr_i32(img + 0x240 + 0x00, 0)
+        t_wr_i32(img + 0x240 + 0x04, 0)
+        t_wr_i32(img + 0x240 + 0x08, 1)
+        t_wr_i32(img + 0x240 + 0x0C, 1)
+        t_wr_i32(img + 0x240 + 0x10, 0x220)
+        // IPtoStateMap at 0x2C0: 0x300 -> 0, 0x500 -> 1.
+        t_wr_i32(img + 0x2C0, 0x300)
+        t_wr_i32(img + 0x2C4, 0)
+        t_wr_i32(img + 0x2C8, 0x500)
+        t_wr_i32(img + 0x2CC, 1)
+        // Empty `ESTypeList` at 0x2E0 (`throw()`).
+        t_wr_i32(img + 0x2E0, 0)
+        t_wr_i32(img + 0x2E4, 0)
+        // FuncInfo3 at 0x320.
+        let _ = guest_write_u32(img + 0x320 + 0x00, x86_eh.EH_MAGIC_NUMBER3)
+        t_wr_i32(img + 0x320 + 0x04, 2)
+        t_wr_i32(img + 0x320 + 0x08, 0x200)
+        let _ = guest_write_u32(img + 0x320 + 0x0C, 1u32)
+        t_wr_i32(img + 0x320 + 0x10, 0x240)
+        let _ = guest_write_u32(img + 0x320 + 0x14, 2u32)
+        t_wr_i32(img + 0x320 + 0x18, 0x2C0)
+        t_wr_i32(img + 0x320 + 0x1C, 0x40)
+        t_wr_i32(img + 0x320 + 0x20, 0x2E0)
+
+        let rf_va = page + 0x1600
+        let hd_va = page + 0x1620
+        let exc_va = page + 0x1640
+        let dc_va = page + 0x1700
+        let _ = guest_write_u32(rf_va, 0x500u32)
+        let _ = guest_write_u32(rf_va + 4, 0x580u32)
+        let _ = guest_write_u32(hd_va, 0x320u32)
+
+        // ThrowInfo for `Base` at 0x400.
+        let _ = guest_write_u32(img + 0x420 + 0x04, 0x260u32)
+        t_wr_i32(img + 0x420 + 0x0C, -1)
+        t_wr_i32(img + 0x420 + 0x14, 8)
+        let _ = guest_write_u32(img + 0x410, 1u32)
+        let _ = guest_write_u32(img + 0x414, 0x420u32)
+        let _ = guest_write_u32(img + 0x400 + 0x0C, 0x410u32)
+        // ThrowInfo for `Wrong` at 0x440.
+        let _ = guest_write_u32(img + 0x460 + 0x04, 0x290u32)
+        t_wr_i32(img + 0x460 + 0x0C, -1)
+        let _ = guest_write_u32(img + 0x450, 1u32)
+        let _ = guest_write_u32(img + 0x454, 0x460u32)
+        let _ = guest_write_u32(img + 0x440 + 0x0C, 0x450u32)
+
+        let unw_exc = win32_abi_core.ExceptionRecord.for_guest(win32_abi_core.CXX_EXCEPTION, img + 0x510, [])
+        unw_exc.flags = win32_abi_core.EXCEPTION_UNWINDING
+        assert (try x86_eh.write_exception_record_raw(exc_va, unw_exc)).is_ok()
+        let dc = win32_abi_core.DispatcherContext {
+            control_pc: img + 0x510
+            image_base: img
+            function_entry: rf_va
+            establisher_frame: catch_frame
+            handler_data: hd_va
+        }
+        assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+        provide { EhRttiRecDispatch(log_va) } {
+            assert crt_cxx_frame_handler3_with_state(mut state, exc_va, catch_frame, 0u64, dc_va)
+                == .Return(win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP)
+            // Only state 1 (`0x610`) ran with `parent_frame` in `rdx`; state 0 was untouched.
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10) == img + 0x610
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20) == parent_frame
+            assert guest_read_u64(parent_frame + 0x40) == .Some(0u64)
+
+            // Direct `(0, 0)` rethrow resolves from `state`'s active exception stack in parent frame.
+            let _ = guest_write_u32(rf_va, 0x300u32)
+            dc.control_pc = img + 0x310
+            dc.establisher_frame = parent_frame
+            assert (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
+            crt_cxx_push_active_exception(mut state, 0xFACEu64, img + 0x400, img, 0xE000u64, 0xC000u64)
+            let rt_exc = win32_abi_core.ExceptionRecord.for_guest(
+                win32_abi_core.CXX_EXCEPTION,
+                img + 0x310,
+                [CXX_THROW_MAGIC, 0u64, 0u64, 0u64],
+            )
+            assert (try x86_eh.write_exception_record_raw(exc_va, rt_exc)).is_ok()
+            assert crt_cxx_frame_handler3_with_state(mut state, exc_va, parent_frame, 0u64, dc_va)
+                is .UnwindToHandler(_)
+            let .Some(rplan) = crt_cxx_take_last_catch_plan(mut state) else { assert false; return }
+            assert rplan.is_rethrow && rplan.exc_obj_va == 0xFACEu64 && rplan.handler_va == img + 0x500
+
+            // Empty `ESTypeList` terminates when `Wrong` does not match `Base`.
+            let bad_exc = win32_abi_core.ExceptionRecord.for_guest(
+                win32_abi_core.CXX_EXCEPTION,
+                img + 0x310,
+                [CXX_THROW_MAGIC, 0xBEEFu64, img + 0x440, img],
+            )
+            assert (try x86_eh.write_exception_record_raw(exc_va, bad_exc)).is_ok()
+            assert crt_cxx_frame_handler3_with_state(mut state, exc_va, parent_frame, 0u64, dc_va)
+                == .ExitProcess(CRT_ABORT_EXIT_CODE)
+
+            // Shared FH4 typed catch matches `Base` and rejects `Wrong`.
+            let fi4_rva = 0x700u64
+            let _ = guest_write_u8(img + fi4_rva, x86_eh.FH4_HAS_TRY_BLOCK_MAP)
+            let _ = guest_write_u32(img + fi4_rva + 1, 0x720u32)
+            let _ = guest_write_u32(img + fi4_rva + 5, 0x740u32)
+            let _ = guest_write_u8(img + 0x740, 0x02u8)
+            let _ = guest_write_u8(img + 0x741, 0x00u8)
+            let _ = guest_write_u8(img + 0x742, 0x02u8)
+            let _ = guest_write_u8(img + 0x720, 0x02u8)
+            let _ = guest_write_u8(img + 0x721, 0x00u8)
+            let _ = guest_write_u8(img + 0x722, 0x00u8)
+            let _ = guest_write_u8(img + 0x723, 0x02u8)
+            let _ = guest_write_u32(img + 0x724, 0x760u32)
+            let _ = guest_write_u8(img + 0x760, 0x02u8)
+            let _ = guest_write_u8(img + 0x761, x86_eh.FH4_HANDLER_HAS_TYPE)
+            let _ = guest_write_u32(img + 0x762, 0x260u32)
+            let _ = guest_write_u32(img + 0x766, 0x780u32)
+            let _ = guest_write_u32(hd_va, fi4_rva.to_u32())
+            assert crt_cxx_frame_handler4(exc_va, parent_frame, 0u64, dc_va)
+                == .Return(win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP)
+            let ok4_exc = win32_abi_core.ExceptionRecord.for_guest(
+                win32_abi_core.CXX_EXCEPTION,
+                img + 0x310,
+                [CXX_THROW_MAGIC, 0x1234u64, img + 0x400, img],
+            )
+            assert (try x86_eh.write_exception_record_raw(exc_va, ok4_exc)).is_ok()
+            assert crt_cxx_frame_handler4(exc_va, parent_frame, 0u64, dc_va) == .UnwindToHandler(HandlerTarget {
+                target_frame: parent_frame
+                target_ip: img + 0x780
+                exception_record_va: exc_va
+                return_value: 0x1234u64
+                context_va: 0u64
+            })
+        }
+    }
+}
