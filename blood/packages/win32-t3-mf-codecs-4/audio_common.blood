@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mp3dmod.rs (Wine 11.23 dlls/mp3dmod/,
+// LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Shared audio DMO/MFT stream descriptors, packed `WAVEFORMATEX` (18 bytes)
+/// helpers, and MPEG-1/2/2.5 Layer I/II/III frame header parser reused by
+/// `mp3dmod.dll` and `wmadmod.dll`.
+namespace win32_t3_mf_codecs_4
+
+priv const WAVE_FORMAT_EX_SIZE: u64 = 18u64
+
+priv struct AudioStreamSpec {
+    subtype: port_bytes.Guid
+    format_tag: u16
+    channels: u16
+    sample_rate: u32
+    avg_bytes_per_sec: u32
+    block_align: u16
+    bits_per_sample: u16
+    extra_data: Vec<u8>
+}
+
+priv fn clone_audio_spec(s: AudioStreamSpec) -> AudioStreamSpec {
+    let extra: Vec<u8> = Vec.with_capacity(s.extra_data.len())
+    for i in 0u64..s.extra_data.len() { extra.push(s.extra_data[i]) }
+    AudioStreamSpec {
+        subtype: s.subtype
+        format_tag: s.format_tag
+        channels: s.channels
+        sample_rate: s.sample_rate
+        avg_bytes_per_sec: s.avg_bytes_per_sec
+        block_align: s.block_align
+        bits_per_sample: s.bits_per_sample
+        extra_data: move extra
+    }
+}
+
+priv fn audio_spec_pcm(channels: u16, sample_rate: u32, bits_per_sample: u16) -> AudioStreamSpec {
+    let ba_raw = sat_mul16(channels, bits_per_sample / 8u16)
+    let ba = if ba_raw == 0u16 { 1u16 } else { ba_raw }
+    AudioStreamSpec {
+        subtype: MF_AUDIO_FORMAT_PCM
+        format_tag: WAVE_FMT_PCM
+        channels
+        sample_rate
+        avg_bytes_per_sec: sat_mul32(sample_rate, ba.to_u32())
+        block_align: ba
+        bits_per_sample
+        extra_data: []
+    }
+}
+
+priv fn audio_spec_float(channels: u16, sample_rate: u32) -> AudioStreamSpec {
+    let ba_raw = sat_mul16(channels, 4u16)
+    let ba = if ba_raw < 4u16 { 4u16 } else { ba_raw }
+    AudioStreamSpec {
+        subtype: MF_AUDIO_FORMAT_FLOAT
+        format_tag: WAVE_FMT_IEEE_FLOAT
+        channels
+        sample_rate
+        avg_bytes_per_sec: sat_mul32(sample_rate, ba.to_u32())
+        block_align: ba
+        bits_per_sample: 32u16
+        extra_data: []
+    }
+}
+
+priv fn audio_spec_stub(sub: port_bytes.Guid) -> AudioStreamSpec {
+    AudioStreamSpec {
+        subtype: sub
+        format_tag: (sub.data1 & 0xFFFFu32).to_u16()
+        channels: 0u16
+        sample_rate: 0u32
+        avg_bytes_per_sec: 0u32
+        block_align: 0u16
+        bits_per_sample: 0u16
+        extra_data: []
+    }
+}
+
+priv fn guid_in_slice(g: port_bytes.Guid, list: [port_bytes.Guid]) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == g { return true }
+    }
+    false
+}
+
+priv fn parse_audio_dmo_media_type(
+    pmt: u64,
+    allowed: [port_bytes.Guid],
+) -> Result<AudioStreamSpec, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if pmt == 0u64 || !readable(pmt, DMO_MEDIA_TYPE_SIZE) { return .Err(E_POINTER) }
+    let major = guest_read_guid_raw(pmt)
+    if major != MF_MEDIA_TYPE_AUDIO { return .Err(DMO_E_TYPE_NOT_ACCEPTED) }
+    let subtype = guest_read_guid_raw(pmt + 16u64)
+    if !guid_in_slice(subtype, allowed) { return .Err(DMO_E_TYPE_NOT_ACCEPTED) }
+    let fmttype = guest_read_guid_raw(pmt + 44u64)
+    let cb_fmt = guest_rd_u32(pmt + 72u64).to_u64()
+    let pb_fmt = guest_rd_u64_raw(pmt + 80u64)
+    if fmttype != FORMAT_WAVE_FORMAT_EX || pb_fmt == 0u64 || cb_fmt < WAVE_FORMAT_EX_SIZE {
+        return .Err(DMO_E_TYPE_NOT_ACCEPTED)
+    }
+    if !readable(pb_fmt, WAVE_FORMAT_EX_SIZE) { return .Err(DMO_E_TYPE_NOT_ACCEPTED) }
+    let tag = guest_rd_u16(pb_fmt)
+    let channels = guest_rd_u16(pb_fmt + 2u64)
+    let sr = guest_rd_u32(pb_fmt + 4u64)
+    let avg = guest_rd_u32(pb_fmt + 8u64)
+    let align = guest_rd_u16(pb_fmt + 12u64)
+    let bits = guest_rd_u16(pb_fmt + 14u64)
+    let cb_size = guest_rd_u16(pb_fmt + 16u64).to_u64()
+    if channels == 0u16 || sr == 0u32 { return .Err(DMO_E_TYPE_NOT_ACCEPTED) }
+    let avail = cb_fmt - WAVE_FORMAT_EX_SIZE
+    let extra_len = if avail < cb_size { avail } else { cb_size }
+    let extra: Vec<u8> = if extra_len > 0u64 {
+        if !readable(pb_fmt + WAVE_FORMAT_EX_SIZE, extra_len) { return .Err(DMO_E_TYPE_NOT_ACCEPTED) }
+        guest_read_bytes(pb_fmt + WAVE_FORMAT_EX_SIZE, extra_len)
+    } else { [] }
+    .Ok(AudioStreamSpec {
+        subtype, format_tag: tag, channels, sample_rate: sr,
+        avg_bytes_per_sec: avg, block_align: align, bits_per_sample: bits,
+        extra_data: move extra
+    })
+}
+
+priv fn write_audio_dmo_media_type(
+    mut state: MfCodecs4State,
+    pmt: u64,
+    spec: AudioStreamSpec,
+    include_fmt: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if pmt == 0u64 || !writable(pmt, DMO_MEDIA_TYPE_SIZE) { return E_POINTER }
+    let fixed = spec.format_tag == WAVE_FMT_PCM || spec.format_tag == WAVE_FMT_IEEE_FLOAT
+    let cb: u32 = 0u32
+    let pb: u64 = 0u64
+    if include_fmt && spec.channels > 0u16 && spec.sample_rate > 0u32 {
+        let total = WAVE_FORMAT_EX_SIZE + spec.extra_data.len()
+        pb = task_alloc(mut state, total)
+        if pb == 0u64 { return E_OUTOFMEMORY }
+        guest_wr_u16(pb, spec.format_tag)
+        guest_wr_u16(pb + 2u64, spec.channels)
+        guest_wr_u32(pb + 4u64, spec.sample_rate)
+        guest_wr_u32(pb + 8u64, spec.avg_bytes_per_sec)
+        guest_wr_u16(pb + 12u64, spec.block_align)
+        guest_wr_u16(pb + 14u64, spec.bits_per_sample)
+        guest_wr_u16(pb + 16u64, low_u16(spec.extra_data.len()))
+        if !spec.extra_data.is_empty() {
+            guest_write_bytes(pb + WAVE_FORMAT_EX_SIZE, spec.extra_data.view_of())
+        }
+        cb = low_u32(total)
+    }
+    guest_zero(pmt, DMO_MEDIA_TYPE_SIZE)
+    guest_write_guid_raw(pmt, MF_MEDIA_TYPE_AUDIO)
+    guest_write_guid_raw(pmt + 16u64, spec.subtype)
+    guest_wr_u32(pmt + 32u64, if fixed { 1u32 } else { 0u32 })
+    guest_wr_u32(pmt + 40u64, if fixed { spec.block_align.to_u32() } else { 0u32 })
+    guest_write_guid_raw(pmt + 44u64, if include_fmt { FORMAT_WAVE_FORMAT_EX } else { GUID_ZERO })
+    guest_wr_u32(pmt + 72u64, cb)
+    guest_wr_u64(pmt + 80u64, pb)
+    S_OK
+}
+
+priv fn parse_audio_mf_media_type(
+    mut state: MfCodecs4State,
+    mt: u64,
+    allowed: [port_bytes.Guid],
+) -> Result<AudioStreamSpec, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if mt == 0u64 { return .Err(E_POINTER) }
+    let .Some(major) = mf_attr_get_guid(mut state, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    if major != MF_MEDIA_TYPE_AUDIO { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(subtype) = mf_attr_get_guid(mut state, mt, MF_MT_SUBTYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    if !guid_in_slice(subtype, allowed) { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(ch) = mf_attr_get_u32(mut state, mt, MF_MT_AUDIO_NUM_CHANNELS) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let .Some(sr) = mf_attr_get_u32(mut state, mt, MF_MT_AUDIO_SAMPLES_PER_SECOND) else { return .Err(MF_E_INVALIDMEDIATYPE) }
+    if ch == 0u32 || ch > 8u32 || sr == 0u32 { return .Err(MF_E_INVALIDMEDIATYPE) }
+    let def_bits: u32 = if subtype == MF_AUDIO_FORMAT_FLOAT { 32u32 } else { 16u32 }
+    let bits = (mf_attr_get_u32(mut state, mt, MF_MT_AUDIO_BITS_PER_SAMPLE) ?? def_bits).to_u16()
+    let b8 = if bits < 8u16 { 8u32 } else { bits.to_u32() }
+    let def_ba = ch * (b8 / 8u32)
+    let ba_raw = mf_attr_get_u32(mut state, mt, MF_MT_AUDIO_BLOCK_ALIGNMENT) ?? (if def_ba == 0u32 { 1u32 } else { def_ba })
+    let ba = (ba_raw & 0xFFFFu32).to_u16()
+    let avg = mf_attr_get_u32(mut state, mt, MF_MT_AUDIO_AVG_BYTES_PER_SECOND) ?? sat_mul32(sr, ba.to_u32())
+    .Ok(AudioStreamSpec {
+        subtype, format_tag: (subtype.data1 & 0xFFFFu32).to_u16(),
+        channels: ch.to_u16(), sample_rate: sr, avg_bytes_per_sec: avg,
+        block_align: ba, bits_per_sample: bits, extra_data: []
+    })
+}
+
+priv fn create_audio_mf_media_type(
+    mut state: MfCodecs4State,
+    spec: AudioStreamSpec,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    let mt = match MfCodecs4Host.mf_create_media_type() {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    if mt == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = mf_attr_set_guid(mut state, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO)
+    let _ = mf_attr_set_guid(mut state, mt, MF_MT_SUBTYPE, spec.subtype)
+    let _ = mf_attr_set_u32(mut state, mt, MF_MT_ALL_SAMPLES_INDEPENDENT, 1u32)
+    if spec.channels > 0u16 && spec.sample_rate > 0u32 {
+        let _ = mf_attr_set_u32(mut state, mt, MF_MT_AUDIO_NUM_CHANNELS, spec.channels.to_u32())
+        let _ = mf_attr_set_u32(mut state, mt, MF_MT_AUDIO_SAMPLES_PER_SECOND, spec.sample_rate)
+        if spec.bits_per_sample > 0u16 {
+            let _ = mf_attr_set_u32(mut state, mt, MF_MT_AUDIO_BITS_PER_SAMPLE, spec.bits_per_sample.to_u32())
+        }
+        if spec.block_align > 0u16 {
+            let _ = mf_attr_set_u32(mut state, mt, MF_MT_AUDIO_BLOCK_ALIGNMENT, spec.block_align.to_u32())
+            let _ = mf_attr_set_u32(mut state, mt, MF_MT_SAMPLE_SIZE, spec.block_align.to_u32())
+        }
+        if spec.avg_bytes_per_sec > 0u32 {
+            let _ = mf_attr_set_u32(mut state, mt, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, spec.avg_bytes_per_sec)
+        }
+        if spec.format_tag == WAVE_FMT_PCM || spec.format_tag == WAVE_FMT_IEEE_FLOAT {
+            let _ = mf_attr_set_u32(mut state, mt, MF_MT_FIXED_SIZE_SAMPLES, 1u32)
+        }
+    }
+    .Ok(mt)
+}
+
+// ---------------------------------------------------------------------------
+// MPEG-1/2/2.5 Audio Frame Header Parser
+// ---------------------------------------------------------------------------
+
+/// Decoded MPEG-1/2/2.5 Layer I/II/III frame header.
+@derive(Copy, Eq, Show)
+pub struct MpegFrameHeader {
+    pub sample_rate: u32
+    pub channels: u16
+    pub bitrate_kbps: u32
+    pub frame_bytes: u64
+    pub samples_per_frame: u64
+}
+
+priv const MPEG_SR_V1: [u32; 3] = [44100u32, 48000u32, 32000u32]
+priv const MPEG_SR_V2: [u32; 3] = [22050u32, 24000u32, 16000u32]
+priv const MPEG_SR_V25: [u32; 3] = [11025u32, 12000u32, 8000u32]
+priv const BR_V1_L1: [u32; 16] = [0u32, 32u32, 64u32, 96u32, 128u32, 160u32, 192u32, 224u32, 256u32, 288u32, 320u32, 352u32, 384u32, 416u32, 448u32, 0u32]
+priv const BR_V1_L2: [u32; 16] = [0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32, 384u32, 0u32]
+priv const BR_V1_L3: [u32; 16] = [0u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 160u32, 192u32, 224u32, 256u32, 320u32, 0u32]
+priv const BR_V2_L1: [u32; 16] = [0u32, 32u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32, 176u32, 192u32, 224u32, 256u32, 0u32]
+priv const BR_V2_L23: [u32; 16] = [0u32, 8u32, 16u32, 24u32, 32u32, 40u32, 48u32, 56u32, 64u32, 80u32, 96u32, 112u32, 128u32, 144u32, 160u32, 0u32]
+
+/// Parse an MPEG-1/2/2.5 Layer I/II/III frame header at the start of `data`.
+pub fn parse_mpeg_frame_header(data: [u8]) -> Option<MpegFrameHeader> {
+    if data.len() < 4u64 { return .None }
+    let hdr = (data[0u64].to_u32() << 24u32)
+        | (data[1u64].to_u32() << 16u32)
+        | (data[2u64].to_u32() << 8u32)
+        | data[3u64].to_u32()
+    if (hdr & 0xFFE0_0000u32) != 0xFFE0_0000u32 { return .None }
+    let ver = (hdr >> 19u32) & 3u32
+    let layer = (hdr >> 17u32) & 3u32
+    let br_idx = ((hdr >> 12u32) & 0x0Fu32).to_u64()
+    let sr_idx = ((hdr >> 10u32) & 3u32).to_u64()
+    let pad = ((hdr >> 9u32) & 1u32).to_u64()
+    let ch_mode = (hdr >> 6u32) & 3u32
+    if ver == 1u32 || layer == 0u32 || br_idx == 0u64 || br_idx == 15u64 || sr_idx == 3u64 {
+        return .None
+    }
+    let sample_rate = match ver {
+        3u32 => MPEG_SR_V1[sr_idx]
+        2u32 => MPEG_SR_V2[sr_idx]
+        _ => MPEG_SR_V25[sr_idx]
+    }
+    let is_v1 = ver == 3u32
+    let bitrate_kbps = if is_v1 && layer == 3u32 { BR_V1_L1[br_idx] }
+        else if is_v1 && layer == 2u32 { BR_V1_L2[br_idx] }
+        else if is_v1 && layer == 1u32 { BR_V1_L3[br_idx] }
+        else if !is_v1 && layer == 3u32 { BR_V2_L1[br_idx] }
+        else { BR_V2_L23[br_idx] }
+    if bitrate_kbps == 0u32 { return .None }
+    let bps = bitrate_kbps.to_u64() * 1000u64
+    let sr64 = sample_rate.to_u64()
+    let (spf, fb) = if layer == 3u32 {
+        (384u64, ((12u64 * bps) / sr64 + pad) * 4u64)
+    } else if layer == 2u32 || is_v1 {
+        (1152u64, (144u64 * bps) / sr64 + pad)
+    } else {
+        (576u64, (72u64 * bps) / sr64 + pad)
+    }
+    .Some(MpegFrameHeader {
+        sample_rate
+        channels: if ch_mode == 3u32 { 1u16 } else { 2u16 }
+        bitrate_kbps
+        frame_bytes: fb
+        samples_per_frame: spf
+    })
+}
+
+/// Shared `IPropertyStore` `GetAt` / `GetValue` / `SetValue` helpers for `msvdsp` and `wmadmod`.
+priv fn prop_store_get_at(props: Map<PropertyKey, PropVariantRaw>, idx: u32, pkey: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if pkey == 0u64 || !writable(pkey, 20u64) { return E_POINTER }
+    let keys = props.keys_view()
+    if idx.to_u64() >= keys.len() { return E_INVALIDARG }
+    write_prop_key(pkey, keys[idx.to_u64()])
+    S_OK
+}
+
+priv fn prop_store_get_value(props: Map<PropertyKey, PropVariantRaw>, pkey: u64, pval: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if pkey == 0u64 || pval == 0u64 || !readable(pkey, 20u64) || !writable(pval, 24u64) { return E_POINTER }
+    let k = read_prop_key(pkey)
+    let v = props.lookup(k) ?? PropVariantRaw.default()
+    write_prop_variant(pval, v)
+    S_OK
+}
+
+priv fn prop_store_set_value(mut props: Map<PropertyKey, PropVariantRaw>, pkey: u64, pval: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if pkey == 0u64 || pval == 0u64 || !readable(pkey, 20u64) || !readable(pval, 24u64) { return E_POINTER }
+    props.insert(read_prop_key(pkey), read_prop_variant(pval))
+    S_OK
+}

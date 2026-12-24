@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{drmclien,dxva2,mp3dmod,msvdsp,rtworkq,
+// strmdll,winedmo,wmadmod,colorcnv,mfplat}.rs (Wine 11.23 / 12.0-rc2 headers).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Core ABI constants, slot `0x96` synthetic dispatch layout, canonical DLL
+/// keys, `HRESULT` / `NTSTATUS` / Win32 error codes, shared GUIDs/IIDs,
+/// internal COM vtable slot offsets, and `Win64Args` helpers.
+namespace win32_t3_mf_codecs_4
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL keys registered into `win32_abi_core.DllRegistry`.
+pub const DLL_DRMCLIEN: str = "drmclien.dll"
+pub const DLL_DXVA2: str = "dxva2.dll"
+pub const DLL_MEDIADECODERS: str = "mediadecoders_windowsdesktop.dll"
+pub const DLL_MP3DMOD: str = "mp3dmod.dll"
+pub const DLL_MSVDSP: str = "msvdsp.dll"
+pub const DLL_RTWORKQ: str = "rtworkq.dll"
+pub const DLL_STRMDLL: str = "strmdll.dll"
+pub const DLL_WINEDMO: str = "winedmo.dll"
+pub const DLL_WMADMOD: str = "wmadmod.dll"
+
+/// Retail PE image name for `DLL_MEDIADECODERS` (mapped in `port-manifest/dll_map.blood`).
+pub const DLL_MEDIADECODERS_PE_NAME: str = "mediadecoders.windowsdesktop.dll"
+
+/// Number of canonical DLLs covered by this bundle.
+pub const DLL_COUNT: u64 = 9u64
+
+/// Exclusive 16 MiB synthetic dispatch band `[0xFFFF_4000_9600_0000, 0xFFFF_4000_9700_0000)`.
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_9600_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper limit of the reserved 16 MiB band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_9700_0000u64
+
+/// Per-DLL `.FnPtr` export counts and dense base indices (`0..148`).
+pub const DRMCLIEN_BASE_ID: u64 = 0u64
+pub const DRMCLIEN_EXPORT_COUNT: u64 = 31u64
+pub const DXVA2_BASE_ID: u64 = 31u64
+pub const DXVA2_EXPORT_COUNT: u64 = 25u64
+pub const MEDIADECODERS_BASE_ID: u64 = 56u64
+pub const MEDIADECODERS_EXPORT_COUNT: u64 = 28u64
+pub const MP3DMOD_BASE_ID: u64 = 84u64
+pub const MP3DMOD_EXPORT_COUNT: u64 = 5u64
+pub const MSVDSP_BASE_ID: u64 = 89u64
+pub const MSVDSP_EXPORT_COUNT: u64 = 4u64
+pub const RTWORKQ_BASE_ID: u64 = 93u64
+pub const RTWORKQ_EXPORT_COUNT: u64 = 38u64
+pub const STRMDLL_BASE_ID: u64 = 131u64
+pub const STRMDLL_EXPORT_COUNT: u64 = 5u64
+pub const WINEDMO_BASE_ID: u64 = 136u64
+pub const WINEDMO_EXPORT_COUNT: u64 = 8u64
+pub const WMADMOD_BASE_ID: u64 = 144u64
+pub const WMADMOD_EXPORT_COUNT: u64 = 4u64
+
+/// Total primary `.FnPtr` exports owned by this package (`148`).
+pub const EXPORT_COUNT: u64 = 148u64
+/// Total `.DataPtr` exports (`5` `??_7...@media@cohtml@@6B@` vftables).
+pub const DATA_EXPORT_COUNT: u64 = 5u64
+/// Total `db/win32_apis.tsv` `impl` exports covered (`148 + 5 = 153`).
+pub const TOTAL_EXPORT_COUNT: u64 = 153u64
+/// Total fixed PE ordinals (`37` dual named@ord `1..=37` on `rtworkq.dll`).
+pub const ORDINAL_COUNT: u64 = 37u64
+/// Number of ordinal-only (`-noname`) exports (`0`).
+pub const ORDINAL_ONLY_COUNT: u64 = 0u64
+/// Number of forwarder exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary `.FnPtr` dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM/C++ vtable dispatch tokens (stride `16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Total internal vtable dispatch / pointer slots (`320`, `2,560` bytes of RO pointers).
+pub const COM_VTABLE_COUNT: u64 = 320u64
+/// Exclusive upper bound of internal COM/C++ vtable dispatch tokens.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow space).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return address).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Size in bytes of the exported `mediadecoders` `BASE_VTBL` (`16 * 8 = 128`).
+pub const MEDIADECODERS_BASE_VTBL_BYTES: u64 = 128u64
+
+// ---------------------------------------------------------------------------
+// Internal COM / C++ vtable slot layout (indices relative to `COM_VTABLE_BASE`)
+// ---------------------------------------------------------------------------
+
+priv const VT_MD_BASE: u64 = 0u64 // 16 slots (cohtml::media BASE_VTBL, all dtor_noop)
+priv const VT_MD_DEC: u64 = 16u64 // 6 slots (IDecoder)
+priv const VT_MD_DMX: u64 = 22u64 // 7 slots (IDemuxer)
+priv const VT_DXVA_MGR: u64 = 29u64 // 10 slots (IDirect3DDeviceManager9)
+priv const VT_DXVA_VPSVC: u64 = 39u64 // 12 slots (IDirectXVideoProcessorService)
+priv const VT_DXVA_VDSVC: u64 = 51u64 // 8 slots (IDirectXVideoDecoderService)
+priv const VT_DXVA_VP: u64 = 59u64 // 9 slots (IDirectXVideoProcessor)
+priv const VT_MP3_DMO: u64 = 68u64 // 24 slots (mp3dmod IMediaObject)
+priv const VT_MP3_MFT: u64 = 92u64 // 26 slots (mp3dmod IMFTransform)
+priv const VT_MP3_CF: u64 = 118u64 // 5 slots (mp3dmod IClassFactory)
+priv const VT_DSP_DMO: u64 = 123u64 // 24 slots (msvdsp IMediaObject)
+priv const VT_DSP_MFT: u64 = 147u64 // 26 slots (msvdsp IMFTransform)
+priv const VT_DSP_PROPS: u64 = 173u64 // 8 slots (msvdsp IPropertyStore)
+priv const VT_DSP_CF: u64 = 181u64 // 5 slots (msvdsp IClassFactory)
+priv const VT_WMA_DMO: u64 = 186u64 // 24 slots (wmadmod IMediaObject)
+priv const VT_WMA_MFT: u64 = 210u64 // 26 slots (wmadmod IMFTransform)
+priv const VT_WMA_PROPS: u64 = 236u64 // 8 slots (wmadmod IPropertyStore)
+priv const VT_WMA_BAG: u64 = 244u64 // 5 slots (wmadmod IPropertyBag)
+priv const VT_WMA_CF: u64 = 249u64 // 5 slots (wmadmod IClassFactory)
+priv const VT_WMA_INNER: u64 = 254u64 // 3 slots (wmadmod/wine inner IUnknown)
+priv const VT_WMA_W_DMO: u64 = 257u64 // 24 slots (wmadmod/wine IMediaObject)
+priv const VT_WMA_W_MFT: u64 = 281u64 // 26 slots (wmadmod/wine IMFTransform)
+priv const VT_WMA_W_PROPS: u64 = 307u64 // 8 slots (wmadmod/wine IPropertyStore)
+priv const VT_WMA_W_BAG: u64 = 315u64 // 5 slots (wmadmod/wine IPropertyBag)
+
+// ---------------------------------------------------------------------------
+// Standard BOOL, HRESULT, NTSTATUS, and Win32 error codes
+// ---------------------------------------------------------------------------
+
+pub const TRUE: i32 = win32_abi_core.TRUE
+pub const FALSE: i32 = win32_abi_core.FALSE
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const E_UNEXPECTED: i32 = -2147418113i32 // 0x8000FFFF
+pub const E_NOTIMPL: i32 = -2147467263i32 // 0x80004001
+pub const E_NOINTERFACE: i32 = -2147467262i32 // 0x80004002
+pub const E_POINTER: i32 = -2147467261i32 // 0x80004003
+pub const E_FAIL: i32 = -2147467259i32 // 0x80004005
+pub const E_HANDLE: i32 = -2147024890i32 // 0x80070006
+pub const E_OUTOFMEMORY: i32 = -2147024882i32 // 0x8007000E
+pub const E_INVALIDARG: i32 = -2147024809i32 // 0x80070057
+pub const HRESULT_INSUFFICIENT_BUFFER: i32 = -2147024774i32 // 0x8007007A
+pub const HRESULT_INVALID_TASK_NAME: i32 = -2147023346i32 // 0x8007060E
+pub const CLASS_E_NOAGGREGATION: i32 = -2147221232i32 // 0x80040110
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = -2147221231i32 // 0x80040111
+
+pub const DMO_E_INVALIDSTREAMINDEX: i32 = -2147220991i32 // 0x80040201
+pub const DMO_E_TYPE_NOT_SET: i32 = -2147220989i32 // 0x80040203
+pub const DMO_E_NOTACCEPTING: i32 = -2147220988i32 // 0x80040204
+pub const DMO_E_TYPE_NOT_ACCEPTED: i32 = -2147220987i32 // 0x80040205
+pub const DMO_E_NO_MORE_ITEMS: i32 = -2147220986i32 // 0x80040206
+
+pub const DXVA2_E_NOT_INITIALIZED: i32 = -2147217408i32 // 0x80041000
+pub const DXVA2_E_NEW_VIDEO_DEVICE: i32 = -2147217407i32 // 0x80041001
+pub const DXVA2_E_VIDEO_DEVICE_LOCKED: i32 = -2147217406i32 // 0x80041002
+
+pub const MF_E_BUFFERTOOSMALL: i32 = -1072875855i32 // 0xC00D36B1
+pub const MF_E_INVALIDREQUEST: i32 = -1072875854i32 // 0xC00D36B2
+pub const MF_E_INVALIDSTREAMNUMBER: i32 = -1072875853i32 // 0xC00D36B3
+pub const MF_E_INVALIDMEDIATYPE: i32 = -1072875852i32 // 0xC00D36B4
+pub const MF_E_NOTACCEPTING: i32 = -1072875851i32 // 0xC00D36B5
+pub const MF_E_NOT_INITIALIZED: i32 = -1072875850i32 // 0xC00D36B6
+pub const MF_E_NO_MORE_TYPES: i32 = -1072875847i32 // 0xC00D36B9
+pub const MF_E_INVALID_FORMAT: i32 = -1072875829i32 // 0xC00D36CB
+pub const MF_E_NOT_FOUND: i32 = -1072875819i32 // 0xC00D36D5
+pub const MF_E_ATTRIBUTENOTFOUND: i32 = -1072875802i32 // 0xC00D36E6
+pub const MF_E_OPERATION_CANCELLED: i32 = -1072875795i32 // 0xC00D36ED
+pub const MF_E_INVALID_WORKQUEUE: i32 = -1072875777i32 // 0xC00D36FF
+pub const MF_E_SHUTDOWN: i32 = -1072873851i32 // 0xC00D3E85
+pub const MF_E_TRANSFORM_TYPE_NOT_SET: i32 = -1072861856i32 // 0xC00D6D60
+pub const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = -1072861838i32 // 0xC00D6D72
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_UNSUCCESSFUL: i32 = -1073741823i32 // 0xC0000001
+pub const STATUS_INVALID_HANDLE: i32 = -1073741816i32 // 0xC0000008
+pub const STATUS_INVALID_PARAMETER: i32 = -1073741811i32 // 0xC000000D
+pub const STATUS_END_OF_FILE: i32 = -1073741807i32 // 0xC0000011
+pub const STATUS_NO_MEMORY: i32 = -1073741801i32 // 0xC0000017
+pub const STATUS_BUFFER_TOO_SMALL: i32 = -1073741789i32 // 0xC0000023
+pub const STATUS_NOT_SUPPORTED: i32 = -1073741637i32 // 0xC00000BB
+pub const STATUS_NOT_FOUND: i32 = -1073741275i32 // 0xC0000225
+pub const STATUS_DEVICE_BUSY: i32 = -2147483631i32 // 0x80000011
+
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+
+pub const MF_TICKS_PER_SECOND: u64 = 10_000_000u64
+
+// ---------------------------------------------------------------------------
+// DMO / MFT flags & wave format constants
+// ---------------------------------------------------------------------------
+
+priv const DMO_INPUT_STREAMF_WHOLE_SAMPLES: u32 = 1u32
+priv const DMO_INPUT_STREAMF_SINGLE_SAMPLE_PER_BUFFER: u32 = 2u32
+priv const DMO_INPUT_STREAMF_FIXED_SAMPLE_SIZE: u32 = 4u32
+priv const DMO_OUTPUT_STREAMF_WHOLE_SAMPLES: u32 = 1u32
+priv const DMO_OUTPUT_STREAMF_SINGLE_SAMPLE_PER_BUFFER: u32 = 2u32
+priv const DMO_OUTPUT_STREAMF_FIXED_SAMPLE_SIZE: u32 = 4u32
+priv const DMO_INPUT_STATUSF_ACCEPT_DATA: u32 = 1u32
+priv const DMO_SET_TYPEF_TEST_ONLY: u32 = 1u32
+priv const DMO_SET_TYPEF_CLEAR: u32 = 2u32
+priv const DMO_INPUT_DATA_BUFFERF_SYNCPOINT: u32 = 1u32
+priv const DMO_INPUT_DATA_BUFFERF_TIME: u32 = 2u32
+priv const DMO_INPUT_DATA_BUFFERF_TIMELENGTH: u32 = 4u32
+priv const DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT: u32 = 1u32
+priv const DMO_OUTPUT_DATA_BUFFERF_TIME: u32 = 2u32
+priv const DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH: u32 = 4u32
+priv const DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE: u32 = 0x0100_0000u32
+priv const DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER: u32 = 1u32
+
+priv const MFT_SET_TYPE_TEST_ONLY: u32 = 1u32
+priv const MFT_INPUT_STREAM_WHOLE_SAMPLES: u32 = 1u32
+priv const MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER: u32 = 2u32
+priv const MFT_INPUT_STREAM_FIXED_SAMPLE_SIZE: u32 = 4u32
+priv const MFT_OUTPUT_STREAM_WHOLE_SAMPLES: u32 = 1u32
+priv const MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER: u32 = 2u32
+priv const MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE: u32 = 4u32
+priv const MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES: u32 = 0x0200u32
+priv const MFT_INPUT_STATUS_ACCEPT_DATA: u32 = 1u32
+priv const MFT_OUTPUT_STATUS_SAMPLE_READY: u32 = 1u32
+
+priv const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0u32
+priv const MFT_MESSAGE_COMMAND_DRAIN: u32 = 1u32
+priv const MFT_MESSAGE_NOTIFY_END_OF_STREAM: u32 = 0x1000_0002u32
+priv const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003u32
+
+priv const WAVE_FMT_PCM: u16 = 0x0001u16
+priv const WAVE_FMT_IEEE_FLOAT: u16 = 0x0003u16
+priv const WAVE_FMT_MPEG: u16 = 0x0050u16
+priv const WAVE_FMT_MPEGLAYER3: u16 = 0x0055u16
+priv const WAVE_FMT_MSAUDIO1: u16 = 0x0160u16
+priv const WAVE_FMT_WMAUDIO2: u16 = 0x0161u16
+priv const WAVE_FMT_WMAUDIO3: u16 = 0x0162u16
+priv const WAVE_FMT_WMAUDIO_LOSSLESS: u16 = 0x0163u16
+priv const WAVE_FMT_MPEG_HEAAC: u16 = 0x1610u16
+priv const WAVE_FMT_EXTENSIBLE: u16 = 0xFFFEu16
+
+// ---------------------------------------------------------------------------
+// Shared GUIDs / IIDs / CLSIDs (using `port_bytes.Guid`)
+// ---------------------------------------------------------------------------
+
+pub const MF_BASE_D4: [u8; 8] = [0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8]
+priv const DMO_RGB_D4: [u8; 8] = [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8]
+
+pub const GUID_ZERO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0u32, data2: 0u16, data3: 0u16
+    data4: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+pub const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0u32, data2: 0u16, data3: 0u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_ICLASS_FACTORY: port_bytes.Guid = port_bytes.Guid {
+    data1: 1u32, data2: 0u16, data3: 0u16
+    data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+}
+pub const IID_IMEDIA_OBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xD8AD0F58u32, data2: 0x5494u16, data3: 0x4102u16
+    data4: [0x97u8, 0xC5u8, 0xECu8, 0x79u8, 0x8Eu8, 0x59u8, 0xBCu8, 0xF4u8]
+}
+pub const IID_IMF_TRANSFORM: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xBF94C121u32, data2: 0x5B05u16, data3: 0x4E6Fu16
+    data4: [0x80u8, 0x00u8, 0xBAu8, 0x59u8, 0x89u8, 0x61u8, 0x41u8, 0x4Du8]
+}
+pub const IID_IPROPERTY_STORE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x886D8EEBu32, data2: 0x8CF2u16, data3: 0x4446u16
+    data4: [0x8Du8, 0x02u8, 0xCDu8, 0xBAu8, 0x1Du8, 0xBDu8, 0xCFu8, 0x99u8]
+}
+pub const IID_IPROPERTY_BAG: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x55272A00u32, data2: 0x42CBu16, data3: 0x11CEu16
+    data4: [0x81u8, 0x35u8, 0x00u8, 0xAAu8, 0x00u8, 0x4Bu8, 0xB8u8, 0x51u8]
+}
+pub const IID_IMF_SAMPLE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC40A00F2u32, data2: 0xB93Au16, data3: 0x4D80u16
+    data4: [0xAEu8, 0x8Cu8, 0x5Au8, 0x1Cu8, 0x63u8, 0x4Fu8, 0x58u8, 0xE4u8]
+}
+
+// CLSIDs
+pub const CLSID_CMP3_DEC_MEDIA_OBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xBBEEA841u32, data2: 0x0A63u16, data3: 0x4F52u16
+    data4: [0xA7u8, 0xABu8, 0xA9u8, 0xB3u8, 0xA8u8, 0x4Eu8, 0xD3u8, 0x8Au8]
+}
+pub const CLSID_CWMA_DEC_MEDIA_OBJECT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x2EEB4ADFu32, data2: 0x4578u16, data3: 0x4D10u16
+    data4: [0xBCu8, 0xA7u8, 0xBBu8, 0x95u8, 0x5Fu8, 0x56u8, 0x32u8, 0x0Au8]
+}
+pub const CLSID_CFRAME_RATE_CONVERT_DMO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x01F36CE2u32, data2: 0x0907u16, data3: 0x4D8Bu16
+    data4: [0x97u8, 0x9Du8, 0xF1u8, 0x51u8, 0xBEu8, 0x91u8, 0xC8u8, 0x83u8]
+}
+pub const CLSID_CCOLOR_CONTROL_DMO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x798059F0u32, data2: 0x89CAu16, data3: 0x4160u16
+    data4: [0xB3u8, 0x25u8, 0xAEu8, 0xB4u8, 0x8Eu8, 0xFEu8, 0x4Fu8, 0x9Au8]
+}
+
+// Media types & MF attribute keys
+pub const MF_MEDIA_TYPE_AUDIO: port_bytes.Guid = port_bytes.Guid { data1: 0x73647561u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+pub const MF_MEDIA_TYPE_VIDEO: port_bytes.Guid = port_bytes.Guid { data1: 0x73646976u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+pub const MF_AUDIO_FORMAT_PCM: port_bytes.Guid = port_bytes.Guid { data1: 0x0001u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+pub const MF_AUDIO_FORMAT_FLOAT: port_bytes.Guid = port_bytes.Guid { data1: 0x0003u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+pub const MEDIASUBTYPE_MPEG1_AUDIO_PAYLOAD: port_bytes.Guid = port_bytes.Guid { data1: 0x0050u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+pub const MEDIASUBTYPE_MP3: port_bytes.Guid = port_bytes.Guid { data1: 0x0055u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+pub const MEDIASUBTYPE_MSAUDIO1: port_bytes.Guid = port_bytes.Guid { data1: 0x0160u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+pub const MEDIASUBTYPE_WMAUDIO2: port_bytes.Guid = port_bytes.Guid { data1: 0x0161u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+pub const MEDIASUBTYPE_WMAUDIO3: port_bytes.Guid = port_bytes.Guid { data1: 0x0162u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+pub const MEDIASUBTYPE_WMAUDIO_LOSSLESS: port_bytes.Guid = port_bytes.Guid { data1: 0x0163u32, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+
+priv const FORMAT_VIDEO_INFO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x05589F80u32, data2: 0xC356u16, data3: 0x11CEu16
+    data4: [0xBFu8, 0x01u8, 0x00u8, 0xAAu8, 0x00u8, 0x55u8, 0x59u8, 0x5Au8]
+}
+priv const FORMAT_VIDEO_INFO2: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF72A76A0u32, data2: 0xEB0Au16, data3: 0x11D0u16
+    data4: [0xACu8, 0x4Eu8, 0x00u8, 0x00u8, 0xC0u8, 0xCCu8, 0x16u8, 0xBAu8]
+}
+priv const FORMAT_WAVE_FORMAT_EX: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x05589F81u32, data2: 0xC356u16, data3: 0x11CEu16
+    data4: [0xBFu8, 0x01u8, 0x00u8, 0xAAu8, 0x00u8, 0x55u8, 0x59u8, 0x5Au8]
+}
+priv const MF_MT_MAJOR_TYPE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x48EBA18Eu32, data2: 0xF8C9u16, data3: 0x4687u16
+    data4: [0xBFu8, 0x11u8, 0x0Au8, 0x74u8, 0xC9u8, 0xF9u8, 0x6Au8, 0x8Fu8]
+}
+priv const MF_MT_SUBTYPE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF7E34C9Au32, data2: 0x42E8u16, data3: 0x4714u16
+    data4: [0xB7u8, 0x4Bu8, 0xCBu8, 0x29u8, 0xD7u8, 0x2Cu8, 0x35u8, 0xE5u8]
+}
+priv const MF_MT_ALL_SAMPLES_INDEPENDENT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC9173739u32, data2: 0x5E56u16, data3: 0x461Cu16
+    data4: [0xB7u8, 0x13u8, 0x46u8, 0xFBu8, 0x99u8, 0x5Cu8, 0xB9u8, 0x5Fu8]
+}
+priv const MF_MT_FIXED_SIZE_SAMPLES: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB8EBEFAFu32, data2: 0xB718u16, data3: 0x4E04u16
+    data4: [0xB0u8, 0xA9u8, 0x11u8, 0x67u8, 0x75u8, 0xE3u8, 0x32u8, 0x1Bu8]
+}
+priv const MF_MT_SAMPLE_SIZE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDAD3AB78u32, data2: 0x1990u16, data3: 0x408Bu16
+    data4: [0xBCu8, 0xE2u8, 0xEBu8, 0xA6u8, 0x73u8, 0xDAu8, 0xCCu8, 0x10u8]
+}
+priv const MF_MT_USER_DATA: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB6BC765Fu32, data2: 0x4C3Bu16, data3: 0x40A4u16
+    data4: [0xBDu8, 0x51u8, 0x25u8, 0x35u8, 0xB6u8, 0x6Fu8, 0xE0u8, 0x9Du8]
+}
+priv const MF_MT_FRAME_RATE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC459A2E8u32, data2: 0x3D2Cu16, data3: 0x4E44u16
+    data4: [0xB1u8, 0x32u8, 0xFEu8, 0xE5u8, 0x15u8, 0x6Cu8, 0x7Bu8, 0xB0u8]
+}
+priv const MF_MT_FRAME_SIZE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1652C33Du32, data2: 0xD6B2u16, data3: 0x4012u16
+    data4: [0xB8u8, 0x34u8, 0x72u8, 0x03u8, 0x08u8, 0x49u8, 0xA3u8, 0x7Du8]
+}
+priv const MF_MT_INTERLACE_MODE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE2724BB8u32, data2: 0xE676u16, data3: 0x4806u16
+    data4: [0xB4u8, 0xB2u8, 0xA8u8, 0xD6u8, 0xEFu8, 0xB4u8, 0x4Cu8, 0xCDu8]
+}
+priv const MF_MT_PIXEL_ASPECT_RATIO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xC6376A1Eu32, data2: 0x8D0Au16, data3: 0x4027u16
+    data4: [0xBEu8, 0x45u8, 0x6Du8, 0x9Au8, 0x0Au8, 0xD3u8, 0x9Bu8, 0xB6u8]
+}
+priv const MF_MT_DEFAULT_STRIDE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x644B4E48u32, data2: 0x1E02u16, data3: 0x4516u16
+    data4: [0xB0u8, 0xEBu8, 0xC0u8, 0x1Cu8, 0xA9u8, 0xD4u8, 0x9Au8, 0xC6u8]
+}
+priv const MF_MT_AUDIO_NUM_CHANNELS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x37E48BF5u32, data2: 0x645Eu16, data3: 0x4C5Bu16
+    data4: [0x89u8, 0xDEu8, 0xADu8, 0xA9u8, 0xE2u8, 0x9Bu8, 0x69u8, 0x6Au8]
+}
+priv const MF_MT_AUDIO_SAMPLES_PER_SECOND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5FAEEAE7u32, data2: 0x0290u16, data3: 0x4C31u16
+    data4: [0x9Eu8, 0x8Au8, 0xC5u8, 0x34u8, 0xF6u8, 0x8Du8, 0x9Du8, 0xBAu8]
+}
+priv const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1AAB75C8u32, data2: 0xCFEFu16, data3: 0x451Cu16
+    data4: [0xABu8, 0x95u8, 0xACu8, 0x03u8, 0x4Bu8, 0x8Eu8, 0x17u8, 0x31u8]
+}
+priv const MF_MT_AUDIO_BLOCK_ALIGNMENT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x322DE230u32, data2: 0x9EEBu16, data3: 0x43BDu16
+    data4: [0xABu8, 0x7Au8, 0xFFu8, 0x41u8, 0x22u8, 0x51u8, 0x54u8, 0x1Du8]
+}
+priv const MF_MT_AUDIO_BITS_PER_SAMPLE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xF2DEB57Fu32, data2: 0x40FAu16, data3: 0x4764u16
+    data4: [0xAAu8, 0x33u8, 0xEDu8, 0x4Fu8, 0x2Du8, 0x1Fu8, 0xF6u8, 0x69u8]
+}
+
+// ---------------------------------------------------------------------------
+// Public contract types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counters returned by `register_exports*` / `register_all`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (`5` `??_7...@media@cohtml@@6B@` vftables).
+@derive(Eq, Show)
+pub struct MfCodecs4DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Forwarder export descriptor (always empty for slot `0x96`).
+@derive(Eq, Show)
+pub struct MfCodecs4Forward {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Distinguishes a host-handled allocator return (`0` = OOM) from unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Distinguishes a host-handled `HRESULT` return from unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostHrResult {
+    Handled(i32)
+    Unavailable
+}
+
+/// Win32/COM `PROPERTYKEY` (20 bytes in guest memory).
+@derive(Copy, Eq, Hash)
+pub struct PropertyKey {
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+}
+
+/// Raw 24-byte `PROPVARIANT` layout (`vt`, reserved words, two `u64` payload words).
+@derive(Copy, Default, Eq, Show)
+pub struct PropVariantRaw {
+    pub vt: u16 = 0u16
+    pub w_reserved1: u16 = 0u16
+    pub w_reserved2: u16 = 0u16
+    pub w_reserved3: u16 = 0u16
+    pub val1: u64 = 0u64
+    pub val2: u64 = 0u64
+}
+
+/// Win64 integer/pointer arguments (zero XMM args/returns across all 153 exports).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct from `x86_interp.InterpStop.HostCall` registers (`5th arg = [rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct from raw Win64 callee entry registers (`5th arg = [rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct with an explicit pointer to the 5th argument slot.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct from a `win32_abi_core.Context` (`HostCall` convention).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read Win64 integer/pointer argument at 0-based `index`.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+priv fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn low_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+priv fn low_u8(v: u64) -> u8 {
+    (v & 0xFFu64).to_u8()
+}
+
+priv fn i32_to_rax(v: i32) -> u64 {
+    v.cast_unsigned().to_u64()
+}
+
+priv fn hr_ret(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+/// Construct a standard MF base GUID (`xxxxxxxx-0000-0010-8000-00aa00389b71`).
+pub fn mediatype_guid(fmt: u32) -> port_bytes.Guid {
+    port_bytes.Guid { data1: fmt, data2: 0u16, data3: 0x0010u16, data4: MF_BASE_D4 }
+}
+
+priv fn dmo_rgb_guid(d3dfmt: u32) -> port_bytes.Guid {
+    port_bytes.Guid { data1: d3dfmt, data2: 0x524Fu16, data3: 0x11CEu16, data4: DMO_RGB_D4 }
+}

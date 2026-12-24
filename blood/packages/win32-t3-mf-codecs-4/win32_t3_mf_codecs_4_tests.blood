@@ -1,0 +1,955 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{drmclien,dxva2,mp3dmod,msvdsp,rtworkq,
+// strmdll,winedmo,wmadmod,mediadecoders_windowsdesktop}.rs (slot 0x96).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Unit and mock-host integration tests for `win32_t3_mf_codecs_4` (slot `0x96`).
+namespace win32_t3_mf_codecs_4
+
+priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false)) else {
+        assert false
+        return 0u64
+    }
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, bytes)
+    va
+}
+
+priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, bytes)).is_ok()
+    }
+}
+
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() { guest_wr_u8(va + i, s.byte(i)) }
+    guest_wr_u8(va + s.len(), 0u8)
+}
+
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = win32_rt_base.utf8_to_utf16_units(s)
+    for i in 0u64..u.len() { guest_wr_u16(va + i * 2u64, u[i]) }
+    guest_wr_u16(va + u.len() * 2u64, 0u16)
+}
+
+priv fn t_rd_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let raw: Vec<u8> = []
+    for i in 0u64..max_u {
+        let u = guest_rd_u16(va + i * 2u64)
+        if u == 0u16 { break }
+        raw.push((u & 0xFFu16).to_u8())
+        raw.push((u >> 8u16).to_u8())
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+priv fn t_call_by_name(mut state: MfCodecs4State, dll: str, name: str, rcx: u64, rdx: u64, r8: u64, r9: u64, st: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let .Some(r) = dispatch_by_name_with_host(mut state, dll, name, Win64Args.from_regs(rcx, rdx, r8, r9, st)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_vcall(mut state: MfCodecs4State, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, st: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let vtbl = guest_rd_u64_raw(obj)
+    let fn_va = guest_rd_u64_raw(vtbl + slot * 8u64)
+    let .Some(r) = dispatch_va_with_host(mut state, fn_va, Win64Args.from_regs(obj, a1, a2, a3, st)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+// Mock callback VA markers (low canonical synthetic range for tests)
+priv const MOCK_FN_NOOP_OK: u64 = 0x7000_0000_0001_0000u64
+priv const MOCK_FN_ADDREF: u64 = 0x7000_0000_0001_0010u64
+priv const MOCK_FN_RELEASE: u64 = 0x7000_0000_0001_0020u64
+priv const MOCK_FN_QI_NOIF: u64 = 0x7000_0000_0001_0030u64
+priv const MOCK_FN_BUF_SETLEN: u64 = 0x7000_0000_0001_0040u64
+priv const MOCK_FN_BUF_MAXLEN: u64 = 0x7000_0000_0001_0050u64
+priv const MOCK_FN_BUF_GETPTR: u64 = 0x7000_0000_0001_0060u64
+priv const MOCK_FN_EVT_INIT: u64 = 0x7000_0000_0001_0070u64
+priv const MOCK_FN_EVT_SH_START: u64 = 0x7000_0000_0001_0080u64
+priv const MOCK_FN_EVT_SH_DONE: u64 = 0x7000_0000_0001_0090u64
+priv const MOCK_FN_AR_GETSTATUS: u64 = 0x7000_0000_0001_00A0u64
+priv const MOCK_FN_AR_SETSTATUS: u64 = 0x7000_0000_0001_00B0u64
+priv const MOCK_FN_MD_VID: u64 = 0x7000_0000_0001_00C0u64
+priv const MOCK_FN_MD_AUD: u64 = 0x7000_0000_0001_00D0u64
+priv const MOCK_FN_MD_ERR: u64 = 0x7000_0000_0001_00E0u64
+priv const MOCK_FN_DMX_INFO: u64 = 0x7000_0000_0001_00F0u64
+priv const MOCK_FN_DMX_TRACK: u64 = 0x7000_0000_0001_0100u64
+priv const MOCK_FN_DMX_FRAME: u64 = 0x7000_0000_0001_0110u64
+priv const MOCK_FN_STRM_SEEK: u64 = 0x7000_0000_0001_0120u64
+priv const MOCK_FN_STRM_READ: u64 = 0x7000_0000_0001_0130u64
+priv const MOCK_FN_WMA_OUTER_QI: u64 = 0x7000_0000_0001_0140u64
+priv const MOCK_FN_WMA_OUTER_ADD: u64 = 0x7000_0000_0001_0150u64
+priv const MOCK_FN_WMA_OUTER_REL: u64 = 0x7000_0000_0001_0160u64
+priv const MOCK_FN_PERIODIC: u64 = 0x7000_0000_0001_0170u64
+priv const MOCK_FN_BASE: u64 = 0x7000_0000_0001_0000u64
+priv const MOCK_FN_END: u64 = 0x7000_0000_0001_1000u64
+
+// Control page offsets (`ctl`, 4096 B):
+// +0: addref_cnt, +4: rel_cnt, +8: refresh_hz, +12: height_px, +16: next_qid,
+// +20: evt_init, +24: evt_sh_start, +28: evt_sh_done, +32: last_ar_status,
+// +36: md_vid_cnt, +40: md_aud_cnt, +44: md_err_cnt, +48: dmx_info_cnt,
+// +52: dmx_track_cnt, +56: dmx_frame_cnt, +60: outer_add_cnt, +64: outer_qi_cnt,
+// +68: mp3_enable, +72: wma_enable, +76: md_enable, +80: has_display,
+// +84: closed_dec_cnt, +88: closed_wma_cnt, +92: cancel_wait_cnt, +96: stop_per_cnt,
+// +100: unbind_join_cnt, +104: inv_cb_cnt, +108: next_ar_va (u64 @ +112),
+// +120: last_queued_mmcss_ar (u64)
+
+@derive(Copy)
+priv struct MockCfg {
+    ctl: u64
+}
+
+priv fn ctl_inc(ctl: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let v = guest_rd_u32(ctl + off)
+    guest_wr_u32(ctl + off, v + 1u32)
+}
+
+priv layer MockHost(cfg: MockCfg) : MfCodecs4Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn valid_callback(fn_va: u64) -> bool { fn_va >= MOCK_FN_BASE && fn_va < MOCK_FN_END }
+    fn call_guest8(fn_va: u64, args: [u64]) -> Option<u64> {
+        let c = cfg.ctl
+        if fn_va == MOCK_FN_NOOP_OK { return .Some(0u64) }
+        if fn_va == MOCK_FN_ADDREF { ctl_inc(c, 0u64); return .Some(2u64) }
+        if fn_va == MOCK_FN_RELEASE { ctl_inc(c, 4u64); return .Some(1u64) }
+        if fn_va == MOCK_FN_QI_NOIF { return .Some(hr_ret(E_NOINTERFACE)) }
+        if fn_va == MOCK_FN_BUF_SETLEN {
+            // Mock IMediaBuffer layout: +0 vtbl, +8 data_va, +16 max_len, +20 cur_len
+            guest_wr_u32(args[0u64] + 20u64, low_u32(args[1u64]))
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_BUF_MAXLEN {
+            guest_wr_u32(args[1u64], guest_rd_u32(args[0u64] + 16u64))
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_BUF_GETPTR {
+            guest_wr_u64(args[1u64], guest_rd_u64_raw(args[0u64] + 8u64))
+            guest_wr_u32(args[2u64], guest_rd_u32(args[0u64] + 20u64))
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_EVT_INIT { ctl_inc(c, 20u64); return .Some(0u64) }
+        if fn_va == MOCK_FN_EVT_SH_START { ctl_inc(c, 24u64); return .Some(0u64) }
+        if fn_va == MOCK_FN_EVT_SH_DONE { ctl_inc(c, 28u64); return .Some(0u64) }
+        if fn_va == MOCK_FN_AR_GETSTATUS { return .Some(guest_rd_u32(args[0u64] + 8u64).to_u64()) }
+        if fn_va == MOCK_FN_AR_SETSTATUS {
+            guest_wr_u32(args[0u64] + 8u64, low_u32(args[1u64]))
+            guest_wr_u32(c + 32u64, low_u32(args[1u64]))
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_MD_VID { ctl_inc(c, 36u64); return .Some(0u64) }
+        if fn_va == MOCK_FN_MD_AUD { ctl_inc(c, 40u64); return .Some(0u64) }
+        if fn_va == MOCK_FN_MD_ERR { ctl_inc(c, 44u64); return .Some(0u64) }
+        if fn_va == MOCK_FN_DMX_INFO { ctl_inc(c, 48u64); return .Some(0u64) }
+        if fn_va == MOCK_FN_DMX_TRACK { ctl_inc(c, 52u64); return .Some(0u64) }
+        if fn_va == MOCK_FN_DMX_FRAME { ctl_inc(c, 56u64); return .Some(0u64) }
+        if fn_va == MOCK_FN_STRM_SEEK {
+            // Mock winedmo_stream: +0 seek, +8 read, +16 data_va, +24 data_len, +32 pos
+            let s = args[0u64]
+            let p_pos = args[1u64]
+            let want = guest_rd_u64_raw(p_pos)
+            let dlen = guest_rd_u64_raw(s + 24u64)
+            let clamped = if want > dlen { dlen } else { want }
+            guest_wr_u64(s + 32u64, clamped)
+            guest_wr_u64(p_pos, clamped)
+            win32_rt_base.tls_set_last_error(999u32) // verify saved/restored
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_STRM_READ {
+            let s = args[0u64]
+            let dst = args[1u64]
+            let p_sz = args[2u64]
+            let want = guest_rd_u32(p_sz).to_u64()
+            let src = guest_rd_u64_raw(s + 16u64)
+            let dlen = guest_rd_u64_raw(s + 24u64)
+            let pos = guest_rd_u64_raw(s + 32u64)
+            let rem = if dlen > pos { dlen - pos } else { 0u64 }
+            let n = if want < rem { want } else { rem }
+            for i in 0u64..n { guest_wr_u8(dst + i, guest_rd_u8(src + pos + i)) }
+            guest_wr_u64(s + 32u64, pos + n)
+            guest_wr_u32(p_sz, low_u32(n))
+            win32_rt_base.tls_set_last_error(777u32)
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_WMA_OUTER_QI {
+            ctl_inc(c, 64u64)
+            guest_wr_u64(args[2u64], 0xDEAD_BEEFu64)
+            return .Some(0u64)
+        }
+        if fn_va == MOCK_FN_WMA_OUTER_ADD { ctl_inc(c, 60u64); return .Some(3u64) }
+        if fn_va == MOCK_FN_WMA_OUTER_REL { ctl_inc(c, 4u64); return .Some(2u64) }
+        .None
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn crt_heap_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn crt_heap_free(_ptr: u64) -> bool { false }
+
+    fn mf_create_media_type() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_attributes(_initial_size: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_sample() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_memory_buffer(_max_len: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_async_result(_obj_va: u64, _cb_va: u64, _state_va: u64) -> Result<u64, i32> {
+        let ar = guest_rd_u64_raw(cfg.ctl + 112u64)
+        if ar == 0u64 { return .Err(E_NOTIMPL) }
+        guest_wr_u32(ar + 8u64, 0u32)
+        .Ok(ar)
+    }
+    fn mf_invoke_callback(_result_va: u64) -> i32 { ctl_inc(cfg.ctl, 104u64); S_OK }
+
+    fn dxva2_lookup_display(hmonitor: u64) -> Option<DisplayInfo> {
+        if guest_rd_u32(cfg.ctl + 80u64) == 0u32 || hmonitor != 0x1234u64 { return .None }
+        .Some(DisplayInfo {
+            display_id: 42u32
+            name: "Studio!Display_Pro"
+            refresh_hz: guest_rd_u32(cfg.ctl + 8u64)
+            height_px: guest_rd_u32(cfg.ctl + 12u64)
+        })
+    }
+    fn dxva2_primary_display() -> Option<DisplayInfo> {
+        if guest_rd_u32(cfg.ctl + 80u64) == 0u32 { return .None }
+        .Some(DisplayInfo {
+            display_id: 42u32
+            name: "Studio!Display_Pro"
+            refresh_hz: guest_rd_u32(cfg.ctl + 8u64)
+            height_px: guest_rd_u32(cfg.ctl + 12u64)
+        })
+    }
+    fn dxva2_lock_wait_yield() -> bool { false }
+
+    fn rtwq_read_queue_assignment() -> bool { true }
+    fn rtwq_refresh_platform_record(_g: u64, _s: u32, _m: bool) {}
+    fn rtwq_retire_io_port(_g: u64) {}
+    fn rtwq_retire_system_queues() {}
+    fn rtwq_allocate_work_queue(_qt: u32) -> Result<u32, i32> {
+        let q = guest_rd_u32(cfg.ctl + 16u64)
+        let nq = if q == 0u32 { 0x0001_0000u32 } else { q }
+        guest_wr_u32(cfg.ctl + 16u64, nq + 0x0001_0000u32)
+        .Ok(nq)
+    }
+    fn rtwq_allocate_serial_target(_nt: u32) -> Result<u32, i32> {
+        let q = guest_rd_u32(cfg.ctl + 16u64)
+        let nq = if q == 0u32 { 0x0001_0000u32 } else { q }
+        guest_wr_u32(cfg.ctl + 16u64, nq + 0x0001_0000u32)
+        .Ok(nq)
+    }
+    fn rtwq_lock_work_queue(_q: u32) -> i32 { S_OK }
+    fn rtwq_unlock_work_queue(_q: u32) -> i32 { S_OK }
+    fn rtwq_put_work_item(_q: u32, _p: i32, _r: u64, _g: u64) -> i32 { S_OK }
+    fn rtwq_validate_wait_target(_r: u64) -> i32 { S_OK }
+    fn rtwq_start_wait(_k: u64, _e: [u64], _p: i32, _r: u64, _g: u64) -> i32 { S_OK }
+    fn rtwq_cancel_wait(_k: u64) -> i32 { ctl_inc(cfg.ctl, 92u64); S_OK }
+    fn rtwq_schedule_work_item(_r: u64, _t: i64) -> Result<u64, i32> { .Ok(0x0000_2000_0000_0001u64) }
+    fn rtwq_cancel_scheduled_item(_k: u64) -> i32 { S_OK }
+    fn rtwq_start_periodic(_k: u32, _cb: u64, _ctx: u64, _ms: u64) -> i32 { S_OK }
+    fn rtwq_stop_periodic(_k: u32) { ctl_inc(cfg.ctl, 96u64) }
+    fn rtwq_queue_mmcss_control(_q: u32, res_va: u64, _g: u64) -> i32 {
+        guest_wr_u64(cfg.ctl + 120u64, res_va)
+        S_OK
+    }
+    fn rtwq_bind_io_join(_ck: u64, _q: u32, _hf: u64, _g: u64) -> i32 { S_OK }
+    fn rtwq_unbind_io_join(_ck: u64) { ctl_inc(cfg.ctl, 100u64) }
+
+    fn media_has_decoder(_cid: i32) -> bool { guest_rd_u32(cfg.ctl + 76u64) != 0u32 }
+    fn media_decoder_open(_cid: i32, _th: u32, _ed: [u8], _hch: u16, _hsr: u32) -> Result<u64, str> { .Ok(77u64) }
+    fn media_decoder_close(_h: u64) { ctl_inc(cfg.ctl, 84u64) }
+    fn media_decode_packet(_h: u64, _d: [u8], _a: [u8], ts: u32, _dr: bool) -> Result<Vec<DecodedMediaFrame>, str> {
+        let out: Vec<DecodedMediaFrame> = []
+        out.push(.Video(DecodedVideoFrame {
+            width: 2u32, height: 2u32, y_plane: [16u8, 16u8, 16u8, 16u8],
+            u_plane: [128u8], v_plane: [128u8], a_plane: [],
+            y_stride: 2u32, u_stride: 1u32, v_stride: 1u32, a_stride: 0u32, timestamp_ms: ts
+        }))
+        out.push(.Audio(DecodedAudioFrame {
+            samples_per_channel: 2i32, channels: 1u32, planar_f32_bits: [0u32, 0x3F00_0000u32], timestamp_ms: ts
+        }))
+        .Ok(move out)
+    }
+    fn media_has_demuxer() -> bool { guest_rd_u32(cfg.ctl + 76u64) != 0u32 }
+    fn media_demux_buffer(_k: u32, _b: [u8], _mb: [u8], _mo: u64, _hmo: bool, skip: u64) -> Result<DemuxResult, str> {
+        let tracks: Vec<DemuxTrackMeta> = []
+        tracks.push(DemuxTrackMeta {
+            track_id: 1u64, track_type: 1u32, codec_name: "avc1", codec_private: [1u8, 2u8],
+            width: 16u64, height: 16u64, bits_per_sample: 0u32, channels: 0u32, sample_rate_bits: 0u32
+        })
+        let pkts: Vec<DemuxPacket> = []
+        if skip == 0u64 {
+            pkts.push(DemuxPacket { data: [9u8, 8u8, 7u8], alpha: [], track_id: 1u64, timestamp_ms_bits: 0u32, is_keyframe: 1u8 })
+        }
+        .Ok(DemuxResult { duration_secs_bits: 0x3FF0_0000_0000_0000u64, tracks: move tracks, packets: move pkts })
+    }
+
+    fn decode_mp3_packet(_pkt: [u8], _ch: u16, _sr: u32, _tag: u16, _bits: u16) -> Option<Vec<u8>> {
+        if guest_rd_u32(cfg.ctl + 68u64) == 0u32 { return .None }
+        .Some([0x11u8, 0x22u8, 0x33u8, 0x44u8])
+    }
+    fn wma_decoder_available() -> bool { guest_rd_u32(cfg.ctl + 72u64) != 0u32 }
+    fn wma_decoder_open(
+        _ft: u16, _ch: u16, _sr: u32, _abps: u32, _ba: u16, _bits: u16, _ed: [u8], _oft: u16, _ob: u16,
+    ) -> Result<u64, i32> { .Ok(88u64) }
+    fn wma_decoder_decode(_h: u64, _hp: bool, _pkt: [u8], ht: bool, th: i64) -> Result<Option<WmaDecodedBlock>, i32> {
+        .Ok(.Some(WmaDecodedBlock { bytes: [0x55u8, 0x66u8, 0x77u8, 0x88u8], has_time: ht, time_hns: th, duration_hns: 10000i64 }))
+    }
+    fn wma_decoder_close(_h: u64) { ctl_inc(cfg.ctl, 88u64) }
+    fn winedmo_av_available() -> bool { false }
+    fn winedmo_av_supports(_mime: str) -> bool { false }
+    fn winedmo_av_open(_s: u64, _sz: u64, _u: [u16]) -> Result<WinedmoOpenInfo, i32> { .Err(STATUS_NOT_SUPPORTED) }
+    fn winedmo_av_read(_h: u64) -> Result<WinedmoPacketInfo, i32> { .Err(STATUS_NOT_SUPPORTED) }
+    fn winedmo_av_seek(_h: u64, _t: i64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn winedmo_av_close(_h: u64) {}
+}
+
+priv fn t_make_media_buf(obj: u64, vtbl: u64, data: u64, max_len: u32, cur_len: u32) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(vtbl, MOCK_FN_QI_NOIF)
+    guest_wr_u64(vtbl + 8u64, MOCK_FN_ADDREF)
+    guest_wr_u64(vtbl + 16u64, MOCK_FN_RELEASE)
+    guest_wr_u64(vtbl + 24u64, MOCK_FN_BUF_SETLEN)
+    guest_wr_u64(vtbl + 32u64, MOCK_FN_BUF_MAXLEN)
+    guest_wr_u64(vtbl + 40u64, MOCK_FN_BUF_GETPTR)
+    guest_wr_u64(obj, vtbl)
+    guest_wr_u64(obj + 8u64, data)
+    guest_wr_u32(obj + 16u64, max_len)
+    guest_wr_u32(obj + 20u64, cur_len)
+}
+
+priv fn t_check_sorted(names: [str]) {
+    for i in 0u64..names.len() {
+        assert !names[i].starts_with("#")
+        if i + 1u64 < names.len() { assert cmp_ascii(names[i], names[i + 1u64]) < 0i32 }
+    }
+}
+
+test "export catalog, registration, ordinals, preservation, and destroy lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert ABI_VERSION == 1u32
+        assert DLL_COUNT == 9u64
+        assert DISPATCH_BASE == 0xFFFF_4000_9600_0000u64
+        assert DISPATCH_STRIDE == 16u64
+        assert DISPATCH_BAND_END == 0xFFFF_4000_9700_0000u64
+        assert EXPORT_COUNT == 148u64
+        assert DATA_EXPORT_COUNT == 5u64
+        assert TOTAL_EXPORT_COUNT == 153u64
+        assert ORDINAL_COUNT == 37u64
+        assert ORDINAL_ONLY_COUNT == 0u64
+        assert FORWARD_COUNT == 0u64
+        assert DISPATCH_END == DISPATCH_BASE + 148u64 * 16u64
+        assert COM_VTABLE_BASE >= DISPATCH_END
+        assert COM_VTABLE_END <= DISPATCH_BAND_END
+        assert forward_exports().is_empty()
+
+        t_check_sorted(DRMCLIEN_EXPORT_NAMES)
+        t_check_sorted(DXVA2_EXPORT_NAMES)
+        t_check_sorted(MEDIADECODERS_EXPORT_NAMES)
+        t_check_sorted(MP3DMOD_EXPORT_NAMES)
+        t_check_sorted(MSVDSP_EXPORT_NAMES)
+        t_check_sorted(RTWORKQ_EXPORT_NAMES)
+        t_check_sorted(STRMDLL_EXPORT_NAMES)
+        t_check_sorted(WINEDMO_EXPORT_NAMES)
+        t_check_sorted(WMADMOD_EXPORT_NAMES)
+
+        for i in 0u64..EXPORT_COUNT {
+            let id = low_u32(i)
+            let .Some(dll) = export_dll_by_id(id) else { assert false; return }
+            let .Some(nm) = export_name_by_id(id) else { assert false; return }
+            assert export_id_by_name(dll, nm) == .Some(id)
+            assert export_va_by_id(id) == .Some(DISPATCH_BASE + i * 16u64)
+            assert export_token(id) == .Some(DISPATCH_BASE + i * 16u64)
+            assert is_dispatch_va(DISPATCH_BASE + i * 16u64)
+            assert !is_dispatch_va(DISPATCH_BASE + i * 16u64 + 8u64)
+            assert !export_uses_xmm(id)
+        }
+        assert export_name_by_id(148u32).is_none()
+        assert export_id_by_name(DLL_MEDIADECODERS_PE_NAME, "CreateH264Decoder") == export_id_by_name(DLL_MEDIADECODERS, "CreateH264Decoder")
+
+        // 0 overlap with win32_gdiplus's 12 dxva2 exports + 1 TSV stub.
+        let gdi_owned: [str; 13] = [
+            "DXVA2CreateDirect3DDeviceManager9", "DXVA2CreateVideoService",
+            "DestroyPhysicalMonitor", "DestroyPhysicalMonitors",
+            "GetMonitorBrightness", "GetMonitorCapabilities", "GetMonitorContrast",
+            "GetMonitorTechnologyType", "GetNumberOfPhysicalMonitorsFromHMONITOR",
+            "GetPhysicalMonitorsFromHMONITOR", "SetMonitorBrightness", "SetMonitorContrast",
+            "UABGetCertificate",
+        ]
+        for i in 0u64..13u64 { assert export_id_by_name(DLL_DXVA2, gdi_owned[i]).is_none() }
+
+        let ords = ordinal_exports()
+        assert ords.len() == 37u64
+        for i in 0u64..37u64 {
+            let (dll, ord, id) = ords[i]
+            assert dll == DLL_RTWORKQ
+            assert ord == (i + 1u64).to_u16()
+            assert ordinal_for_id(id) == .Some(ord)
+            assert export_id_by_ordinal(DLL_RTWORKQ, ord) == .Some(id)
+        }
+        assert ordinal_for_id(130u32).is_none()
+        assert export_id_by_ordinal(DLL_RTWORKQ, 38u16).is_none()
+        assert export_id_by_ordinal(DLL_DXVA2, 1u16).is_none()
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+        let st = register_exports(mut reg)
+        assert st.fn_added == 148u64 && st.ord_added == 37u64 && st.data_added == 0u64 && st.skipped_existing == 0u64
+
+        let state = new()
+        assert data_exports(state).is_empty()
+        let ds = register_data_exports(mut state, mut reg)
+        assert ds.data_added == 5u64
+        let dex = data_exports(state)
+        assert dex.len() == 5u64
+        for i in 0u64..16u64 { assert guest_rd_u64_raw(dex[0u64].va + i * 8u64) == com_vtable_token(i) }
+
+        let s_dup = register_all(mut state, mut reg)
+        assert s_dup.fn_added == 0u64 && s_dup.ord_added == 0u64 && s_dup.data_added == 0u64 && s_dup.skipped_existing == 190u64
+
+        // Preserve direct 0-hop FnPtr/DataPtr; upgrade WineStub/Forward.
+        let reg2 = win32_abi_core.DllRegistry.new()
+        reg2.register_export(DLL_DXVA2, .Name("DegaussMonitor"), .FnPtr(0x1111u64))
+        reg2.register_export(DLL_DRMCLIEN, .Name("GetVersion"), .DataPtr(0x2222u64))
+        reg2.register_export(DLL_MEDIADECODERS, .Name(DATA_EXPORT_NAMES[0u64].clone()), .DataPtr(0x3333u64))
+        reg2.register_export(DLL_RTWORKQ, .Ordinal(1u16), .FnPtr(0x4444u64))
+        reg2.register_export(DLL_STRMDLL, .Name("SelectHelper"), .WineStub { module: DLL_STRMDLL, key: .Name("SelectHelper"), syscall: false })
+        reg2.register_export(DLL_WINEDMO, .Name("winedmo_demuxer_check"), .Forward { dll: "kernel32.dll", key: .Name("Fake") })
+        let s2 = register_all(mut state, mut reg2)
+        assert s2.fn_added == 146u64 && s2.ord_added == 36u64 && s2.data_added == 4u64 && s2.skipped_existing == 4u64
+        assert (try reg2.resolve_detailed(DLL_DXVA2, .Name("DegaussMonitor"))).ok().is_some()
+        let .Ok(rf) = (try reg2.resolve_detailed(DLL_DXVA2, .Name("DegaussMonitor"))) else { assert false; return }
+        assert rf.target == .FnPtr(0x1111u64)
+        let .Ok(rw) = (try reg2.resolve_detailed(DLL_STRMDLL, .Name("SelectHelper"))) else { assert false; return }
+        assert rw.target is .FnPtr(_)
+
+        assert !state.is_destroyed()
+        state.destroy()
+        assert state.is_destroyed()
+        state.destroy()
+        assert dispatch_va(mut state, DISPATCH_BASE, Win64Args.default()).is_none()
+    }
+}
+
+test "drmclien and strmdll fail-closed and state tracking" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc(4096u64)
+        let state = new()
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "DllMain", Win64Args.default()) == .Some(1u64)
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "DllRegisterServer", Win64Args.default()) == .Some(0u64)
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "??0CDRMLiteCrypto@@QAE@XZ", Win64Args.from_regs(mem, 0u64, 0u64, 0u64, 0u64)) == .Some(mem)
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "GetVersion", Win64Args.from_regs(mem, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert guest_rd_u32(mem) == DRMCLIEN_VERSION
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "SetAppSec", Win64Args.from_regs(2000u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert drmclien_app_sec(state) == 2000u32
+        t_wr_cstr(mem + 64u64, "C:\\drm\\custom.hds")
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "SetLicenseStore", Win64Args.from_regs(mem + 64u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert drmclien_license_store(state) == "C:\\drm\\custom.hds"
+        guest_wr_u32(mem + 128u64, 4u32)
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "GetPMLicenseFileName", Win64Args.from_regs(mem + 256u64, mem + 128u64, 0u64, 0u64, 0u64)) == .Some(hr_ret(HRESULT_INSUFFICIENT_BUFFER))
+        assert guest_rd_u32(mem + 128u64) == 14u32
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "GetPMLicenseFileName", Win64Args.from_regs(mem + 256u64, mem + 128u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        guest_wr_u32(mem + 300u64, 1u32)
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "CanDecrypt", Win64Args.from_regs(0u64, mem + 300u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert guest_rd_u32(mem + 300u64) == 0u32
+        assert dispatch_by_name(mut state, DLL_DRMCLIEN, "Encrypt", Win64Args.default()) == .Some(hr_ret(E_NOTIMPL))
+
+        assert !strmdll_security_initialized(state)
+        assert dispatch_by_name(mut state, DLL_STRMDLL, "NSSecurityLibraryInit", Win64Args.default()) == .Some(0u64)
+        assert strmdll_security_initialized(state)
+        guest_wr_u64(mem + 400u64, 0x99u64)
+        assert dispatch_by_name(mut state, DLL_STRMDLL, "CreateAsfFormatSet", Win64Args.from_regs(mem + 400u64, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_ret(E_NOTIMPL))
+        assert guest_rd_u64_raw(mem + 400u64) == 0u64
+        assert dispatch_by_name(mut state, DLL_STRMDLL, "SelectCrabis", Win64Args.default()) == .Some(hr_ret(E_NOTIMPL))
+        state.destroy()
+        t_free(mem, 4096u64)
+    }
+}
+
+test "dxva2 monitors, VCP, saved settings, and COM device manager" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctl = t_alloc(4096u64)
+        let mem = t_alloc(4096u64)
+        let st = t_alloc(4096u64)
+        let state = new()
+        // Fail closed without display
+        assert dispatch_by_name(mut state, DLL_DXVA2, "GetPhysicalMonitorsFromIDirect3DDevice9", Win64Args.from_regs(mem, 1u64, mem + 64u64, 0u64, 0u64)) == .Some(hr_ret(E_FAIL))
+        guest_wr_u32(mem, 5u32)
+        guest_wr_u64(mem + 8u64, 9u64)
+        assert dispatch_by_name(mut state, DLL_DXVA2, "OPMGetVideoOutputsFromHMONITOR", Win64Args.from_regs(1u64, 0u64, mem, mem + 8u64, 0u64)) == .Some(hr_ret(E_NOTIMPL))
+        assert guest_rd_u32(mem) == 0u32 && guest_rd_u64_raw(mem + 8u64) == 0u64
+
+        guest_wr_u32(ctl + 8u64, 120u32)
+        guest_wr_u32(ctl + 12u64, 2160u32)
+        guest_wr_u32(ctl + 80u64, 1u32)
+        provide { MockHost(MockCfg { ctl }) } {
+            assert t_call_by_name(mut state, DLL_DXVA2, "GetNumberOfPhysicalMonitorsFromIDirect3DDevice9", mem, mem + 16u64, 0u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u32(mem + 16u64) == 1u32
+            assert t_call_by_name(mut state, DLL_DXVA2, "GetPhysicalMonitorsFromIDirect3DDevice9", mem, 1u64, mem + 64u64, 0u64, 0u64) == 0u64
+            let hmon = guest_rd_u64_raw(mem + 64u64)
+            assert hmon == 0x5000_0000u64
+            assert t_rd_wstr(mem + 72u64, 128u64) == "Studio!Display_Pro"
+            assert t_call_by_name(mut state, DLL_DXVA2, "GetMonitorColorTemperature", hmon, mem + 20u64, 0u64, 0u64, 0u64) == 1u64
+            assert guest_rd_u32(mem + 20u64) == 3u32
+            assert t_call_by_name(mut state, DLL_DXVA2, "SetMonitorColorTemperature", hmon, 6u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_by_name(mut state, DLL_DXVA2, "SetMonitorColorTemperature", hmon, 99u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_DXVA2, "SetVCPFeature", hmon, 0x10u64, 42u64, 0u64, 0u64) == 1u64
+            guest_wr_u64(st, mem + 28u64)
+            assert t_call_by_name(mut state, DLL_DXVA2, "GetVCPFeatureAndVCPFeatureReply", hmon, 0x14u64, mem + 20u64, mem + 24u64, st) == 1u64
+            assert guest_rd_u32(mem + 20u64) == 1u32 && guest_rd_u32(mem + 24u64) == 0x08u32 && guest_rd_u32(mem + 28u64) == 0x0Bu32
+            assert t_call_by_name(mut state, DLL_DXVA2, "SetVCPFeature", hmon, 0xEEu64, 123u64, 0u64, 0u64) == 1u64
+            assert t_call_by_name(mut state, DLL_DXVA2, "GetTimingReport", hmon, mem + 400u64, 0u64, 0u64, 0u64) == 1u64
+            assert guest_rd_u32(mem + 400u64) == (120u32 * 2160u32 * 105u32) / 100u32
+            assert guest_rd_u32(mem + 404u64) == 120u32 && guest_rd_u8(mem + 408u64) == 3u8
+            assert t_call_by_name(mut state, DLL_DXVA2, "GetCapabilitiesStringLength", hmon, mem + 32u64, 0u64, 0u64, 0u64) == 1u64
+            let clen = guest_rd_u32(mem + 32u64)
+            assert t_call_by_name(mut state, DLL_DXVA2, "CapabilitiesRequestAndCapabilitiesReply", hmon, mem + 512u64, 5u64, 0u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_DXVA2, "CapabilitiesRequestAndCapabilitiesReply", hmon, mem + 512u64, clen.to_u64(), 0u64, 0u64) == 1u64
+            assert t_call_by_name(mut state, DLL_DXVA2, "SaveCurrentMonitorSettings", hmon, 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_by_name(mut state, DLL_DXVA2, "RestoreMonitorFactoryDefaults", hmon, 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call_by_name(mut state, DLL_DXVA2, "DegaussMonitor", hmon, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert win32_rt_base.tls_get_last_error() == ERROR_NOT_SUPPORTED
+            // Reopen with fresh refresh rate: saved brightness=42 restored, refresh_hz=60 preserved
+            guest_wr_u32(ctl + 8u64, 60u32)
+            assert t_call_by_name(mut state, DLL_DXVA2, "GetPhysicalMonitorsFromIDirect3DDevice9", mem, 1u64, mem + 1024u64, 0u64, 0u64) == 0u64
+            let hmon2 = guest_rd_u64_raw(mem + 1024u64)
+            assert dxva2_get_monitor_brightness(state, hmon2, mem + 20u64, mem + 24u64, mem + 28u64) == 1i32
+            assert guest_rd_u32(mem + 24u64) == 42u32
+            assert dxva2_destroy_physical_monitor(mut state, hmon) == 1i32
+            assert dxva2_destroy_physical_monitor(mut state, hmon2) == 1i32
+
+            // DeviceManager9 + VideoProcessorService + VideoDecoderService COM
+            assert dxva2_create_device_manager9(mut state, mem + 1500u64, mem + 1504u64) == S_OK
+            let tok = guest_rd_u32(mem + 1500u64)
+            let mgr = guest_rd_u64_raw(mem + 1504u64)
+            let dev_vtbl = mem + 1600u64
+            let dev = mem + 1700u64
+            guest_wr_u64(dev_vtbl + 8u64, MOCK_FN_ADDREF)
+            guest_wr_u64(dev_vtbl + 16u64, MOCK_FN_RELEASE)
+            guest_wr_u64(dev, dev_vtbl)
+            assert t_vcall(mut state, mgr, 3u64, dev, (tok + 1u32).to_u64(), 0u64, 0u64) == hr_ret(E_INVALIDARG)
+            assert t_vcall(mut state, mgr, 3u64, dev, tok.to_u64(), 0u64, 0u64) == 0u64
+            assert t_vcall(mut state, mgr, 4u64, mem + 1520u64, 0u64, 0u64, 0u64) == 0u64
+            let hdev = guest_rd_u64_raw(mem + 1520u64)
+            assert t_vcall(mut state, mgr, 7u64, hdev, mem + 1528u64, 0u64, 0u64) == 0u64
+            assert t_vcall(mut state, mgr, 7u64, hdev, mem + 1528u64, 0u64, 0u64) == hr_ret(DXVA2_E_VIDEO_DEVICE_LOCKED)
+            assert t_vcall(mut state, mgr, 8u64, hdev, 0u64, 0u64, 0u64) == 0u64
+            guest_write_guid_raw(mem + 1800u64, IID_IDIRECTX_VIDEO_PROCESSOR_SERVICE)
+            assert t_vcall(mut state, mgr, 9u64, hdev, mem + 1800u64, mem + 1536u64, 0u64) == 0u64
+            let vp_svc = guest_rd_u64_raw(mem + 1536u64)
+            guest_write_guid_raw(mem + 1816u64, IID_IDIRECTX_VIDEO_DECODER_SERVICE)
+            assert t_vcall(mut state, vp_svc, 0u64, mem + 1816u64, mem + 1544u64, 0u64, 0u64) == 0u64
+            let vd_svc = guest_rd_u64_raw(mem + 1544u64)
+            guest_write_guid_raw(mem + 1832u64, IID_IUNKNOWN)
+            assert t_vcall(mut state, vd_svc, 0u64, mem + 1832u64, mem + 1552u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u64_raw(mem + 1552u64) == vp_svc
+            let _ = t_vcall(mut state, vp_svc, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_vcall(mut state, vd_svc, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_vcall(mut state, vp_svc, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_vcall(mut state, mgr, 2u64, 0u64, 0u64, 0u64, 0u64)
+            state.destroy_with_host()
+        }
+        t_free(ctl, 4096u64)
+        t_free(mem, 4096u64)
+        t_free(st, 4096u64)
+    }
+}
+
+test "mediadecoders helpers, IDecoder, and IDemuxer" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert mediadecoders_codec_name(AV_CODEC_ID_VP9) == .Some("vp9")
+        assert mediadecoders_codec_name(999i32).is_none()
+        let mp4_no_moov: [u8; 16] = [0u8, 0u8, 0u8, 8u8, 102u8, 116u8, 121u8, 112u8, 0u8, 0u8, 0u8, 100u8, 109u8, 100u8, 97u8, 116u8]
+        assert compute_mp4_moov_offset(mp4_no_moov) == .Some(108u64)
+        let mp4_has_moov: [u8; 8] = [0u8, 0u8, 0u8, 8u8, 109u8, 111u8, 111u8, 118u8]
+        assert compute_mp4_moov_offset(mp4_has_moov).is_none()
+
+        let ctl = t_alloc(4096u64)
+        let mem = t_alloc(4096u64)
+        let st = t_alloc(4096u64)
+        let state = new()
+        assert dispatch_by_name(mut state, DLL_MEDIADECODERS, "CreateMP3Decoder", Win64Args.default()) == .Some(0u64)
+        guest_wr_u64(st, 5u64)
+        guest_wr_u64(st + 8u64, 6u64)
+        assert dispatch_by_name(mut state, DLL_MEDIADECODERS, "InitializeAllocatorAndLogger", Win64Args.from_regs(1u64, 2u64, 3u64, 4u64, st)) == .Some(0u64)
+        assert mediadecoders_allocator_config(state).user_data == 6u64
+
+        guest_wr_u32(ctl + 76u64, 1u32)
+        provide { MockHost(MockCfg { ctl }) } {
+            guest_wr_u64(mem + 8u64, 1u64)
+            assert t_call_by_name(mut state, DLL_MEDIADECODERS, "CreateH264Decoder", mem, 0u64, 0u64, 0u64, 0u64) == 1u64
+            let dec = t_call_by_name(mut state, DLL_MEDIADECODERS, "CreateMP3Decoder", 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert dec != 0u64
+            let cb_vtbl = mem + 128u64
+            let cb = mem + 200u64
+            guest_wr_u64(cb_vtbl + 8u64, MOCK_FN_MD_VID)
+            guest_wr_u64(cb_vtbl + 16u64, MOCK_FN_MD_AUD)
+            guest_wr_u64(cb_vtbl + 24u64, MOCK_FN_MD_ERR)
+            guest_wr_u64(cb, cb_vtbl)
+            let _ = t_vcall(mut state, dec, 2u64, cb, 0u64, 0u64, 0u64)
+            guest_wr_u64(st, 0u64)
+            assert t_vcall(mut state, dec, 4u64, mem + 300u64, 4u64, 50u64, st) == 1u64
+            assert guest_rd_u32(ctl + 36u64) == 1u32 && guest_rd_u32(ctl + 40u64) == 1u32
+            let _ = t_vcall(mut state, dec, 1u64, 0u64, 0u64, 0u64, 0u64)
+            assert guest_rd_u32(ctl + 84u64) == 1u32
+
+            let dmx = t_call_by_name(mut state, DLL_MEDIADECODERS, "CreateMP4Demuxer", 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert dmx != 0u64
+            let dcb_v = mem + 400u64
+            let dcb = mem + 480u64
+            guest_wr_u64(dcb_v + 8u64, MOCK_FN_DMX_INFO)
+            guest_wr_u64(dcb_v + 16u64, MOCK_FN_DMX_TRACK)
+            guest_wr_u64(dcb_v + 24u64, MOCK_FN_DMX_FRAME)
+            guest_wr_u64(dcb, dcb_v)
+            let _ = t_vcall(mut state, dmx, 2u64, dcb, 0u64, 0u64, 0u64)
+            let _ = t_vcall(mut state, dmx, 4u64, mem + 300u64, 8u64, 0u64, 0u64)
+            assert guest_rd_u32(ctl + 48u64) == 1u32 && guest_rd_u32(ctl + 52u64) == 1u32 && guest_rd_u32(ctl + 56u64) == 1u32
+            let _ = t_vcall(mut state, dmx, 1u64, 0u64, 0u64, 0u64, 0u64)
+            state.destroy_with_host()
+        }
+        t_free(ctl, 4096u64)
+        t_free(mem, 4096u64)
+        t_free(st, 4096u64)
+    }
+}
+
+priv fn t_write_rgb32_dmo(pmt: u64, vih: u64, w: u32, h: u32) needs { port_guest_mem.GuestMemSys } {
+    guest_zero(vih, 88u64)
+    guest_wr_u32(vih + 48u64, 40u32)
+    guest_wr_u32(vih + 52u64, w)
+    guest_wr_u32(vih + 56u64, (-(h.to_i32())).cast_unsigned())
+    guest_wr_u16(vih + 60u64, 1u16)
+    guest_wr_u16(vih + 62u64, 32u16)
+    guest_zero(pmt, 88u64)
+    guest_write_guid_raw(pmt, MF_MEDIA_TYPE_VIDEO)
+    guest_write_guid_raw(pmt + 16u64, MEDIASUBTYPE_RGB32)
+    guest_write_guid_raw(pmt + 44u64, FORMAT_VIDEO_INFO)
+    guest_wr_u32(pmt + 72u64, 88u32)
+    guest_wr_u64(pmt + 80u64, vih)
+}
+
+test "msvdsp ColorControl, FrameRateConvert, and DllCanUnloadNow" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctl = t_alloc(4096u64)
+        let mem = t_alloc(4096u64)
+        let st = t_alloc(4096u64)
+        let state = new()
+        provide { MockHost(MockCfg { ctl }) } {
+            assert t_call_by_name(mut state, DLL_MSVDSP, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            guest_write_guid_raw(mem, CLSID_CCOLOR_CONTROL_DMO)
+            guest_write_guid_raw(mem + 16u64, IID_ICLASS_FACTORY)
+            assert t_call_by_name(mut state, DLL_MSVDSP, "DllGetClassObject", mem, mem + 16u64, mem + 32u64, 0u64, 0u64) == 0u64
+            let cf = guest_rd_u64_raw(mem + 32u64)
+            assert t_call_by_name(mut state, DLL_MSVDSP, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64, 0u64) == 1u64
+            guest_write_guid_raw(mem + 48u64, IID_IMEDIA_OBJECT)
+            assert t_vcall(mut state, cf, 3u64, 0u64, mem + 48u64, mem + 64u64, 0u64) == 0u64
+            let dmo = guest_rd_u64_raw(mem + 64u64)
+            guest_write_guid_raw(mem + 80u64, IID_IPROPERTY_STORE)
+            assert t_vcall(mut state, dmo, 0u64, mem + 80u64, mem + 96u64, 0u64, 0u64) == 0u64
+            let props = guest_rd_u64_raw(mem + 96u64)
+            write_prop_key(mem + 128u64, MFPKEY_COLOR_BRIGHTNESS)
+            write_prop_variant(mem + 160u64, PropVariantRaw { vt: 4u16, val1: std.f32.to_bits(0.5f32).to_u64() })
+            assert t_vcall(mut state, props, 6u64, mem + 128u64, mem + 160u64, 0u64, 0u64) == 0u64
+            t_write_rgb32_dmo(mem + 256u64, mem + 384u64, 2u32, 2u32)
+            assert t_vcall(mut state, dmo, 8u64, 0u64, mem + 256u64, 0u64, 0u64) == 0u64
+            assert t_vcall(mut state, dmo, 9u64, 0u64, mem + 256u64, 0u64, 0u64) == 0u64
+            let ib = mem + 512u64
+            let ob = mem + 560u64
+            let bv = mem + 640u64
+            let idat = mem + 768u64
+            let odat = mem + 800u64
+            for i in 0u64..16u64 { guest_wr_u8(idat + i, 100u8) }
+            t_make_media_buf(ib, bv, idat, 16u32, 16u32)
+            t_make_media_buf(ob, bv, odat, 16u32, 0u32)
+            assert t_vcall(mut state, dmo, 21u64, 0u64, ib, 0u64, st) == 0u64
+            let odb = mem + 900u64
+            guest_zero(odb, 32u64)
+            guest_wr_u64(odb, ob)
+            guest_wr_u64(st, mem + 960u64)
+            assert t_vcall(mut state, dmo, 22u64, 0u64, 1u64, odb, st) == 0u64
+            assert guest_rd_u8(odat) > 200u8
+            let _ = t_vcall(mut state, props, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_vcall(mut state, dmo, 2u64, 0u64, 0u64, 0u64, 0u64)
+            let _ = t_vcall(mut state, cf, 2u64, 0u64, 0u64, 0u64, 0u64)
+            assert t_call_by_name(mut state, DLL_MSVDSP, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert frame_duration_hns((60u64 << 32u64) | 1u64) == 166667i64
+            state.destroy_with_host()
+        }
+        t_free(ctl, 4096u64)
+        t_free(mem, 4096u64)
+        t_free(st, 4096u64)
+    }
+}
+
+priv fn t_write_audio_dmo(pmt: u64, wfx: u64, sub: port_bytes.Guid, tag: u16, ch: u16, sr: u32, avg: u32, ba: u16, bits: u16) needs {
+    port_guest_mem.GuestMemSys
+} {
+    guest_zero(wfx, 18u64)
+    guest_wr_u16(wfx, tag)
+    guest_wr_u16(wfx + 2u64, ch)
+    guest_wr_u32(wfx + 4u64, sr)
+    guest_wr_u32(wfx + 8u64, avg)
+    guest_wr_u16(wfx + 12u64, ba)
+    guest_wr_u16(wfx + 14u64, bits)
+    guest_zero(pmt, 88u64)
+    guest_write_guid_raw(pmt, MF_MEDIA_TYPE_AUDIO)
+    guest_write_guid_raw(pmt + 16u64, sub)
+    guest_write_guid_raw(pmt + 44u64, FORMAT_WAVE_FORMAT_EX)
+    guest_wr_u32(pmt + 72u64, 18u32)
+    guest_wr_u64(pmt + 80u64, wfx)
+}
+
+test "mp3dmod, wmadmod, and wine WMA aggregation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mp3_hdr: [u8; 4] = [0xFFu8, 0xFBu8, 0x90u8, 0x00u8] // MPEG1 L3 128kbps 44.1kHz stereo
+        let .Some(ph) = parse_mpeg_frame_header(mp3_hdr) else { assert false; return }
+        assert ph.sample_rate == 44100u32 && ph.channels == 2u16 && ph.bitrate_kbps == 128u32 && ph.frame_bytes == 417u64 && ph.samples_per_frame == 1152u64
+        assert parse_mpeg_frame_header([0u8, 0u8, 0u8, 0u8]).is_none()
+
+        let ctl = t_alloc(4096u64)
+        let mem = t_alloc(4096u64)
+        let st = t_alloc(4096u64)
+        let state = new()
+        provide { MockHost(MockCfg { ctl }) } {
+            guest_write_guid_raw(mem, IID_IMEDIA_OBJECT)
+            assert t_call_by_name(mut state, DLL_MP3DMOD, "CreateInstance", 0u64, mem, mem + 16u64, 0u64, 0u64) == 0u64
+            let mp3 = guest_rd_u64_raw(mem + 16u64)
+            t_write_audio_dmo(mem + 64u64, mem + 160u64, MEDIASUBTYPE_MP3, 0x0055u16, 2u16, 44100u32, 16000u32, 1u16, 0u16)
+            t_write_audio_dmo(mem + 200u64, mem + 300u64, MF_AUDIO_FORMAT_PCM, 1u16, 2u16, 44100u32, 176400u32, 4u16, 16u16)
+            assert t_vcall(mut state, mp3, 8u64, 0u64, mem + 64u64, 0u64, 0u64) == 0u64
+            assert t_vcall(mut state, mp3, 9u64, 0u64, mem + 200u64, 0u64, 0u64) == 0u64
+            assert t_vcall(mut state, mp3, 13u64, 0u64, mem + 32u64, mem + 36u64, 0u64) == 0u64
+            assert guest_rd_u32(mem + 32u64) == 1152u32 * 4u32
+            let ib = mem + 400u64
+            let ob = mem + 448u64
+            let bv = mem + 512u64
+            let idat = mem + 600u64
+            let odat = mem + 640u64
+            t_make_media_buf(ib, bv, idat, 16u32, 4u32)
+            t_make_media_buf(ob, bv, odat, 16u32, 0u32)
+            assert t_vcall(mut state, mp3, 21u64, 0u64, ib, 0u64, st) == 0u64
+            let odb = mem + 700u64
+            guest_zero(odb, 32u64)
+            guest_wr_u64(odb, ob)
+            guest_wr_u64(st, mem + 760u64)
+            assert t_vcall(mut state, mp3, 22u64, 0u64, 1u64, odb, st) == hr_ret(E_NOTIMPL)
+            guest_wr_u32(ctl + 68u64, 1u32)
+            assert t_vcall(mut state, mp3, 21u64, 0u64, ib, 0u64, st) == 0u64
+            assert t_vcall(mut state, mp3, 22u64, 0u64, 1u64, odb, st) == 0u64
+            assert guest_rd_u8(odat) == 0x11u8 && guest_rd_u8(odat + 3u64) == 0x44u8
+            let _ = t_vcall(mut state, mp3, 2u64, 0u64, 0u64, 0u64, 0u64)
+
+            // wmadmod wine decoder with aggregation
+            let outer_v = mem + 800u64
+            let outer = mem + 864u64
+            guest_wr_u64(outer_v, MOCK_FN_WMA_OUTER_QI)
+            guest_wr_u64(outer_v + 8u64, MOCK_FN_WMA_OUTER_ADD)
+            guest_wr_u64(outer_v + 16u64, MOCK_FN_WMA_OUTER_REL)
+            guest_wr_u64(outer, outer_v)
+            assert wmadmod_create_wine_decoder(mut state, outer, 0u64, mem + 900u64) == S_OK
+            let inner = guest_rd_u64_raw(mem + 900u64)
+            assert t_vcall(mut state, inner, 0u64, mem, mem + 908u64, 0u64, 0u64) == 0u64
+            let wdmo = guest_rd_u64_raw(mem + 908u64)
+            assert guest_rd_u32(ctl + 60u64) == 1u32
+            t_write_audio_dmo(mem + 1000u64, mem + 1100u64, MEDIASUBTYPE_WMAUDIO2, 0x0161u16, 2u16, 48000u32, 16000u32, 1024u16, 16u16)
+            t_write_audio_dmo(mem + 1200u64, mem + 1300u64, MF_AUDIO_FORMAT_PCM, 1u16, 2u16, 48000u32, 192000u32, 4u16, 16u16)
+            assert t_vcall(mut state, wdmo, 8u64, 0u64, mem + 1000u64, 0u64, 0u64) == 0u64
+            assert t_vcall(mut state, wdmo, 9u64, 0u64, mem + 1200u64, 0u64, 0u64) == 0u64
+            assert t_vcall(mut state, wdmo, 21u64, 0u64, ib, 0u64, st) == hr_ret(E_FAIL)
+            guest_wr_u32(ctl + 72u64, 1u32)
+            t_make_media_buf(ob, bv, odat, 16u32, 0u32)
+            assert t_vcall(mut state, wdmo, 21u64, 0u64, ib, 0u64, st) == 0u64
+            assert t_vcall(mut state, wdmo, 22u64, 0u64, 1u64, odb, st) == 0u64
+            assert guest_rd_u8(odat) == 0x55u8
+            let _ = t_vcall(mut state, inner, 2u64, 0u64, 0u64, 0u64, 0u64)
+            assert guest_rd_u32(ctl + 88u64) == 1u32
+            state.destroy_with_host()
+        }
+        t_free(ctl, 4096u64)
+        t_free(mem, 4096u64)
+        t_free(st, 4096u64)
+    }
+}
+
+test "rtworkq lifecycle, MMCSS, null-wait, deadlines, periodic, and joins" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ctl = t_alloc(4096u64)
+        let mem = t_alloc(4096u64)
+        let st = t_alloc(4096u64)
+        let state = new()
+        let ev_v = mem
+        let ev = mem + 64u64
+        guest_wr_u64(ev_v + 8u64, MOCK_FN_ADDREF)
+        guest_wr_u64(ev_v + 16u64, MOCK_FN_RELEASE)
+        guest_wr_u64(ev_v + 24u64, MOCK_FN_EVT_INIT)
+        guest_wr_u64(ev_v + 32u64, MOCK_FN_EVT_SH_START)
+        guest_wr_u64(ev_v + 40u64, MOCK_FN_EVT_SH_DONE)
+        guest_wr_u64(ev, ev_v)
+        let ar_v = mem + 128u64
+        let ar = mem + 192u64
+        guest_wr_u64(ar_v + 8u64, MOCK_FN_ADDREF)
+        guest_wr_u64(ar_v + 16u64, MOCK_FN_RELEASE)
+        guest_wr_u64(ar_v + 32u64, MOCK_FN_AR_GETSTATUS)
+        guest_wr_u64(ar_v + 40u64, MOCK_FN_AR_SETSTATUS)
+        guest_wr_u64(ar, ar_v)
+        guest_wr_u64(ctl + 112u64, ar)
+
+        provide { MockHost(MockCfg { ctl }) } {
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqGetPlatform", 0u64, 0u64, 0u64, 0u64, 0u64) == hr_ret(MF_E_SHUTDOWN)
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqRegisterPlatformEvents", ev, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqStartup", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u32(ctl + 20u64) == 1u32
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqUnlockPlatform", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqGetPlatform", 0u64, 0u64, 0u64, 0u64, 0u64) == hr_ret(MF_E_SHUTDOWN)
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqLockPlatform", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+
+            t_wr_wstr(mem + 256u64, "Audio")
+            guest_wr_u32(mem + 320u64, 0u32)
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqRegisterPlatformWithMMCSS", mem + 256u64, mem + 320u64, 1u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u32(mem + 320u64) == 1u32
+            t_wr_wstr(mem + 280u64, "Bogus")
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqRegisterPlatformWithMMCSS", mem + 280u64, mem + 320u64, 0u64, 0u64, 0u64) == hr_ret(HRESULT_INVALID_TASK_NAME)
+            guest_wr_u32(mem + 324u64, 2u32)
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqGetWorkQueueMMCSSClass", 1u64, mem + 350u64, mem + 324u64, 0u64, 0u64) == hr_ret(MF_E_BUFFERTOOSMALL)
+            assert guest_rd_u32(mem + 324u64) == 6u32
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqGetWorkQueueMMCSSClass", 1u64, mem + 350u64, mem + 324u64, 0u64, 0u64) == 0u64
+            assert t_rd_wstr(mem + 350u64, 16u64) == "Audio"
+
+            // Shared queue pooling (case-insensitive)
+            guest_wr_u32(mem + 400u64, 0u32)
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqLockSharedWorkQueue", mem + 256u64, 0u64, mem + 400u64, mem + 404u64, 0u64) == 0u64
+            t_wr_wstr(mem + 420u64, "audio")
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqLockSharedWorkQueue", mem + 420u64, 0u64, mem + 400u64, mem + 408u64, 0u64) == 0u64
+            let sq = guest_rd_u32(mem + 404u64)
+            assert sq == guest_rd_u32(mem + 408u64)
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqUnlockWorkQueue", sq.to_u64(), 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqUnlockWorkQueue", sq.to_u64(), 0u64, 0u64, 0u64, 0u64) == 0u64
+
+            // Begin/End MMCSS
+            guest_wr_u64(st, ar)
+            guest_wr_u64(st + 8u64, 0u64)
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqBeginRegisterWorkQueueWithMMCSS", 1u64, mem + 256u64, 9u64, 0u64, st) == 0u64
+            assert rtwq_commit_mmcss_control(mut state, ar) == S_OK
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqEndRegisterWorkQueueWithMMCSS", ar, mem + 460u64, 0u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u32(mem + 460u64) == 9u32
+
+            // Null-event wait + cancel
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqPutWaitingWorkItem", 0u64, 0u64, ar, mem + 500u64, 0u64) == 0u64
+            let wkey = guest_rd_u64_raw(mem + 500u64)
+            assert (wkey >> 56u64) == 0u64
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqCancelWorkItem", wkey, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u32(ctl + 32u64) == MF_E_OPERATION_CANCELLED.cast_unsigned()
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqPutMultipleWaitingWorkItem", 64u64, 0u64, 0u64, ar, 0u64) == hr_ret(E_INVALIDARG)
+
+            // Deadlines, long-running, periodic, join
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqSetLongRunning", 1u64, 1u64, 0u64, 0u64, 0u64) == 0u64
+            assert rtwq_long_running(state, 1u32)
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqSetDeadline2", 1u64, 200u64, 100u64, mem + 520u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqSetDeadline2", 1u64, 150u64, 50u64, mem + 528u64, 0u64) == 0u64
+            assert rtwq_earliest_deadline(state, 1u32) == .Some(RtwqDeadline { pre_hns: 50u64, due_hns: 150u64 })
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqCancelDeadline", guest_rd_u64_raw(mem + 528u64), 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert rtwq_earliest_deadline(state, 1u32) == .Some(RtwqDeadline { pre_hns: 100u64, due_hns: 200u64 })
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqAddPeriodicCallback", MOCK_FN_PERIODIC, 0u64, mem + 540u64, 0u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqRemovePeriodicCallback", guest_rd_u32(mem + 540u64).to_u64(), 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqJoinWorkQueue", 1u64, 0x77u64, mem + 550u64, 0u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqUnjoinWorkQueue", 1u64, guest_rd_u64_raw(mem + 550u64), 0u64, 0u64, 0u64) == 0u64
+
+            assert t_call_by_name(mut state, DLL_RTWORKQ, "RtwqShutdown", 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u32(ctl + 24u64) == 1u32 && guest_rd_u32(ctl + 28u64) == 1u32
+            assert !rtwq_long_running(state, 1u32)
+            state.destroy_with_host()
+        }
+        t_free(ctl, 4096u64)
+        t_free(mem, 4096u64)
+        t_free(st, 4096u64)
+    }
+}
+
+test "winedmo streaming RIFF/WAVE demuxer and format builders" {
+    provide { port_guest_mem.GuestMemSys } {
+        assert winedmo_ticks(1i64, AvRational { num: 1i32, den: 1000i32 }) == 10000i64
+        assert winedmo_ticks(-2i64, AvRational { num: 1i32, den: 1000i32 }) == -20000i64
+        assert winedmo_ticks(std.i64.MIN, AvRational { num: 1i32, den: 1i32 }) == std.i64.MIN
+        assert winedmo_ticks(5i64, AvRational.default()) == 50i64
+        assert winedmo_asf_mime_from_url([46u16, 119u16, 109u16, 97u16]) == "audio/x-ms-wma"
+        assert winedmo_asf_mime_from_url([46u16, 119u16, 109u16, 118u16]) == "video/x-ms-wmv"
+        assert winedmo_asf_mime_from_url([46u16, 97u16, 115u16, 102u16]) == "video/x-ms-asf"
+        let .Some(af) = winedmo_build_audio_format(AV_CODEC_ID_AAC, 0u32, 2i32, 0u32, 48000i32, 128000i64, 0i32, 0i32, [0x11u8, 0x90u8]) else { assert false; return }
+        assert af.len() == 32u64 && af[0u64] == 0x10u8 && af[1u64] == 0x16u8
+        let .Some(vf) = winedmo_build_video_format(AV_CODEC_ID_H264, 0i32, 0u32, 1920i32, 1080i32, AvRational { num: 1i32, den: 1i32 }, AvRational { num: 60i32, den: 1i32 }, []) else { assert false; return }
+        assert vf.len() == 176u64 && vf[48u64] == 60u8 && vf[52u64] == 1u8 && vf[120u64] == 72u8
+
+        let ctl = t_alloc(4096u64)
+        let mem = t_alloc(4096u64)
+        let st = t_alloc(4096u64)
+        let state = new()
+        t_wr_cstr(mem, "audio/wav")
+        assert dispatch_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_check", Win64Args.from_regs(mem, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        t_wr_cstr(mem + 32u64, "video/nope")
+        assert dispatch_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_check", Win64Args.from_regs(mem + 32u64, 0u64, 0u64, 0u64, 0u64)) == .Some(i32_to_rax(STATUS_NOT_SUPPORTED))
+
+        // 44-byte header + 8 bytes (2 stereo 16-bit 48 kHz frames) = 52 bytes
+        let wav: Vec<u8> = [
+            82u8, 73u8, 70u8, 70u8, 44u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8,
+            102u8, 109u8, 116u8, 32u8, 16u8, 0u8, 0u8, 0u8,
+            1u8, 0u8, 2u8, 0u8, 0x80u8, 0xBBu8, 0u8, 0u8, 0x00u8, 0xEEu8, 0x02u8, 0u8, 4u8, 0u8, 16u8, 0u8,
+            100u8, 97u8, 116u8, 97u8, 8u8, 0u8, 0u8, 0u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        ]
+        guest_write_bytes(mem + 128u64, wav.view_of())
+        let strm = mem + 256u64
+        guest_wr_u64(strm, MOCK_FN_STRM_SEEK)
+        guest_wr_u64(strm + 8u64, MOCK_FN_STRM_READ)
+        guest_wr_u64(strm + 16u64, mem + 128u64)
+        guest_wr_u64(strm + 24u64, 52u64)
+        guest_wr_u64(strm + 32u64, 0u64)
+        win32_rt_base.tls_set_last_error(12u32)
+
+        provide { MockHost(MockCfg { ctl }) } {
+            let dur_va = mem + 320u64
+            let cnt_va = mem + 328u64
+            let mime_va = mem + 512u64
+            let id_va = mem + 336u64
+            guest_wr_u64(st, cnt_va)
+            guest_wr_u64(st + 8u64, mime_va)
+            guest_wr_u64(st + 16u64, id_va)
+            assert t_call_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_create", 0u64, strm, 52u64, dur_va, st) == 0u64
+            assert win32_rt_base.tls_get_last_error() == 12u32
+            assert guest_rd_u32(cnt_va) == 1u32
+            assert t_rd_wstr(mime_va, 64u64) == "audio/wav"
+            let did = guest_rd_u64_raw(id_va)
+            assert did != 0u64
+            assert t_call_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_stream_type", did, 0u64, mem + 1024u64, mem + 1040u64, 0u64) == 0u64
+            assert guest_read_guid_raw(mem + 1024u64) == MF_MEDIA_TYPE_AUDIO
+            let fmt_p = guest_rd_u64_raw(mem + 1040u64)
+            assert guest_rd_u16(fmt_p) == 1u16 && guest_rd_u16(fmt_p + 2u64) == 2u16
+            assert state.try_free_alloc(fmt_p)
+
+            let ob = mem + 1100u64
+            let bv = mem + 1160u64
+            let odat = mem + 1280u64
+            let odb = mem + 1344u64
+            t_make_media_buf(ob, bv, odat, 4u32, 0u32)
+            guest_wr_u64(odb, ob)
+            assert t_call_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_read", did, mem + 1400u64, odb, mem + 1404u64, 0u64) == i32_to_rax(STATUS_BUFFER_TOO_SMALL)
+            assert guest_rd_u32(mem + 1404u64) == 8u32
+            t_make_media_buf(ob, bv, odat, 16u32, 0u32)
+            assert t_call_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_read", did, mem + 1400u64, odb, mem + 1404u64, 0u64) == 0u64
+            assert guest_rd_u8(odat) == 1u8 && guest_rd_u8(odat + 7u64) == 8u8
+            assert t_call_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_read", did, mem + 1400u64, odb, mem + 1404u64, 0u64) == i32_to_rax(STATUS_END_OF_FILE)
+            assert t_call_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_seek", did, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_read", did, mem + 1400u64, odb, mem + 1404u64, 0u64) == 0u64
+            assert t_call_by_name(mut state, DLL_WINEDMO, "winedmo_demuxer_destroy", id_va, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert guest_rd_u64_raw(id_va) == 0u64
+            state.destroy_with_host()
+        }
+        t_free(ctl, 4096u64)
+        t_free(mem, 4096u64)
+        t_free(st, 4096u64)
+    }
+}

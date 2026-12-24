@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/mp3dmod.rs (Wine 11.23 dlls/mp3dmod/,
+// LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// `mp3dmod.dll`: Windows Media MP3 Decoder DMO / MFT
+/// (`CLSID_CMP3DecMediaObject`) implementing `IMediaObject` and `IMFTransform`
+/// with canonical `IUnknown` identity, MPEG-1/2/2.5 frame header validation,
+/// PCM/IEEE-float media-type negotiation, and fail-closed `MfCodecs4Host`
+/// packet decoding (`decode_mp3_packet`).
+namespace win32_t3_mf_codecs_4
+
+priv const MP3_INPUT_SUBTYPES: [port_bytes.Guid; 2] = [MEDIASUBTYPE_MP3, MEDIASUBTYPE_MPEG1_AUDIO_PAYLOAD]
+priv const MP3_OUTPUT_SUBTYPES: [port_bytes.Guid; 2] = [MF_AUDIO_FORMAT_PCM, MF_AUDIO_FORMAT_FLOAT]
+
+priv struct Mp3DecEntry {
+    alive: bool
+    base_va: u64
+    refs: u32
+    input: Option<AudioStreamSpec>
+    output: Option<AudioStreamSpec>
+    has_pending: bool
+    pending_data: Vec<u8>
+    pending_flags: u32
+    pending_ts: Option<i64>
+    pending_dur: Option<i64>
+    decoded_out: Vec<u8>
+    last_flags: u32
+    last_ts: Option<i64>
+    last_dur: Option<i64>
+}
+
+priv fn mp3_output_candidate(e: Mp3DecEntry, idx: u64) -> Option<AudioStreamSpec> {
+    let .Some(inp) = e.input else { return .None }
+    let sr = inp.sample_rate
+    let ch = inp.channels
+    match idx {
+        0u64 => .Some(audio_spec_pcm(ch, sr, 16u16))
+        1u64 => .Some(audio_spec_pcm(ch, sr, 8u16))
+        2u64 => .Some(audio_spec_float(ch, sr))
+        3u64 if ch == 2u16 => .Some(audio_spec_pcm(1u16, sr, 16u16))
+        4u64 if ch == 2u16 => .Some(audio_spec_pcm(1u16, sr, 8u16))
+        _ => .None
+    }
+}
+
+priv fn mp3_validate_output(e: Mp3DecEntry, out: AudioStreamSpec) -> bool {
+    let .Some(inp) = e.input else { return false }
+    if out.sample_rate != inp.sample_rate || out.channels == 0u16 || out.channels > inp.channels {
+        return false
+    }
+    if out.format_tag == WAVE_FMT_PCM { return out.bits_per_sample == 8u16 || out.bits_per_sample == 16u16 }
+    if out.format_tag == WAVE_FMT_IEEE_FLOAT { return out.bits_per_sample == 32u16 }
+    false
+}
+
+priv fn mp3_clear_pending(mut state: MfCodecs4State, idx: u64) {
+    state.mp3_objs[idx].has_pending = false
+    state.mp3_objs[idx].pending_data.clear()
+    state.mp3_objs[idx].pending_flags = 0u32
+    state.mp3_objs[idx].pending_ts = .None
+    state.mp3_objs[idx].pending_dur = .None
+    state.mp3_objs[idx].decoded_out.clear()
+}
+
+priv fn mp3_qi_inner(mut state: MfCodecs4State, base: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv, 0u64)
+    let .Some(idx) = state.mp3_by_va.lookup(base) else { return E_POINTER }
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IMEDIA_OBJECT { base }
+        else if iid == IID_IMF_TRANSFORM { base + 8u64 }
+        else { return E_NOINTERFACE }
+    state.mp3_objs[idx].refs = wrap_add32(state.mp3_objs[idx].refs, 1u32)
+    guest_wr_u64(ppv, target)
+    S_OK
+}
+
+priv fn mp3_add_ref(mut state: MfCodecs4State, base: u64) -> u32 {
+    let .Some(idx) = state.mp3_by_va.lookup(base) else { return 0u32 }
+    state.mp3_objs[idx].refs = wrap_add32(state.mp3_objs[idx].refs, 1u32)
+    state.mp3_objs[idx].refs
+}
+
+priv fn mp3_release(mut state: MfCodecs4State, base: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = state.mp3_by_va.lookup(base) else { return 0u32 }
+    let prev = state.mp3_objs[idx].refs
+    if prev <= 1u32 {
+        state.mp3_objs[idx].alive = false
+        state.mp3_objs[idx].refs = 0u32
+        mp3_clear_pending(mut state, idx)
+        let _ = state.mp3_by_va.remove(base)
+        free_com_header(mut state, base)
+        0u32
+    } else {
+        state.mp3_objs[idx].refs = prev - 1u32
+        prev - 1u32
+    }
+}
+
+priv fn mp3_decode_pending(mut state: MfCodecs4State, idx: u64, out_spec: AudioStreamSpec, is_dmo: bool) -> i32 needs {
+    MfCodecs4Host
+} {
+    if !state.mp3_objs[idx].has_pending { return S_OK }
+    let pkt = std.mem.take(mut state.mp3_objs[idx].pending_data)
+    let fl = state.mp3_objs[idx].pending_flags
+    let ts = state.mp3_objs[idx].pending_ts
+    let dur = state.mp3_objs[idx].pending_dur
+    state.mp3_objs[idx].has_pending = false
+    state.mp3_objs[idx].pending_ts = .None
+    state.mp3_objs[idx].pending_dur = .None
+    let .Some(pcm) = MfCodecs4Host.decode_mp3_packet(
+        pkt.view_of(),
+        out_spec.channels,
+        out_spec.sample_rate,
+        out_spec.format_tag,
+        out_spec.bits_per_sample,
+    ) else {
+        return E_NOTIMPL
+    }
+    for i in 0u64..pcm.len() { state.mp3_objs[idx].decoded_out.push(pcm[i]) }
+    if is_dmo { state.mp3_objs[idx].last_flags = fl }
+    state.mp3_objs[idx].last_ts = ts
+    state.mp3_objs[idx].last_dur = dur
+    S_OK
+}
+
+priv fn mp3_dmo_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let base = a.rcx
+    if slot == 0u64 { return hr_ret(mp3_qi_inner(mut state, base, a.rdx, a.r8)) }
+    if slot == 1u64 { return mp3_add_ref(mut state, base).to_u64() }
+    if slot == 2u64 { return mp3_release(mut state, base).to_u64() }
+    if slot == 22u64 && a.arg(4u64) != 0u64 && writable(a.arg(4u64), 4u64) { guest_wr_u32(a.arg(4u64), 0u32) }
+    let .Some(idx) = state.mp3_by_va.lookup(base) else { return hr_ret(E_POINTER) }
+    match slot {
+        3u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !writable(a.rdx, 4u64) || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.r8, DMO_INPUT_STREAMF_WHOLE_SAMPLES)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.r8, DMO_OUTPUT_STREAMF_WHOLE_SAMPLES | DMO_OUTPUT_STREAMF_FIXED_SAMPLE_SIZE)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let ti = low_u32(a.r8).to_u64()
+            if ti >= 2u64 { return hr_ret(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 == 0u64 { return hr_ret(S_OK) }
+            let spec = audio_spec_stub(MP3_INPUT_SUBTYPES[ti])
+            hr_ret(write_audio_dmo_media_type(mut state, a.r9, spec, false))
+        }
+        7u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if state.mp3_objs[idx].input.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            let .Some(spec) = mp3_output_candidate(state.mp3_objs[idx], low_u32(a.r8).to_u64()) else {
+                return hr_ret(DMO_E_NO_MORE_ITEMS)
+            }
+            if a.r9 == 0u64 { return hr_ret(S_OK) }
+            hr_ret(write_audio_dmo_media_type(mut state, a.r9, spec, true))
+        }
+        8u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let fl = low_u32(a.r9)
+            if (fl & DMO_SET_TYPEF_CLEAR) != 0u32 {
+                state.mp3_objs[idx].input = .None
+                mp3_clear_pending(mut state, idx)
+                return hr_ret(S_OK)
+            }
+            let spec = match parse_audio_dmo_media_type(a.r8, MP3_INPUT_SUBTYPES) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if (fl & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                state.mp3_objs[idx].input = .Some(move spec)
+                mp3_clear_pending(mut state, idx)
+            }
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let fl = low_u32(a.r9)
+            if (fl & DMO_SET_TYPEF_CLEAR) != 0u32 {
+                state.mp3_objs[idx].output = .None
+                return hr_ret(S_OK)
+            }
+            let spec = match parse_audio_dmo_media_type(a.r8, MP3_OUTPUT_SUBTYPES) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if state.mp3_objs[idx].input.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            if !mp3_validate_output(state.mp3_objs[idx], spec) { return hr_ret(DMO_E_TYPE_NOT_ACCEPTED) }
+            if (fl & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                state.mp3_objs[idx].output = .Some(move spec)
+            }
+            hr_ret(S_OK)
+        }
+        10u64 | 11u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            let copy_opt: Option<AudioStreamSpec> = if slot == 10u64 {
+                if state.mp3_objs[idx].input is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            } else {
+                if state.mp3_objs[idx].output is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            }
+            let .Some(spec) = copy_opt else { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            hr_ret(write_audio_dmo_media_type(mut state, a.r8, spec, true))
+        }
+        12u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let ps = a.r8
+            let pl = a.r9
+            let pa = a.arg(4u64)
+            if ps == 0u64 || pl == 0u64 || pa == 0u64 || !writable(ps, 4u64) || !writable(pl, 4u64) || !writable(pa, 4u64) {
+                return hr_ret(E_POINTER)
+            }
+            if state.mp3_objs[idx].input.is_none() || state.mp3_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(ps, 0u32)
+            guest_wr_u32(pl, 0u32)
+            guest_wr_u32(pa, 1u32)
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || a.r9 == 0u64 || !writable(a.r8, 4u64) || !writable(a.r9, 4u64) { return hr_ret(E_POINTER) }
+            if state.mp3_objs[idx].input.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            let .Some(outs) = state.mp3_objs[idx].output else { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8, 1152u32 * outs.block_align.to_u32())
+            guest_wr_u32(a.r9, 1u32)
+            hr_ret(S_OK)
+        }
+        14u64 | 15u64 => {
+            if low_u32(a.rdx) != 0u32 { hr_ret(DMO_E_INVALIDSTREAMINDEX) } else { hr_ret(E_NOTIMPL) }
+        }
+        16u64 | 19u64 => {
+            mp3_clear_pending(mut state, idx)
+            hr_ret(S_OK)
+        }
+        17u64 => {
+            if low_u32(a.rdx) != 0u32 { hr_ret(DMO_E_INVALIDSTREAMINDEX) } else { hr_ret(S_OK) }
+        }
+        18u64 | 23u64 => hr_ret(S_OK)
+        20u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            if state.mp3_objs[idx].input.is_none() || state.mp3_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            let ok = !state.mp3_objs[idx].has_pending && state.mp3_objs[idx].decoded_out.is_empty()
+            guest_wr_u32(a.r8, if ok { DMO_INPUT_STATUSF_ACCEPT_DATA } else { 0u32 })
+            hr_ret(S_OK)
+        }
+        21u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            if state.mp3_objs[idx].input.is_none() || state.mp3_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            if state.mp3_objs[idx].has_pending || !state.mp3_objs[idx].decoded_out.is_empty() { return hr_ret(DMO_E_NOTACCEPTING) }
+            let .Some(bytes) = read_dmo_buffer(mut state, a.r8) else { return hr_ret(E_INVALIDARG) }
+            let _ = parse_mpeg_frame_header(bytes.view_of())
+            if state.mp3_objs[idx].has_pending { return hr_ret(DMO_E_NOTACCEPTING) }
+            let fl = low_u32(a.r9)
+            state.mp3_objs[idx].has_pending = true
+            state.mp3_objs[idx].pending_data = move bytes
+            state.mp3_objs[idx].pending_flags = fl
+            state.mp3_objs[idx].pending_ts = if (fl & DMO_INPUT_DATA_BUFFERF_TIME) != 0u32 { .Some(a.i64(4u64)) } else { .None }
+            state.mp3_objs[idx].pending_dur = if (fl & DMO_INPUT_DATA_BUFFERF_TIMELENGTH) != 0u32 { .Some(a.i64(5u64)) } else { .None }
+            hr_ret(S_OK)
+        }
+        22u64 => {
+            let fl = low_u32(a.rdx)
+            if low_u32(a.r8) != 1u32 { return hr_ret(E_INVALIDARG) }
+            let p_out = a.r9
+            if p_out == 0u64 || !readable(p_out, 32u64) || !writable(p_out, 32u64) { return hr_ret(E_POINTER) }
+            if state.mp3_objs[idx].input.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            let out_copy: Option<AudioStreamSpec> = if state.mp3_objs[idx].output is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            let .Some(out_spec) = out_copy else { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            if state.mp3_objs[idx].decoded_out.is_empty() && !state.mp3_objs[idx].has_pending { return hr_ret(S_FALSE) }
+            let dhr = mp3_decode_pending(mut state, idx, out_spec, true)
+            if dhr < 0i32 { return hr_ret(dhr) }
+            if state.mp3_objs[idx].decoded_out.is_empty() { return hr_ret(S_FALSE) }
+            let buf_va = guest_rd_u64_raw(p_out)
+            if buf_va == 0u64 {
+                if (fl & DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER) != 0u32 {
+                    state.mp3_objs[idx].decoded_out.clear()
+                    guest_wr_u32(p_out + 8u64, 0u32)
+                    return hr_ret(S_OK)
+                }
+                return hr_ret(S_FALSE)
+            }
+            let chunk = std.mem.take(mut state.mp3_objs[idx].decoded_out)
+            let lf = state.mp3_objs[idx].last_flags
+            let lts = state.mp3_objs[idx].last_ts
+            let ldur = state.mp3_objs[idx].last_dur
+            let whr = write_dmo_buffer(mut state, buf_va, chunk.view_of())
+            if whr != S_OK { return hr_ret(whr) }
+            let st: u32 = 0u32
+            if (lf & DMO_INPUT_DATA_BUFFERF_SYNCPOINT) != 0u32 { st |= DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT }
+            if lts is .Some(t) {
+                st |= DMO_OUTPUT_DATA_BUFFERF_TIME
+                guest_wr_u64(p_out + 16u64, t.cast_unsigned())
+            }
+            if ldur is .Some(d) {
+                st |= DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH
+                guest_wr_u64(p_out + 24u64, d.cast_unsigned())
+            }
+            guest_wr_u32(p_out + 8u64, st)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn mp3_mft_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let base = if a.rcx > 8u64 { a.rcx - 8u64 } else { 0u64 }
+    if slot == 0u64 { return hr_ret(mp3_qi_inner(mut state, base, a.rdx, a.r8)) }
+    if slot == 1u64 { return mp3_add_ref(mut state, base).to_u64() }
+    if slot == 2u64 { return mp3_release(mut state, base).to_u64() }
+    if slot == 25u64 && a.arg(4u64) != 0u64 && writable(a.arg(4u64), 4u64) { guest_wr_u32(a.arg(4u64), 0u32) }
+    let .Some(idx) = state.mp3_by_va.lookup(base) else { return hr_ret(E_POINTER) }
+    match slot {
+        3u64 => {
+            let p0 = a.rdx
+            let p1 = a.r8
+            let p2 = a.r9
+            let p3 = a.arg(4u64)
+            if p0 == 0u64 || p1 == 0u64 || p2 == 0u64 || p3 == 0u64
+                || !writable(p0, 4u64) || !writable(p1, 4u64) || !writable(p2, 4u64) || !writable(p3, 4u64)
+            {
+                return hr_ret(E_POINTER)
+            }
+            guest_wr_u32(p0, 1u32)
+            guest_wr_u32(p1, 1u32)
+            guest_wr_u32(p2, 1u32)
+            guest_wr_u32(p3, 1u32)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !writable(a.rdx, 4u64) || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            hr_ret(S_OK)
+        }
+        5u64 | 11u64 | 12u64 | 21u64 => hr_ret(E_NOTIMPL)
+        6u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 24u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a.r8, 0u64)
+            guest_wr_u32(a.r8 + 8u64, MFT_INPUT_STREAM_WHOLE_SAMPLES)
+            guest_wr_u32(a.r8 + 12u64, 0u32)
+            guest_wr_u32(a.r8 + 16u64, 0u32)
+            guest_wr_u32(a.r8 + 20u64, 1u32)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 12u64) { return hr_ret(E_POINTER) }
+            let sz = if state.mp3_objs[idx].output is .Some(o) { 1152u32 * o.block_align.to_u32() } else { 4608u32 }
+            guest_wr_u32(a.r8, MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)
+            guest_wr_u32(a.r8 + 4u64, sz)
+            guest_wr_u32(a.r8 + 8u64, 1u32)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            if a.rdx == 0u64 || !writable(a.rdx, 8u64) { return hr_ret(E_POINTER) }
+            match MfCodecs4Host.mf_create_attributes(0u32) {
+                .Ok(p) => { guest_wr_u64(a.rdx, p); hr_ret(S_OK) }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        9u64 | 10u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            write_null_out(a.r8)
+            hr_ret(E_NOTIMPL)
+        }
+        13u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r9 == 0u64 || !writable(a.r9, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a.r9, 0u64)
+            let ti = low_u32(a.r8).to_u64()
+            if ti >= 2u64 { return hr_ret(MF_E_NO_MORE_TYPES) }
+            match create_audio_mf_media_type(mut state, audio_spec_stub(MP3_INPUT_SUBTYPES[ti])) {
+                .Ok(mt) => { guest_wr_u64(a.r9, mt); hr_ret(S_OK) }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        14u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r9 == 0u64 || !writable(a.r9, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a.r9, 0u64)
+            if state.mp3_objs[idx].input.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let .Some(spec) = mp3_output_candidate(state.mp3_objs[idx], low_u32(a.r8).to_u64()) else {
+                return hr_ret(MF_E_NO_MORE_TYPES)
+            }
+            match create_audio_mf_media_type(mut state, spec) {
+                .Ok(mt) => { guest_wr_u64(a.r9, mt); hr_ret(S_OK) }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        15u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 {
+                state.mp3_objs[idx].input = .None
+                mp3_clear_pending(mut state, idx)
+                return hr_ret(S_OK)
+            }
+            let spec = match parse_audio_mf_media_type(mut state, a.r8, MP3_INPUT_SUBTYPES) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if (low_u32(a.r9) & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                state.mp3_objs[idx].input = .Some(move spec)
+                mp3_clear_pending(mut state, idx)
+            }
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 {
+                state.mp3_objs[idx].output = .None
+                return hr_ret(S_OK)
+            }
+            let spec = match parse_audio_mf_media_type(mut state, a.r8, MP3_OUTPUT_SUBTYPES) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if state.mp3_objs[idx].input.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if !mp3_validate_output(state.mp3_objs[idx], spec) { return hr_ret(MF_E_INVALIDMEDIATYPE) }
+            if (low_u32(a.r9) & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                state.mp3_objs[idx].output = .Some(move spec)
+            }
+            hr_ret(S_OK)
+        }
+        17u64 | 18u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a.r8, 0u64)
+            let copy_opt: Option<AudioStreamSpec> = if slot == 17u64 {
+                if state.mp3_objs[idx].input is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            } else {
+                if state.mp3_objs[idx].output is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            }
+            let .Some(spec) = copy_opt else { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            match create_audio_mf_media_type(mut state, spec) {
+                .Ok(mt) => { guest_wr_u64(a.r8, mt); hr_ret(S_OK) }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        19u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            if state.mp3_objs[idx].input.is_none() || state.mp3_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let ok = !state.mp3_objs[idx].has_pending && state.mp3_objs[idx].decoded_out.is_empty()
+            guest_wr_u32(a.r8, if ok { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 })
+            hr_ret(S_OK)
+        }
+        20u64 => {
+            if a.rdx == 0u64 || !writable(a.rdx, 4u64) { return hr_ret(E_POINTER) }
+            let ready = state.mp3_objs[idx].has_pending || !state.mp3_objs[idx].decoded_out.is_empty()
+            guest_wr_u32(a.rdx, if ready { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 })
+            hr_ret(S_OK)
+        }
+        22u64 => {
+            if low_u32(a.rdx) != 0u32 { hr_ret(MF_E_INVALIDSTREAMNUMBER) } else { hr_ret(E_NOTIMPL) }
+        }
+        23u64 => {
+            if low_u32(a.rdx) == MFT_MESSAGE_COMMAND_FLUSH { mp3_clear_pending(mut state, idx) }
+            hr_ret(S_OK)
+        }
+        24u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            if state.mp3_objs[idx].input.is_none() || state.mp3_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if state.mp3_objs[idx].has_pending || !state.mp3_objs[idx].decoded_out.is_empty() { return hr_ret(MF_E_NOTACCEPTING) }
+            let .Some((bytes, ts, dur)) = read_mf_sample(mut state, a.r8) else { return hr_ret(E_INVALIDARG) }
+            if state.mp3_objs[idx].has_pending { return hr_ret(MF_E_NOTACCEPTING) }
+            state.mp3_objs[idx].has_pending = true
+            state.mp3_objs[idx].pending_data = move bytes
+            state.mp3_objs[idx].pending_flags = 0u32
+            state.mp3_objs[idx].pending_ts = ts
+            state.mp3_objs[idx].pending_dur = dur
+            hr_ret(S_OK)
+        }
+        25u64 => {
+            if low_u32(a.r8) != 1u32 { return hr_ret(E_INVALIDARG) }
+            let p_out = a.r9
+            if p_out == 0u64 || !readable(p_out, 32u64) || !writable(p_out, 32u64) { return hr_ret(E_POINTER) }
+            if state.mp3_objs[idx].input.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let out_copy: Option<AudioStreamSpec> = if state.mp3_objs[idx].output is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            let .Some(out_spec) = out_copy else { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if state.mp3_objs[idx].decoded_out.is_empty() && !state.mp3_objs[idx].has_pending {
+                return hr_ret(MF_E_TRANSFORM_NEED_MORE_INPUT)
+            }
+            let dhr = mp3_decode_pending(mut state, idx, out_spec, false)
+            if dhr < 0i32 { return hr_ret(dhr) }
+            if state.mp3_objs[idx].decoded_out.is_empty() { return hr_ret(MF_E_TRANSFORM_NEED_MORE_INPUT) }
+            let chunk = std.mem.take(mut state.mp3_objs[idx].decoded_out)
+            let lts = state.mp3_objs[idx].last_ts
+            let ldur = state.mp3_objs[idx].last_dur
+            let sample_in = guest_rd_u64_raw(p_out + 8u64)
+            match write_mf_sample(mut state, sample_in, chunk.view_of(), lts, ldur) {
+                .Ok(s_out) => {
+                    guest_wr_u64(p_out + 8u64, s_out)
+                    guest_wr_u32(p_out + 16u64, 0u32)
+                    guest_wr_u64(p_out + 24u64, 0u64)
+                    hr_ret(S_OK)
+                }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn mp3_create_instance_inner(mut state: MfCodecs4State, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = alloc_com_header(mut state, [state.vtables.mp3_dmo, state.vtables.mp3_mft])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let idx = state.mp3_objs.len()
+    state.mp3_objs.push(Mp3DecEntry {
+        alive: true, base_va: base, refs: 1u32, input: .None, output: .None,
+        has_pending: false, pending_data: [], pending_flags: 0u32,
+        pending_ts: .None, pending_dur: .None, decoded_out: [],
+        last_flags: 0u32, last_ts: .None, last_dur: .None
+    })
+    state.mp3_by_va.insert(base, idx)
+    let hr = mp3_qi_inner(mut state, base, riid_va, ppv)
+    let _ = mp3_release(mut state, base)
+    hr
+}
+
+priv fn mp3_cf_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            let ppv = a.r8
+            if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(ppv, 0u64)
+            let .Some(r) = state.mp3_cfs.lookup(this) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+                state.mp3_cfs.insert(this, wrap_add32(r, 1u32))
+                guest_wr_u64(ppv, this)
+                hr_ret(S_OK)
+            } else {
+                hr_ret(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(r) = state.mp3_cfs.lookup(this) else { return 0u64 }
+            let nr = wrap_add32(r, 1u32)
+            state.mp3_cfs.insert(this, nr)
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(r) = state.mp3_cfs.lookup(this) else { return 0u64 }
+            if r <= 1u32 {
+                let _ = state.mp3_cfs.remove(this)
+                free_com_header(mut state, this)
+                0u64
+            } else {
+                let nr = r - 1u32
+                state.mp3_cfs.insert(this, nr)
+                nr.to_u64()
+            }
+        }
+        3u64 => hr_ret(mp3_export_create_instance(mut state, a.rdx, a.r8, a.r9))
+        4u64 => hr_ret(S_OK)
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn mp3_export_create_instance(mut state: MfCodecs4State, outer: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv, 0u64)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    mp3_create_instance_inner(mut state, riid_va, ppv)
+}
+
+priv fn mp3_export_dll_get_class_object(mut state: MfCodecs4State, rclsid_va: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv, 0u64)
+    let .Some(clsid) = read_guid_opt(rclsid_va) else { return E_POINTER }
+    if clsid != CLSID_CMP3_DEC_MEDIA_OBJECT { return CLASS_E_CLASSNOTAVAILABLE }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let cf = alloc_com_header(mut state, [state.vtables.mp3_cf])
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    state.mp3_cfs.insert(cf, 1u32)
+    let hr = low_u32(mp3_cf_dispatch(mut state, 0u64, Win64Args.from_regs(cf, riid_va, ppv, 0u64, 0u64))).cast_signed()
+    let _ = mp3_cf_dispatch(mut state, 2u64, Win64Args.from_regs(cf, 0u64, 0u64, 0u64, 0u64))
+    hr
+}

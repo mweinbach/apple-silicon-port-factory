@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/{drmclien,dxva2,mp3dmod,msvdsp,rtworkq,
+// strmdll,winedmo,wmadmod,mediadecoders_windowsdesktop}.rs.
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Caller-owned runtime state (`MfCodecs4State`) with zero new TLS or
+/// process-global slots, idempotent `.destroy()` / `.destroy_with_host()`,
+/// lazy sealed read-only COM/C++ vtable page (strict W^X), `data_exports()`,
+/// `ensure_data_exports()`, and `try_free_alloc()`.
+namespace win32_t3_mf_codecs_4
+
+@derive(Default, Eq, Show)
+priv struct ComVtables {
+    initialized: bool = false
+    page_va: u64 = 0u64
+    page_size: u64 = 0u64
+    page_from_vm: bool = false
+    md_base: u64 = 0u64
+    md_dec: u64 = 0u64
+    md_dmx: u64 = 0u64
+    dxva_mgr: u64 = 0u64
+    dxva_vpsvc: u64 = 0u64
+    dxva_vdsvc: u64 = 0u64
+    dxva_vp: u64 = 0u64
+    mp3_dmo: u64 = 0u64
+    mp3_mft: u64 = 0u64
+    mp3_cf: u64 = 0u64
+    dsp_dmo: u64 = 0u64
+    dsp_mft: u64 = 0u64
+    dsp_props: u64 = 0u64
+    dsp_cf: u64 = 0u64
+    wma_dmo: u64 = 0u64
+    wma_mft: u64 = 0u64
+    wma_props: u64 = 0u64
+    wma_bag: u64 = 0u64
+    wma_cf: u64 = 0u64
+    wma_inner: u64 = 0u64
+    wma_w_dmo: u64 = 0u64
+    wma_w_mft: u64 = 0u64
+    wma_w_props: u64 = 0u64
+    wma_w_bag: u64 = 0u64
+}
+
+/// Caller-owned state for `win32_t3_mf_codecs_4` (slot `0x96`).
+pub struct MfCodecs4State {
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv heaps: Vec<win32_rt_base.GuestHeap>
+    priv task_ptrs: Map<u64, u64>
+    priv crt_ptrs: Map<u64, u64>
+    priv own_headers: Map<u64, u64>
+    priv vtables: ComVtables
+
+    // drmclien & strmdll
+    priv drm_app_sec: u32
+    priv drm_license_store: str
+    priv strm_security_init: bool
+
+    // dxva2
+    priv dxva_next_reset_token: u32
+    priv dxva_next_phys_mon: u64
+    priv dxva_monitors: Map<u64, PhysicalMonitorState>
+    priv dxva_saved_settings: Map<u32, PhysicalMonitorState>
+    priv dxva_mgrs: Vec<DxvaMgrEntry>
+    priv dxva_mgr_by_va: Map<u64, u64>
+    priv dxva_vps: Vec<DxvaVpEntry>
+    priv dxva_vp_by_va: Map<u64, u64>
+
+    // mediadecoders
+    priv md_alloc_cfg: AllocatorAndLoggerConfig
+    priv md_decs: Vec<MdDecoderEntry>
+    priv md_dec_by_va: Map<u64, u64>
+    priv md_dmxs: Vec<MdDemuxerEntry>
+    priv md_dmx_by_va: Map<u64, u64>
+
+    // mp3dmod
+    priv mp3_objs: Vec<Mp3DecEntry>
+    priv mp3_by_va: Map<u64, u64>
+    priv mp3_cfs: Map<u64, u32>
+
+    // msvdsp
+    priv dsp_active_objects: u32
+    priv dsp_server_locks: u32
+    priv dsp_objs: Vec<VideoDspEntry>
+    priv dsp_by_va: Map<u64, u64>
+    priv dsp_cfs: Map<u64, DspCfEntry>
+
+    // wmadmod + wmadmod/wine
+    priv wma_objs: Vec<WmaDecEntry>
+    priv wma_by_va: Map<u64, u64>
+    priv wma_cfs: Map<u64, u32>
+
+    // rtworkq
+    priv rtwq: RtwqState
+
+    // winedmo
+    priv winedmo_next_id: u64
+    priv winedmo_sessions: Map<u64, WinedmoSession>
+
+    priv destroyed: bool
+}
+
+/// Construct a fresh `MfCodecs4State` at the default dispatch band (`0xFFFF_4000_9600_0000`).
+pub fn MfCodecs4State.new() -> MfCodecs4State {
+    MfCodecs4State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+/// Construct a fresh `MfCodecs4State` with a custom dispatch band.
+pub fn MfCodecs4State.with_dispatch_base(base: u64, stride: u64) -> MfCodecs4State {
+    MfCodecs4State {
+        dispatch_base: base
+        dispatch_stride: stride
+        heaps: []
+        task_ptrs: Map.new()
+        crt_ptrs: Map.new()
+        own_headers: Map.new()
+        vtables: ComVtables.default()
+        drm_app_sec: 150u32
+        drm_license_store: "C:\\ProgramData\\Microsoft\\DRM\\drmstore.hds"
+        strm_security_init: false
+        dxva_next_reset_token: 0x1000u32
+        dxva_next_phys_mon: 0x5000_0000u64
+        dxva_monitors: Map.new()
+        dxva_saved_settings: Map.new()
+        dxva_mgrs: []
+        dxva_mgr_by_va: Map.new()
+        dxva_vps: []
+        dxva_vp_by_va: Map.new()
+        md_alloc_cfg: AllocatorAndLoggerConfig.default()
+        md_decs: []
+        md_dec_by_va: Map.new()
+        md_dmxs: []
+        md_dmx_by_va: Map.new()
+        mp3_objs: []
+        mp3_by_va: Map.new()
+        mp3_cfs: Map.new()
+        dsp_active_objects: 0u32
+        dsp_server_locks: 0u32
+        dsp_objs: []
+        dsp_by_va: Map.new()
+        dsp_cfs: Map.new()
+        wma_objs: []
+        wma_by_va: Map.new()
+        wma_cfs: Map.new()
+        rtwq: rtwq_state_new()
+        winedmo_next_id: 1u64
+        winedmo_sessions: Map.new()
+        destroyed: false
+    }
+}
+
+/// Package-level constructor alias for `MfCodecs4State.new()`.
+pub fn new() -> MfCodecs4State {
+    MfCodecs4State.new()
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn MfCodecs4State.is_destroyed(state: MfCodecs4State) -> bool {
+    state.destroyed
+}
+
+/// Return `true` iff `ptr` was allocated from this package's fallback `GuestHeap`
+/// (for `CoTaskMemAlloc` or `winedmo_demuxer_stream_type` CRT allocation) and free it.
+pub fn MfCodecs4State.try_free_alloc(mut state: MfCodecs4State, ptr: u64) -> bool needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.task_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    if state.crt_ptrs.remove(ptr).is_some() {
+        priv_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Idempotently tear down `state` under fail-closed `MfCodecs4Host.Unavailable`.
+pub fn MfCodecs4State.destroy(mut state: MfCodecs4State) needs {
+    port_guest_mem.GuestMemSys
+} {
+    provide { MfCodecs4Host.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotently close host codec/demuxer handles, cancel active RTWorkQ waits,
+/// periodics, and I/O joins, clear object tables, unmap the sealed RO vtable
+/// page, and destroy the private `GuestHeap`. Does not invoke guest COM
+/// `Release` callbacks during teardown.
+pub fn MfCodecs4State.destroy_with_host(mut state: MfCodecs4State) needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    for dec in state.md_decs {
+        if dec.alive && dec.host_handle != 0u64 {
+            MfCodecs4Host.media_decoder_close(dec.host_handle)
+        }
+    }
+    for wma in state.wma_objs {
+        if wma.alive && wma.wine_dec_handle != 0u64 {
+            MfCodecs4Host.wma_decoder_close(wma.wine_dec_handle)
+        }
+    }
+    for k in state.winedmo_sessions.keys_view() {
+        if state.winedmo_sessions.get_view(k) is .Some(s) {
+            if s.av_handle != 0u64 {
+                MfCodecs4Host.winedmo_av_close(s.av_handle)
+            }
+        }
+    }
+    for wk in state.rtwq.waiting_items.keys_view() {
+        if state.rtwq.waiting_items.get_view(wk) is .Some(we) {
+            if we.has_host_wait {
+                let _ = MfCodecs4Host.rtwq_cancel_wait(wk)
+            }
+        }
+    }
+    for pk in state.rtwq.periodic_items.keys_view() {
+        MfCodecs4Host.rtwq_stop_periodic(pk)
+    }
+    for jk in state.rtwq.joins.keys_view() {
+        MfCodecs4Host.rtwq_unbind_io_join(jk)
+    }
+
+    state.dxva_monitors.clear()
+    state.dxva_saved_settings.clear()
+    state.dxva_mgrs.clear()
+    state.dxva_mgr_by_va.clear()
+    state.dxva_vps.clear()
+    state.dxva_vp_by_va.clear()
+    state.md_decs.clear()
+    state.md_dec_by_va.clear()
+    state.md_dmxs.clear()
+    state.md_dmx_by_va.clear()
+    state.mp3_objs.clear()
+    state.mp3_by_va.clear()
+    state.mp3_cfs.clear()
+    state.dsp_objs.clear()
+    state.dsp_by_va.clear()
+    state.dsp_cfs.clear()
+    state.dsp_active_objects = 0u32
+    state.dsp_server_locks = 0u32
+    state.wma_objs.clear()
+    state.wma_by_va.clear()
+    state.wma_cfs.clear()
+    state.rtwq = rtwq_state_new()
+    state.winedmo_sessions.clear()
+    state.task_ptrs.clear()
+    state.crt_ptrs.clear()
+    state.own_headers.clear()
+
+    if state.vtables.initialized && state.vtables.page_from_vm && state.vtables.page_va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.vtables.page_va, state.vtables.page_size)).is_ok()
+    }
+    state.vtables = ComVtables.default()
+
+    while state.heaps.len() > 0u64 {
+        let .Ok(h) = (try state.heaps.pop()) else { break }
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Return the 5 `.DataPtr` vftable exports (`??_7...@media@cohtml@@6B@`) once
+/// initialized (empty before `ensure_data_exports` / first COM allocation).
+pub fn data_exports(state: MfCodecs4State) -> Vec<MfCodecs4DataExport> {
+    if state.destroyed || !state.vtables.initialized || state.vtables.md_base == 0u64 {
+        return []
+    }
+    let va = state.vtables.md_base
+    let out: Vec<MfCodecs4DataExport> = Vec.with_capacity(DATA_EXPORT_COUNT)
+    for i in 0u64..DATA_EXPORT_COUNT {
+        out.push(MfCodecs4DataExport {
+            dll: DLL_MEDIADECODERS
+            name: DATA_EXPORT_NAMES[i].clone()
+            va
+            size: MEDIADECODERS_BASE_VTBL_BYTES
+        })
+    }
+    move out
+}
+
+/// Lazily allocate the sealed read-only vtable page and return all 5 `.DataPtr`
+/// vftable exports (`??_7...@media@cohtml@@6B@`, each 128 bytes).
+pub fn ensure_data_exports(mut state: MfCodecs4State) -> Vec<MfCodecs4DataExport> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return [] }
+    data_exports(state)
+}
+
+priv fn ensure_vtables(mut state: MfCodecs4State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return false }
+    if state.vtables.initialized { return true }
+    let need = COM_VTABLE_COUNT * 8u64
+    let pg = port_guest_mem.page_size()
+    let unit = if pg > 0u64 { pg } else { 4096u64 }
+    let alloc_sz = ((need + unit - 1u64) / unit) * unit
+    let page_va: u64 = 0u64
+    let from_vm = false
+    if (try port_guest_mem.vm_alloc(0u64, alloc_sz, port_guest_mem.PROT_RW, false)) is .Ok(v) {
+        page_va = v
+        from_vm = true
+    } else {
+        let hp = priv_alloc(mut state, need)
+        if hp == 0u64 { return false }
+        page_va = hp
+        alloc_sz = need
+    }
+    for i in 0u64..COM_VTABLE_COUNT {
+        port_guest_mem.GuestMemSys.wr_u64(page_va + i * 8u64, com_vtable_token(i))
+    }
+    if from_vm {
+        let _ = (try port_guest_mem.vm_protect(page_va, alloc_sz, port_guest_mem.PROT_READ)).is_ok()
+    }
+    state.vtables = ComVtables {
+        initialized: true
+        page_va
+        page_size: alloc_sz
+        page_from_vm: from_vm
+        md_base: page_va + VT_MD_BASE * 8u64
+        md_dec: page_va + VT_MD_DEC * 8u64
+        md_dmx: page_va + VT_MD_DMX * 8u64
+        dxva_mgr: page_va + VT_DXVA_MGR * 8u64
+        dxva_vpsvc: page_va + VT_DXVA_VPSVC * 8u64
+        dxva_vdsvc: page_va + VT_DXVA_VDSVC * 8u64
+        dxva_vp: page_va + VT_DXVA_VP * 8u64
+        mp3_dmo: page_va + VT_MP3_DMO * 8u64
+        mp3_mft: page_va + VT_MP3_MFT * 8u64
+        mp3_cf: page_va + VT_MP3_CF * 8u64
+        dsp_dmo: page_va + VT_DSP_DMO * 8u64
+        dsp_mft: page_va + VT_DSP_MFT * 8u64
+        dsp_props: page_va + VT_DSP_PROPS * 8u64
+        dsp_cf: page_va + VT_DSP_CF * 8u64
+        wma_dmo: page_va + VT_WMA_DMO * 8u64
+        wma_mft: page_va + VT_WMA_MFT * 8u64
+        wma_props: page_va + VT_WMA_PROPS * 8u64
+        wma_bag: page_va + VT_WMA_BAG * 8u64
+        wma_cf: page_va + VT_WMA_CF * 8u64
+        wma_inner: page_va + VT_WMA_INNER * 8u64
+        wma_w_dmo: page_va + VT_WMA_W_DMO * 8u64
+        wma_w_mft: page_va + VT_WMA_W_MFT * 8u64
+        wma_w_props: page_va + VT_WMA_W_PROPS * 8u64
+        wma_w_bag: page_va + VT_WMA_W_BAG * 8u64
+    }
+    true
+}

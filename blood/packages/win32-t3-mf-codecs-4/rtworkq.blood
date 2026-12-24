@@ -1,0 +1,1047 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/misc/rtworkq.rs (Wine 11.23 and 12.0-rc2
+// dlls/rtworkq/queue.c, LGPL-2.1-or-later).
+// Copyright 2019-2020 Nikolay Sivov for CodeWeavers.
+// Port Factory contributors.
+
+/// `rtworkq.dll`: Windows Real-Time Work Queue (RTWorkQ) API (`38` exports,
+/// fixed dual ordinals `1..=37`). Manages platform startup/signed-lock/event
+/// lifecycle, system/private/serial/shared work-queue bookkeeping, MMCSS
+/// class/task-id/priority inheritance, waiting/periodic/deadline scheduling,
+/// and I/O completion join tokens, delegating real scheduling & event waits to
+/// `MfCodecs4Host`.
+namespace win32_t3_mf_codecs_4
+
+pub const RTWQ_STANDARD_WORKQUEUE: u32 = 0u32
+pub const RTWQ_WINDOW_WORKQUEUE: u32 = 1u32
+pub const RTWQ_MULTITHREADED_WORKQUEUE: u32 = 2u32
+
+pub const RTWQ_CALLBACK_QUEUE_UNDEFINED: u32 = 0u32
+pub const RTWQ_CALLBACK_QUEUE_STANDARD: u32 = 1u32
+pub const RTWQ_CALLBACK_QUEUE_RT: u32 = 2u32
+pub const RTWQ_CALLBACK_QUEUE_IO: u32 = 3u32
+pub const RTWQ_CALLBACK_QUEUE_TIMER: u32 = 4u32
+pub const RTWQ_CALLBACK_QUEUE_MULTITHREADED: u32 = 5u32
+pub const RTWQ_CALLBACK_QUEUE_LONG_FUNCTION: u32 = 7u32
+pub const RTWQ_CALLBACK_QUEUE_PRIVATE_MASK: u32 = 0xFFFF_0000u32
+
+/// Wait-key prefix with `0x00` top byte (distinct from host timer keys).
+priv const WAIT_KEY_PREFIX: u64 = 0x0000_8200_0000_0000u64
+priv const WAIT_KEY_MASK: u64 = 0xFFFF_FF00_0000_0000u64
+priv const WAIT_SEQ_MASK: u64 = 0x0000_00FF_FFFF_FFFFu64
+priv const PERIODIC_PERIOD_MS: u64 = 10u64
+
+@derive(Eq, Hash)
+priv struct SharedQueueKey {
+    class_lower: str
+    base_priority: i32
+}
+
+priv struct MmcssSettings {
+    class_name: str
+    task_id: u32
+    priority: i32
+    worker_priority: i32
+}
+
+priv fn clone_mmcss(m: MmcssSettings) -> MmcssSettings {
+    MmcssSettings {
+        class_name: m.class_name.clone()
+        task_id: m.task_id
+        priority: m.priority
+        worker_priority: m.worker_priority
+    }
+}
+
+priv struct QueueMeta {
+    refs: u32
+    has_serial_target: bool
+    serial_target: u32
+    has_mmcss: bool
+    mmcss: MmcssSettings
+    has_shared_key: bool
+    shared_class_lower: str
+    shared_base_priority: i32
+}
+
+priv fn empty_mmcss() -> MmcssSettings {
+    MmcssSettings { class_name: "", task_id: 0u32, priority: 0i32, worker_priority: 0i32 }
+}
+
+priv fn queue_meta_new(refs: u32, has_serial: bool, target: u32) -> QueueMeta {
+    QueueMeta {
+        refs, has_serial_target: has_serial, serial_target: target,
+        has_mmcss: false, mmcss: empty_mmcss(),
+        has_shared_key: false, shared_class_lower: "", shared_base_priority: 0i32
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RtwqWaitEntry {
+    result_va: u64
+    priority: i32
+    generation: u64
+    has_host_wait: bool
+    dispatching: bool
+}
+
+@derive(Copy, Eq)
+priv struct RtwqPeriodicEntry {
+    context_va: u64
+}
+
+@derive(Copy, Eq)
+priv struct RtwqIoJoin {
+    queue: u32
+}
+
+priv struct MmcssOperation {
+    queue: u32
+    generation: u64
+    is_register: bool
+    settings: MmcssSettings
+    committed: bool
+    ended: bool
+}
+
+@derive(Copy, Eq)
+pub struct RtwqDeadline {
+    pub pre_hns: u64
+    pub due_hns: u64
+}
+
+@derive(Copy, Eq)
+priv struct DeadlineReq {
+    queue: u32
+    deadline: RtwqDeadline
+}
+
+priv struct RtwqState {
+    startup_count: u32
+    platform_lock: i32
+    generation: u64
+    mf_sockets: bool
+    private_workqueues: bool
+    cached_result_locks: u32
+    next_wait_seq: u64
+    next_periodic_key: u32
+    next_mmcss_task_id: u32
+    next_token: u64
+    has_platform_mmcss: bool
+    platform_mmcss: MmcssSettings
+    queues: Map<u32, QueueMeta>
+    shared_queues: Map<SharedQueueKey, u32>
+    waiting_items: Map<u64, RtwqWaitEntry>
+    periodic_items: Map<u32, RtwqPeriodicEntry>
+    platform_events: Vec<u64>
+    mmcss_ops: Map<u64, MmcssOperation>
+    joins: Map<u64, RtwqIoJoin>
+    long_running: Set<u32>
+    deadline_requests: Map<u64, DeadlineReq>
+    earliest_deadlines: Map<u32, RtwqDeadline>
+}
+
+priv fn rtwq_state_new() -> RtwqState {
+    RtwqState {
+        startup_count: 0u32
+        platform_lock: 0i32
+        generation: 0u64
+        mf_sockets: false
+        private_workqueues: false
+        cached_result_locks: 0u32
+        next_wait_seq: 1u64
+        next_periodic_key: 1u32
+        next_mmcss_task_id: 1u32
+        next_token: 0x5254_0004u64
+        has_platform_mmcss: false
+        platform_mmcss: empty_mmcss()
+        queues: Map.new()
+        shared_queues: Map.new()
+        waiting_items: Map.new()
+        periodic_items: Map.new()
+        platform_events: []
+        mmcss_ops: Map.new()
+        joins: Map.new()
+        long_running: Set.new()
+        deadline_requests: Map.new()
+        earliest_deadlines: Map.new()
+    }
+}
+
+priv fn rtwq_is_known_standard(q: u32) -> bool {
+    q == 1u32 || q == 2u32 || q == 3u32 || q == 4u32 || q == 5u32 || q == 7u32
+}
+
+/// Normalize non-private unknown queue IDs to `RTWQ_CALLBACK_QUEUE_STANDARD`.
+pub fn rtwq_normalize_queue_id(queue_id: u32) -> u32 {
+    if (queue_id & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) != 0u32 { return queue_id }
+    if rtwq_is_known_standard(queue_id) { queue_id } else { RTWQ_CALLBACK_QUEUE_STANDARD }
+}
+
+priv fn rtwq_validate_queue_exists(state: MfCodecs4State, queue_id: u32) -> bool {
+    if (queue_id & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) == 0u32 { return true }
+    state.rtwq.queues.contains(queue_id)
+}
+
+/// Return `true` iff `startup_count > 0 && platform_lock > 0`.
+pub fn rtwq_is_platform_active(state: MfCodecs4State) -> bool {
+    state.rtwq.startup_count > 0u32 && state.rtwq.platform_lock > 0i32
+}
+
+/// Return the current `RtwqStartup` reference count.
+pub fn rtwq_startup_count(state: MfCodecs4State) -> u32 {
+    state.rtwq.startup_count
+}
+
+/// Return the active platform generation, or `.None` when shut down.
+pub fn rtwq_active_generation(state: MfCodecs4State) -> Option<u64> {
+    if rtwq_is_platform_active(state) { .Some(state.rtwq.generation) } else { .None }
+}
+
+/// Return whether `queue` is marked long-running.
+pub fn rtwq_long_running(state: MfCodecs4State, queue: u32) -> bool {
+    state.rtwq.long_running.contains(rtwq_normalize_queue_id(queue))
+}
+
+/// Return the earliest deadline hint for `queue`, if any.
+pub fn rtwq_earliest_deadline(state: MfCodecs4State, queue: u32) -> Option<RtwqDeadline> {
+    state.rtwq.earliest_deadlines.lookup(rtwq_normalize_queue_id(queue))
+}
+
+priv fn rtwq_mmcss_base_priority(class_name: str) -> Option<i32> {
+    let lower = to_ascii_lower(class_name.trim())
+    if lower == "audio" || lower == "pro audio"
+        || lower == "capture" || lower == "distribution"
+        || lower == "games" || lower == "playback"
+    {
+        return .Some(2i32)
+    }
+    if lower == "window manager" { return .Some(1i32) }
+    .None
+}
+
+priv fn rtwq_alloc_task_id(mut state: MfCodecs4State, requested: u32) -> u32 {
+    if requested != 0u32 { return requested }
+    let id = state.rtwq.next_mmcss_task_id
+    state.rtwq.next_mmcss_task_id = wrap_add32(id, 1u32)
+    if state.rtwq.next_mmcss_task_id == 0u32 { state.rtwq.next_mmcss_task_id = 1u32 }
+    if id == 0u32 { 1u32 } else { id }
+}
+
+priv fn rtwq_make_mmcss(mut state: MfCodecs4State, class_name: str, req_tid: u32, priority: i32) -> Result<MmcssSettings, i32> {
+    let .Some(base) = rtwq_mmcss_base_priority(class_name) else { return .Err(HRESULT_INVALID_TASK_NAME) }
+    let tid = rtwq_alloc_task_id(mut state, req_tid)
+    let sum = base.to_i64() + priority.to_i64()
+    let wp = if sum < -15i64 { -15i32 } else if sum > 15i64 { 15i32 } else { sum.to_i32() }
+    .Ok(MmcssSettings { class_name: class_name.clone(), task_id: tid, priority, worker_priority: wp })
+}
+
+priv fn rtwq_resolve_mmcss(state: MfCodecs4State, queue_id: u32) -> Option<MmcssSettings> {
+    let q = rtwq_normalize_queue_id(queue_id)
+    for _ in 0u64..64u64 {
+        if state.rtwq.queues.get_view(q) is .Some(meta) {
+            if meta.has_mmcss { return .Some(clone_mmcss(meta.mmcss)) }
+            if (q & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) == 0u32 {
+                return if state.rtwq.has_platform_mmcss { .Some(clone_mmcss(state.rtwq.platform_mmcss)) } else { .None }
+            }
+            if !meta.has_serial_target { return .None }
+            q = meta.serial_target
+        } else {
+            if (q & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) == 0u32 {
+                return if state.rtwq.has_platform_mmcss { .Some(clone_mmcss(state.rtwq.platform_mmcss)) } else { .None }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Return the effective MMCSS worker priority for `queue`, if registered.
+pub fn rtwq_queue_mmcss_worker_priority(state: MfCodecs4State, queue: u32) -> Option<i32> {
+    let .Some(m) = rtwq_resolve_mmcss(state, queue) else { return .None }
+    .Some(m.worker_priority)
+}
+
+priv fn rtwq_change_platform_locks(mut state: MfCodecs4State, delta: i32) -> i32 {
+    let .Ok(next) = (try std.i32.checked_add(state.rtwq.platform_lock, delta)) else { return E_FAIL }
+    state.rtwq.platform_lock = next
+    S_OK
+}
+
+priv fn rtwq_next_token(mut state: MfCodecs4State) -> u64 {
+    loop (guard: u64 = 0u64) {
+        let tok = state.rtwq.next_token
+        state.rtwq.next_token = wrap_add64(tok, 4u64) & 0x00FF_FFFF_FFFF_FFFFu64
+        if state.rtwq.next_token == 0u64 { state.rtwq.next_token = 4u64 }
+        if tok != 0u64 && !state.rtwq.deadline_requests.contains(tok) && !state.rtwq.joins.contains(tok) {
+            return tok
+        }
+        if guard >= 1048576u64 { return tok }
+        continue(guard + 1u64)
+    }
+}
+
+priv fn rtwq_deadline_lt(a: RtwqDeadline, b: RtwqDeadline) -> bool {
+    if a.pre_hns != b.pre_hns { a.pre_hns < b.pre_hns } else { a.due_hns < b.due_hns }
+}
+
+priv fn rtwq_refresh_deadline(mut state: MfCodecs4State, queue: u32) {
+    let found = false
+    let best = RtwqDeadline { pre_hns: 0u64, due_hns: 0u64 }
+    for k in state.rtwq.deadline_requests.keys_view() {
+        if state.rtwq.deadline_requests.lookup(k) is .Some(req) {
+            if req.queue == queue {
+                if !found || rtwq_deadline_lt(req.deadline, best) {
+                    found = true
+                    best = req.deadline
+                }
+            }
+        }
+    }
+    if found {
+        state.rtwq.earliest_deadlines.insert(queue, best)
+    } else {
+        let _ = state.rtwq.earliest_deadlines.remove(queue)
+    }
+}
+
+priv fn rtwq_remove_queue_hints(mut state: MfCodecs4State, queue: u32) {
+    let drop_keys: Vec<u64> = []
+    for k in state.rtwq.deadline_requests.keys_view() {
+        if state.rtwq.deadline_requests.lookup(k) is .Some(req) {
+            if req.queue == queue { drop_keys.push(k) }
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        let _ = state.rtwq.deadline_requests.remove(drop_keys[i])
+    }
+    let _ = state.rtwq.earliest_deadlines.remove(queue)
+    let _ = state.rtwq.long_running.remove(queue)
+}
+
+/// Acquire a cached async-result platform lock (shared with `mfplat`).
+pub fn rtwq_acquire_result_lock(mut state: MfCodecs4State) -> i32 {
+    if state.rtwq.cached_result_locks != 0u32 {
+        state.rtwq.cached_result_locks -= 1u32
+        return S_OK
+    }
+    rtwq_change_platform_locks(mut state, 1i32)
+}
+
+/// Release a cached async-result platform lock (shared with `mfplat`).
+pub fn rtwq_release_result_lock(mut state: MfCodecs4State) {
+    if state.rtwq.startup_count > 0u32 && state.rtwq.cached_result_locks < std.i32.MAX.cast_unsigned() {
+        state.rtwq.cached_result_locks += 1u32
+    } else {
+        let _ = rtwq_change_platform_locks(mut state, -1i32)
+    }
+}
+
+/// Shared startup entry (`enable_mf_sockets = true` for `MFStartup`).
+pub fn rtwq_startup_ex(mut state: MfCodecs4State, enable_mf_sockets: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let prev = state.rtwq.startup_count
+    if prev == std.u32.MAX { return E_FAIL }
+    if prev == 0u32 && rtwq_change_platform_locks(mut state, 1i32) < 0i32 { return E_FAIL }
+    let next = prev + 1u32
+    state.rtwq.mf_sockets = state.rtwq.mf_sockets || enable_mf_sockets
+    state.rtwq.startup_count = next
+    if prev != 0u32 {
+        MfCodecs4Host.rtwq_refresh_platform_record(state.rtwq.generation, next, state.rtwq.mf_sockets)
+        return S_OK
+    }
+    state.rtwq.generation = wrap_add64(state.rtwq.generation, 1u64)
+    state.rtwq.private_workqueues = MfCodecs4Host.rtwq_read_queue_assignment()
+    let listeners: Vec<u64> = []
+    for i in 0u64..state.rtwq.platform_events.len() { listeners.push(state.rtwq.platform_events[i]) }
+    for i in 0u64..listeners.len() {
+        let _ = com_call_slot(mut state, listeners[i], 3u64, 0u64, 0u64, 0u64)
+    }
+    S_OK
+}
+
+priv fn rtwq_startup(mut state: MfCodecs4State) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    rtwq_startup_ex(mut state, false)
+}
+
+priv fn rtwq_shutdown(mut state: MfCodecs4State) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    let prev = state.rtwq.startup_count
+    if prev == 0u32 { return S_OK }
+    let next = prev - 1u32
+    if next != 0u32 {
+        state.rtwq.startup_count = next
+        MfCodecs4Host.rtwq_refresh_platform_record(state.rtwq.generation, next, state.rtwq.mf_sockets)
+        return S_OK
+    }
+    let delta = -1i32 - state.rtwq.cached_result_locks.cast_signed()
+    if rtwq_change_platform_locks(mut state, delta) < 0i32 { return E_FAIL }
+    let gen = state.rtwq.generation
+    state.rtwq.startup_count = 0u32
+    state.rtwq.mf_sockets = false
+    MfCodecs4Host.rtwq_refresh_platform_record(gen, 0u32, false)
+    state.rtwq.private_workqueues = false
+    state.rtwq.cached_result_locks = 0u32
+    state.rtwq.has_platform_mmcss = false
+    state.rtwq.platform_mmcss = empty_mmcss()
+    let sys_qs: Vec<u32> = []
+    for q in state.rtwq.queues.keys_view() {
+        if (q & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) == 0u32 { sys_qs.push(q) }
+    }
+    for i in 0u64..sys_qs.len() { let _ = state.rtwq.queues.remove(sys_qs[i]) }
+    state.rtwq.long_running.clear()
+    state.rtwq.deadline_requests.clear()
+    state.rtwq.earliest_deadlines.clear()
+
+    let listeners: Vec<u64> = []
+    for i in 0u64..state.rtwq.platform_events.len() { listeners.push(state.rtwq.platform_events[i]) }
+    let wait_keys: Vec<(u64, RtwqWaitEntry)> = []
+    for wk in state.rtwq.waiting_items.keys_view() {
+        if state.rtwq.waiting_items.lookup(wk) is .Some(we) { wait_keys.push((wk, we)) }
+    }
+    state.rtwq.waiting_items.clear()
+    let per_keys: Vec<(u32, RtwqPeriodicEntry)> = []
+    for pk in state.rtwq.periodic_items.keys_view() {
+        if state.rtwq.periodic_items.lookup(pk) is .Some(pe) { per_keys.push((pk, pe)) }
+    }
+    state.rtwq.periodic_items.clear()
+    let join_keys: Vec<(u64, u32)> = []
+    for jk in state.rtwq.joins.keys_view() {
+        if state.rtwq.joins.lookup(jk) is .Some(je) { join_keys.push((jk, je.queue)) }
+    }
+    state.rtwq.joins.clear()
+
+    MfCodecs4Host.rtwq_retire_io_port(gen)
+    for i in 0u64..listeners.len() {
+        let _ = com_call_slot(mut state, listeners[i], 4u64, 0u64, 0u64, 0u64)
+    }
+    for i in 0u64..wait_keys.len() {
+        let (wk, we) = wait_keys[i]
+        if we.has_host_wait { let _ = MfCodecs4Host.rtwq_cancel_wait(wk) }
+    }
+    for i in 0u64..per_keys.len() {
+        let (pk, _) = per_keys[i]
+        MfCodecs4Host.rtwq_stop_periodic(pk)
+    }
+    for i in 0u64..join_keys.len() {
+        let (jk, jq) = join_keys[i]
+        MfCodecs4Host.rtwq_unbind_io_join(jk)
+        let _ = rtwq_unlock_work_queue(mut state, jq)
+    }
+    for i in 0u64..wait_keys.len() {
+        let (_, we) = wait_keys[i]
+        if !we.dispatching && we.result_va != 0u64 { let _ = com_call_release(mut state, we.result_va) }
+    }
+    for i in 0u64..per_keys.len() {
+        let (_, pe) = per_keys[i]
+        if pe.context_va != 0u64 { let _ = com_call_release(mut state, pe.context_va) }
+    }
+    MfCodecs4Host.rtwq_retire_system_queues()
+    for i in 0u64..listeners.len() {
+        let _ = com_call_slot(mut state, listeners[i], 5u64, 0u64, 0u64, 0u64)
+    }
+    S_OK
+}
+
+priv fn rtwq_lock_platform(mut state: MfCodecs4State) -> i32 { rtwq_change_platform_locks(mut state, 1i32) }
+priv fn rtwq_unlock_platform(mut state: MfCodecs4State) -> i32 { rtwq_change_platform_locks(mut state, -1i32) }
+
+priv fn rtwq_get_platform(state: MfCodecs4State) -> i32 {
+    if rtwq_is_platform_active(state) { S_OK } else { MF_E_SHUTDOWN }
+}
+
+priv fn rtwq_register_platform_events(mut state: MfCodecs4State, events: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if events == 0u64 { return E_POINTER }
+    let _ = com_call_add_ref(mut state, events)
+    for i in 0u64..state.rtwq.platform_events.len() {
+        if state.rtwq.platform_events[i] == events {
+            let _ = com_call_release(mut state, events)
+            return S_OK
+        }
+    }
+    state.rtwq.platform_events.push(events)
+    S_OK
+}
+
+priv fn rtwq_unregister_platform_events(mut state: MfCodecs4State, events: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if events == 0u64 { return E_POINTER }
+    let found = false
+    let kept: Vec<u64> = []
+    for i in 0u64..state.rtwq.platform_events.len() {
+        let cur = state.rtwq.platform_events[i]
+        if !found && cur == events { found = true } else { kept.push(cur) }
+    }
+    if !found { return MF_E_NOT_FOUND }
+    state.rtwq.platform_events = move kept
+    let _ = com_call_release(mut state, events)
+    S_OK
+}
+
+priv fn rtwq_create_async_result(obj: u64, cb: u64, st_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if out_va == 0u64 || !writable(out_va, 8u64) { return E_INVALIDARG }
+    guest_wr_u64(out_va, 0u64)
+    match MfCodecs4Host.mf_create_async_result(obj, cb, st_va) {
+        .Ok(r) => { guest_wr_u64(out_va, r); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn rtwq_invoke_callback(res_va: u64) -> i32 needs { MfCodecs4Host } {
+    if res_va == 0u64 { return E_POINTER }
+    MfCodecs4Host.mf_invoke_callback(res_va)
+}
+
+priv fn rtwq_allocate_work_queue(mut state: MfCodecs4State, qtype: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
+    guest_wr_u32(out_va, RTWQ_CALLBACK_QUEUE_UNDEFINED)
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    if qtype > RTWQ_MULTITHREADED_WORKQUEUE { return E_INVALIDARG }
+    let qid = match MfCodecs4Host.rtwq_allocate_work_queue(qtype) {
+        .Ok(q) => q
+        .Err(hr) => return hr
+    }
+    state.rtwq.queues.insert(qid, queue_meta_new(1u32, false, 0u32))
+    guest_wr_u32(out_va, qid)
+    S_OK
+}
+
+priv fn rtwq_allocate_serial_work_queue(mut state: MfCodecs4State, target: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
+    guest_wr_u32(out_va, RTWQ_CALLBACK_QUEUE_UNDEFINED)
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    let norm = rtwq_normalize_queue_id(target)
+    let qid = match MfCodecs4Host.rtwq_allocate_serial_target(norm) {
+        .Ok(q) => q
+        .Err(hr) => return hr
+    }
+    if (norm & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) != 0u32 {
+        if state.rtwq.queues.remove(norm) is .Some(tm) {
+            tm.refs = sat_add32(tm.refs, 1u32)
+            state.rtwq.queues.insert(norm, move tm)
+        }
+    }
+    state.rtwq.queues.insert(qid, queue_meta_new(1u32, true, norm))
+    guest_wr_u32(out_va, qid)
+    S_OK
+}
+
+priv fn rtwq_lock_shared_work_queue(mut state: MfCodecs4State, cls_va: u64, base_prio: i32, tid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if cls_va == 0u64 || out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
+    guest_wr_u32(out_va, RTWQ_CALLBACK_QUEUE_UNDEFINED)
+    let cls_str = read_wstr_lossy(cls_va, 1024u64)
+    if cls_str.is_empty() && (tid_va != 0u64 || base_prio != 0i32) { return E_INVALIDARG }
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    let req_tid = if tid_va != 0u64 && readable(tid_va, 4u64) { guest_rd_u32(tid_va) } else { 0u32 }
+    let lower = to_ascii_lower(cls_str)
+    let sk = SharedQueueKey { class_lower: lower.clone(), base_priority: base_prio }
+    let reused = false
+    let qid: u32 = 0u32
+    let out_tid: u32 = 0u32
+    if state.rtwq.shared_queues.lookup(sk) is .Some(existing) {
+        if state.rtwq.queues.contains(existing) {
+            if MfCodecs4Host.rtwq_lock_work_queue(existing) >= 0i32 {
+                if state.rtwq.queues.remove(existing) is .Some(meta) {
+                    meta.refs = sat_add32(meta.refs, 1u32)
+                    out_tid = if meta.has_mmcss { meta.mmcss.task_id } else { 0u32 }
+                    state.rtwq.queues.insert(existing, move meta)
+                    qid = existing
+                    reused = true
+                }
+            } else {
+                let _ = state.rtwq.shared_queues.remove(sk)
+                let _ = state.rtwq.queues.remove(existing)
+            }
+        } else {
+            let _ = state.rtwq.shared_queues.remove(sk)
+        }
+    }
+    if !reused {
+        let has_m = !cls_str.is_empty()
+        let mset = if has_m {
+            match rtwq_make_mmcss(mut state, cls_str, req_tid, base_prio) {
+                .Ok(m) => move m
+                .Err(hr) => return hr
+            }
+        } else { empty_mmcss() }
+        let new_q = match MfCodecs4Host.rtwq_allocate_work_queue(RTWQ_MULTITHREADED_WORKQUEUE) {
+            .Ok(q) => q
+            .Err(hr) => return hr
+        }
+        out_tid = if has_m { mset.task_id } else { 0u32 }
+        state.rtwq.shared_queues.insert(SharedQueueKey { class_lower: lower.clone(), base_priority: base_prio }, new_q)
+        state.rtwq.queues.insert(new_q, QueueMeta {
+            refs: 1u32, has_serial_target: false, serial_target: 0u32,
+            has_mmcss: has_m, mmcss: move mset,
+            has_shared_key: true, shared_class_lower: move lower, shared_base_priority: base_prio
+        })
+        qid = new_q
+    }
+    if tid_va != 0u64 && writable(tid_va, 4u64) { guest_wr_u32(tid_va, out_tid) }
+    guest_wr_u32(out_va, qid)
+    S_OK
+}
+
+priv fn rtwq_lock_work_queue(mut state: MfCodecs4State, q: u32) -> i32 needs { MfCodecs4Host } {
+    if (q & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) == 0u32 { return S_OK }
+    let hr = MfCodecs4Host.rtwq_lock_work_queue(q)
+    if hr >= 0i32 {
+        if state.rtwq.queues.remove(q) is .Some(meta) {
+            meta.refs = sat_add32(meta.refs, 1u32)
+            state.rtwq.queues.insert(q, move meta)
+        }
+    }
+    hr
+}
+
+priv fn rtwq_unlock_work_queue(mut state: MfCodecs4State, q: u32) -> i32 needs { MfCodecs4Host } {
+    if (q & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) == 0u32 { return S_OK }
+    let hr = MfCodecs4Host.rtwq_unlock_work_queue(q)
+    if hr >= 0i32 {
+        let cur = q
+        for _ in 0u64..64u64 {
+            let .Some(meta) = state.rtwq.queues.remove(cur) else { break }
+            if meta.refs > 1u32 {
+                meta.refs -= 1u32
+                state.rtwq.queues.insert(cur, move meta)
+                break
+            }
+            rtwq_remove_queue_hints(mut state, cur)
+            if meta.has_shared_key {
+                let sk = SharedQueueKey { class_lower: meta.shared_class_lower.clone(), base_priority: meta.shared_base_priority }
+                if state.rtwq.shared_queues.lookup(sk) == .Some(cur) {
+                    let _ = state.rtwq.shared_queues.remove(sk)
+                }
+            }
+            if meta.has_serial_target && (meta.serial_target & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK) != 0u32 {
+                cur = meta.serial_target
+            } else {
+                break
+            }
+        }
+    }
+    hr
+}
+
+priv fn rtwq_put_work_item(state: MfCodecs4State, q: u32, prio: i32, res_va: u64) -> i32 needs { MfCodecs4Host } {
+    if res_va == 0u64 { return E_INVALIDARG }
+    let .Some(gen) = rtwq_active_generation(state) else { return MF_E_SHUTDOWN }
+    MfCodecs4Host.rtwq_put_work_item(q, prio, res_va, gen)
+}
+
+/// Complete or cancel a pending waiting work item (`key`). Called by
+/// `RtwqCancelWorkItem` or by the host when a waited event signals.
+pub fn rtwq_complete_wait(mut state: MfCodecs4State, key: u64, cancelled: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let .Some(we) = state.rtwq.waiting_items.lookup(key) else { return MF_E_NOT_FOUND }
+    if we.dispatching { return MF_E_NOT_FOUND }
+    state.rtwq.waiting_items.insert(key, RtwqWaitEntry {
+        result_va: we.result_va, priority: we.priority, generation: we.generation,
+        has_host_wait: we.has_host_wait, dispatching: true
+    })
+    if cancelled {
+        if we.has_host_wait { let _ = MfCodecs4Host.rtwq_cancel_wait(key) }
+        let _ = com_call_slot(mut state, we.result_va, 5u64, MF_E_OPERATION_CANCELLED.cast_unsigned().to_u64(), 0u64, 0u64)
+    }
+    let _ = MfCodecs4Host.mf_invoke_callback(we.result_va)
+    let _ = com_call_release(mut state, we.result_va)
+    let _ = state.rtwq.waiting_items.remove(key)
+    S_OK
+}
+
+priv fn rtwq_put_waiting_inner(mut state: MfCodecs4State, events: [u64], prio: i32, res_va: u64, key_out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if res_va == 0u64 { return E_INVALIDARG }
+    let .Some(gen) = rtwq_active_generation(state) else { return MF_E_SHUTDOWN }
+    let vhr = MfCodecs4Host.rtwq_validate_wait_target(res_va)
+    if vhr < 0i32 { return vhr }
+    let _ = com_call_add_ref(mut state, res_va)
+    if !rtwq_is_platform_active(state) || state.rtwq.generation != gen {
+        let _ = com_call_release(mut state, res_va)
+        return MF_E_SHUTDOWN
+    }
+    let key: u64 = 0u64
+    loop (guard: u64 = 0u64) {
+        let seq = state.rtwq.next_wait_seq & WAIT_SEQ_MASK
+        state.rtwq.next_wait_seq = wrap_add64(state.rtwq.next_wait_seq, 1u64)
+        let cand = WAIT_KEY_PREFIX | seq
+        if seq != 0u64 && !state.rtwq.waiting_items.contains(cand) {
+            key = cand
+            break
+        }
+        if guard >= 1048576u64 { key = cand; break }
+        continue(guard + 1u64)
+    }
+    let need_host = !events.is_empty()
+    state.rtwq.waiting_items.insert(key, RtwqWaitEntry {
+        result_va: res_va, priority: prio, generation: gen,
+        has_host_wait: need_host, dispatching: false
+    })
+    if key_out != 0u64 && writable(key_out, 8u64) { guest_wr_u64(key_out, key) }
+    if !need_host { return S_OK }
+    let hr = MfCodecs4Host.rtwq_start_wait(key, events, prio, res_va, gen)
+    if hr < 0i32 {
+        let _ = state.rtwq.waiting_items.remove(key)
+        if key_out != 0u64 && writable(key_out, 8u64) { guest_wr_u64(key_out, 0u64) }
+        let _ = com_call_release(mut state, res_va)
+        return hr
+    }
+    S_OK
+}
+
+priv fn rtwq_put_waiting_work_item(mut state: MfCodecs4State, h_ev: u64, prio: i32, res_va: u64, key_out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let evs: Vec<u64> = []
+    if h_ev != 0u64 { evs.push(h_ev) }
+    rtwq_put_waiting_inner(mut state, evs.view_of(), prio, res_va, key_out)
+}
+
+priv fn rtwq_put_multiple_waiting_work_item(mut state: MfCodecs4State, n: u32, ph: u64, prio: i32, res_va: u64, key_out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if n > 63u32 || (n > 0u32 && ph == 0u64) { return E_INVALIDARG }
+    if n > 0u32 && !readable(ph, n.to_u64() * 8u64) { return E_INVALIDARG }
+    let evs: Vec<u64> = []
+    for i in 0u64..n.to_u64() {
+        let h = guest_rd_u64_raw(ph + i * 8u64)
+        if h != 0u64 { evs.push(h) }
+    }
+    rtwq_put_waiting_inner(mut state, evs.view_of(), prio, res_va, key_out)
+}
+
+priv fn rtwq_schedule_work_item(state: MfCodecs4State, res_va: u64, timeout: i64, key_out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if res_va == 0u64 { return E_INVALIDARG }
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    match MfCodecs4Host.rtwq_schedule_work_item(res_va, timeout) {
+        .Ok(k) => {
+            if key_out != 0u64 && writable(key_out, 8u64) { guest_wr_u64(key_out, k) }
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn rtwq_cancel_work_item(mut state: MfCodecs4State, key: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    if (key & WAIT_KEY_MASK) == WAIT_KEY_PREFIX {
+        return rtwq_complete_wait(mut state, key, true)
+    }
+    MfCodecs4Host.rtwq_cancel_scheduled_item(key)
+}
+
+priv fn rtwq_add_periodic_callback(mut state: MfCodecs4State, cb_va: u64, ctx_va: u64, key_out: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if cb_va == 0u64 { return E_INVALIDARG }
+    let .Some(gen) = rtwq_active_generation(state) else { return MF_E_SHUTDOWN }
+    if ctx_va != 0u64 { let _ = com_call_add_ref(mut state, ctx_va) }
+    if !rtwq_is_platform_active(state) || state.rtwq.generation != gen {
+        if ctx_va != 0u64 { let _ = com_call_release(mut state, ctx_va) }
+        return MF_E_SHUTDOWN
+    }
+    let key: u32 = 1u32
+    loop (guard: u64 = 0u64) {
+        let cand = state.rtwq.next_periodic_key
+        state.rtwq.next_periodic_key = wrap_add32(cand, 1u32)
+        if cand != 0u32 && !state.rtwq.periodic_items.contains(cand) { key = cand; break }
+        if guard >= 1048576u64 { key = cand; break }
+        continue(guard + 1u64)
+    }
+    state.rtwq.periodic_items.insert(key, RtwqPeriodicEntry { context_va: ctx_va })
+    if key_out != 0u64 && writable(key_out, 4u64) { guest_wr_u32(key_out, key) }
+    let hr = MfCodecs4Host.rtwq_start_periodic(key, cb_va, ctx_va, PERIODIC_PERIOD_MS)
+    if hr < 0i32 {
+        let _ = state.rtwq.periodic_items.remove(key)
+        if key_out != 0u64 && writable(key_out, 4u64) { guest_wr_u32(key_out, 0u32) }
+        if ctx_va != 0u64 { let _ = com_call_release(mut state, ctx_va) }
+        return hr
+    }
+    S_OK
+}
+
+priv fn rtwq_remove_periodic_callback(mut state: MfCodecs4State, key: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    let .Some(pe) = state.rtwq.periodic_items.remove(key) else { return MF_E_NOT_FOUND }
+    MfCodecs4Host.rtwq_stop_periodic(key)
+    if pe.context_va != 0u64 { let _ = com_call_release(mut state, pe.context_va) }
+    S_OK
+}
+
+priv fn rtwq_get_work_queue_mmcss_class(state: MfCodecs4State, q: u32, buf_va: u64, pcch_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if pcch_va == 0u64 || !writable(pcch_va, 4u64) { return E_POINTER }
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    if !rtwq_validate_queue_exists(state, q) { return MF_E_INVALID_WORKQUEUE }
+    let units: Vec<u16> = if rtwq_resolve_mmcss(state, q) is .Some(m) {
+        win32_rt_base.utf8_to_utf16_units(m.class_name)
+    } else { [] }
+    let req = (units.len() + 1u64).to_u32()
+    let cap = if buf_va == 0u64 || !readable(pcch_va, 4u64) { 0u32 } else { guest_rd_u32(pcch_va) }
+    guest_wr_u32(pcch_va, req)
+    if cap < req { return MF_E_BUFFERTOOSMALL }
+    if !writable(buf_va, req.to_u64() * 2u64) { return E_POINTER }
+    for i in 0u64..units.len() { guest_wr_u16(buf_va + i * 2u64, units[i]) }
+    guest_wr_u16(buf_va + units.len() * 2u64, 0u16)
+    S_OK
+}
+
+priv fn rtwq_get_work_queue_mmcss_task_id(state: MfCodecs4State, q: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    if !rtwq_validate_queue_exists(state, q) { return MF_E_INVALID_WORKQUEUE }
+    let tid = if rtwq_resolve_mmcss(state, q) is .Some(m) { m.task_id } else { 0u32 }
+    guest_wr_u32(out_va, tid)
+    S_OK
+}
+
+priv fn rtwq_get_work_queue_mmcss_priority(state: MfCodecs4State, q: u32, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    if !rtwq_validate_queue_exists(state, q) { return MF_E_INVALID_WORKQUEUE }
+    let pr = if rtwq_resolve_mmcss(state, q) is .Some(m) { m.priority } else { 0i32 }
+    guest_wr_u32(out_va, pr.cast_unsigned())
+    S_OK
+}
+
+priv fn rtwq_begin_mmcss_inner(mut state: MfCodecs4State, q_in: u32, is_reg: bool, move settings: MmcssSettings, cb_va: u64, st_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if cb_va == 0u64 { return E_POINTER }
+    let .Some(gen) = rtwq_active_generation(state) else { return MF_E_SHUTDOWN }
+    let q = rtwq_normalize_queue_id(q_in)
+    let lhr = rtwq_lock_work_queue(mut state, q)
+    if lhr < 0i32 { return lhr }
+    let res_va = match MfCodecs4Host.mf_create_async_result(0u64, cb_va, st_va) {
+        .Ok(r) => r
+        .Err(hr) => {
+            let _ = rtwq_unlock_work_queue(mut state, q)
+            return hr
+        }
+    }
+    if res_va == 0u64 {
+        let _ = rtwq_unlock_work_queue(mut state, q)
+        return E_FAIL
+    }
+    if state.rtwq.mmcss_ops.contains(res_va) {
+        let _ = com_call_release(mut state, res_va)
+        let _ = rtwq_unlock_work_queue(mut state, q)
+        return E_FAIL
+    }
+    state.rtwq.mmcss_ops.insert(res_va, MmcssOperation {
+        queue: q, generation: gen, is_register: is_reg, settings: move settings,
+        committed: false, ended: false
+    })
+    let hr = MfCodecs4Host.rtwq_queue_mmcss_control(q, res_va, gen)
+    let _ = com_call_release(mut state, res_va)
+    if hr < 0i32 {
+        let _ = state.rtwq.mmcss_ops.remove(res_va)
+        let _ = rtwq_unlock_work_queue(mut state, q)
+    }
+    hr
+}
+
+/// Commit a queued `RtwqBegin{,Un}registerWorkQueueWithMMCSS` control item when
+/// executed on its target work queue, and release its queue pin.
+pub fn rtwq_commit_mmcss_control(mut state: MfCodecs4State, result_va: u64) -> i32 needs { MfCodecs4Host } {
+    let .Some(op) = state.rtwq.mmcss_ops.remove(result_va) else { return E_INVALIDARG }
+    let hr = if !rtwq_is_platform_active(state) || state.rtwq.generation != op.generation {
+        MF_E_SHUTDOWN
+    } else if !rtwq_validate_queue_exists(state, op.queue) {
+        MF_E_INVALID_WORKQUEUE
+    } else {
+        let meta = if state.rtwq.queues.remove(op.queue) is .Some(m) { move m } else { queue_meta_new(0u32, false, 0u32) }
+        meta.has_mmcss = op.is_register
+        meta.mmcss = if op.is_register { clone_mmcss(op.settings) } else { empty_mmcss() }
+        state.rtwq.queues.insert(op.queue, move meta)
+        S_OK
+    }
+    op.committed = true
+    let q = op.queue
+    if !op.ended { state.rtwq.mmcss_ops.insert(result_va, move op) }
+    let _ = rtwq_unlock_work_queue(mut state, q)
+    hr
+}
+
+/// Discard tracking for an abandoned MMCSS async result on final `Release`.
+pub fn rtwq_release_mmcss_op(mut state: MfCodecs4State, result_va: u64) {
+    let _ = state.rtwq.mmcss_ops.remove(result_va)
+}
+
+priv fn rtwq_end_mmcss_inner(mut state: MfCodecs4State, res_va: u64, registering: bool, out_tid: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if res_va == 0u64 { return E_POINTER }
+    let .Some(op) = state.rtwq.mmcss_ops.remove(res_va) else { return E_INVALIDARG }
+    if op.is_register != registering {
+        state.rtwq.mmcss_ops.insert(res_va, move op)
+        return E_INVALIDARG
+    }
+    if op.ended {
+        state.rtwq.mmcss_ops.insert(res_va, move op)
+        return MF_E_INVALIDREQUEST
+    }
+    let tid = op.settings.task_id
+    op.ended = true
+    if !op.committed { state.rtwq.mmcss_ops.insert(res_va, move op) }
+    let hr = com_call_slot(mut state, res_va, 4u64, 0u64, 0u64, 0u64)
+    if hr >= 0i32 && registering && out_tid != 0u64 && writable(out_tid, 4u64) {
+        guest_wr_u32(out_tid, tid)
+    }
+    hr
+}
+
+priv fn rtwq_begin_register_mmcss(mut state: MfCodecs4State, q: u32, cls_va: u64, tid: u32, prio: i32, cb_va: u64, st_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if cls_va == 0u64 || cb_va == 0u64 { return E_POINTER }
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    let settings = match rtwq_make_mmcss(mut state, read_wstr_lossy(cls_va, 1024u64), tid, prio) {
+        .Ok(m) => move m
+        .Err(hr) => return hr
+    }
+    rtwq_begin_mmcss_inner(mut state, q, true, move settings, cb_va, st_va)
+}
+
+priv fn rtwq_end_register_mmcss(mut state: MfCodecs4State, res_va: u64, out_tid: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    rtwq_end_mmcss_inner(mut state, res_va, true, out_tid)
+}
+
+priv fn rtwq_begin_unregister_mmcss(mut state: MfCodecs4State, q: u32, cb_va: u64, st_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    rtwq_begin_mmcss_inner(mut state, q, false, empty_mmcss(), cb_va, st_va)
+}
+
+priv fn rtwq_end_unregister_mmcss(mut state: MfCodecs4State, res_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    rtwq_end_mmcss_inner(mut state, res_va, false, 0u64)
+}
+
+priv fn rtwq_register_platform_with_mmcss(mut state: MfCodecs4State, cls_va: u64, tid_va: u64, prio: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if cls_va == 0u64 || tid_va == 0u64 || !readable(tid_va, 4u64) || !writable(tid_va, 4u64) { return E_POINTER }
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    let req_tid = guest_rd_u32(tid_va)
+    let settings = match rtwq_make_mmcss(mut state, read_wstr_lossy(cls_va, 1024u64), req_tid, prio) {
+        .Ok(m) => move m
+        .Err(hr) => return hr
+    }
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    let tid = settings.task_id
+    state.rtwq.has_platform_mmcss = true
+    state.rtwq.platform_mmcss = move settings
+    guest_wr_u32(tid_va, tid)
+    S_OK
+}
+
+priv fn rtwq_unregister_platform_from_mmcss(mut state: MfCodecs4State) -> i32 {
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    state.rtwq.has_platform_mmcss = false
+    state.rtwq.platform_mmcss = empty_mmcss()
+    S_OK
+}
+
+priv fn rtwq_set_long_running(mut state: MfCodecs4State, q: u32, enable: i32) -> i32 {
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    if !rtwq_validate_queue_exists(state, q) { return MF_E_INVALID_WORKQUEUE }
+    let norm = rtwq_normalize_queue_id(q)
+    if enable != 0i32 { let _ = state.rtwq.long_running.insert(norm) }
+    else { let _ = state.rtwq.long_running.remove(norm) }
+    S_OK
+}
+
+priv fn rtwq_set_deadline(mut state: MfCodecs4State, q: u32, due_hns: i64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    rtwq_set_deadline2(mut state, q, due_hns, 0i64, out_va)
+}
+
+priv fn rtwq_set_deadline2(mut state: MfCodecs4State, q: u32, due_hns: i64, pre_hns: i64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if out_va == 0u64 || !writable(out_va, 8u64) { return E_POINTER }
+    guest_wr_u64(out_va, 0u64)
+    if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
+    if !rtwq_validate_queue_exists(state, q) { return MF_E_INVALID_WORKQUEUE }
+    if due_hns < 0i64 || pre_hns < 0i64 { return E_INVALIDARG }
+    let due = due_hns.cast_unsigned()
+    let pre = if pre_hns == 0i64 || pre_hns.cast_unsigned() > due { due } else { pre_hns.cast_unsigned() }
+    let norm = rtwq_normalize_queue_id(q)
+    let tok = rtwq_next_token(mut state)
+    state.rtwq.deadline_requests.insert(tok, DeadlineReq { queue: norm, deadline: RtwqDeadline { pre_hns: pre, due_hns: due } })
+    rtwq_refresh_deadline(mut state, norm)
+    guest_wr_u64(out_va, tok)
+    S_OK
+}
+
+priv fn rtwq_cancel_deadline(mut state: MfCodecs4State, h_req: u64) -> i32 {
+    if h_req == 0u64 { return E_INVALIDARG }
+    let .Some(req) = state.rtwq.deadline_requests.remove(h_req) else { return MF_E_NOT_FOUND }
+    rtwq_refresh_deadline(mut state, req.queue)
+    S_OK
+}
+
+priv fn rtwq_join_work_queue(mut state: MfCodecs4State, q_in: u32, h_file: u64, cookie_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if cookie_va == 0u64 || !writable(cookie_va, 8u64) { return E_POINTER }
+    guest_wr_u64(cookie_va, 0u64)
+    let .Some(gen) = rtwq_active_generation(state) else { return MF_E_SHUTDOWN }
+    let q = rtwq_normalize_queue_id(q_in)
+    let lhr = rtwq_lock_work_queue(mut state, q)
+    if lhr < 0i32 { return lhr }
+    let cookie = rtwq_next_token(mut state)
+    let hr = MfCodecs4Host.rtwq_bind_io_join(cookie, q, h_file, gen)
+    if hr < 0i32 {
+        let _ = rtwq_unlock_work_queue(mut state, q)
+        return hr
+    }
+    if !rtwq_is_platform_active(state) || state.rtwq.generation != gen {
+        MfCodecs4Host.rtwq_unbind_io_join(cookie)
+        let _ = rtwq_unlock_work_queue(mut state, q)
+        return MF_E_SHUTDOWN
+    }
+    state.rtwq.joins.insert(cookie, RtwqIoJoin { queue: q })
+    guest_wr_u64(cookie_va, cookie)
+    S_OK
+}
+
+priv fn rtwq_unjoin_work_queue(mut state: MfCodecs4State, q_in: u32, cookie: u64) -> i32 needs { MfCodecs4Host } {
+    if cookie == 0u64 { return E_INVALIDARG }
+    let q = rtwq_normalize_queue_id(q_in)
+    let .Some(je) = state.rtwq.joins.lookup(cookie) else { return MF_E_NOT_FOUND }
+    if je.queue != q { return MF_E_NOT_FOUND }
+    let _ = state.rtwq.joins.remove(cookie)
+    MfCodecs4Host.rtwq_unbind_io_join(cookie)
+    let _ = rtwq_unlock_work_queue(mut state, q)
+    S_OK
+}

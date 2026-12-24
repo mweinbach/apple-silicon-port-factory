@@ -1,0 +1,1061 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wmadmod.rs (Wine 11.23 dlls/wmadmod/,
+// LGPL-2.1-or-later) and crates/win32-rt/src/misc/wmadmod/wine.rs (Wine
+// 12.0-rc2 dlls/winegstreamer/wma_decoder.c, Copyright 2022 Rémi Bernon for
+// CodeWeavers, LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// `wmadmod.dll` (`CLSID_CWMADecMediaObject`) plus the private `winegstreamer`
+/// WMA decoder factory (`wmadmod_create_wine_decoder`) supporting optional COM
+/// aggregation (`inner IUnknown` at `base + 32`), strict `MF_MT_USER_DATA`
+/// validation, and fail-closed `MfCodecs4Host` WMA decoding.
+namespace win32_t3_mf_codecs_4
+
+priv const WMA_INPUT_SUBTYPES: [port_bytes.Guid; 4] = [
+    MEDIASUBTYPE_MSAUDIO1,
+    MEDIASUBTYPE_WMAUDIO2,
+    MEDIASUBTYPE_WMAUDIO3,
+    MEDIASUBTYPE_WMAUDIO_LOSSLESS,
+]
+priv const WMA_OUTPUT_SUBTYPES: [port_bytes.Guid; 2] = [MF_AUDIO_FORMAT_PCM, MF_AUDIO_FORMAT_FLOAT]
+
+priv struct WmaBlock {
+    id: u64
+    bytes: Vec<u8>
+    time: Option<i64>
+    duration: i64
+}
+
+priv struct WmaDecEntry {
+    alive: bool
+    base_va: u64
+    refs: u32
+    is_wine: bool
+    outer_va: u64
+    input: Option<AudioStreamSpec>
+    output: Option<AudioStreamSpec>
+    has_pending: bool
+    properties: Map<PropertyKey, PropVariantRaw>
+    bag_props: Map<str, PropVariantRaw>
+    wine_dec_handle: u64
+    wine_blocks: Vec<WmaBlock>
+    wine_head: u64
+    wine_next_block_id: u64
+    wine_delivering: bool
+    wine_drained: bool
+}
+
+priv fn wma_output_candidate(e: WmaDecEntry, idx: u64) -> Option<AudioStreamSpec> {
+    let .Some(inp) = e.input else { return .None }
+    match idx {
+        0u64 => .Some(audio_spec_pcm(inp.channels, inp.sample_rate, 16u16))
+        1u64 => .Some(audio_spec_float(inp.channels, inp.sample_rate))
+        2u64 => .Some(audio_spec_pcm(inp.channels, inp.sample_rate, 24u16))
+        3u64 => .Some(audio_spec_pcm(inp.channels, inp.sample_rate, 8u16))
+        _ => .None
+    }
+}
+
+priv fn wma_validate_output(e: WmaDecEntry, out: AudioStreamSpec) -> bool {
+    let .Some(inp) = e.input else { return false }
+    if out.sample_rate != inp.sample_rate || out.channels != inp.channels { return false }
+    if out.format_tag == WAVE_FMT_PCM {
+        return out.bits_per_sample == 8u16 || out.bits_per_sample == 16u16 || out.bits_per_sample == 24u16
+    }
+    if out.format_tag == WAVE_FMT_IEEE_FLOAT { return out.bits_per_sample == 32u16 }
+    false
+}
+
+priv fn wma_wine_valid_format(spec: AudioStreamSpec, is_input: bool) -> bool {
+    if spec.format_tag.to_u32() != spec.subtype.data1
+        || spec.block_align == 0u16
+        || spec.channels > 8u16
+        || spec.sample_rate > std.i32.MAX.cast_unsigned()
+    {
+        return false
+    }
+    if is_input { return true }
+    let align_u32 = spec.channels.to_u32() * (spec.bits_per_sample / 8u16).to_u32()
+    if align_u32 > 0xFFFFu32 || align_u32.to_u16() != spec.block_align { return false }
+    let avg = spec.sample_rate.to_u64() * align_u32.to_u64()
+    avg == spec.avg_bytes_per_sec.to_u64()
+}
+
+priv fn wma_blocks_empty(e: WmaDecEntry) -> bool {
+    e.wine_head >= e.wine_blocks.len()
+}
+
+priv fn wma_wine_reset(mut state: MfCodecs4State, idx: u64) needs { MfCodecs4Host } {
+    let h = state.wma_objs[idx].wine_dec_handle
+    if h != 0u64 {
+        MfCodecs4Host.wma_decoder_close(h)
+        state.wma_objs[idx].wine_dec_handle = 0u64
+    }
+    state.wma_objs[idx].wine_blocks.clear()
+    state.wma_objs[idx].wine_head = 0u64
+    state.wma_objs[idx].wine_delivering = false
+    state.wma_objs[idx].wine_drained = false
+}
+
+priv fn wma_qi_inner(mut state: MfCodecs4State, base: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv, 0u64)
+    let .Some(idx) = state.wma_by_va.lookup(base) else { return E_POINTER }
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IMEDIA_OBJECT { base }
+        else if iid == IID_IMF_TRANSFORM { base + 8u64 }
+        else if iid == IID_IPROPERTY_STORE { base + 16u64 }
+        else if iid == IID_IPROPERTY_BAG { base + 24u64 }
+        else { return E_NOINTERFACE }
+    state.wma_objs[idx].refs = wrap_add32(state.wma_objs[idx].refs, 1u32)
+    guest_wr_u64(ppv, target)
+    S_OK
+}
+
+priv fn wma_add_ref(mut state: MfCodecs4State, base: u64) -> u32 {
+    let .Some(idx) = state.wma_by_va.lookup(base) else { return 0u32 }
+    state.wma_objs[idx].refs = wrap_add32(state.wma_objs[idx].refs, 1u32)
+    state.wma_objs[idx].refs
+}
+
+priv fn wma_release(mut state: MfCodecs4State, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let .Some(idx) = state.wma_by_va.lookup(base) else { return 0u32 }
+    let prev = state.wma_objs[idx].refs
+    if prev <= 1u32 {
+        wma_wine_reset(mut state, idx)
+        state.wma_objs[idx].alive = false
+        state.wma_objs[idx].refs = 0u32
+        state.wma_objs[idx].properties.clear()
+        state.wma_objs[idx].bag_props.clear()
+        let _ = state.wma_by_va.remove(base)
+        free_com_header(mut state, base)
+        0u32
+    } else {
+        state.wma_objs[idx].refs = prev - 1u32
+        prev - 1u32
+    }
+}
+
+priv fn wma_iunk(mut state: MfCodecs4State, base: u64, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let outer = if is_wine {
+        if state.wma_by_va.lookup(base) is .Some(idx) { state.wma_objs[idx].outer_va } else { 0u64 }
+    } else { 0u64 }
+    if outer != 0u64 {
+        if slot == 0u64 { return hr_ret(com_call_slot(mut state, outer, 0u64, a.rdx, a.r8, 0u64)) }
+        if slot == 1u64 { return com_call_add_ref(mut state, outer).to_u64() }
+        return com_call_release(mut state, outer).to_u64()
+    }
+    if slot == 0u64 { return hr_ret(wma_qi_inner(mut state, base, a.rdx, a.r8)) }
+    if slot == 1u64 { return wma_add_ref(mut state, base).to_u64() }
+    wma_release(mut state, base).to_u64()
+}
+
+priv fn wma_inner_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    let base = if this > 32u64 { this - 32u64 } else { 0u64 }
+    if slot == 1u64 { return wma_add_ref(mut state, base).to_u64() }
+    if slot == 2u64 { return wma_release(mut state, base).to_u64() }
+    let ppv = a.r8
+    if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+    guest_wr_u64(ppv, 0u64)
+    let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+    let .Some(idx) = state.wma_by_va.lookup(base) else { return hr_ret(E_POINTER) }
+    if iid == IID_IUNKNOWN {
+        let _ = wma_add_ref(mut state, base)
+        guest_wr_u64(ppv, this)
+        return hr_ret(S_OK)
+    }
+    let outer = state.wma_objs[idx].outer_va
+    let hr = wma_qi_inner(mut state, base, a.rdx, ppv)
+    if hr >= 0i32 && outer != 0u64 {
+        let _ = com_call_add_ref(mut state, outer)
+        let _ = wma_release(mut state, base)
+    }
+    hr_ret(hr)
+}
+
+priv fn wma_read_private_data(mut state: MfCodecs4State, mt: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let sc = priv_alloc_zero(mut state, 24u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    guest_write_guid_raw(sc, MF_MT_USER_DATA)
+    let hr = com_call_slot(mut state, mt, 14u64, sc, sc + 16u64, 0u64)
+    let len = guest_rd_u32(sc + 16u64)
+    if hr == MF_E_ATTRIBUTENOTFOUND { priv_free(mut state, sc); return .Err(MF_E_INVALIDMEDIATYPE) }
+    if hr < 0i32 { priv_free(mut state, sc); return .Err(hr) }
+    if len > 65535u32 { priv_free(mut state, sc); return .Err(MF_E_INVALIDMEDIATYPE) }
+    if len == 0u32 { priv_free(mut state, sc); return .Ok([]) }
+    let buf = priv_alloc_zero(mut state, len.to_u64())
+    if buf == 0u64 { priv_free(mut state, sc); return .Err(E_OUTOFMEMORY) }
+    let .Some(r2) = com_call_slot4(mut state, mt, 15u64, sc, buf, len.to_u64(), sc + 16u64) else {
+        priv_free(mut state, buf)
+        priv_free(mut state, sc)
+        return .Err(E_POINTER)
+    }
+    let hr2 = low_u32(r2).cast_signed()
+    let got = guest_rd_u32(sc + 16u64)
+    priv_free(mut state, sc)
+    if hr2 < 0i32 { priv_free(mut state, buf); return .Err(hr2) }
+    if got > len { priv_free(mut state, buf); return .Err(MF_E_INVALIDMEDIATYPE) }
+    let out = guest_read_bytes(buf, got.to_u64())
+    priv_free(mut state, buf)
+    .Ok(move out)
+}
+
+priv fn wma_wine_submit(
+    mut state: MfCodecs4State,
+    idx: u64,
+    has_pkt: bool,
+    bytes: [u8],
+    time: Option<i64>,
+    is_dmo: bool,
+) -> i32 needs { MfCodecs4Host } {
+    if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() {
+        return if is_dmo { DMO_E_TYPE_NOT_SET } else { MF_E_TRANSFORM_TYPE_NOT_SET }
+    }
+    if has_pkt && (!wma_blocks_empty(state.wma_objs[idx]) || state.wma_objs[idx].wine_delivering || state.wma_objs[idx].wine_drained) {
+        return if is_dmo { DMO_E_NOTACCEPTING } else { MF_E_NOTACCEPTING }
+    }
+    if state.wma_objs[idx].wine_dec_handle == 0u64 {
+        if !has_pkt {
+            state.wma_objs[idx].wine_drained = !is_dmo
+            return S_OK
+        }
+        if !MfCodecs4Host.wma_decoder_available() { return E_FAIL }
+        let .Some(inp) = state.wma_objs[idx].input else { return E_FAIL }
+        let .Some(out) = state.wma_objs[idx].output else { return E_FAIL }
+        let h = match MfCodecs4Host.wma_decoder_open(
+            inp.format_tag, inp.channels, inp.sample_rate, inp.avg_bytes_per_sec,
+            inp.block_align, inp.bits_per_sample, inp.extra_data.view_of(),
+            out.format_tag, out.bits_per_sample,
+        ) {
+            .Ok(v) => v
+            .Err(hr) => return hr
+        }
+        if h == 0u64 { return E_FAIL }
+        state.wma_objs[idx].wine_dec_handle = h
+    }
+    let h = state.wma_objs[idx].wine_dec_handle
+    let (ht, tv) = match time {
+        .Some(t) => (true, t)
+        .None => (false, 0i64)
+    }
+    match MfCodecs4Host.wma_decoder_decode(h, has_pkt, bytes, ht, tv) {
+        .Err(hr) => return hr
+        .Ok(.Some(blk)) => {
+            let bid = state.wma_objs[idx].wine_next_block_id
+            state.wma_objs[idx].wine_next_block_id = wrap_add64(bid, 1u64)
+            state.wma_objs[idx].wine_blocks.push(WmaBlock {
+                id: bid
+                bytes: move blk.bytes
+                time: if blk.has_time { .Some(blk.time_hns) } else { .None }
+                duration: blk.duration_hns
+            })
+        }
+        .Ok(.None) => {}
+    }
+    if !has_pkt {
+        if is_dmo {
+            MfCodecs4Host.wma_decoder_close(state.wma_objs[idx].wine_dec_handle)
+            state.wma_objs[idx].wine_dec_handle = 0u64
+        } else {
+            state.wma_objs[idx].wine_drained = true
+        }
+    }
+    S_OK
+}
+
+priv fn wma_wine_finish_deliver(mut state: MfCodecs4State, idx: u64, bid: u64, hr: i32) {
+    if !wma_blocks_empty(state.wma_objs[idx]) {
+        let h = state.wma_objs[idx].wine_head
+        if state.wma_objs[idx].wine_blocks[h].id == bid {
+            state.wma_objs[idx].wine_delivering = false
+            if hr >= 0i32 {
+                let _ = (try state.wma_objs[idx].wine_blocks.replace(h, WmaBlock {
+                    id: 0u64, bytes: [], time: .None, duration: 0i64
+                })).is_ok()
+                state.wma_objs[idx].wine_head = h + 1u64
+                if state.wma_objs[idx].wine_head >= state.wma_objs[idx].wine_blocks.len() {
+                    state.wma_objs[idx].wine_blocks.clear()
+                    state.wma_objs[idx].wine_head = 0u64
+                }
+            }
+        }
+    }
+}
+
+priv fn wma_wine_dmo_set_type(mut state: MfCodecs4State, idx: u64, id: u32, pmt: u64, fl: u32, is_in: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if id != 0u32 { return DMO_E_INVALIDSTREAMINDEX }
+    if fl != 0u32 && fl != DMO_SET_TYPEF_TEST_ONLY && fl != DMO_SET_TYPEF_CLEAR { return E_INVALIDARG }
+    let spec_opt: Option<AudioStreamSpec> = if fl == DMO_SET_TYPEF_CLEAR {
+        .None
+    } else {
+        if pmt == 0u64 || !readable(pmt, DMO_MEDIA_TYPE_SIZE) { return E_POINTER }
+        if is_in && fl == DMO_SET_TYPEF_TEST_ONLY {
+            let maj = guest_read_guid_raw(pmt)
+            let sub = guest_read_guid_raw(pmt + 16u64)
+            return if maj == MF_MEDIA_TYPE_AUDIO && guid_in_slice(sub, WMA_INPUT_SUBTYPES) { S_OK } else { DMO_E_TYPE_NOT_ACCEPTED }
+        }
+        let cb = guest_rd_u32(pmt + 72u64).to_u64()
+        let pb = guest_rd_u64_raw(pmt + 80u64)
+        if pb != 0u64 && !readable(pb, cb) { return DMO_E_TYPE_NOT_ACCEPTED }
+        let res = if is_in {
+            parse_audio_dmo_media_type(pmt, WMA_INPUT_SUBTYPES)
+        } else {
+            parse_audio_dmo_media_type(pmt, WMA_OUTPUT_SUBTYPES)
+        }
+        let spec = match res {
+            .Ok(s) => move s
+            .Err(hr) => return hr
+        }
+        if !wma_wine_valid_format(spec, is_in) { return DMO_E_TYPE_NOT_ACCEPTED }
+        .Some(move spec)
+    }
+    if !is_in {
+        if spec_opt is .Some(spec) {
+            if state.wma_objs[idx].input.is_none() { return DMO_E_TYPE_NOT_SET }
+            if !wma_validate_output(state.wma_objs[idx], spec) { return DMO_E_TYPE_NOT_ACCEPTED }
+        }
+    }
+    if fl != DMO_SET_TYPEF_TEST_ONLY {
+        if is_in {
+            state.wma_objs[idx].input = move spec_opt
+            state.wma_objs[idx].output = .None
+        } else {
+            state.wma_objs[idx].output = move spec_opt
+        }
+        wma_wine_reset(mut state, idx)
+    }
+    S_OK
+}
+
+priv fn wma_dmo_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let base = a.rcx
+    if slot < 3u64 { return wma_iunk(mut state, base, slot, a, is_wine) }
+    let .Some(idx) = state.wma_by_va.lookup(base) else { return hr_ret(E_POINTER) }
+    if is_wine {
+        match slot {
+            8u64 => return hr_ret(wma_wine_dmo_set_type(mut state, idx, low_u32(a.rdx), a.r8, low_u32(a.r9), true))
+            9u64 => return hr_ret(wma_wine_dmo_set_type(mut state, idx, low_u32(a.rdx), a.r8, low_u32(a.r9), false))
+            16u64 => {
+                if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+                wma_wine_reset(mut state, idx)
+                return hr_ret(S_OK)
+            }
+            17u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+                let empty: [u8] = []
+                return hr_ret(wma_wine_submit(mut state, idx, false, empty, .None, true))
+            }
+            19u64 => {
+                wma_wine_reset(mut state, idx)
+                return hr_ret(S_OK)
+            }
+            20u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+                if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+                if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+                let acc = wma_blocks_empty(state.wma_objs[idx]) && !state.wma_objs[idx].wine_drained && !state.wma_objs[idx].wine_delivering
+                guest_wr_u32(a.r8, if acc { DMO_INPUT_STATUSF_ACCEPT_DATA } else { 0u32 })
+                return hr_ret(S_OK)
+            }
+            21u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+                if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+                if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+                if !wma_blocks_empty(state.wma_objs[idx]) || state.wma_objs[idx].wine_drained || state.wma_objs[idx].wine_delivering {
+                    return hr_ret(DMO_E_NOTACCEPTING)
+                }
+                let .Some(bytes) = read_dmo_buffer(mut state, a.r8) else { return hr_ret(E_INVALIDARG) }
+                let t: Option<i64> = if (low_u32(a.r9) & 2u32) != 0u32 { .Some(a.i64(4u64)) } else { .None }
+                return hr_ret(wma_wine_submit(mut state, idx, true, bytes.view_of(), t, true))
+            }
+            22u64 => {
+                if low_u32(a.r8) != 1u32 { return hr_ret(E_INVALIDARG) }
+                let p_out = a.r9
+                if p_out == 0u64 || !readable(p_out, 32u64) || !writable(p_out, 32u64) { return hr_ret(E_POINTER) }
+                if a.arg(4u64) != 0u64 && writable(a.arg(4u64), 4u64) { guest_wr_u32(a.arg(4u64), 0u32) }
+                if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+                if state.wma_objs[idx].wine_delivering { return hr_ret(DMO_E_NOTACCEPTING) }
+                if wma_blocks_empty(state.wma_objs[idx]) { return hr_ret(S_FALSE) }
+                let h = state.wma_objs[idx].wine_head
+                let bid = state.wma_objs[idx].wine_blocks[h].id
+                let data = clone_bytes(state.wma_objs[idx].wine_blocks[h].bytes.view_of())
+                let btime = state.wma_objs[idx].wine_blocks[h].time
+                let bdur = state.wma_objs[idx].wine_blocks[h].duration
+                state.wma_objs[idx].wine_delivering = true
+                let buf_va = guest_rd_u64_raw(p_out)
+                let hr = write_dmo_buffer(mut state, buf_va, data.view_of())
+                if hr >= 0i32 {
+                    guest_wr_u32(p_out + 8u64, 5u32 | (if btime.is_some() { 2u32 } else { 0u32 }))
+                    guest_wr_u64(p_out + 16u64, (btime ?? 0i64).cast_unsigned())
+                    guest_wr_u64(p_out + 24u64, bdur.cast_unsigned())
+                }
+                wma_wine_finish_deliver(mut state, idx, bid, hr)
+                return hr_ret(hr)
+            }
+            _ => {}
+        }
+    }
+    if slot == 22u64 && a.arg(4u64) != 0u64 && writable(a.arg(4u64), 4u64) { guest_wr_u32(a.arg(4u64), 0u32) }
+    match slot {
+        3u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !writable(a.rdx, 4u64) || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.r8, DMO_INPUT_STREAMF_WHOLE_SAMPLES)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.r8, DMO_OUTPUT_STREAMF_WHOLE_SAMPLES | DMO_OUTPUT_STREAMF_FIXED_SAMPLE_SIZE)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let ti = low_u32(a.r8).to_u64()
+            if ti >= 4u64 { return hr_ret(DMO_E_NO_MORE_ITEMS) }
+            if a.r9 == 0u64 { return hr_ret(S_OK) }
+            hr_ret(write_audio_dmo_media_type(mut state, a.r9, audio_spec_stub(WMA_INPUT_SUBTYPES[ti]), false))
+        }
+        7u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if state.wma_objs[idx].input.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            let .Some(spec) = wma_output_candidate(state.wma_objs[idx], low_u32(a.r8).to_u64()) else {
+                return hr_ret(DMO_E_NO_MORE_ITEMS)
+            }
+            if a.r9 == 0u64 { return hr_ret(S_OK) }
+            hr_ret(write_audio_dmo_media_type(mut state, a.r9, spec, true))
+        }
+        8u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let fl = low_u32(a.r9)
+            if (fl & DMO_SET_TYPEF_CLEAR) != 0u32 {
+                state.wma_objs[idx].input = .None
+                state.wma_objs[idx].has_pending = false
+                return hr_ret(S_OK)
+            }
+            let spec = match parse_audio_dmo_media_type(a.r8, WMA_INPUT_SUBTYPES) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if (fl & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                state.wma_objs[idx].input = .Some(move spec)
+                state.wma_objs[idx].has_pending = false
+            }
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let fl = low_u32(a.r9)
+            if (fl & DMO_SET_TYPEF_CLEAR) != 0u32 {
+                state.wma_objs[idx].output = .None
+                return hr_ret(S_OK)
+            }
+            let spec = match parse_audio_dmo_media_type(a.r8, WMA_OUTPUT_SUBTYPES) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if state.wma_objs[idx].input.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            if !wma_validate_output(state.wma_objs[idx], spec) { return hr_ret(DMO_E_TYPE_NOT_ACCEPTED) }
+            if (fl & DMO_SET_TYPEF_TEST_ONLY) == 0u32 { state.wma_objs[idx].output = .Some(move spec) }
+            hr_ret(S_OK)
+        }
+        10u64 | 11u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            let copy_opt: Option<AudioStreamSpec> = if slot == 10u64 {
+                if state.wma_objs[idx].input is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            } else {
+                if state.wma_objs[idx].output is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            }
+            let .Some(spec) = copy_opt else { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            hr_ret(write_audio_dmo_media_type(mut state, a.r8, spec, true))
+        }
+        12u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let ps = a.r8
+            let pl = a.r9
+            let pa = a.arg(4u64)
+            if ps == 0u64 || pl == 0u64 || pa == 0u64 || !writable(ps, 4u64) || !writable(pl, 4u64) || !writable(pa, 4u64) {
+                return hr_ret(E_POINTER)
+            }
+            let .Some(inp) = state.wma_objs[idx].input else { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            if state.wma_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(ps, inp.block_align.to_u32())
+            guest_wr_u32(pl, 0u32)
+            guest_wr_u32(pa, 1u32)
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || a.r9 == 0u64 || !writable(a.r8, 4u64) || !writable(a.r9, 4u64) { return hr_ret(E_POINTER) }
+            if state.wma_objs[idx].input.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            let .Some(outs) = state.wma_objs[idx].output else { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            let sz = if outs.avg_bytes_per_sec > 8192u32 { outs.avg_bytes_per_sec } else { 8192u32 }
+            guest_wr_u32(a.r8, sz)
+            guest_wr_u32(a.r9, 1u32)
+            hr_ret(S_OK)
+        }
+        14u64 | 15u64 => { if low_u32(a.rdx) != 0u32 { hr_ret(DMO_E_INVALIDSTREAMINDEX) } else { hr_ret(E_NOTIMPL) } }
+        16u64 | 19u64 => { state.wma_objs[idx].has_pending = false; hr_ret(S_OK) }
+        17u64 => { if low_u32(a.rdx) != 0u32 { hr_ret(DMO_E_INVALIDSTREAMINDEX) } else { hr_ret(S_OK) } }
+        18u64 | 23u64 => hr_ret(S_OK)
+        20u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8, if !state.wma_objs[idx].has_pending { DMO_INPUT_STATUSF_ACCEPT_DATA } else { 0u32 })
+            hr_ret(S_OK)
+        }
+        21u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            if state.wma_objs[idx].has_pending { return hr_ret(DMO_E_NOTACCEPTING) }
+            if read_dmo_buffer(mut state, a.r8).is_none() { return hr_ret(E_INVALIDARG) }
+            if state.wma_objs[idx].has_pending { return hr_ret(DMO_E_NOTACCEPTING) }
+            state.wma_objs[idx].has_pending = true
+            hr_ret(S_OK)
+        }
+        22u64 => {
+            if low_u32(a.r8) != 1u32 { return hr_ret(E_INVALIDARG) }
+            if a.r9 == 0u64 { return hr_ret(E_POINTER) }
+            if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            if !state.wma_objs[idx].has_pending { return hr_ret(S_FALSE) }
+            state.wma_objs[idx].has_pending = false
+            hr_ret(E_NOTIMPL)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn wma_mft_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let base = if a.rcx > 8u64 { a.rcx - 8u64 } else { 0u64 }
+    if slot < 3u64 { return wma_iunk(mut state, base, slot, a, is_wine) }
+    let .Some(idx) = state.wma_by_va.lookup(base) else { return hr_ret(E_POINTER) }
+    if is_wine {
+        match slot {
+            6u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+                if a.r8 == 0u64 || !writable(a.r8, 24u64) { return hr_ret(E_POINTER) }
+                guest_zero(a.r8, 24u64)
+                let .Some(inp) = state.wma_objs[idx].input else { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                if state.wma_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                guest_wr_u32(a.r8 + 12u64, inp.block_align.to_u32())
+                guest_wr_u32(a.r8 + 20u64, 1u32)
+                return hr_ret(S_OK)
+            }
+            7u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+                if a.r8 == 0u64 || !writable(a.r8, 12u64) { return hr_ret(E_POINTER) }
+                guest_zero(a.r8, 12u64)
+                if state.wma_objs[idx].input.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                let .Some(outs) = state.wma_objs[idx].output else { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                let cb = if outs.avg_bytes_per_sec > 8192u32 { outs.avg_bytes_per_sec } else { 8192u32 }
+                guest_wr_u32(a.r8, MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)
+                guest_wr_u32(a.r8 + 4u64, cb)
+                guest_wr_u32(a.r8 + 8u64, 1u32)
+                return hr_ret(S_OK)
+            }
+            15u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+                let fl = low_u32(a.r9)
+                if (fl & (std.u32.MAX - MFT_SET_TYPE_TEST_ONLY)) != 0u32 { return hr_ret(E_INVALIDARG) }
+                if a.r8 == 0u64 {
+                    if (fl & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                        state.wma_objs[idx].input = .None
+                        state.wma_objs[idx].output = .None
+                        wma_wine_reset(mut state, idx)
+                    }
+                    return hr_ret(S_OK)
+                }
+                let spec = match parse_audio_mf_media_type(mut state, a.r8, WMA_INPUT_SUBTYPES) {
+                    .Ok(s) => move s
+                    .Err(hr) => return hr_ret(hr)
+                }
+                let ba_attr = mf_attr_get_u32(mut state, a.r8, MF_MT_AUDIO_BLOCK_ALIGNMENT)
+                let ba_ok = if ba_attr is .Some(v) { v >= 1u32 && v <= 65535u32 } else { false }
+                if !wma_wine_valid_format(spec, true) || !ba_ok { return hr_ret(MF_E_INVALIDMEDIATYPE) }
+                spec.extra_data = match wma_read_private_data(mut state, a.r8) {
+                    .Ok(d) => move d
+                    .Err(hr) => return hr_ret(hr)
+                }
+                if (fl & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                    state.wma_objs[idx].input = .Some(move spec)
+                    state.wma_objs[idx].output = .None
+                    wma_wine_reset(mut state, idx)
+                }
+                return hr_ret(S_OK)
+            }
+            16u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+                let fl = low_u32(a.r9)
+                if (fl & (std.u32.MAX - MFT_SET_TYPE_TEST_ONLY)) != 0u32 { return hr_ret(E_INVALIDARG) }
+                let spec_opt: Option<AudioStreamSpec> = if a.r8 == 0u64 {
+                    .None
+                } else {
+                    if state.wma_objs[idx].input.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                    let spec = match parse_audio_mf_media_type(mut state, a.r8, WMA_OUTPUT_SUBTYPES) {
+                        .Ok(s) => move s
+                        .Err(hr) => return hr_ret(hr)
+                    }
+                    let ba_ok = mf_attr_get_u32(mut state, a.r8, MF_MT_AUDIO_BLOCK_ALIGNMENT) == .Some(spec.block_align.to_u32())
+                    let bps_ok = mf_attr_get_u32(mut state, a.r8, MF_MT_AUDIO_BITS_PER_SAMPLE) == .Some(spec.bits_per_sample.to_u32())
+                    let avg_ok = mf_attr_get_u32(mut state, a.r8, MF_MT_AUDIO_AVG_BYTES_PER_SECOND) == .Some(spec.avg_bytes_per_sec)
+                    if !wma_wine_valid_format(spec, false) || !ba_ok || !bps_ok || !avg_ok {
+                        return hr_ret(MF_E_INVALIDMEDIATYPE)
+                    }
+                    if !wma_validate_output(state.wma_objs[idx], spec) { return hr_ret(MF_E_INVALIDMEDIATYPE) }
+                    .Some(move spec)
+                }
+                if (fl & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                    state.wma_objs[idx].output = move spec_opt
+                    wma_wine_reset(mut state, idx)
+                }
+                return hr_ret(S_OK)
+            }
+            17u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+                if a.r8 == 0u64 || !writable(a.r8, 8u64) { return hr_ret(E_POINTER) }
+                guest_wr_u64(a.r8, 0u64)
+                let copy_opt: Option<AudioStreamSpec> = if state.wma_objs[idx].input is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+                let .Some(spec) = copy_opt else { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                let mt = match create_audio_mf_media_type(mut state, spec) {
+                    .Ok(p) => p
+                    .Err(hr) => return hr_ret(hr)
+                }
+                let elen = spec.extra_data.len()
+                let sc = priv_alloc(mut state, 16u64 + elen)
+                if sc == 0u64 {
+                    let _ = com_call_release(mut state, mt)
+                    return hr_ret(E_OUTOFMEMORY)
+                }
+                guest_write_guid_raw(sc, MF_MT_USER_DATA)
+                if elen > 0u64 { guest_write_bytes(sc + 16u64, spec.extra_data.view_of()) }
+                let hr = com_call_slot(mut state, mt, 26u64, sc, sc + 16u64, elen)
+                priv_free(mut state, sc)
+                if hr < 0i32 {
+                    let _ = com_call_release(mut state, mt)
+                    return hr_ret(hr)
+                }
+                guest_wr_u64(a.r8, mt)
+                return hr_ret(S_OK)
+            }
+            19u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+                if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+                if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                let acc = wma_blocks_empty(state.wma_objs[idx]) && !state.wma_objs[idx].wine_drained && !state.wma_objs[idx].wine_delivering
+                guest_wr_u32(a.r8, if acc { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 })
+                return hr_ret(S_OK)
+            }
+            20u64 => {
+                if a.rdx == 0u64 || !writable(a.rdx, 4u64) { return hr_ret(E_POINTER) }
+                guest_wr_u32(a.rdx, if wma_blocks_empty(state.wma_objs[idx]) { 0u32 } else { MFT_OUTPUT_STATUS_SAMPLE_READY })
+                return hr_ret(S_OK)
+            }
+            23u64 => {
+                let msg = low_u32(a.rdx)
+                if msg == MFT_MESSAGE_COMMAND_FLUSH { wma_wine_reset(mut state, idx); return hr_ret(S_OK) }
+                if msg == MFT_MESSAGE_COMMAND_DRAIN {
+                    let empty: [u8] = []
+                    return hr_ret(wma_wine_submit(mut state, idx, false, empty, .None, false))
+                }
+                if msg == MFT_MESSAGE_NOTIFY_START_OF_STREAM {
+                    if state.wma_objs[idx].wine_drained { wma_wine_reset(mut state, idx) }
+                    return hr_ret(S_OK)
+                }
+                if msg == MFT_MESSAGE_NOTIFY_END_OF_STREAM || msg == 0x1000_0000u32 || msg == 0x1000_0001u32 {
+                    return hr_ret(S_OK)
+                }
+                return hr_ret(E_NOTIMPL)
+            }
+            24u64 => {
+                if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+                if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+                if low_u32(a.r9) != 0u32 { return hr_ret(E_INVALIDARG) }
+                if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                if !wma_blocks_empty(state.wma_objs[idx]) || state.wma_objs[idx].wine_drained || state.wma_objs[idx].wine_delivering {
+                    return hr_ret(MF_E_NOTACCEPTING)
+                }
+                let .Some((bytes, time, _)) = read_mf_sample(mut state, a.r8) else { return hr_ret(E_INVALIDARG) }
+                return hr_ret(wma_wine_submit(mut state, idx, true, bytes.view_of(), time, false))
+            }
+            25u64 => {
+                if low_u32(a.rdx) != 0u32 || low_u32(a.r8) != 1u32 { return hr_ret(E_INVALIDARG) }
+                let p_out = a.r9
+                let p_st = a.arg(4u64)
+                if p_out == 0u64 || p_st == 0u64 || !readable(p_out, 32u64) || !writable(p_out, 32u64) || !writable(p_st, 4u64) {
+                    return hr_ret(E_POINTER)
+                }
+                if guest_rd_u32(p_out) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+                guest_wr_u32(p_st, 0u32)
+                if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+                if state.wma_objs[idx].wine_delivering { return hr_ret(MF_E_NOTACCEPTING) }
+                if wma_blocks_empty(state.wma_objs[idx]) { return hr_ret(MF_E_TRANSFORM_NEED_MORE_INPUT) }
+                let h = state.wma_objs[idx].wine_head
+                let bid = state.wma_objs[idx].wine_blocks[h].id
+                let data = clone_bytes(state.wma_objs[idx].wine_blocks[h].bytes.view_of())
+                let btime = state.wma_objs[idx].wine_blocks[h].time
+                let bdur = state.wma_objs[idx].wine_blocks[h].duration
+                state.wma_objs[idx].wine_delivering = true
+                let sample_in = guest_rd_u64_raw(p_out + 8u64)
+                let hr = match write_mf_sample(mut state, sample_in, data.view_of(), btime, .Some(bdur)) {
+                    .Ok(s_out) => {
+                        guest_wr_u64(p_out + 8u64, s_out)
+                        guest_wr_u32(p_out + 16u64, 0u32)
+                        guest_wr_u64(p_out + 24u64, 0u64)
+                        S_OK
+                    }
+                    .Err(e) => e
+                }
+                wma_wine_finish_deliver(mut state, idx, bid, hr)
+                return hr_ret(hr)
+            }
+            _ => {}
+        }
+    }
+    if slot == 25u64 && a.arg(4u64) != 0u64 && writable(a.arg(4u64), 4u64) { guest_wr_u32(a.arg(4u64), 0u32) }
+    match slot {
+        3u64 => {
+            let p0 = a.rdx
+            let p1 = a.r8
+            let p2 = a.r9
+            let p3 = a.arg(4u64)
+            if p0 == 0u64 || p1 == 0u64 || p2 == 0u64 || p3 == 0u64
+                || !writable(p0, 4u64) || !writable(p1, 4u64) || !writable(p2, 4u64) || !writable(p3, 4u64)
+            {
+                return hr_ret(E_POINTER)
+            }
+            guest_wr_u32(p0, 1u32)
+            guest_wr_u32(p1, 1u32)
+            guest_wr_u32(p2, 1u32)
+            guest_wr_u32(p3, 1u32)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !writable(a.rdx, 4u64) || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            hr_ret(S_OK)
+        }
+        5u64 | 11u64 | 12u64 | 21u64 => hr_ret(E_NOTIMPL)
+        6u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 24u64) { return hr_ret(E_POINTER) }
+            let cb = if state.wma_objs[idx].input is .Some(i) { i.block_align.to_u32() } else { 0u32 }
+            guest_wr_u64(a.r8, 0u64)
+            guest_wr_u32(a.r8 + 8u64, MFT_INPUT_STREAM_WHOLE_SAMPLES)
+            guest_wr_u32(a.r8 + 12u64, cb)
+            guest_wr_u32(a.r8 + 16u64, 0u32)
+            guest_wr_u32(a.r8 + 20u64, 1u32)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 12u64) { return hr_ret(E_POINTER) }
+            let cb = if state.wma_objs[idx].output is .Some(o) {
+                if o.avg_bytes_per_sec > 8192u32 { o.avg_bytes_per_sec } else { 8192u32 }
+            } else { 8192u32 }
+            guest_wr_u32(a.r8, MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)
+            guest_wr_u32(a.r8 + 4u64, cb)
+            guest_wr_u32(a.r8 + 8u64, 1u32)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            if a.rdx == 0u64 || !writable(a.rdx, 8u64) { return hr_ret(E_POINTER) }
+            match MfCodecs4Host.mf_create_attributes(0u32) {
+                .Ok(p) => { guest_wr_u64(a.rdx, p); hr_ret(S_OK) }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        9u64 | 10u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            write_null_out(a.r8)
+            hr_ret(E_NOTIMPL)
+        }
+        13u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r9 == 0u64 || !writable(a.r9, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a.r9, 0u64)
+            let ti = low_u32(a.r8).to_u64()
+            if ti >= 4u64 { return hr_ret(MF_E_NO_MORE_TYPES) }
+            match create_audio_mf_media_type(mut state, audio_spec_stub(WMA_INPUT_SUBTYPES[ti])) {
+                .Ok(mt) => { guest_wr_u64(a.r9, mt); hr_ret(S_OK) }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        14u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r9 == 0u64 || !writable(a.r9, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a.r9, 0u64)
+            if state.wma_objs[idx].input.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let .Some(spec) = wma_output_candidate(state.wma_objs[idx], low_u32(a.r8).to_u64()) else {
+                return hr_ret(MF_E_NO_MORE_TYPES)
+            }
+            match create_audio_mf_media_type(mut state, spec) {
+                .Ok(mt) => { guest_wr_u64(a.r9, mt); hr_ret(S_OK) }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        15u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 {
+                state.wma_objs[idx].input = .None
+                state.wma_objs[idx].has_pending = false
+                return hr_ret(S_OK)
+            }
+            let spec = match parse_audio_mf_media_type(mut state, a.r8, WMA_INPUT_SUBTYPES) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if (low_u32(a.r9) & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                state.wma_objs[idx].input = .Some(move spec)
+                state.wma_objs[idx].has_pending = false
+            }
+            hr_ret(S_OK)
+        }
+        16u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { state.wma_objs[idx].output = .None; return hr_ret(S_OK) }
+            let spec = match parse_audio_mf_media_type(mut state, a.r8, WMA_OUTPUT_SUBTYPES) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if state.wma_objs[idx].input.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if !wma_validate_output(state.wma_objs[idx], spec) { return hr_ret(MF_E_INVALIDMEDIATYPE) }
+            if (low_u32(a.r9) & MFT_SET_TYPE_TEST_ONLY) == 0u32 { state.wma_objs[idx].output = .Some(move spec) }
+            hr_ret(S_OK)
+        }
+        17u64 | 18u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(a.r8, 0u64)
+            let copy_opt: Option<AudioStreamSpec> = if slot == 17u64 {
+                if state.wma_objs[idx].input is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            } else {
+                if state.wma_objs[idx].output is .Some(s) { .Some(clone_audio_spec(s)) } else { .None }
+            }
+            let .Some(spec) = copy_opt else { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            match create_audio_mf_media_type(mut state, spec) {
+                .Ok(mt) => { guest_wr_u64(a.r8, mt); hr_ret(S_OK) }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        19u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8, if !state.wma_objs[idx].has_pending { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 })
+            hr_ret(S_OK)
+        }
+        20u64 => {
+            if a.rdx == 0u64 || !writable(a.rdx, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.rdx, if state.wma_objs[idx].has_pending { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 })
+            hr_ret(S_OK)
+        }
+        22u64 => { if low_u32(a.rdx) != 0u32 { hr_ret(MF_E_INVALIDSTREAMNUMBER) } else { hr_ret(E_NOTIMPL) } }
+        23u64 => {
+            if low_u32(a.rdx) == MFT_MESSAGE_COMMAND_FLUSH { state.wma_objs[idx].has_pending = false }
+            hr_ret(S_OK)
+        }
+        24u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if state.wma_objs[idx].has_pending { return hr_ret(MF_E_NOTACCEPTING) }
+            if read_mf_sample(mut state, a.r8).is_none() { return hr_ret(E_INVALIDARG) }
+            if state.wma_objs[idx].has_pending { return hr_ret(MF_E_NOTACCEPTING) }
+            state.wma_objs[idx].has_pending = true
+            hr_ret(S_OK)
+        }
+        25u64 => {
+            if low_u32(a.r8) != 1u32 { return hr_ret(E_INVALIDARG) }
+            if a.r9 == 0u64 { return hr_ret(E_POINTER) }
+            if state.wma_objs[idx].input.is_none() || state.wma_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if !state.wma_objs[idx].has_pending { return hr_ret(MF_E_TRANSFORM_NEED_MORE_INPUT) }
+            state.wma_objs[idx].has_pending = false
+            hr_ret(E_NOTIMPL)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn wma_props_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let base = if a.rcx > 16u64 { a.rcx - 16u64 } else { 0u64 }
+    if slot < 3u64 { return wma_iunk(mut state, base, slot, a, is_wine) }
+    let .Some(idx) = state.wma_by_va.lookup(base) else { return hr_ret(E_POINTER) }
+    match slot {
+        3u64 => {
+            if a.rdx == 0u64 || !writable(a.rdx, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.rdx, state.wma_objs[idx].properties.len().to_u32())
+            hr_ret(S_OK)
+        }
+        4u64 => hr_ret(prop_store_get_at(state.wma_objs[idx].properties, low_u32(a.rdx), a.r8))
+        5u64 => hr_ret(prop_store_get_value(state.wma_objs[idx].properties, a.rdx, a.r8))
+        6u64 => hr_ret(prop_store_set_value(mut state.wma_objs[idx].properties, a.rdx, a.r8))
+        7u64 => hr_ret(S_OK)
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn wma_bag_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let base = if a.rcx > 24u64 { a.rcx - 24u64 } else { 0u64 }
+    if slot < 3u64 { return wma_iunk(mut state, base, slot, a, is_wine) }
+    let .Some(idx) = state.wma_by_va.lookup(base) else { return hr_ret(E_POINTER) }
+    match slot {
+        3u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !writable(a.r8, 24u64) { return hr_ret(E_POINTER) }
+            let key = read_wstr_lossy(a.rdx, 4096u64)
+            let .Some(v) = state.wma_objs[idx].bag_props.lookup(key) else { return hr_ret(E_INVALIDARG) }
+            write_prop_variant(a.r8, v)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !readable(a.r8, 24u64) { return hr_ret(E_POINTER) }
+            let key = read_wstr_lossy(a.rdx, 4096u64)
+            state.wma_objs[idx].bag_props.insert(move key, read_prop_variant(a.r8))
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn wma_create_obj(mut state: MfCodecs4State, is_wine: bool, outer_va: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if !ensure_vtables(mut state) { return .None }
+    let base = if is_wine {
+        alloc_com_header(mut state, [
+            state.vtables.wma_w_dmo, state.vtables.wma_w_mft,
+            state.vtables.wma_w_props, state.vtables.wma_w_bag, state.vtables.wma_inner,
+        ])
+    } else {
+        alloc_com_header(mut state, [
+            state.vtables.wma_dmo, state.vtables.wma_mft,
+            state.vtables.wma_props, state.vtables.wma_bag,
+        ])
+    }
+    if base == 0u64 { return .None }
+    let idx = state.wma_objs.len()
+    state.wma_objs.push(WmaDecEntry {
+        alive: true, base_va: base, refs: 1u32, is_wine, outer_va,
+        input: .None, output: .None, has_pending: false,
+        properties: Map.new(), bag_props: Map.new(),
+        wine_dec_handle: 0u64, wine_blocks: [], wine_head: 0u64,
+        wine_next_block_id: 1u64, wine_delivering: false, wine_drained: false
+    })
+    state.wma_by_va.insert(base, idx)
+    .Some(base)
+}
+
+/// Private factory matching `winegstreamer_create_wma_decoder` with optional
+/// COM aggregation (`outer_va != 0` returns inner non-delegating `IUnknown*`).
+pub fn wmadmod_create_wine_decoder(mut state: MfCodecs4State, outer_va: u64, riid_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if out_va == 0u64 || !writable(out_va, 8u64) { return E_POINTER }
+    guest_wr_u64(out_va, 0u64)
+    let .Some(base) = wma_create_obj(mut state, true, outer_va) else { return E_OUTOFMEMORY }
+    if outer_va != 0u64 {
+        guest_wr_u64(out_va, base + 32u64)
+        return S_OK
+    }
+    let hr = wma_qi_inner(mut state, base, riid_va, out_va)
+    let _ = wma_release(mut state, base)
+    hr
+}
+
+priv fn wma_cf_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            let ppv = a.r8
+            if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(ppv, 0u64)
+            let .Some(r) = state.wma_cfs.lookup(this) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+                state.wma_cfs.insert(this, wrap_add32(r, 1u32))
+                guest_wr_u64(ppv, this)
+                hr_ret(S_OK)
+            } else {
+                hr_ret(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(r) = state.wma_cfs.lookup(this) else { return 0u64 }
+            let nr = wrap_add32(r, 1u32)
+            state.wma_cfs.insert(this, nr)
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(r) = state.wma_cfs.lookup(this) else { return 0u64 }
+            if r <= 1u32 {
+                let _ = state.wma_cfs.remove(this)
+                free_com_header(mut state, this)
+                0u64
+            } else {
+                let nr = r - 1u32
+                state.wma_cfs.insert(this, nr)
+                nr.to_u64()
+            }
+        }
+        3u64 => {
+            let ppv = a.r9
+            if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(ppv, 0u64)
+            if a.rdx != 0u64 { return hr_ret(CLASS_E_NOAGGREGATION) }
+            let .Some(base) = wma_create_obj(mut state, false, 0u64) else { return hr_ret(E_OUTOFMEMORY) }
+            let hr = wma_qi_inner(mut state, base, a.r8, ppv)
+            let _ = wma_release(mut state, base)
+            hr_ret(hr)
+        }
+        4u64 => hr_ret(S_OK)
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn wma_export_dll_get_class_object(mut state: MfCodecs4State, rclsid_va: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv, 0u64)
+    let .Some(clsid) = read_guid_opt(rclsid_va) else { return E_POINTER }
+    if clsid != CLSID_CWMA_DEC_MEDIA_OBJECT { return CLASS_E_CLASSNOTAVAILABLE }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let cf = alloc_com_header(mut state, [state.vtables.wma_cf])
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    state.wma_cfs.insert(cf, 1u32)
+    let hr = low_u32(wma_cf_dispatch(mut state, 0u64, Win64Args.from_regs(cf, riid_va, ppv, 0u64, 0u64))).cast_signed()
+    let _ = wma_cf_dispatch(mut state, 2u64, Win64Args.from_regs(cf, 0u64, 0u64, 0u64, 0u64))
+    hr
+}

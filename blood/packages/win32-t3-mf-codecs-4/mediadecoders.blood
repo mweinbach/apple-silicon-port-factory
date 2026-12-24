@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/mediadecoders_windowsdesktop.rs and
+// crates/win32-rt/src/misc/mediadecoders/{mod,decoder,demuxer,ffmpeg}.rs.
+// Copyright Port Factory contributors.
+
+/// Clean-room implementation of `MediaDecoders.WindowsDesktop.dll`
+/// (`cohtml::media::*`) and its shared helper subtree (`ffmpeg` 9.0.1 ABI
+/// constants/offsets, `IDecoder`, `IDemuxer`, ISO BMFF `moov` offset probe,
+/// and Win64 ABI callback staging). Actual native codec/container decoding
+/// delegates to `MfCodecs4Host` and fails closed when unavailable.
+namespace win32_t3_mf_codecs_4
+
+// ---------------------------------------------------------------------------
+// FFmpeg 9.0.1 ABI constants & verified aarch64-apple-darwin struct offsets
+// (shared for host provider wiring; zero `dlopen`/`dlsym` inside this leaf).
+// ---------------------------------------------------------------------------
+
+pub const EXPECTED_AVUTIL_MAJOR: u32 = 61u32
+pub const EXPECTED_AVCODEC_MAJOR: u32 = 63u32
+pub const EXPECTED_AVFORMAT_MAJOR: u32 = 63u32
+pub const EXPECTED_SWSCALE_MAJOR: u32 = 10u32
+pub const EXPECTED_SWRESAMPLE_MAJOR: u32 = 7u32
+
+pub const AV_CODEC_ID_H264: i32 = 27i32
+pub const AV_CODEC_ID_VP8: i32 = 139i32
+pub const AV_CODEC_ID_VP9: i32 = 166i32
+pub const AV_CODEC_ID_MP3: i32 = 86017i32
+pub const AV_CODEC_ID_AAC: i32 = 86018i32
+pub const AV_CODEC_ID_VORBIS: i32 = 86021i32
+pub const AV_CODEC_ID_MSAUDIO1: i32 = 86023i32
+pub const AV_CODEC_ID_WMAV2: i32 = 86024i32
+pub const AV_CODEC_ID_WMAPRO: i32 = 86053i32
+pub const AV_CODEC_ID_WMALOSSLESS: i32 = 86054i32
+pub const AV_CODEC_ID_MP2: i32 = 86058i32
+pub const AV_CODEC_ID_OPUS: i32 = 86076i32
+
+pub const AVMEDIA_TYPE_VIDEO: i32 = 0i32
+pub const AVMEDIA_TYPE_AUDIO: i32 = 1i32
+
+pub const AV_PIX_FMT_YUV420P: i32 = 0i32
+pub const AV_PIX_FMT_YUVJ420P: i32 = 12i32
+pub const AV_PIX_FMT_YUVA420P: i32 = 33i32
+
+pub const AV_SAMPLE_FMT_U8: i32 = 0i32
+pub const AV_SAMPLE_FMT_S16: i32 = 1i32
+pub const AV_SAMPLE_FMT_S32: i32 = 2i32
+pub const AV_SAMPLE_FMT_FLT: i32 = 3i32
+pub const AV_SAMPLE_FMT_DBL: i32 = 4i32
+pub const AV_SAMPLE_FMT_U8P: i32 = 5i32
+pub const AV_SAMPLE_FMT_S16P: i32 = 6i32
+pub const AV_SAMPLE_FMT_S32P: i32 = 7i32
+pub const AV_SAMPLE_FMT_FLTP: i32 = 8i32
+pub const AV_SAMPLE_FMT_DBLP: i32 = 9i32
+
+pub const AV_PKT_FLAG_KEY: i32 = 1i32
+pub const AV_PKT_FLAG_CORRUPT: i32 = 2i32
+pub const AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL: i32 = 15i32
+pub const SWS_BILINEAR: i32 = 2i32
+pub const AVERROR_EOF: i32 = -541478725i32
+pub const AV_NOPTS_VALUE: i64 = -9223372036854775808i64
+pub const AV_TIME_BASE: i64 = 1000000i64
+pub const AVSEEK_SIZE: i32 = 65536i32
+pub const AV_INPUT_BUFFER_PADDING_SIZE: u64 = 64u64
+
+// AVFrame (424 B)
+pub const AVFRAME_DATA_OFF: u64 = 0u64
+pub const AVFRAME_LINESIZE_OFF: u64 = 64u64
+pub const AVFRAME_EXTENDED_DATA_OFF: u64 = 96u64
+pub const AVFRAME_WIDTH_OFF: u64 = 104u64
+pub const AVFRAME_HEIGHT_OFF: u64 = 108u64
+pub const AVFRAME_NB_SAMPLES_OFF: u64 = 112u64
+pub const AVFRAME_FORMAT_OFF: u64 = 116u64
+pub const AVFRAME_PTS_OFF: u64 = 136u64
+pub const AVFRAME_SAMPLE_RATE_OFF: u64 = 180u64
+pub const AVFRAME_CH_LAYOUT_OFF: u64 = 384u64
+
+// AVPacket (104 B) & AVPacketSideData (24 B)
+pub const AVPACKET_PTS_OFF: u64 = 8u64
+pub const AVPACKET_DTS_OFF: u64 = 16u64
+pub const AVPACKET_DATA_OFF: u64 = 24u64
+pub const AVPACKET_SIZE_OFF: u64 = 32u64
+pub const AVPACKET_STREAM_INDEX_OFF: u64 = 36u64
+pub const AVPACKET_FLAGS_OFF: u64 = 40u64
+pub const AVPACKET_SIDE_DATA_OFF: u64 = 48u64
+pub const AVPACKET_SIDE_DATA_ELEMS_OFF: u64 = 56u64
+pub const AVPACKET_DURATION_OFF: u64 = 64u64
+pub const AVPACKET_SIDEDATA_SIZE: u64 = 24u64
+pub const AVPACKET_SIDEDATA_DATA_OFF: u64 = 0u64
+pub const AVPACKET_SIDEDATA_LEN_OFF: u64 = 8u64
+pub const AVPACKET_SIDEDATA_TYPE_OFF: u64 = 16u64
+
+// AVCodecContext (864 B)
+pub const AVCODECCTX_BIT_RATE_OFF: u64 = 56u64
+pub const AVCODECCTX_EXTRADATA_OFF: u64 = 72u64
+pub const AVCODECCTX_EXTRADATA_SIZE_OFF: u64 = 80u64
+pub const AVCODECCTX_TIME_BASE_OFF: u64 = 92u64
+pub const AVCODECCTX_SAMPLE_RATE_OFF: u64 = 344u64
+pub const AVCODECCTX_CH_LAYOUT_OFF: u64 = 352u64
+pub const AVCODECCTX_BLOCK_ALIGN_OFF: u64 = 380u64
+pub const AVCODECCTX_BITS_PER_CODED_SAMPLE_OFF: u64 = 648u64
+pub const AVCODECCTX_THREAD_COUNT_OFF: u64 = 656u64
+
+// AVFormatContext (480 B), AVStream (216 B), AVCodecParameters (184 B)
+pub const AVFORMATCTX_INPUT_FORMAT_OFF: u64 = 8u64
+pub const AVFORMATCTX_PB_OFF: u64 = 32u64
+pub const AVFORMATCTX_NB_STREAMS_OFF: u64 = 44u64
+pub const AVFORMATCTX_STREAMS_OFF: u64 = 48u64
+pub const AVFORMATCTX_DURATION_OFF: u64 = 104u64
+pub const AVFORMATCTX_FLAGS_OFF: u64 = 128u64
+pub const AVFORMATCTX_FORMAT_WHITELIST_OFF: u64 = 344u64
+pub const AVFORMATCTX_IO_OPEN_OFF: u64 = 448u64
+pub const AVSTREAM_CODECPAR_OFF: u64 = 16u64
+pub const AVSTREAM_TIME_BASE_OFF: u64 = 32u64
+pub const AVSTREAM_DURATION_OFF: u64 = 48u64
+pub const AVSTREAM_SAMPLE_ASPECT_OFF: u64 = 72u64
+pub const AVSTREAM_METADATA_OFF: u64 = 80u64
+pub const AVSTREAM_AVG_FPS_OFF: u64 = 88u64
+pub const AVCODECPAR_CODEC_TYPE_OFF: u64 = 0u64
+pub const AVCODECPAR_CODEC_ID_OFF: u64 = 4u64
+pub const AVCODECPAR_CODEC_TAG_OFF: u64 = 8u64
+pub const AVCODECPAR_EXTRADATA_OFF: u64 = 16u64
+pub const AVCODECPAR_EXTRADATA_SIZE_OFF: u64 = 24u64
+pub const AVCODECPAR_FORMAT_OFF: u64 = 44u64
+pub const AVCODECPAR_BIT_RATE_OFF: u64 = 48u64
+pub const AVCODECPAR_BITS_PER_CODED_SAMPLE_OFF: u64 = 56u64
+pub const AVCODECPAR_BITS_PER_RAW_SAMPLE_OFF: u64 = 60u64
+pub const AVCODECPAR_WIDTH_OFF: u64 = 72u64
+pub const AVCODECPAR_HEIGHT_OFF: u64 = 76u64
+pub const AVCODECPAR_SAMPLE_ASPECT_OFF: u64 = 80u64
+pub const AVCODECPAR_CH_LAYOUT_OFF: u64 = 128u64
+pub const AVCODECPAR_SAMPLE_RATE_OFF: u64 = 152u64
+pub const AVCODECPAR_BLOCK_ALIGN_OFF: u64 = 156u64
+
+/// Rational fraction matching `AVRational` (8 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct AvRational {
+    pub num: i32 = 0i32
+    pub den: i32 = 0i32
+}
+
+/// Host-supplied allocator/logger/task callback configuration recorded by
+/// `InitializeAllocatorAndLogger`.
+@derive(Copy, Default, Eq, Show)
+pub struct AllocatorAndLoggerConfig {
+    pub malloc_fn: u64 = 0u64
+    pub realloc_fn: u64 = 0u64
+    pub free_fn: u64 = 0u64
+    pub log_fn: u64 = 0u64
+    pub create_task_fn: u64 = 0u64
+    pub user_data: u64 = 0u64
+}
+
+/// Inspect the last `InitializeAllocatorAndLogger` configuration stored in `state`.
+pub fn mediadecoders_allocator_config(state: MfCodecs4State) -> AllocatorAndLoggerConfig {
+    state.md_alloc_cfg
+}
+
+/// Map an `AVCodecID` to the `cohtml::media::TrackInfo::codec_name` token.
+pub fn mediadecoders_codec_name(codec_id: i32) -> Option<str> {
+    match codec_id {
+        139i32 => .Some("vp8")
+        166i32 => .Some("vp9")
+        86021i32 => .Some("vorbis")
+        27i32 => .Some("avc1")
+        86017i32 => .Some("mp3")
+        86018i32 => .Some("aac")
+        86076i32 => .Some("opus")
+        _ => .None
+    }
+}
+
+/// Inspect top-level ISO BMFF boxes in `buf` to determine where an out-of-band
+/// `moov` atom belongs in the virtual file stream. Returns `.None` if `buf`
+/// already contains a `moov` box.
+pub fn compute_mp4_moov_offset(buf: [u8]) -> Option<u64> {
+    let pos: u64 = 0u64
+    let n = buf.len()
+    while pos + 8u64 <= n {
+        let size32 = (buf[pos].to_u64() << 24u64)
+            | (buf[pos + 1u64].to_u64() << 16u64)
+            | (buf[pos + 2u64].to_u64() << 8u64)
+            | buf[pos + 3u64].to_u64()
+        let t0 = buf[pos + 4u64]
+        let t1 = buf[pos + 5u64]
+        let t2 = buf[pos + 6u64]
+        let t3 = buf[pos + 7u64]
+        if t0 == 109u8 && t1 == 111u8 && t2 == 111u8 && t3 == 118u8 {
+            return .None
+        }
+        let box_size: u64 = if size32 == 1u64 {
+            if pos + 16u64 > n { break }
+            (buf[pos + 8u64].to_u64() << 56u64)
+                | (buf[pos + 9u64].to_u64() << 48u64)
+                | (buf[pos + 10u64].to_u64() << 40u64)
+                | (buf[pos + 11u64].to_u64() << 32u64)
+                | (buf[pos + 12u64].to_u64() << 24u64)
+                | (buf[pos + 13u64].to_u64() << 16u64)
+                | (buf[pos + 14u64].to_u64() << 8u64)
+                | buf[pos + 15u64].to_u64()
+        } else if size32 == 0u64 {
+            break
+        } else {
+            size32
+        }
+        if box_size < 8u64 { break }
+        let next = sat_add64(pos, box_size)
+        if t0 == 109u8 && t1 == 100u8 && t2 == 97u8 && t3 == 116u8 && next >= n {
+            return .Some(next)
+        }
+        if next > n { break }
+        pos = next
+    }
+    .Some(n)
+}
+
+priv const MD_CODEC_H264: u32 = 0u32
+priv const MD_CODEC_VP8: u32 = 1u32
+priv const MD_CODEC_VP9: u32 = 2u32
+priv const MD_CODEC_VORBIS: u32 = 3u32
+priv const MD_CODEC_MP3: u32 = 4u32
+priv const MD_CODEC_AAC: u32 = 5u32
+
+priv const MD_CONTAINER_WEBM: u32 = 0u32
+priv const MD_CONTAINER_MP4: u32 = 1u32
+
+priv fn md_codec_av_id(kind: u32) -> i32 {
+    match kind {
+        0u32 => AV_CODEC_ID_H264
+        1u32 => AV_CODEC_ID_VP8
+        2u32 => AV_CODEC_ID_VP9
+        3u32 => AV_CODEC_ID_VORBIS
+        4u32 => AV_CODEC_ID_MP3
+        5u32 => AV_CODEC_ID_AAC
+        _ => 0i32
+    }
+}
+
+priv fn md_codec_is_audio(kind: u32) -> bool {
+    kind == MD_CODEC_VORBIS || kind == MD_CODEC_MP3 || kind == MD_CODEC_AAC
+}
+
+priv fn md_codec_supports_alpha(kind: u32) -> bool {
+    kind == MD_CODEC_VP8 || kind == MD_CODEC_VP9
+}
+
+priv struct MdDecoderEntry {
+    alive: bool
+    base_va: u64
+    kind: u32
+    threads: u32
+    callbacks_va: u64
+    host_handle: u64
+    extradata: Vec<u8>
+    hint_channels: u16
+    hint_sample_rate: u32
+}
+
+priv struct MdDemuxerEntry {
+    alive: bool
+    base_va: u64
+    kind: u32
+    playback_cb: u64
+    seek_cb: u64
+    buf: Vec<u8>
+    moov_buf: Vec<u8>
+    emitted_headers: bool
+    emitted_no_seek: bool
+    emitted_packets: u64
+}
+
+priv fn md_initialize_allocator_and_logger(
+    mut state: MfCodecs4State,
+    malloc_fn: u64,
+    realloc_fn: u64,
+    free_fn: u64,
+    log_fn: u64,
+    create_task_fn: u64,
+    user_data: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = ensure_vtables(mut state)
+    state.md_alloc_cfg = AllocatorAndLoggerConfig {
+        malloc_fn, realloc_fn, free_fn, log_fn, create_task_fn, user_data
+    }
+}
+
+priv fn md_create_decoder(mut state: MfCodecs4State, kind: u32, threads: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if !MfCodecs4Host.media_has_decoder(md_codec_av_id(kind)) { return 0u64 }
+    if !ensure_vtables(mut state) { return 0u64 }
+    let va = alloc_com_header(mut state, [state.vtables.md_dec])
+    if va == 0u64 { return 0u64 }
+    let idx = state.md_decs.len()
+    state.md_decs.push(MdDecoderEntry {
+        alive: true, base_va: va, kind, threads, callbacks_va: 0u64,
+        host_handle: 0u64, extradata: [], hint_channels: 0u16, hint_sample_rate: 0u32
+    })
+    state.md_dec_by_va.insert(va, idx)
+    va
+}
+
+priv fn md_create_vpx_decoder(mut state: MfCodecs4State, params_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let kind = MD_CODEC_VP9
+    let threads = 0u32
+    if params_va != 0u64 && readable(params_va, 8u64) {
+        let ver = guest_rd_u32(params_va).cast_signed()
+        kind = if ver == 8i32 { MD_CODEC_VP8 } else { MD_CODEC_VP9 }
+        threads = guest_rd_u32(params_va + 4u64)
+    }
+    md_create_decoder(mut state, kind, threads)
+}
+
+priv fn md_create_h264_decoder(mut state: MfCodecs4State, params_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if params_va != 0u64 && readable(params_va + 8u64, 8u64) {
+        if guest_rd_u64_raw(params_va + 8u64) == 1u64 {
+            return if MfCodecs4Host.media_has_decoder(AV_CODEC_ID_H264) { 1u64 } else { 0u64 }
+        }
+    }
+    md_create_decoder(mut state, MD_CODEC_H264, 0u32)
+}
+
+priv fn md_create_demuxer(mut state: MfCodecs4State, kind: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if !MfCodecs4Host.media_has_demuxer() { return 0u64 }
+    if !ensure_vtables(mut state) { return 0u64 }
+    let va = alloc_com_header(mut state, [state.vtables.md_dmx])
+    if va == 0u64 { return 0u64 }
+    let idx = state.md_dmxs.len()
+    state.md_dmxs.push(MdDemuxerEntry {
+        alive: true, base_va: va, kind, playback_cb: 0u64, seek_cb: 0u64,
+        buf: [], moov_buf: [], emitted_headers: false, emitted_no_seek: false, emitted_packets: 0u64
+    })
+    state.md_dmx_by_va.insert(va, idx)
+    va
+}
+
+priv fn md_emit_decoder_error(mut state: MfCodecs4State, cb_va: u64, self_va: u64, msg: str) needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let f = read_com_vfunc(cb_va, 3u64)
+    if f == 0u64 { return }
+    let p = priv_alloc(mut state, msg.len() + 1u64)
+    if p == 0u64 { return }
+    for i in 0u64..msg.len() { guest_wr_u8(p + i, msg.byte(i)) }
+    guest_wr_u8(p + msg.len(), 0u8)
+    let _ = call_guest_va(mut state, f, cb_va, self_va, p, 0u64, 0u64)
+    priv_free(mut state, p)
+}
+
+priv fn md_emit_video_frame(mut state: MfCodecs4State, cb_va: u64, self_va: u64, vf: DecodedVideoFrame) needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let f = read_com_vfunc(cb_va, 1u64)
+    if f == 0u64 { return }
+    let py = if vf.y_plane.is_empty() { 0u64 } else {
+        let p = priv_alloc(mut state, vf.y_plane.len())
+        if p != 0u64 { guest_write_bytes(p, vf.y_plane.view_of()) }
+        p
+    }
+    let pu = if vf.u_plane.is_empty() { 0u64 } else {
+        let p = priv_alloc(mut state, vf.u_plane.len())
+        if p != 0u64 { guest_write_bytes(p, vf.u_plane.view_of()) }
+        p
+    }
+    let pv = if vf.v_plane.is_empty() { 0u64 } else {
+        let p = priv_alloc(mut state, vf.v_plane.len())
+        if p != 0u64 { guest_write_bytes(p, vf.v_plane.view_of()) }
+        p
+    }
+    let pa = if vf.a_plane.is_empty() { 0u64 } else {
+        let p = priv_alloc(mut state, vf.a_plane.len())
+        if p != 0u64 { guest_write_bytes(p, vf.a_plane.view_of()) }
+        p
+    }
+    let st_va = priv_alloc_zero(mut state, 0x48u64)
+    if st_va != 0u64 {
+        guest_wr_u32(st_va, vf.width)
+        guest_wr_u32(st_va + 4u64, vf.height)
+        guest_wr_u32(st_va + 8u64, vf.width)
+        guest_wr_u32(st_va + 12u64, vf.height)
+        guest_wr_u64(st_va + 16u64, py)
+        guest_wr_u64(st_va + 24u64, pu)
+        guest_wr_u64(st_va + 32u64, pv)
+        guest_wr_u64(st_va + 40u64, pa)
+        guest_wr_u32(st_va + 48u64, vf.y_stride)
+        guest_wr_u32(st_va + 52u64, vf.u_stride)
+        guest_wr_u32(st_va + 56u64, vf.v_stride)
+        guest_wr_u32(st_va + 60u64, vf.a_stride)
+        guest_wr_u32(st_va + 64u64, vf.timestamp_ms)
+        let _ = call_guest_va(mut state, f, cb_va, self_va, st_va, 0u64, 0u64)
+        priv_free(mut state, st_va)
+    }
+    priv_free(mut state, py)
+    priv_free(mut state, pu)
+    priv_free(mut state, pv)
+    priv_free(mut state, pa)
+}
+
+priv fn md_emit_audio_frame(mut state: MfCodecs4State, cb_va: u64, self_va: u64, af: DecodedAudioFrame) needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let f = read_com_vfunc(cb_va, 2u64)
+    if f == 0u64 || af.samples_per_channel <= 0i32 || af.channels == 0u32 { return }
+    let spc = af.samples_per_channel.to_u64()
+    let ch = af.channels.to_u64()
+    let total_samples = spc * ch
+    if af.planar_f32_bits.len() < total_samples { return }
+    let pcm_va = priv_alloc(mut state, total_samples * 4u64)
+    let ptrs_va = priv_alloc(mut state, ch * 8u64)
+    let st_va = priv_alloc_zero(mut state, 0x18u64)
+    if pcm_va != 0u64 && ptrs_va != 0u64 && st_va != 0u64 {
+        for i in 0u64..total_samples {
+            guest_wr_u32(pcm_va + i * 4u64, af.planar_f32_bits[i])
+        }
+        for c in 0u64..ch {
+            guest_wr_u64(ptrs_va + c * 8u64, pcm_va + c * spc * 4u64)
+        }
+        guest_wr_u32(st_va, af.samples_per_channel.cast_unsigned())
+        guest_wr_u32(st_va + 4u64, af.channels)
+        guest_wr_u64(st_va + 8u64, ptrs_va)
+        guest_wr_u32(st_va + 16u64, af.timestamp_ms)
+        let _ = call_guest_va(mut state, f, cb_va, self_va, st_va, 0u64, 0u64)
+    }
+    priv_free(mut state, pcm_va)
+    priv_free(mut state, ptrs_va)
+    priv_free(mut state, st_va)
+}
+
+priv fn md_dec_ensure_open(mut state: MfCodecs4State, idx: u64) -> Result<u64, str> needs { MfCodecs4Host } {
+    if state.md_decs[idx].host_handle != 0u64 {
+        return .Ok(state.md_decs[idx].host_handle)
+    }
+    let cid = md_codec_av_id(state.md_decs[idx].kind)
+    let threads = state.md_decs[idx].threads
+    let hch = state.md_decs[idx].hint_channels
+    let hsr = state.md_decs[idx].hint_sample_rate
+    match MfCodecs4Host.media_decoder_open(cid, threads, state.md_decs[idx].extradata.view_of(), hch, hsr) {
+        .Ok(h) => {
+            if h == 0u64 { return .Err("media_decoder_open returned null handle") }
+            state.md_decs[idx].host_handle = h
+            .Ok(h)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn md_dec_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    if slot == 5u64 { return 0u64 } // IsAsync -> false
+    let .Some(idx) = state.md_dec_by_va.lookup(this) else {
+        return if slot == 0u64 { this } else { 0u64 }
+    }
+    match slot {
+        0u64 => {
+            let flags = low_u32(a.rdx)
+            let h = state.md_decs[idx].host_handle
+            if h != 0u64 {
+                MfCodecs4Host.media_decoder_close(h)
+                state.md_decs[idx].host_handle = 0u64
+            }
+            if (flags & 1u32) != 0u32 {
+                state.md_decs[idx].alive = false
+                let _ = state.md_dec_by_va.remove(this)
+                free_com_header(mut state, this)
+            }
+            this
+        }
+        1u64 => {
+            let h = state.md_decs[idx].host_handle
+            if h != 0u64 { MfCodecs4Host.media_decoder_close(h) }
+            state.md_decs[idx].alive = false
+            state.md_decs[idx].host_handle = 0u64
+            let _ = state.md_dec_by_va.remove(this)
+            free_com_header(mut state, this)
+            0u64
+        }
+        2u64 => {
+            state.md_decs[idx].callbacks_va = a.rdx
+            0u64
+        }
+        3u64 => {
+            let cfg_ptr = a.rdx
+            let cfg_len = a.r8
+            state.md_decs[idx].extradata.clear()
+            state.md_decs[idx].hint_channels = 0u16
+            state.md_decs[idx].hint_sample_rate = 0u32
+            let kind = state.md_decs[idx].kind
+            if cfg_ptr != 0u64 && cfg_len > 0u64 && readable(cfg_ptr, cfg_len) {
+                let parsed_info = if (kind == MD_CODEC_MP3 || kind == MD_CODEC_AAC) && cfg_len == 8u64 {
+                    let ch = guest_rd_u16(cfg_ptr)
+                    let pad = guest_rd_u16(cfg_ptr + 2u64)
+                    let sr = guest_rd_u32(cfg_ptr + 4u64)
+                    if pad == 0u16 && ch >= 1u16 && ch <= 8u16 && sr >= 8000u32 && sr <= 192000u32 {
+                        state.md_decs[idx].hint_channels = ch
+                        state.md_decs[idx].hint_sample_rate = sr
+                        true
+                    } else { false }
+                } else { false }
+                if !parsed_info {
+                    let raw = guest_read_bytes(cfg_ptr, cfg_len)
+                    state.md_decs[idx].extradata = move raw
+                }
+            } else if !md_codec_is_audio(kind) {
+                return 0u64
+            }
+            if state.md_decs[idx].host_handle != 0u64 {
+                MfCodecs4Host.media_decoder_close(state.md_decs[idx].host_handle)
+                state.md_decs[idx].host_handle = 0u64
+            }
+            if md_dec_ensure_open(mut state, idx) is .Err(msg) {
+                let cb = state.md_decs[idx].callbacks_va
+                md_emit_decoder_error(mut state, cb, this, msg)
+            }
+            0u64
+        }
+        4u64 => {
+            let data_ptr = a.rdx
+            let len = a.r8
+            let ts_ms = low_u32(a.r9)
+            let alpha_len = a.arg(4u64)
+            let cb = state.md_decs[idx].callbacks_va
+            if data_ptr == 0u64 && len > 0u64 {
+                md_emit_decoder_error(mut state, cb, this, "null packet pointer with non-zero length")
+                return 0u64
+            }
+            let h = match md_dec_ensure_open(mut state, idx) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    md_emit_decoder_error(mut state, cb, this, msg)
+                    return 0u64
+                }
+            }
+            let is_drain = len == 0u64
+            let pkt: Vec<u8> = if !is_drain {
+                if !readable(data_ptr, len) {
+                    md_emit_decoder_error(mut state, cb, this, "inaccessible packet buffer")
+                    return 0u64
+                }
+                guest_read_bytes(data_ptr, len)
+            } else { [] }
+            let alpha: Vec<u8> = if !is_drain && alpha_len > 0u64 && md_codec_supports_alpha(state.md_decs[idx].kind) {
+                if readable(data_ptr + len, alpha_len) { guest_read_bytes(data_ptr + len, alpha_len) } else { [] }
+            } else { [] }
+            let frames = match MfCodecs4Host.media_decode_packet(h, pkt.view_of(), alpha.view_of(), ts_ms, is_drain) {
+                .Ok(fs) => move fs
+                .Err(msg) => {
+                    md_emit_decoder_error(mut state, cb, this, msg)
+                    return 0u64
+                }
+            }
+            for fr in move frames {
+                match move fr {
+                    .Video(vf) => md_emit_video_frame(mut state, cb, this, vf)
+                    .Audio(af) => md_emit_audio_frame(mut state, cb, this, af)
+                }
+            }
+            1u64
+        }
+        _ => 0u64
+    }
+}
+
+priv fn md_dmx_process(mut state: MfCodecs4State, idx: u64, self_va: u64) needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if state.md_dmxs[idx].buf.is_empty() && state.md_dmxs[idx].moov_buf.is_empty() { return }
+    let cb = state.md_dmxs[idx].playback_cb
+    if !MfCodecs4Host.media_has_demuxer() {
+        let f = read_com_vfunc(cb, 4u64)
+        if f != 0u64 { let _ = call_guest_va(mut state, f, cb, self_va, 0u64, 0u64, 0u64) }
+        return
+    }
+    let kind = state.md_dmxs[idx].kind
+    let (has_moov_off, moov_off) = if kind == MD_CONTAINER_MP4 && !state.md_dmxs[idx].moov_buf.is_empty() {
+        match compute_mp4_moov_offset(state.md_dmxs[idx].buf.view_of()) {
+            .Some(o) => (true, o)
+            .None => (false, 0u64)
+        }
+    } else { (false, 0u64) }
+    let skip = state.md_dmxs[idx].emitted_packets
+    let .Ok(res) = MfCodecs4Host.media_demux_buffer(
+        kind,
+        state.md_dmxs[idx].buf.view_of(),
+        state.md_dmxs[idx].moov_buf.view_of(),
+        moov_off,
+        has_moov_off,
+        skip,
+    ) else { return }
+    if !state.md_dmxs[idx].emitted_headers && !res.tracks.is_empty() {
+        state.md_dmxs[idx].emitted_headers = true
+        let f_info = read_com_vfunc(cb, 1u64)
+        if f_info != 0u64 {
+            let dp = priv_alloc(mut state, 8u64)
+            if dp != 0u64 {
+                guest_wr_u64(dp, res.duration_secs_bits)
+                let _ = call_guest_va(mut state, f_info, cb, self_va, dp, 0u64, 0u64)
+                priv_free(mut state, dp)
+            }
+        }
+        let f_track = read_com_vfunc(cb, 2u64)
+        if f_track != 0u64 {
+            for t in res.tracks {
+                let tp = priv_alloc_zero(mut state, 0x50u64)
+                let ep = if t.codec_private.is_empty() { 0u64 } else {
+                    let p = priv_alloc(mut state, t.codec_private.len())
+                    if p != 0u64 { guest_write_bytes(p, t.codec_private.view_of()) }
+                    p
+                }
+                if tp != 0u64 {
+                    guest_wr_u32(tp, t.track_type)
+                    guest_wr_u64(tp + 8u64, t.track_id)
+                    let cn_len = if t.codec_name.len() < 31u64 { t.codec_name.len() } else { 31u64 }
+                    for i in 0u64..cn_len { guest_wr_u8(tp + 16u64 + i, t.codec_name.byte(i)) }
+                    guest_wr_u64(tp + 48u64, ep)
+                    guest_wr_u64(tp + 56u64, if ep != 0u64 { t.codec_private.len() } else { 0u64 })
+                    if t.track_type == 1u32 {
+                        guest_wr_u64(tp + 64u64, t.width)
+                        guest_wr_u64(tp + 72u64, t.height)
+                    } else {
+                        guest_wr_u64(tp + 64u64, t.bits_per_sample.to_u64() | (t.channels.to_u64() << 32u64))
+                        guest_wr_u64(tp + 72u64, t.sample_rate_bits.to_u64())
+                    }
+                    let _ = call_guest_va(mut state, f_track, cb, self_va, tp, 0u64, 0u64)
+                    priv_free(mut state, tp)
+                }
+                priv_free(mut state, ep)
+            }
+        }
+        if !state.md_dmxs[idx].emitted_no_seek && state.md_dmxs[idx].seek_cb != 0u64 {
+            state.md_dmxs[idx].emitted_no_seek = true
+            let scb = state.md_dmxs[idx].seek_cb
+            let f_ns = read_com_vfunc(scb, 3u64)
+            if f_ns != 0u64 { let _ = call_guest_va(mut state, f_ns, scb, self_va, 0u64, 0u64, 0u64) }
+        }
+    }
+    if !res.packets.is_empty() {
+        let count = res.packets.len()
+        state.md_dmxs[idx].emitted_packets += count
+        let f_fr = read_com_vfunc(cb, 3u64)
+        if f_fr != 0u64 {
+            let arr = priv_alloc_zero(mut state, count * 0x30u64)
+            let allocs: Vec<u64> = []
+            if arr != 0u64 {
+                for i in 0u64..count {
+                    let pkt = res.packets[i]
+                    let dp = if pkt.data.is_empty() { 0u64 } else {
+                        let p = priv_alloc(mut state, pkt.data.len())
+                        if p != 0u64 {
+                            guest_write_bytes(p, pkt.data.view_of())
+                            allocs.push(p)
+                        }
+                        p
+                    }
+                    let ap = if pkt.alpha.is_empty() { 0u64 } else {
+                        let p = priv_alloc(mut state, pkt.alpha.len())
+                        if p != 0u64 {
+                            guest_write_bytes(p, pkt.alpha.view_of())
+                            allocs.push(p)
+                        }
+                        p
+                    }
+                    let off = arr + i * 0x30u64
+                    guest_wr_u64(off, dp)
+                    guest_wr_u64(off + 8u64, if dp != 0u64 { pkt.data.len() } else { 0u64 })
+                    guest_wr_u64(off + 16u64, ap)
+                    guest_wr_u64(off + 24u64, if ap != 0u64 { pkt.alpha.len() } else { 0u64 })
+                    guest_wr_u64(off + 32u64, pkt.track_id)
+                    guest_wr_u32(off + 40u64, pkt.timestamp_ms_bits)
+                    guest_wr_u8(off + 44u64, pkt.is_keyframe)
+                }
+                let _ = call_guest_va(mut state, f_fr, cb, self_va, arr, count, 0u64)
+                priv_free(mut state, arr)
+            }
+            for p in allocs { priv_free(mut state, p) }
+        }
+    }
+}
+
+priv fn md_dmx_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    let .Some(idx) = state.md_dmx_by_va.lookup(this) else {
+        return if slot == 0u64 { this } else { 0u64 }
+    }
+    match slot {
+        0u64 => {
+            if (low_u32(a.rdx) & 1u32) != 0u32 {
+                state.md_dmxs[idx].alive = false
+                let _ = state.md_dmx_by_va.remove(this)
+                free_com_header(mut state, this)
+            } else {
+                state.md_dmxs[idx].buf.clear()
+                state.md_dmxs[idx].moov_buf.clear()
+                state.md_dmxs[idx].emitted_headers = false
+                state.md_dmxs[idx].emitted_no_seek = false
+                state.md_dmxs[idx].emitted_packets = 0u64
+            }
+            this
+        }
+        1u64 => {
+            state.md_dmxs[idx].alive = false
+            let _ = state.md_dmx_by_va.remove(this)
+            free_com_header(mut state, this)
+            0u64
+        }
+        2u64 => {
+            state.md_dmxs[idx].playback_cb = a.rdx
+            0u64
+        }
+        3u64 => {
+            state.md_dmxs[idx].seek_cb = a.rdx
+            0u64
+        }
+        4u64 => {
+            let p = a.rdx
+            let n = a.r8
+            if p != 0u64 && n > 0u64 && readable(p, n) {
+                for i in 0u64..n { state.md_dmxs[idx].buf.push(guest_rd_u8(p + i)) }
+            }
+            md_dmx_process(mut state, idx, this)
+            0u64
+        }
+        5u64 => {
+            if state.md_dmxs[idx].kind == MD_CONTAINER_MP4 {
+                let p = a.rdx
+                let n = a.r8
+                if p != 0u64 && n > 0u64 && readable(p, n) {
+                    for i in 0u64..n { state.md_dmxs[idx].moov_buf.push(guest_rd_u8(p + i)) }
+                }
+                md_dmx_process(mut state, idx, this)
+            }
+            0u64
+        }
+        6u64 => {
+            state.md_dmxs[idx].buf.clear()
+            state.md_dmxs[idx].moov_buf.clear()
+            state.md_dmxs[idx].emitted_headers = false
+            state.md_dmxs[idx].emitted_no_seek = false
+            state.md_dmxs[idx].emitted_packets = 0u64
+            0u64
+        }
+        _ => 0u64
+    }
+}

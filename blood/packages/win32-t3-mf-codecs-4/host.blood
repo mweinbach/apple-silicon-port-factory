@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{dxva2,mp3dmod,msvdsp,rtworkq,winedmo,
+// wmadmod,mediadecoders_windowsdesktop}.rs (Wine 11.23 / 12.0-rc2; clean-room
+// mediadecoders bridge).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Decoupled fail-closed host service contract (`MfCodecs4Host`, default
+/// `MfCodecs4Host.Unavailable`) bridging `win32_t3_mf_codecs_4` (slot `0x96`)
+/// to `port-runner`, `ole32`/`ucrt` allocators, `mfplat` factories and async
+/// work queues, `macos::display` monitors, kernel event/I/O waits, and optional
+/// native codec/demuxer runtimes (e.g. FFmpeg / AudioToolbox / VideoToolbox).
+namespace win32_t3_mf_codecs_4
+
+/// Host display descriptor returned for `dxva2.dll` physical monitors.
+@derive(Eq, Show)
+pub struct DisplayInfo {
+    pub display_id: u32
+    pub name: str
+    pub refresh_hz: u32
+    pub height_px: u32
+}
+
+/// Decoded planar YUV(A) 4:2:0 video frame from `media_decode_packet`.
+@derive(Eq, Show)
+pub struct DecodedVideoFrame {
+    pub width: u32
+    pub height: u32
+    pub y_plane: Vec<u8>
+    pub u_plane: Vec<u8>
+    pub v_plane: Vec<u8>
+    pub a_plane: Vec<u8>
+    pub y_stride: u32
+    pub u_stride: u32
+    pub v_stride: u32
+    pub a_stride: u32
+    pub timestamp_ms: u32
+}
+
+/// Decoded planar `f32` audio frame from `media_decode_packet`.
+@derive(Eq, Show)
+pub struct DecodedAudioFrame {
+    pub samples_per_channel: i32
+    pub channels: u32
+    /// `channels * samples_per_channel` little-endian `f32` bit words, channel-major (planar).
+    pub planar_f32_bits: Vec<u32>
+    pub timestamp_ms: u32
+}
+
+/// One decoded media frame yielded by `media_decode_packet`.
+@derive(Eq, Show)
+pub enum DecodedMediaFrame {
+    Video(DecodedVideoFrame)
+    Audio(DecodedAudioFrame)
+}
+
+/// Track descriptor yielded by `media_demux_buffer` for `cohtml::media::IDemuxer`.
+@derive(Eq, Show)
+pub struct DemuxTrackMeta {
+    pub track_id: u64
+    /// `0` = audio, `1` = video.
+    pub track_type: u32
+    pub codec_name: str
+    pub codec_private: Vec<u8>
+    pub width: u64
+    pub height: u64
+    pub bits_per_sample: u32
+    pub channels: u32
+    pub sample_rate_bits: u32
+}
+
+/// Elementary packet yielded by `media_demux_buffer`.
+@derive(Eq, Show)
+pub struct DemuxPacket {
+    pub data: Vec<u8>
+    pub alpha: Vec<u8>
+    pub track_id: u64
+    pub timestamp_ms_bits: u32
+    pub is_keyframe: u8
+}
+
+/// Result of `media_demux_buffer`.
+@derive(Eq, Show)
+pub struct DemuxResult {
+    pub duration_secs_bits: u64
+    pub tracks: Vec<DemuxTrackMeta>
+    pub packets: Vec<DemuxPacket>
+}
+
+/// Track metadata returned by `winedmo_av_open`.
+@derive(Eq)
+pub struct WinedmoTrackInfo {
+    pub has_format: bool
+    pub major_type: port_bytes.Guid
+    pub format_bytes: Vec<u8>
+    pub language: Option<str>
+    pub title: Option<str>
+}
+
+/// Result of `winedmo_av_open`.
+@derive(Eq)
+pub struct WinedmoOpenInfo {
+    pub handle: u64
+    pub duration_hns: i64
+    pub mime: str
+    pub tracks: Vec<WinedmoTrackInfo>
+}
+
+/// Packet returned by `winedmo_av_read`.
+@derive(Eq, Show)
+pub struct WinedmoPacketInfo {
+    pub stream: u32
+    pub pts: i64
+    pub dts: i64
+    pub duration: i64
+    pub is_key: bool
+    pub data: Vec<u8>
+}
+
+/// Decoded PCM block returned by `wma_decoder_decode`.
+@derive(Eq, Show)
+pub struct WmaDecodedBlock {
+    pub bytes: Vec<u8>
+    pub has_time: bool
+    pub time_hns: i64
+    pub duration_hns: i64
+}
+
+/// Host hook service for `win32_t3_mf_codecs_4`. Defaults to fail-closed
+/// `MfCodecs4Host.Unavailable`.
+pub service MfCodecs4Host default MfCodecs4Host.Unavailable {
+    // 1. Guest memory probing, code validation, allocators & Win64 callbacks
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn valid_callback(fn_va: u64) -> bool
+    fn call_guest8(fn_va: u64, args: [u64]) -> Option<u64>
+    fn co_task_mem_alloc(bytes: u64) -> HostPtrResult
+    fn co_task_mem_free(ptr: u64) -> bool
+    fn crt_heap_alloc(bytes: u64) -> HostPtrResult
+    fn crt_heap_free(ptr: u64) -> bool
+
+    // 2. Media Foundation object factories (`msvdsp`, `mp3dmod`, `wmadmod`, `rtworkq`)
+    fn mf_create_media_type() -> Result<u64, i32>
+    fn mf_create_attributes(initial_size: u32) -> Result<u64, i32>
+    fn mf_create_sample() -> Result<u64, i32>
+    fn mf_create_memory_buffer(max_len: u32) -> Result<u64, i32>
+    fn mf_create_async_result(obj_va: u64, cb_va: u64, state_va: u64) -> Result<u64, i32>
+    fn mf_invoke_callback(result_va: u64) -> i32
+
+    // 3. `dxva2.dll` display lookup
+    fn dxva2_lookup_display(hmonitor: u64) -> Option<DisplayInfo>
+    fn dxva2_primary_display() -> Option<DisplayInfo>
+    fn dxva2_lock_wait_yield() -> bool
+
+    // 4. `rtworkq.dll` async work-queue, timer, wait, periodic & I/O join hooks
+    fn rtwq_read_queue_assignment() -> bool
+    fn rtwq_refresh_platform_record(generation: u64, startup_count: u32, mf_sockets: bool)
+    fn rtwq_retire_io_port(generation: u64)
+    fn rtwq_retire_system_queues()
+    fn rtwq_allocate_work_queue(queue_type: u32) -> Result<u32, i32>
+    fn rtwq_allocate_serial_target(norm_target: u32) -> Result<u32, i32>
+    fn rtwq_lock_work_queue(queue_id: u32) -> i32
+    fn rtwq_unlock_work_queue(queue_id: u32) -> i32
+    fn rtwq_put_work_item(queue_id: u32, priority: i32, result_va: u64, generation: u64) -> i32
+    fn rtwq_validate_wait_target(result_va: u64) -> i32
+    fn rtwq_start_wait(key: u64, events: [u64], priority: i32, result_va: u64, generation: u64) -> i32
+    fn rtwq_cancel_wait(key: u64) -> i32
+    fn rtwq_schedule_work_item(result_va: u64, timeout_ms: i64) -> Result<u64, i32>
+    fn rtwq_cancel_scheduled_item(key: u64) -> i32
+    fn rtwq_start_periodic(key: u32, callback_va: u64, context_va: u64, period_ms: u64) -> i32
+    fn rtwq_stop_periodic(key: u32)
+    fn rtwq_queue_mmcss_control(queue_id: u32, result_va: u64, generation: u64) -> i32
+    fn rtwq_bind_io_join(cookie: u64, queue_id: u32, h_file: u64, generation: u64) -> i32
+    fn rtwq_unbind_io_join(cookie: u64)
+
+    // 5. `mediadecoders_windowsdesktop.dll` native decoder / demuxer backend
+    fn media_has_decoder(codec_id: i32) -> bool
+    fn media_decoder_open(codec_id: i32, threads: u32, extradata: [u8], hint_ch: u16, hint_sr: u32) -> Result<u64, str>
+    fn media_decoder_close(handle: u64)
+    fn media_decode_packet(handle: u64, data: [u8], alpha: [u8], timestamp_ms: u32, is_drain: bool) -> Result<Vec<DecodedMediaFrame>, str>
+    fn media_has_demuxer() -> bool
+    /// `container_kind`: `0` = WebM/Matroska, `1` = MP4/MOV.
+    fn media_demux_buffer(container_kind: u32, buf: [u8], moov_buf: [u8], moov_offset: u64, has_moov_offset: bool, skip_packets: u64) -> Result<DemuxResult, str>
+
+    // 6. `mp3dmod.dll` / `wmadmod/wine` / `winedmo` optional FFmpeg/native codec hooks
+    fn decode_mp3_packet(packet: [u8], channels: u16, sample_rate: u32, format_tag: u16, bits_per_sample: u16) -> Option<Vec<u8>>
+    fn wma_decoder_available() -> bool
+    fn wma_decoder_open(
+        format_tag: u16, channels: u16, sample_rate: u32, avg_bytes_per_sec: u32,
+        block_align: u16, bits_per_sample: u16, extra_data: [u8],
+        out_format_tag: u16, out_bits: u16,
+    ) -> Result<u64, i32>
+    fn wma_decoder_decode(handle: u64, has_packet: bool, packet: [u8], has_time: bool, time_hns: i64) -> Result<Option<WmaDecodedBlock>, i32>
+    fn wma_decoder_close(handle: u64)
+    fn winedmo_av_available() -> bool
+    fn winedmo_av_supports(mime: str) -> bool
+    fn winedmo_av_open(stream_va: u64, stream_size: u64, url_units: [u16]) -> Result<WinedmoOpenInfo, i32>
+    fn winedmo_av_read(handle: u64) -> Result<WinedmoPacketInfo, i32>
+    fn winedmo_av_seek(handle: u64, time_hns: i64) -> i32
+    fn winedmo_av_close(handle: u64)
+}
+
+/// Fail-closed default layer when no external host is wired.
+pub layer MfCodecs4Host.Unavailable: MfCodecs4Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn valid_callback(_fn_va: u64) -> bool { false }
+    fn call_guest8(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn crt_heap_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn crt_heap_free(_ptr: u64) -> bool { false }
+
+    fn mf_create_media_type() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_attributes(_initial_size: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_sample() -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_memory_buffer(_max_len: u32) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_create_async_result(_obj_va: u64, _cb_va: u64, _state_va: u64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn mf_invoke_callback(_result_va: u64) -> i32 { E_NOTIMPL }
+
+    fn dxva2_lookup_display(_hmonitor: u64) -> Option<DisplayInfo> { .None }
+    fn dxva2_primary_display() -> Option<DisplayInfo> { .None }
+    fn dxva2_lock_wait_yield() -> bool { false }
+
+    fn rtwq_read_queue_assignment() -> bool { false }
+    fn rtwq_refresh_platform_record(_generation: u64, _startup_count: u32, _mf_sockets: bool) {}
+    fn rtwq_retire_io_port(_generation: u64) {}
+    fn rtwq_retire_system_queues() {}
+    fn rtwq_allocate_work_queue(_queue_type: u32) -> Result<u32, i32> { .Err(E_NOTIMPL) }
+    fn rtwq_allocate_serial_target(_norm_target: u32) -> Result<u32, i32> { .Err(E_NOTIMPL) }
+    fn rtwq_lock_work_queue(_queue_id: u32) -> i32 { E_NOTIMPL }
+    fn rtwq_unlock_work_queue(_queue_id: u32) -> i32 { E_NOTIMPL }
+    fn rtwq_put_work_item(_queue_id: u32, _priority: i32, _result_va: u64, _generation: u64) -> i32 { E_NOTIMPL }
+    fn rtwq_validate_wait_target(_result_va: u64) -> i32 { S_OK }
+    fn rtwq_start_wait(_key: u64, _events: [u64], _priority: i32, _result_va: u64, _generation: u64) -> i32 { E_NOTIMPL }
+    fn rtwq_cancel_wait(_key: u64) -> i32 { MF_E_NOT_FOUND }
+    fn rtwq_schedule_work_item(_result_va: u64, _timeout_ms: i64) -> Result<u64, i32> { .Err(E_NOTIMPL) }
+    fn rtwq_cancel_scheduled_item(_key: u64) -> i32 { MF_E_NOT_FOUND }
+    fn rtwq_start_periodic(_key: u32, _callback_va: u64, _context_va: u64, _period_ms: u64) -> i32 { E_NOTIMPL }
+    fn rtwq_stop_periodic(_key: u32) {}
+    fn rtwq_queue_mmcss_control(_queue_id: u32, _result_va: u64, _generation: u64) -> i32 { E_NOTIMPL }
+    fn rtwq_bind_io_join(_cookie: u64, _queue_id: u32, _h_file: u64, _generation: u64) -> i32 { E_NOTIMPL }
+    fn rtwq_unbind_io_join(_cookie: u64) {}
+
+    fn media_has_decoder(_codec_id: i32) -> bool { false }
+    fn media_decoder_open(_codec_id: i32, _threads: u32, _extradata: [u8], _hint_ch: u16, _hint_sr: u32) -> Result<u64, str> {
+        .Err("media decoder backend unavailable")
+    }
+    fn media_decoder_close(_handle: u64) {}
+    fn media_decode_packet(_handle: u64, _data: [u8], _alpha: [u8], _timestamp_ms: u32, _is_drain: bool) -> Result<Vec<DecodedMediaFrame>, str> {
+        .Err("media decoder backend unavailable")
+    }
+    fn media_has_demuxer() -> bool { false }
+    fn media_demux_buffer(_container_kind: u32, _buf: [u8], _moov_buf: [u8], _moov_offset: u64, _has_moov_offset: bool, _skip_packets: u64) -> Result<DemuxResult, str> {
+        .Err("media demuxer backend unavailable")
+    }
+
+    fn decode_mp3_packet(_packet: [u8], _channels: u16, _sample_rate: u32, _format_tag: u16, _bits_per_sample: u16) -> Option<Vec<u8>> { .None }
+    fn wma_decoder_available() -> bool { false }
+    fn wma_decoder_open(
+        _format_tag: u16, _channels: u16, _sample_rate: u32, _avg_bytes_per_sec: u32,
+        _block_align: u16, _bits_per_sample: u16, _extra_data: [u8],
+        _out_format_tag: u16, _out_bits: u16,
+    ) -> Result<u64, i32> { .Err(E_FAIL) }
+    fn wma_decoder_decode(_handle: u64, _has_packet: bool, _packet: [u8], _has_time: bool, _time_hns: i64) -> Result<Option<WmaDecodedBlock>, i32> { .Err(E_FAIL) }
+    fn wma_decoder_close(_handle: u64) {}
+    fn winedmo_av_available() -> bool { false }
+    fn winedmo_av_supports(_mime: str) -> bool { false }
+    fn winedmo_av_open(_stream_va: u64, _stream_size: u64, _url_units: [u16]) -> Result<WinedmoOpenInfo, i32> { .Err(STATUS_NOT_SUPPORTED) }
+    fn winedmo_av_read(_handle: u64) -> Result<WinedmoPacketInfo, i32> { .Err(STATUS_NOT_SUPPORTED) }
+    fn winedmo_av_seek(_handle: u64, _time_hns: i64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn winedmo_av_close(_handle: u64) {}
+}

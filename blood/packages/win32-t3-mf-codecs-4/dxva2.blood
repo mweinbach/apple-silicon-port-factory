@@ -1,0 +1,1353 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dxva2.rs (Wine 11.23 dlls/dxva2/,
+// LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// `dxva2.dll`: DirectX Video Acceleration 2 (`IDirect3DDeviceManager9`,
+/// `IDirectXVideoProcessorService`, `IDirectXVideoDecoderService`,
+/// `IDirectXVideoProcessor`) and Physical Monitor Enumeration / Monitor
+/// Configuration (high-level & low-level DDC/CI VCP) backed by `MfCodecs4Host`.
+///
+/// The 12 exports already registered concretely by `win32_gdiplus` are exposed
+/// here as unregistered `pub fn` parity helpers so `port-runner` can opt in
+/// without overlapping slot registration; the remaining 25 `impl` exports are
+/// registered directly on `dxva2.dll` (`ids 31..56`).
+namespace win32_t3_mf_codecs_4
+
+pub const IID_IDIRECT3D_DEVICE_MANAGER9: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA0CADE0Fu32, data2: 0x06D5u16, data3: 0x4CF4u16
+    data4: [0xA1u8, 0xC7u8, 0xF3u8, 0xCDu8, 0xD7u8, 0x25u8, 0xAAu8, 0x75u8]
+}
+pub const IID_IDIRECTX_VIDEO_ACCELERATION_SERVICE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFC51A550u32, data2: 0xD5E7u16, data3: 0x11D9u16
+    data4: [0xAFu8, 0x55u8, 0x00u8, 0x05u8, 0x4Eu8, 0x43u8, 0xFFu8, 0x02u8]
+}
+pub const IID_IDIRECTX_VIDEO_DECODER_SERVICE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFC51A551u32, data2: 0xD5E7u16, data3: 0x11D9u16
+    data4: [0xAFu8, 0x55u8, 0x00u8, 0x05u8, 0x4Eu8, 0x43u8, 0xFFu8, 0x02u8]
+}
+pub const IID_IDIRECTX_VIDEO_PROCESSOR_SERVICE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFC51A552u32, data2: 0xD5E7u16, data3: 0x11D9u16
+    data4: [0xAFu8, 0x55u8, 0x00u8, 0x05u8, 0x4Eu8, 0x43u8, 0xFFu8, 0x02u8]
+}
+pub const IID_IDIRECTX_VIDEO_PROCESSOR: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8C3A39F0u32, data2: 0x916Eu16, data3: 0x4690u16
+    data4: [0x80u8, 0x4Fu8, 0x4Cu8, 0x80u8, 0x01u8, 0x35u8, 0x5Du8, 0x25u8]
+}
+
+pub const DXVA2_VIDEO_PROC_PROGRESSIVE_DEVICE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5A54A0C9u32, data2: 0xC7ECu16, data3: 0x4BD9u16
+    data4: [0x8Eu8, 0xDEu8, 0xF3u8, 0xC7u8, 0x5Du8, 0xC4u8, 0x39u8, 0x3Bu8]
+}
+pub const DXVA2_VIDEO_PROC_SOFTWARE_DEVICE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4553D47Fu32, data2: 0xEE7Eu16, data3: 0x4E3Fu16
+    data4: [0x94u8, 0x75u8, 0xDBu8, 0xF1u8, 0x37u8, 0x6Cu8, 0x48u8, 0x10u8]
+}
+pub const DXVA2_MODE_H264_E: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1B81BE68u32, data2: 0xA0C7u16, data3: 0x11D3u16
+    data4: [0xB9u8, 0x84u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x2Eu8, 0x73u8, 0xC5u8]
+}
+pub const DXVA2_MODE_HEVC_VLD_MAIN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5B11D51Bu32, data2: 0x2F4Cu16, data3: 0x4452u16
+    data4: [0xBCu8, 0xC3u8, 0x09u8, 0xF2u8, 0xA1u8, 0x16u8, 0x0Cu8, 0xC0u8]
+}
+pub const DXVA2_MODE_VP9_VLD_PROFILE0: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x463707F8u32, data2: 0xA1D0u16, data3: 0x4585u16
+    data4: [0x87u8, 0x6Du8, 0x83u8, 0xAAu8, 0x6Du8, 0x60u8, 0xB8u8, 0x9Eu8]
+}
+pub const DXVA2_NO_ENCRYPT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x1B81BED0u32, data2: 0xA0C7u16, data3: 0x11D3u16
+    data4: [0xB9u8, 0x84u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x2Eu8, 0x73u8, 0xC5u8]
+}
+
+priv const D3DFMT_A8P8: u32 = 40u32
+priv const D3DPOOL_DEFAULT: u32 = 0u32
+priv const D3DPOOL_SYSTEMMEM: u32 = 2u32
+priv const DXVA2_VPDEV_HARDWARE: u32 = 0x0001u32
+priv const DXVA2_VPDEV_SOFTWARE: u32 = 0x0004u32
+priv const DXVA2_PROCAMP_BRIGHTNESS: u32 = 0x0001u32
+priv const DXVA2_PROCAMP_CONTRAST: u32 = 0x0002u32
+priv const DXVA2_PROCAMP_HUE: u32 = 0x0004u32
+priv const DXVA2_PROCAMP_SATURATION: u32 = 0x0008u32
+priv const DXVA2_PROCAMP_MASK: u32 = 0x000Fu32
+priv const DXVA2_SW_OPS: u32 = 0x10F7u32 // PLANAR_ALPHA|YUV2RGB_EXT|SUBSTREAMS_EXT|SUBSTREAMS|SUBRECTS|STRETCHY|STRETCHX|YUV2RGB
+priv const DXVA2_PROG_OPS: u32 = 0x0007u32 // YUV2RGB|STRETCHX|STRETCHY
+
+priv const MC_ALL_CAPS: u32 = 0x0000_0DBFu32
+priv const MC_ALL_COLOR_TEMPS: u32 = 0x0000_002Eu32 // 5000K|6500K|7500K|9300K
+priv const MC_COLOR_TEMP_5000K: u32 = 2u32
+priv const MC_COLOR_TEMP_6500K: u32 = 3u32
+priv const MC_COLOR_TEMP_7500K: u32 = 4u32
+priv const MC_COLOR_TEMP_9300K: u32 = 6u32
+priv const MC_THIN_FILM_TRANSISTOR: u32 = 2u32
+priv const MC_SET_PARAMETER: u32 = 1u32
+priv const PHYSICAL_MONITOR_SIZE: u64 = 264u64
+priv const MC_TIMING_REPORT_SIZE: u64 = 9u64
+priv const DXVA2_VIDEO_DESC_SIZE: u64 = 40u64
+priv const DXVA2_VP_CAPS_SIZE: u64 = 40u64
+priv const DXVA2_VALUE_RANGE_SIZE: u64 = 16u64
+priv const DXVA2_CONFIG_DECODE_SIZE: u64 = 100u64
+
+priv const VCP_BRIGHTNESS: u8 = 0x10u8
+priv const VCP_CONTRAST: u8 = 0x12u8
+priv const VCP_COLOR_PRESET: u8 = 0x14u8
+priv const VCP_RED_GAIN: u8 = 0x16u8
+priv const VCP_GREEN_GAIN: u8 = 0x18u8
+priv const VCP_BLUE_GAIN: u8 = 0x1Au8
+priv const VCP_H_POS: u8 = 0x20u8
+priv const VCP_H_SIZE: u8 = 0x22u8
+priv const VCP_V_POS: u8 = 0x30u8
+priv const VCP_V_SIZE: u8 = 0x32u8
+priv const VCP_INPUT_SOURCE: u8 = 0x60u8
+priv const VCP_AUDIO_VOLUME: u8 = 0x62u8
+priv const VCP_RED_DRIVE: u8 = 0x6Cu8
+priv const VCP_GREEN_DRIVE: u8 = 0x6Eu8
+priv const VCP_BLUE_DRIVE: u8 = 0x70u8
+priv const VCP_VERSION: u8 = 0xDFu8
+
+priv const HANDLE_FLAG_OPEN: u32 = 1u32
+priv const HANDLE_FLAG_INVALID: u32 = 2u32
+
+@derive(Copy, Default, Eq)
+priv struct DxvaVideoDesc {
+    sample_width: u32 = 0u32
+    sample_height: u32 = 0u32
+    sample_format: u32 = 0u32
+    format: u32 = 0u32
+    in_num: u32 = 0u32
+    in_den: u32 = 0u32
+    out_num: u32 = 0u32
+    out_den: u32 = 0u32
+    uab_level: u32 = 0u32
+    reserved: u32 = 0u32
+}
+
+priv fn read_video_desc(addr: u64) -> DxvaVideoDesc needs { port_guest_mem.GuestMemSys } {
+    DxvaVideoDesc {
+        sample_width: guest_rd_u32(addr)
+        sample_height: guest_rd_u32(addr + 4u64)
+        sample_format: guest_rd_u32(addr + 8u64)
+        format: guest_rd_u32(addr + 12u64)
+        in_num: guest_rd_u32(addr + 16u64)
+        in_den: guest_rd_u32(addr + 20u64)
+        out_num: guest_rd_u32(addr + 24u64)
+        out_den: guest_rd_u32(addr + 28u64)
+        uab_level: guest_rd_u32(addr + 32u64)
+        reserved: guest_rd_u32(addr + 36u64)
+    }
+}
+
+priv fn write_video_desc(addr: u64, d: DxvaVideoDesc) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, d.sample_width)
+    guest_wr_u32(addr + 4u64, d.sample_height)
+    guest_wr_u32(addr + 8u64, d.sample_format)
+    guest_wr_u32(addr + 12u64, d.format)
+    guest_wr_u32(addr + 16u64, d.in_num)
+    guest_wr_u32(addr + 20u64, d.in_den)
+    guest_wr_u32(addr + 24u64, d.out_num)
+    guest_wr_u32(addr + 28u64, d.out_den)
+    guest_wr_u32(addr + 32u64, d.uab_level)
+    guest_wr_u32(addr + 36u64, d.reserved)
+}
+
+priv fn write_vp_caps(addr: u64, is_sw: bool) needs { port_guest_mem.GuestMemSys } {
+    guest_zero(addr, DXVA2_VP_CAPS_SIZE)
+    guest_wr_u32(addr, if is_sw { DXVA2_VPDEV_SOFTWARE } else { DXVA2_VPDEV_HARDWARE })
+    guest_wr_u32(addr + 4u64, if is_sw { D3DPOOL_SYSTEMMEM } else { D3DPOOL_DEFAULT })
+    guest_wr_u32(addr + 24u64, DXVA2_PROCAMP_MASK)
+    guest_wr_u32(addr + 28u64, if is_sw { DXVA2_SW_OPS } else { DXVA2_PROG_OPS })
+}
+
+priv fn write_fixed32(addr: u64, value: i16, frac: u16) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u16(addr, frac)
+    guest_wr_u16(addr + 2u64, (value.to_i32().cast_unsigned() & 0xFFFFu32).to_u16())
+}
+
+priv fn write_procamp_range(cap: u32, addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match cap {
+        1u32 => {
+            write_fixed32(addr, -100i16, 0u16)
+            write_fixed32(addr + 4u64, 100i16, 0u16)
+            write_fixed32(addr + 8u64, 0i16, 0u16)
+            write_fixed32(addr + 12u64, 1i16, 0u16)
+            S_OK
+        }
+        2u32 | 8u32 => {
+            write_fixed32(addr, 0i16, 0u16)
+            write_fixed32(addr + 4u64, 2i16, 0u16)
+            write_fixed32(addr + 8u64, 1i16, 0u16)
+            write_fixed32(addr + 12u64, 0i16, 655u16)
+            S_OK
+        }
+        4u32 => {
+            write_fixed32(addr, -180i16, 0u16)
+            write_fixed32(addr + 4u64, 180i16, 0u16)
+            write_fixed32(addr + 8u64, 0i16, 0u16)
+            write_fixed32(addr + 12u64, 1i16, 0u16)
+            S_OK
+        }
+        _ => E_INVALIDARG
+    }
+}
+
+priv fn write_filter_range(setting: u32, addr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if setting < 1u32 || setting > 12u32 { return E_INVALIDARG }
+    write_fixed32(addr, 0i16, 0u16)
+    write_fixed32(addr + 4u64, 100i16, 0u16)
+    write_fixed32(addr + 8u64, 0i16, 0u16)
+    write_fixed32(addr + 12u64, 1i16, 0u16)
+    S_OK
+}
+
+priv struct DxvaMgrEntry {
+    alive: bool
+    base_va: u64
+    refs: u32
+    token: u32
+    device_va: u64
+    handle_flags: Vec<u32>
+    locking_handle: u64
+}
+
+priv struct DxvaVpEntry {
+    alive: bool
+    base_va: u64
+    refs: u32
+    service_va: u64
+    device: port_bytes.Guid
+    desc: DxvaVideoDesc
+    rt_format: u32
+    max_substreams: u32
+}
+
+priv struct PhysicalMonitorState {
+    display_id: u32
+    description: str
+    refresh_hz: u32
+    height_px: u32
+    brightness: u32
+    contrast: u32
+    color_temp: u32
+    h_pos: u32
+    v_pos: u32
+    h_size: u32
+    v_size: u32
+    rgb_gain: [u32; 3]
+    rgb_drive: [u32; 3]
+    vcp_custom: Map<u8, (u32, u32)>
+}
+
+priv fn phys_mon_new(display_id: u32, desc: str, refresh_hz: u32, height_px: u32) -> PhysicalMonitorState {
+    PhysicalMonitorState {
+        display_id
+        description: desc.clone()
+        refresh_hz: if refresh_hz == 0u32 { 1u32 } else { refresh_hz }
+        height_px: if height_px == 0u32 { 1u32 } else { height_px }
+        brightness: 75u32
+        contrast: 50u32
+        color_temp: MC_COLOR_TEMP_6500K
+        h_pos: 50u32
+        v_pos: 50u32
+        h_size: 50u32
+        v_size: 50u32
+        rgb_gain: [50u32, 50u32, 50u32]
+        rgb_drive: [50u32, 50u32, 50u32]
+        vcp_custom: Map.new()
+    }
+}
+
+priv fn clone_phys_mon(st: PhysicalMonitorState) -> PhysicalMonitorState {
+    let custom: Map<u8, (u32, u32)> = Map.new()
+    for k in st.vcp_custom.keys_view() {
+        if st.vcp_custom.lookup(k) is .Some(pair) {
+            custom.insert(k, pair)
+        }
+    }
+    PhysicalMonitorState {
+        display_id: st.display_id
+        description: st.description.clone()
+        refresh_hz: st.refresh_hz
+        height_px: st.height_px
+        brightness: st.brightness
+        contrast: st.contrast
+        color_temp: st.color_temp
+        h_pos: st.h_pos
+        v_pos: st.v_pos
+        h_size: st.h_size
+        v_size: st.v_size
+        rgb_gain: st.rgb_gain
+        rgb_drive: st.rgb_drive
+        vcp_custom: move custom
+    }
+}
+
+priv fn phys_mon_caps_string(desc: str) -> str {
+    let m: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..desc.len() {
+        if m.len() >= 32u64 { break }
+        let b = desc.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 32u8 || b == 45u8 || b == 95u8
+        if ok { m.push_byte(b) }
+    }
+    let model = if m.is_empty() { "AppleDisplay" } else { (try m.to_str()).ok() ?? "AppleDisplay" }
+    "(prot(monitor)type(LCD)model($model)cmds(01 02 03 07 0C E3 F3)vcp(10 12 14(04 05 06 08) 16 18 1A 20 22 30 32 60 62 6C 6E 70 DF)mswhql(1)mccs_ver(2.1))"
+}
+
+priv fn phys_mon_get_vcp(st: PhysicalMonitorState, code: u8) -> Option<(u32, u32)> {
+    match code {
+        0x10u8 => .Some((st.brightness, 100u32))
+        0x12u8 => .Some((st.contrast, 100u32))
+        0x14u8 => {
+            let v = match st.color_temp {
+                2u32 => 0x04u32
+                3u32 => 0x05u32
+                4u32 => 0x06u32
+                6u32 => 0x08u32
+                _ => 0x05u32
+            }
+            .Some((v, 0x0Bu32))
+        }
+        0x16u8 => .Some((st.rgb_gain[0u64], 100u32))
+        0x18u8 => .Some((st.rgb_gain[1u64], 100u32))
+        0x1Au8 => .Some((st.rgb_gain[2u64], 100u32))
+        0x20u8 => .Some((st.h_pos, 100u32))
+        0x22u8 => .Some((st.h_size, 100u32))
+        0x30u8 => .Some((st.v_pos, 100u32))
+        0x32u8 => .Some((st.v_size, 100u32))
+        0x60u8 => .Some((0x0Fu32, 0x12u32))
+        0x62u8 => .Some((50u32, 100u32))
+        0x6Cu8 => .Some((st.rgb_drive[0u64], 100u32))
+        0x6Eu8 => .Some((st.rgb_drive[1u64], 100u32))
+        0x70u8 => .Some((st.rgb_drive[2u64], 100u32))
+        0xDFu8 => .Some((0x0201u32, 0xFFFFu32))
+        _ => st.vcp_custom.lookup(code)
+    }
+}
+
+priv fn phys_mon_set_vcp(mut st: PhysicalMonitorState, code: u8, val: u32) -> bool {
+    match code {
+        0x10u8 if val <= 100u32 => { st.brightness = val; true }
+        0x12u8 if val <= 100u32 => { st.contrast = val; true }
+        0x14u8 => {
+            match val {
+                0x04u32 => { st.color_temp = MC_COLOR_TEMP_5000K; true }
+                0x05u32 => { st.color_temp = MC_COLOR_TEMP_6500K; true }
+                0x06u32 => { st.color_temp = MC_COLOR_TEMP_7500K; true }
+                0x08u32 => { st.color_temp = MC_COLOR_TEMP_9300K; true }
+                _ => false
+            }
+        }
+        0x16u8 if val <= 100u32 => { st.rgb_gain[0u64] = val; true }
+        0x18u8 if val <= 100u32 => { st.rgb_gain[1u64] = val; true }
+        0x1Au8 if val <= 100u32 => { st.rgb_gain[2u64] = val; true }
+        0x20u8 if val <= 100u32 => { st.h_pos = val; true }
+        0x22u8 if val <= 100u32 => { st.h_size = val; true }
+        0x30u8 if val <= 100u32 => { st.v_pos = val; true }
+        0x32u8 if val <= 100u32 => { st.v_size = val; true }
+        0x6Cu8 if val <= 100u32 => { st.rgb_drive[0u64] = val; true }
+        0x6Eu8 if val <= 100u32 => { st.rgb_drive[1u64] = val; true }
+        0x70u8 if val <= 100u32 => { st.rgb_drive[2u64] = val; true }
+        0x10u8 | 0x12u8 | 0x16u8 | 0x18u8 | 0x1Au8 | 0x20u8 | 0x22u8 | 0x30u8 | 0x32u8 | 0x6Cu8 | 0x6Eu8 | 0x70u8 => false
+        _ => {
+            let mx = if val > 100u32 { val } else { 100u32 }
+            st.vcp_custom.insert(code, (val, mx))
+            true
+        }
+    }
+}
+
+priv fn dxva_set_err(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+    FALSE
+}
+
+priv fn alloc_phys_monitor(mut state: MfCodecs4State, info: DisplayInfo) -> (u64, str) {
+    let h = state.dxva_next_phys_mon
+    state.dxva_next_phys_mon = wrap_add64(h, 0x10u64)
+    let desc = if info.name.is_empty() { "Generic PnP Monitor" } else { info.name.clone() }
+    let rhz = if info.refresh_hz == 0u32 { 1u32 } else { info.refresh_hz }
+    let hpx = if info.height_px == 0u32 { 1u32 } else { info.height_px }
+    let mon = if state.dxva_saved_settings.get_view(info.display_id) is .Some(saved) {
+        if saved.description == desc {
+            let c = clone_phys_mon(saved)
+            c.refresh_hz = rhz
+            c.height_px = hpx
+            move c
+        } else {
+            phys_mon_new(info.display_id, desc, rhz, hpx)
+        }
+    } else {
+        phys_mon_new(info.display_id, desc, rhz, hpx)
+    }
+    state.dxva_monitors.insert(h, move mon)
+    (h, move desc)
+}
+
+priv fn write_phys_monitor(dst: u64, handle: u64, desc: str) needs { port_guest_mem.GuestMemSys } {
+    guest_zero(dst, PHYSICAL_MONITOR_SIZE)
+    guest_wr_u64(dst, handle)
+    let units = win32_rt_base.utf8_to_utf16_units(desc)
+    let n = if units.len() < 127u64 { units.len() } else { 127u64 }
+    for i in 0u64..n {
+        guest_wr_u16(dst + 8u64 + i * 2u64, units[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DeviceManagerObj & VideoProcessorObj COM dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dxva_mgr_add_ref(mut state: MfCodecs4State, idx: u64) -> u32 {
+    state.dxva_mgrs[idx].refs = wrap_add32(state.dxva_mgrs[idx].refs, 1u32)
+    state.dxva_mgrs[idx].refs
+}
+
+priv fn dxva_mgr_release(mut state: MfCodecs4State, idx: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let prev = state.dxva_mgrs[idx].refs
+    if prev <= 1u32 {
+        let base = state.dxva_mgrs[idx].base_va
+        let dev = state.dxva_mgrs[idx].device_va
+        state.dxva_mgrs[idx].alive = false
+        state.dxva_mgrs[idx].refs = 0u32
+        state.dxva_mgrs[idx].device_va = 0u64
+        state.dxva_mgrs[idx].handle_flags.clear()
+        let _ = state.dxva_mgr_by_va.remove(base)
+        free_com_header(mut state, base)
+        if dev != 0u64 { let _ = com_call_release(mut state, dev) }
+        0u32
+    } else {
+        state.dxva_mgrs[idx].refs = prev - 1u32
+        prev - 1u32
+    }
+}
+
+priv fn dxva_mgr_handle_idx(state: MfCodecs4State, idx: u64, h: u64) -> Option<u64> {
+    if h == 0u64 || h > state.dxva_mgrs[idx].handle_flags.len() { return .None }
+    .Some(h - 1u64)
+}
+
+priv fn dxva_svc_qi_inner(mut state: MfCodecs4State, idx: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv, 0u64)
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
+    let base = state.dxva_mgrs[idx].base_va
+    if iid == IID_IDIRECTX_VIDEO_PROCESSOR_SERVICE
+        || iid == IID_IDIRECTX_VIDEO_ACCELERATION_SERVICE
+        || iid == IID_IUNKNOWN
+    {
+        let _ = dxva_mgr_add_ref(mut state, idx)
+        guest_wr_u64(ppv, base + 8u64)
+        S_OK
+    } else if iid == IID_IDIRECTX_VIDEO_DECODER_SERVICE {
+        let _ = dxva_mgr_add_ref(mut state, idx)
+        guest_wr_u64(ppv, base + 16u64)
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+priv fn dxva_mgr_reset_inner(mut state: MfCodecs4State, idx: u64, dev_va: u64, token: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if dev_va == 0u64 || token != state.dxva_mgrs[idx].token { return E_INVALIDARG }
+    let _ = com_call_add_ref(mut state, dev_va)
+    if !state.dxva_mgrs[idx].alive {
+        let _ = com_call_release(mut state, dev_va)
+        return E_INVALIDARG
+    }
+    let prev = state.dxva_mgrs[idx].device_va
+    if prev != 0u64 {
+        for i in 0u64..state.dxva_mgrs[idx].handle_flags.len() {
+            state.dxva_mgrs[idx].handle_flags[i] = state.dxva_mgrs[idx].handle_flags[i] | HANDLE_FLAG_INVALID
+        }
+        state.dxva_mgrs[idx].locking_handle = 0u64
+    }
+    state.dxva_mgrs[idx].device_va = dev_va
+    if prev != 0u64 { let _ = com_call_release(mut state, prev) }
+    S_OK
+}
+
+priv fn dxva_mgr_open_handle_inner(mut state: MfCodecs4State, idx: u64, out_h: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if out_h == 0u64 || !writable(out_h, 8u64) { return E_POINTER }
+    guest_wr_u64(out_h, 0u64)
+    if state.dxva_mgrs[idx].device_va == 0u64 { return DXVA2_E_NOT_INITIALIZED }
+    for i in 0u64..state.dxva_mgrs[idx].handle_flags.len() {
+        if (state.dxva_mgrs[idx].handle_flags[i] & HANDLE_FLAG_OPEN) == 0u32 {
+            state.dxva_mgrs[idx].handle_flags[i] = HANDLE_FLAG_OPEN
+            guest_wr_u64(out_h, i + 1u64)
+            return S_OK
+        }
+    }
+    state.dxva_mgrs[idx].handle_flags.push(HANDLE_FLAG_OPEN)
+    guest_wr_u64(out_h, state.dxva_mgrs[idx].handle_flags.len())
+    S_OK
+}
+
+priv fn dxva_mgr_close_handle_inner(mut state: MfCodecs4State, idx: u64, h: u64) -> i32 {
+    let .Some(hi) = dxva_mgr_handle_idx(state, idx, h) else { return E_HANDLE }
+    if (state.dxva_mgrs[idx].handle_flags[hi] & HANDLE_FLAG_OPEN) == 0u32 { return E_HANDLE }
+    if state.dxva_mgrs[idx].locking_handle == h { state.dxva_mgrs[idx].locking_handle = 0u64 }
+    state.dxva_mgrs[idx].handle_flags[hi] = 0u32
+    S_OK
+}
+
+priv fn dxva_mgr_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    if slot == 0u64 {
+        let ppv = a.r8
+        if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+        guest_wr_u64(ppv, 0u64)
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(this) else { return hr_ret(E_INVALIDARG) }
+        let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IDIRECT3D_DEVICE_MANAGER9 {
+            let _ = dxva_mgr_add_ref(mut state, idx)
+            guest_wr_u64(ppv, this)
+            return hr_ret(S_OK)
+        }
+        return hr_ret(E_NOINTERFACE)
+    }
+    if slot == 1u64 {
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(this) else { return 0u64 }
+        return dxva_mgr_add_ref(mut state, idx).to_u64()
+    }
+    if slot == 2u64 {
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(this) else { return 0u64 }
+        return dxva_mgr_release(mut state, idx).to_u64()
+    }
+    if slot == 4u64 && (a.rdx == 0u64 || !writable(a.rdx, 8u64)) { return hr_ret(E_POINTER) }
+    if slot == 7u64 && (a.r8 == 0u64 || !writable(a.r8, 8u64)) { return hr_ret(E_POINTER) }
+    if slot == 9u64 && (a.r9 == 0u64 || !writable(a.r9, 8u64)) { return hr_ret(E_POINTER) }
+    if slot == 4u64 { guest_wr_u64(a.rdx, 0u64) }
+    if slot == 7u64 { guest_wr_u64(a.r8, 0u64) }
+    if slot == 9u64 { guest_wr_u64(a.r9, 0u64) }
+    let .Some(idx) = state.dxva_mgr_by_va.lookup(this) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        3u64 => hr_ret(dxva_mgr_reset_inner(mut state, idx, a.rdx, low_u32(a.r8)))
+        4u64 => hr_ret(dxva_mgr_open_handle_inner(mut state, idx, a.rdx))
+        5u64 => hr_ret(dxva_mgr_close_handle_inner(mut state, idx, a.rdx))
+        6u64 => {
+            let .Some(hi) = dxva_mgr_handle_idx(state, idx, a.rdx) else { return hr_ret(E_HANDLE) }
+            let fl = state.dxva_mgrs[idx].handle_flags[hi]
+            if (fl & HANDLE_FLAG_INVALID) != 0u32 { hr_ret(DXVA2_E_NEW_VIDEO_DEVICE) }
+            else if (fl & HANDLE_FLAG_OPEN) == 0u32 { hr_ret(E_HANDLE) }
+            else { hr_ret(S_OK) }
+        }
+        7u64 => {
+            let h = a.rdx
+            let pp_dev = a.r8
+            let f_block = low_u32(a.r9)
+            if state.dxva_mgrs[idx].device_va == 0u64 { return hr_ret(DXVA2_E_NOT_INITIALIZED) }
+            let .Some(hi) = dxva_mgr_handle_idx(state, idx, h) else { return hr_ret(E_HANDLE) }
+            let fl = state.dxva_mgrs[idx].handle_flags[hi]
+            if (fl & HANDLE_FLAG_OPEN) == 0u32 { return hr_ret(E_HANDLE) }
+            if (fl & HANDLE_FLAG_INVALID) != 0u32 { return hr_ret(DXVA2_E_NEW_VIDEO_DEVICE) }
+            if state.dxva_mgrs[idx].locking_handle != 0u64 {
+                if f_block == 0u32 { return hr_ret(DXVA2_E_VIDEO_DEVICE_LOCKED) }
+                while state.dxva_mgrs[idx].locking_handle != 0u64 {
+                    if !MfCodecs4Host.dxva2_lock_wait_yield() { return hr_ret(DXVA2_E_VIDEO_DEVICE_LOCKED) }
+                }
+            }
+            let .Some(hi2) = dxva_mgr_handle_idx(state, idx, h) else { return hr_ret(E_HANDLE) }
+            let fl2 = state.dxva_mgrs[idx].handle_flags[hi2]
+            if (fl2 & HANDLE_FLAG_INVALID) != 0u32 { return hr_ret(DXVA2_E_NEW_VIDEO_DEVICE) }
+            if (fl2 & HANDLE_FLAG_OPEN) == 0u32 { return hr_ret(E_HANDLE) }
+            let dev = state.dxva_mgrs[idx].device_va
+            if dev == 0u64 { return hr_ret(DXVA2_E_NOT_INITIALIZED) }
+            state.dxva_mgrs[idx].locking_handle = h
+            let _ = com_call_add_ref(mut state, dev)
+            guest_wr_u64(pp_dev, dev)
+            hr_ret(S_OK)
+        }
+        8u64 => {
+            let h = a.rdx
+            if h == 0u64 || state.dxva_mgrs[idx].locking_handle != h { return hr_ret(E_INVALIDARG) }
+            if dxva_mgr_handle_idx(state, idx, h).is_none() { return hr_ret(E_HANDLE) }
+            state.dxva_mgrs[idx].locking_handle = 0u64
+            hr_ret(S_OK)
+        }
+        9u64 => {
+            let .Some(hi) = dxva_mgr_handle_idx(state, idx, a.rdx) else { return hr_ret(E_HANDLE) }
+            let fl = state.dxva_mgrs[idx].handle_flags[hi]
+            if (fl & HANDLE_FLAG_INVALID) != 0u32 { return hr_ret(DXVA2_E_NEW_VIDEO_DEVICE) }
+            if (fl & HANDLE_FLAG_OPEN) == 0u32 { return hr_ret(E_HANDLE) }
+            hr_ret(dxva_svc_qi_inner(mut state, idx, a.r8, a.r9))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn is_sw_vp_fmt(f: u32) -> bool {
+    f == D3DFMT_A8R8G8B8 || f == D3DFMT_X8R8G8B8 || f == FCC_YUY2
+}
+
+priv fn is_prog_vp_fmt(f: u32) -> bool {
+    is_sw_vp_fmt(f) || f == FCC_NV12
+}
+
+priv fn write_u32_list_cotask(mut state: MfCodecs4State, list: [u32], count_va: u64, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let mem = task_alloc(mut state, list.len() * 4u64)
+    if mem == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..list.len() { guest_wr_u32(mem + i * 4u64, list[i]) }
+    guest_wr_u32(count_va, list.len().to_u32())
+    guest_wr_u64(out_va, mem)
+    S_OK
+}
+
+priv fn dxva_vpsvc_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    let base = if this >= 8u64 { this - 8u64 } else { 0u64 }
+    if slot == 0u64 {
+        let ppv = a.r8
+        if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+        guest_wr_u64(ppv, 0u64)
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(base) else { return hr_ret(E_INVALIDARG) }
+        return hr_ret(dxva_svc_qi_inner(mut state, idx, a.rdx, ppv))
+    }
+    if slot == 1u64 {
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(base) else { return 0u64 }
+        return dxva_mgr_add_ref(mut state, idx).to_u64()
+    }
+    if slot == 2u64 {
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(base) else { return 0u64 }
+        return dxva_mgr_release(mut state, idx).to_u64()
+    }
+    if slot == 4u64 { return hr_ret(E_NOTIMPL) }
+    if slot == 11u64 {
+        let out = a.arg(5u64)
+        if out == 0u64 || !writable(out, 8u64) { return hr_ret(E_POINTER) }
+        guest_wr_u64(out, 0u64)
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(base) else { return hr_ret(E_INVALIDARG) }
+        let dev_g_va = a.rdx
+        let desc_va = a.r8
+        let rt_fmt = low_u32(a.r9)
+        let max_sub = a.u32(4u64)
+        if dev_g_va == 0u64 || desc_va == 0u64 || max_sub >= 16u32
+            || !readable(dev_g_va, 16u64) || !readable(desc_va, DXVA2_VIDEO_DESC_SIZE)
+        {
+            return hr_ret(E_INVALIDARG)
+        }
+        if !ensure_vtables(mut state) { return hr_ret(E_OUTOFMEMORY) }
+        let vp_va = alloc_com_header(mut state, [state.vtables.dxva_vp])
+        if vp_va == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+        let _ = dxva_mgr_add_ref(mut state, idx)
+        let vidx = state.dxva_vps.len()
+        state.dxva_vps.push(DxvaVpEntry {
+            alive: true
+            base_va: vp_va
+            refs: 1u32
+            service_va: this
+            device: guest_read_guid_raw(dev_g_va)
+            desc: read_video_desc(desc_va)
+            rt_format: rt_fmt
+            max_substreams: max_sub
+        })
+        state.dxva_vp_by_va.insert(vp_va, vidx)
+        guest_wr_u64(out, vp_va)
+        return hr_ret(S_OK)
+    }
+    let .Some(idx) = state.dxva_mgr_by_va.lookup(base) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        3u64 => {
+            let back = low_u32(a.r9)
+            let surfs = a.arg(8u64)
+            if surfs == 0u64 || back == std.u32.MAX { return hr_ret(E_INVALIDARG) }
+            if state.dxva_mgrs[idx].device_va == 0u64 { return hr_ret(DXVA2_E_NOT_INITIALIZED) }
+            let total = back.to_u64() + 1u64
+            if writable(surfs, total * 8u64) {
+                for i in 0u64..total { guest_wr_u64(surfs + i * 8u64, 0u64) }
+            }
+            hr_ret(E_NOTIMPL)
+        }
+        5u64 => {
+            let desc_va = a.rdx
+            let cnt_va = a.r8
+            let gs_va = a.r9
+            if desc_va == 0u64 || cnt_va == 0u64 || gs_va == 0u64
+                || !readable(desc_va, DXVA2_VIDEO_DESC_SIZE)
+                || !writable(cnt_va, 4u64) || !writable(gs_va, 8u64)
+            {
+                return hr_ret(E_INVALIDARG)
+            }
+            guest_wr_u32(cnt_va, 0u32)
+            guest_wr_u64(gs_va, 0u64)
+            let fmt = read_video_desc(desc_va).format
+            let matched: Vec<port_bytes.Guid> = []
+            if is_prog_vp_fmt(fmt) { matched.push(DXVA2_VIDEO_PROC_PROGRESSIVE_DEVICE) }
+            if is_sw_vp_fmt(fmt) { matched.push(DXVA2_VIDEO_PROC_SOFTWARE_DEVICE) }
+            if matched.is_empty() { return hr_ret(E_FAIL) }
+            let mem = task_alloc(mut state, matched.len() * 16u64)
+            if mem == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            for i in 0u64..matched.len() { guest_write_guid_raw(mem + i * 16u64, matched[i]) }
+            guest_wr_u32(cnt_va, matched.len().to_u32())
+            guest_wr_u64(gs_va, mem)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            let dg = a.rdx
+            let dv = a.r8
+            let cv = a.r9
+            let fv = a.arg(4u64)
+            if dg == 0u64 || dv == 0u64 || cv == 0u64 || fv == 0u64
+                || !readable(dg, 16u64) || !readable(dv, DXVA2_VIDEO_DESC_SIZE)
+                || !writable(cv, 4u64) || !writable(fv, 8u64)
+            {
+                return hr_ret(E_INVALIDARG)
+            }
+            guest_wr_u32(cv, 0u32)
+            guest_wr_u64(fv, 0u64)
+            let dev = guest_read_guid_raw(dg)
+            let fmt = read_video_desc(dv).format
+            if dev == DXVA2_VIDEO_PROC_SOFTWARE_DEVICE {
+                if !is_sw_vp_fmt(fmt) { return hr_ret(E_FAIL) }
+                hr_ret(write_u32_list_cotask(mut state, [D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8], cv, fv))
+            } else if dev == DXVA2_VIDEO_PROC_PROGRESSIVE_DEVICE {
+                if !is_prog_vp_fmt(fmt) { return hr_ret(E_FAIL) }
+                hr_ret(write_u32_list_cotask(mut state, [D3DFMT_X8R8G8B8, FCC_NV12], cv, fv))
+            } else {
+                hr_ret(E_NOTIMPL)
+            }
+        }
+        7u64 => {
+            let dg = a.rdx
+            let dv = a.r8
+            let cv = a.arg(4u64)
+            let fv = a.arg(5u64)
+            if dg == 0u64 || dv == 0u64 || cv == 0u64 || fv == 0u64
+                || !writable(cv, 4u64) || !writable(fv, 8u64)
+            {
+                return hr_ret(E_INVALIDARG)
+            }
+            hr_ret(write_u32_list_cotask(mut state, [D3DFMT_A8R8G8B8, D3DFMT_A8P8], cv, fv))
+        }
+        8u64 => {
+            let dg = a.rdx
+            let caps = a.arg(4u64)
+            if dg == 0u64 || caps == 0u64 || !readable(dg, 16u64) || !writable(caps, DXVA2_VP_CAPS_SIZE) {
+                return hr_ret(E_INVALIDARG)
+            }
+            let dev = guest_read_guid_raw(dg)
+            if dev == DXVA2_VIDEO_PROC_SOFTWARE_DEVICE {
+                write_vp_caps(caps, true)
+                hr_ret(S_OK)
+            } else if dev == DXVA2_VIDEO_PROC_PROGRESSIVE_DEVICE {
+                write_vp_caps(caps, false)
+                hr_ret(S_OK)
+            } else {
+                hr_ret(E_NOTIMPL)
+            }
+        }
+        9u64 => {
+            let rng = a.arg(5u64)
+            if a.rdx == 0u64 || rng == 0u64 || !writable(rng, DXVA2_VALUE_RANGE_SIZE) { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_procamp_range(a.u32(4u64), rng))
+        }
+        10u64 => {
+            let rng = a.arg(5u64)
+            if a.rdx == 0u64 || rng == 0u64 || !writable(rng, DXVA2_VALUE_RANGE_SIZE) { return hr_ret(E_INVALIDARG) }
+            hr_ret(write_filter_range(a.u32(4u64), rng))
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dxva_vdsvc_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    let base = if this >= 16u64 { this - 16u64 } else { 0u64 }
+    if slot == 0u64 {
+        let ppv = a.r8
+        if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+        guest_wr_u64(ppv, 0u64)
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(base) else { return hr_ret(E_INVALIDARG) }
+        return hr_ret(dxva_svc_qi_inner(mut state, idx, a.rdx, ppv))
+    }
+    if slot == 1u64 {
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(base) else { return 0u64 }
+        return dxva_mgr_add_ref(mut state, idx).to_u64()
+    }
+    if slot == 2u64 {
+        let .Some(idx) = state.dxva_mgr_by_va.lookup(base) else { return 0u64 }
+        return dxva_mgr_release(mut state, idx).to_u64()
+    }
+    if slot == 3u64 { return hr_ret(E_NOTIMPL) }
+    if slot == 7u64 {
+        write_null_out(a.arg(6u64))
+        return hr_ret(E_NOTIMPL)
+    }
+    if !state.dxva_mgr_by_va.contains(base) { return hr_ret(E_INVALIDARG) }
+    match slot {
+        4u64 => {
+            let cv = a.rdx
+            let gv = a.r8
+            if cv == 0u64 || gv == 0u64 || !writable(cv, 4u64) || !writable(gv, 8u64) { return hr_ret(E_INVALIDARG) }
+            let list: [port_bytes.Guid; 3] = [DXVA2_MODE_H264_E, DXVA2_MODE_HEVC_VLD_MAIN, DXVA2_MODE_VP9_VLD_PROFILE0]
+            let mem = task_alloc(mut state, 48u64)
+            if mem == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            for i in 0u64..3u64 { guest_write_guid_raw(mem + i * 16u64, list[i]) }
+            guest_wr_u32(cv, 3u32)
+            guest_wr_u64(gv, mem)
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let cv = a.r8
+            let fv = a.r9
+            if a.rdx == 0u64 || cv == 0u64 || fv == 0u64 || !writable(cv, 4u64) || !writable(fv, 8u64) {
+                return hr_ret(E_INVALIDARG)
+            }
+            hr_ret(write_u32_list_cotask(mut state, [FCC_NV12], cv, fv))
+        }
+        6u64 => {
+            let cv = a.arg(4u64)
+            let cfgv = a.arg(5u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || cv == 0u64 || cfgv == 0u64
+                || !writable(cv, 4u64) || !writable(cfgv, 8u64)
+            {
+                return hr_ret(E_INVALIDARG)
+            }
+            let mem = task_alloc(mut state, DXVA2_CONFIG_DECODE_SIZE)
+            if mem == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            guest_zero(mem, DXVA2_CONFIG_DECODE_SIZE)
+            guest_write_guid_raw(mem, DXVA2_NO_ENCRYPT)
+            guest_write_guid_raw(mem + 16u64, DXVA2_NO_ENCRYPT)
+            guest_write_guid_raw(mem + 32u64, DXVA2_NO_ENCRYPT)
+            guest_wr_u32(mem + 48u64, 2u32)
+            guest_wr_u16(mem + 96u64, 4u16)
+            guest_wr_u32(cv, 1u32)
+            guest_wr_u64(cfgv, mem)
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dxva_vp_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    if slot == 0u64 {
+        let ppv = a.r8
+        if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+        guest_wr_u64(ppv, 0u64)
+        let .Some(idx) = state.dxva_vp_by_va.lookup(this) else { return hr_ret(E_INVALIDARG) }
+        let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IDIRECTX_VIDEO_PROCESSOR {
+            state.dxva_vps[idx].refs = wrap_add32(state.dxva_vps[idx].refs, 1u32)
+            guest_wr_u64(ppv, this)
+            return hr_ret(S_OK)
+        }
+        return hr_ret(E_NOINTERFACE)
+    }
+    if slot == 1u64 {
+        let .Some(idx) = state.dxva_vp_by_va.lookup(this) else { return 0u64 }
+        state.dxva_vps[idx].refs = wrap_add32(state.dxva_vps[idx].refs, 1u32)
+        return state.dxva_vps[idx].refs.to_u64()
+    }
+    if slot == 2u64 {
+        let .Some(idx) = state.dxva_vp_by_va.lookup(this) else { return 0u64 }
+        let prev = state.dxva_vps[idx].refs
+        if prev <= 1u32 {
+            let svc = state.dxva_vps[idx].service_va
+            state.dxva_vps[idx].alive = false
+            state.dxva_vps[idx].refs = 0u32
+            let _ = state.dxva_vp_by_va.remove(this)
+            free_com_header(mut state, this)
+            if svc != 0u64 { let _ = com_call_release(mut state, svc) }
+            return 0u64
+        }
+        state.dxva_vps[idx].refs = prev - 1u32
+        return (prev - 1u32).to_u64()
+    }
+    if slot == 3u64 {
+        if a.rdx == 0u64 || !writable(a.rdx, 8u64) { return hr_ret(E_POINTER) }
+        guest_wr_u64(a.rdx, 0u64)
+        let .Some(idx) = state.dxva_vp_by_va.lookup(this) else { return hr_ret(E_INVALIDARG) }
+        let svc = state.dxva_vps[idx].service_va
+        let _ = com_call_add_ref(mut state, svc)
+        guest_wr_u64(a.rdx, svc)
+        return hr_ret(S_OK)
+    }
+    if slot == 5u64 && (a.rdx == 0u64 || !writable(a.rdx, DXVA2_VP_CAPS_SIZE)) { return hr_ret(E_POINTER) }
+    if (slot == 6u64 || slot == 7u64) && (a.r8 == 0u64 || !writable(a.r8, DXVA2_VALUE_RANGE_SIZE)) { return hr_ret(E_POINTER) }
+    let .Some(idx) = state.dxva_vp_by_va.lookup(this) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        4u64 => {
+            let dg = a.rdx
+            let dv = a.r8
+            let rv = a.r9
+            let mv = a.arg(4u64)
+            if dg == 0u64 && dv == 0u64 && rv == 0u64 && mv == 0u64 { return hr_ret(E_INVALIDARG) }
+            if dg != 0u64 && writable(dg, 16u64) { guest_write_guid_raw(dg, state.dxva_vps[idx].device) }
+            if dv != 0u64 && writable(dv, DXVA2_VIDEO_DESC_SIZE) { write_video_desc(dv, state.dxva_vps[idx].desc) }
+            if rv != 0u64 && writable(rv, 4u64) { guest_wr_u32(rv, state.dxva_vps[idx].rt_format) }
+            if mv != 0u64 && writable(mv, 4u64) { guest_wr_u32(mv, state.dxva_vps[idx].max_substreams) }
+            hr_ret(S_OK)
+        }
+        5u64 => {
+            let dev = state.dxva_vps[idx].device
+            if dev == DXVA2_VIDEO_PROC_SOFTWARE_DEVICE { write_vp_caps(a.rdx, true); hr_ret(S_OK) }
+            else if dev == DXVA2_VIDEO_PROC_PROGRESSIVE_DEVICE { write_vp_caps(a.rdx, false); hr_ret(S_OK) }
+            else { hr_ret(E_FAIL) }
+        }
+        6u64 => hr_ret(write_procamp_range(low_u32(a.rdx), a.r8))
+        7u64 => hr_ret(write_filter_range(low_u32(a.rdx), a.r8))
+        8u64 => {
+            let cnt = a.u32(4u64)
+            if a.rdx == 0u64 || a.r8 == 0u64 || (cnt > 0u32 && a.r9 == 0u64) { hr_ret(E_INVALIDARG) }
+            else { hr_ret(S_OK) }
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unregistered parity helpers for the 12 `win32_gdiplus`-owned exports
+// ---------------------------------------------------------------------------
+
+pub fn dxva2_create_device_manager9(mut state: MfCodecs4State, reset_token_va: u64, mgr_out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if mgr_out_va == 0u64 || reset_token_va == 0u64
+        || !writable(mgr_out_va, 8u64) || !writable(reset_token_va, 4u64)
+    {
+        return E_POINTER
+    }
+    guest_wr_u64(mgr_out_va, 0u64)
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let base = alloc_com_header(mut state, [state.vtables.dxva_mgr, state.vtables.dxva_vpsvc, state.vtables.dxva_vdsvc])
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let token = state.dxva_next_reset_token
+    state.dxva_next_reset_token = wrap_add32(token, 1u32)
+    let idx = state.dxva_mgrs.len()
+    state.dxva_mgrs.push(DxvaMgrEntry {
+        alive: true, base_va: base, refs: 1u32, token, device_va: 0u64,
+        handle_flags: [], locking_handle: 0u64
+    })
+    state.dxva_mgr_by_va.insert(base, idx)
+    guest_wr_u32(reset_token_va, token)
+    guest_wr_u64(mgr_out_va, base)
+    S_OK
+}
+
+pub fn dxva2_create_video_service(mut state: MfCodecs4State, dev_va: u64, riid_va: u64, pp_svc: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if pp_svc == 0u64 || !writable(pp_svc, 8u64) { return E_POINTER }
+    guest_wr_u64(pp_svc, 0u64)
+    if dev_va == 0u64 || riid_va == 0u64 { return E_INVALIDARG }
+    let sc = priv_alloc_zero(mut state, 24u64)
+    if sc == 0u64 { return E_OUTOFMEMORY }
+    let hr = dxva2_create_device_manager9(mut state, sc, sc + 8u64)
+    if hr < 0i32 { priv_free(mut state, sc); return hr }
+    let tok = guest_rd_u32(sc)
+    let mgr = guest_rd_u64_raw(sc + 8u64)
+    let .Some(idx) = state.dxva_mgr_by_va.lookup(mgr) else { priv_free(mut state, sc); return E_FAIL }
+    let hr2 = dxva_mgr_reset_inner(mut state, idx, dev_va, tok)
+    if hr2 < 0i32 { let _ = dxva_mgr_release(mut state, idx); priv_free(mut state, sc); return hr2 }
+    let hr3 = dxva_mgr_open_handle_inner(mut state, idx, sc + 16u64)
+    if hr3 < 0i32 { let _ = dxva_mgr_release(mut state, idx); priv_free(mut state, sc); return hr3 }
+    let h_dev = guest_rd_u64_raw(sc + 16u64)
+    priv_free(mut state, sc)
+    let hr4 = dxva_svc_qi_inner(mut state, idx, riid_va, pp_svc)
+    let _ = dxva_mgr_close_handle_inner(mut state, idx, h_dev)
+    let _ = dxva_mgr_release(mut state, idx)
+    hr4
+}
+
+pub fn dxva2_get_num_physical_monitors_from_hmonitor(hmonitor: u64, num_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if num_va == 0u64 || !writable(num_va, 4u64) { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    if hmonitor == 0u64 || MfCodecs4Host.dxva2_lookup_display(hmonitor).is_none() {
+        return dxva_set_err(ERROR_INVALID_HANDLE)
+    }
+    guest_wr_u32(num_va, 1u32)
+    TRUE
+}
+
+pub fn dxva2_get_physical_monitors_from_hmonitor(mut state: MfCodecs4State, hmonitor: u64, arr_sz: u32, arr_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if arr_va == 0u64 || arr_sz < 1u32 || !writable(arr_va, PHYSICAL_MONITOR_SIZE) {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    let info_opt: Option<DisplayInfo> = if hmonitor == 0u64 { .None } else { MfCodecs4Host.dxva2_lookup_display(hmonitor) }
+    let .Some(info) = info_opt else {
+        return dxva_set_err(ERROR_INVALID_HANDLE)
+    }
+    let (h, desc) = alloc_phys_monitor(mut state, info)
+    write_phys_monitor(arr_va, h, desc)
+    TRUE
+}
+
+pub fn dxva2_destroy_physical_monitor(mut state: MfCodecs4State, hmon: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if hmon == 0u64 { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    if state.dxva_monitors.remove(hmon).is_some() { TRUE } else { dxva_set_err(ERROR_INVALID_HANDLE) }
+}
+
+pub fn dxva2_destroy_physical_monitors(mut state: MfCodecs4State, arr_sz: u32, arr_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if arr_va == 0u64 || arr_sz == 0u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let ok = true
+    for i in 0u64..arr_sz.to_u64() {
+        let p = arr_va + i * PHYSICAL_MONITOR_SIZE
+        if !readable(p, 8u64) || dxva2_destroy_physical_monitor(mut state, guest_rd_u64_raw(p)) == FALSE {
+            ok = false
+        }
+    }
+    if ok { TRUE } else { FALSE }
+}
+
+pub fn dxva2_get_monitor_capabilities(state: MfCodecs4State, hmon: u64, caps_va: u64, ct_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if caps_va == 0u64 || ct_va == 0u64 || !writable(caps_va, 4u64) || !writable(ct_va, 4u64) {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    if !state.dxva_monitors.contains(hmon) { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    guest_wr_u32(caps_va, MC_ALL_CAPS)
+    guest_wr_u32(ct_va, MC_ALL_COLOR_TEMPS)
+    TRUE
+}
+
+pub fn dxva2_get_monitor_brightness(state: MfCodecs4State, hmon: u64, min_va: u64, cur_va: u64, max_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if min_va == 0u64 || cur_va == 0u64 || max_va == 0u64
+        || !writable(min_va, 4u64) || !writable(cur_va, 4u64) || !writable(max_va, 4u64)
+    {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    guest_wr_u32(min_va, 0u32)
+    guest_wr_u32(cur_va, st.brightness)
+    guest_wr_u32(max_va, 100u32)
+    TRUE
+}
+
+pub fn dxva2_set_monitor_brightness(mut state: MfCodecs4State, hmon: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if val > 100u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    st.brightness = val
+    state.dxva_monitors.insert(hmon, move st)
+    TRUE
+}
+
+pub fn dxva2_get_monitor_contrast(state: MfCodecs4State, hmon: u64, min_va: u64, cur_va: u64, max_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if min_va == 0u64 || cur_va == 0u64 || max_va == 0u64
+        || !writable(min_va, 4u64) || !writable(cur_va, 4u64) || !writable(max_va, 4u64)
+    {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    guest_wr_u32(min_va, 0u32)
+    guest_wr_u32(cur_va, st.contrast)
+    guest_wr_u32(max_va, 100u32)
+    TRUE
+}
+
+pub fn dxva2_set_monitor_contrast(mut state: MfCodecs4State, hmon: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if val > 100u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    st.contrast = val
+    state.dxva_monitors.insert(hmon, move st)
+    TRUE
+}
+
+pub fn dxva2_get_monitor_technology_type(state: MfCodecs4State, hmon: u64, tech_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if tech_va == 0u64 || !writable(tech_va, 4u64) { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    if !state.dxva_monitors.contains(hmon) { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    guest_wr_u32(tech_va, MC_THIN_FILM_TRANSISTOR)
+    TRUE
+}
+
+// ---------------------------------------------------------------------------
+// 25 Registered `dxva2.dll` exports (`ids 31..56`)
+// ---------------------------------------------------------------------------
+
+priv fn dxva2_hd_create_device(dev_out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    write_null_out(dev_out_va)
+    E_NOTIMPL
+}
+
+priv fn dxva2_opm_get_video_outputs(num_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if num_va != 0u64 && writable(num_va, 4u64) { guest_wr_u32(num_va, 0u32) }
+    write_null_out(out_va)
+    E_NOTIMPL
+}
+
+priv fn dxva2_get_num_physical_monitors_from_d3d9(dev_va: u64, num_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if num_va == 0u64 || !writable(num_va, 4u64) { return E_POINTER }
+    if dev_va == 0u64 { return E_INVALIDARG }
+    guest_wr_u32(num_va, 1u32)
+    S_OK
+}
+
+priv fn dxva2_get_physical_monitors_from_d3d9(mut state: MfCodecs4State, dev_va: u64, arr_sz: u32, arr_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if arr_va == 0u64 || dev_va == 0u64 || arr_sz < 1u32 || !writable(arr_va, PHYSICAL_MONITOR_SIZE) {
+        return E_INVALIDARG
+    }
+    let .Some(info) = MfCodecs4Host.dxva2_primary_display() else { return E_FAIL }
+    let (h, desc) = alloc_phys_monitor(mut state, info)
+    write_phys_monitor(arr_va, h, desc)
+    S_OK
+}
+
+priv fn dxva2_get_monitor_color_temperature(state: MfCodecs4State, hmon: u64, temp_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if temp_va == 0u64 || !writable(temp_va, 4u64) { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    guest_wr_u32(temp_va, st.color_temp)
+    TRUE
+}
+
+priv fn dxva2_set_monitor_color_temperature(mut state: MfCodecs4State, hmon: u64, temp: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if temp != MC_COLOR_TEMP_5000K && temp != MC_COLOR_TEMP_6500K
+        && temp != MC_COLOR_TEMP_7500K && temp != MC_COLOR_TEMP_9300K
+    {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    st.color_temp = temp
+    state.dxva_monitors.insert(hmon, move st)
+    TRUE
+}
+
+priv fn dxva2_write_range_0_100(min_va: u64, cur_va: u64, max_va: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(min_va, 0u32)
+    guest_wr_u32(cur_va, val)
+    guest_wr_u32(max_va, 100u32)
+    TRUE
+}
+
+priv fn dxva2_get_monitor_display_area_position(state: MfCodecs4State, hmon: u64, kind: u32, min_va: u64, cur_va: u64, max_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if min_va == 0u64 || cur_va == 0u64 || max_va == 0u64
+        || !writable(min_va, 4u64) || !writable(cur_va, 4u64) || !writable(max_va, 4u64)
+    {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    let v = match kind {
+        0u32 => st.h_pos
+        1u32 => st.v_pos
+        _ => return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    dxva2_write_range_0_100(min_va, cur_va, max_va, v)
+}
+
+priv fn dxva2_set_monitor_display_area_position(mut state: MfCodecs4State, hmon: u64, kind: u32, pos: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if pos > 100u32 || kind > 1u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    if kind == 0u32 { st.h_pos = pos } else { st.v_pos = pos }
+    state.dxva_monitors.insert(hmon, move st)
+    TRUE
+}
+
+priv fn dxva2_get_monitor_display_area_size(state: MfCodecs4State, hmon: u64, kind: u32, min_va: u64, cur_va: u64, max_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if min_va == 0u64 || cur_va == 0u64 || max_va == 0u64
+        || !writable(min_va, 4u64) || !writable(cur_va, 4u64) || !writable(max_va, 4u64)
+    {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    let v = match kind {
+        0u32 => st.h_size
+        1u32 => st.v_size
+        _ => return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    dxva2_write_range_0_100(min_va, cur_va, max_va, v)
+}
+
+priv fn dxva2_set_monitor_display_area_size(mut state: MfCodecs4State, hmon: u64, kind: u32, sz: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if sz > 100u32 || kind > 1u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    if kind == 0u32 { st.h_size = sz } else { st.v_size = sz }
+    state.dxva_monitors.insert(hmon, move st)
+    TRUE
+}
+
+priv fn dxva2_get_monitor_rgb_drive(state: MfCodecs4State, hmon: u64, kind: u32, min_va: u64, cur_va: u64, max_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if min_va == 0u64 || cur_va == 0u64 || max_va == 0u64
+        || !writable(min_va, 4u64) || !writable(cur_va, 4u64) || !writable(max_va, 4u64)
+    {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    if kind > 2u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    dxva2_write_range_0_100(min_va, cur_va, max_va, st.rgb_drive[kind.to_u64()])
+}
+
+priv fn dxva2_set_monitor_rgb_drive(mut state: MfCodecs4State, hmon: u64, kind: u32, val: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if val > 100u32 || kind > 2u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    st.rgb_drive[kind.to_u64()] = val
+    state.dxva_monitors.insert(hmon, move st)
+    TRUE
+}
+
+priv fn dxva2_get_monitor_rgb_gain(state: MfCodecs4State, hmon: u64, kind: u32, min_va: u64, cur_va: u64, max_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if min_va == 0u64 || cur_va == 0u64 || max_va == 0u64
+        || !writable(min_va, 4u64) || !writable(cur_va, 4u64) || !writable(max_va, 4u64)
+    {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    if kind > 2u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    dxva2_write_range_0_100(min_va, cur_va, max_va, st.rgb_gain[kind.to_u64()])
+}
+
+priv fn dxva2_set_monitor_rgb_gain(mut state: MfCodecs4State, hmon: u64, kind: u32, val: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if val > 100u32 || kind > 2u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    st.rgb_gain[kind.to_u64()] = val
+    state.dxva_monitors.insert(hmon, move st)
+    TRUE
+}
+
+priv fn dxva2_get_timing_report(state: MfCodecs4State, hmon: u64, report_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if report_va == 0u64 || !writable(report_va, MC_TIMING_REPORT_SIZE) {
+        return dxva_set_err(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    let v_hz = st.refresh_hz
+    let h_hz = sat_mul32(sat_mul32(v_hz, st.height_px), 105u32) / 100u32
+    guest_wr_u32(report_va, h_hz)
+    guest_wr_u32(report_va + 4u64, v_hz)
+    guest_wr_u8(report_va + 8u64, 0x03u8)
+    TRUE
+}
+
+priv fn dxva2_get_vcp_feature(state: MfCodecs4State, hmon: u64, code: u8, pvct: u64, cur_va: u64, max_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    let .Some((cur, max)) = phys_mon_get_vcp(st, code) else { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    if pvct != 0u64 && writable(pvct, 4u64) { guest_wr_u32(pvct, MC_SET_PARAMETER) }
+    if cur_va != 0u64 && writable(cur_va, 4u64) { guest_wr_u32(cur_va, cur) }
+    if max_va != 0u64 && writable(max_va, 4u64) { guest_wr_u32(max_va, max) }
+    TRUE
+}
+
+priv fn dxva2_set_vcp_feature(mut state: MfCodecs4State, hmon: u64, code: u8, val: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    let ok = phys_mon_set_vcp(mut st, code, val)
+    state.dxva_monitors.insert(hmon, move st)
+    if ok { TRUE } else { dxva_set_err(ERROR_INVALID_PARAMETER) }
+}
+
+priv fn dxva2_get_capabilities_string_length(state: MfCodecs4State, hmon: u64, len_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if len_va == 0u64 || !writable(len_va, 4u64) { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    let s = phys_mon_caps_string(st.description)
+    guest_wr_u32(len_va, (s.len() + 1u64).to_u32())
+    TRUE
+}
+
+priv fn dxva2_capabilities_request_and_reply(state: MfCodecs4State, hmon: u64, buf_va: u64, len: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if buf_va == 0u64 || len == 0u32 { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    let s = phys_mon_caps_string(st.description)
+    let needed = s.len() + 1u64
+    if len.to_u64() < needed { return dxva_set_err(ERROR_INSUFFICIENT_BUFFER) }
+    if !writable(buf_va, needed) { return dxva_set_err(ERROR_INVALID_PARAMETER) }
+    for i in 0u64..s.len() { guest_wr_u8(buf_va + i, s.byte(i)) }
+    guest_wr_u8(buf_va + s.len(), 0u8)
+    TRUE
+}
+
+priv fn dxva2_restore_factory_color_defaults(mut state: MfCodecs4State, hmon: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    st.brightness = 75u32
+    st.contrast = 50u32
+    st.color_temp = MC_COLOR_TEMP_6500K
+    st.rgb_gain = [50u32, 50u32, 50u32]
+    st.rgb_drive = [50u32, 50u32, 50u32]
+    state.dxva_monitors.insert(hmon, move st)
+    TRUE
+}
+
+priv fn dxva2_restore_factory_defaults(mut state: MfCodecs4State, hmon: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(st) = state.dxva_monitors.remove(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    st.brightness = 75u32
+    st.contrast = 50u32
+    st.color_temp = MC_COLOR_TEMP_6500K
+    st.rgb_gain = [50u32, 50u32, 50u32]
+    st.rgb_drive = [50u32, 50u32, 50u32]
+    st.h_pos = 50u32
+    st.v_pos = 50u32
+    st.h_size = 50u32
+    st.v_size = 50u32
+    state.dxva_monitors.insert(hmon, move st)
+    TRUE
+}
+
+priv fn dxva2_save_current_monitor_settings(mut state: MfCodecs4State, hmon: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(st) = state.dxva_monitors.get_view(hmon) else { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    let did = st.display_id
+    let snap = clone_phys_mon(st)
+    state.dxva_saved_settings.insert(did, move snap)
+    TRUE
+}
+
+priv fn dxva2_degauss_monitor(state: MfCodecs4State, hmon: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.dxva_monitors.contains(hmon) { return dxva_set_err(ERROR_INVALID_HANDLE) }
+    dxva_set_err(ERROR_NOT_SUPPORTED)
+}

@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/msvdsp.rs (Wine 11.23 dlls/msvdsp/,
+// LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// `msvdsp.dll`: Windows Media Video DSP Objects (`CLSID_CFrameRateConvertDmo`
+/// and `CLSID_CColorControlDmo`) implementing multi-interface `IMediaObject`,
+/// `IMFTransform`, and `IPropertyStore` with canonical `IUnknown` identity,
+/// BT.601 YCbCr brightness/contrast/hue/saturation processing, and exact
+/// rational frame-rate conversion.
+namespace win32_t3_mf_codecs_4
+
+priv const COLOR_PROP_FMTID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x174FB0ECu32, data2: 0x2635u16, data3: 0x45E1u16
+    data4: [0x87u8, 0x66u8, 0x1Fu8, 0x0Du8, 0x0Fu8, 0x32u8, 0xE0u8, 0x78u8]
+}
+pub const MFPKEY_COLOR_BRIGHTNESS: PropertyKey = PropertyKey { fmtid: COLOR_PROP_FMTID, pid: 1u32 }
+pub const MFPKEY_COLOR_CONTRAST: PropertyKey = PropertyKey { fmtid: COLOR_PROP_FMTID, pid: 2u32 }
+pub const MFPKEY_COLOR_HUE: PropertyKey = PropertyKey { fmtid: COLOR_PROP_FMTID, pid: 3u32 }
+pub const MFPKEY_COLOR_SATURATION: PropertyKey = PropertyKey { fmtid: COLOR_PROP_FMTID, pid: 4u32 }
+
+priv const VT_R4: u16 = 4u16
+priv const VT_R8: u16 = 5u16
+priv const DSP_KIND_FRC: u32 = 0u32
+priv const DSP_KIND_COLOR: u32 = 1u32
+
+priv struct DspQueuedFrame {
+    data: Vec<u8>
+    flags: u32
+    timestamp: Option<i64>
+    duration: Option<i64>
+}
+
+priv struct VideoDspEntry {
+    alive: bool
+    base_va: u64
+    refs: u32
+    kind: u32
+    input: Option<VideoStreamSpec>
+    output: Option<VideoStreamSpec>
+    out_queue: Vec<DspQueuedFrame>
+    out_head: u64
+    out_base_ts: Option<i64>
+    out_frame_index: u64
+    props: Map<PropertyKey, PropVariantRaw>
+}
+
+@derive(Copy, Eq)
+priv struct DspCfEntry {
+    refs: u32
+    kind: u32
+}
+
+priv fn dsp_prop_as_f32(pv: PropVariantRaw) -> Option<f32> {
+    if pv.vt == VT_R4 {
+        let v = std.f32.from_bits(low_u32(pv.val1))
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    if pv.vt == VT_R8 {
+        let d = std.f64.from_bits(pv.val1)
+        if !std.f64.is_finite(d) { return .None }
+        let v = d.to_f32()
+        return if std.f32.is_finite(v) { .Some(v) } else { .None }
+    }
+    .None
+}
+
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn apply_color_control_rgba(mut rgba: [u8], br: f32, ct: f32, sa: f32, hue_deg: f32) {
+    if br == 0.0f32 && ct == 0.0f32 && sa == 0.0f32 && hue_deg == 0.0f32 { return }
+    let c_gain = clamp_f32(1.0f32 + ct, 0.0f32, 4.0f32)
+    let s_gain = clamp_f32(1.0f32 + sa, 0.0f32, 4.0f32)
+    let rad = hue_deg * std.f32.PI / 180.0f32
+    let (sin_h, cos_h) = std.f32.sin_cos(rad)
+    let b_off = br * 255.0f32
+    let do_chroma = s_gain != 1.0f32 || hue_deg != 0.0f32
+    let n = rgba.len() / 4u64
+    for i in 0u64..n {
+        let o = i * 4u64
+        let r = (rgba[o].to_f32() - 128.0f32) * c_gain + 128.0f32 + b_off
+        let g = (rgba[o + 1u64].to_f32() - 128.0f32) * c_gain + 128.0f32 + b_off
+        let b = (rgba[o + 2u64].to_f32() - 128.0f32) * c_gain + 128.0f32 + b_off
+        if do_chroma {
+            let y = 0.299f32 * r + 0.587f32 * g + 0.114f32 * b
+            let u = -0.168736f32 * r - 0.331264f32 * g + 0.5f32 * b
+            let v = 0.5f32 * r - 0.418688f32 * g - 0.081312f32 * b
+            let u2 = (u * cos_h - v * sin_h) * s_gain
+            let v2 = (u * sin_h + v * cos_h) * s_gain
+            r = y + 1.402f32 * v2
+            g = y - 0.344136f32 * u2 - 0.714136f32 * v2
+            b = y + 1.772f32 * u2
+        }
+        rgba[o] = clamp_f32(std.f32.round(r), 0.0f32, 255.0f32).to_u8()
+        rgba[o + 1u64] = clamp_f32(std.f32.round(g), 0.0f32, 255.0f32).to_u8()
+        rgba[o + 2u64] = clamp_f32(std.f32.round(b), 0.0f32, 255.0f32).to_u8()
+    }
+}
+
+priv fn parse_frame_rate(fr: u64) -> (u64, u64) {
+    let num = fr >> 32u64
+    let den = fr & 0xFFFF_FFFFu64
+    if num > 0u64 && den > 0u64 { (num, den) } else { (30u64, 1u64) }
+}
+
+priv fn frame_duration_hns(fr: u64) -> i64 {
+    let (num, den) = parse_frame_rate(fr)
+    let q = mul_div_round_u64(MF_TICKS_PER_SECOND, den, num) ?? std.i64.MAX.cast_unsigned()
+    let capped = if q == 0u64 { 1u64 } else if q > std.i64.MAX.cast_unsigned() { std.i64.MAX.cast_unsigned() } else { q }
+    capped.cast_signed()
+}
+
+priv fn frame_timestamp_hns(base_ts: i64, frame_index: u64, fr: u64) -> i64 {
+    let (num, den) = parse_frame_rate(fr)
+    // den is 32-bit, so 10_000_000 * den fits comfortably in u64 (<= 4.3e16).
+    let q = mul_div_round_u64(frame_index, MF_TICKS_PER_SECOND * den, num) ?? std.i64.MAX.cast_unsigned()
+    let off = if q > std.i64.MAX.cast_unsigned() { std.i64.MAX } else { q.cast_signed() }
+    sat_add_i64(base_ts, off)
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+priv fn dsp_queue_empty(e: VideoDspEntry) -> bool {
+    e.out_head >= e.out_queue.len()
+}
+
+priv fn dsp_clear_queue(mut e: VideoDspEntry) {
+    e.out_queue.clear()
+    e.out_head = 0u64
+}
+
+priv fn dsp_reset_pacing(mut e: VideoDspEntry) {
+    dsp_clear_queue(mut e)
+    e.out_base_ts = .None
+    e.out_frame_index = 0u64
+}
+
+priv fn dsp_pop_frame(mut state: MfCodecs4State, idx: u64) -> Option<DspQueuedFrame> {
+    if state.dsp_objs[idx].out_head >= state.dsp_objs[idx].out_queue.len() { return .None }
+    let h = state.dsp_objs[idx].out_head
+    let .Ok(f) = (try state.dsp_objs[idx].out_queue.replace(h, DspQueuedFrame {
+        data: [], flags: 0u32, timestamp: .None, duration: .None
+    })) else { return .None }
+    state.dsp_objs[idx].out_head = h + 1u64
+    if state.dsp_objs[idx].out_head >= state.dsp_objs[idx].out_queue.len() {
+        state.dsp_objs[idx].out_queue.clear()
+        state.dsp_objs[idx].out_head = 0u64
+    }
+    .Some(move f)
+}
+
+priv fn dsp_push_front_frame(mut state: MfCodecs4State, idx: u64, move frame: DspQueuedFrame) {
+    if state.dsp_objs[idx].out_head > 0u64 {
+        state.dsp_objs[idx].out_head -= 1u64
+        let h = state.dsp_objs[idx].out_head
+        let _ = (try state.dsp_objs[idx].out_queue.replace(h, move frame)).is_ok()
+    } else {
+        let new_q: Vec<DspQueuedFrame> = Vec.with_capacity(state.dsp_objs[idx].out_queue.len() + 1u64)
+        new_q.push(move frame)
+        for i in 0u64..state.dsp_objs[idx].out_queue.len() {
+            let .Ok(old) = (try state.dsp_objs[idx].out_queue.replace(i, DspQueuedFrame {
+                data: [], flags: 0u32, timestamp: .None, duration: .None
+            })) else { break }
+            new_q.push(move old)
+        }
+        state.dsp_objs[idx].out_queue = move new_q
+        state.dsp_objs[idx].out_head = 0u64
+    }
+}
+
+priv fn dsp_process_frame(mut state: MfCodecs4State, idx: u64, raw: [u8], flags: u32, ts: Option<i64>, dur: Option<i64>) -> bool {
+    let .Some(in_spec) = state.dsp_objs[idx].input else { return false }
+    let .Some(out_spec) = state.dsp_objs[idx].output else { return false }
+    let .Some(rgba) = decode_frame_to_rgba(in_spec, raw) else { return false }
+    if state.dsp_objs[idx].kind == DSP_KIND_COLOR {
+        let br = if state.dsp_objs[idx].props.lookup(MFPKEY_COLOR_BRIGHTNESS) is .Some(pv) { dsp_prop_as_f32(pv) ?? 0.0f32 } else { 0.0f32 }
+        let ct = if state.dsp_objs[idx].props.lookup(MFPKEY_COLOR_CONTRAST) is .Some(pv) { dsp_prop_as_f32(pv) ?? 0.0f32 } else { 0.0f32 }
+        let hu = if state.dsp_objs[idx].props.lookup(MFPKEY_COLOR_HUE) is .Some(pv) { dsp_prop_as_f32(pv) ?? 0.0f32 } else { 0.0f32 }
+        let sa = if state.dsp_objs[idx].props.lookup(MFPKEY_COLOR_SATURATION) is .Some(pv) { dsp_prop_as_f32(pv) ?? 0.0f32 } else { 0.0f32 }
+        let rlen = rgba.len()
+        apply_color_control_rgba(mut rgba.items.slice_mut(0u64, rlen), br, ct, sa, hu)
+    }
+    let .Some(dst) = encode_rgba_to_frame(out_spec, rgba.view_of()) else { return false }
+    if state.dsp_objs[idx].kind == DSP_KIND_FRC {
+        let out_rate = out_spec.frame_rate
+        let in_dur = dur ?? frame_duration_hns(in_spec.frame_rate)
+        let base = match (state.dsp_objs[idx].out_base_ts, ts) {
+            (.Some(b), .Some(t)) => {
+                let cur = frame_timestamp_hns(b, state.dsp_objs[idx].out_frame_index, out_rate)
+                let nom = frame_duration_hns(out_rate)
+                if cur < sat_sub_i64(t, nom) || cur > sat_add_i64(t, sat_mul_i64(in_dur, 4i64)) {
+                    state.dsp_objs[idx].out_base_ts = .Some(t)
+                    state.dsp_objs[idx].out_frame_index = 0u64
+                    t
+                } else {
+                    b
+                }
+            }
+            (.Some(b), .None) => b
+            (.None, .Some(t)) => {
+                state.dsp_objs[idx].out_base_ts = .Some(t)
+                state.dsp_objs[idx].out_frame_index = 0u64
+                t
+            }
+            (.None, .None) => {
+                state.dsp_objs[idx].out_base_ts = .Some(0i64)
+                state.dsp_objs[idx].out_frame_index = 0u64
+                0i64
+            }
+        }
+        let start_ts = ts ?? frame_timestamp_hns(base, state.dsp_objs[idx].out_frame_index, out_rate)
+        let dur_pos = if in_dur < 1i64 { 1i64 } else { in_dur }
+        let end_ts = sat_add_i64(start_ts, dur_pos)
+        let emitted: u64 = 0u64
+        while emitted < 8u64 {
+            let cur_ts = frame_timestamp_hns(base, state.dsp_objs[idx].out_frame_index, out_rate)
+            if cur_ts >= end_ts { break }
+            let next_ts = frame_timestamp_hns(base, state.dsp_objs[idx].out_frame_index + 1u64, out_rate)
+            let od = sat_sub_i64(next_ts, cur_ts)
+            let out_dur = if od < 1i64 { 1i64 } else { od }
+            state.dsp_objs[idx].out_queue.push(DspQueuedFrame {
+                data: clone_bytes(dst.view_of())
+                flags
+                timestamp: .Some(cur_ts)
+                duration: .Some(out_dur)
+            })
+            state.dsp_objs[idx].out_frame_index = sat_add64(state.dsp_objs[idx].out_frame_index, 1u64)
+            emitted += 1u64
+        }
+    } else {
+        state.dsp_objs[idx].out_queue.push(DspQueuedFrame { data: move dst, flags, timestamp: ts, duration: dur })
+    }
+    true
+}
+
+priv fn dsp_qi_inner(mut state: MfCodecs4State, base: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv, 0u64)
+    let .Some(idx) = state.dsp_by_va.lookup(base) else { return E_POINTER }
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
+    let target = if iid == IID_IUNKNOWN || iid == IID_IMEDIA_OBJECT { base }
+        else if iid == IID_IMF_TRANSFORM { base + 8u64 }
+        else if iid == IID_IPROPERTY_STORE { base + 16u64 }
+        else { return E_NOINTERFACE }
+    state.dsp_objs[idx].refs = wrap_add32(state.dsp_objs[idx].refs, 1u32)
+    guest_wr_u64(ppv, target)
+    S_OK
+}
+
+priv fn dsp_add_ref(mut state: MfCodecs4State, base: u64) -> u32 {
+    let .Some(idx) = state.dsp_by_va.lookup(base) else { return 0u32 }
+    state.dsp_objs[idx].refs = wrap_add32(state.dsp_objs[idx].refs, 1u32)
+    state.dsp_objs[idx].refs
+}
+
+priv fn dsp_release(mut state: MfCodecs4State, base: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = state.dsp_by_va.lookup(base) else { return 0u32 }
+    let prev = state.dsp_objs[idx].refs
+    if prev <= 1u32 {
+        state.dsp_objs[idx].alive = false
+        state.dsp_objs[idx].refs = 0u32
+        state.dsp_objs[idx].out_queue.clear()
+        state.dsp_objs[idx].props.clear()
+        let _ = state.dsp_by_va.remove(base)
+        if state.dsp_active_objects > 0u32 { state.dsp_active_objects -= 1u32 }
+        free_com_header(mut state, base)
+        0u32
+    } else {
+        state.dsp_objs[idx].refs = prev - 1u32
+        prev - 1u32
+    }
+}
+
+priv fn dsp_dmo_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let base = a.rcx
+    if slot == 0u64 { return hr_ret(dsp_qi_inner(mut state, base, a.rdx, a.r8)) }
+    if slot == 1u64 { return dsp_add_ref(mut state, base).to_u64() }
+    if slot == 2u64 { return dsp_release(mut state, base).to_u64() }
+    if slot == 14u64 || slot == 15u64 { return hr_ret(E_NOTIMPL) }
+    if slot == 17u64 || slot == 18u64 || slot == 23u64 { return hr_ret(S_OK) }
+    if slot == 22u64 && a.arg(4u64) != 0u64 && writable(a.arg(4u64), 4u64) { guest_wr_u32(a.arg(4u64), 0u32) }
+    let .Some(idx) = state.dsp_by_va.lookup(base) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        3u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !writable(a.rdx, 4u64) || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            hr_ret(S_OK)
+        }
+        4u64 | 5u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            let fl = DMO_INPUT_STREAMF_WHOLE_SAMPLES | DMO_INPUT_STREAMF_SINGLE_SAMPLE_PER_BUFFER | DMO_INPUT_STREAMF_FIXED_SAMPLE_SIZE
+            guest_wr_u32(a.r8, fl)
+            hr_ret(S_OK)
+        }
+        6u64 | 7u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let ti = low_u32(a.r8).to_u64()
+            if ti >= 12u64 { return hr_ret(DMO_E_NO_MORE_ITEMS) }
+            let pmt = a.r9
+            if pmt == 0u64 { return hr_ret(S_OK) }
+            if !writable(pmt, DMO_MEDIA_TYPE_SIZE) { return hr_ret(E_POINTER) }
+            let fmt = SUPPORTED_VIDEO_FORMATS[ti]
+            guest_zero(pmt, DMO_MEDIA_TYPE_SIZE)
+            guest_write_guid_raw(pmt, MF_MEDIA_TYPE_VIDEO)
+            guest_write_guid_raw(pmt + 16u64, vpf_dmo_subtype(fmt))
+            guest_wr_u32(pmt + 32u64, 1u32)
+            hr_ret(S_OK)
+        }
+        8u64 | 9u64 => {
+            let is_in = slot == 8u64
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let pmt = a.r8
+            let fl = low_u32(a.r9)
+            if (fl & DMO_SET_TYPEF_CLEAR) != 0u32 || pmt == 0u64 {
+                if is_in { state.dsp_objs[idx].input = .None } else { state.dsp_objs[idx].output = .None }
+                dsp_clear_queue(mut state.dsp_objs[idx])
+                return hr_ret(S_OK)
+            }
+            let spec = match parse_video_dmo_media_type(pmt) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if !is_in {
+                if state.dsp_objs[idx].input is .Some(inp) {
+                    if inp.width != spec.width || inp.height != spec.height { return hr_ret(DMO_E_TYPE_NOT_ACCEPTED) }
+                }
+            }
+            if (fl & DMO_SET_TYPEF_TEST_ONLY) == 0u32 {
+                if is_in { state.dsp_objs[idx].input = .Some(move spec) } else { state.dsp_objs[idx].output = .Some(move spec) }
+                dsp_clear_queue(mut state.dsp_objs[idx])
+            }
+            hr_ret(S_OK)
+        }
+        10u64 | 11u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let opt: Option<VideoStreamSpec> = if slot == 10u64 {
+                if state.dsp_objs[idx].input is .Some(s) { .Some(clone_video_spec(s)) } else { .None }
+            } else {
+                if state.dsp_objs[idx].output is .Some(s) { .Some(clone_video_spec(s)) } else { .None }
+            }
+            let .Some(spec) = opt else { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            hr_ret(write_video_dmo_media_type(mut state, a.r8, spec, true))
+        }
+        12u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let ps = a.r8
+            let pl = a.r9
+            let pa = a.arg(4u64)
+            if ps == 0u64 || pl == 0u64 || pa == 0u64 || !writable(ps, 4u64) || !writable(pl, 4u64) || !writable(pa, 4u64) {
+                return hr_ret(E_POINTER)
+            }
+            let .Some(inp) = state.dsp_objs[idx].input else { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(ps, low_u32(vspec_frame_bytes(inp)))
+            guest_wr_u32(pl, 0u32)
+            guest_wr_u32(pa, 1u32)
+            hr_ret(S_OK)
+        }
+        13u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let ps = a.r8
+            let pa = a.r9
+            if ps == 0u64 || pa == 0u64 || !writable(ps, 4u64) || !writable(pa, 4u64) { return hr_ret(E_POINTER) }
+            let .Some(outs) = state.dsp_objs[idx].output else { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(ps, low_u32(vspec_frame_bytes(outs)))
+            guest_wr_u32(pa, 1u32)
+            hr_ret(S_OK)
+        }
+        16u64 | 19u64 => {
+            dsp_reset_pacing(mut state.dsp_objs[idx])
+            hr_ret(S_OK)
+        }
+        20u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            if state.dsp_objs[idx].input.is_none() || state.dsp_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8, if dsp_queue_empty(state.dsp_objs[idx]) { DMO_INPUT_STATUSF_ACCEPT_DATA } else { 0u32 })
+            hr_ret(S_OK)
+        }
+        21u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(DMO_E_INVALIDSTREAMINDEX) }
+            let p_buf = a.r8
+            if p_buf == 0u64 { return hr_ret(E_POINTER) }
+            if state.dsp_objs[idx].input.is_none() || state.dsp_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            if !dsp_queue_empty(state.dsp_objs[idx]) { return hr_ret(DMO_E_NOTACCEPTING) }
+            let .Some(raw) = read_dmo_buffer(mut state, p_buf) else { return hr_ret(E_INVALIDARG) }
+            let fl = low_u32(a.r9)
+            let t: Option<i64> = if (fl & DMO_INPUT_DATA_BUFFERF_TIME) != 0u32 { .Some(a.i64(4u64)) } else { .None }
+            let d: Option<i64> = if (fl & DMO_INPUT_DATA_BUFFERF_TIMELENGTH) != 0u32 { .Some(a.i64(5u64)) } else { .None }
+            if dsp_process_frame(mut state, idx, raw.view_of(), fl, t, d) { hr_ret(S_OK) } else { hr_ret(E_INVALIDARG) }
+        }
+        22u64 => {
+            let fl = low_u32(a.rdx)
+            if low_u32(a.r8) != 1u32 { return hr_ret(E_INVALIDARG) }
+            let p_out = a.r9
+            if p_out == 0u64 || !readable(p_out, 32u64) || !writable(p_out, 32u64) { return hr_ret(E_POINTER) }
+            if state.dsp_objs[idx].input.is_none() || state.dsp_objs[idx].output.is_none() { return hr_ret(DMO_E_TYPE_NOT_SET) }
+            let .Some(frame) = dsp_pop_frame(mut state, idx) else { return hr_ret(S_FALSE) }
+            let more = !dsp_queue_empty(state.dsp_objs[idx])
+            let buf_va = guest_rd_u64_raw(p_out)
+            let ts_orig = guest_rd_u64_raw(p_out + 16u64).cast_signed()
+            let dl_orig = guest_rd_u64_raw(p_out + 24u64).cast_signed()
+            if buf_va == 0u64 {
+                if (fl & DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER) == 0u32 {
+                    dsp_push_front_frame(mut state, idx, move frame)
+                    return hr_ret(S_FALSE)
+                }
+                return hr_ret(S_OK)
+            }
+            let hr = write_dmo_buffer(mut state, buf_va, frame.data.view_of())
+            if hr != S_OK { return hr_ret(hr) }
+            let st: u32 = 0u32
+            if (frame.flags & DMO_INPUT_DATA_BUFFERF_SYNCPOINT) != 0u32 { st |= DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT }
+            let ts_out = ts_orig
+            if frame.timestamp is .Some(t) {
+                ts_out = t
+                st |= DMO_OUTPUT_DATA_BUFFERF_TIME
+            }
+            let dl_out = dl_orig
+            if frame.duration is .Some(d) {
+                dl_out = d
+                st |= DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH
+            }
+            if more { st |= DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE }
+            guest_wr_u32(p_out + 8u64, st)
+            guest_wr_u64(p_out + 16u64, ts_out.cast_unsigned())
+            guest_wr_u64(p_out + 24u64, dl_out.cast_unsigned())
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dsp_mft_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let base = if a.rcx > 8u64 { a.rcx - 8u64 } else { 0u64 }
+    if slot == 0u64 { return hr_ret(dsp_qi_inner(mut state, base, a.rdx, a.r8)) }
+    if slot == 1u64 { return dsp_add_ref(mut state, base).to_u64() }
+    if slot == 2u64 { return dsp_release(mut state, base).to_u64() }
+    if slot == 5u64 || slot == 11u64 || slot == 12u64 || slot == 21u64 || slot == 22u64 { return hr_ret(E_NOTIMPL) }
+    if slot == 8u64 { write_null_out(a.rdx); return hr_ret(E_NOTIMPL) }
+    if slot == 9u64 || slot == 10u64 { write_null_out(a.r8); return hr_ret(E_NOTIMPL) }
+    if slot == 25u64 && a.arg(4u64) != 0u64 && writable(a.arg(4u64), 4u64) { guest_wr_u32(a.arg(4u64), 0u32) }
+    if (slot == 13u64 || slot == 14u64) && (a.r9 == 0u64 || !writable(a.r9, 8u64)) { return hr_ret(E_POINTER) }
+    if slot == 13u64 || slot == 14u64 { guest_wr_u64(a.r9, 0u64) }
+    if (slot == 17u64 || slot == 18u64) && (a.r8 == 0u64 || !writable(a.r8, 8u64)) { return hr_ret(E_POINTER) }
+    if slot == 17u64 || slot == 18u64 { guest_wr_u64(a.r8, 0u64) }
+    let .Some(idx) = state.dsp_by_va.lookup(base) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        3u64 => {
+            let p0 = a.rdx
+            let p1 = a.r8
+            let p2 = a.r9
+            let p3 = a.arg(4u64)
+            if p0 == 0u64 || p1 == 0u64 || p2 == 0u64 || p3 == 0u64
+                || !writable(p0, 4u64) || !writable(p1, 4u64) || !writable(p2, 4u64) || !writable(p3, 4u64)
+            {
+                return hr_ret(E_POINTER)
+            }
+            guest_wr_u32(p0, 1u32)
+            guest_wr_u32(p1, 1u32)
+            guest_wr_u32(p2, 1u32)
+            guest_wr_u32(p3, 1u32)
+            hr_ret(S_OK)
+        }
+        4u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || !writable(a.rdx, 4u64) || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.rdx, 1u32)
+            guest_wr_u32(a.r8, 1u32)
+            hr_ret(S_OK)
+        }
+        6u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 24u64) { return hr_ret(E_POINTER) }
+            let cb = if state.dsp_objs[idx].input is .Some(s) { low_u32(vspec_frame_bytes(s)) } else { 0u32 }
+            guest_wr_u64(a.r8, 0u64)
+            guest_wr_u32(a.r8 + 8u64, MFT_INPUT_STREAM_WHOLE_SAMPLES | MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER | MFT_INPUT_STREAM_FIXED_SAMPLE_SIZE)
+            guest_wr_u32(a.r8 + 12u64, cb)
+            guest_wr_u32(a.r8 + 16u64, 0u32)
+            guest_wr_u32(a.r8 + 20u64, 1u32)
+            hr_ret(S_OK)
+        }
+        7u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 12u64) { return hr_ret(E_POINTER) }
+            let cb = if state.dsp_objs[idx].output is .Some(s) { low_u32(vspec_frame_bytes(s)) } else { 0u32 }
+            let fl = MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER | MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES
+            guest_wr_u32(a.r8, fl)
+            guest_wr_u32(a.r8 + 4u64, cb)
+            guest_wr_u32(a.r8 + 8u64, 1u32)
+            hr_ret(S_OK)
+        }
+        13u64 | 14u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            let ti = low_u32(a.r8).to_u64()
+            if ti >= 12u64 { return hr_ret(MF_E_NO_MORE_TYPES) }
+            let fmt = SUPPORTED_VIDEO_FORMATS[ti]
+            match MfCodecs4Host.mf_create_media_type() {
+                .Ok(mt) => {
+                    if mt == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+                    let _ = mf_attr_set_guid(mut state, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+                    let _ = mf_attr_set_guid(mut state, mt, MF_MT_SUBTYPE, vpf_mf_subtype(fmt))
+                    guest_wr_u64(a.r9, mt)
+                    hr_ret(S_OK)
+                }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        15u64 | 16u64 => {
+            let is_in = slot == 15u64
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            let mt = a.r8
+            let fl = low_u32(a.r9)
+            if mt == 0u64 {
+                if (fl & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                    if is_in { state.dsp_objs[idx].input = .None } else { state.dsp_objs[idx].output = .None }
+                    dsp_clear_queue(mut state.dsp_objs[idx])
+                }
+                return hr_ret(S_OK)
+            }
+            let spec = match parse_video_mf_media_type(mut state, mt) {
+                .Ok(s) => move s
+                .Err(hr) => return hr_ret(hr)
+            }
+            if !is_in {
+                if state.dsp_objs[idx].input is .Some(inp) {
+                    if inp.width != spec.width || inp.height != spec.height { return hr_ret(MF_E_INVALIDMEDIATYPE) }
+                }
+            }
+            if (fl & MFT_SET_TYPE_TEST_ONLY) == 0u32 {
+                if is_in { state.dsp_objs[idx].input = .Some(move spec) } else { state.dsp_objs[idx].output = .Some(move spec) }
+                dsp_clear_queue(mut state.dsp_objs[idx])
+            }
+            hr_ret(S_OK)
+        }
+        17u64 | 18u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            let opt: Option<VideoStreamSpec> = if slot == 17u64 {
+                if state.dsp_objs[idx].input is .Some(s) { .Some(clone_video_spec(s)) } else { .None }
+            } else {
+                if state.dsp_objs[idx].output is .Some(s) { .Some(clone_video_spec(s)) } else { .None }
+            }
+            let .Some(spec) = opt else { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let fmt = spec.format
+            match create_video_mf_media_type(mut state, .Some(clone_video_spec(spec)), fmt) {
+                .Ok(mt) => { guest_wr_u64(a.r8, mt); hr_ret(S_OK) }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        19u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 || !writable(a.r8, 4u64) { return hr_ret(E_POINTER) }
+            if state.dsp_objs[idx].input.is_none() || state.dsp_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            guest_wr_u32(a.r8, if dsp_queue_empty(state.dsp_objs[idx]) { MFT_INPUT_STATUS_ACCEPT_DATA } else { 0u32 })
+            hr_ret(S_OK)
+        }
+        20u64 => {
+            if a.rdx == 0u64 || !writable(a.rdx, 4u64) { return hr_ret(E_POINTER) }
+            if state.dsp_objs[idx].input.is_none() || state.dsp_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            guest_wr_u32(a.rdx, if !dsp_queue_empty(state.dsp_objs[idx]) { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0u32 })
+            hr_ret(S_OK)
+        }
+        23u64 => {
+            if low_u32(a.rdx) == MFT_MESSAGE_COMMAND_FLUSH { dsp_reset_pacing(mut state.dsp_objs[idx]) }
+            hr_ret(S_OK)
+        }
+        24u64 => {
+            if low_u32(a.rdx) != 0u32 { return hr_ret(MF_E_INVALIDSTREAMNUMBER) }
+            if a.r8 == 0u64 { return hr_ret(E_POINTER) }
+            if state.dsp_objs[idx].input.is_none() || state.dsp_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            if !dsp_queue_empty(state.dsp_objs[idx]) { return hr_ret(MF_E_NOTACCEPTING) }
+            let .Some((raw, ts, dur)) = read_mf_sample(mut state, a.r8) else { return hr_ret(E_INVALIDARG) }
+            if dsp_process_frame(mut state, idx, raw.view_of(), DMO_INPUT_DATA_BUFFERF_SYNCPOINT, ts, dur) { hr_ret(S_OK) } else { hr_ret(E_INVALIDARG) }
+        }
+        25u64 => {
+            if low_u32(a.r8) != 1u32 { return hr_ret(E_INVALIDARG) }
+            let p_out = a.r9
+            if p_out == 0u64 || !readable(p_out, 32u64) || !writable(p_out, 32u64) { return hr_ret(E_POINTER) }
+            if state.dsp_objs[idx].input.is_none() || state.dsp_objs[idx].output.is_none() { return hr_ret(MF_E_TRANSFORM_TYPE_NOT_SET) }
+            let .Some(frame) = dsp_pop_frame(mut state, idx) else { return hr_ret(MF_E_TRANSFORM_NEED_MORE_INPUT) }
+            let sample_in = guest_rd_u64_raw(p_out + 8u64)
+            match write_mf_sample(mut state, sample_in, frame.data.view_of(), frame.timestamp, frame.duration) {
+                .Ok(s_out) => {
+                    guest_wr_u64(p_out + 8u64, s_out)
+                    guest_wr_u32(p_out + 16u64, 0u32)
+                    hr_ret(S_OK)
+                }
+                .Err(hr) => hr_ret(hr)
+            }
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dsp_props_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let base = if a.rcx > 16u64 { a.rcx - 16u64 } else { 0u64 }
+    if slot == 0u64 { return hr_ret(dsp_qi_inner(mut state, base, a.rdx, a.r8)) }
+    if slot == 1u64 { return dsp_add_ref(mut state, base).to_u64() }
+    if slot == 2u64 { return dsp_release(mut state, base).to_u64() }
+    if slot == 7u64 { return hr_ret(S_OK) }
+    let .Some(idx) = state.dsp_by_va.lookup(base) else { return hr_ret(E_INVALIDARG) }
+    match slot {
+        3u64 => {
+            if a.rdx == 0u64 || !writable(a.rdx, 4u64) { return hr_ret(E_POINTER) }
+            guest_wr_u32(a.rdx, state.dsp_objs[idx].props.len().to_u32())
+            hr_ret(S_OK)
+        }
+        4u64 => hr_ret(prop_store_get_at(state.dsp_objs[idx].props, low_u32(a.rdx), a.r8))
+        5u64 => hr_ret(prop_store_get_value(state.dsp_objs[idx].props, a.rdx, a.r8))
+        6u64 => hr_ret(prop_store_set_value(mut state.dsp_objs[idx].props, a.rdx, a.r8))
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dsp_cf_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let this = a.rcx
+    match slot {
+        0u64 => {
+            let ppv = a.r8
+            if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(ppv, 0u64)
+            let .Some(cf) = state.dsp_cfs.lookup(this) else { return hr_ret(E_INVALIDARG) }
+            let .Some(iid) = read_guid_opt(a.rdx) else { return hr_ret(E_POINTER) }
+            if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+                state.dsp_cfs.insert(this, DspCfEntry { refs: wrap_add32(cf.refs, 1u32), kind: cf.kind })
+                guest_wr_u64(ppv, this)
+                hr_ret(S_OK)
+            } else {
+                hr_ret(E_NOINTERFACE)
+            }
+        }
+        1u64 => {
+            let .Some(cf) = state.dsp_cfs.lookup(this) else { return 0u64 }
+            let nr = wrap_add32(cf.refs, 1u32)
+            state.dsp_cfs.insert(this, DspCfEntry { refs: nr, kind: cf.kind })
+            nr.to_u64()
+        }
+        2u64 => {
+            let .Some(cf) = state.dsp_cfs.lookup(this) else { return 0u64 }
+            if cf.refs <= 1u32 {
+                let _ = state.dsp_cfs.remove(this)
+                if state.dsp_active_objects > 0u32 { state.dsp_active_objects -= 1u32 }
+                free_com_header(mut state, this)
+                0u64
+            } else {
+                let nr = cf.refs - 1u32
+                state.dsp_cfs.insert(this, DspCfEntry { refs: nr, kind: cf.kind })
+                nr.to_u64()
+            }
+        }
+        3u64 => {
+            let ppv = a.r9
+            if ppv == 0u64 || !writable(ppv, 8u64) { return hr_ret(E_POINTER) }
+            guest_wr_u64(ppv, 0u64)
+            let .Some(cf) = state.dsp_cfs.lookup(this) else { return hr_ret(E_INVALIDARG) }
+            if a.rdx != 0u64 { return hr_ret(CLASS_E_NOAGGREGATION) }
+            if read_guid_opt(a.r8).is_none() { return hr_ret(E_POINTER) }
+            if !ensure_vtables(mut state) { return hr_ret(E_OUTOFMEMORY) }
+            let base = alloc_com_header(mut state, [state.vtables.dsp_dmo, state.vtables.dsp_mft, state.vtables.dsp_props])
+            if base == 0u64 { return hr_ret(E_OUTOFMEMORY) }
+            state.dsp_active_objects = sat_add32(state.dsp_active_objects, 1u32)
+            let idx = state.dsp_objs.len()
+            state.dsp_objs.push(VideoDspEntry {
+                alive: true, base_va: base, refs: 1u32, kind: cf.kind,
+                input: .None, output: .None, out_queue: [], out_head: 0u64,
+                out_base_ts: .None, out_frame_index: 0u64, props: Map.new()
+            })
+            state.dsp_by_va.insert(base, idx)
+            let hr = dsp_qi_inner(mut state, base, a.r8, ppv)
+            let _ = dsp_release(mut state, base)
+            hr_ret(hr)
+        }
+        4u64 => {
+            if !state.dsp_cfs.contains(this) { return hr_ret(E_INVALIDARG) }
+            if low_u32(a.rdx) != 0u32 {
+                state.dsp_server_locks = sat_add32(state.dsp_server_locks, 1u32)
+            } else if state.dsp_server_locks > 0u32 {
+                state.dsp_server_locks -= 1u32
+            }
+            hr_ret(S_OK)
+        }
+        _ => hr_ret(E_NOTIMPL)
+    }
+}
+
+priv fn dsp_export_dll_can_unload_now(state: MfCodecs4State) -> i32 {
+    if state.dsp_active_objects == 0u32 && state.dsp_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn dsp_export_dll_get_class_object(mut state: MfCodecs4State, rclsid_va: u64, riid_va: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
+    guest_wr_u64(ppv, 0u64)
+    let .Some(clsid) = read_guid_opt(rclsid_va) else { return E_POINTER }
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
+    let kind = if clsid == CLSID_CFRAME_RATE_CONVERT_DMO { DSP_KIND_FRC }
+        else if clsid == CLSID_CCOLOR_CONTROL_DMO { DSP_KIND_COLOR }
+        else { return CLASS_E_CLASSNOTAVAILABLE }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return E_NOINTERFACE }
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let cf = alloc_com_header(mut state, [state.vtables.dsp_cf])
+    if cf == 0u64 { return E_OUTOFMEMORY }
+    state.dsp_active_objects = sat_add32(state.dsp_active_objects, 1u32)
+    state.dsp_cfs.insert(cf, DspCfEntry { refs: 1u32, kind })
+    guest_wr_u64(ppv, cf)
+    S_OK
+}

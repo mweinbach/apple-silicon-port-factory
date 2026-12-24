@@ -1,0 +1,848 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Adapted from crates/win32-rt/src/misc/winedmo.rs and winedmo/{input,wave,av,
+// av/formats}.rs (Wine 12.0-rc2 include/wine/winedmo.h and dlls/winedmo/
+// {main,unixlib,unix_demuxer,unix_media_type}.c, LGPL-2.1-or-later).
+// Copyright 2024 Rémi Bernon for CodeWeavers.
+// Port Factory contributors.
+
+/// `winedmo.dll`: Wine private DMO demultiplexer ABI (`8` exports). Supports
+/// host-provided libavformat via `MfCodecs4Host.winedmo_av_*` and includes the
+/// full pure-Blood streaming PCM / IEEE-float RIFF/WAVE fallback reader, plus
+/// pure-Blood `WAVEFORMATEX` / `MFVIDEOFORMAT` (176 B) builders and 100 ns
+/// timestamp scaling helpers for host provider wiring.
+namespace win32_t3_mf_codecs_4
+
+priv const MF_SAMPLE_DECODE_TIME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x73A954D4u32, data2: 0x09E2u16, data3: 0x4861u16
+    data4: [0xBEu8, 0xFCu8, 0x94u8, 0xBDu8, 0x97u8, 0xC0u8, 0x8Eu8, 0x6Eu8]
+}
+priv const MF_SAMPLE_CLEAN_POINT: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x9CDF01D8u32, data2: 0xA0F0u16, data3: 0x43BAu16
+    data4: [0xB0u8, 0x77u8, 0xEAu8, 0xA0u8, 0x6Cu8, 0xBDu8, 0x72u8, 0x8Au8]
+}
+priv const MEDIASUBTYPE_MPEG1_VIDEO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xE436EB81u32, data2: 0x524Fu16, data3: 0x11CEu16
+    data4: [0x9Fu8, 0x53u8, 0x00u8, 0x20u8, 0xAFu8, 0x0Bu8, 0xA7u8, 0x70u8]
+}
+
+priv const MF_VIDEO_FORMAT_SIZE: u64 = 176u64
+priv const EXT_PCM_TAIL: [u8; 14] = [0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 128u8, 0u8, 0u8, 170u8, 0u8, 56u8, 155u8, 113u8]
+
+@derive(Copy, Default, Eq)
+priv struct WinedmoInput {
+    stream_va: u64 = 0u64
+    seek_fn: u64 = 0u64
+    read_fn: u64 = 0u64
+    has_length: bool = false
+    length: u64 = 0u64
+    position: u64 = 0u64
+}
+
+@derive(Eq)
+priv struct WaveReader {
+    input: WinedmoInput
+    start: u64
+    length: u64
+    frame: u64
+    rate: u64
+}
+
+priv fn wave_reader_empty() -> WaveReader {
+    WaveReader { input: WinedmoInput.default(), start: 0u64, length: 0u64, frame: 0u64, rate: 0u64 }
+}
+
+priv struct WinedmoSession {
+    checked_out: bool
+    is_av: bool
+    av_handle: u64
+    wave: WaveReader
+    duration: i64
+    mime: str
+    tracks: Vec<WinedmoTrackInfo>
+    has_pending: bool
+    pending: WinedmoPacketInfo
+}
+
+priv fn empty_packet() -> WinedmoPacketInfo {
+    WinedmoPacketInfo { stream: 0u32, pts: 0i64, dts: 0i64, duration: 0i64, is_key: false, data: [] }
+}
+
+priv fn dummy_session() -> WinedmoSession {
+    WinedmoSession {
+        checked_out: true, is_av: false, av_handle: 0u64, wave: wave_reader_empty(),
+        duration: 0i64, mime: "", tracks: [], has_pending: false, pending: empty_packet()
+    }
+}
+
+/// Convert `value` in `base` units to 100 ns ticks rounded toward zero.
+pub fn winedmo_ticks(value: i64, base: AvRational) -> i64 {
+    if value == std.i64.MIN || value == std.i64.MAX { return value }
+    let neg = value < 0i64
+    let mag = if neg { (-value).cast_unsigned() } else { value.cast_unsigned() }
+    let (res_neg, q_opt) = if base.num != 0i32 && base.den != 0i32 {
+        let num_neg = base.num < 0i32
+        let den_neg = base.den < 0i32
+        let num_mag = if num_neg { (-(base.num.to_i64())).cast_unsigned() } else { base.num.to_u64() }
+        let den_mag = if den_neg { (-(base.den.to_i64())).cast_unsigned() } else { base.den.to_u64() }
+        let out_neg = (neg != num_neg) != den_neg
+        (out_neg, mul_div_u64(mag, num_mag * MF_TICKS_PER_SECOND, den_mag))
+    } else {
+        (neg, checked_mul64(mag, 10u64))
+    }
+    let .Some(q) = q_opt else { return AV_NOPTS_VALUE }
+    if res_neg {
+        let max_neg = std.i64.MAX.cast_unsigned() + 1u64
+        if q == max_neg { return std.i64.MIN }
+        if q > std.i64.MAX.cast_unsigned() { return AV_NOPTS_VALUE }
+        -(q.cast_signed())
+    } else {
+        if q > std.i64.MAX.cast_unsigned() { return AV_NOPTS_VALUE }
+        q.cast_signed()
+    }
+}
+
+/// Pick the ASF MIME spelling from the last 4 UTF-16LE code units of a URL.
+pub fn winedmo_asf_mime_from_url(units: [u16]) -> str {
+    let n = units.len()
+    if n >= 4u64 && units[n - 4u64] == 46u16 && units[n - 3u64] == 119u16 && units[n - 2u64] == 109u16 {
+        if units[n - 1u64] == 97u16 { return "audio/x-ms-wma" }
+        if units[n - 1u64] == 118u16 { return "video/x-ms-wmv" }
+    }
+    "video/x-ms-asf"
+}
+
+/// Map an `AVPixelFormat` integer to its raw video `MFVideoFormat` subtype GUID.
+pub fn winedmo_raw_video_subtype(pixel: i32) -> Option<port_bytes.Guid> {
+    let code = match pixel {
+        0i32 | 12i32 => FCC_I420
+        1i32 => FCC_YUY2
+        15i32 => FCC_UYVY
+        121i32 => 22u32
+        26i32 => 32u32
+        28i32 => 21u32
+        3i32 => 20u32
+        23i32 => FCC_NV12
+        24i32 => 0x3132564Eu32 // NV21
+        158i32 => 0x30313050u32 // P010
+        37i32 => 23u32
+        39i32 => 24u32
+        20i32 => 41u32
+        _ => return .None
+    }
+    .Some(mediatype_guid(code))
+}
+
+priv fn push_le16(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFFu16).to_u8())
+    v.push((x >> 8u16).to_u8())
+}
+
+priv fn push_le32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push((x >> 24u32).to_u8())
+}
+
+priv fn write_le32_at(mut v: Vec<u8>, off: u64, x: u32) {
+    v[off] = (x & 0xFFu32).to_u8()
+    v[off + 1u64] = ((x >> 8u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((x >> 16u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = (x >> 24u32).to_u8()
+}
+
+priv fn write_guid_at(mut v: Vec<u8>, off: u64, g: port_bytes.Guid) {
+    write_le32_at(mut v, off, g.data1)
+    v[off + 4u64] = (g.data2 & 0xFFu16).to_u8()
+    v[off + 5u64] = (g.data2 >> 8u16).to_u8()
+    v[off + 6u64] = (g.data3 & 0xFFu16).to_u8()
+    v[off + 7u64] = (g.data3 >> 8u16).to_u8()
+    for i in 0u64..8u64 { v[off + 8u64 + i] = g.data4[i] }
+}
+
+/// Build a packed Win64 `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` / `HEAACWAVEINFO`.
+pub fn winedmo_build_audio_format(
+    codec_id: i32,
+    riff_mov_tag: u32,
+    channels_in: i32,
+    channel_mask: u32,
+    sample_rate_in: i32,
+    bit_rate: i64,
+    bits_in: i32,
+    block_align_in: i32,
+    extra: [u8],
+) -> Option<Vec<u8>> {
+    let ch_i = if channels_in < 1i32 { 1i32 } else { channels_in }
+    if ch_i > 65535i32 || sample_rate_in < 0i32 || bits_in < 0i32 || bits_in > 65535i32 { return .None }
+    let channels = ch_i.to_u16()
+    let rate = sample_rate_in.to_u32()
+    let bits = bits_in.to_u16()
+    let align = if block_align_in == 0i32 {
+        let a = (bits.to_u32() * channels.to_u32()) / 8u32
+        if a > 65535u32 { return .None }
+        a.to_u16()
+    } else if block_align_in > 0i32 && block_align_in <= 65535i32 {
+        block_align_in.to_u16()
+    } else { return .None }
+    let br_div = bit_rate / 8i64
+    let bytes_per_sec = if br_div == 0i64 {
+        let p = rate.to_u64() * align.to_u64()
+        if p > std.u32.MAX.to_u64() { return .None }
+        p.to_u32()
+    } else if br_div > 0i64 && br_div <= std.u32.MAX.to_i64() {
+        br_div.to_u32()
+    } else { return .None }
+    let extended = codec_id != AV_CODEC_ID_AAC && (riff_mov_tag >= 0xFFFFu32 || (channels > 2u16 && channel_mask != 0u32))
+    let (tag, offset) = if codec_id == AV_CODEC_ID_AAC {
+        (WAVE_FMT_MPEG_HEAAC, 30u64)
+    } else if extended {
+        (WAVE_FMT_EXTENSIBLE, 40u64)
+    } else if riff_mov_tag != 0u32 {
+        ((riff_mov_tag & 0xFFFFu32).to_u16(), 18u64)
+    } else { return .None }
+    let tail: u64 = match codec_id {
+        86058i32 => 22u64
+        86017i32 => 12u64
+        86023i32 => 4u64
+        86024i32 => 10u64
+        86052i32 | 86053i32 | 86054i32 => 18u64
+        _ => 0u64
+    }
+    let body = if extra.len() > tail { extra.len() } else { tail }
+    let size = offset + body
+    if size - 18u64 > 65535u64 { return .None }
+    let cb = (size - 18u64).to_u16()
+    let out = alloc_zero_vec(size)
+    out[0u64] = (tag & 0xFFu16).to_u8()
+    out[1u64] = (tag >> 8u16).to_u8()
+    out[2u64] = (channels & 0xFFu16).to_u8()
+    out[3u64] = (channels >> 8u16).to_u8()
+    write_le32_at(mut out, 4u64, rate)
+    write_le32_at(mut out, 8u64, bytes_per_sec)
+    out[12u64] = (align & 0xFFu16).to_u8()
+    out[13u64] = (align >> 8u16).to_u8()
+    out[14u64] = (bits & 0xFFu16).to_u8()
+    out[15u64] = (bits >> 8u16).to_u8()
+    out[16u64] = (cb & 0xFFu16).to_u8()
+    out[17u64] = (cb >> 8u16).to_u8()
+    if extended {
+        write_le32_at(mut out, 20u64, channel_mask)
+        write_guid_at(mut out, 24u64, mediatype_guid(riff_mov_tag))
+    }
+    for i in 0u64..extra.len() { out[offset + i] = extra[i] }
+    .Some(move out)
+}
+
+/// Build a 176-byte `MFVIDEOFORMAT` header followed by `extra`.
+pub fn winedmo_build_video_format(
+    codec_id: i32,
+    pixel_fmt: i32,
+    codec_tag: u32,
+    width_in: i32,
+    height_in: i32,
+    aspect_in: AvRational,
+    fps_in: AvRational,
+    extra: [u8],
+) -> Option<Vec<u8>> {
+    if width_in < 0i32 || height_in < 0i32 { return .None }
+    let subtype = if codec_id == 1i32 { MEDIASUBTYPE_MPEG1_VIDEO }
+        else if codec_id == 13i32 {
+            let .Some(g) = winedmo_raw_video_subtype(pixel_fmt) else { return .None }
+            g
+        }
+        else if codec_id == AV_CODEC_ID_H264 { mediatype_guid(0x34363248u32) }
+        else if codec_id == AV_CODEC_ID_VP9 { mediatype_guid(0x30395056u32) }
+        else if codec_tag != 0u32 { mediatype_guid(codec_tag) }
+        else { return .None }
+    let size = MF_VIDEO_FORMAT_SIZE + extra.len()
+    if size > std.u32.MAX.to_u64() { return .None }
+    let out = alloc_zero_vec(size)
+    write_le32_at(mut out, 0u64, size.to_u32())
+    write_le32_at(mut out, 8u64, width_in.to_u32())
+    write_le32_at(mut out, 12u64, height_in.to_u32())
+    let (an, ad) = if aspect_in.num > 0i32 && aspect_in.den > 0i32 { (aspect_in.num.to_u32(), aspect_in.den.to_u32()) } else { (1u32, 1u32) }
+    write_le32_at(mut out, 16u64, an)
+    write_le32_at(mut out, 20u64, ad)
+    let (fn_, fd) = if fps_in.num > 0i32 && fps_in.den > 0i32 { (fps_in.num.to_u32(), fps_in.den.to_u32()) } else { (0u32, 0u32) }
+    write_le32_at(mut out, 48u64, fn_)
+    write_le32_at(mut out, 52u64, fd)
+    write_guid_at(mut out, 120u64, subtype)
+    for i in 0u64..extra.len() { out[MF_VIDEO_FORMAT_SIZE + i] = extra[i] }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned `winedmo_stream` callback reader
+// ---------------------------------------------------------------------------
+
+priv fn winedmo_input_new(stream_va: u64, size: u64) -> Result<WinedmoInput, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if stream_va == 0u64 || !readable(stream_va, 16u64) { return .Err(STATUS_INVALID_PARAMETER) }
+    let seek_fn = guest_rd_u64_raw(stream_va)
+    let read_fn = guest_rd_u64_raw(stream_va + 8u64)
+    if !MfCodecs4Host.valid_callback(read_fn) || (seek_fn != 0u64 && !MfCodecs4Host.valid_callback(seek_fn)) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let (has_len, len) = if size == std.u64.MAX {
+        (false, 0u64)
+    } else if size <= std.i64.MAX.cast_unsigned() {
+        (true, size)
+    } else {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok(WinedmoInput { stream_va, seek_fn, read_fn, has_length: has_len, length: len, position: 0u64 })
+}
+
+priv fn winedmo_input_invoke(inp: WinedmoInput, target: u64, b: u64, c: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if !MfCodecs4Host.valid_callback(target) || !readable(inp.stream_va, 16u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let saved_err = win32_rt_base.tls_get_last_error()
+    let res = MfCodecs4Host.call_guest8(target, [inp.stream_va, b, c, 0u64, 0u64, 0u64, 0u64, 0u64])
+    win32_rt_base.tls_set_last_error(saved_err)
+    let .Some(raw) = res else { return STATUS_UNSUCCESSFUL }
+    low_u32(raw).cast_signed()
+}
+
+priv fn winedmo_input_read(mut state: MfCodecs4State, mut inp: WinedmoInput, want: u32) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let max_u64 = if inp.has_length {
+        let rem = if inp.length > inp.position { inp.length - inp.position } else { 0u64 }
+        if rem < want.to_u64() { rem } else { want.to_u64() }
+    } else { want.to_u64() }
+    if max_u64 == 0u64 { return .Ok([]) }
+    let max_u32 = max_u64.to_u32()
+    let sz_va = priv_alloc(mut state, 4u64)
+    let buf_va = priv_alloc(mut state, max_u64)
+    if sz_va == 0u64 || buf_va == 0u64 {
+        priv_free(mut state, sz_va)
+        priv_free(mut state, buf_va)
+        return .Err(STATUS_NO_MEMORY)
+    }
+    guest_wr_u32(sz_va, max_u32)
+    let st = winedmo_input_invoke(inp, inp.read_fn, buf_va, sz_va)
+    let got = guest_rd_u32(sz_va)
+    priv_free(mut state, sz_va)
+    if st != STATUS_SUCCESS { priv_free(mut state, buf_va); return .Err(st) }
+    if got > max_u32 { priv_free(mut state, buf_va); return .Err(STATUS_UNSUCCESSFUL) }
+    let .Some(npos) = checked_add64(inp.position, got.to_u64()) else {
+        priv_free(mut state, buf_va)
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    inp.position = npos
+    let out = guest_read_bytes(buf_va, got.to_u64())
+    priv_free(mut state, buf_va)
+    .Ok(move out)
+}
+
+priv fn winedmo_input_exact(mut state: MfCodecs4State, mut inp: WinedmoInput, want: u64) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let out: Vec<u8> = Vec.with_capacity(want)
+    while out.len() < want {
+        let rem = want - out.len()
+        let chunk_req = if rem > 65536u64 { 65536u32 } else { rem.to_u32() }
+        let chunk = match winedmo_input_read(mut state, mut inp, chunk_req) {
+            .Ok(c) => move c
+            .Err(e) => return .Err(e)
+        }
+        if chunk.is_empty() { return .Err(STATUS_UNSUCCESSFUL) }
+        for i in 0u64..chunk.len() { out.push(chunk[i]) }
+    }
+    .Ok(move out)
+}
+
+priv fn winedmo_input_seek(mut state: MfCodecs4State, mut inp: WinedmoInput, pos: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if pos == inp.position { return .Ok(pos) }
+    if inp.seek_fn == 0u64 { return .Err(STATUS_NOT_SUPPORTED) }
+    if (inp.has_length && pos > inp.length) || pos > std.i64.MAX.cast_unsigned() {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let p_va = priv_alloc(mut state, 8u64)
+    if p_va == 0u64 { return .Err(STATUS_NO_MEMORY) }
+    guest_wr_u64(p_va, pos)
+    let st = winedmo_input_invoke(inp, inp.seek_fn, p_va, 0u64)
+    let actual = guest_rd_u64_raw(p_va)
+    priv_free(mut state, p_va)
+    if st != STATUS_SUCCESS { return .Err(st) }
+    if actual > std.i64.MAX.cast_unsigned() || (inp.has_length && actual > inp.length) {
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    inp.position = actual
+    .Ok(actual)
+}
+
+priv fn winedmo_input_skip(mut state: MfCodecs4State, mut inp: WinedmoInput, bytes_in: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let bytes = bytes_in
+    if bytes == 0u64 { return STATUS_SUCCESS }
+    if inp.seek_fn != 0u64 {
+        let .Some(to) = checked_add64(inp.position, bytes) else { return STATUS_INVALID_PARAMETER }
+        return match winedmo_input_seek(mut state, mut inp, to) {
+            .Ok(a) => if a == to { STATUS_SUCCESS } else { STATUS_UNSUCCESSFUL }
+            .Err(e) => e
+        }
+    }
+    if bytes > 16u64 * 1024u64 * 1024u64 { return STATUS_NOT_SUPPORTED }
+    while bytes > 0u64 {
+        let n = if bytes < 4096u64 { bytes } else { 4096u64 }
+        match winedmo_input_exact(mut state, mut inp, n) {
+            .Ok(_) => bytes -= n
+            .Err(e) => return e
+        }
+    }
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Streaming RIFF/WAVE fallback reader
+// ---------------------------------------------------------------------------
+
+priv fn rd_le16_b(b: [u8], o: u64) -> u16 {
+    b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_le32_b(b: [u8], o: u64) -> u32 {
+    b[o].to_u32() | (b[o + 1u64].to_u32() << 8u32) | (b[o + 2u64].to_u32() << 16u32) | (b[o + 3u64].to_u32() << 24u32)
+}
+
+priv fn eq_fourcc(b: [u8], o: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    b[o] == c0 && b[o + 1u64] == c1 && b[o + 2u64] == c2 && b[o + 3u64] == c3
+}
+
+priv fn wave_time_hns(frames: u64, rate: u64) -> i64 {
+    (mul_div_u64(frames, MF_TICKS_PER_SECOND, rate) ?? 0u64).cast_signed()
+}
+
+priv fn wave_parse_format(move fmt_in: Vec<u8>) -> Result<(Vec<u8>, u64, u64), i32> {
+    let fmt = move fmt_in
+    if fmt.len() == 16u64 {
+        fmt.push(0u8)
+        fmt.push(0u8)
+    }
+    if fmt.len() < 18u64 { return .Err(STATUS_UNSUCCESSFUL) }
+    let cb = rd_le16_b(fmt.view_of(), 16u64).to_u64()
+    if 18u64 + cb > fmt.len() { return .Err(STATUS_UNSUCCESSFUL) }
+    let trimmed = fmt.slice(0u64, 18u64 + cb)
+    let raw_tag = rd_le16_b(trimmed.view_of(), 0u64)
+    let tag = if raw_tag == WAVE_FMT_EXTENSIBLE && trimmed.len() >= 40u64 {
+        let ok_tail = true
+        for i in 0u64..14u64 {
+            if trimmed[26u64 + i] != EXT_PCM_TAIL[i] { ok_tail = false }
+        }
+        if ok_tail { rd_le16_b(trimmed.view_of(), 24u64) } else { raw_tag }
+    } else { raw_tag }
+    if tag != 1u16 && tag != 3u16 { return .Err(STATUS_NOT_SUPPORTED) }
+    let ch = rd_le16_b(trimmed.view_of(), 2u64).to_u64()
+    let rate = rd_le32_b(trimmed.view_of(), 4u64).to_u64()
+    let bps = rd_le32_b(trimmed.view_of(), 8u64).to_u64()
+    let frame = rd_le16_b(trimmed.view_of(), 12u64).to_u64()
+    let bits = rd_le16_b(trimmed.view_of(), 14u64)
+    if ch == 0u64 || rate == 0u64 || frame == 0u64 || bits == 0u16 || (bits % 8u16) != 0u16
+        || frame != ch * (bits / 8u16).to_u64()
+        || bps != rate * frame
+        || (tag == 3u16 && bits != 32u16 && bits != 64u16)
+    {
+        return .Err(STATUS_UNSUCCESSFUL)
+    }
+    .Ok((move trimmed, frame, rate))
+}
+
+priv fn wave_open(mut state: MfCodecs4State, inp_in: WinedmoInput) -> Result<WinedmoSession, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let inp = inp_in
+    let hdr = match winedmo_input_exact(mut state, mut inp, 12u64) {
+        .Ok(h) => move h
+        .Err(e) => return .Err(e)
+    }
+    if !eq_fourcc(hdr.view_of(), 0u64, 82u8, 73u8, 70u8, 70u8) || !eq_fourcc(hdr.view_of(), 8u64, 87u8, 65u8, 86u8, 69u8) {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let end = 8u64 + rd_le32_b(hdr.view_of(), 4u64).to_u64()
+    if inp.has_length && end > inp.length { return .Err(STATUS_UNSUCCESSFUL) }
+    let has_fmt = false
+    let fmt_bytes: Vec<u8> = []
+    let frame: u64 = 0u64
+    let rate: u64 = 0u64
+    for _ in 0u64..65536u64 {
+        if inp.position + 8u64 > end { break }
+        let ch = match winedmo_input_exact(mut state, mut inp, 8u64) {
+            .Ok(c) => move c
+            .Err(e) => return .Err(e)
+        }
+        let clen = rd_le32_b(ch.view_of(), 4u64).to_u64()
+        if inp.position + clen > end { return .Err(STATUS_UNSUCCESSFUL) }
+        if !has_fmt && eq_fourcc(ch.view_of(), 0u64, 102u8, 109u8, 116u8, 32u8) {
+            if clen < 16u64 || clen > 65553u64 { return .Err(STATUS_UNSUCCESSFUL) }
+            let raw = match winedmo_input_exact(mut state, mut inp, clen) {
+                .Ok(d) => move d
+                .Err(e) => return .Err(e)
+            }
+            match wave_parse_format(move raw) {
+                .Ok((tb, fr, rt)) => {
+                    has_fmt = true
+                    fmt_bytes = move tb
+                    frame = fr
+                    rate = rt
+                }
+                .Err(e) => return .Err(e)
+            }
+            let sk = winedmo_input_skip(mut state, mut inp, clen & 1u64)
+            if sk != STATUS_SUCCESS { return .Err(sk) }
+        } else if eq_fourcc(ch.view_of(), 0u64, 100u8, 97u8, 116u8, 97u8) {
+            if !has_fmt || (clen % frame) != 0u64 { return .Err(STATUS_UNSUCCESSFUL) }
+            let start = inp.position
+            let tracks: Vec<WinedmoTrackInfo> = []
+            tracks.push(WinedmoTrackInfo {
+                has_format: true, major_type: MF_MEDIA_TYPE_AUDIO, format_bytes: move fmt_bytes,
+                language: .None, title: .None
+            })
+            return .Ok(WinedmoSession {
+                checked_out: false, is_av: false, av_handle: 0u64,
+                wave: WaveReader { input: inp, start, length: clen, frame, rate },
+                duration: wave_time_hns(clen / frame, rate),
+                mime: "audio/wav",
+                tracks: move tracks,
+                has_pending: false,
+                pending: empty_packet()
+            })
+        } else {
+            let sk = winedmo_input_skip(mut state, mut inp, clen + (clen & 1u64))
+            if sk != STATUS_SUCCESS { return .Err(sk) }
+        }
+    }
+    .Err(STATUS_UNSUCCESSFUL)
+}
+
+priv fn wave_next(mut state: MfCodecs4State, mut w: WaveReader) -> Result<WinedmoPacketInfo, i32> needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if w.input.position < w.start { return .Err(STATUS_UNSUCCESSFUL) }
+    let pos = w.input.position - w.start
+    if pos > w.length { return .Err(STATUS_UNSUCCESSFUL) }
+    let rem = w.length - pos
+    if rem == 0u64 { return .Err(STATUS_END_OF_FILE) }
+    let per = 4096u64 / w.frame
+    let want = (if per == 0u64 { 1u64 } else { per }) * w.frame
+    let sz = if rem < want { rem } else { want }
+    let data = match winedmo_input_exact(mut state, mut w.input, sz) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let pts = wave_time_hns(pos / w.frame, w.rate)
+    let dur = wave_time_hns((pos + sz) / w.frame, w.rate) - pts
+    .Ok(WinedmoPacketInfo { stream: 0u32, pts, dts: pts, duration: dur, is_key: true, data: move data })
+}
+
+priv fn wave_seek(mut state: MfCodecs4State, mut w: WaveReader, ticks: i64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let .Some(frame) = mul_div_u64(ticks.cast_unsigned(), w.rate, MF_TICKS_PER_SECOND) else {
+        return STATUS_UNSUCCESSFUL
+    }
+    if frame > w.length / w.frame { return STATUS_UNSUCCESSFUL }
+    let at = w.start + frame * w.frame
+    match winedmo_input_seek(mut state, mut w.input, at) {
+        .Ok(a) => if a == at { STATUS_SUCCESS } else { STATUS_UNSUCCESSFUL }
+        .Err(e) => e
+    }
+}
+
+priv fn write_wide_nt(out_va: u64, len: u32, text: str) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if out_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let need = units.len() + 1u64
+    if need > len.to_u64() { return STATUS_BUFFER_TOO_SMALL }
+    if !writable(out_va, need * 2u64) { return STATUS_INVALID_PARAMETER }
+    for i in 0u64..units.len() { guest_wr_u16(out_va + i * 2u64, units[i]) }
+    guest_wr_u16(out_va + units.len() * 2u64, 0u16)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 8 Exported `winedmo.dll` functions (`ids 136..144`)
+// ---------------------------------------------------------------------------
+
+priv fn winedmo_check(mime_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if mime_va == 0u64 { return STATUS_INVALID_PARAMETER }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..256u64 {
+        if !readable(mime_va + i, 1u64) { return STATUS_INVALID_PARAMETER }
+        let b = guest_rd_u8(mime_va + i)
+        if b == 0u8 {
+            let .Ok(s) = (try buf.to_str()) else { return STATUS_NOT_SUPPORTED }
+            return if s == "audio/wav" || MfCodecs4Host.winedmo_av_supports(s) {
+                STATUS_SUCCESS
+            } else { STATUS_NOT_SUPPORTED }
+        }
+        buf.push_byte(b)
+    }
+    STATUS_NOT_SUPPORTED
+}
+
+priv fn winedmo_create(
+    mut state: MfCodecs4State,
+    url_va: u64,
+    stream_va: u64,
+    stream_size: u64,
+    dur_va: u64,
+    cnt_va: u64,
+    mime_va: u64,
+    out_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if dur_va == 0u64 || cnt_va == 0u64 || out_id_va == 0u64 || mime_va == 0u64
+        || !writable(dur_va, 8u64) || !writable(cnt_va, 4u64) || !writable(out_id_va, 8u64) || !writable(mime_va, 2u64)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let inp = match winedmo_input_new(stream_va, stream_size) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let sess = if MfCodecs4Host.winedmo_av_available() {
+        let url_units: Vec<u16> = []
+        if url_va != 0u64 {
+            for i in 0u64..32768u64 {
+                if !readable(url_va + i * 2u64, 2u64) { return STATUS_INVALID_PARAMETER }
+                let u = guest_rd_u16(url_va + i * 2u64)
+                if u == 0u16 { break }
+                url_units.push(u)
+            }
+        }
+        match MfCodecs4Host.winedmo_av_open(stream_va, stream_size, url_units.view_of()) {
+            .Ok(info) => WinedmoSession {
+                checked_out: false, is_av: true, av_handle: info.handle, wave: wave_reader_empty(),
+                duration: info.duration_hns, mime: move info.mime, tracks: move info.tracks,
+                has_pending: false, pending: empty_packet()
+            }
+            .Err(e) => return e
+        }
+    } else {
+        match wave_open(mut state, inp) {
+            .Ok(s) => move s
+            .Err(e) => return e
+        }
+    }
+    let wst = write_wide_nt(mime_va, 256u32, sess.mime)
+    if wst != STATUS_SUCCESS {
+        if sess.is_av && sess.av_handle != 0u64 { MfCodecs4Host.winedmo_av_close(sess.av_handle) }
+        return wst
+    }
+    guest_wr_u64(dur_va, sess.duration.cast_unsigned())
+    guest_wr_u32(cnt_va, sess.tracks.len().to_u32())
+    let key = state.winedmo_next_id
+    state.winedmo_next_id = wrap_add64(key, 1u64) & 0x00FF_FFFF_FFFF_FFFFu64
+    if state.winedmo_next_id == 0u64 { state.winedmo_next_id = 1u64 }
+    state.winedmo_sessions.insert(key, move sess)
+    guest_wr_u64(out_id_va, key)
+    STATUS_SUCCESS
+}
+
+priv fn winedmo_destroy(mut state: MfCodecs4State, id_ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if id_ptr == 0u64 || !writable(id_ptr, 8u64) { return STATUS_INVALID_PARAMETER }
+    let key = guest_rd_u64_raw(id_ptr)
+    if key == 0u64 { return STATUS_SUCCESS }
+    if state.winedmo_sessions.get_view(key) is .Some(v) {
+        if v.checked_out { return STATUS_DEVICE_BUSY }
+    } else {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Some(old) = state.winedmo_sessions.remove(key) else { return STATUS_INVALID_HANDLE }
+    guest_wr_u64(id_ptr, 0u64)
+    if old.is_av && old.av_handle != 0u64 { MfCodecs4Host.winedmo_av_close(old.av_handle) }
+    STATUS_SUCCESS
+}
+
+priv fn winedmo_checkout(mut state: MfCodecs4State, key: u64) -> Result<WinedmoSession, i32> {
+    if state.winedmo_sessions.get_view(key) is .Some(v) {
+        if v.checked_out { return .Err(STATUS_DEVICE_BUSY) }
+    } else {
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    let .Some(sess) = state.winedmo_sessions.remove(key) else { return .Err(STATUS_INVALID_HANDLE) }
+    state.winedmo_sessions.insert(key, dummy_session())
+    .Ok(move sess)
+}
+
+priv fn winedmo_checkin(mut state: MfCodecs4State, key: u64, move sess: WinedmoSession) needs { MfCodecs4Host } {
+    if state.winedmo_sessions.contains(key) {
+        state.winedmo_sessions.insert(key, move sess)
+    } else if sess.is_av && sess.av_handle != 0u64 {
+        MfCodecs4Host.winedmo_av_close(sess.av_handle)
+    }
+}
+
+priv fn winedmo_seek(mut state: MfCodecs4State, key: u64, time: i64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let sess = match winedmo_checkout(mut state, key) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let st = if time < 0i64 {
+        STATUS_INVALID_PARAMETER
+    } else if sess.is_av {
+        let r = MfCodecs4Host.winedmo_av_seek(sess.av_handle, time)
+        if r == STATUS_SUCCESS { sess.has_pending = false }
+        r
+    } else {
+        let r = wave_seek(mut state, mut sess.wave, time)
+        if r == STATUS_SUCCESS { sess.has_pending = false }
+        r
+    }
+    winedmo_checkin(mut state, key, move sess)
+    st
+}
+
+priv fn winedmo_stream_lang(state: MfCodecs4State, key: u64, idx: u32, out_va: u64, len: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let .Some(sess) = state.winedmo_sessions.get_view(key) else { return STATUS_INVALID_HANDLE }
+    if sess.checked_out { return STATUS_DEVICE_BUSY }
+    if idx.to_u64() >= sess.tracks.len() { return STATUS_INVALID_PARAMETER }
+    let .Some(lang) = sess.tracks[idx.to_u64()].language else { return STATUS_NOT_FOUND }
+    write_wide_nt(out_va, len, lang)
+}
+
+priv fn winedmo_stream_name(state: MfCodecs4State, key: u64, idx: u32, out_va: u64, len: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let .Some(sess) = state.winedmo_sessions.get_view(key) else { return STATUS_INVALID_HANDLE }
+    if sess.checked_out { return STATUS_DEVICE_BUSY }
+    if idx.to_u64() >= sess.tracks.len() { return STATUS_INVALID_PARAMETER }
+    let .Some(title) = sess.tracks[idx.to_u64()].title else { return STATUS_NOT_FOUND }
+    write_wide_nt(out_va, len, title)
+}
+
+priv fn winedmo_stream_type(mut state: MfCodecs4State, key: u64, idx: u32, major_va: u64, fmt_out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if major_va == 0u64 || fmt_out_va == 0u64 || !writable(major_va, 16u64) || !writable(fmt_out_va, 8u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let has_fmt = false
+    let kind = GUID_ZERO
+    let bytes: Vec<u8> = []
+    if state.winedmo_sessions.get_view(key) is .Some(sess) {
+        if sess.checked_out { return STATUS_DEVICE_BUSY }
+        if idx.to_u64() >= sess.tracks.len() { return STATUS_INVALID_PARAMETER }
+        has_fmt = sess.tracks[idx.to_u64()].has_format
+        kind = sess.tracks[idx.to_u64()].major_type
+        if has_fmt { bytes = clone_bytes(sess.tracks[idx.to_u64()].format_bytes.view_of()) }
+    } else {
+        return STATUS_INVALID_HANDLE
+    }
+    if !has_fmt { return STATUS_NOT_SUPPORTED }
+    let out = crt_alloc(mut state, bytes.len())
+    if out == 0u64 { return STATUS_NO_MEMORY }
+    if !bytes.is_empty() { guest_write_bytes(out, bytes.view_of()) }
+    guest_write_guid_raw(major_va, kind)
+    guest_wr_u64(fmt_out_va, out)
+    STATUS_SUCCESS
+}
+
+priv fn winedmo_set_sample_fields(mut state: MfCodecs4State, buf_va: u64, pkt: WinedmoPacketInfo) needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let .Ok(sample) = com_call_qi(mut state, buf_va, IID_IMF_SAMPLE) else { return }
+    if sample == 0u64 { return }
+    if pkt.dts != std.i64.MIN { let _ = mf_attr_set_u64(mut state, sample, MF_SAMPLE_DECODE_TIME, pkt.dts.cast_unsigned()) }
+    let t = if pkt.pts == std.i64.MIN { pkt.dts } else { pkt.pts }
+    if t != std.i64.MIN { let _ = com_call_slot(mut state, sample, 36u64, t.cast_unsigned(), 0u64, 0u64) }
+    if pkt.duration != std.i64.MIN { let _ = com_call_slot(mut state, sample, 38u64, pkt.duration.cast_unsigned(), 0u64, 0u64) }
+    if pkt.is_key { let _ = mf_attr_set_u32(mut state, sample, MF_SAMPLE_CLEAN_POINT, 1u32) }
+    let _ = com_call_release(mut state, sample)
+}
+
+priv fn winedmo_read(mut state: MfCodecs4State, key: u64, idx_va: u64, out_va: u64, bsz_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if idx_va == 0u64 || out_va == 0u64 || bsz_va == 0u64
+        || !writable(idx_va, 4u64) || !writable(out_va, 32u64) || !readable(out_va, 8u64) || !writable(bsz_va, 4u64)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    let buf_va = guest_rd_u64_raw(out_va)
+    if buf_va == 0u64 || !readable(buf_va, 8u64) { return STATUS_INVALID_PARAMETER }
+    let sess = match winedmo_checkout(mut state, key) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    let sc = priv_alloc_zero(mut state, 16u64)
+    if sc == 0u64 { winedmo_checkin(mut state, key, move sess); return STATUS_NO_MEMORY }
+    let hr5 = com_call_slot(mut state, buf_va, 5u64, sc, sc + 8u64, 0u64)
+    let hr4 = if hr5 >= 0i32 { com_call_slot(mut state, buf_va, 4u64, sc + 8u64, 0u64, 0u64) } else { hr5 }
+    let data_va = guest_rd_u64_raw(sc)
+    let cap = guest_rd_u32(sc + 8u64).to_u64()
+    priv_free(mut state, sc)
+    if hr5 < 0i32 || hr4 < 0i32 {
+        winedmo_checkin(mut state, key, move sess)
+        return STATUS_UNSUCCESSFUL
+    }
+    if !sess.has_pending {
+        let fetched = if sess.is_av {
+            MfCodecs4Host.winedmo_av_read(sess.av_handle)
+        } else {
+            wave_next(mut state, mut sess.wave)
+        }
+        match move fetched {
+            .Ok(p) => {
+                sess.pending = move p
+                sess.has_pending = true
+            }
+            .Err(e) => {
+                let _ = com_call_slot(mut state, buf_va, 3u64, 0u64, 0u64, 0u64)
+                guest_wr_u32(out_va + 8u64, 0u32)
+                guest_wr_u32(bsz_va, 0u32)
+                guest_wr_u32(idx_va, 0u32)
+                winedmo_checkin(mut state, key, move sess)
+                return e
+            }
+        }
+    }
+    let sz = sess.pending.data.len()
+    if sz > cap {
+        let _ = com_call_slot(mut state, buf_va, 3u64, 0u64, 0u64, 0u64)
+        guest_wr_u32(out_va + 8u64, 0u32)
+        guest_wr_u32(idx_va, 0u32)
+        guest_wr_u32(bsz_va, low_u32(sz))
+        winedmo_checkin(mut state, key, move sess)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if sz > 0u64 {
+        if data_va == 0u64 || !writable(data_va, sz) {
+            winedmo_checkin(mut state, key, move sess)
+            return STATUS_INVALID_PARAMETER
+        }
+        guest_write_bytes(data_va, sess.pending.data.view_of())
+    }
+    if com_call_slot(mut state, buf_va, 3u64, sz, 0u64, 0u64) < 0i32 {
+        winedmo_checkin(mut state, key, move sess)
+        return STATUS_UNSUCCESSFUL
+    }
+    winedmo_set_sample_fields(mut state, buf_va, sess.pending)
+    let fl = (if sess.pending.is_key { 1u32 } else { 0u32 })
+        | (if sess.pending.pts != std.i64.MIN { 2u32 } else { 0u32 })
+        | (if sess.pending.duration != std.i64.MIN { 4u32 } else { 0u32 })
+    guest_wr_u32(out_va + 8u64, fl)
+    guest_wr_u64(out_va + 16u64, sess.pending.pts.cast_unsigned())
+    guest_wr_u64(out_va + 24u64, sess.pending.duration.cast_unsigned())
+    guest_wr_u32(idx_va, sess.pending.stream)
+    guest_wr_u32(bsz_va, low_u32(sz))
+    sess.has_pending = false
+    sess.pending = empty_packet()
+    winedmo_checkin(mut state, key, move sess)
+    STATUS_SUCCESS
+}

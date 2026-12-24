@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/drmclien.rs (Wine 11.23 dlls/drmclien/,
+// LGPL-2.1-or-later) and crates/win32-rt/src/misc/strmdll.rs (Wine 11.23
+// dlls/strmdll/, LGPL-2.1-or-later).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// `drmclien.dll` (31 exports) and `strmdll.dll` (5 exports).
+namespace win32_t3_mf_codecs_4
+
+/// Windows Media DRM Client version 9.0 (packed major << 16 | minor).
+pub const DRMCLIEN_VERSION: u32 = 0x0009_0000u32
+priv const PM_LICENSE_FILE_NAME: str = "pmlicense.dat"
+
+priv fn drm_get_version(pdw_version: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if pdw_version == 0u64 || !writable(pdw_version, 4u64) { return E_POINTER }
+    guest_wr_u32(pdw_version, DRMCLIEN_VERSION)
+    S_OK
+}
+
+priv fn drm_set_app_sec(mut state: MfCodecs4State, dw_app_sec: u32) -> i32 {
+    state.drm_app_sec = dw_app_sec
+    S_OK
+}
+
+priv fn drm_set_license_store(mut state: MfCodecs4State, psz_store_path: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    let .Some(s) = read_cstr_lossy(psz_store_path, 32768u64) else { return E_INVALIDARG }
+    state.drm_license_store = s
+    S_OK
+}
+
+priv fn drm_get_pm_license_file_name(psz_file_name: u64, pdw_len: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if pdw_len == 0u64 || !writable(pdw_len, 4u64) { return E_POINTER }
+    let needed = (PM_LICENSE_FILE_NAME.len() + 1u64).to_u32()
+    let cap = guest_rd_u32(pdw_len)
+    guest_wr_u32(pdw_len, needed)
+    if psz_file_name == 0u64 { return S_OK }
+    if cap < needed { return HRESULT_INSUFFICIENT_BUFFER }
+    if !writable(psz_file_name, needed.to_u64()) { return E_POINTER }
+    for i in 0u64..PM_LICENSE_FILE_NAME.len() {
+        guest_wr_u8(psz_file_name + i, PM_LICENSE_FILE_NAME.byte(i))
+    }
+    guest_wr_u8(psz_file_name + PM_LICENSE_FILE_NAME.len(), 0u8)
+    S_OK
+}
+
+priv fn drm_get_pm_license_size(pdw_size: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if pdw_size == 0u64 || !writable(pdw_size, 4u64) { return E_POINTER }
+    guest_wr_u32(pdw_size, 0u32)
+    E_NOTIMPL
+}
+
+priv fn drm_can_decrypt(pf_can_decrypt: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if pf_can_decrypt == 0u64 || !writable(pf_can_decrypt, 4u64) { return E_POINTER }
+    guest_wr_u32(pf_can_decrypt, FALSE.cast_unsigned())
+    S_OK
+}
+
+priv fn drm_query_xfer_to_pm(pf_can_xfer: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if pf_can_xfer != 0u64 && writable(pf_can_xfer, 4u64) {
+        guest_wr_u32(pf_can_xfer, FALSE.cast_unsigned())
+    }
+    E_NOTIMPL
+}
+
+priv fn drm_get_licenses(pc_lic: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    if pc_lic != 0u64 && writable(pc_lic, 4u64) {
+        guest_wr_u32(pc_lic, 0u32)
+    }
+    E_NOTIMPL
+}
+
+/// Inspect the current `drmclien.dll` application security level (default `150`).
+pub fn drmclien_app_sec(state: MfCodecs4State) -> u32 { state.drm_app_sec }
+
+/// Inspect the configured `drmclien.dll` license store path.
+pub fn drmclien_license_store(state: MfCodecs4State) -> str { state.drm_license_store.clone() }
+
+// ---------------------------------------------------------------------------
+// `strmdll.dll` (5 exports)
+// ---------------------------------------------------------------------------
+
+priv fn strm_create_asf_format_set(pp_format_set: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    if pp_format_set == 0u64 || !writable(pp_format_set, 8u64) { return E_POINTER }
+    guest_wr_u64(pp_format_set, 0u64)
+    E_NOTIMPL
+}
+
+priv fn strm_ns_security_library_init(mut state: MfCodecs4State) -> i32 {
+    state.strm_security_init = true
+    S_OK
+}
+
+priv fn strm_select_media_stream(pp_stream: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, MfCodecs4Host
+} {
+    write_null_out(pp_stream)
+    E_NOTIMPL
+}
+
+/// Inspect whether `strmdll!NSSecurityLibraryInit` has been called on `state`.
+pub fn strmdll_security_initialized(state: MfCodecs4State) -> bool { state.strm_security_init }
