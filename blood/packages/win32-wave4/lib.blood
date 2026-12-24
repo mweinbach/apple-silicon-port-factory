@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Stage 2 (`--emit staticlib --rt-prefix wave4`) shard covering the 27
+/// `staticlib`-safe Wave W4 Win32 packages (`0x50..0x6A`).
+///
+/// Only `0x68 win32-winsqlite3-ext` (5 `.DataPtr` exports) is initialized
+/// eagerly inside `wave4_create`; the remaining 26 packages stay as empty
+/// 0-or-1 `Vec<T>` slots until their first dispatched VA. State lives inside a
+/// cross-thread, generation-checked `std.hot` handle managed by `port_wave_abi`
+/// (zero `std.Unsafe`, zero TLS/global slots, zero `LazyCell`/`Shared`/`Mutex`).
+namespace win32_wave4
+
+priv const WAVE4_PREFIX_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+priv const WAVE4_PREFIX_VAL: u64 = 0xFFFF_4000_0000_0000u64
+priv const WAVE4_EXIT_FAULT: u32 = 125u32
+
+/// Slots `0x50..0x5D` (14 packages; each `Vec` holds 0 or 1 heap-resident state).
+priv struct Wave4GroupA {
+    win32u_core: Vec<win32_win32u_core.Win32uCoreState>
+    win32u_b: Vec<win32_win32u_b.Win32uBState>
+    win32u_c: Vec<win32_win32u_c.Win32uCState>
+    win32u_d: Vec<win32_win32u_d.Win32uDState>
+    win32u_e: Vec<win32_win32u_e.Win32uEState>
+    win32u_f: Vec<win32_win32u_f.Win32uFState>
+    icu_core: Vec<win32_icu_core.IcuCoreState>
+    icu_b: Vec<win32_icu_b.IcuBState>
+    msi_core: Vec<win32_msi_core.MsiCoreState>
+    msi_b: Vec<win32_msi_b.MsiBState>
+    msi_c: Vec<win32_msi_c.MsiCState>
+    netapi32_core: Vec<win32_netapi32_core.NetApi32CoreState>
+    netapi32_b: Vec<win32_netapi32_b.NetApi32BState>
+    propsys_core: Vec<win32_propsys_core.PropsysCoreState>
+}
+
+/// Slots `0x5E..0x6A` (13 packages; each `Vec` holds 0 or 1 heap-resident state).
+priv struct Wave4GroupB {
+    propsys_b: Vec<win32_propsys_b.PropsysBState>
+    winsock_ext: Vec<win32_winsock_ext.WinsockExtState>
+    dbghelp_ext: Vec<win32_dbghelp_ext.DbghelpExtState>
+    wintrust_ext: Vec<win32_wintrust_ext.WintrustExtState>
+    dnsapi_ext: Vec<win32_dnsapi_ext.DnsapiExtState>
+    shcore_ext: Vec<win32_shcore_ext.ShcoreExtState>
+    iphlpapi_ext: Vec<win32_iphlpapi_ext.IphlpapiExtState>
+    uxtheme_ext: Vec<win32_uxtheme_ext.UxthemeExtState>
+    wininet_ext: Vec<win32_wininet_ext.WininetExtState>
+    winhttp_ext: Vec<win32_winhttp_ext.WinHttpExtState>
+    winsqlite3_ext: Vec<win32_winsqlite3_ext.Winsqlite3ExtState>
+    imm32_ext: Vec<win32_imm32_ext.Imm32ExtState>
+    sechost_cfgmgr: Vec<win32_sechost_cfgmgr_ext.SechostCfgmgrState>
+}
+
+priv struct Wave4State {
+    exports: port_wave_abi.FlatExportTable
+    ga: Wave4GroupA
+    gb: Wave4GroupB
+}
+
+priv fn wave4_slot_of(va: u64) -> u64 {
+    (va >> 24u32) & 0xFFu64
+}
+
+priv fn create_wave4_state() -> Option<Wave4State> needs { port_guest_mem.GuestMemSys } {
+    let .Ok(sqlite_st) = try win32_winsqlite3_ext.Winsqlite3ExtState.new() else {
+        return .None
+    }
+    let .Some(exports) = build_wave4_export_table(sqlite_st) else {
+        sqlite_st.destroy()
+        return .None
+    }
+    let v_sqlite: Vec<win32_winsqlite3_ext.Winsqlite3ExtState> = []
+    v_sqlite.push(move sqlite_st)
+    .Some(Wave4State {
+        exports: move exports
+        ga: Wave4GroupA {
+            win32u_core: []
+            win32u_b: []
+            win32u_c: []
+            win32u_d: []
+            win32u_e: []
+            win32u_f: []
+            icu_core: []
+            icu_b: []
+            msi_core: []
+            msi_b: []
+            msi_c: []
+            netapi32_core: []
+            netapi32_b: []
+            propsys_core: []
+        }
+        gb: Wave4GroupB {
+            propsys_b: []
+            winsock_ext: []
+            dbghelp_ext: []
+            wintrust_ext: []
+            dnsapi_ext: []
+            shcore_ext: []
+            iphlpapi_ext: []
+            uxtheme_ext: []
+            wininet_ext: []
+            winhttp_ext: []
+            winsqlite3_ext: move v_sqlite
+            imm32_ext: []
+            sechost_cfgmgr: []
+        }
+    })
+}
+
+priv fn destroy_wave4_state(mut st: Wave4State) needs { port_guest_mem.GuestMemSys } {
+    // Reverse slot order (`0x6A` down to `0x50`).
+    if !st.gb.sechost_cfgmgr.is_empty() { st.gb.sechost_cfgmgr[0].destroy() }
+    if !st.gb.imm32_ext.is_empty() { st.gb.imm32_ext[0].destroy() }
+    if !st.gb.winsqlite3_ext.is_empty() { st.gb.winsqlite3_ext[0].destroy() }
+    if !st.gb.winhttp_ext.is_empty() { st.gb.winhttp_ext[0].destroy() }
+    if !st.gb.wininet_ext.is_empty() { st.gb.wininet_ext[0].destroy() }
+    if !st.gb.uxtheme_ext.is_empty() { st.gb.uxtheme_ext[0].destroy() }
+    if !st.gb.iphlpapi_ext.is_empty() { st.gb.iphlpapi_ext[0].destroy() }
+    if !st.gb.shcore_ext.is_empty() { st.gb.shcore_ext[0].destroy() }
+    if !st.gb.dnsapi_ext.is_empty() { st.gb.dnsapi_ext[0].destroy() }
+    if !st.gb.wintrust_ext.is_empty() { st.gb.wintrust_ext[0].destroy() }
+    if !st.gb.dbghelp_ext.is_empty() { st.gb.dbghelp_ext[0].destroy() }
+    if !st.gb.winsock_ext.is_empty() { st.gb.winsock_ext[0].destroy() }
+    if !st.gb.propsys_b.is_empty() { st.gb.propsys_b[0].destroy() }
+
+    if !st.ga.propsys_core.is_empty() { st.ga.propsys_core[0].destroy() }
+    if !st.ga.netapi32_b.is_empty() { st.ga.netapi32_b[0].destroy() }
+    if !st.ga.netapi32_core.is_empty() { st.ga.netapi32_core[0].destroy() }
+    if !st.ga.msi_c.is_empty() { st.ga.msi_c[0].destroy() }
+    if !st.ga.msi_b.is_empty() { st.ga.msi_b[0].destroy() }
+    if !st.ga.msi_core.is_empty() { st.ga.msi_core[0].destroy() }
+    if !st.ga.icu_b.is_empty() { st.ga.icu_b[0].destroy() }
+    if !st.ga.icu_core.is_empty() { st.ga.icu_core[0].destroy() }
+    if !st.ga.win32u_f.is_empty() { st.ga.win32u_f[0].destroy() }
+    if !st.ga.win32u_e.is_empty() { st.ga.win32u_e[0].destroy() }
+    if !st.ga.win32u_d.is_empty() { st.ga.win32u_d[0].destroy() }
+    if !st.ga.win32u_c.is_empty() { st.ga.win32u_c[0].destroy() }
+    if !st.ga.win32u_b.is_empty() { st.ga.win32u_b[0].destroy() }
+    if !st.ga.win32u_core.is_empty() { st.ga.win32u_core[0].destroy() }
+}
+
+priv fn contains_va_inner(va: u64) -> bool {
+    if (va & WAVE4_PREFIX_MASK) != WAVE4_PREFIX_VAL {
+        return false
+    }
+    match wave4_slot_of(va) {
+        0x50u64 => win32_win32u_core.is_dispatch_va(va)
+        0x51u64 => win32_win32u_b.is_dispatch_va(va)
+        0x52u64 => win32_win32u_c.is_dispatch_va(va)
+        0x53u64 => win32_win32u_d.is_dispatch_va(va)
+        0x54u64 => win32_win32u_e.is_dispatch_va(va)
+        0x55u64 => win32_win32u_f.is_dispatch_va(va)
+        0x56u64 => win32_icu_core.is_dispatch_va(va)
+        0x57u64 => win32_icu_b.is_dispatch_va(va)
+        0x58u64 => win32_msi_core.is_dispatch_va(va)
+        0x59u64 => win32_msi_b.is_dispatch_va(va)
+        0x5Au64 => win32_msi_c.is_dispatch_va(va)
+        0x5Bu64 => win32_netapi32_core.is_dispatch_va(va)
+        0x5Cu64 => win32_netapi32_b.is_dispatch_va(va)
+        // `0x5D` `is_dispatch_va` excludes the 140 `VTHUNK_BASE` COM slots;
+        // `is_any_token` covers both exports and COM vthunks.
+        0x5Du64 => win32_propsys_core.is_any_token(va)
+        0x5Eu64 => win32_propsys_b.is_dispatch_va(va)
+        0x5Fu64 => win32_winsock_ext.is_dispatch_va(va)
+        0x60u64 => win32_dbghelp_ext.is_dispatch_va(va)
+        0x61u64 => win32_wintrust_ext.is_dispatch_va(va)
+        0x62u64 => win32_dnsapi_ext.is_dispatch_va(va)
+        0x63u64 => win32_shcore_ext.is_dispatch_va(va)
+        0x64u64 => win32_iphlpapi_ext.is_dispatch_va(va)
+        0x65u64 => win32_uxtheme_ext.is_dispatch_va(va)
+        0x66u64 => win32_wininet_ext.is_dispatch_va(va)
+        0x67u64 => win32_winhttp_ext.is_dispatch_va(va)
+        0x68u64 => win32_winsqlite3_ext.is_dispatch_va(va)
+        0x69u64 => win32_imm32_ext.is_dispatch_va(va)
+        0x6Au64 => win32_sechost_cfgmgr_ext.is_dispatch_va(va)
+        _ => false
+    }
+}
+
+priv fn dispatch_inner(
+    mut st: Wave4State,
+    req: port_wave_abi.WaveCallReq,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    if !contains_va_inner(req.va) {
+        return port_wave_abi.WaveCallReply.unhandled()
+    }
+    let hc = port_wave_abi.req_to_host_call(req)
+    let wa = port_wave_abi.req_to_win64_args(req)
+    let slot = wave4_slot_of(hc.target_va)
+    if slot <= 0x5Du64 {
+        dispatch_wave4_a(mut st.ga, slot, hc, wa)
+    } else {
+        dispatch_wave4_b(mut st.gb, slot, hc, wa)
+    }
+}
+
+priv fn probe_bounds_impl(
+    out_begin: u64,
+    out_end: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    port_wave_abi.write_probe_bounds(out_begin, out_end)
+}
+
+priv fn create_impl() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(st) = create_wave4_state() else { return 0u64 }
+    port_wave_abi.handle_create<Wave4State>(move st)
+}
+
+priv fn export_count_impl(h: u64) -> u32 {
+    match port_wave_abi.handle_with<Wave4State, u32>(h, { st => st.exports.len() }) {
+        .Ok(n) => n
+        .Invalid | .Busy => 0u32
+    }
+}
+
+priv fn get_export_impl(
+    h: u64,
+    idx: u32,
+    out_rec: u64,
+    str_buf: u64,
+    str_cap: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || out_rec == 0u64 {
+        return -1i32
+    }
+    match port_wave_abi.handle_lease<Wave4State>(h) {
+        .Claimed { value } => {
+            let (lease, st) = value
+            let rc = st.exports.write_rec(idx, out_rec, str_buf, str_cap)
+            port_wave_abi.handle_restore<Wave4State>(move lease, move st)
+            rc
+        }
+        .Invalid | .Busy => -1i32
+    }
+}
+
+priv fn contains_va_impl(h: u64, va: u64) -> u32 {
+    match port_wave_abi.handle_with<Wave4State, u32>(h, { _st =>
+        if contains_va_inner(va) { 1u32 } else { 0u32 }
+    }) {
+        .Ok(v) => v
+        .Invalid | .Busy => 0u32
+    }
+}
+
+priv fn dispatch_impl(
+    h: u64,
+    req_ptr: u64,
+    reply_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || req_ptr == 0u64 || reply_ptr == 0u64 {
+        return port_wave_abi.WAVE_DISPATCH_INVALID
+    }
+    match port_wave_abi.handle_lease<Wave4State>(h) {
+        .Claimed { value } => {
+            let (lease, st) = value
+            let .Some((req, saved)) = port_wave_abi.begin_dispatch(req_ptr) else {
+                port_wave_abi.handle_restore<Wave4State>(move lease, move st)
+                return port_wave_abi.WAVE_DISPATCH_INVALID
+            }
+            let reply = dispatch_inner(mut st, req)
+            port_wave_abi.handle_restore<Wave4State>(move lease, move st)
+            port_wave_abi.finish_dispatch(reply_ptr, mut reply, saved)
+        }
+        .Invalid => port_wave_abi.WAVE_DISPATCH_INVALID
+        .Busy => port_wave_abi.WAVE_DISPATCH_BUSY
+    }
+}
+
+priv fn destroy_impl(h: u64) needs { port_guest_mem.GuestMemSys } {
+    if port_wave_abi.handle_take<Wave4State>(h) is .Some(st) {
+        destroy_wave4_state(mut st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard 7-symbol Stage 2 staticlib C-ABI surface
+// ---------------------------------------------------------------------------
+
+/// Write this shard's localized guarded-probe `[begin, end)` bounds.
+@export("wave4_probe_bounds")
+pub fn wave4_probe_bounds(out_begin: u64, out_end: u64) {
+    provide { port_guest_mem.GuestMemSys } { probe_bounds_impl(out_begin, out_end) }
+}
+
+/// Allocate shard state, eagerly initialize `0x68 win32-winsqlite3-ext`, build
+/// the flattened export table, and return an opaque handle (or `0` on failure).
+@export("wave4_create")
+pub fn wave4_create() -> u64 {
+    provide { port_guest_mem.GuestMemSys } { create_impl() }
+}
+
+/// Return the number of flattened export records for `h` (`0` if invalid/busy).
+@export("wave4_export_count")
+pub fn wave4_export_count(h: u64) -> u32 {
+    export_count_impl(h)
+}
+
+/// Serialize export record `idx` into `out_rec` and `str_buf[0..str_cap]`.
+/// Returns `0` ok, `-1` invalid/OOB/null/busy, or `<= -2` negative required bytes.
+@export("wave4_get_export")
+pub fn wave4_get_export(h: u64, idx: u32, out_rec: u64, str_buf: u64, str_cap: u32) -> i32 {
+    provide { port_guest_mem.GuestMemSys } {
+        get_export_impl(h, idx, out_rec, str_buf, str_cap)
+    }
+}
+
+/// Return `1` iff `h` is valid and `va` is handled by slots `0x50..0x6A`
+/// (including internal COM/vthunk/callback sub-bands), else `0`.
+@export("wave4_contains_va")
+pub fn wave4_contains_va(h: u64, va: u64) -> u32 {
+    contains_va_impl(h, va)
+}
+
+/// Dispatch one Win64 call described by `req_ptr` and write the reply to `reply_ptr`.
+/// Returns `0` ok, `-1` invalid handle or null pointer, or `-2` handle busy.
+@export("wave4_dispatch")
+pub fn wave4_dispatch(h: u64, req_ptr: u64, reply_ptr: u64) -> i32 {
+    provide { port_guest_mem.GuestMemSys } { dispatch_impl(h, req_ptr, reply_ptr) }
+}
+
+/// Destroy all initialized package states in reverse slot order and invalidate `h`.
+@export("wave4_destroy")
+pub fn wave4_destroy(h: u64) {
+    provide { port_guest_mem.GuestMemSys } { destroy_impl(h) }
+}

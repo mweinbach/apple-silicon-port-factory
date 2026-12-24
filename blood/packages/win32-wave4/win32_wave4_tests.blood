@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace win32_wave4
+
+priv fn assert_primary_band(h: u64, base: u64, count: u64, stride: u64) {
+    assert count > 0u64
+    assert contains_va_impl(h, base) == 1u32
+    assert contains_va_impl(h, base + (count - 1u64) * stride) == 1u32
+    assert contains_va_impl(h, base + 1u64) == 0u32
+    assert contains_va_impl(h, base + 8u64) == 0u32
+    assert contains_va_impl(h, base + count * stride) == 0u32
+}
+
+priv fn do_dispatch(
+    h: u64,
+    req_va: u64,
+    rep_va: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> port_wave_abi.WaveCallReply needs { port_guest_mem.GuestMemSys } {
+    assert port_wave_abi.write_call_req(req_va, req)
+    assert dispatch_impl(h, req_va, rep_va) == port_wave_abi.WAVE_DISPATCH_OK
+    let .Some(rep) = port_wave_abi.read_call_reply(rep_va) else {
+        assert false
+        return port_wave_abi.WaveCallReply.unhandled()
+    }
+    move rep
+}
+
+test "FlatExportTable round-trips 1:1 against direct registration with data sizes" {
+    provide { port_guest_mem.GuestMemSys } {
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let rec_va = page
+        let str_va = page + 0x100u64
+        let str_cap = (ps - 0x100u64).to_u32()
+
+        // Bounds & null-pointer checks on `wave4_get_export`.
+        let count = export_count_impl(h)
+        assert count > 0u32
+        assert export_count_impl(0u64) == 0u32
+        assert export_count_impl(0xDEAD_BEEFu64) == 0u32
+        assert get_export_impl(0u64, 0u32, rec_va, str_va, str_cap) == -1i32
+        assert get_export_impl(0xDEAD_BEEFu64, 0u32, rec_va, str_va, str_cap) == -1i32
+        assert get_export_impl(h, count, rec_va, str_va, str_cap) == -1i32
+        assert get_export_impl(h, 0u32, 0u64, str_va, str_cap) == -1i32
+        let probe_rc = get_export_impl(h, 0u32, rec_va, 0u64, 0u32)
+        assert probe_rc <= -2i32
+        let need0 = (0i32 - probe_rc).to_u32()
+        assert get_export_impl(h, 0u32, rec_va, 0u64, need0) == -1i32
+
+        // Direct registration in slot order `0x50..0x6A` (separate sqlite state for comparison).
+        let direct_sqlite = win32_winsqlite3_ext.Winsqlite3ExtState.new()?
+        defer direct_sqlite.destroy()
+        let direct_reg = win32_abi_core.DllRegistry.new()
+        assert register_wave4_exports(mut direct_reg, direct_sqlite)
+
+        let rebuilt_reg = win32_abi_core.DllRegistry.new()
+        let host_reg = win32_abi_core.DllRegistry.new()
+        let uga_alias_va = 0xFFFF_3000_0000_2521u64
+        host_reg.register_export("win32u.dll", .Ordinal(2521u16), .FnPtr(uga_alias_va))
+
+        let flat_fn: u64 = 0u64
+        let flat_data: u64 = 0u64
+        let flat_fwd: u64 = 0u64
+        let flat_ord_only: u64 = 0u64
+        let flat_dual: u64 = 0u64
+        let data_size_sum: u64 = 0u64
+        let saw_version_str = false
+
+        for idx in 0u32..count {
+            let need_rc = get_export_impl(h, idx, rec_va, 0u64, 0u32)
+            assert need_rc <= -2i32
+            let need = (0i32 - need_rc).to_u32()
+            assert need <= str_cap
+            assert get_export_impl(h, idx, rec_va, str_va, need) == 0i32
+            let .Some(rec) = port_wave_abi.read_export_rec(rec_va) else { assert false; return }
+            let buf: Vec<u8> = Vec.with_capacity(need.to_u64())
+            for _ in 0u32..need { buf.push(0u8) }
+            port_guest_mem.read_into(str_va, mut buf)?
+            let .Some(dec) = port_wave_abi.decode_export_rec(rec, buf.view_of()) else {
+                assert false
+                return
+            }
+            if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FN_PTR {
+                flat_fn += 1u64
+            } else if dec.kind == port_wave_abi.WAVE_EXPORT_KIND_DATA_PTR {
+                flat_data += 1u64
+                assert dec.dll == "winsqlite3.dll"
+                assert dec.va != 0u64
+                assert dec.data_size > 0u64
+                data_size_sum += dec.data_size
+                if dec.name == .Some("sqlite3_version") {
+                    assert dec.data_size == 7u64
+                    assert port_guest_mem.GuestMemSys.rd_u8(dec.va) == '3'
+                    assert port_guest_mem.GuestMemSys.rd_u8(dec.va + 1u64) == '.'
+                    saw_version_str = true
+                }
+            } else {
+                assert dec.kind == port_wave_abi.WAVE_EXPORT_KIND_FORWARD
+                flat_fwd += 1u64
+            }
+            if dec.name.is_none() && dec.ordinal.is_some() {
+                flat_ord_only += 1u64
+            } else if dec.name.is_some() && dec.ordinal.is_some() {
+                flat_dual += 1u64
+            }
+            assert port_wave_abi.apply_export_rec(mut rebuilt_reg, rec, buf.view_of())
+            let _ = port_wave_abi.apply_export_rec(mut host_reg, rec, buf.view_of())
+        }
+
+        assert flat_data == 5u64
+        // 8 + 4 + 8 + 4 + 7 = 31 bytes across the 5 winsqlite3.dll data exports.
+        assert data_size_sum == 31u64
+        assert saw_version_str
+        // `win32u.dll!#2521` existing concrete alias preserved; named export still attached.
+        assert host_reg.lookup_direct("win32u.dll", .Ordinal(2521u16)) == .Some(.FnPtr(uga_alias_va))
+        assert host_reg.lookup_direct("win32u.dll", .Name("GetProcessUIContextInformation"))
+            == .Some(.FnPtr(win32_win32u_core.DISPATCH_BASE))
+        // On a fresh registry, both `.Name` and `.Ordinal(2521)` bind to `0x50`.
+        assert rebuilt_reg.lookup_direct("win32u.dll", .Ordinal(2521u16))
+            == .Some(.FnPtr(win32_win32u_core.DISPATCH_BASE))
+
+        // Exact bidirectional `(dll, key) -> target` equivalence (modulo distinct DataPtr slab VA).
+        let direct_total: u64 = 0u64
+        let direct_names: u64 = 0u64
+        let direct_ords: u64 = 0u64
+        let direct_data: u64 = 0u64
+        let direct_fwd: u64 = 0u64
+        let direct_fn: u64 = 0u64
+        direct_reg.for_each_builtin { dll, key, target =>
+            assert !(target is .WineStub { .. })
+            direct_total += 1u64
+            if key is .Name(_) { direct_names += 1u64 } else { direct_ords += 1u64 }
+            let .Some(got) = rebuilt_reg.lookup_direct(dll, key) else {
+                assert false
+                return
+            }
+            match target {
+                .DataPtr(dva) => {
+                    direct_data += 1u64
+                    assert dva != 0u64
+                    match got {
+                        .DataPtr(gva) => assert gva != 0u64
+                        _ => assert false
+                    }
+                }
+                .Forward { .. } => {
+                    direct_fwd += 1u64
+                    assert got == target
+                }
+                .FnPtr(_) => {
+                    direct_fn += 1u64
+                    assert got == target
+                }
+                .WineStub { .. } => assert false
+            }
+        }
+
+        let rebuilt_total: u64 = 0u64
+        rebuilt_reg.for_each_builtin { dll, key, _target =>
+            rebuilt_total += 1u64
+            assert direct_reg.lookup_direct(dll, key).is_some()
+        }
+        assert rebuilt_total == direct_total
+        assert direct_data == 5u64
+        assert flat_fn + flat_data + flat_fwd == count.to_u64()
+        assert count.to_u64() + flat_dual == direct_total
+        let _ = dbg("WAVE4_COUNTS flat=$count flat_fn=$flat_fn flat_data=$flat_data flat_fwd=$flat_fwd flat_ord_only=$flat_ord_only flat_dual=$flat_dual direct_total=$direct_total direct_names=$direct_names direct_ords=$direct_ords direct_fn=$direct_fn direct_fwd=$direct_fwd direct_data=$direct_data")
+    }
+}
+
+test "wave4_contains_va covers 0x50..0x6A primary and internal VAs and rejects neighbors" {
+    provide { port_guest_mem.GuestMemSys } {
+    let h = create_impl()
+    assert h != 0u64
+    defer destroy_impl(h)
+
+    assert_primary_band(h, win32_win32u_core.DISPATCH_BASE, win32_win32u_core.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_win32u_b.DISPATCH_BASE, win32_win32u_b.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_win32u_c.DISPATCH_BASE, win32_win32u_c.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_win32u_d.DISPATCH_BASE, win32_win32u_d.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_win32u_e.DISPATCH_BASE, win32_win32u_e.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_win32u_f.DISPATCH_BASE, win32_win32u_f.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_icu_core.DISPATCH_BASE, win32_icu_core.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_icu_b.DISPATCH_BASE, win32_icu_b.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_msi_core.DISPATCH_BASE, win32_msi_core.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_msi_b.DISPATCH_BASE, win32_msi_b.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_msi_c.DISPATCH_BASE, win32_msi_c.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_netapi32_core.DISPATCH_BASE, win32_netapi32_core.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_netapi32_b.DISPATCH_BASE, win32_netapi32_b.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_propsys_core.DISPATCH_BASE, win32_propsys_core.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_propsys_b.DISPATCH_BASE, win32_propsys_b.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_winsock_ext.DISPATCH_BASE, win32_winsock_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_dbghelp_ext.DISPATCH_BASE, win32_dbghelp_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_wintrust_ext.DISPATCH_BASE, win32_wintrust_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_dnsapi_ext.DISPATCH_BASE, win32_dnsapi_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_shcore_ext.DISPATCH_BASE, win32_shcore_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_iphlpapi_ext.DISPATCH_BASE, win32_iphlpapi_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_uxtheme_ext.DISPATCH_BASE, win32_uxtheme_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_wininet_ext.DISPATCH_BASE, win32_wininet_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_winhttp_ext.DISPATCH_BASE, win32_winhttp_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_winsqlite3_ext.DISPATCH_BASE, win32_winsqlite3_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_imm32_ext.DISPATCH_BASE, win32_imm32_ext.EXPORT_COUNT, 16u64)
+    assert_primary_band(h, win32_sechost_cfgmgr_ext.DISPATCH_BASE, win32_sechost_cfgmgr_ext.EXPORT_COUNT, 16u64)
+
+    // `0x5D` `is_any_token` covers `VTHUNK_BASE` even though `is_dispatch_va` does not.
+    assert !win32_propsys_core.is_dispatch_va(win32_propsys_core.VTHUNK_BASE)
+    assert_primary_band(h, win32_propsys_core.VTHUNK_BASE, win32_propsys_core.VTHUNK_COUNT, 16u64)
+
+    // Internal COM / callback / vthunk sub-bands across W4.
+    assert_primary_band(h, win32_icu_core.UITER_CB_BASE, win32_icu_core.UITER_CB_COUNT, 16u64)
+    assert_primary_band(h, win32_icu_core.SORT_REDIRECT_BASE, win32_icu_core.SORT_REDIRECT_COUNT, 16u64)
+    assert_primary_band(h, win32_msi_core.COM_VTABLE_BASE, win32_msi_core.COM_VTABLE_SLOT_COUNT, 16u64)
+    assert win32_msi_b.COM_VTABLE_COUNT == 14u64
+    for i in 0u64..win32_msi_b.COM_VTABLE_COUNT {
+        assert contains_va_impl(h, win32_msi_b.COM_VTABLE_BASE + i * 16u64) == 1u32
+    }
+    assert contains_va_impl(h, win32_msi_b.COM_VTABLE_END) == 0u32
+    assert_primary_band(h, win32_propsys_b.VTABLE_BASE, win32_propsys_b.VTABLE_SLOT_COUNT, 16u64)
+    assert_primary_band(h, win32_wintrust_ext.DISPATCH_BASE + 128u64 * 16u64, 6u64, 16u64)
+    assert win32_shcore_ext.COM_METHOD_COUNT == 261u64
+    for i in 0u64..win32_shcore_ext.COM_METHOD_COUNT {
+        assert contains_va_impl(h, win32_shcore_ext.COM_DISPATCH_BASE + i * 16u64) == 1u32
+    }
+    assert contains_va_impl(h, win32_shcore_ext.COM_DISPATCH_END) == 0u32
+    assert contains_va_impl(h, win32_uxtheme_ext.ANIMATION_TIMER_PROC_VA) == 1u32
+    assert contains_va_impl(h, win32_uxtheme_ext.TASK_DIALOG_WNDPROC_VA) == 1u32
+    assert contains_va_impl(h, win32_uxtheme_ext.MASTER_SUBCLASS_WNDPROC_VA) == 1u32
+    assert_primary_band(h, win32_winsqlite3_ext.VFS_UTIL_BASE, win32_winsqlite3_ext.VFS_UTIL_COUNT, 16u64)
+    assert contains_va_impl(h, win32_imm32_ext.SOFT_KBD_WNDPROC_VA) == 1u32
+
+    // Reject adjacent slots, wrong prefixes, null, and invalid handles.
+    assert contains_va_impl(h, 0u64) == 0u32
+    assert contains_va_impl(h, 0xFFFF_4000_4F00_0000u64) == 0u32
+    assert contains_va_impl(h, 0xFFFF_4000_4FFF_FFF0u64) == 0u32
+    assert contains_va_impl(h, 0xFFFF_4000_6B00_0000u64) == 0u32
+    assert contains_va_impl(h, 0xFFFF_4000_6C00_0000u64) == 0u32
+    assert contains_va_impl(h, 0x0000_0000_5000_0000u64) == 0u32
+    assert contains_va_impl(h, 0xFFFF_5000_5000_0000u64) == 0u32
+    assert contains_va_impl(0u64, win32_win32u_core.DISPATCH_BASE) == 0u32
+    assert contains_va_impl(0xDEAD_BEEFu64, win32_win32u_core.DISPATCH_BASE) == 0u32
+    }
+}
+
+test "wave4 dispatch XMM probe_bounds TLS mirroring and post-destroy lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+
+        let b_va = page
+        let e_va = page + 8u64
+        let req_va = page + 0x100u64
+        let rep_va = page + 0x300u64
+        let rec_va = page + 0x500u64
+        let str_va = page + 0x600u64
+
+        probe_bounds_impl(b_va, e_va)
+        probe_bounds_impl(0u64, 0u64)
+        let pb = port_guest_mem.probe_bounds()
+        assert port_guest_mem.GuestMemSys.rd_u64(b_va) == pb.begin
+        assert port_guest_mem.GuestMemSys.rd_u64(e_va) == pb.end
+        assert pb.begin < pb.end
+
+        let h = create_impl()
+        assert h != 0u64
+
+        // Verify only `0x68 win32-winsqlite3-ext` is eagerly initialized on create (26 empty).
+        let saw_busy = false
+        match port_wave_abi.handle_lease<Wave4State>(h) {
+            .Claimed { value } => {
+                let (lease, st) = value
+                assert st.ga.win32u_core.is_empty() && st.ga.win32u_b.is_empty()
+                assert st.ga.win32u_c.is_empty() && st.ga.win32u_d.is_empty()
+                assert st.ga.win32u_e.is_empty() && st.ga.win32u_f.is_empty()
+                assert st.ga.icu_core.is_empty() && st.ga.icu_b.is_empty()
+                assert st.ga.msi_core.is_empty() && st.ga.msi_b.is_empty() && st.ga.msi_c.is_empty()
+                assert st.ga.netapi32_core.is_empty() && st.ga.netapi32_b.is_empty()
+                assert st.ga.propsys_core.is_empty()
+                assert st.gb.propsys_b.is_empty() && st.gb.winsock_ext.is_empty()
+                assert st.gb.dbghelp_ext.is_empty() && st.gb.wintrust_ext.is_empty()
+                assert st.gb.dnsapi_ext.is_empty() && st.gb.shcore_ext.is_empty()
+                assert st.gb.iphlpapi_ext.is_empty() && st.gb.uxtheme_ext.is_empty()
+                assert st.gb.wininet_ext.is_empty() && st.gb.winhttp_ext.is_empty()
+                assert st.gb.winsqlite3_ext.len() == 1u64
+                assert st.gb.imm32_ext.is_empty() && st.gb.sechost_cfgmgr.is_empty()
+                saw_busy = dispatch_impl(h, req_va, rep_va) == port_wave_abi.WAVE_DISPATCH_BUSY
+                port_wave_abi.handle_restore<Wave4State>(move lease, move st)
+            }
+            .Invalid | .Busy => {}
+        }
+        assert saw_busy
+
+        // Invalid handle & null pointer checks.
+        assert dispatch_impl(0u64, req_va, rep_va) == -1i32
+        assert dispatch_impl(0xDEAD_BEEFu64, req_va, rep_va) == -1i32
+        assert dispatch_impl(h, 0u64, rep_va) == -1i32
+        assert dispatch_impl(h, req_va, 0u64) == -1i32
+
+        // Unhandled VAs (adjacent slot and unmapped gap inside slot 0x50).
+        let rep_adj = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: 0xFFFF_4000_4F00_0000u64
+        })
+        assert rep_adj.status == port_wave_abi.WAVE_STATUS_UNHANDLED
+        let rep_gap = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: 0xFFFF_4000_5099_0000u64
+        })
+        assert rep_gap.status == port_wave_abi.WAVE_STATUS_UNHANDLED
+
+        // Save caller TLS slots 0..3 and confirm `wave4_dispatch` mirrors without clobbering caller.
+        let orig_err = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+        defer port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, orig_err)
+        port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, 0x7777u64)
+
+        // Real dispatch: `0x68` `sqlite3_libversion_number()` (slot 128) -> 3043002.
+        let rep_sql = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: win32_winsqlite3_ext.DISPATCH_BASE + 128u64 * 16u64
+            tls3: 87u64
+        })
+        assert rep_sql.status == port_wave_abi.WAVE_STATUS_CONTINUE
+        assert rep_sql.rax == 3_043_002u64
+        assert port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR) == 0x7777u64
+
+        // Real dispatch: `0x5D` `PropVariantToDoubleWithDefault(NULL, 42.5)` (slot 55) -> ContinueXmm(42.5).
+        let want_f64 = std.f64.to_bits(42.5)
+        let rep_xmm = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: win32_propsys_core.DISPATCH_BASE + 55u64 * 16u64
+            xmm1_lo: want_f64
+        })
+        assert rep_xmm.status == port_wave_abi.WAVE_STATUS_CONTINUE_XMM
+        assert rep_xmm.xmm0_lo == want_f64
+
+        // Real dispatch: `0x56` `u_getNumericValue('7')` (slot 39) -> ContinueXmm(7.0).
+        let rep_icu = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: win32_icu_core.DISPATCH_BASE + 39u64 * 16u64
+            rcx: 0x37u64
+        })
+        assert rep_icu.status == port_wave_abi.WAVE_STATUS_CONTINUE_XMM
+        assert rep_icu.xmm0_lo == std.f64.to_bits(7.0)
+
+        // Real dispatch: `0x5D` COM vthunk VA (`VTHUNK_BASE`), `0x63` COM VA, `0x59` COM VA, `0x68` VFS util.
+        let rep_vt = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: win32_propsys_core.VTHUNK_BASE
+        })
+        assert rep_vt.status == port_wave_abi.WAVE_STATUS_CONTINUE
+        let rep_sh = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: win32_shcore_ext.COM_DISPATCH_BASE
+        })
+        assert rep_sh.status == port_wave_abi.WAVE_STATUS_CONTINUE
+        let rep_msi = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: win32_msi_b.COM_VTABLE_BASE
+        })
+        assert rep_msi.status == port_wave_abi.WAVE_STATUS_CONTINUE
+        let rep_vfs = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: win32_winsqlite3_ext.VFS_UTIL_BASE
+        })
+        assert rep_vfs.status == port_wave_abi.WAVE_STATUS_CONTINUE
+
+        // Real dispatch: primary slot `0x50` and `0x6A` (Group A and Group B ends).
+        let rep_50 = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: win32_win32u_core.DISPATCH_BASE
+        })
+        assert rep_50.status == port_wave_abi.WAVE_STATUS_CONTINUE
+        let rep_6a = do_dispatch(h, req_va, rep_va, port_wave_abi.WaveCallReq {
+            va: win32_sechost_cfgmgr_ext.DISPATCH_BASE
+        })
+        assert rep_6a.status == port_wave_abi.WAVE_STATUS_CONTINUE
+
+        // Destroy and verify post-destroy calls fail cleanly (including double destroy).
+        destroy_impl(h)
+        destroy_impl(h)
+        assert export_count_impl(h) == 0u32
+        assert contains_va_impl(h, win32_win32u_core.DISPATCH_BASE) == 0u32
+        assert get_export_impl(h, 0u32, rec_va, str_va, 256u32) == -1i32
+        assert dispatch_impl(h, req_va, rep_va) == -1i32
+    }
+}
