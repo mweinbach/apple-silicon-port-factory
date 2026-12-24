@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp/sensapi.rs and
+// crates/win32-rt/src/misc/winhttp.rs (`IsNetworkAlive`).
+// Win64 declarations from Wine 12.0-rc2 include/sensapi.h and
+// dlls/sensapi/sensapi.spec (Copyright 2005 Steven Edwards).
+
+/// SENSAPI connectivity and local reachability exports canonicalized onto
+/// `winhttp.dll` (`IsNetworkAlive`, `IsDestinationReachableA`,
+/// `IsDestinationReachableW`). External probes and DNS are outside this local
+/// provider; non-local hostnames fail closed with `ERROR_NOT_SUPPORTED`.
+namespace win32_winhttp_ext
+
+priv fn host_is_offline() -> bool needs { WinHttpExtHost } {
+    match WinHttpExtHost.is_offline_mode() {
+        .Handled(v) => v
+        .Unavailable => false
+    }
+}
+
+priv fn has_active_non_loopback(ifaces: [HostInterface]) -> bool {
+    for i in 0u64..ifaces.len() {
+        let iface = ifaces[i]
+        if iface.is_up && iface.is_running && !iface.is_loopback
+            && (!iface.ipv4.is_empty() || !iface.ipv6.is_empty())
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// `winhttp.dll!IsNetworkAlive` (canonicalized from `sensapi.dll`).
+pub fn is_network_alive(flags_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if host_is_offline() {
+        if flags_va != 0u64 { let _ = guest_wr_u32(flags_va, 0u32) }
+        return WIN32_FALSE
+    }
+    match WinHttpExtHost.enumerate_interfaces() {
+        .Ok(ifaces) => {
+            if has_active_non_loopback(ifaces.view_of()) {
+                if flags_va != 0u64 { let _ = guest_wr_u32(flags_va, NETWORK_ALIVE_LAN) }
+                WIN32_TRUE
+            } else {
+                if flags_va != 0u64 { let _ = guest_wr_u32(flags_va, 0u32) }
+                WIN32_FALSE
+            }
+        }
+        .Err(_) | .Unavailable => {
+            if flags_va != 0u64 { let _ = guest_wr_u32(flags_va, 0u32) }
+            WIN32_FALSE
+        }
+    }
+}
+
+/// Extract and validate the destination host from a UNC path, URL, or host literal.
+pub fn parse_sensapi_host(name: str) -> Result<str, u32> {
+    let host = if name.starts_with(r"\\") {
+        let rest = name[2u64..name.len()].clone()
+        let end: u64 = 0u64
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if b == 92u8 || b == 47u8 { break }
+            end += 1u64
+        }
+        rest[0u64..end].clone()
+    } else if name.contains("://") {
+        let .Ok(parsed) = parse_url_parts(name) else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        name[parsed.host_start..parsed.host_end].clone()
+    } else {
+        name.clone()
+    }
+    if host.len() >= 2u64 && host.byte(0u64) == 91u8 && host.byte(host.len() - 1u64) == 93u8 {
+        let inner = host[1u64..(host.len() - 1u64)].clone()
+        if parse_ipv6(inner).is_none() {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        return .Ok(move inner)
+    }
+    if host.is_empty() || str_has_ws_or_ctrl(host)
+        || str_contains_byte(host, 47u8) || str_contains_byte(host, 92u8)
+        || str_contains_byte(host, 91u8) || str_contains_byte(host, 93u8)
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if host.byte(host.len() - 1u64) == 46u8 {
+        .Ok(host[0u64..(host.len() - 1u64)].clone())
+    } else {
+        .Ok(move host)
+    }
+}
+
+priv fn iface_has_v4(iface: HostInterface, target: [u8; 4]) -> bool {
+    for i in 0u64..iface.ipv4.len() {
+        let a = iface.ipv4[i]
+        if a[0u64] == target[0u64] && a[1u64] == target[1u64]
+            && a[2u64] == target[2u64] && a[3u64] == target[3u64]
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn iface_has_v6(iface: HostInterface, target: [u8; 16]) -> bool {
+    for i in 0u64..iface.ipv6.len() {
+        let a = iface.ipv6[i]
+        let eq = for k in 0u64..16u64 {
+            if a[k] != target[k] { break false }
+        } else {
+            true
+        }
+        if eq { return true }
+    }
+    false
+}
+
+/// Evaluate local reachability and `QOCINFO` (`[dwSize, dwFlags, dwInSpeed, dwOutSpeed]`).
+pub fn check_destination_quality(
+    host: str,
+    ifaces: [HostInterface],
+    computer: Option<str>,
+    offline: bool,
+) -> Result<[u32; 4], u32> {
+    let is_comp = match computer {
+        .Some(c) => eq_ascii_icase(host, c)
+        .None => false
+    }
+    let local_name = eq_ascii_icase(host, "localhost") || is_comp
+    let numeric = parse_ip_addr(host)
+    if !local_name && numeric.is_none() {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let matched_idx: Option<u64> = .None
+    for i in 0u64..ifaces.len() {
+        let iface = ifaces[i]
+        if !iface.is_up { continue }
+        let ok = match numeric {
+            .Some(.V4(ip)) => iface_has_v4(iface, ip)
+            .Some(.V6(ip)) => iface_has_v6(iface, ip)
+            .None => iface.is_loopback && (!iface.ipv4.is_empty() || !iface.ipv6.is_empty())
+        }
+        if ok {
+            matched_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = matched_idx else {
+        return .Err(ERROR_NETWORK_UNREACHABLE)
+    }
+    let iface = ifaces[idx]
+    if !iface.is_loopback && offline {
+        return .Err(ERROR_NETWORK_UNREACHABLE)
+    }
+    let flags = if iface.is_loopback {
+        0u32
+    } else if iface.is_ppp {
+        NETWORK_ALIVE_WAN
+    } else {
+        NETWORK_ALIVE_LAN
+    }
+    let bps = iface.speed_bps / 8u64
+    let speed = if bps > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { bps.to_u32() }
+    .Ok([QOCINFO_SIZE, flags, speed, speed])
+}
+
+priv fn reachable_impl(
+    address_va: u64,
+    wide: bool,
+    qoc_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if address_va == 0u64 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if qoc_va != 0u64 {
+        if !is_accessible(qoc_va, QOCINFO_SIZE.to_u64(), true) {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        if (guest_rd_u32(qoc_va) ?? 0u32) != QOCINFO_SIZE {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+    let .Some(name) = read_terminated_text(address_va, wide, MAX_SENSAPI_STR_LEN) else {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let host = match parse_sensapi_host(name) {
+        .Ok(h) => move h
+        .Err(e) => return .Err(e)
+    }
+    let ifaces = match WinHttpExtHost.enumerate_interfaces() {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let qoc = match check_destination_quality(
+        host,
+        ifaces.view_of(),
+        WinHttpExtHost.computer_name(),
+        host_is_offline(),
+    ) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if qoc_va != 0u64 {
+        let _ = guest_wr_u32(qoc_va + 0u64, qoc[0u64])
+        let _ = guest_wr_u32(qoc_va + 4u64, qoc[1u64])
+        let _ = guest_wr_u32(qoc_va + 8u64, qoc[2u64])
+        let _ = guest_wr_u32(qoc_va + 12u64, qoc[3u64])
+    }
+    .Ok(())
+}
+
+/// `winhttp.dll!IsDestinationReachableA` (canonicalized from `sensapi.dll`).
+pub fn is_destination_reachable_a(
+    name_va: u64,
+    qoc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    match reachable_impl(name_va, false, qoc_va) {
+        .Ok(()) => WIN32_TRUE
+        .Err(code) => {
+            set_last_error(code)
+            WIN32_FALSE
+        }
+    }
+}
+
+/// `winhttp.dll!IsDestinationReachableW` (canonicalized from `sensapi.dll`).
+pub fn is_destination_reachable_w(
+    name_va: u64,
+    qoc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    match reachable_impl(name_va, true, qoc_va) {
+        .Ok(()) => WIN32_TRUE
+        .Err(code) => {
+            set_last_error(code)
+            WIN32_FALSE
+        }
+    }
+}

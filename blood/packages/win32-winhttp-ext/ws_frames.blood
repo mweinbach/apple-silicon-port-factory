@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp/socket/frames.rs (RFC 6455
+// client framing; adapted alongside Wine 12.0-rc2 dlls/winhttp/{socket,request}.c).
+// Copyright 2004 Mike McCormack for CodeWeavers, 2006 Rob Shearman for CodeWeavers,
+// 2008, 2011 Hans Leidekker for CodeWeavers, 2009 Juan Lang,
+// and the Wine project authors.
+
+/// RFC 6455 client WebSocket framing with incremental RFC 3629 UTF-8 validation
+/// across frame and call boundaries. Client masking keys come exclusively from
+/// `WinHttpExtHost.random_bytes(4)` (zero hardcoded keys, zero `std.crypto`).
+namespace win32_winhttp_ext
+
+priv const WS_MASK_CHUNK_LEN: u64 = 8192u64
+priv const WS_READ_CAP_MAX: u64 = 65536u64
+priv const WS_MAX_FRAME_LEN: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+/// Incremental RFC 3629 UTF-8 validator (zero allocation, transactional commit).
+@derive(Copy, Eq, Show)
+pub struct Utf8Validator {
+    need: u8 = 0u8
+    lo: u8 = 0x80u8
+    hi: u8 = 0xBFu8
+}
+
+/// Validate `bytes` continuing from `v`. Commits state back into `v` only on
+/// success so a rejected outgoing fragment can be retried cleanly.
+pub fn utf8_accept(mut v: Utf8Validator, bytes: [u8], last: bool) -> bool {
+    let need = v.need
+    let lo = v.lo
+    let hi = v.hi
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if need > 0u8 {
+            if b < lo || b > hi { return false }
+            need -= 1u8
+            lo = 0x80u8
+            hi = 0xBFu8
+        } else if b <= 0x7Fu8 {
+            // ASCII
+        } else if b >= 0xC2u8 && b <= 0xDFu8 {
+            need = 1u8
+            lo = 0x80u8
+            hi = 0xBFu8
+        } else if b == 0xE0u8 {
+            need = 2u8
+            lo = 0xA0u8
+            hi = 0xBFu8
+        } else if (b >= 0xE1u8 && b <= 0xECu8) || b == 0xEEu8 || b == 0xEFu8 {
+            need = 2u8
+            lo = 0x80u8
+            hi = 0xBFu8
+        } else if b == 0xEDu8 {
+            need = 2u8
+            lo = 0x80u8
+            hi = 0x9Fu8
+        } else if b == 0xF0u8 {
+            need = 3u8
+            lo = 0x90u8
+            hi = 0xBFu8
+        } else if b >= 0xF1u8 && b <= 0xF3u8 {
+            need = 3u8
+            lo = 0x80u8
+            hi = 0xBFu8
+        } else if b == 0xF4u8 {
+            need = 3u8
+            lo = 0x80u8
+            hi = 0x8Fu8
+        } else {
+            return false
+        }
+    }
+    if last && need != 0u8 { return false }
+    v.need = need
+    v.lo = lo
+    v.hi = hi
+    true
+}
+
+/// Validate that `bytes` is a complete UTF-8 byte sequence.
+pub fn utf8_is_valid(bytes: [u8]) -> bool {
+    let v = Utf8Validator {}
+    utf8_accept(mut v, bytes, true)
+}
+
+/// Return `true` iff `code` is a valid wire RFC 6455 §7.4.1 close status code.
+pub fn ws_valid_close_status(code: u16) -> bool {
+    (code >= 1000u16 && code <= 1003u16)
+        || (code >= 1007u16 && code <= 1014u16)
+        || (code >= 3000u16 && code <= 4999u16)
+}
+
+/// Build an RFC 6455 masked client frame header (2..=14 bytes).
+pub fn ws_encode_frame_header(flags: u8, payload_len: u64, key: [u8; 4]) -> Vec<u8> {
+    let hdr: Vec<u8> = Vec.with_capacity(14u64)
+    hdr.push(flags)
+    if payload_len <= 125u64 {
+        hdr.push(0x80u8 | payload_len.to_u8())
+    } else if payload_len <= 65535u64 {
+        hdr.push(0xFEu8)
+        push_u16_be(mut hdr, payload_len.to_u16())
+    } else {
+        hdr.push(0xFFu8)
+        push_u64_be(mut hdr, payload_len)
+    }
+    hdr.push(key[0u64])
+    hdr.push(key[1u64])
+    hdr.push(key[2u64])
+    hdr.push(key[3u64])
+    move hdr
+}
+
+/// Encode a complete masked RFC 6455 client frame using caller-supplied `key`.
+pub fn ws_encode_frame_with_key(flags: u8, data: [u8], key: [u8; 4]) -> Vec<u8> {
+    let out = ws_encode_frame_header(flags, data.len(), key)
+    for i in 0u64..data.len() {
+        out.push(data[i] ^ key[i & 3u64])
+    }
+    move out
+}
+
+priv fn stream_write_all(stream_id: u64, data: [u8]) -> Result<(), u32> needs { WinHttpExtHost } {
+    if data.is_empty() { return .Ok(()) }
+    match WinHttpExtHost.ws_stream_write(stream_id, data) {
+        .Handled(0u32) => .Ok(())
+        .Handled(code) => .Err(code)
+        .Unavailable => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn stream_read_exact(
+    stream_id: u64,
+    exact_len: u64,
+    timeout_ms: i32,
+) -> Result<Vec<u8>, u32> needs { WinHttpExtHost } {
+    if exact_len == 0u64 { return .Ok(Vec.new()) }
+    match WinHttpExtHost.ws_stream_read(stream_id, exact_len, timeout_ms) {
+        .Ok(bytes) => {
+            if bytes.len() != exact_len {
+                return .Err(ERROR_WINHTTP_CONNECTION_ERROR)
+            }
+            .Ok(move bytes)
+        }
+        .Err(code) => .Err(code)
+        .Unavailable => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+/// Write a single masked RFC 6455 client frame in bounded 8 KiB chunks.
+priv fn ws_write_masked_frame(
+    stream_id: u64,
+    flags: u8,
+    data: [u8],
+) -> Result<(), u32> needs { WinHttpExtHost } {
+    let key: [u8; 4] = match WinHttpExtHost.random_bytes(4u64) {
+        .Ok(kb) => {
+            if kb.len() != 4u64 { return .Err(ERROR_GEN_FAILURE) }
+            [kb[0u64], kb[1u64], kb[2u64], kb[3u64]]
+        }
+        .Err(code) => return .Err(code)
+        .Unavailable => return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let n = data.len()
+    let hdr = ws_encode_frame_header(flags, n, key)
+    if stream_write_all(stream_id, hdr.view_of()) is .Err(e) { return .Err(e) }
+    let off: u64 = 0u64
+    let chunk: Vec<u8> = Vec.with_capacity(if n < WS_MASK_CHUNK_LEN { n } else { WS_MASK_CHUNK_LEN })
+    while off < n {
+        let take = if n - off < WS_MASK_CHUNK_LEN { n - off } else { WS_MASK_CHUNK_LEN }
+        chunk.clear()
+        for i in 0u64..take {
+            chunk.push(data[off + i] ^ key[i & 3u64])
+        }
+        if stream_write_all(stream_id, chunk.view_of()) is .Err(e) { return .Err(e) }
+        off += take
+    }
+    .Ok(())
+}
+
+/// Outbound RFC 6455 client frame state machine.
+@derive(Copy, Eq, Show)
+pub struct WsEncoder {
+    fragment: Option<u8> = .None
+    utf8: Utf8Validator = Utf8Validator {}
+    shutdown: bool = false
+    closed: bool = false
+}
+
+priv fn ws_encoder_send(
+    mut enc: WsEncoder,
+    stream_id: u64,
+    kind: u32,
+    data: [u8],
+) -> Result<(), u32> needs { WinHttpExtHost } {
+    if enc.shutdown { return .Err(ERROR_INVALID_OPERATION) }
+    let opcode = if kind < 2u32 { 2u8 } else { 1u8 }
+    let last = (kind & 1u32) == 0u32
+    if enc.fragment is .Some(prev) {
+        if prev != opcode { return .Err(ERROR_INVALID_PARAMETER) }
+    }
+    if opcode == 1u8 && !utf8_accept(mut enc.utf8, data, last) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let lead = if enc.fragment.is_some() { 0u8 } else { opcode }
+    let flags = lead | (if last { 0x80u8 } else { 0u8 })
+    enc.fragment = if last { .None } else { .Some(opcode) }
+    if ws_write_masked_frame(stream_id, flags, data) is .Err(e) {
+        enc.shutdown = true
+        return .Err(e)
+    }
+    .Ok(())
+}
+
+priv fn ws_encoder_close(
+    mut enc: WsEncoder,
+    stream_id: u64,
+    status: u16,
+    reason: [u8],
+    wait: bool,
+) -> Result<(), u32> needs { WinHttpExtHost } {
+    if enc.closed || (enc.shutdown && !wait) {
+        return .Err(ERROR_INVALID_OPERATION)
+    }
+    if !enc.shutdown {
+        let payload: Vec<u8> = Vec.with_capacity(125u64)
+        if status == WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS && reason.is_empty() {
+            // Empty close payload.
+        } else if ws_valid_close_status(status) && utf8_is_valid(reason) {
+            push_u16_be(mut payload, status)
+            for i in 0u64..reason.len() {
+                payload.push(reason[i])
+            }
+        } else {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        enc.shutdown = true
+        if ws_write_masked_frame(stream_id, 0x88u8, payload.view_of()) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    enc.closed = wait
+    .Ok(())
+}
+
+/// Recorded peer Close frame (`status`, UTF-8 `reason`).
+@derive(Eq, Show)
+pub struct WsCloseInfo {
+    pub status: u16
+    pub reason: Vec<u8>
+}
+
+/// Inbound RFC 6455 server-frame streaming decoder.
+pub struct WsDecoder {
+    opcode: Option<u8> = .None
+    remaining: u64 = 0u64
+    last: bool = false
+    utf8: Utf8Validator = Utf8Validator {}
+    close: Option<WsCloseInfo> = .None
+}
+
+/// Single step outcome from `ws_decoder_read_step`.
+priv enum WsReadStep {
+    Frame { kind: u32, data: Vec<u8> }
+    Pong(Vec<u8>)
+    Again
+    Err(u32)
+}
+
+priv fn ws_decoder_read_step(
+    mut dec: WsDecoder,
+    stream_id: u64,
+    capacity: u32,
+    timeout_ms: i32,
+) -> WsReadStep needs { WinHttpExtHost } {
+    if dec.remaining == 0u64 {
+        let hdr = match stream_read_exact(stream_id, 2u64, timeout_ms) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        let flags = hdr[0u64]
+        let size = hdr[1u64]
+        let opcode = flags & 0x0Fu8
+        let last = (flags & 0x80u8) != 0u8
+        // Server frames must be unmasked; no extensions are negotiated.
+        if (flags & 0x70u8) != 0u8 || (size & 0x80u8) != 0u8 {
+            return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+        }
+        if opcode >= 8u8 {
+            if !last || size > 125u8 {
+                return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+            }
+            let ctrl = match stream_read_exact(stream_id, size.to_u64(), timeout_ms) {
+                .Ok(b) => move b
+                .Err(e) => return .Err(e)
+            }
+            if opcode == 8u8 {
+                let clen = ctrl.len()
+                if clen == 0u64 {
+                    dec.close = .Some(WsCloseInfo {
+                        status: WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS
+                        reason: Vec.new()
+                    })
+                    return .Frame { kind: WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE, data: Vec.new() }
+                }
+                if clen == 1u64 {
+                    return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+                }
+                let code = rd_u16_be(ctrl.view_of(), 0u64)
+                let reason = vec_slice_bytes(ctrl.view_of(), 2u64, clen - 2u64)
+                if !ws_valid_close_status(code) || !utf8_is_valid(reason.view_of()) {
+                    return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+                }
+                dec.close = .Some(WsCloseInfo { status: code, reason: move reason })
+                return .Frame { kind: WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE, data: Vec.new() }
+            }
+            if opcode == 9u8 {
+                return .Pong(move ctrl)
+            }
+            if opcode == 10u8 {
+                return .Again
+            }
+            return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+        }
+        match dec.opcode {
+            .Some(_) => {
+                if opcode != 0u8 { return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE) }
+            }
+            .None => {
+                if opcode != 1u8 && opcode != 2u8 {
+                    return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+                }
+                dec.opcode = .Some(opcode)
+            }
+        }
+        dec.remaining = if size == 126u8 {
+            let ext = match stream_read_exact(stream_id, 2u64, timeout_ms) {
+                .Ok(b) => move b
+                .Err(e) => return .Err(e)
+            }
+            let len16 = rd_u16_be(ext.view_of(), 0u64)
+            if len16 < 126u16 { return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE) }
+            len16.to_u64()
+        } else if size == 127u8 {
+            let ext = match stream_read_exact(stream_id, 8u64, timeout_ms) {
+                .Ok(b) => move b
+                .Err(e) => return .Err(e)
+            }
+            let len64 = rd_u64_be(ext.view_of(), 0u64)
+            if len64 < 65536u64 || len64 > WS_MAX_FRAME_LEN {
+                return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+            }
+            len64
+        } else {
+            size.to_u64()
+        }
+        dec.last = last
+    }
+    let cap = capacity.to_u64()
+    let take1 = if dec.remaining < cap { dec.remaining } else { cap }
+    let take = if take1 < WS_READ_CAP_MAX { take1 } else { WS_READ_CAP_MAX }
+    let data = match stream_read_exact(stream_id, take, timeout_ms) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    dec.remaining -= take
+    let done = dec.remaining == 0u64 && dec.last
+    let is_text = dec.opcode == .Some(1u8)
+    if is_text && !utf8_accept(mut dec.utf8, data.view_of(), done) {
+        return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+    }
+    if done {
+        dec.opcode = .None
+    }
+    let kind = (if is_text { 2u32 } else { 0u32 }) + (if done { 0u32 } else { 1u32 })
+    .Frame { kind, data: move data }
+}

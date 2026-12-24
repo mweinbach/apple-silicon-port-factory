@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv, crates/win32-rt/src/misc/winhttp.rs,
+// Wine 12.0-rc2 dlls/winhttp/winhttp.spec, and dlls/sensapi/sensapi.spec.
+// Copyright 2005 Steven Edwards, 2007 Jacek Caban for CodeWeavers,
+// 2008 Hans Leidekker for CodeWeavers, and the Wine project authors.
+
+/// Exact `33` local `.FnPtr` + `25` cross-DLL `.Forward` (`-> wininet.dll`)
+/// = `58` `winhttp.dll` exports owned by `win32_winhttp_ext` (slot `0x67`),
+/// strictly disjoint from the `21` `winhttp.dll` exports registered in
+/// `win32_net` (`21 + 58 = 79/79` `db/win32_apis.tsv` `impl` rows; `0` stub/
+/// failing rows). `wine-12` `winhttp.spec` and `sensapi.spec` define `0` fixed
+/// ordinals (all entries are `@`).
+namespace win32_winhttp_ext
+
+/// Exact ASCII-sorted names of the `33` locally dispatched `winhttp.dll` exports.
+pub const EXPORT_NAMES: [str; 33] = [
+    "InternetTimeFromSystemTime" // 0
+    "InternetTimeFromSystemTimeA" // 1
+    "InternetTimeFromSystemTimeW" // 2
+    "InternetTimeToSystemTime" // 3
+    "InternetTimeToSystemTimeA" // 4
+    "InternetTimeToSystemTimeW" // 5
+    "IsDestinationReachableA" // 6
+    "IsDestinationReachableW" // 7
+    "IsNetworkAlive" // 8
+    "WinHttpCreateProxyResolver" // 9
+    "WinHttpDetectAutoProxyConfigUrl" // 10
+    "WinHttpFreeProxyResult" // 11
+    "WinHttpFreeProxyResultEx" // 12
+    "WinHttpFreeProxySettings" // 13
+    "WinHttpGetProxyForUrlEx" // 14
+    "WinHttpGetProxyForUrlEx2" // 15
+    "WinHttpGetProxyResult" // 16
+    "WinHttpGetProxyResultEx" // 17
+    "WinHttpGetProxySettingsVersion" // 18
+    "WinHttpQueryAuthSchemes" // 19
+    "WinHttpReadProxySettings" // 20
+    "WinHttpResetAutoProxy" // 21
+    "WinHttpSetCredentials" // 22
+    "WinHttpSetDefaultProxyConfiguration" // 23
+    "WinHttpTimeFromSystemTime" // 24
+    "WinHttpTimeToSystemTime" // 25
+    "WinHttpWebSocketClose" // 26
+    "WinHttpWebSocketCompleteUpgrade" // 27
+    "WinHttpWebSocketQueryCloseStatus" // 28
+    "WinHttpWebSocketReceive" // 29
+    "WinHttpWebSocketSend" // 30
+    "WinHttpWebSocketShutdown" // 31
+    "WinHttpWriteProxySettings" // 32
+]
+
+/// Forwarder specification (`winhttp.dll!name` -> `target_dll!target_name`).
+@derive(Eq, Show)
+pub struct ForwardSpec {
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Exact `25` ASCII-sorted legacy shared WinINet exports on `winhttp.dll`,
+/// forwarded to `wininet.dll` where `win32_net` concretely registers all `25`
+/// so both DLL names share one `NetState` handle table and `HttpTransport`.
+pub const FORWARD_NAMES: [str; 25] = [
+    "HttpAddRequestHeadersA" // 0
+    "HttpAddRequestHeadersW" // 1
+    "HttpOpenRequestA" // 2
+    "HttpOpenRequestW" // 3
+    "HttpQueryInfoA" // 4
+    "HttpQueryInfoW" // 5
+    "HttpSendRequestA" // 6
+    "HttpSendRequestW" // 7
+    "InternetCloseHandle" // 8
+    "InternetConnectA" // 9
+    "InternetConnectW" // 10
+    "InternetCrackUrlA" // 11
+    "InternetCrackUrlW" // 12
+    "InternetGetConnectedState" // 13
+    "InternetOpenA" // 14
+    "InternetOpenUrlA" // 15
+    "InternetOpenUrlW" // 16
+    "InternetOpenW" // 17
+    "InternetQueryDataAvailable" // 18
+    "InternetQueryOptionA" // 19
+    "InternetQueryOptionW" // 20
+    "InternetReadFile" // 21
+    "InternetSetOptionA" // 22
+    "InternetSetOptionW" // 23
+    "InternetWriteFile" // 24
+]
+
+/// Return the forwarder specification at `idx` (`0..25`).
+pub fn forward_export_by_index(idx: u64) -> Option<ForwardSpec> {
+    if idx >= FORWARD_COUNT { return .None }
+    let name = FORWARD_NAMES[idx]
+    .Some(ForwardSpec { name: name.clone(), target_dll: WININET_DLL, target_name: move name })
+}
+
+/// Return the exact symbol name for dense local slot `id` (`0..33`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx])
+}
+
+/// Look up the dense local slot `id` (`0..33`) for an exact case-sensitive name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Fixed PE32+ ordinal for `id` (`winhttp.spec` and `sensapi.spec` define `0`).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> {
+    .None
+}
+
+/// Global `DataPtr` exports (`winhttp.dll` defines `0`).
+pub fn data_exports() -> Vec<DataExport> {
+    Vec.new()
+}
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..33`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a primary export VA relative to `(base, stride)` into dense ID `0..33`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a primary export token inside slot `0x67`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(WINHTTP_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(WINHTTP_DLL, key) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(WINHTTP_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(WINHTTP_DLL, key) else { return true }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Register all `33` `.FnPtr` and `25` `.Forward` (`-> wininet.dll`) exports on
+/// `winhttp.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`, preserving existing
+/// concrete entries and upgrading `.WineStub` rows.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+/// Validate `(base, stride)` and register all `33` `.FnPtr` + `25` `.Forward` exports.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(WINHTTP_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    for i in 0u64..FORWARD_COUNT {
+        let name = FORWARD_NAMES[i]
+        if has_direct_non_stub(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_forward(WINHTTP_DLL, .Name(name.clone()), WININET_DLL, .Name(name.clone()))
+            stats.fwd_added += 1u64
+        }
+    }
+    stats
+}

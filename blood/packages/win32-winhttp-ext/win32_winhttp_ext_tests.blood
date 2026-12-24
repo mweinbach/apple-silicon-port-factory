@@ -1,0 +1,1353 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/winhttp.rs +
+// submodules (dates, proxy, proxy/discovery, proxy/settings, resolver, sensapi,
+// socket, socket/frames, state, url), adapted from Wine 12.0-rc2
+// dlls/winhttp/{winhttp.spec,handle.c,request.c,session.c,socket.c,url.c},
+// dlls/sensapi/sensapi.spec, and include/{winhttp.h,sensapi.h}.
+// Copyright 2004 Mike McCormack for CodeWeavers, 2005 Steven Edwards,
+// 2006 Rob Shearman for CodeWeavers, 2007 Francois Gouget,
+// 2008, 2011 Hans Leidekker for CodeWeavers, 2009 Juan Lang,
+// and the Wine project authors.
+
+/// Unit tests for `win32_winhttp_ext` (slot `0x67`): catalog integrity (`33`
+/// `.FnPtr` + `25` `.Forward` = `58`, `0` overlap with `win32_net`'s `21`
+/// `winhttp.dll` exports, `0` fixed ordinals, `0` data exports), `DllRegistry`
+/// preservation/stub upgrade/forward resolution, fail-closed `.Unavailable`,
+/// idempotent `.destroy()`, HTTP/WinINet date formatting & parsing, SENSAPI
+/// connectivity & IPv4/IPv6 reachability, proxy configuration/revision/WPAD,
+/// async static proxy resolver, RFC 6455 WebSocket framing & handshake,
+/// authentication, and extension handle option/close bridging.
+namespace win32_winhttp_ext
+
+priv const TBUF_LEN: u64 = 131_072u64
+priv const MOCK_SESSION: u64 = 0x4E00_0000_0000_0004u64
+priv const MOCK_CONNECT: u64 = 0x4E00_0000_0000_0008u64
+priv const MOCK_REQUEST: u64 = 0x4E00_0000_0000_000Cu64
+priv const MOCK_INET_SESSION: u64 = 0x4E00_0000_0000_0010u64
+priv const MOCK_CB: u64 = 0x0000_0001_9000_2000u64
+
+priv const WIN32_NET_WINHTTP_21: [str; 21] = [
+    "WinHttpAddRequestHeaders"
+    "WinHttpCheckPlatform"
+    "WinHttpCloseHandle"
+    "WinHttpConnect"
+    "WinHttpCrackUrl"
+    "WinHttpCreateUrl"
+    "WinHttpGetDefaultProxyConfiguration"
+    "WinHttpGetIEProxyConfigForCurrentUser"
+    "WinHttpGetProxyForUrl"
+    "WinHttpOpen"
+    "WinHttpOpenRequest"
+    "WinHttpQueryDataAvailable"
+    "WinHttpQueryHeaders"
+    "WinHttpQueryOption"
+    "WinHttpReadData"
+    "WinHttpReceiveResponse"
+    "WinHttpSendRequest"
+    "WinHttpSetOption"
+    "WinHttpSetStatusCallback"
+    "WinHttpSetTimeouts"
+    "WinHttpWriteData"
+]
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv fn t_args0() -> Win64Args { Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_args1(a0: u64) -> Win64Args { Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_args2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64) }
+priv fn t_args3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
+priv fn t_args4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
+
+priv fn t_args5(stack: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(stack, a4)
+    Win64Args.from_regs(a0, a1, a2, a3, stack)
+}
+
+priv fn t_args6(stack: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(stack, a4)
+    let _ = guest_wr_u64(stack + 8u64, a5)
+    Win64Args.from_regs(a0, a1, a2, a3, stack)
+}
+
+priv fn t_args7(stack: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(stack, a4)
+    let _ = guest_wr_u64(stack + 8u64, a5)
+    let _ = guest_wr_u64(stack + 16u64, a6)
+    Win64Args.from_regs(a0, a1, a2, a3, stack)
+}
+
+priv fn t_call(
+    mut st: WinHttpExtState,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    let id = export_id_by_name(name) ?? 9999u32
+    assert id < 33u32
+    dispatch_by_id_with_host(mut st, id, a) ?? std.u64.MAX
+}
+
+priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() { let _ = guest_write_slice(va, raw.view_of()) }
+    let _ = guest_wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let _ = guest_write_slice(va, raw.view_of())
+}
+
+priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_wide_z_bounded(va, 512u64)
+}
+
+priv fn t_rd_ansi_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_ansi_z_bounded(va, 512u64)
+}
+
+priv fn t_fill(va: u64, len: u64, byte_val: u8) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..len {
+        let _ = guest_wr_u8(va + i, byte_val)
+    }
+}
+
+priv fn t_str_lt(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+// ---------------------------------------------------------------------------
+// Mock host layer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct CbEvent {
+    target: u64
+    handle: u64
+    context: u64
+    status: u32
+    p0: u64
+    p1: u32
+    info_len: u32
+}
+
+priv struct PendingJob {
+    handle: u64
+    context: u64
+    host: str
+    secure: bool
+}
+
+priv struct MockHostState {
+    offline: bool = false
+    computer: Option<str> = .Some("TESTBOX")
+    wpad_cached: bool = false
+    now: Option<SystemTime> = .None
+    clock_ms: Option<u64> = .Some(1000u64)
+    ifaces: Vec<HostInterface> = Vec.new()
+    hklm_winhttp: Option<Vec<u8>> = .None
+    hkcu_wininet: Option<Vec<u8>> = .None
+    session_cb: u64 = 0u64
+    session_mask: u32 = 0u32
+    session_ctx: u64 = 0u64
+    session_alive: bool = true
+    req_alive: bool = true
+    schedule_mode: u32 = 0u32 // 0=Pending, 1=RunInline, 2=Failed(OOM), 3=Unavailable
+    pending_jobs: Vec<PendingJob> = Vec.new()
+    events: Vec<CbEvent> = Vec.new()
+    added_headers: Vec<str> = Vec.new()
+    auth_status: u16 = 0u16
+    auth_has_resp: bool = false
+    auth_headers: Vec<HttpHeader> = Vec.new()
+    upgrade_ready: bool = false
+    upgrade_stream: u64 = 77u64
+    ws_rx: Vec<u8> = Vec.new()
+    ws_rx_pos: u64 = 0u64
+    ws_tx: Vec<u8> = Vec.new()
+    ws_aborted: u32 = 0u32
+    ws_closed: u32 = 0u32
+    rng_available: bool = true
+    rng_byte: u8 = 0x3Au8
+    accept_override: Option<str> = .None
+}
+
+priv fn clone_iface(i: HostInterface) -> HostInterface {
+    let v4: Vec<[u8; 4]> = Vec.new()
+    for k in 0u64..i.ipv4.len() { v4.push(i.ipv4[k]) }
+    let v6: Vec<[u8; 16]> = Vec.new()
+    for k in 0u64..i.ipv6.len() { v6.push(i.ipv6[k]) }
+    HostInterface {
+        is_up: i.is_up
+        is_running: i.is_running
+        is_loopback: i.is_loopback
+        is_ppp: i.is_ppp
+        speed_bps: i.speed_bps
+        ipv4: move v4
+        ipv6: move v6
+    }
+}
+
+priv layer MockWinHttpHost(
+    move ms: std.sync.Shared<std.sync.Mutex<MockHostState>>,
+): WinHttpExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn global_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn global_free(_hmem: u64) -> HostPtrResult { .Unavailable }
+
+    fn get_system_time() -> Option<SystemTime> {
+        std.sync.Shared.with_mutex(ms) { s => s.now }
+    }
+    fn monotonic_ms() -> Option<u64> {
+        std.sync.Shared.with_mutex(ms) { s => s.clock_ms }
+    }
+
+    fn reg_get_binary(root: u64, subkey: str, value_name: str) -> HostRegBinResult {
+        if subkey != CONNECTIONS_REG_KEY { return .NotFound }
+        std.sync.Shared.with_mutex(ms) { s =>
+            if root == HKEY_LOCAL_MACHINE && value_name == WINHTTP_SETTINGS_VALUE {
+                match clone_opt_vec(s.hklm_winhttp) {
+                    .Some(v) => HostRegBinResult.Ok(move v)
+                    .None => HostRegBinResult.NotFound
+                }
+            } else if root == HKEY_CURRENT_USER && value_name == WININET_SETTINGS_VALUE {
+                match clone_opt_vec(s.hkcu_wininet) {
+                    .Some(v) => HostRegBinResult.Ok(move v)
+                    .None => HostRegBinResult.NotFound
+                }
+            } else {
+                HostRegBinResult.NotFound
+            }
+        }
+    }
+
+    fn reg_set_binary(root: u64, subkey: str, value_name: str, data: [u8]) -> HostU32Result {
+        if subkey != CONNECTIONS_REG_KEY { return .Handled(ERROR_FILE_NOT_FOUND) }
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if root == HKEY_LOCAL_MACHINE && value_name == WINHTTP_SETTINGS_VALUE {
+                s.hklm_winhttp = .Some(vec_clone_bytes(data))
+                HostU32Result.Handled(0u32)
+            } else if root == HKEY_CURRENT_USER && value_name == WININET_SETTINGS_VALUE {
+                s.hkcu_wininet = .Some(vec_clone_bytes(data))
+                HostU32Result.Handled(0u32)
+            } else {
+                HostU32Result.Handled(ERROR_FILE_NOT_FOUND)
+            }
+        }
+    }
+
+    fn is_offline_mode() -> HostBoolResult {
+        std.sync.Shared.with_mutex(ms) { s => HostBoolResult.Handled(s.offline) }
+    }
+    fn computer_name() -> Option<str> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.computer {
+                .Some(c) => Option.Some(c.clone())
+                .None => Option.None
+            }
+        }
+    }
+    fn enumerate_interfaces() -> HostIfacesResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let out: Vec<HostInterface> = Vec.new()
+            for i in 0u64..s.ifaces.len() { out.push(clone_iface(s.ifaces[i])) }
+            HostIfacesResult.Ok(move out)
+        }
+    }
+    fn has_cached_wpad_a() -> HostBoolResult {
+        std.sync.Shared.with_mutex(ms) { s => HostBoolResult.Handled(s.wpad_cached) }
+    }
+
+    fn lookup_handle(handle: u64) -> HostHandleKind {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if handle == MOCK_SESSION && s.session_alive {
+                HostHandleKind.WinHttpSession {
+                    callback_addr: s.session_cb
+                    callback_mask: s.session_mask
+                    context: s.session_ctx
+                    async_mode: true
+                }
+            } else if handle == MOCK_CONNECT {
+                HostHandleKind.WinHttpConnect
+            } else if handle == MOCK_REQUEST && s.req_alive {
+                HostHandleKind.WinHttpRequest
+            } else if handle == MOCK_INET_SESSION {
+                HostHandleKind.WinInetSession
+            } else {
+                HostHandleKind.NotFound
+            }
+        }
+    }
+
+    fn request_add_header(request: u64, header_line: str, _modifiers: u32) -> HostU32Result {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if request == MOCK_SESSION || request == MOCK_CONNECT {
+                HostU32Result.Handled(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+            } else if request == MOCK_REQUEST && s.req_alive {
+                s.added_headers.push(header_line.clone())
+                HostU32Result.Handled(0u32)
+            } else {
+                HostU32Result.Handled(ERROR_INVALID_HANDLE)
+            }
+        }
+    }
+
+    fn request_auth_headers(request: u64) -> HostAuthHeadersResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if request == MOCK_SESSION || request == MOCK_CONNECT {
+                HostAuthHeadersResult.WrongHandleType
+            } else if request != MOCK_REQUEST || !s.req_alive {
+                HostAuthHeadersResult.InvalidHandle
+            } else if !s.auth_has_resp {
+                HostAuthHeadersResult.NoResponse
+            } else {
+                let hdrs: Vec<HttpHeader> = Vec.new()
+                for i in 0u64..s.auth_headers.len() {
+                    hdrs.push(HttpHeader {
+                        name: s.auth_headers[i].name.clone()
+                        value: s.auth_headers[i].value.clone()
+                    })
+                }
+                HostAuthHeadersResult.Ready { status_code: s.auth_status, headers: move hdrs }
+            }
+        }
+    }
+
+    fn take_request_upgrade(request: u64) -> HostUpgradeResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if request == MOCK_SESSION || request == MOCK_CONNECT {
+                HostUpgradeResult.WrongHandleType
+            } else if request != MOCK_REQUEST || !s.req_alive {
+                HostUpgradeResult.InvalidHandle
+            } else if !s.upgrade_ready {
+                HostUpgradeResult.WrongState
+            } else {
+                s.upgrade_ready = false
+                HostUpgradeResult.Ready {
+                    stream_id: s.upgrade_stream
+                    callback_addr: s.session_cb
+                    callback_mask: s.session_mask
+                    async_mode: false
+                }
+            }
+        }
+    }
+
+    fn schedule_proxy_resolve(handle: u64, context: u64, host: str, secure: bool) -> HostScheduleResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if s.schedule_mode == 0u32 {
+                s.pending_jobs.push(PendingJob { handle, context, host: host.clone(), secure })
+                HostScheduleResult.Pending
+            } else if s.schedule_mode == 1u32 {
+                HostScheduleResult.RunInline
+            } else if s.schedule_mode == 2u32 {
+                HostScheduleResult.Failed(ERROR_NOT_ENOUGH_MEMORY)
+            } else {
+                HostScheduleResult.Unavailable
+            }
+        }
+    }
+
+    fn call_status_callback(target: u64, handle: u64, context: u64, status: u32, info_va: u64, info_len: u32) {
+        let p0 = if info_va != 0u64 && info_len >= 8u32 { guest_rd_u64(info_va) ?? 0u64 } else { 0u64 }
+        let p1 = if info_va != 0u64 && info_len >= 12u32 { guest_rd_u32(info_va + 8u64) ?? 0u32 } else { 0u32 }
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.events.push(CbEvent { target, handle, context, status, p0, p1, info_len })
+        }
+    }
+
+    fn random_bytes(count: u64) -> HostBytesResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if !s.rng_available { return HostBytesResult.Unavailable }
+            let out: Vec<u8> = Vec.with_capacity(count)
+            for i in 0u64..count {
+                out.push(s.rng_byte ^ i.to_u8())
+            }
+            s.rng_byte = if s.rng_byte == 0xFFu8 { 1u8 } else { s.rng_byte + 1u8 }
+            HostBytesResult.Ok(move out)
+        }
+    }
+
+    fn ws_compute_accept(_key: str) -> HostStrResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.accept_override {
+                .Some(v) => HostStrResult.Ok(v.clone())
+                .None => HostStrResult.Unavailable
+            }
+        }
+    }
+
+    fn ws_stream_read(_stream_id: u64, exact_len: u64, _timeout_ms: i32) -> HostBytesResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if s.ws_rx_pos + exact_len > s.ws_rx.len() {
+                return HostBytesResult.Err(ERROR_WINHTTP_CONNECTION_ERROR)
+            }
+            let out = vec_slice_bytes(s.ws_rx.view_of(), s.ws_rx_pos, exact_len)
+            s.ws_rx_pos += exact_len
+            HostBytesResult.Ok(move out)
+        }
+    }
+
+    fn ws_stream_write(_stream_id: u64, data: [u8]) -> HostU32Result {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            for i in 0u64..data.len() { s.ws_tx.push(data[i]) }
+            HostU32Result.Handled(0u32)
+        }
+    }
+
+    fn ws_stream_abort(_stream_id: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.ws_aborted += 1u32 }
+    }
+
+    fn ws_stream_close(_stream_id: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.ws_closed += 1u32 }
+    }
+}
+
+priv fn make_loopback_iface(up: bool, speed: u64) -> HostInterface {
+    let v4: Vec<[u8; 4]> = [[127u8, 0u8, 0u8, 1u8]]
+    let v6: Vec<[u8; 16]> = [[0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]]
+    HostInterface { is_up: up, is_running: up, is_loopback: true, is_ppp: false, speed_bps: speed, ipv4: move v4, ipv6: move v6 }
+}
+
+priv fn make_lan_iface(up: bool, running: bool, ppp: bool, speed: u64) -> HostInterface {
+    let v4: Vec<[u8; 4]> = [[192u8, 0u8, 2u8, 10u8]]
+    HostInterface { is_up: up, is_running: running, is_loopback: false, is_ppp: ppp, speed_bps: speed, ipv4: move v4, ipv6: Vec.new() }
+}
+
+priv fn drain_pending_job(
+    mut st: WinHttpExtState,
+    mock: std.sync.Shared<std.sync.Mutex<MockHostState>>,
+) -> bool needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    let job_opt: Option<PendingJob> = std.sync.Shared.with_mutex(mock) { mut s =>
+        if s.pending_jobs.is_empty() {
+            Option.None
+        } else {
+            let j = PendingJob {
+                handle: s.pending_jobs[0u64].handle
+                context: s.pending_jobs[0u64].context
+                host: s.pending_jobs[0u64].host.clone()
+                secure: s.pending_jobs[0u64].secure
+            }
+            let rest: Vec<PendingJob> = Vec.new()
+            for i in 1u64..s.pending_jobs.len() {
+                rest.push(PendingJob {
+                    handle: s.pending_jobs[i].handle
+                    context: s.pending_jobs[i].context
+                    host: s.pending_jobs[i].host.clone()
+                    secure: s.pending_jobs[i].secure
+                })
+            }
+            s.pending_jobs = move rest
+            Option.Some(move j)
+        }
+    }
+    let .Some(job) = job_opt else { return false }
+    run_proxy_resolver(mut st, job.handle, job.context, job.host, job.secure)
+    true
+}
+
+priv fn pop_event(
+    mock: std.sync.Shared<std.sync.Mutex<MockHostState>>,
+) -> Option<CbEvent> {
+    std.sync.Shared.with_mutex(mock) { mut s =>
+        if s.events.is_empty() { return Option.None }
+        let ev = s.events[0u64]
+        let rest: Vec<CbEvent> = Vec.new()
+        for i in 1u64..s.events.len() { rest.push(s.events[i]) }
+        s.events = move rest
+        Option.Some(ev)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "catalog registration forwards overlap and idempotent destroy" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_6700_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 33u64
+    assert FORWARD_COUNT == 25u64
+    assert TOTAL_EXPORT_COUNT == 58u64
+    assert ORDINAL_COUNT == 0u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == 0xFFFF_4000_6700_0210u64
+    assert DISPATCH_END <= DISPATCH_BAND_END
+    assert data_exports().is_empty()
+
+    // Strict ASCII sorting & unique names across EXPORT_NAMES and FORWARD_NAMES.
+    let all_seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if i > 0u64 { assert t_str_lt(EXPORT_NAMES[i - 1u64], name) }
+        assert all_seen.insert(name.clone())
+        let id = i.to_u32()
+        assert export_name_by_id(id) == .Some(name.clone())
+        assert export_id_by_name(name) == .Some(id)
+        assert ordinal_for_id(id).is_none()
+        let tok = export_token(id) ?? 0u64
+        assert tok == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert is_dispatch_va(tok)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(id)
+        assert !is_dispatch_va(tok + 1u64)
+    }
+    assert export_name_by_id(33u32).is_none()
+    assert export_token(33u32).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert export_id_from_va(0u64, 16u64, 0u64).is_none()
+    assert export_id_from_va(DISPATCH_BASE, 0u64, DISPATCH_BASE).is_none()
+
+    for i in 0u64..FORWARD_COUNT {
+        let name = FORWARD_NAMES[i]
+        if i > 0u64 { assert t_str_lt(FORWARD_NAMES[i - 1u64], name) }
+        assert all_seen.insert(name.clone())
+        let spec = forward_export_by_index(i)
+        assert spec.is_some()
+    }
+    assert forward_export_by_index(25u64).is_none()
+    assert all_seen.len() == 58u64
+
+    // Zero overlap with win32_net's 21 winhttp.dll exports.
+    for i in 0u64..21u64 {
+        assert !all_seen.contains(WIN32_NET_WINHTTP_21[i])
+    }
+
+    // Registration validation errors.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 8u64, 16u64)).is_err()
+
+    // Preservation of concrete entries, upgrade of WineStub, and 1-hop wininet forward resolution.
+    let reg = win32_abi_core.DllRegistry.new()
+    let sentinel = 0xFFFF_4E45_5400_0990u64
+    for i in 0u64..21u64 {
+        reg.register_export(WINHTTP_DLL, .Name(WIN32_NET_WINHTTP_21[i].clone()), .FnPtr(0xFFFF_4E45_5400_0000u64 + i * 16u64))
+    }
+    for i in 0u64..FORWARD_COUNT {
+        reg.register_export(WININET_DLL, .Name(FORWARD_NAMES[i].clone()), .FnPtr(0xFFFF_4E45_5400_1000u64 + i * 16u64))
+    }
+    reg.register_export(WINHTTP_DLL, .Name("WinHttpTimeFromSystemTime"), .FnPtr(sentinel))
+    reg.register_export(WINHTTP_DLL, .Name("IsNetworkAlive"), .WineStub { module: "winhttp.dll", key: .Name("IsNetworkAlive"), syscall: false })
+    reg.register_export(WINHTTP_DLL, .Name("InternetOpenA"), .WineStub { module: "winhttp.dll", key: .Name("InternetOpenA"), syscall: false })
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 32u64
+    assert stats.fwd_added == 25u64
+    assert stats.skipped_existing == 1u64
+    let r_kept = (try reg.resolve_detailed(WINHTTP_DLL, .Name("WinHttpTimeFromSystemTime"))).ok()
+    assert r_kept.is_some()
+    let .Some(rk) = r_kept else { return }
+    assert rk.target == .FnPtr(sentinel)
+    let r_upg = (try reg.resolve_detailed(WINHTTP_DLL, .Name("IsNetworkAlive"))).ok()
+    let .Some(ru) = r_upg else { return }
+    assert ru.target == .FnPtr(DISPATCH_BASE + 8u64 * 16u64)
+    let r_sens = (try reg.resolve_detailed("sensapi.dll", .Name("IsDestinationReachableW"))).ok()
+    let .Some(rs) = r_sens else { assert false; return }
+    assert rs.target == .FnPtr(DISPATCH_BASE + 7u64 * 16u64)
+    for i in 0u64..FORWARD_COUNT {
+        let rf = (try reg.resolve_detailed(WINHTTP_DLL, .Name(FORWARD_NAMES[i].clone()))).ok()
+        let .Some(res) = rf else { assert false; return }
+        assert res.hops == 1u64
+        assert res.target == .FnPtr(0xFFFF_4E45_5400_1000u64 + i * 16u64)
+    }
+    // Second registration skips all 58.
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64 && stats2.fwd_added == 0u64 && stats2.skipped_existing == 58u64
+
+    // Idempotent destroy & post-destroy dispatch returns None.
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try new() else { assert false; return }
+        assert !st.is_destroyed()
+        assert dispatch_by_name(mut st, "IsNetworkAlive", t_args0()) == .Some(0u64)
+        assert dispatch_by_name(mut st, "DoesNotExist", t_args0()).is_none()
+        // Unavailable host fails closed across remaining entry points.
+        let buf = t_alloc()
+        defer t_free(buf)
+        let _ = guest_wr_u32(buf, WINHTTP_ACCESS_TYPE_NO_PROXY)
+        assert dispatch_token(mut st, DISPATCH_BASE + 23u64 * 16u64, t_args1(buf)) == .Some(0u64)
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+        assert dispatch_host_call(mut st, DISPATCH_BASE + 9u64 * 16u64, MOCK_SESSION, buf, 0u64, 0u64, 0u64) == .Some(ERROR_INVALID_HANDLE.to_u64())
+        assert dispatch_token(mut st, DISPATCH_BASE + 27u64 * 16u64, t_args2(MOCK_REQUEST, 0u64)) == .Some(0u64)
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, DISPATCH_BASE, t_args0()).is_none()
+        assert dispatch_by_id(mut st, 0u32, t_args0()).is_none()
+    }
+}
+
+test "dates formatting parsing and strict cookie date" {
+    let valid_texts: [str; 3] = [
+        "Sun, 06 Nov 1994 08:49:37 GMT"
+        "Sun, 06-Nov-94 08:49:37 GMT"
+        "Sun Nov  6 08:49:37 1994"
+    ]
+    for i in 0u64..3u64 {
+        let .Some(t) = parse_wininet_date(valid_texts[i]) else { assert false; return }
+        assert t.year == 1994u16 && t.month == 11u16 && t.day == 6u16
+        assert t.hour == 8u16 && t.minute == 49u16 && t.second == 37u16 && t.day_of_week == 0u16
+    }
+    let .Some(y2k) = parse_wininet_date("Sat, 01-Jan-00 00:00:00 GMT") else { assert false; return }
+    assert y2k.year == 2000u16
+    let .Some(y79) = parse_wininet_date("Mon, 01-Jan-79 00:00:00 GMT") else { assert false; return }
+    assert y79.year == 2079u16
+    let .Some(y80) = parse_wininet_date("Tue, 01-Jan-80 00:00:00 GMT") else { assert false; return }
+    assert y80.year == 1980u16
+
+    let invalid_texts: [str; 5] = [
+        "Sun, 06 Nov 1994"
+        "Sun, 06 Nov 1994 08:49:"
+        "Sun Nov  6 08:49:37"
+        "Sun, 06 Nov 1994 08:49:65537 GMT"
+        "Sun, 06 Nov 1994 ::"
+    ]
+    for i in 0u64..5u64 {
+        assert parse_wininet_date(invalid_texts[i]).is_none()
+    }
+
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockHostState {
+            now: .Some(SystemTime { year: 2026u16, month: 5u16, day_of_week: 5u16, day: 15u16, hour: 12u16, minute: 34u16, second: 56u16, milliseconds: 0u16 })
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWinHttpHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy()
+            let st_va = buf + 1u64 // odd-aligned
+            let out_va = buf + 65u64
+            let _ = write_system_time(st_va, SystemTime { year: 1994u16, month: 11u16, day_of_week: 0u16, day: 6u16, hour: 8u16, minute: 49u16, second: 37u16, milliseconds: 999u16 })
+            set_last_error(777u32)
+            assert t_call(mut st, "WinHttpTimeFromSystemTime", t_args2(st_va, out_va)) == 1u64
+            assert get_last_error() == 0u32
+            assert t_rd_wide_z(out_va) == "Sun, 06 Nov 1994 08:49:37 GMT"
+
+            // InternetTimeFromSystemTime preserves LastError on success and checks byte size.
+            set_last_error(42u32)
+            assert t_call(mut st, "InternetTimeFromSystemTime", t_args4(st_va, 0u64, out_va, 30u64)) == 1u64
+            assert get_last_error() == 42u32
+            assert t_rd_ansi_z(out_va) == "Sun, 06 Nov 1994 08:49:37 GMT"
+            assert t_call(mut st, "InternetTimeFromSystemTimeA", t_args4(st_va, 0u64, out_va, 29u64)) == 0u64
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert t_call(mut st, "InternetTimeFromSystemTimeW", t_args4(st_va, 0u64, out_va, 58u64)) == 0u64
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert t_call(mut st, "InternetTimeFromSystemTimeW", t_args4(st_va, 0u64, out_va, 60u64)) == 1u64
+            assert t_rd_wide_z(out_va) == "Sun, 06 Nov 1994 08:49:37 GMT"
+            assert t_call(mut st, "InternetTimeFromSystemTimeA", t_args4(st_va, 1u64, out_va, 64u64)) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            // Permissive WinHttpTimeToSystemTime fills missing trailing time from host clock.
+            t_wr_wide_z(out_va, "Sun, 06 Nov 1994")
+            let parsed_va = buf + 257u64
+            set_last_error(99u32)
+            assert t_call(mut st, "WinHttpTimeToSystemTime", t_args2(out_va, parsed_va)) == 1u64
+            assert get_last_error() == 0u32
+            let .Some(pt) = read_system_time(parsed_va) else { assert false; return }
+            assert pt.year == 1994u16 && pt.month == 11u16 && pt.day == 6u16 && pt.hour == 12u16
+
+            // Null checks: WinHTTP sets LastError; WinINet does not.
+            set_last_error(55u32)
+            assert t_call(mut st, "InternetTimeToSystemTime", t_args3(0u64, parsed_va, 0u64)) == 0u64
+            assert get_last_error() == 55u32
+            assert t_call(mut st, "WinHttpTimeToSystemTime", t_args2(0u64, parsed_va)) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            t_wr_ansi_z(out_va, "Sun, 06-Nov-94 08:49:37 GMT")
+            assert t_call(mut st, "InternetTimeToSystemTimeA", t_args3(out_va, parsed_va, 0u64)) == 1u64
+            let .Some(pt2) = read_system_time(parsed_va) else { assert false; return }
+            assert pt2.year == 1994u16 && pt2.minute == 49u16
+            t_wr_wide_z(out_va, "Sun Nov  6 08:49:37 1994")
+            assert t_call(mut st, "InternetTimeToSystemTimeW", t_args3(out_va, parsed_va, 0u64)) == 1u64
+            let .Some(pt3) = read_system_time(parsed_va) else { assert false; return }
+            assert pt3.second == 37u16
+        }
+    }
+}
+
+test "sensapi reachability and network alive" {
+    assert parse_sensapi_host(r"\\localhost\share") == .Ok("localhost")
+    assert parse_sensapi_host("https://[::1]:99/x") == .Ok("::1")
+    assert parse_sensapi_host("localhost.") == .Ok("localhost")
+    assert parse_sensapi_host("").is_err()
+    assert parse_sensapi_host("[not-v6]").is_err()
+    assert parse_ipv4("127.0.0.1") == .Some([127u8, 0u8, 0u8, 1u8])
+    assert parse_ipv4("01.0.0.1").is_none()
+    assert parse_ipv6("::1") == .Some([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    assert parse_ipv6("::ffff:127.0.0.1").is_some()
+    assert parse_ipv6("1::2::3").is_none()
+    assert parse_ipv6(":::").is_none()
+
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let init_ifaces: Vec<HostInterface> = [make_loopback_iface(false, 8000u64)]
+        let mock = std.sync.Shared.new_mutex(MockHostState { ifaces: move init_ifaces })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWinHttpHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy()
+            let flags_va = buf + 1u64
+            let qoc_guard = buf + 32u64
+            let qoc_va = qoc_guard + 1u64
+            let str_va = buf + 128u64
+
+            // Loopback only & down -> IsNetworkAlive false.
+            assert t_call(mut st, "IsNetworkAlive", t_args1(flags_va)) == 0u64
+            assert guest_rd_u32(flags_va) == .Some(0u32)
+
+            // Bring loopback up -> still no non-loopback interface for IsNetworkAlive.
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.ifaces = [make_loopback_iface(true, 8000u64)]
+            }
+            assert t_call(mut st, "IsNetworkAlive", t_args1(flags_va)) == 0u64
+
+            // Wrong QOCINFO.dwSize must fail without clobbering bytes.
+            t_fill(qoc_guard, 18u64, 0xA5u8)
+            t_wr_ansi_z(str_va, "localhost")
+            assert t_call(mut st, "IsDestinationReachableA", t_args2(str_va, qoc_va)) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert guest_rd_u8(qoc_va) == .Some(0xA5u8)
+
+            // Valid QOCINFO on odd alignment; null and non-local host fail cleanly.
+            let _ = guest_wr_u32(qoc_va, 16u32)
+            assert t_call(mut st, "IsDestinationReachableW", t_args2(0u64, qoc_va)) == 0u64
+            t_wr_ansi_z(str_va, "not-a-local.invalid")
+            assert t_call(mut st, "IsDestinationReachableA", t_args2(str_va, qoc_va)) == 0u64
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert guest_rd_u8(qoc_guard) == .Some(0xA5u8) && guest_rd_u8(qoc_guard + 17u64) == .Some(0xA5u8)
+
+            // UNC wide localhost and computer name.
+            t_wr_wide_z(str_va, r"\\TESTBOX\resource")
+            assert t_call(mut st, "IsDestinationReachableW", t_args2(str_va, qoc_va)) == 1u64
+            assert guest_rd_u32(qoc_va + 0u64) == .Some(16u32)
+            assert guest_rd_u32(qoc_va + 4u64) == .Some(0u32)
+            assert guest_rd_u32(qoc_va + 8u64) == .Some(1000u32)
+            assert guest_rd_u32(qoc_va + 12u64) == .Some(1000u32)
+            assert guest_rd_u8(qoc_guard) == .Some(0xA5u8) && guest_rd_u8(qoc_guard + 17u64) == .Some(0xA5u8)
+
+            // Null QOC allowed for numeric URL.
+            t_wr_ansi_z(str_va, "http://127.0.0.1")
+            assert t_call(mut st, "IsDestinationReachableA", t_args2(str_va, 0u64)) == 1u64
+
+            // Add up PPP WAN interface -> IsNetworkAlive true, WAN QOC, blocked when offline.
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.ifaces.push(make_lan_iface(true, true, true, 16_000_000u64))
+            }
+            assert t_call(mut st, "IsNetworkAlive", t_args1(flags_va)) == 1u64
+            assert guest_rd_u32(flags_va) == .Some(NETWORK_ALIVE_LAN)
+            t_wr_ansi_z(str_va, "192.0.2.10")
+            assert t_call(mut st, "IsDestinationReachableA", t_args2(str_va, qoc_va)) == 1u64
+            assert guest_rd_u32(qoc_va + 4u64) == .Some(NETWORK_ALIVE_WAN)
+            assert guest_rd_u32(qoc_va + 8u64) == .Some(2_000_000u32)
+
+            std.sync.Shared.with_mutex(mock) { mut s => s.offline = true }
+            assert t_call(mut st, "IsNetworkAlive", t_args1(flags_va)) == 0u64
+            assert guest_rd_u32(flags_va) == .Some(0u32)
+            assert t_call(mut st, "IsDestinationReachableA", t_args2(str_va, qoc_va)) == 0u64
+            assert get_last_error() == ERROR_NETWORK_UNREACHABLE
+            // Loopback remains reachable even while offline.
+            t_wr_ansi_z(str_va, "127.0.0.1")
+            assert t_call(mut st, "IsDestinationReachableA", t_args2(str_va, qoc_va)) == 1u64
+        }
+    }
+}
+
+test "proxy configuration extended settings revisions and wpad" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockHostState {})
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWinHttpHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy()
+
+            let info_guard = buf + 16u64
+            let info_va = info_guard + 1u64
+            t_fill(info_guard, 26u64, 0xAAu8)
+            let name_va = buf + 129u64
+            let bypass_va = buf + 257u64
+            t_wr_wide_z(name_va, "cache.invalid:8080")
+            t_wr_wide_z(bypass_va, "<local>;*.invalid")
+            let _ = guest_wr_u32(info_va + PROXY_INFO_OFF_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_NAMED_PROXY)
+            let _ = guest_wr_u64(info_va + PROXY_INFO_OFF_PROXY, name_va)
+            let _ = guest_wr_u64(info_va + PROXY_INFO_OFF_BYPASS, bypass_va)
+            assert t_call(mut st, "WinHttpSetDefaultProxyConfiguration", t_args1(info_va)) == 1u64
+            assert get_last_error() == 0u32
+            assert guest_rd_u8(info_guard) == .Some(0xAAu8) && guest_rd_u8(info_guard + 25u64) == .Some(0xAAu8)
+            assert proxy_require_direct_default().err() == .Some(ERROR_NOT_SUPPORTED)
+
+            // Verify binary record header bytes.
+            let saved_len = std.sync.Shared.with_mutex(mock) { s =>
+                match s.hklm_winhttp {
+                    .Some(v) => v.len()
+                    .None => 0u64
+                }
+            }
+            assert saved_len == 55u64
+
+            // Roundtrip via proxy_get_default.
+            t_fill(name_va, 40u64, 0u8)
+            t_fill(bypass_va, 40u64, 0u8)
+            assert proxy_get_default(mut st, info_va).is_ok()
+            assert guest_rd_u32(info_va + PROXY_INFO_OFF_ACCESS_TYPE) == .Some(WINHTTP_ACCESS_TYPE_NAMED_PROXY)
+            let p_out = guest_rd_u64(info_va + PROXY_INFO_OFF_PROXY) ?? 0u64
+            let b_out = guest_rd_u64(info_va + PROXY_INFO_OFF_BYPASS) ?? 0u64
+            assert t_rd_wide_z(p_out) == "cache.invalid:8080"
+            assert t_rd_wide_z(b_out) == "<local>;*.invalid"
+            assert free_fallback_alloc(mut st, p_out)
+            assert free_fallback_alloc(mut st, b_out)
+
+            // Invalid input must not overwrite existing proxy.
+            let _ = guest_wr_u32(info_va + PROXY_INFO_OFF_ACCESS_TYPE, 0u32)
+            assert t_call(mut st, "WinHttpSetDefaultProxyConfiguration", t_args1(info_va)) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            let _ = guest_wr_u32(info_va + PROXY_INFO_OFF_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_NAMED_PROXY)
+            let _ = guest_wr_u64(info_va + PROXY_INFO_OFF_PROXY, 0u64)
+            assert t_call(mut st, "WinHttpSetDefaultProxyConfiguration", t_args1(info_va)) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            // Non-ASCII rejected.
+            let _ = guest_wr_u16(name_va, 0x0192u16)
+            let _ = guest_wr_u16(name_va + 2u64, 0u16)
+            let _ = guest_wr_u64(info_va + PROXY_INFO_OFF_PROXY, name_va)
+            assert t_call(mut st, "WinHttpSetDefaultProxyConfiguration", t_args1(info_va)) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            // Extended settings write/read/version/revision-mismatch/double-free.
+            let stack = buf + 4096u64
+            let f_guard = buf + 512u64
+            let ver_va = f_guard + 1u64
+            let def_va = f_guard + 5u64
+            t_fill(f_guard, 10u64, 0xA5u8)
+            let ps_guard = buf + 600u64
+            let ps_out = ps_guard + 1u64
+            t_fill(ps_guard, 114u64, 0xC3u8)
+            let ps_in = buf + 800u64
+            let _ = guest_zero(ps_in, 112u64)
+            t_wr_wide_z(name_va, "host.invalid:8111")
+            t_wr_wide_z(bypass_va, "*.bypass.invalid")
+            let _ = guest_wr_u32(ps_in + PS_OFF_SIZE, PROXY_SETTINGS_SIZE)
+            let _ = guest_wr_u32(ps_in + PS_OFF_FLAGS, PROXY_TYPE_PROXY)
+            let _ = guest_wr_u64(ps_in + PS_OFF_PROXY, name_va)
+            let _ = guest_wr_u64(ps_in + PS_OFF_BYPASS, bypass_va)
+            assert t_call(mut st, "WinHttpWriteProxySettings", t_args3(MOCK_SESSION, 1u64, ps_in)) == 0u64
+            assert t_call(mut st, "WinHttpGetProxySettingsVersion", t_args2(MOCK_SESSION, ver_va)) == 0u64
+            let gen = guest_rd_u32(ver_va) ?? 0u32
+            assert gen >= 2u32
+
+            let absent_va = buf + 1000u64
+            t_wr_wide_z(absent_va, "missing-connection")
+            assert t_call(mut st, "WinHttpReadProxySettings", t_args7(stack, MOCK_SESSION, absent_va, 0u64, 0u64, ver_va, def_va, ps_out)) == ERROR_FILE_NOT_FOUND.to_u64()
+            assert guest_rd_u8(ps_out) == .Some(0xC3u8)
+
+            assert t_call(mut st, "WinHttpReadProxySettings", t_args7(stack, MOCK_SESSION, 0u64, 0u64, 0u64, ver_va, def_va, ps_out)) == 0u64
+            assert guest_rd_u32(ps_out + PS_OFF_FLAGS) == .Some(PROXY_TYPE_PROXY)
+            assert guest_rd_u32(ps_out + PS_OFF_VERSION) == .Some(gen)
+            assert guest_rd_u32(def_va) == .Some(0u32)
+            assert t_rd_wide_z(guest_rd_u64(ps_out + PS_OFF_PROXY) ?? 0u64) == "host.invalid:8111"
+            assert t_rd_wide_z(guest_rd_u64(ps_out + PS_OFF_BYPASS) ?? 0u64) == "*.bypass.invalid"
+            assert st.settings_alloc_count() == 2u64
+
+            // Non-forced write with current generation succeeds without bumping.
+            assert t_call(mut st, "WinHttpWriteProxySettings", t_args3(MOCK_SESSION, 0u64, ps_out)) == 0u64
+            assert t_call(mut st, "WinHttpGetProxySettingsVersion", t_args2(MOCK_SESSION, ver_va)) == 0u64
+            assert guest_rd_u32(ver_va) == .Some(gen)
+
+            // Double-free is idempotent and clears owned fields without touching guards.
+            assert t_call(mut st, "WinHttpFreeProxySettings", t_args1(ps_out)) == 0u64
+            assert t_call(mut st, "WinHttpFreeProxySettings", t_args1(ps_out)) == 0u64
+            assert st.settings_alloc_count() == 0u64
+            assert guest_rd_u64(ps_out + PS_OFF_PROXY) == .Some(0u64)
+            assert guest_rd_u8(ps_guard) == .Some(0xC3u8) && guest_rd_u8(ps_guard + 113u64) == .Some(0xC3u8)
+            assert guest_rd_u8(f_guard) == .Some(0xA5u8) && guest_rd_u8(f_guard + 9u64) == .Some(0xA5u8)
+
+            // Direct reset bumps revision -> stale non-forced write fails with 1306.
+            let _ = guest_wr_u32(info_va + PROXY_INFO_OFF_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_NO_PROXY)
+            assert t_call(mut st, "WinHttpSetDefaultProxyConfiguration", t_args1(info_va)) == 1u64
+            let _ = guest_wr_u32(ps_in + PS_OFF_VERSION, gen)
+            assert t_call(mut st, "WinHttpWriteProxySettings", t_args3(MOCK_SESSION, 0u64, ps_in)) == ERROR_REVISION_MISMATCH.to_u64()
+
+            // Fallback read with auto_discover sets PROXY_AUTODETECT_SETTINGS; write rejects it.
+            assert t_call(mut st, "WinHttpReadProxySettings", t_args7(stack, MOCK_SESSION, absent_va, 1u64, 1u64, ver_va, def_va, ps_out)) == 0u64
+            assert guest_rd_u32(def_va) == .Some(1u32)
+            assert guest_rd_u32(ps_out + PS_OFF_FLAGS) == .Some(PROXY_TYPE_DIRECT | PROXY_AUTODETECT_SETTINGS)
+            assert t_call(mut st, "WinHttpWriteProxySettings", t_args3(MOCK_SESSION, 1u64, ps_out)) == ERROR_NOT_SUPPORTED.to_u64()
+            assert t_call(mut st, "WinHttpFreeProxySettings", t_args1(ps_out)) == 0u64
+
+            // WinHttpResetAutoProxy & handle type checks.
+            assert t_call(mut st, "WinHttpResetAutoProxy", t_args2(MOCK_SESSION, 1u64)) == ERROR_INVALID_PARAMETER.to_u64()
+            assert t_call(mut st, "WinHttpResetAutoProxy", t_args2(MOCK_SESSION, 0x2_0010u64)) == ERROR_INVALID_PARAMETER.to_u64()
+            assert t_call(mut st, "WinHttpResetAutoProxy", t_args2(MOCK_SESSION, 0x8002_0008u64)) == ERROR_INVALID_PARAMETER.to_u64()
+            assert t_call(mut st, "WinHttpResetAutoProxy", t_args2(MOCK_SESSION, 0x2_FFFFu64)) == ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR.to_u64()
+            assert t_call(mut st, "WinHttpResetAutoProxy", t_args2(MOCK_SESSION, 0x7_0008u64)) == ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR.to_u64()
+            assert t_call(mut st, "WinHttpResetAutoProxy", t_args2(MOCK_INET_SESSION, 0x2_FFFFu64)) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE.to_u64()
+            assert t_call(mut st, "WinHttpGetProxySettingsVersion", t_args2(MOCK_INET_SESSION, ver_va)) == ERROR_INVALID_HANDLE.to_u64()
+            assert t_call(mut st, "WinHttpGetProxySettingsVersion", t_args2(MOCK_CONNECT, ver_va)) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE.to_u64()
+
+            // WinHttpDetectAutoProxyConfigUrl.
+            let loc_va = buf + 1200u64
+            let _ = guest_wr_u64(loc_va, std.u64.MAX)
+            assert t_call(mut st, "WinHttpDetectAutoProxyConfigUrl", t_args2(0u64, loc_va)) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert guest_rd_u64(loc_va) == .Some(std.u64.MAX)
+            assert t_call(mut st, "WinHttpDetectAutoProxyConfigUrl", t_args2(2u64, loc_va)) == 0u64
+            assert get_last_error() == ERROR_WINHTTP_AUTODETECTION_FAILED
+            assert guest_rd_u64(loc_va) == .Some(0u64)
+            std.sync.Shared.with_mutex(mock) { mut s => s.wpad_cached = true }
+            assert t_call(mut st, "WinHttpDetectAutoProxyConfigUrl", t_args2(2u64, loc_va)) == 1u64
+            let wpad_ptr = guest_rd_u64(loc_va) ?? 0u64
+            assert t_rd_wide_z(wpad_ptr) == "http://wpad/wpad.dat"
+            assert free_fallback_alloc(mut st, wpad_ptr)
+            std.sync.Shared.with_mutex(mock) { mut s => s.offline = true }
+            assert t_call(mut st, "WinHttpDetectAutoProxyConfigUrl", t_args2(2u64, loc_va)) == 0u64
+            assert get_last_error() == ERROR_WINHTTP_AUTODETECTION_FAILED
+
+            // HKCU DefaultConnectionSettings truncation & roundtrip.
+            let ie_data: Vec<u8> = Vec.new()
+            push_u32_le(mut ie_data, 0x46u32)
+            push_u32_le(mut ie_data, 7u32)
+            push_u32_le(mut ie_data, 14u32)
+            let fields: [str; 3] = ["proxy.invalid", "bypass.invalid", "http://pac.invalid/proxy.pac"]
+            for i in 0u64..3u64 {
+                let fb = std.bytes.of_str(fields[i])
+                push_u32_le(mut ie_data, fb.len().to_u32())
+                for k in 0u64..fb.len() { ie_data.push(fb[k]) }
+            }
+            for n in 0u64..ie_data.len() {
+                assert decode_proxy_record(.Some(vec_slice_bytes(ie_data.view_of(), 0u64, n)), true) == .Err(ERROR_INVALID_DATA)
+            }
+            std.sync.Shared.with_mutex(mock) { mut s => s.hkcu_wininet = .Some(move ie_data) }
+            assert proxy_require_direct_wininet(mut st).err() == .Some(ERROR_NOT_SUPPORTED)
+            assert proxy_refresh_wininet_settings(mut st).is_ok()
+            let ie_out = buf + 1401u64
+            assert proxy_get_current_user(mut st, ie_out).is_ok()
+            assert guest_rd_u32(ie_out + IE_PROXY_OFF_AUTO_DETECT) == .Some(1u32)
+            let s0 = guest_rd_u64(ie_out + IE_PROXY_OFF_PROXY) ?? 0u64
+            let s1 = guest_rd_u64(ie_out + IE_PROXY_OFF_BYPASS) ?? 0u64
+            let s2 = guest_rd_u64(ie_out + IE_PROXY_OFF_AUTO_CONFIG_URL) ?? 0u64
+            assert t_rd_wide_z(s0) == "proxy.invalid"
+            assert t_rd_wide_z(s1) == "bypass.invalid"
+            assert t_rd_wide_z(s2) == "http://pac.invalid/proxy.pac"
+            assert free_fallback_alloc(mut st, s0) && free_fallback_alloc(mut st, s1) && free_fallback_alloc(mut st, s2)
+        }
+    }
+}
+
+test "proxy resolver routing async lifecycle and result ownership" {
+    let srv: Option<str> = .Some("http=front.invalid:3128;https=https://secure.invalid:8443")
+    assert select_proxy_route("host", false, srv, "<local>") == .Ok(.Direct { bypass: true })
+    assert select_proxy_route("www.lab.invalid", true, srv, "*.LAB.invalid") == .Ok(.Direct { bypass: true })
+    assert select_proxy_route("notlab.invalid", false, srv, "*.lab.invalid") == .Ok(.Proxy { scheme: 1i32, name: "front.invalid", port: 3128u16 })
+    assert select_proxy_route("lab.invalid", true, srv, "*.lab.invalid") == .Ok(.Proxy { scheme: 2i32, name: "secure.invalid", port: 8443u16 })
+    assert select_proxy_route("www.lab.invalid", true, .None, "") == .Ok(.Direct { bypass: false })
+    assert select_proxy_route("host", false, .Some("invalid:65536"), "").is_err()
+    assert select_proxy_route("host", false, .Some("proxy.invalid/path"), "").is_err()
+    assert select_proxy_route("host", true, .Some("http=only.invalid"), "") == .Err(ERROR_NOT_SUPPORTED)
+    assert select_proxy_route("host", false, .Some("one.invalid two.invalid"), "") == .Err(ERROR_NOT_SUPPORTED)
+    assert select_proxy_route("host", false, .Some("user@proxy.invalid"), "").is_err()
+
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockHostState {
+            session_cb: MOCK_CB
+            session_mask: 0x0120_0C00u32
+            session_ctx: 0xCAFEu64
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWinHttpHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy()
+
+            let info_va = buf + 16u64
+            let p_va = buf + 128u64
+            let b_va = buf + 256u64
+            t_wr_wide_z(p_va, "proxy.invalid:8123")
+            t_wr_wide_z(b_va, "*.intranet.invalid")
+            let _ = guest_wr_u32(info_va + PROXY_INFO_OFF_ACCESS_TYPE, WINHTTP_ACCESS_TYPE_NAMED_PROXY)
+            let _ = guest_wr_u64(info_va + PROXY_INFO_OFF_PROXY, p_va)
+            let _ = guest_wr_u64(info_va + PROXY_INFO_OFF_BYPASS, b_va)
+            assert t_call(mut st, "WinHttpSetDefaultProxyConfiguration", t_args1(info_va)) == 1u64
+
+            let h_guard = buf + 400u64
+            let h_out = h_guard + 1u64
+            t_fill(h_guard, 10u64, 0x91u8)
+            assert t_call(mut st, "WinHttpCreateProxyResolver", t_args2(0u64, h_out)) == ERROR_INVALID_HANDLE.to_u64()
+            assert t_call(mut st, "WinHttpCreateProxyResolver", t_args2(MOCK_SESSION, h_out)) == 0u64
+            let resolver = guest_rd_u64(h_out) ?? 0u64
+            assert resolver != 0u64 && is_resolver_handle(st, resolver)
+            assert guest_rd_u8(h_guard) == .Some(0x91u8) && guest_rd_u8(h_guard + 9u64) == .Some(0x91u8)
+            assert t_call(mut st, "WinHttpCreateProxyResolver", t_args2(resolver, h_out)) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE.to_u64()
+            assert pop_event(mock) == .Some(CbEvent {
+                target: MOCK_CB, handle: MOCK_SESSION, context: 0xCAFEu64,
+                status: WINHTTP_CALLBACK_STATUS_HANDLE_CREATED, p0: resolver, p1: 0u32, info_len: 8u32
+            })
+
+            // QueryOption HANDLE_TYPE == 4, PARENT_HANDLE, CONTEXT_VALUE.
+            let qv = buf + 440u64
+            let ql = buf + 460u64
+            let _ = guest_wr_u32(ql, 4u32)
+            assert query_ext_option(mut st, resolver, WINHTTP_OPTION_HANDLE_TYPE, qv, ql) == .Some(1i32)
+            assert guest_rd_u32(qv) == .Some(WINHTTP_HANDLE_TYPE_PROXY_RESOLVER)
+            let _ = guest_wr_u32(ql, 8u32)
+            assert query_ext_option(mut st, resolver, WINHTTP_OPTION_PARENT_HANDLE, qv, ql) == .Some(1i32)
+            assert guest_rd_u64(qv) == .Some(MOCK_SESSION)
+
+            // Closing session keeps resolver independently valid.
+            std.sync.Shared.with_mutex(mock) { mut s => s.session_alive = false }
+
+            let res_guard = buf + 500u64
+            let res_va = res_guard + 1u64
+            t_fill(res_guard, 18u64, 0x59u8)
+            let ext_guard = buf + 600u64
+            let ext_va = ext_guard + 1u64
+            t_fill(ext_guard, 34u64, 0x7Au8)
+            assert t_call(mut st, "WinHttpGetProxyResult", t_args2(resolver, res_va)) == ERROR_WINHTTP_INCORRECT_HANDLE_STATE.to_u64()
+            assert t_call(mut st, "WinHttpGetProxyResultEx", t_args2(resolver, ext_va)) == ERROR_WINHTTP_INCORRECT_HANDLE_STATE.to_u64()
+
+            let opts_va = buf + 700u64
+            let _ = guest_zero(opts_va, 32u64)
+            let _ = guest_wr_u32(opts_va + AUTOPROXY_OFF_FLAGS, WINHTTP_AUTOPROXY_AUTO_DETECT)
+            let _ = guest_wr_u32(opts_va + AUTOPROXY_OFF_AUTO_DETECT_FLAGS, 3u32)
+            let url_va = buf + 800u64
+            t_wr_wide_z(url_va, "https://external.invalid/path")
+            let tok = 0x3101_4400_0123_1234u64
+            assert t_call(mut st, "WinHttpGetProxyForUrlEx", t_args4(resolver, url_va, opts_va, tok)) == ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR.to_u64()
+
+            let _ = guest_wr_u32(opts_va + AUTOPROXY_OFF_FLAGS, WINHTTP_AUTOPROXY_AUTO_DETECT | WINHTTP_AUTOPROXY_ALLOW_STATIC)
+            assert t_call(mut st, "WinHttpGetProxyForUrlEx", t_args4(resolver, url_va, opts_va, tok)) == ERROR_IO_PENDING.to_u64()
+            // Concurrent call while pending rejected.
+            assert t_call(mut st, "WinHttpGetProxyForUrlEx", t_args4(resolver, url_va, opts_va, tok)) == ERROR_WINHTTP_INCORRECT_HANDLE_STATE.to_u64()
+
+            assert drain_pending_job(mut st, mock)
+            assert pop_event(mock) == .Some(CbEvent {
+                target: MOCK_CB, handle: resolver, context: tok,
+                status: WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE, p0: 0u64, p1: 0u32, info_len: 0u32
+            })
+
+            assert t_call(mut st, "WinHttpGetProxyResult", t_args2(resolver, res_va)) == 0u64
+            assert guest_rd_u32(res_va + PROXY_RESULT_OFF_COUNT) == .Some(1u32)
+            let e1 = guest_rd_u64(res_va + PROXY_RESULT_OFF_ENTRIES) ?? 0u64
+            assert guest_rd_u32(e1 + PRE_OFF_PROXY) == .Some(1u32)
+            assert guest_rd_u32(e1 + PRE_OFF_BYPASS) == .Some(0u32)
+            assert guest_rd_u32(e1 + PRE_OFF_SCHEME) == .Some(1u32)
+            assert guest_rd_u16(e1 + PRE_OFF_PORT) == .Some(8123u16)
+            assert t_rd_wide_z(guest_rd_u64(e1 + PRE_OFF_NAME) ?? 0u64) == "proxy.invalid"
+
+            assert t_call(mut st, "WinHttpGetProxyResultEx", t_args2(resolver, ext_va)) == 0u64
+            let e2 = guest_rd_u64(ext_va + PROXY_RESULT_OFF_ENTRIES) ?? 0u64
+            assert e2 != e1
+            assert guest_rd_u64(ext_va + PROXY_RESULT_EX_OFF_DETECTION) == .Some(0u64)
+            assert guest_rd_u32(ext_va + PROXY_RESULT_EX_OFF_AFFINITY) == .Some(0u32)
+            assert st.result_alloc_count() == 2u64
+
+            assert t_call(mut st, "WinHttpFreeProxyResult", t_args1(res_va)) == 0u64
+            assert t_call(mut st, "WinHttpFreeProxyResult", t_args1(res_va)) == 0u64
+            assert st.result_alloc_count() == 1u64
+            assert guest_rd_u8(res_guard) == .Some(0x59u8) && guest_rd_u8(res_guard + 17u64) == .Some(0x59u8)
+
+            // Ex2 validation rejects without invalidating prior route.
+            let stack = buf + 4096u64
+            let sel_va = buf + 900u64
+            assert t_call(mut st, "WinHttpGetProxyForUrlEx2", t_args6(stack, resolver, url_va, opts_va, 1u64, 0u64, tok)) == ERROR_INVALID_PARAMETER.to_u64()
+            assert t_call(mut st, "WinHttpGetProxyForUrlEx2", t_args6(stack, resolver, url_va, opts_va, 8u64, sel_va, tok)) == ERROR_NOT_SUPPORTED.to_u64()
+            let _ = guest_wr_u32(opts_va + AUTOPROXY_OFF_FLAGS, WINHTTP_AUTOPROXY_AUTO_DETECT | WINHTTP_AUTOPROXY_ALLOW_STATIC | WINHTTP_AUTOPROXY_USE_INTERFACE_CONFIG)
+            assert t_call(mut st, "WinHttpGetProxyForUrlEx2", t_args6(stack, resolver, url_va, opts_va, 0u64, 0u64, tok)) == ERROR_NOT_SUPPORTED.to_u64()
+            let _ = guest_wr_u32(opts_va + AUTOPROXY_OFF_FLAGS, WINHTTP_AUTOPROXY_AUTO_DETECT | WINHTTP_AUTOPROXY_ALLOW_STATIC | WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY)
+            assert t_call(mut st, "WinHttpGetProxyForUrlEx2", t_args6(stack, resolver, url_va, opts_va, 0u64, 0u64, tok)) == ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR.to_u64()
+            assert t_call(mut st, "WinHttpGetProxyResult", t_args2(resolver, res_va)) == 0u64
+            assert t_call(mut st, "WinHttpFreeProxyResult", t_args1(res_va)) == 0u64
+
+            // Truncated registry delivers REQUEST_ERROR [6, 13] and resets phase to Idle.
+            let _ = guest_wr_u32(opts_va + AUTOPROXY_OFF_FLAGS, WINHTTP_AUTOPROXY_AUTO_DETECT | WINHTTP_AUTOPROXY_ALLOW_STATIC)
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.hklm_winhttp = .Some([0x18u8, 0u8, 0u8])
+                s.schedule_mode = 1u32 // RunInline
+            }
+            assert t_call(mut st, "WinHttpGetProxyForUrlEx", t_args4(resolver, url_va, opts_va, tok)) == ERROR_IO_PENDING.to_u64()
+            assert pop_event(mock) == .Some(CbEvent {
+                target: MOCK_CB, handle: resolver, context: tok,
+                status: WINHTTP_CALLBACK_STATUS_REQUEST_ERROR, p0: API_GET_PROXY_FOR_URL, p1: ERROR_INVALID_DATA, info_len: 16u32
+            })
+            assert t_call(mut st, "WinHttpGetProxyResult", t_args2(resolver, res_va)) == ERROR_WINHTTP_INCORRECT_HANDLE_STATE.to_u64()
+
+            // Closing resolver while pending cancels completion callback; prior ResultEx survives until freed.
+            std.sync.Shared.with_mutex(mock) { mut s => s.schedule_mode = 0u32 }
+            assert t_call(mut st, "WinHttpGetProxyForUrlEx", t_args4(resolver, url_va, opts_va, tok)) == ERROR_IO_PENDING.to_u64()
+            assert close_ext_handle(mut st, resolver) == .Some(1i32)
+            assert pop_event(mock) == .Some(CbEvent {
+                target: MOCK_CB, handle: resolver, context: 0xCAFEu64,
+                status: WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, p0: resolver, p1: 0u32, info_len: 8u32
+            })
+            assert drain_pending_job(mut st, mock)
+            assert pop_event(mock).is_none()
+            assert t_call(mut st, "WinHttpGetProxyResult", t_args2(resolver, res_va)) == ERROR_INVALID_HANDLE.to_u64()
+            assert t_call(mut st, "WinHttpFreeProxyResultEx", t_args1(ext_va)) == 0u64
+            assert t_call(mut st, "WinHttpFreeProxyResultEx", t_args1(ext_va)) == 0u64
+            assert st.result_alloc_count() == 0u64
+            assert guest_rd_u8(ext_guard) == .Some(0x7Au8) && guest_rd_u8(ext_guard + 33u64) == .Some(0x7Au8)
+        }
+    }
+}
+
+test "websocket framing handshake send receive close and auth" {
+    assert ws_local_host("localhost") == .Ok("127.0.0.1")
+    assert ws_local_host("[::1]") == .Ok("::1")
+    assert ws_local_host("example.invalid") == .Err(ERROR_NOT_SUPPORTED)
+
+    // Frame header masking lengths.
+    let key: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    let f0 = ws_encode_frame_with_key(0x82u8, [], key)
+    assert f0.len() == 6u64 && f0[1u64] == 0x80u8
+    let d126: Vec<u8> = Vec.with_capacity(126u64)
+    for i in 0u64..126u64 { d126.push(i.to_u8()) }
+    let f126 = ws_encode_frame_with_key(0x82u8, d126.view_of(), key)
+    assert f126.len() == 134u64 && f126[1u64] == 0xFEu8 && f126[2u64] == 0u8 && f126[3u64] == 126u8
+    assert f126[8u64] == (0u8 ^ 0x11u8) && f126[9u64] == (1u8 ^ 0x22u8)
+
+    let h65536 = ws_encode_frame_header(0x82u8, 65536u64, key)
+    assert h65536.len() == 14u64 && h65536[1u64] == 0xFFu8 && h65536[7u64] == 1u8
+
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockHostState {
+            upgrade_ready: true
+            accept_override: .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWinHttpHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy_with_host()
+
+            // Handshake validation.
+            let r_hdrs: Vec<HttpHeader> = [
+                HttpHeader { name: "Upgrade", value: "WebSocket" }
+                HttpHeader { name: "connection", value: "keep-alive, Upgrade" }
+                HttpHeader { name: "Sec-WebSocket-Accept", value: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" }
+            ]
+            assert ws_validate_handshake([], "HTTP/1.1", r_hdrs.view_of(), "dGhlIHNhbXBsZSBub25jZQ==").is_ok()
+            r_hdrs.push(HttpHeader { name: "Sec-WebSocket-Protocol", value: "chat" })
+            assert ws_validate_handshake([], "HTTP/1.1", r_hdrs.view_of(), "k").err() == .Some(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+            let req_p: Vec<HttpHeader> = [HttpHeader { name: "Sec-WebSocket-Protocol", value: "chat" }]
+            assert ws_validate_handshake(req_p.view_of(), "HTTP/1.1", r_hdrs.view_of(), "k").is_ok()
+            assert ws_enable_upgrade(WsUpgradeCheck { host: "localhost" }).is_ok()
+            assert ws_enable_upgrade(WsUpgradeCheck { verb: "POST", host: "localhost" }).err() == .Some(ERROR_INVALID_PARAMETER)
+            assert ws_enable_upgrade(WsUpgradeCheck { is_secure: true, host: "localhost" }).err() == .Some(ERROR_NOT_SUPPORTED)
+            assert ws_prepare_upgrade_headers("/ws", true, [], []).err() == .Some(ERROR_INVALID_PARAMETER)
+            let bad_hdr: Vec<HttpHeader> = [HttpHeader { name: "Sec-WebSocket-Key", value: "x" }]
+            assert ws_prepare_upgrade_headers("/ws", false, bad_hdr.view_of(), []).err() == .Some(ERROR_WINHTTP_INVALID_HEADER)
+            assert ws_prepare_upgrade_headers("/ws", false, [], []).is_ok()
+
+            // Reject invalid server frames.
+            let bad_frames: Vec<Vec<u8>> = [
+                [0x81u8, 0x80u8]
+                [0xC2u8, 0u8]
+                [0x80u8, 0u8]
+                [0x89u8, 126u8]
+                [0x09u8, 0u8]
+                [0x81u8, 126u8, 0u8, 125u8]
+                [0x82u8, 127u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8]
+                [0x88u8, 1u8, 0u8]
+                [0x88u8, 2u8, 3u8, 237u8]
+                [0x81u8, 1u8, 0xC2u8]
+            ]
+            for i in 0u64..bad_frames.len() {
+                std.sync.Shared.with_mutex(mock) { mut s =>
+                    s.ws_rx = vec_clone_bytes(bad_frames[i].view_of())
+                    s.ws_rx_pos = 0u64
+                }
+                let dec = WsDecoder {}
+                let step = ws_decoder_read_step(mut dec, 77u64, 4u32, -1i32)
+                assert step is .Err(code) && code == ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+            }
+
+            // Upgrade -> streaming UTF-8 emoji across fragments with interleaved Ping + Close.
+            assert t_call(mut st, "WinHttpWebSocketCompleteUpgrade", t_args2(MOCK_SESSION, 0u64)) == 0u64
+            assert get_last_error() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
+            let ws = t_call(mut st, "WinHttpWebSocketCompleteUpgrade", t_args2(MOCK_REQUEST, 0x55u64))
+            assert ws != 0u64 && is_socket_handle(st, ws)
+            assert t_call(mut st, "WinHttpWebSocketCompleteUpgrade", t_args2(MOCK_REQUEST, 0u64)) == 0u64
+            assert get_last_error() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+
+            // Feed: text frag(F0 9F) + ping(17) + cont fin(8C 8E) + close(1000, "ok").
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.ws_rx = [
+                    0x01u8, 2u8, 0xF0u8, 0x9Fu8,
+                    0x89u8, 1u8, 17u8,
+                    0x80u8, 2u8, 0x8Cu8, 0x8Eu8,
+                    0x88u8, 4u8, 0x03u8, 0xE8u8, 111u8, 107u8,
+                ]
+                s.ws_rx_pos = 0u64
+                s.ws_tx.clear()
+            }
+            let stack = buf + 4096u64
+            let rx_buf = buf + 100u64
+            let cnt_va = buf + 200u64
+            let kind_va = buf + 208u64
+            let got: Vec<u8> = Vec.new()
+            for step_i in 0u64..4u64 {
+                assert t_call(mut st, "WinHttpWebSocketReceive", t_args5(stack, ws, rx_buf, 1u64, cnt_va, kind_va)) == 0u64
+                assert guest_rd_u32(cnt_va) == .Some(1u32)
+                assert guest_rd_u32(kind_va) == .Some(if step_i == 3u64 { 2u32 } else { 3u32 })
+                got.push(guest_rd_u8(rx_buf) ?? 0u8)
+            }
+            assert got[0u64] == 0xF0u8 && got[1u64] == 0x9Fu8 && got[2u64] == 0x8Cu8 && got[3u64] == 0x8Eu8
+            // Verify Pong frame (0x8A) was emitted.
+            let tx_first = std.sync.Shared.with_mutex(mock) { s => s.ws_tx[0u64] }
+            assert tx_first == 0x8Au8
+
+            // Outgoing fragmented UTF-8: reject bad continuation without corrupting state.
+            let tx_buf = buf + 300u64
+            let _ = guest_wr_u8(tx_buf, 0xC3u8)
+            assert t_call(mut st, "WinHttpWebSocketSend", t_args4(ws, 3u64, tx_buf, 1u64)) == 0u64
+            let tx_len_before = std.sync.Shared.with_mutex(mock) { s => s.ws_tx.len() }
+            let _ = guest_wr_u8(tx_buf, 33u8) // '!' invalid continuation
+            assert t_call(mut st, "WinHttpWebSocketSend", t_args4(ws, 2u64, tx_buf, 1u64)) == ERROR_INVALID_PARAMETER.to_u64()
+            let _ = guest_wr_u8(tx_buf, 1u8)
+            assert t_call(mut st, "WinHttpWebSocketSend", t_args4(ws, 0u64, tx_buf, 1u64)) == ERROR_INVALID_PARAMETER.to_u64()
+            assert std.sync.Shared.with_mutex(mock) { s => s.ws_tx.len() } == tx_len_before
+            let _ = guest_wr_u8(tx_buf, 0xA9u8)
+            assert t_call(mut st, "WinHttpWebSocketSend", t_args4(ws, 2u64, tx_buf, 1u64)) == 0u64
+
+            // Shutdown (no wait) then Close (waits for peer close frame 1000 "ok").
+            assert t_call(mut st, "WinHttpWebSocketShutdown", t_args4(ws, 1005u64, 0u64, 0u64)) == 0u64
+            assert t_call(mut st, "WinHttpWebSocketShutdown", t_args4(ws, 1000u64, 0u64, 0u64)) == ERROR_INVALID_OPERATION.to_u64()
+            assert t_call(mut st, "WinHttpWebSocketClose", t_args4(ws, 1000u64, 0u64, 0u64)) == 0u64
+            assert t_call(mut st, "WinHttpWebSocketClose", t_args4(ws, 1000u64, 0u64, 0u64)) == ERROR_INVALID_OPERATION.to_u64()
+
+            let st_code_va = buf + 401u64
+            let rsn_va = buf + 410u64
+            let cons_va = buf + 501u64
+            assert t_call(mut st, "WinHttpWebSocketQueryCloseStatus", t_args5(stack, ws, st_code_va, rsn_va, 1u64, cons_va)) == ERROR_INSUFFICIENT_BUFFER.to_u64()
+            assert guest_rd_u16(st_code_va) == .Some(1000u16) && guest_rd_u32(cons_va) == .Some(2u32)
+            assert t_call(mut st, "WinHttpWebSocketQueryCloseStatus", t_args5(stack, ws, st_code_va, rsn_va, 4u64, cons_va)) == 0u64
+            assert guest_rd_u8(rsn_va) == .Some(111u8) && guest_rd_u8(rsn_va + 1u64) == .Some(107u8)
+            assert close_ext_handle(mut st, ws) == .Some(1i32)
+
+            // Auth: WinHttpSetCredentials & WinHttpQueryAuthSchemes.
+            let u_va = buf + 600u64
+            let pw_va = buf + 640u64
+            t_wr_wide_z(u_va, "Aladdin")
+            t_wr_wide_z(pw_va, "open sesame")
+            assert t_call(mut st, "WinHttpSetCredentials", t_args6(stack, MOCK_REQUEST, WINHTTP_AUTH_TARGET_SERVER.to_u64(), WINHTTP_AUTH_SCHEME_NTLM.to_u64(), u_va, pw_va, 0u64)) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert t_call(mut st, "WinHttpSetCredentials", t_args6(stack, MOCK_REQUEST, WINHTTP_AUTH_TARGET_SERVER.to_u64(), WINHTTP_AUTH_SCHEME_BASIC.to_u64(), u_va, pw_va, 0u64)) == 1u64
+            assert t_call(mut st, "WinHttpSetCredentials", t_args6(stack, MOCK_REQUEST, WINHTTP_AUTH_TARGET_PROXY.to_u64(), WINHTTP_AUTH_SCHEME_BASIC.to_u64(), u_va, pw_va, 0u64)) == 1u64
+            let (h0, h1) = std.sync.Shared.with_mutex(mock) { s => (s.added_headers[0u64].clone(), s.added_headers[1u64].clone()) }
+            assert h0 == "Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+            assert h1 == "Proxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+
+            let sup_va = buf + 701u64
+            let fst_va = buf + 705u64
+            let tgt_va = buf + 709u64
+            assert t_call(mut st, "WinHttpQueryAuthSchemes", t_args4(MOCK_REQUEST, sup_va, fst_va, tgt_va)) == 0u64
+            assert get_last_error() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.auth_has_resp = true
+                s.auth_status = 407u16
+                s.auth_headers = [
+                    HttpHeader { name: "Proxy-Authenticate", value: "Negotiate" }
+                    HttpHeader { name: "proxy-authenticate", value: "Basic realm=\"x\"" }
+                ]
+            }
+            assert t_call(mut st, "WinHttpQueryAuthSchemes", t_args4(MOCK_REQUEST, sup_va, fst_va, tgt_va)) == 1u64
+            assert guest_rd_u32(sup_va) == .Some(WINHTTP_AUTH_SCHEME_NEGOTIATE | WINHTTP_AUTH_SCHEME_BASIC)
+            assert guest_rd_u32(fst_va) == .Some(WINHTTP_AUTH_SCHEME_NEGOTIATE)
+            assert guest_rd_u32(tgt_va) == .Some(WINHTTP_AUTH_TARGET_PROXY)
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.auth_status = 401u16
+                s.auth_headers = []
+            }
+            assert t_call(mut st, "WinHttpQueryAuthSchemes", t_args4(MOCK_REQUEST, sup_va, fst_va, tgt_va)) == 0u64
+            assert get_last_error() == ERROR_WINHTTP_HEADER_NOT_FOUND
+        }
+    }
+}
+
+test "ext handle options rng unavailable and synchronous proxy helper" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockHostState {
+            upgrade_ready: true
+            rng_available: false
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockWinHttpHost(move mref) } {
+            let .Ok(st) = try new() else { assert false; return }
+            defer st.destroy_with_host()
+
+            // Unavailable CSPRNG fails closed on prepare & send.
+            assert ws_prepare_upgrade_headers("/ws", false, [], []).err() == .Some(ERROR_NOT_SUPPORTED)
+            let ws = t_call(mut st, "WinHttpWebSocketCompleteUpgrade", t_args2(MOCK_REQUEST, 11u64))
+            assert ws != 0u64
+            let _ = guest_wr_u8(buf, 65u8)
+            assert t_call(mut st, "WinHttpWebSocketSend", t_args4(ws, 0u64, buf, 1u64)) == ERROR_NOT_SUPPORTED.to_u64()
+            let v_va = buf + 16u64
+            let l_va = buf + 32u64
+            let _ = guest_wr_u32(l_va, 4u32)
+            assert query_ext_option(mut st, ws, WINHTTP_OPTION_HANDLE_TYPE, v_va, l_va) == .Some(1i32)
+            assert guest_rd_u32(v_va) == .Some(WINHTTP_HANDLE_TYPE_WEBSOCKET)
+            let _ = guest_wr_u64(v_va, 0xBEEFu64)
+            assert set_ext_option(mut st, ws, WINHTTP_OPTION_CONTEXT_VALUE, v_va, 8u32) == .Some(1i32)
+            assert set_ext_option(mut st, ws, WINHTTP_OPTION_HANDLE_TYPE, v_va, 4u32) == .Some(0i32)
+            assert get_last_error() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
+            assert set_ext_status_callback(mut st, ws, MOCK_CB, WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) == .Some(0u64)
+            assert set_ext_status_callback(mut st, ws, WINHTTP_INVALID_STATUS_CALLBACK, 0u32) == .Some(WINHTTP_INVALID_STATUS_CALLBACK)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert close_ext_handle(mut st, ws) == .Some(1i32)
+            assert close_ext_handle(mut st, ws).is_none()
+
+            // Arbitrary untrusted guest pointer is never freed by FreeProxyResult / FreeProxySettings.
+            let fake_res = buf + 64u64
+            let _ = guest_wr_u32(fake_res + PROXY_RESULT_OFF_COUNT, 1u32)
+            let _ = guest_wr_u64(fake_res + PROXY_RESULT_OFF_ENTRIES, 0xDEAD_BEEFu64)
+            assert t_call(mut st, "WinHttpFreeProxyResult", t_args1(fake_res)) == 0u64
+            assert guest_rd_u32(fake_res + PROXY_RESULT_OFF_COUNT) == .Some(0u32)
+            assert guest_rd_u64(fake_res + PROXY_RESULT_OFF_ENTRIES) == .Some(0u64)
+            let fake_ps = buf + 128u64
+            let _ = guest_zero(fake_ps, 112u64)
+            let _ = guest_wr_u32(fake_ps + PS_OFF_SIZE, PROXY_SETTINGS_SIZE)
+            let _ = guest_wr_u64(fake_ps + PS_OFF_PROXY, 0xDEAD_BEEFu64)
+            assert t_call(mut st, "WinHttpFreeProxySettings", t_args1(fake_ps)) == 0u64
+            assert guest_rd_u64(fake_ps + PS_OFF_PROXY) == .Some(0xDEAD_BEEFu64)
+
+            // Synchronous proxy_get_for_url execution-mode gates & static fallback.
+            let url_va = buf + 256u64
+            let opts_va = buf + 320u64
+            let info_va = buf + 360u64
+            t_wr_wide_z(url_va, "https://example.invalid/")
+            let _ = guest_zero(opts_va, 32u64)
+            let _ = guest_wr_u32(opts_va + AUTOPROXY_OFF_FLAGS, WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY | WINHTTP_AUTOPROXY_ALLOW_STATIC | WINHTTP_AUTOPROXY_AUTO_DETECT)
+            let _ = guest_wr_u32(opts_va + AUTOPROXY_OFF_AUTO_DETECT_FLAGS, 2u32)
+            assert proxy_get_for_url(mut st, MOCK_SESSION, url_va, opts_va, info_va) == 0i32
+            assert get_last_error() == ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR
+            let _ = guest_wr_u32(opts_va + AUTOPROXY_OFF_FLAGS, WINHTTP_AUTOPROXY_ALLOW_STATIC | WINHTTP_AUTOPROXY_AUTO_DETECT)
+            assert proxy_get_for_url(mut st, MOCK_SESSION, url_va, opts_va, info_va) == 1i32
+            assert guest_rd_u32(info_va + PROXY_INFO_OFF_ACCESS_TYPE) == .Some(WINHTTP_ACCESS_TYPE_NO_PROXY)
+        }
+    }
+}

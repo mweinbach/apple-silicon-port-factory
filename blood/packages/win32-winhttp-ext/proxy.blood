@@ -1,0 +1,788 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp/proxy.rs,
+// crates/win32-rt/src/misc/winhttp/proxy/discovery.rs, and
+// crates/win32-rt/src/misc/winhttp/proxy/settings.rs (adapted from Wine
+// 12.0-rc2 dlls/winhttp/session.c and include/winhttp.h).
+// Copyright 2007 Francois Gouget, 2008 Hans Leidekker for CodeWeavers,
+// and the Wine project authors.
+
+/// Registry-backed WinHTTP / WinINet proxy configuration, generation-tracked
+/// `WINHTTP_PROXY_SETTINGS` (`112` bytes), and cached DNS-A WPAD discovery.
+///
+/// Exported entry points (`7`):
+/// - `WinHttpSetDefaultProxyConfiguration`
+/// - `WinHttpDetectAutoProxyConfigUrl`
+/// - `WinHttpGetProxySettingsVersion`
+/// - `WinHttpReadProxySettings`
+/// - `WinHttpFreeProxySettings`
+/// - `WinHttpWriteProxySettings`
+/// - `WinHttpResetAutoProxy`
+///
+/// Also exports cross-slice `pub fn` helpers (`proxy_get_default`,
+/// `proxy_get_current_user`, `proxy_get_for_url`, `proxy_require_direct_default`,
+/// `proxy_require_direct_wininet`, `proxy_static_configuration`, `proxy_discover`,
+/// `proxy_refresh_wininet_settings`, `proxy_wininet_bypass`).
+namespace win32_winhttp_ext
+
+/// Decoded WinHTTP (`0x18`) or WinINet (`0x46`) `Connections` binary record.
+@derive(Default, Eq, Show)
+pub struct DecodedProxyRecord {
+    pub proxy: Option<Vec<u8>> = .None
+    pub bypass: Option<Vec<u8>> = .None
+    pub script: Option<Vec<u8>> = .None
+    pub auto_detect: bool = false
+}
+
+priv struct ProxyConfigSnapshot {
+    source: Option<Vec<u8>>
+    config: DecodedProxyRecord
+}
+
+priv struct ProxyRevision {
+    generation: u32 = 0u32
+    last: Option<Vec<u8>> = .None
+}
+
+priv fn clone_decoded(d: DecodedProxyRecord) -> DecodedProxyRecord {
+    DecodedProxyRecord {
+        proxy: clone_opt_vec(d.proxy)
+        bypass: clone_opt_vec(d.bypass)
+        script: clone_opt_vec(d.script)
+        auto_detect: d.auto_detect
+    }
+}
+
+/// Validate `WINHTTP_AUTOPROXY_RUN_INPROCESS` / `RUN_OUTPROCESS_ONLY` (`0x30000`).
+pub fn proxy_check_execution_mode(flags: u32) -> Result<(), u32> {
+    let mode = flags & 0x3_0000u32
+    if mode == 0x3_0000u32 { return .Err(ERROR_INVALID_PARAMETER) }
+    if mode == 0x2_0000u32 { return .Err(ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR) }
+    .Ok(())
+}
+
+priv fn load_reg_record(root: u64, value_name: str) -> Result<Option<Vec<u8>>, u32> needs { WinHttpExtHost } {
+    match WinHttpExtHost.reg_get_binary(root, CONNECTIONS_REG_KEY, value_name) {
+        .Ok(bytes) => {
+            if bytes.len() > MAX_PROXY_RECORD_BYTES {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            .Ok(.Some(move bytes))
+        }
+        .NotFound => .Ok(.None)
+        .Err(code) => .Err(code)
+        .Unavailable => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn store_reg_record(root: u64, value_name: str, data: [u8]) -> Result<(), u32> needs { WinHttpExtHost } {
+    if data.len() > 0xFFFF_FFFFu64 { return .Err(ERROR_INVALID_PARAMETER) }
+    match WinHttpExtHost.reg_set_binary(root, CONNECTIONS_REG_KEY, value_name, data) {
+        .Handled(0u32) => .Ok(())
+        .Handled(code) => .Err(code)
+        .Unavailable => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+priv fn take_counted_text(data: [u8], pos: u64) -> Result<(u64, Vec<u8>), u32> {
+    let .Some(size_u32) = rd_u32_le(data, pos) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let size = size_u32.to_u64()
+    if size > DEFAULT_MAX_STR_LEN {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let start = pos + 4u64
+    let .Some(end) = checked_add64(start, size) else {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    if end > data.len() {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    for i in start..end {
+        if data[i] == 0u8 { return .Err(ERROR_INVALID_DATA) }
+    }
+    .Ok((end, vec_slice_bytes(data, start, size)))
+}
+
+/// Decode a `WinHttpSettings` (`wininet = false`) or `DefaultConnectionSettings`
+/// (`wininet = true`) binary record. Rejects truncated or NUL-bearing fields.
+pub fn decode_proxy_record(
+    bytes: Option<Vec<u8>>,
+    wininet: bool,
+) -> Result<DecodedProxyRecord, u32> {
+    let .Some(raw) = bytes else {
+        return .Ok(DecodedProxyRecord {})
+    }
+    let rv = raw.view_of()
+    let .Some(magic) = rd_u32_le(rv, 0u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(version) = rd_u32_le(rv, 4u64) else { return .Err(ERROR_INVALID_DATA) }
+    let .Some(flags) = rd_u32_le(rv, 8u64) else { return .Err(ERROR_INVALID_DATA) }
+    if wininet {
+        if magic != WININET_SETTINGS_MAGIC { return .Err(ERROR_INVALID_DATA) }
+    } else if magic != WINHTTP_SETTINGS_MAGIC
+        || version != 0u32
+        || (flags != PROXY_TYPE_DIRECT && flags != PROXY_TYPE_PROXY)
+    {
+        return .Err(ERROR_INVALID_DATA)
+    }
+    let (p1, proxy_bytes) = match take_counted_text(rv, 12u64) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let (p2, bypass_bytes) = match take_counted_text(rv, p1) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let script_bytes: Vec<u8> = if wininet {
+        match take_counted_text(rv, p2) {
+            .Ok((_, sb)) => move sb
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        Vec.new()
+    }
+    let named = (flags & PROXY_TYPE_PROXY) != 0u32
+    let proxy: Option<Vec<u8>> = if named && (!wininet || !proxy_bytes.is_empty()) {
+        .Some(move proxy_bytes)
+    } else {
+        .None
+    }
+    let bypass: Option<Vec<u8>> = if named && (!wininet || !bypass_bytes.is_empty()) {
+        .Some(move bypass_bytes)
+    } else {
+        .None
+    }
+    let script: Option<Vec<u8>> = if (flags & PROXY_USE_PAC_SCRIPT) != 0u32 && !script_bytes.is_empty() {
+        .Some(move script_bytes)
+    } else {
+        .None
+    }
+    .Ok(DecodedProxyRecord {
+        proxy: move proxy
+        bypass: move bypass
+        script: move script
+        auto_detect: (flags & PROXY_AUTODETECT_SETTINGS) != 0u32
+    })
+}
+
+priv fn push_ascii_wide_field(
+    mut out: Vec<u8>,
+    text_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    let len_at = out.len()
+    push_u32_le(mut out, 0u32)
+    if text_va == 0u64 { return .Ok(()) }
+    for idx in 0u64..DEFAULT_MAX_STR_LEN {
+        let .Some(off) = checked_mul64(idx, 2u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(cur) = checked_add64(text_va, off) else { return .Err(ERROR_INVALID_PARAMETER) }
+        let .Some(unit) = guest_rd_u16(cur) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if unit == 0u16 {
+            let n = idx.to_u32()
+            out[len_at] = (n & 0xFFu32).to_u8()
+            out[len_at + 1u64] = ((n >> 8u32) & 0xFFu32).to_u8()
+            out[len_at + 2u64] = ((n >> 16u32) & 0xFFu32).to_u8()
+            out[len_at + 3u64] = ((n >> 24u32) & 0xFFu32).to_u8()
+            return .Ok(())
+        }
+        if unit > 0x7Fu16 { return .Err(ERROR_INVALID_PARAMETER) }
+        out.push(unit.to_u8())
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn encode_default_proxy_info(
+    info_va: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys } {
+    if info_va == 0u64 || !is_valid_guest_span(info_va, WINHTTP_PROXY_INFO_SIZE) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let access_type = guest_rd_u32(info_va + PROXY_INFO_OFF_ACCESS_TYPE) ?? 0u32
+    let data: Vec<u8> = Vec.new()
+    push_u32_le(mut data, WINHTTP_SETTINGS_MAGIC)
+    push_u32_le(mut data, 0u32)
+    if access_type == WINHTTP_ACCESS_TYPE_NO_PROXY {
+        push_u32_le(mut data, PROXY_TYPE_DIRECT)
+        push_u32_le(mut data, 0u32)
+        push_u32_le(mut data, 0u32)
+        .Ok(move data)
+    } else if access_type == WINHTTP_ACCESS_TYPE_NAMED_PROXY {
+        let proxy_va = guest_rd_u64(info_va + PROXY_INFO_OFF_PROXY) ?? 0u64
+        if proxy_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+        let bypass_va = guest_rd_u64(info_va + PROXY_INFO_OFF_BYPASS) ?? 0u64
+        push_u32_le(mut data, PROXY_TYPE_PROXY)
+        if push_ascii_wide_field(mut data, proxy_va) is .Err(e) { return .Err(e) }
+        if push_ascii_wide_field(mut data, bypass_va) is .Err(e) { return .Err(e) }
+        .Ok(move data)
+    } else {
+        .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn observe_revision(mut st: WinHttpExtState, record: Option<Vec<u8>>) {
+    if !opt_vec_equal(clone_opt_vec(st.proxy_revision.last), clone_opt_vec(record)) {
+        st.proxy_revision.last = clone_opt_vec(record)
+        st.proxy_revision.generation = wrap_add32(st.proxy_revision.generation, 1u32)
+    }
+}
+
+priv fn refresh_revision(mut st: WinHttpExtState) -> Result<(), u32> needs { WinHttpExtHost } {
+    let record = match load_reg_record(HKEY_LOCAL_MACHINE, WINHTTP_SETTINGS_VALUE) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if decode_proxy_record(clone_opt_vec(record), false) is .Err(e) {
+        return .Err(e)
+    }
+    observe_revision(mut st, record)
+    .Ok(())
+}
+
+priv fn commit_default_proxy(
+    mut st: WinHttpExtState,
+    move data: Vec<u8>,
+    expected: Option<u32>,
+) -> Result<(), u32> needs { WinHttpExtHost } {
+    if expected is .Some(ver) {
+        if refresh_revision(mut st) is .Err(e) { return .Err(e) }
+        if ver != st.proxy_revision.generation {
+            return .Err(ERROR_REVISION_MISMATCH)
+        }
+    }
+    if store_reg_record(HKEY_LOCAL_MACHINE, WINHTTP_SETTINGS_VALUE, data.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    observe_revision(mut st, .Some(move data))
+    .Ok(())
+}
+
+priv fn finish_proxy_bool(res: Result<(), u32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(()) => {
+            set_last_error(0u32)
+            WIN32_TRUE
+        }
+        .Err(code) => {
+            set_last_error(code)
+            WIN32_FALSE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handle classification helpers for proxy-settings APIs
+// ---------------------------------------------------------------------------
+
+priv fn session_handle_error(
+    st: WinHttpExtState,
+    session: u64,
+    wininet_is_wrong_type: bool,
+) -> Option<u32> needs { WinHttpExtHost } {
+    if session == 0u64 { return .Some(ERROR_INVALID_HANDLE) }
+    if st.resolvers.contains(session) || st.sockets.contains(session) {
+        return .Some(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+    }
+    match WinHttpExtHost.lookup_handle(session) {
+        .WinHttpSession { .. } => .None
+        .WinInetSession => {
+            if wininet_is_wrong_type {
+                .Some(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+            } else {
+                .Some(ERROR_INVALID_HANDLE)
+            }
+        }
+        .WinHttpConnect | .WinHttpRequest | .WinInetOther => .Some(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+        .NotFound | .Unavailable => .Some(ERROR_INVALID_HANDLE)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Current-user snapshot cache & WPAD DNS-A discovery
+// ---------------------------------------------------------------------------
+
+priv fn current_wininet_config(
+    mut st: WinHttpExtState,
+    refresh: bool,
+) -> Result<DecodedProxyRecord, u32> needs { WinHttpExtHost } {
+    let source = match load_reg_record(HKEY_CURRENT_USER, WININET_SETTINGS_VALUE) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if !refresh {
+        if st.ie_config_cache is .Some(snap) {
+            if opt_vec_equal(clone_opt_vec(snap.source), clone_opt_vec(source)) {
+                return .Ok(clone_decoded(snap.config))
+            }
+        }
+    }
+    st.ie_config_cache = .None
+    let decoded = match decode_proxy_record(clone_opt_vec(source), true) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let ret = clone_decoded(decoded)
+    st.ie_config_cache = .Some(ProxyConfigSnapshot { source: move source, config: move decoded })
+    .Ok(move ret)
+}
+
+/// Refresh cached `HKCU\...\DefaultConnectionSettings` (cross-slice helper).
+pub fn proxy_refresh_wininet_settings(
+    mut st: WinHttpExtState,
+) -> Result<(), u32> needs { WinHttpExtHost } {
+    match current_wininet_config(mut st, true) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Read the cached WinINet proxy bypass octet slice (cross-slice helper).
+pub fn proxy_wininet_bypass(
+    mut st: WinHttpExtState,
+) -> Result<Option<Vec<u8>>, u32> needs { WinHttpExtHost } {
+    match current_wininet_config(mut st, false) {
+        .Ok(cfg) => .Ok(move cfg.bypass)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Read static `HKLM\...\WinHttpSettings` as `(Option<proxy_str>, bypass_str)`.
+pub fn proxy_static_configuration() -> Result<(Option<str>, str), u32> needs { WinHttpExtHost } {
+    let record = match load_reg_record(HKEY_LOCAL_MACHINE, WINHTTP_SETTINGS_VALUE) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let settings = match decode_proxy_record(record, false) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let proxy_str: Option<str> = match settings.proxy {
+        .None => .None
+        .Some(v) => {
+            if !bytes_is_ascii(v.view_of()) { return .Err(ERROR_INVALID_DATA) }
+            .Some((try std.text.from_utf8(v)).ok() ?? "")
+        }
+    }
+    let bypass_str: str = match settings.bypass {
+        .None => ""
+        .Some(v) => {
+            if !bytes_is_ascii(v.view_of()) { return .Err(ERROR_INVALID_DATA) }
+            (try std.text.from_utf8(v)).ok() ?? ""
+        }
+    }
+    .Ok((move proxy_str, move bypass_str))
+}
+
+/// Verify `HKLM\...\WinHttpSettings` specifies a direct connection (no named proxy).
+pub fn proxy_require_direct_default() -> Result<(), u32> needs { WinHttpExtHost } {
+    let record = match load_reg_record(HKEY_LOCAL_MACHINE, WINHTTP_SETTINGS_VALUE) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let settings = match decode_proxy_record(record, false) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    if settings.proxy.is_some() { return .Err(ERROR_NOT_SUPPORTED) }
+    .Ok(())
+}
+
+/// Verify `HKCU\...\DefaultConnectionSettings` specifies direct connection only.
+pub fn proxy_require_direct_wininet(
+    mut st: WinHttpExtState,
+) -> Result<(), u32> needs { WinHttpExtHost } {
+    let cfg = match current_wininet_config(mut st, false) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    if cfg.proxy.is_some() || cfg.script.is_some() || cfg.auto_detect {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    .Ok(())
+}
+
+/// Check whether an unexpired guest DNS `A` cache record for `wpad` / `wpad.`
+/// exists when `WINHTTP_AUTO_DETECT_TYPE_DNS_A` (`2`) is requested and online.
+pub fn proxy_discover(flags: u32) -> Result<str, u32> needs { WinHttpExtHost } {
+    if flags == 0u32 || (flags & 0xFFFF_FFFCu32) != 0u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if (flags & WINHTTP_AUTO_DETECT_TYPE_DNS_A) != 0u32 && !host_is_offline() {
+        if WinHttpExtHost.has_cached_wpad_a() is .Handled(true) {
+            return .Ok("http://wpad/wpad.dat")
+        }
+    }
+    .Err(ERROR_WINHTTP_AUTODETECTION_FAILED)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slice `WINHTTP_PROXY_INFO` & `WINHTTP_CURRENT_USER_IE_PROXY_CONFIG`
+// ---------------------------------------------------------------------------
+
+priv fn alloc_opt_proxy_string(
+    mut st: WinHttpExtState,
+    input: Option<Vec<u8>>,
+) -> Result<(u64, bool), u32> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    match input {
+        .None => .Ok((0u64, false))
+        .Some(v) => match alloc_wide_octets(mut st, v.view_of()) {
+            .Some(pair) => .Ok(pair)
+            .None => .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+    }
+}
+
+/// Populate `WINHTTP_PROXY_INFO` (`24` bytes) from `HKLM\...\WinHttpSettings`
+/// (cross-slice helper complementing `win32_net.WinHttpGetDefaultProxyConfiguration`).
+pub fn proxy_get_default(
+    mut st: WinHttpExtState,
+    info_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if info_va == 0u64 || !is_valid_guest_span(info_va, WINHTTP_PROXY_INFO_SIZE) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let record = match load_reg_record(HKEY_LOCAL_MACHINE, WINHTTP_SETTINGS_VALUE) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let settings = match decode_proxy_record(record, false) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let access_type = if settings.proxy.is_some() {
+        WINHTTP_ACCESS_TYPE_NAMED_PROXY
+    } else {
+        WINHTTP_ACCESS_TYPE_NO_PROXY
+    }
+    let (p_ptr, p_host) = match alloc_opt_proxy_string(mut st, settings.proxy) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let (b_ptr, _) = match alloc_opt_proxy_string(mut st, settings.bypass) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            free_guest_block(mut st, p_ptr, p_host)
+            return .Err(e)
+        }
+    }
+    let _ = guest_wr_u32(info_va + PROXY_INFO_OFF_ACCESS_TYPE, access_type)
+    let _ = guest_wr_u32(info_va + 4u64, 0u32)
+    let _ = guest_wr_u64(info_va + PROXY_INFO_OFF_PROXY, p_ptr)
+    let _ = guest_wr_u64(info_va + PROXY_INFO_OFF_BYPASS, b_ptr)
+    .Ok(())
+}
+
+/// Populate `WINHTTP_CURRENT_USER_IE_PROXY_CONFIG` (`32` bytes) from
+/// `HKCU\...\DefaultConnectionSettings` (cross-slice helper).
+pub fn proxy_get_current_user(
+    mut st: WinHttpExtState,
+    out_va: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if out_va == 0u64 || !is_valid_guest_span(out_va, IE_PROXY_CONFIG_SIZE) {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let cfg = match current_wininet_config(mut st, false) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let (p_ptr, p_host) = match alloc_opt_proxy_string(mut st, cfg.proxy) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let (b_ptr, b_host) = match alloc_opt_proxy_string(mut st, cfg.bypass) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            free_guest_block(mut st, p_ptr, p_host)
+            return .Err(e)
+        }
+    }
+    let (s_ptr, _) = match alloc_opt_proxy_string(mut st, cfg.script) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            free_guest_block(mut st, b_ptr, b_host)
+            free_guest_block(mut st, p_ptr, p_host)
+            return .Err(e)
+        }
+    }
+    let _ = guest_wr_i32(out_va + IE_PROXY_OFF_AUTO_DETECT, if cfg.auto_detect { WIN32_TRUE } else { WIN32_FALSE })
+    let _ = guest_wr_u32(out_va + 4u64, 0u32)
+    let _ = guest_wr_u64(out_va + IE_PROXY_OFF_AUTO_CONFIG_URL, s_ptr)
+    let _ = guest_wr_u64(out_va + IE_PROXY_OFF_PROXY, p_ptr)
+    let _ = guest_wr_u64(out_va + IE_PROXY_OFF_BYPASS, b_ptr)
+    .Ok(())
+}
+
+/// Synchronous `WinHttpGetProxyForUrl` static-fallback helper (cross-slice).
+pub fn proxy_get_for_url(
+    mut st: WinHttpExtState,
+    session: u64,
+    url_va: u64,
+    opts_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if session_handle_error(st, session, false) is .Some(err) {
+        set_last_error(err)
+        return WIN32_FALSE
+    }
+    if url_va == 0u64 || opts_va == 0u64 || info_va == 0u64
+        || !is_valid_guest_span(opts_va, AUTOPROXY_OPTS_SIZE)
+    {
+        return finish_proxy_bool(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let flags = guest_rd_u32(opts_va + AUTOPROXY_OFF_FLAGS) ?? 0u32
+    let ad_flags = guest_rd_u32(opts_va + AUTOPROXY_OFF_AUTO_DETECT_FLAGS) ?? 0u32
+    let ac_url = guest_rd_u64(opts_va + AUTOPROXY_OFF_AUTO_CONFIG_URL) ?? 0u64
+    if (flags & (WINHTTP_AUTOPROXY_AUTO_DETECT | WINHTTP_AUTOPROXY_CONFIG_URL)) == 0u32
+        || ((flags & WINHTTP_AUTOPROXY_AUTO_DETECT) != 0u32 && ad_flags == 0u32)
+        || ((flags & WINHTTP_AUTOPROXY_CONFIG_URL) != 0u32 && ac_url == 0u64)
+    {
+        return finish_proxy_bool(.Err(ERROR_INVALID_PARAMETER))
+    }
+    if proxy_check_execution_mode(flags) is .Err(e) {
+        return finish_proxy_bool(.Err(e))
+    }
+    if (flags & WINHTTP_AUTOPROXY_ALLOW_STATIC) != 0u32 {
+        return finish_proxy_bool(proxy_get_default(mut st, info_va))
+    }
+    let err = if (flags & WINHTTP_AUTOPROXY_CONFIG_URL) != 0u32 {
+        ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT
+    } else {
+        ERROR_WINHTTP_AUTODETECTION_FAILED
+    }
+    finish_proxy_bool(.Err(err))
+}
+
+// ---------------------------------------------------------------------------
+// Exported WinHTTP proxy functions (7)
+// ---------------------------------------------------------------------------
+
+/// `winhttp.dll!WinHttpSetDefaultProxyConfiguration`
+pub fn winhttp_set_default_proxy_configuration(
+    mut st: WinHttpExtState,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    let encoded = match encode_default_proxy_info(info_va) {
+        .Ok(d) => move d
+        .Err(e) => return finish_proxy_bool(.Err(e))
+    }
+    finish_proxy_bool(commit_default_proxy(mut st, move encoded, .None))
+}
+
+/// `winhttp.dll!WinHttpDetectAutoProxyConfigUrl`
+pub fn winhttp_detect_auto_proxy_config_url(
+    mut st: WinHttpExtState,
+    auto_detect_flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if out_va == 0u64 || auto_detect_flags == 0u32 || (auto_detect_flags & 0xFFFF_FFFCu32) != 0u32
+        || !is_valid_guest_span(out_va, 8u64)
+    {
+        return finish_proxy_bool(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let url = match proxy_discover(auto_detect_flags) {
+        .Ok(u) => move u
+        .Err(e) => return finish_proxy_bool(.Err(e))
+    }
+    let raw = std.bytes.of_str(url)
+    let .Some((ptr, _)) = alloc_wide_octets(mut st, raw.view_of()) else {
+        return finish_proxy_bool(.Err(ERROR_NOT_ENOUGH_MEMORY))
+    }
+    let _ = guest_wr_u64(out_va, ptr)
+    finish_proxy_bool(.Ok(()))
+}
+
+/// `winhttp.dll!WinHttpGetProxySettingsVersion`
+pub fn winhttp_get_proxy_settings_version(
+    mut st: WinHttpExtState,
+    session: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if session_handle_error(st, session, false) is .Some(err) { return err }
+    if out_va == 0u64 || !is_valid_guest_span(out_va, 4u64) { return ERROR_INVALID_PARAMETER }
+    if refresh_revision(mut st) is .Err(e) { return e }
+    let _ = guest_wr_u32(out_va, st.proxy_revision.generation)
+    ERROR_SUCCESS
+}
+
+/// `winhttp.dll!WinHttpReadProxySettings`
+pub fn winhttp_read_proxy_settings(
+    mut st: WinHttpExtState,
+    session: u64,
+    connection_va: u64,
+    fallback: i32,
+    auto_discover: i32,
+    version_va: u64,
+    defaults_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if session_handle_error(st, session, false) is .Some(err) { return err }
+    if version_va == 0u64 || defaults_va == 0u64 || out_va == 0u64
+        || !is_valid_guest_span(version_va, 4u64)
+        || !is_valid_guest_span(defaults_va, 4u64)
+        || !is_valid_guest_span(out_va, PROXY_SETTINGS_SIZE.to_u64())
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let named = connection_va != 0u64 && (guest_rd_u16(connection_va) ?? 0u16) != 0u16
+    if named && fallback == WIN32_FALSE {
+        return ERROR_FILE_NOT_FOUND
+    }
+    if refresh_revision(mut st) is .Err(e) { return e }
+    let version = st.proxy_revision.generation
+    let record = clone_opt_vec(st.proxy_revision.last)
+    let defaults = named || record.is_none()
+    let data = match decode_proxy_record(record, false) {
+        .Ok(d) => move d
+        .Err(e) => return e
+    }
+    let bypass_opt: Option<Vec<u8>> = match data.bypass {
+        .Some(v) => if v.is_empty() { .None } else { .Some(move v) }
+        .None => .None
+    }
+    let has_proxy = data.proxy.is_some()
+    let (p_ptr, p_host) = match alloc_opt_proxy_string(mut st, data.proxy) {
+        .Ok(pair) => pair
+        .Err(e) => return e
+    }
+    let (b_ptr, b_host) = match alloc_opt_proxy_string(mut st, bypass_opt) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            free_guest_block(mut st, p_ptr, p_host)
+            return e
+        }
+    }
+    let flags = if has_proxy { PROXY_TYPE_PROXY } else { PROXY_TYPE_DIRECT }
+    if defaults && auto_discover != WIN32_FALSE {
+        flags = flags | PROXY_AUTODETECT_SETTINGS
+    }
+    if p_ptr != 0u64 { st.settings_allocs.insert(p_ptr, p_host) }
+    if b_ptr != 0u64 { st.settings_allocs.insert(b_ptr, b_host) }
+    let _ = guest_zero(out_va, PROXY_SETTINGS_SIZE.to_u64())
+    let _ = guest_wr_u32(out_va + PS_OFF_SIZE, PROXY_SETTINGS_SIZE)
+    let _ = guest_wr_u32(out_va + PS_OFF_FLAGS, flags)
+    let _ = guest_wr_u32(out_va + PS_OFF_VERSION, version)
+    let _ = guest_wr_u64(out_va + PS_OFF_PROXY, p_ptr)
+    let _ = guest_wr_u64(out_va + PS_OFF_BYPASS, b_ptr)
+    let _ = guest_wr_u32(version_va, version)
+    let _ = guest_wr_i32(defaults_va, if defaults { WIN32_TRUE } else { WIN32_FALSE })
+    ERROR_SUCCESS
+}
+
+/// `winhttp.dll!WinHttpFreeProxySettings`
+pub fn winhttp_free_proxy_settings(
+    mut st: WinHttpExtState,
+    settings_va: u64,
+) needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if settings_va == 0u64 || !is_valid_guest_span(settings_va, PROXY_SETTINGS_SIZE.to_u64()) {
+        return
+    }
+    if (guest_rd_u32(settings_va + PS_OFF_SIZE) ?? 0u32) != PROXY_SETTINGS_SIZE {
+        return
+    }
+    let p_field = settings_va + PS_OFF_PROXY
+    let p_ptr = guest_rd_u64(p_field) ?? 0u64
+    if p_ptr != 0u64 {
+        if st.settings_allocs.remove(p_ptr) is .Some(from_host) {
+            free_guest_block(mut st, p_ptr, from_host)
+            let _ = guest_wr_u64(p_field, 0u64)
+        }
+    }
+    let b_field = settings_va + PS_OFF_BYPASS
+    let b_ptr = guest_rd_u64(b_field) ?? 0u64
+    if b_ptr != 0u64 {
+        if st.settings_allocs.remove(b_ptr) is .Some(from_host) {
+            free_guest_block(mut st, b_ptr, from_host)
+            let _ = guest_wr_u64(b_field, 0u64)
+        }
+    }
+}
+
+/// `winhttp.dll!WinHttpWriteProxySettings`
+pub fn winhttp_write_proxy_settings(
+    mut st: WinHttpExtState,
+    session: u64,
+    force: i32,
+    input_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if session_handle_error(st, session, false) is .Some(err) { return err }
+    if input_va == 0u64 || !is_valid_guest_span(input_va, PROXY_SETTINGS_SIZE.to_u64()) {
+        return ERROR_INVALID_PARAMETER
+    }
+    if (guest_rd_u32(input_va + PS_OFF_SIZE) ?? 0u32) != PROXY_SETTINGS_SIZE {
+        return ERROR_INVALID_PARAMETER
+    }
+    let flags = guest_rd_u32(input_va + PS_OFF_FLAGS) ?? 0u32
+    let version = guest_rd_u32(input_va + PS_OFF_VERSION) ?? 0u32
+    let connection = guest_rd_u64(input_va + PS_OFF_CONNECTION) ?? 0u64
+    let proxy_va = guest_rd_u64(input_va + PS_OFF_PROXY) ?? 0u64
+    let bypass_va = guest_rd_u64(input_va + PS_OFF_BYPASS) ?? 0u64
+    let auto_cfg = guest_rd_u64(input_va + PS_OFF_AUTO_CONFIG_URL) ?? 0u64
+    let sec_url = guest_rd_u64(input_va + PS_OFF_SECONDARY_URL) ?? 0u64
+    let disc_flags = guest_rd_u32(input_va + PS_OFF_DISCOVERY_FLAGS) ?? 0u32
+    let last_url = guest_rd_u64(input_va + PS_OFF_LAST_KNOWN_URL) ?? 0u64
+    let reload = guest_rd_u32(input_va + PS_OFF_RELOAD_DELAY) ?? 0u32
+    let last_detect = guest_rd_u64(input_va + PS_OFF_LAST_DETECT) ?? 0u64
+    let ip_count = guest_rd_u32(input_va + PS_OFF_IP_COUNT) ?? 0u32
+    let interfaces = guest_rd_u64(input_va + PS_OFF_INTERFACES) ?? 0u64
+    let net_count = guest_rd_u32(input_va + PS_OFF_NETWORK_COUNT) ?? 0u32
+    let net_keys = guest_rd_u64(input_va + PS_OFF_NETWORK_KEYS) ?? 0u64
+    if flags == 0u32 || (flags & 0xFFFF_FFF0u32) != 0u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let has_conn = connection != 0u64 && (guest_rd_u16(connection) ?? 0u16) != 0u16
+    if has_conn
+        || (flags & (PROXY_USE_PAC_SCRIPT | PROXY_AUTODETECT_SETTINGS)) != 0u32
+        || auto_cfg != 0u64
+        || sec_url != 0u64
+        || last_url != 0u64
+        || disc_flags != 0u32
+        || reload != 0u32
+        || last_detect != 0u64
+        || ip_count != 0u32
+        || interfaces != 0u64
+        || net_count != 0u32
+        || net_keys != 0u64
+    {
+        return ERROR_NOT_SUPPORTED
+    }
+    let data: Vec<u8> = Vec.new()
+    push_u32_le(mut data, WINHTTP_SETTINGS_MAGIC)
+    push_u32_le(mut data, 0u32)
+    if flags == PROXY_TYPE_DIRECT {
+        if proxy_va != 0u64 || bypass_va != 0u64 { return ERROR_INVALID_PARAMETER }
+        push_u32_le(mut data, PROXY_TYPE_DIRECT)
+        push_u32_le(mut data, 0u32)
+        push_u32_le(mut data, 0u32)
+    } else if flags == PROXY_TYPE_PROXY {
+        if proxy_va == 0u64 || (guest_rd_u16(proxy_va) ?? 0u16) == 0u16 {
+            return ERROR_INVALID_PARAMETER
+        }
+        push_u32_le(mut data, PROXY_TYPE_PROXY)
+        if push_ascii_wide_field(mut data, proxy_va) is .Err(e) { return e }
+        if push_ascii_wide_field(mut data, bypass_va) is .Err(e) { return e }
+    } else {
+        // PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY: no failover from proxy to direct.
+        return ERROR_NOT_SUPPORTED
+    }
+    let expected: Option<u32> = if force == WIN32_FALSE { .Some(version) } else { .None }
+    match commit_default_proxy(mut st, move data, expected) {
+        .Ok(()) => ERROR_SUCCESS
+        .Err(code) => code
+    }
+}
+
+/// `winhttp.dll!WinHttpResetAutoProxy`
+pub fn winhttp_reset_auto_proxy(
+    st: WinHttpExtState,
+    session: u64,
+    flags: u32,
+) -> u32 needs { WinHttpExtHost } {
+    if session_handle_error(st, session, true) is .Some(err) { return err }
+    let reset = flags & 0xFFFFu32
+    if (flags & 0xFFF8_0000u32) != 0u32 || (reset != 0xFFFFu32 && (reset & 0xFFFF_FFF0u32) != 0u32) {
+        return ERROR_INVALID_PARAMETER
+    }
+    match proxy_check_execution_mode(flags & WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY) {
+        .Err(status) => status
+        .Ok(()) => ERROR_INVALID_PARAMETER
+    }
+}

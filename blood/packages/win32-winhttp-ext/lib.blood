@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp.rs and submodules (adapted
+// from Wine 12.0-rc2 dlls/winhttp/{winhttp.spec,handle.c,request.c,session.c,
+// socket.c,url.c}, include/{winhttp.h,sensapi.h}).
+// Copyright 2004 Mike McCormack for CodeWeavers, 2005 Steven Edwards,
+// 2006 Rob Shearman for CodeWeavers, 2007 Francois Gouget,
+// 2008, 2011 Hans Leidekker for CodeWeavers, 2009 Juan Lang,
+// and the Wine project authors.
+
+/// Core state (`WinHttpExtState`), dispatch band constants (slot `0x67`,
+/// `0xFFFF_4000_6700_0000`, stride `16`), `WinHttpExtHost` fail-closed host
+/// service (default `.Unavailable`), `Win64Args`, Win32/WinHTTP/SENSAPI
+/// constants, ABI struct offsets, and uniform lifecycle entry points (`new()`,
+/// `WinHttpExtState.new()`, `WinHttpExtState.destroy()`).
+namespace win32_winhttp_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WINHTTP_DLL: str = "winhttp.dll"
+/// Canonical target DLL name for the `25` legacy shared WinINet forwarders.
+pub const WININET_DLL: str = "wininet.dll"
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_6700_0000, 0xFFFF_4000_6800_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6700_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x67` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_6800_0000u64
+/// Number of primary `winhttp.dll` local `.FnPtr` exports (`0..33`).
+pub const EXPORT_COUNT: u64 = 33u64
+/// Number of cross-DLL `.Forward` entries targeting `wininet.dll` (`0..25`).
+pub const FORWARD_COUNT: u64 = 25u64
+/// Total `winhttp.dll` entries registered by this package (`33 + 25 = 58`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Number of fixed ordinal exports (`winhttp.spec` and `sensapi.spec` have `0`).
+pub const ORDINAL_COUNT: u64 = 0u64
+/// Number of `DataPtr` exports (`winhttp.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// Dense 0x00-top-byte local handle sequence (stride 4, never reused).
+// Distinct from `win32_net`'s `0x4E`-top-byte handles and `HandleTable` slot 4.
+priv const NEXT_EXT_HANDLE_INIT: u32 = 0x0067_0004u32
+priv const EXT_HANDLE_STRIDE: u32 = 4u32
+priv const EXT_HANDLE_LIMIT: u32 = 0x7FFF_FFF0u32
+
+// ---------------------------------------------------------------------------
+// Win32 / WinHTTP / SENSAPI constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_GEN_FAILURE: u32 = win32_abi_core.ERROR_GEN_FAILURE
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = win32_abi_core.ERROR_INSUFFICIENT_BUFFER
+pub const ERROR_IO_PENDING: u32 = win32_abi_core.ERROR_IO_PENDING
+pub const ERROR_NETWORK_UNREACHABLE: u32 = 1231u32
+pub const ERROR_REVISION_MISMATCH: u32 = 1306u32
+pub const ERROR_INVALID_OPERATION: u32 = 4317u32
+
+pub const ERROR_WINHTTP_OUT_OF_HANDLES: u32 = 12001u32
+pub const ERROR_WINHTTP_TIMEOUT: u32 = 12002u32
+pub const ERROR_WINHTTP_INVALID_URL: u32 = 12005u32
+pub const ERROR_WINHTTP_UNRECOGNIZED_SCHEME: u32 = 12006u32
+pub const ERROR_WINHTTP_INVALID_OPTION: u32 = 12009u32
+pub const ERROR_WINHTTP_OPTION_NOT_SETTABLE: u32 = 12011u32
+pub const ERROR_WINHTTP_OPERATION_CANCELLED: u32 = 12017u32
+pub const ERROR_WINHTTP_INCORRECT_HANDLE_TYPE: u32 = 12018u32
+pub const ERROR_WINHTTP_INCORRECT_HANDLE_STATE: u32 = 12019u32
+pub const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029u32
+pub const ERROR_WINHTTP_CONNECTION_ERROR: u32 = 12030u32
+pub const ERROR_WINHTTP_HEADER_NOT_FOUND: u32 = 12150u32
+pub const ERROR_WINHTTP_INVALID_SERVER_RESPONSE: u32 = 12152u32
+pub const ERROR_WINHTTP_INVALID_HEADER: u32 = 12153u32
+pub const ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT: u32 = 12167u32
+pub const ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR: u32 = 12178u32
+pub const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180u32
+
+/// `HKEY_CURRENT_USER` predefined root handle.
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+/// `HKEY_LOCAL_MACHINE` predefined root handle.
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+/// Registry key holding WinHTTP and WinINet connection proxy records.
+pub const CONNECTIONS_REG_KEY: str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections"
+/// WinHTTP `HKLM` binary proxy record value name.
+pub const WINHTTP_SETTINGS_VALUE: str = "WinHttpSettings"
+/// WinINet `HKCU` binary proxy record value name.
+pub const WININET_SETTINGS_VALUE: str = "DefaultConnectionSettings"
+
+pub const WINHTTP_SETTINGS_MAGIC: u32 = 0x18u32
+pub const WININET_SETTINGS_MAGIC: u32 = 0x46u32
+
+pub const PROXY_TYPE_DIRECT: u32 = 1u32
+pub const PROXY_TYPE_PROXY: u32 = 2u32
+pub const PROXY_USE_PAC_SCRIPT: u32 = 4u32
+pub const PROXY_AUTODETECT_SETTINGS: u32 = 8u32
+
+pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0u32
+pub const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1u32
+pub const WINHTTP_ACCESS_TYPE_NAMED_PROXY: u32 = 3u32
+pub const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4u32
+
+pub const WINHTTP_AUTOPROXY_AUTO_DETECT: u32 = 0x0000_0001u32
+pub const WINHTTP_AUTOPROXY_CONFIG_URL: u32 = 0x0000_0002u32
+pub const WINHTTP_AUTOPROXY_ALLOW_STATIC: u32 = 0x0000_0200u32
+pub const WINHTTP_AUTOPROXY_USE_INTERFACE_CONFIG: u32 = 0x0000_0800u32
+pub const WINHTTP_AUTOPROXY_RUN_INPROCESS: u32 = 0x0001_0000u32
+pub const WINHTTP_AUTOPROXY_RUN_OUTPROCESS_ONLY: u32 = 0x0002_0000u32
+
+pub const WINHTTP_AUTO_DETECT_TYPE_DHCP: u32 = 0x0000_0001u32
+pub const WINHTTP_AUTO_DETECT_TYPE_DNS_A: u32 = 0x0000_0002u32
+
+pub const WINHTTP_SCHEME_HTTP: i32 = 1i32
+pub const WINHTTP_SCHEME_HTTPS: i32 = 2i32
+pub const INTERNET_DEFAULT_HTTP_PORT: u16 = 80u16
+pub const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443u16
+
+pub const WINHTTP_HANDLE_TYPE_SESSION: u32 = 1u32
+pub const WINHTTP_HANDLE_TYPE_CONNECT: u32 = 2u32
+pub const WINHTTP_HANDLE_TYPE_REQUEST: u32 = 3u32
+pub const WINHTTP_HANDLE_TYPE_PROXY_RESOLVER: u32 = 4u32
+pub const WINHTTP_HANDLE_TYPE_WEBSOCKET: u32 = 5u32
+
+pub const WINHTTP_OPTION_CALLBACK: u32 = 1u32
+pub const WINHTTP_OPTION_HANDLE_TYPE: u32 = 9u32
+pub const WINHTTP_OPTION_PARENT_HANDLE: u32 = 21u32
+pub const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45u32
+pub const WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET: u32 = 114u32
+
+pub const WINHTTP_CALLBACK_STATUS_HANDLE_CREATED: u32 = 0x0000_0400u32
+pub const WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING: u32 = 0x0000_0800u32
+pub const WINHTTP_CALLBACK_STATUS_REQUEST_ERROR: u32 = 0x0020_0000u32
+pub const WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE: u32 = 0x0100_0000u32
+pub const WINHTTP_INVALID_STATUS_CALLBACK: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const API_GET_PROXY_FOR_URL: u64 = 6u64
+
+pub const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000u32
+pub const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000u32
+
+pub const WINHTTP_AUTH_TARGET_SERVER: u32 = 0u32
+pub const WINHTTP_AUTH_TARGET_PROXY: u32 = 1u32
+pub const WINHTTP_AUTH_SCHEME_BASIC: u32 = 0x0000_0001u32
+pub const WINHTTP_AUTH_SCHEME_NTLM: u32 = 0x0000_0002u32
+pub const WINHTTP_AUTH_SCHEME_DIGEST: u32 = 0x0000_0008u32
+pub const WINHTTP_AUTH_SCHEME_NEGOTIATE: u32 = 0x0000_0010u32
+
+pub const WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE: u32 = 0u32
+pub const WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE: u32 = 1u32
+pub const WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE: u32 = 2u32
+pub const WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE: u32 = 3u32
+pub const WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE: u32 = 4u32
+pub const WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS: u16 = 1005u16
+
+pub const NETWORK_ALIVE_LAN: u32 = 0x0000_0001u32
+pub const NETWORK_ALIVE_WAN: u32 = 0x0000_0002u32
+
+pub const DEFAULT_MAX_STR_LEN: u64 = 1024u64 * 1024u64
+pub const MAX_PROXY_RECORD_BYTES: u64 = (3u64 * DEFAULT_MAX_STR_LEN) + 24u64
+pub const MAX_SENSAPI_STR_LEN: u64 = 32_768u64
+
+// Win64 ABI structure sizes and byte offsets.
+pub const SYSTEMTIME_SIZE: u64 = 16u64
+pub const QOCINFO_SIZE: u32 = 16u32
+
+pub const WINHTTP_PROXY_INFO_SIZE: u64 = 24u64
+pub const PROXY_INFO_OFF_ACCESS_TYPE: u64 = 0u64
+pub const PROXY_INFO_OFF_PROXY: u64 = 8u64
+pub const PROXY_INFO_OFF_BYPASS: u64 = 16u64
+
+pub const IE_PROXY_CONFIG_SIZE: u64 = 32u64
+pub const IE_PROXY_OFF_AUTO_DETECT: u64 = 0u64
+pub const IE_PROXY_OFF_AUTO_CONFIG_URL: u64 = 8u64
+pub const IE_PROXY_OFF_PROXY: u64 = 16u64
+pub const IE_PROXY_OFF_BYPASS: u64 = 24u64
+
+pub const AUTOPROXY_OPTS_SIZE: u64 = 32u64
+pub const AUTOPROXY_OFF_FLAGS: u64 = 0u64
+pub const AUTOPROXY_OFF_AUTO_DETECT_FLAGS: u64 = 4u64
+pub const AUTOPROXY_OFF_AUTO_CONFIG_URL: u64 = 8u64
+pub const AUTOPROXY_OFF_LPV_RESERVED: u64 = 16u64
+pub const AUTOPROXY_OFF_DW_RESERVED: u64 = 24u64
+pub const AUTOPROXY_OFF_AUTO_LOGON: u64 = 28u64
+
+pub const PROXY_SETTINGS_SIZE: u32 = 112u32
+pub const PS_OFF_SIZE: u64 = 0u64
+pub const PS_OFF_FLAGS: u64 = 4u64
+pub const PS_OFF_VERSION: u64 = 8u64
+pub const PS_OFF_CONNECTION: u64 = 16u64
+pub const PS_OFF_PROXY: u64 = 24u64
+pub const PS_OFF_BYPASS: u64 = 32u64
+pub const PS_OFF_AUTO_CONFIG_URL: u64 = 40u64
+pub const PS_OFF_SECONDARY_URL: u64 = 48u64
+pub const PS_OFF_DISCOVERY_FLAGS: u64 = 56u64
+pub const PS_OFF_LAST_KNOWN_URL: u64 = 64u64
+pub const PS_OFF_RELOAD_DELAY: u64 = 72u64
+pub const PS_OFF_LAST_DETECT: u64 = 76u64
+pub const PS_OFF_IP_COUNT: u64 = 84u64
+pub const PS_OFF_INTERFACES: u64 = 88u64
+pub const PS_OFF_NETWORK_COUNT: u64 = 96u64
+pub const PS_OFF_NETWORK_KEYS: u64 = 104u64
+
+pub const PROXY_RESULT_SIZE: u64 = 16u64
+pub const PROXY_RESULT_OFF_COUNT: u64 = 0u64
+pub const PROXY_RESULT_OFF_PAD: u64 = 4u64
+pub const PROXY_RESULT_OFF_ENTRIES: u64 = 8u64
+
+pub const PROXY_RESULT_ENTRY_SIZE: u64 = 32u64
+pub const PRE_OFF_PROXY: u64 = 0u64
+pub const PRE_OFF_BYPASS: u64 = 4u64
+pub const PRE_OFF_SCHEME: u64 = 8u64
+pub const PRE_OFF_NAME: u64 = 16u64
+pub const PRE_OFF_PORT: u64 = 24u64
+
+pub const PROXY_RESULT_EX_SIZE: u64 = 32u64
+pub const PROXY_RESULT_EX_OFF_DETECTION: u64 = 16u64
+pub const PROXY_RESULT_EX_OFF_AFFINITY: u64 = 24u64
+pub const PROXY_RESULT_EX_OFF_TAIL: u64 = 28u64
+
+// ---------------------------------------------------------------------------
+// Public ABI records, errors, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+/// Win32 `SYSTEMTIME` (16 bytes, UTC).
+@derive(Copy, Default, Eq, Show)
+pub struct SystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+/// Single HTTP header name/value pair.
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Snapshot of a single host network interface for SENSAPI queries.
+@derive(Eq)
+pub struct HostInterface {
+    pub is_up: bool = false
+    pub is_running: bool = false
+    pub is_loopback: bool = false
+    pub is_ppp: bool = false
+    /// Link speed in bits per second (`0` if unavailable).
+    pub speed_bps: u64 = 0u64
+    pub ipv4: Vec<[u8; 4]> = Vec.new()
+    pub ipv6: Vec<[u8; 16]> = Vec.new()
+}
+
+/// Initialization error for `WinHttpExtState.new()`.
+@derive(Copy, Eq, Show)
+pub enum WinHttpExtError {
+    OutOfMemory
+}
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Descriptor for a global `DataPtr` export (none in `win32_winhttp_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` for a raw callee-entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` directly from registers and stack-argument VA.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Read the low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read the low 16 bits of Win64 argument `index`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Host service types & contract (`WinHttpExtHost`, default `.Unavailable`)
+// ---------------------------------------------------------------------------
+
+/// Result for host operations producing a guest pointer/handle.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Result for host operations producing a `bool`.
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult {
+    Handled(bool)
+    Unavailable
+}
+
+/// Result for host operations producing a Win32 error code / `u32`.
+@derive(Copy, Eq, Show)
+pub enum HostU32Result {
+    Handled(u32)
+    Unavailable
+}
+
+/// Result for host binary registry value reads (`RRF_RT_REG_BINARY`).
+@derive(Eq, Show)
+pub enum HostRegBinResult {
+    Ok(Vec<u8>)
+    NotFound
+    Err(u32)
+    Unavailable
+}
+
+/// Result for host `byte` reads or CSPRNG requests.
+@derive(Eq, Show)
+pub enum HostBytesResult {
+    Ok(Vec<u8>)
+    Err(u32)
+    Unavailable
+}
+
+/// Result for host string computations (e.g. `Sec-WebSocket-Accept`).
+@derive(Eq, Show)
+pub enum HostStrResult {
+    Ok(str)
+    Unavailable
+}
+
+/// Result for host network interface enumeration.
+@derive(Eq)
+pub enum HostIfacesResult {
+    Ok(Vec<HostInterface>)
+    Err(u32)
+    Unavailable
+}
+
+/// Classification of a sibling `HINTERNET` handle owned by `win32_net`.
+@derive(Copy, Eq, Show)
+pub enum HostHandleKind {
+    WinHttpSession {
+        pub callback_addr: u64
+        pub callback_mask: u32
+        pub context: u64
+        pub async_mode: bool
+    }
+    WinHttpConnect
+    WinHttpRequest
+    WinInetSession
+    WinInetOther
+    NotFound
+    Unavailable
+}
+
+/// Outcome of scheduling an asynchronous `WinHttpGetProxyForUrlEx[2]` job.
+@derive(Copy, Eq, Show)
+pub enum HostScheduleResult {
+    /// Queued; host will call `run_proxy_resolver` (or `complete_proxy_resolver`).
+    Pending
+    /// Execute resolution and invoke callback inline before returning `ERROR_IO_PENDING`.
+    RunInline
+    /// Failed to schedule (e.g. `ERROR_NOT_ENOUGH_MEMORY`); restores prior phase.
+    Failed(u32)
+    /// No async scheduler wired; fail closed (`ERROR_NOT_SUPPORTED`).
+    Unavailable
+}
+
+/// Result of querying response status and headers for `WinHttpQueryAuthSchemes`.
+/// Host must verify any attached cache lease before returning `.Ready`.
+@derive(Eq, Show)
+pub enum HostAuthHeadersResult {
+    Ready { pub status_code: u16, pub headers: Vec<HttpHeader> }
+    NoResponse
+    WrongHandleType
+    InvalidHandle
+    Err(u32)
+    Unavailable
+}
+
+/// Result of taking ownership of an upgraded HTTP 101 stream for WebSocket use.
+@derive(Copy, Eq, Show)
+pub enum HostUpgradeResult {
+    Ready {
+        pub stream_id: u64
+        pub callback_addr: u64
+        pub callback_mask: u32
+        pub async_mode: bool
+    }
+    WrongHandleType
+    WrongState
+    InvalidHandle
+    Err(u32)
+    Unavailable
+}
+
+/// Decoupled fail-closed host service for `win32_winhttp_ext`.
+///
+/// The default `WinHttpExtHost.Unavailable` layer performs zero I/O, allocates
+/// nothing outside `st.heap`, reports `.Unavailable` / `.None`, and enforces
+/// fail-closed behavior on every external dependency (registry, sibling
+/// `win32_net` handle table, async thread pool, CSPRNG, DNS cache, network
+/// interfaces, and upgraded WebSocket TCP streams).
+pub service WinHttpExtHost default WinHttpExtHost.Unavailable {
+    // Guest memory accessibility & GlobalAlloc/GlobalFree
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn global_alloc(flags: u32, bytes: u64) -> HostPtrResult
+    fn global_free(hmem: u64) -> HostPtrResult
+
+    // Clocks
+    fn get_system_time() -> Option<SystemTime>
+    fn monotonic_ms() -> Option<u64>
+
+    // Guest registry binary values (HKLM/HKCU Internet Settings\Connections)
+    fn reg_get_binary(root: u64, subkey: str, value_name: str) -> HostRegBinResult
+    fn reg_set_binary(root: u64, subkey: str, value_name: str, data: [u8]) -> HostU32Result
+
+    // Offline gate, host computer name, interfaces, and DNS WPAD cache
+    fn is_offline_mode() -> HostBoolResult
+    fn computer_name() -> Option<str>
+    fn enumerate_interfaces() -> HostIfacesResult
+    fn has_cached_wpad_a() -> HostBoolResult
+
+    // Sibling `win32_net` HINTERNET bridge
+    fn lookup_handle(handle: u64) -> HostHandleKind
+    fn request_add_header(request: u64, header_line: str, modifiers: u32) -> HostU32Result
+    fn request_auth_headers(request: u64) -> HostAuthHeadersResult
+    fn take_request_upgrade(request: u64) -> HostUpgradeResult
+
+    // Async proxy-resolver scheduler & WinHTTP status callback invocation
+    fn schedule_proxy_resolve(handle: u64, context: u64, host: str, secure: bool) -> HostScheduleResult
+    fn call_status_callback(target: u64, handle: u64, context: u64, status: u32, info_va: u64, info_len: u32)
+
+    // CSPRNG, RFC 6455 Sec-WebSocket-Accept, and raw upgraded stream I/O
+    fn random_bytes(count: u64) -> HostBytesResult
+    fn ws_compute_accept(key: str) -> HostStrResult
+    fn ws_stream_read(stream_id: u64, exact_len: u64, timeout_ms: i32) -> HostBytesResult
+    fn ws_stream_write(stream_id: u64, data: [u8]) -> HostU32Result
+    fn ws_stream_abort(stream_id: u64)
+    fn ws_stream_close(stream_id: u64)
+}
+
+/// Default fail-closed `WinHttpExtHost` implementation.
+pub layer WinHttpExtHost.Unavailable: WinHttpExtHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn global_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
+    fn global_free(_hmem: u64) -> HostPtrResult { .Unavailable }
+
+    fn get_system_time() -> Option<SystemTime> { .None }
+    fn monotonic_ms() -> Option<u64> { .None }
+
+    fn reg_get_binary(_root: u64, _subkey: str, _value_name: str) -> HostRegBinResult { .Unavailable }
+    fn reg_set_binary(_root: u64, _subkey: str, _value_name: str, _data: [u8]) -> HostU32Result { .Unavailable }
+
+    fn is_offline_mode() -> HostBoolResult { .Unavailable }
+    fn computer_name() -> Option<str> { .None }
+    fn enumerate_interfaces() -> HostIfacesResult { .Unavailable }
+    fn has_cached_wpad_a() -> HostBoolResult { .Unavailable }
+
+    fn lookup_handle(_handle: u64) -> HostHandleKind { .Unavailable }
+    fn request_add_header(_request: u64, _header_line: str, _modifiers: u32) -> HostU32Result { .Unavailable }
+    fn request_auth_headers(_request: u64) -> HostAuthHeadersResult { .Unavailable }
+    fn take_request_upgrade(_request: u64) -> HostUpgradeResult { .Unavailable }
+
+    fn schedule_proxy_resolve(_handle: u64, _context: u64, _host: str, _secure: bool) -> HostScheduleResult {
+        .Unavailable
+    }
+    fn call_status_callback(_target: u64, _handle: u64, _context: u64, _status: u32, _info_va: u64, _info_len: u32) {}
+
+    fn random_bytes(_count: u64) -> HostBytesResult { .Unavailable }
+    fn ws_compute_accept(_key: str) -> HostStrResult { .Unavailable }
+    fn ws_stream_read(_stream_id: u64, _exact_len: u64, _timeout_ms: i32) -> HostBytesResult { .Unavailable }
+    fn ws_stream_write(_stream_id: u64, _data: [u8]) -> HostU32Result { .Unavailable }
+    fn ws_stream_abort(_stream_id: u64) {}
+    fn ws_stream_close(_stream_id: u64) {}
+}
+
+// ---------------------------------------------------------------------------
+// Owned runtime state (`WinHttpExtState`)
+// ---------------------------------------------------------------------------
+
+/// Owned, global-free runtime state for `win32_winhttp_ext` (one guest process).
+pub struct WinHttpExtState {
+    /// Owned 16-byte-aligned guest heap used as fallback allocator when
+    /// `WinHttpExtHost.global_alloc` returns `.Unavailable` and for transient
+    /// callback payload staging (`WINHTTP_ASYNC_RESULT` / `HINTERNET`).
+    pub heap: win32_rt_base.GuestHeap
+    priv next_handle: u32
+    priv proxy_revision: ProxyRevision
+    priv ie_config_cache: Option<ProxyConfigSnapshot>
+    /// Owned `WINHTTP_PROXY_SETTINGS` string allocations (`ptr -> from_host_global`).
+    priv settings_allocs: Map<u64, bool>
+    /// Owned `WINHTTP_PROXY_RESULT` entry allocations (`ptr -> from_host_global`).
+    priv result_allocs: Map<u64, bool>
+    /// Live `WinHttpCreateProxyResolver` handles (`0x00`-top-byte dense IDs).
+    priv resolvers: Map<u64, ResolverState>
+    /// Live `WinHttpWebSocketCompleteUpgrade` handles (`0x00`-top-byte dense IDs).
+    priv sockets: Map<u64, WebSocketState>
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `WinHttpExtState` with its owned 16-byte-aligned `GuestHeap`.
+pub fn WinHttpExtState.new() -> WinHttpExtState needs { port_guest_mem.GuestMemSys } fails { WinHttpExtError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    WinHttpExtState {
+        heap: move heap
+        next_handle: NEXT_EXT_HANDLE_INIT
+        proxy_revision: ProxyRevision {}
+        ie_config_cache: .None
+        settings_allocs: Map.new()
+        result_allocs: Map.new()
+        resolvers: Map.new()
+        sockets: Map.new()
+        destroyed: false
+    }
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> WinHttpExtState needs { port_guest_mem.GuestMemSys } fails { WinHttpExtError } {
+    WinHttpExtState.new()?
+}
+
+/// Return `true` after `WinHttpExtState.destroy()` has run.
+pub fn WinHttpExtState.is_destroyed(st: WinHttpExtState) -> bool {
+    st.destroyed
+}
+
+/// Return the number of live proxy-resolver handles tracked by `st`.
+pub fn WinHttpExtState.resolver_count(st: WinHttpExtState) -> u64 {
+    st.resolvers.len()
+}
+
+/// Return the number of live WebSocket handles tracked by `st`.
+pub fn WinHttpExtState.socket_count(st: WinHttpExtState) -> u64 {
+    st.sockets.len()
+}
+
+/// Return the number of tracked unfreed `WinHttpReadProxySettings` string allocations.
+pub fn WinHttpExtState.settings_alloc_count(st: WinHttpExtState) -> u64 {
+    st.settings_allocs.len()
+}
+
+/// Return the number of tracked unfreed `WinHttpGetProxyResult[Ex]` allocations.
+pub fn WinHttpExtState.result_alloc_count(st: WinHttpExtState) -> u64 {
+    st.result_allocs.len()
+}
+
+/// Clear all tables, release tracked host `GlobalAlloc` blocks if any host is
+/// provided via `destroy_with_host`, and unmap the owned `GuestHeap`. Idempotent.
+pub fn WinHttpExtState.destroy(mut st: WinHttpExtState) needs { port_guest_mem.GuestMemSys } {
+    provide { WinHttpExtHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Same as `destroy()`, also aborting/closing live WebSocket streams and freeing
+/// tracked host-owned `GlobalAlloc` pointers through the active `WinHttpExtHost`.
+/// Idempotent.
+pub fn WinHttpExtState.destroy_with_host(
+    mut st: WinHttpExtState,
+) needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+    let sock_keys = st.sockets.keys()
+    for k in move sock_keys {
+        if st.sockets.remove(k) is .Some(ws) {
+            WinHttpExtHost.ws_stream_abort(ws.stream_id)
+            WinHttpExtHost.ws_stream_close(ws.stream_id)
+        }
+    }
+    st.resolvers.clear()
+    let s_keys = st.settings_allocs.keys()
+    for ptr in move s_keys {
+        if st.settings_allocs.remove(ptr) is .Some(from_host) {
+            if from_host {
+                let _ = WinHttpExtHost.global_free(ptr)
+            }
+        }
+    }
+    let r_keys = st.result_allocs.keys()
+    for ptr in move r_keys {
+        if st.result_allocs.remove(ptr) is .Some(from_host) {
+            if from_host {
+                let _ = WinHttpExtHost.global_free(ptr)
+            }
+        }
+    }
+    st.proxy_revision = ProxyRevision {}
+    st.ie_config_cache = .None
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+priv fn alloc_ext_handle(mut st: WinHttpExtState) -> Option<u64> {
+    if st.next_handle >= EXT_HANDLE_LIMIT { return .None }
+    let h = st.next_handle.to_u64()
+    st.next_handle += EXT_HANDLE_STRIDE
+    .Some(h)
+}

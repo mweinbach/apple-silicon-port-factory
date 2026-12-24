@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp.rs (`WinHttpSetCredentials`,
+// `WinHttpQueryAuthSchemes`) and crates/win32-rt/src/misc/winhttp/state.rs
+// (`set_credentials_impl`, `query_auth_schemes_impl`), adapted from Wine
+// 12.0-rc2 dlls/winhttp/request.c.
+// Copyright 2004 Mike McCormack for CodeWeavers, 2006 Rob Shearman for CodeWeavers,
+// 2008, 2011 Hans Leidekker for CodeWeavers, 2009 Juan Lang,
+// and the Wine project authors.
+
+/// WinHTTP authentication exports (`WinHttpSetCredentials`,
+/// `WinHttpQueryAuthSchemes`).
+namespace win32_winhttp_ext
+
+/// `winhttp.dll!WinHttpSetCredentials`
+pub fn winhttp_set_credentials(
+    st: WinHttpExtState,
+    request: u64,
+    auth_targets: u32,
+    auth_scheme: u32,
+    user_name_va: u64,
+    password_va: u64,
+    _auth_params_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if auth_scheme != WINHTTP_AUTH_SCHEME_BASIC {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let user = if user_name_va == 0u64 {
+        ""
+    } else {
+        read_wide_z_bounded(user_name_va, DEFAULT_MAX_STR_LEN)
+    }
+    let pass = if password_va == 0u64 {
+        ""
+    } else {
+        read_wide_z_bounded(password_va, DEFAULT_MAX_STR_LEN)
+    }
+    if request == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if is_ext_handle(st, request) {
+        set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+        return WIN32_FALSE
+    }
+    let pair = "${user}:${pass}"
+    let pair_bytes = std.bytes.of_str(pair)
+    let encoded = base64_encode(pair_bytes.view_of())
+    let hdr_name = if auth_targets == WINHTTP_AUTH_TARGET_PROXY {
+        "Proxy-Authorization"
+    } else {
+        "Authorization"
+    }
+    let line = "${hdr_name}: Basic ${encoded}"
+    match WinHttpExtHost.request_add_header(
+        request,
+        line,
+        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+    ) {
+        .Handled(0u32) => WIN32_TRUE
+        .Handled(code) => {
+            set_last_error(code)
+            WIN32_FALSE
+        }
+        .Unavailable => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn first_ws_token(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    while lo < n && is_ascii_ws(s.byte(lo)) {
+        lo += 1u64
+    }
+    let hi = lo
+    while hi < n && !is_ascii_ws(s.byte(hi)) {
+        hi += 1u64
+    }
+    s[lo..hi].clone()
+}
+
+/// `winhttp.dll!WinHttpQueryAuthSchemes`
+pub fn winhttp_query_auth_schemes(
+    st: WinHttpExtState,
+    request: u64,
+    supported_va: u64,
+    first_va: u64,
+    target_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if supported_va == 0u64 || first_va == 0u64 || target_va == 0u64
+        || !is_valid_guest_span(supported_va, 4u64)
+        || !is_valid_guest_span(first_va, 4u64)
+        || !is_valid_guest_span(target_va, 4u64)
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if request == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if is_ext_handle(st, request) {
+        set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+        return WIN32_FALSE
+    }
+    let (status_code, headers) = match WinHttpExtHost.request_auth_headers(request) {
+        .Ready { status_code, headers } => (status_code, move headers)
+        .NoResponse => {
+            set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+            return WIN32_FALSE
+        }
+        .WrongHandleType => {
+            set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+            return WIN32_FALSE
+        }
+        .InvalidHandle | .Unavailable => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN32_FALSE
+        }
+        .Err(code) => {
+            set_last_error(code)
+            return WIN32_FALSE
+        }
+    }
+    let target = if status_code == 407u16 {
+        WINHTTP_AUTH_TARGET_PROXY
+    } else {
+        WINHTTP_AUTH_TARGET_SERVER
+    }
+    let hdr_name = if status_code == 407u16 {
+        "Proxy-Authenticate"
+    } else {
+        "WWW-Authenticate"
+    }
+    let mask: u32 = 0u32
+    let first: u32 = 0u32
+    for i in 0u64..headers.len() {
+        let h = headers[i]
+        if !eq_ascii_icase(h.name, hdr_name) { continue }
+        let tok = first_ws_token(h.value)
+        let bit = if eq_ascii_icase(tok, "Basic") {
+            WINHTTP_AUTH_SCHEME_BASIC
+        } else if eq_ascii_icase(tok, "Digest") {
+            WINHTTP_AUTH_SCHEME_DIGEST
+        } else if eq_ascii_icase(tok, "NTLM") {
+            WINHTTP_AUTH_SCHEME_NTLM
+        } else if eq_ascii_icase(tok, "Negotiate") {
+            WINHTTP_AUTH_SCHEME_NEGOTIATE
+        } else {
+            0u32
+        }
+        if bit != 0u32 {
+            if first == 0u32 { first = bit }
+            mask = mask | bit
+        }
+    }
+    if mask == 0u32 {
+        set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u32(supported_va, mask)
+    let _ = guest_wr_u32(first_va, first)
+    let _ = guest_wr_u32(target_va, target)
+    WIN32_TRUE
+}

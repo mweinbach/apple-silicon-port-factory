@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv, crates/win32-rt/src/misc/winhttp.rs,
+// Wine 12.0-rc2 dlls/winhttp/winhttp.spec, and dlls/sensapi/sensapi.spec.
+// Copyright 2005 Steven Edwards, 2007 Jacek Caban for CodeWeavers,
+// 2008 Hans Leidekker for CodeWeavers, and the Wine project authors.
+
+/// Win64 ABI dispatch (`33` numbered arms + `_` = `34` arms, `<= 128`) for all
+/// `33` local `winhttp.dll` exports owned by `win32_winhttp_ext` (slot `0x67`).
+namespace win32_winhttp_ext
+
+/// Dispatch local slot `id` (`0..33`) using the active `WinHttpExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: WinHttpExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if st.destroyed { return .None }
+    match id {
+        0u32 => .Some(i32_to_rax(internet_time_from_system_time_a(a.rcx, a.u32(1u64), a.r8, a.u32(3u64))))
+        1u32 => .Some(i32_to_rax(internet_time_from_system_time_a(a.rcx, a.u32(1u64), a.r8, a.u32(3u64))))
+        2u32 => .Some(i32_to_rax(internet_time_from_system_time_w(a.rcx, a.u32(1u64), a.r8, a.u32(3u64))))
+        3u32 => .Some(i32_to_rax(internet_time_to_system_time_a(a.rcx, a.rdx, a.u32(2u64))))
+        4u32 => .Some(i32_to_rax(internet_time_to_system_time_a(a.rcx, a.rdx, a.u32(2u64))))
+        5u32 => .Some(i32_to_rax(internet_time_to_system_time_w(a.rcx, a.rdx, a.u32(2u64))))
+        6u32 => .Some(i32_to_rax(is_destination_reachable_a(a.rcx, a.rdx)))
+        7u32 => .Some(i32_to_rax(is_destination_reachable_w(a.rcx, a.rdx)))
+        8u32 => .Some(i32_to_rax(is_network_alive(a.rcx)))
+        9u32 => .Some(winhttp_create_proxy_resolver(mut st, a.rcx, a.rdx).to_u64())
+        10u32 => .Some(i32_to_rax(winhttp_detect_auto_proxy_config_url(mut st, a.u32(0u64), a.rdx)))
+        11u32 => {
+            winhttp_free_proxy_result(mut st, a.rcx)
+            .Some(0u64)
+        }
+        12u32 => {
+            winhttp_free_proxy_result_ex(mut st, a.rcx)
+            .Some(0u64)
+        }
+        13u32 => {
+            winhttp_free_proxy_settings(mut st, a.rcx)
+            .Some(0u64)
+        }
+        14u32 => .Some(winhttp_get_proxy_for_url_ex(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        15u32 => .Some(winhttp_get_proxy_for_url_ex2(
+            mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64),
+        ).to_u64())
+        16u32 => .Some(winhttp_get_proxy_result(mut st, a.rcx, a.rdx).to_u64())
+        17u32 => .Some(winhttp_get_proxy_result_ex(mut st, a.rcx, a.rdx).to_u64())
+        18u32 => .Some(winhttp_get_proxy_settings_version(mut st, a.rcx, a.rdx).to_u64())
+        19u32 => .Some(i32_to_rax(winhttp_query_auth_schemes(st, a.rcx, a.rdx, a.r8, a.r9)))
+        20u32 => .Some(winhttp_read_proxy_settings(
+            mut st, a.rcx, a.rdx, a.i32(2u64), a.i32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ).to_u64())
+        21u32 => .Some(winhttp_reset_auto_proxy(st, a.rcx, a.u32(1u64)).to_u64())
+        22u32 => .Some(i32_to_rax(winhttp_set_credentials(
+            st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64),
+        )))
+        23u32 => .Some(i32_to_rax(winhttp_set_default_proxy_configuration(mut st, a.rcx)))
+        24u32 => .Some(i32_to_rax(winhttp_time_from_system_time(a.rcx, a.rdx)))
+        25u32 => .Some(i32_to_rax(winhttp_time_to_system_time(a.rcx, a.rdx)))
+        26u32 => .Some(winhttp_websocket_close(mut st, a.rcx, a.u16(1u64), a.r8, a.u32(3u64)).to_u64())
+        27u32 => .Some(winhttp_websocket_complete_upgrade(mut st, a.rcx, a.rdx))
+        28u32 => .Some(winhttp_websocket_query_close_status(
+            mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64),
+        ).to_u64())
+        29u32 => .Some(winhttp_websocket_receive(
+            mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64),
+        ).to_u64())
+        30u32 => .Some(winhttp_websocket_send(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64)).to_u64())
+        31u32 => .Some(winhttp_websocket_shutdown(mut st, a.rcx, a.u16(1u64), a.r8, a.u32(3u64)).to_u64())
+        32u32 => .Some(winhttp_write_proxy_settings(mut st, a.rcx, a.i32(1u64), a.r8).to_u64())
+        _ => .None
+    }
+}
+
+/// Dispatch local slot `id` (`0..33`) using `WinHttpExtHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: WinHttpExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WinHttpExtHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using the active `WinHttpExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: WinHttpExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `WinHttpExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: WinHttpExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { WinHttpExtHost.Unavailable } {
+        dispatch_va_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band token using the active `WinHttpExtHost`.
+pub fn dispatch_token_with_host(
+    mut st: WinHttpExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a default-band token using `WinHttpExtHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: WinHttpExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using the active `WinHttpExtHost`.
+pub fn dispatch_host_call_with_host(
+    mut st: WinHttpExtState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    dispatch_token_with_host(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using `WinHttpExtHost.Unavailable`.
+pub fn dispatch_host_call(
+    mut st: WinHttpExtState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_token(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch a local export by exact case-sensitive symbol name using `WinHttpExtHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: WinHttpExtState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}

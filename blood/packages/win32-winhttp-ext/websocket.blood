@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp/socket.rs and
+// crates/win32-rt/src/misc/winhttp/{state,callbacks}.rs (adapted from Wine
+// 12.0-rc2 dlls/winhttp/{socket,request,handle}.c).
+// Copyright 2004 Mike McCormack for CodeWeavers, 2006 Rob Shearman for CodeWeavers,
+// 2008, 2011 Hans Leidekker for CodeWeavers, 2009 Juan Lang,
+// and the Wine project authors.
+
+/// Synchronous, direct, loopback-only WinHTTP WebSocket exports (`6`):
+/// - `WinHttpWebSocketCompleteUpgrade`
+/// - `WinHttpWebSocketSend`
+/// - `WinHttpWebSocketReceive`
+/// - `WinHttpWebSocketShutdown`
+/// - `WinHttpWebSocketClose`
+/// - `WinHttpWebSocketQueryCloseStatus`
+///
+/// Plus cross-slice upgrade/handshake helpers (`ws_local_host`,
+/// `ws_enable_upgrade`, `ws_prepare_upgrade_headers`, `ws_validate_handshake`)
+/// and extension-handle lifecycle helpers (`is_ext_handle`, `is_resolver_handle`,
+/// `is_socket_handle`, `close_ext_handle`, `query_ext_option`, `set_ext_option`,
+/// `set_ext_status_callback`) for `port-runner` bridging `WinHttpCloseHandle` /
+/// `WinHttpQueryOption` / `WinHttpSetOption` / `WinHttpSetStatusCallback`.
+namespace win32_winhttp_ext
+
+priv const WS_CLOSE_TIMEOUT_MS: u64 = 10_000u64
+priv const WS_CLOSE_NO_CLOCK_MAX_STEPS: u32 = 1024u32
+
+priv const WS_RESERVED_HEADERS: [str; 13] = [
+    "Host"
+    "Connection"
+    "Upgrade"
+    "Transfer-Encoding"
+    "Content-Length"
+    "Authorization"
+    "Cookie"
+    "Cookie2"
+    "Proxy-Authorization"
+    "Sec-WebSocket-Key"
+    "Sec-WebSocket-Version"
+    "Sec-WebSocket-Extensions"
+    "Sec-WebSocket-Accept"
+]
+
+priv struct WebSocketState {
+    parent: u64
+    context: u64
+    callback_addr: u64
+    callback_mask: u32
+    stream_id: u64
+    encoder: WsEncoder
+    decoder: WsDecoder
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slice WebSocket handshake helpers (RFC 6455 §4)
+// ---------------------------------------------------------------------------
+
+/// Validate that `host` resolves strictly to loopback (`localhost` -> `"127.0.0.1"`,
+/// or a loopback IPv4/IPv6 literal, optionally bracketed).
+pub fn ws_local_host(host: str) -> Result<str, u32> {
+    if eq_ascii_icase(host, "localhost") { return .Ok("127.0.0.1") }
+    let trimmed = if host.len() >= 2u64
+        && host.byte(0u64) == 91u8
+        && host.byte(host.len() - 1u64) == 93u8
+    {
+        host[1u64..(host.len() - 1u64)].clone()
+    } else {
+        host.clone()
+    }
+    match parse_ip_addr(trimmed) {
+        .Some(ip) => {
+            if ip.is_loopback() { .Ok(ip.to_str()) } else { .Err(ERROR_NOT_SUPPORTED) }
+        }
+        .None => .Err(ERROR_NOT_SUPPORTED)
+    }
+}
+
+/// Parameters describing a request validated by `ws_enable_upgrade`.
+@derive(Eq, Show)
+pub struct WsUpgradeCheck {
+    pub is_wininet: bool = false
+    pub buffer_va: u64 = 0u64
+    pub size: u32 = 0u32
+    pub verb: str = "GET"
+    pub version: str = "HTTP/1.1"
+    pub sent: bool = false
+    pub async_mode: bool = false
+    pub is_secure: bool = false
+    pub host: str = ""
+}
+
+/// Validate `WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, ...)`.
+pub fn ws_enable_upgrade(req: WsUpgradeCheck) -> Result<(), u32> {
+    if req.is_wininet { return .Err(ERROR_WINHTTP_INVALID_OPTION) }
+    if req.buffer_va != 0u64 || req.size != 0u32 || req.verb != "GET" || req.version != "HTTP/1.1" {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    if req.sent { return .Err(ERROR_WINHTTP_INCORRECT_HANDLE_STATE) }
+    if req.async_mode || req.is_secure { return .Err(ERROR_NOT_SUPPORTED) }
+    match ws_local_host(req.host) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn is_ws_reserved_header(name: str) -> bool {
+    for i in 0u64..13u64 {
+        if eq_ascii_icase(name, WS_RESERVED_HEADERS[i]) { return true }
+    }
+    false
+}
+
+priv fn valid_ws_req_headers(headers: [HttpHeader]) -> bool {
+    for i in 0u64..headers.len() {
+        let h = headers[i]
+        for k in 0u64..h.name.len() {
+            let b = h.name.byte(k)
+            if b <= 32u8 || b >= 127u8 || b == 58u8 { return false }
+        }
+        if str_contains_byte(h.value, 13u8) || str_contains_byte(h.value, 10u8) {
+            return false
+        }
+        if is_ws_reserved_header(h.name) { return false }
+    }
+    true
+}
+
+/// Validate request path/headers and generate the 4 RFC 6455 upgrade headers
+/// plus the base64 `Sec-WebSocket-Key`. Fails closed when `random_bytes` is unavailable.
+pub fn ws_prepare_upgrade_headers(
+    path: str,
+    has_body: bool,
+    req_headers: [HttpHeader],
+    extra_headers: [HttpHeader],
+) -> Result<(str, Vec<HttpHeader>), u32> needs { WinHttpExtHost } {
+    if has_body { return .Err(ERROR_INVALID_PARAMETER) }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if is_ascii_ws(b) || is_ascii_ctrl(b) { return .Err(ERROR_INVALID_PARAMETER) }
+    }
+    if !valid_ws_req_headers(req_headers) || !valid_ws_req_headers(extra_headers) {
+        return .Err(ERROR_WINHTTP_INVALID_HEADER)
+    }
+    let nonce = match WinHttpExtHost.random_bytes(16u64) {
+        .Ok(b) => {
+            if b.len() != 16u64 { return .Err(ERROR_GEN_FAILURE) }
+            move b
+        }
+        .Err(e) => return .Err(e)
+        .Unavailable => return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let key = base64_encode(nonce.view_of())
+    let added: Vec<HttpHeader> = [
+        HttpHeader { name: "Connection", value: "Upgrade" }
+        HttpHeader { name: "Upgrade", value: "websocket" }
+        HttpHeader { name: "Sec-WebSocket-Key", value: key.clone() }
+        HttpHeader { name: "Sec-WebSocket-Version", value: "13" }
+    ]
+    .Ok((move key, move added))
+}
+
+priv fn header_has_token_icase(headers: [HttpHeader], field_name: str, expected: str) -> bool {
+    for i in 0u64..headers.len() {
+        let h = headers[i]
+        if !eq_ascii_icase(h.name, field_name) { continue }
+        let val = h.value
+        let pos: u64 = 0u64
+        while pos <= val.len() {
+            let end = find_byte_from(val, 44u8, pos) ?? val.len()
+            let tok = trim_ascii_str(val[pos..end].clone())
+            if eq_ascii_icase(tok, expected) { return true }
+            if end == val.len() { break }
+            pos = end + 1u64
+        }
+    }
+    false
+}
+
+priv fn header_has_token_exact(headers: [HttpHeader], field_name: str, expected: str) -> bool {
+    for i in 0u64..headers.len() {
+        let h = headers[i]
+        if !eq_ascii_icase(h.name, field_name) { continue }
+        let val = h.value
+        let pos: u64 = 0u64
+        while pos <= val.len() {
+            let end = find_byte_from(val, 44u8, pos) ?? val.len()
+            let tok = trim_ascii_str(val[pos..end].clone())
+            if tok == expected { return true }
+            if end == val.len() { break }
+            pos = end + 1u64
+        }
+    }
+    false
+}
+
+/// Validate a 101 Switching Protocols response against RFC 6455 §4.1.
+/// Delegates `Sec-WebSocket-Accept` computation to `WinHttpExtHost.ws_compute_accept`
+/// (zero `std.crypto`); fails closed if unavailable.
+pub fn ws_validate_handshake(
+    req_headers: [HttpHeader],
+    resp_version: str,
+    resp_headers: [HttpHeader],
+    key: str,
+) -> Result<(), u32> needs { WinHttpExtHost } {
+    if resp_version != "HTTP/1.1"
+        || !header_has_token_icase(resp_headers, "Upgrade", "websocket")
+        || !header_has_token_icase(resp_headers, "Connection", "Upgrade")
+        || header_has_token_icase(resp_headers, "Connection", "close")
+    {
+        return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+    }
+    let expected_accept = match WinHttpExtHost.ws_compute_accept(key) {
+        .Ok(s) => move s
+        .Unavailable => return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let accept_count: u32 = 0u32
+    let accept_val: str = ""
+    let proto_count: u32 = 0u32
+    let proto_val: str = ""
+    for i in 0u64..resp_headers.len() {
+        let h = resp_headers[i]
+        if eq_ascii_icase(h.name, "Sec-WebSocket-Accept") {
+            accept_count += 1u32
+            accept_val = trim_ascii_str(h.value)
+        } else if eq_ascii_icase(h.name, "Sec-WebSocket-Extensions") {
+            return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+        } else if eq_ascii_icase(h.name, "Sec-WebSocket-Protocol") {
+            proto_count += 1u32
+            proto_val = trim_ascii_str(h.value)
+        }
+    }
+    if accept_count != 1u32 || accept_val != expected_accept {
+        return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+    }
+    if proto_count > 1u32 {
+        return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+    }
+    if proto_count == 1u32 {
+        if proto_val.is_empty()
+            || !header_has_token_exact(req_headers, "Sec-WebSocket-Protocol", proto_val)
+        {
+            return .Err(ERROR_WINHTTP_INVALID_SERVER_RESPONSE)
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Internal lookup & receive loop
+// ---------------------------------------------------------------------------
+
+priv fn ws_missing_error(st: WinHttpExtState, handle: u64) -> u32 needs { WinHttpExtHost } {
+    if handle == 0u64 { return ERROR_INVALID_HANDLE }
+    if st.resolvers.contains(handle) { return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE }
+    match WinHttpExtHost.lookup_handle(handle) {
+        .NotFound | .Unavailable => ERROR_INVALID_HANDLE
+        _ => ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
+    }
+}
+
+priv fn ws_receive_loop(
+    mut ws: WebSocketState,
+    cap: u32,
+    closing: bool,
+) -> Result<(u32, Vec<u8>), u32> needs { WinHttpExtHost } {
+    if ws.decoder.close.is_some() {
+        if closing {
+            return .Ok((WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE, Vec.new()))
+        }
+        return .Err(ERROR_INVALID_OPERATION)
+    }
+    let start_ms: Option<u64> = if closing { WinHttpExtHost.monotonic_ms() } else { .None }
+    let steps: u32 = 0u32
+    while true {
+        let timeout_ms: i32 = -1i32
+        if closing {
+            match start_ms {
+                .Some(t0) => {
+                    let now = WinHttpExtHost.monotonic_ms() ?? (t0 + WS_CLOSE_TIMEOUT_MS)
+                    let elapsed = if now >= t0 { now - t0 } else { 0u64 }
+                    if elapsed >= WS_CLOSE_TIMEOUT_MS {
+                        WinHttpExtHost.ws_stream_abort(ws.stream_id)
+                        return .Err(ERROR_WINHTTP_TIMEOUT)
+                    }
+                    timeout_ms = (WS_CLOSE_TIMEOUT_MS - elapsed).to_i32()
+                }
+                .None => {
+                    if steps >= WS_CLOSE_NO_CLOCK_MAX_STEPS {
+                        WinHttpExtHost.ws_stream_abort(ws.stream_id)
+                        return .Err(ERROR_WINHTTP_TIMEOUT)
+                    }
+                    steps += 1u32
+                    timeout_ms = WS_CLOSE_TIMEOUT_MS.to_i32()
+                }
+            }
+        }
+        match ws_decoder_read_step(mut ws.decoder, ws.stream_id, cap, timeout_ms) {
+            .Frame { kind, data } => {
+                if !closing || kind == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
+                    return .Ok((kind, move data))
+                }
+            }
+            .Pong(pong_data) => {
+                if ws_write_masked_frame(ws.stream_id, 0x8Au8, pong_data.view_of()) is .Err(e) {
+                    WinHttpExtHost.ws_stream_abort(ws.stream_id)
+                    return .Err(e)
+                }
+            }
+            .Again => {}
+            .Err(code) => {
+                WinHttpExtHost.ws_stream_abort(ws.stream_id)
+                return .Err(code)
+            }
+        }
+    }
+    .Err(ERROR_WINHTTP_CONNECTION_ERROR)
+}
+
+// ---------------------------------------------------------------------------
+// Exported WinHTTP WebSocket functions (6)
+// ---------------------------------------------------------------------------
+
+/// `winhttp.dll!WinHttpWebSocketCompleteUpgrade`
+pub fn winhttp_websocket_complete_upgrade(
+    mut st: WinHttpExtState,
+    request: u64,
+    context: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if request == 0u64 {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return 0u64
+    }
+    if st.resolvers.contains(request) || st.sockets.contains(request) {
+        set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+        return 0u64
+    }
+    let (stream_id, cb_addr, cb_mask) = match WinHttpExtHost.take_request_upgrade(request) {
+        .Ready { stream_id, callback_addr, callback_mask, .. } => {
+            (stream_id, callback_addr, callback_mask)
+        }
+        .WrongHandleType => {
+            set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+            return 0u64
+        }
+        .WrongState => {
+            set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE)
+            return 0u64
+        }
+        .InvalidHandle | .Unavailable => {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return 0u64
+        }
+        .Err(code) => {
+            set_last_error(code)
+            return 0u64
+        }
+    }
+    let .Some(id) = alloc_ext_handle(mut st) else {
+        WinHttpExtHost.ws_stream_abort(stream_id)
+        WinHttpExtHost.ws_stream_close(stream_id)
+        set_last_error(ERROR_WINHTTP_OUT_OF_HANDLES)
+        return 0u64
+    }
+    st.sockets.insert(id, WebSocketState {
+        parent: request
+        context
+        callback_addr: cb_addr
+        callback_mask: cb_mask
+        stream_id
+        encoder: WsEncoder {}
+        decoder: WsDecoder {}
+    })
+    fire_handle_event(
+        mut st,
+        cb_addr,
+        cb_mask,
+        request,
+        context,
+        WINHTTP_CALLBACK_STATUS_HANDLE_CREATED,
+        id,
+    )
+    if !st.sockets.contains(id) {
+        set_last_error(ERROR_WINHTTP_OPERATION_CANCELLED)
+        return 0u64
+    }
+    set_last_error(0u32)
+    id
+}
+
+/// `winhttp.dll!WinHttpWebSocketSend`
+pub fn winhttp_websocket_send(
+    mut st: WinHttpExtState,
+    socket: u64,
+    kind: u32,
+    data_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if (size != 0u32 && data_va == 0u64) || kind > 3u32 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(ws) = st.sockets.remove(socket) else {
+        return ws_missing_error(st, socket)
+    }
+    let .Some(bytes) = guest_read_vec(data_va, size.to_u64()) else {
+        st.sockets.insert(socket, move ws)
+        return ERROR_INVALID_PARAMETER
+    }
+    let res = ws_encoder_send(mut ws.encoder, ws.stream_id, kind, bytes.view_of())
+    st.sockets.insert(socket, move ws)
+    match res {
+        .Ok(()) => ERROR_SUCCESS
+        .Err(code) => code
+    }
+}
+
+/// `winhttp.dll!WinHttpWebSocketReceive`
+pub fn winhttp_websocket_receive(
+    mut st: WinHttpExtState,
+    socket: u64,
+    data_va: u64,
+    size: u32,
+    count_va: u64,
+    kind_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if data_va == 0u64 || size == 0u32 || count_va == 0u64 || kind_va == 0u64
+        || !is_valid_guest_span(data_va, size.to_u64())
+        || !is_valid_guest_span(count_va, 4u64)
+        || !is_valid_guest_span(kind_va, 4u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(ws) = st.sockets.remove(socket) else {
+        return ws_missing_error(st, socket)
+    }
+    let res = ws_receive_loop(mut ws, size, false)
+    st.sockets.insert(socket, move ws)
+    match res {
+        .Ok((buffer_type, bytes)) => {
+            if !bytes.is_empty() {
+                let _ = guest_write_slice(data_va, bytes.view_of())
+            }
+            let _ = guest_wr_u32(count_va, bytes.len().to_u32())
+            let _ = guest_wr_u32(kind_va, buffer_type)
+            ERROR_SUCCESS
+        }
+        .Err(code) => code
+    }
+}
+
+priv fn ws_close_impl(
+    mut st: WinHttpExtState,
+    socket: u64,
+    status: u16,
+    reason_va: u64,
+    size: u32,
+    wait: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if size > 123u32 || (size != 0u32 && reason_va == 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(ws) = st.sockets.remove(socket) else {
+        return ws_missing_error(st, socket)
+    }
+    let .Some(reason) = guest_read_vec(reason_va, size.to_u64()) else {
+        st.sockets.insert(socket, move ws)
+        return ERROR_INVALID_PARAMETER
+    }
+    if ws_encoder_close(mut ws.encoder, ws.stream_id, status, reason.view_of(), wait) is .Err(e) {
+        st.sockets.insert(socket, move ws)
+        return e
+    }
+    let out_code = if wait {
+        let rx = ws_receive_loop(mut ws, 65536u32, true)
+        WinHttpExtHost.ws_stream_abort(ws.stream_id)
+        match rx {
+            .Ok(_) => ERROR_SUCCESS
+            .Err(code) => code
+        }
+    } else {
+        ERROR_SUCCESS
+    }
+    st.sockets.insert(socket, move ws)
+    out_code
+}
+
+/// `winhttp.dll!WinHttpWebSocketShutdown`
+pub fn winhttp_websocket_shutdown(
+    mut st: WinHttpExtState,
+    socket: u64,
+    status: u16,
+    reason_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    ws_close_impl(mut st, socket, status, reason_va, size, false)
+}
+
+/// `winhttp.dll!WinHttpWebSocketClose`
+pub fn winhttp_websocket_close(
+    mut st: WinHttpExtState,
+    socket: u64,
+    status: u16,
+    reason_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    ws_close_impl(mut st, socket, status, reason_va, size, true)
+}
+
+/// `winhttp.dll!WinHttpWebSocketQueryCloseStatus`
+pub fn winhttp_websocket_query_close_status(
+    mut st: WinHttpExtState,
+    socket: u64,
+    status_va: u64,
+    reason_va: u64,
+    size: u32,
+    consumed_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if status_va == 0u64 || consumed_va == 0u64 || (size != 0u32 && reason_va == 0u64)
+        || !is_valid_guest_span(status_va, 2u64)
+        || !is_valid_guest_span(consumed_va, 4u64)
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(ws) = st.sockets.remove(socket) else {
+        return ws_missing_error(st, socket)
+    }
+    let close_copy: Option<WsCloseInfo> = match ws.decoder.close {
+        .Some(info) => .Some(WsCloseInfo {
+            status: info.status
+            reason: vec_clone_bytes(info.reason.view_of())
+        })
+        .None => .None
+    }
+    st.sockets.insert(socket, move ws)
+    let .Some(info) = close_copy else { return ERROR_INVALID_OPERATION }
+    let rlen = info.reason.len()
+    let _ = guest_wr_u16(status_va, info.status)
+    let _ = guest_wr_u32(consumed_va, rlen.to_u32())
+    if rlen > size.to_u64() {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    if rlen > 0u64 {
+        let _ = guest_write_slice(reason_va, info.reason.view_of())
+    }
+    ERROR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slice extension handle helpers (for `win32_net` / `port-runner`)
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `handle` is a live proxy-resolver handle owned by `st`.
+pub fn is_resolver_handle(st: WinHttpExtState, handle: u64) -> bool {
+    !st.destroyed && st.resolvers.contains(handle)
+}
+
+/// Return `true` iff `handle` is a live WebSocket handle owned by `st`.
+pub fn is_socket_handle(st: WinHttpExtState, handle: u64) -> bool {
+    !st.destroyed && st.sockets.contains(handle)
+}
+
+/// Return `true` iff `handle` is owned by `st` (proxy resolver or WebSocket).
+pub fn is_ext_handle(st: WinHttpExtState, handle: u64) -> bool {
+    is_resolver_handle(st, handle) || is_socket_handle(st, handle)
+}
+
+/// Close a resolver or WebSocket handle (for `WinHttpCloseHandle` routing).
+/// Returns `.Some(WIN32_TRUE)` if owned and closed, or `.None` if not owned.
+pub fn close_ext_handle(
+    mut st: WinHttpExtState,
+    handle: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if st.destroyed { return .None }
+    if st.resolvers.remove(handle) is .Some(r) {
+        fire_handle_event(
+            mut st,
+            r.callback_addr,
+            r.callback_mask,
+            handle,
+            r.context,
+            WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+            handle,
+        )
+        set_last_error(0u32)
+        return .Some(WIN32_TRUE)
+    }
+    if st.sockets.remove(handle) is .Some(ws) {
+        WinHttpExtHost.ws_stream_abort(ws.stream_id)
+        WinHttpExtHost.ws_stream_close(ws.stream_id)
+        fire_handle_event(
+            mut st,
+            ws.callback_addr,
+            ws.callback_mask,
+            handle,
+            ws.context,
+            WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING,
+            handle,
+        )
+        set_last_error(0u32)
+        return .Some(WIN32_TRUE)
+    }
+    .None
+}
+
+/// Set the WinHTTP status callback on a resolver or WebSocket handle.
+/// Returns `.Some(prev_or_invalid)` if owned, `.None` if not owned.
+pub fn set_ext_status_callback(
+    mut st: WinHttpExtState,
+    handle: u64,
+    callback: u64,
+    mask: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    if st.resolvers.remove(handle) is .Some(r) {
+        if callback == WINHTTP_INVALID_STATUS_CALLBACK {
+            st.resolvers.insert(handle, move r)
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return .Some(WINHTTP_INVALID_STATUS_CALLBACK)
+        }
+        let prev = r.callback_addr
+        r.callback_addr = callback
+        r.callback_mask = mask
+        st.resolvers.insert(handle, move r)
+        set_last_error(0u32)
+        return .Some(prev)
+    }
+    if st.sockets.remove(handle) is .Some(ws) {
+        if callback == WINHTTP_INVALID_STATUS_CALLBACK {
+            st.sockets.insert(handle, move ws)
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return .Some(WINHTTP_INVALID_STATUS_CALLBACK)
+        }
+        let prev = ws.callback_addr
+        ws.callback_addr = callback
+        ws.callback_mask = mask
+        st.sockets.insert(handle, move ws)
+        set_last_error(0u32)
+        return .Some(prev)
+    }
+    .None
+}
+
+/// Handle `WinHttpQueryOption` on a resolver or WebSocket handle.
+/// Returns `.Some(BOOL)` if owned, `.None` if not owned.
+pub fn query_ext_option(
+    mut st: WinHttpExtState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    len_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    let meta: Option<(u32, u64, u64, u64)> = if st.resolvers.remove(handle) is .Some(r) {
+        let m = (WINHTTP_HANDLE_TYPE_PROXY_RESOLVER, r.parent, r.context, r.callback_addr)
+        st.resolvers.insert(handle, move r)
+        .Some(m)
+    } else if st.sockets.remove(handle) is .Some(ws) {
+        let m = (WINHTTP_HANDLE_TYPE_WEBSOCKET, ws.parent, ws.context, ws.callback_addr)
+        st.sockets.insert(handle, move ws)
+        .Some(m)
+    } else {
+        .None
+    }
+    let .Some((htype, parent, ctx, cb)) = meta else { return .None }
+    if len_va == 0u64 || !is_valid_guest_span(len_va, 4u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .Some(WIN32_FALSE)
+    }
+    let avail = guest_rd_u32(len_va) ?? 0u32
+    if option == WINHTTP_OPTION_HANDLE_TYPE {
+        if buf_va == 0u64 || avail < 4u32 {
+            let _ = guest_wr_u32(len_va, 4u32)
+            set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            return .Some(WIN32_FALSE)
+        }
+        let _ = guest_wr_u32(buf_va, htype)
+        let _ = guest_wr_u32(len_va, 4u32)
+        set_last_error(0u32)
+        return .Some(WIN32_TRUE)
+    }
+    if option == WINHTTP_OPTION_PARENT_HANDLE
+        || option == WINHTTP_OPTION_CONTEXT_VALUE
+        || option == WINHTTP_OPTION_CALLBACK
+    {
+        if buf_va == 0u64 || avail < 8u32 {
+            let _ = guest_wr_u32(len_va, 8u32)
+            set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            return .Some(WIN32_FALSE)
+        }
+        let val = if option == WINHTTP_OPTION_PARENT_HANDLE {
+            parent
+        } else if option == WINHTTP_OPTION_CONTEXT_VALUE {
+            ctx
+        } else {
+            cb
+        }
+        let _ = guest_wr_u64(buf_va, val)
+        let _ = guest_wr_u32(len_va, 8u32)
+        set_last_error(0u32)
+        return .Some(WIN32_TRUE)
+    }
+    set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+    .Some(WIN32_FALSE)
+}
+
+/// Handle `WinHttpSetOption` on a resolver or WebSocket handle (`CONTEXT_VALUE`).
+/// Returns `.Some(BOOL)` if owned, `.None` if not owned.
+pub fn set_ext_option(
+    mut st: WinHttpExtState,
+    handle: u64,
+    option: u32,
+    buf_va: u64,
+    buf_len: u32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .None }
+    if !is_ext_handle(st, handle) { return .None }
+    if option != WINHTTP_OPTION_CONTEXT_VALUE {
+        set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE)
+        return .Some(WIN32_FALSE)
+    }
+    if buf_va == 0u64 || buf_len != 8u32 || !is_valid_guest_span(buf_va, 8u64) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .Some(WIN32_FALSE)
+    }
+    let val = guest_rd_u64(buf_va) ?? 0u64
+    if st.resolvers.remove(handle) is .Some(r) {
+        r.context = val
+        st.resolvers.insert(handle, move r)
+    } else if st.sockets.remove(handle) is .Some(ws) {
+        ws.context = val
+        st.sockets.insert(handle, move ws)
+    }
+    set_last_error(0u32)
+    .Some(WIN32_TRUE)
+}

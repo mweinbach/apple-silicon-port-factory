@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp/{state,proxy,callbacks}.rs
+// (adapted from Wine 12.0-rc2 dlls/winhttp/{session,handle}.c).
+// Copyright 2008 Hans Leidekker for CodeWeavers, and the Wine project authors.
+
+/// Checked arithmetic, unaligned-safe (`align 1`) `port_guest_mem` helpers,
+/// TEB `LastError` helpers (slot 3 only), bounded guest UTF-16LE / ANSI codecs,
+/// ASCII utilities, RFC 4648 Base64 encoding, and owned `ProxyString` / heap
+/// allocation helpers.
+namespace win32_winhttp_ext
+
+priv const MAX_ACCESSIBLE_BYTES: u64 = 0x7FFF_FFFFu64
+
+priv const BASE64_TABLE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+@overflow(wrap)
+priv fn wrap_add32(a: u32, b: u32) -> u32 { a + b }
+
+priv fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn is_accessible(addr: u64, len: u64, write: bool) -> bool needs { WinHttpExtHost } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || len > MAX_ACCESSIBLE_BYTES || !is_valid_guest_span(addr, len) {
+        return false
+    }
+    WinHttpExtHost.is_accessible(addr, len, write)
+}
+
+/// Write `code` into the calling thread's Win32 `LastError` (fast TLS slot 3).
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read the calling thread's Win32 `LastError` (fast TLS slot 3).
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` helpers
+// ---------------------------------------------------------------------------
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(addr, len) { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+priv fn guest_write_slice(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    if n == 0u64 { return true }
+    if !is_valid_guest_span(addr, n) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, data, n)
+    true
+}
+
+priv fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !is_valid_guest_span(addr, len) { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, len), len)
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded guest string codecs
+// ---------------------------------------------------------------------------
+
+/// Read up to `max_bytes` bytes until NUL (returns truncated text if no NUL,
+/// matching `crates/win32-rt/src/strings.rs::read_ansi_z`).
+priv fn read_ansi_z_bounded(addr: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return "" }
+    let raw: Vec<u8> = Vec.new()
+    for i in 0u64..max_bytes {
+        let .Some(cur) = checked_add64(addr, i) else { break }
+        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        if b == 0u8 { break }
+        raw.push(b)
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Read up to `max_units` UTF-16LE units until NUL (returns truncated text if
+/// no NUL, matching `crates/win32-rt/src/strings.rs::read_wide_z`).
+priv fn read_wide_z_bounded(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return "" }
+    let raw: Vec<u8> = Vec.new()
+    for i in 0u64..max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { break }
+        let .Some(cur) = checked_add64(addr, off) else { break }
+        let .Some(unit) = guest_rd_u16(cur) else { break }
+        if unit == 0u16 { break }
+        raw.push((unit & 0xFFu16).to_u8())
+        raw.push((unit >> 8u16).to_u8())
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+/// Read a strictly NUL-terminated string within `max_units` (or `max_bytes`),
+/// failing with `.None` if no terminator is found or span overflows/is null.
+priv fn read_terminated_text(
+    addr: u64,
+    wide: bool,
+    max_units: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if addr == 0u64 { return .None }
+    let raw: Vec<u8> = Vec.new()
+    if wide {
+        for i in 0u64..max_units {
+            let .Some(off) = checked_mul64(i, 2u64) else { return .None }
+            let .Some(cur) = checked_add64(addr, off) else { return .None }
+            if !is_accessible(cur, 2u64, false) { return .None }
+            let .Some(unit) = guest_rd_u16(cur) else { return .None }
+            if unit == 0u16 {
+                return .Some((try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? "")
+            }
+            raw.push((unit & 0xFFu16).to_u8())
+            raw.push((unit >> 8u16).to_u8())
+        }
+        .None
+    } else {
+        for i in 0u64..max_units {
+            let .Some(cur) = checked_add64(addr, i) else { return .None }
+            if !is_accessible(cur, 1u64, false) { return .None }
+            let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+            if b == 0u8 {
+                return .Some(std.text.from_utf8_lossy(raw.view_of()))
+            }
+            raw.push(b)
+        }
+        .None
+    }
+}
+
+/// Write ASCII `text` + trailing NUL byte (requires `cap_bytes >= text.len() + 1`).
+priv fn write_ascii_z(addr: u64, cap_bytes: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = text.len()
+    if cap_bytes == 0u64 || n >= cap_bytes || !is_valid_guest_span(addr, n + 1u64) {
+        return false
+    }
+    let raw = std.bytes.of_str(text)
+    if !raw.is_empty() && !guest_write_slice(addr, raw.view_of()) {
+        return false
+    }
+    guest_wr_u8(addr + n, 0u8)
+}
+
+/// Write ASCII `text` widened to UTF-16LE + trailing NUL (requires `cap_units >= text.len() + 1`).
+priv fn write_ascii_wide_z(addr: u64, cap_units: u64, text: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = text.len()
+    let .Some(need_bytes) = checked_mul64(n + 1u64, 2u64) else { return false }
+    if cap_units == 0u64 || n >= cap_units || !is_valid_guest_span(addr, need_bytes) {
+        return false
+    }
+    for i in 0u64..n {
+        let _ = guest_wr_u16(addr + i * 2u64, text.byte(i).to_u16())
+    }
+    guest_wr_u16(addr + n * 2u64, 0u16)
+}
+
+// ---------------------------------------------------------------------------
+// ASCII and byte-vector helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn is_ascii_ctrl(b: u8) -> bool { b < 32u8 || b == 127u8 }
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if to_ascii_lower_byte(a.byte(i)) != to_ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn eq_bytes_icase_str(bytes: [u8], start: u64, expected: str) -> bool {
+    let n = expected.len()
+    let .Some(end) = checked_add64(start, n) else { return false }
+    if end > bytes.len() { return false }
+    for i in 0u64..n {
+        if to_ascii_lower_byte(bytes[start + i]) != to_ascii_lower_byte(expected.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_is_ascii(bytes: [u8]) -> bool {
+    for i in 0u64..bytes.len() {
+        if bytes[i] > 0x7Fu8 { return false }
+    }
+    true
+}
+
+priv fn str_is_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) > 0x7Fu8 { return false }
+    }
+    true
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 97u8 + 10u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 65u8 + 10u8) }
+    .None
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 56u64) & 0xFFu64).to_u8())
+    out.push(((v >> 48u64) & 0xFFu64).to_u8())
+    out.push(((v >> 40u64) & 0xFFu64).to_u8())
+    out.push(((v >> 32u64) & 0xFFu64).to_u8())
+    out.push(((v >> 24u64) & 0xFFu64).to_u8())
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push((v & 0xFFu64).to_u8())
+}
+
+priv fn rd_u32_le(bytes: [u8], off: u64) -> Option<u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > bytes.len() { return .None }
+    .Some(std.bytes.load_u32_le(bytes, off))
+}
+
+priv fn rd_u16_be(bytes: [u8], off: u64) -> u16 {
+    (bytes[off].to_u16() << 8u16) | bytes[off + 1u64].to_u16()
+}
+
+priv fn rd_u64_be(bytes: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = (v << 8u64) | bytes[off + i].to_u64()
+    }
+    v
+}
+
+priv fn vec_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    move out
+}
+
+priv fn vec_slice_bytes(src: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(src[start + i])
+    }
+    move out
+}
+
+priv fn vec_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn opt_vec_equal(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> bool {
+    match a {
+        .None => b.is_none()
+        .Some(av) => match b {
+            .None => false
+            .Some(bv) => vec_equal(av.view_of(), bv.view_of())
+        }
+    }
+}
+
+priv fn clone_opt_vec(src: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match src {
+        .None => .None
+        .Some(v) => .Some(vec_clone_bytes(v.view_of()))
+    }
+}
+
+priv fn push_dec_u64(mut out: std.bytes.Bytes, v: u64, min_width: u64, pad: u8) {
+    let digits = std.bytes.Bytes.new()
+    if v == 0u64 {
+        digits.push_byte(48u8)
+    } else {
+        let cur = v
+        while cur > 0u64 {
+            digits.push_byte((48u64 + (cur % 10u64)).to_u8())
+            cur = cur / 10u64
+        }
+    }
+    let dlen = digits.len()
+    if dlen < min_width {
+        for _ in 0u64..(min_width - dlen) {
+            out.push_byte(pad)
+        }
+    }
+    let dv = digits.view_of()
+    for i in 0u64..dlen {
+        out.push_byte(dv[dlen - 1u64 - i])
+    }
+}
+
+priv fn trim_ascii_str(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0u64
+    while lo < n && is_ascii_ws(s.byte(lo)) {
+        lo += 1u64
+    }
+    let hi = n
+    while hi > lo && is_ascii_ws(s.byte(hi - 1u64)) {
+        hi -= 1u64
+    }
+    s[lo..hi].clone()
+}
+
+priv fn is_unicode_ws_or_ctrl(cp: u32) -> bool {
+    cp <= 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) || cp == 0x85u32 || cp == 0xA0u32
+        || cp == 0x1680u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x2028u32
+        || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+priv fn str_has_ws_or_ctrl(s: str) -> bool {
+    for cp in s.chars() {
+        if is_unicode_ws_or_ctrl(cp) { return true }
+    }
+    false
+}
+
+priv fn str_contains_byte(s: str, needle: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == needle { return true }
+    }
+    false
+}
+
+priv fn find_byte_from(s: str, needle: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let n = s.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+/// Standard RFC 4648 Base64 encoding with `=` padding (not a cryptographic primitive).
+pub fn base64_encode(input: [u8]) -> str {
+    let n = input.len()
+    if n == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = input[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { input[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { input[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(BASE64_TABLE.byte(((triple >> 18u32) & 0x3Fu32).to_u64()))
+        out.push_byte(BASE64_TABLE.byte(((triple >> 12u32) & 0x3Fu32).to_u64()))
+        if has1 {
+            out.push_byte(BASE64_TABLE.byte(((triple >> 6u32) & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte(61u8) // '='
+        }
+        if has2 {
+            out.push_byte(BASE64_TABLE.byte((triple & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte(61u8) // '='
+        }
+        i += 3u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Owned guest allocation helpers (host GlobalAlloc with GuestHeap fallback)
+// ---------------------------------------------------------------------------
+
+/// Allocate `bytes` in guest memory via `WinHttpExtHost.global_alloc(0, bytes)`
+/// or fall back to `st.heap` when `.Unavailable`. Returns `(va, from_host)`.
+priv fn alloc_guest_block(
+    mut st: WinHttpExtState,
+    bytes: u64,
+) -> Option<(u64, bool)> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    match WinHttpExtHost.global_alloc(0u32, sz) {
+        .Handled(ptr) => {
+            if ptr == 0u64 { return .None }
+            .Some((ptr, true))
+        }
+        .Unavailable => {
+            let .Ok(ptr) = (try st.heap.alloc(0u32, sz)) else { return .None }
+            if ptr == 0u64 { return .None }
+            .Some((ptr, false))
+        }
+    }
+}
+
+priv fn free_guest_block(
+    mut st: WinHttpExtState,
+    ptr: u64,
+    from_host: bool,
+) needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if ptr == 0u64 { return }
+    if from_host {
+        let _ = WinHttpExtHost.global_free(ptr)
+    } else {
+        let _ = (try st.heap.free(ptr)).is_ok()
+    }
+}
+
+/// Allocate a NUL-terminated UTF-16LE buffer widening each octet in `bytes`
+/// (`u16::from(b)`), matching `ProxyString::new` in `proxy.rs`.
+priv fn alloc_wide_octets(
+    mut st: WinHttpExtState,
+    bytes: [u8],
+) -> Option<(u64, bool)> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    let n = bytes.len()
+    let .Some(need_bytes) = checked_mul64(n + 1u64, 2u64) else { return .None }
+    let .Some((ptr, from_host)) = alloc_guest_block(mut st, need_bytes) else { return .None }
+    for i in 0u64..n {
+        let _ = guest_wr_u16(ptr + i * 2u64, bytes[i].to_u16())
+    }
+    let _ = guest_wr_u16(ptr + n * 2u64, 0u16)
+    .Some((ptr, from_host))
+}
+
+/// Allocate a transient staging block on `st.heap` for callback payloads.
+priv fn stage_heap_bytes(
+    mut st: WinHttpExtState,
+    bytes: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Ok(ptr) = (try st.heap.alloc(0u32, bytes)) else { return .None }
+    if ptr == 0u64 { .None } else { .Some(ptr) }
+}
+
+priv fn unstage_heap_bytes(
+    mut st: WinHttpExtState,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if ptr != 0u64 {
+        let _ = (try st.heap.free(ptr)).is_ok()
+    }
+}
+
+/// Free a guest pointer allocated from `st.heap` by `proxy_get_default` /
+/// `proxy_get_current_user` / `WinHttpDetectAutoProxyConfigUrl` when no host
+/// `GlobalAlloc` was active. Returns `true` if owned by `st.heap` and freed.
+pub fn free_fallback_alloc(
+    mut st: WinHttpExtState,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 { return false }
+    if !st.heap.validate(ptr) { return false }
+    (try st.heap.free(ptr)).is_ok()
+}
+
+/// Dispatch a WinHTTP status callback for `HANDLE_CREATED` or `HANDLE_CLOSING`,
+/// staging the 8-byte `HINTERNET` payload on `st.heap` and restoring `LastError`.
+priv fn fire_handle_event(
+    mut st: WinHttpExtState,
+    target: u64,
+    mask: u32,
+    source: u64,
+    context: u64,
+    status: u32,
+    handle: u64,
+) needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if target == 0u64 || target == WINHTTP_INVALID_STATUS_CALLBACK || (mask & status) == 0u32 {
+        return
+    }
+    let .Some(payload) = stage_heap_bytes(mut st, 8u64) else { return }
+    let _ = guest_wr_u64(payload, handle)
+    let saved = get_last_error()
+    WinHttpExtHost.call_status_callback(target, source, context, status, payload, 8u32)
+    set_last_error(saved)
+    unstage_heap_bytes(mut st, payload)
+}

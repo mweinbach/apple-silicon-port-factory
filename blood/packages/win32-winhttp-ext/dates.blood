@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winhttp/dates.rs (adapted from Wine
+// 12.0-rc2 dlls/winhttp/session.c and dlls/wininet/internet.c).
+// Copyright 2008 Hans Leidekker for CodeWeavers, 1999 Corel Corporation,
+// 2002 CodeWeavers Inc., Jaco Greeff and TransGaming Technologies Inc.,
+// 2004 Mike McCormack for CodeWeavers.
+
+/// HTTP date/time formatting and parsing for `WinHttpTimeFromSystemTime`,
+/// `WinHttpTimeToSystemTime`, `InternetTimeFromSystemTime{,A,W}`, and
+/// `InternetTimeToSystemTime{,A,W}`, plus strict `parse_wininet_date`.
+namespace win32_winhttp_ext
+
+priv const DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const MONTHS: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+priv fn read_system_time(addr: u64) -> Option<SystemTime> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, SYSTEMTIME_SIZE) { return .None }
+    .Some(SystemTime {
+        year: guest_rd_u16(addr + 0u64) ?? 0u16
+        month: guest_rd_u16(addr + 2u64) ?? 0u16
+        day_of_week: guest_rd_u16(addr + 4u64) ?? 0u16
+        day: guest_rd_u16(addr + 6u64) ?? 0u16
+        hour: guest_rd_u16(addr + 8u64) ?? 0u16
+        minute: guest_rd_u16(addr + 10u64) ?? 0u16
+        second: guest_rd_u16(addr + 12u64) ?? 0u16
+        milliseconds: guest_rd_u16(addr + 14u64) ?? 0u16
+    })
+}
+
+priv fn write_system_time(addr: u64, st: SystemTime) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, SYSTEMTIME_SIZE) { return false }
+    let _ = guest_wr_u16(addr + 0u64, st.year)
+    let _ = guest_wr_u16(addr + 2u64, st.month)
+    let _ = guest_wr_u16(addr + 4u64, st.day_of_week)
+    let _ = guest_wr_u16(addr + 6u64, st.day)
+    let _ = guest_wr_u16(addr + 8u64, st.hour)
+    let _ = guest_wr_u16(addr + 10u64, st.minute)
+    let _ = guest_wr_u16(addr + 12u64, st.second)
+    let _ = guest_wr_u16(addr + 14u64, st.milliseconds)
+    true
+}
+
+/// Format a `SystemTime` as `"Day, DD Mon YYYY HH:MM:SS GMT"` (matching Rust
+/// `format!("{}, {:02} {} {:4} {:02}:{:02}:{:02} GMT", ...)`).
+priv fn format_rfc1123(st: SystemTime) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str(DAYS[st.day_of_week.to_u64()])
+    out.push_str(", ")
+    push_dec_u64(mut out, st.day.to_u64(), 2u64, 48u8)
+    out.push_byte(32u8)
+    out.push_str(MONTHS[(st.month - 1u16).to_u64()])
+    out.push_byte(32u8)
+    push_dec_u64(mut out, st.year.to_u64(), 4u64, 32u8)
+    out.push_byte(32u8)
+    push_dec_u64(mut out, st.hour.to_u64(), 2u64, 48u8)
+    out.push_byte(58u8)
+    push_dec_u64(mut out, st.minute.to_u64(), 2u64, 48u8)
+    out.push_byte(58u8)
+    push_dec_u64(mut out, st.second.to_u64(), 2u64, 48u8)
+    out.push_str(" GMT")
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn format_http_time(
+    time_va: u64,
+    fmt: u32,
+    dst_va: u64,
+    bytes: u32,
+    wide: bool,
+    winhttp: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if time_va == 0u64 || dst_va == 0u64 || fmt != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let capacity = bytes.to_u64() / (if wide { 2u64 } else { 1u64 })
+    if capacity < 30u64 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let .Some(st) = read_system_time(time_va) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if st.day_of_week > 6u16 || st.month < 1u16 || st.month > 12u16 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let text = format_rfc1123(st)
+    if text.len() >= capacity {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let ok = if wide {
+        write_ascii_wide_z(dst_va, capacity, text)
+    } else {
+        write_ascii_z(dst_va, capacity, text)
+    }
+    if !ok {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    if winhttp {
+        set_last_error(0u32)
+    }
+    WIN32_TRUE
+}
+
+priv fn skip_to_kind(raw: [u8], pos: u64, kind: u8) -> (u64, Option<u8>) {
+    let i = pos
+    while i < raw.len() {
+        let b = raw[i]
+        let hit = match kind {
+            0u8 => is_ascii_digit(b)
+            1u8 => is_ascii_alpha(b)
+            _ => is_ascii_alnum(b)
+        }
+        if hit { return (i, .Some(b)) }
+        i += 1u64
+    }
+    (raw.len(), .None)
+}
+
+priv fn take_number(raw: [u8], pos: u64) -> (u64, Option<u16>) {
+    let (p, first) = skip_to_kind(raw, pos, 0u8)
+    if first.is_none() { return (p, .None) }
+    let value: i64 = 0i64
+    let i = p
+    while i < raw.len() && is_ascii_digit(raw[i]) {
+        value = value * 10i64 + (raw[i] - 48u8).to_i64()
+        if value > 2_147_483_647i64 {
+            value = 2_147_483_647i64
+        }
+        i += 1u64
+    }
+    (i, .Some((value & 0xFFFFi64).to_u16()))
+}
+
+priv fn take_day_label(raw: [u8], pos: u64) -> (u64, Option<u16>) {
+    if pos + 3u64 > raw.len() { return (pos, .None) }
+    for i in 0u64..7u64 {
+        if eq_bytes_icase_str(raw, pos, DAYS[i]) {
+            return (pos + 3u64, .Some(i.to_u16()))
+        }
+    }
+    (pos, .None)
+}
+
+priv fn take_month_label(raw: [u8], pos: u64) -> (u64, Option<u16>) {
+    if pos + 3u64 > raw.len() { return (pos, .None) }
+    for i in 0u64..12u64 {
+        if eq_bytes_icase_str(raw, pos, MONTHS[i]) {
+            return (pos + 3u64, .Some(i.to_u16()))
+        }
+    }
+    (pos, .None)
+}
+
+priv fn take_hms(raw: [u8], pos: u64, mut st: SystemTime) -> (u64, bool) {
+    let (p1, h) = take_number(raw, pos)
+    let .Some(hv) = h else { return (p1, false) }
+    st.hour = hv
+    let (p2, m) = take_number(raw, p1)
+    let .Some(mv) = m else { return (p2, false) }
+    st.minute = mv
+    let (p3, s) = take_number(raw, p2)
+    let .Some(sv) = s else { return (p3, false) }
+    st.second = sv
+    st.milliseconds = 0u16
+    (p3, true)
+}
+
+priv fn parse_winhttp_cursor(raw: [u8], mut st: SystemTime) -> bool {
+    let (p1, a1) = skip_to_kind(raw, 0u64, 1u8)
+    if a1.is_none() || p1 + 3u64 > raw.len() { return false }
+    st.day_of_week = 7u16
+    let (p2, dow) = take_day_label(raw, p1)
+    let .Some(dv) = dow else { return false }
+    st.day_of_week = dv
+    let (p3, day) = take_number(raw, p2)
+    st.day = day ?? 0u16
+    let (p4, a2) = skip_to_kind(raw, p3, 1u8)
+    if a2.is_none() || p4 + 3u64 > raw.len() { return false }
+    st.month = 0u16
+    let (p5, mon) = take_month_label(raw, p4)
+    let .Some(mv) = mon else { return false }
+    st.month = mv + 1u16
+    let (p6, yr) = take_number(raw, p5)
+    let .Some(yv) = yr else { return false }
+    st.year = yv
+    let (_, ok) = take_hms(raw, p6, mut st)
+    ok
+}
+
+priv fn parse_wininet_cursor(raw: [u8], mut st: SystemTime) -> bool {
+    let (p1, f1) = skip_to_kind(raw, 0u64, 2u8)
+    let .Some(first) = f1 else { return false }
+    st.day_of_week = 7u16
+    let (p2, dow) = if is_ascii_digit(first) {
+        take_number(raw, p1)
+    } else {
+        take_day_label(raw, p1)
+    }
+    let .Some(dv) = dow else { return false }
+    st.day_of_week = dv
+    if st.day_of_week > 6u16 { return false }
+    let (p3, f2) = skip_to_kind(raw, p2, 2u8)
+    let .Some(second) = f2 else { return false }
+    let day_first = is_ascii_digit(second)
+    let cur = p3
+    if day_first {
+        let (pn, day) = take_number(raw, cur)
+        let .Some(dayv) = day else { return false }
+        st.day = dayv
+        cur = pn
+    }
+    st.month = 0u16
+    let (p4, f3) = skip_to_kind(raw, cur, 2u8)
+    let .Some(third) = f3 else { return false }
+    let (p5, mon) = if is_ascii_digit(third) {
+        take_number(raw, p4)
+    } else {
+        let (pm, ml) = take_month_label(raw, p4)
+        match ml {
+            .Some(v) => (pm, Option.Some(v + 1u16))
+            .None => (pm, Option.None<u16>)
+        }
+    }
+    let .Some(mv) = mon else { return false }
+    st.month = mv
+    if st.month == 0u16 { return false }
+    let cur2 = p5
+    if !day_first {
+        let (pn, day) = take_number(raw, cur2)
+        let .Some(dayv) = day else { return false }
+        st.day = dayv
+        cur2 = pn
+    }
+    let (p6, f4) = skip_to_kind(raw, cur2, 0u8)
+    if f4.is_none() { return false }
+    let time_first = (p6 + 1u64 < raw.len() && raw[p6 + 1u64] == 58u8)
+        || (p6 + 2u64 < raw.len() && raw[p6 + 2u64] == 58u8)
+    let cur3 = p6
+    if time_first {
+        let (pt, ok) = take_hms(raw, cur3, mut st)
+        if !ok { return false }
+        cur3 = pt
+    }
+    let (p7, yr) = take_number(raw, cur3)
+    let .Some(raw_yr) = yr else { return false }
+    st.year = if raw_yr <= 79u16 {
+        raw_yr + 2000u16
+    } else if raw_yr <= 99u16 {
+        raw_yr + 1900u16
+    } else {
+        raw_yr
+    }
+    if !time_first {
+        let (_, ok) = take_hms(raw, p7, mut st)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Strict WinINet date parser for cookie expiration: requires every date and
+/// time field and rejects decimal runs overflowing `u16` (`> 65535`).
+pub fn parse_wininet_date(text: str) -> Option<SystemTime> {
+    let raw = std.bytes.of_str(text)
+    let rv = raw.view_of()
+    let i: u64 = 0u64
+    while i < rv.len() {
+        if !is_ascii_digit(rv[i]) {
+            i += 1u64
+            continue
+        }
+        let val: u64 = 0u64
+        while i < rv.len() && is_ascii_digit(rv[i]) {
+            val = val * 10u64 + (rv[i] - 48u8).to_u64()
+            if val > 65535u64 { return .None }
+            i += 1u64
+        }
+    }
+    let st = SystemTime {}
+    if !parse_wininet_cursor(rv, mut st) { return .None }
+    .Some(st)
+}
+
+priv fn parse_http_time(
+    src_va: u64,
+    time_va: u64,
+    wide: bool,
+    winhttp: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    if src_va == 0u64 || time_va == 0u64 {
+        if winhttp {
+            set_last_error(ERROR_INVALID_PARAMETER)
+        }
+        return WIN32_FALSE
+    }
+    let text = if wide {
+        read_wide_z_bounded(src_va, DEFAULT_MAX_STR_LEN)
+    } else {
+        read_ansi_z_bounded(src_va, DEFAULT_MAX_STR_LEN)
+    }
+    let st = WinHttpExtHost.get_system_time() ?? SystemTime {}
+    let raw = std.bytes.of_str(text)
+    if winhttp {
+        let _ = parse_winhttp_cursor(raw.view_of(), mut st)
+        set_last_error(0u32)
+    } else {
+        let _ = parse_wininet_cursor(raw.view_of(), mut st)
+    }
+    let _ = write_system_time(time_va, st)
+    WIN32_TRUE
+}
+
+/// `winhttp.dll!WinHttpTimeFromSystemTime`
+pub fn winhttp_time_from_system_time(
+    time_va: u64,
+    dst_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    format_http_time(time_va, 0u32, dst_va, 62u32, true, true)
+}
+
+/// `winhttp.dll!WinHttpTimeToSystemTime`
+pub fn winhttp_time_to_system_time(
+    src_va: u64,
+    time_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    parse_http_time(src_va, time_va, true, true)
+}
+
+/// `winhttp.dll!InternetTimeFromSystemTimeA` (and `InternetTimeFromSystemTime`)
+pub fn internet_time_from_system_time_a(
+    time_va: u64,
+    fmt: u32,
+    dst_va: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    format_http_time(time_va, fmt, dst_va, bytes, false, false)
+}
+
+/// `winhttp.dll!InternetTimeFromSystemTimeW`
+pub fn internet_time_from_system_time_w(
+    time_va: u64,
+    fmt: u32,
+    dst_va: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    format_http_time(time_va, fmt, dst_va, bytes, true, false)
+}
+
+/// `winhttp.dll!InternetTimeToSystemTimeA` (and `InternetTimeToSystemTime`)
+pub fn internet_time_to_system_time_a(
+    src_va: u64,
+    time_va: u64,
+    _reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    parse_http_time(src_va, time_va, false, false)
+}
+
+/// `winhttp.dll!InternetTimeToSystemTimeW`
+pub fn internet_time_to_system_time_w(
+    src_va: u64,
+    time_va: u64,
+    _reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    parse_http_time(src_va, time_va, true, false)
+}
