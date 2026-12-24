@@ -1832,18 +1832,14 @@ priv fn run_worker_task(
             if aot_enabled {
                 w_jit.set_aot_table(h.aot_table.share())
             }
-            let (ft_enabled, ft_synced) = if !aot_only {
-                configure_runner_jit_fast_thunks(h, w_jit)
-            } else {
-                (false, 0u64)
-            }
+            let ft_cfg = configure_runner_jit_fast_thunks(h, w_jit, aot_only)
             let w_obs = w_jit.share()
             defer w_obs.release()
             let w_obs_arg = w_obs.share()
-            let fallback_interp = provide { x86_jit_exec.JitRunnerLiveTrapped(move w_jit), RunnerJitObsLive(move w_obs_arg) } {
+            let fallback_interp = provide { x86_jit_exec.JitRunnerLiveTrapped(move w_jit), RunnerJitObsLive(move w_obs_arg, aot_only) } {
                 match (try make_runner_jit_engine(h, teb_va, decode_cap)) {
                     .Ok(eng) => {
-                        put_jit_engine(h, move eng, ft_enabled, ft_synced)
+                        put_jit_engine(h, move eng, move ft_cfg)
                         defer destroy_jit_engine(h)
                         run_worker_body(h, msg, stack_base, teb_va)
                         if verbose || trace_gpu {

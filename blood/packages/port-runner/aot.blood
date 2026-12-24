@@ -614,13 +614,39 @@ priv fn range_hits_hook(sorted_hooks: [u64], rip: u64, guest_bytes: u32) -> bool
     lo < sorted_hooks.len() && sorted_hooks[lo] < end
 }
 
+priv struct StaticAotDescBlocks {
+    items: Vec<(u64, x86_jit_exec.AotBlockEntry)>
+    fast_thunk_code_base: u64
+}
+
+/// Record the first mapped static AOT bank-0 `code_base` carrying the embedded
+/// PIC fast-thunk table once at least one block from its descriptor was accepted
+/// into `h.aot_table`. Never overwrites an already-recorded non-zero base.
+priv fn record_static_fast_thunk_code_base(
+    h: RunnerHandle,
+    code_base: u64,
+    added: u64,
+) -> bool {
+    if code_base == 0u64 || added == 0u64 {
+        return false
+    }
+    std.sync.Shared.with_mutex(h.meta) { mut m =>
+        if m.static_fast_thunk_code_base == 0u64 {
+            m.static_fast_thunk_code_base = code_base
+            true
+        } else {
+            false
+        }
+    }
+}
+
 priv fn try_read_static_aot_desc_blocks(
     desc: u64,
     mod_name_norm: str,
     key: aot_format.AotKey,
     expected_codegen_hash_hi: u64,
     mod_hooks: [u64],
-) -> Option<Vec<(u64, x86_jit_exec.AotBlockEntry)>> needs { port_guest_mem.GuestMemSys } {
+) -> Option<StaticAotDescBlocks> needs { port_guest_mem.GuestMemSys } {
     if desc == 0u64 {
         return .None
     }
@@ -670,6 +696,11 @@ priv fn try_read_static_aot_desc_blocks(
     } else {
         0u64
     }
+    let has_fast_thunks = is_pinned
+        && (mod_flags & factory_bundle.STATIC_AOT_MOD_HAS_FAST_THUNKS) != 0u32
+        && code_len >= aot_format.AOT_STUBS_BYTES
+        && (code_base & 3u64) == 0u64
+        && code_base <= std.u64.MAX - aot_format.AOT_STUBS_BYTES
     let nblocks = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_EMITTED_BLOCKS).to_u64()
     let nroutes = port_guest_mem.GuestMemSys.rd_u32(desc + SAOT_OFF_ROUTE_COUNT)
     let entries = port_guest_mem.GuestMemSys.rd_u64(desc + SAOT_OFF_ENTRIES)
@@ -721,7 +752,11 @@ priv fn try_read_static_aot_desc_blocks(
             host_bytes: 0u32
         }))
     }
-    .Some(move items)
+    let fast_thunk_code_base = if has_fast_thunks && !items.is_empty() { code_base } else { 0u64 }
+    .Some(StaticAotDescBlocks {
+        items: move items
+        fast_thunk_code_base
+    })
 }
 
 priv fn try_collect_static_aot_blocks(
@@ -729,7 +764,7 @@ priv fn try_collect_static_aot_blocks(
     key: aot_format.AotKey,
     cg128: [u64; 2],
     mod_hooks: [u64],
-) -> Option<Vec<(u64, x86_jit_exec.AotBlockEntry)>> needs { port_guest_mem.GuestMemSys } {
+) -> Option<StaticAotDescBlocks> needs { port_guest_mem.GuestMemSys } {
     if key.codegen_hash != cg128[0] {
         return .None
     }
@@ -909,22 +944,26 @@ priv fn load_aot_for_runner_modules(
 
         // 1. Prefer statically linked / signed `libaot_*.dylib` descriptor (zero MAP_JIT;
         //    stays enabled even when `PORT_CHILD_PROCESS=1` disables disk AOT).
-        let static_items: Option<Vec<(u64, x86_jit_exec.AotBlockEntry)>> = .None
+        let static_read: Option<StaticAotDescBlocks> = .None
         for ck in cand_keys {
-            if try_collect_static_aot_blocks(mod_name, ck.0, ck.1, mod_hooks.view_of()) is .Some(items) {
-                static_items = .Some(move items)
+            if try_collect_static_aot_blocks(mod_name, ck.0, ck.1, mod_hooks.view_of()) is .Some(parsed) {
+                static_read = .Some(move parsed)
                 break
             }
         }
-        if static_items is .Some(items) {
-            let is_pinned_batch = !items.is_empty() && items[0].1.is_pinned
-            let added = h.aot_table.insert_batch(items.view_of())
+        if static_read is .Some(parsed) {
+            let is_pinned_batch = !parsed.items.is_empty() && parsed.items[0].1.is_pinned
+            let added = h.aot_table.insert_batch(parsed.items.view_of())
             if added > 0u64 {
                 // Rely on `insert_batch` auto-capture of `enter_addr` (leaving
                 // `enter_addr_explicit == 0`) so `invalidate_range` can rotate it
                 // and an empty/duplicate batch never records a stale entry address.
                 if is_pinned_batch {
                     h.aot_table.set_pinned(true)
+                }
+                if record_static_fast_thunk_code_base(h, parsed.fast_thunk_code_base, added) {
+                    let ft_hex = win32_abi_core.format_hex_u64(parsed.fast_thunk_code_base)
+                    log_verbose(verbose, "[aot] captured static fast-thunk bank 0 from $mod_name at $ft_hex")
                 }
                 std.sync.Shared.with_mutex(h.aot_rt) { mut rt =>
                     rt.static_mods += 1u64

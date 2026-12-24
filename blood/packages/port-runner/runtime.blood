@@ -125,25 +125,39 @@ pub bundle RunnerHostServices = {
 /// touching `h.meta` or `h.jit_engines` or using global state.
 priv service RunnerJitObs default RunnerJitObsNone {
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault>
+    fn set_fast_thunk_pid(pid: u32)
+    fn set_fast_thunk_qpc_freq(freq: u64)
     fn set_fast_thunk_tls_mask(mask: u64)
     fn register_fast_thunk(guest_va: u64, kind: x86_jit.FastThunkKind)
+    fn register_static_fast_thunk(guest_va: u64, host_addr: u64, kind: x86_jit.FastThunkKind)
 }
 
 priv layer RunnerJitObsNone: RunnerJitObs {
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> { .None }
+    fn set_fast_thunk_pid(_pid: u32) {}
+    fn set_fast_thunk_qpc_freq(_freq: u64) {}
     fn set_fast_thunk_tls_mask(_mask: u64) {}
     fn register_fast_thunk(_guest_va: u64, _kind: x86_jit.FastThunkKind) {}
+    fn register_static_fast_thunk(_guest_va: u64, _host_addr: u64, _kind: x86_jit.FastThunkKind) {}
 }
 
 priv fn destroy_jit_obs(move st: x86_jit_exec.JitExecState) {
     st.destroy()
 }
 
-priv layer RunnerJitObsLive(move st: x86_jit_exec.JitExecState): RunnerJitObs {
+priv layer RunnerJitObsLive(move st: x86_jit_exec.JitExecState, aot_only: bool): RunnerJitObs {
     defer destroy_jit_obs(move st)
 
     fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> {
         x86_jit_exec.take_last_hw_fault(st)
+    }
+
+    fn set_fast_thunk_pid(pid: u32) {
+        st.set_fast_thunk_pid(pid)
+    }
+
+    fn set_fast_thunk_qpc_freq(freq: u64) {
+        st.set_fast_thunk_qpc_freq(freq)
     }
 
     fn set_fast_thunk_tls_mask(mask: u64) {
@@ -151,7 +165,13 @@ priv layer RunnerJitObsLive(move st: x86_jit_exec.JitExecState): RunnerJitObs {
     }
 
     fn register_fast_thunk(guest_va: u64, kind: x86_jit.FastThunkKind) {
-        st.register_fast_thunk(guest_va, kind)
+        if !aot_only {
+            st.register_fast_thunk(guest_va, kind)
+        }
+    }
+
+    fn register_static_fast_thunk(guest_va: u64, host_addr: u64, kind: x86_jit.FastThunkKind) {
+        st.register_static_fast_thunk(guest_va, host_addr, kind)
     }
 }
 
@@ -751,6 +771,7 @@ priv struct SharedMeta {
     fast_thunks_enabled: bool
     guest_pid: u32
     fast_thunk_entries: Vec<(u64, x86_jit.FastThunkKind)>
+    static_fast_thunk_code_base: u64
     aot_enabled: bool
     aot_only: bool
     aot_mode: u8
@@ -833,6 +854,15 @@ priv struct SharedMeta {
     call_counts: Map<u64, u64>
 }
 
+priv struct RunnerFastThunkCfg {
+    enabled: bool = false
+    synced: u64 = 0u64
+    aot_only: bool = false
+    static_base: u64 = 0u64
+    static_addrs: [u64; 19] = [0u64; 19]
+    registered_count: u64 = 0u64
+}
+
 priv struct RunnerJitSlot {
     eng: x86_exec.ExecEngine
     leaf_k32: Map<u64, u32>
@@ -843,8 +873,7 @@ priv struct RunnerJitSlot {
     d3d12_synced: u64
     last_decode_code_gen: u64
     teb_tls_registered: u64
-    fast_thunks_enabled: bool
-    fast_thunk_synced: u64
+    ft: RunnerFastThunkCfg
     fast_thunk_tls_mask_synced: u64
 }
 
@@ -4942,8 +4971,7 @@ priv fn put_jit_slot(h: RunnerHandle, move slot: RunnerJitSlot) needs { port_gue
 priv fn put_jit_engine(
     h: RunnerHandle,
     move eng: x86_exec.ExecEngine,
-    fast_thunks_enabled: bool,
-    fast_thunk_synced: u64,
+    move ft: RunnerFastThunkCfg,
 ) needs { port_guest_mem.GuestMemSys } {
     put_jit_slot(h, RunnerJitSlot {
         eng: move eng
@@ -4955,8 +4983,7 @@ priv fn put_jit_engine(
         d3d12_synced: 0u64
         last_decode_code_gen: win32_ntdll.code_gen()
         teb_tls_registered: 0u64
-        fast_thunks_enabled
-        fast_thunk_synced
+        ft: move ft
         fast_thunk_tls_mask_synced: 0u64
     })
 }
@@ -5039,25 +5066,88 @@ priv fn fast_thunk_kind_for_target(target_va: u64) -> Option<x86_jit.FastThunkKi
     .None
 }
 
-priv fn configure_runner_jit_fast_thunks(
-    h: RunnerHandle,
-    st: x86_jit_exec.JitExecState,
-) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
-    let (enabled, pid, entries) = std.sync.Shared.with_mutex(h.meta) { mut m =>
-        if !m.fast_thunks_enabled {
-            return (false, 0u32, Vec<(u64, x86_jit.FastThunkKind)>.new())
+priv fn resolve_fast_thunks_enabled(env_override: Option<bool>, verbose: bool) -> bool {
+    match env_override {
+        .Some(b) => b
+        .None => !verbose
+    }
+}
+
+priv fn static_fast_thunk_addr_for(addrs: [u64; 19], kind: x86_jit.FastThunkKind) -> u64 {
+    let idx = kind.to_index().to_u64()
+    if idx < 19u64 { addrs[idx] } else { 0u64 }
+}
+
+priv fn resolve_static_fast_thunk_addrs(code_base: u64) -> ([u64; 19], bool) needs { port_guest_mem.GuestMemSys } {
+    let addrs: [u64; 19] = [0u64; 19]
+    if code_base == 0u64 {
+        return (addrs, false)
+    }
+    let any = false
+    for i in 0u32..x86_jit.FAST_THUNK_COUNT {
+        if x86_jit.FastThunkKind.from_index(i) is .Some(kind) {
+            let host_addr = x86_jit.read_static_fast_thunk_addr(code_base, kind)
+            if host_addr != 0u64 {
+                addrs[i.to_u64()] = host_addr
+                any = true
+            }
         }
-        (true, m.guest_pid, m.fast_thunk_entries.clone())
+    }
+    (addrs, any)
+}
+
+priv fn register_one_runner_fast_thunk(
+    guest_va: u64,
+    kind: x86_jit.FastThunkKind,
+    aot_only: bool,
+    static_addrs: [u64; 19],
+) -> bool needs { RunnerJitObs } {
+    if aot_only {
+        let host_addr = static_fast_thunk_addr_for(static_addrs, kind)
+        if host_addr != 0u64 {
+            RunnerJitObs.register_static_fast_thunk(guest_va, host_addr, kind)
+            return true
+        }
+        return false
+    }
+    RunnerJitObs.register_fast_thunk(guest_va, kind)
+    true
+}
+
+priv fn configure_runner_jit_obs_fast_thunks(
+    h: RunnerHandle,
+    aot_only: bool,
+) -> RunnerFastThunkCfg needs { port_guest_mem.GuestMemSys, RunnerJitObs } {
+    let (enabled, is_aot_only, static_ft_base, pid, entries) = std.sync.Shared.with_mutex(h.meta) { mut m =>
+        let eff_aot_only = aot_only || m.aot_only
+        if !m.fast_thunks_enabled || (eff_aot_only && m.static_fast_thunk_code_base == 0u64) {
+            return (false, eff_aot_only, 0u64, 0u32, Vec<(u64, x86_jit.FastThunkKind)>.new())
+        }
+        (true, eff_aot_only, m.static_fast_thunk_code_base, m.guest_pid, m.fast_thunk_entries.clone())
     }
     if !enabled {
-        return (false, 0u64)
+        return RunnerFastThunkCfg { aot_only: is_aot_only }
     }
-    st.set_fast_thunk_pid(pid)
+    let static_addrs: [u64; 19] = [0u64; 19]
+    let static_base: u64 = 0u64
+    if is_aot_only {
+        let (resolved, any) = resolve_static_fast_thunk_addrs(static_ft_base)
+        if !any {
+            return RunnerFastThunkCfg {
+                aot_only: true
+                static_base: static_ft_base
+            }
+        }
+        static_addrs = resolved
+        static_base = static_ft_base
+    }
+    RunnerJitObs.set_fast_thunk_pid(pid)
     let raw_freq = port_guest_mem.cntfrq()
-    st.set_fast_thunk_qpc_freq(if raw_freq == 0u64 { 1u64 } else { raw_freq })
+    RunnerJitObs.set_fast_thunk_qpc_freq(if raw_freq == 0u64 { 1u64 } else { raw_freq })
     // Keep TLS mask at 0 until the thread's TEB is registered with `win32_kernel32`
     // (`teb_tls_registered == teb`) so `TlsFree`/`TlsAlloc` reuse clears its slots.
-    st.set_fast_thunk_tls_mask(0u64)
+    RunnerJitObs.set_fast_thunk_tls_mask(0u64)
+    let registered_count: u64 = 0u64
     let k32_ids: [u32; 19] = [
         win32_kernel32.EXP_GET_CURRENT_THREAD_ID,
         win32_kernel32.EXP_GET_CURRENT_PROCESS_ID,
@@ -5081,7 +5171,9 @@ priv fn configure_runner_jit_fast_thunks(
     ]
     for id in k32_ids {
         if fast_thunk_kind_for_k32(id) is .Some(kind) {
-            st.register_fast_thunk(BAND_KERNEL32_BASE + id.to_u64() * BAND_STRIDE, kind)
+            if register_one_runner_fast_thunk(BAND_KERNEL32_BASE + id.to_u64() * BAND_STRIDE, kind, is_aot_only, static_addrs) {
+                registered_count += 1u64
+            }
         }
     }
     let nt_ids: [u32; 7] = [
@@ -5095,14 +5187,82 @@ priv fn configure_runner_jit_fast_thunks(
     ]
     for id in nt_ids {
         if fast_thunk_kind_for_ntdll(id) is .Some(kind) {
-            st.register_fast_thunk(BAND_NTDLL_BASE + id.to_u64() * BAND_STRIDE, kind)
+            if register_one_runner_fast_thunk(BAND_NTDLL_BASE + id.to_u64() * BAND_STRIDE, kind, is_aot_only, static_addrs) {
+                registered_count += 1u64
+            }
         }
     }
     let n = entries.len()
     for pair in entries {
-        st.register_fast_thunk(pair.0, pair.1)
+        if register_one_runner_fast_thunk(pair.0, pair.1, is_aot_only, static_addrs) {
+            registered_count += 1u64
+        }
     }
-    (true, n)
+    RunnerFastThunkCfg {
+        enabled: true
+        synced: n
+        aot_only: is_aot_only
+        static_base
+        static_addrs
+        registered_count
+    }
+}
+
+priv fn configure_runner_jit_fast_thunks(
+    h: RunnerHandle,
+    st: x86_jit_exec.JitExecState,
+    aot_only: bool,
+) -> RunnerFastThunkCfg needs { port_guest_mem.GuestMemSys } {
+    let is_aot_only = aot_only || std.sync.Shared.with_mutex(h.meta) { mut m => m.aot_only }
+    provide { RunnerJitObsLive(st.share(), is_aot_only) } {
+        configure_runner_jit_obs_fast_thunks(h, is_aot_only)
+    }
+}
+
+priv fn sync_runner_jit_fast_thunks_for_burst(
+    h: RunnerHandle,
+    mut jslot: RunnerJitSlot,
+    teb: u64,
+    ft_total: u64,
+    active_sft_base: u64,
+) needs { port_guest_mem.GuestMemSys, RunnerJitObs } {
+    // Pick up a bank-0 static fast-thunk table captured by a late `LoadLibrary`
+    // (`load_aot_for_runner_modules`) after this thread created its `JitExecState`.
+    if jslot.ft.aot_only && jslot.ft.static_base == 0u64 && active_sft_base != 0u64 {
+        jslot.ft = configure_runner_jit_obs_fast_thunks(h, true)
+        jslot.fast_thunk_tls_mask_synced = 0u64
+    }
+    if !jslot.ft.enabled {
+        return
+    }
+    if jslot.ft.synced < ft_total {
+        let need_ft = jslot.ft.synced
+        let ft_delta: Vec<(u64, x86_jit.FastThunkKind)> = std.sync.Shared.with_mutex(h.meta) { mut m =>
+            if need_ft >= m.fast_thunk_entries.len() {
+                return Vec<(u64, x86_jit.FastThunkKind)>.new()
+            }
+            let out: Vec<(u64, x86_jit.FastThunkKind)> = Vec.with_capacity(m.fast_thunk_entries.len() - need_ft)
+            let i = need_ft
+            while i < m.fast_thunk_entries.len() {
+                out.push(m.fast_thunk_entries[i])
+                i += 1u64
+            }
+            out
+        }
+        for pair in ft_delta {
+            let _ = register_one_runner_fast_thunk(pair.0, pair.1, jslot.ft.aot_only, jslot.ft.static_addrs)
+            jslot.ft.synced += 1u64
+        }
+    }
+    let want_tls_mask: u64 = if teb != 0u64 && jslot.teb_tls_registered == teb {
+        std.sync.Shared.with(h.tls_alloc_mask_lo) { a => a.load(.Acquire) }
+    } else {
+        0u64
+    }
+    if want_tls_mask != jslot.fast_thunk_tls_mask_synced {
+        RunnerJitObs.set_fast_thunk_tls_mask(want_tls_mask)
+        jslot.fast_thunk_tls_mask_synced = want_tls_mask
+    }
 }
 
 priv fn make_runner_jit_state(
@@ -6024,7 +6184,7 @@ priv fn run_guest_call_jit(
         }
         let now_ns = std.sys.Clock.now()
         let cur_rsp = cpu.gpr[x86_cpu.GPR_RSP]
-        let (burst_cap, tripped, hook_delta, k32_total, crt_total, d3d_total, ft_total, kuser_refresh) = {
+        let (burst_cap, tripped, hook_delta, k32_total, crt_total, d3d_total, ft_total, active_sft_base, kuser_refresh) = {
             let os_tid = port_guest_mem.thr_self_id()
             let jtid = if os_tid == 0u64 { 1u64 } else { os_tid }
             std.sync.Shared.with_mutex(h.meta) { mut m =>
@@ -6058,7 +6218,8 @@ priv fn run_guest_call_jit(
                 } else {
                     .None
                 }
-                (cap, tr, delta, m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len(), m.fast_thunk_entries.len(), kr)
+                let sft_base = if m.fast_thunks_enabled { m.static_fast_thunk_code_base } else { 0u64 }
+                (cap, tr, delta, m.leaf_k32_thunks.len(), m.leaf_crt_thunks.len(), m.d3d12_thunks.len(), m.fast_thunk_entries.len(), sft_base, kr)
             }
         }
         if kuser_refresh is .Some((kva, bns)) {
@@ -6147,33 +6308,7 @@ priv fn run_guest_call_jit(
                 jslot.d3d12_synced += 1u64
             }
         }
-        if jslot.fast_thunks_enabled {
-            if jslot.fast_thunk_synced < ft_total {
-                let need_ft = jslot.fast_thunk_synced
-                let ft_delta: Vec<(u64, x86_jit.FastThunkKind)> = std.sync.Shared.with_mutex(h.meta) { mut m =>
-                    let out: Vec<(u64, x86_jit.FastThunkKind)> = Vec.with_capacity(m.fast_thunk_entries.len() - need_ft)
-                    let i = need_ft
-                    while i < m.fast_thunk_entries.len() {
-                        out.push(m.fast_thunk_entries[i])
-                        i += 1u64
-                    }
-                    out
-                }
-                for pair in ft_delta {
-                    RunnerJitObs.register_fast_thunk(pair.0, pair.1)
-                    jslot.fast_thunk_synced += 1u64
-                }
-            }
-            let want_tls_mask: u64 = if jslot.teb_tls_registered == teb {
-                std.sync.Shared.with(h.tls_alloc_mask_lo) { a => a.load(.Acquire) }
-            } else {
-                0u64
-            }
-            if want_tls_mask != jslot.fast_thunk_tls_mask_synced {
-                RunnerJitObs.set_fast_thunk_tls_mask(want_tls_mask)
-                jslot.fast_thunk_tls_mask_synced = want_tls_mask
-            }
-        }
+        sync_runner_jit_fast_thunks_for_burst(h, mut jslot, teb, ft_total, active_sft_base)
 
         if !entered {
             entered = true
@@ -7388,6 +7523,7 @@ priv fn make_empty_meta(
         fast_thunks_enabled: false
         guest_pid: 0u32
         fast_thunk_entries: []
+        static_fast_thunk_code_base: 0u64
         aot_enabled: false
         aot_only: false
         aot_mode: 0u8
@@ -7500,21 +7636,17 @@ priv fn run_main_guest_body(
             if aot_enabled {
                 jit_state.set_aot_table(handle.aot_table.share())
             }
-            let (ft_enabled, ft_synced) = if !aot_only {
-                configure_runner_jit_fast_thunks(handle, jit_state)
-            } else {
-                (false, 0u64)
-            }
+            let ft_cfg = configure_runner_jit_fast_thunks(handle, jit_state, aot_only)
             let jit_obs = jit_state.share()
             defer jit_obs.release()
             let jit_obs_arg = jit_obs.share()
             provide {
                 x86_jit_exec.JitRunnerLiveTrapped(move jit_state),
-                RunnerJitObsLive(move jit_obs_arg),
+                RunnerJitObsLive(move jit_obs_arg, aot_only),
             } {
                 match (try make_runner_jit_engine(handle, teb_va, 65536u64)) {
                     .Ok(eng) => {
-                        put_jit_engine(handle, move eng, ft_enabled, ft_synced)
+                        put_jit_engine(handle, move eng, move ft_cfg)
                         defer destroy_jit_engine(handle)
                         let run_res = execute_mapped_guest(handle, teb_va, stack_base, entry_va)
                         if verbose || meta_trace_gpu(handle) {
@@ -8251,10 +8383,7 @@ pub fn run_config(
     meta.aot_enabled = aot_enabled
     meta.aot_only = aot_only
     meta.aot_mode = aot_mode
-    meta.fast_thunks_enabled = match env.fast_thunks {
-        .Some(b) => b
-        .None => !verbose
-    }
+    meta.fast_thunks_enabled = resolve_fast_thunks_enabled(env.fast_thunks, verbose)
     meta.guest_pid = guest_pid
     meta.steam_app_id = match target_opt {
         .Some(t) => match t.manifest.steam_app_id {

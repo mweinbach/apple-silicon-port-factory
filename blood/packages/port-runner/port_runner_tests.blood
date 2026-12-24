@@ -1497,7 +1497,7 @@ test "static AOT v7 descriptor validates version, codegen_hash, module_name, pac
 
         // Hook at 0x2000 + 300 skips entry 1 (512B fallback span) without touching entry 0 (24B span).
         let hooks: [u64; 1] = [0x1_4000_2000u64 + 300u64]
-        let .Some(items) = try_read_static_aot_desc_blocks(desc, "demo.dll", key, 0u64, hooks) else {
+        let .Some(StaticAotDescBlocks { items, .. }) = try_read_static_aot_desc_blocks(desc, "demo.dll", key, 0u64, hooks) else {
             assert false
             return
         }
@@ -2104,10 +2104,11 @@ test "pinned static AOT v7 descriptor gates on STATIC_AOT_MOD_IS_PINNED with ent
         port_guest_mem.GuestMemSys.wr_u32(entries + 4u64, 0u32)
         port_guest_mem.GuestMemSys.wr_u32(entries + 8u64, f0)
 
-        let .Some(items) = try_read_static_aot_desc_blocks(desc, "pin.dll", key, 0x99u64, []) else {
+        let .Some(StaticAotDescBlocks { items, fast_thunk_code_base }) = try_read_static_aot_desc_blocks(desc, "pin.dll", key, 0x99u64, []) else {
             assert false
             return
         }
+        assert fast_thunk_code_base == 0u64
         assert items.len() == 1u64
         assert items[0].1.is_pinned
         assert items[0].1.host_addr == fake_code_base
@@ -2117,7 +2118,7 @@ test "pinned static AOT v7 descriptor gates on STATIC_AOT_MOD_IS_PINNED with ent
 
         // Clearing STATIC_AOT_MOD_IS_PINNED restores the 16-byte minimum so the 4-byte block is skipped.
         port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_FLAGS, 0u32)
-        let .Some(unpinned_items) = try_read_static_aot_desc_blocks(desc, "pin.dll", key, 0x99u64, []) else {
+        let .Some(StaticAotDescBlocks { items: unpinned_items, .. }) = try_read_static_aot_desc_blocks(desc, "pin.dll", key, 0x99u64, []) else {
             assert false
             return
         }
@@ -2615,7 +2616,7 @@ test "aot-opt and aot-lse2 CLI parsing, env resolution, candidate probing, and o
 
         assert try_read_static_aot_desc_blocks(desc, "optmod.dll", base_key, base_cg128[1], []).is_none()
         assert try_read_static_aot_desc_blocks(desc, "optmod.dll", opt_key, opt_cg128[1] ^ 1u64, []).is_none()
-        let .Some(m1_items) = try_read_static_aot_desc_blocks(desc, "optmod.dll", opt_key, opt_cg128[1], []) else {
+        let .Some(StaticAotDescBlocks { items: m1_items, .. }) = try_read_static_aot_desc_blocks(desc, "optmod.dll", opt_key, opt_cg128[1], []) else {
             assert false
             return
         }
@@ -3054,5 +3055,563 @@ test "ops-report --no-run --report-json matches unresolved list and excludes Win
         assert sjs.contains("\"modules_loaded\":0")
         assert sjs.contains("\"unresolved_count\":0")
         assert sjs.contains("\"unresolved_imports\":[]")
+    }
+}
+
+priv struct TestJitObsLog {
+    pid: u32 = 0u32
+    pid_calls: u64 = 0u64
+    qpc_freq: u64 = 0u64
+    qpc_freq_calls: u64 = 0u64
+    tls_mask: u64 = std.u64.MAX
+    tls_mask_calls: u64 = 0u64
+    jit_regs: Vec<(u64, x86_jit.FastThunkKind)> = []
+    static_regs: Vec<(u64, u64, x86_jit.FastThunkKind)> = []
+}
+
+priv fn release_test_jit_obs_log(move log: std.sync.Shared<std.sync.Mutex<TestJitObsLog>>) {
+    std.sync.Shared.release_mutex(move log)
+}
+
+priv layer TestJitObsRecorder(move log: std.sync.Shared<std.sync.Mutex<TestJitObsLog>>): RunnerJitObs {
+    defer release_test_jit_obs_log(move log)
+
+    fn take_hw_fault() -> Option<x86_jit_exec.JitHwFault> { .None }
+
+    fn set_fast_thunk_pid(pid: u32) {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.pid = pid
+            l.pid_calls += 1u64
+        }
+    }
+
+    fn set_fast_thunk_qpc_freq(freq: u64) {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.qpc_freq = freq
+            l.qpc_freq_calls += 1u64
+        }
+    }
+
+    fn set_fast_thunk_tls_mask(mask: u64) {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.tls_mask = mask
+            l.tls_mask_calls += 1u64
+        }
+    }
+
+    fn register_fast_thunk(guest_va: u64, kind: x86_jit.FastThunkKind) {
+        std.sync.Shared.with_mutex(log) { mut l => l.jit_regs.push((guest_va, kind)) }
+    }
+
+    fn register_static_fast_thunk(guest_va: u64, host_addr: u64, kind: x86_jit.FastThunkKind) {
+        std.sync.Shared.with_mutex(log) { mut l => l.static_regs.push((guest_va, host_addr, kind)) }
+    }
+}
+
+priv fn emit_test_pinned_aot_block(
+    rip: u64,
+    bank: x86_jit.PinnedStubBank,
+    mut dc: x86_exec.DecodeCache,
+    mut arena: x86_exec.JitArena,
+) -> (u64, u32, u32, u32) needs {
+    port_guest_mem.GuestMemSys,
+    std.r#test.Asserts,
+} fails {
+    x86_jit.JitError,
+} {
+    let opts = x86_aot_cache.runner_aot_jit_opts()
+    let sopts = x86_jit.StubCompileOptions {
+        mode: .Direct
+        guard_indirect_call: true
+        enable_ic: true
+        enable_ras: true
+    }
+    let insns = x86_jit.decode_guest_block(rip, opts.max_insns, 64u32, mut dc)?
+    let .Compiled(sb) = x86_jit.compile_block_outcome_with_stubs(insns.view_of(), opts, x86_jit.FLAG_ALL, sopts)? else {
+        assert false
+        return (0u64, 0u32, 0u32, 0u32)
+    }
+    let blk = move sb.block
+    let sites = move sb.stub_sites
+    let host = x86_jit.emit_block_with_pinned_stubs(mut blk, sites.view_of(), bank, mut arena)?
+    (host, blk.host_bytes, blk.insn_count, blk.guest_bytes)
+}
+
+test "static AOT v7 descriptor captures fast_thunk_code_base and aot-only wires PIC fast thunks with zero MAP_JIT" {
+    assert resolve_fast_thunks_enabled(.None, false)
+    assert !resolve_fast_thunks_enabled(.None, true)
+    assert resolve_fast_thunks_enabled(.Some(true), true)
+    assert !resolve_fast_thunks_enabled(.Some(false), false)
+    assert !resolve_fast_thunks_enabled(.Some(false), true)
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        OutputSink.Discard,
+    } {
+        let ps = host_page_bytes()
+        let desc_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let rw_bank0 = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        let bad_bank0 = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(desc_pg, ps)).is_ok()
+            let _ = (try port_guest_mem.vm_free(rw_bank0, ps)).is_ok()
+            let _ = (try port_guest_mem.vm_free(bad_bank0, ps)).is_ok()
+        }
+        port_guest_mem.zero(desc_pg, ps)?
+        port_guest_mem.zero(rw_bank0, ps)?
+        port_guest_mem.zero(bad_bank0, ps)?
+
+        // 1. Descriptor capture gating for `STATIC_AOT_MOD_HAS_FAST_THUNKS` + `code_len >= AOT_STUBS_BYTES`.
+        let desc = desc_pg
+        let entries = desc_pg + 0x200u64
+        let name_va = desc_pg + 0x400u64
+        write_bounded_cstr(name_va, "sft.dll", 64u64)
+        let base_a: u64 = 0xDEAD_4000_0000u64
+        let base_b: u64 = 0xDEAD_5000_0000u64
+        let key = aot_format.AotKey.new(
+            [0x11u64, 0x22u64],
+            0x1_4000_0000u64,
+            0x4000u64,
+            0x3333u64,
+            aot_format.KNOB_BIT_XMM_PIN,
+        )
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_MAGIC, factory_bundle.STATIC_AOT_DESC_MAGIC)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_VERSION, factory_bundle.STATIC_AOT_DESC_VERSION)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_KNOBS, key.knobs)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_BASE, key.image_base)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_SIZE, key.image_size)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_HASH0, key.image_hash[0])
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_IMAGE_HASH1, key.image_hash[1])
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_CODE_BASE, base_a)
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_CODE_LEN, aot_format.AOT_STUBS_BYTES.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_ENTER_OFF, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(
+            desc + SAOT_OFF_FLAGS,
+            factory_bundle.STATIC_AOT_MOD_IS_PINNED | factory_bundle.STATIC_AOT_MOD_HAS_FAST_THUNKS,
+        )
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_EMITTED_BLOCKS, 1u32)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_ENTRIES, entries)
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_MODULE_NAME, name_va)
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_LO, key.codegen_hash)
+        port_guest_mem.GuestMemSys.wr_u64(desc + factory_bundle.OFF_CODEGEN_HASH_HI, 0x77u64)
+        let f0 = (4u32 << factory_bundle.STATIC_AOT_ENTRY_GUEST_BYTES_SHIFT)
+            | (1u32 << factory_bundle.STATIC_AOT_ENTRY_INSNS_SHIFT)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 0u64, 0x1000u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 4u64, 0x80u32)
+        port_guest_mem.GuestMemSys.wr_u32(entries + 8u64, f0)
+
+        let .Some(r_ok) = try_read_static_aot_desc_blocks(desc, "sft.dll", key, 0x77u64, []) else {
+            assert false
+            return
+        }
+        assert r_ok.items.len() == 1u64
+        assert r_ok.fast_thunk_code_base == base_a
+
+        // `code_len < AOT_STUBS_BYTES` must not capture `code_base`.
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_CODE_LEN, (aot_format.AOT_STUBS_BYTES - 4u64).to_u32())
+        let .Some(r_short) = try_read_static_aot_desc_blocks(desc, "sft.dll", key, 0x77u64, []) else {
+            assert false
+            return
+        }
+        assert r_short.fast_thunk_code_base == 0u64
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_CODE_LEN, aot_format.AOT_STUBS_BYTES.to_u32())
+
+        // Unset `STATIC_AOT_MOD_HAS_FAST_THUNKS` or unset `STATIC_AOT_MOD_IS_PINNED` must not capture.
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_FLAGS, factory_bundle.STATIC_AOT_MOD_IS_PINNED)
+        let .Some(r_noflag) = try_read_static_aot_desc_blocks(desc, "sft.dll", key, 0x77u64, []) else {
+            assert false
+            return
+        }
+        assert r_noflag.fast_thunk_code_base == 0u64
+
+        port_guest_mem.GuestMemSys.wr_u32(desc + SAOT_OFF_FLAGS, factory_bundle.STATIC_AOT_MOD_HAS_FAST_THUNKS)
+        let .Some(r_unpinned) = try_read_static_aot_desc_blocks(desc, "sft.dll", key, 0x77u64, []) else {
+            assert false
+            return
+        }
+        assert r_unpinned.fast_thunk_code_base == 0u64
+        port_guest_mem.GuestMemSys.wr_u32(
+            desc + SAOT_OFF_FLAGS,
+            factory_bundle.STATIC_AOT_MOD_IS_PINNED | factory_bundle.STATIC_AOT_MOD_HAS_FAST_THUNKS,
+        )
+
+        // Unaligned `code_base` and all-blocks-filtered descriptors must not capture.
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_CODE_BASE, base_a + 2u64)
+        let .Some(r_unaligned) = try_read_static_aot_desc_blocks(desc, "sft.dll", key, 0x77u64, []) else {
+            assert false
+            return
+        }
+        assert r_unaligned.fast_thunk_code_base == 0u64
+        port_guest_mem.GuestMemSys.wr_u64(desc + SAOT_OFF_CODE_BASE, base_a)
+
+        let .Some(r_empty) = try_read_static_aot_desc_blocks(desc, "sft.dll", key, 0x77u64, [0x1_4000_1000u64]) else {
+            assert false
+            return
+        }
+        assert r_empty.items.is_empty() && r_empty.fast_thunk_code_base == 0u64
+
+        // Build an in-memory pinned bank 0 + PIC fast-thunk table at `+1024` (zero `MAP_JIT`).
+        let sb_img = x86_jit.emit_pinned_stub_bank_words(aot_format.BUILD_VBASE)?
+        let build_bank = x86_jit.PinnedStubBank.from_offsets(aot_format.BUILD_VBASE, sb_img.offs)
+        let ft_words = x86_jit.emit_static_fast_thunk_table_words(build_bank)
+        let ft_off_w = (x86_jit.STATIC_FAST_THUNK_BANK_OFF / 4u32).to_u64()
+        assert !ft_words.is_empty() && sb_img.words.len() <= ft_off_w
+        for wi in 0u64..sb_img.words.len() {
+            port_guest_mem.GuestMemSys.wr_u32(rw_bank0 + wi * 4u64, sb_img.words[wi])
+        }
+        for wi in 0u64..ft_words.len() {
+            port_guest_mem.GuestMemSys.wr_u32(
+                rw_bank0 + x86_jit.STATIC_FAST_THUNK_BANK_OFF.to_u64() + wi * 4u64,
+                ft_words[wi],
+            )
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("pr-sft-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(1_000_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 4u32, false, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+
+        // Only records when `added > 0`, and keeps the first recorded non-zero base.
+        assert !record_static_fast_thunk_code_base(h, base_a, 0u64)
+        assert std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base } == 0u64
+        assert record_static_fast_thunk_code_base(h, base_a, 2u64)
+        assert !record_static_fast_thunk_code_base(h, base_b, 5u64)
+        assert std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base } == base_a
+
+        let alias_va: u64 = 0xFFFF_8F00_0000_0010u64
+        let lazy_va: u64 = 0xFFFF_8F00_0000_0020u64
+        let raw_freq = port_guest_mem.cntfrq()
+        let exp_freq = if raw_freq == 0u64 { 1u64 } else { raw_freq }
+
+        // 2. `PORT_FAST_THUNKS=0` skips cleanly without dereferencing `static_fast_thunk_code_base` or allocating `MAP_JIT`.
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            m.aot_only = true
+            m.fast_thunks_enabled = false
+            m.guest_pid = 0x1337u32
+            m.static_fast_thunk_code_base = base_a
+            m.fast_thunk_entries = [(alias_va, .GetCurrentThreadId)]
+        }
+        let log_off = std.sync.Shared.new_mutex(TestJitObsLog {})
+        defer std.sync.Shared.release_mutex(move log_off)
+        provide { TestJitObsRecorder(std.sync.Shared.share(log_off)) } {
+            let cfg_off = configure_runner_jit_obs_fast_thunks(h, true)
+            assert !cfg_off.enabled && cfg_off.aot_only && cfg_off.registered_count == 0u64
+        }
+        std.sync.Shared.with_mutex(log_off) { mut l =>
+            assert l.jit_regs.is_empty() && l.static_regs.is_empty()
+            assert l.pid_calls == 0u64 && l.qpc_freq_calls == 0u64 && l.tls_mask_calls == 0u64
+        }
+        let st_off = make_runner_jit_state(true, 2048u32, false)
+        st_off.set_aot_only(true)
+        assert !configure_runner_jit_fast_thunks(h, st_off, true).enabled
+        let obs_off = st_off.share()
+        defer obs_off.release()
+        provide { x86_jit_exec.JitRunnerLiveTrapped(move st_off) } {
+            let eng_off = make_runner_jit_engine(h, 0u64, 64u64)?
+            defer { let _ = (try eng_off.destroy_jit()).is_ok() }
+            assert eng_off.jit.capacity_bytes() == 0u64 && eng_off.jit.slab_count() == 0u64
+        }
+
+        // 3. `aot_only` with `static_fast_thunk_code_base == 0` or invalid header skips cleanly without `MAP_JIT`.
+        std.sync.Shared.with_mutex(h.meta) { mut m =>
+            m.fast_thunks_enabled = true
+            m.static_fast_thunk_code_base = 0u64
+        }
+        let log_zero = std.sync.Shared.new_mutex(TestJitObsLog {})
+        defer std.sync.Shared.release_mutex(move log_zero)
+        provide { TestJitObsRecorder(std.sync.Shared.share(log_zero)) } {
+            let cfg_zero = configure_runner_jit_obs_fast_thunks(h, true)
+            assert !cfg_zero.enabled && cfg_zero.aot_only && cfg_zero.static_base == 0u64 && cfg_zero.registered_count == 0u64
+        }
+        std.sync.Shared.with_mutex(log_zero) { mut l =>
+            assert l.jit_regs.is_empty() && l.static_regs.is_empty()
+        }
+
+        std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base = bad_bank0 }
+        let log_bad = std.sync.Shared.new_mutex(TestJitObsLog {})
+        defer std.sync.Shared.release_mutex(move log_bad)
+        provide { TestJitObsRecorder(std.sync.Shared.share(log_bad)) } {
+            let cfg_bad = configure_runner_jit_obs_fast_thunks(h, true)
+            assert !cfg_bad.enabled && cfg_bad.aot_only && cfg_bad.static_base == bad_bank0 && cfg_bad.registered_count == 0u64
+        }
+        std.sync.Shared.with_mutex(log_bad) { mut l =>
+            assert l.jit_regs.is_empty() && l.static_regs.is_empty()
+        }
+
+        // 4. `aot_only` with valid `rw_bank0` registers 19 k32 + 7 ntdll + alias via `register_static_fast_thunk`
+        //    (zero `register_fast_thunk`, zero `MAP_JIT`, exact `#408` ntdll exclusions, pid/qpc_freq/tls_mask=0).
+        std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base = rw_bank0 }
+        let log_on = std.sync.Shared.new_mutex(TestJitObsLog {})
+        defer std.sync.Shared.release_mutex(move log_on)
+        provide { TestJitObsRecorder(std.sync.Shared.share(log_on)) } {
+            let cfg_on = configure_runner_jit_obs_fast_thunks(h, true)
+            assert cfg_on.enabled && cfg_on.aot_only && cfg_on.static_base == rw_bank0
+            assert cfg_on.synced == 1u64 && cfg_on.registered_count == 27u64
+        }
+        std.sync.Shared.with_mutex(log_on) { mut l =>
+            assert l.jit_regs.is_empty()
+            assert l.static_regs.len() == 27u64
+            assert l.pid == 0x1337u32 && l.pid_calls == 1u64
+            assert l.qpc_freq == exp_freq && l.qpc_freq_calls == 1u64
+            assert l.tls_mask == 0u64 && l.tls_mask_calls == 1u64
+            let k32_cnt: u64 = 0u64
+            let nt_cnt: u64 = 0u64
+            let alias_cnt: u64 = 0u64
+            let excl_enter = BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_ENTER_CRITSEC.to_u64() * BAND_STRIDE
+            let excl_leave = BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_LEAVE_CRITSEC.to_u64() * BAND_STRIDE
+            let excl_yield = BAND_NTDLL_BASE + win32_ntdll.EXP_NT_YIELD_EXECUTION.to_u64() * BAND_STRIDE
+            let excl_tick32 = BAND_KERNEL32_BASE + win32_kernel32.EXP_GET_TICK_COUNT.to_u64() * BAND_STRIDE
+            for rec in l.static_regs {
+                let gva = rec.0
+                let hva = rec.1
+                let kind = rec.2
+                assert gva != excl_enter && gva != excl_leave && gva != excl_yield && gva != excl_tick32
+                let want_hva = x86_jit.read_static_fast_thunk_addr(rw_bank0, kind)
+                assert want_hva != 0u64 && hva == want_hva
+                assert hva >= rw_bank0 + 1108u64 && hva < rw_bank0 + x86_jit.STATIC_FAST_THUNK_END_OFF.to_u64()
+                assert (hva & 3u64) == 0u64
+                if gva == alias_va {
+                    assert kind == .GetCurrentThreadId
+                    alias_cnt += 1u64
+                } else if band_slot(gva, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()).is_some() {
+                    k32_cnt += 1u64
+                } else if band_slot(gva, BAND_NTDLL_BASE, win32_ntdll.NTDLL_EXPORT_COUNT.to_u64()).is_some() {
+                    nt_cnt += 1u64
+                } else {
+                    assert false
+                }
+            }
+            assert k32_cnt == 19u64 && nt_cnt == 7u64 && alias_cnt == 1u64
+        }
+
+        // Real `JitExecState` in `aot_only` mode stays at zero `JitArena` / `MAP_JIT` allocation.
+        let st_rw = make_runner_jit_state(true, 2048u32, false)
+        st_rw.set_aot_only(true)
+        let ft_rw = configure_runner_jit_fast_thunks(h, st_rw, true)
+        assert ft_rw.enabled && ft_rw.aot_only && ft_rw.registered_count == 27u64 && ft_rw.synced == 1u64
+        let obs_rw = st_rw.share()
+        defer obs_rw.release()
+        let obs_rw_arg = obs_rw.share()
+        provide {
+            x86_jit_exec.JitRunnerLiveTrapped(move st_rw),
+            RunnerJitObsLive(move obs_rw_arg, true),
+        } {
+            let eng_rw = make_runner_jit_engine(h, 0u64, 64u64)?
+            defer { let _ = (try eng_rw.destroy_jit()).is_ok() }
+            // Defense-in-depth: `RunnerJitObsLive(..., true)` drops `MAP_JIT` `register_fast_thunk`.
+            RunnerJitObs.register_fast_thunk(lazy_va, .GetLastError)
+            assert eng_rw.jit.capacity_bytes() == 0u64 && eng_rw.jit.slab_count() == 0u64
+
+            // 5. Late `static_fast_thunk_code_base` capture, lazy `ft_delta`, and TLS mask sync.
+            std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base = 0u64 }
+            std.sync.Shared.with(h.tls_alloc_mask_lo) { a => a.store(1u64 << 3u64, .Release) }
+            let log_late = std.sync.Shared.new_mutex(TestJitObsLog {})
+            defer std.sync.Shared.release_mutex(move log_late)
+            provide { TestJitObsRecorder(std.sync.Shared.share(log_late)) } {
+                let late_ft = configure_runner_jit_obs_fast_thunks(h, true)
+                let slot = RunnerJitSlot {
+                    eng: x86_exec.ExecEngine.new()
+                    leaf_k32: Map.new()
+                    leaf_crt: Map.new()
+                    d3d12_thunks: Set.new()
+                    leaf_synced: 0u64
+                    leaf_crt_synced: 0u64
+                    d3d12_synced: 0u64
+                    last_decode_code_gen: 0u64
+                    teb_tls_registered: 0u64
+                    ft: move late_ft
+                    fast_thunk_tls_mask_synced: 0u64
+                }
+                defer { let _ = (try slot.eng.destroy_jit()).is_ok() }
+                sync_runner_jit_fast_thunks_for_burst(h, mut slot, 0x1000u64, 1u64, 0u64)
+                assert !slot.ft.enabled
+                std.sync.Shared.with_mutex(h.meta) { mut m => m.static_fast_thunk_code_base = rw_bank0 }
+                sync_runner_jit_fast_thunks_for_burst(h, mut slot, 0x1000u64, 1u64, rw_bank0)
+                assert slot.ft.enabled && slot.ft.synced == 1u64 && slot.ft.static_base == rw_bank0
+                std.sync.Shared.with_mutex(h.meta) { mut m => m.fast_thunk_entries.push((lazy_va, .GetLastError)) }
+                slot.teb_tls_registered = 0x1000u64
+                sync_runner_jit_fast_thunks_for_burst(h, mut slot, 0x1000u64, 2u64, rw_bank0)
+                assert slot.ft.synced == 2u64 && slot.fast_thunk_tls_mask_synced == (1u64 << 3u64)
+            }
+            std.sync.Shared.with_mutex(log_late) { mut l =>
+                assert l.jit_regs.is_empty()
+                assert l.static_regs.len() == 28u64
+                let last = l.static_regs[27u64]
+                assert last.0 == lazy_va
+                assert last.1 == x86_jit.read_static_fast_thunk_addr(rw_bank0, .GetLastError)
+                assert last.2 == .GetLastError
+                assert l.tls_mask == (1u64 << 3u64) && l.tls_mask_calls == 2u64
+            }
+        }
+
+        // 6. End-to-end execution via a separate RX slab simulating signed `libaot_*.dylib` bank 0
+        //    while keeping `eng.jit` strictly at zero `MAP_JIT` (`capacity_bytes() == 0`).
+        if x86_exec.jit_available() {
+            let saved_teb = port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_TEB)
+            let saved_err = port_guest_mem.GuestMemSys.tls_get(x86_exec.TLS_SLOT_LAST_ERROR)
+            let aot_arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+            let code_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+            let stack_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+            let teb_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+            let data_pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+            defer {
+                port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_TEB, saved_teb)
+                port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_LAST_ERROR, saved_err)
+                let _ = (try aot_arena.destroy()).is_ok()
+                let _ = (try port_guest_mem.vm_free(code_pg, ps)).is_ok()
+                let _ = (try port_guest_mem.vm_free(stack_pg, ps)).is_ok()
+                let _ = (try port_guest_mem.vm_free(teb_pg, ps)).is_ok()
+                let _ = (try port_guest_mem.vm_free(data_pg, ps)).is_ok()
+            }
+            port_guest_mem.zero(teb_pg, ps)?
+            port_guest_mem.zero(data_pg, ps)?
+            let rx_bank0 = aot_arena.build_a64(1024u64) { mut asm =>
+                for wi in 0u64..1024u64 {
+                    asm.emit(port_guest_mem.GuestMemSys.rd_u32(rw_bank0 + wi * 4u64))
+                }
+            }?
+            let rt_bank = x86_jit.PinnedStubBank.from_offsets(rx_bank0, sb_img.offs)
+            let caller_va = code_pg + 0x100u64
+            let cont_va = caller_va + 3u64
+            port_guest_mem.write_from(caller_va, [0x41u8, 0xFFu8, 0x11u8, 0xC3u8])?
+            let dc = x86_exec.DecodeCache.with_capacity(16u64)
+            let (hc, bc, ic, gc) = emit_test_pinned_aot_block(caller_va, rt_bank, mut dc, mut aot_arena)?
+            let (hr, br, ir, gr) = emit_test_pinned_aot_block(cont_va, rt_bank, mut dc, mut aot_arena)?
+            let tbl = x86_jit_exec.AotCodeTable.new()
+            tbl.set_pinned(true)
+            assert tbl.insert_batch([
+                (caller_va, x86_jit_exec.AotBlockEntry { host_addr: hc, chain_addr: hc, insn_count: ic, guest_bytes: gc, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: bc }),
+                (cont_va, x86_jit_exec.AotBlockEntry { host_addr: hr, chain_addr: hr, insn_count: ir, guest_bytes: gr, is_pinned: true, enter_addr: rt_bank.enter(), host_bytes: br }),
+            ]) == 2u64
+            let tbl_hold = tbl.share()
+            defer tbl_hold.release()
+
+            std.sync.Shared.with_mutex(h.meta) { mut m =>
+                m.static_fast_thunk_code_base = rx_bank0
+                m.fast_thunks_enabled = true
+                m.guest_pid = 0x1337u32
+                m.fast_thunk_entries = [(alias_va, .GetCurrentThreadId)]
+            }
+            let st_exec = make_runner_jit_state(true, 2048u32, false)
+            st_exec.set_aot_only(true)
+            st_exec.set_aot_table(move tbl)
+            assert configure_runner_jit_fast_thunks(h, st_exec, true).registered_count == 27u64
+            let obs_exec = st_exec.share()
+            defer obs_exec.release()
+            let obs_exec_arg = obs_exec.share()
+            provide {
+                x86_jit_exec.JitRunnerLiveTrapped(move st_exec),
+                RunnerJitObsLive(move obs_exec_arg, true),
+            } {
+                let eng = make_runner_jit_engine(h, teb_pg, 64u64)?
+                defer { let _ = (try eng.destroy_jit()).is_ok() }
+                let k32_pid = BAND_KERNEL32_BASE + win32_kernel32.EXP_GET_CURRENT_PROCESS_ID.to_u64() * BAND_STRIDE
+                let k32_tls = BAND_KERNEL32_BASE + win32_kernel32.EXP_TLS_GET_VALUE.to_u64() * BAND_STRIDE
+                let nt_srw = BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_TRY_ACQUIRE_SRW_EXCL.to_u64() * BAND_STRIDE
+                let nt_enter = BAND_NTDLL_BASE + win32_ntdll.EXP_RTL_ENTER_CRITSEC.to_u64() * BAND_STRIDE
+                for va in [k32_pid, k32_tls, nt_srw, nt_enter] {
+                    assert eng.hooks.is_host_target(va)
+                }
+                if !eng.hooks.is_host_target(alias_va) {
+                    let _ = eng.hooks.register(alias_va, "thunk", "ft", x86_exec.HOOK_FLAG_NONE)?
+                }
+                let iat_va = data_pg
+                let srw_va = data_pg + 0x20u64
+                let rsp_top = stack_pg + ps - 0x100u64
+                port_guest_mem.wr_u64(teb_pg + 0x48u64, 0x55u64)?
+                port_guest_mem.wr_u64(teb_pg + 0x1480u64 + 3u64 * 8u64, 0xCAFE_1234_5678u64)?
+                port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_TEB, teb_pg)
+                port_guest_mem.GuestMemSys.tls_set(x86_exec.TLS_SLOT_LAST_ERROR, 0u64)
+                let host_calls: u64 = 0u64
+                let cpu = x86_cpu.Cpu.new()
+
+                // `kernel32!GetCurrentProcessId` uses configured `guest_pid` inline.
+                port_guest_mem.wr_u64(iat_va, k32_pid)?
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.jx.teb = teb_pg
+                assert eng.call_guest_jit(mut cpu, caller_va, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, iat_va), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? is .Returned { rax: 0x1337u64, .. }
+                assert host_calls == 0u64
+
+                // `ntdll!RtlTryAcquireSRWLockExclusive` runs inline.
+                port_guest_mem.wr_u64(iat_va, nt_srw)?
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.jx.teb = teb_pg
+                assert eng.call_guest_jit(mut cpu, caller_va, x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, iat_va), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? is .Returned { rax: 1u64, .. }
+                assert host_calls == 0u64
+
+                // `meta.fast_thunk_entries` alias runs inline.
+                port_guest_mem.wr_u64(iat_va, alias_va)?
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.jx.teb = teb_pg
+                assert eng.call_guest_jit(mut cpu, caller_va, x86_exec.GuestArgs.regs(0u64, 0u64, 0u64, iat_va), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? is .Returned { rax: 0x55u64, .. }
+                assert host_calls == 0u64
+
+                // Excluded `ntdll!RtlEnterCriticalSection` must bail to host.
+                port_guest_mem.wr_u64(iat_va, nt_enter)?
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.jx.teb = teb_pg
+                assert eng.call_guest_jit(mut cpu, caller_va, x86_exec.GuestArgs.regs(srw_va, 0u64, 0u64, iat_va), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? is .Returned { rax: 0u64, .. }
+                assert host_calls == 1u64
+
+                // `kernel32!TlsGetValue` bails to host while `tls_mask == 0`, then runs inline once synced.
+                port_guest_mem.wr_u64(iat_va, k32_tls)?
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.jx.teb = teb_pg
+                assert eng.call_guest_jit(mut cpu, caller_va, x86_exec.GuestArgs.regs(3u64, 0u64, 0u64, iat_va), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0xBEEFu64 }
+                }? is .Returned { rax: 0xBEEFu64, .. }
+                assert host_calls == 2u64
+
+                RunnerJitObs.set_fast_thunk_tls_mask(1u64 << 3u64)
+                cpu.reset()
+                cpu.write_gpr(.RSP, rsp_top)
+                cpu.jx.teb = teb_pg
+                assert eng.call_guest_jit(mut cpu, caller_va, x86_exec.GuestArgs.regs(3u64, 0u64, 0u64, iat_va), 64u64) { _c, mut _u =>
+                    host_calls += 1u64
+                    .Return { rax: 0u64 }
+                }? is .Returned { rax: 0xCAFE_1234_5678u64, .. }
+                assert host_calls == 2u64
+                assert eng.jit.capacity_bytes() == 0u64 && eng.jit.slab_count() == 0u64
+            }
+        }
     }
 }
