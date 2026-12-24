@@ -1,0 +1,1099 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit test suites in crates/win32-rt/src/kernel32/{heap_ext,lang94,sysinfo,threadpool}.rs,
+// crates/win32-rt/src/kernel32/sysinfo/{identity,pressure}.rs,
+// crates/win32-rt/src/kernel32/threadpool/{cleanup,objects,scheduler}.rs, and
+// crates/win32-rt/src/kernel32/file/transactions.rs.
+// Copyright the Wine project authors, ReactOS, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit and integration tests for `win32_kernel32_e` (`kernel32.dll`, slot `0x24`):
+/// registry/dispatch contract, `heap_ext`, `lang94`, `file/transactions`,
+/// `sysinfo`, `threadpool`, unaligned guest buffers, fail-closed `.Unavailable`
+/// behavior, mock host delegation, and idempotent `Kernel32EState.destroy()`.
+namespace win32_kernel32_e
+
+priv const TEST_BUF_BYTES: u64 = 32_768u64
+priv const MOCK_HEAP_OK: u64 = 0x0010_0000u64
+priv const MOCK_HEAP_EMPTY: u64 = 0x0010_0100u64
+priv const MOCK_FILE_HANDLE: u64 = 0x0020_0004u64
+priv const MOCK_PIPE_IN: u64 = 0x0020_0104u64
+priv const MOCK_PIPE_OUT: u64 = 0x0020_0108u64
+priv const MOCK_PIPE_OVL: u64 = 0x0020_010Cu64
+priv const MOCK_PIPE_NOACCESS: u64 = 0x0020_0110u64
+priv const MOCK_EVENT_A: u64 = 0x0030_0004u64
+priv const MOCK_EVENT_LOW: u64 = 0x0030_0008u64
+priv const MOCK_EVENT_HIGH: u64 = 0x0030_000Cu64
+priv const MOCK_WAIT_SIGNALED: u64 = 0x0030_0010u64
+priv const MOCK_WAIT_PENDING: u64 = 0x0030_0014u64
+priv const MOCK_MUTEX_OK: u64 = 0x0040_0004u64
+priv const MOCK_SEM_OK: u64 = 0x0040_0008u64
+priv const MOCK_MOD_OK: u64 = 0x0001_4000_0000u64
+priv const MOCK_POOL_OK: u64 = 0x0050_0004u64
+priv const MOCK_GROUP_OK: u64 = 0x0050_0008u64
+priv const MOCK_TIMER_OK: u64 = 0x0050_000Cu64
+priv const MOCK_CB_OK: u64 = 0x0001_4000_1000u64
+priv const MOCK_ICON_OK: u64 = 0x0060_0004u64
+priv const MOCK_MENU_OK: u64 = 0x0060_0008u64
+priv const MOCK_PAL_OK: u64 = 0x0060_000Cu64
+priv const MOCK_HWND_OK: u64 = 0x0060_0010u64
+priv const MOCK_CURSOR_ARROW: u64 = 0x0060_0014u64
+priv const MOCK_CURSOR_CUSTOM: u64 = 0x0060_0018u64
+priv const MOCK_HDC_OK: u64 = 0x0060_001Cu64
+
+priv fn t_make_font(w: i32, h: i32, name: str) -> ConsoleFontSpec {
+    let face: [u16; 32] = [0u16; 32]
+    let units = str_to_u16(name)
+    let n = min_u64(units.len(), 31u64)
+    for i in 0u64..n {
+        face[i] = units[i]
+    }
+    ConsoleFontSpec {
+        cell_w: w
+        cell_h: h
+        family: 48u32
+        weight: 400u32
+        face
+    }
+}
+
+priv fn t_write_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if data.len() > 0u64 {
+        port_guest_mem.GuestMemSys.write_from(va, data, data.len())
+    }
+}
+
+priv fn t_write_ascii(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    t_write_bytes(va, b.view_of())
+}
+
+priv fn t_write_wide(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(s)
+    t_write_bytes(va, b.view_of())
+}
+
+priv fn t_read_ascii_z(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..max_len {
+        let ch = port_guest_mem.GuestMemSys.rd_u8(va + i)
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+    }
+    match (try b.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn t_read_wide_z(va: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..max_units {
+        let u = port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)
+        if u == 0u16 { break }
+        if u < 0x80u16 {
+            b.push_byte(u.to_u8())
+        } else {
+            b.push_byte(63u8)
+        }
+    }
+    match (try b.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn t_write_rect(va: u64, l: i32, t: i32, r: i32, b: i32) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u16(va, (l & 0xFFFFi32).to_u16())
+    let _ = wr_u16(va + 2u64, (t & 0xFFFFi32).to_u16())
+    let _ = wr_u16(va + 4u64, (r & 0xFFFFi32).to_u16())
+    let _ = wr_u16(va + 6u64, (b & 0xFFFFi32).to_u16())
+}
+
+/// Deterministic test-only `Kernel32EHost` layer covering every hook.
+priv layer MockK32Host: Kernel32EHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn vm_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn vm_free(_addr: u64, _bytes: u64) -> bool { false }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+
+    fn current_process_id() -> u32 { 4242u32 }
+    fn current_thread_id() -> u32 { 77u32 }
+    fn local_process_query(process_handle: u64) -> Result<(), u32> {
+        if process_handle == CURRENT_PROCESS_HANDLE || process_handle == 0x1111u64 {
+            .Ok(())
+        } else {
+            .Err(ERROR_INVALID_HANDLE)
+        }
+    }
+    fn thread_id_from_handle(thread_handle: u64) -> u32 {
+        if thread_handle == CURRENT_THREAD_HANDLE { return 77u32 }
+        if thread_handle == 0x2222u64 { return 88u32 }
+        0u32
+    }
+    fn on_affinity_changed() {}
+    fn module_image_path() -> str { "C:\\Games\\Demo\\demo.exe" }
+    fn computer_name() -> str { "DEVBOX01" }
+    fn host_hw_model() -> str { "Mac16,1" }
+    fn is_ios_host() -> bool { false }
+    fn now_monotonic_ns() -> u64 { 1_000_000_000u64 }
+    fn now_filetime() -> u64 { 133_500_000_000_000_000u64 }
+    fn cpu_topology() -> Option<CpuTopology> {
+        .Some(CpuTopology {
+            guest_logical: 4u32
+            guest_p_cores: 2u32
+            guest_e_cores: 2u32
+            cache_line_bytes: 64u32
+            l2_bytes: 8_388_608u32
+            active_mask: 0xFu64
+        })
+    }
+    fn memory_status() -> Option<MemoryStatusInfo> {
+        .Some(MemoryStatusInfo {
+            raw_total_phys: 8_589_934_592u64
+            reported_total_phys: 8_589_934_592u64
+            floored: false
+            has_available: true
+            avail_phys: 4_294_967_296u64
+            process_limited: false
+            phys_footprint: 1_073_741_824u64
+        })
+    }
+    fn system_directory() -> str { "C:\\Windows\\system32" }
+
+    fn reg_set_hklm_sz(_subkey: str, _value_name: str, _units: [u16]) -> u32 { ERROR_SUCCESS }
+    fn reg_get_hklm_dword(_subkey: str, value_name: str) -> Option<u32> {
+        if value_name == "LowMemoryThreshold" { return .Some(64u32) }
+        if value_name == "HighMemoryThreshold" { return .Some(192u32) }
+        .None
+    }
+    fn reg_get_hklm_sz(_subkey: str, value_name: str) -> Option<str> {
+        if value_name == "ACP" { return .Some("932") }
+        if value_name == "932" { return .Some("E000-E00F") }
+        .None
+    }
+
+    fn rtl_create_tag_heap(heap: u64, _flags: u32, _prefix_va: u64, _names_va: u64) -> Option<u32> {
+        if heap == MOCK_HEAP_OK { return .Some(7u32) }
+        if heap == MOCK_HEAP_EMPTY { return .Some(0u32) }
+        .Some(0u32)
+    }
+    fn rtl_query_tag_heap(heap: u64, _flags: u32, tag_index: u16, _reset: u8, info_va: u64) -> Option<u64> {
+        if heap == MOCK_HEAP_OK && tag_index == 7u16 { return .Some(info_va + 0x10u64) }
+        .Some(0u64)
+    }
+    fn is_valid_heap(heap: u64) -> bool {
+        heap == MOCK_HEAP_OK || heap == MOCK_HEAP_EMPTY
+    }
+    fn sortkey_file_size() -> Option<i64> { .Some(131_072i64) }
+    fn nls_section_size(section_type: u32) -> Result<i64, i32> {
+        if section_type == 10u32 { return .Ok(65_536i64) }
+        if section_type == 9u32 { return .Ok(131_072i64) }
+        .Err(STATUS_NOT_SUPPORTED)
+    }
+    fn nt_open_data_file(_nt_path_units: [u16]) -> OpenDataFileResult {
+        OpenDataFileResult { status: STATUS_SUCCESS, handle: 0x7770u64 }
+    }
+    fn nt_query_supported_architectures() -> Option<SupportedArchResult> {
+        // AMD64 (0x8664): user + kernel enabled; I386 (0x014C): user + wow64
+        let list: Vec<u32> = [
+            0x8664u32 | (1u32 << 16) | (1u32 << 17),
+            0x014Cu32 | (1u32 << 17) | (1u32 << 20),
+            0u32,
+        ]
+        .Some(SupportedArchResult { status: STATUS_SUCCESS, machines: move list })
+    }
+    fn nt_query_process_execute_flags(process_handle: u64) -> Option<Result<u32, i32>> {
+        if process_handle == CURRENT_PROCESS_HANDLE {
+            // MEM_EXECUTE_OPTION_DISABLE (1) | PERMANENT (8)
+            return .Some(.Ok(0x9u32))
+        }
+        .Some(.Err(STATUS_INVALID_HANDLE))
+    }
+    fn ntstatus_to_dos_error(status: i32) -> u32 { default_ntstatus_to_win32(status) }
+
+    fn file_create(
+        _wide: bool,
+        _name_va: u64,
+        _access: u32,
+        _share: u32,
+        _sec_va: u64,
+        _disposition: u32,
+        _flags: u32,
+        _template: u64,
+    ) -> Option<u64> { .Some(0x5550u64) }
+    fn file_create_dir(_wide: bool, _name_va: u64, _sec_va: u64) -> Option<i32> { .Some(WIN32_TRUE) }
+    fn file_remove_dir(_wide: bool, _name_va: u64) -> Option<i32> { .Some(WIN32_TRUE) }
+    fn file_delete(_wide: bool, _name_va: u64) -> Option<i32> { .Some(WIN32_TRUE) }
+    fn file_create_hard_link(_wide: bool, _new_va: u64, _existing_va: u64, _sec_va: u64) -> Option<i32> { .Some(WIN32_TRUE) }
+    fn file_move_with_progress(
+        _wide: bool,
+        _src_va: u64,
+        _dst_va: u64,
+        _progress_va: u64,
+        _data_va: u64,
+        _flags: u32,
+    ) -> Option<i32> { .Some(WIN32_TRUE) }
+    fn file_find_first_ex(
+        _wide: bool,
+        _name_va: u64,
+        _level: u32,
+        _out_va: u64,
+        _op: u32,
+        _filter_va: u64,
+        _flags: u32,
+    ) -> Option<u64> { .Some(0x5554u64) }
+    fn file_get_attributes_ex(_wide: bool, _name_va: u64, _level: u32, _out_va: u64) -> Option<i32> { .Some(WIN32_TRUE) }
+
+    fn close_handle(_handle: u64) -> bool { true }
+    fn duplicate_handle(handle: u64, _access: u32, _inherit: bool, _options: u32) -> Option<u64> {
+        if handle == 0u64 { return .None }
+        .Some(handle | 0x8000u64)
+    }
+    fn create_event(_manual_reset: bool, _initial_state: bool, nt_name: str) -> Option<u64> {
+        if nt_name == "\\KernelObjects\\LowMemoryCondition" { return .Some(MOCK_EVENT_LOW) }
+        if nt_name == "\\KernelObjects\\HighMemoryCondition" { return .Some(MOCK_EVENT_HIGH) }
+        .Some(MOCK_EVENT_A)
+    }
+    fn set_event(handle: u64) -> bool { handle != 0u64 }
+    fn reset_event(handle: u64) -> bool { handle != 0u64 }
+    fn event_has_open_handles(handle: u64) -> bool {
+        handle == MOCK_EVENT_LOW || handle == MOCK_EVENT_HIGH
+    }
+    fn is_event_handle(handle: u64) -> bool {
+        handle == MOCK_EVENT_A || handle == MOCK_EVENT_LOW || handle == MOCK_EVENT_HIGH
+    }
+    fn is_waitable_handle(handle: u64) -> bool {
+        handle == MOCK_WAIT_SIGNALED || handle == MOCK_WAIT_PENDING || handle == MOCK_EVENT_A
+    }
+    fn poll_waitable(handle: u64) -> WaitPollStatus {
+        if handle == MOCK_WAIT_SIGNALED { return .Signaled }
+        if handle == MOCK_WAIT_PENDING { return .Pending }
+        .Failed
+    }
+    fn create_mutex() -> Option<u64> { .Some(MOCK_MUTEX_OK) }
+    fn wait_mutex(handle: u64) -> bool { handle == MOCK_MUTEX_OK || handle == (MOCK_MUTEX_OK | 0x8000u64) }
+    fn release_mutex(handle: u64) -> bool { handle == MOCK_MUTEX_OK || handle == (MOCK_MUTEX_OK | 0x8000u64) }
+    fn release_semaphore(handle: u64, count: i32) -> bool { handle == MOCK_SEM_OK && count > 0i32 }
+    fn leave_critical_section(_cs_va: u64) {}
+    fn add_ref_module(base: u64) -> bool { base == MOCK_MOD_OK }
+    fn free_library(_base: u64) {}
+    fn pipe_endpoint_info(handle: u64) -> Option<PipeEndpointInfo> {
+        if handle == MOCK_PIPE_IN {
+            return .Some(PipeEndpointInfo { is_pipe: true, overlapped: false, access: 0x0012_0089u32 })
+        }
+        if handle == MOCK_PIPE_OUT {
+            return .Some(PipeEndpointInfo { is_pipe: true, overlapped: false, access: 0x0012_0116u32 })
+        }
+        if handle == MOCK_PIPE_OVL {
+            return .Some(PipeEndpointInfo { is_pipe: true, overlapped: true, access: 0x001F_01FFu32 })
+        }
+        if handle == MOCK_PIPE_NOACCESS {
+            return .Some(PipeEndpointInfo { is_pipe: true, overlapped: false, access: 0u32 })
+        }
+        .None
+    }
+
+    fn is_callable(va: u64) -> bool { va == MOCK_CB_OK }
+    fn call_guest6(
+        fn_va: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+    ) -> u64 fails { HostWin32Error } {
+        if fn_va == MOCK_CB_OK { return 1u64 }
+        fail HostWin32Error { code: ERROR_INVALID_PARAMETER }
+    }
+    fn tp_is_valid_pool(pool: u64) -> bool { pool == MOCK_POOL_OK }
+    fn tp_is_valid_cleanup_group(group: u64) -> bool { group == MOCK_GROUP_OK }
+    fn tp_pool_may_run_long(_pool: u64) -> i32 { STATUS_SUCCESS }
+    fn tp_default_stack_sizes() -> Option<(u64, u64)> { .Some((1_048_576u64, 65_536u64)) }
+    fn tp_set_timer_ex(timer: u64, _has_due: bool, _due_ft: u64, _period: u32, _window: u32) -> Option<bool> {
+        if timer == MOCK_TIMER_OK { return .Some(true) }
+        .None
+    }
+    fn tp_bind_io(file_handle: u64, _tp_io_handle: u64) -> Result<(), u32> {
+        if file_handle == MOCK_FILE_HANDLE { return .Ok(()) }
+        .Err(ERROR_INVALID_HANDLE)
+    }
+    fn tp_unbind_io(_file_handle: u64, _tp_io_handle: u64) {}
+    fn tp_register_group_io(_group: u64, _tp_io_handle: u64, _ctx: u64, _cancel_cb: u64) {}
+    fn tp_unregister_group_io(group: u64, _tp_io_handle: u64) -> bool { group == MOCK_GROUP_OK }
+
+    fn console_std_input_handle() -> Option<u64> { .None }
+    fn console_lookup_external_handle(_handle: u64) -> Option<ExternalConsoleInfo> { .None }
+    fn console_open_external_device(
+        _session_gen: u64,
+        _is_input: bool,
+        _access: u32,
+        _handle_flags: u32,
+        _screen_id: u32,
+    ) -> Option<Result<u64, u32>> { .None }
+    fn console_generate_ctrl_event(_event: u32, _group_id: u32) {}
+    fn console_signal_input_ready(_signaled: bool) {}
+    fn console_poll_host_input() -> Vec<u8> { Vec.new() }
+    fn decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> {
+        if cp == 932u32 && bytes.len() == 2u64 && bytes[0] == 0xF0u8 && bytes[1] == 0x40u8 {
+            return .Ok([0xE000u16])
+        }
+        default_decode_cp(cp, bytes, strict)
+    }
+    fn encode_cp(cp: u32, units: [u16]) -> Result<EncodedCp, u32> { default_encode_cp(cp, units) }
+    fn is_dbcs_lead_byte(cp: u32, byte: u8) -> bool { cp == 932u32 && byte == 0x82u8 }
+    fn icu_east_asian_width(codepoint: u32) -> Option<i32> {
+        if codepoint == 0x4E2Du32 { return .Some(5i32) } // U_EA_WIDE
+        .None
+    }
+
+    fn measure_stock_font(stock_index: i32) -> Option<ConsoleFontSpec> {
+        if stock_index == 16i32 { return .Some(t_make_font(8i32, 16i32, "Fixedsys")) }
+        if stock_index == 10i32 { return .Some(t_make_font(12i32, 24i32, "Terminal")) }
+        .None
+    }
+    fn user_is_valid_icon(hicon: u64) -> bool { hicon == MOCK_ICON_OK }
+    fn user_get_keyboard_layout_name() -> Option<str> { .Some("00000409") }
+    fn user_get_mouse_buttons() -> Option<u32> { .Some(3u32) }
+    fn user_create_console_menu(_close_disabled: bool) -> u64 { MOCK_MENU_OK }
+    fn user_destroy_menu(_hmenu: u64) {}
+    fn user_set_menu_close_disabled(_hmenu: u64, _disabled: bool) {}
+    fn gdi_get_palette_entries(hpal: u64) -> Vec<u32> {
+        if hpal != MOCK_PAL_OK { return Vec.new() }
+        let out: Vec<u32> = Vec.with_capacity(16u64)
+        for i in 0u32..16u32 {
+            out.push(0x0010_0000u32 * i)
+        }
+        out
+    }
+    fn user_is_window(hwnd: u64) -> bool { hwnd == MOCK_HWND_OK }
+    fn user_load_arrow_cursor() -> u64 { MOCK_CURSOR_ARROW }
+    fn user_register_console_class(_wndproc_va: u64, _cursor: u64) -> bool { true }
+    fn user_create_console_window(_title_units: [u16], _w: i32, _h: i32) -> u64 { MOCK_HWND_OK }
+    fn user_destroy_window(_hwnd: u64) {}
+    fn user_get_client_rect(_hwnd: u64) -> Option<RectI32> {
+        .Some(RectI32 { left: 0i32, top: 0i32, right: 640i32, bottom: 480i32 })
+    }
+    fn user_set_window_size(_hwnd: u64, _w: i32, _h: i32) {}
+    fn user_invalidate_rect(_hwnd: u64) {}
+    fn user_post_setcursor(_hwnd: u64) {}
+    fn user_get_dc(_hwnd: u64) -> u64 { MOCK_HDC_OK }
+    fn user_release_dc(_hwnd: u64, _hdc: u64) {}
+    fn user_begin_paint(_hwnd: u64, _ps_va: u64) -> Option<PaintBeginInfo> {
+        .Some(PaintBeginInfo {
+            hdc: MOCK_HDC_OK
+            rc_paint: RectI32 { left: 0i32, top: 0i32, right: 4i32, bottom: 4i32 }
+        })
+    }
+    fn user_end_paint(_hwnd: u64, _ps_va: u64) {}
+    fn user_def_window_proc(_hwnd: u64, msg: u32, _wparam: u64, _lparam: u64) -> u64 {
+        if msg == 0x0084u32 { return 1u64 } // HTCLIENT
+        0xDEADu64
+    }
+    fn user_get_cursor_pos() -> Option<PointI32> { .Some(PointI32 { x: 10i32, y: 10i32 }) }
+    fn user_window_from_point(_x: i32, _y: i32) -> u64 { MOCK_HWND_OK }
+    fn user_set_cursor(_hcursor: u64) {}
+    fn gdi_ensure_window_bitmap(_hdc: u64, _w: i32, _h: i32) {}
+    fn gdi_set_dibits_to_device(
+        _hdc: u64,
+        _x_dest: i32,
+        _y_dest: i32,
+        _dw_width: u32,
+        dw_height: u32,
+        _x_src: i32,
+        _y_src: i32,
+        _start_scan: u32,
+        _scan_lines: u32,
+        _bits_va: u64,
+        _bmi: [u8],
+        _usage: u32,
+    ) -> i32 { dw_height.cast_signed() }
+}
+
+priv layer MockBadMemThreshHost: Kernel32EHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn vm_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn vm_free(_addr: u64, _bytes: u64) -> bool { false }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn current_process_id() -> u32 { 1u32 }
+    fn current_thread_id() -> u32 { 1u32 }
+    fn local_process_query(p: u64) -> Result<(), u32> {
+        if p == CURRENT_PROCESS_HANDLE { .Ok(()) } else { .Err(ERROR_INVALID_HANDLE) }
+    }
+    fn thread_id_from_handle(_t: u64) -> u32 { 1u32 }
+    fn on_affinity_changed() {}
+    fn module_image_path() -> str { "" }
+    fn computer_name() -> str { DEFAULT_COMPUTER_NAME }
+    fn host_hw_model() -> str { "Apple Silicon" }
+    fn is_ios_host() -> bool { false }
+    fn now_monotonic_ns() -> u64 { 0u64 }
+    fn now_filetime() -> u64 { 0u64 }
+    fn cpu_topology() -> Option<CpuTopology> { .None }
+    fn memory_status() -> Option<MemoryStatusInfo> {
+        .Some(MemoryStatusInfo {
+            raw_total_phys: 4_294_967_296u64
+            reported_total_phys: 4_294_967_296u64
+            floored: false
+            has_available: true
+            avail_phys: 32_000_000u64
+            process_limited: true
+            phys_footprint: 2_147_483_648u64
+        })
+    }
+    fn system_directory() -> str { SYSTEM_DIR }
+    fn reg_set_hklm_sz(_s: str, _v: str, _u: [u16]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_get_hklm_dword(_s: str, v: str) -> Option<u32> {
+        if v == "LowMemoryThreshold" { return .Some(300u32) }
+        if v == "HighMemoryThreshold" { return .Some(100u32) }
+        .None
+    }
+    fn reg_get_hklm_sz(_s: str, _v: str) -> Option<str> { .None }
+    fn rtl_create_tag_heap(_h: u64, _f: u32, _p: u64, _n: u64) -> Option<u32> { .None }
+    fn rtl_query_tag_heap(_h: u64, _f: u32, _i: u16, _r: u8, _o: u64) -> Option<u64> { .None }
+    fn is_valid_heap(_h: u64) -> bool { false }
+    fn sortkey_file_size() -> Option<i64> { .None }
+    fn nls_section_size(_t: u32) -> Result<i64, i32> { .Err(STATUS_NOT_SUPPORTED) }
+    fn nt_open_data_file(_u: [u16]) -> OpenDataFileResult { OpenDataFileResult { status: STATUS_NOT_SUPPORTED, handle: 0u64 } }
+    fn nt_query_supported_architectures() -> Option<SupportedArchResult> { .None }
+    fn nt_query_process_execute_flags(_p: u64) -> Option<Result<u32, i32>> { .None }
+    fn ntstatus_to_dos_error(s: i32) -> u32 { default_ntstatus_to_win32(s) }
+    fn file_create(_w: bool, _n: u64, _a: u32, _s: u32, _sec: u64, _d: u32, _f: u32, _t: u64) -> Option<u64> { .None }
+    fn file_create_dir(_w: bool, _n: u64, _sec: u64) -> Option<i32> { .None }
+    fn file_remove_dir(_w: bool, _n: u64) -> Option<i32> { .None }
+    fn file_delete(_w: bool, _n: u64) -> Option<i32> { .None }
+    fn file_create_hard_link(_w: bool, _n: u64, _e: u64, _sec: u64) -> Option<i32> { .None }
+    fn file_move_with_progress(_w: bool, _s: u64, _d: u64, _p: u64, _da: u64, _f: u32) -> Option<i32> { .None }
+    fn file_find_first_ex(_w: bool, _n: u64, _l: u32, _o: u64, _op: u32, _fi: u64, _fl: u32) -> Option<u64> { .None }
+    fn file_get_attributes_ex(_w: bool, _n: u64, _l: u32, _o: u64) -> Option<i32> { .None }
+    fn close_handle(_h: u64) -> bool { false }
+    fn duplicate_handle(_h: u64, _a: u32, _i: bool, _o: u32) -> Option<u64> { .None }
+    fn create_event(_m: bool, _i: bool, _n: str) -> Option<u64> { .None }
+    fn set_event(_h: u64) -> bool { false }
+    fn reset_event(_h: u64) -> bool { false }
+    fn event_has_open_handles(_h: u64) -> bool { false }
+    fn is_event_handle(_h: u64) -> bool { false }
+    fn is_waitable_handle(_h: u64) -> bool { false }
+    fn poll_waitable(_h: u64) -> WaitPollStatus { .Failed }
+    fn create_mutex() -> Option<u64> { .None }
+    fn wait_mutex(_h: u64) -> bool { false }
+    fn release_mutex(_h: u64) -> bool { false }
+    fn release_semaphore(_h: u64, _c: i32) -> bool { false }
+    fn leave_critical_section(_c: u64) {}
+    fn add_ref_module(_b: u64) -> bool { false }
+    fn free_library(_b: u64) {}
+    fn pipe_endpoint_info(_h: u64) -> Option<PipeEndpointInfo> { .None }
+    fn is_callable(_v: u64) -> bool { false }
+    fn call_guest6(_f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn tp_is_valid_pool(_p: u64) -> bool { false }
+    fn tp_is_valid_cleanup_group(_g: u64) -> bool { false }
+    fn tp_pool_may_run_long(_p: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn tp_default_stack_sizes() -> Option<(u64, u64)> { .None }
+    fn tp_set_timer_ex(_t: u64, _h: bool, _d: u64, _p: u32, _w: u32) -> Option<bool> { .None }
+    fn tp_bind_io(_f: u64, _t: u64) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn tp_unbind_io(_f: u64, _t: u64) {}
+    fn tp_register_group_io(_g: u64, _t: u64, _c: u64, _cb: u64) {}
+    fn tp_unregister_group_io(_g: u64, _t: u64) -> bool { false }
+    fn console_std_input_handle() -> Option<u64> { .None }
+    fn console_lookup_external_handle(_h: u64) -> Option<ExternalConsoleInfo> { .None }
+    fn console_open_external_device(_g: u64, _i: bool, _a: u32, _f: u32, _s: u32) -> Option<Result<u64, u32>> { .None }
+    fn console_generate_ctrl_event(_e: u32, _g: u32) {}
+    fn console_signal_input_ready(_s: bool) {}
+    fn console_poll_host_input() -> Vec<u8> { Vec.new() }
+    fn decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> { default_decode_cp(cp, bytes, strict) }
+    fn encode_cp(cp: u32, units: [u16]) -> Result<EncodedCp, u32> { default_encode_cp(cp, units) }
+    fn is_dbcs_lead_byte(_cp: u32, _b: u8) -> bool { false }
+    fn icu_east_asian_width(_c: u32) -> Option<i32> { .None }
+    fn measure_stock_font(_i: i32) -> Option<ConsoleFontSpec> { .None }
+    fn user_is_valid_icon(_h: u64) -> bool { false }
+    fn user_get_keyboard_layout_name() -> Option<str> { .None }
+    fn user_get_mouse_buttons() -> Option<u32> { .None }
+    fn user_create_console_menu(_d: bool) -> u64 { 0u64 }
+    fn user_destroy_menu(_h: u64) {}
+    fn user_set_menu_close_disabled(_h: u64, _d: bool) {}
+    fn gdi_get_palette_entries(_h: u64) -> Vec<u32> { Vec.new() }
+    fn user_is_window(_h: u64) -> bool { false }
+    fn user_load_arrow_cursor() -> u64 { 0u64 }
+    fn user_register_console_class(_w: u64, _c: u64) -> bool { false }
+    fn user_create_console_window(_t: [u16], _w: i32, _h: i32) -> u64 { 0u64 }
+    fn user_destroy_window(_h: u64) {}
+    fn user_get_client_rect(_h: u64) -> Option<RectI32> { .None }
+    fn user_set_window_size(_h: u64, _w: i32, _h2: i32) {}
+    fn user_invalidate_rect(_h: u64) {}
+    fn user_post_setcursor(_h: u64) {}
+    fn user_get_dc(_h: u64) -> u64 { 0u64 }
+    fn user_release_dc(_h: u64, _d: u64) {}
+    fn user_begin_paint(_h: u64, _p: u64) -> Option<PaintBeginInfo> { .None }
+    fn user_end_paint(_h: u64, _p: u64) {}
+    fn user_def_window_proc(_h: u64, _m: u32, _w: u64, _l: u64) -> u64 { 0u64 }
+    fn user_get_cursor_pos() -> Option<PointI32> { .None }
+    fn user_window_from_point(_x: i32, _y: i32) -> u64 { 0u64 }
+    fn user_set_cursor(_h: u64) {}
+    fn gdi_ensure_window_bitmap(_d: u64, _w: i32, _h: i32) {}
+    fn gdi_set_dibits_to_device(_d: u64, _xd: i32, _yd: i32, _w: u32, _h: u32, _xs: i32, _ys: i32, _ss: u32, _sl: u32, _b: u64, _bm: [u8], _u: u32) -> i32 { 0i32 }
+}
+
+test "registry count ordering bounds kernel32 only and destroy" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_2400_0000u64
+    assert DISPATCH_LIMIT == 0xFFFF_4000_2500_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 200u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_EXPORT_COUNT == 0u64
+    assert FORWARD_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + (200u64 * 16u64)
+    assert DISPATCH_END < CONSOLE_WNDPROC_VA
+    assert CONSOLE_WNDPROC_VA < DISPATCH_LIMIT
+    assert is_dispatch_va(CONSOLE_WNDPROC_VA)
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut reg) == 200u64
+    assert reg.builtin_count() == 200u64
+
+    let seen: Set<str> = Set.new()
+    let prev = ""
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else {
+            assert false
+            break
+        }
+        if i > 0u64 {
+            assert prev < name
+        }
+        prev = name.clone()
+        assert seen.insert(name.clone())
+        assert export_id_by_name(name) == .Some(i)
+        assert ordinal_for_id(i).is_none()
+        let va = DISPATCH_BASE + (i * DISPATCH_STRIDE)
+        assert export_va_by_id(i) == .Some(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(i)
+        assert is_dispatch_va(va)
+        assert reg.resolve_name("kernel32.dll", name)? == .FnPtr(va)
+    }
+    assert export_name_by_id(EXPORT_COUNT).is_none()
+    assert export_va_by_id(EXPORT_COUNT).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    // Never registered on kernelbase.dll.
+    assert (try reg.resolve_name("kernelbase.dll", "OpenConsoleW")).is_err()
+    // Internal trampolines / wndproc must not leak as exports.
+    assert export_id_by_name("console_wndproc").is_none()
+    assert export_id_by_name("legacy_timer_trampoline").is_none()
+    assert export_id_by_name("legacy_wait_trampoline").is_none()
+    // Exports owned by win32-kernel32 or sibling slices stay absent.
+    assert export_id_by_name("CreateFileW").is_none()
+    assert export_id_by_name("FreeLibraryWhenCallbackReturns").is_none()
+    assert export_id_by_name("GetSystemInfo").is_none()
+    // Transacted file ops relocated by #710 are present.
+    assert export_id_by_name("CreateFileTransactedW").is_some()
+    assert export_id_by_name("MoveFileTransactedA").is_some()
+
+    let r2 = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut r2, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut r2, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut r2, std.u64.MAX - 8u64, 16u64)) == .Err(.AddressOverflow)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = Kernel32EState.new()
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        assert is_owned_handle(HANDLE_BASE_CONSOLE_IN | 4u64)
+        assert !is_owned_handle(0x0020_0000_0000_0004u64)
+        // Dispatch succeeds while live, returns .None after destroy (idempotent).
+        let args = Win64Args {}
+        let gex = export_va_by_id(export_id_by_name("GetEnabledXStateFeatures") ?? 0u64) ?? 0u64
+        assert dispatch_va(mut st, gex, args) == .Some(XSTATE_ENABLED_FEATURES)
+        assert dispatch_token(mut st, gex, args) == .Some(XSTATE_ENABLED_FEATURES)
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, gex, args).is_none()
+        provide { Kernel32EHost.Unavailable } {
+            assert dispatch_by_name(mut st, "GetEnabledXStateFeatures", args).is_none()
+        }
+    }
+}
+
+test "heap ext and lang94 unavailable mock and unaligned" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_BYTES, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_BYTES)?
+        let st = Kernel32EState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_BYTES)).is_ok()
+            set_last_error(saved)
+        }
+        // Unavailable fails closed.
+        provide { Kernel32EHost.Unavailable } {
+            assert k32_heap_create_tags_w(MOCK_HEAP_OK, 0u32, 0u64, 0u64) == 0u32
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert k32_heap_query_tag_w(MOCK_HEAP_OK, 0u32, 1u16, 0i32, 0u64) == 0u64
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            set_last_error(0x1234u32)
+            let _ = wr_u64(page + 1u64, 0xFFFFu64)
+            // Windows XP/2003: returns 0 (NO_ERROR) with *lpSize = 0 when absent.
+            assert k32_get_default_sortkey_size(page + 1u64) == 0u32
+            assert (rd_u64(page + 1u64) ?? 1u64) == 0u64
+            assert get_last_error() == 0x1234u32
+            assert k32_get_linguist_lang_size(page + 1u64) != 0u32
+            assert get_last_error() == 0x1234u32
+            t_write_wide(page + 64u64, "sortkey.nls")
+            assert k32_open_data_file(page + 1u64, page + 64u64) != 0i32
+            assert get_last_error() == 0x1234u32
+        }
+        // Mock host paths.
+        provide { MockK32Host } {
+            assert k32_heap_create_tags_w(MOCK_HEAP_OK, 0u32, 0u64, 0u64) == 7u32
+            assert k32_heap_create_tags_w(MOCK_HEAP_EMPTY, 0u32, 0u64, 0u64) == 0u32
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert k32_heap_create_tags_w(0x9999u64, 0u32, 0u64, 0u64) == 0u32
+            assert get_last_error() == ERROR_INVALID_HANDLE
+            assert k32_heap_query_tag_w(MOCK_HEAP_OK, 0u32, 7u16, 1i32, 0x200u64) == 0x210u64
+            assert k32_heap_query_tag_w(MOCK_HEAP_EMPTY, 0u32, 1u16, 0i32, 0u64) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            set_last_error(0xBEEFu32)
+            let sz_va = page + 1u64
+            assert k32_get_default_sortkey_size(sz_va) == 0u32
+            assert (rd_u64(sz_va) ?? 0u64) == 131_072u64
+            assert k32_get_linguist_lang_size(sz_va) == 0u32
+            assert (rd_u64(sz_va) ?? 0u64) == 65_536u64
+            assert get_last_error() == 0xBEEFu32
+
+            // OpenDataFile: valid, traversal, separator, lone surrogate, DOS device.
+            let h_out = page + 17u64
+            let fname = page + 64u64
+            t_write_wide(fname, "unicode.nls")
+            assert k32_open_data_file(h_out, fname) == 0i32
+            assert (rd_u64(h_out) ?? 0u64) == 0x7770u64
+            t_write_wide(fname, "..\\secret.nls")
+            assert k32_open_data_file(h_out, fname) == STATUS_OBJECT_NAME_INVALID
+            t_write_wide(fname, "a/b.nls")
+            assert k32_open_data_file(h_out, fname) == STATUS_OBJECT_NAME_INVALID
+            t_write_wide(fname, "CONOUT$.nls")
+            assert k32_open_data_file(h_out, fname) == STATUS_OBJECT_NAME_INVALID
+            let _ = wr_u16(fname, 0xD800u16)
+            let _ = wr_u16(fname + 2u64, 0u16)
+            assert k32_open_data_file(h_out, fname) == STATUS_OBJECT_NAME_INVALID
+            assert get_last_error() == 0xBEEFu32
+
+            // ValidateLCType: all 27 entries, pointer stability, odd alignment, overlap rejection.
+            let lc_types: [u32; 27] = [
+                0x000Cu32, 0x000Du32, 0x000Eu32, 0x000Fu32, 0x0010u32,
+                0x0011u32, 0x0012u32, 0x0013u32, 0x0014u32, 0x0016u32,
+                0x0017u32, 0x0018u32, 0x0019u32, 0x001Bu32, 0x001Cu32,
+                0x0020u32, 0x0028u32, 0x0029u32, 0x0050u32, 0x0051u32,
+                0x1006u32, 0x1009u32, 0x100Au32, 0x100Cu32, 0x100Du32,
+                0x1010u32, 0x1014u32,
+            ]
+            let user_info = page + 256u64
+            let name_out = page + 33u64
+            let field_out = page + 43u64
+            for i in 0u64..27u64 {
+                assert k32_validate_lc_type(mut st, user_info, lc_types[i], name_out, field_out) == WIN32_TRUE
+                let p1 = rd_u64(name_out) ?? 0u64
+                assert p1 != 0u64
+                assert k32_validate_lc_type(mut st, user_info, lc_types[i], name_out, field_out) == WIN32_TRUE
+                assert (rd_u64(name_out) ?? 0u64) == p1
+            }
+            assert k32_validate_lc_type(mut st, user_info, 0x000Cu32, name_out, field_out) == WIN32_TRUE
+            assert t_read_wide_z(rd_u64(name_out) ?? 0u64, 32u64) == "sList"
+            assert (rd_u64(field_out) ?? 0u64) == user_info + 0x01E0u64
+            // Overlapping outputs rejected; invalid LCTYPE rejected; LastError preserved.
+            assert k32_validate_lc_type(mut st, user_info, 0x000Cu32, name_out, name_out + 4u64) == WIN32_FALSE
+            assert k32_validate_lc_type(mut st, user_info, 0x9999u32, name_out, field_out) == WIN32_FALSE
+            assert get_last_error() == 0xBEEFu32
+        }
+    }
+}
+
+test "transacted file exports reject tx validate and delegate" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_BYTES, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_BYTES)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_BYTES)).is_ok()
+            set_last_error(saved)
+        }
+        let pa = page + 1u64
+        let pw = page + 129u64
+        let empty_a = page + 257u64
+        let out = page + 512u64
+        t_write_ascii(pa, "C:\\tmp\\a.txt")
+        t_write_wide(pw, "C:\\tmp\\a.txt")
+        t_write_ascii(empty_a, "")
+        let tx = 0x100u64
+
+        provide { Kernel32EHost.Unavailable } {
+            // Non-null tx -> ERROR_INVALID_TRANSACTION across all 16.
+            assert k32_create_file_transacted_a(pa, 0u32, 0u32, 0u64, 3u32, 0u32, 0u64, tx, 0u64, 0u64) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_INVALID_TRANSACTION
+            assert k32_create_file_transacted_w(pw, 0u32, 0u32, 0u64, 3u32, 0u32, 0u64, tx, 0u64, 0u64) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_INVALID_TRANSACTION
+            assert k32_create_directory_transacted_a(0u64, pa, 0u64, tx) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_TRANSACTION
+            assert k32_create_directory_transacted_w(0u64, pw, 0u64, tx) == WIN32_FALSE
+            assert k32_remove_directory_transacted_a(pa, tx) == WIN32_FALSE
+            assert k32_remove_directory_transacted_w(pw, tx) == WIN32_FALSE
+            assert k32_delete_file_transacted_a(pa, tx) == WIN32_FALSE
+            assert k32_delete_file_transacted_w(pw, tx) == WIN32_FALSE
+            assert k32_create_hard_link_transacted_a(pa, pa, 0u64, tx) == WIN32_FALSE
+            assert k32_create_hard_link_transacted_w(pw, pw, 0u64, tx) == WIN32_FALSE
+            assert k32_move_file_transacted_a(pa, pa, 0u64, 0u64, 0u32, tx) == WIN32_FALSE
+            assert k32_move_file_transacted_w(pw, pw, 0u64, 0u64, 0u32, tx) == WIN32_FALSE
+            assert k32_find_first_file_transacted_a(pa, 0u32, out, 0u32, 0u64, 0u32, tx) == INVALID_HANDLE_VALUE
+            assert k32_find_first_file_transacted_w(pw, 0u32, out, 0u32, 0u64, 0u32, tx) == INVALID_HANDLE_VALUE
+            assert k32_get_file_attributes_transacted_a(pa, 0u32, out, tx) == WIN32_FALSE
+            assert k32_get_file_attributes_transacted_w(pw, 0u32, out, tx) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_TRANSACTION
+
+            // Validation on tx == 0.
+            assert k32_create_file_transacted_a(0u64, 0u32, 0u32, 0u64, 3u32, 0u32, 0u64, 0u64, 0u64, 0u64) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert k32_create_file_transacted_a(empty_a, 0u32, 0u32, 0u64, 3u32, 0u32, 0u64, 0u64, 0u64, 0u64) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_PATH_NOT_FOUND
+            assert k32_create_file_transacted_a(pa, 0u32, 0u32, 0u64, 99u32, 0u32, 0u64, 0u64, 0u64, 0u64) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert k32_create_file_transacted_a(pa, 0u32, 0u32, 0u64, 3u32, 0u32, 0u64, 0u64, page + 400u64, 0u64) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert k32_create_file_transacted_a(pa, 0u32, 0u32, 0u64, 3u32, 0u32, 0u64, 0u64, 0u64, page + 400u64) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert k32_create_directory_transacted_a(pa, pa, 0u64, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert k32_move_file_transacted_a(pa, pa, 0u64, 0u64, 0x8000_0000u32, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert k32_get_file_attributes_transacted_a(pa, 9u32, out, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            // Fail closed under Unavailable.
+            assert k32_delete_file_transacted_a(pa, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+        }
+
+        provide { MockK32Host } {
+            assert k32_create_file_transacted_a(pa, 0u32, 0u32, 0u64, 3u32, 0u32, 0u64, 0u64, 0u64, 0u64) == 0x5550u64
+            assert k32_create_file_transacted_w(pw, 0u32, 0u32, 0u64, 3u32, 0u32, 0u64, 0u64, 0u64, 0u64) == 0x5550u64
+            assert k32_create_directory_transacted_w(0u64, pw, 0u64, 0u64) == WIN32_TRUE
+            assert k32_remove_directory_transacted_w(pw, 0u64) == WIN32_TRUE
+            assert k32_delete_file_transacted_w(pw, 0u64) == WIN32_TRUE
+            assert k32_create_hard_link_transacted_w(pw, pw, 0u64, 0u64) == WIN32_TRUE
+            assert k32_move_file_transacted_w(pw, pw, 0u64, 0u64, 1u32, 0u64) == WIN32_TRUE
+            assert k32_find_first_file_transacted_w(pw, 0u32, out, 0u32, 0u64, 0u32, 0u64) == 0x5554u64
+            assert k32_get_file_attributes_transacted_w(pw, 0u32, out, 0u64) == WIN32_TRUE
+        }
+    }
+}
+
+test "sysinfo firmware memory pressure topology identity and xstate" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_BYTES, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_BYTES)?
+        let st = Kernel32EState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_BYTES)).is_ok()
+            set_last_error(saved)
+        }
+        provide { Kernel32EHost.Unavailable } {
+            assert k32_get_physically_installed_system_memory(page + 1u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_GEN_FAILURE
+            assert k32_get_machine_type_attributes(0x8664u16, page + 1u64) == E_NOTIMPL
+            assert k32_get_machine_type_attributes(0x8664u16, 0u64) == E_POINTER
+            assert k32_create_memory_resource_notification(mut st, 0u32) == 0u64
+            assert get_last_error() == ERROR_GEN_FAILURE
+            assert k32_create_memory_resource_notification(mut st, 2u32) == 0u64
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert k32_set_computer_name_a(0u64) == WIN32_FALSE
+        }
+        provide { MockBadMemThreshHost } {
+            // low (300) > high (100) -> ERROR_INVALID_DATA
+            assert k32_create_memory_resource_notification(mut st, 0u32) == 0u64
+            assert get_last_error() == ERROR_INVALID_DATA
+            // GlobalMemoryStatus with process_limited = true: 2 GiB / (2 GiB + 32_000_000) = 98%.
+            let ms = page + 16u64
+            k32_global_memory_status(ms)
+            assert (rd_u32(ms) ?? 0u32) == 56u32
+            assert (rd_u32(ms + 4u64) ?? 0u32) == 98u32
+        }
+        provide { MockK32Host } {
+            // Firmware type & SMBIOS tables & env vars.
+            let fw_out = page + 1u64
+            assert k32_get_firmware_type(fw_out) == WIN32_TRUE
+            assert (rd_u32(fw_out) ?? 9u32) == 0u32 // FirmwareTypeUnknown
+            assert k32_enum_system_firmware_tables(0x5253_4D42u32, 0u64, 0u32) == 4u32
+            assert k32_enum_system_firmware_tables(0x4143_5049u32, 0u64, 0u32) == 0u32
+            assert k32_enum_system_firmware_tables(0x1234_5678u32, 0u64, 0u32) == 0u32
+            assert get_last_error() == ERROR_INVALID_FUNCTION
+            let rsmb_len = k32_get_system_firmware_table(0x5253_4D42u32, 0u32, 0u64, 0u32)
+            assert rsmb_len > 8u32
+            let rsmb_buf = page + 64u64
+            assert k32_get_system_firmware_table(0x5253_4D42u32, 0u32, rsmb_buf, 4u32) == rsmb_len
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert k32_get_system_firmware_table(0x5253_4D42u32, 0u32, rsmb_buf, rsmb_len) == rsmb_len
+            let nm = page + 600u64
+            t_write_ascii(nm, "BootOrder")
+            assert k32_get_firmware_environment_variable_a(nm, nm, page + 700u64, 16u32) == 0u32
+            assert get_last_error() == ERROR_INVALID_FUNCTION
+            assert k32_set_firmware_environment_variable_a(nm, nm, 0u64, 0u32) == WIN32_FALSE
+            t_write_wide(nm, "BootOrder")
+            assert k32_get_firmware_environment_variable_w(nm, nm, page + 700u64, 16u32) == 0u32
+            assert k32_set_firmware_environment_variable_w(nm, nm, 0u64, 0u32) == WIN32_FALSE
+
+            // Machine type, product info, DEP, physical memory, pressure notification.
+            let attr = page + 800u64
+            assert k32_get_machine_type_attributes(0x8664u16, attr) == S_OK
+            assert (rd_u32(attr) ?? 0u32) == 3u32
+            assert k32_get_machine_type_attributes(0x014Cu16, attr) == S_OK
+            assert (rd_u32(attr) ?? 0u32) == 5u32
+            assert k32_get_product_info(10u32, 0u32, 0u32, 0u32, attr) == WIN32_TRUE
+            assert (rd_u32(attr) ?? 0u32) == 0x30u32 // PRODUCT_PROFESSIONAL
+            assert k32_get_system_dep_policy() <= 3u32
+            let dep_f = page + 816u64
+            let dep_p = page + 824u64
+            assert k32_get_process_dep_policy(CURRENT_PROCESS_HANDLE, dep_f, dep_p) == WIN32_TRUE
+            assert (rd_u32(dep_f) ?? 0u32) == 1u32
+            assert (rd_u32(dep_p) ?? 0u32) == 1u32
+            let kb = page + 833u64
+            assert k32_get_physically_installed_system_memory(kb) == WIN32_TRUE
+            assert (rd_u64(kb) ?? 0u64) == 8_388_608u64
+            let h_hi = k32_create_memory_resource_notification(mut st, 1u32)
+            assert h_hi != 0u64
+            assert memory_notification_nt_name(st, 1u32) == .Some("\\KernelObjects\\HighMemoryCondition")
+            assert st.mem_observer.high_signaled
+            let _ = poll_memory_notifications(mut st)
+
+            // Topology, group affinity, NUMA, CPU sets.
+            let lpi_len = page + 900u64
+            let _ = wr_u32(lpi_len, 0u32)
+            assert k32_get_logical_processor_information(0u64, lpi_len) == WIN32_FALSE
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            let need_lpi = rd_u32(lpi_len) ?? 0u32
+            assert need_lpi > 0u32
+            assert k32_get_logical_processor_information(page + 1024u64, lpi_len) == WIN32_TRUE
+            let gc = page + 908u64
+            let gbuf = page + 912u64
+            let _ = wr_u16(gc, 4u16)
+            assert k32_get_process_group_affinity(CURRENT_PROCESS_HANDLE, gc, gbuf) == WIN32_TRUE
+            assert (rd_u16(gc) ?? 0u16) == 1u16
+            let ga = page + 920u64
+            assert k32_get_numa_node_processor_mask_ex(0u16, ga) == WIN32_TRUE
+            assert (rd_u64(ga) ?? 0u64) == 0xFu64
+            assert k32_get_numa_node_processor_mask_ex(1u16, ga) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            let pn = page + 940u64
+            let nn = page + 948u64
+            let _ = wr_u16(pn, 0u16)
+            let _ = wr_u8(pn + 2u64, 2u8)
+            assert k32_get_numa_processor_node_ex(pn, nn) == WIN32_TRUE
+            assert (rd_u16(nn) ?? 9u16) == 0u16
+            assert k32_get_numa_processor_node(2u8, nn) == WIN32_TRUE
+            assert k32_get_numa_processor_node(9u8, nn) == WIN32_FALSE
+            assert k32_get_numa_proximity_node_ex(0u32, nn) == WIN32_TRUE
+            assert k32_get_numa_proximity_node(0u32, nn) == WIN32_TRUE
+            let nmem = page + 960u64
+            assert k32_get_numa_available_memory_node_ex(0u16, nmem) == WIN32_TRUE
+            assert (rd_u64(nmem) ?? 0u64) == 4_294_967_296u64
+            assert k32_get_numa_available_memory_node(0u8, nmem) == WIN32_TRUE
+            assert k32_get_numa_available_memory_node(2u8, nmem) == WIN32_FALSE
+
+            let cs_req = page + 976u64
+            assert k32_get_system_cpu_set_information(0u64, 0u32, cs_req, CURRENT_PROCESS_HANDLE, 0u32) == WIN32_FALSE
+            let cs_need = rd_u32(cs_req) ?? 0u32
+            assert cs_need == 4u32 * 32u32
+            assert k32_get_system_cpu_set_information(page + 2048u64, cs_need, cs_req, CURRENT_PROCESS_HANDLE, 0u32) == WIN32_TRUE
+            let ids = page + 984u64
+            let _ = wr_u32(ids, 0x101u32)
+            let _ = wr_u32(ids + 4u64, 0x103u32)
+            assert k32_set_process_default_cpu_sets(mut st, CURRENT_PROCESS_HANDLE, ids, 2u32) == WIN32_TRUE
+            assert default_cpu_sets(st) == 0b1010u64
+            assert k32_get_process_default_cpu_sets(st, CURRENT_PROCESS_HANDLE, ids, 2u32, cs_req) == WIN32_TRUE
+            assert (rd_u32(cs_req) ?? 0u32) == 2u32
+            assert k32_set_thread_selected_cpu_sets(mut st, CURRENT_THREAD_HANDLE, ids, 1u32) == WIN32_TRUE
+            assert k32_get_thread_selected_cpu_sets(st, CURRENT_THREAD_HANDLE, ids, 1u32, cs_req) == WIN32_TRUE
+            let mask_in = page + 992u64
+            let _ = wr_u64(mask_in, 0b0101u64)
+            let _ = wr_u16(mask_in + 8u64, 0u16)
+            assert k32_set_process_default_cpu_set_masks(mut st, CURRENT_PROCESS_HANDLE, mask_in, 1u16) == WIN32_TRUE
+            assert k32_get_process_default_cpu_set_masks(st, CURRENT_PROCESS_HANDLE, mask_in, 1u16, cs_req) == WIN32_TRUE
+            assert k32_set_thread_selected_cpu_set_masks(mut st, CURRENT_THREAD_HANDLE, mask_in, 1u16) == WIN32_TRUE
+            assert k32_get_thread_selected_cpu_set_masks(st, CURRENT_THREAD_HANDLE, mask_in, 1u16, cs_req) == WIN32_TRUE
+            on_thread_exit(mut st, 77u32)
+
+            // Computer name, DNS-to-NetBIOS, directories.
+            let cn = page + 3000u64
+            let cns = page + 3100u64
+            let _ = wr_u32(cns, 32u32)
+            assert k32_get_computer_name_a(cn, cns) == WIN32_TRUE
+            assert t_read_ascii_z(cn, 32u64) == "DEVBOX01"
+            let _ = wr_u32(cns, 32u32)
+            assert k32_get_computer_name_ex_w(0u32, cn, cns) == WIN32_TRUE
+            let _ = wr_u32(cns, 32u32)
+            assert k32_get_computer_name_ex_a(0u32, cn, cns) == WIN32_TRUE
+            t_write_ascii(cn, "NEWHOST")
+            assert k32_set_computer_name_a(cn) == WIN32_TRUE
+            assert k32_set_computer_name_ex_a(4u32, cn) == WIN32_TRUE
+            t_write_wide(cn, "NEWHOST")
+            assert k32_set_computer_name_w(cn) == WIN32_TRUE
+            assert k32_set_computer_name_ex_w(4u32, cn) == WIN32_TRUE
+            t_write_ascii(cn, "myhost.example.com")
+            let _ = wr_u32(cns, 3u32)
+            assert k32_dns_hostname_to_computer_name_a(cn, page + 3200u64, cns) == WIN32_FALSE
+            assert get_last_error() == ERROR_MORE_DATA
+            assert (rd_u32(cns) ?? 0u32) == 16u32 // A includes NUL on ERROR_MORE_DATA
+            assert k32_dns_hostname_to_computer_name_a(cn, page + 3200u64, cns) == WIN32_TRUE
+            assert t_read_ascii_z(page + 3200u64, 16u64) == "MYHOST_EXAMPLE_"
+            assert (rd_u32(cns) ?? 0u32) == 15u32
+            t_write_wide(cn, "myhost.example.com")
+            let _ = wr_u32(cns, 3u32)
+            assert k32_dns_hostname_to_computer_name_ex_w(cn, page + 3300u64, cns) == WIN32_FALSE
+            assert (rd_u32(cns) ?? 0u32) == 15u32 // W excludes NUL on ERROR_MORE_DATA
+            let _ = wr_u32(cns, 16u32)
+            assert k32_dns_hostname_to_computer_name_w(cn, page + 3300u64, cns) == WIN32_TRUE
+            assert t_read_wide_z(page + 3300u64, 16u64) == "MYHOST_EXAMPLE_"
+            let _ = wr_u32(cns, 16u32)
+            assert k32_dns_hostname_to_computer_name_ex_w(cn, page + 3300u64, cns) == WIN32_TRUE
+            assert k32_get_system_windows_directory_a(page + 3400u64, 64u32) == 10u32
+            assert k32_get_system_windows_directory_w(page + 3400u64, 64u32) == 10u32
+            assert k32_get_system_wow64_directory_a(page + 3400u64, 64u32) > 0u32
+            assert k32_get_system_wow64_directory_w(page + 3400u64, 64u32) > 0u32
+            assert k32_get_system_wow64_directory2_a(page + 3400u64, 64u32, 0x014Cu16) > 0u32
+            assert k32_get_system_wow64_directory2_w(page + 3400u64, 64u32, 0x01C4u16) > 0u32
+
+            // XState context + CONTEXT_EX.
+            let ctx = page + 4096u64
+            let _ = wr_u32(ctx + 0x30u64, 0x0010_0048u32) // AMD64 | FLOAT | XSTATE
+            let ex = ctx + 0x4D0u64
+            let _ = wr_u32(ex, 0u32)
+            let _ = wr_u32(ex + 4u64, 256u32)
+            let _ = wr_u32(ex + 16u64, 64u32)
+            let _ = wr_u32(ex + 20u64, 64u32)
+            let _ = wr_u64(ex + 64u64, 0x4u64) // AVX
+            let fm = page + 8000u64
+            assert k32_get_xstate_features_mask(ctx, fm) == WIN32_TRUE
+            assert (rd_u64(fm) ?? 0u64) == 7u64
+            assert k32_get_xstate_features_mask(0u64, fm) == WIN32_FALSE
+            let _ = wr_u32(ex + 16u64, 8u32) // bad offset < 24
+            assert k32_get_xstate_features_mask(ctx, fm) == WIN32_FALSE
+        }
+    }
+}
+
+test "threadpool callbacks stack timers waits and tp io" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_BYTES, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_BYTES)?
+        let st = Kernel32EState.new()
+        defer {
+            provide { MockK32Host } {
+                st.destroy_with_host()
+            }
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_BYTES)).is_ok()
+            set_last_error(saved)
+        }
+        provide { MockK32Host } {
+            // CallbackInstance lifecycle.
+            assert k32_callback_may_run_long(mut st, 0u64) == WIN32_FALSE
+            let inst = begin_callback_instance(mut st, MOCK_POOL_OK, 2u32, 1u64, false)
+            k32_set_event_when_callback_returns(mut st, inst, MOCK_EVENT_A)
+            k32_leave_critical_section_when_callback_returns(mut st, inst, page + 16u64)
+            k32_release_mutex_when_callback_returns(mut st, inst, MOCK_MUTEX_OK)
+            k32_release_semaphore_when_callback_returns(mut st, inst, MOCK_SEM_OK, 2u32)
+            free_library_when_callback_returns(mut st, inst, MOCK_MOD_OK)
+            assert k32_callback_may_run_long(mut st, inst) == WIN32_TRUE
+            assert k32_callback_may_run_long(mut st, inst) == WIN32_TRUE
+            k32_disassociate_current_thread_from_callback(mut st, inst)
+            assert end_callback_instance(mut st, inst)
+
+            // Stack info & SetThreadpoolTimerEx.
+            let si = page + 64u64
+            assert k32_query_threadpool_stack_information(mut st, MOCK_POOL_OK, si) == WIN32_TRUE
+            assert (rd_u64(si) ?? 0u64) == 1_048_576u64
+            let _ = wr_u64(si, 2_097_152u64)
+            let _ = wr_u64(si + 8u64, 131_072u64)
+            assert k32_set_threadpool_stack_information(mut st, MOCK_POOL_OK, si) == WIN32_TRUE
+            let _ = wr_u64(si, 0u64)
+            assert k32_query_threadpool_stack_information(mut st, MOCK_POOL_OK, si) == WIN32_TRUE
+            assert (rd_u64(si) ?? 0u64) == 2_097_152u64
+            on_threadpool_closed(mut st, MOCK_POOL_OK)
+            assert k32_set_threadpool_timer_ex(MOCK_TIMER_OK, 0u64, 0u32, 0u32) == WIN32_TRUE
+            assert k32_set_threadpool_timer_ex(0x9999u64, 0u64, 0u32, 0u32) == WIN32_FALSE
+
+            // Legacy timer queues.
+            let q = k32_create_timer_queue(mut st)
+            assert q != 0u64 && is_owned_handle(q)
+            let out_t = page + 128u64
+            let _ = wr_u64(out_t, 0xCAFEu64)
+            assert k32_create_timer_queue_timer(mut st, out_t, q, 0u64, 0u64, 10u32, 0u32, 0u32) == WIN32_FALSE
+            assert (rd_u64(out_t) ?? 1u64) == 0u64
+            assert k32_create_timer_queue_timer(mut st, out_t, q, MOCK_CB_OK, 0x42u64, 10u32, 0u32, 0u32) == WIN32_TRUE
+            let th = rd_u64(out_t) ?? 0u64
+            assert th != 0u64
+            assert k32_change_timer_queue_timer(mut st, q, th, 20u32, 0u32) == WIN32_TRUE
+            assert next_legacy_deadline_ns(st).is_some()
+            assert poll_legacy_threadpool(mut st, 2_000_000_000u64) == 1u64
+            // One-shot expired timer returns TRUE and stays disarmed.
+            assert k32_change_timer_queue_timer(mut st, q, th, 10u32, 0u32) == WIN32_TRUE
+            assert next_legacy_deadline_ns(st).is_none()
+            // NULL completion on timer delete returns FALSE + ERROR_IO_PENDING.
+            assert k32_delete_timer_queue_timer(mut st, q, th, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_IO_PENDING
+            let th2 = k32_set_timer_queue_timer(mut st, q, MOCK_CB_OK, 0u64, 50u32, 0u32, 0i32)
+            assert th2 != 0u64
+            assert k32_cancel_timer_queue_timer(mut st, q, th2) == WIN32_FALSE
+            assert k32_delete_timer_queue_ex(mut st, q, 0u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_IO_PENDING
+            let q2 = k32_create_timer_queue(mut st)
+            assert k32_delete_timer_queue(mut st, q2) == WIN32_FALSE
+
+            // Legacy waits.
+            let out_w = page + 144u64
+            assert k32_register_wait_for_single_object(mut st, out_w, MOCK_WAIT_SIGNALED, MOCK_CB_OK, 0u64, 100u32, 8u32) == WIN32_TRUE
+            let wh = rd_u64(out_w) ?? 0u64
+            assert wh != 0u64
+            assert poll_legacy_threadpool(mut st, 2_000_000_000u64) == 1u64
+            // Idle unregister with NULL completion returns TRUE.
+            assert k32_unregister_wait_ex(mut st, wh, 0u64) == WIN32_TRUE
+            let wh2 = k32_register_wait_for_single_object_ex(mut st, MOCK_WAIT_PENDING, MOCK_CB_OK, 0u64, 100u32, 0u32)
+            assert wh2 != 0u64
+            assert k32_unregister_wait(mut st, wh2) == WIN32_TRUE
+
+            // TP_IO with V3 env, validation, dispatch, wait, cleanup group drain, close.
+            let env = page + 256u64
+            let _ = wr_u32(env, 3u32)
+            let _ = wr_u64(env + 8u64, MOCK_POOL_OK)
+            let _ = wr_u64(env + 16u64, MOCK_GROUP_OK)
+            let _ = wr_u64(env + 24u64, MOCK_CB_OK)
+            let _ = wr_u64(env + 32u64, MOCK_MOD_OK)
+            let _ = wr_u64(env + 40u64, 0x1u64) // act_ctx unsupported
+            assert k32_create_threadpool_io(mut st, MOCK_FILE_HANDLE, MOCK_CB_OK, 0u64, env) == 0u64
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            let _ = wr_u64(env + 40u64, 0u64)
+            let _ = wr_u32(env + 56u64, 2u32) // bad flag
+            assert k32_create_threadpool_io(mut st, MOCK_FILE_HANDLE, MOCK_CB_OK, 0u64, env) == 0u64
+            let _ = wr_u32(env + 56u64, 1u32) // long function
+            let _ = wr_u32(env + 60u64, 1u32) // normal priority
+            let pio = k32_create_threadpool_io(mut st, MOCK_FILE_HANDLE, MOCK_CB_OK, 0x99u64, env)
+            assert pio != 0u64
+            k32_start_threadpool_io(mut st, pio)
+            assert dispatch_tp_io_completion(mut st, pio, 0x1000u64, 0u64, 128u64)
+            k32_wait_for_threadpool_io_callbacks(mut st, pio, WIN32_FALSE)
+            k32_start_threadpool_io(mut st, pio)
+            k32_cancel_threadpool_io(mut st, pio)
+            drain_tp_io_callbacks(mut st, pio, true)
+            drain_cleanup_group_ios(mut st, MOCK_GROUP_OK, true, 0u64)
+            let pio2 = k32_create_threadpool_io(mut st, MOCK_FILE_HANDLE, MOCK_CB_OK, 0u64, 0u64)
+            assert pio2 != 0u64
+            k32_close_threadpool_io(mut st, pio2)
+        }
+    }
+}

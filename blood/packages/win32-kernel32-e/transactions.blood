@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/file/transactions.rs, adapted from
+// Wine 12.0-rc2 dlls/kernel32/path.c and include/winerror.h.
+// Copyright 1993 Erik Bos, 1996, 2004 Alexandre Julliard, 2003 Eric Pouech.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Transacted filesystem APIs (16 exports). Only the non-enlisted form
+/// (`hTransaction == NULL`) is supported; non-null transaction handles fail
+/// honestly with `ERROR_INVALID_TRANSACTION` (`6700`) and are never silently
+/// downgraded to non-transacted filesystem operations.
+namespace win32_kernel32_e
+
+priv const CREATE_NEW: u32 = 1u32
+priv const TRUNCATE_EXISTING: u32 = 5u32
+priv const MOVEFILE_REPLACE_EXISTING: u32 = 1u32
+priv const MOVEFILE_COPY_ALLOWED: u32 = 2u32
+priv const MOVEFILE_WRITE_THROUGH: u32 = 8u32
+priv const MOVEFILE_ALLOWED_TX: u32 =
+    MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH
+
+priv fn check_non_enlisted(tx: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if tx != 0u64 {
+        set_last_error(ERROR_INVALID_TRANSACTION)
+        return false
+    }
+    true
+}
+
+priv fn check_operand_a(name_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if name_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return false
+    }
+    if !guest_accessible(name_va, 1u64, false) {
+        set_last_error(ERROR_NOACCESS)
+        return false
+    }
+    if port_guest_mem.GuestMemSys.rd_u8(name_va) == 0u8 {
+        set_last_error(ERROR_PATH_NOT_FOUND)
+        return false
+    }
+    true
+}
+
+priv fn check_operand_w(name_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if name_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return false
+    }
+    if !guest_accessible(name_va, 2u64, false) {
+        set_last_error(ERROR_NOACCESS)
+        return false
+    }
+    if port_guest_mem.GuestMemSys.rd_u16(name_va) == 0u16 {
+        set_last_error(ERROR_PATH_NOT_FOUND)
+        return false
+    }
+    true
+}
+
+priv fn check_operand(wide: bool, name_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if wide { check_operand_w(name_va) } else { check_operand_a(name_va) }
+}
+
+priv fn create_file_transacted(
+    wide: bool,
+    name_va: u64,
+    access: u32,
+    share: u32,
+    sec_va: u64,
+    disposition: u32,
+    flags: u32,
+    template: u64,
+    tx: u64,
+    version_va: u64,
+    extended_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) { return INVALID_HANDLE_VALUE }
+    if disposition < CREATE_NEW || disposition > TRUNCATE_EXISTING || extended_va != 0u64 {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    if version_va != 0u64 {
+        return fail_handle(ERROR_NOT_SUPPORTED)
+    }
+    if !check_operand(wide, name_va) { return INVALID_HANDLE_VALUE }
+    match Kernel32EHost.file_create(wide, name_va, access, share, sec_va, disposition, flags, template) {
+        .Some(h) => h
+        .None => fail_handle(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_create_file_transacted_a(
+    name_va: u64,
+    access: u32,
+    share: u32,
+    sec_va: u64,
+    disposition: u32,
+    flags: u32,
+    template: u64,
+    tx: u64,
+    version_va: u64,
+    extended_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    create_file_transacted(false, name_va, access, share, sec_va, disposition, flags, template, tx, version_va, extended_va)
+}
+
+pub fn k32_create_file_transacted_w(
+    name_va: u64,
+    access: u32,
+    share: u32,
+    sec_va: u64,
+    disposition: u32,
+    flags: u32,
+    template: u64,
+    tx: u64,
+    version_va: u64,
+    extended_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    create_file_transacted(true, name_va, access, share, sec_va, disposition, flags, template, tx, version_va, extended_va)
+}
+
+priv fn create_dir_transacted(
+    wide: bool,
+    template_va: u64,
+    name_va: u64,
+    sec_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) { return WIN32_FALSE }
+    if template_va != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if !check_operand(wide, name_va) { return WIN32_FALSE }
+    match Kernel32EHost.file_create_dir(wide, name_va, sec_va) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_create_directory_transacted_a(
+    template_va: u64,
+    name_va: u64,
+    sec_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    create_dir_transacted(false, template_va, name_va, sec_va, tx)
+}
+
+pub fn k32_create_directory_transacted_w(
+    template_va: u64,
+    name_va: u64,
+    sec_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    create_dir_transacted(true, template_va, name_va, sec_va, tx)
+}
+
+pub fn k32_remove_directory_transacted_a(
+    name_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) || !check_operand_a(name_va) { return WIN32_FALSE }
+    match Kernel32EHost.file_remove_dir(false, name_va) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_remove_directory_transacted_w(
+    name_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) || !check_operand_w(name_va) { return WIN32_FALSE }
+    match Kernel32EHost.file_remove_dir(true, name_va) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_delete_file_transacted_a(
+    name_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) || !check_operand_a(name_va) { return WIN32_FALSE }
+    match Kernel32EHost.file_delete(false, name_va) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_delete_file_transacted_w(
+    name_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) || !check_operand_w(name_va) { return WIN32_FALSE }
+    match Kernel32EHost.file_delete(true, name_va) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_create_hard_link_transacted_a(
+    new_va: u64,
+    existing_va: u64,
+    sec_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) || !check_operand_a(new_va) || !check_operand_a(existing_va) {
+        return WIN32_FALSE
+    }
+    match Kernel32EHost.file_create_hard_link(false, new_va, existing_va, sec_va) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_create_hard_link_transacted_w(
+    new_va: u64,
+    existing_va: u64,
+    sec_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) || !check_operand_w(new_va) || !check_operand_w(existing_va) {
+        return WIN32_FALSE
+    }
+    match Kernel32EHost.file_create_hard_link(true, new_va, existing_va, sec_va) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_move_file_transacted_a(
+    src_va: u64,
+    dst_va: u64,
+    progress_va: u64,
+    data_va: u64,
+    flags: u32,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) { return WIN32_FALSE }
+    if (flags & bnot32(MOVEFILE_ALLOWED_TX)) != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !check_operand_a(src_va) || !check_operand_a(dst_va) { return WIN32_FALSE }
+    match Kernel32EHost.file_move_with_progress(false, src_va, dst_va, progress_va, data_va, flags) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_move_file_transacted_w(
+    src_va: u64,
+    dst_va: u64,
+    progress_va: u64,
+    data_va: u64,
+    flags: u32,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) { return WIN32_FALSE }
+    if (flags & bnot32(MOVEFILE_ALLOWED_TX)) != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !check_operand_w(src_va) || !check_operand_w(dst_va) { return WIN32_FALSE }
+    match Kernel32EHost.file_move_with_progress(true, src_va, dst_va, progress_va, data_va, flags) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_find_first_file_transacted_a(
+    name_va: u64,
+    level: u32,
+    out_va: u64,
+    op: u32,
+    filter_va: u64,
+    flags: u32,
+    tx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) || !check_operand_a(name_va) { return INVALID_HANDLE_VALUE }
+    match Kernel32EHost.file_find_first_ex(false, name_va, level, out_va, op, filter_va, flags) {
+        .Some(h) => h
+        .None => fail_handle(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_find_first_file_transacted_w(
+    name_va: u64,
+    level: u32,
+    out_va: u64,
+    op: u32,
+    filter_va: u64,
+    flags: u32,
+    tx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) || !check_operand_w(name_va) { return INVALID_HANDLE_VALUE }
+    match Kernel32EHost.file_find_first_ex(true, name_va, level, out_va, op, filter_va, flags) {
+        .Some(h) => h
+        .None => fail_handle(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_get_file_attributes_transacted_a(
+    name_va: u64,
+    level: u32,
+    out_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) { return WIN32_FALSE }
+    if level != 0u32 || out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !check_operand_a(name_va) { return WIN32_FALSE }
+    match Kernel32EHost.file_get_attributes_ex(false, name_va, level, out_va) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}
+
+pub fn k32_get_file_attributes_transacted_w(
+    name_va: u64,
+    level: u32,
+    out_va: u64,
+    tx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_non_enlisted(tx) { return WIN32_FALSE }
+    if level != 0u32 || out_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !check_operand_w(name_va) { return WIN32_FALSE }
+    match Kernel32EHost.file_get_attributes_ex(true, name_va, level, out_va) {
+        .Some(r) => r
+        .None => fail_bool(ERROR_NOT_SUPPORTED)
+    }
+}

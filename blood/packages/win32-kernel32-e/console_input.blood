@@ -1,0 +1,663 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/console.rs.
+// Adapted from Wine 12.0-rc2 dlls/{kernel32,kernelbase}/console.c and
+// programs/conhost/{conhost,window}.c.
+// Copyright 1995 Martin von Loewis and Cameron Heide, 1997 Karl Garrison,
+// 1998 John Richardson and Marcus Meissner, 1998,2001 Alexandre Julliard,
+// 2001-2005,2010 Eric Pouech, 2007 Kirill K. Smirnov, 2012 Detlef Riekenberg,
+// 2020 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Console input queue (`FlushConsoleInputBuffer`, `WriteConsoleInput*`,
+/// `ReadConsoleInput*`, `PeekConsoleInput*`) and command history exports
+/// (20 exports), plus shared input-queue bridge helpers.
+namespace win32_kernel32_e
+
+priv const CONSOLE_READ_NOREMOVE: u16 = 1u16
+priv const CONSOLE_READ_NOWAIT: u16 = 2u16
+priv const CONSOLE_VT_INPUT: u32 = 0x0200u32
+priv const RECORD_BYTES: u64 = 20u64
+
+// ---------------------------------------------------------------------------
+// InputRecord helpers & VT input translation
+// ---------------------------------------------------------------------------
+
+priv fn rec_flags(r: InputRecord) -> u32 {
+    r.words[8].to_u32() | (r.words[9].to_u32() << 16)
+}
+
+priv fn rec_is_down(r: InputRecord) -> bool {
+    r.words[0] == KEY_EVENT && (r.words[2] != 0u16 || r.words[3] != 0u16)
+}
+
+priv fn rec_is_mouse_move(r: InputRecord) -> bool {
+    r.words[0] == MOUSE_EVENT && rec_flags(r) == 1u32
+}
+
+priv fn rec_make_vt(unit: u16) -> InputRecord {
+    if unit == 0u16 {
+        return InputRecord { words: [KEY_EVENT, 0u16, 1u16, 0u16, 1u16, 0x20u16, 0u16, 0u16, 8u16, 0u16] }
+    }
+    InputRecord { words: [KEY_EVENT, 0u16, 1u16, 0u16, 1u16, 0u16, 0u16, unit, 0u16, 0u16] }
+}
+
+priv fn rec_make_key(unit: u16) -> InputRecord {
+    let vk: u16 = if unit >= 0x61u16 && unit <= 0x7Au16 {
+        unit - 0x20u16
+    } else if (unit >= 0x30u16 && unit <= 0x39u16)
+        || (unit >= 0x41u16 && unit <= 0x5Au16)
+        || unit == 8u16 || unit == 9u16 || unit == 13u16 || unit == 27u16 || unit == 32u16
+    {
+        unit
+    } else {
+        0u16
+    }
+    InputRecord { words: [KEY_EVENT, 0u16, 1u16, 0u16, 1u16, vk, 0u16, unit, 0u16, 0u16] }
+}
+
+priv fn rec_ctrl_event(r: InputRecord, mode: u32) -> Option<u32> {
+    if r.words[0] != KEY_EVENT { return .None }
+    let flags = rec_flags(r)
+    if (mode & 1u32) != 0u32 && r.words[7] == 3u16 && (flags & 0x100u32) == 0u32 {
+        return .Some(0u32) // CTRL_C_EVENT
+    }
+    if r.words[7] == 0u16 && r.words[5] == 3u16 && flags == 8u32 {
+        return .Some(1u32) // CTRL_BREAK_EVENT
+    }
+    .None
+}
+
+priv fn rec_to_vt_text(r: InputRecord, app_cursor: bool, mut text: Vec<u16>) {
+    let vk = r.words[5]
+    let ch = r.words[7]
+    let flags = rec_flags(r)
+    if !rec_is_down(r) {
+        if vk == 0x12u16 && (flags & 0x20u32) != 0u32 && ch != 0u16 {
+            text.push(ch)
+        }
+        return
+    }
+    let altgr = (flags & 9u32) == 9u32
+    let shift = (flags & 16u32) != 0u32
+    let alt = !altgr && (flags & 3u32) != 0u32
+    let ctrl = !altgr && (flags & 12u32) != 0u32
+    let modifier: u16 = 1u16
+        + (if shift { 1u16 } else { 0u16 })
+        + (if alt { 2u16 } else { 0u16 })
+        + (if ctrl { 4u16 } else { 0u16 })
+    let has_special = false
+    let sp_arg: u16 = 0u16
+    let sp_tail: u8 = 0u8
+    let sp_ss3 = false
+    if vk == 0x21u16 || vk == 0x22u16 {
+        has_special = true
+        sp_arg = vk - 0x21u16 + 5u16
+        sp_tail = 126u8 // '~'
+    } else if vk >= 0x23u16 && vk <= 0x28u16 {
+        let tails: [u8; 6] = [70u8, 72u8, 68u8, 65u8, 67u8, 66u8] // FHDACB
+        has_special = true
+        sp_arg = 1u16
+        sp_tail = tails[(vk - 0x23u16).to_u64()]
+        sp_ss3 = app_cursor
+    } else if vk == 0x2Du16 || vk == 0x2Eu16 {
+        has_special = true
+        sp_arg = vk - 0x2Du16 + 2u16
+        sp_tail = 126u8
+    } else if vk >= 0x70u16 && vk <= 0x73u16 {
+        has_special = true
+        sp_arg = 1u16
+        sp_tail = 80u8 + (vk - 0x70u16).to_u8() // 'P'
+        sp_ss3 = true
+    } else if vk >= 0x74u16 && vk <= 0x83u16 {
+        let fnums: [u16; 16] = [
+            15u16, 17u16, 18u16, 19u16, 20u16, 21u16, 23u16, 24u16,
+            25u16, 26u16, 28u16, 29u16, 31u16, 32u16, 33u16, 34u16,
+        ]
+        has_special = true
+        sp_arg = fnums[(vk - 0x74u16).to_u64()]
+        sp_tail = 126u8
+    }
+    if has_special {
+        text.push(27u16)
+        text.push(if sp_ss3 && modifier == 1u16 { 79u16 } else { 91u16 })
+        if sp_tail == 126u8 || modifier != 1u16 {
+            if sp_arg >= 10u16 { text.push(48u16 + sp_arg / 10u16) }
+            text.push(48u16 + sp_arg % 10u16)
+        }
+        if modifier != 1u16 {
+            text.push(59u16)
+            text.push(48u16 + modifier)
+        }
+        text.push(sp_tail.to_u16())
+        return
+    }
+    if alt { text.push(27u16) }
+    match vk {
+        8u16 => text.push(if ctrl { 8u16 } else { 127u16 })
+        9u16 if shift => {
+            text.push(27u16)
+            text.push(91u16)
+            text.push(90u16)
+        }
+        9u16 => text.push(9u16)
+        13u16 => text.push(if ctrl { 10u16 } else { 13u16 })
+        0x13u16 => text.push(26u16)
+        0x1Bu16 => text.push(27u16)
+        0x20u16 if ctrl => text.push(0u16)
+        _ if ch != 0u16 => text.push(ch)
+        _ => text.clear()
+    }
+}
+
+priv fn refresh_input_ready(state: Kernel32EState) needs { Kernel32EHost } {
+    let signaled = state.console_input.closed || !state.console_input.records.is_empty()
+    Kernel32EHost.console_signal_input_ready(signaled)
+}
+
+/// Append or prepend input records with single-mouse-move coalescing.
+pub fn enqueue_console_records(
+    mut state: Kernel32EState,
+    records: [InputRecord],
+    prepend: bool,
+) -> Result<(), u32> needs { Kernel32EHost } {
+    if state.console_input.closed { return .Err(ERROR_INVALID_HANDLE) }
+    if records.len() == 0u64 { return .Ok(()) }
+    if !prepend && records.len() == 1u64 && rec_is_mouse_move(records[0])
+        && !state.console_input.records.is_empty()
+    {
+        let last_idx = state.console_input.records.len() - 1u64
+        if rec_is_mouse_move(state.console_input.records[last_idx]) {
+            state.console_input.records[last_idx] = records[0]
+            refresh_input_ready(state)
+            return .Ok(())
+        }
+    }
+    if records.len() > CONSOLE_MAX_RECORDS - state.console_input.records.len() {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if !prepend {
+        for i in 0u64..records.len() {
+            state.console_input.records.push(records[i])
+        }
+    } else {
+        let next: Vec<InputRecord> = Vec.with_capacity(records.len() + state.console_input.records.len())
+        for i in 0u64..records.len() { next.push(records[i]) }
+        for i in 0u64..state.console_input.records.len() { next.push(state.console_input.records[i]) }
+        state.console_input.records = move next
+    }
+    refresh_input_ready(state)
+    .Ok(())
+}
+
+priv fn drain_record_prefix(move v: Vec<InputRecord>, count: u64) -> Vec<InputRecord> {
+    if count == 0u64 { return v }
+    if count >= v.len() { return Vec.new() }
+    let rem = v.len() - count
+    let out: Vec<InputRecord> = Vec.with_capacity(rem)
+    for i in count..v.len() { out.push(v[i]) }
+    out
+}
+
+priv fn poll_host_input_into_queue(mut state: Kernel32EState) needs { Kernel32EHost } {
+    if state.console_input.closed { return }
+    let bytes = Kernel32EHost.console_poll_host_input()
+    if bytes.is_empty() { return }
+    let units = match decode_utf8_to_u16(bytes.view_of(), false) {
+        .Ok(u) => move u
+        .Err(_) => { return }
+    }
+    let after_cr = false
+    for i in 0u64..units.len() {
+        if state.console_input.records.len() >= CONSOLE_MAX_RECORDS { break }
+        let u = units[i]
+        let was_cr = after_cr
+        after_cr = u == 13u16
+        if u == 10u16 && was_cr { continue }
+        state.console_input.records.push(rec_make_key(if u == 10u16 { 13u16 } else { u }))
+    }
+    refresh_input_ready(state)
+}
+
+/// Bridge helper for `GetNumberOfConsoleInputEvents`.
+pub fn console_input_count(
+    mut state: Kernel32EState,
+    handle: u64,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if count_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if resolve_input_handle(state, handle, CONSOLE_READ) is .Err(e) { return fail_bool(e) }
+    poll_host_input_into_queue(mut state)
+    if store_dword_checked(count_va, state.console_input.records.len().to_u32()) is .Err(e) {
+        return fail_bool(e)
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Input queue exports (11 exports)
+// ---------------------------------------------------------------------------
+
+pub fn k32_flush_console_input_buffer(
+    mut state: Kernel32EState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if resolve_input_handle(state, handle, CONSOLE_WRITE) is .Err(e) { return fail_bool(e) }
+    if state.console_input.closed { return fail_bool(ERROR_INVALID_HANDLE) }
+    state.console_input.records = Vec.new()
+    state.console_input.pending = Vec.new()
+    state.console_input.ansi_tail = Vec.new()
+    state.console_input.has_write_lead = false
+    refresh_input_ready(state)
+    WIN32_TRUE
+}
+
+priv fn read_guest_records(
+    src_va: u64,
+    n: u64,
+) -> Result<Vec<InputRecord>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let raw = match read_guest_bytes(src_va, n * RECORD_BYTES) {
+        .Ok(b) => move b
+        .Err(e) => { return .Err(e) }
+    }
+    let out: Vec<InputRecord> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let base = i * RECORD_BYTES
+        let words: [u16; 10] = [0u16; 10]
+        for w in 0u64..10u64 {
+            words[w] = read_le_u16(raw.view_of(), base + w * 2u64)
+        }
+        out.push(InputRecord { words })
+    }
+    .Ok(move out)
+}
+
+priv fn write_guest_records(
+    dst_va: u64,
+    recs: [InputRecord],
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if recs.len() == 0u64 { return .Ok(()) }
+    let out: Vec<u8> = Vec.with_capacity(recs.len() * RECORD_BYTES)
+    for i in 0u64..recs.len() {
+        let r = recs[i]
+        for w in 0u64..10u64 { push_le_u16(mut out, r.words[w]) }
+    }
+    write_guest_bytes(dst_va, out.view_of())
+}
+
+priv fn receive_normalized_record(
+    rec: InputRecord,
+    mode: u32,
+    app_cursor: bool,
+    mut records: Vec<InputRecord>,
+    mut events: Vec<u32>,
+    mut seq: Vec<u16>,
+) -> Result<(), u32> {
+    if rec_ctrl_event(rec, mode) is .Some(ev) {
+        if rec_is_down(rec) { events.push(ev) }
+        return .Ok(())
+    }
+    if (mode & CONSOLE_VT_INPUT) != 0u32 && rec.words[0] == KEY_EVENT {
+        seq.clear()
+        rec_to_vt_text(rec, app_cursor, mut seq)
+        if seq.len() > CONSOLE_MAX_RECORDS - records.len() {
+            return .Err(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        for i in 0u64..seq.len() {
+            records.push(rec_make_vt(seq[i]))
+        }
+        return .Ok(())
+    }
+    records.push(rec)
+    .Ok(())
+}
+
+priv fn write_input_impl(
+    mut state: Kernel32EState,
+    handle: u64,
+    src_va: u64,
+    length: u32,
+    written_va: u64,
+    ansi: bool,
+    prepend: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if written_va == 0u64 || (length != 0u32 && src_va == 0u64) {
+        return fail_bool(ERROR_INVALID_ACCESS)
+    }
+    if store_dword_checked(written_va, 0u32) is .Err(e) { return fail_bool(e) }
+    let (cp, mode) = match resolve_input_handle(state, handle, CONSOLE_WRITE) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    let n = length.to_u64()
+    if n == 0u64 { return WIN32_TRUE }
+    if n > CONSOLE_MAX_RECORDS { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    let supplied = match read_guest_records(src_va, n) {
+        .Ok(r) => move r
+        .Err(e) => { return fail_bool(e) }
+    }
+    let app_cursor = false
+    if (mode & CONSOLE_VT_INPUT) != 0u32 {
+        let aid = console_active_screen_id(state)
+        if state.console_screens.get_view(aid) is .Some(s) {
+            app_cursor = s.application_cursor
+        }
+    }
+    let records: Vec<InputRecord> = Vec.with_capacity(n)
+    let events: Vec<u32> = Vec.new()
+    let seq: Vec<u16> = Vec.new()
+    let has_lead = state.console_input.has_write_lead && state.console_input.write_lead_cp == cp
+    let lead_rec = state.console_input.write_lead_rec
+    let normalized: u32 = 0u32
+    for i in 0u64..n {
+        let rec = supplied[i]
+        if !ansi {
+            normalized += 1u32
+            if receive_normalized_record(rec, mode, app_cursor, mut records, mut events, mut seq) is .Err(e) {
+                return fail_bool(e)
+            }
+        } else if rec.words[0] != KEY_EVENT {
+            has_lead = false
+            normalized += 1u32
+            if receive_normalized_record(rec, mode, app_cursor, mut records, mut events, mut seq) is .Err(e) {
+                return fail_bool(e)
+            }
+        } else {
+            let byte = (rec.words[7] & 0xFFu16).to_u8()
+            if has_lead {
+                has_lead = false
+                let pair = [(lead_rec.words[7] & 0xFFu16).to_u8(), byte]
+                let units = match Kernel32EHost.decode_cp(cp, pair, true) {
+                    .Ok(u) => move u
+                    .Err(e) => { return fail_bool(e) }
+                }
+                for k in 0u64..units.len() {
+                    let saved = lead_rec
+                    saved.words[7] = units[k]
+                    normalized += 1u32
+                    if receive_normalized_record(saved, mode, app_cursor, mut records, mut events, mut seq) is .Err(e) {
+                        return fail_bool(e)
+                    }
+                }
+            } else if Kernel32EHost.is_dbcs_lead_byte(cp, byte) {
+                has_lead = true
+                lead_rec = rec
+            } else {
+                match ansi_char_to_u16(cp, byte) {
+                    .Ok(u) => { rec.words[7] = u }
+                    .Err(e) => { return fail_bool(e) }
+                }
+                normalized += 1u32
+                if receive_normalized_record(rec, mode, app_cursor, mut records, mut events, mut seq) is .Err(e) {
+                    return fail_bool(e)
+                }
+            }
+        }
+    }
+    if enqueue_console_records(mut state, records.view_of(), prepend) is .Err(e) {
+        return fail_bool(e)
+    }
+    if ansi {
+        state.console_input.has_write_lead = has_lead
+        state.console_input.write_lead_cp = cp
+        state.console_input.write_lead_rec = lead_rec
+    }
+    if store_dword_checked(written_va, normalized) is .Err(e) { return fail_bool(e) }
+    for i in 0u64..events.len() {
+        Kernel32EHost.console_generate_ctrl_event(events[i], 0u32)
+    }
+    WIN32_TRUE
+}
+
+priv fn read_input_impl(
+    mut state: Kernel32EState,
+    handle: u64,
+    dst_va: u64,
+    length: u32,
+    count_va: u64,
+    flags: u16,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if count_va == 0u64 || (length != 0u32 && dst_va == 0u64) {
+        return fail_bool(ERROR_INVALID_ACCESS)
+    }
+    if store_dword_checked(count_va, 0u32) is .Err(e) { return fail_bool(e) }
+    if (flags & bnot16(CONSOLE_READ_NOREMOVE | CONSOLE_READ_NOWAIT)) != 0u16 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let (cp, _) = match resolve_input_handle(state, handle, CONSOLE_READ) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    if length == 0u32 { return WIN32_TRUE }
+    let cap = min_u64(length.to_u64(), CONSOLE_MAX_RECORDS)
+    if !guest_accessible(dst_va, cap * RECORD_BYTES, true) { return fail_bool(ERROR_NOACCESS) }
+    if state.console_input.closed { return fail_bool(ERROR_INVALID_HANDLE) }
+    if !ansi { state.console_input.ansi_tail = Vec.new() }
+    if state.console_input.ansi_tail.is_empty() && state.console_input.records.is_empty() {
+        poll_host_input_into_queue(mut state)
+    }
+    if state.console_input.ansi_tail.is_empty() && state.console_input.records.is_empty() {
+        // Non-blocking in single-threaded Blood runtime: returns 0 records instead of hanging.
+        return WIN32_TRUE
+    }
+    let cached = min_u64(state.console_input.ansi_tail.len(), cap)
+    let output: Vec<InputRecord> = Vec.with_capacity(min_u64(cap, cached + state.console_input.records.len()))
+    let extra: Vec<InputRecord> = Vec.new()
+    for i in 0u64..cached {
+        output.push(state.console_input.ansi_tail[i])
+    }
+    let taken: u64 = 0u64
+    if cached < cap {
+        let total = state.console_input.records.len()
+        while taken < total {
+            let rec = state.console_input.records[taken]
+            taken += 1u64
+            if ansi && rec.words[0] == KEY_EVENT && rec.words[7] >= 0x80u16 {
+                let single = [rec.words[7]]
+                let enc = match Kernel32EHost.encode_cp(cp, single) {
+                    .Ok(v) => move v
+                    .Err(e) => { return fail_bool(e) }
+                }
+                for k in 0u64..enc.bytes.len() {
+                    let part = rec
+                    part.words[7] = enc.bytes[k].to_u16()
+                    if output.len() < cap { output.push(part) } else { extra.push(part) }
+                }
+            } else if output.len() < cap {
+                output.push(rec)
+            } else {
+                extra.push(rec)
+            }
+            if output.len() == cap { break }
+        }
+    }
+    if write_guest_records(dst_va, output.view_of()) is .Err(e) { return fail_bool(e) }
+    if store_dword_checked(count_va, output.len().to_u32()) is .Err(e) { return fail_bool(e) }
+    if (flags & CONSOLE_READ_NOREMOVE) == 0u16 {
+        let old_tail = std.mem.replace(mut state.console_input.ansi_tail, Vec.new())
+        let next_tail = drain_record_prefix(move old_tail, cached)
+        for i in 0u64..extra.len() { next_tail.push(extra[i]) }
+        state.console_input.ansi_tail = move next_tail
+        let old_recs = std.mem.replace(mut state.console_input.records, Vec.new())
+        state.console_input.records = drain_record_prefix(move old_recs, taken)
+        refresh_input_ready(state)
+    }
+    WIN32_TRUE
+}
+
+pub fn k32_write_console_input_w(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    write_input_impl(mut st, h, src, len, cnt, false, false)
+}
+pub fn k32_write_console_input_a(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    write_input_impl(mut st, h, src, len, cnt, true, false)
+}
+pub fn k32_write_console_input_vdm_w(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    write_input_impl(mut st, h, src, len, cnt, false, true)
+}
+pub fn k32_write_console_input_vdm_a(mut st: Kernel32EState, h: u64, src: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    write_input_impl(mut st, h, src, len, cnt, true, true)
+}
+pub fn k32_read_console_input_ex_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64, flags: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    read_input_impl(mut st, h, dst, len, cnt, flags, false)
+}
+pub fn k32_read_console_input_ex_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64, flags: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    read_input_impl(mut st, h, dst, len, cnt, flags, true)
+}
+pub fn k32_read_console_input_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    read_input_impl(mut st, h, dst, len, cnt, 0u16, false)
+}
+pub fn k32_read_console_input_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    read_input_impl(mut st, h, dst, len, cnt, 0u16, true)
+}
+pub fn k32_peek_console_input_w(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    read_input_impl(mut st, h, dst, len, cnt, CONSOLE_READ_NOREMOVE | CONSOLE_READ_NOWAIT, false)
+}
+pub fn k32_peek_console_input_a(mut st: Kernel32EState, h: u64, dst: u64, len: u32, cnt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    read_input_impl(mut st, h, dst, len, cnt, CONSOLE_READ_NOREMOVE | CONSOLE_READ_NOWAIT, true)
+}
+
+// ---------------------------------------------------------------------------
+// Command history exports (9 exports) & helper
+// ---------------------------------------------------------------------------
+
+priv fn clone_u16_lines_tail(move src: Vec<Vec<u16>>, drop_n: u64) -> Vec<Vec<u16>> {
+    if drop_n == 0u64 { return src }
+    if drop_n >= src.len() { return Vec.new() }
+    let out: Vec<Vec<u16>> = Vec.with_capacity(src.len() - drop_n)
+    for i in drop_n..src.len() {
+        out.push(clone_u16_vec(src[i].view_of()))
+    }
+    out
+}
+
+/// Push a non-empty command line into the per-exe history ring (for `ReadConsole` bridges).
+pub fn console_push_history_line(mut state: Kernel32EState, exe_units: [u16], line: [u16]) {
+    if line.len() == 0u64 { return }
+    let key = u16_map_key(fold_u16_key(exe_units).view_of())
+    let hb = match state.console_input.history.remove(key.clone()) {
+        .Some(raw) => move raw
+        .None => HistoryBuffer { capacity: 50u64, lines: Vec.new() }
+    }
+    if hb.capacity == 0u64 {
+        state.console_input.history.insert(key, move hb)
+        return
+    }
+    if !hb.lines.is_empty() && u16_eq(hb.lines[hb.lines.len() - 1u64].view_of(), line) {
+        state.console_input.history.insert(key, move hb)
+        return
+    }
+    if hb.lines.len() >= hb.capacity {
+        let drop_n = hb.lines.len() - hb.capacity + 1u64
+        let old = std.mem.replace(mut hb.lines, Vec.new())
+        hb.lines = clone_u16_lines_tail(move old, drop_n)
+    }
+    hb.lines.push(clone_u16_vec(line))
+    state.console_input.history.insert(key, move hb)
+}
+
+priv fn command_history_impl(
+    state: Kernel32EState,
+    exe_va: u64,
+    wide: bool,
+    has_out: bool,
+    dst_va: u64,
+    capacity: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
+    let cp = state.console_in_cp
+    let exe_raw = match read_console_text(exe_va, wide, cp) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_u32(e) }
+    }
+    let key = u16_map_key(fold_u16_key(exe_raw.view_of()).view_of())
+    let units: Vec<u16> = Vec.new()
+    if state.console_input.history.get_view(key) is .Some(hb) {
+        for i in 0u64..hb.lines.len() {
+            let line = hb.lines[i]
+            for j in 0u64..line.len() { units.push(line[j]) }
+            units.push(0u16)
+        }
+    }
+    let out_opt: Option<u64> = if has_out { .Some(dst_va) } else { .None }
+    match write_packed_strings(units.view_of(), wide, cp, out_opt, capacity) {
+        .Ok(n) => n
+        .Err(e) => fail_u32(e)
+    }
+}
+
+priv fn history_limit_impl(
+    mut state: Kernel32EState,
+    exe_va: u64,
+    wide: bool,
+    has_limit: bool,
+    limit: u32,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return .Err(ERROR_INVALID_HANDLE) }
+    let cp = state.console_in_cp
+    let exe_raw = match read_console_text(exe_va, wide, cp) {
+        .Ok(u) => move u
+        .Err(e) => { return .Err(e) }
+    }
+    let key = u16_map_key(fold_u16_key(exe_raw.view_of()).view_of())
+    if has_limit {
+        let cap = limit.to_u64()
+        let hb = match state.console_input.history.remove(key.clone()) {
+            .Some(raw) => move raw
+            .None => HistoryBuffer { capacity: 50u64, lines: Vec.new() }
+        }
+        hb.capacity = cap
+        if hb.lines.len() > cap {
+            let drop_n = hb.lines.len() - cap
+            let old = std.mem.replace(mut hb.lines, Vec.new())
+            hb.lines = clone_u16_lines_tail(move old, drop_n)
+        }
+        state.console_input.history.insert(key, move hb)
+    } else if state.console_input.history.remove(key.clone()) is .Some(raw) {
+        let hb = move raw
+        hb.lines = Vec.new()
+        state.console_input.history.insert(key, move hb)
+    }
+    .Ok(())
+}
+
+pub fn k32_get_console_command_history_length_a(st: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    command_history_impl(st, exe, false, false, 0u64, 0u32)
+}
+pub fn k32_get_console_command_history_length_w(st: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    command_history_impl(st, exe, true, false, 0u64, 0u32)
+}
+pub fn k32_get_console_command_history_a(st: Kernel32EState, dst: u64, bytes: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    command_history_impl(st, exe, false, true, dst, bytes)
+}
+pub fn k32_get_console_command_history_w(st: Kernel32EState, dst: u64, bytes: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    command_history_impl(st, exe, true, true, dst, bytes)
+}
+pub fn k32_set_console_number_of_commands_a(mut st: Kernel32EState, limit: u32, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    match history_limit_impl(mut st, exe, false, true, limit) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e)
+    }
+}
+pub fn k32_set_console_number_of_commands_w(mut st: Kernel32EState, limit: u32, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    match history_limit_impl(mut st, exe, true, true, limit) {
+        .Ok(_) => WIN32_TRUE
+        .Err(e) => fail_bool(e)
+    }
+}
+pub fn k32_set_console_command_history_mode(mut st: Kernel32EState, mode: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if mode > 1u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !st.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    st.console_in_mode = st.console_in_mode | 0x80u32 // ENABLE_EXTENDED_FLAGS
+    if mode == 0u32 {
+        st.console_in_mode = st.console_in_mode | 0x20u32 // ENABLE_INSERT_MODE
+    } else {
+        st.console_in_mode = st.console_in_mode & bnot32(0x20u32)
+    }
+    WIN32_TRUE
+}
+pub fn k32_expunge_console_command_history_a(mut st: Kernel32EState, exe: u64) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if history_limit_impl(mut st, exe, false, false, 0u32) is .Err(e) { set_last_error(e) }
+}
+pub fn k32_expunge_console_command_history_w(mut st: Kernel32EState, exe: u64) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if history_limit_impl(mut st, exe, true, false, 0u32) is .Err(e) { set_last_error(e) }
+}

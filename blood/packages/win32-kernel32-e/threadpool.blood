@@ -1,0 +1,1338 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/threadpool.rs and
+// crates/win32-rt/src/kernel32/threadpool/{cleanup,objects,scheduler}.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/threadpool.c (Copyright 2006 Robert
+// Shearman, 2014-2016 Sebastian Lackner) and dlls/{kernel32,kernelbase}/sync.c
+// (Copyright 1998 Alexandre Julliard).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Extended threadpool APIs (26 exports missing from `win32-kernel32`):
+/// callback-instance deferred actions, pool stack information,
+/// `SetThreadpoolTimerEx`, legacy timer queues, legacy registered waits, and
+/// threadpool I/O (`CreateThreadpoolIo` / `Start` / `Cancel` / `Wait` / `Close`).
+namespace win32_kernel32_e
+
+priv const WT_EXECUTEINIOTHREAD: u32 = 0x01u32
+priv const WT_EXECUTEONLYONCE: u32 = 0x08u32
+priv const WT_EXECUTELONGFUNCTION: u32 = 0x10u32
+priv const WT_ALLOWED_FLAGS: u32 = WT_EXECUTEINIOTHREAD | WT_EXECUTEONLYONCE | WT_EXECUTELONGFUNCTION
+priv const MAX_POOL_WORKERS: u64 = 32u64
+
+// ---------------------------------------------------------------------------
+// Internal threadpool record types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CallbackInstance {
+    pub handle: u64
+    pub pool: u64
+    pub owner_kind: u32 // 0 = external/other, 1 = tp_io, 2 = legacy_timer, 3 = legacy_wait
+    pub owner_handle: u64
+    pub disassociated: bool
+    pub may_run_long: bool
+    pub critical_section: u64
+    pub mutex: u64
+    pub semaphore: u64
+    pub semaphore_count: u32
+    pub event: u64
+    pub library: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LegacyQueueObj {
+    pub pending: u64
+    pub deleting: bool
+    pub completion_event: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LegacyTimerObj {
+    pub queue: u64
+    pub cb_va: u64
+    pub param: u64
+    pub due_ns: u64
+    pub period_ms: u32
+    pub armed: bool
+    pub long_function: bool
+    pub pending: u64
+    pub generation: u64
+    pub completion_event: u64
+    pub deleted: bool
+}
+
+@derive(Eq, Show)
+pub struct LegacyWaitObj {
+    pub object: u64
+    pub pinned_object: u64
+    pub cb_va: u64
+    pub param: u64
+    pub milliseconds: u32
+    pub has_deadline: bool
+    pub deadline_ns: u64
+    pub once: bool
+    pub armed: bool
+    pub long_function: bool
+    pub pending: u64
+    pub generation: u64
+    pub completion_event: u64
+    pub deleted: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct TpIoQueuedCompletion {
+    pub overlapped: u64
+    pub nt_status: u64
+    pub bytes: u64
+    pub generation: u64
+}
+
+pub struct TpIoObj {
+    pub file_handle: u64
+    pub bound: bool
+    pub native: bool
+    pub cb_va: u64
+    pub ctx: u64
+    pub pool: u64
+    pub cleanup_group: u64
+    pub cancel_cb: u64
+    pub finalizer: u64
+    pub race_dll: u64
+    pub long_function: bool
+    pub closing: bool
+    pub pending_io: u64
+    pub skipped_io: u64
+    pub queued: Vec<TpIoQueuedCompletion>
+    pub running_callbacks: u64
+    pub disassociated: u64
+    pub generation: u64
+    pub cancel_waiters: u64
+}
+
+// ---------------------------------------------------------------------------
+// Callback-instance lifecycle & 6 exports
+// ---------------------------------------------------------------------------
+
+priv fn bool_from_status(
+    status: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if status == STATUS_SUCCESS {
+        WIN32_TRUE
+    } else {
+        fail_bool(Kernel32EHost.ntstatus_to_dos_error(status))
+    }
+}
+
+/// Push a live transient `PTP_CALLBACK_INSTANCE` for the calling thread.
+/// Embedders wrapping `win32-kernel32` callbacks should call this before
+/// invoking the callback and `end_callback_instance` right after.
+pub fn begin_callback_instance(
+    mut state: Kernel32EState,
+    pool: u64,
+    owner_kind: u32,
+    owner_handle: u64,
+    long_function: bool,
+) -> u64 needs { Kernel32EHost } {
+    let tid = Kernel32EHost.current_thread_id()
+    let handle = alloc_local_handle(mut state, HANDLE_BASE_CB_INST)
+    let inst = CallbackInstance {
+        handle
+        pool
+        owner_kind
+        owner_handle
+        disassociated: false
+        may_run_long: long_function
+        critical_section: 0u64
+        mutex: 0u64
+        semaphore: 0u64
+        semaphore_count: 0u32
+        event: 0u64
+        library: 0u64
+    }
+    let stack = match state.cb_instances.remove(tid) {
+        .Some(raw) => move raw
+        .None => Vec.new()
+    }
+    stack.push(move inst)
+    state.cb_instances.insert(tid, move stack)
+    handle
+}
+
+/// Pop the active `PTP_CALLBACK_INSTANCE` for the calling thread and execute
+/// registered return actions in `tp_object_execute` order (stopping on the
+/// first failing mutex/semaphore/event release). Returns `true` if disassociated.
+pub fn end_callback_instance(
+    mut state: Kernel32EState,
+    inst_handle: u64,
+) -> bool needs { Kernel32EHost } {
+    let tid = Kernel32EHost.current_thread_id()
+    let .Some(raw) = state.cb_instances.remove(tid) else { return false }
+    let stack = move raw
+    if stack.is_empty() { return false }
+    if stack[stack.len() - 1u64].handle != inst_handle {
+        state.cb_instances.insert(tid, move stack)
+        return false
+    }
+    let .Ok(top) = (try stack.pop()) else {
+        state.cb_instances.insert(tid, move stack)
+        return false
+    }
+    if !stack.is_empty() {
+        state.cb_instances.insert(tid, move stack)
+    }
+    if top.critical_section != 0u64 {
+        Kernel32EHost.leave_critical_section(top.critical_section)
+    }
+    if top.mutex != 0u64 && !Kernel32EHost.release_mutex(top.mutex) {
+        return top.disassociated
+    }
+    if top.semaphore != 0u64
+        && !Kernel32EHost.release_semaphore(top.semaphore, top.semaphore_count.cast_signed())
+    {
+        return top.disassociated
+    }
+    if top.event != 0u64 && !Kernel32EHost.set_event(top.event) {
+        return top.disassociated
+    }
+    if top.library != 0u64 {
+        Kernel32EHost.free_library(top.library)
+    }
+    top.disassociated
+}
+
+priv fn peek_active_instance(
+    mut state: Kernel32EState,
+    inst_handle: u64,
+) -> Option<(u32, Vec<CallbackInstance>, CallbackInstance)> needs { Kernel32EHost } {
+    if inst_handle == 0u64 { return .None }
+    let tid = Kernel32EHost.current_thread_id()
+    let .Some(raw) = state.cb_instances.remove(tid) else { return .None }
+    let stack = move raw
+    if stack.is_empty() { return .None }
+    if stack[stack.len() - 1u64].handle != inst_handle {
+        state.cb_instances.insert(tid, move stack)
+        return .None
+    }
+    let .Ok(top) = (try stack.pop()) else {
+        state.cb_instances.insert(tid, move stack)
+        return .None
+    }
+    .Some((tid, move stack, move top))
+}
+
+priv fn put_back_instance(
+    mut state: Kernel32EState,
+    tid: u32,
+    move stack: Vec<CallbackInstance>,
+    move top: CallbackInstance,
+) {
+    stack.push(move top)
+    state.cb_instances.insert(tid, move stack)
+}
+
+pub fn k32_set_event_when_callback_returns(
+    mut state: Kernel32EState,
+    inst: u64,
+    ev: u64,
+) needs { Kernel32EHost } {
+    let .Some((tid, stack, top)) = peek_active_instance(mut state, inst) else { return }
+    let cur = move top
+    if cur.event == 0u64 { cur.event = ev }
+    put_back_instance(mut state, tid, move stack, move cur)
+}
+
+pub fn k32_leave_critical_section_when_callback_returns(
+    mut state: Kernel32EState,
+    inst: u64,
+    cs: u64,
+) needs { Kernel32EHost } {
+    let .Some((tid, stack, top)) = peek_active_instance(mut state, inst) else { return }
+    let cur = move top
+    if cur.critical_section == 0u64 { cur.critical_section = cs }
+    put_back_instance(mut state, tid, move stack, move cur)
+}
+
+pub fn k32_release_mutex_when_callback_returns(
+    mut state: Kernel32EState,
+    inst: u64,
+    mutex: u64,
+) needs { Kernel32EHost } {
+    let .Some((tid, stack, top)) = peek_active_instance(mut state, inst) else { return }
+    let cur = move top
+    if cur.mutex == 0u64 { cur.mutex = mutex }
+    put_back_instance(mut state, tid, move stack, move cur)
+}
+
+pub fn k32_release_semaphore_when_callback_returns(
+    mut state: Kernel32EState,
+    inst: u64,
+    semaphore: u64,
+    count: u32,
+) needs { Kernel32EHost } {
+    let .Some((tid, stack, top)) = peek_active_instance(mut state, inst) else { return }
+    let cur = move top
+    if cur.semaphore == 0u64 {
+        cur.semaphore = semaphore
+        cur.semaphore_count = count
+    }
+    put_back_instance(mut state, tid, move stack, move cur)
+}
+
+/// Companion helper for `FreeLibraryWhenCallbackReturns` (registered in sibling slice).
+pub fn free_library_when_callback_returns(
+    mut state: Kernel32EState,
+    inst: u64,
+    module_base: u64,
+) needs { Kernel32EHost } {
+    let .Some((tid, stack, top)) = peek_active_instance(mut state, inst) else { return }
+    let cur = move top
+    if cur.library == 0u64 { cur.library = module_base }
+    put_back_instance(mut state, tid, move stack, move cur)
+}
+
+pub fn k32_callback_may_run_long(
+    mut state: Kernel32EState,
+    inst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Some((tid, stack, top)) = peek_active_instance(mut state, inst) else {
+        return bool_from_status(STATUS_UNSUCCESSFUL)
+    }
+    let cur = move top
+    if cur.may_run_long {
+        put_back_instance(mut state, tid, move stack, move cur)
+        return WIN32_TRUE
+    }
+    cur.may_run_long = true
+    let pool = cur.pool
+    let has_owner = cur.owner_kind != 0u32
+    put_back_instance(mut state, tid, move stack, move cur)
+    if !has_owner {
+        return bool_from_status(STATUS_UNSUCCESSFUL)
+    }
+    let status = Kernel32EHost.tp_pool_may_run_long(pool)
+    bool_from_status(status)
+}
+
+pub fn k32_disassociate_current_thread_from_callback(
+    mut state: Kernel32EState,
+    inst: u64,
+) needs { Kernel32EHost } {
+    let .Some((tid, stack, top)) = peek_active_instance(mut state, inst) else { return }
+    let cur = move top
+    if !cur.disassociated && cur.owner_kind != 0u32 {
+        cur.disassociated = true
+        let okind = cur.owner_kind
+        let oh = cur.owner_handle
+        put_back_instance(mut state, tid, move stack, move cur)
+        if okind == 1u32 {
+            if state.tp_ios.remove(oh) is .Some(raw_io) {
+                let io = move raw_io
+                io.disassociated += 1u64
+                state.tp_ios.insert(oh, move io)
+            }
+        }
+        return
+    }
+    put_back_instance(mut state, tid, move stack, move cur)
+}
+
+// ---------------------------------------------------------------------------
+// Pool stack information (2 exports) & SetThreadpoolTimerEx (1 export)
+// ---------------------------------------------------------------------------
+
+priv fn pool_stack_info(
+    mut state: Kernel32EState,
+    pool: u64,
+    info_va: u64,
+    set: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if info_va == 0u64 || !guest_accessible(info_va, 16u64, !set) {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !Kernel32EHost.tp_is_valid_pool(pool) {
+        return STATUS_INVALID_HANDLE
+    }
+    if set {
+        let reserve = port_guest_mem.GuestMemSys.rd_u64(info_va)
+        let commit = port_guest_mem.GuestMemSys.rd_u64(info_va + 8u64)
+        state.tp_pool_stacks.insert(pool, (reserve, commit))
+        return STATUS_SUCCESS
+    }
+    let sizes = match state.tp_pool_stacks.lookup(pool) {
+        .Some(pair) => pair
+        .None => match Kernel32EHost.tp_default_stack_sizes() {
+            .Some(pair) => pair
+            .None => { return STATUS_NOT_SUPPORTED }
+        }
+    }
+    let (reserve, commit) = sizes
+    port_guest_mem.GuestMemSys.wr_u64(info_va, reserve)
+    port_guest_mem.GuestMemSys.wr_u64(info_va + 8u64, commit)
+    STATUS_SUCCESS
+}
+
+pub fn k32_query_threadpool_stack_information(
+    mut state: Kernel32EState,
+    pool: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    bool_from_status(pool_stack_info(mut state, pool, info_va, false))
+}
+
+pub fn k32_set_threadpool_stack_information(
+    mut state: Kernel32EState,
+    pool: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    bool_from_status(pool_stack_info(mut state, pool, info_va, true))
+}
+
+/// Drop recorded stack limits when `CloseThreadpool` retires a pool handle.
+pub fn on_threadpool_closed(mut state: Kernel32EState, pool: u64) {
+    let _ = state.tp_pool_stacks.remove(pool)
+}
+
+pub fn k32_set_threadpool_timer_ex(
+    timer: u64,
+    due_va: u64,
+    period: u32,
+    window: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if timer == 0u64 { return WIN32_FALSE }
+    let has_due = due_va != 0u64
+    let due_ft: u64 = 0u64
+    if has_due {
+        if !guest_accessible(due_va, 8u64, false) {
+            return fail_bool(ERROR_NOACCESS)
+        }
+        due_ft = port_guest_mem.GuestMemSys.rd_u64(due_va)
+    }
+    match Kernel32EHost.tp_set_timer_ex(timer, has_due, due_ft, period, window) {
+        .Some(prev) => if prev { WIN32_TRUE } else { WIN32_FALSE }
+        .None => WIN32_FALSE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy timer queues (8 exports) & registered waits (4 exports)
+// ---------------------------------------------------------------------------
+
+priv fn check_legacy_flags(
+    flags: u32,
+    permit_once: bool,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if (flags & 0xFE00u32) != 0u32 || (!permit_once && (flags & WT_EXECUTEONLYONCE) != 0u32) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return false
+    }
+    if (flags & bnot32(WT_ALLOWED_FLAGS)) != 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return false
+    }
+    true
+}
+
+priv fn check_callback_va(
+    cb_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if cb_va != 0u64 && Kernel32EHost.is_callable(cb_va) {
+        return true
+    }
+    set_last_error(ERROR_INVALID_PARAMETER)
+    false
+}
+
+priv fn validate_completion_handle(
+    completion: u64,
+) -> Option<i32> needs { Kernel32EHost } {
+    // 0 = async(no event), 1 = sync (INVALID_HANDLE_VALUE), 2 = async(event)
+    if completion == INVALID_HANDLE_VALUE { return .Some(1i32) }
+    if completion == 0u64 { return .Some(0i32) }
+    if Kernel32EHost.is_event_handle(completion) { return .Some(2i32) }
+    .None
+}
+
+priv fn ms_to_ns(ms: u32) -> u64 {
+    ms.to_u64() * 1_000_000u64
+}
+
+pub fn k32_create_timer_queue(mut state: Kernel32EState) -> u64 {
+    let id = alloc_local_handle(mut state, HANDLE_BASE_TIMER_QUEUE)
+    state.legacy_queues.insert(id, LegacyQueueObj {
+        pending: 0u64
+        deleting: false
+        completion_event: 0u64
+    })
+    id
+}
+
+/// Shared inner entry point (preserves `*out_timer` on failure for `ntdll` callers).
+pub fn create_legacy_timer_inner(
+    mut state: Kernel32EState,
+    out_timer_va: u64,
+    timer_queue: u64,
+    cb_va: u64,
+    param: u64,
+    due_time_ms: u32,
+    period_ms: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if out_timer_va == 0u64 || cb_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !check_legacy_flags(flags, period_ms == 0u32) || !check_callback_va(cb_va) {
+        return WIN32_FALSE
+    }
+    if timer_queue != 0u64 {
+        let valid_q = match state.legacy_queues.lookup(timer_queue) {
+            .Some(q) => !q.deleting
+            .None => false
+        }
+        if !valid_q { return fail_bool(ERROR_INVALID_HANDLE) }
+    }
+    let id = alloc_local_handle(mut state, HANDLE_BASE_LEGACY_TIMER)
+    if store_qword_checked(out_timer_va, id) is .Err(_) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let due_ns = sat_add_u64(Kernel32EHost.now_monotonic_ns(), ms_to_ns(due_time_ms))
+    state.legacy_timers.insert(id, LegacyTimerObj {
+        queue: timer_queue
+        cb_va
+        param
+        due_ns
+        period_ms
+        armed: true
+        long_function: (flags & WT_EXECUTELONGFUNCTION) != 0u32
+        pending: 0u64
+        generation: 1u64
+        completion_event: 0u64
+        deleted: false
+    })
+    WIN32_TRUE
+}
+
+pub fn k32_create_timer_queue_timer(
+    mut state: Kernel32EState,
+    out_timer_va: u64,
+    timer_queue: u64,
+    cb_va: u64,
+    param: u64,
+    due_time_ms: u32,
+    period_ms: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let ok = create_legacy_timer_inner(mut state, out_timer_va, timer_queue, cb_va, param, due_time_ms, period_ms, flags)
+    if ok == WIN32_FALSE && out_timer_va != 0u64 {
+        let _ = store_qword_checked(out_timer_va, 0u64)
+    }
+    ok
+}
+
+pub fn k32_set_timer_queue_timer(
+    mut state: Kernel32EState,
+    queue: u64,
+    cb_va: u64,
+    ctx: u64,
+    due_ms: u32,
+    period_ms: u32,
+    prefer_io: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let flags: u32 = if prefer_io != WIN32_FALSE { 1u32 } else { 0u32 }
+    if cb_va == 0u64 || !check_legacy_flags(flags, period_ms == 0u32) || !check_callback_va(cb_va) {
+        return 0u64
+    }
+    if queue != 0u64 {
+        let valid_q = match state.legacy_queues.lookup(queue) {
+            .Some(q) => !q.deleting
+            .None => false
+        }
+        if !valid_q { return fail_null(ERROR_INVALID_HANDLE) }
+    }
+    let id = alloc_local_handle(mut state, HANDLE_BASE_LEGACY_TIMER)
+    let due_ns = sat_add_u64(Kernel32EHost.now_monotonic_ns(), ms_to_ns(due_ms))
+    state.legacy_timers.insert(id, LegacyTimerObj {
+        queue
+        cb_va
+        param: ctx
+        due_ns
+        period_ms
+        armed: true
+        long_function: false
+        pending: 0u64
+        generation: 1u64
+        completion_event: 0u64
+        deleted: false
+    })
+    id
+}
+
+pub fn k32_change_timer_queue_timer(
+    mut state: Kernel32EState,
+    _timer_queue: u64,
+    timer: u64,
+    due_ms: u32,
+    period_ms: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if timer == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(raw) = state.legacy_timers.remove(timer) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let t = raw
+    if t.deleted {
+        state.legacy_timers.insert(timer, t)
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    // `RtlUpdateTimer` leaves an expired one-shot timer alone (`only_if_armed = true`).
+    if t.armed {
+        t.due_ns = sat_add_u64(Kernel32EHost.now_monotonic_ns(), ms_to_ns(due_ms))
+        t.period_ms = period_ms
+        t.generation += 1u64
+    }
+    state.legacy_timers.insert(timer, t)
+    WIN32_TRUE
+}
+
+pub fn k32_delete_timer_queue_timer(
+    mut state: Kernel32EState,
+    _timer_queue: u64,
+    timer: u64,
+    completion: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if timer == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(comp_kind) = validate_completion_handle(completion) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let .Some(raw) = state.legacy_timers.remove(timer) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let t = raw
+    if t.deleted {
+        state.legacy_timers.insert(timer, t)
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    t.armed = false
+    t.deleted = true
+    t.generation += 1u64
+    if comp_kind == 1i32 {
+        return WIN32_TRUE
+    }
+    if t.pending != 0u64 {
+        t.completion_event = if comp_kind == 2i32 { completion } else { 0u64 }
+        state.legacy_timers.insert(timer, t)
+        return fail_bool(ERROR_IO_PENDING)
+    }
+    if comp_kind == 2i32 {
+        let _ = Kernel32EHost.set_event(completion)
+        return WIN32_TRUE
+    }
+    // RtlDeleteTimer returns STATUS_PENDING for NULL completion even when idle.
+    fail_bool(ERROR_IO_PENDING)
+}
+
+pub fn k32_cancel_timer_queue_timer(
+    mut state: Kernel32EState,
+    queue: u64,
+    timer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    k32_delete_timer_queue_timer(mut state, queue, timer, 0u64)
+}
+
+pub fn k32_delete_timer_queue_ex(
+    mut state: Kernel32EState,
+    timer_queue: u64,
+    completion: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Some(comp_kind) = validate_completion_handle(completion) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let .Some(raw_q) = state.legacy_queues.remove(timer_queue) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let q = raw_q
+    if q.deleting {
+        state.legacy_queues.insert(timer_queue, q)
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    // Disarm and remove all timers belonging to this queue (keep those with pending > 0).
+    let keys: Vec<u64> = Vec.new()
+    for k in state.legacy_timers.keys_view() { keys.push(k) }
+    for k in keys {
+        if state.legacy_timers.lookup(k) is .Some(tv) {
+            if tv.queue == timer_queue {
+                let t = tv
+                t.armed = false
+                t.deleted = true
+                t.generation += 1u64
+                if t.pending != 0u64 {
+                    state.legacy_timers.insert(k, t)
+                } else {
+                    let _ = state.legacy_timers.remove(k)
+                }
+            }
+        }
+    }
+    if comp_kind == 1i32 {
+        return WIN32_TRUE
+    }
+    if q.pending != 0u64 {
+        q.deleting = true
+        q.completion_event = if comp_kind == 2i32 { completion } else { 0u64 }
+        state.legacy_queues.insert(timer_queue, q)
+        return fail_bool(ERROR_IO_PENDING)
+    }
+    if comp_kind == 2i32 {
+        let _ = Kernel32EHost.set_event(completion)
+        return WIN32_TRUE
+    }
+    fail_bool(ERROR_IO_PENDING)
+}
+
+pub fn k32_delete_timer_queue(
+    mut state: Kernel32EState,
+    timer_queue: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    k32_delete_timer_queue_ex(mut state, timer_queue, 0u64)
+}
+
+/// Shared inner entry point (preserves `*out_wait` on failure for `ntdll` callers).
+pub fn register_wait_inner(
+    mut state: Kernel32EState,
+    out_wait_va: u64,
+    object: u64,
+    cb_va: u64,
+    ctx: u64,
+    milliseconds: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if out_wait_va == 0u64 || cb_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if !check_legacy_flags(flags, true) || !check_callback_va(cb_va) {
+        return WIN32_FALSE
+    }
+    let is_pseudo = object == CURRENT_PROCESS_HANDLE || object == CURRENT_THREAD_HANDLE
+    if !is_pseudo && !Kernel32EHost.is_waitable_handle(object) {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let pinned: u64 = if is_pseudo {
+        0u64
+    } else {
+        Kernel32EHost.duplicate_handle(object, 0u32, false, DUPLICATE_SAME_ACCESS) ?? 0u64
+    }
+    let id = alloc_local_handle(mut state, HANDLE_BASE_LEGACY_WAIT)
+    if store_qword_checked(out_wait_va, id) is .Err(_) {
+        if pinned != 0u64 { let _ = Kernel32EHost.close_handle(pinned) }
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let has_deadline = milliseconds != INFINITE_MS
+    let deadline_ns = if has_deadline {
+        sat_add_u64(Kernel32EHost.now_monotonic_ns(), ms_to_ns(milliseconds))
+    } else {
+        0u64
+    }
+    state.legacy_waits.insert(id, LegacyWaitObj {
+        object: if pinned != 0u64 { pinned } else { object }
+        pinned_object: pinned
+        cb_va
+        param: ctx
+        milliseconds
+        has_deadline
+        deadline_ns
+        once: (flags & WT_EXECUTEONLYONCE) != 0u32
+        armed: true
+        long_function: (flags & WT_EXECUTELONGFUNCTION) != 0u32
+        pending: 0u64
+        generation: 1u64
+        completion_event: 0u64
+        deleted: false
+    })
+    WIN32_TRUE
+}
+
+pub fn k32_register_wait_for_single_object(
+    mut state: Kernel32EState,
+    out_wait_va: u64,
+    object: u64,
+    cb_va: u64,
+    ctx: u64,
+    milliseconds: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let ok = register_wait_inner(mut state, out_wait_va, object, cb_va, ctx, milliseconds, flags)
+    if ok == WIN32_FALSE && out_wait_va != 0u64 {
+        let _ = store_qword_checked(out_wait_va, 0u64)
+    }
+    ok
+}
+
+pub fn k32_register_wait_for_single_object_ex(
+    mut state: Kernel32EState,
+    object: u64,
+    cb_va: u64,
+    ctx: u64,
+    milliseconds: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if cb_va == 0u64 || !check_legacy_flags(flags, true) || !check_callback_va(cb_va) {
+        return 0u64
+    }
+    let is_pseudo = object == CURRENT_PROCESS_HANDLE || object == CURRENT_THREAD_HANDLE
+    if !is_pseudo && !Kernel32EHost.is_waitable_handle(object) {
+        return fail_null(ERROR_INVALID_HANDLE)
+    }
+    let pinned: u64 = if is_pseudo {
+        0u64
+    } else {
+        Kernel32EHost.duplicate_handle(object, 0u32, false, DUPLICATE_SAME_ACCESS) ?? 0u64
+    }
+    let id = alloc_local_handle(mut state, HANDLE_BASE_LEGACY_WAIT)
+    let has_deadline = milliseconds != INFINITE_MS
+    let deadline_ns = if has_deadline {
+        sat_add_u64(Kernel32EHost.now_monotonic_ns(), ms_to_ns(milliseconds))
+    } else {
+        0u64
+    }
+    state.legacy_waits.insert(id, LegacyWaitObj {
+        object: if pinned != 0u64 { pinned } else { object }
+        pinned_object: pinned
+        cb_va
+        param: ctx
+        milliseconds
+        has_deadline
+        deadline_ns
+        once: (flags & WT_EXECUTEONLYONCE) != 0u32
+        armed: true
+        long_function: (flags & WT_EXECUTELONGFUNCTION) != 0u32
+        pending: 0u64
+        generation: 1u64
+        completion_event: 0u64
+        deleted: false
+    })
+    id
+}
+
+pub fn k32_unregister_wait_ex(
+    mut state: Kernel32EState,
+    wait_handle: u64,
+    completion: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Some(comp_kind) = validate_completion_handle(completion) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let .Some(raw) = state.legacy_waits.remove(wait_handle) else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let w = move raw
+    if w.deleted {
+        state.legacy_waits.insert(wait_handle, move w)
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    w.armed = false
+    w.deleted = true
+    w.generation += 1u64
+    if w.pinned_object != 0u64 {
+        let _ = Kernel32EHost.close_handle(w.pinned_object)
+        w.pinned_object = 0u64
+    }
+    if comp_kind == 1i32 {
+        return WIN32_TRUE
+    }
+    if w.pending != 0u64 {
+        w.completion_event = if comp_kind == 2i32 { completion } else { 0u64 }
+        state.legacy_waits.insert(wait_handle, move w)
+        return fail_bool(ERROR_IO_PENDING)
+    }
+    if comp_kind == 2i32 {
+        let _ = Kernel32EHost.set_event(completion)
+    }
+    // `RtlDeregisterWaitEx` returns TRUE (`STATUS_SUCCESS`) when idle with NULL event.
+    WIN32_TRUE
+}
+
+pub fn k32_unregister_wait(
+    mut state: Kernel32EState,
+    wait_handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    k32_unregister_wait_ex(mut state, wait_handle, 0u64)
+}
+
+/// Return the earliest monotonic deadline (ns) among armed legacy timers and waits.
+pub fn next_legacy_deadline_ns(state: Kernel32EState) -> Option<u64> {
+    let best: Option<u64> = .None
+    for k in state.legacy_timers.keys_view() {
+        if state.legacy_timers.lookup(k) is .Some(t) {
+            if t.armed && !t.deleted {
+                best = match best {
+                    .Some(cur) => .Some(min_u64(cur, t.due_ns))
+                    .None => .Some(t.due_ns)
+                }
+            }
+        }
+    }
+    for k in state.legacy_waits.keys_view() {
+        if state.legacy_waits.get_view(k) is .Some(w) {
+            if w.armed && !w.deleted && w.has_deadline {
+                best = match best {
+                    .Some(cur) => .Some(min_u64(cur, w.deadline_ns))
+                    .None => .Some(w.deadline_ns)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn finish_legacy_queue_pending(
+    mut state: Kernel32EState,
+    queue: u64,
+) needs { Kernel32EHost } {
+    if queue == 0u64 { return }
+    let .Some(raw) = state.legacy_queues.remove(queue) else { return }
+    let q = raw
+    if q.pending > 0u64 { q.pending -= 1u64 }
+    if q.deleting && q.pending == 0u64 {
+        if q.completion_event != 0u64 {
+            let _ = Kernel32EHost.set_event(q.completion_event)
+        }
+        return
+    }
+    state.legacy_queues.insert(queue, q)
+}
+
+/// Poll armed legacy timers and waits at `now_ns`, dispatching ready guest callbacks
+/// cleanly via `Kernel32EHost.call_guest6` (never holding queue/timer state across callbacks).
+/// Returns the number of callbacks invoked.
+pub fn poll_legacy_threadpool(
+    mut state: Kernel32EState,
+    now_ns: u64,
+) -> u64 needs { Kernel32EHost } {
+    let fired: u64 = 0u64
+    let ready_timers: Vec<(u64, u64, u64, u64, u64, bool)> = Vec.new()
+    let tkeys: Vec<u64> = Vec.new()
+    for k in state.legacy_timers.keys_view() { tkeys.push(k) }
+    for k in tkeys {
+        let .Some(raw) = state.legacy_timers.remove(k) else { continue }
+        let t = raw
+        if t.armed && !t.deleted && t.due_ns <= now_ns {
+            let gen = t.generation
+            let cb = t.cb_va
+            let param = t.param
+            let q = t.queue
+            let lf = t.long_function
+            t.pending += 1u64
+            if t.period_ms > 0u32 {
+                t.due_ns = max_u64(sat_add_u64(t.due_ns, ms_to_ns(t.period_ms)), now_ns)
+            } else {
+                t.armed = false
+            }
+            if q != 0u64 {
+                if state.legacy_queues.remove(q) is .Some(rq) {
+                    let mq = rq
+                    mq.pending += 1u64
+                    state.legacy_queues.insert(q, mq)
+                }
+            }
+            ready_timers.push((k, gen, cb, param, q, lf))
+        }
+        state.legacy_timers.insert(k, t)
+    }
+    for i in 0u64..ready_timers.len() {
+        let (k, gen, cb, param, q, lf) = ready_timers[i]
+        let run = match state.legacy_timers.lookup(k) {
+            .Some(t) => t.generation == gen && !t.deleted
+            .None => false
+        }
+        if run && Kernel32EHost.is_callable(cb) {
+            let inst = begin_callback_instance(mut state, 0u64, 2u32, k, lf)
+            let _ = (try Kernel32EHost.call_guest6(cb, param, 1u64, 0u64, 0u64, 0u64, 0u64)).is_ok()
+            let _ = end_callback_instance(mut state, inst)
+            fired += 1u64
+        }
+        if state.legacy_timers.remove(k) is .Some(rt) {
+            let mt = rt
+            if mt.pending > 0u64 { mt.pending -= 1u64 }
+            if mt.deleted && mt.pending == 0u64 {
+                if mt.completion_event != 0u64 {
+                    let _ = Kernel32EHost.set_event(mt.completion_event)
+                }
+            } else {
+                state.legacy_timers.insert(k, mt)
+            }
+        }
+        finish_legacy_queue_pending(mut state, q)
+    }
+    let ready_waits: Vec<(u64, u64, u64, u64, u64, bool)> = Vec.new()
+    let wkeys: Vec<u64> = Vec.new()
+    for k in state.legacy_waits.keys_view() { wkeys.push(k) }
+    for k in wkeys {
+        let .Some(raw) = state.legacy_waits.remove(k) else { continue }
+        let w = move raw
+        if w.armed && !w.deleted && (w.once || w.pending < MAX_POOL_WORKERS) {
+            let is_pseudo = w.object == CURRENT_PROCESS_HANDLE || w.object == CURRENT_THREAD_HANDLE
+            let status = if is_pseudo { WaitPollStatus.Pending } else { Kernel32EHost.poll_waitable(w.object) }
+            let timed_out: i32 = match status {
+                .Signaled => 0i32
+                .Abandoned => 1i32
+                .Failed => 1i32
+                .Pending => if w.has_deadline && w.deadline_ns <= now_ns { 1i32 } else { -1i32 }
+            }
+            if timed_out >= 0i32 {
+                w.pending += 1u64
+                if w.once {
+                    w.armed = false
+                } else if w.has_deadline {
+                    w.deadline_ns = sat_add_u64(now_ns, ms_to_ns(w.milliseconds))
+                }
+                ready_waits.push((k, w.generation, w.cb_va, w.param, timed_out.cast_unsigned().to_u64(), w.long_function))
+            }
+        }
+        state.legacy_waits.insert(k, move w)
+    }
+    for i in 0u64..ready_waits.len() {
+        let (k, gen, cb, param, timed_out, lf) = ready_waits[i]
+        let run = match state.legacy_waits.get_view(k) {
+            .Some(w) => w.generation == gen && !w.deleted
+            .None => false
+        }
+        if run && Kernel32EHost.is_callable(cb) {
+            let inst = begin_callback_instance(mut state, 0u64, 3u32, k, lf)
+            let _ = (try Kernel32EHost.call_guest6(cb, param, timed_out, 0u64, 0u64, 0u64, 0u64)).is_ok()
+            let _ = end_callback_instance(mut state, inst)
+            fired += 1u64
+        }
+        if state.legacy_waits.remove(k) is .Some(rw) {
+            let mw = move rw
+            if mw.pending > 0u64 { mw.pending -= 1u64 }
+            if mw.deleted && mw.pending == 0u64 {
+                if mw.completion_event != 0u64 {
+                    let _ = Kernel32EHost.set_event(mw.completion_event)
+                }
+            } else {
+                state.legacy_waits.insert(k, move mw)
+            }
+        }
+    }
+    fired
+}
+
+// ---------------------------------------------------------------------------
+// Threadpool I/O (5 exports) & TP_CALLBACK_ENVIRON parsing
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+priv struct ParsedTpEnv {
+    pool: u64 = 0u64
+    cleanup_group: u64 = 0u64
+    cancel_cb: u64 = 0u64
+    race_dll: u64 = 0u64
+    finalizer: u64 = 0u64
+    long_function: bool = false
+}
+
+priv fn parse_tp_env(
+    env_va: u64,
+) -> Option<ParsedTpEnv> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if env_va == 0u64 { return .Some(ParsedTpEnv {}) }
+    if !guest_accessible(env_va, 64u64, false) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    let version = port_guest_mem.GuestMemSys.rd_u32(env_va)
+    let pool = port_guest_mem.GuestMemSys.rd_u64(env_va + 8u64)
+    let group = port_guest_mem.GuestMemSys.rd_u64(env_va + 16u64)
+    let cancel_cb = port_guest_mem.GuestMemSys.rd_u64(env_va + 24u64)
+    let race_dll = port_guest_mem.GuestMemSys.rd_u64(env_va + 32u64)
+    let act_ctx = port_guest_mem.GuestMemSys.rd_u64(env_va + 40u64)
+    let finalizer = port_guest_mem.GuestMemSys.rd_u64(env_va + 48u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(env_va + 56u64)
+    let priority: u32 = if version == 1u32 {
+        1u32
+    } else if version == 3u32 {
+        port_guest_mem.GuestMemSys.rd_u32(env_va + 60u32.to_u64())
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    if group != 0u64 && !Kernel32EHost.tp_is_valid_cleanup_group(group) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    if (flags & bnot32(1u32)) != 0u32 || act_ctx != 0u64 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return .None
+    }
+    if (finalizer != 0u64 && !Kernel32EHost.is_callable(finalizer))
+        || (group != 0u64 && cancel_cb != 0u64 && !Kernel32EHost.is_callable(cancel_cb))
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    if priority > 2u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    if pool != 0u64 && !Kernel32EHost.tp_is_valid_pool(pool) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    if race_dll != 0u64 && !Kernel32EHost.add_ref_module(race_dll) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    .Some(ParsedTpEnv {
+        pool
+        cleanup_group: group
+        cancel_cb
+        race_dll
+        finalizer
+        long_function: (flags & 1u32) != 0u32
+    })
+}
+
+pub fn k32_create_threadpool_io(
+    mut state: Kernel32EState,
+    fl: u64,
+    pfnio: u64,
+    pv: u64,
+    pcbe: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if fl == 0u64 || fl == INVALID_HANDLE_VALUE || pfnio == 0u64 {
+        return fail_null(ERROR_INVALID_PARAMETER)
+    }
+    let .Some(env) = parse_tp_env(pcbe) else { return 0u64 }
+    let handle = alloc_local_handle(mut state, HANDLE_BASE_TP_IO)
+    if Kernel32EHost.tp_bind_io(fl, handle) is .Err(code) {
+        if env.race_dll != 0u64 { Kernel32EHost.free_library(env.race_dll) }
+        return fail_null(code)
+    }
+    state.tp_ios.insert(handle, TpIoObj {
+        file_handle: fl
+        bound: true
+        native: false
+        cb_va: pfnio
+        ctx: pv
+        pool: env.pool
+        cleanup_group: env.cleanup_group
+        cancel_cb: env.cancel_cb
+        finalizer: env.finalizer
+        race_dll: env.race_dll
+        long_function: env.long_function
+        closing: false
+        pending_io: 0u64
+        skipped_io: 0u64
+        queued: Vec.new()
+        running_callbacks: 0u64
+        disassociated: 0u64
+        generation: 0u64
+        cancel_waiters: 0u64
+    })
+    if env.cleanup_group != 0u64 {
+        Kernel32EHost.tp_register_group_io(env.cleanup_group, handle, pv, env.cancel_cb)
+    }
+    handle
+}
+
+pub fn k32_start_threadpool_io(mut state: Kernel32EState, pio: u64) {
+    let .Some(raw) = state.tp_ios.remove(pio) else { return }
+    let io = move raw
+    if !io.closing { io.pending_io += 1u64 }
+    state.tp_ios.insert(pio, move io)
+}
+
+pub fn k32_cancel_threadpool_io(
+    mut state: Kernel32EState,
+    pio: u64,
+) needs { Kernel32EHost } {
+    let .Some(raw) = state.tp_ios.remove(pio) else { return }
+    let io = move raw
+    if io.pending_io > 0u64 { io.pending_io -= 1u64 }
+    if io.native && io.closing && io.pending_io == 0u64 && io.skipped_io == 0u64 && io.bound {
+        io.bound = false
+        Kernel32EHost.tp_unbind_io(io.file_handle, pio)
+    }
+    state.tp_ios.insert(pio, move io)
+}
+
+/// Enqueue a completed asynchronous I/O operation against `pio`.
+/// Returns `true` if accepted by `pio` (either queued or absorbed as cancelled).
+pub fn dispatch_tp_io_completion(
+    mut state: Kernel32EState,
+    pio: u64,
+    overlapped: u64,
+    nt_status: u64,
+    bytes: u64,
+) -> bool needs { Kernel32EHost } {
+    let .Some(raw) = state.tp_ios.remove(pio) else { return false }
+    let io = move raw
+    if io.pending_io == 0u64 {
+        if io.skipped_io == 0u64 {
+            state.tp_ios.insert(pio, move io)
+            return false
+        }
+        io.skipped_io -= 1u64
+        if io.closing && io.skipped_io == 0u64 && io.bound {
+            io.bound = false
+            Kernel32EHost.tp_unbind_io(io.file_handle, pio)
+        }
+        state.tp_ios.insert(pio, move io)
+        return true
+    }
+    io.pending_io -= 1u64
+    if io.cancel_waiters > 0u64 {
+        state.tp_ios.insert(pio, move io)
+        return true
+    }
+    let gen = io.generation
+    io.queued.push(TpIoQueuedCompletion { overlapped, nt_status, bytes, generation: gen })
+    state.tp_ios.insert(pio, move io)
+    true
+}
+
+/// Wait for (and deterministically drain queued) callbacks on `pio`.
+pub fn drain_tp_io_callbacks(
+    mut state: Kernel32EState,
+    pio: u64,
+    cancel_pending: bool,
+) needs { Kernel32EHost } {
+    drain_tp_io_callbacks_inner(mut state, pio, cancel_pending, false)
+}
+
+priv fn drain_tp_io_callbacks_inner(
+    mut state: Kernel32EState,
+    pio: u64,
+    cancel_pending: bool,
+    group_drain: bool,
+) needs { Kernel32EHost } {
+    let items: Vec<TpIoQueuedCompletion> = Vec.new()
+    let cb_va: u64 = 0u64
+    let ctx: u64 = 0u64
+    let pool: u64 = 0u64
+    let finalizer: u64 = 0u64
+    let lf = false
+    let .Some(raw) = state.tp_ios.remove(pio) else { return }
+    let io = move raw
+    cb_va = io.cb_va
+    ctx = io.ctx
+    pool = io.pool
+    finalizer = io.finalizer
+    lf = io.long_function
+    if cancel_pending {
+        if io.native {
+            io.skipped_io = sat_add_u64(io.skipped_io, io.pending_io)
+        } else {
+            io.cancel_waiters += 1u64
+        }
+        if group_drain || io.native {
+            io.pending_io = 0u64
+        }
+        if !io.queued.is_empty() {
+            io.generation += 1u64
+            io.queued = Vec.new()
+        }
+    } else {
+        for i in 0u64..io.queued.len() {
+            items.push(io.queued[i])
+        }
+        io.queued = Vec.new()
+        io.running_callbacks += items.len()
+    }
+    state.tp_ios.insert(pio, move io)
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let detached = false
+        if Kernel32EHost.is_callable(cb_va) {
+            let inst = begin_callback_instance(mut state, pool, 1u32, pio, lf)
+            let win_err = Kernel32EHost.ntstatus_to_dos_error(low_i32(item.nt_status)).to_u64()
+            let _ = (try Kernel32EHost.call_guest6(cb_va, inst, ctx, item.overlapped, win_err, item.bytes, pio)).is_ok()
+            if finalizer != 0u64 && Kernel32EHost.is_callable(finalizer) {
+                let _ = (try Kernel32EHost.call_guest6(finalizer, inst, ctx, 0u64, 0u64, 0u64, 0u64)).is_ok()
+            }
+            detached = end_callback_instance(mut state, inst)
+        }
+        if state.tp_ios.remove(pio) is .Some(rio) {
+            let mio = move rio
+            if mio.running_callbacks > 0u64 { mio.running_callbacks -= 1u64 }
+            if detached && mio.disassociated > 0u64 { mio.disassociated -= 1u64 }
+            state.tp_ios.insert(pio, move mio)
+        }
+    }
+    if cancel_pending {
+        if state.tp_ios.remove(pio) is .Some(rio) {
+            let mio = move rio
+            if !mio.native && mio.cancel_waiters > 0u64 { mio.cancel_waiters -= 1u64 }
+            state.tp_ios.insert(pio, move mio)
+        }
+    }
+}
+
+pub fn k32_wait_for_threadpool_io_callbacks(
+    mut state: Kernel32EState,
+    pio: u64,
+    cancel_pending: i32,
+) needs { Kernel32EHost } {
+    drain_tp_io_callbacks_inner(mut state, pio, cancel_pending != WIN32_FALSE, false)
+}
+
+pub fn k32_close_threadpool_io(
+    mut state: Kernel32EState,
+    pio: u64,
+) needs { Kernel32EHost } {
+    let .Some(raw) = state.tp_ios.remove(pio) else { return }
+    let io = move raw
+    if io.closing {
+        state.tp_ios.insert(pio, move io)
+        return
+    }
+    if io.cleanup_group != 0u64 {
+        if !Kernel32EHost.tp_unregister_group_io(io.cleanup_group, pio) {
+            state.tp_ios.insert(pio, move io)
+            return
+        }
+    }
+    io.closing = true
+    if io.bound {
+        io.bound = false
+        Kernel32EHost.tp_unbind_io(io.file_handle, pio)
+    }
+    if io.running_callbacks == 0u64 && io.queued.is_empty() {
+        if io.race_dll != 0u64 { Kernel32EHost.free_library(io.race_dll) }
+        return
+    }
+    state.tp_ios.insert(pio, move io)
+}
+
+/// Drain and retire all `TP_IO` objects belonging to a cleanup group (bridge for
+/// `win32-kernel32`'s `CloseThreadpoolCleanupGroupMembers`).
+pub fn drain_cleanup_group_ios(
+    mut state: Kernel32EState,
+    group: u64,
+    cancel: bool,
+    cleanup_ctx: u64,
+) needs { Kernel32EHost } {
+    let members: Vec<(u64, u64, u64)> = Vec.new()
+    let keys: Vec<u64> = Vec.new()
+    for k in state.tp_ios.keys_view() { keys.push(k) }
+    for k in keys {
+        let .Some(raw) = state.tp_ios.remove(k) else { continue }
+        let io = move raw
+        if io.cleanup_group == group && !io.closing {
+            io.closing = true
+            members.push((k, io.ctx, io.cancel_cb))
+        }
+        state.tp_ios.insert(k, move io)
+    }
+    for i in 0u64..members.len() {
+        let (k, ctx, cancel_cb) = members[i]
+        drain_tp_io_callbacks_inner(mut state, k, cancel, true)
+        if state.tp_ios.remove(k) is .Some(raw) {
+            let io = move raw
+            if io.bound {
+                io.bound = false
+                Kernel32EHost.tp_unbind_io(io.file_handle, k)
+            }
+            if io.race_dll != 0u64 { Kernel32EHost.free_library(io.race_dll) }
+        }
+        if cancel && cancel_cb != 0u64 && Kernel32EHost.is_callable(cancel_cb) {
+            let _ = (try Kernel32EHost.call_guest6(cancel_cb, ctx, cleanup_ctx, 0u64, 0u64, 0u64, 0u64)).is_ok()
+        }
+    }
+}

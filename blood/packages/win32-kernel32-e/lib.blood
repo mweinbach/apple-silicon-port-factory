@@ -1,0 +1,1025 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{console,heap_ext,lang94,sysinfo,threadpool}.rs,
+// console/{bitmap282,eudc369,ext,pseudo}.rs, sysinfo/{identity,pressure}.rs,
+// threadpool/{cleanup,objects,scheduler}.rs, and file/transactions.rs.
+// Adapted from Wine 12.0-rc2 dlls/{kernel32,kernelbase,ntdll}/ and programs/conhost/,
+// and ReactOS dll/win32/kernel32/. Copyright the Wine project authors, including
+// Erik Bos, Martin von Loewis, Cameron Heide, Marcus Meissner, Alexandre Julliard,
+// Karl Garrison, John Richardson, Eric Pouech, Robert Shearman, Kirill K. Smirnov,
+// Detlef Riekenberg, Sebastian Lackner, Dmitry Timoshkov, Nikolay Sivov, and Jacek Caban.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core constants, Win64 ABI argument envelope, fail-closed `Kernel32EHost`
+/// service contract, handle encoding (top byte `0x00`, zero `*_TAG: u64`
+/// constants), and owned `Kernel32EState` lifecycle for `win32_kernel32_e`
+/// (`kernel32.dll`, Wave W2 slot `0x24`).
+namespace win32_kernel32_e
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const KERNEL32_DLL: str = "kernel32.dll"
+
+/// Reserved Wave W2 slot `0x24` synthetic dispatch base (16 MiB band, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2400_0000u64
+/// Exclusive upper limit of the 16 MiB slot `0x24` dispatch band.
+pub const DISPATCH_LIMIT: u64 = 0xFFFF_4000_2500_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of primary `FnPtr` exports registered on `kernel32.dll` (`179` real + `21` partial).
+pub const EXPORT_COUNT: u64 = 200u64
+/// Number of `DataPtr` exports exposed by this package (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of fixed-ordinal exports exposed by this package (`0`).
+pub const ORDINAL_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports exposed by this package (`0`).
+pub const FORWARD_EXPORT_COUNT: u64 = 0u64
+/// Exclusive upper bound of the populated default export dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Internal synthetic thunk base inside the slot `0x24` 16 MiB band (`console_wndproc`).
+pub const THUNK_BASE: u64 = 0xFFFF_4000_2401_0000u64
+/// Synthetic window procedure VA registered for `"ConsoleWindowClass"`.
+pub const CONSOLE_WNDPROC_VA: u64 = THUNK_BASE
+/// Number of internal synthetic thunks inside `[THUNK_BASE, THUNK_BASE + THUNK_COUNT * 16)`.
+pub const THUNK_COUNT: u64 = 1u64
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (`index == 4`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+// ---------------------------------------------------------------------------
+// Local handle prefixes (top byte strictly `0x00`; zero `*_TAG: u64` names)
+// ---------------------------------------------------------------------------
+
+pub const HANDLE_KIND_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+pub const HANDLE_SLOT_MASK: u64 = 0x0000_0000_FFFF_FFFFu64
+pub const SLOT_PREFIX_MASK: u64 = 0xFFFF_0000_0000_0000u64
+pub const SLOT_PREFIX_VALUE: u64 = 0x0024_0000_0000_0000u64
+
+pub const HANDLE_BASE_CONSOLE_IN: u64 = 0x0024_0001_0000_0000u64
+pub const HANDLE_BASE_CONSOLE_OUT: u64 = 0x0024_0002_0000_0000u64
+pub const HANDLE_BASE_PSEUDO_CONSOLE: u64 = 0x0024_0003_0000_0000u64
+pub const HANDLE_BASE_TIMER_QUEUE: u64 = 0x0024_0004_0000_0000u64
+pub const HANDLE_BASE_LEGACY_TIMER: u64 = 0x0024_0005_0000_0000u64
+pub const HANDLE_BASE_LEGACY_WAIT: u64 = 0x0024_0006_0000_0000u64
+pub const HANDLE_BASE_TP_IO: u64 = 0x0024_0007_0000_0000u64
+pub const HANDLE_BASE_CB_INST: u64 = 0x0024_0008_0000_0000u64
+
+// ---------------------------------------------------------------------------
+// Win32 booleans, handles, error codes, NTSTATUS, HRESULT
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+pub const HANDLE_FLAG_INHERIT: u32 = 0x1u32
+pub const DUPLICATE_CLOSE_SOURCE: u32 = 0x1u32
+pub const DUPLICATE_SAME_ACCESS: u32 = 0x2u32
+pub const INFINITE_MS: u32 = 0xFFFF_FFFFu32
+pub const WAIT_OBJECT_0: u32 = 0u32
+pub const WAIT_ABANDONED_0: u32 = 0x80u32
+pub const WAIT_TIMEOUT: u32 = 0x102u32
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+pub const CP_UTF8: u32 = 65001u32
+pub const CP_ACP_RUNTIME: u32 = 65001u32
+pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6u32
+pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5u32
+pub const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4u32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_INVALID_FUNCTION: u32 = 1u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_ACCESS: u32 = 12u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY: u32 = 14u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_BUFFER_OVERFLOW: u32 = 111u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_BAD_ARGUMENTS: u32 = 160u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_ARITHMETIC_OVERFLOW: u32 = 534u32
+pub const ERROR_IO_PENDING: u32 = 997u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERROR_INVALID_ICON_HANDLE: u32 = 1414u32
+pub const ERROR_NOT_ENOUGH_QUOTA: u32 = 1816u32
+pub const ERROR_INVALID_TRANSACTION: u32 = 6700u32
+
+pub const STATUS_SUCCESS: i32 = 0i32
+pub const STATUS_UNSUCCESSFUL: i32 = -0x3FFF_FFFF
+pub const STATUS_ACCESS_VIOLATION: i32 = -0x3FFF_FFFB
+pub const STATUS_INVALID_HANDLE: i32 = -0x3FFF_FFF8
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3
+pub const STATUS_NO_MEMORY: i32 = -0x3FFF_FFE9
+pub const STATUS_OBJECT_NAME_INVALID: i32 = -0x3FFF_FFCD
+pub const STATUS_OBJECT_NAME_NOT_FOUND: i32 = -0x3FFF_FFCC
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45
+pub const STATUS_TOO_MANY_THREADS: i32 = -0x3FFF_FED7
+
+pub const S_OK: i32 = 0i32
+pub const E_NOTIMPL: i32 = -0x7FFF_BFFF
+pub const E_POINTER: i32 = -0x7FFF_BFFD
+pub const E_ACCESSDENIED: i32 = -0x7FF8_FFFB
+pub const E_HANDLE: i32 = -0x7FF8_FFFA
+pub const E_OUTOFMEMORY: i32 = -0x7FF8_FFF2
+pub const E_INVALIDARG: i32 = -0x7FF8_FFA9
+
+pub const INITIAL_HEAP_BYTES: u64 = 65_536u64
+pub const SYSTEM_DIR: str = "C:\\Windows\\system32"
+pub const SYSTEM32_SORTKEY_PATH: str = "C:\\Windows\\System32\\sortkey.nls"
+pub const WINDOWS_DIR: str = "C:\\Windows"
+pub const SYSWOW64_DIR: str = "C:\\Windows\\SysWOW64"
+pub const SYSARM32_DIR: str = "C:\\Windows\\SysArm32"
+pub const DEFAULT_COMPUTER_NAME: str = "WIN64PORT"
+
+// ---------------------------------------------------------------------------
+// ABI frame, error, and host-exchange types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Descriptor for an exported global variable (`data_exports` is empty).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win32 error returned by `Kernel32EHost` operations.
+@derive(Copy, Eq, Show)
+pub struct HostWin32Error {
+    pub code: u32
+}
+
+/// Win64 integer/pointer arguments envelope (`HostCall` convention).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+pub fn win64_stack_arg(rsp: u64, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 { return .None }
+    let .Ok(off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return .None }
+    let .Ok(total) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_OFFSET, off)) else { return .None }
+    let .Ok(addr) = (try port_bytes.checked_add_u64(rsp, total)) else { return .None }
+    rd_u64(addr)
+}
+
+pub fn Win64Args.arg(args: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => args.rcx
+        1u64 => args.rdx
+        2u64 => args.r8
+        3u64 => args.r9
+        _ => win64_stack_arg(args.rsp, index - 4u64) ?? 0u64
+    }
+}
+
+/// Guest CPU topology snapshot for `sysinfo` queries.
+@derive(Copy, Eq, Show)
+pub struct CpuTopology {
+    pub guest_logical: u32
+    pub guest_p_cores: u32
+    pub guest_e_cores: u32
+    pub cache_line_bytes: u32
+    pub l2_bytes: u32
+    pub active_mask: u64
+}
+
+pub fn default_cpu_topology() -> CpuTopology {
+    CpuTopology {
+        guest_logical: 1u32
+        guest_p_cores: 1u32
+        guest_e_cores: 0u32
+        cache_line_bytes: 64u32
+        l2_bytes: 4_194_304u32
+        active_mask: 1u64
+    }
+}
+
+/// Host physical memory & availability snapshot.
+@derive(Copy, Eq, Show)
+pub struct MemoryStatusInfo {
+    pub raw_total_phys: u64
+    pub reported_total_phys: u64
+    pub floored: bool
+    pub has_available: bool
+    pub avail_phys: u64
+    pub process_limited: bool
+    pub phys_footprint: u64
+}
+
+/// Measured fixed-cell stock console font returned by `Kernel32EHost.measure_stock_font`.
+@derive(Eq, Show)
+pub struct ConsoleFontSpec {
+    pub cell_w: i32
+    pub cell_h: i32
+    pub family: u32
+    pub weight: u32
+    pub face: [u16; 32]
+}
+
+/// Pipe handle metadata returned by `Kernel32EHost.pipe_endpoint_info`.
+@derive(Copy, Eq, Show)
+pub struct PipeEndpointInfo {
+    pub is_pipe: bool
+    pub overlapped: bool
+    pub access: u32
+}
+
+/// Result of polling a single waitable object with zero timeout.
+@derive(Copy, Eq, Show)
+pub enum WaitPollStatus {
+    Signaled
+    Abandoned
+    Pending
+    Failed
+}
+
+/// Codepage encoding result returned by `Kernel32EHost.encode_cp`.
+@derive(Eq, Show)
+pub struct EncodedCp {
+    pub bytes: Vec<u8>
+    pub used_default: bool
+}
+
+/// Tracked external console handle binding returned by `Kernel32EHost.lookup_external_console`.
+@derive(Copy, Eq, Show)
+pub struct ExternalConsoleInfo {
+    pub session_gen: u64
+    pub is_input: bool
+    pub screen_id: u32
+    pub access: u32
+}
+
+/// Result of `Kernel32EHost.nt_query_supported_architectures`.
+@derive(Eq, Show)
+pub struct SupportedArchResult {
+    pub status: i32
+    pub machines: Vec<u32>
+}
+
+/// Result of `Kernel32EHost.nt_open_data_file`.
+@derive(Copy, Eq, Show)
+pub struct OpenDataFileResult {
+    pub status: i32
+    pub handle: u64
+}
+
+/// Result of `Kernel32EHost.user_get_client_rect` / `begin_paint`.
+@derive(Copy, Default, Eq, Show)
+pub struct RectI32 {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Result of `Kernel32EHost.user_begin_paint`.
+@derive(Copy, Eq, Show)
+pub struct PaintBeginInfo {
+    pub hdc: u64
+    pub rc_paint: RectI32
+}
+
+/// Result of `Kernel32EHost.user_get_cursor_pos`.
+@derive(Copy, Eq, Show)
+pub struct PointI32 {
+    pub x: i32
+    pub y: i32
+}
+
+// ---------------------------------------------------------------------------
+// Host service contract (`Kernel32EHost`, fail-closed `.Unavailable` default)
+// ---------------------------------------------------------------------------
+
+/// Decoupled host hook surface connecting `win32_kernel32_e` to `port-runner`
+/// and sibling Win32 packages (`win32-kernel32`, `win32-ntdll`, `win32-registry`,
+/// `win32-user-gdi-advapi`, `win32-gdi32-*`, `win32-user32-*`).
+///
+/// The default `.Unavailable` layer fails closed without faking success.
+pub service Kernel32EHost default Kernel32EHost.Unavailable {
+    // Memory & VM probing
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn vm_alloc(bytes: u64) -> u64
+    fn vm_free(addr: u64, bytes: u64) -> bool
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+
+    // Process / thread / identity / clock
+    fn current_process_id() -> u32
+    fn current_thread_id() -> u32
+    fn local_process_query(process_handle: u64) -> Result<(), u32>
+    fn thread_id_from_handle(thread_handle: u64) -> u32
+    fn on_affinity_changed()
+    fn module_image_path() -> str
+    fn computer_name() -> str
+    fn host_hw_model() -> str
+    fn is_ios_host() -> bool
+    fn now_monotonic_ns() -> u64
+    fn now_filetime() -> u64
+    fn cpu_topology() -> Option<CpuTopology>
+    fn memory_status() -> Option<MemoryStatusInfo>
+    fn system_directory() -> str
+
+    // Registry (HKLM relative paths)
+    fn reg_set_hklm_sz(subkey: str, value_name: str, units: [u16]) -> u32
+    fn reg_get_hklm_dword(subkey: str, value_name: str) -> Option<u32>
+    fn reg_get_hklm_sz(subkey: str, value_name: str) -> Option<str>
+
+    // NT / heap / NLS
+    fn rtl_create_tag_heap(heap: u64, flags: u32, prefix_va: u64, names_va: u64) -> Option<u32>
+    fn rtl_query_tag_heap(heap: u64, flags: u32, tag_index: u16, reset: u8, info_va: u64) -> Option<u64>
+    fn is_valid_heap(heap: u64) -> bool
+    fn sortkey_file_size() -> Option<i64>
+    fn nls_section_size(section_type: u32) -> Result<i64, i32>
+    fn nt_open_data_file(nt_path_units: [u16]) -> OpenDataFileResult
+    fn nt_query_supported_architectures() -> Option<SupportedArchResult>
+    fn nt_query_process_execute_flags(process_handle: u64) -> Option<Result<u32, i32>>
+    fn ntstatus_to_dos_error(status: i32) -> u32
+
+    // Transacted file delegation (non-enlisted form only, `tx == 0`)
+    fn file_create(
+        wide: bool,
+        name_va: u64,
+        access: u32,
+        share: u32,
+        sec_va: u64,
+        disposition: u32,
+        flags: u32,
+        template: u64,
+    ) -> Option<u64>
+    fn file_create_dir(wide: bool, name_va: u64, sec_va: u64) -> Option<i32>
+    fn file_remove_dir(wide: bool, name_va: u64) -> Option<i32>
+    fn file_delete(wide: bool, name_va: u64) -> Option<i32>
+    fn file_create_hard_link(wide: bool, new_va: u64, existing_va: u64, sec_va: u64) -> Option<i32>
+    fn file_move_with_progress(
+        wide: bool,
+        src_va: u64,
+        dst_va: u64,
+        progress_va: u64,
+        data_va: u64,
+        flags: u32,
+    ) -> Option<i32>
+    fn file_find_first_ex(
+        wide: bool,
+        name_va: u64,
+        level: u32,
+        out_va: u64,
+        op: u32,
+        filter_va: u64,
+        flags: u32,
+    ) -> Option<u64>
+    fn file_get_attributes_ex(wide: bool, name_va: u64, level: u32, out_va: u64) -> Option<i32>
+
+    // Kernel handles & synchronization
+    fn close_handle(handle: u64) -> bool
+    fn duplicate_handle(handle: u64, access: u32, inherit: bool, options: u32) -> Option<u64>
+    fn create_event(manual_reset: bool, initial_state: bool, nt_name: str) -> Option<u64>
+    fn set_event(handle: u64) -> bool
+    fn reset_event(handle: u64) -> bool
+    fn event_has_open_handles(handle: u64) -> bool
+    fn is_event_handle(handle: u64) -> bool
+    fn is_waitable_handle(handle: u64) -> bool
+    fn poll_waitable(handle: u64) -> WaitPollStatus
+    fn create_mutex() -> Option<u64>
+    fn wait_mutex(handle: u64) -> bool
+    fn release_mutex(handle: u64) -> bool
+    fn release_semaphore(handle: u64, count: i32) -> bool
+    fn leave_critical_section(cs_va: u64)
+    fn add_ref_module(base: u64) -> bool
+    fn free_library(base: u64)
+    fn pipe_endpoint_info(handle: u64) -> Option<PipeEndpointInfo>
+
+    // Guest callbacks & threadpool interop (`win32-kernel32`)
+    fn is_callable(va: u64) -> bool
+    fn call_guest6(
+        fn_va: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+    ) -> u64 fails { HostWin32Error }
+    fn tp_is_valid_pool(pool: u64) -> bool
+    fn tp_is_valid_cleanup_group(group: u64) -> bool
+    fn tp_pool_may_run_long(pool: u64) -> i32
+    fn tp_default_stack_sizes() -> Option<(u64, u64)>
+    fn tp_set_timer_ex(timer: u64, has_due: bool, due_ft: u64, period: u32, window: u32) -> Option<bool>
+    fn tp_bind_io(file_handle: u64, tp_io_handle: u64) -> Result<(), u32>
+    fn tp_unbind_io(file_handle: u64, tp_io_handle: u64)
+    fn tp_register_group_io(group: u64, tp_io_handle: u64, ctx: u64, cancel_cb: u64)
+    fn tp_unregister_group_io(group: u64, tp_io_handle: u64) -> bool
+
+    // Console / codepage / ICU
+    fn console_std_input_handle() -> Option<u64>
+    fn console_lookup_external_handle(handle: u64) -> Option<ExternalConsoleInfo>
+    fn console_open_external_device(
+        session_gen: u64,
+        is_input: bool,
+        access: u32,
+        handle_flags: u32,
+        screen_id: u32,
+    ) -> Option<Result<u64, u32>>
+    fn console_generate_ctrl_event(event: u32, group_id: u32)
+    fn console_signal_input_ready(signaled: bool)
+    fn console_poll_host_input() -> Vec<u8>
+    fn decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32>
+    fn encode_cp(cp: u32, units: [u16]) -> Result<EncodedCp, u32>
+    fn is_dbcs_lead_byte(cp: u32, byte: u8) -> bool
+    fn icu_east_asian_width(codepoint: u32) -> Option<i32>
+
+    // USER32 / GDI32 hooks for console fonts, icon, cursor, menu, palette, window
+    fn measure_stock_font(stock_index: i32) -> Option<ConsoleFontSpec>
+    fn user_is_valid_icon(hicon: u64) -> bool
+    fn user_get_keyboard_layout_name() -> Option<str>
+    fn user_get_mouse_buttons() -> Option<u32>
+    fn user_create_console_menu(close_disabled: bool) -> u64
+    fn user_destroy_menu(hmenu: u64)
+    fn user_set_menu_close_disabled(hmenu: u64, disabled: bool)
+    fn gdi_get_palette_entries(hpal: u64) -> Vec<u32>
+    fn user_is_window(hwnd: u64) -> bool
+    fn user_load_arrow_cursor() -> u64
+    fn user_register_console_class(wndproc_va: u64, cursor: u64) -> bool
+    fn user_create_console_window(title_units: [u16], w: i32, h: i32) -> u64
+    fn user_destroy_window(hwnd: u64)
+    fn user_get_client_rect(hwnd: u64) -> Option<RectI32>
+    fn user_set_window_size(hwnd: u64, w: i32, h: i32)
+    fn user_invalidate_rect(hwnd: u64)
+    fn user_post_setcursor(hwnd: u64)
+    fn user_get_dc(hwnd: u64) -> u64
+    fn user_release_dc(hwnd: u64, hdc: u64)
+    fn user_begin_paint(hwnd: u64, ps_va: u64) -> Option<PaintBeginInfo>
+    fn user_end_paint(hwnd: u64, ps_va: u64)
+    fn user_def_window_proc(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64
+    fn user_get_cursor_pos() -> Option<PointI32>
+    fn user_window_from_point(x: i32, y: i32) -> u64
+    fn user_set_cursor(hcursor: u64)
+    fn gdi_ensure_window_bitmap(hdc: u64, w: i32, h: i32)
+    fn gdi_set_dibits_to_device(
+        hdc: u64,
+        x_dest: i32,
+        y_dest: i32,
+        dw_width: u32,
+        dw_height: u32,
+        x_src: i32,
+        y_src: i32,
+        start_scan: u32,
+        scan_lines: u32,
+        bits_va: u64,
+        bmi: [u8],
+        usage: u32,
+    ) -> i32
+}
+
+/// Fail-closed default `Kernel32EHost` layer.
+pub layer Kernel32EHost.Unavailable: Kernel32EHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { checked_va_span(addr, len) }
+    fn vm_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn vm_free(_addr: u64, _bytes: u64) -> bool { false }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+
+    fn current_process_id() -> u32 { 1u32 }
+    fn current_thread_id() -> u32 { 1u32 }
+    fn local_process_query(process_handle: u64) -> Result<(), u32> {
+        if process_handle == CURRENT_PROCESS_HANDLE { .Ok(()) } else { .Err(ERROR_INVALID_HANDLE) }
+    }
+    fn thread_id_from_handle(thread_handle: u64) -> u32 {
+        if thread_handle == CURRENT_THREAD_HANDLE { 1u32 } else { 0u32 }
+    }
+    fn on_affinity_changed() {}
+    fn module_image_path() -> str { "" }
+    fn computer_name() -> str { DEFAULT_COMPUTER_NAME }
+    fn host_hw_model() -> str { "Apple Silicon" }
+    fn is_ios_host() -> bool { false }
+    fn now_monotonic_ns() -> u64 { 0u64 }
+    fn now_filetime() -> u64 { 0u64 }
+    fn cpu_topology() -> Option<CpuTopology> { .None }
+    fn memory_status() -> Option<MemoryStatusInfo> { .None }
+    fn system_directory() -> str { SYSTEM_DIR }
+
+    fn reg_set_hklm_sz(_subkey: str, _value_name: str, _units: [u16]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_get_hklm_dword(_subkey: str, _value_name: str) -> Option<u32> { .None }
+    fn reg_get_hklm_sz(_subkey: str, _value_name: str) -> Option<str> { .None }
+
+    fn rtl_create_tag_heap(_heap: u64, _flags: u32, _prefix_va: u64, _names_va: u64) -> Option<u32> { .None }
+    fn rtl_query_tag_heap(_heap: u64, _flags: u32, _tag_index: u16, _reset: u8, _info_va: u64) -> Option<u64> { .None }
+    fn is_valid_heap(_heap: u64) -> bool { false }
+    fn sortkey_file_size() -> Option<i64> { .None }
+    fn nls_section_size(_section_type: u32) -> Result<i64, i32> { .Err(STATUS_NOT_SUPPORTED) }
+    fn nt_open_data_file(_nt_path_units: [u16]) -> OpenDataFileResult {
+        OpenDataFileResult { status: STATUS_NOT_SUPPORTED, handle: 0u64 }
+    }
+    fn nt_query_supported_architectures() -> Option<SupportedArchResult> { .None }
+    fn nt_query_process_execute_flags(_process_handle: u64) -> Option<Result<u32, i32>> { .None }
+    fn ntstatus_to_dos_error(status: i32) -> u32 { default_ntstatus_to_win32(status) }
+
+    fn file_create(
+        _wide: bool,
+        _name_va: u64,
+        _access: u32,
+        _share: u32,
+        _sec_va: u64,
+        _disposition: u32,
+        _flags: u32,
+        _template: u64,
+    ) -> Option<u64> { .None }
+    fn file_create_dir(_wide: bool, _name_va: u64, _sec_va: u64) -> Option<i32> { .None }
+    fn file_remove_dir(_wide: bool, _name_va: u64) -> Option<i32> { .None }
+    fn file_delete(_wide: bool, _name_va: u64) -> Option<i32> { .None }
+    fn file_create_hard_link(_wide: bool, _new_va: u64, _existing_va: u64, _sec_va: u64) -> Option<i32> { .None }
+    fn file_move_with_progress(
+        _wide: bool,
+        _src_va: u64,
+        _dst_va: u64,
+        _progress_va: u64,
+        _data_va: u64,
+        _flags: u32,
+    ) -> Option<i32> { .None }
+    fn file_find_first_ex(
+        _wide: bool,
+        _name_va: u64,
+        _level: u32,
+        _out_va: u64,
+        _op: u32,
+        _filter_va: u64,
+        _flags: u32,
+    ) -> Option<u64> { .None }
+    fn file_get_attributes_ex(_wide: bool, _name_va: u64, _level: u32, _out_va: u64) -> Option<i32> { .None }
+
+    fn close_handle(_handle: u64) -> bool { false }
+    fn duplicate_handle(_handle: u64, _access: u32, _inherit: bool, _options: u32) -> Option<u64> { .None }
+    fn create_event(_manual_reset: bool, _initial_state: bool, _nt_name: str) -> Option<u64> { .None }
+    fn set_event(_handle: u64) -> bool { false }
+    fn reset_event(_handle: u64) -> bool { false }
+    fn event_has_open_handles(_handle: u64) -> bool { false }
+    fn is_event_handle(_handle: u64) -> bool { false }
+    fn is_waitable_handle(_handle: u64) -> bool { false }
+    fn poll_waitable(_handle: u64) -> WaitPollStatus { .Failed }
+    fn create_mutex() -> Option<u64> { .None }
+    fn wait_mutex(_handle: u64) -> bool { false }
+    fn release_mutex(_handle: u64) -> bool { false }
+    fn release_semaphore(_handle: u64, _count: i32) -> bool { false }
+    fn leave_critical_section(_cs_va: u64) {}
+    fn add_ref_module(_base: u64) -> bool { false }
+    fn free_library(_base: u64) {}
+    fn pipe_endpoint_info(_handle: u64) -> Option<PipeEndpointInfo> { .None }
+
+    fn is_callable(_va: u64) -> bool { false }
+    fn call_guest6(
+        _fn_va: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+    ) -> u64 fails { HostWin32Error } {
+        fail HostWin32Error { code: ERROR_NOT_SUPPORTED }
+    }
+    fn tp_is_valid_pool(_pool: u64) -> bool { false }
+    fn tp_is_valid_cleanup_group(_group: u64) -> bool { false }
+    fn tp_pool_may_run_long(_pool: u64) -> i32 { STATUS_NOT_SUPPORTED }
+    fn tp_default_stack_sizes() -> Option<(u64, u64)> { .None }
+    fn tp_set_timer_ex(_timer: u64, _has_due: bool, _due_ft: u64, _period: u32, _window: u32) -> Option<bool> { .None }
+    fn tp_bind_io(_file_handle: u64, _tp_io_handle: u64) -> Result<(), u32> { .Err(ERROR_INVALID_HANDLE) }
+    fn tp_unbind_io(_file_handle: u64, _tp_io_handle: u64) {}
+    fn tp_register_group_io(_group: u64, _tp_io_handle: u64, _ctx: u64, _cancel_cb: u64) {}
+    fn tp_unregister_group_io(_group: u64, _tp_io_handle: u64) -> bool { false }
+
+    fn console_std_input_handle() -> Option<u64> { .None }
+    fn console_lookup_external_handle(_handle: u64) -> Option<ExternalConsoleInfo> { .None }
+    fn console_open_external_device(
+        _session_gen: u64,
+        _is_input: bool,
+        _access: u32,
+        _handle_flags: u32,
+        _screen_id: u32,
+    ) -> Option<Result<u64, u32>> { .None }
+    fn console_generate_ctrl_event(_event: u32, _group_id: u32) {}
+    fn console_signal_input_ready(_signaled: bool) {}
+    fn console_poll_host_input() -> Vec<u8> { Vec.new() }
+    fn decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> {
+        default_decode_cp(cp, bytes, strict)
+    }
+    fn encode_cp(cp: u32, units: [u16]) -> Result<EncodedCp, u32> {
+        default_encode_cp(cp, units)
+    }
+    fn is_dbcs_lead_byte(_cp: u32, _byte: u8) -> bool { false }
+    fn icu_east_asian_width(_codepoint: u32) -> Option<i32> { .None }
+
+    fn measure_stock_font(_stock_index: i32) -> Option<ConsoleFontSpec> { .None }
+    fn user_is_valid_icon(_hicon: u64) -> bool { false }
+    fn user_get_keyboard_layout_name() -> Option<str> { .None }
+    fn user_get_mouse_buttons() -> Option<u32> { .None }
+    fn user_create_console_menu(_close_disabled: bool) -> u64 { 0u64 }
+    fn user_destroy_menu(_hmenu: u64) {}
+    fn user_set_menu_close_disabled(_hmenu: u64, _disabled: bool) {}
+    fn gdi_get_palette_entries(_hpal: u64) -> Vec<u32> { Vec.new() }
+    fn user_is_window(_hwnd: u64) -> bool { false }
+    fn user_load_arrow_cursor() -> u64 { 0u64 }
+    fn user_register_console_class(_wndproc_va: u64, _cursor: u64) -> bool { false }
+    fn user_create_console_window(_title_units: [u16], _w: i32, _h: i32) -> u64 { 0u64 }
+    fn user_destroy_window(_hwnd: u64) {}
+    fn user_get_client_rect(_hwnd: u64) -> Option<RectI32> { .None }
+    fn user_set_window_size(_hwnd: u64, _w: i32, _h: i32) {}
+    fn user_invalidate_rect(_hwnd: u64) {}
+    fn user_post_setcursor(_hwnd: u64) {}
+    fn user_get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn user_release_dc(_hwnd: u64, _hdc: u64) {}
+    fn user_begin_paint(_hwnd: u64, _ps_va: u64) -> Option<PaintBeginInfo> { .None }
+    fn user_end_paint(_hwnd: u64, _ps_va: u64) {}
+    fn user_def_window_proc(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> u64 { 0u64 }
+    fn user_get_cursor_pos() -> Option<PointI32> { .None }
+    fn user_window_from_point(_x: i32, _y: i32) -> u64 { 0u64 }
+    fn user_set_cursor(_hcursor: u64) {}
+    fn gdi_ensure_window_bitmap(_hdc: u64, _w: i32, _h: i32) {}
+    fn gdi_set_dibits_to_device(
+        _hdc: u64,
+        _x_dest: i32,
+        _y_dest: i32,
+        _dw_width: u32,
+        _dw_height: u32,
+        _x_src: i32,
+        _y_src: i32,
+        _start_scan: u32,
+        _scan_lines: u32,
+        _bits_va: u64,
+        _bmi: [u8],
+        _usage: u32,
+    ) -> i32 { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Owned aggregate state (`Kernel32EState`)
+// ---------------------------------------------------------------------------
+
+/// Owned `vm_alloc` record released when freed or on `Kernel32EState.destroy()`.
+@derive(Copy, Eq, Show)
+pub struct TrackedVmAlloc {
+    pub va: u64
+    pub len: u64
+    pub from_host: bool
+}
+
+/// Memory resource notification observer state (`sysinfo/pressure.rs`).
+@derive(Copy, Default, Eq, Show)
+pub struct MemPressureObserver {
+    pub low_event: u64 = 0u64
+    pub high_event: u64 = 0u64
+    pub low_signaled: bool = false
+    pub high_signaled: bool = false
+    pub has_thresholds: bool = false
+    pub low_threshold: u64 = 0u64
+    pub high_threshold: u64 = 0u64
+}
+
+/// Owned runtime state for `win32_kernel32_e`. Zero global or TLS slots are
+/// claimed; call `.destroy()` on teardown (strictly idempotent).
+pub struct Kernel32EState {
+    pub heap: Option<win32_rt_base.GuestHeap>
+    pub vm_allocs: Map<u64, TrackedVmAlloc>
+    pub next_handle_id: u32
+    pub next_screen_id: u32
+    // lang94 cached UTF-16LE registry value names (27 entries)
+    pub lc_name_vas: [u64; 27]
+    // sysinfo CPU sets & memory resource notifications
+    pub process_cpu_sets: u64
+    pub thread_cpu_sets: Map<u32, u64>
+    pub mem_observer: MemPressureObserver
+    // threadpool extension state
+    pub cb_instances: Map<u32, Vec<CallbackInstance>>
+    pub tp_pool_stacks: Map<u64, (u64, u64)>
+    pub legacy_queues: Map<u64, LegacyQueueObj>
+    pub legacy_timers: Map<u64, LegacyTimerObj>
+    pub legacy_waits: Map<u64, LegacyWaitObj>
+    pub tp_ios: Map<u64, TpIoObj>
+    // console state
+    pub console_class_registered: bool
+    pub console_creating_window: bool
+    pub console_destroying_hwnd: u64
+    pub console_fonts_loaded: bool
+    pub console_fonts: [ConsoleFontSpec; 2]
+    pub input_exe_name: Option<Vec<u16>>
+    pub console_session_gen: u64
+    pub console_attached: bool
+    pub console_in_mode: u32
+    pub console_in_cp: u32
+    pub console_out_cp: u32
+    pub console_std_in: u64
+    pub console_std_out: u64
+    pub console_primary_screen: u32
+    pub console_active_screen: u32
+    pub console_screens: Map<u32, ConsoleScreen>
+    pub console_handles: Map<u64, ConsoleHandleObj>
+    pub console_window_hwnd: u64
+    pub console_original_title: Vec<u16>
+    pub console_title: Option<Vec<u16>>
+    pub console_batch_running: bool
+    pub console_has_icon: bool
+    pub console_icon_handle: u64
+    pub console_aliases: Map<str, AliasExeTable>
+    pub console_nls_mode: u32
+    pub console_owner_tid: u32
+    pub console_sys_menu: u64
+    pub console_menu_close_disabled: bool
+    pub console_ime_hwnd: u64
+    pub console_vdm_active: bool
+    pub console_vdm_ptr: u64
+    pub console_vdm_state_ptr: u64
+    pub console_vdm_hidden: bool
+    pub console_eudc: LocalEudcFonts
+    pub console_input: ConsoleInputState
+    pub pseudo_consoles: Map<u64, PseudoConsoleObj>
+    pub destroyed: bool
+}
+
+/// Create a fresh, empty `Kernel32EState` (pure; guest heap is allocated lazily).
+pub fn Kernel32EState.new() -> Kernel32EState {
+    Kernel32EState {
+        heap: .None
+        vm_allocs: Map.new()
+        next_handle_id: 4u32
+        next_screen_id: 1u32
+        lc_name_vas: [0u64; 27]
+        process_cpu_sets: 0u64
+        thread_cpu_sets: Map.new()
+        mem_observer: MemPressureObserver {}
+        cb_instances: Map.new()
+        tp_pool_stacks: Map.new()
+        legacy_queues: Map.new()
+        legacy_timers: Map.new()
+        legacy_waits: Map.new()
+        tp_ios: Map.new()
+        console_class_registered: false
+        console_creating_window: false
+        console_destroying_hwnd: 0u64
+        console_fonts_loaded: false
+        console_fonts: [empty_console_font(), empty_console_font()]
+        input_exe_name: .None
+        console_session_gen: 0u64
+        console_attached: false
+        console_in_mode: 0x0007u32
+        console_in_cp: CP_ACP_RUNTIME
+        console_out_cp: CP_ACP_RUNTIME
+        console_std_in: 0u64
+        console_std_out: 0u64
+        console_primary_screen: 0u32
+        console_active_screen: 0u32
+        console_screens: Map.new()
+        console_handles: Map.new()
+        console_window_hwnd: 0u64
+        console_original_title: Vec.new()
+        console_title: .None
+        console_batch_running: false
+        console_has_icon: false
+        console_icon_handle: 0u64
+        console_aliases: Map.new()
+        console_nls_mode: 0u32
+        console_owner_tid: 0u32
+        console_sys_menu: 0u64
+        console_menu_close_disabled: false
+        console_ime_hwnd: 0u64
+        console_vdm_active: false
+        console_vdm_ptr: 0u64
+        console_vdm_state_ptr: 0u64
+        console_vdm_hidden: false
+        console_eudc: LocalEudcFonts.new()
+        console_input: ConsoleInputState.new()
+        pseudo_consoles: Map.new()
+        destroyed: false
+    }
+}
+
+pub fn Kernel32EState.is_destroyed(state: Kernel32EState) -> bool {
+    state.destroyed
+}
+
+/// Release all tracked guest allocations, host-owned console/pseudo/event/TP_IO
+/// resources, and the fallback `GuestHeap`. Strictly idempotent.
+pub fn Kernel32EState.destroy_with_host(
+    mut state: Kernel32EState,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if state.destroyed {
+        return
+    }
+    state.destroyed = true
+    // Release pseudo-console pinned pipe handles.
+    let pty_keys: Vec<u64> = Vec.new()
+    for k in state.pseudo_consoles.keys_view() {
+        pty_keys.push(k)
+    }
+    for k in pty_keys {
+        if state.pseudo_consoles.remove(k) is .Some(raw) {
+            let pty = move raw
+            if pty.pinned_input != 0u64 {
+                let _ = Kernel32EHost.close_handle(pty.pinned_input)
+            }
+            if pty.pinned_output != 0u64 {
+                let _ = Kernel32EHost.close_handle(pty.pinned_output)
+            }
+        }
+    }
+    // Release graphics screen buffer server mutex handles.
+    let scr_keys: Vec<u32> = Vec.new()
+    for k in state.console_screens.keys_view() {
+        scr_keys.push(k)
+    }
+    for k in scr_keys {
+        if state.console_screens.remove(k) is .Some(raw) {
+            let scr = move raw
+            if scr.has_graphics && scr.gfx_server_mutex != 0u64 {
+                let _ = Kernel32EHost.close_handle(scr.gfx_server_mutex)
+            }
+        }
+    }
+    // Release console window and system menu.
+    if state.console_window_hwnd != 0u64 {
+        let hwnd = state.console_window_hwnd
+        state.console_window_hwnd = 0u64
+        state.console_destroying_hwnd = hwnd
+        if Kernel32EHost.user_is_window(hwnd) {
+            Kernel32EHost.user_destroy_window(hwnd)
+        }
+        state.console_destroying_hwnd = 0u64
+    }
+    if state.console_sys_menu != 0u64 {
+        let hm = state.console_sys_menu
+        state.console_sys_menu = 0u64
+        Kernel32EHost.user_destroy_menu(hm)
+    }
+    // Release memory pressure notification event handles.
+    if state.mem_observer.low_event != 0u64 {
+        let _ = Kernel32EHost.close_handle(state.mem_observer.low_event)
+    }
+    if state.mem_observer.high_event != 0u64 {
+        let _ = Kernel32EHost.close_handle(state.mem_observer.high_event)
+    }
+    state.mem_observer = MemPressureObserver {}
+    // Unbind remaining TP_IO objects and drop pinned RaceDll modules.
+    let io_keys: Vec<u64> = Vec.new()
+    for k in state.tp_ios.keys_view() {
+        io_keys.push(k)
+    }
+    for k in io_keys {
+        if state.tp_ios.remove(k) is .Some(raw) {
+            let io = move raw
+            if io.bound {
+                Kernel32EHost.tp_unbind_io(io.file_handle, k)
+            }
+            if io.race_dll != 0u64 {
+                Kernel32EHost.free_library(io.race_dll)
+            }
+        }
+    }
+    // Release pinned legacy wait handles.
+    let wait_keys: Vec<u64> = Vec.new()
+    for k in state.legacy_waits.keys_view() {
+        wait_keys.push(k)
+    }
+    for k in wait_keys {
+        if state.legacy_waits.remove(k) is .Some(raw) {
+            let w = move raw
+            if w.pinned_object != 0u64 {
+                let _ = Kernel32EHost.close_handle(w.pinned_object)
+            }
+        }
+    }
+    // Free all tracked VM allocations (VDM buffers & graphics console bitmaps).
+    let vm_keys: Vec<u64> = Vec.new()
+    for k in state.vm_allocs.keys_view() {
+        vm_keys.push(k)
+    }
+    for k in vm_keys {
+        if state.vm_allocs.remove(k) is .Some(alloc) {
+            if alloc.from_host {
+                let _ = Kernel32EHost.vm_free(alloc.va, alloc.len)
+            } else {
+                let _ = port_guest_mem.GuestMemSys.vm_free(alloc.va, alloc.len)
+            }
+        }
+    }
+    // Clear remaining maps and tables.
+    state.console_vdm_active = false
+    state.console_vdm_ptr = 0u64
+    state.console_vdm_state_ptr = 0u64
+    state.console_handles = Map.new()
+    state.console_aliases = Map.new()
+    state.console_eudc = LocalEudcFonts.new()
+    state.console_input = ConsoleInputState.new()
+    state.console_original_title = Vec.new()
+    state.console_title = .None
+    state.console_attached = false
+    state.input_exe_name = .None
+    state.cb_instances = Map.new()
+    state.tp_pool_stacks = Map.new()
+    state.legacy_queues = Map.new()
+    state.legacy_timers = Map.new()
+    state.thread_cpu_sets = Map.new()
+    state.process_cpu_sets = 0u64
+    // Release lazy guest heap (covers lang94 static UTF-16 name pool).
+    let old_heap = std.mem.replace(mut state.heap, .None)
+    if old_heap is .Some(h) {
+        let mh = move h
+        let _ = (try mh.destroy()).is_ok()
+    }
+    state.lc_name_vas = [0u64; 27]
+}
+
+/// Release all owned resources using `Kernel32EHost.Unavailable`. Strictly idempotent.
+pub fn Kernel32EState.destroy(
+    mut state: Kernel32EState,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { Kernel32EHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Return `true` iff `handle` belongs to `win32_kernel32_e`'s `0x0024_XXXX` space.
+pub fn is_owned_handle(handle: u64) -> bool {
+    (handle & SLOT_PREFIX_MASK) == SLOT_PREFIX_VALUE
+}
+
+/// Close a local `win32_kernel32_e` console handle (for `CloseHandle` bridges).
+/// Returns `true` if `handle` was owned and closed.
+pub fn Kernel32EState.try_close_console_handle(
+    mut state: Kernel32EState,
+    handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let kind = handle & HANDLE_KIND_MASK
+    if kind != HANDLE_BASE_CONSOLE_IN && kind != HANDLE_BASE_CONSOLE_OUT {
+        return false
+    }
+    close_local_console_handle(mut state, handle)
+}
+
+@overflow(wrap)
+pub fn alloc_local_handle(mut state: Kernel32EState, base: u64) -> u64 {
+    let id = state.next_handle_id
+    state.next_handle_id = id + 4u32
+    if state.next_handle_id == 0u32 {
+        state.next_handle_id = 4u32
+    }
+    base | id.to_u64()
+}
+
+pub fn alloc_screen_id(mut state: Kernel32EState) -> u32 {
+    let id = state.next_screen_id
+    state.next_screen_id += 1u32
+    id
+}
+
+pub fn empty_console_font() -> ConsoleFontSpec {
+    ConsoleFontSpec {
+        cell_w: 8i32
+        cell_h: 16i32
+        family: 0u32
+        weight: 400u32
+        face: [0u16; 32]
+    }
+}

@@ -1,0 +1,926 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/{console,guest,lang94,sysinfo,threadpool}.rs
+// and Wine 12.0-rc2 dlls/{kernel32,kernelbase}/.
+// Copyright the Wine project authors, including Alexandre Julliard, Eric Pouech,
+// and Jacek Caban for CodeWeavers, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Scalar helpers, TLS error accessors, unaligned-safe `port_guest_mem` I/O,
+/// VM/heap allocation tracking, UTF-8/UTF-16/codepage helpers, East Asian width,
+/// and deterministic `Vec<u16>` map-key encoding for `win32_kernel32_e`.
+namespace win32_kernel32_e
+
+// ---------------------------------------------------------------------------
+// Scalar and bit helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn u16_to_i32_sext(v: u16) -> i32 {
+    if v >= 0x8000u16 { v.to_i32() - 65536i32 } else { v.to_i32() }
+}
+pub fn low_i16(v: u64) -> i16 { u16_to_i32_sext(low_u16(v)).to_i16() }
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+pub fn bnot8(v: u8) -> u8 { v ^ 0xFFu8 }
+pub fn bnot16(v: u16) -> u16 { v ^ 0xFFFFu16 }
+pub fn bnot32(v: u32) -> u32 { v ^ 0xFFFF_FFFFu32 }
+pub fn bnot64(v: u64) -> u64 { v ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+pub fn bool_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn status_to_rax(v: i32) -> u64 { v.to_i64().cast_unsigned() }
+
+pub fn unpack_coord_x(pos: u32) -> i32 {
+    u16_to_i32_sext((pos & 0xFFFFu32).to_u16())
+}
+
+pub fn unpack_coord_y(pos: u32) -> i32 {
+    u16_to_i32_sext(((pos >> 16) & 0xFFFFu32).to_u16())
+}
+
+@overflow(wrap)
+pub fn pack_coord(x: i32, y: i32) -> u32 {
+    let xl = x.cast_unsigned() & 0xFFFFu32
+    let yl = y.cast_unsigned() & 0xFFFFu32
+    xl | (yl << 16)
+}
+
+pub fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+pub fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 { max_i32(lo, min_i32(x, hi)) }
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+pub fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+pub fn abs_diff_i32(a: i32, b: i32) -> i64 {
+    let d = a.to_i64() - b.to_i64()
+    if d < 0i64 { -d } else { d }
+}
+
+pub fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > 2_147_483_647i64 { return 2_147_483_647i32 }
+    if s < -2_147_483_648i64 { return -2_147_483_648i32 }
+    s.to_i32()
+}
+
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() - b.to_i64()
+    if s > 2_147_483_647i64 { return 2_147_483_647i32 }
+    if s < -2_147_483_648i64 { return -2_147_483_648i32 }
+    s.to_i32()
+}
+
+pub fn sat_mul_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() * b.to_i64()
+    if s > 2_147_483_647i64 { return 2_147_483_647i32 }
+    if s < -2_147_483_648i64 { return -2_147_483_648i32 }
+    s.to_i32()
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    match (try port_bytes.checked_add_u64(a, b)) {
+        .Ok(v) => v
+        .Err(_) => std.u64.MAX
+    }
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    match (try port_bytes.checked_mul_u64(a, b)) {
+        .Ok(v) => v
+        .Err(_) => std.u64.MAX
+    }
+}
+
+pub fn popcount_u64(v: u64) -> u32 {
+    let x = v
+    let c: u32 = 0u32
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        c += 1u32
+    }
+    c
+}
+
+pub fn ctz_u64(v: u64) -> u32 {
+    if v == 0u64 { return 64u32 }
+    let x = v
+    let n: u32 = 0u32
+    while (x & 1u64) == 0u64 {
+        x = x >> 1
+        n += 1u32
+    }
+    n
+}
+
+/// Overflow-safe `(a * 100) / b` for `0 <= a <= b`, `b > 0`.
+pub fn pct_u64(a: u64, b: u64) -> u32 {
+    if b == 0u64 { return 0u32 }
+    if a <= std.u64.MAX / 100u64 {
+        return ((a * 100u64) / b).to_u32()
+    }
+    // Shift both down by 7 bits when `a` is near `u64.MAX` (57-bit precision, no overflow).
+    let sa = a >> 7
+    let sb = b >> 7
+    if sb == 0u64 { return 0u32 }
+    min_u64((sa * 100u64) / sb, 100u64).to_u32()
+}
+
+pub fn default_ntstatus_to_win32(status: i32) -> u32 {
+    match status {
+        0i32 => ERROR_SUCCESS
+        -0x3FFF_FFFB => ERROR_NOACCESS
+        -0x3FFF_FFF8 => ERROR_INVALID_HANDLE
+        -0x3FFF_FFF3 => ERROR_INVALID_PARAMETER
+        -0x3FFF_FFE9 => ERROR_NOT_ENOUGH_MEMORY
+        -0x3FFF_FFDE => ERROR_ACCESS_DENIED
+        -0x3FFF_FFDD => ERROR_INSUFFICIENT_BUFFER
+        -0x3FFF_FFCD => ERROR_INVALID_NAME
+        -0x3FFF_FFCC => ERROR_FILE_NOT_FOUND
+        -0x3FFF_FF45 => ERROR_NOT_SUPPORTED
+        -0x3FFF_FED7 => ERROR_NOT_ENOUGH_QUOTA
+        _ => ERROR_GEN_FAILURE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TLS LastError helpers
+// ---------------------------------------------------------------------------
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn fail_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    WIN32_FALSE
+}
+
+pub fn fail_u32(code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0u32
+}
+
+pub fn fail_i32(code: u32, ret: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    ret
+}
+
+pub fn fail_handle(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    INVALID_HANDLE_VALUE
+}
+
+pub fn fail_null(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    set_last_error(code)
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` helpers
+// ---------------------------------------------------------------------------
+
+pub fn checked_va_span(base: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if base == 0u64 { return false }
+    (try port_bytes.checked_add_u64(base, len)).is_ok()
+}
+
+pub fn guest_accessible(addr: u64, len: u64, write: bool) -> bool needs { Kernel32EHost } {
+    if !checked_va_span(addr, len) { return false }
+    if len == 0u64 { return true }
+    Kernel32EHost.is_accessible(addr, len, write)
+}
+
+pub fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn read_guest_bytes(
+    addr: u64,
+    len: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if len == 0u64 { return .Ok(Vec.new()) }
+    if addr == 0u64 { return .Err(ERROR_NOACCESS) }
+    if len > 67_108_864u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    if !guest_accessible(addr, len, false) { return .Err(ERROR_NOACCESS) }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0u8)
+    }
+    port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, len), len)
+    .Ok(move out)
+}
+
+pub fn write_guest_bytes(
+    addr: u64,
+    data: [u8],
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if data.len() == 0u64 { return .Ok(()) }
+    if addr == 0u64 { return .Err(ERROR_NOACCESS) }
+    if !guest_accessible(addr, data.len(), true) { return .Err(ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.write_from(addr, data, data.len())
+    .Ok(())
+}
+
+pub fn zero_guest_bytes(
+    addr: u64,
+    len: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if len == 0u64 { return .Ok(()) }
+    if addr == 0u64 || !guest_accessible(addr, len, true) { return .Err(ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    .Ok(())
+}
+
+pub fn store_dword_checked(
+    addr: u64,
+    value: u32,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if addr == 0u64 || !guest_accessible(addr, 4u64, true) { return .Err(ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u32(addr, value)
+    .Ok(())
+}
+
+pub fn read_dword_checked(
+    addr: u64,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if addr == 0u64 || !guest_accessible(addr, 4u64, false) { return .Err(ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn store_qword_checked(
+    addr: u64,
+    value: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if addr == 0u64 || !guest_accessible(addr, 8u64, true) { return .Err(ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u64(addr, value)
+    .Ok(())
+}
+
+pub fn read_qword_checked(
+    addr: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if addr == 0u64 || !guest_accessible(addr, 8u64, false) { return .Err(ERROR_NOACCESS) }
+    .Ok(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn read_small_rect(
+    addr: u64,
+) -> Result<[i32; 4], u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if addr == 0u64 || !guest_accessible(addr, 8u64, false) { return .Err(ERROR_NOACCESS) }
+    let l = u16_to_i32_sext(port_guest_mem.GuestMemSys.rd_u16(addr))
+    let t = u16_to_i32_sext(port_guest_mem.GuestMemSys.rd_u16(addr + 2u64))
+    let r = u16_to_i32_sext(port_guest_mem.GuestMemSys.rd_u16(addr + 4u64))
+    let b = u16_to_i32_sext(port_guest_mem.GuestMemSys.rd_u16(addr + 6u64))
+    .Ok([l, t, r, b])
+}
+
+@overflow(wrap)
+pub fn write_small_rect(
+    addr: u64,
+    rect: [i32; 4],
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if addr == 0u64 || !guest_accessible(addr, 8u64, true) { return .Err(ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u16(addr, (rect[0].cast_unsigned() & 0xFFFFu32).to_u16())
+    port_guest_mem.GuestMemSys.wr_u16(addr + 2u64, (rect[1].cast_unsigned() & 0xFFFFu32).to_u16())
+    port_guest_mem.GuestMemSys.wr_u16(addr + 4u64, (rect[2].cast_unsigned() & 0xFFFFu32).to_u16())
+    port_guest_mem.GuestMemSys.wr_u16(addr + 6u64, (rect[3].cast_unsigned() & 0xFFFFu32).to_u16())
+    .Ok(())
+}
+
+/// Read a NUL-terminated byte string up to `max_bytes` (excluding NUL).
+/// Returns `ERROR_INSUFFICIENT_BUFFER` if no NUL appears within `max_bytes`.
+pub fn read_terminated_u8(
+    addr: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..max_bytes {
+        let .Ok(p) = (try port_bytes.checked_add_u64(addr, i)) else { return .Err(ERROR_NOACCESS) }
+        if !Kernel32EHost.is_accessible(p, 1u64, false) { return .Err(ERROR_NOACCESS) }
+        let b = port_guest_mem.GuestMemSys.rd_u8(p)
+        if b == 0u8 { return .Ok(move out) }
+        out.push(b)
+    }
+    .Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+/// Read a NUL-terminated UTF-16LE string up to `max_units` code units (excluding NUL).
+/// Returns `ERROR_INSUFFICIENT_BUFFER` if no NUL appears within `max_units`.
+pub fn read_terminated_u16(
+    addr: u64,
+    max_units: u64,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..max_units {
+        let .Ok(off) = (try port_bytes.checked_mul_u64(i, 2u64)) else { return .Err(ERROR_NOACCESS) }
+        let .Ok(p) = (try port_bytes.checked_add_u64(addr, off)) else { return .Err(ERROR_NOACCESS) }
+        if !checked_va_span(p, 2u64) || !Kernel32EHost.is_accessible(p, 2u64, false) {
+            return .Err(ERROR_NOACCESS)
+        }
+        let u = port_guest_mem.GuestMemSys.rd_u16(p)
+        if u == 0u16 { return .Ok(move out) }
+        out.push(u)
+    }
+    .Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+/// Stop at the first NUL or after `max_units` units without reading past `max_units`.
+pub fn read_wide_prefix(
+    addr: u64,
+    max_units: u64,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let out: Vec<u16> = Vec.new()
+    for i in 0u64..max_units {
+        let .Ok(off) = (try port_bytes.checked_mul_u64(i, 2u64)) else { return .Err(ERROR_NOACCESS) }
+        let .Ok(p) = (try port_bytes.checked_add_u64(addr, off)) else { return .Err(ERROR_NOACCESS) }
+        if !checked_va_span(p, 2u64) || !Kernel32EHost.is_accessible(p, 2u64, false) {
+            return .Err(ERROR_NOACCESS)
+        }
+        let u = port_guest_mem.GuestMemSys.rd_u16(p)
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    .Ok(move out)
+}
+
+pub fn write_u16_slice(
+    addr: u64,
+    units: [u16],
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if units.len() == 0u64 { return .Ok(()) }
+    let .Ok(nbytes) = (try port_bytes.checked_mul_u64(units.len(), 2u64)) else {
+        return .Err(ERROR_NOACCESS)
+    }
+    if !guest_accessible(addr, nbytes, true) { return .Err(ERROR_NOACCESS) }
+    let buf: Vec<u8> = Vec.with_capacity(nbytes)
+    for i in 0u64..units.len() {
+        let u = units[i]
+        buf.push((u & 0xFFu16).to_u8())
+        buf.push(((u >> 8) & 0xFFu16).to_u8())
+    }
+    port_guest_mem.GuestMemSys.write_from(addr, buf.view_of(), nbytes)
+    .Ok(())
+}
+
+pub fn write_u16_z(
+    addr: u64,
+    units: [u16],
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Ok(nbytes) = (try port_bytes.checked_mul_u64(units.len() + 1u64, 2u64)) else {
+        return .Err(ERROR_NOACCESS)
+    }
+    if !guest_accessible(addr, nbytes, true) { return .Err(ERROR_NOACCESS) }
+    let buf: Vec<u8> = Vec.with_capacity(nbytes)
+    for i in 0u64..units.len() {
+        let u = units[i]
+        buf.push((u & 0xFFu16).to_u8())
+        buf.push(((u >> 8) & 0xFFu16).to_u8())
+    }
+    buf.push(0u8)
+    buf.push(0u8)
+    port_guest_mem.GuestMemSys.write_from(addr, buf.view_of(), nbytes)
+    .Ok(())
+}
+
+pub fn write_u8_z(
+    addr: u64,
+    bytes: [u8],
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Ok(nbytes) = (try port_bytes.checked_add_u64(bytes.len(), 1u64)) else {
+        return .Err(ERROR_NOACCESS)
+    }
+    if !guest_accessible(addr, nbytes, true) { return .Err(ERROR_NOACCESS) }
+    let buf: Vec<u8> = Vec.with_capacity(nbytes)
+    for i in 0u64..bytes.len() {
+        buf.push(bytes[i])
+    }
+    buf.push(0u8)
+    port_guest_mem.GuestMemSys.write_from(addr, buf.view_of(), nbytes)
+    .Ok(())
+}
+
+pub fn read_u16_le_slice(bytes: [u8]) -> Vec<u16> {
+    let n = bytes.len() / 2u64
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let lo = bytes[i * 2u64].to_u16()
+        let hi = bytes[i * 2u64 + 1u64].to_u16()
+        out.push(lo | (hi << 8))
+    }
+    out
+}
+
+pub fn read_le_u16(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8)
+}
+
+pub fn read_le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8)
+        | (b[off + 2u64].to_u32() << 16)
+        | (b[off + 3u64].to_u32() << 24)
+}
+
+pub fn read_le_u64(b: [u8], off: u64) -> u64 {
+    read_le_u32(b, off).to_u64() | (read_le_u32(b, off + 4u64).to_u64() << 32)
+}
+
+pub fn push_le_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+pub fn push_le_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+pub fn push_le_u64(mut out: Vec<u8>, v: u64) {
+    push_le_u32(mut out, low_u32(v))
+    push_le_u32(mut out, low_u32(v >> 32))
+}
+
+// ---------------------------------------------------------------------------
+// Tracked VM and lazy GuestHeap allocation helpers
+// ---------------------------------------------------------------------------
+
+pub fn vm_alloc_tracked(
+    mut state: Kernel32EState,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if state.destroyed || bytes == 0u64 { return 0u64 }
+    let hv = Kernel32EHost.vm_alloc(bytes)
+    if hv != 0u64 {
+        state.vm_allocs.insert(hv, TrackedVmAlloc { va: hv, len: bytes, from_host: true })
+        return hv
+    }
+    let lv = port_guest_mem.GuestMemSys.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, 0i32)
+    if lv == 0u64 { return 0u64 }
+    port_guest_mem.GuestMemSys.zero(lv, bytes)
+    state.vm_allocs.insert(lv, TrackedVmAlloc { va: lv, len: bytes, from_host: false })
+    lv
+}
+
+pub fn vm_free_tracked(
+    mut state: Kernel32EState,
+    va: u64,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if va == 0u64 { return }
+    if state.vm_allocs.remove(va) is .Some(alloc) {
+        if alloc.from_host {
+            let _ = Kernel32EHost.vm_free(alloc.va, alloc.len)
+        } else {
+            let _ = port_guest_mem.GuestMemSys.vm_free(alloc.va, alloc.len)
+        }
+    }
+}
+
+pub fn alloc_owned_heap_bytes(
+    mut state: Kernel32EState,
+    data: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let req = if data.len() == 0u64 { 1u64 } else { data.len() }
+    if state.heap.is_none() {
+        let init = max_u64(req, INITIAL_HEAP_BYTES)
+        match (try win32_rt_base.GuestHeap.create(0u32, init, 0u64)) {
+            .Ok(h) => { state.heap = .Some(move h) }
+            .Err(_) => { return 0u64 }
+        }
+    }
+    let taken = std.mem.replace(mut state.heap, .None)
+    let .Some(h) = taken else { return 0u64 }
+    let heap = move h
+    let res = try heap.alloc(0x0000_0008u32, req)
+    state.heap = .Some(move heap)
+    match res {
+        .Ok(p) => {
+            if data.len() > 0u64 {
+                port_guest_mem.GuestMemSys.write_from(p, data, data.len())
+            }
+            p
+        }
+        .Err(_) => 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 / UTF-16 / codepage helpers & Vec<u16> utilities
+// ---------------------------------------------------------------------------
+
+pub fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn clone_u16_vec(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    out
+}
+
+pub fn u16_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn str_to_u16(s: str) -> Vec<u16> {
+    win32_rt_base.utf8_to_utf16_units(s)
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+pub fn u16_eq_ignore_ascii_case(units: [u16], ascii: str) -> bool {
+    if units.len() != ascii.len() { return false }
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u > 0x7Fu16 { return false }
+        if ascii_lower_byte(u.to_u8()) != ascii_lower_byte(ascii.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn u16_eq_ignore_ascii_case_slices(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ua = a[i]
+        let ub = b[i]
+        if ua < 128u16 && ub < 128u16 {
+            if ascii_lower_byte(ua.to_u8()) != ascii_lower_byte(ub.to_u8()) { return false }
+        } else if ua != ub {
+            return false
+        }
+    }
+    true
+}
+
+/// Simple per-WCHAR lowercasing preserving lone surrogates.
+pub fn fold_u16_key(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        let u = src[i]
+        let folded = if u >= 0x0041u16 && u <= 0x005Au16 {
+            u + 32u16
+        } else if (u >= 0x00C0u16 && u <= 0x00D6u16) || (u >= 0x00D8u16 && u <= 0x00DEu16) {
+            u + 32u16
+        } else if u >= 0x0391u16 && u <= 0x03ABu16 && u != 0x03A2u16 {
+            u + 32u16
+        } else if u >= 0x0410u16 && u <= 0x042Fu16 {
+            u + 32u16
+        } else if u >= 0xFF21u16 && u <= 0xFF3Au16 {
+            u + 32u16
+        } else {
+            u
+        }
+        out.push(folded)
+    }
+    out
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Encode `Vec<u16>` as an unambiguous fixed-width hex string key so lone UTF-16
+/// surrogates round-trip losslessly and sort in exact code-unit lexicographic order.
+pub fn u16_map_key(units: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len() * 4u64)
+    for i in 0u64..units.len() {
+        let u = units[i]
+        b.push_byte(hex_nibble(((u >> 12) & 0xFu16).to_u8()))
+        b.push_byte(hex_nibble(((u >> 8) & 0xFu16).to_u8()))
+        b.push_byte(hex_nibble(((u >> 4) & 0xFu16).to_u8()))
+        b.push_byte(hex_nibble((u & 0xFu16).to_u8()))
+    }
+    match (try b.to_str()) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+pub fn decode_utf8_to_u16(bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> {
+    if strict {
+        let .Ok(s) = (try std.text.from_utf8_slice(bytes)) else {
+            return .Err(ERROR_NO_UNICODE_TRANSLATION)
+        }
+        return .Ok(str_to_u16(s))
+    }
+    let out: Vec<u16> = Vec.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    let n = bytes.len()
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push(b0.to_u16())
+            i += 1u64
+            continue
+        }
+        if b0 >= 0xC2u8 && b0 <= 0xDFu8 && i + 1u64 < n {
+            let b1 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 2u64
+                continue
+            }
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && i + 2u64 < n {
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let ok1 = if b0 == 0xE0u8 { b1 >= 0xA0u8 && b1 <= 0xBFu8 }
+                else if b0 == 0xEDu8 { b1 >= 0x80u8 && b1 <= 0x9Fu8 }
+                else { (b1 & 0xC0u8) == 0x80u8 }
+            if ok1 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                    | ((b1 & 0x3Fu8).to_u32() << 6)
+                    | (b2 & 0x3Fu8).to_u32()
+                out.push(cp.to_u16())
+                i += 3u64
+                continue
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && i + 3u64 < n {
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            let ok1 = if b0 == 0xF0u8 { b1 >= 0x90u8 && b1 <= 0xBFu8 }
+                else if b0 == 0xF4u8 { b1 >= 0x80u8 && b1 <= 0x8Fu8 }
+                else { (b1 & 0xC0u8) == 0x80u8 }
+            if ok1 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18)
+                    | ((b1 & 0x3Fu8).to_u32() << 12)
+                    | ((b2 & 0x3Fu8).to_u32() << 6)
+                    | (b3 & 0x3Fu8).to_u32()
+                let adj = cp - 0x10000u32
+                out.push((0xD800u32 + (adj >> 10)).to_u16())
+                out.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
+                i += 4u64
+                continue
+            }
+        }
+        out.push(0xFFFDu16)
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+pub fn push_utf8_scalar(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn encode_u16_to_utf8_lossy(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(units.len())
+    let i: u64 = 0u64
+    let n = units.len()
+    while i < n {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < n {
+            let lo = units[i + 1u64]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let cp = 0x10000u32 + ((u - 0xD800u16).to_u32() << 10) + (lo - 0xDC00u16).to_u32()
+                push_utf8_scalar(mut out, cp)
+                i += 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u16 && u <= 0xDFFFu16 {
+            push_utf8_scalar(mut out, 0xFFFDu32)
+        } else {
+            push_utf8_scalar(mut out, u.to_u32())
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn default_decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> {
+    if cp == CP_UTF8 || cp == 0u32 {
+        return decode_utf8_to_u16(bytes, strict)
+    }
+    if cp == 1252u32 || cp == 28591u32 || cp == 437u32 {
+        let out: Vec<u16> = Vec.with_capacity(bytes.len())
+        for i in 0u64..bytes.len() {
+            out.push(bytes[i].to_u16())
+        }
+        return .Ok(move out)
+    }
+    // Check ASCII-only fast path; otherwise require host codepage tables.
+    let out: Vec<u16> = Vec.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        if bytes[i] >= 0x80u8 { return .Err(ERROR_INVALID_PARAMETER) }
+        out.push(bytes[i].to_u16())
+    }
+    .Ok(move out)
+}
+
+pub fn default_encode_cp(cp: u32, units: [u16]) -> Result<EncodedCp, u32> {
+    if cp == CP_UTF8 || cp == 0u32 {
+        return .Ok(EncodedCp { bytes: encode_u16_to_utf8_lossy(units), used_default: false })
+    }
+    if cp == 1252u32 || cp == 28591u32 || cp == 437u32 {
+        let out: Vec<u8> = Vec.with_capacity(units.len())
+        let used_def = false
+        for i in 0u64..units.len() {
+            let u = units[i]
+            if u < 256u16 {
+                out.push(u.to_u8())
+            } else {
+                out.push(63u8) // '?'
+                used_def = true
+            }
+        }
+        return .Ok(EncodedCp { bytes: move out, used_default: used_def })
+    }
+    let out: Vec<u8> = Vec.with_capacity(units.len())
+    for i in 0u64..units.len() {
+        if units[i] >= 0x80u16 { return .Err(ERROR_INVALID_PARAMETER) }
+        out.push(units[i].to_u8())
+    }
+    .Ok(EncodedCp { bytes: move out, used_default: false })
+}
+
+pub fn is_dbcs_codepage(cp: u32) -> bool {
+    cp == 932u32 || cp == 936u32 || cp == 949u32 || cp == 950u32
+}
+
+pub fn is_unicode_wide_bmp(u: u16) -> bool {
+    (u >= 0x1100u16 && u <= 0x115Fu16)
+        || u == 0x2329u16
+        || u == 0x232Au16
+        || (u >= 0x2E80u16 && u <= 0x303Eu16)
+        || (u >= 0x3041u16 && u <= 0x33FFu16)
+        || (u >= 0x3400u16 && u <= 0x4DB5u16)
+        || (u >= 0x4E00u16 && u <= 0x9FFFu16)
+        || (u >= 0xA000u16 && u <= 0xA4C6u16)
+        || (u >= 0xA960u16 && u <= 0xA97Cu16)
+        || (u >= 0xAC00u16 && u <= 0xD7A3u16)
+        || (u >= 0xF900u16 && u <= 0xFAFFu16)
+        || (u >= 0xFE10u16 && u <= 0xFE19u16)
+        || (u >= 0xFE30u16 && u <= 0xFE6Bu16)
+        || (u >= 0xFF01u16 && u <= 0xFF60u16)
+        || (u >= 0xFFE0u16 && u <= 0xFFE6u16)
+}
+
+pub fn is_double_width(cp: u32, unit: u16) -> bool needs { Kernel32EHost } {
+    if unit < 0x80u16 || (unit >= 0xD800u16 && unit <= 0xDFFFu16) {
+        return false
+    }
+    let wide = match Kernel32EHost.icu_east_asian_width(unit.to_u32()) {
+        .Some(w) => w == 3i32 || w == 5i32
+        .None => is_unicode_wide_bmp(unit)
+    }
+    if wide { return true }
+    if is_dbcs_codepage(cp) {
+        let single = [unit]
+        if Kernel32EHost.encode_cp(cp, single) is .Ok(enc) {
+            return !enc.used_default && enc.bytes.len() == 2u64
+        }
+    }
+    false
+}
+
+/// Write `s` as UTF-16LE with NUL terminator; returns `(ok, count)` matching `sysinfo.rs::output_wide`.
+pub fn write_str_wide_counted(
+    s: str,
+    buf: u64,
+    cap: u64,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let units = str_to_u16(s)
+    let needed = units.len() + 1u64
+    if buf == 0u64 || cap < needed {
+        return (false, needed)
+    }
+    if write_u16_z(buf, units.view_of()) is .Err(_) {
+        return (false, needed)
+    }
+    (true, units.len())
+}
+
+/// Write `s` as UTF-8/ANSI bytes with NUL terminator; returns `(ok, count)`.
+pub fn write_str_ansi_counted(
+    s: str,
+    buf: u64,
+    cap: u64,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let n = s.len()
+    let needed = n + 1u64
+    if buf == 0u64 || cap < needed {
+        return (false, needed)
+    }
+    let bytes = std.bytes.of_str(s)
+    if write_u8_z(buf, bytes.view_of()) is .Err(_) {
+        return (false, needed)
+    }
+    (true, n)
+}
+
+/// Return `true` iff `name` (single filename component) matches a reserved Win32 DOS device.
+pub fn is_dos_device_name(units: [u16]) -> bool {
+    let end = units.len()
+    while end > 0u64 && (units[end - 1u64] == 32u16 || units[end - 1u64] == 46u16) {
+        end -= 1u64
+    }
+    let stem_end = end
+    for i in 0u64..end {
+        if units[i] == 46u16 {
+            stem_end = i
+            break
+        }
+    }
+    if stem_end < 3u64 || stem_end > 7u64 { return false }
+    let stem = units[0u64..stem_end]
+    if u16_eq_ignore_ascii_case(stem, "CON")
+        || u16_eq_ignore_ascii_case(stem, "PRN")
+        || u16_eq_ignore_ascii_case(stem, "AUX")
+        || u16_eq_ignore_ascii_case(stem, "NUL")
+        || u16_eq_ignore_ascii_case(stem, "CONIN$")
+        || u16_eq_ignore_ascii_case(stem, "CONOUT$")
+    {
+        return true
+    }
+    if stem_end == 4u64 {
+        let d = stem[3]
+        if d >= 49u16 && d <= 57u16 {
+            let pfx = stem[0u64..3u64]
+            if u16_eq_ignore_ascii_case(pfx, "COM") || u16_eq_ignore_ascii_case(pfx, "LPT") {
+                return true
+            }
+        }
+    }
+    false
+}

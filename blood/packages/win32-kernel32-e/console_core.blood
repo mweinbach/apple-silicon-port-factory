@@ -1,0 +1,1227 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/console.rs.
+// Adapted from Wine 12.0-rc2 dlls/{kernel32,kernelbase}/console.c and
+// programs/conhost/{conhost,window}.c.
+// Copyright 1995 Martin von Loewis and Cameron Heide, 1997 Karl Garrison,
+// 1998 John Richardson and Marcus Meissner, 1998,2001 Alexandre Julliard,
+// 2001-2005,2010 Eric Pouech, 2007 Kirill K. Smirnov, 2012 Detlef Riekenberg,
+// 2020 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Console session state types, screen buffer geometry, handle resolution,
+/// metadata APIs, titles, input exe name, and alias tables for `win32_kernel32_e`.
+namespace win32_kernel32_e
+
+pub const CONSOLE_READ: u32 = 0x9000_0001u32
+pub const CONSOLE_WRITE: u32 = 0x5000_0002u32
+pub const CONSOLE_MAX_TEXT: u64 = 32_768u64
+pub const CONSOLE_MAX_PATH: u64 = 260u64
+pub const CONSOLE_OPEN_EXISTING: u32 = 3u32
+pub const CONSOLE_DEFAULT_INPUT_MODE: u32 = 0x01F7u32
+pub const CONSOLE_MAX_RECORDS: u64 = 1_048_576u64
+pub const CONSOLE_MAX_CELLS: u64 = 16_777_216u64 // 64 MiB / 4 bytes per cell
+pub const CELL_LEADING: u16 = 0x0100u16
+pub const CELL_TRAILING: u16 = 0x0200u16
+pub const CELL_DBCS: u16 = CELL_LEADING | CELL_TRAILING
+pub const KEY_EVENT: u16 = 1u16
+pub const MOUSE_EVENT: u16 = 2u16
+pub const WINDOW_BUFFER_SIZE_EVENT: u16 = 4u16
+
+pub const DEFAULT_CONSOLE_COLORS: [u32; 16] = [
+    0x0000_0000u32, 0x0080_0000u32, 0x0000_8000u32, 0x0080_8000u32,
+    0x0000_0080u32, 0x0080_0080u32, 0x0000_8080u32, 0x00C0_C0C0u32,
+    0x0080_8080u32, 0x00FF_0000u32, 0x0000_FF00u32, 0x00FF_FF00u32,
+    0x0000_00FFu32, 0x00FF_00FFu32, 0x0000_FFFFu32, 0x00FF_FFFFu32,
+]
+
+// ---------------------------------------------------------------------------
+// Console state structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct ConsoleCell {
+    pub ch: u16 = 32u16
+    pub attr: u16 = 7u16
+}
+
+pub fn blank_cell() -> ConsoleCell {
+    ConsoleCell { ch: 32u16, attr: 7u16 }
+}
+
+pub struct ConsoleScreen {
+    pub width: i32
+    pub height: i32
+    pub max_w: i32
+    pub max_h: i32
+    pub def_w: i32
+    pub def_h: i32
+    pub font: u64
+    pub win_l: i32
+    pub win_t: i32
+    pub win_r: i32
+    pub win_b: i32
+    pub cur_x: i32
+    pub cur_y: i32
+    pub cur_size: u32
+    pub cur_visible: u32
+    pub cur_blink: bool
+    pub cur_double: bool
+    pub cur_show_count: i32
+    pub hw_flags: u32
+    pub hw_state: u32
+    pub attributes: u16
+    pub default_attributes: u16
+    pub popup: u16
+    pub colors: [u32; 16]
+    pub host_palette: bool
+    pub mode: u32
+    pub application_cursor: bool
+    pub cells: Vec<ConsoleCell>
+    pub refcount: u64
+    // Graphics screen buffer fields (`console/bitmap282.rs`)
+    pub has_graphics: bool
+    pub gfx_bmi: Vec<u8>
+    pub gfx_usage: u32
+    pub gfx_width: i32
+    pub gfx_height: i32
+    pub gfx_bits_va: u64
+    pub gfx_bits_len: u64
+    pub gfx_server_mutex: u64
+    pub gfx_cursor_handle: u64
+}
+
+pub fn make_primary_screen(cols: i32, rows: i32) -> ConsoleScreen {
+    let h = max_i32(rows, 9000i32)
+    ConsoleScreen {
+        width: cols
+        height: h
+        max_w: cols
+        max_h: rows
+        def_w: cols
+        def_h: rows
+        font: 0u64
+        win_l: 0i32
+        win_t: 0i32
+        win_r: cols - 1i32
+        win_b: rows - 1i32
+        cur_x: 0i32
+        cur_y: 0i32
+        cur_size: 25u32
+        cur_visible: 1u32
+        cur_blink: true
+        cur_double: false
+        cur_show_count: 0i32
+        hw_flags: 0u32
+        hw_state: 0u32
+        attributes: 7u16
+        default_attributes: 7u16
+        popup: 0xF5u16
+        colors: DEFAULT_CONSOLE_COLORS
+        host_palette: true
+        mode: 7u32
+        application_cursor: false
+        cells: Vec.new()
+        refcount: 1u64
+        has_graphics: false
+        gfx_bmi: Vec.new()
+        gfx_usage: 0u32
+        gfx_width: 0i32
+        gfx_height: 0i32
+        gfx_bits_va: 0u64
+        gfx_bits_len: 0u64
+        gfx_server_mutex: 0u64
+        gfx_cursor_handle: 0u64
+    }
+}
+
+pub fn make_derived_screen(src: ConsoleScreen) -> ConsoleScreen {
+    let w = src.win_r - src.win_l + 1i32
+    let h = src.win_b - src.win_t + 1i32
+    let s = make_primary_screen(w, h)
+    s.height = h
+    s.max_w = src.max_w
+    s.max_h = src.max_h
+    s.def_w = src.def_w
+    s.def_h = src.def_h
+    s.font = src.font
+    s.attributes = src.attributes
+    s.default_attributes = src.attributes
+    s.popup = src.attributes
+    s.colors = src.colors
+    s.host_palette = false
+    s.mode = 3u32
+    s
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConsoleHandleObj {
+    pub session_gen: u64
+    pub is_input: bool
+    pub screen_id: u32
+    pub access: u32
+    pub flags: u32
+}
+
+pub struct AliasEntry {
+    pub source: Vec<u16>
+    pub target: Vec<u16>
+}
+
+pub struct AliasExeTable {
+    pub exe: Vec<u16>
+    pub entries: Map<str, AliasEntry>
+}
+
+@derive(Copy, Eq, Show)
+pub struct InputRecord {
+    pub words: [u16; 10]
+}
+
+pub fn zero_input_record() -> InputRecord {
+    InputRecord { words: [0u16; 10] }
+}
+
+pub struct HistoryBuffer {
+    pub capacity: u64
+    pub lines: Vec<Vec<u16>>
+}
+
+pub struct ConsoleInputState {
+    pub records: Vec<InputRecord>
+    pub pending: Vec<u16>
+    pub ansi_tail: Vec<InputRecord>
+    pub has_write_lead: bool
+    pub write_lead_cp: u32
+    pub write_lead_rec: InputRecord
+    pub history: Map<str, HistoryBuffer>
+    pub closed: bool
+}
+
+pub fn ConsoleInputState.new() -> ConsoleInputState {
+    ConsoleInputState {
+        records: Vec.new()
+        pending: Vec.new()
+        ansi_tail: Vec.new()
+        has_write_lead: false
+        write_lead_cp: 0u32
+        write_lead_rec: zero_input_record()
+        history: Map.new()
+        closed: false
+    }
+}
+
+pub struct EudcGlyph {
+    pub w: i32
+    pub h: i32
+    pub bits: Vec<u8>
+}
+
+pub struct LocalEudcFonts {
+    pub ranges: Vec<(u16, u16)>
+    pub images: Map<u16, Vec<EudcGlyph>>
+    pub count: u64
+}
+
+pub fn LocalEudcFonts.new() -> LocalEudcFonts {
+    LocalEudcFonts {
+        ranges: Vec.new()
+        images: Map.new()
+        count: 0u64
+    }
+}
+
+pub struct PseudoConsoleObj {
+    pub pinned_input: u64
+    pub pinned_output: u64
+    pub screen: ConsoleScreen
+}
+
+// ---------------------------------------------------------------------------
+// Screen buffer geometry & cell helpers
+// ---------------------------------------------------------------------------
+
+pub fn screen_win_w(s: ConsoleScreen) -> i32 { s.win_r - s.win_l + 1i32 }
+pub fn screen_win_h(s: ConsoleScreen) -> i32 { s.win_b - s.win_t + 1i32 }
+pub fn screen_limit_w(s: ConsoleScreen) -> i32 { min_i32(s.width, s.max_w) }
+pub fn screen_limit_h(s: ConsoleScreen) -> i32 { min_i32(s.height, s.max_h) }
+
+pub fn screen_in_bounds(s: ConsoleScreen, x: i32, y: i32) -> bool {
+    x >= 0i32 && y >= 0i32 && x < s.width && y < s.height
+}
+
+pub fn screen_cell_index(s: ConsoleScreen, x: i32, y: i32) -> u64 {
+    (y.to_i64() * s.width.to_i64() + x.to_i64()).cast_unsigned()
+}
+
+pub fn screen_follow_cursor(mut s: ConsoleScreen) {
+    let w = screen_win_w(s)
+    let h = screen_win_h(s)
+    let x = min_i32(s.cur_x, s.width - 1i32)
+    let y = s.cur_y
+    let left = clamp_i32(s.win_l, x - w + 1i32, x)
+    let top = clamp_i32(s.win_t, y - h + 1i32, y)
+    s.win_l = left
+    s.win_t = top
+    s.win_r = left + w - 1i32
+    s.win_b = top + h - 1i32
+}
+
+pub fn screen_alloc_cells(w: i32, h: i32) -> Result<Vec<ConsoleCell>, u32> {
+    if w <= 0i32 || h <= 0i32 { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Ok(count) = (try port_bytes.checked_mul_u64(w.to_i64().cast_unsigned(), h.to_i64().cast_unsigned())) else {
+        return .Err(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    if count > CONSOLE_MAX_CELLS { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let cells: Vec<ConsoleCell> = Vec.with_capacity(count)
+    let b = blank_cell()
+    for _ in 0u64..count { cells.push(b) }
+    .Ok(move cells)
+}
+
+pub fn screen_materialize(mut s: ConsoleScreen) -> Result<(), u32> {
+    if s.cells.is_empty() {
+        match screen_alloc_cells(s.width, s.height) {
+            .Ok(c) => { s.cells = move c }
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok(())
+}
+
+pub fn screen_resize(mut s: ConsoleScreen, w: i32, h: i32) -> Result<(), u32> {
+    if s.has_graphics && (w != s.width || h != s.height) {
+        return .Err(ERROR_NOT_SUPPORTED)
+    }
+    let vw = screen_win_w(s)
+    let vh = screen_win_h(s)
+    if w < vw || h < vh { return .Err(ERROR_INVALID_PARAMETER) }
+    if w == s.width && h == s.height { return .Ok(()) }
+    let cells = match screen_alloc_cells(w, h) {
+        .Ok(c) => move c
+        .Err(e) => { return .Err(e) }
+    }
+    if !s.cells.is_empty() {
+        let cw = min_i32(w, s.width).to_i64().cast_unsigned()
+        let ch = min_i32(h, s.height).to_i64().cast_unsigned()
+        let wu = w.to_i64().cast_unsigned()
+        let ow = s.width.to_i64().cast_unsigned()
+        for y in 0u64..ch {
+            let dst = y * wu
+            let src = y * ow
+            for x in 0u64..cw {
+                cells[dst + x] = s.cells[src + x]
+            }
+            if w < s.width && cw > 0u64 {
+                let last = cells[dst + cw - 1u64]
+                if (last.attr & CELL_DBCS) == CELL_LEADING
+                    && (s.cells[src + cw].attr & CELL_DBCS) == CELL_TRAILING
+                {
+                    cells[dst + cw - 1u64] = ConsoleCell { ch: 32u16, attr: last.attr & bnot16(CELL_DBCS) }
+                }
+            }
+        }
+    }
+    s.cells = move cells
+    s.width = w
+    s.height = h
+    s.cur_x = min_i32(s.cur_x, w - 1i32)
+    s.cur_y = min_i32(s.cur_y, h - 1i32)
+    if s.win_r >= w {
+        s.win_l = 0i32
+        s.win_r = vw - 1i32
+    }
+    if s.win_b >= h {
+        s.win_t = 0i32
+        s.win_b = vh - 1i32
+    }
+    .Ok(())
+}
+
+pub fn screen_unlink_pair(mut s: ConsoleScreen, idx: u64) {
+    let w = s.width.to_i64().cast_unsigned()
+    let flags = s.cells[idx].attr & CELL_DBCS
+    if flags == CELL_LEADING && ((idx + 1u64) % w) != 0u64 {
+        let other = s.cells[idx + 1u64]
+        if (other.attr & CELL_DBCS) == CELL_TRAILING {
+            s.cells[idx + 1u64] = ConsoleCell { ch: 32u16, attr: other.attr & bnot16(CELL_DBCS) }
+        }
+    } else if flags == CELL_TRAILING && (idx % w) != 0u64 {
+        let other = s.cells[idx - 1u64]
+        if (other.attr & CELL_DBCS) == CELL_LEADING {
+            s.cells[idx - 1u64] = ConsoleCell { ch: 32u16, attr: other.attr & bnot16(CELL_DBCS) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Console attach / detach / handle management
+// ---------------------------------------------------------------------------
+
+pub fn console_active_screen_id(state: Kernel32EState) -> u32 {
+    if state.console_active_screen != 0u32 && state.console_screens.contains(state.console_active_screen) {
+        state.console_active_screen
+    } else {
+        state.console_primary_screen
+    }
+}
+
+pub fn console_release_screen_ref(
+    mut state: Kernel32EState,
+    screen_id: u32,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if screen_id == 0u32 || screen_id == state.console_primary_screen { return }
+    let .Some(raw) = state.console_screens.remove(screen_id) else { return }
+    let scr = move raw
+    if scr.refcount > 1u64 {
+        scr.refcount -= 1u64
+        state.console_screens.insert(screen_id, move scr)
+        return
+    }
+    if scr.has_graphics {
+        if scr.gfx_server_mutex != 0u64 {
+            let _ = Kernel32EHost.close_handle(scr.gfx_server_mutex)
+        }
+        vm_free_tracked(mut state, scr.gfx_bits_va)
+    }
+    if state.console_active_screen == screen_id {
+        state.console_active_screen = state.console_primary_screen
+    }
+}
+
+/// Attach a fresh process console session (bridge for `AllocConsole`/`AttachConsole`).
+/// Returns `(stdin_handle, stdout_handle)` or `.None` if already attached.
+pub fn console_attach(
+    mut state: Kernel32EState,
+    cols: i32,
+    rows: i32,
+) -> Option<(u64, u64)> needs { Kernel32EHost } {
+    if state.console_attached || state.destroyed { return .None }
+    state.console_session_gen += 1u64
+    let gen = state.console_session_gen
+    let c = if cols > 0i32 { min_i32(cols, 32_767i32) } else { 120i32 }
+    let r = if rows > 0i32 { min_i32(rows, 32_767i32) } else { 50i32 }
+    let sid = alloc_screen_id(mut state)
+    state.console_screens.insert(sid, make_primary_screen(c, r))
+    state.console_primary_screen = sid
+    state.console_active_screen = sid
+    state.console_attached = true
+    state.console_in_mode = CONSOLE_DEFAULT_INPUT_MODE
+    state.console_in_cp = CP_ACP_RUNTIME
+    state.console_out_cp = CP_ACP_RUNTIME
+    state.console_original_title = str_to_u16(Kernel32EHost.module_image_path())
+    state.console_title = .None
+    state.console_batch_running = false
+    state.console_has_icon = false
+    state.console_icon_handle = 0u64
+    state.console_aliases = Map.new()
+    state.console_nls_mode = 0u32
+    state.console_owner_tid = Kernel32EHost.current_thread_id()
+    state.console_menu_close_disabled = false
+    state.console_ime_hwnd = 0u64
+    state.console_vdm_hidden = false
+    state.console_eudc = load_local_eudc_from_nls()
+    state.console_input = ConsoleInputState.new()
+    let hin = alloc_local_handle(mut state, HANDLE_BASE_CONSOLE_IN)
+    let hout = alloc_local_handle(mut state, HANDLE_BASE_CONSOLE_OUT)
+    let rw = 0xC000_0000u32
+    state.console_handles.insert(hin, ConsoleHandleObj {
+        session_gen: gen
+        is_input: true
+        screen_id: 0u32
+        access: rw
+        flags: 0u32
+    })
+    state.console_handles.insert(hout, ConsoleHandleObj {
+        session_gen: gen
+        is_input: false
+        screen_id: sid
+        access: rw
+        flags: 0u32
+    })
+    state.console_std_in = hin
+    state.console_std_out = hout
+    .Some((hin, hout))
+}
+
+/// Detach the current console session (bridge for `FreeConsole`).
+/// Preserves `input_exe_name` (process-scoped).
+pub fn console_detach(
+    mut state: Kernel32EState,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return }
+    state.console_attached = false
+    if state.console_window_hwnd != 0u64 {
+        let hwnd = state.console_window_hwnd
+        state.console_window_hwnd = 0u64
+        state.console_destroying_hwnd = hwnd
+        if Kernel32EHost.user_is_window(hwnd) { Kernel32EHost.user_destroy_window(hwnd) }
+        state.console_destroying_hwnd = 0u64
+    }
+    if state.console_sys_menu != 0u64 {
+        let hm = state.console_sys_menu
+        state.console_sys_menu = 0u64
+        Kernel32EHost.user_destroy_menu(hm)
+    }
+    if state.console_vdm_active {
+        vm_free_tracked(mut state, state.console_vdm_ptr)
+        vm_free_tracked(mut state, state.console_vdm_state_ptr)
+        state.console_vdm_active = false
+        state.console_vdm_ptr = 0u64
+        state.console_vdm_state_ptr = 0u64
+    }
+    let skeys: Vec<u32> = Vec.new()
+    for k in state.console_screens.keys_view() { skeys.push(k) }
+    for k in skeys {
+        if state.console_screens.remove(k) is .Some(raw) {
+            let scr = move raw
+            if scr.has_graphics {
+                if scr.gfx_server_mutex != 0u64 { let _ = Kernel32EHost.close_handle(scr.gfx_server_mutex) }
+                vm_free_tracked(mut state, scr.gfx_bits_va)
+            }
+        }
+    }
+    state.console_primary_screen = 0u32
+    state.console_active_screen = 0u32
+    state.console_std_in = 0u64
+    state.console_std_out = 0u64
+    state.console_aliases = Map.new()
+    state.console_eudc = LocalEudcFonts.new()
+    state.console_original_title = Vec.new()
+    state.console_title = .None
+    state.console_batch_running = false
+    state.console_has_icon = false
+    state.console_icon_handle = 0u64
+    state.console_ime_hwnd = 0u64
+    state.console_input = ConsoleInputState.new()
+    state.console_input.closed = true
+    Kernel32EHost.console_signal_input_ready(true)
+}
+
+pub fn console_open_device(
+    mut state: Kernel32EState,
+    is_input: bool,
+    access: u32,
+    handle_flags: u32,
+    explicit_screen_id: u32,
+) -> Result<u64, u32> needs { Kernel32EHost } {
+    if !state.console_attached { return .Err(ERROR_INVALID_HANDLE) }
+    let sid: u32 = if is_input {
+        0u32
+    } else if explicit_screen_id != 0u32 {
+        explicit_screen_id
+    } else {
+        console_active_screen_id(state)
+    }
+    if sid != 0u32 && explicit_screen_id == 0u32 {
+        if state.console_screens.remove(sid) is .Some(raw) {
+            let scr = move raw
+            scr.refcount += 1u64
+            state.console_screens.insert(sid, move scr)
+        }
+    }
+    let gen = state.console_session_gen
+    if Kernel32EHost.console_open_external_device(gen, is_input, access, handle_flags, sid) is .Some(res) {
+        return res
+    }
+    let base = if is_input { HANDLE_BASE_CONSOLE_IN } else { HANDLE_BASE_CONSOLE_OUT }
+    let h = alloc_local_handle(mut state, base)
+    state.console_handles.insert(h, ConsoleHandleObj {
+        session_gen: gen
+        is_input
+        screen_id: sid
+        access
+        flags: handle_flags
+    })
+    .Ok(h)
+}
+
+pub fn lookup_console_handle(
+    state: Kernel32EState,
+    handle: u64,
+) -> Option<ConsoleHandleObj> needs { Kernel32EHost } {
+    if state.console_handles.lookup(handle) is .Some(obj) {
+        return .Some(obj)
+    }
+    if Kernel32EHost.console_lookup_external_handle(handle) is .Some(ext) {
+        return .Some(ConsoleHandleObj {
+            session_gen: ext.session_gen
+            is_input: ext.is_input
+            screen_id: ext.screen_id
+            access: ext.access
+            flags: 0u32
+        })
+    }
+    .None
+}
+
+pub fn is_console_handle_live(state: Kernel32EState, obj: ConsoleHandleObj) -> bool {
+    state.console_attached && obj.session_gen == state.console_session_gen
+}
+
+pub fn resolve_screen_handle(
+    state: Kernel32EState,
+    handle: u64,
+    mask: u32,
+) -> Result<(u32, u32), u32> needs { Kernel32EHost } {
+    let .Some(obj) = lookup_console_handle(state, handle) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if obj.is_input || !is_console_handle_live(state, obj) {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    let sid = if obj.screen_id != 0u32 { obj.screen_id } else { state.console_primary_screen }
+    if sid == 0u32 || !state.console_screens.contains(sid) {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if (obj.access & mask) == 0u32 {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    .Ok((sid, state.console_out_cp))
+}
+
+pub fn resolve_input_handle(
+    state: Kernel32EState,
+    handle: u64,
+    mask: u32,
+) -> Result<(u32, u32), u32> needs { Kernel32EHost } {
+    let .Some(obj) = lookup_console_handle(state, handle) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if !obj.is_input || !is_console_handle_live(state, obj) {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if (obj.access & mask) == 0u32 {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    .Ok((state.console_in_cp, state.console_in_mode))
+}
+
+pub fn close_local_console_handle(
+    mut state: Kernel32EState,
+    handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Some(obj) = state.console_handles.remove(handle) else { return false }
+    if !obj.is_input && obj.session_gen == state.console_session_gen {
+        console_release_screen_ref(mut state, obj.screen_id)
+    }
+    if state.console_std_in == handle { state.console_std_in = 0u64 }
+    if state.console_std_out == handle { state.console_std_out = 0u64 }
+    true
+}
+
+pub fn ensure_console_fonts(
+    mut state: Kernel32EState,
+) -> Result<(), u32> needs { Kernel32EHost } {
+    if state.console_fonts_loaded { return .Ok(()) }
+    // SYSTEM_FIXED_FONT = 16, OEM_FIXED_FONT = 10
+    let .Some(f0) = Kernel32EHost.measure_stock_font(16i32) else { return .Err(ERROR_GEN_FAILURE) }
+    let .Some(f1) = Kernel32EHost.measure_stock_font(10i32) else { return .Err(ERROR_GEN_FAILURE) }
+    if f0.cell_w <= 0i32 || f0.cell_h <= 0i32 || f1.cell_w <= 0i32 || f1.cell_h <= 0i32 {
+        return .Err(ERROR_GEN_FAILURE)
+    }
+    state.console_fonts = [move f0, move f1]
+    state.console_fonts_loaded = true
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Handle, lifecycle, keyboard/mouse, title, exe name, and alias exports
+// ---------------------------------------------------------------------------
+
+pub fn k32_cmd_bat_notification(mut state: Kernel32EState, running: i32) -> i32 {
+    if !state.console_attached {
+        // Wine's unattached case preserves LastError.
+        return WIN32_FALSE
+    }
+    state.console_batch_running = running != WIN32_FALSE
+    WIN32_TRUE
+}
+
+pub fn k32_set_console_icon(
+    mut state: Kernel32EState,
+    icon: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if icon != 0u64 && !Kernel32EHost.user_is_valid_icon(icon) {
+        return fail_bool(ERROR_INVALID_ICON_HANDLE)
+    }
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    state.console_has_icon = icon != 0u64
+    state.console_icon_handle = icon
+    WIN32_TRUE
+}
+
+pub fn k32_set_console_key_shortcuts(
+    state: Kernel32EState,
+    set: i32,
+    reserved: u8,
+    application_keys_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if set != WIN32_FALSE {
+        if (reserved & bnot8(0x7Fu8)) != 0u8 || (count != 0u32 && application_keys_va == 0u64) {
+            return fail_bool(ERROR_INVALID_PARAMETER)
+        }
+        if count != 0u32 {
+            if !guest_accessible(application_keys_va, count.to_u64() * 4u64, false) {
+                return fail_bool(ERROR_NOACCESS)
+            }
+        }
+    }
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    fail_bool(ERROR_NOT_SUPPORTED)
+}
+
+pub fn k32_open_console_w(
+    mut state: Kernel32EState,
+    name_va: u64,
+    access: u32,
+    inherit: i32,
+    creation: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if name_va == 0u64 || creation != CONSOLE_OPEN_EXISTING {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    let units = match read_wide_prefix(name_va, 8u64) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_handle(e) }
+    }
+    let is_input = if u16_eq_ignore_ascii_case(units.view_of(), "CONIN$") {
+        true
+    } else if u16_eq_ignore_ascii_case(units.view_of(), "CONOUT$") {
+        false
+    } else {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    if !state.console_attached { return fail_handle(ERROR_INVALID_HANDLE) }
+    let flags: u32 = if inherit != WIN32_FALSE { HANDLE_FLAG_INHERIT } else { 0u32 }
+    match console_open_device(mut state, is_input, access, flags, 0u32) {
+        .Ok(h) => h
+        .Err(e) => fail_handle(e)
+    }
+}
+
+pub fn k32_verify_console_io_handle(
+    state: Kernel32EState,
+    handle: u64,
+) -> i32 needs { Kernel32EHost } {
+    // Probes without overwriting LastError.
+    match lookup_console_handle(state, handle) {
+        .Some(obj) if is_console_handle_live(state, obj) => WIN32_TRUE
+        _ => WIN32_FALSE
+    }
+}
+
+pub fn k32_duplicate_console_handle(
+    mut state: Kernel32EState,
+    handle: u64,
+    access: u32,
+    inherit: i32,
+    options: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if state.console_handles.lookup(handle) is .Some(obj) {
+        let new_access = if (options & DUPLICATE_SAME_ACCESS) != 0u32 { obj.access } else { access }
+        let new_flags: u32 = if inherit != WIN32_FALSE { HANDLE_FLAG_INHERIT } else { 0u32 }
+        if !obj.is_input && obj.session_gen == state.console_session_gen && obj.screen_id != 0u32 {
+            if state.console_screens.remove(obj.screen_id) is .Some(raw) {
+                let scr = move raw
+                scr.refcount += 1u64
+                state.console_screens.insert(obj.screen_id, move scr)
+            }
+        }
+        let base = if obj.is_input { HANDLE_BASE_CONSOLE_IN } else { HANDLE_BASE_CONSOLE_OUT }
+        let copy = alloc_local_handle(mut state, base)
+        state.console_handles.insert(copy, ConsoleHandleObj {
+            session_gen: obj.session_gen
+            is_input: obj.is_input
+            screen_id: obj.screen_id
+            access: new_access
+            flags: new_flags
+        })
+        if (options & DUPLICATE_CLOSE_SOURCE) != 0u32 {
+            let _ = close_local_console_handle(mut state, handle)
+        }
+        return copy
+    }
+    match Kernel32EHost.duplicate_handle(handle, access, inherit != WIN32_FALSE, options) {
+        .Some(h) if h != 0u64 => h
+        _ => fail_handle(ERROR_INVALID_HANDLE)
+    }
+}
+
+pub fn k32_close_console_handle(
+    mut state: Kernel32EState,
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if close_local_console_handle(mut state, handle) {
+        return WIN32_TRUE
+    }
+    if Kernel32EHost.close_handle(handle) {
+        WIN32_TRUE
+    } else {
+        fail_bool(ERROR_INVALID_HANDLE)
+    }
+}
+
+pub fn k32_get_console_input_wait_handle(
+    state: Kernel32EState,
+) -> u64 needs { Kernel32EHost } {
+    if Kernel32EHost.console_std_input_handle() is .Some(h) {
+        return h
+    }
+    if state.console_std_in != 0u64 { state.console_std_in } else { INVALID_HANDLE_VALUE }
+}
+
+pub fn k32_get_console_process_list(
+    state: Kernel32EState,
+    list_va: u64,
+    count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if list_va == 0u64 || count == 0u32 { return fail_u32(ERROR_INVALID_PARAMETER) }
+    if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
+    let pid = Kernel32EHost.current_process_id()
+    if store_dword_checked(list_va, pid) is .Err(e) { return fail_u32(e) }
+    1u32
+}
+
+pub fn k32_get_console_keyboard_layout_name_a(
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if name_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(klid) = Kernel32EHost.user_get_keyboard_layout_name() else {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    let out: [u8; 9] = [0u8; 9]
+    let n = min_u64(klid.len(), 8u64)
+    for i in 0u64..n { out[i] = klid.byte(i) }
+    if write_guest_bytes(name_va, out) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+pub fn k32_get_console_keyboard_layout_name_w(
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if name_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(klid) = Kernel32EHost.user_get_keyboard_layout_name() else {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    let out: [u16; 9] = [0u16; 9]
+    let n = min_u64(klid.len(), 8u64)
+    for i in 0u64..n { out[i] = klid.byte(i).to_u16() }
+    if write_u16_slice(name_va, out) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+pub fn k32_get_number_of_console_mouse_buttons(
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if count_va == 0u64 { return fail_bool(ERROR_INVALID_ACCESS) }
+    let .Some(n) = Kernel32EHost.user_get_mouse_buttons() else {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    if store_dword_checked(count_va, n) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+pub fn read_console_text(
+    src_va: u64,
+    wide: bool,
+    cp: u32,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if src_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let units = if wide {
+        match read_terminated_u16(src_va, CONSOLE_MAX_TEXT) {
+            .Ok(u) => move u
+            .Err(e) => {
+                return .Err(if e == ERROR_INSUFFICIENT_BUFFER { ERROR_BUFFER_OVERFLOW } else { e })
+            }
+        }
+    } else {
+        let bytes = match read_terminated_u8(src_va, CONSOLE_MAX_TEXT * 4u64) {
+            .Ok(b) => move b
+            .Err(e) => {
+                return .Err(if e == ERROR_INSUFFICIENT_BUFFER { ERROR_BUFFER_OVERFLOW } else { e })
+            }
+        }
+        match Kernel32EHost.decode_cp(cp, bytes.view_of(), false) {
+            .Ok(u) => move u
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    if units.len() >= CONSOLE_MAX_TEXT { return .Err(ERROR_BUFFER_OVERFLOW) }
+    .Ok(move units)
+}
+
+/// Bridge helper for `SetConsoleTitle{A,W}`.
+pub fn console_set_title(
+    mut state: Kernel32EState,
+    src_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    match read_console_text(src_va, wide, state.console_out_cp) {
+        .Ok(u) => {
+            state.console_title = .Some(move u)
+            WIN32_TRUE
+        }
+        .Err(e) => fail_bool(e)
+    }
+}
+
+priv fn get_title_impl(
+    state: Kernel32EState,
+    dst_va: u64,
+    cap: u32,
+    wide: bool,
+    original: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if dst_va == 0u64 || cap == 0u32 { return 0u32 }
+    if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
+    let units = if original {
+        clone_u16_vec(state.console_original_title.view_of())
+    } else {
+        match state.console_title {
+            .Some(t) => clone_u16_vec(t.view_of())
+            .None => clone_u16_vec(state.console_original_title.view_of())
+        }
+    }
+    let count = min_u64(units.len(), cap.to_u64() - 1u64)
+    let prefix = units.view_of()[0u64..count]
+    if wide {
+        if write_u16_z(dst_va, prefix) is .Err(e) { return fail_u32(e) }
+    } else {
+        let enc = match Kernel32EHost.encode_cp(state.console_out_cp, prefix) {
+            .Ok(v) => move v
+            .Err(e) => { return fail_u32(e) }
+        }
+        if enc.bytes.len() >= cap.to_u64() { return fail_u32(ERROR_INSUFFICIENT_BUFFER) }
+        if write_u8_z(dst_va, enc.bytes.view_of()) is .Err(e) { return fail_u32(e) }
+    }
+    units.len().to_u32()
+}
+
+pub fn k32_get_console_title_w(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    get_title_impl(state, dst, cap, true, false)
+}
+pub fn k32_get_console_title_a(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    get_title_impl(state, dst, cap, false, false)
+}
+pub fn k32_get_console_original_title_w(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    get_title_impl(state, dst, cap, true, true)
+}
+pub fn k32_get_console_original_title_a(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    get_title_impl(state, dst, cap, false, true)
+}
+
+pub fn current_input_exe(state: Kernel32EState) -> Vec<u16> needs { Kernel32EHost } {
+    if state.input_exe_name is .Some(name) {
+        return clone_u16_vec(name.view_of())
+    }
+    let img = Kernel32EHost.module_image_path()
+    let last_sep: u64 = 0u64
+    let found_sep = false
+    for i in 0u64..img.len() {
+        let b = img.byte(i)
+        if b == 92u8 || b == 47u8 {
+            last_sep = i
+            found_sep = true
+        }
+    }
+    let base = if found_sep { img[(last_sep + 1u64)..img.len()] } else { img[0u64..img.len()] }
+    let units = str_to_u16(base.clone())
+    let n = min_u64(units.len(), CONSOLE_MAX_PATH)
+    clone_u16_vec(units.view_of()[0u64..n])
+}
+
+pub fn k32_set_console_input_exe_name_w(
+    mut state: Kernel32EState,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let units = match read_wide_prefix(name_va, CONSOLE_MAX_PATH) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e) }
+    }
+    if units.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    state.input_exe_name = .Some(move units)
+    WIN32_TRUE
+}
+
+pub fn k32_set_console_input_exe_name_a(
+    mut state: Kernel32EState,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let units = match read_console_text(name_va, false, CP_ACP_RUNTIME) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e) }
+    }
+    if units.len() > CONSOLE_MAX_PATH { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
+    if units.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    state.input_exe_name = .Some(move units)
+    WIN32_TRUE
+}
+
+pub fn k32_get_console_input_exe_name_w(
+    state: Kernel32EState,
+    capacity: u32,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let exe = current_input_exe(state)
+    if exe.len() >= capacity.to_u64() {
+        set_last_error(ERROR_BUFFER_OVERFLOW)
+    } else if name_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    } else if write_u16_z(name_va, exe.view_of()) is .Err(e) {
+        return fail_bool(e)
+    }
+    WIN32_TRUE
+}
+
+pub fn k32_get_console_input_exe_name_a(
+    state: Kernel32EState,
+    capacity: u32,
+    name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let exe = current_input_exe(state)
+    let enc = match Kernel32EHost.encode_cp(CP_ACP_RUNTIME, exe.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_bool(e) }
+    }
+    if enc.bytes.len() >= capacity.to_u64() {
+        set_last_error(ERROR_BUFFER_OVERFLOW)
+    } else if name_va == 0u64 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    } else if write_u8_z(name_va, enc.bytes.view_of()) is .Err(e) {
+        return fail_bool(e)
+    }
+    WIN32_TRUE
+}
+
+pub fn write_packed_strings(
+    units: [u16],
+    wide: bool,
+    cp: u32,
+    out_va: Option<u64>,
+    capacity: u32,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if wide {
+        let size = units.len() * 2u64
+        if size > std.u32.MAX.to_u64() { return .Err(ERROR_BUFFER_OVERFLOW) }
+        let bytes = size.to_u32()
+        if out_va is .Some(dst_va) {
+            if dst_va == 0u64 && capacity != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+            if bytes > capacity { return .Err(ERROR_BUFFER_OVERFLOW) }
+            if bytes != 0u32 {
+                if write_u16_slice(dst_va, units) is .Err(e) { return .Err(e) }
+            }
+        }
+        return .Ok(bytes)
+    }
+    let enc = match Kernel32EHost.encode_cp(cp, units) {
+        .Ok(v) => move v
+        .Err(e) => { return .Err(e) }
+    }
+    let size = enc.bytes.len()
+    if size > std.u32.MAX.to_u64() { return .Err(ERROR_BUFFER_OVERFLOW) }
+    let bytes = size.to_u32()
+    if out_va is .Some(dst_va) {
+        if dst_va == 0u64 && capacity != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+        if bytes > capacity { return .Err(ERROR_BUFFER_OVERFLOW) }
+        if bytes != 0u32 {
+            if write_guest_bytes(dst_va, enc.bytes.view_of()) is .Err(e) { return .Err(e) }
+        }
+    }
+    .Ok(bytes)
+}
+
+priv fn add_alias_impl(
+    mut state: Kernel32EState,
+    source_va: u64,
+    target_va: u64,
+    exe_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    let cp = state.console_in_cp
+    let src_raw = match read_console_text(source_va, wide, cp) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e) }
+    }
+    let src_folded = fold_u16_key(src_raw.view_of())
+    if src_folded.is_empty() { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let exe_raw = match read_console_text(exe_va, wide, cp) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e) }
+    }
+    let exe_folded = fold_u16_key(exe_raw.view_of())
+    let target = if target_va == 0u64 {
+        Vec.new()
+    } else {
+        match read_console_text(target_va, wide, cp) {
+            .Ok(u) => move u
+            .Err(e) => { return fail_bool(e) }
+        }
+    }
+    let exe_key = u16_map_key(exe_folded.view_of())
+    let src_key = u16_map_key(src_folded.view_of())
+    if target.is_empty() {
+        if state.console_aliases.remove(exe_key.clone()) is .Some(raw_tbl) {
+            let tbl = move raw_tbl
+            let _ = tbl.entries.remove(src_key)
+            state.console_aliases.insert(exe_key, move tbl)
+        }
+        return WIN32_TRUE
+    }
+    let tbl = match state.console_aliases.remove(exe_key.clone()) {
+        .Some(raw_tbl) => move raw_tbl
+        .None => AliasExeTable { exe: move exe_folded, entries: Map.new() }
+    }
+    tbl.entries.insert(src_key, AliasEntry { source: move src_folded, target: move target })
+    state.console_aliases.insert(exe_key, move tbl)
+    WIN32_TRUE
+}
+
+pub fn k32_add_alias_a(mut state: Kernel32EState, src: u64, target: u64, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    add_alias_impl(mut state, src, target, exe, false)
+}
+pub fn k32_add_alias_w(mut state: Kernel32EState, src: u64, target: u64, exe: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    add_alias_impl(mut state, src, target, exe, true)
+}
+
+priv fn get_alias_impl(
+    state: Kernel32EState,
+    source_va: u64,
+    dst_va: u64,
+    capacity: u32,
+    exe_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
+    let cp = state.console_in_cp
+    let src_raw = match read_console_text(source_va, wide, cp) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_u32(e) }
+    }
+    let exe_raw = match read_console_text(exe_va, wide, cp) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_u32(e) }
+    }
+    if dst_va == 0u64 && capacity != 0u32 { return fail_u32(ERROR_INVALID_PARAMETER) }
+    let char_size: u64 = if wide { 2u64 } else { 1u64 }
+    let chars = capacity.to_u64() / char_size
+    if chars != 0u64 {
+        let z = [0u8, 0u8]
+        if write_guest_bytes(dst_va, z[0u64..char_size]) is .Err(e) { return fail_u32(e) }
+    }
+    let exe_key = u16_map_key(fold_u16_key(exe_raw.view_of()).view_of())
+    let src_key = u16_map_key(fold_u16_key(src_raw.view_of()).view_of())
+    let target: Vec<u16> = Vec.new()
+    let found = false
+    if state.console_aliases.get_view(exe_key) is .Some(tbl) {
+        if tbl.entries.get_view(src_key) is .Some(ent) {
+            target = clone_u16_vec(ent.target.view_of())
+            found = true
+        }
+    }
+    if !found { return fail_u32(ERROR_GEN_FAILURE) }
+    if wide {
+        if chars <= target.len() {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            return (chars * 2u64).to_u32()
+        }
+        if write_u16_z(dst_va, target.view_of()) is .Err(e) { return fail_u32(e) }
+        return ((target.len() + 1u64) * 2u64).to_u32()
+    }
+    let enc = match Kernel32EHost.encode_cp(cp, target.view_of()) {
+        .Ok(v) => move v
+        .Err(e) => { return fail_u32(e) }
+    }
+    if chars <= enc.bytes.len() {
+        if chars != 0u64 {
+            let _ = write_u8_z(dst_va, enc.bytes.view_of()[0u64..(chars - 1u64)])
+        }
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return (chars * 2u64).to_u32()
+    }
+    if write_u8_z(dst_va, enc.bytes.view_of()) is .Err(e) { return fail_u32(e) }
+    (enc.bytes.len() + 1u64).to_u32()
+}
+
+pub fn k32_get_console_alias_a(state: Kernel32EState, src: u64, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    get_alias_impl(state, src, dst, cap, exe, false)
+}
+pub fn k32_get_console_alias_w(state: Kernel32EState, src: u64, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    get_alias_impl(state, src, dst, cap, exe, true)
+}
+
+priv fn alias_list_impl(
+    state: Kernel32EState,
+    has_exe: bool,
+    exe_va: u64,
+    wide: bool,
+    has_out: bool,
+    dst_va: u64,
+    capacity: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return fail_u32(ERROR_INVALID_HANDLE) }
+    let cp = state.console_in_cp
+    let units: Vec<u16> = Vec.new()
+    if has_exe {
+        let exe_raw = match read_console_text(exe_va, wide, cp) {
+            .Ok(u) => move u
+            .Err(e) => { return fail_u32(e) }
+        }
+        let exe_key = u16_map_key(fold_u16_key(exe_raw.view_of()).view_of())
+        if state.console_aliases.get_view(exe_key) is .Some(tbl) {
+            let skeys: Vec<str> = Vec.new()
+            for k in tbl.entries.keys_view() { skeys.push(k.clone()) }
+            skeys.sort()
+            for i in 0u64..skeys.len() {
+                if tbl.entries.get_view(skeys[i]) is .Some(ent) {
+                    for j in 0u64..ent.source.len() { units.push(ent.source[j]) }
+                    units.push(61u16) // '='
+                    for j in 0u64..ent.target.len() { units.push(ent.target[j]) }
+                    units.push(0u16)
+                }
+            }
+        }
+    } else {
+        let ekeys: Vec<str> = Vec.new()
+        for k in state.console_aliases.keys_view() { ekeys.push(k.clone()) }
+        ekeys.sort()
+        for i in 0u64..ekeys.len() {
+            if state.console_aliases.get_view(ekeys[i]) is .Some(tbl) {
+                for j in 0u64..tbl.exe.len() { units.push(tbl.exe[j]) }
+                units.push(0u16)
+            }
+        }
+    }
+    let out_opt: Option<u64> = if has_out { .Some(dst_va) } else { .None }
+    match write_packed_strings(units.view_of(), wide, cp, out_opt, capacity) {
+        .Ok(n) => n
+        .Err(e) => fail_u32(e)
+    }
+}
+
+pub fn k32_get_console_aliases_length_a(state: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    alias_list_impl(state, true, exe, false, false, 0u64, 0u32)
+}
+pub fn k32_get_console_aliases_length_w(state: Kernel32EState, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    alias_list_impl(state, true, exe, true, false, 0u64, 0u32)
+}
+pub fn k32_get_console_alias_exes_length_a(state: Kernel32EState) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    alias_list_impl(state, false, 0u64, false, false, 0u64, 0u32)
+}
+pub fn k32_get_console_alias_exes_length_w(state: Kernel32EState) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    alias_list_impl(state, false, 0u64, true, false, 0u64, 0u32)
+}
+pub fn k32_get_console_aliases_a(state: Kernel32EState, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    alias_list_impl(state, true, exe, false, true, dst, cap)
+}
+pub fn k32_get_console_aliases_w(state: Kernel32EState, dst: u64, cap: u32, exe: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    alias_list_impl(state, true, exe, true, true, dst, cap)
+}
+pub fn k32_get_console_alias_exes_a(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    alias_list_impl(state, false, 0u64, false, true, dst, cap)
+}
+pub fn k32_get_console_alias_exes_w(state: Kernel32EState, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    alias_list_impl(state, false, 0u64, true, true, dst, cap)
+}

@@ -1,0 +1,1245 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/sysinfo.rs,
+// crates/win32-rt/src/kernel32/sysinfo/{identity,pressure}.rs, and
+// crates/win32-rt/src/kernel32/memory/context.rs.
+// Adapted from Wine 12.0-rc2 dlls/{kernel32,kernelbase,ntdll}/
+// (process.c, memory.c, computername.c, registry.c, file.c, exception.c).
+// Copyright 1993 John Burton, 1995 Martin von Loewis and Cameron Heide,
+// 1996 Marcus Meissner, 1996-1999,2004 Alexandre Julliard, 1998 Matthew Becker,
+// 1999 Peter Ganten, Sylvain St-Germain, Turchanov Sergey, 2002 Martin Wilck,
+// 2008 Jeff Zaroyko, 2017 Dmitry Timoshkov, 2019 Nikolay Sivov for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// System information, topology, NUMA, CPU sets, memory pressure notifications,
+/// SMBIOS/firmware tables, computer identity, XState features, and Windows/WOW64
+/// directory exports (50 exports missing from `win32-kernel32`).
+namespace win32_kernel32_e
+
+priv const CPU_SET_BASE: u32 = 0x100u32
+priv const MAX_COMPUTERNAME_LENGTH: u64 = 15u64
+priv const MIB_BYTES: u64 = 1_048_576u64
+priv const MEMORYSTATUS_SIZE: u32 = 56u32
+priv const PROVIDER_RSMB: u32 = 0x5253_4D42u32 // "RSMB"
+priv const PROVIDER_ACPI: u32 = 0x4143_5049u32 // "ACPI"
+priv const PROVIDER_FIRM: u32 = 0x4649_524Du32 // "FIRM"
+priv const TCPIP_KEY: str = "System\\CurrentControlSet\\Services\\Tcpip\\Parameters"
+priv const COMPUTER_KEY: str = "System\\CurrentControlSet\\Control\\ComputerName\\ComputerName"
+priv const MEM_MGMT_KEY: str = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management"
+priv const LOW_MEM_NT_NAME: str = "\\KernelObjects\\LowMemoryCondition"
+priv const HIGH_MEM_NT_NAME: str = "\\KernelObjects\\HighMemoryCondition"
+
+// XState / CONTEXT constants (`memory/context.rs`)
+priv const CTX_AMD64: u32 = 0x0010_0000u32
+priv const CTX_I386: u32 = 0x0001_0000u32
+priv const CTX_ARM64: u32 = 0x0040_0000u32
+priv const CTX_ARCH_MASK: u32 = CTX_AMD64 | CTX_I386 | CTX_ARM64
+priv const CTX_AMD64_FLOAT: u32 = 8u32
+priv const CTX_XSTATE: u32 = 0x40u32
+priv const XSTATE_LEGACY: u64 = 3u64
+priv const XSTATE_AVX: u64 = 4u64
+pub const XSTATE_ENABLED_FEATURES: u64 = XSTATE_LEGACY | XSTATE_AVX
+priv const X64_CTX_SIZE: u64 = 0x4D0u64
+priv const X64_CTX_FLAGS_OFFSET: u64 = 0x30u64
+priv const XSTATE_HEADER_SIZE: u32 = 64u32
+
+// ---------------------------------------------------------------------------
+// Topology, memory & local-process query helpers
+// ---------------------------------------------------------------------------
+
+priv fn host_topology() -> CpuTopology needs { Kernel32EHost } {
+    match Kernel32EHost.cpu_topology() {
+        .Some(t) => t
+        .None => default_cpu_topology()
+    }
+}
+
+priv fn check_local_process(
+    process: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    match Kernel32EHost.local_process_query(process) {
+        .Ok(_) => true
+        .Err(code) => {
+            set_last_error(code)
+            false
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ComputedMemStatus {
+    load: u32
+    total_phys: u64
+    avail_phys: u64
+    total_page: u64
+    avail_page: u64
+    total_virt: u64
+    avail_virt: u64
+}
+
+priv fn compute_memory_status() -> Option<ComputedMemStatus> needs { Kernel32EHost } {
+    let .Some(info) = Kernel32EHost.memory_status() else { return .None }
+    let total = info.reported_total_phys
+    if total == 0u64 || !info.has_available {
+        return .None
+    }
+    let load: u32 = 0u32
+    let avail: u64 = 0u64
+    let total_page: u64 = 0u64
+    let avail_page: u64 = 0u64
+    if info.process_limited {
+        avail = min_u64(info.avail_phys, total)
+        let ceiling = sat_add_u64(info.phys_footprint, info.avail_phys)
+        load = if ceiling > 0u64 {
+            pct_u64(min_u64(info.phys_footprint, ceiling), ceiling)
+        } else {
+            100u32 - pct_u64(avail, total)
+        }
+        total_page = total
+        avail_page = avail
+    } else {
+        let base_avail = if info.floored { max_u64(info.avail_phys, total / 2u64) } else { info.avail_phys }
+        avail = min_u64(base_avail, total)
+        load = 100u32 - pct_u64(avail, total)
+        total_page = sat_mul_u64(total, 2u64)
+        avail_page = sat_add_u64(avail, total)
+    }
+    .Some(ComputedMemStatus {
+        load
+        total_phys: total
+        avail_phys: avail
+        total_page
+        avail_page
+        total_virt: 0x7FFF_FFFE_0000u64
+        avail_virt: 0x7FF0_0000_0000u64
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Machine type attributes & DEP policy
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn k32_get_machine_type_attributes(
+    machine: u16,
+    attributes_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if attributes_out == 0u64 { return E_POINTER }
+    let .Some(res) = Kernel32EHost.nt_query_supported_architectures() else {
+        return E_NOTIMPL
+    }
+    if res.status != 0i32 {
+        return (res.status.cast_unsigned() | 0x1000_0000u32).cast_signed()
+    }
+    let result: u32 = 0u32
+    for i in 0u64..res.machines.len() {
+        let rec = res.machines[i]
+        let rec_mach = (rec & 0xFFFFu32).to_u16()
+        if rec_mach == 0u16 { break }
+        if rec_mach != machine { continue }
+        if (rec & (1u32 << 16)) != 0u32 { result = result | 2u32 } // KERNEL_ENABLED
+        if (rec & (1u32 << 17)) != 0u32 { result = result | 1u32 } // USER_ENABLED
+        if (rec & (1u32 << 20)) != 0u32 { result = result | 4u32 } // WOW64_CONTAINER
+    }
+    if store_dword_checked(attributes_out, result) is .Err(_) {
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn k32_get_product_info(
+    os_major: u32,
+    _os_minor: u32,
+    _sp_major: u32,
+    _sp_minor: u32,
+    out_product_type: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if out_product_type == 0u64 { return WIN32_FALSE }
+    if os_major < 6u32 {
+        let _ = store_dword_checked(out_product_type, 0u32)
+        return WIN32_FALSE
+    }
+    if store_dword_checked(out_product_type, 0x0000_0030u32) is .Err(_) {
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+pub fn k32_get_system_dep_policy() -> u32 {
+    2u32 // DEPPolicyOptIn
+}
+
+pub fn k32_get_process_dep_policy(
+    process: u64,
+    flags_out: u64,
+    permanent_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_local_process(process) { return WIN32_FALSE }
+    let .Some(res) = Kernel32EHost.nt_query_process_execute_flags(process) else {
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    let execute = match res {
+        .Ok(v) => v
+        .Err(status) => {
+            return fail_bool(Kernel32EHost.ntstatus_to_dos_error(status))
+        }
+    }
+    if flags_out != 0u64 {
+        let policy: u32 = 0u32
+        if (execute & 0x01u32) != 0u32 { policy = policy | 1u32 } // PROCESS_DEP_ENABLE
+        if (execute & 0x04u32) != 0u32 { policy = policy | 2u32 } // PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION
+        if store_dword_checked(flags_out, policy) is .Err(e) { return fail_bool(e) }
+    }
+    if permanent_out != 0u64 {
+        let perm: u32 = if (execute & 0x08u32) != 0u32 { 1u32 } else { 0u32 }
+        if store_dword_checked(permanent_out, perm) is .Err(e) { return fail_bool(e) }
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Memory status & physical memory pressure notifications
+// ---------------------------------------------------------------------------
+
+pub fn k32_global_memory_status(
+    m_va: u64,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if m_va == 0u64 { return }
+    let .Some(st) = compute_memory_status() else { return }
+    let buf: Vec<u8> = Vec.with_capacity(56u64)
+    push_le_u32(mut buf, MEMORYSTATUS_SIZE)
+    push_le_u32(mut buf, st.load)
+    push_le_u64(mut buf, st.total_phys)
+    push_le_u64(mut buf, st.avail_phys)
+    push_le_u64(mut buf, st.total_page)
+    push_le_u64(mut buf, st.avail_page)
+    push_le_u64(mut buf, st.total_virt)
+    push_le_u64(mut buf, st.avail_virt)
+    let _ = write_guest_bytes(m_va, buf.view_of())
+}
+
+pub fn k32_get_physically_installed_system_memory(
+    kb_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if kb_out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(info) = Kernel32EHost.memory_status() else {
+        return fail_bool(ERROR_GEN_FAILURE)
+    }
+    if info.reported_total_phys == 0u64 {
+        return fail_bool(ERROR_GEN_FAILURE)
+    }
+    if store_qword_checked(kb_out, info.reported_total_phys / 1024u64) is .Err(e) {
+        return fail_bool(e)
+    }
+    WIN32_TRUE
+}
+
+priv fn pressure_thresholds(total: u64) -> Result<(u64, u64), u32> needs { Kernel32EHost } {
+    if total == 0u64 { return .Err(ERROR_GEN_FAILURE) }
+    let low_ov = Kernel32EHost.reg_get_hklm_dword(MEM_MGMT_KEY, "LowMemoryThreshold")
+    let high_ov = Kernel32EHost.reg_get_hklm_dword(MEM_MGMT_KEY, "HighMemoryThreshold")
+    let default_low = min_u64(total / 128u64, 64u64 * MIB_BYTES)
+    let low = match low_ov {
+        .Some(v) => v.to_u64() * MIB_BYTES
+        .None => default_low
+    }
+    let high = match high_ov {
+        .Some(v) => v.to_u64() * MIB_BYTES
+        .None => 3u64 * default_low
+    }
+    if low > high { return .Err(ERROR_INVALID_DATA) }
+    .Ok((low, high))
+}
+
+priv fn pressure_condition(low: u64, high: u64, available: u64) -> i32 {
+    if available < low { return 0i32 } // LOW
+    if available > high { return 1i32 } // HIGH
+    -1i32 // NEUTRAL
+}
+
+priv fn prune_pressure_events(
+    mut state: Kernel32EState,
+) needs { Kernel32EHost } {
+    if state.mem_observer.low_event != 0u64 {
+        if !Kernel32EHost.event_has_open_handles(state.mem_observer.low_event) {
+            let _ = Kernel32EHost.close_handle(state.mem_observer.low_event)
+            state.mem_observer.low_event = 0u64
+            state.mem_observer.low_signaled = false
+        }
+    }
+    if state.mem_observer.high_event != 0u64 {
+        if !Kernel32EHost.event_has_open_handles(state.mem_observer.high_event) {
+            let _ = Kernel32EHost.close_handle(state.mem_observer.high_event)
+            state.mem_observer.high_event = 0u64
+            state.mem_observer.high_signaled = false
+        }
+    }
+}
+
+priv fn apply_pressure_condition(
+    mut state: Kernel32EState,
+    cond: i32,
+) needs { Kernel32EHost } {
+    // Clear the old condition first, even on a direct low-to-high jump.
+    if state.mem_observer.low_event != 0u64 && cond != 0i32 && state.mem_observer.low_signaled {
+        let _ = Kernel32EHost.reset_event(state.mem_observer.low_event)
+        state.mem_observer.low_signaled = false
+    }
+    if state.mem_observer.high_event != 0u64 && cond != 1i32 && state.mem_observer.high_signaled {
+        let _ = Kernel32EHost.reset_event(state.mem_observer.high_event)
+        state.mem_observer.high_signaled = false
+    }
+    if cond == 0i32 && state.mem_observer.low_event != 0u64 && !state.mem_observer.low_signaled {
+        let _ = Kernel32EHost.set_event(state.mem_observer.low_event)
+        state.mem_observer.low_signaled = true
+    }
+    if cond == 1i32 && state.mem_observer.high_event != 0u64 && !state.mem_observer.high_signaled {
+        let _ = Kernel32EHost.set_event(state.mem_observer.high_event)
+        state.mem_observer.high_signaled = true
+    }
+}
+
+pub fn k32_create_memory_resource_notification(
+    mut state: Kernel32EState,
+    kind: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if kind >= 2u32 { return fail_null(ERROR_INVALID_PARAMETER) }
+    prune_pressure_events(mut state)
+    let any_live = state.mem_observer.low_event != 0u64 || state.mem_observer.high_event != 0u64
+    let .Some(info) = Kernel32EHost.memory_status() else {
+        apply_pressure_condition(mut state, -1i32)
+        return fail_null(ERROR_GEN_FAILURE)
+    }
+    let low: u64 = 0u64
+    let high: u64 = 0u64
+    if state.mem_observer.has_thresholds && any_live {
+        low = state.mem_observer.low_threshold
+        high = state.mem_observer.high_threshold
+    } else {
+        match pressure_thresholds(info.raw_total_phys) {
+            .Ok((lo, hi)) => {
+                low = lo
+                high = hi
+            }
+            .Err(code) => { return fail_null(code) }
+        }
+    }
+    if !info.has_available {
+        apply_pressure_condition(mut state, -1i32)
+        return fail_null(ERROR_GEN_FAILURE)
+    }
+    let cond = pressure_condition(low, high, info.avail_phys)
+    state.mem_observer.has_thresholds = true
+    state.mem_observer.low_threshold = low
+    state.mem_observer.high_threshold = high
+    apply_pressure_condition(mut state, cond)
+    let existing = if kind == 0u32 { state.mem_observer.low_event } else { state.mem_observer.high_event }
+    let initial = (cond == 0i32 && kind == 0u32) || (cond == 1i32 && kind == 1u32)
+    let nt_name = if kind == 0u32 { LOW_MEM_NT_NAME } else { HIGH_MEM_NT_NAME }
+    if existing != 0u64 {
+        let .Some(dup) = Kernel32EHost.duplicate_handle(existing, 0u32, false, DUPLICATE_SAME_ACCESS) else {
+            return fail_null(ERROR_NOT_SUPPORTED)
+        }
+        return dup
+    }
+    let .Some(ev) = Kernel32EHost.create_event(true, initial, nt_name) else {
+        return fail_null(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(kept) = Kernel32EHost.duplicate_handle(ev, 0u32, false, DUPLICATE_SAME_ACCESS) else {
+        let _ = Kernel32EHost.close_handle(ev)
+        return fail_null(ERROR_NOT_SUPPORTED)
+    }
+    if kind == 0u32 {
+        state.mem_observer.low_event = kept
+        state.mem_observer.low_signaled = initial
+    } else {
+        state.mem_observer.high_event = kept
+        state.mem_observer.high_signaled = initial
+    }
+    ev
+}
+
+/// Poll host available memory and update live low/high notification events.
+/// Returns `true` while at least one notification event remains live.
+pub fn poll_memory_notifications(
+    mut state: Kernel32EState,
+) -> bool needs { Kernel32EHost } {
+    prune_pressure_events(mut state)
+    if state.mem_observer.low_event == 0u64 && state.mem_observer.high_event == 0u64 {
+        state.mem_observer.has_thresholds = false
+        return false
+    }
+    if !state.mem_observer.has_thresholds {
+        apply_pressure_condition(mut state, -1i32)
+        return true
+    }
+    let cond = match Kernel32EHost.memory_status() {
+        .Some(info) if info.has_available => {
+            pressure_condition(state.mem_observer.low_threshold, state.mem_observer.high_threshold, info.avail_phys)
+        }
+        _ => -1i32
+    }
+    apply_pressure_condition(mut state, cond)
+    true
+}
+
+/// Return the canonical NT object name if `kind` (`0` = low, `1` = high) is currently live.
+pub fn memory_notification_nt_name(state: Kernel32EState, kind: u32) -> Option<str> {
+    if kind == 0u32 && state.mem_observer.low_event != 0u64 { return .Some(LOW_MEM_NT_NAME) }
+    if kind == 1u32 && state.mem_observer.high_event != 0u64 { return .Some(HIGH_MEM_NT_NAME) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Firmware tables (SMBIOS) & firmware type / environment variables
+// ---------------------------------------------------------------------------
+
+priv fn push_smbios_struct(
+    mut out: Vec<u8>,
+    ty: u8,
+    handle: u16,
+    formatted_extra: [u8],
+    strings: [str],
+) {
+    let len = (4u64 + formatted_extra.len()).to_u8()
+    out.push(ty)
+    out.push(len)
+    push_le_u16(mut out, handle)
+    for i in 0u64..formatted_extra.len() {
+        out.push(formatted_extra[i])
+    }
+    if strings.len() == 0u64 {
+        out.push(0u8)
+        out.push(0u8)
+        return
+    }
+    for i in 0u64..strings.len() {
+        let s = strings[i]
+        let pushed = false
+        for j in 0u64..s.len() {
+            let b = s.byte(j)
+            if b != 0u8 {
+                out.push(b)
+                pushed = true
+            }
+        }
+        if !pushed { out.push(32u8) }
+        out.push(0u8)
+    }
+    out.push(0u8)
+}
+
+priv fn build_raw_smbios_table() -> Vec<u8> needs { Kernel32EHost } {
+    let raw_model = Kernel32EHost.host_hw_model()
+    let model = if raw_model.is_empty() { "Apple Silicon" } else { raw_model }
+    let family = if Kernel32EHost.is_ios_host() { "iOS" } else { "Mac" }
+    let table: Vec<u8> = Vec.with_capacity(256u64)
+
+    let t0: [u8; 20] = [0u8; 20]
+    t0[0] = 1u8
+    t0[1] = 2u8
+    t0[4] = 3u8
+    let s0 = ["Apple Inc.", "Apple Silicon", "01/01/2024"]
+    push_smbios_struct(mut table, 0u8, 0x0000u16, t0, s0)
+
+    let t1: [u8; 23] = [0u8; 23]
+    t1[0] = 1u8
+    t1[1] = 2u8
+    t1[2] = 3u8
+    t1[3] = 4u8
+    t1[20] = 6u8
+    t1[21] = 0u8
+    t1[22] = 5u8
+    let s1: Vec<str> = Vec.new()
+    s1.push("Apple Inc.")
+    s1.push(model.clone())
+    s1.push("1.0")
+    s1.push("0")
+    s1.push(family)
+    push_smbios_struct(mut table, 1u8, 0x0001u16, t1, s1.view_of())
+
+    let t2: [u8; 11] = [0u8; 11]
+    t2[0] = 1u8
+    t2[1] = 2u8
+    t2[2] = 3u8
+    t2[3] = 4u8
+    t2[5] = 0x09u8
+    let s2: Vec<str> = Vec.new()
+    s2.push("Apple Inc.")
+    s2.push(model)
+    s2.push("1.0")
+    s2.push("0")
+    push_smbios_struct(mut table, 2u8, 0x0002u16, t2, s2.view_of())
+
+    let empty_extra: Vec<u8> = Vec.new()
+    let empty_strs: Vec<str> = Vec.new()
+    push_smbios_struct(mut table, 127u8, 0x007Fu16, empty_extra.view_of(), empty_strs.view_of())
+
+    let raw: Vec<u8> = Vec.with_capacity(8u64 + table.len())
+    raw.push(0u8)
+    raw.push(3u8) // SMBIOSMajorVersion
+    raw.push(0u8)
+    raw.push(0u8)
+    push_le_u32(mut raw, table.len().to_u32())
+    for i in 0u64..table.len() { raw.push(table[i]) }
+    raw
+}
+
+pub fn k32_get_system_firmware_table(
+    provider: u32,
+    table_id: u32,
+    buf_va: u64,
+    buf_size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if provider == PROVIDER_RSMB {
+        if table_id != 0u32 { return fail_u32(ERROR_NOT_FOUND) }
+        let data = build_raw_smbios_table()
+        let need = data.len().to_u32()
+        if buf_va == 0u64 || buf_size < need {
+            set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            return need
+        }
+        if write_guest_bytes(buf_va, data.view_of()) is .Err(e) {
+            return fail_u32(e)
+        }
+        return need
+    }
+    if provider == PROVIDER_ACPI || provider == PROVIDER_FIRM {
+        return fail_u32(ERROR_NOT_FOUND)
+    }
+    fail_u32(ERROR_INVALID_FUNCTION)
+}
+
+pub fn k32_enum_system_firmware_tables(
+    provider: u32,
+    buf_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if provider != PROVIDER_RSMB {
+        return k32_get_system_firmware_table(provider, 0u32, 0u64, 0u32)
+    }
+    if buf_va == 0u64 || size < 4u32 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+    } else if store_dword_checked(buf_va, 0u32) is .Err(e) {
+        return fail_u32(e)
+    }
+    4u32
+}
+
+pub fn k32_get_firmware_type(
+    firmware_type_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if firmware_type_out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if store_dword_checked(firmware_type_out, 0u32) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+priv fn read_guest_text_units(
+    addr: u64,
+    wide: bool,
+    max_units: u64,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if wide {
+        read_terminated_u16(addr, max_units)
+    } else {
+        match read_terminated_u8(addr, max_units) {
+            .Ok(b) => Kernel32EHost.decode_cp(CP_ACP_RUNTIME, b.view_of(), false)
+            .Err(e) => .Err(e)
+        }
+    }
+}
+
+priv fn firmware_env_var(
+    name_va: u64,
+    guid_va: u64,
+    wide: bool,
+    data_va: u64,
+    n: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if name_va == 0u64 || guid_va == 0u64 || (n != 0u32 && data_va == 0u64) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if read_guest_text_units(name_va, wide, 32_768u64) is .Err(e) {
+        return fail_bool(e)
+    }
+    if read_guest_text_units(guid_va, wide, 32_768u64) is .Err(e) {
+        return fail_bool(e)
+    }
+    // Guest reports FirmwareTypeUnknown (0); no UEFI variable store exists.
+    fail_bool(ERROR_INVALID_FUNCTION)
+}
+
+pub fn k32_get_firmware_environment_variable_a(name: u64, guid: u64, data: u64, n: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    firmware_env_var(name, guid, false, data, n).cast_unsigned()
+}
+pub fn k32_get_firmware_environment_variable_w(name: u64, guid: u64, data: u64, n: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    firmware_env_var(name, guid, true, data, n).cast_unsigned()
+}
+pub fn k32_set_firmware_environment_variable_a(name: u64, guid: u64, data: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    firmware_env_var(name, guid, false, data, n)
+}
+pub fn k32_set_firmware_environment_variable_w(name: u64, guid: u64, data: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    firmware_env_var(name, guid, true, data, n)
+}
+
+// ---------------------------------------------------------------------------
+// Logical processor info, group affinity, NUMA, and CPU sets
+// ---------------------------------------------------------------------------
+
+priv fn push_lpi_entry(mut out: Vec<u8>, mask: u64, rel: u32, payload: [u8; 16]) {
+    push_le_u64(mut out, mask)
+    push_le_u32(mut out, rel)
+    push_le_u32(mut out, 0u32)
+    for i in 0u64..16u64 { out.push(payload[i]) }
+}
+
+pub fn k32_get_logical_processor_information(
+    buf_va: u64,
+    len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if len_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let topo = host_topology()
+    let n = min_u64(topo.guest_logical.to_u64(), 64u64)
+    let all = topo.active_mask
+    let out: Vec<u8> = Vec.with_capacity((n + 3u64) * 32u64)
+    let zero16: [u8; 16] = [0u8; 16]
+    for i in 0u64..n {
+        push_lpi_entry(mut out, 1u64 << i, 0u32, zero16)
+    }
+    push_lpi_entry(mut out, all, 3u32, zero16)
+    push_lpi_entry(mut out, all, 1u32, zero16)
+    let cache: [u8; 16] = [0u8; 16]
+    cache[0] = 2u8
+    cache[1] = 8u8
+    cache[2] = (topo.cache_line_bytes & 0xFFu32).to_u8()
+    cache[3] = ((topo.cache_line_bytes >> 8) & 0xFFu32).to_u8()
+    cache[4] = (topo.l2_bytes & 0xFFu32).to_u8()
+    cache[5] = ((topo.l2_bytes >> 8) & 0xFFu32).to_u8()
+    cache[6] = ((topo.l2_bytes >> 16) & 0xFFu32).to_u8()
+    cache[7] = ((topo.l2_bytes >> 24) & 0xFFu32).to_u8()
+    push_lpi_entry(mut out, all, 2u32, cache)
+    let avail = match read_dword_checked(len_va) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return fail_bool(e) }
+    }
+    if buf_va == 0u64 || avail < out.len() {
+        let _ = store_dword_checked(len_va, out.len().to_u32())
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if write_guest_bytes(buf_va, out.view_of()) is .Err(e) { return fail_bool(e) }
+    if store_dword_checked(len_va, out.len().to_u32()) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+pub fn k32_get_process_group_affinity(
+    process: u64,
+    count_va: u64,
+    groups_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_local_process(process) { return WIN32_FALSE }
+    if count_va == 0u64 || !guest_accessible(count_va, 2u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let cap = port_guest_mem.GuestMemSys.rd_u16(count_va)
+    if cap == 0u16 {
+        port_guest_mem.GuestMemSys.wr_u16(count_va, 1u16)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if groups_va == 0u64 || !guest_accessible(groups_va, 2u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    port_guest_mem.GuestMemSys.wr_u16(groups_va, 0u16)
+    port_guest_mem.GuestMemSys.wr_u16(count_va, 1u16)
+    WIN32_TRUE
+}
+
+priv fn write_group_affinity16(
+    addr: u64,
+    mask: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !guest_accessible(addr, 16u64, true) { return .Err(ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u64(addr, mask)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 8u64, 0u64)
+    .Ok(())
+}
+
+pub fn k32_get_numa_node_processor_mask_ex(
+    node: u16,
+    aff_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if node != 0u16 || aff_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let topo = host_topology()
+    if write_group_affinity16(aff_va, topo.active_mask) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+pub fn k32_get_numa_processor_node_ex(
+    proc_num_va: u64,
+    node_num_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if proc_num_va == 0u64 || node_num_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(proc_num_va, 4u64, false) || !guest_accessible(node_num_va, 2u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let group = port_guest_mem.GuestMemSys.rd_u16(proc_num_va)
+    let processor = port_guest_mem.GuestMemSys.rd_u8(proc_num_va + 2u64)
+    let reserved = port_guest_mem.GuestMemSys.rd_u8(proc_num_va + 3u64)
+    let topo = host_topology()
+    if group != 0u16 || processor.to_u32() >= topo.guest_logical || reserved != 0u8 {
+        port_guest_mem.GuestMemSys.wr_u16(node_num_va, 0xFFFFu16)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    port_guest_mem.GuestMemSys.wr_u16(node_num_va, 0u16)
+    WIN32_TRUE
+}
+
+pub fn k32_get_numa_processor_node(
+    cpu: u8,
+    node_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if node_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(node_va, 1u64, true) { return fail_bool(ERROR_NOACCESS) }
+    let topo = host_topology()
+    if cpu.to_u32() >= topo.guest_logical {
+        port_guest_mem.GuestMemSys.wr_u8(node_va, 0xFFu8)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    port_guest_mem.GuestMemSys.wr_u8(node_va, 0u8)
+    WIN32_TRUE
+}
+
+pub fn k32_get_numa_proximity_node_ex(
+    proximity: u32,
+    node_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if node_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(node_va, 2u64, true) { return fail_bool(ERROR_NOACCESS) }
+    if proximity != 0u32 {
+        port_guest_mem.GuestMemSys.wr_u16(node_va, 0xFFFFu16)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    port_guest_mem.GuestMemSys.wr_u16(node_va, 0u16)
+    WIN32_TRUE
+}
+
+pub fn k32_get_numa_proximity_node(
+    proximity: u32,
+    node_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if node_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(node_va, 1u64, true) { return fail_bool(ERROR_NOACCESS) }
+    if proximity != 0u32 {
+        port_guest_mem.GuestMemSys.wr_u8(node_va, 0xFFu8)
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    port_guest_mem.GuestMemSys.wr_u8(node_va, 0u8)
+    WIN32_TRUE
+}
+
+pub fn k32_get_numa_available_memory_node_ex(
+    node: u16,
+    bytes_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if node != 0u16 || bytes_out == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(st) = compute_memory_status() else {
+        return fail_bool(ERROR_GEN_FAILURE)
+    }
+    if store_qword_checked(bytes_out, st.avail_phys) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+pub fn k32_get_numa_available_memory_node(
+    node: u8,
+    bytes_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    k32_get_numa_available_memory_node_ex(node.to_u16(), bytes_out)
+}
+
+pub fn k32_get_system_cpu_set_information(
+    info_va: u64,
+    buf_len: u32,
+    ret_len_va: u64,
+    process: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if ret_len_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if store_dword_checked(ret_len_va, 0u32) is .Err(e) { return fail_bool(e) }
+    if flags != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if process != 0u64 && !check_local_process(process) { return WIN32_FALSE }
+    let topo = host_topology()
+    let n = topo.guest_logical
+    let need = n * 32u32
+    if buf_len < need {
+        let _ = store_dword_checked(ret_len_va, need)
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if info_va == 0u64 { return fail_bool(ERROR_NOACCESS) }
+    if !guest_accessible(info_va, need.to_u64(), true) { return fail_bool(ERROR_NOACCESS) }
+    let _ = store_dword_checked(ret_len_va, need)
+    let out: Vec<u8> = Vec.with_capacity(need.to_u64())
+    for i in 0u32..n {
+        push_le_u32(mut out, 32u32)
+        push_le_u32(mut out, 0u32)
+        push_le_u32(mut out, CPU_SET_BASE + i)
+        push_le_u16(mut out, 0u16)
+        out.push(i.to_u8())
+        out.push(i.to_u8())
+        out.push(0u8)
+        out.push(0u8)
+        out.push(if i < topo.guest_p_cores { 1u8 } else { 0u8 })
+        for _ in 0u64..13u64 { out.push(0u8) }
+    }
+    port_guest_mem.GuestMemSys.write_from(info_va, out.view_of(), need.to_u64())
+    WIN32_TRUE
+}
+
+priv fn read_cpu_ids(
+    ids_va: u64,
+    count: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let topo = host_topology()
+    if count != 0u32 && (ids_va == 0u64 || count > topo.guest_logical) {
+        return .None
+    }
+    if count > 0u32 && !guest_accessible(ids_va, count.to_u64() * 4u64, false) {
+        return .None
+    }
+    let mask: u64 = 0u64
+    for i in 0u32..count {
+        let raw = port_guest_mem.GuestMemSys.rd_u32(ids_va + i.to_u64() * 4u64)
+        if raw < CPU_SET_BASE { return .None }
+        let idx = raw - CPU_SET_BASE
+        if idx >= topo.guest_logical || idx >= 64u32 { return .None }
+        mask = mask | (1u64 << idx.to_u64())
+    }
+    .Some(mask)
+}
+
+priv fn read_cpu_masks(
+    masks_va: u64,
+    count: u16,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if count == 0u16 { return .Some(0u64) }
+    if count != 1u16 || masks_va == 0u64 || !guest_accessible(masks_va, 16u64, false) {
+        return .None
+    }
+    if port_guest_mem.GuestMemSys.rd_u64(masks_va + 8u64) != 0u64 {
+        return .None
+    }
+    let mask = port_guest_mem.GuestMemSys.rd_u64(masks_va)
+    let topo = host_topology()
+    if mask != 0u64 && (mask & bnot64(topo.active_mask)) == 0u64 {
+        .Some(mask)
+    } else {
+        .None
+    }
+}
+
+priv fn write_cpu_ids(
+    mask: u64,
+    ids_va: u64,
+    count: u32,
+    req_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if req_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let need = popcount_u64(mask)
+    if store_dword_checked(req_va, need) is .Err(e) { return fail_bool(e) }
+    if need > count || (need != 0u32 && ids_va == 0u64) {
+        return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+    }
+    if need > 0u32 && !guest_accessible(ids_va, need.to_u64() * 4u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let bits = mask
+    let i: u64 = 0u64
+    while bits != 0u64 {
+        let tz = ctz_u64(bits)
+        port_guest_mem.GuestMemSys.wr_u32(ids_va + i * 4u64, CPU_SET_BASE + tz)
+        bits = bits & (bits - 1u64)
+        i += 1u64
+    }
+    WIN32_TRUE
+}
+
+priv fn write_cpu_masks(
+    mask: u64,
+    masks_va: u64,
+    count: u16,
+    req_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if req_va == 0u64 || !guest_accessible(req_va, 2u64, true) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let need: u16 = if mask != 0u64 { 1u16 } else { 0u16 }
+    port_guest_mem.GuestMemSys.wr_u16(req_va, need)
+    if mask != 0u64 {
+        if count == 0u16 || masks_va == 0u64 {
+            return fail_bool(ERROR_INSUFFICIENT_BUFFER)
+        }
+        if write_group_affinity16(masks_va, mask) is .Err(e) { return fail_bool(e) }
+    }
+    WIN32_TRUE
+}
+
+priv fn select_thread_cpus(
+    mut state: Kernel32EState,
+    thread: u64,
+    mask_opt: Option<u64>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Some(mask) = mask_opt else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let tid = Kernel32EHost.thread_id_from_handle(thread)
+    if tid == 0u32 { return fail_bool(ERROR_INVALID_HANDLE) }
+    if mask == 0u64 {
+        let _ = state.thread_cpu_sets.remove(tid)
+    } else {
+        state.thread_cpu_sets.insert(tid, mask)
+    }
+    Kernel32EHost.on_affinity_changed()
+    WIN32_TRUE
+}
+
+priv fn select_default_cpus(
+    mut state: Kernel32EState,
+    process: u64,
+    mask_opt: Option<u64>,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Some(mask) = mask_opt else { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !check_local_process(process) { return WIN32_FALSE }
+    state.process_cpu_sets = mask
+    Kernel32EHost.on_affinity_changed()
+    WIN32_TRUE
+}
+
+pub fn k32_get_thread_selected_cpu_sets(state: Kernel32EState, thread: u64, ids: u64, count: u32, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let tid = Kernel32EHost.thread_id_from_handle(thread)
+    if tid == 0u32 { return fail_bool(ERROR_INVALID_HANDLE) }
+    let mask = state.thread_cpu_sets.lookup(tid) ?? 0u64
+    write_cpu_ids(mask, ids, count, req)
+}
+pub fn k32_set_thread_selected_cpu_sets(mut state: Kernel32EState, thread: u64, ids: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    select_thread_cpus(mut state, thread, read_cpu_ids(ids, count))
+}
+pub fn k32_set_process_default_cpu_sets(mut state: Kernel32EState, process: u64, ids: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    select_default_cpus(mut state, process, read_cpu_ids(ids, count))
+}
+pub fn k32_get_process_default_cpu_sets(state: Kernel32EState, process: u64, ids: u64, count: u32, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_local_process(process) { return WIN32_FALSE }
+    write_cpu_ids(state.process_cpu_sets, ids, count, req)
+}
+pub fn k32_set_thread_selected_cpu_set_masks(mut state: Kernel32EState, thread: u64, masks: u64, count: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    select_thread_cpus(mut state, thread, read_cpu_masks(masks, count))
+}
+pub fn k32_get_thread_selected_cpu_set_masks(state: Kernel32EState, thread: u64, masks: u64, count: u16, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let tid = Kernel32EHost.thread_id_from_handle(thread)
+    if tid == 0u32 { return fail_bool(ERROR_INVALID_HANDLE) }
+    let mask = state.thread_cpu_sets.lookup(tid) ?? 0u64
+    write_cpu_masks(mask, masks, count, req)
+}
+pub fn k32_set_process_default_cpu_set_masks(mut state: Kernel32EState, process: u64, masks: u64, count: u16) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    select_default_cpus(mut state, process, read_cpu_masks(masks, count))
+}
+pub fn k32_get_process_default_cpu_set_masks(state: Kernel32EState, process: u64, masks: u64, count: u16, req: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !check_local_process(process) { return WIN32_FALSE }
+    write_cpu_masks(state.process_cpu_sets, masks, count, req)
+}
+
+/// Effective default process CPU set mask (for host affinity/scheduler integration).
+pub fn default_cpu_sets(state: Kernel32EState) -> u64 { state.process_cpu_sets }
+
+/// Clear tracked CPU set selection when a guest thread terminates.
+pub fn on_thread_exit(mut state: Kernel32EState, tid: u32) {
+    let _ = state.thread_cpu_sets.remove(tid)
+    let _ = state.cb_instances.remove(tid)
+}
+
+// ---------------------------------------------------------------------------
+// XState feature queries
+// ---------------------------------------------------------------------------
+
+pub fn k32_get_enabled_xstate_features() -> u64 {
+    XSTATE_ENABLED_FEATURES
+}
+
+priv fn checked_add_signed_i32(base: u64, off: i32) -> Option<u64> {
+    if off >= 0i32 {
+        (try port_bytes.checked_add_u64(base, off.cast_unsigned().to_u64())).ok()
+    } else {
+        let mag = (0i64 - off.to_i64()).cast_unsigned()
+        (try port_bytes.checked_sub_u64(base, mag)).ok()
+    }
+}
+
+pub fn k32_get_xstate_features_mask(
+    context_va: u64,
+    feature_mask_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if context_va == 0u64 || !guest_accessible(context_va, X64_CTX_SIZE, false) {
+        return WIN32_FALSE
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(context_va + X64_CTX_FLAGS_OFFSET)
+    if (flags & CTX_ARCH_MASK) != CTX_AMD64 {
+        return WIN32_FALSE
+    }
+    if feature_mask_out == 0u64 || !guest_accessible(feature_mask_out, 8u64, true) {
+        return WIN32_FALSE
+    }
+    let features: u64 = if (flags & CTX_AMD64_FLOAT) != 0u32 { XSTATE_LEGACY } else { 0u64 }
+    if (flags & CTX_XSTATE) != 0u32 {
+        let ex_va = context_va + X64_CTX_SIZE
+        if !guest_accessible(ex_va, 24u64, false) { return WIN32_FALSE }
+        let all_off = port_guest_mem.GuestMemSys.rd_u32(ex_va).cast_signed()
+        let all_len = port_guest_mem.GuestMemSys.rd_u32(ex_va + 4u64)
+        let xs_off = port_guest_mem.GuestMemSys.rd_u32(ex_va + 16u64).cast_signed()
+        let xs_len = port_guest_mem.GuestMemSys.rd_u32(ex_va + 20u64)
+        if xs_off < 24i32 || xs_len < XSTATE_HEADER_SIZE { return WIN32_FALSE }
+        let xs_end = xs_off.to_i64() + xs_len.to_u64().cast_signed()
+        let all_end = all_off.to_i64() + all_len.to_u64().cast_signed()
+        if xs_off < all_off || xs_end > all_end { return WIN32_FALSE }
+        let .Some(xs_ptr) = checked_add_signed_i32(ex_va, xs_off) else { return WIN32_FALSE }
+        if !guest_accessible(xs_ptr, xs_len.to_u64(), false) { return WIN32_FALSE }
+        let xs_mask = port_guest_mem.GuestMemSys.rd_u64(xs_ptr) & bnot64(XSTATE_LEGACY)
+        features = features | xs_mask
+    }
+    port_guest_mem.GuestMemSys.wr_u64(feature_mask_out, features)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Computer names, DNS-to-NetBIOS conversion, and system directories
+// ---------------------------------------------------------------------------
+
+priv fn netbios_char(unit: u16) -> u8 {
+    if unit > 0x7Fu16 { return 95u8 } // '_'
+    let c = unit.to_u8()
+    let is_alnum = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+    let is_sym = c == 33u8 || c == 64u8 || c == 35u8 || c == 36u8 || c == 37u8
+        || c == 94u8 || c == 38u8 || c == 39u8 || c == 41u8 || c == 40u8
+        || c == 45u8 || c == 95u8 || c == 123u8 || c == 125u8
+    if is_alnum || is_sym { ascii_upper_byte(c) } else { 95u8 }
+}
+
+priv fn get_computer_name_impl(
+    fmt: u32,
+    buf_va: u64,
+    size_va: u64,
+    wide: bool,
+    too_small: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if fmt >= 8u32 || size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let value = if fmt == 2u32 || fmt == 6u32 { "" } else { Kernel32EHost.computer_name() }
+    let cap = match read_dword_checked(size_va) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return fail_bool(e) }
+    }
+    let (ok, n) = if wide {
+        write_str_wide_counted(value, buf_va, cap)
+    } else {
+        write_str_ansi_counted(value, buf_va, cap)
+    }
+    let _ = store_dword_checked(size_va, n.to_u32())
+    if !ok { return fail_bool(too_small) }
+    WIN32_TRUE
+}
+
+pub fn k32_get_computer_name_a(buf: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    get_computer_name_impl(0u32, buf, size, false, ERROR_BUFFER_OVERFLOW)
+}
+pub fn k32_get_computer_name_ex_w(fmt: u32, buf: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    get_computer_name_impl(fmt, buf, size, true, ERROR_MORE_DATA)
+}
+pub fn k32_get_computer_name_ex_a(fmt: u32, buf: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    get_computer_name_impl(fmt, buf, size, false, ERROR_MORE_DATA)
+}
+
+priv fn valid_dns_label(units: [u16]) -> bool {
+    if units.len() == 0u64 || units.len() > 63u64 { return false }
+    if units[0] == 45u16 || units[units.len() - 1u64] == 45u16 { return false }
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u > 0x7Fu16 { return false }
+        let b = u.to_u8()
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_dns_domain(units: [u16]) -> bool {
+    if units.len() > 253u64 { return false }
+    if units.len() == 0u64 { return true }
+    let start: u64 = 0u64
+    for i in 0u64..=units.len() {
+        if i == units.len() || units[i] == 46u16 {
+            if !valid_dns_label(units[start..i]) { return false }
+            start = i + 1u64
+        }
+    }
+    true
+}
+
+priv fn is_bad_netbios_unit(u: u16) -> bool {
+    if u < 32u16 { return true }
+    if u > 0x7Fu16 { return false }
+    let b = u.to_u8()
+    b == 34u8 || b == 47u8 || b == 92u8 || b == 91u8 || b == 93u8
+        || b == 58u8 || b == 59u8 || b == 124u8 || b == 61u8 || b == 44u8
+        || b == 43u8 || b == 42u8 || b == 63u8 || b == 60u8 || b == 62u8 || b == 46u8
+}
+
+priv fn set_computer_name_impl(
+    fmt: u32,
+    name_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if fmt != 0u32 && fmt != 1u32 && fmt != 2u32 && fmt != 4u32 && fmt != 5u32 && fmt != 6u32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let text = match read_guest_text_units(name_va, wide, 32_768u64) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e) }
+    }
+    if fmt == 2u32 || fmt == 6u32 {
+        if !valid_dns_domain(text.view_of()) { return fail_bool(ERROR_INVALID_NAME) }
+        let rc = Kernel32EHost.reg_set_hklm_sz(TCPIP_KEY, "Domain", text.view_of())
+        if rc != ERROR_SUCCESS { return fail_bool(rc) }
+        return WIN32_TRUE
+    }
+    if fmt == 1u32 || fmt == 5u32 {
+        if !valid_dns_label(text.view_of()) { return fail_bool(ERROR_INVALID_NAME) }
+    } else {
+        if text.is_empty() || text.len() > 15u64 || text[0] == 32u16 || text[text.len() - 1u64] == 32u16 {
+            return fail_bool(ERROR_INVALID_NAME)
+        }
+        for i in 0u64..text.len() {
+            if is_bad_netbios_unit(text[i]) { return fail_bool(ERROR_INVALID_NAME) }
+        }
+    }
+    let nb_len = min_u64(text.len(), MAX_COMPUTERNAME_LENGTH)
+    let netbios: Vec<u16> = Vec.with_capacity(nb_len)
+    for i in 0u64..nb_len {
+        netbios.push(netbios_char(text[i]).to_u16())
+    }
+    if fmt == 1u32 || fmt == 5u32 {
+        let rc = Kernel32EHost.reg_set_hklm_sz(TCPIP_KEY, "Hostname", text.view_of())
+        if rc != ERROR_SUCCESS { return fail_bool(rc) }
+    }
+    let rc2 = Kernel32EHost.reg_set_hklm_sz(COMPUTER_KEY, "ComputerName", netbios.view_of())
+    if rc2 != ERROR_SUCCESS { return fail_bool(rc2) }
+    WIN32_TRUE
+}
+
+pub fn k32_set_computer_name_ex_w(fmt: u32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    set_computer_name_impl(fmt, name, true)
+}
+pub fn k32_set_computer_name_ex_a(fmt: u32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    set_computer_name_impl(fmt, name, false)
+}
+pub fn k32_set_computer_name_a(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    set_computer_name_impl(4u32, name, false)
+}
+pub fn k32_set_computer_name_w(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    set_computer_name_impl(4u32, name, true)
+}
+
+pub fn k32_dns_hostname_to_computer_name_ex_w(
+    host_va: u64,
+    name_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if host_va == 0u64 || size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let labels = match read_wide_prefix(host_va, MAX_COMPUTERNAME_LENGTH) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e) }
+    }
+    let cap = match read_dword_checked(size_va) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return fail_bool(e) }
+    }
+    let _ = store_dword_checked(size_va, labels.len().to_u32())
+    if cap <= labels.len() || name_va == 0u64 {
+        return fail_bool(ERROR_MORE_DATA)
+    }
+    let out: Vec<u16> = Vec.with_capacity(labels.len())
+    for i in 0u64..labels.len() { out.push(netbios_char(labels[i]).to_u16()) }
+    if write_u16_z(name_va, out.view_of()) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+pub fn k32_dns_hostname_to_computer_name_w(host: u64, name: u64, size: u64) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    k32_dns_hostname_to_computer_name_ex_w(host, name, size)
+}
+
+pub fn k32_dns_hostname_to_computer_name_a(
+    host_va: u64,
+    name_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if host_va == 0u64 || size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let raw = match read_terminated_u8(host_va, 32_768u64) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_bool(e) }
+    }
+    let units = match Kernel32EHost.decode_cp(CP_ACP_RUNTIME, raw.view_of(), false) {
+        .Ok(u) => move u
+        .Err(e) => { return fail_bool(e) }
+    }
+    let len = min_u64(units.len(), MAX_COMPUTERNAME_LENGTH)
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(netbios_char(units[i])) }
+    let cap = match read_dword_checked(size_va) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => { return fail_bool(e) }
+    }
+    if name_va == 0u64 || cap <= len {
+        let _ = store_dword_checked(size_va, (len + 1u64).to_u32())
+        return fail_bool(ERROR_MORE_DATA)
+    }
+    if write_u8_z(name_va, out.view_of()) is .Err(e) { return fail_bool(e) }
+    let _ = store_dword_checked(size_va, len.to_u32())
+    WIN32_TRUE
+}
+
+priv fn sysdir_w(dir: str, buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let (_, n) = write_str_wide_counted(dir, buf, size.to_u64())
+    n.to_u32()
+}
+
+priv fn sysdir_a(dir: str, buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let (_, n) = write_str_ansi_counted(dir, buf, size.to_u64())
+    n.to_u32()
+}
+
+pub fn k32_get_system_windows_directory_w(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    sysdir_w(WINDOWS_DIR, buf, size)
+}
+pub fn k32_get_system_windows_directory_a(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    sysdir_a(WINDOWS_DIR, buf, size)
+}
+pub fn k32_get_system_wow64_directory_w(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    sysdir_w(SYSWOW64_DIR, buf, size)
+}
+pub fn k32_get_system_wow64_directory_a(buf: u64, size: u32) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    sysdir_a(SYSWOW64_DIR, buf, size)
+}
+
+priv fn wow64_dir_for_machine(machine: u16) -> Option<str> {
+    match machine {
+        0x0001u16 => .Some(SYSTEM_DIR)
+        0x014Cu16 => .Some(SYSWOW64_DIR)
+        0x01C4u16 => .Some(SYSARM32_DIR)
+        _ => .None
+    }
+}
+
+pub fn k32_get_system_wow64_directory2_w(buf: u64, size: u32, machine: u16) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    match wow64_dir_for_machine(machine) {
+        .Some(dir) => sysdir_w(dir, buf, size)
+        .None => 0u32
+    }
+}
+pub fn k32_get_system_wow64_directory2_a(buf: u64, size: u32, machine: u16) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    match wow64_dir_for_machine(machine) {
+        .Some(dir) => sysdir_a(dir, buf, size)
+        .None => 0u32
+    }
+}

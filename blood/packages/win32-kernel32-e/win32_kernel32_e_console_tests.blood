@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from unit test suites in crates/win32-rt/src/kernel32/console.rs and
+// crates/win32-rt/src/kernel32/console/{bitmap282,eudc369,ext,pseudo}.rs.
+// Copyright the Wine project authors, ReactOS, and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Console unit and integration tests for `win32_kernel32_e` (all 102 console
+/// exports plus `CONSOLE_WNDPROC_VA` synthetic window procedure thunk).
+namespace win32_kernel32_e
+
+priv const CON_GENERIC_RW: u32 = 0xC000_0000u32
+priv const CON_SHARE_RW: u32 = 3u32
+priv const CON_TEXTMODE_BUFFER: u32 = 1u32
+priv const CON_GRAPHICS_BUFFER: u32 = 2u32
+
+test "console lifecycle handles metadata titles exe name and aliases" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_BYTES, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_BYTES)?
+        let st = Kernel32EState.new()
+        defer {
+            provide { MockK32Host } {
+                st.destroy_with_host()
+            }
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_BYTES)).is_ok()
+            set_last_error(saved)
+        }
+        provide { MockK32Host } {
+            // Detached rejection; CmdBatNotification & VerifyConsoleIoHandle preserve LastError.
+            set_last_error(0x777u32)
+            assert k32_cmd_bat_notification(mut st, WIN32_TRUE) == WIN32_FALSE
+            assert get_last_error() == 0x777u32
+            assert k32_verify_console_io_handle(st, 0x1234u64) == WIN32_FALSE
+            assert get_last_error() == 0x777u32
+            assert k32_get_console_input_wait_handle(st) == INVALID_HANDLE_VALUE
+            assert k32_get_console_process_list(st, page + 16u64, 4u32) == 0u32
+            assert get_last_error() == ERROR_INVALID_HANDLE
+
+            // Attach 80x25 console.
+            let .Some((hin, hout)) = console_attach(mut st, 80i32, 25i32) else {
+                assert false
+                return
+            }
+            assert console_attach(mut st, 80i32, 25i32).is_none()
+            assert is_owned_handle(hin) && is_owned_handle(hout)
+            assert k32_cmd_bat_notification(mut st, WIN32_TRUE) == WIN32_TRUE
+            assert k32_set_console_icon(mut st, MOCK_ICON_OK) == WIN32_TRUE
+            assert k32_set_console_icon(mut st, 0x9999u64) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_ICON_HANDLE
+            assert k32_set_console_key_shortcuts(st, WIN32_TRUE, 0u8, 0u64, 0u32) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert k32_get_console_input_wait_handle(st) == hin
+            let pids = page + 16u64
+            assert k32_get_console_process_list(st, pids, 4u32) == 1u32
+            assert (rd_u32(pids) ?? 0u32) == 4242u32
+
+            // OpenConsoleW, Verify, Duplicate, Close, try_close_console_handle.
+            let dev = page + 64u64
+            t_write_wide(dev, "conin$")
+            let h_in2 = k32_open_console_w(mut st, dev, CON_GENERIC_RW, 0i32, CONSOLE_OPEN_EXISTING)
+            assert h_in2 != INVALID_HANDLE_VALUE
+            t_write_wide(dev, "CONOUT$")
+            let h_out2 = k32_open_console_w(mut st, dev, CON_GENERIC_RW, 0i32, CONSOLE_OPEN_EXISTING)
+            assert h_out2 != INVALID_HANDLE_VALUE
+            set_last_error(0x321u32)
+            assert k32_verify_console_io_handle(st, h_in2) == WIN32_TRUE
+            assert get_last_error() == 0x321u32
+            let h_dup = k32_duplicate_console_handle(mut st, h_out2, 0u32, 0i32, DUPLICATE_SAME_ACCESS)
+            assert h_dup != INVALID_HANDLE_VALUE
+            assert k32_close_console_handle(mut st, h_dup) == WIN32_TRUE
+            assert k32_verify_console_io_handle(st, h_dup) == WIN32_FALSE
+            assert st.try_close_console_handle(h_in2)
+            assert st.try_close_console_handle(h_out2)
+            assert !st.try_close_console_handle(0x1234u64)
+
+            // Keyboard layout, mouse buttons, titles.
+            let kl = page + 128u64
+            assert k32_get_console_keyboard_layout_name_a(kl) == WIN32_TRUE
+            assert t_read_ascii_z(kl, 16u64) == "00000409"
+            assert k32_get_console_keyboard_layout_name_w(kl) == WIN32_TRUE
+            assert t_read_wide_z(kl, 16u64) == "00000409"
+            let mb = page + 161u64
+            assert k32_get_number_of_console_mouse_buttons(mb) == WIN32_TRUE
+            assert (rd_u32(mb) ?? 0u32) == 3u32
+
+            let tbuf = page + 200u64
+            assert k32_get_console_original_title_a(st, tbuf, 128u32) > 0u32
+            assert t_read_ascii_z(tbuf, 128u64) == "C:\\Games\\Demo\\demo.exe"
+            assert k32_get_console_original_title_w(st, tbuf, 128u32) > 0u32
+            t_write_wide(page + 400u64, "MyTitle")
+            assert console_set_title(mut st, page + 400u64, true) == WIN32_TRUE
+            assert k32_get_console_title_a(st, tbuf, 64u32) == 7u32
+            assert t_read_ascii_z(tbuf, 64u64) == "MyTitle"
+            assert k32_get_console_title_w(st, tbuf, 64u32) == 7u32
+            assert t_read_wide_z(tbuf, 64u64) == "MyTitle"
+
+            // InputExeName: overflow returns TRUE + ERROR_BUFFER_OVERFLOW, survives detach.
+            t_write_ascii(page + 500u64, "cmd.exe")
+            assert k32_set_console_input_exe_name_a(mut st, page + 500u64) == WIN32_TRUE
+            assert k32_get_console_input_exe_name_a(st, 3u32, tbuf) == WIN32_TRUE
+            assert get_last_error() == ERROR_BUFFER_OVERFLOW
+            assert k32_get_console_input_exe_name_a(st, 32u32, tbuf) == WIN32_TRUE
+            assert t_read_ascii_z(tbuf, 32u64) == "cmd.exe"
+            t_write_wide(page + 500u64, "app.exe")
+            assert k32_set_console_input_exe_name_w(mut st, page + 500u64) == WIN32_TRUE
+            assert k32_get_console_input_exe_name_w(st, 32u32, tbuf) == WIN32_TRUE
+            assert t_read_wide_z(tbuf, 32u64) == "app.exe"
+
+            // All 10 alias APIs (case-folding, chars*2 overflow, delete).
+            let asrc = page + 600u64
+            let atgt = page + 640u64
+            let aexe = page + 680u64
+            let aout = page + 720u64
+            t_write_ascii(asrc, "ll")
+            t_write_ascii(atgt, "dir /w")
+            t_write_ascii(aexe, "CMD.EXE")
+            assert k32_add_alias_a(mut st, asrc, atgt, aexe) == WIN32_TRUE
+            t_write_ascii(asrc, "LL")
+            assert k32_get_console_alias_a(st, asrc, aout, 3u32, aexe) == 6u32
+            assert get_last_error() == ERROR_INSUFFICIENT_BUFFER
+            assert k32_get_console_alias_a(st, asrc, aout, 32u32, aexe) == 7u32
+            assert t_read_ascii_z(aout, 32u64) == "dir /w"
+            assert k32_get_console_aliases_length_a(st, aexe) > 0u32
+            assert k32_get_console_aliases_a(st, aout, 64u32, aexe) > 0u32
+            assert k32_get_console_alias_exes_length_a(st) > 0u32
+            assert k32_get_console_alias_exes_a(st, aout, 64u32) > 0u32
+
+            t_write_wide(asrc, "go")
+            t_write_wide(atgt, "run")
+            t_write_wide(aexe, "cmd.exe")
+            assert k32_add_alias_w(mut st, asrc, atgt, aexe) == WIN32_TRUE
+            assert k32_get_console_alias_w(st, asrc, aout, 32u32, aexe) == 8u32
+            assert t_read_wide_z(aout, 16u64) == "run"
+            assert k32_get_console_aliases_length_w(st, aexe) > 0u32
+            assert k32_get_console_aliases_w(st, aout, 128u32, aexe) > 0u32
+            assert k32_get_console_alias_exes_length_w(st) > 0u32
+            assert k32_get_console_alias_exes_w(st, aout, 128u32) > 0u32
+            // Delete alias with null target.
+            assert k32_add_alias_w(mut st, asrc, 0u64, aexe) == WIN32_TRUE
+            assert k32_get_console_alias_w(st, asrc, aout, 32u32, aexe) == 0u32
+
+            // Detach preserves input_exe_name and closes handles.
+            console_detach(mut st)
+            assert k32_verify_console_io_handle(st, hin) == WIN32_FALSE
+            assert k32_verify_console_io_handle(st, hout) == WIN32_FALSE
+            assert k32_get_console_input_exe_name_w(st, 32u32, tbuf) == WIN32_TRUE
+            assert t_read_wide_z(tbuf, 32u64) == "app.exe"
+        }
+    }
+}
+
+test "console screen io fonts cursor linear rect and scroll" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_BYTES, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_BYTES)?
+        let st = Kernel32EState.new()
+        defer {
+            provide { MockK32Host } {
+                st.destroy_with_host()
+            }
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_BYTES)).is_ok()
+            set_last_error(saved)
+        }
+        // Font measurement fails closed under Unavailable.
+        provide { Kernel32EHost.Unavailable } {
+            assert k32_get_number_of_console_fonts(mut st) == 0u32
+            assert get_last_error() == ERROR_GEN_FAILURE
+        }
+        provide { MockK32Host } {
+            let .Some((_, hout)) = console_attach(mut st, 20i32, 10i32) else {
+                assert false
+                return
+            }
+            let tmp = page + 16u64
+            let cnt = page + 49u64 // odd-aligned
+            assert k32_get_console_display_mode(st, tmp) == WIN32_TRUE
+            assert k32_set_console_display_mode(st, hout, 0u32, tmp) == WIN32_FALSE
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+            assert k32_set_console_display_mode(st, hout, 1u32, tmp) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            assert k32_set_console_display_mode(st, hout, 2u32, tmp) == WIN32_TRUE
+            assert k32_get_largest_console_window_size(st, hout) == pack_coord(20i32, 10i32)
+
+            // Fonts.
+            assert k32_get_number_of_console_fonts(mut st) == 2u32
+            assert k32_get_console_font_size(mut st, hout, 0u32) == pack_coord(8i32, 16i32)
+            assert k32_get_console_font_size(mut st, hout, 1u32) == pack_coord(12i32, 24i32)
+            assert k32_get_console_font_size(mut st, hout, 2u32) == 0u32
+            assert k32_get_current_console_font(mut st, hout, WIN32_FALSE, page + 128u64) == WIN32_TRUE
+            let _ = wr_u32(page + 256u64, 84u32)
+            assert k32_get_current_console_font_ex(mut st, hout, WIN32_FALSE, page + 256u64) == WIN32_TRUE
+            assert k32_get_console_font_info(mut st, hout, WIN32_FALSE, 2u32, page + 384u64) == 2u32
+            assert k32_set_console_font(mut st, hout, 1u32) == WIN32_TRUE
+            assert k32_set_console_font(mut st, hout, 0u32) == WIN32_TRUE
+
+            // Cursor info / mode / position.
+            assert k32_get_console_cursor_info(st, hout, tmp) == WIN32_TRUE
+            assert (rd_u32(tmp) ?? 0u32) > 0u32
+            let _ = wr_u32(tmp, 50u32)
+            let _ = wr_u32(tmp + 4u64, 0u32)
+            assert k32_set_console_cursor_info(mut st, hout, tmp) == WIN32_TRUE
+            assert k32_set_console_cursor_mode(mut st, hout, WIN32_FALSE, WIN32_TRUE) == WIN32_TRUE
+            let b0 = page + 64u64
+            let b1 = page + 68u64
+            assert k32_get_console_cursor_mode(st, hout, b0, b1) == WIN32_TRUE
+            assert (rd_u32(b0) ?? 1u32) == 0u32 && (rd_u32(b1) ?? 0u32) == 1u32
+            assert k32_set_console_cursor_position(mut st, hout, pack_coord(3i32, 2i32)) == WIN32_TRUE
+            assert console_screen_info(st, hout, page + 512u64, false) == WIN32_TRUE
+            assert console_set_buffer_size(mut st, hout, pack_coord(24i32, 12i32)) == WIN32_TRUE
+
+            // Alternate screen buffer.
+            let halt = k32_create_console_screen_buffer(mut st, CON_GENERIC_RW, CON_SHARE_RW, 0u64, CON_TEXTMODE_BUFFER, 0u64)
+            assert halt != INVALID_HANDLE_VALUE
+            assert k32_set_console_active_screen_buffer(mut st, halt) == WIN32_TRUE
+            assert k32_set_console_active_screen_buffer(mut st, hout) == WIN32_TRUE
+
+            // Linear read/write/fill (9 exports) + GetConsoleCharType.
+            t_write_ascii(page + 700u64, "Hi")
+            assert k32_write_console_output_character_a(mut st, hout, page + 700u64, 2u32, pack_coord(0i32, 0i32), cnt) == WIN32_TRUE
+            assert (rd_u32(cnt) ?? 0u32) == 2u32
+            assert k32_read_console_output_character_a(mut st, hout, page + 720u64, 2u32, pack_coord(0i32, 0i32), cnt) == WIN32_TRUE
+            assert (rd_u8(page + 720u64) ?? 0u8) == 72u8
+            let _ = wr_u16(page + 740u64, 0x4E2Du16) // wide CJK char
+            assert k32_write_console_output_character_w(mut st, hout, page + 740u64, 1u32, pack_coord(4i32, 0i32), cnt) == WIN32_TRUE
+            assert k32_get_console_char_type(st, hout, pack_coord(4i32, 0i32), tmp) == WIN32_TRUE
+            assert k32_read_console_output_character_w(mut st, hout, page + 760u64, 1u32, pack_coord(4i32, 0i32), cnt) == WIN32_TRUE
+            assert (rd_u16(page + 760u64) ?? 0u16) == 32u16 // split double-width cell -> space
+            assert k32_read_console_output_character_w(mut st, hout, page + 760u64, 2u32, pack_coord(4i32, 0i32), cnt) == WIN32_TRUE
+            assert (rd_u16(page + 760u64) ?? 0u16) == 0x4E2Du16
+            let _ = wr_u16(page + 780u64, 0x1Fu16)
+            assert k32_write_console_output_attribute(mut st, hout, page + 780u64, 1u32, pack_coord(0i32, 0i32), cnt) == WIN32_TRUE
+            assert k32_read_console_output_attribute(mut st, hout, page + 784u64, 1u32, pack_coord(0i32, 0i32), cnt) == WIN32_TRUE
+            assert (rd_u16(page + 784u64) ?? 0u16) == 0x1Fu16
+            assert k32_fill_console_output_character_a(mut st, hout, 65u8, 4u32, pack_coord(0i32, 1i32), cnt) == WIN32_TRUE
+            assert k32_fill_console_output_character_w(mut st, hout, 66u16, 4u32, pack_coord(0i32, 2i32), cnt) == WIN32_TRUE
+            assert k32_fill_console_output_attribute(mut st, hout, 0x2Au16, 4u32, pack_coord(0i32, 1i32), cnt) == WIN32_TRUE
+
+            // Rectangular Read/WriteConsoleOutput{A,W} & ScrollConsoleScreenBuffer{A,W}.
+            let cells = page + 900u64
+            let _ = wr_u16(cells, 88u16) // 'X'
+            let _ = wr_u16(cells + 2u64, 0x0Cu16)
+            let rect = page + 920u64
+            t_write_rect(rect, 2i32, 3i32, 2i32, 3i32)
+            assert k32_write_console_output_w(mut st, hout, cells, pack_coord(1i32, 1i32), 0u32, rect) == WIN32_TRUE
+            let _ = wr_u16(cells + 8u64, 0u16)
+            assert k32_read_console_output_w(mut st, hout, cells + 8u64, pack_coord(1i32, 1i32), 0u32, rect) == WIN32_TRUE
+            assert (rd_u16(cells + 8u64) ?? 0u16) == 88u16
+            assert k32_write_console_output_a(mut st, hout, cells, pack_coord(1i32, 1i32), 0u32, rect) == WIN32_TRUE
+            assert k32_read_console_output_a(mut st, hout, cells + 8u64, pack_coord(1i32, 1i32), 0u32, rect) == WIN32_TRUE
+            let fill = page + 940u64
+            let _ = wr_u16(fill, 46u16) // '.'
+            let _ = wr_u16(fill + 2u64, 7u16)
+            t_write_rect(rect, 0i32, 1i32, 3i32, 2i32)
+            assert k32_scroll_console_screen_buffer_w(mut st, hout, rect, 0u64, pack_coord(0i32, 2i32), fill) == WIN32_TRUE
+            assert k32_scroll_console_screen_buffer_a(mut st, hout, rect, 0u64, pack_coord(0i32, 3i32), fill) == WIN32_TRUE
+            let _ = k32_close_console_handle(mut st, halt)
+        }
+    }
+}
+
+test "console input queue history ext pseudo eudc bitmap and wndproc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = get_last_error()
+        let page = port_guest_mem.vm_alloc(0u64, TEST_BUF_BYTES, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.zero(page, TEST_BUF_BYTES)?
+        let st = Kernel32EState.new()
+        defer {
+            provide { MockK32Host } {
+                st.destroy_with_host()
+            }
+            let _ = (try port_guest_mem.vm_free(page, TEST_BUF_BYTES)).is_ok()
+            set_last_error(saved)
+        }
+        provide { MockK32Host } {
+            let .Some((hin, hout)) = console_attach(mut st, 40i32, 20i32) else {
+                assert false
+                return
+            }
+            let cnt = page + 16u64
+            let rec = page + 64u64
+            let out = page + 256u64
+            // Build KEY_EVENT 'Z' (20 bytes).
+            let _ = wr_u16(rec, KEY_EVENT)
+            let _ = wr_u32(rec + 4u64, 1u32)
+            let _ = wr_u16(rec + 8u64, 1u16)
+            let _ = wr_u16(rec + 10u64, 90u16)
+            let _ = wr_u16(rec + 14u64, 90u16)
+            assert k32_write_console_input_w(mut st, hin, rec, 1u32, cnt) == WIN32_TRUE
+            assert (rd_u32(cnt) ?? 0u32) == 1u32
+            assert k32_write_console_input_a(mut st, hin, rec, 1u32, cnt) == WIN32_TRUE
+            assert k32_write_console_input_vdm_w(mut st, hin, rec, 1u32, cnt) == WIN32_TRUE
+            assert k32_write_console_input_vdm_a(mut st, hin, rec, 1u32, cnt) == WIN32_TRUE
+            assert console_input_count(mut st, hin, cnt) == WIN32_TRUE
+            assert (rd_u32(cnt) ?? 0u32) == 4u32
+            assert k32_peek_console_input_w(mut st, hin, out, 2u32, cnt) == WIN32_TRUE
+            assert (rd_u32(cnt) ?? 0u32) == 2u32
+            assert k32_peek_console_input_a(mut st, hin, out, 2u32, cnt) == WIN32_TRUE
+            assert k32_read_console_input_ex_w(mut st, hin, out, 1u32, cnt, 2u16) == WIN32_TRUE
+            assert k32_read_console_input_ex_a(mut st, hin, out, 1u32, cnt, 2u16) == WIN32_TRUE
+            assert k32_read_console_input_w(mut st, hin, out, 1u32, cnt) == WIN32_TRUE
+            assert k32_read_console_input_a(mut st, hin, out, 1u32, cnt) == WIN32_TRUE
+            assert k32_flush_console_input_buffer(mut st, hin) == WIN32_TRUE
+            assert k32_read_console_input_w(mut st, hin, out, 1u32, cnt) == WIN32_TRUE
+            assert (rd_u32(cnt) ?? 1u32) == 0u32
+
+            // Command history (9 exports).
+            let exe_u = str_to_u16("cmd.exe")
+            console_push_history_line(mut st, exe_u.view_of(), str_to_u16("one").view_of())
+            console_push_history_line(mut st, exe_u.view_of(), str_to_u16("two").view_of())
+            let exea = page + 400u64
+            let exew = page + 440u64
+            t_write_ascii(exea, "cmd.exe")
+            t_write_wide(exew, "cmd.exe")
+            assert k32_get_console_command_history_length_a(st, exea) > 0u32
+            assert k32_get_console_command_history_length_w(st, exew) > 0u32
+            assert k32_get_console_command_history_a(st, out, 128u32, exea) > 0u32
+            assert k32_get_console_command_history_w(st, out, 128u32, exew) > 0u32
+            assert k32_set_console_number_of_commands_a(mut st, 1u32, exea) == WIN32_TRUE
+            assert k32_set_console_number_of_commands_w(mut st, 1u32, exew) == WIN32_TRUE
+            assert k32_set_console_command_history_mode(mut st, 1u32) == WIN32_TRUE
+            k32_expunge_console_command_history_a(mut st, exea)
+            assert k32_get_console_command_history_length_a(st, exea) == 0u32
+            k32_expunge_console_command_history_w(mut st, exew)
+
+            // ext.rs (12 exports).
+            assert k32_set_console_nls_mode(mut st, hout, 3u32) == WIN32_TRUE
+            assert k32_get_console_nls_mode(st, hout, cnt) == WIN32_TRUE
+            assert (rd_u32(cnt) ?? 0u32) == 3u32
+            assert k32_show_console_cursor(mut st, hout, WIN32_FALSE) == -1i32
+            assert k32_show_console_cursor(mut st, hout, WIN32_TRUE) == 0i32
+            assert k32_set_console_maximum_window_size(mut st, hout, pack_coord(80i32, 40i32)) == WIN32_TRUE
+            let halt = k32_create_console_screen_buffer(mut st, CON_GENERIC_RW, CON_SHARE_RW, 0u64, CON_TEXTMODE_BUFFER, 0u64)
+            assert k32_set_console_palette(mut st, hout, MOCK_PAL_OK, 1u32) == WIN32_FALSE // primary rejected
+            assert k32_set_console_palette(mut st, halt, MOCK_PAL_OK, 1u32) == WIN32_TRUE
+            assert k32_console_menu_control(mut st, hout, 0u32, 0u32) == MOCK_MENU_OK
+            assert k32_set_console_menu_close(mut st, WIN32_FALSE) == WIN32_TRUE
+            assert k32_set_console_hardware_state(mut st, hout, 0u32, 0u32) == WIN32_TRUE
+            assert k32_get_console_hardware_state(st, hout, cnt, page + 20u64) == WIN32_TRUE
+            assert k32_register_console_ime(mut st, MOCK_HWND_OK, cnt) == WIN32_TRUE
+            let vs_len = page + 500u64
+            let vs_ptr = page + 508u64
+            let vdm_ptr = page + 524u64
+            let vdm_sz = pack_coord(10i32, 4i32).to_u64()
+            assert k32_register_console_vdm(mut st, 1u32, MOCK_EVENT_A, MOCK_EVENT_A, MOCK_EVENT_A, 0u32, vs_len, vs_ptr, 0u64, 0u64, vdm_sz, vdm_ptr) == WIN32_TRUE
+            assert (rd_u64(vdm_ptr) ?? 0u64) != 0u64
+            assert k32_vdm_console_operation(mut st, 3u32, page + 540u64) == WIN32_TRUE
+            assert k32_register_console_vdm(mut st, 0u32, 0u64, 0u64, 0u64, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == WIN32_TRUE
+            let _ = k32_close_console_handle(mut st, halt)
+
+            // Pseudoconsole (3 exports).
+            let hpc_out = page + 600u64
+            assert k32_create_pseudo_console(mut st, pack_coord(80i32, 25i32), MOCK_PIPE_IN, MOCK_PIPE_OUT, 1u32, hpc_out) == E_NOTIMPL
+            assert k32_create_pseudo_console(mut st, pack_coord(80i32, 25i32), MOCK_PIPE_OVL, MOCK_PIPE_OUT, 0u32, hpc_out) != S_OK
+            assert k32_create_pseudo_console(mut st, pack_coord(80i32, 25i32), MOCK_PIPE_NOACCESS, MOCK_PIPE_OUT, 0u32, hpc_out) == E_ACCESSDENIED
+            assert k32_create_pseudo_console(mut st, pack_coord(80i32, 25i32), MOCK_PIPE_IN, MOCK_PIPE_OUT, 0u32, hpc_out) == S_OK
+            let hpc = rd_u64(hpc_out) ?? 0u64
+            assert hpc != 0u64
+            assert k32_resize_pseudo_console(mut st, hpc, pack_coord(100i32, 30i32)) == S_OK
+            k32_close_pseudo_console(mut st, hpc)
+            assert k32_resize_pseudo_console(mut st, hpc, pack_coord(80i32, 25i32)) == E_HANDLE
+
+            // EUDC (1 export).
+            let glyph = page + 620u64
+            let _ = wr_u8(glyph, 0xFFu8)
+            assert k32_set_console_local_eudc(mut st, hout, 0xF040u16, pack_coord(8i32, 1i32), glyph) == WIN32_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            st.console_out_cp = 932u32
+            assert k32_set_console_local_eudc(mut st, hout, 0xF040u16, pack_coord(8i32, 1i32), glyph) == WIN32_TRUE
+            assert k32_set_console_local_eudc(mut st, hout, 0xF040u16, 0u32, 0u64) == WIN32_TRUE
+
+            // Graphics console screen buffer (bitmap282.rs, 2 exports + CONSOLE_WNDPROC_VA).
+            let bmi = page + 700u64
+            let _ = wr_u32(bmi, 40u32) // biSize
+            let _ = wr_u32(bmi + 4u64, 4u32) // biWidth
+            let _ = wr_u32(bmi + 8u64, 4u32) // biHeight
+            let _ = wr_u16(bmi + 12u64, 1u16) // biPlanes
+            let _ = wr_u16(bmi + 14u64, 32u16) // biBitCount
+            let gbi = page + 760u64
+            let _ = wr_u32(gbi, 0x10000u32) // overflow
+            let _ = wr_u64(gbi + 8u64, bmi)
+            let _ = wr_u32(gbi + 16u64, 0u32) // DIB_RGB_COLORS
+            assert k32_create_console_screen_buffer(mut st, CON_GENERIC_RW, CON_SHARE_RW, 0u64, CON_GRAPHICS_BUFFER, gbi) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_ARITHMETIC_OVERFLOW
+            let _ = wr_u32(gbi, 40u32)
+            assert k32_create_console_screen_buffer(mut st, CON_GENERIC_RW, CON_SHARE_RW, 0u64, CON_GRAPHICS_BUFFER, gbi) == INVALID_HANDLE_VALUE
+            assert get_last_error() == ERROR_INVALID_PARAMETER // biSizeImage == 0
+            let _ = wr_u32(bmi + 20u64, 64u32) // 4 * 4 * 4
+            let hgfx = k32_create_console_screen_buffer(mut st, CON_GENERIC_RW, CON_SHARE_RW, 0u64, CON_GRAPHICS_BUFFER, gbi)
+            assert hgfx != INVALID_HANDLE_VALUE
+            assert (rd_u64(gbi + 0x18u64) ?? 0u64) != 0u64
+            assert k32_set_console_active_screen_buffer(mut st, hgfx) == WIN32_TRUE
+            assert k32_set_console_cursor(mut st, hgfx, MOCK_CURSOR_CUSTOM) == WIN32_TRUE
+            let hwnd = console_window_hwnd(mut st)
+            assert hwnd == MOCK_HWND_OK
+            let dr = page + 820u64
+            t_write_rect(dr, 0i32, 0i32, 3i32, 3i32)
+            assert k32_invalidate_console_dibits(mut st, hgfx, dr) == WIN32_TRUE
+            // Dispatch CONSOLE_WNDPROC_VA via dispatch_va_with_host.
+            assert dispatch_va_with_host(mut st, CONSOLE_WNDPROC_VA, Win64Args.from_regs(hwnd, 0x0020u64, 0u64, 1u64, 0u64)) == .Some(1u64)
+            assert dispatch_va_with_host(mut st, CONSOLE_WNDPROC_VA, Win64Args.from_regs(hwnd, 0x0014u64, 0u64, 0u64, 0u64)) == .Some(1u64)
+            assert dispatch_va_with_host(mut st, CONSOLE_WNDPROC_VA, Win64Args.from_regs(hwnd, 0x000Fu64, 0u64, 0u64, 0u64)) == .Some(0u64)
+            let _ = k32_close_console_handle(mut st, hgfx)
+        }
+    }
+}

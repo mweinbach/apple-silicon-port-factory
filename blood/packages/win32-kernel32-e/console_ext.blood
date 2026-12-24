@@ -1,0 +1,1133 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/console/{ext,pseudo,eudc369,bitmap282}.rs.
+// Adapted from Wine 12.0-rc2 dlls/kernelbase/console.c (Copyright 1995 Martin von
+// Loewis and Cameron Heide, 1997 Karl Garrison, 1998 John Richardson and Marcus
+// Meissner, 1998,2001 Alexandre Julliard, 2001-2005,2010 Eric Pouech, 2020 Jacek
+// Caban for CodeWeavers) and ReactOS dll/win32/kernel32/client/console/.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Console extension helpers (`ext.rs`, 12 exports), pseudoconsole (`pseudo.rs`,
+/// 3 exports), console-local EUDC glyphs (`eudc369.rs`, 1 export), and graphical
+/// console screen buffer (`bitmap282.rs`, 2 exports + `console_wndproc` thunk).
+namespace win32_kernel32_e
+
+priv const SYSPAL_STATIC: u32 = 1u32
+priv const SYSPAL_NOSTATIC: u32 = 2u32
+priv const SYSPAL_NOSTATIC256: u32 = 3u32
+priv const CONSOLE_UNREGISTER_VDM: u32 = 0u32
+priv const CONSOLE_REGISTER_VDM: u32 = 1u32
+priv const CONSOLE_REGISTER_WOW: u32 = 2u32
+priv const MAX_VDM_BYTES: u64 = 16_777_216u64
+priv const VDM_VIDEO_STATE_BYTES: u32 = 4096u32
+
+priv const NLS_CP_KEY: str = "SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage"
+priv const EUDC_RANGE_KEY: str = "SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage\\EUDCCodeRange"
+priv const MAX_EUDC_IMAGES: u64 = 4096u64
+priv const MAX_EUDC_SIDE: i32 = 128i32
+
+priv const CONSOLE_GRAPHICS_BUFFER_INFO_SIZE: u64 = 40u64
+priv const BITMAPINFOHEADER_SIZE: u64 = 40u64
+priv const MAX_BITMAPINFO_BYTES: u64 = 0xFFE7u64
+priv const MAX_BITMAP_BYTES: u64 = 67_108_864u64
+priv const WM_NCHITTEST: u32 = 0x0084u32
+priv const HTCLIENT: u16 = 1u16
+
+// ---------------------------------------------------------------------------
+// Console extensions (`ext.rs`, 12 exports)
+// ---------------------------------------------------------------------------
+
+priv fn check_live_console_mode_access(
+    state: Kernel32EState,
+    handle: u64,
+    write: bool,
+) -> Result<(), u32> needs { Kernel32EHost } {
+    let .Some(obj) = lookup_console_handle(state, handle) else {
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    if !is_console_handle_live(state, obj) { return .Err(ERROR_INVALID_HANDLE) }
+    let req = if write { CONSOLE_WRITE } else { CONSOLE_READ }
+    if (obj.access & req) == 0u32 { return .Err(ERROR_ACCESS_DENIED) }
+    .Ok(())
+}
+
+pub fn k32_get_console_nls_mode(
+    state: Kernel32EState,
+    handle: u64,
+    mode_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if mode_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if check_live_console_mode_access(state, handle, false) is .Err(e) { return fail_bool(e) }
+    if store_dword_checked(mode_va, state.console_nls_mode) is .Err(e) { return fail_bool(e) }
+    WIN32_TRUE
+}
+
+pub fn k32_set_console_nls_mode(
+    mut state: Kernel32EState,
+    handle: u64,
+    mode: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if check_live_console_mode_access(state, handle, true) is .Err(e) { return fail_bool(e) }
+    state.console_nls_mode = mode
+    WIN32_TRUE
+}
+
+pub fn k32_show_console_cursor(
+    mut state: Kernel32EState,
+    handle: u64,
+    show: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
+        .Ok(v) => v
+        .Err(e) => { return fail_i32(e, -1i32) }
+    }
+    let .Some(raw) = state.console_screens.remove(sid) else { return fail_i32(ERROR_INVALID_HANDLE, -1i32) }
+    let s = move raw
+    s.cur_show_count = if show != WIN32_FALSE {
+        sat_add_i32(s.cur_show_count, 1i32)
+    } else {
+        sat_sub_i32(s.cur_show_count, 1i32)
+    }
+    let count = s.cur_show_count
+    state.console_screens.insert(sid, move s)
+    notify_cursor_change(state, sid)
+    count
+}
+
+pub fn k32_set_console_maximum_window_size(
+    mut state: Kernel32EState,
+    handle: u64,
+    max_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let x = unpack_coord_x(max_size)
+    let y = unpack_coord_y(max_size)
+    if x <= 0i32 || y <= 0i32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    let .Some(raw) = state.console_screens.remove(sid) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let s = move raw
+    s.max_w = x
+    s.max_h = y
+    let w = screen_win_w(s)
+    let h = screen_win_h(s)
+    if w > s.max_w || h > s.max_h {
+        s.win_r = s.win_l + min_i32(w, s.max_w) - 1i32
+        s.win_b = s.win_t + min_i32(h, s.max_h) - 1i32
+        screen_follow_cursor(mut s)
+    }
+    state.console_screens.insert(sid, move s)
+    invalidate_console_text(state, sid)
+    WIN32_TRUE
+}
+
+pub fn k32_set_console_palette(
+    mut state: Kernel32EState,
+    handle: u64,
+    palette: u64,
+    usage: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if palette == 0u64 || (usage != SYSPAL_STATIC && usage != SYSPAL_NOSTATIC && usage != SYSPAL_NOSTATIC256) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let entries = Kernel32EHost.gdi_get_palette_entries(palette)
+    if entries.is_empty() { return fail_bool(ERROR_INVALID_HANDLE) }
+    let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    let .Some(raw) = state.console_screens.remove(sid) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let s = move raw
+    if s.host_palette {
+        state.console_screens.insert(sid, move s)
+        return fail_bool(ERROR_NOT_SUPPORTED)
+    }
+    let n = min_u64(entries.len(), 16u64)
+    for i in 0u64..n {
+        s.colors[i] = entries[i] & 0x00FF_FFFFu32
+    }
+    state.console_screens.insert(sid, move s)
+    invalidate_console_text(state, sid)
+    WIN32_TRUE
+}
+
+pub fn k32_console_menu_control(
+    mut state: Kernel32EState,
+    handle: u64,
+    _cmd_low: u32,
+    _cmd_high: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if resolve_screen_handle(state, handle, CONSOLE_WRITE) is .Err(e) { return fail_null(e) }
+    if !state.console_attached { return fail_null(ERROR_INVALID_HANDLE) }
+    if state.console_sys_menu != 0u64 { return state.console_sys_menu }
+    let created = Kernel32EHost.user_create_console_menu(state.console_menu_close_disabled)
+    if created == 0u64 { return fail_null(ERROR_NOT_ENOUGH_MEMORY) }
+    if !state.console_attached {
+        Kernel32EHost.user_destroy_menu(created)
+        return fail_null(ERROR_INVALID_HANDLE)
+    }
+    state.console_sys_menu = created
+    created
+}
+
+pub fn k32_set_console_menu_close(
+    mut state: Kernel32EState,
+    enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    let disabled = enable == WIN32_FALSE
+    state.console_menu_close_disabled = disabled
+    if state.console_sys_menu != 0u64 {
+        Kernel32EHost.user_set_menu_close_disabled(state.console_sys_menu, disabled)
+    }
+    WIN32_TRUE
+}
+
+pub fn k32_get_console_hardware_state(
+    state: Kernel32EState,
+    handle: u64,
+    flags_va: u64,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if flags_va == 0u64 || state_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if !guest_accessible(flags_va, 4u64, true) || !guest_accessible(state_va, 4u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_READ) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    let .Some(s) = state.console_screens.get_view(sid) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    port_guest_mem.GuestMemSys.wr_u32(flags_va, s.hw_flags)
+    port_guest_mem.GuestMemSys.wr_u32(state_va, s.hw_state)
+    WIN32_TRUE
+}
+
+pub fn k32_set_console_hardware_state(
+    mut state: Kernel32EState,
+    handle: u64,
+    flags: u32,
+    hw_state: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    if hw_state == 1u32 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    if hw_state != 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let .Some(raw) = state.console_screens.remove(sid) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let s = move raw
+    s.hw_flags = flags
+    s.hw_state = 0u32
+    state.console_screens.insert(sid, move s)
+    invalidate_console_text(state, sid)
+    WIN32_TRUE
+}
+
+pub fn k32_register_console_ime(
+    mut state: Kernel32EState,
+    hwnd: u64,
+    attach_tid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if hwnd == 0u64 || !Kernel32EHost.user_is_window(hwnd) {
+        return fail_bool(ERROR_INVALID_WINDOW_HANDLE)
+    }
+    if attach_tid_va != 0u64 && !guest_accessible(attach_tid_va, 4u64, true) {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    if state.console_ime_hwnd != 0u64 && Kernel32EHost.user_is_window(state.console_ime_hwnd) {
+        return fail_bool(ERROR_ACCESS_DENIED)
+    }
+    let owner_tid = if state.console_owner_tid != 0u32 {
+        state.console_owner_tid
+    } else {
+        Kernel32EHost.current_thread_id()
+    }
+    if attach_tid_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(attach_tid_va, owner_tid)
+    }
+    state.console_ime_hwnd = hwnd
+    WIN32_TRUE
+}
+
+pub fn k32_register_console_vdm(
+    mut state: Kernel32EState,
+    register_flags: u32,
+    start_ev: u64,
+    end_ev: u64,
+    error_ev: u64,
+    _unused_var: u32,
+    video_state_len_va: u64,
+    video_state_va: u64,
+    _unused_buf: u64,
+    _unused_buf_len: u64,
+    vdm_buf_size: u64,
+    vdm_buf_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if register_flags == CONSOLE_UNREGISTER_VDM {
+        if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+        if !state.console_vdm_active { return fail_bool(ERROR_INVALID_PARAMETER) }
+        vm_free_tracked(mut state, state.console_vdm_ptr)
+        vm_free_tracked(mut state, state.console_vdm_state_ptr)
+        state.console_vdm_active = false
+        state.console_vdm_ptr = 0u64
+        state.console_vdm_state_ptr = 0u64
+        invalidate_console_text(state, 0u32)
+        return WIN32_TRUE
+    }
+    if register_flags != CONSOLE_REGISTER_VDM && register_flags != CONSOLE_REGISTER_WOW {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    if register_flags == CONSOLE_REGISTER_VDM {
+        if !Kernel32EHost.is_event_handle(start_ev) || !Kernel32EHost.is_event_handle(end_ev) {
+            return fail_bool(ERROR_INVALID_HANDLE)
+        }
+    } else {
+        if (start_ev != 0u64 && !Kernel32EHost.is_event_handle(start_ev))
+            || (end_ev != 0u64 && !Kernel32EHost.is_event_handle(end_ev))
+        {
+            return fail_bool(ERROR_INVALID_HANDLE)
+        }
+    }
+    if error_ev != 0u64 && !Kernel32EHost.is_event_handle(error_ev) {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    let w = unpack_coord_x(low_u32(vdm_buf_size))
+    let h = unpack_coord_y(low_u32(vdm_buf_size))
+    if register_flags == CONSOLE_REGISTER_VDM {
+        if w <= 0i32 || h <= 0i32 || vdm_buf_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    } else if w < 0i32 || h < 0i32 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let vdm_bytes: u64 = 0u64
+    if w > 0i32 && h > 0i32 && vdm_buf_va != 0u64 {
+        let .Ok(cells) = (try port_bytes.checked_mul_u64(w.to_i64().cast_unsigned(), h.to_i64().cast_unsigned())) else {
+            return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        let .Ok(bytes) = (try port_bytes.checked_mul_u64(cells, 4u64)) else {
+            return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        if bytes > MAX_VDM_BYTES { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+        vdm_bytes = bytes
+    }
+    if (video_state_len_va != 0u64 && !guest_accessible(video_state_len_va, 4u64, true))
+        || (video_state_va != 0u64 && !guest_accessible(video_state_va, 8u64, true))
+        || (vdm_buf_va != 0u64 && !guest_accessible(vdm_buf_va, 8u64, true))
+    {
+        return fail_bool(ERROR_NOACCESS)
+    }
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    if state.console_vdm_active { return fail_bool(ERROR_ACCESS_DENIED) }
+    let vdm_ptr: u64 = 0u64
+    if vdm_bytes > 0u64 {
+        vdm_ptr = vm_alloc_tracked(mut state, vdm_bytes)
+        if vdm_ptr == 0u64 { return fail_bool(ERROR_NOT_ENOUGH_MEMORY) }
+    }
+    let state_ptr: u64 = 0u64
+    let state_len: u32 = 0u32
+    if video_state_va != 0u64 {
+        state_ptr = vm_alloc_tracked(mut state, VDM_VIDEO_STATE_BYTES.to_u64())
+        if state_ptr == 0u64 {
+            vm_free_tracked(mut state, vdm_ptr)
+            return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+        }
+        state_len = VDM_VIDEO_STATE_BYTES
+    }
+    if video_state_len_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(video_state_len_va, state_len) }
+    if video_state_va != 0u64 { port_guest_mem.GuestMemSys.wr_u64(video_state_va, state_ptr) }
+    if vdm_buf_va != 0u64 { port_guest_mem.GuestMemSys.wr_u64(vdm_buf_va, vdm_ptr) }
+    state.console_vdm_active = true
+    state.console_vdm_ptr = vdm_ptr
+    state.console_vdm_state_ptr = state_ptr
+    invalidate_console_text(state, 0u32)
+    WIN32_TRUE
+}
+
+pub fn k32_vdm_console_operation(
+    mut state: Kernel32EState,
+    function: u32,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    match function {
+        1u32 => { // VDM_HIDE_WINDOW
+            state.console_vdm_hidden = true
+            WIN32_TRUE
+        }
+        2u32 => { // VDM_IS_ICONIC
+            if data_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+            if store_dword_checked(data_va, 0u32) is .Err(e) { return fail_bool(e) }
+            WIN32_TRUE
+        }
+        3u32 => { // VDM_CLIENT_RECT
+            if data_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+            let aid = console_active_screen_id(state)
+            let cols: i32 = 120i32
+            let rows: i32 = 50i32
+            let fidx: u64 = 0u64
+            if state.console_screens.get_view(aid) is .Some(s) {
+                cols = screen_win_w(s)
+                rows = screen_win_h(s)
+                fidx = if s.font < 2u64 { s.font } else { 0u64 }
+            }
+            let cw: i32 = 8i32
+            let ch: i32 = 16i32
+            if ensure_console_fonts(mut state).is_ok() {
+                cw = state.console_fonts[fidx].cell_w
+                ch = state.console_fonts[fidx].cell_h
+            }
+            let out: Vec<u8> = Vec.with_capacity(16u64)
+            push_le_u32(mut out, 0u32)
+            push_le_u32(mut out, 0u32)
+            push_le_u32(mut out, sat_mul_i32(cols, cw).cast_unsigned())
+            push_le_u32(mut out, sat_mul_i32(rows, ch).cast_unsigned())
+            if write_guest_bytes(data_va, out.view_of()) is .Err(e) { return fail_bool(e) }
+            WIN32_TRUE
+        }
+        4u32 => { // VDM_CLIENT_TO_SCREEN
+            if data_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+            if !guest_accessible(data_va, 8u64, false) || !guest_accessible(data_va, 8u64, true) {
+                return fail_bool(ERROR_NOACCESS)
+            }
+            let v = port_guest_mem.GuestMemSys.rd_u64(data_va)
+            port_guest_mem.GuestMemSys.wr_u64(data_va, v)
+            WIN32_TRUE
+        }
+        5u32 => { // VDM_SCREEN_TO_CLIENT
+            if data_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+            if !guest_accessible(data_va, 8u64, false) || !guest_accessible(data_va, 8u64, true) {
+                return fail_bool(ERROR_NOACCESS)
+            }
+            let v = port_guest_mem.GuestMemSys.rd_u64(data_va)
+            port_guest_mem.GuestMemSys.wr_u64(data_va, v)
+            WIN32_TRUE
+        }
+        6u32 => { // VDM_IS_HIDDEN
+            if data_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+            let h: u32 = if state.console_vdm_hidden { 1u32 } else { 0u32 }
+            if store_dword_checked(data_va, h) is .Err(e) { return fail_bool(e) }
+            WIN32_TRUE
+        }
+        7u32 => fail_bool(ERROR_NOT_SUPPORTED) // VDM_FULLSCREEN_NOPAINT
+        8u32 => fail_bool(ERROR_NOT_SUPPORTED) // VDM_SET_VIDEO_MODE
+        _ => fail_bool(ERROR_INVALID_PARAMETER)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pseudoconsole (`pseudo.rs`, 3 exports)
+// ---------------------------------------------------------------------------
+
+priv fn check_pipe_endpoint(handle: u64, read: bool) -> Result<(), i32> needs { Kernel32EHost } {
+    let .Some(info) = Kernel32EHost.pipe_endpoint_info(handle) else { return .Err(E_HANDLE) }
+    if !info.is_pipe || (info.overlapped) { return .Err(E_INVALIDARG) }
+    let req: u32 = if read { 0x8000_0001u32 } else { 0x4000_0002u32 }
+    if (info.access & req) == 0u32 { return .Err(E_ACCESSDENIED) }
+    .Ok(())
+}
+
+priv fn fit_pseudo_screen(mut s: ConsoleScreen, w: i32, h: i32) -> Result<(), i32> {
+    if w <= 0i32 || h <= 0i32 { return .Err(E_INVALIDARG) }
+    let ol = s.win_l
+    let ot = s.win_t
+    let or_ = s.win_r
+    let ob = s.win_b
+    s.win_l = 0i32
+    s.win_t = 0i32
+    s.win_r = 0i32
+    s.win_b = 0i32
+    if screen_resize(mut s, w, h).is_err() || screen_materialize(mut s).is_err() {
+        s.win_l = ol
+        s.win_t = ot
+        s.win_r = or_
+        s.win_b = ob
+        return .Err(E_OUTOFMEMORY)
+    }
+    s.win_l = 0i32
+    s.win_t = 0i32
+    s.win_r = w - 1i32
+    s.win_b = h - 1i32
+    s.max_w = w
+    s.max_h = h
+    .Ok(())
+}
+
+pub fn k32_create_pseudo_console(
+    mut state: Kernel32EState,
+    size: u32,
+    input: u64,
+    output: u64,
+    flags: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let w = unpack_coord_x(size)
+    let h = unpack_coord_y(size)
+    if out_va == 0u64 || (flags & bnot32(1u32)) != 0u32 || w <= 0i32 || h <= 0i32 {
+        return E_INVALIDARG
+    }
+    if !guest_accessible(out_va, 8u64, true) { return E_POINTER }
+    if flags == 1u32 { return E_NOTIMPL }
+    if check_pipe_endpoint(input, true) is .Err(hr) { return hr }
+    if check_pipe_endpoint(output, false) is .Err(hr) { return hr }
+    let screen = make_primary_screen(120i32, 50i32)
+    if fit_pseudo_screen(mut screen, w, h) is .Err(hr) { return hr }
+    let pin_in = Kernel32EHost.duplicate_handle(input, 0u32, false, DUPLICATE_SAME_ACCESS) ?? 0u64
+    let pin_out = Kernel32EHost.duplicate_handle(output, 0u32, false, DUPLICATE_SAME_ACCESS) ?? 0u64
+    let handle = alloc_local_handle(mut state, HANDLE_BASE_PSEUDO_CONSOLE)
+    if store_qword_checked(out_va, handle) is .Err(_) {
+        if pin_in != 0u64 { let _ = Kernel32EHost.close_handle(pin_in) }
+        if pin_out != 0u64 { let _ = Kernel32EHost.close_handle(pin_out) }
+        return E_POINTER
+    }
+    state.pseudo_consoles.insert(handle, PseudoConsoleObj {
+        pinned_input: pin_in
+        pinned_output: pin_out
+        screen: move screen
+    })
+    S_OK
+}
+
+pub fn k32_resize_pseudo_console(mut state: Kernel32EState, handle: u64, size: u32) -> i32 {
+    let .Some(raw) = state.pseudo_consoles.remove(handle) else { return E_HANDLE }
+    let pty = move raw
+    let res = fit_pseudo_screen(mut pty.screen, unpack_coord_x(size), unpack_coord_y(size))
+    state.pseudo_consoles.insert(handle, move pty)
+    match res {
+        .Ok(_) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+pub fn k32_close_pseudo_console(
+    mut state: Kernel32EState,
+    handle: u64,
+) needs { Kernel32EHost } {
+    if state.pseudo_consoles.remove(handle) is .Some(raw) {
+        let pty = move raw
+        if pty.pinned_input != 0u64 { let _ = Kernel32EHost.close_handle(pty.pinned_input) }
+        if pty.pinned_output != 0u64 { let _ = Kernel32EHost.close_handle(pty.pinned_output) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Console-local EUDC glyphs (`eudc369.rs`, 1 export)
+// ---------------------------------------------------------------------------
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    let t = s.trim()
+    if t.is_empty() || t.len() > 4u64 { return .None }
+    let val: u32 = 0u32
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        let d: u32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u32()
+        } else {
+            return .None
+        }
+        val = (val << 4) | d
+    }
+    .Some(val.to_u16())
+}
+
+priv fn parse_eudc_ranges(value: str) -> Vec<(u16, u16)> {
+    let ranges: Vec<(u16, u16)> = Vec.new()
+    let parts = value.split(",")
+    for i in 0u64..parts.len() {
+        let pair = parts[i]
+        let .Ok(dash) = (try pair.find("-")) else { return Vec.new() }
+        let .Some(lo) = parse_hex_u16(pair[0u64..dash].clone()) else { return Vec.new() }
+        let .Some(hi) = parse_hex_u16(pair[(dash + 1u64)..pair.len()].clone()) else { return Vec.new() }
+        if lo > hi || ranges.len() == 7u64 { return Vec.new() }
+        ranges.push((lo, hi))
+    }
+    ranges
+}
+
+pub fn load_local_eudc_from_nls() -> LocalEudcFonts needs { Kernel32EHost } {
+    let fonts = LocalEudcFonts.new()
+    if Kernel32EHost.reg_get_hklm_sz(NLS_CP_KEY, "ACP") is .Some(acp) {
+        if acp == "932" {
+            if Kernel32EHost.reg_get_hklm_sz(EUDC_RANGE_KEY, "932") is .Some(spec) {
+                fonts.ranges = parse_eudc_ranges(spec)
+            }
+        }
+    }
+    fonts
+}
+
+pub fn invalidate_console_text(
+    state: Kernel32EState,
+    only_screen_id: u32,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached || state.console_window_hwnd == 0u64 { return }
+    let aid = console_active_screen_id(state)
+    if only_screen_id != 0u32 && only_screen_id != aid { return }
+    if state.console_screens.get_view(aid) is .Some(s) {
+        if s.has_graphics { return }
+    } else {
+        return
+    }
+    let saved = get_last_error()
+    Kernel32EHost.user_invalidate_rect(state.console_window_hwnd)
+    set_last_error(saved)
+}
+
+pub fn k32_set_console_local_eudc(
+    mut state: Kernel32EState,
+    handle: u64,
+    code: u16,
+    size: u32,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let w = unpack_coord_x(size)
+    let h = unpack_coord_y(size)
+    let is_zero = w == 0i32 && h == 0i32
+    if !is_zero && (w < 1i32 || w > MAX_EUDC_SIDE || h < 1i32 || h > MAX_EUDC_SIDE) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let bits: Vec<u8> = if is_zero {
+        Vec.new()
+    } else {
+        let stride = ((w.to_i64() + 7i64) / 8i64).cast_unsigned()
+        let nbytes = stride * h.to_i64().cast_unsigned()
+        match read_guest_bytes(src_va, nbytes) {
+            .Ok(b) => move b
+            .Err(e) => { return fail_bool(e) }
+        }
+    }
+    let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
+        .Ok(v) => v
+        .Err(_) => { return fail_bool(ERROR_INVALID_HANDLE) }
+    }
+    if state.console_screens.get_view(sid) is .Some(s) {
+        if s.has_graphics { return fail_bool(ERROR_INVALID_HANDLE) }
+    } else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if state.console_out_cp != 932u32 { return fail_bool(ERROR_NOT_SUPPORTED) }
+    let be = [((code >> 8) & 0xFFu16).to_u8(), (code & 0xFFu16).to_u8()]
+    let units = match Kernel32EHost.decode_cp(932u32, be, true) {
+        .Ok(u) => move u
+        .Err(_) => { return fail_bool(ERROR_INVALID_PARAMETER) }
+    }
+    if units.len() != 1u64 || units[0] < 0xE000u16 || units[0] > 0xE757u16 {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    let unit = units[0]
+    let in_range = for i in 0u64..state.console_eudc.ranges.len() {
+        let (lo, hi) = state.console_eudc.ranges[i]
+        if unit >= lo && unit <= hi { break true }
+    } else { false }
+    if !in_range { return fail_bool(ERROR_INVALID_PARAMETER) }
+    if is_zero {
+        if state.console_eudc.images.remove(unit) is .Some(raw) {
+            let old = move raw
+            state.console_eudc.count -= old.len()
+        }
+    } else {
+        let list = match state.console_eudc.images.remove(unit) {
+            .Some(raw) => move raw
+            .None => Vec.new()
+        }
+        let replaced = for i in 0u64..list.len() {
+            if list[i].w == w && list[i].h == h {
+                list[i] = EudcGlyph { w, h, bits: clone_u8_vec(bits.view_of()) }
+                break true
+            }
+        } else { false }
+        if !replaced {
+            if state.console_eudc.count == MAX_EUDC_IMAGES {
+                state.console_eudc.images.insert(unit, move list)
+                return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
+            }
+            list.push(EudcGlyph { w, h, bits: move bits })
+            state.console_eudc.count += 1u64
+        }
+        state.console_eudc.images.insert(unit, move list)
+    }
+    invalidate_console_text(state, 0u32)
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// Graphical console screen buffer (`bitmap282.rs`, 2 exports + wndproc)
+// ---------------------------------------------------------------------------
+
+priv fn resize_console_window_if_needed(hwnd: u64, w: i32, h: i32) needs { Kernel32EHost } {
+    let cw = clamp_i32(w, 1i32, 32_767i32)
+    let ch = clamp_i32(h, 1i32, 32_767i32)
+    if Kernel32EHost.user_get_client_rect(hwnd) is .Some(rc) {
+        if (rc.right - rc.left) == cw && (rc.bottom - rc.top) == ch { return }
+    }
+    Kernel32EHost.user_set_window_size(hwnd, cw, ch)
+}
+
+pub fn ensure_console_window(
+    mut state: Kernel32EState,
+    has_size: bool,
+    req_w: i32,
+    req_h: i32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if !state.console_attached { return .Err(ERROR_INVALID_HANDLE) }
+    if state.console_window_hwnd != 0u64 && Kernel32EHost.user_is_window(state.console_window_hwnd) {
+        let hwnd = state.console_window_hwnd
+        if has_size { resize_console_window_if_needed(hwnd, req_w, req_h) }
+        return .Ok(hwnd)
+    }
+    if state.console_creating_window { return .Err(ERROR_INVALID_HANDLE) }
+    let w = req_w
+    let h = req_h
+    if !has_size {
+        let aid = console_active_screen_id(state)
+        let f_ok = ensure_console_fonts(mut state).is_ok()
+        if state.console_screens.get_view(aid) is .Some(s) {
+            if s.has_graphics {
+                w = clamp_i32(screen_win_w(s), 1i32, s.gfx_width)
+                h = clamp_i32(screen_win_h(s), 1i32, s.gfx_height)
+            } else {
+                let fidx = if s.font < 2u64 { s.font } else { 0u64 }
+                let cw = if f_ok { state.console_fonts[fidx].cell_w } else { 8i32 }
+                let ch = if f_ok { state.console_fonts[fidx].cell_h } else { 16i32 }
+                w = clamp_i32(sat_mul_i32(screen_win_w(s), cw), 1i32, 4096i32)
+                h = clamp_i32(sat_mul_i32(screen_win_h(s), ch), 1i32, 4096i32)
+            }
+        } else {
+            w = 960i32
+            h = 800i32
+        }
+    }
+    let title = match state.console_title {
+        .Some(t) => clone_u16_vec(t.view_of())
+        .None => clone_u16_vec(state.console_original_title.view_of())
+    }
+    state.console_creating_window = true
+    if !state.console_class_registered {
+        let saved = get_last_error()
+        let cur = Kernel32EHost.user_load_arrow_cursor()
+        let _ = Kernel32EHost.user_register_console_class(CONSOLE_WNDPROC_VA, cur)
+        state.console_class_registered = true
+        set_last_error(saved)
+    }
+    let created = Kernel32EHost.user_create_console_window(
+        title.view_of(),
+        clamp_i32(w, 1i32, 32_767i32),
+        clamp_i32(h, 1i32, 32_767i32),
+    )
+    state.console_creating_window = false
+    if created == 0u64 { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    if !state.console_attached {
+        Kernel32EHost.user_destroy_window(created)
+        return .Err(ERROR_INVALID_HANDLE)
+    }
+    state.console_window_hwnd = created
+    .Ok(created)
+}
+
+/// Bridge helper for `GetConsoleWindow` (returns `0` when detached, preserves `LastError`).
+pub fn console_window_hwnd(
+    mut state: Kernel32EState,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let saved = get_last_error()
+    let hwnd = match ensure_console_window(mut state, false, 0i32, 0i32) {
+        .Ok(h) => h
+        .Err(_) => 0u64
+    }
+    set_last_error(saved)
+    hwnd
+}
+
+priv fn paint_graphics_rect(
+    state: Kernel32EState,
+    hwnd: u64,
+    sid: u32,
+    rect: [i32; 4],
+    target_dc: u64,
+) -> bool needs { Kernel32EHost } {
+    let .Some(s) = state.console_screens.get_view(sid) else { return false }
+    if !s.has_graphics { return false }
+    let left = max_i32(max_i32(rect[0], s.win_l), 0i32)
+    let top = max_i32(max_i32(rect[1], s.win_t), 0i32)
+    let right = min_i32(min_i32(rect[2], s.win_r), s.gfx_width - 1i32)
+    let bottom = min_i32(min_i32(rect[3], s.win_b), s.gfx_height - 1i32)
+    if left > right || top > bottom { return true }
+    let x_dest = left - s.win_l
+    let y_dest = top - s.win_t
+    let dw_width = (right - left + 1i32).cast_unsigned()
+    let dw_height = (bottom - top + 1i32).cast_unsigned()
+    let y_src = s.gfx_height - 1i32 - bottom
+    let scan_lines = s.gfx_height.cast_unsigned()
+    let win_w = max_i32(screen_win_w(s), 1i32)
+    let win_h = max_i32(screen_win_h(s), 1i32)
+    if !Kernel32EHost.wait_mutex(s.gfx_server_mutex) { return false }
+    let current = state.console_attached
+        && state.console_window_hwnd == hwnd
+        && console_active_screen_id(state) == sid
+        && guest_accessible(s.gfx_bits_va, s.gfx_bits_len, false)
+    if !current {
+        let _ = Kernel32EHost.release_mutex(s.gfx_server_mutex)
+        return false
+    }
+    let owned_dc = target_dc == 0u64
+    let hdc = if owned_dc { Kernel32EHost.user_get_dc(hwnd) } else { target_dc }
+    let painted = false
+    if hdc != 0u64 {
+        if owned_dc { Kernel32EHost.gdi_ensure_window_bitmap(hdc, win_w, win_h) }
+        painted = Kernel32EHost.gdi_set_dibits_to_device(
+            hdc,
+            x_dest,
+            y_dest,
+            dw_width,
+            dw_height,
+            left,
+            y_src,
+            0u32,
+            scan_lines,
+            s.gfx_bits_va,
+            s.gfx_bmi.view_of(),
+            s.gfx_usage,
+        ) > 0i32
+    }
+    if owned_dc && hdc != 0u64 { Kernel32EHost.user_release_dc(hwnd, hdc) }
+    let _ = Kernel32EHost.release_mutex(s.gfx_server_mutex)
+    painted
+}
+
+pub fn create_graphics_screen_buffer(
+    mut state: Kernel32EState,
+    access: u32,
+    handle_flags: u32,
+    data_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let gbi = match read_guest_bytes(data_va, CONSOLE_GRAPHICS_BUFFER_INFO_SIZE) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_handle(e) }
+    }
+    let .Ok(out_addr) = (try port_bytes.checked_add_u64(data_va, 0x18u64)) else {
+        return fail_handle(ERROR_NOACCESS)
+    }
+    if !guest_accessible(out_addr, 16u64, true) { return fail_handle(ERROR_NOACCESS) }
+    let bmi_len = read_le_u32(gbi.view_of(), 0u64).to_u64()
+    let bmi_ptr = read_le_u64(gbi.view_of(), 8u64)
+    let usage = read_le_u32(gbi.view_of(), 16u64)
+    if bmi_len > MAX_BITMAPINFO_BYTES { return fail_handle(ERROR_ARITHMETIC_OVERFLOW) }
+    if bmi_len < BITMAPINFOHEADER_SIZE || bmi_ptr == 0u64 || (usage != 0u32 && usage != 1u32) {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    let bmi = match read_guest_bytes(bmi_ptr, bmi_len) {
+        .Ok(b) => move b
+        .Err(e) => { return fail_handle(e) }
+    }
+    let bi_size = read_le_u32(bmi.view_of(), 0u64).to_u64()
+    let bi_width = read_le_u32(bmi.view_of(), 4u64).cast_signed()
+    let bi_height = read_le_u32(bmi.view_of(), 8u64).cast_signed()
+    let bi_planes = read_le_u16(bmi.view_of(), 12u64)
+    let bi_bit_count = read_le_u16(bmi.view_of(), 14u64)
+    let bi_compression = read_le_u32(bmi.view_of(), 16u64)
+    let bi_size_image = read_le_u32(bmi.view_of(), 20u64).to_u64()
+    let bi_clr_used = read_le_u32(bmi.view_of(), 32u64).to_u64()
+    let valid_bpp = bi_bit_count == 1u16 || bi_bit_count == 4u16 || bi_bit_count == 8u16
+        || bi_bit_count == 16u16 || bi_bit_count == 24u16 || bi_bit_count == 32u16
+    if bi_size < BITMAPINFOHEADER_SIZE || bi_size > bmi_len
+        || bi_width <= 0i32 || bi_width > 32_767i32
+        || bi_height == 0i32 || bi_height == -2_147_483_648i32
+        || bi_planes != 1u16 || !valid_bpp
+    {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    let abs_height = if bi_height < 0i32 { -bi_height } else { bi_height }
+    if abs_height > 32_767i32 { return fail_handle(ERROR_INVALID_PARAMETER) }
+    let stride = ((bi_width.to_i64().cast_unsigned() * bi_bit_count.to_u64() + 31u64) / 32u64) * 4u64
+    let min_image = stride * abs_height.to_i64().cast_unsigned()
+    if bi_size_image == 0u64 || bi_size_image < min_image {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    if bi_size_image > MAX_BITMAP_BYTES
+        || bi_width.to_i64().cast_unsigned() * abs_height.to_i64().cast_unsigned() > MAX_BITMAP_BYTES / 4u64
+    {
+        return fail_handle(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let colors: u64 = if bi_bit_count <= 8u16 {
+        let full = 1u64 << bi_bit_count.to_u64()
+        if bi_clr_used == 0u64 { full } else { min_u64(bi_clr_used, full) }
+    } else {
+        bi_clr_used
+    }
+    let entry_size: u64 = if usage == 1u32 { 2u64 } else { 4u64 }
+    let .Ok(tbl_bytes) = (try port_bytes.checked_mul_u64(colors, entry_size)) else {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    let .Ok(needed_bmi) = (try port_bytes.checked_add_u64(bi_size, tbl_bytes)) else {
+        return fail_handle(ERROR_INVALID_PARAMETER)
+    }
+    if needed_bmi > bmi_len { return fail_handle(ERROR_INVALID_PARAMETER) }
+    if bi_height > 0i32 {
+        let neg = (0i32 - bi_height).cast_unsigned()
+        bmi[8] = (neg & 0xFFu32).to_u8()
+        bmi[9] = ((neg >> 8) & 0xFFu32).to_u8()
+        bmi[10] = ((neg >> 16) & 0xFFu32).to_u8()
+        bmi[11] = ((neg >> 24) & 0xFFu32).to_u8()
+    }
+    if bi_compression != 0u32 {
+        bmi[16] = 0u8
+        bmi[17] = 0u8
+        bmi[18] = 0u8
+        bmi[19] = 0u8
+    }
+    if !state.console_attached { return fail_handle(ERROR_INVALID_HANDLE) }
+    let .Some(client_mutex) = Kernel32EHost.create_mutex() else {
+        return fail_handle(ERROR_NOT_SUPPORTED)
+    }
+    let .Some(server_mutex) = Kernel32EHost.duplicate_handle(client_mutex, 0u32, false, DUPLICATE_SAME_ACCESS) else {
+        let _ = Kernel32EHost.close_handle(client_mutex)
+        return fail_handle(ERROR_NOT_SUPPORTED)
+    }
+    let bits_va = vm_alloc_tracked(mut state, bi_size_image)
+    if bits_va == 0u64 {
+        let _ = Kernel32EHost.close_handle(server_mutex)
+        let _ = Kernel32EHost.close_handle(client_mutex)
+        return fail_handle(ERROR_NOT_ENOUGH_MEMORY)
+    }
+    let active_id = console_active_screen_id(state)
+    let scr = match state.console_screens.get_view(active_id) {
+        .Some(cur) => make_derived_screen(cur)
+        .None => make_primary_screen(bi_width, abs_height)
+    }
+    scr.width = bi_width
+    scr.height = abs_height
+    scr.win_l = 0i32
+    scr.win_t = 0i32
+    scr.win_r = bi_width - 1i32
+    scr.win_b = abs_height - 1i32
+    scr.max_w = bi_width
+    scr.max_h = abs_height
+    scr.def_w = bi_width
+    scr.def_h = abs_height
+    scr.has_graphics = true
+    scr.gfx_bmi = move bmi
+    scr.gfx_usage = usage
+    scr.gfx_width = bi_width
+    scr.gfx_height = abs_height
+    scr.gfx_bits_va = bits_va
+    scr.gfx_bits_len = bi_size_image
+    scr.gfx_server_mutex = server_mutex
+    scr.gfx_cursor_handle = 0u64
+    let new_sid = alloc_screen_id(mut state)
+    state.console_screens.insert(new_sid, move scr)
+    let handle = match console_open_device(mut state, false, access, handle_flags, new_sid) {
+        .Ok(h) => h
+        .Err(e) => {
+            console_release_screen_ref(mut state, new_sid)
+            let _ = Kernel32EHost.close_handle(client_mutex)
+            return fail_handle(e)
+        }
+    }
+    let out_bytes: Vec<u8> = Vec.with_capacity(16u64)
+    push_le_u64(mut out_bytes, client_mutex)
+    push_le_u64(mut out_bytes, bits_va)
+    if write_guest_bytes(out_addr, out_bytes.view_of()) is .Err(e) {
+        let _ = close_local_console_handle(mut state, handle)
+        let _ = Kernel32EHost.close_handle(client_mutex)
+        return fail_handle(e)
+    }
+    handle
+}
+
+pub fn on_active_screen_changed(
+    mut state: Kernel32EState,
+    sid: u32,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let is_gfx = false
+    let wl: i32 = 0i32
+    let wt: i32 = 0i32
+    let wr: i32 = 0i32
+    let wb: i32 = 0i32
+    if state.console_screens.get_view(sid) is .Some(s) {
+        is_gfx = s.has_graphics
+        wl = s.win_l
+        wt = s.win_t
+        wr = s.win_r
+        wb = s.win_b
+    }
+    if is_gfx {
+        let w = max_i32(wr - wl + 1i32, 1i32)
+        let h = max_i32(wb - wt + 1i32, 1i32)
+        if ensure_console_window(mut state, true, w, h) is .Ok(hwnd) {
+            let _ = paint_graphics_rect(state, hwnd, sid, [wl, wt, wr, wb], 0u64)
+            Kernel32EHost.user_post_setcursor(hwnd)
+        }
+    } else if state.console_attached && state.console_window_hwnd != 0u64
+        && Kernel32EHost.user_is_window(state.console_window_hwnd)
+    {
+        invalidate_console_text(state, sid)
+        Kernel32EHost.user_post_setcursor(state.console_window_hwnd)
+    }
+}
+
+pub fn notify_cursor_change(
+    state: Kernel32EState,
+    sid: u32,
+) needs { Kernel32EHost } {
+    if !state.console_attached || console_active_screen_id(state) != sid { return }
+    if state.console_window_hwnd != 0u64 && Kernel32EHost.user_is_window(state.console_window_hwnd) {
+        Kernel32EHost.user_post_setcursor(state.console_window_hwnd)
+    }
+}
+
+pub fn k32_invalidate_console_dibits(
+    mut state: Kernel32EState,
+    handle: u64,
+    lp_rect_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if lp_rect_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
+    let rect = match read_small_rect(lp_rect_va) {
+        .Ok(r) => r
+        .Err(e) => { return fail_bool(e) }
+    }
+    let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    let ww: i32 = 1i32
+    let wh: i32 = 1i32
+    if state.console_screens.get_view(sid) is .Some(s) {
+        if !s.has_graphics { return fail_bool(ERROR_INVALID_PARAMETER) }
+        ww = max_i32(screen_win_w(s), 1i32)
+        wh = max_i32(screen_win_h(s), 1i32)
+    } else {
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    if console_active_screen_id(state) != sid { return WIN32_TRUE }
+    let hwnd = match ensure_console_window(mut state, true, ww, wh) {
+        .Ok(h) => h
+        .Err(e) => { return fail_bool(e) }
+    }
+    if !paint_graphics_rect(state, hwnd, sid, rect, 0u64) {
+        return fail_bool(ERROR_INVALID_PARAMETER)
+    }
+    WIN32_TRUE
+}
+
+pub fn k32_set_console_cursor(
+    mut state: Kernel32EState,
+    handle: u64,
+    hcursor: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let (sid, _) = match resolve_screen_handle(state, handle, CONSOLE_WRITE) {
+        .Ok(v) => v
+        .Err(e) => { return fail_bool(e) }
+    }
+    let effective = if hcursor == 0u64 { Kernel32EHost.user_load_arrow_cursor() } else { hcursor }
+    let .Some(raw) = state.console_screens.remove(sid) else { return fail_bool(ERROR_INVALID_HANDLE) }
+    let s = move raw
+    if !s.has_graphics {
+        state.console_screens.insert(sid, move s)
+        return fail_bool(ERROR_INVALID_HANDLE)
+    }
+    s.gfx_cursor_handle = effective
+    let ww = max_i32(screen_win_w(s), 1i32)
+    let wh = max_i32(screen_win_h(s), 1i32)
+    state.console_screens.insert(sid, move s)
+    if !state.console_attached { return fail_bool(ERROR_INVALID_HANDLE) }
+    let hwnd: u64 = if console_active_screen_id(state) == sid {
+        match ensure_console_window(mut state, true, ww, wh) {
+            .Ok(h) => h
+            .Err(e) => { return fail_bool(e) }
+        }
+    } else if state.console_window_hwnd != 0u64 && Kernel32EHost.user_is_window(state.console_window_hwnd) {
+        state.console_window_hwnd
+    } else {
+        0u64
+    }
+    if hwnd != 0u64 { Kernel32EHost.user_post_setcursor(hwnd) }
+    WIN32_TRUE
+}
+
+/// Synthetic `ConsoleWindowClass` window procedure dispatched at `CONSOLE_WNDPROC_VA`.
+pub fn console_wndproc(
+    mut state: Kernel32EState,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if state.console_destroying_hwnd == hwnd {
+        return Kernel32EHost.user_def_window_proc(hwnd, msg, wparam, lparam)
+    }
+    match msg {
+        0x0020u32 => { // WM_SETCURSOR
+            let hit = lparam
+            if hit == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                if Kernel32EHost.user_get_cursor_pos() is .Some(pt) {
+                    if Kernel32EHost.user_window_from_point(pt.x, pt.y) == hwnd {
+                        let packed = pack_coord(pt.x, pt.y).cast_signed().to_i64().cast_unsigned()
+                        hit = Kernel32EHost.user_def_window_proc(hwnd, WM_NCHITTEST, 0u64, packed)
+                    }
+                }
+            }
+            if low_u16(hit) == HTCLIENT && state.console_attached {
+                let aid = console_active_screen_id(state)
+                if state.console_screens.get_view(aid) is .Some(s) {
+                    if s.cur_show_count < 0i32 {
+                        Kernel32EHost.user_set_cursor(0u64)
+                    } else {
+                        let hc = if s.has_graphics && s.gfx_cursor_handle != 0u64 {
+                            s.gfx_cursor_handle
+                        } else {
+                            Kernel32EHost.user_load_arrow_cursor()
+                        }
+                        Kernel32EHost.user_set_cursor(hc)
+                    }
+                    return 1u64
+                }
+            }
+            Kernel32EHost.user_def_window_proc(hwnd, msg, wparam, lparam)
+        }
+        0x000Fu32 => { // WM_PAINT
+            if Kernel32EHost.user_begin_paint(hwnd, 0u64) is .Some(pi) {
+                if pi.hdc != 0u64 && state.console_attached {
+                    let aid = console_active_screen_id(state)
+                    if state.console_screens.get_view(aid) is .Some(s) {
+                        if s.has_graphics && pi.rc_paint.right > pi.rc_paint.left && pi.rc_paint.bottom > pi.rc_paint.top {
+                            let upd = [
+                                sat_add_i32(s.win_l, pi.rc_paint.left),
+                                sat_add_i32(s.win_t, pi.rc_paint.top),
+                                sat_add_i32(s.win_l, pi.rc_paint.right - 1i32),
+                                sat_add_i32(s.win_t, pi.rc_paint.bottom - 1i32),
+                            ]
+                            let _ = paint_graphics_rect(state, hwnd, aid, upd, pi.hdc)
+                        }
+                    }
+                }
+                Kernel32EHost.user_end_paint(hwnd, 0u64)
+            }
+            0u64
+        }
+        0x0318u32 => { // WM_PRINTCLIENT
+            if wparam != 0u64 && state.console_attached {
+                let aid = console_active_screen_id(state)
+                if state.console_screens.get_view(aid) is .Some(s) {
+                    if s.has_graphics {
+                        let _ = paint_graphics_rect(state, hwnd, aid, [s.win_l, s.win_t, s.win_r, s.win_b], wparam)
+                    }
+                }
+            }
+            0u64
+        }
+        0x0014u32 => { // WM_ERASEBKGND
+            if state.console_attached {
+                let aid = console_active_screen_id(state)
+                if state.console_screens.get_view(aid) is .Some(s) {
+                    if s.has_graphics { return 1u64 }
+                }
+            }
+            Kernel32EHost.user_def_window_proc(hwnd, msg, wparam, lparam)
+        }
+        _ => Kernel32EHost.user_def_window_proc(hwnd, msg, wparam, lparam)
+    }
+}

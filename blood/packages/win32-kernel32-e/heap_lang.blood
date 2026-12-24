@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/heap_ext.rs and
+// crates/win32-rt/src/kernel32/lang94.rs.
+// Heap tagging signatures follow Windows NT kernel32 / ReactOS
+// dll/win32/kernel32/client/heapmem.c. Legacy NLS exports follow verified
+// Windows XP / Server 2003 kernel32.dll contracts.
+// Copyright ReactOS and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Heap tagging wrappers (`HeapCreateTagsW`, `HeapQueryTagW`) and legacy
+/// Windows XP / Server 2003 NLS exports (`GetDefaultSortkeySize`,
+/// `GetLinguistLangSize`, `OpenDataFile`, `ValidateLCType`).
+namespace win32_kernel32_e
+
+priv const NLS_SECTION_SORTKEY: u32 = 9u32
+priv const NLS_SECTION_CASE: u32 = 10u32
+priv const MAX_NLS_SECTION_BYTES: i64 = 33_554_432i64
+priv const MAX_NT_FILENAME_UNITS: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// heap_ext.rs (2 exports)
+// ---------------------------------------------------------------------------
+
+pub fn k32_heap_create_tags_w(
+    h_heap: u64,
+    dw_flags: u32,
+    lp_tag_name: u64,
+    lp_tag_sub_name: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Some(result) = Kernel32EHost.rtl_create_tag_heap(h_heap, dw_flags, lp_tag_name, lp_tag_sub_name) else {
+        return fail_u32(ERROR_NOT_SUPPORTED)
+    }
+    if result == 0u32 {
+        let code = if Kernel32EHost.is_valid_heap(h_heap) {
+            ERROR_INVALID_PARAMETER
+        } else {
+            ERROR_INVALID_HANDLE
+        }
+        set_last_error(code)
+    }
+    result
+}
+
+pub fn k32_heap_query_tag_w(
+    h_heap: u64,
+    dw_flags: u32,
+    w_tag_index: u16,
+    b_reset_counters: i32,
+    lp_tag_info: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let reset: u8 = if b_reset_counters != WIN32_FALSE { 1u8 } else { 0u8 }
+    let .Some(result) = Kernel32EHost.rtl_query_tag_heap(h_heap, dw_flags, w_tag_index, reset, lp_tag_info) else {
+        return fail_null(ERROR_NOT_SUPPORTED)
+    }
+    if result == 0u64 {
+        let code = if Kernel32EHost.is_valid_heap(h_heap) {
+            ERROR_INVALID_PARAMETER
+        } else {
+            ERROR_INVALID_HANDLE
+        }
+        set_last_error(code)
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// lang94.rs (4 exports)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_lc_type_entry(lc_type: u32) -> Option<(u64, str, u64)> {
+    match lc_type {
+        0x000Cu32 => .Some((0u64, "sList", 0x01E0u64))
+        0x000Du32 => .Some((1u64, "iMeasure", 0x0280u64))
+        0x000Eu32 => .Some((2u64, "sDecimal", 0x03C0u64))
+        0x000Fu32 => .Some((3u64, "sThousand", 0x0460u64))
+        0x0010u32 => .Some((4u64, "sGrouping", 0x0500u64))
+        0x0011u32 => .Some((5u64, "iDigits", 0x05A0u64))
+        0x0012u32 => .Some((6u64, "iLZero", 0x0640u64))
+        0x0013u32 => .Some((7u64, "sNativeDigits", 0x0780u64))
+        0x0014u32 => .Some((8u64, "sCurrency", 0x08C0u64))
+        0x0016u32 => .Some((9u64, "sMonDecimalSep", 0x0960u64))
+        0x0017u32 => .Some((10u64, "sMonThousandSep", 0x0A00u64))
+        0x0018u32 => .Some((11u64, "sMonGrouping", 0x0AA0u64))
+        0x0019u32 => .Some((12u64, "iCurrDigits", 0x0B40u64))
+        0x001Bu32 => .Some((13u64, "iCurrency", 0x0BE0u64))
+        0x001Cu32 => .Some((14u64, "iNegCurr", 0x0C80u64))
+        0x0020u32 => .Some((15u64, "sLongDate", 0x1540u64))
+        0x0028u32 => .Some((16u64, "s1159", 0x1180u64))
+        0x0029u32 => .Some((17u64, "s2359", 0x1220u64))
+        0x0050u32 => .Some((18u64, "sPositiveSign", 0x0D20u64))
+        0x0051u32 => .Some((19u64, "sNegativeSign", 0x0DC0u64))
+        0x1006u32 => .Some((20u64, "sYearMonth", 0x14A0u64))
+        0x1009u32 => .Some((21u64, "iCalendarType", 0x15E0u64))
+        0x100Au32 => .Some((22u64, "iPaperSize", 0x0320u64))
+        0x100Cu32 => .Some((23u64, "iFirstDayOfWeek", 0x1680u64))
+        0x100Du32 => .Some((24u64, "iFirstWeekOfYear", 0x1720u64))
+        0x1010u32 => .Some((25u64, "iNegNumber", 0x06E0u64))
+        0x1014u32 => .Some((26u64, "NumShape", 0x0820u64))
+        _ => .None
+    }
+}
+
+priv fn intern_lc_name_va(
+    mut state: Kernel32EState,
+    slot: u64,
+    name: str,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.lc_name_vas[slot] != 0u64 {
+        return state.lc_name_vas[slot]
+    }
+    let bytes = win32_rt_base.utf8_to_utf16le_z(name)
+    let va = alloc_owned_heap_bytes(mut state, bytes.view_of())
+    if va != 0u64 {
+        state.lc_name_vas[slot] = va
+    }
+    va
+}
+
+pub fn k32_get_default_sortkey_size(
+    lp_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let saved = get_last_error()
+    let ret = get_default_sortkey_size_inner(lp_size)
+    set_last_error(saved)
+    ret
+}
+
+priv fn get_default_sortkey_size_inner(
+    lp_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if lp_size == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !guest_accessible(lp_size, 8u64, true) { return ERROR_NOACCESS }
+    let size: i64 = match Kernel32EHost.sortkey_file_size() {
+        .Some(len) if len >= 1i64 && len <= MAX_NLS_SECTION_BYTES => len
+        _ => match Kernel32EHost.nls_section_size(NLS_SECTION_SORTKEY) {
+            .Ok(v) if v >= 0i64 => v
+            _ => 0i64
+        }
+    }
+    match store_qword_checked(lp_size, size.cast_unsigned()) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(code) => code
+    }
+}
+
+pub fn k32_get_linguist_lang_size(
+    lp_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let saved = get_last_error()
+    let ret = get_linguist_lang_size_inner(lp_size)
+    set_last_error(saved)
+    ret
+}
+
+priv fn get_linguist_lang_size_inner(
+    lp_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if lp_size == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !guest_accessible(lp_size, 8u64, true) { return ERROR_NOACCESS }
+    let size = match Kernel32EHost.nls_section_size(NLS_SECTION_CASE) {
+        .Ok(v) => v
+        .Err(status) => { return status.cast_unsigned() }
+    }
+    match store_qword_checked(lp_size, size.cast_unsigned()) {
+        .Ok(_) => ERROR_SUCCESS
+        .Err(code) => code
+    }
+}
+
+pub fn k32_open_data_file(
+    file_handle_out: u64,
+    file_name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let saved = get_last_error()
+    let ret = open_data_file_inner(file_handle_out, file_name_va)
+    set_last_error(saved)
+    ret
+}
+
+priv fn open_data_file_inner(
+    file_handle_out: u64,
+    file_name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if file_handle_out == 0u64 || file_name_va == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_accessible(file_handle_out, 8u64, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let name_units = match read_terminated_u16(file_name_va, MAX_NT_FILENAME_UNITS) {
+        .Ok(u) => move u
+        .Err(code) => {
+            if code == ERROR_NOACCESS { return STATUS_ACCESS_VIOLATION }
+            return ERROR_FILE_NOT_FOUND.cast_signed()
+        }
+    }
+    if name_units.is_empty() {
+        return STATUS_OBJECT_NAME_INVALID
+    }
+    // Validate strictly paired UTF-16, no separators/colons/trailing dots or spaces, no DOS device.
+    let i: u64 = 0u64
+    let n = name_units.len()
+    while i < n {
+        let u = name_units[i]
+        if u == 92u16 || u == 47u16 || u == 58u16 {
+            return STATUS_OBJECT_NAME_INVALID
+        }
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 >= n { return STATUS_OBJECT_NAME_INVALID }
+            let lo = name_units[i + 1u64]
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return STATUS_OBJECT_NAME_INVALID }
+            i += 2u64
+            continue
+        }
+        if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            return STATUS_OBJECT_NAME_INVALID
+        }
+        i += 1u64
+    }
+    let last = name_units[n - 1u64]
+    if last == 46u16 || last == 32u16 || is_dos_device_name(name_units.view_of()) {
+        return STATUS_OBJECT_NAME_INVALID
+    }
+    let sys_dir = Kernel32EHost.system_directory()
+    let sys_units = str_to_u16(sys_dir)
+    if sys_units.is_empty() || sys_units.len() >= MAX_NT_FILENAME_UNITS {
+        return ERROR_FILE_NOT_FOUND.cast_signed()
+    }
+    let needs_sep = sys_units[sys_units.len() - 1u64] != 92u16
+    let sep_len: u64 = if needs_sep { 1u64 } else { 0u64 }
+    let dos_len = sys_units.len() + sep_len + n
+    if dos_len >= MAX_NT_FILENAME_UNITS {
+        return ERROR_FILE_NOT_FOUND.cast_signed()
+    }
+    let nt_units: Vec<u16> = Vec.with_capacity(4u64 + dos_len)
+    nt_units.push(92u16) // '\'
+    nt_units.push(63u16) // '?'
+    nt_units.push(63u16) // '?'
+    nt_units.push(92u16) // '\'
+    for j in 0u64..sys_units.len() { nt_units.push(sys_units[j]) }
+    if needs_sep { nt_units.push(92u16) }
+    for j in 0u64..n { nt_units.push(name_units[j]) }
+    if nt_units.len() * 2u64 > 65_533u64 {
+        return ERROR_FILE_NOT_FOUND.cast_signed()
+    }
+    let res = Kernel32EHost.nt_open_data_file(nt_units.view_of())
+    if res.status < 0i32 {
+        if res.handle != 0u64 && res.handle != INVALID_HANDLE_VALUE {
+            let _ = Kernel32EHost.close_handle(res.handle)
+        }
+        return res.status
+    }
+    if store_qword_checked(file_handle_out, res.handle) is .Err(_) {
+        if res.handle != 0u64 && res.handle != INVALID_HANDLE_VALUE {
+            let _ = Kernel32EHost.close_handle(res.handle)
+        }
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_SUCCESS
+}
+
+pub fn k32_validate_lc_type(
+    mut state: Kernel32EState,
+    user_info_va: u64,
+    lc_type: u32,
+    reg_value_name_out: u64,
+    field_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Some((slot, reg_name, field_offset)) = lookup_lc_type_entry(lc_type) else {
+        return WIN32_FALSE
+    }
+    if reg_value_name_out == 0u64
+        || field_out == 0u64
+        || abs_diff_u64(reg_value_name_out, field_out) < 8u64
+        || !guest_accessible(reg_value_name_out, 8u64, true)
+        || !guest_accessible(field_out, 8u64, true)
+    {
+        return WIN32_FALSE
+    }
+    let .Ok(field_addr) = (try port_bytes.checked_add_u64(user_info_va, field_offset)) else {
+        return WIN32_FALSE
+    }
+    let name_addr = intern_lc_name_va(mut state, slot, reg_name)
+    if name_addr == 0u64 {
+        return WIN32_FALSE
+    }
+    if store_qword_checked(reg_value_name_out, name_addr) is .Err(_) {
+        return WIN32_FALSE
+    }
+    if store_qword_checked(field_out, field_addr) is .Err(_) {
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
