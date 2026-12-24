@@ -927,8 +927,8 @@ pub fn device_create_srv(
     let desc_opt: Option<d3d12_resources.SrvDesc> = if desc_va == 0 {
         .None
     } else {
-        let .Some(raw) = read_guest_bytes(desc_va, SRV_UAV_DESC_SIZE) else { return }
-        match (try d3d12_resources.SrvDesc.from_raw_bytes(raw.view_of())) {
+        let .Some(raw) = read_guest_bytes_40(desc_va) else { return }
+        match (try d3d12_resources.SrvDesc.from_raw_bytes(raw)) {
             .Ok(d) => .Some(d)
             .Err(_) => return
         }
@@ -956,8 +956,8 @@ pub fn device_create_uav(
     let desc_opt: Option<d3d12_resources.UavDesc> = if desc_va == 0 {
         .None
     } else {
-        let .Some(raw) = read_guest_bytes(desc_va, SRV_UAV_DESC_SIZE) else { return }
-        match (try d3d12_resources.UavDesc.from_raw_bytes(raw.view_of())) {
+        let .Some(raw) = read_guest_bytes_40(desc_va) else { return }
+        match (try d3d12_resources.UavDesc.from_raw_bytes(raw)) {
             .Ok(d) => .Some(d)
             .Err(_) => return
         }
@@ -1091,6 +1091,8 @@ pub fn device_copy_descriptors(
         }
     }
     let dst_base = port_guest_mem.GuestMemSys.rd_u64(dst_starts_va)
+    let src_span = d3d12_resources.CpuHeapSpan.empty()
+    let dst_span = d3d12_resources.CpuHeapSpan.empty()
     let stop = false
     for si in 0u64..n_src {
         if stop { break }
@@ -1130,10 +1132,50 @@ pub fn device_copy_descriptors(
                 stop = true
                 break
             }
-            record_res_void(mut st, try be.dev.copy_descriptors_simple(
+            let s_idx_opt = src_span.resolve(s_addr)
+            let s_idx = match s_idx_opt {
+                .Some(idx) => idx
+                .None => match (try be.dev.resolve_cpu_heap_span(
+                    d3d12_resources.CpuDescriptorHandle { ptr: s_addr }, heap_type,
+                )) {
+                    .Ok((sp, idx)) => {
+                        src_span = sp
+                        idx
+                    }
+                    .Err(e) => {
+                        note_void_hr(mut st, e.to_hresult())
+                        soff += chunk
+                        doff += chunk
+                        srem -= chunk
+                        continue
+                    }
+                }
+            }
+            let d_idx_opt = dst_span.resolve(d_addr)
+            let d_idx = match d_idx_opt {
+                .Some(idx) => idx
+                .None => match (try be.dev.resolve_cpu_heap_span(
+                    d3d12_resources.CpuDescriptorHandle { ptr: d_addr }, heap_type,
+                )) {
+                    .Ok((sp, idx)) => {
+                        dst_span = sp
+                        idx
+                    }
+                    .Err(e) => {
+                        note_void_hr(mut st, e.to_hresult())
+                        soff += chunk
+                        doff += chunk
+                        srem -= chunk
+                        continue
+                    }
+                }
+            }
+            record_res_void(mut st, try be.dev.copy_descriptors_by_id(
                 chunk.to_u32(),
-                d3d12_resources.CpuDescriptorHandle { ptr: d_addr },
-                d3d12_resources.CpuDescriptorHandle { ptr: s_addr },
+                dst_span.id,
+                d_idx,
+                src_span.id,
+                s_idx,
                 heap_type,
             ))
             soff += chunk

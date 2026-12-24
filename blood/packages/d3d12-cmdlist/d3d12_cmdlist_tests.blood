@@ -1219,7 +1219,7 @@ test "error paths, lifecycle checks, in-flight allocator reset, and deferred stu
         rt.reset_command_allocator(dev, ca)?
         assert (try rt.execute_command_lists(mut dev, cq, [cc])) is .Err(.InvalidCall { .. })
 
-        // Deferred entrypoints return E_NOTIMPL, poison close(), block execute(), recover via reset().
+        // Deferred entrypoints return E_NOTIMPL, do NOT poison close(), increment non-fatal count.
         let deferred_cases: [u32; 8] = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32]
         for i in 0u64..deferred_cases.len() {
             rt.reset_command_allocator(dev, da)?
@@ -1236,9 +1236,9 @@ test "error paths, lifecycle checks, in-flight allocator reset, and deferred stu
                 _ => try rt.resolve_subresource(dc, dummy, 0u32, dummy, 0u32, 0u32)
             }
             assert r is .Err(.NotImplemented { .. })
-            assert (try rt.close_command_list(dev, dc)) is .Err(.NotImplemented { .. })
-            assert rt.cmdlist_info(dc)?.status == .Failed
-            assert (try rt.execute_command_lists(mut dev, dq, [dc])) is .Err(.InvalidCall { .. })
+            assert rt.cmdlist_non_fatal_count(dc)? == 1u64
+            rt.close_command_list(dev, dc)?
+            assert rt.cmdlist_info(dc)?.status == .Closed
         }
 
         // Copy list rejects graphics/compute commands.
@@ -1260,14 +1260,14 @@ test "error paths, lifecycle checks, in-flight allocator reset, and deferred stu
         rt.execute_command_lists(mut dev, dq, [])?
         let _ = try rt.close_command_list(dev, dc)
 
-        // Non-empty rects on clear_rtv -> E_NOTIMPL.
+        // Non-empty rects on clear_rtv with null RTV -> InvalidArg; inverted rect -> InvalidArg.
         rt.reset_command_allocator(dev, da)?
         rt.reset_command_list(dev, dc, da, .None)?
         let rtv_h = try {
             dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 1u32 }, "d3d12-err-rtvh")?
         } catch { e => fail CmdError.from_resource(e) }
         let rtv_c = try { dev.get_desc_heap(rtv_h)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
-        assert (try rt.clear_render_target_view(dev, dc, rtv_c, [0.0f32; 4], [d3d12_types.Rect { left: 0, top: 0, right: 1, bottom: 1 }])) is .Err(.NotImplemented { .. })
+        assert (try rt.clear_render_target_view(dev, dc, rtv_c, [0.0f32; 4], [d3d12_types.Rect { left: 2, top: 0, right: 1, bottom: 1 }])) is .Err(.InvalidArg { .. })
         let _ = try rt.close_command_list(dev, dc)
 
         // Clean idempotent teardown + post-destroy rejection.
@@ -1436,13 +1436,13 @@ fragment float4 ps_red() { return float4(1.0, 0.0, 0.0, 1.0); }
         assert (try rt.clear_uav_uint(dev, cmd, tg, tc, t3d_id, [1u32; 4], [])) is .Err(.NotImplemented { .. })
         let _ = try rt.close_command_list(dev, cmd)
 
-        // Duplicate in same batch -> InvalidCall; re-executing single-commit MTL4CommandBuffer
-        // without reset -> honest NotImplemented; reset allows execution again; device removal fails honestly.
+        // Duplicate in same batch -> InvalidCall; re-executing a committed command list
+        // succeeds while its allocator is intact; reset allows re-recording; device removal fails honestly.
         rt.reset_command_list(dev, cmd, a1, .None)?
         rt.close_command_list(dev, cmd)?
         assert (try rt.execute_command_lists(mut dev, q, [cmd, cmd])) is .Err(.InvalidCall { .. })
         rt.execute_command_lists(mut dev, q, [cmd])?
-        assert (try rt.execute_command_lists(mut dev, q, [cmd])) is .Err(.NotImplemented { .. })
+        rt.execute_command_lists(mut dev, q, [cmd])?
         rt.queue_wait_idle(dev, q)?
         rt.reset_command_allocator(dev, a1)?
         rt.reset_command_list(dev, cmd, a1, .None)?
@@ -1689,5 +1689,294 @@ test "copy_texture_region allows block-aligned BC3 footprint on non-multiple mip
         rt.close_command_list(dev, c)?
         rt.execute_command_lists(mut dev, q, [c])?
         rt.queue_wait_idle(dev, q)?
+    }
+}
+
+test "present ring reuse and split prepare acquire finish present" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "ring-q")?
+        let sc = try {
+            dev.create_swapchain(.None, d3d12_resources.SwapchainDesc { width: 32, height: 32, format: 28, buffer_count: 2 })?
+        } catch { e => fail CmdError.from_resource(e) }
+        assert rt.prepare_present_blit(dev, q, sc)?.is_none()
+
+        let layer = try { port_metal4.MetalLayer.new()? } catch { e => fail err_from_metal(e) }
+        try { dev.swapchain_attach_layer(sc, layer.handle().bits())? } catch { e => fail CmdError.from_resource(e) }
+        port_metal4.release(layer.handle())
+
+        // Exercise PreparedPresent.release without committing.
+        if rt.prepare_present_blit(dev, q, sc)? is .Some(prep0) {
+            prep0.release()
+        }
+        let succeeded: u64 = 0u64
+        for _ in 0u64..6u64 {
+            let .Some(prep) = rt.prepare_present_blit(dev, q, sc)? else { break }
+            if acquire_prepared_drawable(prep)? is .Some(ad) {
+                assert rt.finish_present_blit(mut dev, move prep, ad)?
+                // A second prepare while drawable is pending must report WasStillDrawing.
+                assert (try rt.prepare_present_blit(dev, q, sc)) is .Err(.WasStillDrawing { .. })
+                try { dev.swapchain_present(sc, 0, 0)? } catch { e => fail CmdError.from_resource(e) }
+                rt.queue_wait_idle(dev, q)?
+                succeeded += 1u64
+            } else {
+                prep.release()
+            }
+        }
+        let st = rt.queue_present_ring_stats(q)?
+        if succeeded > 0u64 {
+            assert st.alloc_count >= 1u64 && st.alloc_count <= PRESENT_RING_SIZE
+            if succeeded > PRESENT_RING_SIZE {
+                assert st.reuse_count == succeeded - PRESENT_RING_SIZE
+            }
+        }
+        try { dev.destroy_swapchain(sc)? } catch { e => fail CmdError.from_resource(e) }
+    }
+}
+
+test "re-execute committed command list replays real gpu copy" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "reexec-q")?
+        let a = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, a, .None)?
+
+        let pat: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        let (up, _) = make_upload_buf(mut dev, pat, "reexec-up")?
+        let rb = make_readback_buf(mut dev, 16u64, "reexec-rb")?
+        rt.copy_buffer_region(dev, cmd, rb, 0u64, up, 0u64, 16u64)?
+        rt.close_command_list(dev, cmd)?
+
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+        let got1 = read_u32_vec(dev, rb, 4u64)?
+        assert got1[0] == 0x0403_0201u32 && got1[3] == 0x100F_0E0Du32
+
+        // Overwrite readback via a second upload, then re-execute `cmd` without Reset.
+        let zeros: [u8; 16] = [0u8; 16]
+        let (zup, _) = make_upload_buf(mut dev, zeros, "reexec-zup")?
+        let c2 = rt.create_command_list(dev, .Direct, a, .None)?
+        rt.copy_buffer_region(dev, c2, rb, 0u64, zup, 0u64, 16u64)?
+        rt.close_command_list(dev, c2)?
+        rt.execute_command_lists(mut dev, q, [c2])?
+        rt.queue_wait_idle(dev, q)?
+        assert read_u32_vec(dev, rb, 4u64)?[0] == 0u32
+
+        // Back-to-back re-executions of the already-committed `cmd`.
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+        let got2 = read_u32_vec(dev, rb, 4u64)?
+        assert got2[0] == 0x0403_0201u32 && got2[3] == 0x100F_0E0Du32
+    }
+}
+
+test "barrier tracker read-to-read elision begin_only deferral and war default off" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let a = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, a, .None)?
+        assert !rt.cmdlist_ib_bindless_war(cmd)?
+        let (buf, _) = make_default_buf(mut dev, 64u64, 0u32, d3d12_resources.STATE_COPY_DEST, "bt-buf")?
+
+        // BEGIN_ONLY defers emission and leaves device state untouched.
+        rt.resource_barrier(mut dev, cmd, [.Transition {
+            resource: buf, subresource: ALL_SUBRESOURCES,
+            before: d3d12_resources.STATE_COPY_DEST,
+            after: d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE,
+            flags: BARRIER_FLAG_BEGIN_ONLY,
+        }])?
+        assert rt.cmdlist_barrier_stats(cmd)? == (0u64, 0u64, 1u64)
+        assert (try { dev.resource_state(buf, 0u32)? } catch { e => fail CmdError.from_resource(e) }) == d3d12_resources.STATE_COPY_DEST
+
+        // END_ONLY emits the deferred transition.
+        rt.resource_barrier(mut dev, cmd, [.Transition {
+            resource: buf, subresource: ALL_SUBRESOURCES,
+            before: d3d12_resources.STATE_COPY_DEST,
+            after: d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE,
+            flags: BARRIER_FLAG_END_ONLY,
+        }])?
+        assert rt.cmdlist_barrier_stats(cmd)? == (1u64, 0u64, 1u64)
+
+        // Read-to-read transitions are elided while still updating tracked state.
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(buf, d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE),
+            ResourceBarrier.transition_all(buf, d3d12_resources.STATE_PIXEL_SHADER_RESOURCE, d3d12_resources.STATE_COPY_SOURCE),
+        ])?
+        assert rt.cmdlist_barrier_stats(cmd)? == (1u64, 2u64, 1u64)
+        assert (try { dev.resource_state(buf, 0u32)? } catch { e => fail CmdError.from_resource(e) }) == d3d12_resources.STATE_COPY_SOURCE
+
+        // Read-to-write is NOT elided.
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(buf, d3d12_resources.STATE_COPY_SOURCE, d3d12_resources.STATE_COPY_DEST),
+        ])?
+        assert rt.cmdlist_barrier_stats(cmd)? == (2u64, 2u64, 1u64)
+        rt.close_command_list(dev, cmd)?
+    }
+}
+
+test "resolve_subresource_live partial clears discard clear_state and stencil ref" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let q = rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_DIRECT }, "ops-q")?
+        let a = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, a, .None)?
+
+        let rtv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV, num_descriptors: 4u32 }, "ops-rtv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let dsv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc { heap_type: d3d12_resources.DESC_HEAP_TYPE_DSV, num_descriptors: 1u32 }, "ops-dsv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let sv_h = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV, num_descriptors: 2u32,
+                flags: d3d12_resources.DESC_HEAP_FLAG_SHADER_VISIBLE,
+            }, "ops-sv")?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        let ms_desc = d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 4u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let rt_desc = d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        let ds_desc = d3d12_resources.texture_2d_desc(20u32, 4u32, 4u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        let ms_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, ms_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "ops-ms")? } catch { e => fail CmdError.from_resource(e) }
+        let dst_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, rt_desc, d3d12_resources.STATE_RESOLVE_DEST, .None, "ops-dst")? } catch { e => fail CmdError.from_resource(e) }
+        let disc_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, rt_desc, d3d12_resources.STATE_RENDER_TARGET, .None, "ops-disc")? } catch { e => fail CmdError.from_resource(e) }
+        let ds_id = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, ds_desc, d3d12_resources.STATE_DEPTH_WRITE, .None, "ops-ds")? } catch { e => fail CmdError.from_resource(e) }
+        let (uav_buf, _) = make_default_buf(mut dev, 32u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_UNORDERED_ACCESS, "ops-uavb")?
+        let uav_tdesc = d3d12_resources.texture_2d_desc(42u32, 4u32, 4u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        let uav_tex = try { dev.create_committed_resource(d3d12_resources.heap_props_default(), 0u32, uav_tdesc, d3d12_resources.STATE_UNORDERED_ACCESS, .None, "ops-uavt")? } catch { e => fail CmdError.from_resource(e) }
+
+        let (r0, r1, r2, d0, uc0, ug0, uc1, ug1) = try {
+            let rh = dev.get_desc_heap(rtv_h)?
+            let dh = dev.get_desc_heap(dsv_h)?
+            let sh = dev.get_desc_heap(sv_h)?
+            (rh.cpu_handle(0u32)?, rh.cpu_handle(1u32)?, rh.cpu_handle(2u32)?, dh.cpu_handle(0u32)?,
+             sh.cpu_handle(0u32)?, sh.gpu_handle(0u32)?, sh.cpu_handle(1u32)?, sh.gpu_handle(1u32)?)
+        } catch { e => fail CmdError.from_resource(e) }
+        try {
+            dev.create_rtv(.Some(ms_id), .None, r0)?
+            dev.create_rtv(.Some(dst_id), .None, r1)?
+            dev.create_rtv(.Some(disc_id), .None, r2)?
+            dev.create_dsv(.Some(ds_id), .None, d0)?
+            dev.create_uav(.Some(uav_buf), .None, .Some(d3d12_resources.UavDesc { format: 42u32, view_dimension: d3d12_resources.UAV_DIM_BUFFER, num_elements: 8u32 }), uc0)?
+            dev.create_uav(.Some(uav_tex), .None, .None, uc1)?
+        } catch { e => fail CmdError.from_resource(e) }
+
+        // DiscardResource drops pending clear without opening a render pass.
+        rt.clear_render_target_view(dev, cmd, r2, [1.0f32, 0.0f32, 1.0f32, 1.0f32], [])?
+        rt.discard_resource(dev, cmd, disc_id)?
+        rt.om_set_front_and_back_stencil_ref(cmd, 0x11u32, 0x22u32)?
+        rt.om_set_depth_bounds(cmd, 0.1f32, 0.9f32)?
+        rt.set_sample_positions(cmd, [SamplePosition { x: 0.25f32, y: 0.75f32 }])?
+        rt.clear_state(dev, cmd, .None)?
+        assert rt.cmdlist_info(cmd)?.render_pass_count == 0u64
+        assert rt.cmdlist_info(cmd)?.pipeline_kind == .None
+
+        // MSAA 4x clear -> resolve_subresource_live -> partial-rect RTV clear.
+        rt.clear_render_target_view(dev, cmd, r0, [0.0f32, 1.0f32, 0.0f32, 1.0f32], [])?
+        rt.resource_barrier(mut dev, cmd, [
+            ResourceBarrier.transition_all(ms_id, d3d12_resources.STATE_RENDER_TARGET, d3d12_resources.STATE_RESOLVE_SOURCE),
+        ])?
+        rt.resolve_subresource_live(dev, cmd, dst_id, 0u32, ms_id, 0u32, 28u32)?
+        rt.clear_render_target_view(dev, cmd, r1, [1.0f32, 0.0f32, 0.0f32, 1.0f32], [
+            d3d12_types.Rect { left: 1, top: 1, right: 3, bottom: 3 },
+        ])?
+
+        // Partial-rect DSV stencil clear.
+        rt.clear_depth_stencil_view(dev, cmd, d0, CLEAR_FLAG_DEPTH | CLEAR_FLAG_STENCIL, 1.0f32, 0u8, [])?
+        rt.clear_depth_stencil_view(dev, cmd, d0, CLEAR_FLAG_DEPTH | CLEAR_FLAG_STENCIL, 0.25f32, 0x7Au8, [
+            d3d12_types.Rect { left: 1, top: 1, right: 3, bottom: 3 },
+        ])?
+
+        // Partial-rect UAV buffer & 2D texture clears.
+        rt.set_descriptor_heaps(dev, cmd, [sv_h])?
+        rt.clear_uav_uint(dev, cmd, ug0, uc0, uav_buf, [0x1111_1111u32; 4], [])?
+        rt.clear_uav_uint(dev, cmd, ug0, uc0, uav_buf, [0xDEAD_BEEFu32; 4], [
+            d3d12_types.Rect { left: 2, top: 0, right: 5, bottom: 1 },
+        ])?
+        rt.clear_uav_uint(dev, cmd, ug1, uc1, uav_tex, [0x1234u32; 4], [])?
+        rt.clear_uav_uint(dev, cmd, ug1, uc1, uav_tex, [0xCAFEu32; 4], [
+            d3d12_types.Rect { left: 1, top: 1, right: 3, bottom: 3 },
+        ])?
+
+        // Predication equal-zero skips dispatch when buffer holds 0 (no PSO bound would fail if not skipped).
+        let pred_zero = make_upload_buf(mut dev, [0u8; 8], "ops-pred0")?.0
+        rt.set_predication(dev, cmd, .Some(pred_zero), 0u64, PREDICATION_OP_EQUAL_ZERO)?
+        rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
+        rt.set_predication(dev, cmd, .None, 0u64, PREDICATION_OP_EQUAL_ZERO)?
+
+        let (rt_lay, rt_tot) = try { d3d12_resources.get_copyable_footprints(rt_desc, 0u32, 1u32, 0u64)? } catch { e => fail CmdError.from_resource(e) }
+        let (st_lay, st_tot) = try { d3d12_resources.get_copyable_footprints(ds_desc, 1u32, 1u32, 0u64)? } catch { e => fail CmdError.from_resource(e) }
+        let (ut_lay, ut_tot) = try { d3d12_resources.get_copyable_footprints(uav_tdesc, 0u32, 1u32, 0u64)? } catch { e => fail CmdError.from_resource(e) }
+        let rb_rt = make_readback_buf(mut dev, rt_tot, "ops-rb-rt")?
+        let rb_st = make_readback_buf(mut dev, st_tot, "ops-rb-st")?
+        let rb_ub = make_readback_buf(mut dev, 32u64, "ops-rb-ub")?
+        let rb_ut = make_readback_buf(mut dev, ut_tot, "ops-rb-ut")?
+        rt.copy_texture_region(dev, cmd, TextureCopyLocation.footprint(rb_rt, rt_lay[0].footprint), 0u32, 0u32, 0u32, TextureCopyLocation.subresource(dst_id, 0u32), .None)?
+        rt.copy_texture_region(dev, cmd, TextureCopyLocation.footprint(rb_st, st_lay[0].footprint), 0u32, 0u32, 0u32, TextureCopyLocation.subresource(ds_id, 1u32), .None)?
+        rt.copy_buffer_region(dev, cmd, rb_ub, 0u64, uav_buf, 0u64, 32u64)?
+        rt.copy_texture_region(dev, cmd, TextureCopyLocation.footprint(rb_ut, ut_lay[0].footprint), 0u32, 0u32, 0u32, TextureCopyLocation.subresource(uav_tex, 0u32), .None)?
+        rt.close_command_list(dev, cmd)?
+        rt.execute_command_lists(mut dev, q, [cmd])?
+        rt.queue_wait_idle(dev, q)?
+
+        let rt_bytes = zero_bytes(rt_tot)
+        try { dev.read_buffer(rb_rt, 0u64, mut rt_bytes)? } catch { e => fail CmdError.from_resource(e) }
+        assert pixel_at(rt_bytes.view_of(), rt_lay[0].footprint.row_pitch, 0u32, 0u32) == (0u8, 255u8, 0u8, 255u8)
+        assert pixel_at(rt_bytes.view_of(), rt_lay[0].footprint.row_pitch, 1u32, 1u32) == (255u8, 0u8, 0u8, 255u8)
+        assert pixel_at(rt_bytes.view_of(), rt_lay[0].footprint.row_pitch, 2u32, 2u32) == (255u8, 0u8, 0u8, 255u8)
+        assert pixel_at(rt_bytes.view_of(), rt_lay[0].footprint.row_pitch, 3u32, 3u32) == (0u8, 255u8, 0u8, 255u8)
+
+        let st_bytes = zero_bytes(st_tot)
+        try { dev.read_buffer(rb_st, 0u64, mut st_bytes)? } catch { e => fail CmdError.from_resource(e) }
+        let sp = st_lay[0].footprint.row_pitch.to_u64()
+        assert st_bytes[0] == 0u8 && st_bytes[sp + 1u64] == 0x7Au8 && st_bytes[2u64 * sp + 2u64] == 0x7Au8 && st_bytes[3u64 * sp + 3u64] == 0u8
+
+        let ub_words = read_u32_vec(dev, rb_ub, 8u64)?
+        assert ub_words[0] == 0x1111_1111u32 && ub_words[1] == 0x1111_1111u32
+        assert ub_words[2] == 0xDEAD_BEEFu32 && ub_words[3] == 0xDEAD_BEEFu32 && ub_words[4] == 0xDEAD_BEEFu32
+        assert ub_words[5] == 0x1111_1111u32 && ub_words[7] == 0x1111_1111u32
+
+        let ut_bytes = zero_bytes(ut_tot)
+        try { dev.read_buffer(rb_ut, 0u64, mut ut_bytes)? } catch { e => fail CmdError.from_resource(e) }
+        let upitch = ut_lay[0].footprint.row_pitch.to_u64()
+        assert std.bytes.load_u32_le(ut_bytes.view_of(), 0u64) == 0x1234u32
+        assert std.bytes.load_u32_le(ut_bytes.view_of(), upitch + 4u64) == 0xCAFEu32
+        assert std.bytes.load_u32_le(ut_bytes.view_of(), 2u64 * upitch + 8u64) == 0xCAFEu32
+        assert std.bytes.load_u32_le(ut_bytes.view_of(), 3u64 * upitch + 12u64) == 0x1234u32
+
+        // Fatal InvalidArg (unaligned predication) still poisons Close().
+        rt.reset_command_list(dev, cmd, a, .None)?
+        assert (try rt.set_predication(dev, cmd, .Some(pred_zero), 3u64, PREDICATION_OP_EQUAL_ZERO)) is .Err(.InvalidArg { .. })
+        assert (try rt.close_command_list(dev, cmd)) is .Err(.InvalidArg { .. })
+        assert rt.cmdlist_info(cmd)?.status == .Failed
     }
 }

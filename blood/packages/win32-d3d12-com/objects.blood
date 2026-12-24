@@ -60,6 +60,31 @@ pub fn queue_execute_command_lists(
     if n > MAX_CMDLIST_BATCH || guest_array_ok(lists_va, n, 8).is_none() {
         return
     }
+    if n <= 16 {
+        let small: [d3d12_cmdlist.CmdListId; 16] = [d3d12_cmdlist.CmdListId.null(); 16]
+        for i in 0u64..n {
+            let .Some(ea) = checked_elem_addr(lists_va, i, 8) else { return }
+            let p = port_guest_mem.GuestMemSys.rd_u64(ea)
+            let .Some(h) = st.resolve_handle(p) else { return }
+            let cl_opt: Option<CmdListData> = match st.slots[h.index().to_u64()].entry {
+                .Some(e) => match e.payload {
+                    .CmdList(cl) => .Some(cl)
+                    _ => .None
+                }
+                .None => .None
+            }
+            let .Some(cl) = cl_opt else { return }
+            if cl.failed || cl.is_open {
+                return
+            }
+            small[i] = cl.id
+        }
+        let .Some(be) = take_backend(mut st) else { return }
+        let res = try be.cmd.execute_command_lists(mut be.dev, q.id, small[0u64..n])
+        put_backend(mut st, move be)
+        record_cmd_void(mut st, res)
+        return
+    }
     let ids: Vec<d3d12_cmdlist.CmdListId> = Vec.with_capacity(n)
     for i in 0u64..n {
         let .Some(ea) = checked_elem_addr(lists_va, i, 8) else { return }

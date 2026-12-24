@@ -983,3 +983,119 @@ test "raw descriptor decoders texture view dimensions and device removal" {
         }
     }
 }
+
+test "descriptor binary search resolve zero-uav and nonzero-uav copies" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+        let inc = get_descriptor_handle_increment_size(DESC_HEAP_TYPE_CBV_SRV_UAV)?
+
+        // Create 12 descriptor heaps (alternating CPU-only and shader-visible).
+        let heaps: Vec<DescHeapId> = []
+        let cpu_bases: Vec<CpuDescriptorHandle> = []
+        let gpu_bases: Vec<Option<GpuDescriptorHandle>> = []
+        for i in 0u32..12u32 {
+            let sv = (i & 1u32) == 1u32
+            let hid = dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: DESC_HEAP_TYPE_CBV_SRV_UAV
+                num_descriptors: 8u32
+                flags: if sv { DESC_HEAP_FLAG_SHADER_VISIBLE } else { 0u32 }
+            }, "bs-heap")?
+            let h = dev.get_desc_heap(hid)?
+            heaps.push(hid)
+            cpu_bases.push(h.cpu_descriptor_handle_for_heap_start())
+            if sv {
+                gpu_bases.push(.Some(h.gpu_descriptor_handle_for_heap_start()))
+            } else {
+                gpu_bases.push(.None)
+            }
+        }
+        for i in 0u64..12u64 {
+            assert dev.resolve_cpu_descriptor_handle(cpu_bases[i]) == .Some((heaps[i], 0u32))
+            assert dev.resolve_cpu_descriptor_handle(cpu_bases[i].offset(7u32, inc)?) == .Some((heaps[i], 7u32))
+            assert dev.resolve_cpu_descriptor_handle(CpuDescriptorHandle { ptr: cpu_bases[i].ptr + 1u64 }).is_none()
+            if gpu_bases[i] is .Some(gb) {
+                assert dev.resolve_gpu_descriptor_handle(gb) == .Some((heaps[i], 0u32))
+                assert dev.resolve_gpu_descriptor_handle(gb.offset(5u32, inc)?) == .Some((heaps[i], 5u32))
+                assert dev.resolve_gpu_descriptor_handle(GpuDescriptorHandle { ptr: gb.ptr + 3u64 }).is_none()
+            }
+        }
+
+        // Destroy first, middle, and last heaps; verify lookup removes only destroyed ones.
+        dev.destroy_descriptor_heap(heaps[0])?
+        dev.destroy_descriptor_heap(heaps[5])?
+        dev.destroy_descriptor_heap(heaps[11])?
+        assert dev.resolve_cpu_descriptor_handle(cpu_bases[0]).is_none()
+        assert dev.resolve_cpu_descriptor_handle(cpu_bases[5]).is_none()
+        if gpu_bases[5] is .Some(gb5) {
+            assert dev.resolve_gpu_descriptor_handle(gb5).is_none()
+        }
+        assert dev.resolve_cpu_descriptor_handle(cpu_bases[11]).is_none()
+        assert dev.resolve_cpu_descriptor_handle(cpu_bases[1]) == .Some((heaps[1], 0u32))
+        assert dev.resolve_cpu_descriptor_handle(cpu_bases[6]) == .Some((heaps[6], 0u32))
+        assert dev.resolve_cpu_descriptor_handle(cpu_bases[10]) == .Some((heaps[10], 0u32))
+
+        // CpuHeapSpan cache resolves multiple offsets in the same heap without re-searching.
+        let (span, idx0) = dev.resolve_cpu_heap_span(cpu_bases[2], DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert span.id == heaps[2] && idx0 == 0u32
+        assert span.resolve(cpu_bases[2].offset(4u32, inc)?.ptr) == .Some(4u32)
+        assert span.resolve(cpu_bases[4].ptr).is_none()
+
+        // Zero-UAV copy_descriptors_simple: CPU->CPU, CPU->SV, and overlapping same-heap (fwd & bwd).
+        let src_h = heaps[2]
+        let dst_cpu = heaps[4]
+        let dst_sv = heaps[3]
+        for k in 0u32..4u32 {
+            let va = 0x1000u64 * (k + 1u32).to_u64()
+            dev.create_cbv(.Some(CbvDesc.new(va, 256u32)), cpu_bases[2].offset(k, inc)?)?
+        }
+        assert dev.get_desc_heap(src_h)?.uav_count() == 0u32
+        assert dev.get_desc_heap(dst_cpu)?.uav_count() == 0u32
+        dev.copy_descriptors_simple(4u32, cpu_bases[4], cpu_bases[2], DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        dev.copy_descriptors_simple(4u32, cpu_bases[3], cpu_bases[2], DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        for k in 0u32..4u32 {
+            let want = 0x1000u64 * (k + 1u32).to_u64()
+            assert dev.read_descriptor_entry(cpu_bases[4].offset(k, inc)?)?.gpu_va == want
+            assert dev.read_descriptor_entry(cpu_bases[3].offset(k, inc)?)?.gpu_va == want
+        }
+        // Overlapping backward shift [0..3] -> [1..4] on dst_cpu.
+        dev.copy_descriptors_simple(4u32, cpu_bases[4].offset(1u32, inc)?, cpu_bases[4], DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        for k in 0u32..4u32 {
+            assert dev.read_descriptor_entry(cpu_bases[4].offset(k + 1u32, inc)?)?.gpu_va == 0x1000u64 * (k + 1u32).to_u64()
+        }
+        // Overlapping forward shift [2..5] -> [1..4] on dst_cpu.
+        dev.copy_descriptors_simple(3u32, cpu_bases[4].offset(1u32, inc)?, cpu_bases[4].offset(2u32, inc)?, DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.read_descriptor_entry(cpu_bases[4].offset(1u32, inc)?)?.gpu_va == 0x2000u64
+        assert dev.read_descriptor_entry(cpu_bases[4].offset(2u32, inc)?)?.gpu_va == 0x3000u64
+        assert dev.read_descriptor_entry(cpu_bases[4].offset(3u32, inc)?)?.gpu_va == 0x4000u64
+        assert dev.get_desc_heap(dst_cpu)?.uav_count() == 0u32
+
+        // Non-zero-UAV copy propagates and clears uav_metadata & uav_count accurately.
+        let uav_buf = dev.create_committed_resource(
+            heap_props_default(), HEAP_FLAG_NONE,
+            buffer_desc(256u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            STATE_UNORDERED_ACCESS, .None, "uav-copy-buf",
+        )?
+        dev.create_uav(.Some(uav_buf), .None, .Some(UavDesc {
+            format: 42u32, view_dimension: UAV_DIM_BUFFER, num_elements: 64u32,
+        }), cpu_bases[2].offset(0u32, inc)?)?
+        assert dev.get_desc_heap(src_h)?.uav_count() == 1u32
+        dev.copy_descriptors_simple(2u32, cpu_bases[3], cpu_bases[2], DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.get_desc_heap(dst_sv)?.uav_count() == 1u32
+        assert dev.get_desc_heap(dst_sv)?.uav_metadata(0u32).is_some()
+        assert dev.get_desc_heap(dst_sv)?.uav_metadata(1u32).is_none()
+        // Same-heap overlapping copy moves UAV metadata from 0 -> 1 on src_h.
+        dev.copy_descriptors_simple(1u32, cpu_bases[2].offset(1u32, inc)?, cpu_bases[2], DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.get_desc_heap(src_h)?.uav_count() == 2u32
+        // Overwrite slot 0 on dst_sv from zero-UAV heap dst_cpu -> drops uav_count back to 0.
+        dev.copy_descriptors_simple(1u32, cpu_bases[3], cpu_bases[4], DESC_HEAP_TYPE_CBV_SRV_UAV)?
+        assert dev.get_desc_heap(dst_sv)?.uav_count() == 0u32
+        assert dev.get_desc_heap(dst_sv)?.uav_metadata(0u32).is_none()
+
+        // Headless swapchain rejects adopt_pending_drawable.
+        let sc = dev.create_swapchain(.None, SwapchainDesc { width: 16, height: 16, format: 28, buffer_count: 2 })?
+        let fake_ad = AcquiredDrawable { drawable: port_metal4.Drawable.null(), texture: port_metal4.Texture.null() }
+        assert (try dev.swapchain_adopt_pending_drawable(sc, fake_ad)) is .Err(.InvalidCall { .. })
+        dev.destroy_swapchain(sc)?
+    }
+}

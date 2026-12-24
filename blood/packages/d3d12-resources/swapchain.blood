@@ -256,6 +256,20 @@ pub fn Swapchain.acquire_next_drawable(mut sc: Swapchain) -> Option<AcquiredDraw
     .Some(ad)
 }
 
+/// Adopt a `CAMetalDrawable` acquired outside the device lock (e.g. via
+/// `prepare_present_blit` -> unlocked `next_drawable` -> `finish_present_blit`).
+/// Fails with `WasStillDrawing` if a drawable is already pending or `InvalidCall`
+/// if `sc` is headless; on failure the caller remains responsible for releasing `ad`.
+pub fn Swapchain.adopt_pending_drawable(mut sc: Swapchain, ad: AcquiredDrawable) fails { D3d12Error } {
+    if sc.pending_drawable.is_some() {
+        fail .WasStillDrawing { message: "a swapchain drawable is already acquired; present or discard it first" }
+    }
+    if sc.layer.is_none() {
+        fail .InvalidCall { message: "cannot adopt a drawable onto a headless swapchain" }
+    }
+    sc.pending_drawable = .Some(ad)
+}
+
 /// Release a previously acquired drawable without presenting it.
 pub fn Swapchain.discard_pending_drawable(mut sc: Swapchain) needs { port_metal4.Metal4Ffi } {
     if std.mem.replace(mut sc.pending_drawable, .None) is .Some(ad) {

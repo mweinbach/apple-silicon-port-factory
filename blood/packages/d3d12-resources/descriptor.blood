@@ -28,7 +28,7 @@ pub const TARGET_DESCRIPTOR_SIZE: u32 = 32
 /// D3D12 maximum number of descriptors in a shader-visible sampler heap.
 pub const MAX_SHADER_VISIBLE_SAMPLERS: u32 = 2048
 
-priv const ZERO_CHUNK_BYTES: u64 = 4096
+priv const COPY_CHUNK_BYTES: u64 = 4096
 
 /// Return the descriptor stride in bytes for `heap_type`, or `E_INVALIDARG`.
 pub fn descriptor_increment_size(heap_type: u32) -> u32 fails { D3d12Error } {
@@ -94,15 +94,37 @@ pub struct DescriptorHeap {
     priv gpu_buf: Option<port_metal4.Buffer>
     priv host_bytes: Vec<u8>
     priv uav_meta: Map<u32, (ResourceId, Option<UavDesc>)>
+    priv uav_count: u32
 }
 
-priv fn zero_fill_mtl_buffer(buf: port_metal4.Buffer, total: u64) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
-    let zeros: [u8; 4096] = [0; 4096]
-    let off: u64 = 0
-    while off < total {
-        let n = std.num.min(total - off, ZERO_CHUNK_BYTES)
-        try { buf.write(off, zeros[0..n])? } catch { e => fail err_from_metal(e) }
-        off += n
+priv fn zero_fill_mtl_buffer(cpu_base: u64, total: u64) needs { port_guest_mem.GuestMemSys } {
+    if total > 0 && cpu_base != 0 {
+        port_guest_mem.GuestMemSys.zero(cpu_base, total)
+    }
+}
+
+fn copy_host_bytes_overlap(mut bytes: Vec<u8>, dst_off: u64, src_off: u64, len: u64) {
+    if len == 0 || dst_off == src_off { return }
+    let scratch: [u8; 4096] = [0; 4096]
+    if dst_off < src_off || dst_off >= src_off + len {
+        let done: u64 = 0
+        while done < len {
+            let n = std.num.min(len - done, COPY_CHUNK_BYTES)
+            let _ = std.slice.copy_bytes(mut scratch[0..n], bytes.view_of()[src_off + done..src_off + done + n])
+            let dst_v = bytes.view_of_mut()
+            let _ = std.slice.copy_bytes(mut dst_v[dst_off + done..dst_off + done + n], scratch[0..n])
+            done += n
+        }
+    } else {
+        let rem: u64 = len
+        while rem > 0 {
+            let n = std.num.min(rem, COPY_CHUNK_BYTES)
+            let off = rem - n
+            let _ = std.slice.copy_bytes(mut scratch[0..n], bytes.view_of()[src_off + off..src_off + off + n])
+            let dst_v = bytes.view_of_mut()
+            let _ = std.slice.copy_bytes(mut dst_v[dst_off + off..dst_off + off + n], scratch[0..n])
+            rem = off
+        }
     }
 }
 
@@ -117,7 +139,7 @@ fn DescriptorHeap.new(
     desc: d3d12_types.DescriptorHeapDesc,
     next_cpu_base: u64,
     label: str,
-) -> (DescriptorHeap, u64) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+) -> (DescriptorHeap, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { D3d12Error } {
     if desc.node_mask > 1 {
         fail .InvalidArg { message: "descriptor heap node_mask must be 0 or 1" }
     }
@@ -144,10 +166,6 @@ fn DescriptorHeap.new(
         let buf = try { port_metal4.Buffer.new(dev, byte_len, opts, label)? } catch {
             e => fail err_from_metal_alloc(e)
         }
-        if (try zero_fill_mtl_buffer(buf, byte_len)) is .Err(e) {
-            port_metal4.release(buf.handle())
-            fail e
-        }
         let cpu_base = buf.contents()
         let gpu_base = buf.gpu_address()
         let gpu_bytes = buf.length()
@@ -155,6 +173,7 @@ fn DescriptorHeap.new(
             port_metal4.release(buf.handle())
             fail .Failed { message: "shader-visible descriptor heap buffer returned null contents or gpuAddress" }
         }
+        zero_fill_mtl_buffer(cpu_base, byte_len)
         let heap = DescriptorHeap {
             kind: desc.heap_type
             count: desc.num_descriptors
@@ -167,6 +186,7 @@ fn DescriptorHeap.new(
             gpu_buf: .Some(buf)
             host_bytes: []
             uav_meta: Map.new()
+            uav_count: 0u32
         }
         return (heap, next_cpu_base)
     }
@@ -186,6 +206,7 @@ fn DescriptorHeap.new(
         gpu_buf: .None
         host_bytes: make_zero_vec(byte_len)
         uav_meta: Map.new()
+        uav_count: 0u32
     }
     (heap, updated_next)
 }
@@ -196,6 +217,7 @@ pub fn DescriptorHeap.increment_size(h: DescriptorHeap) -> u32 { h.increment_siz
 pub fn DescriptorHeap.byte_len(h: DescriptorHeap) -> u64 { h.byte_len }
 pub fn DescriptorHeap.is_shader_visible(h: DescriptorHeap) -> bool { h.shader_visible }
 pub fn DescriptorHeap.mtl_buffer(h: DescriptorHeap) -> Option<port_metal4.Buffer> { h.gpu_buf }
+pub fn DescriptorHeap.uav_count(h: DescriptorHeap) -> u32 { h.uav_count }
 
 /// `ID3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart`.
 pub fn DescriptorHeap.cpu_descriptor_handle_for_heap_start(h: DescriptorHeap) -> CpuDescriptorHandle {
@@ -228,6 +250,7 @@ pub fn DescriptorHeap.gpu_handle(h: DescriptorHeap, index: u32) -> GpuDescriptor
 
 /// Look up tracked `(ResourceId, Option<UavDesc>)` metadata for `index` (used for `ClearUnorderedAccessView*`).
 pub fn DescriptorHeap.uav_metadata(h: DescriptorHeap, index: u32) -> Option<(ResourceId, Option<UavDesc>)> {
+    if h.uav_count == 0u32 { return .None }
     h.uav_meta.lookup(index)
 }
 
@@ -261,9 +284,8 @@ fn DescriptorHeap.write_raw_range(mut h: DescriptorHeap, offset: u64, src: [u8])
             try { buf.write(start, src)? } catch { e => fail err_from_metal(e) }
         }
         .None => {
-            for i in 0u64..src.len() {
-                h.host_bytes[start + i] = src[i]
-            }
+            let dst_v = h.host_bytes.view_of_mut()
+            let _ = std.slice.copy_bytes(mut dst_v[start..start + src.len()], src)
         }
     }
 }

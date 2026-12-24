@@ -465,6 +465,127 @@ pub struct BufferVaEntry {
 }
 
 @derive(Copy, Eq)
+priv struct DescHeapRange {
+    base: u64
+    end: u64
+    id: DescHeapId
+    kind: u32
+    increment_size: u32
+}
+
+/// Cached CPU-address span for a live `DescriptorHeap` (32 bytes, `Copy`),
+/// enabling O(1) slot resolution across contiguous `CopyDescriptors` ranges.
+@derive(Copy, Eq, Hash, Show)
+pub struct CpuHeapSpan {
+    pub id: DescHeapId
+    pub cpu_base: u64
+    pub byte_len: u64
+    pub kind: u32
+    pub increment_size: u32
+}
+
+pub fn CpuHeapSpan.empty() -> CpuHeapSpan {
+    CpuHeapSpan { id: DescHeapId.null(), cpu_base: 0, byte_len: 0, kind: 0, increment_size: 0 }
+}
+
+/// Resolve `ptr` against a previously cached `CpuHeapSpan`, returning `.None`
+/// if `ptr` lies outside `[cpu_base, cpu_base + byte_len)` or is misaligned.
+pub fn CpuHeapSpan.resolve(s: CpuHeapSpan, ptr: u64) -> Option<u32> {
+    if s.id.is_null() || ptr < s.cpu_base { return .None }
+    let rel = ptr - s.cpu_base
+    if rel >= s.byte_len { return .None }
+    if s.increment_size == TARGET_DESCRIPTOR_SIZE {
+        if (rel & 31u64) != 0u64 { return .None }
+        .Some((rel >> 5).to_u32())
+    } else if s.increment_size == RESOURCE_DESCRIPTOR_SIZE {
+        if (rel % 24u64) != 0u64 { return .None }
+        .Some((rel / 24u64).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn insert_heap_range(mut ranges: Vec<DescHeapRange>, entry: DescHeapRange) {
+    let lo: u64 = 0
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if ranges[mid].base < entry.base {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    ranges.push(entry)
+    let i: u64 = ranges.len() - 1
+    while i > lo {
+        ranges[i] = ranges[i - 1]
+        i -= 1
+    }
+    ranges[lo] = entry
+}
+
+priv fn remove_heap_range(mut ranges: Vec<DescHeapRange>, base: u64, id: DescHeapId) {
+    let n = ranges.len()
+    if n == 0 { return }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if ranges[mid].base < base {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let idx = lo
+    while idx < n && ranges[idx].base == base {
+        if ranges[idx].id == id {
+            let j = idx
+            while j + 1 < n {
+                ranges[j] = ranges[j + 1]
+                j += 1
+            }
+            let _ = (try ranges.pop()).is_ok()
+            return
+        }
+        idx += 1
+    }
+}
+
+priv fn find_heap_range(ranges: [DescHeapRange], addr: u64) -> Option<DescHeapRange> {
+    let n = ranges.len()
+    if n == 0 { return .None }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if ranges[mid].base <= addr {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 { return .None }
+    let r = ranges[lo - 1]
+    if addr < r.end { .Some(r) } else { .None }
+}
+
+priv fn checked_descriptor_slot(rel: u64, inc: u32) -> Option<u32> {
+    if inc == TARGET_DESCRIPTOR_SIZE {
+        if (rel & 31u64) != 0u64 { return .None }
+        .Some((rel >> 5).to_u32())
+    } else if inc == RESOURCE_DESCRIPTOR_SIZE {
+        if (rel % 24u64) != 0u64 { return .None }
+        .Some((rel / 24u64).to_u32())
+    } else {
+        let inc_u64 = inc.to_u64()
+        if inc_u64 == 0u64 || (rel % inc_u64) != 0u64 { return .None }
+        .Some((rel / inc_u64).to_u32())
+    }
+}
+
+@derive(Copy, Eq)
 priv struct DeferredHeap {
     mtl: port_metal4.Heap
     alloc_bytes: u64
@@ -492,6 +613,8 @@ pub struct D3d12Device {
     priv resources: Table<Resource>
     priv fences: Table<Fence>
     priv desc_heaps: Table<DescriptorHeap>
+    priv cpu_heap_ranges: Vec<DescHeapRange>
+    priv gpu_heap_ranges: Vec<DescHeapRange>
     priv swapchains: Table<Swapchain>
     priv scalers: Table<SpatialScaler>
     priv samplers: Map<SamplerKey, port_metal4.SamplerState>
@@ -540,6 +663,8 @@ pub fn D3d12Device.from_core(move core: metal_core.device.Device, owns_core: boo
         resources: Table.new()
         fences: Table.new()
         desc_heaps: Table.new()
+        cpu_heap_ranges: []
+        gpu_heap_ranges: []
         swapchains: Table.new()
         scalers: Table.new()
         samplers: Map.new()
@@ -590,6 +715,10 @@ pub fn D3d12Device.destroy(mut dev: D3d12Device) needs { port_metal4.Metal4Ffi, 
         }
     }
     dev.live_desc_heap_bytes = 0
+    let empty_cpu_hr: Vec<DescHeapRange> = []
+    dev.cpu_heap_ranges = empty_cpu_hr
+    let empty_gpu_hr: Vec<DescHeapRange> = []
+    dev.gpu_heap_ranges = empty_gpu_hr
 
     // 4. Device-owned sampler cache.
     let skeys = dev.samplers.keys_view()
@@ -1436,20 +1565,42 @@ pub fn D3d12Device.create_descriptor_heap(
     let gpu_buf = heap.gpu_buf
     let gpu_bytes = heap.gpu_bytes
     let is_sv = heap.shader_visible
+    let cpu_base = heap.cpu_base
+    let gpu_base = heap.gpu_base
+    let byte_len = heap.byte_len
+    let kind = heap.kind
+    let inc = heap.increment_size
     let inserted = try dev.desc_heaps.insert(move heap)
     match inserted {
         .Ok((idx, gen)) => {
+            let hid = DescHeapId.from_parts(idx, gen)
             if !is_sv {
                 dev.next_cpu_heap_base = next_base
             }
+            insert_heap_range(mut dev.cpu_heap_ranges, DescHeapRange {
+                base: cpu_base
+                end: std.u64.saturating_add(cpu_base, byte_len)
+                id: hid
+                kind
+                increment_size: inc
+            })
             if gpu_buf is .Some(b) {
+                if gpu_base != 0 {
+                    insert_heap_range(mut dev.gpu_heap_ranges, DescHeapRange {
+                        base: gpu_base
+                        end: std.u64.saturating_add(gpu_base, byte_len)
+                        id: hid
+                        kind
+                        increment_size: inc
+                    })
+                }
                 dev.live_desc_heap_bytes = std.u64.saturating_add(dev.live_desc_heap_bytes, gpu_bytes)
                 if dev.core is .Some(c) {
                     c.add_resident(b.handle())
                 }
                 dev.descriptor_gen = std.u64.wrapping_add(dev.descriptor_gen, 1)
             }
-            DescHeapId.from_parts(idx, gen)
+            hid
         }
         .Err(e) => {
             if gpu_buf is .Some(b) {
@@ -1465,6 +1616,10 @@ pub fn D3d12Device.destroy_descriptor_heap(mut dev: D3d12Device, id: DescHeapId)
     let _ = dev.require_core()?
     let .Some(h) = dev.desc_heaps.remove(id.index, id.generation) else {
         fail .StaleHandle { kind: "DescHeapId", raw: id.to_raw() }
+    }
+    remove_heap_range(mut dev.cpu_heap_ranges, h.cpu_base, id)
+    if h.shader_visible && h.gpu_base != 0 {
+        remove_heap_range(mut dev.gpu_heap_ranges, h.gpu_base, id)
     }
     if h.gpu_buf is .Some(b) {
         dev.live_desc_heap_bytes = std.u64.saturating_sub(dev.live_desc_heap_bytes, h.gpu_bytes)
@@ -1485,24 +1640,58 @@ priv fn D3d12Device.resolve_cpu_handle(
     if handle.ptr == 0 {
         fail .InvalidPointer { message: "null CPU descriptor handle" }
     }
-    for i in 0u64..dev.desc_heaps.slots.len() {
-        let gen = dev.desc_heaps.slots[i].generation
-        if gen == 0 { continue }
-        if dev.desc_heaps.slots[i].value is .Some(h) {
-            if handle.ptr >= h.cpu_base && handle.ptr - h.cpu_base < h.byte_len {
-                let rel = handle.ptr - h.cpu_base
-                let inc = h.increment_size.to_u64()
-                if rel % inc != 0 {
-                    fail .InvalidArg { message: "CPU descriptor handle is misaligned to increment size $inc" }
-                }
-                if expected_kind is .Some(ek) && h.kind != ek {
-                    fail .InvalidArg { message: "descriptor heap type mismatch (expected $ek, got ${h.kind})" }
-                }
-                return (DescHeapId.from_parts(i.to_u32(), gen), (rel / inc).to_u32())
-            }
-        }
+    let .Some(r) = find_heap_range(dev.cpu_heap_ranges.view_of(), handle.ptr) else {
+        fail .OutOfBounds { message: "CPU descriptor handle does not refer to any live DescriptorHeap slot" }
     }
-    fail .OutOfBounds { message: "CPU descriptor handle does not refer to any live DescriptorHeap slot" }
+    let rel = handle.ptr - r.base
+    let .Some(slot) = checked_descriptor_slot(rel, r.increment_size) else {
+        fail .InvalidArg { message: "CPU descriptor handle is misaligned to increment size ${r.increment_size}" }
+    }
+    if expected_kind is .Some(ek) && r.kind != ek {
+        fail .InvalidArg { message: "descriptor heap type mismatch (expected $ek, got ${r.kind})" }
+    }
+    (r.id, slot)
+}
+
+/// Resolve a CPU descriptor handle to `(DescHeapId, slot_index)` via binary search.
+pub fn D3d12Device.resolve_cpu_descriptor_handle(
+    dev: D3d12Device,
+    handle: CpuDescriptorHandle,
+) -> Option<(DescHeapId, u32)> {
+    if handle.ptr == 0 || dev.destroyed || dev.removed_reason != S_OK { return .None }
+    let .Some(r) = find_heap_range(dev.cpu_heap_ranges.view_of(), handle.ptr) else { return .None }
+    let .Some(slot) = checked_descriptor_slot(handle.ptr - r.base, r.increment_size) else { return .None }
+    .Some((r.id, slot))
+}
+
+/// Resolve `handle` (requiring `heap_type`) and return both the owning
+/// `CpuHeapSpan` (for reuse across contiguous `CopyDescriptors` ranges) and slot index.
+pub fn D3d12Device.resolve_cpu_heap_span(
+    dev: D3d12Device,
+    handle: CpuDescriptorHandle,
+    heap_type: u32,
+) -> (CpuHeapSpan, u32) fails { D3d12Error } {
+    let _ = dev.require_core()?
+    if handle.ptr == 0 {
+        fail .InvalidPointer { message: "null CPU descriptor handle" }
+    }
+    let .Some(r) = find_heap_range(dev.cpu_heap_ranges.view_of(), handle.ptr) else {
+        fail .OutOfBounds { message: "CPU descriptor handle does not refer to any live DescriptorHeap slot" }
+    }
+    let .Some(slot) = checked_descriptor_slot(handle.ptr - r.base, r.increment_size) else {
+        fail .InvalidArg { message: "CPU descriptor handle is misaligned to increment size ${r.increment_size}" }
+    }
+    if r.kind != heap_type {
+        fail .InvalidArg { message: "descriptor heap type mismatch (expected $heap_type, got ${r.kind})" }
+    }
+    let span = CpuHeapSpan {
+        id: r.id
+        cpu_base: r.base
+        byte_len: r.end - r.base
+        kind: r.kind
+        increment_size: r.increment_size
+    }
+    (span, slot)
 }
 
 /// Resolve a shader-visible descriptor heap GPU address to `(DescHeapId, slot_index)`.
@@ -1511,20 +1700,9 @@ pub fn D3d12Device.resolve_gpu_descriptor_handle(
     handle: GpuDescriptorHandle,
 ) -> Option<(DescHeapId, u32)> {
     if handle.ptr == 0 { return .None }
-    for i in 0u64..dev.desc_heaps.slots.len() {
-        let gen = dev.desc_heaps.slots[i].generation
-        if gen == 0 { continue }
-        if dev.desc_heaps.slots[i].value is .Some(h) {
-            if h.shader_visible && h.gpu_base != 0 && handle.ptr >= h.gpu_base && handle.ptr - h.gpu_base < h.byte_len {
-                let rel = handle.ptr - h.gpu_base
-                let inc = h.increment_size.to_u64()
-                if rel % inc == 0 {
-                    return .Some((DescHeapId.from_parts(i.to_u32(), gen), (rel / inc).to_u32()))
-                }
-            }
-        }
-    }
-    .None
+    let .Some(r) = find_heap_range(dev.gpu_heap_ranges.view_of(), handle.ptr) else { return .None }
+    let .Some(slot) = checked_descriptor_slot(handle.ptr - r.base, r.increment_size) else { return .None }
+    .Some((r.id, slot))
 }
 
 /// Read the 24-byte `dxbc_core.DescriptorTableEntry` stored at a `CBV_SRV_UAV` or `SAMPLER` CPU handle.
@@ -1549,22 +1727,29 @@ pub fn D3d12Device.read_target_view(
 // View creation & descriptor copying
 // ---------------------------------------------------------------------------
 
-priv fn D3d12Device.write_table_entry_at(
+priv fn D3d12Device.write_table_entry_resolved(
     mut dev: D3d12Device,
-    dest: CpuDescriptorHandle,
+    hid: DescHeapId,
+    idx: u32,
     expected_kind: u32,
     entry: dxbc_core.DescriptorTableEntry,
     uav_record: Option<(ResourceId, Option<UavDesc>)>,
 ) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
-    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(expected_kind))?
     let heap = dev.take_desc_heap(hid)?
     let sv = heap.shader_visible
     let res = try heap.write_table_entry(idx, entry)
     if res.is_ok() {
         if expected_kind == DESC_HEAP_TYPE_CBV_SRV_UAV {
             match uav_record {
-                .Some(rec) => heap.uav_meta.insert(idx, rec)
-                .None => { let _ = heap.uav_meta.remove(idx) }
+                .Some(rec) => {
+                    heap.uav_meta.insert(idx, rec)
+                    heap.uav_count = heap.uav_meta.len().to_u32()
+                }
+                .None => {
+                    if heap.uav_count != 0u32 && heap.uav_meta.remove(idx).is_some() {
+                        heap.uav_count = heap.uav_meta.len().to_u32()
+                    }
+                }
             }
         }
     }
@@ -1579,13 +1764,23 @@ priv fn D3d12Device.write_table_entry_at(
     }
 }
 
-priv fn D3d12Device.write_target_view_at(
+priv fn D3d12Device.write_table_entry_at(
     mut dev: D3d12Device,
     dest: CpuDescriptorHandle,
     expected_kind: u32,
+    entry: dxbc_core.DescriptorTableEntry,
+    uav_record: Option<(ResourceId, Option<UavDesc>)>,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(expected_kind))?
+    dev.write_table_entry_resolved(hid, idx, expected_kind, entry, uav_record)?
+}
+
+priv fn D3d12Device.write_target_view_resolved(
+    mut dev: D3d12Device,
+    hid: DescHeapId,
+    idx: u32,
     tv: TargetView,
 ) fails { D3d12Error } {
-    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(expected_kind))?
     let heap = dev.take_desc_heap(hid)?
     let res = try heap.write_target_view(idx, tv)
     dev.desc_heaps.put_back(hid.index, move heap)
@@ -1610,14 +1805,14 @@ pub fn D3d12Device.create_srv(
     dest: CpuDescriptorHandle,
 ) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
     // Validate destination handle before allocating any pooled/fallback Metal view.
-    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_CBV_SRV_UAV))?
+    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_CBV_SRV_UAV))?
     let (mtl, family) = {
         let c = dev.require_core()?
         (c.dev, c.apple_gpu_family)
     }
     let .Some(rid) = resource else {
         let entry = encode_null_srv(desc)
-        dev.write_table_entry_at(dest, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .None)?
+        dev.write_table_entry_resolved(hid, idx, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .None)?
         return
     }
     let r = dev.take_resource(rid)?
@@ -1628,7 +1823,7 @@ pub fn D3d12Device.create_srv(
         dev.register_tex_id(new_ids[i], rid)
     }
     let entry = match encoded { .Ok(e) => e, .Err(e) => fail e }
-    dev.write_table_entry_at(dest, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .None)?
+    dev.write_table_entry_resolved(hid, idx, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .None)?
 }
 
 /// `CreateUnorderedAccessView`.
@@ -1639,7 +1834,7 @@ pub fn D3d12Device.create_uav(
     desc: Option<UavDesc>,
     dest: CpuDescriptorHandle,
 ) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
-    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_CBV_SRV_UAV))?
+    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_CBV_SRV_UAV))?
     let (mtl, family) = {
         let c = dev.require_core()?
         (c.dev, c.apple_gpu_family)
@@ -1648,7 +1843,7 @@ pub fn D3d12Device.create_uav(
         if counter_resource.is_some() {
             fail .InvalidArg { message: "UAV counter requires a structured buffer resource" }
         }
-        dev.write_table_entry_at(dest, DESC_HEAP_TYPE_CBV_SRV_UAV, dxbc_core.DescriptorTableEntry.null(), .None)?
+        dev.write_table_entry_resolved(hid, idx, DESC_HEAP_TYPE_CBV_SRV_UAV, dxbc_core.DescriptorTableEntry.null(), .None)?
         return
     }
     let new_ids: Vec<u64> = []
@@ -1691,7 +1886,7 @@ pub fn D3d12Device.create_uav(
             match encoded { .Ok(e) => e, .Err(e) => fail e }
         }
     }
-    dev.write_table_entry_at(dest, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .Some((rid, desc)))?
+    dev.write_table_entry_resolved(hid, idx, DESC_HEAP_TYPE_CBV_SRV_UAV, entry, .Some((rid, desc)))?
 }
 
 /// `CreateRenderTargetView`. Passing `.None` resource writes a null `TargetView`.
@@ -1701,7 +1896,7 @@ pub fn D3d12Device.create_rtv(
     desc: Option<RtvDesc>,
     dest: CpuDescriptorHandle,
 ) fails { D3d12Error } {
-    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_RTV))?
+    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_RTV))?
     let tv = match resource {
         .None => TargetView.null()
         .Some(rid) => {
@@ -1709,7 +1904,7 @@ pub fn D3d12Device.create_rtv(
             encode_rtv(rid, r, desc)?
         }
     }
-    dev.write_target_view_at(dest, DESC_HEAP_TYPE_RTV, tv)?
+    dev.write_target_view_resolved(hid, idx, tv)?
 }
 
 /// `CreateDepthStencilView`. Passing `.None` resource writes a null `TargetView`.
@@ -1719,7 +1914,7 @@ pub fn D3d12Device.create_dsv(
     desc: Option<DsvDesc>,
     dest: CpuDescriptorHandle,
 ) fails { D3d12Error } {
-    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_DSV))?
+    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_DSV))?
     let tv = match resource {
         .None => TargetView.null()
         .Some(rid) => {
@@ -1727,7 +1922,7 @@ pub fn D3d12Device.create_dsv(
             encode_dsv(rid, r, desc)?
         }
     }
-    dev.write_target_view_at(dest, DESC_HEAP_TYPE_DSV, tv)?
+    dev.write_target_view_resolved(hid, idx, tv)?
 }
 
 /// `CreateSampler` backed by `port_metal4.SamplerState.new_v2` and cached per device.
@@ -1736,7 +1931,7 @@ pub fn D3d12Device.create_sampler(
     desc: SamplerDesc,
     dest: CpuDescriptorHandle,
 ) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
-    let _ = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_SAMPLER))?
+    let (hid, idx) = dev.resolve_cpu_handle(dest, .Some(DESC_HEAP_TYPE_SAMPLER))?
     let (mtl, family) = {
         let c = dev.require_core()?
         (c.dev, c.apple_gpu_family)
@@ -1754,24 +1949,23 @@ pub fn D3d12Device.create_sampler(
         }
     }
     let entry = dxbc_core.DescriptorTableEntry.sampler(smp.gpu_resource_id(), desc.mip_lod_bias)
-    dev.write_table_entry_at(dest, DESC_HEAP_TYPE_SAMPLER, entry, .None)?
+    dev.write_table_entry_resolved(hid, idx, DESC_HEAP_TYPE_SAMPLER, entry, .None)?
 }
 
-/// `CopyDescriptorsSimple`: copy `num_descriptors` contiguous descriptors from a
-/// non-shader-visible source heap into a destination heap of the same `heap_type`.
-/// Handles overlapping ranges inside the same CPU-only heap safely.
-pub fn D3d12Device.copy_descriptors_simple(
+/// Copy `num_descriptors` contiguous descriptors between pre-resolved
+/// `(src_id, src_idx)` and `(dst_id, dst_idx)` heap slots without allocating a
+/// bounce buffer, and skipping `uav_meta` tracking when both heaps have zero UAVs.
+pub fn D3d12Device.copy_descriptors_by_id(
     mut dev: D3d12Device,
     num_descriptors: u32,
-    dest_start: CpuDescriptorHandle,
-    src_start: CpuDescriptorHandle,
+    dst_id: DescHeapId,
+    dst_idx: u32,
+    src_id: DescHeapId,
+    src_idx: u32,
     heap_type: u32,
 ) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
-    let _ = dev.require_core()?
     let inc = descriptor_increment_size(heap_type)?
     if num_descriptors == 0 { return }
-    let (dst_id, dst_idx) = dev.resolve_cpu_handle(dest_start, .Some(heap_type))?
-    let (src_id, src_idx) = dev.resolve_cpu_handle(src_start, .Some(heap_type))?
     let count = num_descriptors.to_u64()
     let byte_len = count * inc.to_u64()
     let dst_off = dst_idx.to_u64() * inc.to_u64()
@@ -1780,25 +1974,36 @@ pub fn D3d12Device.copy_descriptors_simple(
     if dst_id == src_id {
         let h = dev.take_desc_heap(dst_id)?
         let res = try {
+            if h.kind != heap_type {
+                fail .InvalidArg { message: "descriptor heap type mismatch (expected $heap_type, got ${h.kind})" }
+            }
             if h.shader_visible {
                 fail .InvalidArg { message: "CopyDescriptorsSimple source heap must not be shader-visible" }
             }
             if src_idx.to_u64() + count > h.count.to_u64() || dst_idx.to_u64() + count > h.count.to_u64() {
                 fail .OutOfBounds { message: "CopyDescriptorsSimple range exceeds descriptor heap bounds" }
             }
-            let tmp = h.read_raw_range(src_off, byte_len)?
-            h.write_raw_range(dst_off, tmp)?
-            if heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
-                let saved: Vec<Option<(ResourceId, Option<UavDesc>)>> = Vec.with_capacity(count)
-                for k in 0u32..num_descriptors {
-                    saved.push(h.uav_meta.lookup(src_idx + k))
-                }
-                for k in 0u32..num_descriptors {
-                    match saved[k.to_u64()] {
-                        .Some(rec) => h.uav_meta.insert(dst_idx + k, rec)
-                        .None => { let _ = h.uav_meta.remove(dst_idx + k) }
+            copy_host_bytes_overlap(mut h.host_bytes, dst_off, src_off, byte_len)
+            if heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV && h.uav_count != 0u32 && src_idx != dst_idx {
+                if dst_idx < src_idx {
+                    for k in 0u32..num_descriptors {
+                        match h.uav_meta.lookup(src_idx + k) {
+                            .Some(rec) => h.uav_meta.insert(dst_idx + k, rec)
+                            .None => { let _ = h.uav_meta.remove(dst_idx + k) }
+                        }
+                    }
+                } else {
+                    let rem = num_descriptors
+                    while rem > 0u32 {
+                        let k = rem - 1u32
+                        match h.uav_meta.lookup(src_idx + k) {
+                            .Some(rec) => h.uav_meta.insert(dst_idx + k, rec)
+                            .None => { let _ = h.uav_meta.remove(dst_idx + k) }
+                        }
+                        rem = k
                     }
                 }
+                h.uav_count = h.uav_meta.len().to_u32()
             }
         }
         dev.desc_heaps.put_back(dst_id.index, move h)
@@ -1816,6 +2021,9 @@ pub fn D3d12Device.copy_descriptors_simple(
     }
     let dst_sv = dst_h.shader_visible
     let res = try {
+        if src_h.kind != heap_type || dst_h.kind != heap_type {
+            fail .InvalidArg { message: "descriptor heap type mismatch in CopyDescriptorsSimple" }
+        }
         if src_h.shader_visible {
             fail .InvalidArg { message: "CopyDescriptorsSimple source heap must not be shader-visible" }
         }
@@ -1825,15 +2033,31 @@ pub fn D3d12Device.copy_descriptors_simple(
         if dst_idx.to_u64() + count > dst_h.count.to_u64() {
             fail .OutOfBounds { message: "CopyDescriptorsSimple destination range exceeds heap bounds" }
         }
-        let tmp = src_h.read_raw_range(src_off, byte_len)?
-        dst_h.write_raw_range(dst_off, tmp)?
-        if heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV {
-            for k in 0u32..num_descriptors {
-                match src_h.uav_meta.lookup(src_idx + k) {
-                    .Some(rec) => dst_h.uav_meta.insert(dst_idx + k, rec)
-                    .None => { let _ = dst_h.uav_meta.remove(dst_idx + k) }
+        let src_slice = src_h.host_bytes.view_of()[src_off..src_off + byte_len]
+        match dst_h.gpu_buf {
+            .Some(buf) => {
+                try { buf.write(dst_off, src_slice)? } catch { e => fail err_from_metal(e) }
+            }
+            .None => {
+                let dst_v = dst_h.host_bytes.view_of_mut()
+                let _ = std.slice.copy_bytes(mut dst_v[dst_off..dst_off + byte_len], src_slice)
+            }
+        }
+        if heap_type == DESC_HEAP_TYPE_CBV_SRV_UAV && (src_h.uav_count != 0u32 || dst_h.uav_count != 0u32) {
+            if src_h.uav_count == 0u32 {
+                for k in 0u32..num_descriptors {
+                    let _ = dst_h.uav_meta.remove(dst_idx + k)
+                    if dst_h.uav_meta.is_empty() { break }
+                }
+            } else {
+                for k in 0u32..num_descriptors {
+                    match src_h.uav_meta.lookup(src_idx + k) {
+                        .Some(rec) => dst_h.uav_meta.insert(dst_idx + k, rec)
+                        .None => { let _ = dst_h.uav_meta.remove(dst_idx + k) }
+                    }
                 }
             }
+            dst_h.uav_count = dst_h.uav_meta.len().to_u32()
         }
     }
     dev.desc_heaps.put_back(src_id.index, move src_h)
@@ -1846,6 +2070,24 @@ pub fn D3d12Device.copy_descriptors_simple(
         }
         .Err(e) => fail e
     }
+}
+
+/// `CopyDescriptorsSimple`: copy `num_descriptors` contiguous descriptors from a
+/// non-shader-visible source heap into a destination heap of the same `heap_type`.
+/// Handles overlapping ranges inside the same CPU-only heap safely.
+pub fn D3d12Device.copy_descriptors_simple(
+    mut dev: D3d12Device,
+    num_descriptors: u32,
+    dest_start: CpuDescriptorHandle,
+    src_start: CpuDescriptorHandle,
+    heap_type: u32,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let _ = dev.require_core()?
+    let _ = descriptor_increment_size(heap_type)?
+    if num_descriptors == 0 { return }
+    let (dst_id, dst_idx) = dev.resolve_cpu_handle(dest_start, .Some(heap_type))?
+    let (src_id, src_idx) = dev.resolve_cpu_handle(src_start, .Some(heap_type))?
+    dev.copy_descriptors_by_id(num_descriptors, dst_id, dst_idx, src_id, src_idx, heap_type)?
 }
 
 // ---------------------------------------------------------------------------
@@ -2114,6 +2356,18 @@ pub fn D3d12Device.swapchain_acquire_next_drawable(
     let out = try sc.acquire_next_drawable()
     dev.swapchains.put_back(id.index, move sc)
     match out { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// Adopt a `CAMetalDrawable` acquired outside the device lock onto swapchain `id`.
+pub fn D3d12Device.swapchain_adopt_pending_drawable(
+    mut dev: D3d12Device,
+    id: SwapchainId,
+    ad: AcquiredDrawable,
+) fails { D3d12Error } {
+    let sc = dev.take_swapchain(id)?
+    let out = try sc.adopt_pending_drawable(ad)
+    dev.swapchains.put_back(id.index, move sc)
+    match out { .Ok(_) => {}, .Err(e) => fail e }
 }
 
 pub fn D3d12Device.swapchain_discard_pending_drawable(

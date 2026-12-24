@@ -615,6 +615,256 @@ fn PresentBlitCache.pipeline_for(
     next_pso
 }
 
+priv const RECT_CLEAR_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct RectClearParams {
+    float4 fval;
+    uint4 uval;
+    int4 ival;
+    float depth;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+struct RectClearOut {
+    float4 pos [[position]];
+};
+vertex RectClearOut rect_clear_vs(
+    uint vid [[vertex_id]],
+    constant RectClearParams &p [[buffer(0)]]) {
+    float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    RectClearOut o;
+    o.pos = float4(pts[vid], p.depth, 1.0);
+    return o;
+}
+fragment float4 rect_clear_fs_f(constant RectClearParams &p [[buffer(0)]]) { return p.fval; }
+fragment uint4 rect_clear_fs_u(constant RectClearParams &p [[buffer(0)]]) { return p.uval; }
+fragment int4 rect_clear_fs_i(constant RectClearParams &p [[buffer(0)]]) { return p.ival; }
+fragment void rect_clear_fs_d() {}
+"""
+
+const RECT_CLEAR_KIND_FLOAT: u32 = 0
+const RECT_CLEAR_KIND_UINT: u32 = 1
+const RECT_CLEAR_KIND_SINT: u32 = 2
+
+struct RectClearCache {
+    initialized: bool
+    compiler: port_metal4.Compiler
+    library: port_metal4.Library
+    color_psos: Map<u64, port_metal4.RenderPipeline>
+    dsv_psos: Map<u32, port_metal4.RenderPipeline>
+    dss_depth: port_metal4.DepthStencilState
+    dss_stencil: port_metal4.DepthStencilState
+    dss_depth_stencil: port_metal4.DepthStencilState
+    arg_table: port_metal4.ArgumentTable
+}
+
+fn RectClearCache.empty() -> RectClearCache {
+    RectClearCache {
+        initialized: false
+        compiler: port_metal4.Compiler.null()
+        library: port_metal4.Library.null()
+        color_psos: Map.new()
+        dsv_psos: Map.new()
+        dss_depth: port_metal4.DepthStencilState.null()
+        dss_stencil: port_metal4.DepthStencilState.null()
+        dss_depth_stencil: port_metal4.DepthStencilState.null()
+        arg_table: port_metal4.ArgumentTable.null()
+    }
+}
+
+fn RectClearCache.release(mut c: RectClearCache) needs { port_metal4.Metal4Ffi } {
+    let ckeys = c.color_psos.keys_view()
+    for i in 0u64..ckeys.len() {
+        if c.color_psos.lookup(ckeys[i]) is .Some(p) {
+            port_metal4.release(p.handle())
+        }
+    }
+    c.color_psos = Map.new()
+    let dkeys = c.dsv_psos.keys_view()
+    for i in 0u64..dkeys.len() {
+        if c.dsv_psos.lookup(dkeys[i]) is .Some(p) {
+            port_metal4.release(p.handle())
+        }
+    }
+    c.dsv_psos = Map.new()
+    if !c.dss_depth.is_null() {
+        port_metal4.release(c.dss_depth.handle())
+        c.dss_depth = port_metal4.DepthStencilState.null()
+    }
+    if !c.dss_stencil.is_null() {
+        port_metal4.release(c.dss_stencil.handle())
+        c.dss_stencil = port_metal4.DepthStencilState.null()
+    }
+    if !c.dss_depth_stencil.is_null() {
+        port_metal4.release(c.dss_depth_stencil.handle())
+        c.dss_depth_stencil = port_metal4.DepthStencilState.null()
+    }
+    if !c.arg_table.is_null() {
+        port_metal4.release(c.arg_table.handle())
+        c.arg_table = port_metal4.ArgumentTable.null()
+    }
+    if !c.initialized { return }
+    c.initialized = false
+    port_metal4.release(c.library.handle())
+    port_metal4.release(c.compiler.handle())
+    c.library = port_metal4.Library.null()
+    c.compiler = port_metal4.Compiler.null()
+}
+
+fn RectClearCache.ensure_init(
+    mut c: RectClearCache,
+    mtl: port_metal4.Device,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if c.initialized { return }
+    let comp = try { port_metal4.Compiler.new(mtl)? } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(comp.handle())
+    let lib = try {
+        comp.library_from_source(
+            "d3d12-rect-clear",
+            RECT_CLEAR_MSL,
+            port_metal4.LANG_VERSION_DEFAULT,
+            port_metal4.MATH_MODE_SAFE,
+            false,
+        )?
+    } catch { e => fail err_from_metal(e) }
+    errdefer port_metal4.release(lib.handle())
+    let tflags = port_metal4.ArgumentTableFlags { init_bindings: true, support_attr_strides: false }
+    let tbl = try {
+        port_metal4.ArgumentTable.new_v2(mtl, 1u32, 0u32, 0u32, tflags, "d3d12-rect-clear-arg-table")?
+    } catch { e => fail err_from_metal_alloc(e) }
+    c.compiler = comp
+    c.library = lib
+    c.arg_table = tbl
+    c.initialized = true
+}
+
+fn RectClearCache.color_pipeline(
+    mut c: RectClearCache,
+    mtl: port_metal4.Device,
+    mtl_format: u32,
+    sample_count: u32,
+    num_kind: u32,
+) -> (port_metal4.RenderPipeline, port_metal4.ArgumentTable) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    c.ensure_init(mtl)?
+    let sc = std.num.max(sample_count, 1u32)
+    let key = (num_kind.to_u64() << 40) | (sc.to_u64() << 32) | mtl_format.to_u64()
+    if c.color_psos.lookup(key) is .Some(existing) {
+        return (existing, c.arg_table)
+    }
+    let fs_name = match num_kind {
+        RECT_CLEAR_KIND_UINT => "rect_clear_fs_u"
+        RECT_CLEAR_KIND_SINT => "rect_clear_fs_i"
+        _ => "rect_clear_fs_f"
+    }
+    let pso = try {
+        port_metal4.RenderPipeline.new(
+            c.compiler,
+            port_metal4.Archive.null(),
+            port_metal4.PipelineSerializer.null(),
+            c.library,
+            "rect_clear_vs",
+            c.library,
+            fs_name,
+            [],
+            [],
+            [port_metal4.ColorAttachmentDesc.opaque(mtl_format)],
+            0u32,
+            port_metal4.TOPOLOGY_TRIANGLE,
+            sc,
+            "d3d12-rect-clear-color-pso",
+        )?
+    } catch { e => fail err_from_metal(e) }
+    c.color_psos.insert(key, pso)
+    (pso, c.arg_table)
+}
+
+fn RectClearCache.dsv_pipeline(
+    mut c: RectClearCache,
+    mtl: port_metal4.Device,
+    sample_count: u32,
+    clear_flags: u32,
+) -> (port_metal4.RenderPipeline, port_metal4.DepthStencilState, port_metal4.ArgumentTable) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let clear_depth = (clear_flags & CLEAR_FLAG_DEPTH) != 0u32
+    let clear_stencil = (clear_flags & CLEAR_FLAG_STENCIL) != 0u32
+    c.ensure_init(mtl)?
+    let sc = std.num.max(sample_count, 1u32)
+    let pso = match c.dsv_psos.lookup(sc) {
+        .Some(existing) => existing
+        .None => {
+            let created = try {
+                port_metal4.RenderPipeline.new(
+                    c.compiler,
+                    port_metal4.Archive.null(),
+                    port_metal4.PipelineSerializer.null(),
+                    c.library,
+                    "rect_clear_vs",
+                    c.library,
+                    "rect_clear_fs_d",
+                    [],
+                    [],
+                    [],
+                    0u32,
+                    port_metal4.TOPOLOGY_TRIANGLE,
+                    sc,
+                    "d3d12-rect-clear-dsv-pso",
+                )?
+            } catch { e => fail err_from_metal(e) }
+            c.dsv_psos.insert(sc, created)
+            created
+        }
+    }
+    let replace_stencil = port_metal4.StencilDesc {
+        compare_fn: port_metal4.COMPARE_ALWAYS
+        stencil_fail_op: port_metal4.STENCIL_OP_REPLACE
+        depth_fail_op: port_metal4.STENCIL_OP_REPLACE
+        depth_stencil_pass_op: port_metal4.STENCIL_OP_REPLACE
+        read_mask: 0xFFu32
+        write_mask: 0xFFu32
+    }
+    let dss = if clear_depth && clear_stencil {
+        if c.dss_depth_stencil.is_null() {
+            let desc = port_metal4.DepthStencilDesc {
+                depth_compare_fn: port_metal4.COMPARE_ALWAYS
+                depth_write_enable: 1u32
+                has_front_stencil: 1u32
+                has_back_stencil: 1u32
+                front: replace_stencil
+                back: replace_stencil
+            }
+            c.dss_depth_stencil = try {
+                port_metal4.DepthStencilState.new(mtl, desc, "d3d12-rect-clear-dss-ds")?
+            } catch { e => fail err_from_metal(e) }
+        }
+        c.dss_depth_stencil
+    } else if clear_depth {
+        if c.dss_depth.is_null() {
+            let desc = port_metal4.DepthStencilDesc.depth_only(port_metal4.COMPARE_ALWAYS, true)
+            c.dss_depth = try {
+                port_metal4.DepthStencilState.new(mtl, desc, "d3d12-rect-clear-dss-d")?
+            } catch { e => fail err_from_metal(e) }
+        }
+        c.dss_depth
+    } else {
+        if c.dss_stencil.is_null() {
+            let desc = port_metal4.DepthStencilDesc {
+                depth_compare_fn: port_metal4.COMPARE_ALWAYS
+                depth_write_enable: 0u32
+                has_front_stencil: 1u32
+                has_back_stencil: 1u32
+                front: replace_stencil
+                back: replace_stencil
+            }
+            c.dss_stencil = try {
+                port_metal4.DepthStencilState.new(mtl, desc, "d3d12-rect-clear-dss-s")?
+            } catch { e => fail err_from_metal(e) }
+        }
+        c.dss_stencil
+    }
+    (pso, dss, c.arg_table)
+}
+
 // ---------------------------------------------------------------------------
 // CmdRuntime
 // ---------------------------------------------------------------------------
@@ -666,6 +916,7 @@ pub struct CmdRuntime {
     priv cmdlists: SlotTable<GraphicsCommandList>
     priv clear_cache: ClearPipelineCache
     priv present_cache: PresentBlitCache
+    priv rect_clear_cache: RectClearCache
 }
 
 /// Construct an empty `CmdRuntime`.
@@ -683,6 +934,7 @@ pub fn CmdRuntime.new() -> CmdRuntime {
         cmdlists: SlotTable.new()
         clear_cache: ClearPipelineCache.empty()
         present_cache: PresentBlitCache.empty()
+        rect_clear_cache: RectClearCache.empty()
     }
 }
 
@@ -892,6 +1144,7 @@ pub fn CmdRuntime.destroy(mut rt: CmdRuntime) needs { port_metal4.Metal4Ffi, por
     }
     rt.clear_cache.release()
     rt.present_cache.release()
+    rt.rect_clear_cache.release()
     if !rt.scratch_residency.is_null() {
         let keys = rt.scratch_refs.keys_view()
         let to_rm: Vec<port_metal4.MtlHandle> = Vec.with_capacity(keys.len())

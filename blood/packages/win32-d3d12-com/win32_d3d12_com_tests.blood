@@ -170,14 +170,14 @@ test "object iids copy struct sizes and vtable counts" {
     assert std.mem.size_of<DescHeapData>() <= 64
     assert std.mem.size_of<BlobData>() <= 64
     assert std.mem.size_of<MaterializedDesc>() <= 64
-    assert std.mem.size_of<VtableAddresses>() == 120
+    assert std.mem.size_of<VtableAddresses>() == 168
     assert iid_id3d12_query_heap().to_string() == "0d9658ae-ed45-469e-a61d-970ec583cab4"
     assert iid_id3d12_command_signature().to_string() == "c36a797c-ec80-4f0a-8985-a7b2475082d1"
     assert QUERY_HEAP_VTABLE_LEN == 8 && COMMAND_SIG_VTABLE_LEN == 8
 
     assert DEVICE_CORE_VTABLE_LEN == 44 && DEVICE_VTABLE_LEN == 79
     assert QUEUE_VTABLE_LEN == 19 && ALLOCATOR_VTABLE_LEN == 9
-    assert CMDLIST_CORE_VTABLE_LEN == 60 && CMDLIST_VTABLE_LEN == 81
+    assert CMDLIST_CORE_VTABLE_LEN == 60 && CMDLIST_VTABLE_LEN == 82
     assert RESOURCE_CORE_VTABLE_LEN == 15 && RESOURCE_VTABLE_LEN == 17
     assert HEAP_CORE_VTABLE_LEN == 9 && HEAP_VTABLE_LEN == 10
     assert DESC_HEAP_VTABLE_LEN == 11
@@ -214,9 +214,11 @@ test "dispatch band bounds win64 args and dll registry wiring" {
     assert (try reg.resolve_ordinal("d3d12.dll", D3D12_ORD_GET_DEBUG_INTERFACE)) is .Ok(.FnPtr(v5)) && v5 == export_va(5)
     assert d3d12_ordinal_for_index(0u64) == .Some(101u16)
     assert d3d12_ordinal_for_index(5u64) == .Some(102u16)
-    assert d3d12_ordinal_for_index(1u64).is_none()
+    assert d3d12_ordinal_for_index(1u64) == .Some(115u16)
+    assert d3d12_ordinal_for_index(11u64) == .Some(100u16)
+    assert d3d12_ordinal_for_index(12u64).is_none()
     let ords = export_ordinals()
-    assert ords.len() == 2u64 && ords[0] == (101u16, "D3D12CreateDevice") && ords[1] == (102u16, "D3D12GetDebugInterface")
+    assert ords.len() == 11u64 && ords[0] == (100u16, "GetBehaviorValue") && ords[1] == (101u16, "D3D12CreateDevice")
     let reg_at = win32_abi_core.DllRegistry.new()
     assert (try register_exports_at(mut reg_at, 0xFFFF_1000u64, 32u64)).is_ok()
     assert (try reg_at.resolve_ordinal("d3d12.dll", 101u16)) is .Ok(.FnPtr(va0)) && va0 == 0xFFFF_1000u64
@@ -258,15 +260,17 @@ test "stub exports and invalid dispatch return codes" {
         assert call_export(mut st, 6, 1, iid_va, 0, 0, rsp) == E_NOINTERFACE.to_u64()
 
         let _ = write_guest_u64(out_va, 0xBBBB)
-        assert call_export(mut st, 7, 619, 0, iid_va, out_va, rsp) == E_NOTIMPL.to_u64()
+        assert call_export(mut st, 7, 619, 0, 0, out_va, rsp) == E_INVALIDARG.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0
 
         let _ = write_guest_u64(out_va, 0xCCCC)
         let _ = write_guest_u64(rsp + WIN64_STACK_ARG_OFFSET, out_va)
-        assert call_export(mut st, 8, 0, 0, 0, iid_va, rsp) == E_NOTIMPL.to_u64()
+        assert call_export(mut st, 8, 0, 0, 0, iid_va, rsp) == E_NOINTERFACE.to_u64()
         assert port_guest_mem.GuestMemSys.rd_u64(out_va) == 0
         assert call_export(mut st, 9, 0, 0, 0, 0, rsp) == 0u64
-        assert call_export(mut st, 10, 0, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_export(mut st, 9, out_va, 1, 0, 0, rsp) == 24u64
+        assert call_export(mut st, 10, 0, 0, 0, 0, rsp) == S_OK.to_u64()
+        assert call_export(mut st, 10, out_va, 1, 0, 0, rsp) == E_NOTIMPL.to_u64()
 
         assert iid_id3d12_device().write_guest(iid_va)
         assert call_export(mut st, 0, 0, 0xC200, iid_va, out_va, rsp) == DXGI_ERROR_UNSUPPORTED.to_u64()
@@ -594,7 +598,7 @@ test "live gpu com end to end upload default readback copy and fence" {
         assert call_vtbl(mut st, fence, 8, 0, 0, 0, rsp) == 42
         assert call_vtbl(mut st, queue, 15, fence, 42, 0, rsp) == S_OK.to_u64()
 
-        // Invalid ExecuteIndirect latches E_INVALIDARG; unported cmdlist slots latch E_NOTIMPL; Reset recovers.
+        // Invalid ExecuteIndirect latches E_INVALIDARG; unported cmdlist slots return E_NOTIMPL without poisoning Close().
         assert call_vtbl(mut st, alloc, 8, 0, 0, 0, rsp) == S_OK.to_u64()
         assert call_vtbl(mut st, cmd, 10, alloc, 0, 0, rsp) == S_OK.to_u64()
         set_stack_args(rsp, [0, 0, 0])
@@ -604,8 +608,8 @@ test "live gpu com end to end upload default readback copy and fence" {
         assert call_vtbl(mut st, cmd, 18, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
         assert call_vtbl(mut st, cmd, 27, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
         assert call_vtbl(mut st, cmd, 45, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
-        assert call_vtbl(mut st, cmd, 55, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
-        assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, cmd, 55, 0, 0, 0, rsp) == 0
+        assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == S_OK.to_u64()
         assert call_vtbl(mut st, cmd, 10, alloc, 0, 0, rsp) == S_OK.to_u64()
         assert call_vtbl(mut st, cmd, 11, 0, 0, 0, rsp) == 0
         assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == S_OK.to_u64()
@@ -1027,11 +1031,11 @@ test "live gpu com query heaps command signatures stream pso and device4_9" {
         let _ = write_guest_u64(sdesc, 24)
         assert call_vtbl(mut st, dev, 47, sdesc, iid_va, out_va, rsp) == E_NOTIMPL.to_u64()
 
-        // PipelineStatistics BeginQuery still returns honest E_NOTIMPL (no fake stats).
+        // PipelineStatistics BeginQuery still returns honest E_NOTIMPL without poisoning Close().
         assert call_vtbl(mut st, alloc, 8, 0, 0, 0, rsp) == S_OK.to_u64()
         assert call_vtbl(mut st, cmd, 10, alloc, 0, 0, rsp) == S_OK.to_u64()
         assert call_vtbl(mut st, cmd, 52, ps_heap, d3d12_extras.QUERY_TYPE_PIPELINE_STATISTICS.to_u64(), 0, rsp) == E_NOTIMPL.to_u64()
-        assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == E_NOTIMPL.to_u64()
+        assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == S_OK.to_u64()
     }
 }
 
@@ -1077,5 +1081,236 @@ test "live gpu com wrap external swapchain resource preserves identity and owner
         assert (try be2.dev.get_resource(bb0)).is_ok()
         be2.dev.destroy_swapchain(sc_id)?
         st.backend = .Some(move be2)
+    }
+}
+
+priv fn write_ascii_cstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        port_guest_mem.GuestMemSys.wr_u8(addr + i, b[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u8(addr + b.len(), 0u8)
+}
+
+test "d3d12core exports sdk version 619 D3D12GetInterface and GetBehaviorValue" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        assert st.sdk_version_va != 0
+        assert port_guest_mem.GuestMemSys.rd_u32(st.sdk_version_va) == 619u32
+
+        let pg = SdkVersionPage.alloc()?
+        defer pg.free()
+        assert port_guest_mem.GuestMemSys.rd_u32(pg.va()) == 619u32
+
+        let reg = win32_abi_core.DllRegistry.new()
+        register_exports(mut reg)
+        register_d3d12core_exports(mut reg, st.sdk_version_va)
+
+        // All 11 d3d12.dll ordinals match their named export VA.
+        let ords = export_ordinals()
+        assert ords.len() == 11u64
+        for i in 0u64..ords.len() {
+            let (ord, name) = ords[i]
+            let .Ok(.FnPtr(by_name)) = (try reg.resolve_name("d3d12.dll", name)) else { assert false; return }
+            let .Ok(.FnPtr(by_ord)) = (try reg.resolve_ordinal("d3d12.dll", ord)) else { assert false; return }
+            assert by_name == by_ord
+        }
+
+        // d3d12core.dll 4 function exports + D3D12SDKVersion data export + ordinals 1 and 2.
+        for i in 0u64..4u64 {
+            let name = D3D12CORE_EXPORT_NAMES[i]
+            assert (try reg.resolve_name("d3d12core.dll", name)) is .Ok(.FnPtr(va)) && va == d3d12core_export_va(i)
+        }
+        assert (try reg.resolve_ordinal("d3d12core.dll", 1u16)) is .Ok(.FnPtr(v1)) && v1 == export_va(12)
+        assert (try reg.resolve_name("d3d12core.dll", "D3D12SDKVersion")) is .Ok(.DataPtr(dv)) && dv == st.sdk_version_va
+        assert (try reg.resolve_ordinal("d3d12core.dll", 2u16)) is .Ok(.DataPtr(dv2)) && dv2 == st.sdk_version_va
+
+        let (base, len) = alloc_scratch(2)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let clsid_va = base + 0x200
+        let iid_va = base + 0x220
+        let out_va = base + 0x240
+        let sret_va = base + 0x263 // unaligned +3
+
+        // GetBehaviorValue (export 11)
+        let name_va = base + 0x300
+        let val_va = base + 0x380
+        write_ascii_cstr(name_va, "Foo")
+        assert call_export(mut st, 11, 0, val_va, 0, 0, rsp) == 0u64
+        assert call_export(mut st, 11, name_va, val_va, 0, 0, rsp) == 0u64
+        st.set_behaviors("Foo=42; HexVal = 0x1A ; Neg=-3")
+        write_ascii_cstr(name_va, "foo")
+        assert call_export(mut st, 11, name_va, val_va, 0, 0, rsp) == 1u64
+        assert port_guest_mem.GuestMemSys.rd_u64(val_va) == 42u64
+        write_ascii_cstr(name_va, "HEXVAL")
+        assert call_export(mut st, 11, name_va, val_va, 0, 0, rsp) == 1u64
+        assert port_guest_mem.GuestMemSys.rd_u64(val_va) == 0x1Au64
+        write_ascii_cstr(name_va, "missing")
+        assert call_export(mut st, 11, name_va, val_va, 0, 0, rsp) == 0u64
+
+        // D3D12GetInterface (export 12): Debug -> E_NOINTERFACE
+        assert clsid_d3d12_debug().write_guest(clsid_va)
+        assert iid_id3d12_debug().write_guest(iid_va)
+        assert call_export(mut st, 12, clsid_va, iid_va, out_va, 0, rsp) == E_NOINTERFACE.to_u64()
+
+        // Tools
+        assert clsid_d3d12_tools().write_guest(clsid_va)
+        assert iid_id3d12_tools().write_guest(iid_va)
+        assert call_export(mut st, 12, clsid_va, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        let tools = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_vtbl(mut st, tools, 4, 0, 0, 0, rsp) == 0u64
+        let _ = call_vtbl(mut st, tools, 3, 1, 0, 0, rsp)
+        assert call_vtbl(mut st, tools, 4, 0, 0, 0, rsp) == 1u64
+        assert call_vtbl(mut st, tools, 2, 0, 0, 0, rsp) == 0u64
+
+        // DRED settings
+        assert clsid_d3d12_dred().write_guest(clsid_va)
+        assert iid_id3d12_dred_settings2().write_guest(iid_va)
+        assert call_export(mut st, 12, clsid_va, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        let dred = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let _ = call_vtbl(mut st, dred, 3, 2, 0, 0, rsp)
+        let _ = call_vtbl(mut st, dred, 7, 1, 0, 0, rsp)
+        assert st.sdk.dred.auto_breadcrumbs == 2u32 && st.sdk.dred.markers_only
+        assert call_vtbl(mut st, dred, 2, 0, 0, 0, rsp) == 0u64
+
+        // ApplicationIdentity
+        assert clsid_d3d12_application_identity().write_guest(clsid_va)
+        assert iid_id3d12_application_identity().write_guest(iid_va)
+        assert call_export(mut st, 12, clsid_va, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        let appid = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_vtbl(mut st, appid, 3, 0, 0, 0, rsp) == E_INVALIDARG.to_u64()
+        assert call_vtbl(mut st, appid, 3, base + 0x400, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, appid, 2, 0, 0, 0, rsp) == 0u64
+
+        // SDKConfiguration -> CreateDeviceFactory -> DeviceConfiguration COM identity & GetDesc
+        assert clsid_d3d12_sdk_configuration().write_guest(clsid_va)
+        assert iid_id3d12_sdk_configuration1().write_guest(iid_va)
+        assert call_export(mut st, 12, clsid_va, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        let sdkc = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_device_factory().write_guest(iid_va)
+        set_stack_args(rsp, [out_va])
+        assert call_vtbl(mut st, sdkc, 4, 619, 0, iid_va, rsp) == S_OK.to_u64()
+        let fac = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_vtbl(mut st, fac, 5, 0x7, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, fac, 6, 0, 0, 0, rsp) == 0x7u64
+        assert call_vtbl(mut st, fac, 4, 0, 0, 0, rsp) == S_OK.to_u64() // ApplyToGlobalState
+
+        assert iid_id3d12_device_configuration().write_guest(iid_va)
+        assert call_vtbl(mut st, fac, 0, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        let cfg = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert cfg != 0 && cfg != fac
+        assert iid_iunknown().write_guest(iid_va)
+        assert call_vtbl(mut st, cfg, 0, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        assert port_guest_mem.GuestMemSys.rd_u64(out_va) == fac
+        assert call_vtbl(mut st, fac, 2, 0, 0, 0, rsp) == 2u64
+
+        assert call_vtbl(mut st, cfg, 3, sret_va, 0, 0, rsp) == sret_va
+        assert port_guest_mem.GuestMemSys.rd_u32(sret_va) == 0x7u32
+        assert port_guest_mem.GuestMemSys.rd_u32(sret_va + 8) == 619u32
+        assert call_vtbl(mut st, cfg, 4, 0, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, cfg, 4, 0, 1, 0, rsp) == E_INVALIDARG.to_u64()
+
+        // Second factory InitializeFromGlobalState picks up flags = 0x7.
+        assert clsid_d3d12_device_factory().write_guest(clsid_va)
+        assert iid_id3d12_device_factory().write_guest(iid_va)
+        assert call_export(mut st, 12, clsid_va, iid_va, out_va, 0, rsp) == S_OK.to_u64()
+        let fac2 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_vtbl(mut st, fac2, 3, 0, 0, 0, rsp) == S_OK.to_u64()
+        assert call_vtbl(mut st, fac2, 6, 0, 0, 0, rsp) == 0x7u64
+        assert call_vtbl(mut st, fac2, 2, 0, 0, 0, rsp) == 0u64
+
+        assert call_vtbl(mut st, cfg, 2, 0, 0, 0, rsp) == 1u64
+        assert call_vtbl(mut st, fac, 2, 0, 0, 0, rsp) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(cfg) == 0u64 && port_guest_mem.GuestMemSys.rd_u64(fac) == 0u64
+        assert call_vtbl(mut st, sdkc, 2, 0, 0, 0, rsp) == 0u64
+    }
+}
+
+test "live gpu com list8 stencil ref barriers over 16 and multi-range CopyDescriptors" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        defer st.destroy()
+        let (base, len) = alloc_scratch(4)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x100
+        let iid_va = base + 0x300
+        let out_va = base + 0x320
+        let dev = create_test_device(mut st, base, rsp)
+
+        // Create allocator + command list and QI for List8.
+        assert iid_id3d12_command_allocator().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 9, 0, iid_va, out_va, rsp) == S_OK.to_u64()
+        let alloc = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert iid_id3d12_graphics_command_list8().write_guest(iid_va)
+        set_stack_args(rsp, [0, iid_va, out_va])
+        assert call_vtbl(mut st, dev, 12, 0, 0, alloc, rsp) == S_OK.to_u64()
+        let cmd = port_guest_mem.GuestMemSys.rd_u64(out_va)
+
+        // Slot 81 OMSetFrontAndBackStencilRef, slot 62 OMSetDepthBounds, slot 63 SetSamplePositions, slot 51 DiscardResource.
+        assert call_vtbl(mut st, cmd, 81, 3, 7, 0, rsp) == 0u64
+        let db_va = read_vtbl_slot(cmd, 62)
+        let db_args = Win64Args.from_host_call_xmm(cmd, 0, 0, 0, rsp, 0, std.f32.to_bits(0.1f32), std.f32.to_bits(0.9f32), 0)
+        assert dispatch_va(mut st, db_va, db_args) == .Some(0u64)
+        let sp_va = base + 0x400
+        port_guest_mem.GuestMemSys.wr_u8(sp_va, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(sp_va + 1, 252u8) // -4i8
+        assert call_vtbl(mut st, cmd, 63, 1, 1, sp_va, rsp) == 0u64
+        let buf = create_test_buffer(mut st, dev, base + 0x500, rsp, 1, 256, d3d12_resources.STATE_COMMON)
+        assert call_vtbl(mut st, cmd, 51, buf, 0, 0, rsp) == 0u64
+        // 20 UAV barriers (> 16 inline stack cap fallback).
+        let bar_va = base + 0x600
+        for i in 0u64..20u64 {
+            let ba = bar_va + i * d3d12_types.RESOURCE_BARRIER_SIZE
+            let _ = write_guest_u32(ba, 2u32) // UAV
+            let _ = write_guest_u32(ba + 4, 0u32)
+            let _ = write_guest_u64(ba + 8, 0u64)
+        }
+        assert call_vtbl(mut st, cmd, 26, 20, bar_va, 0, rsp) == 0u64
+        assert call_vtbl(mut st, cmd, 11, 0, 0, 0, rsp) == 0u64 // ClearState(null)
+        assert call_vtbl(mut st, cmd, 9, 0, 0, 0, rsp) == S_OK.to_u64()
+
+        // Multi-range CopyDescriptors (reusing cached CpuHeapSpan).
+        let dh_desc = base + 0xA00
+        let _ = write_descriptor_heap_desc(dh_desc, d3d12_types.DescriptorHeapDesc {
+            heap_type: d3d12_resources.DESC_HEAP_TYPE_CBV_SRV_UAV, num_descriptors: 8, flags: 0, node_mask: 0,
+        })
+        assert iid_id3d12_descriptor_heap().write_guest(iid_va)
+        assert call_vtbl(mut st, dev, 14, dh_desc, iid_va, out_va, rsp) == S_OK.to_u64()
+        let h_src = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_vtbl(mut st, dev, 14, dh_desc, iid_va, out_va, rsp) == S_OK.to_u64()
+        let h_dst = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        let sret = base + 0xA20
+        let _ = call_vtbl(mut st, h_src, 9, sret, 0, 0, rsp)
+        let src0 = port_guest_mem.GuestMemSys.rd_u64(sret)
+        let _ = call_vtbl(mut st, h_dst, 9, sret, 0, 0, rsp)
+        let dst0 = port_guest_mem.GuestMemSys.rd_u64(sret)
+        let inc = call_vtbl(mut st, dev, 15, 0, 0, 0, rsp)
+        let cbv_d = base + 0xA40
+        for k in 0u64..4u64 {
+            let _ = write_guest_u64(cbv_d, 0x2000u64 * (k + 1u64))
+            let _ = write_guest_u32(cbv_d + 8, 256u32)
+            let _ = call_vtbl(mut st, dev, 17, cbv_d, src0 + k * inc, 0, rsp)
+        }
+        let d_starts = base + 0xA60
+        let s_starts = base + 0xA80
+        let s_sizes = base + 0xAA0
+        let _ = write_guest_u64(d_starts, dst0)
+        let _ = write_guest_u64(d_starts + 8, dst0 + 2u64 * inc)
+        let _ = write_guest_u64(d_starts + 16, dst0 + 4u64 * inc)
+        let _ = write_guest_u64(d_starts + 24, dst0 + 6u64 * inc)
+        let _ = write_guest_u64(s_starts, src0)
+        let _ = write_guest_u64(s_starts + 8, src0 + 2u64 * inc)
+        let _ = write_guest_u32(s_sizes, 2u32)
+        let _ = write_guest_u32(s_sizes + 4, 2u32)
+        set_stack_args(rsp, [2, s_starts, s_sizes, 0])
+        let _ = call_vtbl(mut st, dev, 23, 4, d_starts, 0, rsp)
+        let .Some(be) = std.mem.replace(mut st.backend, .None) else { assert false; return }
+        for k in 0u64..4u64 {
+            let e = be.dev.read_descriptor_entry(d3d12_resources.CpuDescriptorHandle { ptr: dst0 + k * 2u64 * inc })?
+            assert e.gpu_va == 0x2000u64 * (k + 1u64)
+        }
+        st.backend = .Some(move be)
     }
 }

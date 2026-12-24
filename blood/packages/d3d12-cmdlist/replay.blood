@@ -1,0 +1,608 @@
+/// Lightweight Metal 4 encoder-level replay log used solely when re-executing
+/// an already-committed `GraphicsCommandList` without calling `Reset`.
+///
+/// Apple's `MTL4CommandBuffer` is strictly single-commit (re-committing the same
+/// `MTL4CommandBuffer` triggers an `IOGPUMetal4CommandQueue` assertion on
+/// `(allocator && storage)` and `MTL4CommandBuffer` is not `NSCopying`).
+/// First-time execution commits `cl.cb` directly without touching this log;
+/// subsequent executions replay the recorded Metal 4 operations into a fresh
+/// `CommandBuffer` + `CommandAllocator` owned by the `InFlightSubmission`.
+///
+/// Buffers are retained and `.clear()`-reused across `reset_command_list`.
+namespace d3d12_cmdlist
+
+/// Sentinel index encoding `.None` in compact `ReplayOp` side-table slots.
+const REPLAY_NONE: u32 = std.u32.MAX
+
+/// `MTL4RenderCommandEncoder::drawIndexedPrimitives` arguments (40 B, `Copy`).
+@derive(Copy, Eq)
+struct ReplayDrawIndexed {
+    prim: u32
+    index_count: u32
+    index_type: u32
+    base_vertex: i32
+    instance_count: u32
+    start_instance: u32
+    index_addr: u64
+    index_len: u64
+}
+
+/// Buffer <-> texture copy parameters (non-`Copy`, `> 64` bytes).
+struct ReplayBufTexCopy {
+    buf: port_metal4.Buffer
+    buf_off: u64
+    bpr: u64
+    bpi: u64
+    tex: port_metal4.Texture
+    w: u32
+    h: u32
+    d: u32
+    slice: u32
+    mip: u32
+    x: u32
+    y: u32
+    z: u32
+    opt: u32
+}
+
+/// Texture <-> texture copy parameters (non-`Copy`, `> 64` bytes).
+struct ReplayTexCopy {
+    src: port_metal4.Texture
+    dst: port_metal4.Texture
+    src_slice: u32
+    src_mip: u32
+    sx: u32
+    sy: u32
+    sz: u32
+    w: u32
+    h: u32
+    d: u32
+    dst_slice: u32
+    dst_mip: u32
+    dx: u32
+    dy: u32
+    dz: u32
+}
+
+/// Compact `Copy` Metal 4 operation (`<= 48` bytes).
+@derive(Copy)
+enum ReplayOp {
+    BeginCompute
+    BeginRender {
+        col_start: u32
+        col_len: u32
+        depth_idx: u32
+        stencil_idx: u32
+        rp_idx: u32
+        sp_start: u32
+        sp_len: u32
+    }
+    EndEncoder
+    BarrierAfterEnc { is_compute: bool, after: u64, before: u64, vis: u32 }
+    BarrierAfterQueue { is_compute: bool, after: u64, before: u64, vis: u32 }
+    BarrierAfterStages { is_compute: bool, after: u64, before: u64, vis: u32 }
+    SetVisibilityMode { mode: u32, offset: u64 }
+    CsBindHeaps { cbv_va: u64, smp_va: u64 }
+    CsBindRoot { root_va: u64 }
+    CsSetArgTable
+    CsSetPso { pso: port_metal4.ComputePipeline }
+    Dispatch { gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32 }
+    FillBuffer { buf: port_metal4.Buffer, off: u64, len: u64, byte: u8 }
+    CopyBuffer { src: port_metal4.Buffer, dst: port_metal4.Buffer, src_off: u64, dst_off: u64, len: u64 }
+    CopyTextureWhole { src: port_metal4.Texture, dst: port_metal4.Texture }
+    CopyBufToTex { idx: u32 }
+    CopyTexToBuf { idx: u32 }
+    CopyTexture { idx: u32 }
+    ClearBufBind { dst_va: u64, params_va: u64 }
+    ClearTexBind { tex_id: u64, params_va: u64 }
+    GfxBindHeaps { cbv_va: u64, smp_va: u64 }
+    GfxBindRoot { root_va: u64 }
+    GfxBindVb { slot: u32, addr: u64, stride: u64 }
+    GfxSetArgTable
+    GfxSetPso { pso: port_metal4.RenderPipeline }
+    GfxSetDss { dss: port_metal4.DepthStencilState }
+    GfxApplyRaster { idx: u32 }
+    GfxSetCullWinding { cull: u32, winding: u32 }
+    GfxSetViewports { start: u32, len: u32 }
+    GfxSetScissors { start: u32, len: u32 }
+    GfxSetBlendColor { r: f32, g: f32, b: f32, a: f32 }
+    GfxSetStencilRef { val: u32 }
+    GfxSetStencilRefSep { front: u32, back: u32 }
+    GfxSetDepthBounds { min_b: f32, max_b: f32 }
+    RectClearBind { params_va: u64, stages: u32 }
+    DrawInstanced { prim: u32, start_v: u32, v_cnt: u32, inst_cnt: u32, start_i: u32 }
+    DrawIndexed { idx: u32 }
+    /// `target`: `0` = command buffer, `1` = compute encoder, `2` = render encoder.
+    WriteTimestamp { target: u32, heap: port_metal4.CounterHeap, index: u32 }
+    ResolveCounterHeap { heap: port_metal4.CounterHeap, start: u32, count: u32, dst_va: u64, dst_len: u64 }
+}
+
+/// Owned per-command-list replay buffer with reusable backing `Vec`s.
+struct ReplayLog {
+    ops: Vec<ReplayOp>
+    colors: Vec<port_metal4.RenderPassColorDescV2>
+    depths: Vec<port_metal4.RenderPassDepthDesc>
+    stencils: Vec<port_metal4.RenderPassStencilDesc>
+    rp_descs: Vec<port_metal4.RenderPassDesc>
+    sample_pos: Vec<port_metal4.SamplePosition>
+    viewports: Vec<port_metal4.Viewport>
+    scissors: Vec<port_metal4.ScissorRect>
+    rasters: Vec<d3d12_pipeline.RasterState>
+    draws_indexed: Vec<ReplayDrawIndexed>
+    buf_tex_copies: Vec<ReplayBufTexCopy>
+    tex_copies: Vec<ReplayTexCopy>
+}
+
+fn ReplayLog.new() -> ReplayLog {
+    ReplayLog {
+        ops: []
+        colors: []
+        depths: []
+        stencils: []
+        rp_descs: []
+        sample_pos: []
+        viewports: []
+        scissors: []
+        rasters: []
+        draws_indexed: []
+        buf_tex_copies: []
+        tex_copies: []
+    }
+}
+
+fn ReplayLog.clear(mut log: ReplayLog) {
+    log.ops.clear()
+    log.colors.clear()
+    log.depths.clear()
+    log.stencils.clear()
+    log.rp_descs.clear()
+    log.sample_pos.clear()
+    log.viewports.clear()
+    log.scissors.clear()
+    log.rasters.clear()
+    log.draws_indexed.clear()
+    log.buf_tex_copies.clear()
+    log.tex_copies.clear()
+}
+
+priv fn copy_color_desc(c: port_metal4.RenderPassColorDescV2) -> port_metal4.RenderPassColorDescV2 {
+    port_metal4.RenderPassColorDescV2 {
+        texture: c.texture
+        level: c.level
+        slice: c.slice
+        depth_plane: c.depth_plane
+        load_action: c.load_action
+        store_action: c.store_action
+        _pad: c._pad
+        resolve_texture: c.resolve_texture
+        resolve_level: c.resolve_level
+        resolve_slice: c.resolve_slice
+        resolve_depth_plane: c.resolve_depth_plane
+        _pad2: c._pad2
+        clear_r: c.clear_r
+        clear_g: c.clear_g
+        clear_b: c.clear_b
+        clear_a: c.clear_a
+    }
+}
+
+fn ReplayLog.push_render_pass(
+    mut log: ReplayLog,
+    colors: [port_metal4.RenderPassColorDescV2],
+    depth_opt: Option<port_metal4.RenderPassDepthDesc>,
+    stencil_opt: Option<port_metal4.RenderPassStencilDesc>,
+    rp_opt: Option<port_metal4.RenderPassDesc>,
+    sample_pos: [port_metal4.SamplePosition],
+) {
+    let col_start = log.colors.len().to_u32()
+    for i in 0u64..colors.len() {
+        log.colors.push(copy_color_desc(colors[i]))
+    }
+    let depth_idx = match depth_opt {
+        .Some(d) => {
+            let idx = log.depths.len().to_u32()
+            log.depths.push(d)
+            idx
+        }
+        .None => REPLAY_NONE
+    }
+    let stencil_idx = match stencil_opt {
+        .Some(s) => {
+            let idx = log.stencils.len().to_u32()
+            log.stencils.push(s)
+            idx
+        }
+        .None => REPLAY_NONE
+    }
+    let rp_idx = match rp_opt {
+        .Some(rp) => {
+            let idx = log.rp_descs.len().to_u32()
+            log.rp_descs.push(rp)
+            idx
+        }
+        .None => REPLAY_NONE
+    }
+    let sp_start = log.sample_pos.len().to_u32()
+    for i in 0u64..sample_pos.len() {
+        log.sample_pos.push(sample_pos[i])
+    }
+    log.ops.push(.BeginRender {
+        col_start
+        col_len: colors.len().to_u32()
+        depth_idx
+        stencil_idx
+        rp_idx
+        sp_start
+        sp_len: sample_pos.len().to_u32()
+    })
+}
+
+fn ReplayLog.push_viewports(mut log: ReplayLog, vps: [port_metal4.Viewport]) {
+    let start = log.viewports.len().to_u32()
+    for i in 0u64..vps.len() {
+        log.viewports.push(vps[i])
+    }
+    log.ops.push(.GfxSetViewports { start, len: vps.len().to_u32() })
+}
+
+fn ReplayLog.push_scissors(mut log: ReplayLog, rects: [port_metal4.ScissorRect]) {
+    let start = log.scissors.len().to_u32()
+    for i in 0u64..rects.len() {
+        log.scissors.push(rects[i])
+    }
+    log.ops.push(.GfxSetScissors { start, len: rects.len().to_u32() })
+}
+
+fn ReplayLog.push_raster(mut log: ReplayLog, r: d3d12_pipeline.RasterState) {
+    let idx = log.rasters.len().to_u32()
+    log.rasters.push(r)
+    log.ops.push(.GfxApplyRaster { idx })
+}
+
+fn ReplayLog.push_draw_indexed(mut log: ReplayLog, d: ReplayDrawIndexed) {
+    let idx = log.draws_indexed.len().to_u32()
+    log.draws_indexed.push(d)
+    log.ops.push(.DrawIndexed { idx })
+}
+
+fn ReplayLog.push_buf_tex(mut log: ReplayLog, is_b2t: bool, move c: ReplayBufTexCopy) {
+    let idx = log.buf_tex_copies.len().to_u32()
+    log.buf_tex_copies.push(move c)
+    if is_b2t {
+        log.ops.push(.CopyBufToTex { idx })
+    } else {
+        log.ops.push(.CopyTexToBuf { idx })
+    }
+}
+
+fn ReplayLog.push_tex_copy(mut log: ReplayLog, move c: ReplayTexCopy) {
+    let idx = log.tex_copies.len().to_u32()
+    log.tex_copies.push(move c)
+    log.ops.push(.CopyTexture { idx })
+}
+
+/// Owned fresh Metal 4 handles produced by `replay_log_into_cb`.
+/// Caller transfers ownership into `InFlightSubmission`.
+@derive(Copy)
+struct ReplayedCb {
+    cb: port_metal4.CommandBuffer
+    alloc: port_metal4.CommandAllocator
+    gfx_tbl: port_metal4.ArgumentTable
+    cs_tbl: port_metal4.ArgumentTable
+    clear_tex_tbl: port_metal4.ArgumentTable
+    rect_clear_tbl: port_metal4.ArgumentTable
+}
+
+priv fn release_replayed_cb(r: ReplayedCb) needs { port_metal4.Metal4Ffi } {
+    if !r.rect_clear_tbl.is_null() { port_metal4.release(r.rect_clear_tbl.handle()) }
+    if !r.clear_tex_tbl.is_null() { port_metal4.release(r.clear_tex_tbl.handle()) }
+    if !r.cs_tbl.is_null() { port_metal4.release(r.cs_tbl.handle()) }
+    if !r.gfx_tbl.is_null() { port_metal4.release(r.gfx_tbl.handle()) }
+    if !r.cb.is_null() { port_metal4.release(r.cb.handle()) }
+    if !r.alloc.is_null() { port_metal4.release(r.alloc.handle()) }
+}
+
+/// Re-encode `log` into a freshly allocated `MTL4CommandBuffer` +
+/// `MTL4CommandAllocator` so an already-committed command list can execute again.
+fn replay_log_into_cb(
+    mtl: port_metal4.Device,
+    log: ReplayLog,
+    list_type: CommandListType,
+) -> ReplayedCb needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let alloc = try { port_metal4.CommandAllocator.new(mtl)? } catch { e => fail err_from_metal_alloc(e) }
+    errdefer port_metal4.release(alloc.handle())
+    let cb = try { port_metal4.CommandBuffer.new(mtl)? } catch { e => fail err_from_metal_alloc(e) }
+    errdefer port_metal4.release(cb.handle())
+    let out = ReplayedCb {
+        cb
+        alloc
+        gfx_tbl: port_metal4.ArgumentTable.null()
+        cs_tbl: port_metal4.ArgumentTable.null()
+        clear_tex_tbl: port_metal4.ArgumentTable.null()
+        rect_clear_tbl: port_metal4.ArgumentTable.null()
+    }
+    if !log.ops.is_empty() {
+        let (gt, ct) = create_arg_tables(mtl, list_type)?
+        out.gfx_tbl = gt
+        out.cs_tbl = ct
+    }
+
+    let enc: ActiveEncoder = .None
+    let run_res: Result<(), CmdError> = try {
+        cb.begin(alloc)
+        for i in 0u64..log.ops.len() {
+            match log.ops[i] {
+                .BeginCompute => {
+                    let ce = try { cb.compute_encoder()? } catch { e => fail err_from_metal(e) }
+                    enc = .Compute(ce)
+                }
+                .BeginRender { col_start, col_len, depth_idx, stencil_idx, rp_idx, sp_start, sp_len } => {
+                    let cs = col_start.to_u64()
+                    let ce_i = cs + col_len.to_u64()
+                    let d_opt: Option<port_metal4.RenderPassDepthDesc> = if depth_idx == REPLAY_NONE {
+                        .None
+                    } else {
+                        .Some(log.depths[depth_idx.to_u64()])
+                    }
+                    let s_opt: Option<port_metal4.RenderPassStencilDesc> = if stencil_idx == REPLAY_NONE {
+                        .None
+                    } else {
+                        .Some(log.stencils[stencil_idx.to_u64()])
+                    }
+                    let rp_opt: Option<port_metal4.RenderPassDesc> = if rp_idx == REPLAY_NONE {
+                        .None
+                    } else {
+                        .Some(log.rp_descs[rp_idx.to_u64()])
+                    }
+                    let ss = sp_start.to_u64()
+                    let se = ss + sp_len.to_u64()
+                    let re = try {
+                        cb.render_encoder_v2(
+                            log.colors[cs..ce_i], d_opt, s_opt, rp_opt,
+                            log.sample_pos[ss..se], "d3d12-replay-pass",
+                        )?
+                    } catch { e => fail err_from_metal(e) }
+                    enc = .Render(re)
+                }
+                .EndEncoder => {
+                    match enc {
+                        .Render(re) => {
+                            re.end()
+                            port_metal4.release(re.handle())
+                        }
+                        .Compute(ce) => {
+                            ce.end()
+                            port_metal4.release(ce.handle())
+                        }
+                        .None => {}
+                    }
+                    enc = .None
+                }
+                .BarrierAfterEnc { is_compute, after, before, vis } => {
+                    let _ = is_compute
+                    match enc {
+                        .Compute(ce) => port_metal4.encoder_barrier_after_encoder_stages(ce.handle(), after, before, vis)
+                        .Render(re) => port_metal4.encoder_barrier_after_encoder_stages(re.handle(), after, before, vis)
+                        .None => {}
+                    }
+                }
+                .BarrierAfterQueue { is_compute, after, before, vis } => {
+                    let _ = is_compute
+                    match enc {
+                        .Compute(ce) => port_metal4.encoder_barrier_after_queue_stages(ce.handle(), after, before, vis)
+                        .Render(re) => port_metal4.encoder_barrier_after_queue_stages(re.handle(), after, before, vis)
+                        .None => {}
+                    }
+                }
+                .BarrierAfterStages { is_compute, after, before, vis } => {
+                    let _ = is_compute
+                    match enc {
+                        .Compute(ce) => port_metal4.encoder_barrier_after_stages(ce.handle(), after, before, vis)
+                        .Render(re) => port_metal4.encoder_barrier_after_stages(re.handle(), after, before, vis)
+                        .None => {}
+                    }
+                }
+                .SetVisibilityMode { mode, offset } => {
+                    if enc is .Render(re) {
+                        re.set_visibility_mode(mode, offset)
+                    }
+                }
+                .CsBindHeaps { cbv_va, smp_va } => {
+                    d3d12_pipeline.bind_descriptor_heaps(out.cs_tbl, cbv_va, smp_va)
+                }
+                .CsBindRoot { root_va } => {
+                    d3d12_pipeline.bind_argument_buffer(out.cs_tbl, root_va)
+                }
+                .CsSetArgTable => {
+                    if enc is .Compute(ce) { ce.set_arg_table(out.cs_tbl) }
+                }
+                .CsSetPso { pso } => {
+                    if enc is .Compute(ce) { ce.set_pso(pso) }
+                }
+                .Dispatch { gx, gy, gz, tx, ty, tz } => {
+                    if enc is .Compute(ce) { ce.dispatch_threadgroups(gx, gy, gz, tx, ty, tz) }
+                }
+                .FillBuffer { buf, off, len, byte } => {
+                    if enc is .Compute(ce) {
+                        try { ce.fill_buffer(buf, off, len, byte)? } catch { e => fail err_from_metal(e) }
+                    }
+                }
+                .CopyBuffer { src, dst, src_off, dst_off, len } => {
+                    if enc is .Compute(ce) {
+                        try { ce.copy_buffer(src, src_off, dst, dst_off, len)? } catch { e => fail err_from_metal(e) }
+                    }
+                }
+                .CopyTextureWhole { src, dst } => {
+                    if enc is .Compute(ce) {
+                        try { ce.copy_texture_whole(src, dst)? } catch { e => fail err_from_metal(e) }
+                    }
+                }
+                .CopyBufToTex { idx } => {
+                    if enc is .Compute(ce) {
+                        let c = log.buf_tex_copies[idx.to_u64()]
+                        try {
+                            ce.copy_buffer_to_texture(
+                                c.buf, c.buf_off, c.bpr, c.bpi, c.w, c.h, c.d,
+                                c.tex, c.slice, c.mip, c.x, c.y, c.z, c.opt,
+                            )?
+                        } catch { e => fail err_from_metal(e) }
+                    }
+                }
+                .CopyTexToBuf { idx } => {
+                    if enc is .Compute(ce) {
+                        let c = log.buf_tex_copies[idx.to_u64()]
+                        try {
+                            ce.copy_texture_to_buffer(
+                                c.tex, c.slice, c.mip, c.x, c.y, c.z, c.w, c.h, c.d,
+                                c.buf, c.buf_off, c.bpr, c.bpi, c.opt,
+                            )?
+                        } catch { e => fail err_from_metal(e) }
+                    }
+                }
+                .CopyTexture { idx } => {
+                    if enc is .Compute(ce) {
+                        let c = log.tex_copies[idx.to_u64()]
+                        try {
+                            ce.copy_texture(
+                                c.src, c.src_slice, c.src_mip, c.sx, c.sy, c.sz, c.w, c.h, c.d,
+                                c.dst, c.dst_slice, c.dst_mip, c.dx, c.dy, c.dz,
+                            )?
+                        } catch { e => fail err_from_metal(e) }
+                    }
+                }
+                .ClearBufBind { dst_va, params_va } => {
+                    out.cs_tbl.set_address(dst_va, 0u32)
+                    out.cs_tbl.set_address(params_va, 1u32)
+                    if enc is .Compute(ce) { ce.set_arg_table(out.cs_tbl) }
+                }
+                .ClearTexBind { tex_id, params_va } => {
+                    if out.clear_tex_tbl.is_null() {
+                        let tf = port_metal4.ArgumentTableFlags { init_bindings: true, support_attr_strides: false }
+                        out.clear_tex_tbl = try {
+                            port_metal4.ArgumentTable.new_v2(mtl, 1u32, 1u32, 0u32, tf, "d3d12-replay-clear-tex")?
+                        } catch { e => fail err_from_metal_alloc(e) }
+                    }
+                    out.clear_tex_tbl.set_texture(tex_id, 0u32)
+                    out.clear_tex_tbl.set_address(params_va, 0u32)
+                    if enc is .Compute(ce) { ce.set_arg_table(out.clear_tex_tbl) }
+                }
+                .GfxBindHeaps { cbv_va, smp_va } => {
+                    d3d12_pipeline.bind_descriptor_heaps(out.gfx_tbl, cbv_va, smp_va)
+                }
+                .GfxBindRoot { root_va } => {
+                    d3d12_pipeline.bind_argument_buffer(out.gfx_tbl, root_va)
+                }
+                .GfxBindVb { slot, addr, stride } => {
+                    try { d3d12_pipeline.bind_vertex_buffer_stride(out.gfx_tbl, slot, addr, stride)? } catch {
+                        e => fail CmdError.from_pipeline(e)
+                    }
+                }
+                .GfxSetArgTable => {
+                    if enc is .Render(re) {
+                        re.set_arg_table(out.gfx_tbl, port_metal4.RENDER_STAGE_VERTEX | port_metal4.RENDER_STAGE_FRAGMENT)
+                    }
+                }
+                .GfxSetPso { pso } => {
+                    if enc is .Render(re) { re.set_pso(pso) }
+                }
+                .GfxSetDss { dss } => {
+                    if enc is .Render(re) { re.set_depth_stencil(dss) }
+                }
+                .GfxApplyRaster { idx } => {
+                    if enc is .Render(re) { log.rasters[idx.to_u64()].apply(re) }
+                }
+                .GfxSetCullWinding { cull, winding } => {
+                    if enc is .Render(re) { re.set_cull_winding(cull, winding) }
+                }
+                .GfxSetViewports { start, len } => {
+                    if enc is .Render(re) {
+                        let s = start.to_u64()
+                        try { re.set_viewports(log.viewports[s..s + len.to_u64()])? } catch { e => fail err_from_metal(e) }
+                    }
+                }
+                .GfxSetScissors { start, len } => {
+                    if enc is .Render(re) {
+                        let s = start.to_u64()
+                        try { re.set_scissors(log.scissors[s..s + len.to_u64()])? } catch { e => fail err_from_metal(e) }
+                    }
+                }
+                .GfxSetBlendColor { r, g, b, a } => {
+                    if enc is .Render(re) { re.set_blend_color(r, g, b, a) }
+                }
+                .GfxSetStencilRef { val } => {
+                    if enc is .Render(re) { re.set_stencil_ref(val) }
+                }
+                .GfxSetStencilRefSep { front, back } => {
+                    if enc is .Render(re) { re.set_stencil_ref_sep(front, back) }
+                }
+                .GfxSetDepthBounds { min_b, max_b } => {
+                    if enc is .Render(re) { re.set_depth_bounds(min_b, max_b) }
+                }
+                .RectClearBind { params_va, stages } => {
+                    if out.rect_clear_tbl.is_null() {
+                        let tf = port_metal4.ArgumentTableFlags { init_bindings: true, support_attr_strides: false }
+                        out.rect_clear_tbl = try {
+                            port_metal4.ArgumentTable.new_v2(mtl, 1u32, 0u32, 0u32, tf, "d3d12-replay-rect-clear")?
+                        } catch { e => fail err_from_metal_alloc(e) }
+                    }
+                    out.rect_clear_tbl.set_address(params_va, 0u32)
+                    if enc is .Render(re) { re.set_arg_table(out.rect_clear_tbl, stages) }
+                }
+                .DrawInstanced { prim, start_v, v_cnt, inst_cnt, start_i } => {
+                    if enc is .Render(re) { re.draw_instanced(prim, start_v, v_cnt, inst_cnt, start_i) }
+                }
+                .DrawIndexed { idx } => {
+                    if enc is .Render(re) {
+                        let d = log.draws_indexed[idx.to_u64()]
+                        re.draw_indexed_instanced(
+                            d.prim, d.index_count, d.index_type, d.index_addr, d.index_len,
+                            d.instance_count, d.base_vertex, d.start_instance,
+                        )
+                    }
+                }
+                .WriteTimestamp { target, heap, index } => {
+                    match target {
+                        1u32 => if enc is .Compute(ce) {
+                            try { ce.write_timestamp(port_metal4.TIMESTAMP_GRANULARITY_PRECISE, heap, index)? } catch { e => fail err_from_metal(e) }
+                        }
+                        2u32 => if enc is .Render(re) {
+                            try { re.write_timestamp(port_metal4.TIMESTAMP_GRANULARITY_PRECISE, port_metal4.RENDER_STAGE_FRAGMENT, heap, index)? } catch { e => fail err_from_metal(e) }
+                        }
+                        _ => {
+                            try { cb.write_timestamp(heap, index)? } catch { e => fail err_from_metal(e) }
+                        }
+                    }
+                }
+                .ResolveCounterHeap { heap, start, count, dst_va, dst_len } => {
+                    try {
+                        cb.resolve_counter_heap(
+                            heap, start, count, dst_va, dst_len,
+                            port_metal4.Fence.null(), port_metal4.Fence.null(),
+                        )?
+                    } catch { e => fail err_from_metal(e) }
+                }
+            }
+        }
+        cb.end()
+    }
+    if run_res is .Err(e) {
+        match enc {
+            .Render(re) => {
+                re.end()
+                port_metal4.release(re.handle())
+            }
+            .Compute(ce) => {
+                ce.end()
+                port_metal4.release(ce.handle())
+            }
+            .None => {}
+        }
+        cb.end()
+        // `cb` and `alloc` are freed by `errdefer` above; release extra tables here.
+        out.cb = port_metal4.CommandBuffer.null()
+        out.alloc = port_metal4.CommandAllocator.null()
+        release_replayed_cb(out)
+        fail e.duplicate()
+    }
+    out
+}

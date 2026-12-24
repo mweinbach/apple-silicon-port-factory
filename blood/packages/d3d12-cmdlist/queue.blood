@@ -18,19 +18,131 @@ pub const QUEUE_FLAG_DISABLE_GPU_TIMEOUT: u32 = 0x1
 /// Infinite timeout (milliseconds) forwarded from `d3d12_resources`.
 pub const WAIT_INFINITE_MS: u64 = d3d12_resources.WAIT_INFINITE_MS
 
+/// Triple-buffered ring size for `Present` allocator / command-buffer /
+/// argument-table reuse.
+pub const PRESENT_RING_SIZE: u64 = 3
+
+const SMALL_SUBMIT_CAP: u64 = 16
+const SMALL_HANDLE_CAP: u64 = 8
+
+@derive(Copy, Eq)
+priv struct PresentSlot {
+    alloc: port_metal4.CommandAllocator
+    cb: port_metal4.CommandBuffer
+    arg_table: port_metal4.ArgumentTable
+    in_flight_ticket: u64
+}
+
+priv fn PresentSlot.empty() -> PresentSlot {
+    PresentSlot {
+        alloc: port_metal4.CommandAllocator.null()
+        cb: port_metal4.CommandBuffer.null()
+        arg_table: port_metal4.ArgumentTable.null()
+        in_flight_ticket: 0u64
+    }
+}
+
+/// Diagnostic counters for a `CommandQueue`'s triple-buffered `Present` ring.
+@derive(Copy, Eq, Show)
+pub struct PresentRingStats {
+    pub alloc_count: u64
+    pub reuse_count: u64
+}
+
+/// Retained snapshot created by `CmdRuntime.prepare_present_blit` so callers
+/// can call `acquire_prepared_drawable` (`CAMetalLayer.nextDrawable`) without
+/// holding the DXGI / D3D12 locks, then pass it to `finish_present_blit` (or
+/// call `.release()` if no drawable was returned). Non-`Copy` (`>= 72` bytes).
+pub struct PreparedPresent {
+    pub queue_id: QueueId
+    pub sc_id: d3d12_resources.SwapchainId
+    priv layer: port_metal4.MetalLayer
+    priv src_tex: port_metal4.Texture
+    priv layer_res: Option<port_metal4.ResidencySet>
+    priv vp: d3d12_types.PresentViewport
+}
+
+/// Release the retained Metal handles owned by `p` (call when skipping
+/// `finish_present_blit`, e.g. when `acquire_prepared_drawable` returns `.None`).
+pub fn PreparedPresent.release(move p: PreparedPresent) needs { port_metal4.Metal4Ffi } {
+    if p.layer_res is .Some(lr) {
+        port_metal4.release(lr.handle())
+    }
+    port_metal4.release(p.src_tex.handle())
+    port_metal4.release(p.layer.handle())
+}
+
+/// Acquire the next `CAMetalDrawable` from `prep`'s retained `CAMetalLayer`.
+/// Does not touch `CmdRuntime` or `D3d12Device` and may be called unlocked.
+pub fn acquire_prepared_drawable(
+    prep: PreparedPresent,
+) -> Option<d3d12_resources.AcquiredDrawable> needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+    let .Some(drawable) = prep.layer.next_drawable() else {
+        return .None
+    }
+    let texture = match (try drawable.texture()) {
+        .Ok(t) => t
+        .Err(e) => {
+            port_metal4.release(drawable.handle())
+            fail err_from_metal(e)
+        }
+    }
+    .Some(d3d12_resources.AcquiredDrawable { drawable, texture })
+}
+
 @derive(Copy, Eq)
 struct RetainedAllocatorRef {
     id: AllocatorId
     mtl: port_metal4.CommandAllocator
 }
 
-/// Retained GPU objects owned by a single submitted `execute_command_lists` batch.
+priv fn RetainedAllocatorRef.empty() -> RetainedAllocatorRef {
+    RetainedAllocatorRef { id: AllocatorId.null(), mtl: port_metal4.CommandAllocator.null() }
+}
+
+/// Retained GPU objects owned by a single submitted `execute_command_lists` or
+/// `Present` batch. Small batches (`<= 16` command buffers / allocators,
+/// `<= 8` auxiliary handles) stay inline with zero heap allocations.
 struct InFlightSubmission {
     ticket: u64
+    small_cbs: [port_metal4.CommandBuffer; 16]
+    small_cb_len: u64
+    small_allocs: [RetainedAllocatorRef; 16]
+    small_alloc_len: u64
+    small_handles: [port_metal4.MtlHandle; 8]
+    small_handle_len: u64
     cmd_buffers: Vec<port_metal4.CommandBuffer>
     allocators: Vec<RetainedAllocatorRef>
     scratch_buffers: Vec<port_metal4.Buffer>
     retained_handles: Vec<port_metal4.MtlHandle>
+}
+
+priv fn InFlightSubmission.empty(ticket: u64) -> InFlightSubmission {
+    InFlightSubmission {
+        ticket
+        small_cbs: [port_metal4.CommandBuffer.null(); 16]
+        small_cb_len: 0u64
+        small_allocs: [RetainedAllocatorRef.empty(); 16]
+        small_alloc_len: 0u64
+        small_handles: [port_metal4.MtlHandle.null(); 8]
+        small_handle_len: 0u64
+        cmd_buffers: []
+        allocators: []
+        scratch_buffers: []
+        retained_handles: []
+    }
+}
+
+priv fn InFlightSubmission.push_handle(mut s: InFlightSubmission, h: port_metal4.MtlHandle) {
+    if h.is_null() { return }
+    if s.small_handle_len < SMALL_HANDLE_CAP {
+        s.small_handles[s.small_handle_len] = h
+        s.small_handle_len += 1u64
+    } else {
+        s.retained_handles.push(h)
+    }
 }
 
 /// Owned D3D12 command queue (non-`Copy`).
@@ -47,6 +159,10 @@ pub struct CommandQueue {
     submit_count: u64
     saw_external_wait: bool
     in_flight: Vec<InFlightSubmission>
+    present_ring: [PresentSlot; 3]
+    present_ring_cursor: u64
+    present_ring_alloc_count: u64
+    present_ring_reuse_count: u64
 }
 
 /// Read-only snapshot of a `CommandQueue`'s state (40 bytes).
@@ -60,11 +176,34 @@ pub struct QueueInfo {
     pub submit_count: u64
 }
 
+priv fn release_one_allocator_ref(
+    mut rt: CmdRuntime,
+    aref: RetainedAllocatorRef,
+    decrement_allocs: bool,
+) needs { port_metal4.Metal4Ffi } {
+    if decrement_allocs {
+        if rt.allocators.take(aref.id.index(), aref.id.generation()) is .Some(alloc) {
+            if alloc.in_flight_count > 0u64 {
+                alloc.in_flight_count -= 1u64
+            }
+            if alloc.in_flight_count == 0u64 {
+                alloc.in_flight_queue = .None
+                alloc.in_flight_fence_val = 0u64
+            }
+            rt.allocators.put_back(aref.id.index(), move alloc)
+        }
+    }
+    port_metal4.release(aref.mtl.handle())
+}
+
 fn release_submission_handles(
     mut rt: CmdRuntime,
     sub: InFlightSubmission,
     decrement_allocs: bool,
 ) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..sub.small_cb_len {
+        port_metal4.release(sub.small_cbs[i].handle())
+    }
     for i in 0u64..sub.cmd_buffers.len() {
         port_metal4.release(sub.cmd_buffers[i].handle())
     }
@@ -73,24 +212,17 @@ fn release_submission_handles(
         rt.untrack_scratch_handle(h)
         port_metal4.release(h)
     }
+    for i in 0u64..sub.small_handle_len {
+        port_metal4.release(sub.small_handles[i])
+    }
     for i in 0u64..sub.retained_handles.len() {
         port_metal4.release(sub.retained_handles[i])
     }
+    for i in 0u64..sub.small_alloc_len {
+        release_one_allocator_ref(mut rt, sub.small_allocs[i], decrement_allocs)
+    }
     for i in 0u64..sub.allocators.len() {
-        let aref = sub.allocators[i]
-        if decrement_allocs {
-            if rt.allocators.take(aref.id.index(), aref.id.generation()) is .Some(alloc) {
-                if alloc.in_flight_count > 0u64 {
-                    alloc.in_flight_count -= 1u64
-                }
-                if alloc.in_flight_count == 0u64 {
-                    alloc.in_flight_queue = .None
-                    alloc.in_flight_fence_val = 0u64
-                }
-                rt.allocators.put_back(aref.id.index(), move alloc)
-            }
-        }
-        port_metal4.release(aref.mtl.handle())
+        release_one_allocator_ref(mut rt, sub.allocators[i], decrement_allocs)
     }
 }
 
@@ -124,6 +256,18 @@ fn release_queue_metal_handles(
     }
     if q.scratch_attached && !scratch_set.is_null() {
         q.mtl.remove_residency(scratch_set)
+    }
+    for i in 0u64..PRESENT_RING_SIZE {
+        let slot = q.present_ring[i]
+        if !slot.arg_table.is_null() {
+            port_metal4.release(slot.arg_table.handle())
+        }
+        if !slot.cb.is_null() {
+            port_metal4.release(slot.cb.handle())
+        }
+        if !slot.alloc.is_null() {
+            port_metal4.release(slot.alloc.handle())
+        }
     }
     let ev = q.progress_ev
     metal_core.sync.SharedEvent.close(move ev)
@@ -191,6 +335,10 @@ pub fn CmdRuntime.create_command_queue(
         submit_count: 0u64
         saw_external_wait: false
         in_flight: []
+        present_ring: [PresentSlot.empty(); 3]
+        present_ring_cursor: 0u64
+        present_ring_alloc_count: 0u64
+        present_ring_reuse_count: 0u64
     }
     match (try rt.queues.insert(move entry)) {
         .Ok((idx, gen)) => QueueId.from_parts(idx, gen)
@@ -293,33 +441,12 @@ pub fn CmdRuntime.reap_completed(
     total
 }
 
-priv fn CmdRuntime.abort_retained_batch(
-    mut rt: CmdRuntime,
-    cbs: Vec<port_metal4.CommandBuffer>,
-    allocs: Vec<RetainedAllocatorRef>,
-    scratch: Vec<port_metal4.Buffer>,
-    handles: Vec<port_metal4.MtlHandle>,
-) needs { port_metal4.Metal4Ffi } {
-    for i in 0u64..cbs.len() {
-        port_metal4.release(cbs[i].handle())
-    }
-    for i in 0u64..allocs.len() {
-        port_metal4.release(allocs[i].mtl.handle())
-    }
-    for i in 0u64..scratch.len() {
-        let h = scratch[i].handle()
-        rt.untrack_scratch_handle(h)
-        port_metal4.release(h)
-    }
-    for i in 0u64..handles.len() {
-        port_metal4.release(handles[i])
-    }
-}
-
 /// `ID3D12CommandQueue::ExecuteCommandLists`.
 ///
 /// Validates every command list (live, closed, not failed, matching queue type,
 /// and backed by an un-reset allocator) before mutating state or committing.
+/// Supports re-executing already-committed command lists while their backing
+/// allocator has not been reset.
 pub fn CmdRuntime.execute_command_lists(
     mut rt: CmdRuntime,
     mut dev: d3d12_resources.D3d12Device,
@@ -332,7 +459,8 @@ pub fn CmdRuntime.execute_command_lists(
         let qv = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
         (qv.list_type, qv.next_ticket)
     }
-    if lists.is_empty() {
+    let n = lists.len()
+    if n == 0u64 {
         try { dev.commit_residency()? } catch { e => fail CmdError.from_resource(e) }
         return
     }
@@ -341,10 +469,20 @@ pub fn CmdRuntime.execute_command_lists(
     }
 
     // 1. Pre-validate every command list atomically before retaining or committing.
-    let seen_cids: Set<u64> = Set.new()
-    for i in 0u64..lists.len() {
+    let use_small = n <= SMALL_SUBMIT_CAP
+    let seen_small: [u64; 16] = [0u64; 16]
+    let seen_large: Set<u64> = Set.new()
+    for i in 0u64..n {
         let cid = lists[i]
-        if !seen_cids.insert(cid.to_raw()) {
+        let raw = cid.to_raw()
+        if use_small {
+            for k in 0u64..i {
+                if seen_small[k] == raw {
+                    fail .InvalidCall { message: "duplicate command list handle in ExecuteCommandLists batch (index $i)" }
+                }
+            }
+            seen_small[i] = raw
+        } else if !seen_large.insert(raw) {
             fail .InvalidCall { message: "duplicate command list handle in ExecuteCommandLists batch (index $i)" }
         }
         let cl = rt.cmdlists.get_view(cid.index(), cid.generation(), "CmdListId")?
@@ -372,8 +510,8 @@ pub fn CmdRuntime.execute_command_lists(
         if alloc.epoch != cl.allocator_epoch {
             fail .InvalidCall { message: "command list $i was invalidated by a subsequent allocator reset" }
         }
-        if cl.committed {
-            fail .NotImplemented { message: "re-executing an already-committed command list (index $i) without reset_command_list is unsupported on single-commit MTL4CommandBuffer" }
+        if cl.committed && cl.enc.has_unreplayable_ext {
+            fail .NotImplemented { message: "re-executing a committed command list containing raw extension encoder or scaler passes (index $i) is not implemented" }
         }
     }
 
@@ -386,75 +524,108 @@ pub fn CmdRuntime.execute_command_lists(
     }
 
     // 3. Retain command buffers, allocators, upload/static-sampler buffers, and handles.
-    let retained_cbs: Vec<port_metal4.CommandBuffer> = Vec.with_capacity(lists.len())
-    let retained_allocs: Vec<RetainedAllocatorRef> = Vec.with_capacity(lists.len())
-    let retained_scratch: Vec<port_metal4.Buffer> = []
-    let retained_handles: Vec<port_metal4.MtlHandle> = []
-    for i in 0u64..lists.len() {
+    let sub = InFlightSubmission.empty(0u64)
+    let alloc_ids_small: [AllocatorId; 16] = [AllocatorId.null(); 16]
+    let alloc_ids_large: Vec<AllocatorId> = if use_small { [] } else { Vec.with_capacity(n) }
+    if !use_small {
+        sub.cmd_buffers = Vec.with_capacity(n)
+        sub.allocators = Vec.with_capacity(n)
+    }
+    for i in 0u64..n {
         let cid = lists[i]
-        let (cb_h, aid, up_bufs, ss_bufs, aux_handles) = {
-            let cl = rt.cmdlists.get_view(cid.index(), cid.generation(), "CmdListId")?
-            let ups: Vec<port_metal4.Buffer> = Vec.with_capacity(cl.upload_buffers.len())
-            for j in 0u64..cl.upload_buffers.len() {
-                ups.push(cl.upload_buffers[j])
-            }
-            let sss: Vec<port_metal4.Buffer> = Vec.with_capacity(cl.static_sampler_buffers.len())
-            for j in 0u64..cl.static_sampler_buffers.len() {
-                sss.push(cl.static_sampler_buffers[j])
-            }
-            let aux: Vec<port_metal4.MtlHandle> = Vec.with_capacity(cl.retained_handles.len() + 2u64)
-            for j in 0u64..cl.retained_handles.len() {
-                aux.push(cl.retained_handles[j])
-            }
-            if !cl.gfx_arg_table.is_null() {
-                aux.push(cl.gfx_arg_table.handle())
-            }
-            if !cl.cs_arg_table.is_null() {
-                aux.push(cl.cs_arg_table.handle())
-            }
-            let bound_aid = cl.allocator ?? AllocatorId.null()
-            (cl.cb, bound_aid, ups, sss, aux)
+        let .Some(cl) = rt.cmdlists.take(cid.index(), cid.generation()) else {
+            release_submission_handles(mut rt, sub, false)
+            fail .StaleHandle { kind: "CmdListId", raw: cid.to_raw() }
         }
+        let aid = cl.allocator ?? AllocatorId.null()
         let alloc_mtl = match (try rt.allocators.get_view(aid.index(), aid.generation(), "AllocatorId")) {
             .Ok(a) => a.mtl
             .Err(e) => {
-                rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+                rt.cmdlists.put_back(cid.index(), move cl)
+                release_submission_handles(mut rt, sub, false)
                 fail e
             }
         }
-        retained_cbs.push(cb_h.retain())
-        retained_allocs.push(RetainedAllocatorRef { id: aid, mtl: alloc_mtl.retain() })
-        for j in 0u64..up_bufs.len() {
-            let b = up_bufs[j]
+        let was_committed = cl.committed
+        let retained_cb = if was_committed {
+            match (try replay_log_into_cb(rt.mtl_dev, cl.enc.replay, cl.list_type)) {
+                .Ok(rep) => {
+                    sub.push_handle(rep.alloc.handle())
+                    sub.push_handle(rep.gfx_tbl.handle())
+                    sub.push_handle(rep.cs_tbl.handle())
+                    sub.push_handle(rep.clear_tex_tbl.handle())
+                    sub.push_handle(rep.rect_clear_tbl.handle())
+                    rep.cb
+                }
+                .Err(e) => {
+                    rt.cmdlists.put_back(cid.index(), move cl)
+                    release_submission_handles(mut rt, sub, false)
+                    fail e
+                }
+            }
+        } else {
+            cl.cb.retain()
+        }
+        let aref = RetainedAllocatorRef { id: aid, mtl: alloc_mtl.retain() }
+        if use_small {
+            sub.small_cbs[sub.small_cb_len] = retained_cb
+            sub.small_cb_len += 1u64
+            sub.small_allocs[sub.small_alloc_len] = aref
+            sub.small_alloc_len += 1u64
+            alloc_ids_small[i] = aid
+        } else {
+            sub.cmd_buffers.push(retained_cb)
+            sub.allocators.push(aref)
+            alloc_ids_large.push(aid)
+        }
+        let track_err: Option<CmdError> = .None
+        for j in 0u64..cl.upload_buffers.len() {
+            let b = cl.upload_buffers[j]
             if (try rt.track_scratch_handle(b.handle())) is .Err(e) {
-                rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
-                fail e
+                track_err = .Some(e)
+                break
             }
-            retained_scratch.push(b.retain())
+            sub.scratch_buffers.push(b.retain())
         }
-        for j in 0u64..ss_bufs.len() {
-            let b = ss_bufs[j]
-            if (try rt.track_scratch_handle(b.handle())) is .Err(e) {
-                rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
-                fail e
+        if track_err.is_none() {
+            for j in 0u64..cl.static_sampler_buffers.len() {
+                let b = cl.static_sampler_buffers[j]
+                if (try rt.track_scratch_handle(b.handle())) is .Err(e) {
+                    track_err = .Some(e)
+                    break
+                }
+                sub.scratch_buffers.push(b.retain())
             }
-            retained_scratch.push(b.retain())
         }
-        for j in 0u64..aux_handles.len() {
-            retained_handles.push(port_metal4.retain(aux_handles[j]))
+        if track_err is .Some(e) {
+            rt.cmdlists.put_back(cid.index(), move cl)
+            release_submission_handles(mut rt, sub, false)
+            fail e
         }
+        for j in 0u64..cl.retained_handles.len() {
+            sub.push_handle(port_metal4.retain(cl.retained_handles[j]))
+        }
+        if !was_committed {
+            if !cl.gfx_arg_table.is_null() {
+                sub.push_handle(port_metal4.retain(cl.gfx_arg_table.handle()))
+            }
+            if !cl.cs_arg_table.is_null() {
+                sub.push_handle(port_metal4.retain(cl.cs_arg_table.handle()))
+            }
+        }
+        rt.cmdlists.put_back(cid.index(), move cl)
     }
 
     // 4. Attach residency sets and commit to Metal 4.
     let .Some(q) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
-        rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+        release_submission_handles(mut rt, sub, false)
         fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
     }
     if q.attached_dev_residency.handle().bits() != dev_res_cur.handle().bits() {
         let attach_res = try dev.attach_residency(q.mtl)
         if attach_res is .Err(e) {
             rt.queues.put_back(queue_id.index(), move q)
-            rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+            release_submission_handles(mut rt, sub, false)
             fail CmdError.from_resource(e)
         }
         if !q.attached_dev_residency.is_null() {
@@ -466,11 +637,15 @@ pub fn CmdRuntime.execute_command_lists(
     q.scratch_attached = rt.commit_scratch_residency(q.mtl, q.scratch_attached)
 
     let _ = q.inflight_atomic.fetch_add(1u64)
-    let commit_res = try q.mtl.commit(retained_cbs.view_of(), q.inflight_atomic, port_metal4.Semaphore.null())
+    let commit_res = if use_small {
+        try q.mtl.commit(sub.small_cbs[0u64..sub.small_cb_len], q.inflight_atomic, port_metal4.Semaphore.null())
+    } else {
+        try q.mtl.commit(sub.cmd_buffers.view_of(), q.inflight_atomic, port_metal4.Semaphore.null())
+    }
     if commit_res is .Err(me) {
         let _ = q.inflight_atomic.fetch_sub(1u64)
         rt.queues.put_back(queue_id.index(), move q)
-        rt.abort_retained_batch(retained_cbs, retained_allocs, retained_scratch, retained_handles)
+        release_submission_handles(mut rt, sub, false)
         dev.mark_device_removed(DXGI_ERROR_DEVICE_REMOVED)
         fail .DeviceRemoved { message: "MTL4 CommandQueue.commit failed: ${std.text.show(me)}" }
     }
@@ -480,28 +655,17 @@ pub fn CmdRuntime.execute_command_lists(
     q.next_ticket = ticket
     q.submit_count = wrapping_inc_u64(q.submit_count)
     q.progress_ev.signal_gpu(q.mtl, ticket)
-    let alloc_ids: Vec<AllocatorId> = Vec.with_capacity(retained_allocs.len())
-    for i in 0u64..retained_allocs.len() {
-        alloc_ids.push(retained_allocs[i].id)
-    }
-    q.in_flight.push(InFlightSubmission {
-        ticket
-        cmd_buffers: retained_cbs
-        allocators: retained_allocs
-        scratch_buffers: retained_scratch
-        retained_handles
-    })
+    sub.ticket = ticket
+    q.in_flight.push(move sub)
     rt.queues.put_back(queue_id.index(), move q)
 
-    for i in 0u64..lists.len() {
+    for i in 0u64..n {
         let cid = lists[i]
         if rt.cmdlists.take(cid.index(), cid.generation()) is .Some(cl) {
             cl.committed = true
             rt.cmdlists.put_back(cid.index(), move cl)
         }
-    }
-    for i in 0u64..alloc_ids.len() {
-        let aid = alloc_ids[i]
+        let aid = if use_small { alloc_ids_small[i] } else { alloc_ids_large[i] }
         if rt.allocators.take(aid.index(), aid.generation()) is .Some(alloc) {
             alloc.in_flight_count += 1u64
             alloc.in_flight_queue = .Some(queue_id)
@@ -644,79 +808,236 @@ pub fn CmdRuntime.queue_info(
     }
 }
 
-/// Acquire the next `CAMetalDrawable` for a layer-backed swapchain, blit the
-/// current back buffer into `drawable.texture` on `queue_id` (using a direct
-/// `copy_texture_whole` when format, extent, and `framebuffer_only == 0` match,
-/// or a fullscreen-triangle render pass with aspect-preserving viewport
-/// otherwise), commit with `wait_drawable` / `signal_drawable`, and leave the
-/// acquired drawable pending for `D3d12Device.swapchain_present` to present.
-///
-/// Returns `false` when `sc_id` is headless or `nextDrawable` yielded `nil`.
-pub fn CmdRuntime.present_swapchain_blit(
+/// Return the allocation / reuse counters for `queue_id`'s pooled `Present` ring.
+pub fn CmdRuntime.queue_present_ring_stats(
+    rt: CmdRuntime,
+    queue_id: QueueId,
+) -> PresentRingStats fails { CmdError } {
+    rt.require_alive()?
+    let q = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
+    PresentRingStats {
+        alloc_count: q.present_ring_alloc_count
+        reuse_count: q.present_ring_reuse_count
+    }
+}
+
+/// Phase 1 of split `Present`: under the caller's D3D12/DXGI locks, validate
+/// `queue_id` and `sc_id`, snapshot and retain the `CAMetalLayer`, current back
+/// buffer texture, optional layer residency set, and present viewport.
+/// Returns `.None` for headless swapchains.
+pub fn CmdRuntime.prepare_present_blit(
     mut rt: CmdRuntime,
-    mut dev: d3d12_resources.D3d12Device,
+    dev: d3d12_resources.D3d12Device,
     queue_id: QueueId,
     sc_id: d3d12_resources.SwapchainId,
-) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
-    let mtl = rt.ensure_device(dev)?
+) -> Option<PreparedPresent> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let _ = rt.ensure_device(dev)?
     let _ = rt.reap_completed()
-    let is_headless = try { dev.get_swapchain(sc_id)?.is_headless() } catch {
-        e => fail CmdError.from_resource(e)
-    }
-    if is_headless {
-        return false
-    }
-    let pool = port_metal4.pool_push()
-    defer port_metal4.pool_pop(pool)
-
-    let (src_tex, layer_res, vp) = try {
+    let _ = rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")?
+    let (layer, src_tex, layer_res) = try {
         let sc = dev.get_swapchain(sc_id)?
+        let .Some(l) = sc.layer() else {
+            return .None
+        }
+        if sc.has_pending_drawable() {
+            fail d3d12_resources.D3d12Error.WasStillDrawing {
+                message: "a swapchain drawable is already acquired; present or discard it first"
+            }
+        }
         let bb_id = sc.get_buffer(sc.current_back_buffer_index())?
         let .Some(tex) = dev.get_resource(bb_id)?.mtl_texture() else {
             fail d3d12_resources.D3d12Error.InvalidCall { message: "swapchain back buffer is not a texture" }
         }
-        (tex, sc.residency_set(), sc.present_viewport()?)
+        (l, tex, sc.residency_set())
     } catch {
         e => fail CmdError.from_resource(e)
     }
-    let ad_opt = match (try dev.swapchain_acquire_next_drawable(sc_id)) {
+    let vp = match (try { dev.get_swapchain(sc_id)?.present_viewport()? }) {
         .Ok(v) => v
         .Err(e) => {
             if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
             fail CmdError.from_resource(e)
         }
     }
-    let .Some(ad) = ad_opt else {
+    .Some(PreparedPresent {
+        queue_id
+        sc_id
+        layer: layer.retain()
+        src_tex: src_tex.retain()
+        layer_res
+        vp
+    })
+}
+
+/// Phase 3 of split `Present`: adopt an unlocked-acquired drawable into
+/// `prep.sc_id`, acquire/reuse a triple-buffered `Present` slot
+/// (`CommandAllocator`, `CommandBuffer`, and blit `ArgumentTable`), encode the
+/// copy or fullscreen-triangle blit, commit with `wait_drawable` /
+/// `signal_drawable`, and leave the drawable pending for `swapchain_present`.
+/// Always consumes and releases `prep` (and releases `ad` on failure).
+pub fn CmdRuntime.finish_present_blit(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    move prep: PreparedPresent,
+    ad: d3d12_resources.AcquiredDrawable,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let queue_id = prep.queue_id
+    let sc_id = prep.sc_id
+    let layer_h = prep.layer
+    let src_tex = prep.src_tex
+    let layer_res = prep.layer_res
+    let vp = prep.vp
+    port_metal4.release(layer_h.handle())
+
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let mtl = match (try rt.ensure_device(dev)) {
+        .Ok(m) => m
+        .Err(e) => {
+            if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
+            port_metal4.release(src_tex.handle())
+            port_metal4.release(ad.texture.handle())
+            port_metal4.release(ad.drawable.handle())
+            fail e
+        }
+    }
+    let _ = rt.reap_completed()
+
+    if (try dev.swapchain_adopt_pending_drawable(sc_id, ad)) is .Err(e) {
         if layer_res is .Some(lr) { port_metal4.release(lr.handle()) }
-        return false
+        port_metal4.release(src_tex.handle())
+        port_metal4.release(ad.texture.handle())
+        port_metal4.release(ad.drawable.handle())
+        fail CmdError.from_resource(e)
     }
 
-    let retained_handles: Vec<port_metal4.MtlHandle> = []
+    // Build inline submission container owning `layer_res` and `src_tex` (transferred from `prep`).
+    let sub = InFlightSubmission.empty(0u64)
     if layer_res is .Some(lr) {
-        retained_handles.push(lr.handle())
+        sub.push_handle(lr.handle())
     }
-    retained_handles.push(port_metal4.retain(ad.drawable.handle()))
-    retained_handles.push(port_metal4.retain(ad.texture.handle()))
-    retained_handles.push(port_metal4.retain(src_tex.handle()))
+    sub.push_handle(port_metal4.retain(ad.drawable.handle()))
+    sub.push_handle(port_metal4.retain(ad.texture.handle()))
+    sub.push_handle(src_tex.handle())
 
-    let alloc = match (try port_metal4.CommandAllocator.new(mtl)) {
-        .Ok(a) => a
-        .Err(e) => {
-            for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
-            let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
-            fail err_from_metal_alloc(e)
+    // Pick a triple-buffered ring slot and wait if it is still in flight on the GPU.
+    let (slot_idx, slot_ticket, wait_ev, wait_timeout, slot_needs_wait) = {
+        let qv = match (try rt.queues.get_view(queue_id.index(), queue_id.generation(), "QueueId")) {
+            .Ok(v) => v
+            .Err(e) => {
+                release_submission_handles(mut rt, sub, false)
+                let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+                fail e
+            }
+        }
+        let idx = qv.present_ring_cursor % PRESENT_RING_SIZE
+        let s = qv.present_ring[idx]
+        let need_w = s.in_flight_ticket != 0u64 && qv.progress_ev.ev.signaled_value() < s.in_flight_ticket
+        let to = if qv.saw_external_wait { DESTROY_EXTERNAL_WAIT_TIMEOUT_MS } else { WAIT_INFINITE_MS }
+        (idx, s.in_flight_ticket, qv.progress_ev, to, need_w)
+    }
+    let use_pooled = true
+    if slot_needs_wait {
+        if wait_ev.wait_cpu(slot_ticket, wait_timeout) {
+            let _ = rt.reap_queue_index(queue_id.index().to_u64())
+        } else {
+            // Timed out waiting on an unsatisfied external fence: use a one-shot
+            // allocator/buffer instead of resetting an in-flight ring slot.
+            use_pooled = false
         }
     }
-    let cb = match (try port_metal4.CommandBuffer.new(mtl)) {
-        .Ok(c) => c
-        .Err(e) => {
-            port_metal4.release(alloc.handle())
-            for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+
+    let alloc = port_metal4.CommandAllocator.null()
+    let cb = port_metal4.CommandBuffer.null()
+    let pooled_tbl = port_metal4.ArgumentTable.null()
+    if use_pooled {
+        let .Some(q) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
+            release_submission_handles(mut rt, sub, false)
             let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
-            fail err_from_metal_alloc(e)
+            fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
+        }
+        let s = q.present_ring[slot_idx]
+        let still_busy = s.in_flight_ticket != 0u64 && q.progress_ev.ev.signaled_value() < s.in_flight_ticket
+        if still_busy {
+            use_pooled = false
+            rt.queues.put_back(queue_id.index(), move q)
+        } else if !s.alloc.is_null() && !s.cb.is_null() {
+            s.alloc.reset()
+            s.in_flight_ticket = 0u64
+            q.present_ring[slot_idx] = s
+            q.present_ring_cursor = (slot_idx + 1u64) % PRESENT_RING_SIZE
+            q.present_ring_reuse_count += 1u64
+            alloc = s.alloc
+            cb = s.cb
+            pooled_tbl = s.arg_table
+            rt.queues.put_back(queue_id.index(), move q)
+        } else {
+            rt.queues.put_back(queue_id.index(), move q)
+            let new_alloc = match (try port_metal4.CommandAllocator.new(mtl)) {
+                .Ok(a) => a
+                .Err(e) => {
+                    release_submission_handles(mut rt, sub, false)
+                    let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+                    fail err_from_metal_alloc(e)
+                }
+            }
+            let new_cb = match (try port_metal4.CommandBuffer.new(mtl)) {
+                .Ok(c) => c
+                .Err(e) => {
+                    port_metal4.release(new_alloc.handle())
+                    release_submission_handles(mut rt, sub, false)
+                    let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+                    fail err_from_metal_alloc(e)
+                }
+            }
+            if rt.queues.take(queue_id.index(), queue_id.generation()) is .Some(q2) {
+                q2.present_ring[slot_idx] = PresentSlot {
+                    alloc: new_alloc
+                    cb: new_cb
+                    arg_table: port_metal4.ArgumentTable.null()
+                    in_flight_ticket: 0u64
+                }
+                q2.present_ring_cursor = (slot_idx + 1u64) % PRESENT_RING_SIZE
+                q2.present_ring_alloc_count += 1u64
+                rt.queues.put_back(queue_id.index(), move q2)
+                alloc = new_alloc
+                cb = new_cb
+            } else {
+                port_metal4.release(new_cb.handle())
+                port_metal4.release(new_alloc.handle())
+                release_submission_handles(mut rt, sub, false)
+                let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+                fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
+            }
         }
     }
-    retained_handles.push(alloc.handle())
+    if !use_pooled {
+        alloc = match (try port_metal4.CommandAllocator.new(mtl)) {
+            .Ok(a) => a
+            .Err(e) => {
+                release_submission_handles(mut rt, sub, false)
+                let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+                fail err_from_metal_alloc(e)
+            }
+        }
+        cb = match (try port_metal4.CommandBuffer.new(mtl)) {
+            .Ok(c) => c
+            .Err(e) => {
+                port_metal4.release(alloc.handle())
+                release_submission_handles(mut rt, sub, false)
+                let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
+                fail err_from_metal_alloc(e)
+            }
+        }
+        sub.push_handle(alloc.handle())
+        sub.small_cbs[0] = cb
+        sub.small_cb_len = 1u64
+    } else {
+        sub.push_handle(port_metal4.retain(alloc.handle()))
+        sub.small_cbs[0] = cb.retain()
+        sub.small_cb_len = 1u64
+    }
 
     let encode_res = try {
         let src_info = try { src_tex.info()? } catch { e => fail err_from_metal(e) }
@@ -746,10 +1067,26 @@ pub fn CmdRuntime.present_swapchain_blit(
             }
         } else {
             let pso = rt.present_cache.pipeline_for(mtl, dst_info.pixel_format)?
-            let tbl = try { port_metal4.ArgumentTable.new(mtl, 0u32, 1u32, 0u32, false)? } catch {
-                e => fail err_from_metal_alloc(e)
+            let tbl = if !pooled_tbl.is_null() {
+                sub.push_handle(port_metal4.retain(pooled_tbl.handle()))
+                pooled_tbl
+            } else {
+                let created = try { port_metal4.ArgumentTable.new(mtl, 0u32, 1u32, 0u32, false)? } catch {
+                    e => fail err_from_metal_alloc(e)
+                }
+                if use_pooled {
+                    if rt.queues.take(queue_id.index(), queue_id.generation()) is .Some(qt) {
+                        qt.present_ring[slot_idx].arg_table = created
+                        rt.queues.put_back(queue_id.index(), move qt)
+                        sub.push_handle(port_metal4.retain(created.handle()))
+                    } else {
+                        sub.push_handle(created.handle())
+                    }
+                } else {
+                    sub.push_handle(created.handle())
+                }
+                created
             }
-            retained_handles.push(tbl.handle())
             tbl.set_texture(src_tex.gpu_resource_id(), 0u32)
             let color = port_metal4.RenderPassColorDescV2.clear_store(ad.texture, 0.0, 0.0, 0.0, 1.0)
             let re = try {
@@ -778,8 +1115,7 @@ pub fn CmdRuntime.present_swapchain_blit(
         cb.end()
     }
     if encode_res is .Err(e) {
-        port_metal4.release(cb.handle())
-        for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+        release_submission_handles(mut rt, sub, false)
         let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
         fail e
     }
@@ -789,23 +1125,20 @@ pub fn CmdRuntime.present_swapchain_blit(
         dev.core()?.residency
     } catch {
         e => {
-            port_metal4.release(cb.handle())
-            for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+            release_submission_handles(mut rt, sub, false)
             let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
             fail CmdError.from_resource(e)
         }
     }
     let .Some(q) = rt.queues.take(queue_id.index(), queue_id.generation()) else {
-        port_metal4.release(cb.handle())
-        for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+        release_submission_handles(mut rt, sub, false)
         let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
         fail .StaleHandle { kind: "QueueId", raw: queue_id.to_raw() }
     }
     if q.attached_dev_residency.handle().bits() != dev_res_cur.handle().bits() {
         if (try dev.attach_residency(q.mtl)) is .Err(e) {
             rt.queues.put_back(queue_id.index(), move q)
-            port_metal4.release(cb.handle())
-            for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+            release_submission_handles(mut rt, sub, false)
             let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
             fail CmdError.from_resource(e)
         }
@@ -817,13 +1150,11 @@ pub fn CmdRuntime.present_swapchain_blit(
     }
     q.mtl.wait_drawable(ad.drawable)
     let _ = q.inflight_atomic.fetch_add(1u64)
-    let cbs: Vec<port_metal4.CommandBuffer> = [cb]
-    let commit_res = try q.mtl.commit(cbs.view_of(), q.inflight_atomic, port_metal4.Semaphore.null())
+    let commit_res = try q.mtl.commit(sub.small_cbs[0u64..1u64], q.inflight_atomic, port_metal4.Semaphore.null())
     if commit_res is .Err(me) {
         let _ = q.inflight_atomic.fetch_sub(1u64)
         rt.queues.put_back(queue_id.index(), move q)
-        port_metal4.release(cb.handle())
-        for i in 0u64..retained_handles.len() { port_metal4.release(retained_handles[i]) }
+        release_submission_handles(mut rt, sub, false)
         let _ = (try dev.swapchain_discard_pending_drawable(sc_id)).is_ok()
         dev.mark_device_removed(DXGI_ERROR_DEVICE_REMOVED)
         fail .DeviceRemoved { message: "MTL4 present blit commit failed: ${std.text.show(me)}" }
@@ -833,13 +1164,44 @@ pub fn CmdRuntime.present_swapchain_blit(
     q.next_ticket = ticket
     q.submit_count = wrapping_inc_u64(q.submit_count)
     q.progress_ev.signal_gpu(q.mtl, ticket)
-    q.in_flight.push(InFlightSubmission {
-        ticket
-        cmd_buffers: cbs
-        allocators: []
-        scratch_buffers: []
-        retained_handles
-    })
+    if use_pooled {
+        q.present_ring[slot_idx].in_flight_ticket = ticket
+    }
+    sub.ticket = ticket
+    q.in_flight.push(move sub)
     rt.queues.put_back(queue_id.index(), move q)
     true
+}
+
+/// Acquire the next `CAMetalDrawable` for a layer-backed swapchain, blit the
+/// current back buffer into `drawable.texture` on `queue_id` (using a direct
+/// `copy_texture_whole` when format, extent, and `framebuffer_only == 0` match,
+/// or a fullscreen-triangle render pass with aspect-preserving viewport
+/// otherwise), commit with `wait_drawable` / `signal_drawable`, and leave the
+/// acquired drawable pending for `D3d12Device.swapchain_present` to present.
+///
+/// Backwards-compatible wrapper over `prepare_present_blit`,
+/// `acquire_prepared_drawable`, and `finish_present_blit`. Returns `false` when
+/// `sc_id` is headless or `nextDrawable` yielded `nil`.
+pub fn CmdRuntime.present_swapchain_blit(
+    mut rt: CmdRuntime,
+    mut dev: d3d12_resources.D3d12Device,
+    queue_id: QueueId,
+    sc_id: d3d12_resources.SwapchainId,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let .Some(prep) = rt.prepare_present_blit(dev, queue_id, sc_id)? else {
+        return false
+    }
+    let ad = match (try acquire_prepared_drawable(prep)) {
+        .Ok(.Some(d)) => d
+        .Ok(.None) => {
+            prep.release()
+            return false
+        }
+        .Err(e) => {
+            prep.release()
+            fail e.duplicate()
+        }
+    }
+    rt.finish_present_blit(mut dev, move prep, ad)?
 }

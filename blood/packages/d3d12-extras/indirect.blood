@@ -1030,6 +1030,55 @@ pub fn IndirectCommandBuffer.execute_on_compute_encoder(
     try { enc.execute_commands_in_buffer(icb.mtl, start, count)? } catch { e => fail err_from_metal(e) }
 }
 
+/// GPU-side reset of `[start, start + count)` directly onto `cmd_id`.
+pub fn IndirectCommandBuffer.reset_on_cmdlist(
+    icb: IndirectCommandBuffer,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    let ce = try { rt.begin_ext_compute_encoder(dev, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    icb.reset_on_compute_encoder(ce, start, count)?
+    try { rt.finish_ext_compute_encoder(cmd_id, [icb.mtl.handle()])? } catch { e => fail err_from_cmd(e) }
+}
+
+/// Execute `[start, start + count)` of a graphics ICB directly onto `cmd_id`.
+pub fn IndirectCommandBuffer.execute_on_cmdlist_render(
+    icb: IndirectCommandBuffer,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    let prep_opt = try { rt.begin_ext_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    let .Some(pd) = prep_opt else { return }
+    icb.execute_on_render_encoder(pd.encoder, start, count)?
+    try { rt.finish_ext_render_encoder(cmd_id, [icb.mtl.handle()], true)? } catch { e => fail err_from_cmd(e) }
+}
+
+/// Execute `[start, start + count)` of a compute ICB directly onto `cmd_id`.
+pub fn IndirectCommandBuffer.execute_on_cmdlist_compute(
+    icb: IndirectCommandBuffer,
+    mut rt: d3d12_cmdlist.CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    psos: d3d12_pipeline.PipelineStore,
+    cmd_id: d3d12_cmdlist.CmdListId,
+    start: u32,
+    count: u32,
+) needs { port_metal4.Metal4Ffi } fails { ExtrasError } {
+    icb.require_alive()?
+    let prep_opt = try { rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+    let .Some(pd) = prep_opt else { return }
+    icb.execute_on_compute_encoder(pd.encoder, start, count)?
+    try { rt.finish_ext_compute_encoder(cmd_id, [icb.mtl.handle()])? } catch { e => fail err_from_cmd(e) }
+}
+
 /// Remove residency (if registered) and release the underlying ICB handle (idempotent).
 pub fn IndirectCommandBuffer.destroy(
     mut icb: IndirectCommandBuffer,
@@ -1119,13 +1168,14 @@ priv fn check_terminal_and_cmdlist(
     }
 }
 
-/// `ID3D12GraphicsCommandList::ExecuteIndirect` backed by CPU-side expansion
-/// onto `d3d12_cmdlist` when `argument_buffer` (and optional `count_buffer`)
-/// are CPU-accessible.
+/// `ID3D12GraphicsCommandList::ExecuteIndirect`.
 ///
-/// Private (`DEFAULT`-heap) argument or count buffers fail honestly with
-/// `ExtrasError.UnsupportedBridge(...)` because `port_metal4` v2 lacks native
-/// GPU-indirect draw/dispatch selectors.
+/// Uses CPU-side expansion when `argument_buffer` (and optional `count_buffer`)
+/// are CPU-accessible. Single-argument `DEFAULT`-heap (`!is_cpu_accessible()`)
+/// `Draw`, `DrawIndexed`, and `Dispatch` signatures without a GPU-only
+/// `count_buffer` execute natively via `port_metal4` v3 GPU-indirect encoders.
+/// Multi-argument `DEFAULT`-heap signatures and GPU-only `count_buffer`s fail
+/// honestly with `ExtrasError.UnsupportedBridge(...)`.
 pub fn execute_indirect(
     mut rt: d3d12_cmdlist.CmdRuntime,
     dev: d3d12_resources.D3d12Device,
@@ -1142,12 +1192,12 @@ pub fn execute_indirect(
         fail .InvalidArg { message: "ExecuteIndirect argument_buffer_offset ($argument_buffer_offset) must be 4-byte aligned" }
     }
 
-    let (arg_width, arg_cpu) = try {
+    let (arg_width, arg_cpu, arg_handle) = try {
         let r = dev.get_resource(argument_buffer)?
-        if r.mtl_buffer().is_none() {
+        let .Some(b) = r.mtl_buffer() else {
             fail d3d12_resources.D3d12Error.InvalidArg { message: "ExecuteIndirect argument_buffer must be a buffer" }
         }
-        (r.desc().width, r.is_cpu_accessible())
+        (r.desc().width, r.is_cpu_accessible(), b.handle())
     } catch { e => fail err_from_resource(e) }
 
     if argument_buffer_offset > arg_width {
@@ -1197,7 +1247,68 @@ pub fn execute_indirect(
         }
     }
     if !arg_cpu {
-        fail .UnsupportedBridge(cmdlist_missing_indirect_selector(sig.terminal))
+        if sig.modifies_root_args || sig.arguments.len() != 1u64 {
+            fail .UnsupportedBridge(cmdlist_missing_indirect_selector(sig.terminal))
+        }
+        return match sig.terminal {
+            .Dispatch => {
+                let prep_opt = try { rt.begin_ext_compute_dispatch(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+                let .Some(pd) = prep_opt else {
+                    return IndirectExecutionReport {
+                        commands_requested: effective_count
+                        commands_executed: 0u32
+                        commands_skipped_empty: effective_count
+                        terminal: .Dispatch
+                        used_native_indirect: true
+                    }
+                }
+                let rep = execute_dispatch_indirect_on_compute_encoder(
+                    dev, pd.encoder, sig, effective_count, argument_buffer, argument_buffer_offset, pd.threadgroup_size,
+                )?
+                try { rt.finish_ext_compute_encoder(cmd_id, [arg_handle])? } catch { e => fail err_from_cmd(e) }
+                rep
+            }
+            .Draw => {
+                let prep_opt = try { rt.begin_ext_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+                let .Some(pd) = prep_opt else {
+                    return IndirectExecutionReport {
+                        commands_requested: effective_count
+                        commands_executed: 0u32
+                        commands_skipped_empty: effective_count
+                        terminal: .Draw
+                        used_native_indirect: true
+                    }
+                }
+                let rep = execute_draw_indirect_on_render_encoder(
+                    dev, pd.encoder, pd.primitive_type, sig, effective_count, argument_buffer, argument_buffer_offset,
+                )?
+                try { rt.finish_ext_render_encoder(cmd_id, [arg_handle], false)? } catch { e => fail err_from_cmd(e) }
+                rep
+            }
+            .DrawIndexed => {
+                let prep_opt = try { rt.begin_ext_render_encoder(dev, psos, cmd_id)? } catch { e => fail err_from_cmd(e) }
+                let .Some(pd) = prep_opt else {
+                    return IndirectExecutionReport {
+                        commands_requested: effective_count
+                        commands_executed: 0u32
+                        commands_skipped_empty: effective_count
+                        terminal: .DrawIndexed
+                        used_native_indirect: true
+                    }
+                }
+                if !pd.has_index_buffer {
+                    try { rt.finish_ext_render_encoder(cmd_id, [], false)? } catch { e => fail err_from_cmd(e) }
+                    fail .InvalidCall { message: "ExecuteIndirect DrawIndexed requires a bound index buffer" }
+                }
+                let rep = execute_draw_indexed_indirect_on_render_encoder(
+                    dev, pd.encoder, pd.primitive_type, pd.index_type, pd.index_gpu_addr, pd.index_len,
+                    sig, effective_count, argument_buffer, argument_buffer_offset,
+                )?
+                try { rt.finish_ext_render_encoder(cmd_id, [arg_handle], false)? } catch { e => fail err_from_cmd(e) }
+                rep
+            }
+            _ => fail .UnsupportedBridge(cmdlist_missing_indirect_selector(sig.terminal))
+        }
     }
 
     let staged = make_zero_vec(total_bytes)

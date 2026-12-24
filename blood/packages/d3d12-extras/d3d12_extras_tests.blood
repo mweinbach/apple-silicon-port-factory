@@ -1776,3 +1776,88 @@ test "live metal4 v3 mesh pipeline draw and metalfx temporal scaler" {
         }
     }
 }
+
+test "execute_indirect default heap native gpu dispatch and icb cmdlist wiring" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: [
+                dxbc_core.RootParameter {
+                    visibility: d3d12_pipeline.VISIBILITY_ALL
+                    kind: .Descriptor(.Uav, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+                },
+            ]
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail err_from_pipeline(e) }
+        let msl = """
+#include <metal_stdlib>
+using namespace metal;
+struct Root { device uint *out; };
+kernel void cs_gpu_ind(constant Root &r [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    r.out[tid] = 0x5000u + tid;
+}
+"""
+        let cpso = try {
+            psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+                shader: .Msl { source: msl, entry: "cs_gpu_ind" }
+                root_signature: .Some(rs_desc)
+                threadgroup_size: .Some([4u32, 1u32, 1u32])
+                label: "extras-gpu-ind-cs"
+            })?
+        } catch { e => fail err_from_pipeline(e) }
+        let sig = CommandSignature.validate(CommandSignatureDesc {
+            byte_stride: 12u32
+            arguments: [IndirectArgumentDesc.of(.Dispatch)]
+        })?
+        let (args_up, _) = mk_upload_buf(mut dev, pack_u32s([2u32, 1u32, 1u32]).view_of(), "gpu-ind-up")?
+        let (args_def, _) = mk_default_buf(mut dev, 16u64, d3d12_types.RESOURCE_FLAG_NONE, d3d12_resources.STATE_COPY_DEST, "gpu-ind-def")?
+        let (out_def, out_va) = mk_default_buf(mut dev, 32u64, d3d12_types.RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, d3d12_resources.STATE_UNORDERED_ACCESS, "gpu-ind-out")?
+        let rb = mk_readback_buf(mut dev, 32u64, "gpu-ind-rb")?
+
+        let q = try { rt.create_command_queue(dev, d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_COMPUTE }, "gpu-ind-q")? } catch { e => fail err_from_cmd(e) }
+        let alloc = try { rt.create_command_allocator(dev, .Compute)? } catch { e => fail err_from_cmd(e) }
+        let cmd = try { rt.create_command_list(dev, .Compute, alloc, .None)? } catch { e => fail err_from_cmd(e) }
+        try {
+            rt.copy_buffer_region(dev, cmd, args_def, 0u64, args_up, 0u64, 12u64)?
+            rt.resource_barrier(mut dev, cmd, [
+                d3d12_cmdlist.ResourceBarrier.transition_all(args_def, d3d12_resources.STATE_COPY_DEST, d3d12_resources.STATE_INDIRECT_ARGUMENT),
+            ])?
+            rt.set_compute_root_signature(psos, cmd, rs_id)?
+            rt.set_pipeline_state_compute(cmd, cpso)?
+            rt.set_compute_root_uav(cmd, 0u32, out_va)?
+        } catch { e => fail err_from_cmd(e) }
+        let rep = execute_indirect(mut rt, dev, psos, cmd, sig, 1u32, args_def, 0u64, .None)?
+        assert rep.used_native_indirect && rep.commands_executed == 1u32
+        let c_icb = IndirectCommandBuffer.create(
+            dev, port_metal4.IndirectCommandBufferDesc.defaults(port_metal4.ICB_CMD_CONCURRENT_DISPATCH),
+            2u32, port_metal4.RESOURCE_STORAGE_PRIVATE, "gpu-ind-icb",
+        )?
+        defer c_icb.destroy(dev)
+        c_icb.reset_on_cmdlist(mut rt, dev, cmd, 0u32, 2u32)?
+        try {
+            rt.resource_barrier(mut dev, cmd, [
+                d3d12_cmdlist.ResourceBarrier.transition_all(out_def, d3d12_resources.STATE_UNORDERED_ACCESS, d3d12_resources.STATE_COPY_SOURCE),
+            ])?
+            rt.copy_buffer_region(dev, cmd, rb, 0u64, out_def, 0u64, 32u64)?
+            rt.close_command_list(dev, cmd)?
+            rt.execute_command_lists(mut dev, q, [cmd])?
+            rt.queue_wait_idle(dev, q)?
+        } catch { e => fail err_from_cmd(e) }
+        let words = read_u32s(dev, rb, 8u64)?
+        for i in 0u64..8u64 {
+            assert words[i] == 0x5000u32 + i.to_u32()
+        }
+        // Raw extension-encoded committed list honestly rejects re-execution without crashing.
+        assert (try rt.execute_command_lists(mut dev, q, [cmd])) is .Err(.NotImplemented { .. })
+    }
+}

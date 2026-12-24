@@ -16,13 +16,21 @@ pub const D3D12_DLL: str = "d3d12.dll"
 /// Offset from `rsp` to the 5th Win64 argument (`index == 4`) on `HostCall`.
 pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20
 
-/// Canonical fixed Windows PE export ordinal for `d3d12.dll!D3D12CreateDevice`.
+/// Canonical fixed Windows PE export ordinals for `d3d12.dll`.
+pub const D3D12_ORD_GET_BEHAVIOR_VALUE: u16 = 100
 pub const D3D12_ORD_CREATE_DEVICE: u16 = 101
-/// Canonical fixed Windows PE export ordinal for `d3d12.dll!D3D12GetDebugInterface`.
 pub const D3D12_ORD_GET_DEBUG_INTERFACE: u16 = 102
+pub const D3D12_ORD_CORE_CREATE_LAYERED_DEVICE: u16 = 104
+pub const D3D12_ORD_CORE_GET_LAYERED_DEVICE_SIZE: u16 = 105
+pub const D3D12_ORD_CORE_REGISTER_LAYERS: u16 = 106
+pub const D3D12_ORD_CREATE_ROOT_SIG_DESER: u16 = 107
+pub const D3D12_ORD_CREATE_VERSIONED_ROOT_SIG_DESER: u16 = 108
+pub const D3D12_ORD_ENABLE_EXPERIMENTAL_FEATURES: u16 = 110
+pub const D3D12_ORD_SERIALIZE_ROOT_SIG: u16 = 115
+pub const D3D12_ORD_SERIALIZE_VERSIONED_ROOT_SIG: u16 = 116
 
 /// Exact `d3d12.dll` export names in canonical dispatch order (`0..D3D12_EXPORT_COUNT`).
-pub const D3D12_EXPORT_NAMES: [str; 11] = [
+pub const D3D12_EXPORT_NAMES: [str; 13] = [
     "D3D12CreateDevice"
     "D3D12SerializeRootSignature"
     "D3D12SerializeVersionedRootSignature"
@@ -34,13 +42,24 @@ pub const D3D12_EXPORT_NAMES: [str; 11] = [
     "D3D12CoreCreateLayeredDevice"
     "D3D12CoreGetLayeredDeviceSize"
     "D3D12CoreRegisterLayers"
+    "GetBehaviorValue"
+    "D3D12GetInterface"
 ]
 
 /// Return the canonical fixed export ordinal for index `i` in `D3D12_EXPORT_NAMES`, if any.
 pub fn d3d12_ordinal_for_index(i: u64) -> Option<u16> {
     match i {
+        11u64 => .Some(D3D12_ORD_GET_BEHAVIOR_VALUE)
         0u64 => .Some(D3D12_ORD_CREATE_DEVICE)
         5u64 => .Some(D3D12_ORD_GET_DEBUG_INTERFACE)
+        8u64 => .Some(D3D12_ORD_CORE_CREATE_LAYERED_DEVICE)
+        9u64 => .Some(D3D12_ORD_CORE_GET_LAYERED_DEVICE_SIZE)
+        10u64 => .Some(D3D12_ORD_CORE_REGISTER_LAYERS)
+        3u64 => .Some(D3D12_ORD_CREATE_ROOT_SIG_DESER)
+        4u64 => .Some(D3D12_ORD_CREATE_VERSIONED_ROOT_SIG_DESER)
+        6u64 => .Some(D3D12_ORD_ENABLE_EXPERIMENTAL_FEATURES)
+        1u64 => .Some(D3D12_ORD_SERIALIZE_ROOT_SIG)
+        2u64 => .Some(D3D12_ORD_SERIALIZE_VERSIONED_ROOT_SIG)
         _ => .None
     }
 }
@@ -48,8 +67,46 @@ pub fn d3d12_ordinal_for_index(i: u64) -> Option<u16> {
 /// Return all canonical fixed `(ordinal, symbol_name)` aliases exposed by `d3d12.dll`.
 pub fn export_ordinals() -> Vec<(u16, str)> {
     [
+        (D3D12_ORD_GET_BEHAVIOR_VALUE, "GetBehaviorValue")
         (D3D12_ORD_CREATE_DEVICE, "D3D12CreateDevice")
         (D3D12_ORD_GET_DEBUG_INTERFACE, "D3D12GetDebugInterface")
+        (D3D12_ORD_CORE_CREATE_LAYERED_DEVICE, "D3D12CoreCreateLayeredDevice")
+        (D3D12_ORD_CORE_GET_LAYERED_DEVICE_SIZE, "D3D12CoreGetLayeredDeviceSize")
+        (D3D12_ORD_CORE_REGISTER_LAYERS, "D3D12CoreRegisterLayers")
+        (D3D12_ORD_CREATE_ROOT_SIG_DESER, "D3D12CreateRootSignatureDeserializer")
+        (D3D12_ORD_CREATE_VERSIONED_ROOT_SIG_DESER, "D3D12CreateVersionedRootSignatureDeserializer")
+        (D3D12_ORD_ENABLE_EXPERIMENTAL_FEATURES, "D3D12EnableExperimentalFeatures")
+        (D3D12_ORD_SERIALIZE_ROOT_SIG, "D3D12SerializeRootSignature")
+        (D3D12_ORD_SERIALIZE_VERSIONED_ROOT_SIG, "D3D12SerializeVersionedRootSignature")
+    ]
+}
+
+/// Exact `d3d12core.dll` function export names (Agility SDK).
+pub const D3D12CORE_EXPORT_NAMES: [str; 4] = [
+    "D3D12GetInterface"
+    "D3D12CoreCreateLayeredDevice"
+    "D3D12CoreGetLayeredDeviceSize"
+    "D3D12CoreRegisterLayers"
+]
+
+/// Return the synthetic thunk VA for `d3d12core.dll` export index `i` (`0..4`),
+/// reusing the shared `d3d12.dll` dispatch band at `DISPATCH_BASE`.
+pub fn d3d12core_export_va(index: u64) -> u64 {
+    let d3d12_idx = match index {
+        0u64 => 12u64
+        1u64 => 8u64
+        2u64 => 9u64
+        3u64 => 10u64
+        _ => 12u64
+    }
+    export_va(d3d12_idx)
+}
+
+/// Return the canonical fixed `(ordinal, symbol_name)` aliases exposed by `d3d12core.dll`.
+pub fn d3d12core_export_ordinals() -> Vec<(u16, str)> {
+    [
+        (D3D12CORE_ORD_GET_INTERFACE, "D3D12GetInterface")
+        (D3D12CORE_ORD_SDK_VERSION, "D3D12SDKVersion")
     ]
 }
 
@@ -226,6 +283,54 @@ pub fn register_exports_at(
     }
 }
 
+/// Register the 4 `d3d12core.dll` function exports plus the `D3D12SDKVersion`
+/// data export (when `sdk_version_va != 0`) and fixed ordinals (`#1`, `#2`)
+/// using the shared `d3d12.dll` dispatch band at `DISPATCH_BASE`.
+pub fn register_d3d12core_exports(mut reg: win32_abi_core.DllRegistry, sdk_version_va: u64) {
+    for i in 0u64..4u64 {
+        let name = D3D12CORE_EXPORT_NAMES[i]
+        reg.register_export(D3D12CORE_DLL, .Name(name.clone()), .FnPtr(d3d12core_export_va(i)))
+    }
+    reg.register_export(D3D12CORE_DLL, .Ordinal(D3D12CORE_ORD_GET_INTERFACE), .FnPtr(d3d12core_export_va(0u64)))
+    if sdk_version_va != 0 {
+        reg.register_export(D3D12CORE_DLL, .Name("D3D12SDKVersion"), .DataPtr(sdk_version_va))
+        reg.register_export(D3D12CORE_DLL, .Ordinal(D3D12CORE_ORD_SDK_VERSION), .DataPtr(sdk_version_va))
+    }
+}
+
+/// Register the 4 `d3d12core.dll` function exports (at `base + d3d12_idx * stride`)
+/// plus the `D3D12SDKVersion` data export (`sdk_version_va`) and fixed ordinals.
+pub fn register_d3d12core_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+    sdk_version_va: u64,
+) fails { RegisterError } {
+    if base == 0 {
+        fail .NullBase
+    }
+    if stride == 0 {
+        fail .ZeroStride
+    }
+    let span = try { port_bytes.checked_mul_u64(D3D12_EXPORT_COUNT - 1, stride)? } catch {
+        _ => fail .AddressOverflow
+    }
+    let _ = try { port_bytes.checked_add_u64(base, span)? } catch {
+        _ => fail .AddressOverflow
+    }
+    let map_idx: [u64; 4] = [12u64, 8u64, 9u64, 10u64]
+    for i in 0u64..4u64 {
+        let name = D3D12CORE_EXPORT_NAMES[i]
+        let va = base + map_idx[i] * stride
+        reg.register_export(D3D12CORE_DLL, .Name(name.clone()), .FnPtr(va))
+    }
+    reg.register_export(D3D12CORE_DLL, .Ordinal(D3D12CORE_ORD_GET_INTERFACE), .FnPtr(base + 12u64 * stride))
+    if sdk_version_va != 0 {
+        reg.register_export(D3D12CORE_DLL, .Name("D3D12SDKVersion"), .DataPtr(sdk_version_va))
+        reg.register_export(D3D12CORE_DLL, .Ordinal(D3D12CORE_ORD_SDK_VERSION), .DataPtr(sdk_version_va))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-class & top-level dispatch
 // ---------------------------------------------------------------------------
@@ -295,9 +400,11 @@ pub fn dispatch_va(
             4 => d3d12_create_versioned_root_signature_deserializer(mut st, args.rcx, args.rdx, args.r8, args.r9)
             5 => d3d12_get_debug_interface(args.rcx, args.rdx)
             6 => d3d12_enable_experimental_features(args.u32(0), args.rdx, args.r8, args.r9)
-            7 => d3d12_create_device_factory(args.u32(0), args.rdx, args.r8, args.r9)
-            8 => d3d12_core_create_layered_device(args.rcx, args.u32(1), args.r8, args.r9, args.arg(4))
-            10 => d3d12_core_register_layers(args.rcx, args.u32(1))
+            7 => d3d12_create_device_factory_with_state(mut st, args.u32(0), args.rdx, args.r8, args.r9)
+            8 => d3d12_core_create_layered_device_with_state(mut st, args.rcx, args.u32(1), args.r8, args.r9, args.arg(4))
+            10 => d3d12_core_register_layers_stateful(args.rcx, args.u32(1))
+            11 => d3d12_get_behavior_value(st, args.rcx, args.rdx)
+            12 => d3d12_get_interface(mut st, args.rcx, args.rdx, args.r8)
             _ => E_NOTIMPL
         }
         return .Some(ret.to_u64())
@@ -409,6 +516,24 @@ pub fn dispatch_va(
         let slot = mid - METHOD_QUERY_HEAP_BASE
         return .Some(dispatch_d3d12_device_child(mut st, slot, args))
     }
-    let slot = mid - METHOD_COMMAND_SIG_BASE
-    .Some(dispatch_d3d12_device_child(mut st, slot, args))
+    if mid < METHOD_TOOLS_BASE {
+        let slot = mid - METHOD_COMMAND_SIG_BASE
+        return .Some(dispatch_d3d12_device_child(mut st, slot, args))
+    }
+    if mid < METHOD_DRED_SETTINGS_BASE {
+        return .Some(dispatch_tools_slots(mut st, mid - METHOD_TOOLS_BASE, args))
+    }
+    if mid < METHOD_APP_IDENTITY_BASE {
+        return .Some(dispatch_dred_settings_slots(mut st, mid - METHOD_DRED_SETTINGS_BASE, args))
+    }
+    if mid < METHOD_DEVICE_FACTORY_BASE {
+        return .Some(dispatch_app_identity_slots(mut st, mid - METHOD_APP_IDENTITY_BASE, args))
+    }
+    if mid < METHOD_DEVICE_CONFIG_BASE {
+        return .Some(dispatch_device_factory_slots(mut st, mid - METHOD_DEVICE_FACTORY_BASE, args))
+    }
+    if mid < METHOD_SDK_CONFIG_BASE {
+        return .Some(dispatch_device_config_slots(mut st, mid - METHOD_DEVICE_CONFIG_BASE, args))
+    }
+    .Some(dispatch_sdk_config_slots(mut st, mid - METHOD_SDK_CONFIG_BASE, args))
 }

@@ -30,6 +30,7 @@ pub const DIRTY_GFX_TARGETS: u32 = 1 << 9
 pub const DIRTY_CS_PSO: u32 = 1 << 10
 pub const DIRTY_CS_ROOT: u32 = 1 << 11
 pub const DIRTY_CS_HEAPS: u32 = 1 << 12
+pub const DIRTY_GFX_DEPTH_BOUNDS: u32 = 1 << 13
 
 pub const DIRTY_GFX_ALL: u32 =
     DIRTY_GFX_PSO
@@ -42,8 +43,32 @@ pub const DIRTY_GFX_ALL: u32 =
     | DIRTY_GFX_BLEND_FACTOR
     | DIRTY_GFX_STENCIL_REF
     | DIRTY_GFX_TARGETS
+    | DIRTY_GFX_DEPTH_BOUNDS
 
 pub const DIRTY_CS_ALL: u32 = DIRTY_CS_PSO | DIRTY_CS_ROOT | DIRTY_CS_HEAPS
+
+/// `D3D12_PREDICATION_OP_EQUAL_ZERO`.
+pub const PREDICATION_OP_EQUAL_ZERO: u32 = 0
+/// `D3D12_PREDICATION_OP_NOT_EQUAL_ZERO`.
+pub const PREDICATION_OP_NOT_EQUAL_ZERO: u32 = 1
+
+/// Recorded `SetPredication` state (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct PredicationState {
+    pub buffer: Option<d3d12_resources.ResourceId>
+    pub aligned_offset: u64
+    pub op: u32
+    pub cpu_skip: bool
+}
+
+pub fn PredicationState.none() -> PredicationState {
+    PredicationState {
+        buffer: .None
+        aligned_offset: 0u64
+        op: PREDICATION_OP_EQUAL_ZERO
+        cpu_skip: false
+    }
+}
 
 // ---------------------------------------------------------------------------
 // D3D12 IA view descriptors (16 bytes each, Windows x64 C layout)
@@ -174,6 +199,20 @@ struct EncoderState {
     /// Deduplication sets for retained handles and static sampler buffers.
     retained_ids: Set<u64>
     static_sampler_ids: Set<u64>
+    /// Cached result of clamping `state.scissors` to `(pass_width, pass_height)`.
+    cached_scissors_empty: bool
+    /// Whether `gfx_arg_table` / `cs_arg_table` is already bound on the open encoder.
+    gfx_arg_table_bound: bool
+    cs_arg_table_bound: bool
+    /// Per-resource barrier state tracker (read-to-read elision & `BEGIN_ONLY` deferral).
+    barrier_tracker: BarrierTracker
+    /// Count and last diagnostic message for non-fatal unsupported calls (do not poison `Close`).
+    non_fatal_unsupported_count: u64
+    last_unsupported_msg: str
+    /// Metal 4 encoder replay log used if a committed command list is re-executed.
+    replay: ReplayLog
+    /// Set when raw extension encoder passes or MetalFX scalers were recorded directly.
+    has_unreplayable_ext: bool
 }
 
 fn EncoderState.new() -> EncoderState {
@@ -200,6 +239,14 @@ fn EncoderState.new() -> EncoderState {
         cur_upload_cap: 0u64
         retained_ids: Set.new()
         static_sampler_ids: Set.new()
+        cached_scissors_empty: false
+        gfx_arg_table_bound: false
+        cs_arg_table_bound: false
+        barrier_tracker: BarrierTracker.new()
+        non_fatal_unsupported_count: 0u64
+        last_unsupported_msg: ""
+        replay: ReplayLog.new()
+        has_unreplayable_ext: false
     }
 }
 
@@ -227,6 +274,13 @@ pub struct RecordedState {
     pub dsv: Option<d3d12_resources.TargetView>
     pub blend_factor: [f32; 4]
     pub stencil_ref: u32
+    pub back_stencil_ref: u32
+    pub separate_stencil_ref: bool
+    pub depth_bounds_min: f32
+    pub depth_bounds_max: f32
+    pub depth_bounds_set: bool
+    pub predication: PredicationState
+    pub sample_positions: Vec<port_metal4.SamplePosition>
     pub active_encoder: ActiveEncoder
     pub dirty: u32
 }
@@ -260,6 +314,13 @@ pub fn RecordedState.new() -> RecordedState {
         dsv: .None
         blend_factor: [1.0f32, 1.0f32, 1.0f32, 1.0f32]
         stencil_ref: 0u32
+        back_stencil_ref: 0u32
+        separate_stencil_ref: false
+        depth_bounds_min: 0.0f32
+        depth_bounds_max: 1.0f32
+        depth_bounds_set: false
+        predication: PredicationState.none()
+        sample_positions: []
         active_encoder: .None
         dirty: DIRTY_GFX_ALL | DIRTY_CS_ALL
     }

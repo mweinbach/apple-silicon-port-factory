@@ -46,7 +46,7 @@ pub const DISPATCH_STRIDE: u64 = 16
 pub const DISPATCH_BASE: u64 = 0xFFFF_4433_4400_0000
 
 /// Number of `d3d12.dll` exports in `D3D12_EXPORT_NAMES`.
-pub const D3D12_EXPORT_COUNT: u64 = 11
+pub const D3D12_EXPORT_COUNT: u64 = 13
 
 /// Exact Windows x64 COM vtable slot counts.
 pub const IUNKNOWN_VTABLE_LEN: u64 = 3
@@ -57,7 +57,7 @@ pub const DEVICE_VTABLE_LEN: u64 = 79
 pub const QUEUE_VTABLE_LEN: u64 = 19
 pub const ALLOCATOR_VTABLE_LEN: u64 = 9
 pub const CMDLIST_CORE_VTABLE_LEN: u64 = 60
-pub const CMDLIST_VTABLE_LEN: u64 = 81
+pub const CMDLIST_VTABLE_LEN: u64 = 82
 pub const RESOURCE_CORE_VTABLE_LEN: u64 = 15
 pub const RESOURCE_VTABLE_LEN: u64 = 17
 pub const HEAP_CORE_VTABLE_LEN: u64 = 9
@@ -72,6 +72,12 @@ pub const COMMAND_SIG_VTABLE_LEN: u64 = 8
 pub const BLOB_VTABLE_LEN: u64 = 5
 pub const ROOT_SIG_DESER_VTABLE_LEN: u64 = 4
 pub const VERSIONED_ROOT_SIG_DESER_VTABLE_LEN: u64 = 5
+pub const TOOLS_VTABLE_LEN: u64 = 5
+pub const DRED_SETTINGS_VTABLE_LEN: u64 = 8
+pub const APP_IDENTITY_VTABLE_LEN: u64 = 4
+pub const DEVICE_FACTORY_VTABLE_LEN: u64 = 10
+pub const DEVICE_CONFIG_VTABLE_LEN: u64 = 7
+pub const SDK_CONFIG_VTABLE_LEN: u64 = 6
 
 /// Contiguous method-ID bases inside `[dispatch_base, dispatch_end)`.
 pub const METHOD_EXPORT_BASE: u64 = 0
@@ -90,7 +96,13 @@ pub const METHOD_ROOT_SIG_DESER_BASE: u64 = METHOD_BLOB_BASE + BLOB_VTABLE_LEN
 pub const METHOD_VERSIONED_ROOT_SIG_DESER_BASE: u64 = METHOD_ROOT_SIG_DESER_BASE + ROOT_SIG_DESER_VTABLE_LEN
 pub const METHOD_QUERY_HEAP_BASE: u64 = METHOD_VERSIONED_ROOT_SIG_DESER_BASE + VERSIONED_ROOT_SIG_DESER_VTABLE_LEN
 pub const METHOD_COMMAND_SIG_BASE: u64 = METHOD_QUERY_HEAP_BASE + QUERY_HEAP_VTABLE_LEN
-pub const TOTAL_METHOD_COUNT: u64 = METHOD_COMMAND_SIG_BASE + COMMAND_SIG_VTABLE_LEN
+pub const METHOD_TOOLS_BASE: u64 = METHOD_COMMAND_SIG_BASE + COMMAND_SIG_VTABLE_LEN
+pub const METHOD_DRED_SETTINGS_BASE: u64 = METHOD_TOOLS_BASE + TOOLS_VTABLE_LEN
+pub const METHOD_APP_IDENTITY_BASE: u64 = METHOD_DRED_SETTINGS_BASE + DRED_SETTINGS_VTABLE_LEN
+pub const METHOD_DEVICE_FACTORY_BASE: u64 = METHOD_APP_IDENTITY_BASE + APP_IDENTITY_VTABLE_LEN
+pub const METHOD_DEVICE_CONFIG_BASE: u64 = METHOD_DEVICE_FACTORY_BASE + DEVICE_FACTORY_VTABLE_LEN
+pub const METHOD_SDK_CONFIG_BASE: u64 = METHOD_DEVICE_CONFIG_BASE + DEVICE_CONFIG_VTABLE_LEN
+pub const TOTAL_METHOD_COUNT: u64 = METHOD_SDK_CONFIG_BASE + SDK_CONFIG_VTABLE_LEN
 
 /// Exclusive upper bound of the default dispatch range.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_METHOD_COUNT * DISPATCH_STRIDE)
@@ -147,6 +159,12 @@ pub enum ComKind {
     Blob
     RootSigDeserializer
     VersionedRootSigDeserializer
+    Tools
+    DredSettings
+    ApplicationIdentity
+    DeviceFactory
+    DeviceConfiguration
+    SdkConfiguration
 }
 
 /// Return the exact Win64 vtable slot count for `kind`.
@@ -167,6 +185,12 @@ pub fn ComKind.vtable_len(kind: ComKind) -> u64 {
         .Blob => BLOB_VTABLE_LEN
         .RootSigDeserializer => ROOT_SIG_DESER_VTABLE_LEN
         .VersionedRootSigDeserializer => VERSIONED_ROOT_SIG_DESER_VTABLE_LEN
+        .Tools => TOOLS_VTABLE_LEN
+        .DredSettings => DRED_SETTINGS_VTABLE_LEN
+        .ApplicationIdentity => APP_IDENTITY_VTABLE_LEN
+        .DeviceFactory => DEVICE_FACTORY_VTABLE_LEN
+        .DeviceConfiguration => DEVICE_CONFIG_VTABLE_LEN
+        .SdkConfiguration => SDK_CONFIG_VTABLE_LEN
     }
 }
 
@@ -188,13 +212,28 @@ pub fn ComKind.method_base(kind: ComKind) -> u64 {
         .Blob => METHOD_BLOB_BASE
         .RootSigDeserializer => METHOD_ROOT_SIG_DESER_BASE
         .VersionedRootSigDeserializer => METHOD_VERSIONED_ROOT_SIG_DESER_BASE
+        .Tools => METHOD_TOOLS_BASE
+        .DredSettings => METHOD_DRED_SETTINGS_BASE
+        .ApplicationIdentity => METHOD_APP_IDENTITY_BASE
+        .DeviceFactory => METHOD_DEVICE_FACTORY_BASE
+        .DeviceConfiguration => METHOD_DEVICE_CONFIG_BASE
+        .SdkConfiguration => METHOD_SDK_CONFIG_BASE
     }
 }
 
 /// Return `true` iff `kind` inherits `ID3D12DeviceChild`.
 pub fn ComKind.is_device_child(kind: ComKind) -> bool {
     match kind {
-        .Device | .Blob | .RootSigDeserializer | .VersionedRootSigDeserializer => false
+        .Device
+            | .Blob
+            | .RootSigDeserializer
+            | .VersionedRootSigDeserializer
+            | .Tools
+            | .DredSettings
+            | .ApplicationIdentity
+            | .DeviceFactory
+            | .DeviceConfiguration
+            | .SdkConfiguration => false
         _ => true
     }
 }
@@ -257,6 +296,7 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
                 || Guid.eq(iid, iid_id3d12_graphics_command_list5())
                 || Guid.eq(iid, iid_id3d12_graphics_command_list6())
                 || Guid.eq(iid, iid_id3d12_graphics_command_list7())
+                || Guid.eq(iid, iid_id3d12_graphics_command_list8())
         .Resource =>
             Guid.eq(iid, iid_id3d12_object())
                 || Guid.eq(iid, iid_id3d12_device_child())
@@ -306,6 +346,20 @@ pub fn ComKind.supports_iid(kind: ComKind, iid: Guid) -> bool {
             Guid.eq(iid, iid_id3d12_root_signature_deserializer())
         .VersionedRootSigDeserializer =>
             Guid.eq(iid, iid_id3d12_versioned_root_signature_deserializer())
+        .Tools =>
+            Guid.eq(iid, iid_id3d12_tools())
+        .DredSettings =>
+            Guid.eq(iid, iid_id3d12_dred_settings())
+                || Guid.eq(iid, iid_id3d12_dred_settings1())
+                || Guid.eq(iid, iid_id3d12_dred_settings2())
+        .ApplicationIdentity =>
+            Guid.eq(iid, iid_id3d12_application_identity())
+        .DeviceFactory | .DeviceConfiguration =>
+            Guid.eq(iid, iid_id3d12_device_factory())
+                || Guid.eq(iid, iid_id3d12_device_configuration())
+        .SdkConfiguration =>
+            Guid.eq(iid, iid_id3d12_sdk_configuration())
+                || Guid.eq(iid, iid_id3d12_sdk_configuration1())
     }
 }
 
@@ -452,6 +506,11 @@ pub enum ComPayload {
     Blob(BlobData)
     RootSigDeserializer(RootSigDeserData)
     VersionedRootSigDeserializer(VersionedRootSigDeserData)
+    Tools
+    DredSettings
+    ApplicationIdentity
+    DeviceFactory(FactoryCoreState)
+    SdkConfiguration
 }
 
 pub fn ComPayload.kind(p: ComPayload) -> ComKind {
@@ -472,12 +531,20 @@ pub fn ComPayload.kind(p: ComPayload) -> ComKind {
         .Blob(_) => .Blob
         .RootSigDeserializer(_) => .RootSigDeserializer
         .VersionedRootSigDeserializer(_) => .VersionedRootSigDeserializer
+        .Tools => .Tools
+        .DredSettings => .DredSettings
+        .ApplicationIdentity => .ApplicationIdentity
+        .DeviceFactory(_) => .DeviceFactory
+        .SdkConfiguration => .SdkConfiguration
     }
 }
 
 /// Live COM object metadata stored inside `D3d12ComState.slots`.
 pub struct ComEntry {
     pub guest_va: u64
+    /// Optional secondary COM interface header (e.g. `ID3D12DeviceConfiguration`
+    /// paired with `ID3D12DeviceFactory`) sharing the same slot and refcount.
+    pub aux_va: u64
     pub ref_count: u64
     /// Weak owning `ID3D12Device` guest VA for `ID3D12DeviceChild::GetDevice`
     /// (does not inflate the device's external COM refcount, matching D3D12).
@@ -511,6 +578,12 @@ pub struct VtableAddresses {
     pub blob: u64 = 0
     pub root_sig_deser: u64 = 0
     pub versioned_root_sig_deser: u64 = 0
+    pub tools: u64 = 0
+    pub dred_settings: u64 = 0
+    pub app_identity: u64 = 0
+    pub device_factory: u64 = 0
+    pub device_configuration: u64 = 0
+    pub sdk_configuration: u64 = 0
 }
 
 pub fn VtableAddresses.for_kind(v: VtableAddresses, kind: ComKind) -> u64 {
@@ -530,6 +603,12 @@ pub fn VtableAddresses.for_kind(v: VtableAddresses, kind: ComKind) -> u64 {
         .Blob => v.blob
         .RootSigDeserializer => v.root_sig_deser
         .VersionedRootSigDeserializer => v.versioned_root_sig_deser
+        .Tools => v.tools
+        .DredSettings => v.dred_settings
+        .ApplicationIdentity => v.app_identity
+        .DeviceFactory => v.device_factory
+        .DeviceConfiguration => v.device_configuration
+        .SdkConfiguration => v.sdk_configuration
     }
 }
 
@@ -549,6 +628,13 @@ pub struct D3d12ComState {
     pub dispatch_base: u64
     pub vtables: VtableAddresses
     pub vtbl_sealed: bool
+    /// Read-only guest VA holding the exported `D3D12SDKVersion` (`619u32`).
+    pub sdk_version_va: u64
+    pub sdk: SdkCoreState
+    /// Optional `;`-delimited `key=int` behavior table for `GetBehaviorValue`.
+    pub behaviors: str
+    pub non_fatal_unsupported_count: u64
+    pub last_non_fatal_msg: str
     pub adapter_luid_override: u64
     pub device_va: u64
     pub device_handle: ComHandle
@@ -608,7 +694,7 @@ priv fn write_vtable_slots(vtbl_va: u64, dispatch_base: u64, method_base: u64, c
     }
 }
 
-priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, bool) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, u64, bool) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
     let raw_ps = port_guest_mem.page_size()
     let page_sz = std.num.max(raw_ps, 4096u64)
     let total_slots = DEVICE_VTABLE_LEN
@@ -626,7 +712,13 @@ priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, b
         + BLOB_VTABLE_LEN
         + ROOT_SIG_DESER_VTABLE_LEN
         + VERSIONED_ROOT_SIG_DESER_VTABLE_LEN
-    let needed = total_slots * 8
+        + TOOLS_VTABLE_LEN
+        + DRED_SETTINGS_VTABLE_LEN
+        + APP_IDENTITY_VTABLE_LEN
+        + DEVICE_FACTORY_VTABLE_LEN
+        + DEVICE_CONFIG_VTABLE_LEN
+        + SDK_CONFIG_VTABLE_LEN
+    let needed = total_slots * 8 + 8
     let alloc_len = try { port_bytes.align_up_u64(needed, page_sz)? } catch {
         _ => fail .InvalidLength
     }
@@ -694,6 +786,34 @@ priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, b
     write_vtable_slots(command_sig, dispatch_base, METHOD_COMMAND_SIG_BASE, COMMAND_SIG_VTABLE_LEN)
     off += COMMAND_SIG_VTABLE_LEN * 8
 
+    let tools = base + off
+    write_vtable_slots(tools, dispatch_base, METHOD_TOOLS_BASE, TOOLS_VTABLE_LEN)
+    off += TOOLS_VTABLE_LEN * 8
+
+    let dred_settings = base + off
+    write_vtable_slots(dred_settings, dispatch_base, METHOD_DRED_SETTINGS_BASE, DRED_SETTINGS_VTABLE_LEN)
+    off += DRED_SETTINGS_VTABLE_LEN * 8
+
+    let app_identity = base + off
+    write_vtable_slots(app_identity, dispatch_base, METHOD_APP_IDENTITY_BASE, APP_IDENTITY_VTABLE_LEN)
+    off += APP_IDENTITY_VTABLE_LEN * 8
+
+    let device_factory = base + off
+    write_vtable_slots(device_factory, dispatch_base, METHOD_DEVICE_FACTORY_BASE, DEVICE_FACTORY_VTABLE_LEN)
+    off += DEVICE_FACTORY_VTABLE_LEN * 8
+
+    let device_configuration = base + off
+    write_vtable_slots(device_configuration, dispatch_base, METHOD_DEVICE_CONFIG_BASE, DEVICE_CONFIG_VTABLE_LEN)
+    off += DEVICE_CONFIG_VTABLE_LEN * 8
+
+    let sdk_configuration = base + off
+    write_vtable_slots(sdk_configuration, dispatch_base, METHOD_SDK_CONFIG_BASE, SDK_CONFIG_VTABLE_LEN)
+    off += SDK_CONFIG_VTABLE_LEN * 8
+
+    let sdk_version_va = base + off
+    port_guest_mem.GuestMemSys.wr_u32(sdk_version_va, D3D12_SDK_VERSION)
+    off += 8
+
     let sealed = match (try port_guest_mem.vm_protect(base, alloc_len, port_guest_mem.PROT_READ)) {
         .Ok(_) => true
         .Err(_) => false
@@ -715,8 +835,42 @@ priv fn alloc_vtable_page(dispatch_base: u64) -> (ArenaChunk, VtableAddresses, b
         blob
         root_sig_deser
         versioned_root_sig_deser
+        tools
+        dred_settings
+        app_identity
+        device_factory
+        device_configuration
+        sdk_configuration
     }
-    (chunk, addrs, sealed)
+    (chunk, addrs, sdk_version_va, sealed)
+}
+
+/// Standalone read-only guest page holding the exported `D3D12SDKVersion`
+/// (`619u32`) for loaders registering `d3d12core.dll` before constructing a
+/// `D3d12ComState` (16 bytes, `Copy`).
+@derive(Copy, Default, Eq)
+pub struct SdkVersionPage {
+    priv base: u64 = 0
+    priv len: u64 = 0
+}
+
+pub fn SdkVersionPage.alloc() -> SdkVersionPage needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let page_sz = std.num.max(port_guest_mem.page_size(), 4096u64)
+    let base = port_guest_mem.vm_alloc(0, page_sz, port_guest_mem.PROT_RW, false)?
+    port_guest_mem.GuestMemSys.zero(base, page_sz)
+    port_guest_mem.GuestMemSys.wr_u32(base, D3D12_SDK_VERSION)
+    let _ = (try port_guest_mem.vm_protect(base, page_sz, port_guest_mem.PROT_READ)).is_ok()
+    SdkVersionPage { base, len: page_sz }
+}
+
+pub fn SdkVersionPage.va(p: SdkVersionPage) -> u64 { p.base }
+
+pub fn SdkVersionPage.free(mut p: SdkVersionPage) needs { port_guest_mem.GuestMemSys } {
+    if p.base != 0 && p.len != 0 {
+        free_arena_chunk(ArenaChunk { base: p.base, len: p.len, used: p.len })
+        p.base = 0
+        p.len = 0
+    }
 }
 
 /// Create a `D3d12ComState` using the default `DISPATCH_BASE`. The GPU backend
@@ -736,11 +890,16 @@ pub fn D3d12ComState.new_at(
     let _ = try { port_bytes.checked_add_u64(dispatch_base, span)? } catch {
         _ => fail .InvalidArgument
     }
-    let (vtbl_chunk, vtables, vtbl_sealed) = alloc_vtable_page(dispatch_base)?
+    let (vtbl_chunk, vtables, sdk_version_va, vtbl_sealed) = alloc_vtable_page(dispatch_base)?
     D3d12ComState {
         dispatch_base
         vtables: move vtables
         vtbl_sealed
+        sdk_version_va
+        sdk: SdkCoreState.new()
+        behaviors: ""
+        non_fatal_unsupported_count: 0
+        last_non_fatal_msg: ""
         adapter_luid_override: 0
         device_va: 0
         device_handle: ComHandle.null()
@@ -788,6 +947,19 @@ pub fn D3d12ComState.set_adapter_luid(mut st: D3d12ComState, luid: u64) {
         }
         st.backend = .Some(move next)
     }
+}
+
+/// Configure the `;`-delimited `key=int` behavior table queried by `GetBehaviorValue`.
+pub fn D3d12ComState.set_behaviors(mut st: D3d12ComState, behaviors: str) {
+    st.behaviors = behaviors.clone()
+}
+
+/// Record a non-fatal unsupported command-list / COM call without poisoning `Close()`.
+pub fn D3d12ComState.note_non_fatal_unsupported(mut st: D3d12ComState, msg: str) {
+    if st.non_fatal_unsupported_count < std.u64.MAX {
+        st.non_fatal_unsupported_count += 1
+    }
+    st.last_non_fatal_msg = msg.clone()
 }
 
 /// Return honest `DeviceCaps` matching currently implemented pipeline/cmdlist tiers.
@@ -995,6 +1167,7 @@ priv fn com_alloc_object_res(
             let g = st.slots[i].generation
             st.slots[i].entry = .Some(ComEntry {
                 guest_va
+                aux_va: 0
                 ref_count: 1
                 device_va
                 device_handle
@@ -1015,6 +1188,7 @@ priv fn com_alloc_object_res(
                 generation: 1
                 entry: .Some(ComEntry {
                     guest_va
+                    aux_va: 0
                     ref_count: 1
                     device_va
                     device_handle
@@ -1049,6 +1223,27 @@ priv fn com_alloc_object(
     }
 }
 
+/// Attach a secondary COM interface header (sharing `h`'s slot and refcount)
+/// pointing to `aux_kind`'s vtable.
+priv fn com_attach_aux_header(
+    mut st: D3d12ComState,
+    h: ComHandle,
+    aux_kind: ComKind,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let vtbl_va = st.vtables.for_kind(aux_kind)
+    if vtbl_va == 0 {
+        return .None
+    }
+    let .Some(aux_va) = com_alloc_header(mut st) else { return .None }
+    let .Some(entry) = com_take_entry(mut st, h) else { return .None }
+    entry.aux_va = aux_va
+    com_put_entry(mut st, h, move entry)
+    port_guest_mem.GuestMemSys.wr_u64(aux_va, vtbl_va)
+    port_guest_mem.GuestMemSys.wr_u64(aux_va + 8, h.to_raw())
+    st.va_to_slot.insert(aux_va, h.index)
+    .Some(aux_va)
+}
+
 /// Resolve a guest COM object pointer `this_va` to its validated `ComHandle`.
 /// Never dereferences an address absent from `va_to_slot`.
 pub fn D3d12ComState.resolve_handle(st: D3d12ComState, this_va: u64) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys } {
@@ -1066,7 +1261,7 @@ pub fn D3d12ComState.resolve_handle(st: D3d12ComState, this_va: u64) -> Option<C
     }
     match st.slots[i].entry {
         .Some(e) => {
-            if e.guest_va != this_va {
+            if e.guest_va != this_va && (e.aux_va == 0 || e.aux_va != this_va) {
                 return .None
             }
             let handle = ComHandle.from_parts(idx, gen)
@@ -1106,6 +1301,12 @@ priv fn com_remove_slot_on_zero(mut st: D3d12ComState, h: ComHandle) -> Option<C
     port_guest_mem.GuestMemSys.wr_u64(entry.guest_va, 0)
     port_guest_mem.GuestMemSys.wr_u64(entry.guest_va + 8, 0)
     st.retired_va_count += 1
+    if entry.aux_va != 0 {
+        let _ = st.va_to_slot.remove(entry.aux_va)
+        port_guest_mem.GuestMemSys.wr_u64(entry.aux_va, 0)
+        port_guest_mem.GuestMemSys.wr_u64(entry.aux_va + 8, 0)
+        st.retired_va_count += 1
+    }
     let gen = st.slots[i].generation
     if gen > 0 && gen < std.u32.MAX {
         st.slots[i].generation = gen + 1
@@ -1231,7 +1432,7 @@ priv fn com_finalize_payload(
                 put_backend(mut st, move be)
             }
         }
-        .CommandSignature(_) => {}
+        .CommandSignature(_) | .Tools | .DredSettings | .ApplicationIdentity | .DeviceFactory(_) | .SdkConfiguration => {}
         .Blob(b) => free_arena_chunk(b.chunk)
         .RootSigDeserializer(d) => free_arena_chunk(d.v10.chunk)
         .VersionedRootSigDeserializer(d) => {
@@ -1350,15 +1551,26 @@ pub fn com_query_interface(
     }
     let .Some(riid) = Guid.read_guest(riid_va) else { return E_INVALIDARG }
     let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
-    let supported = match st.slots[h.index.to_u64()].entry {
-        .Some(e) => e.payload.kind().supports_iid(riid)
-        .None => false
+    let out_va_opt: Option<u64> = match st.slots[h.index.to_u64()].entry {
+        .Some(e) => {
+            let kind = e.payload.kind()
+            if !kind.supports_iid(riid) {
+                .None
+            } else if kind == .DeviceFactory && Guid.eq(riid, iid_id3d12_device_configuration()) && e.aux_va != 0 {
+                .Some(e.aux_va)
+            } else if kind == .DeviceFactory {
+                .Some(e.guest_va)
+            } else {
+                .Some(this_va)
+            }
+        }
+        .None => .None
     }
-    if !supported {
+    let .Some(out_va) = out_va_opt else {
         return E_NOINTERFACE
     }
     let _ = com_add_ref(mut st, this_va)
-    let _ = write_guest_u64(ppv_va, this_va)
+    let _ = write_guest_u64(ppv_va, out_va)
     S_OK
 }
 
@@ -1705,5 +1917,6 @@ pub fn D3d12ComState.destroy(
         free_arena_chunk(vp)
     }
     st.vtables = VtableAddresses {}
+    st.sdk_version_va = 0
     st.vtbl_sealed = false
 }

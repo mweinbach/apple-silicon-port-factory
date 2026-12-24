@@ -24,6 +24,213 @@ pub const STAGE_MASK_COMPUTE: u64 = port_metal4.STAGE_DISPATCH | port_metal4.STA
 /// Union of active graphics, compute, and blit stages.
 pub const STAGE_MASK_ALL: u64 = STAGE_MASK_RENDER | STAGE_MASK_COMPUTE
 
+/// Union of purely read-only `D3D12_RESOURCE_STATES` bits (excluding
+/// `STATE_COMMON = 0` and `STATE_RAYTRACING_ACCELERATION_STRUCTURE`).
+pub const STATE_READ_ONLY_MASK: u32 =
+    d3d12_resources.STATE_VERTEX_AND_CONSTANT_BUFFER
+    | d3d12_resources.STATE_INDEX_BUFFER
+    | d3d12_resources.STATE_DEPTH_READ
+    | d3d12_resources.STATE_NON_PIXEL_SHADER_RESOURCE
+    | d3d12_resources.STATE_PIXEL_SHADER_RESOURCE
+    | d3d12_resources.STATE_INDIRECT_ARGUMENT
+    | d3d12_resources.STATE_COPY_SOURCE
+    | d3d12_resources.STATE_RESOLVE_SOURCE
+
+/// Return `true` iff `state` is non-zero and consists solely of read-only
+/// `D3D12_RESOURCE_STATES` bits (so transitioning between two such states does
+/// not introduce a data hazard).
+pub fn is_read_only_state(state: u32) -> bool {
+    state != 0u32 && (state & (std.u32.MAX ^ STATE_READ_ONLY_MASK)) == 0u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SubresKey {
+    resource: u64
+    subresource: u32
+}
+
+@derive(Copy, Eq)
+priv struct PendingSplit {
+    before: u32
+    after: u32
+}
+
+/// Per-command-list resource barrier tracker providing read-to-read transition
+/// elision and `BEGIN_ONLY` split-barrier deferral.
+///
+/// Engine-specific barrier shortcuts (`ib_bindless_war`) stay OFF by default.
+pub struct BarrierTracker {
+    priv states: Map<u64, u32>
+    priv per_sub_res: Set<u64>
+    priv sub_states: Map<SubresKey, u32>
+    priv pending_splits: Map<SubresKey, PendingSplit>
+    /// Optional index-buffer bindless WAR toggle (OFF by default).
+    pub ib_bindless_war: bool
+    pub emitted_barriers: u64
+    pub elided_read_to_read: u64
+    pub deferred_begin_only: u64
+}
+
+pub fn BarrierTracker.new() -> BarrierTracker {
+    BarrierTracker {
+        states: Map.new()
+        per_sub_res: Set.new()
+        sub_states: Map.new()
+        pending_splits: Map.new()
+        ib_bindless_war: false
+        emitted_barriers: 0u64
+        elided_read_to_read: 0u64
+        deferred_begin_only: 0u64
+    }
+}
+
+pub fn BarrierTracker.clear(mut t: BarrierTracker) {
+    t.states = Map.new()
+    t.per_sub_res = Set.new()
+    t.sub_states = Map.new()
+    t.pending_splits = Map.new()
+    t.emitted_barriers = 0u64
+    t.elided_read_to_read = 0u64
+    t.deferred_begin_only = 0u64
+}
+
+pub fn BarrierTracker.tracked_state(t: BarrierTracker, res: d3d12_resources.ResourceId) -> Option<u32> {
+    t.states.lookup(res.to_raw())
+}
+
+pub fn BarrierTracker.tracked_subresource_state(
+    t: BarrierTracker,
+    res: d3d12_resources.ResourceId,
+    subresource: u32,
+) -> Option<u32> {
+    let rkey = res.to_raw()
+    if subresource != ALL_SUBRESOURCES && t.per_sub_res.contains(rkey) {
+        if t.sub_states.lookup(SubresKey { resource: rkey, subresource }) is .Some(s) {
+            return .Some(s)
+        }
+    }
+    t.states.lookup(rkey)
+}
+
+pub fn BarrierTracker.has_pending_split(
+    t: BarrierTracker,
+    res: d3d12_resources.ResourceId,
+    subresource: u32,
+) -> bool {
+    t.pending_splits.contains(SubresKey { resource: res.to_raw(), subresource })
+}
+
+priv fn BarrierTracker.clear_sub_states_for(mut t: BarrierTracker, rkey: u64) {
+    if !t.per_sub_res.remove(rkey) { return }
+    let keys = t.sub_states.keys_view()
+    let drop_keys: Vec<SubresKey> = []
+    for i in 0u64..keys.len() {
+        if keys[i].resource == rkey {
+            drop_keys.push(keys[i])
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        let _ = t.sub_states.remove(drop_keys[i])
+    }
+}
+
+priv fn BarrierTracker.invalidate_resource(mut t: BarrierTracker, rkey: u64) {
+    let _ = t.states.remove(rkey)
+    t.clear_sub_states_for(rkey)
+}
+
+/// Validate `barrier`, update `dev` and `t`'s tracked resource states, elide
+/// redundant read-to-read transitions, defer `BEGIN_ONLY` split barriers until
+/// `END_ONLY`, and merge any required Metal 4 synchronization into `pending`.
+pub fn BarrierTracker.record_barrier(
+    mut t: BarrierTracker,
+    mut dev: d3d12_resources.D3d12Device,
+    barrier: ResourceBarrier,
+    mut pending: PendingBarrier,
+) fails { CmdError } {
+    let delta = translate_barrier(barrier)?
+    match barrier {
+        .Transition { resource, subresource, before, after, flags } => {
+            if resource.is_null() {
+                fail .InvalidPointer { message: "Transition barrier has null ResourceId" }
+            }
+            let rkey = resource.to_raw()
+            let skey = SubresKey { resource: rkey, subresource }
+            if flags == BARRIER_FLAG_BEGIN_ONLY {
+                let r = try { dev.get_resource(resource)? } catch { e => fail CmdError.from_resource(e) }
+                if subresource != ALL_SUBRESOURCES && subresource >= r.subresource_count() {
+                    fail .OutOfBounds { message: "Transition barrier subresource $subresource out of bounds" }
+                }
+                t.pending_splits.insert(skey, PendingSplit { before, after })
+                t.deferred_begin_only += 1u64
+                return
+            }
+            if flags == BARRIER_FLAG_END_ONLY {
+                let _ = t.pending_splits.remove(skey)
+            }
+            try {
+                dev.transition_resource_state(resource, subresource, before, after)?
+            } catch {
+                e => fail CmdError.from_resource(e)
+            }
+            let prior_is_ro = if subresource == ALL_SUBRESOURCES {
+                if t.per_sub_res.contains(rkey) {
+                    false
+                } else {
+                    match t.states.lookup(rkey) {
+                        .Some(s) => is_read_only_state(s)
+                        .None => true
+                    }
+                }
+            } else {
+                match t.tracked_subresource_state(resource, subresource) {
+                    .Some(s) => is_read_only_state(s)
+                    .None => true
+                }
+            }
+            if subresource == ALL_SUBRESOURCES {
+                t.clear_sub_states_for(rkey)
+                t.states.insert(rkey, after)
+            } else {
+                let _ = t.per_sub_res.insert(rkey)
+                t.sub_states.insert(skey, after)
+            }
+            if is_read_only_state(before) && is_read_only_state(after) && prior_is_ro {
+                if before != after {
+                    t.elided_read_to_read += 1u64
+                }
+                return
+            }
+            if before == after && flags == BARRIER_FLAG_NONE {
+                return
+            }
+            pending.merge(delta)
+            t.emitted_barriers += 1u64
+        }
+        .Aliasing { before, after } => {
+            if before is .Some(rid) && !rid.is_null() {
+                let _ = try { dev.get_resource(rid)? } catch { e => fail CmdError.from_resource(e) }
+            }
+            if after is .Some(rid) && !rid.is_null() {
+                let _ = try { dev.get_resource(rid)? } catch { e => fail CmdError.from_resource(e) }
+                t.invalidate_resource(rid.to_raw())
+            }
+            pending.merge(delta)
+            t.emitted_barriers += 1u64
+        }
+        .Uav { resource } => {
+            if resource is .Some(rid) && !rid.is_null() {
+                let _ = try { dev.get_resource(rid)? } catch { e => fail CmdError.from_resource(e) }
+                let rkey = rid.to_raw()
+                t.clear_sub_states_for(rkey)
+                t.states.insert(rkey, d3d12_resources.STATE_UNORDERED_ACCESS)
+            }
+            pending.merge(delta)
+            t.emitted_barriers += 1u64
+        }
+    }
+}
+
 /// Typed D3D12 `D3D12_RESOURCE_BARRIER` (32 bytes, `Copy`).
 @derive(Copy, Eq, Hash, Show)
 pub enum ResourceBarrier {
@@ -328,6 +535,82 @@ pub fn flush_pending_barriers(
                 let q_after = if enc_has_prior_work { a_c } else { pending.after_stages & STAGE_MASK_ALL }
                 if q_after != 0u64 {
                     port_metal4.encoder_barrier_after_queue_stages(h, q_after, b_r, vis)
+                    emitted += 1u64
+                }
+            }
+            if b_c != 0u64 {
+                pending.before_stages = b_c
+                pending.after_stages = pending.after_stages & STAGE_MASK_ALL
+            } else {
+                pending.clear()
+            }
+        }
+    }
+    emitted
+}
+
+/// Same as `flush_pending_barriers`, additionally appending emitted Metal 4
+/// barrier operations into `replay` for committed command-list re-execution.
+fn flush_pending_barriers_rec(
+    enc: ActiveEncoder,
+    mut pending: PendingBarrier,
+    enc_has_prior_work: bool,
+    mut replay: ReplayLog,
+) -> u64 needs { port_metal4.Metal4Ffi } {
+    if pending.is_empty() {
+        return 0u64
+    }
+    let vis = if pending.visibility == port_metal4.VISIBILITY_NONE {
+        port_metal4.VISIBILITY_DEVICE
+    } else {
+        pending.visibility
+    }
+    let emitted: u64 = 0u64
+    match enc {
+        .None => return 0u64
+        .Compute(ce) => {
+            let h = ce.handle()
+            let a_c = pending.after_stages & STAGE_MASK_COMPUTE
+            let b_c = pending.before_stages & STAGE_MASK_COMPUTE
+            let a_r = pending.after_stages & STAGE_MASK_RENDER
+            let b_r = pending.before_stages & STAGE_MASK_RENDER
+            if b_c != 0u64 {
+                if enc_has_prior_work && a_c != 0u64 {
+                    port_metal4.encoder_barrier_after_encoder_stages(h, a_c, b_c, vis)
+                    replay.ops.push(.BarrierAfterEnc { is_compute: true, after: a_c, before: b_c, vis })
+                    emitted += 1u64
+                }
+                let q_after = if enc_has_prior_work { a_r } else { pending.after_stages & STAGE_MASK_ALL }
+                if q_after != 0u64 {
+                    port_metal4.encoder_barrier_after_queue_stages(h, q_after, b_c, vis)
+                    replay.ops.push(.BarrierAfterQueue { is_compute: true, after: q_after, before: b_c, vis })
+                    emitted += 1u64
+                }
+            }
+            if b_r != 0u64 {
+                pending.before_stages = b_r
+                pending.after_stages = pending.after_stages & STAGE_MASK_ALL
+                pending.needs_render_pass_break = false
+            } else {
+                pending.clear()
+            }
+        }
+        .Render(re) => {
+            let h = re.handle()
+            let a_r = pending.after_stages & STAGE_MASK_RENDER
+            let b_r = pending.before_stages & STAGE_MASK_RENDER
+            let a_c = pending.after_stages & STAGE_MASK_COMPUTE
+            let b_c = pending.before_stages & STAGE_MASK_COMPUTE
+            if b_r != 0u64 {
+                if enc_has_prior_work && a_r != 0u64 {
+                    port_metal4.encoder_barrier_after_encoder_stages(h, a_r, b_r, vis)
+                    replay.ops.push(.BarrierAfterEnc { is_compute: false, after: a_r, before: b_r, vis })
+                    emitted += 1u64
+                }
+                let q_after = if enc_has_prior_work { a_c } else { pending.after_stages & STAGE_MASK_ALL }
+                if q_after != 0u64 {
+                    port_metal4.encoder_barrier_after_queue_stages(h, q_after, b_r, vis)
+                    replay.ops.push(.BarrierAfterQueue { is_compute: false, after: q_after, before: b_r, vis })
                     emitted += 1u64
                 }
             }
