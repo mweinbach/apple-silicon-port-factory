@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netutils.rs,
+// crates/win32-rt/src/misc/netutils/names52.rs, and
+// crates/win32-rt/src/misc/netapi32/{helpers,lists,names,paths}.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/netutils/, dlls/netapi32/:
+// Copyright (c) 2001 Mike McCormack, 2002 Andriy Palamarchuk, 2003 Juan Lang,
+// 2005-2006 Paul Vriens, 2006 Robert Reif, 2013 Hans Leidekker for CodeWeavers,
+// 2020 Dmitry Timoshkov and the Wine project authors.
+
+/// `netutils.dll`: 9 local `.FnPtr` exports (slots `280..289`:
+/// `NetpIsComputerNameValid`, `NetpIsDomainNameValid`, `NetpIsGroupNameValid`,
+/// `NetpIsRemote`, `NetpIsRemoteNameValid`, `NetpIsShareNameValid`,
+/// `NetpIsUserNameValid`, `NetpwListCanonicalize`, `NetpwListTraverse`).
+/// The remaining 13 `netutils.dll` TSV `impl` exports are registered as
+/// `.Forward` entries to `netapi32.dll` matching `db/wine12_exports.tsv`.
+namespace win32_t3_net_ras_2
+
+priv const NU_NAMETYPE_USER: u32 = 1u32
+priv const NU_NAMETYPE_GROUP: u32 = 3u32
+priv const NU_NAMETYPE_COMPUTER: u32 = 4u32
+priv const NU_NAMETYPE_DOMAIN: u32 = 6u32
+priv const NU_NAMETYPE_SHARE: u32 = 9u32
+priv const NU_NAMETYPE_MESSAGE: u32 = 10u32
+priv const NU_NAMETYPE_MESSAGEDEST: u32 = 11u32
+
+priv const NU_NAME_LM2: u32 = 0x8000_0000u32
+priv const NU_NAME_ALREADY_CANONICAL: u32 = 1u32
+priv const NU_NERR_BUF_TOO_SMALL: u32 = 2123u32
+priv const NU_NERR_TOO_MANY_ENTRIES: u32 = 2362u32
+
+priv const NU_ITYPE_UNC: u32 = 4096u32
+priv const NU_ITYPE_WILDCARD: u32 = 1u32
+priv const NU_ITYPE_UNC_COMPUTER: u32 = 4144u32
+priv const NU_ITYPE_UNC_WILDCARD: u32 = 4145u32
+priv const NU_ITYPE_RELATIVE: u32 = 8192u32
+priv const NU_ITYPE_ROOTED: u32 = 8194u32
+priv const NU_ITYPE_ABSOLUTE: u32 = 8198u32
+priv const NU_ITYPE_DEVICE_DISK: u32 = 16384u32
+priv const NU_ITYPE_DEVICE_LPT: u32 = 16400u32
+priv const NU_ITYPE_DEVICE_COM: u32 = 16416u32
+
+priv const U16_BSLASH: u16 = 92u16
+priv const U16_FSLASH: u16 = 47u16
+priv const U16_DOT: u16 = 46u16
+priv const U16_COLON: u16 = 58u16
+priv const U16_STAR: u16 = 42u16
+priv const U16_QMARK: u16 = 63u16
+priv const U16_SPACE: u16 = 32u16
+priv const U16_QUOTE: u16 = 34u16
+priv const U16_COMMA: u16 = 44u16
+priv const U16_SEMI: u16 = 59u16
+priv const NU_MAX_PATH: u64 = 260u64
+
+priv fn nu_is_invalid_name_ascii(b: u8) -> bool {
+    // "\"/\\[]:|<>+=;,?"
+    b == 34u8 || b == 47u8 || b == 92u8 || b == 91u8 || b == 93u8 || b == 58u8
+        || b == 124u8 || b == 60u8 || b == 62u8 || b == 43u8 || b == 61u8
+        || b == 59u8 || b == 44u8 || b == 63u8
+}
+
+priv fn nu_name_limit(kind: u32, legacy: bool) -> Result<u64, u32> {
+    match kind {
+        1u32 | 3u32 => .Ok(if legacy { 20u64 } else { 256u64 })
+        4u32 => .Ok(if legacy { 15u64 } else { 259u64 })
+        5u32 => .Ok(16u64)
+        6u32 | 13u32 => .Ok(15u64)
+        7u32 => .Ok(if legacy { 15u64 } else { 80u64 })
+        8u32 | 10u32 | 11u32 => .Ok(259u64)
+        9u32 => .Ok(if legacy { 12u64 } else { 80u64 })
+        2u32 | 12u32 => .Err(ERR_NOT_SUPPORTED)
+        _ => .Err(ERR_INVALID_PARAMETER)
+    }
+}
+
+priv fn nu_checked_name_units(units: [u16], kind: u32) -> Result<(), u32> {
+    let limit: u64 = match kind {
+        1u32 | 3u32 => 256u64
+        2u32 | 12u32 => return .Err(ERR_NOT_SUPPORTED)
+        4u32 | 8u32 | 11u32 => 260u64
+        5u32 => 16u64
+        6u32 | 10u32 | 13u32 => 15u64
+        7u32 | 9u32 => 80u64
+        _ => return .Err(ERR_INVALID_PARAMETER)
+    }
+    if units.len() > limit { return .Err(ERR_INVALID_NAME) }
+    let all_sp_dot = true
+    let has_star = false
+    let has_space = false
+    let has_star_before_last = false
+    let n = units.len()
+    for i in 0u64..n {
+        let u = units[i]
+        if u != U16_SPACE && u != U16_DOT { all_sp_dot = false }
+        if u < 32u16 || (u < 128u16 && nu_is_invalid_name_ascii(u.to_u8())) {
+            return .Err(ERR_INVALID_NAME)
+        }
+        if u == U16_STAR {
+            has_star = true
+            if i + 1u64 < n { has_star_before_last = true }
+        }
+        if u == U16_SPACE { has_space = true }
+    }
+    if all_sp_dot { return .Err(ERR_INVALID_NAME) }
+    if kind == NU_NAMETYPE_COMPUTER {
+        if units[0u64] == U16_SPACE || units[n - 1u64] == U16_SPACE || has_star {
+            return .Err(ERR_INVALID_NAME)
+        }
+    } else if kind == NU_NAMETYPE_DOMAIN {
+        if has_star || has_space { return .Err(ERR_INVALID_NAME) }
+    } else if kind == NU_NAMETYPE_MESSAGEDEST {
+        if has_star_before_last || (n == limit && units[n - 1u64] != U16_STAR) {
+            return .Err(ERR_INVALID_NAME)
+        }
+    }
+    .Ok(())
+}
+
+priv fn nu_canonicalize_name_units(
+    source: [u16],
+    kind: u32,
+    legacy: bool,
+) -> Result<(Vec<u16>, u64), u32> {
+    let maximum = nu_name_limit(kind, legacy)?
+    nu_checked_name_units(source, kind)?
+    let take = min_u64(source.len(), maximum)
+    let upper = legacy || kind == 5u32 || kind == 8u32 || kind == 10u32 || kind == 11u32
+    let out: Vec<u16> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        out.push(if upper { wupper(source[i]) } else { source[i] })
+    }
+    .Ok((move out, maximum))
+}
+
+priv fn nu_name_compare_units(a: [u16], b: [u16], kind: u32, flags: u32) -> i32 {
+    if (flags & ~(NU_NAME_LM2 | NU_NAME_ALREADY_CANONICAL)) != 0u32 {
+        return ERR_INVALID_PARAMETER.cast_signed()
+    }
+    let legacy = (flags & NU_NAME_LM2) != 0u32
+    let canon = (flags & NU_NAME_ALREADY_CANONICAL) != 0u32
+    if nu_checked_name_units(a, kind) is .Err(e) {
+        return if e == ERR_NOT_SUPPORTED { ERR_NOT_SUPPORTED.cast_signed() } else { ERR_INVALID_PARAMETER.cast_signed() }
+    }
+    if nu_checked_name_units(b, kind) is .Err(e) {
+        return if e == ERR_NOT_SUPPORTED { ERR_NOT_SUPPORTED.cast_signed() } else { ERR_INVALID_PARAMETER.cast_signed() }
+    }
+    let lim = if !canon {
+        match nu_name_limit(kind, legacy) {
+            .Ok(m) => m
+            .Err(ERR_NOT_SUPPORTED) => return ERR_NOT_SUPPORTED.cast_signed()
+            .Err(_) => return ERR_INVALID_PARAMETER.cast_signed()
+        }
+    } else {
+        max_u64(a.len(), b.len())
+    }
+    let fold = !(canon && legacy && (kind == NU_NAMETYPE_MESSAGE || kind == NU_NAMETYPE_MESSAGEDEST))
+    let la: Vec<u16> = Vec.with_capacity(min_u64(a.len(), lim))
+    for i in 0u64..min_u64(a.len(), lim) {
+        la.push(if fold { wupper(a[i]) } else { a[i] })
+    }
+    let lb: Vec<u16> = Vec.with_capacity(min_u64(b.len(), lim))
+    for i in 0u64..min_u64(b.len(), lim) {
+        lb.push(if fold { wupper(b[i]) } else { b[i] })
+    }
+    match compare_units(la.view_of(), lb.view_of()) {
+        .Less => -1i32
+        .Equal => 0i32
+        .Greater => 1i32
+    }
+}
+
+priv fn nu_units_slice(src: [u16], start: u64, end: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(if end > start { end - start } else { 0u64 })
+    let i = start
+    while i < end {
+        out.push(src[i])
+        i += 1u64
+    }
+    move out
+}
+
+priv fn nu_is_drive(p: [u16], off: u64) -> bool {
+    if p.len() < off + 2u64 { return false }
+    let c = p[off]
+    p[off + 1u64] == U16_COLON && c < 128u16 && is_ascii_alpha(c.to_u8())
+}
+
+priv fn nu_prefix_upper(p: [u16], off: u64, lit: str) -> bool {
+    let n = lit.len()
+    if p.len() < off + n { return false }
+    for i in 0u64..n {
+        if wupper(p[off + i]) != lit.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+priv fn nu_port_type(p: [u16], off: u64) -> Option<u32> {
+    let end = p.len()
+    if end > off && p[end - 1u64] == U16_COLON { end -= 1u64 }
+    if end < off || (end - off) != 4u64 { return .None }
+    let d = p[off + 3u64]
+    if d < 49u16 || d > 57u16 { return .None }
+    if nu_prefix_upper(p, off, "COM") { return .Some(NU_ITYPE_DEVICE_COM) }
+    if nu_prefix_upper(p, off, "LPT") { return .Some(NU_ITYPE_DEVICE_LPT) }
+    .None
+}
+
+priv fn nu_is_invalid_path_ascii(b: u8) -> bool {
+    b == 34u8 || b == 91u8 || b == 93u8 || b == 58u8 || b == 43u8 || b == 124u8
+        || b == 60u8 || b == 62u8 || b == 61u8 || b == 59u8 || b == 44u8
+}
+
+priv fn nu_valid_path_components(p: [u16]) -> bool {
+    if nu_port_type(p, 0u64).is_some()
+        || (nu_prefix_upper(p, 0u64, "\\DEV\\") && nu_port_type(p, 5u64).is_some())
+    {
+        return true
+    }
+    let off: u64 = if p.len() >= 4u64 && p[0u64] == U16_BSLASH && p[1u64] == U16_BSLASH
+        && p[2u64] == U16_DOT && p[3u64] == U16_BSLASH
+    {
+        4u64
+    } else {
+        0u64
+    }
+    if nu_is_drive(p, off) { off += 2u64 }
+    let part_len: u64 = 0u64
+    let i = off
+    while i < p.len() {
+        let u = p[i]
+        if u == U16_BSLASH || u == U16_FSLASH {
+            part_len = 0u64
+        } else {
+            part_len += 1u64
+            if part_len >= 255u64 { return false }
+            if u < 32u16 || (u < 128u16 && nu_is_invalid_path_ascii(u.to_u8())) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn nu_wildcard_flag(p: [u16], start: u64, end: u64) -> u32 {
+    let i = start
+    while i < end {
+        if p[i] == U16_STAR || p[i] == U16_QMARK { return NU_ITYPE_WILDCARD }
+        i += 1u64
+    }
+    0u32
+}
+
+priv fn nu_classify_path(p: [u16]) -> Result<u32, u32> {
+    let n = p.len()
+    if n == 0u64 || n > NU_MAX_PATH || !nu_valid_path_components(p) {
+        return .Err(ERR_INVALID_NAME)
+    }
+    if n >= 2u64 && p[0u64] == U16_BSLASH && p[1u64] == U16_BSLASH {
+        if n >= 4u64 && p[2u64] == U16_DOT && p[3u64] == U16_BSLASH {
+            return .Ok(NU_ITYPE_ABSOLUTE | nu_wildcard_flag(p, 4u64, n))
+        }
+        if n == 3u64 && p[2u64] == U16_STAR {
+            return .Ok(NU_ITYPE_UNC_WILDCARD)
+        }
+        let sep = n
+        for i in 2u64..n {
+            if p[i] == U16_BSLASH {
+                sep = i
+                break
+            }
+        }
+        let host_len = sep - 2u64
+        if host_len == 0u64 || (host_len == 1u64 && p[2u64] == U16_DOT) || nu_wildcard_flag(p, 2u64, sep) != 0u32 {
+            return .Err(ERR_INVALID_NAME)
+        }
+        if sep == n { return .Ok(NU_ITYPE_UNC_COMPUTER) }
+        let tail_start = sep + 1u64
+        if tail_start >= n || p[n - 1u64] == U16_BSLASH {
+            return .Err(ERR_INVALID_NAME)
+        }
+        return .Ok(NU_ITYPE_UNC | nu_wildcard_flag(p, tail_start, n))
+    }
+    if p[0u64] == U16_BSLASH {
+        if nu_prefix_upper(p, 0u64, "\\DEV\\") {
+            return match nu_port_type(p, 5u64) {
+                .Some(k) => .Ok(k)
+                .None => .Err(ERR_INVALID_NAME)
+            }
+        }
+        if n == 4u64 && nu_prefix_upper(p, 0u64, "\\DEV") {
+            return .Err(ERR_INVALID_NAME)
+        }
+        return .Ok(NU_ITYPE_ROOTED | nu_wildcard_flag(p, 0u64, n))
+    }
+    if nu_is_drive(p, 0u64) {
+        return .Ok(if n == 2u64 { NU_ITYPE_DEVICE_DISK } else { NU_ITYPE_ABSOLUTE | nu_wildcard_flag(p, 0u64, n) })
+    }
+    match nu_port_type(p, 0u64) {
+        .Some(k) => .Ok(k)
+        .None => .Ok(NU_ITYPE_RELATIVE | nu_wildcard_flag(p, 0u64, n))
+    }
+}
+
+priv fn nu_is_dot_dot(p: [u16], s: u64, e: u64) -> bool {
+    (e - s) == 2u64 && p[s] == U16_DOT && p[s + 1u64] == U16_DOT
+}
+
+priv fn nu_normalize_path(p: [u16]) -> Vec<u16> {
+    let n = p.len()
+    let (root_len, fixed_components): (u64, u64) = if n >= 2u64 && p[0u64] == U16_BSLASH && p[1u64] == U16_BSLASH {
+        (2u64, 2u64)
+    } else if p[0u64] == U16_BSLASH {
+        (1u64, 0u64)
+    } else if nu_is_drive(p, 0u64) {
+        (if n >= 3u64 && p[2u64] == U16_BSLASH { 3u64 } else { 2u64 }, 0u64)
+    } else {
+        (0u64, 0u64)
+    }
+    let rooted = root_len > 0u64 && p[root_len - 1u64] == U16_BSLASH
+    let spans: Vec<(u64, u64)> = []
+    let pos = root_len
+    while pos <= n {
+        let start = pos
+        while pos < n && p[pos] != U16_BSLASH { pos += 1u64 }
+        let end = pos
+        pos += 1u64
+        if end == start { continue }
+        if spans.len() < fixed_components {
+            spans.push((start, end))
+        } else if (end - start) == 1u64 && p[start] == U16_DOT {
+            continue
+        } else if nu_is_dot_dot(p, start, end) {
+            if spans.len() > fixed_components {
+                let last = spans[spans.len() - 1u64]
+                if !nu_is_dot_dot(p, last.0, last.1) {
+                    let _ = (try spans.pop()).is_ok()
+                } else if !rooted {
+                    spans.push((start, end))
+                }
+            } else if !rooted {
+                spans.push((start, end))
+            }
+        } else {
+            spans.push((start, end))
+        }
+    }
+    let out: Vec<u16> = []
+    for i in 0u64..root_len { out.push(p[i]) }
+    for idx in 0u64..spans.len() {
+        if idx != 0u64 { out.push(U16_BSLASH) }
+        let sp = spans[idx]
+        let j = sp.0
+        while j < sp.1 {
+            out.push(p[j])
+            j += 1u64
+        }
+    }
+    if out.len() == 0u64 { out.push(U16_DOT) }
+    move out
+}
+
+priv fn nu_canonicalize_path(path: [u16]) -> Result<(Vec<u16>, u32), u32> {
+    if path.len() == 0u64 || path.len() > NU_MAX_PATH { return .Err(ERR_INVALID_NAME) }
+    let _ = nu_classify_path(path)?
+    let full: Vec<u16> = Vec.with_capacity(path.len())
+    for i in 0u64..path.len() {
+        full.push(if path[i] == U16_FSLASH { U16_BSLASH } else { path[i] })
+    }
+    let out = nu_normalize_path(full.view_of())
+    let rtype = nu_classify_path(out.view_of())?
+    if rtype == NU_ITYPE_DEVICE_DISK || rtype == NU_ITYPE_DEVICE_LPT || rtype == NU_ITYPE_DEVICE_COM {
+        for ch in mut out { ch = wupper(ch) }
+        if rtype != NU_ITYPE_DEVICE_DISK && out.len() > 0u64 && out[out.len() - 1u64] == U16_COLON {
+            let _ = (try out.pop()).is_ok()
+        }
+    }
+    .Ok((move out, rtype))
+}
+
+priv fn nu_valid_lm_name(
+    name_va: u64,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if name_va == 0u64 || !accessible(name_va, 2u64, false) { return 0u32 }
+    let limit: u64 = match kind {
+        1u32 | 3u32 => 256u64
+        4u32 => 260u64
+        6u32 => 15u64
+        9u32 => 80u64
+        _ => return 0u32
+    }
+    let units = read_wide_units_z(name_va, limit + 1u64)
+    if nu_checked_name_units(units.view_of(), kind).is_ok() { 1u32 } else { 0u32 }
+}
+
+priv fn nu_is_remote_name_valid(
+    remote_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if remote_va == 0u64 || !accessible(remote_va, 2u64, false) { return 0u32 }
+    let units = read_wide_units_z(remote_va, 261u64)
+    if nu_classify_path(units.view_of()) != .Ok(NU_ITYPE_UNC) { return 0u32 }
+    if units.len() < 3u64 || units[0u64] != U16_BSLASH || units[1u64] != U16_BSLASH {
+        return 0u32
+    }
+    let sep = units.len()
+    for i in 2u64..units.len() {
+        if units[i] == U16_BSLASH {
+            sep = i
+            break
+        }
+    }
+    if sep == units.len() { return 0u32 }
+    let share_end = units.len()
+    for i in (sep + 1u64)..units.len() {
+        if units[i] == U16_BSLASH {
+            share_end = i
+            break
+        }
+    }
+    let host = nu_units_slice(units.view_of(), 2u64, sep)
+    let share = nu_units_slice(units.view_of(), sep + 1u64, share_end)
+    if nu_checked_name_units(host.view_of(), NU_NAMETYPE_COMPUTER).is_ok()
+        && nu_checked_name_units(share.view_of(), NU_NAMETYPE_SHARE).is_ok()
+    {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+priv fn nu_list_traverse(
+    reserved: u64,
+    list_va: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if reserved != 0u64 || flags != 0u32 || !accessible(list_va, 8u64, true) {
+        return 0u64
+    }
+    let cur = rd_u64(list_va)
+    if cur == 0u64 || !accessible(cur, 2u64, false) { return 0u64 }
+    if rd_u16(cur) == 0u16 { return 0u64 }
+    let len: u64 = 0u64
+    while len < DEFAULT_MAX_STR_LEN {
+        let .Some(p) = checked_add64(cur, len * 2u64) else { return 0u64 }
+        if !accessible(p, 2u64, false) { return 0u64 }
+        if rd_u16(p) == 0u16 {
+            let .Some(nxt) = checked_add64(cur, (len + 1u64) * 2u64) else { return 0u64 }
+            wr_u64(list_va, nxt)
+            return cur
+        }
+        len += 1u64
+    }
+    0u64
+}
+
+priv fn nu_units_contains(s: [u16], target: u16) -> bool {
+    for i in 0u64..s.len() {
+        if s[i] == target { return true }
+    }
+    false
+}
+
+priv fn nu_parse_list(
+    source_va: u64,
+    sep_va: u64,
+    multiple: bool,
+) -> Result<Vec<Vec<u16>>, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let delims: Vec<u16> = if sep_va == 0u64 {
+        []
+    } else {
+        match read_term_wide_units(sep_va, DEFAULT_MAX_STR_LEN + 1u64) {
+            .Ok(u) => move u
+            .Err(_) => return .Err(ERR_INVALID_PARAMETER)
+        }
+    }
+    let entries: Vec<Vec<u16>> = []
+    if delims.len() == 0u64 {
+        let offset: u64 = 0u64
+        while true {
+            if offset > DEFAULT_MAX_STR_LEN { return .Err(ERR_INVALID_PARAMETER) }
+            let .Some(addr) = checked_add64(source_va, offset * 2u64) else {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            let .Ok(entry) = read_term_wide_units(addr, (DEFAULT_MAX_STR_LEN - offset) + 1u64) else {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            if entry.len() == 0u64 { return .Ok(move entries) }
+            offset += entry.len() + 1u64
+            entries.push(move entry)
+        }
+    }
+    let .Ok(input) = read_term_wide_units(source_va, DEFAULT_MAX_STR_LEN + 1u64) else {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let pos: u64 = 0u64
+    let n = input.len()
+    while pos < n {
+        if nu_units_contains(delims.view_of(), input[pos]) {
+            if !multiple { return .Err(ERR_INVALID_PARAMETER) }
+            pos += 1u64
+            continue
+        }
+        let quoted = input[pos] == U16_QUOTE
+        if quoted { pos += 1u64 }
+        let start = pos
+        if quoted {
+            while pos < n && input[pos] != U16_QUOTE { pos += 1u64 }
+            if pos == n || pos == start { return .Err(ERR_INVALID_PARAMETER) }
+        } else {
+            while pos < n && !nu_units_contains(delims.view_of(), input[pos]) { pos += 1u64 }
+        }
+        entries.push(nu_units_slice(input.view_of(), start, pos))
+        if quoted { pos += 1u64 }
+        if pos < n {
+            if !nu_units_contains(delims.view_of(), input[pos]) {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            pos += 1u64
+            if pos == n && !multiple { return .Err(ERR_INVALID_PARAMETER) }
+        }
+    }
+    .Ok(move entries)
+}
+
+priv fn nu_list_canonicalize(
+    source_va: u64,
+    sep_va: u64,
+    out_va: u64,
+    bytes: u32,
+    count_va: u64,
+    types_va: u64,
+    type_cap: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if !accessible(count_va, 4u64, true) { return ERR_INVALID_PARAMETER }
+    wr_u32(count_va, 0u32)
+    if source_va == 0u64 || (flags & ~(NU_NAME_LM2 | 0xFFFu32)) != 0u32 {
+        return ERR_INVALID_PARAMETER
+    }
+    let separator: u16 = match flags & 0x300u32 {
+        0x100u32 => 0u16
+        0x200u32 => U16_COMMA
+        0x300u32 => U16_SEMI
+        _ => return ERR_INVALID_PARAMETER
+    }
+    let kind = flags & 0xFFu32
+    let normalize = (flags & 0x400u32) != 0u32
+    let entries = match nu_parse_list(source_va, sep_va, (flags & 0x800u32) != 0u32) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let output: Vec<u16> = []
+    let kinds: Vec<u32> = []
+    let total: u32 = 0u32
+    let capacity = bytes.to_u64() / 2u64
+    for i in 0u64..entries.len() {
+        let value = entries[i].clone()
+        if kind != 0u32 {
+            if kind == 0xFFu32 {
+                if kinds.len() >= type_cap.to_u64() { return NU_NERR_TOO_MANY_ENTRIES }
+                if normalize {
+                    let (norm, ty) = match nu_canonicalize_path(value.view_of()) {
+                        .Ok(p) => p
+                        .Err(e) => return e
+                    }
+                    kinds.push(ty)
+                    value = move norm
+                } else {
+                    match nu_classify_path(value.view_of()) {
+                        .Ok(ty) => kinds.push(ty)
+                        .Err(e) => return e
+                    }
+                }
+            } else if normalize {
+                let (norm, _) = match nu_canonicalize_name_units(value.view_of(), kind, false) {
+                    .Ok(p) => p
+                    .Err(e) => return e
+                }
+                value = move norm
+            } else {
+                if nu_checked_name_units(value.view_of(), kind) is .Err(e) { return e }
+            }
+        }
+        let quote = separator != 0u16 && nu_units_contains(value.view_of(), separator)
+        let extra: u64 = 1u64 + (if quote { 2u64 } else { 0u64 })
+        if output.len() + value.len() + extra > capacity { return NU_NERR_BUF_TOO_SMALL }
+        if quote { output.push(U16_QUOTE) }
+        for j in 0u64..value.len() { output.push(value[j]) }
+        if quote { output.push(U16_QUOTE) }
+        output.push(separator)
+        total += 1u32
+    }
+    if separator == 0u16 || output.len() == 0u64 {
+        output.push(0u16)
+    } else {
+        output[output.len() - 1u64] = 0u16
+    }
+    if output.len() > capacity { return NU_NERR_BUF_TOO_SMALL }
+    if !accessible_units(out_va, output.len(), 2u64, true) { return ERR_INVALID_PARAMETER }
+    if kinds.len() > 0u64 && !accessible_units(types_va, kinds.len(), 4u64, true) {
+        return ERR_INVALID_PARAMETER
+    }
+    for i in 0u64..output.len() {
+        wr_u16(out_va + i * 2u64, output[i])
+    }
+    for i in 0u64..kinds.len() {
+        wr_u32(types_va + i * 4u64, kinds[i])
+    }
+    wr_u32(count_va, total)
+    ERR_SUCCESS
+}
+
+priv fn nu_is_remote_write_outputs(
+    local_or_remote_va: u64,
+    result_flag: u32,
+    canon_va: u64,
+    canon_len: u32,
+    canon_bare: [u16],
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if !accessible(local_or_remote_va, 4u64, true) { return ERR_NOACCESS }
+    if canon_va == 0u64 {
+        wr_u32(local_or_remote_va, result_flag)
+        return ERR_SUCCESS
+    }
+    let needed_units = canon_bare.len() + 3u64
+    if canon_len.to_u64() < needed_units {
+        wr_u32(local_or_remote_va, result_flag)
+        return ERR_INVALID_PARAMETER
+    }
+    let .Some(out_bytes) = checked_mul64(needed_units, 2u64) else {
+        return ERR_INVALID_PARAMETER
+    }
+    if !accessible(canon_va, out_bytes, true) { return ERR_NOACCESS }
+    wr_u32(local_or_remote_va, result_flag)
+    wr_u16(canon_va, U16_BSLASH)
+    wr_u16(canon_va + 2u64, U16_BSLASH)
+    for i in 0u64..canon_bare.len() {
+        wr_u16(canon_va + (2u64 + i) * 2u64, canon_bare[i])
+    }
+    wr_u16(canon_va + (2u64 + canon_bare.len()) * 2u64, 0u16)
+    ERR_SUCCESS
+}
+
+priv fn nu_local_computer_units() -> Vec<u16> needs { NetRas2Host } {
+    let cfg = NetRas2Host.computer_name()
+    let bare = if cfg.starts_with("\\\\") { cfg[2u64..cfg.len()].clone() } else { cfg.clone() }
+    let name = if bare.is_empty() { "WIN64PORT" } else { bare }
+    win32_rt_base.utf8_to_utf16_units(name)
+}
+
+priv fn nu_is_remote(
+    computer_name_va: u64,
+    local_or_remote_va: u64,
+    canon_va: u64,
+    canon_len: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if local_or_remote_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let raw_opt: Option<Vec<u16>> = if computer_name_va == 0u64 {
+        .None
+    } else {
+        match read_term_wide_units(computer_name_va, 263u64) {
+            .Ok(u) => if u.len() == 0u64 { .None } else { .Some(move u) }
+            .Err(e) => return if e == ERR_NOACCESS { ERR_NOACCESS } else { ERR_INVALID_NAME }
+        }
+    }
+    let .Some(raw_units) = move raw_opt else {
+        if canon_va == 0u64 || (flags & 1u32) == 0u32 {
+            if !accessible(local_or_remote_va, 4u64, true) { return ERR_NOACCESS }
+            wr_u32(local_or_remote_va, 0u32)
+            return ERR_SUCCESS
+        }
+        let loc = nu_local_computer_units()
+        let (loc_canon, _) = match nu_canonicalize_name_units(loc.view_of(), NU_NAMETYPE_COMPUTER, false) {
+            .Ok(p) => p
+            .Err(e) => return e
+        }
+        return nu_is_remote_write_outputs(local_or_remote_va, 0u32, canon_va, canon_len, loc_canon.view_of())
+    }
+    let stripped = if raw_units.len() > 2u64
+        && (raw_units[0u64] == U16_BSLASH || raw_units[0u64] == U16_FSLASH)
+        && (raw_units[1u64] == U16_BSLASH || raw_units[1u64] == U16_FSLASH)
+    {
+        nu_units_slice(raw_units.view_of(), 2u64, raw_units.len())
+    } else {
+        move raw_units
+    }
+    let (in_canon, _) = match nu_canonicalize_name_units(stripped.view_of(), NU_NAMETYPE_COMPUTER, false) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let loc = nu_local_computer_units()
+    let (loc_canon, _) = match nu_canonicalize_name_units(loc.view_of(), NU_NAMETYPE_COMPUTER, false) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let cmp = nu_name_compare_units(in_canon.view_of(), loc_canon.view_of(), NU_NAMETYPE_COMPUTER, NU_NAME_ALREADY_CANONICAL)
+    let flag = if cmp == 0i32 { 0u32 } else { 0xFFFF_FFFFu32 }
+    nu_is_remote_write_outputs(local_or_remote_va, flag, canon_va, canon_len, in_canon.view_of())
+}
+
+/// Dispatch `netutils.dll` local `.FnPtr` slots `280..289` (local index `0..9`).
+pub fn dispatch_netutils(
+    rel: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match rel {
+        0u32 => ret_u32(nu_valid_lm_name(a.rcx, NU_NAMETYPE_COMPUTER)) // NetpIsComputerNameValid
+        1u32 => ret_u32(nu_valid_lm_name(a.rcx, NU_NAMETYPE_DOMAIN)) // NetpIsDomainNameValid
+        2u32 => ret_u32(nu_valid_lm_name(a.rcx, NU_NAMETYPE_GROUP)) // NetpIsGroupNameValid
+        3u32 => ret_u32(nu_is_remote(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32_at(4u64))) // NetpIsRemote
+        4u32 => ret_u32(nu_is_remote_name_valid(a.rcx)) // NetpIsRemoteNameValid
+        5u32 => ret_u32(nu_valid_lm_name(a.rcx, NU_NAMETYPE_SHARE)) // NetpIsShareNameValid
+        6u32 => ret_u32(nu_valid_lm_name(a.rcx, NU_NAMETYPE_USER)) // NetpIsUserNameValid
+        7u32 => ret_u32(nu_list_canonicalize(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.u32_at(6u64), a.u32_at(7u64))) // NetpwListCanonicalize
+        _ => nu_list_traverse(a.rcx, a.rdx, low_u32(a.r8)) // 8: NetpwListTraverse
+    }
+}

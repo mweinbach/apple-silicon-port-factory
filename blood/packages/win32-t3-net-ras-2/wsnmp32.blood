@@ -1,0 +1,786 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/wsnmp32/ and include/winsnmp.h (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/wsnmp32.rs.
+// Copyright the Wine project authors.
+
+/// `wsnmp32.dll`: WinSNMP v2.0 API (`50` exports, `48` fixed dual-key
+/// ordinals, slots `471..521`). Uses dense `u32` handles inside
+/// `Win32T3NetRas2State`.
+namespace win32_t3_net_ras_2
+
+priv const SNMPAPI_FAILURE: u32 = 0u32
+priv const SNMPAPI_SUCCESS: u32 = 1u32
+
+priv const SNMPAPI_V2_SUPPORT: u32 = 2u32
+priv const SNMPAPI_TRANSLATED: u32 = 0u32
+priv const SNMPAPI_UNTRANSLATED_V1: u32 = 1u32
+priv const SNMPAPI_UNTRANSLATED_V2: u32 = 2u32
+priv const SNMPAPI_OFF: u32 = 0u32
+priv const SNMPAPI_ON: u32 = 1u32
+
+priv const SNMPAPI_ALLOC_ERROR: u32 = 2u32
+priv const SNMPAPI_CONTEXT_INVALID: u32 = 3u32
+priv const SNMPAPI_ENTITY_INVALID: u32 = 5u32
+priv const SNMPAPI_INDEX_INVALID: u32 = 6u32
+priv const SNMPAPI_NOOP: u32 = 8u32
+priv const SNMPAPI_OID_INVALID: u32 = 9u32
+priv const SNMPAPI_OPERATION_INVALID: u32 = 10u32
+priv const SNMPAPI_OUTPUT_TRUNCATED: u32 = 11u32
+priv const SNMPAPI_PDU_INVALID: u32 = 12u32
+priv const SNMPAPI_SESSION_INVALID: u32 = 13u32
+priv const SNMPAPI_SYNTAX_INVALID: u32 = 14u32
+priv const SNMPAPI_VBL_INVALID: u32 = 15u32
+priv const SNMPAPI_MODE_INVALID: u32 = 16u32
+priv const SNMPAPI_SIZE_INVALID: u32 = 17u32
+priv const SNMPAPI_NOT_INITIALIZED: u32 = 18u32
+priv const SNMPAPI_MESSAGE_INVALID: u32 = 19u32
+priv const SNMPAPI_OTHER_ERROR: u32 = 99u32
+
+priv const SNMP_SYNTAX_OCTETS: u32 = 0x04u32
+priv const SNMP_SYNTAX_NULL: u32 = 0x05u32
+priv const SNMP_SYNTAX_OID: u32 = 0x06u32
+priv const SNMP_SYNTAX_IPADDR: u32 = 0x40u32
+priv const SNMP_SYNTAX_OPAQUE: u32 = 0x44u32
+
+priv const SMI_OID_SIZE: u64 = 16u64
+priv const SMI_OCTETS_SIZE: u64 = 16u64
+priv const SMI_VALUE_SIZE: u64 = 24u64
+priv const SMI_VENDORINFO_SIZE: u64 = 196u64
+priv const MAX_SNMP_OID_LEN: u64 = 65536u64
+priv const MAX_SNMP_OCT_LEN: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn snmp_key(h: u64) -> Option<u32> {
+    if h == 0u64 || h > std.u32.MAX.to_u64() { .None } else { .Some(low_u32(h)) }
+}
+
+priv fn snmp_set_err(mut st: Win32T3NetRas2State, session: u64, err: u32) {
+    st.snmp_last_global_error = err
+    if snmp_key(session) is .Some(k) {
+        if st.snmp_sessions.contains(k) {
+            st.snmp_sessions.insert(k, err)
+        }
+    }
+}
+
+priv fn snmp_null_value() -> SnmpStoredValue {
+    SnmpStoredValue { syntax: SNMP_SYNTAX_NULL, raw: [0u8; 16], bytes: [], oids: [] }
+}
+
+priv fn snmp_read_oid(oid_va: u64) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if oid_va == 0u64 || !accessible(oid_va, SMI_OID_SIZE, false) { return .None }
+    let len = rd_u32(oid_va).to_u64()
+    let ptr = rd_u64(oid_va + 8u64)
+    if len == 0u64 || ptr == 0u64 { return .Some([]) }
+    if len > MAX_SNMP_OID_LEN || !accessible_units(ptr, len, 4u64, false) { return .None }
+    let out: Vec<u32> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push(rd_u32(ptr + i * 4u64))
+    }
+    .Some(move out)
+}
+
+priv fn snmp_alloc_oid_out(
+    mut st: Win32T3NetRas2State,
+    src: [u32],
+    dst_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if dst_va == 0u64 || !accessible(dst_va, SMI_OID_SIZE, true) { return false }
+    let .Some(bytes) = checked_mul64(src.len(), 4u64) else { return false }
+    let mem = alloc_mem(mut st, max_u64(bytes, 4u64), false)
+    if mem == 0u64 { return false }
+    for i in 0u64..src.len() {
+        wr_u32(mem + i * 4u64, src[i])
+    }
+    wr_u32(dst_va, low_u32(src.len()))
+    wr_u32(dst_va + 4u64, 0u32)
+    wr_u64(dst_va + 8u64, mem)
+    true
+}
+
+priv fn snmp_read_value(val_va: u64) -> SnmpStoredValue needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if val_va == 0u64 || !accessible(val_va, SMI_VALUE_SIZE, false) {
+        return snmp_null_value()
+    }
+    let syntax = rd_u32(val_va)
+    let raw = rd_bytes16(val_va + 8u64)
+    let bytes: Vec<u8> = []
+    let oids: Vec<u32> = []
+    match syntax {
+        0x04u32 | 0x40u32 | 0x44u32 => {
+            let olen = rd_u32(val_va + 8u64).to_u64()
+            let optr = rd_u64(val_va + 16u64)
+            if olen > 0u64 && olen <= MAX_SNMP_OCT_LEN && optr != 0u64 && accessible(optr, olen, false) {
+                bytes = rd_bytes(optr, olen)
+            }
+        }
+        0x06u32 => {
+            if snmp_read_oid(val_va + 8u64) is .Some(v) {
+                oids = move v
+            }
+        }
+        _ => {}
+    }
+    SnmpStoredValue { syntax, raw, bytes: move bytes, oids: move oids }
+}
+
+priv fn snmp_write_value(
+    mut st: Win32T3NetRas2State,
+    stored: SnmpStoredValue,
+    dst_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if dst_va == 0u64 || !accessible(dst_va, SMI_VALUE_SIZE, true) { return false }
+    wr_u32(dst_va, stored.syntax)
+    wr_u32(dst_va + 4u64, 0u32)
+    wr_bytes16(dst_va + 8u64, stored.raw)
+    match stored.syntax {
+        0x04u32 | 0x40u32 | 0x44u32 => {
+            let mem = alloc_mem(mut st, max_u64(stored.bytes.len(), 1u64), false)
+            if mem == 0u64 { return false }
+            if stored.bytes.len() > 0u64 {
+                wr_bytes(mem, stored.bytes.view_of())
+            }
+            wr_u32(dst_va + 8u64, low_u32(stored.bytes.len()))
+            wr_u32(dst_va + 12u64, 0u32)
+            wr_u64(dst_va + 16u64, mem)
+        }
+        0x06u32 => {
+            if !snmp_alloc_oid_out(mut st, stored.oids.view_of(), dst_va + 8u64) {
+                return false
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn snmp_write_cstr_fixed(dst: u64, cap: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(dst, cap)
+    let n = min_u64(s.len(), cap - 1u64)
+    for i in 0u64..n {
+        wr_u8(dst + i, s.byte(i))
+    }
+}
+
+priv fn snmp_startup(
+    mut st: Win32T3NetRas2State,
+    major: u64,
+    minor: u64,
+    level: u64,
+    tmode: u64,
+    rmode: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if st.snmp_init_count < std.u32.MAX { st.snmp_init_count += 1u32 }
+    if major != 0u64 && accessible(major, 4u64, true) { wr_u32(major, 2u32) }
+    if minor != 0u64 && accessible(minor, 4u64, true) { wr_u32(minor, 0u32) }
+    if level != 0u64 && accessible(level, 4u64, true) { wr_u32(level, SNMPAPI_V2_SUPPORT) }
+    if tmode != 0u64 && accessible(tmode, 4u64, true) { wr_u32(tmode, st.snmp_translate_mode) }
+    if rmode != 0u64 && accessible(rmode, 4u64, true) { wr_u32(rmode, st.snmp_retransmit_mode) }
+    SNMPAPI_SUCCESS
+}
+
+priv fn snmp_cleanup(mut st: Win32T3NetRas2State) -> u32 {
+    if st.snmp_init_count > 0u32 { st.snmp_init_count -= 1u32 }
+    if st.snmp_init_count == 0u32 {
+        st.snmp_sessions.clear()
+        st.snmp_entities.clear()
+        st.snmp_contexts.clear()
+        st.snmp_vbls.clear()
+        st.snmp_pdus.clear()
+    }
+    SNMPAPI_SUCCESS
+}
+
+priv fn snmp_open(mut st: Win32T3NetRas2State) -> u64 {
+    if st.snmp_init_count == 0u32 {
+        st.snmp_last_global_error = SNMPAPI_NOT_INITIALIZED
+        return 0u64
+    }
+    let h = alloc_u32_id(mut st.snmp_next_handle, 0x0003_0001u32)
+    st.snmp_sessions.insert(h, 0u32)
+    h.to_u64()
+}
+
+priv fn snmp_close(mut st: Win32T3NetRas2State, session: u64) -> u32 {
+    let .Some(k) = snmp_key(session) else {
+        st.snmp_last_global_error = SNMPAPI_SESSION_INVALID
+        return SNMPAPI_FAILURE
+    }
+    if st.snmp_sessions.remove(k).is_none() {
+        st.snmp_last_global_error = SNMPAPI_SESSION_INVALID
+        return SNMPAPI_FAILURE
+    }
+    st.snmp_entities.retain { _, e => e.session != k }
+    st.snmp_contexts.retain { _, c => c.session != k }
+    st.snmp_vbls.retain { _, v => v.session != k }
+    st.snmp_pdus.retain { _, p => p.session != k }
+    SNMPAPI_SUCCESS
+}
+
+priv fn snmp_str_to_entity(
+    mut st: Win32T3NetRas2State,
+    session: u64,
+    str_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(sk) = snmp_key(session) else {
+        snmp_set_err(mut st, session, SNMPAPI_SESSION_INVALID)
+        return 0u64
+    }
+    if !st.snmp_sessions.contains(sk) {
+        snmp_set_err(mut st, session, SNMPAPI_SESSION_INVALID)
+        return 0u64
+    }
+    if str_va == 0u64 {
+        snmp_set_err(mut st, session, SNMPAPI_ENTITY_INVALID)
+        return 0u64
+    }
+    let addr = read_ansi_z(str_va, DEFAULT_MAX_STR_LEN)
+    let h = alloc_u32_id(mut st.snmp_next_handle, 0x0003_0001u32)
+    st.snmp_entities.insert(h, SnmpEntity { session: sk, addr: move addr, port: 161u32, timeout: 100u32, retry: 3u32 })
+    h.to_u64()
+}
+
+priv fn snmp_entity_to_str(
+    mut st: Win32T3NetRas2State,
+    entity: u64,
+    size: u32,
+    str_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if str_va == 0u64 || size == 0u32 || !accessible(str_va, size.to_u64(), true) {
+        st.snmp_last_global_error = SNMPAPI_SIZE_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(ek) = snmp_key(entity) else {
+        st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(e) = st.snmp_entities.get_view(ek) else {
+        st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let n = e.addr.len()
+    if n + 1u64 > size.to_u64() {
+        st.snmp_last_global_error = SNMPAPI_OUTPUT_TRUNCATED
+        return SNMPAPI_FAILURE
+    }
+    for i in 0u64..n { wr_u8(str_va + i, e.addr.byte(i)) }
+    wr_u8(str_va + n, 0u8)
+    low_u32(n + 1u64)
+}
+
+priv fn snmp_str_to_context(
+    mut st: Win32T3NetRas2State,
+    session: u64,
+    oct_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(sk) = snmp_key(session) else {
+        snmp_set_err(mut st, session, SNMPAPI_SESSION_INVALID)
+        return 0u64
+    }
+    if !st.snmp_sessions.contains(sk) {
+        snmp_set_err(mut st, session, SNMPAPI_SESSION_INVALID)
+        return 0u64
+    }
+    if oct_va == 0u64 || !accessible(oct_va, SMI_OCTETS_SIZE, false) {
+        snmp_set_err(mut st, session, SNMPAPI_CONTEXT_INVALID)
+        return 0u64
+    }
+    let olen = rd_u32(oct_va).to_u64()
+    let optr = rd_u64(oct_va + 8u64)
+    let data: Vec<u8> = if olen == 0u64 || optr == 0u64 || olen > MAX_SNMP_OCT_LEN || !accessible(optr, olen, false) {
+        []
+    } else {
+        rd_bytes(optr, olen)
+    }
+    let h = alloc_u32_id(mut st.snmp_next_handle, 0x0003_0001u32)
+    st.snmp_contexts.insert(h, SnmpContext { session: sk, data: move data })
+    h.to_u64()
+}
+
+priv fn snmp_context_to_str(
+    mut st: Win32T3NetRas2State,
+    ctx: u64,
+    oct_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if oct_va == 0u64 || !accessible(oct_va, SMI_OCTETS_SIZE, true) {
+        st.snmp_last_global_error = SNMPAPI_CONTEXT_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(ck) = snmp_key(ctx) else {
+        st.snmp_last_global_error = SNMPAPI_CONTEXT_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(c) = st.snmp_contexts.get_cloned(ck) else {
+        st.snmp_last_global_error = SNMPAPI_CONTEXT_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let mem = alloc_mem(mut st, max_u64(c.data.len(), 1u64), false)
+    if mem == 0u64 {
+        st.snmp_last_global_error = SNMPAPI_ALLOC_ERROR
+        return SNMPAPI_FAILURE
+    }
+    if c.data.len() > 0u64 { wr_bytes(mem, c.data.view_of()) }
+    wr_u32(oct_va, low_u32(c.data.len()))
+    wr_u32(oct_va + 4u64, 0u32)
+    wr_u64(oct_va + 8u64, mem)
+    SNMPAPI_SUCCESS
+}
+
+priv fn snmp_create_vbl(
+    mut st: Win32T3NetRas2State,
+    session: u64,
+    name_va: u64,
+    val_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(sk) = snmp_key(session) else {
+        snmp_set_err(mut st, session, SNMPAPI_SESSION_INVALID)
+        return 0u64
+    }
+    if !st.snmp_sessions.contains(sk) {
+        snmp_set_err(mut st, session, SNMPAPI_SESSION_INVALID)
+        return 0u64
+    }
+    let items: Vec<(Vec<u32>, SnmpStoredValue)> = []
+    if name_va != 0u64 {
+        let ids = snmp_read_oid(name_va) ?? []
+        let val = snmp_read_value(val_va)
+        items.push((move ids, move val))
+    }
+    let h = alloc_u32_id(mut st.snmp_next_handle, 0x0003_0001u32)
+    st.snmp_vbls.insert(h, SnmpVbl { session: sk, items: move items })
+    h.to_u64()
+}
+
+priv fn snmp_get_vb(
+    mut st: Win32T3NetRas2State,
+    vbl: u64,
+    index: u32,
+    name_va: u64,
+    val_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(vk) = snmp_key(vbl) else {
+        st.snmp_last_global_error = SNMPAPI_VBL_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(v) = st.snmp_vbls.get_cloned(vk) else {
+        st.snmp_last_global_error = SNMPAPI_VBL_INVALID
+        return SNMPAPI_FAILURE
+    }
+    if index == 0u32 || index.to_u64() > v.items.len() {
+        st.snmp_last_global_error = SNMPAPI_INDEX_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let item = v.items[index.to_u64() - 1u64].clone()
+    if name_va != 0u64 && !snmp_alloc_oid_out(mut st, item.0.view_of(), name_va) {
+        return SNMPAPI_FAILURE
+    }
+    if val_va != 0u64 && !snmp_write_value(mut st, item.1, val_va) {
+        return SNMPAPI_FAILURE
+    }
+    SNMPAPI_SUCCESS
+}
+
+priv fn snmp_set_vb(
+    mut st: Win32T3NetRas2State,
+    vbl: u64,
+    index: u32,
+    name_va: u64,
+    val_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if name_va == 0u64 {
+        st.snmp_last_global_error = SNMPAPI_OID_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let ids = snmp_read_oid(name_va) ?? []
+    let val = snmp_read_value(val_va)
+    let .Some(vk) = snmp_key(vbl) else {
+        st.snmp_last_global_error = SNMPAPI_VBL_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(v) = st.snmp_vbls.remove(vk) else {
+        st.snmp_last_global_error = SNMPAPI_VBL_INVALID
+        return SNMPAPI_FAILURE
+    }
+    if index == 0u32 {
+        v.items.push((move ids, move val))
+        let ret = low_u32(v.items.len())
+        st.snmp_vbls.insert(vk, move v)
+        return ret
+    }
+    if index.to_u64() > v.items.len() {
+        st.snmp_vbls.insert(vk, move v)
+        st.snmp_last_global_error = SNMPAPI_INDEX_INVALID
+        return SNMPAPI_FAILURE
+    }
+    v.items[index.to_u64() - 1u64] = (move ids, move val)
+    st.snmp_vbls.insert(vk, move v)
+    index
+}
+
+priv fn snmp_delete_vb(mut st: Win32T3NetRas2State, vbl: u64, index: u32) -> u32 {
+    let .Some(vk) = snmp_key(vbl) else {
+        st.snmp_last_global_error = SNMPAPI_VBL_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(v) = st.snmp_vbls.remove(vk) else {
+        st.snmp_last_global_error = SNMPAPI_VBL_INVALID
+        return SNMPAPI_FAILURE
+    }
+    if index == 0u32 || index.to_u64() > v.items.len() {
+        st.snmp_vbls.insert(vk, move v)
+        st.snmp_last_global_error = SNMPAPI_INDEX_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let drop_i = index.to_u64() - 1u64
+    let kept: Vec<(Vec<u32>, SnmpStoredValue)> = Vec.with_capacity(v.items.len() - 1u64)
+    for i in 0u64..v.items.len() {
+        if i != drop_i { kept.push(v.items[i].clone()) }
+    }
+    st.snmp_vbls.insert(vk, SnmpVbl { session: v.session, items: move kept })
+    SNMPAPI_SUCCESS
+}
+
+priv fn snmp_str_to_oid(
+    mut st: Win32T3NetRas2State,
+    str_va: u64,
+    dst_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if str_va == 0u64 || dst_va == 0u64 || !accessible(dst_va, SMI_OID_SIZE, true) {
+        st.snmp_last_global_error = SNMPAPI_OID_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let raw = read_ansi_z(str_va, DEFAULT_MAX_STR_LEN)
+    let trimmed = trim_start_byte(raw.trim(), 46u8)
+    if trimmed.is_empty() {
+        st.snmp_last_global_error = SNMPAPI_OID_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let ids: Vec<u32> = []
+    let pos: u64 = 0u64
+    while pos <= trimmed.len() {
+        let start = pos
+        while pos < trimmed.len() && trimmed.byte(pos) != 46u8 { pos += 1u64 }
+        if pos == start {
+            st.snmp_last_global_error = SNMPAPI_OID_INVALID
+            return SNMPAPI_FAILURE
+        }
+        let acc: u64 = 0u64
+        for i in start..pos {
+            let b = trimmed.byte(i)
+            if !is_ascii_digit(b) {
+                st.snmp_last_global_error = SNMPAPI_OID_INVALID
+                return SNMPAPI_FAILURE
+            }
+            acc = acc * 10u64 + (b - 48u8).to_u64()
+            if acc > std.u32.MAX.to_u64() {
+                st.snmp_last_global_error = SNMPAPI_OID_INVALID
+                return SNMPAPI_FAILURE
+            }
+        }
+        ids.push(low_u32(acc))
+        pos += 1u64
+    }
+    if !snmp_alloc_oid_out(mut st, ids.view_of(), dst_va) {
+        st.snmp_last_global_error = SNMPAPI_ALLOC_ERROR
+        return SNMPAPI_FAILURE
+    }
+    low_u32(ids.len())
+}
+
+priv fn snmp_oid_to_str(
+    mut st: Win32T3NetRas2State,
+    src_va: u64,
+    size: u32,
+    dst_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if src_va == 0u64 || dst_va == 0u64 || size == 0u32 || !accessible(dst_va, size.to_u64(), true) {
+        st.snmp_last_global_error = SNMPAPI_OID_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(ids) = snmp_read_oid(src_va) else {
+        st.snmp_last_global_error = SNMPAPI_OID_INVALID
+        return SNMPAPI_FAILURE
+    }
+    if ids.len() == 0u64 {
+        st.snmp_last_global_error = SNMPAPI_OID_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..ids.len() {
+        if i > 0u64 { out.push_byte(46u8) }
+        out.push_u64(ids[i].to_u64())
+    }
+    let b = std.bytes.Bytes.into_vec(move out)
+    if b.len() + 1u64 > size.to_u64() {
+        st.snmp_last_global_error = SNMPAPI_OUTPUT_TRUNCATED
+        return SNMPAPI_FAILURE
+    }
+    wr_bytes(dst_va, b.view_of())
+    wr_u8(dst_va + b.len(), 0u8)
+    low_u32(b.len() + 1u64)
+}
+
+priv fn snmp_oid_compare(
+    mut st: Win32T3NetRas2State,
+    x_va: u64,
+    y_va: u64,
+    maxlen: u32,
+    res_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if x_va == 0u64 || y_va == 0u64 || res_va == 0u64 || !accessible(res_va, 4u64, true) {
+        st.snmp_last_global_error = SNMPAPI_OID_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(xs) = snmp_read_oid(x_va) else {
+        st.snmp_last_global_error = SNMPAPI_OID_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let .Some(ys) = snmp_read_oid(y_va) else {
+        st.snmp_last_global_error = SNMPAPI_OID_INVALID
+        return SNMPAPI_FAILURE
+    }
+    let limit = if maxlen == 0u32 { max_u64(xs.len(), ys.len()) } else { maxlen.to_u64() }
+    let n = min_u64(limit, min_u64(xs.len(), ys.len()))
+    for i in 0u64..n {
+        if xs[i] != ys[i] {
+            wr_i32(res_va, if xs[i] < ys[i] { -1i32 } else { 1i32 })
+            return SNMPAPI_SUCCESS
+        }
+    }
+    if n < limit {
+        if xs.len() < ys.len() { wr_i32(res_va, -1i32); return SNMPAPI_SUCCESS }
+        if xs.len() > ys.len() { wr_i32(res_va, 1i32); return SNMPAPI_SUCCESS }
+    }
+    wr_i32(res_va, 0i32)
+    SNMPAPI_SUCCESS
+}
+
+/// Dispatch `wsnmp32.dll` slots `471..521` (local index `0..50`).
+pub fn dispatch_wsnmp32(
+    mut st: Win32T3NetRas2State,
+    rel: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match rel {
+        0u32 => { // SnmpCancelMsg
+            if snmp_key(a.rcx) is .Some(sk) && st.snmp_sessions.contains(sk) {
+                ret_u32(SNMPAPI_SUCCESS)
+            } else {
+                snmp_set_err(mut st, a.rcx, SNMPAPI_SESSION_INVALID)
+                ret_u32(SNMPAPI_FAILURE)
+            }
+        }
+        1u32 => ret_u32(snmp_cleanup(mut st)) // SnmpCleanup
+        2u32 => ret_u32(snmp_close(mut st, a.rcx)) // SnmpClose
+        3u32 => ret_u32(snmp_context_to_str(mut st, a.rcx, a.rdx)) // SnmpContextToStr
+        4u32 | 36u32 | 48u32 | 49u32 => ret_u32(SNMPAPI_SUCCESS) // SnmpConveyAgentAddress, SnmpSetAgentAddress, _*@4
+        5u32 => { // SnmpCountVbl
+            if snmp_key(a.rcx) is .Some(vk) && st.snmp_vbls.get_view(vk) is .Some(v) {
+                ret_u32(low_u32(v.items.len()))
+            } else {
+                st.snmp_last_global_error = SNMPAPI_VBL_INVALID
+                ret_u32(SNMPAPI_FAILURE)
+            }
+        }
+        6u32 => { // SnmpCreatePdu
+            let .Some(sk) = snmp_key(a.rcx) else {
+                snmp_set_err(mut st, a.rcx, SNMPAPI_SESSION_INVALID)
+                return 0u64
+            }
+            if !st.snmp_sessions.contains(sk) {
+                snmp_set_err(mut st, a.rcx, SNMPAPI_SESSION_INVALID)
+                return 0u64
+            }
+            let h = alloc_u32_id(mut st.snmp_next_handle, 0x0003_0001u32)
+            let vbl_id = snmp_key(a.arg(5u64)) ?? 0u32
+            st.snmp_pdus.insert(h, SnmpPdu {
+                session: sk
+                pdu_type: a.i32_at(1u64)
+                request_id: a.i32_at(2u64)
+                error_status: a.i32_at(3u64)
+                error_index: a.i32_at(4u64)
+                vbl: vbl_id
+            })
+            h.to_u64()
+        }
+        7u32 | 32u32 => snmp_open(mut st) // SnmpCreateSession, SnmpOpen
+        8u32 => snmp_create_vbl(mut st, a.rcx, a.rdx, a.r8) // SnmpCreateVbl
+        9u32 | 33u32 => { snmp_set_err(mut st, a.rcx, SNMPAPI_MESSAGE_INVALID); ret_u32(SNMPAPI_FAILURE) } // SnmpDecodeMsg, SnmpRecvMsg
+        10u32 => ret_u32(snmp_delete_vb(mut st, a.rcx, low_u32(a.rdx))) // SnmpDeleteVb
+        11u32 => { // SnmpDuplicatePdu
+            let .Some(sk) = snmp_key(a.rcx) else { snmp_set_err(mut st, a.rcx, SNMPAPI_SESSION_INVALID); return 0u64 }
+            if !st.snmp_sessions.contains(sk) { snmp_set_err(mut st, a.rcx, SNMPAPI_SESSION_INVALID); return 0u64 }
+            let .Some(pk) = snmp_key(a.rdx) else { snmp_set_err(mut st, a.rcx, SNMPAPI_PDU_INVALID); return 0u64 }
+            let .Some(p) = st.snmp_pdus.get_cloned(pk) else { snmp_set_err(mut st, a.rcx, SNMPAPI_PDU_INVALID); return 0u64 }
+            let h = alloc_u32_id(mut st.snmp_next_handle, 0x0003_0001u32)
+            st.snmp_pdus.insert(h, SnmpPdu { session: sk, pdu_type: p.pdu_type, request_id: p.request_id, error_status: p.error_status, error_index: p.error_index, vbl: p.vbl })
+            h.to_u64()
+        }
+        12u32 => { // SnmpDuplicateVbl
+            let .Some(sk) = snmp_key(a.rcx) else { snmp_set_err(mut st, a.rcx, SNMPAPI_SESSION_INVALID); return 0u64 }
+            if !st.snmp_sessions.contains(sk) { snmp_set_err(mut st, a.rcx, SNMPAPI_SESSION_INVALID); return 0u64 }
+            let .Some(vk) = snmp_key(a.rdx) else { snmp_set_err(mut st, a.rcx, SNMPAPI_VBL_INVALID); return 0u64 }
+            let .Some(v) = st.snmp_vbls.get_cloned(vk) else { snmp_set_err(mut st, a.rcx, SNMPAPI_VBL_INVALID); return 0u64 }
+            let h = alloc_u32_id(mut st.snmp_next_handle, 0x0003_0001u32)
+            st.snmp_vbls.insert(h, SnmpVbl { session: sk, items: move v.items })
+            h.to_u64()
+        }
+        13u32 => { snmp_set_err(mut st, a.rcx, SNMPAPI_OTHER_ERROR); ret_u32(SNMPAPI_FAILURE) } // SnmpEncodeMsg
+        14u32 => ret_u32(snmp_entity_to_str(mut st, a.rcx, low_u32(a.rdx), a.r8)) // SnmpEntityToStr
+        15u32 => { // SnmpFreeContext
+            if snmp_key(a.rcx) is .Some(ck) && st.snmp_contexts.remove(ck).is_some() { ret_u32(SNMPAPI_SUCCESS) }
+            else { st.snmp_last_global_error = SNMPAPI_CONTEXT_INVALID; ret_u32(SNMPAPI_FAILURE) }
+        }
+        16u32 => { // SnmpFreeDescriptor
+            let syntax = low_u32(a.rcx)
+            let desc = a.rdx
+            if desc == 0u64 || !accessible(desc, SMI_OCTETS_SIZE, true) {
+                st.snmp_last_global_error = SNMPAPI_NOOP
+                return ret_u32(SNMPAPI_FAILURE)
+            }
+            if syntax == SNMP_SYNTAX_OCTETS || syntax == SNMP_SYNTAX_IPADDR || syntax == SNMP_SYNTAX_OPAQUE || syntax == SNMP_SYNTAX_OID {
+                let p = rd_u64(desc + 8u64)
+                if p != 0u64 { let _ = free_mem(mut st, p) }
+                wr_zero(desc, SMI_OCTETS_SIZE)
+                ret_u32(SNMPAPI_SUCCESS)
+            } else {
+                st.snmp_last_global_error = SNMPAPI_SYNTAX_INVALID
+                ret_u32(SNMPAPI_FAILURE)
+            }
+        }
+        17u32 => { // SnmpFreeEntity
+            if snmp_key(a.rcx) is .Some(ek) && st.snmp_entities.remove(ek).is_some() { ret_u32(SNMPAPI_SUCCESS) }
+            else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; ret_u32(SNMPAPI_FAILURE) }
+        }
+        18u32 => { // SnmpFreePdu
+            if snmp_key(a.rcx) is .Some(pk) && st.snmp_pdus.remove(pk).is_some() { ret_u32(SNMPAPI_SUCCESS) }
+            else { st.snmp_last_global_error = SNMPAPI_PDU_INVALID; ret_u32(SNMPAPI_FAILURE) }
+        }
+        19u32 => { // SnmpFreeVbl
+            if snmp_key(a.rcx) is .Some(vk) && st.snmp_vbls.remove(vk).is_some() { ret_u32(SNMPAPI_SUCCESS) }
+            else { st.snmp_last_global_error = SNMPAPI_VBL_INVALID; ret_u32(SNMPAPI_FAILURE) }
+        }
+        20u32 => { // SnmpGetLastError
+            if a.rcx == 0u64 { return ret_u32(st.snmp_last_global_error) }
+            if snmp_key(a.rcx) is .Some(sk) && st.snmp_sessions.get_cloned(sk) is .Some(e) { ret_u32(e) }
+            else { ret_u32(SNMPAPI_SESSION_INVALID) }
+        }
+        21u32 => { // SnmpGetPduData
+            let .Some(pk) = snmp_key(a.rcx) else { st.snmp_last_global_error = SNMPAPI_PDU_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            let .Some(p) = st.snmp_pdus.get_cloned(pk) else { st.snmp_last_global_error = SNMPAPI_PDU_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            if a.rdx != 0u64 && accessible(a.rdx, 4u64, true) { wr_i32(a.rdx, p.pdu_type) }
+            if a.r8 != 0u64 && accessible(a.r8, 4u64, true) { wr_i32(a.r8, p.request_id) }
+            if a.r9 != 0u64 && accessible(a.r9, 4u64, true) { wr_i32(a.r9, p.error_status) }
+            let ei = a.arg(4u64)
+            if ei != 0u64 && accessible(ei, 4u64, true) { wr_i32(ei, p.error_index) }
+            let vo = a.arg(5u64)
+            if vo != 0u64 && accessible(vo, 8u64, true) { wr_u64(vo, p.vbl.to_u64()) }
+            ret_u32(SNMPAPI_SUCCESS)
+        }
+        22u32 => { // SnmpGetRetransmitMode
+            if a.rcx == 0u64 || !accessible(a.rcx, 4u64, true) { st.snmp_last_global_error = SNMPAPI_MODE_INVALID; ret_u32(SNMPAPI_FAILURE) }
+            else { wr_u32(a.rcx, st.snmp_retransmit_mode); ret_u32(SNMPAPI_SUCCESS) }
+        }
+        23u32 => { // SnmpGetRetry
+            let .Some(ek) = snmp_key(a.rcx) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            let .Some(e) = st.snmp_entities.get_view(ek) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            if a.rdx != 0u64 && accessible(a.rdx, 4u64, true) { wr_u32(a.rdx, e.retry) }
+            if a.r8 != 0u64 && accessible(a.r8, 4u64, true) { wr_u32(a.r8, e.retry) }
+            ret_u32(SNMPAPI_SUCCESS)
+        }
+        24u32 => { // SnmpGetTimeout
+            let .Some(ek) = snmp_key(a.rcx) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            let .Some(e) = st.snmp_entities.get_view(ek) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            if a.rdx != 0u64 && accessible(a.rdx, 4u64, true) { wr_u32(a.rdx, e.timeout) }
+            if a.r8 != 0u64 && accessible(a.r8, 4u64, true) { wr_u32(a.r8, e.timeout) }
+            ret_u32(SNMPAPI_SUCCESS)
+        }
+        25u32 => { // SnmpGetTranslateMode
+            if a.rcx == 0u64 || !accessible(a.rcx, 4u64, true) { st.snmp_last_global_error = SNMPAPI_MODE_INVALID; ret_u32(SNMPAPI_FAILURE) }
+            else { wr_u32(a.rcx, st.snmp_translate_mode); ret_u32(SNMPAPI_SUCCESS) }
+        }
+        26u32 => ret_u32(snmp_get_vb(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // SnmpGetVb
+        27u32 => { // SnmpGetVendorInfo
+            if a.rcx == 0u64 || !accessible(a.rcx, SMI_VENDORINFO_SIZE, true) {
+                st.snmp_last_global_error = SNMPAPI_SIZE_INVALID
+                return ret_u32(SNMPAPI_FAILURE)
+            }
+            snmp_write_cstr_fixed(a.rcx, 64u64, "WinSNMP Compatible Runtime")
+            snmp_write_cstr_fixed(a.rcx + 64u64, 64u64, "localhost")
+            snmp_write_cstr_fixed(a.rcx + 128u64, 32u64, "2.0")
+            snmp_write_cstr_fixed(a.rcx + 160u64, 32u64, "2026-01-01")
+            wr_u32(a.rcx + 192u64, 311u32)
+            ret_u32(SNMPAPI_SUCCESS)
+        }
+        28u32 => { // SnmpListen
+            if snmp_key(a.rcx) is .Some(ek) && st.snmp_entities.contains(ek) { ret_u32(SNMPAPI_SUCCESS) }
+            else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; ret_u32(SNMPAPI_FAILURE) }
+        }
+        29u32 => ret_u32(snmp_oid_compare(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9)) // SnmpOidCompare
+        30u32 => { // SnmpOidCopy
+            if a.rcx == 0u64 || a.rdx == 0u64 { st.snmp_last_global_error = SNMPAPI_OID_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            let .Some(ids) = snmp_read_oid(a.rcx) else { st.snmp_last_global_error = SNMPAPI_OID_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            if !snmp_alloc_oid_out(mut st, ids.view_of(), a.rdx) { st.snmp_last_global_error = SNMPAPI_ALLOC_ERROR; return ret_u32(SNMPAPI_FAILURE) }
+            ret_u32(low_u32(ids.len()))
+        }
+        31u32 => ret_u32(snmp_oid_to_str(mut st, a.rcx, low_u32(a.rdx), a.r8)) // SnmpOidToStr
+        34u32 => { // SnmpRegister
+            if snmp_key(a.rcx) is .Some(sk) && st.snmp_sessions.contains(sk) { ret_u32(SNMPAPI_SUCCESS) }
+            else { snmp_set_err(mut st, a.rcx, SNMPAPI_SESSION_INVALID); ret_u32(SNMPAPI_FAILURE) }
+        }
+        35u32 => { snmp_set_err(mut st, a.rcx, SNMPAPI_OPERATION_INVALID); ret_u32(SNMPAPI_FAILURE) } // SnmpSendMsg
+        37u32 => { // SnmpSetPduData
+            let .Some(pk) = snmp_key(a.rcx) else { st.snmp_last_global_error = SNMPAPI_PDU_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            let .Some(p) = st.snmp_pdus.remove(pk) else { st.snmp_last_global_error = SNMPAPI_PDU_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            if a.rdx != 0u64 && accessible(a.rdx, 4u64, false) { p.pdu_type = rd_i32(a.rdx) }
+            if a.r8 != 0u64 && accessible(a.r8, 4u64, false) { p.request_id = rd_i32(a.r8) }
+            if a.r9 != 0u64 && accessible(a.r9, 4u64, false) { p.error_status = rd_i32(a.r9) }
+            let ei = a.arg(4u64)
+            if ei != 0u64 && accessible(ei, 4u64, false) { p.error_index = rd_i32(ei) }
+            let vi = a.arg(5u64)
+            if vi != 0u64 && accessible(vi, 8u64, false) { p.vbl = snmp_key(rd_u64(vi)) ?? 0u32 }
+            st.snmp_pdus.insert(pk, p)
+            ret_u32(SNMPAPI_SUCCESS)
+        }
+        38u32 => { // SnmpSetPort
+            let .Some(ek) = snmp_key(a.rcx) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            let .Some(e) = st.snmp_entities.remove(ek) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            e.port = low_u32(a.rdx)
+            st.snmp_entities.insert(ek, move e)
+            ret_u32(SNMPAPI_SUCCESS)
+        }
+        39u32 => { // SnmpSetRetransmitMode
+            let m = low_u32(a.rcx)
+            if m != SNMPAPI_OFF && m != SNMPAPI_ON { st.snmp_last_global_error = SNMPAPI_MODE_INVALID; ret_u32(SNMPAPI_FAILURE) }
+            else { st.snmp_retransmit_mode = m; ret_u32(SNMPAPI_SUCCESS) }
+        }
+        40u32 => { // SnmpSetRetry
+            let .Some(ek) = snmp_key(a.rcx) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            let .Some(e) = st.snmp_entities.remove(ek) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            e.retry = low_u32(a.rdx)
+            st.snmp_entities.insert(ek, move e)
+            ret_u32(SNMPAPI_SUCCESS)
+        }
+        41u32 => { // SnmpSetTimeout
+            let .Some(ek) = snmp_key(a.rcx) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            let .Some(e) = st.snmp_entities.remove(ek) else { st.snmp_last_global_error = SNMPAPI_ENTITY_INVALID; return ret_u32(SNMPAPI_FAILURE) }
+            e.timeout = low_u32(a.rdx)
+            st.snmp_entities.insert(ek, move e)
+            ret_u32(SNMPAPI_SUCCESS)
+        }
+        42u32 => { // SnmpSetTranslateMode
+            let m = low_u32(a.rcx)
+            if m != SNMPAPI_TRANSLATED && m != SNMPAPI_UNTRANSLATED_V1 && m != SNMPAPI_UNTRANSLATED_V2 {
+                st.snmp_last_global_error = SNMPAPI_MODE_INVALID
+                ret_u32(SNMPAPI_FAILURE)
+            } else {
+                st.snmp_translate_mode = m
+                ret_u32(SNMPAPI_SUCCESS)
+            }
+        }
+        43u32 => ret_u32(snmp_set_vb(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9)) // SnmpSetVb
+        44u32 => ret_u32(snmp_startup(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))) // SnmpStartup
+        45u32 => snmp_str_to_context(mut st, a.rcx, a.rdx) // SnmpStrToContext
+        46u32 => snmp_str_to_entity(mut st, a.rcx, a.rdx) // SnmpStrToEntity
+        _ => ret_u32(snmp_str_to_oid(mut st, a.rcx, a.rdx)) // 47: SnmpStrToOid
+    }
+}

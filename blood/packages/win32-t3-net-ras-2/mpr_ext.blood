@@ -1,0 +1,1369 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mpr/{cache,format,metadata,mr150,
+// notify,provider,retail}.rs.
+// Upstream Wine 12.0-rc2 dlls/mpr/{auth.c,netspi.h,nps.c,pwcache.c},
+// include/{npapi.h,winnetwk.h} (Copyright 1999 Ulrich Weigand,
+// 2003, 2004 Mike McCormack for CodeWeavers Inc.).
+
+/// Extended `mpr.dll` subsystems: password byte cache (`cache`), offline display
+/// name formatting (`format`), legacy ANSI NPS notifications (`notify`), File
+/// Manager metadata & restore (`metadata`), `MultinetGetConnectionPerformance`
+/// (`mr150`), `WNetGetHomeDirectoryW` / `MultinetGetErrorText` (`retail`), and
+/// provider status/auth/logon (`provider`).
+namespace win32_t3_net_ras_2
+
+// ---------------------------------------------------------------------------
+// 1. Legacy WNet password byte cache (mpr/cache.rs)
+// ---------------------------------------------------------------------------
+
+priv const PW_HEADER_LEN: u64 = 8u64
+
+priv fn pw_entry_matches(entry: [u8], kind: u8, name: [u8]) -> bool {
+    if entry.len() < PW_HEADER_LEN || entry[7u64] != kind { return false }
+    let rlen = (entry[2u64].to_u64()) | (entry[3u64].to_u64() << 8u64)
+    if rlen != name.len() || entry.len() < PW_HEADER_LEN + rlen { return false }
+    for i in 0u64..rlen {
+        if entry[PW_HEADER_LEN + i] != name[i] { return false }
+    }
+    true
+}
+
+priv fn pw_entry_has_prefix(entry: [u8], kind: u8, prefix: [u8]) -> bool {
+    if entry.len() < PW_HEADER_LEN || entry[7u64] != kind { return false }
+    let rlen = (entry[2u64].to_u64()) | (entry[3u64].to_u64() << 8u64)
+    if rlen < prefix.len() || entry.len() < PW_HEADER_LEN + rlen { return false }
+    for i in 0u64..prefix.len() {
+        if entry[PW_HEADER_LEN + i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn pw_read_bytes(
+    ptr: u64,
+    n: u16,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let len = n.to_u64()
+    if len == 0u64 { return .Some([]) }
+    if ptr == 0u64 || !accessible(ptr, len, false) { return .None }
+    .Some(rd_bytes(ptr, len))
+}
+
+pub fn mpr_cache_password(
+    mut st: Win32T3NetRas2State,
+    name_va: u64,
+    name_size: u16,
+    value_va: u64,
+    value_size: u16,
+    kind: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let total = PW_HEADER_LEN + name_size.to_u64() + value_size.to_u64()
+    if total > 0xFFFFu64 { return WN_BAD_VALUE }
+    let .Some(name) = pw_read_bytes(name_va, name_size) else { return WN_BAD_POINTER }
+    let .Some(value) = pw_read_bytes(value_va, value_size) else { return WN_BAD_POINTER }
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u16_le(total.to_u16())
+    b.push_u16_le(name_size)
+    b.push_u16_le(value_size)
+    b.push_byte(0u8)
+    b.push_byte(kind)
+    b.push_bytes(name.view_of())
+    b.push_bytes(value.view_of())
+    let entry = std.bytes.Bytes.into_vec(move b)
+    let found: Option<u64> = .None
+    for i in 0u64..st.mpr_pw_cache.len() {
+        if pw_entry_matches(st.mpr_pw_cache[i].view_of(), kind, name.view_of()) {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        let old = st.mpr_pw_cache.replace(idx, move entry) ?? []
+        scrub_vec_u8(mut old)
+    } else {
+        st.mpr_pw_cache.push(move entry)
+    }
+    WN_SUCCESS
+}
+
+pub fn mpr_remove_cached_password(
+    mut st: Win32T3NetRas2State,
+    name_va: u64,
+    size: u16,
+    kind: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(name) = pw_read_bytes(name_va, size) else { return WN_BAD_POINTER }
+    let found: Option<u64> = .None
+    for i in 0u64..st.mpr_pw_cache.len() {
+        if pw_entry_matches(st.mpr_pw_cache[i].view_of(), kind, name.view_of()) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return WN_ACCESS_DENIED }
+    let next: Vec<Vec<u8>> = Vec.with_capacity(st.mpr_pw_cache.len() - 1u64)
+    let old_list = std.mem.replace(mut st.mpr_pw_cache, [])
+    let pos: u64 = 0u64
+    for row in move old_list {
+        if pos == idx {
+            let dead = move row
+            scrub_vec_u8(mut dead)
+        } else {
+            next.push(move row)
+        }
+        pos += 1u64
+    }
+    st.mpr_pw_cache = move next
+    WN_SUCCESS
+}
+
+pub fn mpr_get_cached_password(
+    st: Win32T3NetRas2State,
+    name_va: u64,
+    name_size: u16,
+    out_va: u64,
+    size_va: u64,
+    kind: u8,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if size_va == 0u64 || !accessible(size_va, 2u64, true) { return WN_BAD_POINTER }
+    let .Some(name) = pw_read_bytes(name_va, name_size) else { return WN_BAD_POINTER }
+    let found: Option<u64> = .None
+    for i in 0u64..st.mpr_pw_cache.len() {
+        if pw_entry_matches(st.mpr_pw_cache[i].view_of(), kind, name.view_of()) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return WN_CANCEL }
+    let entry = st.mpr_pw_cache[idx].view_of()
+    let rlen = (entry[2u64].to_u64()) | (entry[3u64].to_u64() << 8u64)
+    let data_off = PW_HEADER_LEN + rlen
+    let data_len = entry.len() - data_off
+    let cap = rd_u16(size_va).to_u64()
+    if cap < data_len {
+        wr_u16(size_va, data_len.to_u16())
+        return WN_CANCEL
+    }
+    if data_len > 0u64 {
+        if out_va == 0u64 || !accessible(out_va, data_len, true) { return WN_BAD_POINTER }
+        for i in 0u64..data_len {
+            wr_u8(out_va + i, entry[data_off + i])
+        }
+    }
+    wr_u16(size_va, data_len.to_u16())
+    WN_SUCCESS
+}
+
+pub fn mpr_enum_cached_passwords(
+    mut st: Win32T3NetRas2State,
+    prefix_va: u64,
+    prefix_size: u16,
+    kind: u8,
+    callback: u64,
+    parameter: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if !NetRas2Host.is_valid_callback(callback) { return WN_BAD_POINTER }
+    let .Some(prefix) = pw_read_bytes(prefix_va, prefix_size) else { return WN_BAD_POINTER }
+    let snap_idx: Vec<u8> = []
+    let snap_rows: Vec<Vec<u8>> = []
+    for i in 0u64..st.mpr_pw_cache.len() {
+        let ev = st.mpr_pw_cache[i].view_of()
+        if pw_entry_has_prefix(ev, kind, prefix.view_of()) {
+            let copy: Vec<u8> = Vec.with_capacity(ev.len())
+            for j in 0u64..ev.len() { copy.push(ev[j]) }
+            snap_idx.push(low_u8(i))
+            snap_rows.push(move copy)
+        }
+    }
+    let keep_going = true
+    for i in 0u64..snap_rows.len() {
+        let row = snap_rows[i].view_of()
+        if keep_going {
+            if !NetRas2Host.is_valid_callback(callback) {
+                keep_going = false
+                // scrub remaining snapshot copies before returning
+                for k in i..snap_rows.len() {
+                    let dead = snap_rows.replace(k, []) ?? []
+                    scrub_vec_u8(mut dead)
+                }
+                return WN_BAD_POINTER
+            }
+            let tmp_va = local_heap_alloc(mut st, row.len(), false)
+            if tmp_va == 0u64 {
+                for k in i..snap_rows.len() {
+                    let dead = snap_rows.replace(k, []) ?? []
+                    scrub_vec_u8(mut dead)
+                }
+                return WN_OUT_OF_MEMORY
+            }
+            wr_bytes(tmp_va, row)
+            wr_u8(tmp_va + 6u64, snap_idx[i])
+            let args: [u64; 2] = [tmp_va, parameter.to_u64()]
+            let rc = NetRas2Host.call_guest(callback, args) ?? 0u64
+            wr_zero(tmp_va, row.len())
+            let _ = local_heap_free(mut st, tmp_va)
+            if low_u32(rc) == 0u32 { keep_going = false }
+        }
+        let dead = snap_rows.replace(i, []) ?? []
+        scrub_vec_u8(mut dead)
+    }
+    WN_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 2. Offline network display-name formatting (mpr/format.rs)
+// ---------------------------------------------------------------------------
+
+priv const WNFMT_MULTILINE: u32 = 0x01u32
+priv const WNFMT_ABBREVIATED: u32 = 0x02u32
+priv const WNFMT_VALID_MASK: u32 = 0x33u32
+
+priv fn push_char_utf8(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn str_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _cp in s.chars() { n += 1u64 }
+    n
+}
+
+priv fn mpr_abbreviate_ellipsis(text: str, max_chars: u64) -> str {
+    if max_chars < 4u64 || str_char_count(text) <= max_chars {
+        return text.clone()
+    }
+    let keep = max_chars - 3u64
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let count: u64 = 0u64
+    for cp in text.chars() {
+        if count >= keep { break }
+        push_char_utf8(mut b, cp)
+        count += 1u64
+    }
+    b.push_str("...")
+    (try b.to_str()).ok() ?? text.clone()
+}
+
+priv fn mpr_format_remote_name(remote: str, flags: u32, ave_char: u32) -> str {
+    let multiline = (flags & WNFMT_MULTILINE) != 0u32
+    let abbreviated = (flags & WNFMT_ABBREVIATED) != 0u32
+    let limit = ave_char.to_u64()
+    if abbreviated {
+        if mpr_parse_unc(remote) is .Some(unc) {
+            if unc.share is .Some(share) {
+                let target = if unc.suffix.is_empty() {
+                    share
+                } else {
+                    let t = share
+                    t.push(r"\")
+                    t.push(unc.suffix)
+                    t
+                }
+                let single = "$target on '${unc.server}'"
+                if limit > 0u64 && str_char_count(single) > limit {
+                    if multiline {
+                        return "$target\non '${unc.server}'"
+                    }
+                    if limit >= 4u64 {
+                        return mpr_abbreviate_ellipsis(single, limit)
+                    }
+                }
+                return single
+            }
+        }
+        if limit >= 4u64 && str_char_count(remote) > limit {
+            return mpr_abbreviate_ellipsis(remote, limit)
+        }
+        return remote.clone()
+    }
+    if multiline && limit > 0u64 && str_char_count(remote) > limit {
+        if mpr_parse_unc(remote) is .Some(unc) {
+            if unc.share is .Some(share) {
+                let out = r"\\"
+                out.push(unc.server)
+                out.push("\n")
+                out.push(r"\")
+                out.push(share)
+                if !unc.suffix.is_empty() {
+                    out.push(r"\")
+                    out.push(unc.suffix)
+                }
+                return out
+            }
+        }
+    }
+    remote.clone()
+}
+
+pub fn mpr_format_network_name(
+    prov_va: u64,
+    rem_va: u64,
+    out_va: u64,
+    len_va: u64,
+    flags: u32,
+    ave_char: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if (flags & ~WNFMT_VALID_MASK) != 0u32 { return mpr_finish(WN_BAD_VALUE) }
+    if prov_va == 0u64 || rem_va == 0u64 || len_va == 0u64 || !accessible(len_va, 4u64, true) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let .Ok(provider) = read_term_text(prov_va, wide, DEFAULT_MAX_STR_LEN) else {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let .Ok(remote) = read_term_text(rem_va, wide, DEFAULT_MAX_STR_LEN) else {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    if !mpr_is_known_provider(provider) { return mpr_finish(WN_BAD_PROVIDER) }
+    let cap = rd_u32(len_va).to_u64()
+    if out_va == 0u64 && cap > 0u64 { return mpr_finish(WN_BAD_POINTER) }
+    let formatted = mpr_format_remote_name(remote, flags, ave_char)
+    if wide {
+        mpr_finish(mpr_write_wide_sized(formatted, out_va, len_va))
+    } else {
+        mpr_finish(mpr_write_ansi_sized(formatted, out_va, len_va))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Legacy ANSI NPS notifications (mpr/notify.rs)
+// ---------------------------------------------------------------------------
+
+priv const NPS_INFO_SIZE: u64 = 24u64
+priv const NPS_ADD_SIZE: u64 = 96u64
+priv const NPS_CANCEL_SIZE: u64 = 32u64
+priv const NPS_PERF_SIZE: u64 = 32u64
+
+pub fn mpr_nps_notify_register(
+    mut st: Win32T3NetRas2State,
+    kind: u32,
+    callback: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if kind >= 3u32 { return mpr_finish(WN_BAD_VALUE) }
+    if !NetRas2Host.is_valid_callback(callback) { return mpr_finish(WN_BAD_POINTER) }
+    if kind == 0u32 {
+        if !st.mpr_nps_cb_add.contains(callback) { st.mpr_nps_cb_add.push(callback) }
+    } else if kind == 1u32 {
+        if !st.mpr_nps_cb_cancel.contains(callback) { st.mpr_nps_cb_cancel.push(callback) }
+    } else {
+        if !st.mpr_nps_cb_perf.contains(callback) { st.mpr_nps_cb_perf.push(callback) }
+    }
+    WN_SUCCESS
+}
+
+pub fn mpr_nps_notify_get_context(
+    st: Win32T3NetRas2State,
+    callback: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let tid = effective_tid()
+    if st.mpr_active_nps.get_view(tid) is .Some(stack) {
+        let i = stack.len()
+        while i > 0u64 {
+            i -= 1u64
+            if stack[i].callback == callback {
+                return rd_u64(stack[i].info_va + 16u64)
+            }
+        }
+    }
+    0u64
+}
+
+priv fn mpr_nps_is_active(st: Win32T3NetRas2State, tid: u32, callback: u64) -> bool {
+    if st.mpr_active_nps.get_view(tid) is .Some(stack) {
+        for i in 0u64..stack.len() {
+            if stack[i].callback == callback { return true }
+        }
+    }
+    false
+}
+
+priv fn mpr_nps_invoke(
+    mut st: Win32T3NetRas2State,
+    callback: u64,
+    context: u64,
+    phase: u32,
+    status: u32,
+    record_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if !NetRas2Host.is_valid_callback(callback) { return context }
+    let info_va = local_heap_alloc(mut st, NPS_INFO_SIZE, true)
+    if info_va == 0u64 { return context }
+    wr_u32(info_va, NPS_INFO_SIZE.to_u32())
+    wr_u32(info_va + 4u64, phase)
+    wr_u32(info_va + 8u64, status)
+    wr_u64(info_va + 16u64, context)
+    let saved_err = get_last_error()
+    let tid = effective_tid()
+    let stack = st.mpr_active_nps.remove(tid) ?? []
+    stack.push(MprActiveNps { callback, info_va })
+    st.mpr_active_nps.insert(tid, move stack)
+    let args: [u64; 2] = [info_va, record_va]
+    let _ = NetRas2Host.call_guest(callback, args)
+    if st.mpr_active_nps.remove(tid) is .Some(s2) {
+        let _ = (try s2.pop()).is_ok()
+        if s2.len() > 0u64 {
+            st.mpr_active_nps.insert(tid, move s2)
+        }
+    }
+    set_last_error(saved_err)
+    let new_ctx = rd_u64(info_va + 16u64)
+    let _ = local_heap_free(mut st, info_va)
+    new_ctx
+}
+
+pub fn mpr_alloc_opt_ansi(
+    mut st: Win32T3NetRas2State,
+    opt: Option<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = opt else { return 0u64 }
+    let raw = encode_ansi_z(s)
+    let va = local_heap_alloc(mut st, raw.len(), false)
+    if va != 0u64 { wr_bytes(va, raw.view_of()) }
+    va
+}
+
+pub fn mpr_notify_begin(
+    mut st: Win32T3NetRas2State,
+    kind: u32,
+    record_va: u64,
+) -> Vec<(u64, u64)> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let cbs: Vec<u64> = []
+    if kind == 0u32 {
+        for cb in st.mpr_nps_cb_add.view_of() { cbs.push(cb) }
+    } else if kind == 1u32 {
+        for cb in st.mpr_nps_cb_cancel.view_of() { cbs.push(cb) }
+    } else {
+        for cb in st.mpr_nps_cb_perf.view_of() { cbs.push(cb) }
+    }
+    let tid = effective_tid()
+    let pairs: Vec<(u64, u64)> = []
+    for cb in cbs.view_of() {
+        if !mpr_nps_is_active(st, tid, cb) {
+            let ctx = mpr_nps_invoke(mut st, cb, 0u64, 0u32, WN_SUCCESS, record_va)
+            pairs.push((cb, ctx))
+        }
+    }
+    move pairs
+}
+
+pub fn mpr_notify_end(
+    mut st: Win32T3NetRas2State,
+    pairs: [(u64, u64)],
+    record_va: u64,
+    status: u32,
+) needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    for i in 0u64..pairs.len() {
+        let _ = mpr_nps_invoke(mut st, pairs[i].0, pairs[i].1, 1u32, status, record_va)
+    }
+}
+
+pub fn mpr_notify_add(
+    mut st: Win32T3NetRas2State,
+    owner: u64,
+    scope: u32,
+    res_type: u32,
+    disp_type: u32,
+    usage: u32,
+    local: Option<str>,
+    remote: Option<str>,
+    comment: Option<str>,
+    provider: Option<str>,
+    user: Option<str>,
+    flags: u32,
+) -> Result<(Option<str>, str, u64), u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if st.mpr_nps_cb_add.is_empty() {
+        return mpr_add_connection_impl(
+            mut st, res_type, local, remote, comment, provider, user, flags,
+        )
+    }
+    let rec_va = local_heap_alloc(mut st, NPS_ADD_SIZE, true)
+    if rec_va == 0u64 { return .Err(WN_OUT_OF_MEMORY) }
+    let loc_c: Option<str> = match local { .Some(s) => .Some(s.clone()), .None => .None }
+    let rem_c: Option<str> = match remote { .Some(s) => .Some(s.clone()), .None => .None }
+    let cmt_c: Option<str> = match comment { .Some(s) => .Some(s.clone()), .None => .None }
+    let prv_c: Option<str> = match provider { .Some(s) => .Some(s.clone()), .None => .None }
+    let p_loc = mpr_alloc_opt_ansi(mut st, loc_c)
+    let p_rem = mpr_alloc_opt_ansi(mut st, rem_c)
+    let p_cmt = mpr_alloc_opt_ansi(mut st, cmt_c)
+    let p_prv = mpr_alloc_opt_ansi(mut st, prv_c)
+    wr_u32(rec_va, NPS_ADD_SIZE.to_u32())
+    wr_u64(rec_va + 8u64, owner)
+    wr_u32(rec_va + 16u64, scope)
+    wr_u32(rec_va + 20u64, res_type)
+    wr_u32(rec_va + 24u64, disp_type)
+    wr_u32(rec_va + 28u64, usage)
+    wr_u64(rec_va + 32u64, p_loc)
+    wr_u64(rec_va + 40u64, p_rem)
+    wr_u64(rec_va + 48u64, p_cmt)
+    wr_u64(rec_va + 56u64, p_prv)
+    wr_u32(rec_va + 64u64, flags)
+
+    let pairs = mpr_notify_begin(mut st, 0u32, rec_va)
+    let res = mpr_add_connection_impl(
+        mut st, res_type, local, remote, comment, provider, user, flags,
+    )
+    let p_acc: u64 = 0u64
+    let p_cap: u64 = 0u64
+    let status = match res {
+        .Ok(triple) => {
+            let acc_str = match triple.0 {
+                .Some(s) => s.clone()
+                .None => triple.1.clone()
+            }
+            p_acc = mpr_alloc_opt_ansi(mut st, .Some(acc_str.clone()))
+            p_cap = local_heap_alloc(mut st, 4u64, true)
+            if p_cap != 0u64 { wr_u32(p_cap, (acc_str.len() + 1u64).to_u32()) }
+            wr_u64(rec_va + 72u64, p_acc)
+            wr_u64(rec_va + 80u64, p_cap)
+            if triple.0.is_some() { wr_u32(rec_va + 88u64, CONNECT_LOCALDRIVE) }
+            WN_SUCCESS
+        }
+        .Err(e) => e
+    }
+    mpr_notify_end(mut st, pairs.view_of(), rec_va, status)
+    let _ = local_heap_free(mut st, p_acc)
+    let _ = local_heap_free(mut st, p_cap)
+    let _ = local_heap_free(mut st, p_loc)
+    let _ = local_heap_free(mut st, p_rem)
+    let _ = local_heap_free(mut st, p_cmt)
+    let _ = local_heap_free(mut st, p_prv)
+    let _ = local_heap_free(mut st, rec_va)
+    res
+}
+
+pub fn mpr_notify_cancel(
+    mut st: Win32T3NetRas2State,
+    name: str,
+    flags: u32,
+    force: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if st.mpr_nps_cb_cancel.is_empty() {
+        return mpr_cancel_connection_impl(mut st, name, flags)
+    }
+    let rec_va = local_heap_alloc(mut st, NPS_CANCEL_SIZE, true)
+    if rec_va == 0u64 { return mpr_cancel_connection_impl(mut st, name, flags) }
+    let p_name = mpr_alloc_opt_ansi(mut st, .Some(name.clone()))
+    let p_prov = mpr_alloc_opt_ansi(mut st, .Some(DEFAULT_PROVIDER_NAME))
+    wr_u32(rec_va, NPS_CANCEL_SIZE.to_u32())
+    wr_u64(rec_va + 8u64, p_name)
+    wr_u64(rec_va + 16u64, p_prov)
+    wr_u32(rec_va + 24u64, flags)
+    wr_u32(rec_va + 28u64, force)
+    let pairs = mpr_notify_begin(mut st, 1u32, rec_va)
+    let rc = mpr_cancel_connection_impl(mut st, name, flags)
+    mpr_notify_end(mut st, pairs.view_of(), rec_va, rc)
+    let _ = local_heap_free(mut st, p_name)
+    let _ = local_heap_free(mut st, p_prov)
+    let _ = local_heap_free(mut st, rec_va)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// 4. Restore & File Manager metadata (mpr/metadata.rs)
+// ---------------------------------------------------------------------------
+
+pub const WNTYPE_FILE: u32 = 2u32
+pub const WNPS_FILE: u32 = 0u32
+pub const WNPS_DIR: u32 = 1u32
+pub const WNPS_MULT: u32 = 2u32
+pub const PROPERTY_BUTTON_TEXT: str = "Network..."
+priv const MAX_PROPERTY_MULT_ITEMS: u64 = 256u64
+
+@derive(Eq, Show)
+pub struct MprResolvedDisk {
+    pub generation: u64
+    pub input_path: str
+    pub canonical_key: str
+    pub local_name: Option<str>
+    pub remote_name: str
+    pub provider: str
+    pub comment: str
+}
+
+priv fn mpr_restore_one_or_all(mut st: Win32T3NetRas2State, device: Option<str>) -> u32 {
+    match device {
+        .None => {
+            let keys: Vec<str> = []
+            for k in st.mpr_remembered.keys_view() { keys.push(k.clone()) }
+            for k in keys.view_of() {
+                if !st.mpr_active.contains(k) {
+                    if st.mpr_remembered.get_view(k) is .Some(saved) {
+                        let conn = mpr_clone_conn(saved)
+                        conn.generation = next_mpr_gen(mut st)
+                        st.mpr_active.insert(k.clone(), move conn)
+                    }
+                }
+            }
+            WN_SUCCESS
+        }
+        .Some(name) => {
+            if name.is_empty() { return WN_BAD_LOCALNAME }
+            let key = mpr_canonical_key(name)
+            if st.mpr_remembered.get_view(key) is .Some(saved) {
+                let conn = mpr_clone_conn(saved)
+                conn.generation = next_mpr_gen(mut st)
+                if !st.mpr_active.contains(key) {
+                    st.mpr_active.insert(key, move conn)
+                }
+                WN_SUCCESS
+            } else {
+                WN_NOT_CONNECTED
+            }
+        }
+    }
+}
+
+pub fn mpr_restore_connection(
+    mut st: Win32T3NetRas2State,
+    dev_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if dev_va == 0u64 { return mpr_finish(mpr_restore_one_or_all(mut st, .None)) }
+    let .Ok(name) = read_term_text(dev_va, wide, DEFAULT_MAX_STR_LEN) else {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    mpr_finish(mpr_restore_one_or_all(mut st, .Some(name)))
+}
+
+pub fn mpr_read_guest_ansi_name(
+    ptr: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if ptr == 0u64 { return .Err(WN_BAD_POINTER) }
+    match read_term_ansi_bytes(ptr, DEFAULT_MAX_STR_LEN) {
+        .Ok(b) => .Ok(bytes_to_str_lossy(b.view_of()))
+        .Err(c) => {
+            if c == ERR_INSUFFICIENT_BUFFER { .Err(WN_BAD_VALUE) } else { .Err(WN_BAD_POINTER) }
+        }
+    }
+}
+
+pub fn mpr_split_mult_paths(input: str) -> Result<Vec<str>, u32> {
+    let paths: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_quotes = false
+    let saw_token = false
+    for i in 0u64..input.len() {
+        let ch = input.byte(i)
+        if ch == 34u8 {
+            if in_quotes {
+                if cur.is_empty() { return .Err(WN_BAD_VALUE) }
+                in_quotes = false
+            } else {
+                in_quotes = true
+                saw_token = true
+            }
+        } else if is_ascii_ws(ch) && !in_quotes {
+            if saw_token {
+                if cur.is_empty() || paths.len() >= MAX_PROPERTY_MULT_ITEMS {
+                    return .Err(WN_BAD_VALUE)
+                }
+                let s = (try cur.to_str()).ok() ?? ""
+                paths.push(s)
+                cur.clear()
+                saw_token = false
+            }
+        } else {
+            saw_token = true
+            cur.push_byte(ch)
+        }
+    }
+    if in_quotes { return .Err(WN_BAD_VALUE) }
+    if saw_token {
+        if cur.is_empty() || paths.len() >= MAX_PROPERTY_MULT_ITEMS { return .Err(WN_BAD_VALUE) }
+        let s = (try cur.to_str()).ok() ?? ""
+        paths.push(s)
+    }
+    if paths.is_empty() { return .Err(WN_BAD_VALUE) }
+    .Ok(move paths)
+}
+
+priv fn mpr_unc_matches_conn(unc_clean: str, conn_remote: str) -> Option<u64> {
+    let cn = trim_end_byte(conn_remote.replace("/", r"\"), 92u8)
+    if cn.is_empty() { return .None }
+    let ut = trim_end_byte(unc_clean, 92u8)
+    if ut.len() < cn.len() { return .None }
+    if !ascii_eq_ci(ut[0u64..cn.len()], cn) { return .None }
+    let tail = ut[cn.len()..ut.len()]
+    if !tail.is_empty() && !tail.starts_with(r"\") { return .None }
+    if !mpr_suffix_within_root(trim_start_byte(tail, 92u8)) { return .None }
+    .Some(cn.len())
+}
+
+priv fn mpr_disk_from_conn(raw: str, key: str, conn: MprConnection, fallback_key: bool) -> MprResolvedDisk {
+    let loc: Option<str> = match conn.local_name {
+        .Some(s) => .Some(s.clone())
+        .None => if fallback_key { .Some(key.clone()) } else { .None }
+    }
+    MprResolvedDisk {
+        generation: conn.generation
+        input_path: raw.clone()
+        canonical_key: key.clone()
+        local_name: move loc
+        remote_name: conn.remote_name.clone()
+        provider: conn.provider.clone()
+        comment: conn.comment.clone()
+    }
+}
+
+pub fn mpr_resolve_live_network_disk(
+    st: Win32T3NetRas2State,
+    raw: str,
+    bad_syntax_err: u32,
+) -> Result<MprResolvedDisk, u32> {
+    if raw.is_empty() { return .Err(bad_syntax_err) }
+    let norm = raw.replace("/", r"\")
+    let drive_path = if norm.starts_with(r"\\?\")
+        && norm.len() >= 6u64
+        && mpr_is_valid_drive(norm[4u64..6u64])
+    {
+        norm[4u64..norm.len()].clone()
+    } else if norm.starts_with(r"\\") {
+        let .Some(unc) = mpr_parse_unc(norm) else { return .Err(bad_syntax_err) }
+        let suffix = unc.suffix.clone()
+        let .Some(parts) = mpr_unc_share_parts(unc) else { return .Err(bad_syntax_err) }
+        if !mpr_suffix_within_root(suffix) { return .Err(bad_syntax_err) }
+        let share_root = parts.0
+        let unc_clean = if mpr_has_unc_prefix(norm) {
+            let u = r"\\"
+            u.push(norm[8u64..norm.len()])
+            u
+        } else {
+            norm
+        }
+        let dk0 = mpr_canonical_key(trim_end_byte(unc_clean, 92u8))
+        let dk1 = mpr_canonical_key(share_root)
+        let dkeys: [str; 2] = [dk0, dk1]
+        for i in 0u64..2u64 {
+            let dk = dkeys[i]
+            if st.mpr_active.get_view(dk) is .Some(conn) {
+                if conn.resource_type == RESOURCETYPE_DISK
+                    && mpr_unc_matches_conn(unc_clean, conn.remote_name).is_some()
+                {
+                    return .Ok(mpr_disk_from_conn(raw, dk, conn, false))
+                }
+            }
+        }
+        let best_len: u64 = 0u64
+        let best_key: Option<str> = .None
+        for k in st.mpr_active.keys_view() {
+            if st.mpr_active.get_view(k) is .Some(conn) {
+                if conn.resource_type != RESOURCETYPE_DISK { continue }
+                if mpr_unc_matches_conn(unc_clean, conn.remote_name) is .Some(ml) {
+                    if best_key.is_none() || ml > best_len {
+                        best_len = ml
+                        best_key = .Some(k.clone())
+                    }
+                }
+            }
+        }
+        if best_key is .Some(bk) {
+            if st.mpr_active.get_view(bk) is .Some(conn) {
+                return .Ok(mpr_disk_from_conn(raw, bk, conn, false))
+            }
+        }
+        for k in st.mpr_remembered.keys_view() {
+            if st.mpr_remembered.get_view(k) is .Some(conn) {
+                if conn.resource_type == RESOURCETYPE_DISK
+                    && mpr_unc_matches_conn(unc_clean, conn.remote_name).is_some()
+                {
+                    return .Err(WN_CONNECTION_CLOSED)
+                }
+            }
+        }
+        return .Err(WN_NOT_CONNECTED)
+    } else {
+        norm.clone()
+    }
+    if drive_path.len() < 2u64 || !mpr_is_valid_drive(drive_path[0u64..2u64]) {
+        return .Err(bad_syntax_err)
+    }
+    if drive_path.len() > 2u64 {
+        let tail = drive_path[2u64..drive_path.len()]
+        if !tail.starts_with(r"\") || !mpr_suffix_within_root(tail) {
+            return .Err(bad_syntax_err)
+        }
+    }
+    let key = mpr_canonical_key(drive_path[0u64..2u64].clone())
+    if st.mpr_active.get_view(key) is .Some(conn) {
+        if conn.resource_type == RESOURCETYPE_DISK {
+            return .Ok(mpr_disk_from_conn(raw, key, conn, true))
+        }
+    }
+    if st.mpr_remembered.get_view(key) is .Some(conn) {
+        if conn.resource_type == RESOURCETYPE_DISK { return .Err(WN_CONNECTION_CLOSED) }
+    }
+    .Err(WN_NOT_CONNECTED)
+}
+
+pub fn mpr_resolve_property_targets(
+    st: Win32T3NetRas2State,
+    prop_sel: u32,
+    raw_name: str,
+) -> Result<Vec<MprResolvedDisk>, u32> {
+    if prop_sel == WNPS_FILE || prop_sel == WNPS_DIR {
+        return match mpr_resolve_live_network_disk(st, raw_name, WN_BAD_VALUE) {
+            .Ok(d) => .Ok([move d])
+            .Err(e) => .Err(e)
+        }
+    }
+    if prop_sel == WNPS_MULT {
+        let paths = match mpr_split_mult_paths(raw_name) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let out: Vec<MprResolvedDisk> = Vec.with_capacity(paths.len())
+        for item in paths.view_of() {
+            match mpr_resolve_live_network_disk(st, item, WN_BAD_VALUE) {
+                .Ok(d) => out.push(move d)
+                .Err(e) => return .Err(e)
+            }
+        }
+        return .Ok(move out)
+    }
+    .Err(WN_BAD_VALUE)
+}
+
+pub fn mpr_classify_property_button(prop_sel: u32, i_button: u32) -> Result<bool, u32> {
+    if prop_sel == WNPS_FILE || prop_sel == WNPS_DIR {
+        if i_button == 1u32 { return .Ok(true) }
+        if i_button >= 2u32 && i_button <= 6u32 { return .Ok(false) }
+        return .Err(WN_BAD_VALUE)
+    }
+    if prop_sel == WNPS_MULT {
+        if i_button == 11u32 { return .Ok(true) }
+        if i_button >= 12u32 && i_button <= 16u32 { return .Ok(false) }
+        return .Err(WN_BAD_VALUE)
+    }
+    .Err(WN_BAD_VALUE)
+}
+
+pub fn mpr_get_property_text_a(
+    st: Win32T3NetRas2State,
+    i_button: u32,
+    prop_sel: u32,
+    name_va: u64,
+    btn_va: u64,
+    btn_len: u32,
+    n_type: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if n_type != WNTYPE_FILE { return mpr_finish(WN_NOT_SUPPORTED) }
+    let has_btn = match mpr_classify_property_button(prop_sel, i_button) {
+        .Ok(h) => h
+        .Err(e) => return mpr_finish(e)
+    }
+    if name_va == 0u64 || btn_va == 0u64 { return mpr_finish(WN_BAD_POINTER) }
+    let raw_name = match mpr_read_guest_ansi_name(name_va) {
+        .Ok(n) => n
+        .Err(e) => return mpr_finish(e)
+    }
+    if mpr_resolve_property_targets(st, prop_sel, raw_name) is .Err(e) {
+        return mpr_finish(e)
+    }
+    let text = if has_btn { PROPERTY_BUTTON_TEXT } else { "" }
+    let required = text.len() + 1u64
+    if btn_len.to_u64() < required { return mpr_finish(WN_MORE_DATA) }
+    if !accessible(btn_va, btn_len.to_u64(), true) { return mpr_finish(WN_BAD_POINTER) }
+    if text.len() > 0u64 {
+        let raw = std.bytes.of_str(text)
+        wr_bytes(btn_va, raw.view_of())
+    }
+    wr_u8(btn_va + text.len(), 0u8)
+    WN_SUCCESS
+}
+
+pub fn mpr_fmx_get_perm_caps(
+    st: Win32T3NetRas2State,
+    drive_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if drive_va == 0u64 {
+        set_last_error(WN_BAD_POINTER)
+        return 0u32
+    }
+    let .Ok(drive) = read_term_text(drive_va, true, DEFAULT_MAX_STR_LEN) else {
+        set_last_error(WN_BAD_POINTER)
+        return 0u32
+    }
+    if mpr_resolve_live_network_disk(st, drive, WN_BAD_LOCALNAME) is .Err(e) {
+        set_last_error(e)
+        return 0u32
+    }
+    set_last_error(WN_SUCCESS)
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// 5. MultinetGetConnectionPerformanceA/W (mpr/mr150.rs)
+// ---------------------------------------------------------------------------
+
+priv fn mpr_perf_read_name(
+    ptr: u64,
+    wide: bool,
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if ptr == 0u64 { return .Ok(.None) }
+    match read_term_text(ptr, wide, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => if s.is_empty() { .Ok(.None) } else { .Ok(.Some(s)) }
+        .Err(c) => if c == ERR_INSUFFICIENT_BUFFER { .Err(WN_BAD_VALUE) } else { .Err(WN_BAD_POINTER) }
+    }
+}
+
+priv fn mpr_is_active_conn(st: Win32T3NetRas2State, local: Option<str>, remote: Option<str>) -> bool {
+    if local is .Some(l) {
+        return st.mpr_active.contains(mpr_canonical_key(l))
+    }
+    let .Some(r) = remote else { return false }
+    if st.mpr_active.contains(mpr_canonical_key(r)) { return true }
+    for k in st.mpr_active.keys_view() {
+        if st.mpr_active.get_view(k) is .Some(c) {
+            if ascii_eq_ci(c.remote_name, r) { return true }
+        }
+    }
+    if mpr_parse_unc(r) is .Some(unc) {
+        if mpr_unc_share_parts(unc) is .Some(parts) {
+            let sr = parts.0
+            if st.mpr_active.contains(mpr_canonical_key(sr)) { return true }
+            for k in st.mpr_active.keys_view() {
+                if st.mpr_active.get_view(k) is .Some(c) {
+                    if ascii_eq_ci(c.remote_name, sr) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn mpr_multinet_perf(
+    mut st: Win32T3NetRas2State,
+    nr_va: u64,
+    info_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if nr_va == 0u64 || info_va == 0u64
+        || !accessible(nr_va, MPR_NETRESOURCE_SIZE, false)
+        || !accessible(info_va, MPR_NETCONNECTINFO_SIZE, true)
+    {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let cb = rd_u32(info_va)
+    if cb.to_u64() < MPR_NETCONNECTINFO_SIZE { return mpr_finish(WN_BAD_VALUE) }
+    let local = match mpr_perf_read_name(rd_u64(nr_va + 16u64), wide) {
+        .Ok(v) => v
+        .Err(e) => return mpr_finish(e)
+    }
+    let remote: Option<str> = if local.is_some() {
+        .None
+    } else {
+        match mpr_perf_read_name(rd_u64(nr_va + 24u64), wide) {
+            .Ok(v) => v
+            .Err(e) => return mpr_finish(e)
+        }
+    }
+    let provider = match mpr_perf_read_name(rd_u64(nr_va + 40u64), wide) {
+        .Ok(v) => v
+        .Err(e) => return mpr_finish(e)
+    }
+    if provider is .Some(p) {
+        if !mpr_is_known_provider(p) { return mpr_finish(WN_BAD_PROVIDER) }
+    }
+    if local.is_none() && remote.is_none() { return mpr_finish(WN_BAD_NETNAME) }
+
+    let has_cb = !st.mpr_nps_cb_perf.is_empty()
+    let rec_va: u64 = 0u64
+    let p_rem: u64 = 0u64
+    let p_prv: u64 = 0u64
+    let pairs: Vec<(u64, u64)> = []
+    if has_cb {
+        rec_va = local_heap_alloc(mut st, NPS_PERF_SIZE, true)
+        if rec_va != 0u64 {
+            let label: Option<str> = match remote {
+                .Some(s) => .Some(s.clone())
+                .None => match local { .Some(s) => .Some(s.clone()), .None => .None }
+            }
+            p_rem = mpr_alloc_opt_ansi(mut st, label)
+            p_prv = mpr_alloc_opt_ansi(mut st, .Some(DEFAULT_PROVIDER_NAME))
+            wr_u32(rec_va, NPS_PERF_SIZE.to_u32())
+            wr_u64(rec_va + 8u64, p_rem)
+            wr_u64(rec_va + 16u64, p_prv)
+            wr_u64(rec_va + 24u64, info_va)
+            pairs = mpr_notify_begin(mut st, 2u32, rec_va)
+        }
+    }
+    let rc = if !mpr_is_active_conn(st, local, remote) {
+        mpr_finish(WN_NOT_CONNECTED)
+    } else {
+        match NetRas2Host.loopback_link_stats() {
+            .Err(code) => mpr_finish(code)
+            .Ok(.None) => mpr_finish(WN_NO_NETWORK)
+            .Ok(.Some(link)) => {
+                if link.mtu == 0u32 {
+                    mpr_finish(WN_NO_NETWORK)
+                } else if !accessible(info_va, MPR_NETCONNECTINFO_SIZE, true) {
+                    mpr_finish(WN_BAD_POINTER)
+                } else {
+                    let speed = min_u64(link.speed_bps / 100u64, 0xFFFF_FFFFu64).to_u32()
+                    wr_u32(info_va, cb)
+                    wr_u32(info_va + 4u64, WNCON_FORNETCARD)
+                    wr_u32(info_va + 8u64, speed)
+                    wr_u32(info_va + 12u64, 0u32)
+                    wr_u32(info_va + 16u64, link.mtu)
+                    WN_NO_ERROR
+                }
+            }
+        }
+    }
+    if rec_va != 0u64 {
+        mpr_notify_end(mut st, pairs.view_of(), rec_va, rc)
+        let _ = local_heap_free(mut st, p_rem)
+        let _ = local_heap_free(mut st, p_prv)
+        let _ = local_heap_free(mut st, rec_va)
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// 6. Retail home directory & error text (mpr/retail.rs)
+// ---------------------------------------------------------------------------
+
+priv const ERROR_EXTENDED_ERROR: u32 = 1208u32
+priv const HOMEPATH_LITERAL: str = "%HOMEPATH%"
+
+pub fn mpr_format_system_error(code: u32) -> str needs { NetRas2Host } {
+    if NetRas2Host.system_message(code) is .Some(msg) {
+        if !msg.is_empty() { return msg }
+    }
+    let s = "Network error "
+    std.text.push_u64(mut s, code.to_u64())
+    s.push(".")
+    s
+}
+
+priv fn mpr_resolve_err_and_prov(
+    st: Win32T3NetRas2State,
+    saved: u32,
+) -> (str, str) needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if saved == ERROR_EXTENDED_ERROR {
+        let ext = mpr_get_last_ext_error(st)
+        let text = if !ext.description.is_empty() {
+            ext.description
+        } else {
+            mpr_format_system_error(ext.code)
+        }
+        return (text, ext.provider)
+    }
+    (mpr_format_system_error(saved), "")
+}
+
+pub fn mpr_get_home_directory_w(
+    dir_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if size_va == 0u64 || !accessible(size_va, 4u64, true) { return mpr_finish(WN_BAD_POINTER) }
+    let cap = rd_u32(size_va).to_u64()
+    if cap > 0u64 {
+        if dir_va == 0u64 || !accessible_units(dir_va, cap, 2u64, true) {
+            return mpr_finish(WN_BAD_POINTER)
+        }
+    }
+    let has_share = match NetRas2Host.get_env("HOMESHARE") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+    let tmpl = if has_share { "%HOMESHARE%%HOMEPATH%" } else { "%HOMEDRIVE%%HOMEPATH%" }
+    let expanded = NetRas2Host.expand_env(tmpl) ?? tmpl
+    let units = win32_rt_base.utf8_to_utf16_units(expanded)
+    let needed = units.len() + 1u64
+    if needed > cap {
+        wr_u32(size_va, needed.to_u32())
+        return WN_MORE_DATA
+    }
+    write_wide_units_z(dir_va, units.view_of())
+    if expanded.starts_with(HOMEPATH_LITERAL)
+        || (expanded.len() > HOMEPATH_LITERAL.len() && expanded.ends_with(HOMEPATH_LITERAL))
+    {
+        return WN_NOT_SUPPORTED
+    }
+    WN_SUCCESS
+}
+
+pub fn mpr_multinet_error_text_w(
+    st: Win32T3NetRas2State,
+    err_buf: u64,
+    err_sz_va: u64,
+    prov_buf: u64,
+    prov_sz_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let saved = get_last_error()
+    let err_cap: u64 = 0u64
+    if err_buf != 0u64 {
+        if err_sz_va == 0u64 || !accessible(err_sz_va, 4u64, true) {
+            set_last_error(saved)
+            return WN_BAD_POINTER
+        }
+        err_cap = rd_u32(err_sz_va).to_u64()
+        if err_cap > 0u64 && !accessible_units(err_buf, err_cap, 2u64, true) {
+            set_last_error(saved)
+            return WN_BAD_POINTER
+        }
+    }
+    let prov_cap: u64 = 0u64
+    if prov_buf != 0u64 {
+        if prov_sz_va == 0u64 || !accessible(prov_sz_va, 4u64, true) {
+            set_last_error(saved)
+            return WN_BAD_POINTER
+        }
+        prov_cap = rd_u32(prov_sz_va).to_u64()
+        if prov_cap > 0u64 && !accessible_units(prov_buf, prov_cap, 2u64, true) {
+            set_last_error(saved)
+            return WN_BAD_POINTER
+        }
+    }
+    if err_buf != 0u64 && err_cap > 0u64 { wr_u16(err_buf, 0u16) }
+    if prov_buf != 0u64 && prov_cap > 0u64 { wr_u16(prov_buf, 0u16) }
+    let pair = mpr_resolve_err_and_prov(st, saved)
+    let eu = win32_rt_base.utf8_to_utf16_units(pair.0)
+    let pu = win32_rt_base.utf8_to_utf16_units(pair.1)
+    let status = WN_SUCCESS
+    if err_buf != 0u64 && eu.len() + 1u64 > err_cap {
+        wr_u32(err_sz_va, (eu.len() + 1u64).to_u32())
+        status = WN_MORE_DATA
+    }
+    if prov_buf != 0u64 && pu.len() + 1u64 > prov_cap {
+        wr_u32(prov_sz_va, (pu.len() + 1u64).to_u32())
+        status = WN_MORE_DATA
+    }
+    if status == WN_SUCCESS {
+        if err_buf != 0u64 { write_wide_units_z(err_buf, eu.view_of()) }
+        if prov_buf != 0u64 { write_wide_units_z(prov_buf, pu.view_of()) }
+    }
+    set_last_error(saved)
+    status
+}
+
+pub fn mpr_multinet_error_text_a(
+    st: Win32T3NetRas2State,
+    err_buf: u64,
+    err_sz_va: u64,
+    prov_buf: u64,
+    prov_sz_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let saved = get_last_error()
+    let err_cap: u64 = 0u64
+    if err_buf != 0u64 {
+        if err_sz_va == 0u64 || !accessible(err_sz_va, 4u64, true) {
+            return mpr_finish(WN_BAD_POINTER)
+        }
+        err_cap = rd_u32(err_sz_va).to_u64()
+        if err_cap > 0u64 && !accessible(err_buf, err_cap, true) {
+            return mpr_finish(WN_BAD_POINTER)
+        }
+    }
+    let prov_cap: u64 = 0u64
+    if prov_buf != 0u64 {
+        if prov_sz_va == 0u64 || !accessible(prov_sz_va, 4u64, true) {
+            return mpr_finish(WN_BAD_POINTER)
+        }
+        prov_cap = rd_u32(prov_sz_va).to_u64()
+        if prov_cap > 0u64 && !accessible(prov_buf, prov_cap, true) {
+            return mpr_finish(WN_BAD_POINTER)
+        }
+    }
+    if err_buf != 0u64 && err_cap > 0u64 { wr_u8(err_buf, 0u8) }
+    if prov_buf != 0u64 && prov_cap > 0u64 { wr_u8(prov_buf, 0u8) }
+    let pair = mpr_resolve_err_and_prov(st, saved)
+    let eb = encode_ansi_z(pair.0)
+    let pb = encode_ansi_z(pair.1)
+    let status = WN_SUCCESS
+    if err_buf != 0u64 && eb.len() > err_cap {
+        wr_u32(err_sz_va, eb.len().to_u32())
+        status = WN_MORE_DATA
+    }
+    if prov_buf != 0u64 && pb.len() > prov_cap {
+        wr_u32(prov_sz_va, pb.len().to_u32())
+        status = WN_MORE_DATA
+    }
+    if status == WN_SUCCESS {
+        if err_buf != 0u64 { wr_bytes(err_buf, eb.view_of()) }
+        if prov_buf != 0u64 { wr_bytes(prov_buf, pb.view_of()) }
+        set_last_error(saved)
+        WN_SUCCESS
+    } else {
+        mpr_finish(status)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Legacy provider status, auth dialog, logon/logoff (mpr/provider.rs)
+// ---------------------------------------------------------------------------
+
+priv fn mpr_read_provider_arg(
+    name_va: u64,
+    wide: bool,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if name_va == 0u64 { return .Ok(DEFAULT_PROVIDER_NAME) }
+    let .Ok(name) = read_term_text(name_va, wide, DEFAULT_MAX_STR_LEN) else {
+        return .Err(WN_BAD_POINTER)
+    }
+    if name.is_empty() || mpr_is_known_provider(name) || ascii_eq_ci(name, LANMAN_SECTION_NAME) {
+        return .Ok(DEFAULT_PROVIDER_NAME)
+    }
+    .Ok(ascii_to_lower(name))
+}
+
+priv fn mpr_pwd_status_key(prov: str, index: u32) -> str {
+    let k = prov.clone()
+    k.push("\0")
+    std.text.push_u64(mut k, index.to_u64())
+    k
+}
+
+pub fn mpr_pwd_get_status(
+    st: Win32T3NetRas2State,
+    name_va: u64,
+    index: u32,
+    out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if out_va == 0u64 || !accessible(out_va, 4u64, true) { return mpr_finish(WN_BAD_POINTER) }
+    let prov = match mpr_read_provider_arg(name_va, wide) {
+        .Ok(p) => p
+        .Err(e) => return mpr_finish(e)
+    }
+    let key = mpr_pwd_status_key(prov, index)
+    let val = st.mpr_pwd_status.lookup(key) ?? 0u32
+    wr_u32(out_va, val)
+    WN_SUCCESS
+}
+
+pub fn mpr_pwd_set_status(
+    mut st: Win32T3NetRas2State,
+    name_va: u64,
+    index: u32,
+    value: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let prov = match mpr_read_provider_arg(name_va, wide) {
+        .Ok(p) => p
+        .Err(e) => return mpr_finish(e)
+    }
+    let key = mpr_pwd_status_key(prov, index)
+    if value == 0u32 {
+        let _ = st.mpr_pwd_status.remove(key)
+    } else {
+        st.mpr_pwd_status.insert(key, value)
+    }
+    WN_SUCCESS
+}
+
+pub fn mpr_nps_set_custom_text_a(
+    mut st: Win32T3NetRas2State,
+    text_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if text_va == 0u64 {
+        let ext = mpr_get_last_ext_error(st)
+        mpr_set_last_ext_error(mut st, ext.code, "", ext.provider)
+        return 0u64
+    }
+    match read_term_text(text_va, false, DEFAULT_MAX_STR_LEN) {
+        .Ok(desc) => {
+            let ext = mpr_get_last_ext_error(st)
+            mpr_set_last_ext_error(mut st, ext.code, desc, ext.provider)
+        }
+        .Err(_) => set_last_error(WN_BAD_POINTER)
+    }
+    0u64
+}
+
+pub fn mpr_nps_auth_dialog_a(
+    dialog_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if dialog_va == 0u64 || !accessible(dialog_va, 4u64, false) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let size = rd_u32(dialog_va)
+    if size < 104u32 || !accessible(dialog_va, 104u64, false) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let flags = rd_u32(dialog_va + 96u64)
+    if (flags & ~0x3Fu32) != 0u32 { return mpr_finish(WN_BAD_VALUE) }
+    let offs: [u64; 3] = [24u64, 40u64, 56u64]
+    for i in 0u64..3u64 {
+        let off = offs[i]
+        let out_va = rd_u64(dialog_va + off)
+        let cap = rd_u32(dialog_va + off + 8u64).to_u64()
+        if cap != 0u64 && !accessible(out_va, cap, true) {
+            return mpr_finish(WN_BAD_POINTER)
+        }
+    }
+    if !NetRas2Host.has_mpr_dialog_resource(0x400u16) {
+        set_last_error(ERR_RESOURCE_TYPE_NOT_FOUND)
+        return 0xFFFF_FFFFu32
+    }
+    mpr_finish(WN_NOT_SUPPORTED)
+}
+
+pub fn mpr_network_session(
+    name_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let prov = match mpr_read_provider_arg(name_va, wide) {
+        .Ok(p) => p
+        .Err(e) => return mpr_finish(e)
+    }
+    if !mpr_is_known_provider(prov) { return mpr_finish(WN_BAD_PROVIDER) }
+    mpr_finish(WN_NO_NETWORK)
+}
+
+pub fn mpr_pwd_change_password(
+    st: Win32T3NetRas2State,
+    name_va: u64,
+    owner: u64,
+    info_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if info_va != 0u64 {
+        if !accessible(info_va, 24u64, false) { return mpr_finish(WN_BAD_POINTER) }
+        let out_va = rd_u64(info_va + 8u64)
+        let cap = rd_u32(info_va + 16u64).to_u64()
+        if cap != 0u64 && !accessible(out_va, cap, true) { return mpr_finish(WN_BAD_POINTER) }
+    }
+    if owner != 0u64 && !NetRas2Host.is_window(owner) {
+        return mpr_finish(WN_BAD_HANDLE)
+    }
+    let prov = match mpr_read_provider_arg(name_va, wide) {
+        .Ok(p) => p
+        .Err(e) => return mpr_finish(e)
+    }
+    if !mpr_is_known_provider(prov) { return mpr_finish(WN_BAD_PROVIDER) }
+    let active = for k in st.mpr_active.keys_view() {
+        if st.mpr_active.get_view(k) is .Some(c) {
+            if ascii_eq_ci(c.provider, prov) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    mpr_finish(if active { WN_NOT_SUPPORTED } else { WN_NO_NETWORK })
+}
+
+pub fn mpr_verify_password(
+    val_va: u64,
+    matched_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if val_va == 0u64 || matched_va == 0u64 || !accessible(matched_va, 4u64, true) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    mpr_finish(WN_NO_NETWORK)
+}

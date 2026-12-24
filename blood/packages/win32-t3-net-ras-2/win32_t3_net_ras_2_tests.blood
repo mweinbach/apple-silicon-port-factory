@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Port Factory authors.
+
+/// Unit tests for `win32_t3_net_ras_2` (slot `0xA5`): uniform package contract,
+/// `DllRegistry` registration / zero-overlap / ordinal-only / forwarder /
+/// `.WineStub` & `.Forward` upgrade, idempotent `.destroy()`, and functional
+/// coverage across all 8 DLLs (`dhcpcsvc6`, `fwpuclnt`, `icmp`, `mpr`,
+/// `ndfapi`, `netutils`, `tapi32`, `wsnmp32`).
+namespace win32_t3_net_ras_2
+
+@derive(Copy, Default, Eq)
+priv struct MockCfg {
+    pub tid: u32 = 100u32
+    pub valid_cb: u64 = 0x0000_0000_4400_1000u64
+    pub cb_ret: u64 = 1u64
+    pub has_loopback: bool = false
+    pub speed_bps: u64 = 10_000_000_000u64
+    pub mtu: u32 = 16384u32
+    pub has_ipv6: bool = false
+    pub has_homeshare: bool = false
+    pub expand_home: u8 = 0u8 // 0 = fallback, 1 = C:\Users\g, 2 = \\srv\h\g, 3 = C:%HOMEPATH%
+    pub interactive: bool = false
+    pub dlg_mode: u8 = 0u8 // 0 = confirm, 1 = cancel, 2 = error(5), 3 = bad_index
+    pub valid_hwnd: u64 = 0x2000u64
+    pub hwnd_tok: u64 = 7u64
+    pub valid_event: u64 = 0x3000u64
+    pub has_dlg_res: bool = false
+}
+
+priv layer MockHost(cfg: MockCfg): NetRas2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_valid_callback(addr: u64) -> bool {
+        addr != 0u64 && addr == cfg.valid_cb
+    }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> {
+        .Some(cfg.cb_ret)
+    }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_realloc(_ptr: u64, _bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn current_thread_id() -> u32 { cfg.tid }
+    fn unix_time_secs() -> Option<i64> { .Some(1_700_000_000i64) }
+
+    fn ipv6_interfaces() -> Vec<Ipv6InterfaceInfo> {
+        if !cfg.has_ipv6 { return [] }
+        let addr: [u8; 16] = [0xFEu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+        let mask: [u8; 16] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        [Ipv6InterfaceInfo { name: "en0", index: 1u32, is_loopback: false, addr, netmask: mask }]
+    }
+    fn resolv_v6() -> ResolvV6Info {
+        if !cfg.has_ipv6 { return ResolvV6Info {} }
+        let dns: [u8; 16] = [0x20u8, 0x01u8, 0x48u8, 0x60u8, 0x48u8, 0x60u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x88u8, 0x88u8]
+        ResolvV6Info { dns_servers: [dns], domains: ["example.local"] }
+    }
+    fn loopback_link_stats() -> Result<Option<LoopbackLinkStats>, u32> {
+        if cfg.has_loopback {
+            .Ok(.Some(LoopbackLinkStats { speed_bps: cfg.speed_bps, mtu: cfg.mtu }))
+        } else {
+            .Ok(.None)
+        }
+    }
+
+    fn ws_ioctl(
+        _sock: u64, _control: u32, _in_va: u64, _in_len: u32,
+        _out_va: u64, _out_len: u32, _ov: u64, _comp: u64,
+    ) -> WsIoctlResult {
+        WsIoctlResult { rc: -1i32, bytes_returned: 0u32 }
+    }
+    fn ws_socket_peer_token(_sock: u64, _peer_va: u64, _peer_len: u32) -> i32 { -1i32 }
+    fn ws_get_last_error() -> i32 { 10045i32 }
+    fn ws_set_last_error(_code: i32) {}
+
+    fn create_event(_manual: bool, _init: bool) -> u64 { cfg.valid_event }
+    fn check_event_modify(handle: u64) -> Result<(), u32> {
+        if handle != 0u64 && handle == cfg.valid_event { .Ok(()) } else { .Err(6u32) }
+    }
+    fn set_event(handle: u64) -> bool { handle != 0u64 && handle == cfg.valid_event }
+    fn close_handle(_handle: u64) -> bool { true }
+    fn get_env(name: str) -> Option<str> {
+        if cfg.has_homeshare && name == "HOMESHARE" { .Some(r"\\srv\homes") } else { .None }
+    }
+    fn expand_env(_template: str) -> Option<str> {
+        if cfg.expand_home == 1u8 { .Some(r"C:\Users\g") }
+        else if cfg.expand_home == 2u8 { .Some(r"\\srv\homes\g") }
+        else if cfg.expand_home == 3u8 { .Some("C:%HOMEPATH%") }
+        else { .None }
+    }
+    fn system_message(code: u32) -> Option<str> {
+        if code == 5u32 { .Some("Access denied") } else { .None }
+    }
+    fn computer_name() -> str { "TESTBOX" }
+    fn user_name() -> str { "tester" }
+    fn has_mpr_dialog_resource(res_id: u16) -> bool { cfg.has_dlg_res && res_id == 0x400u16 }
+
+    fn is_window(hwnd: u64) -> bool { hwnd != 0u64 && hwnd == cfg.valid_hwnd }
+    fn validate_owner(hwnd: u64) -> Result<u64, u32> {
+        if hwnd == 0u64 { .Ok(0u64) }
+        else if hwnd == cfg.valid_hwnd { .Ok(cfg.hwnd_tok) }
+        else { .Err(6u32) }
+    }
+    fn is_interactive() -> bool { cfg.interactive }
+    fn has_modal_driver() -> bool { false }
+    fn broadcast_device_change(_idx: u32, _rem: bool, _luid: u64) -> bool { true }
+    fn show_warning_dialog(_owner: u64, _title: str, _text: str) -> u32 {
+        if cfg.interactive { 0u32 } else { 1459u32 }
+    }
+    fn run_connect_dialog(
+        _owner: u64, _tmpl: [u8], _drives: [str], _init: str, _ro: bool,
+    ) -> ModalDialogResult {
+        if cfg.dlg_mode == 0u8 { .Confirmed { selected_index: 0u32, remote_text: r"\\srv\share" } }
+        else if cfg.dlg_mode == 1u8 { .Cancelled }
+        else if cfg.dlg_mode == 2u8 { .Error(5u32) }
+        else { .Confirmed { selected_index: 99u32, remote_text: r"\\srv\share" } }
+    }
+    fn run_disconnect_dialog(_owner: u64, _tmpl: [u8], _rows: [str]) -> ModalDialogResult {
+        if cfg.dlg_mode == 0u8 { .Confirmed { selected_index: 0u32, remote_text: "" } }
+        else if cfg.dlg_mode == 1u8 { .Cancelled }
+        else { .Error(5u32) }
+    }
+    fn run_property_dialog(_owner: u64, _tmpl: [u8], _rows: [str]) -> ModalDialogResult {
+        if cfg.dlg_mode == 0u8 { .Confirmed { selected_index: 0u32, remote_text: "" } }
+        else if cfg.dlg_mode == 1u8 { .Cancelled }
+        else { .Error(5u32) }
+    }
+    fn run_reconnect_dialog(_owner: u64, _tmpl: [u8], _params: u64, _ready: u64) -> ReconnectDialogResult {
+        if cfg.dlg_mode == 0u8 { .Completed(0u32) }
+        else if cfg.dlg_mode == 1u8 { .Cancelled }
+        else { .Error(5u32) }
+    }
+    fn end_reconnect_dialog(_hwnd: u64, _res: i64) -> bool { true }
+    fn post_reconnect_update(_hwnd: u64, _msg: u32, _text: u64) -> bool { true }
+}
+
+priv fn t_alloc(mut st: Win32T3NetRas2State, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let p = local_heap_alloc(mut st, n, true)
+    assert p != 0u64
+    p
+}
+
+priv fn t_astr(mut st: Win32T3NetRas2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = encode_ansi_z(s)
+    let p = t_alloc(mut st, raw.len())
+    wr_bytes(p, raw.view_of())
+    p
+}
+
+priv fn t_wstr(mut st: Win32T3NetRas2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = encode_wide_z(s)
+    let p = t_alloc(mut st, raw.len())
+    wr_bytes(p, raw.view_of())
+    p
+}
+
+priv fn t_call(
+    mut st: Win32T3NetRas2State,
+    dll: str,
+    name: str,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { assert false; return 0u64 }
+    let .Some(r) = dispatch_by_id_with_host(mut st, id, Win64Args.from_host_call(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_calls(
+    mut st: Win32T3NetRas2State,
+    dll: str,
+    name: str,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    extra: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { assert false; return 0u64 }
+    let rsp = t_alloc(mut st, 0x20u64 + max_u64(extra.len(), 1u64) * 8u64)
+    for i in 0u64..extra.len() {
+        wr_u64(rsp + 0x20u64 + i * 8u64, extra[i])
+    }
+    let .Some(r) = dispatch_by_id_with_host(mut st, id, Win64Args.from_host_call(a0, a1, a2, a3, rsp)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+test "contract, registration, overlap, ordinals, forwarders, destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_A500_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 521u64
+    assert DISPATCH_END == 0xFFFF_4000_A500_2090u64
+    assert DISPATCH_END < BAND_END
+    assert data_exports().is_empty()
+    assert forward_exports().len() == 23u64
+    assert ordinal_exports().len() == 66u64
+    assert SLICE_DLL_NAMES.len() == 8u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 6u64
+
+    // Atomic validation errors leave registry untouched.
+    let bad_reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad_reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut bad_reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut bad_reg, std.u64.MAX - 16u64, 16u64)) is .Err(.AddressOverflow)
+    assert bad_reg.builtin_count() == 0u64
+
+    // Clean empty-registry registration counts.
+    let clean = win32_abi_core.DllRegistry.new()
+    let cs = register_exports(mut clean)
+    assert cs.fn_added == 521u64
+    assert cs.ord_added == 66u64
+    assert cs.fwd_added == 23u64
+    assert cs.skipped_existing == 0u64
+    assert clean.builtin_count() == 601u64
+
+    // Round-trip every dense slot VA & verify ordinal-only slots never register `.Name("#N")`.
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        let .Some(va) = export_va(id) else { assert false; return }
+        assert is_dispatch_va(va)
+        assert export_id_from_va(va) == .Some(id)
+        if is_ordinal_only(id) {
+            let .Some(lbl) = export_name_by_id(id) else { assert false; return }
+            assert !clean.contains_direct("mpr.dll", .Name(lbl.clone()))
+            assert export_id_by_name("mpr.dll", lbl).is_none()
+            let .Some(ord) = ordinal_for_id(id) else { assert false; return }
+            assert (try clean.resolve_ordinal("mpr.dll", ord)) is .Ok(.FnPtr(_))
+        }
+    }
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    // Pre-seed 13 win32-system-misc mpr exports, WSASetSocketSecurity, stubs, and forwards.
+    let reg = win32_abi_core.DllRegistry.new()
+    let misc_mpr: [str; 13] = [
+        "WNetAddConnection2A", "WNetAddConnection2W",
+        "WNetCancelConnection2A", "WNetCancelConnection2W",
+        "WNetCloseEnum", "WNetGetConnectionA", "WNetGetConnectionW",
+        "WNetGetUniversalNameA", "WNetGetUniversalNameW",
+        "WNetGetUserA", "WNetGetUserW",
+        "WNetOpenEnumA", "WNetOpenEnumW",
+    ]
+    for i in 0u64..13u64 {
+        reg.register_export("mpr.dll", .Name(misc_mpr[i].clone()), .FnPtr(0x0000_7000_0000_0000u64 + i * 16u64))
+    }
+    reg.register_export("fwpuclnt.dll", .Name("WSASetSocketSecurity"), .FnPtr(0x0000_7001_0000_0000u64))
+    reg.register_export("iphlpapi.dll", .Name("IcmpCreateFile"), .FnPtr(0x0000_7002_0000_0000u64))
+    reg.register_export("netapi32.dll", .Name("NetpwNameValidate"), .FnPtr(0x0000_7003_0000_0000u64))
+    // Stubs to be upgraded:
+    reg.register_export("dhcpcsvc6.dll", .Name("Dhcpv6CApiInitialize"), .WineStub { module: "dhcpcsvc6", key: .Name("Dhcpv6CApiInitialize"), syscall: false })
+    reg.register_export("icmp.dll", .Name("IcmpCreateFile"), .WineStub { module: "icmp", key: .Name("IcmpCreateFile"), syscall: false })
+    reg.register_export("mpr.dll", .Ordinal(15u16), .WineStub { module: "mpr", key: .Ordinal(15u16), syscall: false })
+    // Existing forward on a local .FnPtr export must be upgraded:
+    reg.register_forward("ndfapi.dll", .Name("NdfCloseIncident"), "other.dll", .Name("X"))
+    // Existing concrete .DataPtr and existing direct .Forward on a forwarded slot must be preserved:
+    reg.register_export("wsnmp32.dll", .Name("SnmpStartup"), .DataPtr(0x0000_7004_0000_0000u64))
+    reg.register_forward("netutils.dll", .Name("NetApiBufferAllocate"), "netapi32.dll", .Name("NetApiBufferAllocate"))
+
+    let rs = register_exports(mut reg)
+    assert rs.skipped_existing == 2u64
+    // All 13 misc mpr exports preserved verbatim (0 overlap).
+    for i in 0u64..13u64 {
+        assert (try reg.resolve_name("mpr.dll", misc_mpr[i])) == .Ok(.FnPtr(0x0000_7000_0000_0000u64 + i * 16u64))
+    }
+    assert (try reg.resolve_name("fwpuclnt.dll", "WSASetSocketSecurity")) == .Ok(.FnPtr(0x0000_7001_0000_0000u64))
+    // @15 / @16 forward to win32-system-misc WNetAddConnection2{A,W}.
+    assert (try reg.resolve_ordinal("mpr.dll", 15u16)) == .Ok(.FnPtr(0x0000_7000_0000_0000u64))
+    assert (try reg.resolve_ordinal("mpr.dll", 16u16)) == .Ok(.FnPtr(0x0000_7000_0000_0010u64))
+    // Forwarders resolve to iphlpapi.dll and netapi32.dll.
+    assert (try reg.resolve_name("icmp.dll", "IcmpCreateFile")) == .Ok(.FnPtr(0x0000_7002_0000_0000u64))
+    assert (try reg.resolve_name("netutils.dll", "NetpwNameValidate")) == .Ok(.FnPtr(0x0000_7003_0000_0000u64))
+    // Preserved .DataPtr and upgraded .WineStub / .Forward.
+    assert (try reg.resolve_name("wsnmp32.dll", "SnmpStartup")) == .Ok(.DataPtr(0x0000_7004_0000_0000u64))
+    let .Ok(dhcp_t) = try reg.resolve_name("dhcpcsvc6.dll", "Dhcpv6CApiInitialize") else { assert false; return }
+    assert dhcp_t is .FnPtr(_)
+    let .Ok(ndf_t) = try reg.resolve_name("ndfapi.dll", "NdfCloseIncident") else { assert false; return }
+    assert ndf_t is .FnPtr(_)
+
+    // Idempotent destroy and post-destroy dispatch.
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        assert !st.is_destroyed()
+        assert dispatch_va(mut st, DISPATCH_END, Win64Args {}).is_none()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+    }
+}
+
+test "dhcpcsvc6, fwpuclnt, ndfapi, netutils core paths" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        defer st.destroy()
+        provide { MockHost(MockCfg { has_ipv6: true }) } {
+            // dhcpcsvc6
+            let ver = t_alloc(mut st, 4u64)
+            assert t_call(mut st, "dhcpcsvc6.dll", "Dhcpv6CApiInitialize", ver, 0u64, 0u64, 0u64) == 0u64
+            assert rd_u32(ver) == 2u32
+            assert t_call(mut st, "dhcpcsvc6.dll", "Dhcpv6RequestPrefix", 0u64, 0u64, 0u64, 0u64) == 87u64
+            let adap = t_wstr(mut st, "en0")
+            let pfx = t_alloc(mut st, 32u64)
+            assert t_call(mut st, "dhcpcsvc6.dll", "Dhcpv6RequestPrefix", adap, 0u64, pfx, 0u64) == 50u64
+            assert t_call(mut st, "dhcpcsvc6.dll", "Dhcpv6CApiCleanup", 0u64, 0u64, 0u64, 0u64) == 0u64
+
+            // fwpuclnt
+            let eng_out = t_alloc(mut st, 8u64)
+            assert t_calls(mut st, "fwpuclnt.dll", "FwpmEngineOpen0", 0u64, 10u64, 0u64, 0u64, [eng_out]) == 0u64
+            let eng = rd_u64(eng_out)
+            assert eng != 0u64
+            let path_w = t_wstr(mut st, r"C:\app.exe")
+            let app_out = t_alloc(mut st, 8u64)
+            assert t_call(mut st, "fwpuclnt.dll", "FwpmGetAppIdFromFileName0", path_w, app_out, 0u64, 0u64) == 0u64
+            let blob = rd_u64(app_out)
+            assert blob != 0u64
+            let _ = t_call(mut st, "fwpuclnt.dll", "FwpmFreeMemory0", app_out, 0u64, 0u64, 0u64)
+            assert rd_u64(app_out) == 0u64
+            assert t_calls(mut st, "fwpuclnt.dll", "WSAQuerySocketSecurity", 1u64, 0u64, 0u64, 0u64, [0u64, 0u64, 0u64, 0u64]) == 0xFFFF_FFFF_FFFF_FFFFu64
+            assert t_call(mut st, "fwpuclnt.dll", "FwpmEngineClose0", eng, 0u64, 0u64, 0u64) == 0u64
+
+            // ndfapi
+            assert low_u32(t_call(mut st, "ndfapi.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == 0u32
+            let url = t_wstr(mut st, "https://example.local")
+            let inc_out = t_alloc(mut st, 8u64)
+            assert t_call(mut st, "ndfapi.dll", "NdfCreateWebIncident", url, inc_out, 0u64, 0u64) == 0u64
+            let inc = rd_u64(inc_out)
+            assert inc != 0u64
+            assert low_u32(t_call(mut st, "ndfapi.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == 1u32
+            assert t_call(mut st, "ndfapi.dll", "NdfCancelIncident", inc, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "ndfapi.dll", "NdfCloseIncident", inc, 0u64, 0u64, 0u64) == 0u64
+            assert low_u32(t_call(mut st, "ndfapi.dll", "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == 0u32
+
+            // netutils
+            let comp = t_wstr(mut st, "MYHOST")
+            let bad = t_wstr(mut st, "BAD/HOST")
+            assert t_call(mut st, "netutils.dll", "NetpIsComputerNameValid", comp, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "netutils.dll", "NetpIsComputerNameValid", bad, 0u64, 0u64, 0u64) == 0u64
+            let srv = t_wstr(mut st, r"\\TESTBOX")
+            let flag = t_alloc(mut st, 4u64)
+            let canon = t_alloc(mut st, 128u64)
+            assert t_calls(mut st, "netutils.dll", "NetpIsRemote", srv, flag, canon, 128u64, [0u64]) == 0u64
+            assert rd_u32(flag) == 0u32
+            let lst = t_wstr(mut st, "alpha,beta;gamma")
+            let delims = t_wstr(mut st, ",;")
+            let out_lst = t_alloc(mut st, 128u64)
+            let cnt = t_alloc(mut st, 4u64)
+            assert t_calls(mut st, "netutils.dll", "NetpwListCanonicalize", lst, delims, out_lst, 128u64, [cnt, 0u64, 0u64, 0u64]) == 87u64
+            assert t_calls(mut st, "netutils.dll", "NetpwListCanonicalize", lst, delims, out_lst, 128u64, [cnt, 0u64, 0u64, 0x100u64]) == 0u64
+            assert rd_u32(cnt) == 3u32
+            let cursor = t_alloc(mut st, 8u64)
+            wr_u64(cursor, out_lst)
+            assert read_wide_z(t_call(mut st, "netutils.dll", "NetpwListTraverse", 0u64, cursor, 0u64, 0u64), 16u64) == "alpha"
+            assert read_wide_z(t_call(mut st, "netutils.dll", "NetpwListTraverse", 0u64, cursor, 0u64, 0u64), 16u64) == "beta"
+            assert read_wide_z(t_call(mut st, "netutils.dll", "NetpwListTraverse", 0u64, cursor, 0u64, 0u64), 16u64) == "gamma"
+        }
+    }
+}
+
+test "tapi32 and wsnmp32 core paths" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        defer st.destroy()
+        provide { MockHost(MockCfg {}) } {
+            // tapi32
+            let app_out = t_alloc(mut st, 8u64)
+            let app_name = t_wstr(mut st, "Dialer")
+            let ndevs = t_alloc(mut st, 4u64)
+            let api_ver = t_alloc(mut st, 4u64)
+            wr_u32(api_ver, 0x0002_0002u32)
+            let params = t_alloc(mut st, 40u64)
+            wr_u32(params, 40u32)
+            wr_u32(params + 12u64, 1u32) // LINEINITIALIZEEXOPTION_USEEVENT
+            assert t_calls(mut st, "tapi32.dll", "lineInitializeExW", app_out, 0u64, 0u64, app_name, [ndevs, api_ver, params]) == 0u64
+            let happ = rd_u64(app_out)
+            assert happ != 0u64
+            assert rd_u32(ndevs) == 1u32
+            let hline_out = t_alloc(mut st, 8u64)
+            assert t_calls(mut st, "tapi32.dll", "lineOpenW", happ, 0u64, hline_out, 0x0002_0002u64, [0u64, 0u64, 2u64, 4u64, 0u64]) == 0u64
+            let hline = rd_u64(hline_out)
+            assert hline != 0u64
+            assert t_call(mut st, "tapi32.dll", "lineClose", hline, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "tapi32.dll", "lineShutdown", happ, 0u64, 0u64, 0u64) == 0u64
+            let cc_buf = t_alloc(mut st, 32u64)
+            let cc_sz = t_alloc(mut st, 4u64)
+            wr_u32(cc_sz, 16u32)
+            assert t_call(mut st, "tapi32.dll", "tapiGetLocationInfoW", cc_buf, cc_sz, 0u64, 0u64) == 0u64
+
+            // wsnmp32
+            let maj = t_alloc(mut st, 4u64)
+            let min = t_alloc(mut st, 4u64)
+            let lvl = t_alloc(mut st, 4u64)
+            let tx = t_alloc(mut st, 4u64)
+            let rx = t_alloc(mut st, 4u64)
+            assert t_calls(mut st, "wsnmp32.dll", "SnmpStartup", maj, min, lvl, tx, [rx]) == 1u64
+            assert rd_u32(maj) == 2u32
+            let sess = t_call(mut st, "wsnmp32.dll", "SnmpCreateSession", 0u64, 0u64, 0u64, 0u64)
+            assert sess != 0u64
+            let oid_s = t_astr(mut st, "1.3.6.1.2.1")
+            let oid = t_alloc(mut st, 16u64)
+            assert t_call(mut st, "wsnmp32.dll", "SnmpStrToOid", oid_s, oid, 0u64, 0u64) == 6u64
+            assert rd_u32(oid) == 6u32
+            let vbl = t_call(mut st, "wsnmp32.dll", "SnmpCreateVbl", sess, oid, 0u64, 0u64)
+            assert vbl != 0u64
+            assert t_call(mut st, "wsnmp32.dll", "SnmpCountVbl", vbl, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "wsnmp32.dll", "SnmpFreeVbl", vbl, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "wsnmp32.dll", "SnmpClose", sess, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "wsnmp32.dll", "SnmpCleanup", 0u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "wsnmp32.dll", "_SnmpConveyAgentAddress@4", 1u64, 0u64, 0u64, 0u64) == 1u64
+        }
+    }
+}
+
+test "mpr core, nps, cache, format, perf, retail, provider, dialogs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()?
+        defer st.destroy()
+        provide { MockHost(MockCfg { has_loopback: true, expand_home: 1u8 }) } {
+            // Capabilities & provider name
+            assert low_u32(t_call(mut st, "mpr.dll", "WNetGetCapabilities", 1u64, 0u64, 0u64, 0u64)) == WNNC_SPEC_VERSION51
+            assert t_call(mut st, "mpr.dll", "WNetGetCaps", 8u64, 0u64, 0u64, 0u64) == t_call(mut st, "mpr.dll", "WNetGetCapabilities", 8u64, 0u64, 0u64, 0u64)
+            let pbuf = t_alloc(mut st, 128u64)
+            let psz = t_alloc(mut st, 4u64)
+            wr_u32(psz, 64u32)
+            assert t_call(mut st, "mpr.dll", "WNetGetProviderNameW", WNNC_NET_LANMAN.to_u64(), pbuf, psz, 0u64) == 0u64
+            assert read_wide_z(pbuf, 64u64) == DEFAULT_PROVIDER_NAME
+
+            // WNetUseConnectionA + directory type + cancel + restore
+            let nr = t_alloc(mut st, 48u64)
+            wr_u32(nr + 4u64, RESOURCETYPE_DISK)
+            wr_u64(nr + 16u64, t_astr(mut st, "z:"))
+            wr_u64(nr + 24u64, t_astr(mut st, r"\\srv\share"))
+            let acc = t_alloc(mut st, 16u64)
+            let asz = t_alloc(mut st, 4u64)
+            let ares = t_alloc(mut st, 4u64)
+            wr_u32(asz, 2u32)
+            assert low_u32(t_calls(mut st, "mpr.dll", "WNetUseConnectionA", 0u64, nr, 0u64, 0u64, [1u64, acc, asz, ares])) == WN_MORE_DATA
+            assert rd_u32(asz) == 3u32
+            assert t_calls(mut st, "mpr.dll", "WNetUseConnectionA", 0u64, nr, 0u64, 0u64, [1u64, acc, asz, ares]) == 0u64
+            assert read_ansi_z(acc, 8u64) == "Z:"
+            assert rd_u32(ares) == CONNECT_LOCALDRIVE
+
+            let dtype = t_alloc(mut st, 4u64)
+            assert t_call(mut st, "mpr.dll", "WNetGetDirectoryTypeA", t_astr(mut st, r"Z:\dir"), dtype, 0u64, 0u64) == 0u64
+            assert rd_u32(dtype) == WNDT_NETWORK
+
+            // MultinetGetConnectionPerformanceW
+            let perf = t_alloc(mut st, 20u64)
+            wr_u32(perf, 20u32)
+            let nrw = t_alloc(mut st, 48u64)
+            wr_u64(nrw + 16u64, t_wstr(mut st, "z:"))
+            assert t_call(mut st, "mpr.dll", "MultinetGetConnectionPerformanceW", nrw, perf, 0u64, 0u64) == 0u64
+            assert rd_u32(perf + 4u64) == WNCON_FORNETCARD
+            assert rd_u32(perf + 16u64) == 16384u32
+
+            // Property text & FMX perm caps
+            let btn = t_alloc(mut st, 32u64)
+            assert t_calls(mut st, "mpr.dll", "WNetGetPropertyTextA", 1u64, 0u64, t_astr(mut st, r"Z:\a.txt"), btn, [16u64, 2u64]) == 0u64
+            assert read_ansi_z(btn, 16u64) == "Network..."
+            assert t_call(mut st, "mpr.dll", "WNetFMXGetPermCaps", t_wstr(mut st, r"Z:\"), 0u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == 0u32
+
+            // Cancel + restore
+            assert t_call(mut st, "mpr.dll", "WNetCancelConnectionA", t_astr(mut st, "Z:"), 1u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "mpr.dll", "WNetGetDirectoryTypeA", t_astr(mut st, r"Z:\dir"), dtype, 0u64, 0u64) == 0u64
+            assert rd_u32(dtype) == WNDT_NORMAL
+            assert t_call(mut st, "mpr.dll", "WNetRestoreConnectionW", 0u64, t_wstr(mut st, "z:"), 0u64, 0u64) == 0u64
+            assert t_call(mut st, "mpr.dll", "WNetGetDirectoryTypeA", t_astr(mut st, r"Z:\dir"), dtype, 0u64, 0u64) == 0u64
+            assert rd_u32(dtype) == WNDT_NETWORK
+
+            // NPS provider handle, names, device number/string, copy with overlap, extended error
+            let ph_out = t_alloc(mut st, 8u64)
+            assert t_call(mut st, "mpr.dll", "NPSGetProviderHandleA", ph_out, 0u64, 0u64, 0u64) == 0u64
+            let ph = rd_u64(ph_out)
+            let pn_out = t_alloc(mut st, 8u64)
+            assert t_call(mut st, "mpr.dll", "NPSGetProviderNameA", ph, pn_out, 0u64, 0u64) == 0u64
+            assert read_ansi_z(rd_u64(pn_out), 64u64) == DEFAULT_PROVIDER_NAME
+            assert low_u32(t_call(mut st, "mpr.dll", "NPSGetSectionNameA", 123u64, pn_out, 0u64, 0u64)) == WN_BAD_HANDLE
+            let ov = t_alloc(mut st, 8u64)
+            wr_bytes(ov, [97u8, 98u8, 99u8, 0u8, 0u8, 0u8])
+            let osz = t_alloc(mut st, 4u64)
+            wr_u32(osz, 4u32)
+            assert t_call(mut st, "mpr.dll", "NPSCopyStringA", ov, ov + 1u64, osz, 0u64) == 0u64
+            assert read_ansi_z(ov, 6u64) == "aabc"
+            assert t_call(mut st, "mpr.dll", "NPSSetExtendedErrorA", 707u64, t_astr(mut st, "boom"), 0u64, 0u64) == 0u64
+            set_last_error(1208u32)
+            let etxt = t_alloc(mut st, 64u64)
+            let esz = t_alloc(mut st, 4u64)
+            wr_u32(esz, 32u32)
+            let eprv = t_alloc(mut st, 128u64)
+            let epsz = t_alloc(mut st, 4u64)
+            wr_u32(epsz, 64u32)
+            assert t_call(mut st, "mpr.dll", "MultinetGetErrorTextW", etxt, esz, eprv, epsz) == 0u64
+            assert read_wide_z(etxt, 32u64) == "boom"
+            assert get_last_error() == 1208u32
+
+            // Home directory W
+            let hdir = t_alloc(mut st, 64u64)
+            let hsz = t_alloc(mut st, 4u64)
+            wr_u32(hsz, 32u32)
+            assert t_call(mut st, "mpr.dll", "WNetGetHomeDirectoryW", 0u64, hdir, hsz, 0u64) == 0u64
+            assert read_wide_z(hdir, 32u64) == r"C:\Users\g"
+
+            // Format network name
+            let fbuf = t_alloc(mut st, 64u64)
+            let fsz = t_alloc(mut st, 4u64)
+            wr_u32(fsz, 32u32)
+            assert t_calls(mut st, "mpr.dll", "WNetFormatNetworkNameW", t_wstr(mut st, DEFAULT_PROVIDER_NAME), t_wstr(mut st, r"\\filesrv\docs"), fbuf, fsz, [2u64, 40u64]) == 0u64
+            assert read_wide_z(fbuf, 32u64) == "docs on 'filesrv'"
+
+            // Password cache & status & auth dialog & heap helpers
+            let pk = t_astr(mut st, "res")
+            let pv = t_alloc(mut st, 4u64)
+            wr_bytes(pv, [1u8, 2u8, 3u8])
+            assert t_calls(mut st, "mpr.dll", "WNetCachePassword", pk, 3u64, pv, 3u64, [250u64, 0u64]) == 0u64
+            let gout = t_alloc(mut st, 8u64)
+            let gsz = t_alloc(mut st, 2u64)
+            wr_u16(gsz, 8u16)
+            assert t_calls(mut st, "mpr.dll", "WNetGetCachedPassword", pk, 3u64, gout, gsz, [250u64]) == 0u64
+            assert rd_u16(gsz) == 3u16
+            assert rd_u8(gout + 2u64) == 3u8
+            assert t_calls(mut st, "mpr.dll", "WNetEnumCachedPasswords", pk, 2u64, 250u64, 0x0000_0000_4400_1000u64, [9u64]) == 0u64
+            assert t_call(mut st, "mpr.dll", "WNetRemoveCachedPassword", pk, 3u64, 250u64, 0u64) == 0u64
+            assert t_call(mut st, "mpr.dll", "PwdSetPasswordStatusA", 0u64, 2u64, 0x55AAu64, 0u64) == 0u64
+            let sw = t_alloc(mut st, 4u64)
+            assert t_call(mut st, "mpr.dll", "PwdGetPasswordStatusW", 0u64, 2u64, sw, 0u64) == 0u64
+            assert rd_u32(sw) == 0x55AAu32
+            let adlg = t_alloc(mut st, 104u64)
+            wr_u32(adlg, 104u32)
+            assert low_u32(t_call(mut st, "mpr.dll", "NPSAuthenticationDialogA", adlg, 0u64, 0u64, 0u64)) == 0xFFFF_FFFFu32
+            assert get_last_error() == ERR_RESOURCE_TYPE_NOT_FOUND
+            assert low_u32(t_call(mut st, "mpr.dll", "WNetLogonA", 0u64, 0u64, 0u64, 0u64)) == WN_NO_NETWORK
+            assert low_u32(t_call(mut st, "mpr.dll", "PwdChangePasswordA", 0u64, 0u64, 0u64, 0u64)) == WN_NOT_SUPPORTED
+            let mp = t_call(mut st, "mpr.dll", "MPR_Alloc", 32u64, 0u64, 0u64, 0u64)
+            assert mp != 0u64
+            let mp2 = t_call(mut st, "mpr.dll", "MPR_ReAlloc", mp, 64u64, 0u64, 0u64)
+            assert mp2 != 0u64
+            assert t_call(mut st, "mpr.dll", "MPR_Free", mp2, 0u64, 0u64, 0u64) == 1u64
+            assert t_call(mut st, "mpr.dll", "MPR_Free", 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_call(mut st, "mpr.dll", "_MPR_25", 0u64, 0u64, 0u64, 0u64) == 0u64
+
+            // Headless dialogs fail with 1459; #1 broadcast accepts valid drive; #5 fails on bad ready
+            assert low_u32(t_call(mut st, "mpr.dll", "WNetConnectionDialog", 0u64, RESOURCETYPE_DISK.to_u64(), 0u64, 0u64)) == 1459u32
+            assert low_u32(t_calls(mut st, "mpr.dll", "WNetPropertyDialogA", 0u64, 1u64, 0u64, t_astr(mut st, r"Z:\a.txt"), [2u64])) == 1459u32
+            let .Some(id1) = export_id_by_ordinal("mpr.dll", 1u16) else { assert false; return }
+            set_last_error(0u32)
+            let _ = dispatch_by_id_with_host(mut st, id1, Win64Args.from_host_call(t_wstr(mut st, "Z:"), 0u64, 0u64, 0u64, 0u64))
+            assert get_last_error() == 0u32
+            let .Some(id5) = export_id_by_ordinal("mpr.dll", 5u16) else { assert false; return }
+            let rparams = t_alloc(mut st, 0x48u64)
+            wr_u64(rparams + 16u64, 0x3000u64)
+            assert (dispatch_by_id_with_host(mut st, id5, Win64Args.from_host_call(0u64, rparams, 0u64, 0u64, 0u64)) ?? 0u64) == 6u64
+        }
+
+        // Interactive mock connect/disconnect dialogs
+        provide { MockHost(MockCfg { interactive: true, dlg_mode: 0u8 }) } {
+            assert t_call(mut st, "mpr.dll", "WNetConnectionDialog", 0u64, RESOURCETYPE_DISK.to_u64(), 0u64, 0u64) == 0u64
+            let dtype = t_alloc(mut st, 4u64)
+            assert t_call(mut st, "mpr.dll", "WNetGetDirectoryTypeA", t_astr(mut st, r"D:\x"), dtype, 0u64, 0u64) == 0u64
+            assert rd_u32(dtype) == WNDT_NETWORK
+            assert t_call(mut st, "mpr.dll", "WNetDisconnectDialog", 0u64, RESOURCETYPE_DISK.to_u64(), 0u64, 0u64) == 0u64
+            assert t_call(mut st, "mpr.dll", "WNetGetDirectoryTypeA", t_astr(mut st, r"D:\x"), dtype, 0u64, 0u64) == 0u64
+            assert rd_u32(dtype) == WNDT_NORMAL
+        }
+    }
+}

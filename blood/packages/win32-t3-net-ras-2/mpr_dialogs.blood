@@ -1,0 +1,989 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mpr/{broadcast615,dialog391,
+// property374,reconnect614}.rs (Copyright 2026 Port Factory authors;
+// Win64 mpr.dll / mprext.dll dialog and broadcast contracts;
+// Wine 12.0-rc2 winnetwk.h / npapi.h, LGPL-2.1-or-later).
+
+/// `mpr.dll` drive broadcast (`#1`), reconnect dialog helpers (`#4..#7`),
+/// File Manager network property dialog (`WNetPropertyDialogA`), and
+/// connect/disconnect dialogs (`WNetConnectionDialog`, `#8`,
+/// `WNetConnectionDialog1{A,W}`, `WNetDisconnectDialog`, `#9`,
+/// `WNetDisconnectDialog1{A,W}`).
+namespace win32_t3_net_ras_2
+
+priv const MAX_DIALOG_STR_CCH: u64 = 4095u64
+priv const DIALOG_CANCELLED: u32 = 0xFFFF_FFFFu32
+priv const RECONNECT_UPDATE_MSG: u32 = 0x04C8u32
+priv const RECONNECT_PARAM_SIZE: u64 = 0x48u64
+priv const RECONNECT_LABEL_LIMIT: u64 = 0x30Cu64
+priv const RECONNECT_STATUS_ID: u16 = 0x1B68u16
+
+priv const CONNECTDLGSTRUCT_SIZE: u64 = 32u64
+priv const DISCDLGSTRUCT_SIZE: u64 = 40u64
+
+priv const CONNDLG_RO_PATH: u32 = 0x0000_0001u32
+priv const CONNDLG_USE_MRU: u32 = 0x0000_0004u32
+priv const CONNDLG_PERSIST: u32 = 0x0000_0010u32
+priv const CONNDLG_NOT_PERSIST: u32 = 0x0000_0020u32
+priv const CONNDLG_KNOWN_MASK: u32 = 0x0000_003Fu32
+priv const DISC_NO_FORCE: u32 = 0x0000_0040u32
+
+// Standard Win32 dialog & control styles
+priv const WS_POPUP: u32 = 0x8000_0000u32
+priv const WS_CHILD: u32 = 0x4000_0000u32
+priv const WS_VISIBLE: u32 = 0x1000_0000u32
+priv const WS_CAPTION: u32 = 0x00C0_0000u32
+priv const WS_BORDER: u32 = 0x0080_0000u32
+priv const WS_SYSMENU: u32 = 0x0008_0000u32
+priv const WS_VSCROLL: u32 = 0x0020_0000u32
+priv const WS_GROUP: u32 = 0x0002_0000u32
+priv const WS_TABSTOP: u32 = 0x0001_0000u32
+priv const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+priv const DS_MODALFRAME: u32 = 0x0000_0080u32
+priv const DS_CENTER: u32 = 0x0000_0800u32
+priv const SS_NOPREFIX: u32 = 0x0000_0080u32
+priv const LBS_NOTIFY: u32 = 0x0000_0001u32
+priv const LBS_USETABSTOPS: u32 = 0x0000_0080u32
+priv const ES_AUTOHSCROLL: u32 = 0x0000_0080u32
+priv const ES_READONLY: u32 = 0x0000_0800u32
+priv const BS_DEFPUSHBUTTON: u32 = 0x0000_0001u32
+
+priv const CLASS_BUTTON: u16 = 0x0080u16
+priv const CLASS_EDIT: u16 = 0x0081u16
+priv const CLASS_STATIC: u16 = 0x0082u16
+priv const CLASS_LISTBOX: u16 = 0x0083u16
+
+// ---------------------------------------------------------------------------
+// Dialog text sanitization & DLGTEMPLATE builder
+// ---------------------------------------------------------------------------
+
+priv fn push_cp_utf8(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn mpr_sanitize_dialog_text(raw: str, max_units: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(min_u64(raw.len(), max_units))
+    let units: u64 = 0u64
+    for cp in raw.chars() {
+        let out_cp: u32 = if cp == 9u32 {
+            9u32
+        } else if is_unicode_control(cp) {
+            32u32
+        } else {
+            cp
+        }
+        let need = if out_cp <= 0xFFFFu32 { 1u64 } else { 2u64 }
+        if units + need > max_units { break }
+        push_cp_utf8(mut b, out_cp)
+        units += need
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn tmpl_push_wide_z_bounded(mut b: std.bytes.Bytes, text: str, max_units: u64) {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let emitted: u64 = 0u64
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if u == 0u16 || emitted >= max_units { break }
+        b.push_u16_le(u)
+        emitted += 1u64
+    }
+    b.push_u16_le(0u16)
+}
+
+priv fn tmpl_new(title: str, width: u16, height: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER
+    b.push_u32_le(style)
+    b.push_u32_le(WS_EX_DLGMODALFRAME)
+    b.push_u16_le(0u16) // cdit placeholder at offset 8
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(width)
+    b.push_u16_le(height)
+    b.push_u16_le(0u16) // menu
+    b.push_u16_le(0u16) // class
+    tmpl_push_wide_z_bounded(mut b, title, MAX_DIALOG_STR_CCH)
+    move b
+}
+
+priv fn tmpl_add_control(
+    mut b: std.bytes.Bytes,
+    mut count: u16,
+    class_atom: u16,
+    id: u16,
+    extra_style: u32,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    title: str,
+) {
+    while (b.len() & 3u64) != 0u64 {
+        b.push_byte(0u8)
+    }
+    b.push_u32_le(WS_CHILD | WS_VISIBLE | extra_style)
+    b.push_u32_le(0u32)
+    b.push_u16_le(x)
+    b.push_u16_le(y)
+    b.push_u16_le(w)
+    b.push_u16_le(h)
+    b.push_u16_le(id)
+    b.push_u16_le(0xFFFFu16)
+    b.push_u16_le(class_atom)
+    let starts_ffff = title.len() >= 3u64
+        && title.byte(0u64) == 0xEFu8
+        && title.byte(1u64) == 0xBFu8
+        && title.byte(2u64) == 0xBFu8
+    if starts_ffff {
+        b.push_u16_le(0x200Bu16)
+        tmpl_push_wide_z_bounded(mut b, title, MAX_DIALOG_STR_CCH - 1u64)
+    } else {
+        tmpl_push_wide_z_bounded(mut b, title, MAX_DIALOG_STR_CCH)
+    }
+    b.push_u16_le(0u16)
+    count += 1u16
+}
+
+priv fn tmpl_finish(move b: std.bytes.Bytes, count: u16) -> Vec<u8> {
+    let raw = std.bytes.Bytes.into_vec(move b)
+    if raw.len() >= 10u64 {
+        raw[8u64] = low_u8(count.to_u64())
+        raw[9u64] = low_u8((count >> 8u16).to_u64())
+    }
+    move raw
+}
+
+priv fn revalidate_owner_token(owner: u64, orig_tok: u64) -> Result<(), u32> needs { NetRas2Host } {
+    if owner == 0u64 {
+        return if orig_tok == 0u64 { .Ok(()) } else { .Err(WN_BAD_HANDLE) }
+    }
+    match NetRas2Host.validate_owner(owner) {
+        .Ok(cur) => if cur == orig_tok { .Ok(()) } else { .Err(WN_BAD_HANDLE) }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn revalidate_prop_targets(
+    st: Win32T3NetRas2State,
+    targets: [MprResolvedDisk],
+) -> Result<(), u32> {
+    for i in 0u64..targets.len() {
+        let key = targets[i].canonical_key
+        if st.mpr_active.get_view(key) is .Some(cur) {
+            if cur.generation != targets[i].generation { return .Err(WN_NOT_CONNECTED) }
+        } else if st.mpr_remembered.contains(key) {
+            return .Err(WN_CONNECTION_CLOSED)
+        } else {
+            return .Err(WN_NOT_CONNECTED)
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 1. mpr.dll #1: drive broadcast (mpr/broadcast615.rs)
+// ---------------------------------------------------------------------------
+
+pub fn mpr_broadcast_drive(
+    local_va: u64,
+    remove: i32,
+    luid: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if local_va == 0u64 || !accessible(local_va, 2u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return 0u64
+    }
+    let up = wupper(rd_u16(local_va))
+    if up < 65u16 || up > 90u16 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let idx = (up - 65u16).to_u32()
+    let _ = NetRas2Host.broadcast_device_change(idx, remove != 0i32, luid)
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. mpr.dll #4..#7: reconnect dialogs (mpr/reconnect614.rs)
+// ---------------------------------------------------------------------------
+
+priv fn mpr_read_reconnect_label(
+    ptr: u64,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if ptr == 0u64 { return .Ok("") }
+    let units = match read_term_wide_units(ptr, RECONNECT_LABEL_LIMIT) {
+        .Ok(u) => u
+        .Err(e) => return .Err(e)
+    }
+    let .Some(text) = units_to_str_strict(units.view_of()) else {
+        return .Err(ERR_INVALID_DATA)
+    }
+    .Ok(mpr_sanitize_dialog_text(text, RECONNECT_LABEL_LIMIT))
+}
+
+pub fn mpr_reconnect_profile(
+    st: Win32T3NetRas2State,
+    owner: u64,
+    local_va: u64,
+    remote_va: u64,
+    prov_va: u64,
+    code: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let orig_tok = match NetRas2Host.validate_owner(owner) {
+        .Ok(t) => t
+        .Err(e) => {
+            set_last_error(e)
+            return 0u64
+        }
+    }
+    let local = match mpr_read_reconnect_label(local_va) {
+        .Ok(s) => if s.is_empty() { "Network connection" } else { s }
+        .Err(e) => {
+            set_last_error(e)
+            return 0u64
+        }
+    }
+    let remote = match mpr_read_reconnect_label(remote_va) {
+        .Ok(s) => s
+        .Err(e) => {
+            set_last_error(e)
+            return 0u64
+        }
+    }
+    let prov = ""
+    let detail = ""
+    if code == 1208u32 {
+        let ext = mpr_get_last_ext_error(st)
+        prov = mpr_sanitize_dialog_text(ext.provider, 259u64)
+        detail = mpr_sanitize_dialog_text(ext.description, 259u64)
+    } else if code == WN_CANCEL {
+        match mpr_read_reconnect_label(prov_va) {
+            .Ok(s) => prov = s
+            .Err(e) => {
+                set_last_error(e)
+                return 0u64
+            }
+        }
+        detail = "The operation was canceled."
+    } else {
+        match mpr_read_reconnect_label(prov_va) {
+            .Ok(s) => prov = s
+            .Err(e) => {
+                set_last_error(e)
+                return 0u64
+            }
+        }
+        let .Some(msg) = NetRas2Host.system_message(code) else {
+            set_last_error(ERR_MR_MID_NOT_FOUND)
+            return 0u64
+        }
+        detail = msg
+    }
+    let text = "Could not reconnect $local to $remote.\r\n$prov: $detail"
+    if win32_rt_base.utf16_code_unit_len(text) >= RECONNECT_LABEL_LIMIT {
+        set_last_error(ERR_INSUFFICIENT_BUFFER)
+        return 0u64
+    }
+    if revalidate_owner_token(owner, orig_tok) is .Err(e) {
+        set_last_error(e)
+        return 0u64
+    }
+    let rc = NetRas2Host.show_warning_dialog(owner, "Restoring Network Connections", text)
+    if rc != 0u32 { set_last_error(rc) }
+    0u64
+}
+
+priv fn u64_abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn mpr_reconnect_run(
+    mut st: Win32T3NetRas2State,
+    owner: u64,
+    key: u64,
+    ready: u64,
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let orig_tok = match NetRas2Host.validate_owner(owner) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if NetRas2Host.check_event_modify(ready) is .Err(e) { return .Err(e) }
+    if !accessible(key, 8u64, true) || !accessible(key + 0x28u64, 4u64, true) {
+        return .Err(ERR_NOACCESS)
+    }
+    if !NetRas2Host.is_interactive() && !NetRas2Host.has_modal_driver() {
+        return .Err(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    let tid = effective_tid()
+    if st.mpr_reconnects.len() >= 64u64 { return .Err(ERR_BUSY) }
+    for other in st.mpr_reconnects.keys_view() {
+        if u64_abs_diff(other, key) < RECONNECT_PARAM_SIZE { return .Err(ERR_BUSY) }
+        if st.mpr_reconnects.get_view(other) is .Some(sess) {
+            if sess.tid == tid { return .Err(ERR_BUSY) }
+        }
+    }
+    st.mpr_reconnects.insert(key, MprReconnectSession {
+        key
+        tid
+        dlg_hwnd: 0u64
+        closed: false
+    })
+    let b = tmpl_new("Restoring Network Connections", 240u16, 72u16)
+    let cnt: u16 = 0u16
+    tmpl_add_control(mut b, mut cnt, CLASS_STATIC, RECONNECT_STATUS_ID, SS_NOPREFIX, 10u16, 10u16, 220u16, 32u16, "")
+    tmpl_add_control(mut b, mut cnt, CLASS_BUTTON, 2u16, WS_TABSTOP | BS_DEFPUSHBUTTON, 92u16, 48u16, 56u16, 15u16, "Cancel")
+    let tmpl = tmpl_finish(move b, cnt)
+    if revalidate_owner_token(owner, orig_tok) is .Err(e) {
+        let _ = st.mpr_reconnects.remove(key)
+        return .Err(e)
+    }
+    let res = NetRas2Host.run_reconnect_dialog(owner, tmpl.view_of(), key, ready)
+    let _ = st.mpr_reconnects.remove(key)
+    match res {
+        .Completed(code) => {
+            if code == WN_CANCEL {
+                if !accessible(key + 0x28u64, 4u64, true) { return .Err(ERR_NOACCESS) }
+                wr_u32(key + 0x28u64, WN_CANCEL)
+            }
+            .Ok(code)
+        }
+        .Cancelled => {
+            if !accessible(key + 0x28u64, 4u64, true) { return .Err(ERR_NOACCESS) }
+            wr_u32(key + 0x28u64, WN_CANCEL)
+            .Ok(WN_CANCEL)
+        }
+        .Error(e) => .Err(if e == 0u32 { ERR_GEN_FAILURE } else { e })
+    }
+}
+
+pub fn mpr_reconnect_show(
+    mut st: Win32T3NetRas2State,
+    owner: u64,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if params_va == 0u64 || !accessible(params_va, RECONNECT_PARAM_SIZE, false) {
+        return ERR_NOACCESS
+    }
+    let ready = rd_u64(params_va + 8u64)
+    let failed = rd_u64(params_va + 16u64)
+    let failed_ok = NetRas2Host.check_event_modify(failed).is_ok()
+    match mpr_reconnect_run(mut st, owner, params_va, ready) {
+        .Ok(r) => r
+        .Err(code) => {
+            if failed_ok {
+                let _ = NetRas2Host.set_event(failed)
+            }
+            set_last_error(code)
+            code
+        }
+    }
+}
+
+priv fn mpr_reconnect_session_hwnd(
+    st: Win32T3NetRas2State,
+    key: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if key == 0u64 { return .Err(ERR_INVALID_HANDLE) }
+    let .Some(sess) = st.mpr_reconnects.get_view(key) else { return .Err(ERR_INVALID_HANDLE) }
+    if sess.closed { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+    if !accessible(key, 8u64, false) { return .Err(ERR_NOACCESS) }
+    let hwnd = rd_u64(key)
+    if hwnd == 0u64 || !NetRas2Host.is_window(hwnd) { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+    if sess.dlg_hwnd != 0u64 && sess.dlg_hwnd != hwnd { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+    .Ok(hwnd)
+}
+
+pub fn mpr_reconnect_end(
+    st: Win32T3NetRas2State,
+    params_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match mpr_reconnect_session_hwnd(st, params_va) {
+        .Ok(hwnd) => { let _ = NetRas2Host.end_reconnect_dialog(hwnd, 0i64) }
+        .Err(code) => set_last_error(code)
+    }
+    0u64
+}
+
+pub fn mpr_reconnect_update(
+    st: Win32T3NetRas2State,
+    params_va: u64,
+    text_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match mpr_reconnect_session_hwnd(st, params_va) {
+        .Ok(hwnd) => { let _ = NetRas2Host.post_reconnect_update(hwnd, RECONNECT_UPDATE_MSG, text_va) }
+        .Err(code) => set_last_error(code)
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. WNetPropertyDialogA (mpr/property374.rs)
+// ---------------------------------------------------------------------------
+
+priv fn mpr_build_property_rows(prop_sel: u32, targets: [MprResolvedDisk]) -> Vec<str> {
+    let rows: Vec<str> = []
+    if prop_sel != WNPS_MULT {
+        if targets.len() > 0u64 {
+            let loc_disp = match targets[0u64].local_name {
+                .Some(s) => s.clone()
+                .None => "(None)"
+            }
+            rows.push(mpr_sanitize_dialog_text("Path:\t${targets[0u64].input_path}", MAX_DIALOG_STR_CCH))
+            rows.push(mpr_sanitize_dialog_text("Local Device:\t$loc_disp", MAX_DIALOG_STR_CCH))
+            rows.push(mpr_sanitize_dialog_text("Remote Share:\t${targets[0u64].remote_name}", MAX_DIALOG_STR_CCH))
+            rows.push(mpr_sanitize_dialog_text("Provider:\t${targets[0u64].provider}", MAX_DIALOG_STR_CCH))
+            rows.push("Resource Type:\tDisk")
+            rows.push("Status:\tConnected")
+            if !targets[0u64].comment.is_empty() {
+                rows.push(mpr_sanitize_dialog_text("Comment:\t${targets[0u64].comment}", MAX_DIALOG_STR_CCH))
+            }
+        }
+    } else {
+        let prov = if targets.len() > 0u64 { targets[0u64].provider.clone() } else { DEFAULT_PROVIDER_NAME }
+        rows.push("Selection:\t${targets.len()} network item(s)")
+        rows.push(mpr_sanitize_dialog_text("Provider:\t$prov", MAX_DIALOG_STR_CCH))
+        rows.push("Resource Type:\tDisk")
+        rows.push("Status:\tConnected")
+        for i in 0u64..targets.len() {
+            let loc_disp = match targets[i].local_name {
+                .Some(s) => s.clone()
+                .None => "UNC"
+            }
+            let num = i + 1u64
+            let line = "Item $num:\t${targets[i].input_path} -> ${targets[i].remote_name} ($loc_disp)"
+            rows.push(mpr_sanitize_dialog_text(line, MAX_DIALOG_STR_CCH))
+        }
+    }
+    move rows
+}
+
+priv fn mpr_build_property_template(caption: str, summary: str) -> Vec<u8> {
+    let b = tmpl_new(caption, 288u16, 172u16)
+    let cnt: u16 = 0u16
+    let lb_style = WS_TABSTOP | WS_GROUP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_USETABSTOPS
+    tmpl_add_control(mut b, mut cnt, CLASS_STATIC, 0x0401u16, SS_NOPREFIX, 10u16, 10u16, 268u16, 16u16, summary)
+    tmpl_add_control(mut b, mut cnt, CLASS_LISTBOX, 0x0402u16, lb_style, 10u16, 30u16, 268u16, 112u16, "")
+    tmpl_add_control(mut b, mut cnt, CLASS_BUTTON, 1u16, WS_TABSTOP | BS_DEFPUSHBUTTON, 164u16, 148u16, 54u16, 16u16, "OK")
+    tmpl_add_control(mut b, mut cnt, CLASS_BUTTON, 2u16, WS_TABSTOP, 224u16, 148u16, 54u16, 16u16, "Cancel")
+    tmpl_finish(move b, cnt)
+}
+
+pub fn mpr_property_dialog_a(
+    mut st: Win32T3NetRas2State,
+    owner: u64,
+    i_button: u32,
+    prop_sel: u32,
+    name_va: u64,
+    n_type: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let tid = effective_tid()
+    if !st.mpr_in_prop_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
+    let rc = mpr_property_dialog_inner(st, owner, i_button, prop_sel, name_va, n_type)
+    let _ = st.mpr_in_prop_dialog.remove(tid)
+    rc
+}
+
+priv fn mpr_property_dialog_inner(
+    st: Win32T3NetRas2State,
+    owner: u64,
+    i_button: u32,
+    prop_sel: u32,
+    name_va: u64,
+    n_type: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if n_type != WNTYPE_FILE { return mpr_finish(WN_NOT_SUPPORTED) }
+    let has_btn = match mpr_classify_property_button(prop_sel, i_button) {
+        .Ok(h) => h
+        .Err(e) => return mpr_finish(e)
+    }
+    let orig_tok = match NetRas2Host.validate_owner(owner) {
+        .Ok(t) => t
+        .Err(e) => return mpr_finish(e)
+    }
+    let raw_name = match mpr_read_guest_ansi_name(name_va) {
+        .Ok(n) => n
+        .Err(e) => return mpr_finish(e)
+    }
+    let targets = match mpr_resolve_property_targets(st, prop_sel, raw_name) {
+        .Ok(t) => t
+        .Err(e) => return mpr_finish(e)
+    }
+    if !has_btn { return mpr_finish(WN_NOT_SUPPORTED) }
+    if !NetRas2Host.is_interactive() && !NetRas2Host.has_modal_driver() {
+        return mpr_finish(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    let prov = if targets.len() > 0u64 { targets[0u64].provider.clone() } else { DEFAULT_PROVIDER_NAME }
+    let caption = if prop_sel == WNPS_FILE {
+        "Network File Properties"
+    } else if prop_sel == WNPS_DIR {
+        "Network Directory Properties"
+    } else {
+        "Network Selection Properties"
+    }
+    let summary_raw = if prop_sel == WNPS_FILE {
+        "Network File - $prov (Connected, Read-Only)"
+    } else if prop_sel == WNPS_DIR {
+        "Network Directory - $prov (Connected, Read-Only)"
+    } else {
+        "Network Selection (${targets.len()} items) - $prov (Connected, Read-Only)"
+    }
+    let summary = mpr_sanitize_dialog_text(summary_raw, MAX_DIALOG_STR_CCH)
+    let rows = mpr_build_property_rows(prop_sel, targets.view_of())
+    let tmpl = mpr_build_property_template(caption, summary)
+    let saved_err = get_last_error()
+    set_last_error(0u32)
+    let res = NetRas2Host.run_property_dialog(owner, tmpl.view_of(), rows.view_of())
+    if revalidate_owner_token(owner, orig_tok) is .Err(e) { return mpr_finish(e) }
+    match res {
+        .Cancelled => mpr_finish(WN_CANCEL)
+        .Error(e) => mpr_finish(if e == 0u32 { WN_NOT_SUPPORTED } else { e })
+        .Confirmed { .. } => {
+            if revalidate_prop_targets(st, targets.view_of()) is .Err(e) { return mpr_finish(e) }
+            set_last_error(saved_err)
+            WN_SUCCESS
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Connect / disconnect dialogs (mpr/dialog391.rs)
+// ---------------------------------------------------------------------------
+
+priv fn mpr_validate_dlg_res_type(kind: u32) -> Result<(), u32> {
+    if kind == RESOURCETYPE_DISK { .Ok(()) }
+    else if kind == RESOURCETYPE_PRINT { .Err(WN_NOT_SUPPORTED) }
+    else { .Err(WN_BAD_DEV_TYPE) }
+}
+
+priv fn mpr_has_control_char(s: str) -> bool {
+    for cp in s.chars() {
+        if is_unicode_control(cp) { return true }
+    }
+    false
+}
+
+priv fn mpr_validate_unc_disk_remote(raw: str) -> Result<str, u32> {
+    if raw.is_empty()
+        || mpr_has_control_char(raw)
+        || win32_rt_base.utf16_code_unit_len(raw) > MAX_DIALOG_STR_CCH
+    {
+        return .Err(WN_BAD_NETNAME)
+    }
+    let .Some(unc) = mpr_parse_unc(raw) else { return .Err(WN_BAD_NETNAME) }
+    if unc.share.is_none() || !mpr_suffix_within_root(unc.suffix) {
+        return .Err(WN_BAD_NETNAME)
+    }
+    .Ok(raw.clone())
+}
+
+priv fn mpr_read_opt_net_str(
+    ptr: u64,
+    wide: bool,
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if ptr == 0u64 { return .Ok(.None) }
+    match read_term_text(ptr, wide, DEFAULT_MAX_STR_LEN) {
+        .Ok(s) => .Ok(.Some(s))
+        .Err(c) => if c == ERR_INSUFFICIENT_BUFFER { .Err(WN_BAD_VALUE) } else { .Err(WN_BAD_POINTER) }
+    }
+}
+
+priv fn mpr_collect_free_drives(st: Win32T3NetRas2State, ro_remote: Option<str>) -> Vec<str> {
+    let drives: Vec<str> = Vec.with_capacity(23u64)
+    let letter: u8 = 68u8 // 'D'
+    while letter <= 90u8 {
+        let drive = mpr_drive_string(letter)
+        if !st.mpr_active.contains(drive) {
+            let blocked = false
+            if ro_remote is .Some(rem) {
+                if st.mpr_remembered.get_view(drive) is .Some(saved) {
+                    if !ascii_eq_ci(saved.remote_name, rem) { blocked = true }
+                }
+            }
+            if !blocked { drives.push(drive) }
+        }
+        letter += 1u8
+    }
+    move drives
+}
+
+priv struct MprDiscEntry {
+    pub local: str
+    pub generation: u64
+    pub label: str
+}
+
+priv fn mpr_collect_live_disk_drives(st: Win32T3NetRas2State) -> Vec<MprDiscEntry> {
+    let keys: Vec<str> = []
+    for k in st.mpr_active.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let entries: Vec<MprDiscEntry> = []
+    for k in keys.view_of() {
+        if st.mpr_active.get_view(k) is .Some(conn) {
+            if conn.resource_type != RESOURCETYPE_DISK { continue }
+            let .Some(loc_raw) = conn.local_name else { continue }
+            if !mpr_is_valid_drive(loc_raw) { continue }
+            let loc_copy = loc_raw.clone()
+            let local = mpr_canonical_key(loc_copy)
+            let label = mpr_sanitize_dialog_text("$local\t${conn.remote_name}", MAX_DIALOG_STR_CCH)
+            entries.push(MprDiscEntry { local, generation: conn.generation, label })
+        }
+    }
+    move entries
+}
+
+priv fn mpr_build_connect_template(initial_remote: str, ro_path: bool) -> Vec<u8> {
+    let b = tmpl_new("Map Network Drive", 288u16, 176u16)
+    let cnt: u16 = 0u16
+    let lb_style = WS_TABSTOP | WS_GROUP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_USETABSTOPS
+    let edit_style = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | if ro_path { ES_READONLY } else { 0u32 }
+    tmpl_add_control(mut b, mut cnt, CLASS_STATIC, 0x0403u16, SS_NOPREFIX, 10u16, 10u16, 268u16, 12u16, "Drive:")
+    tmpl_add_control(mut b, mut cnt, CLASS_LISTBOX, 0x0401u16, lb_style, 10u16, 24u16, 268u16, 84u16, "")
+    tmpl_add_control(mut b, mut cnt, CLASS_STATIC, 0x0404u16, SS_NOPREFIX, 10u16, 112u16, 268u16, 12u16, "Folder:")
+    tmpl_add_control(mut b, mut cnt, CLASS_EDIT, 0x0402u16, edit_style, 10u16, 126u16, 268u16, 16u16, initial_remote)
+    tmpl_add_control(mut b, mut cnt, CLASS_BUTTON, 1u16, WS_TABSTOP | BS_DEFPUSHBUTTON, 164u16, 150u16, 54u16, 16u16, "OK")
+    tmpl_add_control(mut b, mut cnt, CLASS_BUTTON, 2u16, WS_TABSTOP, 224u16, 150u16, 54u16, 16u16, "Cancel")
+    tmpl_finish(move b, cnt)
+}
+
+priv fn mpr_build_disconnect_template() -> Vec<u8> {
+    let b = tmpl_new("Disconnect Network Drives", 288u16, 172u16)
+    let cnt: u16 = 0u16
+    let lb_style = WS_TABSTOP | WS_GROUP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_USETABSTOPS
+    tmpl_add_control(mut b, mut cnt, CLASS_STATIC, 0x0403u16, SS_NOPREFIX, 10u16, 10u16, 268u16, 14u16, "Select a network drive to disconnect:")
+    tmpl_add_control(mut b, mut cnt, CLASS_LISTBOX, 0x0401u16, lb_style, 10u16, 28u16, 268u16, 114u16, "")
+    tmpl_add_control(mut b, mut cnt, CLASS_BUTTON, 1u16, WS_TABSTOP | BS_DEFPUSHBUTTON, 164u16, 148u16, 54u16, 16u16, "OK")
+    tmpl_add_control(mut b, mut cnt, CLASS_BUTTON, 2u16, WS_TABSTOP, 224u16, 148u16, 54u16, 16u16, "Cancel")
+    tmpl_finish(move b, cnt)
+}
+
+priv fn mpr_run_connect_dialog(
+    mut st: Win32T3NetRas2State,
+    owner: u64,
+    orig_tok: u64,
+    initial_remote: Option<str>,
+    ro_path: bool,
+    persist: bool,
+    dev_num_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let ro_opt: Option<str> = if ro_path {
+        match initial_remote { .Some(s) => .Some(s.clone()), .None => .None }
+    } else {
+        .None
+    }
+    let drives = mpr_collect_free_drives(st, ro_opt)
+    if drives.is_empty() { return mpr_finish(WN_NO_MORE_DEVICES) }
+    if !NetRas2Host.is_interactive() && !NetRas2Host.has_modal_driver() {
+        return mpr_finish(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    let init_str = match initial_remote { .Some(s) => s.clone(), .None => "" }
+    let tmpl = mpr_build_connect_template(init_str, ro_path)
+    let saved_err = get_last_error()
+    set_last_error(0u32)
+    let res = NetRas2Host.run_connect_dialog(owner, tmpl.view_of(), drives.view_of(), init_str, ro_path)
+    if revalidate_owner_token(owner, orig_tok) is .Err(e) { return mpr_finish(e) }
+    let (sel_idx, raw_remote) = match res {
+        .Cancelled => {
+            set_last_error(saved_err)
+            return DIALOG_CANCELLED
+        }
+        .Error(e) => return mpr_finish(if e == 0u32 { WN_NOT_SUPPORTED } else { e })
+        .Confirmed { selected_index, remote_text } => (selected_index.to_u64(), remote_text)
+    }
+    if sel_idx >= drives.len() { return mpr_finish(ERR_INVALID_DATA) }
+    if ro_path && raw_remote != init_str { return mpr_finish(ERR_INVALID_DATA) }
+    let remote = match mpr_validate_unc_disk_remote(raw_remote) {
+        .Ok(r) => r
+        .Err(e) => return mpr_finish(e)
+    }
+    let local = drives[sel_idx].clone()
+    let .Some(dev_pair) = mpr_local_device_number(local) else { return mpr_finish(ERR_INVALID_DATA) }
+    if dev_pair.1 != RESOURCETYPE_DISK { return mpr_finish(ERR_INVALID_DATA) }
+    if dev_num_va != 0u64 && !accessible(dev_num_va, 4u64, true) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let flags = if persist { CONNECT_UPDATE_PROFILE } else { CONNECT_TEMPORARY }
+    let gen = match mpr_notify_add(
+        mut st, owner, 0u32, RESOURCETYPE_DISK, 0u32, 0u32,
+        .Some(local.clone()), .Some(remote), .None, .None, .None, flags,
+    ) {
+        .Ok(triple) => triple.2
+        .Err(e) => return mpr_finish(e)
+    }
+    if revalidate_owner_token(owner, orig_tok) is .Err(e) { return mpr_finish(e) }
+    let still_same = false
+    if st.mpr_active.get_view(local) is .Some(c) {
+        if c.generation == gen { still_same = true }
+    }
+    if !still_same { return mpr_finish(WN_NOT_CONNECTED) }
+    if dev_num_va != 0u64 {
+        if !accessible(dev_num_va, 4u64, true) { return mpr_finish(WN_BAD_POINTER) }
+        wr_u32(dev_num_va, dev_pair.0)
+    }
+    set_last_error(saved_err)
+    WN_SUCCESS
+}
+
+pub fn mpr_dialog_connect(
+    mut st: Win32T3NetRas2State,
+    owner: u64,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let tid = effective_tid()
+    if !st.mpr_in_net_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
+    let rc = match mpr_validate_dlg_res_type(kind) {
+        .Err(e) => mpr_finish(e)
+        .Ok(()) => match NetRas2Host.validate_owner(owner) {
+            .Err(e) => mpr_finish(e)
+            .Ok(tok) => mpr_run_connect_dialog(mut st, owner, tok, .None, false, false, 0u64)
+        }
+    }
+    let _ = st.mpr_in_net_dialog.remove(tid)
+    rc
+}
+
+pub fn mpr_dialog_connect1(
+    mut st: Win32T3NetRas2State,
+    packet_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let tid = effective_tid()
+    if !st.mpr_in_net_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
+    let rc = mpr_dialog_connect1_inner(mut st, packet_va, wide)
+    let _ = st.mpr_in_net_dialog.remove(tid)
+    rc
+}
+
+priv fn mpr_dialog_connect1_inner(
+    mut st: Win32T3NetRas2State,
+    packet_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if packet_va == 0u64 || !accessible(packet_va, CONNECTDLGSTRUCT_SIZE, false) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    if rd_u32(packet_va).to_u64() != CONNECTDLGSTRUCT_SIZE { return mpr_finish(WN_BAD_VALUE) }
+    let dev_num_va = packet_va + 28u64
+    if !accessible(dev_num_va, 4u64, true) { return mpr_finish(WN_BAD_POINTER) }
+    let owner = rd_u64(packet_va + 8u64)
+    let nr_va = rd_u64(packet_va + 16u64)
+    let flags = rd_u32(packet_va + 24u64)
+    if (flags & ~CONNDLG_KNOWN_MASK) != 0u32 { return mpr_finish(WN_BAD_VALUE) }
+    if (flags & (CONNDLG_PERSIST | CONNDLG_NOT_PERSIST)) == (CONNDLG_PERSIST | CONNDLG_NOT_PERSIST) {
+        return mpr_finish(WN_BAD_VALUE)
+    }
+    if (flags & (CONNDLG_RO_PATH | CONNDLG_USE_MRU)) == (CONNDLG_RO_PATH | CONNDLG_USE_MRU) {
+        return mpr_finish(WN_BAD_VALUE)
+    }
+    if nr_va == 0u64 || !accessible(nr_va, MPR_NETRESOURCE_SIZE, false) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    if mpr_validate_dlg_res_type(rd_u32(nr_va + 4u64)) is .Err(e) { return mpr_finish(e) }
+    let init_rem = match mpr_read_opt_net_str(rd_u64(nr_va + 24u64), wide) {
+        .Ok(v) => v
+        .Err(e) => return mpr_finish(e)
+    }
+    let ro_path = (flags & CONNDLG_RO_PATH) != 0u32
+    let validated: Option<str> = match init_rem {
+        .Some(s) if !s.is_empty() => {
+            if ro_path {
+                match mpr_validate_unc_disk_remote(s) {
+                    .Ok(v) => .Some(v)
+                    .Err(e) => return mpr_finish(e)
+                }
+            } else {
+                let starts_ffff = s.len() >= 3u64
+                    && s.byte(0u64) == 0xEFu8
+                    && s.byte(1u64) == 0xBFu8
+                    && s.byte(2u64) == 0xBFu8
+                if mpr_has_control_char(s) || starts_ffff || win32_rt_base.utf16_code_unit_len(s) > MAX_DIALOG_STR_CCH {
+                    return mpr_finish(WN_BAD_VALUE)
+                }
+                .Some(s)
+            }
+        }
+        _ if ro_path => return mpr_finish(WN_BAD_VALUE)
+        _ => .None
+    }
+    let orig_tok = match NetRas2Host.validate_owner(owner) {
+        .Ok(t) => t
+        .Err(e) => return mpr_finish(e)
+    }
+    let persist = (flags & CONNDLG_PERSIST) != 0u32
+    mpr_run_connect_dialog(mut st, owner, orig_tok, validated, ro_path, persist, dev_num_va)
+}
+
+priv fn mpr_dialog_cancel_checked(
+    mut st: Win32T3NetRas2State,
+    local: str,
+    gen: u64,
+    flags: u32,
+    owner: u64,
+    orig_tok: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let key = mpr_canonical_key(local)
+    let rec_va: u64 = 0u64
+    let p_name: u64 = 0u64
+    let p_prov: u64 = 0u64
+    let pairs: Vec<(u64, u64)> = []
+    if !st.mpr_nps_cb_cancel.is_empty() {
+        rec_va = local_heap_alloc(mut st, 32u64, true)
+        if rec_va != 0u64 {
+            p_name = mpr_alloc_opt_ansi(mut st, .Some(local.clone()))
+            p_prov = mpr_alloc_opt_ansi(mut st, .Some(DEFAULT_PROVIDER_NAME))
+            wr_u32(rec_va, 32u32)
+            wr_u64(rec_va + 8u64, p_name)
+            wr_u64(rec_va + 16u64, p_prov)
+            wr_u32(rec_va + 24u64, flags)
+            wr_u32(rec_va + 28u64, 0u32)
+            pairs = mpr_notify_begin(mut st, 1u32, rec_va)
+        }
+    }
+    let rc = match revalidate_owner_token(owner, orig_tok) {
+        .Err(e) => e
+        .Ok(()) => {
+            let matches = false
+            if st.mpr_active.get_view(key) is .Some(conn) {
+                if conn.resource_type == RESOURCETYPE_DISK
+                    && conn.use_count == 1u32
+                    && conn.generation == gen
+                {
+                    matches = true
+                }
+            }
+            if matches { mpr_cancel_locked(mut st, key, flags) } else { WN_NOT_CONNECTED }
+        }
+    }
+    if rec_va != 0u64 {
+        mpr_notify_end(mut st, pairs.view_of(), rec_va, rc)
+        let _ = local_heap_free(mut st, p_name)
+        let _ = local_heap_free(mut st, p_prov)
+        let _ = local_heap_free(mut st, rec_va)
+    }
+    rc
+}
+
+pub fn mpr_dialog_disconnect(
+    mut st: Win32T3NetRas2State,
+    owner: u64,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let tid = effective_tid()
+    if !st.mpr_in_net_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
+    let rc = mpr_dialog_disconnect_inner(mut st, owner, kind)
+    let _ = st.mpr_in_net_dialog.remove(tid)
+    rc
+}
+
+priv fn mpr_dialog_disconnect_inner(
+    mut st: Win32T3NetRas2State,
+    owner: u64,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if mpr_validate_dlg_res_type(kind) is .Err(e) { return mpr_finish(e) }
+    let orig_tok = match NetRas2Host.validate_owner(owner) {
+        .Ok(t) => t
+        .Err(e) => return mpr_finish(e)
+    }
+    let entries = mpr_collect_live_disk_drives(st)
+    if entries.is_empty() { return mpr_finish(WN_NOT_CONNECTED) }
+    if !NetRas2Host.is_interactive() && !NetRas2Host.has_modal_driver() {
+        return mpr_finish(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+    }
+    let rows: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() { rows.push(entries[i].label.clone()) }
+    let tmpl = mpr_build_disconnect_template()
+    let saved_err = get_last_error()
+    set_last_error(0u32)
+    let res = NetRas2Host.run_disconnect_dialog(owner, tmpl.view_of(), rows.view_of())
+    if revalidate_owner_token(owner, orig_tok) is .Err(e) { return mpr_finish(e) }
+    let sel_idx = match res {
+        .Cancelled => {
+            set_last_error(saved_err)
+            return DIALOG_CANCELLED
+        }
+        .Error(e) => return mpr_finish(if e == 0u32 { WN_NOT_SUPPORTED } else { e })
+        .Confirmed { selected_index, .. } => selected_index.to_u64()
+    }
+    if sel_idx >= entries.len() { return mpr_finish(ERR_INVALID_DATA) }
+    let rc = mpr_dialog_cancel_checked(
+        mut st,
+        entries[sel_idx].local.clone(),
+        entries[sel_idx].generation,
+        CONNECT_UPDATE_PROFILE,
+        owner,
+        orig_tok,
+    )
+    if rc != WN_SUCCESS { return mpr_finish(rc) }
+    set_last_error(saved_err)
+    WN_SUCCESS
+}
+
+pub fn mpr_dialog_disconnect1(
+    mut st: Win32T3NetRas2State,
+    packet_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let tid = effective_tid()
+    if !st.mpr_in_net_dialog.insert(tid) { return mpr_finish(ERR_BUSY) }
+    let rc = mpr_dialog_disconnect1_inner(mut st, packet_va, wide)
+    let _ = st.mpr_in_net_dialog.remove(tid)
+    rc
+}
+
+priv fn mpr_dialog_disconnect1_inner(
+    mut st: Win32T3NetRas2State,
+    packet_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if packet_va == 0u64 || !accessible(packet_va, DISCDLGSTRUCT_SIZE, false) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let flags = rd_u32(packet_va + 32u64)
+    if rd_u32(packet_va).to_u64() != DISCDLGSTRUCT_SIZE
+        || (flags & ~(CONNECT_UPDATE_PROFILE | DISC_NO_FORCE)) != 0u32
+    {
+        return mpr_finish(WN_BAD_VALUE)
+    }
+    let owner = rd_u64(packet_va + 8u64)
+    let orig_tok = match NetRas2Host.validate_owner(owner) {
+        .Ok(t) => t
+        .Err(e) => return mpr_finish(e)
+    }
+    let local_va = rd_u64(packet_va + 16u64)
+    let remote_va = rd_u64(packet_va + 24u64)
+    let target = match mpr_read_opt_net_str(if local_va != 0u64 { local_va } else { remote_va }, wide) {
+        .Ok(.Some(name)) => name
+        .Ok(.None) => return mpr_finish(WN_BAD_VALUE)
+        .Err(e) => return mpr_finish(e)
+    }
+    if local_va != 0u64 {
+        if !mpr_is_valid_drive(target) { return mpr_finish(WN_BAD_LOCALNAME) }
+    } else if (flags & CONNECT_UPDATE_PROFILE) != 0u32 {
+        return mpr_finish(WN_BAD_VALUE)
+    } else if mpr_validate_unc_disk_remote(target).is_err() {
+        return mpr_finish(WN_BAD_NETNAME)
+    }
+    let key = mpr_canonical_key(target)
+    let .Some(conn) = st.mpr_active.get_view(key) else { return mpr_finish(WN_NOT_CONNECTED) }
+    if conn.resource_type != RESOURCETYPE_DISK || conn.use_count != 1u32 {
+        return mpr_finish(WN_NOT_SUPPORTED)
+    }
+    let gen = conn.generation
+    mpr_finish(mpr_dialog_cancel_checked(mut st, target, gen, flags & CONNECT_UPDATE_PROFILE, owner, orig_tok))
+}

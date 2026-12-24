@@ -1,0 +1,790 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{dhcpcsvc6,fwpuclnt,icmp,mpr,ndfapi,
+// netutils,tapi32,wsnmp32}.rs and crates/win32-rt/src/misc/mpr/*.rs
+// (Wine 11.23 / 12.0-rc2; Copyright the Wine project authors).
+
+/// Core slot `0xA5` dispatch band constants, `Win64Args`, uniform descriptor
+/// types, per-subsystem record structs, and caller-owned `Win32T3NetRas2State`
+/// with idempotent `.destroy()` / `.destroy_with_host()`.
+namespace win32_t3_net_ras_2
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Reserved 16 MiB synthetic dispatch band (Wave W5 slot `0xA5`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A500_0000u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0xA5` band.
+pub const BAND_END: u64 = 0xFFFF_4000_A600_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Total local concrete `.FnPtr` slots (`514` named + `7` ordinal-only `mpr.dll`).
+pub const EXPORT_COUNT: u64 = 521u64
+/// Named local `.FnPtr` slots.
+pub const NAMED_EXPORT_COUNT: u64 = 514u64
+/// Ordinal-only `-noname` local `.FnPtr` slots (`mpr.dll` `#1,#4..#9`).
+pub const ORDINAL_ONLY_COUNT: u64 = 7u64
+/// Total `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Named `.Forward` exports (`8` `icmp.dll` + `13` `netutils.dll`).
+pub const NAMED_FORWARD_COUNT: u64 = 21u64
+/// Ordinal `.Forward` exports (`2` `mpr.dll` `#15`/`#16` -> `win32-system-misc`).
+pub const ORDINAL_FORWARD_COUNT: u64 = 2u64
+/// Total `.Forward` exports (`21` named + `2` ordinal).
+pub const FORWARD_COUNT: u64 = NAMED_FORWARD_COUNT + ORDINAL_FORWARD_COUNT
+/// Total fixed-ordinal `.FnPtr` bindings (`7` ordinal-only + `9` `mpr.dll` + `48` `wsnmp32.dll`).
+pub const LOCAL_ORDINAL_COUNT: u64 = 64u64
+/// Total fixed PE32+ ordinals (`64` local + `2` ordinal-forwarders).
+pub const ORDINAL_EXPORT_COUNT: u64 = LOCAL_ORDINAL_COUNT + ORDINAL_FORWARD_COUNT
+
+/// Exclusive upper bound of populated public export tokens (`0xFFFF_4000_A500_2090`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Offset from `HostCall` `rsp` to the 5th Win64 argument (`index == 4`).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+priv const INITIAL_HEAP_BYTES: u64 = 64u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Public errors and descriptor structs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    Heap(win32_rt_base.HeapError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub is_forward: bool
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: u16
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// 128-bit Windows GUID stored as two little-endian `u64` words.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub fn Guid.is_zero(g: Guid) -> bool {
+    g.lo == 0u64 && g.hi == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Win64 ABI argument snapshot (GPRs + HostCall stack)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp != 0u64 && rsp <= std.u64.MAX - 8u64 { rsp + 8u64 } else { 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    Win64Args.from_callee_entry(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        rsp,
+    )
+}
+
+pub fn Win64Args.try_arg(
+    a: Win64Args,
+    index: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match index {
+        0u64 => .Some(a.rcx)
+        1u64 => .Some(a.rdx)
+        2u64 => .Some(a.r8)
+        3u64 => .Some(a.r9)
+        _ => {
+            if a.rsp == 0u64 { return .None }
+            let .Some(slot) = checked_mul64(index - 4u64, 8u64) else { return .None }
+            let .Some(off) = checked_add64(WIN64_STACK_ARG_OFFSET, slot) else { return .None }
+            let .Some(va) = checked_add64(a.rsp, off) else { return .None }
+            if !accessible(va, 8u64, false) { return .None }
+            .Some(rd_u64(va))
+        }
+    }
+}
+
+pub fn Win64Args.arg(
+    a: Win64Args,
+    index: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    a.try_arg(index) ?? 0u64
+}
+
+pub fn Win64Args.u32_at(
+    a: Win64Args,
+    index: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_at(
+    a: Win64Args,
+    index: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16_at(
+    a: Win64Args,
+    index: u64,
+) -> u16 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.u8_at(
+    a: Win64Args,
+    index: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    low_u8(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Per-subsystem state records (dense `u32` IDs; zero top-byte handle tags)
+// ---------------------------------------------------------------------------
+
+// --- fwpuclnt ---
+@derive(Eq, Show)
+pub struct WfpSubLayer {
+    pub key: Guid
+    pub name: str
+    pub description: str
+    pub flags: u32
+    pub weight: u16
+}
+
+@derive(Eq, Show)
+pub struct WfpProvider {
+    pub key: Guid
+    pub name: str
+    pub description: str
+    pub flags: u32
+    pub service_name: str
+}
+
+@derive(Eq, Show)
+pub struct WfpCallout {
+    pub key: Guid
+    pub id: u32
+    pub name: str
+    pub description: str
+    pub flags: u32
+    pub applicable_layer: Guid
+}
+
+@derive(Eq, Show)
+pub struct WfpFilter {
+    pub key: Guid
+    pub id: u64
+    pub name: str
+    pub description: str
+    pub flags: u32
+    pub layer_key: Guid
+    pub sub_layer_key: Guid
+    pub action_type: u32
+    pub raw_context: u64
+}
+
+pub struct WfpEngine {
+    pub in_txn: bool
+    pub options: Map<u32, (u32, u64)>
+}
+
+pub struct WfpFilterEnum {
+    pub engine: u32
+    pub items: Vec<WfpFilter>
+    pub pos: u64
+}
+
+pub struct WfpSubLayerEnum {
+    pub engine: u32
+    pub items: Vec<WfpSubLayer>
+    pub pos: u64
+}
+
+pub struct WfpProviderEnum {
+    pub engine: u32
+    pub items: Vec<WfpProvider>
+    pub pos: u64
+}
+
+pub struct WfpCalloutEnum {
+    pub engine: u32
+    pub items: Vec<WfpCallout>
+    pub pos: u64
+}
+
+// --- ndfapi ---
+@derive(Eq, Show)
+pub struct NdfIncident {
+    pub kind: str
+    pub target: str
+    pub cancelled: bool
+}
+
+// --- wsnmp32 ---
+@derive(Eq, Show)
+pub struct SnmpStoredValue {
+    pub syntax: u32
+    pub raw: [u8; 16]
+    pub bytes: Vec<u8>
+    pub oids: Vec<u32>
+}
+
+@derive(Eq, Show)
+pub struct SnmpEntity {
+    pub session: u32
+    pub addr: str
+    pub port: u32
+    pub timeout: u32
+    pub retry: u32
+}
+
+@derive(Eq, Show)
+pub struct SnmpContext {
+    pub session: u32
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct SnmpVbl {
+    pub session: u32
+    pub items: Vec<(Vec<u32>, SnmpStoredValue)>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SnmpPdu {
+    pub session: u32
+    pub pdu_type: i32
+    pub request_id: i32
+    pub error_status: i32
+    pub error_index: i32
+    pub vbl: u32
+}
+
+// --- tapi32 ---
+@derive(Copy, Default, Eq, Show)
+pub struct TapiLineMessage {
+    pub h_device: u32 = 0u32
+    pub message_id: u32 = 0u32
+    pub callback_instance: u64 = 0u64
+    pub param1: u64 = 0u64
+    pub param2: u64 = 0u64
+    pub param3: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct TapiLineApp {
+    pub app_name: str
+    pub api_version: u32
+    pub event_handle: u64
+    pub messages: Vec<TapiLineMessage>
+    pub msg_head: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct TapiLine {
+    pub app_handle: u32
+    pub callback_instance: u64
+    pub media_modes: u32
+    pub line_states: u32
+    pub addr_states: u32
+}
+
+@derive(Eq, Show)
+pub struct TapiCall {
+    pub line_handle: u32
+    pub dest_address: str
+    pub state: u32
+    pub privilege: u32
+    pub app_specific: u32
+    pub media_mode: u32
+}
+
+@derive(Eq, Show)
+pub struct TapiPhoneApp {
+    pub app_name: str
+    pub api_version: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct TapiPhone {
+    pub app_handle: u32
+}
+
+@derive(Eq, Show)
+pub struct TapiLocation {
+    pub id: u32
+    pub name: str
+    pub country_code: u32
+    pub area_code: str
+    pub local_access: str
+    pub ld_access: str
+    pub cancel_cw: str
+}
+
+// --- mpr ---
+@derive(Eq, Show)
+pub struct MprConnection {
+    pub generation: u64
+    pub local_name: Option<str>
+    pub remote_name: str
+    pub comment: str
+    pub provider: str
+    pub user_name: Option<str>
+    pub resource_type: u32
+    pub use_count: u32
+}
+
+@derive(Eq, Show)
+pub struct MprResourceItem {
+    pub scope: u32
+    pub res_type: u32
+    pub display_type: u32
+    pub usage: u32
+    pub local_name: Option<str>
+    pub remote_name: Option<str>
+    pub comment: Option<str>
+    pub provider: Option<str>
+}
+
+pub struct MprEnumState {
+    pub items: Vec<MprResourceItem>
+    pub cursor: u64
+}
+
+@derive(Default, Eq, Show)
+pub struct MprExtendedError {
+    pub code: u32 = 0u32
+    pub description: str = ""
+    pub provider: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct MprActiveNps {
+    pub callback: u64
+    pub info_va: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct MprReconnectSession {
+    pub key: u64
+    pub tid: u32
+    pub dlg_hwnd: u64
+    pub closed: bool
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned aggregate state
+// ---------------------------------------------------------------------------
+
+/// Caller-owned state container for all 8 DLLs in `win32_t3_net_ras_2`.
+/// Zero process-global state and zero new TLS slots; per-thread state
+/// (`mpr_last_errors`, `mpr_active_nps`, `mpr_in_net_dialog`, `mpr_in_prop_dialog`)
+/// is keyed by `effective_tid()`.
+pub struct Win32T3NetRas2State {
+    pub destroyed: bool
+    pub heap: win32_rt_base.GuestHeap
+    pub local_ptrs: Set<u64>
+    pub guid_counter: u64
+
+    // dhcpcsvc6
+    pub dhcp_init_count: u32
+    pub dhcp_tracing: bool
+    pub dhcp_user_classes: Map<str, Vec<u8>>
+    pub dhcp_enabled_adapters: Map<str, bool>
+
+    // fwpuclnt
+    pub wfp_next_handle: u32
+    pub wfp_next_filter_id: u64
+    pub wfp_next_callout_id: u32
+    pub wfp_engines: Map<u32, WfpEngine>
+    pub wfp_sublayers: Vec<WfpSubLayer>
+    pub wfp_providers: Vec<WfpProvider>
+    pub wfp_callouts: Vec<WfpCallout>
+    pub wfp_filters: Vec<WfpFilter>
+    pub wfp_filter_enums: Map<u32, WfpFilterEnum>
+    pub wfp_sublayer_enums: Map<u32, WfpSubLayerEnum>
+    pub wfp_provider_enums: Map<u32, WfpProviderEnum>
+    pub wfp_callout_enums: Map<u32, WfpCalloutEnum>
+    pub wfp_empty_enums: Map<u32, u32>
+    pub wfp_subscriptions: Map<u32, u32>
+
+    // ndfapi
+    pub ndf_next_handle: u32
+    pub ndf_incidents: Map<u32, NdfIncident>
+
+    // wsnmp32
+    pub snmp_next_handle: u32
+    pub snmp_init_count: u32
+    pub snmp_translate_mode: u32
+    pub snmp_retransmit_mode: u32
+    pub snmp_last_global_error: u32
+    pub snmp_sessions: Map<u32, u32>
+    pub snmp_entities: Map<u32, SnmpEntity>
+    pub snmp_contexts: Map<u32, SnmpContext>
+    pub snmp_vbls: Map<u32, SnmpVbl>
+    pub snmp_pdus: Map<u32, SnmpPdu>
+
+    // tapi32
+    pub tapi_next_handle: u32
+    pub tapi_next_req_id: i32
+    pub tapi_line_apps: Map<u32, TapiLineApp>
+    pub tapi_lines: Map<u32, TapiLine>
+    pub tapi_calls: Map<u32, TapiCall>
+    pub tapi_phone_apps: Map<u32, TapiPhoneApp>
+    pub tapi_phones: Map<u32, TapiPhone>
+    pub tapi_locations: Vec<TapiLocation>
+    pub tapi_current_location_id: u32
+
+    // mpr
+    pub mpr_next_gen: u64
+    pub mpr_next_enum: u32
+    pub mpr_active: Map<str, MprConnection>
+    pub mpr_remembered: Map<str, MprConnection>
+    pub mpr_enums: Map<u32, MprEnumState>
+    pub mpr_last_errors: Map<u32, MprExtendedError>
+    pub mpr_pw_cache: Vec<Vec<u8>>
+    pub mpr_pwd_status: Map<str, u32>
+    pub mpr_nps_cb_add: Vec<u64>
+    pub mpr_nps_cb_cancel: Vec<u64>
+    pub mpr_nps_cb_perf: Vec<u64>
+    pub mpr_active_nps: Map<u32, Vec<MprActiveNps>>
+    pub mpr_in_net_dialog: Set<u32>
+    pub mpr_in_prop_dialog: Set<u32>
+    pub mpr_reconnects: Map<u64, MprReconnectSession>
+    pub mpr_provider_name_va: u64
+    pub mpr_section_name_va: u64
+}
+
+pub fn Win32T3NetRas2State.new() -> Win32T3NetRas2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, INITIAL_HEAP_BYTES, 0u64)?
+    } catch {
+        e => fail .Heap(e)
+    }
+    let default_loc = TapiLocation {
+        id: 1u32
+        name: "Default Location"
+        country_code: 1u32
+        area_code: "212"
+        local_access: ""
+        ld_access: "1"
+        cancel_cw: "*70,"
+    }
+    Win32T3NetRas2State {
+        destroyed: false
+        heap: move heap
+        local_ptrs: Set.new()
+        guid_counter: 1u64
+
+        dhcp_init_count: 0u32
+        dhcp_tracing: false
+        dhcp_user_classes: Map.new()
+        dhcp_enabled_adapters: Map.new()
+
+        wfp_next_handle: 0x0001_0001u32
+        wfp_next_filter_id: 1u64
+        wfp_next_callout_id: 1u32
+        wfp_engines: Map.new()
+        wfp_sublayers: []
+        wfp_providers: []
+        wfp_callouts: []
+        wfp_filters: []
+        wfp_filter_enums: Map.new()
+        wfp_sublayer_enums: Map.new()
+        wfp_provider_enums: Map.new()
+        wfp_callout_enums: Map.new()
+        wfp_empty_enums: Map.new()
+        wfp_subscriptions: Map.new()
+
+        ndf_next_handle: 0x0002_0001u32
+        ndf_incidents: Map.new()
+
+        snmp_next_handle: 0x0003_0001u32
+        snmp_init_count: 0u32
+        snmp_translate_mode: 1u32 // SNMPAPI_UNTRANSLATED_V1
+        snmp_retransmit_mode: 1u32 // SNMPAPI_ON
+        snmp_last_global_error: 0u32
+        snmp_sessions: Map.new()
+        snmp_entities: Map.new()
+        snmp_contexts: Map.new()
+        snmp_vbls: Map.new()
+        snmp_pdus: Map.new()
+
+        tapi_next_handle: 0x0000_1000u32
+        tapi_next_req_id: 1i32
+        tapi_line_apps: Map.new()
+        tapi_lines: Map.new()
+        tapi_calls: Map.new()
+        tapi_phone_apps: Map.new()
+        tapi_phones: Map.new()
+        tapi_locations: [default_loc]
+        tapi_current_location_id: 1u32
+
+        mpr_next_gen: 1u64
+        mpr_next_enum: 0x0004_0001u32
+        mpr_active: Map.new()
+        mpr_remembered: Map.new()
+        mpr_enums: Map.new()
+        mpr_last_errors: Map.new()
+        mpr_pw_cache: []
+        mpr_pwd_status: Map.new()
+        mpr_nps_cb_add: []
+        mpr_nps_cb_cancel: []
+        mpr_nps_cb_perf: []
+        mpr_active_nps: Map.new()
+        mpr_in_net_dialog: Set.new()
+        mpr_in_prop_dialog: Set.new()
+        mpr_reconnects: Map.new()
+        mpr_provider_name_va: 0u64
+        mpr_section_name_va: 0u64
+    }
+}
+
+/// Convenience alias matching the uniform package contract.
+pub fn new() -> Win32T3NetRas2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    Win32T3NetRas2State.new()?
+}
+
+pub fn Win32T3NetRas2State.is_destroyed(st: Win32T3NetRas2State) -> bool {
+    st.destroyed
+}
+
+/// Idempotently destroy `st`, closing any host-owned TAPI event handles,
+/// scrubbing cached password bytes, and freeing the owned `GuestHeap`.
+pub fn Win32T3NetRas2State.destroy_with_host(
+    mut st: Win32T3NetRas2State,
+) needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if st.destroyed { return }
+    let app_keys: Vec<u32> = []
+    for k in st.tapi_line_apps.keys_view() {
+        app_keys.push(k)
+    }
+    for k in app_keys.view_of() {
+        if st.tapi_line_apps.get_view(k) is .Some(app) {
+            if app.event_handle != 0u64 {
+                let _ = NetRas2Host.close_handle(app.event_handle)
+            }
+        }
+    }
+    while st.mpr_pw_cache.len() > 0u64 {
+        let .Ok(entry) = try st.mpr_pw_cache.pop() else { break }
+        scrub_vec_u8(mut entry)
+    }
+    st.dhcp_init_count = 0u32
+    st.dhcp_tracing = false
+    st.dhcp_user_classes.clear()
+    st.dhcp_enabled_adapters.clear()
+    st.wfp_engines.clear()
+    st.wfp_sublayers.clear()
+    st.wfp_providers.clear()
+    st.wfp_callouts.clear()
+    st.wfp_filters.clear()
+    st.wfp_filter_enums.clear()
+    st.wfp_sublayer_enums.clear()
+    st.wfp_provider_enums.clear()
+    st.wfp_callout_enums.clear()
+    st.wfp_empty_enums.clear()
+    st.wfp_subscriptions.clear()
+    st.ndf_incidents.clear()
+    st.snmp_init_count = 0u32
+    st.snmp_sessions.clear()
+    st.snmp_entities.clear()
+    st.snmp_contexts.clear()
+    st.snmp_vbls.clear()
+    st.snmp_pdus.clear()
+    st.tapi_line_apps.clear()
+    st.tapi_lines.clear()
+    st.tapi_calls.clear()
+    st.tapi_phone_apps.clear()
+    st.tapi_phones.clear()
+    st.tapi_locations.clear()
+    st.mpr_active.clear()
+    st.mpr_remembered.clear()
+    st.mpr_enums.clear()
+    st.mpr_last_errors.clear()
+    st.mpr_pwd_status.clear()
+    st.mpr_nps_cb_add.clear()
+    st.mpr_nps_cb_cancel.clear()
+    st.mpr_nps_cb_perf.clear()
+    st.mpr_active_nps.clear()
+    st.mpr_in_net_dialog.clear()
+    st.mpr_in_prop_dialog.clear()
+    st.mpr_reconnects.clear()
+    st.mpr_provider_name_va = 0u64
+    st.mpr_section_name_va = 0u64
+    st.local_ptrs.clear()
+    let _ = (try st.heap.destroy()).is_ok()
+    st.destroyed = true
+}
+
+/// Idempotently destroy `st` under `NetRas2Host.Unavailable`.
+pub fn Win32T3NetRas2State.destroy(
+    mut st: Win32T3NetRas2State,
+) needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas2Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Heap helpers (host process heap first, state-owned GuestHeap fallback)
+// ---------------------------------------------------------------------------
+
+pub fn local_heap_alloc(
+    mut st: Win32T3NetRas2State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    let flags = if zero { 0x8u32 } else { 0u32 }
+    let .Ok(va) = (try st.heap.alloc(flags, sz)) else { return 0u64 }
+    let _ = st.local_ptrs.insert(va)
+    va
+}
+
+pub fn local_heap_free(
+    mut st: Win32T3NetRas2State,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ptr == 0u64 || !st.local_ptrs.contains(ptr) { return false }
+    let ok = (try st.heap.free(ptr)).is_ok()
+    if ok {
+        let _ = st.local_ptrs.remove(ptr)
+    }
+    ok
+}
+
+pub fn alloc_mem(
+    mut st: Win32T3NetRas2State,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if st.destroyed { return 0u64 }
+    let hp = NetRas2Host.heap_alloc(bytes, zero)
+    if hp != 0u64 { return hp }
+    local_heap_alloc(mut st, bytes, zero)
+}
+
+pub fn realloc_mem(
+    mut st: Win32T3NetRas2State,
+    ptr: u64,
+    bytes: u64,
+    zero: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if st.destroyed { return 0u64 }
+    if ptr == 0u64 { return alloc_mem(mut st, bytes, zero) }
+    if st.local_ptrs.contains(ptr) {
+        let sz = if bytes == 0u64 { 1u64 } else { bytes }
+        let flags = if zero { 0x8u32 } else { 0u32 }
+        let .Ok(np) = (try st.heap.realloc(flags, ptr, sz)) else { return 0u64 }
+        if np != ptr {
+            let _ = st.local_ptrs.remove(ptr)
+            let _ = st.local_ptrs.insert(np)
+        }
+        return np
+    }
+    NetRas2Host.heap_realloc(ptr, bytes, zero)
+}
+
+pub fn free_mem(
+    mut st: Win32T3NetRas2State,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if st.destroyed || ptr == 0u64 { return false }
+    if st.local_ptrs.contains(ptr) {
+        return local_heap_free(mut st, ptr)
+    }
+    NetRas2Host.heap_free(ptr)
+}
+
+/// Generate a deterministic non-zero v4-shaped GUID scoped to `st` (used when
+/// WFP `Fwpm*Add0` receives `GUID_NULL`; no cryptographic RNG dependency).
+pub fn next_local_guid(mut st: Win32T3NetRas2State) -> Guid {
+    let n = st.guid_counter
+    st.guid_counter = wrapping_add64(n, 1u64)
+    let h1 = wrapping_mul64(n ^ 0x9E37_79B9_7F4A_7C15u64, 0xBF58_476D_1CE4_E5B9u64)
+    let h2 = wrapping_mul64(h1 ^ 0x94D0_49BB_1331_11EBu64, 0x2545_F491_4F6C_DD1Du64)
+    let lo = (h1 & 0x0FFF_FFFF_FFFF_FFFFu64) | 0x4000_0000_0000_0000u64
+    let hi = (h2 & 0xFFFF_FFFF_FFFF_FF3Fu64) | 0x0000_0000_0000_0080u64
+    Guid { lo, hi }
+}
+
+pub fn next_mpr_gen(mut st: Win32T3NetRas2State) -> u64 {
+    let g = st.mpr_next_gen
+    st.mpr_next_gen = wrapping_add64(g, 1u64)
+    if st.mpr_next_gen == 0u64 { st.mpr_next_gen = 1u64 }
+    g
+}
+
+pub fn alloc_u32_id(mut cur: u32, floor: u32) -> u32 {
+    let id = cur
+    let nxt = wrapping_add32(cur, 1u32)
+    cur = if nxt < floor || nxt == 0u32 { floor } else { nxt }
+    id
+}
+
+pub fn alloc_u32_id_step4(mut cur: u32, floor: u32) -> u32 {
+    let id = cur
+    let nxt = wrapping_add32(cur, 4u32)
+    cur = if nxt < floor || nxt == 0u32 { floor } else { nxt }
+    id
+}

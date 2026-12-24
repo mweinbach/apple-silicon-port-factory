@@ -1,0 +1,1358 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mpr.rs (Ported from Wine 11.23 /
+// 12.0-rc2 dlls/mpr/{mpr.spec,netspi.h,nps.c,wnet.c,tests/mpr.c} and
+// dlls/user.exe16/network.c; Copyright 1995 Martin von Loewis,
+// 1999 Ulrich Weigand, 2004 Mike McCormack for CodeWeavers Inc.,
+// 2004 Juan Lang, 2007 Maarten Lankhorst, 2012 Andrew Eikum for CodeWeavers,
+// 2016-2018 Pierre Schweitzer).
+
+/// Core `mpr.dll` (Multiple Provider Router / WNet / NPS / heap helpers)
+/// exports and `dispatch_mpr` (`85` slots: `78` named + `7` ordinal-only
+/// `#1, #4..#9`).
+///
+/// The 13 concrete `mpr.dll` exports already registered by `win32-system-misc`
+/// (`WNetAddConnection2{A,W}`, `WNetCancelConnection2{A,W}`, `WNetCloseEnum`,
+/// `WNetGetConnection{A,W}`, `WNetGetUniversalName{A,W}`, `WNetGetUser{A,W}`,
+/// `WNetOpenEnum{A,W}`) are skipped here (`0` overlap); fixed ordinals `#15`
+/// and `#16` are registered as `.Forward` entries to `WNetAddConnection2{A,W}`.
+namespace win32_t3_net_ras_2
+
+// ---------------------------------------------------------------------------
+// Constants (winnetwk.h / npapi.h)
+// ---------------------------------------------------------------------------
+
+pub const WNNC_NET_NONE: u32 = 0x0000_0000u32
+pub const WNNC_NET_MSNET: u32 = 0x0001_0000u32
+pub const WNNC_NET_LANMAN: u32 = 0x0002_0000u32
+
+pub const RESOURCE_CONNECTED: u32 = 0x0000_0001u32
+pub const RESOURCE_GLOBALNET: u32 = 0x0000_0002u32
+pub const RESOURCE_REMEMBERED: u32 = 0x0000_0003u32
+pub const RESOURCE_RECENT: u32 = 0x0000_0004u32
+pub const RESOURCE_CONTEXT: u32 = 0x0000_0005u32
+
+pub const RESOURCETYPE_ANY: u32 = 0x0000_0000u32
+pub const RESOURCETYPE_DISK: u32 = 0x0000_0001u32
+pub const RESOURCETYPE_PRINT: u32 = 0x0000_0002u32
+pub const RESOURCETYPE_UNKNOWN: u32 = 0xFFFF_FFFFu32
+
+pub const RESOURCEUSAGE_CONNECTABLE: u32 = 0x0000_0001u32
+pub const RESOURCEUSAGE_CONTAINER: u32 = 0x0000_0002u32
+pub const RESOURCEUSAGE_ATTACHED: u32 = 0x0000_0010u32
+
+pub const RESOURCEDISPLAYTYPE_GENERIC: u32 = 0x0000_0000u32
+pub const RESOURCEDISPLAYTYPE_SERVER: u32 = 0x0000_0002u32
+pub const RESOURCEDISPLAYTYPE_SHARE: u32 = 0x0000_0003u32
+pub const RESOURCEDISPLAYTYPE_NETWORK: u32 = 0x0000_0006u32
+pub const RESOURCEDISPLAYTYPE_ROOT: u32 = 0x0000_0007u32
+
+pub const CONNECT_UPDATE_PROFILE: u32 = 0x0000_0001u32
+pub const CONNECT_TEMPORARY: u32 = 0x0000_0004u32
+pub const CONNECT_INTERACTIVE: u32 = 0x0000_0008u32
+pub const CONNECT_REDIRECT: u32 = 0x0000_0080u32
+pub const CONNECT_LOCALDRIVE: u32 = 0x0000_0100u32
+
+pub const WNCON_FORNETCARD: u32 = 0x0000_0001u32
+
+pub const WNNC_SPEC_VERSION: u32 = 0x0000_0001u32
+pub const WNNC_SPEC_VERSION51: u32 = 0x0005_0001u32
+pub const WNNC_NET_TYPE: u32 = 0x0000_0002u32
+pub const WNNC_DRIVER_VERSION: u32 = 0x0000_0003u32
+pub const WNNC_USER: u32 = 0x0000_0004u32
+pub const WNNC_USR_GETUSER: u32 = 0x0000_0001u32
+pub const WNNC_CONNECTION: u32 = 0x0000_0006u32
+pub const WNNC_CON_ADDCONNECTION: u32 = 0x0000_0001u32
+pub const WNNC_CON_CANCELCONNECTION: u32 = 0x0000_0002u32
+pub const WNNC_CON_GETCONNECTIONS: u32 = 0x0000_0004u32
+pub const WNNC_CON_ADDCONNECTION3: u32 = 0x0000_0008u32
+pub const WNNC_CON_GETPERFORMANCE: u32 = 0x0000_0040u32
+pub const WNNC_DIALOG: u32 = 0x0000_0008u32
+pub const WNNC_DLG_PROPERTYDIALOG: u32 = 0x0000_0020u32
+pub const WNNC_DLG_GETRESOURCEPARENT: u32 = 0x0000_0200u32
+pub const WNNC_DLG_GETRESOURCEINFORMATION: u32 = 0x0000_0800u32
+pub const WNNC_ADMIN: u32 = 0x0000_0009u32
+pub const WNNC_ADM_GETDIRECTORYTYPE: u32 = 0x0000_0001u32
+pub const WNDT_NORMAL: u32 = 0u32
+pub const WNDT_NETWORK: u32 = 1u32
+pub const WNNC_ENUMERATION: u32 = 0x0000_000Bu32
+pub const WNNC_ENUM_GLOBAL: u32 = 0x0000_0001u32
+pub const WNNC_ENUM_LOCAL: u32 = 0x0000_0002u32
+pub const WNNC_ENUM_CONTEXT: u32 = 0x0000_0004u32
+pub const WNNC_START: u32 = 0x0000_000Cu32
+pub const WNNC_WAIT_FOR_START: u32 = 0x0000_0001u32
+
+pub const WN_SUCCESS: u32 = 0u32
+pub const WN_NO_ERROR: u32 = 0u32
+pub const WN_ACCESS_DENIED: u32 = 5u32
+pub const WN_BAD_HANDLE: u32 = 6u32
+pub const WN_OUT_OF_MEMORY: u32 = 8u32
+pub const WN_NOT_SUPPORTED: u32 = 50u32
+pub const WN_BAD_DEV_TYPE: u32 = 66u32
+pub const WN_BAD_NETNAME: u32 = 67u32
+pub const WN_ALREADY_CONNECTED: u32 = 85u32
+pub const WN_BAD_VALUE: u32 = 87u32
+pub const WN_MORE_DATA: u32 = 234u32
+pub const WN_NO_MORE_ENTRIES: u32 = 259u32
+pub const WN_BAD_POINTER: u32 = 487u32
+pub const WN_BAD_LOCALNAME: u32 = 1200u32
+pub const WN_CONNECTION_CLOSED: u32 = 1201u32
+pub const WN_DEVICE_ALREADY_REMEMBERED: u32 = 1202u32
+pub const WN_NO_NET_OR_BAD_PATH: u32 = 1203u32
+pub const WN_BAD_PROVIDER: u32 = 1204u32
+pub const WN_NO_NETWORK: u32 = 1222u32
+pub const WN_CANCEL: u32 = 1223u32
+pub const WN_NO_MORE_DEVICES: u32 = 1248u32
+pub const WN_NOT_CONNECTED: u32 = 2250u32
+
+pub const DEFAULT_PROVIDER_NAME: str = "Microsoft Windows Network"
+pub const LANMAN_SECTION_NAME: str = "LanmanWorkstation"
+pub const MPR_NETRESOURCE_SIZE: u64 = 48u64
+pub const MPR_NETINFO_SIZE: u64 = 40u64
+pub const MPR_NETCONNECTINFO_SIZE: u64 = 20u64
+
+/// Dense opaque handle for the built-in LANMAN provider (`0x00` top byte).
+priv const MPR_PROVIDER_HANDLE: u64 = 0x0004_0000u64
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+pub fn mpr_finish(code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if code != WN_SUCCESS {
+        set_last_error(code)
+    }
+    code
+}
+
+pub fn mpr_is_known_provider(name: str) -> bool {
+    ascii_eq_ci(name, DEFAULT_PROVIDER_NAME)
+}
+
+pub fn mpr_is_valid_drive(name: str) -> bool {
+    name.len() == 2u64 && is_ascii_alpha(name.byte(0u64)) && name.byte(1u64) == 58u8
+}
+
+pub fn mpr_drive_string(letter_upper: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(letter_upper)
+    b.push_byte(58u8)
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn mpr_local_device_number(name: str) -> Option<(u32, u32)> {
+    if mpr_is_valid_drive(name) {
+        let letter = ascii_upper_byte(name.byte(0u64))
+        return .Some(((letter - 65u8 + 1u8).to_u32(), RESOURCETYPE_DISK))
+    }
+    let port_len = if name.len() > 0u64 && name.byte(name.len() - 1u64) == 58u8 {
+        name.len() - 1u64
+    } else {
+        name.len()
+    }
+    if port_len == 4u64
+        && ascii_upper_byte(name.byte(0u64)) == 76u8
+        && ascii_upper_byte(name.byte(1u64)) == 80u8
+        && ascii_upper_byte(name.byte(2u64)) == 84u8
+        && name.byte(3u64) >= 49u8
+        && name.byte(3u64) <= 57u8
+    {
+        return .Some(((name.byte(3u64) - 48u8).to_u32(), RESOURCETYPE_PRINT))
+    }
+    .None
+}
+
+pub fn mpr_device_spelling(name: str) -> str {
+    if mpr_local_device_number(name) is .Some(pair) {
+        if pair.1 == RESOURCETYPE_PRINT {
+            return trim_end_byte(name, 58u8)
+        }
+    }
+    name.clone()
+}
+
+pub fn mpr_canonical_key(name: str) -> str {
+    ascii_to_upper(mpr_device_spelling(name)).clone()
+}
+
+@derive(Eq, Show)
+pub struct MprUncPath {
+    pub server: str
+    pub share: Option<str>
+    pub suffix: str
+}
+
+pub fn mpr_has_unc_prefix(path: str) -> bool {
+    path.len() >= 8u64 && ascii_eq_ci(path[0u64..8u64], r"\\?\UNC\")
+}
+
+pub fn mpr_parse_unc(path: str) -> Option<MprUncPath> {
+    let rest = if mpr_has_unc_prefix(path) {
+        path[8u64..path.len()]
+    } else if path.starts_with(r"\\") {
+        path[2u64..path.len()]
+    } else {
+        return .None
+    }
+    let sep1: u64 = rest.len()
+    for i in 0u64..rest.len() {
+        if rest.byte(i) == 92u8 {
+            sep1 = i
+            break
+        }
+    }
+    let server = rest[0u64..sep1].clone()
+    if server.is_empty() || server == "." || server == ".." || server == "?" {
+        return .None
+    }
+    if sep1 == rest.len() {
+        return .Some(MprUncPath { server, share: .None, suffix: "" })
+    }
+    let after1 = rest[(sep1 + 1u64)..rest.len()]
+    let sep2: u64 = after1.len()
+    for i in 0u64..after1.len() {
+        if after1.byte(i) == 92u8 {
+            sep2 = i
+            break
+        }
+    }
+    let share_raw = after1[0u64..sep2].clone()
+    if sep2 == after1.len() {
+        if share_raw.is_empty() {
+            return .Some(MprUncPath { server, share: .None, suffix: "" })
+        }
+        if share_raw == "." || share_raw == ".." {
+            return .None
+        }
+        return .Some(MprUncPath { server, share: .Some(share_raw), suffix: "" })
+    }
+    if share_raw.is_empty() || share_raw == "." || share_raw == ".." {
+        return .None
+    }
+    let suffix = after1[(sep2 + 1u64)..after1.len()].clone()
+    .Some(MprUncPath { server, share: .Some(share_raw), suffix })
+}
+
+pub fn mpr_unc_share_parts(unc: MprUncPath) -> Option<(str, str)> {
+    let .Some(share) = unc.share else { return .None }
+    let conn = r"\\"
+    conn.push(unc.server)
+    conn.push(r"\")
+    conn.push(share)
+    let rem = if unc.suffix.is_empty() {
+        ""
+    } else {
+        let r = r"\"
+        r.push(unc.suffix)
+        r
+    }
+    .Some((conn, rem))
+}
+
+pub fn mpr_suffix_within_root(suffix: str) -> bool {
+    let depth: i64 = 0i64
+    let parts = suffix.split(r"\")
+    for seg in parts.view_of() {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            depth -= 1i64
+            if depth < 0i64 { return false }
+        } else {
+            depth += 1i64
+        }
+    }
+    true
+}
+
+priv fn mpr_read_ansi_opt(
+    p: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if p == 0u64 { return .None }
+    .Some(read_ansi_z(p, DEFAULT_MAX_STR_LEN))
+}
+
+priv fn mpr_read_wide_opt(
+    p: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if p == 0u64 { return .None }
+    .Some(read_wide_z(p, DEFAULT_MAX_STR_LEN))
+}
+
+pub fn mpr_write_wide_sized(
+    s: str,
+    dst: u64,
+    cap_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if cap_ptr == 0u64 || !accessible(cap_ptr, 4u64, true) { return WN_BAD_POINTER }
+    let cap = rd_u32(cap_ptr).to_u64()
+    if dst == 0u64 && cap > 0u64 { return WN_BAD_POINTER }
+    let units = win32_rt_base.utf8_to_utf16_units(s)
+    let needed = units.len() + 1u64
+    if cap < needed || dst == 0u64 {
+        wr_u32(cap_ptr, needed.to_u32())
+        return WN_MORE_DATA
+    }
+    if !accessible_units(dst, needed, 2u64, true) { return WN_BAD_POINTER }
+    write_wide_units_z(dst, units.view_of())
+    WN_SUCCESS
+}
+
+pub fn mpr_write_ansi_sized(
+    s: str,
+    dst: u64,
+    cap_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if cap_ptr == 0u64 || !accessible(cap_ptr, 4u64, true) { return WN_BAD_POINTER }
+    let cap = rd_u32(cap_ptr).to_u64()
+    if dst == 0u64 && cap > 0u64 { return WN_BAD_POINTER }
+    let needed = s.len() + 1u64
+    if cap < needed || dst == 0u64 {
+        wr_u32(cap_ptr, needed.to_u32())
+        return WN_MORE_DATA
+    }
+    if !accessible(dst, needed, true) { return WN_BAD_POINTER }
+    let raw = std.bytes.of_str(s)
+    wr_bytes(dst, raw.view_of())
+    wr_u8(dst + s.len(), 0u8)
+    WN_SUCCESS
+}
+
+pub fn mpr_get_last_ext_error(
+    st: Win32T3NetRas2State,
+) -> MprExtendedError needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let tid = effective_tid()
+    if st.mpr_last_errors.get_view(tid) is .Some(e) {
+        return MprExtendedError {
+            code: e.code
+            description: e.description.clone()
+            provider: e.provider.clone()
+        }
+    }
+    MprExtendedError {}
+}
+
+pub fn mpr_set_last_ext_error(
+    mut st: Win32T3NetRas2State,
+    code: u32,
+    description: str,
+    provider: str,
+) needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let tid = effective_tid()
+    st.mpr_last_errors.insert(tid, MprExtendedError { code, description: description.clone(), provider: provider.clone() })
+}
+
+priv fn mpr_ensure_nps_strings(
+    mut st: Win32T3NetRas2State,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.mpr_provider_name_va == 0u64 {
+        let p_bytes = encode_ansi_z(DEFAULT_PROVIDER_NAME)
+        let p_va = local_heap_alloc(mut st, p_bytes.len(), false)
+        if p_va == 0u64 { return false }
+        wr_bytes(p_va, p_bytes.view_of())
+        st.mpr_provider_name_va = p_va
+    }
+    if st.mpr_section_name_va == 0u64 {
+        let s_bytes = encode_ansi_z(LANMAN_SECTION_NAME)
+        let s_va = local_heap_alloc(mut st, s_bytes.len(), false)
+        if s_va == 0u64 { return false }
+        wr_bytes(s_va, s_bytes.view_of())
+        st.mpr_section_name_va = s_va
+    }
+    true
+}
+
+priv fn mpr_conflicts_with_profile(st: Win32T3NetRas2State, key: str, remote: str) -> bool {
+    if st.mpr_remembered.get_view(key) is .Some(saved) {
+        return !ascii_eq_ci(saved.remote_name, remote)
+    }
+    false
+}
+
+pub fn mpr_clone_conn(c: MprConnection) -> MprConnection {
+    let loc: Option<str> = match c.local_name {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let usr: Option<str> = match c.user_name {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    MprConnection {
+        generation: c.generation
+        local_name: move loc
+        remote_name: c.remote_name.clone()
+        comment: c.comment.clone()
+        provider: c.provider.clone()
+        user_name: move usr
+        resource_type: c.resource_type
+        use_count: c.use_count
+    }
+}
+
+pub fn mpr_add_connection_impl(
+    mut st: Win32T3NetRas2State,
+    res_type: u32,
+    local_name: Option<str>,
+    remote_name: Option<str>,
+    comment: Option<str>,
+    provider: Option<str>,
+    user_name: Option<str>,
+    flags: u32,
+) -> Result<(Option<str>, str, u64), u32> {
+    if (flags & CONNECT_INTERACTIVE) != 0u32 {
+        return .Err(WN_BAD_NETNAME)
+    }
+    let remote = match remote_name {
+        .Some(s) if !s.is_empty() => s.clone()
+        _ => return .Err(WN_BAD_NETNAME)
+    }
+    if provider is .Some(p) {
+        if !p.is_empty() && !mpr_is_known_provider(p) {
+            return .Err(WN_BAD_PROVIDER)
+        }
+    }
+    let local: Option<str> = match local_name {
+        .Some(s) if !s.is_empty() => .Some(s.clone())
+        _ => .None
+    }
+    let has_local = local.is_some()
+    let device_type: Option<u32> = match local {
+        .Some(name) => {
+            let .Some(pair) = mpr_local_device_number(name) else {
+                return .Err(WN_BAD_LOCALNAME)
+            }
+            .Some(pair.1)
+        }
+        .None => .None
+    }
+    let auto_redirect = !has_local && (flags & CONNECT_REDIRECT) != 0u32
+    let .Some(unc) = mpr_parse_unc(remote) else { return .Err(WN_BAD_NETNAME) }
+    if unc.share.is_none() && (auto_redirect || has_local) {
+        return .Err(WN_BAD_NETNAME)
+    }
+    let effective_type = if res_type == RESOURCETYPE_ANY && !auto_redirect {
+        device_type ?? RESOURCETYPE_DISK
+    } else if res_type == RESOURCETYPE_DISK || res_type == RESOURCETYPE_PRINT {
+        res_type
+    } else if auto_redirect {
+        return .Err(WN_BAD_VALUE)
+    } else {
+        return .Err(WN_BAD_DEV_TYPE)
+    }
+    if device_type is .Some(kind) {
+        if kind != effective_type { return .Err(WN_BAD_DEV_TYPE) }
+    }
+
+    let assigned_local: Option<str> = if local is .Some(loc) {
+        let key = mpr_canonical_key(loc)
+        if st.mpr_active.contains(key) { return .Err(WN_ALREADY_CONNECTED) }
+        if mpr_conflicts_with_profile(st, key, remote) {
+            return .Err(WN_DEVICE_ALREADY_REMEMBERED)
+        }
+        .Some(key)
+    } else if auto_redirect {
+        if effective_type != RESOURCETYPE_DISK { return .Err(WN_BAD_DEV_TYPE) }
+        let chosen: Option<str> = .None
+        let off: u8 = 0u8
+        while off <= 22u8 {
+            let letter = 90u8 - off
+            let cand = mpr_drive_string(letter)
+            if !st.mpr_active.contains(cand) && !mpr_conflicts_with_profile(st, cand, remote) {
+                chosen = .Some(cand)
+                break
+            }
+            off += 1u8
+        }
+        if chosen.is_none() { return .Err(WN_NO_MORE_DEVICES) }
+        move chosen
+    } else {
+        .None
+    }
+
+    let key = match assigned_local {
+        .Some(s) => s.clone()
+        .None => mpr_canonical_key(remote)
+    }
+    let usr: Option<str> = match user_name {
+        .Some(u) if !u.is_empty() => .Some(u.clone())
+        _ => .None
+    }
+    let cmt = match comment {
+        .Some(c) => c.clone()
+        .None => ""
+    }
+    let loc_copy: Option<str> = match assigned_local {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let gen = next_mpr_gen(mut st)
+    let conn = MprConnection {
+        generation: gen
+        local_name: move loc_copy
+        remote_name: remote.clone()
+        comment: cmt
+        provider: DEFAULT_PROVIDER_NAME
+        user_name: move usr
+        resource_type: effective_type
+        use_count: 1u32
+    }
+    let remember = assigned_local.is_some()
+        && (flags & (CONNECT_UPDATE_PROFILE | CONNECT_TEMPORARY)) == CONNECT_UPDATE_PROFILE
+    if remember {
+        let conn_rem = mpr_clone_conn(conn)
+        st.mpr_remembered.insert(key.clone(), move conn_rem)
+    }
+    st.mpr_active.insert(key, move conn)
+    .Ok((move assigned_local, remote, gen))
+}
+
+pub fn mpr_cancel_locked(mut st: Win32T3NetRas2State, key: str, flags: u32) -> u32 {
+    let removed_active = st.mpr_active.remove(key).is_some()
+    let removed_rem = if (flags & CONNECT_UPDATE_PROFILE) != 0u32 {
+        st.mpr_remembered.remove(key).is_some()
+    } else {
+        false
+    }
+    if removed_active || removed_rem { WN_SUCCESS } else { WN_NOT_CONNECTED }
+}
+
+pub fn mpr_cancel_connection_impl(mut st: Win32T3NetRas2State, name: str, flags: u32) -> u32 {
+    if name.is_empty() { return WN_NOT_CONNECTED }
+    let key = mpr_canonical_key(name)
+    mpr_cancel_locked(mut st, key, flags)
+}
+
+priv fn mpr_check_access_name(
+    local: Option<str>,
+    remote: Option<str>,
+    flags: u32,
+    buf_size_ptr: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if buf_size_ptr == 0u64 || !accessible(buf_size_ptr, 4u64, true) {
+        return .Err(WN_BAD_VALUE)
+    }
+    let capacity = rd_u32(buf_size_ptr).to_u64()
+    if capacity == 0u64 { return .Err(WN_BAD_VALUE) }
+    let text_len = match local {
+        .Some(loc) if !loc.is_empty() => {
+            let sp = mpr_device_spelling(loc)
+            if wide { win32_rt_base.utf16_code_unit_len(sp) } else { sp.len() }
+        }
+        _ if (flags & CONNECT_REDIRECT) != 0u32 => 2u64
+        _ => match remote {
+            .Some(rem) => if wide { win32_rt_base.utf16_code_unit_len(rem) } else { rem.len() }
+            .None => 0u64
+        }
+    }
+    let needed = text_len + 1u64
+    if capacity < needed {
+        wr_u32(buf_size_ptr, needed.to_u32())
+        return .Err(WN_MORE_DATA)
+    }
+    .Ok(())
+}
+
+priv fn mpr_write_net_resource(
+    dst: u64,
+    scope: u32,
+    res_type: u32,
+    display_type: u32,
+    usage: u32,
+    local_va: u64,
+    remote_va: u64,
+    comment_va: u64,
+    provider_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    wr_u32(dst, scope)
+    wr_u32(dst + 4u64, res_type)
+    wr_u32(dst + 8u64, display_type)
+    wr_u32(dst + 12u64, usage)
+    wr_u64(dst + 16u64, local_va)
+    wr_u64(dst + 24u64, remote_va)
+    wr_u64(dst + 32u64, comment_va)
+    wr_u64(dst + 40u64, provider_va)
+}
+
+priv fn mpr_item_str_bytes(item: MprResourceItem, wide: bool) -> u64 {
+    let total: u64 = 0u64
+    if item.local_name is .Some(s) {
+        total += if wide { (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64 } else { s.len() + 1u64 }
+    }
+    if item.remote_name is .Some(s) {
+        total += if wide { (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64 } else { s.len() + 1u64 }
+    }
+    if item.comment is .Some(s) {
+        total += if wide { (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64 } else { s.len() + 1u64 }
+    }
+    if item.provider is .Some(s) {
+        total += if wide { (win32_rt_base.utf16_code_unit_len(s) + 1u64) * 2u64 } else { s.len() + 1u64 }
+    }
+    total
+}
+
+priv fn mpr_write_opt_str_at(
+    base: u64,
+    mut off: u64,
+    opt: Option<str>,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = opt else { return 0u64 }
+    let ptr = base + off
+    if wide {
+        let units = win32_rt_base.utf8_to_utf16_units(s)
+        write_wide_units_z(ptr, units.view_of())
+        off += (units.len() + 1u64) * 2u64
+    } else {
+        let raw = std.bytes.of_str(s)
+        wr_bytes(ptr, raw.view_of())
+        wr_u8(ptr + s.len(), 0u8)
+        off += s.len() + 1u64
+    }
+    ptr
+}
+
+priv fn mpr_pack_enum_items(
+    items: [MprResourceItem],
+    requested: u32,
+    buf_va: u64,
+    buf_size_ptr: u64,
+    wide: bool,
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let cap = rd_u32(buf_size_ptr).to_u64()
+    let limit = if requested == 0xFFFF_FFFFu32 {
+        items.len()
+    } else {
+        min_u64(requested.to_u64(), items.len())
+    }
+    if limit == 0u64 { return (WN_NO_MORE_ENTRIES, 0u64) }
+    let first_needed = MPR_NETRESOURCE_SIZE + mpr_item_str_bytes(items[0u64], wide)
+    if cap < first_needed {
+        wr_u32(buf_size_ptr, first_needed.to_u32())
+        return (WN_MORE_DATA, 0u64)
+    }
+    if !accessible(buf_va, cap, true) { return (WN_BAD_POINTER, 0u64) }
+    let count: u64 = 0u64
+    let total: u64 = 0u64
+    for i in 0u64..limit {
+        let add = MPR_NETRESOURCE_SIZE + mpr_item_str_bytes(items[i], wide)
+        if total + add > cap { break }
+        total += add
+        count += 1u64
+    }
+    let str_off = if wide {
+        align_up2(count * MPR_NETRESOURCE_SIZE)
+    } else {
+        count * MPR_NETRESOURCE_SIZE
+    }
+    for i in 0u64..count {
+        let loc_opt: Option<str> = match items[i].local_name { .Some(s) => .Some(s.clone()), .None => .None }
+        let rem_opt: Option<str> = match items[i].remote_name { .Some(s) => .Some(s.clone()), .None => .None }
+        let cmt_opt: Option<str> = match items[i].comment { .Some(s) => .Some(s.clone()), .None => .None }
+        let prv_opt: Option<str> = match items[i].provider { .Some(s) => .Some(s.clone()), .None => .None }
+        let p_loc = mpr_write_opt_str_at(buf_va, mut str_off, loc_opt, wide)
+        let p_rem = mpr_write_opt_str_at(buf_va, mut str_off, rem_opt, wide)
+        let p_cmt = mpr_write_opt_str_at(buf_va, mut str_off, cmt_opt, wide)
+        let p_prv = mpr_write_opt_str_at(buf_va, mut str_off, prv_opt, wide)
+        mpr_write_net_resource(
+            buf_va + i * MPR_NETRESOURCE_SIZE,
+            items[i].scope,
+            items[i].res_type,
+            items[i].display_type,
+            items[i].usage,
+            p_loc,
+            p_rem,
+            p_cmt,
+            p_prv,
+        )
+    }
+    (WN_SUCCESS, count)
+}
+
+@derive(Eq, Show)
+priv struct MprResourceDesc {
+    pub name: str
+    pub system: str
+    pub resource_type: u32
+    pub display_type: u32
+    pub usage: u32
+}
+
+priv fn mpr_describe_resource(
+    st: Win32T3NetRas2State,
+    remote: Option<str>,
+    provider: Option<str>,
+    requested_type: u32,
+) -> Result<MprResourceDesc, u32> {
+    if provider is .Some(p) {
+        if !p.is_empty() && !mpr_is_known_provider(p) {
+            return .Err(WN_BAD_PROVIDER)
+        }
+    }
+    if requested_type != RESOURCETYPE_ANY
+        && requested_type != RESOURCETYPE_DISK
+        && requested_type != RESOURCETYPE_PRINT
+    {
+        return .Err(WN_BAD_DEV_TYPE)
+    }
+    let .Some(rem_str) = remote else { return .Err(WN_BAD_NETNAME) }
+    let .Some(unc) = mpr_parse_unc(rem_str) else { return .Err(WN_BAD_NETNAME) }
+    let srv = unc.server.clone()
+    let .Some(parts) = mpr_unc_share_parts(unc) else {
+        let srv_name = r"\\"
+        srv_name.push(srv)
+        return .Ok(MprResourceDesc {
+            name: srv_name
+            system: ""
+            resource_type: RESOURCETYPE_ANY
+            display_type: RESOURCEDISPLAYTYPE_SERVER
+            usage: RESOURCEUSAGE_CONTAINER
+        })
+    }
+    let name = parts.0
+    let system = parts.1
+    let resource_type = RESOURCETYPE_DISK
+    for k in st.mpr_active.keys_view() {
+        if st.mpr_active.get_view(k) is .Some(c) {
+            if ascii_eq_ci(c.remote_name, name) {
+                name = c.remote_name.clone()
+                resource_type = c.resource_type
+                break
+            }
+        }
+    }
+    if requested_type != RESOURCETYPE_ANY && requested_type != resource_type {
+        return .Err(WN_BAD_DEV_TYPE)
+    }
+    .Ok(MprResourceDesc {
+        name
+        system
+        resource_type
+        display_type: RESOURCEDISPLAYTYPE_SHARE
+        usage: RESOURCEUSAGE_CONNECTABLE
+    })
+}
+
+priv fn mpr_resource_parent_checked(
+    st: Win32T3NetRas2State,
+    remote: Option<str>,
+    provider: Option<str>,
+    resource_type: u32,
+) -> Result<MprResourceItem, u32> {
+    let valid_prov = match provider {
+        .Some(p) => mpr_is_known_provider(p)
+        .None => false
+    }
+    if !valid_prov { return .Err(WN_BAD_PROVIDER) }
+    match mpr_describe_resource(st, remote, provider, resource_type) {
+        .Err(e) => .Err(e)
+        .Ok(info) => {
+            if info.display_type == RESOURCEDISPLAYTYPE_SERVER {
+                return .Ok(MprResourceItem {
+                    scope: 0u32
+                    res_type: RESOURCETYPE_ANY
+                    display_type: RESOURCEDISPLAYTYPE_NETWORK
+                    usage: RESOURCEUSAGE_CONTAINER
+                    local_name: .None
+                    remote_name: .None
+                    comment: .None
+                    provider: .Some(DEFAULT_PROVIDER_NAME)
+                })
+            }
+            let last_sep: Option<u64> = .None
+            for i in 0u64..info.name.len() {
+                if info.name.byte(i) == 92u8 { last_sep = .Some(i) }
+            }
+            let .Some(pos) = last_sep else { return .Err(WN_BAD_NETNAME) }
+            .Ok(MprResourceItem {
+                scope: 0u32
+                res_type: RESOURCETYPE_ANY
+                display_type: RESOURCEDISPLAYTYPE_SERVER
+                usage: RESOURCEUSAGE_CONTAINER
+                local_name: .None
+                remote_name: .Some(info.name[0u64..pos].clone())
+                comment: .None
+                provider: .Some(DEFAULT_PROVIDER_NAME)
+            })
+        }
+    }
+}
+
+priv fn mpr_use_connection(
+    mut st: Win32T3NetRas2State,
+    owner: u64,
+    nr_va: u64,
+    user_va: u64,
+    flags: u32,
+    access_va: u64,
+    buf_size_va: u64,
+    result_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if nr_va == 0u64 || !accessible(nr_va, MPR_NETRESOURCE_SIZE, false) {
+        return mpr_finish(WN_BAD_VALUE)
+    }
+    let scope = rd_u32(nr_va)
+    let res_type = rd_u32(nr_va + 4u64)
+    let disp_type = rd_u32(nr_va + 8u64)
+    let usage = rd_u32(nr_va + 12u64)
+    let p_loc = rd_u64(nr_va + 16u64)
+    let p_rem = rd_u64(nr_va + 24u64)
+    let p_cmt = rd_u64(nr_va + 32u64)
+    let p_prv = rd_u64(nr_va + 40u64)
+    let local = if wide { mpr_read_wide_opt(p_loc) } else { mpr_read_ansi_opt(p_loc) }
+    let remote = if wide { mpr_read_wide_opt(p_rem) } else { mpr_read_ansi_opt(p_rem) }
+    let comment = if wide { mpr_read_wide_opt(p_cmt) } else { mpr_read_ansi_opt(p_cmt) }
+    let provider = if wide { mpr_read_wide_opt(p_prv) } else { mpr_read_ansi_opt(p_prv) }
+    let user = if wide { mpr_read_wide_opt(user_va) } else { mpr_read_ansi_opt(user_va) }
+
+    if access_va != 0u64 {
+        let loc_chk: Option<str> = match local { .Some(s) => .Some(s.clone()), .None => .None }
+        let rem_chk: Option<str> = match remote { .Some(s) => .Some(s.clone()), .None => .None }
+        if mpr_check_access_name(loc_chk, rem_chk, flags, buf_size_va, wide) is .Err(e) {
+            return mpr_finish(e)
+        }
+    }
+    let res = mpr_notify_add(
+        mut st,
+        owner,
+        scope,
+        res_type,
+        disp_type,
+        usage,
+        local,
+        remote,
+        comment,
+        provider,
+        user,
+        flags,
+    )
+    match res {
+        .Ok(triple) => {
+            if access_va != 0u64 {
+                let has_assigned = triple.0.is_some()
+                let out_str = match triple.0 {
+                    .Some(s) => s
+                    .None => triple.1
+                }
+                let status = if wide {
+                    mpr_write_wide_sized(out_str, access_va, buf_size_va)
+                } else {
+                    mpr_write_ansi_sized(out_str, access_va, buf_size_va)
+                }
+                if status != WN_SUCCESS { return mpr_finish(status) }
+                if has_assigned && result_va != 0u64 && accessible(result_va, 4u64, true) {
+                    wr_u32(result_va, CONNECT_LOCALDRIVE)
+                }
+            }
+            WN_SUCCESS
+        }
+        .Err(e) => mpr_finish(e)
+    }
+}
+
+priv fn mpr_add_connection_simple(
+    mut st: Win32T3NetRas2State,
+    remote_va: u64,
+    local_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let nr_va = local_heap_alloc(mut st, MPR_NETRESOURCE_SIZE, true)
+    if nr_va == 0u64 { return mpr_finish(WN_OUT_OF_MEMORY) }
+    wr_u32(nr_va + 4u64, RESOURCETYPE_ANY)
+    wr_u64(nr_va + 16u64, local_va)
+    wr_u64(nr_va + 24u64, remote_va)
+    let rc = mpr_use_connection(mut st, 0u64, nr_va, 0u64, 0u32, 0u64, 0u64, 0u64, wide)
+    let _ = local_heap_free(mut st, nr_va)
+    rc
+}
+
+priv fn mpr_cancel_connection(
+    mut st: Win32T3NetRas2State,
+    name_va: u64,
+    force: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let opt = if wide { mpr_read_wide_opt(name_va) } else { mpr_read_ansi_opt(name_va) }
+    let .Some(name) = opt else { return mpr_finish(WN_NOT_CONNECTED) }
+    mpr_finish(mpr_notify_cancel(mut st, name, 0u32, force))
+}
+
+priv fn mpr_directory_type(st: Win32T3NetRas2State, raw: str) -> Result<u32, u32> {
+    let norm = raw.replace("/", r"\")
+    let drive_path = if norm.starts_with(r"\\?\")
+        && norm.len() >= 6u64
+        && mpr_is_valid_drive(norm[4u64..6u64])
+    {
+        norm[4u64..norm.len()].clone()
+    } else if norm.starts_with(r"\\") {
+        let .Some(unc) = mpr_parse_unc(norm) else { return .Err(WN_NO_NET_OR_BAD_PATH) }
+        if unc.share.is_some() { return .Ok(WNDT_NETWORK) }
+        return .Err(WN_NO_NET_OR_BAD_PATH)
+    } else {
+        norm.clone()
+    }
+    if drive_path.len() < 3u64 || !mpr_is_valid_drive(drive_path[0u64..2u64]) {
+        return .Err(WN_BAD_LOCALNAME)
+    }
+    if drive_path.byte(2u64) != 92u8 {
+        return .Err(WN_BAD_LOCALNAME)
+    }
+    let key = mpr_canonical_key(drive_path[0u64..2u64].clone())
+    if st.mpr_active.get_view(key) is .Some(conn) {
+        if conn.resource_type == RESOURCETYPE_DISK { return .Ok(WNDT_NETWORK) }
+    }
+    .Ok(WNDT_NORMAL)
+}
+
+priv fn mpr_get_directory_type_a(
+    st: Win32T3NetRas2State,
+    name_va: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if name_va == 0u64 || out_va == 0u64 || !accessible(out_va, 4u64, true) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let name = read_ansi_z(name_va, DEFAULT_MAX_STR_LEN)
+    match mpr_directory_type(st, name) {
+        .Ok(kind) => {
+            wr_u32(out_va, kind)
+            WN_SUCCESS
+        }
+        .Err(e) => mpr_finish(e)
+    }
+}
+
+priv fn mpr_enum_resource(
+    mut st: Win32T3NetRas2State,
+    h_enum: u64,
+    count_va: u64,
+    buf_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if h_enum == 0u64 || h_enum > 0xFFFF_FFFFu64 { return mpr_finish(WN_BAD_HANDLE) }
+    if count_va == 0u64 || size_va == 0u64 || buf_va == 0u64
+        || !accessible(count_va, 4u64, true)
+        || !accessible(size_va, 4u64, true)
+    {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let requested = rd_u32(count_va)
+    let key = low_u32(h_enum)
+    let .Some(en) = st.mpr_enums.remove(key) else { return mpr_finish(WN_BAD_HANDLE) }
+    if en.cursor >= en.items.len() {
+        wr_u32(count_va, 0u32)
+        st.mpr_enums.insert(key, move en)
+        return mpr_finish(WN_NO_MORE_ENTRIES)
+    }
+    let rem = en.items.slice(en.cursor, en.items.len())
+    let res = mpr_pack_enum_items(rem.view_of(), requested, buf_va, size_va, wide)
+    let status = res.0
+    let emitted = res.1
+    if status == WN_SUCCESS {
+        en.cursor += emitted
+        wr_u32(count_va, emitted.to_u32())
+    } else {
+        wr_u32(count_va, 0u32)
+    }
+    st.mpr_enums.insert(key, move en)
+    mpr_finish(status)
+}
+
+priv fn mpr_set_last_error_api(
+    mut st: Win32T3NetRas2State,
+    err: u32,
+    desc_va: u64,
+    prov_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let desc = if wide { read_wide_z(desc_va, DEFAULT_MAX_STR_LEN) } else { read_ansi_z(desc_va, DEFAULT_MAX_STR_LEN) }
+    let prov = if wide { read_wide_z(prov_va, DEFAULT_MAX_STR_LEN) } else { read_ansi_z(prov_va, DEFAULT_MAX_STR_LEN) }
+    mpr_set_last_ext_error(mut st, err, desc, prov)
+    0u64
+}
+
+priv fn mpr_get_last_error_api(
+    st: Win32T3NetRas2State,
+    err_va: u64,
+    err_buf: u64,
+    err_cap: u32,
+    name_buf: u64,
+    name_cap: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if err_va == 0u64 || !accessible(err_va, 4u64, true) { return mpr_finish(WN_BAD_POINTER) }
+    if (err_buf == 0u64 && err_cap > 0u32) || (name_buf == 0u64 && name_cap > 0u32) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let ext = mpr_get_last_ext_error(st)
+    wr_u32(err_va, ext.code)
+    if wide {
+        write_wide_trunc(ext.description, err_buf, err_cap)
+        write_wide_trunc(ext.provider, name_buf, name_cap)
+    } else {
+        write_ansi_trunc(ext.description, err_buf, err_cap)
+        write_ansi_trunc(ext.provider, name_buf, name_cap)
+    }
+    WN_NO_ERROR
+}
+
+priv fn mpr_get_capabilities(index: u32) -> u32 {
+    match index {
+        0x0000_0001u32 => WNNC_SPEC_VERSION51
+        0x0000_0002u32 => WNNC_NET_LANMAN
+        0x0000_0003u32 => 0x0001_0000u32
+        0x0000_0004u32 => WNNC_USR_GETUSER
+        0x0000_0006u32 => WNNC_CON_ADDCONNECTION
+            | WNNC_CON_CANCELCONNECTION
+            | WNNC_CON_GETCONNECTIONS
+            | WNNC_CON_ADDCONNECTION3
+            | WNNC_CON_GETPERFORMANCE
+        0x0000_0008u32 => WNNC_DLG_PROPERTYDIALOG
+            | WNNC_DLG_GETRESOURCEPARENT
+            | WNNC_DLG_GETRESOURCEINFORMATION
+        0x0000_0009u32 => WNNC_ADM_GETDIRECTORYTYPE
+        0x0000_000Bu32 => WNNC_ENUM_GLOBAL | WNNC_ENUM_LOCAL | WNNC_ENUM_CONTEXT
+        0x0000_000Cu32 => WNNC_WAIT_FOR_START
+        _ => 0u32
+    }
+}
+
+priv fn mpr_get_provider_name(
+    net_type: u32,
+    buf_va: u64,
+    size_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if buf_va == 0u64 || size_va == 0u64 { return mpr_finish(WN_BAD_POINTER) }
+    if (net_type >> 16u32) != (WNNC_NET_LANMAN >> 16u32) {
+        return mpr_finish(WN_NO_NETWORK)
+    }
+    if wide {
+        mpr_finish(mpr_write_wide_sized(DEFAULT_PROVIDER_NAME, buf_va, size_va))
+    } else {
+        mpr_finish(mpr_write_ansi_sized(DEFAULT_PROVIDER_NAME, buf_va, size_va))
+    }
+}
+
+priv fn mpr_get_network_information(
+    prov_va: u64,
+    info_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if prov_va == 0u64 || info_va == 0u64 || !accessible(info_va, MPR_NETINFO_SIZE, true) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let cb = rd_u32(info_va).to_u64()
+    if cb < MPR_NETINFO_SIZE { return mpr_finish(WN_BAD_VALUE) }
+    let prov = if wide { read_wide_z(prov_va, DEFAULT_MAX_STR_LEN) } else { read_ansi_z(prov_va, DEFAULT_MAX_STR_LEN) }
+    if !mpr_is_known_provider(prov) { return mpr_finish(WN_BAD_PROVIDER) }
+    wr_zero(info_va, MPR_NETINFO_SIZE)
+    wr_u32(info_va, MPR_NETINFO_SIZE.to_u32())
+    wr_u32(info_va + 4u64, WNNC_SPEC_VERSION51)
+    wr_u32(info_va + 8u64, WN_NO_ERROR)
+    wr_u16(info_va + 24u64, low_u16((WNNC_NET_LANMAN >> 16u32).to_u64()))
+    wr_u32(info_va + 28u64, 0xFFFF_FFFFu32)
+    wr_u32(info_va + 32u64, 0xFFFF_FFFFu32)
+    WN_SUCCESS
+}
+
+priv fn mpr_get_resource_information(
+    st: Win32T3NetRas2State,
+    nr_va: u64,
+    buf_va: u64,
+    cb_va: u64,
+    sys_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if nr_va == 0u64 || buf_va == 0u64 || cb_va == 0u64
+        || !accessible(nr_va, MPR_NETRESOURCE_SIZE, false)
+        || !accessible(cb_va, 4u64, true)
+    {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let req_type = rd_u32(nr_va + 4u64)
+    let p_rem = rd_u64(nr_va + 24u64)
+    let p_prv = rd_u64(nr_va + 40u64)
+    let rem_opt = if wide { mpr_read_wide_opt(p_rem) } else { mpr_read_ansi_opt(p_rem) }
+    let prv_opt = if wide { mpr_read_wide_opt(p_prv) } else { mpr_read_ansi_opt(p_prv) }
+    let info = match mpr_describe_resource(st, rem_opt, prv_opt, req_type) {
+        .Ok(v) => v
+        .Err(e) => return mpr_finish(e)
+    }
+    let conn = info.name
+    let rem = info.system
+    let needed = if wide {
+        let cu = win32_rt_base.utf16_code_unit_len(conn) + 1u64
+        let pu = win32_rt_base.utf16_code_unit_len(DEFAULT_PROVIDER_NAME) + 1u64
+        let ru = if rem.is_empty() { 0u64 } else { win32_rt_base.utf16_code_unit_len(rem) + 1u64 }
+        MPR_NETRESOURCE_SIZE + (cu + pu + ru) * 2u64
+    } else {
+        let rb = if rem.is_empty() { 0u64 } else { rem.len() + 1u64 }
+        MPR_NETRESOURCE_SIZE + conn.len() + 1u64 + DEFAULT_PROVIDER_NAME.len() + 1u64 + rb
+    }
+    let cap = rd_u32(cb_va).to_u64()
+    if cap < needed {
+        wr_u32(cb_va, needed.to_u32())
+        return mpr_finish(WN_MORE_DATA)
+    }
+    if !accessible(buf_va, needed, true) { return mpr_finish(WN_BAD_POINTER) }
+    let off = MPR_NETRESOURCE_SIZE
+    let out_rem = mpr_write_opt_str_at(buf_va, mut off, .Some(conn), wide)
+    let out_prv = mpr_write_opt_str_at(buf_va, mut off, .Some(DEFAULT_PROVIDER_NAME), wide)
+    if sys_va != 0u64 && accessible(sys_va, 8u64, true) {
+        if rem.is_empty() {
+            wr_u64(sys_va, 0u64)
+        } else {
+            let out_sys = mpr_write_opt_str_at(buf_va, mut off, .Some(rem), wide)
+            wr_u64(sys_va, out_sys)
+        }
+    }
+    mpr_write_net_resource(
+        buf_va,
+        0u32,
+        info.resource_type,
+        info.display_type,
+        info.usage,
+        0u64,
+        out_rem,
+        0u64,
+        out_prv,
+    )
+    WN_SUCCESS
+}
+
+priv fn mpr_get_resource_parent(
+    st: Win32T3NetRas2State,
+    nr_va: u64,
+    buf_va: u64,
+    cb_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if nr_va == 0u64 || buf_va == 0u64 || cb_va == 0u64
+        || !accessible(nr_va, MPR_NETRESOURCE_SIZE, false)
+        || !accessible(cb_va, 4u64, true)
+    {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let req_type = rd_u32(nr_va + 4u64)
+    let p_rem = rd_u64(nr_va + 24u64)
+    let p_prv = rd_u64(nr_va + 40u64)
+    let rem_opt = if wide { mpr_read_wide_opt(p_rem) } else { mpr_read_ansi_opt(p_rem) }
+    let prv_opt = if wide { mpr_read_wide_opt(p_prv) } else { mpr_read_ansi_opt(p_prv) }
+    let item = match mpr_resource_parent_checked(st, rem_opt, prv_opt, req_type) {
+        .Ok(v) => v
+        .Err(e) => return mpr_finish(e)
+    }
+    let arr: Vec<MprResourceItem> = [move item]
+    let res = mpr_pack_enum_items(arr.view_of(), 1u32, buf_va, cb_va, wide)
+    mpr_finish(res.0)
+}
+
+priv fn mpr_nps_get_provider_handle(
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if out_va == 0u64 || !accessible(out_va, 8u64, true) { return mpr_finish(WN_BAD_POINTER) }
+    wr_u64(out_va, MPR_PROVIDER_HANDLE)
+    WN_SUCCESS
+}
+
+priv fn mpr_nps_provider_string(
+    mut st: Win32T3NetRas2State,
+    provider: u64,
+    out_va: u64,
+    is_section: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if out_va == 0u64 || !accessible(out_va, 8u64, true) { return mpr_finish(WN_BAD_POINTER) }
+    if provider != MPR_PROVIDER_HANDLE { return mpr_finish(WN_BAD_HANDLE) }
+    if !mpr_ensure_nps_strings(mut st) { return mpr_finish(WN_OUT_OF_MEMORY) }
+    wr_u64(out_va, if is_section { st.mpr_section_name_va } else { st.mpr_provider_name_va })
+    WN_SUCCESS
+}
+
+priv fn mpr_nps_set_extended_error(
+    mut st: Win32T3NetRas2State,
+    code: u32,
+    desc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if desc_va == 0u64 { return mpr_finish(WN_BAD_POINTER) }
+    let desc = read_ansi_z(desc_va, DEFAULT_MAX_STR_LEN)
+    mpr_set_last_ext_error(mut st, code, desc, DEFAULT_PROVIDER_NAME)
+    WN_SUCCESS
+}
+
+priv fn mpr_nps_device_get_number(
+    local_va: u64,
+    num_va: u64,
+    type_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if local_va == 0u64 || num_va == 0u64 || type_va == 0u64
+        || !accessible(num_va, 4u64, true)
+        || !accessible(type_va, 4u64, true)
+    {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let local = read_ansi_z(local_va, DEFAULT_MAX_STR_LEN)
+    let .Some(pair) = mpr_local_device_number(local) else {
+        return mpr_finish(WN_BAD_LOCALNAME)
+    }
+    wr_u32(num_va, pair.0)
+    wr_u32(type_va, pair.1)
+    WN_SUCCESS
+}
+
+priv fn mpr_nps_device_get_string(
+    number: u32,
+    res_type: u32,
+    local_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let name = if res_type == RESOURCETYPE_DISK {
+        if number < 1u32 || number > 26u32 { return mpr_finish(WN_BAD_LOCALNAME) }
+        mpr_drive_string(65u8 + (number - 1u32).to_u8())
+    } else if res_type == RESOURCETYPE_PRINT {
+        if number < 1u32 || number > 9u32 { return mpr_finish(WN_BAD_LOCALNAME) }
+        let s = "LPT"
+        std.text.push_u64(mut s, number.to_u64())
+        s
+    } else {
+        return mpr_finish(WN_BAD_DEV_TYPE)
+    }
+    mpr_finish(mpr_write_ansi_sized(name, local_va, size_va))
+}
+
+priv fn mpr_nps_copy_string(
+    src_va: u64,
+    buf_va: u64,
+    size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if src_va == 0u64 || size_va == 0u64 || !accessible(size_va, 4u64, true) {
+        return mpr_finish(WN_BAD_POINTER)
+    }
+    let cap = rd_u32(size_va).to_u64()
+    if buf_va == 0u64 && cap != 0u64 { return mpr_finish(WN_BAD_POINTER) }
+    // Read into an owned Vec first so raw non-UTF-8 bytes are preserved and
+    // overlapping source/destination ranges behave like memmove.
+    let raw = match read_term_ansi_bytes(src_va, DEFAULT_MAX_STR_LEN) {
+        .Ok(b) => b
+        .Err(c) => {
+            if c == ERR_INSUFFICIENT_BUFFER { return mpr_finish(WN_BAD_VALUE) }
+            return mpr_finish(WN_BAD_POINTER)
+        }
+    }
+    let needed = raw.len() + 1u64
+    if cap < needed {
+        wr_u32(size_va, needed.to_u32())
+        return mpr_finish(WN_MORE_DATA)
+    }
+    if !accessible(buf_va, needed, true) { return mpr_finish(WN_BAD_POINTER) }
+    if raw.len() > 0u64 {
+        wr_bytes(buf_va, raw.view_of())
+    }
+    wr_u8(buf_va + raw.len(), 0u8)
+    WN_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch (`85` slots, `rel = id - 167`, `0..85`)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_mpr(
+    mut st: Win32T3NetRas2State,
+    rel: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match rel {
+        0u32 => mpr_broadcast_drive(a.rcx, a.i32_at(1u64), a.r8) // #1
+        1u32 => mpr_reconnect_profile(st, a.rcx, a.rdx, a.r8, a.r9, a.u32_at(4u64)) // #4
+        2u32 => ret_u32(mpr_reconnect_show(mut st, a.rcx, a.rdx)) // #5
+        3u32 => mpr_reconnect_end(st, a.rcx) // #6
+        4u32 => mpr_reconnect_update(st, a.rcx, a.rdx) // #7
+        5u32 => ret_u32(mpr_dialog_connect(mut st, a.rcx, a.u32_at(1u64))) // #8
+        6u32 => ret_u32(mpr_dialog_disconnect(mut st, a.rcx, a.u32_at(1u64))) // #9
+        7u32 => alloc_mem(mut st, a.u32_at(0u64).to_u64(), true) // MPR_Alloc @22
+        8u32 => if a.rcx != 0u64 && free_mem(mut st, a.rcx) { 1u64 } else { 0u64 } // MPR_Free @24
+        9u32 => realloc_mem(mut st, a.rcx, a.u32_at(1u64).to_u64(), true) // MPR_ReAlloc @23
+        10u32 => ret_u32(mpr_multinet_perf(mut st, a.rcx, a.rdx, false)) // MultinetGetConnectionPerformanceA
+        11u32 => ret_u32(mpr_multinet_perf(mut st, a.rcx, a.rdx, true)) // MultinetGetConnectionPerformanceW @12
+        12u32 => ret_u32(mpr_multinet_error_text_a(st, a.rcx, a.rdx, a.r8, a.r9)) // MultinetGetErrorTextA @13
+        13u32 => ret_u32(mpr_multinet_error_text_w(st, a.rcx, a.rdx, a.r8, a.r9)) // MultinetGetErrorTextW @14
+        14u32 => ret_u32(mpr_nps_auth_dialog_a(a.rcx)) // NPSAuthenticationDialogA
+        15u32 => ret_u32(mpr_nps_copy_string(a.rcx, a.rdx, a.r8)) // NPSCopyStringA
+        16u32 => ret_u32(mpr_nps_device_get_number(a.rcx, a.rdx, a.r8)) // NPSDeviceGetNumberA
+        17u32 => ret_u32(mpr_nps_device_get_string(a.u32_at(0u64), a.u32_at(1u64), a.r8, a.r9)) // NPSDeviceGetStringA
+        18u32 => ret_u32(mpr_nps_get_provider_handle(a.rcx)) // NPSGetProviderHandleA
+        19u32 => ret_u32(mpr_nps_provider_string(mut st, a.rcx, a.rdx, false)) // NPSGetProviderNameA
+        20u32 => ret_u32(mpr_nps_provider_string(mut st, a.rcx, a.rdx, true)) // NPSGetSectionNameA
+        21u32 => mpr_nps_notify_get_context(st, a.rcx) // NPSNotifyGetContextA
+        22u32 => ret_u32(mpr_nps_notify_register(mut st, a.u32_at(0u64), a.rdx)) // NPSNotifyRegisterA
+        23u32 => mpr_nps_set_custom_text_a(mut st, a.rcx) // NPSSetCustomTextA
+        24u32 => ret_u32(mpr_nps_set_extended_error(mut st, a.u32_at(0u64), a.rdx)) // NPSSetExtendedErrorA
+        25u32 => ret_u32(mpr_pwd_change_password(st, a.rcx, a.rdx, a.r9, false)) // PwdChangePasswordA
+        26u32 => ret_u32(mpr_pwd_change_password(st, a.rcx, a.rdx, a.r9, true)) // PwdChangePasswordW
+        27u32 => ret_u32(mpr_pwd_get_status(st, a.rcx, a.u32_at(1u64), a.r8, false)) // PwdGetPasswordStatusA
+        28u32 => ret_u32(mpr_pwd_get_status(st, a.rcx, a.u32_at(1u64), a.r8, true)) // PwdGetPasswordStatusW
+        29u32 => ret_u32(mpr_pwd_set_status(mut st, a.rcx, a.u32_at(1u64), a.u32_at(2u64), false)) // PwdSetPasswordStatusA
+        30u32 => ret_u32(mpr_pwd_set_status(mut st, a.rcx, a.u32_at(1u64), a.u32_at(2u64), true)) // PwdSetPasswordStatusW
+        31u32 => ret_u32(mpr_use_connection(mut st, a.rcx, a.rdx, a.r9, a.u32_at(4u64), 0u64, 0u64, 0u64, false)) // WNetAddConnection3A @17
+        32u32 => ret_u32(mpr_use_connection(mut st, a.rcx, a.rdx, a.r9, a.u32_at(4u64), 0u64, 0u64, 0u64, true)) // WNetAddConnection3W @18
+        33u32 => ret_u32(mpr_add_connection_simple(mut st, a.rcx, a.r8, false)) // WNetAddConnectionA
+        34u32 => ret_u32(mpr_add_connection_simple(mut st, a.rcx, a.r8, true)) // WNetAddConnectionW
+        35u32 => ret_u32(mpr_cache_password(mut st, a.rcx, a.u16_at(1u64), a.r8, a.u16_at(3u64), a.u8_at(4u64))) // WNetCachePassword
+        36u32 => ret_u32(mpr_cancel_connection(mut st, a.rcx, a.u32_at(1u64), false)) // WNetCancelConnectionA
+        37u32 => ret_u32(mpr_cancel_connection(mut st, a.rcx, a.u32_at(1u64), true)) // WNetCancelConnectionW
+        38u32 => {
+            st.mpr_active.clear()
+            0u64
+        } // WNetClearConnections
+        39u32 => ret_u32(mpr_dialog_connect(mut st, a.rcx, a.u32_at(1u64))) // WNetConnectionDialog
+        40u32 => ret_u32(mpr_dialog_connect1(mut st, a.rcx, false)) // WNetConnectionDialog1A
+        41u32 => ret_u32(mpr_dialog_connect1(mut st, a.rcx, true)) // WNetConnectionDialog1W
+        42u32 => ret_u32(mpr_dialog_disconnect(mut st, a.rcx, a.u32_at(1u64))) // WNetDisconnectDialog
+        43u32 => ret_u32(mpr_dialog_disconnect1(mut st, a.rcx, false)) // WNetDisconnectDialog1A
+        44u32 => ret_u32(mpr_dialog_disconnect1(mut st, a.rcx, true)) // WNetDisconnectDialog1W
+        45u32 => ret_u32(mpr_enum_cached_passwords(mut st, a.rcx, a.u16_at(1u64), a.u8_at(2u64), a.r9, a.u32_at(4u64))) // WNetEnumCachedPasswords
+        46u32 => ret_u32(mpr_enum_resource(mut st, a.rcx, a.rdx, a.r8, a.r9, false)) // WNetEnumResourceA
+        47u32 => ret_u32(mpr_enum_resource(mut st, a.rcx, a.rdx, a.r8, a.r9, true)) // WNetEnumResourceW
+        48u32 => ret_u32(mpr_fmx_get_perm_caps(st, a.rcx)) // WNetFMXGetPermCaps
+        49u32 => ret_u32(mpr_format_network_name(a.rcx, a.rdx, a.r8, a.r9, a.u32_at(4u64), a.u32_at(5u64), false)) // WNetFormatNetworkNameA
+        50u32 => ret_u32(mpr_format_network_name(a.rcx, a.rdx, a.r8, a.r9, a.u32_at(4u64), a.u32_at(5u64), true)) // WNetFormatNetworkNameW
+        51u32 => ret_u32(mpr_get_cached_password(st, a.rcx, a.u16_at(1u64), a.r8, a.r9, a.u8_at(4u64))) // WNetGetCachedPassword
+        52u32 => ret_u32(mpr_get_capabilities(a.u32_at(0u64))) // WNetGetCapabilities
+        53u32 => ret_u32(mpr_get_capabilities(a.u32_at(0u64))) // WNetGetCaps
+        54u32 => ret_u32(mpr_get_directory_type_a(st, a.rcx, a.rdx)) // WNetGetDirectoryTypeA
+        55u32 => ret_u32(mpr_get_home_directory_w(a.rdx, a.r8)) // WNetGetHomeDirectoryW
+        56u32 => ret_u32(mpr_get_last_error_api(st, a.rcx, a.rdx, a.u32_at(2u64), a.r9, a.u32_at(4u64), false)) // WNetGetLastErrorA
+        57u32 => ret_u32(mpr_get_last_error_api(st, a.rcx, a.rdx, a.u32_at(2u64), a.r9, a.u32_at(4u64), true)) // WNetGetLastErrorW
+        58u32 => ret_u32(mpr_get_network_information(a.rcx, a.rdx, false)) // WNetGetNetworkInformationA
+        59u32 => ret_u32(mpr_get_network_information(a.rcx, a.rdx, true)) // WNetGetNetworkInformationW
+        60u32 => ret_u32(mpr_get_property_text_a(st, a.u32_at(0u64), a.u32_at(1u64), a.r8, a.r9, a.u32_at(4u64), a.u32_at(5u64))) // WNetGetPropertyTextA
+        61u32 => ret_u32(mpr_get_provider_name(a.u32_at(0u64), a.rdx, a.r8, false)) // WNetGetProviderNameA
+        62u32 => ret_u32(mpr_get_provider_name(a.u32_at(0u64), a.rdx, a.r8, true)) // WNetGetProviderNameW
+        63u32 => ret_u32(mpr_get_resource_information(st, a.rcx, a.rdx, a.r8, a.r9, false)) // WNetGetResourceInformationA
+        64u32 => ret_u32(mpr_get_resource_information(st, a.rcx, a.rdx, a.r8, a.r9, true)) // WNetGetResourceInformationW
+        65u32 => ret_u32(mpr_get_resource_parent(st, a.rcx, a.rdx, a.r8, false)) // WNetGetResourceParentA
+        66u32 => ret_u32(mpr_get_resource_parent(st, a.rcx, a.rdx, a.r8, true)) // WNetGetResourceParentW
+        67u32 => ret_u32(mpr_network_session(a.rcx, false)) // WNetLogoffA
+        68u32 => ret_u32(mpr_network_session(a.rcx, true)) // WNetLogoffW
+        69u32 => ret_u32(mpr_network_session(a.rcx, false)) // WNetLogonA
+        70u32 => ret_u32(mpr_network_session(a.rcx, true)) // WNetLogonW
+        71u32 => ret_u32(mpr_property_dialog_a(mut st, a.rcx, a.u32_at(1u64), a.u32_at(2u64), a.r9, a.u32_at(4u64))) // WNetPropertyDialogA
+        72u32 => ret_u32(mpr_remove_cached_password(mut st, a.rcx, a.u16_at(1u64), a.u8_at(2u64))) // WNetRemoveCachedPassword
+        73u32 => ret_u32(mpr_restore_connection(mut st, a.rdx, true)) // WNetRestoreConnection
+        74u32 => ret_u32(mpr_restore_connection(mut st, a.rdx, false)) // WNetRestoreConnectionA
+        75u32 => ret_u32(mpr_restore_connection(mut st, a.rdx, true)) // WNetRestoreConnectionW
+        76u32 => ret_u32(mpr_finish(WN_NOT_SUPPORTED)) // WNetSetConnectionA
+        77u32 => ret_u32(mpr_finish(WN_NOT_SUPPORTED)) // WNetSetConnectionW
+        78u32 => mpr_set_last_error_api(mut st, a.u32_at(0u64), a.rdx, a.r8, false) // WNetSetLastErrorA
+        79u32 => mpr_set_last_error_api(mut st, a.u32_at(0u64), a.rdx, a.r8, true) // WNetSetLastErrorW
+        80u32 => ret_u32(mpr_use_connection(mut st, a.rcx, a.rdx, a.r9, a.u32_at(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), false)) // WNetUseConnectionA
+        81u32 => ret_u32(mpr_use_connection(mut st, a.rcx, a.rdx, a.r9, a.u32_at(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), true)) // WNetUseConnectionW
+        82u32 => ret_u32(mpr_verify_password(a.rcx, a.rdx)) // WNetVerifyPasswordA
+        83u32 => ret_u32(mpr_verify_password(a.rcx, a.rdx)) // WNetVerifyPasswordW
+        84u32 => 0u64 // _MPR_25 @25
+        _ => ret_u32(ERR_NOT_SUPPORTED)
+    }
+}

@@ -1,0 +1,985 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/tapi32/ and include/tapi.h (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/tapi32.rs.
+// Copyright the Wine project authors.
+
+/// `tapi32.dll`: Telephony API (TAPI 2.x) state machine (`182` exports,
+/// slots `289..471`; `tapiRequestDrop` and `tapiRequestMediaCall` are TSV
+/// `stub` rows and remain withheld).
+namespace win32_t3_net_ras_2
+
+priv const TAPI_API_LOW: u32 = 0x0001_0003u32
+priv const TAPI_API_HIGH: u32 = 0x0002_0002u32
+
+priv const LINEERR_SUCCESS: u32 = 0u32
+priv const LINEERR_BADDEVICEID: u32 = 0x8000_0002u32
+priv const LINEERR_INCOMPATIBLEAPIVERSION: u32 = 0x8000_000Cu32
+priv const LINEERR_INVALADDRESS: u32 = 0x8000_0010u32
+priv const LINEERR_INVALAPPHANDLE: u32 = 0x8000_0014u32
+priv const LINEERR_INVALCALLHANDLE: u32 = 0x8000_0018u32
+priv const LINEERR_INVALCALLSTATE: u32 = 0x8000_001Cu32
+priv const LINEERR_INVALLINEHANDLE: u32 = 0x8000_002Bu32
+priv const LINEERR_INVALLOCATION: u32 = 0x8000_002Du32
+priv const LINEERR_INVALPOINTER: u32 = 0x8000_0035u32
+priv const LINEERR_NOMEM: u32 = 0x8000_0044u32
+priv const LINEERR_OPERATIONFAILED: u32 = 0x8000_0048u32
+priv const LINEERR_OPERATIONUNAVAIL: u32 = 0x8000_0049u32
+priv const LINEERR_STRUCTURETOOSMALL: u32 = 0x8000_004Du32
+
+priv const PHONEERR_BADDEVICEID: u32 = 0x9000_0002u32
+priv const PHONEERR_INCOMPATIBLEAPIVERSION: u32 = 0x9000_0005u32
+priv const PHONEERR_INVALAPPHANDLE: u32 = 0x9000_0006u32
+priv const PHONEERR_INVALPHONEHANDLE: u32 = 0x9000_0015u32
+priv const PHONEERR_INVALPOINTER: u32 = 0x9000_0016u32
+priv const PHONEERR_OPERATIONUNAVAIL: u32 = 0x9000_0021u32
+
+priv const TAPIERR_INVALDESTADDRESS: u32 = 0xFFFF_FFFEu32 // -2
+
+priv const STRINGFORMAT_ASCII: u32 = 1u32
+priv const STRINGFORMAT_UNICODE: u32 = 3u32
+priv const LINEADDRESSMODE_ADDRESSID: u32 = 1u32
+priv const LINEBEARERMODE_VOICE: u32 = 1u32
+priv const LINEBEARERMODE_DATA: u32 = 8u32
+priv const LINEMEDIAMODE_INTERACTIVEVOICE: u32 = 4u32
+priv const LINEMEDIAMODE_DATAMODEM: u32 = 0x10u32
+priv const LINEINITIALIZEEXOPTION_USEEVENT: u32 = 2u32
+
+priv const LINECALLSTATE_IDLE: u32 = 0x1u32
+priv const LINECALLSTATE_DIALING: u32 = 0x10u32
+priv const LINECALLSTATE_CONNECTED: u32 = 0x100u32
+priv const LINECALLSTATE_ONHOLD: u32 = 0x400u32
+priv const LINECALLSTATE_DISCONNECTED: u32 = 0x4000u32
+priv const LINECALLPRIVILEGE_OWNER: u32 = 0x4u32
+
+priv const LINE_CALLSTATE: u32 = 2u32
+priv const LINE_REPLY: u32 = 12u32
+
+priv const LINETRANSLATERESULT_CANONICAL: u32 = 1u32
+priv const LINETRANSLATERESULT_INTERNATIONAL: u32 = 2u32
+priv const LINETRANSLATERESULT_LONGDISTANCE: u32 = 4u32
+priv const LINETRANSLATERESULT_LOCAL: u32 = 8u32
+
+priv const VIRTUAL_LINE_COUNT: u32 = 1u32
+priv const VIRTUAL_PHONE_COUNT: u32 = 0u32
+
+// Win64 #[repr(C)] struct sizes matching crates/win32-rt/src/misc/tapi32.rs
+priv const LINEINITEXPARAMS_SIZE: u64 = 32u64
+priv const LINEDEVCAPS_SIZE: u64 = 240u64
+priv const LINECALLSTATUS_SIZE: u64 = 36u64
+priv const LINEDEVSTATUS_SIZE: u64 = 76u64
+priv const LINETRANSLATECAPS_SIZE: u64 = 44u64
+priv const LINELOCATIONENTRY_SIZE: u64 = 68u64
+priv const LINECARDENTRY_SIZE: u64 = 44u64
+priv const LINETRANSLATEOUTPUT_SIZE: u64 = 40u64
+priv const LINECOUNTRYLIST_SIZE: u64 = 24u64
+priv const LINECOUNTRYENTRY_SIZE: u64 = 44u64
+priv const LINEMESSAGE_SIZE: u64 = 40u64
+priv const VARSTRING_SIZE: u64 = 24u64
+
+priv fn tapi_key(h: u64) -> Option<u32> {
+    if h == 0u64 || h > std.u32.MAX.to_u64() { .None } else { .Some(low_u32(h)) }
+}
+
+priv fn tapi_alloc_handle(mut st: Win32T3NetRas2State) -> u32 {
+    alloc_u32_id(mut st.tapi_next_handle, 0x0000_1000u32)
+}
+
+priv fn tapi_alloc_req_id(mut st: Win32T3NetRas2State) -> u32 {
+    let r = st.tapi_next_req_id
+    let nxt = if r == std.i32.MAX { 1i32 } else { r + 1i32 }
+    st.tapi_next_req_id = nxt
+    r.cast_unsigned()
+}
+
+priv fn tapi_encode(s: str, wide: bool) -> Vec<u8> {
+    if wide { encode_wide_z(s) } else { encode_ansi_z(s) }
+}
+
+priv fn tapi_push_blob(mut blob: std.bytes.Bytes, base_off: u64, s: str, wide: bool) -> (u32, u32) {
+    let b = tapi_encode(s, wide)
+    let off = base_off + blob.len()
+    blob.push_bytes(b.view_of())
+    (low_u32(b.len()), low_u32(off))
+}
+
+priv fn tapi_push_msg(mut st: Win32T3NetRas2State, app_h: u32, msg: TapiLineMessage) -> u64 {
+    let .Some(app) = st.tapi_line_apps.remove(app_h) else { return 0u64 }
+    app.messages.push(msg)
+    let evt = app.event_handle
+    st.tapi_line_apps.insert(app_h, move app)
+    evt
+}
+
+priv fn tapi_current_loc(st: Win32T3NetRas2State) -> TapiLocation {
+    for i in 0u64..st.tapi_locations.len() {
+        if st.tapi_locations[i].id == st.tapi_current_location_id {
+            return st.tapi_locations[i].clone()
+        }
+    }
+    if st.tapi_locations.len() > 0u64 {
+        return st.tapi_locations[0u64].clone()
+    }
+    TapiLocation {
+        id: 1u32, name: "Default Location", country_code: 1u32,
+        area_code: "212", local_access: "", ld_access: "1", cancel_cw: "*70,",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Line initialization, shutdown, negotiation, caps & open/close
+// ---------------------------------------------------------------------------
+
+priv fn tapi_line_init(
+    mut st: Win32T3NetRas2State,
+    lph_va: u64,
+    name_va: u64,
+    ndevs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if lph_va == 0u64 || ndevs_va == 0u64 || !accessible(lph_va, 8u64, true) || !accessible(ndevs_va, 4u64, true) {
+        return LINEERR_INVALPOINTER
+    }
+    let name = if name_va == 0u64 { "" } else { read_ansi_z(name_va, DEFAULT_MAX_STR_LEN) }
+    let h = tapi_alloc_handle(mut st)
+    st.tapi_line_apps.insert(h, TapiLineApp {
+        app_name: move name, api_version: TAPI_API_LOW, event_handle: 0u64, messages: [], msg_head: 0u64,
+    })
+    wr_u64(lph_va, h.to_u64())
+    wr_u32(ndevs_va, VIRTUAL_LINE_COUNT)
+    LINEERR_SUCCESS
+}
+
+priv fn tapi_line_init_ex(
+    mut st: Win32T3NetRas2State,
+    lph_va: u64,
+    name_va: u64,
+    ndevs_va: u64,
+    ver_va: u64,
+    params_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if lph_va == 0u64 || ndevs_va == 0u64 || ver_va == 0u64 || params_va == 0u64
+        || !accessible(lph_va, 8u64, true)
+        || !accessible(ndevs_va, 4u64, true)
+        || !accessible(ver_va, 4u64, true)
+        || !accessible(params_va, LINEINITEXPARAMS_SIZE, true)
+    {
+        return LINEERR_INVALPOINTER
+    }
+    let total_sz = rd_u32(params_va)
+    let min_sz = low_u32(LINEINITEXPARAMS_SIZE)
+    if total_sz < min_sz { return LINEERR_STRUCTURETOOSMALL }
+    let req_ver = rd_u32(ver_va)
+    if req_ver < TAPI_API_LOW { return LINEERR_INCOMPATIBLEAPIVERSION }
+    let neg_ver = if req_ver < TAPI_API_HIGH { req_ver } else { TAPI_API_HIGH }
+    let opts = rd_u32(params_va + 12u64)
+    let evt: u64 = 0u64
+    if opts == LINEINITIALIZEEXOPTION_USEEVENT {
+        evt = NetRas2Host.create_event(false, false)
+        if evt == 0u64 { return LINEERR_NOMEM }
+        wr_u64(params_va + 16u64, evt)
+    }
+    wr_u32(params_va + 4u64, min_sz)
+    wr_u32(params_va + 8u64, min_sz)
+    wr_u32(ver_va, neg_ver)
+    let name = if name_va == 0u64 { "" }
+        else if wide { read_wide_z(name_va, DEFAULT_MAX_STR_LEN) }
+        else { read_ansi_z(name_va, DEFAULT_MAX_STR_LEN) }
+    let h = tapi_alloc_handle(mut st)
+    st.tapi_line_apps.insert(h, TapiLineApp {
+        app_name: move name, api_version: neg_ver, event_handle: evt, messages: [], msg_head: 0u64,
+    })
+    wr_u64(lph_va, h.to_u64())
+    wr_u32(ndevs_va, VIRTUAL_LINE_COUNT)
+    LINEERR_SUCCESS
+}
+
+priv fn tapi_line_shutdown(mut st: Win32T3NetRas2State, h_app: u64) -> u32 needs { NetRas2Host } {
+    let .Some(ak) = tapi_key(h_app) else { return LINEERR_INVALAPPHANDLE }
+    let .Some(entry) = st.tapi_line_apps.remove(ak) else { return LINEERR_INVALAPPHANDLE }
+    let owned: Set<u32> = Set.new()
+    for lk in st.tapi_lines.keys_view() {
+        if st.tapi_lines.get_view(lk) is .Some(l) {
+            if l.app_handle == ak { let _ = owned.insert(lk) }
+        }
+    }
+    for lk in owned.items_view() {
+        let _ = st.tapi_lines.remove(lk)
+    }
+    let call_keys: Vec<u32> = []
+    for ck in st.tapi_calls.keys_view() {
+        if st.tapi_calls.get_view(ck) is .Some(c) {
+            if owned.contains(c.line_handle) { call_keys.push(ck) }
+        }
+    }
+    for ck in call_keys.view_of() {
+        let _ = st.tapi_calls.remove(ck)
+    }
+    if entry.event_handle != 0u64 {
+        let _ = NetRas2Host.close_handle(entry.event_handle)
+    }
+    LINEERR_SUCCESS
+}
+
+priv fn tapi_line_get_dev_caps(
+    st: Win32T3NetRas2State,
+    h_app: u64,
+    dev_id: u32,
+    caps_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if caps_va == 0u64 || !accessible(caps_va, 4u64, false) { return LINEERR_INVALPOINTER }
+    let .Some(ak) = tapi_key(h_app) else { return LINEERR_INVALAPPHANDLE }
+    if !st.tapi_line_apps.contains(ak) { return LINEERR_INVALAPPHANDLE }
+    if dev_id >= VIRTUAL_LINE_COUNT { return LINEERR_BADDEVICEID }
+    let total = rd_u32(caps_va).to_u64()
+    if total < LINEDEVCAPS_SIZE { return LINEERR_STRUCTURETOOSMALL }
+    if !accessible(caps_va, LINEDEVCAPS_SIZE, true) { return LINEERR_INVALPOINTER }
+    let prov = tapi_encode("Virtual TAPI Service Provider", wide)
+    let name = tapi_encode("Virtual TAPI Line 0", wide)
+    let needed = LINEDEVCAPS_SIZE + prov.len() + name.len()
+    wr_zero(caps_va, LINEDEVCAPS_SIZE)
+    wr_u32(caps_va, low_u32(total))
+    wr_u32(caps_va + 4u64, low_u32(needed))
+    wr_u32(caps_va + 28u64, 0x0001_0000u32 + dev_id)
+    wr_u32(caps_va + 40u64, if wide { STRINGFORMAT_UNICODE } else { STRINGFORMAT_ASCII })
+    wr_u32(caps_va + 44u64, LINEADDRESSMODE_ADDRESSID)
+    wr_u32(caps_va + 48u64, 1u32)
+    wr_u32(caps_va + 52u64, LINEBEARERMODE_VOICE | LINEBEARERMODE_DATA)
+    wr_u32(caps_va + 56u64, 56000u32)
+    wr_u32(caps_va + 60u64, LINEMEDIAMODE_INTERACTIVEVOICE | LINEMEDIAMODE_DATAMODEM)
+    wr_u32(caps_va + 116u64, 1u32)
+    let cursor = LINEDEVCAPS_SIZE
+    if cursor + prov.len() <= total && accessible(caps_va + cursor, prov.len(), true) {
+        wr_u32(caps_va + 12u64, low_u32(prov.len()))
+        wr_u32(caps_va + 16u64, low_u32(cursor))
+        wr_bytes(caps_va + cursor, prov.view_of())
+        cursor += prov.len()
+    }
+    if cursor + name.len() <= total && accessible(caps_va + cursor, name.len(), true) {
+        wr_u32(caps_va + 32u64, low_u32(name.len()))
+        wr_u32(caps_va + 36u64, low_u32(cursor))
+        wr_bytes(caps_va + cursor, name.view_of())
+        cursor += name.len()
+    }
+    wr_u32(caps_va + 8u64, low_u32(cursor))
+    LINEERR_SUCCESS
+}
+
+priv fn tapi_line_open(
+    mut st: Win32T3NetRas2State,
+    h_app: u64,
+    dev_id: u32,
+    lph_line: u64,
+    cb_inst: u64,
+    media_modes: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if lph_line == 0u64 || !accessible(lph_line, 8u64, true) { return LINEERR_INVALPOINTER }
+    if dev_id >= VIRTUAL_LINE_COUNT { return LINEERR_BADDEVICEID }
+    let .Some(ak) = tapi_key(h_app) else { return LINEERR_INVALAPPHANDLE }
+    if !st.tapi_line_apps.contains(ak) { return LINEERR_INVALAPPHANDLE }
+    let hl = tapi_alloc_handle(mut st)
+    st.tapi_lines.insert(hl, TapiLine {
+        app_handle: ak, callback_instance: cb_inst, media_modes, line_states: 0u32, addr_states: 0u32,
+    })
+    wr_u64(lph_line, hl.to_u64())
+    LINEERR_SUCCESS
+}
+
+priv fn tapi_line_make_call(
+    mut st: Win32T3NetRas2State,
+    h_line: u64,
+    lph_call: u64,
+    dest_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if lph_call == 0u64 || !accessible(lph_call, 8u64, true) { return LINEERR_INVALPOINTER }
+    let .Some(lk) = tapi_key(h_line) else { return LINEERR_INVALLINEHANDLE }
+    let .Some(line) = st.tapi_lines.get_cloned(lk) else { return LINEERR_INVALLINEHANDLE }
+    let dest = if dest_va == 0u64 { "" }
+        else if wide { read_wide_z(dest_va, DEFAULT_MAX_STR_LEN) }
+        else { read_ansi_z(dest_va, DEFAULT_MAX_STR_LEN) }
+    let hc = tapi_alloc_handle(mut st)
+    let req_id = tapi_alloc_req_id(mut st)
+    st.tapi_calls.insert(hc, TapiCall {
+        line_handle: lk, dest_address: move dest, state: LINECALLSTATE_DIALING,
+        privilege: LINECALLPRIVILEGE_OWNER, app_specific: 0u32, media_mode: line.media_modes,
+    })
+    let _ = tapi_push_msg(mut st, line.app_handle, TapiLineMessage {
+        h_device: 0u32, message_id: LINE_REPLY, callback_instance: line.callback_instance,
+        param1: req_id.to_u64(), param2: 0u64, param3: 0u64,
+    })
+    let evt = tapi_push_msg(mut st, line.app_handle, TapiLineMessage {
+        h_device: hc, message_id: LINE_CALLSTATE, callback_instance: line.callback_instance,
+        param1: LINECALLSTATE_DIALING.to_u64(), param2: 0u64, param3: line.media_modes.to_u64(),
+    })
+    if evt != 0u64 { let _ = NetRas2Host.set_event(evt) }
+    wr_u64(lph_call, hc.to_u64())
+    req_id
+}
+
+priv fn tapi_line_drop(
+    mut st: Win32T3NetRas2State,
+    h_call: u64,
+) -> u32 needs { NetRas2Host } {
+    let .Some(ck) = tapi_key(h_call) else { return LINEERR_INVALCALLHANDLE }
+    let .Some(call) = st.tapi_calls.remove(ck) else { return LINEERR_INVALCALLHANDLE }
+    call.state = LINECALLSTATE_IDLE
+    let lk = call.line_handle
+    st.tapi_calls.insert(ck, move call)
+    let req_id = tapi_alloc_req_id(mut st)
+    if st.tapi_lines.get_cloned(lk) is .Some(line) {
+        let _ = tapi_push_msg(mut st, line.app_handle, TapiLineMessage {
+            h_device: ck, message_id: LINE_CALLSTATE, callback_instance: line.callback_instance,
+            param1: LINECALLSTATE_IDLE.to_u64(), param2: 0u64, param3: 0u64,
+        })
+        let evt = tapi_push_msg(mut st, line.app_handle, TapiLineMessage {
+            h_device: 0u32, message_id: LINE_REPLY, callback_instance: line.callback_instance,
+            param1: req_id.to_u64(), param2: 0u64, param3: 0u64,
+        })
+        if evt != 0u64 { let _ = NetRas2Host.set_event(evt) }
+    }
+    req_id
+}
+
+priv fn tapi_line_get_message(
+    mut st: Win32T3NetRas2State,
+    h_app: u64,
+    msg_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if msg_va == 0u64 || !accessible(msg_va, LINEMESSAGE_SIZE, true) { return LINEERR_INVALPOINTER }
+    let .Some(ak) = tapi_key(h_app) else { return LINEERR_INVALAPPHANDLE }
+    let .Some(app) = st.tapi_line_apps.remove(ak) else { return LINEERR_INVALAPPHANDLE }
+    if app.msg_head >= app.messages.len() {
+        st.tapi_line_apps.insert(ak, move app)
+        return LINEERR_OPERATIONFAILED
+    }
+    let msg = app.messages[app.msg_head]
+    app.msg_head += 1u64
+    if app.msg_head == app.messages.len() {
+        app.messages.clear()
+        app.msg_head = 0u64
+    }
+    st.tapi_line_apps.insert(ak, move app)
+    wr_u32(msg_va, msg.h_device)
+    wr_u32(msg_va + 4u64, msg.message_id)
+    wr_u64(msg_va + 8u64, msg.callback_instance)
+    wr_u64(msg_va + 16u64, msg.param1)
+    wr_u64(msg_va + 24u64, msg.param2)
+    wr_u64(msg_va + 32u64, msg.param3)
+    LINEERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 2. Address translation, translate caps, country list
+// ---------------------------------------------------------------------------
+
+priv fn is_dial_char(b: u8, allow_plus: bool) -> bool {
+    is_ascii_digit(b) || b == 42u8 || b == 35u8 || b == 44u8 || b == 84u8 || b == 80u8
+        || (allow_plus && b == 43u8)
+}
+
+priv fn filter_ascii_bytes(s: str, digits_only: bool, allow_plus: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if digits_only {
+            if is_ascii_digit(ch) { b.push_byte(ch) }
+        } else if is_dial_char(ch, allow_plus) {
+            b.push_byte(ch)
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn translate_phone(raw: str, loc: TapiLocation) -> (str, str, u32, u32) {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("+") {
+        let rest = trimmed[1u64..trimmed.len()]
+        let cc_len: u64 = 0u64
+        let cc_val: u32 = 0u32
+        while cc_len < rest.len() && cc_len < 3u64 && is_ascii_digit(rest.byte(cc_len)) {
+            cc_val = cc_val * 10u32 + (rest.byte(cc_len) - 48u8).to_u32()
+            cc_len += 1u64
+        }
+        let dest_cc = if cc_len > 0u64 { cc_val } else { loc.country_code }
+        let rem = rest[cc_len..rest.len()].trim()
+        let area = ""
+        let sub = rem.clone()
+        if rem.starts_with("(") {
+            let after = rem[1u64..rem.len()]
+            let close = after.len()
+            for i in 0u64..after.len() {
+                if after.byte(i) == 41u8 { close = i; break }
+            }
+            if close < after.len() {
+                area = after[0u64..close].trim()
+                sub = after[(close + 1u64)..after.len()].trim()
+            }
+        }
+        let sub_d = filter_ascii_bytes(sub, false, false)
+        let area_d = filter_ascii_bytes(area, true, false)
+        let cc_s = u32_to_dec(dest_cc)
+        if dest_cc != loc.country_code {
+            return (
+                "${loc.local_access}011$cc_s$area_d$sub_d",
+                "+$cc_s ($area) $sub",
+                dest_cc,
+                LINETRANSLATERESULT_CANONICAL | LINETRANSLATERESULT_INTERNATIONAL,
+            )
+        }
+        if !area_d.is_empty() && area_d != loc.area_code {
+            return (
+                "${loc.local_access}${loc.ld_access}$area_d$sub_d",
+                "${loc.ld_access} ($area_d) $sub",
+                dest_cc,
+                LINETRANSLATERESULT_CANONICAL | LINETRANSLATERESULT_LONGDISTANCE,
+            )
+        }
+        let dial = "${loc.local_access}$sub_d"
+        let disp = if sub.is_empty() { move sub_d } else { move sub }
+        return (move dial, move disp, dest_cc, LINETRANSLATERESULT_CANONICAL | LINETRANSLATERESULT_LOCAL)
+    }
+    let dial = filter_ascii_bytes(trimmed, false, true)
+    (move dial, move trimmed, loc.country_code, LINETRANSLATERESULT_LOCAL)
+}
+
+priv fn tapi_translate_address(
+    st: Win32T3NetRas2State,
+    h_app: u64,
+    addr_va: u64,
+    out_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if out_va == 0u64 || !accessible(out_va, 4u64, false) { return LINEERR_INVALPOINTER }
+    if addr_va == 0u64 { return LINEERR_INVALADDRESS }
+    let total = rd_u32(out_va).to_u64()
+    if total < LINETRANSLATEOUTPUT_SIZE { return LINEERR_STRUCTURETOOSMALL }
+    if !accessible(out_va, LINETRANSLATEOUTPUT_SIZE, true) { return LINEERR_INVALPOINTER }
+    if h_app != 0u64 {
+        let .Some(ak) = tapi_key(h_app) else { return LINEERR_INVALAPPHANDLE }
+        if !st.tapi_line_apps.contains(ak) { return LINEERR_INVALAPPHANDLE }
+    }
+    let raw = if wide { read_wide_z(addr_va, DEFAULT_MAX_STR_LEN) } else { read_ansi_z(addr_va, DEFAULT_MAX_STR_LEN) }
+    let loc = tapi_current_loc(st)
+    let cur_cc = loc.country_code
+    let (dial, disp, dest_cc, flags) = translate_phone(raw, loc)
+    let dial_b = tapi_encode(dial, wide)
+    let disp_b = tapi_encode(disp, wide)
+    let needed = LINETRANSLATEOUTPUT_SIZE + dial_b.len() + disp_b.len()
+    wr_zero(out_va, LINETRANSLATEOUTPUT_SIZE)
+    wr_u32(out_va, low_u32(total))
+    wr_u32(out_va + 4u64, low_u32(needed))
+    wr_u32(out_va + 28u64, cur_cc)
+    wr_u32(out_va + 32u64, dest_cc)
+    wr_u32(out_va + 36u64, flags)
+    let cursor = LINETRANSLATEOUTPUT_SIZE
+    if cursor + dial_b.len() <= total && accessible(out_va + cursor, dial_b.len(), true) {
+        wr_u32(out_va + 12u64, low_u32(dial_b.len()))
+        wr_u32(out_va + 16u64, low_u32(cursor))
+        wr_bytes(out_va + cursor, dial_b.view_of())
+        cursor += dial_b.len()
+    }
+    if cursor + disp_b.len() <= total && accessible(out_va + cursor, disp_b.len(), true) {
+        wr_u32(out_va + 20u64, low_u32(disp_b.len()))
+        wr_u32(out_va + 24u64, low_u32(cursor))
+        wr_bytes(out_va + cursor, disp_b.view_of())
+        cursor += disp_b.len()
+    }
+    wr_u32(out_va + 8u64, low_u32(cursor))
+    LINEERR_SUCCESS
+}
+
+priv fn tapi_get_translate_caps(
+    st: Win32T3NetRas2State,
+    h_app: u64,
+    caps_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if caps_va == 0u64 || !accessible(caps_va, 4u64, false) { return LINEERR_INVALPOINTER }
+    let total = rd_u32(caps_va).to_u64()
+    if total < LINETRANSLATECAPS_SIZE { return LINEERR_STRUCTURETOOSMALL }
+    if !accessible(caps_va, LINETRANSLATECAPS_SIZE, true) { return LINEERR_INVALPOINTER }
+    if h_app != 0u64 {
+        let .Some(ak) = tapi_key(h_app) else { return LINEERR_INVALAPPHANDLE }
+        if !st.tapi_line_apps.contains(ak) { return LINEERR_INVALAPPHANDLE }
+    }
+    let nlocs = st.tapi_locations.len()
+    let loc_list_sz = nlocs * LINELOCATIONENTRY_SIZE
+    let card_list_sz = LINECARDENTRY_SIZE
+    let str_base = LINETRANSLATECAPS_SIZE + loc_list_sz + card_list_sz
+    let blob = std.bytes.Bytes.new()
+    let loc_words: Vec<[u32; 17]> = Vec.with_capacity(nlocs)
+    for i in 0u64..nlocs {
+        let l = st.tapi_locations[i]
+        let (ns, no) = tapi_push_blob(mut blob, str_base, l.name, wide)
+        let (as_, ao) = tapi_push_blob(mut blob, str_base, l.area_code, wide)
+        let (las, lao) = tapi_push_blob(mut blob, str_base, l.local_access, wide)
+        let (lds, ldo) = tapi_push_blob(mut blob, str_base, l.ld_access, wide)
+        let (cws, cwo) = tapi_push_blob(mut blob, str_base, l.cancel_cw, wide)
+        loc_words.push([
+            l.id, ns, no, l.country_code, as_, ao, 1u32,
+            las, lao, lds, ldo, 0u32, 0u32, l.country_code, 1u32, cws, cwo,
+        ])
+    }
+    let (cns, cno) = tapi_push_blob(mut blob, str_base, "None (Direct Call)", wide)
+    let (srs, sro) = tapi_push_blob(mut blob, str_base, "G", wide)
+    let (lrs, lro) = tapi_push_blob(mut blob, str_base, "1FG", wide)
+    let (irs, iro) = tapi_push_blob(mut blob, str_base, "011EFG", wide)
+    let card_words: [u32; 11] = [1u32, cns, cno, 0u32, srs, sro, lrs, lro, irs, iro, 1u32]
+    let needed = str_base + blob.len()
+    if total < needed || !accessible(caps_va, needed, true) {
+        wr_zero(caps_va, LINETRANSLATECAPS_SIZE)
+        wr_u32(caps_va, low_u32(total))
+        wr_u32(caps_va + 4u64, low_u32(needed))
+        wr_u32(caps_va + 8u64, low_u32(LINETRANSLATECAPS_SIZE))
+        return LINEERR_SUCCESS
+    }
+    wr_u32(caps_va, low_u32(total))
+    wr_u32(caps_va + 4u64, low_u32(needed))
+    wr_u32(caps_va + 8u64, low_u32(needed))
+    wr_u32(caps_va + 12u64, low_u32(nlocs))
+    wr_u32(caps_va + 16u64, low_u32(loc_list_sz))
+    wr_u32(caps_va + 20u64, low_u32(LINETRANSLATECAPS_SIZE))
+    wr_u32(caps_va + 24u64, st.tapi_current_location_id)
+    wr_u32(caps_va + 28u64, 1u32)
+    wr_u32(caps_va + 32u64, low_u32(card_list_sz))
+    wr_u32(caps_va + 36u64, low_u32(LINETRANSLATECAPS_SIZE + loc_list_sz))
+    wr_u32(caps_va + 40u64, 1u32)
+    for i in 0u64..nlocs {
+        let base = caps_va + LINETRANSLATECAPS_SIZE + i * LINELOCATIONENTRY_SIZE
+        let w = loc_words[i]
+        for j in 0u64..17u64 { wr_u32(base + j * 4u64, w[j]) }
+    }
+    let cbase = caps_va + LINETRANSLATECAPS_SIZE + loc_list_sz
+    for j in 0u64..11u64 { wr_u32(cbase + j * 4u64, card_words[j]) }
+    wr_bytes(caps_va + str_base, blob.view_of())
+    LINEERR_SUCCESS
+}
+
+priv const TAPI_COUNTRIES: [(u32, u32, str, str, str, str); 4] = [
+    (1u32, 1u32, "United States of America", "G", "1FG", "011EFG")
+    (44u32, 44u32, "United Kingdom", "G", "0FG", "00EFG")
+    (49u32, 49u32, "Germany", "G", "0FG", "00EFG")
+    (81u32, 81u32, "Japan", "G", "0FG", "010EFG")
+]
+
+priv fn tapi_get_country(
+    country_id: u32,
+    list_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if list_va == 0u64 || !accessible(list_va, 4u64, false) { return LINEERR_INVALPOINTER }
+    let total = rd_u32(list_va).to_u64()
+    if total < LINECOUNTRYLIST_SIZE { return LINEERR_STRUCTURETOOSMALL }
+    if !accessible(list_va, LINECOUNTRYLIST_SIZE, true) { return LINEERR_INVALPOINTER }
+    let sel: Vec<u64> = []
+    for i in 0u64..4u64 {
+        if country_id == 0u32 || TAPI_COUNTRIES[i].0 == country_id { sel.push(i) }
+    }
+    let entries_bytes = sel.len() * LINECOUNTRYENTRY_SIZE
+    let str_base = LINECOUNTRYLIST_SIZE + entries_bytes
+    let blob = std.bytes.Bytes.new()
+    let rows: Vec<[u32; 11]> = Vec.with_capacity(sel.len())
+    for i in 0u64..sel.len() {
+        let c = TAPI_COUNTRIES[sel[i]]
+        let (ns, no) = tapi_push_blob(mut blob, str_base, c.2, wide)
+        let (ss, so) = tapi_push_blob(mut blob, str_base, c.3, wide)
+        let (ls, lo) = tapi_push_blob(mut blob, str_base, c.4, wide)
+        let (is_, io) = tapi_push_blob(mut blob, str_base, c.5, wide)
+        let nxt = if i + 1u64 < sel.len() { TAPI_COUNTRIES[sel[i + 1u64]].0 } else { 0u32 }
+        rows.push([c.0, c.1, nxt, ns, no, ss, so, ls, lo, is_, io])
+    }
+    let needed = str_base + blob.len()
+    if total < needed || !accessible(list_va, needed, true) {
+        wr_u32(list_va, low_u32(total))
+        wr_u32(list_va + 4u64, low_u32(needed))
+        wr_u32(list_va + 8u64, low_u32(LINECOUNTRYLIST_SIZE))
+        wr_u32(list_va + 12u64, 0u32)
+        wr_u32(list_va + 16u64, 0u32)
+        wr_u32(list_va + 20u64, low_u32(LINECOUNTRYLIST_SIZE))
+        return LINEERR_SUCCESS
+    }
+    wr_u32(list_va, low_u32(total))
+    wr_u32(list_va + 4u64, low_u32(needed))
+    wr_u32(list_va + 8u64, low_u32(needed))
+    wr_u32(list_va + 12u64, low_u32(rows.len()))
+    wr_u32(list_va + 16u64, low_u32(entries_bytes))
+    wr_u32(list_va + 20u64, low_u32(LINECOUNTRYLIST_SIZE))
+    for i in 0u64..rows.len() {
+        let base = list_va + LINECOUNTRYLIST_SIZE + i * LINECOUNTRYENTRY_SIZE
+        let w = rows[i]
+        for j in 0u64..11u64 { wr_u32(base + j * 4u64, w[j]) }
+    }
+    wr_bytes(list_va + str_base, blob.view_of())
+    LINEERR_SUCCESS
+}
+
+priv fn tapi_set_call_state(mut st: Win32T3NetRas2State, h_call: u64, new_state: u32) -> u32 {
+    let .Some(ck) = tapi_key(h_call) else { return LINEERR_INVALCALLHANDLE }
+    let .Some(c) = st.tapi_calls.remove(ck) else { return LINEERR_INVALCALLHANDLE }
+    c.state = new_state
+    st.tapi_calls.insert(ck, move c)
+    tapi_alloc_req_id(mut st)
+}
+
+priv fn tapi_get_location_info(
+    st: Win32T3NetRas2State,
+    cc_va: u64,
+    city_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let loc = tapi_current_loc(st)
+    let cc = u32_to_dec(loc.country_code)
+    let area = loc.area_code
+    if wide {
+        write_wide_trunc(cc, cc_va, 8u32)
+        write_wide_trunc(area, city_va, 8u32)
+    } else {
+        write_ansi_trunc(cc, cc_va, 8u32)
+        write_ansi_trunc(area, city_va, 8u32)
+    }
+    LINEERR_SUCCESS
+}
+
+priv fn tapi_phone_init_ex(
+    mut st: Win32T3NetRas2State,
+    lph_va: u64,
+    name_va: u64,
+    ndevs_va: u64,
+    ver_va: u64,
+    params_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if lph_va == 0u64 || ndevs_va == 0u64 || ver_va == 0u64 || params_va == 0u64
+        || !accessible(lph_va, 8u64, true)
+        || !accessible(ndevs_va, 4u64, true)
+        || !accessible(ver_va, 4u64, true)
+    {
+        return PHONEERR_INVALPOINTER
+    }
+    let req_ver = rd_u32(ver_va)
+    if req_ver < TAPI_API_LOW { return PHONEERR_INCOMPATIBLEAPIVERSION }
+    let neg_ver = if req_ver < TAPI_API_HIGH { req_ver } else { TAPI_API_HIGH }
+    wr_u32(ver_va, neg_ver)
+    let name = if name_va == 0u64 { "" }
+        else if wide { read_wide_z(name_va, DEFAULT_MAX_STR_LEN) }
+        else { read_ansi_z(name_va, DEFAULT_MAX_STR_LEN) }
+    let h = tapi_alloc_handle(mut st)
+    st.tapi_phone_apps.insert(h, TapiPhoneApp { app_name: move name, api_version: neg_ver })
+    wr_u64(lph_va, h.to_u64())
+    wr_u32(ndevs_va, VIRTUAL_PHONE_COUNT)
+    LINEERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch (`289..471`, local index `0..182`, split into 2 bands <= 96 arms)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_tapi32_0(
+    mut st: Win32T3NetRas2State,
+    rel: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match rel {
+        0u32 | 5u32 => ret_u32(tapi_set_call_state(mut st, a.rcx, LINECALLSTATE_CONNECTED)) // lineAccept, lineAnswer
+        1u32 | 2u32 | 3u32 | 53u32 | 54u32 | 55u32 | 64u32 | 65u32 | 66u32 => ret_u32(LINEERR_OPERATIONFAILED) // lineAddProvider*, lineGetID*, lineGetProviderList*
+        4u32 | 6u32 | 7u32 | 9u32 | 10u32 | 11u32 | 12u32 | 13u32 | 14u32 | 15u32
+        | 16u32 | 18u32 | 19u32 | 24u32 | 25u32 | 26u32 | 27u32 | 62u32 | 67u32 | 68u32
+        | 73u32 | 74u32 | 90u32 | 91u32 | 92u32 | 93u32 | 94u32 | 95u32 => ret_u32(LINEERR_OPERATIONUNAVAIL)
+        8u32 => { // lineClose
+            let .Some(lk) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALLINEHANDLE) }
+            if st.tapi_lines.remove(lk).is_none() { return ret_u32(LINEERR_INVALLINEHANDLE) }
+            st.tapi_calls.retain { _, c => c.line_handle != lk }
+            ret_u32(LINEERR_SUCCESS)
+        }
+        17u32 => { // lineDeallocateCall
+            let .Some(ck) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            let .Some(c) = st.tapi_calls.get_view(ck) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            if c.state != LINECALLSTATE_IDLE && c.state != LINECALLSTATE_DISCONNECTED {
+                return ret_u32(LINEERR_INVALCALLSTATE)
+            }
+            let _ = st.tapi_calls.remove(ck)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        20u32 | 21u32 | 22u32 => { // lineDial{,A,W}
+            let .Some(ck) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            let .Some(c) = st.tapi_calls.remove(ck) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            if a.rdx != 0u64 {
+                c.dest_address = if rel == 22u32 { read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN) } else { read_ansi_z(a.rdx, DEFAULT_MAX_STR_LEN) }
+            }
+            c.state = LINECALLSTATE_DIALING
+            st.tapi_calls.insert(ck, move c)
+            ret_u32(tapi_alloc_req_id(mut st))
+        }
+        23u32 => ret_u32(tapi_line_drop(mut st, a.rcx)) // lineDrop
+        28u32 | 29u32 | 30u32 | 82u32 | 83u32 | 84u32 => { // lineGenerateDigits*, lineGenerateTone, lineMonitor*
+            if tapi_key(a.rcx) is .Some(ck) && st.tapi_calls.contains(ck) { ret_u32(LINEERR_SUCCESS) }
+            else { ret_u32(LINEERR_INVALCALLHANDLE) }
+        }
+        31u32 | 32u32 => { // lineGetAddressCaps{,A}
+            if a.arg(5u64) == 0u64 { ret_u32(LINEERR_INVALPOINTER) }
+            else if !(tapi_key(a.rcx) is .Some(ak) && st.tapi_line_apps.contains(ak)) { ret_u32(LINEERR_INVALAPPHANDLE) }
+            else if low_u32(a.rdx) >= VIRTUAL_LINE_COUNT { ret_u32(LINEERR_BADDEVICEID) }
+            else { ret_u32(LINEERR_OPERATIONUNAVAIL) }
+        }
+        33u32 | 34u32 => { // lineGetAddressID{,A}
+            if a.rdx == 0u64 || !accessible(a.rdx, 4u64, true) { ret_u32(LINEERR_INVALPOINTER) }
+            else if !(tapi_key(a.rcx) is .Some(lk) && st.tapi_lines.contains(lk)) { ret_u32(LINEERR_INVALLINEHANDLE) }
+            else { wr_u32(a.rdx, 0u32); ret_u32(LINEERR_SUCCESS) }
+        }
+        35u32 | 36u32 => { // lineGetAddressStatus{,A}
+            if a.r8 == 0u64 { ret_u32(LINEERR_INVALPOINTER) }
+            else if !(tapi_key(a.rcx) is .Some(lk) && st.tapi_lines.contains(lk)) { ret_u32(LINEERR_INVALLINEHANDLE) }
+            else { ret_u32(LINEERR_OPERATIONUNAVAIL) }
+        }
+        37u32 | 38u32 => { // lineGetAppPriority{,A}
+            let p = a.arg(5u64)
+            if p != 0u64 && accessible(p, 4u64, true) { wr_u32(p, 0u32) }
+            ret_u32(LINEERR_SUCCESS)
+        }
+        39u32 | 40u32 | 41u32 | 43u32 => { // lineGetCallInfo*, lineGetConfRelatedCalls
+            if a.rdx == 0u64 { ret_u32(LINEERR_INVALPOINTER) }
+            else if !(tapi_key(a.rcx) is .Some(ck) && st.tapi_calls.contains(ck)) { ret_u32(LINEERR_INVALCALLHANDLE) }
+            else { ret_u32(LINEERR_OPERATIONUNAVAIL) }
+        }
+        42u32 => { // lineGetCallStatus
+            if a.rdx == 0u64 || !accessible(a.rdx, 4u64, false) { return ret_u32(LINEERR_INVALPOINTER) }
+            let total = rd_u32(a.rdx)
+            let min_sz = low_u32(LINECALLSTATUS_SIZE)
+            if total < min_sz { return ret_u32(LINEERR_STRUCTURETOOSMALL) }
+            if !accessible(a.rdx, LINECALLSTATUS_SIZE, true) { return ret_u32(LINEERR_INVALPOINTER) }
+            let .Some(ck) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            let .Some(c) = st.tapi_calls.get_view(ck) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            wr_zero(a.rdx, LINECALLSTATUS_SIZE)
+            wr_u32(a.rdx, total)
+            wr_u32(a.rdx + 4u64, min_sz)
+            wr_u32(a.rdx + 8u64, min_sz)
+            wr_u32(a.rdx + 12u64, c.state)
+            wr_u32(a.rdx + 20u64, c.privilege)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        44u32 | 45u32 => ret_u32(tapi_get_country(low_u32(a.rcx), a.r8, false)) // lineGetCountry{,A}
+        46u32 => ret_u32(tapi_get_country(low_u32(a.rcx), a.r8, true)) // lineGetCountryW
+        47u32 | 48u32 => ret_u32(tapi_line_get_dev_caps(st, a.rcx, low_u32(a.rdx), a.arg(4u64), false)) // lineGetDevCaps{,A}
+        49u32 => ret_u32(tapi_line_get_dev_caps(st, a.rcx, low_u32(a.rdx), a.arg(4u64), true)) // lineGetDevCapsW
+        50u32 | 51u32 | 52u32 => { // lineGetDevConfig{,A,W}
+            if a.rdx == 0u64 || !accessible(a.rdx, 4u64, false) { return ret_u32(LINEERR_INVALPOINTER) }
+            if low_u32(a.rcx) >= VIRTUAL_LINE_COUNT { return ret_u32(LINEERR_BADDEVICEID) }
+            let total = rd_u32(a.rdx)
+            let min_sz = low_u32(VARSTRING_SIZE)
+            if total < min_sz { return ret_u32(LINEERR_STRUCTURETOOSMALL) }
+            if !accessible(a.rdx, VARSTRING_SIZE, true) { return ret_u32(LINEERR_INVALPOINTER) }
+            wr_zero(a.rdx, VARSTRING_SIZE)
+            wr_u32(a.rdx, total)
+            wr_u32(a.rdx + 4u64, min_sz)
+            wr_u32(a.rdx + 8u64, min_sz)
+            wr_u32(a.rdx + 12u64, STRINGFORMAT_ASCII)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        56u32 | 57u32 | 58u32 => { wr_null_ptr(a.r8); ret_u32(LINEERR_OPERATIONUNAVAIL) } // lineGetIcon{,A,W}
+        59u32 | 60u32 => { // lineGetLineDevStatus{,A}
+            if a.rdx == 0u64 || !accessible(a.rdx, 4u64, false) { return ret_u32(LINEERR_INVALPOINTER) }
+            let total = rd_u32(a.rdx)
+            let min_sz = low_u32(LINEDEVSTATUS_SIZE)
+            if total < min_sz { return ret_u32(LINEERR_STRUCTURETOOSMALL) }
+            if !accessible(a.rdx, LINEDEVSTATUS_SIZE, true) { return ret_u32(LINEERR_INVALPOINTER) }
+            let .Some(lk) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALLINEHANDLE) }
+            let .Some(line) = st.tapi_lines.get_cloned(lk) else { return ret_u32(LINEERR_INVALLINEHANDLE) }
+            let active: u32 = 0u32
+            let held: u32 = 0u32
+            for c in st.tapi_calls.values_view() {
+                if c.line_handle == lk && c.state != LINECALLSTATE_IDLE { active += 1u32 }
+                if c.line_handle == lk && c.state == LINECALLSTATE_ONHOLD { held += 1u32 }
+            }
+            wr_zero(a.rdx, LINEDEVSTATUS_SIZE)
+            wr_u32(a.rdx, total)
+            wr_u32(a.rdx + 4u64, min_sz)
+            wr_u32(a.rdx + 8u64, min_sz)
+            wr_u32(a.rdx + 12u64, 1u32)
+            wr_u32(a.rdx + 16u64, line.media_modes)
+            wr_u32(a.rdx + 20u64, active)
+            wr_u32(a.rdx + 24u64, held)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        61u32 => ret_u32(tapi_line_get_message(mut st, a.rcx, a.rdx)) // lineGetMessage
+        63u32 => { // lineGetNumRings
+            if a.r8 == 0u64 || !accessible(a.r8, 4u64, true) { ret_u32(LINEERR_INVALPOINTER) }
+            else if !(tapi_key(a.rcx) is .Some(lk) && st.tapi_lines.contains(lk)) { ret_u32(LINEERR_INVALLINEHANDLE) }
+            else { wr_u32(a.r8, 0u32); ret_u32(LINEERR_SUCCESS) }
+        }
+        69u32 => { // lineGetStatusMessages
+            let .Some(lk) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALLINEHANDLE) }
+            let .Some(line) = st.tapi_lines.get_view(lk) else { return ret_u32(LINEERR_INVALLINEHANDLE) }
+            if a.rdx != 0u64 && accessible(a.rdx, 4u64, true) { wr_u32(a.rdx, line.line_states) }
+            if a.r8 != 0u64 && accessible(a.r8, 4u64, true) { wr_u32(a.r8, line.addr_states) }
+            ret_u32(LINEERR_SUCCESS)
+        }
+        70u32 | 71u32 => ret_u32(tapi_get_translate_caps(st, a.rcx, a.r8, false)) // lineGetTranslateCaps{,A}
+        72u32 => ret_u32(tapi_get_translate_caps(st, a.rcx, a.r8, true)) // lineGetTranslateCapsW
+        75u32 => ret_u32(tapi_set_call_state(mut st, a.rcx, LINECALLSTATE_ONHOLD)) // lineHold
+        76u32 => ret_u32(tapi_line_init(mut st, a.rcx, a.r9, a.arg(4u64))) // lineInitialize
+        77u32 => ret_u32(tapi_line_init_ex(mut st, a.rcx, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), false)) // lineInitializeExA
+        78u32 => ret_u32(tapi_line_init_ex(mut st, a.rcx, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), true)) // lineInitializeExW
+        79u32 | 80u32 => ret_u32(tapi_line_make_call(mut st, a.rcx, a.rdx, a.r8, false)) // lineMakeCall{,A}
+        81u32 => ret_u32(tapi_line_make_call(mut st, a.rcx, a.rdx, a.r8, true)) // lineMakeCallW
+        85u32 => { // lineNegotiateAPIVersion
+            let out_ver = a.arg(4u64)
+            let ext_id = a.arg(5u64)
+            if out_ver == 0u64 || !accessible(out_ver, 4u64, true) { return ret_u32(LINEERR_INVALPOINTER) }
+            if !(tapi_key(a.rcx) is .Some(ak) && st.tapi_line_apps.contains(ak)) { return ret_u32(LINEERR_INVALAPPHANDLE) }
+            if low_u32(a.rdx) >= VIRTUAL_LINE_COUNT { return ret_u32(LINEERR_BADDEVICEID) }
+            let lo = low_u32(a.r8)
+            let hi = low_u32(a.r9)
+            if lo > TAPI_API_HIGH || hi < TAPI_API_LOW || lo > hi { return ret_u32(LINEERR_INCOMPATIBLEAPIVERSION) }
+            wr_u32(out_ver, if hi < TAPI_API_HIGH { hi } else { TAPI_API_HIGH })
+            if ext_id != 0u64 && accessible(ext_id, 16u64, true) { wr_zero(ext_id, 16u64) }
+            ret_u32(LINEERR_SUCCESS)
+        }
+        86u32 => { // lineNegotiateExtVersion
+            let out_ext = a.arg(5u64)
+            if out_ext == 0u64 || !accessible(out_ext, 4u64, true) { return ret_u32(LINEERR_INVALPOINTER) }
+            if !(tapi_key(a.rcx) is .Some(ak) && st.tapi_line_apps.contains(ak)) { return ret_u32(LINEERR_INVALAPPHANDLE) }
+            if low_u32(a.rdx) >= VIRTUAL_LINE_COUNT { return ret_u32(LINEERR_BADDEVICEID) }
+            wr_u32(out_ext, 0u32)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        _ => ret_u32(tapi_line_open(mut st, a.rcx, low_u32(a.rdx), a.r8, a.arg(5u64), a.u32_at(7u64))) // 87..89: lineOpen{,A,W}
+    }
+}
+
+priv fn dispatch_tapi32_1(
+    mut st: Win32T3NetRas2State,
+    rel: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match rel {
+        96u32 | 97u32 | 98u32 | 99u32 | 100u32 | 101u32 | 102u32 | 103u32
+        | 117u32 | 120u32 | 121u32 | 122u32 | 123u32 | 125u32 | 129u32 | 130u32
+        | 131u32 | 132u32 | 134u32 | 135u32 => ret_u32(LINEERR_OPERATIONUNAVAIL)
+        104u32 | 105u32 | 113u32 | 118u32 | 119u32 => ret_u32(LINEERR_SUCCESS) // lineSetAppPriority*, lineSetMediaControl, lineSetTollList*
+        106u32 => { // lineSetAppSpecific
+            let .Some(ck) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            let .Some(c) = st.tapi_calls.remove(ck) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            c.app_specific = low_u32(a.rdx)
+            st.tapi_calls.insert(ck, move c)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        107u32 => { // lineSetCallParams
+            if tapi_key(a.rcx) is .Some(ck) && st.tapi_calls.contains(ck) { ret_u32(tapi_alloc_req_id(mut st)) }
+            else { ret_u32(LINEERR_INVALCALLHANDLE) }
+        }
+        108u32 => { // lineSetCallPrivilege
+            let .Some(ck) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            let .Some(c) = st.tapi_calls.remove(ck) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            c.privilege = low_u32(a.rdx)
+            st.tapi_calls.insert(ck, move c)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        109u32 => { // lineSetCurrentLocation
+            if a.rcx != 0u64 && !(tapi_key(a.rcx) is .Some(ak) && st.tapi_line_apps.contains(ak)) {
+                return ret_u32(LINEERR_INVALAPPHANDLE)
+            }
+            let loc_id = low_u32(a.rdx)
+            for i in 0u64..st.tapi_locations.len() {
+                if st.tapi_locations[i].id == loc_id {
+                    st.tapi_current_location_id = loc_id
+                    return ret_u32(LINEERR_SUCCESS)
+                }
+            }
+            ret_u32(LINEERR_INVALLOCATION)
+        }
+        110u32 | 111u32 | 112u32 => ret_u32(if low_u32(a.rcx) >= VIRTUAL_LINE_COUNT { LINEERR_BADDEVICEID } else { LINEERR_SUCCESS }) // lineSetDevConfig*
+        114u32 => { // lineSetMediaMode
+            let .Some(ck) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            let .Some(c) = st.tapi_calls.remove(ck) else { return ret_u32(LINEERR_INVALCALLHANDLE) }
+            c.media_mode = low_u32(a.rdx)
+            st.tapi_calls.insert(ck, move c)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        115u32 => { // lineSetNumRings
+            if tapi_key(a.rcx) is .Some(lk) && st.tapi_lines.contains(lk) { ret_u32(LINEERR_SUCCESS) }
+            else { ret_u32(LINEERR_INVALLINEHANDLE) }
+        }
+        116u32 => { // lineSetStatusMessages
+            let .Some(lk) = tapi_key(a.rcx) else { return ret_u32(LINEERR_INVALLINEHANDLE) }
+            let .Some(l) = st.tapi_lines.remove(lk) else { return ret_u32(LINEERR_INVALLINEHANDLE) }
+            l.line_states = low_u32(a.rdx)
+            l.addr_states = low_u32(a.r8)
+            st.tapi_lines.insert(lk, l)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        124u32 => ret_u32(tapi_line_shutdown(mut st, a.rcx)) // lineShutdown
+        126u32 | 127u32 => ret_u32(tapi_translate_address(st, a.rcx, a.r9, a.arg(6u64), false)) // lineTranslateAddress{,A}
+        128u32 => ret_u32(tapi_translate_address(st, a.rcx, a.r9, a.arg(6u64), true)) // lineTranslateAddressW
+        133u32 => ret_u32(tapi_set_call_state(mut st, a.rcx, LINECALLSTATE_CONNECTED)) // lineUnhold
+        136u32 => { // phoneClose
+            if tapi_key(a.rcx) is .Some(pk) && st.tapi_phones.remove(pk).is_some() { ret_u32(LINEERR_SUCCESS) }
+            else { ret_u32(PHONEERR_INVALPHONEHANDLE) }
+        }
+        137u32 | 138u32 | 139u32 => ret_u32(PHONEERR_OPERATIONUNAVAIL) // phoneConfigDialog*, phoneDevSpecific
+        143u32 | 144u32 | 150u32 | 151u32 => ret_u32(PHONEERR_BADDEVICEID) // phoneGetDevCaps*, phoneGetIcon*
+        153u32 => ret_u32(PHONEERR_INVALAPPHANDLE) // phoneGetMessage
+        140u32 | 141u32 | 142u32 | 145u32 | 146u32 | 147u32 | 148u32 | 149u32 | 152u32
+        | 154u32 | 155u32 | 156u32 | 157u32 | 158u32 | 165u32 | 166u32 | 167u32 | 168u32
+        | 169u32 | 170u32 | 171u32 | 172u32 | 173u32 | 174u32 => ret_u32(PHONEERR_INVALPHONEHANDLE)
+        159u32 => { // phoneInitialize
+            let lph = a.rcx
+            let ndevs = a.arg(4u64)
+            if lph == 0u64 || ndevs == 0u64 || !accessible(lph, 8u64, true) || !accessible(ndevs, 4u64, true) {
+                return ret_u32(PHONEERR_INVALPOINTER)
+            }
+            let name = if a.r9 == 0u64 { "" } else { read_ansi_z(a.r9, DEFAULT_MAX_STR_LEN) }
+            let h = tapi_alloc_handle(mut st)
+            st.tapi_phone_apps.insert(h, TapiPhoneApp { app_name: move name, api_version: TAPI_API_LOW })
+            wr_u64(lph, h.to_u64())
+            wr_u32(ndevs, VIRTUAL_PHONE_COUNT)
+            ret_u32(LINEERR_SUCCESS)
+        }
+        160u32 => ret_u32(tapi_phone_init_ex(mut st, a.rcx, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), false)) // phoneInitializeExA
+        161u32 => ret_u32(tapi_phone_init_ex(mut st, a.rcx, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), true)) // phoneInitializeExW
+        162u32 | 163u32 => { // phoneNegotiate{API,Ext}Version
+            if !(tapi_key(a.rcx) is .Some(ak) && st.tapi_phone_apps.contains(ak)) { ret_u32(PHONEERR_INVALAPPHANDLE) }
+            else if low_u32(a.rdx) >= VIRTUAL_PHONE_COUNT { ret_u32(PHONEERR_BADDEVICEID) }
+            else { ret_u32(LINEERR_SUCCESS) }
+        }
+        164u32 => { // phoneOpen
+            if a.r8 == 0u64 || !accessible(a.r8, 8u64, true) { ret_u32(PHONEERR_INVALPOINTER) }
+            else if !(tapi_key(a.rcx) is .Some(ak) && st.tapi_phone_apps.contains(ak)) { ret_u32(PHONEERR_INVALAPPHANDLE) }
+            else if low_u32(a.rdx) >= VIRTUAL_PHONE_COUNT { ret_u32(PHONEERR_BADDEVICEID) }
+            else {
+                let .Some(ak) = tapi_key(a.rcx) else { return ret_u32(PHONEERR_INVALAPPHANDLE) }
+                let h = tapi_alloc_handle(mut st)
+                st.tapi_phones.insert(h, TapiPhone { app_handle: ak })
+                wr_u64(a.r8, h.to_u64())
+                ret_u32(LINEERR_SUCCESS)
+            }
+        }
+        175u32 => { // phoneShutdown
+            let .Some(ak) = tapi_key(a.rcx) else { return ret_u32(PHONEERR_INVALAPPHANDLE) }
+            if st.tapi_phone_apps.remove(ak).is_none() { return ret_u32(PHONEERR_INVALAPPHANDLE) }
+            st.tapi_phones.retain { _, p => p.app_handle != ak }
+            ret_u32(LINEERR_SUCCESS)
+        }
+        176u32 | 177u32 => ret_u32(tapi_get_location_info(st, a.rcx, a.rdx, false)) // tapiGetLocationInfo{,A}
+        178u32 => ret_u32(tapi_get_location_info(st, a.rcx, a.rdx, true)) // tapiGetLocationInfoW
+        179u32 | 180u32 => { // tapiRequestMakeCall{,A}
+            if a.rcx == 0u64 || read_ansi_z(a.rcx, DEFAULT_MAX_STR_LEN).trim().is_empty() {
+                ret_u32(TAPIERR_INVALDESTADDRESS)
+            } else { ret_u32(LINEERR_SUCCESS) }
+        }
+        _ => { // 181: tapiRequestMakeCallW
+            if a.rcx == 0u64 || read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN).trim().is_empty() {
+                ret_u32(TAPIERR_INVALDESTADDRESS)
+            } else { ret_u32(LINEERR_SUCCESS) }
+        }
+    }
+}
+
+pub fn dispatch_tapi32(
+    mut st: Win32T3NetRas2State,
+    rel: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if rel < 96u32 { dispatch_tapi32_0(mut st, rel, a) }
+    else { dispatch_tapi32_1(mut st, rel, a) }
+}

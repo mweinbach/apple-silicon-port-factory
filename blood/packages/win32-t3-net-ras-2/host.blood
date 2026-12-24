@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{dhcpcsvc6,fwpuclnt,mpr,tapi32}.rs
+// and crates/win32-rt/src/misc/mpr/{broadcast615,dialog391,mr150,property374,
+// provider,reconnect614,retail}.rs (Wine 11.23 / 12.0-rc2; Copyright 1999
+// Ulrich Weigand, 2004 Mike McCormack for CodeWeavers Inc., 2008 Hans Leidekker
+// for CodeWeavers, 2009 Paul Chitescu, and the Wine project authors).
+
+/// Fail-closed host hook service `NetRas2Host` decoupling `win32_t3_net_ras_2`
+/// from POSIX/host networking (`dhcpcsvc6` IPv6 interfaces, `resolv.conf`,
+/// loopback stats), Winsock2 socket-security IOCTLs (`fwpuclnt`), kernel32
+/// events/environment/error formatting (`tapi32`, `mpr`), user32 modal dialog
+/// drivers & broadcasts (`mpr`), guest callback invocation (`WNetEnumCachedPasswords`,
+/// `NPSNotifyRegisterA`), and process-heap allocation.
+///
+/// The default `NetRas2Host.Unavailable` layer fails closed on every
+/// cross-package or host-backed operation without faking success.
+namespace win32_t3_net_ras_2
+
+/// Snapshot of a single IPv6 interface returned by `NetRas2Host.ipv6_interfaces`.
+@derive(Eq, Show)
+pub struct Ipv6InterfaceInfo {
+    pub name: str
+    pub index: u32
+    pub is_loopback: bool
+    pub addr: [u8; 16]
+    pub netmask: [u8; 16]
+}
+
+/// Snapshot of IPv6 resolver configuration returned by `NetRas2Host.resolv_v6`.
+@derive(Default, Eq)
+pub struct ResolvV6Info {
+    pub dns_servers: Vec<[u8; 16]> = []
+    pub domains: Vec<str> = []
+}
+
+/// Active loopback link statistics used by `MultinetGetConnectionPerformanceA/W`.
+@derive(Copy, Default, Eq, Show)
+pub struct LoopbackLinkStats {
+    pub speed_bps: u64 = 0u64
+    pub mtu: u32 = 0u32
+}
+
+/// Result of a delegated `WSAIoctl` call (`fwpuclnt` socket security).
+@derive(Copy, Default, Eq, Show)
+pub struct WsIoctlResult {
+    pub rc: i32 = -1i32
+    pub bytes_returned: u32 = 0u32
+}
+
+/// Outcome of a host-driven modal connect/disconnect/property dialog.
+@derive(Eq, Show)
+pub enum ModalDialogResult {
+    Confirmed { pub selected_index: u32, pub remote_text: str }
+    Cancelled
+    Error(u32)
+}
+
+/// Outcome of a host-driven reconnect progress dialog (`mpr.dll` `#5`).
+@derive(Copy, Eq, Show)
+pub enum ReconnectDialogResult {
+    Completed(u32)
+    Cancelled
+    Error(u32)
+}
+
+/// Host hook service for `win32_t3_net_ras_2`.
+pub service NetRas2Host default NetRas2Host.Unavailable {
+    // -----------------------------------------------------------------------
+    // Memory probing, heap delegation, thread identity, callbacks, time
+    // -----------------------------------------------------------------------
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn is_valid_callback(addr: u64) -> bool
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64>
+    /// Optional host process-heap allocator (`0` = fall back to state-owned `GuestHeap`).
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    fn heap_realloc(ptr: u64, bytes: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    /// Optional override for current Win32 thread ID (`0` = read TEB / `thr_self_id`).
+    fn current_thread_id() -> u32
+    /// Wall-clock Unix seconds (`.None` = unavailable, caller uses `0`).
+    fn unix_time_secs() -> Option<i64>
+
+    // -----------------------------------------------------------------------
+    // DHCPv6 & NSI loopback discovery
+    // -----------------------------------------------------------------------
+    fn ipv6_interfaces() -> Vec<Ipv6InterfaceInfo>
+    fn resolv_v6() -> ResolvV6Info
+    /// Returns `.Ok(.Some(stats))` for an up loopback adapter with `mtu > 0`,
+    /// `.Ok(.None)` when none exists (`WN_NO_NETWORK`), or `.Err(win32_code)`.
+    fn loopback_link_stats() -> Result<Option<LoopbackLinkStats>, u32>
+
+    // -----------------------------------------------------------------------
+    // Winsock2 socket security (`fwpuclnt.dll`)
+    // -----------------------------------------------------------------------
+    fn ws_ioctl(
+        sock: u64,
+        control: u32,
+        in_va: u64,
+        in_len: u32,
+        out_va: u64,
+        out_len: u32,
+        overlapped_va: u64,
+        completion_va: u64,
+    ) -> WsIoctlResult
+    fn ws_socket_peer_token(sock: u64, peer_va: u64, peer_len: u32) -> i32
+    fn ws_get_last_error() -> i32
+    fn ws_set_last_error(code: i32)
+
+    // -----------------------------------------------------------------------
+    // Kernel32 events, environment, system error text, guest identity
+    // -----------------------------------------------------------------------
+    fn create_event(manual_reset: bool, initial_state: bool) -> u64
+    fn check_event_modify(handle: u64) -> Result<(), u32>
+    fn set_event(handle: u64) -> bool
+    fn close_handle(handle: u64) -> bool
+    fn get_env(name: str) -> Option<str>
+    fn expand_env(template: str) -> Option<str>
+    fn system_message(code: u32) -> Option<str>
+    fn computer_name() -> str
+    fn user_name() -> str
+    fn has_mpr_dialog_resource(res_id: u16) -> bool
+
+    // -----------------------------------------------------------------------
+    // User32 windowing, broadcasts, and modal dialogs (`mpr.dll`)
+    // -----------------------------------------------------------------------
+    fn is_window(hwnd: u64) -> bool
+    /// Validate an optional owner window; returns an opaque generation token
+    /// (`0` for null owner) or a Win32 error (`WN_BAD_HANDLE` / `1408`).
+    fn validate_owner(hwnd: u64) -> Result<u64, u32>
+    fn is_interactive() -> bool
+    fn has_modal_driver() -> bool
+    fn broadcast_device_change(drive_index: u32, remove: bool, luid: u64) -> bool
+    fn show_warning_dialog(owner: u64, title: str, text: str) -> u32
+    fn run_connect_dialog(
+        owner: u64,
+        template: [u8],
+        drives: [str],
+        initial_remote: str,
+        ro_path: bool,
+    ) -> ModalDialogResult
+    fn run_disconnect_dialog(
+        owner: u64,
+        template: [u8],
+        rows: [str],
+    ) -> ModalDialogResult
+    fn run_property_dialog(
+        owner: u64,
+        template: [u8],
+        rows: [str],
+    ) -> ModalDialogResult
+    fn run_reconnect_dialog(
+        owner: u64,
+        template: [u8],
+        params_va: u64,
+        ready_event: u64,
+    ) -> ReconnectDialogResult
+    fn end_reconnect_dialog(hwnd: u64, result: i64) -> bool
+    fn post_reconnect_update(hwnd: u64, msg: u32, text_va: u64) -> bool
+}
+
+/// Fail-closed default `NetRas2Host` layer when no external host is wired.
+pub layer NetRas2Host.Unavailable: NetRas2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        is_valid_guest_span(addr, len)
+    }
+    fn is_valid_callback(_addr: u64) -> bool { false }
+    fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_realloc(_ptr: u64, _bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn current_thread_id() -> u32 { 0u32 }
+    fn unix_time_secs() -> Option<i64> { .None }
+
+    fn ipv6_interfaces() -> Vec<Ipv6InterfaceInfo> { [] }
+    fn resolv_v6() -> ResolvV6Info { ResolvV6Info {} }
+    fn loopback_link_stats() -> Result<Option<LoopbackLinkStats>, u32> { .Ok(.None) }
+
+    fn ws_ioctl(
+        _sock: u64,
+        _control: u32,
+        _in_va: u64,
+        _in_len: u32,
+        _out_va: u64,
+        _out_len: u32,
+        _overlapped_va: u64,
+        _completion_va: u64,
+    ) -> WsIoctlResult {
+        WsIoctlResult { rc: -1i32, bytes_returned: 0u32 }
+    }
+    fn ws_socket_peer_token(_sock: u64, _peer_va: u64, _peer_len: u32) -> i32 { -1i32 }
+    fn ws_get_last_error() -> i32 { 10045i32 } // WSAEOPNOTSUPP
+    fn ws_set_last_error(_code: i32) {}
+
+    fn create_event(_manual_reset: bool, _initial_state: bool) -> u64 { 0u64 }
+    fn check_event_modify(_handle: u64) -> Result<(), u32> { .Err(6u32) } // ERROR_INVALID_HANDLE
+    fn set_event(_handle: u64) -> bool { false }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn get_env(_name: str) -> Option<str> { .None }
+    fn expand_env(_template: str) -> Option<str> { .None }
+    fn system_message(_code: u32) -> Option<str> { .None }
+    fn computer_name() -> str { "WIN64PORT" }
+    fn user_name() -> str { "user" }
+    fn has_mpr_dialog_resource(_res_id: u16) -> bool { false }
+
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn validate_owner(hwnd: u64) -> Result<u64, u32> {
+        if hwnd == 0u64 { .Ok(0u64) } else { .Err(6u32) } // WN_BAD_HANDLE
+    }
+    fn is_interactive() -> bool { false }
+    fn has_modal_driver() -> bool { false }
+    fn broadcast_device_change(_drive_index: u32, _remove: bool, _luid: u64) -> bool { false }
+    fn show_warning_dialog(_owner: u64, _title: str, _text: str) -> u32 { 1459u32 }
+    fn run_connect_dialog(
+        _owner: u64,
+        _template: [u8],
+        _drives: [str],
+        _initial_remote: str,
+        _ro_path: bool,
+    ) -> ModalDialogResult {
+        .Error(1459u32)
+    }
+    fn run_disconnect_dialog(
+        _owner: u64,
+        _template: [u8],
+        _rows: [str],
+    ) -> ModalDialogResult {
+        .Error(1459u32)
+    }
+    fn run_property_dialog(
+        _owner: u64,
+        _template: [u8],
+        _rows: [str],
+    ) -> ModalDialogResult {
+        .Error(1459u32)
+    }
+    fn run_reconnect_dialog(
+        _owner: u64,
+        _template: [u8],
+        _params_va: u64,
+        _ready_event: u64,
+    ) -> ReconnectDialogResult {
+        .Error(1459u32)
+    }
+    fn end_reconnect_dialog(_hwnd: u64, _result: i64) -> bool { false }
+    fn post_reconnect_update(_hwnd: u64, _msg: u32, _text_va: u64) -> bool { false }
+}

@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/dhcpcsvc6/ (LGPL-2.1-or-later) via
+// crates/win32-rt/src/misc/dhcpcsvc6.rs.
+// Copyright the Wine project authors.
+
+/// `dhcpcsvc6.dll`: Windows DHCPv6 Client API (`22` exports, slots `0..22`).
+/// Host IPv6 interface enumeration, `/etc/resolv.conf` parsing, and wall-clock
+/// time delegate through `NetRas2Host` (fail-closed `.Unavailable` default).
+namespace win32_t3_net_ras_2
+
+pub const DHCPV6_CAPI_VERSION: u32 = 2u32
+
+pub const DHCPV6_OPTION_CLIENTID: u32 = 1u32
+pub const DHCPV6_OPTION_SERVERID: u32 = 2u32
+pub const DHCPV6_OPTION_IA_NA: u32 = 3u32
+pub const DHCPV6_OPTION_DNS_SERVERS: u32 = 23u32
+pub const DHCPV6_OPTION_DOMAIN_LIST: u32 = 24u32
+pub const DHCPV6_OPTION_SNTP_SERVERS: u32 = 31u32
+
+// Win64 #[repr(C)] sizes
+priv const DHCPV6_CAPI_PARAMS_SIZE: u64 = 32u64
+priv const DHCPV6_CAPI_PARAMS_ARRAY_SIZE: u64 = 16u64
+priv const DHCPV6_CAPI_CLASSID_SIZE: u64 = 24u64
+priv const DHCPV6_LEASE_INFO_SIZE: u64 = 72u64
+priv const MAX_DHCPV6_PARAMS: u64 = 256u64
+
+priv fn deterministic_if_guid_str(name: str, index: u32) -> str {
+    let h1: u64 = 0xCBF2_9CE4_8422_2325u64 ^ 0x4946_4755u64
+    let h2: u64 = 0xAF63_DC4C_8601_EC8Cu64 ^ (index.to_u64() << 32u64)
+    for i in 0u64..name.len() {
+        let b = name.byte(i).to_u64()
+        h1 = wrapping_mul64(h1 ^ b, 0x0000_0100_0000_01B3u64)
+        h2 = wrapping_mul64(h2 ^ wrapping_mul64(b, 0x9E37_79B9u64), 0x0000_0100_0000_01B3u64)
+    }
+    let lo = (h1 & 0x0FFF_FFFF_FFFF_FFFFu64) | 0x4000_0000_0000_0000u64
+    let hi = (h2 & 0xFFFF_FFFF_FFFF_FF3Fu64) | 0x0000_0000_0000_0080u64
+    format_guid_braced(Guid { lo, hi })
+}
+
+priv fn dhcp_find_adapter(
+    ifaces: [Ipv6InterfaceInfo],
+    adapter_name: str,
+) -> Option<u64> {
+    if !adapter_name.is_empty() {
+        for i in 0u64..ifaces.len() {
+            let a = ifaces[i]
+            if ascii_eq_ci(a.name, adapter_name)
+                || ascii_eq_ci(deterministic_if_guid_str(a.name, a.index), adapter_name)
+            {
+                return .Some(i)
+            }
+        }
+    }
+    for i in 0u64..ifaces.len() {
+        if !ifaces[i].is_loopback { return .Some(i) }
+    }
+    if ifaces.len() > 0u64 { .Some(0u64) } else { .None }
+}
+
+priv fn encode_dns_domain_list(domains: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..domains.len() {
+        let dom = domains[i]
+        let pos: u64 = 0u64
+        while pos <= dom.len() {
+            let start = pos
+            while pos < dom.len() && dom.byte(pos) != 46u8 {
+                pos += 1u64
+            }
+            let llen = pos - start
+            if llen > 0u64 && llen <= 63u64 {
+                out.push_byte(llen.to_u8())
+                for j in start..pos {
+                    out.push_byte(dom.byte(j))
+                }
+            }
+            pos += 1u64
+        }
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn synthesize_duid_ll(adapter_index: u32) -> Vec<u8> {
+    // RFC 8415 DUID-LL: type=3 (BE), hwtype=1 Ethernet (BE), 6-byte MAC
+    [
+        0x00u8,
+        0x03u8,
+        0x00u8,
+        0x01u8,
+        0x02u8,
+        0x00u8,
+        low_u8((adapter_index >> 24u32).to_u64()),
+        low_u8((adapter_index >> 16u32).to_u64()),
+        low_u8((adapter_index >> 8u32).to_u64()),
+        low_u8(adapter_index.to_u64()),
+    ]
+}
+
+priv fn write_lease_info(
+    dst: u64,
+    iface: Ipv6InterfaceInfo,
+    now: i64,
+) needs { port_guest_mem.GuestMemSys } {
+    wr_zero(dst, DHCPV6_LEASE_INFO_SIZE)
+    wr_u32(dst, iface.index)
+    wr_bytes16(dst + 4u64, iface.addr)
+    wr_bytes16(dst + 20u64, iface.netmask)
+    wr_i64(dst + 40u64, now)
+    wr_i64(dst + 48u64, now + 86400i64)
+    wr_i64(dst + 56u64, now + 43200i64)
+    wr_i64(dst + 64u64, now + 75600i64)
+}
+
+priv fn dhcp_capi_initialize(
+    mut st: Win32T3NetRas2State,
+    version_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if version_va != 0u64 && accessible(version_va, 4u64, true) {
+        wr_u32(version_va, DHCPV6_CAPI_VERSION)
+    }
+    if st.dhcp_init_count < std.u32.MAX {
+        st.dhcp_init_count += 1u32
+    }
+    ERR_SUCCESS
+}
+
+priv fn dhcp_capi_cleanup(mut st: Win32T3NetRas2State) {
+    if st.dhcp_init_count > 0u32 {
+        st.dhcp_init_count -= 1u32
+    }
+}
+
+priv fn dhcp_request_params(
+    reserved: u64,
+    adapter_name_va: u64,
+    recd_params_va: u64,
+    buffer_va: u64,
+    p_size_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if reserved != 0u64 || p_size_va == 0u64 || recd_params_va == 0u64 {
+        return ERR_INVALID_PARAMETER
+    }
+    if !accessible(p_size_va, 4u64, true) || !accessible(recd_params_va, DHCPV6_CAPI_PARAMS_ARRAY_SIZE, false) {
+        return ERR_INVALID_PARAMETER
+    }
+    let n_params = rd_u32(recd_params_va).to_u64()
+    let params_va = rd_u64(recd_params_va + 8u64)
+    if (n_params > 0u64 && params_va == 0u64) || n_params > MAX_DHCPV6_PARAMS {
+        return ERR_INVALID_PARAMETER
+    }
+    if n_params > 0u64 && !accessible_units(params_va, n_params, DHCPV6_CAPI_PARAMS_SIZE, true) {
+        return ERR_INVALID_PARAMETER
+    }
+    let adapter_str = read_wide_z(adapter_name_va, DEFAULT_MAX_STR_LEN)
+    let ifaces = NetRas2Host.ipv6_interfaces()
+    let adapter_idx: u32 = match dhcp_find_adapter(ifaces.view_of(), adapter_str) {
+        .Some(i) => ifaces[i].index
+        .None => 1u32
+    }
+    let resolv = NetRas2Host.resolv_v6()
+
+    let payloads: Vec<Option<Vec<u8>>> = Vec.with_capacity(n_params)
+    let total_needed: u64 = 0u64
+    for i in 0u64..n_params {
+        let opt_id = rd_u32(params_va + i * DHCPV6_CAPI_PARAMS_SIZE + 4u64)
+        let data: Option<Vec<u8>> = match opt_id {
+            1u32 => .Some(synthesize_duid_ll(adapter_idx))
+            2u32 => .Some(synthesize_duid_ll(0xFFFF_0001u32))
+            23u32 => {
+                if resolv.dns_servers.len() == 0u64 {
+                    .None
+                } else {
+                    let b = std.bytes.Bytes.with_capacity(resolv.dns_servers.len() * 16u64)
+                    for j in 0u64..resolv.dns_servers.len() {
+                        let ip = resolv.dns_servers[j]
+                        for k in 0u64..16u64 {
+                            b.push_byte(ip[k])
+                        }
+                    }
+                    .Some(std.bytes.Bytes.into_vec(move b))
+                }
+            }
+            24u32 => {
+                if resolv.domains.len() == 0u64 {
+                    .None
+                } else {
+                    .Some(encode_dns_domain_list(resolv.domains.view_of()))
+                }
+            }
+            _ => .None
+        }
+        if data is .Some(v) {
+            let .Some(next) = checked_add64(total_needed, v.len()) else {
+                return ERR_INVALID_PARAMETER
+            }
+            if next > std.u32.MAX.to_u64() { return ERR_INVALID_PARAMETER }
+            total_needed = next
+        }
+        payloads.push(move data)
+    }
+
+    let cap = rd_u32(p_size_va).to_u64()
+    if total_needed > 0u64 && (buffer_va == 0u64 || cap < total_needed) {
+        wr_u32(p_size_va, low_u32(total_needed))
+        return ERR_MORE_DATA
+    }
+    if total_needed > 0u64 && !accessible(buffer_va, total_needed, true) {
+        return ERR_INVALID_PARAMETER
+    }
+
+    let offset: u64 = 0u64
+    for i in 0u64..n_params {
+        let p_entry = params_va + i * DHCPV6_CAPI_PARAMS_SIZE
+        match payloads[i] {
+            .Some(bytes) if bytes.len() > 0u64 && buffer_va != 0u64 => {
+                let dst = buffer_va + offset
+                wr_bytes(dst, bytes.view_of())
+                wr_u64(p_entry + 16u64, dst)
+                wr_u32(p_entry + 24u64, low_u32(bytes.len()))
+                offset += bytes.len()
+            }
+            _ => {
+                wr_u64(p_entry + 16u64, 0u64)
+                wr_u32(p_entry + 24u64, 0u32)
+            }
+        }
+    }
+    wr_u32(p_size_va, low_u32(offset))
+    ERR_SUCCESS
+}
+
+priv fn dhcp_is_enabled(
+    st: Win32T3NetRas2State,
+    adapter_name_va: u64,
+    enabled_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if adapter_name_va == 0u64 || enabled_va == 0u64 || !accessible(enabled_va, 4u64, true) {
+        return ERR_INVALID_PARAMETER
+    }
+    let name = read_wide_z(adapter_name_va, DEFAULT_MAX_STR_LEN)
+    let key = ascii_to_lower(name)
+    if st.dhcp_enabled_adapters.get_cloned(key) is .Some(flag) {
+        wr_u32(enabled_va, if flag { 1u32 } else { 0u32 })
+        return ERR_SUCCESS
+    }
+    let ifaces = NetRas2Host.ipv6_interfaces()
+    let has_v6 = dhcp_find_adapter(ifaces.view_of(), name).is_some()
+    wr_u32(enabled_va, if has_v6 { 1u32 } else { 0u32 })
+    ERR_SUCCESS
+}
+
+priv fn dhcp_enable_dhcp(
+    mut st: Win32T3NetRas2State,
+    adapter_name_va: u64,
+    enable: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if adapter_name_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let key = ascii_to_lower(read_wide_z(adapter_name_va, DEFAULT_MAX_STR_LEN))
+    st.dhcp_enabled_adapters.insert(move key, enable != 0u32)
+    ERR_SUCCESS
+}
+
+priv fn dhcp_query_lease_info(
+    mut st: Win32T3NetRas2State,
+    adapter_name_va: u64,
+    lease_info_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if adapter_name_va == 0u64 || lease_info_out == 0u64 || !accessible(lease_info_out, 8u64, true) {
+        return ERR_INVALID_PARAMETER
+    }
+    let name = read_wide_z(adapter_name_va, DEFAULT_MAX_STR_LEN)
+    let ifaces = NetRas2Host.ipv6_interfaces()
+    let .Some(idx) = dhcp_find_adapter(ifaces.view_of(), name) else {
+        wr_u64(lease_info_out, 0u64)
+        return ERR_FILE_NOT_FOUND
+    }
+    let mem = alloc_mem(mut st, DHCPV6_LEASE_INFO_SIZE, true)
+    if mem == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
+    let now = NetRas2Host.unix_time_secs() ?? 0i64
+    write_lease_info(mem, ifaces[idx], now)
+    wr_u64(lease_info_out, mem)
+    ERR_SUCCESS
+}
+
+priv fn dhcp_query_lease_info_array(
+    mut st: Win32T3NetRas2State,
+    count_va: u64,
+    array_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if count_va == 0u64 || array_out == 0u64
+        || !accessible(count_va, 4u64, true)
+        || !accessible(array_out, 8u64, true)
+    {
+        return ERR_INVALID_PARAMETER
+    }
+    let ifaces = NetRas2Host.ipv6_interfaces()
+    if ifaces.len() == 0u64 {
+        wr_u32(count_va, 0u32)
+        wr_u64(array_out, 0u64)
+        return ERR_SUCCESS
+    }
+    let .Some(bytes) = checked_mul64(ifaces.len(), DHCPV6_LEASE_INFO_SIZE) else {
+        return ERR_NOT_ENOUGH_MEMORY
+    }
+    let mem = alloc_mem(mut st, bytes, true)
+    if mem == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
+    let now = NetRas2Host.unix_time_secs() ?? 0i64
+    for i in 0u64..ifaces.len() {
+        write_lease_info(mem + i * DHCPV6_LEASE_INFO_SIZE, ifaces[i], now)
+    }
+    wr_u32(count_va, low_u32(ifaces.len()))
+    wr_u64(array_out, mem)
+    ERR_SUCCESS
+}
+
+priv fn dhcp_set_user_class(
+    mut st: Win32T3NetRas2State,
+    adapter_name_va: u64,
+    class_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if adapter_name_va == 0u64 { return ERR_INVALID_PARAMETER }
+    let key = ascii_to_lower(read_wide_z(adapter_name_va, DEFAULT_MAX_STR_LEN))
+    let bytes: Vec<u8> = []
+    if class_id_va != 0u64 && accessible(class_id_va, DHCPV6_CAPI_CLASSID_SIZE, false) {
+        let data_va = rd_u64(class_id_va + 8u64)
+        let n_bytes = rd_u32(class_id_va + 16u64).to_u64()
+        if n_bytes > 0u64 && data_va != 0u64 {
+            let take = min_u64(n_bytes, 4096u64)
+            if accessible(data_va, take, false) {
+                bytes = rd_bytes(data_va, take)
+            }
+        }
+    }
+    st.dhcp_user_classes.insert(move key, move bytes)
+    ERR_SUCCESS
+}
+
+priv fn dhcp_get_user_classes(
+    mut st: Win32T3NetRas2State,
+    adapter_name_va: u64,
+    count_va: u64,
+    classes_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if adapter_name_va == 0u64 || count_va == 0u64 || !accessible(count_va, 4u64, true) {
+        return ERR_INVALID_PARAMETER
+    }
+    let key = ascii_to_lower(read_wide_z(adapter_name_va, DEFAULT_MAX_STR_LEN))
+    let stored = st.dhcp_user_classes.get_cloned(key)
+    let .Some(bytes) = stored else {
+        wr_u32(count_va, 0u32)
+        wr_null_ptr(classes_out)
+        return ERR_SUCCESS
+    }
+    if bytes.len() == 0u64 {
+        wr_u32(count_va, 0u32)
+        wr_null_ptr(classes_out)
+        return ERR_SUCCESS
+    }
+    if classes_out == 0u64 {
+        wr_u32(count_va, 1u32)
+        return ERR_MORE_DATA
+    }
+    if !accessible(classes_out, 8u64, true) { return ERR_INVALID_PARAMETER }
+    let .Some(total) = checked_add64(DHCPV6_CAPI_CLASSID_SIZE, bytes.len()) else {
+        return ERR_INVALID_PARAMETER
+    }
+    let mem = alloc_mem(mut st, total, true)
+    if mem == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
+    let data_ptr = mem + DHCPV6_CAPI_CLASSID_SIZE
+    wr_bytes(data_ptr, bytes.view_of())
+    wr_u32(mem, 0u32)
+    wr_u64(mem + 8u64, data_ptr)
+    wr_u32(mem + 16u64, low_u32(bytes.len()))
+    wr_u32(count_va, 1u32)
+    wr_u64(classes_out, mem)
+    ERR_SUCCESS
+}
+
+/// Dispatch `dhcpcsvc6.dll` slots `0..22`.
+pub fn dispatch_dhcpcsvc6(
+    mut st: Win32T3NetRas2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match id {
+        0u32 => ret_u32(if a.rcx == 0u64 { ERR_INVALID_PARAMETER } else { ERR_SUCCESS }) // Dhcpv6AcquireParameters
+        1u32 => { dhcp_capi_cleanup(mut st); 0u64 } // Dhcpv6CApiCleanup
+        2u32 => ret_u32(dhcp_capi_initialize(mut st, a.rcx)) // Dhcpv6CApiInitialize
+        3u32 => ret_u32(ERR_SUCCESS) // Dhcpv6CancelOperation
+        4u32 => ret_u32(dhcp_enable_dhcp(mut st, a.rcx, low_u32(a.rdx))) // Dhcpv6EnableDhcp
+        5u32 => { st.dhcp_tracing = low_u32(a.rcx) != 0u32; ret_u32(ERR_SUCCESS) } // Dhcpv6EnableTracing
+        6u32 => { let _ = free_mem(mut st, a.rcx); 0u64 } // Dhcpv6FreeLeaseInfo
+        7u32 => { let _ = free_mem(mut st, a.rdx); 0u64 } // Dhcpv6FreeLeaseInfoArray
+        8u32 => { // Dhcpv6GetTraceArray
+            if a.rcx == 0u64 || a.rdx == 0u64 || !accessible(a.rcx, 4u64, true) || !accessible(a.rdx, 8u64, true) {
+                ret_u32(ERR_INVALID_PARAMETER)
+            } else {
+                wr_u32(a.rcx, 0u32)
+                wr_u64(a.rdx, 0u64)
+                ret_u32(ERR_SUCCESS)
+            }
+        }
+        9u32 => ret_u32(dhcp_get_user_classes(mut st, a.rcx, a.rdx, a.r8)) // Dhcpv6GetUserClasses
+        10u32 => ret_u32(dhcp_is_enabled(st, a.rcx, a.rdx)) // Dhcpv6IsEnabled
+        11u32 => ret_u32(dhcp_query_lease_info(mut st, a.rcx, a.rdx)) // Dhcpv6QueryLeaseInfo
+        12u32 => ret_u32(dhcp_query_lease_info_array(mut st, a.rcx, a.rdx)) // Dhcpv6QueryLeaseInfoArray
+        13u32 => ret_u32(if a.rcx == 0u64 { ERR_INVALID_PARAMETER } else { ERR_SUCCESS }) // Dhcpv6ReleaseParameters
+        14u32 | 15u32 => ret_u32(if a.rcx == 0u64 || a.r8 == 0u64 { ERR_INVALID_PARAMETER } else { ERR_SUCCESS }) // Dhcpv6ReleasePrefix{,Ex}
+        16u32 | 17u32 | 19u32 | 20u32 => ret_u32(if a.rcx == 0u64 || a.r8 == 0u64 { ERR_INVALID_PARAMETER } else { ERR_NOT_SUPPORTED }) // Dhcpv6RenewPrefix{,Ex}, Dhcpv6RequestPrefix{,Ex}
+        18u32 => ret_u32(dhcp_request_params(a.rdx, a.r8, a.arg(4u64), a.arg(5u64), a.arg(6u64))) // Dhcpv6RequestParams
+        _ => ret_u32(dhcp_set_user_class(mut st, a.rcx, a.rdx)) // 21: Dhcpv6SetUserClass
+    }
+}

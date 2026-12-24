@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/ndfapi/ and include/ndfapi.h (LGPL-2.1-or-later)
+// via crates/win32-rt/src/misc/ndfapi.rs.
+// Copyright the Wine project authors.
+
+/// `ndfapi.dll`: Network Diagnostics Framework (NDF) client API (`28` exports,
+/// slots `252..280`). Tracks `NDFHANDLE` incident sessions using dense `u32`
+/// IDs inside `Win32T3NetRas2State`.
+namespace win32_t3_net_ras_2
+
+priv const NDF_S_OK: i32 = 0i32
+priv const NDF_S_FALSE: i32 = 1i32
+priv const NDF_E_NOTIMPL: i32 = 0x8000_4001u32.cast_signed()
+priv const NDF_E_POINTER: i32 = 0x8000_4003u32.cast_signed()
+priv const NDF_E_ABORT: i32 = 0x8000_4004u32.cast_signed()
+priv const NDF_CLASS_E_CLASSNOTAVAILABLE: i32 = 0x8004_0111u32.cast_signed()
+priv const NDF_E_HANDLE: i32 = 0x8007_0006u32.cast_signed()
+priv const NDF_E_INVALIDARG: i32 = 0x8007_0057u32.cast_signed()
+
+priv fn ndf_create_incident(
+    mut st: Win32T3NetRas2State,
+    kind: str,
+    move target: str,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if out_va == 0u64 || !accessible(out_va, 8u64, true) {
+        return NDF_E_POINTER
+    }
+    let id = alloc_u32_id(mut st.ndf_next_handle, 0x0002_0001u32)
+    st.ndf_incidents.insert(id, NdfIncident { kind: kind.clone(), target: move target, cancelled: false })
+    wr_u64(out_va, id.to_u64())
+    NDF_S_OK
+}
+
+priv fn ndf_key(handle: u64) -> Option<u32> {
+    if handle == 0u64 || handle > std.u32.MAX.to_u64() { .None } else { .Some(low_u32(handle)) }
+}
+
+priv fn ndf_diagnose(
+    st: Win32T3NetRas2State,
+    handle: u64,
+    count_va: u64,
+    causes_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if count_va == 0u64 || causes_va == 0u64
+        || !accessible(count_va, 4u64, true)
+        || !accessible(causes_va, 8u64, true)
+    {
+        return NDF_E_POINTER
+    }
+    let .Some(k) = ndf_key(handle) else { return NDF_E_HANDLE }
+    let .Some(inc) = st.ndf_incidents.get_view(k) else { return NDF_E_HANDLE }
+    if inc.cancelled { return NDF_E_ABORT }
+    wr_u32(count_va, 0u32)
+    wr_u64(causes_va, 0u64)
+    NDF_S_OK
+}
+
+priv fn ndf_execute_diagnosis(st: Win32T3NetRas2State, handle: u64) -> i32 {
+    let .Some(k) = ndf_key(handle) else { return NDF_E_HANDLE }
+    let .Some(inc) = st.ndf_incidents.get_view(k) else { return NDF_E_HANDLE }
+    if inc.cancelled { NDF_E_ABORT } else { NDF_S_OK }
+}
+
+priv fn ndf_repair(st: Win32T3NetRas2State, handle: u64, repair_ex: u64) -> i32 {
+    if repair_ex == 0u64 { return NDF_E_INVALIDARG }
+    let .Some(k) = ndf_key(handle) else { return NDF_E_HANDLE }
+    if !st.ndf_incidents.contains(k) { return NDF_E_HANDLE }
+    NDF_S_OK
+}
+
+priv fn ndf_get_trace_file(
+    st: Win32T3NetRas2State,
+    handle: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if out_va == 0u64 || !accessible(out_va, 8u64, true) { return NDF_E_POINTER }
+    wr_u64(out_va, 0u64)
+    let .Some(k) = ndf_key(handle) else { return NDF_E_HANDLE }
+    if !st.ndf_incidents.contains(k) { return NDF_E_HANDLE }
+    NDF_E_NOTIMPL
+}
+
+priv fn ndf_cancel(mut st: Win32T3NetRas2State, handle: u64) -> i32 {
+    let .Some(k) = ndf_key(handle) else { return NDF_E_HANDLE }
+    let .Some(inc) = st.ndf_incidents.remove(k) else { return NDF_E_HANDLE }
+    inc.cancelled = true
+    st.ndf_incidents.insert(k, move inc)
+    NDF_S_OK
+}
+
+priv fn ndf_close(mut st: Win32T3NetRas2State, handle: u64) -> i32 {
+    let .Some(k) = ndf_key(handle) else { return NDF_E_HANDLE }
+    if st.ndf_incidents.remove(k).is_some() { NDF_S_OK } else { NDF_E_HANDLE }
+}
+
+/// Dispatch `ndfapi.dll` slots `252..280` (local index `0..28`).
+pub fn dispatch_ndfapi(
+    mut st: Win32T3NetRas2State,
+    rel: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    match rel {
+        0u32 => ret_i32(if st.ndf_incidents.len() == 0u64 { NDF_S_OK } else { NDF_S_FALSE }) // DllCanUnloadNow
+        1u32 => { wr_null_ptr(a.r8); ret_i32(NDF_CLASS_E_CLASSNOTAVAILABLE) } // DllGetClassObject
+        2u32 | 3u32 => ret_i32(NDF_S_OK) // DllRegisterServer, DllUnregisterServer
+        4u32 => ret_i32(ndf_cancel(mut st, a.rcx)) // NdfCancelIncident
+        5u32 => ret_i32(ndf_close(mut st, a.rcx)) // NdfCloseIncident
+        6u32 => ret_i32(ndf_create_incident(mut st, "connectivity", "", a.rcx)) // NdfCreateConnectivityIncident
+        7u32 => { // NdfCreateDNSIncident(hostname, query_type, handle)
+            if a.rcx == 0u64 { ret_i32(NDF_E_INVALIDARG) }
+            else { ret_i32(ndf_create_incident(mut st, "dns", read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN), a.r8)) }
+        }
+        8u32 => ret_i32(ndf_create_incident(mut st, "grouping", read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN), a.arg(6u64))) // NdfCreateGroupingIncident
+        9u32 => ret_i32(ndf_create_incident(mut st, "inbound", read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN), a.arg(6u64))) // NdfCreateInboundIncident
+        10u32 => { // NdfCreateIncident(helper_class_name, celt, attributes, handle)
+            if a.rcx == 0u64 { ret_i32(NDF_E_INVALIDARG) }
+            else { ret_i32(ndf_create_incident(mut st, "generic", read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN), a.r9)) }
+        }
+        11u32 => ret_i32(ndf_create_incident(mut st, "net_connection", "", a.rcx)) // NdfCreateNetConnectionIncident
+        12u32 => ret_i32(ndf_create_incident(mut st, "pnrp", read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN), a.arg(4u64))) // NdfCreatePnrpIncident
+        13u32 => { // NdfCreateSharingIncident(unc_path, handle)
+            if a.rcx == 0u64 { ret_i32(NDF_E_INVALIDARG) }
+            else { ret_i32(ndf_create_incident(mut st, "sharing", read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN), a.rdx)) }
+        }
+        14u32 => { // NdfCreateWebIncident(url, handle)
+            if a.rcx == 0u64 { ret_i32(NDF_E_INVALIDARG) }
+            else { ret_i32(ndf_create_incident(mut st, "web", read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN), a.rdx)) }
+        }
+        15u32 => { // NdfCreateWebIncidentEx(url, use_winhttp, module_name, handle)
+            if a.rcx == 0u64 { ret_i32(NDF_E_INVALIDARG) }
+            else { ret_i32(ndf_create_incident(mut st, "web_ex", read_wide_z(a.rcx, DEFAULT_MAX_STR_LEN), a.r9)) }
+        }
+        16u32 => { // NdfCreateWinSockIncident(sock, host, port, app_id, user_id, handle)
+            let host = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+            let port = low_u16(a.r8).to_u32()
+            let tgt = "$host:${u32_to_dec(port)}"
+            ret_i32(ndf_create_incident(mut st, "winsock", move tgt, a.arg(5u64)))
+        }
+        17u32 => ret_i32(ndf_diagnose(st, a.rcx, a.rdx, a.r8)) // NdfDiagnoseIncident
+        18u32 => ret_i32(ndf_execute_diagnosis(st, a.rcx)) // NdfExecuteDiagnosis
+        19u32 => ret_i32(ndf_get_trace_file(st, a.rcx, a.rdx)) // NdfGetTraceFile
+        20u32 | 21u32 => ret_i32(ndf_repair(st, a.rcx, a.rdx)) // NdfRepairIncident{,Ex}
+        _ => 0u64 // 22..27: NdfRunDll* UI entry points
+    }
+}

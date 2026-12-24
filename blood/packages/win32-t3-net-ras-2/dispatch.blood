@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{dhcpcsvc6,fwpuclnt,icmp,mpr,ndfapi,
+// netutils,tapi32,wsnmp32}.rs (Wine 11.23 / 12.0-rc2; Copyright the Wine
+// project authors).
+
+/// Top-level synthetic dispatch entry points for `win32_t3_net_ras_2`
+/// (slot `0xA5`, `521` local `.FnPtr` slots across 7 DLLs; `icmp.dll`'s 8
+/// exports and `netutils.dll`'s 13 forwarders are registered as `.Forward`
+/// entries in `DllRegistry`).
+namespace win32_t3_net_ras_2
+
+/// Dispatch a public export by dense slot ID (`0..521`) under an active `NetRas2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3NetRas2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id < 22u32 {
+        return .Some(dispatch_dhcpcsvc6(mut st, id, a))
+    }
+    if id < 167u32 {
+        return .Some(dispatch_fwpuclnt(mut st, id - 22u32, a))
+    }
+    if id < 252u32 {
+        return .Some(dispatch_mpr(mut st, id - 167u32, a))
+    }
+    if id < 280u32 {
+        return .Some(dispatch_ndfapi(mut st, id - 252u32, a))
+    }
+    if id < 289u32 {
+        return .Some(dispatch_netutils(id - 280u32, a))
+    }
+    if id < 471u32 {
+        return .Some(dispatch_tapi32(mut st, id - 289u32, a))
+    }
+    .Some(dispatch_wsnmp32(mut st, id - 471u32, a))
+}
+
+/// Dispatch a public export by dense slot ID under `NetRas2Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Win32T3NetRas2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas2Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under an active `NetRas2Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: Win32T3NetRas2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under `NetRas2Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: Win32T3NetRas2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA under an active `NetRas2Host`.
+pub fn dispatch_va_with_host(
+    mut st: Win32T3NetRas2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA under `NetRas2Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: Win32T3NetRas2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    }
+}
+
+/// Dispatch a named export by `(dll, name)` under an active `NetRas2Host`.
+pub fn dispatch_by_name_with_host(
+    mut st: Win32T3NetRas2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a named export by `(dll, name)` under `NetRas2Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Win32T3NetRas2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NetRas2Host.Unavailable } {
+        dispatch_by_name_with_host(mut st, dll, name, a)
+    }
+}
