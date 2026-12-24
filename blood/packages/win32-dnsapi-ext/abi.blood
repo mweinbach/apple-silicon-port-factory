@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dnsapi.rs and submodules
+// (ported from Wine 11.23 dlls/dnsapi/, cross-checked against Wine 12.0-rc2).
+// Copyright (C) 2006 Hans Leidekker
+// Copyright (C) 2006 Matthew Kehrer
+// Copyright 2019 Remi Bernon for CodeWeavers
+// Copyright 2020 Dmitry Timoshkov
+// Copyright (C) 2021 Alexandre Julliard
+// Copyright 2021 Hans Leidekker for CodeWeavers
+// Copyright 2026 Thomas Portal
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// ABI constants, Win64 struct sizes/offsets, DNS record/status/config codes,
+/// uniform dispatch-band layout (slot `0x62`), host-hook data types, and
+/// `Win64Args` / `RegisterStats` / `RegisterError` / `DataExport` types for
+/// `win32_dnsapi_ext`.
+namespace win32_dnsapi_ext
+
+// ---------------------------------------------------------------------------
+// Package contract and synthetic dispatch band (slot 0x62, 16 MiB)
+// ---------------------------------------------------------------------------
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const DNSAPI_DLL: str = "dnsapi.dll"
+
+/// Default synthetic dispatch base (Wave W4 slot `0x62`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6200_0000u64
+
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Number of concrete `.FnPtr` exports registered on `dnsapi.dll` (`0..136`).
+pub const EXPORT_COUNT: u64 = 136u64
+
+/// Exclusive upper bound of the exported-function dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Exclusive upper limit of the 16 MiB slot `0x62` reservation.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_6300_0000u64
+
+/// Number of `.DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+
+/// Number of fixed-ordinal exports (`0`; all rows in `dnsapi.spec` use `@`).
+pub const ORDINAL_COUNT: u64 = 0u64
+
+/// Byte offset from Win64 `HostCall` `rsp` to the 5th argument (past shadow space).
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+// ---------------------------------------------------------------------------
+// Win32 / DNS error and status codes (`winerror.h`)
+// ---------------------------------------------------------------------------
+
+pub const ERR_SUCCESS: u32 = 0u32
+pub const ERR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERR_ACCESS_DENIED: u32 = 5u32
+pub const ERR_INVALID_HANDLE: u32 = 6u32
+pub const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERR_INVALID_DATA: u32 = 13u32
+pub const ERR_OUTOFMEMORY: u32 = 14u32
+pub const ERR_NOT_SUPPORTED: u32 = 50u32
+pub const ERR_INVALID_PARAMETER: u32 = 87u32
+pub const ERR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERR_INVALID_NAME: u32 = 123u32
+pub const ERR_MORE_DATA: u32 = 234u32
+pub const ERR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERR_SERVICE_DOES_NOT_EXIST: u32 = 1060u32
+pub const ERR_SERVICE_NOT_ACTIVE: u32 = 1062u32
+pub const ERR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const ERR_INTERNAL_ERROR: u32 = 1359u32
+pub const ERR_INVALID_OPERATION: u32 = 4317u32
+
+pub const DNS_ERROR_RCODE_FORMAT_ERROR: u32 = 9001u32
+pub const DNS_ERROR_RCODE_SERVER_FAILURE: u32 = 9002u32
+pub const DNS_ERROR_RCODE_NAME_ERROR: u32 = 9003u32
+pub const DNS_ERROR_RCODE_NOT_IMPLEMENTED: u32 = 9004u32
+pub const DNS_ERROR_RCODE_REFUSED: u32 = 9005u32
+pub const DNS_ERROR_RCODE_YXDOMAIN: u32 = 9006u32
+pub const DNS_ERROR_RCODE_YXRRSET: u32 = 9007u32
+pub const DNS_ERROR_RCODE_NXRRSET: u32 = 9008u32
+pub const DNS_ERROR_RCODE_NOTAUTH: u32 = 9009u32
+pub const DNS_ERROR_RCODE_NOTZONE: u32 = 9010u32
+pub const DNS_ERROR_RCODE_BADSIG: u32 = 9016u32
+pub const DNS_ERROR_RCODE_BADKEY: u32 = 9017u32
+pub const DNS_ERROR_RCODE_BADTIME: u32 = 9018u32
+pub const DNS_INFO_NO_RECORDS: u32 = 9501u32
+pub const DNS_ERROR_BAD_PACKET: u32 = 9502u32
+pub const DNS_ERROR_RCODE: u32 = 9504u32
+pub const DNS_ERROR_INVALID_TYPE: u32 = 9551u32
+pub const DNS_ERROR_TRY_AGAIN_LATER: u32 = 9554u32
+pub const DNS_ERROR_NOT_UNIQUE: u32 = 9555u32
+pub const DNS_ERROR_NON_RFC_NAME: u32 = 9556u32
+pub const DNS_ERROR_INVALID_NAME_CHAR: u32 = 9560u32
+pub const DNS_ERROR_RECORD_DOES_NOT_EXIST: u32 = 9701u32
+pub const DNS_ERROR_NAME_DOES_NOT_EXIST: u32 = 9714u32
+pub const DNS_ERROR_NO_DNS_SERVERS: u32 = 9852u32
+
+// ---------------------------------------------------------------------------
+// DNS record types (`windns.h`)
+// ---------------------------------------------------------------------------
+
+pub const DNS_TYPE_ZERO: u16 = 0x0000u16
+pub const DNS_TYPE_A: u16 = 0x0001u16
+pub const DNS_TYPE_NS: u16 = 0x0002u16
+pub const DNS_TYPE_MD: u16 = 0x0003u16
+pub const DNS_TYPE_MF: u16 = 0x0004u16
+pub const DNS_TYPE_CNAME: u16 = 0x0005u16
+pub const DNS_TYPE_SOA: u16 = 0x0006u16
+pub const DNS_TYPE_MB: u16 = 0x0007u16
+pub const DNS_TYPE_MG: u16 = 0x0008u16
+pub const DNS_TYPE_MR: u16 = 0x0009u16
+pub const DNS_TYPE_NULL: u16 = 0x000au16
+pub const DNS_TYPE_WKS: u16 = 0x000bu16
+pub const DNS_TYPE_PTR: u16 = 0x000cu16
+pub const DNS_TYPE_HINFO: u16 = 0x000du16
+pub const DNS_TYPE_MINFO: u16 = 0x000eu16
+pub const DNS_TYPE_MX: u16 = 0x000fu16
+pub const DNS_TYPE_TEXT: u16 = 0x0010u16
+pub const DNS_TYPE_RP: u16 = 0x0011u16
+pub const DNS_TYPE_AFSDB: u16 = 0x0012u16
+pub const DNS_TYPE_X25: u16 = 0x0013u16
+pub const DNS_TYPE_ISDN: u16 = 0x0014u16
+pub const DNS_TYPE_RT: u16 = 0x0015u16
+pub const DNS_TYPE_NSAP: u16 = 0x0016u16
+pub const DNS_TYPE_NSAPPTR: u16 = 0x0017u16
+pub const DNS_TYPE_SIG: u16 = 0x0018u16
+pub const DNS_TYPE_KEY: u16 = 0x0019u16
+pub const DNS_TYPE_PX: u16 = 0x001au16
+pub const DNS_TYPE_GPOS: u16 = 0x001bu16
+pub const DNS_TYPE_AAAA: u16 = 0x001cu16
+pub const DNS_TYPE_LOC: u16 = 0x001du16
+pub const DNS_TYPE_NXT: u16 = 0x001eu16
+pub const DNS_TYPE_EID: u16 = 0x001fu16
+pub const DNS_TYPE_NIMLOC: u16 = 0x0020u16
+pub const DNS_TYPE_SRV: u16 = 0x0021u16
+pub const DNS_TYPE_ATMA: u16 = 0x0022u16
+pub const DNS_TYPE_NAPTR: u16 = 0x0023u16
+pub const DNS_TYPE_KX: u16 = 0x0024u16
+pub const DNS_TYPE_CERT: u16 = 0x0025u16
+pub const DNS_TYPE_A6: u16 = 0x0026u16
+pub const DNS_TYPE_DNAME: u16 = 0x0027u16
+pub const DNS_TYPE_SINK: u16 = 0x0028u16
+pub const DNS_TYPE_OPT: u16 = 0x0029u16
+pub const DNS_TYPE_DS: u16 = 0x002bu16
+pub const DNS_TYPE_RRSIG: u16 = 0x002eu16
+pub const DNS_TYPE_NSEC: u16 = 0x002fu16
+pub const DNS_TYPE_DNSKEY: u16 = 0x0030u16
+pub const DNS_TYPE_DHCID: u16 = 0x0031u16
+pub const DNS_TYPE_NSEC3: u16 = 0x0032u16
+pub const DNS_TYPE_NSEC3PARAM: u16 = 0x0033u16
+pub const DNS_TYPE_TLSA: u16 = 0x0034u16
+pub const DNS_TYPE_UINFO: u16 = 0x0064u16
+pub const DNS_TYPE_UID: u16 = 0x0065u16
+pub const DNS_TYPE_GID: u16 = 0x0066u16
+pub const DNS_TYPE_UNSPEC: u16 = 0x0067u16
+pub const DNS_TYPE_ADDRS: u16 = 0x00f8u16
+pub const DNS_TYPE_TKEY: u16 = 0x00f9u16
+pub const DNS_TYPE_TSIG: u16 = 0x00fau16
+pub const DNS_TYPE_IXFR: u16 = 0x00fbu16
+pub const DNS_TYPE_AXFR: u16 = 0x00fcu16
+pub const DNS_TYPE_MAILB: u16 = 0x00fdu16
+pub const DNS_TYPE_MAILA: u16 = 0x00feu16
+pub const DNS_TYPE_ANY: u16 = 0x00ffu16
+pub const DNS_TYPE_WINS: u16 = 0xff01u16
+pub const DNS_TYPE_WINSR: u16 = 0xff02u16
+
+// ---------------------------------------------------------------------------
+// Query flags, name formats, free types, charsets, sections, config types
+// ---------------------------------------------------------------------------
+
+pub const DNS_QUERY_STANDARD: u32 = 0x0000_0000u32
+pub const DNS_QUERY_BYPASS_CACHE: u32 = 0x0000_0008u32
+pub const DNS_QUERY_NO_WIRE_QUERY: u32 = 0x0000_0010u32
+pub const DNS_QUERY_NO_HOSTS_FILE: u32 = 0x0000_0040u32
+pub const DNS_QUERY_WIRE_ONLY: u32 = 0x0000_0100u32
+
+pub const DNS_NAME_DOMAIN: u32 = 0u32
+pub const DNS_NAME_DOMAIN_LABEL: u32 = 1u32
+pub const DNS_NAME_HOSTNAME_FULL: u32 = 2u32
+pub const DNS_NAME_HOSTNAME_LABEL: u32 = 3u32
+pub const DNS_NAME_WILDCARD: u32 = 4u32
+pub const DNS_NAME_SRV_RECORD: u32 = 5u32
+
+pub const DNS_NAME_COMPARE_NOT_EQUAL: u32 = 0u32
+pub const DNS_NAME_COMPARE_EQUAL: u32 = 1u32
+pub const DNS_NAME_COMPARE_LEFT_PARENT: u32 = 2u32
+pub const DNS_NAME_COMPARE_RIGHT_PARENT: u32 = 3u32
+pub const DNS_NAME_COMPARE_INVALID: u32 = 4u32
+
+pub const DNS_FREE_FLAT: u32 = 0u32
+pub const DNS_FREE_RECORD_LIST: u32 = 1u32
+pub const DNS_FREE_PARSED_MESSAGE_FIELDS: u32 = 2u32
+pub const DNS_FREE_XP_NETINFO: u32 = 0x20001u32
+
+pub const DNS_CHARSET_UNKNOWN: u32 = 0u32
+pub const DNS_CHARSET_UNICODE: u32 = 1u32
+pub const DNS_CHARSET_UTF8: u32 = 2u32
+pub const DNS_CHARSET_ANSI: u32 = 3u32
+
+pub const DNS_SECTION_QUESTION: u32 = 0u32
+pub const DNS_SECTION_ANSWER: u32 = 1u32
+pub const DNS_SECTION_AUTHORITY: u32 = 2u32
+pub const DNS_SECTION_ADDITIONAL: u32 = 3u32
+
+pub const DNS_CONFIG_PRIMARY_DOMAIN_NAME_W: u32 = 0u32
+pub const DNS_CONFIG_PRIMARY_DOMAIN_NAME_A: u32 = 1u32
+pub const DNS_CONFIG_PRIMARY_DOMAIN_NAME_UTF8: u32 = 2u32
+pub const DNS_CONFIG_DNS_SERVER_LIST: u32 = 6u32
+pub const DNS_CONFIG_SEARCH_LIST: u32 = 7u32
+pub const DNS_CONFIG_PRIMARY_HOST_NAME_REGISTRATION_ENABLED: u32 = 9u32
+pub const DNS_CONFIG_ADAPTER_HOST_NAME_REGISTRATION_ENABLED: u32 = 10u32
+pub const DNS_CONFIG_ADDRESS_REGISTRATION_MAX_COUNT: u32 = 11u32
+pub const DNS_CONFIG_HOST_NAME_W: u32 = 12u32
+pub const DNS_CONFIG_HOST_NAME_A: u32 = 13u32
+pub const DNS_CONFIG_HOST_NAME_UTF8: u32 = 14u32
+pub const DNS_CONFIG_FULL_HOST_NAME_W: u32 = 15u32
+pub const DNS_CONFIG_FULL_HOST_NAME_A: u32 = 16u32
+pub const DNS_CONFIG_FULL_HOST_NAME_UTF8: u32 = 17u32
+pub const DNS_CONFIG_DNS_SERVERS_UNSPEC: u32 = 4144u32
+pub const DNS_CONFIG_DNS_SERVERS_IPV4: u32 = 4145u32
+pub const DNS_CONFIG_DNS_SERVERS_IPV6: u32 = 4146u32
+
+pub const DNS_UPDATE_SHARED: u32 = 0x0000_0001u32
+pub const DNS_UPDATE_RESERVED: u32 = 0xFFFF_0000u32
+pub const DNSREC_PREREQ: u32 = 1u32
+pub const DNSREC_UPDATE: u32 = 2u32
+pub const DNSREC_ADDITIONAL: u32 = 3u32
+pub const DNSREC_DELETE: u32 = 0x0000_0004u32
+
+pub const DNS_QUERY_REQUEST_VERSION1: u32 = 1u32
+pub const DNS_QUERY_RESULTS_VERSION1: u32 = 1u32
+
+// Win64 ABI sizes & limits
+pub const DNS_MAX_NAME_LENGTH: u64 = 255u64
+pub const DNS_MAX_LABEL_LENGTH: u64 = 63u64
+pub const DNS_ATMA_MAX_ADDR_LENGTH: u64 = 20u64
+pub const DEFAULT_MAX_STR_LEN: u64 = 65_536u64
+
+pub const DEFAULT_TTL_LITERAL: u32 = 604_800u32
+pub const DEFAULT_TTL_HOSTS: u32 = 557_890u32
+pub const DEFAULT_TTL_RESOLV: u32 = 300u32
+
+pub const DNS_RECORD_HEADER_SIZE: u64 = 32u64
+pub const DNS_RECORD_MIN_SIZE: u64 = 88u64
+pub const DNS_MESSAGE_HEADER_SIZE: u64 = 12u64
+pub const DNS_MESSAGE_BUFFER_MIN_SIZE: u64 = 13u64
+pub const DNS_QUERY_REQUEST_SIZE: u64 = 64u64
+pub const DNS_QUERY_RESULT_SIZE: u64 = 32u64
+pub const DNS_CACHE_ENTRY_SIZE: u64 = 24u64
+pub const DNS_SERVICE_INSTANCE_SIZE: u64 = 72u64
+pub const DNS_ADDR_SIZE: u64 = 64u64
+pub const DNS_ADDR_ARRAY_HEADER_SIZE: u64 = 32u64
+
+pub const WIN_AF_UNSPEC: u16 = 0u16
+pub const WIN_AF_INET: u16 = 2u16
+pub const WIN_AF_INET6: u16 = 23u16
+
+// Registry constants
+pub const REG_SZ_TYPE: u32 = 1u32
+pub const REG_EXPAND_SZ_TYPE: u32 = 2u32
+pub const REG_BINARY_TYPE: u32 = 3u32
+pub const REG_DWORD_TYPE: u32 = 4u32
+pub const REG_CREATED_NEW_KEY: u32 = 1u32
+pub const REG_OPENED_EXISTING_KEY: u32 = 2u32
+pub const KEY_WRITE_ACCESS: u32 = 0x0002_0006u32
+pub const KEY_READ_ACCESS: u32 = 0x0002_0019u32
+pub const KEY_READ_WRITE_ACCESS: u32 = 0x0002_001Fu32
+
+pub const POLICY_NT_DNSCLIENT_KEY: str = "Software\\Policies\\Microsoft\\Windows NT\\DNSClient"
+pub const POLICY_SYS_DNSCLIENT_KEY: str = "Software\\Policies\\Microsoft\\System\\DNSClient"
+pub const TCPIP_PARAMS_KEY: str = "System\\CurrentControlSet\\Services\\Tcpip\\Parameters"
+pub const TCPIP_INTERFACES_PREFIX: str = "System\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\"
+
+// Bounded state caps
+pub const MAX_IP4_SERVER_COUNT: u64 = 4096u64
+pub const MAX_UPDATE_RECORDS: u64 = 4096u64
+pub const MAX_CUSTOM_ALLOCS: u64 = 16_384u64
+pub const MAX_LIVE_NETINFO: u64 = 4_096u64
+pub const MAX_CUSTOM_ALLOC_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const MAX_CALLBACK_DEPTH: u32 = 8u32
+pub const MAX_NOTIFY_DEPTH: u32 = 2u32
+pub const MAX_CONTEXT_HANDLES: u64 = 4096u64
+pub const GUEST_PAGE_SIZE: u64 = 0x1000u64
+
+// Info block kinds (`dns98`)
+pub const INFO_KIND_ADAPTER: u8 = 1u8
+pub const INFO_KIND_SEARCH: u8 = 2u8
+pub const INFO_KIND_NETWORK: u8 = 3u8
+
+// Async registration lifecycle phases (`reg115`)
+pub const ASYNC_PHASE_UNINIT: u8 = 0u8
+pub const ASYNC_PHASE_INIT: u8 = 1u8
+pub const ASYNC_PHASE_RUNNING: u8 = 2u8
+pub const ASYNC_PHASE_TERM: u8 = 3u8
+
+// ---------------------------------------------------------------------------
+// Uniform registration & Win64 dispatch structs
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `register_exports_at` on invalid dispatch-range parameters.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (empty for `win32_dnsapi_ext`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer call registers (`rcx`, `rdx`, `r8`, `r9`, `rsp`).
+/// All 136 `dnsapi.dll` exports take integer/pointer arguments and return in `rax`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct zeroed `Win64Args`.
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+/// Construct `Win64Args` from `HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+    }
+}
+
+/// Read Win64 stack argument `4 + k` from `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul_u64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add_u64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
+    let .Some(addr) = checked_add_u64(a.rsp, disp) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+/// Read Win64 argument `index` (`0..=3` from registers, `>= 4` from stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+pub fn Win64Args.u8_arg(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    low_u8(a.arg(index))
+}
+
+// ---------------------------------------------------------------------------
+// Host-service data types
+// ---------------------------------------------------------------------------
+
+/// IP address returned by `DnsapiExtHost.local_addresses`.
+@derive(Copy, Eq, Show)
+pub enum HostIpAddr {
+    V4([u8; 4])
+    V6([u8; 16])
+}
+
+/// Per-adapter local IPv4 and DNS-server snapshot returned by
+/// `DnsapiExtHost.get_adapters_info`.
+@derive(Default, Eq, Show)
+pub struct HostAdapterInfo {
+    pub name: str = ""
+    pub index: u32 = 0u32
+    pub dhcp_enabled: bool = false
+    /// Network-byte-order IPv4 addresses (in adapter order; `ips.len() == masks.len()`).
+    pub ips_nbo: Vec<u32> = []
+    /// Network-byte-order IPv4 subnet masks matching `ips_nbo`.
+    pub masks_nbo: Vec<u32> = []
+    pub autoconfig_active: bool = false
+    /// Network-byte-order IPv4 DNS servers from `GetPerAdapterInfo`.
+    pub dns_servers_nbo: Vec<u32> = []
+}
+
+/// Result of `DnsapiExtHost.getaddrinfo`.
+@derive(Default, Eq)
+pub struct HostAddrInfoResult {
+    pub status: u32 = DNS_ERROR_RCODE_NAME_ERROR
+    pub canon_name: str = ""
+    pub v4: Vec<[u8; 4]> = []
+    pub v6: Vec<[u8; 16]> = []
+}
+
+/// Registry value returned by `DnsapiExtHost.reg_hklm_query_value`.
+@derive(Default, Eq, Show)
+pub struct HostRegValue {
+    pub reg_type: u32 = 0u32
+    pub data: Vec<u8> = []
+}
+
+// ---------------------------------------------------------------------------
+// Win64 `DNS_RECORD` decoded header and view
+// ---------------------------------------------------------------------------
+
+/// Win64 `DNS_RECORD` 32-byte header.
+@derive(Copy, Default, Eq, Show)
+pub struct DnsRecordHeader {
+    pub p_next: u64 = 0u64
+    pub p_name: u64 = 0u64
+    pub w_type: u16 = 0u16
+    pub w_data_length: u16 = 0u16
+    pub flags: u32 = 0u32
+    pub dw_ttl: u32 = 0u32
+    pub dw_reserved: u32 = 0u32
+}
+
+/// Validated view of a single guest `DNS_RECORD` node and its inline payload span.
+@derive(Copy, Eq, Show)
+pub struct RecordView {
+    pub base: u64
+    pub header: DnsRecordHeader
+    pub inline_len: u64
+}
+
+/// Decoded `/etc/resolv.conf` settings.
+@derive(Default, Eq)
+pub struct ResolvConfig {
+    pub servers_v4: Vec<[u8; 4]> = []
+    pub servers_v6: Vec<[u8; 16]> = []
+    pub search: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, narrowing, checked-arithmetic, and flag-bitfield helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+
+pub fn bool_to_u32(b: bool) -> u32 { if b { 1u32 } else { 0u32 } }
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+pub fn wrap_neg_u32(a: u32) -> u32 { 0u32 - a }
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+pub fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
+}
+
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { 0u32 }
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+pub fn abs_diff_u64(a: u64, b: u64) -> u64 { if a >= b { a - b } else { b - a } }
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn make_flags(section: u32, delete_flag: u32, charset: u32, unused: u32, reserved: u32) -> u32 {
+    (section & 0x3u32)
+        | ((delete_flag & 0x1u32) << 2u32)
+        | ((charset & 0x3u32) << 3u32)
+        | ((unused & 0x7u32) << 5u32)
+        | ((reserved & 0x00FF_FFFFu32) << 8u32)
+}
+
+pub fn flags_charset(flags: u32) -> u32 {
+    (flags >> 3u32) & 0x3u32
+}
+
+pub fn flags_with_charset(flags: u32, charset: u32) -> u32 {
+    let mask = (0x3u32 << 3u32) ^ std.u32.MAX
+    (flags & mask) | ((charset & 0x3u32) << 3u32)
+}
+
+pub fn flags_equal_ignoring_charset(f1: u32, f2: u32) -> bool {
+    let mask = (0x3u32 << 3u32) ^ std.u32.MAX
+    (f1 & mask) == (f2 & mask)
+}
+
+pub fn is_valid_explicit_charset(cs: u32) -> bool {
+    cs == DNS_CHARSET_UNICODE || cs == DNS_CHARSET_UTF8 || cs == DNS_CHARSET_ANSI
+}
+
+pub fn is_writable_update_type(w_type: u16) -> bool {
+    w_type != DNS_TYPE_ZERO
+        && w_type != DNS_TYPE_OPT
+        && w_type != DNS_TYPE_TKEY
+        && w_type != DNS_TYPE_TSIG
+        && w_type != DNS_TYPE_ANY
+        && w_type != DNS_TYPE_ADDRS
+        && w_type != DNS_TYPE_IXFR
+        && w_type != DNS_TYPE_AXFR
+        && w_type != DNS_TYPE_MAILB
+        && w_type != DNS_TYPE_MAILA
+}
+
+pub fn is_single_name_type(w_type: u16) -> bool {
+    w_type == DNS_TYPE_PTR
+        || w_type == DNS_TYPE_NS
+        || w_type == DNS_TYPE_CNAME
+        || w_type == DNS_TYPE_MB
+        || w_type == DNS_TYPE_MD
+        || w_type == DNS_TYPE_MF
+        || w_type == DNS_TYPE_MG
+        || w_type == DNS_TYPE_MR
+}
+
+pub fn is_mx_like_type(w_type: u16) -> bool {
+    w_type == DNS_TYPE_MX || w_type == DNS_TYPE_AFSDB || w_type == DNS_TYPE_RT
+}
+
+pub fn is_txt_like_type(w_type: u16) -> bool {
+    w_type == DNS_TYPE_HINFO
+        || w_type == DNS_TYPE_ISDN
+        || w_type == DNS_TYPE_TEXT
+        || w_type == DNS_TYPE_X25
+}

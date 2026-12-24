@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dnsapi/retail.rs
+// (ported from Wine 11.23 dlls/dnsapi/, cross-checked against Wine 12.0-rc2).
+// Copyright (C) 2006 Hans Leidekker
+// Copyright (C) 2006 Matthew Kehrer
+// Copyright 2019 Remi Bernon for CodeWeavers
+// Copyright 2020 Dmitry Timoshkov
+// Copyright (C) 2021 Alexandre Julliard
+// Copyright 2021 Hans Leidekker for CodeWeavers
+// Copyright 2026 Thomas Portal
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Retail x64 `dnsapi.dll` UTF-8 and DNS label transformation exports:
+/// `DnsValidateUtf8Byte`, `DnsUtf8ToUnicode`, `DnsUnicodeToUtf8`, and
+/// `DnsDowncaseDnsNameLabel`.
+namespace win32_dnsapi_ext
+
+priv const DNS_DOWNCASE_ERROR: u32 = std.u32.MAX
+priv const DNS_ALLOW_MULTIBYTE_NAMES: u32 = 2u32
+priv const DNS_ALLOW_ALL_NAMES: u32 = 3u32
+priv const FLAG_UNDERSCORE: u32 = 1u32 << 12u32
+priv const FLAG_UTF8: u32 = 1u32 << 16u32
+priv const FLAG_NON_STANDARD: u32 = 1u32 << 17u32
+
+priv fn validate_utf8_byte_step(ch_data: u8, trail: u32) -> Result<Option<u32>, u32> {
+    if ch_data < 0x80u8 {
+        if trail == 0u32 { return .Ok(.None) }
+        return .Err(ERR_INVALID_DATA)
+    }
+    if (ch_data & 0x40u8) == 0u8 {
+        if trail == 0u32 { return .Err(ERR_INVALID_DATA) }
+        return .Ok(.Some(trail - 1u32))
+    }
+    if trail != 0u32 { return .Err(ERR_INVALID_DATA) }
+    if (ch_data & 0x20u8) == 0u8 {
+        .Ok(.Some(1u32))
+    } else if (ch_data & 0x10u8) == 0u8 {
+        .Ok(.Some(2u32))
+    } else if (ch_data & 0x08u8) == 0u8 {
+        .Ok(.Some(3u32))
+    } else {
+        .Err(ERR_INVALID_DATA)
+    }
+}
+
+pub fn dns_validate_utf8_byte(
+    ch_data: u8,
+    pdw_trail_count: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if pdw_trail_count == 0u64 || !guest_ok(pdw_trail_count, 4u64, false) {
+        return ERR_INVALID_PARAMETER
+    }
+    let trail = guest_rd_u32(pdw_trail_count) ?? 0u32
+    match validate_utf8_byte_step(ch_data, trail) {
+        .Ok(.None) => ERR_SUCCESS
+        .Ok(.Some(next_trail)) => {
+            if !guest_ok(pdw_trail_count, 4u64, true) { return ERR_INVALID_PARAMETER }
+            let _ = guest_wr_u32(pdw_trail_count, next_trail)
+            ERR_SUCCESS
+        }
+        .Err(code) => code
+    }
+}
+
+/// Strictly decode UTF-8 bytes into UTF-16 code units (rejecting overlongs,
+/// surrogates, truncation, and code points above `U+10FFFF`).
+pub fn utf8_strict_to_utf16(src: [u8]) -> Option<Vec<u16>> {
+    let .Ok(s) = (try std.text.from_utf8_slice(src)) else { return .None }
+    .Some(str_to_utf16(s))
+}
+
+/// Convert UTF-16 code units into UTF-8 bytes (`WideCharToMultiByte(CP_UTF8, 0)`),
+/// replacing unpaired surrogates with U+FFFD (`EF BF BD`).
+pub fn utf16_to_utf8_lossy_bytes(units: [u16]) -> Vec<u8> {
+    let s = utf16_to_str_lossy(units)
+    std.bytes.of_str(s)
+}
+
+pub fn dns_utf8_to_unicode(
+    pch_utf8: u64,
+    dw_utf8_length: u32,
+    pw_unicode: u64,
+    dw_unicode_length: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let cb_src = dw_utf8_length.cast_signed()
+    let cch_dst = dw_unicode_length.cast_signed()
+    if pch_utf8 == 0u64 || cb_src == 0i32 || cch_dst < 0i32 || (cch_dst > 0i32 && pw_unicode == 0u64) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let include_nul = cb_src < 0i32
+    let raw = if !include_nul {
+        let slen = cb_src.cast_unsigned().to_u64()
+        if !guest_ok(pch_utf8, slen, false) {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        let .Some(b) = guest_rd_bytes(pch_utf8, slen) else {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        b
+    } else {
+        let .Ok(b) = guest_rd_cstr_bytes(pch_utf8, DEFAULT_MAX_STR_LEN) else {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        b
+    }
+    let dst_cap = cch_dst.cast_unsigned().to_u64()
+    if dst_cap > 0u64 {
+        let .Some(dst_bytes) = checked_mul_u64(dst_cap, 2u64) else {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        if !guest_ok(pw_unicode, dst_bytes, true) {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+    }
+    let .Some(units) = utf8_strict_to_utf16(raw.view_of()) else {
+        set_last_err(ERR_NO_UNICODE_TRANSLATION)
+        return 0u32
+    }
+    if include_nul { units.push(0u16) }
+    let needed = units.len()
+    if dst_cap == 0u64 { return low_u32(needed) }
+    if dst_cap < needed {
+        set_last_err(ERR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    let out = std.bytes.Bytes.with_capacity(needed * 2u64)
+    for i in 0u64..needed { out.push_u16_le(units[i]) }
+    let _ = guest_wr_bytes(pw_unicode, out.view_of())
+    low_u32(needed)
+}
+
+pub fn dns_unicode_to_utf8(
+    pw_unicode: u64,
+    dw_unicode_length: u32,
+    pch_utf8: u64,
+    dw_utf8_length: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let cch_src = dw_unicode_length.cast_signed()
+    let cb_dst = dw_utf8_length.cast_signed()
+    if pw_unicode == 0u64 || cch_src == 0i32 || cb_dst < 0i32 || (cb_dst > 0i32 && pch_utf8 == 0u64) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let include_nul = cch_src < 0i32
+    let units: Vec<u16> = if !include_nul {
+        let slen = cch_src.cast_unsigned().to_u64()
+        let .Some(sbytes) = checked_mul_u64(slen, 2u64) else {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        if !guest_ok(pw_unicode, sbytes, false) {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        let .Some(raw) = guest_rd_bytes(pw_unicode, sbytes) else {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        let us: Vec<u16> = []
+        for i in 0u64..slen {
+            us.push(raw[i * 2u64].to_u16() | (raw[i * 2u64 + 1u64].to_u16() << 8u16))
+        }
+        us
+    } else {
+        let .Ok(us) = guest_rd_wstr_units(pw_unicode, DEFAULT_MAX_STR_LEN) else {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return 0u32
+        }
+        us
+    }
+    let dst_cap = cb_dst.cast_unsigned().to_u64()
+    if dst_cap > 0u64 && !guest_ok(pch_utf8, dst_cap, true) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let out = utf16_to_utf8_lossy_bytes(units.view_of())
+    if include_nul { out.push(0u8) }
+    let needed = out.len()
+    if dst_cap == 0u64 { return low_u32(needed) }
+    if dst_cap < needed {
+        set_last_err(ERR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    let _ = guest_wr_bytes(pch_utf8, out.view_of())
+    low_u32(needed)
+}
+
+pub fn dns_downcase_dns_name_label(
+    pch_result: u64,
+    pch_label: u64,
+    cch_label: u32,
+    dw_flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let len = cch_label.to_u64()
+    if len == 0u64 || len > DNS_MAX_LABEL_LENGTH { return DNS_DOWNCASE_ERROR }
+    if pch_result == 0u64 || pch_label == 0u64 { return DNS_DOWNCASE_ERROR }
+    if !guest_ok(pch_label, len, false) { return DNS_DOWNCASE_ERROR }
+    let .Some(work) = guest_rd_bytes(pch_label, len) else { return DNS_DOWNCASE_ERROR }
+
+    let trail = 0u32
+    let flags_seen = 0u32
+    for k in 0u64..len {
+        let b = work[k]
+        if trail != 0u32 {
+            if b >= 0x80u8 && b <= 0xBFu8 {
+                trail -= 1u32
+                continue
+            }
+            flags_seen |= FLAG_NON_STANDARD
+        }
+        if b == '-' || is_ascii_digit(b) || is_ascii_upper(b) || is_ascii_lower(b) {
+            if is_ascii_upper(b) { work[k] = b + 32u8 }
+        } else if b >= 0x80u8 {
+            match validate_utf8_byte_step(b, trail) {
+                .Ok(.Some(nt)) => {
+                    trail = nt
+                    flags_seen |= FLAG_UTF8
+                }
+                .Ok(.None) => { flags_seen |= FLAG_UTF8 }
+                .Err(_) => return DNS_DOWNCASE_ERROR
+            }
+        } else if b == '_' {
+            if k != 0u64 { flags_seen |= FLAG_UNDERSCORE }
+        } else if b == '/' {
+            if k == 0u64 || k + 1u64 == len { flags_seen |= FLAG_NON_STANDARD }
+        } else if b == '*' {
+            if k + 1u64 != len { flags_seen |= FLAG_NON_STANDARD }
+        } else {
+            flags_seen |= FLAG_NON_STANDARD
+        }
+    }
+
+    if flags_seen != 0u32 {
+        if (flags_seen & FLAG_NON_STANDARD) != 0u32 && dw_flags != DNS_ALLOW_ALL_NAMES {
+            return DNS_DOWNCASE_ERROR
+        }
+        if (flags_seen & FLAG_UTF8) != 0u32 {
+            if dw_flags != DNS_ALLOW_MULTIBYTE_NAMES && dw_flags != DNS_ALLOW_ALL_NAMES {
+                return DNS_DOWNCASE_ERROR
+            }
+            let .Ok(s) = (try std.text.from_utf8_slice(work.view_of())) else {
+                return DNS_DOWNCASE_ERROR
+            }
+            let units = str_to_utf16(s)
+            if units.is_empty() || units.len() > DNS_MAX_LABEL_LENGTH + 1u64 {
+                return DNS_DOWNCASE_ERROR
+            }
+            // Mirror helper 0x18006a740: copy up to first NUL, invariant lowercase.
+            let lowered: Vec<u16> = []
+            let i = 0u64
+            let hit_nul = false
+            while i < units.len() {
+                let u = units[i]
+                if hit_nul || u == 0u16 {
+                    hit_nul = true
+                    lowered.push(0u16)
+                    i += 1u64
+                } else if u >= 0xD800u16 && u <= 0xDBFFu16 && i + 1u64 < units.len()
+                    && units[i + 1u64] >= 0xDC00u16 && units[i + 1u64] <= 0xDFFFu16
+                {
+                    let cp = 0x1_0000u32
+                        + ((u.to_u32() - 0xD800u32) << 10u32)
+                        + (units[i + 1u64].to_u32() - 0xDC00u32)
+                    let lo = wlower_scalar(cp)
+                    if lo >= 0x1_0000u32 {
+                        let v = lo - 0x1_0000u32
+                        lowered.push((0xD800u32 + (v >> 10u32)).to_u16())
+                        lowered.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+                    } else {
+                        lowered.push(u)
+                        lowered.push(units[i + 1u64])
+                    }
+                    i += 2u64
+                } else {
+                    let lo = wlower_scalar(u.to_u32())
+                    lowered.push(if lo < 0x1_0000u32 { lo.to_u16() } else { u })
+                    i += 1u64
+                }
+            }
+            let utf8_out = utf16_to_utf8_lossy_bytes(lowered.view_of())
+            let out_len = utf8_out.len()
+            if out_len == 0u64 || out_len > DNS_MAX_LABEL_LENGTH { return DNS_DOWNCASE_ERROR }
+            if !guest_ok(pch_result, out_len + 1u64, true) { return DNS_DOWNCASE_ERROR }
+            utf8_out.push(0u8)
+            let _ = guest_wr_bytes(pch_result, utf8_out.view_of())
+            return low_u32(out_len)
+        }
+        if (flags_seen & FLAG_UNDERSCORE) != 0u32 && dw_flags == 0u32 {
+            return DNS_DOWNCASE_ERROR
+        }
+    }
+
+    if !guest_ok(pch_result, len + 1u64, true) { return DNS_DOWNCASE_ERROR }
+    work.push(0u8)
+    let _ = guest_wr_bytes(pch_result, work.view_of())
+    0u32
+}

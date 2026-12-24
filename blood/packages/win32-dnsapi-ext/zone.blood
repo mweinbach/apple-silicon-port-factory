@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dnsapi/zone137.rs
+// (ported from Wine 11.23 dlls/dnsapi/, cross-checked against Wine 12.0-rc2).
+// Copyright (C) 2006 Hans Leidekker
+// Copyright (C) 2006 Matthew Kehrer
+// Copyright 2019 Remi Bernon for CodeWeavers
+// Copyright 2020 Dmitry Timoshkov
+// Copyright (C) 2021 Alexandre Julliard
+// Copyright 2021 Hans Leidekker for CodeWeavers
+// Copyright 2026 Thomas Portal
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local authoritative-zone discovery, resolver notification, and custom
+/// DNS heap callback registration:
+/// `DnsFindAuthoritativeZone`, `DnsNotifyResolver`, and `DnsApiHeapReset`.
+namespace win32_dnsapi_ext
+
+priv const SERVICE_CONTROL_PARAMCHANGE: u32 = 6u32
+priv const DNS_SERVER_REG_SUBKEY: str = "System\\CurrentControlSet\\Services\\DNS"
+priv const MAX_FAZ_SERVERS: u64 = 64u64
+priv const MAX_FAZ_NS_RECORDS: u64 = 64u64
+
+priv const XP_SERVER_INFO_SIZE: u64 = 0x18u64
+priv const XP_ADAPTER_HEADER_SIZE: u64 = 0x40u64
+priv const XP_SEARCH_LIST_SIZE: u64 = 0x28u64
+priv const XP_NETINFO_HEADER_SIZE: u64 = 0x30u64
+
+priv fn validate_zone_name_for_update(zone_norm: str) -> bool {
+    if zone_norm.is_empty() || zone_norm.byte(0u64) == '.' { return false }
+    let parts = zone_norm.split(".")
+    let cnt = 0u64
+    for i in 0u64..parts.len() {
+        if !parts[i].is_empty() { cnt += 1u64 }
+    }
+    if cnt < 2u64 { return false }
+    if cnt == 2u64 && (eq_ascii_ci(zone_norm, "in-addr.arpa") || eq_ascii_ci(zone_norm, "ip6.arpa")) {
+        return false
+    }
+    true
+}
+
+priv fn push_unique_ip4(mut out: Vec<u32>, ip: u32) {
+    if ip == 0u32 || ip == std.u32.MAX || out.len() >= MAX_FAZ_SERVERS { return }
+    for i in 0u64..out.len() {
+        if out[i] == ip { return }
+    }
+    out.push(ip)
+}
+
+priv fn collect_local_a_ips(
+    mut st: DnsapiExtState,
+    host_name: str,
+    mut out: Vec<u32>,
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let .Some(head) = local_query_records(mut st, host_name, DNS_TYPE_A) else { return }
+    let cur = head
+    let visited = 0u64
+    while cur != 0u64 && visited < MAX_FAZ_SERVERS && out.len() < MAX_FAZ_SERVERS {
+        let hdr = rd_hdr(cur)
+        if hdr.w_type == DNS_TYPE_A && hdr.w_data_length >= 4u16 {
+            push_unique_ip4(mut out, rd_data_u32(cur, 0u64))
+        }
+        cur = hdr.p_next
+        visited += 1u64
+    }
+    dns_record_list_free_internal(mut st, head, DNS_FREE_RECORD_LIST)
+}
+
+priv fn collect_local_ns_hosts(
+    mut st: DnsapiExtState,
+    zone_name: str,
+) -> Vec<str> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let hosts: Vec<str> = []
+    let .Some(head) = local_query_records(mut st, zone_name, DNS_TYPE_NS) else { return hosts }
+    let cur = head
+    let visited = 0u64
+    while cur != 0u64 && visited < MAX_FAZ_NS_RECORDS {
+        let hdr = rd_hdr(cur)
+        if hdr.w_type == DNS_TYPE_NS && hdr.w_data_length >= 8u16 {
+            let ptr = rd_data_u64(cur, 0u64)
+            if ptr != 0u64 {
+                if read_str_charset(ptr, DNS_CHARSET_UTF8) is .Some(host) {
+                    let trimmed = trim_end_dots(host)
+                    if !trimmed.is_empty() {
+                        let seen = for i in 0u64..hosts.len() {
+                            if eq_ascii_ci(hosts[i], trimmed) { break true }
+                        } else { false }
+                        if !seen { hosts.push(move trimmed) }
+                    }
+                }
+            }
+        }
+        cur = hdr.p_next
+        visited += 1u64
+    }
+    dns_record_list_free_internal(mut st, head, DNS_FREE_RECORD_LIST)
+    hosts
+}
+
+priv struct FazResult {
+    zone_name: str
+    primary_server: str
+    servers: Vec<u32>
+}
+
+priv fn find_local_authoritative_zone(
+    mut st: DnsapiExtState,
+    name_norm: str,
+) -> Option<FazResult> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let raw_parts = name_norm.split(".")
+    let labels: Vec<str> = []
+    for i in 0u64..raw_parts.len() {
+        if !raw_parts[i].is_empty() { labels.push(raw_parts[i].clone()) }
+    }
+    if labels.is_empty() { return .None }
+    for start in 0u64..labels.len() {
+        let sub: Vec<str> = []
+        for k in start..labels.len() { sub.push(labels[k].clone()) }
+        let candidate = std.text.join(sub, ".")
+        let .Some(soa_list) = local_query_records(mut st, candidate, DNS_TYPE_SOA) else { continue }
+        let primary = ""
+        let cur = soa_list
+        let visited = 0u64
+        while cur != 0u64 && visited < 16u64 {
+            let hdr = rd_hdr(cur)
+            if hdr.w_type == DNS_TYPE_SOA && hdr.w_data_length >= 36u16 {
+                let ptr = rd_data_u64(cur, 0u64)
+                if ptr != 0u64 {
+                    if read_str_charset(ptr, DNS_CHARSET_UTF8) is .Some(s) {
+                        let trimmed = trim_end_dots(s)
+                        if !trimmed.is_empty() { primary = move trimmed; break }
+                    }
+                }
+            }
+            cur = hdr.p_next
+            visited += 1u64
+        }
+        dns_record_list_free_internal(mut st, soa_list, DNS_FREE_RECORD_LIST)
+        if !validate_zone_name_for_update(candidate) || primary.is_empty() { return .None }
+        let servers: Vec<u32> = []
+        collect_local_a_ips(mut st, primary, mut servers)
+        let ns_hosts = collect_local_ns_hosts(mut st, candidate)
+        for i in 0u64..ns_hosts.len() {
+            collect_local_a_ips(mut st, ns_hosts[i], mut servers)
+        }
+        if servers.is_empty() { return .None }
+        return .Some(FazResult { zone_name: move candidate, primary_server: move primary, servers })
+    }
+    .None
+}
+
+priv fn build_xp_netinfo(
+    mut st: DnsapiExtState,
+    zone_name: str,
+    primary_server: str,
+    servers: [u32],
+    output: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if servers.is_empty() || servers.len() > MAX_FAZ_SERVERS { return 0u64 }
+    let search_off = XP_NETINFO_HEADER_SIZE + 8u64 // 0x38
+    let adapter_off = search_off + XP_SEARCH_LIST_SIZE // 0x60
+    let adapter_size = XP_ADAPTER_HEADER_SIZE + servers.len() * XP_SERVER_INFO_SIZE
+    let zone_off = adapter_off + adapter_size
+    let zb = std.bytes.of_str(zone_name)
+    zb.push(0u8)
+    let .Some(primary_off) = checked_add_u64(zone_off, zb.len()) else { return 0u64 }
+    let pb = std.bytes.of_str(primary_server)
+    pb.push(0u8)
+    let .Some(total) = checked_add_u64(primary_off, pb.len()) else { return 0u64 }
+
+    let base = custom_allocate(mut st, total, true, output)
+    if base == 0u64 { return 0u64 }
+    let search_va = base + search_off
+    let adapter_va = base + adapter_off
+    let zone_va = base + zone_off
+    let primary_va = base + primary_off
+
+    let _ = guest_wr_bytes(zone_va, zb.view_of())
+    let _ = guest_wr_bytes(primary_va, pb.view_of())
+    // XpSearchList (0x28): psz_domain_or_zone_name at +0
+    let _ = guest_wr_u64(search_va + 0u64, zone_va)
+    // XpAdapterHeader (0x40): psz_adapter_domain at +0x08, c_server_count at +0x38
+    let _ = guest_wr_u64(adapter_va + 0x08u64, primary_va)
+    let _ = guest_wr_u32(adapter_va + 0x38u64, low_u32(servers.len()))
+    // XpServerInfo[N] (0x18 each): ip_address at +0x08
+    for i in 0u64..servers.len() {
+        let slot = adapter_va + XP_ADAPTER_HEADER_SIZE + i * XP_SERVER_INFO_SIZE
+        let _ = guest_wr_u32(slot + 0x08u64, servers[i])
+    }
+    // XpNetinfoHeader (0x30): p_search_list at +0x10, c_adapter_count at +0x28, AdapterArray[0] at +0x30
+    let _ = guest_wr_u64(base + 0x10u64, search_va)
+    let _ = guest_wr_u32(base + 0x28u64, 1u32)
+    let _ = guest_wr_u64(base + XP_NETINFO_HEADER_SIZE, adapter_va)
+    base
+}
+
+pub fn dns_find_authoritative_zone(
+    mut st: DnsapiExtState,
+    psz_name: u64,
+    dw_flags: u32,
+    p_server_list: u64,
+    pp_query_results: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if pp_query_results == 0u64 || !guest_ok(pp_query_results, 8u64, true) {
+        return ERR_INVALID_PARAMETER
+    }
+    if !guest_wr_u64(pp_query_results, 0u64) { return ERR_INVALID_PARAMETER }
+    if dw_flags != 0u32 || !validate_ip4_array(p_server_list) { return ERR_INVALID_PARAMETER }
+    if psz_name == 0u64 { return DNS_ERROR_RCODE_SERVER_FAILURE }
+    let .Ok(raw_name) = guest_rd_terminated_text(psz_name, false, DNS_MAX_NAME_LENGTH + 2u64) else {
+        return ERR_INVALID_PARAMETER
+    }
+    if raw_name.is_empty() || raw_name.byte(0u64) == '.' { return DNS_ERROR_RCODE_SERVER_FAILURE }
+    let units = str_to_utf16(raw_name)
+    let vstatus = dns_validate_name_units(units.view_of(), DNS_NAME_DOMAIN)
+    if vstatus != ERR_SUCCESS && vstatus != DNS_ERROR_NON_RFC_NAME { return vstatus }
+    let norm = normalize_owner_name(raw_name)
+    if norm.is_empty() { return DNS_ERROR_RCODE_SERVER_FAILURE }
+    let .Some(faz) = find_local_authoritative_zone(mut st, norm) else {
+        return DNS_ERROR_RCODE_SERVER_FAILURE
+    }
+    if p_server_list != 0u64 {
+        let count = (guest_rd_u32(p_server_list) ?? 0u32).to_u64()
+        if count > MAX_IP4_SERVER_COUNT || !guest_ok(p_server_list, (count + 1u64) * 4u64, false) {
+            return DNS_ERROR_RCODE_SERVER_FAILURE
+        }
+        if count != 0u64 {
+            let matched = false
+            for i in 1u64..(count + 1u64) {
+                let ip = guest_rd_u32(p_server_list + i * 4u64) ?? 0u32
+                for j in 0u64..faz.servers.len() {
+                    if faz.servers[j] == ip { matched = true; break }
+                }
+                if matched { break }
+            }
+            if !matched { return DNS_ERROR_RCODE_SERVER_FAILURE }
+        }
+    }
+    let netinfo = build_xp_netinfo(mut st, faz.zone_name, faz.primary_server, faz.servers.view_of(), pp_query_results)
+    if netinfo == 0u64 { return ERR_OUTOFMEMORY }
+    if !guest_ok(pp_query_results, 8u64, true) || !guest_wr_u64(pp_query_results, netinfo) {
+        free_xp_netinfo(mut st, netinfo)
+        return ERR_INVALID_PARAMETER
+    }
+    ERR_SUCCESS
+}
+
+pub fn dns_notify_resolver(
+    mut st: DnsapiExtState,
+    _f_cluster_ip: u32,
+    _p_reserved: u64,
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if st.notify_depth >= MAX_NOTIFY_DEPTH { return }
+    st.notify_depth += 1u32
+    let saved = get_last_err()
+    cache_flush_all(mut st)
+    let _ = DnsapiExtHost.scm_control_service("dnscache", SERVICE_CONTROL_PARAMCHANGE)
+    if DnsapiExtHost.reg_hklm_key_exists(DNS_SERVER_REG_SUBKEY) == ERR_SUCCESS {
+        let _ = DnsapiExtHost.scm_control_service("dns", SERVICE_CONTROL_PARAMCHANGE)
+    }
+    set_last_err(saved)
+    st.notify_depth = sat_sub_u32(st.notify_depth, 1u32)
+}
+
+pub fn dns_api_heap_reset(
+    mut st: DnsapiExtState,
+    p_alloc: u64,
+    p_realloc: u64,
+    p_free: u64,
+) needs { DnsapiExtHost } {
+    if (p_alloc == 0u64 && (p_free != 0u64 || p_realloc != 0u64))
+        || (p_alloc != 0u64 && !DnsapiExtHost.valid_callback(p_alloc))
+        || (p_realloc != 0u64 && !DnsapiExtHost.valid_callback(p_realloc))
+        || (p_free != 0u64 && !DnsapiExtHost.valid_callback(p_free))
+    {
+        return
+    }
+    st.custom_alloc_cb = p_alloc
+    st.custom_free_cb = p_free
+}

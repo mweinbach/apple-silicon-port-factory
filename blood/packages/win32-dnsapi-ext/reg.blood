@@ -1,0 +1,1036 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dnsapi/reg115.rs
+// (ported from Wine 11.23 dlls/dnsapi/, cross-checked against Wine 12.0-rc2).
+// Copyright (C) 2006 Hans Leidekker
+// Copyright (C) 2006 Matthew Kehrer
+// Copyright 2019 Remi Bernon for CodeWeavers
+// Copyright 2020 Dmitry Timoshkov
+// Copyright (C) 2021 Alexandre Julliard
+// Copyright 2021 Hans Leidekker for CodeWeavers
+// Copyright 2026 Thomas Portal
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Legacy Windows 2000 registration lifecycle and service-notification exports:
+/// `DnsAsyncRegisterInit`, `DnsAsyncRegisterTerm`,
+/// `DnsAsyncRegisterHostAddrs_{A,UTF8,W}`, `DnsDhcpSrvRegisterInit`,
+/// `DnsDhcpSrvRegisterTerm`, `DnsDhcpSrvRegisterHostName_W`,
+/// `DnsServiceNotificationRegister_{A,UTF8,W}`, and
+/// `DnsServiceNotificationDeregister_{A,UTF8,W}`.
+namespace win32_dnsapi_ext
+
+priv const REGISTER_HOST_A: u32 = 0x0000_0001u32
+priv const REGISTER_HOST_PTR: u32 = 0x0000_0002u32
+priv const REGISTER_HOST_AAAA: u32 = 0x0000_0008u32
+priv const DYNDNS_REG_RAS: u32 = 0x0000_0010u32
+priv const DYNDNS_REG_DEREGISTER: u32 = 0x0000_0020u32
+priv const DYNDNS_DELETE_ENTRY: u32 = 0x0000_0001u32
+priv const DYNDNS_ADD_ENTRY: u32 = 0x0000_0002u32
+priv const DYNDNS_REG_FWD: u32 = 0x0000_0004u32
+priv const DNSSRV_SUCCESS: u32 = 0u32
+priv const DNSSRV_FWD_FAILED: u32 = 1u32
+priv const DNSSRV_FAILED: u32 = std.u32.MAX
+priv const REG_FLAG_FWD: u32 = 1u32
+priv const REG_FLAG_PRI: u32 = 2u32
+priv const REG_FLAG_PTR: u32 = 4u32
+
+priv const REGISTER_HOST_ENTRY_SIZE: u64 = 24u64
+priv const REGISTER_HOST_ENTRY_MIN_READ: u64 = 20u64
+priv const REGISTER_HOST_STATUS_SIZE: u64 = 16u64
+priv const MAX_REG_KEY_BYTES: u64 = 512u64
+priv const MAX_ASYNC_ROOT_EXTRA_SEGMENTS: u64 = 4u64
+priv const MAX_REG_ADAPTER_CHARS: u64 = 256u64
+priv const MAX_SERVICE_NAME_CHARS: u64 = 256u64
+priv const MAX_HOST_ADDR_COUNT: u64 = 1024u64
+priv const MAX_DNS_SERVER_COUNT: u64 = 4096u64
+priv const MAX_TRACKED_ADAPTERS: u64 = 256u64
+priv const MAX_TOTAL_TRACKED_PTRS: u64 = 4096u64
+priv const MAX_ASYNC_STATE_BYTES: u64 = 1024u64 * 1024u64
+priv const MAX_DHCP_QUEUE_COUNT: u64 = 250u64
+priv const MAX_SERVICE_NOTIFICATIONS: u64 = 256u64
+priv const MAX_SERVICE_NOTIFY_BYTES: u64 = 64u64 * 1024u64
+priv const DEFAULT_REG_TTL: u32 = 1200u32
+priv const ADAPTER_REG_BASE_BYTES: u64 = 80u64
+priv const NOTIFY_ENTRY_BASE_BYTES: u64 = 48u64
+
+priv const DEFAULT_ASYNC_ROOT_KEY: str = "System\\CurrentControlSet\\Services\\Tcpip\\Parameters\\DNSRegisteredAdapters"
+priv const CLASS_DYNDNS_ROOT: str = "DynDnsRootClass"
+priv const CLASS_ADAPTER_NAME: str = "AdapterNameClass"
+
+@derive(Copy, Eq)
+pub enum StrKind {
+    Ansi
+    Utf8
+    Wide
+}
+
+@derive(Copy)
+priv struct OwnedHostEntry {
+    raw_addr: [u8; 16]
+    options: u32
+}
+
+priv fn entry_ip4(e: OwnedHostEntry) -> u32 {
+    ipv4_octets_to_nbo([e.raw_addr[0], e.raw_addr[1], e.raw_addr[2], e.raw_addr[3]])
+}
+
+priv fn entry_v6_zero(e: OwnedHostEntry) -> bool {
+    for i in 0u64..16u64 { if e.raw_addr[i] != 0u8 { return false } }
+    true
+}
+
+priv fn entry_is_zero(e: OwnedHostEntry) -> bool {
+    if (e.options & REGISTER_HOST_A) != 0u32 { entry_ip4(e) == 0u32 }
+    else if (e.options & REGISTER_HOST_AAAA) != 0u32 { entry_v6_zero(e) }
+    else { entry_ip4(e) == 0u32 }
+}
+
+priv fn read_opt_guest_str(
+    ptr: u64,
+    kind: StrKind,
+    max_units: u64,
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if ptr == 0u64 { return .Ok(.None) }
+    match kind {
+        .Wide => {
+            let .Ok(u) = guest_rd_wstr_units(ptr, max_units) else { return .Err(ERR_INVALID_PARAMETER) }
+            .Ok(.Some(utf16_to_str_lossy(u.view_of())))
+        }
+        .Ansi => {
+            let .Ok(b) = guest_rd_cstr_bytes(ptr, max_units) else { return .Err(ERR_INVALID_PARAMETER) }
+            .Ok(.Some(decode_ansi_bytes(b.view_of())))
+        }
+        .Utf8 => {
+            let .Ok(b) = guest_rd_cstr_bytes(ptr, max_units) else { return .Err(ERR_INVALID_PARAMETER) }
+            .Ok(.Some(std.text.from_utf8_lossy(b.view_of())))
+        }
+    }
+}
+
+priv fn is_valid_single_reg_segment(name: str) -> bool {
+    !name.is_empty()
+        && str_to_utf16(name).len() <= MAX_REG_ADAPTER_CHARS
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !str_contains_byte(name, '\\')
+        && !str_contains_byte(name, '/')
+        && !str_contains_byte(name, ':')
+        && !str_contains_byte(name, 0u8)
+        && !str_has_control_char(name)
+}
+
+priv fn resolve_async_root_key(raw: Option<str>) -> Result<str, u32> {
+    let .Some(s) = raw else { return .Ok(DEFAULT_ASYNC_ROOT_KEY.clone()) }
+    if s.is_empty() || s.len() > MAX_REG_KEY_BYTES
+        || s.byte(0u64) == '\\' || s.byte(s.len() - 1u64) == '\\'
+        || str_contains_byte(s, '/') || str_contains_byte(s, ':')
+        || str_contains_byte(s, 0u8) || str_has_control_char(s)
+    {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let parts = s.split("\\")
+    let base: [str; 6] = ["System", "CurrentControlSet", "Services", "Tcpip", "Parameters", "DNSRegisteredAdapters"]
+    if parts.len() < 6u64 || parts.len() > 6u64 + MAX_ASYNC_ROOT_EXTRA_SEGMENTS {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    for i in 0u64..parts.len() {
+        if !is_valid_single_reg_segment(parts[i]) { return .Err(ERR_INVALID_PARAMETER) }
+    }
+    for i in 0u64..6u64 {
+        if !eq_ascii_ci(parts[i], base[i]) { return .Err(ERR_INVALID_PARAMETER) }
+    }
+    let out = DEFAULT_ASYNC_ROOT_KEY.clone()
+    for i in 6u64..parts.len() {
+        out.push("\\")
+        out.push(parts[i])
+    }
+    .Ok(move out)
+}
+
+priv fn is_valid_service_name(name: str) -> bool {
+    !name.is_empty()
+        && str_to_utf16(name).len() <= MAX_SERVICE_NAME_CHARS
+        && name != "."
+        && name != ".."
+        && !str_contains_byte(name, '\\')
+        && !str_contains_byte(name, '/')
+        && !str_contains_byte(name, 0u8)
+        && !str_has_control_char(name)
+}
+
+priv fn build_fqdn(host: str, domain: str) -> str {
+    let h = trim_end_dots(host)
+    let d = trim_end_dots(trim_start_dots(domain))
+    if d.is_empty() { h }
+    else if h.is_empty() { d }
+    else { "$h.$d" }
+}
+
+priv fn validate_fqdn(fqdn: str) -> u32 {
+    if fqdn.is_empty() || fqdn.len() > DNS_MAX_NAME_LENGTH { return ERR_INVALID_PARAMETER }
+    let u = str_to_utf16(fqdn)
+    let rc = dns_validate_name_units(u.view_of(), DNS_NAME_DOMAIN)
+    if rc == ERR_SUCCESS || rc == DNS_ERROR_NON_RFC_NAME { ERR_SUCCESS } else { rc }
+}
+
+priv fn is_dns_reg_entry_key(subkey: str) -> Result<bool, u32> needs { DnsapiExtHost } {
+    match DnsapiExtHost.reg_hklm_enum_subkeys(subkey) {
+        .Ok(children) => { if !children.is_empty() { return .Ok(false) } }
+        .Err(rc) => { if rc != ERR_NO_MORE_ITEMS { return .Err(rc) } }
+    }
+    let v = reg_read_dword_checked(subkey, "RegisteredSinceBoot")?
+    .Ok(v.is_some())
+}
+
+priv fn reg_set_dword(subkey: str, name: str, v: u32) -> u32 needs { DnsapiExtHost } {
+    let b = u32_le_bytes(v)
+    DnsapiExtHost.reg_hklm_set_value(subkey, name, REG_DWORD_TYPE, b.view_of())
+}
+
+priv fn reg_set_sz(subkey: str, name: str, v: str) -> u32 needs { DnsapiExtHost } {
+    let b = win32_rt_base.utf8_to_utf16le_z(v)
+    DnsapiExtHost.reg_hklm_set_value(subkey, name, REG_SZ_TYPE, b.view_of())
+}
+
+priv fn reset_adapters_in_registry(root_subkey: str) -> u32 needs { DnsapiExtHost } {
+    let subs = match DnsapiExtHost.reg_hklm_enum_subkeys(root_subkey) {
+        .Ok(v) => v
+        .Err(rc) => {
+            if rc == ERR_FILE_NOT_FOUND || rc == ERR_NO_MORE_ITEMS { return ERR_SUCCESS }
+            return rc
+        }
+    }
+    let limit = min_u64(subs.len(), 4096u64)
+    for i in 0u64..limit {
+        let sub = subs[i]
+        if !is_valid_single_reg_segment(sub) { continue }
+        let full = "$root_subkey\\$sub"
+        let is_entry = match is_dns_reg_entry_key(full) {
+            .Ok(b) => b
+            .Err(rc) => { if rc == ERR_FILE_NOT_FOUND { false } else { return rc } }
+        }
+        if !is_entry { continue }
+        let rc = reg_set_dword(full, "RegisteredSinceBoot", 0u32)
+        if rc != ERR_SUCCESS { return rc }
+    }
+    ERR_SUCCESS
+}
+
+priv struct AdapterRegNames {
+    root_subkey: str
+    adapter_name: str
+    host_name: str
+    adapter_domain: str
+    primary_domain: str
+}
+
+priv fn write_adapter_reg(
+    names: AdapterRegNames,
+    entries: [OwnedHostEntry],
+    dns_servers: [u32],
+    ttl: u32,
+    reg_flags: u32,
+) -> u32 needs { DnsapiExtHost } {
+    if !is_valid_single_reg_segment(names.adapter_name) { return ERR_INVALID_PARAMETER }
+    let .Ok(_) = DnsapiExtHost.reg_hklm_create_key(names.root_subkey, CLASS_DYNDNS_ROOT, KEY_READ_WRITE_ACCESS) else {
+        return ERR_ACCESS_DENIED
+    }
+    let full = "${names.root_subkey}\\${names.adapter_name}"
+    let disp = match DnsapiExtHost.reg_hklm_create_key(full, CLASS_ADAPTER_NAME, KEY_READ_WRITE_ACCESS) {
+        .Ok(d) => d
+        .Err(rc) => return rc
+    }
+    if disp == REG_OPENED_EXISTING_KEY {
+        match is_dns_reg_entry_key(full) {
+            .Ok(true) => {}
+            .Ok(false) => return ERR_ACCESS_DENIED
+            .Err(rc) => return rc
+        }
+    }
+    let first_srv = if dns_servers.is_empty() { 0u32 } else { dns_servers[0] }
+    let pri_srv = if (reg_flags & REG_FLAG_PRI) != 0u32 { first_srv } else { 0u32 }
+    let since_boot = if reg_flags != 0u32 { 1u32 } else { 0u32 }
+    let addr_blob = std.bytes.Bytes.with_capacity(entries.len() * 24u64)
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        for k in 0u64..16u64 { addr_blob.push_byte(e.raw_addr[k]) }
+        addr_blob.push_u32_le(e.options)
+        addr_blob.push_u32_le(0u32)
+    }
+    let srv_blob = std.bytes.Bytes.with_capacity(dns_servers.len() * 4u64)
+    for i in 0u64..dns_servers.len() { srv_blob.push_u32_le(dns_servers[i]) }
+
+    let rc = reg_set_sz(full, "HostName", names.host_name)
+    if rc == ERR_SUCCESS { rc = reg_set_sz(full, "DomainName", names.adapter_domain) }
+    if rc == ERR_SUCCESS { rc = reg_set_sz(full, "PrimaryDomainName", names.primary_domain) }
+    if rc == ERR_SUCCESS { rc = reg_set_dword(full, "SentUpdateToIp", first_srv) }
+    if rc == ERR_SUCCESS { rc = reg_set_dword(full, "SentPriUpdateToIp", pri_srv) }
+    if rc == ERR_SUCCESS { rc = reg_set_dword(full, "RegisteredTTL", ttl) }
+    if rc == ERR_SUCCESS { rc = reg_set_dword(full, "RegisteredFlags", reg_flags) }
+    if rc == ERR_SUCCESS {
+        rc = DnsapiExtHost.reg_hklm_set_value(full, "RegisteredAddresses", REG_BINARY_TYPE, addr_blob.view_of())
+    }
+    if rc == ERR_SUCCESS { rc = reg_set_dword(full, "RegisteredAddressCount", low_u32(entries.len())) }
+    if rc == ERR_SUCCESS { rc = reg_set_dword(full, "RegisteredSinceBoot", since_boot) }
+    if rc == ERR_SUCCESS {
+        rc = DnsapiExtHost.reg_hklm_set_value(full, "DNSServerAddresses", REG_BINARY_TYPE, srv_blob.view_of())
+    }
+    if rc == ERR_SUCCESS { rc = reg_set_dword(full, "DNSServerAddressCount", low_u32(dns_servers.len())) }
+    if rc != ERR_SUCCESS && disp == REG_CREATED_NEW_KEY {
+        let _ = DnsapiExtHost.reg_hklm_delete_key(full)
+    }
+    rc
+}
+
+priv fn delete_adapter_reg(root_subkey: str, adapter_name: str) -> u32 needs { DnsapiExtHost } {
+    if !is_valid_single_reg_segment(adapter_name) { return ERR_INVALID_PARAMETER }
+    let root_rc = DnsapiExtHost.reg_hklm_key_exists(root_subkey)
+    if root_rc == ERR_FILE_NOT_FOUND { return ERR_SUCCESS }
+    if root_rc != ERR_SUCCESS { return root_rc }
+    let full = "$root_subkey\\$adapter_name"
+    let child_rc = DnsapiExtHost.reg_hklm_key_exists(full)
+    if child_rc == ERR_FILE_NOT_FOUND { return ERR_SUCCESS }
+    if child_rc != ERR_SUCCESS { return child_rc }
+    match is_dns_reg_entry_key(full) {
+        .Ok(true) => {}
+        .Ok(false) => return ERR_ACCESS_DENIED
+        .Err(rc) => return rc
+    }
+    let rc = DnsapiExtHost.reg_hklm_delete_key(full)
+    if rc == ERR_FILE_NOT_FOUND { ERR_SUCCESS } else { rc }
+}
+
+// ---------------------------------------------------------------------------
+// Local RRset mutation helpers using `st.heap` temporaries
+// ---------------------------------------------------------------------------
+
+priv fn create_ptr_record(
+    mut st: DnsapiExtState,
+    rev_name: str,
+    target: str,
+    ttl: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let rec = alloc_record_raw(mut st, 8u64)
+    if rec == 0u64 { return 0u64 }
+    let po = alloc_str_charset(mut st, rev_name, DNS_CHARSET_UTF8)
+    let pt = alloc_str_charset(mut st, target, DNS_CHARSET_UTF8)
+    if po == 0u64 || pt == 0u64 {
+        let _ = heap_free(mut st, po)
+        let _ = heap_free(mut st, pt)
+        let _ = heap_free(mut st, rec)
+        return 0u64
+    }
+    wr_hdr(rec, DnsRecordHeader {
+        p_next: 0u64
+        p_name: po
+        w_type: DNS_TYPE_PTR
+        w_data_length: 8u16
+        flags: make_flags(DNS_SECTION_ANSWER, 0u32, DNS_CHARSET_UTF8, 0u32, 0u32)
+        dw_ttl: ttl
+        dw_reserved: 0u32
+    })
+    wr_data_u64(rec, 0u64, pt)
+    rec
+}
+
+priv fn replace_a_rrset(mut st: DnsapiExtState, fqdn: str, ips: [u32], ttl: u32) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if ips.is_empty() { return local_delete_rrset(mut st, fqdn, DNS_TYPE_A) }
+    let head = 0u64
+    let tail = 0u64
+    for i in 0u64..ips.len() {
+        let r = create_a_record(mut st, fqdn, ips[i], ttl, DNS_CHARSET_UTF8, 0u32)
+        if r == 0u64 {
+            dns_record_list_free_internal(mut st, head, DNS_FREE_RECORD_LIST)
+            return ERR_NOT_ENOUGH_MEMORY
+        }
+        append_record(mut head, mut tail, r)
+    }
+    let rc = local_replace_record_set(mut st, head, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
+    dns_record_list_free_internal(mut st, head, DNS_FREE_RECORD_LIST)
+    rc
+}
+
+priv fn replace_aaaa_rrset(mut st: DnsapiExtState, fqdn: str, addrs: [[u8; 16]], ttl: u32) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if addrs.is_empty() { return local_delete_rrset(mut st, fqdn, DNS_TYPE_AAAA) }
+    let head = 0u64
+    let tail = 0u64
+    for i in 0u64..addrs.len() {
+        let r = create_aaaa_record(mut st, fqdn, addrs[i], ttl, DNS_CHARSET_UTF8, 0u32)
+        if r == 0u64 {
+            dns_record_list_free_internal(mut st, head, DNS_FREE_RECORD_LIST)
+            return ERR_NOT_ENOUGH_MEMORY
+        }
+        append_record(mut head, mut tail, r)
+    }
+    let rc = local_replace_record_set(mut st, head, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
+    dns_record_list_free_internal(mut st, head, DNS_FREE_RECORD_LIST)
+    rc
+}
+
+priv fn replace_ptr_rrset(mut st: DnsapiExtState, rev: str, targets: [str], ttl: u32) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if targets.is_empty() { return local_delete_rrset(mut st, rev, DNS_TYPE_PTR) }
+    let head = 0u64
+    let tail = 0u64
+    for i in 0u64..targets.len() {
+        let r = create_ptr_record(mut st, rev, targets[i], ttl)
+        if r == 0u64 {
+            dns_record_list_free_internal(mut st, head, DNS_FREE_RECORD_LIST)
+            return ERR_NOT_ENOUGH_MEMORY
+        }
+        append_record(mut head, mut tail, r)
+    }
+    let rc = local_replace_record_set(mut st, head, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
+    dns_record_list_free_internal(mut st, head, DNS_FREE_RECORD_LIST)
+    rc
+}
+
+priv fn mod_single_a(mut st: DnsapiExtState, fqdn: str, ip4: u32, ttl: u32, add: bool) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let r = create_a_record(mut st, fqdn, ip4, ttl, DNS_CHARSET_UTF8, 0u32)
+    if r == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
+    let rc = if add {
+        local_modify_records_in_set(mut st, r, 0u64, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
+    } else {
+        local_modify_records_in_set(mut st, 0u64, r, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
+    }
+    dns_record_list_free_internal(mut st, r, DNS_FREE_RECORD_LIST)
+    rc
+}
+
+priv fn mod_single_ptr(mut st: DnsapiExtState, rev: str, target: str, ttl: u32, add: bool) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let r = create_ptr_record(mut st, rev, target, ttl)
+    if r == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
+    let rc = if add {
+        local_modify_records_in_set(mut st, r, 0u64, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
+    } else {
+        local_modify_records_in_set(mut st, 0u64, r, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
+    }
+    dns_record_list_free_internal(mut st, r, DNS_FREE_RECORD_LIST)
+    rc
+}
+
+priv fn query_local_ptr_targets(mut st: DnsapiExtState, rev: str) -> Vec<str> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let out: Vec<str> = []
+    let .Some(list) = local_query_records(mut st, rev, DNS_TYPE_PTR) else { return out }
+    if checked_record_set(list) is .Some(views) {
+        for i in 0u64..views.len() {
+            let v = views[i]
+            if v.header.w_type == DNS_TYPE_PTR && v.inline_len >= 8u64 {
+                let tp = rd_data_u64(v.base, 0u64)
+                if tp != 0u64 {
+                    if read_str_charset(tp, DNS_CHARSET_UTF8) is .Some(n) {
+                        if !n.is_empty() { out.push(move n) }
+                    }
+                }
+            }
+        }
+    }
+    dns_record_list_free_internal(mut st, list, DNS_FREE_RECORD_LIST)
+    out
+}
+
+priv fn cleanup_adapter_records(mut st: DnsapiExtState, reg: AdapterRegistration) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    for i in 0u64..reg.fqdns_a.len() { let _ = local_delete_rrset(mut st, reg.fqdns_a[i], DNS_TYPE_A) }
+    for i in 0u64..reg.fqdns_aaaa.len() { let _ = local_delete_rrset(mut st, reg.fqdns_aaaa[i], DNS_TYPE_AAAA) }
+    for i in 0u64..reg.ptr_records.len() {
+        if reg.ptr_records.get_view(i) is .Some(p) {
+            let _ = mod_single_ptr(mut st, p.rev, p.target, 0u32, false)
+        }
+    }
+}
+
+priv fn signal_register_status(p_status: u64, status: u32) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if p_status == 0u64 || !guest_ok(p_status, REGISTER_HOST_STATUS_SIZE, true) { return }
+    let saved = get_last_err()
+    let h_event = guest_rd_u64(p_status + 0u64) ?? 0u64
+    let _ = guest_wr_u32(p_status + 8u64, status)
+    if h_event != 0u64 { let _ = DnsapiExtHost.set_event(h_event) }
+    set_last_err(saved)
+}
+
+priv fn remove_async_adapter(mut st: DnsapiExtState, key: str) -> Option<AdapterRegistration> {
+    let .Some(prev) = st.async_adapters.remove(key) else { return .None }
+    st.async_total_bytes = sat_sub_u64(st.async_total_bytes, prev.accounted_bytes)
+    st.async_total_ptrs = sat_sub_u64(st.async_total_ptrs, prev.ptr_records.len())
+    .Some(move prev)
+}
+
+priv fn compute_adapter_bytes(reg: AdapterRegistration, key_len: u64, payload_bytes: u64) -> u64 {
+    let total = sat_add_u64(sat_add_u64(ADAPTER_REG_BASE_BYTES, key_len), payload_bytes)
+    for i in 0u64..reg.fqdns_a.len() { total = sat_add_u64(total, reg.fqdns_a[i].len()) }
+    for i in 0u64..reg.fqdns_aaaa.len() { total = sat_add_u64(total, reg.fqdns_aaaa[i].len()) }
+    for i in 0u64..reg.ptr_records.len() {
+        if reg.ptr_records.get_view(i) is .Some(p) {
+            total = sat_add_u64(total, sat_add_u64(p.rev.len(), p.target.len()))
+        }
+    }
+    total
+}
+
+priv struct NotifySnap {
+    key: str
+    name: str
+    code: u32
+    gen: u64
+}
+
+priv fn dispatch_service_notifications(mut st: DnsapiExtState) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if st.notify_entries.is_empty() { return }
+    let snaps: Vec<NotifySnap> = []
+    let keys = st.notify_entries.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if st.notify_entries.get_view(k) is .Some(e) {
+            snaps.push(NotifySnap { key: k.clone(), name: e.service_name.clone(), code: e.control_code, gen: e.generation })
+        }
+    }
+    let saved = get_last_err()
+    for i in 0u64..snaps.len() {
+        let .Some(s) = snaps.get_view(i) else { continue }
+        if !st.active_notify_services.insert(s.key.clone()) { continue }
+        let rc = DnsapiExtHost.scm_control_service(s.name, s.code)
+        let _ = st.active_notify_services.remove(s.key)
+        if rc == ERR_SERVICE_DOES_NOT_EXIST {
+            let same_gen = match st.notify_entries.get_view(s.key) {
+                .Some(cur) => cur.generation == s.gen
+                .None => false
+            }
+            if same_gen {
+                if st.notify_entries.remove(s.key) is .Some(old) {
+                    st.notify_total_bytes = sat_sub_u64(st.notify_total_bytes, old.accounted_bytes)
+                }
+            }
+        }
+    }
+    set_last_err(saved)
+}
+
+// ---------------------------------------------------------------------------
+// 1. `DnsAsyncRegister*` family (5 exports)
+// ---------------------------------------------------------------------------
+
+pub fn dns_async_register_init(
+    mut st: DnsapiExtState,
+    lpstr_root_reg_key: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let saved = get_last_err()
+    let raw_root = match read_opt_guest_str(lpstr_root_reg_key, .Ansi, MAX_REG_KEY_BYTES) {
+        .Ok(o) => o
+        .Err(rc) => { set_last_err(saved); return rc }
+    }
+    let root_key = match resolve_async_root_key(raw_root) {
+        .Ok(p) => p
+        .Err(rc) => { set_last_err(saved); return rc }
+    }
+    if st.async_phase != ASYNC_PHASE_UNINIT {
+        set_last_err(saved)
+        return ERR_INTERNAL_ERROR
+    }
+    let allow_wan = true
+    let register_ptrs = true
+    let default_ttl = DEFAULT_REG_TTL
+    let tc_rc = DnsapiExtHost.reg_hklm_key_exists(TCPIP_PARAMS_KEY)
+    if tc_rc == ERR_SUCCESS {
+        match reg_read_dword_checked(TCPIP_PARAMS_KEY, "DisableDynamicUpdate") {
+            .Ok(.Some(v)) => { if v != 0u32 { set_last_err(saved); return ERR_INVALID_OPERATION } }
+            .Ok(.None) => {}
+            .Err(rc) => { set_last_err(saved); return rc }
+        }
+        match reg_read_dword_checked(TCPIP_PARAMS_KEY, "DisableWanDynamicUpdate") {
+            .Ok(.Some(v)) => { allow_wan = v == 0u32 }
+            .Ok(.None) => {}
+            .Err(rc) => { set_last_err(saved); return rc }
+        }
+        match reg_read_dword_checked(TCPIP_PARAMS_KEY, "DisableReverseAddressRegistrations") {
+            .Ok(.Some(v)) => { register_ptrs = v == 0u32 }
+            .Ok(.None) => {}
+            .Err(rc) => { set_last_err(saved); return rc }
+        }
+        match reg_read_dword_checked(TCPIP_PARAMS_KEY, "DefaultRegistrationTTL") {
+            .Ok(.Some(v)) => { default_ttl = v }
+            .Ok(.None) => {}
+            .Err(rc) => { set_last_err(saved); return rc }
+        }
+    } else if tc_rc != ERR_FILE_NOT_FOUND {
+        set_last_err(saved)
+        return tc_rc
+    }
+    let disp = match DnsapiExtHost.reg_hklm_create_key(root_key, CLASS_DYNDNS_ROOT, KEY_READ_WRITE_ACCESS) {
+        .Ok(d) => d
+        .Err(rc) => { set_last_err(saved); return rc }
+    }
+    if disp == REG_OPENED_EXISTING_KEY {
+        match reg_read_dword_checked(root_key, "RegisteredSinceBoot") {
+            .Ok(.Some(_)) => { set_last_err(saved); return ERR_ACCESS_DENIED }
+            .Ok(.None) => {}
+            .Err(rc) => { set_last_err(saved); return rc }
+        }
+    }
+    let rrc = reset_adapters_in_registry(root_key)
+    if rrc != ERR_SUCCESS { set_last_err(saved); return rrc }
+    st.async_phase = ASYNC_PHASE_RUNNING
+    st.async_gen = wrap_add_u64(st.async_gen, 1u64)
+    st.async_root_key = move root_key
+    st.async_allow_wan = allow_wan
+    st.async_register_ptrs = register_ptrs
+    st.async_default_ttl = default_ttl
+    st.async_adapters = Map.new()
+    st.async_total_bytes = 0u64
+    st.async_total_ptrs = 0u64
+    set_last_err(saved)
+    ERR_SUCCESS
+}
+
+pub fn dns_async_register_term(mut st: DnsapiExtState) -> u32 {
+    if st.async_phase != ASYNC_PHASE_RUNNING { return ERR_INTERNAL_ERROR }
+    st.async_gen = wrap_add_u64(st.async_gen, 1u64)
+    st.async_root_key = ""
+    st.async_adapters = Map.new()
+    st.async_total_bytes = 0u64
+    st.async_total_ptrs = 0u64
+    st.async_phase = ASYNC_PHASE_UNINIT
+    ERR_SUCCESS
+}
+
+priv fn vec_contains_u32(v: [u32], x: u32) -> bool {
+    for i in 0u64..v.len() { if v[i] == x { return true } }
+    false
+}
+
+priv fn vec_contains_v6(v: [[u8; 16]], x: [u8; 16]) -> bool {
+    for i in 0u64..v.len() {
+        let eq = for k in 0u64..16u64 {
+            if v[i][k] != x[k] { break false }
+        } else { true }
+        if eq { return true }
+    }
+    false
+}
+
+pub fn dns_async_register_host_addrs_impl(
+    mut st: DnsapiExtState,
+    lpstr_adapter: u64,
+    lpstr_host: u64,
+    p_host_addrs: u64,
+    dw_host_addr_count: u32,
+    pip_dns_servers: u64,
+    dw_dns_server_count: u32,
+    lpstr_domain: u64,
+    p_reg_status: u64,
+    dw_ttl: u32,
+    dw_flags: u32,
+    kind: StrKind,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let saved = get_last_err()
+    if p_reg_status != 0u64 && !guest_ok(p_reg_status, REGISTER_HOST_STATUS_SIZE, true) {
+        set_last_err(saved)
+        return ERR_INVALID_PARAMETER
+    }
+    if st.async_phase != ASYNC_PHASE_RUNNING {
+        set_last_err(saved)
+        return ERR_SERVICE_NOT_ACTIVE
+    }
+    let root_key = st.async_root_key.clone()
+    let allow_wan = st.async_allow_wan
+    let register_ptrs = st.async_register_ptrs
+    let default_ttl = st.async_default_ttl
+    let is_remove = (dw_flags & DYNDNS_REG_DEREGISTER) != 0u32
+
+    let .Ok(ad_opt) = read_opt_guest_str(lpstr_adapter, kind, MAX_REG_ADAPTER_CHARS + 1u64) else {
+        set_last_err(saved); return ERR_INVALID_PARAMETER
+    }
+    let .Ok(ho_opt) = read_opt_guest_str(lpstr_host, kind, DNS_MAX_NAME_LENGTH + 1u64) else {
+        set_last_err(saved); return ERR_INVALID_PARAMETER
+    }
+    let .Ok(dm_opt) = read_opt_guest_str(lpstr_domain, kind, DNS_MAX_NAME_LENGTH + 1u64) else {
+        set_last_err(saved); return ERR_INVALID_PARAMETER
+    }
+    let .Some(adapter_name) = ad_opt else { set_last_err(saved); return ERR_INVALID_PARAMETER }
+    if !is_valid_single_reg_segment(adapter_name) { set_last_err(saved); return ERR_INVALID_PARAMETER }
+    let adapter_key = ascii_lower(adapter_name)
+    let caller_domain = match dm_opt {
+        .Some(d) => if d.is_empty() { "" } else { move d }
+        .None => ""
+    }
+    let host_name = match ho_opt {
+        .Some(h) => if h.is_empty() { "" } else { move h }
+        .None => ""
+    }
+    if !is_remove && host_name.is_empty() { set_last_err(saved); return ERR_INVALID_PARAMETER }
+
+    let addr_cnt = dw_host_addr_count.to_u64()
+    if addr_cnt > MAX_HOST_ADDR_COUNT { set_last_err(saved); return ERR_INVALID_PARAMETER }
+    let entries: Vec<OwnedHostEntry> = []
+    if addr_cnt > 0u64 {
+        let total_b = addr_cnt * REGISTER_HOST_ENTRY_SIZE
+        if p_host_addrs == 0u64 || !guest_ok(p_host_addrs, total_b, false) {
+            set_last_err(saved); return ERR_INVALID_PARAMETER
+        }
+        for i in 0u64..addr_cnt {
+            let ep = p_host_addrs + i * REGISTER_HOST_ENTRY_SIZE
+            let .Some(raw) = guest_rd_bytes(ep, 16u64) else { set_last_err(saved); return ERR_INVALID_PARAMETER }
+            let arr = [0u8; 16]
+            for k in 0u64..16u64 { arr[k] = raw[k] }
+            let opts = guest_rd_u32(ep + 16u64) ?? 0u32
+            entries.push(OwnedHostEntry { raw_addr: arr, options: opts })
+        }
+    }
+    let srv_cnt = dw_dns_server_count.to_u64()
+    if srv_cnt > MAX_DNS_SERVER_COUNT { set_last_err(saved); return ERR_INVALID_PARAMETER }
+    let dns_srvs: Vec<u32> = []
+    if srv_cnt > 0u64 {
+        let total_b = srv_cnt * 4u64
+        if pip_dns_servers == 0u64 || !guest_ok(pip_dns_servers, total_b, false) {
+            set_last_err(saved); return ERR_INVALID_PARAMETER
+        }
+        for i in 0u64..srv_cnt { dns_srvs.push(guest_rd_u32(pip_dns_servers + i * 4u64) ?? 0u32) }
+    }
+    if srv_cnt == 0u64 && !is_remove {
+        signal_register_status(p_reg_status, ERR_SUCCESS)
+        set_last_err(saved)
+        return ERR_INVALID_PARAMETER
+    }
+    if (dw_flags & DYNDNS_REG_RAS) != 0u32 && !allow_wan {
+        signal_register_status(p_reg_status, ERR_SUCCESS)
+        set_last_err(saved)
+        return ERR_SUCCESS
+    }
+    if !policy_is_dyn_reg_enabled_subkey("${TCPIP_INTERFACES_PREFIX}$adapter_name") || is_remove {
+        let drc = delete_adapter_reg(root_key, adapter_name)
+        if drc != ERR_SUCCESS {
+            signal_register_status(p_reg_status, drc)
+            set_last_err(saved)
+            return drc
+        }
+        if remove_async_adapter(mut st, adapter_key) is .Some(old) {
+            cleanup_adapter_records(mut st, old)
+        }
+        signal_register_status(p_reg_status, ERR_SUCCESS)
+        set_last_err(saved)
+        return ERR_SUCCESS
+    }
+    let reg_ad_dom = policy_is_adapter_dom_enabled_name(adapter_name)
+    let max_addrs = policy_get_max_addrs_name(adapter_name).to_u64()
+    if entries.len() > max_addrs { entries.truncate(max_addrs) }
+    if entries.is_empty() {
+        signal_register_status(p_reg_status, ERR_SUCCESS)
+        set_last_err(saved)
+        return ERR_SUCCESS
+    }
+    if entry_is_zero(entries[0]) { set_last_err(saved); return ERR_INVALID_PARAMETER }
+
+    let primary_domain = match read_primary_domain_units() {
+        .Some(u) => utf16_to_str_lossy(u.view_of())
+        .None => ""
+    }
+    if caller_domain.is_empty() && primary_domain.is_empty() {
+        set_last_err(saved)
+        return ERR_INVALID_PARAMETER
+    }
+    let eff_ad_dom = if reg_ad_dom { caller_domain } else { "" }
+    let eff_pri_dom = primary_domain
+    if !eff_ad_dom.is_empty() && !eff_pri_dom.is_empty()
+        && normalize_owner_name(eff_ad_dom) == normalize_owner_name(eff_pri_dom)
+    {
+        eff_pri_dom = ""
+    }
+    if eff_ad_dom.is_empty() && eff_pri_dom.is_empty() {
+        set_last_err(saved)
+        return ERR_INVALID_PARAMETER
+    }
+    let ad_fqdn = if eff_ad_dom.is_empty() { "" } else { build_fqdn(host_name, eff_ad_dom) }
+    let pri_fqdn = if eff_pri_dom.is_empty() { "" } else { build_fqdn(host_name, eff_pri_dom) }
+    if !ad_fqdn.is_empty() {
+        let vrc = validate_fqdn(ad_fqdn)
+        if vrc != ERR_SUCCESS { set_last_err(saved); return vrc }
+    }
+    if !pri_fqdn.is_empty() {
+        let vrc = validate_fqdn(pri_fqdn)
+        if vrc != ERR_SUCCESS { set_last_err(saved); return vrc }
+    }
+    let eff_ttl = if dw_ttl == 0u32 || dw_ttl == std.u32.MAX { default_ttl } else { dw_ttl }
+    let v4_ips: Vec<u32> = []
+    let v6_addrs: Vec<[u8; 16]> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if (e.options & REGISTER_HOST_A) != 0u32 {
+            let ip = entry_ip4(e)
+            if ip != 0u32 && !vec_contains_u32(v4_ips.view_of(), ip) { v4_ips.push(ip) }
+        }
+        if (e.options & REGISTER_HOST_AAAA) != 0u32 && !entry_v6_zero(e) && !vec_contains_v6(v6_addrs.view_of(), e.raw_addr) {
+            v6_addrs.push(e.raw_addr)
+        }
+    }
+
+    let reg_payload_b = host_name.len() + eff_ad_dom.len() + eff_pri_dom.len()
+        + entries.len() * 24u64 + dns_srvs.len() * 4u64
+    let fqdn_b = 0u64
+    if !v4_ips.is_empty() { fqdn_b += ad_fqdn.len() + pri_fqdn.len() }
+    if !v6_addrs.is_empty() { fqdn_b += ad_fqdn.len() + pri_fqdn.len() }
+    let proj_ptrs = 0u64
+    let proj_ptr_b = 0u64
+    if register_ptrs && !v4_ips.is_empty() {
+        let tcnt = (if ad_fqdn.is_empty() { 0u64 } else { 1u64 }) + (if pri_fqdn.is_empty() { 0u64 } else { 1u64 })
+        let tb = ad_fqdn.len() + pri_fqdn.len()
+        proj_ptrs = v4_ips.len() * tcnt
+        for i in 0u64..v4_ips.len() {
+            proj_ptr_b += format_ipv4_reverse(v4_ips[i]).len() * tcnt + tb
+        }
+    }
+    let proj_b = ADAPTER_REG_BASE_BYTES + adapter_key.len() + reg_payload_b + fqdn_b + proj_ptr_b
+    let (old_present, old_b, old_p) = match st.async_adapters.get_view(adapter_key) {
+        .Some(o) => (1u64, o.accounted_bytes, o.ptr_records.len())
+        .None => (0u64, 0u64, 0u64)
+    }
+    if st.async_adapters.len() - old_present + 1u64 > MAX_TRACKED_ADAPTERS
+        || st.async_total_bytes - old_b + proj_b > MAX_ASYNC_STATE_BYTES
+        || st.async_total_ptrs - old_p + proj_ptrs > MAX_TOTAL_TRACKED_PTRS
+    {
+        set_last_err(saved)
+        return ERR_NOT_ENOUGH_MEMORY
+    }
+    if remove_async_adapter(mut st, adapter_key) is .Some(old) {
+        cleanup_adapter_records(mut st, old)
+    }
+
+    let new_reg = AdapterRegistration.default()
+    let reg_flags = 0u32
+    let final_status = ERR_SUCCESS
+    if !ad_fqdn.is_empty() {
+        let ok_any = false
+        if !v4_ips.is_empty() {
+            let rc = replace_a_rrset(mut st, ad_fqdn, v4_ips.view_of(), eff_ttl)
+            if rc == ERR_SUCCESS { new_reg.fqdns_a.push(ad_fqdn.clone()); ok_any = true }
+            else if final_status == ERR_SUCCESS { final_status = rc }
+        }
+        if !v6_addrs.is_empty() {
+            let rc = replace_aaaa_rrset(mut st, ad_fqdn, v6_addrs.view_of(), eff_ttl)
+            if rc == ERR_SUCCESS { new_reg.fqdns_aaaa.push(ad_fqdn.clone()); ok_any = true }
+            else if final_status == ERR_SUCCESS { final_status = rc }
+        }
+        if ok_any { reg_flags |= REG_FLAG_FWD }
+    }
+    if !pri_fqdn.is_empty() {
+        let ok_any = false
+        if !v4_ips.is_empty() {
+            let rc = replace_a_rrset(mut st, pri_fqdn, v4_ips.view_of(), eff_ttl)
+            if rc == ERR_SUCCESS { new_reg.fqdns_a.push(pri_fqdn.clone()); ok_any = true }
+            else if final_status == ERR_SUCCESS { final_status = rc }
+        }
+        if !v6_addrs.is_empty() {
+            let rc = replace_aaaa_rrset(mut st, pri_fqdn, v6_addrs.view_of(), eff_ttl)
+            if rc == ERR_SUCCESS { new_reg.fqdns_aaaa.push(pri_fqdn.clone()); ok_any = true }
+            else if final_status == ERR_SUCCESS { final_status = rc }
+        }
+        if ok_any { reg_flags |= REG_FLAG_PRI }
+    }
+    if register_ptrs && !v4_ips.is_empty() {
+        let targets: Vec<str> = []
+        if !ad_fqdn.is_empty() { targets.push(ad_fqdn.clone()) }
+        if !pri_fqdn.is_empty() { targets.push(pri_fqdn.clone()) }
+        for i in 0u64..v4_ips.len() {
+            let rev = format_ipv4_reverse(v4_ips[i])
+            let rc = replace_ptr_rrset(mut st, rev, targets.view_of(), eff_ttl)
+            if rc == ERR_SUCCESS {
+                reg_flags |= REG_FLAG_PTR
+                for j in 0u64..targets.len() {
+                    new_reg.ptr_records.push(PtrPair { rev: rev.clone(), target: targets[j].clone() })
+                }
+            } else if final_status == ERR_SUCCESS {
+                final_status = rc
+            }
+        }
+    }
+    let reg_names = AdapterRegNames {
+        root_subkey: root_key,
+        adapter_name: adapter_name.clone(),
+        host_name: host_name.clone(),
+        adapter_domain: eff_ad_dom.clone(),
+        primary_domain: eff_pri_dom.clone(),
+    }
+    let wrc = write_adapter_reg(
+        reg_names,
+        entries.view_of(), dns_srvs.view_of(), eff_ttl, reg_flags,
+    )
+    if wrc != ERR_SUCCESS {
+        cleanup_adapter_records(mut st, new_reg)
+        signal_register_status(p_reg_status, wrc)
+        set_last_err(saved)
+        return wrc
+    }
+    let ab = compute_adapter_bytes(new_reg, adapter_key.len(), reg_payload_b)
+    let pc = new_reg.ptr_records.len()
+    new_reg.accounted_bytes = ab
+    st.async_total_bytes += ab
+    st.async_total_ptrs += pc
+    let _ = st.async_adapters.insert(move adapter_key, move new_reg)
+    signal_register_status(p_reg_status, final_status)
+    dispatch_service_notifications(mut st)
+    set_last_err(saved)
+    ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 2. `DnsDhcpSrvRegister*` family (3 exports)
+// ---------------------------------------------------------------------------
+
+pub fn dns_dhcp_srv_register_init(mut st: DnsapiExtState) -> u32 {
+    st.dhcp_init = true
+    st.dhcp_stop_notify = false
+    st.dhcp_gen = wrap_add_u64(st.dhcp_gen, 1u64)
+    ERR_SUCCESS
+}
+
+pub fn dns_dhcp_srv_register_term(mut st: DnsapiExtState) -> u32 {
+    st.dhcp_stop_notify = true
+    st.dhcp_init = false
+    st.dhcp_gen = wrap_add_u64(st.dhcp_gen, 1u64)
+    ERR_SUCCESS
+}
+
+pub fn dns_dhcp_srv_register_host_name_w(
+    mut st: DnsapiExtState,
+    host_addr: u64,
+    pwsz_name: u64,
+    dw_ttl: u32,
+    dw_flags: u32,
+    pfn_cb: u64,
+    pv_data: u64,
+    pip_dns_servers: u64,
+    dw_dns_server_count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let saved = get_last_err()
+    if host_addr == 0u64 || !guest_ok(host_addr, REGISTER_HOST_ENTRY_MIN_READ, false) {
+        set_last_err(saved); return ERR_INVALID_PARAMETER
+    }
+    let ip4 = guest_rd_u32(host_addr) ?? 0u32
+    let host_opts = guest_rd_u32(host_addr + 16u64) ?? 0u32
+    let is_del = (dw_flags & DYNDNS_DELETE_ENTRY) != 0u32
+    let is_add = (dw_flags & DYNDNS_ADD_ENTRY) != 0u32
+    let do_fwd = (dw_flags & DYNDNS_REG_FWD) != 0u32
+    if is_add == is_del || (host_opts & REGISTER_HOST_PTR) == 0u32 {
+        set_last_err(saved); return ERR_INVALID_PARAMETER
+    }
+    let .Ok(n_opt) = read_opt_guest_str(pwsz_name, .Wide, DNS_MAX_NAME_LENGTH + 1u64) else {
+        set_last_err(saved); return ERR_INVALID_PARAMETER
+    }
+    let host_name = match n_opt { .Some(s) => s, .None => "" }
+    if !is_del && host_name.is_empty() { set_last_err(saved); return ERR_INVALID_PARAMETER }
+    let srv_cnt = dw_dns_server_count.to_u64()
+    if srv_cnt > MAX_DNS_SERVER_COUNT { set_last_err(saved); return ERR_INVALID_PARAMETER }
+    if srv_cnt > 0u64 && (pip_dns_servers == 0u64 || !guest_ok(pip_dns_servers, srv_cnt * 4u64, false)) {
+        set_last_err(saved); return ERR_INVALID_PARAMETER
+    }
+    if pfn_cb != 0u64 && !DnsapiExtHost.valid_callback(pfn_cb) {
+        set_last_err(saved); return ERR_INVALID_PARAMETER
+    }
+    if !st.dhcp_init || st.dhcp_stop_notify {
+        set_last_err(saved); return ERR_INVALID_PARAMETER
+    }
+    if st.dhcp_in_flight >= MAX_DHCP_QUEUE_COUNT {
+        set_last_err(saved); return DNS_ERROR_TRY_AGAIN_LATER
+    }
+    st.dhcp_in_flight += 1u64
+    let snap_gen = st.dhcp_gen
+    let rev = format_ipv4_reverse(ip4)
+    let eff_ttl = if dw_ttl == 0u32 { DEFAULT_REG_TTL } else { dw_ttl }
+    let fwd_rc = ERR_SUCCESS
+    let ptr_rc = ERR_SUCCESS
+    if is_add {
+        let ips: [u32; 1] = [ip4]
+        if do_fwd { fwd_rc = replace_a_rrset(mut st, host_name, ips, eff_ttl) }
+        ptr_rc = mod_single_ptr(mut st, rev, host_name, eff_ttl, true)
+    } else {
+        if do_fwd {
+            if !host_name.is_empty() {
+                fwd_rc = mod_single_a(mut st, host_name, ip4, eff_ttl, false)
+            } else {
+                let targets = query_local_ptr_targets(mut st, rev)
+                for i in 0u64..targets.len() {
+                    let rc = mod_single_a(mut st, targets[i], ip4, eff_ttl, false)
+                    if rc != ERR_SUCCESS && fwd_rc == ERR_SUCCESS { fwd_rc = rc }
+                }
+            }
+        }
+        ptr_rc = if !host_name.is_empty() {
+            mod_single_ptr(mut st, rev, host_name, eff_ttl, false)
+        } else {
+            local_delete_rrset(mut st, rev, DNS_TYPE_PTR)
+        }
+    }
+    let cb_status = if ptr_rc != ERR_SUCCESS { DNSSRV_FAILED }
+        else if fwd_rc != ERR_SUCCESS { DNSSRV_FWD_FAILED }
+        else { DNSSRV_SUCCESS }
+    if st.dhcp_init && !st.dhcp_stop_notify && st.dhcp_gen == snap_gen
+        && pfn_cb != 0u64 && DnsapiExtHost.valid_callback(pfn_cb)
+    {
+        let _ = DnsapiExtHost.call_guest8(pfn_cb, cb_status.to_u64(), pv_data, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    st.dhcp_in_flight = sat_sub_u64(st.dhcp_in_flight, 1u64)
+    set_last_err(saved)
+    ERR_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// 3. `DnsServiceNotification*` family (6 exports)
+// ---------------------------------------------------------------------------
+
+pub fn dns_service_notification_register_impl(
+    mut st: DnsapiExtState,
+    psz_service: u64,
+    dw_control_code: u32,
+    kind: StrKind,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let saved = get_last_err()
+    let name_opt = match read_opt_guest_str(psz_service, kind, MAX_SERVICE_NAME_CHARS + 1u64) {
+        .Ok(o) => o
+        .Err(rc) => { set_last_err(saved); return rc }
+    }
+    let .Some(svc_name) = name_opt else { set_last_err(saved); return ERR_SUCCESS }
+    if !is_valid_service_name(svc_name) || dw_control_code == 0u32 || dw_control_code > 255u32 {
+        set_last_err(saved)
+        return ERR_INVALID_PARAMETER
+    }
+    let scm_rc = DnsapiExtHost.scm_service_exists(svc_name)
+    if scm_rc != ERR_SUCCESS { set_last_err(saved); return scm_rc }
+    let key = ascii_lower(svc_name)
+    let new_b = NOTIFY_ENTRY_BASE_BYTES + key.len() + svc_name.len()
+    let (is_new, old_b) = match st.notify_entries.get_view(key) {
+        .Some(e) => (false, e.accounted_bytes)
+        .None => (true, 0u64)
+    }
+    let next_b = st.notify_total_bytes - old_b + new_b
+    if (is_new && st.notify_entries.len() >= MAX_SERVICE_NOTIFICATIONS) || next_b > MAX_SERVICE_NOTIFY_BYTES {
+        set_last_err(saved)
+        return ERR_NOT_ENOUGH_MEMORY
+    }
+    st.notify_next_gen = wrap_add_u64(st.notify_next_gen, 1u64)
+    st.notify_total_bytes = next_b
+    let _ = st.notify_entries.insert(move key, ServiceNotifyEntry {
+        service_name: move svc_name
+        control_code: dw_control_code
+        generation: st.notify_next_gen
+        accounted_bytes: new_b
+    })
+    set_last_err(saved)
+    ERR_SUCCESS
+}
+
+pub fn dns_service_notification_deregister_impl(
+    mut st: DnsapiExtState,
+    psz_service: u64,
+    kind: StrKind,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let saved = get_last_err()
+    let name_opt = match read_opt_guest_str(psz_service, kind, MAX_SERVICE_NAME_CHARS + 1u64) {
+        .Ok(o) => o
+        .Err(rc) => { set_last_err(saved); return rc }
+    }
+    let .Some(svc_name) = name_opt else { set_last_err(saved); return ERR_SUCCESS }
+    if !is_valid_service_name(svc_name) { set_last_err(saved); return ERR_INVALID_PARAMETER }
+    let key = ascii_lower(svc_name)
+    if st.notify_entries.remove(key) is .Some(old) {
+        st.notify_total_bytes = sat_sub_u64(st.notify_total_bytes, old.accounted_bytes)
+    }
+    set_last_err(saved)
+    ERR_SUCCESS
+}

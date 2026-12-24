@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dnsapi.rs and submodules
+// (ported from Wine 11.23 dlls/dnsapi/, cross-checked against Wine 12.0-rc2).
+// Copyright (C) 2006 Hans Leidekker
+// Copyright (C) 2006 Matthew Kehrer
+// Copyright 2019 Remi Bernon for CodeWeavers
+// Copyright 2020 Dmitry Timoshkov
+// Copyright (C) 2021 Alexandre Julliard
+// Copyright 2021 Hans Leidekker for CodeWeavers
+// Copyright 2026 Thomas Portal
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Synthetic export registry (`136` missing `dnsapi.dll` `impl` exports,
+/// zero overlap with `win32-net`'s `4` exports `DnsQuery_{A,UTF8,W}` and
+/// `DnsRecordListFree`, zero fixed ordinals, zero `.DataPtr` exports, zero
+/// `.Forward` exports) and uniform Win64 `HostCall` dispatcher for
+/// `win32_dnsapi_ext` (Wave W4 slot `0x62`).
+namespace win32_dnsapi_ext
+
+/// ASCII-sorted concrete `.FnPtr` export names (`0..EXPORT_COUNT`).
+pub const EXPORT_NAMES: [str; 136] = [
+    "DnsAcquireContextHandle_A",
+    "DnsAcquireContextHandle_UTF8",
+    "DnsAcquireContextHandle_W",
+    "DnsAddRecordSet_A",
+    "DnsAddRecordSet_UTF8",
+    "DnsAddRecordSet_W",
+    "DnsAllocateRecord",
+    "DnsApiHeapReset",
+    "DnsAsyncRegisterHostAddrs_A",
+    "DnsAsyncRegisterHostAddrs_UTF8",
+    "DnsAsyncRegisterHostAddrs_W",
+    "DnsAsyncRegisterInit",
+    "DnsAsyncRegisterTerm",
+    "DnsCancelQuery",
+    "DnsCheckNameCollision_A",
+    "DnsCheckNameCollision_UTF8",
+    "DnsCheckNameCollision_W",
+    "DnsCopyStringEx",
+    "DnsCreateReverseNameStringForIpAddress",
+    "DnsCreateStandardDnsNameCopy",
+    "DnsCreateStringCopy",
+    "DnsDhcpSrvRegisterHostName_W",
+    "DnsDhcpSrvRegisterInit",
+    "DnsDhcpSrvRegisterTerm",
+    "DnsDisableAdapterDomainNameRegistration",
+    "DnsDisableDynamicRegistration",
+    "DnsDowncaseDnsNameLabel",
+    "DnsEnableAdapterDomainNameRegistration",
+    "DnsEnableDynamicRegistration",
+    "DnsExtractRecordsFromMessage_UTF8",
+    "DnsExtractRecordsFromMessage_W",
+    "DnsFindAuthoritativeZone",
+    "DnsFlushResolverCache",
+    "DnsFlushResolverCacheEntry_A",
+    "DnsFlushResolverCacheEntry_UTF8",
+    "DnsFlushResolverCacheEntry_W",
+    "DnsFree",
+    "DnsFreeAdapterInformation",
+    "DnsFreeNetworkInformation",
+    "DnsFreeSearchInformation",
+    "DnsGetBufferLengthForStringCopy",
+    "DnsGetCacheDataTable",
+    "DnsGetDnsServerList",
+    "DnsGetDomainName",
+    "DnsGetHostName_A",
+    "DnsGetHostName_UTF8",
+    "DnsGetHostName_W",
+    "DnsGetIpAddressInfoList",
+    "DnsGetIpAddressList",
+    "DnsGetMaxNumberOfAddressesToRegister",
+    "DnsGetNetworkInformation",
+    "DnsGetPrimaryDomainName_A",
+    "DnsGetPrimaryDomainName_UTF8",
+    "DnsGetPrimaryDomainName_W",
+    "DnsGetSearchInformation",
+    "DnsIpv6AddressToString",
+    "DnsIpv6StringToAddress",
+    "DnsIsAMailboxType",
+    "DnsIsAdapterDomainNameRegistrationEnabled",
+    "DnsIsDynamicRegistrationEnabled",
+    "DnsIsStatusRcode",
+    "DnsIsStringCountValidForTextType",
+    "DnsMapRcodeToStatus",
+    "DnsModifyRecordSet_A",
+    "DnsModifyRecordSet_UTF8",
+    "DnsModifyRecordSet_W",
+    "DnsModifyRecordsInSet_A",
+    "DnsModifyRecordsInSet_UTF8",
+    "DnsModifyRecordsInSet_W",
+    "DnsNameCompareEx_A",
+    "DnsNameCompareEx_UTF8",
+    "DnsNameCompareEx_W",
+    "DnsNameCompare_A",
+    "DnsNameCompare_W",
+    "DnsNameCopy",
+    "DnsNameCopyAllocate",
+    "DnsNotifyResolver",
+    "DnsQueryConfig",
+    "DnsQueryEx",
+    "DnsRecordBuild_UTF8",
+    "DnsRecordBuild_W",
+    "DnsRecordCompare",
+    "DnsRecordCopyEx",
+    "DnsRecordSetCompare",
+    "DnsRecordSetCopyEx",
+    "DnsRecordSetDetach",
+    "DnsRecordStringForType",
+    "DnsRecordStringForWritableType",
+    "DnsRecordTypeForName",
+    "DnsRelationalCompare_UTF8",
+    "DnsRelationalCompare_W",
+    "DnsReleaseContextHandle",
+    "DnsRemoveRegistrations",
+    "DnsReplaceRecordSetA",
+    "DnsReplaceRecordSetUTF8",
+    "DnsReplaceRecordSetW",
+    "DnsReplaceRecordSet_A",
+    "DnsReplaceRecordSet_UTF8",
+    "DnsReplaceRecordSet_W",
+    "DnsServiceBrowse",
+    "DnsServiceBrowseCancel",
+    "DnsServiceConstructInstance",
+    "DnsServiceCopyInstance",
+    "DnsServiceDeRegister",
+    "DnsServiceFreeInstance",
+    "DnsServiceNotificationDeregister_A",
+    "DnsServiceNotificationDeregister_UTF8",
+    "DnsServiceNotificationDeregister_W",
+    "DnsServiceNotificationRegister_A",
+    "DnsServiceNotificationRegister_UTF8",
+    "DnsServiceNotificationRegister_W",
+    "DnsServiceRegister",
+    "DnsServiceRegisterCancel",
+    "DnsServiceResolve",
+    "DnsServiceResolveCancel",
+    "DnsSetMaxNumberOfAddressesToRegister",
+    "DnsStartMulticastQuery",
+    "DnsStatusString",
+    "DnsStopMulticastQuery",
+    "DnsStringCopyAllocateEx",
+    "DnsUnicodeToUtf8",
+    "DnsUpdate",
+    "DnsUpdateTest_A",
+    "DnsUpdateTest_UTF8",
+    "DnsUpdateTest_W",
+    "DnsUtf8ToUnicode",
+    "DnsValidateName_A",
+    "DnsValidateName_UTF8",
+    "DnsValidateName_W",
+    "DnsValidateUtf8Byte",
+    "DnsWinsRecordFlagForString",
+    "DnsWinsRecordFlagString",
+    "DnsWriteQuestionToBuffer_UTF8",
+    "DnsWriteQuestionToBuffer_W",
+    "DnsWriteReverseNameStringForIpAddress",
+    "GetCurrentTimeInSeconds",
+]
+
+// ---------------------------------------------------------------------------
+// Export lookup helpers
+// ---------------------------------------------------------------------------
+
+/// Return the exact case-sensitive `dnsapi.dll` export name for dense ID `0..136`.
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[id].clone())
+}
+
+/// Look up the dense concrete export ID (`0..136`) for an exact symbol name.
+pub fn export_id_by_name(name: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = EXPORT_COUNT
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match std.text.cmp(EXPORT_NAMES[mid], name) {
+            .Equal => return .Some(mid)
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+/// Return the fixed ordinal for dense ID `id`, if any (always `.None` — all rows
+/// in Wine 12 `dlls/dnsapi/dnsapi.spec` use `@`).
+pub fn ordinal_for_id(_id: u64) -> Option<u16> {
+    .None
+}
+
+/// Return the default synthetic dispatch VA for dense ID `0..136`.
+pub fn export_va_by_id(id: u64) -> Option<u64> {
+    if id >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + (id * DISPATCH_STRIDE))
+}
+
+/// Decode a synthetic export VA relative to `(base_va, stride)` into `0..136`.
+pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
+    if base_va == 0u64 || stride == 0u64 || va < base_va { return .None }
+    let delta = va - base_va
+    if (delta % stride) != 0u64 { return .None }
+    let id = delta / stride
+    if id >= EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Return `true` iff `va` maps to one of the 136 default export tokens.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// `DllRegistry` registration
+// ---------------------------------------------------------------------------
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(DNSAPI_DLL, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(DNSAPI_DLL, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) || res.target is .DataPtr(_))
+}
+
+/// Atomically validate `(base_va, stride)` and register all 136 concrete
+/// `.FnPtr` exports on `dnsapi.dll`, skipping any existing direct concrete entry.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base_va: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base_va == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul_u64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add_u64(base_va, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats.default()
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_concrete(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(DNSAPI_DLL, .Name(name.clone()), .FnPtr(base_va + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+/// Register all 136 concrete `.FnPtr` exports on `dnsapi.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats.default()
+}
+
+// ---------------------------------------------------------------------------
+// Split Win64 dispatch tables (68 arms each; strictly <= 128 arms per match)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_lo(
+    mut st: DnsapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    match id {
+        0u64 => .Some(dns_acquire_context_handle(mut st, low_u32(a.rcx), a.rdx, a.r8).to_u64())
+        1u64 => .Some(dns_acquire_context_handle(mut st, low_u32(a.rcx), a.rdx, a.r8).to_u64())
+        2u64 => .Some(dns_acquire_context_handle(mut st, low_u32(a.rcx), a.rdx, a.r8).to_u64())
+        3u64 => .Some(dns_add_record_set_impl(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, DNS_CHARSET_ANSI).to_u64())
+        4u64 => .Some(dns_add_record_set_impl(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, DNS_CHARSET_UTF8).to_u64())
+        5u64 => .Some(dns_add_record_set_impl(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, DNS_CHARSET_UNICODE).to_u64())
+        6u64 => .Some(dns_allocate_record(mut st, low_u16(a.rcx)))
+        7u64 => { dns_api_heap_reset(mut st, a.rcx, a.rdx, a.r8); .Some(0u64) }
+        8u64 => .Some(dns_async_register_host_addrs_impl(
+            mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32_arg(3u64), a.arg(4u64),
+            a.u32_arg(5u64), a.arg(6u64), a.arg(7u64), a.u32_arg(8u64), a.u32_arg(9u64), .Ansi,
+        ).to_u64())
+        9u64 => .Some(dns_async_register_host_addrs_impl(
+            mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32_arg(3u64), a.arg(4u64),
+            a.u32_arg(5u64), a.arg(6u64), a.arg(7u64), a.u32_arg(8u64), a.u32_arg(9u64), .Utf8,
+        ).to_u64())
+        10u64 => .Some(dns_async_register_host_addrs_impl(
+            mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.u32_arg(3u64), a.arg(4u64),
+            a.u32_arg(5u64), a.arg(6u64), a.arg(7u64), a.u32_arg(8u64), a.u32_arg(9u64), .Wide,
+        ).to_u64())
+        11u64 => .Some(dns_async_register_init(mut st, a.rcx).to_u64())
+        12u64 => .Some(dns_async_register_term(mut st).to_u64())
+        13u64 => .Some(dns_cancel_query(a.rcx).to_u64())
+        14u64 => .Some(dns_check_name_collision_a(mut st, a.rcx, low_u32(a.rdx)).to_u64())
+        15u64 => .Some(dns_check_name_collision_utf8(mut st, a.rcx, low_u32(a.rdx)).to_u64())
+        16u64 => .Some(dns_check_name_collision_w(mut st, a.rcx, low_u32(a.rdx)).to_u64())
+        17u64 => .Some(dns_copy_string_ex(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.u32_arg(4u64)).to_u64())
+        18u64 => .Some(dns_create_reverse_name_string_for_ip_address(mut st, low_u32(a.rcx)))
+        19u64 => .Some(dns_create_standard_dns_name_copy(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8)))
+        20u64 => .Some(dns_create_string_copy(mut st, a.rcx, low_u32(a.rdx)))
+        21u64 => .Some(dns_dhcp_srv_register_host_name_w(
+            mut st, a.arg(0u64), a.arg(1u64), a.u32_arg(2u64), a.u32_arg(3u64),
+            a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32_arg(7u64),
+        ).to_u64())
+        22u64 => .Some(dns_dhcp_srv_register_init(mut st).to_u64())
+        23u64 => .Some(dns_dhcp_srv_register_term(mut st).to_u64())
+        24u64 => { dns_set_adapter_dom_reg(a.rcx, 0u32); .Some(0u64) }
+        25u64 => { dns_set_dyn_reg(a.rcx, 1u32); .Some(0u64) }
+        26u64 => .Some(dns_downcase_dns_name_label(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)).to_u64())
+        27u64 => { dns_set_adapter_dom_reg(a.rcx, 1u32); .Some(0u64) }
+        28u64 => { dns_set_dyn_reg(a.rcx, 0u32); .Some(0u64) }
+        29u64 => .Some(dns_extract_records_from_message_utf8(mut st, a.rcx, low_u16(a.rdx), a.r8).to_u64())
+        30u64 => .Some(dns_extract_records_from_message_w(mut st, a.rcx, low_u16(a.rdx), a.r8).to_u64())
+        31u64 => .Some(dns_find_authoritative_zone(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        32u64 => { dns_flush_resolver_cache(mut st); .Some(0u64) }
+        33u64 => .Some(dns_flush_resolver_cache_entry_narrow(mut st, a.rcx).to_u64())
+        34u64 => .Some(dns_flush_resolver_cache_entry_narrow(mut st, a.rcx).to_u64())
+        35u64 => .Some(dns_flush_resolver_cache_entry_w(mut st, a.rcx).to_u64())
+        36u64 => { dns_free(mut st, a.rcx, low_u32(a.rdx)); .Some(0u64) }
+        37u64 => { release_info_block(mut st, a.rcx, INFO_KIND_ADAPTER); .Some(0u64) }
+        38u64 => { release_info_block(mut st, a.rcx, INFO_KIND_NETWORK); .Some(0u64) }
+        39u64 => { release_info_block(mut st, a.rcx, INFO_KIND_SEARCH); .Some(0u64) }
+        40u64 => .Some(dns_get_buffer_length_for_string_copy(a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9)).to_u64())
+        41u64 => .Some(dns_get_cache_data_table(mut st, a.rcx).to_u64())
+        42u64 => .Some(dns_get_dns_server_list(mut st, a.rcx).to_u64())
+        43u64 => .Some(dns_get_domain_name(a.rcx))
+        44u64 => .Some(dns_get_host_name_a(mut st))
+        45u64 => .Some(dns_get_host_name_utf8(mut st))
+        46u64 => .Some(dns_get_host_name_w(mut st))
+        47u64 => .Some(dns_get_ip_address_info_list(mut st, a.rcx).to_u64())
+        48u64 => .Some(dns_get_ip_address_list(mut st, a.rcx).to_u64())
+        49u64 => .Some(dns_get_max_number_of_addresses_to_register(a.rcx).to_u64())
+        50u64 => .Some(dns_get_network_information(mut st))
+        51u64 => .Some(dns_get_primary_domain_name_a(mut st))
+        52u64 => .Some(dns_get_primary_domain_name_utf8(mut st))
+        53u64 => .Some(dns_get_primary_domain_name_w(mut st))
+        54u64 => .Some(dns_get_search_information(mut st))
+        55u64 => .Some(dns_ipv6_address_to_string(a.rcx, a.rdx))
+        56u64 => .Some(dns_ipv6_string_to_address(a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        57u64 => .Some(dns_is_a_mailbox_type(low_u16(a.rcx)).to_u64())
+        58u64 => .Some(dns_is_adapter_domain_name_registration_enabled(a.rcx).to_u64())
+        59u64 => .Some(dns_is_dynamic_registration_enabled(a.rcx).to_u64())
+        60u64 => .Some(dns_is_status_rcode(low_u32(a.rcx)).to_u64())
+        61u64 => .Some(dns_is_string_count_valid_for_text_type(low_u16(a.rcx), low_u16(a.rdx)).to_u64())
+        62u64 => .Some(dns_map_rcode_to_status(low_u8(a.rcx)).to_u64())
+        63u64 => .Some(dns_modify_record_set_impl(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), DNS_CHARSET_ANSI).to_u64())
+        64u64 => .Some(dns_modify_record_set_impl(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), DNS_CHARSET_UTF8).to_u64())
+        65u64 => .Some(dns_modify_record_set_impl(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), DNS_CHARSET_UNICODE).to_u64())
+        66u64 => .Some(local_modify_records_in_set(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), DNS_CHARSET_ANSI).to_u64())
+        67u64 => .Some(local_modify_records_in_set(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), DNS_CHARSET_UTF8).to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_hi(
+    mut st: DnsapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    match id {
+        68u64 => .Some(local_modify_records_in_set(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), DNS_CHARSET_UNICODE).to_u64())
+        69u64 => .Some(dns_name_compare_ex_narrow(a.rcx, a.rdx).to_u64())
+        70u64 => .Some(dns_name_compare_ex_narrow(a.rcx, a.rdx).to_u64())
+        71u64 => .Some(dns_name_compare_ex_w(a.rcx, a.rdx).to_u64())
+        72u64 => .Some(dns_name_compare_a(a.rcx, a.rdx).to_u64())
+        73u64 => .Some(dns_name_compare_w(a.rcx, a.rdx).to_u64())
+        74u64 => .Some(dns_name_copy(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32_arg(4u64), a.u32_arg(5u64)).to_u64())
+        75u64 => .Some(dns_string_copy_allocate_ex(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9)))
+        76u64 => { dns_notify_resolver(mut st, low_u32(a.rcx), a.rdx); .Some(0u64) }
+        77u64 => .Some(dns_query_config(low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), a.arg(5u64)).to_u64())
+        78u64 => .Some(dns_query_ex(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        79u64 => .Some(dns_record_build_utf8(mut st, a.rcx, a.rdx, low_u16(a.r8), low_u32(a.r9), a.u8_arg(4u64), a.i32_arg(5u64), a.arg(6u64)))
+        80u64 => .Some(dns_record_build_w(mut st, a.rcx, a.rdx, low_u16(a.r8), low_u32(a.r9), a.u8_arg(4u64), a.i32_arg(5u64), a.arg(6u64)))
+        81u64 => .Some(dns_record_compare(a.rcx, a.rdx).to_u64())
+        82u64 => .Some(dns_record_copy_ex(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8)))
+        83u64 => .Some(dns_record_set_compare(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        84u64 => .Some(dns_record_set_copy_ex(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8)))
+        85u64 => .Some(dns_record_set_detach(a.rcx))
+        86u64 => .Some(dns_record_string_for_type(mut st, low_u16(a.rcx)))
+        87u64 => .Some(dns_record_string_for_writable_type(mut st, low_u16(a.rcx)))
+        88u64 => .Some(dns_record_type_for_name(a.rcx, low_u32(a.rdx).cast_signed()).to_u64())
+        89u64 => .Some(dns_relational_compare_utf8(a.rcx, a.rdx, low_u32(a.r8), a.r9).to_u64())
+        90u64 => .Some(dns_relational_compare_w(a.rcx, a.rdx, low_u32(a.r8), a.r9).to_u64())
+        91u64 => { dns_release_context_handle(mut st, a.rcx); .Some(0u64) }
+        92u64 => .Some(dns_remove_registrations(mut st).to_u64())
+        93u64 => .Some(local_replace_record_set(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), DNS_CHARSET_ANSI).to_u64())
+        94u64 => .Some(local_replace_record_set(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), DNS_CHARSET_UTF8).to_u64())
+        95u64 => .Some(local_replace_record_set(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), DNS_CHARSET_UNICODE).to_u64())
+        96u64 => .Some(local_replace_record_set(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), DNS_CHARSET_ANSI).to_u64())
+        97u64 => .Some(local_replace_record_set(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), DNS_CHARSET_UTF8).to_u64())
+        98u64 => .Some(local_replace_record_set(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64), DNS_CHARSET_UNICODE).to_u64())
+        99u64 => .Some(dns_service_op_unimpl(a.rcx).to_u64())
+        100u64 => .Some(dns_service_cancel_unimpl().to_u64())
+        101u64 => .Some(dns_service_construct_instance(
+            mut st, a.arg(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.u16_arg(4u64),
+            a.u16_arg(5u64), a.u16_arg(6u64), a.u32_arg(7u64), a.arg(8u64), a.arg(9u64),
+        ))
+        102u64 => .Some(dns_service_copy_instance(mut st, a.rcx))
+        103u64 => .Some(dns_service_op_unimpl(a.rcx).to_u64())
+        104u64 => { dns_service_free_instance(mut st, a.rcx); .Some(0u64) }
+        105u64 => .Some(dns_service_notification_deregister_impl(mut st, a.rcx, .Ansi).to_u64())
+        106u64 => .Some(dns_service_notification_deregister_impl(mut st, a.rcx, .Utf8).to_u64())
+        107u64 => .Some(dns_service_notification_deregister_impl(mut st, a.rcx, .Wide).to_u64())
+        108u64 => .Some(dns_service_notification_register_impl(mut st, a.rcx, low_u32(a.rdx), .Ansi).to_u64())
+        109u64 => .Some(dns_service_notification_register_impl(mut st, a.rcx, low_u32(a.rdx), .Utf8).to_u64())
+        110u64 => .Some(dns_service_notification_register_impl(mut st, a.rcx, low_u32(a.rdx), .Wide).to_u64())
+        111u64 => .Some(dns_service_op_unimpl(a.rcx).to_u64())
+        112u64 => .Some(dns_service_cancel_unimpl().to_u64())
+        113u64 => .Some(dns_service_op_unimpl(a.rcx).to_u64())
+        114u64 => .Some(dns_service_cancel_unimpl().to_u64())
+        115u64 => .Some(dns_set_max_number_of_addresses_to_register(a.rcx, low_u32(a.rdx)).to_u64())
+        116u64 => .Some(dns_start_multicast_query(a.rcx, a.rdx).to_u64())
+        117u64 => .Some(dns_status_string(mut st, low_u32(a.rcx)))
+        118u64 => .Some(dns_stop_multicast_query(a.rcx).to_u64())
+        119u64 => .Some(dns_string_copy_allocate_ex(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9)))
+        120u64 => .Some(dns_unicode_to_utf8(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64())
+        121u64 => .Some(dns_update(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, a.arg(4u64)).to_u64())
+        122u64 => .Some(dns_update_test_impl(st, a.rcx, a.rdx, false, low_u32(a.r8), a.r9).to_u64())
+        123u64 => .Some(dns_update_test_impl(st, a.rcx, a.rdx, false, low_u32(a.r8), a.r9).to_u64())
+        124u64 => .Some(dns_update_test_impl(st, a.rcx, a.rdx, true, low_u32(a.r8), a.r9).to_u64())
+        125u64 => .Some(dns_utf8_to_unicode(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9)).to_u64())
+        126u64 => .Some(dns_validate_name_narrow(a.rcx, low_u32(a.rdx)).to_u64())
+        127u64 => .Some(dns_validate_name_narrow(a.rcx, low_u32(a.rdx)).to_u64())
+        128u64 => .Some(dns_validate_name_w(a.rcx, low_u32(a.rdx)).to_u64())
+        129u64 => .Some(dns_validate_utf8_byte(low_u8(a.rcx), a.rdx).to_u64())
+        130u64 => .Some(dns_wins_record_flag_for_string(a.rcx, low_u32(a.rdx)).to_u64())
+        131u64 => .Some(dns_wins_record_flag_string(low_u32(a.rcx), a.rdx))
+        132u64 => .Some(dns_write_question_to_buffer_utf8(a.rcx, a.rdx, a.r8, low_u16(a.r9), a.u16_arg(4u64), a.u32_arg(5u64)).to_u64())
+        133u64 => .Some(dns_write_question_to_buffer_w(a.rcx, a.rdx, a.r8, low_u16(a.r9), a.u16_arg(4u64), a.u32_arg(5u64)).to_u64())
+        134u64 => .Some(dns_write_reverse_name_string_for_ip_address(a.rcx, low_u32(a.rdx)))
+        135u64 => .Some(get_current_time_in_seconds().to_u64())
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level uniform dispatch entry points
+// ---------------------------------------------------------------------------
+
+/// Dispatch dense export ID `0..136` using the active `DnsapiExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: DnsapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if st.destroyed { return .None }
+    if id < 68u64 { dispatch_lo(mut st, id, a) } else { dispatch_hi(mut st, id, a) }
+}
+
+/// Dispatch an export VA relative to `(base_va, stride)` with active `DnsapiExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: DnsapiExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if st.destroyed { return .None }
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch an export VA at `(base_va, stride)` using `DnsapiExtHost.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: DnsapiExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DnsapiExtHost.Unavailable } {
+        dispatch_va_at_with_host(mut st, base_va, stride, va, a)
+    }
+}
+
+/// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` with active `DnsapiExtHost`.
+pub fn dispatch_va_with_host(
+    mut st: DnsapiExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` using `DnsapiExtHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: DnsapiExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DnsapiExtHost.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: DnsapiExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut st: DnsapiExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` with active `DnsapiExtHost`,
+/// writing `RAX` on hit.
+pub fn dispatch_context_with_host(
+    mut st: DnsapiExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using `DnsapiExtHost.Unavailable`.
+pub fn dispatch_context(
+    mut st: DnsapiExtState,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { DnsapiExtHost.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}

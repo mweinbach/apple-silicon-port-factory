@@ -1,0 +1,772 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dnsapi.rs and submodules
+// (ported from Wine 11.23 dlls/dnsapi/, cross-checked against Wine 12.0-rc2).
+// Copyright (C) 2006 Hans Leidekker
+// Copyright (C) 2006 Matthew Kehrer
+// Copyright 2019 Remi Bernon for CodeWeavers
+// Copyright 2020 Dmitry Timoshkov
+// Copyright (C) 2021 Alexandre Julliard
+// Copyright 2021 Hans Leidekker for CodeWeavers
+// Copyright 2026 Thomas Portal
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `win32_dnsapi_ext` (slot `0x62`, 136 `dnsapi.dll` exports).
+namespace win32_dnsapi_ext
+
+// ---------------------------------------------------------------------------
+// Test helpers & deterministic mock `DnsapiExtHost`
+// ---------------------------------------------------------------------------
+
+priv struct MockState {
+    now_secs: u64
+    comp_name: str
+    resolv_conf: Option<str>
+    hosts_file: Option<str>
+    local_addrs: Vec<HostIpAddr>
+    adapters: Vec<HostAdapterInfo>
+    reg_keys: Set<str>
+    reg_vals: Map<str, HostRegValue>
+    scm_services: Set<str>
+    scm_controls: Vec<str>
+    events_signaled: Vec<u64>
+    ext_frees: Vec<u64>
+    valid_cbs: Set<u64>
+    cb_alloc_va: u64
+    cb_free_va: u64
+    bump_ptr: u64
+    bump_end: u64
+    force_overlap_va: u64
+    cb_frees: Vec<u64>
+    dhcp_cb_va: u64
+    dhcp_cb_status: u64
+    dhcp_cb_ctx: u64
+    dhcp_cb_calls: u32
+}
+
+priv fn mock_state_new() -> MockState {
+    MockState {
+        now_secs: 1_700_000_000u64
+        comp_name: "TESTHOST"
+        resolv_conf: .None
+        hosts_file: .None
+        local_addrs: []
+        adapters: []
+        reg_keys: Set.new()
+        reg_vals: Map.new()
+        scm_services: Set.new()
+        scm_controls: []
+        events_signaled: []
+        ext_frees: []
+        valid_cbs: Set.new()
+        cb_alloc_va: 0x1000_1000u64
+        cb_free_va: 0x1000_2000u64
+        bump_ptr: 0u64
+        bump_end: 0u64
+        force_overlap_va: 0u64
+        cb_frees: []
+        dhcp_cb_va: 0x1000_3000u64
+        dhcp_cb_status: 99u64
+        dhcp_cb_ctx: 0u64
+        dhcp_cb_calls: 0u32
+    }
+}
+
+priv fn reg_val_key(sub: str, val: str) -> str {
+    let a = ascii_lower(sub)
+    let b = ascii_lower(val)
+    "$a\t$b"
+}
+
+priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer MockDnsHost(move shared: std.sync.Shared<std.sync.Mutex<MockState>>): DnsapiExtHost {
+    defer release_mock(move shared)
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        guest_span_ok(addr, len)
+    }
+    fn valid_callback(fn_va: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => s.valid_cbs.contains(fn_va) }
+    }
+    fn call_guest8(
+        fn_va: u64, a0: u64, a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if fn_va == s.cb_alloc_va {
+                if s.force_overlap_va != 0u64 { return .Some(s.force_overlap_va) }
+                let aligned = (a0 + 15u64) & (15u64 ^ std.u64.MAX)
+                if s.bump_ptr == 0u64 || s.bump_ptr + aligned > s.bump_end { return .Some(0u64) }
+                let p = s.bump_ptr
+                s.bump_ptr += aligned
+                return .Some(p)
+            }
+            if fn_va == s.cb_free_va {
+                s.cb_frees.push(a0)
+                return .Some(0u64)
+            }
+            if fn_va == s.dhcp_cb_va {
+                s.dhcp_cb_status = a0
+                s.dhcp_cb_ctx = a1
+                s.dhcp_cb_calls += 1u32
+                return .Some(0u64)
+            }
+            .None
+        }
+    }
+    fn unix_time_secs() -> u64 {
+        std.sync.Shared.with_mutex(shared) { mut s => s.now_secs }
+    }
+    fn computer_name() -> str {
+        std.sync.Shared.with_mutex(shared) { mut s => s.comp_name.clone() }
+    }
+    fn read_resolv_conf() -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.resolv_conf { .Some(t) => .Some(t.clone()), .None => .None }
+        }
+    }
+    fn read_hosts_file() -> Option<str> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            match s.hosts_file { .Some(t) => .Some(t.clone()), .None => .None }
+        }
+    }
+    fn local_addresses() -> Vec<HostIpAddr> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let out: Vec<HostIpAddr> = []
+            for i in 0u64..s.local_addrs.len() { out.push(s.local_addrs[i]) }
+            out
+        }
+    }
+    fn get_adapters_info() -> Vec<HostAdapterInfo> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let out: Vec<HostAdapterInfo> = []
+            for i in 0u64..s.adapters.len() {
+                if s.adapters.get_view(i) is .Some(a) {
+                    let ips: Vec<u32> = []
+                    for j in 0u64..a.ips_nbo.len() { ips.push(a.ips_nbo[j]) }
+                    let masks: Vec<u32> = []
+                    for j in 0u64..a.masks_nbo.len() { masks.push(a.masks_nbo[j]) }
+                    let srvs: Vec<u32> = []
+                    for j in 0u64..a.dns_servers_nbo.len() { srvs.push(a.dns_servers_nbo[j]) }
+                    out.push(HostAdapterInfo {
+                        name: a.name.clone(), index: a.index, dhcp_enabled: a.dhcp_enabled,
+                        ips_nbo: ips, masks_nbo: masks, autoconfig_active: a.autoconfig_active,
+                        dns_servers_nbo: srvs,
+                    })
+                }
+            }
+            out
+        }
+    }
+    fn getaddrinfo(_name: str, _qtype: u16) -> HostAddrInfoResult {
+        HostAddrInfoResult { status: DNS_ERROR_RCODE_NAME_ERROR, canon_name: "", v4: [], v6: [] }
+    }
+    fn wire_query(_name: str, _qtype: u16) -> Result<Vec<u8>, u32> {
+        .Err(DNS_ERROR_RCODE_NOT_IMPLEMENTED)
+    }
+    fn reg_hklm_key_exists(subkey: str) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.reg_keys.contains(ascii_lower(subkey)) { ERR_SUCCESS } else { ERR_FILE_NOT_FOUND }
+        }
+    }
+    fn reg_hklm_create_key(subkey: str, _class_name: str, _sam: u32) -> Result<u32, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let k = ascii_lower(subkey)
+            if s.reg_keys.contains(k) { return .Ok(REG_OPENED_EXISTING_KEY) }
+            let _ = s.reg_keys.insert(move k)
+            .Ok(REG_CREATED_NEW_KEY)
+        }
+    }
+    fn reg_hklm_query_value(subkey: str, value_name: str) -> Result<HostRegValue, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let k = reg_val_key(subkey, value_name)
+            match s.reg_vals.get_view(k) {
+                .Some(v) => {
+                    let d: Vec<u8> = []
+                    for i in 0u64..v.data.len() { d.push(v.data[i]) }
+                    .Ok(HostRegValue { reg_type: v.reg_type, data: d })
+                }
+                .None => .Err(ERR_FILE_NOT_FOUND)
+            }
+        }
+    }
+    fn reg_hklm_set_value(subkey: str, value_name: str, ty: u32, data: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let sk = ascii_lower(subkey)
+            if !s.reg_keys.contains(sk) { return ERR_FILE_NOT_FOUND }
+            let d: Vec<u8> = []
+            for i in 0u64..data.len() { d.push(data[i]) }
+            let _ = s.reg_vals.insert(reg_val_key(subkey, value_name), HostRegValue { reg_type: ty, data: d })
+            ERR_SUCCESS
+        }
+    }
+    fn reg_hklm_delete_key(subkey: str) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let sk = ascii_lower(subkey)
+            if !s.reg_keys.remove(sk) { return ERR_FILE_NOT_FOUND }
+            let pref = "$sk\t"
+            let rem: Vec<str> = []
+            let ks = s.reg_vals.keys_view()
+            for i in 0u64..ks.len() {
+                if ks[i].starts_with(pref) { rem.push(ks[i].clone()) }
+            }
+            for i in 0u64..rem.len() { let _ = s.reg_vals.remove(rem[i]) }
+            ERR_SUCCESS
+        }
+    }
+    fn reg_hklm_enum_subkeys(subkey: str) -> Result<Vec<str>, u32> {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let sk = ascii_lower(subkey)
+            if !s.reg_keys.contains(sk) { return .Err(ERR_FILE_NOT_FOUND) }
+            let pref = "$sk\\"
+            let out: Vec<str> = []
+            let items = s.reg_keys.items_view()
+            for i in 0u64..items.len() {
+                let it = items[i]
+                if it.starts_with(pref) {
+                    let rest = it[pref.len()..it.len()]
+                    if !str_contains_byte(rest, '\\') { out.push(rest.clone()) }
+                }
+            }
+            .Ok(move out)
+        }
+    }
+    fn scm_service_exists(service_name: str) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            if s.scm_services.contains(ascii_lower(service_name)) { ERR_SUCCESS } else { ERR_SERVICE_DOES_NOT_EXIST }
+        }
+    }
+    fn scm_control_service(service_name: str, control_code: u32) -> u32 {
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            let k = ascii_lower(service_name)
+            if !s.scm_services.contains(k) { return ERR_SERVICE_DOES_NOT_EXIST }
+            let c = control_code.to_u64()
+            s.scm_controls.push("$k:$c")
+            ERR_SUCCESS
+        }
+    }
+    fn set_event(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => s.events_signaled.push(handle); true }
+    }
+    fn free_external_record_list(va: u64, _free_type: u32) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut s => s.ext_frees.push(va); true }
+    }
+}
+
+priv fn scratch_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    b.push(0u8)
+    let p = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, b.len())).ok() ?? 0u64
+    let _ = guest_wr_bytes(p, b.view_of())
+    p
+}
+
+priv fn scratch_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let b = win32_rt_base.utf8_to_utf16le_z(s)
+    let p = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, b.len())).ok() ?? 0u64
+    let _ = guest_wr_bytes(p, b.view_of())
+    p
+}
+
+priv fn scratch_alloc(mut h: win32_rt_base.GuestHeap, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, n)).ok() ?? 0u64
+}
+
+priv fn read_cstr_plain(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_cstr_u8_lossy(va, 4096u64)).ok() ?? ""
+}
+
+priv fn read_wstr_plain(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_wstr_u16_lossy(va, 4096u64)).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registration, band contract, zero overlap, and lifecycle
+// ---------------------------------------------------------------------------
+
+test "export table is sorted, exact 136 count, zero overlap with win32-net" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_6200_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 136u64
+    assert DISPATCH_END == DISPATCH_BASE + 136u64 * 16u64
+    assert DISPATCH_END <= DISPATCH_BAND_LIMIT
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(name) = export_name_by_id(i) else { assert false; break }
+        assert export_id_by_name(name) == .Some(i)
+        assert ordinal_for_id(i).is_none()
+        let .Some(va) = export_va_by_id(i) else { assert false; break }
+        assert is_dispatch_va(va)
+        assert !is_dispatch_va(va + 1u64)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(i)
+        if i > 0u64 {
+            assert std.text.cmp(EXPORT_NAMES[i - 1u64], name) is .Less
+        }
+    }
+    assert export_name_by_id(136u64).is_none()
+    assert export_va_by_id(136u64).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert export_id_by_name("DnsQuery_A").is_none()
+    assert export_id_by_name("DnsQuery_UTF8").is_none()
+    assert export_id_by_name("DnsQuery_W").is_none()
+    assert export_id_by_name("DnsRecordListFree").is_none()
+}
+
+test "register_exports validates base/stride and skips existing concrete exports" {
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)).err() == .Some(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).err() == .Some(.AddressOverflow)
+    // Pre-register win32-net's 4 exports plus 1 overlapping export
+    reg.register_export(DNSAPI_DLL, .Name("DnsQuery_A"), .FnPtr(0x1111u64))
+    reg.register_export(DNSAPI_DLL, .Name("DnsQuery_W"), .FnPtr(0x2222u64))
+    reg.register_export(DNSAPI_DLL, .Name("DnsQuery_UTF8"), .FnPtr(0x3333u64))
+    reg.register_export(DNSAPI_DLL, .Name("DnsRecordListFree"), .FnPtr(0x4444u64))
+    reg.register_export(DNSAPI_DLL, .Name("DnsFree"), .FnPtr(0x5555u64))
+
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 135u64
+    assert stats.fwd_added == 0u64
+    assert stats.skipped_existing == 1u64
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64
+    assert stats2.skipped_existing == 136u64
+}
+
+test "state lifecycle destroy is idempotent and rejects post-destroy dispatch" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert !st.is_destroyed()
+        assert data_exports(st).is_empty()
+        let va_map = export_va_by_id(export_id_by_name("DnsMapRcodeToStatus") ?? 0u64) ?? 0u64
+        assert dispatch_va(mut st, va_map, Win64Args.from_host_call(3u64, 0u64, 0u64, 0u64, 0u64)) == .Some(9003u64)
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        assert dispatch_va(mut st, va_map, Win64Args.zero()).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Offline metadata, static string pool, reverse IP, string copy, retail UTF-8
+// ---------------------------------------------------------------------------
+
+test "offline rcode, status string, record type mnemonics, and reverse ipv4" {
+    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+        let st = DnsapiExtState.new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        assert dns_map_rcode_to_status(0u8) == 0u32
+        assert dns_map_rcode_to_status(3u8) == 9003u32
+        assert dns_map_rcode_to_status(16u8) == 9016u32
+        assert dns_map_rcode_to_status(99u8) == 9504u32
+        assert dns_is_status_rcode(9003u32) == 3u32
+        assert dns_is_status_rcode(9018u32) == 18u32
+        assert dns_is_status_rcode(0u32) == 0u32
+        let sv = dns_status_string(mut st, 9003u32)
+        assert sv != 0u64
+        assert read_cstr_plain(sv) == "DNS_ERROR_RCODE_NAME_ERROR"
+        assert read_cstr_plain(dns_status_string(mut st, 12345u32)) == "DNS_STATUS_UNKNOWN"
+        assert dns_is_a_mailbox_type(DNS_TYPE_MB) == 1u32
+        assert dns_is_a_mailbox_type(DNS_TYPE_A) == 0u32
+        assert dns_is_string_count_valid_for_text_type(DNS_TYPE_HINFO, 2u16) == 1u32
+        assert dns_is_string_count_valid_for_text_type(DNS_TYPE_HINFO, 1u16) == 0u32
+        assert read_cstr_plain(dns_record_string_for_type(mut st, DNS_TYPE_OPT)) == "OPT"
+        assert dns_record_string_for_writable_type(mut st, DNS_TYPE_OPT) == 0u64
+        assert read_cstr_plain(dns_record_string_for_writable_type(mut st, DNS_TYPE_AAAA)) == "AAAA"
+        let t_txt = scratch_cstr(mut h, "text")
+        let t_rfc = scratch_cstr(mut h, "type3597")
+        assert dns_record_type_for_name(t_txt, 0i32) == DNS_TYPE_TEXT
+        assert dns_record_type_for_name(t_rfc, 0i32) == 3597u16
+        let ip = ipv4_octets_to_nbo([192u8, 0u8, 2u8, 42u8])
+        let rev_buf = scratch_alloc(mut h, 64u64)
+        let term = dns_write_reverse_name_string_for_ip_address(rev_buf, ip)
+        assert term == rev_buf + 24u64
+        assert read_cstr_plain(rev_buf) == "42.2.0.192.in-addr.arpa."
+        let rev_alloc = dns_create_reverse_name_string_for_ip_address(mut st, ip)
+        assert read_cstr_plain(rev_alloc) == "42.2.0.192.in-addr.arpa."
+        dns_free(mut st, rev_alloc, DNS_FREE_FLAT)
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+test "retail utf8 byte state machine, conversions, and downcase label" {
+    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let trail = scratch_alloc(mut h, 4u64)
+        assert dns_validate_utf8_byte(0x41u8, trail) == ERR_SUCCESS
+        assert dns_validate_utf8_byte(0xC3u8, trail) == ERR_SUCCESS
+        assert (guest_rd_u32(trail) ?? 9u32) == 1u32
+        assert dns_validate_utf8_byte(0xA9u8, trail) == ERR_SUCCESS
+        assert (guest_rd_u32(trail) ?? 9u32) == 0u32
+        assert dns_validate_utf8_byte(0x80u8, trail) == ERR_INVALID_DATA
+
+        let src = scratch_cstr(mut h, "Hello")
+        let wdst = scratch_alloc(mut h, 32u64)
+        assert dns_utf8_to_unicode(src, std.u32.MAX, 0u64, 0u32) == 6u32
+        assert dns_utf8_to_unicode(src, std.u32.MAX, wdst, 6u32) == 6u32
+        assert read_wstr_plain(wdst) == "Hello"
+        let udst = scratch_alloc(mut h, 32u64)
+        assert dns_unicode_to_utf8(wdst, 5u32, udst, 5u32) == 5u32
+
+        let lbl = scratch_cstr(mut h, "My-Host_1")
+        let out = scratch_alloc(mut h, 64u64)
+        assert dns_downcase_dns_name_label(out, lbl, 9u32, 0u32) == std.u32.MAX
+        assert dns_downcase_dns_name_label(out, lbl, 9u32, 1u32) == 0u32
+        assert read_cstr_plain(out) == "my-host_1"
+        let lead_u = scratch_cstr(mut h, "_TCP")
+        assert dns_downcase_dns_name_label(out, lead_u, 4u32, 0u32) == 0u32
+        assert read_cstr_plain(out) == "_tcp"
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Name compare/validate, IPv6, DnsRecordBuild, wire, record ops, DNS-SD inst
+// ---------------------------------------------------------------------------
+
+test "ipv6 format/parse, domain name, and DnsRecordBuild_UTF8" {
+    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+        let st = DnsapiExtState.new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let fqdn = scratch_cstr(mut h, "host.example.test")
+        assert dns_get_domain_name(fqdn) == fqdn + 5u64
+        let nodot = scratch_cstr(mut h, "host.")
+        assert dns_get_domain_name(nodot) == 0u64
+
+        let v6_str = scratch_cstr(mut h, "2001:0db8::1")
+        let v6_bin = scratch_alloc(mut h, 16u64)
+        assert dns_ipv6_string_to_address(v6_bin, v6_str, 0u32) == 1u32
+        let v6_out = scratch_alloc(mut h, 64u64)
+        let _ = dns_ipv6_address_to_string(v6_out, v6_bin)
+        assert read_cstr_plain(v6_out) == "2001:db8::1"
+
+        let ip_arg = scratch_cstr(mut h, "10.20.30.40")
+        let argv = scratch_alloc(mut h, 8u64)
+        let _ = guest_wr_u64(argv, ip_arg)
+        let rec = dns_record_build_utf8(mut st, 0u64, fqdn, DNS_TYPE_A, 1u32, 1u8, 1i32, argv)
+        assert rec != 0u64
+        assert rd_data_u32(rec, 0u64) == ipv4_octets_to_nbo([10u8, 20u8, 30u8, 40u8])
+        assert (rd_hdr(rec).flags & 0x1Fu32) == 0x19u32
+        dns_free(mut st, rec, DNS_FREE_FLAT)
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+test "wire question encode, record extract with compression, and record set ops" {
+    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+        let st = DnsapiExtState.new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let qname = scratch_cstr(mut h, "www.example.test")
+        let qsz = scratch_alloc(mut h, 4u64)
+        let _ = guest_wr_u32(qsz, 0u32)
+        assert dns_write_question_to_buffer_utf8(0u64, qsz, qname, DNS_TYPE_A, 0x1234u16, 1u32) == 0u32
+        assert get_last_err() == ERR_MORE_DATA
+        let need = (guest_rd_u32(qsz) ?? 0u32).to_u64()
+        let qbuf = scratch_alloc(mut h, need)
+        assert dns_write_question_to_buffer_utf8(qbuf, qsz, qname, DNS_TYPE_A, 0x1234u16, 1u32) == 1u32
+
+        // Build DNS_MESSAGE_BUFFER with 1 question + 1 compressed A answer (1.2.3.4)
+        let pkt = std.bytes.Bytes.new()
+        pkt.push_u16_le(0x1234u16); pkt.push_byte(0x81u8); pkt.push_byte(0x80u8)
+        pkt.push_u16_le(1u16); pkt.push_u16_le(1u16); pkt.push_u16_le(0u16); pkt.push_u16_le(0u16)
+        pkt.push_byte(1u8); pkt.push_str("a"); pkt.push_byte(4u8); pkt.push_str("test"); pkt.push_byte(0u8)
+        pkt.push_u16_be(DNS_TYPE_A); pkt.push_u16_be(1u16)
+        pkt.push_byte(0xC0u8); pkt.push_byte(12u8)
+        pkt.push_u16_be(DNS_TYPE_A); pkt.push_u16_be(1u16); pkt.push_u32_be(120u32); pkt.push_u16_be(4u16)
+        pkt.push_byte(1u8); pkt.push_byte(2u8); pkt.push_byte(3u8); pkt.push_byte(4u8)
+        let pbuf = scratch_alloc(mut h, pkt.len())
+        let _ = guest_wr_bytes(pbuf, pkt.view_of())
+        let out_ptr = scratch_alloc(mut h, 8u64)
+        assert dns_extract_records_from_message_w(mut st, pbuf, low_u16(pkt.len()), out_ptr) == ERR_SUCCESS
+        let rec_w = guest_rd_u64(out_ptr) ?? 0u64
+        assert rec_w != 0u64
+        assert read_wstr_plain(rd_hdr(rec_w).p_name) == "a.test"
+        let rec_a = dns_record_copy_ex(mut st, rec_w, DNS_CHARSET_UNICODE, DNS_CHARSET_UTF8)
+        assert rec_a != 0u64
+        assert dns_record_compare(rec_w, rec_a) == 1u32
+        assert dns_record_set_compare(mut st, rec_w, rec_a, 0u64, 0u64) == 1u32
+        dns_free(mut st, rec_w, DNS_FREE_RECORD_LIST)
+        dns_free(mut st, rec_a, DNS_FREE_RECORD_LIST)
+        assert st.live_heap_blocks() == 0u64
+
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+test "service instance construct, copy, and free preserve odd-aligned fields" {
+    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+        let st = DnsapiExtState.new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let nm = scratch_wstr(mut h, "svc._http._tcp.local")
+        let hs = scratch_wstr(mut h, "srv.local")
+        let k0 = scratch_wstr(mut h, "path")
+        let v0 = scratch_wstr(mut h, "/index")
+        let ka = scratch_alloc(mut h, 8u64)
+        let va = scratch_alloc(mut h, 8u64)
+        let _ = guest_wr_u64(ka, k0)
+        let _ = guest_wr_u64(va, v0)
+        let inst = dns_service_construct_instance(mut st, nm, hs, 0u64, 0u64, 8080u16, 1u16, 2u16, 1u32, ka, va)
+        assert inst != 0u64
+        let _ = guest_wr_u32(inst + 64u64, 7u32)
+        let dup = dns_service_copy_instance(mut st, inst)
+        assert dup != 0u64
+        assert (guest_rd_u16(dup + 32u64) ?? 0u16) == 8080u16
+        assert (guest_rd_u32(dup + 64u64) ?? 0u32) == 7u32
+        dns_service_free_instance(mut st, inst)
+        dns_service_free_instance(mut st, dup)
+        assert st.live_heap_blocks() == 0u64
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Local RRset store, DnsQueryEx, DnsUpdate RFC 2136, contexts, cache
+// ---------------------------------------------------------------------------
+
+test "context handles, local rrset update/queryex/cache, and rfc2136 prereqs" {
+    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+        let st = DnsapiExtState.new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let ctx_out = scratch_alloc(mut h, 8u64)
+        assert dns_acquire_context_handle(mut st, 1u32, 0u64, ctx_out) == ERR_NOT_SUPPORTED
+        assert dns_acquire_context_handle(mut st, 0u32, 0u64, ctx_out) == ERR_SUCCESS
+        let ctx = guest_rd_u64(ctx_out) ?? 0u64
+        assert ctx != 0u64 && (ctx >> 56u64) == 0u64
+
+        let rec = create_a_record(mut st, "app.local", ipv4_octets_to_nbo([10u8, 0u8, 0u8, 5u8]), 300u32, DNS_CHARSET_UTF8, 0u32)
+        assert dns_add_record_set_impl(mut st, ctx, rec, 0u32, 0u64, DNS_CHARSET_UTF8) == ERR_SUCCESS
+        // Conflicting unique add returns DNS_ERROR_NOT_UNIQUE
+        let rec2 = create_a_record(mut st, "app.local", ipv4_octets_to_nbo([10u8, 0u8, 0u8, 6u8]), 300u32, DNS_CHARSET_UTF8, 0u32)
+        assert dns_add_record_set_impl(mut st, ctx, rec2, 0u32, 0u64, DNS_CHARSET_UTF8) == DNS_ERROR_NOT_UNIQUE
+        // Shared add merges
+        assert dns_add_record_set_impl(mut st, ctx, rec2, DNS_UPDATE_SHARED, 0u64, DNS_CHARSET_UTF8) == ERR_SUCCESS
+
+        // DnsQueryEx resolves from local store and populates cache
+        let req = scratch_alloc(mut h, DNS_QUERY_REQUEST_SIZE)
+        let res = scratch_alloc(mut h, DNS_QUERY_RESULT_SIZE)
+        let wn = scratch_wstr(mut h, "app.local")
+        let _ = guest_wr_u32(req + 0u64, DNS_QUERY_REQUEST_VERSION1)
+        let _ = guest_wr_u64(req + 8u64, wn)
+        let _ = guest_wr_u16(req + 16u64, DNS_TYPE_A)
+        let _ = guest_wr_u64(req + 24u64, DNS_QUERY_NO_WIRE_QUERY.to_u64())
+        assert dns_query_ex(mut st, req, res, 0u64) == ERR_SUCCESS
+        let qrecs = guest_rd_u64(res + 16u64) ?? 0u64
+        assert qrecs != 0u64
+        assert rd_hdr(qrecs).p_next != 0u64
+        dns_free(mut st, qrecs, DNS_FREE_RECORD_LIST)
+
+        let tbl_out = scratch_alloc(mut h, 8u64)
+        assert dns_get_cache_data_table(mut st, tbl_out) == 1u32
+        let tbl = guest_rd_u64(tbl_out) ?? 0u64
+        assert tbl != 0u64
+        dns_free(mut st, tbl, DNS_FREE_FLAT)
+
+        // DnsUpdate: prereq NameNotInUse fails with YXDOMAIN without mutating
+        let pre = scratch_alloc(mut h, DNS_RECORD_MIN_SIZE)
+        let oname = scratch_cstr(mut h, "app.local")
+        wr_hdr(pre, DnsRecordHeader {
+            p_next: 0u64, p_name: oname, w_type: DNS_TYPE_ANY, w_data_length: 0u16,
+            flags: DNSREC_PREREQ | DNSREC_DELETE | (DNS_CHARSET_UTF8 << 3u32), dw_ttl: 0u32, dw_reserved: 0u32,
+        })
+        assert dns_update(mut st, pre, 0u32, 0u64, ctx, 0u64) == DNS_ERROR_RCODE_YXDOMAIN
+
+        // Release context -> stale handle rejected
+        dns_release_context_handle(mut st, ctx)
+        assert dns_update(mut st, pre, 0u32, 0u64, ctx, 0u64) == ERR_INVALID_HANDLE
+
+        dns_free(mut st, rec, DNS_FREE_RECORD_LIST)
+        dns_free(mut st, rec2, DNS_FREE_RECORD_LIST)
+        assert dns_remove_registrations(mut st) == ERR_SUCCESS
+        assert st.live_heap_blocks() == 0u64
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Mock host: policy, netinfo, config, FAZ + custom heap, async/dhcp reg, SCM
+// ---------------------------------------------------------------------------
+
+test "mock host covers policy, netinfo detach, config, faz, custom heap, and reg115" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        let arena = scratch_alloc(mut h, 4096u64)
+        let ms = mock_state_new()
+        let _ = ms.reg_keys.insert(ascii_lower(TCPIP_PARAMS_KEY))
+        let _ = ms.reg_keys.insert(ascii_lower("System\\CurrentControlSet\\Services\\DNS"))
+        let _ = ms.scm_services.insert("dnscache")
+        let _ = ms.scm_services.insert("dns")
+        let _ = ms.scm_services.insert("mysvc")
+        let _ = ms.valid_cbs.insert(ms.cb_alloc_va)
+        let _ = ms.valid_cbs.insert(ms.cb_free_va)
+        let _ = ms.valid_cbs.insert(ms.dhcp_cb_va)
+        ms.bump_ptr = arena
+        ms.bump_end = arena + 4096u64
+        ms.resolv_conf = .Some("nameserver 8.8.8.8\nsearch corp.test\n")
+        ms.adapters.push(HostAdapterInfo {
+            name: "eth0", index: 1u32, dhcp_enabled: true,
+            ips_nbo: [ipv4_octets_to_nbo([192u8, 168u8, 1u8, 10u8])],
+            masks_nbo: [ipv4_octets_to_nbo([255u8, 255u8, 255u8, 0u8])],
+            autoconfig_active: false,
+            dns_servers_nbo: [ipv4_octets_to_nbo([192u8, 168u8, 1u8, 1u8])],
+        })
+        let shared = std.sync.Shared.new_mutex(move ms)
+        let shared_layer = shared.share()
+
+        provide { MockDnsHost(move shared_layer) } {
+            let st = DnsapiExtState.new()
+            assert get_current_time_in_seconds() == 1_700_000_000u32
+
+            // Policy
+            let ad_w = scratch_wstr(mut h, "eth0")
+            assert dns_set_max_number_of_addresses_to_register(ad_w, 4u32) == 1u32
+            assert dns_get_max_number_of_addresses_to_register(ad_w) == 4u32
+            dns_set_adapter_dom_reg(ad_w, 1u32)
+            assert dns_is_adapter_domain_name_registration_enabled(ad_w) == 1u32
+
+            // DnsQueryConfig
+            let clen = scratch_alloc(mut h, 4u64)
+            let cbuf = scratch_alloc(mut h, 64u64)
+            let _ = guest_wr_u32(clen, 64u32)
+            assert dns_query_config(DNS_CONFIG_HOST_NAME_A, 0u32, 0u64, 0u64, cbuf, clen) == ERR_SUCCESS
+            assert read_cstr_plain(cbuf) == "TESTHOST"
+            let _ = guest_wr_u32(clen, 64u32)
+            assert dns_query_config(DNS_CONFIG_DNS_SERVER_LIST, 0u32, 0u64, 0u64, cbuf, clen) == ERR_SUCCESS
+            assert (guest_rd_u32(cbuf) ?? 0u32) == 1u32
+
+            // DnsGetNetworkInformation + detach child adapter + free
+            let net = dns_get_network_information(mut st)
+            assert net != 0u64
+            let ad0 = guest_rd_u64(net + 16u64) ?? 0u64
+            assert ad0 != 0u64
+            // DnsFree must not free info_blocks
+            dns_free(mut st, ad0, DNS_FREE_FLAT)
+            let _ = guest_wr_u64(net + 16u64, 0u64) // detach ad0
+            release_info_block(mut st, net, INFO_KIND_NETWORK)
+            release_info_block(mut st, ad0, INFO_KIND_ADAPTER)
+
+            // DnsApiHeapReset + DnsAllocateRecord + overlap rejection
+            dns_api_heap_reset(mut st, 0x1000_1000u64, 0u64, 0x1000_2000u64)
+            let crec = dns_allocate_record(mut st, 16u16)
+            assert crec == arena
+            std.sync.Shared.with_mutex(shared) { mut s => s.force_overlap_va = arena + 8u64 }
+            assert dns_allocate_record(mut st, 16u16) == 0u64
+            std.sync.Shared.with_mutex(shared) { mut s => s.force_overlap_va = 0u64 }
+            dns_free(mut st, crec, DNS_FREE_RECORD_LIST)
+            dns_api_heap_reset(mut st, 0u64, 0u64, 0u64)
+
+            // DnsServiceNotificationRegister + DnsAsyncRegister* (10-arg Win64 dispatch!)
+            let svc_a = scratch_cstr(mut h, "MySvc")
+            assert dns_service_notification_register_impl(mut st, svc_a, 128u32, .Ansi) == ERR_SUCCESS
+            assert dns_async_register_init(mut st, 0u64) == ERR_SUCCESS
+            let ad_a = scratch_cstr(mut h, "eth0")
+            let ho_a = scratch_cstr(mut h, "node1")
+            let dm_a = scratch_cstr(mut h, "corp.test")
+            let he = scratch_alloc(mut h, 24u64)
+            let _ = guest_wr_u32(he, ipv4_octets_to_nbo([10u8, 1u8, 2u8, 3u8]))
+            let _ = guest_wr_u32(he + 16u64, 1u32) // REGISTER_HOST_A
+            let ds = scratch_alloc(mut h, 4u64)
+            let _ = guest_wr_u32(ds, ipv4_octets_to_nbo([10u8, 1u8, 0u8, 1u8]))
+            let rstat = scratch_alloc(mut h, 16u64)
+            let _ = guest_wr_u64(rstat, 0xCAFEu64)
+            let rsp = scratch_alloc(mut h, 0x80u64)
+            let _ = guest_wr_u64(rsp + 0x20u64, ds)
+            let _ = guest_wr_u64(rsp + 0x28u64, 1u64)
+            let _ = guest_wr_u64(rsp + 0x30u64, dm_a)
+            let _ = guest_wr_u64(rsp + 0x38u64, rstat)
+            let _ = guest_wr_u64(rsp + 0x40u64, 600u64)
+            let _ = guest_wr_u64(rsp + 0x48u64, 0u64)
+            let va_async = export_va_by_id(export_id_by_name("DnsAsyncRegisterHostAddrs_A") ?? 0u64) ?? 0u64
+            let a_args = Win64Args.from_host_call(ad_a, ho_a, he, 1u64, rsp)
+            assert dispatch_va_with_host(mut st, va_async, a_args) == .Some(ERR_SUCCESS.to_u64())
+            assert (guest_rd_u32(rstat + 8u64) ?? 99u32) == ERR_SUCCESS
+            assert dns_async_register_term(mut st) == ERR_SUCCESS
+
+            // DnsDhcpSrvRegister*
+            assert dns_dhcp_srv_register_init(mut st) == ERR_SUCCESS
+            let d_entry = scratch_alloc(mut h, 24u64)
+            let _ = guest_wr_u32(d_entry, ipv4_octets_to_nbo([10u8, 9u8, 8u8, 7u8]))
+            let _ = guest_wr_u32(d_entry + 16u64, 2u32) // REGISTER_HOST_PTR
+            let d_name = scratch_wstr(mut h, "lease1.corp.test")
+            assert dns_dhcp_srv_register_host_name_w(mut st, d_entry, d_name, 120u32, 6u32, 0x1000_3000u64, 0xBEEFu64, 0u64, 0u32) == ERR_SUCCESS
+            assert dns_dhcp_srv_register_term(mut st) == ERR_SUCCESS
+
+            // DnsNotifyResolver
+            dns_notify_resolver(mut st, 0u32, 0u64)
+
+            // DnsFindAuthoritativeZone with SOA + A
+            let z_soa = alloc_record_raw(mut st, 40u64)
+            let zn = alloc_str_charset(mut st, "corp.test", DNS_CHARSET_UTF8)
+            let ns1 = alloc_str_charset(mut st, "ns1.corp.test", DNS_CHARSET_UTF8)
+            let adm = alloc_str_charset(mut st, "admin.corp.test", DNS_CHARSET_UTF8)
+            wr_hdr(z_soa, DnsRecordHeader {
+                p_next: 0u64, p_name: zn, w_type: DNS_TYPE_SOA, w_data_length: 40u16,
+                flags: make_flags(DNS_SECTION_ANSWER, 0u32, DNS_CHARSET_UTF8, 0u32, 0u32), dw_ttl: 600u32, dw_reserved: 0u32,
+            })
+            wr_data_u64(z_soa, 0u64, ns1)
+            wr_data_u64(z_soa, 8u64, adm)
+            let ns_a = create_a_record(mut st, "ns1.corp.test", ipv4_octets_to_nbo([10u8, 1u8, 0u8, 1u8]), 600u32, DNS_CHARSET_UTF8, 0u32)
+            assert local_replace_record_set(mut st, z_soa, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8) == ERR_SUCCESS
+            assert local_replace_record_set(mut st, ns_a, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8) == ERR_SUCCESS
+            dns_free(mut st, z_soa, DNS_FREE_RECORD_LIST)
+            dns_free(mut st, ns_a, DNS_FREE_RECORD_LIST)
+            let faz_name = scratch_cstr(mut h, "sub.corp.test")
+            let faz_out = scratch_alloc(mut h, 8u64)
+            assert dns_find_authoritative_zone(mut st, faz_name, 0u32, 0u64, faz_out) == ERR_SUCCESS
+            let ni = guest_rd_u64(faz_out) ?? 0u64
+            assert ni != 0u64
+            let sl = guest_rd_u64(ni + 0x10u64) ?? 0u64
+            assert read_cstr_plain(guest_rd_u64(sl) ?? 0u64) == "corp.test"
+            dns_free(mut st, ni, DNS_FREE_XP_NETINFO)
+
+            // External free interop
+            dns_free(mut st, 0xDEAD_BEEFu64, DNS_FREE_RECORD_LIST)
+
+            let _ = dns_remove_registrations(mut st)
+            assert st.live_heap_blocks() == 0u64
+            st.destroy()
+        }
+
+        std.sync.Shared.with_mutex(shared) { mut s =>
+            assert s.cb_frees.len() == 1u64
+            assert s.events_signaled.len() == 1u64
+            assert s.events_signaled[0] == 0xCAFEu64
+            assert s.dhcp_cb_calls == 1u32
+            assert s.dhcp_cb_status == 0u64
+            assert s.dhcp_cb_ctx == 0xBEEFu64
+            assert s.ext_frees.len() == 1u64
+            assert s.scm_controls.len() == 3u64
+        }
+        std.sync.Shared.release_mutex(move shared)
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+test "fail-closed Unavailable host rejects registry/scm writes and unverified callbacks" {
+    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+        let st = DnsapiExtState.new()
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
+        assert dns_async_register_init(mut st, 0u64) == ERR_ACCESS_DENIED
+        let svc = scratch_cstr(mut h, "MySvc")
+        assert dns_service_notification_register_impl(mut st, svc, 128u32, .Ansi) == ERR_SERVICE_NOT_ACTIVE
+        dns_api_heap_reset(mut st, 0x1234u64, 0u64, 0u64)
+        assert st.custom_alloc_cb == 0u64
+        assert dns_get_network_information(mut st) == 0u64
+        assert get_last_err() == DNS_ERROR_NO_DNS_SERVERS
+        let _ = (try h.destroy()).is_ok()
+        st.destroy()
+    }
+}

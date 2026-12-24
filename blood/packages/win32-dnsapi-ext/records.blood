@@ -1,0 +1,924 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dnsapi.rs and
+// crates/win32-rt/src/misc/dnsapi/offline.rs
+// (ported from Wine 11.23 dlls/dnsapi/, cross-checked against Wine 12.0-rc2).
+// Copyright (C) 2006 Hans Leidekker
+// Copyright (C) 2006 Matthew Kehrer
+// Copyright 2019 Remi Bernon for CodeWeavers
+// Copyright 2020 Dmitry Timoshkov
+// Copyright (C) 2021 Alexandre Julliard
+// Copyright 2021 Hans Leidekker for CodeWeavers
+// Copyright 2026 Thomas Portal
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `DNS_RECORD` validation, creation, deep copy, comparison, set diff/detach,
+/// `DnsAllocateRecord`, `DnsFree`, internal `dns_record_list_free_internal`,
+/// and `DnsService{Construct,Copy,Free}Instance`.
+namespace win32_dnsapi_ext
+
+// ---------------------------------------------------------------------------
+// Record constructors (used by query, local store, and tests)
+// ---------------------------------------------------------------------------
+
+pub fn create_a_record(
+    mut st: DnsapiExtState,
+    name: str,
+    ip4_net: u32,
+    ttl: u32,
+    charset: u32,
+    reserved_flag: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let rec = alloc_record_raw(mut st, 4u64)
+    if rec == 0u64 { return 0u64 }
+    let pname = alloc_str_charset(mut st, name, charset)
+    if pname == 0u64 {
+        let _ = heap_free(mut st, rec)
+        return 0u64
+    }
+    wr_hdr(rec, DnsRecordHeader {
+        p_next: 0u64
+        p_name: pname
+        w_type: DNS_TYPE_A
+        w_data_length: 4u16
+        flags: make_flags(DNS_SECTION_ANSWER, 0u32, charset, 0u32, reserved_flag)
+        dw_ttl: ttl
+        dw_reserved: 0u32
+    })
+    wr_data_u32(rec, 0u64, ip4_net)
+    rec
+}
+
+pub fn create_aaaa_record(
+    mut st: DnsapiExtState,
+    name: str,
+    ip6_bytes: [u8; 16],
+    ttl: u32,
+    charset: u32,
+    reserved_flag: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let rec = alloc_record_raw(mut st, 16u64)
+    if rec == 0u64 { return 0u64 }
+    let pname = alloc_str_charset(mut st, name, charset)
+    if pname == 0u64 {
+        let _ = heap_free(mut st, rec)
+        return 0u64
+    }
+    wr_hdr(rec, DnsRecordHeader {
+        p_next: 0u64
+        p_name: pname
+        w_type: DNS_TYPE_AAAA
+        w_data_length: 16u16
+        flags: make_flags(DNS_SECTION_ANSWER, 0u32, charset, 0u32, reserved_flag)
+        dw_ttl: ttl
+        dw_reserved: 0u32
+    })
+    let buf = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0u64..16u64 { buf.push_byte(ip6_bytes[i]) }
+    let _ = guest_wr_bytes(rec + DNS_RECORD_HEADER_SIZE, buf.view_of())
+    rec
+}
+
+pub fn create_cname_record(
+    mut st: DnsapiExtState,
+    name: str,
+    cname: str,
+    ttl: u32,
+    charset: u32,
+    reserved_flag: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let rec = alloc_record_raw(mut st, 8u64)
+    if rec == 0u64 { return 0u64 }
+    let pname = alloc_str_charset(mut st, name, charset)
+    let phost = alloc_str_charset(mut st, cname, charset)
+    if pname == 0u64 || phost == 0u64 {
+        let _ = heap_free(mut st, pname)
+        let _ = heap_free(mut st, phost)
+        let _ = heap_free(mut st, rec)
+        return 0u64
+    }
+    wr_hdr(rec, DnsRecordHeader {
+        p_next: 0u64
+        p_name: pname
+        w_type: DNS_TYPE_CNAME
+        w_data_length: 8u16
+        flags: make_flags(DNS_SECTION_ANSWER, 0u32, charset, 0u32, reserved_flag)
+        dw_ttl: ttl
+        dw_reserved: 0u32
+    })
+    wr_data_u64(rec, 0u64, phost)
+    rec
+}
+
+// ---------------------------------------------------------------------------
+// Checked record & list snapshot validation
+// ---------------------------------------------------------------------------
+
+pub fn checked_record_bounded(
+    base: u64,
+    capacity: u64,
+) -> Option<RecordView> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if capacity < DNS_RECORD_HEADER_SIZE { return .None }
+    let available = capacity - DNS_RECORD_HEADER_SIZE
+    if base == 0u64 || !guest_ok(base, DNS_RECORD_HEADER_SIZE, false) { return .None }
+    let header = rd_hdr(base)
+    let declared = header.w_data_length.to_u64()
+    let .Some(data) = checked_add_u64(base, DNS_RECORD_HEADER_SIZE) else { return .None }
+    let minimum = 0u64
+    let size = declared
+    let wt = header.w_type
+    if is_single_name_type(wt) {
+        minimum = 8u64
+        size = 8u64
+    } else if wt == DNS_TYPE_MINFO || wt == DNS_TYPE_RP {
+        minimum = 16u64
+        size = 16u64
+    } else if is_mx_like_type(wt) {
+        minimum = 10u64
+        size = 16u64
+    } else if wt == DNS_TYPE_SOA {
+        minimum = 36u64
+        size = 40u64
+    } else if wt == DNS_TYPE_SRV {
+        minimum = 14u64
+        size = 16u64
+    } else if wt == DNS_TYPE_WINSR {
+        minimum = 24u64
+        size = 24u64
+    } else if wt == DNS_TYPE_NXT {
+        minimum = 10u64
+        size = declared
+    } else if wt == DNS_TYPE_SIG {
+        minimum = 32u64
+        size = declared
+    } else if is_txt_like_type(wt) {
+        if declared < 4u64 || available < 4u64 || !guest_ok(data, 4u64, false) { return .None }
+        let count = rd_data_u32(base, 0u64).to_u64()
+        let .Some(cb) = checked_mul_u64(count, 8u64) else { return .None }
+        let .Some(bytes) = checked_add_u64(cb, 8u64) else { return .None }
+        minimum = if count == 0u64 { 4u64 } else { bytes }
+        size = bytes
+    }
+    let inline_len = min_u64(declared, size)
+    if declared < minimum || inline_len > available { return .None }
+    if inline_len != 0u64 && !guest_ok(data, inline_len, false) { return .None }
+    .Some(RecordView { base, header, inline_len })
+}
+
+pub fn checked_record(base: u64) -> Option<RecordView> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    checked_record_bounded(base, std.u64.MAX)
+}
+
+pub fn checked_record_set(
+    start: u64,
+) -> Option<Vec<RecordView>> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let known: Set<u64> = Set.new()
+    let records: Vec<RecordView> = []
+    let base = start
+    while base != 0u64 {
+        if records.len() >= 65_536u64 { return .None }
+        if !known.insert(base) { return .None }
+        let .Some(view) = checked_record(base) else { return .None }
+        records.push(view)
+        base = view.header.p_next
+    }
+    .Some(move records)
+}
+
+// ---------------------------------------------------------------------------
+// Record comparison (`DnsRecordCompare`, `compare_records`)
+// ---------------------------------------------------------------------------
+
+priv fn eq_guest_bytes(a: u64, b: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    match (try port_guest_mem.cmp(a, b, len)) {
+        .Ok(v) => v == 0i32
+        .Err(_) => false
+    }
+}
+
+priv fn eq_inline_bytes(r1: u64, r2: u64, data_len: u64, offset: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(end) = checked_add_u64(offset, len) else { return false }
+    if end > data_len { return false }
+    eq_guest_bytes(r1 + DNS_RECORD_HEADER_SIZE + offset, r2 + DNS_RECORD_HEADER_SIZE + offset, len)
+}
+
+priv fn eq_opt_ptr_bytes(p1: u64, p2: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if len == 0u64 { return true }
+    if p1 == 0u64 || p2 == 0u64 || !guest_ok(p1, len, false) || !guest_ok(p2, len, false) {
+        return false
+    }
+    eq_guest_bytes(p1, p2, len)
+}
+
+pub fn compare_records(
+    first: RecordView,
+    second: RecordView,
+    as_set: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let r1 = first.base
+    let r2 = second.base
+    let h1 = first.header
+    let h2 = second.header
+    if h1.w_type != h2.w_type
+        || first.inline_len != second.inline_len
+        || (!as_set && h1.w_data_length != h2.w_data_length)
+        || !flags_equal_ignoring_charset(h1.flags, h2.flags)
+        || h1.dw_reserved != h2.dw_reserved
+    {
+        return false
+    }
+    let cs1 = flags_charset(h1.flags)
+    let cs2 = flags_charset(h2.flags)
+    if !eq_str_ci_charset(h1.p_name, cs1, h2.p_name, cs2) { return false }
+    compare_record_rdata(r1, cs1, r2, cs2, h1.w_type, first.inline_len)
+}
+
+pub fn compare_record_rdata(
+    r1: u64,
+    cs1: u32,
+    r2: u64,
+    cs2: u32,
+    wt: u16,
+    data_len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if wt == DNS_TYPE_A {
+        return data_len >= 4u64 && rd_data_u32(r1, 0u64) == rd_data_u32(r2, 0u64)
+    }
+    if wt == DNS_TYPE_AAAA { return eq_inline_bytes(r1, r2, data_len, 0u64, 16u64) }
+    if wt == DNS_TYPE_SOA {
+        return data_len >= 36u64
+            && rd_data_u32(r1, 16u64) == rd_data_u32(r2, 16u64)
+            && rd_data_u32(r1, 20u64) == rd_data_u32(r2, 20u64)
+            && rd_data_u32(r1, 24u64) == rd_data_u32(r2, 24u64)
+            && rd_data_u32(r1, 28u64) == rd_data_u32(r2, 28u64)
+            && rd_data_u32(r1, 32u64) == rd_data_u32(r2, 32u64)
+            && eq_str_ci_charset(rd_data_u64(r1, 0u64), cs1, rd_data_u64(r2, 0u64), cs2)
+            && eq_str_ci_charset(rd_data_u64(r1, 8u64), cs1, rd_data_u64(r2, 8u64), cs2)
+    }
+    if is_single_name_type(wt) {
+        return data_len >= 8u64
+            && eq_str_ci_charset(rd_data_u64(r1, 0u64), cs1, rd_data_u64(r2, 0u64), cs2)
+    }
+    if wt == DNS_TYPE_MINFO || wt == DNS_TYPE_RP {
+        return data_len >= 16u64
+            && eq_str_ci_charset(rd_data_u64(r1, 0u64), cs1, rd_data_u64(r2, 0u64), cs2)
+            && eq_str_ci_charset(rd_data_u64(r1, 8u64), cs1, rd_data_u64(r2, 8u64), cs2)
+    }
+    if is_mx_like_type(wt) {
+        return data_len >= 10u64
+            && rd_data_u16(r1, 8u64) == rd_data_u16(r2, 8u64)
+            && eq_str_ci_charset(rd_data_u64(r1, 0u64), cs1, rd_data_u64(r2, 0u64), cs2)
+    }
+    if is_txt_like_type(wt) {
+        if data_len < 4u64 { return false }
+        let c1 = rd_data_u32(r1, 0u64).to_u64()
+        let c2 = rd_data_u32(r2, 0u64).to_u64()
+        if c1 != c2 { return false }
+        if c1 == 0u64 { return true }
+        let .Some(cb) = checked_mul_u64(c1, 8u64) else { return false }
+        let .Some(end) = checked_add_u64(cb, 8u64) else { return false }
+        if end > data_len { return false }
+        for i in 0u64..c1 {
+            if !eq_str_ci_charset(rd_data_u64(r1, 8u64 + i * 8u64), cs1, rd_data_u64(r2, 8u64 + i * 8u64), cs2) {
+                return false
+            }
+        }
+        return true
+    }
+    if wt == DNS_TYPE_NULL {
+        if data_len < 4u64 { return false }
+        let n1 = rd_data_u32(r1, 0u64).to_u64()
+        let n2 = rd_data_u32(r2, 0u64).to_u64()
+        return n1 == n2 && eq_inline_bytes(r1, r2, data_len, 4u64, n1)
+    }
+    if wt == DNS_TYPE_OPT {
+        if data_len < 4u64 { return false }
+        let n1 = rd_data_u16(r1, 0u64).to_u64()
+        let n2 = rd_data_u16(r2, 0u64).to_u64()
+        return n1 == n2 && eq_inline_bytes(r1, r2, data_len, 4u64, n1)
+    }
+    if wt == DNS_TYPE_KEY {
+        if data_len < 8u64 { return false }
+        let l1 = rd_data_u16(r1, 4u64).to_u64()
+        let l2 = rd_data_u16(r2, 4u64).to_u64()
+        return rd_data_u16(r1, 0u64) == rd_data_u16(r2, 0u64)
+            && rd_data_u8(r1, 2u64) == rd_data_u8(r2, 2u64)
+            && rd_data_u8(r1, 3u64) == rd_data_u8(r2, 3u64)
+            && l1 == l2
+            && eq_inline_bytes(r1, r2, data_len, 8u64, l1)
+    }
+    if wt == DNS_TYPE_SIG {
+        if data_len < 32u64 { return false }
+        let sl1 = rd_data_u16(r1, 18u64).to_u64()
+        let sl2 = rd_data_u16(r2, 18u64).to_u64()
+        return eq_str_ci_charset(rd_data_u64(r1, 24u64), cs1, rd_data_u64(r2, 24u64), cs2)
+            && rd_data_u16(r1, 0u64) == rd_data_u16(r2, 0u64)
+            && rd_data_u8(r1, 2u64) == rd_data_u8(r2, 2u64)
+            && rd_data_u8(r1, 3u64) == rd_data_u8(r2, 3u64)
+            && rd_data_u32(r1, 4u64) == rd_data_u32(r2, 4u64)
+            && rd_data_u32(r1, 8u64) == rd_data_u32(r2, 8u64)
+            && rd_data_u32(r1, 12u64) == rd_data_u32(r2, 12u64)
+            && rd_data_u16(r1, 16u64) == rd_data_u16(r2, 16u64)
+            && sl1 == sl2
+            && eq_inline_bytes(r1, r2, data_len, 32u64, sl1)
+    }
+    if wt == DNS_TYPE_ATMA {
+        return eq_inline_bytes(r1, r2, data_len, 0u64, 1u64 + DNS_ATMA_MAX_ADDR_LENGTH)
+    }
+    if wt == DNS_TYPE_NXT {
+        if data_len < 10u64 { return false }
+        let extra = data_len - 10u64
+        return eq_str_ci_charset(rd_data_u64(r1, 0u64), cs1, rd_data_u64(r2, 0u64), cs2)
+            && rd_data_u16(r1, 8u64) == rd_data_u16(r2, 8u64)
+            && eq_inline_bytes(r1, r2, data_len, 10u64, extra)
+    }
+    if wt == DNS_TYPE_SRV {
+        return data_len >= 14u64
+            && eq_str_ci_charset(rd_data_u64(r1, 0u64), cs1, rd_data_u64(r2, 0u64), cs2)
+            && rd_data_u16(r1, 8u64) == rd_data_u16(r2, 8u64)
+            && rd_data_u16(r1, 10u64) == rd_data_u16(r2, 10u64)
+            && rd_data_u16(r1, 12u64) == rd_data_u16(r2, 12u64)
+    }
+    if wt == DNS_TYPE_WINS {
+        if data_len < 16u64 { return false }
+        return rd_data_u32(r1, 0u64) == rd_data_u32(r2, 0u64)
+            && rd_data_u32(r1, 4u64) == rd_data_u32(r2, 4u64)
+            && rd_data_u32(r1, 8u64) == rd_data_u32(r2, 8u64)
+            && rd_data_u32(r1, 12u64) == rd_data_u32(r2, 12u64)
+            && eq_inline_bytes(r1, r2, data_len, 16u64, data_len - 16u64)
+    }
+    if wt == DNS_TYPE_WINSR {
+        return data_len >= 24u64
+            && rd_data_u32(r1, 0u64) == rd_data_u32(r2, 0u64)
+            && rd_data_u32(r1, 4u64) == rd_data_u32(r2, 4u64)
+            && rd_data_u32(r1, 8u64) == rd_data_u32(r2, 8u64)
+            && eq_str_ci_charset(rd_data_u64(r1, 16u64), cs1, rd_data_u64(r2, 16u64), cs2)
+    }
+    if wt == DNS_TYPE_TKEY {
+        if data_len < 56u64 { return false }
+        let kl1 = rd_data_u16(r1, 44u64).to_u64()
+        let ol1 = rd_data_u16(r1, 46u64).to_u64()
+        return eq_str_ci_charset(rd_data_u64(r1, 0u64), cs1, rd_data_u64(r2, 0u64), cs2)
+            && rd_data_u32(r1, 32u64) == rd_data_u32(r2, 32u64)
+            && rd_data_u32(r1, 36u64) == rd_data_u32(r2, 36u64)
+            && rd_data_u16(r1, 40u64) == rd_data_u16(r2, 40u64)
+            && rd_data_u16(r1, 42u64) == rd_data_u16(r2, 42u64)
+            && kl1 == rd_data_u16(r2, 44u64).to_u64()
+            && ol1 == rd_data_u16(r2, 46u64).to_u64()
+            && rd_data_u8(r1, 48u64) == rd_data_u8(r2, 48u64)
+            && rd_data_u32(r1, 52u64) == rd_data_u32(r2, 52u64)
+            && eq_opt_ptr_bytes(rd_data_u64(r1, 16u64), rd_data_u64(r2, 16u64), kl1)
+            && eq_opt_ptr_bytes(rd_data_u64(r1, 24u64), rd_data_u64(r2, 24u64), ol1)
+    }
+    if wt == DNS_TYPE_TSIG {
+        if data_len < 56u64 { return false }
+        let sl1 = rd_data_u16(r1, 46u64).to_u64()
+        let ol1 = rd_data_u16(r1, 48u64).to_u64()
+        return eq_str_ci_charset(rd_data_u64(r1, 0u64), cs1, rd_data_u64(r2, 0u64), cs2)
+            && rd_data_u64(r1, 32u64) == rd_data_u64(r2, 32u64)
+            && rd_data_u16(r1, 40u64) == rd_data_u16(r2, 40u64)
+            && rd_data_u16(r1, 42u64) == rd_data_u16(r2, 42u64)
+            && rd_data_u16(r1, 44u64) == rd_data_u16(r2, 44u64)
+            && sl1 == rd_data_u16(r2, 46u64).to_u64()
+            && ol1 == rd_data_u16(r2, 48u64).to_u64()
+            && rd_data_u8(r1, 50u64) == rd_data_u8(r2, 50u64)
+            && rd_data_u32(r1, 52u64) == rd_data_u32(r2, 52u64)
+            && eq_opt_ptr_bytes(rd_data_u64(r1, 16u64), rd_data_u64(r2, 16u64), sl1)
+            && eq_opt_ptr_bytes(rd_data_u64(r1, 24u64), rd_data_u64(r2, 24u64), ol1)
+    }
+    if wt == DNS_TYPE_LOC { return eq_inline_bytes(r1, r2, data_len, 0u64, 20u64) }
+    false
+}
+
+pub fn dns_record_compare(
+    r1: u64,
+    r2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let .Some(first) = checked_record(r1) else { return 0u32 }
+    let .Some(second) = checked_record(r2) else { return 0u32 }
+    bool_to_u32(compare_records(first, second, false))
+}
+
+// ---------------------------------------------------------------------------
+// Record copy (`copy_record`, `DnsRecordCopyEx`, `DnsRecordSetCopyEx`)
+// ---------------------------------------------------------------------------
+
+pub fn copy_record(
+    mut st: DnsapiExtState,
+    view: RecordView,
+    char_set_in: u32,
+    char_set_out: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let src = view.base
+    let src_hdr = view.header
+    let data_bytes = view.inline_len
+    let copy_len = DNS_RECORD_HEADER_SIZE + data_bytes
+    let dst = alloc_record_raw(mut st, data_bytes)
+    if dst == 0u64 { return 0u64 }
+    let _ = (try port_guest_mem.copy(dst, src, copy_len)).is_ok()
+
+    let src_cs = flags_charset(src_hdr.flags)
+    let in_cs = if is_valid_explicit_charset(src_cs) { src_cs } else { char_set_in }
+
+    let dst_hdr = src_hdr
+    dst_hdr.p_next = 0u64
+    dst_hdr.flags = flags_with_charset(src_hdr.flags, char_set_out)
+    dst_hdr.p_name = dup_str_charset(mut st, src_hdr.p_name, in_cs, char_set_out)
+    if dst_hdr.p_name == 0u64 && src_hdr.p_name != 0u64 {
+        let _ = heap_free(mut st, dst)
+        return 0u64
+    }
+
+    let wt = src_hdr.w_type
+    let ok = true
+    if is_txt_like_type(wt) {
+        let count = sat_sub_u64(data_bytes, 8u64) / 8u64
+        wr_data_u32(dst, 0u64, low_u32(count))
+        let i = 0u64
+        while i < count {
+            let s = rd_data_u64(src, 8u64 + i * 8u64)
+            let d = dup_str_charset(mut st, s, in_cs, char_set_out)
+            if d == 0u64 && s != 0u64 {
+                for j in 0u64..i {
+                    let _ = heap_free(mut st, rd_data_u64(dst, 8u64 + j * 8u64))
+                }
+                ok = false
+                break
+            }
+            wr_data_u64(dst, 8u64 + i * 8u64, d)
+            i += 1u64
+        }
+        if ok { dst_hdr.w_data_length = low_u16(8u64 + count * 8u64) }
+    } else if wt == DNS_TYPE_MINFO || wt == DNS_TYPE_RP || wt == DNS_TYPE_SOA {
+        let s1 = rd_data_u64(src, 0u64)
+        let s2 = rd_data_u64(src, 8u64)
+        let d1 = dup_str_charset(mut st, s1, in_cs, char_set_out)
+        let d2 = dup_str_charset(mut st, s2, in_cs, char_set_out)
+        if (d1 == 0u64 && s1 != 0u64) || (d2 == 0u64 && s2 != 0u64) {
+            let _ = heap_free(mut st, d1)
+            let _ = heap_free(mut st, d2)
+            ok = false
+        } else {
+            wr_data_u64(dst, 0u64, d1)
+            wr_data_u64(dst, 8u64, d2)
+            dst_hdr.w_data_length = if wt == DNS_TYPE_SOA { 40u16 } else { 16u16 }
+        }
+    } else if is_mx_like_type(wt) || wt == DNS_TYPE_SRV || is_single_name_type(wt) || wt == DNS_TYPE_NXT {
+        let s = rd_data_u64(src, 0u64)
+        let d = dup_str_charset(mut st, s, in_cs, char_set_out)
+        if d == 0u64 && s != 0u64 {
+            ok = false
+        } else {
+            wr_data_u64(dst, 0u64, d)
+            if is_mx_like_type(wt) || wt == DNS_TYPE_SRV {
+                dst_hdr.w_data_length = 16u16
+            } else if is_single_name_type(wt) {
+                dst_hdr.w_data_length = 8u16
+            }
+        }
+    } else if wt == DNS_TYPE_SIG {
+        let s = rd_data_u64(src, 24u64)
+        let d = dup_str_charset(mut st, s, in_cs, char_set_out)
+        if d == 0u64 && s != 0u64 { ok = false } else { wr_data_u64(dst, 24u64, d) }
+    } else if wt == DNS_TYPE_WINSR {
+        let s = rd_data_u64(src, 16u64)
+        let d = dup_str_charset(mut st, s, in_cs, char_set_out)
+        if d == 0u64 && s != 0u64 {
+            ok = false
+        } else {
+            wr_data_u64(dst, 16u64, d)
+            dst_hdr.w_data_length = 24u16
+        }
+    }
+
+    if !ok {
+        let _ = heap_free(mut st, dst_hdr.p_name)
+        let _ = heap_free(mut st, dst)
+        return 0u64
+    }
+    wr_hdr(dst, dst_hdr)
+    dst
+}
+
+pub fn dns_record_copy_ex(
+    mut st: DnsapiExtState,
+    src: u64,
+    char_set_in: u32,
+    char_set_out: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let .Some(view) = checked_record(src) else { return 0u64 }
+    copy_record(mut st, view, char_set_in, char_set_out)
+}
+
+pub fn dns_record_set_copy_ex(
+    mut st: DnsapiExtState,
+    src_set: u64,
+    char_set_in: u32,
+    char_set_out: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let head = 0u64
+    let tail = 0u64
+    let .Some(records) = checked_record_set(src_set) else { return 0u64 }
+    for i in 0u64..records.len() {
+        let copied = copy_record(mut st, records[i], char_set_in, char_set_out)
+        if copied == 0u64 {
+            dns_record_list_free_internal(mut st, head, DNS_FREE_RECORD_LIST)
+            return 0u64
+        }
+        append_record(mut head, mut tail, copied)
+    }
+    head
+}
+
+// ---------------------------------------------------------------------------
+// `DnsAllocateRecord`, `DnsFree`, internal `dns_record_list_free_internal`
+// ---------------------------------------------------------------------------
+
+pub fn dns_allocate_record(
+    mut st: DnsapiExtState,
+    w_buffer_length: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let size = max_u64(DNS_RECORD_HEADER_SIZE + w_buffer_length.to_u64(), DNS_RECORD_MIN_SIZE)
+    let rec = custom_allocate(mut st, size, false, 0u64)
+    if rec == 0u64 {
+        set_last_err(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    wr_hdr(rec, DnsRecordHeader {
+        p_next: 0u64
+        p_name: 0u64
+        w_type: DNS_TYPE_ZERO
+        w_data_length: w_buffer_length
+        flags: 0u32
+        dw_ttl: 0u32
+        dw_reserved: 0u32
+    })
+    rec
+}
+
+/// Internal record-list destructor (not exported; `DnsRecordListFree` is owned
+/// by `win32-net`, while `DnsFree` is exported by `win32-dnsapi-ext`).
+pub fn dns_record_list_free_internal(
+    mut st: DnsapiExtState,
+    list: u64,
+    free_type: u32,
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if list == 0u64 { return }
+    if free_type == DNS_FREE_RECORD_LIST {
+        let nodes: Set<u64> = Set.new()
+        let node_list: Vec<u64> = []
+        let strings: Set<u64> = Set.new()
+        let str_list: Vec<u64> = []
+        let cur = list
+        while cur != 0u64 {
+            let .Some(capacity) = custom_record_capacity(mut st, cur) else {
+                if node_list.is_empty() {
+                    let _ = DnsapiExtHost.free_external_record_list(list, free_type)
+                }
+                return
+            }
+            if capacity < DNS_RECORD_HEADER_SIZE || node_list.len() >= 65_536u64 || !nodes.insert(cur) {
+                return
+            }
+            node_list.push(cur)
+            let .Some(record) = checked_record_bounded(cur, capacity) else { return }
+            let hdr = record.header
+            if hdr.p_name != 0u64 && strings.insert(hdr.p_name) { str_list.push(hdr.p_name) }
+            let wt = hdr.w_type
+            if is_txt_like_type(wt) {
+                let off = 8u64
+                while off < record.inline_len {
+                    let sp = rd_data_u64(cur, off)
+                    if sp != 0u64 && strings.insert(sp) { str_list.push(sp) }
+                    off += 8u64
+                }
+            } else if wt == DNS_TYPE_MINFO || wt == DNS_TYPE_RP || wt == DNS_TYPE_SOA {
+                let s0 = rd_data_u64(cur, 0u64)
+                let s1 = rd_data_u64(cur, 8u64)
+                if s0 != 0u64 && strings.insert(s0) { str_list.push(s0) }
+                if s1 != 0u64 && strings.insert(s1) { str_list.push(s1) }
+            } else if is_mx_like_type(wt) || wt == DNS_TYPE_NXT || is_single_name_type(wt) || wt == DNS_TYPE_SRV {
+                let s0 = rd_data_u64(cur, 0u64)
+                if s0 != 0u64 && strings.insert(s0) { str_list.push(s0) }
+            } else if wt == DNS_TYPE_SIG {
+                let s0 = rd_data_u64(cur, 24u64)
+                if s0 != 0u64 && strings.insert(s0) { str_list.push(s0) }
+            } else if wt == DNS_TYPE_WINSR {
+                let s0 = rd_data_u64(cur, 16u64)
+                if s0 != 0u64 && strings.insert(s0) { str_list.push(s0) }
+            }
+            if str_list.len() > 1_048_576u64 { return }
+            cur = hdr.p_next
+        }
+        for i in 0u64..str_list.len() {
+            let addr = str_list[i]
+            if !nodes.contains(addr) {
+                let _ = heap_free_public(mut st, addr)
+            }
+        }
+        let custom: Vec<CustomBlock> = []
+        for i in 0u64..node_list.len() {
+            let va = node_list[i]
+            if custom_take_block(mut st, va, false) is .Some(blk) {
+                custom.push(blk)
+            } else {
+                let _ = heap_free_public(mut st, va)
+            }
+        }
+        for i in 0u64..custom.len() {
+            custom_release_block(mut st, custom[i])
+        }
+    } else if free_type == DNS_FREE_FLAT || free_type == DNS_FREE_PARSED_MESSAGE_FIELDS {
+        if custom_take_block(mut st, list, false) is .Some(blk) {
+            custom_release_block(mut st, blk)
+        } else if !heap_free_public(mut st, list) {
+            if !st.info_blocks.contains(list) {
+                let _ = DnsapiExtHost.free_external_record_list(list, free_type)
+            }
+        }
+    } else if free_type == DNS_FREE_XP_NETINFO {
+        free_xp_netinfo(mut st, list)
+    }
+}
+
+pub fn dns_free(
+    mut st: DnsapiExtState,
+    data: u64,
+    free_type: u32,
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    dns_record_list_free_internal(mut st, data, free_type)
+}
+
+// ---------------------------------------------------------------------------
+// `DnsRecordSetCompare` and `DnsRecordSetDetach`
+// ---------------------------------------------------------------------------
+
+priv fn views_contain(
+    other: [RecordView],
+    needle: RecordView,
+) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    for i in 0u64..other.len() {
+        if compare_records(needle, other[i], true) { return true }
+    }
+    false
+}
+
+pub fn dns_record_set_compare(
+    mut st: DnsapiExtState,
+    set1: u64,
+    set2: u64,
+    diff1: u64,
+    diff2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if (diff1 != 0u64 && !guest_ok(diff1, 8u64, true)) || (diff2 != 0u64 && !guest_ok(diff2, 8u64, true)) {
+        return 0u32
+    }
+    if diff1 != 0u64 { let _ = guest_wr_u64(diff1, 0u64) }
+    if diff2 != 0u64 { let _ = guest_wr_u64(diff2, 0u64) }
+    if set1 == 0u64 && set2 == 0u64 { return 0u32 }
+    let .Some(first) = checked_record_set(set1) else { return 0u32 }
+    let .Some(second) = checked_record_set(set2) else { return 0u32 }
+
+    let equal = true
+    let head0 = 0u64
+    let tail0 = 0u64
+    for i in 0u64..first.len() {
+        let row = first[i]
+        if views_contain(second.view_of(), row) { continue }
+        equal = false
+        if diff1 == 0u64 || diff1 == diff2 { break }
+        let cs = flags_charset(row.header.flags)
+        let out_cs = if cs == DNS_CHARSET_UNKNOWN { DNS_CHARSET_UNICODE } else { cs }
+        let copied = copy_record(mut st, row, cs, out_cs)
+        if copied == 0u64 {
+            dns_record_list_free_internal(mut st, head0, DNS_FREE_RECORD_LIST)
+            return 0u32
+        }
+        append_record(mut head0, mut tail0, copied)
+    }
+
+    let head1 = 0u64
+    let tail1 = 0u64
+    for i in 0u64..second.len() {
+        let row = second[i]
+        if views_contain(first.view_of(), row) { continue }
+        equal = false
+        if diff2 == 0u64 { break }
+        let cs = flags_charset(row.header.flags)
+        let out_cs = if cs == DNS_CHARSET_UNKNOWN { DNS_CHARSET_UNICODE } else { cs }
+        let copied = copy_record(mut st, row, cs, out_cs)
+        if copied == 0u64 {
+            dns_record_list_free_internal(mut st, head0, DNS_FREE_RECORD_LIST)
+            dns_record_list_free_internal(mut st, head1, DNS_FREE_RECORD_LIST)
+            return 0u32
+        }
+        append_record(mut head1, mut tail1, copied)
+    }
+
+    if diff1 != 0u64 { let _ = guest_wr_u64(diff1, head0) }
+    if diff2 != 0u64 { let _ = guest_wr_u64(diff2, head1) }
+    bool_to_u32(equal)
+}
+
+pub fn dns_record_set_detach(set: u64) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let .Some(records) = checked_record_set(set) else { return 0u64 }
+    let n = records.len()
+    if n < 2u64 { return 0u64 }
+    let prev_va = records[n - 2u64].base
+    let last_va = records[n - 1u64].base
+    if !guest_ok(prev_va, 8u64, true) { return 0u64 }
+    let _ = guest_wr_u64(prev_va, 0u64)
+    last_va
+}
+
+// ---------------------------------------------------------------------------
+// `DnsService{Construct,Copy,Free}Instance`
+// ---------------------------------------------------------------------------
+
+priv fn service_copy_addr(
+    mut st: DnsapiExtState,
+    src: u64,
+    bytes: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if src == 0u64 { return .Ok(0u64) }
+    if !guest_ok(src, bytes, false) { return .Err(ERR_INVALID_PARAMETER) }
+    let .Some(raw) = guest_rd_bytes(src, bytes) else { return .Err(ERR_INVALID_PARAMETER) }
+    let dst = heap_alloc(mut st, bytes, false)
+    if dst == 0u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let _ = guest_wr_bytes(dst, raw.view_of())
+    .Ok(dst)
+}
+
+priv fn service_copy_name(
+    mut st: DnsapiExtState,
+    src: u64,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if src == 0u64 { return .Ok(0u64) }
+    let units = match guest_rd_wstr_units(src, DEFAULT_MAX_STR_LEN) {
+        .Ok(u) => u
+        .Err(rc) => {
+            if rc == ERR_NOT_ENOUGH_MEMORY { return .Err(rc) }
+            return .Err(ERR_INVALID_PARAMETER)
+        }
+    }
+    let .Some(ubytes) = checked_mul_u64(units.len(), 2u64) else { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let .Some(size) = checked_add_u64(ubytes, 2u64) else { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let dst = heap_alloc(mut st, size, false)
+    if dst == 0u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let out = std.bytes.Bytes.with_capacity(size)
+    for i in 0u64..units.len() { out.push_u16_le(units[i]) }
+    out.push_u16_le(0u16)
+    let _ = guest_wr_bytes(dst, out.view_of())
+    .Ok(dst)
+}
+
+pub fn dns_service_construct_instance(
+    mut st: DnsapiExtState,
+    name: u64,
+    host: u64,
+    ip4: u64,
+    ip6: u64,
+    port: u16,
+    priority: u16,
+    weight: u16,
+    count: u32,
+    keys: u64,
+    values: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if count != 0u32 && (keys == 0u64 || values == 0u64) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let inst = heap_alloc_zero(mut st, DNS_SERVICE_INSTANCE_SIZE)
+    if inst == 0u64 {
+        set_last_err(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let _ = guest_wr_u16(inst + 32u64, port)
+    let _ = guest_wr_u16(inst + 34u64, priority)
+    let _ = guest_wr_u16(inst + 36u64, weight)
+
+    let err = 0u32
+    match service_copy_name(mut st, name) {
+        .Ok(p) => { let _ = guest_wr_u64(inst + 0u64, p) }
+        .Err(e) => { err = e }
+    }
+    if err == 0u32 {
+        match service_copy_name(mut st, host) {
+            .Ok(p) => { let _ = guest_wr_u64(inst + 8u64, p) }
+            .Err(e) => { err = e }
+        }
+    }
+    if err == 0u32 {
+        match service_copy_addr(mut st, ip4, 4u64) {
+            .Ok(p) => { let _ = guest_wr_u64(inst + 16u64, p) }
+            .Err(e) => { err = e }
+        }
+    }
+    if err == 0u32 {
+        match service_copy_addr(mut st, ip6, 16u64) {
+            .Ok(p) => { let _ = guest_wr_u64(inst + 24u64, p) }
+            .Err(e) => { err = e }
+        }
+    }
+    if err == 0u32 && count != 0u32 {
+        let cnt = count.to_u64()
+        let bytes_opt = checked_mul_u64(cnt, 8u64)
+        if bytes_opt is .Some(bytes) {
+            if !guest_ok(keys, bytes, false) || !guest_ok(values, bytes, false) {
+                err = ERR_INVALID_PARAMETER
+            } else {
+                let k_arr = heap_alloc_zero(mut st, bytes)
+                let v_arr = heap_alloc_zero(mut st, bytes)
+                let _ = guest_wr_u64(inst + 48u64, k_arr)
+                let _ = guest_wr_u64(inst + 56u64, v_arr)
+                if k_arr == 0u64 || v_arr == 0u64 {
+                    err = ERR_NOT_ENOUGH_MEMORY
+                } else {
+                    let i = 0u64
+                    while i < cnt {
+                        let _ = guest_wr_u32(inst + 40u64, low_u32(i + 1u64))
+                        let sk = guest_rd_u64(keys + i * 8u64) ?? 0u64
+                        let sv = guest_rd_u64(values + i * 8u64) ?? 0u64
+                        match service_copy_name(mut st, sk) {
+                            .Ok(dk) => { let _ = guest_wr_u64(k_arr + i * 8u64, dk) }
+                            .Err(e) => { err = e; break }
+                        }
+                        match service_copy_name(mut st, sv) {
+                            .Ok(dv) => { let _ = guest_wr_u64(v_arr + i * 8u64, dv) }
+                            .Err(e) => { err = e; break }
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+        } else {
+            err = ERR_NOT_ENOUGH_MEMORY
+        }
+    }
+    if err != 0u32 {
+        dns_service_free_instance(mut st, inst)
+        set_last_err(err)
+        return 0u64
+    }
+    inst
+}
+
+pub fn dns_service_copy_instance(
+    mut st: DnsapiExtState,
+    original: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if original == 0u64 || !guest_ok(original, DNS_SERVICE_INSTANCE_SIZE, false) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let name = guest_rd_u64(original + 0u64) ?? 0u64
+    let host = guest_rd_u64(original + 8u64) ?? 0u64
+    let ip4 = guest_rd_u64(original + 16u64) ?? 0u64
+    let ip6 = guest_rd_u64(original + 24u64) ?? 0u64
+    let port = guest_rd_u16(original + 32u64) ?? 0u16
+    let prio = guest_rd_u16(original + 34u64) ?? 0u16
+    let weight = guest_rd_u16(original + 36u64) ?? 0u16
+    let count = guest_rd_u32(original + 40u64) ?? 0u32
+    let keys = guest_rd_u64(original + 48u64) ?? 0u64
+    let values = guest_rd_u64(original + 56u64) ?? 0u64
+    let iface = guest_rd_u32(original + 64u64) ?? 0u32
+    let copied = dns_service_construct_instance(
+        mut st, name, host, ip4, ip6, port, prio, weight, count, keys, values,
+    )
+    if copied != 0u64 {
+        let _ = guest_wr_u32(copied + 64u64, iface)
+    }
+    copied
+}
+
+pub fn dns_service_free_instance(
+    mut st: DnsapiExtState,
+    instance: u64,
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if instance == 0u64 || !guest_ok(instance, DNS_SERVICE_INSTANCE_SIZE, false) { return }
+    let name = guest_rd_u64(instance + 0u64) ?? 0u64
+    let host = guest_rd_u64(instance + 8u64) ?? 0u64
+    let ip4 = guest_rd_u64(instance + 16u64) ?? 0u64
+    let ip6 = guest_rd_u64(instance + 24u64) ?? 0u64
+    let count = (guest_rd_u32(instance + 40u64) ?? 0u32).to_u64()
+    let keys = guest_rd_u64(instance + 48u64) ?? 0u64
+    let values = guest_rd_u64(instance + 56u64) ?? 0u64
+    let _ = heap_free_public(mut st, name)
+    let _ = heap_free_public(mut st, host)
+    let _ = heap_free_public(mut st, ip4)
+    let _ = heap_free_public(mut st, ip6)
+    let i = 0u64
+    while i < count {
+        if keys != 0u64 {
+            let _ = heap_free_public(mut st, guest_rd_u64(keys + i * 8u64) ?? 0u64)
+        }
+        if values != 0u64 {
+            let _ = heap_free_public(mut st, guest_rd_u64(values + i * 8u64) ?? 0u64)
+        }
+        i += 1u64
+    }
+    let _ = heap_free_public(mut st, keys)
+    let _ = heap_free_public(mut st, values)
+    let _ = heap_free_public(mut st, instance)
+}

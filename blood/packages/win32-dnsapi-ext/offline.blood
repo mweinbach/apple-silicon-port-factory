@@ -1,0 +1,569 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/dnsapi/offline.rs
+// (ported from Wine 11.23 dlls/dnsapi/, cross-checked against Wine 12.0-rc2).
+// Copyright (C) 2006 Hans Leidekker
+// Copyright (C) 2006 Matthew Kehrer
+// Copyright 2019 Remi Bernon for CodeWeavers
+// Copyright 2020 Dmitry Timoshkov
+// Copyright (C) 2021 Alexandre Julliard
+// Copyright 2021 Hans Leidekker for CodeWeavers
+// Copyright 2026 Thomas Portal
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Offline DNS record metadata, RCODE/status conversion, reverse-IP formatting,
+/// extended hierarchical name comparison, and charset copy helpers.
+namespace win32_dnsapi_ext
+
+priv const MAX_TYPE_NAME_LEN: u64 = 64u64
+
+@derive(Eq)
+priv struct RecordTypeEntry {
+    w_type: u16
+    name: str
+    writable: bool
+}
+
+priv const RECORD_TYPE_TABLE: [RecordTypeEntry; 63] = [
+    RecordTypeEntry { w_type: DNS_TYPE_A, name: "A", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NS, name: "NS", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_MD, name: "MD", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_MF, name: "MF", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_CNAME, name: "CNAME", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_SOA, name: "SOA", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_MB, name: "MB", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_MG, name: "MG", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_MR, name: "MR", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NULL, name: "NULL", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_WKS, name: "WKS", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_PTR, name: "PTR", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_HINFO, name: "HINFO", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_MINFO, name: "MINFO", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_MX, name: "MX", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_TEXT, name: "TXT", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_RP, name: "RP", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_AFSDB, name: "AFSDB", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_X25, name: "X25", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_ISDN, name: "ISDN", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_RT, name: "RT", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NSAP, name: "NSAP", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NSAPPTR, name: "NSAPPTR", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_SIG, name: "SIG", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_KEY, name: "KEY", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_PX, name: "PX", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_GPOS, name: "GPOS", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_AAAA, name: "AAAA", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_LOC, name: "LOC", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NXT, name: "NXT", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_EID, name: "EID", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NIMLOC, name: "NIMLOC", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_SRV, name: "SRV", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_ATMA, name: "ATMA", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NAPTR, name: "NAPTR", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_KX, name: "KX", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_CERT, name: "CERT", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_A6, name: "A6", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_DNAME, name: "DNAME", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_SINK, name: "SINK", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_OPT, name: "OPT", writable: false },
+    RecordTypeEntry { w_type: DNS_TYPE_DS, name: "DS", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_RRSIG, name: "RRSIG", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NSEC, name: "NSEC", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_DNSKEY, name: "DNSKEY", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_DHCID, name: "DHCID", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NSEC3, name: "NSEC3", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_NSEC3PARAM, name: "NSEC3PARAM", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_TLSA, name: "TLSA", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_UINFO, name: "UINFO", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_UID, name: "UID", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_GID, name: "GID", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_UNSPEC, name: "UNSPEC", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_ADDRS, name: "ADDRS", writable: false },
+    RecordTypeEntry { w_type: DNS_TYPE_TKEY, name: "TKEY", writable: false },
+    RecordTypeEntry { w_type: DNS_TYPE_TSIG, name: "TSIG", writable: false },
+    RecordTypeEntry { w_type: DNS_TYPE_IXFR, name: "IXFR", writable: false },
+    RecordTypeEntry { w_type: DNS_TYPE_AXFR, name: "AXFR", writable: false },
+    RecordTypeEntry { w_type: DNS_TYPE_MAILB, name: "MAILB", writable: false },
+    RecordTypeEntry { w_type: DNS_TYPE_MAILA, name: "MAILA", writable: false },
+    RecordTypeEntry { w_type: DNS_TYPE_ANY, name: "ALL", writable: false },
+    RecordTypeEntry { w_type: DNS_TYPE_WINS, name: "WINS", writable: true },
+    RecordTypeEntry { w_type: DNS_TYPE_WINSR, name: "WINSR", writable: true },
+]
+
+// ---------------------------------------------------------------------------
+// RCODE / status helpers
+// ---------------------------------------------------------------------------
+
+pub fn dns_map_rcode_to_status(rcode: u8) -> u32 {
+    match rcode {
+        0u8 => ERR_SUCCESS
+        1u8 => DNS_ERROR_RCODE_FORMAT_ERROR
+        2u8 => DNS_ERROR_RCODE_SERVER_FAILURE
+        3u8 => DNS_ERROR_RCODE_NAME_ERROR
+        4u8 => DNS_ERROR_RCODE_NOT_IMPLEMENTED
+        5u8 => DNS_ERROR_RCODE_REFUSED
+        6u8 => DNS_ERROR_RCODE_YXDOMAIN
+        7u8 => DNS_ERROR_RCODE_YXRRSET
+        8u8 => DNS_ERROR_RCODE_NXRRSET
+        9u8 => DNS_ERROR_RCODE_NOTAUTH
+        10u8 => DNS_ERROR_RCODE_NOTZONE
+        16u8 => DNS_ERROR_RCODE_BADSIG
+        17u8 => DNS_ERROR_RCODE_BADKEY
+        18u8 => DNS_ERROR_RCODE_BADTIME
+        _ => DNS_ERROR_RCODE
+    }
+}
+
+pub fn dns_is_status_rcode(status: u32) -> u32 {
+    let s = status.cast_signed()
+    if (s >= 9001i32 && s <= 9010i32) || (s >= 9016i32 && s <= 9018i32) {
+        (s - 9000i32).cast_unsigned()
+    } else {
+        0u32
+    }
+}
+
+priv fn status_name_for(status: i32) -> str {
+    match status {
+        0i32 => "ERROR_SUCCESS"
+        8i32 => "ERROR_NOT_ENOUGH_MEMORY"
+        14i32 => "ERROR_OUTOFMEMORY"
+        87i32 => "ERROR_INVALID_PARAMETER"
+        123i32 => "ERROR_INVALID_NAME"
+        234i32 => "ERROR_MORE_DATA"
+        9001i32 => "DNS_ERROR_RCODE_FORMAT_ERROR"
+        9002i32 => "DNS_ERROR_RCODE_SERVER_FAILURE"
+        9003i32 => "DNS_ERROR_RCODE_NAME_ERROR"
+        9004i32 => "DNS_ERROR_RCODE_NOT_IMPLEMENTED"
+        9005i32 => "DNS_ERROR_RCODE_REFUSED"
+        9006i32 => "DNS_ERROR_RCODE_YXDOMAIN"
+        9007i32 => "DNS_ERROR_RCODE_YXRRSET"
+        9008i32 => "DNS_ERROR_RCODE_NXRRSET"
+        9009i32 => "DNS_ERROR_RCODE_NOTAUTH"
+        9010i32 => "DNS_ERROR_RCODE_NOTZONE"
+        9016i32 => "DNS_ERROR_RCODE_BADSIG"
+        9017i32 => "DNS_ERROR_RCODE_BADKEY"
+        9018i32 => "DNS_ERROR_RCODE_BADTIME"
+        9501i32 => "DNS_INFO_NO_RECORDS"
+        9502i32 => "DNS_ERROR_BAD_PACKET"
+        9503i32 => "DNS_ERROR_NO_PACKET"
+        9504i32 => "DNS_ERROR_RCODE"
+        9505i32 => "DNS_ERROR_UNSECURE_PACKET"
+        9551i32 => "DNS_ERROR_INVALID_TYPE"
+        9552i32 => "DNS_ERROR_INVALID_IP_ADDRESS"
+        9553i32 => "DNS_ERROR_INVALID_PROPERTY"
+        9554i32 => "DNS_ERROR_TRY_AGAIN_LATER"
+        9555i32 => "DNS_ERROR_NOT_UNIQUE"
+        9556i32 => "DNS_ERROR_NON_RFC_NAME"
+        9557i32 => "DNS_STATUS_FQDN"
+        9558i32 => "DNS_STATUS_DOTTED_NAME"
+        9559i32 => "DNS_STATUS_SINGLE_PART_NAME"
+        9560i32 => "DNS_ERROR_INVALID_NAME_CHAR"
+        9561i32 => "DNS_ERROR_NUMERIC_NAME"
+        9701i32 => "DNS_ERROR_RECORD_DOES_NOT_EXIST"
+        9702i32 => "DNS_ERROR_RECORD_FORMAT"
+        9703i32 => "DNS_ERROR_NODE_CREATION_FAILED"
+        9704i32 => "DNS_ERROR_UNKNOWN_RECORD_TYPE"
+        9705i32 => "DNS_ERROR_RECORD_TIMED_OUT"
+        9706i32 => "DNS_ERROR_NAME_NOT_IN_ZONE"
+        9707i32 => "DNS_ERROR_CNAME_LOOP"
+        9708i32 => "DNS_ERROR_NODE_IS_CNAME"
+        9709i32 => "DNS_ERROR_CNAME_COLLISION"
+        9710i32 => "DNS_ERROR_RECORD_ONLY_AT_ZONE_ROOT"
+        9711i32 => "DNS_ERROR_RECORD_ALREADY_EXISTS"
+        9712i32 => "DNS_ERROR_SECONDARY_DATA"
+        9713i32 => "DNS_ERROR_NO_CREATE_CACHE_DATA"
+        9714i32 => "DNS_ERROR_NAME_DOES_NOT_EXIST"
+        9852i32 => "DNS_ERROR_NO_DNS_SERVERS"
+        _ => "DNS_STATUS_UNKNOWN"
+    }
+}
+
+pub fn dns_status_string(mut st: DnsapiExtState, status: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    static_str_va(mut st, status_name_for(status.cast_signed()))
+}
+
+// ---------------------------------------------------------------------------
+// Record type predicates and mnemonic tables
+// ---------------------------------------------------------------------------
+
+pub fn dns_is_a_mailbox_type(w_type: u16) -> u32 {
+    bool_to_u32(
+        w_type == DNS_TYPE_MD
+            || w_type == DNS_TYPE_MF
+            || w_type == DNS_TYPE_MB
+            || w_type == DNS_TYPE_MG
+            || w_type == DNS_TYPE_MR,
+    )
+}
+
+pub fn dns_is_string_count_valid_for_text_type(w_type: u16, string_count: u16) -> u32 {
+    if w_type == DNS_TYPE_TEXT { return bool_to_u32(string_count >= 1u16) }
+    if w_type == DNS_TYPE_HINFO { return bool_to_u32(string_count == 2u16) }
+    if w_type == DNS_TYPE_ISDN { return bool_to_u32(string_count == 1u16 || string_count == 2u16) }
+    if w_type == DNS_TYPE_X25 { return bool_to_u32(string_count == 1u16) }
+    0u32
+}
+
+pub fn dns_record_string_for_type(mut st: DnsapiExtState, w_type: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..63u64 {
+        if RECORD_TYPE_TABLE[i].w_type == w_type { return static_str_va(mut st, RECORD_TYPE_TABLE[i].name) }
+    }
+    0u64
+}
+
+pub fn dns_record_string_for_writable_type(
+    mut st: DnsapiExtState,
+    w_type: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..63u64 {
+        if RECORD_TYPE_TABLE[i].w_type == w_type {
+            return if RECORD_TYPE_TABLE[i].writable { static_str_va(mut st, RECORD_TYPE_TABLE[i].name) } else { 0u64 }
+        }
+    }
+    0u64
+}
+
+pub fn dns_record_type_for_name(
+    psz_name: u64,
+    cch_name_length: i32,
+) -> u16 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if psz_name == 0u64 || cch_name_length < 0i32 { return DNS_TYPE_ZERO }
+    let raw = if cch_name_length == 0i32 {
+        let .Ok(b) = guest_rd_cstr_bytes(psz_name, MAX_TYPE_NAME_LEN) else { return DNS_TYPE_ZERO }
+        b
+    } else {
+        let len = cch_name_length.cast_unsigned().to_u64()
+        if len > MAX_TYPE_NAME_LEN || !guest_ok(psz_name, len, false) { return DNS_TYPE_ZERO }
+        let buf: Vec<u8> = []
+        for i in 0u64..len {
+            let b = guest_rd_u8(psz_name + i) ?? 0u8
+            if b == 0u8 { break }
+            buf.push(b)
+        }
+        buf
+    }
+    let .Ok(name) = (try std.text.from_utf8_slice(raw.view_of())) else { return DNS_TYPE_ZERO }
+    if name.is_empty() { return DNS_TYPE_ZERO }
+    for i in 0u64..63u64 {
+        if eq_ascii_ci(RECORD_TYPE_TABLE[i].name, name) { return RECORD_TYPE_TABLE[i].w_type }
+    }
+    if eq_ascii_ci(name, "TEXT") { return DNS_TYPE_TEXT }
+    if eq_ascii_ci(name, "NBSTAT") { return DNS_TYPE_WINSR }
+    if eq_ascii_ci(name, "ANY") { return DNS_TYPE_ANY }
+    if name.len() > 4u64 && eq_ascii_ci(name[0u64..4u64], "TYPE") {
+        let digits = name[4u64..name.len()]
+        let all_dig = !digits.is_empty()
+        for i in 0u64..digits.len() {
+            if !is_ascii_digit(digits.byte(i)) { all_dig = false; break }
+        }
+        if all_dig {
+            let parsed_ty: Option<u64> = try std.num.parse_u64(digits)
+            if parsed_ty is .Some(v) {
+                if v >= 1u64 && v <= std.u16.MAX.to_u64() { return v.to_u16() }
+            }
+        }
+    }
+    DNS_TYPE_ZERO
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 reverse lookup name formatting (RFC 1035)
+// ---------------------------------------------------------------------------
+
+pub fn dns_write_reverse_name_string_for_ip_address(
+    p_buffer: u64,
+    ip4_addr: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let text = format_ipv4_reverse_dot(ip4_addr)
+    let raw = std.bytes.of_str(text)
+    let rlen = raw.len()
+    if p_buffer == 0u64 || !guest_ok(p_buffer, rlen + 1u64, true) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    raw.push(0u8)
+    let _ = guest_wr_bytes(p_buffer, raw.view_of())
+    p_buffer + rlen
+}
+
+pub fn dns_create_reverse_name_string_for_ip_address(
+    mut st: DnsapiExtState,
+    ip4_addr: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let text = format_ipv4_reverse_dot(ip4_addr)
+    let p = alloc_str_charset(mut st, text, DNS_CHARSET_ANSI)
+    if p == 0u64 { set_last_err(ERR_NOT_ENOUGH_MEMORY) }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Extended hierarchical DNS name comparison (`DnsNameCompareEx_*`)
+// ---------------------------------------------------------------------------
+
+pub fn parse_dns_labels_u16(units: [u16]) -> Option<Vec<Vec<u16>>> {
+    let n = units.len()
+    if n == 0u64 || n > DNS_MAX_NAME_LENGTH { return .None }
+    for i in 0u64..n {
+        if units[i] == 0u16 { return .None }
+    }
+    let trimmed_len = if units[n - 1u64] == 46u16 { n - 1u64 } else { n }
+    let labels: Vec<Vec<u16>> = []
+    if trimmed_len == 0u64 { return .Some(move labels) }
+    let cur: Vec<u16> = []
+    for i in 0u64..trimmed_len {
+        let c = units[i]
+        if c == 46u16 {
+            if cur.is_empty() || cur.len() > 63u64 { return .None }
+            labels.push(std.mem.replace(mut cur, []))
+        } else {
+            cur.push(wupper(c))
+        }
+    }
+    if cur.is_empty() || cur.len() > 63u64 { return .None }
+    labels.push(move cur)
+    .Some(move labels)
+}
+
+priv fn u16_vecs_eq(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn label_slice_suffix_eq(long_l: [Vec<u16>], short_l: [Vec<u16>]) -> bool {
+    let off = long_l.len() - short_l.len()
+    for i in 0u64..short_l.len() {
+        if !u16_vecs_eq(long_l[off + i].view_of(), short_l[i].view_of()) { return false }
+    }
+    true
+}
+
+pub fn compare_dns_labels(left: [Vec<u16>], right: [Vec<u16>]) -> u32 {
+    if left.len() == right.len() {
+        return if label_slice_suffix_eq(left, right) { DNS_NAME_COMPARE_EQUAL } else { DNS_NAME_COMPARE_NOT_EQUAL }
+    }
+    if left.len() < right.len() && label_slice_suffix_eq(right, left) {
+        return DNS_NAME_COMPARE_LEFT_PARENT
+    }
+    if right.len() < left.len() && label_slice_suffix_eq(left, right) {
+        return DNS_NAME_COMPARE_RIGHT_PARENT
+    }
+    DNS_NAME_COMPARE_NOT_EQUAL
+}
+
+pub fn dns_name_compare_ex_narrow(
+    left: u64,
+    right: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if left == 0u64 || right == 0u64 { return DNS_NAME_COMPARE_INVALID }
+    let .Ok(s1) = guest_rd_terminated_text(left, false, 3u64 * DNS_MAX_NAME_LENGTH + 1u64) else {
+        return DNS_NAME_COMPARE_INVALID
+    }
+    let .Ok(s2) = guest_rd_terminated_text(right, false, 3u64 * DNS_MAX_NAME_LENGTH + 1u64) else {
+        return DNS_NAME_COMPARE_INVALID
+    }
+    let u1 = str_to_utf16(s1)
+    let u2 = str_to_utf16(s2)
+    let .Some(l1) = parse_dns_labels_u16(u1.view_of()) else { return DNS_NAME_COMPARE_INVALID }
+    let .Some(l2) = parse_dns_labels_u16(u2.view_of()) else { return DNS_NAME_COMPARE_INVALID }
+    compare_dns_labels(l1.view_of(), l2.view_of())
+}
+
+pub fn dns_name_compare_ex_w(
+    left: u64,
+    right: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if left == 0u64 || right == 0u64 { return DNS_NAME_COMPARE_INVALID }
+    let .Ok(u1) = guest_rd_wstr_units(left, DNS_MAX_NAME_LENGTH + 1u64) else {
+        return DNS_NAME_COMPARE_INVALID
+    }
+    let .Ok(u2) = guest_rd_wstr_units(right, DNS_MAX_NAME_LENGTH + 1u64) else {
+        return DNS_NAME_COMPARE_INVALID
+    }
+    let .Some(l1) = parse_dns_labels_u16(u1.view_of()) else { return DNS_NAME_COMPARE_INVALID }
+    let .Some(l2) = parse_dns_labels_u16(u2.view_of()) else { return DNS_NAME_COMPARE_INVALID }
+    compare_dns_labels(l1.view_of(), l2.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Charset string and DNS name copy / sizing / allocation helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_charset_input(
+    src: u64,
+    cch: u32,
+    charset_in: u32,
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if src == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    if charset_in == DNS_CHARSET_UNICODE {
+        if cch == 0u32 {
+            let .Ok(units) = guest_rd_wstr_units(src, DEFAULT_MAX_STR_LEN) else {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            return .Ok(utf16_to_str_lossy(units.view_of()))
+        }
+        let count = min_u64(cch.to_u64(), DEFAULT_MAX_STR_LEN)
+        let .Some(blen) = checked_mul_u64(count, 2u64) else { return .Err(ERR_INVALID_PARAMETER) }
+        if !guest_ok(src, blen, false) { return .Err(ERR_INVALID_PARAMETER) }
+        let units: Vec<u16> = []
+        for i in 0u64..count {
+            let u = guest_rd_u16(src + i * 2u64) ?? 0u16
+            if u == 0u16 { break }
+            units.push(u)
+        }
+        return .Ok(utf16_to_str_lossy(units.view_of()))
+    }
+    if charset_in == DNS_CHARSET_UTF8 || charset_in == DNS_CHARSET_ANSI {
+        if cch == 0u32 {
+            let .Ok(bytes) = guest_rd_cstr_bytes(src, DEFAULT_MAX_STR_LEN) else {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            return .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+        }
+        let count = min_u64(cch.to_u64(), DEFAULT_MAX_STR_LEN)
+        if !guest_ok(src, count, false) { return .Err(ERR_INVALID_PARAMETER) }
+        let bytes: Vec<u8> = []
+        for i in 0u64..count {
+            let b = guest_rd_u8(src + i) ?? 0u8
+            if b == 0u8 { break }
+            bytes.push(b)
+        }
+        return .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+    }
+    .Err(ERR_INVALID_PARAMETER)
+}
+
+priv fn encode_charset_output(text: str, charset_out: u32) -> Result<Vec<u8>, u32> {
+    if charset_out == DNS_CHARSET_UNICODE {
+        return .Ok(win32_rt_base.utf8_to_utf16le_z(text))
+    }
+    if charset_out == DNS_CHARSET_UTF8 || charset_out == DNS_CHARSET_ANSI {
+        let out = std.bytes.of_str(text)
+        out.push(0u8)
+        return .Ok(move out)
+    }
+    .Err(ERR_INVALID_PARAMETER)
+}
+
+priv fn convert_charset_bytes(
+    src: u64,
+    cch: u32,
+    charset_in: u32,
+    charset_out: u32,
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let text = read_charset_input(src, cch, charset_in)?
+    encode_charset_output(text, charset_out)
+}
+
+pub fn dns_get_buffer_length_for_string_copy(
+    pch_string: u64,
+    cch_string: u32,
+    charset_in: u32,
+    charset_out: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    match convert_charset_bytes(pch_string, cch_string, charset_in, charset_out) {
+        .Ok(bytes) => low_u32(bytes.len())
+        .Err(code) => { set_last_err(code); 0u32 }
+    }
+}
+
+pub fn dns_copy_string_ex(
+    p_buffer: u64,
+    pch_string: u64,
+    cch_string: u32,
+    charset_in: u32,
+    charset_out: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let bytes = match convert_charset_bytes(pch_string, cch_string, charset_in, charset_out) {
+        .Ok(b) => b
+        .Err(code) => { set_last_err(code); return 0u32 }
+    }
+    if p_buffer == 0u64 || !guest_ok(p_buffer, bytes.len(), true) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let _ = guest_wr_bytes(p_buffer, bytes.view_of())
+    low_u32(bytes.len())
+}
+
+pub fn dns_string_copy_allocate_ex(
+    mut st: DnsapiExtState,
+    p_string: u64,
+    cch_string: u32,
+    charset_in: u32,
+    charset_out: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let bytes = match convert_charset_bytes(p_string, cch_string, charset_in, charset_out) {
+        .Ok(b) => b
+        .Err(code) => { set_last_err(code); return 0u64 }
+    }
+    let dst = heap_alloc(mut st, bytes.len(), false)
+    if dst == 0u64 {
+        set_last_err(ERR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let _ = guest_wr_bytes(dst, bytes.view_of())
+    dst
+}
+
+pub fn dns_create_string_copy(
+    mut st: DnsapiExtState,
+    pch_string: u64,
+    cch_string: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    dns_string_copy_allocate_ex(mut st, pch_string, cch_string, DNS_CHARSET_ANSI, DNS_CHARSET_ANSI)
+}
+
+pub fn dns_name_copy(
+    p_buffer: u64,
+    pdw_buf_length: u64,
+    pch_string: u64,
+    cch_string: u32,
+    charset_in: u32,
+    charset_out: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    if pdw_buf_length == 0u64 || !guest_ok(pdw_buf_length, 4u64, true) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let bytes = match convert_charset_bytes(pch_string, cch_string, charset_in, charset_out) {
+        .Ok(b) => b
+        .Err(code) => { set_last_err(code); return 0u32 }
+    }
+    let needed = low_u32(bytes.len())
+    let avail = guest_rd_u32(pdw_buf_length) ?? 0u32
+    let _ = guest_wr_u32(pdw_buf_length, needed)
+    if p_buffer == 0u64 || avail < needed {
+        set_last_err(ERR_MORE_DATA)
+        return 0u32
+    }
+    if !guest_ok(p_buffer, bytes.len(), true) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let _ = guest_wr_bytes(p_buffer, bytes.view_of())
+    needed
+}
+
+pub fn dns_create_standard_dns_name_copy(
+    mut st: DnsapiExtState,
+    pch_name: u64,
+    cch_name: u32,
+    _dw_flag: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    let text = match read_charset_input(pch_name, cch_name, DNS_CHARSET_UTF8) {
+        .Ok(s) => s
+        .Err(code) => { set_last_err(code); return 0u64 }
+    }
+    let units = str_to_utf16(text)
+    if parse_dns_labels_u16(units.view_of()).is_none() {
+        set_last_err(ERR_INVALID_NAME)
+        return 0u64
+    }
+    let canonical = ascii_lower(text)
+    let dst = alloc_str_charset(mut st, canonical, DNS_CHARSET_UTF8)
+    if dst == 0u64 { set_last_err(ERR_NOT_ENOUGH_MEMORY) }
+    dst
+}
