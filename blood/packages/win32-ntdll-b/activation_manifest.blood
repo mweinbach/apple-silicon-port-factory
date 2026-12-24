@@ -1,0 +1,1170 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Single-assembly SxS manifest parser, minimal XML tokenizer, and Win64 section
+// table builders for `win32_ntdll_b`. Ported from
+// crates/win32-rt/src/ntdll/activation/manifest.rs and
+// crates/win32-rt/src/misc/webservices/xml.rs.
+// Upstream: Wine 12.0-rc2 dlls/ntdll/actctx.c and include/{winbase,winternl,winnt}.h;
+// Wine 11.23 dlls/webservices/.
+// Copyright 2004 Jon Griffiths, 2007 Eric Pouech, Jacek Caban for CodeWeavers,
+// Alexandre Julliard, 2013 Nikolay Sivov, and the Wine project authors.
+
+namespace win32_ntdll_b
+
+pub const ACTCTX_DEFAULT_NS: str = "http://schemas.microsoft.com/SMI/2005/WindowsSettings"
+priv const ACTCTX_MAX_MANIFEST: u64 = 2u64 * 1024u64 * 1024u64
+priv const ACTCTX_MAX_TAGS: u64 = 32768u64
+priv const ACTCTX_MAX_XMLNS: u64 = 256u64
+priv const ACTCTX_MAX_DEPTH: u64 = 128u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct ActCtxSpan {
+    pub offset: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct ActCtxGuidEntry {
+    pub guid: Guid16 = Guid16 {}
+    pub span: ActCtxSpan = ActCtxSpan {}
+}
+
+pub struct ActCtxSection {
+    pub bytes: Vec<u8>
+    pub base_va: u64
+    pub byte_len: u64
+    pub strings: Map<str, ActCtxSpan>
+    pub guids: Vec<ActCtxGuidEntry>
+    pub global_len: u64
+}
+
+pub fn actctx_section_empty() -> ActCtxSection {
+    ActCtxSection {
+        bytes: []
+        base_va: 0u64
+        byte_len: 0u64
+        strings: Map.new()
+        guids: []
+        global_len: 0u64
+    }
+}
+
+pub fn actctx_section_find_guid(sec: ActCtxSection, g: Guid16) -> Option<ActCtxSpan> {
+    for entry in sec.guids {
+        if entry.guid == g {
+            return .Some(entry.span)
+        }
+    }
+    .None
+}
+
+priv fn actctx_section_insert_guid_first(mut sec: ActCtxSection, g: Guid16, sp: ActCtxSpan) {
+    for entry in sec.guids {
+        if entry.guid == g {
+            return
+        }
+    }
+    sec.guids.push(ActCtxGuidEntry { guid: g, span: sp })
+}
+
+pub struct ActCtxSetting {
+    pub ns: str
+    pub name: str
+    pub value: str
+}
+
+pub struct ActCtxManifest {
+    pub path: str
+    pub appdir: str
+    pub identity: str
+    pub files: Vec<str>
+    pub settings: Vec<ActCtxSetting>
+    pub runlevel: u32
+    pub ui_access: bool
+    pub compatibility: Vec<Guid16>
+    pub dlls: ActCtxSection
+    pub classes: ActCtxSection
+    pub libraries: ActCtxSection
+}
+
+pub fn actctx_manifest_empty(path: str, appdir: str) -> ActCtxManifest {
+    ActCtxManifest {
+        path: path.clone()
+        appdir: appdir.clone()
+        identity: ""
+        files: []
+        settings: []
+        runlevel: 0u32
+        ui_access: false
+        compatibility: []
+        dlls: actctx_section_empty()
+        classes: actctx_section_empty()
+        libraries: actctx_section_empty()
+    }
+}
+
+pub fn actctx_settings_ns(ns: str) -> bool {
+    ns == "http://schemas.microsoft.com/SMI/2005/WindowsSettings"
+        || ns == "http://schemas.microsoft.com/SMI/2011/WindowsSettings"
+        || ns == "http://schemas.microsoft.com/SMI/2016/WindowsSettings"
+        || ns == "http://schemas.microsoft.com/SMI/2017/WindowsSettings"
+        || ns == "http://schemas.microsoft.com/SMI/2019/WindowsSettings"
+        || ns == "http://schemas.microsoft.com/SMI/2020/WindowsSettings"
+}
+
+priv struct ActCtxLibrary {
+    guid: Guid16
+    filename: str
+    help: str
+    major: u16
+    minor: u16
+    flags: u16
+}
+
+priv struct ActCtxClass {
+    name: str
+    actual: str
+    module: str
+}
+
+// ---------------------------------------------------------------------------
+// Minimal UTF-8/UTF-16 XML decoder & namespace-aware event tokenizer
+// ---------------------------------------------------------------------------
+
+priv struct XmlAttr {
+    local_name: str
+    value: str
+    is_xmlns: bool
+}
+
+priv enum XmlTok {
+    Start {
+        local_name: str
+        ns: str
+        attrs: Vec<XmlAttr>
+    }
+    End
+    Text(str)
+}
+
+priv fn xml_starts_with_bytes(b: [u8], b0: u8, b1: u8) -> bool {
+    b.len() >= 2u64 && b[0u64] == b0 && b[1u64] == b1
+}
+
+priv fn xml_decode_bytes(bytes: [u8]) -> Option<str> {
+    if bytes.is_empty() {
+        return .Some("")
+    }
+    // 1 = UTF-8, 2 = UTF-16LE, 3 = UTF-16BE
+    let enc: u32 = if xml_starts_with_bytes(bytes, 0xFFu8, 0xFEu8) {
+        2u32
+    } else if xml_starts_with_bytes(bytes, 0xFEu8, 0xFFu8) {
+        3u32
+    } else if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        1u32
+    } else if bytes.len() >= 2u64 && bytes[1u64] == 0u8 {
+        2u32
+    } else if bytes.len() >= 2u64 && bytes[0u64] == 0u8 {
+        3u32
+    } else {
+        1u32
+    }
+    if enc == 2u32 {
+        let start: u64 = if xml_starts_with_bytes(bytes, 0xFFu8, 0xFEu8) { 2u64 } else { 0u64 }
+        let rem = bytes.len() - start
+        if (rem & 1u64) != 0u64 { return .None }
+        let raw: Vec<u8> = Vec.with_capacity(rem)
+        for i in start..bytes.len() {
+            raw.push(bytes[i])
+        }
+        return (try win32_rt_base.utf16le_to_utf8(raw)).ok()
+    }
+    if enc == 3u32 {
+        let start: u64 = if xml_starts_with_bytes(bytes, 0xFEu8, 0xFFu8) { 2u64 } else { 0u64 }
+        let rem = bytes.len() - start
+        if (rem & 1u64) != 0u64 { return .None }
+        let raw: Vec<u8> = Vec.with_capacity(rem)
+        let i = start
+        while i < bytes.len() {
+            raw.push(bytes[i + 1u64])
+            raw.push(bytes[i])
+            i += 2u64
+        }
+        return (try win32_rt_base.utf16le_to_utf8(raw)).ok()
+    }
+    let start: u64 = if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    let raw: Vec<u8> = Vec.with_capacity(bytes.len() - start)
+    for i in start..bytes.len() {
+        raw.push(bytes[i])
+    }
+    (try std.text.from_utf8(raw)).ok()
+}
+
+priv fn xml_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn xml_push_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp > 0x10_FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return
+    }
+    let tmp: [u8; 4] = [0u8; 4]
+    let n = encode_utf8_scalar(cp, mut tmp)
+    for i in 0u64..n {
+        out.push_byte(tmp[i])
+    }
+}
+
+priv fn xml_unescape(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0u64
+    let n = s.len()
+    while pos < n {
+        let rest = s[pos..n]
+        let .Some(amp) = (try rest.find("&")).ok() else {
+            out.push_str(rest)
+            break
+        }
+        out.push_str(rest[0u64..amp])
+        let after = pos + amp + 1u64
+        let tail = s[after..n]
+        let .Some(semi) = (try tail.find(";")).ok() else {
+            out.push_byte('&')
+            out.push_str(tail)
+            break
+        }
+        let ent = tail[0u64..semi]
+        pos = after + semi + 1u64
+        if ent == "amp" {
+            out.push_byte('&')
+        } else if ent == "lt" {
+            out.push_byte('<')
+        } else if ent == "gt" {
+            out.push_byte('>')
+        } else if ent == "quot" {
+            out.push_byte('"')
+        } else if ent == "apos" {
+            out.push_byte('\'')
+        } else if ent.starts_with("#x") || ent.starts_with("#X") {
+            let digits = ent[2u64..ent.len()]
+            let ok = !digits.is_empty()
+            let val: u32 = 0u32
+            for i in 0u64..digits.len() {
+                if ascii_hex_digit(digits.byte(i)) is .Some(d) {
+                    if val > 0x10_FFFFu32 {
+                        ok = false
+                        break
+                    }
+                    val = (val << 4u32) | d
+                } else {
+                    ok = false
+                    break
+                }
+            }
+            if ok { xml_push_scalar(mut out, val) }
+        } else if ent.starts_with("#") {
+            let digits = ent[1u64..ent.len()]
+            let ok = !digits.is_empty()
+            let val: u32 = 0u32
+            for i in 0u64..digits.len() {
+                let c = digits.byte(i)
+                if ascii_is_digit(c) {
+                    if val > 0x10_FFFFu32 {
+                        ok = false
+                        break
+                    }
+                    val = val * 10u32 + (c - '0').to_u32()
+                } else {
+                    ok = false
+                    break
+                }
+            }
+            if ok { xml_push_scalar(mut out, val) }
+        } else {
+            out.push_byte('&')
+            out.push_str(ent)
+            out.push_byte(';')
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn xml_split_qname(qname: str) -> (str, str) {
+    if (try qname.find(":")).ok() is .Some(idx) {
+        return (qname[0u64..idx].clone(), qname[(idx + 1u64)..qname.len()].clone())
+    }
+    ("", qname.clone())
+}
+
+priv fn xml_scan_start_tag(rem: str) -> Option<(str, u64)> {
+    let i: u64 = 1u64
+    let n = rem.len()
+    let quote: u8 = 0u8
+    while i < n {
+        let b = rem.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return .Some((rem[1u64..i].clone(), i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv struct RawXmlAttr {
+    key: str
+    val: str
+}
+
+priv fn xml_parse_tag_attrs(s: str) -> Option<(str, Vec<RawXmlAttr>)> {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && xml_is_ws(s.byte(i)) { i += 1u64 }
+    let start = i
+    while i < n && !xml_is_ws(s.byte(i)) { i += 1u64 }
+    if i == start { return .None }
+    let qname = s[start..i].clone()
+    let attrs: Vec<RawXmlAttr> = []
+    while i < n {
+        while i < n && xml_is_ws(s.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let ks = i
+        while i < n && !xml_is_ws(s.byte(i)) && s.byte(i) != '=' { i += 1u64 }
+        let key = s[ks..i].clone()
+        while i < n && xml_is_ws(s.byte(i)) { i += 1u64 }
+        if i >= n || s.byte(i) != '=' { return .None }
+        i += 1u64
+        while i < n && xml_is_ws(s.byte(i)) { i += 1u64 }
+        if i >= n || (s.byte(i) != '"' && s.byte(i) != '\'') { return .None }
+        let q = s.byte(i)
+        i += 1u64
+        let vs = i
+        while i < n && s.byte(i) != q { i += 1u64 }
+        if i >= n { return .None }
+        let raw_val = s[vs..i].clone()
+        let val = xml_unescape(raw_val)
+        i += 1u64
+        attrs.push(RawXmlAttr { key: move key, val: move val })
+    }
+    .Some((move qname, move attrs))
+}
+
+priv fn xml_clone_scope(scope: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in scope.keys_view() {
+        if scope.lookup(k) is .Some(v) {
+            out.insert(k.clone(), move v)
+        }
+    }
+    out
+}
+
+priv fn xml_trim_end_ws(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && xml_is_ws(s.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn xml_parse_events(input: str) -> Option<Vec<XmlTok>> {
+    let events: Vec<XmlTok> = []
+    let ns_stack: Vec<Map<str, str>> = []
+    ns_stack.push(Map.new())
+    let open_tags: Vec<str> = []
+    let n = input.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        if input.byte(pos) == '<' {
+            let rem = input[pos..n]
+            if rem.starts_with("<!--") {
+                let .Some(end) = (try rem[4u64..rem.len()].find("-->")).ok() else { return .None }
+                pos += 4u64 + end + 3u64
+            } else if rem.starts_with("<![CDATA[") {
+                let .Some(end) = (try rem[9u64..rem.len()].find("]]>")).ok() else { return .None }
+                let data = rem[9u64..(9u64 + end)].clone()
+                if !data.is_empty() {
+                    events.push(.Text(move data))
+                }
+                pos += 9u64 + end + 3u64
+            } else if rem.starts_with("<?") {
+                let .Some(end) = (try rem[2u64..rem.len()].find("?>")).ok() else { return .None }
+                pos += 2u64 + end + 2u64
+            } else if rem.starts_with("<!") {
+                let .Some(end) = (try rem[2u64..rem.len()].find(">")).ok() else { return .None }
+                pos += 2u64 + end + 1u64
+            } else if rem.starts_with("</") {
+                let .Some(end) = (try rem[2u64..rem.len()].find(">")).ok() else { return .None }
+                let tag = rem[2u64..(2u64 + end)].trim()
+                let .Some(expected) = (try open_tags.pop()).ok() else { return .None }
+                if expected != tag { return .None }
+                let _ = (try ns_stack.pop()).ok()
+                events.push(.End)
+                pos += 2u64 + end + 1u64
+            } else {
+                let .Some((tag_str, consumed)) = xml_scan_start_tag(rem) else { return .None }
+                pos += consumed
+                let trimmed = tag_str.trim()
+                let is_empty = trimmed.ends_with("/")
+                let inner = if is_empty {
+                    xml_trim_end_ws(trimmed[0u64..(trimmed.len() - 1u64)])
+                } else {
+                    move trimmed
+                }
+                let .Some((qname, raw_attrs)) = xml_parse_tag_attrs(inner) else { return .None }
+                let scope: Map<str, str> = if ns_stack.is_empty() {
+                    Map.new()
+                } else {
+                    let top = (try ns_stack.pop()).ok()
+                    match top {
+                        .Some(sc) => {
+                            let cloned = xml_clone_scope(sc)
+                            ns_stack.push(move sc)
+                            move cloned
+                        }
+                        .None => Map.new()
+                    }
+                }
+                let parsed_attrs: Vec<XmlAttr> = []
+                for i in 0u64..raw_attrs.len() {
+                    let k = raw_attrs[i].key.clone()
+                    let v = raw_attrs[i].val.clone()
+                    if k == "xmlns" {
+                        scope.insert("", v.clone())
+                        parsed_attrs.push(XmlAttr { local_name: "", value: move v, is_xmlns: true })
+                    } else if k.starts_with("xmlns:") {
+                        let pfx = k[6u64..k.len()].clone()
+                        scope.insert(move pfx, v.clone())
+                        parsed_attrs.push(XmlAttr { local_name: "", value: move v, is_xmlns: true })
+                    }
+                }
+                for i in 0u64..raw_attrs.len() {
+                    let k = raw_attrs[i].key.clone()
+                    if k == "xmlns" || k.starts_with("xmlns:") { continue }
+                    let (_apfx, alocal) = xml_split_qname(k)
+                    parsed_attrs.push(XmlAttr {
+                        local_name: move alocal
+                        value: raw_attrs[i].val.clone()
+                        is_xmlns: false
+                    })
+                }
+                let (epfx, elocal) = xml_split_qname(qname)
+                let ens = scope.lookup(epfx) ?? ""
+                events.push(.Start {
+                    local_name: move elocal
+                    ns: move ens
+                    attrs: move parsed_attrs
+                })
+                if is_empty {
+                    events.push(.End)
+                } else {
+                    open_tags.push(move qname)
+                    ns_stack.push(move scope)
+                }
+            }
+        } else {
+            let rem = input[pos..n]
+            let next_lt = (try rem.find("<")).ok() ?? rem.len()
+            let raw_text = rem[0u64..next_lt].clone()
+            pos += next_lt
+            if !raw_text.is_empty() {
+                let text = xml_unescape(raw_text)
+                if !open_tags.is_empty() || !text.trim().is_empty() {
+                    events.push(.Text(move text))
+                }
+            }
+        }
+    }
+    if !open_tags.is_empty() { return .None }
+    .Some(move events)
+}
+
+// ---------------------------------------------------------------------------
+// Manifest validation, loading, and section layout
+// ---------------------------------------------------------------------------
+
+priv fn actctx_count_substr(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < hay.len() {
+        let .Some(idx) = (try hay.find_from(needle, pos)).ok() else { break }
+        count += 1u64
+        pos = idx + needle.len()
+    }
+    count
+}
+
+priv fn actctx_namespace_bytes(text: str) -> u64 {
+    let total: u64 = 0u64
+    let parts = text.split("<")
+    for part in parts {
+        if part.contains("xmlns") {
+            total += part.len()
+        }
+    }
+    total
+}
+
+priv fn actctx_find_attr(attrs: [XmlAttr], name: str) -> Option<str> {
+    for a in attrs {
+        if !a.is_xmlns && a.local_name == name {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn actctx_parse_guid(text: str) -> Result<Guid16, i32> {
+    let units = str_to_wide(text)
+    if units.len() != 38u64 {
+        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+    }
+    match parse_guid_units(units) {
+        .Some(g) => .Ok(g)
+        .None => .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+    }
+}
+
+priv fn actctx_parse_u16_dec(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 { return .None }
+    let v: u32 = 0u32
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if !ascii_is_digit(c) { return .None }
+        v = v * 10u32 + (c - '0').to_u32()
+        if v > 65535u32 { return .None }
+    }
+    .Some(v.to_u16())
+}
+
+priv fn actctx_parse_ver2(s: str) -> Result<(u16, u16), i32> {
+    let parts = s.split(".")
+    if parts.len() != 2u64 { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+    let .Some(a) = actctx_parse_u16_dec(parts[0u64]) else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+    let .Some(b) = actctx_parse_u16_dec(parts[1u64]) else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+    .Ok((a, b))
+}
+
+priv fn actctx_parse_ver4(s: str) -> Result<str, i32> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+    let .Some(a) = actctx_parse_u16_dec(parts[0u64]) else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+    let .Some(b) = actctx_parse_u16_dec(parts[1u64]) else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+    let .Some(c) = actctx_parse_u16_dec(parts[2u64]) else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+    let .Some(d) = actctx_parse_u16_dec(parts[3u64]) else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+    .Ok("${a}.${b}.${c}.${d}")
+}
+
+priv fn actctx_ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_upper_u8(s.byte(i)))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn actctx_append_setting(mut settings: Vec<ActCtxSetting>, ns: str, name: str, text: str) {
+    for i in 0u64..settings.len() {
+        if settings[i].ns == ns && settings[i].name == name {
+            settings[i].value.push(text)
+            return
+        }
+    }
+    settings.push(ActCtxSetting { ns: ns.clone(), name: name.clone(), value: text.clone() })
+}
+
+pub fn actctx_manifest_parse(
+    bytes: [u8],
+    path: str,
+    appdir: str,
+) -> Result<ActCtxManifest, i32> needs { NtdllBHost } {
+    let .Some(decoded) = xml_decode_bytes(bytes) else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+    let end = decoded.len()
+    while end > 0u64 && decoded.byte(end - 1u64) == 0u8 {
+        end -= 1u64
+    }
+    let text = decoded[0u64..end].clone()
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 {
+            return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+        }
+    }
+    let tags = actctx_count_substr(text, "<")
+    let xmlns_cnt = actctx_count_substr(text, "xmlns")
+    let ns_bytes = actctx_namespace_bytes(text)
+    if text.contains("<!DOCTYPE")
+        || text.contains("<!ENTITY")
+        || tags > ACTCTX_MAX_TAGS
+        || xmlns_cnt > ACTCTX_MAX_XMLNS
+    {
+        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+    }
+    let prod = checked_mul64(ns_bytes, tags) ?? std.u64.MAX
+    if prod > 16u64 * ACTCTX_MAX_MANIFEST {
+        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+    }
+    let .Some(events) = xml_parse_events(text) else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+
+    let result = actctx_manifest_empty(path, appdir)
+    let parents: Vec<str> = []
+    let classes: Vec<ActCtxClass> = []
+    let libraries: Vec<ActCtxLibrary> = []
+    let budget: u64 = 4u64 * ACTCTX_MAX_MANIFEST
+    let opened = false
+    let assembly_version = "0.0.0.0"
+    let versioned = true
+    let has_setting = false
+    let setting_ns = ""
+    let setting_name = ""
+
+    for ev in events {
+        match ev {
+            .Start { local_name, ns, attrs } => {
+                let parent = if parents.is_empty() {
+                    ""
+                } else {
+                    parents[parents.len() - 1u64].clone()
+                }
+                if parents.len() >= ACTCTX_MAX_DEPTH {
+                    return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                }
+                if parent == "" && local_name == "assembly" {
+                    let mv = actctx_find_attr(attrs, "manifestVersion") ?? ""
+                    if opened || mv != "1.0"
+                        || (ns != "urn:schemas-microsoft-com:asm.v1"
+                            && ns != "urn:schemas-microsoft-com:asm.v3")
+                    {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    opened = true
+                } else if parent == "" || local_name == "assembly" {
+                    return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                } else if parent == "assembly" && local_name == "assemblyIdentity" {
+                    if !result.identity.is_empty() {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    let .Some(name) = actctx_find_attr(attrs, "name") else {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    if name.is_empty() {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    if actctx_find_attr(attrs, "version") is .Some(v) {
+                        match actctx_parse_ver4(v) {
+                            .Ok(formatted) => { assembly_version = move formatted }
+                            .Err(e) => return .Err(e)
+                        }
+                    }
+                    let ident = name
+                    if actctx_find_attr(attrs, "processorArchitecture") is .Some(v) {
+                        ident.push(",processorArchitecture=\"")
+                        ident.push(v)
+                        ident.push("\"")
+                    }
+                    if actctx_find_attr(attrs, "publicKeyToken") is .Some(v) {
+                        ident.push(",publicKeyToken=\"")
+                        ident.push(v)
+                        ident.push("\"")
+                    }
+                    if actctx_find_attr(attrs, "type") is .Some(v) {
+                        ident.push(",type=\"")
+                        ident.push(v)
+                        ident.push("\"")
+                    }
+                    ident.push(",version=\"")
+                    ident.push(assembly_version)
+                    ident.push("\"")
+                    result.identity = move ident
+                } else if parent == "assembly" && local_name == "dependency" {
+                    let opt = actctx_find_attr(attrs, "optional") ?? ""
+                    if opt != "yes" {
+                        return .Err(STATUS_SXS_ASSEMBLY_NOT_FOUND)
+                    }
+                } else if parent == "assembly" && local_name == "file" {
+                    let .Some(fname) = actctx_find_attr(attrs, "name") else {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    if fname.is_empty() {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    if actctx_find_attr(attrs, "loadFrom").is_some() {
+                        return .Err(STATUS_NOT_SUPPORTED)
+                    }
+                    result.files.push(move fname)
+                } else if parent == "file" && local_name == "windowClass" {
+                    let vopt = actctx_find_attr(attrs, "versioned")
+                    match vopt {
+                        .None => { versioned = true }
+                        .Some(s) => {
+                            if s == "yes" { versioned = true }
+                            else if s == "no" { versioned = false }
+                            else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+                        }
+                    }
+                } else if parent == "file" && local_name == "typelib" {
+                    let flags: u16 = 0u16
+                    if actctx_find_attr(attrs, "flags") is .Some(list) {
+                        for word in list.split(",") {
+                            let uw = actctx_ascii_upper_str(word.trim())
+                            if uw == "RESTRICTED" { flags = flags | 1u16 }
+                            else if uw == "CONTROL" { flags = flags | 2u16 }
+                            else if uw == "HIDDEN" { flags = flags | 4u16 }
+                            else if uw == "HASDISKIMAGE" { flags = flags | 8u16 }
+                            else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+                        }
+                    }
+                    let .Some(tlbid) = actctx_find_attr(attrs, "tlbid") else {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    let guid = match actctx_parse_guid(tlbid) {
+                        .Ok(g) => g
+                        .Err(e) => return .Err(e)
+                    }
+                    let .Some(ver_s) = actctx_find_attr(attrs, "version") else {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    let (maj, min) = match actctx_parse_ver2(ver_s) {
+                        .Ok(pair) => pair
+                        .Err(e) => return .Err(e)
+                    }
+                    if result.files.is_empty() {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    let fname = result.files[result.files.len() - 1u64].clone()
+                    let .Some(nb) = checked_sub64(budget, fname.len()) else {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    budget = nb
+                    let help = actctx_find_attr(attrs, "helpdir") ?? ""
+                    libraries.push(ActCtxLibrary {
+                        guid: guid
+                        filename: move fname
+                        help: move help
+                        major: maj
+                        minor: min
+                        flags: flags
+                    })
+                } else if parent == "windowsSettings" && actctx_settings_ns(ns) {
+                    has_setting = true
+                    setting_ns = ns.clone()
+                    setting_name = local_name.clone()
+                } else if parent == "requestedPrivileges" && local_name == "requestedExecutionLevel" {
+                    let lvl = actctx_find_attr(attrs, "level") ?? ""
+                    if lvl == "asInvoker" { result.runlevel = 1u32 }
+                    else if lvl == "highestAvailable" { result.runlevel = 2u32 }
+                    else if lvl == "requireAdministrator" { result.runlevel = 3u32 }
+                    else { return .Err(STATUS_SXS_CANT_GEN_ACTCTX) }
+                    result.ui_access = (actctx_find_attr(attrs, "uiAccess") ?? "") == "true"
+                } else if parent == "application" && local_name == "supportedOS" {
+                    let .Some(id_s) = actctx_find_attr(attrs, "Id") else {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    let guid = match actctx_parse_guid(id_s) {
+                        .Ok(g) => g
+                        .Err(e) => return .Err(e)
+                    }
+                    result.compatibility.push(guid)
+                } else if local_name == "comClass"
+                    || local_name == "comInterfaceProxyStub"
+                    || local_name == "comInterfaceExternalProxyStub"
+                    || local_name == "clrClass"
+                    || local_name == "clrSurrogate"
+                    || local_name == "activatableClass"
+                {
+                    return .Err(STATUS_NOT_SUPPORTED)
+                }
+                parents.push(local_name.clone())
+            }
+            .End => {
+                if (try parents.pop()).is_err() {
+                    return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                }
+                has_setting = false
+                setting_ns = ""
+                setting_name = ""
+            }
+            .Text(chunk) => {
+                if !chunk.trim().is_empty() {
+                    if parents.is_empty() {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    if has_setting {
+                        actctx_append_setting(mut result.settings, setting_ns, setting_name, chunk)
+                    } else if parents[parents.len() - 1u64] == "windowClass" {
+                        let name = chunk.trim()
+                        let actual = if versioned {
+                            "${assembly_version}!${name}"
+                        } else {
+                            name.clone()
+                        }
+                        if result.files.is_empty() {
+                            return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                        }
+                        let fname = result.files[result.files.len() - 1u64].clone()
+                        let .Some(nb) = checked_sub64(budget, fname.len()) else {
+                            return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                        }
+                        budget = nb
+                        classes.push(ActCtxClass {
+                            name: move name
+                            actual: move actual
+                            module: move fname
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if !opened || !parents.is_empty() {
+        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+    }
+    result.dlls = actctx_build_string_section(result.files, [])
+    result.classes = actctx_build_string_section([], classes)
+    result.libraries = actctx_build_library_section(libraries)
+    .Ok(move result)
+}
+
+priv fn actctx_resize_zero(mut bytes: Vec<u8>, target: u64) {
+    if target > bytes.len() {
+        bytes.resize_u8(target, 0u8)
+    }
+}
+
+priv fn actctx_align4(mut bytes: Vec<u8>) {
+    while (bytes.len() & 3u64) != 0u64 {
+        bytes.push(0u8)
+    }
+}
+
+priv fn actctx_append_wide(mut bytes: Vec<u8>, text: str) -> u64 {
+    let start = bytes.len()
+    let units = str_to_wide(text)
+    for u in units {
+        push_u16_le(mut bytes, u)
+    }
+    let len = bytes.len() - start
+    bytes.push(0u8)
+    bytes.push(0u8)
+    len
+}
+
+priv fn actctx_put_fields(mut bytes: Vec<u8>, offset: u64, values: [u64]) {
+    for i in 0u64..values.len() {
+        buf_wr_u32(mut bytes, offset + i * 4u64, low_u32(values[i]))
+    }
+}
+
+priv fn actctx_hash_upper(normalized: str) -> u32 {
+    let h: u32 = 0u32
+    let units = str_to_wide(normalized)
+    for u in units {
+        h = wrap_add32(wrap_mul32(h, 65599u32), u.to_u32())
+    }
+    h
+}
+
+priv fn actctx_build_string_section(
+    files: [str],
+    classes: [ActCtxClass],
+) -> ActCtxSection needs { NtdllBHost } {
+    let count = files.len() + classes.len()
+    let sec = actctx_section_empty()
+    actctx_resize_zero(mut sec.bytes, 44u64 + count * 24u64)
+    actctx_put_fields(mut sec.bytes, 0u64, [0x64487353u64, 44u64, 0u64, 0u64, 0u64, count, 44u64])
+    for i in 0u64..count {
+        let name = if i < files.len() {
+            files[i].clone()
+        } else {
+            classes[i].name.clone()
+        }
+        let index = 44u64 + i * 24u64
+        let normalized = str_to_upper_ascii_bmp(name)
+        let hash = actctx_hash_upper(normalized)
+        let start = sec.bytes.len()
+        let len = actctx_append_wide(mut sec.bytes, name)
+        actctx_align4(mut sec.bytes)
+        let data = sec.bytes.len()
+        if classes.is_empty() {
+            actctx_resize_zero(mut sec.bytes, data + 20u64)
+            actctx_put_fields(mut sec.bytes, data, [20u64, 2u64])
+        } else {
+            actctx_resize_zero(mut sec.bytes, data + 24u64)
+            let n = actctx_append_wide(mut sec.bytes, classes[i].actual)
+            let module_start = sec.bytes.len()
+            let m = actctx_append_wide(mut sec.bytes, classes[i].module)
+            actctx_put_fields(mut sec.bytes, data, [24u64, 0u64, n, 24u64, m, module_start])
+        }
+        let size = sec.bytes.len() - data
+        actctx_put_fields(mut sec.bytes, index, [hash.to_u64(), start, len, data, size, 1u64])
+        if !sec.strings.contains(normalized) {
+            sec.strings.insert(move normalized, ActCtxSpan { offset: data, size: size })
+        }
+        actctx_align4(mut sec.bytes)
+    }
+    sec.byte_len = sec.bytes.len()
+    sec
+}
+
+priv fn actctx_build_library_section(libraries: [ActCtxLibrary]) -> ActCtxSection {
+    let sec = actctx_section_empty()
+    actctx_resize_zero(mut sec.bytes, 40u64)
+    let name_starts: Vec<u64> = []
+    let name_lens: Vec<u64> = []
+    for lib in libraries {
+        let start = sec.bytes.len()
+        let len = actctx_append_wide(mut sec.bytes, lib.filename)
+        name_starts.push(start)
+        name_lens.push(len)
+    }
+    actctx_align4(mut sec.bytes)
+    let start = sec.bytes.len()
+    sec.global_len = start - 40u64
+    actctx_put_fields(
+        mut sec.bytes,
+        0u64,
+        [0x64487347u64, 40u64, 0u64, 0u64, 0u64, libraries.len(), start, 0u64, 40u64, sec.global_len],
+    )
+    actctx_resize_zero(mut sec.bytes, start + libraries.len() * 28u64)
+    for i in 0u64..libraries.len() {
+        let index = start + i * 28u64
+        let data = sec.bytes.len()
+        actctx_resize_zero(mut sec.bytes, data + 32u64)
+        let help_len = actctx_append_wide(mut sec.bytes, libraries[i].help)
+        let size = sec.bytes.len() - data
+        let version = (libraries[i].minor.to_u64() << 16u64) | libraries[i].major.to_u64()
+        let flags_word = libraries[i].flags.to_u64() << 16u64
+        actctx_put_fields(
+            mut sec.bytes,
+            data,
+            [32u64, 0u64, name_lens[i], name_starts[i], flags_word, help_len, 32u64, version],
+        )
+        let gb = libraries[i].guid.to_bytes()
+        for j in 0u64..16u64 {
+            sec.bytes[index + j] = gb[j]
+        }
+        actctx_put_fields(mut sec.bytes, index + 16u64, [data, size, 1u64])
+        actctx_section_insert_guid_first(mut sec, libraries[i].guid, ActCtxSpan { offset: data, size: size })
+        actctx_align4(mut sec.bytes)
+    }
+    sec.byte_len = sec.bytes.len()
+    sec
+}
+
+priv fn actctx_win32_err(err: u32) -> i32 {
+    if err == 3u32 { return STATUS_OBJECT_PATH_NOT_FOUND }
+    if err == 0u32 { return STATUS_SXS_CANT_GEN_ACTCTX }
+    win32_to_ntstatus(err)
+}
+
+priv fn actctx_read_str(address: u64, wide: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if address == 0u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if wide {
+        let .Some(units) = read_wide_units_z_checked(address, 65536u64) else {
+            return .Err(STATUS_ACCESS_VIOLATION)
+        }
+        units_to_str_strict(units)
+    } else {
+        let .Some(raw) = read_cstr_z_checked(address, 65536u64) else {
+            return .Err(STATUS_ACCESS_VIOLATION)
+        }
+        match (try std.text.from_utf8(raw)) {
+            .Ok(s) => .Ok(move s)
+            .Err(_) => .Err(STATUS_INVALID_PARAMETER)
+        }
+    }
+}
+
+priv fn actctx_module_path(module: u64) -> str needs { NtdllBHost } {
+    if module == 0u64 {
+        NtdllBHost.exe_image_path() ?? ""
+    } else {
+        NtdllBHost.module_path(module) ?? ""
+    }
+}
+
+priv fn actctx_dirname_with_sep(name: str) -> str {
+    let last: u64 = 0u64
+    let found = false
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' {
+            last = i
+            found = true
+        }
+    }
+    if !found { return "" }
+    name[0u64..(last + 1u64)].clone()
+}
+
+pub fn actctx_manifest_load(
+    desc: u64,
+    wide: bool,
+) -> Result<ActCtxManifest, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let size = match reg_rd_u32(desc) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    if size < 16u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let flags = match reg_rd_u32(wrap_add64(desc, 4u64)) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if (flags & not32(0xFFu32)) != 0u32 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if ((flags & 1u32) != 0u32 && size < 18u64)
+        || ((flags & 2u32) != 0u32 && size < 20u64)
+        || ((flags & 4u32) != 0u32 && size < 32u64)
+        || ((flags & 8u32) != 0u32 && size < 40u64)
+        || ((flags & 32u32) != 0u32 && size < 48u64)
+        || ((flags & 128u32) != 0u32 && size < 56u64)
+    {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if (flags & (0x40u32 | 0x10u32)) != 0u32 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let module: u64 = if (flags & 128u32) != 0u32 {
+        match reg_rd_u64(wrap_add64(desc, 48u64)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        0u64
+    }
+    let path = if (flags & 0x88u32) == 0x88u32 {
+        if module == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+        actctx_module_path(module)
+    } else {
+        let src_ptr = match reg_rd_u64(wrap_add64(desc, 8u64)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let source = match actctx_read_str(src_ptr, wide) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+        if source.is_empty() {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        if (flags & 4u32) != 0u32
+            && !source.contains(":")
+            && !source.starts_with("/")
+            && !source.starts_with("\\")
+        {
+            let dir_ptr = match reg_rd_u64(wrap_add64(desc, 24u64)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let dir = match actctx_read_str(dir_ptr, wide) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            "${dir}\\${source}"
+        } else {
+            move source
+        }
+    }
+    let appdir = if (flags & 32u32) != 0u32 {
+        let ad_ptr = match reg_rd_u64(wrap_add64(desc, 40u64)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        match actctx_read_str(ad_ptr, wide) {
+            .Ok(s) => move s
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        actctx_dirname_with_sep(actctx_module_path(module))
+    }
+    if (flags & 0x88u32) != 0x88u32 {
+        let input = str_to_wide(path)
+        let .Some((full_units, _has_root)) = rp_full_path_units(input) else {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        if full_units.is_empty() || full_units.len() >= 32768u64 {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        path = units_to_str_lossy(full_units)
+    }
+    let bytes: Vec<u8> = if (flags & 8u32) == 0u32 {
+        match NtdllBHost.read_manifest_file(path, ACTCTX_MAX_MANIFEST) {
+            .Ok(b) => {
+                if b.is_empty() || b.len() > ACTCTX_MAX_MANIFEST {
+                    return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                }
+                move b
+            }
+            .Err(e) => return .Err(actctx_win32_err(e))
+        }
+    } else {
+        let raw = match reg_rd_u64(wrap_add64(desc, 32u64)) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if raw == 0u64 {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        let res_id: u16 = 0u16
+        let res_name: Vec<u16> = []
+        if raw <= 65535u64 {
+            res_id = raw.to_u16()
+        } else {
+            let rn = match actctx_read_str(raw, wide) {
+                .Ok(s) => move s
+                .Err(e) => return .Err(e)
+            }
+            res_name = str_to_wide(rn)
+        }
+        let lang: u16 = if (flags & 2u32) == 0u32 {
+            0u16
+        } else {
+            match reg_rd_u16(wrap_add64(desc, 18u64)) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+        }
+        if (flags & 128u32) != 0u32 {
+            match NtdllBHost.read_manifest_resource(module, res_id, res_name, lang, ACTCTX_MAX_MANIFEST) {
+                .Ok(b) => {
+                    if b.is_empty() || b.len() > ACTCTX_MAX_MANIFEST {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    move b
+                }
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            let image = match NtdllBHost.load_library_datafile(path) {
+                .Ok(h) => h
+                .Err(e) => return .Err(actctx_win32_err(e))
+            }
+            let res = NtdllBHost.read_manifest_resource(image, res_id, res_name, lang, ACTCTX_MAX_MANIFEST)
+            NtdllBHost.free_library(image)
+            match res {
+                .Ok(b) => {
+                    if b.is_empty() || b.len() > ACTCTX_MAX_MANIFEST {
+                        return .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+                    }
+                    move b
+                }
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    actctx_manifest_parse(bytes, path, appdir)
+}

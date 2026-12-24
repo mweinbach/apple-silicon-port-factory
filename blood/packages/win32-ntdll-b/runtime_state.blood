@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// AMD64 process identity and low-level critical-section signal paths.
+// Ported from crates/win32-rt/src/ntdll/runtime_state.rs.
+// Contracts from Wine 12.0-rc2 dlls/ntdll/{rtl,sync}.c, include/winnt.h,
+// include/ddk/ntifs.h. Copyright 1996-1998 Marcus Meissner, 1997 and
+// 1999 Alexandre Julliard, 1999-2000 Juergen Schmied and Wine contributors.
+
+namespace win32_ntdll_b
+
+pub fn rtl_get_device_family_info_enum(
+    version: u64,
+    family: u64,
+    form: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let packed = (win32_abi_core.OS_MAJOR.to_u64() << 48u64)
+        | (win32_abi_core.OS_MINOR.to_u64() << 32u64)
+        | (win32_abi_core.OS_BUILD.to_u64() << 16u64)
+    if version != 0u64 {
+        let _ = reg_wr_u64(version, packed).is_ok()
+    }
+    if family != 0u64 {
+        let _ = reg_wr_u32(family, 3u32).is_ok()
+    }
+    if form != 0u64 {
+        let _ = reg_wr_u32(form, 0u32).is_ok()
+    }
+}
+
+pub fn rtl_query_process_placeholder_compatibility_mode() -> u8 {
+    // PHCM_APPLICATION_DEFAULT
+    0u8
+}
+
+pub fn rtl_query_package_identity(
+    token: u64,
+    _full_name: u64,
+    _full_name_length: u64,
+    _app_id: u64,
+    _app_id_length: u64,
+    _packaged: u64,
+) -> i32 needs { NtdllBHost } {
+    let signed = token.cast_signed()
+    if signed == 0i64 || (signed >= -6i64 && signed <= -4i64) {
+        // Pseudo-token or null: accepted
+    } else if signed == -1i64 || signed == -2i64 {
+        return STATUS_OBJECT_TYPE_MISMATCH
+    } else {
+        match NtdllBHost.handle_type_name(token) {
+            .None => return STATUS_INVALID_HANDLE
+            .Some(ty) => {
+                if ty != "Token" { return STATUS_OBJECT_TYPE_MISMATCH }
+            }
+        }
+    }
+    if NtdllBHost.get_current_package_full_name_err() == 15700u32 {
+        STATUS_NOT_FOUND
+    } else {
+        STATUS_NOT_SUPPORTED
+    }
+}
+
+priv fn rstate_semaphore(section: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if section == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    reg_rd_u64(wrap_add64(section, 24u64))
+}
+
+priv fn rstate_waited(section: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Ok(debug) = reg_rd_u64(section) else { return }
+    if debug == 0u64 || debug == std.u64.MAX { return }
+    let .Ok(back) = reg_rd_u64(wrap_add64(debug, 8u64)) else { return }
+    if back != section { return }
+    let place = wrap_add64(debug, 36u64)
+    if reg_rd_u32(place) is .Ok(val) {
+        let _ = reg_wr_u32(place, wrap_add32(val, 1u32)).is_ok()
+    }
+}
+
+pub fn rtlp_wait_for_critical_section(
+    st: NtdllBState,
+    section: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    while true {
+        if st.process_detaching {
+            return STATUS_SUCCESS
+        }
+        let handle = match rstate_semaphore(section) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        if handle <= 1u64 {
+            let slot = wrap_add64(section, 24u64)
+            if reg_writable(slot, 4u64).is_err() {
+                return STATUS_ACCESS_VIOLATION
+            }
+            if handle == 0u64 {
+                match NtdllBHost.cs_wait_signal(slot, 1000u32) {
+                    .Some(_) => continue
+                    .None => return STATUS_NOT_SUPPORTED
+                }
+            }
+            if reg_wr_u32(slot, 0u32) is .Err(e) {
+                return e
+            }
+        } else {
+            match NtdllBHost.handle_type_name(handle) {
+                .None => return STATUS_INVALID_HANDLE
+                .Some(ty) => {
+                    if ty != "Semaphore" { return STATUS_OBJECT_TYPE_MISMATCH }
+                }
+            }
+            let wait_st = NtdllBHost.sem_wait(handle, 1000u32)
+            if wait_st == STATUS_TIMEOUT {
+                continue
+            }
+            if wait_st != STATUS_SUCCESS {
+                return wait_st
+            }
+        }
+        rstate_waited(section)
+        return STATUS_SUCCESS
+    }
+    STATUS_SUCCESS
+}
+
+pub fn rtlp_un_wait_critical_section(
+    section: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let handle = match rstate_semaphore(section) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    if handle <= 1u64 {
+        let slot = wrap_add64(section, 24u64)
+        if reg_wr_u32(slot, 1u32) is .Err(e) {
+            return e
+        }
+        NtdllBHost.cs_wake_signal(slot)
+        return STATUS_SUCCESS
+    }
+    NtdllBHost.sem_release(handle, 1i32)
+}

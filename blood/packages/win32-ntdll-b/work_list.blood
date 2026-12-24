@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// In-memory Win64 WOW64 list helpers. Ported from crates/win32-rt/src/ntdll/work_list.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/process.c, tests/wow64.c and include/winternl.h.
+// Copyright 1996-1998 Marcus Meissner, 2018 Alexandre Julliard.
+
+namespace win32_ntdll_b
+
+priv const WL_FLUSH: u32 = 0x8000_0000u32
+
+@derive(Copy, Default, Eq, Show)
+priv struct WlHead {
+    base: u64 = 0u64
+    first: u32 = 0u32
+    counter: u32 = 0u32
+}
+
+priv fn wl_head_get(base: u64) -> Option<WlHead> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if reg_writable(base, 8u64).is_err() { return .None }
+    let .Ok(header) = reg_rd_u64(base) else { return .None }
+    .Some(WlHead {
+        base
+        first: low_u32(header)
+        counter: low_u32(header >> 32u64)
+    })
+}
+
+priv fn wl_head_replace(h: WlHead, first: u32) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let val = (wrap_add32(h.counter, 1u32).to_u64() << 32u64) | first.to_u64()
+    reg_wr_u64(h.base, val).is_ok()
+}
+
+priv fn wl_head_link(h: WlHead, offset: u32) -> Option<u64> needs { NtdllBHost } {
+    if offset < 8u32 || offset >= WL_FLUSH { return .None }
+    let .Some(entry) = checked_add64(h.base, offset.to_u64()) else { return .None }
+    if reg_writable(entry, 4u64).is_err() { return .None }
+    .Some(entry)
+}
+
+priv fn wl_push(list: u64, entry: u64, work: bool) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(head) = wl_head_get(list) else { return 0u8 }
+    let .Some(diff) = checked_sub64(entry, list) else { return 0u8 }
+    if diff > 0xFFFF_FFFFu64 { return 0u8 }
+    let offset = diff.to_u32()
+    if wl_head_link(head, offset).is_none()
+        || (head.first & not32(WL_FLUSH)) == offset
+        || (!work && (head.first & WL_FLUSH) != 0u32)
+    {
+        return 0u8
+    }
+    if reg_wr_u32(entry, head.first).is_err() { return 0u8 }
+    if wl_head_replace(head, offset | (head.first & WL_FLUSH)) { 1u8 } else { 0u8 }
+}
+
+pub fn rtl_wow64_push_cross_process_work_onto_free_list(
+    list: u64,
+    entry: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    wl_push(list, entry, false)
+}
+
+pub fn rtl_wow64_push_cross_process_work_onto_work_list(
+    list: u64,
+    entry: u64,
+    out: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if reg_wr_u64(out, 0u64).is_err() { return 0u8 }
+    wl_push(list, entry, true)
+}
+
+pub fn rtl_wow64_request_cross_process_heavy_flush(
+    list: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(head) = wl_head_get(list) else { return 0u8 }
+    if wl_head_replace(head, head.first | WL_FLUSH) { 1u8 } else { 0u8 }
+}
+
+pub fn rtl_wow64_pop_cross_process_work_from_free_list(
+    list: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(head) = wl_head_get(list) else { return 0u64 }
+    let .Some(entry) = wl_head_link(head, head.first) else { return 0u64 }
+    let .Ok(next) = reg_rd_u32(entry) else { return 0u64 }
+    if next == head.first || (next != 0u32 && wl_head_link(head, next).is_none()) {
+        return 0u64
+    }
+    if !wl_head_replace(head, next) || reg_wr_u32(entry, 0u32).is_err() {
+        return 0u64
+    }
+    entry
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct WlNodeRef {
+    entry: u64 = 0u64
+    offset: u32 = 0u32
+}
+
+pub fn rtl_wow64_pop_all_cross_process_work_from_work_list(
+    list: u64,
+    flush: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(head) = wl_head_get(list) else { return 0u64 }
+    if reg_writable(flush, 1u64).is_err() { return 0u64 }
+
+    let entries: Vec<WlNodeRef> = []
+    let seen: Set<u32> = Set.new()
+    let pos = head.first & not32(WL_FLUSH)
+    while pos != 0u32 {
+        let .Some(entry) = wl_head_link(head, pos) else { return 0u64 }
+        if !seen.insert(pos) { return 0u64 }
+        let .Ok(next) = reg_rd_u32(entry) else { return 0u64 }
+        entries.push(WlNodeRef { entry, offset: pos })
+        pos = next & not32(WL_FLUSH)
+    }
+    if head.first != 0u32 && !wl_head_replace(head, 0u32) {
+        return 0u64
+    }
+    let flush_byte: u8 = if (head.first & WL_FLUSH) != 0u32 { 1u8 } else { 0u8 }
+    if reg_wr_u8(flush, flush_byte).is_err() { return 0u64 }
+    let previous: u32 = 0u32
+    let first: u64 = 0u64
+    for item in entries {
+        if reg_wr_u32(item.entry, previous).is_err() { return 0u64 }
+        first = item.entry
+        previous = item.offset
+    }
+    first
+}

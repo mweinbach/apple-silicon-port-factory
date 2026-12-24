@@ -1,0 +1,838 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// NTDLL CRT text routines (`91` exports, including the 29 `vcruntime140` /
+// `ucrt::string` memory and string primitives re-exported by `crt_text.rs`,
+// `_strcmpi` -> `_stricmp`, and `towupper` -> `RtlUpcaseUnicodeChar`).
+// Ported from crates/win32-rt/src/ntdll/crt_text.rs,
+// crates/win32-rt/src/ucrt/string.rs, and crates/win32-rt/src/misc/vcruntime140.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/{string,wcstring,locale}.c and ntdll.spec.
+// Copyright 2000, 2004, 2019 Alexandre Julliard
+// Copyright 2000 Jon Griffiths
+// Copyright 2003 Thomas Mertes
+
+namespace win32_ntdll_b
+
+priv const CT_EINVAL: i32 = 22i32
+priv const CT_ERANGE: i32 = 34i32
+priv const CT_STRUNCATE: i32 = 80i32
+
+priv const CT_UPPER: u16 = 0x0001u16
+priv const CT_LOWER: u16 = 0x0002u16
+priv const CT_DIGIT: u16 = 0x0004u16
+priv const CT_SPACE: u16 = 0x0008u16
+priv const CT_PUNCT: u16 = 0x0010u16
+priv const CT_CONTROL: u16 = 0x0020u16
+priv const CT_BLANK: u16 = 0x0040u16
+priv const CT_HEX: u16 = 0x0080u16
+priv const CT_ALPHA: u16 = 0x0100u16
+
+priv const CT_LETTER: u16 = 0x0003u16
+priv const CT_ALNUM: u16 = 0x0007u16
+priv const CT_GRAPH: u16 = 0x0017u16
+
+priv fn ct_ascii_punct(c: u8) -> bool {
+    (c >= 33u8 && c <= 47u8)
+        || (c >= 58u8 && c <= 64u8)
+        || (c >= 91u8 && c <= 96u8)
+        || (c >= 123u8 && c <= 126u8)
+}
+
+priv fn ct_ctype_of(c: u8) -> u16 {
+    let t: u16 = 0u16
+    if c >= 'A' && c <= 'Z' { t |= CT_UPPER | CT_ALPHA }
+    if c >= 'a' && c <= 'z' { t |= CT_LOWER | CT_ALPHA }
+    if c >= '0' && c <= '9' { t |= CT_DIGIT }
+    if c == ' ' || (c >= 0x09u8 && c <= 0x0Du8) { t |= CT_SPACE }
+    if c == ' ' { t |= CT_BLANK }
+    if c < 0x20u8 || c == 0x7Fu8 { t |= CT_CONTROL }
+    if ct_ascii_punct(c) { t |= CT_PUNCT }
+    if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') { t |= CT_HEX }
+    t
+}
+
+priv fn ct_narrow_class(c: i32, mask: u16) -> i32 {
+    if c >= 0i32 && c < 128i32 {
+        (ct_ctype_of(c.to_u8()) & mask).to_i32()
+    } else {
+        0i32
+    }
+}
+
+pub fn ct_isascii(c: i32) -> i32 { if (c.cast_unsigned() & not32(0x7Fu32)) == 0u32 { 1i32 } else { 0i32 } }
+pub fn ct_toascii(c: i32) -> i32 { c & 0x7Fi32 }
+pub fn ct_iswascii(c: u16) -> i32 { if c < 0x80u16 { 1i32 } else { 0i32 } }
+
+pub fn ct_isalnum(c: i32) -> i32 { ct_narrow_class(c, CT_ALNUM) }
+pub fn ct_isalpha(c: i32) -> i32 { ct_narrow_class(c, CT_LETTER) }
+pub fn ct_iscntrl(c: i32) -> i32 { ct_narrow_class(c, CT_CONTROL) }
+pub fn ct_isdigit(c: i32) -> i32 { ct_narrow_class(c, CT_DIGIT) }
+pub fn ct_isgraph(c: i32) -> i32 { ct_narrow_class(c, CT_GRAPH) }
+pub fn ct_islower(c: i32) -> i32 { ct_narrow_class(c, CT_LOWER) }
+pub fn ct_isprint(c: i32) -> i32 { ct_narrow_class(c, CT_GRAPH | CT_BLANK) }
+pub fn ct_ispunct(c: i32) -> i32 { ct_narrow_class(c, CT_PUNCT) }
+pub fn ct_isspace(c: i32) -> i32 { ct_narrow_class(c, CT_SPACE) }
+pub fn ct_isupper(c: i32) -> i32 { ct_narrow_class(c, CT_UPPER) }
+pub fn ct_isxdigit(c: i32) -> i32 { ct_narrow_class(c, CT_HEX) }
+pub fn ct_iscsym(c: i32) -> i32 { if c == 95i32 || ct_isalnum(c) != 0i32 { 1i32 } else { 0i32 } }
+pub fn ct_iscsymf(c: i32) -> i32 { if c == 95i32 || ct_isalpha(c) != 0i32 { 1i32 } else { 0i32 } }
+
+pub fn ct_iswctype(c: u16, mask: u16) -> i32 {
+    let bits: u16 = if c == 9u16 {
+        CT_BLANK | CT_CONTROL | CT_SPACE
+    } else if c <= 0x7Fu16 {
+        ct_ctype_of(c.to_u8())
+    } else if c <= 0x9Fu16 {
+        CT_CONTROL
+    } else if c == 0xA0u16 {
+        CT_SPACE | CT_BLANK
+    } else if c == 0xB2u16 || c == 0xB3u16 || c == 0xB9u16 {
+        CT_PUNCT | CT_DIGIT
+    } else if c <= 0xBFu16 || c == 0xD7u16 || c == 0xF7u16 {
+        CT_PUNCT
+    } else if c <= 0xDEu16 {
+        CT_ALPHA | CT_UPPER
+    } else if c <= 0xFFu16 {
+        CT_ALPHA | CT_LOWER
+    } else {
+        0u16
+    }
+    (bits & mask).to_i32()
+}
+
+pub fn ct_iswalnum(c: u16) -> i32 { ct_iswctype(c, CT_ALPHA | CT_ALNUM) }
+pub fn ct_iswalpha(c: u16) -> i32 { ct_iswctype(c, CT_ALPHA | CT_LETTER) }
+pub fn ct_iswdigit(c: u16) -> i32 { ct_iswctype(c, CT_DIGIT) }
+pub fn ct_iswgraph(c: u16) -> i32 { ct_iswctype(c, CT_ALPHA | CT_GRAPH) }
+pub fn ct_iswlower(c: u16) -> i32 { ct_iswctype(c, CT_LOWER) }
+pub fn ct_iswprint(c: u16) -> i32 { ct_iswctype(c, CT_ALPHA | CT_GRAPH | CT_BLANK) }
+pub fn ct_iswspace(c: u16) -> i32 { ct_iswctype(c, CT_SPACE) }
+pub fn ct_iswxdigit(c: u16) -> i32 { ct_iswctype(c, CT_HEX) }
+
+pub fn ct_tolower_raw(c: i32) -> i32 { wrap_add_i32(c, 32i32) }
+pub fn ct_toupper_raw(c: i32) -> i32 { wrap_sub_i32(c, 32i32) }
+
+pub fn ct_tolower(c: i32) -> i32 {
+    let b = (c.cast_unsigned() & 0xFFu32).to_u8()
+    if b >= 'A' && b <= 'Z' { ct_tolower_raw(c) } else { c }
+}
+
+pub fn ct_toupper(mut st: NtdllBState, c: i32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let scratch = state_heap_alloc(mut st, 24u64, true)
+    if scratch == 0u64 { return c }
+    let bytes_va = scratch
+    let cur_va = scratch + 8u64
+    let wc_va = scratch + 16u64
+    let len_va = scratch + 20u64
+    wr_u32_raw(bytes_va, c.cast_unsigned())
+    wr_u64_raw(cur_va, bytes_va)
+    let wc = rtl_ansi_char_to_unicode_char(cur_va)
+    wr_u16_raw(wc_va, wc)
+    let res = c
+    if rtl_upcase_unicode_to_multi_byte_n(bytes_va, 2u32, len_va, wc_va, 2u32) == STATUS_SUCCESS {
+        let n = rd_u32_raw(len_va)
+        if n == 1u32 {
+            res = rd_u8_raw(bytes_va).to_i32()
+        } else if n == 2u32 {
+            let b0 = rd_u8_raw(bytes_va).to_u16()
+            let b1 = rd_u8_raw(bytes_va + 1u64).to_u16()
+            res = ((b0 << 8u16) | b1).to_i32()
+        }
+    }
+    let _ = state_heap_free(mut st, scratch)
+    res
+}
+
+pub fn ct_towlower(c: u16) -> u16 needs { NtdllBHost } {
+    if c < 256u16 { downcase_unit(c) } else { c }
+}
+
+// ---------------------------------------------------------------------------
+// Memory and string primitives (vcruntime140 / ucrt::string)
+// ---------------------------------------------------------------------------
+
+pub fn ct_memchr(buf: u64, ch: i32, count: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0u64 || count == 0u64 { return 0u64 }
+    let needle = (ch.cast_unsigned() & 0xFFu32).to_u8()
+    for i in 0u64..count {
+        if rd_u8_raw(buf + i) == needle { return buf + i }
+    }
+    0u64
+}
+
+pub fn ct_memccpy(dst: u64, src: u64, ch: i32, count: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 || count == 0u64 { return 0u64 }
+    let needle = (ch.cast_unsigned() & 0xFFu32).to_u8()
+    for i in 0u64..count {
+        let b = rd_u8_raw(src + i)
+        wr_u8_raw(dst + i, b)
+        if b == needle { return dst + i + 1u64 }
+    }
+    0u64
+}
+
+pub fn ct_memmove(dst: u64, src: u64, count: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if count > 0u64 && dst != 0u64 && src != 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(dst, src, count)
+    }
+    dst
+}
+
+pub fn ct_memicmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..n {
+        let l = ascii_lower_u8(rd_u8_raw(a + i))
+        let r = ascii_lower_u8(rd_u8_raw(b + i))
+        if l != r { return l.to_i32() - r.to_i32() }
+    }
+    0i32
+}
+
+pub fn ct_strlen(s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while rd_u8_raw(s + i) != 0u8 {
+        i += 1u64
+    }
+    i
+}
+
+pub fn ct_strnlen(s: u64, max: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    for i in 0u64..max {
+        if rd_u8_raw(s + i) == 0u8 { return i }
+    }
+    max
+}
+
+pub fn ct_wcslen(s: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while rd_u16_raw(s + i * 2u64) != 0u16 {
+        i += 1u64
+    }
+    i
+}
+
+pub fn ct_wcsnlen(s: u64, max: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    for i in 0u64..max {
+        if rd_u16_raw(s + i * 2u64) == 0u16 { return i }
+    }
+    max
+}
+
+pub fn ct_strcpy(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = ct_strlen(src) + 1u64
+    port_guest_mem.GuestMemSys.move_bytes(dst, src, n)
+    dst
+}
+
+pub fn ct_strncpy(dst: u64, src: u64, count: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while i < count {
+        let b = rd_u8_raw(src + i)
+        wr_u8_raw(dst + i, b)
+        i += 1u64
+        if b == 0u8 { break }
+    }
+    while i < count {
+        wr_u8_raw(dst + i, 0u8)
+        i += 1u64
+    }
+    dst
+}
+
+pub fn ct_strcat(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let start = ct_strlen(dst)
+    let _ = ct_strcpy(dst + start, src)
+    dst
+}
+
+pub fn ct_strncat(dst: u64, src: u64, count: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let start = ct_strlen(dst)
+    let i: u64 = 0u64
+    while i < count {
+        let b = rd_u8_raw(src + i)
+        if b == 0u8 { break }
+        wr_u8_raw(dst + start + i, b)
+        i += 1u64
+    }
+    wr_u8_raw(dst + start + i, 0u8)
+    dst
+}
+
+pub fn ct_wcscpy(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let n = ct_wcslen(src) + 1u64
+    port_guest_mem.GuestMemSys.move_bytes(dst, src, n * 2u64)
+    dst
+}
+
+pub fn ct_wcsncpy(dst: u64, src: u64, count: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while i < count {
+        let u = rd_u16_raw(src + i * 2u64)
+        wr_u16_raw(dst + i * 2u64, u)
+        i += 1u64
+        if u == 0u16 { break }
+    }
+    while i < count {
+        wr_u16_raw(dst + i * 2u64, 0u16)
+        i += 1u64
+    }
+    dst
+}
+
+pub fn ct_wcscat(dst: u64, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let start = ct_wcslen(dst)
+    let _ = ct_wcscpy(dst + start * 2u64, src)
+    dst
+}
+
+pub fn ct_strchr(s: u64, ch: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let needle = (ch.cast_unsigned() & 0xFFu32).to_u8()
+    let i: u64 = 0u64
+    while true {
+        let b = rd_u8_raw(s + i)
+        if b == needle { return s + i }
+        if b == 0u8 { return 0u64 }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn ct_strrchr(s: u64, ch: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let needle = (ch.cast_unsigned() & 0xFFu32).to_u8()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while true {
+        let b = rd_u8_raw(s + i)
+        if b == needle { last = s + i }
+        if b == 0u8 { return last }
+        i += 1u64
+    }
+    last
+}
+
+pub fn ct_wcschr(s: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while true {
+        let u = rd_u16_raw(s + i * 2u64)
+        if u == ch { return s + i * 2u64 }
+        if u == 0u16 { return 0u64 }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn ct_wcsrchr(s: u64, ch: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while true {
+        let u = rd_u16_raw(s + i * 2u64)
+        if u == ch { last = s + i * 2u64 }
+        if u == 0u16 { return last }
+        i += 1u64
+    }
+    last
+}
+
+priv fn ct_in_u8_set(ch: u8, set_ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while true {
+        let b = rd_u8_raw(set_ptr + i)
+        if b == 0u8 { return false }
+        if b == ch { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ct_in_u16_set(ch: u16, set_ptr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while true {
+        let u = rd_u16_raw(set_ptr + i * 2u64)
+        if u == 0u16 { return false }
+        if u == ch { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn ct_strspn(s: u64, accept: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while true {
+        let b = rd_u8_raw(s + i)
+        if b == 0u8 || !ct_in_u8_set(b, accept) { return i }
+        i += 1u64
+    }
+    i
+}
+
+pub fn ct_strcspn(s: u64, reject: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while true {
+        let b = rd_u8_raw(s + i)
+        if b == 0u8 || ct_in_u8_set(b, reject) { return i }
+        i += 1u64
+    }
+    i
+}
+
+pub fn ct_strpbrk(s: u64, accept: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while true {
+        let b = rd_u8_raw(s + i)
+        if b == 0u8 { return 0u64 }
+        if ct_in_u8_set(b, accept) { return s + i }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn ct_wcsspn(s: u64, accept: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while true {
+        let u = rd_u16_raw(s + i * 2u64)
+        if u == 0u16 || !ct_in_u16_set(u, accept) { return i }
+        i += 1u64
+    }
+    i
+}
+
+pub fn ct_wcscspn(s: u64, reject: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while true {
+        let u = rd_u16_raw(s + i * 2u64)
+        if u == 0u16 || ct_in_u16_set(u, reject) { return i }
+        i += 1u64
+    }
+    i
+}
+
+pub fn ct_wcspbrk(s: u64, accept: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while true {
+        let u = rd_u16_raw(s + i * 2u64)
+        if u == 0u16 { return 0u64 }
+        if ct_in_u16_set(u, accept) { return s + i * 2u64 }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn ct_strcmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while true {
+        let l = rd_u8_raw(a + i)
+        let r = rd_u8_raw(b + i)
+        if l < r { return -1i32 }
+        if l > r { return 1i32 }
+        if l == 0u8 { return 0i32 }
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn ct_ascii_lower_u16(c: u16) -> u16 {
+    if c >= 0x41u16 && c <= 0x5Au16 { c + 32u16 } else { c }
+}
+
+priv fn ct_cmp_u8(a: u64, b: u64, n: u64, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..n {
+        let l = rd_u8_raw(a + i)
+        let r = rd_u8_raw(b + i)
+        let cl = if ci { ascii_lower_u8(l) } else { l }
+        let cr = if ci { ascii_lower_u8(r) } else { r }
+        if cl != cr || cl == 0u8 { return cl.to_i32() - cr.to_i32() }
+    }
+    0i32
+}
+
+priv fn ct_cmp_u16(a: u64, b: u64, n: u64, ci: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..n {
+        let l = rd_u16_raw(a + i * 2u64)
+        let r = rd_u16_raw(b + i * 2u64)
+        let cl = if ci { ct_ascii_lower_u16(l) } else { l }
+        let cr = if ci { ct_ascii_lower_u16(r) } else { r }
+        if cl != cr || cl == 0u16 { return cl.to_i32() - cr.to_i32() }
+    }
+    0i32
+}
+
+pub fn ct_strncmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_cmp_u8(a, b, n, false) }
+pub fn ct_strnicmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_cmp_u8(a, b, n, true) }
+pub fn ct_stricmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_cmp_u8(a, b, std.u64.MAX, true) }
+pub fn ct_wcscmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_cmp_u16(a, b, std.u64.MAX, false) }
+pub fn ct_wcsncmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_cmp_u16(a, b, n, false) }
+pub fn ct_wcsnicmp(a: u64, b: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_cmp_u16(a, b, n, true) }
+pub fn ct_wcsicmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_cmp_u16(a, b, std.u64.MAX, true) }
+
+pub fn ct_strstr(hay: u64, needle: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hay == 0u64 || rd_u8_raw(hay) == 0u8 { return 0u64 }
+    let n0 = rd_u8_raw(needle)
+    if n0 == 0u8 { return hay }
+    let nlen = ct_strlen(needle)
+    let i: u64 = 0u64
+    while true {
+        let b = rd_u8_raw(hay + i)
+        if b == 0u8 { return 0u64 }
+        if b == n0 {
+            let ok = for j in 1u64..nlen {
+                if rd_u8_raw(hay + i + j) != rd_u8_raw(needle + j) {
+                    break false
+                }
+            } else { true }
+            if ok { return hay + i }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn ct_wcsstr(hay: u64, needle: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hay == 0u64 || rd_u16_raw(hay) == 0u16 { return 0u64 }
+    let n0 = rd_u16_raw(needle)
+    if n0 == 0u16 { return hay }
+    let nlen = ct_wcslen(needle)
+    let i: u64 = 0u64
+    while true {
+        let u = rd_u16_raw(hay + i * 2u64)
+        if u == 0u16 { return 0u64 }
+        if u == n0 {
+            let ok = for j in 1u64..nlen {
+                if rd_u16_raw(hay + (i + j) * 2u64) != rd_u16_raw(needle + j * 2u64) {
+                    break false
+                }
+            } else { true }
+            if ok { return hay + i * 2u64 }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn ct_mbstowcs(mut st: NtdllBState, dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if dst != 0u64 && n == 0u64 { return 0u64 }
+    if src == 0u64 { return std.u64.MAX }
+    let slen = ct_strlen(src)
+    if slen > 0xFFFF_FFFFu64 { return std.u64.MAX }
+    let bytes = slen.to_u32()
+    let len_va = state_heap_alloc(mut st, 4u64, true)
+    if len_va == 0u64 { return std.u64.MAX }
+    let status = if dst == 0u64 {
+        rtl_multi_byte_to_unicode_size(len_va, src, bytes)
+    } else {
+        let cap = (min_u64(n, 0x7FFF_FFFFu64) * 2u64).to_u32()
+        rtl_multi_byte_to_unicode_n(dst, cap, len_va, src, bytes)
+    }
+    let length = rd_u32_raw(len_va).to_u64()
+    let _ = state_heap_free(mut st, len_va)
+    if status != STATUS_SUCCESS { return std.u64.MAX }
+    let count = length / 2u64
+    if dst != 0u64 && count < n {
+        wr_u16_raw(dst + count * 2u64, 0u16)
+    }
+    count
+}
+
+pub fn ct_wcstombs(mut st: NtdllBState, dst: u64, src: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if dst != 0u64 && n == 0u64 { return 0u64 }
+    if src == 0u64 { return std.u64.MAX }
+    let wlen = ct_wcslen(src)
+    let .Some(b64) = checked_mul64(wlen, 2u64) else { return std.u64.MAX }
+    if b64 > 0xFFFF_FFFFu64 { return std.u64.MAX }
+    let bytes = b64.to_u32()
+    let len_va = state_heap_alloc(mut st, 4u64, true)
+    if len_va == 0u64 { return std.u64.MAX }
+    let status = if dst == 0u64 {
+        rtl_unicode_to_multi_byte_size(len_va, src, bytes)
+    } else {
+        let cap = min_u64(n, 0xFFFF_FFFFu64).to_u32()
+        rtl_unicode_to_multi_byte_n(dst, cap, len_va, src, bytes)
+    }
+    let written = rd_u32_raw(len_va).to_u64()
+    let _ = state_heap_free(mut st, len_va)
+    if status != STATUS_SUCCESS { return std.u64.MAX }
+    if dst != 0u64 && written < n {
+        wr_u8_raw(dst + written, 0u8)
+    }
+    written
+}
+
+pub fn ct_memmove_s(dst: u64, cap: u64, src: u64, count: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if count == 0u64 { return 0i32 }
+    if dst == 0u64 || src == 0u64 { return CT_EINVAL }
+    if count > cap || count > 0x7FFF_FFFF_FFFF_FFFFu64 { return CT_ERANGE }
+    port_guest_mem.GuestMemSys.move_bytes(dst, src, count)
+    0i32
+}
+
+pub fn ct_memcpy_s(dst: u64, cap: u64, src: u64, count: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let r = ct_memmove_s(dst, cap, src, count)
+    if r != 0i32 && dst != 0u64 && cap <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        if cap > 0u64 { port_guest_mem.GuestMemSys.zero(dst, cap) }
+    }
+    r
+}
+
+priv fn ct_case_u8(s: u64, upper: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while true {
+        let b = rd_u8_raw(s + i)
+        if b == 0u8 { break }
+        if b < 128u8 {
+            let m = if upper { ascii_upper_u8(b) } else { ascii_lower_u8(b) }
+            if m != b { wr_u8_raw(s + i, m) }
+        }
+        i += 1u64
+    }
+    s
+}
+
+priv fn ct_case_u16(s: u64, upper: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return 0u64 }
+    let i: u64 = 0u64
+    while true {
+        let u = rd_u16_raw(s + i * 2u64)
+        if u == 0u16 { break }
+        if u < 128u16 {
+            let b = u.to_u8()
+            let m = if upper { ascii_upper_u8(b) } else { ascii_lower_u8(b) }
+            if m != b { wr_u16_raw(s + i * 2u64, m.to_u16()) }
+        }
+        i += 1u64
+    }
+    s
+}
+
+priv fn ct_case_checked_u8(s: u64, len: u64, upper: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || len == 0u64 { return CT_EINVAL }
+    let found = for i in 0u64..len {
+        if rd_u8_raw(s + i) == 0u8 {
+            break true
+        }
+    } else { false }
+    if !found {
+        wr_u8_raw(s, 0u8)
+        return CT_EINVAL
+    }
+    let _ = ct_case_u8(s, upper)
+    0i32
+}
+
+priv fn ct_case_checked_u16(s: u64, len: u64, upper: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 || len == 0u64 { return CT_EINVAL }
+    let found = for i in 0u64..len {
+        if rd_u16_raw(s + i * 2u64) == 0u16 {
+            break true
+        }
+    } else { false }
+    if !found {
+        wr_u16_raw(s, 0u16)
+        return CT_EINVAL
+    }
+    let _ = ct_case_u16(s, upper)
+    0i32
+}
+
+pub fn ct_strlwr(s: u64) -> u64 needs { port_guest_mem.GuestMemSys } { ct_case_u8(s, false) }
+pub fn ct_strupr(s: u64) -> u64 needs { port_guest_mem.GuestMemSys } { ct_case_u8(s, true) }
+pub fn ct_strlwr_s(s: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_case_checked_u8(s, len, false) }
+pub fn ct_strupr_s(s: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_case_checked_u8(s, len, true) }
+pub fn ct_wcslwr(s: u64) -> u64 needs { port_guest_mem.GuestMemSys } { ct_case_u16(s, false) }
+pub fn ct_wcsupr(s: u64) -> u64 needs { port_guest_mem.GuestMemSys } { ct_case_u16(s, true) }
+pub fn ct_wcslwr_s(s: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_case_checked_u16(s, len, false) }
+pub fn ct_wcsupr_s(s: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys } { ct_case_checked_u16(s, len, true) }
+
+priv fn ct_copy_checked(
+    dst: u64,
+    len: u64,
+    src: u64,
+    count_opt: Option<u64>,
+    append: bool,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let stride = if wide { 2u64 } else { 1u64 }
+    let is_zero_count = match count_opt {
+        .Some(0u64) => true
+        _ => false
+    }
+    if !append && is_zero_count {
+        if dst != 0u64 && len != 0u64 {
+            if wide { wr_u16_raw(dst, 0u16) } else { wr_u8_raw(dst, 0u8) }
+        }
+        return 0i32
+    }
+    if dst == 0u64 || len == 0u64 { return CT_EINVAL }
+    if is_zero_count { return 0i32 }
+    if src == 0u64 {
+        if wide { wr_u16_raw(dst, 0u16) } else { wr_u8_raw(dst, 0u8) }
+        return CT_EINVAL
+    }
+    let start: u64 = 0u64
+    if append {
+        let found: Option<u64> = .None
+        for i in 0u64..len {
+            let v = if wide { rd_u16_raw(dst + i * 2u64) } else { rd_u8_raw(dst + i).to_u16() }
+            if v == 0u16 {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else {
+            if wide { wr_u16_raw(dst, 0u16) } else { wr_u8_raw(dst, 0u8) }
+            return if count_opt.is_some() { CT_EINVAL } else { CT_ERANGE }
+        }
+        start = idx
+    }
+    let avail = len - start
+    let out = dst + start * stride
+    let limit = match count_opt {
+        .None => avail
+        .Some(n) => {
+            if !append || n == std.u64.MAX { min_u64(n, avail - 1u64) } else { min_u64(n, avail) }
+        }
+    }
+    for i in 0u64..limit {
+        let c = if wide { rd_u16_raw(src + i * 2u64) } else { rd_u8_raw(src + i).to_u16() }
+        if wide { wr_u16_raw(out + i * 2u64, c) } else { wr_u8_raw(out + i, c.to_u8()) }
+        if c == 0u16 { return 0i32 }
+    }
+    let is_trunc = match count_opt {
+        .Some(v) => v == std.u64.MAX
+        .None => false
+    }
+    if is_trunc {
+        if wide { wr_u16_raw(out + limit * 2u64, 0u16) } else { wr_u8_raw(out + limit, 0u8) }
+        return CT_STRUNCATE
+    }
+    let eq_limit = match count_opt {
+        .Some(v) => v == limit
+        .None => false
+    }
+    if limit < avail && eq_limit {
+        if wide { wr_u16_raw(out + limit * 2u64, 0u16) } else { wr_u8_raw(out + limit, 0u8) }
+        return 0i32
+    }
+    if wide { wr_u16_raw(dst, 0u16) } else { wr_u8_raw(dst, 0u8) }
+    CT_ERANGE
+}
+
+pub fn ct_strcpy_s(dst: u64, len: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ct_copy_checked(dst, len, src, .None, false, false)
+}
+pub fn ct_strcat_s(dst: u64, len: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ct_copy_checked(dst, len, src, .None, true, false)
+}
+pub fn ct_strncpy_s(dst: u64, len: u64, src: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ct_copy_checked(dst, len, src, .Some(n), false, false)
+}
+pub fn ct_strncat_s(dst: u64, len: u64, src: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ct_copy_checked(dst, len, src, .Some(n), true, false)
+}
+pub fn ct_wcscpy_s(dst: u64, len: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ct_copy_checked(dst, len, src, .None, false, true)
+}
+pub fn ct_wcscat_s(dst: u64, len: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ct_copy_checked(dst, len, src, .None, true, true)
+}
+pub fn ct_wcsncpy_s(dst: u64, len: u64, src: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ct_copy_checked(dst, len, src, .Some(n), false, true)
+}
+pub fn ct_wcsncat_s(dst: u64, len: u64, src: u64, n: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    ct_copy_checked(dst, len, src, .Some(n), true, true)
+}
+
+pub fn ct_strtok_s(s: u64, delim: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if delim == 0u64 || ctx == 0u64 { return 0u64 }
+    let cur = if s != 0u64 { s } else { rd_u64_raw(ctx) }
+    if cur == 0u64 { return 0u64 }
+    while true {
+        let b = rd_u8_raw(cur)
+        if b == 0u8 {
+            wr_u64_raw(ctx, cur)
+            return 0u64
+        }
+        if !ct_in_u8_set(b, delim) { break }
+        cur += 1u64
+    }
+    let tok = cur
+    while true {
+        let b = rd_u8_raw(cur)
+        if b == 0u8 {
+            wr_u64_raw(ctx, cur)
+            return tok
+        }
+        if ct_in_u8_set(b, delim) {
+            wr_u8_raw(cur, 0u8)
+            wr_u64_raw(ctx, cur + 1u64)
+            return tok
+        }
+        cur += 1u64
+    }
+    tok
+}
+
+pub fn ct_wcstok_s(s: u64, delim: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if delim == 0u64 || ctx == 0u64 { return 0u64 }
+    let cur = if s != 0u64 { s } else { rd_u64_raw(ctx) }
+    if cur == 0u64 { return 0u64 }
+    while true {
+        let u = rd_u16_raw(cur)
+        if u == 0u16 {
+            wr_u64_raw(ctx, cur)
+            return 0u64
+        }
+        if !ct_in_u16_set(u, delim) { break }
+        cur += 2u64
+    }
+    let tok = cur
+    while true {
+        let u = rd_u16_raw(cur)
+        if u == 0u16 {
+            wr_u64_raw(ctx, cur)
+            return tok
+        }
+        if ct_in_u16_set(u, delim) {
+            wr_u16_raw(cur, 0u16)
+            wr_u64_raw(ctx, cur + 2u64)
+            return tok
+        }
+        cur += 2u64
+    }
+    tok
+}
+
+pub fn ct_wcstok(mut st: NtdllBState, s: u64, delim: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if delim == 0u64 { return 0u64 }
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let cur = if s != 0u64 { s } else { st.wcstok_state.lookup(tid) ?? 0u64 }
+    if cur == 0u64 { return 0u64 }
+    while true {
+        let u = rd_u16_raw(cur)
+        if u == 0u16 {
+            st.wcstok_state.insert(tid, 0u64)
+            return 0u64
+        }
+        if !ct_in_u16_set(u, delim) { break }
+        cur += 2u64
+    }
+    let tok = cur
+    while true {
+        let u = rd_u16_raw(cur)
+        if u == 0u16 {
+            st.wcstok_state.insert(tid, cur)
+            return tok
+        }
+        if ct_in_u16_set(u, delim) {
+            wr_u16_raw(cur, 0u16)
+            st.wcstok_state.insert(tid, cur + 2u64)
+            return tok
+        }
+        cur += 2u64
+    }
+    tok
+}

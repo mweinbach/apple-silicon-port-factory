@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Win64 ABI dispatch for all `351` canonical `win32_ntdll_b` exports
+// (plus `16` shared-VA `Zw*` aliases), split into four sub-dispatchers
+// (`100`, `100`, `100`, `51` arms — all well below the `128`-arm limit).
+// None of the `351` exports accept or return floating-point XMM arguments.
+
+namespace win32_ntdll_b
+
+priv fn dispatch_band_0(
+    mut st: NtdllBState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    match id {
+        0u64 => .Some(ret_i32(csr_client_call_server(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64)))) // CsrClientCallServer
+        1u64 => .Some(ret_i32(dbg_print(mut st, a))) // DbgPrint
+        2u64 => .Some(ret_i32(dbg_print_ex(mut st, a))) // DbgPrintEx
+        3u64 => .Some(ret_i32(ldr_add_dll_directory(a.rcx, a.rdx))) // LdrAddDllDirectory
+        4u64 => .Some(ret_i32(ldr_add_ref_dll(a.u32(0u64), a.rdx))) // LdrAddRefDll
+        5u64 => .Some(ret_i32(ldr_find_entry_for_address(a.rcx, a.rdx))) // LdrFindEntryForAddress
+        6u64 => .Some(ret_i32(ldr_get_dll_directory(a.rcx))) // LdrGetDllDirectory
+        7u64 => .Some(ret_i32(ldr_get_dll_full_name(a.rcx, a.rdx))) // LdrGetDllFullName
+        8u64 => .Some(ret_i32(ldr_get_dll_handle_ex(a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64)))) // LdrGetDllHandleEx
+        9u64 => .Some(ret_i32(ldr_get_dll_path(mut st, a.rcx, a.u32(1u64), a.r8, a.r9))) // LdrGetDllPath
+        10u64 => .Some(ret_i32(ldr_remove_dll_directory(a.rcx))) // LdrRemoveDllDirectory
+        11u64 => .Some(ret_i32(ldr_set_default_dll_directories(a.u32(0u64)))) // LdrSetDefaultDllDirectories
+        12u64 => .Some(ret_i32(ldr_set_dll_directory(a.rcx))) // LdrSetDllDirectory
+        13u64 => { // LdrShutdownProcess
+            ldr_shutdown_process(mut st)
+            .Some(0u64)
+        }
+        14u64 => { // LdrShutdownThread
+            ldr_shutdown_thread(st)
+            .Some(0u64)
+        }
+        15u64 => .Some(ret_i32(ldr_verify_image_matches_checksum(mut st, a.rcx, a.rdx, a.r8, a.r9))) // LdrVerifyImageMatchesChecksum
+        16u64 => .Some(ret_i32(nt_convert_between_auxiliary_counter_and_performance_counter(a.u32(0u64), a.rdx, a.r8, a.r9))) // NtConvertBetweenAuxiliaryCounterAndPerformanceCounter
+        17u64 => .Some(ret_i32(nt_create_paging_file(a.rcx, a.rdx, a.r8, a.r9))) // NtCreatePagingFile
+        18u64 => .Some(ret_i32(nt_display_string(a.rcx))) // NtDisplayString
+        19u64 => .Some(ret_i32(nt_load_driver(a.rcx))) // NtLoadDriver
+        20u64 => .Some(ret_i32(nt_power_information(a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.u32(4u64)))) // NtPowerInformation
+        21u64 => .Some(ret_i32(nt_query_system_environment_value(a.rcx, a.rdx, a.u32(2u64), a.r9))) // NtQuerySystemEnvironmentValue
+        22u64 => .Some(ret_i32(nt_query_system_environment_value_ex(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)))) // NtQuerySystemEnvironmentValueEx
+        23u64 => .Some(ret_i32(nt_raise_hard_error(a.i32(0u64), a.u32(1u64), a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64)))) // NtRaiseHardError
+        24u64 => .Some(ret_i32(nt_resume_thread(a.rcx, a.rdx))) // NtResumeThread
+        25u64 => .Some(ret_i32(nt_set_debug_filter_state(mut st, a.u32(0u64), a.u32(1u64), a.u8(2u64)))) // NtSetDebugFilterState
+        26u64 => .Some(ret_i32(nt_set_system_information(a.u32(0u64), a.rdx, a.u32(2u64)))) // NtSetSystemInformation
+        27u64 => .Some(ret_i32(nt_set_system_time(a.rcx, a.rdx))) // NtSetSystemTime
+        28u64 => .Some(ret_i32(nt_set_thread_execution_state(a.u32(0u64), a.rdx))) // NtSetThreadExecutionState
+        29u64 => .Some(ret_i32(nt_suspend_thread(a.rcx, a.rdx))) // NtSuspendThread
+        30u64 => .Some(ret_i32(nt_trace_control(a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64)))) // NtTraceControl
+        31u64 => .Some(ret_i32(nt_unload_driver(a.rcx))) // NtUnloadDriver
+        32u64 => .Some(ret_i32(rtl_absolute_to_self_relative_sd(a.rcx, a.rdx, a.r8))) // RtlAbsoluteToSelfRelativeSD
+        33u64 => .Some(ret_u8(rtl_acquire_resource_exclusive(st, a.rcx, a.u8(1u64)))) // RtlAcquireResourceExclusive
+        34u64 => .Some(ret_u8(rtl_acquire_resource_shared(st, a.rcx, a.u8(1u64)))) // RtlAcquireResourceShared
+        35u64 => .Some(ret_i32(rtl_activate_activation_context(mut st, a.u32(0u64), a.rdx, a.r8))) // RtlActivateActivationContext
+        36u64 => .Some(ret_i32(rtl_activate_activation_context_ex(mut st, a.u32(0u64), a.rdx, a.r8, a.r9))) // RtlActivateActivationContextEx
+        37u64 => .Some(rtl_activate_activation_context_unsafe_fast(mut st, a.rcx, a.rdx)) // RtlActivateActivationContextUnsafeFast
+        38u64 => .Some(ret_i32(rtl_add_atom_to_atom_table(mut st, a.rcx, a.rdx, a.r8))) // RtlAddAtomToAtomTable
+        39u64 => { // RtlAddRefActivationContext
+            rtl_add_ref_activation_context(mut st, a.rcx)
+            .Some(0u64)
+        }
+        40u64 => .Some(ret_u16(rtl_ansi_char_to_unicode_char(a.rcx))) // RtlAnsiCharToUnicodeChar
+        41u64 => .Some(ret_u32(rtl_ansi_string_to_unicode_size(a.rcx))) // RtlAnsiStringToUnicodeSize
+        42u64 => .Some(ret_i32(rtl_ansi_string_to_unicode_string(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlAnsiStringToUnicodeString
+        43u64 => .Some(ret_i32(rtl_append_asciiz_to_string(a.rcx, a.rdx))) // RtlAppendAsciizToString
+        44u64 => .Some(ret_i32(rtl_append_string_to_string(a.rcx, a.rdx))) // RtlAppendStringToString
+        45u64 => .Some(ret_i32(rtl_append_unicode_string_to_string(a.rcx, a.rdx))) // RtlAppendUnicodeStringToString
+        46u64 => .Some(ret_i32(rtl_append_unicode_to_string(a.rcx, a.rdx))) // RtlAppendUnicodeToString
+        47u64 => .Some(ret_i32(rtl_close_property_set(mut st, a.rcx))) // RtlClosePropertySet
+        48u64 => .Some(ret_i32(rtl_compare_string(a.rcx, a.rdx, a.u8(2u64)))) // RtlCompareString
+        49u64 => .Some(ret_i32(rtl_compare_unicode_strings(a.rcx, a.rdx, a.r8, a.r9, a.u8(4u64)))) // RtlCompareUnicodeStrings
+        50u64 => { // RtlConvertExclusiveToShared
+            rtl_convert_exclusive_to_shared(st, a.rcx)
+            .Some(0u64)
+        }
+        51u64 => { // RtlConvertSharedToExclusive
+            rtl_convert_shared_to_exclusive(st, a.rcx)
+            .Some(0u64)
+        }
+        52u64 => .Some(ret_i32(rtl_convert_to_auto_inherit_security_object(a.rcx, a.rdx, a.r8, a.r9, a.u8(4u64), a.arg(5u64)))) // RtlConvertToAutoInheritSecurityObject
+        53u64 => .Some(ret_i32(rtl_copy_security_descriptor(mut st, a.rcx, a.rdx))) // RtlCopySecurityDescriptor
+        54u64 => .Some(ret_i32(rtl_copy_sid_and_attributes_array(a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))) // RtlCopySidAndAttributesArray
+        55u64 => { // RtlCopyString
+            rtl_copy_string(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        56u64 => .Some(ret_i32(rtl_create_activation_context(mut st, a.rcx, a.rdx))) // RtlCreateActivationContext
+        57u64 => .Some(ret_i32(rtl_create_atom_table(mut st, a.u32(0u64), a.rdx))) // RtlCreateAtomTable
+        58u64 => .Some(ret_i32(rtl_create_property_set(mut st, a.rcx, a.u16(1u64), a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64)))) // RtlCreatePropertySet
+        59u64 => .Some(ret_i32(rtl_create_security_descriptor(a.rcx, a.u32(1u64)))) // RtlCreateSecurityDescriptor
+        60u64 => .Some(ret_i32(rtl_create_service_sid(a.rcx, a.rdx, a.r8))) // RtlCreateServiceSid
+        61u64 => .Some(ret_u8(rtl_create_unicode_string(mut st, a.rcx, a.rdx))) // RtlCreateUnicodeString
+        62u64 => .Some(ret_u8(rtl_create_unicode_string_from_asciiz(mut st, a.rcx, a.rdx))) // RtlCreateUnicodeStringFromAsciiz
+        63u64 => { // RtlDeactivateActivationContext
+            rtl_deactivate_activation_context(mut st, a.u32(0u64), a.rdx)
+            .Some(0u64)
+        }
+        64u64 => { // RtlDeactivateActivationContextUnsafeFast
+            rtl_deactivate_activation_context_unsafe_fast(mut st, a.rcx)
+            .Some(0u64)
+        }
+        65u64 => .Some(ret_i32(rtl_debug_print_times(st))) // RtlDebugPrintTimes
+        66u64 => .Some(rtl_decode_pointer(mut st, a.rcx, false)) // RtlDecodePointer
+        67u64 => .Some(rtl_decode_pointer(mut st, a.rcx, true)) // RtlDecodeSystemPointer
+        68u64 => .Some(ret_i32(rtl_delete_atom_from_atom_table(mut st, a.rcx, a.u32(1u64)))) // RtlDeleteAtomFromAtomTable
+        69u64 => .Some(ret_u8(rtl_delete_element_generic_table_avl(a.rcx, a.rdx))) // RtlDeleteElementGenericTableAvl
+        70u64 => .Some(ret_i32(rtl_delete_owners_ranges(mut st, a.rcx, a.rdx))) // RtlDeleteOwnersRanges
+        71u64 => .Some(ret_i32(rtl_delete_range(mut st, a.rcx, a.rdx, a.r8, a.r9))) // RtlDeleteRange
+        72u64 => { // RtlDeleteResource
+            rtl_delete_resource(mut st, a.rcx)
+            .Some(0u64)
+        }
+        73u64 => .Some(ret_i32(rtl_delete_security_object(a.rcx))) // RtlDeleteSecurityObject
+        74u64 => .Some(ret_i32(rtl_derive_capability_sids_from_name(a.rcx, a.rdx, a.r8))) // RtlDeriveCapabilitySidsFromName
+        75u64 => .Some(ret_i32(rtl_destroy_atom_table(mut st, a.rcx))) // RtlDestroyAtomTable
+        76u64 => .Some(ret_u32(rtl_determine_dos_path_name_type_u(a.rcx))) // RtlDetermineDosPathNameType_U
+        77u64 => .Some(ret_u8(rtl_does_file_exists_u(a.rcx))) // RtlDoesFileExists_U
+        78u64 => .Some(ret_u8(rtl_dos_path_name_to_nt_path_name_u(mut st, a.rcx, a.rdx, a.r8, a.r9))) // RtlDosPathNameToNtPathName_U
+        79u64 => .Some(ret_i32(rtl_dos_path_name_to_nt_path_name_u_with_status(mut st, a.rcx, a.rdx, a.r8, a.r9))) // RtlDosPathNameToNtPathName_U_WithStatus
+        80u64 => .Some(ret_u8(rtl_dos_path_name_to_relative_nt_path_name_u(mut st, a.rcx, a.rdx, a.r8, a.r9))) // RtlDosPathNameToRelativeNtPathName_U
+        81u64 => .Some(ret_i32(rtl_dos_path_name_to_relative_nt_path_name_u_with_status(mut st, a.rcx, a.rdx, a.r8, a.r9))) // RtlDosPathNameToRelativeNtPathName_U_WithStatus
+        82u64 => .Some(ret_u32(rtl_dos_search_path_u(a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64)))) // RtlDosSearchPath_U
+        83u64 => .Some(ret_u16(rtl_downcase_unicode_char(a.u16(0u64)))) // RtlDowncaseUnicodeChar
+        84u64 => .Some(ret_i32(rtl_downcase_unicode_string(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlDowncaseUnicodeString
+        85u64 => { // RtlDumpResource
+            rtl_dump_resource(st, a.rcx)
+            .Some(0u64)
+        }
+        86u64 => .Some(ret_i32(rtl_duplicate_unicode_string(mut st, a.u32(0u64), a.rdx, a.r8))) // RtlDuplicateUnicodeString
+        87u64 => .Some(ret_i32(rtl_empty_atom_table(mut st, a.rcx, a.u8(1u64)))) // RtlEmptyAtomTable
+        88u64 => .Some(rtl_encode_pointer(mut st, a.rcx, false)) // RtlEncodePointer
+        89u64 => .Some(rtl_encode_pointer(mut st, a.rcx, true)) // RtlEncodeSystemPointer
+        90u64 => .Some(rtl_enumerate_generic_table_without_splaying_avl(a.rcx, a.rdx)) // RtlEnumerateGenericTableWithoutSplayingAvl
+        91u64 => .Some(ret_i32(rtl_enumerate_properties(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // RtlEnumerateProperties
+        92u64 => .Some(ret_i32(rtl_equal_computer_name(mut st, a.rcx, a.rdx))) // RtlEqualComputerName
+        93u64 => .Some(ret_i32(rtl_equal_computer_name(mut st, a.rcx, a.rdx))) // RtlEqualDomainName
+        94u64 => .Some(ret_u8(rtl_equal_string(a.rcx, a.rdx, a.u8(2u64)))) // RtlEqualString
+        95u64 => { // RtlEraseUnicodeString
+            rtl_erase_unicode_string(a.rcx)
+            .Some(0u64)
+        }
+        96u64 => { // RtlExitUserProcess
+            rtl_exit_user_process(mut st, a.u32(0u64))
+            .Some(0u64)
+        }
+        97u64 => { // RtlExitUserThread
+            rtl_exit_user_thread(mut st, a.u32(0u64))
+            .Some(0u64)
+        }
+        98u64 => .Some(ret_i32(rtl_find_activation_context_section_guid(mut st, a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.arg(4u64)))) // RtlFindActivationContextSectionGuid
+        99u64 => .Some(ret_i32(rtl_find_activation_context_section_string(mut st, a.u32(0u64), a.rdx, a.u32(2u64), a.r9, a.arg(4u64)))) // RtlFindActivationContextSectionString
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_1(
+    mut st: NtdllBState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    match id {
+        100u64 => .Some(ret_i32(rtl_find_char_in_unicode_string(a.u32(0u64), a.rdx, a.r8, a.r9))) // RtlFindCharInUnicodeString
+        101u64 => .Some(ret_i32(rtl_find_range(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.u32(4u64), a.u32(5u64), a.u8(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64)))) // RtlFindRange
+        102u64 => .Some(ret_i32(rtl_fls_alloc(a.rcx, a.rdx))) // RtlFlsAlloc
+        103u64 => .Some(ret_i32(rtl_fls_free(a.u32(0u64)))) // RtlFlsFree
+        104u64 => .Some(ret_i32(rtl_fls_get_value(a.u32(0u64), a.rdx))) // RtlFlsGetValue
+        105u64 => .Some(ret_i32(rtl_fls_set_value(a.u32(0u64), a.rdx))) // RtlFlsSetValue
+        106u64 => .Some(ret_i32(rtl_flush_property_set(mut st, a.rcx))) // RtlFlushPropertySet
+        107u64 => { // RtlFreeActivationContextStack
+            rtl_free_activation_context_stack(mut st, a.rcx)
+            .Some(0u64)
+        }
+        108u64 => { // RtlFreeAnsiString
+            rtl_free_ansi_string(mut st, a.rcx)
+            .Some(0u64)
+        }
+        109u64 => { // RtlFreeOemString
+            rtl_free_oem_string(mut st, a.rcx)
+            .Some(0u64)
+        }
+        110u64 => { // RtlFreeThreadActivationContextStack
+            rtl_free_thread_activation_context_stack(mut st)
+            .Some(0u64)
+        }
+        111u64 => .Some(ret_i32(rtl_guid_from_string(a.rcx, a.rdx))) // RtlGUIDFromString
+        112u64 => .Some(ret_i32(rtl_get_active_activation_context(mut st, a.rcx))) // RtlGetActiveActivationContext
+        113u64 => { // RtlGetCallersAddress
+            rtl_get_callers_address(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        114u64 => .Some(ret_i32(rtl_get_control_security_descriptor(a.rcx, a.rdx, a.r8))) // RtlGetControlSecurityDescriptor
+        115u64 => .Some(ret_u32(rtl_get_current_directory_u(a.u32(0u64), a.rdx))) // RtlGetCurrentDirectory_U
+        116u64 => { // RtlGetCurrentProcessorNumberEx
+            rtl_get_current_processor_number_ex(a.rcx)
+            .Some(0u64)
+        }
+        117u64 => .Some(ret_i32(rtl_get_dacl_security_descriptor(a.rcx, a.rdx, a.r8, a.r9))) // RtlGetDaclSecurityDescriptor
+        118u64 => { // RtlGetDeviceFamilyInfoEnum
+            rtl_get_device_family_info_enum(a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        119u64 => .Some(ret_i32(rtl_get_exe_path(mut st, a.rcx, a.rdx))) // RtlGetExePath
+        120u64 => .Some(rtl_get_frame()) // RtlGetFrame
+        121u64 => .Some(ret_u32(rtl_get_full_path_name_u(a.rcx, a.u32(1u64), a.r8, a.r9))) // RtlGetFullPathName_U
+        122u64 => .Some(ret_u32(rtl_get_full_path_name_u_ex(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64)))) // RtlGetFullPathName_UEx
+        123u64 => .Some(ret_i32(rtl_get_group_security_descriptor(a.rcx, a.rdx, a.r8))) // RtlGetGroupSecurityDescriptor
+        124u64 => .Some(ret_i32(rtl_get_last_nt_status())) // RtlGetLastNtStatus
+        125u64 => .Some(ret_u32(rtl_get_longest_nt_path_length())) // RtlGetLongestNtPathLength
+        126u64 => .Some(ret_u32(rtl_get_nt_global_flags())) // RtlGetNtGlobalFlags
+        127u64 => .Some(ret_u8(rtl_get_nt_product_type(a.rcx))) // RtlGetNtProductType
+        128u64 => .Some(ret_i32(rtl_get_owner_security_descriptor(a.rcx, a.rdx, a.r8))) // RtlGetOwnerSecurityDescriptor
+        129u64 => .Some(ret_u32(rtl_get_process_heaps(a.u32(0u64), a.rdx))) // RtlGetProcessHeaps
+        130u64 => .Some(ret_u8(rtl_get_product_info(a.u32(0u64), a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64)))) // RtlGetProductInfo
+        131u64 => .Some(ret_i32(rtl_get_sacl_security_descriptor(a.rcx, a.rdx, a.r8, a.r9))) // RtlGetSaclSecurityDescriptor
+        132u64 => .Some(ret_i32(rtl_get_search_path(mut st, a.rcx))) // RtlGetSearchPath
+        133u64 => .Some(ret_u32(rtl_get_thread_error_mode())) // RtlGetThreadErrorMode
+        134u64 => .Some(rtl_get_unload_event_trace(mut st)) // RtlGetUnloadEventTrace
+        135u64 => { // RtlGetUnloadEventTraceEx
+            rtl_get_unload_event_trace_ex(mut st, a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        136u64 => .Some(ret_i32(rtl_hash_unicode_string(a.rcx, a.u8(1u64), a.u32(2u64), a.r9))) // RtlHashUnicodeString
+        137u64 => .Some(ret_i32(rtl_init_ansi_string_ex(a.rcx, a.rdx))) // RtlInitAnsiStringEx
+        138u64 => { // RtlInitString
+            rtl_init_string(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        139u64 => { // RtlInitializeGenericTableAvl
+            rtl_initialize_generic_table_avl(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+            .Some(0u64)
+        }
+        140u64 => { // RtlInitializeResource
+            rtl_initialize_resource(mut st, a.rcx)
+            .Some(0u64)
+        }
+        141u64 => .Some(rtl_insert_element_generic_table_avl(a.rcx, a.rdx, a.u32(2u64), a.r9)) // RtlInsertElementGenericTableAvl
+        142u64 => .Some(ret_u8(rtl_is_activation_context_active(st, a.rcx))) // RtlIsActivationContextActive
+        143u64 => .Some(ret_u8(rtl_is_current_process(a.rcx))) // RtlIsCurrentProcess
+        144u64 => .Some(ret_u8(rtl_is_current_thread(a.rcx))) // RtlIsCurrentThread
+        145u64 => .Some(ret_u32(rtl_is_dos_device_name_u(a.rcx))) // RtlIsDosDeviceName_U
+        146u64 => .Some(ret_u8(rtl_is_name_legal_dos8dot3(mut st, a.rcx, a.rdx, a.r8))) // RtlIsNameLegalDOS8Dot3
+        147u64 => .Some(ret_u8(rtl_is_text_unicode(a.rcx, a.i32(1u64), a.r8))) // RtlIsTextUnicode
+        148u64 => .Some(ret_u32(rtl_length_security_descriptor(a.rcx))) // RtlLengthSecurityDescriptor
+        149u64 => .Some(ret_i32(rtl_lookup_atom_in_atom_table(mut st, a.rcx, a.rdx, a.r8))) // RtlLookupAtomInAtomTable
+        150u64 => .Some(rtl_lookup_element_generic_table_avl(a.rcx, a.rdx)) // RtlLookupElementGenericTableAvl
+        151u64 => .Some(ret_i32(rtl_make_self_relative_sd(a.rcx, a.rdx, a.r8))) // RtlMakeSelfRelativeSD
+        152u64 => .Some(ret_i32(rtl_multi_byte_to_unicode_n(a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64)))) // RtlMultiByteToUnicodeN
+        153u64 => .Some(ret_i32(rtl_multi_byte_to_unicode_size(a.rcx, a.rdx, a.u32(2u64)))) // RtlMultiByteToUnicodeSize
+        154u64 => .Some(ret_i32(rtl_new_instance_security_object(a.u8(0u64), a.u8(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u8(7u64), a.arg(8u64), a.arg(9u64)))) // RtlNewInstanceSecurityObject
+        155u64 => .Some(ret_i32(rtl_new_security_object(a.rcx, a.rdx, a.r8, a.u8(3u64), a.arg(4u64), a.arg(5u64)))) // RtlNewSecurityObject
+        156u64 => .Some(ret_i32(rtl_new_security_object_ex(a.rcx, a.rdx, a.r8, a.r9, a.u8(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64)))) // RtlNewSecurityObjectEx
+        157u64 => .Some(ret_i32(rtl_new_security_object_with_multiple_inheritance(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.u8(5u64), a.u32(6u64), a.arg(7u64), a.arg(8u64)))) // RtlNewSecurityObjectWithMultipleInheritance
+        158u64 => .Some(ret_u32(rtl_number_generic_table_elements_avl(a.rcx))) // RtlNumberGenericTableElementsAvl
+        159u64 => .Some(ret_u32(rtl_oem_string_to_unicode_size(a.rcx))) // RtlOemStringToUnicodeSize
+        160u64 => .Some(ret_i32(rtl_oem_string_to_unicode_string(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlOemStringToUnicodeString
+        161u64 => .Some(ret_i32(rtl_oem_to_unicode_n(a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64)))) // RtlOemToUnicodeN
+        162u64 => { // RtlOpenCrossProcessEmulatorWorkConnection
+            rtl_open_cross_process_emulator_work_connection(a.rcx, a.rdx, a.r8)
+            .Some(0u64)
+        }
+        163u64 => .Some(ret_i32(rtl_pin_atom_in_atom_table(a.rcx, a.u32(1u64)))) // RtlPinAtomInAtomTable
+        164u64 => { // RtlPopFrame
+            rtl_pop_frame(a.rcx)
+            .Some(0u64)
+        }
+        165u64 => .Some(ret_u8(rtl_prefix_string(a.rcx, a.rdx, a.u8(2u64)))) // RtlPrefixString
+        166u64 => .Some(ret_u8(rtl_prefix_unicode_string(a.rcx, a.rdx, a.u8(2u64)))) // RtlPrefixUnicodeString
+        167u64 => { // RtlProcessFlsData
+            rtl_process_fls_data(st, a.rcx, a.u32(1u64))
+            .Some(0u64)
+        }
+        168u64 => { // RtlPushFrame
+            rtl_push_frame(a.rcx)
+            .Some(0u64)
+        }
+        169u64 => .Some(ret_i32(rtl_query_activation_context_application_settings(st, a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))) // RtlQueryActivationContextApplicationSettings
+        170u64 => .Some(ret_i32(rtl_query_atom_in_atom_table(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // RtlQueryAtomInAtomTable
+        171u64 => .Some(ret_i32(rtl_query_information_activation_context(mut st, a.u32(0u64), a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)))) // RtlQueryInformationActivationContext
+        172u64 => .Some(ret_i32(rtl_query_information_active_activation_context(mut st, a.u32(0u64), a.rdx, a.r8, a.r9))) // RtlQueryInformationActiveActivationContext
+        173u64 => .Some(ret_i32(rtl_query_package_identity(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64)))) // RtlQueryPackageIdentity
+        174u64 => .Some(ret_u8(rtl_query_process_placeholder_compatibility_mode())) // RtlQueryProcessPlaceholderCompatibilityMode
+        175u64 => .Some(ret_i32(rtl_query_properties(mut st, a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))) // RtlQueryProperties
+        176u64 => .Some(ret_i32(rtl_query_property_names(mut st, a.rcx, a.u32(1u64), a.r8, a.r9))) // RtlQueryPropertyNames
+        177u64 => .Some(ret_i32(rtl_query_property_set(mut st, a.rcx, a.rdx))) // RtlQueryPropertySet
+        178u64 => .Some(ret_i32(rtl_query_security_object(a.rcx, a.u32(1u64), a.r8, a.u32(3u64), a.arg(4u64)))) // RtlQuerySecurityObject
+        179u64 => { // RtlRbInsertNodeEx
+            rtl_rb_insert_node_ex(a.rcx, a.rdx, a.u8(2u64), a.r9)
+            .Some(0u64)
+        }
+        180u64 => { // RtlRbRemoveNode
+            rtl_rb_remove_node(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        181u64 => { // RtlReleaseActivationContext
+            rtl_release_activation_context(mut st, a.rcx)
+            .Some(0u64)
+        }
+        182u64 => { // RtlReleasePath
+            rtl_release_path(mut st, a.rcx)
+            .Some(0u64)
+        }
+        183u64 => { // RtlReleaseRelativeName
+            rtl_release_relative_name(a.rcx)
+            .Some(0u64)
+        }
+        184u64 => { // RtlReleaseResource
+            rtl_release_resource(st, a.rcx)
+            .Some(0u64)
+        }
+        185u64 => { // RtlRestoreLastWin32Error
+            rtl_restore_last_win32_error(a.u32(0u64))
+            .Some(0u64)
+        }
+        186u64 => .Some(ret_i32(rtl_self_relative_to_absolute_sd(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64)))) // RtlSelfRelativeToAbsoluteSD
+        187u64 => .Some(ret_i32(rtl_set_control_security_descriptor(a.rcx, a.u16(1u64), a.u16(2u64)))) // RtlSetControlSecurityDescriptor
+        188u64 => .Some(ret_i32(rtl_set_current_directory_u(a.rcx))) // RtlSetCurrentDirectory_U
+        189u64 => .Some(ret_i32(rtl_set_dacl_security_descriptor(a.rcx, a.u8(1u64), a.r8, a.u8(3u64)))) // RtlSetDaclSecurityDescriptor
+        190u64 => .Some(ret_i32(rtl_set_group_security_descriptor(a.rcx, a.rdx, a.u8(2u64)))) // RtlSetGroupSecurityDescriptor
+        191u64 => .Some(ret_i32(rtl_set_owner_security_descriptor(a.rcx, a.rdx, a.u8(2u64)))) // RtlSetOwnerSecurityDescriptor
+        192u64 => .Some(ret_i32(rtl_set_properties(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))) // RtlSetProperties
+        193u64 => .Some(ret_i32(rtl_set_property_names(mut st, a.rcx, a.u32(1u64), a.r8, a.r9))) // RtlSetPropertyNames
+        194u64 => .Some(ret_i32(rtl_set_property_set_class_id(mut st, a.rcx, a.rdx))) // RtlSetPropertySetClassId
+        195u64 => .Some(ret_i32(rtl_set_sacl_security_descriptor(a.rcx, a.u8(1u64), a.r8, a.u8(3u64)))) // RtlSetSaclSecurityDescriptor
+        196u64 => .Some(ret_i32(rtl_set_search_path_mode(a.u32(0u64)))) // RtlSetSearchPathMode
+        197u64 => .Some(ret_i32(rtl_set_security_object(a.u32(0u64), a.rdx, a.r8, a.r9, a.arg(4u64)))) // RtlSetSecurityObject
+        198u64 => .Some(ret_i32(rtl_set_thread_error_mode(a.u32(0u64), a.rdx))) // RtlSetThreadErrorMode
+        199u64 => .Some(ret_i32(rtl_string_from_guid(mut st, a.rcx, a.rdx))) // RtlStringFromGUID
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_2(
+    mut st: NtdllBState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    match id {
+        200u64 => .Some(ret_i32(rtl_utf8_to_unicode_n(a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64)))) // RtlUTF8ToUnicodeN
+        201u64 => .Some(ret_u32(rtl_unicode_string_to_ansi_size(a.rcx))) // RtlUnicodeStringToAnsiSize
+        202u64 => .Some(ret_i32(rtl_unicode_string_to_ansi_string(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlUnicodeStringToAnsiString
+        203u64 => .Some(ret_u32(rtl_unicode_string_to_oem_size(a.rcx))) // RtlUnicodeStringToOemSize
+        204u64 => .Some(ret_i32(rtl_unicode_string_to_oem_string(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlUnicodeStringToOemString
+        205u64 => .Some(ret_i32(rtl_unicode_to_multi_byte_n(a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64)))) // RtlUnicodeToMultiByteN
+        206u64 => .Some(ret_i32(rtl_unicode_to_multi_byte_size(a.rcx, a.rdx, a.u32(2u64)))) // RtlUnicodeToMultiByteSize
+        207u64 => .Some(ret_i32(rtl_unicode_to_oem_n(a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64)))) // RtlUnicodeToOemN
+        208u64 => .Some(ret_i32(rtl_unicode_to_utf8_n(a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64)))) // RtlUnicodeToUTF8N
+        209u64 => .Some(ret_u16(rtl_upcase_unicode_char(a.u16(0u64)))) // RtlUpcaseUnicodeChar
+        210u64 => .Some(ret_i32(rtl_upcase_unicode_string(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlUpcaseUnicodeString
+        211u64 => .Some(ret_i32(rtl_upcase_unicode_string_to_ansi_string(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlUpcaseUnicodeStringToAnsiString
+        212u64 => .Some(ret_i32(rtl_upcase_unicode_string_to_counted_oem_string(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlUpcaseUnicodeStringToCountedOemString
+        213u64 => .Some(ret_i32(rtl_upcase_unicode_string_to_oem_string(mut st, a.rcx, a.rdx, a.u8(2u64)))) // RtlUpcaseUnicodeStringToOemString
+        214u64 => .Some(ret_i32(rtl_upcase_unicode_to_multi_byte_n(a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64)))) // RtlUpcaseUnicodeToMultiByteN
+        215u64 => .Some(ret_i32(rtl_upcase_unicode_to_oem_n(a.rcx, a.u32(1u64), a.r8, a.r9, a.u32(4u64)))) // RtlUpcaseUnicodeToOemN
+        216u64 => .Some(ret_u8(rtl_upper_char(a.u8(0u64)))) // RtlUpperChar
+        217u64 => { // RtlUpperString
+            rtl_upper_string(a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        218u64 => .Some(ret_u8(rtl_valid_relative_security_descriptor(a.rcx, a.u32(1u64), a.u32(2u64)))) // RtlValidRelativeSecurityDescriptor
+        219u64 => .Some(ret_u8(rtl_valid_security_descriptor(a.rcx))) // RtlValidSecurityDescriptor
+        220u64 => .Some(ret_u32(rtl_walk_frame_chain(a.rcx, a.u32(1u64), a.u32(2u64)))) // RtlWalkFrameChain
+        221u64 => .Some(ret_i32(rtl_wow64_enable_fs_redirection(a.u8(0u64)))) // RtlWow64EnableFsRedirection
+        222u64 => .Some(ret_i32(rtl_wow64_get_current_cpu_area(a.rcx, a.rdx, a.r8))) // RtlWow64GetCurrentCpuArea
+        223u64 => .Some(ret_i32(rtl_wow64_get_thread_selector_entry(a.rcx, a.rdx, a.u32(2u64), a.r9))) // RtlWow64GetThreadSelectorEntry
+        224u64 => .Some(rtl_wow64_pop_all_cross_process_work_from_work_list(a.rcx, a.rdx)) // RtlWow64PopAllCrossProcessWorkFromWorkList
+        225u64 => .Some(rtl_wow64_pop_cross_process_work_from_free_list(a.rcx)) // RtlWow64PopCrossProcessWorkFromFreeList
+        226u64 => .Some(ret_u8(rtl_wow64_push_cross_process_work_onto_free_list(a.rcx, a.rdx))) // RtlWow64PushCrossProcessWorkOntoFreeList
+        227u64 => .Some(ret_u8(rtl_wow64_push_cross_process_work_onto_work_list(a.rcx, a.rdx, a.r8))) // RtlWow64PushCrossProcessWorkOntoWorkList
+        228u64 => .Some(ret_u8(rtl_wow64_request_cross_process_heavy_flush(a.rcx))) // RtlWow64RequestCrossProcessHeavyFlush
+        229u64 => .Some(ret_i32(rtl_wow64_set_thread_context(a.rcx, a.rdx))) // RtlWow64SetThreadContext
+        230u64 => .Some(ret_i32(rtl_wow64_suspend_thread(a.rcx, a.rdx))) // RtlWow64SuspendThread
+        231u64 => .Some(ret_i32(rtl_zombify_activation_context(mut st, a.rcx))) // RtlZombifyActivationContext
+        232u64 => .Some(ret_i32(rtlp_un_wait_critical_section(a.rcx))) // RtlpUnWaitCriticalSection
+        233u64 => .Some(ret_i32(rtlp_wait_for_critical_section(st, a.rcx))) // RtlpWaitForCriticalSection
+        234u64 => .Some(ret_u32(rtl_ansi_string_to_unicode_size(a.rcx))) // RtlxAnsiStringToUnicodeSize
+        235u64 => .Some(ret_u32(rtl_oem_string_to_unicode_size(a.rcx))) // RtlxOemStringToUnicodeSize
+        236u64 => .Some(ret_u32(rtl_unicode_string_to_ansi_size(a.rcx))) // RtlxUnicodeStringToAnsiSize
+        237u64 => .Some(ret_u32(rtl_unicode_string_to_oem_size(a.rcx))) // RtlxUnicodeStringToOemSize
+        238u64 => .Some(ret_i32(ct_isascii(a.i32(0u64)))) // __isascii
+        239u64 => .Some(ret_i32(ct_iscsym(a.i32(0u64)))) // __iscsym
+        240u64 => .Some(ret_i32(ct_iscsymf(a.i32(0u64)))) // __iscsymf
+        241u64 => .Some(ret_i32(ct_toascii(a.i32(0u64)))) // __toascii
+        242u64 => .Some(ct_memccpy(a.rcx, a.rdx, a.i32(2u64), a.r9)) // _memccpy
+        243u64 => .Some(ret_i32(ct_memicmp(a.rcx, a.rdx, a.r8))) // _memicmp
+        244u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .None, a.r8, VaCursor.from_win64(a, 3u64), false))) // _snprintf
+        245u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .Some(a.r8), a.r9, VaCursor.from_win64(a, 4u64), false))) // _snprintf_s
+        246u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .None, a.r8, VaCursor.from_win64(a, 3u64), true))) // _snwprintf
+        247u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .Some(a.r8), a.r9, VaCursor.from_win64(a, 4u64), true))) // _snwprintf_s
+        248u64 => .Some(ret_i32(ct_stricmp(a.rcx, a.rdx))) // _strcmpi
+        249u64 => .Some(ret_i32(ct_stricmp(a.rcx, a.rdx))) // _stricmp
+        250u64 => .Some(ct_strlwr(a.rcx)) // _strlwr
+        251u64 => .Some(ret_i32(ct_strlwr_s(a.rcx, a.rdx))) // _strlwr_s
+        252u64 => .Some(ret_i32(ct_strnicmp(a.rcx, a.rdx, a.r8))) // _strnicmp
+        253u64 => .Some(ct_strupr(a.rcx)) // _strupr
+        254u64 => .Some(ret_i32(ct_strupr_s(a.rcx, a.rdx))) // _strupr_s
+        255u64 => .Some(ret_i32(cf_render(a.rcx, 0x7FFF_FFFF_FFFF_FFFFu64, .None, a.rdx, VaCursor.from_win64(a, 2u64), true))) // _swprintf
+        256u64 => .Some(ret_i32(ct_tolower_raw(a.i32(0u64)))) // _tolower
+        257u64 => .Some(ret_i32(ct_toupper_raw(a.i32(0u64)))) // _toupper
+        258u64 => .Some(ret_i32(cf_render(0u64, 0u64, .None, a.rcx, VaCursor.from_guest(a.rdx), false))) // _vscprintf
+        259u64 => .Some(ret_i32(cf_render(0u64, 0u64, .None, a.rcx, VaCursor.from_guest(a.rdx), true))) // _vscwprintf
+        260u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .None, a.r8, VaCursor.from_guest(a.r9), false))) // _vsnprintf
+        261u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .Some(a.r8), a.r9, VaCursor.from_guest(a.arg(4u64)), false))) // _vsnprintf_s
+        262u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .None, a.r8, VaCursor.from_guest(a.r9), true))) // _vsnwprintf
+        263u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .Some(a.r8), a.r9, VaCursor.from_guest(a.arg(4u64)), true))) // _vsnwprintf_s
+        264u64 => .Some(ret_i32(cf_render(a.rcx, 0x7FFF_FFFF_FFFF_FFFFu64, .None, a.rdx, VaCursor.from_guest(a.r8), true))) // _vswprintf
+        265u64 => .Some(ret_i32(ct_wcsicmp(a.rcx, a.rdx))) // _wcsicmp
+        266u64 => .Some(ct_wcslwr(a.rcx)) // _wcslwr
+        267u64 => .Some(ret_i32(ct_wcslwr_s(a.rcx, a.rdx))) // _wcslwr_s
+        268u64 => .Some(ret_i32(ct_wcsnicmp(a.rcx, a.rdx, a.r8))) // _wcsnicmp
+        269u64 => .Some(ct_wcsupr(a.rcx)) // _wcsupr
+        270u64 => .Some(ret_i32(ct_wcsupr_s(a.rcx, a.rdx))) // _wcsupr_s
+        271u64 => .Some(ret_i32(ct_isalnum(a.i32(0u64)))) // isalnum
+        272u64 => .Some(ret_i32(ct_isalpha(a.i32(0u64)))) // isalpha
+        273u64 => .Some(ret_i32(ct_iscntrl(a.i32(0u64)))) // iscntrl
+        274u64 => .Some(ret_i32(ct_isdigit(a.i32(0u64)))) // isdigit
+        275u64 => .Some(ret_i32(ct_isgraph(a.i32(0u64)))) // isgraph
+        276u64 => .Some(ret_i32(ct_islower(a.i32(0u64)))) // islower
+        277u64 => .Some(ret_i32(ct_isprint(a.i32(0u64)))) // isprint
+        278u64 => .Some(ret_i32(ct_ispunct(a.i32(0u64)))) // ispunct
+        279u64 => .Some(ret_i32(ct_isspace(a.i32(0u64)))) // isspace
+        280u64 => .Some(ret_i32(ct_isupper(a.i32(0u64)))) // isupper
+        281u64 => .Some(ret_i32(ct_iswalnum(a.u16(0u64)))) // iswalnum
+        282u64 => .Some(ret_i32(ct_iswalpha(a.u16(0u64)))) // iswalpha
+        283u64 => .Some(ret_i32(ct_iswascii(a.u16(0u64)))) // iswascii
+        284u64 => .Some(ret_i32(ct_iswctype(a.u16(0u64), a.u16(1u64)))) // iswctype
+        285u64 => .Some(ret_i32(ct_iswdigit(a.u16(0u64)))) // iswdigit
+        286u64 => .Some(ret_i32(ct_iswgraph(a.u16(0u64)))) // iswgraph
+        287u64 => .Some(ret_i32(ct_iswlower(a.u16(0u64)))) // iswlower
+        288u64 => .Some(ret_i32(ct_iswprint(a.u16(0u64)))) // iswprint
+        289u64 => .Some(ret_i32(ct_iswspace(a.u16(0u64)))) // iswspace
+        290u64 => .Some(ret_i32(ct_iswxdigit(a.u16(0u64)))) // iswxdigit
+        291u64 => .Some(ret_i32(ct_isxdigit(a.i32(0u64)))) // isxdigit
+        292u64 => .Some(ct_mbstowcs(mut st, a.rcx, a.rdx, a.r8)) // mbstowcs
+        293u64 => .Some(ct_memchr(a.rcx, a.i32(1u64), a.r8)) // memchr
+        294u64 => .Some(ct_memmove(a.rcx, a.rdx, a.r8)) // memcpy
+        295u64 => .Some(ret_i32(ct_memcpy_s(a.rcx, a.rdx, a.r8, a.r9))) // memcpy_s
+        296u64 => .Some(ct_memmove(a.rcx, a.rdx, a.r8)) // memmove
+        297u64 => .Some(ret_i32(ct_memmove_s(a.rcx, a.rdx, a.r8, a.r9))) // memmove_s
+        298u64 => .Some(ret_i32(cf_render(a.rcx, 0x7FFF_FFFF_FFFF_FFFFu64, .None, a.rdx, VaCursor.from_win64(a, 2u64), false))) // sprintf
+        299u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .Some(a.rdx), a.r8, VaCursor.from_win64(a, 3u64), false))) // sprintf_s
+        _ => .None
+    }
+}
+
+priv fn dispatch_band_3(
+    mut st: NtdllBState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    match id {
+        300u64 => .Some(ret_i32(cf_sscanf(a))) // sscanf
+        301u64 => .Some(ct_strcat(a.rcx, a.rdx)) // strcat
+        302u64 => .Some(ret_i32(ct_strcat_s(a.rcx, a.rdx, a.r8))) // strcat_s
+        303u64 => .Some(ct_strchr(a.rcx, a.i32(1u64))) // strchr
+        304u64 => .Some(ret_i32(ct_strcmp(a.rcx, a.rdx))) // strcmp
+        305u64 => .Some(ct_strcpy(a.rcx, a.rdx)) // strcpy
+        306u64 => .Some(ret_i32(ct_strcpy_s(a.rcx, a.rdx, a.r8))) // strcpy_s
+        307u64 => .Some(ct_strcspn(a.rcx, a.rdx)) // strcspn
+        308u64 => .Some(ct_strlen(a.rcx)) // strlen
+        309u64 => .Some(ct_strncat(a.rcx, a.rdx, a.r8)) // strncat
+        310u64 => .Some(ret_i32(ct_strncat_s(a.rcx, a.rdx, a.r8, a.r9))) // strncat_s
+        311u64 => .Some(ret_i32(ct_strncmp(a.rcx, a.rdx, a.r8))) // strncmp
+        312u64 => .Some(ct_strncpy(a.rcx, a.rdx, a.r8)) // strncpy
+        313u64 => .Some(ret_i32(ct_strncpy_s(a.rcx, a.rdx, a.r8, a.r9))) // strncpy_s
+        314u64 => .Some(ct_strnlen(a.rcx, a.rdx)) // strnlen
+        315u64 => .Some(ct_strpbrk(a.rcx, a.rdx)) // strpbrk
+        316u64 => .Some(ct_strrchr(a.rcx, a.i32(1u64))) // strrchr
+        317u64 => .Some(ct_strspn(a.rcx, a.rdx)) // strspn
+        318u64 => .Some(ct_strstr(a.rcx, a.rdx)) // strstr
+        319u64 => .Some(ct_strtok_s(a.rcx, a.rdx, a.r8)) // strtok_s
+        320u64 => .Some(ret_i32(cf_render(a.rcx, 0x7FFF_FFFF_FFFF_FFFFu64, .None, a.rdx, VaCursor.from_win64(a, 2u64), true))) // swprintf
+        321u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .Some(a.rdx), a.r8, VaCursor.from_win64(a, 3u64), true))) // swprintf_s
+        322u64 => .Some(ret_i32(ct_tolower(a.i32(0u64)))) // tolower
+        323u64 => .Some(ret_i32(ct_toupper(mut st, a.i32(0u64)))) // toupper
+        324u64 => .Some(ret_u16(ct_towlower(a.u16(0u64)))) // towlower
+        325u64 => .Some(ret_u16(rtl_upcase_unicode_char(a.u16(0u64)))) // towupper
+        326u64 => .Some(ret_i32(v_dbg_print_ex(mut st, a.u32(0u64), a.u32(1u64), a.r8, a.r9))) // vDbgPrintEx
+        327u64 => .Some(ret_i32(v_dbg_print_ex_with_prefix(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64)))) // vDbgPrintExWithPrefix
+        328u64 => .Some(ret_i32(cf_render(a.rcx, 0x7FFF_FFFF_FFFF_FFFFu64, .None, a.rdx, VaCursor.from_guest(a.r8), false))) // vsprintf
+        329u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .Some(a.rdx), a.r8, VaCursor.from_guest(a.r9), false))) // vsprintf_s
+        330u64 => .Some(ret_i32(cf_render(a.rcx, a.rdx, .Some(a.rdx), a.r8, VaCursor.from_guest(a.r9), true))) // vswprintf_s
+        331u64 => .Some(ct_wcscat(a.rcx, a.rdx)) // wcscat
+        332u64 => .Some(ret_i32(ct_wcscat_s(a.rcx, a.rdx, a.r8))) // wcscat_s
+        333u64 => .Some(ct_wcschr(a.rcx, a.u16(1u64))) // wcschr
+        334u64 => .Some(ret_i32(ct_wcscmp(a.rcx, a.rdx))) // wcscmp
+        335u64 => .Some(ct_wcscpy(a.rcx, a.rdx)) // wcscpy
+        336u64 => .Some(ret_i32(ct_wcscpy_s(a.rcx, a.rdx, a.r8))) // wcscpy_s
+        337u64 => .Some(ct_wcscspn(a.rcx, a.rdx)) // wcscspn
+        338u64 => .Some(ct_wcslen(a.rcx)) // wcslen
+        339u64 => .Some(ret_i32(ct_wcsncat_s(a.rcx, a.rdx, a.r8, a.r9))) // wcsncat_s
+        340u64 => .Some(ret_i32(ct_wcsncmp(a.rcx, a.rdx, a.r8))) // wcsncmp
+        341u64 => .Some(ct_wcsncpy(a.rcx, a.rdx, a.r8)) // wcsncpy
+        342u64 => .Some(ret_i32(ct_wcsncpy_s(a.rcx, a.rdx, a.r8, a.r9))) // wcsncpy_s
+        343u64 => .Some(ct_wcsnlen(a.rcx, a.rdx)) // wcsnlen
+        344u64 => .Some(ct_wcspbrk(a.rcx, a.rdx)) // wcspbrk
+        345u64 => .Some(ct_wcsrchr(a.rcx, a.u16(1u64))) // wcsrchr
+        346u64 => .Some(ct_wcsspn(a.rcx, a.rdx)) // wcsspn
+        347u64 => .Some(ct_wcsstr(a.rcx, a.rdx)) // wcsstr
+        348u64 => .Some(ct_wcstok(mut st, a.rcx, a.rdx)) // wcstok
+        349u64 => .Some(ct_wcstok_s(a.rcx, a.rdx, a.r8)) // wcstok_s
+        350u64 => .Some(ct_wcstombs(mut st, a.rcx, a.rdx, a.r8)) // wcstombs
+        _ => .None
+    }
+}
+
+/// Dispatch by slot ID (`0..EXPORT_COUNT`), returning the full `DispatchOutcome`
+/// (preserving `RaiseException` / `ExitProcess` / `ExitThread` signals).
+pub fn dispatch_by_id_outcome(
+    mut st: NtdllBState,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if st.destroyed || id >= EXPORT_COUNT { return .None }
+    st.pending_outcome = .None
+    let res = if id < 100u64 {
+        dispatch_band_0(mut st, id, a)
+    } else if id < 200u64 {
+        dispatch_band_1(mut st, id, a)
+    } else if id < 300u64 {
+        dispatch_band_2(mut st, id, a)
+    } else {
+        dispatch_band_3(mut st, id, a)
+    }
+    if std.mem.take(mut st.pending_outcome) is .Some(outcome) {
+        return .Some(outcome)
+    }
+    match res {
+        .Some(v) => .Some(.Return(v))
+        .None => .None
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `NtdllBHost`,
+/// returning the full `DispatchOutcome`.
+pub fn dispatch_va_outcome_with_host(
+    mut st: NtdllBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_outcome(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under `NtdllBHost.Unavailable`,
+/// returning the full `DispatchOutcome`.
+pub fn dispatch_va_outcome(
+    mut st: NtdllBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchOutcome> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllBHost.Unavailable } {
+        dispatch_va_outcome_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a `win32_ntdll_b` export by slot ID with active `NtdllBHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: NtdllBState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    match dispatch_by_id_outcome(mut st, id, a) {
+        .Some(.Return(v)) => .Some(v)
+        .Some(_) => .Some(0u64)
+        .None => .None
+    }
+}
+
+/// Dispatch a `win32_ntdll_b` export by slot ID under `NtdllBHost.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: NtdllBState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllBHost.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `NtdllBHost`.
+pub fn dispatch_va_with_host(
+    mut st: NtdllBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` under `NtdllBHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: NtdllBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllBHost.Unavailable } {
+        dispatch_va_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) with active `NtdllBHost`.
+pub fn dispatch_token_with_host(
+    mut st: NtdllBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band synthetic VA under `NtdllBHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: NtdllBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch an exact `ntdll.dll` export name (or `Zw*` alias) with active `NtdllBHost`.
+pub fn dispatch_by_name_with_host(
+    mut st: NtdllBState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch an exact `ntdll.dll` export name (or `Zw*` alias) under `NtdllBHost.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: NtdllBState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { NtdllBHost.Unavailable } {
+        dispatch_by_name_with_host(mut st, name, a)
+    }
+}

@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// NT loader PE image checksum verification (`LdrVerifyImageMatchesChecksum`).
+// Ported from crates/win32-rt/src/ntdll/ldr_checksum.rs.
+// Derived from PHNT `ntldr.h`, ReactOS `dll/ntdll/ldr/ldrapi.c`, and the
+// RFC-1071 folded 16-bit PE checksum algorithm.
+
+namespace win32_ntdll_b
+
+priv const CHK_DOS_SIG: u16 = 0x5A4Du16
+priv const CHK_OPT32_MAGIC: u16 = 0x010Bu16
+priv const CHK_OPT64_MAGIC: u16 = 0x020Bu16
+priv const CHK_MAX_IMPORTS: u64 = 4096u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct ChkSection {
+    rva: u32 = 0u32
+    vsize: u32 = 0u32
+    raw_size: u32 = 0u32
+    raw_ptr: u32 = 0u32
+}
+
+priv fn chk_rva_to_off(sections: [ChkSection], rva: u32) -> Option<u64> {
+    for s in sections {
+        let span = if s.vsize > s.raw_size { s.vsize } else { s.raw_size }
+        if rva >= s.rva && (rva - s.rva) < span {
+            let delta = rva - s.rva
+            if delta < s.raw_size {
+                return .Some(s.raw_ptr.to_u64() + delta.to_u64())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn chk_pread_exact(handle: u64, offset: u64, len: u64) -> Option<Vec<u8>> needs { NtdllBHost } {
+    if len == 0u64 { return .Some([]) }
+    let .Some(buf) = NtdllBHost.file_pread(handle, offset, len) else { return .None }
+    if buf.len() != len { return .None }
+    .Some(move buf)
+}
+
+priv fn chk_collect_imports(
+    handle: u64,
+    file_len: u64,
+    nt_off: u64,
+    opt_magic: u16,
+    num_sections: u16,
+    opt_size: u16,
+) -> Vec<Vec<u8>> needs { NtdllBHost } {
+    let names: Vec<Vec<u8>> = []
+    let dirs: u64 = if opt_magic == CHK_OPT64_MAGIC { 112u64 } else { 96u64 }
+    if opt_size.to_u64() < dirs + 16u64 { return names }
+    let .Some(cnt_b) = chk_pread_exact(handle, nt_off + 24u64 + dirs - 4u64, 4u64) else { return names }
+    if buf_rd_u32(cnt_b, 0u64) < 2u32 { return names }
+    let dir_off = nt_off + 24u64 + dirs + 8u64
+    if dir_off + 8u64 > file_len { return names }
+    let .Some(dir_b) = chk_pread_exact(handle, dir_off, 8u64) else { return names }
+    let imp_rva = buf_rd_u32(dir_b, 0u64)
+    let imp_size = buf_rd_u32(dir_b, 4u64)
+    if imp_rva == 0u32 || imp_size < 20u32 { return names }
+
+    let sec_off = nt_off + 24u64 + opt_size.to_u64()
+    let sec_count = min_u64(num_sections.to_u64(), 256u64)
+    let sections: Vec<ChkSection> = Vec.with_capacity(sec_count)
+    for i in 0u64..sec_count {
+        let off = sec_off + i * 40u64
+        if off + 40u64 > file_len { break }
+        let .Some(sh) = chk_pread_exact(handle, off, 40u64) else { break }
+        sections.push(ChkSection {
+            vsize: buf_rd_u32(sh, 8u64)
+            rva: buf_rd_u32(sh, 12u64)
+            raw_size: buf_rd_u32(sh, 16u64)
+            raw_ptr: buf_rd_u32(sh, 20u64)
+        })
+    }
+
+    let .Some(mut_desc) = chk_rva_to_off(sections, imp_rva) else { return names }
+    let desc_off = mut_desc
+    for _i in 0u64..CHK_MAX_IMPORTS {
+        if desc_off + 20u64 > file_len { break }
+        let .Some(desc) = chk_pread_exact(handle, desc_off, 20u64) else { break }
+        let all_zero = for b in desc {
+            if b != 0u8 {
+                break false
+            }
+        } else { true }
+        if all_zero { break }
+        let name_rva = buf_rd_u32(desc, 12u64)
+        if name_rva != 0u32 {
+            if chk_rva_to_off(sections, name_rva) is .Some(name_off) {
+                let take = min_u64(sat_sub64(file_len, name_off), 260u64)
+                if take > 0u64 {
+                    if chk_pread_exact(handle, name_off, take) is .Some(raw) {
+                        let found_nul: Option<u64> = .None
+                        for j in 0u64..raw.len() {
+                            if raw[j] == 0u8 {
+                                found_nul = .Some(j)
+                                break
+                            }
+                        }
+                        if found_nul is .Some(nul) {
+                            names.push(raw.slice(0u64, nul + 1u64))
+                        }
+                    }
+                }
+            }
+        }
+        desc_off += 20u64
+    }
+    names
+}
+
+pub fn ldr_verify_image_matches_checksum(
+    mut st: NtdllBState,
+    image_file_handle: u64,
+    import_callback: u64,
+    import_callback_param: u64,
+    image_characteristics: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if image_characteristics != 0u64 && !guest_accessible(image_characteristics, 2u64, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let file_len: u64 = match NtdllBHost.file_stat_regular_size(image_file_handle) {
+        .InvalidHandle => return STATUS_INVALID_HANDLE
+        .NotRegular => return STATUS_INVALID_IMAGE_FORMAT
+        .Regular(sz) => sz
+    }
+    if file_len < 64u64 {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    if file_len > 0xFFFF_FFFFu64 {
+        return STATUS_NO_MEMORY
+    }
+    let file_len_u32 = file_len.to_u32()
+
+    let .Some(dos) = chk_pread_exact(image_file_handle, 0u64, 64u64) else {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    if buf_rd_u16(dos, 0u64) != CHK_DOS_SIG {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    let nt_off = buf_rd_u32(dos, 60u64).to_u64()
+    if nt_off == 0u64 {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    let .Some(nt_end) = checked_add64(nt_off, 92u64) else {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    if nt_end > file_len {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    let .Some(nt) = chk_pread_exact(image_file_handle, nt_off, 92u64) else {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    if nt[0u64] != 'P' || nt[1u64] != 'E' || nt[2u64] != 0u8 || nt[3u64] != 0u8 {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    let num_sections = buf_rd_u16(nt, 6u64)
+    let opt_size = buf_rd_u16(nt, 20u64)
+    let characteristics = buf_rd_u16(nt, 22u64)
+    let opt_magic = buf_rd_u16(nt, 24u64)
+    if opt_magic != CHK_OPT32_MAGIC && opt_magic != CHK_OPT64_MAGIC {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    if opt_size < 68u16 || nt_off + 24u64 + opt_size.to_u64() > file_len {
+        return STATUS_INVALID_IMAGE_FORMAT
+    }
+    let header_checksum = buf_rd_u32(nt, 88u64)
+
+    let sum: u64 = 0u64
+    let pos: u64 = 0u64
+    let chunk_cap: u64 = 16384u64
+    let csum_lo = nt_off + 88u64
+    let csum_hi = nt_off + 92u64
+    while pos < file_len {
+        let take = min_u64(file_len - pos, chunk_cap)
+        let .Some(buf) = chk_pread_exact(image_file_handle, pos, take) else {
+            return STATUS_INVALID_IMAGE_FORMAT
+        }
+        let first = min_u64(sat_sub64(csum_lo, pos), take)
+        let end = min_u64(sat_sub64(csum_hi, pos), take)
+        for z in first..end {
+            buf[z] = 0u8
+        }
+        let i: u64 = 0u64
+        while i + 1u64 < take {
+            sum += buf_rd_u16(buf, i).to_u64()
+            i += 2u64
+        }
+        if i < take {
+            sum += buf[i].to_u64()
+        }
+        pos += take
+    }
+    while sum > 0xFFFFu64 {
+        sum = (sum >> 16u64) + (sum & 0xFFFFu64)
+    }
+    let computed = wrap_add32(low_u32(sum), file_len_u32)
+
+    if image_characteristics != 0u64 {
+        wr_u16_raw(image_characteristics, characteristics)
+    }
+    if header_checksum != computed {
+        return STATUS_IMAGE_CHECKSUM_MISMATCH
+    }
+
+    if import_callback != 0u64 {
+        if !NtdllBHost.has_guest_dispatcher() || !NtdllBHost.is_valid_callback(import_callback) {
+            return STATUS_INVALID_PARAMETER
+        }
+        let imports = chk_collect_imports(
+            image_file_handle,
+            file_len,
+            nt_off,
+            opt_magic,
+            num_sections,
+            opt_size,
+        )
+        let scratch = state_heap_alloc(mut st, 264u64, true)
+        if scratch == 0u64 {
+            return STATUS_NO_MEMORY
+        }
+        for name in imports {
+            if name.len() <= 264u64 {
+                port_guest_mem.GuestMemSys.write_from(scratch, name, name.len())
+                let _ = NtdllBHost.call_guest8(
+                    import_callback,
+                    import_callback_param,
+                    scratch,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0u64,
+                )
+            }
+        }
+        let _ = state_heap_free(mut st, scratch)
+    }
+    STATUS_SUCCESS
+}

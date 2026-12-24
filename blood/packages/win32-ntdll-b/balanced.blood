@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Guest-owned balanced trees (intrusive RB tree and AVL generic table, `8` exports).
+// Ported from crates/win32-rt/src/ntdll/balanced.rs.
+// Red-black operations adapted from Wine 12.0-rc2 dlls/ntdll/rtl.c,
+// dlls/ntdll/tests/rtl.c and include/ntdef.h. AVL layout from include/ddk/ntddk.h.
+// Copyright 1996-1998 Marcus Meissner
+// Copyright 1999 Alex Korobka
+// Copyright 2003 Thomas Mertes
+// Copyright 2008 Francois Gouget for CodeWeavers
+// Copyright 2015 Austin English
+// Copyright 2025 Zhiyi Zhang for CodeWeavers
+
+namespace win32_ntdll_b
+
+priv const BAL_RB_TREE_SIZE: u64 = 16u64
+priv const BAL_RB_NODE_SIZE: u64 = 24u64
+priv const BAL_RB_LOW_MASK: u64 = 3u64
+priv const BAL_RB_HEIGHT_LIMIT: u64 = 128u64
+
+priv const BAL_AVL_LINKS_SIZE: u64 = 32u64
+priv const BAL_AVL_TABLE_SIZE: u64 = 104u64
+priv const BAL_AVL_HEIGHT_LIMIT: u64 = 64u64
+
+priv fn bal_accessible(ptr: u64, size: u64, write: bool) -> bool needs { NtdllBHost } {
+    ptr != 0u64 && guest_accessible(ptr, size, write)
+}
+
+priv fn bal_disjoint(a: u64, ab: u64, b: u64, bb: u64) -> bool {
+    if a < b { (b - a) >= ab } else { (a - b) >= bb }
+}
+
+// RB node helpers (left +0, right +8, parent_value +16)
+priv fn rb_left(n: u64) -> u64 needs { port_guest_mem.GuestMemSys } { rd_u64_raw(n) }
+priv fn rb_right(n: u64) -> u64 needs { port_guest_mem.GuestMemSys } { rd_u64_raw(n + 8u64) }
+priv fn rb_pv(n: u64) -> u64 needs { port_guest_mem.GuestMemSys } { rd_u64_raw(n + 16u64) }
+priv fn rb_parent(n: u64) -> u64 needs { port_guest_mem.GuestMemSys } { rb_pv(n) & not64(BAL_RB_LOW_MASK) }
+
+priv fn rb_set_parent(n: u64, p: u64) needs { port_guest_mem.GuestMemSys } {
+    if n != 0u64 { wr_u64_raw(n + 16u64, p | (rb_pv(n) & BAL_RB_LOW_MASK)) }
+}
+
+priv fn rb_red(n: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    n != 0u64 && (rb_pv(n) & 1u64) != 0u64
+}
+
+priv fn rb_set_red(n: u64, red: bool) needs { port_guest_mem.GuestMemSys } {
+    if n != 0u64 {
+        let bit = if red { 1u64 } else { 0u64 }
+        wr_u64_raw(n + 16u64, (rb_pv(n) & not64(1u64)) | bit)
+    }
+}
+
+priv fn rb_child(n: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if right { rb_right(n) } else { rb_left(n) }
+}
+
+priv fn rb_attach(parent: u64, right: bool, node: u64) needs { port_guest_mem.GuestMemSys } {
+    if right { wr_u64_raw(parent + 8u64, node) } else { wr_u64_raw(parent, node) }
+    rb_set_parent(node, parent)
+}
+
+priv fn rb_replace(tree: u64, old: u64, node: u64) needs { port_guest_mem.GuestMemSys } {
+    let parent = rb_parent(old)
+    if parent == 0u64 {
+        wr_u64_raw(tree, node)
+        rb_set_parent(node, 0u64)
+    } else {
+        rb_attach(parent, rb_right(parent) == old, node)
+    }
+}
+
+priv fn rb_promote(tree: u64, top: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let pivot = rb_child(top, right)
+    rb_replace(tree, top, pivot)
+    rb_attach(top, right, rb_child(pivot, !right))
+    rb_attach(pivot, !right, top)
+    pivot
+}
+
+// AVL links helpers (parent +0, left +8, right +16, balance i8 +24)
+priv fn avl_parent(n: u64) -> u64 needs { port_guest_mem.GuestMemSys } { rd_u64_raw(n) }
+priv fn avl_left(n: u64) -> u64 needs { port_guest_mem.GuestMemSys } { rd_u64_raw(n + 8u64) }
+priv fn avl_right(n: u64) -> u64 needs { port_guest_mem.GuestMemSys } { rd_u64_raw(n + 16u64) }
+priv fn avl_bal(n: u64) -> i8 needs { port_guest_mem.GuestMemSys } {
+    let b = rd_u8_raw(n + 24u64)
+    if b >= 128u8 { (b.to_i32() - 256i32).to_i8() } else { b.to_i8() }
+}
+priv fn avl_set_bal(n: u64, b: i8) needs { port_guest_mem.GuestMemSys } {
+    wr_u8_raw(n + 24u64, (b.to_i32() & 0xFFi32).to_u8())
+}
+priv fn avl_data(n: u64) -> u64 { n + BAL_AVL_LINKS_SIZE }
+
+priv fn avl_child(n: u64, right: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if right { avl_right(n) } else { avl_left(n) }
+}
+
+priv fn avl_attach(parent: u64, right: bool, node: u64) needs { port_guest_mem.GuestMemSys } {
+    if right { wr_u64_raw(parent + 16u64, node) } else { wr_u64_raw(parent + 8u64, node) }
+    if node != 0u64 { wr_u64_raw(node, parent) }
+}
+
+// Table offsets: ordered +32, which +40, count +44, depth +48, restart +56,
+// deletes +64, compare +72, allocate +80, free +88, context +96.
+priv fn avl_count(t: u64) -> u32 needs { port_guest_mem.GuestMemSys } { rd_u32_raw(t + 44u64) }
+priv fn avl_depth(t: u64) -> u32 needs { port_guest_mem.GuestMemSys } { rd_u32_raw(t + 48u64) }
+priv fn avl_deletes(t: u64) -> u32 needs { port_guest_mem.GuestMemSys } { rd_u32_raw(t + 64u64) }
+
+priv fn bal_read_links(
+    is_avl: bool,
+    header: u64,
+    header_size: u64,
+    has_cand: bool,
+    cand_ptr: u64,
+    cand_len: u64,
+    node: u64,
+) -> Option<(u64, u64, u64)> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let size = if is_avl { BAL_AVL_LINKS_SIZE } else { BAL_RB_NODE_SIZE }
+    if !bal_disjoint(node, size, header, header_size)
+        || (has_cand && !bal_disjoint(node, size, cand_ptr, cand_len))
+        || !bal_accessible(node, size, true)
+    {
+        return .None
+    }
+    let parent: u64 = 0u64
+    let c0: u64 = 0u64
+    let c1: u64 = 0u64
+    if is_avl {
+        parent = avl_parent(node)
+        c0 = avl_left(node)
+        c1 = avl_right(node)
+        let b = avl_bal(node)
+        if b == -1i8 { if c0 == 0u64 { return .None } }
+        else if b == 0i8 { if (c0 == 0u64) != (c1 == 0u64) { return .None } }
+        else if b == 1i8 { if c1 == 0u64 { return .None } }
+        else { return .None }
+    } else {
+        if (node & BAL_RB_LOW_MASK) != 0u64 { return .None }
+        parent = rb_parent(node)
+        c0 = rb_left(node)
+        c1 = rb_right(node)
+    }
+    if !bal_disjoint(node, size, parent, size)
+        || c0 == node || c1 == node
+        || (c0 != 0u64 && c1 != 0u64 && !bal_disjoint(c0, size, c1, size))
+    {
+        return .None
+    }
+    .Some((parent, c0, c1))
+}
+
+priv fn bal_branch(
+    is_avl: bool,
+    header: u64,
+    header_size: u64,
+    has_cand: bool,
+    cand_ptr: u64,
+    cand_len: u64,
+    node: u64,
+    parent: u64,
+    depth: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if node == 0u64 { return true }
+    let .Some((up, c0, c1)) = bal_read_links(is_avl, header, header_size, has_cand, cand_ptr, cand_len, node) else {
+        return false
+    }
+    if up != parent { return false }
+    if depth == 0u64 { return true }
+    bal_branch(is_avl, header, header_size, has_cand, cand_ptr, cand_len, c0, node, depth - 1u64)
+        && bal_branch(is_avl, header, header_size, has_cand, cand_ptr, cand_len, c1, node, depth - 1u64)
+}
+
+priv fn bal_valid_path(
+    is_avl: bool,
+    table: u64,
+    header_size: u64,
+    head: u64,
+    root: u64,
+    start_node: u64,
+    inserting: bool,
+    has_cand: bool,
+    cand_ptr: u64,
+    cand_len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if start_node == head { return inserting && root == 0u64 }
+    let limit = if is_avl { BAL_AVL_HEIGHT_LIMIT } else { BAL_RB_HEIGHT_LIMIT }
+    let del_depth = if is_avl { 2u64 } else { 3u64 }
+    let node = start_node
+    let last: u64 = 0u64
+    for _step in 0u64..limit {
+        let .Some((parent, c0, c1)) = bal_read_links(is_avl, table, header_size, has_cand, cand_ptr, cand_len, node) else {
+            return false
+        }
+        if last != 0u64 && c0 != last && c1 != last { return false }
+        let depth = if inserting || last == 0u64 { 0u64 } else { del_depth }
+        if c0 != last && !bal_branch(is_avl, table, header_size, has_cand, cand_ptr, cand_len, c0, node, depth) {
+            return false
+        }
+        if c1 != last && !bal_branch(is_avl, table, header_size, has_cand, cand_ptr, cand_len, c1, node, depth) {
+            return false
+        }
+        if parent == head { return node == root }
+        last = node
+        node = parent
+    }
+    false
+}
+
+pub fn rtl_rb_insert_node_ex(
+    tree: u64,
+    raw_parent: u64,
+    right: u8,
+    raw_node: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let parent = raw_parent
+    let node = raw_node
+    if ((node | parent) & BAL_RB_LOW_MASK) != 0u64
+        || !bal_accessible(tree, BAL_RB_TREE_SIZE, true)
+        || !bal_accessible(node, BAL_RB_NODE_SIZE, true)
+        || (parent != 0u64 && !bal_accessible(parent, BAL_RB_NODE_SIZE, true))
+    {
+        return
+    }
+    if !bal_disjoint(tree, BAL_RB_TREE_SIZE, node, BAL_RB_NODE_SIZE) { return }
+    let root = rd_u64_raw(tree)
+    if parent != 0u64 && !bal_valid_path(false, tree, BAL_RB_TREE_SIZE, 0u64, root, parent, true, true, node, BAL_RB_NODE_SIZE) {
+        return
+    }
+    wr_u64_raw(node, 0u64)
+    wr_u64_raw(node + 8u64, 0u64)
+    wr_u64_raw(node + 16u64, parent)
+    if parent == 0u64 {
+        wr_u64_raw(tree, node)
+        wr_u64_raw(tree + 8u64, node)
+        return
+    }
+    if right > 1u8 || rb_child(parent, right != 0u8) != 0u64 { return }
+    rb_set_red(node, true)
+    rb_attach(parent, right != 0u8, node)
+    if right == 0u8 && rd_u64_raw(tree + 8u64) == parent {
+        wr_u64_raw(tree + 8u64, node)
+    }
+    while rb_red(parent) {
+        let grand = rb_parent(parent)
+        if grand == 0u64 { break }
+        let side = rb_right(grand) == parent
+        let uncle = rb_child(grand, !side)
+        if rb_red(uncle) {
+            rb_set_red(parent, false)
+            rb_set_red(uncle, false)
+            rb_set_red(grand, true)
+            node = grand
+            parent = rb_parent(node)
+            continue
+        }
+        if node == rb_child(parent, !side) {
+            parent = rb_promote(tree, parent, !side)
+        }
+        rb_set_red(parent, false)
+        rb_set_red(grand, true)
+        let _ = rb_promote(tree, grand, side)
+        break
+    }
+    rb_set_red(rd_u64_raw(tree), false)
+}
+
+priv fn rb_fix_delete(tree: u64, init_parent: u64, init_child: u64) needs { port_guest_mem.GuestMemSys } {
+    let parent = init_parent
+    let child = init_child
+    while parent != 0u64 && !rb_red(child) {
+        let side = child == rb_right(parent)
+        let sibling = rb_child(parent, !side)
+        if rb_red(sibling) {
+            rb_set_red(sibling, false)
+            rb_set_red(parent, true)
+            let _ = rb_promote(tree, parent, !side)
+            sibling = rb_child(parent, !side)
+        }
+        if sibling == 0u64 { break }
+        if !rb_red(rb_left(sibling)) && !rb_red(rb_right(sibling)) {
+            rb_set_red(sibling, true)
+            child = parent
+            parent = rb_parent(child)
+            continue
+        }
+        if !rb_red(rb_child(sibling, !side)) {
+            rb_set_red(rb_child(sibling, side), false)
+            rb_set_red(sibling, true)
+            sibling = rb_promote(tree, sibling, side)
+        }
+        rb_set_red(sibling, rb_red(parent))
+        rb_set_red(parent, false)
+        rb_set_red(rb_child(sibling, !side), false)
+        let _ = rb_promote(tree, parent, !side)
+        return
+    }
+    rb_set_red(child, false)
+}
+
+pub fn rtl_rb_remove_node(tree: u64, node: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if (node & BAL_RB_LOW_MASK) != 0u64
+        || !bal_accessible(tree, BAL_RB_TREE_SIZE, true)
+        || !bal_accessible(node, BAL_RB_NODE_SIZE, true)
+    {
+        return
+    }
+    let root = rd_u64_raw(tree)
+    if root == 0u64 { return }
+    let bottom = node
+    let next_min = rb_parent(node)
+    let cur_min = rd_u64_raw(tree + 8u64)
+    if rb_right(node) != 0u64 && (rb_left(node) != 0u64 || cur_min == node) {
+        let child = rb_right(node)
+        for _step in 0u64..BAL_RB_HEIGHT_LIMIT {
+            if !bal_accessible(child, BAL_RB_NODE_SIZE, true) || rb_parent(child) != bottom {
+                return
+            }
+            bottom = child
+            child = rb_left(bottom)
+            if child == 0u64 { break }
+        }
+        if child != 0u64 { return }
+        next_min = bottom
+    }
+    if !bal_valid_path(false, tree, BAL_RB_TREE_SIZE, 0u64, root, bottom, false, false, 0u64, 0u64) {
+        return
+    }
+    if cur_min == node { wr_u64_raw(tree + 8u64, next_min) }
+    let splice = if rb_left(node) == 0u64 { node } else { bottom }
+    let child = rb_child(splice, rb_left(splice) == 0u64)
+    let parent = rb_parent(splice)
+    let was_black = !rb_red(splice)
+    rb_replace(tree, splice, child)
+    if splice != node {
+        let nl = rb_left(node)
+        let nr = rb_right(node)
+        let npv = rb_pv(node)
+        wr_u64_raw(splice, nl)
+        wr_u64_raw(splice + 8u64, nr)
+        wr_u64_raw(splice + 16u64, npv)
+        rb_replace(tree, node, splice)
+        rb_set_parent(nl, splice)
+        rb_set_parent(nr, splice)
+        if parent == node { parent = splice }
+    }
+    if was_black { rb_fix_delete(tree, parent, child) }
+    rb_set_red(rd_u64_raw(tree), false)
+}
+
+// ---------------------------------------------------------------------------
+// AVL generic table
+// ---------------------------------------------------------------------------
+
+priv fn avl_extreme(init_parent: u64, init_node: u64, right: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let parent = init_parent
+    let node = init_node
+    for _step in 0u64..BAL_AVL_HEIGHT_LIMIT {
+        if node == parent || !bal_accessible(node, BAL_AVL_LINKS_SIZE, false) || avl_parent(node) != parent {
+            return .None
+        }
+        let next = avl_child(node, right)
+        if next == 0u64 { return .Some(node) }
+        parent = node
+        node = next
+    }
+    .None
+}
+
+priv fn avl_neighbor(head: u64, node: u64, succ: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let candidate: u64 = 0u64
+    let child = node
+    for _step in 0u64..BAL_AVL_HEIGHT_LIMIT {
+        let parent = avl_parent(child)
+        if parent == head {
+            if avl_right(head) != child { return .None }
+            let branch = avl_child(node, succ)
+            return if branch == 0u64 { .Some(candidate) } else { avl_extreme(node, branch, !succ) }
+        }
+        if !bal_accessible(parent, BAL_AVL_LINKS_SIZE, false) || parent == child {
+            return .None
+        }
+        if avl_child(parent, !succ) == child {
+            if candidate == 0u64 { candidate = parent }
+        } else if avl_child(parent, succ) != child {
+            return .None
+        }
+        child = parent
+    }
+    .None
+}
+
+priv fn avl_promote(top: u64, right: bool) needs { port_guest_mem.GuestMemSys } {
+    let parent = avl_parent(top)
+    let pivot = avl_child(top, right)
+    avl_attach(parent, avl_right(parent) == top, pivot)
+    avl_attach(top, right, avl_child(pivot, !right))
+    avl_attach(pivot, !right, top)
+    let tb = avl_bal(top).to_i32()
+    let pb = avl_bal(pivot).to_i32()
+    if right {
+        tb = tb - (1i32 + max_i32(pb, 0i32))
+        pb = pb + (min_i32(tb, 0i32) - 1i32)
+    } else {
+        tb = tb + (1i32 - min_i32(pb, 0i32))
+        pb = pb + (1i32 + max_i32(tb, 0i32))
+    }
+    avl_set_bal(top, tb.to_i8())
+    avl_set_bal(pivot, pb.to_i8())
+}
+
+priv fn avl_adjust(table: u64, init_at: u64, init_right: bool, grew: bool) needs { port_guest_mem.GuestMemSys } {
+    let at = init_at
+    let right = init_right
+    while at != table {
+        let parent = avl_parent(at)
+        let delta: i32 = if right == grew { 1i32 } else { -1i32 }
+        right = avl_right(parent) == at
+        let balance = avl_bal(at).to_i32() + delta
+        avl_set_bal(at, balance.to_i8())
+        if balance == -2i32 || balance == 2i32 {
+            let heavy_right = balance > 0i32
+            let child = avl_child(at, heavy_right)
+            let cb = avl_bal(child).to_i32()
+            if cb == -delta { avl_promote(child, !heavy_right) }
+            avl_promote(at, heavy_right)
+            if grew || cb == 0i32 { return }
+        } else if (balance == 0i32) == grew {
+            return
+        }
+        at = parent
+    }
+    let d = avl_depth(table)
+    wr_u32_raw(table + 48u64, if grew { d + 1u32 } else { d - 1u32 })
+}
+
+pub fn rtl_initialize_generic_table_avl(
+    table: u64,
+    compare: u64,
+    allocate: u64,
+    free_fn: u64,
+    context: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !bal_accessible(table, BAL_AVL_TABLE_SIZE, true) { return }
+    port_guest_mem.GuestMemSys.zero(table, BAL_AVL_TABLE_SIZE)
+    wr_u64_raw(table, table)
+    wr_u64_raw(table + 72u64, compare)
+    wr_u64_raw(table + 80u64, allocate)
+    wr_u64_raw(table + 88u64, free_fn)
+    wr_u64_raw(table + 96u64, context)
+}
+
+pub fn rtl_number_generic_table_elements_avl(table: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if bal_accessible(table, BAL_AVL_TABLE_SIZE, false) { avl_count(table) } else { 0u32 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum AvlSearch {
+    Found(u64)
+    Vacant { parent: u64, right: bool }
+    Invalid
+}
+
+@derive(Copy, Eq, Show)
+priv struct AvlVer {
+    count: u32
+    deletes: u32
+    depth: u32
+    root: u64
+}
+
+priv fn avl_ver(t: u64) -> AvlVer needs { port_guest_mem.GuestMemSys } {
+    AvlVer { count: avl_count(t), deletes: avl_deletes(t), depth: avl_depth(t), root: avl_right(t) }
+}
+
+priv fn bal_valid_cb(target: u64) -> bool needs { NtdllBHost } {
+    target >= 0x10000u64 && NtdllBHost.is_valid_callback(target) && guest_accessible(target, 1u64, false)
+}
+
+priv fn avl_search(table: u64, key: u64, write: bool) -> AvlSearch needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if key == 0u64 || !guest_accessible(key, 1u64, false) || !bal_accessible(table, BAL_AVL_TABLE_SIZE, write) {
+        return .Invalid
+    }
+    let root = avl_right(table)
+    let depth = avl_depth(table)
+    let compare = rd_u64_raw(table + 72u64)
+    if avl_parent(table) != table
+        || depth.to_u64() > BAL_AVL_HEIGHT_LIMIT
+        || (depth == 0u32) != (root == 0u64)
+        || (avl_count(table) == 0u32) != (root == 0u64)
+        || !bal_valid_cb(compare)
+    {
+        return .Invalid
+    }
+    let ver = avl_ver(table)
+    let parent = table
+    let right = true
+    let node = root
+    let remaining = depth
+    while node != 0u64 {
+        if remaining == 0u32 || node == parent
+            || !bal_disjoint(node, BAL_AVL_LINKS_SIZE, table, BAL_AVL_TABLE_SIZE)
+            || !bal_accessible(node, BAL_AVL_LINKS_SIZE, write)
+            || avl_parent(node) != parent
+        {
+            return .Invalid
+        }
+        remaining -= 1u32
+        let res = NtdllBHost.call_guest8(compare, table, key, avl_data(node), 0u64, 0u64, 0u64, 0u64, 0u64)
+        if !bal_accessible(table, BAL_AVL_TABLE_SIZE, write)
+            || avl_ver(table) != ver
+            || avl_parent(table) != table
+            || rd_u64_raw(table + 72u64) != compare
+            || !bal_accessible(node, BAL_AVL_LINKS_SIZE, write)
+            || avl_parent(node) != parent
+        {
+            return .Invalid
+        }
+        let code = low_u32(res)
+        if code == 0u32 { right = false }
+        else if code == 1u32 { right = true }
+        else if code == 2u32 { return .Found(node) }
+        else { return .Invalid }
+        parent = node
+        node = avl_child(node, right)
+    }
+    .Vacant { parent, right }
+}
+
+pub fn rtl_insert_element_generic_table_avl(
+    table: u64,
+    value: u64,
+    size: u32,
+    new_element: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let sz64 = size.to_u64()
+    if new_element != 0u64 {
+        if !bal_disjoint(new_element, 1u64, table, BAL_AVL_TABLE_SIZE)
+            || (sz64 != 0u64 && !bal_disjoint(new_element, 1u64, value, sz64))
+            || !guest_accessible(new_element, 1u64, true)
+        {
+            return 0u64
+        }
+        wr_u8_raw(new_element, 0u8)
+    }
+    let bytes64 = sz64 + BAL_AVL_LINKS_SIZE
+    if bytes64 > 0xFFFF_FFFFu64 { return 0u64 }
+    if sz64 > 0u64 && !guest_accessible(value, sz64, false) { return 0u64 }
+    let parent: u64 = 0u64
+    let right = false
+    match avl_search(table, value, true) {
+        .Found(n) => return avl_data(n)
+        .Vacant { parent: p, right: r } => {
+            parent = p
+            right = r
+        }
+        .Invalid => return 0u64
+    }
+    let alloc_fn = rd_u64_raw(table + 80u64)
+    let free_fn = rd_u64_raw(table + 88u64)
+    if avl_count(table) == std.u32.MAX || !bal_valid_cb(alloc_fn)
+        || !bal_valid_path(true, table, BAL_AVL_TABLE_SIZE, table, avl_right(table), parent, true, false, 0u64, 0u64)
+    {
+        return 0u64
+    }
+    let ver = avl_ver(table)
+    let node = NtdllBHost.call_guest8(alloc_fn, table, bytes64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if node == 0u64
+        || !bal_accessible(table, BAL_AVL_TABLE_SIZE, true)
+        || !bal_disjoint(node, bytes64, table, BAL_AVL_TABLE_SIZE)
+        || !bal_disjoint(node, bytes64, parent, BAL_AVL_LINKS_SIZE)
+        || (sz64 != 0u64 && !bal_disjoint(node, bytes64, value, sz64))
+        || (new_element != 0u64 && !bal_disjoint(node, bytes64, new_element, 1u64))
+        || !guest_accessible(node, bytes64, true)
+    {
+        return 0u64
+    }
+    if avl_ver(table) != ver {
+        if rd_u64_raw(table + 88u64) == free_fn && avl_right(table) != node && bal_valid_cb(free_fn) {
+            let _ = NtdllBHost.call_guest8(free_fn, table, node, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+        return 0u64
+    }
+    if avl_parent(table) != table
+        || !bal_valid_path(true, table, BAL_AVL_TABLE_SIZE, table, avl_right(table), parent, true, true, node, bytes64)
+        || avl_child(parent, right) != 0u64
+        || (sz64 > 0u64 && !guest_accessible(value, sz64, false))
+        || (new_element != 0u64 && !bal_accessible(new_element, 1u64, true))
+    {
+        return 0u64
+    }
+    port_guest_mem.GuestMemSys.zero(node, BAL_AVL_LINKS_SIZE)
+    let data = avl_data(node)
+    if sz64 > 0u64 { port_guest_mem.GuestMemSys.move_bytes(data, value, sz64) }
+    avl_attach(parent, right, node)
+    wr_u32_raw(table + 44u64, avl_count(table) + 1u32)
+    wr_u64_raw(table + 32u64, 0u64)
+    wr_u32_raw(table + 40u64, 0u32)
+    avl_adjust(table, parent, right, true)
+    if new_element != 0u64 { wr_u8_raw(new_element, 1u8) }
+    data
+}
+
+pub fn rtl_lookup_element_generic_table_avl(
+    table: u64,
+    key: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    match avl_search(table, key, false) {
+        .Found(n) => avl_data(n)
+        _ => 0u64
+    }
+}
+
+pub fn rtl_enumerate_generic_table_without_splaying_avl(
+    table: u64,
+    restart_key: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !bal_accessible(restart_key, 8u64, true)
+        || !bal_disjoint(restart_key, 8u64, table, BAL_AVL_TABLE_SIZE)
+        || rtl_number_generic_table_elements_avl(table) == 0u32
+    {
+        return 0u64
+    }
+    if avl_parent(table) != table { return 0u64 }
+    let prev = rd_u64_raw(restart_key)
+    let next: Option<u64> = if prev == 0u64 {
+        avl_extreme(table, avl_right(table), false)
+    } else if prev != table && bal_accessible(prev, BAL_AVL_LINKS_SIZE, false) {
+        avl_neighbor(table, prev, true)
+    } else {
+        .None
+    }
+    let .Some(node) = next else { return 0u64 }
+    if node == 0u64 { return 0u64 }
+    wr_u64_raw(restart_key, node)
+    avl_data(node)
+}
+
+pub fn rtl_delete_element_generic_table_avl(
+    table: u64,
+    key: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Found(node) = avl_search(table, key, true) else { return 0u8 }
+    let free_fn = rd_u64_raw(table + 88u64)
+    if !bal_valid_cb(free_fn) || avl_count(table) == 0u32 { return 0u8 }
+    let splice = node
+    if avl_left(node) != 0u64 && avl_right(node) != 0u64 {
+        let right = avl_bal(node) >= 0i8
+        let .Some(next) = avl_extreme(node, avl_child(node, right), !right) else { return 0u8 }
+        splice = next
+    }
+    if !bal_valid_path(true, table, BAL_AVL_TABLE_SIZE, table, avl_right(table), splice, false, false, 0u64, 0u64) {
+        return 0u8
+    }
+    if rd_u64_raw(table + 56u64) == node {
+        let .Some(prev) = avl_neighbor(table, node, false) else { return 0u8 }
+        wr_u64_raw(table + 56u64, prev)
+    }
+    let parent = avl_parent(splice)
+    let side = avl_right(parent) == splice
+    let child = avl_child(splice, avl_left(splice) == 0u64)
+    avl_attach(parent, side, child)
+    if splice != node {
+        let above = avl_parent(node)
+        avl_attach(above, avl_right(above) == node, splice)
+        avl_attach(splice, false, avl_left(node))
+        avl_attach(splice, true, avl_right(node))
+        avl_set_bal(splice, avl_bal(node))
+        if parent == node { parent = splice }
+    }
+    avl_adjust(table, parent, side, false)
+    wr_u32_raw(table + 44u64, avl_count(table) - 1u32)
+    wr_u32_raw(table + 64u64, wrap_add32(avl_deletes(table), 1u32))
+    wr_u64_raw(table + 32u64, 0u64)
+    wr_u32_raw(table + 40u64, 0u32)
+    let _ = NtdllBHost.call_guest8(free_fn, table, node, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    1u8
+}

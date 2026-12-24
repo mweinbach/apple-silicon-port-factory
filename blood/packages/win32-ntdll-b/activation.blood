@@ -1,0 +1,989 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Guest activation context ownership and per-thread stack (`18` exports).
+// Ported from crates/win32-rt/src/ntdll/activation.rs.
+// ABI, cookie structure and query rules from Wine 12.0-rc2 dlls/ntdll/actctx.c
+// and include/{winbase,winternl,winnt}.h. Copyright 2004 Jon Griffiths,
+// 2007 Eric Pouech, Jacek Caban for CodeWeavers, Alexandre Julliard,
+// 2013 Nikolay Sivov.
+
+namespace win32_ntdll_b
+
+/// Module-to-activation-context binding recorded on `NtdllBState`.
+@derive(Copy, Default, Eq, Show)
+pub struct ModuleBinding {
+    pub context: u64 = 0u64
+    pub ldr_entry: u64 = 0u64
+    pub release: u64 = 0u64
+}
+
+/// Ref-counted activation context entry stored in `NtdllBState.actctx_contexts`.
+pub struct ActCtxEntry {
+    pub refs: u64
+    pub disabled: bool
+    pub manifest: ActCtxManifest
+}
+
+/// One frame on a thread's activation context stack (`NtdllBState.actctx_stacks`).
+@derive(Copy, Default, Eq, Show)
+pub struct ActCtxFrame {
+    pub context: u64 = 0u64
+    pub address: u64 = 0u64
+    pub owned: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Module binding helpers exposed for `port-runner` / loader wiring
+// ---------------------------------------------------------------------------
+
+pub fn actctx_is_valid(st: NtdllBState, id: u64) -> bool {
+    if id == 0u64 { return false }
+    if st.actctx_contexts.get_view(id) is .Some(ctx) {
+        return !ctx.disabled
+    }
+    false
+}
+
+pub fn actctx_module_context(st: NtdllBState, base: u64) -> u64 {
+    if st.actctx_modules.lookup(base) is .Some(b) { b.context } else { 0u64 }
+}
+
+pub fn actctx_set_module_context(
+    mut st: NtdllBState,
+    base: u64,
+    context: u64,
+    ldr_entry: u64,
+    release: u64,
+) -> Option<ModuleBinding> {
+    let prev = st.actctx_modules.remove(base)
+    if context != 0u64 {
+        st.actctx_modules.insert(base, ModuleBinding {
+            context: context
+            ldr_entry: ldr_entry
+            release: release
+        })
+    }
+    prev
+}
+
+pub fn actctx_take_module_context(mut st: NtdllBState, base: u64) -> Option<ModuleBinding> {
+    st.actctx_modules.remove(base)
+}
+
+pub fn actctx_activate_module(
+    mut st: NtdllBState,
+    base: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let id = actctx_module_context(st, base)
+    if id == 0u64 { return .None }
+    (actctx_push(mut st, id, 0u64)).ok()
+}
+
+pub fn actctx_deactivate_module(
+    mut st: NtdllBState,
+    cookie: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = actctx_deactivate(mut st, 0u32, cookie)
+}
+
+// ---------------------------------------------------------------------------
+// Internal ownership, section publication, and stack management
+// ---------------------------------------------------------------------------
+
+priv fn actctx_publish_section_bytes(
+    mut st: NtdllBState,
+    mut sec: ActCtxSection,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sec.byte_len = sec.bytes.len()
+    if sec.byte_len == 0u64 {
+        sec.base_va = 0u64
+        return true
+    }
+    let va = state_heap_alloc(mut st, sec.byte_len, false)
+    if va == 0u64 {
+        return false
+    }
+    port_guest_mem.GuestMemSys.write_from(va, sec.bytes, sec.byte_len)
+    sec.base_va = va
+    sec.bytes.clear()
+    true
+}
+
+priv fn actctx_free_manifest_sections(
+    mut st: NtdllBState,
+    m: ActCtxManifest,
+) needs { port_guest_mem.GuestMemSys } {
+    if m.dlls.base_va != 0u64 {
+        let _ = state_heap_free(mut st, m.dlls.base_va)
+    }
+    if m.classes.base_va != 0u64 {
+        let _ = state_heap_free(mut st, m.classes.base_va)
+    }
+    if m.libraries.base_va != 0u64 {
+        let _ = state_heap_free(mut st, m.libraries.base_va)
+    }
+}
+
+pub fn actctx_install_manifest(
+    mut st: NtdllBState,
+    move manifest: ActCtxManifest,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(next) = checked_add64(st.next_actctx_id, 1u64) else {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    if !actctx_publish_section_bytes(mut st, mut manifest.dlls) {
+        return .Err(STATUS_NO_MEMORY)
+    }
+    if !actctx_publish_section_bytes(mut st, mut manifest.classes) {
+        actctx_free_manifest_sections(mut st, manifest)
+        return .Err(STATUS_NO_MEMORY)
+    }
+    if !actctx_publish_section_bytes(mut st, mut manifest.libraries) {
+        actctx_free_manifest_sections(mut st, manifest)
+        return .Err(STATUS_NO_MEMORY)
+    }
+    let id = st.next_actctx_id
+    st.next_actctx_id = next
+    st.actctx_contexts.insert(id, ActCtxEntry {
+        refs: 1u64
+        disabled: false
+        manifest: move manifest
+    })
+    .Ok(id)
+}
+
+pub fn actctx_create_from_xml(
+    mut st: NtdllBState,
+    bytes: [u8],
+    path: str,
+    appdir: str,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let manifest = match actctx_manifest_parse(bytes, path, appdir) {
+        .Ok(m) => move m
+        .Err(e) => return .Err(e)
+    }
+    actctx_install_manifest(mut st, move manifest)
+}
+
+priv fn actctx_check_live(st: NtdllBState, id: u64) -> i32 {
+    let .Some(ctx) = st.actctx_contexts.get_view(id) else {
+        return STATUS_INVALID_HANDLE
+    }
+    if ctx.disabled {
+        return STATUS_SXS_PROCESS_DEFAULT_ALREADY_SET
+    }
+    STATUS_SUCCESS
+}
+
+priv fn actctx_addref(mut st: NtdllBState, id: u64) -> i32 {
+    let .Some(ctx) = st.actctx_contexts.remove(id) else {
+        return STATUS_INVALID_HANDLE
+    }
+    if ctx.disabled {
+        st.actctx_contexts.insert(id, move ctx)
+        return STATUS_SXS_PROCESS_DEFAULT_ALREADY_SET
+    }
+    let .Some(nr) = checked_add64(ctx.refs, 1u64) else {
+        st.actctx_contexts.insert(id, move ctx)
+        return STATUS_NO_MEMORY
+    }
+    ctx.refs = nr
+    st.actctx_contexts.insert(id, move ctx)
+    STATUS_SUCCESS
+}
+
+priv fn actctx_release(mut st: NtdllBState, id: u64) needs { port_guest_mem.GuestMemSys } {
+    if id == 0u64 { return }
+    let .Some(ctx) = st.actctx_contexts.remove(id) else { return }
+    if ctx.refs <= 1u64 {
+        actctx_free_manifest_sections(mut st, ctx.manifest)
+    } else {
+        ctx.refs -= 1u64
+        st.actctx_contexts.insert(id, move ctx)
+    }
+}
+
+priv fn actctx_read_str_w(address: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if address == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(units) = read_wide_units_z_checked(address, 65536u64) else {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    units_to_str_strict(units)
+}
+
+priv fn actctx_active(st: NtdllBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let .Some(frames) = st.actctx_stacks.get_view(tid) else { return 0u64 }
+    if frames.is_empty() { return 0u64 }
+    frames[frames.len() - 1u64].context
+}
+
+priv fn actctx_set_top(address: u64) needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va == 0u64 { return }
+    wr_u64_raw(wrap_add64(teb_va, TEB_ACTCTX_STACK_PTR), wrap_add64(teb_va, TEB_ACTCTX_STACK))
+    wr_u64_raw(wrap_add64(teb_va, TEB_ACTCTX_STACK), address)
+}
+
+priv fn actctx_drop_frame(mut st: NtdllBState, frame: ActCtxFrame) needs { port_guest_mem.GuestMemSys } {
+    if frame.owned && frame.address != 0u64 {
+        let _ = state_heap_free(mut st, frame.address)
+    }
+    actctx_release(mut st, frame.context)
+}
+
+priv fn actctx_push(
+    mut st: NtdllBState,
+    context: u64,
+    provided_addr: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let frames = st.actctx_stacks.remove(tid) ?? []
+    let previous = if frames.is_empty() { 0u64 } else { frames[frames.len() - 1u64].address }
+    if provided_addr != 0u64 {
+        if reg_writable(provided_addr, 20u64).is_err() {
+            if !frames.is_empty() { st.actctx_stacks.insert(tid, move frames) }
+            return .Err(STATUS_ACCESS_VIOLATION)
+        }
+        for f in frames {
+            if f.address == provided_addr {
+                st.actctx_stacks.insert(tid, move frames)
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+        }
+    }
+    if context != 0u64 {
+        let rc = actctx_addref(mut st, context)
+        if rc != STATUS_SUCCESS {
+            if !frames.is_empty() { st.actctx_stacks.insert(tid, move frames) }
+            return .Err(rc)
+        }
+    }
+    let frame = ActCtxFrame { context: context, address: 0u64, owned: false }
+    if provided_addr != 0u64 {
+        let ok = reg_wr_u64(provided_addr, previous).is_ok()
+            && reg_wr_u64(wrap_add64(provided_addr, 8u64), context).is_ok()
+            && reg_wr_u32(wrap_add64(provided_addr, 16u64), 0u32).is_ok()
+        if !ok {
+            actctx_release(mut st, context)
+            if !frames.is_empty() { st.actctx_stacks.insert(tid, move frames) }
+            return .Err(STATUS_ACCESS_VIOLATION)
+        }
+        frame.address = provided_addr
+    } else {
+        let va = state_heap_alloc(mut st, 24u64, false)
+        if va == 0u64 {
+            actctx_release(mut st, context)
+            if !frames.is_empty() { st.actctx_stacks.insert(tid, move frames) }
+            return .Err(STATUS_NO_MEMORY)
+        }
+        wr_u64_raw(va, previous)
+        wr_u64_raw(va + 8u64, context)
+        wr_u64_raw(va + 16u64, 8u64)
+        frame.address = va
+        frame.owned = true
+    }
+    let cookie = frame.address
+    frames.push(frame)
+    st.actctx_stacks.insert(tid, move frames)
+    actctx_set_top(cookie)
+    .Ok(cookie)
+}
+
+pub fn actctx_deactivate(
+    mut st: NtdllBState,
+    flags: u32,
+    cookie: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let .Some(frames) = st.actctx_stacks.remove(tid) else {
+        return STATUS_SXS_INVALID_DEACTIVATION
+    }
+    let found = false
+    let idx: u64 = 0u64
+    let i = frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        if frames[i].address == cookie {
+            found = true
+            idx = i
+            break
+        }
+    }
+    if !found {
+        st.actctx_stacks.insert(tid, move frames)
+        return STATUS_SXS_INVALID_DEACTIVATION
+    }
+    if (flags & 1u32) == 0u32 && idx + 1u64 != frames.len() {
+        st.actctx_stacks.insert(tid, move frames)
+        return STATUS_SXS_EARLY_DEACTIVATION
+    }
+    while frames.len() > idx {
+        if (try frames.pop()).ok() is .Some(f) {
+            actctx_drop_frame(mut st, f)
+        }
+    }
+    let top = if frames.is_empty() { 0u64 } else { frames[frames.len() - 1u64].address }
+    if !frames.is_empty() {
+        st.actctx_stacks.insert(tid, move frames)
+    }
+    actctx_set_top(top)
+    STATUS_SUCCESS
+}
+
+// ---------------------------------------------------------------------------
+// Exported NTDLL activation context routines (18 exports)
+// ---------------------------------------------------------------------------
+
+pub fn actctx_create(
+    mut st: NtdllBState,
+    desc: u64,
+    wide: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if desc == 0u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    let loaded = actctx_manifest_load(desc, wide)
+    win32_rt_base.tls_set_last_error(saved)
+    let manifest = match loaded {
+        .Ok(m) => move m
+        .Err(e) => return .Err(e)
+    }
+    actctx_install_manifest(mut st, move manifest)
+}
+
+pub fn rtl_create_activation_context(
+    mut st: NtdllBState,
+    out: u64,
+    desc: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if reg_writable(out, 8u64).is_err() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    match actctx_create(mut st, desc, true) {
+        .Err(status) => status
+        .Ok(id) => {
+            match reg_wr_u64(out, id) {
+                .Ok(_) => STATUS_SUCCESS
+                .Err(status) => {
+                    actctx_release(mut st, id)
+                    status
+                }
+            }
+        }
+    }
+}
+
+pub fn rtl_add_ref_activation_context(mut st: NtdllBState, ctx: u64) {
+    let _ = actctx_addref(mut st, ctx)
+}
+
+pub fn rtl_release_activation_context(
+    mut st: NtdllBState,
+    ctx: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    actctx_release(mut st, ctx)
+}
+
+pub fn rtl_zombify_activation_context(mut st: NtdllBState, ctx: u64) -> i32 {
+    let .Some(entry) = st.actctx_contexts.remove(ctx) else {
+        return STATUS_INVALID_HANDLE
+    }
+    entry.disabled = true
+    st.actctx_contexts.insert(ctx, move entry)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_activate_activation_context_ex(
+    mut st: NtdllBState,
+    _flags: u32,
+    thread: u64,
+    ctx: u64,
+    cookie: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if thread == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if thread != win32_rt_base.tls_get_teb() {
+        return STATUS_NOT_SUPPORTED
+    }
+    if reg_writable(cookie, 8u64).is_err() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    match actctx_push(mut st, ctx, 0u64) {
+        .Err(status) => status
+        .Ok(id) => {
+            match reg_wr_u64(cookie, id) {
+                .Ok(_) => STATUS_SUCCESS
+                .Err(status) => {
+                    let _ = actctx_deactivate(mut st, 0u32, id)
+                    status
+                }
+            }
+        }
+    }
+}
+
+pub fn rtl_activate_activation_context(
+    mut st: NtdllBState,
+    flags: u32,
+    ctx: u64,
+    cookie: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    rtl_activate_activation_context_ex(mut st, flags, teb_va, ctx, cookie)
+}
+
+pub fn rtl_deactivate_activation_context(
+    mut st: NtdllBState,
+    flags: u32,
+    cookie: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let status = actctx_deactivate(mut st, flags, cookie)
+    if status != STATUS_SUCCESS {
+        let code = status.cast_unsigned()
+        NtdllBHost.raise_exception(code, 0u32, "RtlDeactivateActivationContext")
+        st.pending_outcome = .Some(.RaiseException { code: code, flags: 0u32 })
+    }
+}
+
+pub fn rtl_activate_activation_context_unsafe_fast(
+    mut st: NtdllBState,
+    frame: u64,
+    ctx: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if frame == 0u64 { return 0u64 }
+    let slot = wrap_add64(frame, 16u64)
+    if slot == 0u64 { return 0u64 }
+    (actctx_push(mut st, ctx, slot)).ok() ?? 0u64
+}
+
+pub fn rtl_deactivate_activation_context_unsafe_fast(
+    mut st: NtdllBState,
+    frame: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    rtl_deactivate_activation_context(mut st, 0u32, wrap_add64(frame, 16u64))
+}
+
+pub fn rtl_free_thread_activation_context_stack(
+    mut st: NtdllBState,
+) needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    if st.actctx_stacks.remove(tid) is .Some(frames) {
+        for f in frames {
+            actctx_drop_frame(mut st, f)
+        }
+    }
+    actctx_set_top(0u64)
+}
+
+pub fn rtl_free_activation_context_stack(
+    mut st: NtdllBState,
+    stack: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if stack == wrap_add64(teb_va, TEB_ACTCTX_STACK) {
+        rtl_free_thread_activation_context_stack(mut st)
+    }
+}
+
+pub fn rtl_get_active_activation_context(
+    mut st: NtdllBState,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let id = actctx_active(st)
+    if reg_writable(out, 8u64).is_err() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if id != 0u64 {
+        let rc = actctx_addref(mut st, id)
+        if rc != STATUS_SUCCESS { return rc }
+    }
+    match reg_wr_u64(out, id) {
+        .Ok(_) => STATUS_SUCCESS
+        .Err(err) => {
+            actctx_release(mut st, id)
+            err
+        }
+    }
+}
+
+pub fn rtl_is_activation_context_active(
+    st: NtdllBState,
+    ctx: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if ctx != 0u64 && actctx_check_live(st, ctx) != STATUS_SUCCESS {
+        return 0u8
+    }
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let .Some(frames) = st.actctx_stacks.get_view(tid) else { return 0u8 }
+    for i in 0u64..frames.len() {
+        if frames[i].context == ctx {
+            return 1u8
+        }
+    }
+    0u8
+}
+
+pub fn rtl_query_activation_context_application_settings(
+    st: NtdllBState,
+    flags: u32,
+    ctx: u64,
+    ns_ptr: u64,
+    name_ptr: u64,
+    buffer: u64,
+    capacity: u64,
+    written: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if flags != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let ns = if ns_ptr == 0u64 {
+        ACTCTX_DEFAULT_NS
+    } else {
+        match actctx_read_str_w(ns_ptr) {
+            .Ok(text) => {
+                if !actctx_settings_ns(text) {
+                    return STATUS_INVALID_PARAMETER
+                }
+                move text
+            }
+            .Err(e) => return e
+        }
+    }
+    let key = match actctx_read_str_w(name_ptr) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    if ctx == 0u64 {
+        return STATUS_SXS_KEY_NOT_FOUND
+    }
+    let rc = actctx_check_live(st, ctx)
+    if rc != STATUS_SUCCESS { return rc }
+    let .Some(entry) = st.actctx_contexts.get_view(ctx) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let found = false
+    let val = ""
+    for s in entry.manifest.settings {
+        if s.ns == ns && s.name == key {
+            val = s.value.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        return STATUS_SXS_KEY_NOT_FOUND
+    }
+    let bytes = str_to_wide_bytes(val)
+    bytes.push(0u8)
+    bytes.push(0u8)
+    let units = bytes.len() / 2u64
+    if written != 0u64 && reg_wr_u64(written, units).is_err() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if capacity < units {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    match reg_write_bytes(buffer, bytes) {
+        .Ok(_) => STATUS_SUCCESS
+        .Err(e) => e
+    }
+}
+
+priv fn actctx_keyed_size(
+    flags: u32,
+    ns_ptr: u64,
+    data: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ns_ptr != 0u64 || (flags & not32(1u32)) != 0u32 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if data == 0u64 {
+        return .Ok(0u64)
+    }
+    let size = match reg_rd_u32(data) {
+        .Ok(v) => v.to_u64()
+        .Err(e) => return .Err(e)
+    }
+    if size < 64u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    .Ok(size)
+}
+
+priv fn actctx_publish_key(
+    mut st: NtdllBState,
+    id: u64,
+    flags: u32,
+    base: u64,
+    byte_len: u64,
+    global_len: u64,
+    span: ActCtxSpan,
+    data: u64,
+    size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if data == 0u64 {
+        return STATUS_SUCCESS
+    }
+    let length: u64 = if size >= 68u64 { 68u64 } else { 64u64 }
+    let out = make_zero_vec(length)
+    buf_wr_u32(mut out, 0u64, low_u32(size))
+    buf_wr_u32(mut out, 4u64, 1u32)
+    buf_wr_u64(mut out, 8u64, base + span.offset)
+    buf_wr_u32(mut out, 16u64, low_u32(span.size))
+    if global_len != 0u64 {
+        buf_wr_u64(mut out, 24u64, base + 40u64)
+        buf_wr_u32(mut out, 32u64, low_u32(global_len))
+    }
+    buf_wr_u64(mut out, 40u64, base)
+    buf_wr_u32(mut out, 48u64, low_u32(byte_len))
+    if (flags & 1u32) != 0u32 {
+        let rc = actctx_addref(mut st, id)
+        if rc != STATUS_SUCCESS { return rc }
+        buf_wr_u64(mut out, 56u64, id)
+    }
+    if length >= 68u64 {
+        buf_wr_u32(mut out, 64u64, 1u32)
+    }
+    match reg_write_bytes(data, out) {
+        .Ok(_) => STATUS_SUCCESS
+        .Err(e) => {
+            if (flags & 1u32) != 0u32 {
+                actctx_release(mut st, id)
+            }
+            e
+        }
+    }
+}
+
+pub fn rtl_find_activation_context_section_string(
+    mut st: NtdllBState,
+    flags: u32,
+    ns_ptr: u64,
+    kind: u32,
+    key_ptr: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let size = match actctx_keyed_size(flags, ns_ptr, data) {
+        .Ok(n) => n
+        .Err(e) => return e
+    }
+    if key_ptr == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let raw_text = match reg_read_counted_unicode(key_ptr, false) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if raw_text.is_empty() {
+        return STATUS_INVALID_PARAMETER
+    }
+    let text = str_to_upper_ascii_bmp(raw_text)
+    let id = actctx_active(st)
+    if id == 0u64 {
+        return STATUS_SXS_KEY_NOT_FOUND
+    }
+    let rc = actctx_check_live(st, id)
+    if rc != STATUS_SUCCESS { return rc }
+    let .Some(entry) = st.actctx_contexts.get_view(id) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let found = false
+    let base: u64 = 0u64
+    let byte_len: u64 = 0u64
+    let global_len: u64 = 0u64
+    let span = ActCtxSpan {}
+    if kind == 2u32 {
+        if entry.manifest.dlls.strings.lookup(text) is .Some(sp) {
+            base = entry.manifest.dlls.base_va
+            byte_len = entry.manifest.dlls.byte_len
+            global_len = entry.manifest.dlls.global_len
+            span = sp
+            found = true
+        }
+    } else if kind == 3u32 {
+        if entry.manifest.classes.strings.lookup(text) is .Some(sp) {
+            base = entry.manifest.classes.base_va
+            byte_len = entry.manifest.classes.byte_len
+            global_len = entry.manifest.classes.global_len
+            span = sp
+            found = true
+        }
+    } else {
+        return STATUS_SXS_KEY_NOT_FOUND
+    }
+    if !found {
+        return STATUS_SXS_KEY_NOT_FOUND
+    }
+    actctx_publish_key(mut st, id, flags, base, byte_len, global_len, span, data, size)
+}
+
+pub fn rtl_find_activation_context_section_guid(
+    mut st: NtdllBState,
+    flags: u32,
+    ns_ptr: u64,
+    kind: u32,
+    key_ptr: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if key_ptr == 0u64 || data == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let size = match actctx_keyed_size(flags, ns_ptr, data) {
+        .Ok(n) => n
+        .Err(e) => return e
+    }
+    let .Ok(gbytes) = reg_read_bytes(key_ptr, 16u64) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let guid = Guid16.from_bytes(gbytes)
+    let id = actctx_active(st)
+    if kind != 6u32 || id == 0u64 {
+        return STATUS_SXS_KEY_NOT_FOUND
+    }
+    let rc = actctx_check_live(st, id)
+    if rc != STATUS_SUCCESS { return rc }
+    let .Some(entry) = st.actctx_contexts.get_view(id) else {
+        return STATUS_INVALID_HANDLE
+    }
+    let .Some(span) = actctx_section_find_guid(entry.manifest.libraries, guid) else {
+        return STATUS_SXS_KEY_NOT_FOUND
+    }
+    let base = entry.manifest.libraries.base_va
+    let byte_len = entry.manifest.libraries.byte_len
+    let global_len = entry.manifest.libraries.global_len
+    actctx_publish_key(mut st, id, flags, base, byte_len, global_len, span, data, size)
+}
+
+priv fn actctx_add_record_string(mut out: Vec<u8>, base: u64, field: u64, text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    let address = wrap_add64(base, out.len())
+    buf_wr_u64(mut out, field, address)
+    let bytes = str_to_wide_bytes(text)
+    let len = bytes.len()
+    extend_bytes(mut out, bytes)
+    out.push(0u8)
+    out.push(0u8)
+    len
+}
+
+priv fn actctx_build_query_record_from(
+    id: u64,
+    m_path: str,
+    m_appdir: str,
+    m_identity: str,
+    m_files_len: u64,
+    m_file_at: Option<str>,
+    m_runlevel: u32,
+    m_ui_access: bool,
+    m_compat: [Guid16],
+    index: u64,
+    class: u32,
+    base: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if class == 2u32 {
+        let out = make_zero_vec(64u64)
+        let path_len = actctx_add_record_string(mut out, base, 40u64, m_path)
+        let dir_len = actctx_add_record_string(mut out, base, 56u64, m_appdir)
+        let nonzero: u32 = if id != 0u64 { 1u32 } else { 0u32 }
+        buf_wr_u32(mut out, 4u64, nonzero)
+        buf_wr_u32(mut out, 8u64, nonzero)
+        buf_wr_u32(mut out, 12u64, if path_len == 0u64 { 0u32 } else { 2u32 })
+        buf_wr_u32(mut out, 16u64, low_u32(path_len / 2u64))
+        buf_wr_u32(mut out, 20u64, 1u32)
+        buf_wr_u32(mut out, 28u64, if dir_len == 0u64 { 1u32 } else { 2u32 })
+        buf_wr_u32(mut out, 32u64, low_u32(dir_len / 2u64))
+        return .Ok(move out)
+    }
+    if class == 3u32 {
+        if id == 0u64 || index == 0u64 {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        let which = match reg_rd_u32(index) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if which != 1u32 {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        let out = make_zero_vec(104u64)
+        let identity_len = actctx_add_record_string(mut out, base, 64u64, m_identity)
+        let path_len = actctx_add_record_string(mut out, base, 72u64, m_path)
+        buf_wr_u32(mut out, 4u64, low_u32(identity_len))
+        buf_wr_u32(mut out, 8u64, if path_len == 0u64 { 1u32 } else { 2u32 })
+        buf_wr_u32(mut out, 12u64, low_u32(path_len))
+        buf_wr_u32(mut out, 24u64, 1u32)
+        buf_wr_u32(mut out, 44u64, 1u32)
+        buf_wr_u32(mut out, 96u64, low_u32(m_files_len))
+        return .Ok(move out)
+    }
+    if class == 4u32 {
+        let .Some(filename) = m_file_at else {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        let out = make_zero_vec(32u64)
+        let len = actctx_add_record_string(mut out, base, 16u64, filename)
+        buf_wr_u32(mut out, 0u64, 2u32)
+        buf_wr_u32(mut out, 4u64, low_u32(len))
+        return .Ok(move out)
+    }
+    if class == 5u32 {
+        let out = make_zero_vec(12u64)
+        buf_wr_u32(mut out, 4u64, m_runlevel)
+        buf_wr_u32(mut out, 8u64, if m_ui_access { 1u32 } else { 0u32 })
+        return .Ok(move out)
+    }
+    if class == 6u32 {
+        let out = make_zero_vec(8u64 + 32u64 * m_compat.len())
+        buf_wr_u32(mut out, 0u64, low_u32(m_compat.len()))
+        for i in 0u64..m_compat.len() {
+            let off = 8u64 + i * 32u64
+            let gb = m_compat[i].to_bytes()
+            for j in 0u64..16u64 {
+                out[off + j] = gb[j]
+            }
+            buf_wr_u32(mut out, off + 16u64, 1u32)
+        }
+        return .Ok(move out)
+    }
+    .Err(STATUS_NOT_SUPPORTED)
+}
+
+priv fn actctx_query_record(
+    st: NtdllBState,
+    id: u64,
+    index: u64,
+    class: u32,
+    base: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if class == 1u32 {
+        if id != 0u64 {
+            let rc = actctx_check_live(st, id)
+            if rc != STATUS_SUCCESS { return .Err(rc) }
+        }
+        let bytes = make_zero_vec(16u64)
+        buf_wr_u64(mut bytes, 0u64, id)
+        return .Ok(move bytes)
+    }
+    let file_idx: u64 = 0u64
+    let has_file_idx = false
+    if class == 4u32 {
+        if index == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+        let which = match reg_rd_u64(index) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if low_u32(which) != 0u32 {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        file_idx = which >> 32u64
+        has_file_idx = true
+    }
+    if id == 0u64 {
+        return actctx_build_query_record_from(
+            0u64, "", "", "", 0u64, .None, 0u32, false, [], index, class, base,
+        )
+    }
+    let rc = actctx_check_live(st, id)
+    if rc != STATUS_SUCCESS { return .Err(rc) }
+    let .Some(entry) = st.actctx_contexts.get_view(id) else {
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    let m_file_at: Option<str> = if has_file_idx && file_idx < entry.manifest.files.len() {
+        .Some(entry.manifest.files[file_idx].clone())
+    } else {
+        .None
+    }
+    let compat: Vec<Guid16> = []
+    for g in entry.manifest.compatibility {
+        compat.push(g)
+    }
+    actctx_build_query_record_from(
+        id,
+        entry.manifest.path,
+        entry.manifest.appdir,
+        entry.manifest.identity,
+        entry.manifest.files.len(),
+        m_file_at,
+        entry.manifest.runlevel,
+        entry.manifest.ui_access,
+        compat,
+        index,
+        class,
+        base,
+    )
+}
+
+pub fn rtl_query_information_activation_context(
+    mut st: NtdllBState,
+    flags: u32,
+    ctx: u64,
+    index: u64,
+    class: u32,
+    buffer: u64,
+    capacity: u64,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if returned != 0u64 && reg_wr_u64(returned, 0u64).is_err() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if (flags & not32(0x8000_001Cu32)) != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let sel = flags & 0x1Cu32
+    let id: u64 = if sel == 0u32 {
+        ctx
+    } else if sel == 4u32 && ctx == 0u64 {
+        actctx_active(st)
+    } else if (sel == 8u32 || sel == 16u32) && ctx != 0u64 {
+        let .Some(base) = NtdllBHost.module_from_address(ctx) else {
+            return STATUS_DLL_NOT_FOUND
+        }
+        if !NtdllBHost.is_module_live(base) {
+            return STATUS_DLL_NOT_FOUND
+        }
+        if (flags & 8u32) != 0u32 && base != ctx {
+            return STATUS_DLL_NOT_FOUND
+        }
+        actctx_module_context(st, base)
+    } else {
+        return STATUS_INVALID_PARAMETER
+    }
+    let bytes = match actctx_query_record(st, id, index, class, buffer) {
+        .Ok(b) => move b
+        .Err(e) => return e
+    }
+    let short = buffer == 0u64 || capacity < bytes.len()
+    let size = if class == 4u32 && !short { 0u64 } else { bytes.len() }
+    if returned != 0u64 && reg_wr_u64(returned, size).is_err() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if short {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    let addref = id != 0u64 && class == 1u32 && (flags & 0x8000_0000u32) == 0u32
+    if addref {
+        let rc = actctx_addref(mut st, id)
+        if rc != STATUS_SUCCESS { return rc }
+    }
+    match reg_write_bytes(buffer, bytes) {
+        .Ok(_) => STATUS_SUCCESS
+        .Err(e) => {
+            if addref {
+                actctx_release(mut st, id)
+            }
+            e
+        }
+    }
+}
+
+pub fn rtl_query_information_active_activation_context(
+    mut st: NtdllBState,
+    class: u32,
+    buffer: u64,
+    capacity: u64,
+    returned: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    rtl_query_information_activation_context(mut st, 4u32, 0u64, 0u64, class, buffer, capacity, returned)
+}

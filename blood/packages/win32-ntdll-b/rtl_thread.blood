@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Thread state and process queries. Ported from crates/win32-rt/src/ntdll/rtl_thread.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/{thread,process,error,version}.c and include/winternl.h.
+// Copyright 1996-1998 Marcus Meissner, 1996, 1997, 2000, 2003, 2018
+// Alexandre Julliard, 1998 Patrik Stridvall, 1998 and 2003 Andreas Mohr,
+// 2002 Andriy Palamarchuk, 2010 André Hentschel.
+
+namespace win32_ntdll_b
+
+priv const RT_FRAME_PREVIOUS: u64 = 8u64
+priv const RT_VER_NT_WORKSTATION: u32 = 1u32
+priv const RT_PRODUCT_PROFESSIONAL: u32 = 0x0000_0030u32
+
+priv fn rt_ensure_cookie(mut st: NtdllBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !st.pointer_cookie_init {
+        let c = port_guest_mem.GuestMemSys.random_u64()
+        st.pointer_cookie = if c == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { c }
+        st.pointer_cookie_init = true
+    }
+    st.pointer_cookie
+}
+
+pub fn rtl_encode_pointer(
+    mut st: NtdllBState,
+    ptr: u64,
+    system: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if NtdllBHost.encode_pointer(ptr, system) is .Some(v) {
+        return v
+    }
+    let c = rt_ensure_cookie(mut st)
+    rotl64(ptr, low_u32(c) & 0x3Fu32) ^ c
+}
+
+pub fn rtl_decode_pointer(
+    mut st: NtdllBState,
+    ptr: u64,
+    system: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if NtdllBHost.decode_pointer(ptr, system) is .Some(v) {
+        return v
+    }
+    let c = rt_ensure_cookie(mut st)
+    rotr64(ptr ^ c, low_u32(c) & 0x3Fu32)
+}
+
+pub fn rtl_get_process_heaps(max_count: u32, out_va: u64) -> u32 needs { NtdllBHost } {
+    NtdllBHost.get_process_heaps(max_count, out_va)
+}
+
+pub fn rtl_get_current_processor_number_ex(
+    proc_num_va: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if proc_num_va == 0u64 { return }
+    let packed = NtdllBHost.current_processor_number_ex()
+    let group = ((packed >> 16u32) & 0xFFFFu32).to_u16()
+    let number = (packed & 0xFFu32).to_u8()
+    wr_u16_raw(proc_num_va, group)
+    wr_u8_raw(proc_num_va + 2u64, number)
+    wr_u8_raw(proc_num_va + 3u64, 0u8)
+}
+
+pub fn rtl_restore_last_win32_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn rtl_get_last_nt_status() -> i32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va == 0u64 { return 0i32 }
+    rd_u32_raw(teb_va + win32_abi_core.TEB_LAST_STATUS).cast_signed()
+}
+
+pub fn rtl_get_thread_error_mode() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va == 0u64 { return 0u32 }
+    rd_u32_raw(teb_va + TEB_HARD_ERROR_MODE)
+}
+
+pub fn rtl_set_thread_error_mode(mode: u32, old: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (mode & not32(0x70u32)) != 0u32 {
+        return STATUS_INVALID_PARAMETER_1
+    }
+    if old != 0u64 {
+        wr_u32_raw(old, rtl_get_thread_error_mode())
+    }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        wr_u32_raw(teb_va + TEB_HARD_ERROR_MODE, mode)
+    }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_get_nt_global_flags() -> u32 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va == 0u64 { return 0u32 }
+    let peb_va = rd_u64_raw(teb_va + win32_abi_core.TEB_PEB)
+    if peb_va == 0u64 { return 0u32 }
+    rd_u32_raw(peb_va + win32_abi_core.PEB_NT_GLOBAL_FLAG)
+}
+
+pub fn rtl_get_frame() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va == 0u64 { return 0u64 }
+    rd_u64_raw(teb_va + TEB_ACTIVE_FRAME)
+}
+
+pub fn rtl_push_frame(frame: u64) needs { port_guest_mem.GuestMemSys } {
+    if frame == 0u64 { return }
+    let prev = rtl_get_frame()
+    wr_u64_raw(frame + RT_FRAME_PREVIOUS, prev)
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        wr_u64_raw(teb_va + TEB_ACTIVE_FRAME, frame)
+    }
+}
+
+pub fn rtl_pop_frame(frame: u64) needs { port_guest_mem.GuestMemSys } {
+    if frame == 0u64 { return }
+    let prev = rd_u64_raw(frame + RT_FRAME_PREVIOUS)
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        wr_u64_raw(teb_va + TEB_ACTIVE_FRAME, prev)
+    }
+}
+
+pub fn rtl_is_current_thread(handle: u64) -> u8 needs { NtdllBHost } {
+    if handle == CURRENT_THREAD || NtdllBHost.is_current_thread_handle(handle) { 1u8 } else { 0u8 }
+}
+
+pub fn rtl_is_current_process(handle: u64) -> u8 needs { NtdllBHost } {
+    if handle == CURRENT_PROCESS || NtdllBHost.is_current_process_handle(handle) { 1u8 } else { 0u8 }
+}
+
+pub fn rtl_get_nt_product_type(out: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if out != 0u64 {
+        wr_u32_raw(out, RT_VER_NT_WORKSTATION)
+    }
+    1u8
+}
+
+pub fn rtl_get_product_info(
+    major: u32,
+    minor: u32,
+    sp_major: u32,
+    sp_minor: u32,
+    out: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if out == 0u64 { return 0u8 }
+    if NtdllBHost.get_product_info(major, minor, sp_major, sp_minor) is .Some(ty) {
+        wr_u32_raw(out, ty)
+        return if ty != 0u32 { 1u8 } else { 0u8 }
+    }
+    if major < 6u32 {
+        wr_u32_raw(out, 0u32)
+        return 0u8
+    }
+    wr_u32_raw(out, RT_PRODUCT_PROFESSIONAL)
+    1u8
+}
+
+pub fn rtl_fls_alloc(callback: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if out == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(index) = NtdllBHost.fls_alloc(callback) else {
+        return STATUS_NOT_SUPPORTED
+    }
+    if index == FLS_OUT_OF_INDEXES {
+        return STATUS_NO_MEMORY
+    }
+    wr_u32_raw(out, index)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_fls_free(index: u32) -> i32 needs { NtdllBHost } {
+    match NtdllBHost.fls_free(index) {
+        .Some(true) => STATUS_SUCCESS
+        .Some(false) => STATUS_INVALID_PARAMETER
+        .None => STATUS_NOT_SUPPORTED
+    }
+}
+
+pub fn rtl_fls_get_value(index: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if out == 0u64 { return STATUS_INVALID_PARAMETER }
+    match NtdllBHost.fls_valid(index) {
+        .Some(true) => {}
+        .Some(false) => return STATUS_INVALID_PARAMETER
+        .None => return STATUS_NOT_SUPPORTED
+    }
+    let val = NtdllBHost.fls_get(index) ?? 0u64
+    wr_u64_raw(out, val)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_fls_set_value(index: u32, value: u64) -> i32 needs { NtdllBHost } {
+    match NtdllBHost.fls_valid(index) {
+        .Some(true) => {}
+        .Some(false) => return STATUS_INVALID_PARAMETER
+        .None => return STATUS_NOT_SUPPORTED
+    }
+    match NtdllBHost.fls_set(index, value) {
+        .Some(true) => STATUS_SUCCESS
+        .Some(false) => STATUS_INVALID_PARAMETER
+        .None => STATUS_NOT_SUPPORTED
+    }
+}

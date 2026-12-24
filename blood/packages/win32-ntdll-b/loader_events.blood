@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Guest DLL lifecycle entry lookup and unload event trace ring.
+// Ported from crates/win32-rt/src/ntdll/loader_events.rs (the 3 missing exports;
+// LdrRegisterDllNotification / LdrUnregisterDllNotification stay in `win32_ntdll`).
+// ABI and trace layout from Wine 12.0-rc2 dlls/ntdll/loader.c, tests/{rtl,exception}.c
+// and include/winternl.h, Copyright Alexandre Julliard and the Wine project.
+
+namespace win32_ntdll_b
+
+priv const UNLOAD_RECORD_SIZE: u64 = 96u64
+priv const UNLOAD_RECORD_COUNT: u64 = 64u64
+priv const UNLOAD_OFF_SIZE_U32: u64 = 0u64
+priv const UNLOAD_OFF_COUNT_U32: u64 = 4u64
+priv const UNLOAD_OFF_TRACE_PTR: u64 = 8u64
+priv const UNLOAD_OFF_RING: u64 = 16u64
+priv const UNLOAD_SLAB_BYTES: u64 = UNLOAD_OFF_RING + (UNLOAD_RECORD_SIZE * UNLOAD_RECORD_COUNT)
+
+priv fn ldr_ev_ensure_slab(mut st: NtdllBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.unload_slab_va != 0u64 {
+        return st.unload_slab_va
+    }
+    let va = state_heap_alloc(mut st, UNLOAD_SLAB_BYTES, true)
+    if va == 0u64 { return 0u64 }
+    wr_u32_raw(va + UNLOAD_OFF_SIZE_U32, UNLOAD_RECORD_SIZE.to_u32())
+    wr_u32_raw(va + UNLOAD_OFF_COUNT_U32, UNLOAD_RECORD_COUNT.to_u32())
+    wr_u64_raw(va + UNLOAD_OFF_TRACE_PTR, 0u64)
+    st.unload_slab_va = va
+    va
+}
+
+pub fn ldr_find_entry_for_address(
+    address: u64,
+    output: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(base) = NtdllBHost.module_from_address(address) else {
+        return STATUS_NO_MORE_ENTRIES
+    }
+    let .Some(entry) = NtdllBHost.module_ldr_entry(base) else {
+        return STATUS_NO_MORE_ENTRIES
+    }
+    match reg_wr_u64(output, entry) {
+        .Ok(()) => STATUS_SUCCESS
+        .Err(e) => e
+    }
+}
+
+pub fn rtl_get_unload_event_trace(mut st: NtdllBState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let slab = ldr_ev_ensure_slab(mut st)
+    if slab == 0u64 { return 0u64 }
+    slab + UNLOAD_OFF_RING
+}
+
+pub fn rtl_get_unload_event_trace_ex(
+    mut st: NtdllBState,
+    size_out: u64,
+    count_out: u64,
+    trace_out: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let slab = ldr_ev_ensure_slab(mut st)
+    if slab == 0u64 { return }
+    let _ = reg_wr_u64(size_out, slab + UNLOAD_OFF_SIZE_U32).is_ok()
+    let _ = reg_wr_u64(count_out, slab + UNLOAD_OFF_COUNT_U32).is_ok()
+    let _ = reg_wr_u64(trace_out, slab + UNLOAD_OFF_TRACE_PTR).is_ok()
+}
+
+priv fn ldr_ev_pe_dword(base: u64, bytes: u64, offset: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(end) = checked_add64(offset, 4u64) else { return .None }
+    if end > bytes { return .None }
+    let .Some(addr) = checked_add64(base, offset) else { return .None }
+    let .Some(raw) = guest_read_bytes(addr, 4u64) else { return .None }
+    .Some(buf_rd_u32(raw, 0u64))
+}
+
+/// Record one module unload event into `st`'s 64-entry guest-visible ring buffer.
+pub fn record_unload_event(
+    mut st: NtdllBState,
+    base: u64,
+    size: u32,
+    path: str,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let slab = ldr_ev_ensure_slab(mut st)
+    if slab == 0u64 { return }
+    let timestamp: u32 = 0u32
+    let checksum: u32 = 0u32
+    let sz64 = size.to_u64()
+    if ldr_ev_pe_dword(base, sz64, 0u64) is .Some(mz) {
+        if (mz & 0xFFFFu32) == 0x5A4Du32 {
+            if ldr_ev_pe_dword(base, sz64, 0x3Cu64) is .Some(nt_u32) {
+                let nt = nt_u32.to_u64()
+                if ldr_ev_pe_dword(base, sz64, nt) is .Some(pe) {
+                    if pe == 0x4550u32 {
+                        timestamp = ldr_ev_pe_dword(base, sz64, nt + 8u64) ?? 0u32
+                        checksum = ldr_ev_pe_dword(base, sz64, nt + 88u64) ?? 0u32
+                    }
+                }
+            }
+        }
+    }
+    // Extract basename after last '/' or '\\'
+    let start: u64 = 0u64
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1u64
+        }
+    }
+    let name_units = str_to_wide(path[start..path.len()])
+    let ring = slab + UNLOAD_OFF_RING
+    let idx = st.unload_next
+    let slot = ring + idx * UNLOAD_RECORD_SIZE
+    wr_u64_raw(slot, 0u64)
+    wr_u64_raw(slot + 8u64, sz64)
+    wr_u32_raw(slot + 16u64, idx.to_u32())
+    wr_u32_raw(slot + 20u64, timestamp)
+    wr_u32_raw(slot + 24u64, checksum)
+    for i in 0u64..32u64 {
+        let u: u16 = if i < 31u64 && i < name_units.len() { name_units[i] } else { 0u16 }
+        wr_u16_raw(slot + 28u64 + i * 2u64, u)
+    }
+    wr_u64_raw(slot, base)
+    wr_u64_raw(slab + UNLOAD_OFF_TRACE_PTR, ring)
+    st.unload_next = (idx + 1u64) % UNLOAD_RECORD_COUNT
+}

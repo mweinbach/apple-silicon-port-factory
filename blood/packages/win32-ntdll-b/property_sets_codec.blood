@@ -1,0 +1,1052 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// NT 4.0 native property-set constants, `CMappedStream` guest vtable bridge,
+// codepage conversion, MS-OLEPS v0 `SERIALIZEDPROPERTYVALUE` codec, and atomic
+// `PMemoryAllocator` publication batch for `win32_ntdll_b`.
+// Ported from crates/win32-rt/src/ntdll/property_sets.rs.
+// All `CMappedStream` and `SysAllocStringLen` pointer out-parameters use guest
+// heap scratch allocations (`state_heap_alloc`), never Blood stack pointers.
+
+namespace win32_ntdll_b
+
+pub const PS_CREATEPROP_READ: u16 = 0x0000u16
+pub const PS_CREATEPROP_WRITE: u16 = 0x0001u16
+pub const PS_CREATEPROP_CREATE: u16 = 0x0002u16
+pub const PS_CREATEPROP_CREATEIF: u16 = 0x0003u16
+pub const PS_CREATEPROP_DELETE: u16 = 0x0004u16
+pub const PS_CREATEPROP_MODEMASK: u16 = 0x000Fu16
+pub const PS_CREATEPROP_NONSIMPLE: u16 = 0x0010u16
+pub const PS_CREATEPROP_VALID_MASK: u16 = 0x001Fu16
+
+pub const PS_ENUMPROP_NONAMES: u32 = 0x0000_0001u32
+
+pub const PS_PROPSETFLAG_NONSIMPLE: u32 = 0x0000_0001u32
+pub const PS_PROPSETFLAG_ANSI: u32 = 0x0000_0002u32
+
+pub const PS_CBMAXPROPSETSTREAM: u64 = 256u64 * 1024u64
+pub const PS_CCH_MAXPROPNAME: u64 = 255u64
+
+pub const PS_PROPSET_BYTEORDER: u16 = 0xFFFEu16
+pub const PS_OSKIND_WIN32_NT4: u32 = 0x0002_0004u32
+
+pub const PS_CP_WINUNICODE: u16 = 1200u16
+pub const PS_CP_UTF8: u16 = 65001u16
+
+pub const PS_PID_DICTIONARY: u32 = 0u32
+pub const PS_PID_CODEPAGE: u32 = 1u32
+pub const PS_PID_FIRST_USABLE: u32 = 2u32
+pub const PS_PID_LOCALE: u32 = 0x8000_0000u32
+pub const PS_PID_MIN_READONLY: u32 = 0x8000_0000u32
+pub const PS_PID_ILLEGAL: u32 = 0xFFFF_FFFFu32
+pub const PS_MAXULONG: u32 = 0xFFFF_FFFFu32
+
+pub const PS_PRSPEC_LPWSTR: u32 = 0u32
+pub const PS_PRSPEC_PROPID: u32 = 1u32
+
+pub const PS_VT_EMPTY: u16 = 0u16
+pub const PS_VT_NULL: u16 = 1u16
+pub const PS_VT_I2: u16 = 2u16
+pub const PS_VT_BSTR: u16 = 8u16
+pub const PS_VT_BOOL: u16 = 11u16
+pub const PS_VT_VARIANT: u16 = 12u16
+pub const PS_VT_DECIMAL: u16 = 14u16
+pub const PS_VT_UI4: u16 = 19u16
+pub const PS_VT_LPSTR: u16 = 30u16
+pub const PS_VT_LPWSTR: u16 = 31u16
+pub const PS_VT_BLOB: u16 = 65u16
+pub const PS_VT_STREAM: u16 = 66u16
+pub const PS_VT_STORAGE: u16 = 67u16
+pub const PS_VT_STREAMED_OBJECT: u16 = 68u16
+pub const PS_VT_STORED_OBJECT: u16 = 69u16
+pub const PS_VT_BLOB_OBJECT: u16 = 70u16
+pub const PS_VT_CF: u16 = 71u16
+pub const PS_VT_CLSID: u16 = 72u16
+pub const PS_VT_VECTOR: u16 = 0x1000u16
+
+pub const PS_MAX_DEPTH: u64 = 16u64
+pub const PS_MAX_LEN: u64 = 0xFFFF_FFFFu64
+pub const PS_HEADER_SIZE: u64 = 28u64
+pub const PS_FORMAT_OFFSET_SIZE: u64 = 20u64
+
+/// `FMTID_DocSummaryInformation` (`d5cdd502-2e9c-101b-9397-08002b2cf9ae`).
+pub const PS_FMTID_DOC_SUMMARY: Guid16 = Guid16 {
+    lo: 0x101B_2E9C_D5CD_D502u64
+    hi: 0xAEF9_2C2B_0008_9793u64
+}
+
+/// `FMTID_UserDefinedProperties` (`d5cdd505-2e9c-101b-9397-08002b2cf9ae`).
+pub const PS_FMTID_USER_DEFINED: Guid16 = Guid16 {
+    lo: 0x101B_2E9C_D5CD_D505u64
+    hi: 0xAEF9_2C2B_0008_9793u64
+}
+
+pub const PS_SCRATCH_BYTES: u64 = 80u64
+priv const PS_SCRATCH_HR: u64 = 0u64
+priv const PS_SCRATCH_PV: u64 = 8u64
+priv const PS_SCRATCH_STAT: u64 = 16u64
+
+priv const PS_SLOT_OPEN: u64 = 0u64
+priv const PS_SLOT_CLOSE: u64 = 1u64
+priv const PS_SLOT_REOPEN: u64 = 2u64
+priv const PS_SLOT_MAP: u64 = 4u64
+priv const PS_SLOT_UNMAP: u64 = 5u64
+priv const PS_SLOT_FLUSH: u64 = 6u64
+priv const PS_SLOT_GET_SIZE: u64 = 7u64
+priv const PS_SLOT_SET_SIZE: u64 = 8u64
+priv const PS_SLOT_LOCK: u64 = 9u64
+priv const PS_SLOT_UNLOCK: u64 = 10u64
+priv const PS_SLOT_QUERY_TIMESTAMPS: u64 = 11u64
+priv const PS_SLOT_IS_WRITEABLE: u64 = 14u64
+priv const PS_SLOT_IS_MODIFIED: u64 = 15u64
+priv const PS_SLOT_SET_MODIFIED: u64 = 16u64
+
+pub fn ps_is_indirect_vt(vt: u16) -> bool {
+    vt == PS_VT_STREAM || vt == PS_VT_STORAGE || vt == PS_VT_STREAMED_OBJECT || vt == PS_VT_STORED_OBJECT
+}
+
+pub fn ps_is_valid_user_pid(pid: u32) -> bool {
+    pid >= PS_PID_FIRST_USABLE && pid < PS_PID_MIN_READONLY
+}
+
+pub fn ps_span(ptr: u64, len: u64, write: bool) -> Result<(), i32> needs { NtdllBHost } {
+    if len != 0u64 {
+        if ptr == 0u64 || len > PS_MAX_LEN || checked_add64(ptr, len).is_none() || !guest_accessible(ptr, len, write) {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+    }
+    .Ok(())
+}
+
+pub fn ps_product(a: u64, b: u64) -> Result<u64, i32> {
+    let .Some(v) = checked_mul64(a, b) else { return .Err(STATUS_INVALID_PARAMETER) }
+    if v > PS_MAX_LEN { return .Err(STATUS_INVALID_PARAMETER) }
+    .Ok(v)
+}
+
+pub fn ps_validate_fn(target: u64) -> Result<u64, i32> needs { NtdllBHost } {
+    if target == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    if NtdllBHost.is_valid_callback(target) {
+        if NtdllBHost.has_guest_dispatcher() {
+            return .Ok(target)
+        }
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if NtdllBHost.is_valid_exec_target(target) {
+        return .Ok(target)
+    }
+    .Err(STATUS_INVALID_PARAMETER)
+}
+
+pub fn ps_vtable_method(object: u64, slot: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ps_span(object, 8u64, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+    let vtable = rd_u64_raw(object)
+    let .Some(n) = checked_add64(slot, 1u64) else { return .Err(STATUS_INVALID_PARAMETER) }
+    let .Some(len) = checked_mul64(n, 8u64) else { return .Err(STATUS_INVALID_PARAMETER) }
+    if ps_span(vtable, len, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+    ps_validate_fn(rd_u64_raw(vtable + slot * 8u64))
+}
+
+pub fn ps_append_bytes(mut out: Vec<u8>, bytes: [u8]) -> Result<(), i32> {
+    if bytes.len() > PS_MAX_LEN - out.len() {
+        return .Err(STATUS_BUFFER_OVERFLOW)
+    }
+    extend_bytes(mut out, bytes)
+    .Ok(())
+}
+
+pub fn ps_pad4(mut out: Vec<u8>) -> Result<(), i32> {
+    let rem = (4u64 - (out.len() & 3u64)) & 3u64
+    if rem > PS_MAX_LEN - out.len() {
+        return .Err(STATUS_BUFFER_OVERFLOW)
+    }
+    for _i in 0u64..rem {
+        out.push(0u8)
+    }
+    .Ok(())
+}
+
+pub fn ps_read_guid_va(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys } {
+    Guid16 { lo: rd_u64_raw(va), hi: rd_u64_raw(va + 8u64) }
+}
+
+pub fn ps_write_guid_va(va: u64, g: Guid16) needs { port_guest_mem.GuestMemSys } {
+    wr_u64_raw(va, g.lo)
+    wr_u64_raw(va + 8u64, g.hi)
+}
+
+pub fn ps_read_terminated_bytes(addr: u64, unit_size: u64, max_units: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if addr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let out: Vec<u8> = []
+    for i in 0u64..=max_units {
+        let .Some(off) = checked_mul64(i, unit_size) else { return .Err(STATUS_INVALID_PARAMETER) }
+        let .Some(p) = checked_add64(addr, off) else { return .Err(STATUS_INVALID_PARAMETER) }
+        if !guest_accessible(p, unit_size, false) { return .Err(STATUS_INVALID_PARAMETER) }
+        if unit_size == 1u64 {
+            let b = rd_u8_raw(p)
+            if b == 0u8 { return .Ok(move out) }
+            if i == max_units { return .Err(STATUS_INVALID_PARAMETER) }
+            out.push(b)
+        } else {
+            let u = rd_u16_raw(p)
+            if u == 0u16 { return .Ok(move out) }
+            if i == max_units { return .Err(STATUS_INVALID_PARAMETER) }
+            push_u16_le(mut out, u)
+        }
+    }
+    .Err(STATUS_INVALID_PARAMETER)
+}
+
+// ---------------------------------------------------------------------------
+// CMappedStream guest vtable bridge (scratch-backed, zero host stack pointers)
+// ---------------------------------------------------------------------------
+
+pub fn ps_stream_preflight(ms: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let slots: [u64; 14] = [
+        PS_SLOT_OPEN, PS_SLOT_CLOSE, PS_SLOT_REOPEN, PS_SLOT_MAP, PS_SLOT_UNMAP,
+        PS_SLOT_FLUSH, PS_SLOT_GET_SIZE, PS_SLOT_SET_SIZE, PS_SLOT_LOCK, PS_SLOT_UNLOCK,
+        PS_SLOT_QUERY_TIMESTAMPS, PS_SLOT_IS_WRITEABLE, PS_SLOT_IS_MODIFIED, PS_SLOT_SET_MODIFIED,
+    ]
+    for slot in slots {
+        if ps_vtable_method(ms, slot).is_err() {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+    }
+    .Ok(())
+}
+
+pub fn ps_stream_open(ms: u64, scratch: u64, np: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_OPEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let hr_va = scratch + PS_SCRATCH_HR
+    wr_u32_raw(hr_va, 0u32)
+    let _ = NtdllBHost.call_guest8(f, ms, np, hr_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let hr = rd_u32_raw(hr_va).cast_signed()
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+pub fn ps_stream_close(ms: u64, scratch: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_CLOSE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let hr_va = scratch + PS_SCRATCH_HR
+    wr_u32_raw(hr_va, 0u32)
+    let _ = NtdllBHost.call_guest8(f, ms, hr_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let hr = rd_u32_raw(hr_va).cast_signed()
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+pub fn ps_stream_reopen(ms: u64, scratch: u64, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_REOPEN) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pv_va = scratch + PS_SCRATCH_PV
+    let hr_va = scratch + PS_SCRATCH_HR
+    wr_u64_raw(pv_va, pv)
+    wr_u32_raw(hr_va, 0u32)
+    let _ = NtdllBHost.call_guest8(f, ms, pv_va, hr_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let new_pv = rd_u64_raw(pv_va)
+    let hr = rd_u32_raw(hr_va).cast_signed()
+    if hr < 0i32 { .Err(hr) } else { .Ok(new_pv) }
+}
+
+pub fn ps_stream_map(ms: u64, scratch: u64, create: bool, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_MAP) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pv_va = scratch + PS_SCRATCH_PV
+    wr_u64_raw(pv_va, pv)
+    let _ = NtdllBHost.call_guest8(f, ms, if create { 1u64 } else { 0u64 }, pv_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Ok(rd_u64_raw(pv_va))
+}
+
+pub fn ps_stream_unmap(ms: u64, scratch: u64, flush: bool, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_UNMAP) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pv_va = scratch + PS_SCRATCH_PV
+    wr_u64_raw(pv_va, pv)
+    let _ = NtdllBHost.call_guest8(f, ms, if flush { 1u64 } else { 0u64 }, pv_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Ok(rd_u64_raw(pv_va))
+}
+
+pub fn ps_stream_flush(ms: u64, scratch: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_FLUSH) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let hr_va = scratch + PS_SCRATCH_HR
+    wr_u32_raw(hr_va, 0u32)
+    let _ = NtdllBHost.call_guest8(f, ms, hr_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let hr = rd_u32_raw(hr_va).cast_signed()
+    if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+}
+
+pub fn ps_stream_get_size(ms: u64, scratch: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_GET_SIZE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let hr_va = scratch + PS_SCRATCH_HR
+    wr_u32_raw(hr_va, 0u32)
+    let size = low_u32(NtdllBHost.call_guest8(f, ms, hr_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
+    let hr = rd_u32_raw(hr_va).cast_signed()
+    if hr < 0i32 { .Err(hr) } else { .Ok(size.to_u64()) }
+}
+
+pub fn ps_stream_set_size(ms: u64, scratch: u64, cb: u32, persistent: bool, pv: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_SET_SIZE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let pv_va = scratch + PS_SCRATCH_PV
+    let hr_va = scratch + PS_SCRATCH_HR
+    wr_u64_raw(pv_va, pv)
+    wr_u32_raw(hr_va, 0u32)
+    let _ = NtdllBHost.call_guest8(
+        f, ms, cb.to_u64(), if persistent { 1u64 } else { 0u64 }, pv_va, hr_va, 0u64, 0u64, 0u64,
+    )
+    let new_pv = rd_u64_raw(pv_va)
+    let hr = rd_u32_raw(hr_va).cast_signed()
+    if hr < 0i32 { .Err(hr) } else { .Ok(new_pv) }
+}
+
+pub fn ps_stream_lock(ms: u64, exclusive: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_LOCK) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let st = low_u32(NtdllBHost.call_guest8(f, ms, if exclusive { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)).cast_signed()
+    if st < 0i32 { .Err(st) } else { .Ok(()) }
+}
+
+pub fn ps_stream_unlock(ms: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ps_vtable_method(ms, PS_SLOT_UNLOCK) is .Ok(f) {
+        let _ = NtdllBHost.call_guest8(f, ms, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+/// Returns `(mtime, ctime, atime)` packed as 3 raw 64-bit `FILETIME` values.
+pub fn ps_stream_query_timestamps(ms: u64, scratch: u64, non_simple: bool) -> Result<(u64, u64, u64), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_QUERY_TIMESTAMPS) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let stat_va = scratch + PS_SCRATCH_STAT
+    for i in 0u64..8u64 {
+        wr_u64_raw(stat_va + i * 8u64, 0u64)
+    }
+    let _ = NtdllBHost.call_guest8(f, ms, stat_va, if non_simple { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Ok((rd_u64_raw(stat_va + 36u64), rd_u64_raw(stat_va + 44u64), rd_u64_raw(stat_va + 52u64)))
+}
+
+pub fn ps_stream_is_writeable(ms: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_IS_WRITEABLE) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(low_u8(NtdllBHost.call_guest8(f, ms, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) != 0u8)
+}
+
+pub fn ps_stream_is_modified(ms: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_IS_MODIFIED) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(low_u8(NtdllBHost.call_guest8(f, ms, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)) != 0u8)
+}
+
+pub fn ps_stream_set_modified(ms: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let f = match ps_vtable_method(ms, PS_SLOT_SET_MODIFIED) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let _ = NtdllBHost.call_guest8(f, ms, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Ok(())
+}
+
+pub fn ps_stream_write_bytes(ms: u64, scratch: u64, pv: u64, bytes: [u8]) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if bytes.len() > PS_CBMAXPROPSETSTREAM {
+        return .Err(STATUS_BUFFER_OVERFLOW)
+    }
+    let cur = match ps_stream_set_size(ms, scratch, low_u32(bytes.len()), true, pv) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if !bytes.is_empty() {
+        if cur == 0u64 {
+            cur = match ps_stream_map(ms, scratch, true, cur) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+        }
+        if ps_span(cur, bytes.len(), true).is_err() {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        port_guest_mem.GuestMemSys.write_from(cur, bytes, bytes.len())
+    }
+    if ps_stream_set_modified(ms) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(cur)
+}
+
+// ---------------------------------------------------------------------------
+// Codepage conversion & property name helpers
+// ---------------------------------------------------------------------------
+
+pub fn ps_codepage_supported(cp: u16) -> bool needs { NtdllBHost } {
+    if cp == PS_CP_WINUNICODE { return true }
+    if cp == 0u16 { return false }
+    if cp == PS_CP_UTF8 { return true }
+    NtdllBHost.cp_is_supported(cp) ?? false
+}
+
+pub fn ps_to_wide(cp: u32, bytes: [u8]) -> Result<Vec<u16>, i32> needs { NtdllBHost } {
+    if cp == PS_CP_WINUNICODE.to_u32() {
+        if (bytes.len() & 1u64) != 0u64 {
+            return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+        }
+        let n = bytes.len() / 2u64
+        let out: Vec<u16> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            out.push(buf_rd_u16(bytes, i * 2u64))
+        }
+        return .Ok(move out)
+    }
+    if bytes.is_empty() { return .Ok([]) }
+    if bytes.len() > 0x7FFF_FFFFu64 { return .Err(STATUS_INVALID_PARAMETER) }
+    if cp == PS_CP_UTF8.to_u32() {
+        let .Ok(s) = (try std.text.from_utf8_slice(bytes)) else {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        return .Ok(str_to_wide(s))
+    }
+    match NtdllBHost.cp_mb_to_wide(cp, 0u32, bytes) {
+        .Some(units) => .Ok(move units)
+        .None => .Err(STATUS_INVALID_PARAMETER)
+    }
+}
+
+pub fn ps_from_wide(cp: u32, units: [u16]) -> Result<Vec<u8>, i32> needs { NtdllBHost } {
+    if cp == PS_CP_WINUNICODE.to_u32() {
+        let total = match ps_product(units.len(), 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let out: Vec<u8> = Vec.with_capacity(total)
+        for u in units {
+            push_u16_le(mut out, u)
+        }
+        return .Ok(move out)
+    }
+    if units.is_empty() { return .Ok([]) }
+    if units.len() > 0x7FFF_FFFFu64 { return .Err(STATUS_INVALID_PARAMETER) }
+    if cp == PS_CP_UTF8.to_u32() {
+        let raw: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+        for u in units {
+            push_u16_le(mut raw, u)
+        }
+        let .Ok(s) = (try win32_rt_base.utf16le_to_utf8(raw)) else {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        return .Ok(std.bytes.of_str(s))
+    }
+    match NtdllBHost.cp_wide_to_mb(cp, 0u32, units) {
+        .Some(bytes) => .Ok(move bytes)
+        .None => .Err(STATUS_INVALID_PARAMETER)
+    }
+}
+
+pub fn ps_read_prop_name(ptr: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ptr == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+    let raw = match ps_read_terminated_bytes(ptr, 2u64, PS_CCH_MAXPROPNAME) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let len = raw.len() / 2u64
+    if len == 0u64 || len > PS_CCH_MAXPROPNAME {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let units: Vec<u16> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        units.push(buf_rd_u16(raw, i * 2u64))
+    }
+    .Ok(move units)
+}
+
+pub fn ps_names_equal_ci(a: [u16], b: [u16]) -> bool needs { NtdllBHost } {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if downcase_unit(a[i]) != downcase_unit(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// SERIALIZEDPROPERTYVALUE codec (MS-OLEPS v0)
+// ---------------------------------------------------------------------------
+
+priv fn ps_scalar_width(t: u16) -> Result<u64, i32> {
+    match t {
+        16u16 | 17u16 => .Ok(1u64)
+        2u16 | 18u16 | PS_VT_BOOL => .Ok(2u64)
+        3u16 | 4u16 | 10u16 | 19u16 | 22u16 | 23u16 => .Ok(4u64)
+        5u16 | 6u16 | 7u16 | 20u16 | 21u16 | 64u16 => .Ok(8u64)
+        PS_VT_CLSID => .Ok(16u64)
+        _ => .Err(STATUS_NOT_SUPPORTED)
+    }
+}
+
+priv fn ps_check_fixed_payload(t: u16, bytes: [u8]) -> Result<(), i32> {
+    if t == PS_VT_BOOL {
+        let i: u64 = 0u64
+        while i + 1u64 < bytes.len() {
+            let b0 = bytes[i]
+            let b1 = bytes[i + 1u64]
+            if !((b0 == 0u8 && b1 == 0u8) || (b0 == 0xFFu8 && b1 == 0xFFu8)) {
+                return .Err(STATUS_INVALID_PARAMETER)
+            }
+            i += 2u64
+        }
+    }
+    .Ok(())
+}
+
+pub fn ps_encode_propvariant(
+    value: u64,
+    cp: u32,
+    depth: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if depth > PS_MAX_DEPTH { return .Err(STATUS_INVALID_PARAMETER) }
+    if ps_span(value, 24u64, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+    let vt = rd_u16_raw(value)
+    if (vt & not16(PS_VT_VECTOR | 0x0FFFu16)) != 0u16 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let vector = (vt & PS_VT_VECTOR) != 0u16
+    let t = vt & not16(PS_VT_VECTOR)
+    if ps_is_indirect_vt(t) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let field = value + 8u64
+    let out: Vec<u8> = []
+    push_u32_le(mut out, vt.to_u32())
+
+    if t == PS_VT_EMPTY || t == PS_VT_NULL {
+        if vector { return .Err(STATUS_INVALID_PARAMETER) }
+        return .Ok(move out)
+    }
+    if t == PS_VT_DECIMAL {
+        if vector { return .Err(STATUS_INVALID_PARAMETER) }
+        let scale = rd_u8_raw(value + 2u64)
+        let sign = rd_u8_raw(value + 3u64)
+        if scale > 28u8 || (sign != 0u8 && sign != 128u8) {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+        out.push(0u8)
+        out.push(0u8)
+        for i in 2u64..16u64 {
+            out.push(rd_u8_raw(value + i))
+        }
+        return .Ok(move out)
+    }
+    if t == PS_VT_BLOB || t == PS_VT_BLOB_OBJECT {
+        if vector { return .Err(STATUS_INVALID_PARAMETER) }
+        let len = rd_u32_raw(field).to_u64()
+        let data = rd_u64_raw(value + 16u64)
+        if ps_span(data, len, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+        push_u32_le(mut out, low_u32(len))
+        if len != 0u64 {
+            if len > PS_MAX_LEN - out.len() { return .Err(STATUS_BUFFER_OVERFLOW) }
+            let buf = make_zero_vec(len)
+            port_guest_mem.GuestMemSys.read_into(data, mut buf, len)
+            extend_bytes(mut out, buf)
+            if ps_pad4(mut out) is .Err(e) { return .Err(e) }
+        }
+        return .Ok(move out)
+    }
+    if t == PS_VT_VARIANT && !vector { return .Err(STATUS_INVALID_PARAMETER) }
+    if (t == 22u16 || t == 23u16) && vector { return .Err(STATUS_INVALID_PARAMETER) }
+
+    let count: u64 = 1u64
+    let data: u64 = field
+    if vector {
+        let n = rd_u32_raw(field).to_u64()
+        push_u32_le(mut out, low_u32(n))
+        count = n
+        data = rd_u64_raw(value + 16u64)
+    } else if t == PS_VT_CLSID || t == PS_VT_CF {
+        data = rd_u64_raw(field)
+    }
+    if count == 0u64 {
+        return .Ok(move out)
+    }
+
+    if t == PS_VT_CF {
+        let span_len = match ps_product(count, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ps_span(data, span_len, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+        for i in 0u64..count {
+            let clip = data + 16u64 * i
+            let cb = rd_u32_raw(clip)
+            if cb < 4u32 { return .Err(STATUS_INVALID_PARAMETER) }
+            let payload_len = (cb - 4u32).to_u64()
+            let payload_ptr = rd_u64_raw(clip + 8u64)
+            if ps_span(payload_ptr, payload_len, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+            if 8u64 > PS_MAX_LEN - out.len() { return .Err(STATUS_BUFFER_OVERFLOW) }
+            for j in 0u64..8u64 { out.push(rd_u8_raw(clip + j)) }
+            if payload_len != 0u64 {
+                if payload_len > PS_MAX_LEN - out.len() { return .Err(STATUS_BUFFER_OVERFLOW) }
+                let buf = make_zero_vec(payload_len)
+                port_guest_mem.GuestMemSys.read_into(payload_ptr, mut buf, payload_len)
+                extend_bytes(mut out, buf)
+                if ps_pad4(mut out) is .Err(e) { return .Err(e) }
+            }
+        }
+        return .Ok(move out)
+    }
+    if t == PS_VT_VARIANT {
+        let span_len = match ps_product(count, 24u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ps_span(data, span_len, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+        for i in 0u64..count {
+            let nested = match ps_encode_propvariant(data + 24u64 * i, cp, depth + 1u64) {
+                .Ok(b) => move b
+                .Err(e) => return .Err(e)
+            }
+            if ps_append_bytes(mut out, nested) is .Err(e) { return .Err(e) }
+        }
+        return .Ok(move out)
+    }
+    if t == PS_VT_BSTR || t == PS_VT_LPSTR || t == PS_VT_LPWSTR {
+        let span_len = match ps_product(count, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ps_span(data, span_len, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+        for i in 0u64..count {
+            let ptr = rd_u64_raw(data + 8u64 * i)
+            if ptr == 0u64 {
+                if 4u64 > PS_MAX_LEN - out.len() { return .Err(STATUS_BUFFER_OVERFLOW) }
+                push_u32_le(mut out, 0u32)
+                continue
+            }
+            let units: Vec<u16> = if t == PS_VT_BSTR {
+                let prefix = wrap_sub64(ptr, 4u64)
+                if ps_span(prefix, 4u64, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+                let byte_len = rd_u32_raw(prefix).to_u64()
+                if (byte_len & 1u64) != 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
+                if ps_span(ptr, byte_len, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+                let raw = make_zero_vec(byte_len)
+                if byte_len != 0u64 {
+                    port_guest_mem.GuestMemSys.read_into(ptr, mut raw, byte_len)
+                }
+                match ps_to_wide(PS_CP_WINUNICODE.to_u32(), raw) { .Ok(u) => move u, .Err(e) => return .Err(e) }
+            } else if t == PS_VT_LPSTR {
+                let raw = match ps_read_terminated_bytes(ptr, 1u64, PS_MAX_LEN) {
+                    .Ok(b) => move b
+                    .Err(e) => return .Err(e)
+                }
+                match ps_to_wide(NtdllBHost.get_acp(), raw) { .Ok(u) => move u, .Err(e) => return .Err(e) }
+            } else {
+                let raw = match ps_read_terminated_bytes(ptr, 2u64, PS_MAX_LEN / 2u64) {
+                    .Ok(b) => move b
+                    .Err(e) => return .Err(e)
+                }
+                match ps_to_wide(PS_CP_WINUNICODE.to_u32(), raw) { .Ok(u) => move u, .Err(e) => return .Err(e) }
+            }
+            units.push(0u16)
+            let target_cp = if t == PS_VT_LPWSTR { PS_CP_WINUNICODE.to_u32() } else { cp }
+            let encoded = match ps_from_wide(target_cp, units) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+            let wire_len = if t == PS_VT_LPWSTR { low_u32(units.len()) } else { low_u32(encoded.len()) }
+            if 4u64 > PS_MAX_LEN - out.len() { return .Err(STATUS_BUFFER_OVERFLOW) }
+            push_u32_le(mut out, wire_len)
+            if ps_append_bytes(mut out, encoded) is .Err(e) { return .Err(e) }
+            if ps_pad4(mut out) is .Err(e) { return .Err(e) }
+        }
+        return .Ok(move out)
+    }
+
+    let width = match ps_scalar_width(t) { .Ok(w) => w, .Err(e) => return .Err(e) }
+    let total = match ps_product(count, width) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ps_span(data, total, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+    let buf = make_zero_vec(total)
+    port_guest_mem.GuestMemSys.read_into(data, mut buf, total)
+    if ps_check_fixed_payload(t, buf) is .Err(e) { return .Err(e) }
+    if ps_append_bytes(mut out, buf) is .Err(e) { return .Err(e) }
+    if ps_pad4(mut out) is .Err(e) { return .Err(e) }
+    .Ok(move out)
+}
+
+pub fn ps_encode_indirect_value(vt: u16, name: [u16], cp: u32) -> Result<Vec<u8>, i32> needs { NtdllBHost } {
+    let out: Vec<u8> = []
+    push_u32_le(mut out, vt.to_u32())
+    let with_nul: Vec<u16> = Vec.with_capacity(name.len() + 1u64)
+    extend_u16(mut with_nul, name)
+    with_nul.push(0u16)
+    let encoded = match ps_from_wide(cp, with_nul) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    push_u32_le(mut out, low_u32(encoded.len()))
+    if ps_append_bytes(mut out, encoded) is .Err(e) { return .Err(e) }
+    if ps_pad4(mut out) is .Err(e) { return .Err(e) }
+    .Ok(move out)
+}
+
+pub fn ps_decode_indirect_name(bytes: [u8], cp: u32) -> Result<(u16, Vec<u16>), i32> needs { NtdllBHost } {
+    if bytes.len() < 8u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let vt_raw = buf_rd_u32(bytes, 0u64)
+    if vt_raw > 0xFFFFu32 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let vt = vt_raw.to_u16()
+    if !ps_is_indirect_vt(vt) { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let byte_len = buf_rd_u32(bytes, 4u64).to_u64()
+    if byte_len == 0u64 || byte_len > bytes.len() - 8u64 {
+        return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+    }
+    let slice: Vec<u8> = Vec.with_capacity(byte_len)
+    for i in 0u64..byte_len { slice.push(bytes[8u64 + i]) }
+    let units = match ps_to_wide(cp, slice) { .Ok(u) => move u, .Err(e) => return .Err(e) }
+    let .Some(last) = (try units.pop()).ok() else { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    if last != 0u16 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    .Ok((vt, move units))
+}
+
+// ---------------------------------------------------------------------------
+// Deserialization tree + atomic PMemoryAllocator publication
+// ---------------------------------------------------------------------------
+
+pub enum PropField {
+    Data(Box<PropNode>)
+    Bstr(Vec<u16>)
+}
+
+pub struct PropNodeField {
+    pub offset: u64
+    pub field: PropField
+}
+
+pub struct PropNode {
+    pub bytes: Vec<u8>
+    pub fields: Vec<PropNodeField>
+}
+
+pub fn prop_node_sized(n: u64) -> Result<PropNode, i32> {
+    if n > PS_MAX_LEN { return .Err(STATUS_INVALID_PARAMETER) }
+    .Ok(PropNode { bytes: make_zero_vec(n), fields: [] })
+}
+
+priv fn prop_node_set(mut node: PropNode, offset: u64, data: [u8]) {
+    for i in 0u64..data.len() {
+        node.bytes[offset + i] = data[i]
+    }
+}
+
+priv fn prop_node_data(mut node: PropNode, offset: u64, move bytes: Vec<u8>) {
+    if !bytes.is_empty() {
+        let child = PropNode { bytes: move bytes, fields: [] }
+        node.fields.push(PropNodeField { offset: offset, field: .Data(Box.new(move child)) })
+    }
+}
+
+priv fn prop_node_inline(mut node: PropNode, offset: u64, move other: PropNode) {
+    prop_node_set(mut node, offset, other.bytes)
+    for f in other.fields {
+        node.fields.push(PropNodeField { offset: f.offset + offset, field: move f.field })
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct PsReader {
+    pub offset: u64 = 0u64
+    pub cp: u32 = 0u32
+}
+
+priv fn ps_rd_dword(mut r: PsReader, bytes: [u8]) -> Result<u32, i32> {
+    if sat_sub64(bytes.len(), r.offset) < 4u64 {
+        return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+    }
+    let v = buf_rd_u32(bytes, r.offset)
+    r.offset += 4u64
+    .Ok(v)
+}
+
+priv fn ps_rd_payload(mut r: PsReader, bytes: [u8], n: u64) -> Result<Vec<u8>, i32> {
+    let .Some(p3) = checked_add64(n, 3u64) else { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let padded = p3 & not64(3u64)
+    let avail = sat_sub64(bytes.len(), r.offset)
+    if n > avail { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n { out.push(bytes[r.offset + i]) }
+    r.offset += min_u64(padded, avail)
+    .Ok(move out)
+}
+
+priv fn ps_rd_string(
+    mut r: PsReader,
+    bytes: [u8],
+    t: u16,
+    mut out: PropNode,
+    offset: u64,
+) -> Result<(), i32> needs { NtdllBHost } {
+    let n = match ps_rd_dword(mut r, bytes) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    if n == 0u64 { return .Ok(()) }
+    let wide = t == PS_VT_LPWSTR
+    let byte_len = if wide {
+        match ps_product(n, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else {
+        n
+    }
+    let raw = match ps_rd_payload(mut r, bytes, byte_len) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let src_cp = if wide { PS_CP_WINUNICODE.to_u32() } else { r.cp }
+    let units = match ps_to_wide(src_cp, raw) { .Ok(u) => move u, .Err(e) => return .Err(e) }
+    let .Some(last) = (try units.pop()).ok() else { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    if last != 0u16 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    if t == PS_VT_BSTR {
+        out.fields.push(PropNodeField { offset: offset, field: .Bstr(move units) })
+    } else {
+        for u in units {
+            if u == 0u16 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+        }
+        units.push(0u16)
+        let dst_cp = if wide { PS_CP_WINUNICODE.to_u32() } else { NtdllBHost.get_acp() }
+        let enc = match ps_from_wide(dst_cp, units) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+        prop_node_data(mut out, offset, move enc)
+    }
+    .Ok(())
+}
+
+pub fn ps_rd_value(
+    mut r: PsReader,
+    bytes: [u8],
+    depth: u64,
+) -> Result<(PropNode, bool), i32> needs { NtdllBHost } {
+    if depth > PS_MAX_DEPTH { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let vt_raw = match ps_rd_dword(mut r, bytes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if vt_raw > 0xFFFFu32 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let vt = vt_raw.to_u16()
+    if (vt & not16(PS_VT_VECTOR | 0x0FFFu16)) != 0u16 {
+        return .Err(STATUS_NOT_SUPPORTED)
+    }
+    let result = match prop_node_sized(24u64) { .Ok(n) => move n, .Err(e) => return .Err(e) }
+    buf_wr_u16(mut result.bytes, 0u64, vt)
+
+    if ps_is_indirect_vt(vt) {
+        let n = match ps_rd_dword(mut r, bytes) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        if n == 0u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+        let raw = match ps_rd_payload(mut r, bytes, n) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+        let units = match ps_to_wide(r.cp, raw) { .Ok(u) => move u, .Err(e) => return .Err(e) }
+        let .Some(last) = (try units.pop()).ok() else { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+        if last != 0u16 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+        units.push(0u16)
+        let wide_bytes = match ps_from_wide(PS_CP_WINUNICODE.to_u32(), units) {
+            .Ok(b) => move b
+            .Err(e) => return .Err(e)
+        }
+        prop_node_data(mut result, 8u64, move wide_bytes)
+        return .Ok((move result, true))
+    }
+
+    if vt == PS_VT_EMPTY || vt == PS_VT_NULL {
+        return .Ok((move result, false))
+    }
+    if vt == PS_VT_DECIMAL {
+        let data = match ps_rd_payload(mut r, bytes, 16u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+        if data[0u64] != 0u8 || data[1u64] != 0u8 || data[2u64] > 28u8 || (data[3u64] != 0u8 && data[3u64] != 128u8) {
+            return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+        }
+        for i in 2u64..16u64 { result.bytes[i] = data[i] }
+        return .Ok((move result, false))
+    }
+    if vt == PS_VT_BLOB || vt == PS_VT_BLOB_OBJECT {
+        let size = match ps_rd_dword(mut r, bytes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        buf_wr_u32(mut result.bytes, 8u64, size)
+        let payload = match ps_rd_payload(mut r, bytes, size.to_u64()) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+        prop_node_data(mut result, 16u64, move payload)
+        return .Ok((move result, false))
+    }
+    if vt == PS_VT_CLSID {
+        let payload = match ps_rd_payload(mut r, bytes, 16u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+        prop_node_data(mut result, 8u64, move payload)
+        return .Ok((move result, false))
+    }
+    if vt == PS_VT_VARIANT {
+        return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+    }
+
+    let vector = (vt & PS_VT_VECTOR) != 0u16
+    let t = vt & not16(PS_VT_VECTOR)
+    let count: u64 = if vector {
+        let n = match ps_rd_dword(mut r, bytes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        buf_wr_u32(mut result.bytes, 8u64, n)
+        n.to_u64()
+    } else {
+        1u64
+    }
+
+    if t == PS_VT_LPSTR || t == PS_VT_LPWSTR || t == PS_VT_BSTR || t == PS_VT_VARIANT || t == PS_VT_CF {
+        let min_bytes = match ps_product(count, if t == PS_VT_CF { 8u64 } else { 4u64 }) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if min_bytes > sat_sub64(bytes.len(), r.offset) {
+            return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+        }
+        let stride: u64 = if t == PS_VT_VARIANT { 24u64 } else if t == PS_VT_CF { 16u64 } else { 8u64 }
+        let total = match ps_product(count, stride) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let data = match prop_node_sized(total) { .Ok(n) => move n, .Err(e) => return .Err(e) }
+        for i in 0u64..count {
+            let off = i * stride
+            if t == PS_VT_CF {
+                let n = match ps_rd_dword(mut r, bytes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                if n < 4u32 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                let fmt = match ps_rd_dword(mut r, bytes) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                buf_wr_u32(mut data.bytes, off, n)
+                buf_wr_u32(mut data.bytes, off + 4u64, fmt)
+                let pl = match ps_rd_payload(mut r, bytes, (n - 4u32).to_u64()) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+                prop_node_data(mut data, off + 8u64, move pl)
+            } else if t == PS_VT_VARIANT {
+                let (nested, is_ind) = match ps_rd_value(mut r, bytes, depth + 1u64) {
+                    .Ok(pair) => move pair
+                    .Err(e) => return .Err(e)
+                }
+                if is_ind { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                prop_node_inline(mut data, off, move nested)
+            } else {
+                if ps_rd_string(mut r, bytes, t, mut data, off) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+        if vector || t == PS_VT_CF {
+            if count != 0u64 {
+                let slot_off = if vector { 16u64 } else { 8u64 }
+                result.fields.push(PropNodeField { offset: slot_off, field: .Data(Box.new(move data)) })
+            }
+        } else {
+            prop_node_inline(mut result, 8u64, move data)
+        }
+        return .Ok((move result, false))
+    }
+
+    if (t == 22u16 || t == 23u16) && vector {
+        return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+    }
+    let width = match ps_scalar_width(t) { .Ok(w) => w, .Err(e) => return .Err(e) }
+    let total = match ps_product(width, count) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let payload = match ps_rd_payload(mut r, bytes, total) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    if ps_check_fixed_payload(t, payload) is .Err(e) { return .Err(e) }
+    if vector {
+        prop_node_data(mut result, 16u64, move payload)
+    } else {
+        prop_node_set(mut result, 8u64, payload)
+    }
+    .Ok((move result, false))
+}
+
+// ---------------------------------------------------------------------------
+// Explicit-abort AllocBatch (Blood has no Drop)
+// ---------------------------------------------------------------------------
+
+priv enum PsAllocEntry {
+    Bytes { ptr: u64, free_fn: u64, data: Vec<u8> }
+    Bstr(u64)
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct PsRange {
+    start: u64 = 0u64
+    end: u64 = 0u64
+}
+
+pub struct PsAllocBatch {
+    pub allocator: u64
+    priv pending: Vec<PsAllocEntry>
+    priv ranges: Vec<PsRange>
+}
+
+pub fn ps_batch_new(allocator: u64) -> PsAllocBatch {
+    PsAllocBatch { allocator: allocator, pending: [], ranges: [] }
+}
+
+pub fn ps_batch_abort(mut batch: PsAllocBatch) needs { NtdllBHost } {
+    while !batch.pending.is_empty() {
+        if (try batch.pending.pop()).ok() is .Some(entry) {
+            match entry {
+                .Bstr(p) => NtdllBHost.sys_free_string(p)
+                .Bytes { ptr, free_fn, data: _ } => {
+                    let _ = NtdllBHost.call_guest8(free_fn, batch.allocator, ptr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+                }
+            }
+        }
+    }
+    batch.ranges.clear()
+}
+
+pub fn ps_batch_reserve_span(mut batch: PsAllocBatch, ptr: u64, len: u64) -> Result<(), i32> {
+    if len == 0u64 { return .Ok(()) }
+    let .Some(end) = checked_add64(ptr, len) else { return .Err(STATUS_INVALID_PARAMETER) }
+    for r in batch.ranges {
+        if r.start < end && r.end > ptr {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+    }
+    batch.ranges.push(PsRange { start: ptr, end: end })
+    .Ok(())
+}
+
+pub fn ps_batch_alloc_bytes(
+    mut batch: PsAllocBatch,
+    move data: Vec<u8>,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if data.is_empty() { return .Ok(0u64) }
+    let alloc = match ps_vtable_method(batch.allocator, 0u64) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let free_fn = match ps_vtable_method(batch.allocator, 1u64) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let p = NtdllBHost.call_guest8(alloc, batch.allocator, data.len(), 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    if p == 0u64 { return .Err(STATUS_INSUFFICIENT_RESOURCES) }
+    if ps_batch_reserve_span(mut batch, p, data.len()).is_err() {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    batch.pending.push(.Bytes { ptr: p, free_fn: free_fn, data: move data })
+    .Ok(p)
+}
+
+pub fn ps_batch_alloc_wide(
+    mut batch: PsAllocBatch,
+    units: [u16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let total = match ps_product(units.len() + 1u64, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let raw: Vec<u8> = Vec.with_capacity(total)
+    for u in units { push_u16_le(mut raw, u) }
+    raw.push(0u8)
+    raw.push(0u8)
+    ps_batch_alloc_bytes(mut batch, move raw)
+}
+
+pub fn ps_batch_materialize(
+    mut st: NtdllBState,
+    mut batch: PsAllocBatch,
+    node: PropNode,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let bytes: Vec<u8> = Vec.with_capacity(node.bytes.len())
+    extend_bytes(mut bytes, node.bytes)
+    for i in 0u64..node.fields.len() {
+        let f_off = node.fields[i].offset
+        let ptr_val: u64 = match node.fields[i].field {
+            .Bstr(units) => {
+                let p: u64 = if units.is_empty() {
+                    NtdllBHost.sys_alloc_string_len(0u64, 0u32)
+                } else {
+                    let byte_len = match ps_product(units.len(), 2u64) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let tmp = state_heap_alloc(mut st, byte_len, false)
+                    if tmp == 0u64 { return .Err(STATUS_INSUFFICIENT_RESOURCES) }
+                    write_wide_units_raw(tmp, units)
+                    let bp = NtdllBHost.sys_alloc_string_len(tmp, low_u32(units.len()))
+                    let _ = state_heap_free(mut st, tmp)
+                    bp
+                }
+                if p == 0u64 { return .Err(STATUS_INSUFFICIENT_RESOURCES) }
+                batch.pending.push(.Bstr(p))
+                p
+            }
+            .Data(boxed) => {
+                let child_bytes = match ps_batch_materialize(mut st, mut batch, boxed.view()) {
+                    .Ok(b) => move b
+                    .Err(e) => return .Err(e)
+                }
+                match ps_batch_alloc_bytes(mut batch, move child_bytes) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+        buf_wr_u64(mut bytes, f_off, ptr_val)
+    }
+    .Ok(move bytes)
+}
+
+pub fn ps_batch_validate_and_write(
+    batch: PsAllocBatch,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    for i in 0u64..batch.pending.len() {
+        match batch.pending[i] {
+            .Bytes { ptr, free_fn: _, data } => {
+                if ps_span(ptr, data.len(), true).is_err() {
+                    return .Err(STATUS_INVALID_PARAMETER)
+                }
+            }
+            .Bstr(_) => {}
+        }
+    }
+    for i in 0u64..batch.pending.len() {
+        match batch.pending[i] {
+            .Bytes { ptr, free_fn: _, data } => {
+                if !data.is_empty() {
+                    port_guest_mem.GuestMemSys.write_from(ptr, data, data.len())
+                }
+            }
+            .Bstr(_) => {}
+        }
+    }
+    .Ok(())
+}

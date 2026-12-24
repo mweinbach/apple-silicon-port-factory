@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// DOS path parsing, byte-counted path operations and short-name checks (`15` exports).
+// Ported from crates/win32-rt/src/ntdll/rtl_path.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/path.c and dlls/ntdll/tests/path.c.
+// Copyright 2002-2004 Alexandre Julliard, 2003 Eric Pouech.
+
+namespace win32_ntdll_b
+
+priv const RP_UNC: u32 = 1u32
+priv const RP_DRIVE: u32 = 2u32
+priv const RP_DRIVE_RELATIVE: u32 = 3u32
+priv const RP_ROOTED: u32 = 4u32
+priv const RP_RELATIVE: u32 = 5u32
+priv const RP_DEVICE: u32 = 6u32
+priv const RP_ROOT_DEVICE: u32 = 7u32
+
+priv const RP_SEP: u16 = 92u16
+priv const RP_SLASH: u16 = 47u16
+priv const RP_DOT: u16 = 46u16
+priv const RP_SPACE: u16 = 32u16
+priv const RP_COLON: u16 = 58u16
+
+priv fn rp_sep(c: u16) -> bool { c == RP_SEP || c == RP_SLASH }
+
+pub fn rp_kind_units(name: [u16]) -> u32 {
+    let a0 = if name.len() > 0u64 { name[0u64] } else { 0u16 }
+    let a1 = if name.len() > 1u64 { name[1u64] } else { 0u16 }
+    let a2 = if name.len() > 2u64 { name[2u64] } else { 0u16 }
+    let a3 = if name.len() > 3u64 { name[3u64] } else { 0u16 }
+    if rp_sep(a0) {
+        if !rp_sep(a1) { RP_ROOTED }
+        else if a2 != RP_DOT && a2 != 63u16 { RP_UNC }
+        else if rp_sep(a3) { RP_DEVICE }
+        else if a3 != 0u16 { RP_UNC }
+        else { RP_ROOT_DEVICE }
+    } else if a1 != RP_COLON {
+        RP_RELATIVE
+    } else if rp_sep(a2) {
+        RP_DRIVE
+    } else {
+        RP_DRIVE_RELATIVE
+    }
+}
+
+pub fn rtl_determine_dos_path_name_type_u(name: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name == 0u64 { return 0u32 }
+    let head = [0u16; 4]
+    for i in 0u64..4u64 {
+        let u = rd_u16_raw(name + i * 2u64)
+        head[i] = u
+        if u == 0u16 { break }
+    }
+    rp_kind_units(head)
+}
+
+priv fn rp_eq_ascii(units: [u16], start: u64, end: u64, ascii: str) -> bool {
+    if (end - start) != ascii.len() { return false }
+    for i in 0u64..ascii.len() {
+        let u = units[start + i]
+        if u > 127u16 { return false }
+        if ascii_upper_u8(u.to_u8()) != ascii_upper_u8(ascii.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn rp_device(name: [u16]) -> Option<(u64, u64)> {
+    let k = rp_kind_units(name)
+    let skip: u64 = 0u64
+    if k == RP_UNC { return .None }
+    if k == RP_DEVICE {
+        return if rp_eq_ascii(name, 0u64, name.len(), "\\\\.\\CON") { .Some((4u64, 7u64)) } else { .None }
+    }
+    if k == RP_DRIVE || k == RP_DRIVE_RELATIVE { skip = 2u64 }
+    let begin = skip
+    for i in 0u64..name.len() {
+        if rp_sep(name[i]) { begin = i + 1u64 }
+    }
+    let end = name.len()
+    for i in begin..name.len() {
+        if name[i] == RP_DOT || name[i] == RP_COLON {
+            end = i
+            break
+        }
+    }
+    while end > begin && name[end - 1u64] == RP_SPACE {
+        end -= 1u64
+    }
+    let len = end - begin
+    let valid = false
+    if len == 3u64 {
+        valid = rp_eq_ascii(name, begin, end, "AUX")
+            || rp_eq_ascii(name, begin, end, "CON")
+            || rp_eq_ascii(name, begin, end, "NUL")
+            || rp_eq_ascii(name, begin, end, "PRN")
+    } else if len == 4u64 {
+        let d = name[begin + 3u64]
+        valid = d >= 49u16 && d <= 57u16
+            && (rp_eq_ascii(name, begin, begin + 3u64, "COM") || rp_eq_ascii(name, begin, begin + 3u64, "LPT"))
+    } else if len == 6u64 {
+        valid = rp_eq_ascii(name, begin, end, "CONIN$")
+    } else if len == 7u64 {
+        valid = rp_eq_ascii(name, begin, end, "CONOUT$")
+    }
+    if valid { .Some((begin, end)) } else { .None }
+}
+
+pub fn rtl_is_dos_device_name_u(name: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name == 0u64 { return 0u32 }
+    let units = read_wide_units_z_raw(name, 32768u64)
+    match rp_device(units) {
+        .None => 0u32
+        .Some((s, e)) => (((s * 2u64).to_u32()) << 16u32) | (((e - s) * 2u64).to_u32())
+    }
+}
+
+priv fn rp_unc_root(name: [u16]) -> u64 {
+    let i: u64 = 2u64
+    for _step in 0u64..2u64 {
+        while i < name.len() && !rp_sep(name[i]) { i += 1u64 }
+        while i < name.len() && rp_sep(name[i]) { i += 1u64 }
+    }
+    i
+}
+
+priv fn rp_collapse(src: [u16], root: u64) -> Vec<u16> {
+    let path: Vec<u16> = Vec.with_capacity(src.len())
+    for u in src {
+        path.push(if rp_sep(u) { RP_SEP } else { u })
+    }
+    let out: Vec<u16> = Vec.with_capacity(path.len())
+    let r = min_u64(root, path.len())
+    for i in 0u64..r { out.push(path[i]) }
+    let components: Vec<u64> = []
+    let ends_sep = !path.is_empty() && path[path.len() - 1u64] == RP_SEP
+    let pos = r
+    while true {
+        let seg_end = pos
+        while seg_end < path.len() && path[seg_end] != RP_SEP {
+            seg_end += 1u64
+        }
+        let last = seg_end == path.len()
+        let seg_len = seg_end - pos
+        if seg_len == 0u64 || (seg_len == 1u64 && path[pos] == RP_DOT) {
+            let out_ends_sep = !out.is_empty() && out[out.len() - 1u64] == RP_SEP
+            if last && seg_len == 0u64 && ends_sep && !out_ends_sep {
+                out.push(RP_SEP)
+            }
+        } else if seg_len == 2u64 && path[pos] == RP_DOT && path[pos + 1u64] == RP_DOT {
+            if (try components.pop()) is .Ok(before) {
+                while out.len() > before {
+                    let _ = (try out.pop()).is_ok()
+                }
+            }
+        } else {
+            components.push(out.len())
+            if out.is_empty() || out[out.len() - 1u64] != RP_SEP {
+                out.push(RP_SEP)
+            }
+            let trim_end = seg_end
+            if last {
+                while trim_end > pos && (path[trim_end - 1u64] == RP_DOT || path[trim_end - 1u64] == RP_SPACE) {
+                    trim_end -= 1u64
+                }
+            } else if path[trim_end - 1u64] == RP_DOT {
+                trim_end -= 1u64
+            }
+            for k in pos..trim_end { out.push(path[k]) }
+        }
+        if last { break }
+        pos = seg_end + 1u64
+    }
+    out
+}
+
+pub fn rp_full_path_units(name: [u16]) -> Option<(Vec<u16>, bool)> needs { NtdllBHost } {
+    let all_space = for u in name {
+        if u != RP_SPACE {
+            break false
+        }
+    } else { true }
+    if all_space { return .None }
+    if rp_device(name) is .Some((s, e)) {
+        let res = str_to_wide("\\\\.\\")
+        for i in s..e { res.push(name[i]) }
+        return .Some((move res, true))
+    }
+    let ty = rp_kind_units(name)
+    let result: Vec<u16> = []
+    let root: u64 = 0u64
+    let skip: u64 = 0u64
+    if ty == RP_UNC {
+        root = rp_unc_root(name)
+    } else if ty == RP_DEVICE {
+        root = 4u64
+    } else if ty == RP_ROOT_DEVICE {
+        result = str_to_wide("\\\\.\\")
+        root = 4u64
+        skip = 3u64
+    } else if ty == RP_DRIVE {
+        root = 3u64
+    } else {
+        let cwd = str_to_wide(NtdllBHost.cwd())
+        if ty == RP_DRIVE_RELATIVE {
+            let same = cwd.len() >= 2u64
+                && cwd[1u64] == RP_COLON
+                && upcase_unit(cwd[0u64]) == upcase_unit(name[0u64])
+            if !same {
+                let drv_units: [u16; 2] = [name[0u64], name[1u64]]
+                let drv_str = units_to_str_lossy(drv_units)
+                let key = "=$drv_str"
+                let found = false
+                if NtdllBHost.get_env(key) is .Some(env_p) {
+                    let ew = str_to_wide(env_p)
+                    if rp_kind_units(ew) == RP_DRIVE && upcase_unit(ew[0u64]) == upcase_unit(name[0u64]) {
+                        cwd = move ew
+                        found = true
+                    }
+                }
+                if !found {
+                    cwd = [name[0u64], RP_COLON, RP_SEP]
+                }
+            }
+        }
+        if cwd.is_empty() || cwd[cwd.len() - 1u64] != RP_SEP {
+            cwd.push(RP_SEP)
+        }
+        root = if rp_kind_units(cwd) == RP_UNC { rp_unc_root(cwd) } else { min_u64(3u64, cwd.len()) }
+        if ty == RP_ROOTED {
+            while cwd.len() > root { let _ = (try cwd.pop()).is_ok() }
+        }
+        result = move cwd
+        if ty == RP_DRIVE_RELATIVE { skip = 2u64 }
+    }
+    for i in skip..name.len() { result.push(name[i]) }
+    .Some((rp_collapse(result, root), false))
+}
+
+priv fn rp_file_offset(path: [u16]) -> Option<u64> {
+    let last_sep: Option<u64> = .None
+    for i in 0u64..path.len() {
+        if path[i] == RP_SEP { last_sep = .Some(i) }
+    }
+    let .Some(idx) = last_sep else { return .None }
+    if idx >= 2u64 && idx + 1u64 < path.len() { .Some(idx + 1u64) } else { .None }
+}
+
+priv fn rp_copy_path(path: [u16], bytes: u32, buffer: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sz64) = checked_mul64(path.len(), 2u64) else { return 0u32 }
+    if sz64 > 0xFFFF_FFFDu64 { return 0u32 }
+    let sz = sz64.to_u32()
+    if bytes < sz + 2u32 || buffer == 0u64 { return sz + 2u32 }
+    write_wide_units_z_raw(buffer, path)
+    sz
+}
+
+priv fn rp_full_path_call_units(
+    name: [u16],
+    bytes: u32,
+    buffer: u64,
+    part: u64,
+    ty_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if name.is_empty() { return 0u32 }
+    if part != 0u64 { wr_u64_raw(part, 0u64) }
+    if ty_out != 0u64 { wr_u32_raw(ty_out, rp_kind_units(name)) }
+    let .Some((path, is_dev)) = rp_full_path_units(name) else { return 0u32 }
+    let len = rp_copy_path(path, bytes, buffer)
+    if !is_dev && part != 0u64 && buffer != 0u64 && len != 0u32 && len <= bytes {
+        if rp_file_offset(path) is .Some(idx) {
+            wr_u64_raw(part, buffer + idx * 2u64)
+        }
+    }
+    len
+}
+
+pub fn rtl_get_full_path_name_u_ex(
+    name: u64,
+    bytes: u32,
+    buffer: u64,
+    part: u64,
+    ty_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let units = read_wide_units_z_raw(name, 32768u64)
+    rp_full_path_call_units(units, bytes, buffer, part, ty_out)
+}
+
+pub fn rtl_get_full_path_name_u(
+    name: u64,
+    bytes: u32,
+    buffer: u64,
+    part: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    rtl_get_full_path_name_u_ex(name, bytes, buffer, part, 0u64)
+}
+
+pub fn rtl_get_longest_nt_path_length() -> u32 { 277u32 }
+
+pub fn rtl_get_current_directory_u(bytes: u32, buffer: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let cwd = str_to_wide(NtdllBHost.cwd())
+    if cwd.len() > 1u64 && cwd[cwd.len() - 1u64] == RP_SEP && cwd[cwd.len() - 2u64] != RP_COLON {
+        let _ = (try cwd.pop()).is_ok()
+    }
+    rp_copy_path(cwd, bytes, buffer)
+}
+
+pub fn rtl_set_current_directory_u(dir: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if dir == 0u64 { return STATUS_INVALID_PARAMETER }
+    let s_len = rd_u16_raw(dir).to_u64()
+    let s_buf = rd_u64_raw(dir + 8u64)
+    if (s_len & 1u64) != 0u64 || s_buf == 0u64 || s_len == 0u64 {
+        return STATUS_OBJECT_NAME_INVALID
+    }
+    let name = read_wide_units_raw(s_buf, s_len / 2u64)
+    for u in name {
+        if u == 0u16 { return STATUS_OBJECT_NAME_INVALID }
+    }
+    let cur = str_to_wide(NtdllBHost.cwd())
+    if name == cur { return STATUS_SUCCESS }
+    let err = NtdllBHost.set_cwd(name)
+    match err {
+        0u32 => STATUS_SUCCESS
+        5u32 => STATUS_ACCESS_DENIED
+        2u32 => STATUS_OBJECT_NAME_NOT_FOUND
+        3u32 => STATUS_OBJECT_PATH_NOT_FOUND
+        267u32 => STATUS_NOT_A_DIRECTORY
+        _ => STATUS_OBJECT_NAME_INVALID
+    }
+}
+
+priv fn rp_file_exists_units(units: [u16]) -> bool needs { NtdllBHost } {
+    if units.is_empty() { return false }
+    NtdllBHost.file_attributes_w(units) != INVALID_FILE_ATTRIBUTES
+}
+
+pub fn rtl_does_file_exists_u(name: u64) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if name == 0u64 || rd_u16_raw(name) == 0u16 { return 0u8 }
+    let units = read_wide_units_z_raw(name, 32768u64)
+    if rp_file_exists_units(units) { 1u8 } else { 0u8 }
+}
+
+pub fn rtl_dos_search_path_u(
+    paths_ptr: u64,
+    search_ptr: u64,
+    ext_ptr: u64,
+    bytes: u32,
+    buffer: u64,
+    part: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let file = read_wide_units_z_raw(search_ptr, 32768u64)
+    if file.is_empty() { return 0u32 }
+    if rp_kind_units(file) != RP_RELATIVE {
+        return if rp_file_exists_units(file) {
+            rp_full_path_call_units(file, bytes, buffer, part, 0u64)
+        } else { 0u32 }
+    }
+    let paths = read_wide_units_z_raw(paths_ptr, 32768u64)
+    let has_dot = for u in file {
+        if u == RP_DOT {
+            break true
+        }
+    } else { false }
+    let suffix: Vec<u16> = if has_dot { [] } else { read_wide_units_z_raw(ext_ptr, 256u64) }
+    let pos: u64 = 0u64
+    while pos < paths.len() {
+        let split = pos
+        while split < paths.len() && paths[split] != 59u16 { split += 1u64 }
+        let cand: Vec<u16> = []
+        for i in pos..split { cand.push(paths[i]) }
+        if !cand.is_empty() && cand[cand.len() - 1u64] != RP_SEP { cand.push(RP_SEP) }
+        extend_u16(mut cand, file)
+        extend_u16(mut cand, suffix)
+        if rp_file_exists_units(cand) {
+            return rp_full_path_call_units(cand, bytes, buffer, part, 0u64)
+        }
+        pos = split + 1u64
+    }
+    0u32
+}
+
+priv fn rp_starts_with_ascii(units: [u16], ascii: str) -> bool {
+    if units.len() < ascii.len() { return false }
+    for i in 0u64..ascii.len() {
+        if units[i] != ascii.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+priv fn rp_nt_name(name: [u16]) -> Result<(Vec<u16>, Option<u64>), i32> needs { NtdllBHost } {
+    let result = str_to_wide("\\??\\")
+    let part: Option<u64> = .None
+    if rp_starts_with_ascii(name, "\\\\?\\")
+        || (name.len() > 4u64 && rp_starts_with_ascii(name, "\\??\\"))
+        || rp_eq_ascii(name, 0u64, name.len(), "\\\\.\\CON")
+    {
+        for i in 4u64..name.len() { result.push(name[i]) }
+        part = rp_file_offset(result)
+    } else {
+        let .Some((full, is_dev)) = rp_full_path_units(name) else {
+            return .Err(STATUS_OBJECT_NAME_INVALID)
+        }
+        let k = rp_kind_units(full)
+        let skip: u64 = 0u64
+        if k == RP_UNC {
+            extend_u16(mut result, str_to_wide("UNC\\"))
+            skip = 2u64
+        } else if k == RP_DEVICE {
+            skip = 4u64
+        }
+        for i in skip..full.len() { result.push(full[i]) }
+        if !is_dev {
+            if rp_file_offset(full) is .Some(p) {
+                part = .Some(result.len() - (full.len() - p))
+            }
+        }
+    }
+    result.push(0u16)
+    .Ok((move result, part))
+}
+
+pub fn rtl_dos_path_name_to_nt_path_name_u_with_status(
+    mut st: NtdllBState,
+    dos: u64,
+    nt: u64,
+    part: u64,
+    directory: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if (directory != 0u64 && !guest_accessible(directory, 24u64, true))
+        || (part != 0u64 && !guest_accessible(part, 8u64, true))
+        || (nt != 0u64 && !guest_accessible(nt, 16u64, true))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if directory != 0u64 {
+        port_guest_mem.GuestMemSys.zero(directory, 24u64)
+    }
+    if nt == 0u64 { return STATUS_INVALID_PARAMETER }
+    if dos == 0u64 { return STATUS_OBJECT_NAME_INVALID }
+    if !guest_io_accessible(dos, 2u64, false) { return STATUS_ACCESS_VIOLATION }
+    let source: Vec<u16> = []
+    let terminated = false
+    for i in 0u64..=32768u64 {
+        let .Some(p) = checked_add64(dos, i * 2u64) else { return STATUS_ACCESS_VIOLATION }
+        if !guest_io_accessible(p, 2u64, false) { return STATUS_ACCESS_VIOLATION }
+        let u = rd_u16_raw(p)
+        if u == 0u16 {
+            terminated = true
+            break
+        }
+        if i == 32768u64 { break }
+        source.push(u)
+    }
+    if !terminated { return STATUS_NAME_TOO_LONG }
+    let (units, offset) = match rp_nt_name(source) {
+        .Ok(r) => move r
+        .Err(e) => return e
+    }
+    let max64 = units.len() * 2u64
+    if max64 > 0xFFFFu64 { return STATUS_NAME_TOO_LONG }
+    let max = max64.to_u16()
+    let buf = nt_heap_alloc(mut st, max64, false)
+    if buf == 0u64 { return STATUS_NO_MEMORY }
+    write_wide_units_raw(buf, units)
+    wr_u16_raw(nt, max - 2u16)
+    wr_u16_raw(nt + 2u64, max)
+    wr_u64_raw(nt + 8u64, buf)
+    if part != 0u64 {
+        wr_u64_raw(part, match offset {
+            .Some(i) => buf + i * 2u64
+            .None => 0u64
+        })
+    }
+    STATUS_SUCCESS
+}
+
+pub fn rtl_dos_path_name_to_nt_path_name_u(
+    mut st: NtdllBState,
+    dos: u64,
+    nt: u64,
+    part: u64,
+    relative: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if rtl_dos_path_name_to_nt_path_name_u_with_status(mut st, dos, nt, part, relative) == STATUS_SUCCESS {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn rtl_dos_path_name_to_relative_nt_path_name_u_with_status(
+    mut st: NtdllBState,
+    dos: u64,
+    nt: u64,
+    part: u64,
+    relative: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if relative != 0u64 {
+        if !guest_accessible(relative, 32u64, true) { return STATUS_ACCESS_VIOLATION }
+        port_guest_mem.GuestMemSys.zero(relative, 32u64)
+    }
+    rtl_dos_path_name_to_nt_path_name_u_with_status(mut st, dos, nt, part, 0u64)
+}
+
+pub fn rtl_dos_path_name_to_relative_nt_path_name_u(
+    mut st: NtdllBState,
+    dos: u64,
+    nt: u64,
+    part: u64,
+    relative: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if rtl_dos_path_name_to_relative_nt_path_name_u_with_status(mut st, dos, nt, part, relative) == STATUS_SUCCESS {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn rtl_release_relative_name(_relative: u64) {
+    // Absolute converted names carry no borrowed current-directory handle.
+}
+
+priv fn rp_illegal_8dot3(ch: u8) -> bool {
+    ch == '*' || ch == '?' || ch == '<' || ch == '>' || ch == '|' || ch == '"'
+        || ch == '+' || ch == '=' || ch == ',' || ch == ';' || ch == '[' || ch == ']'
+        || ch == ':' || ch == '/' || ch == '\\' || ch == 0xE5u8 || ch == 0u8
+}
+
+pub fn rtl_is_name_legal_dos8dot3(
+    mut st: NtdllBState,
+    unicode: u64,
+    oem: u64,
+    spaces_out: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let scratch: u64 = 0u64
+    let dst = oem
+    if dst == 0u64 {
+        scratch = state_heap_alloc(mut st, 32u64, true)
+        if scratch == 0u64 { return 0u8 }
+        wr_u16_raw(scratch, 0u16)
+        wr_u16_raw(scratch + 2u64, 12u16)
+        wr_u64_raw(scratch + 8u64, scratch + 16u64)
+        dst = scratch
+    }
+    let st_conv = rtl_upcase_unicode_string_to_counted_oem_string(mut st, dst, unicode, 0u8)
+    let ok = false
+    let has_space = false
+    if st_conv == STATUS_SUCCESS {
+        let out_len = rd_u16_raw(dst).to_u64()
+        let out_buf = rd_u64_raw(dst + 8u64)
+        if out_len <= 12u64 {
+            let bytes = make_zero_vec(out_len)
+            if out_len > 0u64 {
+                port_guest_mem.GuestMemSys.read_into(out_buf, mut bytes, out_len)
+            }
+            if out_len > 0u64 && bytes[0u64] == '.' {
+                ok = out_len == 1u64 || (out_len == 2u64 && bytes[1u64] == '.')
+            } else {
+                let valid = true
+                let dot: Option<u64> = .None
+                for i in 0u64..out_len {
+                    let ch = bytes[i]
+                    if ch == ' ' {
+                        if i == 0u64 || i + 1u64 == out_len || bytes[i + 1u64] == '.' {
+                            valid = false
+                            break
+                        }
+                        has_space = true
+                    } else if ch == '.' {
+                        if dot.is_some() {
+                            valid = false
+                            break
+                        }
+                        dot = .Some(i)
+                    } else if rp_illegal_8dot3(ch) {
+                        valid = false
+                        break
+                    }
+                }
+                if valid {
+                    match dot {
+                        .Some(i) => {
+                            ok = i <= 8u64 && (out_len - i) <= 4u64 && (i + 1u64) != out_len
+                        }
+                        .None => { ok = out_len <= 8u64 }
+                    }
+                }
+            }
+        }
+    }
+    if scratch != 0u64 { let _ = state_heap_free(mut st, scratch) }
+    if !ok { return 0u8 }
+    if spaces_out != 0u64 {
+        wr_u8_raw(spaces_out, if has_space { 1u8 } else { 0u8 })
+    }
+    1u8
+}

@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Guest execution state and checked NT system controls (12 TSV `impl` exports;
+// excludes the 5 `failing` rows: NtInitiatePowerAction, NtSetIntervalProfile,
+// NtSetLdtEntries, NtShutdownSystem, NtWorkerFactoryWorkerReady).
+// Ported from crates/win32-rt/src/ntdll/controls.rs.
+// ABI and constants from Wine 12.0-rc2 include/winternl.h, ntdll.spec,
+// dlls/ntdll/unix/{system,sync,thread,virtual,debug}.c and tests/info.c.
+// Copyright 1996-1998 Marcus Meissner, 1997, 1999 Alexandre Julliard,
+// 1999-2000 Juergen Schmied, 2003 Eric Pouech and Wine contributors.
+
+namespace win32_ntdll_b
+
+priv fn ctl_unavailable(privilege: u32) -> i32 needs { NtdllBHost } {
+    let err = NtdllBHost.require_privilege(privilege)
+    if err == 0u32 {
+        STATUS_NOT_SUPPORTED
+    } else if err == 1314u32 {
+        STATUS_PRIVILEGE_NOT_HELD
+    } else {
+        STATUS_ACCESS_DENIED
+    }
+}
+
+pub fn nt_power_information(
+    level: u32,
+    input: u64,
+    input_len: u32,
+    output: u64,
+    output_len: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if input_len != 0u32 && input == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !guest_accessible(input, input_len.to_u64(), false)
+        || (output != 0u64 && !guest_accessible(output, output_len.to_u64(), true))
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    let result = NtdllBHost.call_nt_power_info(level, input, input_len, output, output_len)
+    win32_rt_base.tls_set_last_error(saved)
+    result
+}
+
+pub fn nt_set_thread_execution_state(
+    requested: u32,
+    previous: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if reg_writable(previous, 4u64) is .Err(e) {
+        return e
+    }
+    let prior = NtdllBHost.set_thread_execution_state(requested)
+    if prior == 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    match reg_wr_u32(previous, prior) {
+        .Ok(()) => STATUS_SUCCESS
+        .Err(e) => e
+    }
+}
+
+pub fn nt_set_system_time(
+    requested: u64,
+    previous: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let raw = match reg_rd_u64(requested) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let target = raw.cast_signed()
+    if target < 0i64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let current = NtdllBHost.now_filetime().cast_signed()
+    if previous != 0u64 {
+        if reg_wr_u64(previous, current.cast_unsigned()) is .Err(e) {
+            return e
+        }
+    }
+    let diff = if target >= current {
+        (target - current).cast_unsigned()
+    } else {
+        (current - target).cast_unsigned()
+    }
+    if diff < 5_000_000u64 {
+        return STATUS_SUCCESS
+    }
+    ctl_unavailable(12u32)
+}
+
+pub fn nt_set_system_information(
+    class: u32,
+    input: u64,
+    length: u32,
+) -> i32 needs { NtdllBHost } {
+    let size: u32 = match class {
+        21u32 | 81u32 => 64u32
+        28u32 => 8u32
+        44u32 => 172u32
+        _ => return STATUS_INVALID_INFO_CLASS
+    }
+    if length != size {
+        return STATUS_INFO_LENGTH_MISMATCH
+    }
+    if !guest_accessible(input, size.to_u64(), false) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    match class {
+        44u32 => NtdllBHost.set_time_zone_info(input)
+        28u32 => ctl_unavailable(12u32)
+        _ => ctl_unavailable(5u32)
+    }
+}
+
+priv fn ctl_driver_request(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let path = match reg_read_counted_unicode(name, false) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if !path.starts_with("\\") || path.ends_with("\\") {
+        return STATUS_OBJECT_NAME_INVALID
+    }
+    ctl_unavailable(10u32)
+}
+
+pub fn nt_load_driver(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    ctl_driver_request(name)
+}
+
+pub fn nt_unload_driver(name: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    ctl_driver_request(name)
+}
+
+pub fn nt_create_paging_file(
+    name: u64,
+    minimum: u64,
+    maximum: u64,
+    actual: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let path = match reg_read_counted_unicode(name, false) {
+        .Ok(s) => move s
+        .Err(e) => return e
+    }
+    if !path.starts_with("\\") || path.ends_with("\\") {
+        return STATUS_OBJECT_NAME_INVALID
+    }
+    let .Ok(lo_u) = reg_rd_u64(minimum) else { return STATUS_ACCESS_VIOLATION }
+    let .Ok(hi_u) = reg_rd_u64(maximum) else { return STATUS_ACCESS_VIOLATION }
+    if actual != 0u64 && reg_writable(actual, 8u64).is_err() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let lo = lo_u.cast_signed()
+    let hi = hi_u.cast_signed()
+    if lo < 0i64 || hi < lo {
+        return STATUS_INVALID_PARAMETER
+    }
+    ctl_unavailable(15u32)
+}
+
+priv fn ctl_firmware_request(
+    name: u64,
+    buffer: u64,
+    length: u32,
+    length_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if reg_read_counted_unicode(name, false) is .Err(e) {
+        return e
+    }
+    if length != 0u32 && reg_writable(buffer, length.to_u64()).is_err() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if length_out != 0u64 && reg_writable(length_out, 4u64).is_err() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    STATUS_INVALID_DEVICE_REQUEST
+}
+
+pub fn nt_query_system_environment_value(
+    name: u64,
+    buffer: u64,
+    length: u32,
+    written: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    ctl_firmware_request(name, buffer, length, written)
+}
+
+pub fn nt_query_system_environment_value_ex(
+    name: u64,
+    vendor: u64,
+    buffer: u64,
+    length: u64,
+    attributes: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if reg_read_bytes(vendor, 16u64).is_err()
+        || (attributes != 0u64 && reg_writable(attributes, 4u64).is_err())
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let size = match reg_rd_u32(length) {
+        .Ok(sz) => sz
+        .Err(e) => return e
+    }
+    ctl_firmware_request(name, buffer, size, length)
+}
+
+pub fn nt_display_string(text: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    match reg_read_counted_unicode(text, false) {
+        .Ok(s) => {
+            NtdllBHost.display_string(s)
+            STATUS_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
+pub fn nt_raise_hard_error(
+    _error: i32,
+    count: u32,
+    string_mask: u32,
+    args: u64,
+    option: u32,
+    response: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if count > 4u32 || (string_mask >> count) != 0u32 || option > 6u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if reg_writable(response, 4u64) is .Err(e) {
+        return e
+    }
+    for i in 0u32..count {
+        let slot = wrap_add64(args, i.to_u64() * 8u64)
+        let value = match reg_rd_u64(slot) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        if (string_mask & (1u32 << i)) != 0u32 {
+            if reg_read_counted_unicode(value, false) is .Err(e) {
+                return e
+            }
+        }
+    }
+    if option == 6u32 {
+        return ctl_unavailable(19u32)
+    }
+    if reg_wr_u32(response, 1u32) is .Err(e) {
+        return e
+    }
+    STATUS_NOT_SUPPORTED
+}
+
+pub fn nt_trace_control(
+    control: u32,
+    input: u64,
+    input_size: u32,
+    output: u64,
+    output_size: u32,
+    needed: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let class: u32 = match control {
+        21u32 => 0u32
+        22u32 => 1u32
+        32u32 => 12u32
+        c if c == 0u32 || c >= 47u32 => return STATUS_INVALID_PARAMETER
+        _ => return STATUS_NOT_SUPPORTED
+    }
+    let expected_in: u32 = if class == 1u32 { 16u32 } else { 0u32 }
+    if input_size != expected_in {
+        return STATUS_INFO_LENGTH_MISMATCH
+    }
+    if !guest_accessible(input, input_size.to_u64(), false)
+        || !guest_accessible(output, output_size.to_u64(), true)
+        || reg_writable(needed, 4u64).is_err()
+    {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let code = NtdllBHost.enum_trace_guids_ex(class, input, input_size, output, output_size, needed)
+    match code {
+        0u32 => STATUS_SUCCESS
+        122u32 => STATUS_BUFFER_TOO_SMALL
+        4200u32 => STATUS_WMI_GUID_NOT_FOUND
+        other => win32_to_ntstatus(other)
+    }
+}

@@ -1,0 +1,614 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Counted strings (`29` missing exports; Rtl{Copy,Compare,Equal}UnicodeString
+// and RtlInitUnicodeStringEx stay in `win32_ntdll`).
+// Ported from crates/win32-rt/src/ntdll/rtl_strings.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/{rtlstr,locale}.c.
+// Copyright (C) 1996-1998 Marcus Meissner
+// Copyright (C) 2000, 2004, 2019 Alexandre Julliard
+// Copyright (C) 2003 Thomas Mertes
+
+namespace win32_ntdll_b
+
+priv fn rs_z_len_u8(p: u64, max: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if p == 0u64 { return .Some(0u16) }
+    for i in 0u64..=max {
+        if rd_u8_raw(p + i) == 0u8 { return .Some(i.to_u16()) }
+    }
+    .None
+}
+
+priv fn rs_z_len_u16(p: u64, max: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if p == 0u64 { return .Some(0u16) }
+    for i in 0u64..=max {
+        if rd_u16_raw(p + i * 2u64) == 0u16 { return .Some(i.to_u16()) }
+    }
+    .None
+}
+
+pub fn upcase_unit(c: u16) -> u16 needs { NtdllBHost } {
+    if NtdllBHost.nls_case_unit(c, true) is .Some(m) { return m }
+    if c >= 97u16 && c <= 122u16 { return c - 32u16 }
+    if c >= 0x00E0u16 && c <= 0x00FEu16 && c != 0x00F7u16 { return c - 32u16 }
+    if c == 0x00FFu16 { return 0x0178u16 }
+    if c >= 0x03B1u16 && c <= 0x03CBu16 && c != 0x03C2u16 { return c - 32u16 }
+    if c == 0x03C2u16 { return 0x03A3u16 }
+    if c >= 0x0430u16 && c <= 0x044Fu16 { return c - 32u16 }
+    if c >= 0x0450u16 && c <= 0x045Fu16 { return c - 80u16 }
+    if c >= 0x0101u16 && c <= 0x0177u16 && (c & 1u16) == 1u16 {
+        if c != 0x0139u16 && c < 0x0138u16 { return c - 1u16 }
+        if c >= 0x014Bu16 { return c - 1u16 }
+    }
+    if c >= 0x013Au16 && c <= 0x0148u16 && (c & 1u16) == 0u16 { return c - 1u16 }
+    c
+}
+
+pub fn downcase_unit(c: u16) -> u16 needs { NtdllBHost } {
+    if NtdllBHost.nls_case_unit(c, false) is .Some(m) { return m }
+    if c >= 65u16 && c <= 90u16 { return c + 32u16 }
+    if c >= 0x00C0u16 && c <= 0x00DEu16 && c != 0x00D7u16 { return c + 32u16 }
+    if c == 0x0178u16 { return 0x00FFu16 }
+    if c >= 0x0391u16 && c <= 0x03ABu16 && c != 0x03A2u16 { return c + 32u16 }
+    if c >= 0x0410u16 && c <= 0x042Fu16 { return c + 32u16 }
+    if c >= 0x0400u16 && c <= 0x040Fu16 { return c + 80u16 }
+    if c >= 0x0100u16 && c <= 0x0176u16 && (c & 1u16) == 0u16 {
+        if c < 0x0138u16 || c >= 0x014Au16 { return c + 1u16 }
+    }
+    if c >= 0x0139u16 && c <= 0x0147u16 && (c & 1u16) == 1u16 { return c + 1u16 }
+    c
+}
+
+pub fn rtl_init_string(dst: u64, src: u64) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return }
+    if src == 0u64 {
+        wr_u16_raw(dst, 0u16)
+        wr_u16_raw(dst + 2u64, 0u16)
+        wr_u64_raw(dst + 8u64, 0u64)
+        return
+    }
+    let len: u64 = 0u64
+    while len < 0xFFFEu64 && rd_u8_raw(src + len) != 0u8 {
+        len += 1u64
+    }
+    wr_u16_raw(dst, len.to_u16())
+    wr_u16_raw(dst + 2u64, (len + 1u64).to_u16())
+    wr_u64_raw(dst + 8u64, src)
+}
+
+pub fn rtl_init_ansi_string_ex(dst: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return STATUS_INVALID_PARAMETER }
+    let .Some(len) = rs_z_len_u8(src, 0xFFFEu64) else { return STATUS_NAME_TOO_LONG }
+    wr_u16_raw(dst, len)
+    wr_u16_raw(dst + 2u64, if src == 0u64 { 0u16 } else { len + 1u16 })
+    wr_u64_raw(dst + 8u64, src)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_free_ansi_string(mut st: NtdllBState, s: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if s == 0u64 { return }
+    let buf = rd_u64_raw(s + 8u64)
+    if buf != 0u64 {
+        nt_heap_free(mut st, buf)
+        port_guest_mem.GuestMemSys.zero(s, 16u64)
+    }
+}
+
+pub fn rtl_free_oem_string(mut st: NtdllBState, s: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    rtl_free_ansi_string(mut st, s)
+}
+
+pub fn rtl_copy_string(dst: u64, src: u64) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return }
+    let len: u16 = 0u16
+    if src != 0u64 {
+        let d_max = rd_u16_raw(dst + 2u64)
+        let d_buf = rd_u64_raw(dst + 8u64)
+        let s_len = rd_u16_raw(src)
+        let s_buf = rd_u64_raw(src + 8u64)
+        len = if s_len < d_max { s_len } else { d_max }
+        if len != 0u16 {
+            if s_buf == 0u64 || d_buf == 0u64 { return }
+            port_guest_mem.GuestMemSys.move_bytes(d_buf, s_buf, len.to_u64())
+        }
+    }
+    wr_u16_raw(dst, len)
+}
+
+priv fn rs_append_ansi(dst: u64, src: u64, len: u16) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return STATUS_INVALID_PARAMETER }
+    if len == 0u16 { return STATUS_SUCCESS }
+    let d_len = rd_u16_raw(dst).to_u64()
+    let d_max = rd_u16_raw(dst + 2u64).to_u64()
+    let d_buf = rd_u64_raw(dst + 8u64)
+    let total = d_len + len.to_u64()
+    if total > d_max { return STATUS_BUFFER_TOO_SMALL }
+    if src == 0u64 || d_buf == 0u64 { return STATUS_INVALID_PARAMETER }
+    port_guest_mem.GuestMemSys.move_bytes(d_buf + d_len, src, len.to_u64())
+    wr_u16_raw(dst, total.to_u16())
+    STATUS_SUCCESS
+}
+
+pub fn rtl_append_asciiz_to_string(dst: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(len) = rs_z_len_u8(src, 0xFFFFu64) else { return STATUS_BUFFER_TOO_SMALL }
+    rs_append_ansi(dst, src, len)
+}
+
+pub fn rtl_append_string_to_string(dst: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 { return STATUS_INVALID_PARAMETER }
+    rs_append_ansi(dst, rd_u64_raw(src + 8u64), rd_u16_raw(src))
+}
+
+priv fn rs_append_unicode_raw(dst: u64, s_buf: u64, s_len: u16) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 { return STATUS_INVALID_PARAMETER }
+    if s_len == 0u16 { return STATUS_SUCCESS }
+    let d_len = rd_u16_raw(dst).to_u64()
+    let d_max = rd_u16_raw(dst + 2u64).to_u64()
+    let d_buf = rd_u64_raw(dst + 8u64)
+    let sl = s_len.to_u64()
+    let total = d_len + sl
+    if total > d_max { return STATUS_BUFFER_TOO_SMALL }
+    if s_buf == 0u64 || d_buf == 0u64 || ((sl | d_len) & 1u64) != 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    port_guest_mem.GuestMemSys.move_bytes(d_buf + d_len, s_buf, sl)
+    if (d_max - total) >= 2u64 {
+        wr_u16_raw(d_buf + total, 0u16)
+    }
+    wr_u16_raw(dst, total.to_u16())
+    STATUS_SUCCESS
+}
+
+pub fn rtl_append_unicode_string_to_string(dst: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || src == 0u64 { return STATUS_INVALID_PARAMETER }
+    rs_append_unicode_raw(dst, rd_u64_raw(src + 8u64), rd_u16_raw(src))
+}
+
+pub fn rtl_append_unicode_to_string(dst: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 { return STATUS_SUCCESS }
+    if dst == 0u64 { return STATUS_INVALID_PARAMETER }
+    let d_len = rd_u16_raw(dst).to_u64()
+    let d_max = rd_u16_raw(dst + 2u64).to_u64()
+    let d_buf = rd_u64_raw(dst + 8u64)
+    if d_len > d_max { return STATUS_BUFFER_TOO_SMALL }
+    let rem = d_max - d_len
+    let .Some(units) = rs_z_len_u16(src, rem / 2u64) else { return STATUS_BUFFER_TOO_SMALL }
+    if units == 0u16 {
+        if rem >= 2u64 {
+            if d_buf == 0u64 || (d_len & 1u64) != 0u64 { return STATUS_INVALID_PARAMETER }
+            wr_u16_raw(d_buf + d_len, 0u16)
+        }
+        return STATUS_SUCCESS
+    }
+    rs_append_unicode_raw(dst, src, units * 2u16)
+}
+
+pub fn rtl_find_char_in_unicode_string(
+    flags: u32,
+    text: u64,
+    set_ptr: u64,
+    pos_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if flags > 3u32 { return STATUS_NOT_FOUND }
+    if text == 0u64 || set_ptr == 0u64 || pos_out == 0u64 { return STATUS_INVALID_PARAMETER }
+    let t_len = rd_u16_raw(text).to_u64() / 2u64
+    let t_buf = rd_u64_raw(text + 8u64)
+    let s_len = rd_u16_raw(set_ptr).to_u64() / 2u64
+    let s_buf = rd_u64_raw(set_ptr + 8u64)
+    if (t_len > 0u64 && t_buf == 0u64) || (s_len > 0u64 && s_buf == 0u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let reverse = (flags & 1u32) != 0u32
+    let invert = (flags & 2u32) != 0u32
+    let use_bits = s_len > 16u64
+    let bits: Vec<u64> = []
+    if use_bits {
+        bits = Vec.with_capacity(1024u64)
+        for _i in 0u64..1024u64 { bits.push(0u64) }
+        for i in 0u64..s_len {
+            let c = rd_u16_raw(s_buf + i * 2u64).to_u64()
+            bits[c / 64u64] |= 1u64 << (c % 64u64)
+        }
+    }
+    for i in 0u64..t_len {
+        let idx = if reverse { t_len - 1u64 - i } else { i }
+        let c = rd_u16_raw(t_buf + idx * 2u64)
+        let present = false
+        if use_bits {
+            let cu = c.to_u64()
+            present = (bits[cu / 64u64] & (1u64 << (cu % 64u64))) != 0u64
+        } else {
+            for j in 0u64..s_len {
+                if rd_u16_raw(s_buf + j * 2u64) == c {
+                    present = true
+                    break
+                }
+            }
+        }
+        if present != invert {
+            let extra = if reverse { 0u64 } else { 1u64 }
+            wr_u16_raw(pos_out, ((idx + extra) * 2u64).to_u16())
+            return STATUS_SUCCESS
+        }
+    }
+    wr_u16_raw(pos_out, 0u16)
+    STATUS_NOT_FOUND
+}
+
+pub fn rtl_erase_unicode_string(s: u64) needs { port_guest_mem.GuestMemSys } {
+    if s == 0u64 { return }
+    let max = rd_u16_raw(s + 2u64).to_u64()
+    let buf = rd_u64_raw(s + 8u64)
+    if buf != 0u64 {
+        if max > 0u64 {
+            port_guest_mem.GuestMemSys.zero(buf, max)
+        }
+        wr_u16_raw(s, 0u16)
+    }
+}
+
+pub fn rtl_duplicate_unicode_string(
+    mut st: NtdllBState,
+    flags: u32,
+    src: u64,
+    dst: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if src == 0u64 || dst == 0u64 || (flags != 0u32 && flags != 1u32 && flags != 3u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let s_len = rd_u16_raw(src).to_u64()
+    let s_max = rd_u16_raw(src + 2u64).to_u64()
+    let s_buf = rd_u64_raw(src + 8u64)
+    if s_len > s_max || (s_max != 0u64 && s_buf == 0u64) || (s_len & 1u64) != 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if s_len == 0u64 && flags != 3u32 {
+        wr_u16_raw(dst, 0u16)
+        wr_u16_raw(dst + 2u64, 0u16)
+        wr_u64_raw(dst + 8u64, 0u64)
+        return STATUS_SUCCESS
+    }
+    let extra = if flags == 0u32 { 0u64 } else { 2u64 }
+    let max = s_len + extra
+    if max > 0xFFFFu64 { return STATUS_NAME_TOO_LONG }
+    let buf = nt_heap_alloc(mut st, max, false)
+    if buf == 0u64 { return STATUS_NO_MEMORY }
+    if s_len > 0u64 {
+        port_guest_mem.GuestMemSys.copy(buf, s_buf, s_len)
+    }
+    if flags != 0u32 {
+        wr_u16_raw(buf + s_len, 0u16)
+    }
+    wr_u16_raw(dst, s_len.to_u16())
+    wr_u16_raw(dst + 2u64, max.to_u16())
+    wr_u64_raw(dst + 8u64, buf)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_create_unicode_string(
+    mut st: NtdllBState,
+    dst: u64,
+    src: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if dst == 0u64 || src == 0u64 { return 0u8 }
+    let .Some(units) = rs_z_len_u16(src, 0x7FFEu64) else { return 0u8 }
+    let len = units.to_u64() * 2u64
+    let max = len + 2u64
+    let buf = nt_heap_alloc(mut st, max, false)
+    if buf == 0u64 { return 0u8 }
+    if len > 0u64 {
+        port_guest_mem.GuestMemSys.copy(buf, src, len)
+    }
+    wr_u16_raw(buf + len, 0u16)
+    wr_u16_raw(dst, len.to_u16())
+    wr_u16_raw(dst + 2u64, max.to_u16())
+    wr_u64_raw(dst + 8u64, buf)
+    1u8
+}
+
+pub fn rtl_create_unicode_string_from_asciiz(
+    mut st: NtdllBState,
+    dst: u64,
+    src: u64,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(len) = rs_z_len_u8(src, 0xFFFEu64) else { return 0u8 }
+    if cp_counted_to_wide_raw(mut st, false, dst, src, len, 1u8) == STATUS_SUCCESS { 1u8 } else { 0u8 }
+}
+
+pub fn rtl_is_text_unicode(buf: u64, len: i32, tests_ptr: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if buf == 0u64 || len < 2i32 {
+        if tests_ptr != 0u64 { wr_u32_raw(tests_ptr, 0u32) }
+        return 0u8
+    }
+    let requested = if tests_ptr == 0u64 { -1i32 } else { rd_u32_raw(tests_ptr).cast_signed() }
+    let ulen = len.cast_unsigned().to_u64()
+    let trim = if rd_u8_raw(buf + ulen - 1u64) == 0u8 { 1u64 } else { 0u64 }
+    let count = min_u64((ulen - trim) / 2u64, 256u64)
+    let first = rd_u16_raw(buf)
+    let flags: i32 = if first == 0xFEFFu16 {
+        0x08i32
+    } else if first == 0xFFFEu16 {
+        0x80i32
+    } else {
+        0i32
+    }
+    if (ulen & 1u64) != 0u64 { flags |= 0x200i32 }
+    let ascii: u64 = 0u64
+    for i in 0u64..count {
+        let c = rd_u16_raw(buf + i * 2u64)
+        if c <= 0xFFu16 { ascii += 1u64 }
+        if c <= 0xFFu16 || (c & 0xFFu16) == 0u16 { flags |= 0x1000i32 }
+        if c == 0u16 || c == 9u16 || c == 10u16 || c == 13u16 || c == 32u16 || c == 0x3000u16 {
+            flags |= 0x04i32
+        }
+        if c == 0u16 || c == 0x0900u16 || c == 0x0A00u16 || c == 0x0D00u16 || c == 0x2000u16 {
+            flags |= 0x40i32
+        }
+    }
+    if ascii > count / 2u64 { flags |= 0x02i32 }
+    flags &= requested
+    if tests_ptr != 0u64 { wr_u32_raw(tests_ptr, flags.cast_unsigned()) }
+    if (flags & 0x0FF0i32) == 0i32 && (flags & 0xF00Fi32) != 0i32 { 1u8 } else { 0u8 }
+}
+
+pub fn rtl_upper_char(c: u8) -> u8 { ascii_upper_u8(c) }
+
+pub fn rtl_upper_string(dest: u64, src: u64) needs { port_guest_mem.GuestMemSys } {
+    if dest == 0u64 || src == 0u64 { return }
+    let d_max = rd_u16_raw(dest + 2u64)
+    let d_buf = rd_u64_raw(dest + 8u64)
+    let s_len = rd_u16_raw(src)
+    let s_buf = rd_u64_raw(src + 8u64)
+    let n = if s_len < d_max { s_len } else { d_max }
+    if n != 0u16 && (s_buf == 0u64 || d_buf == 0u64) { return }
+    for i in 0u64..n.to_u64() {
+        wr_u8_raw(d_buf + i, ascii_upper_u8(rd_u8_raw(s_buf + i)))
+    }
+    wr_u16_raw(dest, n)
+}
+
+priv fn rs_compare_bytes_raw(
+    a_buf: u64,
+    a_len: u16,
+    b_buf: u64,
+    b_len: u16,
+    insensitive: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let n = min_u64(a_len.to_u64(), b_len.to_u64())
+    for i in 0u64..n {
+        let ra = rd_u8_raw(a_buf + i)
+        let rb = rd_u8_raw(b_buf + i)
+        let ca = if insensitive != 0u8 { ascii_upper_u8(ra) } else { ra }
+        let cb = if insensitive != 0u8 { ascii_upper_u8(rb) } else { rb }
+        if ca != cb {
+            let sa = if ca >= 128u8 { ca.to_i32() - 256i32 } else { ca.to_i32() }
+            let sb = if cb >= 128u8 { cb.to_i32() - 256i32 } else { cb.to_i32() }
+            return sa - sb
+        }
+    }
+    a_len.to_i32() - b_len.to_i32()
+}
+
+pub fn rtl_compare_string(a: u64, b: u64, insensitive: u8) -> i32 needs { port_guest_mem.GuestMemSys } {
+    rs_compare_bytes_raw(
+        rd_u64_raw(a + 8u64), rd_u16_raw(a),
+        rd_u64_raw(b + 8u64), rd_u16_raw(b),
+        insensitive,
+    )
+}
+
+pub fn rtl_equal_string(a: u64, b: u64, insensitive: u8) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let al = rd_u16_raw(a)
+    let bl = rd_u16_raw(b)
+    if al != bl { return 0u8 }
+    if rs_compare_bytes_raw(rd_u64_raw(a + 8u64), al, rd_u64_raw(b + 8u64), bl, insensitive) == 0i32 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn rtl_prefix_string(prefix: u64, value: u64, insensitive: u8) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let pl = rd_u16_raw(prefix)
+    let vl = rd_u16_raw(value)
+    if pl > vl { return 0u8 }
+    if rs_compare_bytes_raw(rd_u64_raw(prefix + 8u64), pl, rd_u64_raw(value + 8u64), pl, insensitive) == 0i32 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn rtl_compare_unicode_strings(
+    a: u64,
+    a_len: u64,
+    b: u64,
+    b_len: u64,
+    insensitive: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let n = min_u64(a_len, b_len)
+    for i in 0u64..n {
+        let ra = rd_u16_raw(a + i * 2u64)
+        let rb = rd_u16_raw(b + i * 2u64)
+        let ca = if insensitive != 0u8 { upcase_unit(ra) } else { ra }
+        let cb = if insensitive != 0u8 { upcase_unit(rb) } else { rb }
+        if ca != cb { return ca.to_i32() - cb.to_i32() }
+    }
+    low_u32(wrap_sub64(a_len, b_len)).cast_signed()
+}
+
+pub fn rtl_prefix_unicode_string(
+    prefix: u64,
+    value: u64,
+    insensitive: u8,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let pl = rd_u16_raw(prefix)
+    let vl = rd_u16_raw(value)
+    if pl > vl { return 0u8 }
+    let n = pl.to_u64() / 2u64
+    if rtl_compare_unicode_strings(rd_u64_raw(prefix + 8u64), n, rd_u64_raw(value + 8u64), n, insensitive) == 0i32 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+pub fn rtl_upcase_unicode_char(c: u16) -> u16 needs { NtdllBHost } { upcase_unit(c) }
+pub fn rtl_downcase_unicode_char(c: u16) -> u16 needs { NtdllBHost } { downcase_unit(c) }
+
+priv fn rs_map_unicode(
+    mut st: NtdllBState,
+    dest: u64,
+    src: u64,
+    alloc: u8,
+    upper: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if dest == 0u64 || src == 0u64 { return STATUS_INVALID_PARAMETER }
+    let s_len = rd_u16_raw(src)
+    let s_buf = rd_u64_raw(src + 8u64)
+    if (s_len & 1u16) != 0u16 || (s_len != 0u16 && s_buf == 0u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let d_buf: u64 = 0u64
+    let d_max: u16 = 0u16
+    if alloc != 0u8 {
+        d_buf = nt_heap_alloc(mut st, s_len.to_u64(), false)
+        if d_buf == 0u64 { return STATUS_NO_MEMORY }
+        d_max = s_len
+    } else {
+        d_max = rd_u16_raw(dest + 2u64)
+        d_buf = rd_u64_raw(dest + 8u64)
+        if d_max < s_len { return STATUS_BUFFER_OVERFLOW }
+        if s_len != 0u16 && d_buf == 0u64 { return STATUS_INVALID_PARAMETER }
+    }
+    let units = s_len.to_u64() / 2u64
+    for i in 0u64..units {
+        let c = rd_u16_raw(s_buf + i * 2u64)
+        wr_u16_raw(d_buf + i * 2u64, if upper { upcase_unit(c) } else { downcase_unit(c) })
+    }
+    wr_u16_raw(dest, s_len)
+    wr_u16_raw(dest + 2u64, d_max)
+    wr_u64_raw(dest + 8u64, d_buf)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_upcase_unicode_string(mut st: NtdllBState, dest: u64, src: u64, alloc: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    rs_map_unicode(mut st, dest, src, alloc, true)
+}
+
+pub fn rtl_downcase_unicode_string(mut st: NtdllBState, dest: u64, src: u64, alloc: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    rs_map_unicode(mut st, dest, src, alloc, false)
+}
+
+pub fn rtl_hash_unicode_string(
+    src: u64,
+    insensitive: u8,
+    algorithm: u32,
+    hash_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if src == 0u64 || hash_out == 0u64 || algorithm > 1u32 { return STATUS_INVALID_PARAMETER }
+    let s_len = rd_u16_raw(src)
+    let s_buf = rd_u64_raw(src + 8u64)
+    if s_len != 0u16 && s_buf == 0u64 { return STATUS_INVALID_PARAMETER }
+    let h: u32 = 0u32
+    let units = s_len.to_u64() / 2u64
+    for i in 0u64..units {
+        let c = rd_u16_raw(s_buf + i * 2u64)
+        let folded = if insensitive != 0u8 { upcase_unit(c) } else { c }
+        h = wrap_add32(wrap_mul32(h, 65599u32), folded.to_u32())
+    }
+    wr_u32_raw(hash_out, h)
+    STATUS_SUCCESS
+}
+
+pub fn parse_guid_units(units: [u16]) -> Option<Guid16> {
+    if units.len() != 38u64 { return .None }
+    let bytes = [0u8; 16]
+    let n: u64 = 0u64
+    for i in 0u64..38u64 {
+        let u = units[i]
+        if i == 0u64 {
+            let lb: u16 = '{'
+            if u != lb { return .None }
+        } else if i == 9u64 || i == 14u64 || i == 19u64 || i == 24u64 {
+            let dash: u16 = '-'
+            if u != dash { return .None }
+        } else if i == 37u64 {
+            let rb: u16 = '}'
+            if u != rb { return .None }
+        } else {
+            if u > 0x7Fu16 { return .None }
+            let .Some(d) = ascii_hex_digit(u.to_u8()) else { return .None }
+            bytes[n / 2u64] = (bytes[n / 2u64] << 4u8) | d.to_u8()
+            n += 1u64
+        }
+    }
+    let out = make_zero_vec(16u64)
+    out[0u64] = bytes[3u64]
+    out[1u64] = bytes[2u64]
+    out[2u64] = bytes[1u64]
+    out[3u64] = bytes[0u64]
+    out[4u64] = bytes[5u64]
+    out[5u64] = bytes[4u64]
+    out[6u64] = bytes[7u64]
+    out[7u64] = bytes[6u64]
+    for i in 8u64..16u64 { out[i] = bytes[i] }
+    .Some(Guid16.from_bytes(out))
+}
+
+pub fn rtl_guid_from_string(src: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || out == 0u64 { return STATUS_INVALID_PARAMETER }
+    let s_len = rd_u16_raw(src)
+    let s_buf = rd_u64_raw(src + 8u64)
+    if s_buf == 0u64 || s_len != 76u16 { return STATUS_INVALID_PARAMETER }
+    let units = read_wide_units_raw(s_buf, 38u64)
+    let .Some(g) = parse_guid_units(units) else { return STATUS_INVALID_PARAMETER }
+    wr_u64_raw(out, g.lo)
+    wr_u64_raw(out + 8u64, g.hi)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_string_from_guid(
+    mut st: NtdllBState,
+    guid: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if guid == 0u64 || out == 0u64 { return STATUS_INVALID_PARAMETER }
+    let d1 = rd_u32_raw(guid)
+    let d2 = rd_u16_raw(guid + 4u64)
+    let d3 = rd_u16_raw(guid + 6u64)
+    let b = std.bytes.Bytes.with_capacity(38u64)
+    b.push_byte('{')
+    push_hex_u8(mut b, ((d1 >> 24u32) & 0xFFu32).to_u8(), true)
+    push_hex_u8(mut b, ((d1 >> 16u32) & 0xFFu32).to_u8(), true)
+    push_hex_u8(mut b, ((d1 >> 8u32) & 0xFFu32).to_u8(), true)
+    push_hex_u8(mut b, (d1 & 0xFFu32).to_u8(), true)
+    b.push_byte('-')
+    push_hex_u8(mut b, ((d2 >> 8u16) & 0xFFu16).to_u8(), true)
+    push_hex_u8(mut b, (d2 & 0xFFu16).to_u8(), true)
+    b.push_byte('-')
+    push_hex_u8(mut b, ((d3 >> 8u16) & 0xFFu16).to_u8(), true)
+    push_hex_u8(mut b, (d3 & 0xFFu16).to_u8(), true)
+    b.push_byte('-')
+    push_hex_u8(mut b, rd_u8_raw(guid + 8u64), true)
+    push_hex_u8(mut b, rd_u8_raw(guid + 9u64), true)
+    b.push_byte('-')
+    for i in 10u64..16u64 {
+        push_hex_u8(mut b, rd_u8_raw(guid + i), true)
+    }
+    b.push_byte('}')
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let buf = nt_heap_alloc(mut st, 78u64, false)
+    if buf == 0u64 {
+        wr_u16_raw(out, 0u16)
+        wr_u16_raw(out + 2u64, 0u16)
+        wr_u64_raw(out + 8u64, 0u64)
+        return STATUS_NO_MEMORY
+    }
+    for i in 0u64..38u64 {
+        wr_u16_raw(buf + i * 2u64, raw[i].to_u16())
+    }
+    wr_u16_raw(buf + 76u64, 0u16)
+    wr_u16_raw(out, 76u16)
+    wr_u16_raw(out + 2u64, 78u16)
+    wr_u64_raw(out + 8u64, buf)
+    STATUS_SUCCESS
+}

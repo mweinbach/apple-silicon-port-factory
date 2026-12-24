@@ -1,0 +1,1288 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Exported NT 4.0 native property-set handle APIs (`10` exports, `propapi.h`):
+// `RtlCreatePropertySet`, `RtlClosePropertySet`, `RtlFlushPropertySet`,
+// `RtlQueryPropertySet`, `RtlSetPropertySetClassId`, `RtlSetProperties`,
+// `RtlQueryProperties`, `RtlEnumerateProperties`, `RtlQueryPropertyNames`,
+// `RtlSetPropertyNames`.
+// (`RtlSetPropertyClassId` is intentionally omitted: non-existent in NT 4.0 /
+// public Windows headers and `stub` in `db/win32_apis.tsv`.)
+// Ported from crates/win32-rt/src/ntdll/property_sets.rs.
+
+namespace win32_ntdll_b
+
+priv fn ps_close_and_fail(
+    mut st: NtdllBState,
+    ms: u64,
+    scratch: u64,
+    pv: u64,
+    handle_id: u64,
+    status: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if pv != 0u64 {
+        let _ = ps_stream_unmap(ms, scratch, false, pv)
+    }
+    let _ = ps_stream_close(ms, scratch)
+    ps_stream_unlock(ms)
+    let _ = st.propsets.remove(handle_id)
+    let _ = state_heap_free(mut st, scratch)
+    status
+}
+
+priv fn ps_find_section_idx(sections: [PsRawSection], target: Guid16) -> Option<u64> {
+    for i in 0u64..sections.len() {
+        if sections[i].fmtid == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ps_open_section_state(
+    ms: u64,
+    ma: u64,
+    pv: u64,
+    writeable: bool,
+    non_simple: bool,
+    parsed: PsParsedStream,
+    idx: u64,
+) -> Result<PropertySetState, i32> needs { NtdllBHost } {
+    let sec = match ps_parse_section(parsed.sections[idx].fmtid, parsed.sections[idx].bytes) {
+        .Ok(s) => move s
+        .Err(e) => return .Err(e)
+    }
+    let before: Option<PsRawSection> = if idx > 0u64 {
+        .Some(ps_raw_section_clone(parsed.sections[0u64]))
+    } else {
+        .None
+    }
+    let after: Option<PsRawSection> = if idx + 1u64 < parsed.sections.len() {
+        .Some(ps_raw_section_clone(parsed.sections[idx + 1u64]))
+    } else {
+        .None
+    }
+    .Ok(PropertySetState {
+        ms: ms
+        ma: ma
+        mapped_ptr: pv
+        writeable: writeable
+        non_simple: non_simple
+        dirty: false
+        os_version: parsed.os_version
+        clsid: parsed.clsid
+        section: move sec
+        sibling_before: move before
+        sibling_after: move after
+    })
+}
+
+pub fn rtl_create_property_set(
+    mut st: NtdllBState,
+    ms: u64,
+    flags: u16,
+    pguid: u64,
+    pclsid: u64,
+    ma: u64,
+    locale_id: u32,
+    p_os_version: u64,
+    p_code_page: u64,
+    pnp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ps_span(pnp, 8u64, true).is_err() { return STATUS_INVALID_PARAMETER }
+    wr_u64_raw(pnp, 0u64)
+
+    let mode = flags & PS_CREATEPROP_MODEMASK
+    let non_simple = (flags & PS_CREATEPROP_NONSIMPLE) != 0u16
+    if (flags & not16(PS_CREATEPROP_VALID_MASK)) != 0u16 || mode > PS_CREATEPROP_DELETE {
+        return STATUS_INVALID_PARAMETER
+    }
+    if ms == 0u64 || ma == 0u64 { return STATUS_INVALID_PARAMETER }
+    if mode != PS_CREATEPROP_DELETE && ps_span(p_code_page, 2u64, true).is_err() {
+        return STATUS_INVALID_PARAMETER
+    }
+    if p_os_version != 0u64 && ps_span(p_os_version, 4u64, true).is_err() {
+        return STATUS_INVALID_PARAMETER
+    }
+    let req_guid: Option<Guid16> = if pguid == 0u64 {
+        .None
+    } else {
+        if ps_span(pguid, 16u64, false).is_err() { return STATUS_INVALID_PARAMETER }
+        .Some(ps_read_guid_va(pguid))
+    }
+    let req_clsid: Option<Guid16> = if pclsid == 0u64 {
+        .None
+    } else {
+        if ps_span(pclsid, 16u64, false).is_err() { return STATUS_INVALID_PARAMETER }
+        .Some(ps_read_guid_va(pclsid))
+    }
+    if (mode == PS_CREATEPROP_CREATE || mode == PS_CREATEPROP_CREATEIF) && req_guid.is_none() {
+        return STATUS_INVALID_PARAMETER
+    }
+    if ps_stream_preflight(ms).is_err() || ps_vtable_method(ma, 0u64).is_err() || ps_vtable_method(ma, 1u64).is_err() {
+        return STATUS_INVALID_PARAMETER
+    }
+    let requested_cp = if mode != PS_CREATEPROP_DELETE { rd_u16_raw(p_code_page) } else { 0u16 }
+    if (mode == PS_CREATEPROP_CREATE || mode == PS_CREATEPROP_CREATEIF)
+        && requested_cp != 0u16
+        && !ps_codepage_supported(requested_cp)
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+
+    let scratch = state_heap_alloc(mut st, PS_SCRATCH_BYTES, true)
+    if scratch == 0u64 { return STATUS_NO_MEMORY }
+    let handle_id = ps_reserve_id(mut st)
+
+    let want_write = mode != PS_CREATEPROP_READ
+    if ps_stream_lock(ms, want_write) is .Err(err) {
+        let _ = st.propsets.remove(handle_id)
+        let _ = state_heap_free(mut st, scratch)
+        return err
+    }
+    if ps_stream_open(ms, scratch, handle_id) is .Err(err) {
+        ps_stream_unlock(ms)
+        let _ = st.propsets.remove(handle_id)
+        let _ = state_heap_free(mut st, scratch)
+        return err
+    }
+
+    let pv: u64 = 0u64
+    let stream_writeable = match ps_stream_is_writeable(ms) {
+        .Ok(w) => w
+        .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+    }
+    if want_write && !stream_writeable {
+        return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_ACCESS_DENIED)
+    }
+    pv = match ps_stream_reopen(ms, scratch, pv) {
+        .Ok(p) => p
+        .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+    }
+    let is_create_mode = mode == PS_CREATEPROP_CREATE || mode == PS_CREATEPROP_CREATEIF
+    if pv == 0u64 {
+        pv = match ps_stream_map(ms, scratch, is_create_mode, pv) {
+            .Ok(p) => p
+            .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+        }
+    }
+    let existing_size = match ps_stream_get_size(ms, scratch) {
+        .Ok(sz) => sz
+        .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+    }
+    if existing_size > PS_CBMAXPROPSETSTREAM {
+        return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_INTERNAL_DB_CORRUPTION)
+    }
+    let existing_bytes: Vec<u8> = if existing_size > 0u64 {
+        if ps_span(pv, existing_size, false).is_err() {
+            return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_INVALID_PARAMETER)
+        }
+        let buf = make_zero_vec(existing_size)
+        port_guest_mem.GuestMemSys.read_into(pv, mut buf, existing_size)
+        move buf
+    } else {
+        []
+    }
+
+    if mode == PS_CREATEPROP_DELETE {
+        if existing_bytes.is_empty() {
+            return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_PROPSET_NOT_FOUND)
+        }
+        let parsed = match ps_parse_stream_envelope(existing_bytes) {
+            .Ok(p) => move p
+            .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+        }
+        if req_guid is .Some(rg) {
+            if rg == PS_FMTID_USER_DEFINED {
+                if parsed.sections.len() == 2u64
+                    && parsed.sections[0u64].fmtid == PS_FMTID_DOC_SUMMARY
+                    && parsed.sections[1u64].fmtid == PS_FMTID_USER_DEFINED
+                {
+                    let keep: Vec<PsRawSection> = []
+                    keep.push(ps_raw_section_clone(parsed.sections[0u64]))
+                    let rem = match ps_serialize_envelope(parsed.os_version, parsed.clsid, keep) {
+                        .Ok(b) => move b
+                        .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+                    }
+                    pv = match ps_stream_write_bytes(ms, scratch, pv, rem) {
+                        .Ok(p) => p
+                        .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+                    }
+                    if ps_stream_flush(ms, scratch) is .Err(err) {
+                        return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+                    }
+                    let _ = ps_stream_unmap(ms, scratch, false, pv)
+                    let _ = ps_stream_close(ms, scratch)
+                    ps_stream_unlock(ms)
+                    let _ = st.propsets.remove(handle_id)
+                    let _ = state_heap_free(mut st, scratch)
+                    return STATUS_SUCCESS
+                }
+                return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_PROPSET_NOT_FOUND)
+            }
+            if ps_find_section_idx(parsed.sections, rg).is_none() {
+                return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_PROPSET_NOT_FOUND)
+            }
+        }
+        pv = match ps_stream_write_bytes(ms, scratch, pv, []) {
+            .Ok(p) => p
+            .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+        }
+        if ps_stream_flush(ms, scratch) is .Err(err) {
+            return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+        }
+        let _ = ps_stream_unmap(ms, scratch, false, pv)
+        let _ = ps_stream_close(ms, scratch)
+        ps_stream_unlock(ms)
+        let _ = st.propsets.remove(handle_id)
+        let _ = state_heap_free(mut st, scratch)
+        return STATUS_SUCCESS
+    }
+
+    let create_cp = if requested_cp == 0u16 { PS_CP_WINUNICODE } else { requested_cp }
+    let create_loc: Option<u32> = if locale_id != 0u32 { .Some(locale_id) } else { .None }
+
+    let new_state_opt: Option<PropertySetState> = .None
+    let need_write = false
+    if mode == PS_CREATEPROP_READ || mode == PS_CREATEPROP_WRITE {
+        if existing_bytes.is_empty() {
+            return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_PROPSET_NOT_FOUND)
+        }
+        let parsed = match ps_parse_stream_envelope(existing_bytes) {
+            .Ok(p) => move p
+            .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+        }
+        let idx: u64 = match req_guid {
+            .Some(target) => match ps_find_section_idx(parsed.sections, target) {
+                .Some(i) => i
+                .None => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_PROPSET_NOT_FOUND)
+            }
+            .None => 0u64
+        }
+        match ps_open_section_state(ms, ma, pv, mode == PS_CREATEPROP_WRITE, non_simple, parsed, idx) {
+            .Ok(s) => { new_state_opt = .Some(move s) }
+            .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+        }
+    } else if mode == PS_CREATEPROP_CREATE {
+        let target = req_guid ?? Guid16.zero()
+        let before: Option<PsRawSection> = .None
+        let clsid = req_clsid ?? Guid16.zero()
+        let os_version = PS_OSKIND_WIN32_NT4
+        if target == PS_FMTID_USER_DEFINED && !existing_bytes.is_empty() {
+            if ps_parse_stream_envelope(existing_bytes) is .Ok(parsed) {
+                if parsed.sections[0u64].fmtid == PS_FMTID_DOC_SUMMARY {
+                    before = .Some(ps_raw_section_clone(parsed.sections[0u64]))
+                    clsid = req_clsid ?? parsed.clsid
+                    os_version = parsed.os_version
+                }
+            }
+        }
+        new_state_opt = .Some(PropertySetState {
+            ms: ms
+            ma: ma
+            mapped_ptr: pv
+            writeable: true
+            non_simple: non_simple
+            dirty: true
+            os_version: os_version
+            clsid: clsid
+            section: ps_section_new(target, create_cp, create_loc)
+            sibling_before: move before
+            sibling_after: .None
+        })
+        need_write = true
+    } else {
+        let target = req_guid ?? Guid16.zero()
+        if !existing_bytes.is_empty() {
+            let parsed = match ps_parse_stream_envelope(existing_bytes) {
+                .Ok(p) => move p
+                .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+            }
+            if ps_find_section_idx(parsed.sections, target) is .Some(idx) {
+                match ps_open_section_state(ms, ma, pv, true, non_simple, parsed, idx) {
+                    .Ok(s) => { new_state_opt = .Some(move s) }
+                    .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+                }
+            } else if target == PS_FMTID_USER_DEFINED && parsed.sections[0u64].fmtid == PS_FMTID_DOC_SUMMARY {
+                let before = ps_raw_section_clone(parsed.sections[0u64])
+                new_state_opt = .Some(PropertySetState {
+                    ms: ms
+                    ma: ma
+                    mapped_ptr: pv
+                    writeable: true
+                    non_simple: non_simple
+                    dirty: true
+                    os_version: parsed.os_version
+                    clsid: req_clsid ?? parsed.clsid
+                    section: ps_section_new(target, create_cp, create_loc)
+                    sibling_before: .Some(move before)
+                    sibling_after: .None
+                })
+                need_write = true
+            } else {
+                return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_PROPSET_NOT_FOUND)
+            }
+        } else {
+            new_state_opt = .Some(PropertySetState {
+                ms: ms
+                ma: ma
+                mapped_ptr: pv
+                writeable: true
+                non_simple: non_simple
+                dirty: true
+                os_version: PS_OSKIND_WIN32_NT4
+                clsid: req_clsid ?? Guid16.zero()
+                section: ps_section_new(target, create_cp, create_loc)
+                sibling_before: .None
+                sibling_after: .None
+            })
+            need_write = true
+        }
+    }
+
+    let .Some(ps) = move new_state_opt else {
+        return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_UNSUCCESSFUL)
+    }
+    if need_write {
+        let serialized = match ps_state_serialize_full(ps) {
+            .Ok(b) => move b
+            .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+        }
+        pv = match ps_stream_write_bytes(ms, scratch, pv, serialized) {
+            .Ok(p) => p
+            .Err(err) => return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, err)
+        }
+        ps.mapped_ptr = pv
+    }
+
+    if ps_span(p_code_page, 2u64, true).is_err()
+        || ps_span(pnp, 8u64, true).is_err()
+        || (p_os_version != 0u64 && ps_span(p_os_version, 4u64, true).is_err())
+    {
+        return ps_close_and_fail(mut st, ms, scratch, pv, handle_id, STATUS_INVALID_PARAMETER)
+    }
+    wr_u16_raw(p_code_page, ps.section.codepage)
+    if p_os_version != 0u64 {
+        wr_u32_raw(p_os_version, ps.os_version)
+    }
+    wr_u64_raw(pnp, handle_id)
+    ps_checkout_commit(mut st, handle_id, move ps)
+    ps_stream_unlock(ms)
+    let _ = state_heap_free(mut st, scratch)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_close_property_set(
+    mut st: NtdllBState,
+    np: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if np == 0u64 { return STATUS_INVALID_HANDLE }
+    let .Some(slot) = st.propsets.remove(np) else { return STATUS_INVALID_HANDLE }
+    if slot.busy || slot.state.is_none() {
+        st.propsets.insert(np, move slot)
+        return STATUS_INVALID_HANDLE
+    }
+    let .Some(ps) = move slot.state else { return STATUS_INVALID_HANDLE }
+    let scratch = state_heap_alloc(mut st, PS_SCRATCH_BYTES, true)
+    if scratch == 0u64 { return STATUS_NO_MEMORY }
+    let locked = ps_stream_lock(ps.ms, false).is_ok()
+    if ps.mapped_ptr != 0u64 {
+        let _ = ps_stream_unmap(ps.ms, scratch, false, ps.mapped_ptr)
+    }
+    let rc = match ps_stream_close(ps.ms, scratch) {
+        .Ok(_) => STATUS_SUCCESS
+        .Err(e) => e
+    }
+    if locked { ps_stream_unlock(ps.ms) }
+    let _ = state_heap_free(mut st, scratch)
+    rc
+}
+
+pub fn rtl_flush_property_set(
+    mut st: NtdllBState,
+    np: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
+    let scratch = state_heap_alloc(mut st, PS_SCRATCH_BYTES, true)
+    if scratch == 0u64 {
+        ps_checkout_abort(mut st, np)
+        return STATUS_NO_MEMORY
+    }
+    let ms = ps.ms
+    if ps_stream_lock(ms, true) is .Err(e) {
+        let _ = state_heap_free(mut st, scratch)
+        ps_checkout_abort(mut st, np)
+        return e
+    }
+    let stream_modified = match ps_stream_is_modified(ms) {
+        .Ok(m) => m
+        .Err(e) => {
+            ps_stream_unlock(ms)
+            let _ = state_heap_free(mut st, scratch)
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    if ps.dirty {
+        if !ps.writeable {
+            ps_stream_unlock(ms)
+            let _ = state_heap_free(mut st, scratch)
+            ps_checkout_abort(mut st, np)
+            return STATUS_ACCESS_DENIED
+        }
+        let serialized = match ps_state_serialize_full(ps) {
+            .Ok(b) => move b
+            .Err(e) => {
+                ps_stream_unlock(ms)
+                let _ = state_heap_free(mut st, scratch)
+                ps_checkout_abort(mut st, np)
+                return e
+            }
+        }
+        let new_pv = match ps_stream_write_bytes(ms, scratch, ps.mapped_ptr, serialized) {
+            .Ok(p) => p
+            .Err(e) => {
+                ps_stream_unlock(ms)
+                let _ = state_heap_free(mut st, scratch)
+                ps_checkout_abort(mut st, np)
+                return e
+            }
+        }
+        ps.mapped_ptr = new_pv
+    }
+    if ps.dirty || stream_modified {
+        if ps_stream_flush(ms, scratch) is .Err(e) {
+            ps_stream_unlock(ms)
+            let _ = state_heap_free(mut st, scratch)
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    ps_stream_unlock(ms)
+    let _ = state_heap_free(mut st, scratch)
+    ps.dirty = false
+    ps_checkout_commit(mut st, np, move ps)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_query_property_set(
+    mut st: NtdllBState,
+    np: u64,
+    pspss: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ps_span(pspss, 64u64, true).is_err() { return STATUS_INVALID_PARAMETER }
+    let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
+    let scratch = state_heap_alloc(mut st, PS_SCRATCH_BYTES, true)
+    if scratch == 0u64 {
+        ps_checkout_abort(mut st, np)
+        return STATUS_NO_MEMORY
+    }
+    let ms = ps.ms
+    if ps_stream_lock(ms, false) is .Err(e) {
+        let _ = state_heap_free(mut st, scratch)
+        ps_checkout_abort(mut st, np)
+        return e
+    }
+    let ts_res = ps_stream_query_timestamps(ms, scratch, ps.non_simple)
+    ps_stream_unlock(ms)
+    let _ = state_heap_free(mut st, scratch)
+    let (mtime, ctime, atime) = match ts_res {
+        .Ok(t) => t
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    if ps_span(pspss, 64u64, true).is_err() {
+        ps_checkout_abort(mut st, np)
+        return STATUS_INVALID_PARAMETER
+    }
+    let grf_flags: u32 = 0u32
+    if ps.non_simple { grf_flags = grf_flags | PS_PROPSETFLAG_NONSIMPLE }
+    if ps.section.codepage != PS_CP_WINUNICODE { grf_flags = grf_flags | PS_PROPSETFLAG_ANSI }
+    ps_write_guid_va(pspss, ps.section.fmtid)
+    ps_write_guid_va(pspss + 16u64, ps.clsid)
+    wr_u32_raw(pspss + 32u64, grf_flags)
+    wr_u64_raw(pspss + 36u64, mtime)
+    wr_u64_raw(pspss + 44u64, ctime)
+    wr_u64_raw(pspss + 52u64, atime)
+    wr_u32_raw(pspss + 60u64, ps.os_version)
+    ps_checkout_commit(mut st, np, move ps)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_set_property_set_class_id(
+    mut st: NtdllBState,
+    np: u64,
+    pclsid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ps_span(pclsid, 16u64, false).is_err() { return STATUS_INVALID_PARAMETER }
+    let new_clsid = ps_read_guid_va(pclsid)
+    let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
+    if !ps.writeable {
+        ps_checkout_abort(mut st, np)
+        return STATUS_ACCESS_DENIED
+    }
+    ps.clsid = new_clsid
+    ps.dirty = true
+    let serialized = match ps_state_serialize_full(ps) {
+        .Ok(b) => move b
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    let scratch = state_heap_alloc(mut st, PS_SCRATCH_BYTES, true)
+    if scratch == 0u64 {
+        ps_checkout_abort(mut st, np)
+        return STATUS_NO_MEMORY
+    }
+    let ms = ps.ms
+    if ps_stream_lock(ms, true) is .Err(e) {
+        let _ = state_heap_free(mut st, scratch)
+        ps_checkout_abort(mut st, np)
+        return e
+    }
+    let wr_res = ps_stream_write_bytes(ms, scratch, ps.mapped_ptr, serialized)
+    ps_stream_unlock(ms)
+    let _ = state_heap_free(mut st, scratch)
+    match wr_res {
+        .Ok(new_pv) => {
+            ps.mapped_ptr = new_pv
+            ps_checkout_commit(mut st, np, move ps)
+            STATUS_SUCCESS
+        }
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            e
+        }
+    }
+}
+
+priv enum PsParsedSpec {
+    Id(u32)
+    Name(Vec<u16>)
+}
+
+priv fn ps_read_specs(cprop: u32, aprs: u64) -> Result<Vec<PsParsedSpec>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let n = cprop.to_u64()
+    let bytes = match ps_product(n, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ps_span(aprs, bytes, false).is_err() { return .Err(STATUS_INVALID_PARAMETER) }
+    let out: Vec<PsParsedSpec> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let ent = aprs + i * 16u64
+        let kind = rd_u32_raw(ent)
+        let val = rd_u64_raw(ent + 8u64)
+        if kind == PS_PRSPEC_PROPID {
+            out.push(.Id(low_u32(val)))
+        } else if kind == PS_PRSPEC_LPWSTR {
+            let name = match ps_read_prop_name(val) { .Ok(u) => move u, .Err(e) => return .Err(e) }
+            out.push(.Name(move name))
+        } else {
+            return .Err(STATUS_INVALID_PARAMETER)
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn rtl_set_properties(
+    mut st: NtdllBState,
+    np: u64,
+    cprop: u32,
+    pid_name_first: u32,
+    aprs: u64,
+    apid: u64,
+    ppip: u64,
+    avar: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ppip != 0u64 {
+        if ps_span(ppip, 8u64, true).is_err() { return STATUS_INVALID_PARAMETER }
+        wr_u64_raw(ppip, 0u64)
+    }
+    let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
+    if !ps.writeable {
+        ps_checkout_abort(mut st, np)
+        return STATUS_ACCESS_DENIED
+    }
+    let n = cprop.to_u64()
+    if n == 0u64 {
+        ps_checkout_commit(mut st, np, move ps)
+        return STATUS_SUCCESS
+    }
+    let specs = match ps_read_specs(cprop, aprs) {
+        .Ok(s) => move s
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    if apid != 0u64 {
+        let b = match ps_product(n, 4u64) {
+            .Ok(v) => v
+            .Err(e) => {
+                ps_checkout_abort(mut st, np)
+                return e
+            }
+        }
+        if ps_span(apid, b, true).is_err() {
+            ps_checkout_abort(mut st, np)
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    if avar != 0u64 {
+        let b = match ps_product(n, 24u64) {
+            .Ok(v) => v
+            .Err(e) => {
+                ps_checkout_abort(mut st, np)
+                return e
+            }
+        }
+        if ps_span(avar, b, false).is_err() {
+            ps_checkout_abort(mut st, np)
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    let cp = ps.section.codepage.to_u32()
+    let non_simple = ps.non_simple
+    let out_pids: Vec<u32> = Vec.with_capacity(n)
+    for _i in 0u64..n { out_pids.push(0u32) }
+    let indirects: Vec<PsIndirectItem> = []
+
+    let i: u64 = 0u64
+    for spec in specs {
+        let deleting = if avar == 0u64 { true } else { rd_u16_raw(avar + i * 24u64) == PS_VT_EMPTY }
+        let pid: u32 = 0u32
+        let skip = false
+        match spec {
+            .Id(id) => {
+                if !ps_is_valid_user_pid(id) {
+                    ps_checkout_abort(mut st, np)
+                    return STATUS_INVALID_PARAMETER
+                }
+                pid = id
+            }
+            .Name(name) => {
+                if ps_section_find_name_ci(ps.section, name) is .Some(existing) {
+                    pid = existing
+                } else if deleting {
+                    out_pids[i] = PS_PID_ILLEGAL
+                    skip = true
+                } else {
+                    match ps_section_allocate_pid(ps.section, pid_name_first) {
+                        .Ok(alloc_id) => {
+                            let nm_copy: Vec<u16> = []
+                            extend_u16(mut nm_copy, name)
+                            ps.section.dictionary.insert(alloc_id, move nm_copy)
+                            pid = alloc_id
+                        }
+                        .Err(e) => {
+                            ps_checkout_abort(mut st, np)
+                            return e
+                        }
+                    }
+                }
+            }
+        }
+        if skip {
+            i += 1u64
+            continue
+        }
+        out_pids[i] = pid
+        let old_indirect: Option<Vec<u16>> = if ps.section.properties.get_view(pid) is .Some(raw) {
+            match ps_decode_indirect_name(raw.view_of(), cp) {
+                .Ok((_vt, nm)) => .Some(move nm)
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        if deleting {
+            let _ = ps.section.properties.remove(pid)
+            if old_indirect is .Some(old_nm) {
+                indirects.push(PsIndirectItem { index: low_u32(i), name: .Some(move old_nm) })
+            }
+            i += 1u64
+            continue
+        }
+        let var_ptr = avar + i * 24u64
+        let vt = rd_u16_raw(var_ptr)
+        if ps_is_indirect_vt(vt) {
+            if !non_simple {
+                ps_checkout_abort(mut st, np)
+                return STATUS_INVALID_PARAMETER
+            }
+            let gen = str_to_wide("prop${pid}")
+            let enc = match ps_encode_indirect_value(vt, gen, cp) {
+                .Ok(b) => move b
+                .Err(e) => {
+                    ps_checkout_abort(mut st, np)
+                    return e
+                }
+            }
+            ps.section.properties.insert(pid, move enc)
+            indirects.push(PsIndirectItem { index: low_u32(i), name: move old_indirect })
+        } else {
+            let enc = match ps_encode_propvariant(var_ptr, cp, 0u64) {
+                .Ok(b) => move b
+                .Err(e) => {
+                    ps_checkout_abort(mut st, np)
+                    return e
+                }
+            }
+            ps.section.properties.insert(pid, move enc)
+            if old_indirect is .Some(old_nm) {
+                indirects.push(PsIndirectItem { index: low_u32(i), name: .Some(move old_nm) })
+            }
+        }
+        i += 1u64
+    }
+
+    ps.dirty = true
+    let serialized = match ps_state_serialize_full(ps) {
+        .Ok(b) => move b
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    let indirect_ptr: u64 = if ppip != 0u64 {
+        match ps_alloc_indirect_list(mut st, indirects) {
+            .Ok(p) => p
+            .Err(e) => {
+                ps_checkout_abort(mut st, np)
+                return e
+            }
+        }
+    } else {
+        0u64
+    }
+    let scratch = state_heap_alloc(mut st, PS_SCRATCH_BYTES, true)
+    if scratch == 0u64 {
+        if indirect_ptr != 0u64 { nt_heap_free(mut st, indirect_ptr) }
+        ps_checkout_abort(mut st, np)
+        return STATUS_NO_MEMORY
+    }
+    let ms = ps.ms
+    if ps_stream_lock(ms, true) is .Err(e) {
+        let _ = state_heap_free(mut st, scratch)
+        if indirect_ptr != 0u64 { nt_heap_free(mut st, indirect_ptr) }
+        ps_checkout_abort(mut st, np)
+        return e
+    }
+    let wr_res = ps_stream_write_bytes(ms, scratch, ps.mapped_ptr, serialized)
+    ps_stream_unlock(ms)
+    let _ = state_heap_free(mut st, scratch)
+    match wr_res {
+        .Ok(new_pv) => { ps.mapped_ptr = new_pv }
+        .Err(e) => {
+            if indirect_ptr != 0u64 { nt_heap_free(mut st, indirect_ptr) }
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    if (apid != 0u64 && ps_span(apid, n * 4u64, true).is_err())
+        || (ppip != 0u64 && ps_span(ppip, 8u64, true).is_err())
+    {
+        if indirect_ptr != 0u64 { nt_heap_free(mut st, indirect_ptr) }
+        ps_checkout_abort(mut st, np)
+        return STATUS_INVALID_PARAMETER
+    }
+    if apid != 0u64 {
+        for j in 0u64..n { wr_u32_raw(apid + j * 4u64, out_pids[j]) }
+    }
+    if ppip != 0u64 { wr_u64_raw(ppip, indirect_ptr) }
+    ps_checkout_commit(mut st, np, move ps)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_query_properties(
+    mut st: NtdllBState,
+    np: u64,
+    cprop: u32,
+    aprs: u64,
+    apid: u64,
+    ppip: u64,
+    avar: u64,
+    pcprop_found: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ps_span(pcprop_found, 4u64, true).is_err() { return STATUS_INVALID_PARAMETER }
+    wr_u32_raw(pcprop_found, 0u32)
+    if ppip != 0u64 {
+        if ps_span(ppip, 8u64, true).is_err() { return STATUS_INVALID_PARAMETER }
+        wr_u64_raw(ppip, 0u64)
+    }
+    let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
+    let n = cprop.to_u64()
+    if n == 0u64 {
+        ps_checkout_commit(mut st, np, move ps)
+        return STATUS_SUCCESS
+    }
+    let var_bytes = match ps_product(n, 24u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    if ps_span(avar, var_bytes, true).is_err() {
+        ps_checkout_abort(mut st, np)
+        return STATUS_INVALID_PARAMETER
+    }
+    if apid != 0u64 {
+        let id_bytes = match ps_product(n, 4u64) {
+            .Ok(v) => v
+            .Err(e) => {
+                ps_checkout_abort(mut st, np)
+                return e
+            }
+        }
+        if ps_span(apid, id_bytes, true).is_err() {
+            ps_checkout_abort(mut st, np)
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    let specs = match ps_read_specs(cprop, aprs) {
+        .Ok(s) => move s
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    let cp = ps.section.codepage.to_u32()
+    let out_pids: Vec<u32> = Vec.with_capacity(n)
+    for _i in 0u64..n { out_pids.push(0u32) }
+    let nodes: Vec<Option<PropNode>> = Vec.with_capacity(n)
+    let indirects: Vec<PsIndirectItem> = []
+    let found: u32 = 0u32
+
+    let i: u64 = 0u64
+    for spec in specs {
+        let pid: u32 = match spec {
+            .Id(id) => {
+                if id == PS_PID_ILLEGAL {
+                    ps_checkout_abort(mut st, np)
+                    return STATUS_INVALID_PARAMETER
+                }
+                id
+            }
+            .Name(name) => ps_section_find_name_ci(ps.section, name) ?? PS_PID_ILLEGAL
+        }
+        out_pids[i] = pid
+        if pid == PS_PID_ILLEGAL || pid == PS_PID_DICTIONARY {
+            nodes.push(.None)
+        } else if pid == PS_PID_CODEPAGE {
+            let node = PropNode { bytes: make_zero_vec(24u64), fields: [] }
+            buf_wr_u16(mut node.bytes, 0u64, PS_VT_I2)
+            buf_wr_u16(mut node.bytes, 8u64, ps.section.codepage)
+            nodes.push(.Some(move node))
+            found += 1u32
+        } else if pid == PS_PID_LOCALE {
+            if ps.section.locale_id is .Some(locale) {
+                let node = PropNode { bytes: make_zero_vec(24u64), fields: [] }
+                buf_wr_u16(mut node.bytes, 0u64, PS_VT_UI4)
+                buf_wr_u32(mut node.bytes, 8u64, locale)
+                nodes.push(.Some(move node))
+                found += 1u32
+            } else {
+                nodes.push(.None)
+            }
+        } else if ps.section.properties.get_view(pid) is .Some(raw) {
+            let reader = PsReader { offset: 0u64, cp: cp }
+            match ps_rd_value(mut reader, raw.view_of(), 0u64) {
+                .Ok((node, is_ind)) => {
+                    if is_ind {
+                        indirects.push(PsIndirectItem { index: low_u32(i), name: .None })
+                    }
+                    nodes.push(.Some(move node))
+                    found += 1u32
+                }
+                .Err(e) => {
+                    ps_checkout_abort(mut st, np)
+                    return e
+                }
+            }
+        } else {
+            nodes.push(.None)
+        }
+        i += 1u64
+    }
+
+    let batch = ps_batch_new(ps.ma)
+    if ps_batch_reserve_span(mut batch, avar, var_bytes) is .Err(e) {
+        ps_checkout_abort(mut st, np)
+        return e
+    }
+    if apid != 0u64 {
+        let _ = ps_batch_reserve_span(mut batch, apid, n * 4u64)
+    }
+    let materialized: Vec<Option<Vec<u8>>> = Vec.with_capacity(n)
+    for idx in 0u64..n {
+        match std.mem.take(mut nodes[idx]) {
+            .Some(node) => match ps_batch_materialize(mut st, mut batch, node) {
+                .Ok(b) => materialized.push(.Some(move b))
+                .Err(e) => {
+                    ps_batch_abort(mut batch)
+                    ps_checkout_abort(mut st, np)
+                    return e
+                }
+            }
+            .None => materialized.push(.None)
+        }
+    }
+    let indirect_ptr: u64 = if ppip != 0u64 {
+        match ps_alloc_indirect_list(mut st, indirects) {
+            .Ok(p) => p
+            .Err(e) => {
+                ps_batch_abort(mut batch)
+                ps_checkout_abort(mut st, np)
+                return e
+            }
+        }
+    } else {
+        0u64
+    }
+    if ps_span(avar, var_bytes, true).is_err()
+        || ps_span(pcprop_found, 4u64, true).is_err()
+        || (apid != 0u64 && ps_span(apid, n * 4u64, true).is_err())
+        || (ppip != 0u64 && ps_span(ppip, 8u64, true).is_err())
+        || ps_batch_validate_and_write(batch).is_err()
+    {
+        if indirect_ptr != 0u64 { nt_heap_free(mut st, indirect_ptr) }
+        ps_batch_abort(mut batch)
+        ps_checkout_abort(mut st, np)
+        return STATUS_INVALID_PARAMETER
+    }
+    for j in 0u64..n {
+        let dst = avar + j * 24u64
+        match materialized[j] {
+            .Some(b) => port_guest_mem.GuestMemSys.write_from(dst, b, 24u64)
+            .None => {
+                wr_u64_raw(dst, 0u64)
+                wr_u64_raw(dst + 8u64, 0u64)
+                wr_u64_raw(dst + 16u64, 0u64)
+            }
+        }
+    }
+    if apid != 0u64 {
+        for j in 0u64..n { wr_u32_raw(apid + j * 4u64, out_pids[j]) }
+    }
+    if ppip != 0u64 { wr_u64_raw(ppip, indirect_ptr) }
+    wr_u32_raw(pcprop_found, found)
+    ps_checkout_commit(mut st, np, move ps)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_enumerate_properties(
+    mut st: NtdllBState,
+    np: u64,
+    flags: u32,
+    pkey: u64,
+    pcprop: u64,
+    aprs: u64,
+    asps: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if (flags & not32(PS_ENUMPROP_NONAMES)) != 0u32 { return STATUS_INVALID_PARAMETER }
+    if ps_span(pkey, 4u64, true).is_err() || ps_span(pcprop, 4u64, true).is_err() {
+        return STATUS_INVALID_PARAMETER
+    }
+    let requested = rd_u32_raw(pcprop).to_u64()
+    let start_key = rd_u32_raw(pkey).to_u64()
+    if requested > 0u64 && aprs == 0u64 && asps == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if aprs != 0u64 {
+        let b = match ps_product(requested, 16u64) { .Ok(v) => v, .Err(e) => return e }
+        if ps_span(aprs, b, true).is_err() { return STATUS_INVALID_PARAMETER }
+    }
+    if asps != 0u64 {
+        let b = match ps_product(requested, 16u64) { .Ok(v) => v, .Err(e) => return e }
+        if ps_span(asps, b, true).is_err() { return STATUS_INVALID_PARAMETER }
+    }
+    let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
+    if requested == 0u64 {
+        wr_u32_raw(pcprop, 0u32)
+        ps_checkout_commit(mut st, np, move ps)
+        return STATUS_SUCCESS
+    }
+    let want_names = (flags & PS_ENUMPROP_NONAMES) == 0u32
+    let sorted_pids = ps_sorted_u32_keys(ps.section.properties.keys_view())
+    let count: u64 = if start_key >= sorted_pids.len() {
+        0u64
+    } else {
+        min_u64(sorted_pids.len() - start_key, requested)
+    }
+
+    let batch = ps_batch_new(ps.ma)
+    if aprs != 0u64 { let _ = ps_batch_reserve_span(mut batch, aprs, requested * 16u64) }
+    if asps != 0u64 { let _ = ps_batch_reserve_span(mut batch, asps, requested * 16u64) }
+
+    let spec_kinds: Vec<u32> = Vec.with_capacity(count)
+    let spec_vals: Vec<u64> = Vec.with_capacity(count)
+    let stat_names: Vec<u64> = Vec.with_capacity(count)
+    let stat_pids: Vec<u32> = Vec.with_capacity(count)
+    let stat_vts: Vec<u16> = Vec.with_capacity(count)
+
+    for i in 0u64..count {
+        let pid = sorted_pids[start_key + i]
+        let vt: u16 = if ps.section.properties.get_view(pid) is .Some(raw) {
+            if raw.len() >= 4u64 { low_u16(buf_rd_u32(raw.view_of(), 0u64).to_u64()) } else { PS_VT_EMPTY }
+        } else {
+            PS_VT_EMPTY
+        }
+        let name_opt: Option<Vec<u16>> = if want_names {
+            ps.section.dictionary.get_cloned(pid)
+        } else {
+            .None
+        }
+        if aprs != 0u64 {
+            match name_opt {
+                .Some(units) => {
+                    let ptr = match ps_batch_alloc_wide(mut batch, units) {
+                        .Ok(p) => p
+                        .Err(e) => {
+                            ps_batch_abort(mut batch)
+                            ps_checkout_abort(mut st, np)
+                            return e
+                        }
+                    }
+                    spec_kinds.push(PS_PRSPEC_LPWSTR)
+                    spec_vals.push(ptr)
+                }
+                .None => {
+                    spec_kinds.push(PS_PRSPEC_PROPID)
+                    spec_vals.push(pid.to_u64())
+                }
+            }
+        }
+        if asps != 0u64 {
+            let name_ptr: u64 = match name_opt {
+                .Some(units) => match ps_batch_alloc_wide(mut batch, units.view_of()) {
+                    .Ok(p) => p
+                    .Err(e) => {
+                        ps_batch_abort(mut batch)
+                        ps_checkout_abort(mut st, np)
+                        return e
+                    }
+                }
+                .None => 0u64
+            }
+            stat_names.push(name_ptr)
+            stat_pids.push(pid)
+            stat_vts.push(vt)
+        }
+    }
+
+    if ps_span(pkey, 4u64, true).is_err()
+        || ps_span(pcprop, 4u64, true).is_err()
+        || (aprs != 0u64 && ps_span(aprs, count * 16u64, true).is_err())
+        || (asps != 0u64 && ps_span(asps, count * 16u64, true).is_err())
+        || ps_batch_validate_and_write(batch).is_err()
+    {
+        ps_batch_abort(mut batch)
+        ps_checkout_abort(mut st, np)
+        return STATUS_INVALID_PARAMETER
+    }
+    if aprs != 0u64 {
+        for i in 0u64..count {
+            let ent = aprs + i * 16u64
+            wr_u32_raw(ent, spec_kinds[i])
+            wr_u32_raw(ent + 4u64, 0u32)
+            wr_u64_raw(ent + 8u64, spec_vals[i])
+        }
+    }
+    if asps != 0u64 {
+        for i in 0u64..count {
+            let ent = asps + i * 16u64
+            wr_u64_raw(ent, stat_names[i])
+            wr_u32_raw(ent + 8u64, stat_pids[i])
+            wr_u16_raw(ent + 12u64, stat_vts[i])
+            wr_u16_raw(ent + 14u64, 0u16)
+        }
+    }
+    wr_u32_raw(pkey, low_u32(start_key + count))
+    wr_u32_raw(pcprop, low_u32(count))
+    ps_checkout_commit(mut st, np, move ps)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_query_property_names(
+    mut st: NtdllBState,
+    np: u64,
+    cprop: u32,
+    apid: u64,
+    aposz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
+    let n = cprop.to_u64()
+    if n == 0u64 {
+        ps_checkout_commit(mut st, np, move ps)
+        return STATUS_SUCCESS
+    }
+    let id_bytes = match ps_product(n, 4u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    let out_bytes = match ps_product(n, 8u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    if ps_span(apid, id_bytes, false).is_err() || ps_span(aposz, out_bytes, true).is_err() {
+        ps_checkout_abort(mut st, np)
+        return STATUS_INVALID_PARAMETER
+    }
+    let batch = ps_batch_new(ps.ma)
+    if ps_batch_reserve_span(mut batch, aposz, out_bytes) is .Err(e) {
+        ps_checkout_abort(mut st, np)
+        return e
+    }
+    let ptrs: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let pid = rd_u32_raw(apid + i * 4u64)
+        match ps.section.dictionary.get_view(pid) {
+            .Some(units) => match ps_batch_alloc_wide(mut batch, units.view_of()) {
+                .Ok(p) => ptrs.push(p)
+                .Err(e) => {
+                    ps_batch_abort(mut batch)
+                    ps_checkout_abort(mut st, np)
+                    return e
+                }
+            }
+            .None => ptrs.push(0u64)
+        }
+    }
+    if ps_span(aposz, out_bytes, true).is_err() || ps_batch_validate_and_write(batch).is_err() {
+        ps_batch_abort(mut batch)
+        ps_checkout_abort(mut st, np)
+        return STATUS_INVALID_PARAMETER
+    }
+    for i in 0u64..n { wr_u64_raw(aposz + i * 8u64, ptrs[i]) }
+    ps_checkout_commit(mut st, np, move ps)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_set_property_names(
+    mut st: NtdllBState,
+    np: u64,
+    cprop: u32,
+    apid: u64,
+    aposz: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let ps = match ps_checkout_acquire(mut st, np) { .Ok(s) => move s, .Err(e) => return e }
+    if !ps.writeable {
+        ps_checkout_abort(mut st, np)
+        return STATUS_ACCESS_DENIED
+    }
+    let n = cprop.to_u64()
+    if n == 0u64 {
+        ps_checkout_commit(mut st, np, move ps)
+        return STATUS_SUCCESS
+    }
+    let id_bytes = match ps_product(n, 4u64) {
+        .Ok(v) => v
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    if ps_span(apid, id_bytes, false).is_err() {
+        ps_checkout_abort(mut st, np)
+        return STATUS_INVALID_PARAMETER
+    }
+    if aposz != 0u64 {
+        let ptr_bytes = match ps_product(n, 8u64) {
+            .Ok(v) => v
+            .Err(e) => {
+                ps_checkout_abort(mut st, np)
+                return e
+            }
+        }
+        if ps_span(aposz, ptr_bytes, false).is_err() {
+            ps_checkout_abort(mut st, np)
+            return STATUS_INVALID_PARAMETER
+        }
+    }
+    let upd_pids: Vec<u32> = Vec.with_capacity(n)
+    let upd_names: Vec<Option<Vec<u16>>> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let pid = rd_u32_raw(apid + i * 4u64)
+        if !ps_is_valid_user_pid(pid) {
+            ps_checkout_abort(mut st, np)
+            return STATUS_INVALID_PARAMETER
+        }
+        let nm: Option<Vec<u16>> = if aposz == 0u64 {
+            .None
+        } else {
+            let p = rd_u64_raw(aposz + i * 8u64)
+            if p == 0u64 {
+                .None
+            } else {
+                match ps_read_prop_name(p) {
+                    .Ok(u) => .Some(move u)
+                    .Err(e) => {
+                        ps_checkout_abort(mut st, np)
+                        return e
+                    }
+                }
+            }
+        }
+        upd_pids.push(pid)
+        upd_names.push(move nm)
+    }
+    let i: u64 = 0u64
+    for nm_opt in upd_names {
+        let pid = upd_pids[i]
+        match nm_opt {
+            .Some(units) => {
+                if ps_section_find_name_ci(ps.section, units) is .Some(old_pid) {
+                    if old_pid != pid {
+                        let _ = ps.section.dictionary.remove(old_pid)
+                    }
+                }
+                let u_copy: Vec<u16> = []
+                extend_u16(mut u_copy, units)
+                ps.section.dictionary.insert(pid, move u_copy)
+            }
+            .None => {
+                let _ = ps.section.dictionary.remove(pid)
+            }
+        }
+        i += 1u64
+    }
+    ps.dirty = true
+    let serialized = match ps_state_serialize_full(ps) {
+        .Ok(b) => move b
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            return e
+        }
+    }
+    let scratch = state_heap_alloc(mut st, PS_SCRATCH_BYTES, true)
+    if scratch == 0u64 {
+        ps_checkout_abort(mut st, np)
+        return STATUS_NO_MEMORY
+    }
+    let ms = ps.ms
+    if ps_stream_lock(ms, true) is .Err(e) {
+        let _ = state_heap_free(mut st, scratch)
+        ps_checkout_abort(mut st, np)
+        return e
+    }
+    let wr_res = ps_stream_write_bytes(ms, scratch, ps.mapped_ptr, serialized)
+    ps_stream_unlock(ms)
+    let _ = state_heap_free(mut st, scratch)
+    match wr_res {
+        .Ok(new_pv) => {
+            ps.mapped_ptr = new_pv
+            ps_checkout_commit(mut st, np, move ps)
+            STATUS_SUCCESS
+        }
+        .Err(e) => {
+            ps_checkout_abort(mut st, np)
+            e
+        }
+    }
+}

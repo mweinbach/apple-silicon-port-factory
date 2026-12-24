@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Copies SID arrays and derives named SIDs in caller-owned buffers.
+// Ported from crates/win32-rt/src/ntdll/sid_copy.rs.
+// Named SID transforms adapted from Wine 12.0-rc2 dlls/ntdll/sec.c.
+// Copyright 1996-1998 Marcus Meissner, 2003 CodeWeavers Inc. (Ulrich Czekalla).
+// Test vectors from dlls/ntdll/tests/rtl.c, Copyright 2003 Thomas Mertes,
+// 2025 Zhiyi Zhang for CodeWeavers.
+// Cryptographic digests (SHA-1, SHA-256) delegate to `NtdllBHost` (zero `std.crypto`).
+
+namespace win32_ntdll_b
+
+priv const SC_STRIDE: u64 = 16u64
+priv const SC_FIELDS: u64 = 12u64
+priv const SC_SERVICE_BYTES: u32 = 32u32
+priv const SC_GROUP_BYTES: u64 = 44u64
+priv const SC_CAPABILITY_BYTES: u64 = 48u64
+
+priv fn sc_readable_copy(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if addr == 0u64 { return .None }
+    guest_read_bytes(addr, len)
+}
+
+priv fn sc_writable(addr: u64, len: u64) -> bool needs { NtdllBHost } {
+    addr != 0u64 && guest_accessible(addr, len, true)
+}
+
+pub fn rtl_copy_sid_and_attributes_array(
+    count: u32,
+    source: u64,
+    area_size: u32,
+    destination: u64,
+    area: u64,
+    remaining_area: u64,
+    remaining_size: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if remaining_area == 0u64
+        || remaining_size == 0u64
+        || (count != 0u32 && (source == 0u64 || destination == 0u64))
+    {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !sc_writable(remaining_area, 8u64) || !sc_writable(remaining_size, 4u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+
+    let used: u32 = 0u32
+    for index in 0u64..count.to_u64() {
+        let offset = index * SC_STRIDE
+        let .Some(entry) = sc_readable_copy(wrap_add64(source, offset), SC_FIELDS) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        let sid = buf_rd_u64(entry, 0u64)
+        let .Some(hdr) = sc_readable_copy(sid, 2u64) else {
+            return STATUS_INVALID_SID
+        }
+        let rev = hdr[0u64]
+        let sub_cnt = hdr[1u64]
+        if rev != 1u8 || sub_cnt > 15u8 {
+            return STATUS_INVALID_SID
+        }
+        let length = 8u32 + 4u32 * sub_cnt.to_u32()
+        if length > area_size - used {
+            return STATUS_BUFFER_TOO_SMALL
+        }
+        let .Some(sid_bytes) = sc_readable_copy(sid, length.to_u64()) else {
+            return STATUS_INVALID_SID
+        }
+        if sid_bytes[0u64] != rev || sid_bytes[1u64] != sub_cnt {
+            return STATUS_INVALID_SID
+        }
+        let target = wrap_add64(area, used.to_u64())
+        let slot = wrap_add64(destination, offset)
+        if !sc_writable(target, length.to_u64()) || !sc_writable(slot, SC_FIELDS) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        port_guest_mem.GuestMemSys.write_from(target, sid_bytes, length.to_u64())
+        buf_wr_u64(mut entry, 0u64, target)
+        port_guest_mem.GuestMemSys.write_from(slot, entry, SC_FIELDS)
+        used += length
+    }
+    wr_u64_raw(remaining_area, wrap_add64(area, used.to_u64()))
+    wr_u32_raw(remaining_size, area_size - used)
+    STATUS_SUCCESS
+}
+
+priv fn sc_uppercase_name(name: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(sizes) = sc_readable_copy(name, 4u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let .Some(ptr_b) = sc_readable_copy(wrap_add64(name, 8u64), 8u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
+    let length = buf_rd_u16(sizes, 0u64)
+    let maximum = buf_rd_u16(sizes, 2u64)
+    let text = buf_rd_u64(ptr_b, 0u64)
+    if (length & 1u16) != 0u16 || length > maximum || (length != 0u16 && text == 0u64) {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    if length == 0u16 {
+        return .Ok([])
+    }
+    let .Some(bytes) = sc_readable_copy(text, length.to_u64()) else {
+        return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < bytes.len() {
+        let unit = upcase_unit(buf_rd_u16(bytes, i))
+        buf_wr_u16(mut bytes, i, unit)
+        i += 2u64
+    }
+    .Ok(move bytes)
+}
+
+priv fn sc_named_sid(total: u64, authority: u8, rids: [u32], hash: [u8]) -> Vec<u8> {
+    let sid = make_zero_vec(total)
+    sid[0u64] = 1u8
+    sid[1u64] = (rids.len() + hash.len() / 4u64).to_u8()
+    sid[7u64] = authority
+    let off: u64 = 8u64
+    for rid in rids {
+        buf_wr_u32(mut sid, off, rid)
+        off += 4u64
+    }
+    for i in 0u64..hash.len() {
+        sid[off + i] = hash[i]
+    }
+    sid
+}
+
+pub fn rtl_create_service_sid(
+    name: u64,
+    sid: u64,
+    length: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if name == 0u64 || length == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let .Some(cap_b) = sc_readable_copy(length, 4u64) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if !sc_writable(length, 4u64) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if buf_rd_u32(cap_b, 0u64) < SC_SERVICE_BYTES {
+        wr_u32_raw(length, SC_SERVICE_BYTES)
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if sid == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !sc_writable(sid, SC_SERVICE_BYTES.to_u64()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let text = match sc_uppercase_name(name) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    let .Some(hash) = NtdllBHost.sha1(text) else {
+        return STATUS_NOT_SUPPORTED
+    }
+    if hash.len() != 20u64 {
+        return STATUS_NOT_SUPPORTED
+    }
+    let out = sc_named_sid(32u64, 5u8, [80u32], hash)
+    port_guest_mem.GuestMemSys.write_from(sid, out, 32u64)
+    wr_u32_raw(length, SC_SERVICE_BYTES)
+    STATUS_SUCCESS
+}
+
+priv fn sc_matches_ascii_utf16(text: [u8], name: str) -> bool {
+    if name.len() * 2u64 != text.len() { return false }
+    for i in 0u64..name.len() {
+        if text[i * 2u64] != name.byte(i) || text[i * 2u64 + 1u64] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sc_legacy_capability_rid(text: [u8]) -> Option<u32> {
+    if sc_matches_ascii_utf16(text, "INTERNETCLIENT") { return .Some(1u32) }
+    if sc_matches_ascii_utf16(text, "INTERNETCLIENTSERVER") { return .Some(2u32) }
+    if sc_matches_ascii_utf16(text, "PRIVATENETWORKCLIENTSERVER") { return .Some(3u32) }
+    if sc_matches_ascii_utf16(text, "PICTURESLIBRARY") { return .Some(4u32) }
+    if sc_matches_ascii_utf16(text, "VIDEOSLIBRARY") { return .Some(5u32) }
+    if sc_matches_ascii_utf16(text, "MUSICLIBRARY") { return .Some(6u32) }
+    if sc_matches_ascii_utf16(text, "DOCUMENTSLIBRARY") { return .Some(7u32) }
+    if sc_matches_ascii_utf16(text, "ENTERPRISEAUTHENTICATION") { return .Some(8u32) }
+    if sc_matches_ascii_utf16(text, "SHAREDUSERCERTIFICATES") { return .Some(9u32) }
+    if sc_matches_ascii_utf16(text, "REMOVABLESTORAGE") { return .Some(10u32) }
+    if sc_matches_ascii_utf16(text, "APPOINTMENTS") { return .Some(11u32) }
+    if sc_matches_ascii_utf16(text, "CONTACTS") { return .Some(12u32) }
+    .None
+}
+
+pub fn rtl_derive_capability_sids_from_name(
+    name: u64,
+    group: u64,
+    capability: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if name == 0u64 || group == 0u64 || capability == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if !sc_writable(group, SC_GROUP_BYTES) || !sc_writable(capability, SC_CAPABILITY_BYTES) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let text = match sc_uppercase_name(name) {
+        .Ok(t) => move t
+        .Err(e) => return e
+    }
+    let .Some(hash) = NtdllBHost.sha256(text) else {
+        return STATUS_NOT_SUPPORTED
+    }
+    if hash.len() != 32u64 {
+        return STATUS_NOT_SUPPORTED
+    }
+    let cap_sid = match sc_legacy_capability_rid(text) {
+        .Some(rid) => sc_named_sid(48u64, 15u8, [3u32, rid], [])
+        .None => sc_named_sid(48u64, 15u8, [3u32, 1024u32], hash)
+    }
+    let grp_sid = sc_named_sid(44u64, 5u8, [32u32], hash)
+    port_guest_mem.GuestMemSys.write_from(capability, cap_sid, 48u64)
+    port_guest_mem.GuestMemSys.write_from(group, grp_sid, 44u64)
+    STATUS_SUCCESS
+}

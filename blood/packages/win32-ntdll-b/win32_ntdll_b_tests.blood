@@ -1,0 +1,967 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_ntdll_b` (Wave W2 `ntdll.dll` slot `0x1D`):
+// dispatch table & `Zw*` shared-VA registration, fail-closed `.Unavailable`
+// host layer, idempotent `.destroy()`, teardown, CRT text/format, strings,
+// codepage, paths, atoms, RB/AVL trees, resources, security descriptors,
+// SID derivation, PE32+ checksum, activation contexts, and property sets.
+
+namespace win32_ntdll_b
+
+priv const T_STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45i32
+priv const T_ERR_NOT_SUPPORTED: u32 = 50u32
+priv const T_ERR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+priv const T_ERR_NO_PACKAGE: u32 = 15700u32
+
+// Synthetic mock callback VAs (all have `0x00` top byte)
+priv const MOCK_MS_BASE: u64 = 0x0000_0000_7001_0000u64
+priv const MOCK_MA_ALLOC: u64 = 0x0000_0000_7002_0000u64
+priv const MOCK_MA_FREE: u64 = 0x0000_0000_7002_0001u64
+priv const MOCK_AVL_CMP: u64 = 0x0000_0000_7003_0000u64
+priv const MOCK_AVL_ALLOC: u64 = 0x0000_0000_7003_0001u64
+priv const MOCK_AVL_FREE: u64 = 0x0000_0000_7003_0002u64
+priv const MOCK_PE_FILE_HANDLE: u64 = 0x0000_0000_0000_0123u64
+priv const MOCK_MOD_BASE: u64 = 0x0000_0001_4000_0000u64
+
+priv fn t_alloc(pages: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let len = eff * pages
+    let va = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, len)
+    (va, len)
+}
+
+priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, len)
+}
+
+priv fn t_write_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let b = std.bytes.of_str(s)
+    if !b.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(va, b, b.len())
+    }
+    wr_u8_raw(va + b.len(), 0u8)
+}
+
+priv fn t_read_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        let b = rd_u8_raw(va + i)
+        if b == 0u8 { break }
+        out.push(b)
+        i += 1u64
+    }
+    (try std.text.from_utf8(out)).ok() ?? ""
+}
+
+priv fn t_write_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_wide(s)
+    write_wide_units_z_raw(va, u)
+}
+
+priv fn t_read_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    units_to_str_lossy(read_wide_units_z_raw(va, 4096u64))
+}
+
+priv fn t_write_ustr(desc_va: u64, buf_va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_wide(s)
+    write_wide_units_z_raw(buf_va, u)
+    let blen = (u.len() * 2u64).to_u16()
+    wr_u16_raw(desc_va, blen)
+    wr_u16_raw(desc_va + 2u64, blen + 2u16)
+    wr_u64_raw(desc_va + 8u64, buf_va)
+}
+
+priv fn t_write_astr(desc_va: u64, buf_va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    t_write_cstr(buf_va, s)
+    let blen = s.len().to_u16()
+    wr_u16_raw(desc_va, blen)
+    wr_u16_raw(desc_va + 2u64, blen + 1u16)
+    wr_u64_raw(desc_va + 8u64, buf_va)
+}
+
+/// Build a valid minimal PE32+ image (512 bytes) with accurate checksum.
+priv fn t_build_pe32_plus() -> Vec<u8> {
+    let img = make_zero_vec(512u64)
+    img[0u64] = 'M'
+    img[1u64] = 'Z'
+    buf_wr_u32(mut img, 0x3Cu64, 0x80u32)
+    // "PE\0\0" at 0x80
+    img[0x80u64] = 'P'
+    img[0x81u64] = 'E'
+    // COFF FileHeader: Machine=0x8664, NumberOfSections=0, SizeOfOptionalHeader=0xF0, Characteristics=0x0022
+    buf_wr_u16(mut img, 0x84u64, 0x8664u16)
+    buf_wr_u16(mut img, 0x94u64, 0xF0u16)
+    buf_wr_u16(mut img, 0x96u64, 0x0022u16)
+    // OptionalHeader64 at 0x98: Magic=0x20B, CheckSum at 0x98 + 0x40 = 0xD8
+    buf_wr_u16(mut img, 0x98u64, 0x020Bu16)
+    buf_wr_u32(mut img, 0x100u64, 0x1234_5678u32)
+    // Compute 16-bit end-around-carry checksum skipping 0xD8..0xDC
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 512u64 {
+        if i != 0xD8u64 && i != 0xDAu64 {
+            sum += buf_rd_u16(img, i).to_u64()
+            sum = (sum & 0xFFFFu64) + (sum >> 16u64)
+        }
+        i += 2u64
+    }
+    sum = (sum & 0xFFFFu64) + (sum >> 16u64)
+    buf_wr_u32(mut img, 0xD8u64, low_u32(sum + 512u64))
+    move img
+}
+
+// Guest-memory-backed CMappedStream / PMemoryAllocator / AVL dispatcher
+priv fn t_mock_call(
+    target: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target >= MOCK_MS_BASE && target < MOCK_MS_BASE + 18u64 {
+        let slot = target - MOCK_MS_BASE
+        let buf_va = rd_u64_raw(a0 + 8u64)
+        let buf_len = rd_u64_raw(a0 + 16u64)
+        if slot == 0u64 { // Open(this, np, phr)
+            wr_u32_raw(a0 + 36u64, rd_u32_raw(a0 + 36u64) + 1u32)
+            wr_u32_raw(a2, 0u32)
+            return 0u64
+        }
+        if slot == 1u64 { // Close(this, phr)
+            wr_u32_raw(a0 + 40u64, rd_u32_raw(a0 + 40u64) + 1u32)
+            wr_u32_raw(a1, 0u32)
+            return 0u64
+        }
+        if slot == 2u64 { // ReOpen(this, ppv, phr)
+            wr_u64_raw(a1, if buf_len == 0u64 { 0u64 } else { buf_va })
+            wr_u32_raw(a2, 0u32)
+            return 0u64
+        }
+        if slot == 4u64 { // Map(this, create, ppv)
+            wr_u64_raw(a2, if buf_len == 0u64 { 0u64 } else { buf_va })
+            return 0u64
+        }
+        if slot == 5u64 { // Unmap(this, flush, ppv)
+            wr_u64_raw(a2, 0u64)
+            return 0u64
+        }
+        if slot == 6u64 { // Flush(this, phr)
+            wr_u32_raw(a0 + 32u64, rd_u32_raw(a0 + 32u64) + 1u32)
+            wr_u32_raw(a0 + 28u64, 0u32)
+            wr_u32_raw(a1, 0u32)
+            return 0u64
+        }
+        if slot == 7u64 { // GetSize(this, phr)
+            wr_u32_raw(a1, 0u32)
+            return buf_len
+        }
+        if slot == 8u64 { // SetSize(this, cb, persistent, ppv, phr)
+            let cb = low_u32(a1).to_u64()
+            wr_u64_raw(a0 + 16u64, cb)
+            wr_u64_raw(a3, if cb == 0u64 { 0u64 } else { buf_va })
+            wr_u32_raw(a4, 0u32)
+            return 0u64
+        }
+        if slot == 9u64 { // Lock(this, excl)
+            wr_u32_raw(a0 + 44u64, wrap_add32(rd_u32_raw(a0 + 44u64), 1u32))
+            return 0u64
+        }
+        if slot == 10u64 { // Unlock(this)
+            wr_u32_raw(a0 + 44u64, wrap_sub32(rd_u32_raw(a0 + 44u64), 1u32))
+            return 0u64
+        }
+        if slot == 11u64 { // QueryTimeStamps(this, pspss, non_simple)
+            wr_u64_raw(a1 + 36u64, rd_u64_raw(a0 + 48u64))
+            wr_u64_raw(a1 + 44u64, rd_u64_raw(a0 + 56u64))
+            wr_u64_raw(a1 + 52u64, rd_u64_raw(a0 + 64u64))
+            return 0u64
+        }
+        if slot == 14u64 { return rd_u32_raw(a0 + 24u64).to_u64() } // IsWriteable
+        if slot == 15u64 { return rd_u32_raw(a0 + 28u64).to_u64() } // IsModified
+        if slot == 16u64 {
+            wr_u32_raw(a0 + 28u64, 1u32)
+            return 0u64
+        }
+        return 0u64
+    }
+    if target == MOCK_MA_ALLOC {
+        let allocs = rd_u32_raw(a0 + 24u64) + 1u32
+        wr_u32_raw(a0 + 24u64, allocs)
+        let fail_at = rd_u32_raw(a0 + 32u64)
+        if fail_at != 0u32 && allocs == fail_at { return 0u64 }
+        let alias = rd_u64_raw(a0 + 40u64)
+        if alias != 0u64 { return alias }
+        let arena = rd_u64_raw(a0 + 8u64)
+        let pos = rd_u64_raw(a0 + 16u64)
+        let sz = (a1 + 7u64) & not64(7u64)
+        let req = if sz == 0u64 { 8u64 } else { sz }
+        wr_u64_raw(a0 + 16u64, pos + req)
+        return arena + pos
+    }
+    if target == MOCK_MA_FREE {
+        wr_u32_raw(a0 + 28u64, rd_u32_raw(a0 + 28u64) + 1u32)
+        return 0u64
+    }
+    if target == MOCK_AVL_CMP {
+        let x = rd_u32_raw(a1)
+        let y = rd_u32_raw(a2)
+        if x < y { return 0u64 } // GenericLessThan
+        if x > y { return 1u64 } // GenericGreaterThan
+        return 2u64 // GenericEqual
+    }
+    if target == MOCK_AVL_ALLOC {
+        // TableContext is at table + 96 (holds VA of bump cursor cell)
+        let ctx = rd_u64_raw(a0 + 96u64)
+        let cur = rd_u64_raw(ctx)
+        let sz = (a1 + 7u64) & not64(7u64)
+        wr_u64_raw(ctx, cur + sz)
+        return cur
+    }
+    if target == MOCK_AVL_FREE {
+        let ctx = rd_u64_raw(a0 + 96u64)
+        wr_u64_raw(ctx + 8u64, rd_u64_raw(ctx + 8u64) + 1u64)
+        return 0u64
+    }
+    0u64
+}
+
+priv layer MockNtdllBHost: NtdllBHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn safe_read(_addr: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn is_valid_callback(target: u64) -> bool {
+        (target >= MOCK_MS_BASE && target < MOCK_MS_BASE + 18u64)
+            || target == MOCK_MA_ALLOC
+            || target == MOCK_MA_FREE
+            || target == MOCK_AVL_CMP
+            || target == MOCK_AVL_ALLOC
+            || target == MOCK_AVL_FREE
+    }
+    fn is_valid_exec_target(_target: u64) -> bool { false }
+    fn has_guest_dispatcher() -> bool { true }
+    fn call_guest8(t: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 {
+        t_mock_call(t, a0, a1, a2, a3, a4)
+    }
+    fn raise_exception(_code: u32, _flags: u32, _api_name: str) {}
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn vm_reserve_rw(_bytes: u64) -> u64 { 0u64 }
+    fn vm_commit_rw(_addr: u64, _bytes: u64) -> bool { false }
+    fn vm_release(_addr: u64) -> bool { false }
+    fn sys_alloc_string_len(_units_va: u64, _len: u32) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) {}
+
+    fn sha1(data: [u8]) -> Option<Vec<u8>> {
+        // Deterministic 20-byte test digest (non-cryptographic mock for SID layout check).
+        let out = make_zero_vec(20u64)
+        for i in 0u64..20u64 {
+            out[i] = low_u8(i + 1u64 + data.len())
+        }
+        .Some(move out)
+    }
+    fn sha256(data: [u8]) -> Option<Vec<u8>> {
+        let out = make_zero_vec(32u64)
+        for i in 0u64..32u64 {
+            out[i] = low_u8(i + 0x21u64 + data.len())
+        }
+        .Some(move out)
+    }
+
+    fn get_acp() -> u32 { 65001u32 }
+    fn nls_case_unit(_ch: u16, _upper: bool) -> Option<u16> { .None }
+    fn nls_ansi_char(_b0: u8, _b1: u8) -> Option<AnsiCharResult> { .None }
+    fn nls_has_custom_codec(_oem: bool) -> bool { false }
+    fn nls_decode(_oem: bool, _src: [u8], _max_units: u64, _sizing: bool) -> Option<NlsDecodeResult> { .None }
+    fn nls_encode(_oem: bool, _upper: bool, _src: [u16], _max_bytes: u64, _sizing: bool) -> Option<NlsEncodeResult> { .None }
+    fn cp_is_supported(_cp: u16) -> Option<bool> { .None }
+    fn cp_mb_to_wide(_cp: u32, _flags: u32, _src: [u8]) -> Option<Vec<u16>> { .None }
+    fn cp_wide_to_mb(_cp: u32, _flags: u32, _src: [u16]) -> Option<Vec<u8>> { .None }
+    fn invalidate_nls_cache() {}
+
+    fn current_pid() -> u32 { 42u32 }
+    fn current_tid() -> u32 { 99u32 }
+    fn is_managed_current_thread() -> bool { true }
+    fn is_current_thread_handle(h: u64) -> bool { h == CURRENT_THREAD }
+    fn is_current_process_handle(h: u64) -> bool { h == CURRENT_PROCESS }
+    fn is_valid_thread_handle(h: u64) -> bool { h == CURRENT_THREAD }
+    fn thread_suspend(_h: u64) -> Result<u32, u32> { .Err(T_ERR_NOT_SUPPORTED) }
+    fn thread_resume(_h: u64) -> Result<u32, u32> { .Err(T_ERR_NOT_SUPPORTED) }
+    fn live_thread_count() -> u64 { 2u64 }
+    fn encode_pointer(_ptr: u64, _system: bool) -> Option<u64> { .None }
+    fn decode_pointer(_ptr: u64, _system: bool) -> Option<u64> { .None }
+    fn get_process_heaps(_max_count: u32, _out_va: u64) -> u32 { 0u32 }
+    fn get_product_info(_major: u32, _minor: u32, _sp_major: u32, _sp_minor: u32) -> Option<u32> { .Some(0x30u32) }
+    fn current_processor_number_ex() -> u32 { 3u32 }
+    fn fls_alloc(_cb: u64) -> Option<u32> { .None }
+    fn fls_free(_index: u32) -> Option<bool> { .None }
+    fn fls_valid(_index: u32) -> Option<bool> { .None }
+    fn fls_get(_index: u32) -> Option<u64> { .None }
+    fn fls_set(_index: u32, _value: u64) -> Option<bool> { .None }
+    fn run_fls_callbacks() {}
+    fn discard_current_fls() {}
+    fn loader_process_detach() -> bool { true }
+    fn loader_thread_detach(_teb_va: u64) {}
+    fn thread_mark_detach_started() -> bool { true }
+    fn record_exit_code(_code: u32) {}
+    fn get_exit_code() -> Option<u32> { .None }
+    fn exit_process(_code: u32) {}
+    fn exit_thread(_code: u32) {}
+    fn get_shutdown_parameters() -> ShutdownParams { ShutdownParams { level: 0x300u32, flags: 1u32 } }
+    fn set_shutdown_parameters(_level: u32, _flags: u32) {}
+    fn get_current_package_full_name_err() -> u32 { T_ERR_NO_PACKAGE }
+    fn handle_type_name(_h: u64) -> Option<str> { .None }
+    fn require_privilege(_priv_id: u32) -> u32 { T_ERR_PRIVILEGE_NOT_HELD }
+    fn get_env(_key: str) -> Option<str> { .None }
+    fn get_process_times() -> Result<ProcessTimes, i32> { .Err(T_STATUS_NOT_SUPPORTED) }
+    fn now_filetime() -> u64 { 1000u64 }
+    fn nt_set_info_thread(_thread: u64, _class: u32, _info: u64, _len: u32) -> i32 { T_STATUS_NOT_SUPPORTED }
+
+    fn cs_init(_cs_va: u64, _spin: u32, _flags: u32) -> bool { true }
+    fn cs_enter(_cs_va: u64) -> bool { true }
+    fn cs_leave(_cs_va: u64) -> bool { true }
+    fn cs_delete(_cs_va: u64) -> bool { true }
+    fn cs_is_locked(_cs_va: u64) -> Option<bool> { .Some(false) }
+    fn cs_wait_signal(_slot_va: u64, _timeout_ms: u32) -> Option<bool> { .None }
+    fn cs_wake_signal(_slot_va: u64) {}
+    fn sem_create(_initial: i32, _max_count: i32) -> u64 { 0u64 }
+    fn sem_release(_h: u64, _count: i32) -> i32 { T_STATUS_NOT_SUPPORTED }
+    fn sem_wait(_h: u64, _timeout_ms: u32) -> i32 { T_STATUS_NOT_SUPPORTED }
+    fn sem_try_take(_h: u64) -> bool { false }
+    fn handle_close(_h: u64) -> bool { false }
+
+    fn cwd() -> str { "C:\\Work" }
+    fn set_cwd(_path_w: [u16]) -> u32 { T_ERR_NOT_SUPPORTED }
+    fn file_attributes_w(_path_w: [u16]) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn system_dir() -> str { "C:\\Windows\\System32" }
+    fn file_stat_regular_size(handle: u64) -> FileStatResult {
+        if handle == MOCK_PE_FILE_HANDLE { .Regular(512u64) } else { .InvalidHandle }
+    }
+    fn file_pread(handle: u64, offset: u64, len: u64) -> Option<Vec<u8>> {
+        if handle != MOCK_PE_FILE_HANDLE || offset > 512u64 || len > 512u64 - offset { return .None }
+        let img = t_build_pe32_plus()
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for i in offset..(offset + len) { out.push(img[i]) }
+        .Some(move out)
+    }
+    fn read_manifest_file(_path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(2u32) }
+    fn read_manifest_resource(_module: u64, _res_id: u16, _res_name: [u16], _lang: u16, _max_bytes: u64) -> Result<Vec<u8>, i32> { .Err(T_STATUS_NOT_SUPPORTED) }
+    fn load_library_datafile(_path: str) -> Result<u64, u32> { .Err(T_ERR_NOT_SUPPORTED) }
+    fn free_library(_module: u64) {}
+    fn exe_image_path() -> Option<str> { .Some("C:\\Work\\app.exe") }
+    fn module_path(base: u64) -> Option<str> {
+        if base == MOCK_MOD_BASE { .Some("C:\\Work\\app.exe") } else { .None }
+    }
+    fn is_module_live(base: u64) -> bool { base == MOCK_MOD_BASE }
+    fn module_from_address(addr: u64) -> Option<u64> {
+        if addr >= MOCK_MOD_BASE && addr < MOCK_MOD_BASE + 0x10000u64 { .Some(MOCK_MOD_BASE) } else { .None }
+    }
+    fn module_ldr_entry(_base: u64) -> Option<u64> { .None }
+    fn module_add_ref(_base: u64, _pin: bool) -> bool { false }
+    fn module_lookup_loaded(_name: str, _search: Option<str>) -> Option<u64> { .None }
+    fn dll_directory_units() -> Vec<u16> { [] }
+    fn set_dll_directory_units(_has_value: bool, _units: [u16]) -> bool { false }
+    fn add_dll_directory(_path_w: [u16]) -> Result<u64, u32> { .Err(T_ERR_NOT_SUPPORTED) }
+    fn remove_dll_directory(_cookie: u64) -> u32 { T_ERR_NOT_SUPPORTED }
+    fn set_default_dll_directories(_flags: u32) -> u32 { T_ERR_NOT_SUPPORTED }
+    fn dll_search_paths() -> DllSearchPaths { DllSearchPaths.empty() }
+    fn set_search_path_mode(_flags: u32) -> u32 { T_ERR_NOT_SUPPORTED }
+    fn search_path_safe_mode() -> bool { true }
+    fn need_cwd_for_exe_path(_name_w: [u16]) -> bool { true }
+
+    fn call_nt_power_info(_level: u32, _input: u64, _in_len: u32, _output: u64, _out_len: u32) -> i32 { T_STATUS_NOT_SUPPORTED }
+    fn set_thread_execution_state(_requested: u32) -> u32 { 0x8000_0001u32 }
+    fn set_time_zone_info(_input: u64) -> i32 { T_STATUS_NOT_SUPPORTED }
+    fn enum_trace_guids_ex(_class: u32, _input: u64, _in_len: u32, _output: u64, _out_len: u32, _needed: u64) -> u32 { T_ERR_NOT_SUPPORTED }
+    fn debug_log(_component: u32, _mask: u32, _text: str) {}
+    fn display_string(_text: str) {}
+    fn walk_guest_frames(max: u64) -> Vec<u64> {
+        let out: Vec<u64> = []
+        if max >= 1u64 { out.push(0x1111_0000u64) }
+        if max >= 2u64 { out.push(0x2222_0000u64) }
+        move out
+    }
+    fn record_guest_backtrace(_frames: [u64]) {}
+    fn token_modified_id(_token: u64) -> Result<u64, u32> { .Ok(0x55AAu64) }
+    fn sd_private_create(_p: u64, _c: u64, _o: u64, _ot: u64, _ots: u64, _tc: u32, _m: bool, _ct: u32, _f: u32, _t: u64, _mp: u64) -> u32 { T_ERR_NOT_SUPPORTED }
+    fn sd_private_convert(_p: u64, _c: u64, _o: u64, _ot: u64, _ct: u8, _mp: u64) -> u32 { T_ERR_NOT_SUPPORTED }
+    fn sd_private_modify(_i: u32, _m: u64, _s: u64, _mp: u64, _t: u64) -> u32 { T_ERR_NOT_SUPPORTED }
+    fn sd_private_destroy(_s: u64) -> u32 { T_ERR_NOT_SUPPORTED }
+}
+
+priv fn t_setup_ms(ms_va: u64, vtbl_va: u64, buf_va: u64, writeable: bool) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..18u64 {
+        wr_u64_raw(vtbl_va + i * 8u64, MOCK_MS_BASE + i)
+    }
+    wr_u64_raw(ms_va, vtbl_va)
+    wr_u64_raw(ms_va + 8u64, buf_va)
+    wr_u64_raw(ms_va + 16u64, 0u64)
+    wr_u32_raw(ms_va + 24u64, if writeable { 1u32 } else { 0u32 })
+    wr_u32_raw(ms_va + 28u64, 0u32)
+    wr_u32_raw(ms_va + 32u64, 0u32)
+    wr_u32_raw(ms_va + 36u64, 0u32)
+    wr_u32_raw(ms_va + 40u64, 0u32)
+    wr_u32_raw(ms_va + 44u64, 0u32)
+    wr_u64_raw(ms_va + 48u64, 0x1111_2222_3333_4444u64)
+    wr_u64_raw(ms_va + 56u64, 0x5555_6666_7777_8888u64)
+    wr_u64_raw(ms_va + 64u64, 0x9999_AAAA_BBBB_CCCCu64)
+}
+
+priv fn t_setup_ma(ma_va: u64, vtbl_va: u64, arena_va: u64, fail_at: u32) needs { port_guest_mem.GuestMemSys } {
+    wr_u64_raw(vtbl_va, MOCK_MA_ALLOC)
+    wr_u64_raw(vtbl_va + 8u64, MOCK_MA_FREE)
+    wr_u64_raw(ma_va, vtbl_va)
+    wr_u64_raw(ma_va + 8u64, arena_va)
+    wr_u64_raw(ma_va + 16u64, 0u64)
+    wr_u32_raw(ma_va + 24u64, 0u32)
+    wr_u32_raw(ma_va + 28u64, 0u32)
+    wr_u32_raw(ma_va + 32u64, fail_at)
+    wr_u64_raw(ma_va + 40u64, 0u64)
+}
+
+priv fn run_test_1() needs { port_guest_mem.GuestMemSys } {
+    assert DISPATCH_BASE == 0xFFFF_4000_1D00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 351u64
+    assert ZW_ALIAS_COUNT == 16u64
+    assert DISPATCH_END == 0xFFFF_4000_1D00_15F0u64
+    assert DISPATCH_END <= BAND_END
+    assert DATA_EXPORT_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+
+    let zw_count: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(nm) = export_name_by_id(i) else {
+            assert false
+            return
+        }
+        if i > 0u64 {
+            let prev = EXPORT_NAMES[i - 1u64]
+            assert prev < nm
+        }
+        assert export_id_by_name(nm) == .Some(i)
+        assert ordinal_for_id(i) == .None
+        let .Some(tok) = export_token(i) else {
+            assert false
+            return
+        }
+        assert tok == DISPATCH_BASE + i * DISPATCH_STRIDE
+        assert export_id_from_va(tok) == .Some(i)
+        assert is_dispatch_va(tok)
+        assert !is_dispatch_va(tok + 1u64)
+        if zw_alias_for_name(nm) is .Some(zw) {
+            zw_count += 1u64
+            assert export_id_by_name(zw) == .Some(i)
+        }
+    }
+    assert zw_count == 16u64
+    assert export_name_by_id(EXPORT_COUNT) == .None
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_END)
+
+    // Excluded existing / failing / stub symbols must not be registered.
+    assert export_id_by_name("NtTerminateProcess") == .None
+    assert export_id_by_name("RtlCopyUnicodeString") == .None
+    assert export_id_by_name("LdrRegisterDllNotification") == .None
+    assert export_id_by_name("NtShutdownSystem") == .None
+    assert export_id_by_name("RtlWow64EnableFsRedirectionEx") == .None
+    assert export_id_by_name("RtlSetPropertyClassId") == .None
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, 0xFFFF_FFFF_FFFF_F000u64, 16u64)) == .Err(.AddressOverflow)
+
+    // Existing direct concrete FnPtr is preserved; WineStub is upgraded.
+    reg.register_export(NTDLL_DLL, .Name("RtlInitString"), .FnPtr(0xDEAD_BEEFu64))
+    reg.register_export(
+        NTDLL_DLL,
+        .Name("NtSuspendThread"),
+        .WineStub { module: "ntdll.dll", key: .Name("NtSuspendThread"), syscall: true },
+    )
+    let written = register_exports(mut reg)
+    assert written == 366u64
+    assert (try reg.resolve_name(NTDLL_DLL, "RtlInitString")) == .Ok(.FnPtr(0xDEAD_BEEFu64))
+    let .Some(nt_id) = export_id_by_name("NtSuspendThread") else {
+        assert false
+        return
+    }
+    let .Some(nt_va) = export_token(nt_id) else {
+        assert false
+        return
+    }
+    assert (try reg.resolve_name(NTDLL_DLL, "NtSuspendThread")) == .Ok(.FnPtr(nt_va))
+    assert (try reg.resolve_name(NTDLL_DLL, "ZwSuspendThread")) == .Ok(.FnPtr(nt_va))
+
+    let clean = win32_abi_core.DllRegistry.new()
+    assert register_exports(mut clean) == 367u64
+
+    let st = new()
+    assert data_exports(st).is_empty()
+    assert !is_shutting_down(st)
+    assert !st.is_destroyed()
+    st.destroy()
+    assert st.is_destroyed()
+    st.destroy()
+    assert dispatch_by_name(mut st, "RtlUpperChar", Win64Args { rcx: 97u64 }) == .None
+}
+
+priv fn run_test_2() needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let (va, len) = t_alloc(4u64)
+    let st = new()
+
+    // _tolower vs tolower, _toupper vs toupper, _strcmpi, towupper
+    assert dispatch_by_name(mut st, "_tolower", Win64Args { rcx: 65u64 }) == .Some(97u64)
+    assert dispatch_by_name(mut st, "tolower", Win64Args { rcx: 65u64 }) == .Some(97u64)
+    assert dispatch_by_name(mut st, "tolower", Win64Args { rcx: 48u64 }) == .Some(48u64)
+    assert dispatch_by_name(mut st, "toupper", Win64Args { rcx: 97u64 }) == .Some(65u64)
+    assert dispatch_by_name(mut st, "towupper", Win64Args { rcx: 122u64 }) == .Some(90u64)
+    assert dispatch_by_name(mut st, "RtlUpperChar", Win64Args { rcx: 109u64 }) == .Some(77u64)
+
+    t_write_cstr(va, "Hello")
+    t_write_cstr(va + 16u64, "hELLO")
+    assert dispatch_by_name(mut st, "_strcmpi", Win64Args { rcx: va, rdx: va + 16u64 }) == .Some(0u64)
+    assert dispatch_by_name(mut st, "memcpy", Win64Args { rcx: va + 32u64, rdx: va, r8: 6u64 }) == .Some(va + 32u64)
+    assert t_read_cstr(va + 32u64) == "Hello"
+    assert dispatch_by_name(mut st, "memmove", Win64Args { rcx: va + 34u64, rdx: va + 32u64, r8: 4u64 }) == .Some(va + 34u64)
+    assert t_read_cstr(va + 32u64) == "HeHell"
+
+    // _snprintf_s with 5th stack arg (rsp + 0x20)
+    let fmt = va + 128u64
+    let dst = va + 256u64
+    let rsp = va + 512u64
+    t_write_cstr(fmt, "v=%d")
+    wr_u64_raw(rsp + 0x20u64, 1234u64)
+    let r = dispatch_by_name(
+        mut st,
+        "_snprintf_s",
+        Win64Args.from_host_call(dst, 32u64, 31u64, fmt, rsp),
+    )
+    assert r == .Some(6u64)
+    assert t_read_cstr(dst) == "v=1234"
+
+    // _swprintf alias
+    let wfmt = va + 640u64
+    let wdst = va + 768u64
+    t_write_wstr(wfmt, "x=%X")
+    assert dispatch_by_name(mut st, "_swprintf", Win64Args { rcx: wdst, rdx: wfmt, r8: 0xABu64 }) == .Some(4u64)
+    assert t_read_wstr(wdst) == "x=AB"
+
+    // sscanf
+    t_write_cstr(va + 900u64, "  -42 0x1f ok")
+    t_write_cstr(va + 960u64, "%d %x %s")
+    let out_d = va + 1024u64
+    let out_x = va + 1032u64
+    let out_s = va + 1040u64
+    wr_u64_raw(rsp + 0x20u64, out_s)
+    assert dispatch_by_name(
+        mut st,
+        "sscanf",
+        Win64Args.from_host_call(va + 900u64, va + 960u64, out_d, out_x, rsp),
+    ) == .Some(3u64)
+    assert rd_u32_raw(out_d).cast_signed() == -42i32
+    assert rd_u32_raw(out_x) == 0x1Fu32
+    assert t_read_cstr(out_s) == "ok"
+
+    // GUID round-trip
+    let udesc = va + 1200u64
+    let gva = va + 1280u64
+    t_write_ustr(udesc, va + 1220u64, "{12345678-9abc-4def-9123-456789abcdef}")
+    assert rtl_guid_from_string(udesc, gva) == STATUS_SUCCESS
+    assert rd_u32_raw(gva) == 0x1234_5678u32
+    let uout = va + 1320u64
+    assert rtl_string_from_guid(mut st, gva, uout) == STATUS_SUCCESS
+    assert rd_u16_raw(uout) == 76u16
+    assert t_read_wstr(rd_u64_raw(uout + 8u64)) == "{12345678-9ABC-4DEF-9123-456789ABCDEF}"
+
+    // UTF-8 <-> UTF-16
+    t_write_cstr(va + 1500u64, "hi")
+    let written_va = va + 1520u64
+    assert rtl_utf8_to_unicode_n(va + 1536u64, 16u32, written_va, va + 1500u64, 2u32) == STATUS_SUCCESS
+    assert rd_u32_raw(written_va) == 4u32
+
+    // Path type & 8.3
+    t_write_wstr(va + 1600u64, "C:\\Temp\\foo.txt")
+    assert rtl_determine_dos_path_name_type_u(va + 1600u64) == 2u32
+    assert rtl_get_longest_nt_path_length() > 260u32
+
+    st.destroy()
+    t_free(va, len)
+}
+
+priv fn run_test_3() needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let (va, len) = t_alloc(8u64)
+    let st = new()
+
+    // Atom table
+    let tbl_slot = va
+    let atom_out = va + 16u64
+    t_write_wstr(va + 64u64, "MyAtom")
+    t_write_wstr(va + 128u64, "MYATOM")
+    assert rtl_create_atom_table(mut st, 37u32, tbl_slot) == STATUS_SUCCESS
+    let tbl = rd_u64_raw(tbl_slot)
+    assert tbl != 0u64
+    assert rtl_add_atom_to_atom_table(mut st, tbl, va + 64u64, atom_out) == STATUS_SUCCESS
+    let a1 = rd_u16_raw(atom_out)
+    assert a1 >= 0xC000u16
+    assert rtl_lookup_atom_in_atom_table(mut st, tbl, va + 128u64, atom_out) == STATUS_SUCCESS
+    assert rd_u16_raw(atom_out) == a1
+    assert rtl_pin_atom_in_atom_table(tbl, a1.to_u32()) == STATUS_SUCCESS
+    assert rtl_empty_atom_table(mut st, tbl, 0u8) == STATUS_SUCCESS
+    assert rtl_lookup_atom_in_atom_table(mut st, tbl, va + 64u64, atom_out) == STATUS_SUCCESS
+    assert rtl_destroy_atom_table(mut st, tbl) == STATUS_SUCCESS
+
+    // Resource + security descriptor (self-relative round-trip on unaligned addr)
+    provide { MockNtdllBHost } {
+        let res_va = va + 256u64
+        rtl_initialize_resource(mut st, res_va)
+        assert rtl_acquire_resource_exclusive(st, res_va, 1u8) == 1u8
+        rtl_convert_exclusive_to_shared(st, res_va)
+        rtl_release_resource(st, res_va)
+        rtl_delete_resource(mut st, res_va)
+
+        let sd_abs = va + 513u64
+        assert rtl_create_security_descriptor(sd_abs, 1u32) == STATUS_SUCCESS
+        // Minimal S-1-5-18 SID (12 bytes)
+        let sid_va = va + 600u64
+        wr_u8_raw(sid_va, 1u8)
+        wr_u8_raw(sid_va + 1u64, 1u8)
+        wr_u8_raw(sid_va + 7u64, 5u8)
+        wr_u32_raw(sid_va + 8u64, 18u32)
+        assert rtl_set_owner_security_descriptor(sd_abs, sid_va, 0u8) == STATUS_SUCCESS
+        let sz_va = va + 640u64
+        wr_u32_raw(sz_va, 0u32)
+        assert rtl_make_self_relative_sd(sd_abs, 0u64, sz_va) == STATUS_BUFFER_TOO_SMALL
+        let needed = rd_u32_raw(sz_va)
+        assert needed == 32u32
+        let sd_rel = va + 701u64
+        assert rtl_make_self_relative_sd(sd_abs, sd_rel, sz_va) == STATUS_SUCCESS
+        assert rtl_valid_relative_security_descriptor(sd_rel, needed, 1u32) == 1u8
+
+        // AVL generic table via MockNtdllBHost callbacks
+        let avl = va + 1024u64
+        let ctx = va + 1200u64
+        wr_u64_raw(ctx, va + 2048u64)
+        wr_u64_raw(ctx + 8u64, 0u64)
+        rtl_initialize_generic_table_avl(avl, MOCK_AVL_CMP, MOCK_AVL_ALLOC, MOCK_AVL_FREE, ctx)
+        let key_va = va + 1280u64
+        let is_new = va + 1296u64
+        wr_u32_raw(key_va, 20u32)
+        assert rtl_insert_element_generic_table_avl(avl, key_va, 4u32, is_new) != 0u64
+        assert rd_u8_raw(is_new) == 1u8
+        wr_u32_raw(key_va, 10u32)
+        assert rtl_insert_element_generic_table_avl(avl, key_va, 4u32, is_new) != 0u64
+        wr_u32_raw(key_va, 30u32)
+        assert rtl_insert_element_generic_table_avl(avl, key_va, 4u32, is_new) != 0u64
+        assert rtl_number_generic_table_elements_avl(avl) == 3u32
+        let rk = va + 1304u64
+        wr_u64_raw(rk, 0u64)
+        let e0 = rtl_enumerate_generic_table_without_splaying_avl(avl, rk)
+        let e1 = rtl_enumerate_generic_table_without_splaying_avl(avl, rk)
+        let e2 = rtl_enumerate_generic_table_without_splaying_avl(avl, rk)
+        assert rd_u32_raw(e0) == 10u32
+        assert rd_u32_raw(e1) == 20u32
+        assert rd_u32_raw(e2) == 30u32
+        assert rtl_enumerate_generic_table_without_splaying_avl(avl, rk) == 0u64
+        wr_u32_raw(key_va, 20u32)
+        assert rtl_delete_element_generic_table_avl(avl, key_va) == 1u8
+        assert rtl_number_generic_table_elements_avl(avl) == 2u32
+        assert rd_u64_raw(ctx + 8u64) == 1u64
+
+        // PE32+ checksum verification
+        let chars_va = va + 1400u64
+        assert ldr_verify_image_matches_checksum(mut st, MOCK_PE_FILE_HANDLE, 0u64, 0u64, chars_va) == STATUS_SUCCESS
+        assert rd_u16_raw(chars_va) == 0x0022u16
+
+        // Service SID (mock SHA-1)
+        let svc_u = va + 1440u64
+        t_write_ustr(svc_u, va + 1460u64, "MySvc")
+        let svc_sid = va + 1500u64
+        let svc_len = va + 1560u64
+        wr_u32_raw(svc_len, 64u32)
+        assert rtl_create_service_sid(svc_u, svc_sid, svc_len) == STATUS_SUCCESS
+        assert rd_u8_raw(svc_sid + 1u64) == 6u8
+        assert rd_u32_raw(svc_len) == 32u32
+
+        // Frames & shutdown & unload trace
+        let fr = va + 1600u64
+        assert rtl_walk_frame_chain(fr, 4u32, 0u32) == 2u32
+        assert rd_u64_raw(fr) == 0x1111_0000u64
+        record_unload_event(mut st, va + 1800u64, 0x1000u32, "C:\\Work\\foo.dll")
+        assert rtl_get_unload_event_trace(mut st) != 0u64
+    }
+
+    // Fail-closed service SID under .Unavailable
+    let svc_u2 = va + 1440u64
+    let svc_len2 = va + 1560u64
+    wr_u32_raw(svc_len2, 64u32)
+    assert rtl_create_service_sid(svc_u2, va + 1500u64, svc_len2) == STATUS_NOT_SUPPORTED
+    assert rtlp_wait_for_critical_section(st, va + 1700u64) == STATUS_NOT_SUPPORTED
+
+    st.destroy()
+    t_free(va, len)
+}
+
+priv fn run_test_4() needs { port_guest_mem.GuestMemSys } {
+    let (va, len) = t_alloc(4u64)
+    let teb_va = va + 0x1000u64
+    let old_teb = win32_rt_base.tls_get_teb()
+    win32_rt_base.tls_set_teb(teb_va)
+    let st = new()
+
+    let xml = "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+    xml.push("<assemblyIdentity name=\"Example\" type=\"win32\" version=\"1.2.3.4\"/>")
+    xml.push("<file name=\"provider.dll\"><windowClass>Sample</windowClass>")
+    xml.push("<typelib tlbid=\"{12345678-9abc-4def-9123-456789abcdef}\" version=\"2.5\" helpdir=\"help\"/></file>")
+    xml.push("<application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>")
+    xml.push("<dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true</dpiAware>")
+    xml.push("</windowsSettings></application></assembly>")
+
+    provide { MockNtdllBHost } {
+        let .Ok(ctx) = actctx_create_from_xml(mut st, std.bytes.of_str(xml), "x.manifest", "C:\\Temp\\") else {
+            assert false
+            win32_rt_base.tls_set_teb(old_teb)
+            t_free(va, len)
+            return
+        }
+        let cookie_va = va
+        assert rtl_activate_activation_context(mut st, 0u32, ctx, cookie_va) == STATUS_SUCCESS
+        let cookie = rd_u64_raw(cookie_va)
+        rtl_release_activation_context(mut st, ctx)
+
+        // Unaligned caller-provided frame
+        let buf = va + 64u64
+        for i in 0u64..48u64 { wr_u8_raw(buf + i, 0xCDu8) }
+        let frame = buf + 1u64
+        let top = rtl_activate_activation_context_unsafe_fast(mut st, frame, ctx)
+        assert top == frame + 16u64
+        assert rd_u64_raw(top) == cookie
+        assert rd_u64_raw(top + 8u64) == ctx
+
+        // Early deactivation raises STATUS_SXS_EARLY_DEACTIVATION outcome
+        let .Some(deact_id) = export_id_by_name("RtlDeactivateActivationContext") else {
+            assert false
+            return
+        }
+        let out = dispatch_by_id_outcome(mut st, deact_id, Win64Args { rcx: 0u64, rdx: cookie })
+        assert out == .Some(.RaiseException { code: STATUS_SXS_EARLY_DEACTIVATION.cast_unsigned(), flags: 0u32 })
+        assert rtl_is_activation_context_active(st, ctx) == 1u8
+
+        // Keyed DLL section query (unaligned output buffer + guard byte)
+        let raw = va + 256u64
+        for i in 0u64..84u64 { wr_u8_raw(raw + i, 0xCDu8) }
+        let qout = raw + 1u64
+        wr_u32_raw(qout, 68u32)
+        let kdesc = va + 400u64
+        t_write_ustr(kdesc, va + 420u64, "PROVIDER.DLL")
+        assert rtl_find_activation_context_section_string(mut st, 1u32, 0u64, 2u32, kdesc, qout) == STATUS_SUCCESS
+        assert rd_u64_raw(qout + 56u64) == ctx
+        let redir = rd_u64_raw(qout + 8u64)
+        assert rd_u32_raw(redir) == 20u32
+        assert rd_u32_raw(redir + 4u64) == 2u32
+        assert rd_u8_raw(raw + 69u64) == 0xCDu8
+        rtl_release_activation_context(mut st, ctx)
+
+        // Keyed GUID typelib query
+        let gva = va + 500u64
+        wr_u32_raw(gva, 0x1234_5678u32)
+        wr_u16_raw(gva + 4u64, 0x9ABCu16)
+        wr_u16_raw(gva + 6u64, 0x4DEFu16)
+        wr_u64_raw(gva + 8u64, 0xEFCD_AB89_6745_2391u64)
+        assert rtl_find_activation_context_section_guid(mut st, 0u32, 0u64, 6u32, gva, qout) == STATUS_SUCCESS
+
+        // Application settings query
+        let sname = va + 600u64
+        let sval = va + 640u64
+        let swr = va + 700u64
+        t_write_wstr(sname, "dpiAware")
+        assert rtl_query_activation_context_application_settings(st, 0u32, ctx, 0u64, sname, sval, 16u64, swr) == STATUS_SUCCESS
+        assert rd_u64_raw(swr) == 5u64
+        assert t_read_wstr(sval) == "true"
+
+        // Forced pop releases the last reference
+        assert actctx_deactivate(mut st, 1u32, cookie) == STATUS_SUCCESS
+        assert rtl_is_activation_context_active(st, ctx) == 0u8
+        assert rtl_activate_activation_context(mut st, 0u32, ctx, cookie_va) == STATUS_INVALID_HANDLE
+        assert rd_u8_raw(buf + 37u64) == 0xCDu8
+
+        // Reject <!DOCTYPE and required <dependency>
+        let bad_doc = "<!DOCTYPE x><assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"/>"
+        assert actctx_create_from_xml(mut st, std.bytes.of_str(bad_doc), "b", "") == .Err(STATUS_SXS_CANT_GEN_ACTCTX)
+        let bad_dep = "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><dependency/></assembly>"
+        assert actctx_create_from_xml(mut st, std.bytes.of_str(bad_dep), "b", "") == .Err(STATUS_SXS_ASSEMBLY_NOT_FOUND)
+
+        // Teardown latch
+        assert !is_shutting_down(st)
+        ldr_shutdown_process(mut st)
+        assert is_shutting_down(st)
+    }
+
+    win32_rt_base.tls_set_teb(old_teb)
+    st.destroy()
+    t_free(va, len)
+}
+
+priv fn run_test_5() needs { port_guest_mem.GuestMemSys } {
+    let (va, len) = t_alloc(8u64)
+    let st = new()
+
+    let ms_va = va + 0x0000u64
+    let ms_vtbl = va + 0x0100u64
+    let ms_buf = va + 0x4000u64
+    let ma_va = va + 0x0200u64
+    let ma_vtbl = va + 0x0280u64
+    let ma_arena = va + 0x2000u64
+    t_setup_ms(ms_va, ms_vtbl, ms_buf, true)
+    t_setup_ma(ma_va, ma_vtbl, ma_arena, 0u32)
+
+    let fmtid_va = va + 0x0300u64
+    let clsid_va = va + 0x0320u64
+    let osver_va = va + 0x0340u64
+    let cp_va = va + 0x0350u64
+    let np_va = va + 0x0360u64
+    let rsp = va + 0x0400u64
+    ps_write_guid_va(fmtid_va, PS_FMTID_DOC_SUMMARY)
+    ps_write_guid_va(clsid_va, Guid16 { lo: 0x0102_0304_0506_0708u64, hi: 0x090A_0B0C_0D0E_0F10u64 })
+    wr_u16_raw(cp_va, 1200u16)
+
+    provide { MockNtdllBHost } {
+        // RtlCreatePropertySet (9 args via Win64Args)
+        let .Some(create_id) = export_id_by_name("RtlCreatePropertySet") else {
+            assert false
+            return
+        }
+        wr_u64_raw(rsp + 0x20u64, ma_va)
+        wr_u64_raw(rsp + 0x28u64, 0x0409u64)
+        wr_u64_raw(rsp + 0x30u64, osver_va)
+        wr_u64_raw(rsp + 0x38u64, cp_va)
+        wr_u64_raw(rsp + 0x40u64, np_va)
+        let rc = dispatch_by_id_with_host(
+            mut st,
+            create_id,
+            Win64Args.from_host_call(ms_va, PS_CREATEPROP_CREATE.to_u64(), fmtid_va, clsid_va, rsp),
+        )
+        assert rc == .Some(0u64)
+        let np = rd_u64_raw(np_va)
+        assert np >= PROPSET_HANDLE_BASE
+        assert rd_u32_raw(osver_va) == PS_OSKIND_WIN32_NT4
+        assert rd_u32_raw(ms_va + 44u64) == 0u32
+
+        // Set 2 properties: PID 2 = VT_UI4(0xCAFE), named "Author" = VT_LPWSTR("Ada")
+        let name_va = va + 0x0500u64
+        let val_str = va + 0x0540u64
+        t_write_wstr(name_va, "Author")
+        t_write_wstr(val_str, "Ada")
+        let specs = va + 0x0600u64
+        wr_u32_raw(specs, PS_PRSPEC_PROPID)
+        wr_u64_raw(specs + 8u64, 2u64)
+        wr_u32_raw(specs + 16u64, PS_PRSPEC_LPWSTR)
+        wr_u64_raw(specs + 24u64, name_va)
+        let vars = va + 0x0700u64
+        wr_u16_raw(vars, PS_VT_UI4)
+        wr_u32_raw(vars + 8u64, 0xCAFEu32)
+        wr_u16_raw(vars + 24u64, PS_VT_LPWSTR)
+        wr_u64_raw(vars + 32u64, val_str)
+        let out_pids = va + 0x0780u64
+        assert rtl_set_properties(mut st, np, 2u32, 10u32, specs, out_pids, 0u64, vars) == STATUS_SUCCESS
+        assert rd_u32_raw(out_pids) == 2u32
+        assert rd_u32_raw(out_pids + 4u64) == 10u32
+
+        // Query them back (case-insensitive "AUTHOR")
+        t_write_wstr(name_va, "AUTHOR")
+        let qvars = va + 0x0800u64
+        let found_va = va + 0x0880u64
+        assert rtl_query_properties(mut st, np, 2u32, specs, out_pids, 0u64, qvars, found_va) == STATUS_SUCCESS
+        assert rd_u32_raw(found_va) == 2u32
+        assert rd_u16_raw(qvars) == PS_VT_UI4
+        assert rd_u32_raw(qvars + 8u64) == 0xCAFEu32
+        assert rd_u16_raw(qvars + 24u64) == PS_VT_LPWSTR
+        assert t_read_wstr(rd_u64_raw(qvars + 32u64)) == "Ada"
+
+        // Query property set metadata
+        let spss = va + 0x0900u64
+        assert rtl_query_property_set(mut st, np, spss) == STATUS_SUCCESS
+        assert ps_read_guid_va(spss) == PS_FMTID_DOC_SUMMARY
+        assert rd_u64_raw(spss + 36u64) == 0x1111_2222_3333_4444u64
+        assert rd_u32_raw(spss + 60u64) == PS_OSKIND_WIN32_NT4
+
+        // Enumerate properties (sorted ascending: PID 2 then PID 10)
+        let pkey = va + 0x0980u64
+        let pcprop = va + 0x0984u64
+        let asps = va + 0x09A0u64
+        wr_u32_raw(pkey, 0u32)
+        wr_u32_raw(pcprop, 4u32)
+        assert rtl_enumerate_properties(mut st, np, PS_ENUMPROP_NONAMES, pkey, pcprop, 0u64, asps) == STATUS_SUCCESS
+        assert rd_u32_raw(pcprop) == 2u32
+        assert rd_u32_raw(pkey) == 2u32
+        assert rd_u32_raw(asps + 8u64) == 2u32
+        assert rd_u32_raw(asps + 24u64) == 10u32
+
+        // Allocator failure rolls back cleanly without freeing unallocated memory
+        t_setup_ma(ma_va, ma_vtbl, ma_arena, 1u32)
+        assert rtl_query_properties(mut st, np, 2u32, specs, out_pids, 0u64, qvars, found_va) == STATUS_INSUFFICIENT_RESOURCES
+        assert rd_u32_raw(ma_va + 24u64) == 1u32
+        assert rd_u32_raw(ma_va + 28u64) == 0u32
+        t_setup_ma(ma_va, ma_vtbl, ma_arena, 0u32)
+
+        // Flush & close
+        assert rtl_flush_property_set(mut st, np) == STATUS_SUCCESS
+        assert rd_u32_raw(ms_va + 32u64) == 1u32
+        assert rtl_close_property_set(mut st, np) == STATUS_SUCCESS
+        assert rd_u32_raw(ms_va + 40u64) == 1u32
+        assert rd_u32_raw(ms_va + 44u64) == 0u32
+
+        // Add sibling UserDefinedProperties section, verify persistence, then delete sibling
+        let ud_va = va + 0x0A00u64
+        ps_write_guid_va(ud_va, PS_FMTID_USER_DEFINED)
+        wr_u16_raw(cp_va, 1200u16)
+        assert rtl_create_property_set(mut st, ms_va, PS_CREATEPROP_CREATE, ud_va, 0u64, ma_va, 0u32, 0u64, cp_va, np_va) == STATUS_SUCCESS
+        let np_ud = rd_u64_raw(np_va)
+        assert rtl_close_property_set(mut st, np_ud) == STATUS_SUCCESS
+        assert rtl_create_property_set(mut st, ms_va, PS_CREATEPROP_DELETE, ud_va, 0u64, ma_va, 0u32, 0u64, 0u64, np_va) == STATUS_SUCCESS
+
+        // Reopen DocSummary READ and confirm PID 2 survived sibling deletion
+        assert rtl_create_property_set(mut st, ms_va, PS_CREATEPROP_READ, fmtid_va, 0u64, ma_va, 0u32, 0u64, cp_va, np_va) == STATUS_SUCCESS
+        let np2 = rd_u64_raw(np_va)
+        assert rtl_query_properties(mut st, np2, 1u32, specs, out_pids, 0u64, qvars, found_va) == STATUS_SUCCESS
+        assert rd_u32_raw(qvars + 8u64) == 0xCAFEu32
+        assert rtl_close_property_set(mut st, np2) == STATUS_SUCCESS
+    }
+
+    st.destroy()
+    t_free(va, len)
+}
+
+test "win32_ntdll_b dispatch catalog, Zw aliases, registration, and idempotent destroy" {
+    provide { port_guest_mem.GuestMemSys } {
+        run_test_1()
+    }
+}
+
+test "win32_ntdll_b CRT text, format, strings, codepage, and paths" {
+    provide { port_guest_mem.GuestMemSys, NtdllBHost.Unavailable } {
+        run_test_2()
+    }
+}
+
+test "win32_ntdll_b atoms, resources, security descriptors, SIDs, AVL, and PE checksum" {
+    provide { port_guest_mem.GuestMemSys, NtdllBHost.Unavailable } {
+        run_test_3()
+    }
+}
+
+test "win32_ntdll_b activation contexts, sections, queries, and teardown" {
+    provide { port_guest_mem.GuestMemSys } {
+        run_test_4()
+    }
+}
+
+test "win32_ntdll_b property sets round-trip, dual section, and allocator rollback" {
+    provide { port_guest_mem.GuestMemSys } {
+        run_test_5()
+    }
+}

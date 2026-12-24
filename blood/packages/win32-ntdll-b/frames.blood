@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Frame selection adapted from crates/win32-rt/src/ntdll/frames.rs and
+// Wine 12.0-rc2 dlls/ntdll/{signal_x86_64,exception}.c, tested against
+// dlls/ntdll/tests/exception.c.
+// Copyright 1999 Turchanov Sergey, 1999, 2005 Alexandre Julliard.
+
+namespace win32_ntdll_b
+
+priv const FRM_MAX_WALK: u64 = 100000u64
+
+pub fn rtl_walk_frame_chain(
+    out: u64,
+    count: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let limit = count.to_u64()
+    let skip = (flags >> 8u32).to_u64()
+    if skip >= limit || out == 0u64 {
+        return 0u32
+    }
+    let frames = NtdllBHost.walk_guest_frames(min_u64(limit, FRM_MAX_WALK))
+    if skip >= frames.len() {
+        return 0u32
+    }
+    let selected: Vec<u64> = []
+    for i in skip..frames.len() {
+        selected.push(frames[i])
+    }
+    let bytes = selected.len() * 8u64
+    if !guest_io_accessible(out, bytes, true) {
+        return 0u32
+    }
+    for i in 0u64..selected.len() {
+        wr_u64_raw(out + i * 8u64, selected[i])
+    }
+    if !selected.is_empty() {
+        NtdllBHost.record_guest_backtrace(selected)
+    }
+    selected.len().to_u32()
+}
+
+pub fn rtl_get_callers_address(
+    caller: u64,
+    parent: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !guest_io_accessible(caller, 8u64, true) || !guest_io_accessible(parent, 8u64, true) {
+        return
+    }
+    let frames = NtdllBHost.walk_guest_frames(3u64)
+    let c_addr = if frames.len() > 1u64 { frames[1u64] } else { 0u64 }
+    let p_addr = if frames.len() > 2u64 { frames[2u64] } else { 0u64 }
+    wr_u64_raw(caller, c_addr)
+    wr_u64_raw(parent, p_addr)
+    if !frames.is_empty() {
+        NtdllBHost.record_guest_backtrace(frames)
+    }
+}

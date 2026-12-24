@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled `NtdllBHost` service contract and fail-closed `.Unavailable`
+// default layer for `win32_ntdll_b` (slot `0x1D`). Keeps the package strictly
+// `caps: []` with `ffi: Ffi { symbols: [] }`, zero `std.crypto`, and zero
+// direct platform or cross-DLL dependencies.
+
+namespace win32_ntdll_b
+
+priv const HOST_STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45i32 // 0xC000_00BB
+priv const HOST_ERR_NOT_SUPPORTED: u32 = 50u32
+priv const HOST_ERR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+priv const HOST_ERR_NO_PACKAGE: u32 = 15700u32
+priv const HOST_CURRENT_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const HOST_CURRENT_THREAD: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+
+/// 16-byte raw GUID value (little-endian `Data1`, `Data2`, `Data3`, raw `Data4`).
+@derive(Copy, Default, Eq, Show)
+pub struct Guid16 {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+pub fn Guid16.zero() -> Guid16 {
+    Guid16 { lo: 0u64, hi: 0u64 }
+}
+
+pub fn Guid16.from_bytes(b: [u8]) -> Guid16 {
+    if b.len() < 16u64 { return Guid16.zero() }
+    Guid16 { lo: buf_rd_u64(b, 0u64), hi: buf_rd_u64(b, 8u64) }
+}
+
+pub fn Guid16.to_bytes(g: Guid16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u64_le(g.lo)
+    out.push_u64_le(g.hi)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decoded single ANSI/DBCS character returned by `NtdllBHost.nls_ansi_char`.
+@derive(Copy, Default, Eq, Show)
+pub struct AnsiCharResult {
+    pub unit: u16 = 0u16
+    pub used: u64 = 1u64
+}
+
+/// Result of decoding bytes with an active custom NLS ANSI/OEM table.
+@derive(Eq, Show)
+pub struct NlsDecodeResult {
+    pub units: Vec<u16>
+    pub total_units: u64
+}
+
+/// Result of encoding UTF-16 units with an active custom NLS ANSI/OEM table.
+@derive(Eq, Show)
+pub struct NlsEncodeResult {
+    pub bytes: Vec<u8>
+    pub total_bytes: u64
+}
+
+/// Process shutdown parameters `(level, flags)` for `CsrClientCallServer`.
+@derive(Copy, Default, Eq, Show)
+pub struct ShutdownParams {
+    pub level: u32 = 0x280u32
+    pub flags: u32 = 0u32
+}
+
+/// Process kernel/user/creation times (`100 ns` intervals since 1601-01-01).
+@derive(Copy, Default, Eq, Show)
+pub struct ProcessTimes {
+    pub creation_time: i64 = 0i64
+    pub exit_time: i64 = 0i64
+    pub kernel_time: i64 = 0i64
+    pub user_time: i64 = 0i64
+    pub now_time: i64 = 0i64
+}
+
+/// Regular-file stat outcome for `LdrVerifyImageMatchesChecksum`.
+@derive(Copy, Eq, Show)
+pub enum FileStatResult {
+    InvalidHandle
+    NotRegular
+    Regular(u64)
+}
+
+/// Current loader DLL search directory configuration from `kernel32::module`.
+@derive(Eq, Show)
+pub struct DllSearchPaths {
+    pub has_defaults: bool = false
+    pub defaults: u32 = 0u32
+    pub has_legacy: bool = false
+    pub legacy: Vec<u16>
+    pub extra: Vec<str>
+}
+
+pub fn DllSearchPaths.empty() -> DllSearchPaths {
+    DllSearchPaths {
+        has_defaults: false
+        defaults: 0u32
+        has_legacy: false
+        legacy: []
+        extra: []
+    }
+}
+
+/// Host-supplied callbacks and cross-DLL bridges for `win32_ntdll_b`.
+pub service NtdllBHost default NtdllBHost.Unavailable {
+    // Memory probing & guest callback dispatch
+    fn is_accessible(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn safe_read(addr: u64, len: u64) -> Option<Vec<u8>>
+    fn is_valid_callback(target: u64) -> bool
+    fn is_valid_exec_target(target: u64) -> bool
+    fn has_guest_dispatcher() -> bool
+    fn call_guest8(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> u64
+    fn raise_exception(code: u32, flags: u32, api_name: str)
+
+    // Process heap, VM, and OLE BSTR allocation
+    fn heap_alloc(bytes: u64, zero: bool) -> u64
+    fn heap_free(ptr: u64) -> bool
+    fn vm_reserve_rw(bytes: u64) -> u64
+    fn vm_commit_rw(addr: u64, bytes: u64) -> bool
+    fn vm_release(addr: u64) -> bool
+    fn sys_alloc_string_len(units_va: u64, len: u32) -> u64
+    fn sys_free_string(bstr: u64)
+
+    // Audited platform cryptographic digests (zero `std.crypto`)
+    fn sha1(data: [u8]) -> Option<Vec<u8>>
+    fn sha256(data: [u8]) -> Option<Vec<u8>>
+
+    // NLS / code page tables
+    fn get_acp() -> u32
+    fn nls_case_unit(ch: u16, upper: bool) -> Option<u16>
+    fn nls_ansi_char(b0: u8, b1: u8) -> Option<AnsiCharResult>
+    fn nls_has_custom_codec(oem: bool) -> bool
+    fn nls_decode(oem: bool, src: [u8], max_units: u64, sizing: bool) -> Option<NlsDecodeResult>
+    fn nls_encode(oem: bool, upper: bool, src: [u16], max_bytes: u64, sizing: bool) -> Option<NlsEncodeResult>
+    fn cp_is_supported(cp: u16) -> Option<bool>
+    fn cp_mb_to_wide(cp: u32, flags: u32, src: [u8]) -> Option<Vec<u16>>
+    fn cp_wide_to_mb(cp: u32, flags: u32, src: [u16]) -> Option<Vec<u8>>
+    fn invalidate_nls_cache()
+
+    // Process, thread, FLS, pointer encoding, and privileges
+    fn current_pid() -> u32
+    fn current_tid() -> u32
+    fn is_managed_current_thread() -> bool
+    fn is_current_thread_handle(h: u64) -> bool
+    fn is_current_process_handle(h: u64) -> bool
+    fn is_valid_thread_handle(h: u64) -> bool
+    fn thread_suspend(h: u64) -> Result<u32, u32>
+    fn thread_resume(h: u64) -> Result<u32, u32>
+    fn live_thread_count() -> u64
+    fn encode_pointer(ptr: u64, system: bool) -> Option<u64>
+    fn decode_pointer(ptr: u64, system: bool) -> Option<u64>
+    fn get_process_heaps(max_count: u32, out_va: u64) -> u32
+    fn get_product_info(major: u32, minor: u32, sp_major: u32, sp_minor: u32) -> Option<u32>
+    fn current_processor_number_ex() -> u32
+    fn fls_alloc(cb: u64) -> Option<u32>
+    fn fls_free(index: u32) -> Option<bool>
+    fn fls_valid(index: u32) -> Option<bool>
+    fn fls_get(index: u32) -> Option<u64>
+    fn fls_set(index: u32, value: u64) -> Option<bool>
+    fn run_fls_callbacks()
+    fn discard_current_fls()
+    fn loader_process_detach() -> bool
+    fn loader_thread_detach(teb_va: u64)
+    fn thread_mark_detach_started() -> bool
+    fn record_exit_code(code: u32)
+    fn get_exit_code() -> Option<u32>
+    fn exit_process(code: u32)
+    fn exit_thread(code: u32)
+    fn get_shutdown_parameters() -> ShutdownParams
+    fn set_shutdown_parameters(level: u32, flags: u32)
+    fn get_current_package_full_name_err() -> u32
+    fn handle_type_name(h: u64) -> Option<str>
+    fn require_privilege(priv_id: u32) -> u32
+    fn get_env(key: str) -> Option<str>
+    fn get_process_times() -> Result<ProcessTimes, i32>
+    fn now_filetime() -> u64
+    fn nt_set_info_thread(thread: u64, class: u32, info: u64, len: u32) -> i32
+
+    // Synchronization primitives
+    fn cs_init(cs_va: u64, spin: u32, flags: u32) -> bool
+    fn cs_enter(cs_va: u64) -> bool
+    fn cs_leave(cs_va: u64) -> bool
+    fn cs_delete(cs_va: u64) -> bool
+    fn cs_is_locked(cs_va: u64) -> Option<bool>
+    fn cs_wait_signal(slot_va: u64, timeout_ms: u32) -> Option<bool>
+    fn cs_wake_signal(slot_va: u64)
+    fn sem_create(initial: i32, max_count: i32) -> u64
+    fn sem_release(h: u64, count: i32) -> i32
+    fn sem_wait(h: u64, timeout_ms: u32) -> i32
+    fn sem_try_take(h: u64) -> bool
+    fn handle_close(h: u64) -> bool
+
+    // Filesystem, paths, loader, and PE resources
+    fn cwd() -> str
+    fn set_cwd(path_w: [u16]) -> u32
+    fn file_attributes_w(path_w: [u16]) -> u32
+    fn windows_dir() -> str
+    fn system_dir() -> str
+    fn file_stat_regular_size(handle: u64) -> FileStatResult
+    fn file_pread(handle: u64, offset: u64, len: u64) -> Option<Vec<u8>>
+    fn read_manifest_file(path: str, max_bytes: u64) -> Result<Vec<u8>, u32>
+    fn read_manifest_resource(module: u64, res_id: u16, res_name: [u16], lang: u16, max_bytes: u64) -> Result<Vec<u8>, i32>
+    fn load_library_datafile(path: str) -> Result<u64, u32>
+    fn free_library(module: u64)
+    fn exe_image_path() -> Option<str>
+    fn module_path(base: u64) -> Option<str>
+    fn is_module_live(base: u64) -> bool
+    fn module_from_address(addr: u64) -> Option<u64>
+    fn module_ldr_entry(base: u64) -> Option<u64>
+    fn module_add_ref(base: u64, pin: bool) -> bool
+    fn module_lookup_loaded(name: str, search: Option<str>) -> Option<u64>
+    fn dll_directory_units() -> Vec<u16>
+    fn set_dll_directory_units(has_value: bool, units: [u16]) -> bool
+    fn add_dll_directory(path_w: [u16]) -> Result<u64, u32>
+    fn remove_dll_directory(cookie: u64) -> u32
+    fn set_default_dll_directories(flags: u32) -> u32
+    fn dll_search_paths() -> DllSearchPaths
+    fn set_search_path_mode(flags: u32) -> u32
+    fn search_path_safe_mode() -> bool
+    fn need_cwd_for_exe_path(name_w: [u16]) -> bool
+
+    // Controls, logging, frame unwinding, and private security objects
+    fn call_nt_power_info(level: u32, input: u64, in_len: u32, output: u64, out_len: u32) -> i32
+    fn set_thread_execution_state(requested: u32) -> u32
+    fn set_time_zone_info(input: u64) -> i32
+    fn enum_trace_guids_ex(class: u32, input: u64, in_len: u32, output: u64, out_len: u32, needed: u64) -> u32
+    fn debug_log(component: u32, mask: u32, text: str)
+    fn display_string(text: str)
+    fn walk_guest_frames(max: u64) -> Vec<u64>
+    fn record_guest_backtrace(frames: [u64])
+    fn token_modified_id(token: u64) -> Result<u64, u32>
+    fn sd_private_create(
+        parent: u64,
+        creator: u64,
+        out: u64,
+        object_type: u64,
+        object_types: u64,
+        type_count: u32,
+        multi: bool,
+        container: u32,
+        flags: u32,
+        token: u64,
+        mapping: u64,
+    ) -> u32
+    fn sd_private_convert(parent: u64, current: u64, out: u64, object_type: u64, container: u8, mapping: u64) -> u32
+    fn sd_private_modify(info: u32, modification: u64, slot: u64, mapping: u64, token: u64) -> u32
+    fn sd_private_destroy(slot: u64) -> u32
+}
+
+/// Fail-closed default `NtdllBHost` layer.
+pub layer NtdllBHost.Unavailable: NtdllBHost {
+    fn is_accessible(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn safe_read(_addr: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn is_valid_callback(_target: u64) -> bool { false }
+    fn is_valid_exec_target(_target: u64) -> bool { false }
+    fn has_guest_dispatcher() -> bool { false }
+    fn call_guest8(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 { 0u64 }
+    fn raise_exception(_code: u32, _flags: u32, _api_name: str) {}
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn vm_reserve_rw(_bytes: u64) -> u64 { 0u64 }
+    fn vm_commit_rw(_addr: u64, _bytes: u64) -> bool { false }
+    fn vm_release(_addr: u64) -> bool { false }
+    fn sys_alloc_string_len(_units_va: u64, _len: u32) -> u64 { 0u64 }
+    fn sys_free_string(_bstr: u64) {}
+
+    fn sha1(_data: [u8]) -> Option<Vec<u8>> { .None }
+    fn sha256(_data: [u8]) -> Option<Vec<u8>> { .None }
+
+    fn get_acp() -> u32 { 65001u32 }
+    fn nls_case_unit(_ch: u16, _upper: bool) -> Option<u16> { .None }
+    fn nls_ansi_char(_b0: u8, _b1: u8) -> Option<AnsiCharResult> { .None }
+    fn nls_has_custom_codec(_oem: bool) -> bool { false }
+    fn nls_decode(_oem: bool, _src: [u8], _max_units: u64, _sizing: bool) -> Option<NlsDecodeResult> { .None }
+    fn nls_encode(_oem: bool, _upper: bool, _src: [u16], _max_bytes: u64, _sizing: bool) -> Option<NlsEncodeResult> { .None }
+    fn cp_is_supported(_cp: u16) -> Option<bool> { .None }
+    fn cp_mb_to_wide(_cp: u32, _flags: u32, _src: [u8]) -> Option<Vec<u16>> { .None }
+    fn cp_wide_to_mb(_cp: u32, _flags: u32, _src: [u16]) -> Option<Vec<u8>> { .None }
+    fn invalidate_nls_cache() {}
+
+    fn current_pid() -> u32 { 1u32 }
+    fn current_tid() -> u32 { 1u32 }
+    fn is_managed_current_thread() -> bool { false }
+    fn is_current_thread_handle(h: u64) -> bool { h == HOST_CURRENT_THREAD }
+    fn is_current_process_handle(h: u64) -> bool { h == HOST_CURRENT_PROCESS }
+    fn is_valid_thread_handle(h: u64) -> bool { h == HOST_CURRENT_THREAD }
+    fn thread_suspend(_h: u64) -> Result<u32, u32> { .Err(HOST_ERR_NOT_SUPPORTED) }
+    fn thread_resume(_h: u64) -> Result<u32, u32> { .Err(HOST_ERR_NOT_SUPPORTED) }
+    fn live_thread_count() -> u64 { 1u64 }
+    fn encode_pointer(_ptr: u64, _system: bool) -> Option<u64> { .None }
+    fn decode_pointer(_ptr: u64, _system: bool) -> Option<u64> { .None }
+    fn get_process_heaps(_max_count: u32, _out_va: u64) -> u32 { 0u32 }
+    fn get_product_info(_major: u32, _minor: u32, _sp_major: u32, _sp_minor: u32) -> Option<u32> { .None }
+    fn current_processor_number_ex() -> u32 { 0u32 }
+    fn fls_alloc(_cb: u64) -> Option<u32> { .None }
+    fn fls_free(_index: u32) -> Option<bool> { .None }
+    fn fls_valid(_index: u32) -> Option<bool> { .None }
+    fn fls_get(_index: u32) -> Option<u64> { .None }
+    fn fls_set(_index: u32, _value: u64) -> Option<bool> { .None }
+    fn run_fls_callbacks() {}
+    fn discard_current_fls() {}
+    fn loader_process_detach() -> bool { false }
+    fn loader_thread_detach(_teb_va: u64) {}
+    fn thread_mark_detach_started() -> bool { true }
+    fn record_exit_code(_code: u32) {}
+    fn get_exit_code() -> Option<u32> { .None }
+    fn exit_process(_code: u32) {}
+    fn exit_thread(_code: u32) {}
+    fn get_shutdown_parameters() -> ShutdownParams { ShutdownParams {} }
+    fn set_shutdown_parameters(_level: u32, _flags: u32) {}
+    fn get_current_package_full_name_err() -> u32 { HOST_ERR_NO_PACKAGE }
+    fn handle_type_name(_h: u64) -> Option<str> { .None }
+    fn require_privilege(_priv_id: u32) -> u32 { HOST_ERR_PRIVILEGE_NOT_HELD }
+    fn get_env(_key: str) -> Option<str> { .None }
+    fn get_process_times() -> Result<ProcessTimes, i32> { .Err(HOST_STATUS_NOT_SUPPORTED) }
+    fn now_filetime() -> u64 { 0u64 }
+    fn nt_set_info_thread(_thread: u64, _class: u32, _info: u64, _len: u32) -> i32 { HOST_STATUS_NOT_SUPPORTED }
+
+    fn cs_init(_cs_va: u64, _spin: u32, _flags: u32) -> bool { false }
+    fn cs_enter(_cs_va: u64) -> bool { false }
+    fn cs_leave(_cs_va: u64) -> bool { false }
+    fn cs_delete(_cs_va: u64) -> bool { false }
+    fn cs_is_locked(_cs_va: u64) -> Option<bool> { .None }
+    fn cs_wait_signal(_slot_va: u64, _timeout_ms: u32) -> Option<bool> { .None }
+    fn cs_wake_signal(_slot_va: u64) {}
+    fn sem_create(_initial: i32, _max_count: i32) -> u64 { 0u64 }
+    fn sem_release(_h: u64, _count: i32) -> i32 { HOST_STATUS_NOT_SUPPORTED }
+    fn sem_wait(_h: u64, _timeout_ms: u32) -> i32 { HOST_STATUS_NOT_SUPPORTED }
+    fn sem_try_take(_h: u64) -> bool { false }
+    fn handle_close(_h: u64) -> bool { false }
+
+    fn cwd() -> str { "C:\\" }
+    fn set_cwd(_path_w: [u16]) -> u32 { HOST_ERR_NOT_SUPPORTED }
+    fn file_attributes_w(_path_w: [u16]) -> u32 { 0xFFFF_FFFFu32 }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn system_dir() -> str { "C:\\Windows\\System32" }
+    fn file_stat_regular_size(_handle: u64) -> FileStatResult { .InvalidHandle }
+    fn file_pread(_handle: u64, _offset: u64, _len: u64) -> Option<Vec<u8>> { .None }
+    fn read_manifest_file(_path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(HOST_ERR_NOT_SUPPORTED) }
+    fn read_manifest_resource(_module: u64, _res_id: u16, _res_name: [u16], _lang: u16, _max_bytes: u64) -> Result<Vec<u8>, i32> { .Err(HOST_STATUS_NOT_SUPPORTED) }
+    fn load_library_datafile(_path: str) -> Result<u64, u32> { .Err(HOST_ERR_NOT_SUPPORTED) }
+    fn free_library(_module: u64) {}
+    fn exe_image_path() -> Option<str> { .None }
+    fn module_path(_base: u64) -> Option<str> { .None }
+    fn is_module_live(_base: u64) -> bool { false }
+    fn module_from_address(_addr: u64) -> Option<u64> { .None }
+    fn module_ldr_entry(_base: u64) -> Option<u64> { .None }
+    fn module_add_ref(_base: u64, _pin: bool) -> bool { false }
+    fn module_lookup_loaded(_name: str, _search: Option<str>) -> Option<u64> { .None }
+    fn dll_directory_units() -> Vec<u16> { [] }
+    fn set_dll_directory_units(_has_value: bool, _units: [u16]) -> bool { false }
+    fn add_dll_directory(_path_w: [u16]) -> Result<u64, u32> { .Err(HOST_ERR_NOT_SUPPORTED) }
+    fn remove_dll_directory(_cookie: u64) -> u32 { HOST_ERR_NOT_SUPPORTED }
+    fn set_default_dll_directories(_flags: u32) -> u32 { HOST_ERR_NOT_SUPPORTED }
+    fn dll_search_paths() -> DllSearchPaths { DllSearchPaths.empty() }
+    fn set_search_path_mode(_flags: u32) -> u32 { HOST_ERR_NOT_SUPPORTED }
+    fn search_path_safe_mode() -> bool { true }
+    fn need_cwd_for_exe_path(_name_w: [u16]) -> bool { true }
+
+    fn call_nt_power_info(_level: u32, _input: u64, _in_len: u32, _output: u64, _out_len: u32) -> i32 { HOST_STATUS_NOT_SUPPORTED }
+    fn set_thread_execution_state(_requested: u32) -> u32 { 0u32 }
+    fn set_time_zone_info(_input: u64) -> i32 { HOST_STATUS_NOT_SUPPORTED }
+    fn enum_trace_guids_ex(_class: u32, _input: u64, _in_len: u32, _output: u64, _out_len: u32, _needed: u64) -> u32 { HOST_ERR_NOT_SUPPORTED }
+    fn debug_log(_component: u32, _mask: u32, _text: str) {}
+    fn display_string(_text: str) {}
+    fn walk_guest_frames(_max: u64) -> Vec<u64> { [] }
+    fn record_guest_backtrace(_frames: [u64]) {}
+    fn token_modified_id(_token: u64) -> Result<u64, u32> { .Err(HOST_ERR_NOT_SUPPORTED) }
+    fn sd_private_create(_p: u64, _c: u64, _o: u64, _ot: u64, _ots: u64, _tc: u32, _m: bool, _ct: u32, _f: u32, _t: u64, _mp: u64) -> u32 { HOST_ERR_NOT_SUPPORTED }
+    fn sd_private_convert(_p: u64, _c: u64, _o: u64, _ot: u64, _ct: u8, _mp: u64) -> u32 { HOST_ERR_NOT_SUPPORTED }
+    fn sd_private_modify(_i: u32, _m: u64, _s: u64, _mp: u64, _t: u64) -> u32 { HOST_ERR_NOT_SUPPORTED }
+    fn sd_private_destroy(_s: u64) -> u32 { HOST_ERR_NOT_SUPPORTED }
+}

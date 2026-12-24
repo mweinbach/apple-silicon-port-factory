@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// User-mode debug output. Ported from crates/win32-rt/src/ntdll/debug_print.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/rtl.c and dlls/ntdll/tests/rtl.c.
+// Copyright 1996-1998 Marcus Meissner
+// Copyright 1999 Alex Korobka
+// Copyright 2003 Thomas Mertes
+// Copyright 2025 Zhiyi Zhang for CodeWeavers
+
+namespace win32_ntdll_b
+
+priv const DBG_PAYLOAD_LIMIT: u64 = 512u64
+priv const DBG_COMPONENT_COUNT: u64 = 155u64
+
+priv fn dbg_filter(st: NtdllBState, component: u32) -> u32 {
+    let idx = component.to_u64()
+    if idx < DBG_COMPONENT_COUNT {
+        st.dbg_win2000 | st.dbg_filters[idx]
+    } else {
+        st.dbg_win2000
+    }
+}
+
+priv fn dbg_importance(level: u32) -> u32 {
+    if level < 32u32 { 1u32 << level } else { level }
+}
+
+pub fn nt_set_debug_filter_state(
+    mut st: NtdllBState,
+    component: u32,
+    level: u32,
+    state: u8,
+) -> i32 {
+    let bit = dbg_importance(level)
+    if component == std.u32.MAX {
+        if state != 0u8 {
+            st.dbg_win2000 |= bit
+        } else {
+            st.dbg_win2000 &= not32(bit)
+        }
+        return STATUS_SUCCESS
+    }
+    let idx = component.to_u64()
+    if idx >= DBG_COMPONENT_COUNT {
+        return STATUS_INVALID_PARAMETER
+    }
+    if state != 0u8 {
+        st.dbg_filters[idx] |= bit
+    } else {
+        st.dbg_filters[idx] &= not32(bit)
+    }
+    STATUS_SUCCESS
+}
+
+priv fn dbg_emit_bytes(
+    component: u32,
+    mask: u32,
+    raw: [u8],
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    // Strip trailing \r\n or \n
+    if end >= 2u64 && raw[end - 2u64] == '\r' && raw[end - 1u64] == '\n' {
+        end -= 2u64
+    } else if end >= 1u64 && raw[end - 1u64] == '\n' {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 0u64
+    while i < end {
+        let b = raw[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_str("\u{FFFD}")
+        }
+        i += 1u64
+    }
+    let text = (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+    let has_teb = win32_rt_base.tls_get_teb() != 0u64
+    let saved = if has_teb { win32_rt_base.tls_get_last_error() } else { 0u32 }
+    NtdllBHost.debug_log(component, mask, text)
+    if has_teb {
+        win32_rt_base.tls_set_last_error(saved)
+    }
+}
+
+priv fn dbg_print_core(
+    mut st: NtdllBState,
+    prefix: u64,
+    has_prefix: bool,
+    component: u32,
+    level: u32,
+    fmt: u64,
+    va: VaCursor,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let mask = dbg_importance(level)
+    if (mask & dbg_filter(st, component)) == 0u32 {
+        return STATUS_SUCCESS
+    }
+    if (has_prefix && prefix == 0u64) || fmt == 0u64 {
+        return STATUS_INVALID_PARAMETER
+    }
+    let scratch = state_heap_alloc(mut st, DBG_PAYLOAD_LIMIT, true)
+    if scratch == 0u64 { return STATUS_INVALID_PARAMETER }
+    let start: u64 = 0u64
+    if has_prefix {
+        start = ct_strnlen(prefix, DBG_PAYLOAD_LIMIT)
+        if start > 0u64 {
+            port_guest_mem.GuestMemSys.copy(scratch, prefix, start)
+        }
+    }
+    let rem = DBG_PAYLOAD_LIMIT - start
+    let .Some(written) = cf_debug_buffer(scratch + start, rem, fmt, va) else {
+        let _ = state_heap_free(mut st, scratch)
+        return STATUS_INVALID_PARAMETER
+    }
+    let total = start + written
+    let raw = make_zero_vec(total)
+    if total > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(scratch, mut raw, total)
+    }
+    let _ = state_heap_free(mut st, scratch)
+    dbg_emit_bytes(component, mask, raw)
+    STATUS_SUCCESS
+}
+
+pub fn v_dbg_print_ex_with_prefix(
+    mut st: NtdllBState,
+    prefix: u64,
+    component: u32,
+    level: u32,
+    fmt: u64,
+    va_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    dbg_print_core(mut st, prefix, true, component, level, fmt, VaCursor.from_guest(va_ptr))
+}
+
+pub fn v_dbg_print_ex(
+    mut st: NtdllBState,
+    component: u32,
+    level: u32,
+    fmt: u64,
+    va_ptr: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    dbg_print_core(mut st, 0u64, false, component, level, fmt, VaCursor.from_guest(va_ptr))
+}
+
+pub fn dbg_print(
+    mut st: NtdllBState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    dbg_print_core(mut st, 0u64, false, 0u32, 0u32, a.rcx, VaCursor.from_win64(a, 1u64))
+}
+
+pub fn dbg_print_ex(
+    mut st: NtdllBState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    dbg_print_core(mut st, 0u64, false, a.u32(0u64), a.u32(1u64), a.r8, VaCursor.from_win64(a, 3u64))
+}
+
+priv fn dbg_push_elapsed(mut out: std.bytes.Bytes, ticks: i64) {
+    let clamped: u64 = if ticks > 0i64 { ticks.cast_unsigned() } else { 0u64 }
+    let total_ms = clamped / 10000u64
+    let ms = total_ms % 1000u64
+    let total_s = total_ms / 1000u64
+    let sec = total_s % 60u64
+    let total_m = total_s / 60u64
+    let min = total_m % 60u64
+    let total_h = total_m / 60u64
+    let hour = total_h % 24u64
+    let day = total_h / 24u64
+    out.push_u64(day)
+    out.push_byte(' ')
+    push_u64_padded(mut out, hour, 2u64)
+    out.push_byte(':')
+    push_u64_padded(mut out, min, 2u64)
+    out.push_byte(':')
+    push_u64_padded(mut out, sec, 2u64)
+    out.push_byte('.')
+    push_u64_padded(mut out, ms, 3u64)
+}
+
+pub fn rtl_debug_print_times(
+    st: NtdllBState,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let times = match NtdllBHost.get_process_times() {
+        .Ok(t) => t
+        .Err(e) => return e
+    }
+    let elapsed = if times.now_time >= times.creation_time {
+        times.now_time - times.creation_time
+    } else {
+        0i64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Elapsed Time: ")
+    dbg_push_elapsed(mut out, elapsed)
+    out.push_str("; Kernel Time: ")
+    dbg_push_elapsed(mut out, times.kernel_time)
+    out.push_str("; User Time: ")
+    dbg_push_elapsed(mut out, times.user_time)
+    let raw = std.bytes.Bytes.into_vec(move out)
+    if (dbg_importance(0u32) & dbg_filter(st, 0u32)) == 0u32 {
+        return STATUS_SUCCESS
+    }
+    dbg_emit_bytes(0u32, 1u32, raw)
+    STATUS_SUCCESS
+}

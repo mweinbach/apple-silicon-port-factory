@@ -1,0 +1,742 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// NTDLL integer-only formatted I/O (`20` exports + `cf_debug_buffer` for `debug_print`).
+// Ported from crates/win32-rt/src/ntdll/crt_format.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/{printf.c,printf.h,string.c} and tests/string.c.
+// Copyright 1999, 2000, 2009 Alexandre Julliard
+// Copyright 2000 Jon Griffiths
+// Copyright 2003 Thomas Mertes
+
+namespace win32_ntdll_b
+
+priv const CF_INT_MAX: u64 = 0x7FFF_FFFFu64
+
+@derive(Copy, Default, Eq, Show)
+priv struct CfCursor {
+    ptr: u64 = 0u64
+    wide: bool = false
+}
+
+priv fn cf_cur_at(c: CfCursor, offset: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if c.wide {
+        let u = rd_u16_raw(c.ptr + offset * 2u64)
+        if u <= 0xFFu16 { u.to_u8() } else { 0xFFu8 }
+    } else {
+        rd_u8_raw(c.ptr + offset)
+    }
+}
+
+priv fn cf_cur_pop(mut c: CfCursor) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let ch = cf_cur_at(c, 0u64)
+    if ch != 0u8 {
+        c.ptr += if c.wide { 2u64 } else { 1u64 }
+    }
+    ch
+}
+
+priv fn cf_cur_take(mut c: CfCursor, want: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if cf_cur_at(c, 0u64) != want { return false }
+    c.ptr += if c.wide { 2u64 } else { 1u64 }
+    true
+}
+
+priv fn cf_cur_decimal(mut c: CfCursor) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let n: u64 = 0u64
+    while ascii_is_digit(cf_cur_at(c, 0u64)) {
+        n = n * 10u64 + (cf_cur_pop(mut c) - '0').to_u64()
+        if n > CF_INT_MAX { return .None }
+    }
+    .Some(n)
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CfSpec {
+    left: bool = false
+    zero: bool = false
+    alternate: bool = false
+    sign: u8 = 0u8 // 0 = none, '+' or ' '
+    width: u64 = 0u64
+    has_prec: bool = false
+    prec: u64 = 0u64
+    short: bool = false
+    int64: bool = false
+    wide: bool = false
+}
+
+priv fn cf_is_int_code(b: u8) -> bool {
+    b == 'd' || b == 'i' || b == 'o' || b == 'u' || b == 'x' || b == 'X'
+}
+
+priv fn cf_parse_spec(
+    mut fmt: CfCursor,
+    mut args: VaCursor,
+) -> Option<CfSpec> needs { port_guest_mem.GuestMemSys } {
+    let spec = CfSpec {}
+    while true {
+        let ch = cf_cur_at(fmt, 0u64)
+        if ch == '+' { spec.sign = '+' }
+        else if ch == ' ' { if spec.sign == 0u8 { spec.sign = ' ' } }
+        else if ch == '-' { spec.left = true }
+        else if ch == '#' { spec.alternate = true }
+        else if ch == '0' { spec.zero = true }
+        else { break }
+        let _ = cf_cur_pop(mut fmt)
+    }
+    if cf_cur_take(mut fmt, '*') {
+        let .Some(raw) = args.next_u64() else { return .None }
+        let w = low_u32(raw).cast_signed()
+        if w == -0x7FFF_FFFFi32 - 1i32 { return .None }
+        if w < 0i32 {
+            spec.left = true
+            spec.width = (-w).cast_unsigned().to_u64()
+        } else {
+            spec.width = w.cast_unsigned().to_u64()
+        }
+    } else {
+        let .Some(w) = cf_cur_decimal(mut fmt) else { return .None }
+        spec.width = w
+    }
+    if cf_cur_take(mut fmt, '.') {
+        if cf_cur_take(mut fmt, '*') {
+            let .Some(raw) = args.next_u64() else { return .None }
+            let p = low_u32(raw).cast_signed()
+            if p >= 0i32 {
+                spec.has_prec = true
+                spec.prec = p.cast_unsigned().to_u64()
+            }
+        } else {
+            let .Some(p) = cf_cur_decimal(mut fmt) else { return .None }
+            spec.has_prec = true
+            spec.prec = p
+        }
+    }
+    while true {
+        let c0 = cf_cur_at(fmt, 0u64)
+        let c1 = cf_cur_at(fmt, 1u64)
+        let c2 = cf_cur_at(fmt, 2u64)
+        if c0 == 'l' && c1 == 'l' {
+            spec.int64 = true
+            let _ = cf_cur_pop(mut fmt)
+        } else if c0 == 'l' || c0 == 'w' {
+            spec.wide = true
+        } else if c0 == 'L' || c0 == 'F' {
+            // ignored
+        } else if c0 == 'h' {
+            spec.short = true
+        } else if c0 == 'j' {
+            spec.int64 = true
+        } else if c0 == 'I' && c1 == '6' && c2 == '4' {
+            spec.int64 = true
+            let _ = cf_cur_pop(mut fmt)
+            let _ = cf_cur_pop(mut fmt)
+        } else if c0 == 'I' && c1 == '3' && c2 == '2' {
+            let _ = cf_cur_pop(mut fmt)
+            let _ = cf_cur_pop(mut fmt)
+        } else if (c0 == 'I' || c0 == 'z' || c0 == 't') && cf_is_int_code(c1) {
+            spec.int64 = true
+        } else if c0 == 'I' && c1 != 0u8 && !ascii_is_digit(c1) {
+            // ignored
+        } else {
+            break
+        }
+        let _ = cf_cur_pop(mut fmt)
+    }
+    .Some(spec)
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CfOut {
+    dst: u64 = 0u64
+    limit: u64 = 0u64
+    used: u64 = 0u64
+    wide: bool = false
+}
+
+priv fn cf_out_write_unit(out: CfOut, idx: u64, u: u16) needs { port_guest_mem.GuestMemSys } {
+    if out.dst == 0u64 { return }
+    if out.wide {
+        wr_u16_raw(out.dst + idx * 2u64, u)
+    } else {
+        wr_u8_raw(out.dst + idx, low_u8(u.to_u64()))
+    }
+}
+
+priv fn cf_out_native(mut out: CfOut, src: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = min_u64(len, out.limit - out.used)
+    let stride = if out.wide { 2u64 } else { 1u64 }
+    if n != 0u64 && out.dst != 0u64 {
+        port_guest_mem.GuestMemSys.move_bytes(out.dst + out.used * stride, src, n * stride)
+    }
+    out.used += n
+    n == len
+}
+
+priv fn cf_out_ascii(mut out: CfOut, bytes: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let len = bytes.len()
+    let n = min_u64(len, out.limit - out.used)
+    if n != 0u64 && out.dst != 0u64 {
+        for i in 0u64..n {
+            cf_out_write_unit(out, out.used + i, bytes[i].to_u16())
+        }
+    }
+    out.used += n
+    n == len
+}
+
+priv fn cf_out_pad(mut out: CfOut, len: u64, ch: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = min_u64(len, out.limit - out.used)
+    if n != 0u64 && out.dst != 0u64 {
+        let u = ch.to_u16()
+        for i in 0u64..n {
+            cf_out_write_unit(out, out.used + i, u)
+        }
+    }
+    out.used += n
+    n == len
+}
+
+priv fn cf_out_text(
+    mut out: CfOut,
+    src: u64,
+    src_wide: bool,
+    len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if src_wide == out.wide {
+        return cf_out_native(mut out, src, len)
+    }
+    if len == 0u64 { return true }
+    if len > 0xFFFF_FFFFu64 { return false }
+    if src_wide {
+        let .Some(b64) = checked_mul64(len, 2u64) else { return false }
+        if b64 > 0xFFFF_FFFFu64 { return false }
+        let bytes = b64.to_u32()
+        let (_, needed32) = cp_to_utf8(0u64, 0u32, src, bytes, false)
+        if NtdllBHost.nls_has_custom_codec(false) {
+            let units = read_wide_units_raw(src, len)
+            if NtdllBHost.nls_encode(false, false, units, 0u64, true) is .Some(r) {
+                needed32 = r.total_bytes.to_u32()
+            }
+        }
+        let needed = needed32.to_u64()
+        let n = min_u64(needed, out.limit - out.used)
+        if n != 0u64 && out.dst != 0u64 {
+            let _ = rtl_unicode_to_multi_byte_n(out.dst + out.used, n.to_u32(), 0u64, src, bytes)
+        }
+        out.used += n
+        n == needed
+    } else {
+        let bytes = len.to_u32()
+        let (_, needed32) = cp_to_utf16(0u64, 0u32, src, bytes)
+        if NtdllBHost.nls_has_custom_codec(false) {
+            let raw = make_zero_vec(len)
+            port_guest_mem.GuestMemSys.read_into(src, mut raw, len)
+            if NtdllBHost.nls_decode(false, raw, 0u64, true) is .Some(r) {
+                needed32 = (r.total_units * 2u64).to_u32()
+            }
+        }
+        let needed = needed32.to_u64() / 2u64
+        let n = min_u64(needed, out.limit - out.used)
+        if n != 0u64 && out.dst != 0u64 {
+            let _ = rtl_multi_byte_to_unicode_n(out.dst + out.used * 2u64, (n * 2u64).to_u32(), 0u64, src, bytes)
+        }
+        out.used += n
+        n == needed
+    }
+}
+
+priv fn cf_out_padded_text(
+    mut out: CfOut,
+    spec: CfSpec,
+    src: u64,
+    src_wide: bool,
+    len: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let padding = sat_sub64(spec.width, len)
+    if !spec.left {
+        if !cf_out_pad(mut out, padding, if spec.zero { '0' } else { ' ' }) { return false }
+    }
+    if !cf_out_text(mut out, src, src_wide, len) { return false }
+    if spec.left {
+        if !cf_out_pad(mut out, padding, ' ') { return false }
+    }
+    true
+}
+
+priv fn cf_out_string(
+    mut out: CfOut,
+    spec: CfSpec,
+    code: u8,
+    value: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let inverted = code >= 'A' && code <= 'Z'
+    let wide = if out.wide {
+        !spec.short && (!inverted || spec.wide)
+    } else {
+        spec.wide || (inverted && !spec.short)
+    }
+    let max = if spec.has_prec { spec.prec } else { std.u64.MAX }
+    if code == 'c' || code == 'C' {
+        let len = min_u64(max, 1u64)
+        let padding = sat_sub64(spec.width, len)
+        if !spec.left {
+            if !cf_out_pad(mut out, padding, if spec.zero { '0' } else { ' ' }) { return false }
+        }
+        if len == 1u64 {
+            let u = low_u16(value)
+            let bytes: Vec<u8> = if wide {
+                if u < 0x80u16 {
+                    let v: Vec<u8> = []
+                    v.push(u.to_u8())
+                    move v
+                } else {
+                    let sc = [0u8; 4]
+                    let k = encode_utf8_scalar(u.to_u32(), mut sc)
+                    let v: Vec<u8> = []
+                    for i in 0u64..k { v.push(sc[i]) }
+                    move v
+                }
+            } else {
+                let v: Vec<u8> = []
+                v.push(low_u8(value))
+                move v
+            }
+            if out.wide && wide {
+                let n = min_u64(1u64, out.limit - out.used)
+                if n == 1u64 { cf_out_write_unit(out, out.used, u) }
+                out.used += n
+                if n != 1u64 { return false }
+            } else {
+                if !cf_out_ascii(mut out, bytes) { return false }
+            }
+        }
+        if spec.left {
+            if !cf_out_pad(mut out, padding, ' ') { return false }
+        }
+        return true
+    }
+    if value == 0u64 {
+        let null_str: Vec<u8> = ['(', 'n', 'u', 'l', 'l', ')']
+        let len = min_u64(max, 6u64)
+        let padding = sat_sub64(spec.width, len)
+        if !spec.left {
+            if !cf_out_pad(mut out, padding, if spec.zero { '0' } else { ' ' }) { return false }
+        }
+        if !cf_out_ascii(mut out, null_str.slice(0u64, len)) { return false }
+        if spec.left {
+            if !cf_out_pad(mut out, padding, ' ') { return false }
+        }
+        return true
+    }
+    let len = if wide { ct_wcsnlen(value, max) } else { ct_strnlen(value, max) }
+    cf_out_padded_text(mut out, spec, value, wide, len)
+}
+
+priv fn cf_out_counted(
+    mut out: CfOut,
+    spec: CfSpec,
+    value: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if value == 0u64 { return cf_out_string(mut out, spec, 's', 0u64) }
+    let bytes = rd_u16_raw(value).to_u64()
+    let cap = rd_u16_raw(value + 2u64).to_u64()
+    let src = rd_u64_raw(value + 8u64)
+    if src == 0u64 { return cf_out_string(mut out, spec, 's', 0u64) }
+    if bytes > cap || (spec.wide && (bytes & 1u64) != 0u64) { return false }
+    let units = if spec.wide { bytes / 2u64 } else { bytes }
+    let len = if spec.has_prec { min_u64(units, spec.prec) } else { units }
+    cf_out_padded_text(mut out, spec, src, spec.wide, len)
+}
+
+priv fn cf_out_number(
+    mut out: CfOut,
+    spec: CfSpec,
+    code: u8,
+    value: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let signed = code == 'd' || code == 'i'
+    let sign: u8 = if signed { spec.sign } else { 0u8 }
+    let mag: u64 = 0u64
+    if signed {
+        let v: i64 = if spec.int64 {
+            value.cast_signed()
+        } else if spec.short {
+            let u = low_u16(value)
+            if u >= 0x8000u16 { u.to_i64() - 65536i64 } else { u.to_i64() }
+        } else {
+            low_u32(value).cast_signed().to_i64()
+        }
+        if v < 0i64 {
+            sign = '-'
+            mag = wrap_sub64(0u64, v.cast_unsigned())
+        } else {
+            mag = v.cast_unsigned()
+        }
+    } else if spec.int64 || code == 'p' {
+        mag = value
+    } else if spec.short {
+        mag = low_u16(value).to_u64()
+    } else {
+        mag = low_u32(value).to_u64()
+    }
+    let base: u64 = if code == 'o' { 8u64 } else if code == 'x' || code == 'X' || code == 'p' { 16u64 } else { 10u64 }
+    let upper = code == 'X' || code == 'p'
+    let alt = spec.alternate && mag != 0u64
+    let buf: Vec<u8> = make_zero_vec(24u64)
+    for i in 0u64..24u64 { buf[i] = '0' }
+    let pos: u64 = 24u64
+    let tmp = mag
+    while tmp != 0u64 {
+        pos -= 1u64
+        let d = (tmp % base).to_u8()
+        buf[pos] = if d < 10u8 { '0' + d } else { (if upper { 'A' } else { 'a' }) + (d - 10u8) }
+        tmp /= base
+    }
+    if code == 'p' {
+        pos = 8u64
+        if alt {
+            pos = 6u64
+            buf[7u64] = 'X'
+        }
+        let max_len = if spec.has_prec { spec.prec } else { std.u64.MAX }
+        let len = min_u64(24u64 - pos, max_len)
+        let padding = sat_sub64(spec.width, len)
+        if !spec.left && !cf_out_pad(mut out, padding, ' ') { return false }
+        if !cf_out_ascii(mut out, buf.slice(pos, pos + len)) { return false }
+        if spec.left && !cf_out_pad(mut out, padding, ' ') { return false }
+        return true
+    }
+    let text_len = 24u64 - pos
+    let prec = if spec.has_prec { spec.prec } else { 1u64 }
+    if alt && base == 8u64 && text_len + 1u64 > prec {
+        prec = text_len + 1u64
+    }
+    let zeros = sat_sub64(prec, text_len)
+    let has_hex_prefix = alt && base == 16u64
+    let pref_len: u64 = if has_hex_prefix { 2u64 } else { 0u64 }
+    let sign_len: u64 = if sign != 0u8 { 1u64 } else { 0u64 }
+    let total_len = sign_len + pref_len + zeros + text_len
+    let padding = sat_sub64(spec.width, total_len)
+    if !spec.left && !spec.zero && !cf_out_pad(mut out, padding, ' ') { return false }
+    if sign != 0u8 && !cf_out_ascii(mut out, [sign]) { return false }
+    if has_hex_prefix {
+        let pfx: [u8; 2] = if upper { ['0', 'X'] } else { ['0', 'x'] }
+        if !cf_out_ascii(mut out, pfx) { return false }
+    }
+    if !spec.left && spec.zero && !cf_out_pad(mut out, padding, '0') { return false }
+    if !cf_out_pad(mut out, zeros, '0') { return false }
+    if text_len > 0u64 && !cf_out_ascii(mut out, buf.slice(pos, 24u64)) { return false }
+    if spec.left && !cf_out_pad(mut out, padding, ' ') { return false }
+    true
+}
+
+priv fn cf_format(
+    mut out: CfOut,
+    fmt_ptr: u64,
+    va: VaCursor,
+    debug_mode: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if fmt_ptr == 0u64 { return false }
+    let fmt = CfCursor { ptr: fmt_ptr, wide: out.wide }
+    let args = va
+    while (!debug_mode || out.used < out.limit) && cf_cur_at(fmt, 0u64) != 0u8 {
+        let start = fmt.ptr
+        let len: u64 = 0u64
+        while (!debug_mode || len < out.limit - out.used) {
+            let ch = cf_cur_at(fmt, 0u64)
+            if ch == '%' || ch == 0u8 { break }
+            let _ = cf_cur_pop(mut fmt)
+            len += 1u64
+        }
+        if !cf_out_native(mut out, start, len) { return false }
+        if (debug_mode && out.used == out.limit) || !cf_cur_take(mut fmt, '%') {
+            break
+        }
+        if cf_cur_take(mut fmt, '%') {
+            if !cf_out_ascii(mut out, ['%']) { return false }
+            continue
+        }
+        let .Some(spec) = cf_parse_spec(mut fmt, mut args) else { return false }
+        let directive = fmt.ptr
+        let code = cf_cur_pop(mut fmt)
+        if code == 0u8 { break }
+        if code == '$' { return false }
+        if debug_mode && code == 'Z' {
+            let .Some(v) = args.next_u64() else { return false }
+            if !cf_out_counted(mut out, spec, v) { return false }
+        } else if debug_mode && (code == 'f' || code == 'e' || code == 'E' || code == 'g' || code == 'G' || code == 'a' || code == 'A') {
+            return false
+        } else if code == 'c' || code == 'C' || code == 's' || code == 'S' {
+            let s2 = spec
+            if debug_mode {
+                let room = out.limit - out.used
+                let cap = if s2.left { room } else { max_u64(room, s2.width) }
+                let cur_p = if s2.has_prec { s2.prec } else { cap }
+                s2.has_prec = true
+                s2.prec = min_u64(cur_p, cap)
+            }
+            let .Some(v) = args.next_u64() else { return false }
+            if !cf_out_string(mut out, s2, code, v) { return false }
+        } else if cf_is_int_code(code) || code == 'p' {
+            let .Some(v) = args.next_u64() else { return false }
+            if !cf_out_number(mut out, spec, code, v) { return false }
+        } else if code == 'n' {
+            let .Some(dst) = args.next_u64() else { return false }
+            if dst == 0u64 { return false }
+            wr_u32_raw(dst, out.used.to_u32())
+        } else {
+            if !cf_out_native(mut out, directive, 1u64) { return false }
+        }
+    }
+    true
+}
+
+pub fn cf_debug_buffer(
+    dst: u64,
+    cap: u64,
+    fmt: u64,
+    va: VaCursor,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let out = CfOut { dst, limit: cap, used: 0u64, wide: false }
+    let ok = cf_format(mut out, fmt, va, true)
+    if out.used < out.limit && !ok { return .None }
+    .Some(out.used)
+}
+
+pub fn cf_render(
+    dst: u64,
+    size: u64,
+    count_opt: Option<u64>,
+    fmt: u64,
+    va: VaCursor,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let has_count = count_opt.is_some()
+    let count = count_opt ?? 0u64
+    if (dst == 0u64 && size != 0u64) || (has_count && size == 0u64) {
+        return -1i32
+    }
+    let limit = if dst == 0u64 {
+        CF_INT_MAX
+    } else {
+        let lim = if has_count { min_u64(size, count) } else { size }
+        min_u64(lim, CF_INT_MAX)
+    }
+    let out = CfOut { dst, limit, used: 0u64, wide }
+    let ok = cf_format(mut out, fmt, va, false)
+    if out.used < size {
+        cf_out_write_unit(out, out.used, 0u16)
+    } else if has_count {
+        cf_out_write_unit(out, 0u64, 0u16)
+        return -1i32
+    }
+    if ok { out.used.to_i32() } else { -1i32 }
+}
+
+// ---------------------------------------------------------------------------
+// sscanf
+// ---------------------------------------------------------------------------
+
+priv fn cf_is_space(c: u8) -> bool { (c >= 9u8 && c <= 13u8) || c == ' ' }
+
+priv fn cf_skip_space(mut c: CfCursor) needs { port_guest_mem.GuestMemSys } {
+    while cf_is_space(cf_cur_at(c, 0u64)) {
+        let _ = cf_cur_pop(mut c)
+    }
+}
+
+priv fn cf_scan_number(mut c: CfCursor, code: u8, init_width: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    cf_skip_space(mut c)
+    let width = init_width
+    let base: u32 = if code == 'p' || code == 'P' || code == 'x' || code == 'X' {
+        16u32
+    } else if code == 'o' {
+        8u32
+    } else if code == 'i' {
+        0u32
+    } else {
+        10u32
+    }
+    let neg = cf_cur_take(mut c, '-')
+    if neg || cf_cur_take(mut c, '+') {
+        width -= 1u64
+    }
+    let seen = false
+    if width != 0u64 && code != 'p' && code != 'P' && cf_cur_take(mut c, '0') {
+        width -= 1u64
+        seen = true
+        let next = cf_cur_at(c, 0u64)
+        if width != 0u64 && (base == 0u32 || base == 16u32) && (next == 'x' || next == 'X') {
+            let _ = cf_cur_pop(mut c)
+            width -= 1u64
+            base = 16u32
+            seen = false
+        } else if base == 0u32 {
+            base = 8u32
+        }
+    }
+    if base == 0u32 { base = 10u32 }
+    let value: u64 = 0u64
+    while width != 0u64 {
+        let .Some(d) = ascii_hex_digit(cf_cur_at(c, 0u64)) else { break }
+        if d >= base { break }
+        let _ = cf_cur_pop(mut c)
+        width -= 1u64
+        seen = true
+        value = wrap_add64(wrap_mul64(value, base.to_u64()), d.to_u64())
+    }
+    if !seen { return .None }
+    .Some(if neg { wrap_sub64(0u64, value) } else { value })
+}
+
+priv fn cf_scan_set(mut c: CfCursor) -> Option<Vec<bool>> needs { port_guest_mem.GuestMemSys } {
+    let invert = cf_cur_take(mut c, '^')
+    let set: Vec<bool> = Vec.with_capacity(256u64)
+    for _i in 0u64..256u64 { set.push(invert) }
+    let has_prev = false
+    let prev: u8 = 0u8
+    if cf_cur_take(mut c, ']') {
+        let rbr: u8 = ']'
+        set[rbr.to_u64()] = !invert
+        has_prev = true
+        prev = ']'
+    }
+    while true {
+        let ch = cf_cur_pop(mut c)
+        if ch == 0u8 { return .None }
+        if ch == ']' { return .Some(move set) }
+        let peek = cf_cur_at(c, 0u64)
+        if ch == '-' && has_prev && peek != 0u8 && peek != ']' {
+            let end = cf_cur_pop(mut c)
+            let lo = if prev < end { prev.to_u64() } else { end.to_u64() }
+            let hi = if prev < end { end.to_u64() } else { prev.to_u64() }
+            for k in lo..=hi {
+                set[k] = !invert
+            }
+            prev = end
+        } else {
+            set[ch.to_u64()] = !invert
+            has_prev = true
+            prev = ch
+        }
+    }
+    .None
+}
+
+pub fn cf_sscanf(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let src = a.rcx
+    let fmt_ptr = a.rdx
+    if src == 0u64 || fmt_ptr == 0u64 { return -1i32 }
+    let fmt = CfCursor { ptr: fmt_ptr, wide: false }
+    if cf_cur_at(fmt, 0u64) == 0u8 { return 0i32 }
+    let input = CfCursor { ptr: src, wide: false }
+    if cf_cur_at(input, 0u64) == 0u8 { return -1i32 }
+    let args = VaCursor.from_win64(a, 2u64)
+    let assigned: i32 = 0i32
+    while cf_cur_at(fmt, 0u64) != 0u8 {
+        let c = cf_cur_pop(mut fmt)
+        if cf_is_space(c) {
+            cf_skip_space(mut input)
+            continue
+        }
+        if c != '%' {
+            if !cf_cur_take(mut input, c) { break }
+            continue
+        }
+        let suppress = cf_cur_take(mut fmt, '*')
+        let .Some(w_raw) = cf_cur_decimal(mut fmt) else { break }
+        let h: u64 = 0u64
+        let is_long = false
+        let is_wide = false
+        let int64 = false
+        while true {
+            let c0 = cf_cur_at(fmt, 0u64)
+            let c1 = cf_cur_at(fmt, 1u64)
+            let c2 = cf_cur_at(fmt, 2u64)
+            if c0 == 'h' { h += 1u64 }
+            else if c0 == 'w' { is_wide = true }
+            else if c0 == 'l' {
+                is_long = true
+                if c1 == 'l' {
+                    int64 = true
+                    let _ = cf_cur_pop(mut fmt)
+                }
+            } else if c0 == 'I' {
+                if c1 == '6' && c2 == '4' {
+                    int64 = true
+                    let _ = cf_cur_pop(mut fmt)
+                    let _ = cf_cur_pop(mut fmt)
+                }
+            } else { break }
+            let _ = cf_cur_pop(mut fmt)
+        }
+        let code = cf_cur_pop(mut fmt)
+        if code == 0u8 { break }
+        let is_char = code == 'c' || code == 'C'
+        let width = if w_raw == 0u64 {
+            if is_char { 1u64 } else { std.u64.MAX }
+        } else { w_raw }
+        if cf_is_int_code(code) || code == 'p' || code == 'P' {
+            let .Some(val) = cf_scan_number(mut input, code, width) else { break }
+            if !suppress {
+                let .Some(dst) = args.next_u64() else { break }
+                if dst == 0u64 { break }
+                if int64 || code == 'p' || code == 'P' {
+                    wr_u64_raw(dst, val)
+                } else if h == 1u64 && !is_long {
+                    wr_u16_raw(dst, low_u16(val))
+                } else {
+                    wr_u32_raw(dst, low_u32(val))
+                }
+            }
+        } else if code == 'n' {
+            if !suppress {
+                let .Some(dst) = args.next_u64() else { break }
+                if dst == 0u64 { break }
+                wr_u32_raw(dst, low_u32(wrap_sub64(input.ptr, src)))
+            }
+            continue
+        } else if code == 's' || code == 'S' || is_char || code == '[' {
+            let has_set = code == '['
+            let set: Vec<bool> = []
+            if has_set {
+                let .Some(s) = cf_scan_set(mut fmt) else { break }
+                set = move s
+            } else if !is_char {
+                cf_skip_space(mut input)
+            }
+            let dst: u64 = 0u64
+            if !suppress {
+                let .Some(p) = args.next_u64() else { break }
+                if p == 0u64 { break }
+                dst = p
+            }
+            let wide_out = !has_set && (is_wide || is_long || (h == 0u64 && code >= 'A' && code <= 'Z'))
+            let len: u64 = 0u64
+            while len < width {
+                let ch = cf_cur_at(input, 0u64)
+                if ch == 0u8 { break }
+                let accept = if has_set { set[ch.to_u64()] } else { is_char || !cf_is_space(ch) }
+                if !accept { break }
+                if !suppress {
+                    if wide_out {
+                        let wch: u16 = if ch >= 0x80u8 { 0xFF00u16 | ch.to_u16() } else { ch.to_u16() }
+                        wr_u16_raw(dst + len * 2u64, wch)
+                    } else {
+                        wr_u8_raw(dst + len, ch)
+                    }
+                }
+                let _ = cf_cur_pop(mut input)
+                len += 1u64
+            }
+            if !suppress && !is_char && (len != 0u64 || has_set) {
+                if wide_out { wr_u16_raw(dst + len * 2u64, 0u16) } else { wr_u8_raw(dst + len, 0u8) }
+            }
+            if len == 0u64 { break }
+        } else {
+            cf_skip_space(mut input)
+            if !cf_cur_take(mut input, code) { break }
+            continue
+        }
+        if !suppress { assigned += 1i32 }
+    }
+    assigned
+}

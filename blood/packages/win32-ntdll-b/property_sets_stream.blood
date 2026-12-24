@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// MS-OLEPS property-set stream envelope/section parser & serializer, handle
+// table slot checkout (explicit commit/abort), and single-block
+// `INDIRECTPROPERTY` list builder for `win32_ntdll_b`.
+// Ported from crates/win32-rt/src/ntdll/property_sets.rs.
+
+namespace win32_ntdll_b
+
+pub struct PsSectionData {
+    pub fmtid: Guid16
+    pub codepage: u16
+    pub locale_id: Option<u32>
+    pub dictionary: Map<u32, Vec<u16>>
+    pub properties: Map<u32, Vec<u8>>
+}
+
+pub fn ps_section_new(fmtid: Guid16, codepage: u16, locale_id: Option<u32>) -> PsSectionData {
+    PsSectionData {
+        fmtid: fmtid
+        codepage: codepage
+        locale_id: locale_id
+        dictionary: Map.new()
+        properties: Map.new()
+    }
+}
+
+pub fn ps_sorted_u32_keys(keys: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(keys.len())
+    for k in keys { out.push(k) }
+    out.sort()
+    out
+}
+
+pub fn ps_section_clone(sec: PsSectionData) -> PsSectionData {
+    let dict: Map<u32, Vec<u16>> = Map.new()
+    for k in sec.dictionary.keys_view() {
+        if sec.dictionary.get_cloned(k) is .Some(v) {
+            dict.insert(k, move v)
+        }
+    }
+    let props: Map<u32, Vec<u8>> = Map.new()
+    for k in sec.properties.keys_view() {
+        if sec.properties.get_cloned(k) is .Some(v) {
+            props.insert(k, move v)
+        }
+    }
+    PsSectionData {
+        fmtid: sec.fmtid
+        codepage: sec.codepage
+        locale_id: sec.locale_id
+        dictionary: move dict
+        properties: move props
+    }
+}
+
+pub fn ps_section_find_name_ci(sec: PsSectionData, name: [u16]) -> Option<u32> needs { NtdllBHost } {
+    let keys = ps_sorted_u32_keys(sec.dictionary.keys_view())
+    for pid in keys {
+        if sec.dictionary.get_view(pid) is .Some(existing) {
+            if ps_names_equal_ci(existing.view_of(), name) {
+                return .Some(pid)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ps_section_allocate_pid(sec: PsSectionData, first: u32) -> Result<u32, i32> {
+    let cand = if first > PS_PID_FIRST_USABLE { first } else { PS_PID_FIRST_USABLE }
+    while cand < PS_PID_MIN_READONLY {
+        if !sec.properties.contains(cand) && !sec.dictionary.contains(cand) {
+            return .Ok(cand)
+        }
+        cand += 1u32
+    }
+    .Err(STATUS_INSUFFICIENT_RESOURCES)
+}
+
+pub struct PsRawSection {
+    pub fmtid: Guid16
+    pub bytes: Vec<u8>
+}
+
+pub fn ps_raw_section_clone(r: PsRawSection) -> PsRawSection {
+    let b: Vec<u8> = Vec.with_capacity(r.bytes.len())
+    extend_bytes(mut b, r.bytes)
+    PsRawSection { fmtid: r.fmtid, bytes: move b }
+}
+
+pub struct PsParsedStream {
+    pub os_version: u32
+    pub clsid: Guid16
+    pub sections: Vec<PsRawSection>
+}
+
+priv fn ps_u16_at(b: [u8], off: u64) -> Result<u16, i32> {
+    if off > b.len() || b.len() - off < 2u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    .Ok(buf_rd_u16(b, off))
+}
+
+priv fn ps_u32_at(b: [u8], off: u64) -> Result<u32, i32> {
+    if off > b.len() || b.len() - off < 4u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    .Ok(buf_rd_u32(b, off))
+}
+
+priv fn ps_guid_at(b: [u8], off: u64) -> Result<Guid16, i32> {
+    if off > b.len() || b.len() - off < 16u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    .Ok(Guid16 { lo: buf_rd_u64(b, off), hi: buf_rd_u64(b, off + 8u64) })
+}
+
+pub fn ps_parse_stream_envelope(bytes: [u8]) -> Result<PsParsedStream, i32> {
+    if bytes.len() < PS_HEADER_SIZE || bytes.len() > PS_CBMAXPROPSETSTREAM {
+        return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+    }
+    let byte_order = match ps_u16_at(bytes, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let format = match ps_u16_at(bytes, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if byte_order != PS_PROPSET_BYTEORDER || format > 1u16 {
+        return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+    }
+    let os_version = match ps_u32_at(bytes, 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let clsid = match ps_guid_at(bytes, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let count = match ps_u32_at(bytes, 24u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    if count == 0u64 || count > 2u64 {
+        return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+    }
+    let table_end = PS_HEADER_SIZE + count * PS_FORMAT_OFFSET_SIZE
+    if table_end > bytes.len() {
+        return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+    }
+    let sections: Vec<PsRawSection> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let entry_off = PS_HEADER_SIZE + i * PS_FORMAT_OFFSET_SIZE
+        let fmtid = match ps_guid_at(bytes, entry_off) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let sec_off = match ps_u32_at(bytes, entry_off + 16u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        if sec_off < table_end || (sec_off & 3u64) != 0u64 || sec_off + 8u64 > bytes.len() {
+            return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+        }
+        let cb_section = match ps_u32_at(bytes, sec_off) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        let .Some(sec_end) = checked_add64(sec_off, cb_section) else {
+            return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+        }
+        if cb_section < 8u64 || sec_end > bytes.len() {
+            return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+        }
+        let raw: Vec<u8> = Vec.with_capacity(cb_section)
+        for j in sec_off..sec_end { raw.push(bytes[j]) }
+        sections.push(PsRawSection { fmtid: fmtid, bytes: move raw })
+    }
+    .Ok(PsParsedStream { os_version: os_version, clsid: clsid, sections: move sections })
+}
+
+priv fn ps_slice_end(sorted_offsets: [u64], off: u64, total: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = sorted_offsets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if sorted_offsets[mid] <= off {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < sorted_offsets.len() { sorted_offsets[lo] } else { total }
+}
+
+priv fn ps_copy_slice(src: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(sat_sub64(end, start))
+    for i in start..end { out.push(src[i]) }
+    out
+}
+
+pub fn ps_parse_section(fmtid: Guid16, sec: [u8]) -> Result<PsSectionData, i32> needs { NtdllBHost } {
+    if sec.len() < 8u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let cb_section = match ps_u32_at(sec, 0u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    if cb_section != sec.len() { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let count = match ps_u32_at(sec, 4u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    let prod = match ps_product(count, 8u64) { .Ok(v) => v, .Err(_) => return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    let .Some(table_end) = checked_add64(8u64, prod) else { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+    if table_end > sec.len() { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+
+    let pids: Vec<u32> = Vec.with_capacity(count)
+    let offs: Vec<u64> = Vec.with_capacity(count)
+    let all_offs: Vec<u64> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let pid = match ps_u32_at(sec, 8u64 + i * 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let off = match ps_u32_at(sec, 12u64 + i * 8u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        if off < table_end || off >= sec.len() || (off & 3u64) != 0u64 {
+            return .Err(STATUS_INTERNAL_DB_CORRUPTION)
+        }
+        pids.push(pid)
+        offs.push(off)
+        all_offs.push(off)
+    }
+    all_offs.sort()
+    let sorted_offs: Vec<u64> = []
+    for o in all_offs {
+        if sorted_offs.is_empty() || sorted_offs[sorted_offs.len() - 1u64] != o {
+            sorted_offs.push(o)
+        }
+    }
+
+    let codepage = low_u16(NtdllBHost.get_acp().to_u64())
+    if codepage == 0u16 { codepage = PS_CP_WINUNICODE }
+    for i in 0u64..count {
+        if pids[i] == PS_PID_CODEPAGE {
+            let off = offs[i]
+            let end = ps_slice_end(sorted_offs, off, sec.len())
+            if end - off < 6u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+            let vt = match ps_u32_at(sec, off) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if vt != PS_VT_I2.to_u32() { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+            codepage = match ps_u16_at(sec, off + 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        }
+    }
+
+    let data = ps_section_new(fmtid, codepage, .None)
+    for i in 0u64..count {
+        let pid = pids[i]
+        let off = offs[i]
+        let end = ps_slice_end(sorted_offs, off, sec.len())
+        let clen = end - off
+        if pid == PS_PID_CODEPAGE {
+            continue
+        } else if pid == PS_PID_DICTIONARY {
+            if clen < 4u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+            let dict_count = match ps_u32_at(sec, off) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            let cur: u64 = 4u64
+            for _j in 0u64..dict_count {
+                if cur + 8u64 > clen { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                let entry_pid = match ps_u32_at(sec, off + cur) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let cch = match ps_u32_at(sec, off + cur + 4u64) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+                cur += 8u64
+                if cch == 0u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                let byte_len = if codepage == PS_CP_WINUNICODE {
+                    match ps_product(cch, 2u64) { .Ok(v) => v, .Err(_) => return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                } else {
+                    cch
+                }
+                if byte_len > clen - cur { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                let raw = ps_copy_slice(sec, off + cur, off + cur + byte_len)
+                let units = match ps_to_wide(codepage.to_u32(), raw) { .Ok(u) => move u, .Err(e) => return .Err(e) }
+                let .Some(last) = (try units.pop()).ok() else { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                if last != 0u16 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                for u in units {
+                    if u == 0u16 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                }
+                if ps_is_valid_user_pid(entry_pid) && !units.is_empty() && units.len() <= PS_CCH_MAXPROPNAME {
+                    data.dictionary.insert(entry_pid, move units)
+                }
+                cur += byte_len
+                if codepage == PS_CP_WINUNICODE {
+                    let .Some(c3) = checked_add64(cur, 3u64) else { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+                    cur = c3 & not64(3u64)
+                }
+            }
+        } else if pid == PS_PID_LOCALE {
+            if clen < 8u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+            let vt = match ps_u32_at(sec, off) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if vt != PS_VT_UI4.to_u32() { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+            let loc = match ps_u32_at(sec, off + 4u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            data.locale_id = .Some(loc)
+        } else if ps_is_valid_user_pid(pid) {
+            if clen < 4u64 { return .Err(STATUS_INTERNAL_DB_CORRUPTION) }
+            data.properties.insert(pid, ps_copy_slice(sec, off, end))
+        }
+    }
+    .Ok(move data)
+}
+
+pub fn ps_serialize_section(sec: PsSectionData) -> Result<Vec<u8>, i32> needs { NtdllBHost } {
+    let item_pids: Vec<u32> = []
+    let item_data: Vec<Vec<u8>> = []
+
+    if sec.dictionary.len() > 0u64 {
+        let dict_keys = ps_sorted_u32_keys(sec.dictionary.keys_view())
+        let dict: Vec<u8> = []
+        push_u32_le(mut dict, low_u32(dict_keys.len()))
+        for pid in dict_keys {
+            if sec.dictionary.get_view(pid) is .Some(name) {
+                let with_nul: Vec<u16> = Vec.with_capacity(name.len() + 1u64)
+                extend_u16(mut with_nul, name.view_of())
+                with_nul.push(0u16)
+                let encoded = match ps_from_wide(sec.codepage.to_u32(), with_nul) {
+                    .Ok(b) => move b
+                    .Err(e) => return .Err(e)
+                }
+                let cch = if sec.codepage == PS_CP_WINUNICODE { low_u32(with_nul.len()) } else { low_u32(encoded.len()) }
+                push_u32_le(mut dict, pid)
+                push_u32_le(mut dict, cch)
+                if ps_append_bytes(mut dict, encoded) is .Err(e) { return .Err(e) }
+                if sec.codepage == PS_CP_WINUNICODE {
+                    if ps_pad4(mut dict) is .Err(e) { return .Err(e) }
+                }
+            }
+        }
+        if ps_pad4(mut dict) is .Err(e) { return .Err(e) }
+        item_pids.push(PS_PID_DICTIONARY)
+        item_data.push(move dict)
+    }
+
+    let cp_bytes: Vec<u8> = []
+    push_u32_le(mut cp_bytes, PS_VT_I2.to_u32())
+    push_u16_le(mut cp_bytes, sec.codepage)
+    cp_bytes.push(0u8)
+    cp_bytes.push(0u8)
+    item_pids.push(PS_PID_CODEPAGE)
+    item_data.push(move cp_bytes)
+
+    if sec.locale_id is .Some(locale) {
+        let loc_bytes: Vec<u8> = []
+        push_u32_le(mut loc_bytes, PS_VT_UI4.to_u32())
+        push_u32_le(mut loc_bytes, locale)
+        item_pids.push(PS_PID_LOCALE)
+        item_data.push(move loc_bytes)
+    }
+
+    let prop_keys = ps_sorted_u32_keys(sec.properties.keys_view())
+    for pid in prop_keys {
+        if sec.properties.get_view(pid) is .Some(raw) {
+            let padded: Vec<u8> = Vec.with_capacity(raw.len() + 3u64)
+            extend_bytes(mut padded, raw.view_of())
+            if ps_pad4(mut padded) is .Err(e) { return .Err(e) }
+            item_pids.push(pid)
+            item_data.push(move padded)
+        }
+    }
+
+    let table_size = 8u64 + item_pids.len() * 8u64
+    let body_offset = table_size
+    let header: Vec<u8> = Vec.with_capacity(table_size)
+    push_u32_le(mut header, 0u32)
+    push_u32_le(mut header, low_u32(item_pids.len()))
+    let body: Vec<u8> = []
+    for i in 0u64..item_pids.len() {
+        push_u32_le(mut header, item_pids[i])
+        push_u32_le(mut header, low_u32(body_offset))
+        let dlen = item_data[i].len()
+        if ps_append_bytes(mut body, item_data[i]) is .Err(e) { return .Err(e) }
+        body_offset += dlen
+    }
+    let total = header.len() + body.len()
+    if total > PS_CBMAXPROPSETSTREAM { return .Err(STATUS_BUFFER_OVERFLOW) }
+    buf_wr_u32(mut header, 0u64, low_u32(total))
+    if ps_append_bytes(mut header, body) is .Err(e) { return .Err(e) }
+    .Ok(move header)
+}
+
+pub fn ps_serialize_envelope(
+    os_version: u32,
+    clsid: Guid16,
+    sections: [PsRawSection],
+) -> Result<Vec<u8>, i32> {
+    if sections.is_empty() || sections.len() > 2u64 {
+        return .Err(STATUS_INVALID_PARAMETER)
+    }
+    let table_end = PS_HEADER_SIZE + sections.len() * PS_FORMAT_OFFSET_SIZE
+    let out: Vec<u8> = Vec.with_capacity(table_end)
+    push_u16_le(mut out, PS_PROPSET_BYTEORDER)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, os_version)
+    push_u64_le(mut out, clsid.lo)
+    push_u64_le(mut out, clsid.hi)
+    push_u32_le(mut out, low_u32(sections.len()))
+    let cur_offset = table_end
+    for i in 0u64..sections.len() {
+        push_u64_le(mut out, sections[i].fmtid.lo)
+        push_u64_le(mut out, sections[i].fmtid.hi)
+        push_u32_le(mut out, low_u32(cur_offset))
+        let .Some(next) = checked_add64(cur_offset, sections[i].bytes.len()) else {
+            return .Err(STATUS_BUFFER_OVERFLOW)
+        }
+        cur_offset = next
+    }
+    for i in 0u64..sections.len() {
+        if ps_append_bytes(mut out, sections[i].bytes) is .Err(e) { return .Err(e) }
+    }
+    if out.len() > PS_CBMAXPROPSETSTREAM { return .Err(STATUS_BUFFER_OVERFLOW) }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Property set state & handle slot checkout (explicit commit/abort)
+// ---------------------------------------------------------------------------
+
+pub struct PropertySetState {
+    pub ms: u64
+    pub ma: u64
+    pub mapped_ptr: u64
+    pub writeable: bool
+    pub non_simple: bool
+    pub dirty: bool
+    pub os_version: u32
+    pub clsid: Guid16
+    pub section: PsSectionData
+    pub sibling_before: Option<PsRawSection>
+    pub sibling_after: Option<PsRawSection>
+}
+
+pub fn ps_state_clone(s: PropertySetState) -> PropertySetState {
+    let before: Option<PsRawSection> = match s.sibling_before {
+        .Some(r) => .Some(ps_raw_section_clone(r))
+        .None => .None
+    }
+    let after: Option<PsRawSection> = match s.sibling_after {
+        .Some(r) => .Some(ps_raw_section_clone(r))
+        .None => .None
+    }
+    PropertySetState {
+        ms: s.ms
+        ma: s.ma
+        mapped_ptr: s.mapped_ptr
+        writeable: s.writeable
+        non_simple: s.non_simple
+        dirty: s.dirty
+        os_version: s.os_version
+        clsid: s.clsid
+        section: ps_section_clone(s.section)
+        sibling_before: move before
+        sibling_after: move after
+    }
+}
+
+pub fn ps_state_serialize_full(s: PropertySetState) -> Result<Vec<u8>, i32> needs { NtdllBHost } {
+    let active_bytes = match ps_serialize_section(s.section) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let all: Vec<PsRawSection> = Vec.with_capacity(2u64)
+    if s.sibling_before is .Some(r) {
+        all.push(ps_raw_section_clone(r))
+    }
+    all.push(PsRawSection { fmtid: s.section.fmtid, bytes: move active_bytes })
+    if s.sibling_after is .Some(r) {
+        all.push(ps_raw_section_clone(r))
+    }
+    ps_serialize_envelope(s.os_version, s.clsid, all)
+}
+
+/// Slot stored in `NtdllBState.propsets`.
+pub struct PropertySetSlot {
+    pub busy: bool
+    pub state: Option<PropertySetState>
+}
+
+pub fn ps_reserve_id(mut st: NtdllBState) -> u64 {
+    loop {
+        let id = st.next_propset_id
+        let next = wrap_add64(id, 1u64)
+        st.next_propset_id = if next < PROPSET_HANDLE_BASE { PROPSET_HANDLE_BASE } else { next }
+        if !st.propsets.contains(id) {
+            st.propsets.insert(id, PropertySetSlot { busy: true, state: .None })
+            return id
+        }
+    }
+}
+
+pub fn ps_checkout_acquire(mut st: NtdllBState, np: u64) -> Result<PropertySetState, i32> {
+    if np == 0u64 { return .Err(STATUS_INVALID_HANDLE) }
+    let .Some(slot) = st.propsets.remove(np) else { return .Err(STATUS_INVALID_HANDLE) }
+    if slot.busy {
+        st.propsets.insert(np, move slot)
+        return .Err(STATUS_INVALID_HANDLE)
+    }
+    match std.mem.take(mut slot.state) {
+        .Some(inner) => {
+            let cloned = ps_state_clone(inner)
+            st.propsets.insert(np, PropertySetSlot { busy: true, state: .Some(move inner) })
+            .Ok(move cloned)
+        }
+        .None => {
+            st.propsets.insert(np, move slot)
+            .Err(STATUS_INVALID_HANDLE)
+        }
+    }
+}
+
+pub fn ps_checkout_commit(mut st: NtdllBState, np: u64, move new_state: PropertySetState) {
+    if st.propsets.contains(np) {
+        st.propsets.insert(np, PropertySetSlot { busy: false, state: .Some(move new_state) })
+    }
+}
+
+pub fn ps_checkout_abort(mut st: NtdllBState, np: u64) {
+    if st.propsets.remove(np) is .Some(slot) {
+        st.propsets.insert(np, PropertySetSlot { busy: false, state: move slot.state })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-block `INDIRECTPROPERTY` list helper
+// ---------------------------------------------------------------------------
+
+pub struct PsIndirectItem {
+    pub index: u32
+    pub name: Option<Vec<u16>>
+}
+
+pub fn ps_alloc_indirect_list(
+    mut st: NtdllBState,
+    items: [PsIndirectItem],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if items.is_empty() { return .Ok(0u64) }
+    let array_bytes = match ps_product(items.len() + 1u64, 16u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let string_bytes: u64 = 0u64
+    for i in 0u64..items.len() {
+        if items[i].name is .Some(units) {
+            let nb = match ps_product(units.len() + 1u64, 2u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let .Some(next) = checked_add64(string_bytes, nb) else { return .Err(STATUS_INSUFFICIENT_RESOURCES) }
+            string_bytes = next
+        }
+    }
+    let .Some(total) = checked_add64(array_bytes, string_bytes) else {
+        return .Err(STATUS_INSUFFICIENT_RESOURCES)
+    }
+    let raw = nt_heap_alloc(mut st, total, false)
+    if raw == 0u64 { return .Err(STATUS_NO_MEMORY) }
+    let str_cursor = raw + array_bytes
+    for i in 0u64..items.len() {
+        let name_ptr: u64 = match items[i].name {
+            .Some(units) => {
+                write_wide_units_z_raw(str_cursor, units)
+                let p = str_cursor
+                str_cursor += (units.len() + 1u64) * 2u64
+                p
+            }
+            .None => 0u64
+        }
+        let ent = raw + i * 16u64
+        wr_u32_raw(ent, items[i].index)
+        wr_u32_raw(ent + 4u64, 0u32)
+        wr_u64_raw(ent + 8u64, name_ptr)
+    }
+    let sent = raw + items.len() * 16u64
+    wr_u32_raw(sent, PS_MAXULONG)
+    wr_u32_raw(sent + 4u64, 0u32)
+    wr_u64_raw(sent + 8u64, 0u64)
+    .Ok(raw)
+}

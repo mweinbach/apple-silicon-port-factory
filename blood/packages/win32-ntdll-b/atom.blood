@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Private RTL atom tables with guest-visible Win64 layouts.
+// Ported from crates/win32-rt/src/ntdll/atom.rs (with embedded 48-byte
+// RTL_HANDLE_TABLE layout matching crates/win32-rt/src/ntdll/handle_table.rs,
+// Copyright 2004 Robert Shearman).
+// Adapted from Wine 12.0-rc2 dlls/ntdll/{atom,handletable}.c and include/winternl.h.
+// Copyright 1993, 1994, 1995, 2021 Alexandre Julliard, 2004-2005 Eric Pouech.
+
+namespace win32_ntdll_b
+
+priv const ATOM_SIGNATURE: u32 = 0x6D6F_7441u32
+priv const ATOM_FIRST_STRING: u16 = 0xC000u16
+priv const ATOM_LOCK_OFF: u64 = 8u64
+priv const ATOM_HANDLES_OFF: u64 = 48u64
+priv const ATOM_COUNT_OFF: u64 = 96u64
+priv const ATOM_BUCKETS_OFF: u64 = 104u64
+priv const ATOM_ENTRY_SIZE: u64 = 16u64
+
+// Embedded 48-byte Win64 RTL_HANDLE_TABLE offsets
+priv const HT_OFF_COUNT: u64 = 0u64
+priv const HT_OFF_STRIDE: u64 = 4u64
+priv const HT_OFF_FREE: u64 = 16u64
+priv const HT_OFF_FIRST: u64 = 24u64
+priv const HT_OFF_COMMITTED: u64 = 32u64
+priv const HT_OFF_END: u64 = 40u64
+
+priv fn atom_ht_init(ht: u64, count: u32, stride: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.zero(ht, 48u64)
+    wr_u32_raw(ht + HT_OFF_COUNT, count)
+    wr_u32_raw(ht + HT_OFF_STRIDE, stride)
+}
+
+priv fn atom_ht_contains(ht: u64, addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let first = rd_u64_raw(ht + HT_OFF_FIRST)
+    let stride = rd_u32_raw(ht + HT_OFF_STRIDE).to_u64()
+    let committed = rd_u64_raw(ht + HT_OFF_COMMITTED)
+    let end = rd_u64_raw(ht + HT_OFF_END)
+    first != 0u64
+        && stride >= 8u64
+        && addr >= first
+        && addr < committed
+        && addr < end
+        && ((addr - first) % stride) == 0u64
+}
+
+priv fn atom_ht_grow(mut st: NtdllBState, ht: u64) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let stride = rd_u32_raw(ht + HT_OFF_STRIDE).to_u64()
+    let max_count = rd_u32_raw(ht + HT_OFF_COUNT).to_u64()
+    if stride < 8u64 || (stride & 1u64) != 0u64 || max_count == 0u64 { return false }
+    let first = rd_u64_raw(ht + HT_OFF_FIRST)
+    let committed = rd_u64_raw(ht + HT_OFF_COMMITTED)
+    let end = rd_u64_raw(ht + HT_OFF_END)
+    if first == 0u64 {
+        let .Some(bytes) = checked_mul64(stride, max_count) else { return false }
+        let host_va = NtdllBHost.vm_reserve_rw(bytes)
+        if host_va != 0u64 {
+            first = host_va
+            committed = host_va
+            end = host_va + bytes
+            st.atom_handle_slabs.insert(host_va, 0u64)
+        } else {
+            let local_va = port_guest_mem.GuestMemSys.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, 0i32)
+            if local_va == 0u64 { return false }
+            first = local_va
+            committed = local_va
+            end = local_va + bytes
+            st.atom_handle_slabs.insert(local_va, bytes)
+        }
+        wr_u64_raw(ht + HT_OFF_FIRST, first)
+        wr_u64_raw(ht + HT_OFF_COMMITTED, committed)
+        wr_u64_raw(ht + HT_OFF_END, end)
+    }
+    let remaining = sat_sub64(end, committed) / stride
+    let batch = max_u64(4096u64 / stride, 1u64)
+    let count = min_u64(remaining, batch)
+    if count == 0u64 { return false }
+    let bytes = count * stride
+    let start = committed
+    let is_host = match st.atom_handle_slabs.get_view(first) {
+        .Some(sz) => sz == 0u64
+        .None => false
+    }
+    if is_host && !NtdllBHost.vm_commit_rw(start, bytes) {
+        return false
+    }
+    for i in 0u64..count {
+        let cur = start + i * stride
+        let next = if i + 1u64 == count { 0u64 } else { cur + stride }
+        wr_u64_raw(cur, next)
+    }
+    wr_u64_raw(ht + HT_OFF_FREE, start)
+    wr_u64_raw(ht + HT_OFF_COMMITTED, committed + bytes)
+    true
+}
+
+priv fn atom_ht_destroy(mut st: NtdllBState, ht: u64) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ht == 0u64 { return STATUS_INVALID_PARAMETER }
+    let first = rd_u64_raw(ht + HT_OFF_FIRST)
+    if first != 0u64 {
+        match st.atom_handle_slabs.remove(first) {
+            .Some(0u64) => {
+                if !NtdllBHost.vm_release(first) { return STATUS_INVALID_PARAMETER }
+            }
+            .Some(sz) => {
+                let _ = port_guest_mem.GuestMemSys.vm_free(first, sz)
+            }
+            .None => {
+                if !NtdllBHost.vm_release(first) { return STATUS_INVALID_PARAMETER }
+            }
+        }
+    }
+    port_guest_mem.GuestMemSys.zero(ht, 48u64)
+    STATUS_SUCCESS
+}
+
+priv fn atom_ht_alloc(mut st: NtdllBState, ht: u64) -> Option<(u64, u32)> needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if ht == 0u64 { return .None }
+    let free = rd_u64_raw(ht + HT_OFF_FREE)
+    if free == 0u64 {
+        if !atom_ht_grow(mut st, ht) { return .None }
+        free = rd_u64_raw(ht + HT_OFF_FREE)
+    }
+    if !atom_ht_contains(ht, free) { return .None }
+    let next = rd_u64_raw(free)
+    wr_u64_raw(ht + HT_OFF_FREE, next)
+    let first = rd_u64_raw(ht + HT_OFF_FIRST)
+    let stride = rd_u32_raw(ht + HT_OFF_STRIDE).to_u64()
+    .Some((free, ((free - first) / stride).to_u32()))
+}
+
+priv fn atom_ht_is_valid(ht: u64, handle: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ht == 0u64 || handle == 0u64 { return false }
+    atom_ht_contains(ht, handle) && (rd_u8_raw(handle) & 1u8) != 0u8
+}
+
+priv fn atom_ht_by_index(ht: u64, index: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if ht == 0u64 { return .None }
+    let count = rd_u32_raw(ht + HT_OFF_COUNT)
+    if index >= count { return .None }
+    let first = rd_u64_raw(ht + HT_OFF_FIRST)
+    let stride = rd_u32_raw(ht + HT_OFF_STRIDE).to_u64()
+    let .Some(addr) = checked_add64(first, index.to_u64() * stride) else { return .None }
+    if !atom_ht_is_valid(ht, addr) { return .None }
+    .Some(addr)
+}
+
+priv fn atom_ht_free(ht: u64, handle: u64) needs { port_guest_mem.GuestMemSys } {
+    if !atom_ht_is_valid(ht, handle) { return }
+    let stride = rd_u32_raw(ht + HT_OFF_STRIDE).to_u64()
+    let free = rd_u64_raw(ht + HT_OFF_FREE)
+    port_guest_mem.GuestMemSys.zero(handle, stride)
+    wr_u64_raw(handle, free)
+    wr_u64_raw(ht + HT_OFF_FREE, handle)
+}
+
+// Guest CS wrappers (delegate to NtdllBHost; fallback initializes 40-byte Win64 CS)
+priv fn atom_cs_init(cs: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if NtdllBHost.cs_init(cs, 0u32, 0u32) { return }
+    port_guest_mem.GuestMemSys.zero(cs, 40u64)
+    wr_u32_raw(cs + 8u64, 0xFFFF_FFFFu32)
+}
+
+priv fn atom_cs_enter(cs: u64) needs { NtdllBHost } {
+    let _ = NtdllBHost.cs_enter(cs)
+}
+
+priv fn atom_cs_leave(cs: u64) needs { NtdllBHost } {
+    let _ = NtdllBHost.cs_leave(cs)
+}
+
+priv fn atom_cs_delete(cs: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if NtdllBHost.cs_delete(cs) { return }
+    port_guest_mem.GuestMemSys.zero(cs, 40u64)
+}
+
+priv fn atom_valid(table: u64) -> bool needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if table == 0u64 { return false }
+    let .Some(b) = guest_read_bytes(table, 4u64) else { return false }
+    buf_rd_u32(b, 0u64) == ATOM_SIGNATURE
+}
+
+priv fn atom_bucket_ptr(table: u64, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let h: u32 = 0u32
+    for u in units {
+        let folded = upcase_unit(u)
+        h = wrap_add32(wrap_mul32(h, 65599u32), folded.to_u32())
+    }
+    let count = rd_u32_raw(table + ATOM_COUNT_OFF)
+    let idx = if count == 0u32 { 0u64 } else { (h % count).to_u64() }
+    table + ATOM_BUCKETS_OFF + idx * 8u64
+}
+
+priv fn atom_find_handle(table: u64, atom: u16) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if atom < ATOM_FIRST_STRING { return .None }
+    let index = (atom - ATOM_FIRST_STRING).to_u32()
+    let .Some(handle) = atom_ht_by_index(table + ATOM_HANDLES_OFF, index) else { return .None }
+    let entry = rd_u64_raw(handle + 8u64)
+    if entry == 0u64 { .None } else { .Some((handle, entry)) }
+}
+
+priv fn atom_integer(value: u16, result: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let atom = if value < ATOM_FIRST_STRING { value } else { 0u16 }
+    wr_u16_raw(result, atom)
+    if atom == 0u16 { STATUS_INVALID_PARAMETER } else { STATUS_SUCCESS }
+}
+
+pub fn rtl_create_atom_table(
+    mut st: NtdllBState,
+    size: u32,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if out == 0u64 { return STATUS_INVALID_PARAMETER }
+    if rd_u64_raw(out) != 0u64 {
+        return if size == 0u32 { STATUS_SUCCESS } else { STATUS_INVALID_PARAMETER }
+    }
+    let count = if size >= 4u32 && size <= 512u32 { size } else { 37u32 }
+    let table = nt_heap_alloc(mut st, ATOM_BUCKETS_OFF + count.to_u64() * 8u64, true)
+    if table == 0u64 { return STATUS_NO_MEMORY }
+    wr_u32_raw(table, ATOM_SIGNATURE)
+    wr_u32_raw(table + ATOM_COUNT_OFF, count)
+    atom_cs_init(table + ATOM_LOCK_OFF)
+    atom_ht_init(table + ATOM_HANDLES_OFF, 0x4000u32, 16u32)
+    wr_u64_raw(out, table)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_destroy_atom_table(
+    mut st: NtdllBState,
+    table: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let s1 = rtl_empty_atom_table(mut st, table, 1u8)
+    if s1 != STATUS_SUCCESS { return s1 }
+    let s2 = atom_ht_destroy(mut st, table + ATOM_HANDLES_OFF)
+    if s2 != STATUS_SUCCESS { return s2 }
+    atom_cs_delete(table + ATOM_LOCK_OFF)
+    wr_u32_raw(table, 0u32)
+    nt_heap_free(mut st, table)
+    STATUS_SUCCESS
+}
+
+priv fn atom_lookup_inner(
+    mut st: NtdllBState,
+    table: u64,
+    name: u64,
+    result: u64,
+    insert: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if result == 0u64 { return STATUS_INVALID_PARAMETER }
+    if name <= 0xFFFFu64 {
+        if name >= ATOM_FIRST_STRING.to_u64() { return STATUS_INVALID_PARAMETER }
+        return atom_integer(name.to_u16(), result)
+    }
+    let units = read_wide_units_z_raw(name, 256u64)
+    if units.is_empty() { return STATUS_OBJECT_NAME_INVALID }
+    if units.len() > 255u64 { return STATUS_INVALID_PARAMETER }
+    if units[0u64] == 35u16 && units.len() > 1u64 {
+        let all_digits = for i in 1u64..units.len() {
+            let v = units[i]
+            if v < 48u16 || v > 57u16 {
+                break false
+            }
+        } else { true }
+        if all_digits {
+            let acc: u16 = 0u16
+            for i in 1u64..units.len() {
+                acc = wrap_add16(wrap_mul16(acc, 10u16), units[i] - 48u16)
+            }
+            return atom_integer(acc, result)
+        }
+    }
+    let head = atom_bucket_ptr(table, units)
+    let cur = rd_u64_raw(head)
+    while cur != 0u64 {
+        let next = rd_u64_raw(cur)
+        let atom = rd_u16_raw(cur + 10u64)
+        let refs = rd_u16_raw(cur + 12u64)
+        let len = rd_u8_raw(cur + 15u64).to_u64()
+        if rtl_compare_unicode_strings(cur + ATOM_ENTRY_SIZE, len, name, units.len(), 1u8) == 0i32 {
+            if insert {
+                wr_u16_raw(cur + 12u64, wrap_add16(refs, 1u16))
+            }
+            wr_u16_raw(result, atom)
+            return STATUS_SUCCESS
+        }
+        cur = next
+    }
+    if !insert { return STATUS_OBJECT_NAME_NOT_FOUND }
+
+    let .Some((handle, index)) = atom_ht_alloc(mut st, table + ATOM_HANDLES_OFF) else {
+        return STATUS_NO_MEMORY
+    }
+    wr_u64_raw(handle, 1u64)
+    let entry = nt_heap_alloc(mut st, ATOM_ENTRY_SIZE + units.len() * 2u64, false)
+    if entry == 0u64 {
+        atom_ht_free(table + ATOM_HANDLES_OFF, handle)
+        return STATUS_NO_MEMORY
+    }
+    let atom = wrap_add16(ATOM_FIRST_STRING, low_u16(index.to_u64()))
+    wr_u64_raw(entry, rd_u64_raw(head))
+    wr_u16_raw(entry + 8u64, low_u16(index.to_u64()))
+    wr_u16_raw(entry + 10u64, atom)
+    wr_u16_raw(entry + 12u64, 1u16)
+    wr_u8_raw(entry + 14u64, 0u8)
+    wr_u8_raw(entry + 15u64, units.len().to_u8())
+    write_wide_units_raw(entry + ATOM_ENTRY_SIZE, units)
+    wr_u64_raw(handle + 8u64, entry)
+    wr_u64_raw(head, entry)
+    wr_u16_raw(result, atom)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_add_atom_to_atom_table(
+    mut st: NtdllBState,
+    table: u64,
+    name: u64,
+    result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !atom_valid(table) { return STATUS_INVALID_PARAMETER }
+    atom_cs_enter(table + ATOM_LOCK_OFF)
+    let s = atom_lookup_inner(mut st, table, name, result, true)
+    atom_cs_leave(table + ATOM_LOCK_OFF)
+    s
+}
+
+pub fn rtl_lookup_atom_in_atom_table(
+    mut st: NtdllBState,
+    table: u64,
+    name: u64,
+    result: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !atom_valid(table) { return STATUS_INVALID_PARAMETER }
+    atom_cs_enter(table + ATOM_LOCK_OFF)
+    let s = atom_lookup_inner(mut st, table, name, result, false)
+    atom_cs_leave(table + ATOM_LOCK_OFF)
+    s
+}
+
+pub fn rtl_pin_atom_in_atom_table(
+    table: u64,
+    raw_atom: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !atom_valid(table) { return STATUS_INVALID_PARAMETER }
+    atom_cs_enter(table + ATOM_LOCK_OFF)
+    if atom_find_handle(table, low_u16(raw_atom.to_u64())) is .Some((_, entry)) {
+        wr_u8_raw(entry + 14u64, 1u8)
+    }
+    atom_cs_leave(table + ATOM_LOCK_OFF)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_delete_atom_from_atom_table(
+    mut st: NtdllBState,
+    table: u64,
+    raw_atom: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let atom = low_u16(raw_atom.to_u64())
+    if !atom_valid(table) { return STATUS_INVALID_PARAMETER }
+    atom_cs_enter(table + ATOM_LOCK_OFF)
+    let res = STATUS_SUCCESS
+    if atom == 0u16 {
+        res = STATUS_INVALID_HANDLE
+    } else if atom >= ATOM_FIRST_STRING {
+        match atom_find_handle(table, atom) {
+            .None => { res = STATUS_INVALID_HANDLE }
+            .Some((handle, entry)) => {
+                let pinned = rd_u8_raw(entry + 14u64)
+                let refs = rd_u16_raw(entry + 12u64)
+                if pinned != 0u8 {
+                    res = STATUS_WAS_LOCKED
+                } else if refs != 1u16 {
+                    wr_u16_raw(entry + 12u64, wrap_sub16(refs, 1u16))
+                } else {
+                    let len = rd_u8_raw(entry + 15u64).to_u64()
+                    let units = read_wide_units_raw(entry + ATOM_ENTRY_SIZE, len)
+                    let next = rd_u64_raw(entry)
+                    let link = atom_bucket_ptr(table, units)
+                    let found = false
+                    while true {
+                        let cur = rd_u64_raw(link)
+                        if cur == 0u64 { break }
+                        if cur == entry {
+                            wr_u64_raw(link, next)
+                            atom_ht_free(table + ATOM_HANDLES_OFF, handle)
+                            nt_heap_free(mut st, entry)
+                            found = true
+                            break
+                        }
+                        link = cur
+                    }
+                    if !found { res = STATUS_INVALID_HANDLE }
+                }
+            }
+        }
+    }
+    atom_cs_leave(table + ATOM_LOCK_OFF)
+    res
+}
+
+pub fn rtl_empty_atom_table(
+    mut st: NtdllBState,
+    table: u64,
+    delete_pinned: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !atom_valid(table) { return STATUS_INVALID_PARAMETER }
+    atom_cs_enter(table + ATOM_LOCK_OFF)
+    let count = rd_u32_raw(table + ATOM_COUNT_OFF).to_u64()
+    for i in 0u64..count {
+        let link = table + ATOM_BUCKETS_OFF + i * 8u64
+        while true {
+            let cur = rd_u64_raw(link)
+            if cur == 0u64 { break }
+            let next = rd_u64_raw(cur)
+            let atom = rd_u16_raw(cur + 10u64)
+            let pinned = rd_u8_raw(cur + 14u64)
+            if delete_pinned == 0u8 && pinned != 0u8 {
+                link = cur
+                continue
+            }
+            wr_u64_raw(link, next)
+            if atom_find_handle(table, atom) is .Some((handle, _)) {
+                atom_ht_free(table + ATOM_HANDLES_OFF, handle)
+            }
+            nt_heap_free(mut st, cur)
+        }
+    }
+    atom_cs_leave(table + ATOM_LOCK_OFF)
+    STATUS_SUCCESS
+}
+
+pub fn rtl_query_atom_in_atom_table(
+    table: u64,
+    raw_atom: u32,
+    refs_out: u64,
+    pinned_out: u64,
+    name_out: u64,
+    bytes_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let atom = low_u16(raw_atom.to_u64())
+    if atom == 0u16 { return STATUS_INVALID_PARAMETER }
+    if !atom_valid(table) { return STATUS_INVALID_PARAMETER }
+    atom_cs_enter(table + ATOM_LOCK_OFF)
+    let res = STATUS_SUCCESS
+    let units: Vec<u16> = []
+    let count: u32 = 1u32
+    let pin: u32 = 1u32
+    if atom < ATOM_FIRST_STRING {
+        units = str_to_wide("#$atom")
+    } else {
+        match atom_find_handle(table, atom) {
+            .None => {
+                atom_cs_leave(table + ATOM_LOCK_OFF)
+                return STATUS_INVALID_HANDLE
+            }
+            .Some((_, entry)) => {
+                count = rd_u16_raw(entry + 12u64).to_u32()
+                pin = rd_u8_raw(entry + 14u64).to_u32()
+                let len = rd_u8_raw(entry + 15u64).to_u64()
+                units = read_wide_units_raw(entry + ATOM_ENTRY_SIZE, len)
+            }
+        }
+    }
+    if refs_out != 0u64 { wr_u32_raw(refs_out, count) }
+    if pinned_out != 0u64 { wr_u32_raw(pinned_out, pin) }
+    if bytes_out != 0u64 {
+        let cap = rd_u32_raw(bytes_out).to_u64() / 2u64
+        if cap == 0u64 {
+            wr_u32_raw(bytes_out, (units.len() * 2u64).to_u32())
+            res = STATUS_BUFFER_TOO_SMALL
+        } else {
+            let n = min_u64(units.len(), cap - 1u64)
+            if name_out != 0u64 {
+                for i in 0u64..n {
+                    wr_u16_raw(name_out + i * 2u64, units[i])
+                }
+                wr_u16_raw(name_out + n * 2u64, 0u16)
+            }
+            wr_u32_raw(bytes_out, (n * 2u64).to_u32())
+        }
+    }
+    atom_cs_leave(table + ATOM_LOCK_OFF)
+    res
+}

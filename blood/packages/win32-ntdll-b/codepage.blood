@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// RTL conversions for the guest ANSI and OEM code pages (`28` exports).
+// Ported from crates/win32-rt/src/ntdll/codepage.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/{locale.c,locale_private.h,rtlstr.c}.
+// Copyright (C) 1996-1998 Marcus Meissner
+// Copyright (C) 2000, 2004, 2019, 2022 Alexandre Julliard
+// Copyright (C) 2003 Thomas Mertes
+
+namespace win32_ntdll_b
+
+priv const CP_REPLACEMENT: u32 = 0xFFFDu32
+
+// Windows UTF-8 error consumption matching `codepage.rs::next_utf8`.
+priv fn cp_next_utf8(src: u64, available: u64) -> (Option<u32>, u64) needs { port_guest_mem.GuestMemSys } {
+    let lead = rd_u8_raw(src)
+    let width: u64 = if lead <= 0x7Fu8 {
+        return (.Some(lead.to_u32()), 1u64)
+    } else if lead >= 0xC2u8 && lead <= 0xDFu8 {
+        2u64
+    } else if lead >= 0xE0u8 && lead <= 0xEFu8 {
+        3u64
+    } else if lead >= 0xF0u8 && lead <= 0xF4u8 {
+        4u64
+    } else {
+        return (.None, 1u64)
+    }
+    if available < width { return (.None, available) }
+    let mask = (0x7Fu32 >> width.to_u32()).to_u8()
+    let scalar = (lead & mask).to_u32()
+    for i in 1u64..width {
+        let byte = rd_u8_raw(src + i)
+        if (byte & 0xC0u8) != 0x80u8 { return (.None, i) }
+        scalar = (scalar << 6u32) | (byte & 0x3Fu8).to_u32()
+        let rem = width - i
+        if rem == 3u64 && scalar < 0x10u32 { return (.None, i + 1u64) }
+        if rem == 2u64 && scalar >= 0x4400u32 { return (.None, i) }
+        if rem == 2u64 && (scalar < 0x20u32 || (scalar >= 0x360u32 && scalar <= 0x37Fu32)) {
+            return (.None, i + 1u64)
+        }
+    }
+    if scalar > 0x10_FFFFu32 || (scalar >= 0xD800u32 && scalar <= 0xDFFFu32) {
+        return (.None, width)
+    }
+    (.Some(scalar), width)
+}
+
+pub fn rtl_ansi_char_to_unicode_char(cursor: u64) -> u16 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if cursor == 0u64 { return 0u16 }
+    let src = rd_u64_raw(cursor)
+    if src == 0u64 { return 0u16 }
+    if NtdllBHost.nls_has_custom_codec(false) {
+        let b0 = rd_u8_raw(src)
+        let b1 = if b0 == 0u8 { 0u8 } else { rd_u8_raw(src + 1u64) }
+        if NtdllBHost.nls_ansi_char(b0, b1) is .Some(r) {
+            wr_u64_raw(cursor, src + r.used)
+            return r.unit
+        }
+    }
+    let (scalar_opt, used) = cp_next_utf8(src, 4u64)
+    wr_u64_raw(cursor, src + used)
+    let scalar = scalar_opt ?? CP_REPLACEMENT
+    low_u16(scalar.to_u64())
+}
+
+pub fn cp_to_utf16(
+    dst: u64,
+    capacity: u32,
+    src: u64,
+    len: u32,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys } {
+    let limit = if dst == 0u64 { std.u64.MAX } else { capacity.to_u64() / 2u64 }
+    let total = len.to_u64()
+    let offset: u64 = 0u64
+    let written: u64 = 0u64
+    let status = STATUS_SUCCESS
+    while offset < total {
+        if written == limit {
+            status = STATUS_BUFFER_TOO_SMALL
+            break
+        }
+        let (sc_opt, used) = cp_next_utf8(src + offset, total - offset)
+        offset += used
+        let scalar = match sc_opt {
+            .Some(v) => v
+            .None => {
+                status = STATUS_SOME_NOT_MAPPED
+                CP_REPLACEMENT
+            }
+        }
+        if scalar <= 0xFFFFu32 {
+            if dst != 0u64 {
+                wr_u16_raw(dst + written * 2u64, scalar.to_u16())
+            }
+            written += 1u64
+        } else {
+            if dst == 0u64 {
+                written += 2u64
+            } else {
+                let adj = scalar - 0x10000u32
+                let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+                let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+                wr_u16_raw(dst + written * 2u64, hi)
+                written += 1u64
+                if written == limit {
+                    return (STATUS_BUFFER_TOO_SMALL, (written * 2u64).to_u32())
+                }
+                wr_u16_raw(dst + written * 2u64, lo)
+                written += 1u64
+            }
+        }
+    }
+    (status, (written * 2u64).to_u32())
+}
+
+pub fn cp_to_utf8(
+    dst: u64,
+    capacity: u32,
+    src: u64,
+    len: u32,
+    upper: bool,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let units = len.to_u64() / 2u64
+    let cap = capacity.to_u64()
+    let written: u64 = 0u64
+    let status = STATUS_SUCCESS
+    let scratch = [0u8; 4]
+    let i: u64 = 0u64
+    while i < units {
+        let r0 = rd_u16_raw(src + i * 2u64)
+        let u0 = if upper { upcase_unit(r0) } else { r0 }
+        i += 1u64
+        let scalar: u32 = CP_REPLACEMENT
+        if u0 >= 0xD800u16 && u0 <= 0xDBFFu16 {
+            if i < units {
+                let r1 = rd_u16_raw(src + i * 2u64)
+                let u1 = if upper { upcase_unit(r1) } else { r1 }
+                if u1 >= 0xDC00u16 && u1 <= 0xDFFFu16 {
+                    i += 1u64
+                    scalar = 0x10000u32 + ((u0 - 0xD800u16).to_u32() << 10u32) + (u1 - 0xDC00u16).to_u32()
+                } else {
+                    status = STATUS_SOME_NOT_MAPPED
+                }
+            } else {
+                status = STATUS_SOME_NOT_MAPPED
+            }
+        } else if u0 >= 0xDC00u16 && u0 <= 0xDFFFu16 {
+            status = STATUS_SOME_NOT_MAPPED
+        } else {
+            scalar = u0.to_u32()
+        }
+        let sz = utf8_len_scalar(scalar)
+        if dst != 0u64 {
+            if written + sz > cap {
+                status = STATUS_BUFFER_TOO_SMALL
+                break
+            }
+            let _ = encode_utf8_scalar(scalar, mut scratch)
+            for k in 0u64..sz {
+                wr_u8_raw(dst + written + k, scratch[k])
+            }
+        }
+        written += sz
+    }
+    (status, written.to_u32())
+}
+
+pub fn rtl_utf8_to_unicode_n(
+    dst: u64,
+    capacity: u32,
+    written: u64,
+    src: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 { return STATUS_INVALID_PARAMETER_4 }
+    if written == 0u64 { return STATUS_INVALID_PARAMETER }
+    let (status, size) = cp_to_utf16(dst, capacity, src, bytes)
+    wr_u32_raw(written, size)
+    status
+}
+
+pub fn rtl_unicode_to_utf8_n(
+    dst: u64,
+    capacity: u32,
+    written: u64,
+    src: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if src == 0u64 { return STATUS_INVALID_PARAMETER_4 }
+    if written == 0u64 { return STATUS_INVALID_PARAMETER }
+    if dst != 0u64 && (bytes & 1u32) != 0u32 { return STATUS_INVALID_PARAMETER_5 }
+    let (status, size) = cp_to_utf8(dst, capacity, src, bytes, false)
+    wr_u32_raw(written, size)
+    status
+}
+
+priv fn cp_page_to_wide(
+    oem: bool,
+    dst: u64,
+    capacity: u32,
+    src: u64,
+    bytes: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if NtdllBHost.nls_has_custom_codec(oem) {
+        let raw = make_zero_vec(bytes.to_u64())
+        if bytes > 0u32 && src != 0u64 {
+            port_guest_mem.GuestMemSys.read_into(src, mut raw, bytes.to_u64())
+        }
+        let max_u = if dst == 0u64 { 0u64 } else { capacity.to_u64() / 2u64 }
+        if NtdllBHost.nls_decode(oem, raw, max_u, dst == 0u64) is .Some(r) {
+            if dst != 0u64 {
+                write_wide_units_raw(dst, r.units)
+            }
+            return (r.total_units * 2u64).to_u32()
+        }
+    }
+    let (_, sz) = cp_to_utf16(dst, capacity, src, bytes)
+    sz
+}
+
+priv fn cp_wide_to_page(
+    oem: bool,
+    dst: u64,
+    capacity: u32,
+    src: u64,
+    bytes: u32,
+    upper: bool,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if NtdllBHost.nls_has_custom_codec(oem) {
+        let units = read_wide_units_raw(src, bytes.to_u64() / 2u64)
+        let max_b = if dst == 0u64 { 0u64 } else { capacity.to_u64() }
+        if NtdllBHost.nls_encode(oem, upper, units, max_b, dst == 0u64) is .Some(r) {
+            if dst != 0u64 && r.bytes.len() > 0u64 {
+                port_guest_mem.GuestMemSys.write_from(dst, r.bytes, r.bytes.len())
+            }
+            return (STATUS_SUCCESS, r.total_bytes.to_u32())
+        }
+    }
+    cp_to_utf8(dst, capacity, src, bytes, upper)
+}
+
+priv fn cp_decode_n(
+    oem: bool,
+    dst: u64,
+    capacity: u32,
+    written: u64,
+    src: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if (src == 0u64 && bytes != 0u32) || (dst == 0u64 && capacity != 0u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let size = if capacity == 0u32 { 0u32 } else { cp_page_to_wide(oem, dst, capacity, src, bytes) }
+    if written != 0u64 { wr_u32_raw(written, size) }
+    STATUS_SUCCESS
+}
+
+priv fn cp_encode_n(
+    oem: bool,
+    upper: bool,
+    dst: u64,
+    capacity: u32,
+    written: u64,
+    src: u64,
+    bytes: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if (src == 0u64 && bytes != 0u32) || (dst == 0u64 && capacity != 0u32) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let (status, size) = if capacity == 0u32 {
+        if upper && !NtdllBHost.nls_has_custom_codec(oem) && bytes >= 2u32 {
+            (STATUS_BUFFER_TOO_SMALL, 0u32)
+        } else {
+            (STATUS_SUCCESS, 0u32)
+        }
+    } else {
+        cp_wide_to_page(oem, dst, capacity, src, bytes, upper)
+    }
+    if written != 0u64 { wr_u32_raw(written, size) }
+    if upper { status } else { STATUS_SUCCESS }
+}
+
+pub fn rtl_multi_byte_to_unicode_n(dst: u64, cap: u32, written: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_decode_n(false, dst, cap, written, src, bytes)
+}
+pub fn rtl_unicode_to_multi_byte_n(dst: u64, cap: u32, written: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_encode_n(false, false, dst, cap, written, src, bytes)
+}
+pub fn rtl_upcase_unicode_to_multi_byte_n(dst: u64, cap: u32, written: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_encode_n(false, true, dst, cap, written, src, bytes)
+}
+pub fn rtl_oem_to_unicode_n(dst: u64, cap: u32, written: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_decode_n(true, dst, cap, written, src, bytes)
+}
+pub fn rtl_unicode_to_oem_n(dst: u64, cap: u32, written: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_encode_n(true, false, dst, cap, written, src, bytes)
+}
+pub fn rtl_upcase_unicode_to_oem_n(dst: u64, cap: u32, written: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_encode_n(true, true, dst, cap, written, src, bytes)
+}
+
+pub fn rtl_multi_byte_to_unicode_size(size_out: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if size_out == 0u64 || (src == 0u64 && bytes != 0u32) { return STATUS_INVALID_PARAMETER }
+    wr_u32_raw(size_out, cp_page_to_wide(false, 0u64, 0u32, src, bytes))
+    STATUS_SUCCESS
+}
+
+pub fn rtl_unicode_to_multi_byte_size(size_out: u64, src: u64, bytes: u32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if size_out == 0u64 || (src == 0u64 && bytes != 0u32) { return STATUS_INVALID_PARAMETER }
+    let (_, sz) = cp_wide_to_page(false, 0u64, 0u32, src, bytes, false)
+    wr_u32_raw(size_out, sz)
+    STATUS_SUCCESS
+}
+
+priv fn cp_counted_page_size(oem: bool, src: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if src == 0u64 { return 0u32 }
+    let s_len = rd_u16_raw(src)
+    let s_buf = rd_u64_raw(src + 8u64)
+    if s_len != 0u16 && s_buf == 0u64 { return 0u32 }
+    cp_page_to_wide(oem, 0u64, 0u32, s_buf, s_len.to_u32()) + 2u32
+}
+
+priv fn cp_counted_wide_size(oem: bool, src: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if src == 0u64 { return 0u32 }
+    let s_len = rd_u16_raw(src)
+    let s_buf = rd_u64_raw(src + 8u64)
+    if s_len != 0u16 && s_buf == 0u64 { return 0u32 }
+    let (_, sz) = cp_wide_to_page(oem, 0u64, 0u32, s_buf, s_len.to_u32(), false)
+    sz + 1u32
+}
+
+pub fn cp_counted_to_wide_raw(
+    mut st: NtdllBState,
+    oem: bool,
+    dst: u64,
+    s_buf: u64,
+    s_len: u16,
+    allocate: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if dst == 0u64 || (s_len != 0u16 && s_buf == 0u64) { return STATUS_INVALID_PARAMETER }
+    let need = cp_page_to_wide(oem, 0u64, 0u32, s_buf, s_len.to_u32()) + 2u32
+    if need > 0xFFFFu32 { return STATUS_INVALID_PARAMETER_2 }
+    let len = (need - 2u32).to_u16()
+    wr_u16_raw(dst, len)
+    let buf: u64 = 0u64
+    if allocate != 0u8 {
+        buf = nt_heap_alloc(mut st, need.to_u64(), false)
+        wr_u16_raw(dst + 2u64, need.to_u16())
+        wr_u64_raw(dst + 8u64, buf)
+        if buf == 0u64 { return STATUS_NO_MEMORY }
+    } else {
+        let d_max = rd_u16_raw(dst + 2u64)
+        buf = rd_u64_raw(dst + 8u64)
+        if d_max < need.to_u16() { return STATUS_BUFFER_OVERFLOW }
+        if buf == 0u64 { return STATUS_INVALID_PARAMETER }
+    }
+    let _ = cp_page_to_wide(oem, buf, len.to_u32(), s_buf, s_len.to_u32())
+    wr_u16_raw(buf + len.to_u64(), 0u16)
+    STATUS_SUCCESS
+}
+
+priv fn cp_counted_to_wide(
+    mut st: NtdllBState,
+    oem: bool,
+    dst: u64,
+    src: u64,
+    allocate: u8,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if src == 0u64 { return STATUS_INVALID_PARAMETER }
+    cp_counted_to_wide_raw(mut st, oem, dst, rd_u64_raw(src + 8u64), rd_u16_raw(src), allocate)
+}
+
+priv fn cp_counted_to_bytes(
+    mut st: NtdllBState,
+    oem: bool,
+    dst: u64,
+    src: u64,
+    allocate: u8,
+    upper: bool,
+    terminated: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if dst == 0u64 || src == 0u64 { return STATUS_INVALID_PARAMETER }
+    let s_len = rd_u16_raw(src)
+    let s_buf = rd_u64_raw(src + 8u64)
+    if s_len != 0u16 && s_buf == 0u64 { return STATUS_INVALID_PARAMETER }
+    let (_, bytes) = cp_wide_to_page(oem, 0u64, 0u32, s_buf, s_len.to_u32(), upper)
+    let term: u32 = if terminated { 1u32 } else { 0u32 }
+    let need = bytes + term
+    if need > 0xFFFFu32 { return STATUS_INVALID_PARAMETER_2 }
+    let len = bytes.to_u16()
+    wr_u16_raw(dst, len)
+    let status = STATUS_SUCCESS
+    let buf: u64 = 0u64
+    if allocate != 0u8 {
+        buf = nt_heap_alloc(mut st, need.to_u64(), false)
+        wr_u16_raw(dst + 2u64, need.to_u16())
+        wr_u64_raw(dst + 8u64, buf)
+        if buf == 0u64 { return STATUS_NO_MEMORY }
+    } else {
+        let d_max = rd_u16_raw(dst + 2u64)
+        buf = rd_u64_raw(dst + 8u64)
+        if d_max < need.to_u16() {
+            if d_max == 0u16 && terminated { return STATUS_BUFFER_OVERFLOW }
+            status = STATUS_BUFFER_OVERFLOW
+            len = d_max - term.to_u16()
+            wr_u16_raw(dst, len)
+            if d_max == 0u16 { return status }
+        }
+        if buf == 0u64 && need != 0u32 { return STATUS_INVALID_PARAMETER }
+    }
+    if len != 0u16 {
+        let (_, used) = cp_wide_to_page(oem, buf, len.to_u32(), s_buf, s_len.to_u32(), upper)
+        len = used.to_u16()
+        wr_u16_raw(dst, len)
+    }
+    if terminated {
+        wr_u8_raw(buf + len.to_u64(), 0u8)
+    }
+    status
+}
+
+pub fn rtl_ansi_string_to_unicode_size(src: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_page_size(false, src)
+}
+pub fn rtl_unicode_string_to_ansi_size(src: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_wide_size(false, src)
+}
+pub fn rtl_ansi_string_to_unicode_string(mut st: NtdllBState, dst: u64, src: u64, alloc: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_to_wide(mut st, false, dst, src, alloc)
+}
+pub fn rtl_unicode_string_to_ansi_string(mut st: NtdllBState, dst: u64, src: u64, alloc: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_to_bytes(mut st, false, dst, src, alloc, false, true)
+}
+pub fn rtl_upcase_unicode_string_to_ansi_string(mut st: NtdllBState, dst: u64, src: u64, alloc: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_to_bytes(mut st, false, dst, src, alloc, true, true)
+}
+pub fn rtl_oem_string_to_unicode_size(src: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_page_size(true, src)
+}
+pub fn rtl_unicode_string_to_oem_size(src: u64) -> u32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_wide_size(true, src)
+}
+pub fn rtl_oem_string_to_unicode_string(mut st: NtdllBState, dst: u64, src: u64, alloc: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_to_wide(mut st, true, dst, src, alloc)
+}
+pub fn rtl_unicode_string_to_oem_string(mut st: NtdllBState, dst: u64, src: u64, alloc: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_to_bytes(mut st, true, dst, src, alloc, false, true)
+}
+pub fn rtl_upcase_unicode_string_to_oem_string(mut st: NtdllBState, dst: u64, src: u64, alloc: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_to_bytes(mut st, true, dst, src, alloc, true, true)
+}
+pub fn rtl_upcase_unicode_string_to_counted_oem_string(mut st: NtdllBState, dst: u64, src: u64, alloc: u8) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    cp_counted_to_bytes(mut st, true, dst, src, alloc, true, false)
+}
+
+pub fn rtl_equal_computer_name(
+    mut st: NtdllBState,
+    left: u64,
+    right: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let scratch = state_heap_alloc(mut st, 32u64, true)
+    if scratch == 0u64 { return STATUS_NO_MEMORY }
+    let a = scratch
+    let b = scratch + 16u64
+    let status = rtl_upcase_unicode_string_to_oem_string(mut st, a, left, 1u8)
+    if status == STATUS_SUCCESS {
+        status = rtl_upcase_unicode_string_to_oem_string(mut st, b, right, 1u8)
+        if status == STATUS_SUCCESS {
+            status = rtl_equal_string(a, b, 0u8).to_i32()
+            rtl_free_oem_string(mut st, b)
+        }
+        rtl_free_oem_string(mut st, a)
+    }
+    let _ = state_heap_free(mut st, scratch)
+    status
+}

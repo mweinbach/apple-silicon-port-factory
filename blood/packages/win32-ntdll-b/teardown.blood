@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Explicit teardown of managed guest threads and modules.
+// Ported from crates/win32-rt/src/ntdll/teardown.rs.
+// Contracts and TEB_FLS_DATA layout from Wine 12.0-rc2 dlls/ntdll/{thread,loader}.c,
+// include/winternl.h. Copyright 1996, 2003 Alexandre Julliard and the Wine project authors.
+
+namespace win32_ntdll_b
+
+/// Mirrored guest-visible `TEB_FLS_DATA` layout owned by `NtdllBState` per thread.
+@derive(Eq, Show)
+pub struct FlsView {
+    pub header_va: u64
+    pub chunks: [u64; 8]
+}
+
+/// Returns `true` once `LdrShutdownProcess` / `RtlExitUserProcess` has begun teardown.
+/// Exposed for `win32_ntdll_core` (`RtlDllShutdownInProgress`).
+pub fn is_shutting_down(st: NtdllBState) -> bool {
+    st.process_detaching
+}
+
+/// Mirror a host FLS slot update into the calling thread's guest-visible `TEB.FlsData`.
+pub fn mirror_fls(
+    mut st: NtdllBState,
+    index: u64,
+    value: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va == 0u64 { return }
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let has_existing = st.fls_views.contains(tid)
+    if value == 0u64 && !has_existing {
+        return
+    }
+    let view = match st.fls_views.remove(tid) {
+        .Some(v) => move v
+        .None => {
+            let hdr = state_heap_alloc(mut st, 80u64, true)
+            if hdr == 0u64 { return }
+            wr_u64_raw(hdr, hdr)
+            wr_u64_raw(hdr + 8u64, hdr)
+            FlsView { header_va: hdr, chunks: [0u64; 8] }
+        }
+    }
+    let rem = index
+    for ord in 0u64..8u64 {
+        let size = 0x10u64 << ord
+        if rem < size {
+            let chunk_va = view.chunks[ord]
+            if chunk_va == 0u64 {
+                chunk_va = state_heap_alloc(mut st, (size + 1u64) * 8u64, true)
+                if chunk_va == 0u64 {
+                    st.fls_views.insert(tid, move view)
+                    return
+                }
+                view.chunks[ord] = chunk_va
+                wr_u64_raw(view.header_va + (2u64 + ord) * 8u64, chunk_va)
+            }
+            wr_u64_raw(chunk_va + (rem + 1u64) * 8u64, value)
+            break
+        }
+        rem -= size
+    }
+    let hdr_va = view.header_va
+    st.fls_views.insert(tid, move view)
+    wr_u64_raw(teb_va + win32_abi_core.TEB_FLS_DATA, hdr_va)
+}
+
+/// Zero (and optionally release) the calling thread's mirrored `TEB_FLS_DATA` view.
+pub fn clear_fls_view(
+    mut st: NtdllBState,
+    free_blocks: bool,
+) needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let .Some(view) = st.fls_views.remove(tid) else { return }
+    for ord in 0u64..8u64 {
+        let chunk_va = view.chunks[ord]
+        if chunk_va != 0u64 {
+            let size = 0x10u64 << ord
+            port_guest_mem.GuestMemSys.zero(chunk_va, (size + 1u64) * 8u64)
+            if free_blocks {
+                let _ = state_heap_free(mut st, chunk_va)
+            }
+        }
+    }
+    if free_blocks {
+        let teb_va = win32_rt_base.tls_get_teb()
+        if teb_va != 0u64 {
+            wr_u64_raw(teb_va + win32_abi_core.TEB_FLS_DATA, 0u64)
+        }
+        let _ = state_heap_free(mut st, view.header_va)
+    } else {
+        st.fls_views.insert(tid, move view)
+    }
+}
+
+pub fn rtl_process_fls_data(
+    st: NtdllBState,
+    data: u64,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if data == 0u64 { return }
+    if (flags & not32(3u32)) != 0u32 { return }
+    let tid = port_guest_mem.GuestMemSys.thr_self_id()
+    let matches = match st.fls_views.get_view(tid) {
+        .Some(v) => v.header_va == data
+        .None => false
+    }
+    if !matches { return }
+    if (flags & 1u32) != 0u32 {
+        NtdllBHost.run_fls_callbacks()
+    }
+    if (flags & 2u32) != 0u32 {
+        NtdllBHost.discard_current_fls()
+    }
+}
+
+pub fn ldr_shutdown_process(mut st: NtdllBState) needs { NtdllBHost } {
+    if !NtdllBHost.is_managed_current_thread() {
+        return
+    }
+    if st.process_detaching {
+        return
+    }
+    st.process_detaching = true
+    NtdllBHost.run_fls_callbacks()
+    let _ = NtdllBHost.loader_process_detach()
+}
+
+pub fn ldr_shutdown_thread(st: NtdllBState) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if st.process_detaching {
+        return
+    }
+    if !NtdllBHost.is_managed_current_thread() {
+        return
+    }
+    if !NtdllBHost.thread_mark_detach_started() {
+        return
+    }
+    NtdllBHost.run_fls_callbacks()
+    NtdllBHost.loader_thread_detach(win32_rt_base.tls_get_teb())
+    NtdllBHost.discard_current_fls()
+}
+
+pub fn rtl_exit_user_process(mut st: NtdllBState, status: u32) needs { NtdllBHost } {
+    if !NtdllBHost.is_managed_current_thread() {
+        return
+    }
+    NtdllBHost.record_exit_code(status)
+    ldr_shutdown_process(mut st)
+    let code = NtdllBHost.get_exit_code() ?? status
+    NtdllBHost.exit_process(code)
+    st.pending_outcome = .Some(.ExitProcess(code))
+}
+
+pub fn rtl_exit_user_thread(mut st: NtdllBState, status: u32) needs { NtdllBHost } {
+    if !NtdllBHost.is_managed_current_thread() {
+        return
+    }
+    if NtdllBHost.live_thread_count() <= 1u64 {
+        rtl_exit_user_process(mut st, status)
+    } else {
+        NtdllBHost.exit_thread(status)
+        st.pending_outcome = .Some(.ExitThread(status))
+    }
+}

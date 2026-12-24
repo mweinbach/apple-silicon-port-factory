@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Direct local dispatch of BaseSrv shutdown and NLS cache requests.
+// Ported from crates/win32-rt/src/ntdll/csr.rs.
+
+namespace win32_ntdll_b
+
+priv const CSR_SET_SHUTDOWN: u32 = 0x1000Cu32
+priv const CSR_GET_SHUTDOWN: u32 = 0x1000Du32
+priv const CSR_UPDATE_NLS_CACHE: u32 = 0x1001Cu32
+priv const CSR_HEADER: u64 = 0x40u64
+priv const CSR_PAYLOAD: u64 = 8u64
+priv const CSR_SHUTDOWN_NORETRY: u32 = 1u32
+
+priv fn csr_reject(message: u64, status: i32) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !guest_io_accessible(message, CSR_HEADER, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    wr_u32_raw(message + 0x34u64, status.cast_unsigned())
+    status
+}
+
+pub fn csr_client_call_server(
+    message: u64,
+    capture: u64,
+    raw_api: u32,
+    length: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let api = raw_api & not32(0x1000_0000u32)
+    if capture != 0u64 {
+        return csr_reject(message, STATUS_NOT_SUPPORTED)
+    }
+    let size: u64 = match api {
+        CSR_SET_SHUTDOWN | CSR_GET_SHUTDOWN => CSR_PAYLOAD
+        CSR_UPDATE_NLS_CACHE => 4u64
+        _ => return csr_reject(message, STATUS_NOT_SUPPORTED)
+    }
+    if length.to_u64() != size {
+        return csr_reject(message, STATUS_INFO_LENGTH_MISMATCH)
+    }
+    if !guest_io_accessible(message, CSR_HEADER + size, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let level: u32 = 0u32
+    let flags: u32 = 0u32
+    let has_update = false
+    let status = STATUS_SUCCESS
+    if api == CSR_SET_SHUTDOWN {
+        let .Some(input) = guest_read_bytes(message + CSR_HEADER, CSR_PAYLOAD) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        level = buf_rd_u32(input, 0u64)
+        flags = buf_rd_u32(input, 4u64)
+        if (flags & not32(CSR_SHUTDOWN_NORETRY)) != 0u32 {
+            status = STATUS_SYSTEM_SHUTDOWN
+        } else {
+            has_update = true
+        }
+    } else if api == CSR_GET_SHUTDOWN {
+        let params = NtdllBHost.get_shutdown_parameters()
+        level = params.level
+        flags = params.flags
+    }
+
+    let pid = NtdllBHost.current_pid().to_u64()
+    let tid = NtdllBHost.current_tid().to_u64()
+    if !guest_io_accessible(message, CSR_HEADER + size, true) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    wr_u16_raw(message, (0x18u64 + size).to_u16())
+    wr_u16_raw(message + 2u64, (CSR_HEADER + size).to_u16())
+    wr_u32_raw(message + 4u64, 0u32)
+    wr_u64_raw(message + 8u64, pid)
+    wr_u64_raw(message + 16u64, tid)
+    wr_u64_raw(message + 0x28u64, 0u64)
+    wr_u32_raw(message + 0x30u64, api)
+    wr_u32_raw(message + 0x34u64, status.cast_unsigned())
+    if api == CSR_GET_SHUTDOWN {
+        wr_u32_raw(message + CSR_HEADER, level)
+        wr_u32_raw(message + CSR_HEADER + 4u64, flags)
+    }
+
+    if has_update {
+        NtdllBHost.set_shutdown_parameters(level, flags)
+    } else if api == CSR_UPDATE_NLS_CACHE {
+        NtdllBHost.invalidate_nls_cache()
+    }
+    status
+}

@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// NT multiple-reader/single-writer resources (`RTL_RWLOCK`).
+// Ported from crates/win32-rt/src/ntdll/resource.rs.
+// Adapted from Wine 12.0-rc2 dlls/ntdll/sync.c, dlls/ntdll/tests/sync.c
+// and include/{winternl,winnt}.h. Copyright 1996-1998 Marcus Meissner,
+// 1997-1999 Alexandre Julliard, 1999-2000 Juergen Schmied,
+// 2003 Eric Pouech, 2020 Zebediah Figura.
+
+namespace win32_ntdll_b
+
+priv const RES_MAX_WAITERS: u32 = 65535u32
+priv const RES_FORCE_DEBUG_INFO: u32 = 0x1000_0000u32
+priv const RES_INFINITE: u32 = 0xFFFF_FFFFu32
+
+// 96-byte Win64 RTL_RWLOCK layout offsets
+priv const RES_OFF_SHARED: u64 = 40u64
+priv const RES_OFF_READERS: u64 = 48u64
+priv const RES_OFF_EXCLUSIVE: u64 = 56u64
+priv const RES_OFF_WRITERS: u64 = 64u64
+priv const RES_OFF_ACTIVE: u64 = 68u64
+priv const RES_OFF_OWNER: u64 = 72u64
+priv const RES_OFF_BOOST: u64 = 80u64
+priv const RES_OFF_DEBUG: u64 = 88u64
+
+/// Owned host-side metadata for one live initialized `RTL_RWLOCK`.
+@derive(Copy, Default, Eq, Show)
+pub struct ResourceOwned {
+    pub shared_handle: u64 = 0u64
+    pub exclusive_handle: u64 = 0u64
+    pub shared_local: bool = false
+    pub exclusive_local: bool = false
+    pub cs_debug_va: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct ResCounts {
+    readers: u32 = 0u32
+    writers: u32 = 0u32
+    active: i32 = 0i32
+    owner: u64 = 0u64
+}
+
+priv fn res_read_counts(p: u64) -> ResCounts needs { port_guest_mem.GuestMemSys } {
+    ResCounts {
+        readers: rd_u32_raw(p + RES_OFF_READERS)
+        writers: rd_u32_raw(p + RES_OFF_WRITERS)
+        active: rd_u32_raw(p + RES_OFF_ACTIVE).cast_signed()
+        owner: rd_u64_raw(p + RES_OFF_OWNER)
+    }
+}
+
+priv fn res_write_counts(p: u64, c: ResCounts) needs { port_guest_mem.GuestMemSys } {
+    wr_u32_raw(p + RES_OFF_READERS, c.readers)
+    wr_u32_raw(p + RES_OFF_WRITERS, c.writers)
+    wr_u32_raw(p + RES_OFF_ACTIVE, c.active.cast_unsigned())
+    wr_u64_raw(p + RES_OFF_OWNER, c.owner)
+}
+
+priv fn res_cs_lock(p: u64) needs { NtdllBHost } {
+    let _ = NtdllBHost.cs_enter(p)
+}
+
+priv fn res_cs_unlock(p: u64) needs { NtdllBHost } {
+    let _ = NtdllBHost.cs_leave(p)
+}
+
+priv fn res_admit_readers(mut c: ResCounts, owned: ResourceOwned) -> bool needs { NtdllBHost } {
+    if c.readers == 0u32 { return true }
+    if c.readers > RES_MAX_WAITERS { return false }
+    let next64 = c.active.to_i64() + c.readers.to_i64()
+    if next64 > 0x7FFF_FFFFi64 { return false }
+    if !owned.shared_local {
+        if NtdllBHost.sem_release(owned.shared_handle, c.readers.cast_signed()) != STATUS_SUCCESS {
+            return false
+        }
+    }
+    c.active = next64.to_i32()
+    c.readers = 0u32
+    true
+}
+
+priv fn res_grant_waiters(mut c: ResCounts, owned: ResourceOwned, allow_readers: bool) -> bool needs { NtdllBHost } {
+    if c.active < 0i32 { return true }
+    if c.writers > 0u32 {
+        if c.active != 0i32 { return true }
+        if !owned.exclusive_local {
+            if NtdllBHost.sem_release(owned.exclusive_handle, 1i32) != STATUS_SUCCESS {
+                return false
+            }
+        }
+        c.writers -= 1u32
+        return true
+    }
+    if allow_readers {
+        return res_admit_readers(mut c, owned)
+    }
+    true
+}
+
+priv fn res_cancel_wait(mut c: ResCounts, owned: ResourceOwned, exclusive: bool) needs { NtdllBHost } {
+    if exclusive {
+        if c.writers > 0u32 {
+            c.writers -= 1u32
+            return
+        }
+        if owned.exclusive_local || !NtdllBHost.sem_try_take(owned.exclusive_handle) {
+            return
+        }
+    } else {
+        if c.readers > 0u32 {
+            c.readers -= 1u32
+            return
+        }
+        if c.active > 0i32 && !owned.shared_local && NtdllBHost.sem_try_take(owned.shared_handle) {
+            c.active -= 1i32
+        } else {
+            return
+        }
+    }
+    let _ = res_grant_waiters(mut c, owned, exclusive)
+}
+
+pub fn rtl_initialize_resource(
+    mut st: NtdllBState,
+    resource: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if resource == 0u64 || st.resources.contains(resource) { return }
+    if !NtdllBHost.cs_init(resource, 0u32, RES_FORCE_DEBUG_INFO) {
+        port_guest_mem.GuestMemSys.zero(resource, 40u64)
+        wr_u32_raw(resource + 8u64, 0xFFFF_FFFFu32)
+    }
+    let debug = nt_heap_alloc(mut st, 48u64, true)
+    if debug != 0u64 {
+        wr_u64_raw(debug + 8u64, resource)
+        let list = debug + 16u64
+        wr_u64_raw(list, list)
+        wr_u64_raw(debug + 24u64, list)
+        wr_u64_raw(resource, debug)
+    }
+    let excl = NtdllBHost.sem_create(0i32, RES_MAX_WAITERS.cast_signed())
+    let excl_local = excl == 0u64
+    let sh = NtdllBHost.sem_create(0i32, RES_MAX_WAITERS.cast_signed())
+    let sh_local = sh == 0u64
+    wr_u64_raw(resource + RES_OFF_SHARED, sh)
+    wr_u64_raw(resource + RES_OFF_EXCLUSIVE, excl)
+    wr_u32_raw(resource + RES_OFF_BOOST, 0u32)
+    wr_u64_raw(resource + RES_OFF_DEBUG, 0u64)
+    res_write_counts(resource, ResCounts {})
+    st.resources.insert(resource, ResourceOwned {
+        shared_handle: sh
+        exclusive_handle: excl
+        shared_local: sh_local
+        exclusive_local: excl_local
+        cs_debug_va: debug
+    })
+}
+
+pub fn rtl_delete_resource(
+    mut st: NtdllBState,
+    resource: u64,
+) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !st.resources.contains(resource) { return }
+    let locked = NtdllBHost.cs_is_locked(resource) ?? false
+    let c = res_read_counts(resource)
+    if locked || c.readers != 0u32 || c.writers != 0u32 || c.active != 0i32 || c.owner != 0u64 {
+        return
+    }
+    wr_u64_raw(resource + RES_OFF_SHARED, 0u64)
+    wr_u64_raw(resource + RES_OFF_EXCLUSIVE, 0u64)
+    if !NtdllBHost.cs_delete(resource) {
+        port_guest_mem.GuestMemSys.zero(resource, 40u64)
+    }
+    if st.resources.remove(resource) is .Some(owned) {
+        if !owned.exclusive_local && owned.exclusive_handle != 0u64 {
+            let _ = NtdllBHost.handle_close(owned.exclusive_handle)
+        }
+        if !owned.shared_local && owned.shared_handle != 0u64 {
+            let _ = NtdllBHost.handle_close(owned.shared_handle)
+        }
+        if owned.cs_debug_va != 0u64 {
+            nt_heap_free(mut st, owned.cs_debug_va)
+        }
+    }
+}
+
+// access: 0 = Shared, 1 = Exclusive, 2 = Upgrade
+priv fn res_acquire(
+    st: NtdllBState,
+    p: u64,
+    access: u32,
+    wait: u8,
+) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(owned) = st.resources.lookup(p) else { return 0u8 }
+    let tid = NtdllBHost.current_tid().to_u64()
+    let exclusive = access != 0u32
+    let upgrading = access == 2u32
+    let admitted_reader = false
+    while true {
+        res_cs_lock(p)
+        let before = res_read_counts(p)
+        let c = before
+        let decided: Option<u8> = .None
+        if upgrading {
+            if c.active <= 0i32 || (c.active > 1i32 && c.writers >= RES_MAX_WAITERS) {
+                decided = .Some(0u8)
+            } else {
+                c.active -= 1i32
+                upgrading = false
+            }
+        }
+        if decided.is_none() {
+            if c.active < 0i32 && c.owner == tid {
+                if c.active == -0x7FFF_FFFFi32 - 1i32 {
+                    decided = .Some(0u8)
+                } else {
+                    c.active -= 1i32
+                    decided = .Some(1u8)
+                }
+            } else if exclusive && c.active == 0i32 {
+                c.active = -1i32
+                c.owner = tid
+                decided = .Some(1u8)
+            } else if !exclusive && c.active >= 0i32 {
+                if !admitted_reader {
+                    if c.active == 0x7FFF_FFFFi32 {
+                        decided = .Some(0u8)
+                    } else {
+                        c.active += 1i32
+                        decided = .Some(1u8)
+                    }
+                } else {
+                    decided = .Some(1u8)
+                }
+            } else if exclusive {
+                if wait == 0u8 || c.writers >= RES_MAX_WAITERS {
+                    decided = .Some(0u8)
+                } else {
+                    c.writers += 1u32
+                }
+            } else {
+                if wait == 0u8 || c.readers >= RES_MAX_WAITERS {
+                    decided = .Some(0u8)
+                } else {
+                    c.readers += 1u32
+                }
+            }
+        }
+        if c != before {
+            res_write_counts(p, c)
+        }
+        res_cs_unlock(p)
+        if decided is .Some(r) { return r }
+
+        let sem_local = if exclusive { owned.exclusive_local } else { owned.shared_local }
+        let sem_h = if exclusive { owned.exclusive_handle } else { owned.shared_handle }
+        let ok = if sem_local {
+            false
+        } else {
+            NtdllBHost.sem_wait(sem_h, RES_INFINITE) == STATUS_SUCCESS
+        }
+        if !ok {
+            res_cs_lock(p)
+            let cb = res_read_counts(p)
+            let cc = cb
+            res_cancel_wait(mut cc, owned, exclusive)
+            if cc != cb { res_write_counts(p, cc) }
+            res_cs_unlock(p)
+            return 0u8
+        }
+        admitted_reader = !exclusive
+    }
+    0u8
+}
+
+pub fn rtl_acquire_resource_exclusive(st: NtdllBState, resource: u64, wait: u8) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    res_acquire(st, resource, 1u32, wait)
+}
+
+pub fn rtl_acquire_resource_shared(st: NtdllBState, resource: u64, wait: u8) -> u8 needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    res_acquire(st, resource, 0u32, wait)
+}
+
+pub fn rtl_convert_shared_to_exclusive(st: NtdllBState, resource: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let _ = res_acquire(st, resource, 2u32, 1u8)
+}
+
+pub fn rtl_convert_exclusive_to_shared(st: NtdllBState, resource: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(owned) = st.resources.lookup(resource) else { return }
+    let tid = NtdllBHost.current_tid().to_u64()
+    res_cs_lock(resource)
+    let before = res_read_counts(resource)
+    let c = before
+    if c.active == -1i32 && c.owner == tid {
+        c.active = 1i32
+        c.owner = 0u64
+        let _ = res_admit_readers(mut c, owned)
+    }
+    if c != before { res_write_counts(resource, c) }
+    res_cs_unlock(resource)
+}
+
+pub fn rtl_release_resource(st: NtdllBState, resource: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    let .Some(owned) = st.resources.lookup(resource) else { return }
+    let tid = NtdllBHost.current_tid().to_u64()
+    res_cs_lock(resource)
+    let before = res_read_counts(resource)
+    let c = before
+    let writer = c.active < 0i32
+    let changed = false
+    if writer && c.owner == tid {
+        c.active += 1i32
+        changed = true
+    } else if c.active > 0i32 {
+        c.active -= 1i32
+        changed = true
+    }
+    if changed {
+        if c.active == 0i32 { c.owner = 0u64 }
+        let _ = res_grant_waiters(mut c, owned, writer)
+    }
+    if c != before { res_write_counts(resource, c) }
+    res_cs_unlock(resource)
+}
+
+pub fn rtl_dump_resource(st: NtdllBState, resource: u64) needs { port_guest_mem.GuestMemSys, NtdllBHost } {
+    if !st.resources.contains(resource) { return }
+    res_cs_lock(resource)
+    let c = res_read_counts(resource)
+    res_cs_unlock(resource)
+    let msg = "resource active count = ${c.active} waiting readers = ${c.readers} waiting writers = ${c.writers} owner thread = ${c.owner}"
+    NtdllBHost.debug_log(0u32, 1u32, msg)
+}
