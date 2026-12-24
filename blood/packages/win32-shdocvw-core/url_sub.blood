@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/{url_sub,search94}.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// Copyright 2005-2006 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// URL substitution and standard locations (`#138`, `#150`, `#151`, `#165`) and
+/// historical IE search/client helpers (`#191`, `#213`..`#217`, `#224`, `#227`).
+namespace win32_shdocvw_core
+
+priv const URLSUB_CLSID: u32 = 0x01u32
+priv const URLSUB_PRD: u32 = 0x02u32
+priv const URLSUB_PVER: u32 = 0x04u32
+priv const URLSUB_OS: u32 = 0x08u32
+priv const URLSUB_RFC1766: u32 = 0x10u32
+priv const URLSUB_OVER: u32 = 0x20u32
+priv const URLSUB_OLCID: u32 = 0x40u32
+priv const URLSUB_CLCID: u32 = 0x80u32
+priv const URLSUB_ALL: u32 = 0xFFu32
+
+priv const STDLOC_START_PAGE: u32 = 0x010Eu32
+priv const STDLOC_SEARCH_PAGE: u32 = 0x010Fu32
+priv const STDLOC_FIRST_HOME_PAGE_ONCE: u32 = 0x0110u32
+priv const STDLOC_FIRST_HOME_PAGE: u32 = 0x0111u32
+priv const STDLOC_LOCAL_PAGE: u32 = 0x0112u32
+priv const STDLOC_SEARCH_BAR: u32 = 0x0118u32
+
+priv const OS_NT: u32 = 0x01u32
+priv const OS_NT4ORGREATER: u32 = 0x03u32
+priv const OS_WIN2000ORGREATER_SUB: u32 = 0x04u32
+priv const OS_XPORGREATER: u32 = 0x12u32
+
+priv const IE_MAIN_KEY: str = "Software\\Microsoft\\Internet Explorer\\Main"
+priv const IE_POLICY_MAIN_KEY: str = "Software\\Policies\\Microsoft\\Internet Explorer\\Main"
+priv const IE_INTL_KEY: str = "Software\\Microsoft\\Internet Explorer\\International"
+priv const IE_SEARCH_KEY: str = "Software\\Microsoft\\Internet Explorer\\Search"
+priv const CLIENTS_PREFIX: str = "Software\\Clients\\"
+priv const CLIENT_KEY_CCH: u64 = 0x50u64
+
+priv fn read_reg_sz_str(root: u64, subkey: str, value: str) -> Option<str> needs { ShdocvwCoreHost } {
+    let rv = ShdocvwCoreHost.reg_get_value(root, subkey, .Some(value.clone()), RRF_RT_REG_SZ)
+    if rv.status != ERROR_SUCCESS || rv.data.len() < 2u64 || (rv.data.len() % 2u64) != 0u64 {
+        return .None
+    }
+    let units = utf16le_bytes_to_units(rv.data.view_of())
+    let capped = if units.len() > INTERNET_MAX_URL_LENGTH {
+        units_clone_slice(units.view_of(), 0u64, INTERNET_MAX_URL_LENGTH)
+    } else {
+        move units
+    }
+    .Some(units_to_str_lossy(capped.view_of()))
+}
+
+priv fn resolve_os_token() -> str needs { ShdocvwCoreHost } {
+    if !ShdocvwCoreHost.is_os(OS_NT) { return "" }
+    if ShdocvwCoreHost.is_os(OS_XPORGREATER) { return "N6" }
+    if ShdocvwCoreHost.is_os(OS_WIN2000ORGREATER_SUB) { return "N5" }
+    if ShdocvwCoreHost.is_os(OS_NT4ORGREATER) { return "N4" }
+    ""
+}
+
+priv fn resolve_over_token() -> str needs { ShdocvwCoreHost } {
+    if ShdocvwCoreHost.is_os(OS_NT) && ShdocvwCoreHost.is_os(OS_XPORGREATER) {
+        "5.1"
+    } else {
+        ""
+    }
+}
+
+priv fn valid_rfc1766_head(head: str) -> bool {
+    if head.is_empty() { return false }
+    let parts = head.split("-")
+    for p in parts {
+        if p.is_empty() || p.len() > 8u64 { return false }
+        for i in 0u64..p.len() {
+            if !is_ascii_alnum(p.byte(i)) { return false }
+        }
+    }
+    true
+}
+
+priv fn resolve_rfc1766() -> str needs { ShdocvwCoreHost } {
+    if read_reg_sz_str(HKEY_CURRENT_USER, IE_INTL_KEY, "AcceptLanguage") is .Some(raw) {
+        let cut = raw.len()
+        for i in 0u64..raw.len() {
+            let b = raw.byte(i)
+            if b == 44u8 || b == 59u8 {
+                cut = i
+                break
+            }
+        }
+        let head = raw[0u64..cut].trim()
+        if valid_rfc1766_head(head) && ShdocvwCoreHost.resolve_locale_tag(head) {
+            return head
+        }
+    }
+    let lcid = ShdocvwCoreHost.get_user_default_lcid()
+    if ShdocvwCoreHost.lcid_to_rfc1766(lcid) is .Some(tag) {
+        if !tag.is_empty() { return tag }
+    }
+    "en-us"
+}
+
+priv fn truncate_utf16_str(s: str, max_units: u64) -> str {
+    let units = str_to_units(s)
+    if units.len() <= max_units { return s.clone() }
+    let cut = units_clone_slice(units.view_of(), 0u64, max_units)
+    units_to_str_lossy(cut.view_of())
+}
+
+priv fn substitute_tokens(input: str, flags: u32) -> str needs { ShdocvwCoreHost } {
+    let max_u = INTERNET_MAX_URL_LENGTH - 1u64
+    let out = truncate_utf16_str(input, max_u)
+    if (flags & URLSUB_PRD) != 0u32 && out.contains("{SUB_PRD}") {
+        out = truncate_utf16_str(str_replace_once(out, "{SUB_PRD}", "ie"), max_u)
+    }
+    if (flags & URLSUB_PVER) != 0u32 && out.contains("{SUB_PVER}") {
+        out = truncate_utf16_str(str_replace_once(out, "{SUB_PVER}", "6.0"), max_u)
+    }
+    if (flags & URLSUB_OS) != 0u32 && out.contains("{SUB_OS}") {
+        let os = resolve_os_token()
+        out = truncate_utf16_str(str_replace_once(out, "{SUB_OS}", os), max_u)
+    }
+    if (flags & URLSUB_OVER) != 0u32 && out.contains("{SUB_OVER}") {
+        let over = resolve_over_token()
+        out = truncate_utf16_str(str_replace_once(out, "{SUB_OVER}", over), max_u)
+    }
+    if (flags & URLSUB_RFC1766) != 0u32 && out.contains("{SUB_RFC1766}") {
+        let lang = resolve_rfc1766()
+        out = truncate_utf16_str(str_replace_once(out, "{SUB_RFC1766}", lang), max_u)
+    }
+    if (flags & URLSUB_OLCID) != 0u32 && out.contains("{SUB_OLCID}") {
+        let olcid = format_hex_u16_lower((ShdocvwCoreHost.get_system_default_lcid() & 0xFFFFu32).to_u16())
+        out = truncate_utf16_str(str_replace_once(out, "{SUB_OLCID}", olcid), max_u)
+    }
+    if (flags & URLSUB_CLCID) != 0u32 && out.contains("{SUB_CLCID}") {
+        let clcid = format_hex_u16_lower((ShdocvwCoreHost.get_user_default_lcid() & 0xFFFFu32).to_u16())
+        out = truncate_utf16_str(str_replace_once(out, "{SUB_CLCID}", clcid), max_u)
+    }
+    if (flags & (URLSUB_CLSID | URLSUB_CLCID)) != 0u32 && out.contains("{SUB_CLSID}") {
+        let clsid = format_hex_u16_lower((ShdocvwCoreHost.get_user_default_lcid() & 0xFFFFu32).to_u16())
+        out = truncate_utf16_str(str_replace_once(out, "{SUB_CLSID}", clsid), max_u)
+    }
+    out
+}
+
+priv fn write_url_sub_wide_out(
+    dst_va: u64,
+    cap_u32: u32,
+    text: str,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if dst_va == 0u64 || cap_u32 == 0u32 { return E_INVALIDARG }
+    let cap_lim = cap_u32.to_u64() - 1u64
+    let max_lim = INTERNET_MAX_URL_LENGTH - 1u64
+    let limit = if cap_lim < max_lim { cap_lim } else { max_lim }
+    let units = str_to_units(text)
+    let trimmed = if units.len() > limit { units_clone_slice(units.view_of(), 0u64, limit) } else { move units }
+    if !accessible(dst_va, (trimmed.len() + 1u64) * 2u64, true) { return E_POINTER }
+    for i in 0u64..trimmed.len() {
+        let _ = wr_u16(dst_va + (i * 2u64), trimmed[i])
+    }
+    let _ = wr_u16(dst_va + (trimmed.len() * 2u64), 0u16)
+    S_OK
+}
+
+priv fn fn_url_substitution(
+    lp_url_va: u64,
+    lp_buf_va: u64,
+    cch_buf: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if lp_url_va == 0u64 || lp_buf_va == 0u64 || cch_buf == 0u32 { return E_INVALIDARG }
+    if !accessible(lp_buf_va, 2u64, true) { return E_POINTER }
+    let .Some(raw) = read_wide_checked(lp_url_va, INTERNET_MAX_URL_LENGTH, true) else {
+        return E_POINTER
+    }
+    let result = substitute_tokens(units_to_str_lossy(raw.view_of()), dw_flags)
+    write_url_sub_wide_out(lp_buf_va, cch_buf, result)
+}
+
+priv fn url_sub_load_string_inner(
+    hinst: u64,
+    uid: u32,
+    dw_flags: u32,
+) -> Option<str> needs { ShdocvwCoreHost } {
+    let inst = if hinst == 0u64 {
+        let h = ShdocvwCoreHost.get_module_handle_w(.Some(SHDOCVW_DLL))
+        if h == 0u64 { return .None }
+        h
+    } else {
+        hinst
+    }
+    let .Some(loaded) = ShdocvwCoreHost.load_string_w(inst, uid, INTERNET_MAX_URL_LENGTH.to_u32()) else {
+        return .None
+    }
+    if loaded.is_empty() { return .None }
+    let cap = INTERNET_MAX_URL_LENGTH - 1u64
+    let trimmed = if loaded.len() > cap { units_clone_slice(loaded.view_of(), 0u64, cap) } else { move loaded }
+    .Some(substitute_tokens(units_to_str_lossy(trimmed.view_of()), dw_flags))
+}
+
+priv fn fn_url_sub_load_string(
+    hinst: u64,
+    uid: u32,
+    lp_buf_va: u64,
+    cch_buf: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if lp_buf_va == 0u64 || cch_buf == 0u32 { return E_INVALIDARG }
+    if !accessible(lp_buf_va, 2u64, true) { return E_POINTER }
+    let .Some(result) = url_sub_load_string_inner(hinst, uid, dw_flags) else { return E_FAIL }
+    write_url_sub_wide_out(lp_buf_va, cch_buf, result)
+}
+
+priv fn fn_url_sub_reg_query_a(
+    psz_key_va: u64,
+    psz_val_va: u64,
+    f_use_hkcu: i32,
+    lp_buf_va: u64,
+    n_buf_max: u32,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if psz_key_va == 0u64 || lp_buf_va == 0u64 || n_buf_max == 0u32 { return E_INVALIDARG }
+    if !accessible(lp_buf_va, 1u64, true) { return E_POINTER }
+    let .Some(key_bytes) = read_ansi_checked(psz_key_va, INTERNET_MAX_URL_LENGTH + 1u64, false) else {
+        return E_POINTER
+    }
+    if key_bytes.len() >= INTERNET_MAX_URL_LENGTH { return E_INVALIDARG }
+    let .Some(key_w) = decode_ansi_with_host(key_bytes.view_of()) else { return E_INVALIDARG }
+    let key_str = units_to_str_lossy(key_w.view_of())
+
+    let val_str = if psz_val_va == 0u64 {
+        ""
+    } else {
+        let .Some(vb) = read_ansi_checked(psz_val_va, INTERNET_MAX_URL_LENGTH + 1u64, false) else {
+            return E_POINTER
+        }
+        if vb.len() >= INTERNET_MAX_URL_LENGTH { return E_INVALIDARG }
+        let .Some(vw) = decode_ansi_with_host(vb.view_of()) else { return E_INVALIDARG }
+        units_to_str_lossy(vw.view_of())
+    }
+
+    let raw_opt: Option<str> = if f_use_hkcu != WIN_FALSE {
+        match read_reg_sz_str(HKEY_CURRENT_USER, key_str, val_str) {
+            .Some(s) => .Some(move s)
+            .None => read_reg_sz_str(HKEY_LOCAL_MACHINE, key_str, val_str)
+        }
+    } else {
+        read_reg_sz_str(HKEY_LOCAL_MACHINE, key_str, val_str)
+    }
+    let .Some(raw) = raw_opt else { return E_FAIL }
+
+    let substituted = substitute_tokens(raw, dw_flags)
+    let wide_units = str_to_units(substituted)
+    let ansi = match encode_ansi_with_host(wide_units.view_of()) {
+        .Some(b) => move b
+        .None => std.bytes.of_str(substituted)
+    }
+    let cap_lim = n_buf_max.to_u64() - 1u64
+    let max_lim = INTERNET_MAX_URL_LENGTH - 1u64
+    let eff_lim = if cap_lim < max_lim { cap_lim } else { max_lim }
+    let copy_len = if ansi.len() < eff_lim { ansi.len() } else { eff_lim }
+    if !accessible(lp_buf_va, copy_len + 1u64, true) { return E_POINTER }
+    for i in 0u64..copy_len {
+        let _ = wr_u8(lp_buf_va + i, ansi[i])
+    }
+    let _ = wr_u8(lp_buf_va + copy_len, 0u8)
+    S_OK
+}
+
+priv fn query_start_page() -> Option<str> needs { ShdocvwCoreHost } {
+    let pairs: [(u64, str); 4] = [
+        (HKEY_LOCAL_MACHINE, IE_POLICY_MAIN_KEY)
+        (HKEY_CURRENT_USER, IE_POLICY_MAIN_KEY)
+        (HKEY_CURRENT_USER, IE_MAIN_KEY)
+        (HKEY_LOCAL_MACHINE, IE_MAIN_KEY)
+    ]
+    for p in pairs {
+        if read_reg_sz_str(p.0, p.1, "Start Page") is .Some(s) { return .Some(move s) }
+    }
+    .None
+}
+
+priv fn query_main_value(name: str) -> Option<(u64, str)> needs { ShdocvwCoreHost } {
+    let roots: [u64; 2] = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+    for r in roots {
+        if read_reg_sz_str(r, IE_MAIN_KEY, name) is .Some(s) { return .Some((r, move s)) }
+    }
+    .None
+}
+
+priv fn get_std_location_inner(dw_location: u32, cch_buffer: u32) -> Option<Vec<u16>> needs { ShdocvwCoreHost } {
+    let raw = ""
+    let found = false
+    let is_start = false
+    let delete_root: u64 = 0u64
+    match dw_location {
+        0x010Fu32 => {
+            if query_main_value("Search Page") is .Some(p) { raw = p.1; found = true }
+        }
+        0x0112u32 => {
+            if query_main_value("Local Page") is .Some(p) { raw = p.1; found = true }
+        }
+        0x0118u32 => {
+            if query_main_value("Search Bar") is .Some(p) { raw = p.1; found = true }
+        }
+        0x0110u32 => {
+            if query_main_value("First Home Page") is .Some(p) {
+                raw = p.1; found = true; delete_root = p.0
+            } else if query_start_page() is .Some(s) {
+                raw = move s; found = true; is_start = true
+            }
+        }
+        0x0111u32 => {
+            if query_main_value("First Home Page") is .Some(p) {
+                raw = p.1; found = true
+            } else if query_start_page() is .Some(s) {
+                raw = move s; found = true; is_start = true
+            }
+        }
+        _ => {
+            if query_start_page() is .Some(s) {
+                raw = move s; found = true; is_start = true
+            }
+        }
+    }
+    if !found { return .None }
+
+    let resolved = substitute_tokens(raw, URLSUB_ALL)
+    if is_start && str_eq_ci(resolved.trim(), "about:home") {
+        resolved = "about:blank"
+    }
+    let .Ok(canon) = qualify_url_str(resolved, IURL_SETURL_FL_GUESS_PROTOCOL) else {
+        return .None
+    }
+    let units = str_to_units(canon)
+    if units.len() + 1u64 > INTERNET_MAX_URL_LENGTH || cch_buffer.to_u64() <= units.len() {
+        return .None
+    }
+    if delete_root != 0u64 {
+        let ok = ShdocvwCoreHost.reg_open_key(delete_root, IE_MAIN_KEY, KEY_SET_VALUE, true)
+        if ok.status == ERROR_SUCCESS && ok.handle != 0u64 {
+            let _ = ShdocvwCoreHost.reg_delete_value(ok.handle, "First Home Page")
+            ShdocvwCoreHost.reg_close_key(ok.handle)
+        }
+    }
+    .Some(move units)
+}
+
+priv fn fn_get_std_location(
+    psz_buf_va: u64,
+    cch_buf: u32,
+    dw_loc: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if psz_buf_va == 0u64 || cch_buf == 0u32 { return E_INVALIDARG }
+    if !accessible(psz_buf_va, 2u64, true) { return E_POINTER }
+    let .Some(units) = get_std_location_inner(dw_loc, cch_buf) else { return E_FAIL }
+    if !accessible(psz_buf_va, (units.len() + 1u64) * 2u64, true) { return E_POINTER }
+    for i in 0u64..units.len() {
+        let _ = wr_u16(psz_buf_va + (i * 2u64), units[i])
+    }
+    let _ = wr_u16(psz_buf_va + (units.len() * 2u64), 0u16)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// search94.rs (#191, #213..#217, #224, #227)
+// ---------------------------------------------------------------------------
+
+priv const MAX_RAW_URL_BYTES: u64 = 131_072u64
+priv const URLSUB_ALL_FLAGS: u32 = 0xFFFF_FFFFu32
+
+priv fn sh_get_value_w_units(
+    root: u64,
+    subkey: str,
+    val_name: str,
+    cch_max: u64,
+) -> Option<Vec<u16>> needs { ShdocvwCoreHost } {
+    if cch_max == 0u64 { return .None }
+    let rv = ShdocvwCoreHost.sh_get_value(root, subkey, val_name, true)
+    let len = rv.data.len()
+    let max_bytes = checked_mul64(cch_max, 2u64) ?? std.u64.MAX
+    if rv.status != ERROR_SUCCESS || len > max_bytes || len > MAX_RAW_URL_BYTES {
+        return .None
+    }
+    if (rv.reg_type != REG_SZ && rv.reg_type != REG_EXPAND_SZ) || len < 2u64 || (len % 2u64) != 0u64 {
+        return .None
+    }
+    if rv.data[len - 2u64] != 0u8 || rv.data[len - 1u64] != 0u8 { return .None }
+    .Some(utf16le_bytes_to_units(rv.data.view_of()))
+}
+
+priv fn write_wide_as_ansi_guest(
+    wide: [u16],
+    dst_va: u64,
+    cch_dst: i32,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if dst_va == 0u64 || cch_dst <= 0i32 || !valid_buffer(dst_va, 1u64, true) { return false }
+    let trimmed = units_trim_nul(wide)
+    let ansi = match encode_ansi_with_host(trimmed.view_of()) {
+        .Some(b) => move b
+        .None => {
+            let _ = wr_u8(dst_va, 0u8)
+            return true
+        }
+    }
+    let max_chars = cch_dst.cast_unsigned().to_u64() - 1u64
+    let copy_len = if ansi.len() < max_chars { ansi.len() } else { max_chars }
+    if !valid_buffer(dst_va, copy_len + 1u64, true) {
+        let _ = wr_u8(dst_va, 0u8)
+        return false
+    }
+    for i in 0u64..copy_len {
+        let _ = wr_u8(dst_va + i, ansi[i])
+    }
+    let _ = wr_u8(dst_va + copy_len, 0u8)
+    true
+}
+
+priv fn fn_sh_is_registered_client(client_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let .Some(client_u) = read_wide_checked(client_va, MAX_WIDE_SCAN, true) else { return WIN_FALSE }
+    let key_u = str_to_units(CLIENTS_PREFIX)
+    let avail = sat_sub_u64(CLIENT_KEY_CCH - 1u64, key_u.len())
+    let take = if client_u.len() < avail { client_u.len() } else { avail }
+    for i in 0u64..take { key_u.push(client_u[i]) }
+    key_u.push(0u16)
+    let .Some(cb) = ShdocvwCoreHost.reg_query_default_len_w(HKEY_LOCAL_MACHINE, key_u.view_of()) else {
+        return WIN_FALSE
+    }
+    if cb > 2u32 { WIN_TRUE } else { WIN_FALSE }
+}
+
+priv fn fn_use_custom_internet_search() -> i32 needs { ShdocvwCoreHost } {
+    let rv = ShdocvwCoreHost.sh_get_value(HKEY_CURRENT_USER, IE_MAIN_KEY, "Use Custom Search URL", true)
+    if rv.status == ERROR_SUCCESS && rv.reg_type == REG_DWORD && rv.data.len() == 4u64 {
+        let v = slice_u32_le(rv.data.view_of(), 0u64) ?? 0u32
+        if v != 0u32 { return -1i32 }
+    }
+    0i32
+}
+
+priv fn get_search_assistant_inner(
+    cch_url: u64,
+    f_substitute: i32,
+    f_customize: i32,
+) -> Option<Vec<u16>> needs { ShdocvwCoreHost } {
+    let val_name = if f_customize != WIN_FALSE { "CustomizeSearch" } else { "SearchAssistant" }
+    if f_substitute == WIN_FALSE {
+        return sh_get_value_w_units(HKEY_LOCAL_MACHINE, IE_SEARCH_KEY, val_name, cch_url)
+    }
+    let .Some(raw) = sh_get_value_w_units(HKEY_LOCAL_MACHINE, IE_SEARCH_KEY, val_name, INTERNET_MAX_URL_LENGTH) else {
+        return .None
+    }
+    let sub = substitute_tokens(units_to_str_lossy(raw.view_of()), URLSUB_ALL_FLAGS)
+    .Some(str_to_units(sub))
+}
+
+priv fn fn_get_search_assistant_url_w(
+    psz_url_va: u64,
+    cch_url: i32,
+    f_substitute: i32,
+    f_customize: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if psz_url_va == 0u64 || cch_url <= 0i32 || !valid_buffer(psz_url_va, 2u64, true) {
+        return WIN_FALSE
+    }
+    let _ = wr_u16(psz_url_va, 0u16)
+    let cap = cch_url.cast_unsigned().to_u64()
+    if f_substitute == WIN_FALSE {
+        let .Some(units) = get_search_assistant_inner(cap, f_substitute, f_customize) else {
+            return WIN_FALSE
+        }
+        return if write_wide_z_checked(psz_url_va, cap, units.view_of()) { WIN_TRUE } else { WIN_FALSE }
+    }
+    let .Some(units) = get_search_assistant_inner(cap, f_substitute, f_customize) else {
+        return WIN_FALSE
+    }
+    let hr = write_url_sub_wide_out(psz_url_va, cch_url.cast_unsigned(), units_to_str_lossy(units.view_of()))
+    if hr >= 0i32 { WIN_TRUE } else { WIN_FALSE }
+}
+
+priv fn fn_get_search_assistant_url_a(
+    psz_url_va: u64,
+    cch_url: i32,
+    f_substitute: i32,
+    f_customize: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if psz_url_va == 0u64 || cch_url <= 0i32 || !valid_buffer(psz_url_va, 1u64, true) {
+        return WIN_FALSE
+    }
+    match get_search_assistant_inner(INTERNET_MAX_URL_LENGTH, f_substitute, f_customize) {
+        .Some(wide) => {
+            if !write_wide_as_ansi_guest(wide.view_of(), psz_url_va, cch_url) { return WIN_FALSE }
+            WIN_TRUE
+        }
+        .None => {
+            let empty: [u16; 1] = [0u16]
+            let _ = write_wide_as_ansi_guest(empty, psz_url_va, cch_url)
+            WIN_FALSE
+        }
+    }
+}
+
+priv fn get_default_search_inner(cch_url: u64, f_substitute: i32) -> (bool, Vec<u16>, bool) needs { ShdocvwCoreHost } {
+    if fn_use_custom_internet_search() != 0i32 {
+        if sh_get_value_w_units(HKEY_CURRENT_USER, IE_MAIN_KEY, "Search Bar", cch_url) is .Some(u) {
+            return (true, move u, false)
+        }
+    }
+    match get_search_assistant_inner(cch_url, f_substitute, WIN_FALSE) {
+        .Some(u) => (true, move u, f_substitute != WIN_FALSE)
+        .None => (false, [], false)
+    }
+}
+
+priv fn fn_get_default_internet_search_url_w(
+    psz_url_va: u64,
+    cch_url: i32,
+    f_substitute: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if psz_url_va == 0u64 || cch_url <= 0i32 || !valid_buffer(psz_url_va, 2u64, true) {
+        return WIN_FALSE
+    }
+    let _ = wr_u16(psz_url_va, 0u16)
+    let cap = cch_url.cast_unsigned().to_u64()
+    let (ok, units, used_sub) = get_default_search_inner(cap, f_substitute)
+    if !ok { return WIN_FALSE }
+    if used_sub {
+        let hr = write_url_sub_wide_out(psz_url_va, cch_url.cast_unsigned(), units_to_str_lossy(units.view_of()))
+        if hr >= 0i32 { WIN_TRUE } else { WIN_FALSE }
+    } else {
+        if write_wide_z_checked(psz_url_va, cap, units.view_of()) { WIN_TRUE } else { WIN_FALSE }
+    }
+}
+
+priv fn fn_get_default_internet_search_url_a(
+    psz_url_va: u64,
+    cch_url: i32,
+    f_substitute: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if psz_url_va == 0u64 || cch_url <= 0i32 || !valid_buffer(psz_url_va, 1u64, true) {
+        return WIN_FALSE
+    }
+    let (ok, wide, _) = get_default_search_inner(INTERNET_MAX_URL_LENGTH, f_substitute)
+    if !write_wide_as_ansi_guest(wide.view_of(), psz_url_va, cch_url) { return WIN_FALSE }
+    if ok { WIN_TRUE } else { WIN_FALSE }
+}
+
+priv fn fn_is_reset_web_settings_required() -> i32 needs { ShdocvwCoreHost } {
+    let .Some(win_dir) = ShdocvwCoreHost.get_windows_directory() else { return WIN_FALSE }
+    let wd_u = str_to_units(win_dir)
+    if wd_u.is_empty() || wd_u.len() >= MAX_PATH_CHARS { return WIN_FALSE }
+    let suffix = str_to_units("\\inf\\iereset.inf")
+    for u in suffix {
+        if wd_u.len() >= MAX_PATH_CHARS - 1u64 { break }
+        wd_u.push(u)
+    }
+    wd_u.push(0u16)
+    let .Some(inf_raw) = ShdocvwCoreHost.sh_get_ini_string_w(
+        "Strings",
+        "START_PAGE_URL",
+        MAX_PATH_CHARS.to_u32(),
+        wd_u.view_of(),
+    ) else {
+        return WIN_FALSE
+    }
+    if inf_raw.is_empty() { return WIN_FALSE }
+    let inf_u = units_trim_nul(inf_raw.view_of())
+    let open = ShdocvwCoreHost.reg_open_key(HKEY_LOCAL_MACHINE, IE_MAIN_KEY, KEY_READ, true)
+    if open.status != ERROR_SUCCESS || open.handle == 0u64 { return WIN_FALSE }
+    let rv = ShdocvwCoreHost.reg_query_value(open.handle, .Some("Default_Page_URL"), true)
+    ShdocvwCoreHost.reg_close_key(open.handle)
+    if rv.status != ERROR_SUCCESS || (rv.reg_type != REG_SZ && rv.reg_type != REG_EXPAND_SZ)
+        || (rv.data.len() % 2u64) != 0u64 || rv.data.len() > MAX_PATH_CHARS * 2u64
+    {
+        return WIN_FALSE
+    }
+    let reg_u = utf16le_bytes_to_units(rv.data.view_of())
+    let reg_trim = if reg_u.len() > MAX_PATH_CHARS - 1u64 {
+        units_clone_slice(reg_u.view_of(), 0u64, MAX_PATH_CHARS - 1u64)
+    } else {
+        move reg_u
+    }
+    if !units_eq(reg_trim.view_of(), inf_u.view_of()) { WIN_TRUE } else { WIN_FALSE }
+}
+
+priv fn fn_sh_use_classic_toolbar_glyphs() -> i32 needs { ShdocvwCoreHost } {
+    let .Some(color_res) = ShdocvwCoreHost.sh_get_cur_color_res() else { return WIN_FALSE }
+    if color_res <= 8u32 { return WIN_TRUE }
+    let .Some(ui_ver) = ShdocvwCoreHost.get_ui_version() else { return WIN_FALSE }
+    if ui_ver <= 5u32 { WIN_TRUE } else { WIN_FALSE }
+}

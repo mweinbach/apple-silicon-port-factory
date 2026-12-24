@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/{restrictions,webview}.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec and include/urlmon.idl.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// Copyright 2005-2006 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `SHDOCVW` restriction evaluation (`SHRestricted2A/W` `#158`/`#159`, `#160`,
+/// `#173`) and `EnsureWebViewRegSettings` (`#176`).
+namespace win32_shdocvw_core
+
+priv const PUAF_NOUI: u64 = 0x0000_0001u64
+priv const URLACTION_INFODELIVERY_NO_ADDING_CHANNELS: u32 = 0x0000_1D00u32
+
+priv const KEY_REST_EXPLORER: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer"
+priv const KEY_REST_INFODELIVERY: str = "Software\\Policies\\Microsoft\\Internet Explorer\\Infodelivery\\Restrictions"
+priv const KEY_REST_IE: str = "Software\\Policies\\Microsoft\\Internet Explorer\\Restrictions"
+priv const KEY_REST_IE_TOOLBARS: str = "Software\\Policies\\Microsoft\\Internet Explorer\\Toolbars\\Restrictions"
+
+priv const RESTRICTIONS2_IDS: [u32; 99] = [
+    0x0000_0001u32, 0x0000_0002u32, 0x0000_0003u32, 0x0000_0004u32, 0x0000_0005u32
+    0x0000_0006u32, 0x0000_0007u32, 0x0000_0008u32, 0x0000_0009u32, 0x0000_000Au32
+    0x0000_000Bu32, 0x0000_000Cu32, 0x0000_000Du32, 0x0000_000Eu32, 0x0000_000Fu32
+    0x0000_0010u32, 0x0000_0011u32, 0x0000_0012u32, 0x0000_0013u32, 0x0000_0014u32
+    0x0000_0015u32, 0x0000_0016u32, 0x0000_0017u32, 0x0000_0018u32, 0x0000_0019u32
+    0x0000_001Au32, 0x0000_001Bu32, 0x0000_001Cu32, 0x0000_001Du32, 0x0000_001Eu32
+    0x0000_001Fu32, 0x0000_0020u32, 0x0000_0021u32, 0x0000_0022u32, 0x0000_0023u32
+    0x5000_0001u32, 0x5000_0002u32, 0x5000_0003u32, 0x5000_0004u32, 0x5000_0005u32
+    0x5000_0006u32, 0x5000_0007u32, 0x5000_0008u32, 0x5000_0009u32, 0x5000_000Au32
+    0x5000_000Bu32, 0x5000_000Cu32, 0x5000_000Du32, 0x5000_000Eu32, 0x5000_000Fu32
+    0x5000_0010u32, 0x5000_0011u32, 0x5000_0012u32, 0x5000_0013u32, 0x5000_0014u32
+    0x5000_0015u32, 0x5000_0016u32, 0x5000_0017u32, 0x5000_0018u32, 0x5000_0019u32
+    0x5000_001Au32, 0x5000_001Bu32, 0x5000_001Cu32, 0x5000_001Du32, 0x5000_001Eu32
+    0x5000_001Fu32, 0x5000_0020u32
+    0x6000_0001u32, 0x6000_0002u32, 0x6000_0003u32, 0x6000_0004u32, 0x6000_0005u32
+    0x6000_0006u32, 0x6000_0007u32, 0x6000_0008u32, 0x6000_0009u32, 0x6000_000Au32
+    0x6000_000Bu32, 0x6000_000Cu32, 0x6000_000Du32, 0x6000_000Eu32, 0x6000_000Fu32
+    0x6000_0010u32, 0x6000_0011u32, 0x6000_0012u32, 0x6000_0013u32, 0x6000_0014u32
+    0x6000_0015u32, 0x6000_0016u32, 0x6000_0017u32, 0x6000_0018u32, 0x6000_0019u32
+    0x6000_0020u32, 0x6000_0021u32, 0x6000_0022u32, 0x6000_0023u32, 0x6000_0024u32
+    0x6000_0025u32, 0x6000_0026u32
+]
+
+priv const RESTRICTIONS2_KEYS: [u8; 99] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    0u8, 0u8, 0u8, 0u8, 0u8
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8
+    1u8, 1u8
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8
+    2u8, 2u8, 2u8, 3u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8
+    2u8, 2u8, 3u8, 3u8, 3u8, 2u8, 2u8, 2u8, 2u8, 2u8
+    2u8, 2u8
+]
+
+priv const RESTRICTIONS2_VALS: [str; 99] = [
+    "NoToolbarCustomize", "NoBandCustomize", "SmallIcons", "LockIconSize", "SpecifyDefaultButtons"
+    "Btn_Back", "Btn_Forward", "Btn_Stop", "Btn_Refresh", "Btn_Home"
+    "Btn_Search", "Btn_History", "Btn_Favorites", "Btn_Folders", "Btn_Fullscreen"
+    "Btn_Tools", "Btn_MailNews", "Btn_Size", "Btn_Print", "Btn_Edit"
+    "Btn_Discussions", "Btn_Cut", "Btn_Copy", "Btn_Paste", "Btn_Encoding"
+    "NoInstrumentation", "NoWindowsUpdate", "NoExpandedNewMenu", "NoFileUrl", "Btn_PrintPreview"
+    "Btn_Media", "Btn_Panning", "Btn_Feeds", "Btn_Page", "Btn_Help"
+    "NoChannelUI", "NoAddingChannels", "NoEditingChannels", "NoRemovingChannels", "NoAddingSubscriptions"
+    "NoEditingSubscriptions", "NoRemovingSubscriptions", "NoChannelLogging", "NoManualUpdates", "NoScheduledUpdates"
+    "NoUnattendedDialing", "NoChannelContent", "NoSubscriptionContent", "NoEditingScheduleGroups", "MaxChannelSize"
+    "MaxSubscriptionSize", "MaxChannelCount", "MaxSubscriptionCount", "MinUpdateInterval", "UpdateExcludeBegin"
+    "UpdateExcludeEnd", "UpdateInNewProcess", "MaxWebCrawlLevels", "MaxChannelLevels", "NoSubscriptionPasswords"
+    "NoBrowserSaveWebComplete", "NoSearchCustomization", "NoSplash", "NoSearchBox", "NoChangeDefaultSearchProvider"
+    "AddPolicySearchProviders", "UsePolicySearchProvidersOnly"
+    "NoFileOpen", "NoFileNew", "NoBrowserSaveAs", "NoBrowserOptions", "NoFavorites"
+    "NoSelectDownloadDir", "NoBrowserContextMenu", "NoBrowserClose", "NoOpeninNewWnd", "NoTheaterMode"
+    "NoFindFiles", "NoViewSource", "RestGoMenu", "NoToolbarOptions", "NoHelpItemTipOfTheDay"
+    "NoHelpItemNetscapeHelp", "NoHelpItemTutorial", "NoHelpItemSendFeedback", "AlwaysPromptWhenDownload", "NoNavButtons"
+    "NoHelpMenu", "NoBrowserBars", "NoToolBar", "NoAddressBar", "NoLinksBar"
+    "NoPrinting", "No_LaunchMediaBar", "No_MediaBarOnlineContent", "NoCrashDetection", "NoExtensionManagement"
+    "NoPopupManagement", "NoDefaultTextSize"
+]
+
+priv fn restriction_subkey(kind: u8) -> str {
+    match kind {
+        0u8 => KEY_REST_EXPLORER
+        1u8 => KEY_REST_INFODELIVERY
+        2u8 => KEY_REST_IE
+        _ => KEY_REST_IE_TOOLBARS
+    }
+}
+
+priv fn find_restriction_index(id: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = RESTRICTIONS2_IDS.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        let cur = RESTRICTIONS2_IDS[mid]
+        if cur == id { return .Some(mid) }
+        if cur < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn read_policy_dword(root: u64, subkey: str, value: str) -> Option<u32> needs { ShdocvwCoreHost } {
+    let rv = ShdocvwCoreHost.reg_get_value(root, subkey, .Some(value.clone()), RRF_RT_REG_DWORD | RRF_RT_REG_BINARY)
+    if rv.status != ERROR_SUCCESS || rv.data.len() != 4u64 { return .None }
+    slice_u32_le(rv.data.view_of(), 0u64)
+}
+
+priv fn eval_url_infodelivery_action(
+    mut state: ShdocvwCoreState,
+    rest: u32,
+    url_units: [u16],
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if rest < 0x5000_0002u32 || rest > 0x5000_0008u32 { return .None }
+    if url_units.len() == 0u64 || url_units.len() >= MAX_WIDE_SCAN { return .None }
+    let sec = ShdocvwCoreHost.co_internet_create_security_manager()
+    if sec.hr < 0i32 || sec.ptr == 0u64 { return .None }
+    let mgr = sec.ptr
+    if com_method_target(state, mgr, 7u64).is_none() {
+        com_call_release(mut state, mgr)
+        return .None
+    }
+    let url_va = alloc_scratch_wide(mut state, url_units)
+    let pol_va = internal_alloc(mut state, 4u64, true)
+    if url_va == 0u64 || pol_va == 0u64 {
+        let _ = internal_free(mut state, url_va)
+        let _ = internal_free(mut state, pol_va)
+        com_call_release(mut state, mgr)
+        return .None
+    }
+    let action = URLACTION_INFODELIVERY_NO_ADDING_CHANNELS + (rest - 0x5000_0002u32)
+    let call_res = com_call9(
+        mut state,
+        mgr,
+        7u64,
+        url_va,
+        action.to_u64(),
+        pol_va,
+        4u64,
+        0u64,
+        0u64,
+        PUAF_NOUI,
+        0u64,
+    )
+    let pol = rd_u32(pol_va) ?? 0u32
+    let _ = internal_free(mut state, url_va)
+    let _ = internal_free(mut state, pol_va)
+    com_call_release(mut state, mgr)
+    let .Some(raw_hr) = call_res else { return .None }
+    if to_i32(raw_hr) >= 0i32 {
+        .Some(if (pol & 0x0Fu32) != 0u32 { 1u32 } else { 0u32 })
+    } else {
+        .None
+    }
+}
+
+priv fn sh_restricted2_units(
+    mut state: ShdocvwCoreState,
+    restriction: u32,
+    url_opt: Option<Vec<u16>>,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if reserved != 0u32 { return 0u32 }
+    let .Some(idx) = find_restriction_index(restriction) else { return 0u32 }
+    if url_opt is .Some(units) {
+        if eval_url_infodelivery_action(mut state, restriction, units.view_of()) is .Some(zv) {
+            return zv
+        }
+    }
+    let subkey = restriction_subkey(RESTRICTIONS2_KEYS[idx])
+    let val = RESTRICTIONS2_VALS[idx]
+    if read_policy_dword(HKEY_LOCAL_MACHINE, subkey, val) is .Some(hv) { return hv }
+    read_policy_dword(HKEY_CURRENT_USER, subkey, val) ?? 0u32
+}
+
+/// Evaluate `SHRestricted2W` (`#159`); also exposed for `win32-shdocvw-ext` (`splash438.rs`).
+pub fn sh_restricted2_w_with_host(
+    mut state: ShdocvwCoreState,
+    restriction: u32,
+    url_va: u64,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let url_opt: Option<Vec<u16>> = if url_va == 0u64 {
+        .None
+    } else {
+        read_wide_checked(url_va, MAX_WIDE_SCAN, true)
+    }
+    sh_restricted2_units(mut state, restriction, url_opt, reserved)
+}
+
+pub fn sh_restricted2_w(
+    mut state: ShdocvwCoreState,
+    restriction: u32,
+    url_va: u64,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    provide { ShdocvwCoreHost.Unavailable } {
+        sh_restricted2_w_with_host(mut state, restriction, url_va, reserved)
+    }
+}
+
+priv fn fn_sh_is_restricted2_w(
+    mut state: ShdocvwCoreState,
+    hwnd: u64,
+    restriction: u32,
+    url_va: u64,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if sh_restricted2_w_with_host(mut state, restriction, url_va, reserved) != 0u32 {
+        ShdocvwCoreHost.sh_restricted_message_box(hwnd)
+        WIN_TRUE
+    } else {
+        WIN_FALSE
+    }
+}
+
+priv fn fn_sh_is_restricted(hwnd: u64, rest: u32) -> i32 needs { ShdocvwCoreHost } {
+    if ShdocvwCoreHost.sh_restricted(rest) != 0u32 {
+        ShdocvwCoreHost.sh_restricted_message_box(hwnd)
+        WIN_TRUE
+    } else {
+        WIN_FALSE
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #176 EnsureWebViewRegSettings (webview.rs)
+// ---------------------------------------------------------------------------
+
+priv fn webview_ext_installed(root: u64, ext: str) -> bool needs { ShdocvwCoreHost } {
+    let res = ShdocvwCoreHost.reg_open_key(root, ext, KEY_READ, false)
+    if res.status != ERROR_SUCCESS || res.handle == 0u64 { return false }
+    let q0 = ShdocvwCoreHost.reg_query_value(res.handle, .Some(""), false)
+    let q1 = ShdocvwCoreHost.reg_query_value(res.handle, .Some("Content Type"), false)
+    ShdocvwCoreHost.reg_close_key(res.handle)
+    q0.status == ERROR_SUCCESS && q1.status == ERROR_SUCCESS
+}
+
+priv fn fn_ensure_webview_settings() needs { ShdocvwCoreHost } {
+    let root = HKEY_CLASSES_ROOT
+    if webview_ext_installed(root, ".htm") && webview_ext_installed(root, ".html") {
+        return
+    }
+    let exts: [str; 2] = [".htm", ".html"]
+    for ext in exts {
+        let cr = ShdocvwCoreHost.reg_create_key(root, ext, 3u32, false)
+        if cr.status != ERROR_SUCCESS || cr.handle == 0u64 { continue }
+        let q0 = ShdocvwCoreHost.reg_query_value(cr.handle, .Some(""), false)
+        if q0.status == ERROR_FILE_NOT_FOUND || (q0.status == ERROR_SUCCESS && q0.data.len() <= 1u64) {
+            let v0 = str_to_ansi_z("htmlfile")
+            let _ = ShdocvwCoreHost.reg_set_value(cr.handle, .Some(""), REG_SZ, v0.view_of(), false)
+        }
+        let q1 = ShdocvwCoreHost.reg_query_value(cr.handle, .Some("Content Type"), false)
+        if q1.status == ERROR_FILE_NOT_FOUND {
+            let v1 = str_to_ansi_z("text/html")
+            let _ = ShdocvwCoreHost.reg_set_value(cr.handle, .Some("Content Type"), REG_SZ, v1.view_of(), false)
+        }
+        ShdocvwCoreHost.reg_close_key(cr.handle)
+    }
+}

@@ -1,0 +1,663 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw.rs and owned slice 0x7C unit tests,
+// plus Wine 12.0-rc2 dlls/shdocvw/tests/.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// Copyright 2005 Michael Jung
+// Copyright 2005-2006 Jacek Caban for CodeWeavers
+// Copyright 2008 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core catalog, registration, lifecycle, fail-closed, standalone export, and
+/// pure-helper unit tests for `win32_shdocvw_core` (slot `0x7C`).
+namespace win32_shdocvw_core
+
+priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = match try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    assert va != 0u64
+    assert zero_guest(va, bytes)
+    va
+}
+
+priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, bytes)).is_ok()
+    }
+}
+
+priv fn t_wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..s.len() {
+        let _ = wr_u8(va + i, s.byte(i))
+    }
+    let _ = wr_u8(va + s.len(), 0u8)
+}
+
+priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let u = str_to_units(s)
+    for i in 0u64..u.len() {
+        let _ = wr_u16(va + (i * 2u64), u[i])
+    }
+    let _ = wr_u16(va + (u.len() * 2u64), 0u16)
+}
+
+priv fn t_wr_guid(va: u64, g: [u8; 16]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..16u64 {
+        let _ = wr_u8(va + i, g[i])
+    }
+}
+
+priv fn t_rd_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    provide { ShdocvwCoreHost.Unavailable } {
+        read_ansi_opt_str(va, max_len) ?? ""
+    }
+}
+
+priv fn t_rd_w(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    provide { ShdocvwCoreHost.Unavailable } {
+        read_wide_opt_str(va, max_len) ?? ""
+    }
+}
+
+priv fn t_call_name(
+    mut state: ShdocvwCoreState,
+    name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_ord(
+    mut state: ShdocvwCoreState,
+    ord: u16,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_ordinal(ord) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_name_host(
+    mut state: ShdocvwCoreState,
+    name: str,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    stack_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let .Some(id) = export_id_by_name(name) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, stack_va)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_call_ord_host(
+    mut state: ShdocvwCoreState,
+    ord: u16,
+    a0: u64, a1: u64, a2: u64, a3: u64,
+    stack_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let .Some(id) = export_id_by_ordinal(ord) else {
+        assert false
+        return 0u64
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return 0u64
+    }
+    let .Some(r) = dispatch_va_with_host(mut state, tok, Win64Args.from_regs(a0, a1, a2, a3, stack_va)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_com_call_host(
+    mut state: ShdocvwCoreState,
+    obj: u64,
+    slot: u64,
+    a1: u64, a2: u64, a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let vt = rd_u64(obj) ?? 0u64
+    let fn_va = rd_u64(vt + (slot * 8u64)) ?? 0u64
+    let .Some(r) = dispatch_va_with_host(mut state, fn_va, Win64Args.from_regs(obj, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_build_ie_url_pidl(url: str, unicode: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // Root item: 0x14 bytes (cb=20, SHID_ROOT_REGITEM, 0, CLSID_INTERNET).
+    b.push_u16_le(0x14u16)
+    b.push_byte(SHID_ROOT_REGITEM)
+    b.push_byte(0u8)
+    for i in 0u64..16u64 { b.push_byte(CLSID_INTERNET[i]) }
+    // Child item: cb, URLID_URL, flags, u32 pad, payload.
+    if unicode {
+        let u = str_to_units_z(url)
+        let cb = (8u64 + (u.len() * 2u64)).to_u16()
+        b.push_u16_le(cb)
+        b.push_byte(URLID_URL)
+        b.push_byte(URLID_FLAG_UNICODE)
+        b.push_u32_le(0u32)
+        for ch in u { b.push_u16_le(ch) }
+    } else {
+        let cb = (8u64 + url.len() + 1u64).to_u16()
+        b.push_u16_le(cb)
+        b.push_byte(URLID_URL)
+        b.push_byte(0u8)
+        b.push_u32_le(0u32)
+        b.push_str(url)
+        b.push_byte(0u8)
+    }
+    b.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "registration counts, ordinal-only hiding, forward #190, overlap, and preservation" {
+    assert DISPATCH_BASE == 0xFFFF_4000_7C00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 85u64
+    assert NAMED_EXPORT_COUNT == 49u64
+    assert ORDINAL_ONLY_EXPORT_COUNT == 36u64
+    assert FORWARD_COUNT == 1u64
+    assert TOTAL_TSV_EXPORT_COUNT == 86u64
+    assert FIXED_ORDINAL_COUNT == 61u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert DISPATCH_END == 0xFFFF_4000_7C00_0550u64
+    assert VTABLE_BASE == 0xFFFF_4000_7C01_0000u64
+    assert VTABLE_COUNT == 29u64
+    assert VTABLE_END == 0xFFFF_4000_7C01_01D0u64
+    assert DISPATCH_END < VTABLE_BASE
+    assert VTABLE_END < DISPATCH_LIMIT
+    assert NEW_BUILTIN_DLL_NAMES.len() == 1u64
+    assert NEW_BUILTIN_DLL_NAMES[0] == "shdocvw.dll"
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX, 16u64)) is .Err(.AddressOverflow)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 0x100u64, 16u64)) is .Err(.AddressOverflow)
+    assert !reg.contains_direct(SHDOCVW_DLL, .Name("WhichPlatform"))
+
+    let stats = register_exports(mut reg)
+    assert stats.names_registered == 49u64
+    assert stats.names_skipped == 0u64
+    assert stats.ordinals_registered == 60u64
+    assert stats.ordinals_skipped == 0u64
+    assert stats.forwards_registered == 1u64
+    assert stats.forwards_skipped == 0u64
+
+    let named_cnt: u64 = 0u64
+    let dual_cnt: u64 = 0u64
+    let ord_only_cnt: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        assert !export_uses_xmm(id)
+        let .Some(tok) = export_token(id) else { assert false; return }
+        assert tok == DISPATCH_BASE + (i * 16u64)
+        assert is_dispatch_va(tok)
+        assert is_export_va(tok)
+        assert !is_vtable_va(tok)
+        if export_name_by_id(id) is .Some(nm) {
+            assert !is_ordinal_only(id)
+            assert i < NAMED_EXPORT_COUNT
+            named_cnt += 1u64
+            assert export_id_by_name(nm) == .Some(id)
+            assert export_label_by_id(id) == .Some(nm.clone())
+            assert reg.contains_direct(SHDOCVW_DLL, .Name(nm.clone()))
+            if ordinal_for_id(id) is .Some(o) {
+                dual_cnt += 1u64
+                assert export_id_by_ordinal(o) == .Some(id)
+                assert reg.contains_direct(SHDOCVW_DLL, .Ordinal(o))
+            }
+        } else {
+            assert is_ordinal_only(id)
+            assert i >= NAMED_EXPORT_COUNT
+            ord_only_cnt += 1u64
+            let .Some(o) = ordinal_for_id(id) else { assert false; return }
+            assert export_id_by_ordinal(o) == .Some(id)
+            assert reg.contains_direct(SHDOCVW_DLL, .Ordinal(o))
+            assert export_label_by_id(id) == .Some("#$o")
+            assert !reg.contains_direct(SHDOCVW_DLL, .Name("#$o"))
+            assert export_id_by_name("#$o").is_none()
+        }
+    }
+    assert named_cnt == 49u64
+    assert dual_cnt == 24u64
+    assert ord_only_cnt == 36u64
+    assert export_name_by_id(85u32).is_none()
+    assert ordinal_for_id(85u32).is_none()
+    assert export_id_by_ordinal(0u16).is_none()
+    assert export_id_by_ordinal(190u16).is_none()
+
+    // Forward #190 -> shlwapi.dll!SHRunIndirectRegClientCommand (ordinal-only).
+    assert reg.contains_direct(SHDOCVW_DLL, .Ordinal(190u16))
+    assert !reg.contains_direct(SHDOCVW_DLL, .Name("#190"))
+    let fwds = forward_exports()
+    assert fwds.len() == 1u64
+    assert fwds[0].ordinal == 190u16
+    assert fwds[0].ordinal_only
+    assert fwds[0].target_dll == "shlwapi.dll"
+    assert fwds[0].target_name == "SHRunIndirectRegClientCommand"
+    assert fwds[0].target_ordinal == 467u16
+
+    // Resolve #190 once target exists in shlwapi.dll.
+    reg.register_export(SHLWAPI_DLL, .Name("SHRunIndirectRegClientCommand"), .FnPtr(0x1234_5670u64))
+    let .Ok(res190) = try reg.resolve_detailed(SHDOCVW_DLL, .Ordinal(190u16)) else {
+        assert false
+        return
+    }
+    assert res190.hops == 1u64
+    assert res190.target is .FnPtr(0x1234_5670u64)
+
+    let ords = ordinal_exports()
+    assert ords.len() == 61u64
+    assert ords[60].ordinal == 190u16
+    assert ords[60].is_forward
+
+    // Private wine-12 .spec names must never be registered by name.
+    let hidden: [str; 12] = [
+        "CreateShortcutInDirW", "CreateShortcutInDirEx", "CreateFromDesktop",
+        "SHCreateDesktop", "SHDesktopMessageLoop", "OpenPidlOrderStream",
+        "DetectAndFixAssociations", "SHIEErrorMsgBox", "JITCoCreateInstance",
+        "SHRunIndirectRegClientCommandForward", "URLSubstitution", "GetLinkInfo",
+    ]
+    for h in hidden {
+        assert !reg.contains_direct(SHDOCVW_DLL, .Name(h.clone()))
+        assert export_id_by_name(h).is_none()
+    }
+
+    // Zero overlap with 0x7D (win32-shdocvw-ext) and the 4 TSV stub ordinals.
+    assert !reg.contains_direct(SHDOCVW_DLL, .Name("WinList_Init"))
+    assert !reg.contains_direct(SHDOCVW_DLL, .Name("DllRegisterWindowClasses"))
+    let ext_and_stubs: [u16; 14] = [
+        102u16, 161u16, 199u16, 220u16,
+        110u16, 111u16, 147u16, 148u16, 167u16, 178u16, 179u16, 189u16, 222u16, 228u16,
+    ]
+    for fo in ext_and_stubs {
+        assert !reg.contains_direct(SHDOCVW_DLL, .Ordinal(fo))
+    }
+
+    // Dispatch VA bounds.
+    assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert !is_dispatch_va(VTABLE_BASE - 16u64)
+    assert is_dispatch_va(VTABLE_BASE)
+    assert is_vtable_va(VTABLE_BASE)
+    assert is_dispatch_va(VTABLE_BASE + (28u64 * 16u64))
+    assert !is_dispatch_va(VTABLE_END)
+
+    // Preserves existing 0-hop FnPtr/DataPtr and upgrades WineStubs.
+    let reg2 = win32_abi_core.DllRegistry.new()
+    reg2.register_export(SHDOCVW_DLL, .Name("WhichPlatform"), .FnPtr(0xCAFE_0000u64))
+    reg2.register_export(SHDOCVW_DLL, .Ordinal(190u16), .DataPtr(0xCAFE_1900u64))
+    reg2.register_export(
+        SHDOCVW_DLL,
+        .Name("DllGetVersion"),
+        .WineStub { module: "shdocvw.dll", key: .Name("DllGetVersion"), syscall: false },
+    )
+    reg2.register_export(
+        SHDOCVW_DLL,
+        .Ordinal(165u16),
+        .WineStub { module: "shdocvw.dll", key: .Ordinal(165u16), syscall: false },
+    )
+    let st2 = register_exports(mut reg2)
+    assert st2.names_registered == 48u64
+    assert st2.names_skipped == 1u64
+    assert st2.ordinals_registered == 60u64
+    assert st2.forwards_registered == 0u64
+    assert st2.forwards_skipped == 1u64
+    let .Ok(r_wp) = try reg2.resolve_detailed(SHDOCVW_DLL, .Name("WhichPlatform")) else { assert false; return }
+    assert r_wp.target is .FnPtr(0xCAFE_0000u64)
+    let .Ok(r_dgv) = try reg2.resolve_detailed(SHDOCVW_DLL, .Name("DllGetVersion")) else { assert false; return }
+    let .FnPtr(dgv_va) = r_dgv.target else { assert false; return }
+    assert dgv_va == DISPATCH_BASE + (3u64 * 16u64)
+    let .Ok(r_165) = try reg2.resolve_detailed(SHDOCVW_DLL, .Ordinal(165u16)) else { assert false; return }
+    assert r_165.target is .FnPtr(_)
+}
+
+test "lifecycle, destroy idempotence, and fail-closed Unavailable defaults" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = ShdocvwCoreState.new()
+        assert data_exports(state).is_empty()
+        assert !state.is_destroyed()
+        assert state.module_ref_count() == 0u32
+
+        let page = t_alloc(4096u64)
+        defer t_free(page, 4096u64)
+
+        // URLQualifyW fails closed with E_OUTOFMEMORY when CoTaskMemAlloc returns 0.
+        let url_va = page + 0x00u64
+        let out_va = page + 0x80u64
+        t_wr_w(url_va, "https://example.com")
+        let _ = wr_u64(out_va, 0xDEADu64)
+        assert to_i32(t_call_name(mut state, "URLQualifyW", url_va, 0u64, out_va, 0u64)) == E_OUTOFMEMORY
+        assert (rd_u64(out_va) ?? 1u64) == 0u64
+
+        // SHCreateDesktop (#119) -> 0 on null/invalid tray.
+        assert t_call_ord(mut state, 119u16, 0u64, 0u64, 0u64, 0u64) == 0u64
+
+        // CreateFromDesktop (#115) -> FALSE w/ ERROR_INVALID_PARAMETER on null, ERROR_NOACCESS on < 0x1000.
+        set_last_error(0u32)
+        assert to_i32(t_call_ord(mut state, 115u16, 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+        set_last_error(0u32)
+        assert to_i32(t_call_ord(mut state, 115u16, 0x100u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+        assert get_last_error() == ERROR_NOACCESS
+
+        // DetectAndFixAssociations (#175) -> ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION (1459).
+        set_last_error(0u32)
+        let _ = t_call_ord(mut state, 175u16, 0u64, 0u64, 0u64, 0u64)
+        assert get_last_error() == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+
+        // JITCoCreateInstance (#209) -> E_NOTIMPL from fault_in_ie_feature.
+        let g1 = page + 0x100u64
+        let g2 = page + 0x120u64
+        let stk = page + 0x140u64
+        let ppv = page + 0x180u64
+        t_wr_guid(g1, CLSID_INTERNET_SHORTCUT)
+        t_wr_guid(g2, IID_IUNKNOWN)
+        let _ = wr_u64(stk, ppv)
+        let _ = wr_u64(ppv, 0x99u64)
+        let r_jit = dispatch_by_ordinal(mut state, 209u16, Win64Args.from_regs(g1, 0u64, 1u64, g2, stk))
+        assert to_i32(r_jit ?? 0u64) == E_NOTIMPL
+        assert (rd_u64(ppv) ?? 1u64) == 0u64
+
+        // SHIEErrorMsgBox (#188) -> IDCANCEL when hwnd is null and psb is null.
+        assert to_i32(t_call_ord(mut state, 188u16, 0u64, 0u64, 0u64, 0u64)) == IDCANCEL
+
+        // CLSID_TASKBAR_LIST -> CLASS_E_CLASSNOTAVAILABLE under Unavailable.
+        t_wr_guid(g1, CLSID_TASKBAR_LIST)
+        t_wr_guid(g2, IID_ICLASS_FACTORY)
+        assert to_i32(t_call_name(mut state, "DllGetClassObject", g1, g2, ppv, 0u64)) == CLASS_E_CLASSNOTAVAILABLE
+        assert (rd_u64(ppv) ?? 1u64) == 0u64
+
+        // IEParseDisplayNameWithBCW -> E_FAIL when ILCreateFromPathW returns 0.
+        assert to_i32(t_call_name(mut state, "IEParseDisplayNameWithBCW", 0u64, url_va, 0u64, ppv)) == E_FAIL
+
+        // Idempotent destroy and post-destroy dispatch returning .None.
+        state.destroy()
+        assert state.is_destroyed()
+        state.destroy()
+        assert dispatch_va(mut state, DISPATCH_BASE, Win64Args {}).is_none()
+        assert dispatch_va(mut state, VTABLE_BASE, Win64Args {}).is_none()
+        assert dispatch_by_name(mut state, "WhichPlatform", Win64Args {}).is_none()
+        assert dispatch_by_ordinal(mut state, 104u16, Win64Args {}).is_none()
+    }
+}
+
+test "standalone core shdocvw exports and unaligned guest memory" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = ShdocvwCoreState.new()
+        defer state.destroy()
+
+        assert which_platform() == 2u32
+        assert t_call_name(mut state, "WhichPlatform", 0u64, 0u64, 0u64, 0u64) == 2u64
+        assert t_call_ord(mut state, 104u16, 0u64, 0u64, 0u64, 0u64) == 2u64
+        assert to_i32(t_call_name(mut state, "DllInstall", 1u64, 0u64, 0u64, 0u64)) == S_OK
+        assert to_i32(t_call_name(mut state, "DllRegisterServer", 0u64, 0u64, 0u64, 0u64)) == S_OK
+        assert to_i32(t_call_name(mut state, "DllUnregisterServer", 0u64, 0u64, 0u64, 0u64)) == S_OK
+        assert to_i32(t_call_name(mut state, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_OK
+        lock_module(mut state)
+        assert to_i32(t_call_name(mut state, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_FALSE
+        unlock_module(mut state)
+        assert to_i32(t_call_name(mut state, "DllCanUnloadNow", 0u64, 0u64, 0u64, 0u64)) == S_OK
+
+        // Offline state & net session count.
+        assert sh_is_global_offline(state) == WIN_FALSE
+        assert to_i32(t_call_ord(mut state, 107u16, 1u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+        assert to_i32(t_call_ord(mut state, 174u16, 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+        assert to_i32(t_call_ord(mut state, 107u16, 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+        assert sh_is_global_offline(state) == WIN_FALSE
+
+        assert t_call_name(mut state, "SetQueryNetSessionCount", 0u64, 0u64, 0u64, 0u64) == 0u64
+        assert t_call_name(mut state, "SetQueryNetSessionCount", 1u64, 0u64, 0u64, 0u64) == 1u64
+        assert t_call_name(mut state, "SetQueryNetSessionCount", 3u64, 0u64, 0u64, 0u64) == 2u64
+        assert t_call_name(mut state, "SetQueryNetSessionCount", 2u64, 0u64, 0u64, 0u64) == 1u64
+        assert t_call_name(mut state, "SetQueryNetSessionCount", 2u64, 0u64, 0u64, 0u64) == 0u64
+        assert t_call_name(mut state, "SetQueryNetSessionCount", 2u64, 0u64, 0u64, 0u64) == 0u64
+
+        assert t_call_ord(mut state, 125u16, 0u64, 0u64, 0u64, 0u64) == 0x0DEA_DBEEu64
+        assert t_call_ord(mut state, 130u16, 0u64, 0u64, 0u64, 0u64) == 0x0DEA_DBEEu64
+        assert t_call_ord(mut state, 101u16, 0u64, 0u64, 0u64, 0u64) == ERROR_CALL_NOT_IMPLEMENTED.to_u64()
+        assert to_i32(t_call_name(mut state, "DoOrganizeFavDlg", 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+        assert to_i32(t_call_ord(mut state, 118u16, 1u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+
+        // DllGetVersion with unaligned buffer (+1).
+        let page = t_alloc(4096u64)
+        defer t_free(page, 4096u64)
+        assert to_i32(t_call_name(mut state, "DllGetVersion", 0u64, 0u64, 0u64, 0u64)) == E_INVALIDARG
+        let dvi = page + 1u64
+        let _ = wr_u32(dvi, 16u32)
+        assert to_i32(t_call_name(mut state, "DllGetVersion", dvi, 0u64, 0u64, 0u64)) == E_INVALIDARG
+        let _ = wr_u32(dvi, 20u32)
+        assert to_i32(t_call_name(mut state, "DllGetVersion", dvi, 0u64, 0u64, 0u64)) == S_OK
+        assert (rd_u32(dvi + 4u64) ?? 0u32) == 6u32
+        assert (rd_u32(dvi + 8u64) ?? 1u32) == 0u32
+        assert (rd_u32(dvi + 12u64) ?? 0u32) == 2900u32
+        assert (rd_u32(dvi + 16u64) ?? 0u32) == 2u32
+
+        // ImportPrivacySettings zeroes both outputs; HlinkFindFrame nulls out pointer.
+        let p1 = page + 0x41u64
+        let p2 = page + 0x49u64
+        let _ = wr_u32(p1, 9u32)
+        let _ = wr_u32(p2, 7u32)
+        assert to_i32(t_call_name(mut state, "ImportPrivacySettings", 0u64, p1, p2, 0u64)) == WIN_TRUE
+        assert (rd_u32(p1) ?? 1u32) == 0u32
+        assert (rd_u32(p2) ?? 1u32) == 0u32
+        let _ = wr_u64(page + 0x60u64, 0x55u64)
+        assert to_i32(t_call_ord(mut state, 106u16, 0u64, page + 0x60u64, 0u64, 0u64)) == E_NOTIMPL
+        assert (rd_u64(page + 0x60u64) ?? 1u64) == 0u64
+
+        // IsFileUrl / IsFileUrlW / PathIsFilePath.
+        let sa = page + 0x100u64
+        let sw = page + 0x201u64
+        t_wr_a(sa, "FILE:///C:/test.htm")
+        assert to_i32(t_call_ord(mut state, 135u16, sa, 0u64, 0u64, 0u64)) == WIN_TRUE
+        t_wr_a(sa, "https://example.com")
+        assert to_i32(t_call_ord(mut state, 135u16, sa, 0u64, 0u64, 0u64)) == WIN_FALSE
+        t_wr_w(sw, "file://localhost/a")
+        assert to_i32(t_call_ord(mut state, 136u16, sw, 0u64, 0u64, 0u64)) == WIN_TRUE
+        t_wr_w(sw, "C:\\Windows\\notepad.exe")
+        assert to_i32(t_call_ord(mut state, 137u16, sw, 0u64, 0u64, 0u64)) == WIN_TRUE
+        t_wr_w(sw, "\\\\server\\share")
+        assert to_i32(t_call_ord(mut state, 137u16, sw, 0u64, 0u64, 0u64)) == WIN_TRUE
+        t_wr_w(sw, "relative.txt")
+        assert to_i32(t_call_ord(mut state, 137u16, sw, 0u64, 0u64, 0u64)) == WIN_FALSE
+
+        // ParseURLFromOutsideSourceA/W (unaligned output + size query) & PrepareURLForDisplayUTF8W.
+        let out_a = page + 0x301u64
+        let out_w = page + 0x401u64
+        let cch_va = page + 0x601u64
+        let was_va = page + 0x609u64
+        t_wr_a(sa, "example.com")
+        let _ = wr_u32(cch_va, 4u32)
+        let _ = wr_u32(was_va, 9u32)
+        assert to_i32(t_call_ord(mut state, 169u16, sa, out_a, cch_va, was_va)) == WIN_FALSE
+        assert (rd_u32(was_va) ?? 1u32) == 0u32
+        let need = rd_u32(cch_va) ?? 0u32
+        assert need > 12u32
+        assert to_i32(t_call_ord(mut state, 169u16, sa, out_a, cch_va, was_va)) == WIN_TRUE
+        assert t_rd_a(out_a, 128u64) == "http://example.com"
+
+        t_wr_w(sw, "example.org")
+        let _ = wr_u32(cch_va, 64u32)
+        assert to_i32(t_call_ord(mut state, 170u16, sw, out_w, cch_va, was_va)) == WIN_TRUE
+        assert t_rd_w(out_w, 128u64) == "http://example.org"
+
+        let _ = wr_u32(cch_va, 2u32)
+        assert to_i32(t_call_ord(mut state, 225u16, sw, out_w, cch_va, 0u64)) == E_POINTER
+        assert (rd_u32(cch_va) ?? 0u32) == 12u32
+        assert to_i32(t_call_ord(mut state, 225u16, sw, out_w, cch_va, 0u64)) == S_OK
+        assert t_rd_w(out_w, 64u64) == "example.org"
+    }
+}
+
+test "pure helpers: GUID, PIDL, rooted HNFBLOCK, dialog msgtable, assoc, WICK" {
+    // GUID roundtrip.
+    let gs = format_guid_braced(CLSID_INTERNET_SHORTCUT)
+    assert parse_guid_braced(gs) == .Some(CLSID_INTERNET_SHORTCUT)
+    assert parse_guid_braced("not-a-guid").is_none()
+
+    // qualify_url_str flags & syntax.
+    assert qualify_url_str("https://a.test", 0u32) is .Ok(_)
+    let .Err(e_flg) = qualify_url_str("https://a.test", 0x80u32) else { assert false; return }
+    assert e_flg == E_FLAGS
+
+    // IE URL PIDL extraction (ANSI + Unicode).
+    provide { port_guest_mem.GuestMemSys } {
+        provide { ShdocvwCoreHost.Unavailable } {
+            let page = t_alloc(4096u64)
+            defer t_free(page, 4096u64)
+            let pa = t_build_ie_url_pidl("https://ansi.test", false)
+            assert wr_bytes(page, pa.view_of())
+            assert valid_pidl(page) == .Some(pa.len())
+            // ANSI PIDL fails closed under Unavailable (mb_to_wide -> .None).
+            assert extract_ie_url_pidl(page, false).is_none()
+
+            let pw = t_build_ie_url_pidl("https://wide.test/x", true)
+            assert wr_bytes(page + 0x101u64, pw.view_of())
+            let .Some(uw) = extract_ie_url_pidl(page + 0x101u64, true) else {
+                assert false
+                return
+            }
+            assert units_to_str_lossy(uw.view_of()) == "https://wide.test/x"
+        }
+    }
+
+    // build_rooted_pidl & serialize_hnfblock.
+    let empty_pidl: [u8; 2] = [0u8, 0u8]
+    let (st_r, rpidl) = build_rooted_pidl(true, CLSID_SHELL_DESKTOP, empty_pidl)
+    assert st_r == ERROR_SUCCESS
+    assert rpidl.len() >= 22u64
+    let path_u = str_to_units("C:\\Docs")
+    let (st_h, hnf) = serialize_hnfblock(COF_PARSEPATHW | COF_HASHMONITOR, 1i32, 0u32, true, rpidl.view_of(), true, path_u.view_of())
+    assert st_h == ERROR_SUCCESS
+    assert (slice_u32_le(hnf.view_of(), 0u64) ?? 0u32).to_u64() == hnf.len()
+    assert (slice_u32_le(hnf.view_of(), 0x34u64) ?? 0u32) == HNFBLOCK_HEADER_SIZE.to_u32()
+
+    // validate_msgbox_style, special_hr_res_id, format_message_two_args.
+    assert validate_msgbox_style(0u32) == ERROR_SUCCESS
+    assert validate_msgbox_style(7u32) == ERROR_INVALID_FLAGS
+    assert validate_msgbox_style(MB_SYSTEMMODAL | MB_TASKMODAL) == ERROR_INVALID_FLAGS
+    assert validate_msgbox_style(MB_HELP) == ERROR_NOT_SUPPORTED
+    assert validate_msgbox_style(MB_USERICON) == ERROR_NOT_SUPPORTED
+    assert special_hr_res_id((-0x7FF8_D11Bi32)) == .Some(0x1000u32) // 0x8007_2EE5
+    assert special_hr_res_id(S_OK).is_none()
+
+    let a1 = str_to_units("http://u")
+    let a2 = str_to_units("ERR")
+    let t_ok = str_to_units("Load %1 failed: %2 (100%%)%0IGNORED")
+    let .Some(fmt_ok) = format_message_two_args(t_ok.view_of(), a1.view_of(), a2.view_of(), 256u64) else {
+        assert false
+        return
+    }
+    assert units_to_str_lossy(fmt_ok.view_of()) == "Load http://u failed: ERR (100%)"
+    let t_bad = str_to_units("bad %10")
+    assert format_message_two_args(t_bad.view_of(), a1.view_of(), a2.view_of(), 256u64).is_none()
+
+    // Minimal synthetic PE32+ image with .rsrc RT_MESSAGETABLE (11) -> msg 12007 (Unicode "Host!").
+    let pe = Vec.zeroed_u8(0x400u64)
+    slice_put_u16_le(mut pe.view_of_mut(), 0x00u64, 0x5A4Du16) // MZ
+    slice_put_u32_le(mut pe.view_of_mut(), 0x3Cu64, 0x80u32) // e_lfanew
+    slice_put_u32_le(mut pe.view_of_mut(), 0x80u64, 0x0000_4550u32) // PE\0\0
+    slice_put_u16_le(mut pe.view_of_mut(), 0x84u64, 0x8664u16)
+    slice_put_u16_le(mut pe.view_of_mut(), 0x86u64, 1u16) // NumberOfSections
+    slice_put_u16_le(mut pe.view_of_mut(), 0x94u64, 0xF0u16) // SizeOfOptionalHeader
+    slice_put_u16_le(mut pe.view_of_mut(), 0x98u64, 0x020Bu16) // PE32+
+    slice_put_u32_le(mut pe.view_of_mut(), 0x104u64, 16u32) // NumberOfRvaAndSizes
+    slice_put_u32_le(mut pe.view_of_mut(), 0x118u64, 0x1000u32) // Resource Dir RVA (index 2: 0x108 + 16)
+    slice_put_u32_le(mut pe.view_of_mut(), 0x11Cu64, 0x200u32) // Resource Dir Size
+    // Section header at 0x98 + 0xF0 = 0x188
+    slice_put_u32_le(mut pe.view_of_mut(), 0x190u64, 0x200u32) // VirtualSize
+    slice_put_u32_le(mut pe.view_of_mut(), 0x194u64, 0x1000u32) // VirtualAddress
+    slice_put_u32_le(mut pe.view_of_mut(), 0x198u64, 0x200u32) // SizeOfRawData
+    slice_put_u32_le(mut pe.view_of_mut(), 0x19Cu64, 0x200u32) // PointerToRawData
+    // .rsrc at 0x200: type dir (0x00), name dir (0x20), lang dir (0x40), data entry (0x60), msgtable (0x80)
+    slice_put_u16_le(mut pe.view_of_mut(), 0x20Cu64, 0u16)
+    slice_put_u16_le(mut pe.view_of_mut(), 0x20Eu64, 1u16)
+    slice_put_u32_le(mut pe.view_of_mut(), 0x210u64, 11u32) // RT_MESSAGETABLE
+    slice_put_u32_le(mut pe.view_of_mut(), 0x214u64, 0x8000_0020u32)
+    slice_put_u16_le(mut pe.view_of_mut(), 0x22Eu64, 1u16)
+    slice_put_u32_le(mut pe.view_of_mut(), 0x230u64, 1u32)
+    slice_put_u32_le(mut pe.view_of_mut(), 0x234u64, 0x8000_0040u32)
+    slice_put_u16_le(mut pe.view_of_mut(), 0x24Eu64, 1u16)
+    slice_put_u32_le(mut pe.view_of_mut(), 0x250u64, 0x0409u32) // en-US
+    slice_put_u32_le(mut pe.view_of_mut(), 0x254u64, 0x60u32)
+    slice_put_u32_le(mut pe.view_of_mut(), 0x260u64, 0x1080u32) // Data RVA
+    slice_put_u32_le(mut pe.view_of_mut(), 0x264u64, 0x40u32) // Data Size
+    // MESSAGE_RESOURCE_DATA at 0x280: 1 block [12007..=12007] offset 0x10
+    slice_put_u32_le(mut pe.view_of_mut(), 0x280u64, 1u32)
+    slice_put_u32_le(mut pe.view_of_mut(), 0x284u64, 12007u32)
+    slice_put_u32_le(mut pe.view_of_mut(), 0x28Cu64, 0x10u32)
+    slice_put_u32_le(mut pe.view_of_mut(), 0x288u64, 12007u32)
+    // MESSAGE_RESOURCE_ENTRY at 0x290: length=16, flags=1 (Unicode), "Host!\0"
+    let msg_u = str_to_units_z("Host!")
+    slice_put_u16_le(mut pe.view_of_mut(), 0x290u64, (4u64 + (msg_u.len() * 2u64)).to_u16())
+    slice_put_u16_le(mut pe.view_of_mut(), 0x292u64, 1u16)
+    for k in 0u64..msg_u.len() {
+        slice_put_u16_le(mut pe.view_of_mut(), 0x294u64 + (k * 2u64), msg_u[k])
+    }
+    let langs: [u16; 1] = [0x0409u16]
+    let .Some(parsed) = parse_pe_msgtable(pe.view_of(), 12007u32, langs, 128u64) else {
+        assert false
+        return
+    }
+    assert units_to_str_lossy(parsed.view_of()) == "Host!"
+    assert parse_pe_msgtable(pe.view_of(), 99999u32, langs, 128u64).is_none()
+
+    // Association dialog template & catalog row totals.
+    let tmpl = build_association_dialog_template()
+    assert tmpl.len() > 40u64
+    assert (slice_u16_le(tmpl.view_of(), 8u64) ?? 0u16) == 4u16 // 4 controls
+    assert assoc_regset_len(0u8) + assoc_regset_len(1u8) + assoc_regset_len(2u8)
+        + assoc_regset_len(3u8) + assoc_regset_len(4u8) + assoc_regset_len(5u8)
+        + assoc_regset_len(6u8) == 156u64
+    assert retail_shdocvw_string(0x350u32) == .Some("URL:HyperText Transfer Protocol")
+    assert retail_shdocvw_string(0x35cu32).is_none()
+
+    // WICK IntelliForms header check.
+    let wb = Vec.zeroed_u8(0x18u64)
+    assert wick_index_flags(wb.view_of()).is_none()
+    slice_put_u32_le(mut wb.view_of_mut(), 0u64, WICK_MAGIC)
+    slice_put_u32_le(mut wb.view_of_mut(), 4u64, WICK_HEADER_SIZE)
+    slice_put_u32_le(mut wb.view_of_mut(), 0x10u64, 0x0001_0000u32)
+    assert wick_index_flags(wb.view_of()) == .Some(0x0001_0000u64)
+    let short_wb: [u8; 8] = [0u8; 8]
+    assert wick_index_flags(short_wb).is_none()
+}

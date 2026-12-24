@@ -1,0 +1,984 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw.rs and owned slice 0x7C submodule tests,
+// plus Wine 12.0-rc2 dlls/shdocvw/tests/.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// Copyright 2005 Michael Jung
+// Copyright 2005-2006 Jacek Caban for CodeWeavers
+// Copyright 2008 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Mock-host behavioral tests covering COM objects, restrictions, webview,
+/// URL substitution, search94, shortcuts53, folder438, desktop325, dialog290,
+/// assoc450, and ie107 in `win32_shdocvw_core` (slot `0x7C`).
+namespace win32_shdocvw_core
+
+// Guest-memory mock control page (`16384` bytes):
+// - `0x000`: bump cursor offset within page (starts at `0x1000`)
+// - `0x008`: reg_close_count (u32)
+// - `0x00C`: reg_set_count (u32)
+// - `0x010`: reg_del_count (u32)
+// - `0x014`: msgbox_rest_count (u32)
+// - `0x018`: flags bitmask:
+//     bit 0: hklm_rest_set, bit 1: hkcu_rest_set, bit 2: webview_present,
+//     bit 3: first_home_present, bit 4: custom_search, bit 5: iexplore_proc,
+//     bit 6: existing_shortcut_file, bit 7: proxy_desktop_exists,
+//     bit 8: progman_collision, bit 9: assoc_check_no, bit 10: assoc_interactive,
+//     bit 11: fault_in_ok, bit 12: link_cached, bit 13: link_sticky,
+//     bit 14: dlg_visible, bit 15: dlg_has_tmpl, bit 16: dde_accept,
+//     bit 17: reset_web_diff, bit 18: sec_mgr_disallow, bit 19: history_ini_exists
+// - `0x01C`: file_write_count (u32)
+// - `0x020`: post_msg_count (u32)
+// - `0x024`: modal_dlg_count (u32)
+// - `0x028`: shell_exec_count (u32)
+// - `0x02C`: change_notify_count (u32)
+// - `0x030`: end_dlg_result (i32)
+// - `0x034`: color_res (u32)
+// - `0x038`: ui_ver (u32)
+// - `0x03C`: explorerframe_calls (u32)
+// - `0x040`: set_attrs_count (u32)
+// - `0x044`: write_ini_count (u32)
+// - `0x048`: last_end_dlg_called (u32)
+// - `0x04C`: last_set_check_val (u32, 1=Yes, 2=No)
+// - `0x050`: sh_reg_set_us_count (u32)
+// - `0x054`: guest_call_count (u32)
+// - `0x058`: sec_mgr_va (u64)
+// - `0x060`: mru_set_count (u32)
+// - `0x064`: last_stream_slot (u32)
+// - `0x068`: alloc_shared_count (u32)
+// - `0x06C`: send_msg_timeout_count (u32)
+// - `0x070`: assoc_is_default (u32)
+// - `0x074`: tray_addref_count (u32)
+// - `0x078`: tray_release_count (u32)
+// - `0x07C`: desktop_hwnd_created (u32)
+// - `0x080`: destroy_wnd_count (u32)
+// - `0x084`: open_reg_stream_count (u32)
+// - `0x088`: check_box_state (u32)
+// - `0x100..0x200`: last written file path (ASCII)
+// - `0x200..0x300`: last modal dialog body (ASCII)
+priv const M_SIZE: u64 = 16384u64
+priv const M_CUR: u64 = 0x000u64
+priv const M_REG_CLOSE: u64 = 0x008u64
+priv const M_REG_SET: u64 = 0x00Cu64
+priv const M_REG_DEL: u64 = 0x010u64
+priv const M_MSG_REST: u64 = 0x014u64
+priv const M_FLAGS: u64 = 0x018u64
+priv const M_FILE_WR: u64 = 0x01Cu64
+priv const M_POST_MSG: u64 = 0x020u64
+priv const M_MODAL: u64 = 0x024u64
+priv const M_SH_EXEC: u64 = 0x028u64
+priv const M_CHG_NOTIFY: u64 = 0x02Cu64
+priv const M_END_RES: u64 = 0x030u64
+priv const M_COLOR: u64 = 0x034u64
+priv const M_UIVER: u64 = 0x038u64
+priv const M_EXP_FRAME: u64 = 0x03Cu64
+priv const M_SET_ATTR: u64 = 0x040u64
+priv const M_WR_INI: u64 = 0x044u64
+priv const M_END_CALLED: u64 = 0x048u64
+priv const M_CHK_VAL: u64 = 0x04Cu64
+priv const M_SHREG_US: u64 = 0x050u64
+priv const M_GUEST_CALL: u64 = 0x054u64
+priv const M_SECMGR_VA: u64 = 0x058u64
+priv const M_MRU_SET: u64 = 0x060u64
+priv const M_SHARED: u64 = 0x068u64
+priv const M_SMTO: u64 = 0x06Cu64
+priv const M_STREAM_CNT: u64 = 0x084u64
+priv const M_CHK_STATE: u64 = 0x088u64
+priv const M_DESK_VA: u64 = 0x090u64
+priv const M_LAST_PATH: u64 = 0x100u64
+priv const M_LAST_BODY: u64 = 0x200u64
+
+priv fn m_inc(page: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = rd_u32(page + off) ?? 0u32
+    let _ = wr_u32(page + off, cur + 1u32)
+}
+
+priv fn m_flag(page: u64, bit: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let f = rd_u32(page + M_FLAGS) ?? 0u32
+    (f & (1u32 << bit)) != 0u32
+}
+
+priv fn m_set_flag(page: u64, bit: u32, on: bool) needs { port_guest_mem.GuestMemSys } {
+    let f = rd_u32(page + M_FLAGS) ?? 0u32
+    let mask = 1u32 << bit
+    let nf = if on { f | mask } else { f & (mask ^ 0xFFFF_FFFFu32) }
+    let _ = wr_u32(page + M_FLAGS, nf)
+}
+
+priv fn m_bump(page: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let need = if bytes == 0u64 { 8u64 } else { ((bytes + 7u64) / 8u64) * 8u64 }
+    let cur = rd_u64(page + M_CUR) ?? 0x1000u64
+    let start = if cur < 0x1000u64 { 0x1000u64 } else { cur }
+    if start + need > M_SIZE { return 0u64 }
+    let _ = wr_u64(page + M_CUR, start + need)
+    let _ = zero_guest(page + start, need)
+    page + start
+}
+
+priv fn m_dword_rv(v: u32) -> HostRegValue {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v)
+    HostRegValue { status: ERROR_SUCCESS, reg_type: REG_DWORD, data: std.bytes.Bytes.into_vec(move b) }
+}
+
+priv fn m_wsz_rv(s: str) -> HostRegValue {
+    HostRegValue { status: ERROR_SUCCESS, reg_type: REG_SZ, data: win32_rt_base.utf8_to_utf16le_z(s) }
+}
+
+priv fn m_asz_rv(s: str) -> HostRegValue {
+    HostRegValue { status: ERROR_SUCCESS, reg_type: REG_SZ, data: str_to_ansi_z(s) }
+}
+
+priv layer MockShdocvwHost(page: u64): ShdocvwCoreHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(va: u64, bytes: u64, _write: bool) -> bool {
+        if bytes == 0u64 { return true }
+        va >= 0x1000u64 && checked_add64(va, bytes).is_some()
+    }
+    fn is_callable(fn_va: u64) -> bool {
+        fn_va == 0x0010_0001u64 || fn_va == 0x0010_0002u64 || fn_va == 0x0010_0007u64
+            || fn_va == 0x0010_0010u64
+    }
+    fn heap_size(_va: u64) -> Option<u64> { .None }
+    fn alloc_extent(_va: u64) -> Option<u64> { .None }
+    fn capture_alloc_watch(va: u64, _len: u64) -> Option<u64> { .Some(if va == 0u64 { 1u64 } else { va }) }
+    fn is_alloc_watch_live(_token: u64) -> bool { true }
+    fn release_alloc_watch(_token: u64) {}
+    fn capture_comctl_identity(_va: u64) -> Option<u64> { .Some(1u64) }
+    fn free_comctl_if_identity(_va: u64, _token: u64) {}
+    fn co_task_mem_alloc(bytes: u64) -> u64 { m_bump(page, bytes) }
+    fn co_task_mem_free(_va: u64) {}
+    fn local_alloc(_flags: u32, bytes: u64) -> u64 { m_bump(page, bytes) }
+    fn local_free(_va: u64) {}
+    fn str_set_ptr_a(text_z: [u8]) -> u64 {
+        let p = m_bump(page, text_z.len())
+        if p != 0u64 { let _ = wr_bytes(p, text_z) }
+        p
+    }
+    fn comctl_free(_va: u64) {}
+    fn call_guest(
+        fn_va: u64,
+        _a0: u64, _a1: u64, _a2: u64, a3: u64,
+        _a4: u64, a5: u64, _a6: u64, _a7: u64, _a8: u64,
+    ) -> Option<u64> {
+        m_inc(page, M_GUEST_CALL)
+        if fn_va == 0x0010_0001u64 { return .Some(2u64) } // AddRef
+        if fn_va == 0x0010_0002u64 { return .Some(0u64) } // Release
+        if fn_va == 0x0010_0007u64 {
+            // IInternetSecurityManager::ProcessUrlAction(this, url, action, pPolicy, cbPolicy, ...)
+            let pol = if m_flag(page, 18u32) { 3u32 } else { 0u32 }
+            if a3 != 0u64 { let _ = wr_u32(a3, pol) }
+            return .Some(0u64)
+        }
+        if fn_va == 0x0010_0010u64 {
+            // IShellFolder::ParseDisplayName(this, hwnd, pbc, displayName, pchEaten, ppidl, pdwAttrs)
+            if a5 != 0u64 {
+                let p = m_bump(page, 8u64)
+                let _ = wr_u64(a5, p)
+            }
+            return .Some(0u64)
+        }
+        .None
+    }
+
+    fn current_process_id() -> u32 { 4242u32 }
+    fn current_thread_id() -> u32 { 77u32 }
+    fn startup_hotkey() -> u32 { 0u32 }
+    fn is_os(feature: u32) -> bool {
+        feature == 1u32 || feature == 3u32 || feature == 4u32 || feature == 7u32 || feature == 0x12u32
+    }
+    fn get_system_default_lcid() -> u32 { 0x0409u32 }
+    fn get_user_default_lcid() -> u32 { 0x040Cu32 }
+    fn get_thread_ui_language() -> u16 { 0x0409u16 }
+    fn get_user_default_ui_language() -> u16 { 0x0409u16 }
+    fn resource_language_order(_lang: u32) -> Vec<u16> { [0x0409u16] }
+    fn lcid_to_locale_name(_lcid: u32) -> Option<str> { .Some("en-US") }
+    fn resolve_locale_tag(tag: str) -> bool { str_eq_ci(tag, "de-de") }
+    fn lcid_to_rfc1766(lcid: u32) -> Option<str> {
+        if lcid == 0x040Cu32 { .Some("fr-fr") } else { .Some("en-us") }
+    }
+    fn mb_to_wide(_codepage: u32, _flags: u32, data: [u8]) -> Option<Vec<u16>> {
+        let out: Vec<u16> = Vec.with_capacity(data.len())
+        for i in 0u64..data.len() { out.push(data[i].to_u16()) }
+        .Some(move out)
+    }
+    fn wide_to_mb(_codepage: u32, _flags: u32, units: [u16]) -> Option<Vec<u8>> {
+        let out: Vec<u8> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() {
+            let u = units[i]
+            out.push(if u < 0x80u16 { u.to_u8() } else { 63u8 })
+        }
+        .Some(move out)
+    }
+    fn get_windows_directory() -> Option<str> { .Some("C:\\Windows") }
+    fn get_system_directory() -> Option<str> { .Some("C:\\Windows\\System32") }
+    fn get_current_directory_a() -> Option<Vec<u8>> { .Some(str_to_ansi_z("C:\\Work")) }
+    fn get_short_path_name_a(p: str) -> Option<str> { .Some(p.clone()) }
+    fn get_long_path_name_a(p: str) -> Option<str> { .Some(p.clone()) }
+
+    fn reg_open_key(root: u64, subkey: str, _access: u32, _wide: bool) -> HostHandleResult {
+        if root == HKEY_CLASSES_ROOT && str_eq_ci(subkey, "CLSID\\{11111111-2222-3333-4444-555555555555}\\Instance") {
+            return HostHandleResult { status: ERROR_SUCCESS, handle: 0x101u64 }
+        }
+        if root == 0x101u64 && str_eq_ci(subkey, "InitPropertyBag") {
+            return HostHandleResult { status: ERROR_SUCCESS, handle: 0x102u64 }
+        }
+        if root == HKEY_CLASSES_ROOT && (str_eq_ci(subkey, ".htm") || str_eq_ci(subkey, ".html")) {
+            return if m_flag(page, 2u32) {
+                HostHandleResult { status: ERROR_SUCCESS, handle: 0x201u64 }
+            } else {
+                HostHandleResult {}
+            }
+        }
+        if root == HKEY_LOCAL_MACHINE && str_eq_ci(subkey, IE_MAIN_KEY) {
+            return HostHandleResult { status: ERROR_SUCCESS, handle: 0x301u64 }
+        }
+        if root == HKEY_CURRENT_USER && str_eq_ci(subkey, IE_MAIN_KEY) {
+            return HostHandleResult { status: ERROR_SUCCESS, handle: 0x302u64 }
+        }
+        if root == HKEY_CURRENT_USER && str_eq_ci(subkey, "Software\\Test\\Sub") {
+            return HostHandleResult { status: ERROR_SUCCESS, handle: 0x401u64 }
+        }
+        HostHandleResult {}
+    }
+    fn reg_create_key(root: u64, subkey: str, _access: u32, _wide: bool) -> HostHandleResult {
+        if root == HKEY_CLASSES_ROOT && (str_eq_ci(subkey, ".htm") || str_eq_ci(subkey, ".html")) {
+            return HostHandleResult { status: ERROR_SUCCESS, handle: 0x202u64 }
+        }
+        if root == HKEY_CURRENT_USER && str_eq_ci(subkey, "StreamMRU") {
+            return HostHandleResult { status: ERROR_SUCCESS, handle: 0x501u64 }
+        }
+        if root == HKEY_CURRENT_USER && str_eq_ci(subkey, "Streams") {
+            return HostHandleResult { status: ERROR_SUCCESS, handle: 0x502u64 }
+        }
+        HostHandleResult { status: ERROR_SUCCESS, handle: 0x900u64 }
+    }
+    fn reg_close_key(_hkey: u64) { m_inc(page, M_REG_CLOSE) }
+    fn reg_query_value(hkey: u64, value: Option<str>, _wide: bool) -> HostRegValue {
+        let vn = value ?? ""
+        if hkey == 0x101u64 && str_eq_ci(vn, "CLSID") {
+            return m_wsz_rv("{FBF23B40-E3F0-101B-8488-00AA003E56F8}")
+        }
+        if hkey == 0x102u64 && str_eq_ci(vn, "Title") {
+            return m_wsz_rv("HelloBag")
+        }
+        if hkey == 0x201u64 {
+            if vn.is_empty() { return m_asz_rv("htmlfile") }
+            if str_eq_ci(vn, "Content Type") { return m_asz_rv("text/html") }
+        }
+        if hkey == 0x301u64 && str_eq_ci(vn, "Default_Page_URL") {
+            return m_wsz_rv(if m_flag(page, 17u32) { "http://changed.example" } else { "http://orig.example" })
+        }
+        HostRegValue {}
+    }
+    fn reg_get_value(root: u64, subkey: str, value: Option<str>, _flags: u32) -> HostRegValue {
+        let vn = value ?? ""
+        if str_eq_ci(subkey, KEY_REST_EXPLORER) && str_eq_ci(vn, "NoToolbarCustomize") {
+            if root == HKEY_LOCAL_MACHINE && m_flag(page, 0u32) { return m_dword_rv(2u32) }
+            if root == HKEY_CURRENT_USER && m_flag(page, 1u32) { return m_dword_rv(1u32) }
+        }
+        if str_eq_ci(subkey, IE_MAIN_KEY) && str_eq_ci(vn, "Start Page") {
+            return m_wsz_rv("about:home")
+        }
+        if str_eq_ci(subkey, IE_MAIN_KEY) && str_eq_ci(vn, "First Home Page") && m_flag(page, 3u32) {
+            return m_wsz_rv("http://first.example")
+        }
+        if str_eq_ci(subkey, IE_INTL_KEY) && str_eq_ci(vn, "AcceptLanguage") {
+            return m_wsz_rv("de-DE, en;q=0.5")
+        }
+        if str_eq_ci(subkey, "Software\\Microsoft\\Internet Explorer") && str_eq_ci(vn, "Version") {
+            return m_wsz_rv("6.0.2900.2180")
+        }
+        if str_eq_ci(subkey, "Software\\Microsoft\\Internet Explorer") && str_eq_ci(vn, "Build") {
+            return m_wsz_rv("62900")
+        }
+        if str_eq_ci(subkey, "Software\\Test\\Sub") && str_eq_ci(vn, "Url") {
+            return m_wsz_rv("http://reg.example/?o={SUB_OS}")
+        }
+        HostRegValue {}
+    }
+    fn reg_query_default_len_w(_root: u64, subkey_units: [u16]) -> Option<u32> {
+        let s = units_to_str_lossy(units_trim_nul(subkey_units).view_of())
+        if str_eq_ci(s, "Software\\Clients\\Mail") { .Some(16u32) } else { .None }
+    }
+    fn reg_set_value(hkey: u64, value: Option<str>, _reg_type: u32, data: [u8], wide: bool) -> u32 {
+        m_inc(page, M_REG_SET)
+        if hkey == 0x501u64 { m_inc(page, M_MRU_SET) }
+        let vn = value ?? ""
+        if hkey == 0x302u64 && str_eq_ci(vn, "Check_Associations") && wide {
+            let txt = units_to_str_lossy(utf16le_bytes_to_units(data).view_of())
+            let _ = wr_u32(page + M_CHK_VAL, if str_eq_ci(txt, "Yes") { 1u32 } else { 2u32 })
+        }
+        ERROR_SUCCESS
+    }
+    fn reg_delete_value(_hkey: u64, value: str) -> u32 {
+        m_inc(page, M_REG_DEL)
+        if str_eq_ci(value, "First Home Page") { m_set_flag(page, 3u32, false) }
+        ERROR_SUCCESS
+    }
+    fn reg_enum_value_names(_hkey: u64, _max_count: u32) -> Vec<str> { [] }
+    fn sh_get_value(root: u64, subkey: str, value: str, _wide: bool) -> HostRegValue {
+        if root == HKEY_CURRENT_USER && str_eq_ci(subkey, IE_MAIN_KEY) && str_eq_ci(value, "Use Custom Search URL") {
+            return if m_flag(page, 4u32) { m_dword_rv(1u32) } else { HostRegValue {} }
+        }
+        if root == HKEY_CURRENT_USER && str_eq_ci(subkey, IE_MAIN_KEY) && str_eq_ci(value, "Search Bar") {
+            return m_wsz_rv("http://custom.search/bar")
+        }
+        if root == HKEY_LOCAL_MACHINE && str_eq_ci(subkey, IE_SEARCH_KEY) && str_eq_ci(value, "SearchAssistant") {
+            return m_wsz_rv("http://sa.example/?os={SUB_OS}&l={SUB_RFC1766}")
+        }
+        if root == HKEY_LOCAL_MACHINE && str_eq_ci(subkey, IE_SEARCH_KEY) && str_eq_ci(value, "CustomizeSearch") {
+            return m_wsz_rv("http://cust.example/")
+        }
+        if root == HKEY_CURRENT_USER && str_eq_ci(subkey, IE_MAIN_KEY) && str_eq_ci(value, "Check_Associations") {
+            return if m_flag(page, 9u32) { m_asz_rv("no") } else { m_asz_rv("yes") }
+        }
+        HostRegValue {}
+    }
+    fn sh_query_value_ex_a(hkey: u64, value: str) -> HostRegValue {
+        if hkey == 0x401u64 && str_eq_ci(value, "Url") {
+            return m_asz_rv("http://reg.example/?o={SUB_OS}")
+        }
+        HostRegValue {}
+    }
+    fn sh_set_value_a(_root: u64, _subkey: str, _value: str, _reg_type: u32, _data: [u8]) -> u32 {
+        m_inc(page, M_REG_SET)
+        ERROR_SUCCESS
+    }
+    fn sh_delete_value_w(_root: u64, _subkey: str, value: Option<str>) -> u32 {
+        m_inc(page, M_REG_DEL)
+        if str_eq_ci(value ?? "", "First Home Page") { m_set_flag(page, 3u32, false) }
+        ERROR_SUCCESS
+    }
+    fn sh_delete_key_w(_root: u64, _subkey: str) -> u32 { ERROR_SUCCESS }
+    fn sh_reg_get_bool_us_value_w(_subkey: str, _value: str, _ignore_hkcu: bool, default_val: bool) -> Option<bool> {
+        .Some(default_val)
+    }
+    fn sh_reg_set_us_value_w(_subkey: str, _value: str, _reg_type: u32, _data: [u8], _flags: u32) -> u32 {
+        m_inc(page, M_SHREG_US)
+        ERROR_SUCCESS
+    }
+    fn sh_open_reg_stream2_w(_hkey: u64, _subkey: str, _value: str, _grf_mode: u32) -> u64 {
+        m_inc(page, M_STREAM_CNT)
+        0x0022_0000u64
+    }
+
+    fn has_loader() -> bool { false }
+    fn get_module_handle_w(name: Option<str>) -> u64 {
+        if str_eq_ci(name ?? "", SHDOCVW_DLL) { 0x0040_0000u64 } else { 0u64 }
+    }
+    fn is_live_non_builtin_module(_base: u64) -> bool { false }
+    fn get_module_file_name_w(_hmod: u64) -> Option<str> {
+        if m_flag(page, 5u32) { .Some("C:\\Program Files\\Internet Explorer\\IEXPLORE.EXE") }
+        else { .Some("C:\\app.exe") }
+    }
+    fn load_string_w(_hinst: u64, id: u32, _max_cch: u32) -> Option<Vec<u16>> {
+        if id == 500u32 { .Some(str_to_units("http://res.example/{SUB_OVER}")) } else { .None }
+    }
+    fn load_string_a(_hinst: u64, _id: u32, _max_bytes: u32) -> Option<Vec<u8>> { .None }
+    fn load_mui_string(_dll: str, _mui: str, id: u32, _max_cch: u32) -> Option<Vec<u16>> {
+        if id == 0x200u32 && m_flag(page, 15u32) { return .Some(str_to_units("Cannot open %1: %2")) }
+        if id == 0x1000u32 && m_flag(page, 15u32) { return .Some(str_to_units("Invalid URL")) }
+        .None
+    }
+    fn format_message_w(_from_module: u64, _msg_id: u32, _max_cch: u32) -> Option<Vec<u16>> { .None }
+    fn read_guest_file_bytes(_win_path: str, _min_bytes: u64, _max_bytes: u64) -> Option<Vec<u8>> { .None }
+    fn write_guest_file_create_always(path_units: [u16], _data: [u8]) -> u32 {
+        m_inc(page, M_FILE_WR)
+        let s = units_to_str_lossy(units_trim_nul(path_units).view_of())
+        let n = if s.len() < 250u64 { s.len() } else { 250u64 }
+        for i in 0u64..n { let _ = wr_u8(page + M_LAST_PATH + i, s.byte(i)) }
+        let _ = wr_u8(page + M_LAST_PATH + n, 0u8)
+        ERROR_SUCCESS
+    }
+    fn get_file_attributes_w(p: str) -> u32 {
+        if str_eq_ci(p, "C:\\History\\desktop.ini") {
+            return if m_flag(page, 19u32) { FILE_ATTRIBUTE_NORMAL } else { INVALID_FILE_ATTRIBUTES }
+        }
+        if str_eq_ci(p, "C:\\History") { return 0x10u32 | 2u32 }
+        INVALID_FILE_ATTRIBUTES
+    }
+    fn set_file_attributes_w(_p: str, _attrs: u32) -> bool {
+        m_inc(page, M_SET_ATTR)
+        true
+    }
+    fn path_file_exists_w(path_units: [u16]) -> bool {
+        if !m_flag(page, 6u32) { return false }
+        let s = units_to_str_lossy(units_trim_nul(path_units).view_of())
+        str_eq_ci(s, "C:\\Favs\\MyLink.url")
+    }
+    fn sh_get_ini_string_w(_section: str, key: str, _max_cch: u32, _file_units: [u16]) -> Option<Vec<u16>> {
+        if str_eq_ci(key, "START_PAGE_URL") { .Some(str_to_units("http://orig.example")) } else { .None }
+    }
+    fn write_private_profile_string_w(_section: str, _key: str, _value: str, _file: str) -> bool {
+        m_inc(page, M_WR_INI)
+        true
+    }
+
+    fn explorerframe_get_class_object(_rclsid_va: u64, _riid_va: u64, ppv_va: u64) -> i32 {
+        m_inc(page, M_EXP_FRAME)
+        let _ = wr_u64(ppv_va, 0x0077_0000u64)
+        S_OK
+    }
+    fn ole_initialize() -> i32 { S_OK }
+    fn ole_uninitialize() {}
+    fn co_create_instance(_clsid: [u8; 16], _outer_va: u64, _clsctx: u32, _iid: [u8; 16]) -> HostComResult {
+        if m_flag(page, 11u32) { HostComResult { hr: S_OK, ptr: 0x0088_0000u64 } }
+        else { HostComResult { hr: CLASS_E_CLASSNOTAVAILABLE, ptr: 0u64 } }
+    }
+    fn sh_co_create_instance(_clsid: [u8; 16], _outer_va: u64, _iid: [u8; 16]) -> HostComResult {
+        HostComResult { hr: CLASS_E_CLASSNOTAVAILABLE, ptr: 0u64 }
+    }
+    fn co_internet_create_security_manager() -> HostComResult {
+        let va = rd_u64(page + M_SECMGR_VA) ?? 0u64
+        if va != 0u64 { HostComResult { hr: S_OK, ptr: va } } else { HostComResult {} }
+    }
+    fn fault_in_ie_feature(_hwnd: u64, _clsid: [u8; 16], _flags: u32) -> i32 {
+        if m_flag(page, 11u32) { S_OK } else { E_NOTIMPL }
+    }
+    fn pstore_create_instance() -> HostComResult { HostComResult {} }
+    fn sys_alloc_string(units_z: [u16]) -> u64 {
+        let p = m_bump(page, (units_z.len() + 1u64) * 2u64)
+        if p == 0u64 { return 0u64 }
+        for i in 0u64..units_z.len() { let _ = wr_u16(p + (i * 2u64), units_z[i]) }
+        let _ = wr_u16(p + (units_z.len() * 2u64), 0u16)
+        p
+    }
+    fn sys_free_string(_bstr_va: u64) {}
+    fn variant_change_type_ex(_pvar_va: u64, _lcid: u32, _flags: u16, _vt_new: u16) -> i32 { E_NOTIMPL }
+    fn variant_clear(_pvar_va: u64) -> i32 { S_OK }
+
+    fn sh_restricted(rest: u32) -> u32 { if rest == 7u32 { 1u32 } else { 0u32 } }
+    fn sh_restricted_message_box(_hwnd: u64) { m_inc(page, M_MSG_REST) }
+    fn sh_get_cur_color_res() -> Option<u32> { .Some(rd_u32(page + M_COLOR) ?? 32u32) }
+    fn get_ui_version() -> Option<u32> { .Some(rd_u32(page + M_UIVER) ?? 6u32) }
+    fn shlwapi_which_platform() -> Option<u32> { .Some(PLATFORM_INTEGRATED) }
+    fn il_create_from_path_w(_path_va: u64) -> u64 { 0u64 }
+    fn il_create_from_path_a(_path_z: [u8]) -> u64 { 0u64 }
+    fn il_clone(pidl_va: u64) -> u64 { pidl_va }
+    fn il_free(_pidl_va: u64) {}
+    fn il_find_child(_parent_va: u64, _child_va: u64) -> u64 { 0u64 }
+    fn il_get_next(_pidl_va: u64) -> u64 { 0u64 }
+    fn sh_bind_to_parent(_pidl_va: u64, _iid: [u8; 16]) -> HostBindParent { HostBindParent {} }
+    fn sh_get_desktop_folder() -> HostComResult {
+        let va = rd_u64(page + M_DESK_VA) ?? 0u64
+        if va != 0u64 { HostComResult { hr: S_OK, ptr: va } } else { HostComResult {} }
+    }
+    fn sh_get_special_folder_location(_hwnd: u64, csidl: i32) -> HostComResult {
+        if csidl == 0x0022i32 || csidl == 0x8022i32 {
+            let p = m_bump(page, 4u64)
+            return HostComResult { hr: S_OK, ptr: p }
+        }
+        HostComResult {}
+    }
+    fn sh_get_folder_path_w(csidl: i32) -> Option<str> {
+        if csidl == 0x0022i32 || csidl == 0x8022i32 { .Some("C:\\History") }
+        else { .Some("C:\\Favs") }
+    }
+    fn str_ret_to_buf_w(_strret_va: u64, _pidl_va: u64, _max_cch: u32) -> Option<Vec<u16>> { .None }
+    fn url_apply_scheme_w(input_units: [u16], _flags: u32) -> HostUrlApply {
+        let s = units_to_str_lossy(units_trim_nul(input_units).view_of())
+        if s.contains(":") { return HostUrlApply { hr: S_FALSE, units: [] } }
+        HostUrlApply { hr: S_OK, units: str_to_units("http://$s") }
+    }
+    fn path_cleanup_spec(_dir_units: Option<Vec<u16>>, name_units: [u16]) -> Option<Vec<u16>> {
+        .Some(units_trim_nul(name_units))
+    }
+    fn path_combine_w(dir_units: [u16], file_units: [u16]) -> Option<Vec<u16>> {
+        let d = units_to_str_lossy(units_trim_nul(dir_units).view_of())
+        let f = units_to_str_lossy(units_trim_nul(file_units).view_of())
+        .Some(str_to_units("$d\\$f"))
+    }
+    fn path_combine_a(dir_z: [u8], file_z: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let d = bytes_to_str_lossy(dir_z).trim()
+        let out = match file_z {
+            .Some(f) => {
+                let fs = bytes_to_str_lossy(f.view_of())
+                str_to_ansi_z("$d\\$fs")
+            }
+            .None => str_to_ansi_z(d)
+        }
+        .Some(move out)
+    }
+    fn path_is_url_a(path_z: [u8]) -> bool { str_starts_with_ci(bytes_to_str_lossy(path_z), "http:") }
+    fn path_create_from_url_w(_url_units: [u16]) -> Option<Vec<u16>> { .None }
+    fn shell_get_cached_image_index_w(_p: str, _icon_index: i32, _flags: u32) -> i32 { 42i32 }
+    fn sh_get_file_info_sys_icon_index(_p: str, _attrs: u32, _flags: u32) -> i32 { 11i32 }
+    fn sh_map_pidl_to_system_image_list_index(_psf_va: u64, _pidl_va: u64, _pi_sel_va: u64) -> i32 { 11i32 }
+    fn sh_get_set_settings_sep_process() -> bool { false }
+    fn sh_alloc_shared(_data: [u8], _pid: u32) -> u64 {
+        m_inc(page, M_SHARED)
+        0x00AA_0001u64
+    }
+    fn sh_free_shared(_h: u64, _pid: u32) -> bool { true }
+    fn sh_change_notify(_event_id: i32, _flags: u32) { m_inc(page, M_CHG_NOTIFY) }
+    fn sh_send_message_broadcast_w(_msg: u32, _wp: u64, _text: str) {}
+    fn shell_execute_open_w(_url: str, _n_show: i32) -> bool {
+        m_inc(page, M_SH_EXEC)
+        true
+    }
+    fn get_url_cache_entry_type_a(_url_z: [u8]) -> Option<u32> {
+        if !m_flag(page, 12u32) { return .None }
+        .Some(if m_flag(page, 13u32) { STICKY_CACHE_ENTRY } else { 1u32 })
+    }
+    fn internet_crack_scheme_w(url: str) -> Option<i32> {
+        if str_starts_with_ci(url, "http") { .Some(3i32) } else { .Some(0i32) }
+    }
+
+    fn inspect_window(hwnd: u64) -> HostWindowInfo {
+        if hwnd == 0x5000u64 && m_flag(page, 7u32) {
+            return HostWindowInfo { exists: true, identity: 5000u64, tid: 77u32, pid: 4242u32, class_name: "Proxy Desktop", visible: true }
+        }
+        if hwnd == 0x6000u64 {
+            return HostWindowInfo { exists: true, identity: 6000u64, tid: 77u32, pid: 4242u32, visible: m_flag(page, 14u32), enabled: true }
+        }
+        if hwnd == 0x7000u64 {
+            return HostWindowInfo { exists: true, identity: 7000u64, tid: 77u32, pid: 4242u32, wndproc_kind: .DefDlgW, visible: true, enabled: true }
+        }
+        if hwnd == 0x7001u64 {
+            return HostWindowInfo { exists: true, identity: 7001u64, tid: 77u32, pid: 4242u32, parent: 0x7000u64, id: IDC_STATIC_PROMPT.cast_unsigned().to_u64(), style: WS_CHILD | WS_VISIBLE, system_class: true, class_name: "Static", wndproc_kind: .Static, visible: true, enabled: true }
+        }
+        if hwnd == 0x7002u64 {
+            return HostWindowInfo { exists: true, identity: 7002u64, tid: 77u32, pid: 4242u32, parent: 0x7000u64, id: IDC_CHECK_ASSOCIATIONS.to_u64(), style: WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, system_class: true, class_name: "Button", wndproc_kind: .Button, visible: true, enabled: true, native_control: true }
+        }
+        if hwnd == 0x7003u64 {
+            return HostWindowInfo { exists: true, identity: 7003u64, tid: 77u32, pid: 4242u32, parent: 0x7000u64, id: IDYES.to_u64(), style: WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, system_class: true, class_name: "Button", wndproc_kind: .Button, visible: true, enabled: true, native_control: true }
+        }
+        if hwnd == 0x7004u64 {
+            return HostWindowInfo { exists: true, identity: 7004u64, tid: 77u32, pid: 4242u32, parent: 0x7000u64, id: IDNO.to_u64(), style: WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, system_class: true, class_name: "Button", wndproc_kind: .Button, visible: true, enabled: true, native_control: true }
+        }
+        if hwnd == 0x8000u64 && m_flag(page, 16u32) {
+            return HostWindowInfo { exists: true, identity: 8000u64, tid: 77u32, pid: 4242u32, class_name: "IEFrame", visible: true, enabled: true }
+        }
+        HostWindowInfo {}
+    }
+    fn top_level_windows() -> Vec<u64> {
+        if m_flag(page, 7u32) { [0x5000u64] } else { [] }
+    }
+    fn get_shell_window() -> u64 { if m_flag(page, 7u32) { 0x5000u64 } else { 0u64 } }
+    fn get_desktop_window() -> u64 { 0x1000u64 }
+    fn get_progman_window() -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn set_shell_window_ex(_hwnd: u64, _hwnd_list: u64) -> bool { true }
+    fn set_progman_window(_hwnd: u64) -> u64 { 0u64 }
+    fn set_foreground_window(_hwnd: u64) -> bool { true }
+    fn allow_set_foreground_window(_pid: u32) -> bool { true }
+    fn show_window(_hwnd: u64, _cmd: i32, _async_mode: bool) -> bool { true }
+    fn find_window_ex_w(_parent: u64, after: u64, class_name: str) -> u64 {
+        if after == 0u64 && str_eq_ci(class_name, "IEFrame") && m_flag(page, 16u32) { 0x8000u64 } else { 0u64 }
+    }
+    fn get_window_text_w(_hwnd: u64, _max_cch: u32) -> Option<str> { .Some("MockBrowser") }
+    fn get_window_rect(hwnd: u64) -> HostRect {
+        if hwnd == 0x1000u64 { HostRect { ok: true, left: 0i32, top: 0i32, right: 800i32, bottom: 600i32 } }
+        else { HostRect { ok: true, left: 0i32, top: 0i32, right: 300i32, bottom: 120i32 } }
+    }
+    fn set_window_pos(_hwnd: u64, _x: i32, _y: i32, _flags: u32) -> bool { true }
+    fn get_screen_caps_for_window(_hwnd: u64) -> HostSize { HostSize { width: 800i32, height: 600i32 } }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn get_async_key_state(_vk: i32) -> i16 { 0i16 }
+    fn get_class_cursor(_hwnd: u64) -> u64 { 0u64 }
+    fn find_class_identity(class_name: str) -> Option<u64> {
+        if str_eq_ci(class_name, "Progman") && m_flag(page, 8u32) { .Some(0xDEADu64) } else { .None }
+    }
+    fn register_progman_class(_style: u32, _wndproc_va: u64, _wnd_extra: i32, _cursor: u64, _bg_brush: u64) -> Option<u64> {
+        if m_flag(page, 8u32) { .None } else { .Some(0xBEEFu64) }
+    }
+    fn create_window_ex_w(_ex_style: u32, _class_name: str, _title: str, _style: u32, _x: i32, _y: i32, _cx: i32, _cy: i32, _param: u64) -> u64 { 0u64 }
+    fn destroy_window(_hwnd: u64) -> bool { true }
+    fn set_window_long_ptr_w(_hwnd: u64, _idx: i32, _val: u64) -> u64 { 0u64 }
+    fn get_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn set_prop_w(_hwnd: u64, _name: str, _val: u64) -> bool { true }
+    fn remove_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn get_dlg_item(_hdlg: u64, id: i32) -> u64 {
+        if id == IDC_STATIC_PROMPT { 0x7001u64 }
+        else if id == IDC_CHECK_ASSOCIATIONS { 0x7002u64 }
+        else if id == IDYES { 0x7003u64 }
+        else if id == IDNO { 0x7004u64 }
+        else { 0u64 }
+    }
+    fn end_dialog(_hdlg: u64, result: i64) -> bool {
+        let _ = wr_u32(page + M_END_CALLED, 1u32)
+        let _ = wr_u32(page + M_END_RES, result.cast_unsigned().to_u32())
+        true
+    }
+    fn dialog_box_indirect_param_w(_template_bytes: [u8], _dlgproc_va: u64, _init_param: u64) -> i64 { -1i64 }
+    fn present_modal_dialog(_hwnd: u64, _caption: str, body: str, _u_type: u32) -> i32 {
+        m_inc(page, M_MODAL)
+        let n = if body.len() < 250u64 { body.len() } else { 250u64 }
+        for i in 0u64..n { let _ = wr_u8(page + M_LAST_BODY + i, body.byte(i)) }
+        let _ = wr_u8(page + M_LAST_BODY + n, 0u8)
+        1i32
+    }
+    fn is_interactive_gui() -> bool { m_flag(page, 10u32) }
+    fn has_modal_driver() -> bool { false }
+    fn send_message_w(_hwnd: u64, msg: u32, wp: u64, _lp: u64) -> i64 {
+        if msg == BM_SETCHECK {
+            let _ = wr_u32(page + M_CHK_STATE, to_u32(wp))
+            return 0i64
+        }
+        if msg == BM_GETCHECK {
+            return (rd_u32(page + M_CHK_STATE) ?? 0u32).to_i64()
+        }
+        0i64
+    }
+    fn send_message_timeout_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64, _flags: u32, _timeout_ms: u32) -> Option<u64> {
+        m_inc(page, M_SMTO)
+        if m_flag(page, 16u32) { .Some(0u64) } else { .None }
+    }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> bool {
+        m_inc(page, M_POST_MSG)
+        true
+    }
+    fn post_quit_message(_code: i32) {}
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: u64) -> i64 { 0i64 }
+    fn peek_message_remove() -> HostMsg { HostMsg {} }
+    fn translate_and_dispatch_message(_hwnd: u64, _message: u32, _wp: u64, _lp: u64) {}
+    fn wait_message() -> bool { false }
+
+    fn ext_retail_is_ie_default_browser() -> bool { m_flag(page, 20u32) }
+    fn ext_ie_create_from_path_cp_with_bc_w(_cp: u32, _path_units: [u16]) -> u64 { 0u64 }
+    fn ext_ie_get_name_and_flags(_pidl_va: u64, _flags: u32, _max_cch: u32) -> HostWideResult { HostWideResult {} }
+    fn ext_winlist_find_folder(_pidl_va: u64, _flags: u32) -> HostWinListFind { HostWinListFind {} }
+}
+
+test "mock: URLQualify, InternetShortcut dual A/W COM, TaskbarList, RegistryPropertyBag" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(M_SIZE)
+        defer t_free(page, M_SIZE)
+        provide { MockShdocvwHost(page) } {
+            let state = ShdocvwCoreState.new()
+            let in_w = m_bump(page, 64u64)
+            let in_a = m_bump(page, 64u64)
+            let out_p = m_bump(page, 16u64)
+            t_wr_w(in_w, "example.com")
+            assert to_i32(t_call_name_host(mut state, "URLQualifyW", in_w, 0u64, out_p, 0u64, 0u64)) == S_OK
+            assert t_rd_w(rd_u64(out_p) ?? 0u64, 64u64) == "http://example.com"
+            t_wr_a(in_a, "example.net")
+            assert to_i32(t_call_name_host(mut state, "URLQualifyA", in_a, 0u64, out_p, 0u64, 0u64)) == S_OK
+            assert t_rd_a(rd_u64(out_p) ?? 0u64, 64u64) == "http://example.net"
+
+            // InternetShortcut dual A/W COM roundtrip.
+            let g_clsid = m_bump(page, 16u64)
+            let g_iid = m_bump(page, 16u64)
+            let ppv = m_bump(page, 8u64)
+            t_wr_guid(g_clsid, CLSID_INTERNET_SHORTCUT)
+            t_wr_guid(g_iid, IID_ICLASS_FACTORY)
+            assert to_i32(t_call_name_host(mut state, "DllGetClassObject", g_clsid, g_iid, ppv, 0u64, 0u64)) == S_OK
+            let cf = rd_u64(ppv) ?? 0u64
+            assert cf != 0u64
+            t_wr_guid(g_iid, IID_IUNIFORM_RESOURCE_LOCATOR_A)
+            assert to_i32(t_com_call_host(mut state, cf, 3u64, 0u64, g_iid, ppv)) == S_OK
+            let sc_a = rd_u64(ppv) ?? 0u64
+            assert state.module_ref_count() == 1u32
+            t_wr_a(in_a, "https://one.test")
+            assert to_i32(t_com_call_host(mut state, sc_a, 3u64, in_a, 0u64, 0u64)) == S_OK
+            t_wr_guid(g_iid, IID_IUNIFORM_RESOURCE_LOCATOR_W)
+            assert to_i32(t_com_call_host(mut state, sc_a, 0u64, g_iid, ppv, 0u64)) == S_OK
+            let sc_w = rd_u64(ppv) ?? 0u64
+            assert sc_w == sc_a + 8u64
+            assert to_i32(t_com_call_host(mut state, sc_w, 4u64, out_p, 0u64, 0u64)) == S_OK
+            assert t_rd_w(rd_u64(out_p) ?? 0u64, 64u64) == "https://one.test"
+            t_wr_w(in_w, "https://two.test")
+            assert to_i32(t_com_call_host(mut state, sc_w, 3u64, in_w, 0u64, 0u64)) == S_OK
+            assert to_i32(t_com_call_host(mut state, sc_a, 4u64, out_p, 0u64, 0u64)) == S_OK
+            assert t_rd_a(rd_u64(out_p) ?? 0u64, 64u64) == "https://two.test"
+            assert t_com_call_host(mut state, sc_w, 2u64, 0u64, 0u64, 0u64) == 1u64
+            assert t_com_call_host(mut state, sc_a, 2u64, 0u64, 0u64, 0u64) == 0u64
+            assert t_com_call_host(mut state, cf, 2u64, 0u64, 0u64, 0u64) == 0u64
+            assert state.module_ref_count() == 0u32
+
+            // CLSID_TASKBAR_LIST delegates to explorerframe_get_class_object.
+            t_wr_guid(g_clsid, CLSID_TASKBAR_LIST)
+            t_wr_guid(g_iid, IID_ICLASS_FACTORY)
+            assert to_i32(t_call_name_host(mut state, "DllGetClassObject", g_clsid, g_iid, ppv, 0u64, 0u64)) == S_OK
+            assert (rd_u64(ppv) ?? 0u64) == 0x0077_0000u64
+            assert (rd_u32(page + M_EXP_FRAME) ?? 0u32) == 1u32
+
+            // Shell Instance Object factory + RegistryPropertyBag leak-free destroy_with_host.
+            let .Some(g_inst) = parse_guid_braced("{11111111-2222-3333-4444-555555555555}") else { assert false; return }
+            t_wr_guid(g_clsid, g_inst)
+            let closes_before = rd_u32(page + M_REG_CLOSE) ?? 0u32
+            assert to_i32(t_call_name_host(mut state, "DllGetClassObject", g_clsid, g_iid, ppv, 0u64, 0u64)) == S_OK
+            assert (rd_u64(ppv) ?? 0u64) != 0u64
+            assert state.module_ref_count() == 2u32 // InstanceObjectFactory + owned RegistryPropertyBag
+            state.destroy_with_host()
+            assert (rd_u32(page + M_REG_CLOSE) ?? 0u32) >= closes_before + 2u32
+        }
+    }
+}
+
+test "mock: restrictions, webview, url_sub, and search94" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(M_SIZE)
+        defer t_free(page, M_SIZE)
+        provide { MockShdocvwHost(page) } {
+            let state = ShdocvwCoreState.new()
+            defer state.destroy_with_host()
+
+            // Restrictions: unknown & reserved!=0 -> 0; HKCU=1, HKLM=2 overrides HKCU.
+            assert t_call_ord_host(mut state, 159u16, 0xFFFFu64, 0u64, 0u64, 0u64, 0u64) == 0u64
+            m_set_flag(page, 1u32, true)
+            assert t_call_ord_host(mut state, 159u16, 1u64, 0u64, 9u64, 0u64, 0u64) == 0u64
+            assert t_call_ord_host(mut state, 159u16, 1u64, 0u64, 0u64, 0u64, 0u64) == 1u64
+            m_set_flag(page, 0u32, true)
+            assert t_call_ord_host(mut state, 158u16, 1u64, 0u64, 0u64, 0u64, 0u64) == 2u64
+            assert to_i32(t_call_ord_host(mut state, 160u16, 0x1234u64, 1u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert to_i32(t_call_ord_host(mut state, 173u16, 0x1234u64, 7u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert (rd_u32(page + M_MSG_REST) ?? 0u32) == 2u32
+
+            // Infodelivery IInternetSecurityManager via fake COM vtable.
+            let vt = m_bump(page, 64u64)
+            let mgr = m_bump(page, 8u64)
+            let _ = wr_u64(mgr, vt)
+            let _ = wr_u64(vt + 16u64, 0x0010_0002u64) // Release
+            let _ = wr_u64(vt + 56u64, 0x0010_0007u64) // ProcessUrlAction
+            let _ = wr_u64(page + M_SECMGR_VA, mgr)
+            let u_w = m_bump(page, 64u64)
+            t_wr_w(u_w, "http://chan.example")
+            m_set_flag(page, 18u32, true)
+            assert t_call_ord_host(mut state, 159u16, 0x5000_0002u64, u_w, 0u64, 0u64, 0u64) == 1u64
+            m_set_flag(page, 18u32, false)
+            assert t_call_ord_host(mut state, 159u16, 0x5000_0002u64, u_w, 0u64, 0u64, 0u64) == 0u64
+
+            // WebView #176: repairs when missing, skips when present.
+            let _ = t_call_ord_host(mut state, 176u16, 0u64, 0u64, 0u64, 0u64, 0u64)
+            let sets_after = rd_u32(page + M_REG_SET) ?? 0u32
+            assert sets_after == 4u32
+            m_set_flag(page, 2u32, true)
+            let _ = t_call_ord_host(mut state, 176u16, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert (rd_u32(page + M_REG_SET) ?? 0u32) == sets_after
+
+            // URLSubstitution #165 (overlapping buffer), #138, #151, #150 (about:home & delete-once).
+            let buf_w = m_bump(page, 256u64)
+            t_wr_w(buf_w, "o={SUB_OS}&v={SUB_OVER}&l={SUB_RFC1766}&c={SUB_CLCID}&s={SUB_OLCID}&k={SUB_CLSID}")
+            assert to_i32(t_call_ord_host(mut state, 165u16, buf_w, buf_w, 128u64, 0xFFu64, 0u64)) == S_OK
+            assert t_rd_w(buf_w, 128u64) == "o=N6&v=5.1&l=de-DE&c=0x040c&s=0x0409&k=0x040c"
+
+            let stk = m_bump(page, 32u64)
+            let _ = wr_u64(stk, 0xFFu64)
+            assert to_i32(t_call_ord_host(mut state, 138u16, 0u64, 500u64, buf_w, 128u64, stk)) == S_OK
+            assert t_rd_w(buf_w, 128u64) == "http://res.example/5.1"
+
+            let ka = m_bump(page, 64u64)
+            let va = m_bump(page, 32u64)
+            let buf_a = m_bump(page, 128u64)
+            t_wr_a(ka, "Software\\Test\\Sub")
+            t_wr_a(va, "Url")
+            let _ = wr_u64(stk, 128u64)
+            let _ = wr_u64(stk + 8u64, 0xFFu64)
+            assert to_i32(t_call_ord_host(mut state, 151u16, ka, va, 1u64, buf_a, stk)) == S_OK
+            assert t_rd_a(buf_a, 128u64) == "http://reg.example/?o=N6"
+
+            assert to_i32(t_call_ord_host(mut state, 150u16, buf_w, 128u64, STDLOC_START_PAGE.to_u64(), 0u64, 0u64)) == S_OK
+            assert t_rd_w(buf_w, 128u64) == "about:blank"
+            m_set_flag(page, 3u32, true)
+            assert to_i32(t_call_ord_host(mut state, 150u16, buf_w, 128u64, STDLOC_FIRST_HOME_PAGE_ONCE.to_u64(), 0u64, 0u64)) == S_OK
+            assert t_rd_w(buf_w, 128u64) == "http://first.example"
+            assert !m_flag(page, 3u32)
+
+            // search94: #191, #213..#217, #224, #227.
+            t_wr_w(u_w, "Mail")
+            assert to_i32(t_call_ord_host(mut state, 191u16, u_w, 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert to_i32(t_call_ord_host(mut state, 213u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == 0i32
+            assert to_i32(t_call_ord_host(mut state, 214u16, buf_w, 128u64, 1u64, 0u64, 0u64)) == WIN_TRUE
+            assert t_rd_w(buf_w, 128u64) == "http://sa.example/?os=N6&l=de-DE"
+            assert to_i32(t_call_ord_host(mut state, 215u16, buf_a, 128u64, 0u64, 1u64, 0u64)) == WIN_TRUE
+            assert t_rd_a(buf_a, 128u64) == "http://cust.example/"
+            m_set_flag(page, 4u32, true)
+            assert to_i32(t_call_ord_host(mut state, 213u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == -1i32
+            assert to_i32(t_call_ord_host(mut state, 216u16, buf_w, 128u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert t_rd_w(buf_w, 128u64) == "http://custom.search/bar"
+            assert to_i32(t_call_ord_host(mut state, 217u16, buf_a, 128u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert t_rd_a(buf_a, 128u64) == "http://custom.search/bar"
+            assert to_i32(t_call_ord_host(mut state, 224u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+            m_set_flag(page, 17u32, true)
+            assert to_i32(t_call_ord_host(mut state, 224u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            let _ = wr_u32(page + M_COLOR, 32u32)
+            let _ = wr_u32(page + M_UIVER, 6u32)
+            assert to_i32(t_call_ord_host(mut state, 227u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+            let _ = wr_u32(page + M_COLOR, 8u32)
+            assert to_i32(t_call_ord_host(mut state, 227u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+        }
+    }
+}
+
+test "mock: shortcuts53, folder438, desktop325, dialog290, assoc450, ie107" {
+    provide { port_guest_mem.GuestMemSys } {
+        let page = t_alloc(M_SIZE)
+        defer t_free(page, M_SIZE)
+        provide { MockShdocvwHost(page) } {
+            let state = ShdocvwCoreState.new()
+            defer state.destroy_with_host()
+
+            // shortcuts53 #105: ANSI PIDL extraction, b_unique, reject shell:, whitespace authority.
+            let pa = t_build_ie_url_pidl("https://site.example", false)
+            let pidl_va = m_bump(page, 128u64)
+            assert wr_bytes(pidl_va, pa.view_of())
+            let title_w = m_bump(page, 64u64)
+            let dir_w = m_bump(page, 64u64)
+            let out_w = m_bump(page, 256u64)
+            t_wr_w(title_w, "MyLink")
+            t_wr_w(dir_w, "C:\\Favs")
+            m_set_flag(page, 6u32, true)
+            let csp = m_bump(page, CREATE_SHORTCUT_PARAMS_SIZE)
+            let _ = wr_u64(csp, pidl_va)
+            let _ = wr_u64(csp + 0x08u64, title_w)
+            let _ = wr_u64(csp + 0x10u64, dir_w)
+            let _ = wr_u64(csp + 0x18u64, out_w)
+            let _ = wr_u32(csp + 0x20u64, 128u32)
+            let _ = wr_u32(csp + 0x28u64, 1u32) // b_unique
+            assert to_i32(t_call_ord_host(mut state, 105u16, csp, 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert (rd_u32(page + M_FILE_WR) ?? 0u32) == 1u32
+            assert t_rd_w(out_w, 128u64) == "C:\\Favs\\MyLink (2).url"
+
+            let p_bad = t_build_ie_url_pidl("shell:Desktop", true)
+            assert wr_bytes(pidl_va, p_bad.view_of())
+            assert to_i32(t_call_ord_host(mut state, 105u16, csp, 0u64, 0u64, 0u64, 0u64)) < 0i32
+            let p_ws = t_build_ie_url_pidl("http://bad host/", true)
+            assert wr_bytes(pidl_va, p_ws.view_of())
+            assert to_i32(t_call_ord_host(mut state, 105u16, csp, 0u64, 0u64, 0u64, 0u64)) < 0i32
+
+            // shortcuts53 #142 / #141: IE icon remap when running inside iexplore.exe.
+            assert to_i32(t_call_ord_host(mut state, 142u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == 11i32
+            m_set_flag(page, 5u32, true)
+            assert to_i32(t_call_ord_host(mut state, 142u16, 0u64, 0u64, 0u64, 0u64, 0u64)) == 42i32
+            let _ = t_call_ord_host(mut state, 141u16, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert state.sys_htm_icon == -1i32
+
+            // folder438 #115: COF_SEPARATEPROCESS rejected; missing Proxy Desktop fails; Proxy Desktop handoff succeeds.
+            let nfi = m_bump(page, NEWFOLDERINFO_SIZE)
+            let _ = wr_u32(nfi + 0x10u64, COF_SEPARATEPROCESS)
+            assert to_i32(t_call_ord_host(mut state, 115u16, nfi, 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+            let _ = wr_u32(nfi + 0x10u64, COF_PARSEPATHW)
+            let fpath = m_bump(page, 64u64)
+            t_wr_w(fpath, "C:\\Docs")
+            let _ = wr_u64(nfi, fpath)
+            set_last_error(0u32)
+            assert to_i32(t_call_ord_host(mut state, 115u16, nfi, 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+            assert get_last_error() == ERROR_NOT_SUPPORTED
+            m_set_flag(page, 7u32, true)
+            assert to_i32(t_call_ord_host(mut state, 115u16, nfi, 0u64, 0u64, 0u64, 0u64)) == WIN_TRUE
+            assert (rd_u32(page + M_SHARED) ?? 0u32) == 2u32 // 1 probe on prior call + 1 HNFBLOCK
+            assert (rd_u32(page + M_POST_MSG) ?? 0u32) == 1u32
+
+            // desktop325 #119/#120 & Progman class collision + clear_thread_desktops.
+            let tray_vt = m_bump(page, 128u64)
+            let tray = m_bump(page, 8u64)
+            let _ = wr_u64(tray, tray_vt)
+            for s in 0u64..16u64 { let _ = wr_u64(tray_vt + (s * 8u64), 0x0010_0001u64) }
+            let _ = wr_u64(tray_vt + 16u64, 0x0010_0002u64)
+            m_set_flag(page, 8u32, true)
+            set_last_error(0u32)
+            assert t_call_ord_host(mut state, 119u16, tray, 0u64, 0u64, 0u64, 0u64) == 0u64
+            assert get_last_error() == ERROR_CLASS_ALREADY_EXISTS
+            assert to_i32(t_call_ord_host(mut state, 120u16, 0xDEADu64, 0u64, 0u64, 0u64, 0u64)) == WIN_FALSE
+            clear_thread_desktops(mut state)
+
+            // dialog290 #188: hidden hwnd -> IDCANCEL; visible + missing tmpl -> 0 (ERROR_OUTOFMEMORY); bad style -> ERROR_INVALID_FLAGS; visible + tmpl -> 1.
+            let stk = m_bump(page, 32u64)
+            let u_w = m_bump(page, 64u64)
+            t_wr_w(u_w, "http://bad.example")
+            let _ = wr_u64(stk, u_w)
+            let _ = wr_u64(stk + 8u64, 0x200u64)
+            let _ = wr_u64(stk + 16u64, 0u64)
+            assert to_i32(t_call_ord_host(mut state, 188u16, 0u64, 0x6000u64, (-0x7FF8_D11Bi32).cast_unsigned().to_u64(), 0u64, stk)) == IDCANCEL
+            m_set_flag(page, 14u32, true)
+            set_last_error(0u32)
+            assert to_i32(t_call_ord_host(mut state, 188u16, 0u64, 0x6000u64, (-0x7FF8_D11Bi32).cast_unsigned().to_u64(), 0u64, stk)) == 0i32
+            assert get_last_error() == ERROR_OUTOFMEMORY
+            let _ = wr_u64(stk + 16u64, 7u64)
+            set_last_error(0u32)
+            assert to_i32(t_call_ord_host(mut state, 188u16, 0u64, 0x6000u64, (-0x7FF8_D11Bi32).cast_unsigned().to_u64(), 0u64, stk)) == 0i32
+            assert get_last_error() == ERROR_INVALID_FLAGS
+            let _ = wr_u64(stk + 16u64, 0u64)
+            m_set_flag(page, 15u32, true)
+            assert to_i32(t_call_ord_host(mut state, 188u16, 0u64, 0x6000u64, (-0x7FF8_D11Bi32).cast_unsigned().to_u64(), 0u64, stk)) == 1i32
+            assert (rd_u32(page + M_MODAL) ?? 0u32) == 1u32
+            assert t_rd_a(page + M_LAST_BODY, 128u64) == "Cannot open http://bad.example: Invalid URL"
+
+            // assoc450 #175: Check_Associations=no skips cleanly; headless -> 1459; dialog proc accept -> IDYES & Check_Associations write.
+            m_set_flag(page, 9u32, true)
+            set_last_error(0u32)
+            let _ = t_call_ord_host(mut state, 175u16, 0u64, 0u64, 0u64, 0u64, 0u64)
+            assert get_last_error() == 0u32
+            m_set_flag(page, 9u32, false)
+            assert !is_ie_default_browser_with_host()
+            assert install_browser_associations_with_host(mut state)
+            assert (rd_u32(page + M_CHG_NOTIFY) ?? 0u32) >= 1u32
+            state.assoc_sessions.push(AssocDialogSession {
+                token: 99u64, hwnd: 0u64, dlg_id: 0u64
+                prompt_hwnd: 0u64, prompt_id: 0u64
+                chk_hwnd: 0u64, chk_id: 0u64
+                yes_hwnd: 0u64, yes_id: 0u64
+                no_hwnd: 0u64, no_id: 0u64
+                require_native: true, phase: .Init
+                ended_by_us: false, outcome: .Pending
+            })
+            assert association_dialog_proc(mut state, 0x7000u64, WM_INITDIALOG, 0u64, 99u64) == 1i64
+            assert (rd_u32(page + M_SHREG_US) ?? 0u32) >= 1u32
+            let _ = association_dialog_proc(mut state, 0x7000u64, WM_COMMAND, IDYES.to_u64(), 0x7003u64)
+            assert (rd_u32(page + M_END_CALLED) ?? 0u32) == 1u32
+            assert (rd_u32(page + M_END_RES) ?? 0u32) == IDYES.to_u32()
+            assert (rd_u32(page + M_CHK_VAL) ?? 0u32) == 2u32 // unchecked -> "No"
+
+            // ie107: #162 DDE nav, #192 history PIDL + desktop.ini, #200 view stream MRU, #204/#203 nav, #209 JIT, #212 GetLinkInfo.
+            m_set_flag(page, 16u32, true)
+            let phwnd = m_bump(page, 8u64)
+            let _ = wr_u64(phwnd, std.u64.MAX)
+            t_wr_w(u_w, "https://dde.example")
+            assert cdde_auto_navigate_with_host(mut state, u_w, phwnd, 0u32) == S_OK
+            assert (rd_u64(phwnd) ?? 0u64) == 0x8000u64
+            assert (rd_u32(page + M_SMTO) ?? 0u32) == 2u32
+
+            let d_vt = m_bump(page, 32u64)
+            let d_obj = m_bump(page, 8u64)
+            let _ = wr_u64(d_obj, d_vt)
+            let _ = wr_u64(d_vt + 16u64, 0x0010_0002u64) // Release
+            let _ = wr_u64(d_vt + 24u64, 0x0010_0010u64) // ParseDisplayName
+            let _ = wr_u64(page + M_DESK_VA, d_obj)
+            let ppidl = m_bump(page, 8u64)
+            assert to_i32(t_call_ord_host(mut state, 192u16, ppidl, 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert (rd_u32(page + M_SET_ATTR) ?? 0u32) == 1u32
+            assert (rd_u32(page + M_WR_INI) ?? 0u32) == 2u32
+
+            let pw = t_build_ie_url_pidl("https://bag.example", true)
+            assert wr_bytes(pidl_va, pw.view_of())
+            let nm_w = m_bump(page, 32u64)
+            let mru_w = m_bump(page, 32u64)
+            let strm_w = m_bump(page, 32u64)
+            t_wr_w(nm_w, "Shell")
+            t_wr_w(mru_w, "StreamMRU")
+            t_wr_w(strm_w, "Streams")
+            let _ = wr_u64(stk, strm_w)
+            assert t_call_ord_host(mut state, 200u16, pidl_va, 2u64, nm_w, mru_w, stk) == 0x0022_0000u64
+            assert (rd_u32(page + M_MRU_SET) ?? 0u32) >= 2u32
+            assert (rd_u32(page + M_STREAM_CNT) ?? 0u32) == 1u32
+
+            m_set_flag(page, 20u32, true)
+            assert to_i32(t_call_ord_host(mut state, 204u16, u_w, 0u64, 0u64, 0u64, 0u64)) == S_OK
+            assert (rd_u32(page + M_SH_EXEC) ?? 0u32) == 1u32
+
+            let g1 = m_bump(page, 16u64)
+            let g2 = m_bump(page, 16u64)
+            let ppv = m_bump(page, 8u64)
+            t_wr_guid(g1, CLSID_INTERNET_SHORTCUT)
+            t_wr_guid(g2, IID_IUNKNOWN)
+            let _ = wr_u64(stk, ppv)
+            m_set_flag(page, 11u32, true)
+            assert to_i32(t_call_ord_host(mut state, 209u16, g1, 0u64, 1u64, g2, stk)) == S_OK
+            assert (rd_u64(ppv) ?? 0u64) == 0x0088_0000u64
+
+            // #212 GetLinkInfo: offline + uncached -> avail=0; cached + sticky -> avail=1, sticky=1.
+            let p_avail = m_bump(page, 4u64)
+            let p_sticky = m_bump(page, 4u64)
+            let _ = t_call_ord_host(mut state, 107u16, 1u64, 0u64, 0u64, 0u64, 0u64) // offline
+            assert to_i32(t_call_ord_host(mut state, 212u16, 0u64, pidl_va, p_avail, p_sticky, 0u64)) == S_OK
+            assert (rd_u32(p_avail) ?? 1u32) == 0u32
+            assert (rd_u32(p_sticky) ?? 1u32) == 0u32
+            m_set_flag(page, 12u32, true)
+            m_set_flag(page, 13u32, true)
+            assert to_i32(t_call_ord_host(mut state, 212u16, 0u64, pidl_va, p_avail, p_sticky, 0u64)) == S_OK
+            assert (rd_u32(p_avail) ?? 0u32) == 1u32
+            assert (rd_u32(p_sticky) ?? 0u32) == 1u32
+        }
+    }
+}

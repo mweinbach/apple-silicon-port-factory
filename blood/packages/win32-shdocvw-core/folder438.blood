@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/folder438.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `shdocvw.#115` (`CreateFromDesktop`): normalizes `NEWFOLDERINFO` (`0x50` B),
+/// locates a live guest-local desktop consumer (`GetShellWindow` or `"Proxy Desktop"`),
+/// serializes the `0x44`-byte `HNFBLOCK` into `SHAllocShared`, and posts `WM_USER + 11`.
+namespace win32_shdocvw_core
+
+priv const NEWFOLDERINFO_SIZE: u64 = 0x50u64
+priv const HNFBLOCK_HEADER_SIZE: u64 = 0x44u64
+priv const MAX_PIDL_ITEMS: u64 = 1024u64
+priv const MAX_ANSI_PATH_BYTES: u64 = 4096u64
+priv const MAX_WIDE_PATH_UNITS: u64 = 8192u64
+priv const MAX_HNFBLOCK_BYTES: u64 = 262_144u64
+priv const ROOTED_ITEM_HEADER_SIZE: u64 = 0x14u64
+priv const ROOTED_ITEM_TYPE: u8 = 0x1Eu8
+
+priv const COF_NEWROOT: u32 = 0x0000_0010u32
+priv const COF_ROOTCLASS: u32 = 0x0000_0020u32
+priv const COF_ROOT_MASK: u32 = COF_NEWROOT | COF_ROOTCLASS
+priv const COF_INPROC: u32 = 0x0000_0400u32
+priv const COF_HASHMONITOR: u32 = 0x0000_8000u32
+priv const COF_SEPARATEPROCESS: u32 = 0x0002_0000u32
+priv const COF_PARSEPATHW: u32 = 0x0200_0000u32
+priv const REST_SEPARATEPROCESS: u32 = 0x0080_0000u32
+
+priv const CWM_COMMANDLINE: u32 = 0x040Bu32
+priv const CWM_COMPAREROOT: u32 = 0x040Du32
+priv const EXPLORER_ROOT_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer"
+
+@derive(Copy, Eq)
+priv struct RawNewFolderInfo {
+    psz: u64
+    pidl: u64
+    u_flags: u32
+    n_show: i32
+    pidl_root: u64
+    clsid: [u8; 16]
+}
+
+priv fn read_newfolderinfo(pfi: u64) -> (u32, RawNewFolderInfo) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let empty = RawNewFolderInfo { psz: 0u64, pidl: 0u64, u_flags: 0u32, n_show: 0i32, pidl_root: 0u64, clsid: GUID_ZERO }
+    if pfi == 0u64 { return (ERROR_INVALID_PARAMETER, empty) }
+    if !accessible(pfi, NEWFOLDERINFO_SIZE, false) { return (ERROR_NOACCESS, empty) }
+    let .Some(raw) = rd_bytes(pfi, NEWFOLDERINFO_SIZE) else { return (ERROR_NOACCESS, empty) }
+    let psz = slice_u64_le(raw.view_of(), 0x00u64) ?? 0u64
+    let pidl = slice_u64_le(raw.view_of(), 0x08u64) ?? 0u64
+    let u_flags = slice_u32_le(raw.view_of(), 0x10u64) ?? 0u32
+    let n_show = (slice_u32_le(raw.view_of(), 0x14u64) ?? 0u32).cast_signed()
+    let pidl_root = slice_u64_le(raw.view_of(), 0x38u64) ?? 0u64
+    let clsid: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { clsid[i] = raw[0x40u64 + i] }
+    (ERROR_SUCCESS, RawNewFolderInfo { psz, pidl, u_flags, n_show, pidl_root, clsid })
+}
+
+priv fn read_guest_pidl_bytes(ptr: u64) -> (u32, Vec<u8>) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if ptr == 0u64 { return (ERROR_INVALID_PARAMETER, []) }
+    let out: Vec<u8> = []
+    let cur = ptr
+    for _ in 0u64..MAX_PIDL_ITEMS {
+        if !accessible(cur, 2u64, false) { return (ERROR_NOACCESS, []) }
+        let .Some(cb_u) = rd_u16(cur) else { return (ERROR_NOACCESS, []) }
+        let cb = cb_u.to_u64()
+        if cb == 0u64 {
+            if out.len() + 2u64 > MAX_PIDL_BYTES { return (ERROR_INVALID_DATA, []) }
+            out.push(0u8)
+            out.push(0u8)
+            return (ERROR_SUCCESS, move out)
+        }
+        if cb < 2u64 { return (ERROR_INVALID_DATA, []) }
+        let .Some(next_len) = checked_add64(out.len(), cb) else { return (ERROR_INVALID_DATA, []) }
+        let .Some(with_term) = checked_add64(next_len, 2u64) else { return (ERROR_INVALID_DATA, []) }
+        if with_term > MAX_PIDL_BYTES { return (ERROR_INVALID_DATA, []) }
+        if !accessible(cur, cb, false) { return (ERROR_NOACCESS, []) }
+        let .Some(item) = rd_bytes(cur, cb) else { return (ERROR_NOACCESS, []) }
+        for b in item { out.push(b) }
+        let .Some(nc) = checked_add64(cur, cb) else { return (ERROR_NOACCESS, []) }
+        cur = nc
+    }
+    (ERROR_INVALID_DATA, [])
+}
+
+priv fn build_rooted_pidl(use_clsid: bool, clsid: [u8; 16], root_bytes: [u8]) -> (u32, Vec<u8>) {
+    let .Some(item_cb) = checked_add64(root_bytes.len(), ROOTED_ITEM_HEADER_SIZE) else {
+        return (ERROR_INVALID_DATA, [])
+    }
+    if item_cb > 0xFFFFu64 { return (ERROR_INVALID_DATA, []) }
+    let .Some(total) = checked_add64(item_cb, 2u64) else { return (ERROR_INVALID_DATA, []) }
+    if total > MAX_PIDL_BYTES { return (ERROR_INVALID_DATA, []) }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    let cb16 = item_cb.to_u16()
+    out.push((cb16 & 0xFFu16).to_u8())
+    out.push(((cb16 >> 8u16) & 0xFFu16).to_u8())
+    out.push(ROOTED_ITEM_TYPE)
+    out.push(0u8)
+    let g = if use_clsid { clsid } else { CLSID_SHELL_DESKTOP }
+    for i in 0u64..16u64 { out.push(g[i]) }
+    for i in 0u64..root_bytes.len() { out.push(root_bytes[i]) }
+    out.push(0u8)
+    out.push(0u8)
+    (ERROR_SUCCESS, move out)
+}
+
+priv fn separate_desktop_process_enabled() -> bool needs { ShdocvwCoreHost } {
+    if ShdocvwCoreHost.sh_restricted(REST_SEPARATEPROCESS) != 0u32 { return true }
+    if ShdocvwCoreHost.sh_get_set_settings_sep_process() { return true }
+    let rv = ShdocvwCoreHost.sh_get_value(HKEY_CURRENT_USER, EXPLORER_ROOT_KEY, "DesktopProcess", true)
+    rv.status == ERROR_SUCCESS && rv.data.len() == 4u64 && (slice_u32_le(rv.data.view_of(), 0u64) ?? 0u32) != 0u32
+}
+
+priv fn inspect_live_local_window(hwnd: u64, current_pid: u32) -> Option<HostWindowInfo> needs { ShdocvwCoreHost } {
+    if hwnd == 0u64 { return .None }
+    let info = ShdocvwCoreHost.inspect_window(hwnd)
+    if !info.exists || info.tid == 0u32 || info.pid != current_pid { return .None }
+    .Some(move info)
+}
+
+priv fn find_rooted_desktop(
+    pidl_opt: Option<Vec<u8>>,
+    current_pid: u32,
+) -> Option<u64> needs { ShdocvwCoreHost } {
+    let shell_hwnd = ShdocvwCoreHost.get_shell_window()
+    if !separate_desktop_process_enabled() && inspect_live_local_window(shell_hwnd, current_pid).is_some() {
+        return .Some(shell_hwnd)
+    }
+    let payload: Vec<u8> = match pidl_opt {
+        .Some(b) => {
+            if b.len() > 0xFFFF_FFFFu64 { return .None }
+            b.clone()
+        }
+        .None => []
+    }
+    let h_pidl = ShdocvwCoreHost.sh_alloc_shared(payload.view_of(), current_pid)
+    if h_pidl == 0u64 { return .None }
+    let found: Option<u64> = .None
+    let candidates = ShdocvwCoreHost.top_level_windows()
+    for hwnd in candidates {
+        let .Some(orig) = inspect_live_local_window(hwnd, current_pid) else { continue }
+        if !str_eq_ci(orig.class_name, "Proxy Desktop") { continue }
+        let matched = ShdocvwCoreHost.send_message_w(hwnd, CWM_COMPAREROOT, current_pid.to_u64(), h_pidl)
+        if matched != 0i64 {
+            if inspect_live_local_window(hwnd, current_pid) is .Some(after) {
+                if after.identity == orig.identity && orig.identity != 0u64 {
+                    found = .Some(hwnd)
+                    break
+                }
+            }
+        }
+    }
+    let _ = ShdocvwCoreHost.sh_free_shared(h_pidl, current_pid)
+    found
+}
+
+priv fn serialize_hnfblock(
+    u_flags: u32,
+    n_show: i32,
+    dw_hotkey: u32,
+    has_pidl: bool,
+    pidl_bytes: [u8],
+    has_psz_w: bool,
+    psz_path_w: [u16],
+) -> (u32, Vec<u8>) {
+    let cb_pidl = if has_pidl { pidl_bytes.len() } else { 0u64 }
+    let cb_hmon: u64 = if (u_flags & COF_HASHMONITOR) != 0u32 { 8u64 } else { 0u64 }
+    let cb_psz: u64 = if has_psz_w {
+        let .Some(n1) = checked_add64(psz_path_w.len(), 1u64) else { return (ERROR_INVALID_DATA, []) }
+        let .Some(n2) = checked_mul64(n1, 2u64) else { return (ERROR_INVALID_DATA, []) }
+        n2
+    } else {
+        0u64
+    }
+    let .Some(t1) = checked_add64(HNFBLOCK_HEADER_SIZE, cb_pidl) else { return (ERROR_INVALID_DATA, []) }
+    let .Some(t2) = checked_add64(t1, cb_hmon) else { return (ERROR_INVALID_DATA, []) }
+    let .Some(total) = checked_add64(t2, cb_psz) else { return (ERROR_INVALID_DATA, []) }
+    if total > MAX_HNFBLOCK_BYTES || total > 0xFFFF_FFFFu64 { return (ERROR_INVALID_DATA, []) }
+    let buf = Vec.zeroed_u8(total)
+    slice_put_u32_le(mut buf.view_of_mut(), 0x00u64, total.to_u32())
+    slice_put_u32_le(mut buf.view_of_mut(), 0x04u64, u_flags)
+    slice_put_u32_le(mut buf.view_of_mut(), 0x08u64, n_show.cast_unsigned())
+    slice_put_u32_le(mut buf.view_of_mut(), 0x10u64, dw_hotkey)
+    let cursor = HNFBLOCK_HEADER_SIZE
+    if has_pidl && pidl_bytes.len() > 0u64 {
+        slice_put_u32_le(mut buf.view_of_mut(), 0x34u64, cursor.to_u32())
+        for i in 0u64..pidl_bytes.len() { buf[cursor + i] = pidl_bytes[i] }
+        cursor += pidl_bytes.len()
+    }
+    if cb_hmon != 0u64 {
+        slice_put_u32_le(mut buf.view_of_mut(), 0x3Cu64, cursor.to_u32())
+        cursor += cb_hmon
+    }
+    if has_psz_w {
+        slice_put_u32_le(mut buf.view_of_mut(), 0x40u64, cursor.to_u32())
+        for i in 0u64..psz_path_w.len() {
+            slice_put_u16_le(mut buf.view_of_mut(), cursor + (i * 2u64), psz_path_w[i])
+        }
+        slice_put_u16_le(mut buf.view_of_mut(), cursor + (psz_path_w.len() * 2u64), 0u16)
+    }
+    (ERROR_SUCCESS, move buf)
+}
+
+@derive(Copy, Eq)
+priv enum MutationKind {
+    None
+    RootedPidl
+    AnsiCombinedPath
+}
+
+priv struct StagedFolderReq {
+    status: u32
+    effective_u_flags: u32
+    n_show: i32
+    has_pidl: bool
+    effective_pidl: Vec<u8>
+    has_psz_w: bool
+    effective_psz_w: Vec<u16>
+    mut_kind: MutationKind
+    rooted_bytes: Vec<u8>
+    new_u_flags: u32
+    old_pidl_root: u64
+    combined_z: Vec<u8>
+}
+
+priv fn staged_err(code: u32) -> StagedFolderReq {
+    StagedFolderReq {
+        status: code, effective_u_flags: 0u32, n_show: 0i32
+        has_pidl: false, effective_pidl: [], has_psz_w: false, effective_psz_w: []
+        mut_kind: .None, rooted_bytes: [], new_u_flags: 0u32, old_pidl_root: 0u64, combined_z: []
+    }
+}
+
+priv fn stage_folder_request(pfi: u64, raw: RawNewFolderInfo) -> StagedFolderReq needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if (raw.u_flags & (COF_SEPARATEPROCESS | COF_INPROC)) != 0u32 {
+        return staged_err(ERROR_NOT_SUPPORTED)
+    }
+    let parse_w = (raw.u_flags & COF_PARSEPATHW) != 0u32
+    let has_psz_w = false
+    let eff_psz_w: Vec<u16> = []
+    if parse_w && raw.psz != 0u64 {
+        let .Some(u) = read_wide_checked(raw.psz, MAX_WIDE_PATH_UNITS, true) else {
+            return staged_err(ERROR_NOACCESS)
+        }
+        has_psz_w = true
+        eff_psz_w = move u
+    }
+    if raw.pidl != 0u64 {
+        let (st, pbytes) = read_guest_pidl_bytes(raw.pidl)
+        if st != ERROR_SUCCESS { return staged_err(st) }
+        return StagedFolderReq {
+            status: ERROR_SUCCESS, effective_u_flags: raw.u_flags, n_show: raw.n_show
+            has_pidl: true, effective_pidl: move pbytes, has_psz_w, effective_psz_w: move eff_psz_w
+            mut_kind: .None, rooted_bytes: [], new_u_flags: 0u32, old_pidl_root: 0u64, combined_z: []
+        }
+    }
+    if (raw.u_flags & COF_ROOT_MASK) != 0u32 || raw.pidl_root != 0u64 {
+        if !accessible(pfi, NEWFOLDERINFO_SIZE, true) { return staged_err(ERROR_NOACCESS) }
+        let root_bytes: Vec<u8> = if raw.pidl_root != 0u64 {
+            let (st, rb) = read_guest_pidl_bytes(raw.pidl_root)
+            if st != ERROR_SUCCESS { return staged_err(st) }
+            move rb
+        } else {
+            []
+        }
+        let (bst, rbytes) = build_rooted_pidl((raw.u_flags & COF_ROOTCLASS) != 0u32, raw.clsid, root_bytes.view_of())
+        if bst != ERROR_SUCCESS { return staged_err(bst) }
+        let rcopy = rbytes.clone()
+        let new_flags = raw.u_flags & (COF_ROOT_MASK ^ 0xFFFF_FFFFu32)
+        return StagedFolderReq {
+            status: ERROR_SUCCESS, effective_u_flags: new_flags, n_show: raw.n_show
+            has_pidl: true, effective_pidl: move rcopy, has_psz_w, effective_psz_w: move eff_psz_w
+            mut_kind: .RootedPidl, rooted_bytes: move rbytes, new_u_flags: new_flags, old_pidl_root: raw.pidl_root, combined_z: []
+        }
+    }
+    if parse_w {
+        if !has_psz_w { return staged_err(ERROR_INVALID_PARAMETER) }
+        return StagedFolderReq {
+            status: ERROR_SUCCESS, effective_u_flags: raw.u_flags, n_show: raw.n_show
+            has_pidl: false, effective_pidl: [], has_psz_w: true, effective_psz_w: move eff_psz_w
+            mut_kind: .None, rooted_bytes: [], new_u_flags: 0u32, old_pidl_root: 0u64, combined_z: []
+        }
+    }
+    let has_in_ansi = false
+    let in_ansi_z: Vec<u8> = []
+    if raw.psz != 0u64 {
+        let .Some(ab) = read_ansi_checked(raw.psz, MAX_ANSI_PATH_BYTES, true) else {
+            return staged_err(ERROR_NOACCESS)
+        }
+        ab.push(0u8)
+        has_in_ansi = true
+        in_ansi_z = move ab
+    }
+    let is_url = has_in_ansi && ShdocvwCoreHost.path_is_url_a(in_ansi_z.view_of())
+    let eff_ansi_z: Vec<u8> = []
+    let mkind: MutationKind = .None
+    let comb_save: Vec<u8> = []
+    if is_url {
+        eff_ansi_z = move in_ansi_z
+    } else {
+        if !accessible(pfi, 8u64, true) { return staged_err(ERROR_NOACCESS) }
+        let .Some(cwd_z) = ShdocvwCoreHost.get_current_directory_a() else {
+            return staged_err(ERROR_INVALID_PARAMETER)
+        }
+        let file_opt: Option<Vec<u8>> = if has_in_ansi { .Some(move in_ansi_z) } else { .None }
+        let .Some(comb) = ShdocvwCoreHost.path_combine_a(cwd_z.view_of(), file_opt) else {
+            return staged_err(ERROR_INVALID_PARAMETER)
+        }
+        if comb.is_empty() { return staged_err(ERROR_INVALID_PARAMETER) }
+        eff_ansi_z = comb.clone()
+        comb_save = move comb
+        mkind = .AnsiCombinedPath
+    }
+    let has_eff_pidl = false
+    let eff_pidl: Vec<u8> = []
+    if eff_ansi_z.len() > 1u64 {
+        let tmp = ShdocvwCoreHost.il_create_from_path_a(eff_ansi_z.view_of())
+        if tmp != 0u64 {
+            let (pst, pb) = read_guest_pidl_bytes(tmp)
+            ShdocvwCoreHost.il_free(tmp)
+            if pst != ERROR_SUCCESS { return staged_err(pst) }
+            has_eff_pidl = true
+            eff_pidl = move pb
+        }
+    }
+    StagedFolderReq {
+        status: ERROR_SUCCESS, effective_u_flags: raw.u_flags, n_show: raw.n_show
+        has_pidl: has_eff_pidl, effective_pidl: move eff_pidl, has_psz_w: false, effective_psz_w: []
+        mut_kind: mkind, rooted_bytes: [], new_u_flags: 0u32, old_pidl_root: 0u64, combined_z: move comb_save
+    }
+}
+
+priv fn release_folder_watches(w_req: u64, w_root: u64, w_out: u64) needs { ShdocvwCoreHost } {
+    if w_req != 0u64 { ShdocvwCoreHost.release_alloc_watch(w_req) }
+    if w_root != 0u64 { ShdocvwCoreHost.release_alloc_watch(w_root) }
+    if w_out != 0u64 { ShdocvwCoreHost.release_alloc_watch(w_out) }
+}
+
+priv fn fn_create_from_desktop(pfi: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let (rst, raw) = read_newfolderinfo(pfi)
+    if rst != ERROR_SUCCESS { set_last_error(rst); return WIN_FALSE }
+    let .Some(w_req) = ShdocvwCoreHost.capture_alloc_watch(pfi, NEWFOLDERINFO_SIZE) else {
+        set_last_error(ERROR_NOACCESS)
+        return WIN_FALSE
+    }
+    let w_root: u64 = 0u64
+    let w_out: u64 = 0u64
+    let orig_path_id = ShdocvwCoreHost.capture_comctl_identity(raw.psz)
+    let staged = stage_folder_request(pfi, raw)
+    if staged.status != ERROR_SUCCESS {
+        release_folder_watches(w_req, w_root, w_out)
+        set_last_error(staged.status)
+        return WIN_FALSE
+    }
+    let out_len: u64 = match staged.mut_kind {
+        .RootedPidl => {
+            if staged.old_pidl_root != 0u64 {
+                let .Some(ext) = ShdocvwCoreHost.alloc_extent(staged.old_pidl_root) else {
+                    release_folder_watches(w_req, w_root, w_out)
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                    return WIN_FALSE
+                }
+                let .Some(wr) = ShdocvwCoreHost.capture_alloc_watch(staged.old_pidl_root, ext) else {
+                    release_folder_watches(w_req, w_root, w_out)
+                    set_last_error(ERROR_NOACCESS)
+                    return WIN_FALSE
+                }
+                w_root = wr
+            }
+            NEWFOLDERINFO_SIZE
+        }
+        .AnsiCombinedPath => 8u64
+        .None => 0u64
+    }
+    if out_len > 0u64 {
+        if !accessible(pfi, out_len, true) {
+            release_folder_watches(w_req, w_root, w_out)
+            set_last_error(ERROR_NOACCESS)
+            return WIN_FALSE
+        }
+        let .Some(wo) = ShdocvwCoreHost.capture_alloc_watch(pfi, out_len) else {
+            release_folder_watches(w_req, w_root, w_out)
+            set_last_error(ERROR_NOACCESS)
+            return WIN_FALSE
+        }
+        w_out = wo
+    }
+    let current_pid = ShdocvwCoreHost.current_process_id()
+    let pidl_arg: Option<Vec<u8>> = if staged.has_pidl { .Some(staged.effective_pidl.clone()) } else { .None }
+    let .Some(hwnd_desktop) = find_rooted_desktop(pidl_arg, current_pid) else {
+        release_folder_watches(w_req, w_root, w_out)
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN_FALSE
+    }
+    let .Some(desk_info) = inspect_live_local_window(hwnd_desktop, current_pid) else {
+        release_folder_watches(w_req, w_root, w_out)
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN_FALSE
+    }
+    let dw_hotkey = ShdocvwCoreHost.startup_hotkey()
+    let (sst, hnf_bytes) = serialize_hnfblock(
+        staged.effective_u_flags,
+        staged.n_show,
+        dw_hotkey,
+        staged.has_pidl,
+        staged.effective_pidl.view_of(),
+        staged.has_psz_w,
+        staged.effective_psz_w.view_of(),
+    )
+    if sst != ERROR_SUCCESS {
+        release_folder_watches(w_req, w_root, w_out)
+        set_last_error(sst)
+        return WIN_FALSE
+    }
+    let staged_new_pidl: u64 = if staged.mut_kind is .RootedPidl {
+        let p = alloc_cotask_bytes(staged.rooted_bytes.view_of())
+        if p == 0u64 {
+            release_folder_watches(w_req, w_root, w_out)
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return WIN_FALSE
+        }
+        p
+    } else {
+        0u64
+    }
+    let (rst2, raw2) = read_newfolderinfo(pfi)
+    let still_same_desk = match inspect_live_local_window(hwnd_desktop, current_pid) {
+        .Some(di2) => di2.identity == desk_info.identity && desk_info.identity != 0u64
+        .None => false
+    }
+    let watches_ok = ShdocvwCoreHost.is_alloc_watch_live(w_req)
+        && (w_root == 0u64 || ShdocvwCoreHost.is_alloc_watch_live(w_root))
+        && (w_out == 0u64 || (ShdocvwCoreHost.is_alloc_watch_live(w_out) && accessible(pfi, out_len, true)))
+    if !still_same_desk || !watches_ok || rst2 != ERROR_SUCCESS || raw2 != raw {
+        if staged_new_pidl != 0u64 { ShdocvwCoreHost.il_free(staged_new_pidl) }
+        release_folder_watches(w_req, w_root, w_out)
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN_FALSE
+    }
+    let hnf = ShdocvwCoreHost.sh_alloc_shared(hnf_bytes.view_of(), current_pid)
+    if hnf == 0u64 {
+        if staged_new_pidl != 0u64 { ShdocvwCoreHost.il_free(staged_new_pidl) }
+        release_folder_watches(w_req, w_root, w_out)
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN_FALSE
+    }
+    let _ = ShdocvwCoreHost.allow_set_foreground_window(current_pid)
+    if !ShdocvwCoreHost.post_message_w(hwnd_desktop, CWM_COMMANDLINE, 0u64, hnf) {
+        let _ = ShdocvwCoreHost.sh_free_shared(hnf, current_pid)
+        if staged_new_pidl != 0u64 { ShdocvwCoreHost.il_free(staged_new_pidl) }
+        release_folder_watches(w_req, w_root, w_out)
+        return WIN_FALSE
+    }
+    match staged.mut_kind {
+        .None => {}
+        .RootedPidl => {
+            if w_out != 0u64 && ShdocvwCoreHost.is_alloc_watch_live(w_out) && accessible(pfi, NEWFOLDERINFO_SIZE, true) {
+                let _ = wr_u64(pfi + 8u64, staged_new_pidl)
+                let _ = wr_u32(pfi + 0x10u64, staged.new_u_flags)
+                let _ = zero_guest(pfi + 0x38u64, 24u64)
+                if w_root != 0u64 && ShdocvwCoreHost.is_alloc_watch_live(w_root) {
+                    ShdocvwCoreHost.il_free(staged.old_pidl_root)
+                }
+            } else {
+                ShdocvwCoreHost.il_free(staged_new_pidl)
+            }
+        }
+        .AnsiCombinedPath => {
+            let new_path = ShdocvwCoreHost.str_set_ptr_a(staged.combined_z.view_of())
+            if new_path != 0u64 {
+                if w_out != 0u64 && ShdocvwCoreHost.is_alloc_watch_live(w_out) && accessible(pfi, 8u64, true) {
+                    let _ = wr_u64(pfi, new_path)
+                    if orig_path_id is .Some(id_tok) {
+                        ShdocvwCoreHost.free_comctl_if_identity(raw.psz, id_tok)
+                    }
+                } else {
+                    ShdocvwCoreHost.comctl_free(new_path)
+                }
+            }
+        }
+    }
+    release_folder_watches(w_req, w_root, w_out)
+    WIN_TRUE
+}

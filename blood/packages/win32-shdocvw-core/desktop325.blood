@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/desktop325.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `shdocvw.#119` (`SHCreateDesktop`), `#120` (`SHDesktopMessageLoop`), `Progman`
+/// window procedure, and `clear_thread_desktops` thread-exit teardown.
+namespace win32_shdocvw_core
+
+priv const MAX_LIVE_DESKTOPS: u64 = 64u64
+priv const IDESKTRAY_SLOT_COUNT: u64 = 7u64
+priv const CS_DBLCLKS: u32 = 0x0008u32
+priv const COLOR_BACKGROUND_BRUSH: u64 = 2u64
+priv const SM_XVIRTUALSCREEN: i32 = 76i32
+priv const SM_YVIRTUALSCREEN: i32 = 77i32
+priv const SM_CXVIRTUALSCREEN: i32 = 78i32
+priv const SM_CYVIRTUALSCREEN: i32 = 79i32
+priv const TM_SHUTDOWN: u32 = 0x0556u32
+priv const TM_DESKTOPSTATE: u32 = 0x0559u32
+priv const DESKTOP_HANDLE_SEED: u64 = 0x0000_0000_5348_4403u64
+priv const DESKTOP_SEQ_MASK: u64 = 0x000F_FFFF_FFFFu64
+
+priv fn alloc_desktop_handle(mut state: ShdocvwCoreState) -> u64 {
+    let seq = state.next_desktop_seq
+    state.next_desktop_seq = wrap_add_u64(seq, 1u64)
+    DESKTOP_HANDLE_SEED ^ ((seq & DESKTOP_SEQ_MASK) << 4u64)
+}
+
+priv fn desktop_is_window_live(state: ShdocvwCoreState, handle: u64) -> bool needs { ShdocvwCoreHost } {
+    let .Some(d) = state.desktops.get_view(handle) else { return false }
+    if d.phase is .Closed || d.hwnd == 0u64 { return false }
+    let hwnd = d.hwnd
+    ShdocvwCoreHost.inspect_window(hwnd).exists
+}
+
+priv fn desktop_handle_for_hwnd(state: ShdocvwCoreState, hwnd: u64) -> Option<u64> {
+    if hwnd == 0u64 { return .None }
+    state.hwnd_to_desktop.lookup(hwnd)
+}
+
+priv fn validate_idesktray_all(
+    state: ShdocvwCoreState,
+    pdt: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if pdt == 0u64 { return ERROR_INVALID_PARAMETER }
+    for slot in 0u64..IDESKTRAY_SLOT_COUNT {
+        if !accessible(pdt, 8u64, false) { return ERROR_NOACCESS }
+        let .Some(vt) = rd_u64(pdt) else { return ERROR_NOACCESS }
+        if !accessible(vt + (slot * 8u64), 8u64, false) { return ERROR_NOACCESS }
+        if com_method_target(state, pdt, slot).is_none() { return ERROR_NOACCESS }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn tray_add_ref(mut state: ShdocvwCoreState, pdt: u64) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    com_call_slot(mut state, pdt, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+}
+
+priv fn tray_release(mut state: ShdocvwCoreState, pdt: u64) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    com_call_release(mut state, pdt)
+}
+
+priv fn tray_appbar_get_state(mut state: ShdocvwCoreState, pdt: u64) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let _ = com_call_slot(mut state, pdt, 3u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn tray_get_tray_window(mut state: ShdocvwCoreState, pdt: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let out_va = internal_alloc(mut state, 8u64, true)
+    if out_va == 0u64 { return .None }
+    let res = com_call_slot(mut state, pdt, 4u64, out_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let hwnd = rd_u64(out_va) ?? 0u64
+    let _ = internal_free(mut state, out_va)
+    let .Some(v) = res else { return .None }
+    if to_i32(v) < 0i32 { .None } else { .Some(hwnd) }
+}
+
+priv fn tray_set_desktop_window(mut state: ShdocvwCoreState, pdt: u64, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    match com_call_slot(mut state, pdt, 5u64, hwnd, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => to_i32(v)
+        .None => E_POINTER
+    }
+}
+
+priv fn tray_set_var(mut state: ShdocvwCoreState, pdt: u64, var: i32, val: u32) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let _ = com_call_slot(mut state, pdt, 6u64, var.cast_unsigned().to_u64(), val.to_u64(), 0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn ensure_progman_class(mut state: ShdocvwCoreState) -> u32 needs { ShdocvwCoreHost } {
+    if ShdocvwCoreHost.find_class_identity("Progman") is .Some(live_id) {
+        if state.progman_class_id is .Some(owned_id) {
+            if owned_id == live_id { return ERROR_SUCCESS }
+        }
+        return ERROR_CLASS_ALREADY_EXISTS
+    }
+    let desk_hwnd = ShdocvwCoreHost.get_desktop_window()
+    let cursor = if desk_hwnd == 0u64 { 0u64 } else { ShdocvwCoreHost.get_class_cursor(desk_hwnd) }
+    let proc_va = vtable_thunk_va(state, VT_DESKTOP_WND_PROC)
+    let .Some(cid) = ShdocvwCoreHost.register_progman_class(CS_DBLCLKS, proc_va, 8i32, cursor, COLOR_BACKGROUND_BRUSH) else {
+        return ERROR_CLASS_ALREADY_EXISTS
+    }
+    state.progman_class_id = .Some(cid)
+    ERROR_SUCCESS
+}
+
+priv fn finalize_desktop(
+    mut state: ShdocvwCoreState,
+    handle: u64,
+    rollback_tray_desktop: bool,
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let .Some(d) = state.desktops.remove(handle) else { return }
+    d.phase = .Closed
+    if rollback_tray_desktop { d.shell_owned = false }
+    let hwnd = d.hwnd
+    let tray_ptr = d.tray_ptr
+    let need_clear_cb = rollback_tray_desktop && d.desktop_window_notified && !d.desktop_window_rolled_back
+    if need_clear_cb { d.desktop_window_rolled_back = true }
+    let need_release = d.tray_addrefed
+    d.tray_addrefed = false
+    let need_ole = d.ole_owned
+    d.ole_owned = false
+    let need_unlock = d.module_locked
+    d.module_locked = false
+    state.desktops.insert(handle, move d)
+
+    if hwnd != 0u64 && ShdocvwCoreHost.inspect_window(hwnd).exists {
+        let _ = ShdocvwCoreHost.destroy_window(hwnd)
+    }
+    if hwnd != 0u64 && ShdocvwCoreHost.get_progman_window() == hwnd {
+        let _ = ShdocvwCoreHost.set_progman_window(0u64)
+    }
+    if hwnd != 0u64 { let _ = state.hwnd_to_desktop.remove(hwnd) }
+    let _ = state.desktops.remove(handle)
+
+    if need_clear_cb { let _ = tray_set_desktop_window(mut state, tray_ptr, 0u64) }
+    if need_release { tray_release(mut state, tray_ptr) }
+    if need_ole { ShdocvwCoreHost.ole_uninitialize() }
+    if need_unlock { unlock_module(mut state) }
+}
+
+/// Tear down any desktop instances owned by the exiting thread (called from thread exit).
+pub fn clear_thread_desktops(
+    mut state: ShdocvwCoreState,
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if state.destroyed { return }
+    let tid = current_tid()
+    let _ = state.exiting_threads.insert(tid)
+    let owned: Vec<u64> = []
+    let _ = state.desktops.for_each { k, v =>
+        if v.owner_tid == tid { owned.push(k) }
+    }
+    for h in owned {
+        finalize_desktop(mut state, h, true)
+    }
+}
+
+priv fn desktop_wnd_proc(
+    mut state: ShdocvwCoreState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    match msg {
+        0x0081u32 => desktop_on_nccreate(mut state, hwnd, msg, wp, lp)
+        0x0001u32 => desktop_on_create(mut state, hwnd)
+        0x0014u32 => desktop_on_erasebkgnd(mut state, hwnd, msg, wp, lp)
+        0x0010u32 => desktop_on_close(state, hwnd, lp)
+        0x0016u32 => desktop_on_endsession(mut state, hwnd, wp)
+        0x0002u32 | 0x0082u32 => {
+            let info = ShdocvwCoreHost.inspect_window(hwnd)
+            if !info.exists || !info.destroying { return 0i64 }
+            if msg == WM_DESTROY { desktop_on_destroy(mut state, hwnd) }
+            else { desktop_on_ncdestroy(mut state, hwnd) }
+        }
+        _ => ShdocvwCoreHost.def_window_proc_w(hwnd, msg, wp, lp)
+    }
+}
+
+priv fn desktop_on_nccreate(
+    mut state: ShdocvwCoreState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if hwnd == 0u64 || lp == 0u64 { return 0i64 }
+    if desktop_handle_for_hwnd(state, hwnd).is_some() { return 0i64 }
+    if !accessible(lp, 8u64, false) { return 0i64 }
+    let .Some(token) = rd_u64(lp) else { return 0i64 }
+    if token == 0u64 || token == std.u64.MAX { return 0i64 }
+    let tid = current_tid()
+    let .Some(d) = state.desktops.remove(token) else { return 0i64 }
+    if !(d.phase is .Pending) || d.owner_tid != tid || d.hwnd != 0u64 {
+        state.desktops.insert(token, move d)
+        return 0i64
+    }
+    d.hwnd = hwnd
+    d.phase = .NcCreated
+    state.desktops.insert(token, move d)
+    state.hwnd_to_desktop.insert(hwnd, token)
+    let _ = ShdocvwCoreHost.set_window_long_ptr_w(hwnd, 0i32, token)
+    let _ = ShdocvwCoreHost.set_prop_w(hwnd, "MultimonitorActivationException", 1u64)
+    ShdocvwCoreHost.def_window_proc_w(hwnd, msg, wp, lp)
+}
+
+priv fn desktop_on_create(
+    mut state: ShdocvwCoreState,
+    hwnd: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let .Some(token) = desktop_handle_for_hwnd(state, hwnd) else { return -1i64 }
+    let tid = current_tid()
+    let .Some(d) = state.desktops.remove(token) else { return -1i64 }
+    if d.owner_tid != tid || d.hwnd != hwnd {
+        state.desktops.insert(token, move d)
+        return -1i64
+    }
+    if d.create_started {
+        state.desktops.insert(token, move d)
+        return 0i64
+    }
+    if !(d.phase is .NcCreated) {
+        state.desktops.insert(token, move d)
+        return -1i64
+    }
+    d.create_started = true
+    d.phase = .Creating
+    let tray_ptr = d.tray_ptr
+    state.desktops.insert(token, move d)
+
+    let .Some(hwnd_tray) = tray_get_tray_window(mut state, tray_ptr) else { return -1i64 }
+    if hwnd_tray == 0u64 || hwnd_tray == hwnd || !ShdocvwCoreHost.inspect_window(hwnd_tray).exists {
+        return -1i64
+    }
+    if !ShdocvwCoreHost.inspect_window(hwnd).exists { return -1i64 }
+    let .Some(d2) = state.desktops.remove(token) else { return -1i64 }
+    if !(d2.phase is .Creating) || d2.hwnd != hwnd {
+        state.desktops.insert(token, move d2)
+        return -1i64
+    }
+    d2.hwnd_tray = hwnd_tray
+    state.desktops.insert(token, move d2)
+
+    if tray_set_desktop_window(mut state, tray_ptr, hwnd) < 0i32 { return -1i64 }
+    let alive = ShdocvwCoreHost.inspect_window(hwnd).exists
+    let .Some(d3) = state.desktops.remove(token) else { return -1i64 }
+    d3.desktop_window_notified = true
+    let phase_ok = (d3.phase is .Creating) && d3.hwnd == hwnd
+    state.desktops.insert(token, move d3)
+    if !alive || !phase_ok { return -1i64 }
+
+    if !ShdocvwCoreHost.inspect_window(hwnd_tray).exists { return -1i64 }
+    if !ShdocvwCoreHost.set_shell_window_ex(hwnd, hwnd) { return -1i64 }
+    if !ShdocvwCoreHost.inspect_window(hwnd_tray).exists || ShdocvwCoreHost.set_progman_window(hwnd) != hwnd {
+        return -1i64
+    }
+    if !ShdocvwCoreHost.inspect_window(hwnd).exists {
+        if ShdocvwCoreHost.get_progman_window() == hwnd { let _ = ShdocvwCoreHost.set_progman_window(0u64) }
+        return -1i64
+    }
+    let _ = ShdocvwCoreHost.set_prop_w(hwnd, "AllowConsentToStealFocus", 1u64)
+    let _ = ShdocvwCoreHost.set_prop_w(hwnd, "NonRudeHWND", 1u64)
+    let _ = ShdocvwCoreHost.set_prop_w(hwnd, "DesktopWindow", 1u64)
+    let _ = ShdocvwCoreHost.set_prop_w(hwnd, "pszDesktopTitleW", 1u64)
+
+    let .Some(d4) = state.desktops.remove(token) else { return -1i64 }
+    if !(d4.phase is .Creating) || d4.hwnd != hwnd {
+        state.desktops.insert(token, move d4)
+        return -1i64
+    }
+    d4.shell_owned = true
+    d4.phase = .Active
+    let notify_tray = d4.hwnd_tray
+    state.desktops.insert(token, move d4)
+    if notify_tray != 0u64 && ShdocvwCoreHost.inspect_window(notify_tray).exists {
+        let _ = ShdocvwCoreHost.post_message_w(notify_tray, TM_DESKTOPSTATE, 0u64, 0u64)
+    }
+    0i64
+}
+
+priv fn desktop_on_erasebkgnd(
+    mut state: ShdocvwCoreState,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if desktop_handle_for_hwnd(state, hwnd) is .Some(token) {
+        let tray_ptr: u64 = 0u64
+        if state.desktops.get_view(token) is .Some(d) {
+            if (d.phase is .Active | .RunningLoop) && d.hwnd == hwnd && !d.ncdestroy_ran {
+                tray_ptr = d.tray_ptr
+            }
+        }
+        if tray_ptr != 0u64 { tray_appbar_get_state(mut state, tray_ptr) }
+    }
+    ShdocvwCoreHost.def_window_proc_w(hwnd, msg, wp, lp)
+}
+
+priv fn desktop_on_close(state: ShdocvwCoreState, hwnd: u64, lp: u64) -> i64 needs { ShdocvwCoreHost } {
+    if desktop_handle_for_hwnd(state, hwnd) is .Some(token) {
+        let tray_hwnd: u64 = 0u64
+        if state.desktops.get_view(token) is .Some(d) {
+            if (d.phase is .Active | .RunningLoop) && d.hwnd == hwnd && !d.ncdestroy_ran {
+                tray_hwnd = d.hwnd_tray
+            }
+        }
+        if tray_hwnd != 0u64 && ShdocvwCoreHost.inspect_window(tray_hwnd).exists {
+            let _ = ShdocvwCoreHost.send_message_w(tray_hwnd, TM_SHUTDOWN, 0u64, lp)
+        }
+    }
+    0i64
+}
+
+priv fn desktop_on_endsession(
+    mut state: ShdocvwCoreState,
+    hwnd: u64,
+    wp: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if wp == 0u64 { return 0i64 }
+    let .Some(token) = desktop_handle_for_hwnd(state, hwnd) else { return 0i64 }
+    let .Some(d) = state.desktops.remove(token) else { return 0i64 }
+    let run = !d.end_session_ran && !d.ncdestroy_ran && (d.phase is .Active | .RunningLoop) && d.hwnd == hwnd
+    if run { d.end_session_ran = true }
+    let tray_ptr = d.tray_ptr
+    state.desktops.insert(token, move d)
+    if run {
+        tray_set_var(mut state, tray_ptr, 0i32, 0u32)
+        if ShdocvwCoreHost.inspect_window(hwnd).exists {
+            let _ = ShdocvwCoreHost.destroy_window(hwnd)
+        }
+    }
+    0i64
+}
+
+priv fn desktop_on_destroy(mut state: ShdocvwCoreState, hwnd: u64) -> i64 needs { ShdocvwCoreHost } {
+    if desktop_handle_for_hwnd(state, hwnd) is .Some(token) {
+        if state.desktops.remove(token) is .Some(d) {
+            let cur = d
+            let run = !cur.destroy_ran && cur.hwnd == hwnd
+            if run { cur.destroy_ran = true }
+            state.desktops.insert(token, cur)
+            if run {
+                let _ = ShdocvwCoreHost.remove_prop_w(hwnd, "AllowConsentToStealFocus")
+                let _ = ShdocvwCoreHost.remove_prop_w(hwnd, "DesktopWindow")
+                let _ = ShdocvwCoreHost.remove_prop_w(hwnd, "NonRudeHWND")
+            }
+        }
+    }
+    0i64
+}
+
+priv fn desktop_on_ncdestroy(mut state: ShdocvwCoreState, hwnd: u64) -> i64 needs { ShdocvwCoreHost } {
+    let .Some(token) = desktop_handle_for_hwnd(state, hwnd) else { return 0i64 }
+    let .Some(d) = state.desktops.remove(token) else { return 0i64 }
+    if d.ncdestroy_ran || d.hwnd != hwnd {
+        state.desktops.insert(token, move d)
+        return 0i64
+    }
+    d.ncdestroy_ran = true
+    let was_active = d.shell_owned
+    let tray_hwnd = d.hwnd_tray
+    d.hwnd = 0u64
+    d.shell_owned = false
+    state.desktops.insert(token, move d)
+
+    let _ = state.hwnd_to_desktop.remove(hwnd)
+    let _ = ShdocvwCoreHost.remove_prop_w(hwnd, "pszDesktopTitleW")
+    let _ = ShdocvwCoreHost.remove_prop_w(hwnd, "MultimonitorActivationException")
+    let _ = ShdocvwCoreHost.set_window_long_ptr_w(hwnd, 0i32, 0u64)
+    if ShdocvwCoreHost.get_progman_window() == hwnd {
+        let _ = ShdocvwCoreHost.set_progman_window(0u64)
+    }
+    if was_active {
+        if tray_hwnd != 0u64 && ShdocvwCoreHost.inspect_window(tray_hwnd).exists {
+            let _ = ShdocvwCoreHost.post_message_w(tray_hwnd, WM_QUIT, 0u64, 0u64)
+        }
+        ShdocvwCoreHost.post_quit_message(0i32)
+    }
+    0i64
+}
+
+priv fn friendly_set_foreground_window(hwnd: u64) needs { ShdocvwCoreHost } {
+    if hwnd == 0u64 || !ShdocvwCoreHost.inspect_window(hwnd).exists { return }
+    let fg = ShdocvwCoreHost.get_foreground_window()
+    if fg != 0u64 {
+        let info = ShdocvwCoreHost.inspect_window(fg)
+        if info.pid != ShdocvwCoreHost.current_process_id() { return }
+    }
+    let _ = ShdocvwCoreHost.set_foreground_window(hwnd)
+}
+
+priv fn fn_sh_create_desktop(
+    mut state: ShdocvwCoreState,
+    pdt: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let tid = current_tid()
+    if state.exiting_threads.contains(tid) {
+        set_last_error(ERROR_ACCESS_DENIED)
+        return 0u64
+    }
+    let ve = validate_idesktray_all(state, pdt)
+    if ve != ERROR_SUCCESS {
+        set_last_error(ve)
+        return 0u64
+    }
+    if state.desktops.len() >= MAX_LIVE_DESKTOPS {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let handle = alloc_desktop_handle(mut state)
+    lock_module(mut state)
+    state.desktops.insert(handle, DesktopInstance {
+        handle, owner_tid: tid, tray_ptr: pdt, phase: .Pending
+        hwnd: 0u64, hwnd_tray: 0u64
+        ole_owned: false, tray_addrefed: false
+        desktop_window_notified: false, desktop_window_rolled_back: false
+        shell_owned: false, module_locked: true
+        create_started: false, destroy_ran: false, ncdestroy_ran: false, end_session_ran: false
+    })
+    if !tray_add_ref(mut state, pdt) {
+        finalize_desktop(mut state, handle, false)
+        set_last_error(ERROR_NOACCESS)
+        return 0u64
+    }
+    if state.desktops.remove(handle) is .Some(d) {
+        let cur = d
+        cur.tray_addrefed = true
+        state.desktops.insert(handle, cur)
+    }
+    if ShdocvwCoreHost.ole_initialize() < 0i32 {
+        finalize_desktop(mut state, handle, false)
+        return 0u64
+    }
+    if state.desktops.remove(handle) is .Some(d) {
+        let cur = d
+        cur.ole_owned = true
+        state.desktops.insert(handle, cur)
+    }
+    let ce = ensure_progman_class(mut state)
+    if ce != ERROR_SUCCESS {
+        finalize_desktop(mut state, handle, false)
+        set_last_error(ce)
+        return 0u64
+    }
+    let x = ShdocvwCoreHost.get_system_metrics(SM_XVIRTUALSCREEN)
+    let y = ShdocvwCoreHost.get_system_metrics(SM_YVIRTUALSCREEN)
+    let cx = ShdocvwCoreHost.get_system_metrics(SM_CXVIRTUALSCREEN)
+    let cy = ShdocvwCoreHost.get_system_metrics(SM_CYVIRTUALSCREEN)
+    let hwnd = ShdocvwCoreHost.create_window_ex_w(
+        WS_EX_TOOLWINDOW,
+        "Progman",
+        "Program Manager",
+        WS_POPUP | WS_CLIPCHILDREN,
+        x, y, cx, cy,
+        handle,
+    )
+    let created_ok = hwnd != 0u64 && ShdocvwCoreHost.inspect_window(hwnd).exists && match state.desktops.get_view(handle) {
+        .Some(d) => (d.phase is .Active) && d.hwnd == hwnd && d.shell_owned
+        .None => false
+    }
+    if !created_ok {
+        finalize_desktop(mut state, handle, true)
+        return 0u64
+    }
+    handle
+}
+
+priv fn fn_sh_desktop_message_loop(
+    mut state: ShdocvwCoreState,
+    h_desktop: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if h_desktop == 0u64 || h_desktop == std.u64.MAX {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN_FALSE
+    }
+    let .Some(d) = state.desktops.remove(h_desktop) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN_FALSE
+    }
+    let tid = current_tid()
+    if d.owner_tid != tid {
+        state.desktops.insert(h_desktop, move d)
+        set_last_error(ERROR_ACCESS_DENIED)
+        return WIN_FALSE
+    }
+    let hwnd: u64 = 0u64
+    match d.phase {
+        .Active => {
+            d.phase = .RunningLoop
+            hwnd = d.hwnd
+            state.desktops.insert(h_desktop, move d)
+        }
+        .RunningLoop => {
+            state.desktops.insert(h_desktop, move d)
+            set_last_error(ERROR_ACCESS_DENIED)
+            return WIN_FALSE
+        }
+        _ => {
+            state.desktops.insert(h_desktop, move d)
+            set_last_error(ERROR_INVALID_HANDLE)
+            return WIN_FALSE
+        }
+    }
+    if hwnd != 0u64 { friendly_set_foreground_window(hwnd) }
+    loop {
+        let m = ShdocvwCoreHost.peek_message_remove()
+        if !m.has_msg {
+            if !desktop_is_window_live(state, h_desktop) { break }
+            if !ShdocvwCoreHost.wait_message() { break }
+            continue
+        }
+        if m.message == WM_QUIT { break }
+        ShdocvwCoreHost.translate_and_dispatch_message(m.hwnd, m.message, m.wp, m.lp)
+    }
+    finalize_desktop(mut state, h_desktop, false)
+    WIN_TRUE
+}

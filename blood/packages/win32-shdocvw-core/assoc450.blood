@@ -1,0 +1,864 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/assoc450.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `shdocvw.#175` (`DetectAndFixAssociations`) and shared default-browser
+/// helpers (`is_ie_default_browser`, `install_browser_associations`) for `0x7D`.
+namespace win32_shdocvw_core
+
+priv const ASSOC_OS_NT: u32 = 1u32
+priv const ASSOC_OS_WIN2000ORGREATER: u32 = 7u32
+priv const ASSOC_OS_WHISTLERORGREATER: u32 = 0x12u32
+priv const SHREGSET_HKCU: u32 = 0x1u32
+priv const SHREGSET_FORCE_HKCU: u32 = 0x2u32
+priv const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000i32
+
+priv const IDC_CHECK_ASSOCIATIONS: i32 = 0x1161i32
+priv const IDC_STATIC_PROMPT: i32 = 0xFFFFi32
+priv const IDYES: i32 = 6i32
+priv const IDNO: i32 = 7i32
+priv const DS_MODALFRAME: u32 = 0x0080u32
+priv const DS_CENTER: u32 = 0x0800u32
+priv const BS_TYPEMASK: u32 = 0x000Fu32
+priv const BS_PUSHBUTTON: u32 = 0x0000u32
+priv const BS_DEFPUSHBUTTON: u32 = 0x0001u32
+priv const BS_AUTOCHECKBOX: u32 = 0x0003u32
+priv const CLASS_BUTTON: u16 = 0x0080u16
+priv const CLASS_STATIC: u16 = 0x0082u16
+priv const WINDOWPOS_SIZE: u64 = 40u64
+
+priv const HTRF_NOCHECK: u32 = 0x01u32
+priv const HTRF_CHECKEXISTONLY: u32 = 0x02u32
+priv const HTRF_NOCLOBBER: u32 = 0x04u32
+priv const HTRF_NATIVE_VIEW: u32 = 0x40u32
+
+priv const START_MENU_INTERNET_KEY: str = "Software\\Clients\\StartMenuInternet"
+priv const APP_PATHS_IE_WOW64: str = "Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\IEXPLORE.EXE"
+priv const APP_PATHS_IE_NATIVE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\IEXPLORE.EXE"
+
+priv fn reg_root_hkey(root: u8) -> u64 {
+    match root {
+        0u8 => HKEY_CLASSES_ROOT
+        1u8 => HKEY_CURRENT_USER
+        _ => HKEY_LOCAL_MACHINE
+    }
+}
+
+priv fn cstr_from_buf_cb(buf: [u8], cb: u64) -> str {
+    let bound = if cb < buf.len() { cb } else { buf.len() }
+    let sub: Vec<u8> = Vec.with_capacity(bound)
+    for i in 0u64..bound {
+        if buf[i] == 0u8 { break }
+        sub.push(buf[i])
+    }
+    (try std.text.from_utf8_slice(sub.view_of())).ok() ?? ""
+}
+
+priv fn str_cmp_ni_a_eq(expected: str, actual: [u8], cb: u64) -> bool {
+    let max_n = if cb < actual.len() { cb } else { actual.len() }
+    for i in 0u64..max_n {
+        let a = actual[i]
+        let e = if i < expected.len() { expected.byte(i) } else { 0u8 }
+        if ascii_lower_byte(a) != ascii_lower_byte(e) { return false }
+        if a == 0u8 { return true }
+    }
+    true
+}
+
+priv fn path_file_name_a(s: str) -> str {
+    let last: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if (b == 92u8 || b == 47u8 || b == 58u8) && i + 1u64 < s.len() {
+            last = i + 1u64
+        }
+    }
+    s[last..s.len()].clone()
+}
+
+priv fn load_shdocvw_assoc_string(id: u32) -> str needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if ShdocvwCoreHost.has_loader() {
+        let saved = get_last_error()
+        let hmod = ShdocvwCoreHost.get_module_handle_w(.Some(SHDOCVW_DLL))
+        if hmod != 0u64 {
+            if ShdocvwCoreHost.load_string_a(hmod, id, 0x118u32) is .Some(b) {
+                if !b.is_empty() {
+                    set_last_error(saved)
+                    return bytes_to_str_lossy(b.view_of())
+                }
+            }
+        }
+        set_last_error(saved)
+    }
+    retail_shdocvw_string(id) ?? ""
+}
+
+priv fn query_app_paths_ie(is64: bool) -> Option<str> needs { ShdocvwCoreHost } {
+    let subkey = if is64 { APP_PATHS_IE_NATIVE } else { APP_PATHS_IE_WOW64 }
+    let open = ShdocvwCoreHost.reg_open_key(HKEY_LOCAL_MACHINE, subkey, KEY_READ, false)
+    if open.status != ERROR_SUCCESS || open.handle == 0u64 { return .None }
+    let rv = ShdocvwCoreHost.sh_query_value_ex_a(open.handle, "")
+    ShdocvwCoreHost.reg_close_key(open.handle)
+    if rv.status != ERROR_SUCCESS { return .None }
+    let cap = if rv.data.len() > 0x10Cu64 { 0x10Cu64 } else { rv.data.len() }
+    let sub: Vec<u8> = Vec.with_capacity(cap)
+    for i in 0u64..cap { sub.push(rv.data[i]) }
+    .Some(bytes_to_str_lossy(sub.view_of()))
+}
+
+priv fn htreg_url_icon(
+    entry: AssocRegEntry,
+    install: bool,
+    has_actual: bool,
+    actual: [u8],
+    cb: u64,
+    mut nt5_upgrade: bool,
+) -> bool needs { ShdocvwCoreHost } {
+    let is_nt = ShdocvwCoreHost.is_os(ASSOC_OS_NT)
+    let reg_type = if is_nt { entry.reg_type } else { REG_SZ }
+    let prefix = if is_nt && reg_type == REG_EXPAND_SZ {
+        "%SystemRoot%\\system32"
+    } else {
+        ShdocvwCoreHost.get_system_directory() ?? ""
+    }
+    let expected = "$prefix\\url.dll,${entry.num}"
+    if install {
+        let data_z = str_to_ansi_z(expected)
+        return ShdocvwCoreHost.sh_set_value_a(reg_root_hkey(entry.root), entry.subkey, entry.value, reg_type, data_z.view_of()) == ERROR_SUCCESS
+    }
+    if !has_actual { return false }
+    if str_cmp_ni_a_eq(expected, actual, cb) { return true }
+    let actual_str = cstr_from_buf_cb(actual, cb)
+    if str_eq_ci(path_file_name_a(expected), path_file_name_a(actual_str)) { return true }
+    if ShdocvwCoreHost.is_os(ASSOC_OS_WIN2000ORGREATER) && str_contains_ci(actual_str, "migicons.exe") {
+        nt5_upgrade = true
+        return true
+    }
+    false
+}
+
+priv fn htreg_ie_icon(
+    entry: AssocRegEntry,
+    install: bool,
+    has_actual: bool,
+    actual: [u8],
+    cb: u64,
+) -> bool needs { ShdocvwCoreHost } {
+    let is_nt = ShdocvwCoreHost.is_os(ASSOC_OS_NT)
+    let reg_type = if is_nt { entry.reg_type } else { REG_SZ }
+    let .Some(ie_path) = query_app_paths_ie(false) else { return false }
+    let expected = "$ie_path,${entry.num}"
+    if install {
+        let data_z = str_to_ansi_z(expected)
+        return ShdocvwCoreHost.sh_set_value_a(reg_root_hkey(entry.root), entry.subkey, entry.value, reg_type, data_z.view_of()) == ERROR_SUCCESS
+    }
+    if !has_actual { return false }
+    if str_cmp_ni_a_eq(expected, actual, cb) { return true }
+    let actual_str = cstr_from_buf_cb(actual, cb)
+    path_file_name_a(expected) == path_file_name_a(actual_str)
+}
+
+priv fn htreg_ie_path(
+    entry: AssocRegEntry,
+    is64: bool,
+    install: bool,
+    has_actual: bool,
+    actual: [u8],
+    cb: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let is_nt = ShdocvwCoreHost.is_os(ASSOC_OS_NT)
+    let reg_type = if is_nt { entry.reg_type } else { REG_SZ }
+    let .Some(ie_path) = query_app_paths_ie(is64) else { return true }
+    let primary = "\"$ie_path\""
+    if primary.ends_with(";") && primary.len() >= 1u64 {
+        primary = primary[0u64..(primary.len() - 1u64)].clone()
+    }
+    let unquoted = if primary.starts_with("\"") && primary.ends_with("\"") && primary.len() >= 2u64 {
+        primary[1u64..(primary.len() - 1u64)].clone()
+    } else {
+        primary.clone()
+    }
+    let saved_err = get_last_error()
+    let alternate: Option<str> = match ShdocvwCoreHost.get_short_path_name_a(unquoted) {
+        .Some(short_s) => {
+            let chosen = if str_eq_ci(short_s, unquoted) {
+                ShdocvwCoreHost.get_long_path_name_a(unquoted) ?? short_s
+            } else {
+                short_s
+            }
+            if !chosen.is_empty() { .Some("\"$chosen\"") } else { .None }
+        }
+        .None => .None
+    }
+    set_last_error(saved_err)
+    if entry.num != 0u32 {
+        primary.push(entry.text)
+        if alternate is .Some(alt) {
+            let a2 = alt.clone()
+            a2.push(entry.text)
+            alternate = .Some(move a2)
+        }
+    }
+    if install {
+        let data_z = str_to_ansi_z(primary)
+        return ShdocvwCoreHost.sh_set_value_a(reg_root_hkey(entry.root), entry.subkey, entry.value, reg_type, data_z.view_of()) == ERROR_SUCCESS
+    }
+    if !has_actual { return false }
+    if str_cmp_ni_a_eq(primary, actual, cb) { return true }
+    if alternate is .Some(alt) { return str_cmp_ni_a_eq(alt, actual, cb) }
+    false
+}
+
+priv fn check_assoc_entry(entry: AssocRegEntry, mut nt5_upgrade: bool) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if (entry.flags & HTRF_NOCHECK) != 0u32 { return true }
+    let wow = if (entry.flags & HTRF_NATIVE_VIEW) == 0u32 { KEY_WOW64_32KEY } else { 0u32 }
+    let open = ShdocvwCoreHost.reg_open_key(reg_root_hkey(entry.root), entry.subkey, KEY_READ | wow, false)
+    if open.status != ERROR_SUCCESS || open.handle == 0u64 { return false }
+    let rv = ShdocvwCoreHost.reg_query_value(open.handle, .Some(entry.value.clone()), false)
+    ShdocvwCoreHost.reg_close_key(open.handle)
+    if rv.status != ERROR_SUCCESS || rv.data.len() > 0x400u64 { return false }
+    if (entry.flags & HTRF_CHECKEXISTONLY) != 0u32 { return true }
+    let cb = rv.data.len()
+    match entry.kind {
+        0u8 => rv.reg_type == REG_SZ && cb == entry.text.len() + 1u64 && str_cmp_ni_a_eq(entry.text, rv.data.view_of(), cb)
+        1u8 => {
+            let s = load_shdocvw_assoc_string(entry.num)
+            rv.reg_type == REG_SZ && cb == s.len() + 1u64 && str_cmp_ni_a_eq(s, rv.data.view_of(), cb)
+        }
+        2u8 => {
+            let exp = "rundll32.exe ${entry.text}"
+            rv.reg_type == REG_SZ && cb == exp.len() + 1u64 && str_cmp_ni_a_eq(exp, rv.data.view_of(), cb)
+        }
+        3u8 => rv.reg_type != REG_SZ && cb == 4u64 && (slice_u32_le(rv.data.view_of(), 0u64) ?? 0u32) == entry.num
+        4u8 => htreg_url_icon(entry, false, true, rv.data.view_of(), cb, mut nt5_upgrade)
+        5u8 => htreg_ie_icon(entry, false, true, rv.data.view_of(), cb)
+        6u8 => htreg_ie_path(entry, false, false, true, rv.data.view_of(), cb)
+        _ => htreg_ie_path(entry, true, false, true, rv.data.view_of(), cb)
+    }
+}
+
+priv fn install_assoc_entry(entry: AssocRegEntry, f_no_clobber: bool) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if f_no_clobber && (entry.flags & HTRF_NOCLOBBER) != 0u32 { return true }
+    let wow = if (entry.flags & HTRF_NATIVE_VIEW) == 0u32 { KEY_WOW64_32KEY } else { 0u32 }
+    if (entry.flags & HTRF_CHECKEXISTONLY) != 0u32 {
+        let open = ShdocvwCoreHost.reg_open_key(reg_root_hkey(entry.root), entry.subkey, KEY_READ | wow, false)
+        if open.status == ERROR_SUCCESS && open.handle != 0u64 {
+            let rv = ShdocvwCoreHost.reg_query_value(open.handle, .Some(entry.value.clone()), false)
+            ShdocvwCoreHost.reg_close_key(open.handle)
+            let exists = if entry.value.is_empty() {
+                rv.status == ERROR_SUCCESS && rv.data.len() > 1u64
+            } else {
+                rv.status == ERROR_SUCCESS
+            }
+            if exists { return true }
+        }
+    }
+    let empty: [u8; 0] = []
+    if entry.kind == 4u8 {
+        let ign = false
+        let _ = htreg_url_icon(entry, true, false, empty, 0u64, mut ign)
+        return true
+    }
+    if entry.kind == 5u8 { let _ = htreg_ie_icon(entry, true, false, empty, 0u64); return true }
+    if entry.kind == 6u8 { let _ = htreg_ie_path(entry, false, true, false, empty, 0u64); return true }
+    if entry.kind == 7u8 { let _ = htreg_ie_path(entry, true, true, false, empty, 0u64); return true }
+
+    let cr = ShdocvwCoreHost.reg_create_key(reg_root_hkey(entry.root), entry.subkey, KEY_SET_VALUE | wow, false)
+    if cr.status != ERROR_SUCCESS || cr.handle == 0u64 { return false }
+    let bytes: Vec<u8> = match entry.kind {
+        0u8 => str_to_ansi_z(entry.text)
+        1u8 => str_to_ansi_z(load_shdocvw_assoc_string(entry.num))
+        2u8 => str_to_ansi_z("rundll32.exe ${entry.text}")
+        _ => {
+            let b = std.bytes.Bytes.with_capacity(4u64)
+            b.push_u32_le(entry.num)
+            std.bytes.Bytes.into_vec(move b)
+        }
+    }
+    let rc = ShdocvwCoreHost.reg_set_value(cr.handle, .Some(entry.value.clone()), entry.reg_type, bytes.view_of(), false)
+    ShdocvwCoreHost.reg_close_key(cr.handle)
+    rc == ERROR_SUCCESS
+}
+
+priv fn is_reg_set_installed_by_id(set_id: u8, mut nt5_upgrade: bool) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let n = assoc_regset_len(set_id)
+    for i in 0u64..n {
+        if assoc_regset_get(set_id, i) is .Some(e) {
+            if !check_assoc_entry(e, mut nt5_upgrade) { return false }
+        }
+    }
+    true
+}
+
+priv fn install_reg_set_by_id(set_id: u8, f_no_clobber: bool) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let n = assoc_regset_len(set_id)
+    let all_ok = true
+    for i in 0u64..n {
+        if assoc_regset_get(set_id, i) is .Some(e) {
+            if !install_assoc_entry(e, f_no_clobber) { all_ok = false }
+        }
+    }
+    all_ok
+}
+
+priv fn host_platform() -> u32 needs { ShdocvwCoreHost } {
+    ShdocvwCoreHost.shlwapi_which_platform() ?? PLATFORM_INTEGRATED
+}
+
+priv fn install_reg_assoc(
+    mut state: ShdocvwCoreState,
+    platform: u32,
+    f_no_clobber: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let ok0 = install_reg_set_by_id(0u8, f_no_clobber)
+    let ok1 = install_reg_set_by_id(1u8, f_no_clobber)
+    let plat = if platform == 0u32 { host_platform() } else { platform }
+    let ok_plat = match plat {
+        1u32 => install_reg_set_by_id(2u8, f_no_clobber)
+        2u32 => install_reg_set_by_id(3u8, f_no_clobber)
+        _ => true
+    }
+    let ftp = ShdocvwCoreHost.co_create_instance(CLSID_FTP_INSTALLER, 0u64, CLSCTX_INPROC_SERVER, CLSID_FTP_INSTALLER)
+    if ftp.hr >= 0i32 && ftp.ptr != 0u64 {
+        if com_method_target(state, ftp.ptr, 2u64).is_some() {
+            let _ = com_call_slot(mut state, ftp.ptr, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+            com_call_release(mut state, ftp.ptr)
+        }
+    }
+    ShdocvwCoreHost.sh_change_notify(SHCNE_ASSOCCHANGED, 0u32)
+    ok0 && ok1 && ok_plat
+}
+
+priv fn install_after_confirmation() -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if !ShdocvwCoreHost.is_os(ASSOC_OS_WHISTLERORGREATER) { return true }
+    let ok = if install_reg_set_by_id(5u8, false) {
+        let _ = ShdocvwCoreHost.sh_delete_value_w(HKEY_CURRENT_USER, START_MENU_INTERNET_KEY, .None)
+        true
+    } else {
+        install_reg_set_by_id(6u8, false)
+    }
+    ShdocvwCoreHost.sh_send_message_broadcast_w(WM_SETTINGCHANGE, 0u64, START_MENU_INTERNET_KEY)
+    ok
+}
+
+/// Shared WS03 `IsIEDefaultBrowser` (`0xbf630`) helper exposed for `win32-shdocvw-ext` (`reset450.rs`).
+pub fn is_ie_default_browser_with_host() -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let plat = host_platform()
+    let nt5_upgrade = false
+    let installed = true
+    if !is_reg_set_installed_by_id(0u8, mut nt5_upgrade) { installed = false }
+    if !is_reg_set_installed_by_id(1u8, mut nt5_upgrade) { installed = false }
+    if installed {
+        match plat {
+            1u32 => { if !is_reg_set_installed_by_id(2u8, mut nt5_upgrade) { installed = false } }
+            2u32 => { if !is_reg_set_installed_by_id(3u8, mut nt5_upgrade) { installed = false } }
+            _ => {}
+        }
+    }
+    if installed && nt5_upgrade {
+        let _ = install_reg_set_by_id(4u8, false)
+    }
+    installed
+}
+
+pub fn is_ie_default_browser() -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { ShdocvwCoreHost.Unavailable } { is_ie_default_browser_with_host() }
+}
+
+/// Shared WS03 post-confirmation install helper exposed for `win32-shdocvw-ext` (`reset450.rs`).
+pub fn install_browser_associations_with_host(
+    mut state: ShdocvwCoreState,
+) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let plat = host_platform()
+    let a = install_reg_assoc(mut state, plat, false)
+    let c = install_after_confirmation()
+    a && c
+}
+
+pub fn install_browser_associations(mut state: ShdocvwCoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { ShdocvwCoreHost.Unavailable } { install_browser_associations_with_host(mut state) }
+}
+
+priv fn is_check_associations_on() -> bool needs { ShdocvwCoreHost } {
+    let rv = ShdocvwCoreHost.sh_get_value(HKEY_CURRENT_USER, IE_MAIN_KEY, "Check_Associations", false)
+    if rv.status == ERROR_SUCCESS && rv.reg_type == REG_SZ && rv.data.len() < 0x14u64 {
+        if str_eq_ci(cstr_from_buf_cb(rv.data.view_of(), rv.data.len()), "No") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn set_check_associations(enabled: bool) needs { ShdocvwCoreHost } {
+    let open = ShdocvwCoreHost.reg_open_key(HKEY_CURRENT_USER, IE_MAIN_KEY, KEY_WRITE, false)
+    if open.status != ERROR_SUCCESS || open.handle == 0u64 { return }
+    let data = win32_rt_base.utf8_to_utf16le_z(if enabled { "Yes" } else { "No" })
+    let _ = ShdocvwCoreHost.reg_set_value(open.handle, .Some("Check_Associations"), REG_SZ, data.view_of(), true)
+    ShdocvwCoreHost.reg_close_key(open.handle)
+}
+
+priv fn center_window(hwnd: u64, hwnd_parent: u64) needs { ShdocvwCoreHost } {
+    let rc_w = ShdocvwCoreHost.get_window_rect(hwnd)
+    let rc_p = ShdocvwCoreHost.get_window_rect(hwnd_parent)
+    let wnd_w = sat_sub_i32(rc_w.right, rc_w.left)
+    let wnd_h = sat_sub_i32(rc_w.bottom, rc_w.top)
+    let par_w = sat_sub_i32(rc_p.right, rc_p.left)
+    let par_h = sat_sub_i32(rc_p.bottom, rc_p.top)
+    let caps = ShdocvwCoreHost.get_screen_caps_for_window(hwnd)
+    let x = sat_add_i32(rc_p.left, (par_w - wnd_w) / 2i32)
+    if x < 0i32 { x = 0i32 } else if sat_add_i32(x, wnd_w) > caps.width { x = sat_sub_i32(caps.width, wnd_w) }
+    let y = sat_add_i32(rc_p.top, (par_h - wnd_h) / 2i32)
+    if y < 0i32 { y = 0i32 } else if sat_add_i32(y, wnd_h) > caps.height { y = sat_sub_i32(caps.height, wnd_h) }
+    let _ = ShdocvwCoreHost.set_window_pos(hwnd, x, y, SWP_NOSIZE | SWP_NOZORDER)
+}
+
+// ---------------------------------------------------------------------------
+// AssocDialogSession validation & AssociationDialogProc (0x1160)
+// ---------------------------------------------------------------------------
+
+priv fn btn_style_ok(style: u32, kind: u8) -> bool {
+    match kind {
+        0u8 => true
+        1u8 => (style & BS_TYPEMASK) <= BS_DEFPUSHBUTTON
+        _ => (style & BS_TYPEMASK) == BS_AUTOCHECKBOX
+    }
+}
+
+priv fn wp_kind_matches(actual: WindowProcKind, expected: WindowProcKind) -> bool {
+    actual == expected
+}
+
+priv fn capture_assoc_ctrl(
+    hdlg: u64,
+    id: i32,
+    class_name: str,
+    wp_kind: WindowProcKind,
+    btn_kind: u8,
+    require_native: bool,
+) -> (u32, u64, u64) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let ch = ShdocvwCoreHost.get_dlg_item(hdlg, id)
+    if ch == 0u64 { return (ERROR_INVALID_DATA, 0u64, 0u64) }
+    let w = ShdocvwCoreHost.inspect_window(ch)
+    if !w.exists || w.identity == 0u64 || w.tid != current_tid() || !w.system_class
+        || !str_eq_ci(w.class_name, class_name) || w.parent != hdlg
+        || w.id != id.cast_unsigned().to_u64() || w.destroying
+        || !wp_kind_matches(w.wndproc_kind, wp_kind) || !btn_style_ok(w.style, btn_kind)
+    {
+        return (ERROR_INVALID_DATA, 0u64, 0u64)
+    }
+    if require_native && !w.native_control {
+        return (ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION, 0u64, 0u64)
+    }
+    (ERROR_SUCCESS, ch, w.identity)
+}
+
+priv fn find_assoc_session_idx(state: ShdocvwCoreState, msg: u32, hdlg: u64, lp: u64) -> Option<u64> {
+    let i = state.assoc_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        let s = state.assoc_sessions[i]
+        if msg == WM_INITDIALOG {
+            if s.token == lp && s.hwnd == 0u64 && (s.phase is .Init) { return .Some(i) }
+        } else {
+            if s.hwnd == hdlg { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn find_assoc_by_token(state: ShdocvwCoreState, token: u64) -> Option<u64> {
+    let i = state.assoc_sessions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if state.assoc_sessions[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove_assoc_by_token(mut state: ShdocvwCoreState, token: u64) {
+    let kept: Vec<AssocDialogSession> = []
+    for i in 0u64..state.assoc_sessions.len() {
+        let s = state.assoc_sessions[i]
+        if s.token != token {
+            kept.push(AssocDialogSession {
+                token: s.token, hwnd: s.hwnd, dlg_id: s.dlg_id
+                prompt_hwnd: s.prompt_hwnd, prompt_id: s.prompt_id
+                chk_hwnd: s.chk_hwnd, chk_id: s.chk_id
+                yes_hwnd: s.yes_hwnd, yes_id: s.yes_id
+                no_hwnd: s.no_hwnd, no_id: s.no_id
+                require_native: s.require_native, phase: s.phase
+                ended_by_us: s.ended_by_us, outcome: s.outcome
+            })
+        }
+    }
+    state.assoc_sessions = move kept
+}
+
+priv fn verify_assoc_dialog(state: ShdocvwCoreState, token: u64, hdlg: u64) -> Option<HostWindowInfo> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if hdlg == 0u64 { return .None }
+    let .Some(idx) = find_assoc_by_token(state, token) else { return .None }
+    let s = state.assoc_sessions[idx]
+    if s.hwnd != hdlg || s.dlg_id == 0u64 { return .None }
+    let live = ShdocvwCoreHost.inspect_window(hdlg)
+    if !live.exists || live.identity != s.dlg_id || live.tid != current_tid()
+        || live.destroying || !(live.wndproc_kind is .DefDlgW)
+    {
+        return .None
+    }
+    .Some(move live)
+}
+
+priv fn verify_assoc_ctrl(
+    state: ShdocvwCoreState,
+    token: u64,
+    hdlg: u64,
+    id: i32,
+    class_name: str,
+    wp_kind: WindowProcKind,
+    btn_kind: u8,
+    require_native: bool,
+    exp_hwnd: u64,
+    exp_id: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if verify_assoc_dialog(state, token, hdlg).is_none() || exp_hwnd == 0u64 || exp_id == 0u64 {
+        return .None
+    }
+    let ch = ShdocvwCoreHost.get_dlg_item(hdlg, id)
+    if ch != exp_hwnd { return .None }
+    let live = ShdocvwCoreHost.inspect_window(ch)
+    if !live.exists || live.identity != exp_id || live.tid != current_tid() || !live.system_class
+        || !str_eq_ci(live.class_name, class_name) || live.parent != hdlg
+        || live.id != id.cast_unsigned().to_u64() || live.destroying
+        || !wp_kind_matches(live.wndproc_kind, wp_kind) || !btn_style_ok(live.style, btn_kind)
+        || (require_native && !live.native_control)
+    {
+        return .None
+    }
+    .Some(ch)
+}
+
+priv fn verify_all_assoc_ctrls(state: ShdocvwCoreState, token: u64, hdlg: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let .Some(idx) = find_assoc_by_token(state, token) else { return .None }
+    let s = state.assoc_sessions[idx]
+    let rn = s.require_native
+    let ph = s.prompt_hwnd
+    let pi = s.prompt_id
+    let ch = s.chk_hwnd
+    let ci = s.chk_id
+    let yh = s.yes_hwnd
+    let yi = s.yes_id
+    let nh = s.no_hwnd
+    let ni = s.no_id
+    if verify_assoc_ctrl(state, token, hdlg, IDC_STATIC_PROMPT, "Static", .Static, 0u8, false, ph, pi).is_none() { return .None }
+    let .Some(chk) = verify_assoc_ctrl(state, token, hdlg, IDC_CHECK_ASSOCIATIONS, "Button", .Button, 2u8, rn, ch, ci) else { return .None }
+    if verify_assoc_ctrl(state, token, hdlg, IDYES, "Button", .Button, 1u8, rn, yh, yi).is_none() { return .None }
+    if verify_assoc_ctrl(state, token, hdlg, IDNO, "Button", .Button, 1u8, rn, nh, ni).is_none() { return .None }
+    .Some(chk)
+}
+
+priv fn fail_assoc_session(mut state: ShdocvwCoreState, token: u64, hdlg: u64, code: u32) needs { ShdocvwCoreHost } {
+    let .Some(idx) = find_assoc_by_token(state, token) else { return }
+    if state.assoc_sessions[idx].phase is .Closed { return }
+    state.assoc_sessions[idx].phase = .Closed
+    state.assoc_sessions[idx].outcome = .Failed(code)
+    state.assoc_sessions[idx].ended_by_us = false
+    if hdlg != 0u64 { let _ = ShdocvwCoreHost.end_dialog(hdlg, -1i64) }
+}
+
+priv fn assoc_session_phase(state: ShdocvwCoreState, token: u64) -> AssocPhase {
+    match find_assoc_by_token(state, token) {
+        .Some(idx) => state.assoc_sessions[idx].phase
+        .None => .Closed
+    }
+}
+
+priv fn association_dialog_proc(
+    mut state: ShdocvwCoreState,
+    hdlg: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let .Some(idx0) = find_assoc_session_idx(state, msg, hdlg, lp) else { return 0i64 }
+    let token = state.assoc_sessions[idx0].token
+    match msg {
+        0x0024u32 => {
+            if verify_assoc_dialog(state, token, hdlg).is_some() && lp != 0u64 {
+                let rc = ShdocvwCoreHost.get_window_rect(hdlg)
+                if rc.ok && valid_buffer(lp, 40u64, true) {
+                    let w = sat_sub_i32(rc.right, rc.left)
+                    let h = sat_sub_i32(rc.bottom, rc.top)
+                    let _ = wr_u32(lp + 8u64, w.cast_unsigned())
+                    let _ = wr_u32(lp + 12u64, h.cast_unsigned())
+                    let _ = wr_u32(lp + 16u64, rc.left.cast_unsigned())
+                    let _ = wr_u32(lp + 20u64, rc.top.cast_unsigned())
+                    return 1i64
+                }
+            }
+            0i64
+        }
+        0x0110u32 => {
+            let dw = ShdocvwCoreHost.inspect_window(hdlg)
+            if !dw.exists || dw.identity == 0u64 || dw.tid != current_tid() || dw.destroying || !(dw.wndproc_kind is .DefDlgW) {
+                state.assoc_sessions[idx0].phase = .Closed
+                return 0i64
+            }
+            let rn = state.assoc_sessions[idx0].require_native
+            state.assoc_sessions[idx0].hwnd = hdlg
+            state.assoc_sessions[idx0].dlg_id = dw.identity
+            let (ep, ph, pi) = capture_assoc_ctrl(hdlg, IDC_STATIC_PROMPT, "Static", .Static, 0u8, false)
+            if ep != ERROR_SUCCESS { fail_assoc_session(mut state, token, hdlg, ep); return 0i64 }
+            let (ec, ch, ci) = capture_assoc_ctrl(hdlg, IDC_CHECK_ASSOCIATIONS, "Button", .Button, 2u8, rn)
+            if ec != ERROR_SUCCESS { fail_assoc_session(mut state, token, hdlg, ec); return 0i64 }
+            let (ey, yh, yi) = capture_assoc_ctrl(hdlg, IDYES, "Button", .Button, 1u8, rn)
+            if ey != ERROR_SUCCESS { fail_assoc_session(mut state, token, hdlg, ey); return 0i64 }
+            let (en, nh, ni) = capture_assoc_ctrl(hdlg, IDNO, "Button", .Button, 1u8, rn)
+            if en != ERROR_SUCCESS { fail_assoc_session(mut state, token, hdlg, en); return 0i64 }
+            if find_assoc_by_token(state, token) is .Some(ix) {
+                state.assoc_sessions[ix].prompt_hwnd = ph
+                state.assoc_sessions[ix].prompt_id = pi
+                state.assoc_sessions[ix].chk_hwnd = ch
+                state.assoc_sessions[ix].chk_id = ci
+                state.assoc_sessions[ix].yes_hwnd = yh
+                state.assoc_sessions[ix].yes_id = yi
+                state.assoc_sessions[ix].no_hwnd = nh
+                state.assoc_sessions[ix].no_id = ni
+            }
+            center_window(hdlg, ShdocvwCoreHost.get_desktop_window())
+            if !(assoc_session_phase(state, token) is .Init) { return 0i64 }
+            let .Some(chk) = verify_all_assoc_ctrls(state, token, hdlg) else {
+                fail_assoc_session(mut state, token, hdlg, ERROR_INVALID_DATA)
+                return 0i64
+            }
+            if ShdocvwCoreHost.is_os(ASSOC_OS_WIN2000ORGREATER) {
+                let showed = ShdocvwCoreHost.sh_reg_get_bool_us_value_w(IE_MAIN_KEY, "ShowedCheckBrowser", false, false) ?? false
+                if !showed {
+                    let _ = ShdocvwCoreHost.send_message_w(chk, BM_SETCHECK, 0u64, 0u64)
+                    if !(assoc_session_phase(state, token) is .Init) { return 0i64 }
+                    if verify_all_assoc_ctrls(state, token, hdlg).is_none() {
+                        fail_assoc_session(mut state, token, hdlg, ERROR_INVALID_DATA)
+                        return 0i64
+                    }
+                    let yes_w = win32_rt_base.utf8_to_utf16le_z("Yes")
+                    let _ = ShdocvwCoreHost.sh_reg_set_us_value_w(
+                        IE_MAIN_KEY,
+                        "ShowedCheckBrowser",
+                        REG_SZ,
+                        yes_w.view_of(),
+                        SHREGSET_HKCU | SHREGSET_FORCE_HKCU,
+                    )
+                    if find_assoc_by_token(state, token) is .Some(ix2) {
+                        state.assoc_sessions[ix2].phase = .Open
+                    }
+                    return 1i64
+                }
+            }
+            let checked: u64 = if is_check_associations_on() { 1u64 } else { 0u64 }
+            let _ = ShdocvwCoreHost.send_message_w(chk, BM_SETCHECK, checked, 0u64)
+            if !(assoc_session_phase(state, token) is .Init) { return 0i64 }
+            if verify_all_assoc_ctrls(state, token, hdlg).is_none() {
+                fail_assoc_session(mut state, token, hdlg, ERROR_INVALID_DATA)
+                return 0i64
+            }
+            if find_assoc_by_token(state, token) is .Some(ix3) {
+                state.assoc_sessions[ix3].phase = .Open
+            }
+            1i64
+        }
+        0x0111u32 => {
+            let id = (wp & 0xFFFFu64).to_i32()
+            let notify = wp >> 16u64
+            if notify != 0u64 || (id != IDYES && id != IDNO) { return 0i64 }
+            if !(assoc_session_phase(state, token) is .Open) { return 0i64 }
+            let dlg_vis = match verify_assoc_dialog(state, token, hdlg) {
+                .Some(di) => di.visible
+                .None => false
+            }
+            if !dlg_vis { return 0i64 }
+            let .Some(ix) = find_assoc_by_token(state, token) else { return 0i64 }
+            let s = state.assoc_sessions[ix]
+            let (bh, bi) = if id == IDYES { (s.yes_hwnd, s.yes_id) } else { (s.no_hwnd, s.no_id) }
+            let .Some(target) = verify_assoc_ctrl(state, token, hdlg, id, "Button", .Button, 1u8, s.require_native, bh, bi) else {
+                fail_assoc_session(mut state, token, hdlg, ERROR_INVALID_DATA)
+                return 1i64
+            }
+            if lp != target { return 0i64 }
+            let ti = ShdocvwCoreHost.inspect_window(target)
+            if !ti.enabled || !ti.visible { return 0i64 }
+            let .Some(chk) = verify_all_assoc_ctrls(state, token, hdlg) else {
+                fail_assoc_session(mut state, token, hdlg, ERROR_INVALID_DATA)
+                return 1i64
+            }
+            if find_assoc_by_token(state, token) is .Some(ixc) {
+                state.assoc_sessions[ixc].phase = .Confirming
+            }
+            let checked = ShdocvwCoreHost.send_message_w(chk, BM_GETCHECK, 0u64, 0u64) != 0i64
+            let still_vis = match verify_assoc_dialog(state, token, hdlg) {
+                .Some(di) => di.visible
+                .None => false
+            }
+            if !(assoc_session_phase(state, token) is .Confirming) || !still_vis
+                || verify_all_assoc_ctrls(state, token, hdlg).is_none()
+            {
+                fail_assoc_session(mut state, token, hdlg, ERROR_INVALID_DATA)
+                return 1i64
+            }
+            if find_assoc_by_token(state, token) is .Some(ixd) {
+                state.assoc_sessions[ixd].phase = .Closed
+                state.assoc_sessions[ixd].outcome = if id == IDYES { .Accepted } else { .Declined }
+                state.assoc_sessions[ixd].ended_by_us = true
+            }
+            set_check_associations(checked)
+            let _ = ShdocvwCoreHost.end_dialog(hdlg, id.to_i64())
+            1i64
+        }
+        0x0018u32 => {
+            if wp == 0u64 && !(assoc_session_phase(state, token) is .Closed) {
+                fail_assoc_session(mut state, token, hdlg, ERROR_INVALID_DATA)
+            }
+            0i64
+        }
+        0x0046u32 | 0x0047u32 => {
+            if lp != 0u64 && !(assoc_session_phase(state, token) is .Closed) && valid_buffer(lp, WINDOWPOS_SIZE, false) {
+                let flags = rd_u32(lp + 32u64) ?? 0u32
+                if (flags & SWP_HIDEWINDOW) != 0u32 {
+                    fail_assoc_session(mut state, token, hdlg, ERROR_INVALID_DATA)
+                }
+            }
+            0i64
+        }
+        0x0002u32 => {
+            if find_assoc_by_token(state, token) is .Some(ix) {
+                state.assoc_sessions[ix].phase = .Closed
+            }
+            0i64
+        }
+        0x0082u32 => {
+            if find_assoc_by_token(state, token) is .Some(ix) {
+                state.assoc_sessions[ix].phase = .Closed
+                state.assoc_sessions[ix].hwnd = 0u64
+            }
+            0i64
+        }
+        _ => 0i64
+    }
+}
+
+priv fn push_dlg_str_z(mut b: std.bytes.Bytes, text: str) {
+    let units = str_to_units(text)
+    for u in units {
+        if u != 0u16 { b.push_u16_le(u) }
+    }
+    b.push_u16_le(0u16)
+}
+
+priv fn push_dlg_item(
+    mut b: std.bytes.Bytes,
+    class_atom: u16,
+    id: i32,
+    extra: u32,
+    x: u16, y: u16, cx: u16, cy: u16,
+    title: str,
+) {
+    while (b.len() & 3u64) != 0u64 { b.push_byte(0u8) }
+    b.push_u32_le(WS_VISIBLE | WS_CHILD | extra)
+    b.push_u32_le(0u32)
+    b.push_u16_le(x)
+    b.push_u16_le(y)
+    b.push_u16_le(cx)
+    b.push_u16_le(cy)
+    b.push_u16_le((id.cast_unsigned() & 0xFFFFu32).to_u16())
+    b.push_u16_le(0xFFFFu16)
+    b.push_u16_le(class_atom)
+    push_dlg_str_z(mut b, title)
+    b.push_u16_le(0u16)
+}
+
+priv fn build_association_dialog_template() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_u32_le(WS_POPUP | WS_CAPTION | DS_MODALFRAME | DS_CENTER)
+    b.push_u32_le(WS_EX_DLGMODALFRAME)
+    b.push_u16_le(4u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(260u16)
+    b.push_u16_le(88u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    push_dlg_str_z(mut b, "Internet Explorer")
+    push_dlg_item(
+        mut b, CLASS_STATIC, IDC_STATIC_PROMPT, 0u32, 10u16, 10u16, 240u16, 24u16,
+        "Internet Explorer is not currently your default browser. Would you like to make it your default browser?",
+    )
+    push_dlg_item(
+        mut b, CLASS_BUTTON, IDC_CHECK_ASSOCIATIONS, WS_TABSTOP | BS_AUTOCHECKBOX, 10u16, 42u16, 240u16, 12u16,
+        "&Always perform this check when starting Internet Explorer.",
+    )
+    push_dlg_item(mut b, CLASS_BUTTON, IDYES, WS_TABSTOP | BS_DEFPUSHBUTTON, 146u16, 64u16, 50u16, 14u16, "&Yes")
+    push_dlg_item(mut b, CLASS_BUTTON, IDNO, WS_TABSTOP | BS_PUSHBUTTON, 200u16, 64u16, 50u16, 14u16, "&No")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn fn_detect_and_fix_associations(
+    mut state: ShdocvwCoreState,
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let tid = current_tid()
+    if state.in_assoc_threads.contains(tid) {
+        set_last_error(ERROR_BUSY)
+        return
+    }
+    let _ = state.in_assoc_threads.insert(tid)
+    if !is_check_associations_on() {
+        let _ = state.in_assoc_threads.remove(tid)
+        return
+    }
+    if is_ie_default_browser_with_host() {
+        let _ = state.in_assoc_threads.remove(tid)
+        return
+    }
+    let interactive = ShdocvwCoreHost.is_interactive_gui()
+    if !interactive && !ShdocvwCoreHost.has_modal_driver() {
+        set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        let _ = state.in_assoc_threads.remove(tid)
+        return
+    }
+    let token = state.next_assoc_token
+    state.next_assoc_token = wrap_add_u64(token, 1u64)
+    state.assoc_sessions.push(AssocDialogSession {
+        token, hwnd: 0u64, dlg_id: 0u64
+        prompt_hwnd: 0u64, prompt_id: 0u64
+        chk_hwnd: 0u64, chk_id: 0u64
+        yes_hwnd: 0u64, yes_id: 0u64
+        no_hwnd: 0u64, no_id: 0u64
+        require_native: interactive, phase: .Init
+        ended_by_us: false, outcome: .Pending
+    })
+    let proc_va = vtable_thunk_va(state, VT_ASSOC_DLG_PROC)
+    let tmpl = build_association_dialog_template()
+    let dlg_ret = ShdocvwCoreHost.dialog_box_indirect_param_w(tmpl.view_of(), proc_va, token)
+    let (ended, outcome): (bool, AssocOutcome) = match find_assoc_by_token(state, token) {
+        .Some(ix) => (state.assoc_sessions[ix].ended_by_us, state.assoc_sessions[ix].outcome)
+        .None => (false, .Pending)
+    }
+    remove_assoc_by_token(mut state, token)
+    let _ = state.in_assoc_threads.remove(tid)
+    match outcome {
+        .Accepted => {
+            if ended && dlg_ret == IDYES.to_i64() {
+                let _ = install_browser_associations_with_host(mut state)
+            } else {
+                set_last_error(ERROR_INVALID_DATA)
+            }
+        }
+        .Declined => {
+            if !(ended && dlg_ret == IDNO.to_i64()) {
+                set_last_error(ERROR_INVALID_DATA)
+            }
+        }
+        .Failed(code) => set_last_error(code)
+        .Pending => set_last_error(ERROR_INVALID_DATA)
+    }
+}

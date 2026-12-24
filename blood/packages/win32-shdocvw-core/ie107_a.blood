@@ -1,0 +1,805 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/ie107.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Historical `shdocvw.dll` ordinal-only exports from `ie107.rs` part 1:
+/// `#139` (`OpenPidlOrderStream`), `#162` (`CDDEAuto_Navigate`), `#185`
+/// (`FireEvent_Quit`), `#187` (`SHDGetPageLocation`), `#192` (`SHGetHistoryPIDL`),
+/// and `#200` (`SHGetViewStream`).
+namespace win32_shdocvw_core
+
+priv const LMEM_ZEROINIT: u32 = 0x0040u32
+priv const WM_IEDDE_DISPATCH: u32 = 0x0705u32
+priv const SMTO_ABORTIFHUNG: u32 = 0x0002u32
+priv const VK_SHIFT: i32 = 0x10i32
+priv const SW_SHOWNORMAL: i32 = 1i32
+priv const SW_RESTORE: i32 = 9i32
+priv const DISPID_QUIT: i32 = 0x67i32
+priv const DISPID_ONQUIT: i32 = 0xFDi32
+priv const CSIDL_HISTORY_CREATE: i32 = 0x8022i32
+priv const MAX_MRU_SLOTS: u32 = 4096u32
+priv const DEFAULT_MRU_SIZE: u32 = 200u32
+
+priv fn looks_like_web_url_u16(units: [u16]) -> bool {
+    let s = units_trim_nul(units)
+    let colon: u64 = s.len()
+    for i in 0u64..s.len() {
+        if s[i] == 58u16 { colon = i; break }
+    }
+    if colon < 2u64 || colon >= s.len() { return false }
+    for i in 0u64..colon {
+        let u = s[i]
+        if u > 0x7Fu16 { return false }
+        let b = u.to_u8()
+        if !is_ascii_alnum(b) && b != 43u8 && b != 45u8 && b != 46u8 { return false }
+    }
+    true
+}
+
+priv fn alloc_url_pidl_wide(url_units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let body = units_trim_nul(url_units)
+    let .Some(url_bytes) = checked_mul64(body.len() + 1u64, 2u64) else { return 0u64 }
+    let .Some(cb1) = checked_add64(8u64, url_bytes) else { return 0u64 }
+    if cb1 > 0xFFFFu64 { return 0u64 }
+    let total = 0x14u64 + cb1 + 2u64
+    let raw = ShdocvwCoreHost.co_task_mem_alloc(total)
+    if raw == 0u64 { return 0u64 }
+    let _ = zero_guest(raw, total)
+    let _ = wr_u16(raw, 0x0014u16)
+    let _ = wr_u8(raw + 2u64, SHID_ROOT_REGITEM)
+    let _ = wr_u8(raw + 3u64, 0x80u8)
+    let _ = wr_bytes(raw + 4u64, CLSID_INTERNET)
+    let _ = wr_u16(raw + 0x14u64, cb1.to_u16())
+    let _ = wr_u8(raw + 0x16u64, URLID_URL)
+    let _ = wr_u8(raw + 0x17u64, URLID_FLAG_UNICODE)
+    for i in 0u64..body.len() {
+        let _ = wr_u16(raw + 0x1Cu64 + (i * 2u64), body[i])
+    }
+    let _ = wr_u16(raw + 0x1Cu64 + (body.len() * 2u64), 0u16)
+    let _ = wr_u16(raw + 0x14u64 + cb1, 0u16)
+    raw
+}
+
+priv fn create_pidl_from_url_or_path(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let s = units_trim_nul(units)
+    if s.is_empty() { return 0u64 }
+    let wide_z = units_clone_slice(s.view_of(), 0u64, s.len())
+    wide_z.push(0u16)
+    let pidl = ShdocvwCoreHost.ext_ie_create_from_path_cp_with_bc_w(0u32, wide_z.view_of())
+    if pidl != 0u64 { return pidl }
+    if looks_like_web_url_u16(s.view_of()) {
+        return alloc_url_pidl_wide(s.view_of())
+    }
+    0u64
+}
+
+priv fn write_wide_unaligned_raw(
+    dst_va: u64,
+    cch_cap: u64,
+    units: [u16],
+) needs { port_guest_mem.GuestMemSys } {
+    if dst_va == 0u64 || cch_cap == 0u64 { return }
+    let lim = cch_cap - 1u64
+    let n = if units.len() < lim { units.len() } else { lim }
+    for i in 0u64..n { let _ = wr_u16(dst_va + (i * 2u64), units[i]) }
+    let _ = wr_u16(dst_va + (n * 2u64), 0u16)
+}
+
+// ---------------------------------------------------------------------------
+// #139 OpenPidlOrderStream
+// ---------------------------------------------------------------------------
+
+priv fn fn_open_pidl_order_stream(
+    mut state: ShdocvwCoreState,
+    pidl_root: u64,
+    pidl_folder: u64,
+    psz_key_va: u64,
+    grf_mode: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let suffix_w: Vec<u16> = if psz_key_va == 0u64 {
+        []
+    } else {
+        let .Some(bytes) = read_ansi_checked(psz_key_va, 256u64, true) else { return 0u64 }
+        let .Some(w) = decode_ansi_with_host(bytes.view_of()) else { return 0u64 }
+        move w
+    }
+    let reg_path = str_to_units(EXPLORER_ROOT_KEY)
+    let rem0 = sat_sub_u64(INTERNET_MAX_URL_LENGTH, 1u64 + reg_path.len())
+    let take0 = if suffix_w.len() < rem0 { suffix_w.len() } else { rem0 }
+    for i in 0u64..take0 { reg_path.push(suffix_w[i]) }
+
+    let root_alloc: u64 = 0u64
+    let root_ptr: u64 = if (pidl_root >> 16u64) == 0u64 {
+        let r = ShdocvwCoreHost.sh_get_special_folder_location(0u64, to_i32(pidl_root))
+        if r.hr < 0i32 || r.ptr == 0u64 { return 0u64 }
+        root_alloc = r.ptr
+        r.ptr
+    } else {
+        if valid_pidl(pidl_root).is_none() { return 0u64 }
+        pidl_root
+    }
+
+    if pidl_folder != 0u64 {
+        if valid_pidl(pidl_folder).is_none() {
+            if root_alloc != 0u64 { ShdocvwCoreHost.il_free(root_alloc) }
+            return 0u64
+        }
+        let clone = ShdocvwCoreHost.il_clone(pidl_folder)
+        if clone != 0u64 {
+            let rel = ShdocvwCoreHost.il_find_child(root_ptr, clone)
+            if rel != 0u64 {
+                let cur = ShdocvwCoreHost.il_get_next(rel)
+                for _ in 0u32..256u32 {
+                    if cur == 0u64 { break }
+                    let saved_cb = rd_u16(cur) ?? 0u16
+                    let _ = wr_u16(cur, 0u16)
+                    let bp = ShdocvwCoreHost.sh_bind_to_parent(clone, IID_ISHELL_FOLDER)
+                    if bp.hr >= 0i32 && bp.folder_va != 0u64 && com_method_target(state, bp.folder_va, 2u64).is_some() {
+                        if valid_com_vtable(bp.folder_va, 12u64) {
+                            let strret_va = internal_alloc(mut state, 272u64, true)
+                            if strret_va != 0u64 {
+                                let hr = match com_call_slot(
+                                    mut state, bp.folder_va, 11u64,
+                                    bp.child_va, SHGDN_NORMAL.to_u64(), strret_va,
+                                    0u64, 0u64, 0u64,
+                                ) {
+                                    .Some(v) => to_i32(v)
+                                    .None => E_FAIL
+                                }
+                                if hr >= 0i32 {
+                                    if ShdocvwCoreHost.str_ret_to_buf_w(strret_va, bp.child_va, MAX_PATH_CHARS.to_u32()) is .Some(nu) {
+                                        let seg = units_trim_nul(nu.view_of())
+                                        if !seg.is_empty() && reg_path.len() + 1u64 < INTERNET_MAX_URL_LENGTH {
+                                            reg_path.push(92u16)
+                                            let rem = sat_sub_u64(INTERNET_MAX_URL_LENGTH, 1u64 + reg_path.len())
+                                            let tk = if seg.len() < rem { seg.len() } else { rem }
+                                            for i in 0u64..tk { reg_path.push(seg[i]) }
+                                        }
+                                    }
+                                }
+                                let _ = internal_free(mut state, strret_va)
+                            }
+                        }
+                        com_call_release(mut state, bp.folder_va)
+                    }
+                    let _ = wr_u16(cur, saved_cb)
+                    cur = ShdocvwCoreHost.il_get_next(cur)
+                }
+            }
+            ShdocvwCoreHost.il_free(clone)
+        }
+    }
+    if root_alloc != 0u64 { ShdocvwCoreHost.il_free(root_alloc) }
+    ShdocvwCoreHost.sh_open_reg_stream2_w(HKEY_CURRENT_USER, units_to_str_lossy(reg_path.view_of()), "Order", grf_mode)
+}
+
+// ---------------------------------------------------------------------------
+// #162 CDDEAuto_Navigate
+// ---------------------------------------------------------------------------
+
+priv fn send_dde_dispatch_msg(hwnd: u64, cmd: u32, lparam: u64) -> i32 needs { ShdocvwCoreHost } {
+    let info = ShdocvwCoreHost.inspect_window(hwnd)
+    if !info.exists || info.tid == 0u32 || info.pid != ShdocvwCoreHost.current_process_id() {
+        return HRESULT_ERROR_BUSY
+    }
+    if !info.enabled || !info.visible { return HRESULT_ERROR_BUSY }
+    match ShdocvwCoreHost.send_message_timeout_a(hwnd, WM_IEDDE_DISPATCH, cmd.to_u64(), lparam, SMTO_ABORTIFHUNG, 400u32) {
+        .Some(res) => to_i32(res)
+        .None => HRESULT_ERROR_BUSY
+    }
+}
+
+priv fn find_browser_wnd_of_class(class_name: str, cmd: u32, lparam: u64) -> (i32, u64) needs { ShdocvwCoreHost } {
+    let prev: u64 = 0u64
+    let last_hr = E_FAIL
+    for _ in 0u32..256u32 {
+        let hwnd = ShdocvwCoreHost.find_window_ex_w(0u64, prev, class_name)
+        if hwnd == 0u64 { return (last_hr, 0u64) }
+        last_hr = send_dde_dispatch_msg(hwnd, cmd, lparam)
+        if last_hr >= 0i32 { return (last_hr, hwnd) }
+        prev = hwnd
+    }
+    (last_hr, 0u64)
+}
+
+priv fn cdde_auto_common(cmd: u32, lparam: u64, phwnd_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if phwnd_va != 0u64 {
+        let cur = rd_u64(phwnd_va) ?? 0u64
+        if cur != 0u64 && cur != std.u64.MAX {
+            let hr = send_dde_dispatch_msg(cur, cmd, lparam)
+            if hr != HRESULT_ERROR_BUSY { return hr }
+        }
+    }
+    let (hr1, f1) = find_browser_wnd_of_class("IEFrame", cmd, lparam)
+    let hr = hr1
+    let found = f1
+    if found == 0u64 {
+        let (hr2, f2) = find_browser_wnd_of_class("CabinetWClass", cmd, lparam)
+        hr = hr2
+        found = f2
+    }
+    if phwnd_va != 0u64 { let _ = wr_u64(phwnd_va, found) }
+    hr
+}
+
+/// Public entry helper for `#162` (`CDDEAuto_Navigate`), also callable by `0x7D` (`automation296.rs`).
+pub fn cdde_auto_navigate_with_host(
+    mut state: ShdocvwCoreState,
+    psz_url_va: u64,
+    phwnd_va: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    fn_cdde_auto_navigate(mut state, psz_url_va, phwnd_va, dw_flags)
+}
+
+priv fn fn_cdde_auto_navigate(
+    mut state: ShdocvwCoreState,
+    psz_url_va: u64,
+    phwnd_va: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if phwnd_va == 0u64 || !valid_buffer(phwnd_va, 8u64, true) { return E_INVALIDARG }
+    if psz_url_va == 0u64 { return E_OUTOFMEMORY }
+    let .Some(url_units) = read_wide_checked(psz_url_va, INTERNET_MAX_URL_LENGTH, true) else {
+        return E_INVALIDARG
+    }
+    let alloc_bytes = (url_units.len() + 1u64) * 2u64
+    let url_dup = ShdocvwCoreHost.local_alloc(LMEM_ZEROINIT, alloc_bytes)
+    if url_dup == 0u64 { return E_OUTOFMEMORY }
+    for i in 0u64..url_units.len() { let _ = wr_u16(url_dup + (i * 2u64), url_units[i]) }
+    let _ = wr_u16(url_dup + (url_units.len() * 2u64), 0u16)
+
+    let scratch = internal_alloc(mut state, 32u64, true)
+    if scratch == 0u64 {
+        ShdocvwCoreHost.local_free(url_dup)
+        return E_OUTOFMEMORY
+    }
+    let nav_params_va = scratch
+    let bstr_slot_va = scratch + 16u64
+    let qhwnd_slot_va = scratch + 24u64
+    let _ = wr_u64(nav_params_va, url_dup)
+
+    let hr = E_FAIL
+    let initial_hwnd = rd_u64(phwnd_va) ?? 0u64
+    if initial_hwnd != 0u64 && dw_flags == 0u32 {
+        let _ = wr_u64(qhwnd_slot_va, initial_hwnd)
+        hr = cdde_auto_common(2u32, bstr_slot_va, qhwnd_slot_va)
+        let bstr_url = rd_u64(bstr_slot_va) ?? 0u64
+        let is_empty = hr < 0i32 || bstr_url == 0u64 || !valid_buffer(bstr_url, 2u64, false) || (rd_u16(bstr_url) ?? 0u16) == 0u16
+        if bstr_url != 0u64 { ShdocvwCoreHost.sys_free_string(bstr_url) }
+        if ShdocvwCoreHost.get_async_key_state(VK_SHIFT) >= 0i16 {
+            let allow_reuse = if is_empty {
+                true
+            } else {
+                ShdocvwCoreHost.sh_reg_get_bool_us_value_w(IE_MAIN_KEY, "AllowWindowReuse", false, true) ?? true
+            }
+            if allow_reuse {
+                hr = cdde_auto_common(1u32, nav_params_va, phwnd_va)
+            }
+        }
+        if hr >= 0i32 {
+            let target = rd_u64(phwnd_va) ?? 0u64
+            if target != 0u64 && target != std.u64.MAX {
+                let _ = ShdocvwCoreHost.set_foreground_window(target)
+                if ShdocvwCoreHost.inspect_window(target).iconic {
+                    let _ = ShdocvwCoreHost.show_window(target, SW_RESTORE, true)
+                }
+            }
+        }
+    }
+    let _ = internal_free(mut state, scratch)
+    ShdocvwCoreHost.local_free(url_dup)
+
+    let cur_hwnd = rd_u64(phwnd_va) ?? 0u64
+    if cur_hwnd == 0u64 || cur_hwnd == std.u64.MAX {
+        let pidl = create_pidl_from_url_or_path(url_units.view_of())
+        if pidl == 0u64 { return E_FAIL }
+        if dw_flags == 0u32 {
+            let wf = ShdocvwCoreHost.ext_winlist_find_folder(pidl, 0u32)
+            if wf.hr == S_OK {
+                let target = wf.hwnd.to_i64().cast_unsigned()
+                let _ = wr_u64(phwnd_va, target)
+                let _ = ShdocvwCoreHost.set_foreground_window(target)
+                let _ = ShdocvwCoreHost.show_window(target, SW_SHOWNORMAL, false)
+                hr = S_OK
+            } else {
+                hr = E_FAIL
+            }
+        } else {
+            hr = E_FAIL
+        }
+        ShdocvwCoreHost.il_free(pidl)
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// #185 FireEvent_Quit
+// ---------------------------------------------------------------------------
+
+priv fn invoke_cp_sinks(
+    mut state: ShdocvwCoreState,
+    cp: u64,
+    dispid: i32,
+    with_bool_arg: bool,
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if !valid_com_vtable(cp, 8u64) { return }
+    // scratch: [0..16] cp_iid, [16..32] zero_guid, [32..56] DispParams, [56..80] VariantRaw,
+    //          [80..96] ConnectData, [96..104] enum_out, [104..108] fetched
+    let sc = internal_alloc(mut state, 112u64, true)
+    if sc == 0u64 { return }
+    let has_iid = match com_call_slot(mut state, cp, 3u64, sc, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => to_i32(v) >= 0i32
+        .None => false
+    }
+    let enum_hr = match com_call_slot(mut state, cp, 7u64, sc + 96u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => to_i32(v)
+        .None => E_FAIL
+    }
+    let penum = rd_u64(sc + 96u64) ?? 0u64
+    if enum_hr < 0i32 || penum == 0u64 || com_method_target(state, penum, 2u64).is_none() || !valid_com_vtable(penum, 4u64) {
+        if penum != 0u64 && com_method_target(state, penum, 2u64).is_some() { com_call_release(mut state, penum) }
+        let _ = internal_free(mut state, sc)
+        return
+    }
+    let dp_va = sc + 32u64
+    if with_bool_arg {
+        let var_va = sc + 56u64
+        let _ = wr_u16(var_va, VT_BOOL)
+        let _ = wr_u64(dp_va, var_va)
+        let _ = wr_u32(dp_va + 16u64, 1u32)
+    }
+    for _ in 0u32..256u32 {
+        let _ = zero_guest(sc + 80u64, 16u64)
+        let _ = wr_u32(sc + 104u64, 0u32)
+        let nhr = match com_call_slot(mut state, penum, 3u64, 1u64, sc + 80u64, sc + 104u64, 0u64, 0u64, 0u64) {
+            .Some(v) => to_i32(v)
+            .None => E_FAIL
+        }
+        let fetched = rd_u32(sc + 104u64) ?? 0u32
+        if nhr != S_OK || fetched == 0u32 { break }
+        let sink = rd_u64(sc + 80u64) ?? 0u64
+        if sink == 0u64 || com_method_target(state, sink, 2u64).is_none() { continue }
+        if valid_com_vtable(sink, 3u64) {
+            let disp: u64 = 0u64
+            let qi_ok = false
+            if has_iid {
+                let .Some(ciid) = rd_guid(sc) else { continue }
+                let (qh, dptr) = com_call_qi_guid(mut state, sink, ciid)
+                if qh >= 0i32 && dptr != 0u64 { disp = dptr; qi_ok = true }
+            }
+            if !qi_ok {
+                let (qh, dptr) = com_call_qi_guid(mut state, sink, IID_IDISPATCH)
+                if qh >= 0i32 && dptr != 0u64 { disp = dptr; qi_ok = true }
+            }
+            if qi_ok && com_method_target(state, disp, 2u64).is_some() {
+                if valid_com_vtable(disp, 7u64) {
+                    let _ = com_call9(
+                        mut state, disp, 6u64,
+                        dispid.cast_unsigned().to_u64(),
+                        sc + 16u64, 0u64, DISPATCH_METHOD, dp_va,
+                        0u64, 0u64, 0u64,
+                    )
+                }
+                com_call_release(mut state, disp)
+            }
+        }
+        com_call_release(mut state, sink)
+    }
+    com_call_release(mut state, penum)
+    let _ = internal_free(mut state, sc)
+}
+
+priv fn fire_event_with_guard(
+    mut state: ShdocvwCoreState,
+    punk: u64,
+    cp: u64,
+    dispid: i32,
+    with_bool_arg: bool,
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let (qhr, sb_raw) = com_call_qi_guid(mut state, punk, IID_ISHELL_BROWSER)
+    let sb: u64 = if qhr >= 0i32 && sb_raw != 0u64 && com_method_target(state, sb_raw, 2u64).is_some() {
+        if valid_com_vtable(sb_raw, 10u64) { sb_raw } else { com_call_release(mut state, sb_raw); 0u64 }
+    } else {
+        0u64
+    }
+    if sb != 0u64 { let _ = com_call_slot(mut state, sb, 9u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) }
+    invoke_cp_sinks(mut state, cp, dispid, with_bool_arg)
+    if sb != 0u64 {
+        let _ = com_call_slot(mut state, sb, 9u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        com_call_release(mut state, sb)
+    }
+}
+
+priv fn fn_fire_event_quit(
+    mut state: ShdocvwCoreState,
+    punk: u64,
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if !valid_com_vtable(punk, 3u64) { return }
+    let (qhr, eds) = com_call_qi_guid(mut state, punk, IID_IEXP_DISP_SUPPORT)
+    if qhr < 0i32 || eds == 0u64 || com_method_target(state, eds, 2u64).is_none() { return }
+    if !valid_com_vtable(eds, 4u64) { com_call_release(mut state, eds); return }
+    let sc = internal_alloc(mut state, 48u64, true)
+    if sc == 0u64 { com_call_release(mut state, eds); return }
+    let _ = wr_bytes(sc, DIID_DWEB_BROWSER_EVENTS)
+    let _ = wr_bytes(sc + 16u64, DIID_DWEB_BROWSER_EVENTS2)
+    let _ = com_call_slot(mut state, eds, 3u64, sc, sc + 32u64, 0u64, 0u64, 0u64, 0u64)
+    let _ = com_call_slot(mut state, eds, 3u64, sc + 16u64, sc + 40u64, 0u64, 0u64, 0u64, 0u64)
+    let cp1 = rd_u64(sc + 32u64) ?? 0u64
+    let cp2 = rd_u64(sc + 40u64) ?? 0u64
+    let _ = internal_free(mut state, sc)
+    com_call_release(mut state, eds)
+    if cp2 != 0u64 && com_method_target(state, cp2, 2u64).is_some() {
+        fire_event_with_guard(mut state, punk, cp2, DISPID_ONQUIT, false)
+        com_call_release(mut state, cp2)
+    }
+    if cp1 != 0u64 && com_method_target(state, cp1, 2u64).is_some() {
+        fire_event_with_guard(mut state, punk, cp1, DISPID_QUIT, true)
+        com_call_release(mut state, cp1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #187 SHDGetPageLocation
+// ---------------------------------------------------------------------------
+
+priv fn get_default_location_reg_units(cch_limit: u64, loc_id: u32) -> (i32, Vec<u16>) needs { ShdocvwCoreHost } {
+    if cch_limit == 0u64 { return (E_FAIL, []) }
+    let root = if loc_id == 3u32 { HKEY_CURRENT_USER } else { HKEY_LOCAL_MACHINE }
+    let open = ShdocvwCoreHost.reg_open_key(root, IE_MAIN_KEY, KEY_READ, true)
+    if open.status != ERROR_SUCCESS || open.handle == 0u64 { return (E_FAIL, []) }
+    let val_name = match loc_id {
+        2u32 => "Default_Update_URL"
+        3u32 => "ChannelsURL"
+        0x010Fu32 => "Default_Search_URL"
+        _ => "Default_Page_URL"
+    }
+    let rv = ShdocvwCoreHost.reg_query_value(open.handle, .Some(val_name), true)
+    ShdocvwCoreHost.reg_close_key(open.handle)
+    if rv.status != ERROR_SUCCESS || rv.data.len() < 2u64 { return (E_FAIL, []) }
+    let raw_u = utf16le_bytes_to_units(rv.data.view_of())
+    let raw_str = units_to_str_lossy(raw_u.view_of())
+    let cap = if cch_limit < INTERNET_MAX_URL_LENGTH { cch_limit } else { INTERNET_MAX_URL_LENGTH }
+    let cur_u: Vec<u16> = match qualify_url_str(raw_str, IURL_SETURL_FL_GUESS_PROTOCOL) {
+        .Ok(q) => {
+            let qu = str_to_units(q)
+            if qu.len() + 1u64 <= cap { move qu }
+            else { units_clone_slice(raw_u.view_of(), 0u64, if raw_u.len() < cap - 1u64 { raw_u.len() } else { cap - 1u64 }) }
+        }
+        .Err(_) => units_clone_slice(raw_u.view_of(), 0u64, if raw_u.len() < cap - 1u64 { raw_u.len() } else { cap - 1u64 })
+    }
+    if is_file_url_str(units_to_str_lossy(cur_u.view_of())) {
+        let src_z = units_clone_slice(cur_u.view_of(), 0u64, cur_u.len())
+        src_z.push(0u16)
+        let .Some(pu) = ShdocvwCoreHost.path_create_from_url_w(src_z.view_of()) else {
+            return (E_FAIL, [])
+        }
+        let pt = units_trim_nul(pu.view_of())
+        let tk = if pt.len() < cap - 1u64 { pt.len() } else { cap - 1u64 }
+        return (S_OK, units_clone_slice(pt.view_of(), 0u64, tk))
+    }
+    (S_OK, move cur_u)
+}
+
+priv fn get_default_location_fallback_units(id: u32, cch_limit: u64, move prev: Vec<u16>) -> (i32, Vec<u16>) needs { ShdocvwCoreHost } {
+    if cch_limit == 0u64 { return (E_FAIL, move prev) }
+    if id == 2u32 || id == 3u32 {
+        if url_sub_load_string_inner(0u64, id + 0x2E4u32, 0xFFFF_FFFFu32) is .Some(s) {
+            let u = str_to_units(s)
+            let tk = if u.len() < cch_limit - 1u64 { u.len() } else { cch_limit - 1u64 }
+            return (S_OK, units_clone_slice(u.view_of(), 0u64, tk))
+        }
+        return (S_OK, move prev)
+    }
+    let std_id = if id == 1u32 { STDLOC_SEARCH_PAGE } else { STDLOC_START_PAGE }
+    let (hr, u) = get_default_location_reg_units(cch_limit, std_id)
+    if hr >= 0i32 { (S_OK, move u) } else { (S_OK, move prev) }
+}
+
+priv fn fn_shd_get_page_location(
+    _hwnd: u64,
+    id: u32,
+    psz_path_va: u64,
+    cch_path: u32,
+    ppidl_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if ppidl_va == 0u64 || !valid_buffer(ppidl_va, 8u64, true) { return E_INVALIDARG }
+    let _ = wr_u64(ppidl_va, 0u64)
+    let out_cap: u64 = if psz_path_va == 0u64 {
+        INTERNET_MAX_URL_LENGTH
+    } else {
+        if cch_path == 0u32 { return E_INVALIDARG }
+        let .Some(blen) = checked_mul64(cch_path.to_u64(), 2u64) else { return E_INVALIDARG }
+        if !valid_buffer(psz_path_va, blen, true) { return E_INVALIDARG }
+        let _ = wr_u16(psz_path_va, 0u16)
+        let c = cch_path.to_u64()
+        if c < INTERNET_MAX_URL_LENGTH { c } else { INTERNET_MAX_URL_LENGTH }
+    }
+    let buf: Vec<u16> = []
+    let hr = E_FAIL
+    if id == 2u32 || id == 3u32 {
+        let (h0, u0) = get_default_location_reg_units(out_cap, id)
+        hr = h0
+        buf = move u0
+    } else {
+        let std_id = if id == 1u32 { STDLOC_SEARCH_PAGE } else { STDLOC_START_PAGE }
+        if get_std_location_inner(std_id, out_cap.to_u32()) is .Some(u0) {
+            hr = S_OK
+            buf = move u0
+        }
+    }
+    if hr < 0i32 {
+        let (hf, uf) = get_default_location_fallback_units(id, out_cap, move buf)
+        buf = move uf
+        if hf < 0i32 { return hf }
+    }
+    let pidl = create_pidl_from_url_or_path(buf.view_of())
+    if pidl == 0u64 {
+        let (_, uf2) = get_default_location_fallback_units(id, out_cap, move buf)
+        buf = move uf2
+        pidl = create_pidl_from_url_or_path(buf.view_of())
+    }
+    if psz_path_va != 0u64 {
+        write_wide_unaligned_raw(psz_path_va, cch_path.to_u64(), buf.view_of())
+    }
+    if pidl != 0u64 {
+        let _ = wr_u64(ppidl_va, pidl)
+        S_OK
+    } else {
+        E_FAIL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #192 SHGetHistoryPIDL
+// ---------------------------------------------------------------------------
+
+priv fn fn_sh_get_history_pidl(
+    mut state: ShdocvwCoreState,
+    ppidl_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if ppidl_va == 0u64 || !valid_buffer(ppidl_va, 8u64, true) { return E_INVALIDARG }
+    let _ = wr_u64(ppidl_va, 0u64)
+    let .Some(dir) = ShdocvwCoreHost.sh_get_folder_path_w(CSIDL_HISTORY_CREATE) else { return E_FAIL }
+    if dir.is_empty() { return E_FAIL }
+    let dir_z = str_to_units_z(dir)
+    let ini_name_z = str_to_units_z("desktop.ini")
+    if ShdocvwCoreHost.path_combine_w(dir_z.view_of(), ini_name_z.view_of()) is .Some(ini_u) {
+        let ini_path = units_to_str_lossy(ini_u.view_of())
+        if !ini_path.is_empty() && ShdocvwCoreHost.get_file_attributes_w(ini_path) == INVALID_FILE_ATTRIBUTES {
+            let da = ShdocvwCoreHost.get_file_attributes_w(dir)
+            if da != INVALID_FILE_ATTRIBUTES {
+                let _ = ShdocvwCoreHost.set_file_attributes_w(dir, (da & (2u32 ^ 0xFFFF_FFFFu32)) | FILE_ATTRIBUTE_SYSTEM)
+            }
+            let _ = ShdocvwCoreHost.write_private_profile_string_w(".ShellClassInfo", "ConfirmFileOp", "0", ini_path)
+            let _ = ShdocvwCoreHost.write_private_profile_string_w(".ShellClassInfo", "CLSID", "{FF393560-C2A7-11CF-BFF4-444553540000}", ini_path)
+        }
+    }
+    let desk = ShdocvwCoreHost.sh_get_desktop_folder()
+    if desk.hr < 0i32 { return desk.hr }
+    if desk.ptr == 0u64 || com_method_target(state, desk.ptr, 2u64).is_none() || !valid_com_vtable(desk.ptr, 4u64) {
+        if desk.ptr != 0u64 && com_method_target(state, desk.ptr, 2u64).is_some() { com_call_release(mut state, desk.ptr) }
+        return E_FAIL
+    }
+    let dir_va = alloc_scratch_wide(mut state, dir_z.view_of())
+    let out_va = internal_alloc(mut state, 8u64, true)
+    if dir_va == 0u64 || out_va == 0u64 {
+        let _ = internal_free(mut state, dir_va)
+        let _ = internal_free(mut state, out_va)
+        com_call_release(mut state, desk.ptr)
+        return E_OUTOFMEMORY
+    }
+    let phr = match com_call_slot(mut state, desk.ptr, 3u64, 0u64, 0u64, dir_va, 0u64, out_va, 0u64) {
+        .Some(v) => to_i32(v)
+        .None => E_FAIL
+    }
+    let pidl = rd_u64(out_va) ?? 0u64
+    let _ = internal_free(mut state, dir_va)
+    let _ = internal_free(mut state, out_va)
+    com_call_release(mut state, desk.ptr)
+    if phr >= 0i32 && pidl != 0u64 {
+        let _ = wr_u64(ppidl_va, pidl)
+        S_OK
+    } else if phr < 0i32 {
+        phr
+    } else {
+        E_FAIL
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #200 SHGetViewStream
+// ---------------------------------------------------------------------------
+
+priv fn clear_bag_slot_values(bags_key: u64, slot_name: str) needs { ShdocvwCoreHost } {
+    let open = ShdocvwCoreHost.reg_open_key(bags_key, slot_name, KEY_READ_WRITE, true)
+    if open.status != ERROR_SUCCESS || open.handle == 0u64 { return }
+    let names = ShdocvwCoreHost.reg_enum_value_names(open.handle, 1024u32)
+    for nm in names {
+        let _ = ShdocvwCoreHost.reg_delete_value(open.handle, nm)
+    }
+    ShdocvwCoreHost.reg_close_key(open.handle)
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn write_mru_order(hkey: u64, order: [u32]) needs { ShdocvwCoreHost } {
+    let b = std.bytes.Bytes.with_capacity((order.len() + 1u64) * 4u64)
+    for i in 0u64..order.len() { b.push_u32_le(order[i]) }
+    b.push_u32_le(0xFFFF_FFFFu32)
+    let vec = std.bytes.Bytes.into_vec(move b)
+    let _ = ShdocvwCoreHost.reg_set_value(hkey, .Some("MRUListEx"), REG_BINARY, vec.view_of(), true)
+}
+
+priv fn resolve_mru_slot_registry(
+    mru_subkey: str,
+    pidl_bytes: [u8],
+    max_slots: u32,
+    allow_create: bool,
+) -> Option<(u32, bool)> needs { ShdocvwCoreHost } {
+    let res = if allow_create {
+        ShdocvwCoreHost.reg_create_key(HKEY_CURRENT_USER, mru_subkey, KEY_READ_WRITE, true)
+    } else {
+        ShdocvwCoreHost.reg_open_key(HKEY_CURRENT_USER, mru_subkey, KEY_READ, true)
+    }
+    if res.status != ERROR_SUCCESS || res.handle == 0u64 { return .None }
+    let hkey = res.handle
+    let order: Vec<u32> = []
+    let lv = ShdocvwCoreHost.reg_query_value(hkey, .Some("MRUListEx"), true)
+    if lv.status == ERROR_SUCCESS && lv.data.len() >= 4u64 && lv.data.len() <= (MAX_MRU_SLOTS.to_u64() + 1u64) * 4u64 {
+        let cnt = lv.data.len() / 4u64
+        for i in 0u64..cnt {
+            let slot = slice_u32_le(lv.data.view_of(), i * 4u64) ?? 0xFFFF_FFFFu32
+            if slot == 0xFFFF_FFFFu32 { break }
+            if !order.contains(slot) { order.push(slot) }
+        }
+    }
+    for i in 0u64..order.len() {
+        let slot = order[i]
+        let ev = ShdocvwCoreHost.reg_query_value(hkey, .Some("$slot"), true)
+        if ev.status == ERROR_SUCCESS && bytes_eq_slice(ev.data.view_of(), pidl_bytes) {
+            if allow_create {
+                let reordered: Vec<u32> = [slot]
+                for j in 0u64..order.len() {
+                    if order[j] != slot { reordered.push(order[j]) }
+                }
+                write_mru_order(hkey, reordered.view_of())
+            }
+            ShdocvwCoreHost.reg_close_key(hkey)
+            return .Some((slot, true))
+        }
+    }
+    if !allow_create {
+        ShdocvwCoreHost.reg_close_key(hkey)
+        return .None
+    }
+    let limit = if max_slots < 1u32 { 1u32 } else if max_slots > MAX_MRU_SLOTS { MAX_MRU_SLOTS } else { max_slots }
+    let chosen: u32 = 0u32
+    let found_free = for s in 0u32..limit {
+        if !order.contains(s) {
+            chosen = s
+            break true
+        }
+    } else { false }
+    if !found_free && !order.is_empty() {
+        chosen = (try order.pop()).ok() ?? 0u32
+    }
+    if ShdocvwCoreHost.reg_set_value(hkey, .Some("$chosen"), REG_BINARY, pidl_bytes, true) != ERROR_SUCCESS {
+        ShdocvwCoreHost.reg_close_key(hkey)
+        return .None
+    }
+    let next_order: Vec<u32> = [chosen]
+    for j in 0u64..order.len() {
+        if order[j] != chosen && next_order.len() < limit.to_u64() { next_order.push(order[j]) }
+    }
+    write_mru_order(hkey, next_order.view_of())
+    ShdocvwCoreHost.reg_close_key(hkey)
+    .Some((chosen, false))
+}
+
+priv fn fn_sh_get_view_stream(
+    mut state: ShdocvwCoreState,
+    pidl_va: u64,
+    grf_mode: u32,
+    psz_name_va: u64,
+    psz_mru_va: u64,
+    psz_streams_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let .Some(pidl_len) = valid_pidl(pidl_va) else { return 0u64 }
+    let .Some(name_u) = read_wide_checked(psz_name_va, MAX_PATH_CHARS, true) else { return 0u64 }
+    let .Some(mru_u) = read_wide_checked(psz_mru_va, INTERNET_MAX_URL_LENGTH, true) else { return 0u64 }
+    let .Some(streams_u) = read_wide_checked(psz_streams_va, INTERNET_MAX_URL_LENGTH, true) else { return 0u64 }
+    if mru_u.is_empty() || streams_u.is_empty() { return 0u64 }
+    let name_str = units_to_str_lossy(name_u.view_of())
+    let mru_str = units_to_str_lossy(mru_u.view_of())
+    let streams_str = units_to_str_lossy(streams_u.view_of())
+
+    let mru_size = DEFAULT_MRU_SIZE
+    let mo = ShdocvwCoreHost.reg_open_key(HKEY_CURRENT_USER, mru_str, KEY_READ, true)
+    if mo.status == ERROR_SUCCESS && mo.handle != 0u64 {
+        let sv = ShdocvwCoreHost.reg_query_value(mo.handle, .Some("MRU Size"), true)
+        ShdocvwCoreHost.reg_close_key(mo.handle)
+        if sv.status == ERROR_SUCCESS && sv.data.len() == 4u64 {
+            let v = slice_u32_le(sv.data.view_of(), 0u64) ?? 0u32
+            if v > 0u32 { mru_size = if v < MAX_MRU_SLOTS { v } else { MAX_MRU_SLOTS } }
+        }
+    }
+    let allow_create = (grf_mode & 3u32) != 0u32
+    let bags_path = "$EXPLORER_ROOT_KEY\\$streams_str"
+
+    let com_res = ShdocvwCoreHost.sh_co_create_instance(CLSID_MRU_LONG_LIST, 0u64, IID_IMRU_DATA_LIST)
+    let slot: u32 = 0u32
+    let found = false
+    let mru_obj: u64 = 0u64
+    if com_res.hr >= 0i32 {
+        if com_res.ptr == 0u64 || com_method_target(state, com_res.ptr, 2u64).is_none() || !valid_com_vtable(com_res.ptr, 6u64) {
+            if com_res.ptr != 0u64 && com_method_target(state, com_res.ptr, 2u64).is_some() { com_call_release(mut state, com_res.ptr) }
+            return 0u64
+        }
+        mru_obj = com_res.ptr
+        let mru_va = alloc_scratch_wide(mut state, mru_u.view_of())
+        let io_va = internal_alloc(mut state, 8u64, true)
+        if mru_va == 0u64 || io_va == 0u64 {
+            let _ = internal_free(mut state, mru_va)
+            let _ = internal_free(mut state, io_va)
+            com_call_release(mut state, mru_obj)
+            return 0u64
+        }
+        let init_hr = match com_call_slot(mut state, mru_obj, 3u64, mru_size.to_u64(), 3u64, HKEY_CURRENT_USER, mru_va, 0u64, 0u64) {
+            .Some(v) => to_i32(v)
+            .None => E_FAIL
+        }
+        let _ = internal_free(mut state, mru_va)
+        if init_hr < 0i32 {
+            let _ = internal_free(mut state, io_va)
+            com_call_release(mut state, mru_obj)
+            return 0u64
+        }
+        let find_hr = match com_call_slot(mut state, mru_obj, 5u64, pidl_va, pidl_len, io_va, 0u64, 0u64, 0u64) {
+            .Some(v) => to_i32(v)
+            .None => E_FAIL
+        }
+        found = find_hr >= 0i32
+        if !found && !allow_create {
+            let _ = internal_free(mut state, io_va)
+            com_call_release(mut state, mru_obj)
+            return 0u64
+        }
+        let add_hr = match com_call_slot(mut state, mru_obj, 4u64, pidl_va, pidl_len, io_va + 4u64, 0u64, 0u64, 0u64) {
+            .Some(v) => to_i32(v)
+            .None => E_FAIL
+        }
+        slot = rd_u32(io_va + 4u64) ?? 0u32
+        let _ = internal_free(mut state, io_va)
+        if add_hr < 0i32 {
+            com_call_release(mut state, mru_obj)
+            return 0u64
+        }
+    } else {
+        let .Some(pidl_copy) = rd_bytes(pidl_va, pidl_len) else { return 0u64 }
+        let .Some(pair) = resolve_mru_slot_registry(mru_str, pidl_copy.view_of(), mru_size, allow_create) else {
+            return 0u64
+        }
+        slot = pair.0
+        found = pair.1
+    }
+
+    let bags_res = ShdocvwCoreHost.reg_create_key(HKEY_CURRENT_USER, bags_path, KEY_READ_WRITE, true)
+    if bags_res.status != ERROR_SUCCESS || bags_res.handle == 0u64 {
+        if mru_obj != 0u64 { com_call_release(mut state, mru_obj) }
+        return 0u64
+    }
+    let slot_str = "$slot"
+    if !found { clear_bag_slot_values(bags_res.handle, slot_str) }
+    let stream = ShdocvwCoreHost.sh_open_reg_stream2_w(bags_res.handle, slot_str, name_str, grf_mode)
+    ShdocvwCoreHost.reg_close_key(bags_res.handle)
+    if mru_obj != 0u64 { com_call_release(mut state, mru_obj) }
+    stream
+}

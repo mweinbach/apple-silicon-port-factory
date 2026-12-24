@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/shortcuts53.rs and
+// Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// Copyright 2005-2006 Jacek Caban for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local URL shortcut creation (`#103`, `#105`) and IE system image-list
+/// remapping (`#141`, `#142`).
+namespace win32_shdocvw_core
+
+priv const CREATE_SHORTCUT_PARAMS_SIZE: u64 = 0x48u64
+priv const URL_APPLY_DEFAULT: u32 = 0x0000_0001u32
+priv const URL_APPLY_GUESSSCHEME: u32 = 0x0000_0002u32
+priv const URL_APPLY_GUESSFILE: u32 = 0x0000_0004u32
+priv const CSIDL_SYSTEM: i32 = 0x0025i32
+priv const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010u32
+priv const SHGFI_SYSICONINDEX: u32 = 0x0000_4000u32
+
+priv fn valid_com_slots_readable(obj_va: u64, min_slots: u64) -> bool needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if !valid_com_vtable(obj_va, min_slots) { return false }
+    let .Some(vt) = rd_u64(obj_va) else { return false }
+    for s in 0u64..min_slots {
+        let .Some(entry) = rd_u64(vt + (s * 8u64)) else { return false }
+        if entry == 0u64 || !valid_buffer(entry, 1u64, false) { return false }
+    }
+    true
+}
+
+priv fn extract_pidl_url_sc(
+    mut state: ShdocvwCoreState,
+    pidl_va: u64,
+) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if valid_pidl(pidl_va).is_none() { return (E_INVALIDARG, []) }
+    if extract_ie_url_pidl(pidl_va, true) is .Some(u) {
+        return (S_OK, move u)
+    }
+    let bp = ShdocvwCoreHost.sh_bind_to_parent(pidl_va, IID_ISHELL_FOLDER)
+    if bp.hr < 0i32 { return (bp.hr, []) }
+    if bp.folder_va == 0u64 || com_method_target(state, bp.folder_va, 2u64).is_none() {
+        return (E_NOINTERFACE, [])
+    }
+    let strret_va = internal_alloc(mut state, 272u64, true)
+    if strret_va == 0u64 {
+        com_call_release(mut state, bp.folder_va)
+        return (E_OUTOFMEMORY, [])
+    }
+    let hr_dn = match com_call_slot(
+        mut state,
+        bp.folder_va,
+        11u64,
+        bp.child_va,
+        SHGDN_FORPARSING.to_u64(),
+        strret_va,
+        0u64, 0u64, 0u64,
+    ) {
+        .Some(v) => to_i32(v)
+        .None => E_FAIL
+    }
+    if hr_dn < 0i32 {
+        let _ = internal_free(mut state, strret_va)
+        com_call_release(mut state, bp.folder_va)
+        return (hr_dn, [])
+    }
+    let out_opt = ShdocvwCoreHost.str_ret_to_buf_w(strret_va, bp.child_va, INTERNET_MAX_URL_LENGTH.to_u32())
+    let _ = internal_free(mut state, strret_va)
+    com_call_release(mut state, bp.folder_va)
+    match out_opt {
+        .Some(u) => (S_OK, units_trim_nul(u.view_of()))
+        .None => (E_FAIL, [])
+    }
+}
+
+priv fn parse_url_scheme_len(url: str) -> Option<u64> {
+    let .Ok(colon) = try url.find(":") else { return .None }
+    if colon == 0u64 { return .None }
+    if !is_ascii_alpha(url.byte(0u64)) { return .None }
+    for i in 1u64..colon {
+        let b = url.byte(i)
+        if !is_ascii_alnum(b) && b != 43u8 && b != 45u8 && b != 46u8 { return .None }
+    }
+    .Some(colon)
+}
+
+priv fn has_whitespace(s: str) -> bool {
+    for c in s.chars() {
+        if c == 32u32 || (c >= 9u32 && c <= 13u32) || c == 0xA0u32 || c == 0x1680u32
+            || (c >= 0x2000u32 && c <= 0x200Au32) || c == 0x2028u32 || c == 0x2029u32
+            || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn qualify_and_validate_url(raw_units: [u16]) -> (i32, str) needs { ShdocvwCoreHost } {
+    if raw_units.len() == 0u64 { return (E_INVALIDARG, "") }
+    for i in 0u64..raw_units.len() {
+        if raw_units[i] < 0x20u16 { return (E_INVALIDARG, "") }
+    }
+    let raw_bytes = units_to_utf16le_bytes(raw_units, false)
+    let .Ok(raw_str) = try win32_rt_base.utf16le_to_utf8(raw_bytes.view_of()) else {
+        return (E_INVALIDARG, "")
+    }
+    if parse_url_scheme_len(raw_str).is_none() {
+        let cut = raw_str.len()
+        for i in 0u64..raw_str.len() {
+            let b = raw_str.byte(i)
+            if b == 47u8 || b == 92u8 || b == 63u8 || b == 35u8 { cut = i; break }
+        }
+        if has_whitespace(raw_str[0u64..cut].clone()) { return (E_INVALIDARG, "") }
+    }
+    let input_z: Vec<u16> = Vec.with_capacity(raw_units.len() + 1u64)
+    for i in 0u64..raw_units.len() { input_z.push(raw_units[i]) }
+    input_z.push(0u16)
+    let applied = ShdocvwCoreHost.url_apply_scheme_w(
+        input_z.view_of(),
+        URL_APPLY_DEFAULT | URL_APPLY_GUESSSCHEME | URL_APPLY_GUESSFILE,
+    )
+    let url_str = if applied.hr == S_OK {
+        units_to_str_lossy(applied.units.view_of())
+    } else if applied.hr == S_FALSE {
+        units_to_str_lossy(raw_units)
+    } else {
+        return (E_INVALIDARG, "")
+    }
+    let .Some(sc_len) = parse_url_scheme_len(url_str) else { return (E_INVALIDARG, "") }
+    let scheme = url_str[0u64..sc_len].clone()
+    if str_eq_ci(scheme, "shell") { return (E_INVALIDARG, "") }
+    if str_eq_ci(scheme, "http") || str_eq_ci(scheme, "https") || str_eq_ci(scheme, "ftp") {
+        let after = url_str[(sc_len + 1u64)..url_str.len()]
+        if !after.starts_with("//") { return (E_INVALIDARG, "") }
+        let rest = after[2u64..after.len()]
+        let cut = rest.len()
+        for i in 0u64..rest.len() {
+            let b = rest.byte(i)
+            if b == 47u8 || b == 63u8 || b == 35u8 { cut = i; break }
+        }
+        let authority = rest[0u64..cut].clone()
+        if authority.is_empty() || has_whitespace(authority) { return (E_INVALIDARG, "") }
+    }
+    (S_OK, move url_str)
+}
+
+priv fn derive_name_from_url(url: str) -> Option<str> {
+    let .Ok(sep) = try url.find("://") else { return .None }
+    let rest = url[(sep + 3u64)..url.len()]
+    let end_extra = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 63u8 || b == 35u8 { end_extra = i; break }
+    }
+    let before = rest[0u64..end_extra]
+    let slash_idx = before.len()
+    for i in 0u64..before.len() {
+        if before.byte(i) == 47u8 { slash_idx = i; break }
+    }
+    let authority = before[0u64..slash_idx].clone()
+    let path_end = before.len()
+    while path_end > slash_idx {
+        let b = before.byte(path_end - 1u64)
+        if b == 47u8 || b == 92u8 { path_end -= 1u64 } else { break }
+    }
+    if path_end > slash_idx {
+        let seg_start = path_end
+        while seg_start > slash_idx {
+            let b = before.byte(seg_start - 1u64)
+            if b == 47u8 || b == 92u8 { break }
+            seg_start -= 1u64
+        }
+        let seg = before[seg_start..path_end]
+        let dot_opt: Option<u64> = .None
+        let k = seg.len()
+        while k > 0u64 {
+            k -= 1u64
+            if seg.byte(k) == 46u8 { dot_opt = .Some(k); break }
+        }
+        let stem = match dot_opt {
+            .Some(d) => if d > 0u64 { seg[0u64..d].clone() } else { "" }
+            .None => seg.clone()
+        }
+        if !stem.is_empty() { return .Some(move stem) }
+    }
+    let at_start: u64 = 0u64
+    let a = authority.len()
+    while a > 0u64 {
+        a -= 1u64
+        if authority.byte(a) == 64u8 { at_start = a + 1u64; break }
+    }
+    let host_port = authority[at_start..authority.len()]
+    let host = if host_port.starts_with("[") {
+        let close = host_port.len()
+        for i in 1u64..host_port.len() {
+            if host_port.byte(i) == 93u8 { close = i; break }
+        }
+        host_port[1u64..close].clone()
+    } else {
+        let col = host_port.len()
+        for i in 0u64..host_port.len() {
+            if host_port.byte(i) == 58u8 { col = i; break }
+        }
+        host_port[0u64..col].clone()
+    }
+    if host.is_empty() { .None } else { .Some(move host) }
+}
+
+priv fn find_ext_offset_u16(units: [u16]) -> u64 {
+    let i = units.len()
+    while i > 0u64 {
+        i -= 1u64
+        let u = units[i]
+        if u == 46u16 { return i }
+        if u == 92u16 || u == 47u16 || u == 32u16 { break }
+    }
+    units.len()
+}
+
+priv fn make_unique_shell_path(full: [u16], ext_off: u64) -> Option<Vec<u16>> needs { ShdocvwCoreHost } {
+    let probe: Vec<u16> = Vec.with_capacity(full.len() + 1u64)
+    for i in 0u64..full.len() { probe.push(full[i]) }
+    probe.push(0u16)
+    if !ShdocvwCoreHost.path_file_exists_w(probe.view_of()) {
+        return .Some(units_clone_slice(full, 0u64, full.len()))
+    }
+    let stem = units_clone_slice(full, 0u64, ext_off)
+    let ext = units_clone_slice(full, ext_off, full.len())
+    let n: u32 = 2u32
+    while n <= 999u32 {
+        let tag = str_to_units(" ($n)")
+        if stem.len() + tag.len() + ext.len() + 1u64 <= MAX_PATH_CHARS {
+            let cand: Vec<u16> = Vec.with_capacity(stem.len() + tag.len() + ext.len() + 1u64)
+            for u in stem { cand.push(u) }
+            for u in tag { cand.push(u) }
+            for u in ext { cand.push(u) }
+            cand.push(0u16)
+            if !ShdocvwCoreHost.path_file_exists_w(cand.view_of()) {
+                return .Some(units_trim_nul(cand.view_of()))
+            }
+        }
+        n += 1u32
+    }
+    .None
+}
+
+priv fn build_shortcut_path(
+    url: str,
+    title_opt: Option<Vec<u16>>,
+    dir_opt: Option<Vec<u16>>,
+    b_unique: i32,
+) -> (i32, Vec<u16>) needs { ShdocvwCoreHost } {
+    let ext_len: u64 = 4u64
+    let max_title = MAX_PATH_CHARS - ext_len
+    let base_u: Vec<u16> = match title_opt {
+        .Some(t) => if !t.is_empty() {
+            let take = if t.len() < max_title - 1u64 { t.len() } else { max_title - 1u64 }
+            units_clone_slice(t.view_of(), 0u64, take)
+        } else {
+            let d = derive_name_from_url(url) ?? "New Shortcut"
+            let du = str_to_units(d)
+            let take = if du.len() < max_title - 1u64 { du.len() } else { max_title - 1u64 }
+            units_clone_slice(du.view_of(), 0u64, take)
+        }
+        .None => {
+            let d = derive_name_from_url(url) ?? "New Shortcut"
+            let du = str_to_units(d)
+            let take = if du.len() < max_title - 1u64 { du.len() } else { max_title - 1u64 }
+            units_clone_slice(du.view_of(), 0u64, take)
+        }
+    }
+    let dir_len: u64 = match dir_opt {
+        .Some(d) => d.len()
+        .None => 0u64
+    }
+    let .Some(overhead) = checked_add64(dir_len, 5u64 + ext_len) else { return (E_FAIL, []) }
+    if overhead + 1u64 > MAX_PATH_CHARS { return (E_FAIL, []) }
+    let max_base = MAX_PATH_CHARS - overhead
+    if base_u.len() > max_base {
+        base_u = units_clone_slice(base_u.view_of(), 0u64, max_base)
+    }
+    if base_u.is_empty() {
+        let fb = str_to_units("New Shortcut")
+        let take = if fb.len() < max_base { fb.len() } else { max_base }
+        base_u = units_clone_slice(fb.view_of(), 0u64, take)
+    }
+    let name_u: Vec<u16> = []
+    for u in base_u {
+        if name_u.len() + ext_len + 1u64 >= MAX_PATH_CHARS { break }
+        name_u.push(u)
+    }
+    name_u.push(46u16); name_u.push(117u16); name_u.push(114u16); name_u.push(108u16)
+    name_u.push(0u16)
+
+    let has_dir = match dir_opt {
+        .Some(d) => !d.is_empty()
+        .None => false
+    }
+    let full_u: Vec<u16> = if has_dir {
+        let .Some(du) = dir_opt else { return (E_FAIL, []) }
+        let dir_z: Vec<u16> = units_clone_slice(du.view_of(), 0u64, du.len())
+        dir_z.push(0u16)
+        let dir_copy = units_clone_slice(dir_z.view_of(), 0u64, dir_z.len())
+        let .Some(cleaned) = ShdocvwCoreHost.path_cleanup_spec(.Some(move dir_copy), name_u.view_of()) else {
+            return (E_FAIL, [])
+        }
+        let .Some(combined) = ShdocvwCoreHost.path_combine_w(dir_z.view_of(), cleaned.view_of()) else {
+            return (E_FAIL, [])
+        }
+        units_trim_nul(combined.view_of())
+    } else {
+        let .Some(cleaned) = ShdocvwCoreHost.path_cleanup_spec(.None, name_u.view_of()) else {
+            return (E_FAIL, [])
+        }
+        units_trim_nul(cleaned.view_of())
+    }
+    if full_u.is_empty() { return (E_FAIL, []) }
+    if b_unique != WIN_FALSE {
+        let ext_off = find_ext_offset_u16(full_u.view_of())
+        let .Some(uniq) = make_unique_shell_path(full_u.view_of(), ext_off) else { return (E_FAIL, []) }
+        return (S_OK, move uniq)
+    }
+    (S_OK, move full_u)
+}
+
+priv fn fn_create_shortcut_in_dir_ex_fields(
+    mut state: ShdocvwCoreState,
+    pidl_target: u64,
+    psz_title: u64,
+    psz_dir: u64,
+    psz_out: u64,
+    cch_out: i32,
+    b_unique: i32,
+    pcmd_target: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if psz_out != 0u64 {
+        if cch_out <= 0i32 || !valid_buffer(psz_out, 2u64, true) { return E_INVALIDARG }
+        let _ = wr_u16(psz_out, 0u16)
+    }
+    let title_opt: Option<Vec<u16>> = if psz_title == 0u64 {
+        .None
+    } else {
+        let .Some(t) = read_wide_checked(psz_title, MAX_WIDE_SCAN, true) else { return E_INVALIDARG }
+        .Some(move t)
+    }
+    let dir_opt: Option<Vec<u16>> = if psz_dir == 0u64 {
+        .None
+    } else {
+        let .Some(d) = read_wide_checked(psz_dir, MAX_WIDE_SCAN, true) else { return E_INVALIDARG }
+        .Some(move d)
+    }
+    if pcmd_target != 0u64 && !valid_com_slots_readable(pcmd_target, 5u64) {
+        return E_INVALIDARG
+    }
+    let (hr_ext, raw_url) = extract_pidl_url_sc(mut state, pidl_target)
+    if hr_ext < 0i32 { return hr_ext }
+    let (hr_val, url) = qualify_and_validate_url(raw_url.view_of())
+    if hr_val < 0i32 { return hr_val }
+    let (hr_path, sc_path) = build_shortcut_path(url, title_opt, dir_opt, b_unique)
+    if hr_path < 0i32 { return hr_path }
+    if psz_out != 0u64 {
+        let cap = cch_out.cast_unsigned().to_u64()
+        let copy_len = if sc_path.len() < cap - 1u64 { sc_path.len() } else { cap - 1u64 }
+        let .Some(blen) = checked_mul64(copy_len + 1u64, 2u64) else { return E_INVALIDARG }
+        if !valid_buffer(psz_out, blen, true) { return E_INVALIDARG }
+    }
+    let path_z = units_clone_slice(sc_path.view_of(), 0u64, sc_path.len())
+    path_z.push(0u16)
+    let body = "[InternetShortcut]\r\nURL=$url\r\n"
+    let body_bytes = std.bytes.of_str(body)
+    let err_code = ShdocvwCoreHost.write_guest_file_create_always(path_z.view_of(), body_bytes.view_of())
+    if err_code != ERROR_SUCCESS {
+        return hr_from_win32(err_code)
+    }
+    if psz_out != 0u64 {
+        if !write_wide_z_checked(psz_out, cch_out.cast_unsigned().to_u64(), sc_path.view_of()) {
+            return E_INVALIDARG
+        }
+    }
+    S_OK
+}
+
+priv fn fn_create_shortcut_in_dir_ex(
+    mut state: ShdocvwCoreState,
+    p_params_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if p_params_va == 0u64 || !valid_buffer(p_params_va, CREATE_SHORTCUT_PARAMS_SIZE, false) {
+        return E_INVALIDARG
+    }
+    let pidl_target = rd_u64(p_params_va) ?? 0u64
+    let psz_title = rd_u64(p_params_va + 0x08u64) ?? 0u64
+    let psz_dir = rd_u64(p_params_va + 0x10u64) ?? 0u64
+    let psz_out = rd_u64(p_params_va + 0x18u64) ?? 0u64
+    let cch_out = (rd_u32(p_params_va + 0x20u64) ?? 0u32).cast_signed()
+    let b_unique = (rd_u32(p_params_va + 0x28u64) ?? 0u32).cast_signed()
+    let pcmd_target = rd_u64(p_params_va + 0x30u64) ?? 0u64
+    fn_create_shortcut_in_dir_ex_fields(mut state, pidl_target, psz_title, psz_dir, psz_out, cch_out, b_unique, pcmd_target)
+}
+
+priv fn fn_create_shortcut_in_dir_w(
+    mut state: ShdocvwCoreState,
+    pidl: u64,
+    psz_title: u64,
+    psz_dir: u64,
+    psz_out: u64,
+    _u_code_page: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    let cch = if psz_out != 0u64 { INTERNET_MAX_URL_LENGTH.to_i32() } else { 0i32 }
+    fn_create_shortcut_in_dir_ex_fields(mut state, pidl, psz_title, psz_dir, psz_out, cch, WIN_FALSE, 0u64)
+}
+
+priv fn path_leaf_str(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        let b = path.byte(i - 1u64)
+        if b == 92u8 || b == 47u8 { break }
+        i -= 1u64
+    }
+    path[i..path.len()].clone()
+}
+
+priv fn is_iexplore_process() -> bool needs { ShdocvwCoreHost } {
+    let .Some(exe) = ShdocvwCoreHost.get_module_file_name_w(0u64) else { return false }
+    str_eq_ci(path_leaf_str(exe), "iexplore.exe")
+}
+
+priv fn resolve_system_dll_path(dll_name: str) -> Option<str> needs { ShdocvwCoreHost } {
+    let hmod = ShdocvwCoreHost.get_module_handle_w(.Some(dll_name.clone()))
+    if hmod != 0u64 {
+        if ShdocvwCoreHost.get_module_file_name_w(hmod) is .Some(p) {
+            if !p.is_empty() { return .Some(move p) }
+        }
+    }
+    let .Some(sys_dir) = ShdocvwCoreHost.sh_get_folder_path_w(CSIDL_SYSTEM) else { return .None }
+    let sd_z = str_to_units_z(sys_dir)
+    let dn_z = str_to_units_z(dll_name)
+    let .Some(comb) = ShdocvwCoreHost.path_combine_w(sd_z.view_of(), dn_z.view_of()) else { return .None }
+    .Some(units_to_str_lossy(comb.view_of()))
+}
+
+priv fn fn_ie_invalidate_image_list(mut state: ShdocvwCoreState) {
+    state.sys_htm_icon = -1i32
+    state.ie_htm_icon = -1i32
+}
+
+priv fn fn_ie_map_pidl_to_system_image_list_index(
+    mut state: ShdocvwCoreState,
+    psf_parent: u64,
+    pidl_child: u64,
+    pi_selected_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if pi_selected_va != 0u64 && !valid_buffer(pi_selected_va, 4u64, true) { return -1i32 }
+    let icon = ShdocvwCoreHost.sh_map_pidl_to_system_image_list_index(psf_parent, pidl_child, pi_selected_va)
+    if icon == -1i32 || !is_iexplore_process() { return icon }
+    if state.sys_htm_icon == -1i32 {
+        let fresh_ie = match resolve_system_dll_path("MSHTML.DLL") {
+            .Some(p) => ShdocvwCoreHost.shell_get_cached_image_index_w(p, 0i32, 0u32)
+            .None => -1i32
+        }
+        let fresh_sys = ShdocvwCoreHost.sh_get_file_info_sys_icon_index(
+            "C:\\notexist.htm",
+            FILE_ATTRIBUTE_NORMAL,
+            SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+        )
+        if state.sys_htm_icon == -1i32 {
+            state.sys_htm_icon = fresh_sys
+            state.ie_htm_icon = fresh_ie
+        }
+    }
+    if state.sys_htm_icon != -1i32 && state.ie_htm_icon >= 0i32 {
+        let sel_matches = pi_selected_va != 0u64
+            && ((rd_u32(pi_selected_va) ?? 0xFFFF_FFFFu32).cast_signed() == state.sys_htm_icon)
+        if icon == state.sys_htm_icon || sel_matches {
+            icon = state.ie_htm_icon
+            if pi_selected_va != 0u64 {
+                let _ = wr_u32(pi_selected_va, icon.cast_unsigned())
+            }
+        }
+    }
+    icon
+}

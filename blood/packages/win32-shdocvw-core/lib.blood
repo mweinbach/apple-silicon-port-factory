@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw.rs and owned slice 0x7C submodules,
+// plus Wine 12.0-rc2 dlls/shdocvw/ (shdocvw.spec, shdocvw_main.c, shlinstobj.c, shdocvw.h).
+// Copyright 2001 John R. Sheets (for CodeWeavers)
+// Copyright 2004 Mike McCormack (for CodeWeavers)
+// Copyright 2005 Michael Jung
+// Copyright 2005-2006 Jacek Caban for CodeWeavers
+// Copyright 2008 Detlef Riekenberg
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Band metadata, constants, GUIDs, `Win64Args`, catalog descriptors, and owned
+/// `ShdocvwCoreState` (zero globals, zero new TLS slots) for `win32_shdocvw_core`.
+namespace win32_shdocvw_core
+
+pub const ABI_VERSION: u32 = 1u32
+pub const SHDOCVW_DLL: str = "shdocvw.dll"
+pub const SHLWAPI_DLL: str = "shlwapi.dll"
+
+/// Built-in DLL name owned by this slice not yet listed in `port-runner`'s `BUILTIN_DLL_NAMES`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 1] = [
+    "shdocvw.dll"
+]
+
+/// Synthetic `FnPtr` dispatch base for slot `0x7C` (16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_7C00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Reserved 16 MiB band span.
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper limit of the 16 MiB band reserved for slot `0x7C`.
+pub const DISPATCH_LIMIT: u64 = DISPATCH_BASE + BAND_SIZE
+
+/// Local `.FnPtr` export slots (`0..85`: `49` named + `36` ordinal-only).
+pub const EXPORT_COUNT: u64 = 85u64
+/// Named local `.FnPtr` exports (`0..49`; `24` also carry fixed ordinals).
+pub const NAMED_EXPORT_COUNT: u64 = 49u64
+/// Ordinal-only local `.FnPtr` exports (`49..85`, sorted ascending by ordinal).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 36u64
+/// Direct `.Forward` exports (`#190 -> shlwapi.dll!SHRunIndirectRegClientCommand`).
+pub const FORWARD_COUNT: u64 = 1u64
+/// Total `db/win32_apis.tsv` `impl` exports covered by slot `0x7C` (`85 + 1`).
+pub const TOTAL_TSV_EXPORT_COUNT: u64 = EXPORT_COUNT + FORWARD_COUNT
+/// Total fixed PE32+ ordinals bound (`24` dual named@ord + `36` local `#N` + `1` forward `#190`).
+pub const FIXED_ORDINAL_COUNT: u64 = 61u64
+/// Number of `DataPtr` exports (`shdocvw.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Exclusive upper bound of the public local `.FnPtr` dispatch range (`0..85`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Internal COM vtable and WndProc/DlgProc callback thunk sub-band (`DISPATCH_BASE + 0x10000`).
+pub const VTABLE_BASE_INDEX: u64 = 0x1000u64
+pub const VTABLE_BASE: u64 = DISPATCH_BASE + (VTABLE_BASE_INDEX * DISPATCH_STRIDE)
+pub const VTABLE_COUNT: u64 = 29u64
+pub const VTABLE_END: u64 = VTABLE_BASE + (VTABLE_COUNT * DISPATCH_STRIDE)
+
+// Internal COM vtable / callback slot indices (`0..29`).
+pub const VT_REG_PB_BASE: u32 = 0u32 // 0..5: IPropertyBag
+pub const VT_INST_CF_BASE: u32 = 5u32 // 5..10: InstanceObjectFactory IClassFactory
+pub const VT_SC_A_BASE: u32 = 10u32 // 10..16: IUniformResourceLocatorA
+pub const VT_SC_W_BASE: u32 = 16u32 // 16..22: IUniformResourceLocatorW
+pub const VT_SC_CF_BASE: u32 = 22u32 // 22..27: ShortcutFactory IClassFactory
+pub const VT_DESKTOP_WND_PROC: u32 = 27u32 // Progman WndProc (#119/#120)
+pub const VT_ASSOC_DLG_PROC: u32 = 28u32 // AssociationDialogProc 0x1160 (#175)
+
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// `WhichPlatform()` value for integrated shell (`PLATFORM_INTEGRATED = 2`).
+pub const PLATFORM_INTEGRATED: u32 = 2u32
+pub const PLATFORM_BROWSERONLY: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / Registry / VARIANT / Window constants
+// ---------------------------------------------------------------------------
+
+pub const WIN_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN_TRUE: i32 = win32_abi_core.TRUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+pub const E_FLAGS: i32 = -0x7FFB_F000i32 // 0x8004_1000
+pub const URL_E_INVALID_SYNTAX: i32 = -0x7FFB_EFFFi32 // 0x8004_1001
+pub const HRESULT_ERROR_BUSY: i32 = -0x7FF8_FF56i32 // 0x8007_00AA
+pub const PST_E_TYPE_EXISTS: i32 = -0x7FF3_FFFCi32 // 0x800C_0004
+pub const PST_KEY_CURRENT_USER: u32 = 0u32
+
+pub const ERROR_SUCCESS: u32 = win32_abi_core.ERROR_SUCCESS
+pub const ERROR_FILE_NOT_FOUND: u32 = win32_abi_core.ERROR_FILE_NOT_FOUND
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_INVALID_DATA: u32 = win32_abi_core.ERROR_INVALID_DATA
+pub const ERROR_OUTOFMEMORY: u32 = win32_abi_core.ERROR_OUTOFMEMORY
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_PARAMETER: u32 = win32_abi_core.ERROR_INVALID_PARAMETER
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = win32_abi_core.ERROR_CALL_NOT_IMPLEMENTED
+pub const ERROR_BUSY: u32 = 170u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410u32
+pub const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459u32
+
+pub const HKEY_CLASSES_ROOT: u64 = 0x8000_0000u64
+pub const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+pub const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+
+pub const KEY_SET_VALUE: u32 = 0x0002u32
+pub const KEY_WRITE: u32 = 0x0002_0006u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_READ_WRITE: u32 = 0x0002_001Fu32
+pub const KEY_WOW64_32KEY: u32 = 0x0200u32
+
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+pub const RRF_RT_REG_SZ: u32 = 0x0000_0002u32
+pub const RRF_RT_REG_BINARY: u32 = 0x0000_0008u32
+pub const RRF_RT_REG_DWORD: u32 = 0x0000_0010u32
+
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1u32
+pub const CLSCTX_LOCAL_SERVER: u32 = 0x4u32
+pub const LOCALE_SYSTEM_DEFAULT: u32 = 0x0800u32
+
+pub const VT_EMPTY: u16 = 0u16
+pub const VT_I4: u16 = 3u16
+pub const VT_BSTR: u16 = 8u16
+pub const VT_BOOL: u16 = 11u16
+pub const VARIANT_SIZE: u64 = 24u64
+pub const DISPATCH_METHOD: u64 = 1u64
+
+pub const INTERNET_MAX_URL_LENGTH: u64 = 0x0824u64 // 2084
+pub const MAX_PATH_CHARS: u64 = 0x0104u64 // 260
+pub const MAX_WIDE_SCAN: u64 = 32768u64
+pub const MAX_PIDL_BYTES: u64 = 65536u64
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+pub const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004u32
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080u32
+
+pub const WM_CREATE: u32 = 0x0001u32
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_QUIT: u32 = 0x0012u32
+pub const WM_ERASEBKGND: u32 = 0x0014u32
+pub const WM_ENDSESSION: u32 = 0x0016u32
+pub const WM_SHOWWINDOW: u32 = 0x0018u32
+pub const WM_SETTINGCHANGE: u32 = 0x001Au32
+pub const WM_GETMINMAXINFO: u32 = 0x0024u32
+pub const WM_WINDOWPOSCHANGING: u32 = 0x0046u32
+pub const WM_WINDOWPOSCHANGED: u32 = 0x0047u32
+pub const WM_NCCREATE: u32 = 0x0081u32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const BM_GETCHECK: u32 = 0x00F0u32
+pub const BM_SETCHECK: u32 = 0x00F1u32
+pub const WM_INITDIALOG: u32 = 0x0110u32
+pub const WM_COMMAND: u32 = 0x0111u32
+
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_TABSTOP: u32 = 0x0001_0000u32
+pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_HIDEWINDOW: u32 = 0x0080u32
+
+pub const IURL_SETURL_FL_GUESS_PROTOCOL: u32 = 1u32
+pub const IURL_SETURL_FL_USE_DEFAULT_PROTOCOL: u32 = 2u32
+
+pub const SHID_ROOT_REGITEM: u8 = 0x1Fu8
+pub const URLID_URL: u8 = 0x61u8
+pub const URLID_FLAG_UNICODE: u8 = 0x80u8
+pub const SHGDN_NORMAL: u32 = 0x0000u32
+pub const SHGDN_FORPARSING: u32 = 0x8000u32
+
+// ---------------------------------------------------------------------------
+// COM GUIDs (Windows mixed-endian 16-byte layout)
+// ---------------------------------------------------------------------------
+
+pub const GUID_ZERO: [u8; 16] = [0u8; 16]
+pub const CLSID_WEB_BROWSER: [u8; 16] = [0x61, 0xF9, 0x56, 0x88, 0x0A, 0x34, 0xD0, 0x11, 0xA9, 0x6B, 0x00, 0xC0, 0x4F, 0xD7, 0x05, 0xA2] // {8856F961-340A-11D0-A96B-00C04FD705A2}
+pub const CLSID_WEB_BROWSER_V1: [u8; 16] = [0xC3, 0x2A, 0xB2, 0xEA, 0xC1, 0x30, 0xCF, 0x11, 0xA7, 0xEB, 0x00, 0x00, 0xC0, 0x5B, 0xAE, 0x0B] // {EAB22AC3-30C1-11CF-A7EB-0000C05BAE0B}
+pub const CLSID_INTERNET_SHORTCUT: [u8; 16] = [0x40, 0x3B, 0xF2, 0xFB, 0xF0, 0xE3, 0x1B, 0x10, 0x84, 0x88, 0x00, 0xAA, 0x00, 0x3E, 0x56, 0xF8] // {FBF23B40-E3F0-101B-8488-00AA003E56F8}
+pub const CLSID_URL_HISTORY: [u8; 16] = [0x40, 0x4A, 0x37, 0x3C, 0xE4, 0xBA, 0xCF, 0x11, 0xBF, 0x7D, 0x00, 0xAA, 0x00, 0x69, 0x46, 0xEE] // {3C374A40-BAE4-11CF-BF7D-00AA006946EE}
+pub const CLSID_TASKBAR_LIST: [u8; 16] = [0x44, 0xF3, 0xFD, 0x56, 0x6D, 0xFD, 0xD0, 0x11, 0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90] // {56FDF344-FD6D-11D0-958A-006097C9A090}
+pub const IID_IUNKNOWN: [u8; 16] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] // {00000000-0000-0000-C000-000000000046}
+pub const IID_ICLASS_FACTORY: [u8; 16] = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] // {00000001-0000-0000-C000-000000000046}
+pub const IID_IDISPATCH: [u8; 16] = [0x00, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] // {00020400-0000-0000-C000-000000000046}
+pub const IID_IPROPERTY_BAG: [u8; 16] = [0x00, 0x2A, 0x27, 0x55, 0xCB, 0x42, 0xCE, 0x11, 0x81, 0x35, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51] // {55272A00-42CB-11CE-8135-00AA004BB851}
+pub const IID_IPERSIST_PROPERTY_BAG: [u8; 16] = [0x60, 0x4F, 0xD8, 0x37, 0xCB, 0x42, 0xCE, 0x11, 0x81, 0x35, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51] // {37D84F60-42CB-11CE-8135-00AA004BB851}
+pub const IID_IUNIFORM_RESOURCE_LOCATOR_A: [u8; 16] = [0x80, 0x3B, 0xF2, 0xFB, 0xF0, 0xE3, 0x1B, 0x10, 0x84, 0x88, 0x00, 0xAA, 0x00, 0x3E, 0x56, 0xF8] // {FBF23B80-E3F0-101B-8488-00AA003E56F8}
+pub const IID_IUNIFORM_RESOURCE_LOCATOR_W: [u8; 16] = [0xA0, 0x0D, 0xBB, 0xCA, 0x57, 0xDA, 0xCF, 0x11, 0x99, 0x74, 0x00, 0x20, 0xAF, 0xD7, 0x97, 0x62] // {CABB0DA0-DA57-11CF-9974-0020AFD79762}
+pub const CLSID_SHELL_DESKTOP: [u8; 16] = [0x00, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] // {00021400-0000-0000-C000-000000000046}
+pub const CLSID_INTERNET: [u8; 16] = [0x80, 0x53, 0x1C, 0x87, 0xA0, 0x42, 0x69, 0x10, 0xA2, 0xEA, 0x08, 0x00, 0x2B, 0x30, 0x30, 0x9D] // {871C5380-42A0-1069-A2EA-08002B30309D}
+pub const CLSID_INTERNET_EXPLORER: [u8; 16] = [0x01, 0xDF, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] // {0002DF01-0000-0000-C000-000000000046}
+pub const CLSID_MRU_LONG_LIST: [u8; 16] = [0x4E, 0x6B, 0xBD, 0x53, 0x80, 0x37, 0x93, 0x46, 0xAF, 0xC3, 0x71, 0x61, 0xC2, 0xF3, 0xEE, 0x9C] // {53BD6B4E-3780-4693-AFC3-7161C2F3EE9C}
+pub const CLSID_FTP_INSTALLER: [u8; 16] = [0x13, 0xFC, 0xBC, 0x1A, 0x40, 0x23, 0xD2, 0x11, 0xB6, 0x01, 0x00, 0x60, 0x97, 0xDF, 0x5B, 0xD4] // {1ABCFC13-2340-11D2-B601-006097DF5BD4}
+pub const IID_ISHELL_FOLDER: [u8; 16] = [0xE6, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] // {000214E6-0000-0000-C000-000000000046}
+pub const IID_ISHELL_BROWSER: [u8; 16] = [0xE2, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] // {000214E2-0000-0000-C000-000000000046}
+pub const SID_STOP_LEVEL_BROWSER: [u8; 16] = [0x3C, 0x7C, 0x22, 0xA9, 0x8E, 0x7F, 0xD0, 0x11, 0x8C, 0xB0, 0x00, 0xA0, 0xC9, 0x2D, 0xBF, 0xE8] // {A9227C3C-7F8E-11D0-8CB0-00A0C92DBFE8}
+pub const IID_ISERVICE_PROVIDER: [u8; 16] = [0xC1, 0x40, 0x51, 0x6D, 0x36, 0x74, 0xCE, 0x11, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA] // {6D5140C1-7436-11CE-8034-00AA006009FA}
+pub const IID_IEXP_DISP_SUPPORT: [u8; 16] = [0x00, 0x1D, 0x7D, 0x0D, 0xC0, 0x6F, 0xD0, 0x11, 0xA9, 0x74, 0x00, 0xC0, 0x4F, 0xD7, 0x05, 0xA2] // {0D7D1D00-6FC0-11D0-A974-00C04FD705A2}
+pub const DIID_DWEB_BROWSER_EVENTS: [u8; 16] = [0xC2, 0x2A, 0xB2, 0xEA, 0xC1, 0x30, 0xCF, 0x11, 0xA7, 0xEB, 0x00, 0x00, 0xC0, 0x5B, 0xAE, 0x0B] // {EAB22AC2-30C1-11CF-A7EB-0000C05BAE0B}
+pub const DIID_DWEB_BROWSER_EVENTS2: [u8; 16] = [0xA0, 0x15, 0xA7, 0x34, 0x87, 0x65, 0xD0, 0x11, 0x92, 0x4A, 0x00, 0x20, 0xAF, 0xC7, 0xAC, 0x4D] // {34A715A0-6587-11D0-924A-0020AFC7AC4D}
+pub const IID_IMRU_DATA_LIST: [u8; 16] = [0xCB, 0x7B, 0x78, 0xFE, 0xE8, 0x0E, 0xFB, 0x44, 0x8C, 0x89, 0x12, 0xF5, 0x08, 0x91, 0x3C, 0x40] // {FE787BCB-0EE8-44FB-8C89-12F508913C40}
+pub const IID_IWEB_BROWSER2: [u8; 16] = [0x61, 0x16, 0x0C, 0xD3, 0xAF, 0xCD, 0xD0, 0x11, 0x8A, 0x3E, 0x00, 0xC0, 0x4F, 0xC9, 0xE2, 0x6E] // {D30C1661-CDAF-11D0-8A3E-00C04FC9E26E}
+pub const IID_IHTML_ELEMENT: [u8; 16] = [0xFF, 0xF1, 0x50, 0x30, 0xB5, 0x98, 0xCF, 0x11, 0xBB, 0x82, 0x00, 0xAA, 0x00, 0xBD, 0xCE, 0x0B] // {3050F1FF-98B5-11CF-BB82-00AA00BDCE0B}
+pub const IID_IHTML_BODY_ELEMENT: [u8; 16] = [0xD8, 0xF1, 0x50, 0x30, 0xB5, 0x98, 0xCF, 0x11, 0xBB, 0x82, 0x00, 0xAA, 0x00, 0xBD, 0xCE, 0x0B] // {3050F1D8-98B5-11CF-BB82-00AA00BDCE0B}
+pub const IID_IHTML_FRAMESET_ELEMENT: [u8; 16] = [0x19, 0xF3, 0x50, 0x30, 0xB5, 0x98, 0xCF, 0x11, 0xBB, 0x82, 0x00, 0xAA, 0x00, 0xBD, 0xCE, 0x0B] // {3050F319-98B5-11CF-BB82-00AA00BDCE0B}
+pub const GUID_INTELLIFORMS_PSTORE: [u8; 16] = [0x5A, 0x25, 0x61, 0xE1, 0xC3, 0x37, 0xD2, 0x11, 0xBC, 0xAA, 0x00, 0xC0, 0x4F, 0xD9, 0x29, 0xDB] // {E161255A-37C3-11D2-BCAA-00C04FD929DB}
+
+// ---------------------------------------------------------------------------
+// ABI argument frame & registration descriptors
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub names_registered: u64 = 0u64
+    pub names_skipped: u64 = 0u64
+    pub ordinals_registered: u64 = 0u64
+    pub ordinals_skipped: u64 = 0u64
+    pub forwards_registered: u64 = 0u64
+    pub forwards_skipped: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub ordinal: u16
+    pub name: str
+    pub ordinal_only: bool
+    pub is_forward: bool
+    pub index: u32
+}
+
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub ordinal: u16
+    pub ordinal_only: bool
+    pub target_dll: str
+    pub target_name: str
+    pub target_ordinal: u16
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.arg_u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.arg_i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.arg_u32(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Owned internal COM / desktop / association dialog state records
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct RegPropBagObj {
+    refs: u32
+    hkey: u64
+}
+
+@derive(Copy)
+priv struct InstanceFactoryObj {
+    refs: u32
+    clsid_instance: [u8; 16]
+    prop_bag: u64
+}
+
+priv struct ShortcutObj {
+    refs: u32
+    url: str
+}
+
+@derive(Copy)
+priv struct ShortcutFactoryObj {
+    refs: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum DesktopPhase {
+    Pending
+    NcCreated
+    Creating
+    Active
+    RunningLoop
+    Closed
+}
+
+@derive(Copy)
+priv struct DesktopInstance {
+    handle: u64
+    owner_tid: u32
+    tray_ptr: u64
+    phase: DesktopPhase
+    hwnd: u64
+    hwnd_tray: u64
+    ole_owned: bool
+    tray_addrefed: bool
+    desktop_window_notified: bool
+    desktop_window_rolled_back: bool
+    shell_owned: bool
+    module_locked: bool
+    create_started: bool
+    destroy_ran: bool
+    ncdestroy_ran: bool
+    end_session_ran: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum AssocPhase {
+    Init
+    Open
+    Confirming
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+priv enum AssocOutcome {
+    Pending
+    Accepted
+    Declined
+    Failed(u32)
+}
+
+priv struct AssocDialogSession {
+    token: u64
+    hwnd: u64
+    dlg_id: u64
+    prompt_hwnd: u64
+    prompt_id: u64
+    chk_hwnd: u64
+    chk_id: u64
+    yes_hwnd: u64
+    yes_id: u64
+    no_hwnd: u64
+    no_id: u64
+    require_native: bool
+    phase: AssocPhase
+    ended_by_us: bool
+    outcome: AssocOutcome
+}
+
+/// Caller-owned state for `win32_shdocvw_core` (zero globals, zero new TLS slots).
+pub struct ShdocvwCoreState {
+    pub destroyed: bool
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv vtbl_reg_pb: u64
+    priv vtbl_inst_cf: u64
+    priv vtbl_sc_a: u64
+    priv vtbl_sc_w: u64
+    priv vtbl_sc_cf: u64
+    priv module_refs: u32
+    priv shell_offline: bool
+    priv net_session_count: u32
+    priv reg_bags: Map<u64, RegPropBagObj>
+    priv inst_factories: Map<u64, InstanceFactoryObj>
+    priv shortcuts: Map<u64, ShortcutObj>
+    priv sc_factories: Map<u64, ShortcutFactoryObj>
+    priv sys_htm_icon: i32
+    priv ie_htm_icon: i32
+    priv next_desktop_seq: u64
+    priv desktops: Map<u64, DesktopInstance>
+    priv hwnd_to_desktop: Map<u64, u64>
+    priv progman_class_id: Option<u64>
+    priv exiting_threads: Set<u32>
+    priv next_assoc_token: u64
+    priv in_assoc_threads: Set<u32>
+    priv assoc_sessions: Vec<AssocDialogSession>
+}
+
+pub fn ShdocvwCoreState.new() -> ShdocvwCoreState {
+    ShdocvwCoreState.with_dispatch(DISPATCH_BASE, DISPATCH_STRIDE)
+}
+
+pub fn ShdocvwCoreState.with_dispatch(base: u64, stride: u64) -> ShdocvwCoreState {
+    ShdocvwCoreState {
+        destroyed: false
+        dispatch_base: base
+        dispatch_stride: stride
+        heap: .None
+        vtbl_reg_pb: 0u64
+        vtbl_inst_cf: 0u64
+        vtbl_sc_a: 0u64
+        vtbl_sc_w: 0u64
+        vtbl_sc_cf: 0u64
+        module_refs: 0u32
+        shell_offline: false
+        net_session_count: 0u32
+        reg_bags: Map.new()
+        inst_factories: Map.new()
+        shortcuts: Map.new()
+        sc_factories: Map.new()
+        sys_htm_icon: -1i32
+        ie_htm_icon: -1i32
+        next_desktop_seq: 1u64
+        desktops: Map.new()
+        hwnd_to_desktop: Map.new()
+        progman_class_id: .None
+        exiting_threads: Set.new()
+        next_assoc_token: 1u64
+        in_assoc_threads: Set.new()
+        assoc_sessions: []
+    }
+}
+
+pub fn ShdocvwCoreState.is_destroyed(state: ShdocvwCoreState) -> bool {
+    state.destroyed
+}
+
+/// Idempotent teardown without host callbacks (closes all owned VM/heap mappings).
+pub fn ShdocvwCoreState.destroy(mut state: ShdocvwCoreState) needs { port_guest_mem.GuestMemSys } {
+    provide { ShdocvwCoreHost.Unavailable } {
+        state.destroy_with_host()
+    }
+}
+
+/// Idempotent teardown releasing open registry keys, COM references, and owned VM heap.
+pub fn ShdocvwCoreState.destroy_with_host(
+    mut state: ShdocvwCoreState,
+) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
+    if state.destroyed { return }
+    state.destroyed = true
+
+    // Close open registry handles held by surviving RegistryPropertyBag objects.
+    let bag_keys: Vec<u64> = []
+    let _ = state.reg_bags.for_each { k, _v => bag_keys.push(k) }
+    for k in bag_keys {
+        if state.reg_bags.remove(k) is .Some(obj) {
+            if obj.hkey != 0u64 {
+                ShdocvwCoreHost.reg_close_key(obj.hkey)
+            }
+        }
+    }
+    state.inst_factories = Map.new()
+    state.shortcuts = Map.new()
+    state.sc_factories = Map.new()
+    state.desktops = Map.new()
+    state.hwnd_to_desktop = Map.new()
+    state.progman_class_id = .None
+    state.exiting_threads = Set.new()
+    state.in_assoc_threads = Set.new()
+    state.assoc_sessions = []
+    state.vtbl_reg_pb = 0u64
+    state.vtbl_inst_cf = 0u64
+    state.vtbl_sc_a = 0u64
+    state.vtbl_sc_w = 0u64
+    state.vtbl_sc_cf = 0u64
+    state.module_refs = 0u32
+    state.shell_offline = false
+    state.net_session_count = 0u32
+    state.sys_htm_icon = -1i32
+    state.ie_htm_icon = -1i32
+
+    if std.mem.take(mut state.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+}
+
+/// Return current module reference lock count (`DllCanUnloadNow` == `S_OK` when `0`).
+pub fn ShdocvwCoreState.module_ref_count(state: ShdocvwCoreState) -> u32 {
+    state.module_refs
+}
