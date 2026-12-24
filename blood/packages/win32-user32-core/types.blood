@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/{mod.rs,window.rs,message.rs} and
+// Wine 12.0-rc2 dlls/{user32,win32u}/ (adapted from Win32 headers and Wine
+// 12.0-rc2). Copyright 1993, 1994, 1996, 2001 Alexandre Julliard, 1995 Alex
+// Korobka, 2008 Maarten Lankhorst, 2022 Jacek Caban for CodeWeavers, and the
+// Wine project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shared dispatch-band constants, Win64 ABI argument envelope, Win32 geometry
+/// and structure constants, error codes, unaligned-safe (`align 1`)
+/// `port_guest_mem` helpers, integer/string utilities, and an owned
+/// case-insensitive Win32 atom table for `win32_user32_core`.
+namespace win32_user32_core
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const USER32_DLL: str = "user32.dll"
+/// Canonical lowercase target DLL name for direct syscall forwarders.
+pub const WIN32U_DLL: str = "win32u.dll"
+
+/// Default synthetic `FnPtr` dispatch base (Wave W2 slot `0x26`, 16 MiB band).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_2600_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of ASCII-sorted named `FnPtr` exports (`0..148`).
+pub const NAMED_EXPORT_COUNT: u64 = 148u64
+/// Number of ordinal-only `FnPtr` exports (`148..168`).
+pub const ORDINAL_ONLY_EXPORT_COUNT: u64 = 20u64
+/// Total number of `FnPtr` dispatch slots (`148` named + `20` ordinal-only).
+pub const EXPORT_COUNT: u64 = 168u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Number of direct `.Forward` entries targeting `win32u.dll` (`65` ord-only,
+/// `10` named@ord, `4` named-only).
+pub const FORWARD_COUNT: u64 = 79u64
+/// Number of global `DataPtr` exports (`0` for `user32.dll`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Byte offset from Win64 `HostCall` entry `rsp` to the 5th argument (past the
+/// 32-byte shadow home area; return address is already popped by `port-runner`).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+
+/// Default synthetic desktop pseudo-handle matching `win32_user_gdi_advapi`.
+pub const HWND_DESKTOP_PSEUDO: u64 = 0x0001_0000u64
+/// Sentinel parent handle for message-only windows.
+pub const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+/// Broadcast sentinel `HWND_BROADCAST`.
+pub const HWND_BROADCAST: u64 = 0xFFFFu64
+/// Alternate broadcast sentinel (`(HWND)-1`).
+pub const HWND_TOPMOST_BROADCAST: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// `GetCurrentProcess()` pseudo-handle on Win64.
+pub const CURRENT_PROCESS_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// Win32 `INFINITE` timeout.
+pub const INFINITE_MS: u32 = 0xFFFF_FFFFu32
+/// Win32 `WAIT_TIMEOUT`.
+pub const WAIT_TIMEOUT: u32 = 0x0000_0102u32
+/// Win32 `WAIT_FAILED`.
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+
+/// Win32 booleans.
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+/// Win32 error codes used by `user32`.
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_MOD_NOT_FOUND: u32 = 126u32
+pub const ERROR_PROC_NOT_FOUND: u32 = 127u32
+pub const ERROR_BUSY: u32 = 170u32
+pub const ERROR_BAD_EXE_FORMAT: u32 = 193u32
+pub const ERROR_NOACCESS: u32 = 998u32
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_MESSAGE_SYNC_ONLY: u32 = 1159u32
+pub const ERROR_CANCELLED: u32 = 1223u32
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400u32
+pub const ERROR_WINDOW_OF_OTHER_THREAD: u32 = 1408u32
+pub const ERROR_INVALID_INDEX: u32 = 1413u32
+pub const ERROR_INVALID_GW_COMMAND: u32 = 1443u32
+pub const ERROR_TIMEOUT: u32 = 1460u32
+pub const ERROR_INCORRECT_SIZE: u32 = 1462u32
+pub const ERROR_NOT_GUI_PROCESS: u32 = 1471u32
+
+/// `HRESULT` constants for `palm294` wrappers.
+pub const S_OK: u32 = 0u32
+pub const E_FAIL: u32 = 0x8000_4005u32
+pub const E_POINTER: u32 = 0x8000_4003u32
+pub const E_INVALIDARG: u32 = 0x8007_0057u32
+pub const E_NOTIMPL: u32 = 0x8000_4001u32
+
+/// Opaque built-in internal `WNDPROC` handles matching `crates/win32-rt/src/user32/mod.rs`.
+pub const WNDPROC_HANDLE_DEF_WINDOW_W: u64 = 0xFFFF_0001u64
+pub const WNDPROC_HANDLE_DEF_WINDOW_A: u64 = 0xFFFF_0002u64
+pub const WNDPROC_HANDLE_DEF_DLG_W: u64 = 0xFFFF_0003u64
+pub const WNDPROC_HANDLE_DEF_DLG_A: u64 = 0xFFFF_0004u64
+
+/// Common `WM_*` message constants.
+pub const WM_CREATE: u32 = 0x0001u32
+pub const WM_DESTROY: u32 = 0x0002u32
+pub const WM_SETTEXT: u32 = 0x000Cu32
+pub const WM_GETTEXT: u32 = 0x000Du32
+pub const WM_GETTEXTLENGTH: u32 = 0x000Eu32
+pub const WM_CLOSE: u32 = 0x0010u32
+pub const WM_SETTINGCHANGE: u32 = 0x001Au32
+pub const WM_DEVMODECHANGE: u32 = 0x001Bu32
+pub const WM_GETMINMAXINFO: u32 = 0x0024u32
+pub const WM_CHARTOITEM: u32 = 0x002Fu32
+pub const WM_COMPAREITEM: u32 = 0x0039u32
+pub const WM_WINDOWPOSCHANGING: u32 = 0x0046u32
+pub const WM_WINDOWPOSCHANGED: u32 = 0x0047u32
+pub const WM_NCCREATE: u32 = 0x0081u32
+pub const WM_NCCALCSIZE: u32 = 0x0083u32
+pub const WM_NCACTIVATE: u32 = 0x0086u32
+pub const WM_GETDLGCODE: u32 = 0x0087u32
+pub const WM_EM_GETSEL: u32 = 0x00B0u32
+pub const WM_EM_REPLACESEL: u32 = 0x00C2u32
+pub const WM_EM_GETLINE: u32 = 0x00C4u32
+pub const WM_EM_SETPASSWORDCHAR: u32 = 0x00CCu32
+pub const WM_CHAR: u32 = 0x0102u32
+pub const WM_DEADCHAR: u32 = 0x0103u32
+pub const WM_SYSCHAR: u32 = 0x0106u32
+pub const WM_TIMER: u32 = 0x0113u32
+pub const WM_SYSTIMER: u32 = 0x0118u32
+pub const WM_GESTURE: u32 = 0x0119u32
+pub const WM_DEVICECHANGE: u32 = 0x0219u32
+pub const WM_TOUCH: u32 = 0x0240u32
+pub const WM_USER: u32 = 0x0400u32
+pub const WM_ASKCBFORMATNAME: u32 = 0x030Cu32
+
+/// Window style flags (`WS_*` / `WS_EX_*`).
+pub const WS_POPUP: u32 = 0x8000_0000u32
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_VISIBLE: u32 = 0x1000_0000u32
+pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_BORDER: u32 = 0x0080_0000u32
+pub const WS_DLGFRAME: u32 = 0x0040_0000u32
+pub const WS_THICKFRAME: u32 = 0x0004_0000u32
+pub const WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+pub const WS_EX_MDICHILD: u32 = 0x0000_0040u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200u32
+pub const WS_EX_STATICEDGE: u32 = 0x0002_0000u32
+pub const WS_EX_LAYERED: u32 = 0x0008_0000u32
+pub const WS_EX_LAYOUTRTL: u32 = 0x0040_0000u32
+
+/// `SWP_*` / `SW_*` / `DCX_*` constants.
+pub const SWP_NOSIZE: u32 = 0x0001u32
+pub const SWP_NOMOVE: u32 = 0x0002u32
+pub const SWP_NOZORDER: u32 = 0x0004u32
+pub const SWP_NOREDRAW: u32 = 0x0008u32
+pub const SWP_NOACTIVATE: u32 = 0x0010u32
+pub const SWP_DEFERERASE: u32 = 0x2000u32
+pub const SW_SHOWNORMAL: u32 = 1u32
+pub const SW_SHOWMINIMIZED: u32 = 2u32
+pub const SW_MAXIMIZE: u32 = 3u32
+pub const DCX_WINDOW: u32 = 0x0001u32
+pub const DCX_USESTYLE: u32 = 0x0001_0000u32
+
+/// `GWL_*` / `GWLP_*` / `GCL_*` / `GCLP_*` indices.
+pub const GWLP_WNDPROC: i32 = -4i32
+pub const GWLP_USERDATA: i32 = -21i32
+pub const GCLP_MENUNAME: i32 = -8i32
+pub const GCLP_HBRBACKGROUND: i32 = -10i32
+pub const GCLP_HCURSOR: i32 = -12i32
+pub const GCLP_HICON: i32 = -14i32
+pub const GCLP_HMODULE: i32 = -16i32
+pub const GCL_CBWNDEXTRA: i32 = -18i32
+pub const GCL_CBCLSEXTRA: i32 = -20i32
+pub const GCLP_WNDPROC: i32 = -24i32
+pub const GCL_STYLE: i32 = -26i32
+pub const GCW_ATOM: i32 = -32i32
+pub const GCLP_HICONSM: i32 = -34i32
+
+/// `QS_*` / `ISMEX_*` / `SMTO_*` / `MWMO_*` constants.
+pub const QS_KEY: u32 = 0x0001u32
+pub const QS_MOUSEMOVE: u32 = 0x0002u32
+pub const QS_MOUSEBUTTON: u32 = 0x0004u32
+pub const QS_POSTMESSAGE: u32 = 0x0008u32
+pub const QS_TIMER: u32 = 0x0010u32
+pub const QS_PAINT: u32 = 0x0020u32
+pub const QS_SENDMESSAGE: u32 = 0x0040u32
+pub const QS_HOTKEY: u32 = 0x0080u32
+pub const QS_ALLPOSTMESSAGE: u32 = 0x0100u32
+pub const QS_RAWINPUT: u32 = 0x0400u32
+pub const QS_TOUCH: u32 = 0x0800u32
+pub const QS_POINTER: u32 = 0x1000u32
+pub const QS_MOUSE: u32 = QS_MOUSEMOVE | QS_MOUSEBUTTON
+pub const QS_INPUT: u32 = QS_MOUSE | QS_KEY | QS_RAWINPUT | QS_TOUCH | QS_POINTER
+pub const QS_ALLINPUT: u32 = QS_INPUT | QS_POSTMESSAGE | QS_TIMER | QS_PAINT | QS_HOTKEY | QS_SENDMESSAGE
+pub const QS_SMRESULT: u32 = 0x8000u32
+pub const QS_VALID_FLAGS: u32 = QS_ALLINPUT | QS_ALLPOSTMESSAGE | QS_TOUCH | QS_POINTER | QS_SMRESULT
+
+pub const ISMEX_SEND: u32 = 1u32
+pub const ISMEX_NOTIFY: u32 = 2u32
+pub const ISMEX_CALLBACK: u32 = 4u32
+pub const ISMEX_REPLIED: u32 = 8u32
+pub const SMTO_BLOCK: u32 = 0x01u32
+pub const SMTO_ABORTIFHUNG: u32 = 0x02u32
+pub const SMTO_NOTIMEOUTIFNOTHUNG: u32 = 0x08u32
+pub const SMTO_ERRORONEXIT: u32 = 0x20u32
+pub const MWMO_WAITALL: u32 = 1u32
+
+/// `FLASHW_*` constants.
+pub const FLASHW_STOP: u32 = 0u32
+pub const FLASHW_CAPTION: u32 = 0x0001u32
+pub const FLASHW_TRAY: u32 = 0x0002u32
+pub const FLASHW_ALL: u32 = FLASHW_CAPTION | FLASHW_TRAY
+pub const FLASHW_TIMER: u32 = 0x0004u32
+pub const FLASHW_TIMERNOFG: u32 = 0x000Cu32
+
+/// `TME_*` constants.
+pub const TME_HOVER: u32 = 1u32
+pub const TME_LEAVE: u32 = 2u32
+pub const TME_NONCLIENT: u32 = 0x10u32
+pub const TME_QUERY: u32 = 0x4000_0000u32
+pub const TME_CANCEL: u32 = 0x8000_0000u32
+
+/// Registration validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Forwarder descriptor (`user32.dll` -> `target_dll!target_name`).
+/// When `name` is `.None`, the entry is strictly ordinal-only (never `.Name("#N")`).
+/// When both `name` and `ordinal` are `.Some`, both keys forward to the same target.
+@derive(Eq, Show)
+pub struct User32CoreForward {
+    pub name: Option<str>
+    pub ordinal: Option<u16>
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Global data export descriptor (unused; `DATA_EXPORT_COUNT == 0`).
+@derive(Eq, Show)
+pub struct User32CoreDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer arguments for an inbound `HostCall` (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register state (`rsp + 0x20` = 5th arg).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from a direct pointer to the 5th argument slot.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    let rsp = if stack_args_va >= WIN64_HOST_CALL_STACK_OFFSET {
+        stack_args_va - WIN64_HOST_CALL_STACK_OFFSET
+    } else {
+        0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Read zero-based Win64 argument `index` (`4 + k` reads `[rsp + 0x20 + k * 8]`).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Some(base) = checked_add64(a.rsp, WIN64_HOST_CALL_STACK_OFFSET) else { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(base, off) else { return 0u64 }
+            rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.arg_u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.arg_i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+/// Win32 `POINT` (8 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct U32Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// Win32 `RECT` (16 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct U32Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn rect_new(left: i32, top: i32, right: i32, bottom: i32) -> U32Rect {
+    U32Rect { left, top, right, bottom }
+}
+
+pub fn rect_is_empty(r: U32Rect) -> bool {
+    r.left >= r.right || r.top >= r.bottom
+}
+
+pub fn rect_width(r: U32Rect) -> i32 {
+    sat_sub_i32(r.right, r.left)
+}
+
+pub fn rect_height(r: U32Rect) -> i32 {
+    sat_sub_i32(r.bottom, r.top)
+}
+
+pub fn rect_contains(r: U32Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn rect_intersect(a: U32Rect, b: U32Rect) -> Option<U32Rect> {
+    let l = if a.left > b.left { a.left } else { b.left }
+    let t = if a.top > b.top { a.top } else { b.top }
+    let rr = if a.right < b.right { a.right } else { b.right }
+    let bb = if a.bottom < b.bottom { a.bottom } else { b.bottom }
+    if rr > l && bb > t { .Some(rect_new(l, t, rr, bb)) } else { .None }
+}
+
+pub fn rect_offset_sat(r: U32Rect, dx: i32, dy: i32) -> U32Rect {
+    rect_new(
+        sat_add_i32(r.left, dx),
+        sat_add_i32(r.top, dy),
+        sat_add_i32(r.right, dx),
+        sat_add_i32(r.bottom, dy),
+    )
+}
+
+/// Win32 `MSG` (48 bytes on Win64).
+@derive(Copy, Default, Eq, Show)
+pub struct U32Msg {
+    pub hwnd: u64 = 0u64
+    pub message: u32 = 0u32
+    pub wparam: u64 = 0u64
+    pub lparam: u64 = 0u64
+    pub time: u32 = 0u32
+    pub pt: U32Point = U32Point {}
+    pub l_private: u32 = 0u32
+}
+
+/// Win32 `WINDOWPLACEMENT` (44 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct U32Placement {
+    pub length: u32 = 44u32
+    pub flags: u32 = 0u32
+    pub show_cmd: u32 = SW_SHOWNORMAL
+    pub min_pos: U32Point = U32Point { x: -1i32, y: -1i32 }
+    pub max_pos: U32Point = U32Point { x: -1i32, y: -1i32 }
+    pub normal: U32Rect = U32Rect {}
+}
+
+// ---------------------------------------------------------------------------
+// Scalar, wrapping, checked, and comparison helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn i32_to_u64(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+pub fn i32_to_u64_sext(v: i32) -> u64 { v.to_i64().cast_unsigned() }
+pub fn bool_to_i32(b: bool) -> i32 { if b { WIN32_TRUE } else { WIN32_FALSE } }
+pub fn bool_to_u64(b: bool) -> u64 { if b { 1u64 } else { 0u64 } }
+
+pub fn make_long_u32(lo: i32, hi: i32) -> u32 {
+    (lo.cast_unsigned() & 0xFFFFu32) | ((hi.cast_unsigned() & 0xFFFFu32) << 16u32)
+}
+
+@overflow(wrap)
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+@overflow(wrap)
+pub fn wrap_sub_u32(a: u32, b: u32) -> u32 { a - b }
+@overflow(wrap)
+pub fn wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+@overflow(wrap)
+pub fn wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+@overflow(wrap)
+pub fn wrap_neg_i32(a: i32) -> i32 { -a }
+@overflow(wrap)
+pub fn wrap_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a { .None } else { .Some(a + b) }
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 { return .Some(0u64) }
+    if a > std.u64.MAX / b { .None } else { .Some(a * b) }
+}
+
+pub fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    if b > std.u32.MAX - a { .None } else { .Some(a + b) }
+}
+
+pub fn checked_mul32(a: u32, b: u32) -> Option<u32> {
+    if a == 0u32 || b == 0u32 { return .Some(0u32) }
+    if a > std.u32.MAX / b { .None } else { .Some(a * b) }
+}
+
+pub fn sat_add64(a: u64, b: u64) -> u64 { checked_add64(a, b) ?? std.u64.MAX }
+pub fn sat_sub64(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+pub fn sat_sub32(a: u32, b: u32) -> u32 { if a > b { a - b } else { 0u32 } }
+
+pub fn clamp_i64_i32(s: i64) -> i32 {
+    if s < -2147483648i64 { std.i32.MIN } else if s > 2147483647i64 { std.i32.MAX } else { s.to_i32() }
+}
+
+pub fn sat_add_i32(a: i32, b: i32) -> i32 { clamp_i64_i32(a.to_i64() + b.to_i64()) }
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 { clamp_i64_i32(a.to_i64() - b.to_i64()) }
+pub fn sat_neg_i32(a: i32) -> i32 { if a == std.i32.MIN { std.i32.MAX } else { -a } }
+
+pub fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() + b.to_i64()
+    if s < -2147483648i64 || s > 2147483647i64 { .None } else { .Some(s.to_i32()) }
+}
+
+pub fn checked_sub_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() - b.to_i64()
+    if s < -2147483648i64 || s > 2147483647i64 { .None } else { .Some(s.to_i32()) }
+}
+
+pub fn abs_diff_i32(a: i32, b: i32) -> u32 {
+    let d = a.to_i64() - b.to_i64()
+    if d >= 0i64 { d.to_u64().to_u32() } else { (-d).to_u64().to_u32() }
+}
+
+pub fn uabs_i32(a: i32) -> u32 {
+    if a >= 0i32 { a.cast_unsigned() } else { (-(a.to_i64())).to_u64().to_u32() }
+}
+
+pub fn round_pos_f64_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) || v <= 0.0 { return 0i32 }
+    let f = std.f64.floor(v + 0.5)
+    if f >= 2147483647.0 { std.i32.MAX } else { f.to_i64().to_i32() }
+}
+
+pub fn cmp_ascii(a: str, b: str) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+pub fn ascii_upper_u16(c: u16) -> u16 {
+    if c >= 97u16 && c <= 122u16 { c - 32u16 } else { c }
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = ascii_upper_u16(a.byte(i).to_u16())
+        let cb = ascii_upper_u16(b.byte(i).to_u16())
+        if ca != cb { return false }
+    }
+    true
+}
+
+pub fn ascii_ends_with_ignore_case(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if ascii_upper_u16(s.byte(off + i).to_u16()) != ascii_upper_u16(suffix.byte(i).to_u16()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn cmp_u16_ci(a: [u16], b: [u16]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        let ca = ascii_upper_u16(a[i])
+        let cb = ascii_upper_u16(b[i])
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+pub fn u16_slice_to_ascii_lower_str(units: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        let c = units[i]
+        let folded = if c >= 65u16 && c <= 90u16 { c + 32u16 } else { c }
+        b.push_u16_le(folded)
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+pub fn str_to_u16_units(s: str) -> Vec<u16> {
+    win32_rt_base.utf8_to_utf16_units(s)
+}
+
+pub fn u16_units_to_str_lossy(units: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        b.push_u16_le(units[i])
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok() ?? ""
+}
+
+pub fn u16_units_to_str_strict(units: [u16]) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        b.push_u16_le(units[i])
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+}
+
+pub fn format_hex_u64_lower(v: u64) -> str {
+    let hex: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 64u64
+    while shift > 0u64 {
+        shift -= 4u64
+        let nib = (v >> shift) & 0xFu64
+        out.push_byte(hex[nib])
+    }
+    (try out.to_str()).ok() ?? "0000000000000000"
+}
+
+pub fn load_u16_le_opt(buf: [u8], off: u64) -> Option<u16> {
+    let .Some(end) = checked_add64(off, 2u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(std.bytes.load_u16_le(buf, off))
+}
+
+pub fn load_u32_le_opt(buf: [u8], off: u64) -> Option<u32> {
+    let .Some(end) = checked_add64(off, 4u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(std.bytes.load_u32_le(buf, off))
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe (`align 1`) `port_guest_mem` helpers
+// ---------------------------------------------------------------------------
+
+pub fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if rd_u32(addr) is .Some(v) { .Some(v.cast_signed()) } else { .None }
+}
+
+pub fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    if len == 0u64 { return .Some(move out) }
+    for _ in 0u64..len {
+        out.push(0u8)
+    }
+    if (try port_guest_mem.read_into(addr, mut out.items.slice_mut(0u64, len))).is_err() {
+        return .None
+    }
+    .Some(move out)
+}
+
+pub fn wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if data.len() == 0u64 { return true }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+pub fn rd_point(addr: u64) -> Option<U32Point> needs { port_guest_mem.GuestMemSys } {
+    let .Some(x) = rd_i32(addr) else { return .None }
+    let .Some(y) = rd_i32(addr + 4u64) else { return .None }
+    .Some(U32Point { x, y })
+}
+
+pub fn wr_point(addr: u64, pt: U32Point) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_i32(addr, pt.x) && wr_i32(addr + 4u64, pt.y)
+}
+
+pub fn rd_rect(addr: u64) -> Option<U32Rect> needs { port_guest_mem.GuestMemSys } {
+    let .Some(left) = rd_i32(addr) else { return .None }
+    let .Some(top) = rd_i32(addr + 4u64) else { return .None }
+    let .Some(right) = rd_i32(addr + 8u64) else { return .None }
+    let .Some(bottom) = rd_i32(addr + 12u64) else { return .None }
+    .Some(U32Rect { left, top, right, bottom })
+}
+
+pub fn wr_rect(addr: u64, r: U32Rect) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_i32(addr, r.left)
+        && wr_i32(addr + 4u64, r.top)
+        && wr_i32(addr + 8u64, r.right)
+        && wr_i32(addr + 12u64, r.bottom)
+}
+
+pub fn wr_msg(addr: u64, m: U32Msg) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u64(addr, m.hwnd)
+        && wr_u32(addr + 8u64, m.message)
+        && wr_u32(addr + 12u64, 0u32)
+        && wr_u64(addr + 16u64, m.wparam)
+        && wr_u64(addr + 24u64, m.lparam)
+        && wr_u32(addr + 32u64, m.time)
+        && wr_i32(addr + 36u64, m.pt.x)
+        && wr_i32(addr + 40u64, m.pt.y)
+        && wr_u32(addr + 44u64, m.l_private)
+}
+
+pub fn zero_bytes(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len { out.push(0u8) }
+    move out
+}
+
+pub fn prefix_utf8_bytes(text: str, cap: u64) -> u64 {
+    let n = if text.len() < cap { text.len() } else { cap }
+    text.floor_char_boundary(n)
+}
+
+pub fn clone_u16_vec(src: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+pub fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+pub fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(src[i]) }
+    move out
+}
+
+pub fn u16_vec_eq_ci(a: [u16], b: [u16]) -> bool {
+    cmp_u16_ci(a, b) == 0i32
+}
+
+// ---------------------------------------------------------------------------
+// Owned case-insensitive Win32 string atom table (`0xC000..=0xFFFF`)
+// ---------------------------------------------------------------------------
+
+pub struct AtomEntry {
+    pub units: Vec<u16>
+    pub refs: u32
+}
+
+pub struct AtomTable {
+    pub entries: Map<u16, AtomEntry>
+    pub next_atom: u32
+}
+
+pub fn AtomTable.new() -> AtomTable {
+    AtomTable { entries: Map.new(), next_atom: 0xC000u32 }
+}
+
+pub fn AtomTable.clear(mut tbl: AtomTable) {
+    tbl.entries.clear()
+    tbl.next_atom = 0xC000u32
+}
+
+pub fn AtomTable.find(tbl: AtomTable, units: [u16]) -> u16 {
+    if units.len() == 0u64 || units.len() > 255u64 { return 0u16 }
+    for k in tbl.entries.keys_view() {
+        if tbl.entries.get_view(k) is .Some(e) {
+            if u16_vec_eq_ci(e.units.view_of(), units) {
+                return k
+            }
+        }
+    }
+    0u16
+}
+
+pub fn AtomTable.add(mut tbl: AtomTable, units: [u16]) -> u16 {
+    if units.len() == 0u64 || units.len() > 255u64 { return 0u16 }
+    let existing = tbl.find(units)
+    if existing != 0u16 {
+        if move tbl.entries.remove(existing) is .Some(e) {
+            let next_refs = if e.refs < std.u32.MAX { e.refs + 1u32 } else { e.refs }
+            tbl.entries.insert(existing, AtomEntry { units: move e.units, refs: next_refs })
+        }
+        return existing
+    }
+    let tried: u32 = 0u32
+    while tried < 0x4000u32 {
+        let cand_u32 = tbl.next_atom
+        tbl.next_atom = if cand_u32 >= 0xFFFFu32 { 0xC000u32 } else { cand_u32 + 1u32 }
+        let cand = cand_u32.to_u16()
+        if !tbl.entries.contains(cand) {
+            tbl.entries.insert(cand, AtomEntry { units: clone_u16_vec(units), refs: 1u32 })
+            return cand
+        }
+        tried += 1u32
+    }
+    0u16
+}
+
+pub fn AtomTable.delete(mut tbl: AtomTable, atom: u16) -> u16 {
+    if atom < 0xC000u16 { return 0u16 }
+    let .Some(e) = (move tbl.entries.remove(atom)) else { return atom }
+    if e.refs > 1u32 {
+        tbl.entries.insert(atom, AtomEntry { units: move e.units, refs: e.refs - 1u32 })
+    }
+    0u16
+}
+
+pub fn AtomTable.get_name(tbl: AtomTable, atom: u16) -> Option<Vec<u16>> {
+    if atom == 0u16 { return .None }
+    if tbl.entries.get_view(atom) is .Some(e) {
+        return .Some(clone_u16_vec(e.units.view_of()))
+    }
+    .None
+}

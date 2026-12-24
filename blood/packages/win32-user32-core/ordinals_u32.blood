@@ -1,0 +1,703 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/{u_enum.rs,prefix406.rs,natural410.rs}
+// (replacing Wine 12.0-rc2 user32.spec `-noname` slots `#2518`, `#2523`-`#2527`,
+// `#2534`, and `#2555`). Copyright 1993-2026 the Wine project authors (spec
+// slot assignments); see THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Private ordinal-only `user32.dll` helpers owned by `win32_user32_core`:
+/// - `#2518` `RegisterNaturalInputHandler` (plus `natural_input_dispatch` and
+///   static PE32+ AMD64 `"DefaultInputHandler"` export verifier)
+/// - `#2523` `InternalGetWindow`
+/// - `#2524` `InternalEnumWindows`
+/// - `#2525` `InternalEnumChildWindows`
+/// - `#2526` `InternalEnumThreadWindows`
+/// - `#2527` `InternalEnumDesktopWindows`
+/// - `#2534` `InternalClipCursor`
+/// - `#2555` `GetPrefixCount` (exact retail live forward-overlap staging)
+namespace win32_user32_core
+
+// ---------------------------------------------------------------------------
+// `#2523`–`#2527`, `#2534` (`u_enum.rs`)
+// ---------------------------------------------------------------------------
+
+priv const GW_HWNDFIRST: u32 = 0u32
+priv const GW_HWNDLAST: u32 = 1u32
+priv const GW_HWNDNEXT: u32 = 2u32
+priv const GW_HWNDPREV: u32 = 3u32
+priv const GW_OWNER: u32 = 4u32
+priv const GW_CHILD: u32 = 5u32
+priv const GW_ENABLEDPOPUP: u32 = 6u32
+
+priv fn siblings_of(hwnd: u64, desk: u64) -> Vec<u64> needs { User32CoreHost } {
+    let .Some(w) = User32CoreHost.window_info(hwnd) else { return [] }
+    if w.message_only {
+        User32CoreHost.message_only_windows()
+    } else if w.parent != 0u64 && w.parent != desk {
+        User32CoreHost.children_of(w.parent)
+    } else {
+        User32CoreHost.top_level_windows()
+    }
+}
+
+priv fn desktop_descendants(desk: u64) -> Vec<u64> needs { User32CoreHost } {
+    let result: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let _ = seen.insert(desk)
+    let tops = User32CoreHost.top_level_windows()
+    let pending: Vec<u64> = []
+    let i = tops.len()
+    while i > 0u64 {
+        i -= 1u64
+        pending.push(tops[i])
+    }
+    while !pending.is_empty() {
+        let .Ok(h) = (try pending.pop()) else { break }
+        if seen.insert(h) {
+            result.push(h)
+            let kids = User32CoreHost.children_of(h)
+            let j = kids.len()
+            while j > 0u64 {
+                j -= 1u64
+                pending.push(kids[j])
+            }
+        }
+    }
+    move result
+}
+
+pub fn u32_ord_2523_internal_get_window(hwnd: u64, cmd: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let desk = User32CoreHost.desktop_hwnd()
+    if !desktop_handle_allowed(hwnd) { return 0u64 }
+    if hwnd != desk && !User32CoreHost.window_exists(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    if hwnd == desk {
+        if cmd == GW_CHILD {
+            let tops = User32CoreHost.top_level_windows()
+            return if tops.is_empty() { 0u64 } else { tops[0] }
+        }
+        return 0u64
+    }
+    match cmd {
+        GW_CHILD => {
+            let kids = User32CoreHost.children_of(hwnd)
+            if kids.is_empty() { 0u64 } else { kids[0] }
+        }
+        GW_OWNER => {
+            if User32CoreHost.window_info(hwnd) is .Some(w) { w.owner } else { 0u64 }
+        }
+        GW_ENABLEDPOPUP => User32CoreHost.enabled_popup_of(hwnd)
+        GW_HWNDFIRST => {
+            let s = siblings_of(hwnd, desk)
+            if s.is_empty() { 0u64 } else { s[0] }
+        }
+        GW_HWNDLAST => {
+            let s = siblings_of(hwnd, desk)
+            if s.is_empty() { 0u64 } else { s[s.len() - 1u64] }
+        }
+        GW_HWNDNEXT | GW_HWNDPREV => {
+            let s = siblings_of(hwnd, desk)
+            for i in 0u64..s.len() {
+                if s[i] == hwnd {
+                    if cmd == GW_HWNDNEXT {
+                        return if i + 1u64 < s.len() { s[i + 1u64] } else { 0u64 }
+                    } else {
+                        return if i > 0u64 { s[i - 1u64] } else { 0u64 }
+                    }
+                }
+            }
+            0u64
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_GW_COMMAND)
+            0u64
+        }
+    }
+}
+
+pub fn u32_ord_2524_internal_enum_windows(cb: u64, lparam: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if cb == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let handles = User32CoreHost.top_level_windows()
+    invoke_window_enum(handles.view_of(), cb, lparam, true)
+}
+
+pub fn u32_ord_2525_internal_enum_child_windows(parent: u64, cb: u64, lparam: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if parent == 0u64 {
+        return u32_ord_2524_internal_enum_windows(cb, lparam)
+    }
+    let desk = User32CoreHost.desktop_hwnd()
+    if parent == desk {
+        if !desktop_handle_allowed(parent) { return WIN32_FALSE }
+        if cb == 0u64 {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        let handles = desktop_descendants(desk)
+        return invoke_window_enum(handles.view_of(), cb, lparam, true)
+    }
+    if !User32CoreHost.window_exists(parent) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if cb == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let handles = User32CoreHost.descendants_of(parent)
+    invoke_window_enum(handles.view_of(), cb, lparam, true)
+}
+
+pub fn u32_ord_2526_internal_enum_thread_windows(tid: u32, cb: u64, lparam: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if cb == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let raw = User32CoreHost.top_level_windows()
+    let handles: Vec<u64> = []
+    for i in 0u64..raw.len() {
+        let h = raw[i]
+        if tid == 0u32 {
+            handles.push(h)
+        } else if User32CoreHost.window_info(h) is .Some(w) {
+            if w.tid == tid { handles.push(h) }
+        }
+    }
+    invoke_window_enum(handles.view_of(), cb, lparam, true)
+}
+
+pub fn u32_ord_2527_internal_enum_desktop_windows(hdesk: u64, cb: u64, lparam: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if hdesk != 0u64 {
+        let rc = User32CoreHost.desktop_has_windows(hdesk)
+        if rc < 0i32 {
+            set_last_error((-rc).cast_unsigned())
+            return WIN32_FALSE
+        }
+        if rc == 0i32 {
+            if cb == 0u64 {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            return WIN32_TRUE
+        }
+    }
+    u32_ord_2524_internal_enum_windows(cb, lparam)
+}
+
+pub fn u32_ord_2534_internal_clip_cursor(hwnd: u64, clip: i32, rect_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let info = User32CoreHost.window_info(hwnd)
+    let owner_pid: u32 = if info is .Some(w) {
+        // Retail `0x3b3b0` compares `GetCurrentThreadId()` against `pid` (non-fatal).
+        w.pid
+    } else {
+        0u32
+    }
+    if current_tid() != owner_pid {
+        set_last_error(ERROR_ACCESS_DENIED)
+    }
+    if clip == 0i32 && rect_va != 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+    }
+    if clip != 0i32 && rect_va == 0u64 {
+        if info is .Some(w) {
+            return bool_to_i32(User32CoreHost.clip_cursor_rect(w.outer))
+        }
+        return bool_to_i32(User32CoreHost.nt_user_lock_cursor(0u64))
+    }
+    bool_to_i32(User32CoreHost.nt_user_lock_cursor(rect_va))
+}
+
+// ---------------------------------------------------------------------------
+// `#2555` `GetPrefixCount` (`prefix406.rs`)
+// ---------------------------------------------------------------------------
+
+priv const CH_PREFIX: u16 = 0x0026u16
+priv const CH_ENGLISHPREFIX: u16 = 0x001Eu16
+priv const CH_KANJIPREFIX: u16 = 0x001Fu16
+priv const MAX_PREFIX_UNITS: u64 = 1u64 << 20u64
+
+@derive(Copy, Default, Eq)
+priv struct PrefixCursor {
+    pub base: u64 = 0u64
+    pub limit: u64 = 0u64
+    pub write: bool = false
+    pub checked_start: u64 = 0u64
+    pub checked_end: u64 = 0u64
+}
+
+priv fn cursor_new(ptr: u64, write: bool) -> PrefixCursor needs { User32CoreHost } {
+    let limit = if ptr > 0xFFFFu64 { User32CoreHost.heap_alloc_size(ptr) ?? std.u64.MAX } else { 0u64 }
+    PrefixCursor { base: ptr, limit, write, checked_start: 0u64, checked_end: 0u64 }
+}
+
+priv fn cursor_ensure(mut c: PrefixCursor, byte_off: u64, len: u64) -> bool needs { User32CoreHost } {
+    if c.base <= 0xFFFFu64 { return false }
+    let .Some(total) = checked_add64(byte_off, len) else { return false }
+    if total > c.limit { return false }
+    let .Some(addr) = checked_add64(c.base, byte_off) else { return false }
+    let .Some(end) = checked_add64(addr, len) else { return false }
+    if end > std.i64.MAX.cast_unsigned() { return false }
+    if addr >= c.checked_start && end <= c.checked_end { return true }
+    let page_rem = 4096u64 - (addr & 4095u64)
+    let max_rem = c.limit - byte_off
+    let s1 = if page_rem < max_rem { page_rem } else { max_rem }
+    let span = if s1 > len { s1 } else { len }
+    if span > len {
+        if checked_add64(addr, span) is .Some(span_end) {
+            if span_end <= std.i64.MAX.cast_unsigned() && User32CoreHost.probe_guest_buffer(addr, span, c.write) {
+                c.checked_start = addr
+                c.checked_end = span_end
+                return true
+            }
+        }
+    }
+    if User32CoreHost.probe_guest_buffer(addr, len, c.write) {
+        c.checked_start = addr
+        c.checked_end = end
+        true
+    } else {
+        false
+    }
+}
+
+priv fn cursor_read_u16(mut c: PrefixCursor, byte_off: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !cursor_ensure(mut c, byte_off, 2u64) { return .None }
+    rd_u16(c.base + byte_off)
+}
+
+priv fn cursor_read_u8(mut c: PrefixCursor, byte_off: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !cursor_ensure(mut c, byte_off, 1u64) { return .None }
+    rd_u8(c.base + byte_off)
+}
+
+priv fn prefix_read_src_u16(mut src: PrefixCursor, src_off: u64, dst_base: u64, staged: [u8]) -> Option<u16> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if dst_base == 0u64 || staged.len() == 0u64 || dst_base <= src.base {
+        return cursor_read_u16(mut src, src_off)
+    }
+    let .Some(total) = checked_add64(src_off, 2u64) else { return .None }
+    if total > src.limit { return .None }
+    let .Some(addr) = checked_add64(src.base, src_off) else { return .None }
+    let .Some(end) = checked_add64(addr, 2u64) else { return .None }
+    if addr <= 0xFFFFu64 || end > std.i64.MAX.cast_unsigned() { return .None }
+    let .Some(staged_end) = checked_add64(dst_base, staged.len()) else { return .None }
+    if end <= dst_base || addr >= staged_end {
+        return cursor_read_u16(mut src, src_off)
+    }
+    let b0: u8 = if addr >= dst_base && addr < staged_end {
+        staged[addr - dst_base]
+    } else {
+        let .Some(v) = cursor_read_u8(mut src, src_off) else { return .None }
+        v
+    }
+    let a1 = addr + 1u64
+    let b1: u8 = if a1 >= dst_base && a1 < staged_end {
+        staged[a1 - dst_base]
+    } else {
+        let .Some(v) = cursor_read_u8(mut src, src_off + 1u64) else { return .None }
+        v
+    }
+    .Some(b0.to_u16() | (b1.to_u16() << 8u16))
+}
+
+priv fn prefix_stage_u16(mut dst: PrefixCursor, mut staged: Vec<u8>, unit: u16) -> bool needs { User32CoreHost } {
+    if !cursor_ensure(mut dst, staged.len(), 2u64) { return false }
+    staged.push((unit & 0xFFu16).to_u8())
+    staged.push(((unit >> 8u16) & 0xFFu16).to_u8())
+    true
+}
+
+priv fn prefix_pack(mnemonic_pos: i32, prefix_count: u32) -> i32 {
+    (((prefix_count & 0xFFFFu32) << 16u32) | (mnemonic_pos.cast_unsigned() & 0xFFFFu32)).cast_signed()
+}
+
+pub fn u32_ord_2555_get_prefix_count(lpstr_va: u64, cb: i32, copy_va: u64, charcopy: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let has_copy = copy_va != 0u64
+    let dst = if has_copy { cursor_new(copy_va, true) } else { PrefixCursor {} }
+    let count: u32 = 0u32
+    let chpos: u32 = 0u32
+    let mnemonic_pos: i32 = -1i32
+    let staged: Vec<u8> = []
+
+    if cb > 0i32 {
+        let src = cursor_new(lpstr_va, false)
+        let remaining = cb
+        let copy_rem = if has_copy { charcopy } else { cb }
+        let src_off: u64 = 0u64
+        let steps: u64 = 0u64
+        loop {
+            if steps >= MAX_PREFIX_UNITS {
+                set_last_error(ERROR_INVALID_PARAMETER)
+                return 0i32
+            }
+            steps += 1u64
+            let .Some(ch) = prefix_read_src_u16(mut src, src_off, copy_va, staged.view_of()) else {
+                set_last_error(ERROR_NOACCESS)
+                return 0i32
+            }
+            remaining = wrap_sub_i32(remaining, 1i32)
+            if ch == 0u16 { break }
+            let old_copy_rem = copy_rem
+            copy_rem = wrap_sub_i32(copy_rem, 1i32)
+            if old_copy_rem <= 0i32 { break }
+            let .Some(next_off) = checked_add64(src_off, 2u64) else {
+                set_last_error(ERROR_NOACCESS)
+                return 0i32
+            }
+            src_off = next_off
+            if ch == CH_PREFIX {
+                count = wrap_add_u32(count, 1u32)
+                let .Some(next_ch) = prefix_read_src_u16(mut src, src_off, copy_va, staged.view_of()) else {
+                    set_last_error(ERROR_NOACCESS)
+                    return 0i32
+                }
+                if next_ch == CH_PREFIX {
+                    if has_copy && !prefix_stage_u16(mut dst, mut staged, CH_PREFIX) {
+                        set_last_error(ERROR_NOACCESS)
+                        return 0i32
+                    }
+                    remaining = wrap_sub_i32(remaining, 1i32)
+                    let .Some(after_amp) = checked_add64(src_off, 2u64) else {
+                        set_last_error(ERROR_NOACCESS)
+                        return 0i32
+                    }
+                    src_off = after_amp
+                    chpos = wrap_add_u32(chpos, 1u32)
+                } else {
+                    mnemonic_pos = chpos.cast_signed()
+                }
+            } else if ch == CH_ENGLISHPREFIX {
+                count = wrap_add_u32(count, 1u32)
+                mnemonic_pos = chpos.cast_signed()
+            } else if ch == CH_KANJIPREFIX {
+                count = wrap_add_u32(count, 1u32)
+                if remaining == 0i32 { break }
+                count = wrap_add_u32(count, 1u32)
+                let .Some(after_skip) = checked_add64(src_off, 2u64) else {
+                    set_last_error(ERROR_NOACCESS)
+                    return 0i32
+                }
+                src_off = after_skip
+                remaining = wrap_sub_i32(remaining, 1i32)
+            } else {
+                chpos = wrap_add_u32(chpos, 1u32)
+                if has_copy && !prefix_stage_u16(mut dst, mut staged, ch) {
+                    set_last_error(ERROR_NOACCESS)
+                    return 0i32
+                }
+            }
+            if remaining <= 0i32 { break }
+        }
+    }
+    if has_copy {
+        if !prefix_stage_u16(mut dst, mut staged, 0u16) {
+            set_last_error(ERROR_NOACCESS)
+            return 0i32
+        }
+        if !wr_bytes(copy_va, staged.view_of()) {
+            set_last_error(ERROR_NOACCESS)
+            return 0i32
+        }
+    }
+    prefix_pack(mnemonic_pos, count)
+}
+
+// ---------------------------------------------------------------------------
+// `#2518` `RegisterNaturalInputHandler` (`natural410.rs`)
+// ---------------------------------------------------------------------------
+
+priv const NAT_UNLOADED: u32 = 0u32
+priv const NAT_LOADING: u32 = 1u32
+priv const NAT_LOADED: u32 = 2u32
+priv const NAT_MISS: u32 = 3u32
+priv const NAT_MAX_REENTRY: u32 = 8u32
+priv const NAT_MAX_PATH: u64 = 260u64
+priv const NAT_MAX_SECTIONS: u64 = 96u64
+priv const NAT_MAX_EXPORTS: u32 = 65536u32
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+priv const IMAGE_FILE_DLL: u16 = 0x2000u16
+priv const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000u32
+
+priv fn is_reserved_dos_stem(stem: str) -> bool {
+    let dot_idx = stem.len()
+    for i in 0u64..stem.len() {
+        if stem.byte(i) == 46u8 {
+            dot_idx = i
+            break
+        }
+    }
+    let end = dot_idx
+    while end > 0u64 && stem.byte(end - 1u64) == 32u8 { end -= 1u64 }
+    let base = stem[0u64..end].clone()
+    if ascii_eq_ignore_case(base, "CON") || ascii_eq_ignore_case(base, "PRN")
+        || ascii_eq_ignore_case(base, "AUX") || ascii_eq_ignore_case(base, "NUL")
+    {
+        return true
+    }
+    if base.len() == 4u64 {
+        let p = base[0u64..3u64].clone()
+        let d = base.byte(3u64)
+        if (ascii_eq_ignore_case(p, "COM") || ascii_eq_ignore_case(p, "LPT")) && d >= 49u8 && d <= 57u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate that `name` is a plain `.dll` filename suitable for `System32` lookup.
+pub fn is_valid_natural_input_dll_name(name: str) -> bool {
+    if name.len() <= 4u64 || name.len() > NAT_MAX_PATH { return false }
+    if name.byte(0u64) == 32u8 || name.byte(name.len() - 1u64) == 32u8 { return false }
+    if name.byte(0u64) == 46u8 { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return false }
+        match b {
+            92u8 | 47u8 | 58u8 | 42u8 | 63u8 | 34u8 | 60u8 | 62u8 | 124u8 => { return false }
+            _ => {}
+        }
+    }
+    if !ascii_ends_with_ignore_case(name, ".dll") { return false }
+    let stem = name[0u64..(name.len() - 4u64)].clone()
+    if stem.is_empty() { return false }
+    let last = stem.byte(stem.len() - 1u64)
+    if last == 32u8 || last == 46u8 { return false }
+    if is_reserved_dos_stem(stem) { return false }
+    if ascii_eq_ignore_case(name, "user32.dll") { return false }
+    true
+}
+
+priv fn pe_rva_to_off(bytes: [u8], sec_off: u64, n_sec: u64, rva: u32, len: u32, img_size: u32) -> Option<(u64, u32)> {
+    let .Some(end_rva) = checked_add32(rva, len) else { return .None }
+    if end_rva > img_size { return .None }
+    for i in 0u64..n_sec {
+        let sh = sec_off + i * 40u64
+        let .Some(vsize) = load_u32_le_opt(bytes, sh + 8u64) else { return .None }
+        let .Some(vrva) = load_u32_le_opt(bytes, sh + 12u64) else { return .None }
+        let .Some(rsize) = load_u32_le_opt(bytes, sh + 16u64) else { return .None }
+        let .Some(rptr) = load_u32_le_opt(bytes, sh + 20u64) else { return .None }
+        let .Some(chars) = load_u32_le_opt(bytes, sh + 36u64) else { return .None }
+        let mem = if vsize == 0u32 { rsize } else { vsize }
+        let span = if rsize < mem { rsize } else { mem }
+        let .Some(sec_end) = checked_add32(vrva, span) else { continue }
+        if rva >= vrva && end_rva <= sec_end {
+            let delta = (rva - vrva).to_u64()
+            let .Some(foff) = checked_add64(rptr.to_u64(), delta) else { return .None }
+            let .Some(fend) = checked_add64(foff, len.to_u64()) else { return .None }
+            if fend <= bytes.len() { return .Some((foff, chars)) }
+        }
+    }
+    .None
+}
+
+priv fn pe_read_cstr_at(bytes: [u8], foff: u64, max_len: u64) -> Option<str> {
+    let end = foff
+    let lim = if bytes.len() < foff + max_len { bytes.len() } else { foff + max_len }
+    let found = false
+    while end < lim {
+        if bytes[end] == 0u8 {
+            found = true
+            break
+        }
+        end += 1u64
+    }
+    if !found { return .None }
+    let out = std.bytes.Bytes.with_capacity(end - foff)
+    for i in foff..end { out.push_byte(bytes[i]) }
+    (try out.to_str()).ok()
+}
+
+/// Static PE32+ AMD64 verification for candidate `NaturalInputHandler` DLLs.
+/// Returns `Ok(rva)` for a unique direct executable `"DefaultInputHandler"` export.
+pub fn inspect_natural_handler_pe(bytes: [u8]) -> Result<u32, u32> {
+    let .Some(mz) = load_u16_le_opt(bytes, 0u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if mz != 0x5A4Du16 { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(pe_off32) = load_u32_le_opt(bytes, 0x3Cu64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let pe_off = pe_off32.to_u64()
+    let .Some(sig) = load_u32_le_opt(bytes, pe_off) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if sig != 0x0000_4550u32 { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(machine) = load_u16_le_opt(bytes, pe_off + 4u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(n_sec16) = load_u16_le_opt(bytes, pe_off + 6u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(opt_sz) = load_u16_le_opt(bytes, pe_off + 20u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(chars) = load_u16_le_opt(bytes, pe_off + 22u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let n_sec = n_sec16.to_u64()
+    if machine != IMAGE_FILE_MACHINE_AMD64 || (chars & IMAGE_FILE_DLL) == 0u16 || n_sec == 0u64 || n_sec > NAT_MAX_SECTIONS || opt_sz < 120u16 {
+        return .Err(ERROR_BAD_EXE_FORMAT)
+    }
+    let opt_off = pe_off + 24u64
+    let .Some(magic) = load_u16_le_opt(bytes, opt_off) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if magic != 0x020Bu16 { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(img_size) = load_u32_le_opt(bytes, opt_off + 56u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(n_dirs) = load_u32_le_opt(bytes, opt_off + 108u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if n_dirs == 0u32 { return .Err(ERROR_PROC_NOT_FOUND) }
+    let .Some(dir_rva) = load_u32_le_opt(bytes, opt_off + 112u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(dir_size) = load_u32_le_opt(bytes, opt_off + 116u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if dir_rva == 0u32 { return .Err(ERROR_PROC_NOT_FOUND) }
+    if dir_size < 40u32 { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(dir_end) = checked_add32(dir_rva, dir_size) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let sec_off = opt_off + opt_sz.to_u64()
+    let .Some((dir_foff, _)) = pe_rva_to_off(bytes, sec_off, n_sec, dir_rva, dir_size, img_size) else {
+        return .Err(ERROR_BAD_EXE_FORMAT)
+    }
+    let .Some(dll_name_rva) = load_u32_le_opt(bytes, dir_foff + 12u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if dll_name_rva != 0u32 {
+        let .Some((dn_off, _)) = pe_rva_to_off(bytes, sec_off, n_sec, dll_name_rva, 1u32, img_size) else {
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        let .Some(dn) = pe_read_cstr_at(bytes, dn_off, 256u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        if pe_rva_to_off(bytes, sec_off, n_sec, dll_name_rva, low_u32(dn.len()) + 1u32, img_size).is_none() {
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        if ascii_eq_ignore_case(dn, "user32.dll") { return .Err(ERROR_BAD_EXE_FORMAT) }
+    }
+    let .Some(n_funcs) = load_u32_le_opt(bytes, dir_foff + 20u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(n_names) = load_u32_le_opt(bytes, dir_foff + 24u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if n_funcs > NAT_MAX_EXPORTS || n_names > NAT_MAX_EXPORTS { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if n_funcs == 0u32 || n_names == 0u32 { return .Err(ERROR_PROC_NOT_FOUND) }
+    let .Some(funcs_rva) = load_u32_le_opt(bytes, dir_foff + 28u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(names_rva) = load_u32_le_opt(bytes, dir_foff + 32u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(ords_rva) = load_u32_le_opt(bytes, dir_foff + 36u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(fb) = checked_mul32(n_funcs, 4u32) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(nb) = checked_mul32(n_names, 4u32) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(ob) = checked_mul32(n_names, 2u32) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some((funcs_off, _)) = pe_rva_to_off(bytes, sec_off, n_sec, funcs_rva, fb, img_size) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some((names_off, _)) = pe_rva_to_off(bytes, sec_off, n_sec, names_rva, nb, img_size) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some((ords_off, _)) = pe_rva_to_off(bytes, sec_off, n_sec, ords_rva, ob, img_size) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let found: Option<u32> = .None
+    for i in 0u64..n_names.to_u64() {
+        let .Some(ord_idx16) = load_u16_le_opt(bytes, ords_off + i * 2u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let ord_idx = ord_idx16.to_u32()
+        if ord_idx >= n_funcs { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Some(nrva) = load_u32_le_opt(bytes, names_off + i * 4u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Some((noff, _)) = pe_rva_to_off(bytes, sec_off, n_sec, nrva, 1u32, img_size) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Some(ename) = pe_read_cstr_at(bytes, noff, 256u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        if pe_rva_to_off(bytes, sec_off, n_sec, nrva, low_u32(ename.len()) + 1u32, img_size).is_none() {
+            return .Err(ERROR_BAD_EXE_FORMAT)
+        }
+        if ename != "DefaultInputHandler" { continue }
+        if found.is_some() { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Some(frva) = load_u32_le_opt(bytes, funcs_off + ord_idx.to_u64() * 4u64) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        if frva == 0u32 || (frva >= dir_rva && frva < dir_end) { return .Err(ERROR_PROC_NOT_FOUND) }
+        let .Some((_, fchars)) = pe_rva_to_off(bytes, sec_off, n_sec, frva, 1u32, img_size) else {
+            return .Err(ERROR_PROC_NOT_FOUND)
+        }
+        if (fchars & IMAGE_SCN_MEM_EXECUTE) == 0u32 { return .Err(ERROR_PROC_NOT_FOUND) }
+        found = .Some(frva)
+    }
+    match found {
+        .Some(rva) => .Ok(rva)
+        .None => .Err(ERROR_PROC_NOT_FOUND)
+    }
+}
+
+priv fn natural_handler_valid(h: HostNaturalHandler) -> bool needs { User32CoreHost } {
+    if h.proc_va == 0u64 || h.hmod == 0u64 || (h.hmod & 3u64) != 0u64 { return false }
+    if checked_add64(h.hmod, h.rva.to_u64()) != .Some(h.proc_va) { return false }
+    User32CoreHost.is_natural_input_handler_live(h) && User32CoreHost.is_valid_callback(h.proc_va)
+}
+
+priv fn clone_natural_handler(h: view HostNaturalHandler) -> HostNaturalHandler {
+    HostNaturalHandler {
+        hmod: h.hmod
+        proc_va: h.proc_va
+        rva: h.rva
+        dev: h.dev
+        ino: h.ino
+        win_path: h.win_path.clone()
+    }
+}
+
+priv fn natural_ensure_loaded(mut state: User32CoreState) -> Option<HostNaturalHandler> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if state.natural_state == NAT_LOADED {
+        if state.natural_handler is .Some(h) { return .Some(clone_natural_handler(h)) }
+        return .None
+    }
+    if state.natural_state == NAT_LOADING || state.natural_state == NAT_MISS {
+        return .None
+    }
+    state.natural_state = NAT_LOADING
+    let saved_err = get_last_error()
+    let loaded = User32CoreHost.load_natural_input_handler()
+    set_last_error(saved_err)
+    if loaded is .Some(h) {
+        if natural_handler_valid(clone_natural_handler(h)) {
+            let ret = clone_natural_handler(h)
+            state.natural_handler = .Some(move h)
+            state.natural_state = NAT_LOADED
+            return .Some(move ret)
+        }
+    }
+    state.natural_handler = .None
+    state.natural_state = NAT_MISS
+    .None
+}
+
+pub fn u32_ord_2518_register_natural_input_handler(mut state: User32CoreState) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(h) = natural_ensure_loaded(mut state) else { return WIN32_FALSE }
+    bool_to_i32(natural_handler_valid(h))
+}
+
+priv fn natural_invoke(mut state: User32CoreState, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    let depth = state.natural_depth.lookup(tid) ?? 0u32
+    if depth >= NAT_MAX_REENTRY { return 0u64 }
+    state.natural_depth.insert(tid, depth + 1u32)
+    let out: u64 = 0u64
+    if natural_ensure_loaded(mut state) is .Some(h) {
+        let pv = h.proc_va
+        if natural_handler_valid(h) {
+            out = User32CoreHost.call_guest8(pv, hwnd, msg.to_u64(), wp, lp, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+        }
+    }
+    if depth == 0u32 {
+        let _ = state.natural_depth.remove(tid)
+    } else {
+        state.natural_depth.insert(tid, depth)
+    }
+    out
+}
+
+/// `DefWindowProc` integration entry point for `WM_GESTURE` and pointer/0x02CD.
+pub fn natural_input_dispatch(mut state: User32CoreState, hwnd: u64, msg: u32, wp: u64, lp: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if msg == WM_GESTURE {
+        if User32CoreHost.window_info(hwnd) is .Some(w) {
+            let desk = User32CoreHost.desktop_hwnd()
+            if (w.style & (WS_CHILD | WS_POPUP)) == WS_CHILD && w.parent != 0u64 && w.parent != hwnd && w.parent != desk {
+                if User32CoreHost.window_info(w.parent) is .Some(pw) {
+                    if pw.tid == current_tid() {
+                        let tid = current_tid()
+                        let depth = state.natural_depth.lookup(tid) ?? 0u32
+                        if depth >= NAT_MAX_REENTRY { return .Some(0u64) }
+                        state.natural_depth.insert(tid, depth + 1u32)
+                        let r = send_timeout_internal(mut state, w.parent, WM_GESTURE, wp, lp, 0u32, INFINITE_MS) ?? 0u64
+                        if depth == 0u32 { let _ = state.natural_depth.remove(tid) } else { state.natural_depth.insert(tid, depth) }
+                        return .Some(r)
+                    }
+                }
+            }
+        }
+        let res = natural_invoke(mut state, hwnd, WM_GESTURE, wp, lp)
+        if lp != 0u64 {
+            let saved = get_last_error()
+            if !User32CoreHost.close_gesture_info_handle(lp) { set_last_error(saved) }
+        }
+        return .Some(res)
+    }
+    match msg {
+        0x023Bu32 | 0x023Cu32 | 0x0241u32 | 0x0242u32 | 0x0243u32
+        | 0x0245u32 | 0x0246u32 | 0x0247u32 | 0x024Cu32 => {
+            if low_u16(wp) != 1u16 {
+                let _ = natural_invoke(mut state, hwnd, msg, wp, lp)
+            }
+            .Some(0u64)
+        }
+        0x024Eu32 | 0x024Fu32 => .Some(0u64)
+        0x02CDu32 => {
+            let _ = natural_invoke(mut state, hwnd, msg, wp, lp)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}

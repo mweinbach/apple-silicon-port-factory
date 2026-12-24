@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/{mod.rs,guest.rs} and Wine 12.0-rc2
+// dlls/{user32,win32u}/. Copyright 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned root state (`User32CoreState`), idempotent `.destroy()`, standalone
+/// guest memory/atom fallback helpers, TEB-backed `LastError` & `tid` accessors,
+/// and guest string/buffer validation helpers for `win32_user32_core`.
+namespace win32_user32_core
+
+priv const SCRATCH_PAGE_BYTES: u64 = 4096u64
+priv const VM_PAGE_BYTES: u64 = 4096u64
+priv const TEB_CLIENT_ID_TID_OFF: u64 = 0x48u64
+
+/// Guest RW allocation managed directly by `User32CoreState` when the host
+/// has not wired `kernel32`'s `GlobalAlloc` table (`has_global_heap() == false`).
+@derive(Copy, Default, Eq)
+pub struct OwnedGlobalBlock {
+    pub va: u64 = 0u64
+    pub size: u64 = 0u64
+    pub mapped: u64 = 0u64
+    pub locks: u32 = 0u32
+}
+
+/// All mutable state owned by `win32_user32_core`. Zero process-global or new
+/// TLS slots; every guest VM mapping is released idempotently by `.destroy()`.
+pub struct User32CoreState {
+    // Window side-tables (keyed by opaque `HWND`)
+    pub props: Map<u64, Vec<WindowProp>>
+    pub help_ids: Map<u64, u32>
+    pub close_pending: Set<u64>
+    pub flash_serials: Map<u64, u64>
+    pub flash_timers: Map<u64, FlashTimer>
+    pub flash_nc_active: Map<u64, bool>
+    pub layers: Map<u64, WindowLayer>
+    pub placement_overrides: Map<u64, PlacementOverride>
+    pub window_filter_disabled: bool
+
+    // Per-thread mouse tracking & message-queue side-tables (keyed by `tid`)
+    pub tracking_active: Map<u32, TrackRequest>
+    pub tracking_last_move: Map<u32, TrackSample>
+    pub threads: Map<u32, ThreadMsgState>
+    pub idle_reached: bool
+    pub next_timer_id: u64
+
+    // DDE & DDEML state
+    pub dde_qos_prefs: Map<u64, DdeQuality>
+    pub dde_qos_pending: Map<str, DdeOffer>
+    pub dde_qos_active: Map<str, DdeBoundQos>
+    pub dde_next_inst: u32
+    pub dde_instances: Map<u32, DdeInstance>
+    pub dde_data: Map<u64, DdeData>
+    pub dde_next_token: u32
+    pub dde_services: Vec<DdeService>
+    pub dde_endpoints: Map<u64, DdeEndpoint>
+    pub dde_lists: Map<u64, DdeConvList>
+    pub dde_next_txn: u32
+    pub dde_txns: Map<u32, DdePendingTxn>
+    pub dde_sync_tids: Set<u32>
+
+    // Natural input handler cache (`#2518`)
+    /// `0` = Unloaded, `1` = Loading, `2` = Loaded, `3` = Miss.
+    pub natural_state: u32
+    pub natural_handler: Option<HostNaturalHandler>
+    pub natural_depth: Map<u32, u32>
+
+    // Standalone owned atom tables & guest VM fallback heap
+    pub local_atoms: AtomTable
+    pub global_atoms: AtomTable
+    pub owned_globals: Map<u64, OwnedGlobalBlock>
+    pub scratch_va: u64
+    pub scratch_len: u64
+    pub destroyed: bool
+}
+
+/// Construct a fresh, empty `User32CoreState` without allocating guest VM pages.
+pub fn User32CoreState.new() -> User32CoreState {
+    User32CoreState {
+        props: Map.new()
+        help_ids: Map.new()
+        close_pending: Set.new()
+        flash_serials: Map.new()
+        flash_timers: Map.new()
+        flash_nc_active: Map.new()
+        layers: Map.new()
+        placement_overrides: Map.new()
+        window_filter_disabled: false
+        tracking_active: Map.new()
+        tracking_last_move: Map.new()
+        threads: Map.new()
+        idle_reached: false
+        next_timer_id: 1u64
+        dde_qos_prefs: Map.new()
+        dde_qos_pending: Map.new()
+        dde_qos_active: Map.new()
+        dde_next_inst: 0u32
+        dde_instances: Map.new()
+        dde_data: Map.new()
+        dde_next_token: 0u32
+        dde_services: []
+        dde_endpoints: Map.new()
+        dde_lists: Map.new()
+        dde_next_txn: 0u32
+        dde_txns: Map.new()
+        dde_sync_tids: Set.new()
+        natural_state: 0u32
+        natural_handler: .None
+        natural_depth: Map.new()
+        local_atoms: AtomTable.new()
+        global_atoms: AtomTable.new()
+        owned_globals: Map.new()
+        scratch_va: 0u64
+        scratch_len: 0u64
+        destroyed: false
+    }
+}
+
+/// Convenience constructor alias for `User32CoreState.new()`.
+pub fn new() -> User32CoreState {
+    User32CoreState.new()
+}
+
+/// Idempotently release all guest VM mappings and clear all owned tables.
+pub fn User32CoreState.destroy(mut state: User32CoreState) needs { port_guest_mem.GuestMemSys } {
+    if state.scratch_va != 0u64 && state.scratch_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.scratch_va, state.scratch_len)).is_ok()
+        state.scratch_va = 0u64
+        state.scratch_len = 0u64
+    }
+    let gkeys: Vec<u64> = []
+    for k in state.owned_globals.keys_view() { gkeys.push(k) }
+    for i in 0u64..gkeys.len() {
+        let k = gkeys[i]
+        if state.owned_globals.remove(k) is .Some(blk) {
+            if blk.va != 0u64 && blk.mapped != 0u64 {
+                let _ = (try port_guest_mem.vm_free(blk.va, blk.mapped)).is_ok()
+            }
+        }
+    }
+    state.props.clear()
+    state.help_ids.clear()
+    state.close_pending.clear()
+    state.flash_serials.clear()
+    state.flash_timers.clear()
+    state.flash_nc_active.clear()
+    state.layers.clear()
+    state.placement_overrides.clear()
+    state.window_filter_disabled = false
+    state.tracking_active.clear()
+    state.tracking_last_move.clear()
+    state.threads.clear()
+    state.idle_reached = false
+    state.next_timer_id = 1u64
+    state.dde_qos_prefs.clear()
+    state.dde_qos_pending.clear()
+    state.dde_qos_active.clear()
+    state.dde_next_inst = 0u32
+    state.dde_instances.clear()
+    state.dde_data.clear()
+    state.dde_next_token = 0u32
+    state.dde_services.clear()
+    state.dde_endpoints.clear()
+    state.dde_lists.clear()
+    state.dde_next_txn = 0u32
+    state.dde_txns.clear()
+    state.dde_sync_tids.clear()
+    state.natural_state = 0u32
+    state.natural_handler = .None
+    state.natural_depth.clear()
+    state.local_atoms.clear()
+    state.global_atoms.clear()
+    state.destroyed = true
+}
+
+/// Return global `DataPtr` exports (`[]`; `user32.dll` has zero data exports).
+pub fn data_exports(_state: User32CoreState) -> Vec<User32CoreDataExport> {
+    []
+}
+
+/// Clean up all per-window side-table entries when `hwnd` is destroyed.
+pub fn on_window_destroyed(mut state: User32CoreState, hwnd: u64) needs { User32CoreHost } {
+    if state.destroyed || hwnd == 0u64 { return }
+    forget_window_props(mut state, hwnd)
+    let _ = state.help_ids.remove(hwnd)
+    let _ = state.close_pending.remove(hwnd)
+    let _ = state.flash_serials.remove(hwnd)
+    let _ = state.flash_timers.remove(hwnd)
+    let _ = state.flash_nc_active.remove(hwnd)
+    let _ = state.layers.remove(hwnd)
+    let _ = state.placement_overrides.remove(hwnd)
+    dde_qos_forget(mut state, hwnd)
+    tracking_forget_hwnd(mut state, hwnd)
+}
+
+/// Clean up all per-thread side-table entries when `tid` exits.
+pub fn on_thread_exit(mut state: User32CoreState, tid: u32) {
+    if state.destroyed || tid == 0u32 { return }
+    let _ = state.threads.remove(tid)
+    let _ = state.tracking_active.remove(tid)
+    let _ = state.tracking_last_move.remove(tid)
+    let _ = state.dde_sync_tids.remove(tid)
+    let _ = state.natural_depth.remove(tid)
+}
+
+// ---------------------------------------------------------------------------
+// LastError, thread ID, and lazy guest scratch page
+// ---------------------------------------------------------------------------
+
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if User32CoreHost.is_main_thread() { return }
+    win32_rt_base.tls_set_last_error(code)
+}
+
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+pub fn current_tid() -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let h = User32CoreHost.current_thread_id()
+    if h != 0u32 { return h }
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        let tid = rd_u32(teb + TEB_CLIENT_ID_TID_OFF) ?? 0u32
+        if tid != 0u32 { return tid }
+    }
+    1u32
+}
+
+pub fn ensure_scratch_page(mut state: User32CoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.scratch_va != 0u64 { return state.scratch_va }
+    let va = (try port_guest_mem.vm_alloc(0u64, SCRATCH_PAGE_BYTES, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if va != 0u64 {
+        let _ = (try port_guest_mem.zero(va, SCRATCH_PAGE_BYTES)).is_ok()
+        state.scratch_va = va
+        state.scratch_len = SCRATCH_PAGE_BYTES
+    }
+    va
+}
+
+// ---------------------------------------------------------------------------
+// Guest buffer and string validation (mirrors `user32/guest.rs`)
+// ---------------------------------------------------------------------------
+
+pub fn guest_valid(addr: u64, size: u64, write: bool) -> bool needs { User32CoreHost } {
+    if addr <= 0xFFFFu64 { return false }
+    if size == 0u64 { return User32CoreHost.probe_guest_buffer(addr, 0u64, write) }
+    let .Some(_) = checked_add64(addr, size) else { return false }
+    if !User32CoreHost.probe_guest_buffer(addr, size, write) { return false }
+    if User32CoreHost.heap_alloc_size(addr) is .Some(limit) {
+        if size > limit { return false }
+    }
+    true
+}
+
+pub fn guest_buffer_err(addr: u64, elem_size: u64, count: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(bytes) = checked_mul64(elem_size, count) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return false
+    }
+    if bytes == 0u64 { return true }
+    if !guest_valid(addr, bytes, write) {
+        set_last_error(ERROR_NOACCESS)
+        return false
+    }
+    true
+}
+
+pub fn guest_read_units(addr: u64, ansi: bool, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if addr <= 0xFFFFu64 { return .None }
+    let width: u64 = if ansi { 1u64 } else { 2u64 }
+    let limit = User32CoreHost.heap_alloc_size(addr) ?? std.u64.MAX
+    let checked = addr
+    let units: Vec<u16> = []
+    for i in 0u64..max_units {
+        let .Some(off) = checked_mul64(i, width) else { return .None }
+        let .Some(off_end) = checked_add64(off, width) else { return .None }
+        if off_end > limit { return .None }
+        let .Some(cur) = checked_add64(addr, off) else { return .None }
+        let .Some(end) = checked_add64(cur, width) else { return .None }
+        if end > checked {
+            let page_rem = 4096u64 - (cur & 4095u64)
+            let span1 = if page_rem > width { page_rem } else { width }
+            let lim_rem = limit - off
+            let span = if span1 < lim_rem { span1 } else { lim_rem }
+            let .Some(span_end) = checked_add64(cur, span) else { return .None }
+            if !User32CoreHost.probe_guest_buffer(cur, span, false) {
+                if !User32CoreHost.probe_guest_buffer(cur, width, false) { return .None }
+                checked = end
+            } else {
+                checked = span_end
+            }
+        }
+        let u: u16 = if ansi {
+            let .Some(b) = rd_u8(cur) else { return .None }
+            b.to_u16()
+        } else {
+            let .Some(w) = rd_u16(cur) else { return .None }
+            w
+        }
+        if u == 0u16 { return .Some(move units) }
+        units.push(u)
+    }
+    .None
+}
+
+pub fn guest_read_text(addr: u64, ansi: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(units) = guest_read_units(addr, ansi, max_units) else { return .None }
+    if ansi {
+        let raw: Vec<u8> = Vec.with_capacity(units.len())
+        for i in 0u64..units.len() { raw.push(units[i].to_u8()) }
+        return .Some((try std.text.from_utf8_slice(raw.view_of())).ok() ?? u16_units_to_str_lossy(units.view_of()))
+    }
+    u16_units_to_str_strict(units.view_of())
+}
+
+pub fn guest_write_name(name: str, out_va: u64, cap: u64, wide: bool) -> (u64, bool) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if cap == 0u64 { return (0u64, false) }
+    if wide {
+        let units = str_to_u16_units(name)
+        let n = if units.len() < cap - 1u64 { units.len() } else { cap - 1u64 }
+        let truncated = n < units.len()
+        if !guest_buffer_err(out_va, 2u64, n + 1u64, true) { return (0u64, false) }
+        for i in 0u64..n {
+            let _ = wr_u16(out_va + i * 2u64, units[i])
+        }
+        let _ = wr_u16(out_va + n * 2u64, 0u16)
+        (n, truncated)
+    } else {
+        let n = prefix_utf8_bytes(name, cap - 1u64)
+        let truncated = n != name.len()
+        if !guest_buffer_err(out_va, 1u64, n + 1u64, true) { return (0u64, false) }
+        for i in 0u64..n {
+            let _ = wr_u8(out_va + i, name.byte(i))
+        }
+        let _ = wr_u8(out_va + n, 0u8)
+        (n, truncated)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global heap & atom bridge (delegates to host when wired, else owned tables)
+// ---------------------------------------------------------------------------
+
+priv fn align_page_up(bytes: u64) -> Option<u64> {
+    let min_b = if bytes == 0u64 { 1u64 } else { bytes }
+    let .Some(s) = checked_add64(min_b, VM_PAGE_BYTES - 1u64) else { return .None }
+    .Some(s & (0xFFFF_FFFF_FFFF_F000u64))
+}
+
+pub fn gheap_alloc(mut state: User32CoreState, flags: u32, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if User32CoreHost.has_global_heap() {
+        return User32CoreHost.global_alloc(flags, bytes)
+    }
+    let .Some(mapped) = align_page_up(bytes) else { return 0u64 }
+    let va = (try port_guest_mem.vm_alloc(0u64, mapped, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if va == 0u64 { return 0u64 }
+    let _ = (try port_guest_mem.zero(va, mapped)).is_ok()
+    state.owned_globals.insert(va, OwnedGlobalBlock { va, size: bytes, mapped, locks: 0u32 })
+    va
+}
+
+pub fn gheap_size(state: User32CoreState, h: u64) -> u64 needs { User32CoreHost } {
+    if h == 0u64 { return 0u64 }
+    if User32CoreHost.has_global_heap() {
+        return User32CoreHost.global_size(h)
+    }
+    if state.owned_globals.get_view(h) is .Some(b) { b.size } else { 0u64 }
+}
+
+pub fn gheap_handle(state: User32CoreState, p: u64) -> u64 needs { User32CoreHost } {
+    if p == 0u64 { return 0u64 }
+    if User32CoreHost.has_global_heap() {
+        return User32CoreHost.global_handle(p)
+    }
+    if state.owned_globals.contains(p) { p } else { 0u64 }
+}
+
+pub fn gheap_lock(mut state: User32CoreState, h: u64) -> u64 needs { User32CoreHost } {
+    if h == 0u64 { return 0u64 }
+    if User32CoreHost.has_global_heap() {
+        return User32CoreHost.global_lock(h)
+    }
+    let .Some(b) = state.owned_globals.get_cloned(h) else { return 0u64 }
+    let nb = OwnedGlobalBlock { va: b.va, size: b.size, mapped: b.mapped, locks: wrap_add_u32(b.locks, 1u32) }
+    state.owned_globals.insert(h, nb)
+    b.va
+}
+
+pub fn gheap_unlock(mut state: User32CoreState, h: u64) -> bool needs { User32CoreHost } {
+    if h == 0u64 { return false }
+    if User32CoreHost.has_global_heap() {
+        return User32CoreHost.global_unlock(h)
+    }
+    let .Some(b) = state.owned_globals.get_cloned(h) else { return false }
+    let nl = if b.locks > 0u32 { b.locks - 1u32 } else { 0u32 }
+    state.owned_globals.insert(h, OwnedGlobalBlock { va: b.va, size: b.size, mapped: b.mapped, locks: nl })
+    nl > 0u32
+}
+
+pub fn gheap_realloc(mut state: User32CoreState, h: u64, bytes: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if User32CoreHost.has_global_heap() {
+        return User32CoreHost.global_realloc(h, bytes, flags)
+    }
+    let .Some(old) = state.owned_globals.get_cloned(h) else { return 0u64 }
+    if bytes <= old.mapped {
+        if bytes > old.size {
+            let _ = (try port_guest_mem.zero(old.va + old.size, bytes - old.size)).is_ok()
+        }
+        state.owned_globals.insert(h, OwnedGlobalBlock { va: old.va, size: bytes, mapped: old.mapped, locks: old.locks })
+        return h
+    }
+    let .Some(new_mapped) = align_page_up(bytes) else { return 0u64 }
+    let new_va = (try port_guest_mem.vm_alloc(0u64, new_mapped, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if new_va == 0u64 { return 0u64 }
+    let _ = (try port_guest_mem.zero(new_va, new_mapped)).is_ok()
+    if old.size > 0u64 {
+        let copy_n = if old.size < bytes { old.size } else { bytes }
+        if rd_bytes(old.va, copy_n) is .Some(tmp) {
+            let _ = wr_bytes(new_va, tmp.view_of())
+        }
+    }
+    let _ = state.owned_globals.remove(h)
+    let _ = (try port_guest_mem.vm_free(old.va, old.mapped)).is_ok()
+    state.owned_globals.insert(new_va, OwnedGlobalBlock { va: new_va, size: bytes, mapped: new_mapped, locks: old.locks })
+    new_va
+}
+
+/// Returns `0` on success (matching Win32 `GlobalFree`).
+pub fn gheap_free(mut state: User32CoreState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if h == 0u64 { return 0u64 }
+    if User32CoreHost.has_global_heap() {
+        return User32CoreHost.global_free(h)
+    }
+    let .Some(old) = state.owned_globals.remove(h) else { return h }
+    let _ = (try port_guest_mem.vm_free(old.va, old.mapped)).is_ok()
+    0u64
+}
+
+pub fn atom_add_str(mut state: User32CoreState, is_global: bool, name: str) -> u16 needs { User32CoreHost } {
+    if User32CoreHost.has_atom_tables() {
+        return User32CoreHost.atom_add(is_global, name)
+    }
+    let units = str_to_u16_units(name)
+    if is_global { state.global_atoms.add(units.view_of()) } else { state.local_atoms.add(units.view_of()) }
+}
+
+pub fn atom_add_units(mut state: User32CoreState, is_global: bool, units: [u16]) -> u16 needs { User32CoreHost } {
+    if User32CoreHost.has_atom_tables() {
+        return User32CoreHost.atom_add(is_global, u16_units_to_str_lossy(units))
+    }
+    if is_global { state.global_atoms.add(units) } else { state.local_atoms.add(units) }
+}
+
+pub fn atom_find_str(state: User32CoreState, is_global: bool, name: str) -> u16 needs { User32CoreHost } {
+    if User32CoreHost.has_atom_tables() {
+        return User32CoreHost.atom_find(is_global, name)
+    }
+    let units = str_to_u16_units(name)
+    if is_global { state.global_atoms.find(units.view_of()) } else { state.local_atoms.find(units.view_of()) }
+}
+
+pub fn atom_delete_id(mut state: User32CoreState, is_global: bool, atom: u16) -> u16 needs { User32CoreHost } {
+    if User32CoreHost.has_atom_tables() {
+        return User32CoreHost.atom_delete(is_global, atom)
+    }
+    if is_global { state.global_atoms.delete(atom) } else { state.local_atoms.delete(atom) }
+}
+
+pub fn atom_get_units(state: User32CoreState, is_global: bool, atom: u16) -> Option<Vec<u16>> needs { User32CoreHost } {
+    if atom == 0u16 { return .None }
+    if User32CoreHost.has_atom_tables() {
+        let .Some(s) = User32CoreHost.atom_get_name(is_global, atom) else { return .None }
+        return .Some(str_to_u16_units(s))
+    }
+    if is_global { state.global_atoms.get_name(atom) } else { state.local_atoms.get_name(atom) }
+}

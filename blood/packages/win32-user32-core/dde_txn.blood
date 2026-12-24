@@ -1,0 +1,825 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/dde/manager/conversation/transaction.rs
+// (adapted from Wine 12.0-rc2 dlls/user32/dde_client.c, dde_server.c,
+// dde_misc.c, and include/ddeml.h).
+// Copyright 1997 Alexandre Julliard and Len White, 1999 Keith Matthews,
+// 2000 Corel, 2001 Eric Pouech, 2003-2005 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// DDEML transactions and advise loops (`DdeClientTransaction`,
+/// `DdeAbandonTransaction`, `DdeEnableCallback`, `DdePostAdvise`,
+/// `DdeReconnect`, and `dde_dispatch_pending`).
+namespace win32_user32_core
+
+priv const XTYPF_NODATA: u32 = 4u32
+priv const XTYPF_ACKREQ: u32 = 8u32
+priv const ADVISE_FLAGS: u32 = XTYPF_NODATA | XTYPF_ACKREQ
+priv const XTYP_ADVDATA: u32 = 0x4010u32
+priv const XTYP_ADVREQ: u32 = 0x2022u32
+priv const XTYP_ADVSTART: u32 = 0x1030u32
+priv const XTYP_ADVSTOP: u32 = 0x8040u32
+priv const XTYP_EXECUTE: u32 = 0x4050u32
+priv const XTYP_XACT_COMPLETE: u32 = 0x8080u32
+priv const XTYP_POKE: u32 = 0x4090u32
+priv const XTYP_REQUEST: u32 = 0x20B0u32
+priv const DDE_FACK: u32 = 0x8000u32
+priv const DDE_FBUSY: u32 = 0x4000u32
+priv const DDE_FAPPSTATUS: u32 = 0xFFu32
+priv const EC_ENABLEALL: u32 = 0u32
+priv const EC_QUERYWAITING: u32 = 2u32
+priv const EC_DISABLE: u32 = ST_BLOCKED
+priv const EC_ENABLEONE: u32 = ST_BLOCKNEXT
+priv const TIMEOUT_ASYNC: u32 = 0xFFFF_FFFFu32
+
+pub struct DdeTxnOutcome {
+    pub error: u32
+    pub status: u32
+    pub has_data: bool
+    pub data: Vec<u8>
+}
+
+pub struct DdePendingTxn {
+    pub client: u64
+    pub server: u64
+    pub kind: u32
+    pub item: u16
+    pub format: u32
+    pub has_body: bool
+    pub body: Vec<u8>
+    pub is_sync: bool
+    pub user: u64
+    pub running: bool
+    pub done: bool
+    pub outcome: DdeTxnOutcome
+}
+
+@derive(Copy, Default, Eq)
+pub struct DdeTxnInfo {
+    pub user: u64 = 0u64
+    pub item: u16 = 0u16
+    pub format: u32 = 0u32
+    pub kind: u32 = 0u32
+    pub state: u32 = 0u32
+    pub error: u32 = 0u32
+}
+
+priv fn empty_outcome() -> DdeTxnOutcome {
+    DdeTxnOutcome { error: 0u32, status: 0u32, has_data: false, data: [] }
+}
+
+priv fn work_base(kind: u32) -> u32 { kind & (ADVISE_FLAGS ^ 0xFFFF_FFFFu32) }
+
+priv fn work_timeout_err(kind: u32) -> u32 {
+    match work_base(kind) {
+        XTYP_EXECUTE => DMLERR_EXECACKTIMEOUT
+        XTYP_POKE => DMLERR_POKEACKTIMEOUT
+        XTYP_ADVSTART => DMLERR_ADVACKTIMEOUT
+        XTYP_ADVSTOP => DMLERR_UNADVACKTIMEOUT
+        _ => DMLERR_DATAACKTIMEOUT
+    }
+}
+
+priv fn work_filter(kind: u32) -> u32 {
+    match work_base(kind) {
+        XTYP_ADVSTART | XTYP_ADVSTOP => CBF_FAIL_ADVISES
+        XTYP_EXECUTE => CBF_FAIL_EXECUTES
+        XTYP_POKE => CBF_FAIL_POKES
+        XTYP_REQUEST => CBF_FAIL_REQUESTS
+        _ => 0u32
+    }
+}
+
+priv fn txn_target(p: view DdePendingTxn) -> u64 {
+    if p.done || p.kind == XTYP_ADVDATA { p.client } else { p.server }
+}
+
+priv fn txn_waiting(p: view DdePendingTxn) -> bool {
+    !p.running && (!p.done || !p.is_sync)
+}
+
+pub fn dde_txns_visible(state: User32CoreState, h: u64, atom: u16) -> bool {
+    for k in state.dde_txns.keys_view() {
+        if state.dde_txns.get_view(k) is .Some(p) {
+            if (p.client == h || p.server == h) && p.item == atom { return true }
+        }
+    }
+    false
+}
+
+pub fn dde_txns_cancel(mut state: User32CoreState, h: u64) needs { User32CoreHost } {
+    let keys: Vec<u32> = []
+    for k in state.dde_txns.keys_view() { keys.push(k) }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let drop_it = if state.dde_txns.get_view(k) is .Some(p) { p.client == h || p.server == h } else { false }
+        if drop_it {
+            if move state.dde_txns.remove(k) is .Some(p) { dde_atom_release(mut state, p.item) }
+        }
+    }
+}
+
+pub fn dde_txns_set_user(mut state: User32CoreState, h: u64, xid: u32, user: u64) -> bool {
+    let .Some(p) = (move state.dde_txns.remove(xid)) else { return false }
+    if p.client == h && !p.is_sync && p.kind != XTYP_ADVDATA {
+        p.user = user
+        state.dde_txns.insert(xid, move p)
+        true
+    } else {
+        state.dde_txns.insert(xid, move p)
+        false
+    }
+}
+
+priv fn txn_state_code(kind: u32, done: bool, fallback: u32) -> u32 {
+    match work_base(kind) {
+        XTYP_REQUEST => if done { 6u32 } else { 5u32 }
+        XTYP_POKE => if done { 8u32 } else { 7u32 }
+        XTYP_EXECUTE => if done { 10u32 } else { 9u32 }
+        XTYP_ADVSTART => if done { 13u32 } else { 11u32 }
+        XTYP_ADVSTOP => if done { 14u32 } else { 12u32 }
+        _ => fallback
+    }
+}
+
+pub fn dde_txns_info(state: User32CoreState, h: u64, ep_user: u64, connected: bool, xid: u32) -> Option<DdeTxnInfo> {
+    let base_state: u32 = if connected { 2u32 } else { 0u32 }
+    if xid == QID_SYNC {
+        let keys: Vec<u32> = []
+        for k in state.dde_txns.keys_view() { keys.push(k) }
+        keys.sort()
+        let i = keys.len()
+        while i > 0u64 {
+            i -= 1u64
+            if state.dde_txns.get_view(keys[i]) is .Some(p) {
+                if p.is_sync && (p.client == h || (p.server == h && p.running)) {
+                    return .Some(DdeTxnInfo {
+                        user: ep_user, item: p.item, format: p.format, kind: p.kind,
+                        state: txn_state_code(p.kind, p.done, base_state),
+                        error: if p.done { p.outcome.error } else { 0u32 },
+                    })
+                }
+            }
+        }
+        return .Some(DdeTxnInfo { user: ep_user, item: 0u16, format: 0u32, kind: 0u32, state: base_state, error: 0u32 })
+    }
+    let .Some(p) = state.dde_txns.get_view(xid) else { return .None }
+    if p.client != h || p.is_sync || p.kind == XTYP_ADVDATA { return .None }
+    .Some(DdeTxnInfo {
+        user: p.user, item: p.item, format: p.format, kind: p.kind,
+        state: txn_state_code(p.kind, p.done, base_state),
+        error: if p.done { p.outcome.error } else { 0u32 },
+    })
+}
+
+priv fn link_matches(link: DdeLink, item: u16, format: u32) -> bool {
+    (item == 0u16 || item == link.item) && (format == 0u32 || format == link.format)
+}
+
+priv fn update_advise_links(mut state: User32CoreState, client_h: u64, server_h: u64, kind: u32, item: u16, format: u32) needs { User32CoreHost } {
+    let base = work_base(kind)
+    if base != XTYP_ADVSTART && base != XTYP_ADVSTOP { return }
+    let .Some(ce) = (move state.dde_endpoints.remove(client_h)) else { return }
+    if base == XTYP_ADVSTART {
+        if item != 0u16 {
+            let found = for l in mut ce.links {
+                if link_matches(l, item, format) {
+                    l.flags = kind & ADVISE_FLAGS
+                    l.waiting = l.waiting && (l.flags & XTYPF_ACKREQ) != 0u32
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                let retained = dde_atom_retain(mut state, item.to_u64()) ?? 0u16
+                if retained != 0u16 {
+                    ce.links.push(DdeLink { item: retained, format, flags: kind & ADVISE_FLAGS, waiting: false, dirty: false })
+                }
+            }
+        }
+    } else {
+        let kept: Vec<DdeLink> = []
+        let dropped: Vec<u16> = []
+        for i in 0u64..ce.links.len() {
+            if link_matches(ce.links[i], item, format) { dropped.push(ce.links[i].item) }
+            else { kept.push(ce.links[i]) }
+        }
+        ce.links = move kept
+        for i in 0u64..dropped.len() { dde_atom_release(mut state, dropped[i]) }
+    }
+    let advising = !ce.links.is_empty()
+    ce.status = if advising { ce.status | ST_ADVISE } else { ce.status & (ST_ADVISE ^ 0xFFFF_FFFFu32) }
+    state.dde_endpoints.insert(client_h, move ce)
+    if move state.dde_endpoints.remove(server_h) is .Some(se) {
+        se.status = if advising { se.status | ST_ADVISE } else { se.status & (ST_ADVISE ^ 0xFFFF_FFFFu32) }
+        state.dde_endpoints.insert(server_h, move se)
+    }
+}
+
+priv fn outcome_from_reply(kind: u32, move ans: Result<DdeAnswer, u32>) -> DdeTxnOutcome {
+    match move ans {
+        .Err(e) => DdeTxnOutcome { error: e, status: 0u32, has_data: false, data: [] }
+        .Ok(.Data(bytes)) => {
+            if kind == XTYP_REQUEST {
+                DdeTxnOutcome { error: 0u32, status: 0u32, has_data: true, data: move bytes }
+            } else {
+                DdeTxnOutcome { error: DMLERR_NOTPROCESSED, status: 0u32, has_data: false, data: [] }
+            }
+        }
+        .Ok(.Value(val)) => {
+            let status: u32 = if kind == XTYP_ADVSTART && val != 0u64 {
+                DDE_FACK
+            } else if kind == XTYP_ADVSTOP {
+                DDE_FACK
+            } else if kind == XTYP_EXECUTE || kind == XTYP_POKE || kind == XTYP_ADVDATA {
+                low_u32(val) & (DDE_FACK | DDE_FBUSY | DDE_FAPPSTATUS)
+            } else {
+                0u32
+            }
+            let err: u32 = if (status & DDE_FBUSY) != 0u32 {
+                DMLERR_BUSY
+            } else if (status & DDE_FACK) == 0u32 {
+                DMLERR_NOTPROCESSED
+            } else {
+                0u32
+            }
+            DdeTxnOutcome { error: err, status, has_data: false, data: [] }
+        }
+    }
+}
+
+/// Dispatch pending DDEML transaction `xid` on its target's thread.
+pub fn dde_dispatch_pending(mut state: User32CoreState, xid: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let target: u64 = 0u64
+    let is_completion = false
+    let client_h: u64 = 0u64
+    let server_h: u64 = 0u64
+    let kind: u32 = 0u32
+    let item: u16 = 0u16
+    let format: u32 = 0u32
+    let has_body = false
+    let body: Vec<u8> = []
+    let comp_err: u32 = 0u32
+    let comp_status: u32 = 0u32
+    if state.dde_txns.get_view(xid) is .Some(p) {
+        if !txn_waiting(p) { return }
+        target = txn_target(p)
+        is_completion = p.done
+        client_h = p.client
+        server_h = p.server
+        kind = p.kind
+        item = p.item
+        format = p.format
+        if is_completion {
+            has_body = p.outcome.has_data
+            body = clone_u8_vec(p.outcome.data.view_of())
+            comp_err = p.outcome.error
+            comp_status = p.outcome.status
+        } else {
+            has_body = p.has_body
+            body = clone_u8_vec(p.body.view_of())
+        }
+    } else {
+        return
+    }
+    let (ep_owner, ep_topic, ep_status) = if state.dde_endpoints.get_view(target) is .Some(e) {
+        (e.owner, e.topic, e.status)
+    } else {
+        return
+    }
+    if !dde_owned(state, ep_owner) || !dde_ep_is_connected(ep_status) || (ep_status & ST_BLOCKED) != 0u32 {
+        return
+    }
+    let inst_flags = if state.dde_instances.get_view(ep_owner) is .Some(i) { i.flags } else { return }
+    let filtered = !is_completion && (inst_flags & work_filter(kind)) != 0u32
+    if (ep_status & ST_BLOCKNEXT) != 0u32 {
+        if move state.dde_endpoints.remove(target) is .Some(e) {
+            e.status = (e.status & (ST_BLOCKNEXT ^ 0xFFFF_FFFFu32)) | ST_BLOCKED
+            state.dde_endpoints.insert(target, move e)
+        }
+    }
+    if move state.dde_txns.remove(xid) is .Some(p) {
+        p.running = true
+        state.dde_txns.insert(xid, move p)
+    }
+    let empty_ctx: [u32; 9] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let ev_kind = if is_completion { XTYP_XACT_COMPLETE } else { kind }
+    let ev_token: u64 = if is_completion { bool_to_u64(comp_err == 0u32) } else { 0u64 }
+    let ev_arg1: u64 = if is_completion { xid.to_u64() } else { 0u64 }
+    let ev_arg2: u64 = if is_completion { comp_status.to_u64() } else { 0u64 }
+    let answer: Result<DdeAnswer, u32> = if filtered {
+        .Err(DMLERR_NOTPROCESSED)
+    } else {
+        dde_invoke_event(mut state, ep_owner, ev_kind, format, target, ep_topic, item, DdeEventFlags { has_body }, empty_ctx, body.view_of(), ev_token, ev_arg1, ev_arg2)
+    }
+    let is_cbr_block = answer is .Ok(.Value(v)) && v == std.u64.MAX
+    if move state.dde_txns.remove(xid) is .Some(p) {
+        p.running = false
+        if is_cbr_block {
+            state.dde_txns.insert(xid, move p)
+            if move state.dde_endpoints.remove(target) is .Some(e) {
+                e.status = e.status | ST_BLOCKED
+                state.dde_endpoints.insert(target, move e)
+            }
+            return
+        }
+        if is_completion {
+            dde_atom_release(mut state, p.item)
+            return
+        }
+        if kind == XTYP_ADVDATA {
+            let rel_item = p.item
+            let repeat = false
+            if move state.dde_endpoints.remove(client_h) is .Some(ce) {
+                for i in 0u64..ce.links.len() {
+                    if link_matches(ce.links[i], item, format) {
+                        let l = ce.links[i]
+                        l.waiting = false
+                        repeat = l.dirty
+                        l.dirty = false
+                        ce.links[i] = l
+                        break
+                    }
+                }
+                state.dde_endpoints.insert(client_h, move ce)
+            }
+            dde_atom_release(mut state, rel_item)
+            if repeat { let _ = dde_post_link(mut state, client_h, item, format, 0xFFFFu64) }
+            return
+        }
+        let outcome = outcome_from_reply(work_base(kind), move answer)
+        let ok = outcome.error == 0u32
+        let is_sync = p.is_sync
+        p.done = true
+        p.outcome = move outcome
+        state.dde_txns.insert(xid, move p)
+        if ok { update_advise_links(mut state, client_h, server_h, kind, item, format) }
+        if !is_sync {
+            let c_tid: u32 = if state.dde_endpoints.get_view(client_h) is .Some(ce) {
+                if state.dde_instances.get_view(ce.owner) is .Some(ci) { ci.tid } else { 0u32 }
+            } else {
+                0u32
+            }
+            if c_tid == 0u32 || !User32CoreHost.queue_dde_dispatch(c_tid, xid) {
+                if move state.dde_txns.remove(xid) is .Some(rem) { dde_atom_release(mut state, rem.item) }
+            }
+        }
+    }
+}
+
+priv fn convert_execute(move bytes: Vec<u8>, client_wide: bool, server_wide: bool) -> Result<Vec<u8>, u32> {
+    if client_wide == server_wide { return .Ok(move bytes) }
+    if client_wide {
+        if (bytes.len() % 2u64) != 0u64 { return .Err(DMLERR_INVALIDPARAMETER) }
+        let s = (try win32_rt_base.utf16le_to_utf8(bytes.view_of())).ok()
+        let .Some(text) = (move s) else { return .Err(DMLERR_INVALIDPARAMETER) }
+        if text.len() > DDE_MAX_OBJECT.to_u64() { return .Err(DMLERR_LOW_MEMORY) }
+        let out: Vec<u8> = Vec.with_capacity(text.len())
+        for i in 0u64..text.len() { out.push(text.byte(i)) }
+        .Ok(move out)
+    } else {
+        let s = (try std.text.from_utf8_slice(bytes.view_of())).ok()
+        let .Some(text) = (move s) else { return .Err(DMLERR_INVALIDPARAMETER) }
+        let wide = win32_rt_base.utf8_to_utf16le(text)
+        if wide.len() > DDE_MAX_OBJECT.to_u64() { return .Err(DMLERR_LOW_MEMORY) }
+        .Ok(move wide)
+    }
+}
+
+priv fn insert_txn(mut state: User32CoreState, move p: DdePendingTxn) -> Option<u32> {
+    let .Some(n) = checked_add32(state.dde_next_txn, 1u32) else { return .None }
+    if n == QID_SYNC { return .None }
+    state.dde_next_txn = n
+    state.dde_txns.insert(n, move p)
+    .Some(n)
+}
+
+pub fn u32_dde_client_transaction(
+    mut state: User32CoreState,
+    src_va: u64,
+    count: u32,
+    h: u64,
+    item: u64,
+    format_in: u32,
+    kind: u32,
+    timeout: u32,
+    result_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let (owner, partner, is_cli, is_conn) = if state.dde_endpoints.get_view(h) is .Some(e) {
+        (e.owner, e.partner, dde_ep_is_client(e.status), dde_ep_is_connected(e.status))
+    } else {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    if !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    if !is_cli || (result_va != 0u64 && !guest_valid(result_va, 4u64, true)) {
+        dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    if !is_conn {
+        dde_fail(mut state, owner, DMLERR_SERVER_DIED)
+        return 0u64
+    }
+    let srv_owner = if state.dde_endpoints.get_view(partner) is .Some(pe) { pe.owner } else { 0u32 }
+    let (srv_tid, srv_closing, srv_wide) = if state.dde_instances.get_view(srv_owner) is .Some(si) {
+        (si.tid, si.closing, si.unicode)
+    } else {
+        dde_fail(mut state, owner, DMLERR_SERVER_DIED)
+        return 0u64
+    }
+    if srv_closing {
+        dde_fail(mut state, owner, DMLERR_SERVER_DIED)
+        return 0u64
+    }
+    let cli_wide = if state.dde_instances.get_view(owner) is .Some(ci) { ci.unicode } else { false }
+    let kind_ok = kind == XTYP_EXECUTE || kind == XTYP_REQUEST || kind == XTYP_POKE || kind == XTYP_ADVSTOP || (kind & (ADVISE_FLAGS ^ 0xFFFF_FFFFu32)) == XTYP_ADVSTART
+    if !kind_ok {
+        dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    let item_atom: u16 = 0u16
+    if !(kind == XTYP_EXECUTE || (kind == XTYP_ADVSTOP && item == 0u64)) {
+        if !dde_can_use(state, owner, item) {
+            dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+            return 0u64
+        }
+        let .Some(a) = dde_atom_retain(mut state, item) else {
+            dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+            return 0u64
+        }
+        item_atom = a
+    }
+    if kind != XTYP_EXECUTE && (format_in > 0xFFFFu32 || (format_in == 0u32 && kind != XTYP_ADVSTOP)) {
+        dde_atom_release(mut state, item_atom)
+        dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    let is_async = timeout == TIMEOUT_ASYNC
+    let tid = current_tid()
+    if !is_async {
+        if !state.dde_sync_tids.insert(tid) {
+            dde_atom_release(mut state, item_atom)
+            dde_fail(mut state, owner, DMLERR_REENTRANCY)
+            return 0u64
+        }
+    }
+    let format = if kind == XTYP_EXECUTE { 0u32 } else { format_in }
+    let has_body = kind == XTYP_POKE || kind == XTYP_EXECUTE
+    let body: Vec<u8> = []
+    if has_body {
+        let raw_res: Result<Vec<u8>, u32> = if count == std.u32.MAX {
+            let exp: Option<u32> = if kind == XTYP_POKE { .Some(format) } else { .None }
+            dde_take_data(mut state, owner, src_va, exp, true)
+        } else if count > DDE_MAX_OBJECT {
+            .Err(DMLERR_LOW_MEMORY)
+        } else if src_va == 0u64 || (count != 0u32 && !guest_valid(src_va, count.to_u64(), false)) {
+            .Err(DMLERR_MEMORY_ERROR)
+        } else if count == 0u32 {
+            .Ok([])
+        } else if rd_bytes(src_va, count.to_u64()) is .Some(b) {
+            .Ok(move b)
+        } else {
+            .Err(DMLERR_MEMORY_ERROR)
+        }
+        let converted: Result<Vec<u8>, u32> = match move raw_res {
+            .Ok(b) => if kind == XTYP_EXECUTE { convert_execute(move b, cli_wide, srv_wide) } else { .Ok(move b) }
+            .Err(e) => .Err(e)
+        }
+        match move converted {
+            .Ok(b) => { body = move b }
+            .Err(e) => {
+                if !is_async { let _ = state.dde_sync_tids.remove(tid) }
+                dde_atom_release(mut state, item_atom)
+                dde_fail(mut state, owner, e)
+                return 0u64
+            }
+        }
+    }
+    let pending = DdePendingTxn {
+        client: h, server: partner, kind, item: item_atom, format, has_body, body: move body,
+        is_sync: !is_async, user: 0u64, running: false, done: false, outcome: empty_outcome(),
+    }
+    let .Some(xid) = insert_txn(mut state, move pending) else {
+        if !is_async { let _ = state.dde_sync_tids.remove(tid) }
+        dde_atom_release(mut state, item_atom)
+        dde_fail(mut state, owner, DMLERR_LOW_MEMORY)
+        return 0u64
+    }
+    if !is_async && srv_tid == tid {
+        dde_dispatch_pending(mut state, xid)
+    } else if !User32CoreHost.queue_dde_dispatch(srv_tid, xid) {
+        if move state.dde_txns.remove(xid) is .Some(rem) { dde_atom_release(mut state, rem.item) }
+        if !is_async { let _ = state.dde_sync_tids.remove(tid) }
+        dde_fail(mut state, owner, DMLERR_POSTMSG_FAILED)
+        return 0u64
+    }
+    if is_async {
+        if result_va != 0u64 { let _ = wr_u32(result_va, xid) }
+        return 1u64
+    }
+    let _ = state.dde_sync_tids.remove(tid)
+    let .Some(p) = (move state.dde_txns.remove(xid)) else {
+        dde_fail(mut state, owner, DMLERR_SERVER_DIED)
+        return 0u64
+    }
+    dde_atom_release(mut state, p.item)
+    if !p.done {
+        dde_fail(mut state, owner, work_timeout_err(kind))
+        return 0u64
+    }
+    if result_va != 0u64 {
+        if !guest_valid(result_va, 4u64, true) {
+            dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+            return 0u64
+        }
+        let _ = wr_u32(result_va, p.outcome.status)
+    }
+    if p.outcome.error != 0u32 {
+        dde_fail(mut state, owner, p.outcome.error)
+        return 0u64
+    }
+    if !p.outcome.has_data { return 1u64 }
+    dde_create_data_from_slice(mut state, owner, p.outcome.data.view_of(), format, DdeDataAccess { read_only: true })
+}
+
+pub fn u32_dde_abandon_transaction(mut state: User32CoreState, id: u32, h: u64, xid: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !dde_require_owned(mut state, id) { return WIN32_FALSE }
+    if h != 0u64 {
+        let ok = if state.dde_endpoints.get_view(h) is .Some(e) { e.owner == id && dde_ep_is_client(e.status) } else { false }
+        if !ok {
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            return WIN32_FALSE
+        }
+    }
+    let convs: Set<u64> = Set.new()
+    for k in state.dde_endpoints.keys_view() {
+        if state.dde_endpoints.get_view(k) is .Some(e) {
+            if e.owner == id && dde_ep_is_client(e.status) && (h == 0u64 || k == h) {
+                let _ = convs.insert(k)
+            }
+        }
+    }
+    let keys: Vec<u32> = []
+    for k in state.dde_txns.keys_view() { keys.push(k) }
+    let found = false
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let rm = if state.dde_txns.get_view(k) is .Some(p) {
+            (xid == 0u32 || k == xid) && !p.is_sync && p.kind != XTYP_ADVDATA && convs.contains(p.client) && !(p.done && p.running)
+        } else {
+            false
+        }
+        if rm {
+            found = true
+            if move state.dde_txns.remove(k) is .Some(p) { dde_atom_release(mut state, p.item) }
+        }
+    }
+    if !found && xid != 0u32 {
+        dde_fail(mut state, id, DMLERR_UNFOUND_QUEUE_ID)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_dde_enable_callback(mut state: User32CoreState, id: u32, h: u64, cmd: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !dde_require_owned(mut state, id) { return WIN32_FALSE }
+    let cmd_ok = cmd == EC_ENABLEALL || cmd == EC_ENABLEONE || cmd == EC_DISABLE || cmd == EC_QUERYWAITING
+    let h_ok = h == 0u64 || (state.dde_endpoints.get_view(h) is .Some(e) && e.owner == id)
+    if !cmd_ok || !h_ok {
+        dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    let targets: Set<u64> = Set.new()
+    let ekeys: Vec<u64> = []
+    for k in state.dde_endpoints.keys_view() { ekeys.push(k) }
+    for i in 0u64..ekeys.len() {
+        let k = ekeys[i]
+        if move state.dde_endpoints.remove(k) is .Some(e) {
+            if e.owner == id && (h == 0u64 || k == h) {
+                let _ = targets.insert(k)
+                if cmd != EC_QUERYWAITING {
+                    e.status = (e.status & ((ST_BLOCKED | ST_BLOCKNEXT) ^ 0xFFFF_FFFFu32)) | cmd
+                }
+            }
+            state.dde_endpoints.insert(k, move e)
+        }
+    }
+    if cmd == EC_DISABLE { return WIN32_TRUE }
+    let waiting: Vec<u32> = []
+    for k in state.dde_txns.keys_view() {
+        if state.dde_txns.get_view(k) is .Some(p) {
+            if txn_waiting(p) && targets.contains(txn_target(p)) { waiting.push(k) }
+        }
+    }
+    if cmd == EC_QUERYWAITING { return bool_to_i32(!waiting.is_empty()) }
+    waiting.sort()
+    for i in 0u64..waiting.len() { dde_dispatch_pending(mut state, waiting[i]) }
+    WIN32_TRUE
+}
+
+priv fn dde_clear_link_wait(mut state: User32CoreState, h: u64, item: u16, format: u32) {
+    if move state.dde_endpoints.remove(h) is .Some(ce) {
+        for i in 0u64..ce.links.len() {
+            if ce.links[i].item == item && ce.links[i].format == format {
+                let l = ce.links[i]
+                l.waiting = false
+                l.dirty = false
+                ce.links[i] = l
+                break
+            }
+        }
+        state.dde_endpoints.insert(h, move ce)
+    }
+}
+
+priv fn dde_post_link(mut state: User32CoreState, h: u64, item: u16, format: u32, left: u64) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let (c_owner, partner, topic, c_ok) = if state.dde_endpoints.get_view(h) is .Some(ce) {
+        (ce.owner, ce.partner, ce.topic, dde_ep_is_client(ce.status) && dde_ep_is_connected(ce.status))
+    } else {
+        return false
+    }
+    if !c_ok { return false }
+    let s_owner = if state.dde_endpoints.get_view(partner) is .Some(se) { se.owner } else { return false }
+    if !dde_owned(state, s_owner) { return false }
+    let c_tid = if state.dde_instances.get_view(c_owner) is .Some(ci) { ci.tid } else { return false }
+    let found = false
+    let already_waiting = false
+    let link_flags: u32 = 0u32
+    if move state.dde_endpoints.remove(h) is .Some(ce) {
+        for i in 0u64..ce.links.len() {
+            if ce.links[i].item == item && ce.links[i].format == format {
+                let l = ce.links[i]
+                found = true
+                link_flags = l.flags
+                if l.waiting {
+                    already_waiting = true
+                    l.dirty = true
+                } else {
+                    l.waiting = (l.flags & XTYPF_ACKREQ) != 0u32
+                }
+                ce.links[i] = l
+                break
+            }
+        }
+        state.dde_endpoints.insert(h, move ce)
+    }
+    if !found { return false }
+    if already_waiting { return true }
+    let has_body = false
+    let body: Vec<u8> = []
+    if (link_flags & XTYPF_NODATA) == 0u32 {
+        let empty_ctx: [u32; 9] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        let empty_body: Vec<u8> = []
+        match dde_invoke_event(mut state, s_owner, XTYP_ADVREQ, format, partner, topic, item, DdeEventFlags {}, empty_ctx, empty_body.view_of(), 0u64, left, 0u64) {
+            .Ok(.Data(bytes)) => {
+                has_body = true
+                body = move bytes
+            }
+            .Ok(.Value(_)) => {
+                dde_clear_link_wait(mut state, h, item, format)
+                return true
+            }
+            .Err(_) => {
+                dde_clear_link_wait(mut state, h, item, format)
+                return false
+            }
+        }
+    }
+    let retained = dde_atom_retain(mut state, item.to_u64()) ?? 0u16
+    if retained == 0u16 {
+        dde_clear_link_wait(mut state, h, item, format)
+        return false
+    }
+    let pending = DdePendingTxn {
+        client: h, server: partner, kind: XTYP_ADVDATA, item: retained, format, has_body, body: move body,
+        is_sync: false, user: 0u64, running: false, done: false, outcome: empty_outcome(),
+    }
+    let .Some(xid) = insert_txn(mut state, move pending) else {
+        dde_atom_release(mut state, retained)
+        dde_clear_link_wait(mut state, h, item, format)
+        return false
+    }
+    if User32CoreHost.queue_dde_dispatch(c_tid, xid) { return true }
+    if move state.dde_txns.remove(xid) is .Some(rem) { dde_atom_release(mut state, rem.item) }
+    dde_clear_link_wait(mut state, h, item, format)
+    false
+}
+
+pub fn u32_dde_post_advise(mut state: User32CoreState, id: u32, topic: u64, item: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !dde_require_owned(mut state, id) { return WIN32_FALSE }
+    let bad = if state.dde_instances.get_view(id) is .Some(i) { i.closing || dde_client_only(i.flags) } else { true }
+    if bad {
+        dde_fail(mut state, id, DMLERR_DLL_USAGE)
+        return WIN32_FALSE
+    }
+    if (topic != 0u64 && !dde_can_use(state, id, topic)) || (item != 0u64 && !dde_can_use(state, id, item)) {
+        dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    let work: Vec<(u64, u16, u16, u32, u32)> = []
+    let ekeys: Vec<u64> = []
+    for k in state.dde_endpoints.keys_view() { ekeys.push(k) }
+    ekeys.sort()
+    for i in 0u64..ekeys.len() {
+        let h = ekeys[i]
+        let .Some(e) = state.dde_endpoints.get_view(h) else { continue }
+        if !dde_ep_is_client(e.status) || !dde_ep_is_connected(e.status) || (topic != 0u64 && e.topic.to_u64() != topic) {
+            continue
+        }
+        let srv_ok = if state.dde_endpoints.get_view(e.partner) is .Some(se) { se.owner == id } else { false }
+        if !srv_ok { continue }
+        for j in 0u64..e.links.len() {
+            let l = e.links[j]
+            if item == 0u64 || item == l.item.to_u64() {
+                work.push((h, e.topic, l.item, l.format, l.flags))
+            }
+        }
+    }
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0u64..work.len() {
+        let (_, t, it, fmt, fl) = work[i]
+        if (fl & XTYPF_NODATA) == 0u32 {
+            let key = (t.to_u64() << 48u64) | (it.to_u64() << 32u64) | fmt.to_u64()
+            counts.insert(key, (counts.lookup(key) ?? 0u64) + 1u64)
+        }
+    }
+    let ok = true
+    for i in 0u64..work.len() {
+        let (h, t, it, fmt, fl) = work[i]
+        let left: u64 = if (fl & XTYPF_NODATA) != 0u32 {
+            0u64
+        } else {
+            let key = (t.to_u64() << 48u64) | (it.to_u64() << 32u64) | fmt.to_u64()
+            let cur = sat_sub64(counts.lookup(key) ?? 1u64, 1u64)
+            counts.insert(key, cur)
+            if cur < 0xFFFEu64 { cur } else { 0xFFFEu64 }
+        }
+        if !dde_post_link(mut state, h, it, fmt, left) { ok = false }
+    }
+    if !ok { dde_fail(mut state, id, DMLERR_POSTMSG_FAILED) }
+    bool_to_i32(ok)
+}
+
+pub fn u32_dde_reconnect(mut state: User32CoreState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let owner: u32 = 0u32
+    let status: u32 = 0u32
+    let svc_want: u16 = 0u16
+    let topic: u16 = 0u16
+    let ctx: [u32; 9] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let user: u64 = 0u64
+    let list: u64 = 0u64
+    let old_links: Vec<(u16, u32, u32)> = []
+    if state.dde_endpoints.get_view(h) is .Some(e) {
+        owner = e.owner
+        status = e.status
+        svc_want = if e.requested != 0u16 { e.requested } else { e.service }
+        topic = e.topic
+        ctx = e.context
+        user = e.user
+        list = e.list
+        for i in 0u64..e.links.len() { old_links.push((e.links[i].item, e.links[i].format, e.links[i].flags)) }
+    } else {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    if !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    if !dde_ep_is_client(status) || dde_ep_is_connected(status) || (status & ST_TERMINATED) == 0u32 {
+        dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    let q = DdeConnectQuery {
+        client: owner, service: svc_want, topic, context: ctx, identity: dde_qos_from_context(ctx),
+    }
+    let .Some(nh) = dde_run_connect(mut state, q, 0u64) else { return 0u64 }
+    let in_list = false
+    if list != 0u64 {
+        if move state.dde_lists.remove(list) is .Some(lst) {
+            lst.handles.push(nh)
+            state.dde_lists.insert(list, move lst)
+            in_list = true
+        }
+    }
+    if move state.dde_endpoints.remove(nh) is .Some(ne) {
+        ne.user = user
+        if in_list {
+            ne.list = list
+            ne.status = ne.status | ST_INLIST
+        }
+        state.dde_endpoints.insert(nh, move ne)
+    } else {
+        return 0u64
+    }
+    for i in 0u64..old_links.len() {
+        let (it, fmt, fl) = old_links[i]
+        let _ = u32_dde_client_transaction(mut state, 0u64, 0u32, nh, it.to_u64(), fmt, XTYP_ADVSTART | fl, 5000u32, 0u64)
+    }
+    let _ = dde_disconnect_impl(mut state, h)
+    let ok = if state.dde_endpoints.get_view(nh) is .Some(e) { dde_ep_is_connected(e.status) } else { false }
+    if ok { nh } else { 0u64 }
+}

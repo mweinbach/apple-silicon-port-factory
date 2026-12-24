@@ -1,0 +1,720 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/window.rs (adapted from Wine 12.0-rc2
+// dlls/win32u/{defwnd,window}.c and dlls/{user32,win32u}/class.c).
+// Copyright 1993, 1994, 1996, 2003 Alexandre Julliard, 1995 Alex Korobka,
+// 1995 Martin von Loewis, 1998 Juergen Schmied, 2022 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core window queries, non-client adjustment, geometry/coordinate mapping,
+/// hierarchy/enumeration, class and window word/long access, names, and DC
+/// wrappers for `win32_user32_core`.
+namespace win32_user32_core
+
+priv const ERROR_INVALID_INDEX_CODE: u32 = 1413u32
+priv const WINDOWINFO_SIZE: u64 = 60u64
+priv const MAX_WINDOW_TEXT_UNITS: u64 = 16u64 * 1024u64 * 1024u64
+
+pub fn desktop_handle_allowed(hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if hwnd != User32CoreHost.desktop_hwnd() { return true }
+    if User32CoreHost.desktop_handle_allowed(hwnd) { return true }
+    set_last_error(ERROR_ACCESS_DENIED)
+    false
+}
+
+pub fn require_window(hwnd: u64) -> Option<HostWindowInfo> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let info = User32CoreHost.window_info(hwnd)
+    if info.is_none() {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+    }
+    info
+}
+
+pub fn is_top_level_info(w: HostWindowInfo) -> bool {
+    let desk = HWND_DESKTOP_PSEUDO
+    !w.message_only && (w.style & WS_CHILD == 0u32 || w.parent == 0u64 || w.parent == desk)
+}
+
+pub fn is_layout_child(w: HostWindowInfo, desk: u64) -> bool {
+    w.parent != 0u64 && w.parent != desk && !w.message_only && (w.style & WS_CHILD != 0u32)
+}
+
+pub fn is_child_of(hwnd: u64, parent: u64) -> bool needs { User32CoreHost } {
+    let cur = hwnd
+    for _ in 0u64..64u64 {
+        let .Some(w) = User32CoreHost.window_info(cur) else { return false }
+        if (w.style & WS_CHILD) == 0u32 || w.parent == 0u64 { return false }
+        if w.parent == parent { return true }
+        cur = w.parent
+    }
+    false
+}
+
+pub fn root_top_level_hwnd(hwnd: u64) -> Option<u64> needs { User32CoreHost } {
+    let desk = User32CoreHost.desktop_hwnd()
+    let cur = hwnd
+    for _ in 0u64..64u64 {
+        let .Some(w) = User32CoreHost.window_info(cur) else { return .None }
+        if (w.style & WS_CHILD) == 0u32 || w.parent == 0u64 || w.parent == desk {
+            return .Some(cur)
+        }
+        cur = w.parent
+    }
+    .None
+}
+
+pub fn nc_insets_for_scale_menu(style: u32, exstyle: u32, menu: bool, raw_scale: f64) -> (i32, i32, i32, i32) needs { User32CoreHost } {
+    if User32CoreHost.single_surface_mode() {
+        return (0i32, 0i32, 0i32, 0i32)
+    }
+    let scale = if raw_scale < 0.5 { 0.5 } else { raw_scale }
+    let border: i32 = 0i32
+    let has_caption = (style & WS_CAPTION) == WS_CAPTION
+
+    if (exstyle & (WS_EX_STATICEDGE | WS_EX_DLGMODALFRAME)) == WS_EX_STATICEDGE {
+        border += round_pos_f64_i32(1.0 * scale)
+    } else if (exstyle & WS_EX_DLGMODALFRAME) != 0u32 {
+        border += round_pos_f64_i32(3.0 * scale)
+    }
+    if (exstyle & WS_EX_CLIENTEDGE) != 0u32 {
+        border += round_pos_f64_i32(2.0 * scale)
+    }
+
+    if has_caption && (style & (WS_CHILD | WS_THICKFRAME)) == (WS_CHILD | WS_THICKFRAME) {
+        border += round_pos_f64_i32(4.0 * scale)
+    } else if !has_caption {
+        if (style & WS_THICKFRAME) != 0u32 {
+            border += round_pos_f64_i32(4.0 * scale)
+        } else if (style & WS_DLGFRAME) != 0u32 {
+            border += round_pos_f64_i32(3.0 * scale)
+        } else if (style & WS_BORDER) != 0u32 {
+            border += round_pos_f64_i32(1.0 * scale)
+        }
+    }
+
+    let top = border
+    if has_caption {
+        let cap_pt = if (exstyle & WS_EX_TOOLWINDOW) != 0u32 { 22.0 } else { User32CoreHost.titlebar_height_pt() }
+        top += round_pos_f64_i32(cap_pt * scale)
+    }
+    if menu {
+        top += round_pos_f64_i32(20.0 * scale)
+    }
+    (border, top, border, border)
+}
+
+priv fn adjust_rect_impl(rect_va: u64, style: u32, menu: i32, exstyle: u32, scale: f64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if rect_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_buffer_err(rect_va, 16u64, 1u64, true) {
+        return WIN32_FALSE
+    }
+    let .Some(cur) = rd_rect(rect_va) else {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let (l, t, rr, b) = nc_insets_for_scale_menu(style, exstyle, menu != 0i32, scale)
+    let out = rect_new(
+        sat_sub_i32(cur.left, l),
+        sat_sub_i32(cur.top, t),
+        sat_add_i32(cur.right, rr),
+        sat_add_i32(cur.bottom, b),
+    )
+    let _ = wr_rect(rect_va, out)
+    WIN32_TRUE
+}
+
+pub fn u32_adjust_window_rect(rect_va: u64, style: u32, menu: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    adjust_rect_impl(rect_va, style, menu, 0u32, User32CoreHost.display_scale())
+}
+
+pub fn u32_adjust_window_rect_ex_for_dpi(rect_va: u64, style: u32, menu: i32, exstyle: u32, dpi_arg: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if dpi_arg == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    adjust_rect_impl(rect_va, style, menu, exstyle, dpi_arg.to_f64() / 96.0)
+}
+
+pub fn u32_is_window(hwnd: u64) -> i32 needs { User32CoreHost } {
+    bool_to_i32(User32CoreHost.window_exists(hwnd))
+}
+
+pub fn u32_is_window_visible(hwnd: u64) -> i32 needs { User32CoreHost } {
+    let cur = hwnd
+    for _ in 0u64..64u64 {
+        let .Some(w) = User32CoreHost.window_info(cur) else { return WIN32_FALSE }
+        if w.message_only || !w.visible { return WIN32_FALSE }
+        if (w.style & WS_CHILD) == 0u32 { return WIN32_TRUE }
+        cur = w.parent
+    }
+    WIN32_FALSE
+}
+
+pub fn u32_is_zoomed(hwnd: u64) -> i32 needs { User32CoreHost } {
+    if User32CoreHost.window_info(hwnd) is .Some(w) { bool_to_i32(w.maximized) } else { WIN32_FALSE }
+}
+
+pub fn u32_is_window_enabled(hwnd: u64) -> i32 needs { User32CoreHost } {
+    if User32CoreHost.window_info(hwnd) is .Some(w) { bool_to_i32(w.enabled) } else { WIN32_FALSE }
+}
+
+pub fn u32_bring_window_to_top(hwnd: u64) -> i32 needs { User32CoreHost } {
+    bool_to_i32(User32CoreHost.set_window_pos(hwnd, 0u64, 0i32, 0i32, 0i32, 0i32, SWP_NOMOVE | SWP_NOSIZE))
+}
+
+pub fn u32_end_task(mut state: User32CoreState, hwnd: u64, shutdown: i32, force: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if shutdown != 0i32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    if User32CoreHost.is_main_thread() {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    if w.destroying || state.close_pending.contains(hwnd) {
+        set_last_error(ERROR_BUSY)
+        return WIN32_FALSE
+    }
+    let _ = state.close_pending.insert(hwnd)
+    let res = send_timeout_internal(mut state, hwnd, WM_CLOSE, 0u64, 0u64, 0u32, 5000u32)
+    let _ = state.close_pending.remove(hwnd)
+    if !User32CoreHost.window_exists(hwnd) {
+        return WIN32_TRUE
+    }
+    if force != 0i32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+    } else if res.is_some() {
+        set_last_error(ERROR_CANCELLED)
+    }
+    WIN32_FALSE
+}
+
+pub fn u32_get_double_click_time() -> u32 needs { User32CoreHost } {
+    User32CoreHost.double_click_time()
+}
+
+pub fn u32_show_window_async(hwnd: u64, cmd: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    if w.tid == current_tid() {
+        let _ = User32CoreHost.show_window(hwnd, cmd)
+    } else {
+        let _ = User32CoreHost.queue_show_window_async(w.tid, hwnd, cmd)
+    }
+    WIN32_TRUE
+}
+
+priv fn mapping_origin(hwnd: u64) -> Option<(U32Point, bool)> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !desktop_handle_allowed(hwnd) { return .None }
+    if hwnd == 0u64 || hwnd == User32CoreHost.desktop_hwnd() {
+        return .Some((U32Point { x: 0i32, y: 0i32 }, false))
+    }
+    let .Some(w) = require_window(hwnd) else { return .None }
+    let mirror = (w.exstyle & WS_EX_LAYOUTRTL) != 0u32
+    let x = if mirror { w.client.right } else { w.client.left }
+    .Some((U32Point { x, y: w.client.top }, mirror))
+}
+
+pub fn map_points_impl(from: u64, to: u64, pts_va: u64, count: u32) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if count > 0u32 && pts_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .None
+    }
+    if count != 0u32 && !guest_buffer_err(pts_va, 8u64, count.to_u64(), true) {
+        return .None
+    }
+    let .Some((a, src_rtl)) = mapping_origin(from) else { return .None }
+    let .Some((b, dst_rtl)) = mapping_origin(to) else { return .None }
+    let dx = if src_rtl { wrap_sub_i32(b.x, a.x) } else { wrap_sub_i32(a.x, b.x) }
+    let dy = wrap_sub_i32(a.y, b.y)
+    let mirror = src_rtl != dst_rtl
+    for i in 0u64..count.to_u64() {
+        let p = pts_va + i * 8u64
+        let .Some(pt) = rd_point(p) else {
+            set_last_error(ERROR_NOACCESS)
+            return .None
+        }
+        let nx = wrap_add_i32(pt.x, dx)
+        let ny = wrap_add_i32(pt.y, dy)
+        let fx = if mirror { wrap_neg_i32(nx) } else { nx }
+        let _ = wr_point(p, U32Point { x: fx, y: ny })
+    }
+    if mirror && count == 2u32 {
+        let lx = rd_i32(pts_va) ?? 0i32
+        let rx = rd_i32(pts_va + 8u64) ?? 0i32
+        let _ = wr_i32(pts_va, rx)
+        let _ = wr_i32(pts_va + 8u64, lx)
+    }
+    .Some(make_long_u32(dx, dy).cast_signed())
+}
+
+pub fn u32_map_window_points(from: u64, to: u64, pts_va: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(off) = map_points_impl(from, to, pts_va, count) else { return 0i32 }
+    set_last_error(ERROR_SUCCESS)
+    off
+}
+
+pub fn u32_get_window_info(hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    if out_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_buffer_err(out_va, WINDOWINFO_SIZE, 1u64, true) {
+        return WIN32_FALSE
+    }
+    let active: u32 = if User32CoreHost.active_window() == hwnd { 1u32 } else { 0u32 }
+    let cx_i = sat_sub_i32(w.client.left, w.outer.left)
+    let cy_i = sat_sub_i32(w.outer.bottom, w.client.bottom)
+    let cx: u32 = if cx_i > 0i32 { cx_i.cast_unsigned() } else { 0u32 }
+    let cy: u32 = if cy_i > 0i32 { cy_i.cast_unsigned() } else { 0u32 }
+    // `cbSize` at offset 0 is an ignored input field; leave it untouched.
+    let _ = wr_rect(out_va + 4u64, w.outer)
+    let _ = wr_rect(out_va + 20u64, w.client)
+    let _ = wr_u32(out_va + 36u64, w.style)
+    let _ = wr_u32(out_va + 40u64, w.exstyle)
+    let _ = wr_u32(out_va + 44u64, active)
+    let _ = wr_u32(out_va + 48u64, cx)
+    let _ = wr_u32(out_va + 52u64, cy)
+    let _ = wr_u16(out_va + 56u64, w.class_atom)
+    let _ = wr_u16(out_va + 58u64, 0x0400u16)
+    WIN32_TRUE
+}
+
+pub fn u32_set_window_display_affinity(hwnd: u64, affinity: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    let valid_mode = affinity == 0u32 || affinity == 1u32 || affinity == 0x11u32
+    let desk = User32CoreHost.desktop_hwnd()
+    let top = !w.message_only && ((w.style & WS_CHILD) == 0u32 || w.parent == 0u64 || w.parent == desk)
+    if !top || !valid_mode {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if affinity != 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_get_window_display_affinity(hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if require_window(hwnd).is_none() || out_va == 0u64 || !guest_buffer_err(out_va, 4u64, 1u64, true) {
+        if out_va == 0u64 && User32CoreHost.window_exists(hwnd) {
+            set_last_error(ERROR_NOACCESS)
+        }
+        return WIN32_FALSE
+    }
+    let _ = wr_u32(out_va, 0u32)
+    WIN32_TRUE
+}
+
+pub fn u32_get_parent(hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if hwnd == User32CoreHost.desktop_hwnd() { return 0u64 }
+    let .Some(w) = require_window(hwnd) else { return 0u64 }
+    if (w.style & WS_POPUP) != 0u32 {
+        w.owner
+    } else if (w.style & WS_CHILD) != 0u32 {
+        w.parent
+    } else {
+        0u64
+    }
+}
+
+pub fn u32_is_child(parent: u64, hwnd: u64) -> i32 needs { User32CoreHost } {
+    bool_to_i32(is_child_of(hwnd, parent))
+}
+
+pub fn u32_get_ancestor(hwnd: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let desk = User32CoreHost.desktop_hwnd()
+    if hwnd == desk || (flags != 1u32 && flags != 2u32 && flags != 3u32) {
+        return 0u64
+    }
+    let .Some(w) = require_window(hwnd) else { return 0u64 }
+    if flags == 1u32 {
+        if w.message_only { return HWND_MESSAGE }
+        if w.parent != 0u64 { return w.parent }
+        return desk
+    }
+    let cur = hwnd
+    for _ in 0u64..64u64 {
+        let .Some(cw) = User32CoreHost.window_info(cur) else { break }
+        if flags == 2u32 && is_layout_child(cw, desk) {
+            cur = cw.parent
+        } else if flags == 3u32 && (cw.style & WS_CHILD) != 0u32 && cw.parent != 0u64 {
+            cur = cw.parent
+        } else if flags == 3u32 && (cw.style & WS_POPUP) != 0u32 && cw.owner != 0u64 {
+            cur = cw.owner
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+pub fn invoke_window_enum(handles: [u64], cb: u64, lparam: u64, revalidate: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    for i in 0u64..handles.len() {
+        let h = handles[i]
+        if revalidate && !User32CoreHost.window_exists(h) { continue }
+        let .Some(rv) = User32CoreHost.call_guest8(cb, h, lparam, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        if low_u32(rv) == 0u32 { return WIN32_FALSE }
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_enum_windows(state: User32CoreState, cb: u64, lparam: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if cb == 0u64 { return WIN32_FALSE }
+    let raw = User32CoreHost.top_level_windows()
+    let handles: Vec<u64> = []
+    for i in 0u64..raw.len() {
+        let h = raw[i]
+        if state.window_filter_disabled {
+            handles.push(h)
+        } else if User32CoreHost.window_info(h) is .Some(w) {
+            if w.non_immersive { handles.push(h) }
+        }
+    }
+    invoke_window_enum(handles.view_of(), cb, lparam, false)
+}
+
+pub fn u32_enum_thread_windows(tid: u32, cb: u64, lparam: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if cb == 0u64 { return WIN32_FALSE }
+    let raw = User32CoreHost.top_level_windows()
+    for i in 0u64..raw.len() {
+        let h = raw[i]
+        if User32CoreHost.window_info(h) is .Some(w) {
+            if w.tid == tid {
+                let .Some(rv) = User32CoreHost.call_guest8(cb, h, lparam, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+                    set_last_error(ERROR_INVALID_PARAMETER)
+                    return WIN32_FALSE
+                }
+                if low_u32(rv) == 0u32 { return WIN32_FALSE }
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+priv enum FindClassKey {
+    Atom(u16)
+    Name(Vec<u16>)
+}
+
+priv fn read_find_class(ptr: u64, ansi: bool) -> Option<FindClassKey> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if ptr == 0u64 { return .None }
+    if ptr <= 0xFFFFu64 { return .Some(.Atom(ptr.to_u16())) }
+    let .Some(s) = guest_read_text(ptr, ansi, if ansi { 1024u64 } else { 256u64 }) else {
+        set_last_error(ERROR_NOACCESS)
+        return .None
+    }
+    .Some(.Name(str_to_u16_units(s)))
+}
+
+priv fn read_find_title(ptr: u64, ansi: bool) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if ansi {
+        let .Some(s) = guest_read_text(ptr, true, MAX_WINDOW_TEXT_UNITS) else {
+            set_last_error(ERROR_NOACCESS)
+            return .None
+        }
+        return .Some(str_to_u16_units(s))
+    }
+    let .Some(u) = guest_read_units(ptr, false, MAX_WINDOW_TEXT_UNITS) else {
+        set_last_error(ERROR_NOACCESS)
+        return .None
+    }
+    .Some(move u)
+}
+
+priv fn find_window_ex_impl(parent: u64, child_after: u64, class_va: u64, title_va: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let class_key: Option<FindClassKey> = .None
+    if class_va != 0u64 {
+        let .Some(k) = read_find_class(class_va, ansi) else { return 0u64 }
+        class_key = .Some(move k)
+    }
+    let title_key: Option<Vec<u16>> = .None
+    if title_va != 0u64 {
+        let .Some(t) = read_find_title(title_va, ansi) else { return 0u64 }
+        title_key = .Some(move t)
+    }
+    let desk = User32CoreHost.desktop_hwnd()
+    let list: Vec<u64> = []
+    if parent == 0u64 || parent == desk {
+        let tops = User32CoreHost.top_level_windows()
+        for i in 0u64..tops.len() { list.push(tops[i]) }
+        if parent == 0u64 && child_after == 0u64 {
+            let mos = User32CoreHost.message_only_windows()
+            for i in 0u64..mos.len() { list.push(mos[i]) }
+        }
+    } else if parent == HWND_MESSAGE {
+        let mos = User32CoreHost.message_only_windows()
+        for i in 0u64..mos.len() { list.push(mos[i]) }
+    } else if User32CoreHost.window_exists(parent) {
+        let ch = User32CoreHost.children_of(parent)
+        for i in 0u64..ch.len() { list.push(ch[i]) }
+    } else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let start: u64 = 0u64
+    if child_after != 0u64 {
+        let found = for i in 0u64..list.len() {
+            if list[i] == child_after {
+                start = i + 1u64
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return 0u64 }
+    }
+    for i in start..list.len() {
+        let h = list[i]
+        let .Some(w) = User32CoreHost.window_info(h) else { continue }
+        let cls_ok = true
+        if class_key is .Some(ck) {
+            match ck {
+                .Atom(a) => { cls_ok = w.class_atom == a }
+                .Name(nu) => {
+                    let wu = str_to_u16_units(w.class_name)
+                    cls_ok = u16_vec_eq_ci(wu.view_of(), nu.view_of())
+                }
+            }
+        }
+        if !cls_ok { continue }
+        let title_ok = true
+        if title_key is .Some(tu) {
+            title_ok = w.text_units.len() == tu.len() && u16_vec_eq_ci(w.text_units.view_of(), tu.view_of())
+        }
+        if title_ok { return h }
+    }
+    0u64
+}
+
+pub fn u32_find_window_w(class_va: u64, title_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    find_window_ex_impl(User32CoreHost.desktop_hwnd(), 0u64, class_va, title_va, false)
+}
+
+pub fn u32_find_window_a(class_va: u64, title_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    find_window_ex_impl(User32CoreHost.desktop_hwnd(), 0u64, class_va, title_va, true)
+}
+
+pub fn u32_find_window_ex_w(parent: u64, child_after: u64, class_va: u64, title_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !desktop_handle_allowed(parent) { return 0u64 }
+    find_window_ex_impl(parent, child_after, class_va, title_va, false)
+}
+
+pub fn u32_get_window_context_help_id(state: User32CoreState, hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if require_window(hwnd).is_none() { return 0u32 }
+    state.help_ids.lookup(hwnd) ?? 0u32
+}
+
+pub fn u32_set_window_context_help_id(mut state: User32CoreState, hwnd: u64, id: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if require_window(hwnd).is_none() { return WIN32_FALSE }
+    state.help_ids.insert(hwnd, id)
+    WIN32_TRUE
+}
+
+priv fn window_word_impl(hwnd: u64, index: i32, write: bool, value: u16) -> u16 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return 0u16 }
+    if index == GWLP_USERDATA {
+        let old = low_u16(w.userdata)
+        if write {
+            let _ = User32CoreHost.set_window_userdata(hwnd, value.to_u64())
+        }
+        return old
+    }
+    if index == 0i32 && w.is_button {
+        return User32CoreHost.button_word_rw(hwnd, write, value)
+    }
+    if index < 0i32 || w.is_button || (index.cast_unsigned().to_u64() + 2u64) > w.wnd_extra_len.to_u64() {
+        set_last_error(ERROR_INVALID_INDEX_CODE)
+        return 0u16
+    }
+    let .Some(old) = User32CoreHost.window_extra_word_rw(hwnd, index, write, value) else {
+        set_last_error(ERROR_INVALID_INDEX_CODE)
+        return 0u16
+    }
+    old
+}
+
+pub fn u32_get_window_word(hwnd: u64, index: i32) -> u16 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    window_word_impl(hwnd, index, false, 0u16)
+}
+
+pub fn u32_set_window_word(hwnd: u64, index: i32, value: u16) -> u16 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    window_word_impl(hwnd, index, true, value)
+}
+
+pub fn u32_set_window_long_ptr_a(hwnd: u64, index: i32, value: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if require_window(hwnd).is_none() { return 0u64 }
+    User32CoreHost.set_window_long_ptr(hwnd, index, value, true)
+}
+
+pub fn u32_set_window_long_a(hwnd: u64, index: i32, value: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if require_window(hwnd).is_none() { return 0i32 }
+    User32CoreHost.set_window_long_a(hwnd, index, value)
+}
+
+priv fn class_value_impl(hwnd: u64, idx: i32, width: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if require_window(hwnd).is_none() { return 0u64 }
+    if idx >= 0i32 {
+        let .Some(v) = User32CoreHost.class_extra_rw(hwnd, idx.cast_unsigned(), width, false, 0u64) else {
+            set_last_error(ERROR_INVALID_INDEX_CODE)
+            return 0u64
+        }
+        return v
+    }
+    let .Some(c) = User32CoreHost.class_info(hwnd) else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    match idx {
+        GCLP_MENUNAME => c.menu_name
+        GCLP_HBRBACKGROUND => c.background
+        GCLP_HCURSOR => c.cursor
+        GCLP_HICON => c.icon
+        GCLP_HMODULE => c.instance
+        GCL_CBWNDEXTRA => c.wnd_extra.to_i64().cast_unsigned()
+        GCL_CBCLSEXTRA => c.cls_extra.to_i64().cast_unsigned()
+        GCLP_WNDPROC => c.wndproc
+        GCL_STYLE => c.style.to_u64()
+        GCW_ATOM => c.atom.to_u64()
+        GCLP_HICONSM => c.icon_sm
+        _ => {
+            set_last_error(ERROR_INVALID_INDEX_CODE)
+            0u64
+        }
+    }
+}
+
+priv fn replace_class_value_impl(hwnd: u64, idx: i32, width: u32, value: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if require_window(hwnd).is_none() { return 0u64 }
+    if idx >= 0i32 {
+        let .Some(v) = User32CoreHost.class_extra_rw(hwnd, idx.cast_unsigned(), width, true, value) else {
+            set_last_error(ERROR_INVALID_INDEX_CODE)
+            return 0u64
+        }
+        return v
+    }
+    match idx {
+        GCLP_MENUNAME | GCLP_HBRBACKGROUND | GCLP_HCURSOR | GCLP_HICON | GCLP_HMODULE | GCLP_WNDPROC | GCL_STYLE | GCLP_HICONSM => {
+            let .Some(old) = User32CoreHost.set_class_field(hwnd, idx, value) else {
+                set_last_error(ERROR_INVALID_INDEX_CODE)
+                return 0u64
+            }
+            old
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_INDEX_CODE)
+            0u64
+        }
+    }
+}
+
+pub fn u32_get_class_long_ptr_w(hwnd: u64, idx: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { class_value_impl(hwnd, idx, 8u32) }
+pub fn u32_get_class_long_ptr_a(hwnd: u64, idx: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { class_value_impl(hwnd, idx, 8u32) }
+pub fn u32_get_class_long_w(hwnd: u64, idx: i32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { low_u32(class_value_impl(hwnd, idx, 4u32)) }
+pub fn u32_get_class_long_a(hwnd: u64, idx: i32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { low_u32(class_value_impl(hwnd, idx, 4u32)) }
+pub fn u32_get_class_word(hwnd: u64, idx: i32) -> u16 needs { port_guest_mem.GuestMemSys, User32CoreHost } { low_u16(class_value_impl(hwnd, idx, 2u32)) }
+pub fn u32_set_class_long_ptr_w(hwnd: u64, idx: i32, v: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { replace_class_value_impl(hwnd, idx, 8u32, v) }
+pub fn u32_set_class_long_ptr_a(hwnd: u64, idx: i32, v: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { replace_class_value_impl(hwnd, idx, 8u32, v) }
+pub fn u32_set_class_long_w(hwnd: u64, idx: i32, v: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { low_u32(replace_class_value_impl(hwnd, idx, 4u32, v.to_u64())) }
+pub fn u32_set_class_long_a(hwnd: u64, idx: i32, v: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { low_u32(replace_class_value_impl(hwnd, idx, 4u32, v.to_u64())) }
+pub fn u32_set_class_word(hwnd: u64, idx: i32, v: u16) -> u16 needs { port_guest_mem.GuestMemSys, User32CoreHost } { low_u16(replace_class_value_impl(hwnd, idx, 2u32, v.to_u64())) }
+
+priv fn class_name_impl(hwnd: u64, out_va: u64, count: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if out_va == 0u64 || count <= 0i32 { return 0i32 }
+    let .Some(w) = require_window(hwnd) else { return 0i32 }
+    let (n, _) = guest_write_name(w.class_name, out_va, count.cast_unsigned().to_u64(), wide)
+    low_u32(n).cast_signed()
+}
+
+pub fn u32_get_class_name_w(hwnd: u64, out_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { class_name_impl(hwnd, out_va, count, true) }
+pub fn u32_get_class_name_a(hwnd: u64, out_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { class_name_impl(hwnd, out_va, count, false) }
+
+priv fn real_class_name_impl(hwnd: u64, out_va: u64, count: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if out_va == 0u64 || count == 0u32 { return 0u32 }
+    let .Some(w) = require_window(hwnd) else { return 0u32 }
+    let name = if !w.builtin_class_name.is_empty() { w.builtin_class_name } else { w.class_name }
+    let (n, _) = guest_write_name(name, out_va, count.to_u64(), wide)
+    low_u32(n)
+}
+
+pub fn u32_real_get_window_class_w(hwnd: u64, out_va: u64, count: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { real_class_name_impl(hwnd, out_va, count, true) }
+pub fn u32_real_get_window_class_a(hwnd: u64, out_va: u64, count: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { real_class_name_impl(hwnd, out_va, count, false) }
+
+priv fn window_module_file_name_impl(hwnd: u64, out_va: u64, cap: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return 0u32 }
+    if out_va == 0u64 || cap == 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(name) = User32CoreHost.module_path(w.instance) else {
+        set_last_error(ERROR_MOD_NOT_FOUND)
+        return 0u32
+    }
+    let (n, truncated) = guest_write_name(name, out_va, cap.to_u64(), wide)
+    if truncated {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        cap
+    } else {
+        low_u32(n)
+    }
+}
+
+pub fn u32_get_window_module_file_name_w(hwnd: u64, out_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { window_module_file_name_impl(hwnd, out_va, cap, true) }
+pub fn u32_get_window_module_file_name_a(hwnd: u64, out_va: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { window_module_file_name_impl(hwnd, out_va, cap, false) }
+
+pub fn u32_get_window_text_length_w(mut state: User32CoreState, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return 0i32 }
+    if w.tid == current_tid() {
+        let r = send_timeout_internal(mut state, hwnd, WM_GETTEXTLENGTH, 0u64, 0u64, 0u32, INFINITE_MS) ?? 0u64
+        return low_u32(r).cast_signed()
+    }
+    low_u32(w.text_units.len()).cast_signed()
+}
+
+pub fn u32_get_window_dc(hwnd: u64) -> u64 needs { User32CoreHost } {
+    User32CoreHost.acquire_window_dc(hwnd, 0u64, DCX_USESTYLE | DCX_WINDOW)
+}
+
+pub fn u32_get_dc_ex(hwnd: u64, clip: u64, flags: u32) -> u64 needs { User32CoreHost } {
+    User32CoreHost.acquire_window_dc(hwnd, clip, flags)
+}
+
+pub fn u32_get_dpi_for_system() -> u32 needs { User32CoreHost } {
+    if (User32CoreHost.thread_dpi_context() & 0xFu32) == 0u32 { 96u32 } else { User32CoreHost.system_dpi() }
+}
+
+pub fn u32_is_window_unicode(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    let ansi = if w.wndproc == WNDPROC_HANDLE_DEF_WINDOW_A || w.wndproc == WNDPROC_HANDLE_DEF_DLG_A {
+        true
+    } else if w.wndproc == WNDPROC_HANDLE_DEF_WINDOW_W || w.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
+        false
+    } else if w.proc_ansi >= 0i32 {
+        w.proc_ansi != 0i32
+    } else {
+        !w.class_unicode
+    }
+    if w.wndproc == WNDPROC_HANDLE_DEF_DLG_A || w.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
+        return bool_to_i32(User32CoreHost.dialog_is_unicode(hwnd) ?? !ansi)
+    }
+    bool_to_i32(!ansi)
+}
+
+pub fn u32_logical_physical_point(hwnd: u64, pt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !desktop_handle_allowed(hwnd) { return WIN32_FALSE }
+    if hwnd != User32CoreHost.desktop_hwnd() && require_window(hwnd).is_none() {
+        return WIN32_FALSE
+    }
+    if pt_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    bool_to_i32(guest_buffer_err(pt_va, 8u64, 1u64, true))
+}

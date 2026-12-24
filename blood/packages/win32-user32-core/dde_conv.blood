@@ -1,0 +1,730 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/dde/manager/conversation.rs (derived
+// from Wine 12.0-rc2 dlls/user32/dde_server.c, dde_client.c, dde_misc.c, and
+// ddeml.h). Copyright 1997 Alexandre Julliard and Len White, 1999 Keith
+// Matthews, 2000 Corel, 2001 Eric Pouech, 2003-2005 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// In-process DDEML service discovery, conversations, conversation lists, and
+/// conversation queries (`DdeNameService`, `DdeConnect`, `DdeDisconnect`,
+/// `DdeConnectList`, `DdeQueryNextServer`, `DdeDisconnectList`,
+/// `DdeImpersonateClient`, `DdeSetUserHandle`, `DdeQueryConvInfo`).
+namespace win32_user32_core
+
+priv const DNS_REGISTER: u32 = 1u32
+priv const DNS_UNREGISTER: u32 = 2u32
+priv const DNS_FILTERON: u32 = 4u32
+priv const DNS_FILTEROFF: u32 = 8u32
+pub const ST_CONNECTED: u32 = 1u32
+pub const ST_ADVISE: u32 = 2u32
+pub const ST_ISLOCAL: u32 = 4u32
+pub const ST_BLOCKED: u32 = 8u32
+pub const ST_CLIENT: u32 = 0x10u32
+pub const ST_TERMINATED: u32 = 0x20u32
+pub const ST_INLIST: u32 = 0x40u32
+pub const ST_BLOCKNEXT: u32 = 0x80u32
+pub const ST_ISSELF: u32 = 0x100u32
+pub const QID_SYNC: u32 = 0xFFFF_FFFFu32
+priv const CONVINFO_SIZE: u64 = 144u64
+/// Base conversation/list token (`0x00` top byte, aligned to 4 so bit 0 is query-only).
+priv const DDE_CONV_TOKEN_BASE: u64 = 0x4D00_0000u64
+
+@derive(Copy, Default, Eq)
+pub struct DdeService {
+    pub owner: u32 = 0u32
+    pub name: u16 = 0u16
+    pub alias: u16 = 0u16
+}
+
+@derive(Copy, Default, Eq)
+pub struct DdeLink {
+    pub item: u16 = 0u16
+    pub format: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub waiting: bool = false
+    pub dirty: bool = false
+}
+
+pub struct DdeEndpoint {
+    pub owner: u32
+    pub partner: u64
+    pub service: u16
+    pub requested: u16
+    pub topic: u16
+    pub context: [u32; 9]
+    pub identity: HostDdeIdentity
+    pub status: u32
+    pub user: u64
+    pub list: u64
+    pub links: Vec<DdeLink>
+}
+
+pub struct DdeConvList {
+    pub owner: u32
+    pub handles: Vec<u64>
+}
+
+@derive(Copy, Default, Eq)
+pub struct DdeConnectQuery {
+    pub client: u32 = 0u32
+    pub service: u16 = 0u16
+    pub topic: u16 = 0u16
+    pub context: [u32; 9] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    pub identity: HostDdeIdentity = HostDdeIdentity {}
+}
+
+pub fn dde_ep_is_client(status: u32) -> bool { (status & ST_CLIENT) != 0u32 }
+pub fn dde_ep_is_connected(status: u32) -> bool { (status & ST_CONNECTED) != 0u32 }
+
+pub fn dde_ep_matches(service: u16, requested: u16, topic: u16, want_svc: u16, want_topic: u16) -> bool {
+    let svc_ok = want_svc == 0u16 || service == want_svc || requested == want_svc
+    let top_ok = want_topic == 0u16 || topic == want_topic
+    svc_ok && top_ok
+}
+
+pub fn dde_alloc_token(mut state: User32CoreState) -> Option<u64> {
+    let .Some(n) = checked_add32(state.dde_next_token, 1u32) else { return .None }
+    state.dde_next_token = n
+    .Some(DDE_CONV_TOKEN_BASE + n.to_u64() * 4u64)
+}
+
+pub fn dde_hub_visible(state: User32CoreState, id: u32, atom: u16) -> bool {
+    for hk in state.dde_endpoints.keys_view() {
+        if state.dde_endpoints.get_view(hk) is .Some(e) {
+            if e.owner != id { continue }
+            if e.service == atom || e.requested == atom || e.topic == atom { return true }
+            for i in 0u64..e.links.len() {
+                if e.links[i].item == atom { return true }
+            }
+            if dde_txns_visible(state, hk, atom) { return true }
+        }
+    }
+    false
+}
+
+priv fn dde_remove_endpoint(mut state: User32CoreState, h: u64) needs { User32CoreHost } {
+    let .Some(e) = (move state.dde_endpoints.remove(h)) else { return }
+    User32CoreHost.meter_released(1u32)
+    if e.list != 0u64 {
+        if move state.dde_lists.remove(e.list) is .Some(lst) {
+            let kept: Vec<u64> = []
+            for i in 0u64..lst.handles.len() {
+                if lst.handles[i] != h { kept.push(lst.handles[i]) }
+            }
+            state.dde_lists.insert(e.list, DdeConvList { owner: lst.owner, handles: move kept })
+        }
+    }
+    dde_atom_release(mut state, e.service)
+    dde_atom_release(mut state, e.requested)
+    dde_atom_release(mut state, e.topic)
+    for i in 0u64..e.links.len() { dde_atom_release(mut state, e.links[i].item) }
+}
+
+priv fn dde_broadcast_service(mut state: User32CoreState, svc: DdeService, kind: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let ids: Vec<u32> = []
+    for k in state.dde_instances.keys_view() { ids.push(k) }
+    ids.sort()
+    for i in 0u64..ids.len() {
+        dde_notify_event(mut state, ids[i], kind, svc.name, svc.alias)
+    }
+}
+
+priv fn dde_unregister_services(mut state: User32CoreState, owner: u32, name: u64) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let kept: Vec<DdeService> = []
+    let removed: Vec<DdeService> = []
+    for i in 0u64..state.dde_services.len() {
+        let s = state.dde_services[i]
+        if s.owner == owner && (name == 0u64 || name == s.name.to_u64()) {
+            removed.push(s)
+        } else {
+            kept.push(s)
+        }
+    }
+    state.dde_services = move kept
+    for i in 0u64..removed.len() {
+        let s = removed[i]
+        dde_broadcast_service(mut state, s, XTYP_UNREGISTER)
+        dde_atom_release(mut state, s.name)
+        dde_atom_release(mut state, s.alias)
+    }
+}
+
+pub fn u32_dde_name_service(mut state: User32CoreState, id: u32, name: u64, reserved: u64, command: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !dde_require_owned(mut state, id) { return 0u64 }
+    let op = command & (DNS_REGISTER | DNS_UNREGISTER)
+    let filt = command & (DNS_FILTERON | DNS_FILTEROFF)
+    if reserved != 0u64 || command == 0u32 || (command & (15u32 ^ 0xFFFF_FFFFu32)) != 0u32 || op == 3u32 || filt == 12u32 || (op == DNS_REGISTER && name == 0u64) {
+        dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    let bad_usage = if state.dde_instances.get_view(id) is .Some(i) { dde_client_only(i.flags) || i.closing } else { true }
+    if bad_usage {
+        dde_fail(mut state, id, DMLERR_DLL_USAGE)
+        return 0u64
+    }
+    if name != 0u64 && !dde_can_use(state, id, name) {
+        dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    let registered: Option<DdeService> = .None
+    if op == DNS_REGISTER {
+        for i in 0u64..state.dde_services.len() {
+            if state.dde_services[i].owner == id && state.dde_services[i].name.to_u64() == name {
+                dde_fail(mut state, id, DMLERR_DLL_USAGE)
+                return 0u64
+            }
+        }
+        let .Some(base_atom) = dde_atom_retain(mut state, name) else {
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            return 0u64
+        }
+        let base_units = dde_atom_name(state, name) ?? []
+        let suffix_str = "(0x${format_hex_u64_lower((id.to_u64() << 16u64) | name)})"
+        let suffix_units = str_to_u16_units(suffix_str)
+        let max_base = sat_sub64(255u64, suffix_units.len())
+        let take = if base_units.len() < max_base { base_units.len() } else { max_base }
+        if take > 0u64 && base_units[take - 1u64] >= 0xD800u16 && base_units[take - 1u64] <= 0xDBFFu16 {
+            take -= 1u64
+        }
+        let alias_units: Vec<u16> = Vec.with_capacity(take + suffix_units.len())
+        for i in 0u64..take { alias_units.push(base_units[i]) }
+        for i in 0u64..suffix_units.len() { alias_units.push(suffix_units[i]) }
+        let alias_atom = atom_add_units(mut state, false, alias_units.view_of())
+        if alias_atom == 0u16 {
+            dde_atom_release(mut state, base_atom)
+            dde_fail(mut state, id, DMLERR_LOW_MEMORY)
+            return 0u64
+        }
+        let svc = DdeService { owner: id, name: base_atom, alias: alias_atom }
+        state.dde_services.push(svc)
+        registered = .Some(svc)
+    }
+    if move state.dde_instances.remove(id) is .Some(inst) {
+        if filt == DNS_FILTERON { inst.flags = inst.flags | APPCMD_FILTERINITS }
+        else if filt == DNS_FILTEROFF { inst.flags = inst.flags & (APPCMD_FILTERINITS ^ 0xFFFF_FFFFu32) }
+        state.dde_instances.insert(id, move inst)
+    }
+    if op == DNS_UNREGISTER {
+        dde_unregister_services(mut state, id, name)
+    } else if registered is .Some(svc) {
+        dde_broadcast_service(mut state, svc, XTYP_REGISTER)
+    }
+    1u64
+}
+
+priv fn dde_query_release(mut state: User32CoreState, q: DdeConnectQuery) needs { User32CoreHost } {
+    dde_atom_release(mut state, q.service)
+    dde_atom_release(mut state, q.topic)
+}
+
+priv fn dde_query_parse(mut state: User32CoreState, id: u32, svc: u64, topic: u64, ctx_va: u64) -> Option<DdeConnectQuery> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !dde_require_owned(mut state, id) { return .None }
+    let (closing, is_mon, unicode) = if state.dde_instances.get_view(id) is .Some(i) {
+        (i.closing, (i.flags & APPCLASS_MONITOR) != 0u32, i.unicode)
+    } else {
+        return .None
+    }
+    if closing || is_mon {
+        dde_fail(mut state, id, DMLERR_DLL_USAGE)
+        return .None
+    }
+    let ctx: [u32; 9] = [36u32, 0u32, 0u32, if unicode { CP_WINUNICODE.cast_unsigned() } else { CP_WINANSI.cast_unsigned() }, 0u32, 0u32, 0u32, 0u32, 0u32]
+    if ctx_va != 0u64 {
+        if !guest_valid(ctx_va, 4u64, false) {
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            return .None
+        }
+        let cb = rd_u32(ctx_va) ?? 0u32
+        if (cb != 24u32 && cb != 36u32) || !guest_valid(ctx_va, cb.to_u64(), false) {
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            return .None
+        }
+        let words = (cb / 4u32).to_u64()
+        for wi in 0u64..words {
+            ctx[wi] = rd_u32(ctx_va + wi * 4u64) ?? 0u32
+        }
+    }
+    let svc_atom: u16 = 0u16
+    if svc != 0u64 {
+        if !dde_can_use(state, id, svc) {
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            return .None
+        }
+        let .Some(a) = dde_atom_retain(mut state, svc) else {
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            return .None
+        }
+        svc_atom = a
+    }
+    let top_atom: u16 = 0u16
+    if topic != 0u64 {
+        if !dde_can_use(state, id, topic) {
+            dde_atom_release(mut state, svc_atom)
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            return .None
+        }
+        let .Some(a) = dde_atom_retain(mut state, topic) else {
+            dde_atom_release(mut state, svc_atom)
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            return .None
+        }
+        top_atom = a
+    }
+    let identity = dde_qos_from_context(ctx)
+    .Some(DdeConnectQuery { client: id, service: svc_atom, topic: top_atom, context: ctx, identity })
+}
+
+priv fn dde_list_has_pair(state: User32CoreState, list: u64, svc: u16, topic: u16, server: u32) -> bool {
+    if list == 0u64 { return false }
+    let .Some(lst) = state.dde_lists.get_view(list) else { return false }
+    for i in 0u64..lst.handles.len() {
+        let h = lst.handles[i]
+        if state.dde_endpoints.get_view(h) is .Some(e) {
+            if dde_ep_is_connected(e.status) && dde_ep_matches(e.service, e.requested, e.topic, svc, topic) {
+                if state.dde_endpoints.get_view(e.partner) is .Some(p) {
+                    if p.owner == server { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn dde_establish(mut state: User32CoreState, q: DdeConnectQuery, server: u32, svc: u16, topic: u16, list: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let c_closing = if state.dde_instances.get_view(q.client) is .Some(i) { i.closing } else { true }
+    let s_closing = if state.dde_instances.get_view(server) is .Some(i) { i.closing } else { true }
+    if c_closing || s_closing { return .None }
+    if list != 0u64 && dde_list_has_pair(state, list, svc, topic, server) { return .None }
+    let .Some(ch) = dde_alloc_token(mut state) else { return .None }
+    let .Some(sh) = dde_alloc_token(mut state) else { return .None }
+    let status = ST_CONNECTED | ST_ISLOCAL | (if q.client == server { ST_ISSELF } else { 0u32 })
+    let s_svc = dde_atom_retain(mut state, svc.to_u64()) ?? 0u16
+    let s_top = dde_atom_retain(mut state, topic.to_u64()) ?? 0u16
+    let s_req = if q.service != 0u16 { dde_atom_retain(mut state, q.service.to_u64()) ?? 0u16 } else { 0u16 }
+    let c_svc = dde_atom_retain(mut state, svc.to_u64()) ?? 0u16
+    let c_top = dde_atom_retain(mut state, topic.to_u64()) ?? 0u16
+    let c_req = if q.service != 0u16 { dde_atom_retain(mut state, q.service.to_u64()) ?? 0u16 } else { 0u16 }
+    state.dde_endpoints.insert(sh, DdeEndpoint {
+        owner: server, partner: ch, service: s_svc, requested: s_req, topic: s_top,
+        context: q.context, identity: q.identity, status, user: 0u64, list: 0u64, links: [],
+    })
+    state.dde_endpoints.insert(ch, DdeEndpoint {
+        owner: q.client, partner: sh, service: c_svc, requested: c_req, topic: c_top,
+        context: q.context, identity: q.identity,
+        status: status | ST_CLIENT | (if list != 0u64 { ST_INLIST } else { 0u32 }),
+        user: 0u64, list, links: [],
+    })
+    User32CoreHost.meter_acquired(2u32)
+    if list != 0u64 {
+        if move state.dde_lists.remove(list) is .Some(lst) {
+            lst.handles.push(ch)
+            state.dde_lists.insert(list, move lst)
+        }
+    }
+    let empty_body: Vec<u8> = []
+    let self_flag: u64 = if q.client == server { 1u64 } else { 0u64 }
+    let conf = dde_invoke_event(mut state, server, XTYP_CONNECT_CONFIRM, 0u32, sh, topic, svc, DdeEventFlags { has_ctx: true }, q.context, empty_body.view_of(), 0u64, 0u64, self_flag)
+    if conf.is_err() {
+        dde_remove_endpoint(mut state, ch)
+        dde_remove_endpoint(mut state, sh)
+        return .None
+    }
+    let still_conn = if state.dde_endpoints.get_view(ch) is .Some(e) { dde_ep_is_connected(e.status) } else { false }
+    if still_conn { .Some(ch) } else {
+        dde_remove_endpoint(mut state, ch)
+        .None
+    }
+}
+
+pub fn dde_run_connect(mut state: User32CoreState, q: DdeConnectQuery, list: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let specific_owner: u32 = 0u32
+    let specific_name: u16 = 0u16
+    if q.service != 0u16 {
+        for i in 0u64..state.dde_services.len() {
+            if state.dde_services[i].alias == q.service {
+                specific_owner = state.dde_services[i].owner
+                specific_name = state.dde_services[i].name
+                break
+            }
+        }
+    }
+    let inst_ids: Vec<u32> = []
+    for k in state.dde_instances.keys_view() { inst_ids.push(k) }
+    inst_ids.sort()
+    let targets: Vec<(u32, u16)> = []
+    for i in 0u64..inst_ids.len() {
+        let sid = inst_ids[i]
+        let .Some(inst) = state.dde_instances.get_view(sid) else { continue }
+        if inst.closing || dde_client_only(inst.flags) || (inst.flags & CBF_FAIL_CONNECTIONS) != 0u32
+            || (sid == q.client && (inst.flags & CBF_FAIL_SELFCONNECTIONS) != 0u32)
+        {
+            continue
+        }
+        if specific_owner != 0u32 {
+            if sid == specific_owner { targets.push((sid, specific_name)) }
+            continue
+        }
+        let ok = (inst.flags & APPCMD_FILTERINITS) == 0u32
+        if !ok {
+            for j in 0u64..state.dde_services.len() {
+                if state.dde_services[j].owner == sid && (q.service == 0u16 || state.dde_services[j].name == q.service) {
+                    ok = true
+                    break
+                }
+            }
+        }
+        if ok { targets.push((sid, q.service)) }
+    }
+
+    let empty_body: Vec<u8> = []
+    for ti in 0u64..targets.len() {
+        let (server, svc_atom) = targets[ti]
+        if list != 0u64 && svc_atom != 0u16 && q.topic != 0u16 && dde_list_has_pair(state, list, svc_atom, q.topic, server) {
+            continue
+        }
+        let wild = svc_atom == 0u16 || q.topic == 0u16
+        let kind = if wild { XTYP_WILDCONNECT } else { XTYP_CONNECT }
+        let self_flag: u64 = if server == q.client { 1u64 } else { 0u64 }
+        let ans = dde_invoke_event(mut state, server, kind, 0u32, 0u64, q.topic, svc_atom, DdeEventFlags { has_ctx: true }, q.context, empty_body.view_of(), 0u64, 0u64, self_flag)
+        let .Ok(answer) = (move ans) else { continue }
+        let pairs: Vec<(u16, u16)> = []
+        if !wild {
+            if answer is .Value(v) {
+                if v != 0u64 && v != std.u64.MAX { pairs.push((svc_atom, q.topic)) }
+            }
+        } else if answer is .Data(data) {
+            let seen: Set<u32> = Set.new()
+            let off: u64 = 0u64
+            let terminated = false
+            let valid = true
+            while off + 16u64 <= data.len() {
+                let n64 = std.bytes.load_u64_le(data.view_of(), off)
+                let t64 = std.bytes.load_u64_le(data.view_of(), off + 8u64)
+                off += 16u64
+                if n64 == 0u64 && t64 == 0u64 {
+                    terminated = true
+                    break
+                }
+                if pairs.len() >= 4096u64 || !dde_can_use(state, server, n64) || !dde_can_use(state, server, t64) {
+                    valid = false
+                    break
+                }
+                let na = n64.to_u16()
+                let ta = t64.to_u16()
+                if (svc_atom != 0u16 && svc_atom != na) || (q.topic != 0u16 && q.topic != ta) { continue }
+                let pk = (na.to_u32() << 16u32) | ta.to_u32()
+                if seen.insert(pk) { pairs.push((na, ta)) }
+            }
+            if !terminated || !valid { pairs.clear() }
+        }
+        for pi in 0u64..pairs.len() {
+            let (ps, pt) = pairs[pi]
+            if dde_establish(mut state, q, server, ps, pt, list) is .Some(h) {
+                if list == 0u64 { return .Some(h) }
+            }
+        }
+    }
+    if list != 0u64 {
+        if state.dde_lists.get_view(list) is .Some(lst) {
+            if !lst.handles.is_empty() { return .Some(list) }
+        }
+    }
+    dde_fail(mut state, q.client, DMLERR_NO_CONV_ESTABLISHED)
+    .None
+}
+
+pub fn u32_dde_connect(mut state: User32CoreState, id: u32, svc: u64, topic: u64, ctx_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(q) = dde_query_parse(mut state, id, svc, topic, ctx_va) else { return 0u64 }
+    let res = dde_run_connect(mut state, q, 0u64) ?? 0u64
+    dde_query_release(mut state, q)
+    res
+}
+
+pub fn dde_disconnect_impl(mut state: User32CoreState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let (owner, partner, connected) = if state.dde_endpoints.get_view(h) is .Some(e) {
+        (e.owner, e.partner, dde_ep_is_connected(e.status))
+    } else {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    if !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    if !connected {
+        dde_remove_endpoint(mut state, h)
+        return WIN32_TRUE
+    }
+    if move state.dde_endpoints.remove(h) is .Some(e) {
+        e.status = (e.status & (ST_CONNECTED ^ 0xFFFF_FFFFu32)) | ST_TERMINATED
+        state.dde_endpoints.insert(h, move e)
+    }
+    let partner_owner: u32 = 0u32
+    let partner_is_client = false
+    if move state.dde_endpoints.remove(partner) is .Some(pe) {
+        pe.status = (pe.status & (ST_CONNECTED ^ 0xFFFF_FFFFu32)) | ST_TERMINATED
+        partner_owner = pe.owner
+        partner_is_client = dde_ep_is_client(pe.status)
+        state.dde_endpoints.insert(partner, move pe)
+    }
+    dde_txns_cancel(mut state, h)
+    if partner_owner != 0u32 {
+        let empty_ctx: [u32; 9] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        let empty_body: Vec<u8> = []
+        let self_f: u64 = if partner_owner == owner { 1u64 } else { 0u64 }
+        let _ = dde_invoke_event(mut state, partner_owner, XTYP_DISCONNECT, 0u32, partner, 0u16, 0u16, DdeEventFlags {}, empty_ctx, empty_body.view_of(), 0u64, 0u64, self_f)
+    }
+    dde_remove_endpoint(mut state, h)
+    if !partner_is_client {
+        dde_remove_endpoint(mut state, partner)
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_dde_disconnect(mut state: User32CoreState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    dde_disconnect_impl(mut state, h)
+}
+
+pub fn u32_dde_impersonate_client(mut state: User32CoreState, h: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(e) = state.dde_endpoints.get_view(h) else {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    let owner = e.owner
+    let is_cli = dde_ep_is_client(e.status)
+    let is_conn = dde_ep_is_connected(e.status)
+    let partner = e.partner
+    let id = e.identity
+    if !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    let peer_ok = if state.dde_endpoints.get_view(partner) is .Some(pe) {
+        dde_ep_is_connected(pe.status) && dde_ep_is_client(pe.status) && pe.partner == h
+    } else {
+        false
+    }
+    if is_cli || !is_conn || !peer_ok {
+        dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    dde_qos_apply(id)
+}
+
+pub fn u32_dde_connect_list(mut state: User32CoreState, id: u32, svc: u64, topic: u64, old: u64, ctx_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(q) = dde_query_parse(mut state, id, svc, topic, ctx_va) else { return 0u64 }
+    if old != 0u64 {
+        let ok_old = if state.dde_lists.get_view(old) is .Some(l) { l.owner == id } else { false }
+        if !ok_old {
+            dde_query_release(mut state, q)
+            dde_fail(mut state, id, DMLERR_INVALIDPARAMETER)
+            return 0u64
+        }
+    }
+    let .Some(list) = dde_alloc_token(mut state) else {
+        dde_query_release(mut state, q)
+        dde_fail(mut state, id, DMLERR_LOW_MEMORY)
+        return 0u64
+    }
+    let handles: Vec<u64> = []
+    let stale: Vec<u64> = []
+    if old != 0u64 {
+        if move state.dde_lists.remove(old) is .Some(prev) {
+            for i in 0u64..prev.handles.len() {
+                let h = prev.handles[i]
+                if move state.dde_endpoints.remove(h) is .Some(e) {
+                    if dde_ep_is_connected(e.status) && dde_ep_matches(e.service, e.requested, e.topic, low_u16(svc), low_u16(topic)) {
+                        e.list = list
+                        handles.push(h)
+                    } else {
+                        stale.push(h)
+                    }
+                    state.dde_endpoints.insert(h, move e)
+                }
+            }
+        }
+    }
+    state.dde_lists.insert(list, DdeConvList { owner: id, handles: move handles })
+    for i in 0u64..stale.len() { let _ = dde_disconnect_impl(mut state, stale[i]) }
+    let ok = dde_run_connect(mut state, q, list).is_some()
+    dde_query_release(mut state, q)
+    if ok { list } else {
+        let _ = state.dde_lists.remove(list)
+        0u64
+    }
+}
+
+pub fn u32_dde_query_next_server(mut state: User32CoreState, list: u64, prev: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let owner: u32 = if state.dde_lists.get_view(list) is .Some(l) { l.owner } else {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    if !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return 0u64
+    }
+    let handles: Vec<u64> = []
+    if state.dde_lists.get_view(list) is .Some(l) {
+        for i in 0u64..l.handles.len() { handles.push(l.handles[i]) }
+    }
+    let start: u64 = 0u64
+    if prev != 0u64 {
+        let found = for i in 0u64..handles.len() {
+            if handles[i] == prev {
+                start = i + 1u64
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+            return 0u64
+        }
+    }
+    for i in start..handles.len() {
+        let h = handles[i]
+        if state.dde_endpoints.get_view(h) is .Some(e) {
+            if dde_ep_is_connected(e.status) { return h }
+        }
+    }
+    0u64
+}
+
+pub fn u32_dde_disconnect_list(mut state: User32CoreState, list: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let owner: u32 = if state.dde_lists.get_view(list) is .Some(l) { l.owner } else {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    if !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(removed) = (move state.dde_lists.remove(list)) else { return WIN32_FALSE }
+    for i in 0u64..removed.handles.len() {
+        let h = removed.handles[i]
+        if state.dde_endpoints.contains(h) { let _ = dde_disconnect_impl(mut state, h) }
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_dde_set_user_handle(mut state: User32CoreState, h: u64, xid: u32, user: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let owner: u32 = if state.dde_endpoints.get_view(h) is .Some(e) { e.owner } else {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    if !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return WIN32_FALSE
+    }
+    if xid != QID_SYNC {
+        if dde_txns_set_user(mut state, h, xid, user) { return WIN32_TRUE }
+        dde_fail(mut state, owner, DMLERR_UNFOUND_QUEUE_ID)
+        return WIN32_FALSE
+    }
+    if move state.dde_endpoints.remove(h) is .Some(e) {
+        e.user = user
+        state.dde_endpoints.insert(h, move e)
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_dde_query_conv_info(mut state: User32CoreState, h: u64, xid: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let ep_h = h & (0xFFFF_FFFF_FFFF_FFFEu64)
+    let is_query_partner = (h & 1u64) != 0u64
+    let owner: u32 = 0u32
+    let partner: u64 = 0u64
+    let svc: u16 = 0u16
+    let req: u16 = 0u16
+    let topic: u16 = 0u16
+    let ctx: [u32; 9] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let status: u32 = 0u32
+    let user: u64 = 0u64
+    let list: u64 = 0u64
+    if state.dde_endpoints.get_view(ep_h) is .Some(e) {
+        owner = e.owner
+        partner = e.partner
+        svc = e.service
+        req = e.requested
+        topic = e.topic
+        ctx = e.context
+        status = e.status
+        user = e.user
+        list = e.list
+    } else {
+        if !is_query_partner { dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER) }
+        return 0u32
+    }
+    if is_query_partner {
+        let peer_owned = if state.dde_endpoints.get_view(partner) is .Some(pe) { dde_owned(state, pe.owner) } else { false }
+        if !peer_owned { return 0u32 }
+    } else if !dde_owned(state, owner) {
+        dde_fail(mut state, 0u32, DMLERR_INVALIDPARAMETER)
+        return 0u32
+    }
+    if !guest_valid(out_va, 4u64, false) {
+        dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+        return 0u32
+    }
+    let cb = rd_u32(out_va) ?? 0u32
+    let len = if cb.to_u64() < CONVINFO_SIZE { cb.to_u64() } else { CONVINFO_SIZE }
+    if len < 4u64 || !guest_valid(out_va, len, true) {
+        dde_fail(mut state, owner, DMLERR_INVALIDPARAMETER)
+        return 0u32
+    }
+    let .Some(ti) = dde_txns_info(state, ep_h, user, dde_ep_is_connected(status), xid) else {
+        dde_fail(mut state, owner, DMLERR_UNFOUND_QUEUE_ID)
+        return 0u32
+    }
+    let has_peer = state.dde_endpoints.contains(partner)
+    let own_hwnd = if state.dde_instances.get_view(owner) is .Some(i) { i.hwnd } else { 0u64 }
+    let peer_hwnd: u64 = if state.dde_endpoints.get_view(partner) is .Some(pe) {
+        if state.dde_instances.get_view(pe.owner) is .Some(pi) { pi.hwnd } else { 0u64 }
+    } else {
+        0u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(CONVINFO_SIZE)
+    buf.push_u32_le(cb)
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(ti.user)
+    buf.push_u64_le(if has_peer { partner | 1u64 } else { 0u64 })
+    buf.push_u64_le(svc.to_u64())
+    buf.push_u64_le(req.to_u64())
+    buf.push_u64_le(topic.to_u64())
+    buf.push_u64_le(ti.item.to_u64())
+    buf.push_u32_le(ti.format)
+    buf.push_u32_le(ti.kind)
+    buf.push_u32_le(status)
+    buf.push_u32_le(ti.state)
+    buf.push_u32_le(ti.error)
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(list)
+    for ci in 0u64..9u64 { buf.push_u32_le(ctx[ci]) }
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(own_hwnd)
+    buf.push_u64_le(peer_hwnd)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let slice = raw.slice(0u64, len)
+    let _ = wr_bytes(out_va, slice.view_of())
+    low_u32(len)
+}
+
+pub fn dde_close_instance(mut state: User32CoreState, id: u32) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let eps: Vec<u64> = []
+    for k in state.dde_endpoints.keys_view() {
+        if state.dde_endpoints.get_view(k) is .Some(e) {
+            if e.owner == id { eps.push(k) }
+        }
+    }
+    for i in 0u64..eps.len() {
+        if state.dde_endpoints.contains(eps[i]) { let _ = dde_disconnect_impl(mut state, eps[i]) }
+    }
+    let lkeys: Vec<u64> = []
+    for k in state.dde_lists.keys_view() {
+        if state.dde_lists.get_view(k) is .Some(l) {
+            if l.owner == id { lkeys.push(k) }
+        }
+    }
+    for i in 0u64..lkeys.len() { let _ = state.dde_lists.remove(lkeys[i]) }
+    dde_unregister_services(mut state, id, 0u64)
+}

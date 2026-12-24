@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/window/{placement.rs,scroll.rs}
+// (adapted from Wine 12.0-rc2 dlls/user32/win.c and
+// dlls/win32u/{window,dce,painting}.c).
+// Copyright 1993-1995, 2001, 2004, 2005, 2008 Alexandre Julliard,
+// 1996, 1997, 1999 Alex Korobka, 1997 Bertho A. Stultiens,
+// 1999 Huw D M Davies. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Window placement (`SetWindowPlacement`, `GetInternalWindowPos`,
+/// `SetInternalWindowPos`) and device/window scrolling (`ScrollDC`,
+/// `ScrollWindow`, `ScrollWindowEx`) plus an exact disjoint-rectangle region
+/// helper for `win32_user32_core`.
+namespace win32_user32_core
+
+priv const WPF_SETMINPOSITION: u32 = 1u32
+priv const WPF_RESTORETOMAXIMIZED: u32 = 2u32
+priv const WINDOWPLACEMENT_SIZE: u64 = 44u64
+priv const SW_SCROLLCHILDREN: u32 = 1u32
+priv const SW_INVALIDATE: u32 = 2u32
+priv const SW_ERASE: u32 = 4u32
+priv const SW_SMOOTHSCROLL: u32 = 0x0010u32
+priv const SW_NODCCACHE: u32 = 0x8000u32
+
+@derive(Copy, Default, Eq)
+pub struct PlacementOverride {
+    pub has_normal: bool = false
+    pub normal: U32Rect = U32Rect {}
+    pub has_min_pos: bool = false
+    pub min_pos: U32Point = U32Point { x: -1i32, y: -1i32 }
+    pub has_restore_max: bool = false
+    pub restore_max: bool = false
+}
+
+priv fn is_empty_pos(pt: U32Point) -> bool {
+    pt.x == -1i32 && pt.y == -1i32
+}
+
+priv fn offset_pos(pt: U32Point, dx: i32, dy: i32) -> U32Point {
+    if is_empty_pos(pt) { return pt }
+    U32Point { x: sat_add_i32(pt.x, dx), y: sat_add_i32(pt.y, dy) }
+}
+
+priv fn uses_workspace(w: HostWindowInfo, desk: u64) -> bool {
+    let top = !w.message_only && ((w.style & WS_CHILD) == 0u32 || w.parent == 0u64 || w.parent == desk)
+    top && (w.exstyle & WS_EX_TOOLWINDOW) == 0u32
+}
+
+priv fn ensure_visible(r: U32Rect, work: U32Rect) -> U32Rect {
+    let out = r
+    let width = rect_width(r)
+    let height = rect_height(r)
+    if out.right <= work.left {
+        out.left = work.left
+        out.right = sat_add_i32(work.left, width)
+    } else if out.left >= work.right {
+        out.right = work.right
+        out.left = sat_sub_i32(work.right, width)
+    }
+    if out.bottom <= work.top {
+        out.top = work.top
+        out.bottom = sat_add_i32(work.top, height)
+    } else if out.top >= work.bottom {
+        out.bottom = work.bottom
+        out.top = sat_sub_i32(work.bottom, height)
+    }
+    out
+}
+
+pub fn placement_snapshot(state: User32CoreState, w: HostWindowInfo, workspace: bool) -> U32Placement needs { User32CoreHost } {
+    let desk = User32CoreHost.desktop_hwnd()
+    let ov = state.placement_overrides.get_cloned(w.hwnd) ?? PlacementOverride {}
+    let norm_src = if ov.has_normal { ov.normal } else { w.normal }
+    let min_src = if ov.has_min_pos { ov.min_pos } else { w.min_pos }
+    let rest_max = if ov.has_restore_max { ov.restore_max } else { w.restore_maximized }
+    let show = if w.minimized { SW_SHOWMINIMIZED } else if w.maximized { SW_MAXIMIZE } else { SW_SHOWNORMAL }
+    let top = !w.message_only && ((w.style & WS_CHILD) == 0u32 || w.parent == 0u64 || w.parent == desk)
+    let pl = U32Placement {
+        length: 44u32
+        flags: if rest_max { WPF_RESTORETOMAXIMIZED } else { 0u32 }
+        show_cmd: show
+        min_pos: if w.minimized { U32Point { x: w.outer.left, y: w.outer.top } } else { min_src }
+        max_pos: U32Point { x: -1i32, y: -1i32 }
+        normal: if w.minimized || w.maximized || w.is_arranged { norm_src } else { w.outer }
+    }
+    if w.maximized && top {
+        let work = User32CoreHost.monitor_work_area_for_window(w.hwnd)
+        if w.outer.left > work.left || w.outer.top > work.top || w.outer.right < work.right || w.outer.bottom < work.bottom {
+            pl.max_pos = U32Point { x: w.outer.left, y: w.outer.top }
+        }
+    }
+    if workspace && uses_workspace(w, desk) {
+        let work = User32CoreHost.monitor_work_area_for_window(w.hwnd)
+        let ox = sat_neg_i32(work.left)
+        let oy = sat_neg_i32(work.top)
+        pl.normal = rect_offset_sat(pl.normal, ox, oy)
+        pl.min_pos = offset_pos(pl.min_pos, ox, oy)
+        pl.max_pos = offset_pos(pl.max_pos, ox, oy)
+    }
+    pl
+}
+
+priv fn placement_set(
+    mut state: User32CoreState,
+    w: HostWindowInfo,
+    cmd: u32,
+    normal_in: Option<U32Rect>,
+    min_in: Option<U32Point>,
+    max_in: Option<U32Point>,
+    placement_flags: u32,
+    workspace: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if normal_in is .Some(r) {
+        let dw = checked_sub_i32(r.right, r.left)
+        let dh = checked_sub_i32(r.bottom, r.top)
+        let bad_w = match dw { .Some(v) => v < 0i32, .None => true }
+        let bad_h = match dh { .Some(v) => v < 0i32, .None => true }
+        if bad_w || bad_h {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+    }
+    let desk = User32CoreHost.desktop_hwnd()
+    let top = !w.message_only && ((w.style & WS_CHILD) == 0u32 || w.parent == 0u64 || w.parent == desk)
+    let normal = normal_in
+    let minimum = min_in
+    let maximum = max_in
+    if top {
+        let work = User32CoreHost.monitor_work_area_for_window(w.hwnd)
+        if workspace && uses_workspace(w, desk) {
+            if normal is .Some(r) { normal = .Some(rect_offset_sat(r, work.left, work.top)) }
+            if minimum is .Some(p) { minimum = .Some(offset_pos(p, work.left, work.top)) }
+            if maximum is .Some(p) { maximum = .Some(offset_pos(p, work.left, work.top)) }
+        }
+        if normal is .Some(r) {
+            if User32CoreHost.single_surface_top_level_rect(w.style) is .Some(locked) {
+                normal = .Some(locked)
+            } else {
+                let rw = User32CoreHost.monitor_work_area_for_rect(r)
+                normal = .Some(ensure_visible(r, rw))
+            }
+        }
+        if minimum is .Some(p) {
+            if !is_empty_pos(p) {
+                let pr = rect_new(p.x, p.y, sat_add_i32(p.x, 1i32), sat_add_i32(p.y, 1i32))
+                let vis = ensure_visible(pr, User32CoreHost.monitor_work_area_for_rect(pr))
+                minimum = .Some(U32Point { x: vis.left, y: vis.top })
+            }
+        }
+    }
+    let ov = state.placement_overrides.get_cloned(w.hwnd) ?? PlacementOverride {}
+    if normal is .Some(r) {
+        ov.has_normal = true
+        ov.normal = r
+    }
+    if minimum is .Some(p) {
+        ov.has_min_pos = true
+        ov.min_pos = p
+    }
+    state.placement_overrides.insert(w.hwnd, ov)
+    let _ = User32CoreHost.update_window_placement_fields(w.hwnd, normal, minimum, .None)
+
+    let swp_flags = SWP_NOZORDER | SWP_NOACTIVATE
+    if w.minimized {
+        if minimum is .Some(p) {
+            if !is_empty_pos(p) {
+                let _ = User32CoreHost.set_window_pos(w.hwnd, 0u64, p.x, p.y, 0i32, 0i32, swp_flags | SWP_NOSIZE)
+            }
+        }
+    } else if !w.maximized {
+        if normal is .Some(r) {
+            let _ = User32CoreHost.set_window_pos(w.hwnd, 0u64, r.left, r.top, rect_width(r), rect_height(r), swp_flags)
+        }
+    }
+    if !User32CoreHost.window_exists(w.hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let _ = User32CoreHost.show_window(w.hwnd, cmd.cast_signed())
+    let .Some(after) = User32CoreHost.window_info(w.hwnd) else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if after.minimized && (placement_flags & WPF_RESTORETOMAXIMIZED) != 0u32 {
+        let ov2 = state.placement_overrides.get_cloned(w.hwnd) ?? PlacementOverride {}
+        ov2.has_restore_max = true
+        ov2.restore_max = true
+        state.placement_overrides.insert(w.hwnd, ov2)
+        let _ = User32CoreHost.update_window_placement_fields(w.hwnd, .None, .None, .Some(true))
+    }
+    if after.maximized && User32CoreHost.single_surface_top_level_rect(w.style).is_none() {
+        if maximum is .Some(p) {
+            if !is_empty_pos(p) {
+                let _ = User32CoreHost.set_window_pos(w.hwnd, 0u64, p.x, p.y, 0i32, 0i32, swp_flags | SWP_NOSIZE)
+            }
+        }
+    }
+    WIN32_TRUE
+}
+
+pub fn u32_set_window_placement(mut state: User32CoreState, hwnd: u64, pl_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    if pl_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_buffer_err(pl_va, WINDOWPLACEMENT_SIZE, 1u64, false) { return WIN32_FALSE }
+    let length = rd_u32(pl_va) ?? 0u32
+    if length.to_u64() != WINDOWPLACEMENT_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let flags = rd_u32(pl_va + 4u64) ?? 0u32
+    let show_cmd = rd_u32(pl_va + 8u64) ?? 0u32
+    let min_pos = rd_point(pl_va + 12u64) ?? U32Point { x: -1i32, y: -1i32 }
+    let max_pos = rd_point(pl_va + 20u64) ?? U32Point { x: -1i32, y: -1i32 }
+    let normal = rd_rect(pl_va + 28u64) ?? U32Rect {}
+    let min_opt: Option<U32Point> = if (flags & WPF_SETMINPOSITION) != 0u32 { .Some(min_pos) } else { .None }
+    placement_set(mut state, w, show_cmd, .Some(normal), min_opt, .Some(max_pos), flags, true)
+}
+
+pub fn u32_get_internal_window_pos(state: User32CoreState, hwnd: u64, rect_va: u64, pt_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return 0u32 }
+    if (rect_va != 0u64 && !guest_buffer_err(rect_va, 16u64, 1u64, true))
+        || (pt_va != 0u64 && !guest_buffer_err(pt_va, 8u64, 1u64, true))
+    {
+        return 0u32
+    }
+    let pl = placement_snapshot(state, w, false)
+    if rect_va != 0u64 { let _ = wr_rect(rect_va, pl.normal) }
+    if pt_va != 0u64 { let _ = wr_point(pt_va, pl.min_pos) }
+    pl.show_cmd
+}
+
+pub fn u32_set_internal_window_pos(mut state: User32CoreState, hwnd: u64, cmd: u32, rect_va: u64, pt_va: u64) needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return }
+    if (rect_va != 0u64 && !guest_buffer_err(rect_va, 16u64, 1u64, false))
+        || (pt_va != 0u64 && !guest_buffer_err(pt_va, 8u64, 1u64, false))
+    {
+        return
+    }
+    let normal: Option<U32Rect> = if rect_va != 0u64 { rd_rect(rect_va) } else { .None }
+    let min_pt: Option<U32Point> = if pt_va != 0u64 { rd_point(pt_va) } else { .None }
+    let _ = placement_set(mut state, w, cmd, normal, min_pt, .None, 0u32, false)
+}
+
+// ---------------------------------------------------------------------------
+// Exact disjoint-rectangle region algebra (for `ScrollDC` / `ScrollWindowEx`)
+// ---------------------------------------------------------------------------
+
+priv fn rgn_from_rect(r: U32Rect) -> Vec<U32Rect> {
+    if rect_is_empty(r) { [] } else { [r] }
+}
+
+priv fn rgn_clone(rs: [U32Rect]) -> Vec<U32Rect> {
+    let out: Vec<U32Rect> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() { out.push(rs[i]) }
+    move out
+}
+
+priv fn rgn_bounds(rs: [U32Rect]) -> U32Rect {
+    if rs.len() == 0u64 { return U32Rect {} }
+    let l = rs[0].left
+    let t = rs[0].top
+    let rr = rs[0].right
+    let b = rs[0].bottom
+    for i in 1u64..rs.len() {
+        if rs[i].left < l { l = rs[i].left }
+        if rs[i].top < t { t = rs[i].top }
+        if rs[i].right > rr { rr = rs[i].right }
+        if rs[i].bottom > b { b = rs[i].bottom }
+    }
+    rect_new(l, t, rr, b)
+}
+
+priv fn rgn_complexity(rs: [U32Rect]) -> i32 {
+    if rs.len() == 0u64 { 1i32 } else if rs.len() == 1u64 { 2i32 } else { 3i32 }
+}
+
+priv fn rgn_intersect(a: [U32Rect], b: [U32Rect]) -> Vec<U32Rect> {
+    let out: Vec<U32Rect> = []
+    for i in 0u64..a.len() {
+        for j in 0u64..b.len() {
+            if rect_intersect(a[i], b[j]) is .Some(r) {
+                out.push(r)
+            }
+        }
+    }
+    move out
+}
+
+priv fn rect_sub_one(a: U32Rect, b: U32Rect, mut out: Vec<U32Rect>) {
+    let .Some(c) = rect_intersect(a, b) else {
+        if !rect_is_empty(a) { out.push(a) }
+        return
+    }
+    if a.top < c.top { out.push(rect_new(a.left, a.top, a.right, c.top)) }
+    if c.bottom < a.bottom { out.push(rect_new(a.left, c.bottom, a.right, a.bottom)) }
+    if a.left < c.left { out.push(rect_new(a.left, c.top, c.left, c.bottom)) }
+    if c.right < a.right { out.push(rect_new(c.right, c.top, a.right, c.bottom)) }
+}
+
+priv fn rgn_subtract(a: [U32Rect], b: [U32Rect]) -> Vec<U32Rect> {
+    let cur = rgn_clone(a)
+    for j in 0u64..b.len() {
+        let next: Vec<U32Rect> = []
+        for i in 0u64..cur.len() {
+            rect_sub_one(cur[i], b[j], mut next)
+        }
+        cur = move next
+        if cur.is_empty() { break }
+    }
+    move cur
+}
+
+priv fn rgn_union(a: [U32Rect], b: [U32Rect]) -> Vec<U32Rect> {
+    let out = rgn_subtract(a, b)
+    for j in 0u64..b.len() {
+        if !rect_is_empty(b[j]) { out.push(b[j]) }
+    }
+    move out
+}
+
+priv fn rgn_shifted(src: [U32Rect], dx: i32, dy: i32, limit: [U32Rect]) -> Option<Vec<U32Rect>> {
+    if limit.len() == 0u64 || src.len() == 0u64 { return .Some([]) }
+    let lim_b = rgn_bounds(limit)
+    let from = rect_new(
+        clamp_i64_i32(lim_b.left.to_i64() - dx.to_i64()),
+        clamp_i64_i32(lim_b.top.to_i64() - dy.to_i64()),
+        clamp_i64_i32(lim_b.right.to_i64() - dx.to_i64()),
+        clamp_i64_i32(lim_b.bottom.to_i64() - dy.to_i64()),
+    )
+    let clipped = rgn_intersect(src, rgn_from_rect(from).view_of())
+    let moved: Vec<U32Rect> = Vec.with_capacity(clipped.len())
+    for i in 0u64..clipped.len() {
+        let r = clipped[i]
+        let .Some(nl) = checked_add_i32(r.left, dx) else { return .None }
+        let .Some(nt) = checked_add_i32(r.top, dy) else { return .None }
+        let .Some(nr) = checked_add_i32(r.right, dx) else { return .None }
+        let .Some(nb) = checked_add_i32(r.bottom, dy) else { return .None }
+        moved.push(rect_new(nl, nt, nr, nb))
+    }
+    .Some(rgn_intersect(moved.view_of(), limit))
+}
+
+priv fn rgn_mirror_rtl(w: HostWindowInfo, rs: [U32Rect]) -> Option<Vec<U32Rect>> {
+    if (w.exstyle & WS_EX_LAYOUTRTL) == 0u32 { return .Some(rgn_clone(rs)) }
+    let cw = rect_width(w.client)
+    let out: Vec<U32Rect> = Vec.with_capacity(rs.len())
+    for i in 0u64..rs.len() {
+        let r = rs[i]
+        let .Some(nl) = checked_sub_i32(cw, r.right) else { return .None }
+        let .Some(nr) = checked_sub_i32(cw, r.left) else { return .None }
+        out.push(rect_new(nl, r.top, nr, r.bottom))
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// `ScrollDC` / `ScrollWindowEx` / `ScrollWindow`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default, Eq)
+priv struct ScrollArgs {
+    pub scroll: Option<U32Rect> = .None
+    pub clip: Option<U32Rect> = .None
+    pub hrgn: u64 = 0u64
+    pub update_va: u64 = 0u64
+}
+
+priv fn read_scroll_args(scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64) -> Option<ScrollArgs> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if (scroll_va != 0u64 && !guest_buffer_err(scroll_va, 16u64, 1u64, false))
+        || (clip_va != 0u64 && !guest_buffer_err(clip_va, 16u64, 1u64, false))
+        || (update_va != 0u64 && !guest_buffer_err(update_va, 16u64, 1u64, true))
+    {
+        return .None
+    }
+    if hrgn != 0u64 && !User32CoreHost.gdi_region_exists(hrgn) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return .None
+    }
+    .Some(ScrollArgs {
+        scroll: if scroll_va != 0u64 { rd_rect(scroll_va) } else { .None }
+        clip: if clip_va != 0u64 { rd_rect(clip_va) } else { .None }
+        hrgn
+        update_va
+    })
+}
+
+priv fn write_scroll_out(args: ScrollArgs, exposed: [U32Rect], bounds: U32Rect) -> bool needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if args.hrgn != 0u64 && !User32CoreHost.gdi_replace_region_rects(args.hrgn, exposed) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return false
+    }
+    if args.update_va != 0u64 {
+        let _ = wr_rect(args.update_va, bounds)
+    }
+    true
+}
+
+priv fn transform_area(hdc: u64, r_in: U32Rect, logical: bool) -> Option<U32Rect> needs { User32CoreHost } {
+    let rtl = (User32CoreHost.gdi_get_layout(hdc) & 1u32) != 0u32
+    let r = r_in
+    if rtl && logical {
+        let .Some(nl) = checked_sub_i32(r.right, 1i32) else { return .None }
+        let .Some(nr) = checked_sub_i32(r.left, 1i32) else { return .None }
+        r.left = nl
+        r.right = nr
+    }
+    let p0 = U32Point { x: r.left, y: r.top }
+    let p1 = U32Point { x: r.right, y: r.bottom }
+    let t0 = if logical { User32CoreHost.gdi_dptolp_point(hdc, p0) } else { User32CoreHost.gdi_lptodp_point(hdc, p0) }
+    let t1 = if logical { User32CoreHost.gdi_dptolp_point(hdc, p1) } else { User32CoreHost.gdi_lptodp_point(hdc, p1) }
+    let .Some(a) = t0 else { return .None }
+    let .Some(b) = t1 else { return .None }
+    let out = rect_new(a.x, a.y, b.x, b.y)
+    if rtl && !logical {
+        let .Some(nl) = checked_add_i32(out.right, 1i32) else { return .None }
+        let .Some(nr) = checked_add_i32(out.left, 1i32) else { return .None }
+        out.left = nl
+        out.right = nr
+    }
+    .Some(out)
+}
+
+priv fn execute_scroll_dc(
+    hdc: u64,
+    dx: i32,
+    dy: i32,
+    scroll: Option<U32Rect>,
+    clip: Option<U32Rect>,
+    scroll_children: bool,
+) -> Option<Vec<U32Rect>> needs { User32CoreHost } {
+    let .Some(o0) = User32CoreHost.gdi_lptodp_point(hdc, U32Point { x: 0i32, y: 0i32 }) else { return .None }
+    let .Some(o1) = User32CoreHost.gdi_lptodp_point(hdc, U32Point { x: dx, y: dy }) else { return .None }
+    let .Some(ddx) = checked_sub_i32(o1.x, o0.x) else { return .None }
+    let .Some(ddy) = checked_sub_i32(o1.y, o0.y) else { return .None }
+    let .Some(vis) = User32CoreHost.gdi_get_dc_visible_rects(hdc, scroll_children) else { return .None }
+    let allowed = if clip is .Some(c) {
+        let cr = if rect_is_empty(c) { [] } else {
+            let .Some(tc) = transform_area(hdc, c, false) else { return .None }
+            rgn_from_rect(tc)
+        }
+        rgn_intersect(vis.view_of(), cr.view_of())
+    } else {
+        move vis
+    }
+    let source = if scroll is .Some(s) {
+        let sr = if rect_is_empty(s) { [] } else {
+            let .Some(ts) = transform_area(hdc, s, false) else { return .None }
+            rgn_from_rect(ts)
+        }
+        rgn_intersect(allowed.view_of(), sr.view_of())
+    } else {
+        rgn_clone(allowed.view_of())
+    }
+    let .Some(dest) = rgn_shifted(source.view_of(), ddx, ddy, allowed.view_of()) else { return .None }
+    let exposed = rgn_subtract(source.view_of(), dest.view_of())
+    if !dest.is_empty() && (ddx != 0i32 || ddy != 0i32) {
+        let db = rgn_bounds(dest.view_of())
+        let .Some(sx) = checked_sub_i32(db.left, ddx) else { return .None }
+        let .Some(sy) = checked_sub_i32(db.top, ddy) else { return .None }
+        if !User32CoreHost.gdi_bit_blt_scroll(hdc, db, sx, sy, dest.view_of()) { return .None }
+    }
+    .Some(move exposed)
+}
+
+pub fn u32_scroll_dc(hdc: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(args) = read_scroll_args(scroll_va, clip_va, hrgn, update_va) else { return WIN32_FALSE }
+    let wh = User32CoreHost.gdi_dc_window_handle(hdc)
+    if wh != 0u64 && User32CoreHost.window_exists(wh) {
+        if !User32CoreHost.gdi_ensure_window_target(wh, hdc) { return WIN32_FALSE }
+    } else if !User32CoreHost.gdi_dc_is_memory_bitmap(hdc) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(exposed) = execute_scroll_dc(hdc, dx, dy, args.scroll, args.clip, false) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let bounds = rgn_bounds(exposed.view_of())
+    if update_va != 0u64 && !exposed.is_empty() {
+        let .Some(lb) = transform_area(hdc, bounds, true) else { return WIN32_FALSE }
+        bounds = lb
+    }
+    bool_to_i32(write_scroll_out(args, exposed.view_of(), bounds))
+}
+
+pub fn u32_scroll_window_ex(hwnd: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64, hrgn: u64, update_va: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return 0i32 }
+    let .Some(args) = read_scroll_args(scroll_va, clip_va, hrgn, update_va) else { return 0i32 }
+    let tid = current_tid()
+    if (flags & SW_SMOOTHSCROLL) != 0u32 && (flags >> 16u32) != 0u32 && (User32CoreHost.is_main_thread() || w.tid != tid) {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        return 0i32
+    }
+    let children = (flags & SW_SCROLLCHILDREN) != 0u32
+    let erase = (flags & (SW_ERASE | SW_INVALIDATE)) == (SW_ERASE | SW_INVALIDATE)
+    let visible = u32_is_window_visible(hwnd) != 0i32
+    let cw = if visible { rect_width(w.client) } else { 0i32 }
+    let ch = if visible { rect_height(w.client) } else { 0i32 }
+    let client = rect_new(0i32, 0i32, if cw > 0i32 { cw } else { 0i32 }, if ch > 0i32 { ch } else { 0i32 })
+    let scroll = if args.scroll is .Some(sr) { rect_intersect(client, sr) ?? U32Rect {} } else { client }
+    let clip = if args.clip is .Some(cr) { rect_intersect(client, cr) ?? U32Rect {} } else { client }
+
+    let old_rgn: Vec<U32Rect> = []
+    let exposed: Vec<U32Rect> = []
+    let pending: Vec<U32Rect> = []
+    let caret_owner: u64 = 0u64
+    let caret_hidden = false
+    let caret_next: Option<(i32, i32)> = .None
+
+    if !rect_is_empty(clip) && (dx != 0i32 || dy != 0i32) {
+        if User32CoreHost.caret_info(tid) is .Some(ci) {
+            if ci.owner == hwnd {
+                caret_owner = hwnd
+                caret_next = .Some((sat_add_i32(ci.rect.left, dx), sat_add_i32(ci.rect.top, dy)))
+                let dest_s = rect_offset_sat(scroll, dx, dy)
+                if rect_intersect(scroll, ci.rect).is_some() || rect_intersect(dest_s, ci.rect).is_some() {
+                    User32CoreHost.caret_paint(hwnd, true)
+                    caret_hidden = true
+                }
+            }
+        }
+        let hdc = User32CoreHost.gdi_window_dc(hwnd)
+        if hdc == 0u64 {
+            if caret_hidden { User32CoreHost.caret_paint(caret_owner, false) }
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0i32
+        }
+        let .Some(exp_raw) = execute_scroll_dc(hdc, dx, dy, .Some(scroll), .Some(clip), children) else {
+            if caret_hidden { User32CoreHost.caret_paint(caret_owner, false) }
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return 0i32
+        }
+        let pend_raw = User32CoreHost.window_pending_update_rects(hwnd)
+        let .Some(em) = rgn_mirror_rtl(w, exp_raw.view_of()) else {
+            if caret_hidden { User32CoreHost.caret_paint(caret_owner, false) }
+            return 0i32
+        }
+        let .Some(om) = rgn_mirror_rtl(w, pend_raw.view_of()) else {
+            if caret_hidden { User32CoreHost.caret_paint(caret_owner, false) }
+            return 0i32
+        }
+        exposed = move em
+        old_rgn = move om
+        if !old_rgn.is_empty() {
+            let lim = rgn_from_rect(clip)
+            let .Some(pm) = rgn_shifted(old_rgn.view_of(), dx, dy, lim.view_of()) else {
+                if caret_hidden { User32CoreHost.caret_paint(caret_owner, false) }
+                return 0i32
+            }
+            pending = move pm
+            if !User32CoreHost.window_invalidate_rects(hwnd, pending.view_of(), erase, false) {
+                if caret_hidden { User32CoreHost.caret_paint(caret_owner, false) }
+                return 0i32
+            }
+            if uabs_i32(dx) > uabs_i32(rect_width(scroll)) || uabs_i32(dy) > uabs_i32(rect_height(scroll)) {
+                let sr = rgn_from_rect(scroll)
+                if rgn_shifted(sr.view_of(), dx, dy, lim.view_of()) is .Some(extra) {
+                    exposed = rgn_union(exposed.view_of(), extra.view_of())
+                }
+            }
+        }
+    }
+    if children && (dx != 0i32 || dy != 0i32) {
+        let kids = User32CoreHost.children_of(hwnd)
+        for i in 0u64..kids.len() {
+            let kh = kids[i]
+            let .Some(kw) = User32CoreHost.window_info(kh) else { continue }
+            let hit = match args.scroll {
+                .Some(s) => rect_intersect(kw.outer, s).is_some()
+                .None => true
+            }
+            if hit {
+                let _ = User32CoreHost.set_window_pos(
+                    kh,
+                    0u64,
+                    sat_add_i32(kw.outer.left, dx),
+                    sat_add_i32(kw.outer.top, dy),
+                    0i32,
+                    0i32,
+                    SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_DEFERERASE,
+                )
+            }
+        }
+    }
+    if !User32CoreHost.window_exists(hwnd) {
+        if caret_hidden { User32CoreHost.caret_paint(caret_owner, false) }
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0i32
+    }
+    if (flags & (SW_ERASE | SW_INVALIDATE)) != 0u32 {
+        let .Some(inv_phys) = rgn_mirror_rtl(w, exposed.view_of()) else {
+            if caret_hidden { User32CoreHost.caret_paint(caret_owner, false) }
+            return 0i32
+        }
+        let _ = User32CoreHost.window_invalidate_rects(hwnd, inv_phys.view_of(), erase, children)
+    }
+    if caret_next is .Some((nx, ny)) {
+        if User32CoreHost.caret_info(tid) is .Some(ci) {
+            if ci.owner == caret_owner { let _ = User32CoreHost.caret_set_pos(nx, ny) }
+        }
+    }
+    if caret_hidden { User32CoreHost.caret_paint(caret_owner, false) }
+    let bounds = rgn_bounds(exposed.view_of())
+    let combined = if hrgn != 0u64 {
+        let u1 = rgn_union(old_rgn.view_of(), pending.view_of())
+        rgn_union(exposed.view_of(), u1.view_of())
+    } else {
+        move exposed
+    }
+    let _ = SW_NODCCACHE
+    if write_scroll_out(args, combined.view_of(), bounds) {
+        rgn_complexity(old_rgn.view_of())
+    } else {
+        0i32
+    }
+}
+
+pub fn u32_scroll_window(hwnd: u64, dx: i32, dy: i32, scroll_va: u64, clip_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let flags = SW_INVALIDATE | SW_ERASE | SW_NODCCACHE | (if scroll_va == 0u64 { SW_SCROLLCHILDREN } else { 0u32 })
+    u32_scroll_window_ex(hwnd, dx, dy, scroll_va, clip_va, 0u64, 0u64, flags)
+}

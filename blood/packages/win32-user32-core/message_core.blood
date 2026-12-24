@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/message.rs and
+// crates/win32-rt/src/user32/message/{idle.rs,input_state.rs} (adapted from
+// Wine 12.0-rc2 dlls/win32u/{input,message}.c and server/process.c).
+// Copyright 2001 Alexandre Julliard, 2008 Maarten Lankhorst, and the Wine
+// project authors. See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Per-thread message-queue state, queue status (`GetQueueStatus` / `#2541`),
+/// input provenance (`GetCurrentInputMessageSource`), reply stack
+/// (`InSendMessage*`, `QuerySendMessage`, `ReplyMessage`), system/coalescable
+/// timers, `CallWindowProcA`, `WaitMessage`, `WaitForInputIdle`,
+/// `SetMessageQueue`, `IsGUIThread`, `IsHungAppWindow`, `SendNotifyMessageW`,
+/// and `MsgWaitForMultipleObjects` for `win32_user32_core`.
+namespace win32_user32_core
+
+priv const IMDT_MOUSE: u32 = 2u32
+priv const IMDT_TOUCHPAD: u32 = 16u32
+priv const MSG_SIZE_BYTES: u64 = 48u64
+
+@derive(Copy, Default, Eq)
+pub struct ActiveReply {
+    pub kind: u32 = 0u32
+    /// `0` when already replied or fire-and-forget `SendNotifyMessage`.
+    pub reply_id: u64 = 0u64
+    pub msg: U32Msg = U32Msg {}
+}
+
+@derive(Copy, Default, Eq)
+pub struct QueueTimer {
+    pub hwnd: u64 = 0u64
+    pub id: u64 = 0u64
+    pub interval: u64 = 10u64
+    pub due: u64 = 0u64
+    pub notified: bool = false
+    pub change_pending: bool = false
+    pub proc_va: u64 = 0u64
+    pub message: u32 = WM_TIMER
+}
+
+pub struct ThreadMsgState {
+    pub attached: bool
+    pub wake: u32
+    pub last_msg_time: u32
+    pub last_msg_pt: U32Point
+    pub extra_info: u64
+    pub input_source_device: u32
+    pub input_source_origin: u32
+    pub active_replies: Vec<ActiveReply>
+    pub timers: Vec<QueueTimer>
+}
+
+pub fn ThreadMsgState.empty() -> ThreadMsgState {
+    ThreadMsgState {
+        attached: true
+        wake: 0u32
+        last_msg_time: 0u32
+        last_msg_pt: U32Point {}
+        extra_info: 0u64
+        input_source_device: 0u32
+        input_source_origin: 0u32
+        active_replies: []
+        timers: []
+    }
+}
+
+pub fn ensure_thread_state(mut state: User32CoreState, tid: u32) needs { User32CoreHost } {
+    if !state.threads.contains(tid) {
+        state.threads.insert(tid, ThreadMsgState.empty())
+    }
+    User32CoreHost.ensure_external_queue(tid)
+}
+
+pub fn take_thread_state(mut state: User32CoreState, tid: u32) -> ThreadMsgState needs { User32CoreHost } {
+    User32CoreHost.ensure_external_queue(tid)
+    (move state.threads.remove(tid)) ?? ThreadMsgState.empty()
+}
+
+pub fn has_thread_queue(state: User32CoreState, tid: u32) -> bool needs { User32CoreHost } {
+    state.threads.contains(tid) || User32CoreHost.has_external_queue(tid)
+}
+
+/// Record last retrieved message timestamp & screen point for `tid`.
+pub fn record_last_message(mut state: User32CoreState, tid: u32, time: u32, pt: U32Point) needs { User32CoreHost } {
+    let ts = take_thread_state(mut state, tid)
+    ts.last_msg_time = time
+    ts.last_msg_pt = pt
+    state.threads.insert(tid, move ts)
+}
+
+/// Update current input message provenance (`INPUT_MESSAGE_SOURCE`) for `tid`.
+pub fn set_input_source(mut state: User32CoreState, tid: u32, device: u32, origin: u32) -> (u32, u32) needs { User32CoreHost } {
+    let ts = take_thread_state(mut state, tid)
+    let prev = (ts.input_source_device, ts.input_source_origin)
+    ts.input_source_device = device
+    ts.input_source_origin = origin
+    state.threads.insert(tid, move ts)
+    prev
+}
+
+/// Push an incoming cross-thread sent message onto `tid`'s active reply stack.
+pub fn push_active_reply(mut state: User32CoreState, tid: u32, kind: u32, reply_id: u64, msg: U32Msg) needs { User32CoreHost } {
+    let ts = take_thread_state(mut state, tid)
+    ts.active_replies.push(ActiveReply { kind, reply_id, msg })
+    state.threads.insert(tid, move ts)
+}
+
+/// Pop the top entry from `tid`'s active reply stack.
+pub fn pop_active_reply(mut state: User32CoreState, tid: u32) -> Option<ActiveReply> needs { User32CoreHost } {
+    if !state.threads.contains(tid) { return .None }
+    let ts = take_thread_state(mut state, tid)
+    let out: Option<ActiveReply> = (try ts.active_replies.pop()).ok()
+    state.threads.insert(tid, move ts)
+    out
+}
+
+/// Add `bits` to `tid`'s pending `QS_*` wake mask.
+pub fn note_queue_wake(mut state: User32CoreState, tid: u32, bits: u32) needs { User32CoreHost } {
+    let ts = take_thread_state(mut state, tid)
+    ts.wake = ts.wake | bits
+    state.threads.insert(tid, move ts)
+}
+
+/// Signal the manual-reset process-wide input-idle flag (matches `idle::before_wait`).
+pub fn mark_input_idle(mut state: User32CoreState) {
+    state.idle_reached = true
+}
+
+priv fn expire_timers_on(mut ts: ThreadMsgState, now: u64) -> bool {
+    let any_due = false
+    for i in 0u64..ts.timers.len() {
+        let t = ts.timers[i]
+        if now >= t.due {
+            any_due = true
+            if !t.notified {
+                t.notified = true
+                t.change_pending = true
+                ts.wake = ts.wake | QS_TIMER
+                ts.timers[i] = t
+            }
+        }
+    }
+    any_due
+}
+
+priv fn sync_timer_wake_on(mut ts: ThreadMsgState) {
+    let any_pending = for i in 0u64..ts.timers.len() {
+        if ts.timers[i].change_pending {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_pending {
+        ts.wake = ts.wake & (QS_TIMER ^ 0xFFFF_FFFFu32)
+    }
+}
+
+priv fn next_timer_timeout(state: User32CoreState, tid: u32, now: u64) -> u32 {
+    let next = INFINITE_MS
+    if state.threads.get_view(tid) is .Some(ts) {
+        for i in 0u64..ts.timers.len() {
+            let t = ts.timers[i]
+            if now >= t.due { return 0u32 }
+            let rem = t.due - now
+            let rem32 = if rem >= INFINITE_MS.to_u64() { INFINITE_MS - 1u32 } else { rem.to_u32() }
+            if rem32 < next { next = rem32 }
+        }
+    }
+    next
+}
+
+pub fn u32_is_gui_thread(mut state: User32CoreState, convert: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    if convert != 0i32 {
+        ensure_thread_state(mut state, tid)
+        WIN32_TRUE
+    } else {
+        bool_to_i32(has_thread_queue(state, tid))
+    }
+}
+
+pub fn u32_is_hung_app_window(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    bool_to_i32(User32CoreHost.external_queue_is_hung(w.tid))
+}
+
+pub fn queue_status_impl(mut state: User32CoreState, flags: u32, clear_wake: bool) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if (flags & (QS_VALID_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERROR_INVALID_FLAGS)
+        return 0u32
+    }
+    let tid = current_tid()
+    let now = User32CoreHost.now_ms()
+    let ts = take_thread_state(mut state, tid)
+    let timer_due = if (flags & QS_TIMER) != 0u32 { expire_timers_on(mut ts, now) } else { false }
+    let ext_bits = User32CoreHost.external_queue_status_bits(tid)
+    let local_bits = if timer_due { QS_TIMER } else { 0u32 }
+    let cur = (ext_bits | local_bits) & flags
+    let newly = ts.wake & flags
+    if clear_wake {
+        ts.wake = ts.wake & (flags ^ 0xFFFF_FFFFu32)
+        if (flags & QS_TIMER) != 0u32 {
+            for t in mut ts.timers {
+                t.change_pending = false
+            }
+        }
+    }
+    state.threads.insert(tid, move ts)
+    // `HIWORD` = currently present, `LOWORD` = changed since last query.
+    (cur << 16u32) | newly
+}
+
+pub fn u32_get_queue_status(mut state: User32CoreState, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    queue_status_impl(mut state, flags, true)
+}
+
+pub fn u32_get_queue_status_readonly(mut state: User32CoreState, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    queue_status_impl(mut state, flags, false)
+}
+
+pub fn u32_get_input_state(mut state: User32CoreState) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    ensure_thread_state(mut state, tid)
+    let ext = User32CoreHost.external_queue_status_bits(tid)
+    bool_to_i32((ext & (QS_MOUSEBUTTON | QS_KEY)) != 0u32)
+}
+
+pub fn u32_get_message_time(state: User32CoreState) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    if state.threads.get_view(tid) is .Some(ts) { ts.last_msg_time.cast_signed() } else { 0i32 }
+}
+
+pub fn u32_get_message_pos(state: User32CoreState) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    if state.threads.get_view(tid) is .Some(ts) {
+        make_long_u32(ts.last_msg_pt.x, ts.last_msg_pt.y)
+    } else {
+        0u32
+    }
+}
+
+pub fn u32_get_message_extra_info(state: User32CoreState) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    if state.threads.get_view(tid) is .Some(ts) { ts.extra_info } else { 0u64 }
+}
+
+pub fn u32_set_message_extra_info(mut state: User32CoreState, value: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    let ts = take_thread_state(mut state, tid)
+    let old = ts.extra_info
+    ts.extra_info = value
+    state.threads.insert(tid, move ts)
+    old
+}
+
+pub fn u32_in_send_message_ex(state: User32CoreState) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    if state.threads.get_view(tid) is .Some(ts) {
+        let n = ts.active_replies.len()
+        if n > 0u64 { return ts.active_replies[n - 1u64].kind }
+    }
+    0u32
+}
+
+pub fn u32_in_send_message(state: User32CoreState) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    if state.threads.get_view(tid) is .Some(ts) {
+        return bool_to_i32(!ts.active_replies.is_empty())
+    }
+    WIN32_FALSE
+}
+
+pub fn u32_query_send_message(state: User32CoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if out_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_valid(out_va, MSG_SIZE_BYTES, true) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let tid = current_tid()
+    if state.threads.get_view(tid) is .Some(ts) {
+        let n = ts.active_replies.len()
+        if n > 0u64 {
+            let m = ts.active_replies[n - 1u64].msg
+            let _ = wr_msg(out_va, m)
+            return WIN32_TRUE
+        }
+    }
+    WIN32_FALSE
+}
+
+pub fn u32_reply_message(mut state: User32CoreState, result: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    if !state.threads.contains(tid) { return WIN32_FALSE }
+    let ts = take_thread_state(mut state, tid)
+    let n = ts.active_replies.len()
+    if n == 0u64 {
+        state.threads.insert(tid, move ts)
+        return WIN32_FALSE
+    }
+    let top = ts.active_replies[n - 1u64]
+    let reply_id = top.reply_id
+    if reply_id != 0u64 {
+        top.kind = top.kind | ISMEX_REPLIED
+        top.reply_id = 0u64
+        ts.active_replies[n - 1u64] = top
+    }
+    state.threads.insert(tid, move ts)
+    if reply_id != 0u64 {
+        User32CoreHost.complete_external_reply(reply_id, result)
+    }
+    WIN32_TRUE
+}
+
+pub fn dispatch_wndproc_impl(proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if proc_va == 0u64 { return 0u64 }
+    if User32CoreHost.dispatch_typed_wndproc(proc_va, hwnd, msg, wp, lp) is .Some(v) {
+        return v
+    }
+    if User32CoreHost.is_valid_callback(proc_va) {
+        if User32CoreHost.call_guest8(proc_va, hwnd, msg.to_u64(), wp, lp, 0u64, 0u64, 0u64, 0u64) is .Some(v) {
+            return v
+        }
+    }
+    set_last_error(ERROR_INVALID_PARAMETER)
+    0u64
+}
+
+pub fn u32_call_window_proc_a(proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if User32CoreHost.dialog_call_proc_alias(proc_va, hwnd, msg, wp, lp, true) is .Some(v) {
+        return v
+    }
+    dispatch_wndproc_impl(proc_va, hwnd, msg, wp, lp)
+}
+
+priv fn set_timer_impl(mut state: User32CoreState, hwnd: u64, id: u64, elapse: u32, proc_va: u64, message: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    if hwnd != 0u64 {
+        let .Some(w) = User32CoreHost.window_info(hwnd) else {
+            set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+            return 0u64
+        }
+        if w.tid != tid {
+            set_last_error(ERROR_WINDOW_OF_OTHER_THREAD)
+            return 0u64
+        }
+    }
+    let clamped = if elapse < 10u32 { 10u32 } else if elapse > 0x7FFF_FFFFu32 { 0x7FFF_FFFFu32 } else { elapse }
+    let interval = clamped.to_u64()
+    let now = User32CoreHost.now_ms()
+    let ts = take_thread_state(mut state, tid)
+    let assigned: u64 = 0u64
+    let replaced = for t in mut ts.timers {
+        if t.hwnd == hwnd && t.id == id && t.message == message {
+            t.interval = interval
+            t.due = sat_add64(now, interval)
+            t.notified = false
+            t.change_pending = false
+            t.proc_va = proc_va
+            assigned = t.id
+            break true
+        }
+    } else {
+        false
+    }
+    if replaced {
+        sync_timer_wake_on(mut ts)
+    } else {
+        if hwnd == 0u64 {
+            let cand = state.next_timer_id
+            let guard: u64 = 0u64
+            while guard < 1000000u64 {
+                state.next_timer_id = wrap_add_u64(cand, 1u64)
+                if cand != 0u64 {
+                    let clash = for i in 0u64..ts.timers.len() {
+                        if ts.timers[i].hwnd == 0u64 && ts.timers[i].id == cand {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !clash {
+                        assigned = cand
+                        break
+                    }
+                }
+                cand = state.next_timer_id
+                guard += 1u64
+            }
+            if assigned == 0u64 { assigned = 1u64 }
+        } else {
+            assigned = id
+        }
+        ts.timers.push(QueueTimer {
+            hwnd
+            id: assigned
+            interval
+            due: sat_add64(now, interval)
+            notified: false
+            change_pending: false
+            proc_va
+            message
+        })
+    }
+    state.threads.insert(tid, move ts)
+    User32CoreHost.notify_timer_changed()
+    if assigned == 0u64 { 1u64 } else { assigned }
+}
+
+priv fn kill_timer_impl(mut state: User32CoreState, hwnd: u64, id: u64, message: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    let ts = take_thread_state(mut state, tid)
+    let kept: Vec<QueueTimer> = Vec.with_capacity(ts.timers.len())
+    let removed = false
+    for i in 0u64..ts.timers.len() {
+        let t = ts.timers[i]
+        if t.hwnd == hwnd && t.id == id && t.message == message {
+            removed = true
+        } else {
+            kept.push(t)
+        }
+    }
+    ts.timers = move kept
+    if removed {
+        sync_timer_wake_on(mut ts)
+    }
+    state.threads.insert(tid, move ts)
+    bool_to_i32(removed)
+}
+
+pub fn u32_set_system_timer(mut state: User32CoreState, hwnd: u64, id: u64, elapse: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    set_timer_impl(mut state, hwnd, id, elapse, 0u64, WM_SYSTIMER)
+}
+
+pub fn u32_set_coalescable_timer(mut state: User32CoreState, hwnd: u64, id: u64, elapse: u32, proc_va: u64, tolerance: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if tolerance != std.u32.MAX && tolerance > 0x7FFF_FFF5u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    set_timer_impl(mut state, hwnd, id, elapse, proc_va, WM_TIMER)
+}
+
+pub fn u32_kill_system_timer(mut state: User32CoreState, hwnd: u64, id: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    kill_timer_impl(mut state, hwnd, id, WM_SYSTIMER)
+}
+
+pub fn u32_wait_message(mut state: User32CoreState) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let tid = current_tid()
+    ensure_thread_state(mut state, tid)
+    let now = User32CoreHost.now_ms()
+    let ext = User32CoreHost.external_queue_status_bits(tid)
+    let t_ms = next_timer_timeout(state, tid, now)
+    let f_ms = poll_flash_at(mut state, now)
+    let timeout = if t_ms < f_ms { t_ms } else { f_ms }
+    if timeout > 0u32 && (ext & (QS_INPUT | QS_SENDMESSAGE | QS_POSTMESSAGE)) == 0u32 {
+        state.idle_reached = true
+    }
+    if (ext & QS_ALLINPUT) != 0u32 || timeout == 0u32 {
+        return WIN32_TRUE
+    }
+    if User32CoreHost.wait_message_once(timeout) {
+        WIN32_TRUE
+    } else {
+        set_last_error(ERROR_NOT_SUPPORTED)
+        WIN32_FALSE
+    }
+}
+
+pub fn u32_wait_for_input_idle(state: User32CoreState, hproc: u64, timeout: u32) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if User32CoreHost.is_process_handle_current(hproc) {
+        if User32CoreHost.is_console_subsystem() {
+            set_last_error(ERROR_NOT_GUI_PROCESS)
+            return WAIT_FAILED
+        }
+        let any_gui = !state.threads.is_empty() || User32CoreHost.any_gui_thread_attached()
+        if !any_gui && !state.idle_reached {
+            set_last_error(ERROR_NOT_GUI_PROCESS)
+            return WAIT_FAILED
+        }
+        if state.idle_reached { return 0u32 }
+        return User32CoreHost.wait_for_idle_event(timeout)
+    }
+    let child = User32CoreHost.child_process_state(hproc)
+    if child == 2i32 {
+        set_last_error(ERROR_NOT_GUI_PROCESS)
+    } else if child == 1i32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+    } else {
+        set_last_error(ERROR_INVALID_HANDLE)
+    }
+    WAIT_FAILED
+}
+
+pub fn u32_set_message_queue(mut state: User32CoreState) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    ensure_thread_state(mut state, current_tid())
+    WIN32_TRUE
+}
+
+pub fn u32_get_current_input_message_source(state: User32CoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if out_va == 0u64 || !guest_valid(out_va, 8u64, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let tid = current_tid()
+    let dev: u32 = 0u32
+    let org: u32 = 0u32
+    if state.threads.get_view(tid) is .Some(ts) {
+        dev = ts.input_source_device
+        org = ts.input_source_origin
+    }
+    if dev == IMDT_TOUCHPAD && !User32CoreHost.is_touchpad_thread() {
+        dev = IMDT_MOUSE
+    }
+    let _ = wr_u32(out_va, dev)
+    let _ = wr_u32(out_va + 4u64, org)
+    WIN32_TRUE
+}
+
+pub fn u32_msg_wait_for_multiple_objects(count: u32, handles_va: u64, wait_all: i32, timeout_ms: u32, mask: u32) -> u32 needs { User32CoreHost } {
+    let flags = if wait_all != 0i32 { MWMO_WAITALL } else { 0u32 }
+    User32CoreHost.msg_wait_for_multiple_objects_ex(count, handles_va, timeout_ms, mask, flags)
+}

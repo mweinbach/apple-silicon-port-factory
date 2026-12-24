@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/dde.rs and
+// crates/win32-rt/src/user32/dde/quality.rs (wire LPARAM formats and DDEML
+// handle rules follow Wine 12.0-rc2 dlls/user32/dde_misc.c, dde_private.h,
+// and tests/dde.c).
+// Copyright 1997 Alexandre Julliard and Len White, 1999 Keith Matthews,
+// 2000 Corel, 2001 Eric Pouech, 2003-2005 Dmitry Timoshkov.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Raw DDE `LPARAM` packing (`PackDDElParam`, `UnpackDDElParam`,
+/// `FreeDDElParam`, `ReuseDDElParam`) and DDE Quality-of-Service /
+/// impersonation (`DdeSetQualityOfService`, `DdeGetQualityOfService`,
+/// `ImpersonateDdeClientWindow`) for `win32_user32_core`.
+namespace win32_user32_core
+
+priv const WM_DDE_INITIATE: u32 = 0x03E0u32
+priv const WM_DDE_TERMINATE: u32 = 0x03E1u32
+priv const WM_DDE_ADVISE: u32 = 0x03E2u32
+priv const WM_DDE_ACK: u32 = 0x03E4u32
+priv const WM_DDE_DATA: u32 = 0x03E5u32
+priv const WM_DDE_POKE: u32 = 0x03E7u32
+priv const WM_DDE_EXECUTE: u32 = 0x03E8u32
+pub const GMEM_DDESHARE: u32 = 0x2000u32
+priv const DDE_PAIR_SIZE: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub struct DdeQuality {
+    pub size: u32 = 12u32
+    pub level: u32 = 2u32
+    pub dynamic: u8 = 0u8
+    pub effective: u8 = 1u8
+    pub reserved: u16 = 0u16
+}
+
+pub fn dde_quality_default() -> DdeQuality {
+    DdeQuality { size: 12u32, level: 2u32, dynamic: 0u8, effective: 1u8, reserved: 0u16 }
+}
+
+@derive(Copy, Default, Eq)
+pub struct DdeOffer {
+    pub atoms: u32 = 0u32
+    pub quality: DdeQuality = DdeQuality {}
+    pub identity: HostDdeIdentity = HostDdeIdentity {}
+}
+
+@derive(Copy, Default, Eq)
+pub struct DdeBoundQos {
+    pub quality: DdeQuality = DdeQuality {}
+    pub identity: HostDdeIdentity = HostDdeIdentity {}
+}
+
+priv fn dde_is_packed(msg: u32) -> bool {
+    msg == WM_DDE_ADVISE || msg == WM_DDE_ACK || msg == WM_DDE_DATA || msg == WM_DDE_POKE
+}
+
+priv fn dde_words(lo: u64, hi: u64) -> u32 {
+    (low_u16(lo).to_u32()) | ((low_u16(hi).to_u32()) << 16u32)
+}
+
+priv fn dde_pair_rw(mut state: User32CoreState, param: u64, write: bool, new_lo: u64, new_hi: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if param == 0u64 || gheap_size(state, param) < DDE_PAIR_SIZE { return .None }
+    let p = gheap_lock(mut state, param)
+    if p == 0u64 { return .None }
+    let out: Option<(u64, u64)> = if !guest_valid(p, DDE_PAIR_SIZE, write) {
+        .None
+    } else if write {
+        if wr_u64(p, new_lo) && wr_u64(p + 8u64, new_hi) { .Some((new_lo, new_hi)) } else { .None }
+    } else {
+        let a = rd_u64(p)
+        let b = rd_u64(p + 8u64)
+        if a is .Some(lo) && b is .Some(hi) { .Some((lo, hi)) } else { .None }
+    }
+    let _ = gheap_unlock(mut state, param)
+    out
+}
+
+pub fn u32_pack_dde_lparam(mut state: User32CoreState, msg: u32, lo: u64, hi: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if dde_is_packed(msg) {
+        let h = gheap_alloc(mut state, GMEM_DDESHARE, DDE_PAIR_SIZE)
+        if h == 0u64 { return 0u64 }
+        if dde_pair_rw(mut state, h, true, lo, hi).is_none() {
+            let _ = gheap_free(mut state, h)
+            return 0u64
+        }
+        h
+    } else if msg == WM_DDE_EXECUTE {
+        hi
+    } else {
+        // `MAKELONG` sign-extends the 32-bit `LONG` on Win64.
+        i32_to_u64_sext(dde_words(lo, hi).cast_signed())
+    }
+}
+
+pub fn u32_unpack_dde_lparam(mut state: User32CoreState, msg: u32, param: u64, lo_va: u64, hi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if (lo_va != 0u64 && !guest_valid(lo_va, 8u64, true)) || (hi_va != 0u64 && !guest_valid(hi_va, 8u64, true)) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let pair: Option<(u64, u64)> = if dde_is_packed(msg) {
+        dde_pair_rw(mut state, param, false, 0u64, 0u64)
+    } else if msg == WM_DDE_EXECUTE {
+        .Some((0u64, param))
+    } else {
+        .Some((low_u16(param).to_u64(), low_u16(param >> 16u64).to_u64()))
+    }
+    let (low, high) = pair ?? (0u64, 0u64)
+    if lo_va != 0u64 { let _ = wr_u64(lo_va, low) }
+    if hi_va != 0u64 { let _ = wr_u64(hi_va, high) }
+    bool_to_i32(pair.is_some())
+}
+
+pub fn u32_free_dde_lparam(mut state: User32CoreState, msg: u32, param: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !dde_is_packed(msg) || param == 0u64 || gheap_handle(state, param) == 0u64 {
+        return WIN32_TRUE
+    }
+    bool_to_i32(gheap_free(mut state, param) == 0u64)
+}
+
+pub fn u32_reuse_dde_lparam(mut state: User32CoreState, param: u64, from: u32, to: u32, lo: u64, hi: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !dde_is_packed(from) {
+        return u32_pack_dde_lparam(mut state, to, lo, hi)
+    }
+    if dde_is_packed(to) {
+        return if dde_pair_rw(mut state, param, true, lo, hi).is_some() { param } else { 0u64 }
+    }
+    if u32_free_dde_lparam(mut state, from, param) == WIN32_FALSE { return 0u64 }
+    if to == WM_DDE_EXECUTE {
+        hi
+    } else {
+        // Packed-to-immediate reuse uses `MAKELPARAM` (`DWORD`, zero-extended).
+        dde_words(lo, hi).to_u64()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DDE Quality of Service & impersonation
+// ---------------------------------------------------------------------------
+
+priv fn qos_key(client: u64, server: u64) -> str {
+    "${format_hex_u64_lower(client)}:${format_hex_u64_lower(server)}"
+}
+
+priv fn qos_validate(q: DdeQuality) -> bool {
+    q.size == 12u32 && q.level <= 3u32 && q.dynamic <= 1u8 && q.effective <= 1u8
+}
+
+priv fn qos_capture(q: DdeQuality) -> HostDdeIdentity needs { User32CoreHost } {
+    if !qos_validate(q) {
+        return HostDdeIdentity { token_id: 0u64, error: ERROR_INVALID_PARAMETER }
+    }
+    User32CoreHost.dde_capture_identity(q.level, q.dynamic != 0u8, q.effective != 0u8)
+}
+
+pub fn dde_qos_from_context(ctx: [u32; 9]) -> HostDdeIdentity needs { User32CoreHost } {
+    if ctx[0] == 24u32 || ctx[6] == 0u32 {
+        return qos_capture(dde_quality_default())
+    }
+    qos_capture(DdeQuality {
+        size: ctx[6]
+        level: ctx[7]
+        dynamic: (ctx[8] & 0xFFu32).to_u8()
+        effective: ((ctx[8] >> 8u32) & 0xFFu32).to_u8()
+        reserved: 0u16
+    })
+}
+
+pub fn dde_qos_apply(id: HostDdeIdentity) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if id.token_id != 0u64 && id.error == 0u32 && User32CoreHost.dde_apply_identity(id.token_id) {
+        return WIN32_TRUE
+    }
+    set_last_error(if id.error != 0u32 { id.error } else { ERROR_ACCESS_DENIED })
+    WIN32_FALSE
+}
+
+priv fn wr_qos(va: u64, q: DdeQuality) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u32(va, q.size)
+    let _ = wr_u32(va + 4u64, q.level)
+    let _ = wr_u8(va + 8u64, q.dynamic)
+    let _ = wr_u8(va + 9u64, q.effective)
+    let _ = wr_u16(va + 10u64, q.reserved)
+}
+
+pub fn dde_qos_forget(mut state: User32CoreState, hwnd: u64) {
+    let _ = state.dde_qos_prefs.remove(hwnd)
+    let tag_hex = format_hex_u64_lower(hwnd)
+    let pkeys: Vec<str> = []
+    for k in state.dde_qos_pending.keys_view() {
+        if k.starts_with(tag_hex) || k.ends_with(tag_hex) { pkeys.push(k.clone()) }
+    }
+    for i in 0u64..pkeys.len() { let _ = state.dde_qos_pending.remove(pkeys[i]) }
+    let akeys: Vec<str> = []
+    for k in state.dde_qos_active.keys_view() {
+        if k.starts_with(tag_hex) || k.ends_with(tag_hex) { akeys.push(k.clone()) }
+    }
+    for i in 0u64..akeys.len() { let _ = state.dde_qos_active.remove(akeys[i]) }
+}
+
+/// Bind DDE QoS across `WM_DDE_INITIATE` / `WM_DDE_ACK` / `WM_DDE_TERMINATE`.
+/// Returns `Some(key)` when `WM_DDE_INITIATE` installed a pending offer that
+/// `dde_after_send` must clear.
+pub fn dde_before_send(mut state: User32CoreState, recipient: u64, msg: u32, sender: u64, lp: u64, tid: u32) -> Option<str> needs { User32CoreHost } {
+    if (msg != WM_DDE_INITIATE && msg != WM_DDE_TERMINATE && msg != WM_DDE_ACK) || recipient == sender {
+        return .None
+    }
+    let .Some(owner) = User32CoreHost.window_info(sender) else { return .None }
+    if owner.tid != tid || !User32CoreHost.window_exists(recipient) { return .None }
+    if msg == WM_DDE_INITIATE {
+        let key = qos_key(sender, recipient)
+        if state.dde_qos_pending.contains(key) || state.dde_qos_active.contains(key) {
+            return .None
+        }
+        let q = state.dde_qos_prefs.get_cloned(sender) ?? dde_quality_default()
+        let id = qos_capture(q)
+        let key_ret = key.clone()
+        state.dde_qos_pending.insert(move key, DdeOffer { atoms: low_u32(lp), quality: q, identity: id })
+        return .Some(move key_ret)
+    }
+    if msg == WM_DDE_ACK {
+        let key = qos_key(recipient, sender)
+        let .Some(offer) = state.dde_qos_pending.get_cloned(key) else { return .None }
+        if (lp >> 32u64) != 0u64 { return .None }
+        let accepted = low_u32(lp)
+        let req = offer.atoms
+        let lo_a = accepted & 0xFFFFu32
+        let hi_a = accepted & 0xFFFF_0000u32
+        if lo_a == 0u32 || ((req & 0xFFFFu32) != 0u32 && ((accepted ^ req) & 0xFFFFu32) != 0u32) { return .None }
+        if hi_a == 0u32 || ((req & 0xFFFF_0000u32) != 0u32 && ((accepted ^ req) & 0xFFFF_0000u32) != 0u32) { return .None }
+        let _ = state.dde_qos_pending.remove(key)
+        state.dde_qos_active.insert(move key, DdeBoundQos { quality: offer.quality, identity: offer.identity })
+        return .None
+    }
+    let k1 = qos_key(recipient, sender)
+    let k2 = qos_key(sender, recipient)
+    let _ = state.dde_qos_pending.remove(k1)
+    let _ = state.dde_qos_active.remove(k1)
+    let _ = state.dde_qos_pending.remove(k2)
+    let _ = state.dde_qos_active.remove(k2)
+    .None
+}
+
+pub fn dde_after_send(mut state: User32CoreState, move pending_key: Option<str>) {
+    if pending_key is .Some(k) {
+        let _ = state.dde_qos_pending.remove(k)
+    }
+}
+
+pub fn u32_dde_set_quality_of_service(mut state: User32CoreState, client: u64, new_va: u64, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(w) = require_window(client) else { return WIN32_FALSE }
+    if w.tid != current_tid() {
+        set_last_error(ERROR_ACCESS_DENIED)
+        return WIN32_FALSE
+    }
+    if new_va == 0u64 || prev_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_valid(new_va, 12u64, false) || !guest_valid(prev_va, 12u64, true) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let q = DdeQuality {
+        size: rd_u32(new_va) ?? 0u32
+        level: rd_u32(new_va + 4u64) ?? 0u32
+        dynamic: rd_u8(new_va + 8u64) ?? 0u8
+        effective: rd_u8(new_va + 9u64) ?? 0u8
+        reserved: 0u16
+    }
+    if !qos_validate(q) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let old = state.dde_qos_prefs.get_cloned(w.hwnd) ?? dde_quality_default()
+    state.dde_qos_prefs.insert(w.hwnd, q)
+    wr_qos(prev_va, old)
+    WIN32_TRUE
+}
+
+pub fn u32_dde_get_quality_of_service(state: User32CoreState, client: u64, server: u64, qos_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let .Some(cw) = require_window(client) else { return WIN32_FALSE }
+    if qos_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_valid(qos_va, 12u64, true) {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let found: Option<DdeQuality> = if server != 0u64 {
+        let .Some(sw) = require_window(server) else { return WIN32_FALSE }
+        let key = qos_key(cw.hwnd, sw.hwnd)
+        if state.dde_qos_active.get_cloned(key) is .Some(b) {
+            .Some(b.quality)
+        } else if state.dde_qos_pending.get_cloned(key) is .Some(o) {
+            .Some(o.quality)
+        } else {
+            .None
+        }
+    } else {
+        .Some(state.dde_qos_prefs.get_cloned(cw.hwnd) ?? dde_quality_default())
+    }
+    let .Some(q) = found else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    wr_qos(qos_va, q)
+    WIN32_TRUE
+}
+
+pub fn u32_impersonate_dde_client_window(state: User32CoreState, client: u64, server: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if !User32CoreHost.window_exists(client) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let .Some(sw) = require_window(server) else { return WIN32_FALSE }
+    if sw.tid != current_tid() {
+        set_last_error(ERROR_ACCESS_DENIED)
+        return WIN32_FALSE
+    }
+    let key = qos_key(client, server)
+    let id = if state.dde_qos_active.get_cloned(key) is .Some(b) {
+        b.identity
+    } else {
+        HostDdeIdentity { token_id: 0u64, error: ERROR_ACCESS_DENIED }
+    }
+    dde_qos_apply(id)
+}

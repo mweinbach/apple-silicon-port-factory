@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/window.rs, window/flash.rs, and
+// window/tracking.rs (adapted from Wine 12.0-rc2 dlls/user32/win.c,
+// dlls/win32u/window.c, and dlls/win32u/input.c).
+// Copyright 1993 Bob Amstadt and David Metcalfe, 1993, 1994, 2001, 2002
+// Alexandre Julliard, 1996 Albrecht Kleine and Frans van Dorsselaer,
+// 1997 David Faure, 1998 Morten Welinder and Ulrich Weigand, 2001 Eric Pouech.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Window properties (`SetProp`/`GetProp`/`RemoveProp`/`EnumProps`), window
+/// flashing (`FlashWindow`/`FlashWindowEx`), and mouse hover/leave tracking
+/// (`TrackMouseEvent`) for `win32_user32_core`.
+namespace win32_user32_core
+
+priv const FLASHWINFO_SIZE: u64 = 32u64
+priv const TME_SIZE: u64 = 24u64
+priv const HTCLIENT: i64 = 1i64
+priv const WM_NCMOUSEHOVER: u32 = 0x02A0u32
+priv const WM_MOUSEHOVER: u32 = 0x02A1u32
+priv const WM_NCMOUSELEAVE: u32 = 0x02A2u32
+priv const WM_MOUSELEAVE: u32 = 0x02A3u32
+
+@derive(Copy, Default, Eq)
+pub struct WindowProp {
+    pub atom: u16 = 0u16
+    pub data: u64 = 0u64
+    pub owns_atom: bool = false
+}
+
+@derive(Copy, Default, Eq)
+pub struct FlashTimer {
+    pub serial: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub period: u32 = 0u32
+    pub due: u64 = 0u64
+    pub has_remaining: bool = false
+    pub remaining: u64 = 0u64
+    pub on: bool = false
+}
+
+@derive(Copy, Default, Eq)
+pub struct TrackSample {
+    pub hwnd: u64 = 0u64
+    pub point: U32Point = U32Point {}
+    pub hit: i64 = 0i64
+}
+
+@derive(Copy, Default, Eq)
+pub struct TrackRequest {
+    pub hwnd: u64 = 0u64
+    pub flags: u32 = 0u32
+    pub time: u32 = 0u32
+    pub center: U32Point = U32Point {}
+    pub last: U32Point = U32Point {}
+    pub due: u64 = 0u64
+    pub half_width: u32 = 0u32
+    pub half_height: u32 = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Window properties
+// ---------------------------------------------------------------------------
+
+pub fn forget_window_props(mut state: User32CoreState, hwnd: u64) needs { User32CoreHost } {
+    if move state.props.remove(hwnd) is .Some(list) {
+        for i in 0u64..list.len() {
+            let p = list[i]
+            if p.owns_atom {
+                let _ = atom_delete_id(mut state, true, p.atom)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum PropKey {
+    Atom(u16)
+    Missing
+    Invalid
+}
+
+priv fn resolve_prop(mut state: User32CoreState, key_va: u64, ansi: bool, create: bool) -> PropKey needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if key_va == 0u64 { return .Invalid }
+    if key_va <= 0xFFFFu64 { return .Atom(key_va.to_u16()) }
+    let .Some(s) = guest_read_text(key_va, ansi, if ansi { 1024u64 } else { 256u64 }) else { return .Invalid }
+    let units = str_to_u16_units(s)
+    if units.len() == 0u64 || units.len() > 255u64 { return .Invalid }
+    if create {
+        let a = atom_add_units(mut state, true, units.view_of())
+        if a == 0u16 { .Invalid } else { .Atom(a) }
+    } else {
+        let a = atom_find_str(state, true, s)
+        if a == 0u16 { .Missing } else { .Atom(a) }
+    }
+}
+
+priv fn set_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, data: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let is_str = key_va > 0xFFFFu64
+    let key = resolve_prop(mut state, key_va, ansi, true)
+    let .Atom(atom) = key else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !User32CoreHost.window_exists(hwnd) {
+        if is_str { let _ = atom_delete_id(mut state, true, atom) }
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    let list: Vec<WindowProp> = (move state.props.remove(hwnd)) ?? []
+    let updated = false
+    let drop_dup = false
+    for i in 0u64..list.len() {
+        if list[i].atom == atom {
+            let old = list[i]
+            drop_dup = is_str && old.owns_atom
+            list[i] = WindowProp { atom, data, owns_atom: old.owns_atom || is_str }
+            updated = true
+            break
+        }
+    }
+    if !updated {
+        list.push(WindowProp { atom, data, owns_atom: is_str })
+    }
+    state.props.insert(hwnd, move list)
+    if drop_dup {
+        let _ = atom_delete_id(mut state, true, atom)
+    }
+    WIN32_TRUE
+}
+
+priv fn get_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let key = resolve_prop(mut state, key_va, ansi, false)
+    if !User32CoreHost.window_exists(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let atom: u16 = match key {
+        .Atom(a) => a
+        .Missing => { return 0u64 }
+        .Invalid => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    if state.props.get_view(hwnd) is .Some(list) {
+        for i in 0u64..list.len() {
+            if list[i].atom == atom { return list[i].data }
+        }
+    }
+    0u64
+}
+
+priv fn remove_prop_impl(mut state: User32CoreState, hwnd: u64, key_va: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let key = resolve_prop(mut state, key_va, ansi, false)
+    if !User32CoreHost.window_exists(hwnd) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let atom: u16 = match key {
+        .Atom(a) => a
+        .Missing => { return 0u64 }
+        .Invalid => {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return 0u64
+        }
+    }
+    let .Some(list) = (move state.props.remove(hwnd)) else { return 0u64 }
+    let kept: Vec<WindowProp> = Vec.with_capacity(list.len())
+    let found: Option<WindowProp> = .None
+    for i in 0u64..list.len() {
+        let p = list[i]
+        if p.atom == atom && found.is_none() {
+            found = .Some(p)
+        } else {
+            kept.push(p)
+        }
+    }
+    if !kept.is_empty() {
+        state.props.insert(hwnd, move kept)
+    }
+    let .Some(removed) = found else { return 0u64 }
+    if removed.owns_atom {
+        let _ = atom_delete_id(mut state, true, removed.atom)
+    }
+    removed.data
+}
+
+pub fn u32_set_prop_a(mut state: User32CoreState, hwnd: u64, key_va: u64, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { set_prop_impl(mut state, hwnd, key_va, data, true) }
+pub fn u32_set_prop_w(mut state: User32CoreState, hwnd: u64, key_va: u64, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } { set_prop_impl(mut state, hwnd, key_va, data, false) }
+pub fn u32_get_prop_a(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { get_prop_impl(mut state, hwnd, key_va, true) }
+pub fn u32_get_prop_w(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { get_prop_impl(mut state, hwnd, key_va, false) }
+pub fn u32_remove_prop_a(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { remove_prop_impl(mut state, hwnd, key_va, true) }
+pub fn u32_remove_prop_w(mut state: User32CoreState, hwnd: u64, key_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost } { remove_prop_impl(mut state, hwnd, key_va, false) }
+
+pub fn enum_props_impl(state: User32CoreState, hwnd: u64, cb: u64, param: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if cb == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return -1i32
+    }
+    if require_window(hwnd).is_none() { return -1i32 }
+    let snap: Vec<WindowProp> = []
+    if state.props.get_view(hwnd) is .Some(list) {
+        for i in 0u64..list.len() { snap.push(list[i]) }
+    }
+    if snap.is_empty() { return -1i32 }
+    // Dedicated page keeps nested `EnumProps` callbacks isolated.
+    let buf_va = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    if buf_va == 0u64 {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+        return -1i32
+    }
+    let result: i32 = -1i32
+    for i in 0u64..snap.len() {
+        let p = snap[i]
+        let arg_ptr: u64 = if p.atom < 0xC000u16 {
+            p.atom.to_u64()
+        } else {
+            let .Some(units) = atom_get_units(state, true, p.atom) else { continue }
+            if units.is_empty() { continue }
+            if wide {
+                let n = if units.len() < 255u64 { units.len() } else { 255u64 }
+                for j in 0u64..n { let _ = wr_u16(buf_va + j * 2u64, units[j]) }
+                let _ = wr_u16(buf_va + n * 2u64, 0u16)
+            } else {
+                let s = u16_units_to_str_lossy(units.view_of())
+                let n = prefix_utf8_bytes(s, 255u64)
+                if n == 0u64 { continue }
+                for j in 0u64..n { let _ = wr_u8(buf_va + j, s.byte(j)) }
+                let _ = wr_u8(buf_va + n, 0u8)
+            }
+            buf_va
+        }
+        let .Some(rv) = User32CoreHost.call_guest8(cb, hwnd, arg_ptr, p.data, param, 0u64, 0u64, 0u64, 0u64) else {
+            result = 0i32
+            break
+        }
+        result = low_u32(rv).cast_signed()
+        if result == 0i32 { break }
+    }
+    let _ = (try port_guest_mem.vm_free(buf_va, 4096u64)).is_ok()
+    result
+}
+
+// ---------------------------------------------------------------------------
+// `FlashWindow` / `FlashWindowEx`
+// ---------------------------------------------------------------------------
+
+priv fn flash_stop_on_fg(flags: u32, hwnd: u64) -> bool needs { User32CoreHost } {
+    (flags & FLASHW_TIMERNOFG) == FLASHW_TIMERNOFG && User32CoreHost.foreground_window() == hwnd
+}
+
+priv fn flash_apply(mut state: User32CoreState, w: HostWindowInfo, flags: u32, on: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let caption = flags == FLASHW_STOP || (flags & FLASHW_CAPTION) != 0u32
+    let iconic = w.minimized
+    let current = User32CoreHost.foreground_window() == w.hwnd
+    if iconic {
+        let _ = User32CoreHost.redraw_window(w.hwnd, 0x0405u32)
+    }
+    let prev_nc = state.flash_nc_active.lookup(w.hwnd) ?? current
+    let next = if flags == FLASHW_STOP {
+        !iconic && current
+    } else if iconic {
+        on
+    } else {
+        !prev_nc
+    }
+    if caption {
+        state.flash_nc_active.insert(w.hwnd, next)
+    }
+    if (flags & FLASHW_TRAY) != 0u32 || flags == FLASHW_STOP {
+        User32CoreHost.desktop_flash(w.hwnd, if on { flags } else { FLASHW_STOP })
+    }
+    if caption && !iconic {
+        let _ = send_notify_impl(mut state, w.hwnd, WM_NCACTIVATE, bool_to_u64(next), 0u64)
+    }
+    bool_to_i32(iconic || next)
+}
+
+priv fn flash_start(mut state: User32CoreState, w: HostWindowInfo, raw_flags: u32, count: u32, timeout: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if (raw_flags & ((FLASHW_ALL | FLASHW_TIMERNOFG) ^ 0xFFFF_FFFFu32)) != 0u32
+        || (raw_flags != FLASHW_STOP && (raw_flags & FLASHW_ALL) == 0u32)
+        || (raw_flags & FLASHW_TIMERNOFG) == 8u32
+    {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let prev_ser = state.flash_serials.lookup(w.hwnd) ?? 0u64
+    let serial = wrap_add_u64(prev_ser, 1u64)
+    state.flash_serials.insert(w.hwnd, serial)
+    let flags = if flash_stop_on_fg(raw_flags, w.hwnd) { FLASHW_STOP } else { raw_flags }
+    if flags != FLASHW_STOP && ((flags & FLASHW_TIMER) != 0u32 || count > 1u32) {
+        let raw_period = if timeout == 0u32 { User32CoreHost.caret_blink_time() } else { timeout }
+        let period = if raw_period == 0u32 { 1u32 } else if raw_period >= INFINITE_MS { INFINITE_MS - 1u32 } else { raw_period }
+        let has_rem = (flags & FLASHW_TIMER) == 0u32
+        let rem = if has_rem { count.to_u64() * 2u64 - 1u64 } else { 0u64 }
+        state.flash_timers.insert(w.hwnd, FlashTimer {
+            serial
+            flags
+            period
+            due: sat_add64(User32CoreHost.now_ms(), period.to_u64())
+            has_remaining: has_rem
+            remaining: rem
+            on: true
+        })
+    } else {
+        let _ = state.flash_timers.remove(w.hwnd)
+    }
+    flash_apply(mut state, w, flags, true)
+}
+
+pub fn u32_flash_window(mut state: User32CoreState, hwnd: u64, invert: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if hwnd == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(w) = User32CoreHost.window_info(hwnd) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if hwnd == User32CoreHost.desktop_hwnd() { return WIN32_FALSE }
+    if invert != 0i32 {
+        flash_start(mut state, w, FLASHW_ALL, 1u32, 0u32)
+    } else {
+        flash_start(mut state, w, FLASHW_STOP, 0u32, 0u32)
+    }
+}
+
+pub fn u32_flash_window_ex(mut state: User32CoreState, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if info_va == 0u64 {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if !guest_buffer_err(info_va, 4u64, 1u64, false) { return WIN32_FALSE }
+    let cb = rd_u32(info_va) ?? 0u32
+    if cb.to_u64() != FLASHWINFO_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_buffer_err(info_va, FLASHWINFO_SIZE, 1u64, false) { return WIN32_FALSE }
+    let hwnd = rd_u64(info_va + 8u64) ?? 0u64
+    if hwnd == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(w) = User32CoreHost.window_info(hwnd) else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if hwnd == User32CoreHost.desktop_hwnd() { return WIN32_FALSE }
+    let flags = rd_u32(info_va + 16u64) ?? 0u32
+    if flags == FLASHW_STOP {
+        return flash_start(mut state, w, flags, 0u32, 0u32)
+    }
+    let count = rd_u32(info_va + 20u64) ?? 0u32
+    let timeout = rd_u32(info_va + 24u64) ?? 0u32
+    flash_start(mut state, w, flags, count, timeout)
+}
+
+/// Poll active flash timers at `now_ms`, advancing due entries and returning
+/// milliseconds until the next deadline (or `INFINITE_MS`).
+pub fn poll_flash_at(mut state: User32CoreState, now: u64) -> u32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    let keys: Vec<u64> = []
+    for k in state.flash_timers.keys_view() { keys.push(k) }
+    let next = INFINITE_MS
+    for i in 0u64..keys.len() {
+        let hwnd = keys[i]
+        let .Some(t) = state.flash_timers.get_cloned(hwnd) else { continue }
+        if now >= t.due {
+            let _ = state.flash_timers.remove(hwnd)
+            let cur_ser = state.flash_serials.lookup(hwnd) ?? 0u64
+            if cur_ser != t.serial { continue }
+            let .Some(w) = User32CoreHost.window_info(hwnd) else { continue }
+            let stop = flash_stop_on_fg(t.flags, hwnd) || (t.has_remaining && t.remaining == 1u64)
+            let new_on = !t.on
+            if !stop {
+                let new_rem = if t.has_remaining { sat_sub64(t.remaining, 1u64) } else { 0u64 }
+                state.flash_timers.insert(hwnd, FlashTimer {
+                    serial: t.serial
+                    flags: t.flags
+                    period: t.period
+                    due: sat_add64(now, t.period.to_u64())
+                    has_remaining: t.has_remaining
+                    remaining: new_rem
+                    on: new_on
+                })
+                if t.period < next { next = t.period }
+            }
+            let _ = flash_apply(mut state, w, if stop { FLASHW_STOP } else { t.flags }, new_on)
+        } else {
+            let rem = t.due - now
+            let rem32 = if rem >= INFINITE_MS.to_u64() { INFINITE_MS - 1u32 } else { rem.to_u32() }
+            if rem32 < next { next = rem32 }
+        }
+    }
+    next
+}
+
+// ---------------------------------------------------------------------------
+// `TrackMouseEvent`
+// ---------------------------------------------------------------------------
+
+pub fn tracking_forget_hwnd(mut state: User32CoreState, hwnd: u64) {
+    let tkeys: Vec<u32> = []
+    for k in state.tracking_active.keys_view() { tkeys.push(k) }
+    for i in 0u64..tkeys.len() {
+        let tid = tkeys[i]
+        if state.tracking_active.get_view(tid) is .Some(r) {
+            if r.hwnd == hwnd { let _ = state.tracking_active.remove(tid) }
+        }
+    }
+    let mkeys: Vec<u32> = []
+    for k in state.tracking_last_move.keys_view() { mkeys.push(k) }
+    for i in 0u64..mkeys.len() {
+        let tid = mkeys[i]
+        if state.tracking_last_move.get_view(tid) is .Some(s) {
+            if s.hwnd == hwnd { let _ = state.tracking_last_move.remove(tid) }
+        }
+    }
+}
+
+priv fn tme_matches(hwnd: u64, flags: u32, current: Option<TrackSample>) -> bool {
+    let .Some(s) = current else { return false }
+    s.hwnd == hwnd && ((s.hit != HTCLIENT) == ((flags & TME_NONCLIENT) != 0u32))
+}
+
+priv fn tme_post_leave(hwnd: u64, flags: u32) needs { User32CoreHost } {
+    let msg = if (flags & TME_NONCLIENT) != 0u32 { WM_NCMOUSELEAVE } else { WM_MOUSELEAVE }
+    let _ = User32CoreHost.post_message(hwnd, msg, 0u64, 0u64)
+}
+
+priv fn tme_post_hover(s: TrackSample) needs { User32CoreHost } {
+    if s.hit == HTCLIENT {
+        if User32CoreHost.screen_to_client(s.hwnd, s.point) is .Some(pt) {
+            let _ = User32CoreHost.post_message(s.hwnd, WM_MOUSEHOVER, User32CoreHost.mk_key_state(), make_long_u32(pt.x, pt.y).to_u64())
+        }
+    } else {
+        let _ = User32CoreHost.post_message(s.hwnd, WM_NCMOUSEHOVER, s.hit.cast_unsigned(), make_long_u32(s.point.x, s.point.y).to_u64())
+    }
+}
+
+priv fn tme_sample(pt: U32Point) -> Option<TrackSample> needs { User32CoreHost } {
+    let .Some((hwnd, hit)) = User32CoreHost.hit_test_tracking(pt) else { return .None }
+    .Some(TrackSample { hwnd, point: pt, hit })
+}
+
+priv fn tme_start(mut state: User32CoreState, tid: u32, hwnd: u64, flags: u32, hover_time: u32) needs { User32CoreHost } {
+    if !User32CoreHost.window_exists(hwnd) { return }
+    if (flags & TME_CANCEL) != 0u32 {
+        if state.tracking_active.get_cloned(tid) is .Some(r) {
+            if r.hwnd == hwnd {
+                let nf = r.flags & (flags ^ 0xFFFF_FFFFu32)
+                if (nf & (TME_HOVER | TME_LEAVE)) != 0u32 {
+                    state.tracking_active.insert(tid, TrackRequest {
+                        hwnd: r.hwnd, flags: nf, time: r.time, center: r.center,
+                        last: r.last, due: r.due, half_width: r.half_width, half_height: r.half_height,
+                    })
+                } else {
+                    let _ = state.tracking_active.remove(tid)
+                }
+            }
+        }
+        return
+    }
+    let pt = User32CoreHost.cursor_pos()
+    let current = tme_sample(pt)
+    let inside = tme_matches(hwnd, flags, current)
+    if !inside && (flags & TME_LEAVE) != 0u32 {
+        tme_post_leave(hwnd, flags)
+        return
+    }
+    if state.tracking_active.remove(tid) is .Some(old) {
+        if (old.flags & TME_LEAVE) != 0u32 && !tme_matches(old.hwnd, old.flags, current) {
+            tme_post_leave(old.hwnd, old.flags)
+        }
+    }
+    if !inside || (flags & (TME_HOVER | TME_LEAVE)) == 0u32 { return }
+    let raw_time = if (flags & TME_HOVER) == 0u32 || hover_time == 0u32 || hover_time == std.u32.MAX {
+        User32CoreHost.spi_get_u32(0x66u32)
+    } else {
+        hover_time
+    }
+    let time = if raw_time == 0u32 { 1u32 } else { raw_time }
+    state.tracking_active.insert(tid, TrackRequest {
+        hwnd
+        flags
+        time
+        center: pt
+        last: pt
+        due: sat_add64(User32CoreHost.now_ms(), time.to_u64())
+        half_width: User32CoreHost.spi_get_u32(0x62u32) / 2u32
+        half_height: User32CoreHost.spi_get_u32(0x64u32) / 2u32
+    })
+}
+
+pub fn u32_track_mouse_event(mut state: User32CoreState, tme_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
+    if tme_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_buffer_err(tme_va, 4u64, 1u64, false) { return WIN32_FALSE }
+    if (rd_u32(tme_va) ?? 0u32).to_u64() != TME_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_buffer_err(tme_va, TME_SIZE, 1u64, false) { return WIN32_FALSE }
+    let flags = rd_u32(tme_va + 4u64) ?? 0u32
+    let tid = current_tid()
+    if (flags & TME_QUERY) != 0u32 {
+        if !guest_buffer_err(tme_va, TME_SIZE, 1u64, true) { return WIN32_FALSE }
+        if state.tracking_active.get_cloned(tid) is .Some(r) {
+            let _ = wr_u32(tme_va + 4u64, r.flags)
+            let _ = wr_u64(tme_va + 8u64, r.hwnd)
+            let _ = wr_u32(tme_va + 16u64, r.time)
+        } else {
+            let _ = wr_u32(tme_va + 4u64, 0u32)
+            let _ = wr_u64(tme_va + 8u64, 0u64)
+            let _ = wr_u32(tme_va + 16u64, 0u32)
+        }
+        return WIN32_TRUE
+    }
+    let hwnd = rd_u64(tme_va + 8u64) ?? 0u64
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    let time = if (flags & (TME_HOVER | TME_CANCEL)) == TME_HOVER { rd_u32(tme_va + 16u64) ?? 0u32 } else { 0u32 }
+    let masked = flags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT | TME_CANCEL)
+    tme_start(mut state, w.tid, hwnd, masked, time)
+    WIN32_TRUE
+}
+
+/// Poll active mouse hover/leave tracking for `tid` at `now`.
+pub fn poll_tracking_at(mut state: User32CoreState, tid: u32, now: u64) -> u32 needs { User32CoreHost } {
+    let .Some(r) = state.tracking_active.get_cloned(tid) else { return INFINITE_MS }
+    let current = tme_sample(User32CoreHost.cursor_pos())
+    if !tme_matches(r.hwnd, r.flags, current) {
+        let _ = state.tracking_active.remove(tid)
+        if (r.flags & TME_LEAVE) != 0u32 && User32CoreHost.window_exists(r.hwnd) {
+            tme_post_leave(r.hwnd, r.flags)
+        }
+        return INFINITE_MS
+    }
+    let .Some(s) = current else { return INFINITE_MS }
+    let moved = abs_diff_i32(s.point.x, r.center.x) > r.half_width || abs_diff_i32(s.point.y, r.center.y) > r.half_height
+    let nr = r
+    nr.last = s.point
+    if moved && (nr.flags & TME_HOVER) != 0u32 {
+        nr.center = s.point
+        nr.due = sat_add64(now, nr.time.to_u64())
+    } else if now >= nr.due {
+        if (nr.flags & TME_HOVER) != 0u32 {
+            nr.flags = nr.flags & (TME_HOVER ^ 0xFFFF_FFFFu32)
+            tme_post_hover(s)
+            if (nr.flags & TME_LEAVE) == 0u32 {
+                let _ = state.tracking_active.remove(tid)
+                return INFINITE_MS
+            }
+        }
+        let step = User32CoreHost.spi_get_u32(0x66u32)
+        nr.due = sat_add64(now, if step == 0u32 { 1u64 } else { step.to_u64() })
+    }
+    state.tracking_active.insert(tid, nr)
+    if now >= nr.due { 0u32 } else {
+        let rem = nr.due - now
+        if rem >= INFINITE_MS.to_u64() { INFINITE_MS - 1u32 } else { rem.to_u32() }
+    }
+}
