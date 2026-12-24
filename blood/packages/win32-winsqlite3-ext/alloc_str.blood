@@ -1,0 +1,699 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsqlite3.rs and
+// crates/win32-rt/src/misc/winsqlite3/allocations.rs (adapted from Wine 12.0-rc2
+// dlls/winsqlite3/winsqlite3.spec and public-domain SQLite 3.54.1 libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+
+/// SQLite3 memory allocator & ownership tracking (`sqlite3_malloc*`, `realloc*`,
+/// `free`, `msize`, `memory_used`, `memory_highwater`, heap limits, `take_string`),
+/// pure-Blood/host-delegated string comparison & pattern matching (`stricmp`,
+/// `strnicmp`, `strglob`, `strlike`), and `sqlite3_str_*` dynamic string builders.
+namespace win32_winsqlite3_ext
+
+// ---------------------------------------------------------------------------
+// Buffer ownership tracking (`allocations.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn alloc_returned(mut st: Winsqlite3ExtState, ptr: u64, bytes: u64, local: bool) -> u64 {
+    if ptr != 0u64 {
+        st.allocs.insert(ptr, AllocRecord { size: bytes, guest_owned: true, local })
+    }
+    ptr
+}
+
+priv fn alloc_returned_string(mut st: Winsqlite3ExtState, ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if ptr == 0u64 { return 0u64 }
+    let len: u64 = (scan_cstr_len(ptr, MAX_ACCESSIBLE_BYTES - 1u64)).ok() ?? 0u64
+    alloc_returned(mut st, ptr, len + 1u64, false)
+}
+
+priv fn alloc_relinquish(mut st: Winsqlite3ExtState, ptr: u64) {
+    if ptr == 0u64 { return }
+    let .Some(rec) = st.allocs.get_cloned(ptr) else { return }
+    if rec.local {
+        rec.guest_owned = false
+        st.allocs.insert(ptr, rec)
+    } else {
+        let _ = st.allocs.remove(ptr)
+    }
+}
+
+/// Claim a guest-supplied `sqlite3_malloc`-allocated NUL-terminated string once.
+/// Rejects unknown/untracked pointers, unreadable ranges, or missing NUL bytes.
+priv fn alloc_take_string(mut st: Winsqlite3ExtState, text_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if text_va == 0u64 { return .Ok(0u64) }
+    let .Some(rec) = st.allocs.get_cloned(text_va) else { return .Err(SQLITE_MISUSE) }
+    if !rec.guest_owned { return .Err(SQLITE_MISUSE) }
+    alloc_relinquish(mut st, text_va)
+    let bytes = rec.size
+    if bytes == 0u64 || !is_accessible(text_va, bytes, false) {
+        return .Err(SQLITE_MISUSE)
+    }
+    let found_nul = for i in 0u64..bytes {
+        if port_guest_mem.GuestMemSys.rd_u8(text_va + i) == 0u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_nul {
+        sqlite3_free_fn(mut st, text_va)
+        return .Err(SQLITE_MISUSE)
+    }
+    .Ok(text_va)
+}
+
+priv fn local_mem_add(mut st: Winsqlite3ExtState, n: u64) -> bool {
+    let .Some(next) = checked_add64(st.local_mem_used, n) else { return false }
+    if st.hard_heap_limit > 0i64 && next > st.hard_heap_limit.cast_unsigned() {
+        return false
+    }
+    st.local_mem_used = next
+    if next > st.local_mem_highwater {
+        st.local_mem_highwater = next
+    }
+    true
+}
+
+priv fn local_mem_sub(mut st: Winsqlite3ExtState, n: u64) {
+    if st.local_mem_used >= n {
+        st.local_mem_used -= n
+    } else {
+        st.local_mem_used = 0u64
+    }
+}
+
+priv fn alloc_sqlite_bytes(mut st: Winsqlite3ExtState, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let n = data.len()
+    let .Some(total) = checked_add64(n, 1u64) else { return 0u64 }
+    let ptr = sqlite3_malloc64_fn(mut st, total)
+    if ptr == 0u64 { return 0u64 }
+    if n > 0u64 {
+        let _ = guest_write_bytes(ptr, data)
+    }
+    let _ = guest_wr_u8(ptr + n, 0u8)
+    ptr
+}
+
+priv fn alloc_sqlite_cstring(mut st: Winsqlite3ExtState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let raw = std.bytes.of_str(s)
+    alloc_sqlite_bytes(mut st, raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Exported allocator & heap-limit APIs
+// ---------------------------------------------------------------------------
+
+priv fn sqlite3_malloc_inner(mut st: Winsqlite3ExtState, n: u64, is_64: bool) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if n == 0u64 { return 0u64 }
+    match Winsqlite3Host.malloc64(n, is_64) {
+        .Handled(ptr) => return alloc_returned(mut st, ptr, n, false)
+        .Unavailable => {}
+    }
+    if n > MAX_ACCESSIBLE_BYTES { return 0u64 }
+    if !local_mem_add(mut st, n) { return 0u64 }
+    let .Ok(ptr) = (try st.heap.alloc(0u32, n)) else {
+        local_mem_sub(mut st, n)
+        return 0u64
+    }
+    alloc_returned(mut st, ptr, n, true)
+}
+
+priv fn sqlite3_malloc_fn(mut st: Winsqlite3ExtState, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if n <= 0i32 { return 0u64 }
+    sqlite3_malloc_inner(mut st, n.to_u64(), false)
+}
+
+priv fn sqlite3_malloc64_fn(mut st: Winsqlite3ExtState, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    sqlite3_malloc_inner(mut st, n, true)
+}
+
+priv fn sqlite3_realloc_inner(mut st: Winsqlite3ExtState, ptr: u64, n: u64, is_64: bool) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if ptr == 0u64 {
+        return if n == 0u64 { 0u64 } else { sqlite3_malloc_inner(mut st, n, is_64) }
+    }
+    if st.allocs.get_cloned(ptr) is .Some(prev) {
+        if prev.local {
+            if n == 0u64 {
+                let _ = st.allocs.remove(ptr)
+                local_mem_sub(mut st, prev.size)
+                let _ = (try st.heap.free(ptr)).is_ok()
+                return 0u64
+            }
+            if n > MAX_ACCESSIBLE_BYTES { return 0u64 }
+            let delta_up = if n > prev.size { n - prev.size } else { 0u64 }
+            if delta_up > 0u64 && !local_mem_add(mut st, delta_up) {
+                return 0u64
+            }
+            let .Ok(new_ptr) = (try st.heap.realloc(0u32, ptr, n)) else {
+                if delta_up > 0u64 { local_mem_sub(mut st, delta_up) }
+                return 0u64
+            }
+            if n < prev.size {
+                local_mem_sub(mut st, prev.size - n)
+            }
+            let _ = st.allocs.remove(ptr)
+            return alloc_returned(mut st, new_ptr, n, true)
+        }
+    }
+    let prev_opt = st.allocs.remove(ptr)
+    match Winsqlite3Host.realloc64(ptr, n, is_64) {
+        .Handled(new_ptr) => {
+            if new_ptr == 0u64 && n > 0u64 {
+                if prev_opt is .Some(prev) {
+                    st.allocs.insert(ptr, prev)
+                }
+            }
+            return alloc_returned(mut st, new_ptr, n, false)
+        }
+        .Unavailable => {
+            if n > 0u64 {
+                if prev_opt is .Some(prev) {
+                    st.allocs.insert(ptr, prev)
+                }
+            }
+            0u64
+        }
+    }
+}
+
+priv fn sqlite3_realloc_fn(mut st: Winsqlite3ExtState, ptr: u64, n: i32) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let bytes = if n <= 0i32 { 0u64 } else { n.to_u64() }
+    sqlite3_realloc_inner(mut st, ptr, bytes, false)
+}
+
+priv fn sqlite3_realloc64_fn(mut st: Winsqlite3ExtState, ptr: u64, n: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    sqlite3_realloc_inner(mut st, ptr, n, true)
+}
+
+priv fn sqlite3_free_fn(mut st: Winsqlite3ExtState, ptr: u64) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if ptr == 0u64 { return }
+    if st.allocs.remove(ptr) is .Some(rec) {
+        if rec.local {
+            local_mem_sub(mut st, rec.size)
+            let _ = (try st.heap.free(ptr)).is_ok()
+            return
+        }
+    }
+    let _ = Winsqlite3Host.free_ptr(ptr)
+}
+
+priv fn sqlite3_msize_fn(st: Winsqlite3ExtState, ptr: u64) -> u64 needs { Winsqlite3Host } {
+    if ptr == 0u64 { return 0u64 }
+    if st.allocs.get_cloned(ptr) is .Some(rec) {
+        if rec.local { return rec.size }
+    }
+    match Winsqlite3Host.msize(ptr) {
+        .Handled(sz) => sz
+        .Unavailable => 0u64
+    }
+}
+
+priv fn sqlite3_memory_used_fn(st: Winsqlite3ExtState) -> i64 needs { Winsqlite3Host } {
+    match Winsqlite3Host.op0_i64(.MemoryUsed) {
+        .Handled(v) => v
+        .Unavailable => st.local_mem_used.cast_signed()
+    }
+}
+
+priv fn sqlite3_memory_highwater_fn(mut st: Winsqlite3ExtState, reset_flag: i32) -> i64 needs { Winsqlite3Host } {
+    match Winsqlite3Host.memory_highwater(reset_flag) {
+        .Handled(v) => return v
+        .Unavailable => {}
+    }
+    let prev = st.local_mem_highwater.cast_signed()
+    if reset_flag != 0i32 {
+        st.local_mem_highwater = st.local_mem_used
+    }
+    prev
+}
+
+priv fn sqlite3_release_memory_fn(n: i32) -> i32 needs { Winsqlite3Host } {
+    match Winsqlite3Host.release_memory(n) {
+        .Handled(v) => v
+        .Unavailable => 0i32
+    }
+}
+
+priv fn sqlite3_soft_heap_limit_fn(mut st: Winsqlite3ExtState, n: i32) needs { Winsqlite3Host } {
+    if Winsqlite3Host.soft_heap_limit(n) is .Handled { return }
+    let v = if n < 0i32 { 0i64 } else { n.to_i64() }
+    st.soft_heap_limit = v
+}
+
+priv fn sqlite3_soft_heap_limit64_fn(mut st: Winsqlite3ExtState, n: i64) -> i64 needs { Winsqlite3Host } {
+    match Winsqlite3Host.soft_heap_limit64(n) {
+        .Handled(v) => return v
+        .Unavailable => {}
+    }
+    let prev = st.soft_heap_limit
+    if n >= 0i64 {
+        st.soft_heap_limit = n
+    }
+    prev
+}
+
+priv fn sqlite3_hard_heap_limit64_fn(mut st: Winsqlite3ExtState, n: i64) -> i64 needs { Winsqlite3Host } {
+    match Winsqlite3Host.hard_heap_limit64(n) {
+        .Handled(v) => return v
+        .Unavailable => {}
+    }
+    let prev = st.hard_heap_limit
+    if n > 0i64 && (prev == 0i64 || n < prev) {
+        st.hard_heap_limit = n
+    }
+    prev
+}
+
+// ---------------------------------------------------------------------------
+// String comparison & pattern matching (`stricmp`, `strnicmp`, `strglob`, `strlike`)
+// ---------------------------------------------------------------------------
+
+priv fn sqlite3_stricmp_fn(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if a == 0u64 { return if b == 0u64 { 0i32 } else { -1i32 } }
+    if b == 0u64 { return 1i32 }
+    if !is_accessible(a, 1u64, false) || !is_accessible(b, 1u64, false) { return 0i32 }
+    match Winsqlite3Host.op_ptr_ptr_i32(.Stricmp, a, b) {
+        .Handled(v) => return v
+        .Unavailable => {}
+    }
+    let i: u64 = 0u64
+    let max_len: u64 = 16u64 * 1024u64 * 1024u64
+    while i < max_len {
+        let .Some(pa) = checked_add64(a, i) else { break }
+        let .Some(pb) = checked_add64(b, i) else { break }
+        if (pa & 4095u64) == 0u64 && !is_accessible(pa, 1u64, false) { return 0i32 }
+        if (pb & 4095u64) == 0u64 && !is_accessible(pb, 1u64, false) { return 0i32 }
+        let ca = ascii_lower(port_guest_mem.GuestMemSys.rd_u8(pa))
+        let cb = ascii_lower(port_guest_mem.GuestMemSys.rd_u8(pb))
+        if ca != cb || ca == 0u8 {
+            return ca.to_i32() - cb.to_i32()
+        }
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn sqlite3_strnicmp_fn(a: u64, b: u64, n: i32) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if a == 0u64 { return if b == 0u64 { 0i32 } else { -1i32 } }
+    if b == 0u64 { return 1i32 }
+    if n <= 0i32 { return 0i32 }
+    if !is_accessible(a, 1u64, false) || !is_accessible(b, 1u64, false) { return 0i32 }
+    match Winsqlite3Host.strnicmp(a, b, n) {
+        .Handled(v) => return v
+        .Unavailable => {}
+    }
+    let limit = n.to_u64()
+    let i: u64 = 0u64
+    while i < limit {
+        let .Some(pa) = checked_add64(a, i) else { break }
+        let .Some(pb) = checked_add64(b, i) else { break }
+        if (pa & 4095u64) == 0u64 && !is_accessible(pa, 1u64, false) { return 0i32 }
+        if (pb & 4095u64) == 0u64 && !is_accessible(pb, 1u64, false) { return 0i32 }
+        let ca = ascii_lower(port_guest_mem.GuestMemSys.rd_u8(pa))
+        let cb = ascii_lower(port_guest_mem.GuestMemSys.rd_u8(pb))
+        if ca != cb || ca == 0u8 {
+            return ca.to_i32() - cb.to_i32()
+        }
+        i += 1u64
+    }
+    0i32
+}
+
+priv fn decode_utf8_units(raw: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let c0 = raw[i].to_u32()
+        if c0 < 0x80u32 {
+            out.push(c0)
+            i += 1u64
+        } else if (c0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let c1 = raw[i + 1u64].to_u32()
+            out.push(((c0 & 0x1Fu32) << 6u32) | (c1 & 0x3Fu32))
+            i += 2u64
+        } else if (c0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let c1 = raw[i + 1u64].to_u32()
+            let c2 = raw[i + 2u64].to_u32()
+            out.push(((c0 & 0x0Fu32) << 12u32) | ((c1 & 0x3Fu32) << 6u32) | (c2 & 0x3Fu32))
+            i += 3u64
+        } else if (c0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let c1 = raw[i + 1u64].to_u32()
+            let c2 = raw[i + 2u64].to_u32()
+            let c3 = raw[i + 3u64].to_u32()
+            out.push(((c0 & 0x07u32) << 18u32) | ((c1 & 0x3Fu32) << 12u32) | ((c2 & 0x3Fu32) << 6u32) | (c3 & 0x3Fu32))
+            i += 4u64
+        } else {
+            out.push(0xFFFDu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn match_glob_class(pat: [u32], start: u64, ch: u32) -> Option<u64> {
+    let pn = pat.len()
+    let i = start
+    if i >= pn { return .None }
+    let invert = false
+    if pat[i] == '^' {
+        invert = true
+        i += 1u64
+    }
+    let matched = false
+    let first = true
+    let has_prev = false
+    let prev: u32 = 0u32
+    while i < pn {
+        let c = pat[i]
+        if c == ']' && !first {
+            let ok = if invert { !matched } else { matched }
+            return if ok { .Some(i + 1u64) } else { .None }
+        }
+        first = false
+        if c == '-' && has_prev && i + 1u64 < pn && pat[i + 1u64] != ']' {
+            let hi = pat[i + 1u64]
+            if ch >= prev && ch <= hi { matched = true }
+            has_prev = false
+            i += 2u64
+        } else {
+            if c == ch { matched = true }
+            prev = c
+            has_prev = true
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Iterative UTF-8-aware SQLite GLOB match (`true` = matches).
+priv fn glob_matches(pat: [u32], text: [u32]) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let has_star = false
+    let star_pi: u64 = 0u64
+    let star_ti: u64 = 0u64
+    while ti < tn {
+        if pi < pn && pat[pi] == '*' {
+            while pi < pn && pat[pi] == '*' { pi += 1u64 }
+            has_star = true
+            star_pi = pi
+            star_ti = ti
+        } else if pi < pn && pat[pi] == '?' {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pn && pat[pi] == '[' {
+            if match_glob_class(pat, pi + 1u64, text[ti]) is .Some(next_pi) {
+                pi = next_pi
+                ti += 1u64
+            } else if has_star {
+                star_ti += 1u64
+                ti = star_ti
+                pi = star_pi
+            } else {
+                return false
+            }
+        } else if pi < pn && pat[pi] == text[ti] {
+            pi += 1u64
+            ti += 1u64
+        } else if has_star {
+            star_ti += 1u64
+            ti = star_ti
+            pi = star_pi
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat[pi] == '*' { pi += 1u64 }
+    pi == pn
+}
+
+priv fn ascii_lower_cp(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+}
+
+/// Iterative UTF-8-aware SQLite LIKE match (ASCII case-insensitive, optional escape).
+priv fn like_matches(pat: [u32], text: [u32], esc: u32) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let has_pct = false
+    let pct_pi: u64 = 0u64
+    let pct_ti: u64 = 0u64
+    while ti < tn {
+        if pi < pn && pat[pi] == '%' {
+            while pi < pn && pat[pi] == '%' { pi += 1u64 }
+            has_pct = true
+            pct_pi = pi
+            pct_ti = ti
+        } else if pi < pn && pat[pi] == '_' {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pn {
+            let pc = pat[pi]
+            let step: u64 = 1u64
+            if esc != 0u32 && pc == esc {
+                if pi + 1u64 >= pn {
+                    // Trailing escape matches nothing unless handled by backtrack.
+                    if has_pct {
+                        pct_ti += 1u64
+                        ti = pct_ti
+                        pi = pct_pi
+                        continue
+                    }
+                    return false
+                }
+                pc = pat[pi + 1u64]
+                step = 2u64
+            }
+            if ascii_lower_cp(pc) == ascii_lower_cp(text[ti]) {
+                pi += step
+                ti += 1u64
+            } else if has_pct {
+                pct_ti += 1u64
+                ti = pct_ti
+                pi = pct_pi
+            } else {
+                return false
+            }
+        } else if has_pct {
+            pct_ti += 1u64
+            ti = pct_ti
+            pi = pct_pi
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat[pi] == '%' { pi += 1u64 }
+    pi == pn
+}
+
+priv fn sqlite3_strglob_fn(z_glob: u64, z_str: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if z_glob == 0u64 || z_str == 0u64 { return 1i32 }
+    let .Some(pb) = read_cstr_bytes_strict(z_glob, 1024u64 * 1024u64) else { return 1i32 }
+    let .Some(tb) = read_cstr_bytes_strict(z_str, 1024u64 * 1024u64) else { return 1i32 }
+    match Winsqlite3Host.op_ptr_ptr_i32(.Strglob, z_glob, z_str) {
+        .Handled(v) => return v
+        .Unavailable => {}
+    }
+    let pu = decode_utf8_units(pb.view_of())
+    let tu = decode_utf8_units(tb.view_of())
+    if glob_matches(pu.view_of(), tu.view_of()) { 0i32 } else { 1i32 }
+}
+
+priv fn sqlite3_strlike_fn(z_pat: u64, z_str: u64, c_esc: u32) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if z_pat == 0u64 || z_str == 0u64 { return 1i32 }
+    let .Some(pb) = read_cstr_bytes_strict(z_pat, 1024u64 * 1024u64) else { return 1i32 }
+    let .Some(tb) = read_cstr_bytes_strict(z_str, 1024u64 * 1024u64) else { return 1i32 }
+    match Winsqlite3Host.strlike(z_pat, z_str, c_esc) {
+        .Handled(v) => return v
+        .Unavailable => {}
+    }
+    let pu = decode_utf8_units(pb.view_of())
+    let tu = decode_utf8_units(tb.view_of())
+    if like_matches(pu.view_of(), tu.view_of(), c_esc) { 0i32 } else { 1i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic `sqlite3_str_*` builder APIs (host-backed or pure-Blood local)
+// ---------------------------------------------------------------------------
+
+priv fn local_str_drop_cached(mut st: Winsqlite3ExtState, mut rec: LocalStrRecord) needs { port_guest_mem.GuestMemSys } {
+    if rec.value_va != 0u64 {
+        heap_free_temp(mut st, rec.value_va)
+        rec.value_va = 0u64
+    }
+}
+
+priv fn local_str_push_slice(mut st: Winsqlite3ExtState, s_id: u64, bytes: [u8]) needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec) = st.local_strs.remove(s_id) else { return }
+    rec.touched = true
+    if rec.errcode == SQLITE_OK {
+        let .Some(next) = checked_add64(rec.data.len(), bytes.len()) else {
+            rec.errcode = SQLITE_TOOBIG
+            rec.data.clear()
+            local_str_drop_cached(mut st, mut rec)
+            st.local_strs.insert(s_id, move rec)
+            return
+        }
+        if next > rec.max_len {
+            rec.errcode = SQLITE_TOOBIG
+            rec.data.clear()
+        } else {
+            for i in 0u64..bytes.len() {
+                rec.data.push(bytes[i])
+            }
+        }
+        local_str_drop_cached(mut st, mut rec)
+    }
+    st.local_strs.insert(s_id, move rec)
+}
+
+priv fn local_str_push_byte(mut st: Winsqlite3ExtState, s_id: u64, ch: u8) needs { port_guest_mem.GuestMemSys } {
+    let one: [u8; 1] = [ch]
+    local_str_push_slice(mut st, s_id, one)
+}
+
+priv fn sqlite3_str_new_fn(mut st: Winsqlite3ExtState, db: u64) -> u64 needs { Winsqlite3Host } {
+    match Winsqlite3Host.op_ptr_ptr(.StrNew, db) {
+        .Handled(ptr) => return ptr
+        .Unavailable => {}
+    }
+    if db != 0u64 && !st.connections.contains(db) {
+        return 0u64
+    }
+    let id = next_id_str(mut st)
+    st.local_strs.insert(id, LocalStrRecord {})
+    id
+}
+
+priv fn sqlite3_str_finish_fn(mut st: Winsqlite3ExtState, s: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if s == 0u64 { return 0u64 }
+    if st.local_strs.remove(s) is .Some(rec) {
+        local_str_drop_cached(mut st, mut rec)
+        if rec.errcode != SQLITE_OK || !rec.touched {
+            return 0u64
+        }
+        return alloc_sqlite_bytes(mut st, rec.data.view_of())
+    }
+    match Winsqlite3Host.op_ptr_ptr(.StrFinish, s) {
+        .Handled(ptr) => alloc_returned_string(mut st, ptr)
+        .Unavailable => 0u64
+    }
+}
+
+priv fn sqlite3_str_append_fn(mut st: Winsqlite3ExtState, s: u64, z: u64, n: i32) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if s == 0u64 || z == 0u64 || n <= 0i32 { return }
+    let len = n.to_u64()
+    if !is_accessible(z, len, false) { return }
+    if st.local_strs.contains(s) {
+        if guest_read_bytes(z, len) is .Some(raw) {
+            local_str_push_slice(mut st, s, raw.view_of())
+        }
+        return
+    }
+    let _ = Winsqlite3Host.str_append(s, z, n)
+}
+
+priv fn sqlite3_str_appendall_fn(mut st: Winsqlite3ExtState, s: u64, z: u64) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if s == 0u64 || z == 0u64 { return }
+    if st.local_strs.contains(s) {
+        if read_cstr_bytes_strict(z, 16u64 * 1024u64 * 1024u64) is .Some(raw) {
+            local_str_push_slice(mut st, s, raw.view_of())
+        }
+        return
+    }
+    let _ = Winsqlite3Host.str_appendall(s, z)
+}
+
+priv fn sqlite3_str_appendchar_fn(mut st: Winsqlite3ExtState, s: u64, n: i32, ch: u8) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if s == 0u64 || n <= 0i32 { return }
+    if st.local_strs.contains(s) {
+        let count = n.to_u64()
+        let .Some(rec) = st.local_strs.remove(s) else { return }
+        rec.touched = true
+        if rec.errcode == SQLITE_OK {
+            let .Some(next) = checked_add64(rec.data.len(), count) else {
+                rec.errcode = SQLITE_TOOBIG
+                rec.data.clear()
+                local_str_drop_cached(mut st, mut rec)
+                st.local_strs.insert(s, move rec)
+                return
+            }
+            if next > rec.max_len {
+                rec.errcode = SQLITE_TOOBIG
+                rec.data.clear()
+            } else {
+                for _ in 0u64..count {
+                    rec.data.push(ch)
+                }
+            }
+            local_str_drop_cached(mut st, mut rec)
+        }
+        st.local_strs.insert(s, move rec)
+        return
+    }
+    let _ = Winsqlite3Host.str_appendchar(s, n, ch)
+}
+
+priv fn sqlite3_str_reset_fn(mut st: Winsqlite3ExtState, s: u64) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if s == 0u64 { return }
+    if st.local_strs.remove(s) is .Some(rec) {
+        rec.data.clear()
+        rec.touched = false
+        local_str_drop_cached(mut st, mut rec)
+        st.local_strs.insert(s, move rec)
+        return
+    }
+    let _ = Winsqlite3Host.op_ptr_void(.StrReset, s)
+}
+
+priv fn sqlite3_str_errcode_fn(st: Winsqlite3ExtState, s: u64) -> i32 needs { Winsqlite3Host } {
+    if s == 0u64 { return SQLITE_NOMEM }
+    if st.local_strs.get_view(s) is .Some(rec) {
+        return rec.errcode
+    }
+    match Winsqlite3Host.op_ptr_i32(.StrErrcode, s) {
+        .Handled(v) => v
+        .Unavailable => SQLITE_NOMEM
+    }
+}
+
+priv fn sqlite3_str_length_fn(st: Winsqlite3ExtState, s: u64) -> i32 needs { Winsqlite3Host } {
+    if s == 0u64 { return 0i32 }
+    if st.local_strs.get_view(s) is .Some(rec) {
+        return if rec.errcode == SQLITE_OK { rec.data.len().to_i32() } else { 0i32 }
+    }
+    match Winsqlite3Host.op_ptr_i32(.StrLength, s) {
+        .Handled(v) => v
+        .Unavailable => 0i32
+    }
+}
+
+priv fn sqlite3_str_value_fn(mut st: Winsqlite3ExtState, s: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if s == 0u64 { return 0u64 }
+    if st.local_strs.remove(s) is .Some(rec) {
+        if rec.errcode != SQLITE_OK || rec.data.is_empty() {
+            st.local_strs.insert(s, move rec)
+            return 0u64
+        }
+        if rec.value_va == 0u64 {
+            if heap_alloc_temp(mut st, rec.data.len() + 1u64) is .Some(va) {
+                let _ = guest_write_bytes(va, rec.data.view_of())
+                let _ = guest_wr_u8(va + rec.data.len(), 0u8)
+                rec.value_va = va
+            }
+        }
+        let out = rec.value_va
+        st.local_strs.insert(s, move rec)
+        return out
+    }
+    match Winsqlite3Host.op_ptr_ptr(.StrValue, s) {
+        .Handled(v) => v
+        .Unavailable => 0u64
+    }
+}

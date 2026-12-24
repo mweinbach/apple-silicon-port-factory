@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsqlite3/vfs.rs and
+// crates/win32-rt/src/misc/winsqlite3/vfs/file.rs (adapted from Wine 12.0-rc2
+// dlls/winsqlite3/winsqlite3.spec and public-domain SQLite 3.54.1 libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+
+/// Guest SQLite VFS registry (`sqlite3_vfs_find`, `sqlite3_vfs_register`,
+/// `sqlite3_vfs_unregister`, `sqlite3_database_file_object`, `sqlite3_file_control`),
+/// built-in projection (exposing synthetic Win64 utility thunks instead of
+/// native code pointers), `pNext` relinking, and scalar `xFileControl` whitelist.
+namespace win32_winsqlite3_ext
+
+priv const EPOCH_JULIAN_MS: i64 = 210_866_760_000_000i64
+
+/// True iff `op` is a scalar, non-owning `sqlite3_io_methods.xFileControl` code.
+pub fn vfs_file_control_allowed(op: i32) -> bool {
+    op == 1i32
+        || (op >= 4i32 && op <= 6i32)
+        || (op >= 8i32 && op <= 11i32)
+        || op == 13i32
+        || (op >= 18i32 && op <= 22i32)
+        || op == 24i32
+        || (op >= 31i32 && op <= 34i32)
+        || (op >= 36i32 && op <= 37i32)
+        || (op >= 39i32 && op <= 40i32)
+        || (op >= 43i32 && op <= 44i32)
+}
+
+priv fn vfs_in_callback(st: Winsqlite3ExtState, db: u64) -> bool {
+    for i in 0u64..st.vfs_active_dbs.len() {
+        if st.vfs_active_dbs[i] == db { return true }
+    }
+    false
+}
+
+priv fn vfs_view_read(address: u64) -> Result<VfsView, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if !is_accessible_nonnull(address, 4u64, false) { return .Err(SQLITE_MISUSE) }
+    let version = guest_rd_i32(address) ?? 0i32
+    let len: u64 = match version {
+        1i32 => VFS_SIZE_V1
+        2i32 => VFS_SIZE_V2
+        3i32 => VFS_SIZE_V3
+        _ => return .Err(SQLITE_MISUSE)
+    }
+    if !is_accessible(address, len, false) { return .Err(SQLITE_MISUSE) }
+    let file_size = guest_rd_i32(address + VFS_OFF_SZ_OS_FILE) ?? 0i32
+    let max_path = guest_rd_i32(address + VFS_OFF_MX_PATHNAME) ?? 0i32
+    let next = guest_rd_u64(address + VFS_OFF_NEXT) ?? 0u64
+    let name_va = guest_rd_u64(address + VFS_OFF_NAME) ?? 0u64
+    let app_data = guest_rd_u64(address + VFS_OFF_APP_DATA) ?? 0u64
+    if file_size < 8i32 || file_size > 16i32 * 1024i32 * 1024i32
+        || max_path < 1i32 || max_path > 1024i32 * 1024i32
+        || name_va == 0u64
+    {
+        return .Err(SQLITE_MISUSE)
+    }
+    let m_count = (len - VFS_OFF_METHODS) / 8u64
+    let methods: Vec<u64> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        let p = if i < m_count { guest_rd_u64(address + VFS_OFF_METHODS + i * 8u64) ?? 0u64 } else { 0u64 }
+        methods.push(p)
+    }
+    .Ok(VfsView { version, file_size, max_path, next, name_va, app_data, methods: move methods })
+}
+
+priv fn vfs_view_valid_callbacks(v: VfsView) -> bool needs { Winsqlite3Host } {
+    if v.methods.len() < 16u64 { return false }
+    let mand: [u64; 7] = [VFS_M_OPEN, VFS_M_DELETE, VFS_M_ACCESS, VFS_M_FULL_PATH, VFS_M_RANDOM, VFS_M_SLEEP, VFS_M_TIME]
+    for i in 0u64..7u64 {
+        if v.methods[mand[i]] == 0u64 { return false }
+    }
+    for i in 0u64..16u64 {
+        let p = v.methods[i]
+        if p != 0u64 && !is_callable(p) { return false }
+    }
+    true
+}
+
+priv fn vfs_name_at(ptr: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let .Some(bytes) = read_cstr_bytes_strict(ptr, 65536u64) else { return .Err(SQLITE_MISUSE) }
+    if bytes.is_empty() { return .Err(SQLITE_MISUSE) }
+    let s = bytes_to_utf8_lossy(bytes.view_of())
+    if s.starts_with(PRIVATE_VFS_PREFIX) { return .Err(SQLITE_MISUSE) }
+    .Ok(move s)
+}
+
+priv fn vfs_utility_methods() -> Vec<u64> {
+    let m: Vec<u64> = Vec.with_capacity(16u64)
+    for i in 0u64..16u64 {
+        let va: u64 = if i == VFS_M_RANDOM { VFS_UTIL_RANDOM_VA }
+            else if i == VFS_M_SLEEP { VFS_UTIL_SLEEP_VA }
+            else if i == VFS_M_TIME { VFS_UTIL_TIME_VA }
+            else if i == VFS_M_TIME64 { VFS_UTIL_TIME64_VA }
+            else { 0u64 }
+        m.push(va)
+    }
+    m
+}
+
+priv fn vfs_find_entry_idx_by_id(st: Winsqlite3ExtState, id: u64) -> Option<u64> {
+    for i in 0u64..st.vfs_entries.len() {
+        if st.vfs_entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vfs_find_entry_idx_by_guest(st: Winsqlite3ExtState, guest_va: u64) -> Option<u64> {
+    for i in 0u64..st.vfs_entries.len() {
+        if st.vfs_entries[i].guest_va == guest_va { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vfs_find_entry_idx_by_name(st: Winsqlite3ExtState, name_opt: Option<str>) -> Option<u64> {
+    match name_opt {
+        .None => if st.vfs_entries.is_empty() { .None } else { .Some(0u64) }
+        .Some(n) => {
+            for i in 0u64..st.vfs_entries.len() {
+                if st.vfs_entries[i].name == n { return .Some(i) }
+            }
+            .None
+        }
+    }
+}
+
+priv fn vfs_project_builtin(mut st: Winsqlite3ExtState, info: HostVfsInfo) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if info.native_va == 0u64 || info.name.is_empty() { return .None }
+    for i in 0u64..st.vfs_builtins.len() {
+        if st.vfs_builtins[i].original_native_va == info.native_va {
+            return .Some(st.vfs_builtins[i].entry_id)
+        }
+    }
+    let .Some(name_va) = alloc_static_cstr(mut st.heap, info.name) else { return .None }
+    let .Some(copy_va) = heap_alloc_temp(mut st, VFS_SIZE_V3) else {
+        heap_free_temp(mut st, name_va)
+        return .None
+    }
+    let methods = vfs_utility_methods()
+    let _ = guest_wr_i32(copy_va + VFS_OFF_VERSION, 2i32)
+    let _ = guest_wr_i32(copy_va + VFS_OFF_SZ_OS_FILE, info.file_size)
+    let _ = guest_wr_i32(copy_va + VFS_OFF_MX_PATHNAME, info.max_path)
+    let _ = guest_wr_u64(copy_va + VFS_OFF_NEXT, 0u64)
+    let _ = guest_wr_u64(copy_va + VFS_OFF_NAME, name_va)
+    let _ = guest_wr_u64(copy_va + VFS_OFF_APP_DATA, copy_va)
+    for i in 0u64..16u64 {
+        let _ = guest_wr_u64(copy_va + VFS_OFF_METHODS + i * 8u64, methods[i])
+    }
+    let entry_id = next_id_vfs(mut st)
+    let view = VfsView {
+        version: 2i32
+        file_size: info.file_size
+        max_path: info.max_path
+        next: 0u64
+        name_va
+        app_data: copy_va
+        methods: move methods
+    }
+    st.vfs_entries.push(VfsEntryRecord {
+        id: entry_id
+        guest_va: copy_va
+        name: info.name.clone()
+        view: move view
+        native_name: .Some(info.name.clone())
+        ref_count: 1u64
+    })
+    st.vfs_builtins.push(VfsBuiltinRecord {
+        original_native_va: info.native_va
+        entry_id
+        copy_va
+        name_va
+    })
+    .Some(entry_id)
+}
+
+priv fn vfs_resolve_id(mut st: Winsqlite3ExtState, name_opt: Option<str>) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if st.vfs_builtins.is_empty() {
+        let .Some(def_info) = Winsqlite3Host.vfs_find(.None) else { return .None }
+        if vfs_project_builtin(mut st, def_info).is_none() { return .None }
+    }
+    let query_clone: Option<str> = match name_opt {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    if vfs_find_entry_idx_by_name(st, query_clone) is .Some(idx) {
+        return .Some(st.vfs_entries[idx].id)
+    }
+    if name_opt is .Some(n) {
+        let .Some(info) = Winsqlite3Host.vfs_find(.Some(n.clone())) else { return .None }
+        let _ = vfs_project_builtin(mut st, info)
+        if vfs_find_entry_idx_by_name(st, .Some(n.clone())) is .Some(idx) {
+            return .Some(st.vfs_entries[idx].id)
+        }
+    }
+    .None
+}
+
+priv fn vfs_relink(st: Winsqlite3ExtState) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let n = st.vfs_entries.len()
+    for i in 0u64..n {
+        let slot = wrap_add64(st.vfs_entries[i].guest_va, VFS_OFF_NEXT)
+        if is_accessible_nonnull(slot, 8u64, true) {
+            let next_va = if i + 1u64 < n { st.vfs_entries[i + 1u64].guest_va } else { 0u64 }
+            let _ = guest_wr_u64(slot, next_va)
+        }
+    }
+}
+
+priv fn vfs_views_match_alias(a: VfsView, b: VfsView) -> bool {
+    if a.version != b.version || a.file_size != b.file_size || a.max_path != b.max_path || a.app_data != b.app_data {
+        return false
+    }
+    if a.methods.len() != 16u64 || b.methods.len() != 16u64 { return false }
+    for i in 0u64..16u64 {
+        if a.methods[i] != b.methods[i] { return false }
+    }
+    true
+}
+
+priv fn vfs_remove_at(mut st: Winsqlite3ExtState, idx: u64) -> Option<VfsEntryRecord> {
+    let n = st.vfs_entries.len()
+    if idx >= n { return .None }
+    let kept: Vec<VfsEntryRecord> = Vec.with_capacity(n - 1u64)
+    let removed: Option<VfsEntryRecord> = .None
+    let old = std.mem.replace(mut st.vfs_entries, [])
+    let i: u64 = 0u64
+    for item in move old {
+        if i == idx {
+            removed = .Some(move item)
+        } else {
+            kept.push(move item)
+        }
+        i += 1u64
+    }
+    st.vfs_entries = move kept
+    removed
+}
+
+priv fn vfs_insert_at(mut st: Winsqlite3ExtState, idx: u64, move item: VfsEntryRecord) {
+    let n = st.vfs_entries.len()
+    let target = if idx > n { n } else { idx }
+    let out: Vec<VfsEntryRecord> = Vec.with_capacity(n + 1u64)
+    let old = std.mem.replace(mut st.vfs_entries, [])
+    let i: u64 = 0u64
+    let pending: Option<VfsEntryRecord> = .Some(move item)
+    for cur in move old {
+        if i == target {
+            if std.mem.replace(mut pending, .None) is .Some(v) {
+                out.push(move v)
+            }
+        }
+        out.push(move cur)
+        i += 1u64
+    }
+    if pending is .Some(v) {
+        out.push(move v)
+    }
+    st.vfs_entries = move out
+}
+
+priv fn sqlite3_vfs_find_fn(mut st: Winsqlite3ExtState, name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let query: Option<str> = if name_va == 0u64 {
+        .None
+    } else {
+        match vfs_name_at(name_va) {
+            .Ok(s) => .Some(move s)
+            .Err(_) => return 0u64
+        }
+    }
+    let .Some(id) = vfs_resolve_id(mut st, query) else { return 0u64 }
+    let .Some(idx) = vfs_find_entry_idx_by_id(st, id) else { return 0u64 }
+    st.vfs_entries[idx].guest_va
+}
+
+priv fn sqlite3_vfs_register_fn(mut st: Winsqlite3ExtState, guest_va: u64, make_default: i32) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let view = match vfs_view_read(guest_va) {
+        .Ok(v) => move v
+        .Err(rc) => return rc
+    }
+    let name = match vfs_name_at(view.name_va) {
+        .Ok(s) => move s
+        .Err(rc) => return rc
+    }
+    let .Some(next_slot) = checked_add64(guest_va, VFS_OFF_NEXT) else { return SQLITE_MISUSE }
+    if !is_accessible_nonnull(next_slot, 8u64, true) { return SQLITE_MISUSE }
+    if st.vfs_builtins.is_empty() && vfs_resolve_id(mut st, .None).is_none() {
+        return SQLITE_ERROR
+    }
+    for i in 0u64..st.vfs_entries.len() {
+        if st.vfs_entries[i].name == name && st.vfs_entries[i].guest_va != guest_va {
+            return SQLITE_MISUSE
+        }
+    }
+    let entry: VfsEntryRecord = if vfs_find_entry_idx_by_guest(st, guest_va) is .Some(idx) {
+        let .Some(existing) = vfs_remove_at(mut st, idx) else { return SQLITE_INTERNAL }
+        move existing
+    } else {
+        // Check if this guest VFS is a copied projection of a built-in VFS.
+        let alias_native: Option<str> = .None
+        for i in 0u64..st.vfs_builtins.len() {
+            let b = st.vfs_builtins[i]
+            if b.copy_va == guest_va {
+                alias_native = .Some(read_cstr_lossy(b.name_va, 65536u64))
+                break
+            }
+            if vfs_view_read(b.copy_va) is .Ok(bv) {
+                if vfs_views_match_alias(view, bv) {
+                    alias_native = .Some(read_cstr_lossy(b.name_va, 65536u64))
+                    break
+                }
+            }
+        }
+        if alias_native.is_none() && !vfs_view_valid_callbacks(view) {
+            return SQLITE_MISUSE
+        }
+        VfsEntryRecord {
+            id: next_id_vfs(mut st)
+            guest_va
+            name: move name
+            view: move view
+            native_name: move alias_native
+            ref_count: 1u64
+        }
+    }
+    let insert_idx: u64 = if make_default == 0i32 && !st.vfs_entries.is_empty() { 1u64 } else { 0u64 }
+    vfs_insert_at(mut st, insert_idx, move entry)
+    vfs_relink(st)
+    SQLITE_OK
+}
+
+priv fn sqlite3_vfs_unregister_fn(mut st: Winsqlite3ExtState, guest_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if vfs_find_entry_idx_by_guest(st, guest_va) is .Some(idx) {
+        if st.vfs_entries[idx].native_name.is_none() && st.vfs_entries[idx].ref_count > 1u64 {
+            return SQLITE_BUSY
+        }
+        let _ = vfs_remove_at(mut st, idx)
+        vfs_relink(st)
+    }
+    SQLITE_OK
+}
+
+priv fn vfs_release_bridge(mut st: Winsqlite3ExtState, bridge_id: u64) {
+    if st.vfs_bridges.remove(bridge_id) is .Some(br) {
+        if vfs_find_entry_idx_by_id(st, br.entry_id) is .Some(idx) {
+            if st.vfs_entries[idx].ref_count > 1u64 {
+                st.vfs_entries[idx].ref_count -= 1u64
+            }
+        }
+    }
+}
+
+priv fn vfs_try_open(
+    mut st: Winsqlite3ExtState,
+    raw: str,
+    flags: i32,
+    requested_va: u64,
+    wide: bool,
+    out_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let query: Option<str> = if requested_va == 0u64 {
+        .None
+    } else {
+        match vfs_name_at(requested_va) {
+            .Ok(s) => .Some(move s)
+            .Err(rc) => return .Some(rc)
+        }
+    }
+    if st.vfs_builtins.is_empty() { return .None }
+    let orig_copy_va = st.vfs_builtins[0u64].copy_va
+    let q_clone: Option<str> = match query {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let idx: u64 = match vfs_find_entry_idx_by_name(st, q_clone) {
+        .Some(i) => {
+            let gva = st.vfs_entries[i].guest_va
+            if gva == orig_copy_va { return .None }
+            if query.is_some() {
+                for bi in 0u64..st.vfs_builtins.len() {
+                    if st.vfs_builtins[bi].copy_va == gva { return .None }
+                }
+            }
+            i
+        }
+        .None => {
+            if query.is_none() { return .Some(SQLITE_CANTOPEN) }
+            if query is .Some(qn) {
+                for bi in 0u64..st.vfs_builtins.len() {
+                    if read_cstr_lossy(st.vfs_builtins[bi].name_va, 65536u64) == qn {
+                        return .Some(SQLITE_CANTOPEN)
+                    }
+                }
+            }
+            return .None
+        }
+    }
+    if raw.starts_with("file:") && raw.contains("?") {
+        return .Some(SQLITE_CANTOPEN)
+    }
+    let entry_id = st.vfs_entries[idx].id
+    let guest_vfs_va = st.vfs_entries[idx].guest_va
+    let file_size = st.vfs_entries[idx].view.file_size
+    let max_path = st.vfs_entries[idx].view.max_path
+    let has_last_err = st.vfs_entries[idx].view.methods[VFS_M_LAST_ERROR] != 0u64
+    let has_time64 = st.vfs_entries[idx].view.methods[VFS_M_TIME64] != 0u64
+    let native_alias: Option<str> = match st.vfs_entries[idx].native_name {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let bridge_id = next_id_vfs(mut st)
+    let native_vfs_va: u64 = 0u64
+    let is_alias = native_alias.is_some()
+    let db: u64 = 0u64
+    let rc: i32 = match native_alias {
+        .Some(native_name) => {
+            let path = strip_embedded_nul(translate_sqlite_path(raw))
+            match Winsqlite3Host.open(1u32, path, flags, .Some(native_name)) {
+                .Handled { rc: orc, db: odb } => {
+                    db = odb
+                    orc
+                }
+                .Unavailable => return .Some(SQLITE_ERROR)
+            }
+        }
+        .None => {
+            let priv_name: str = PRIVATE_VFS_PREFIX
+            std.text.push_u64(mut priv_name, bridge_id)
+            let reg_res = Winsqlite3Host.vfs_register_bridge(bridge_id, priv_name, file_size, max_path, has_last_err, has_time64)
+            let nv = match reg_res {
+                .Handled { rc: rrc, ptr } => {
+                    if rrc != SQLITE_OK { return .Some(rrc) }
+                    ptr
+                }
+                .Unavailable => return .Some(SQLITE_NOTFOUND)
+            }
+            native_vfs_va = nv
+            let open_rc = match Winsqlite3Host.open(1u32, strip_embedded_nul(raw), flags, .Some(priv_name)) {
+                .Handled { rc: orc, db: odb } => {
+                    db = odb
+                    orc
+                }
+                .Unavailable => SQLITE_ERROR
+            }
+            let unreg_rc = match Winsqlite3Host.vfs_unregister_bridge(nv) {
+                .Handled(v) => v
+                .Unavailable => SQLITE_NOTFOUND
+            }
+            if unreg_rc != SQLITE_OK { SQLITE_ERROR } else { open_rc }
+        }
+    }
+    if rc == SQLITE_OK && db != 0u64 && wide {
+        rc = match Winsqlite3Host.exec_pragma_utf16le(db) {
+            .Handled(v) => v
+            .Unavailable => SQLITE_NOTFOUND
+        }
+    }
+    if vfs_find_entry_idx_by_id(st, entry_id) is .Some(ei) {
+        st.vfs_entries[ei].ref_count += 1u64
+    }
+    st.vfs_bridges.insert(bridge_id, VfsBridgeRecord {
+        id: bridge_id
+        entry_id
+        guest_vfs_va
+        native_vfs_va
+        is_native_alias: is_alias
+        db
+    })
+    let fin = ext_finish_open(mut st, db, rc, flags, out_va, bridge_id)
+    if db == 0u64 {
+        vfs_release_bridge(mut st, bridge_id)
+    }
+    .Some(fin)
+}
+
+priv fn sqlite3_database_file_object_fn(st: Winsqlite3ExtState, name_va: u64) -> u64 {
+    match st.vfs_journals.get_cloned(name_va) {
+        .Some(j) => if j.open_guest_file != 0u64 { j.main_guest_file } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+priv fn sqlite3_file_control_fn(
+    mut st: Winsqlite3ExtState,
+    db: u64,
+    z_db_name: u64,
+    op: i32,
+    arg_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let gen: u64 = match conn_acquire_lease(mut st, db) {
+        .Ok(g) => g
+        .Err(rc) => return rc
+    }
+    let is_ptr_op = op == SQLITE_FCNTL_FILE_POINTER || op == SQLITE_FCNTL_VFS_POINTER || op == SQLITE_FCNTL_JOURNAL_POINTER
+    let rc: i32 = if is_ptr_op {
+        if !is_accessible_nonnull(arg_va, 8u64, true) {
+            SQLITE_MISUSE
+        } else {
+            match Winsqlite3Host.file_control_ptr(db, z_db_name, op) {
+                .Unavailable => SQLITE_NOTFOUND
+                .Handled { rc: frc, ptr: native } => {
+                    if frc != SQLITE_OK {
+                        frc
+                    } else if native == 0u64 {
+                        let _ = guest_wr_u64(arg_va, 0u64)
+                        SQLITE_OK
+                    } else {
+                        let bid = conn_vfs_bridge(st, db)
+                        let proj: Result<u64, i32> = if st.vfs_bridges.get_cloned(bid) is .Some(br) {
+                            if op == SQLITE_FCNTL_VFS_POINTER && (native == br.native_vfs_va || br.is_native_alias) {
+                                .Ok(br.guest_vfs_va)
+                            } else if op != SQLITE_FCNTL_VFS_POINTER && !br.is_native_alias {
+                                match st.vfs_file_map.get_cloned(native) {
+                                    .Some(gf) => .Ok(gf)
+                                    .None => .Err(SQLITE_NOTFOUND)
+                                }
+                            } else {
+                                .Ok(native)
+                            }
+                        } else if op == SQLITE_FCNTL_VFS_POINTER {
+                            let found: Option<u64> = .None
+                            for bi in 0u64..st.vfs_builtins.len() {
+                                if st.vfs_builtins[bi].original_native_va == native {
+                                    found = .Some(st.vfs_builtins[bi].copy_va)
+                                    break
+                                }
+                            }
+                            match found {
+                                .Some(gva) => .Ok(gva)
+                                .None => .Err(SQLITE_NOTFOUND)
+                            }
+                        } else {
+                            .Ok(native)
+                        }
+                        match proj {
+                            .Ok(out_p) => {
+                                let _ = guest_wr_u64(arg_va, out_p)
+                                SQLITE_OK
+                            }
+                            .Err(code) => code
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        match Winsqlite3Host.file_control(db, z_db_name, op, arg_va) {
+            .Handled(v) => v
+            .Unavailable => SQLITE_NOTFOUND
+        }
+    }
+    conn_release_lease(mut st, db, gen)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic built-in VFS utility thunks (`VFS_UTIL_*_VA`)
+// ---------------------------------------------------------------------------
+
+priv fn vfs_util_random(bytes: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if bytes <= 0i32 || !is_accessible_nonnull(out_va, bytes.to_u64(), true) { return 0i32 }
+    sqlite3_randomness_fn(bytes, out_va)
+    bytes
+}
+
+priv fn vfs_util_sleep(micros: i32) -> i32 needs { Winsqlite3Host } {
+    if micros <= 0i32 { return 0i32 }
+    match Winsqlite3Host.sleep_us(micros) {
+        .Handled(v) => v
+        .Unavailable => 0i32
+    }
+}
+
+priv fn vfs_util_time(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if !is_accessible_nonnull(out_va, 8u64, true) { return SQLITE_MISUSE }
+    let .Some(ms) = Winsqlite3Host.unix_epoch_ms() else { return SQLITE_ERROR }
+    let jd = (EPOCH_JULIAN_MS + ms).to_f64() / 86_400_000.0f64
+    let _ = guest_wr_f64(out_va, jd)
+    SQLITE_OK
+}
+
+priv fn vfs_util_time64(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if !is_accessible_nonnull(out_va, 8u64, true) { return SQLITE_MISUSE }
+    let .Some(ms) = Winsqlite3Host.unix_epoch_ms() else { return SQLITE_ERROR }
+    let _ = guest_wr_i64(out_va, EPOCH_JULIAN_MS + ms)
+    SQLITE_OK
+}

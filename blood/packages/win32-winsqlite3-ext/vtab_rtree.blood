@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsqlite3/{vtab,rtree}.rs (adapted from
+// Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec and public-domain SQLite 3.54.1
+// include/winsqlite/winsqlite3.h / libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+
+/// Virtual-table module validation, 32-slot `xShadowName` table, callback-scoped
+/// planner/filter/column/update helpers (`vtab.rs`), and R*Tree geometry/query
+/// callback registration (`rtree.rs`).
+namespace win32_winsqlite3_ext
+
+// 24 method indices in `sqlite3_module` (starting at offset 8).
+priv const VM_CREATE: u64 = 0u64
+priv const VM_CONNECT: u64 = 1u64
+priv const VM_BEST_INDEX: u64 = 2u64
+priv const VM_DISCONNECT: u64 = 3u64
+priv const VM_OPEN: u64 = 5u64
+priv const VM_CLOSE: u64 = 6u64
+priv const VM_FILTER: u64 = 7u64
+priv const VM_NEXT: u64 = 8u64
+priv const VM_EOF: u64 = 9u64
+priv const VM_COLUMN: u64 = 10u64
+priv const VM_ROWID: u64 = 11u64
+priv const VM_SHADOW_NAME: u64 = 22u64
+priv const VM_INTEGRITY: u64 = 23u64
+priv const VM_COUNT: u64 = 24u64
+
+priv fn vtab_in_callback(st: Winsqlite3ExtState, db: u64) -> bool {
+    for i in 0u64..st.vtab_calls.len() {
+        if st.vtab_calls[i].db == db { return true }
+    }
+    false
+}
+
+priv fn vtab_busy(st: Winsqlite3ExtState, db: u64) -> bool {
+    for i in 0u64..st.vtab_calls.len() {
+        if st.vtab_calls[i].db == db && st.vtab_calls[i].protect_modules { return true }
+    }
+    false
+}
+
+priv fn vtab_constructing(st: Winsqlite3ExtState, db: u64) -> bool {
+    match st.vtab_active {
+        .Constructor(p) => p == db
+        _ => false
+    }
+}
+
+priv fn vtab_updating(st: Winsqlite3ExtState, db: u64) -> bool {
+    match st.vtab_active {
+        .Update(p) => p == db
+        _ => false
+    }
+}
+
+priv fn vtab_reading_column(st: Winsqlite3ExtState, ctx: u64) -> bool {
+    match st.vtab_active {
+        .Column(p) => p == ctx
+        _ => false
+    }
+}
+
+priv fn vtab_planner(st: Winsqlite3ExtState, info_va: u64, check_idx: Option<i32>) -> Option<u64> {
+    match st.vtab_active {
+        .Plan { guest_info, native_info, n_constraint } => {
+            if guest_info != info_va { return .None }
+            if check_idx is .Some(i) {
+                if i < 0i32 || i >= n_constraint { return .None }
+            }
+            .Some(native_info)
+        }
+        _ => .None
+    }
+}
+
+priv fn vtab_module_read(raw_va: u64) -> Result<VtabModuleView, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if !is_accessible_nonnull(raw_va, 4u64, false) { return .Err(SQLITE_MISUSE) }
+    let version = guest_rd_i32(raw_va) ?? -1i32
+    let bytes: u64 = match version {
+        0i32 | 1i32 => VTAB_MODULE_SIZE_V1
+        2i32 => VTAB_MODULE_SIZE_V2
+        3i32 => VTAB_MODULE_SIZE_V3
+        4i32 => VTAB_MODULE_SIZE_V4
+        _ => return .Err(SQLITE_MISUSE)
+    }
+    if !is_accessible(raw_va, bytes, false) { return .Err(SQLITE_MISUSE) }
+    let present = (bytes - VTAB_MODULE_OFF_METHODS) / 8u64
+    let methods: Vec<u64> = Vec.with_capacity(VM_COUNT)
+    for i in 0u64..VM_COUNT {
+        let p = if i < present { guest_rd_u64(raw_va + VTAB_MODULE_OFF_METHODS + i * 8u64) ?? 0u64 } else { 0u64 }
+        if p != 0u64 && !is_callable(p) { return .Err(SQLITE_MISUSE) }
+        methods.push(p)
+    }
+    let mand: [u64; 10] = [VM_CONNECT, VM_BEST_INDEX, VM_DISCONNECT, VM_OPEN, VM_CLOSE, VM_FILTER, VM_NEXT, VM_EOF, VM_COLUMN, VM_ROWID]
+    for i in 0u64..10u64 {
+        if methods[mand[i]] == 0u64 { return .Err(SQLITE_MISUSE) }
+    }
+    .Ok(VtabModuleView { version, methods: move methods })
+}
+
+priv fn vtab_acquire_shadow(mut st: Winsqlite3ExtState, db: u64, method: u64) -> Option<i32> {
+    let free_idx: Option<u64> = .None
+    for i in 0u64..st.vtab_shadows.len() {
+        let s = st.vtab_shadows[i]
+        if s.ref_count > 0u64 && s.db == db && s.method == method {
+            s.ref_count += 1u64
+            st.vtab_shadows[i] = s
+            return .Some(i.to_i32())
+        }
+        if s.ref_count == 0u64 && free_idx.is_none() {
+            free_idx = .Some(i)
+        }
+    }
+    let .Some(fi) = free_idx else { return .None }
+    st.vtab_shadows[fi] = VtabShadowSlot { db, method, ref_count: 1u64 }
+    .Some(fi.to_i32())
+}
+
+priv fn vtab_release_aux(destructor: u64, aux: u64) needs { Winsqlite3Host } {
+    if destructor != 0u64 { let _ = call_guest1(destructor, aux) }
+}
+
+priv fn sqlite3_create_module_inner(
+    mut st: Winsqlite3ExtState,
+    db: u64,
+    name_va: u64,
+    module_va: u64,
+    aux: u64,
+    destructor: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if destructor != 0u64 && !is_callable(destructor) { return SQLITE_MISUSE }
+    let gen: u64 = match conn_acquire_lease(mut st, db) {
+        .Ok(g) => g
+        .Err(rc) => {
+            vtab_release_aux(destructor, aux)
+            return rc
+        }
+    }
+    if !readable_sqlite_text(name_va) {
+        conn_release_lease(mut st, db, gen)
+        vtab_release_aux(destructor, aux)
+        return SQLITE_MISUSE
+    }
+    if vtab_busy(st, db) {
+        conn_release_lease(mut st, db, gen)
+        vtab_release_aux(destructor, aux)
+        return SQLITE_LOCKED
+    }
+    vtab_push_call(mut st, db, true)
+    let rc: i32 = if module_va == 0u64 {
+        let r = match Winsqlite3Host.vtab_register(db, name_va, 0u64, 0i32, 0u32, false, -1i32, true) {
+            .Handled(v) => v
+            .Unavailable => SQLITE_ERROR
+        }
+        if r != SQLITE_OK { vtab_release_aux(destructor, aux) }
+        r
+    } else {
+        match vtab_module_read(module_va) {
+            .Err(erc) => {
+                vtab_release_aux(destructor, aux)
+                erc
+            }
+            .Ok(view) => {
+                let has_integrity = view.methods[VM_INTEGRITY] != 0u64
+                if has_integrity {
+                    let omit = match alloc_static_cstr(mut st.heap, "OMIT_INTEGRITY_CHECK") {
+                        .Some(va) => {
+                            let u = sqlite3_compileoption_used_fn(va)
+                            heap_free_temp(mut st, va)
+                            u
+                        }
+                        .None => 1i32
+                    }
+                    if sqlite3_libversion_number_fn() < 3_044_000i32 || omit != 0i32 {
+                        vtab_release_aux(destructor, aux)
+                        vtab_pop_call(mut st)
+                        conn_release_lease(mut st, db, gen)
+                        return SQLITE_ERROR
+                    }
+                }
+                let shadow_fn = view.methods[VM_SHADOW_NAME]
+                let shadow_slot: i32 = if shadow_fn == 0u64 {
+                    -1i32
+                } else {
+                    match vtab_acquire_shadow(mut st, db, shadow_fn) {
+                        .Some(si) => si
+                        .None => {
+                            vtab_release_aux(destructor, aux)
+                            vtab_pop_call(mut st)
+                            conn_release_lease(mut st, db, gen)
+                            return SQLITE_NOMEM
+                        }
+                    }
+                }
+                let mask: u32 = 0u32
+                for i in 0u64..VM_COUNT {
+                    if view.methods[i] != 0u64 { mask |= 1u32 << i.to_u32() }
+                }
+                let eponymous = view.methods[VM_CREATE] == view.methods[VM_CONNECT]
+                let ver = view.version
+                let tok = next_id_vtab(mut st)
+                st.vtab_regs.insert(tok, VtabRegRecord {
+                    db
+                    original_va: module_va
+                    aux
+                    destructor
+                    shadow_slot
+                    view: move view
+                })
+                let r = match Winsqlite3Host.vtab_register(db, name_va, tok, ver, mask, eponymous, shadow_slot, false) {
+                    .Handled(v) => v
+                    .Unavailable => {
+                        let _ = remove_vtab_reg(mut st, tok)
+                        vtab_release_aux(destructor, aux)
+                        SQLITE_ERROR
+                    }
+                }
+                if r == SQLITE_MISUSE && st.vtab_regs.contains(tok) {
+                    let _ = remove_vtab_reg(mut st, tok)
+                    vtab_release_aux(destructor, aux)
+                }
+                r
+            }
+        }
+    }
+    vtab_pop_call(mut st)
+    conn_release_lease(mut st, db, gen)
+    rc
+}
+
+priv fn sqlite3_declare_vtab_fn(st: Winsqlite3ExtState, db: u64, sql_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if !vtab_constructing(st, db) || !readable_sqlite_text(sql_va) { return SQLITE_MISUSE }
+    match Winsqlite3Host.vtab_declare(db, sql_va) {
+        .Handled(v) => v
+        .Unavailable => SQLITE_ERROR
+    }
+}
+
+priv fn sqlite3_vtab_config_fn(st: Winsqlite3ExtState, db: u64, op: i32, value: i32) -> i32 needs { Winsqlite3Host } {
+    if !vtab_constructing(st, db) { return SQLITE_MISUSE }
+    if op < SQLITE_VTAB_CONSTRAINT_SUPPORT || op > SQLITE_VTAB_USES_ALL_SCHEMAS { return SQLITE_MISUSE }
+    match Winsqlite3Host.vtab_config(db, op, value) {
+        .Handled(v) => v
+        .Unavailable => SQLITE_ERROR
+    }
+}
+
+priv fn sqlite3_vtab_on_conflict_fn(st: Winsqlite3ExtState, db: u64) -> i32 needs { Winsqlite3Host } {
+    if !vtab_updating(st, db) { return SQLITE_MISUSE }
+    host_ptr_i32(.VtabOnConflict, db, SQLITE_MISUSE)
+}
+
+priv fn sqlite3_vtab_nochange_fn(st: Winsqlite3ExtState, ctx: u64) -> i32 needs { Winsqlite3Host } {
+    if !vtab_reading_column(st, ctx) { return 0i32 }
+    host_ptr_i32(.VtabNochange, ctx, 0i32)
+}
+
+priv fn sqlite3_vtab_collation_fn(st: Winsqlite3ExtState, info_va: u64, idx: i32) -> u64 needs { Winsqlite3Host } {
+    let .Some(native) = vtab_planner(st, info_va, .Some(idx)) else { return 0u64 }
+    host_ptr_i32_ptr(.VtabCollation, native, idx)
+}
+
+priv fn sqlite3_vtab_distinct_fn(st: Winsqlite3ExtState, info_va: u64) -> i32 needs { Winsqlite3Host } {
+    let .Some(native) = vtab_planner(st, info_va, .None) else { return 0i32 }
+    host_ptr_i32(.VtabDistinct, native, 0i32)
+}
+
+priv fn sqlite3_vtab_in_fn(st: Winsqlite3ExtState, info_va: u64, idx: i32, handle: i32) -> i32 needs { Winsqlite3Host } {
+    let .Some(native) = vtab_planner(st, info_va, .Some(idx)) else { return 0i32 }
+    match Winsqlite3Host.vtab_in(native, idx, handle) {
+        .Handled(v) => v
+        .Unavailable => 0i32
+    }
+}
+
+priv fn sqlite3_vtab_in_iter_fn(st: Winsqlite3ExtState, val: u64, out_va: u64, is_first: bool) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if !is_accessible_nonnull(out_va, 8u64, true) { return SQLITE_MISUSE }
+    let _ = guest_wr_u64(out_va, 0u64)
+    if val == 0u64 { return SQLITE_MISUSE }
+    let found = match st.vtab_active {
+        .Filter { argv } => for i in 0u64..argv.len() {
+            if argv[i] == val { break true }
+        } else {
+            false
+        }
+        _ => false
+    }
+    if !found { return SQLITE_ERROR }
+    match Winsqlite3Host.vtab_in_iter(is_first, val) {
+        .Handled { rc, ptr } => {
+            let _ = guest_wr_u64(out_va, ptr)
+            rc
+        }
+        .Unavailable => SQLITE_ERROR
+    }
+}
+
+priv fn sqlite3_vtab_rhs_value_fn(st: Winsqlite3ExtState, info_va: u64, idx: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if !is_accessible_nonnull(out_va, 8u64, true) { return SQLITE_MISUSE }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let .Some(native) = vtab_planner(st, info_va, .Some(idx)) else { return SQLITE_MISUSE }
+    match Winsqlite3Host.vtab_rhs_value(native, idx) {
+        .Handled { rc, ptr } => {
+            let _ = guest_wr_u64(out_va, ptr)
+            rc
+        }
+        .Unavailable => SQLITE_ERROR
+    }
+}
+
+priv fn sqlite3_drop_modules_fn(mut st: Winsqlite3ExtState, db: u64, keep_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let gen: u64 = match conn_acquire_lease(mut st, db) {
+        .Ok(g) => g
+        .Err(rc) => return rc
+    }
+    if keep_va == 0u64 {
+        let rc = if vtab_busy(st, db) {
+            SQLITE_LOCKED
+        } else {
+            vtab_push_call(mut st, db, true)
+            let r = match Winsqlite3Host.vtab_drop_modules(db, [], true) {
+                .Handled(v) => v
+                .Unavailable => SQLITE_ERROR
+            }
+            vtab_pop_call(mut st)
+            r
+        }
+        conn_release_lease(mut st, db, gen)
+        return rc
+    }
+    let names: Vec<u64> = []
+    let max_items: u64 = 65536u64
+    let scanning = true
+    while scanning {
+        if names.len() >= max_items {
+            conn_release_lease(mut st, db, gen)
+            return SQLITE_NOMEM
+        }
+        let .Some(off) = checked_mul64(names.len(), 8u64) else {
+            conn_release_lease(mut st, db, gen)
+            return SQLITE_MISUSE
+        }
+        let .Some(slot) = checked_add64(keep_va, off) else {
+            conn_release_lease(mut st, db, gen)
+            return SQLITE_MISUSE
+        }
+        if !is_accessible(slot, 8u64, false) {
+            conn_release_lease(mut st, db, gen)
+            return SQLITE_MISUSE
+        }
+        let name = guest_rd_u64(slot) ?? 0u64
+        if name == 0u64 {
+            scanning = false
+        } else {
+            if !readable_sqlite_text(name) {
+                conn_release_lease(mut st, db, gen)
+                return SQLITE_MISUSE
+            }
+            names.push(name)
+        }
+    }
+    let rc = if vtab_busy(st, db) {
+        SQLITE_LOCKED
+    } else {
+        vtab_push_call(mut st, db, true)
+        let r = match Winsqlite3Host.vtab_drop_modules(db, names.view_of(), false) {
+            .Handled(v) => v
+            .Unavailable => SQLITE_ERROR
+        }
+        vtab_pop_call(mut st)
+        r
+    }
+    conn_release_lease(mut st, db, gen)
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// R*Tree callback registration (`rtree.rs`)
+// ---------------------------------------------------------------------------
+
+priv fn sqlite3_rtree_register_fn(
+    mut st: Winsqlite3ExtState,
+    db: u64,
+    name_va: u64,
+    callback: u64,
+    context: u64,
+    destructor: u64,
+    is_geometry: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if destructor != 0u64 && !is_callable(destructor) { return SQLITE_MISUSE }
+    let gen: u64 = match conn_acquire_lease(mut st, db) {
+        .Ok(g) => g
+        .Err(rc) => {
+            vtab_release_aux(destructor, context)
+            return rc
+        }
+    }
+    if !readable_sqlite_text(name_va) || !is_callable(callback) {
+        conn_release_lease(mut st, db, gen)
+        vtab_release_aux(destructor, context)
+        return SQLITE_MISUSE
+    }
+    let int_only = match alloc_static_cstr(mut st.heap, "RTREE_INT_ONLY") {
+        .Some(va) => {
+            let u = sqlite3_compileoption_used_fn(va)
+            heap_free_temp(mut st, va)
+            u
+        }
+        .None => 0i32
+    }
+    if int_only != 0i32 {
+        conn_release_lease(mut st, db, gen)
+        vtab_release_aux(destructor, context)
+        return SQLITE_ERROR
+    }
+    let tok = next_id_rtree(mut st)
+    st.rtree_regs.insert(tok, RtreeRegRecord { db, callback, context, destructor, is_geometry })
+    let rc = match Winsqlite3Host.rtree_register(db, name_va, tok) {
+        .Handled(v) => v
+        .Unavailable => {
+            let _ = st.rtree_regs.remove(tok)
+            vtab_release_aux(destructor, context)
+            SQLITE_ERROR
+        }
+    }
+    conn_release_lease(mut st, db, gen)
+    rc
+}

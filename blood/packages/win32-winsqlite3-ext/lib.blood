@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsqlite3.rs and submodules
+// (adapted from Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec and
+// public-domain SQLite 3.54.1 include/winsqlite/winsqlite3.h / libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+
+/// Owned, global-free runtime state (`Winsqlite3ExtState`), record types,
+/// lifecycle entry points (`new()`, `Winsqlite3ExtState.destroy()`), and public
+/// bridge helpers allowing a future `port-sqlite3` FFI layer to drive guest
+/// trampolines and inspect/retire tracked callback records.
+namespace win32_winsqlite3_ext
+
+/// Guest-heap addresses of the 5 `.DataPtr` globals plus static fallback text.
+@derive(Copy, Default, Eq, Show)
+priv struct GlobalExportsSlab {
+    pub version_va: u64 = 0u64
+    pub data_dir_va: u64 = 0u64
+    pub temp_dir_va: u64 = 0u64
+    pub fts3_corrupt_va: u64 = 0u64
+    pub selecttrace_va: u64 = 0u64
+    pub sourceid_va: u64 = 0u64
+    pub unavail_errmsg_va: u64 = 0u64
+    pub unavail_errmsg16_va: u64 = 0u64
+}
+
+/// Ownership record for a buffer returned by `sqlite3_malloc*` / `realloc*` or
+/// a fresh string returned by SQLite (`expanded_sql`, `str_finish`, `get_table`).
+@derive(Copy, Default, Eq, Show)
+priv struct AllocRecord {
+    pub size: u64 = 0u64
+    /// True if the guest still owns this allocation (eligible for `take_string`).
+    pub guest_owned: bool = true
+    /// True if allocated from `st.heap` rather than a native `Winsqlite3Host`.
+    pub local: bool = false
+}
+
+/// Recorded failure when an auto-extension rejects a newly opened connection.
+@derive(Copy, Default, Eq, Show)
+priv struct OpenFailure {
+    pub code: i32 = 0i32
+    pub msg_va: u64 = 0u64
+    pub wide_va: u64 = 0u64
+}
+
+/// Single guest callback `(fn_va, user_arg)` pair.
+@derive(Copy, Default, Eq, Show)
+pub struct GuestHook {
+    pub guest_fn: u64 = 0u64
+    pub guest_arg: u64 = 0u64
+}
+
+/// Per-connection single-slot hook table (`db_hooks_map` in Rust).
+@derive(Default, Eq, Show)
+priv struct DbHooks {
+    pub busy: Option<GuestHook> = .None
+    pub progress: Option<GuestHook> = .None
+    pub commit: Option<GuestHook> = .None
+    pub rollback: Option<GuestHook> = .None
+    pub update: Option<GuestHook> = .None
+    pub trace: Option<GuestHook> = .None
+    pub profile: Option<GuestHook> = .None
+    pub authorizer: Option<GuestHook> = .None
+    pub wal: Option<GuestHook> = .None
+    pub collation_needed: Option<GuestHook> = .None
+}
+
+/// Tracked open `sqlite3*` connection (`connections.rs`).
+@derive(Default, Eq, Show)
+priv struct ConnectionRecord {
+    pub generation: u64 = 0u64
+    pub usable: bool = false
+    pub closing: bool = false
+    pub active_leases: u64 = 0u64
+    pub failure: Option<OpenFailure> = .None
+    pub vfs_bridge_id: u64 = 0u64
+    pub extended: bool = false
+    pub hooks: DbHooks = DbHooks {}
+}
+
+/// Isolated guest-to-guest typed pointer (`sqlite3_bind_pointer` / `result_pointer`).
+@derive(Eq, Show)
+pub struct GuestPointerRecord {
+    pub pointer: u64
+    pub type_name: str
+    pub destructor: u64
+}
+
+/// Registered guest SQL scalar/aggregate/window function context.
+@derive(Copy, Default, Eq, Show)
+pub struct GuestFuncRecord {
+    pub x_func: u64 = 0u64
+    pub x_step: u64 = 0u64
+    pub x_final: u64 = 0u64
+    pub x_value: u64 = 0u64
+    pub x_inverse: u64 = 0u64
+    pub x_destroy: u64 = 0u64
+    pub guest_arg: u64 = 0u64
+}
+
+/// Registered guest collation callback context.
+@derive(Copy, Default, Eq, Show)
+pub struct GuestCollationRecord {
+    pub x_compare: u64 = 0u64
+    pub x_destroy: u64 = 0u64
+    pub guest_arg: u64 = 0u64
+}
+
+/// Registered guest `sqlite3_autovacuum_pages` hook.
+@derive(Copy, Default, Eq, Show)
+pub struct AutoVacuumRecord {
+    pub callback: u64 = 0u64
+    pub argument: u64 = 0u64
+    pub destroy: u64 = 0u64
+}
+
+/// Registered guest `sqlite3_set_clientdata` entry.
+@derive(Copy, Default, Eq, Show)
+pub struct ClientDataRecord {
+    pub value: u64 = 0u64
+    pub destroy: u64 = 0u64
+}
+
+/// Pure-Blood `sqlite3_str` builder used when `Winsqlite3Host.Unavailable`.
+@derive(Default, Eq, Show)
+priv struct LocalStrRecord {
+    pub data: Vec<u8> = []
+    pub errcode: i32 = 0i32
+    pub touched: bool = false
+    pub value_va: u64 = 0u64
+    pub max_len: u64 = 1_000_000_000u64
+}
+
+/// Decoded Win64 `sqlite3_vfs` header (168 B; v1=136, v2=144, v3=168).
+@derive(Default, Eq, Show)
+pub struct VfsView {
+    pub version: i32 = 0i32
+    pub file_size: i32 = 0i32
+    pub max_path: i32 = 0i32
+    pub next: u64 = 0u64
+    pub name_va: u64 = 0u64
+    pub app_data: u64 = 0u64
+    pub methods: Vec<u64> = []
+}
+
+/// Active or built-in VFS registration entry.
+@derive(Eq, Show)
+priv struct VfsEntryRecord {
+    pub id: u64
+    pub guest_va: u64
+    pub name: str
+    pub view: VfsView
+    pub native_name: Option<str>
+    pub ref_count: u64
+}
+
+/// Built-in VFS projection kept alive for the lifetime of `Winsqlite3ExtState`.
+@derive(Copy, Eq, Show)
+priv struct VfsBuiltinRecord {
+    pub original_native_va: u64
+    pub entry_id: u64
+    pub copy_va: u64
+    pub name_va: u64
+}
+
+/// Per-open VFS bridge descriptor linking a private native VFS to a guest VFS.
+@derive(Copy, Default, Eq, Show)
+priv struct VfsBridgeRecord {
+    pub id: u64 = 0u64
+    pub entry_id: u64 = 0u64
+    pub guest_vfs_va: u64 = 0u64
+    pub native_vfs_va: u64 = 0u64
+    pub is_native_alias: bool = false
+    pub db: u64 = 0u64
+}
+
+/// Journal/WAL filename-pointer mapping for `sqlite3_database_file_object`.
+@derive(Copy, Default, Eq, Show)
+priv struct VfsJournalRecord {
+    pub main_guest_file: u64 = 0u64
+    pub open_guest_file: u64 = 0u64
+}
+
+/// Decoded Win64 `sqlite3_module` header (200 B).
+@derive(Default, Eq, Show)
+pub struct VtabModuleView {
+    pub version: i32 = 0i32
+    pub methods: Vec<u64> = []
+}
+
+/// Single `xShadowName` slot (max 32, matching `SHADOW_ENTRIES` in `vtab.rs`).
+@derive(Copy, Default, Eq, Show)
+pub struct VtabShadowSlot {
+    pub db: u64 = 0u64
+    pub method: u64 = 0u64
+    pub ref_count: u64 = 0u64
+}
+
+/// Active virtual-table callback frame guarding re-entrant `close` and module edits.
+@derive(Copy, Default, Eq, Show)
+priv struct VtabCallFrame {
+    pub db: u64 = 0u64
+    pub protect_modules: bool = false
+}
+
+/// Active virtual-table invocation context (`Invocation` in `vtab.rs`).
+@derive(Eq, Show)
+pub enum VtabInvocation {
+    Other
+    Constructor(u64)
+    Plan { pub guest_info: u64, pub native_info: u64, pub n_constraint: i32 }
+    Filter { pub argv: Vec<u64> }
+    Column(u64)
+    Update(u64)
+}
+
+/// Registered virtual-table module record.
+@derive(Eq, Show)
+pub struct VtabRegRecord {
+    pub db: u64
+    pub original_va: u64
+    pub aux: u64
+    pub destructor: u64
+    pub shadow_slot: i32
+    pub view: VtabModuleView
+}
+
+/// Registered R*Tree geometry/query callback record.
+@derive(Copy, Default, Eq, Show)
+pub struct RtreeRegRecord {
+    pub db: u64 = 0u64
+    pub callback: u64 = 0u64
+    pub context: u64 = 0u64
+    pub destructor: u64 = 0u64
+    pub is_geometry: bool = false
+}
+
+/// Owned, global-free runtime state for `win32_winsqlite3_ext` (one guest process).
+pub struct Winsqlite3ExtState {
+    /// Owned 16-byte-aligned guest heap backing the 5 `.DataPtr` globals,
+    /// `sqlite3_api_routines`, static error strings, local `sqlite3_malloc*`
+    /// fallback allocations, and temporary aligned staging buffers.
+    pub heap: win32_rt_base.GuestHeap
+    priv globals: GlobalExportsSlab
+    priv data_dir_ptr: u64
+    priv temp_dir_ptr: u64
+    priv errstr_cache: Map<i32, u64>
+    priv api_table_va: u64
+    priv initialized: bool
+
+    // Allocator tracking (hybrid host/local)
+    priv allocs: Map<u64, AllocRecord>
+    priv local_mem_used: u64
+    priv local_mem_highwater: u64
+    priv soft_heap_limit: i64
+    priv hard_heap_limit: i64
+
+    // Dense 0x00-top-byte ID counters (no top-byte tags)
+    priv next_str_id: u32
+    priv next_ctx_id: u32
+    priv next_ptr_id: u32
+    priv next_vfs_id: u32
+    priv next_vtab_id: u32
+    priv next_rtree_id: u32
+    priv next_cd_id: u32
+    priv next_conn_gen: u64
+
+    // Local string builders
+    priv local_strs: Map<u64, LocalStrRecord>
+
+    // Connections & hooks
+    priv connections: Map<u64, ConnectionRecord>
+    priv auto_extensions: Vec<u64>
+    priv guest_pointers: Map<u64, GuestPointerRecord>
+    priv guest_funcs: Map<u64, GuestFuncRecord>
+    priv guest_collations: Map<u64, GuestCollationRecord>
+    priv autovacuum_hooks: Map<u64, AutoVacuumRecord>
+    priv client_data: Map<u64, ClientDataRecord>
+
+    // VFS state
+    priv vfs_entries: Vec<VfsEntryRecord>
+    priv vfs_builtins: Vec<VfsBuiltinRecord>
+    priv vfs_bridges: Map<u64, VfsBridgeRecord>
+    priv vfs_file_map: Map<u64, u64>
+    priv vfs_journals: Map<u64, VfsJournalRecord>
+    priv vfs_active_dbs: Vec<u64>
+
+    // Virtual table & R*Tree state
+    priv vtab_regs: Map<u64, VtabRegRecord>
+    priv vtab_shadows: Vec<VtabShadowSlot>
+    priv vtab_calls: Vec<VtabCallFrame>
+    priv vtab_active: VtabInvocation
+    priv rtree_regs: Map<u64, RtreeRegRecord>
+
+    priv destroyed: bool
+}
+
+priv fn alloc_static_cstr(mut heap: win32_rt_base.GuestHeap, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let .Ok(va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, raw.len() + 1u64)) else {
+        return .None
+    }
+    if !raw.is_empty() {
+        let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+    }
+    let _ = guest_wr_u8(va + raw.len(), 0u8)
+    .Some(va)
+}
+
+priv fn alloc_static_wstr(mut heap: win32_rt_base.GuestHeap, text: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let .Ok(va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, raw.len())) else {
+        return .None
+    }
+    if !raw.is_empty() {
+        let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+    }
+    .Some(va)
+}
+
+/// Allocate a fresh `Winsqlite3ExtState` with its owned guest heap and 5 global cells.
+pub fn Winsqlite3ExtState.new() -> Winsqlite3ExtState needs { port_guest_mem.GuestMemSys } fails { Winsqlite3Error } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    let .Some(version_va) = alloc_static_cstr(mut heap, DEFAULT_SQLITE_VERSION) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    let .Ok(data_dir_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 8u64)) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    let .Ok(temp_dir_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 8u64)) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    let .Ok(fts3_corrupt_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 4u64)) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    let .Ok(selecttrace_va) = (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, 4u64)) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    let .Some(sourceid_va) = alloc_static_cstr(mut heap, DEFAULT_SQLITE_SOURCEID) else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    let .Some(unavail_errmsg_va) = alloc_static_cstr(mut heap, "sqlite3 unavailable") else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    let .Some(unavail_errmsg16_va) = alloc_static_wstr(mut heap, "sqlite3 unavailable") else {
+        let _ = (try heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    let shadows: Vec<VtabShadowSlot> = Vec.with_capacity(VTAB_SHADOW_SLOTS)
+    for _ in 0u64..VTAB_SHADOW_SLOTS {
+        shadows.push(VtabShadowSlot {})
+    }
+    Winsqlite3ExtState {
+        heap: move heap
+        globals: GlobalExportsSlab {
+            version_va
+            data_dir_va
+            temp_dir_va
+            fts3_corrupt_va
+            selecttrace_va
+            sourceid_va
+            unavail_errmsg_va
+            unavail_errmsg16_va
+        }
+        data_dir_ptr: 0u64
+        temp_dir_ptr: 0u64
+        errstr_cache: Map.new()
+        api_table_va: 0u64
+        initialized: false
+        allocs: Map.new()
+        local_mem_used: 0u64
+        local_mem_highwater: 0u64
+        soft_heap_limit: 0i64
+        hard_heap_limit: 0i64
+        next_str_id: NEXT_STR_ID_INIT
+        next_ctx_id: NEXT_CTX_ID_INIT
+        next_ptr_id: NEXT_PTR_ID_INIT
+        next_vfs_id: NEXT_VFS_ID_INIT
+        next_vtab_id: NEXT_VTAB_ID_INIT
+        next_rtree_id: NEXT_RTREE_ID_INIT
+        next_cd_id: NEXT_CD_ID_INIT
+        next_conn_gen: 1u64
+        local_strs: Map.new()
+        connections: Map.new()
+        auto_extensions: []
+        guest_pointers: Map.new()
+        guest_funcs: Map.new()
+        guest_collations: Map.new()
+        autovacuum_hooks: Map.new()
+        client_data: Map.new()
+        vfs_entries: []
+        vfs_builtins: []
+        vfs_bridges: Map.new()
+        vfs_file_map: Map.new()
+        vfs_journals: Map.new()
+        vfs_active_dbs: []
+        vtab_regs: Map.new()
+        vtab_shadows: move shadows
+        vtab_calls: []
+        vtab_active: .Other
+        rtree_regs: Map.new()
+        destroyed: false
+    }
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> Winsqlite3ExtState needs { port_guest_mem.GuestMemSys } fails { Winsqlite3Error } {
+    Winsqlite3ExtState.new()?
+}
+
+/// Return `true` after `Winsqlite3ExtState.destroy()` has run.
+pub fn Winsqlite3ExtState.is_destroyed(st: Winsqlite3ExtState) -> bool {
+    st.destroyed
+}
+
+/// Return the number of currently tracked open `sqlite3*` connections.
+pub fn Winsqlite3ExtState.connection_count(st: Winsqlite3ExtState) -> u64 {
+    st.connections.len()
+}
+
+/// Return the number of currently tracked `sqlite3_malloc*` / SQLite allocations.
+pub fn Winsqlite3ExtState.tracked_alloc_count(st: Winsqlite3ExtState) -> u64 {
+    st.allocs.len()
+}
+
+/// Return the number of registered guest auto-extension entry points.
+pub fn Winsqlite3ExtState.auto_extension_count(st: Winsqlite3ExtState) -> u64 {
+    st.auto_extensions.len()
+}
+
+/// Return the number of active registered VFS entries.
+pub fn Winsqlite3ExtState.vfs_count(st: Winsqlite3ExtState) -> u64 {
+    st.vfs_entries.len()
+}
+
+/// Clear all tracking tables and unmap the owned `GuestHeap`. Idempotent.
+pub fn Winsqlite3ExtState.destroy(mut st: Winsqlite3ExtState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return }
+    st.destroyed = true
+    st.globals = GlobalExportsSlab {}
+    st.data_dir_ptr = 0u64
+    st.temp_dir_ptr = 0u64
+    st.errstr_cache.clear()
+    st.api_table_va = 0u64
+    st.initialized = false
+    st.allocs.clear()
+    st.local_mem_used = 0u64
+    st.local_mem_highwater = 0u64
+    st.soft_heap_limit = 0i64
+    st.hard_heap_limit = 0i64
+    st.local_strs.clear()
+    st.connections.clear()
+    st.auto_extensions.clear()
+    st.guest_pointers.clear()
+    st.guest_funcs.clear()
+    st.guest_collations.clear()
+    st.autovacuum_hooks.clear()
+    st.client_data.clear()
+    st.vfs_entries.clear()
+    st.vfs_builtins.clear()
+    st.vfs_bridges.clear()
+    st.vfs_file_map.clear()
+    st.vfs_journals.clear()
+    st.vfs_active_dbs.clear()
+    st.vtab_regs.clear()
+    st.vtab_shadows.clear()
+    st.vtab_calls.clear()
+    st.vtab_active = .Other
+    st.rtree_regs.clear()
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Dense ID allocators (0x00 top byte) & FFI-bridge inspection helpers
+// ---------------------------------------------------------------------------
+
+priv fn next_id_str(mut st: Winsqlite3ExtState) -> u64 {
+    let v = st.next_str_id
+    st.next_str_id = wrap_add32(v, ID_STRIDE)
+    if st.next_str_id == 0u32 { st.next_str_id = NEXT_STR_ID_INIT }
+    v.to_u64()
+}
+
+priv fn next_id_ctx(mut st: Winsqlite3ExtState) -> u64 {
+    let v = st.next_ctx_id
+    st.next_ctx_id = wrap_add32(v, ID_STRIDE)
+    if st.next_ctx_id == 0u32 { st.next_ctx_id = NEXT_CTX_ID_INIT }
+    v.to_u64()
+}
+
+priv fn next_id_ptr(mut st: Winsqlite3ExtState) -> u64 {
+    let v = st.next_ptr_id
+    st.next_ptr_id = wrap_add32(v, ID_STRIDE)
+    if st.next_ptr_id == 0u32 { st.next_ptr_id = NEXT_PTR_ID_INIT }
+    v.to_u64()
+}
+
+priv fn next_id_vfs(mut st: Winsqlite3ExtState) -> u64 {
+    let v = st.next_vfs_id
+    st.next_vfs_id = wrap_add32(v, ID_STRIDE)
+    if st.next_vfs_id == 0u32 { st.next_vfs_id = NEXT_VFS_ID_INIT }
+    v.to_u64()
+}
+
+priv fn next_id_vtab(mut st: Winsqlite3ExtState) -> u64 {
+    let v = st.next_vtab_id
+    st.next_vtab_id = wrap_add32(v, ID_STRIDE)
+    if st.next_vtab_id == 0u32 { st.next_vtab_id = NEXT_VTAB_ID_INIT }
+    v.to_u64()
+}
+
+priv fn next_id_rtree(mut st: Winsqlite3ExtState) -> u64 {
+    let v = st.next_rtree_id
+    st.next_rtree_id = wrap_add32(v, ID_STRIDE)
+    if st.next_rtree_id == 0u32 { st.next_rtree_id = NEXT_RTREE_ID_INIT }
+    v.to_u64()
+}
+
+priv fn next_id_cd(mut st: Winsqlite3ExtState) -> u64 {
+    let v = st.next_cd_id
+    st.next_cd_id = wrap_add32(v, ID_STRIDE)
+    if st.next_cd_id == 0u32 { st.next_cd_id = NEXT_CD_ID_INIT }
+    v.to_u64()
+}
+
+/// Look up a registered guest SQL function by its host-opaque token.
+pub fn lookup_guest_func(st: Winsqlite3ExtState, token: u64) -> Option<GuestFuncRecord> {
+    st.guest_funcs.get_cloned(token)
+}
+
+/// Remove a registered guest SQL function when SQLite fires `xDestroy`.
+pub fn remove_guest_func(mut st: Winsqlite3ExtState, token: u64) -> Option<GuestFuncRecord> {
+    st.guest_funcs.remove(token)
+}
+
+/// Look up a registered guest collation by its host-opaque token.
+pub fn lookup_guest_collation(st: Winsqlite3ExtState, token: u64) -> Option<GuestCollationRecord> {
+    st.guest_collations.get_cloned(token)
+}
+
+/// Remove a registered guest collation when SQLite fires `xDestroy`.
+pub fn remove_guest_collation(mut st: Winsqlite3ExtState, token: u64) -> Option<GuestCollationRecord> {
+    st.guest_collations.remove(token)
+}
+
+/// Look up an isolated guest typed pointer by its host-opaque token.
+pub fn lookup_guest_pointer(st: Winsqlite3ExtState, token: u64) -> Option<GuestPointerRecord> {
+    st.guest_pointers.get_cloned(token)
+}
+
+/// Remove an isolated guest typed pointer when SQLite fires its destructor.
+pub fn remove_guest_pointer(mut st: Winsqlite3ExtState, token: u64) -> Option<GuestPointerRecord> {
+    st.guest_pointers.remove(token)
+}
+
+/// Look up a registered `sqlite3_autovacuum_pages` record.
+pub fn lookup_autovacuum(st: Winsqlite3ExtState, token: u64) -> Option<AutoVacuumRecord> {
+    st.autovacuum_hooks.get_cloned(token)
+}
+
+/// Remove a registered `sqlite3_autovacuum_pages` record when destroyed.
+pub fn remove_autovacuum(mut st: Winsqlite3ExtState, token: u64) -> Option<AutoVacuumRecord> {
+    st.autovacuum_hooks.remove(token)
+}
+
+/// Look up a registered `sqlite3_set_clientdata` record.
+pub fn lookup_clientdata(st: Winsqlite3ExtState, token: u64) -> Option<ClientDataRecord> {
+    st.client_data.get_cloned(token)
+}
+
+/// Remove a registered `sqlite3_set_clientdata` record when destroyed.
+pub fn remove_clientdata(mut st: Winsqlite3ExtState, token: u64) -> Option<ClientDataRecord> {
+    st.client_data.remove(token)
+}
+
+/// Look up a registered `sqlite3_module` bridge record.
+pub fn lookup_vtab_reg(st: Winsqlite3ExtState, token: u64) -> Option<VtabRegRecord> {
+    st.vtab_regs.get_cloned(token)
+}
+
+/// Remove a registered `sqlite3_module` bridge record and release its shadow slot.
+pub fn remove_vtab_reg(mut st: Winsqlite3ExtState, token: u64) -> Option<VtabRegRecord> {
+    let .Some(rec) = st.vtab_regs.remove(token) else { return .None }
+    if rec.shadow_slot >= 0i32 {
+        let idx = rec.shadow_slot.to_u64()
+        if idx < st.vtab_shadows.len() && st.vtab_shadows[idx].ref_count > 0u64 {
+            let slot = st.vtab_shadows[idx]
+            slot.ref_count -= 1u64
+            if slot.ref_count == 0u64 {
+                slot.db = 0u64
+                slot.method = 0u64
+            }
+            st.vtab_shadows[idx] = slot
+        }
+    }
+    .Some(rec)
+}
+
+/// Look up a registered R*Tree callback record.
+pub fn lookup_rtree_reg(st: Winsqlite3ExtState, token: u64) -> Option<RtreeRegRecord> {
+    st.rtree_regs.get_cloned(token)
+}
+
+/// Remove a registered R*Tree callback record when destroyed.
+pub fn remove_rtree_reg(mut st: Winsqlite3ExtState, token: u64) -> Option<RtreeRegRecord> {
+    st.rtree_regs.remove(token)
+}
+
+/// Look up a virtual-table `xShadowName` slot (`0..32`).
+pub fn lookup_vtab_shadow(st: Winsqlite3ExtState, slot_idx: u32) -> Option<VtabShadowSlot> {
+    let idx = slot_idx.to_u64()
+    if idx >= st.vtab_shadows.len() { return .None }
+    let s = st.vtab_shadows[idx]
+    if s.ref_count == 0u64 { .None } else { .Some(s) }
+}
+
+/// Push an active virtual-table callback frame (used by a native bridge).
+pub fn vtab_push_call(mut st: Winsqlite3ExtState, db: u64, protect_modules: bool) {
+    st.vtab_calls.push(VtabCallFrame { db, protect_modules })
+}
+
+/// Pop the innermost virtual-table callback frame.
+pub fn vtab_pop_call(mut st: Winsqlite3ExtState) {
+    let _ = (try st.vtab_calls.pop()).is_ok()
+}
+
+/// Replace the active virtual-table invocation and return the prior one.
+pub fn vtab_swap_invocation(mut st: Winsqlite3ExtState, move next: VtabInvocation) -> VtabInvocation {
+    std.mem.replace(mut st.vtab_active, move next)
+}
+
+/// Push an active VFS callback database handle.
+pub fn vfs_push_active(mut st: Winsqlite3ExtState, db: u64) {
+    st.vfs_active_dbs.push(db)
+}
+
+/// Pop the innermost active VFS callback database handle.
+pub fn vfs_pop_active(mut st: Winsqlite3ExtState) {
+    let _ = (try st.vfs_active_dbs.pop()).is_ok()
+}
+
+/// Record a `MAIN_DB` journal/WAL filename pointer for `sqlite3_database_file_object`.
+pub fn vfs_bind_journal(mut st: Winsqlite3ExtState, name_va: u64, main_guest_file: u64) {
+    if name_va != 0u64 {
+        st.vfs_journals.insert(name_va, VfsJournalRecord { main_guest_file, open_guest_file: 0u64 })
+    }
+}
+
+/// Mark a bound journal/WAL file open (or pass `0` to mark closed).
+pub fn vfs_set_journal_open(mut st: Winsqlite3ExtState, name_va: u64, open_guest_file: u64) {
+    if st.vfs_journals.get_cloned(name_va) is .Some(rec) {
+        let upd = rec
+        upd.open_guest_file = open_guest_file
+        st.vfs_journals.insert(name_va, upd)
+    }
+}
+
+/// Remove a bound journal/WAL filename pointer.
+pub fn vfs_unbind_journal(mut st: Winsqlite3ExtState, name_va: u64) {
+    let _ = st.vfs_journals.remove(name_va)
+}
+
+/// Map or remove a native-to-guest VFS file handle for `SQLITE_FCNTL_FILE_POINTER`.
+pub fn vfs_set_file_projection(mut st: Winsqlite3ExtState, native_file_va: u64, guest_file_va: u64) {
+    if native_file_va == 0u64 { return }
+    if guest_file_va == 0u64 {
+        let _ = st.vfs_file_map.remove(native_file_va)
+    } else {
+        st.vfs_file_map.insert(native_file_va, guest_file_va)
+    }
+}
+
+/// Retire a connection's cached failure buffers and VFS bridge refcount after
+/// deferred `sqlite3_close_v2` destruction completes in native SQLite.
+pub fn notify_bridge_destroyed(mut st: Winsqlite3ExtState, bridge_id: u64) {
+    vfs_release_bridge(mut st, bridge_id)
+}

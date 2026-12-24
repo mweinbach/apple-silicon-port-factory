@@ -1,0 +1,1114 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/winsqlite3.rs
+// (adapted from Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec and
+// public-domain SQLite 3.54.1 include/winsqlite/winsqlite3.h / libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+
+/// Unit tests for `win32_winsqlite3_ext` (slot `0x68`): catalog integrity
+/// (`292` `.FnPtr` + `5` `.DataPtr` = `297`, `0` ordinals, `0` forwards),
+/// `DllRegistry` preservation & stub upgrade, idempotent `.destroy()`, global
+/// data cells, allocator & ownership tracking, `stricmp`/`strnicmp`/`strglob`/
+/// `strlike`, `sqlite3_str_*`, Win64 varargs & `va_list` `printf` family,
+/// Win32 CP1252/UTF-16/directory/randomness helpers, fail-closed `.Unavailable`
+/// guarantees, exact Win64 XMM `f64` ABI, and mock-host engine integration
+/// (connections, prepare, values, auto-extensions, `sqlite3_api_routines`,
+/// `test_control`, typed guest pointers, clientdata, `exec`, VFS, VTab, R*Tree).
+namespace win32_winsqlite3_ext
+
+priv const TBUF_LEN: u64 = 65536u64
+priv const MOCK_CB_BASE: u64 = 0x0000_0001_8000_1000u64
+priv const MOCK_CB_END: u64 = 0x0000_0001_8000_F000u64
+priv const MOCK_EXT_OK: u64 = 0x0000_0001_8000_1100u64
+priv const MOCK_EXT_FAIL: u64 = 0x0000_0001_8000_1200u64
+priv const MOCK_DTOR: u64 = 0x0000_0001_8000_1300u64
+priv const MOCK_EXEC_CB: u64 = 0x0000_0001_8000_1400u64
+priv const MOCK_VFS_FN: u64 = 0x0000_0001_8000_2000u64
+priv const MOCK_VTAB_FN: u64 = 0x0000_0001_8000_3000u64
+priv const MOCK_SHADOW_FN: u64 = 0x0000_0001_8000_3100u64
+priv const MOCK_RTREE_FN: u64 = 0x0000_0001_8000_4000u64
+priv const MOCK_DENIED_LO: u64 = 0x0000_0000_DEAD_0000u64
+priv const MOCK_DENIED_HI: u64 = 0x0000_0000_DEAD_4000u64
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() {
+        let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+    }
+    let _ = guest_wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_wr_bytes(va: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if !data.is_empty() {
+        let _ = (try port_guest_mem.write_from(va, data)).is_ok()
+    }
+}
+
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
+}
+
+priv fn t_rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u8> = []
+    for i in 0u64..1024u64 {
+        let b = guest_rd_u8(va + i) ?? 0u8
+        if b == 0u8 { break }
+        out.push(b)
+    }
+    bytes_to_utf8_lossy(out.view_of())
+}
+
+priv fn t_rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..512u64 {
+        let u = guest_rd_u16(va + i * 2u64) ?? 0u16
+        if u == 0u16 { break }
+        out.push_u16_le(u)
+    }
+    (try win32_rt_base.utf16le_to_utf8_lossy(out.view_of())).ok() ?? ""
+}
+
+priv fn t_call_raw(mut st: Winsqlite3ExtState, name: str, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let id = export_id_by_name(name) ?? 9999u32
+    assert id < 292u32
+    dispatch_by_id_with_host(mut st, id, a) ?? DispatchResult { rax: 0xDEAD_BEEFu64, xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn t_call(mut st: Winsqlite3ExtState, name: str, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let r = t_call_raw(mut st, name, a)
+    assert !r.returns_xmm0
+    r.rax
+}
+
+priv fn t_call_i32(mut st: Winsqlite3ExtState, name: str, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    (t_call(mut st, name, a) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// MockWinsqlite3Host backed by Shared<Mutex<MockState>>
+// ---------------------------------------------------------------------------
+
+priv struct MockState {
+    libver_num: i32 = 3_054_001i32
+    rtree_int_only: bool = false
+    next_db: u64 = 0x0000_0002_0000_1000u64
+    next_stmt: u64 = 0x0000_0002_0000_2000u64
+    fake_stmt_va: u64 = 0u64
+    fake_db_va: u64 = 0u64
+    fake_ctx_va: u64 = 0u64
+    fake_val_va: u64 = 0u64
+    last_open_path: str = ""
+    last_open_vfs: str = ""
+    last_bind_double_bits: u64 = 0u64
+    last_result_double_bits: u64 = 0u64
+    col_double_bits: u64 = 0u64
+    val_double_bits: u64 = 0u64
+    last_bind_len: i32 = -1i32
+    last_bind_enc: i32 = -1i32
+    last_bind_static: bool = false
+    last_bind_ptr_id: u64 = 0u64
+    last_clientdata_key: str = ""
+    last_clientdata_tok: u64 = 0u64
+    last_config_op: i32 = 0i32
+    last_db_config_op: i32 = 0i32
+    last_filename_params: u64 = 0u64
+    last_log: str = ""
+    last_debug: str = ""
+    last_dir_type: u32 = 0u32
+    last_vtab_shadow: i32 = -2i32
+    last_vtab_eponymous: bool = false
+    last_vtab_op: i32 = 0i32
+    dtor_calls: u32 = 0u32
+    last_dtor_ptr: u64 = 0u64
+    ext_calls: u32 = 0u32
+    ext_api_va: u64 = 0u64
+    exec_rows_left: i32 = 0i32
+    exec_cb_calls: u32 = 0u32
+    exec_abort_on: u32 = 0u32
+    exec_col_text_va: u64 = 0u64
+    exec_col_name_va: u64 = 0u64
+    length_limit: i32 = 1_000_000i32
+    raw_user_data_tok: u64 = 0u64
+    epoch_ms: i64 = 1_700_000_000_000i64
+    prep_tail_delta: u64 = 0u64
+    builtin_vfs_va: u64 = 0x0000_0002_0000_9000u64
+    bridge_vfs_va: u64 = 0x0000_0002_0000_A000u64
+    pragma_utf16_calls: u32 = 0u32
+    vtab_drop_all: bool = false
+    vtab_drop_keep_len: u64 = 0u64
+    err_msg_va: u64 = 0u64
+    file_ctrl_native_ret: u64 = 0u64
+}
+
+priv layer MockSqlHost(move ms: std.sync.Shared<std.sync.Mutex<MockState>>): Winsqlite3Host needs { port_guest_mem.GuestMemSys } {
+    fn check_guest_range(addr: u64, len: u64, _write: bool) -> Option<bool> {
+        if addr == 0u64 { return .Some(false) }
+        if addr >= MOCK_DENIED_LO && addr < MOCK_DENIED_HI { return .Some(false) }
+        let end = wrap_add64(addr, len)
+        if addr < MOCK_DENIED_LO && end > MOCK_DENIED_LO { return .Some(false) }
+        .Some(true)
+    }
+    fn is_callable(addr: u64) -> bool {
+        (addr >= MOCK_CB_BASE && addr < MOCK_CB_END) || is_vfs_util_va(addr)
+    }
+    fn call_guest(target: u64, a0: u64, _a1: u64, a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> {
+        if target == MOCK_DTOR {
+            std.sync.Shared.with_mutex(ms) { mut s =>
+                s.dtor_calls += 1u32
+                s.last_dtor_ptr = a0
+            }
+            return .Some(0u64)
+        }
+        if target == MOCK_EXT_OK {
+            std.sync.Shared.with_mutex(ms) { mut s =>
+                s.ext_calls += 1u32
+                s.ext_api_va = a2
+            }
+            return .Some(SQLITE_OK.to_u64())
+        }
+        if target == MOCK_EXT_FAIL {
+            std.sync.Shared.with_mutex(ms) { mut s => s.ext_calls += 1u32 }
+            return .Some(0x0101u64)
+        }
+        if target == MOCK_EXEC_CB {
+            let ret: u64 = std.sync.Shared.with_mutex(ms) { mut s =>
+                s.exec_cb_calls += 1u32
+                if s.exec_abort_on != 0u32 && s.exec_cb_calls == s.exec_abort_on { 1u64 } else { 0u64 }
+            }
+            return .Some(ret)
+        }
+        .None
+    }
+    fn translate_path(win_path: str) -> Option<str> {
+        if win_path.starts_with("C:\\") || win_path.starts_with("C:/") {
+            let rest: view str = win_path[3u64..win_path.len()]
+            let out: str = "/sandbox/"
+            for i in 0u64..rest.len() {
+                let b = rest.byte(i)
+                if b == '\\' { out.push("/") }
+                else {
+                    let one: [u8; 1] = [b]
+                    out.push((try std.text.from_utf8_slice(one)).ok() ?? "")
+                }
+            }
+            return .Some(out)
+        }
+        .None
+    }
+    fn sleep_ms(ms_val: u32) -> HostI32 { .Handled(ms_val.cast_signed()) }
+    fn sleep_us(us: i32) -> HostI32 { .Handled(us) }
+    fn unix_epoch_ms() -> Option<i64> { .Some(std.sync.Shared.with_mutex(ms) { s => s.epoch_ms }) }
+    fn log_message(_err_code: i32, msg: str) { std.sync.Shared.with_mutex(ms) { mut s => s.last_log = msg.clone() } }
+    fn write_debug(msg: str) { std.sync.Shared.with_mutex(ms) { mut s => s.last_debug = msg.clone() } }
+    fn set_directory(dir_type: u32, _path_va: u64) { std.sync.Shared.with_mutex(ms) { mut s => s.last_dir_type = dir_type } }
+
+    fn op0_i32(op: HostOp0I32) -> HostI32 {
+        match op {
+            .LibversionNumber => .Handled(std.sync.Shared.with_mutex(ms) { s => s.libver_num })
+            .Initialize | .Shutdown | .OsInit | .OsEnd => .Handled(SQLITE_OK)
+            .Threadsafe => .Handled(1i32)
+            .KeywordCount => .Handled(147i32)
+        }
+    }
+    fn op0_ptr(_op: HostOp0Ptr) -> HostPtr { .Unavailable }
+    fn op0_i64(_op: HostOp0I64) -> HostI64 { .Unavailable }
+    fn thread_cleanup() -> HostUnit { .Handled }
+    fn enable_shared_cache(_enable: i32) -> HostI32 { .Handled(SQLITE_OK) }
+    fn errstr(_code: i32) -> HostPtr { .Unavailable }
+    fn compileoption_get(_n: i32) -> HostPtr { .Unavailable }
+    fn mutex_alloc(_id: i32) -> HostPtr { .Handled(0x0000_0002_0000_5550u64) }
+    fn release_memory(n: i32) -> HostI32 { .Handled(n) }
+    fn memory_highwater(_r: i32) -> HostI64 { .Unavailable }
+    fn soft_heap_limit(_n: i32) -> HostUnit { .Unavailable }
+    fn soft_heap_limit64(_n: i64) -> HostI64 { .Unavailable }
+    fn hard_heap_limit64(_n: i64) -> HostI64 { .Unavailable }
+    fn randomness(_n: i32, _dst: u64) -> HostUnit { .Unavailable }
+
+    fn op_ptr_i32(op: HostOpPtrI32, p: u64) -> HostI32 {
+        match op {
+            .Close | .CloseV2 | .Finalize | .Reset | .ClearBindings | .BackupFinish | .BlobClose => .Handled(SQLITE_OK)
+            .CompileoptionUsed => {
+                let s = t_rd_cstr(p)
+                let flag = std.sync.Shared.with_mutex(ms) { st => st.rtree_int_only }
+                .Handled(if s == "RTREE_INT_ONLY" && flag { 1i32 } else { 0i32 })
+            }
+            .Step => {
+                let rc = std.sync.Shared.with_mutex(ms) { mut st =>
+                    if st.exec_rows_left > 0i32 {
+                        st.exec_rows_left -= 1i32
+                        SQLITE_ROW
+                    } else {
+                        SQLITE_DONE
+                    }
+                }
+                .Handled(rc)
+            }
+            .ColumnCount => .Handled(1i32)
+            .VtabOnConflict => .Handled(2i32)
+            .VtabNochange => .Handled(1i32)
+            .VtabDistinct => .Handled(3i32)
+            _ => .Unavailable
+        }
+    }
+    fn op_ptr_i64(_op: HostOpPtrI64, _p: u64) -> HostI64 { .Unavailable }
+    fn op_ptr_u32_subtype(_val: u64) -> HostU32 { .Handled(0x4Au32) }
+    fn op_ptr_ptr(op: HostOpPtrPtr, _p: u64) -> HostPtr {
+        match op {
+            .DbHandle => .Handled(std.sync.Shared.with_mutex(ms) { s => s.fake_db_va })
+            .ContextDbHandle => .Handled(std.sync.Shared.with_mutex(ms) { s => s.fake_db_va })
+            .RawUserData => .Handled(std.sync.Shared.with_mutex(ms) { s => s.raw_user_data_tok })
+            .Errmsg => .Handled(std.sync.Shared.with_mutex(ms) { s => s.err_msg_va })
+            _ => .Unavailable
+        }
+    }
+    fn op_ptr_void(_op: HostOpPtrVoid, _p: u64) -> HostUnit { .Handled }
+    fn op_ptr_i32_i32(op: HostOpPtrI32I32, _p: u64, _a: i32) -> HostI32 {
+        match op {
+            .BindNull | .BusyTimeout | .ExtendedResultCodes => .Handled(SQLITE_OK)
+            _ => .Unavailable
+        }
+    }
+    fn op_ptr_i32_i64(_stmt: u64, _col: i32) -> HostI64 { .Unavailable }
+    fn op_ptr_i32_ptr(op: HostOpPtrI32Ptr, _p: u64, _a: i32) -> HostPtr {
+        match op {
+            .ColumnText => .Handled(std.sync.Shared.with_mutex(ms) { s => s.exec_col_text_va })
+            .ColumnName => .Handled(std.sync.Shared.with_mutex(ms) { s => s.exec_col_name_va })
+            .VtabCollation => .Handled(0x0000_0002_0000_7770u64)
+            _ => .Unavailable
+        }
+    }
+    fn op_ptr_i32_void(_op: HostOpPtrI32Void, _p: u64, _a: i32) -> HostUnit { .Handled }
+    fn op_ptr_i64_void(_is_rowid: bool, _p: u64, _v: i64) -> HostUnit { .Handled }
+    fn op_ptr_ptr_i32(_op: HostOpPtrPtrI32, _a: u64, _b: u64) -> HostI32 { .Unavailable }
+    fn op_ptr_ptr_ptr(_op: HostOpPtrPtrPtr, _a: u64, _b: u64) -> HostPtr { .Unavailable }
+    fn op_ptr_i32_i32_i32(op: HostOpPtrI32I32I32, _p: u64, _a: i32, _b: i32) -> HostI32 {
+        match op {
+            .Limit => .Handled(std.sync.Shared.with_mutex(ms) { s => s.length_limit })
+            .BindInt | .BindZeroblob | .SetlkTimeout => .Handled(SQLITE_OK)
+            .StmtStatus => .Handled(0i32)
+        }
+    }
+    fn op_ptr_i32_u64_i32(_op: HostOpPtrI32U64I32, _p: u64, _a: i32, _b: u64) -> HostI32 { .Unavailable }
+
+    fn malloc64(_n: u64, _is_64: bool) -> HostPtr { .Unavailable }
+    fn realloc64(_ptr: u64, _n: u64, _is_64: bool) -> HostPtr { .Unavailable }
+    fn free_ptr(_ptr: u64) -> HostUnit { .Unavailable }
+    fn msize(_ptr: u64) -> HostU64 { .Unavailable }
+
+    fn bind_double(_stmt: u64, _idx: i32, val_bits: u64) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_bind_double_bits = val_bits }
+        .Handled(SQLITE_OK)
+    }
+    fn column_double(_stmt: u64, _col: i32) -> HostF64Bits {
+        .Handled(std.sync.Shared.with_mutex(ms) { s => s.col_double_bits })
+    }
+    fn result_double(_ctx: u64, val_bits: u64) -> HostUnit {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_result_double_bits = val_bits }
+        .Handled
+    }
+    fn value_double(_val: u64) -> HostF64Bits {
+        .Handled(std.sync.Shared.with_mutex(ms) { s => s.val_double_bits })
+    }
+
+    fn open(_kind: u32, path_utf8: str, _flags: i32, vfs_name: Option<str>) -> HostOpenResult {
+        let db = std.sync.Shared.with_mutex(ms) { mut s =>
+            s.last_open_path = path_utf8.clone()
+            s.last_open_vfs = match vfs_name {
+                .Some(v) => v.clone()
+                .None => ""
+            }
+            let d = if s.fake_db_va != 0u64 { s.fake_db_va } else { s.next_db }
+            s.next_db += 16u64
+            d
+        }
+        .Handled { rc: SQLITE_OK, db }
+    }
+    fn prepare(_db: u64, _v: u32, _u16: bool, sql_va: u64, _n: i32, _fl: u32) -> HostPrepareResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let st_va = if s.fake_stmt_va != 0u64 { s.fake_stmt_va } else { s.next_stmt }
+            s.next_stmt += 16u64
+            let tail = wrap_add64(sql_va, s.prep_tail_delta)
+            .Handled { rc: SQLITE_OK, stmt: st_va, tail }
+        }
+    }
+    fn bind_bytes(_stmt: u64, _idx: i32, _data: u64, n: i32, enc: i32, is_st: bool) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.last_bind_len = n
+            s.last_bind_enc = enc
+            s.last_bind_static = is_st
+        }
+        .Handled(SQLITE_OK)
+    }
+    fn result_bytes(_ctx: u64, _data: u64, _n: i32, _enc: i32, _st: bool) -> HostUnit { .Handled }
+    fn result_error(_ctx: u64, _data: u64, _n: i32, _u16: bool) -> HostUnit { .Handled }
+    fn result_value(_ctx: u64, _val: u64) -> HostUnit { .Handled }
+    fn result_zeroblob64(_ctx: u64, _n: u64) -> HostI32 { .Unavailable }
+    fn aggregate_context(_ctx: u64, _n: i32) -> HostPtr { .Unavailable }
+    fn set_auxdata(_ctx: u64, _n: i32, _d: u64) -> HostUnit { .Handled }
+    fn set_errmsg(_db: u64, _code: i32, _msg: u64) -> HostI32 { .Handled(SQLITE_OK) }
+    fn get_table(_db: u64, _sql: u64, _we: bool) -> HostGetTableResult {
+        .Handled { rc: SQLITE_OK, result: 0x0000_0002_0000_3300u64, nrow: 2i32, ncol: 3i32, errmsg: 0u64 }
+    }
+    fn table_column_metadata(_db: u64, _dn: u64, _tn: u64, _cn: u64) -> HostColMetaResult { .Unavailable }
+    fn keyword_name(_i: i32) -> HostKeywordResult { .Unavailable }
+    fn strnicmp(_a: u64, _b: u64, _n: i32) -> HostI32 { .Unavailable }
+    fn strlike(_p: u64, _t: u64, _e: u32) -> HostI32 { .Unavailable }
+    fn uri_boolean(_f: u64, _p: u64, d: i32) -> HostI32 { .Handled(d) }
+    fn uri_int64(_f: u64, _p: u64, d: i64) -> HostI64 { .Handled(d) }
+    fn create_filename(_db: u64, _j: u64, _w: u64, params: [u64]) -> HostPtr {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_filename_params = params.len() }
+        .Handled(0x0000_0002_0000_4400u64)
+    }
+
+    fn str_append(_s: u64, _z: u64, _n: i32) -> HostUnit { .Unavailable }
+    fn str_appendall(_s: u64, _z: u64) -> HostUnit { .Unavailable }
+    fn str_appendchar(_s: u64, _n: i32, _ch: u8) -> HostUnit { .Unavailable }
+    fn str_append_fmt(_s: u64, _spec: str, _ns: u32, _s0: i32, _s1: i32, _arg: HostFmtArg) -> HostUnit { .Unavailable }
+
+    fn status32(_is_db: bool, _db: u64, _op: i32, _r: i32) -> HostPairI32 {
+        .Handled { rc: SQLITE_OK, a: 42i32, b: 99i32 }
+    }
+    fn status64(_is_db: bool, _db: u64, _op: i32, _r: i32) -> HostPairI64 { .Unavailable }
+    fn config(op: i32, _a1: u64, _a2: u64) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_config_op = op }
+        .Handled(SQLITE_OK)
+    }
+    fn db_config(_db: u64, op: i32, a1: u64, _wo: bool) -> HostI32OutResult {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_db_config_op = op }
+        .Handled { rc: SQLITE_OK, val: (a1 & 1u64).to_i32() }
+    }
+    fn test_control(op: i32, _a: u64, _b: u64) -> HostI32OutResult {
+        if op == SQLITE_TESTCTRL_BYTEORDER { return .Handled { rc: 1234i32, val: 0i32 } }
+        if op == SQLITE_TESTCTRL_GETOPT { return .Handled { rc: SQLITE_OK, val: 0x5Au32.cast_signed() } }
+        .Handled { rc: SQLITE_OK, val: 0i32 }
+    }
+    fn backup_init(_dd: u64, _dn: u64, _sd: u64, _sn: u64) -> HostPtr { .Unavailable }
+    fn blob_open(_db: u64, _zd: u64, _zt: u64, _zc: u64, _row: i64, _fl: i32) -> HostPtrOutResult { .Unavailable }
+    fn blob_reopen(_blob: u64, _row: i64) -> HostI32 { .Unavailable }
+    fn blob_io(_w: bool, _b: u64, _buf: u64, _n: i32, _off: i32) -> HostI32 { .Unavailable }
+    fn wal_checkpoint_v2(_db: u64, _zd: u64, _m: i32) -> HostPairI32 { .Unavailable }
+    fn serialize(_db: u64, _sc: u64, _fl: u32) -> HostSerializeResult { .Unavailable }
+    fn deserialize(_db: u64, _sc: u64, _d: u64, _ds: i64, _sb: i64, _fl: u32) -> HostI32 { .Handled(SQLITE_OK) }
+    fn file_control(_db: u64, _zd: u64, _op: i32, _arg: u64) -> HostI32 { .Handled(SQLITE_OK) }
+    fn file_control_ptr(_db: u64, _zd: u64, _op: i32) -> HostPtrOutResult {
+        let p = std.sync.Shared.with_mutex(ms) { s => s.file_ctrl_native_ret }
+        .Handled { rc: SQLITE_OK, ptr: p }
+    }
+    fn exec_pragma_utf16le(_db: u64) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.pragma_utf16_calls += 1u32 }
+        .Handled(SQLITE_OK)
+    }
+
+    fn bind_guest_pointer(_stmt: u64, _idx: i32, ptr_id: u64) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_bind_ptr_id = ptr_id }
+        .Handled(SQLITE_OK)
+    }
+    fn result_guest_pointer(_ctx: u64, ptr_id: u64) -> HostUnit {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_bind_ptr_id = ptr_id }
+        .Handled
+    }
+    fn value_guest_pointer(_val: u64) -> HostU64 {
+        .Handled(std.sync.Shared.with_mutex(ms) { s => s.last_bind_ptr_id })
+    }
+    fn set_db_hook(_db: u64, _kind: HostHookKind, _en: bool, _param: u32, _tok: u64) -> HostI32 { .Handled(SQLITE_OK) }
+    fn create_collation(_db: u64, _name: str, _rep: i32, _tok: u64, _rm: bool) -> HostI32 { .Handled(SQLITE_OK) }
+    fn create_function(_db: u64, _name: str, _na: i32, _rep: i32, tok: u64, _mask: u32, _win: bool) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.raw_user_data_tok = tok }
+        .Handled(SQLITE_OK)
+    }
+    fn overload_function(_db: u64, _name: u64, _na: i32) -> HostI32 { .Handled(SQLITE_OK) }
+    fn set_autovacuum(_db: u64, _tok: u64, _cb: bool, _clr: bool) -> HostI32 { .Handled(SQLITE_OK) }
+    fn set_clientdata(_db: u64, key: str, tok: u64, clr: bool) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.last_clientdata_key = key.clone()
+            s.last_clientdata_tok = if clr { 0u64 } else { tok }
+        }
+        .Handled(SQLITE_OK)
+    }
+    fn get_clientdata(_db: u64, key: str) -> HostU64 {
+        let tok = std.sync.Shared.with_mutex(ms) { s =>
+            if s.last_clientdata_key == key { s.last_clientdata_tok } else { 0u64 }
+        }
+        .Handled(tok)
+    }
+    fn rtree_register(_db: u64, _name: u64, _tok: u64) -> HostI32 { .Handled(SQLITE_OK) }
+    fn vtab_register(_db: u64, _name: u64, _tok: u64, _v: i32, _mask: u32, ep: bool, sh: i32, _rm: bool) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.last_vtab_shadow = sh
+            s.last_vtab_eponymous = ep
+        }
+        .Handled(SQLITE_OK)
+    }
+    fn vtab_drop_modules(_db: u64, keep: [u64], all: bool) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.vtab_drop_all = all
+            s.vtab_drop_keep_len = keep.len()
+        }
+        .Handled(SQLITE_OK)
+    }
+    fn vtab_declare(_db: u64, _sql: u64) -> HostI32 { .Handled(SQLITE_OK) }
+    fn vtab_config(_db: u64, op: i32, _val: i32) -> HostI32 {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_vtab_op = op }
+        .Handled(SQLITE_OK)
+    }
+    fn vtab_in(_info: u64, _idx: i32, _handle: i32) -> HostI32 { .Handled(1i32) }
+    fn vtab_in_iter(_first: bool, val: u64) -> HostPtrOutResult { .Handled { rc: SQLITE_OK, ptr: val + 8u64 } }
+    fn vtab_rhs_value(_info: u64, _idx: i32) -> HostPtrOutResult { .Handled { rc: SQLITE_OK, ptr: 0x0000_0002_0000_8880u64 } }
+    fn vfs_find(name: Option<str>) -> Option<HostVfsInfo> {
+        let nv = std.sync.Shared.with_mutex(ms) { s => s.builtin_vfs_va }
+        let wanted = match name {
+            .None => "unix"
+            .Some(n) => if n == "unix" { "unix" } else { return .None }
+        }
+        .Some(HostVfsInfo { native_va: nv, name: wanted.clone(), file_size: 64i32, max_path: 512i32 })
+    }
+    fn vfs_register_bridge(_id: u64, _name: str, _fs: i32, _mp: i32, _le: bool, _t64: bool) -> HostPtrOutResult {
+        .Handled { rc: SQLITE_OK, ptr: std.sync.Shared.with_mutex(ms) { s => s.bridge_vfs_va } }
+    }
+    fn vfs_unregister_bridge(_va: u64) -> HostI32 { .Handled(SQLITE_OK) }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "winsqlite3 catalog registration data exports and idempotent destroy" {
+    assert DISPATCH_BASE == 0xFFFF_4000_6800_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_BAND_END == 0xFFFF_4000_6900_0000u64
+    assert EXPORT_COUNT == 292u64
+    assert DATA_EXPORT_COUNT == 5u64
+    assert FORWARD_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+    assert TOTAL_EXPORT_COUNT == 297u64
+    assert DISPATCH_END == DISPATCH_BASE + 292u64 * 16u64
+    assert DISPATCH_END < VFS_UTIL_BASE
+    assert VFS_UTIL_END < DISPATCH_BAND_END
+    assert NEW_BUILTIN_DLL_NAMES.len() == 1u64
+    assert NEW_BUILTIN_DLL_NAMES[0u64] == "winsqlite3.dll"
+
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        let nm = export_name_by_id(id) ?? ""
+        assert !nm.is_empty()
+        assert seen.insert(nm.clone())
+        assert (export_id_by_name(nm) ?? 9999u32) == id
+        assert ordinal_for_id(id).is_none()
+        let tok = export_token(id) ?? 0u64
+        assert tok == DISPATCH_BASE + i * 16u64
+        assert is_dispatch_va(tok)
+        assert (export_id_from_va(DISPATCH_BASE, 16u64, tok) ?? 9999u32) == id
+        if i > 0u64 {
+            let prev = export_name_by_id((i - 1u64).to_u32()) ?? ""
+            assert prev < nm
+        }
+    }
+    assert export_name_by_id(292u32).is_none()
+    assert export_token(292u32).is_none()
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_dispatch_va(VFS_UTIL_RANDOM_VA)
+    assert is_dispatch_va(VFS_UTIL_TIME64_VA)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try new() else {
+            assert false
+            return
+        }
+        assert !st.is_destroyed()
+        let dexps = data_exports(st)
+        assert dexps.len() == 5u64
+        for i in 0u64..5u64 {
+            assert dexps[i].dll == "winsqlite3.dll"
+            assert dexps[i].va != 0u64
+            assert !seen.contains(dexps[i].name)
+        }
+        assert t_rd_cstr(dexps[4u64].va) == "3.43.2"
+        assert (guest_rd_u64(dexps[0u64].va) ?? 1u64) == 0u64
+        assert (guest_rd_i32(dexps[1u64].va) ?? 1i32) == 0i32
+        assert (guest_rd_u64(dexps[2u64].va) ?? 1u64) == 0u64
+        assert (guest_rd_u32(dexps[3u64].va) ?? 1u32) == 0u32
+
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)).is_err()
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).is_err()
+        assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)).is_err()
+
+        // Existing concrete entry is preserved; WineStub is upgraded.
+        reg.register_export("winsqlite3.dll", .Name("sqlite3_sleep"), .FnPtr(0x0000_1234_0000_0010u64))
+        reg.register_export("winsqlite3.dll", .Name("sqlite3_open"), .WineStub { module: "winsqlite3.dll", key: .Name("sqlite3_open"), syscall: false })
+
+        let stats = register_all_exports(mut reg, st)
+        assert stats.fn_added == 291u64
+        assert stats.data_added == 5u64
+        assert stats.skipped_existing == 1u64
+
+        let stats2 = register_all_exports(mut reg, st)
+        assert stats2.fn_added == 0u64
+        assert stats2.data_added == 0u64
+        assert stats2.skipped_existing == 297u64
+
+        let r_sleep = (try reg.resolve_name("winsqlite3.dll", "sqlite3_sleep")).ok()
+        assert r_sleep is .Some(.FnPtr(0x0000_1234_0000_0010u64))
+        let r_ver = (try reg.resolve_name("winsqlite3.dll", "sqlite3_version")).ok()
+        assert r_ver is .Some(.DataPtr(_))
+
+        let z = Win64Args.zero()
+        assert dispatch_by_name(mut st, "sqlite3_libversion_number", z).is_some()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert data_exports(st).is_empty()
+        assert dispatch_by_name(mut st, "sqlite3_libversion_number", z).is_none()
+        assert dispatch_va(mut st, DISPATCH_BASE, z).is_none()
+    }
+}
+
+test "winsqlite3 fail closed defaults errstr and allocator" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let .Ok(st) = try new() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+
+        let z = Win64Args.zero()
+        provide { Winsqlite3Host.Unavailable } {
+            assert t_call_i32(mut st, "sqlite3_libversion_number", z) == 3_043_002i32
+            assert t_rd_cstr(t_call(mut st, "sqlite3_libversion", z)) == "3.43.2"
+            assert t_rd_cstr(t_call(mut st, "sqlite3_sourceid", z)) == "unknown"
+            assert t_call_i32(mut st, "sqlite3_threadsafe", z) == 1i32
+            assert t_call_i32(mut st, "sqlite3_win32_is_nt", z) == 1i32
+            assert t_call_i32(mut st, "sqlite3_global_recover", z) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_memory_alarm", z) == SQLITE_OK
+            assert t_rd_cstr(t_call(mut st, "sqlite3_errstr", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64))) == "not an error"
+            assert t_rd_cstr(t_call(mut st, "sqlite3_errstr", Win64Args.from_host_call(21u64, 0u64, 0u64, 0u64, 0u64))) == "bad parameter or other API misuse"
+            assert t_rd_cstr(t_call(mut st, "sqlite3_errstr", Win64Args.from_host_call(101u64, 0u64, 0u64, 0u64, 0u64))) == "no more rows available"
+            assert t_rd_cstr(t_call(mut st, "sqlite3_errstr", Win64Args.from_host_call(0xFFFF_FFFFu64, 0u64, 0u64, 0u64, 0u64))) == "unknown error"
+
+            // Fail-closed engine calls under Unavailable.
+            assert t_call_i32(mut st, "sqlite3_initialize", z) == SQLITE_ERROR
+            assert t_call_i32(mut st, "sqlite3_shutdown", z) == SQLITE_ERROR
+            assert t_call_i32(mut st, "sqlite3_os_init", z) == SQLITE_ERROR
+            assert t_call_i32(mut st, "sqlite3_os_end", z) == SQLITE_ERROR
+            assert t_call_i32(mut st, "sqlite3_enable_shared_cache", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_ERROR
+            assert t_call_i32(mut st, "sqlite3_open", z) == SQLITE_MISUSE
+            let pp_db = buf
+            let _ = guest_wr_u64(pp_db, 0xCAFEu64)
+            assert t_call_i32(mut st, "sqlite3_open", Win64Args.from_host_call(0u64, pp_db, 0u64, 0u64, 0u64)) == SQLITE_ERROR
+            assert (guest_rd_u64(pp_db) ?? 1u64) == 0u64
+            assert t_call_i32(mut st, "sqlite3_close", z) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_close", Win64Args.from_host_call(0x1000u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_MISUSE
+            assert t_call_i32(mut st, "sqlite3_finalize", z) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_finalize", Win64Args.from_host_call(0x1000u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_ERROR
+            assert t_call_i32(mut st, "sqlite3_step", Win64Args.from_host_call(0x1000u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_ERROR
+            assert t_call_i32(mut st, "sqlite3_enable_load_extension", Win64Args.from_host_call(0x1000u64, 1u64, 0u64, 0u64, 0u64)) == SQLITE_ERROR
+            let err_slot = buf + 16u64
+            assert t_call_i32(mut st, "sqlite3_load_extension", Win64Args.from_host_call(0x1000u64, 0u64, 0u64, err_slot, 0u64)) == SQLITE_ERROR
+            let err_va = guest_rd_u64(err_slot) ?? 0u64
+            assert t_rd_cstr(err_va) == "sqlite3 extension loading is disabled"
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(err_va, 0u64, 0u64, 0u64, 0u64))
+            assert t_call(mut st, "sqlite3_vfs_find", z) == 0u64
+            assert t_call_i32(mut st, "sqlite3_sleep", Win64Args.from_host_call(10u64, 0u64, 0u64, 0u64, 0u64)) == 0i32
+            assert t_call_i32(mut st, "sqlite3_mutex_try", z) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_mutex_try", Win64Args.from_host_call(0x1000u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_BUSY
+
+            // Local allocator & heap limits.
+            assert t_call(mut st, "sqlite3_malloc", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            let p1 = t_call(mut st, "sqlite3_malloc", Win64Args.from_host_call(64u64, 0u64, 0u64, 0u64, 0u64))
+            assert p1 != 0u64
+            assert t_call(mut st, "sqlite3_msize", Win64Args.from_host_call(p1, 0u64, 0u64, 0u64, 0u64)) == 64u64
+            assert t_call(mut st, "sqlite3_memory_used", z) == 64u64
+            t_wr_cstr(p1, "hello")
+            let p2 = t_call(mut st, "sqlite3_realloc64", Win64Args.from_host_call(p1, 128u64, 0u64, 0u64, 0u64))
+            assert p2 != 0u64
+            assert t_rd_cstr(p2) == "hello"
+            assert t_call(mut st, "sqlite3_memory_used", z) == 128u64
+            let _ = t_call(mut st, "sqlite3_hard_heap_limit64", Win64Args.from_host_call(200u64, 0u64, 0u64, 0u64, 0u64))
+            assert t_call(mut st, "sqlite3_malloc", Win64Args.from_host_call(100u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(p2, 0u64, 0u64, 0u64, 0u64))
+            assert t_call(mut st, "sqlite3_memory_used", z) == 0u64
+            assert t_call(mut st, "sqlite3_memory_highwater", Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)) == 128u64
+            assert t_call(mut st, "sqlite3_memory_highwater", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+
+            // alloc_take_string rejects untracked and unterminated buffers, claims once.
+            assert alloc_take_string(mut st, buf).is_err()
+            let p_ok = t_call(mut st, "sqlite3_malloc", Win64Args.from_host_call(4u64, 0u64, 0u64, 0u64, 0u64))
+            t_wr_cstr(p_ok, "abc")
+            assert alloc_take_string(mut st, p_ok).is_ok()
+            assert alloc_take_string(mut st, p_ok).is_err()
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(p_ok, 0u64, 0u64, 0u64, 0u64))
+            let p_bad = t_call(mut st, "sqlite3_malloc", Win64Args.from_host_call(3u64, 0u64, 0u64, 0u64, 0u64))
+            let xyz: [u8; 3] = ['x', 'y', 'z']
+            t_wr_bytes(p_bad, xyz)
+            assert alloc_take_string(mut st, p_bad).is_err()
+            assert st.tracked_alloc_count() == 0u64
+        }
+    }
+}
+
+test "winsqlite3 string helpers printf varargs and win32 codecs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let .Ok(st) = try new() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+
+        provide { Winsqlite3Host.Unavailable } {
+            let s1 = buf
+            let s2 = buf + 256u64
+            let s3 = buf + 512u64
+            t_wr_cstr(s1, "HelloWorld")
+            t_wr_cstr(s2, "helloworld")
+            t_wr_cstr(s3, "helloXYZ")
+            assert t_call_i32(mut st, "sqlite3_stricmp", Win64Args.from_host_call(s1, s2, 0u64, 0u64, 0u64)) == 0i32
+            assert t_call_i32(mut st, "sqlite3_stricmp", Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == 0i32
+            assert t_call_i32(mut st, "sqlite3_stricmp", Win64Args.from_host_call(0u64, s1, 0u64, 0u64, 0u64)) < 0i32
+            assert t_call_i32(mut st, "sqlite3_strnicmp", Win64Args.from_host_call(s1, s3, 5u64, 0u64, 0u64)) == 0i32
+            assert t_call_i32(mut st, "sqlite3_strnicmp", Win64Args.from_host_call(s1, s3, 6u64, 0u64, 0u64)) < 0i32
+
+            t_wr_cstr(s1, "foo*[0-9]?bar")
+            t_wr_cstr(s2, "foo__7Xbar")
+            assert t_call_i32(mut st, "sqlite3_strglob", Win64Args.from_host_call(s1, s2, 0u64, 0u64, 0u64)) == 0i32
+            t_wr_cstr(s1, "[^a-c]")
+            t_wr_cstr(s2, "b")
+            assert t_call_i32(mut st, "sqlite3_strglob", Win64Args.from_host_call(s1, s2, 0u64, 0u64, 0u64)) != 0i32
+
+            t_wr_cstr(s1, "100\\%_OK%")
+            t_wr_cstr(s2, "100%!ok!!!")
+            assert t_call_i32(mut st, "sqlite3_strlike", Win64Args.from_host_call(s1, s2, 92u64, 0u64, 0u64)) == 0i32
+
+            // sqlite3_mprintf with >4 args (Win64 stack slots) + %q / %Q / %w / %z / %n / %f / %lld.
+            let fmt = buf + 1024u64
+            let q_in = buf + 1280u64
+            let n_out = buf + 1344u64
+            let rsp = buf + 2048u64
+            t_wr_cstr(fmt, "%d %q %Q %lld %04x %.2f%n")
+            t_wr_cstr(q_in, "it's")
+            let _ = guest_wr_u64(rsp + 0x20u64, 0x0000_0001_0000_0002u64)
+            let _ = guest_wr_u64(rsp + 0x28u64, 0x2Au64)
+            let _ = guest_wr_u64(rsp + 0x30u64, std.f64.to_bits(3.25f64))
+            let _ = guest_wr_u64(rsp + 0x38u64, n_out)
+            let mp = t_call(mut st, "sqlite3_mprintf", Win64Args.from_host_call(fmt, 7u64, q_in, q_in, rsp))
+            assert mp != 0u64
+            let formatted = t_rd_cstr(mp)
+            assert formatted == "7 it''s 'it''s' 4294967298 002a 3.25"
+            assert (guest_rd_i32(n_out) ?? 0i32) == formatted.len().to_i32()
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(mp, 0u64, 0u64, 0u64, 0u64))
+
+            // sqlite3_vsnprintf truncation.
+            let out_buf = buf + 1536u64
+            let va_list = buf + 1600u64
+            t_wr_cstr(fmt, "Q=%Q")
+            let _ = guest_wr_u64(va_list, 0u64)
+            assert t_call(mut st, "sqlite3_vsnprintf", Win64Args.from_host_call(5u64, out_buf, fmt, va_list, 0u64)) == out_buf
+            assert t_rd_cstr(out_buf) == "Q=NU"
+
+            // sqlite3_str_* builder + %z ownership transfer.
+            let sb = t_call(mut st, "sqlite3_str_new", Win64Args.zero())
+            assert sb != 0u64
+            let owned = t_call(mut st, "sqlite3_malloc", Win64Args.from_host_call(4u64, 0u64, 0u64, 0u64, 0u64))
+            t_wr_cstr(owned, "abc")
+            t_wr_cstr(fmt, "[%z]")
+            let _ = t_call(mut st, "sqlite3_str_appendf", Win64Args.from_host_call(sb, fmt, owned, 0u64, 0u64))
+            let _ = t_call(mut st, "sqlite3_str_appendchar", Win64Args.from_host_call(sb, 2u64, 33u64, 0u64, 0u64))
+            assert t_call_i32(mut st, "sqlite3_str_length", Win64Args.from_host_call(sb, 0u64, 0u64, 0u64, 0u64)) == 7i32
+            let sv = t_call(mut st, "sqlite3_str_value", Win64Args.from_host_call(sb, 0u64, 0u64, 0u64, 0u64))
+            assert t_rd_cstr(sv) == "[abc]!!"
+            let fin = t_call(mut st, "sqlite3_str_finish", Win64Args.from_host_call(sb, 0u64, 0u64, 0u64, 0u64))
+            assert t_rd_cstr(fin) == "[abc]!!"
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(fin, 0u64, 0u64, 0u64, 0u64))
+
+            // CP1252 (Euro sign 0x80 <-> U+20AC) & UTF-16LE round-trips + set_directory.
+            let mb = buf + 1700u64
+            let cp_bytes: [u8; 3] = [0x80u8, '5', 0u8]
+            t_wr_bytes(mb, cp_bytes)
+            let u8p = t_call(mut st, "sqlite3_win32_mbcs_to_utf8", Win64Args.from_host_call(mb, 0u64, 0u64, 0u64, 0u64))
+            assert t_rd_cstr(u8p) == "€5"
+            let mb2 = t_call(mut st, "sqlite3_win32_utf8_to_mbcs", Win64Args.from_host_call(u8p, 0u64, 0u64, 0u64, 0u64))
+            assert (guest_rd_u8(mb2) ?? 0u8) == 0x80u8
+            assert (guest_rd_u8(mb2 + 1u64) ?? 0u8) == '5'
+            let wp = t_call(mut st, "sqlite3_win32_utf8_to_unicode", Win64Args.from_host_call(u8p, 0u64, 0u64, 0u64, 0u64))
+            assert t_rd_wstr(wp) == "€5"
+            let u8p2 = t_call(mut st, "sqlite3_win32_unicode_to_utf8", Win64Args.from_host_call(wp, 0u64, 0u64, 0u64, 0u64))
+            assert t_rd_cstr(u8p2) == "€5"
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(u8p, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(mb2, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(wp, 0u64, 0u64, 0u64, 0u64))
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(u8p2, 0u64, 0u64, 0u64, 0u64))
+
+            let dir_va = buf + 1800u64
+            t_wr_wstr(dir_va, r"C:\Temp")
+            assert t_call_i32(mut st, "sqlite3_win32_set_directory", Win64Args.from_host_call(2u64, dir_va, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_win32_set_directory8", Win64Args.from_host_call(9u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_ERROR
+            let dexps = data_exports(st)
+            let tmp_ptr = guest_rd_u64(dexps[2u64].va) ?? 0u64
+            assert tmp_ptr != 0u64
+            assert t_rd_cstr(tmp_ptr) == r"C:\Temp"
+            assert t_call_i32(mut st, "sqlite3_win32_set_directory8", Win64Args.from_host_call(2u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert (guest_rd_u64(dexps[2u64].va) ?? 1u64) == 0u64
+        }
+    }
+}
+
+test "winsqlite3 xmm f64 abi and mock host engine lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let fake_db = buf + 4096u64
+        let fake_stmt = buf + 4128u64
+        let fake_ctx = buf + 4160u64
+        let fake_val = buf + 4192u64
+        let col_txt = buf + 4224u64
+        let col_nm = buf + 4256u64
+        let err_txt = buf + 4288u64
+        t_wr_cstr(col_txt, "v1")
+        t_wr_cstr(col_nm, "c1")
+        t_wr_cstr(err_txt, "mock err")
+
+        let pi_bits = std.f64.to_bits(3.141592653589793f64)
+        let neg_bits = std.f64.to_bits(-42.5f64)
+        let mock = std.sync.Shared.new_mutex(MockState {
+            fake_db_va: fake_db
+            fake_stmt_va: fake_stmt
+            fake_ctx_va: fake_ctx
+            fake_val_va: fake_val
+            col_double_bits: pi_bits
+            val_double_bits: neg_bits
+            exec_col_text_va: col_txt
+            exec_col_name_va: col_nm
+            err_msg_va: err_txt
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+
+        provide { MockSqlHost(move mref) } {
+            let .Ok(st) = try new() else {
+                assert false
+                return
+            }
+            defer st.destroy()
+
+            // XMM f64 ABI: bind_double reads xmm2, result_double reads xmm1, column/value_double return xmm0.
+            let ba = Win64Args.from_regs_xmm(fake_stmt, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, pi_bits, 0u64)
+            assert t_call_i32(mut st, "sqlite3_bind_double", ba) == SQLITE_OK
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_bind_double_bits } == pi_bits
+
+            let ra = Win64Args.from_regs_xmm(fake_ctx, 0u64, 0u64, 0u64, 0u64, 0u64, neg_bits, 0u64, 0u64)
+            let _ = t_call(mut st, "sqlite3_result_double", ra)
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_result_double_bits } == neg_bits
+
+            let cd = t_call_raw(mut st, "sqlite3_column_double", Win64Args.from_host_call(fake_stmt, 0u64, 0u64, 0u64, 0u64))
+            assert cd.returns_xmm0 && cd.xmm0 == pi_bits
+            let vd = t_call_raw(mut st, "sqlite3_value_double", Win64Args.from_host_call(fake_val, 0u64, 0u64, 0u64, 0u64))
+            assert vd.returns_xmm0 && vd.xmm0 == neg_bits
+
+            // Context dispatch round-trip for column_double.
+            let ctx = win32_abi_core.Context.zeroed()
+            let cd_tok = export_token(export_id_by_name("sqlite3_column_double") ?? 0u32) ?? 0u64
+            assert dispatch_context_with_host(mut st, cd_tok, mut ctx)
+            assert ctx.xmm(0u64).low == pi_bits
+
+            // Auto-extension + 279-slot sqlite3_api_routines + path translation on open.
+            assert t_call_i32(mut st, "sqlite3_auto_extension", Win64Args.from_host_call(MOCK_EXT_OK, 0u64, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_auto_extension", Win64Args.from_host_call(0x1234u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_MISUSE
+            let path_va = buf
+            let pp_db = buf + 64u64
+            t_wr_cstr(path_va, r"file:///C:/data/save.db?mode=ro")
+            assert t_call_i32(mut st, "sqlite3_open", Win64Args.from_host_call(path_va, pp_db, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert (guest_rd_u64(pp_db) ?? 0u64) == fake_db
+            assert st.connection_count() == 1u64
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_open_path.clone() } == "file:/sandbox/data/save.db?mode=ro"
+            let api_va = std.sync.Shared.with_mutex(mock) { s => s.ext_api_va }
+            assert api_va != 0u64
+            assert (guest_rd_u64(api_va) ?? 0u64) == (export_token(0u32) ?? 1u64)
+            assert (guest_rd_u64(api_va + 63u64 * 8u64) ?? 1u64) == 0u64
+            assert t_call_i32(mut st, "sqlite3_cancel_auto_extension", Win64Args.from_host_call(MOCK_EXT_OK, 0u64, 0u64, 0u64, 0u64)) == 1i32
+            assert t_call_i32(mut st, "sqlite3_cancel_auto_extension", Win64Args.from_host_call(MOCK_EXT_OK, 0u64, 0u64, 0u64, 0u64)) == 0i32
+
+            // Prepare rejects overlapping out pointers & translates tail delta.
+            let sql_va = buf + 128u64
+            let pp_stmt = buf + 192u64
+            let pz_tail = buf + 200u64
+            let rsp = buf + 512u64
+            t_wr_cstr(sql_va, "SELECT 1; SELECT 2;")
+            let _ = guest_wr_u64(rsp + 0x20u64, pp_stmt + 4u64)
+            assert t_call_i32(mut st, "sqlite3_prepare_v2", Win64Args.from_host_call(fake_db, sql_va, 0xFFFF_FFFFu64, pp_stmt, rsp)) == SQLITE_MISUSE
+            std.sync.Shared.with_mutex(mock) { mut s => s.prep_tail_delta = 9u64 }
+            let _ = guest_wr_u64(rsp + 0x20u64, pz_tail)
+            assert t_call_i32(mut st, "sqlite3_prepare_v2", Win64Args.from_host_call(fake_db, sql_va, 0xFFFF_FFFFu64, pp_stmt, rsp)) == SQLITE_OK
+            assert (guest_rd_u64(pp_stmt) ?? 0u64) == fake_stmt
+            assert (guest_rd_u64(pz_tail) ?? 0u64) == sql_va + 9u64
+
+            // sqlite3_exec row callback & abort.
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.prep_tail_delta = 19u64
+                s.exec_rows_left = 3i32
+                s.exec_abort_on = 2u32
+            }
+            let _ = guest_wr_u64(rsp + 0x20u64, buf + 240u64)
+            assert t_call_i32(mut st, "sqlite3_exec", Win64Args.from_host_call(fake_db, sql_va, MOCK_EXEC_CB, 0u64, rsp)) == SQLITE_ABORT
+            assert std.sync.Shared.with_mutex(mock) { s => s.exec_cb_calls } == 2u32
+            let abort_msg = guest_rd_u64(buf + 240u64) ?? 0u64
+            assert t_rd_cstr(abort_msg) == "query aborted"
+            let _ = t_call(mut st, "sqlite3_free", Win64Args.from_host_call(abort_msg, 0u64, 0u64, 0u64, 0u64))
+
+            // values: UTF8_ZT validation, odd-length UTF-16 truncation, custom destructor.
+            let txt_va = buf + 300u64
+            t_wr_cstr(txt_va, "abcd")
+            let _ = guest_wr_u64(rsp + 0x20u64, MOCK_DTOR)
+            let _ = guest_wr_u64(rsp + 0x28u64, SQLITE_UTF8_ZT.to_u64())
+            assert t_call_i32(mut st, "sqlite3_bind_text64", Win64Args.from_host_call(fake_stmt, 1u64, txt_va, 4u64, rsp)) == SQLITE_OK
+            assert std.sync.Shared.with_mutex(mock) { s => s.dtor_calls } == 1u32
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_bind_enc } == SQLITE_UTF8
+            // Missing NUL at byte 2 -> SQLITE_MISUSE (destructor still invoked).
+            assert t_call_i32(mut st, "sqlite3_bind_text64", Win64Args.from_host_call(fake_stmt, 1u64, txt_va, 2u64, rsp)) == SQLITE_MISUSE
+            assert std.sync.Shared.with_mutex(mock) { s => s.dtor_calls } == 2u32
+            // Typed pointer isolation.
+            let ty_va = buf + 320u64
+            let ty_bad = buf + 340u64
+            t_wr_cstr(ty_va, "my.type")
+            t_wr_cstr(ty_bad, "other.type")
+            let _ = guest_wr_u64(rsp + 0x20u64, 0u64)
+            assert t_call_i32(mut st, "sqlite3_bind_pointer", Win64Args.from_host_call(fake_stmt, 1u64, 0xCAFE_1234u64, ty_va, rsp)) == SQLITE_OK
+            assert t_call(mut st, "sqlite3_value_pointer", Win64Args.from_host_call(fake_val, ty_va, 0u64, 0u64, 0u64)) == 0xCAFE_1234u64
+            assert t_call(mut st, "sqlite3_value_pointer", Win64Args.from_host_call(fake_val, ty_bad, 0u64, 0u64, 0u64)) == 0u64
+
+            // Clientdata prefix isolation.
+            let cd_k = buf + 360u64
+            t_wr_cstr(cd_k, "state")
+            assert t_call_i32(mut st, "sqlite3_set_clientdata", Win64Args.from_host_call(fake_db, cd_k, 0x7777u64, 0u64, 0u64)) == SQLITE_OK
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_clientdata_key.clone() } == "\x01__pf_winsqlite3_clientdata:state"
+            assert t_call(mut st, "sqlite3_get_clientdata", Win64Args.from_host_call(fake_db, cd_k, 0u64, 0u64, 0u64)) == 0x7777u64
+
+            // test_control whitelist & GETOPT version gate.
+            assert t_call_i32(mut st, "sqlite3_test_control", Win64Args.from_host_call(22u64, 0u64, 0u64, 0u64, 0u64)) == 1234i32
+            assert t_call_i32(mut st, "sqlite3_test_control", Win64Args.from_host_call(99u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_MISUSE
+            let opt_out = buf + 380u64
+            assert t_call_i32(mut st, "sqlite3_test_control", Win64Args.from_host_call(16u64, fake_db, opt_out, 0u64, 0u64)) == SQLITE_OK
+            assert (guest_rd_i32(opt_out) ?? 0i32) == 0x5Ai32
+            std.sync.Shared.with_mutex(mock) { mut s => s.libver_num = 3_043_002i32 }
+            assert t_call_i32(mut st, "sqlite3_test_control", Win64Args.from_host_call(16u64, fake_db, opt_out, 0u64, 0u64)) == SQLITE_NOTFOUND
+
+            // config / db_config / create_filename.
+            assert t_call_i32(mut st, "sqlite3_config", Win64Args.from_host_call(17u64, 1u64, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_config", Win64Args.from_host_call(999u64, 0u64, 0u64, 0u64, 0u64)) == SQLITE_ERROR
+            assert t_call_i32(mut st, "sqlite3_db_config", Win64Args.from_host_call(fake_db, 1002u64, 1u64, buf + 388u64, 0u64)) == SQLITE_OK
+            assert (guest_rd_i32(buf + 388u64) ?? 0i32) == 1i32
+            let ptab = buf + 400u64
+            let pk = buf + 432u64
+            let pv = buf + 448u64
+            t_wr_cstr(pk, "cache")
+            t_wr_cstr(pv, "shared")
+            let _ = guest_wr_u64(ptab, pk)
+            let _ = guest_wr_u64(ptab + 8u64, pv)
+            let _ = guest_wr_u64(rsp + 0x20u64, ptab)
+            assert t_call(mut st, "sqlite3_create_filename", Win64Args.from_host_call(pk, pk, pk, 1u64, rsp)) != 0u64
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_filename_params } == 2u64
+            assert t_call(mut st, "sqlite3_create_filename", Win64Args.from_host_call(0u64, pk, pk, 0u64, rsp)) == 0u64
+
+            // Hook prev-ptr return & create_function / user_data / log / write_debug.
+            assert t_call(mut st, "sqlite3_commit_hook", Win64Args.from_host_call(fake_db, MOCK_VTAB_FN, 0x1111u64, 0u64, 0u64)) == 0u64
+            assert t_call(mut st, "sqlite3_commit_hook", Win64Args.from_host_call(fake_db, 0u64, 0u64, 0u64, 0u64)) == 0x1111u64
+            let fn_nm = buf + 470u64
+            t_wr_cstr(fn_nm, "my_fn")
+            let _ = guest_wr_u64(rsp + 0x20u64, 0x2222u64)
+            let _ = guest_wr_u64(rsp + 0x28u64, MOCK_VTAB_FN)
+            let _ = guest_wr_u64(rsp + 0x30u64, 0u64)
+            let _ = guest_wr_u64(rsp + 0x38u64, 0u64)
+            assert t_call_i32(mut st, "sqlite3_create_function", Win64Args.from_host_call(fake_db, fn_nm, 1u64, 1u64, rsp)) == SQLITE_OK
+            assert t_call(mut st, "sqlite3_user_data", Win64Args.from_host_call(fake_ctx, 0u64, 0u64, 0u64, 0u64)) == 0x2222u64
+
+            assert t_call_i32(mut st, "sqlite3_close", Win64Args.from_host_call(fake_db, 0u64, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert st.connection_count() == 0u64
+        }
+    }
+}
+
+test "winsqlite3 vfs vtab and rtree validation and callbacks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let fake_db = buf + 4096u64
+        let mock = std.sync.Shared.new_mutex(MockState { fake_db_va: fake_db })
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+
+        provide { MockSqlHost(move mref) } {
+            let .Ok(st) = try new() else {
+                assert false
+                return
+            }
+            defer st.destroy()
+
+            // VFS built-in projection exposes synthetic utility thunks.
+            let def_vfs = t_call(mut st, "sqlite3_vfs_find", Win64Args.zero())
+            assert def_vfs != 0u64
+            assert (guest_rd_u64(def_vfs + VFS_OFF_METHODS + VFS_M_RANDOM * 8u64) ?? 0u64) == VFS_UTIL_RANDOM_VA
+            assert (guest_rd_u64(def_vfs + VFS_OFF_METHODS + VFS_M_TIME64 * 8u64) ?? 0u64) == VFS_UTIL_TIME64_VA
+            let t64_out = buf + 600u64
+            let tr = dispatch_va_with_host(mut st, VFS_UTIL_TIME64_VA, Win64Args.from_host_call(def_vfs, t64_out, 0u64, 0u64, 0u64))
+            assert tr is .Some(_)
+            assert (guest_rd_u64(t64_out) ?? 0u64) == (EPOCH_JULIAN_MS + 1_700_000_000_000i64).cast_unsigned()
+
+            // Register a custom guest VFS as default and verify pNext relink.
+            let cvfs = buf + 1024u64
+            let cname = buf + 1280u64
+            t_wr_cstr(cname, "mem_custom")
+            let _ = guest_wr_i32(cvfs + VFS_OFF_VERSION, 1i32)
+            let _ = guest_wr_i32(cvfs + VFS_OFF_SZ_OS_FILE, 32i32)
+            let _ = guest_wr_i32(cvfs + VFS_OFF_MX_PATHNAME, 256i32)
+            let _ = guest_wr_u64(cvfs + VFS_OFF_NAME, cname)
+            let mand: [u64; 7] = [VFS_M_OPEN, VFS_M_DELETE, VFS_M_ACCESS, VFS_M_FULL_PATH, VFS_M_RANDOM, VFS_M_SLEEP, VFS_M_TIME]
+            for i in 0u64..7u64 {
+                let _ = guest_wr_u64(cvfs + VFS_OFF_METHODS + mand[i] * 8u64, MOCK_VFS_FN)
+            }
+            assert t_call_i32(mut st, "sqlite3_vfs_register", Win64Args.from_host_call(cvfs, 1u64, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert t_call(mut st, "sqlite3_vfs_find", Win64Args.zero()) == cvfs
+            assert (guest_rd_u64(cvfs + VFS_OFF_NEXT) ?? 0u64) == def_vfs
+
+            // Open via custom VFS with open16 triggers PRAGMA UTF-16le and pins VFS against unregister.
+            let wp = buf + 1320u64
+            let pp_db = buf + 1400u64
+            t_wr_wstr(wp, "test.db")
+            assert t_call_i32(mut st, "sqlite3_open16", Win64Args.from_host_call(wp, pp_db, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert std.sync.Shared.with_mutex(mock) { s => s.pragma_utf16_calls } == 1u32
+            assert t_call_i32(mut st, "sqlite3_vfs_unregister", Win64Args.from_host_call(cvfs, 0u64, 0u64, 0u64, 0u64)) == SQLITE_BUSY
+
+            // database_file_object tracks only open bound journals.
+            vfs_bind_journal(mut st, 0xAAAAu64, 0xBBBBu64)
+            assert t_call(mut st, "sqlite3_database_file_object", Win64Args.from_host_call(0xAAAAu64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+            vfs_set_journal_open(mut st, 0xAAAAu64, 0xCCCCu64)
+            assert t_call(mut st, "sqlite3_database_file_object", Win64Args.from_host_call(0xAAAAu64, 0u64, 0u64, 0u64, 0u64)) == 0xBBBBu64
+            vfs_unbind_journal(mut st, 0xAAAAu64)
+            assert t_call(mut st, "sqlite3_database_file_object", Win64Args.from_host_call(0xAAAAu64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+
+            // VTab module registration with shadow slot + callback-scoped helpers.
+            let mod_va = buf + 2048u64
+            let mname = buf + 2300u64
+            t_wr_cstr(mname, "my_vtab")
+            let _ = guest_wr_i32(mod_va, 3i32)
+            let vmand: [u64; 11] = [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64]
+            for i in 0u64..11u64 {
+                let _ = guest_wr_u64(mod_va + 8u64 + vmand[i] * 8u64, MOCK_VTAB_FN)
+            }
+            let _ = guest_wr_u64(mod_va + 8u64 + 22u64 * 8u64, MOCK_SHADOW_FN)
+            assert t_call_i32(mut st, "sqlite3_create_module", Win64Args.from_host_call(fake_db, mname, mod_va, 0u64, 0u64)) == SQLITE_OK
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_vtab_shadow } == 0i32
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_vtab_eponymous }
+
+            // Outside callbacks, declare_vtab / vtab_config fail with SQLITE_MISUSE.
+            assert t_call_i32(mut st, "sqlite3_declare_vtab", Win64Args.from_host_call(fake_db, mname, 0u64, 0u64, 0u64)) == SQLITE_MISUSE
+            let prev_inv = vtab_swap_invocation(mut st, .Constructor(fake_db))
+            assert t_call_i32(mut st, "sqlite3_declare_vtab", Win64Args.from_host_call(fake_db, mname, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_vtab_config", Win64Args.from_host_call(fake_db, 2u64, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_vtab_config", Win64Args.from_host_call(fake_db, 99u64, 0u64, 0u64, 0u64)) == SQLITE_MISUSE
+            let _ = vtab_swap_invocation(mut st, move prev_inv)
+
+            // R*Tree registration succeeds normally and rejects RTREE_INT_ONLY.
+            let rname = buf + 2340u64
+            t_wr_cstr(rname, "circle")
+            assert t_call_i32(mut st, "sqlite3_rtree_geometry_callback", Win64Args.from_host_call(fake_db, rname, MOCK_RTREE_FN, 0u64, 0u64)) == SQLITE_OK
+            std.sync.Shared.with_mutex(mock) { mut s => s.rtree_int_only = true }
+            let rsp = buf + 2400u64
+            let _ = guest_wr_u64(rsp + 0x20u64, MOCK_DTOR)
+            assert t_call_i32(mut st, "sqlite3_rtree_query_callback", Win64Args.from_host_call(fake_db, rname, MOCK_RTREE_FN, 0x5555u64, rsp)) == SQLITE_ERROR
+            assert std.sync.Shared.with_mutex(mock) { s => s.dtor_calls } == 1u32
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_dtor_ptr } == 0x5555u64
+
+            // file_control VFS_POINTER and FILE_POINTER projection.
+            let fc_out = buf + 1440u64
+            std.sync.Shared.with_mutex(mock) { mut s => s.file_ctrl_native_ret = s.bridge_vfs_va }
+            assert t_call_i32(mut st, "sqlite3_file_control", Win64Args.from_host_call(fake_db, 0u64, 27u64, fc_out, 0u64)) == SQLITE_OK
+            assert (guest_rd_u64(fc_out) ?? 0u64) == cvfs
+            vfs_set_file_projection(mut st, 0x0000_0002_0000_C000u64, 0x0000_0000_00AA_BB00u64)
+            std.sync.Shared.with_mutex(mock) { mut s => s.file_ctrl_native_ret = 0x0000_0002_0000_C000u64 }
+            assert t_call_i32(mut st, "sqlite3_file_control", Win64Args.from_host_call(fake_db, 0u64, 7u64, fc_out, 0u64)) == SQLITE_OK
+            assert (guest_rd_u64(fc_out) ?? 0u64) == 0x0000_0000_00AA_BB00u64
+            assert vfs_file_control_allowed(1i32)
+            assert !vfs_file_control_allowed(7i32)
+
+            // Plan & Filter & Update & Column scoped vtab helpers.
+            let p_plan = vtab_swap_invocation(mut st, .Plan { guest_info: 0x1000u64, native_info: 0x2000u64, n_constraint: 2i32 })
+            assert t_call(mut st, "sqlite3_vtab_collation", Win64Args.from_host_call(0x1000u64, 1u64, 0u64, 0u64, 0u64)) == 0x0000_0002_0000_7770u64
+            assert t_call(mut st, "sqlite3_vtab_collation", Win64Args.from_host_call(0x1000u64, 5u64, 0u64, 0u64, 0u64)) == 0u64
+            assert t_call_i32(mut st, "sqlite3_vtab_distinct", Win64Args.from_host_call(0x1000u64, 0u64, 0u64, 0u64, 0u64)) == 3i32
+            assert t_call_i32(mut st, "sqlite3_vtab_in", Win64Args.from_host_call(0x1000u64, 0u64, 1u64, 0u64, 0u64)) == 1i32
+            assert t_call_i32(mut st, "sqlite3_vtab_rhs_value", Win64Args.from_host_call(0x1000u64, 0u64, fc_out, 0u64, 0u64)) == SQLITE_OK
+            assert (guest_rd_u64(fc_out) ?? 0u64) == 0x0000_0002_0000_8880u64
+            let _ = vtab_swap_invocation(mut st, move p_plan)
+
+            let p_flt = vtab_swap_invocation(mut st, .Filter { argv: [0x9000u64] })
+            assert t_call_i32(mut st, "sqlite3_vtab_in_first", Win64Args.from_host_call(0x9000u64, fc_out, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert (guest_rd_u64(fc_out) ?? 0u64) == 0x9008u64
+            assert t_call_i32(mut st, "sqlite3_vtab_in_next", Win64Args.from_host_call(0x9999u64, fc_out, 0u64, 0u64, 0u64)) == SQLITE_ERROR
+            let _ = vtab_swap_invocation(mut st, move p_flt)
+
+            let p_upd = vtab_swap_invocation(mut st, .Update(fake_db))
+            assert t_call_i32(mut st, "sqlite3_vtab_on_conflict", Win64Args.from_host_call(fake_db, 0u64, 0u64, 0u64, 0u64)) == 2i32
+            let _ = vtab_swap_invocation(mut st, move p_upd)
+            assert t_call_i32(mut st, "sqlite3_vtab_on_conflict", Win64Args.from_host_call(fake_db, 0u64, 0u64, 0u64, 0u64)) == SQLITE_MISUSE
+
+            let p_col = vtab_swap_invocation(mut st, .Column(0x8000u64))
+            assert t_call_i32(mut st, "sqlite3_vtab_nochange", Win64Args.from_host_call(0x8000u64, 0u64, 0u64, 0u64, 0u64)) == 1i32
+            let _ = vtab_swap_invocation(mut st, move p_col)
+            assert t_call_i32(mut st, "sqlite3_vtab_nochange", Win64Args.from_host_call(0x8000u64, 0u64, 0u64, 0u64, 0u64)) == 0i32
+
+            // drop_modules with keep list.
+            let klist = buf + 2500u64
+            let _ = guest_wr_u64(klist, mname)
+            let _ = guest_wr_u64(klist + 8u64, 0u64)
+            assert t_call_i32(mut st, "sqlite3_drop_modules", Win64Args.from_host_call(fake_db, klist, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert std.sync.Shared.with_mutex(mock) { s => s.vtab_drop_keep_len } == 1u64
+
+            // Close unpins custom VFS, allowing unregister.
+            assert t_call_i32(mut st, "sqlite3_close", Win64Args.from_host_call(fake_db, 0u64, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert t_call_i32(mut st, "sqlite3_vfs_unregister", Win64Args.from_host_call(cvfs, 0u64, 0u64, 0u64, 0u64)) == SQLITE_OK
+            assert t_call(mut st, "sqlite3_vfs_find", Win64Args.zero()) == def_vfs
+        }
+    }
+}
+
+test "winsqlite3 all 292 exports smoke dispatch with zero args" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try new() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let z = Win64Args.zero()
+        let col_dbl_id = export_id_by_name("sqlite3_column_double") ?? 9999u32
+        let val_dbl_id = export_id_by_name("sqlite3_value_double") ?? 9999u32
+        for i in 0u64..EXPORT_COUNT {
+            let id = i.to_u32()
+            let .Some(res) = dispatch_by_id(mut st, id, z) else {
+                assert false
+                return
+            }
+            let expect_xmm = id == col_dbl_id || id == val_dbl_id
+            assert res.returns_xmm0 == expect_xmm
+        }
+        assert dispatch_by_id(mut st, 292u32, z).is_none()
+        // Free the single allocation sqlite3_mprintf("") creates if any; destroy cleans heap cleanly.
+        assert dispatch_va(mut st, VFS_UTIL_RANDOM_VA, z) is .Some(_)
+        assert dispatch_va(mut st, VFS_UTIL_SLEEP_VA, z) is .Some(_)
+        assert dispatch_va(mut st, VFS_UTIL_TIME_VA, z) is .Some(_)
+        assert dispatch_va(mut st, VFS_UTIL_TIME64_VA, z) is .Some(_)
+    }
+}

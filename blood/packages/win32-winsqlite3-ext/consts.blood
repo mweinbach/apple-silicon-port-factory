@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsqlite3.rs and submodules
+// (adapted from Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec and
+// public-domain SQLite 3.54.1 include/winsqlite/winsqlite3.h / libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+
+/// Dispatch band constants (slot `0x68`, `0xFFFF_4000_6800_0000`, stride `16`),
+/// SQLite3 ABI constants, Win64 structure layout offsets, canonical `errstr`
+/// text, `Win64Args` (with `xmm0..xmm3`), `DispatchResult`, and core errors.
+namespace win32_winsqlite3_ext
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const WINSQLITE3_DLL: str = "winsqlite3.dll"
+
+/// DLL names owned by this slice that must be added to `BUILTIN_DLL_NAMES`.
+/// (`port_manifest.canonical_dll` already aliases `"sqlite3.dll"` to `"winsqlite3.dll"`.)
+pub const NEW_BUILTIN_DLL_NAMES: [str; 1] = ["winsqlite3.dll"]
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_6800_0000, 0xFFFF_4000_6900_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_6800_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x68` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_6900_0000u64
+/// Number of primary `winsqlite3.dll` local `.FnPtr` exports (`0..292`).
+pub const EXPORT_COUNT: u64 = 292u64
+/// Number of global `.DataPtr` exports (`5` RW/RO cells in guest heap).
+pub const DATA_EXPORT_COUNT: u64 = 5u64
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Number of fixed ordinal exports (`winsqlite3.spec` defines `0`).
+pub const ORDINAL_COUNT: u64 = 0u64
+/// Total `winsqlite3.dll` entries owned by this package (`292 + 5 = 297`).
+pub const TOTAL_EXPORT_COUNT: u64 = EXPORT_COUNT + DATA_EXPORT_COUNT
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of the 4 synthetic Win64 thunks projected into built-in `sqlite3_vfs`
+/// copies (`xRandomness`, `xSleep`, `xCurrentTime`, `xCurrentTimeInt64`).
+pub const VFS_UTIL_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+pub const VFS_UTIL_COUNT: u64 = 4u64
+pub const VFS_UTIL_END: u64 = VFS_UTIL_BASE + (VFS_UTIL_COUNT * DISPATCH_STRIDE)
+pub const VFS_UTIL_RANDOM_VA: u64 = VFS_UTIL_BASE
+pub const VFS_UTIL_SLEEP_VA: u64 = VFS_UTIL_BASE + 16u64
+pub const VFS_UTIL_TIME_VA: u64 = VFS_UTIL_BASE + 32u64
+pub const VFS_UTIL_TIME64_VA: u64 = VFS_UTIL_BASE + 48u64
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+/// Default reported SQLite version when no native host overrides it.
+pub const DEFAULT_SQLITE_VERSION: str = "3.43.2"
+pub const DEFAULT_SQLITE_VERSION_NUMBER: i32 = 3_043_002i32
+pub const DEFAULT_SQLITE_SOURCEID: str = "unknown"
+
+/// Private pointer-type namespace isolating guest-to-guest typed pointers from
+/// SQLite's own native pointer values (e.g. R*Tree `MATCH`).
+pub const GUEST_POINTER_TYPE: str = "win64.sqlite3.guest-pointer"
+
+/// Prefix separating guest `sqlite3_set_clientdata` keys from host keys.
+pub const CLIENTDATA_KEY_PREFIX: str = "\x01__pf_winsqlite3_clientdata:"
+
+/// Reserved prefix for private per-open native VFS registrations.
+pub const PRIVATE_VFS_PREFIX: str = "__winsqlite3_local_vfs_"
+
+// Dense 0x00-top-byte internal ID seeds (zero top-byte tag constants).
+priv const NEXT_STR_ID_INIT: u32 = 0x0051_0004u32
+priv const NEXT_CTX_ID_INIT: u32 = 0x0052_0004u32
+priv const NEXT_PTR_ID_INIT: u32 = 0x0053_0004u32
+priv const NEXT_VFS_ID_INIT: u32 = 0x0054_0004u32
+priv const NEXT_VTAB_ID_INIT: u32 = 0x0055_0004u32
+priv const NEXT_RTREE_ID_INIT: u32 = 0x0056_0004u32
+priv const NEXT_CD_ID_INIT: u32 = 0x0057_0004u32
+priv const ID_STRIDE: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// SQLite3 result codes
+// ---------------------------------------------------------------------------
+
+pub const SQLITE_OK: i32 = 0i32
+pub const SQLITE_ERROR: i32 = 1i32
+pub const SQLITE_INTERNAL: i32 = 2i32
+pub const SQLITE_PERM: i32 = 3i32
+pub const SQLITE_ABORT: i32 = 4i32
+pub const SQLITE_BUSY: i32 = 5i32
+pub const SQLITE_LOCKED: i32 = 6i32
+pub const SQLITE_NOMEM: i32 = 7i32
+pub const SQLITE_READONLY: i32 = 8i32
+pub const SQLITE_INTERRUPT: i32 = 9i32
+pub const SQLITE_IOERR: i32 = 10i32
+pub const SQLITE_CORRUPT: i32 = 11i32
+pub const SQLITE_NOTFOUND: i32 = 12i32
+pub const SQLITE_FULL: i32 = 13i32
+pub const SQLITE_CANTOPEN: i32 = 14i32
+pub const SQLITE_PROTOCOL: i32 = 15i32
+pub const SQLITE_EMPTY: i32 = 16i32
+pub const SQLITE_SCHEMA: i32 = 17i32
+pub const SQLITE_TOOBIG: i32 = 18i32
+pub const SQLITE_CONSTRAINT: i32 = 19i32
+pub const SQLITE_MISMATCH: i32 = 20i32
+pub const SQLITE_MISUSE: i32 = 21i32
+pub const SQLITE_NOLFS: i32 = 22i32
+pub const SQLITE_AUTH: i32 = 23i32
+pub const SQLITE_FORMAT: i32 = 24i32
+pub const SQLITE_RANGE: i32 = 25i32
+pub const SQLITE_NOTADB: i32 = 26i32
+pub const SQLITE_NOTICE: i32 = 27i32
+pub const SQLITE_WARNING: i32 = 28i32
+pub const SQLITE_ROW: i32 = 100i32
+pub const SQLITE_DONE: i32 = 101i32
+
+// ---------------------------------------------------------------------------
+// Fundamental datatypes, open flags, destructor sentinels, encodings
+// ---------------------------------------------------------------------------
+
+pub const SQLITE_INTEGER: i32 = 1i32
+pub const SQLITE_FLOAT: i32 = 2i32
+pub const SQLITE_TEXT: i32 = 3i32
+pub const SQLITE_BLOB: i32 = 4i32
+pub const SQLITE_NULL: i32 = 5i32
+
+pub const SQLITE_OPEN_READONLY: i32 = 0x0000_0001i32
+pub const SQLITE_OPEN_READWRITE: i32 = 0x0000_0002i32
+pub const SQLITE_OPEN_CREATE: i32 = 0x0000_0004i32
+pub const SQLITE_OPEN_URI: i32 = 0x0000_0040i32
+pub const SQLITE_OPEN_MEMORY: i32 = 0x0000_0080i32
+pub const SQLITE_OPEN_MAIN_DB: i32 = 0x0000_0100i32
+pub const SQLITE_OPEN_MAIN_JOURNAL: i32 = 0x0000_0800i32
+pub const SQLITE_OPEN_WAL: i32 = 0x0008_0000i32
+pub const SQLITE_OPEN_EXRESCODE: i32 = 0x0200_0000i32
+
+pub const SQLITE_STATIC: u64 = 0u64
+pub const SQLITE_TRANSIENT: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+pub const SQLITE_UTF8: i32 = 1i32
+pub const SQLITE_UTF16LE: i32 = 2i32
+pub const SQLITE_UTF16BE: i32 = 3i32
+pub const SQLITE_UTF16: i32 = 4i32
+pub const SQLITE_UTF8_ZT: i32 = 16i32
+priv const ENC_BLOB: i32 = -1i32
+
+pub const SQLITE_LIMIT_LENGTH: i32 = 0i32
+pub const SQLITE_DESERIALIZE_FREEONCLOSE: u32 = 1u32
+pub const SQLITE_WIN32_DATA_DIRECTORY_TYPE: u32 = 1u32
+pub const SQLITE_WIN32_TEMP_DIRECTORY_TYPE: u32 = 2u32
+
+// ---------------------------------------------------------------------------
+// Configuration, DB-config, test-control, and file-control opcodes
+// ---------------------------------------------------------------------------
+
+pub const SQLITE_CONFIG_SINGLETHREAD: i32 = 1i32
+pub const SQLITE_CONFIG_MULTITHREAD: i32 = 2i32
+pub const SQLITE_CONFIG_SERIALIZED: i32 = 3i32
+pub const SQLITE_CONFIG_MEMSTATUS: i32 = 9i32
+pub const SQLITE_CONFIG_LOOKASIDE: i32 = 13i32
+pub const SQLITE_CONFIG_URI: i32 = 17i32
+pub const SQLITE_CONFIG_COVERING_INDEX_SCAN: i32 = 20i32
+pub const SQLITE_CONFIG_MMAP_SIZE: i32 = 22i32
+pub const SQLITE_CONFIG_STMTJRNL_SPILL: i32 = 26i32
+pub const SQLITE_CONFIG_SMALL_MALLOC: i32 = 27i32
+pub const SQLITE_CONFIG_SORTERREF_SIZE: i32 = 28i32
+pub const SQLITE_CONFIG_MEMDB_MAXSIZE: i32 = 29i32
+
+pub const SQLITE_DBCONFIG_MAINDBNAME: i32 = 1000i32
+pub const SQLITE_DBCONFIG_ENABLE_FKEY: i32 = 1002i32
+pub const SQLITE_DBCONFIG_ENABLE_TRIGGER: i32 = 1003i32
+pub const SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER: i32 = 1004i32
+pub const SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION: i32 = 1005i32
+pub const SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE: i32 = 1006i32
+pub const SQLITE_DBCONFIG_ENABLE_QPSG: i32 = 1007i32
+pub const SQLITE_DBCONFIG_TRIGGER_EQP: i32 = 1008i32
+pub const SQLITE_DBCONFIG_RESET_DATABASE: i32 = 1009i32
+pub const SQLITE_DBCONFIG_DEFENSIVE: i32 = 1010i32
+pub const SQLITE_DBCONFIG_WRITABLE_SCHEMA: i32 = 1011i32
+pub const SQLITE_DBCONFIG_LEGACY_ALTER_TABLE: i32 = 1012i32
+pub const SQLITE_DBCONFIG_DQS_DML: i32 = 1013i32
+pub const SQLITE_DBCONFIG_DQS_DDL: i32 = 1014i32
+pub const SQLITE_DBCONFIG_ENABLE_VIEW: i32 = 1015i32
+pub const SQLITE_DBCONFIG_LEGACY_FILE_FORMAT: i32 = 1016i32
+pub const SQLITE_DBCONFIG_TRUSTED_SCHEMA: i32 = 1017i32
+
+pub const SQLITE_TESTCTRL_ASSERT: i32 = 12i32
+pub const SQLITE_TESTCTRL_ALWAYS: i32 = 13i32
+pub const SQLITE_TESTCTRL_OPTIMIZATIONS: i32 = 15i32
+pub const SQLITE_TESTCTRL_GETOPT: i32 = 16i32
+pub const SQLITE_TESTCTRL_BYTEORDER: i32 = 22i32
+pub const SQLITE_TESTCTRL_ISINIT: i32 = 23i32
+pub const SQLITE_TESTCTRL_SORTER_MMAP: i32 = 24i32
+
+pub const SQLITE_FCNTL_FILE_POINTER: i32 = 7i32
+pub const SQLITE_FCNTL_VFS_POINTER: i32 = 27i32
+pub const SQLITE_FCNTL_JOURNAL_POINTER: i32 = 28i32
+
+pub const SQLITE_VTAB_CONSTRAINT_SUPPORT: i32 = 1i32
+pub const SQLITE_VTAB_INNOCUOUS: i32 = 2i32
+pub const SQLITE_VTAB_DIRECTONLY: i32 = 3i32
+pub const SQLITE_VTAB_USES_ALL_SCHEMAS: i32 = 4i32
+
+// ---------------------------------------------------------------------------
+// Win64 ABI struct sizes and offsets (matching winsqlite3.h on x86_64)
+// ---------------------------------------------------------------------------
+
+pub const VFS_SIZE_V1: u64 = 136u64
+pub const VFS_SIZE_V2: u64 = 144u64
+pub const VFS_SIZE_V3: u64 = 168u64
+pub const VFS_OFF_VERSION: u64 = 0u64
+pub const VFS_OFF_SZ_OS_FILE: u64 = 4u64
+pub const VFS_OFF_MX_PATHNAME: u64 = 8u64
+pub const VFS_OFF_NEXT: u64 = 16u64
+pub const VFS_OFF_NAME: u64 = 24u64
+pub const VFS_OFF_APP_DATA: u64 = 32u64
+pub const VFS_OFF_METHODS: u64 = 40u64
+
+pub const VFS_M_OPEN: u64 = 0u64
+pub const VFS_M_DELETE: u64 = 1u64
+pub const VFS_M_ACCESS: u64 = 2u64
+pub const VFS_M_FULL_PATH: u64 = 3u64
+pub const VFS_M_RANDOM: u64 = 8u64
+pub const VFS_M_SLEEP: u64 = 9u64
+pub const VFS_M_TIME: u64 = 10u64
+pub const VFS_M_LAST_ERROR: u64 = 11u64
+pub const VFS_M_TIME64: u64 = 12u64
+
+pub const IO_METHODS_SIZE: u64 = 152u64
+pub const IO_METHODS_V1_SIZE: u64 = 104u64
+
+pub const VTAB_MODULE_SIZE_V1: u64 = 160u64
+pub const VTAB_MODULE_SIZE_V2: u64 = 184u64
+pub const VTAB_MODULE_SIZE_V3: u64 = 192u64
+pub const VTAB_MODULE_SIZE_V4: u64 = 200u64
+pub const VTAB_MODULE_OFF_METHODS: u64 = 8u64
+pub const VTAB_HEADER_SIZE: u64 = 24u64
+pub const VTAB_HEADER_OFF_REFS: u64 = 8u64
+pub const VTAB_HEADER_OFF_ERROR: u64 = 16u64
+pub const VTAB_SHADOW_SLOTS: u64 = 32u64
+
+pub const INDEX_CONSTRAINT_SIZE: u64 = 12u64
+pub const INDEX_ORDERBY_SIZE: u64 = 8u64
+pub const INDEX_USAGE_SIZE: u64 = 8u64
+pub const INDEX_INFO_SIZE: u64 = 96u64
+pub const INDEX_INFO_OFF_USAGE: u64 = 32u64
+pub const INDEX_INFO_OFF_IDXSTR: u64 = 48u64
+pub const INDEX_INFO_OFF_COST: u64 = 64u64
+pub const INDEX_INFO_OFF_COLUSED: u64 = 88u64
+
+pub const RTREE_QUERY_INFO_SIZE: u64 = 112u64
+pub const RTREE_OFF_COORDS: u64 = 40u64
+pub const RTREE_OFF_ROWID: u64 = 72u64
+pub const RTREE_OFF_WITHIN: u64 = 92u64
+pub const RTREE_OFF_SCORE: u64 = 96u64
+
+/// Canonical English `sqlite3_errstr(code)` message matching SQLite 3.x.
+pub fn sqlite_errstr_text(code: i32) -> str {
+    if code < 0i32 { return "unknown error" }
+    let primary = code & 0xFFi32
+    match primary {
+        0i32 => "not an error"
+        1i32 => "SQL logic error"
+        2i32 => "internal logic error"
+        3i32 => "access permission denied"
+        4i32 => "query aborted"
+        5i32 => "database is locked"
+        6i32 => "database table is locked"
+        7i32 => "out of memory"
+        8i32 => "attempt to write a readonly database"
+        9i32 => "interrupted"
+        10i32 => "disk I/O error"
+        11i32 => "database disk image is malformed"
+        12i32 => "unknown operation"
+        13i32 => "database or disk is full"
+        14i32 => "unable to open database file"
+        15i32 => "locking protocol"
+        16i32 => "unknown error"
+        17i32 => "database schema has changed"
+        18i32 => "string or blob too big"
+        19i32 => "constraint failed"
+        20i32 => "datatype mismatch"
+        21i32 => "bad parameter or other API misuse"
+        22i32 => "large file support is disabled"
+        23i32 => "authorization denied"
+        24i32 => "unknown error"
+        25i32 => "column index out of range"
+        26i32 => "file is not a database"
+        27i32 => "notification message"
+        28i32 => "warning message"
+        100i32 => "another row available"
+        101i32 => "no more rows available"
+        _ => "unknown error"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core errors, registration metadata, Win64Args (w/ XMM), and DispatchResult
+// ---------------------------------------------------------------------------
+
+/// Initialization error for `Winsqlite3ExtState.new()`.
+@derive(Copy, Eq, Show)
+pub enum Winsqlite3Error {
+    OutOfMemory
+}
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_all_exports`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Descriptor for a global `.DataPtr` export backed by `Winsqlite3ExtState`.
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 call registers (`rcx..r9`, `rsp`) plus low 64 IEEE-754 bits of
+/// `xmm0..xmm3` for `f64` parameters (72 B; omits `Copy`).
+///
+/// For `InterpStop.HostCall`, `rsp` points at the 32-byte shadow home area, so
+/// stack argument `k` (`0`-based, i.e. 5th+ parameter) sits at `[rsp + 0x20 + k*8]`.
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+/// Construct a zeroed `Win64Args`.
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+/// Construct `Win64Args` for a raw callee-entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, 8u64) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+/// Construct `Win64Args` with GPRs, `rsp` (`HostCall`), and low 64 bits of `xmm0..xmm3`.
+pub fn Win64Args.from_regs_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context` (`HostCall` `RSP`).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+/// Read stack argument `k` (`0`-based) at `[rsp + 0x20 + k * 8]`.
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return .None }
+    let .Some(k_off) = checked_mul64(k, 8u64) else { return .None }
+    let .Some(disp) = checked_add64(WIN64_HOST_CALL_STACK_OFFSET, k_off) else { return .None }
+    let .Some(addr) = checked_add64(a.rsp, disp) else { return .None }
+    guest_rd_u64(addr)
+}
+
+/// Read the raw 64-bit Win64 integer/pointer argument at 0-based `index`.
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64) ?? 0u64
+    }
+}
+
+/// Read low 8 bits of Win64 argument `index`.
+pub fn Win64Args.u8_arg(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+/// Read low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Read low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32_arg(index).cast_signed()
+}
+
+/// Read Win64 argument `index` as signed `i64`.
+pub fn Win64Args.i64_arg(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+/// Read Win64 positional IEEE-754 `f64` argument `index` (`xmm0..xmm3` for `0..4`).
+pub fn Win64Args.f64_bits(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64) ?? 0u64
+    }
+}
+
+/// Read Win64 positional `f64` argument `index`.
+pub fn Win64Args.f64_arg(a: Win64Args, index: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    std.f64.from_bits(a.f64_bits(index))
+}
+
+/// Win64 dispatch result (24 B): either integer `rax` or IEEE-754 `xmm0`.
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+priv fn ret_void() -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_u64(v: u64) -> DispatchResult {
+    DispatchResult { rax: v, xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_u32(v: u32) -> DispatchResult {
+    DispatchResult { rax: v.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_i32(v: i32) -> DispatchResult {
+    DispatchResult { rax: v.cast_unsigned().to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_i64(v: i64) -> DispatchResult {
+    DispatchResult { rax: v.cast_unsigned(), xmm0: 0u64, returns_xmm0: false }
+}
+
+priv fn ret_f64_bits(bits: u64) -> DispatchResult {
+    DispatchResult { rax: 0u64, xmm0: bits, returns_xmm0: true }
+}

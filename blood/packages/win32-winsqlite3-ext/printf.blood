@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsqlite3.rs (adapted from Wine
+// 12.0-rc2 dlls/winsqlite3/winsqlite3.spec and public-domain SQLite 3.54.1
+// include/winsqlite/winsqlite3.h / libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+
+/// Win64-ABI-safe `sqlite3_mprintf`, `sqlite3_vmprintf`, `sqlite3_snprintf`,
+/// `sqlite3_vsnprintf`, `sqlite3_str_appendf`, `sqlite3_str_vappendf`, and
+/// `sqlite3_log`.
+///
+/// Win64 passes variadic arguments in 8-byte register slots (`rcx..r9`, with
+/// floating-point varargs duplicated into the matching GPR) followed by
+/// contiguous 8-byte stack slots at `[rsp + 0x20 + k*8]`. A Win64 `va_list` is
+/// a guest pointer to consecutive 8-byte slots. Each conversion is decoded one
+/// at a time and either forwarded singly to `Winsqlite3Host.str_append_fmt`
+/// (for host-backed builders) or formatted cleanly in pure Blood (for local
+/// `sqlite3_str` builders).
+namespace win32_winsqlite3_ext
+
+@derive(Eq, Show)
+priv struct PrintSlots {
+    pub is_va_list: bool = false
+    pub va_cursor: u64 = 0u64
+    pub frame: Win64Args = Win64Args {}
+    pub arg_idx: u64 = 0u64
+}
+
+priv fn PrintSlots.from_frame(a: Win64Args, fixed: u64) -> PrintSlots {
+    PrintSlots {
+        is_va_list: false
+        va_cursor: 0u64
+        frame: Win64Args {
+            rcx: a.rcx, rdx: a.rdx, r8: a.r8, r9: a.r9, rsp: a.rsp
+            xmm0: a.xmm0, xmm1: a.xmm1, xmm2: a.xmm2, xmm3: a.xmm3
+        }
+        arg_idx: fixed
+    }
+}
+
+priv fn PrintSlots.from_va_list(va_ptr: u64) -> PrintSlots {
+    PrintSlots {
+        is_va_list: true
+        va_cursor: va_ptr
+        frame: Win64Args {}
+        arg_idx: 0u64
+    }
+}
+
+priv fn PrintSlots.take(mut ps: PrintSlots) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if ps.is_va_list {
+        if ps.va_cursor == 0u64 || !is_accessible(ps.va_cursor, 8u64, false) {
+            return .None
+        }
+        let .Some(val) = guest_rd_u64(ps.va_cursor) else { return .None }
+        let .Some(next) = checked_add64(ps.va_cursor, 8u64) else {
+            ps.va_cursor = 0u64
+            return .Some(val)
+        }
+        ps.va_cursor = next
+        return .Some(val)
+    }
+    let idx = ps.arg_idx
+    ps.arg_idx += 1u64
+    match idx {
+        0u64 => .Some(ps.frame.rcx)
+        1u64 => .Some(ps.frame.rdx)
+        2u64 => .Some(ps.frame.r8)
+        3u64 => .Some(ps.frame.r9)
+        _ => {
+            if ps.frame.rsp == 0u64 { return .None }
+            let .Some(k_off) = checked_mul64(idx - 4u64, 8u64) else { return .None }
+            let .Some(disp) = checked_add64(WIN64_HOST_CALL_STACK_OFFSET, k_off) else { return .None }
+            let .Some(addr) = checked_add64(ps.frame.rsp, disp) else { return .None }
+            if !is_accessible(addr, 8u64, false) { return .None }
+            guest_rd_u64(addr)
+        }
+    }
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct FmtSpec {
+    pub left: bool = false
+    pub plus: bool = false
+    pub space: bool = false
+    pub alt: bool = false
+    pub zero: bool = false
+    pub width: u64 = 0u64
+    pub has_prec: bool = false
+    pub prec: u64 = 0u64
+}
+
+priv fn fmt_uint_radix(val: u64, radix: u64, upper: bool) -> Vec<u8> {
+    if val == 0u64 { return ['0'] }
+    let rev: Vec<u8> = []
+    let x = val
+    while x > 0u64 {
+        let d = (x % radix).to_u8()
+        let ch = if d < 10u8 {
+            '0' + d
+        } else if upper {
+            'A' + (d - 10u8)
+        } else {
+            'a' + (d - 10u8)
+        }
+        rev.push(ch)
+        x /= radix
+    }
+    let out: Vec<u8> = Vec.with_capacity(rev.len())
+    let n = rev.len()
+    for i in 0u64..n {
+        out.push(rev[n - 1u64 - i])
+    }
+    out
+}
+
+priv fn fmt_apply_pad(prefix: [u8], body: [u8], spec: FmtSpec) -> Vec<u8> {
+    let total_core = prefix.len() + body.len()
+    let pad = if spec.width > total_core { spec.width - total_core } else { 0u64 }
+    let out: Vec<u8> = Vec.with_capacity(total_core + pad)
+    if !spec.left && !spec.zero {
+        for _ in 0u64..pad { out.push(' ') }
+    }
+    for i in 0u64..prefix.len() { out.push(prefix[i]) }
+    if !spec.left && spec.zero {
+        for _ in 0u64..pad { out.push('0') }
+    }
+    for i in 0u64..body.len() { out.push(body[i]) }
+    if spec.left {
+        for _ in 0u64..pad { out.push(' ') }
+    }
+    out
+}
+
+priv fn fmt_int_with_prec(prefix: [u8], val: u64, radix: u64, upper: bool, spec: FmtSpec) -> Vec<u8> {
+    let digits = if val == 0u64 && spec.has_prec && spec.prec == 0u64 {
+        []
+    } else {
+        fmt_uint_radix(val, radix, upper)
+    }
+    let body: Vec<u8> = []
+    if spec.has_prec && spec.prec > digits.len() {
+        for _ in 0u64..(spec.prec - digits.len()) { body.push('0') }
+    }
+    for i in 0u64..digits.len() { body.push(digits[i]) }
+    let eff = spec
+    if eff.has_prec { eff.zero = false }
+    fmt_apply_pad(prefix, body.view_of(), eff)
+}
+
+priv fn fmt_signed(val: i64, spec: FmtSpec) -> Vec<u8> {
+    let prefix: Vec<u8> = []
+    let mag: u64 = if val < 0i64 {
+        prefix.push('-')
+        wrap_neg64_u(val)
+    } else {
+        if spec.plus { prefix.push('+') }
+        else if spec.space { prefix.push(' ') }
+        val.cast_unsigned()
+    }
+    fmt_int_with_prec(prefix.view_of(), mag, 10u64, false, spec)
+}
+
+priv fn fmt_unsigned(val: u64, kind: u8, spec: FmtSpec) -> Vec<u8> {
+    let radix: u64 = match kind {
+        'o' => 8u64
+        'x' | 'X' => 16u64
+        _ => 10u64
+    }
+    let upper = kind == 'X'
+    let prefix: Vec<u8> = []
+    if spec.alt && val != 0u64 {
+        if kind == 'o' {
+            prefix.push('0')
+        } else if kind == 'x' {
+            prefix.push('0')
+            prefix.push('x')
+        } else if kind == 'X' {
+            prefix.push('0')
+            prefix.push('X')
+        }
+    }
+    fmt_int_with_prec(prefix.view_of(), val, radix, upper, spec)
+}
+
+priv fn fmt_f64_fixed(mag: f64, prec: u64) -> Vec<u8> {
+    let p = if prec > 15u64 { 15u64 } else { prec }
+    let scale: f64 = 1.0f64
+    for _ in 0u64..p { scale *= 10.0f64 }
+    let int_part = std.f64.floor(mag)
+    let frac = (mag - int_part) * scale + 0.5f64
+    let frac_i = std.f64.floor(frac)
+    if frac_i >= scale {
+        int_part += 1.0f64
+        frac_i -= scale
+    }
+    let int_u = if int_part >= 18446744073709551615.0f64 { std.u64.MAX } else { int_part.to_u64() }
+    let out = fmt_uint_radix(int_u, 10u64, false)
+    if p > 0u64 {
+        out.push('.')
+        let frac_d = fmt_uint_radix(frac_i.to_u64(), 10u64, false)
+        if frac_d.len() < p {
+            for _ in 0u64..(p - frac_d.len()) { out.push('0') }
+        }
+        for i in 0u64..frac_d.len() { out.push(frac_d[i]) }
+    }
+    out
+}
+
+priv fn fmt_f64_sci(mag: f64, prec: u64, upper: bool) -> Vec<u8> {
+    let exp: i32 = 0i32
+    let m = mag
+    if m > 0.0f64 {
+        while m >= 10.0f64 && exp < 400i32 {
+            m /= 10.0f64
+            exp += 1i32
+        }
+        while m < 1.0f64 && exp > -400i32 {
+            m *= 10.0f64
+            exp -= 1i32
+        }
+    }
+    let out = fmt_f64_fixed(m, prec)
+    out.push(if upper { 'E' } else { 'e' })
+    let ae: u64 = if exp < 0i32 {
+        out.push('-')
+        (0i32 - exp).to_u64()
+    } else {
+        out.push('+')
+        exp.to_u64()
+    }
+    if ae < 10u64 { out.push('0') }
+    let ed = fmt_uint_radix(ae, 10u64, false)
+    for i in 0u64..ed.len() { out.push(ed[i]) }
+    out
+}
+
+priv fn fmt_strip_trailing_zeros(mut buf: Vec<u8>) {
+    let has_dot = for i in 0u64..buf.len() {
+        if buf[i] == '.' { break true }
+    } else {
+        false
+    }
+    if !has_dot { return }
+    while !buf.is_empty() && buf[buf.len() - 1u64] == '0' {
+        let _ = (try buf.pop()).is_ok()
+    }
+    if !buf.is_empty() && buf[buf.len() - 1u64] == '.' {
+        let _ = (try buf.pop()).is_ok()
+    }
+}
+
+priv fn fmt_f64(bits: u64, kind: u8, spec: FmtSpec) -> Vec<u8> {
+    let v = std.f64.from_bits(bits)
+    let neg = (bits & std.f64.SIGN) != 0u64
+    let prefix: Vec<u8> = []
+    if neg { prefix.push('-') }
+    else if spec.plus { prefix.push('+') }
+    else if spec.space { prefix.push(' ') }
+    let upper = kind == 'E' || kind == 'G'
+    if std.f64.is_nan(v) {
+        let txt = std.bytes.of_str("NaN")
+        let eff = spec
+        eff.zero = false
+        return fmt_apply_pad([], txt.view_of(), eff)
+    }
+    if std.f64.is_infinite(v) {
+        let txt = std.bytes.of_str("Inf")
+        let eff = spec
+        eff.zero = false
+        return fmt_apply_pad(prefix.view_of(), txt.view_of(), eff)
+    }
+    let mag = std.f64.abs(v)
+    let prec = if spec.has_prec { spec.prec } else { 6u64 }
+    let body = match kind {
+        'f' => fmt_f64_fixed(mag, prec)
+        'e' | 'E' => fmt_f64_sci(mag, prec, upper)
+        _ => {
+            let p = if prec == 0u64 { 1u64 } else { prec }
+            let exp: i32 = 0i32
+            if mag > 0.0f64 {
+                let t = mag
+                while t >= 10.0f64 && exp < 400i32 {
+                    t /= 10.0f64
+                    exp += 1i32
+                }
+                while t < 1.0f64 && exp > -400i32 {
+                    t *= 10.0f64
+                    exp -= 1i32
+                }
+            }
+            if mag != 0.0f64 && (exp < -4i32 || exp >= p.to_i32()) {
+                fmt_f64_sci(mag, p - 1u64, upper)
+            } else {
+                let fp = if exp < 0i32 { p + (0i32 - exp).to_u64() - 1u64 } else if p > exp.to_u64() + 1u64 { p - exp.to_u64() - 1u64 } else { 0u64 }
+                let raw = fmt_f64_fixed(mag, fp)
+                if !spec.alt { fmt_strip_trailing_zeros(mut raw) }
+                raw
+            }
+        }
+    }
+    fmt_apply_pad(prefix.view_of(), body.view_of(), spec)
+}
+
+priv fn fmt_sql_quoted(raw: [u8], quote: u8, wrap: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len() + 2u64)
+    if wrap { out.push(quote) }
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        out.push(b)
+        if b == quote { out.push(quote) }
+    }
+    if wrap { out.push(quote) }
+    out
+}
+
+priv fn fmt_local_conversion(
+    mut st: Winsqlite3ExtState,
+    builder: u64,
+    kind: u8,
+    spec: FmtSpec,
+    longs: u32,
+    raw_arg: u64,
+) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    match kind {
+        's' | 'z' | 'q' | 'Q' | 'w' => {
+            let is_owned = kind == 'z'
+            let body: Vec<u8> = if raw_arg == 0u64 {
+                if kind == 'Q' {
+                    std.bytes.of_str("NULL")
+                } else if kind == 'q' {
+                    std.bytes.of_str("(NULL)")
+                } else {
+                    []
+                }
+            } else {
+                let max_n = if spec.has_prec { spec.prec } else { 16u64 * 1024u64 * 1024u64 }
+                let src = read_cstr_bytes_z(raw_arg, max_n) ?? []
+                if kind == 'q' {
+                    fmt_sql_quoted(src.view_of(), '\'', false)
+                } else if kind == 'Q' {
+                    fmt_sql_quoted(src.view_of(), '\'', true)
+                } else if kind == 'w' {
+                    fmt_sql_quoted(src.view_of(), '"', false)
+                } else {
+                    move src
+                }
+            }
+            if is_owned && raw_arg != 0u64 {
+                sqlite3_free_fn(mut st, raw_arg)
+            }
+            let eff = spec
+            eff.zero = false
+            let padded = fmt_apply_pad([], body.view_of(), eff)
+            local_str_push_slice(mut st, builder, padded.view_of())
+        }
+        'c' => {
+            let cp = (raw_arg & 0xFFFF_FFFFu64).to_u32()
+            let ch_b = std.bytes.Bytes.new()
+            push_utf8_cp(mut ch_b, cp)
+            let count = if spec.has_prec && spec.prec > 0u64 { spec.prec } else { 1u64 }
+            let body: Vec<u8> = []
+            let unit = std.bytes.Bytes.into_vec(move ch_b)
+            for _ in 0u64..count {
+                for i in 0u64..unit.len() { body.push(unit[i]) }
+            }
+            let padded = fmt_apply_pad([], body.view_of(), spec)
+            local_str_push_slice(mut st, builder, padded.view_of())
+        }
+        'p' => {
+            let digits = fmt_uint_radix(raw_arg, 16u64, true)
+            let padded = fmt_apply_pad([], digits.view_of(), spec)
+            local_str_push_slice(mut st, builder, padded.view_of())
+        }
+        'd' | 'i' | 'r' => {
+            let sv: i64 = if longs >= 2u32 {
+                raw_arg.cast_signed()
+            } else {
+                // Windows `long` is 32-bit on Win64.
+                (raw_arg & 0xFFFF_FFFFu64).to_u32().cast_signed().to_i64()
+            }
+            let out = fmt_signed(sv, spec)
+            local_str_push_slice(mut st, builder, out.view_of())
+        }
+        'o' | 'u' | 'x' | 'X' => {
+            let uv: u64 = if longs >= 2u32 { raw_arg } else { raw_arg & 0xFFFF_FFFFu64 }
+            let out = fmt_unsigned(uv, kind, spec)
+            local_str_push_slice(mut st, builder, out.view_of())
+        }
+        'e' | 'E' | 'f' | 'g' | 'G' => {
+            let out = fmt_f64(raw_arg, kind, spec)
+            local_str_push_slice(mut st, builder, out.view_of())
+        }
+        _ => {}
+    }
+}
+
+priv fn append_sqlite_format(
+    mut st: Winsqlite3ExtState,
+    builder: u64,
+    fmt_va: u64,
+    mut slots: PrintSlots,
+) -> bool needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if builder == 0u64 || fmt_va == 0u64 { return false }
+    let .Some(fmt) = read_cstr_bytes_strict(fmt_va, 16u64 * 1024u64 * 1024u64) else {
+        return false
+    }
+    let is_local = st.local_strs.contains(builder)
+    let n = fmt.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && fmt[pos] != '%' { pos += 1u64 }
+        if pos != start {
+            if is_local {
+                let lit = fmt.slice(start, pos)
+                local_str_push_slice(mut st, builder, lit.view_of())
+            } else {
+                let chunk = pos - start
+                if chunk > std.i32.MAX.to_u64() { return false }
+                let _ = Winsqlite3Host.str_append(builder, fmt_va + start, chunk.to_i32())
+            }
+        }
+        if pos == n { break }
+        let pct = pos
+        pos += 1u64
+        if pos == n || fmt[pos] == '%' {
+            if is_local {
+                local_str_push_byte(mut st, builder, '%')
+            } else {
+                let _ = Winsqlite3Host.str_appendchar(builder, 1i32, '%')
+            }
+            if pos < n { pos += 1u64 }
+            continue
+        }
+        let spec = FmtSpec {}
+        while pos < n {
+            let fc = fmt[pos]
+            if fc == '-' {
+                spec.left = true
+                pos += 1u64
+            } else if fc == '+' {
+                spec.plus = true
+                pos += 1u64
+            } else if fc == ' ' {
+                spec.space = true
+                pos += 1u64
+            } else if fc == '#' {
+                spec.alt = true
+                pos += 1u64
+            } else if fc == '0' {
+                spec.zero = true
+                pos += 1u64
+            } else if fc == '!' || fc == ',' {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        let nstars: u32 = 0u32
+        let star0: i32 = 0i32
+        let star1: i32 = 0i32
+        // Width
+        if pos < n && fmt[pos] == '*' {
+            let .Some(w_raw) = slots.take() else { return false }
+            let wi = (w_raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            star0 = wi
+            nstars = 1u32
+            if wi < 0i32 {
+                spec.left = true
+                spec.width = (0i64 - wi.to_i64()).to_u64()
+            } else {
+                spec.width = wi.to_u64()
+            }
+            pos += 1u64
+        } else {
+            let w: u64 = 0u64
+            while pos < n && is_ascii_digit(fmt[pos]) {
+                w = w * 10u64 + (fmt[pos] - '0').to_u64()
+                if w > 1024u64 * 1024u64 { w = 1024u64 * 1024u64 }
+                pos += 1u64
+            }
+            spec.width = w
+        }
+        // Precision
+        if pos < n && fmt[pos] == '.' {
+            pos += 1u64
+            spec.has_prec = true
+            if pos < n && fmt[pos] == '*' {
+                let .Some(p_raw) = slots.take() else { return false }
+                let pi = (p_raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                if nstars == 0u32 {
+                    star0 = pi
+                    nstars = 1u32
+                } else {
+                    star1 = pi
+                    nstars = 2u32
+                }
+                if pi < 0i32 {
+                    spec.has_prec = false
+                    spec.prec = 0u64
+                } else {
+                    spec.prec = pi.to_u64()
+                }
+                pos += 1u64
+            } else {
+                let p: u64 = 0u64
+                while pos < n && is_ascii_digit(fmt[pos]) {
+                    p = p * 10u64 + (fmt[pos] - '0').to_u64()
+                    if p > 1024u64 * 1024u64 { p = 1024u64 * 1024u64 }
+                    pos += 1u64
+                }
+                spec.prec = p
+            }
+        }
+        let longs: u32 = 0u32
+        while longs < 2u32 && pos < n && fmt[pos] == 'l' {
+            longs += 1u32
+            pos += 1u64
+        }
+        if pos >= n { return false }
+        let kind = fmt[pos]
+        pos += 1u64
+        if kind == '%' {
+            if is_local { local_str_push_byte(mut st, builder, '%') }
+            else { let _ = Winsqlite3Host.str_appendchar(builder, 1i32, '%') }
+            continue
+        }
+        if kind == 'n' {
+            let .Some(target) = slots.take() else { return false }
+            if target != 0u64 && is_accessible(target, 4u64, true) {
+                let cur_len = sqlite3_str_length_fn(st, builder)
+                let _ = guest_wr_i32(target, cur_len)
+            }
+            continue
+        }
+        let valid_kind = kind == 's' || kind == 'q' || kind == 'Q' || kind == 'w' || kind == 'z'
+            || kind == 'e' || kind == 'E' || kind == 'f' || kind == 'g' || kind == 'G'
+            || kind == 'c' || kind == 'p' || kind == 'd' || kind == 'i' || kind == 'r'
+            || kind == 'o' || kind == 'u' || kind == 'x' || kind == 'X'
+        if !valid_kind { return false }
+        let .Some(raw_arg) = slots.take() else { return false }
+        if is_local {
+            fmt_local_conversion(mut st, builder, kind, spec, longs, raw_arg)
+        } else {
+            let conv_bytes = fmt.slice(pct, pos)
+            let conv_str = bytes_to_utf8_lossy(conv_bytes.view_of())
+            let harg: HostFmtArg = match kind {
+                's' | 'q' | 'Q' | 'w' | 'p' => .Ptr(raw_arg)
+                'z' => {
+                    alloc_relinquish(mut st, raw_arg)
+                    .OwnedStr(raw_arg)
+                }
+                'e' | 'E' | 'f' | 'g' | 'G' => .DoubleBits(raw_arg)
+                'c' => .Int((raw_arg & 0xFFFF_FFFFu64).to_u32().cast_signed())
+                'd' | 'i' | 'r' => {
+                    if longs == 2u32 { .Int64(raw_arg.cast_signed()) }
+                    else if longs == 1u32 { .Long((raw_arg & 0xFFFF_FFFFu64).to_u32().cast_signed()) }
+                    else { .Int((raw_arg & 0xFFFF_FFFFu64).to_u32().cast_signed()) }
+                }
+                _ => {
+                    if longs == 2u32 { .UInt64(raw_arg) }
+                    else if longs == 1u32 { .ULong((raw_arg & 0xFFFF_FFFFu64).to_u32()) }
+                    else { .UInt((raw_arg & 0xFFFF_FFFFu64).to_u32()) }
+                }
+            }
+            if Winsqlite3Host.str_append_fmt(builder, conv_str, nstars, star0, star1, harg) is .Unavailable {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn sqlite_format_alloc(
+    mut st: Winsqlite3ExtState,
+    fmt_va: u64,
+    move slots: PrintSlots,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let builder = sqlite3_str_new_fn(mut st, 0u64)
+    if builder == 0u64 { return 0u64 }
+    let s = slots
+    let complete = append_sqlite_format(mut st, builder, fmt_va, mut s)
+    let status = sqlite3_str_errcode_fn(st, builder)
+    let result = sqlite3_str_finish_fn(mut st, builder)
+    if !complete || status != SQLITE_OK {
+        sqlite3_free_fn(mut st, result)
+        return 0u64
+    }
+    if result == 0u64 {
+        alloc_sqlite_cstring(mut st, "")
+    } else {
+        result
+    }
+}
+
+priv fn sqlite_format_copy(
+    mut st: Winsqlite3ExtState,
+    n: i32,
+    buf_va: u64,
+    fmt_va: u64,
+    move slots: PrintSlots,
+) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    if n <= 0i32 || buf_va == 0u64 || !is_accessible(buf_va, n.to_u64(), true) {
+        return buf_va
+    }
+    let result = sqlite_format_alloc(mut st, fmt_va, move slots)
+    if result == 0u64 {
+        let _ = guest_wr_u8(buf_va, 0u8)
+        return buf_va
+    }
+    let src = read_cstr_bytes_z(result, 16u64 * 1024u64 * 1024u64) ?? []
+    let cap = n.to_u64() - 1u64
+    let copy_len = if src.len() < cap { src.len() } else { cap }
+    if copy_len > 0u64 {
+        let sub = src.slice(0u64, copy_len)
+        let _ = guest_write_bytes(buf_va, sub.view_of())
+    }
+    let _ = guest_wr_u8(buf_va + copy_len, 0u8)
+    sqlite3_free_fn(mut st, result)
+    buf_va
+}
+
+priv fn sqlite3_vmprintf_fn(mut st: Winsqlite3ExtState, fmt_va: u64, va_list: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    sqlite_format_alloc(mut st, fmt_va, PrintSlots.from_va_list(va_list))
+}
+
+priv fn sqlite3_vsnprintf_fn(mut st: Winsqlite3ExtState, n: i32, buf_va: u64, fmt_va: u64, va_list: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    sqlite_format_copy(mut st, n, buf_va, fmt_va, PrintSlots.from_va_list(va_list))
+}
+
+priv fn sqlite3_str_vappendf_fn(mut st: Winsqlite3ExtState, builder: u64, fmt_va: u64, va_list: u64) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let s = PrintSlots.from_va_list(va_list)
+    let _ = append_sqlite_format(mut st, builder, fmt_va, mut s)
+}
+
+priv fn sqlite3_mprintf_fn(mut st: Winsqlite3ExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    sqlite_format_alloc(mut st, a.rcx, PrintSlots.from_frame(a, 1u64))
+}
+
+priv fn sqlite3_snprintf_fn(mut st: Winsqlite3ExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let n = (a.rcx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    sqlite_format_copy(mut st, n, a.rdx, a.r8, PrintSlots.from_frame(a, 3u64))
+}
+
+priv fn sqlite3_str_appendf_fn(mut st: Winsqlite3ExtState, a: Win64Args) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let s = PrintSlots.from_frame(a, 2u64)
+    let _ = append_sqlite_format(mut st, a.rcx, a.rdx, mut s)
+}
+
+priv fn sqlite3_log_fn(mut st: Winsqlite3ExtState, a: Win64Args) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    let err_code = (a.rcx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let result = sqlite_format_alloc(mut st, a.rdx, PrintSlots.from_frame(a, 2u64))
+    if result != 0u64 {
+        let msg = read_cstr_lossy(result, 16u64 * 1024u64)
+        Winsqlite3Host.log_message(err_code, msg)
+        sqlite3_free_fn(mut st, result)
+    }
+}

@@ -1,0 +1,690 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/winsqlite3.rs and submodules
+// (adapted from Wine 12.0-rc2 dlls/winsqlite3/winsqlite3.spec and
+// public-domain SQLite 3.54.1 include/winsqlite/winsqlite3.h / libs/sqlite3).
+// Copyright 2026 Paul Gofman for CodeWeavers, and the Wine project authors.
+
+/// Decoupled host hook service (`Winsqlite3Host`) and DTOs connecting pure
+/// Blood `win32_winsqlite3_ext` to a future `port-sqlite3` bridge wrapping
+/// `/usr/lib/libsqlite3.dylib` plus `port-runner` memory/callback services.
+///
+/// Defaults to `Winsqlite3Host.Unavailable` (strictly fail-closed; never fakes
+/// success, never marks arbitrary addresses callable, never invokes guest code).
+namespace win32_winsqlite3_ext
+
+@derive(Copy, Eq, Show)
+pub enum HostUnit {
+    Handled
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostI32 {
+    Handled(i32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostI64 {
+    Handled(i64)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostU32 {
+    Handled(u32)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostU64 {
+    Handled(u64)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostPtr {
+    Handled(u64)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostF64Bits {
+    Handled(u64)
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostPairI32 {
+    Handled { pub rc: i32, pub a: i32, pub b: i32 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostPairI64 {
+    Handled { pub rc: i32, pub a: i64, pub b: i64 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostOpenResult {
+    Handled { pub rc: i32, pub db: u64 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostPrepareResult {
+    Handled { pub rc: i32, pub stmt: u64, pub tail: u64 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostGetTableResult {
+    Handled { pub rc: i32, pub result: u64, pub nrow: i32, pub ncol: i32, pub errmsg: u64 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostColMetaResult {
+    Handled {
+        pub rc: i32
+        pub data_type: u64
+        pub coll_seq: u64
+        pub not_null: i32
+        pub primary_key: i32
+        pub autoinc: i32
+    }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostKeywordResult {
+    Handled { pub rc: i32, pub name_va: u64, pub name_len: i32 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostSerializeResult {
+    Handled { pub ptr: u64, pub size: i64 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostPtrOutResult {
+    Handled { pub rc: i32, pub ptr: u64 }
+    Unavailable
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostI32OutResult {
+    Handled { pub rc: i32, pub val: i32 }
+    Unavailable
+}
+
+/// Snapshot of a built-in native `sqlite3_vfs` returned by `Winsqlite3Host.vfs_find`.
+@derive(Eq, Show)
+pub struct HostVfsInfo {
+    pub native_va: u64
+    pub name: str
+    pub file_size: i32
+    pub max_path: i32
+}
+
+/// Per-connection single-slot hook selector.
+@derive(Copy, Eq, Hash, Show)
+pub enum HostHookKind {
+    Busy
+    Progress
+    Commit
+    Rollback
+    Update
+    Trace
+    TraceV2
+    Profile
+    Authorizer
+    Wal
+    CollationNeeded
+    CollationNeeded16
+}
+
+/// Single-conversion formatted argument marshaled from a Win64 varargs / `va_list` slot.
+@derive(Copy, Eq, Show)
+pub enum HostFmtArg {
+    Int(i32)
+    UInt(u32)
+    Long(i32)
+    ULong(u32)
+    Int64(i64)
+    UInt64(u64)
+    DoubleBits(u64)
+    Ptr(u64)
+    OwnedStr(u64)
+}
+
+/// Zero-argument `() -> i32` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOp0I32 {
+    LibversionNumber
+    Threadsafe
+    Initialize
+    Shutdown
+    OsInit
+    OsEnd
+    KeywordCount
+}
+
+/// Zero-argument `() -> ptr` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOp0Ptr {
+    Libversion
+    Sourceid
+}
+
+/// Zero-argument `() -> i64` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOp0I64 {
+    MemoryUsed
+}
+
+/// Single-pointer `(ptr) -> i32` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrI32 {
+    Close
+    CloseV2
+    Errcode
+    ExtendedErrcode
+    ErrorOffset
+    SystemErrno
+    Step
+    Finalize
+    Reset
+    ClearBindings
+    BindParameterCount
+    ColumnCount
+    DataCount
+    Changes
+    TotalChanges
+    GetAutocommit
+    IsInterrupted
+    Complete
+    Complete16
+    DbReleaseMemory
+    DbCacheflush
+    StmtReadonly
+    StmtBusy
+    StmtIsExplain
+    Expired
+    CompileoptionUsed
+    MutexTry
+    BackupFinish
+    BackupRemaining
+    BackupPagecount
+    BlobClose
+    BlobBytes
+    StrErrcode
+    StrLength
+    AggregateCount
+    ValueType
+    ValueNumericType
+    ValueInt
+    ValueBytes
+    ValueBytes16
+    ValueFromBind
+    ValueNochange
+    ValueEncoding
+    VtabOnConflict
+    VtabNochange
+    VtabDistinct
+}
+
+/// Single-pointer `(ptr) -> i64` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrI64 {
+    Changes64
+    TotalChanges64
+    LastInsertRowid
+    ValueInt64
+}
+
+/// Single-pointer `(ptr) -> ptr` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrPtr {
+    Errmsg
+    Errmsg16
+    DbHandle
+    DbMutex
+    Sql
+    ExpandedSql
+    FilenameDatabase
+    FilenameJournal
+    FilenameWal
+    StrNew
+    StrFinish
+    StrValue
+    ContextDbHandle
+    ValueText
+    ValueText16
+    ValueText16Le
+    ValueText16Be
+    ValueBlob
+    ValueDup
+    RawUserData
+}
+
+/// Single-pointer `(ptr) -> void` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrVoid {
+    Interrupt
+    FreeTable
+    FreeFilename
+    MutexFree
+    MutexEnter
+    MutexLeave
+    StrReset
+    ValueFree
+    ResultNull
+    ResultErrorNomem
+    ResultErrorToobig
+}
+
+/// `(ptr, i32) -> i32` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrI32I32 {
+    ExtendedResultCodes
+    BindNull
+    ColumnType
+    ColumnInt
+    ColumnBytes
+    ColumnBytes16
+    BusyTimeout
+    StmtExplain
+    BackupStep
+    WalAutocheckpoint
+    KeywordCheck
+}
+
+/// `(ptr, i32) -> ptr` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrI32Ptr {
+    BindParameterName
+    ColumnName
+    ColumnName16
+    ColumnDecltype
+    ColumnDecltype16
+    ColumnDatabaseName
+    ColumnDatabaseName16
+    ColumnTableName
+    ColumnTableName16
+    ColumnOriginName
+    ColumnOriginName16
+    ColumnText
+    ColumnText16
+    ColumnBlob
+    ColumnValue
+    DbName
+    UriKey
+    GetAuxdata
+    VtabCollation
+}
+
+/// `(ptr, i32) -> void` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrI32Void {
+    ResultInt
+    ResultZeroblob
+    ResultErrorCode
+    ResultSubtype
+}
+
+/// `(ptr, ptr) -> i32` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrPtrI32 {
+    BindParameterIndex
+    TransferBindings
+    TxnState
+    DbReadonly
+    WalCheckpoint
+    Stricmp
+    Strglob
+}
+
+/// `(ptr, ptr) -> ptr` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrPtrPtr {
+    DbFilename
+    NextStmt
+    UriParameter
+}
+
+/// `(ptr, i32, i32) -> i32` SQLite3 exports.
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrI32I32I32 {
+    BindInt
+    BindZeroblob
+    Limit
+    StmtStatus
+    SetlkTimeout
+}
+
+/// `(ptr, i32, u64) -> i32` SQLite3 exports (also covers `bind_int64` / `bind_zeroblob64`).
+@derive(Copy, Eq, Show)
+pub enum HostOpPtrI32U64I32 {
+    BindInt64
+    BindZeroblob64
+    BindValue
+}
+
+/// Decoupled native-SQLite & runtime host service.
+pub service Winsqlite3Host default Winsqlite3Host.Unavailable {
+    // --- Runtime environment / guest memory / callbacks ---
+
+    /// Optional guest range accessibility check (`write == true` for writes).
+    /// Return `.None` when the host adds no constraint beyond span math.
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool>
+
+    /// True iff `addr` is a registered, executable Win64 guest callable target.
+    fn is_callable(addr: u64) -> bool
+
+    /// Invoke a Win64 callable target with up to 8 integer/pointer arguments.
+    fn call_guest(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+
+    /// Translate a Windows path to a host path for `sqlite3_open*`.
+    fn translate_path(win_path: str) -> Option<str> from {}
+
+    /// Sleep for `ms` milliseconds, returning elapsed ms (or `.Unavailable`).
+    fn sleep_ms(ms: u32) -> HostI32
+
+    /// Sleep for `us` microseconds, returning elapsed us (or `.Unavailable`).
+    fn sleep_us(us: i32) -> HostI32
+
+    /// Current Unix epoch time in milliseconds (for built-in VFS `xCurrentTime*`).
+    fn unix_epoch_ms() -> Option<i64>
+
+    /// Emit a formatted `sqlite3_log` message (no-op in `.Unavailable`).
+    fn log_message(err_code: i32, msg: str)
+
+    /// Emit a `sqlite3_win32_write_debug` message (no-op in `.Unavailable`).
+    fn write_debug(msg: str)
+
+    /// Notify host when `sqlite3_win32_set_directory*` swaps data (1) or temp (2) dir.
+    fn set_directory(dir_type: u32, path_va: u64)
+
+    // --- Grouped native SQLite3 calls ---
+
+    fn op0_i32(op: HostOp0I32) -> HostI32
+    fn op0_ptr(op: HostOp0Ptr) -> HostPtr
+    fn op0_i64(op: HostOp0I64) -> HostI64
+    fn thread_cleanup() -> HostUnit
+    fn enable_shared_cache(enable: i32) -> HostI32
+    fn errstr(code: i32) -> HostPtr
+    fn compileoption_get(n: i32) -> HostPtr
+    fn mutex_alloc(id: i32) -> HostPtr
+    fn release_memory(n: i32) -> HostI32
+    fn memory_highwater(reset_flag: i32) -> HostI64
+    fn soft_heap_limit(n: i32) -> HostUnit
+    fn soft_heap_limit64(n: i64) -> HostI64
+    fn hard_heap_limit64(n: i64) -> HostI64
+    fn randomness(n: i32, dst_va: u64) -> HostUnit
+
+    fn op_ptr_i32(op: HostOpPtrI32, p: u64) -> HostI32
+    fn op_ptr_i64(op: HostOpPtrI64, p: u64) -> HostI64
+    fn op_ptr_u32_subtype(val: u64) -> HostU32
+    fn op_ptr_ptr(op: HostOpPtrPtr, p: u64) -> HostPtr
+    fn op_ptr_void(op: HostOpPtrVoid, p: u64) -> HostUnit
+    fn op_ptr_i32_i32(op: HostOpPtrI32I32, p: u64, a: i32) -> HostI32
+    fn op_ptr_i32_i64(stmt: u64, col: i32) -> HostI64
+    fn op_ptr_i32_ptr(op: HostOpPtrI32Ptr, p: u64, a: i32) -> HostPtr
+    fn op_ptr_i32_void(op: HostOpPtrI32Void, p: u64, a: i32) -> HostUnit
+    fn op_ptr_i64_void(is_rowid: bool, p: u64, v: i64) -> HostUnit
+    fn op_ptr_ptr_i32(op: HostOpPtrPtrI32, a: u64, b: u64) -> HostI32
+    fn op_ptr_ptr_ptr(op: HostOpPtrPtrPtr, a: u64, b: u64) -> HostPtr
+    fn op_ptr_i32_i32_i32(op: HostOpPtrI32I32I32, p: u64, a: i32, b: i32) -> HostI32
+    fn op_ptr_i32_u64_i32(op: HostOpPtrI32U64I32, p: u64, a: i32, b: u64) -> HostI32
+
+    // --- Allocator ---
+
+    fn malloc64(n: u64, is_64: bool) -> HostPtr
+    fn realloc64(ptr: u64, n: u64, is_64: bool) -> HostPtr
+    fn free_ptr(ptr: u64) -> HostUnit
+    fn msize(ptr: u64) -> HostU64
+
+    // --- Floating-point (IEEE-754 f64 bits; Win64 XMM ABI) ---
+
+    fn bind_double(stmt: u64, idx: i32, val_bits: u64) -> HostI32
+    fn column_double(stmt: u64, col: i32) -> HostF64Bits
+    fn result_double(ctx: u64, val_bits: u64) -> HostUnit
+    fn value_double(val: u64) -> HostF64Bits
+
+    // --- Open, prepare, values, results, tables, metadata ---
+
+    /// `kind`: 0 = open, 1 = open_v2, 2 = open16 (UTF-8 path already translated).
+    fn open(kind: u32, path_utf8: str, flags: i32, vfs_name: Option<str>) -> HostOpenResult
+    /// `version`: 1, 2, or 3; `is_utf16`: true for `prepare16*`.
+    fn prepare(
+        db: u64,
+        version: u32,
+        is_utf16: bool,
+        sql_va: u64,
+        n_byte: i32,
+        prep_flags: u32,
+    ) -> HostPrepareResult
+    fn bind_bytes(
+        stmt: u64,
+        idx: i32,
+        data_va: u64,
+        n_byte: i32,
+        encoding: i32,
+        is_static: bool,
+    ) -> HostI32
+    fn result_bytes(
+        ctx: u64,
+        data_va: u64,
+        n_byte: i32,
+        encoding: i32,
+        is_static: bool,
+    ) -> HostUnit
+    fn result_error(ctx: u64, data_va: u64, n_byte: i32, is_utf16: bool) -> HostUnit
+    fn result_value(ctx: u64, val: u64) -> HostUnit
+    fn result_zeroblob64(ctx: u64, n: u64) -> HostI32
+    fn aggregate_context(ctx: u64, n_bytes: i32) -> HostPtr
+    fn set_auxdata(ctx: u64, n: i32, data_va: u64) -> HostUnit
+    fn set_errmsg(db: u64, code: i32, msg_va: u64) -> HostI32
+    fn get_table(db: u64, sql_va: u64, want_err: bool) -> HostGetTableResult
+    fn table_column_metadata(db: u64, db_name: u64, table_name: u64, col_name: u64) -> HostColMetaResult
+    fn keyword_name(index: i32) -> HostKeywordResult
+    fn strnicmp(a: u64, b: u64, n: i32) -> HostI32
+    fn strlike(pattern: u64, text: u64, esc: u32) -> HostI32
+    fn uri_boolean(filename: u64, param: u64, b_default: i32) -> HostI32
+    fn uri_int64(filename: u64, param: u64, b_default: i64) -> HostI64
+    fn create_filename(db_va: u64, journal_va: u64, wal_va: u64, params: [u64]) -> HostPtr
+
+    // --- String builder (host-owned `sqlite3_str*`) ---
+
+    fn str_append(s: u64, z_va: u64, n: i32) -> HostUnit
+    fn str_appendall(s: u64, z_va: u64) -> HostUnit
+    fn str_appendchar(s: u64, n: i32, ch: u8) -> HostUnit
+    fn str_append_fmt(
+        s: u64,
+        spec: str,
+        nstars: u32,
+        star0: i32,
+        star1: i32,
+        arg: HostFmtArg,
+    ) -> HostUnit
+
+    // --- Status, config, test_control, backup, blob, WAL, serialize, file_control ---
+
+    fn status32(is_db: bool, db: u64, op: i32, reset_flag: i32) -> HostPairI32
+    fn status64(is_db: bool, db: u64, op: i32, reset_flag: i32) -> HostPairI64
+    fn config(op: i32, a1: u64, a2: u64) -> HostI32
+    fn db_config(db: u64, op: i32, a1: u64, want_out: bool) -> HostI32OutResult
+    fn test_control(op: i32, a: u64, b: u64) -> HostI32OutResult
+    fn backup_init(dest_db: u64, dest_name: u64, src_db: u64, src_name: u64) -> HostPtr
+    fn blob_open(db: u64, z_db: u64, z_table: u64, z_col: u64, row: i64, flags: i32) -> HostPtrOutResult
+    fn blob_reopen(blob: u64, row: i64) -> HostI32
+    fn blob_io(is_write: bool, blob: u64, buf_va: u64, n: i32, offset: i32) -> HostI32
+    fn wal_checkpoint_v2(db: u64, z_db: u64, mode: i32) -> HostPairI32
+    fn serialize(db: u64, schema: u64, flags: u32) -> HostSerializeResult
+    fn deserialize(db: u64, schema: u64, data: u64, db_size: i64, sz_buf: i64, flags: u32) -> HostI32
+    fn file_control(db: u64, z_db: u64, op: i32, arg_va: u64) -> HostI32
+    fn file_control_ptr(db: u64, z_db: u64, op: i32) -> HostPtrOutResult
+    fn exec_pragma_utf16le(db: u64) -> HostI32
+
+    // --- Trampoline-backed hooks, typed pointers, clientdata, VFS, VTab, R*Tree ---
+
+    fn bind_guest_pointer(stmt: u64, idx: i32, ptr_id: u64) -> HostI32
+    fn result_guest_pointer(ctx: u64, ptr_id: u64) -> HostUnit
+    fn value_guest_pointer(val: u64) -> HostU64
+    fn set_db_hook(db: u64, kind: HostHookKind, enabled: bool, param: u32, token: u64) -> HostI32
+    fn create_collation(db: u64, name: str, text_rep: i32, token: u64, remove: bool) -> HostI32
+    fn create_function(
+        db: u64,
+        name: str,
+        n_arg: i32,
+        text_rep: i32,
+        token: u64,
+        mask: u32,
+        is_window: bool,
+    ) -> HostI32
+    fn overload_function(db: u64, name_va: u64, n_arg: i32) -> HostI32
+    fn set_autovacuum(db: u64, token: u64, has_cb: bool, clear: bool) -> HostI32
+    fn set_clientdata(db: u64, prefixed_key: str, token: u64, clear: bool) -> HostI32
+    fn get_clientdata(db: u64, prefixed_key: str) -> HostU64
+    fn rtree_register(db: u64, name_va: u64, token: u64) -> HostI32
+    fn vtab_register(db: u64, name_va: u64, token: u64, version: i32, method_mask: u32, eponymous: bool, shadow_slot: i32, remove: bool) -> HostI32
+    fn vtab_drop_modules(db: u64, keep_vas: [u64], drop_all: bool) -> HostI32
+    fn vtab_declare(db: u64, sql_va: u64) -> HostI32
+    fn vtab_config(db: u64, op: i32, value: i32) -> HostI32
+    fn vtab_in(native_info: u64, idx: i32, handle: i32) -> HostI32
+    fn vtab_in_iter(is_first: bool, val: u64) -> HostPtrOutResult
+    fn vtab_rhs_value(native_info: u64, idx: i32) -> HostPtrOutResult
+    fn vfs_find(name: Option<str>) -> Option<HostVfsInfo>
+    fn vfs_register_bridge(bridge_id: u64, private_name: str, file_size: i32, max_path: i32, has_last_err: bool, has_time64: bool) -> HostPtrOutResult
+    fn vfs_unregister_bridge(native_vfs_va: u64) -> HostI32
+}
+
+/// Strictly fail-closed default `Winsqlite3Host` layer.
+pub layer Winsqlite3Host.Unavailable: Winsqlite3Host {
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn is_callable(_addr: u64) -> bool { false }
+    fn call_guest(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> Option<u64> { .None }
+    fn translate_path(_win_path: str) -> Option<str> { .None }
+    fn sleep_ms(_ms: u32) -> HostI32 { .Unavailable }
+    fn sleep_us(_us: i32) -> HostI32 { .Unavailable }
+    fn unix_epoch_ms() -> Option<i64> { .None }
+    fn log_message(_err_code: i32, _msg: str) {}
+    fn write_debug(_msg: str) {}
+    fn set_directory(_dir_type: u32, _path_va: u64) {}
+
+    fn op0_i32(_op: HostOp0I32) -> HostI32 { .Unavailable }
+    fn op0_ptr(_op: HostOp0Ptr) -> HostPtr { .Unavailable }
+    fn op0_i64(_op: HostOp0I64) -> HostI64 { .Unavailable }
+    fn thread_cleanup() -> HostUnit { .Unavailable }
+    fn enable_shared_cache(_enable: i32) -> HostI32 { .Unavailable }
+    fn errstr(_code: i32) -> HostPtr { .Unavailable }
+    fn compileoption_get(_n: i32) -> HostPtr { .Unavailable }
+    fn mutex_alloc(_id: i32) -> HostPtr { .Unavailable }
+    fn release_memory(_n: i32) -> HostI32 { .Unavailable }
+    fn memory_highwater(_reset_flag: i32) -> HostI64 { .Unavailable }
+    fn soft_heap_limit(_n: i32) -> HostUnit { .Unavailable }
+    fn soft_heap_limit64(_n: i64) -> HostI64 { .Unavailable }
+    fn hard_heap_limit64(_n: i64) -> HostI64 { .Unavailable }
+    fn randomness(_n: i32, _dst_va: u64) -> HostUnit { .Unavailable }
+
+    fn op_ptr_i32(_op: HostOpPtrI32, _p: u64) -> HostI32 { .Unavailable }
+    fn op_ptr_i64(_op: HostOpPtrI64, _p: u64) -> HostI64 { .Unavailable }
+    fn op_ptr_u32_subtype(_val: u64) -> HostU32 { .Unavailable }
+    fn op_ptr_ptr(_op: HostOpPtrPtr, _p: u64) -> HostPtr { .Unavailable }
+    fn op_ptr_void(_op: HostOpPtrVoid, _p: u64) -> HostUnit { .Unavailable }
+    fn op_ptr_i32_i32(_op: HostOpPtrI32I32, _p: u64, _a: i32) -> HostI32 { .Unavailable }
+    fn op_ptr_i32_i64(_stmt: u64, _col: i32) -> HostI64 { .Unavailable }
+    fn op_ptr_i32_ptr(_op: HostOpPtrI32Ptr, _p: u64, _a: i32) -> HostPtr { .Unavailable }
+    fn op_ptr_i32_void(_op: HostOpPtrI32Void, _p: u64, _a: i32) -> HostUnit { .Unavailable }
+    fn op_ptr_i64_void(_is_rowid: bool, _p: u64, _v: i64) -> HostUnit { .Unavailable }
+    fn op_ptr_ptr_i32(_op: HostOpPtrPtrI32, _a: u64, _b: u64) -> HostI32 { .Unavailable }
+    fn op_ptr_ptr_ptr(_op: HostOpPtrPtrPtr, _a: u64, _b: u64) -> HostPtr { .Unavailable }
+    fn op_ptr_i32_i32_i32(_op: HostOpPtrI32I32I32, _p: u64, _a: i32, _b: i32) -> HostI32 { .Unavailable }
+    fn op_ptr_i32_u64_i32(_op: HostOpPtrI32U64I32, _p: u64, _a: i32, _b: u64) -> HostI32 { .Unavailable }
+
+    fn malloc64(_n: u64, _is_64: bool) -> HostPtr { .Unavailable }
+    fn realloc64(_ptr: u64, _n: u64, _is_64: bool) -> HostPtr { .Unavailable }
+    fn free_ptr(_ptr: u64) -> HostUnit { .Unavailable }
+    fn msize(_ptr: u64) -> HostU64 { .Unavailable }
+
+    fn bind_double(_stmt: u64, _idx: i32, _val_bits: u64) -> HostI32 { .Unavailable }
+    fn column_double(_stmt: u64, _col: i32) -> HostF64Bits { .Unavailable }
+    fn result_double(_ctx: u64, _val_bits: u64) -> HostUnit { .Unavailable }
+    fn value_double(_val: u64) -> HostF64Bits { .Unavailable }
+
+    fn open(_kind: u32, _path_utf8: str, _flags: i32, _vfs_name: Option<str>) -> HostOpenResult { .Unavailable }
+    fn prepare(_db: u64, _v: u32, _u16: bool, _sql: u64, _n: i32, _fl: u32) -> HostPrepareResult { .Unavailable }
+    fn bind_bytes(_stmt: u64, _idx: i32, _data: u64, _n: i32, _enc: i32, _st: bool) -> HostI32 { .Unavailable }
+    fn result_bytes(_ctx: u64, _data: u64, _n: i32, _enc: i32, _st: bool) -> HostUnit { .Unavailable }
+    fn result_error(_ctx: u64, _data: u64, _n: i32, _u16: bool) -> HostUnit { .Unavailable }
+    fn result_value(_ctx: u64, _val: u64) -> HostUnit { .Unavailable }
+    fn result_zeroblob64(_ctx: u64, _n: u64) -> HostI32 { .Unavailable }
+    fn aggregate_context(_ctx: u64, _n_bytes: i32) -> HostPtr { .Unavailable }
+    fn set_auxdata(_ctx: u64, _n: i32, _data_va: u64) -> HostUnit { .Unavailable }
+    fn set_errmsg(_db: u64, _code: i32, _msg_va: u64) -> HostI32 { .Unavailable }
+    fn get_table(_db: u64, _sql_va: u64, _want_err: bool) -> HostGetTableResult { .Unavailable }
+    fn table_column_metadata(_db: u64, _dn: u64, _tn: u64, _cn: u64) -> HostColMetaResult { .Unavailable }
+    fn keyword_name(_index: i32) -> HostKeywordResult { .Unavailable }
+    fn strnicmp(_a: u64, _b: u64, _n: i32) -> HostI32 { .Unavailable }
+    fn strlike(_pattern: u64, _text: u64, _esc: u32) -> HostI32 { .Unavailable }
+    fn uri_boolean(_filename: u64, _param: u64, _b_default: i32) -> HostI32 { .Unavailable }
+    fn uri_int64(_filename: u64, _param: u64, _b_default: i64) -> HostI64 { .Unavailable }
+    fn create_filename(_db: u64, _j: u64, _w: u64, _params: [u64]) -> HostPtr { .Unavailable }
+
+    fn str_append(_s: u64, _z: u64, _n: i32) -> HostUnit { .Unavailable }
+    fn str_appendall(_s: u64, _z: u64) -> HostUnit { .Unavailable }
+    fn str_appendchar(_s: u64, _n: i32, _ch: u8) -> HostUnit { .Unavailable }
+    fn str_append_fmt(_s: u64, _spec: str, _ns: u32, _s0: i32, _s1: i32, _arg: HostFmtArg) -> HostUnit { .Unavailable }
+
+    fn status32(_is_db: bool, _db: u64, _op: i32, _reset: i32) -> HostPairI32 { .Unavailable }
+    fn status64(_is_db: bool, _db: u64, _op: i32, _reset: i32) -> HostPairI64 { .Unavailable }
+    fn config(_op: i32, _a1: u64, _a2: u64) -> HostI32 { .Unavailable }
+    fn db_config(_db: u64, _op: i32, _a1: u64, _want_out: bool) -> HostI32OutResult { .Unavailable }
+    fn test_control(_op: i32, _a: u64, _b: u64) -> HostI32OutResult { .Unavailable }
+    fn backup_init(_dd: u64, _dn: u64, _sd: u64, _sn: u64) -> HostPtr { .Unavailable }
+    fn blob_open(_db: u64, _zd: u64, _zt: u64, _zc: u64, _row: i64, _fl: i32) -> HostPtrOutResult { .Unavailable }
+    fn blob_reopen(_blob: u64, _row: i64) -> HostI32 { .Unavailable }
+    fn blob_io(_is_write: bool, _blob: u64, _buf: u64, _n: i32, _off: i32) -> HostI32 { .Unavailable }
+    fn wal_checkpoint_v2(_db: u64, _zd: u64, _mode: i32) -> HostPairI32 { .Unavailable }
+    fn serialize(_db: u64, _schema: u64, _flags: u32) -> HostSerializeResult { .Unavailable }
+    fn deserialize(_db: u64, _schema: u64, _data: u64, _ds: i64, _sb: i64, _fl: u32) -> HostI32 { .Unavailable }
+    fn file_control(_db: u64, _zd: u64, _op: i32, _arg: u64) -> HostI32 { .Unavailable }
+    fn file_control_ptr(_db: u64, _zd: u64, _op: i32) -> HostPtrOutResult { .Unavailable }
+    fn exec_pragma_utf16le(_db: u64) -> HostI32 { .Unavailable }
+
+    fn bind_guest_pointer(_stmt: u64, _idx: i32, _ptr_id: u64) -> HostI32 { .Unavailable }
+    fn result_guest_pointer(_ctx: u64, _ptr_id: u64) -> HostUnit { .Unavailable }
+    fn value_guest_pointer(_val: u64) -> HostU64 { .Unavailable }
+    fn set_db_hook(_db: u64, _kind: HostHookKind, _en: bool, _param: u32, _tok: u64) -> HostI32 { .Unavailable }
+    fn create_collation(_db: u64, _name: str, _rep: i32, _tok: u64, _rm: bool) -> HostI32 { .Unavailable }
+    fn create_function(_db: u64, _name: str, _na: i32, _rep: i32, _tok: u64, _mask: u32, _win: bool) -> HostI32 { .Unavailable }
+    fn overload_function(_db: u64, _name: u64, _na: i32) -> HostI32 { .Unavailable }
+    fn set_autovacuum(_db: u64, _tok: u64, _cb: bool, _clr: bool) -> HostI32 { .Unavailable }
+    fn set_clientdata(_db: u64, _key: str, _tok: u64, _clr: bool) -> HostI32 { .Unavailable }
+    fn get_clientdata(_db: u64, _key: str) -> HostU64 { .Unavailable }
+    fn rtree_register(_db: u64, _name: u64, _tok: u64) -> HostI32 { .Unavailable }
+    fn vtab_register(_db: u64, _name: u64, _tok: u64, _v: i32, _mask: u32, _ep: bool, _sh: i32, _rm: bool) -> HostI32 { .Unavailable }
+    fn vtab_drop_modules(_db: u64, _keep: [u64], _all: bool) -> HostI32 { .Unavailable }
+    fn vtab_declare(_db: u64, _sql: u64) -> HostI32 { .Unavailable }
+    fn vtab_config(_db: u64, _op: i32, _val: i32) -> HostI32 { .Unavailable }
+    fn vtab_in(_info: u64, _idx: i32, _handle: i32) -> HostI32 { .Unavailable }
+    fn vtab_in_iter(_first: bool, _val: u64) -> HostPtrOutResult { .Unavailable }
+    fn vtab_rhs_value(_info: u64, _idx: i32) -> HostPtrOutResult { .Unavailable }
+    fn vfs_find(_name: Option<str>) -> Option<HostVfsInfo> { .None }
+    fn vfs_register_bridge(_id: u64, _name: str, _fs: i32, _mp: i32, _le: bool, _t64: bool) -> HostPtrOutResult { .Unavailable }
+    fn vfs_unregister_bridge(_va: u64) -> HostI32 { .Unavailable }
+}
