@@ -1,0 +1,1082 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/{errno,process,runtime,locale}.rs and
+// Wine 12.0-rc2 dlls/msvcrt/{errno,process}.c.
+// Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen, 1997, 2000 Uwe Bonnes,
+// 2000 Jon Griffiths, 2007 Hans Leidekker.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core state (`UcrtSysState`), synthetic dispatch band constants, decoupled
+/// `UcrtSysHost` service contract, dispatch result envelope, `DataPtr` export
+/// descriptor (`__dcrt_initial_narrow_environment`), and unaligned-safe guest
+/// memory helpers for `win32_ucrt_sys`.
+namespace win32_ucrt_sys
+
+/// Package ABI contract version for `win32_ucrt_sys`.
+pub const ABI_VERSION: u32 = 1
+
+/// Canonical lowercase DLL name registered into `win32_abi_core.DllRegistry`.
+pub const UCRTBASE_DLL: str = "ucrtbase.dll"
+
+/// Default synthetic `FnPtr` dispatch base (`"UCS"` in bits `47..24`, inside
+/// `[0xFFFF_4000_0000_0000, 0xFFFF_5900_0000_0000)`, unique top 40 bits).
+pub const DISPATCH_BASE: u64 = 0xFFFF_5543_5300_0000u64
+/// Byte stride between adjacent default dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Number of primary `FnPtr` exports registered by `register_exports`.
+pub const EXPORT_COUNT: u64 = 561u64
+/// Exclusive upper bound of the default synthetic dispatch band.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Number of `DataPtr` exports (`__dcrt_initial_narrow_environment`).
+pub const DATA_EXPORT_COUNT: u64 = 1u64
+
+// ---------------------------------------------------------------------------
+// MSVC / UCRT `<errno.h>` constants (Windows numbering)
+// ---------------------------------------------------------------------------
+
+pub const EPERM: i32 = 1
+pub const ENOENT: i32 = 2
+pub const ESRCH: i32 = 3
+pub const EINTR: i32 = 4
+pub const EIO: i32 = 5
+pub const ENXIO: i32 = 6
+pub const E2BIG: i32 = 7
+pub const ENOEXEC: i32 = 8
+pub const EBADF: i32 = 9
+pub const ECHILD: i32 = 10
+pub const EAGAIN: i32 = 11
+pub const ENOMEM: i32 = 12
+pub const EACCES: i32 = 13
+pub const EFAULT: i32 = 14
+pub const EBUSY: i32 = 16
+pub const EEXIST: i32 = 17
+pub const EXDEV: i32 = 18
+pub const ENODEV: i32 = 19
+pub const ENOTDIR: i32 = 20
+pub const EISDIR: i32 = 21
+pub const EINVAL: i32 = 22
+pub const ENFILE: i32 = 23
+pub const EMFILE: i32 = 24
+pub const ENOTTY: i32 = 25
+pub const EFBIG: i32 = 27
+pub const ENOSPC: i32 = 28
+pub const ESPIPE: i32 = 29
+pub const EROFS: i32 = 30
+pub const EMLINK: i32 = 31
+pub const EPIPE: i32 = 32
+pub const EDOM: i32 = 33
+pub const ERANGE: i32 = 34
+pub const EDEADLK: i32 = 36
+pub const ENAMETOOLONG: i32 = 38
+pub const ENOLCK: i32 = 39
+pub const ENOSYS: i32 = 40
+pub const ENOTEMPTY: i32 = 41
+pub const EILSEQ: i32 = 42
+pub const STRUNCATE: i32 = 80
+pub const EOVERFLOW: i32 = 132
+
+// Win32 error codes not exported by `win32_abi_core`.
+pub const WIN32_ERR_INVALID_DRIVE: u32 = 15u32
+pub const WIN32_ERR_FILENAME_EXCED_RANGE: u32 = 206u32
+pub const WIN32_ERR_NOACCESS: u32 = 998u32
+pub const WIN32_ERR_NO_UNICODE_TRANSLATION: u32 = 1113u32
+pub const WIN32_ERR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+
+// Win32 file attributes.
+pub const FILE_ATTR_READONLY: u32 = 0x0000_0001u32
+pub const FILE_ATTR_DIRECTORY: u32 = 0x0000_0010u32
+pub const FILE_ATTR_NORMAL: u32 = 0x0000_0080u32
+
+// MSVC exception codes & status codes.
+pub const CXX_EXCEPTION_CODE: u32 = 0xE06D_7363u32
+pub const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409u32
+pub const STATUS_INVALID_CRUNTIME_PARAMETER: u32 = 0xC000_0417u32
+pub const FLT_DIVIDE_BY_ZERO: u32 = 0xC000_008Eu32
+pub const FLT_INEXACT_RESULT: u32 = 0xC000_008Fu32
+pub const FLT_INVALID_OPERATION: u32 = 0xC000_0090u32
+pub const FLT_OVERFLOW: u32 = 0xC000_0091u32
+pub const FLT_UNDERFLOW: u32 = 0xC000_0093u32
+
+// MSVC ctype masks.
+pub const CT_UPPER: u16 = 0x0001u16
+pub const CT_LOWER: u16 = 0x0002u16
+pub const CT_DIGIT: u16 = 0x0004u16
+pub const CT_SPACE: u16 = 0x0008u16
+pub const CT_PUNCT: u16 = 0x0010u16
+pub const CT_CONTROL: u16 = 0x0020u16
+pub const CT_BLANK: u16 = 0x0040u16
+pub const CT_HEX: u16 = 0x0080u16
+pub const CT_ALPHA: u16 = 0x0100u16 | CT_UPPER | CT_LOWER
+pub const CT_GRAPH: u16 = CT_ALPHA | CT_DIGIT | CT_PUNCT
+pub const CT_PRINT: u16 = CT_GRAPH | CT_BLANK
+
+/// Seconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+pub const EPOCH_DIFF_SECS: i64 = 11_644_473_600i64
+/// Default x86-64 MXCSR (round-to-nearest, all 6 SSE exceptions masked).
+pub const DEFAULT_MXCSR: u32 = 0x1F80u32
+/// Current-thread Win32 pseudo-handle `(HANDLE)-2`.
+pub const CURRENT_THREAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+/// Safety cap for unbounded guest string scans.
+pub const MAX_STR_SCAN: u64 = 1_048_576u64
+
+priv const GUEST_PAGE_SIZE: u64 = 0x1000u64
+priv const ARENA_SLAB_BYTES: u64 = 16u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Errors, data exports, and dispatch result
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `UcrtSysState.new`.
+@derive(Copy, Eq, Show)
+pub enum UcrtSysError {
+    OutOfMemory
+}
+
+/// Errors returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Errors returned by `UcrtSysHost` operations.
+@derive(Copy, Eq, Show)
+pub enum HostError {
+    /// Host capability is intentionally omitted or not wired (maps to `ENOSYS`).
+    Unsupported
+    /// Windows `GetLastError()` code from the underlying VFS/kernel32 layer.
+    Win32 { pub code: u32 }
+    /// Direct Windows CRT `errno` code.
+    Errno { pub code: i32 }
+}
+
+/// Metadata returned by `UcrtSysHost.stat_path` / `stat_fd`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostStat {
+    /// `0` = disk file/dir, `1` = character device, `2` = pipe.
+    pub kind: u8 = 0u8
+    /// Win32 file attributes (for disk entries).
+    pub attrs: u32 = 0u32
+    /// Link count.
+    pub nlink: u16 = 1u16
+    /// Byte size (or available pipe bytes).
+    pub size: i64 = 0i64
+    /// Unix epoch seconds (`-1` if out of range / unset).
+    pub atime_sec: i64 = 0i64
+    pub mtime_sec: i64 = 0i64
+    pub ctime_sec: i64 = 0i64
+}
+
+/// Disk free-space counts returned by `UcrtSysHost.disk_free_space`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostDiskFree {
+    pub total_clusters: u32 = 0u32
+    pub avail_clusters: u32 = 0u32
+    pub sectors_per_cluster: u32 = 0u32
+    pub bytes_per_sector: u32 = 0u32
+}
+
+/// Single directory enumeration entry returned by `UcrtSysHost.find_first` / `find_next`.
+@derive(Eq, Show)
+pub struct HostFindEntry {
+    pub attrs: u32 = 0u32
+    pub create_sec: i64 = -1i64
+    pub access_sec: i64 = -1i64
+    pub write_sec: i64 = -1i64
+    pub size: u64 = 0u64
+    pub name: str = ""
+}
+
+/// Single step returned by `UcrtSysHost.heap_walk`.
+@derive(Copy, Eq, Show)
+pub enum HostWalkResult {
+    Entry { pub ptr: u64, pub size: u64, pub used: i32 }
+    End
+    Unsupported
+    BadBegin
+    BadPtr
+    BadNode
+}
+
+/// Single step returned by `UcrtSysHost.spawn_process`.
+@derive(Copy, Eq, Show)
+pub enum HostSpawnResult {
+    /// `P_WAIT` exit status or `P_NOWAIT`/`P_NOWAITO` child handle or `0` for `P_DETACH`.
+    Value(i64)
+    /// `P_OVERLAY` completed and the caller should exit with `code`.
+    OverlayExit(u32)
+}
+
+/// Wall-clock UTC timestamp `(unix_seconds, subsec_nanos)`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostClock {
+    pub unix_sec: i64 = 0i64
+    pub subsec_nsec: u32 = 0u32
+}
+
+/// Host local-timezone snapshot for a given UTC second.
+@derive(Eq, Show)
+pub struct HostTzInfo {
+    /// Seconds west of UTC (`+18000` for EST, `-3600` for CET).
+    pub west_secs: i32 = 0i32
+    /// `true` if DST is active at the queried instant (or observed in the zone).
+    pub is_dst: bool = false
+    /// Additional DST bias in seconds (typically `-3600`).
+    pub dst_bias: i32 = -3600i32
+    pub std_name: str = "UTC"
+    pub dst_name: str = ""
+}
+
+/// Global data export exposed by `UcrtSysState` (`__dcrt_initial_narrow_environment`).
+@derive(Eq, Show)
+pub struct UcrtSysDataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 dispatch result carrying `CrtCallOutcome`, convenience `rax`, optional
+/// scalar `XMM0` return bits (`double` low 64 bits or zero-extended `float` low
+/// 32 bits), and `preserve_rax` (for `__NLG_Dispatch2` / `__NLG_Return2`).
+@derive(Eq, Show)
+pub struct UcrtSysDispatchResult {
+    pub outcome: win32_crt.CrtCallOutcome
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+    pub preserve_rax: bool = false
+}
+
+pub fn res_outcome(oc: win32_crt.CrtCallOutcome) -> UcrtSysDispatchResult {
+    UcrtSysDispatchResult {
+        outcome: oc
+        rax: oc.to_rax() ?? 0u64
+        xmm0: 0u64
+        returns_xmm0: false
+        preserve_rax: false
+    }
+}
+
+pub fn res_u32(v: u32) -> UcrtSysDispatchResult {
+    UcrtSysDispatchResult {
+        outcome: .Return(v)
+        rax: v.to_u64()
+        xmm0: 0u64
+        returns_xmm0: false
+        preserve_rax: false
+    }
+}
+
+pub fn res_i32(v: i32) -> UcrtSysDispatchResult {
+    res_u32(v.cast_unsigned())
+}
+
+pub fn res_u64(v: u64) -> UcrtSysDispatchResult {
+    UcrtSysDispatchResult {
+        outcome: .Return64(v)
+        rax: v
+        xmm0: 0u64
+        returns_xmm0: false
+        preserve_rax: false
+    }
+}
+
+pub fn res_i64(v: i64) -> UcrtSysDispatchResult {
+    res_u64(v.cast_unsigned())
+}
+
+pub fn res_f64(v: f64) -> UcrtSysDispatchResult {
+    UcrtSysDispatchResult {
+        outcome: .Return64(0u64)
+        rax: 0u64
+        xmm0: v.to_bits()
+        returns_xmm0: true
+        preserve_rax: false
+    }
+}
+
+pub fn res_f32(v: f32) -> UcrtSysDispatchResult {
+    UcrtSysDispatchResult {
+        outcome: .Return64(0u64)
+        rax: 0u64
+        xmm0: v.to_bits().to_u64()
+        returns_xmm0: true
+        preserve_rax: false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoupled `UcrtSysHost` service (honest fail-closed `.Unavailable` default)
+// ---------------------------------------------------------------------------
+
+/// Decoupled host OS hook service for operations not present in `win32_crt`
+/// (wall-clock time, VFS paths/stat/find, process spawn/system, DLL loading,
+/// console input, MXCSR sync, heap introspection, and locale collation).
+///
+/// The default `.Unavailable` layer returns honest `.Unsupported` / `.None` /
+/// fail-closed results and never fakes success.
+pub service UcrtSysHost default UcrtSysHost.Unavailable {
+    // Wall clock & timezone
+    fn now_unix_clock() -> Option<HostClock>
+    fn host_tz_for(unix_sec: i64) -> Option<HostTzInfo>
+    fn set_local_time(year: u16, month: u16, day: u16, hour: u16, min: u16, sec: u16, ms: u16) -> u32
+
+    // Guest CPU / FP / thread / SEH sync
+    fn read_mxcsr() -> Option<u32>
+    fn write_mxcsr(val: u32) -> bool
+    fn fma3_available() -> bool
+    fn thread_id() -> Option<u32>
+    fn abnormal_termination() -> i32
+    fn reset_stack_overflow() -> bool
+
+    // Environment & executable identity
+    fn exe_path() -> Option<str>
+    fn set_env_var(name: str, value: Option<str>)
+    fn os_wide_env_block() -> Option<Vec<u16>>
+
+    // VFS directory, path, attribute, stat, and find operations
+    fn cwd() -> str fails { HostError }
+    fn set_cwd(path: str) fails { HostError }
+    fn logical_drives() -> u32 fails { HostError }
+    fn disk_free_space(drive: u32) -> HostDiskFree fails { HostError }
+    fn file_attrs(path: str) -> u32 fails { HostError }
+    fn set_file_attrs(path: str, attrs: u32) fails { HostError }
+    fn create_dir(path: str) fails { HostError }
+    fn remove_dir(path: str) fails { HostError }
+    fn delete_file(path: str) fails { HostError }
+    fn full_path(path: str) -> str fails { HostError }
+    fn stat_path(path: str) -> HostStat fails { HostError }
+    fn stat_fd(fd: i32) -> HostStat fails { HostError }
+    fn find_first(pattern: str) -> (u64, HostFindEntry) fails { HostError }
+    fn find_next(handle: u64) -> HostFindEntry fails { HostError }
+    fn find_close(handle: u64) fails { HostError }
+
+    // Process, DLL, sleep, beep, console
+    fn set_os_error_mode(mode: u32)
+    fn sleep_ms(ms: u32)
+    fn beep(freq: u32, duration_ms: u32)
+    fn load_library(name: str) -> u64 fails { HostError }
+    fn free_library(handle: u64) fails { HostError }
+    fn get_proc_address(handle: u64, name: Option<str>, ordinal: u16) -> u64 fails { HostError }
+    fn wait_child_process(handle: u64) -> u32 fails { HostError }
+    fn spawn_process(mode: i32, file: str, command: str, env_block: Option<Vec<str>>, use_path: bool) -> HostSpawnResult fails { HostError }
+    fn has_command_interpreter() -> bool
+    fn system_command(command: str) -> i32 fails { HostError }
+    fn console_getch() -> i32 fails { HostError }
+    fn console_kbhit() -> i32
+
+    // Heap diagnostics / cross-package aligned heap bridge
+    fn heap_expand(ptr: u64, new_size: u64) -> u64 fails { HostError }
+    fn heap_min() fails { HostError }
+    fn heap_walk(prev_ptr: u64) -> HostWalkResult
+    fn crt_aligned_size(ptr: u64) -> Option<u64>
+    fn crt_aligned_free(ptr: u64) -> bool
+
+    // Non-C locale & codepage NLS bridge
+    fn is_valid_codepage(cp: u32) -> bool
+    fn decode_mb_char(cp: u32, ch: u32) -> Option<u16>
+    fn compare_locale_utf16(bcp47: str, ignore_case: bool, a: [u16], b: [u16]) -> i32 fails { HostError }
+    fn sort_key_utf16(bcp47: str, units: [u16]) -> Vec<u8> fails { HostError }
+    fn flush_all_streams()
+}
+
+/// Honest fail-closed default `UcrtSysHost` when no host layer is wired.
+pub layer UcrtSysHost.Unavailable: UcrtSysHost {
+    fn now_unix_clock() -> Option<HostClock> { .None }
+    fn host_tz_for(_unix_sec: i64) -> Option<HostTzInfo> { .None }
+    fn set_local_time(_y: u16, _mo: u16, _d: u16, _h: u16, _mi: u16, _s: u16, _ms: u16) -> u32 {
+        WIN32_ERR_PRIVILEGE_NOT_HELD
+    }
+
+    fn read_mxcsr() -> Option<u32> { .None }
+    fn write_mxcsr(_val: u32) -> bool { false }
+    fn fma3_available() -> bool { true }
+    fn thread_id() -> Option<u32> { .None }
+    fn abnormal_termination() -> i32 { 0i32 }
+    fn reset_stack_overflow() -> bool { false }
+
+    fn exe_path() -> Option<str> { .None }
+    fn set_env_var(_name: str, _value: Option<str>) {}
+    fn os_wide_env_block() -> Option<Vec<u16>> { .None }
+
+    fn cwd() -> str fails { HostError } { fail .Unsupported }
+    fn set_cwd(_path: str) fails { HostError } { fail .Unsupported }
+    fn logical_drives() -> u32 fails { HostError } { fail .Unsupported }
+    fn disk_free_space(_drive: u32) -> HostDiskFree fails { HostError } { fail .Unsupported }
+    fn file_attrs(_path: str) -> u32 fails { HostError } { fail .Unsupported }
+    fn set_file_attrs(_path: str, _attrs: u32) fails { HostError } { fail .Unsupported }
+    fn create_dir(_path: str) fails { HostError } { fail .Unsupported }
+    fn remove_dir(_path: str) fails { HostError } { fail .Unsupported }
+    fn delete_file(_path: str) fails { HostError } { fail .Unsupported }
+    fn full_path(_path: str) -> str fails { HostError } { fail .Unsupported }
+    fn stat_path(_path: str) -> HostStat fails { HostError } { fail .Unsupported }
+    fn stat_fd(_fd: i32) -> HostStat fails { HostError } { fail .Unsupported }
+    fn find_first(_pattern: str) -> (u64, HostFindEntry) fails { HostError } { fail .Unsupported }
+    fn find_next(_handle: u64) -> HostFindEntry fails { HostError } { fail .Unsupported }
+    fn find_close(_handle: u64) fails { HostError } { fail .Unsupported }
+
+    fn set_os_error_mode(_mode: u32) {}
+    fn sleep_ms(_ms: u32) {}
+    fn beep(_freq: u32, _duration_ms: u32) {}
+    fn load_library(_name: str) -> u64 fails { HostError } {
+        fail .Win32 { code: win32_abi_core.ERROR_MOD_NOT_FOUND }
+    }
+    fn free_library(_handle: u64) fails { HostError } {
+        fail .Win32 { code: win32_abi_core.ERROR_MOD_NOT_FOUND }
+    }
+    fn get_proc_address(_handle: u64, _name: Option<str>, _ordinal: u16) -> u64 fails { HostError } {
+        fail .Win32 { code: win32_abi_core.ERROR_MOD_NOT_FOUND }
+    }
+    fn wait_child_process(_handle: u64) -> u32 fails { HostError } {
+        fail .Win32 { code: win32_abi_core.ERROR_INVALID_HANDLE }
+    }
+    fn spawn_process(_m: i32, _f: str, _c: str, _e: Option<Vec<str>>, _p: bool) -> HostSpawnResult fails { HostError } {
+        fail .Unsupported
+    }
+    fn has_command_interpreter() -> bool { false }
+    fn system_command(_command: str) -> i32 fails { HostError } { fail .Unsupported }
+    fn console_getch() -> i32 fails { HostError } { fail .Unsupported }
+    fn console_kbhit() -> i32 { 0i32 }
+
+    fn heap_expand(_ptr: u64, _new_size: u64) -> u64 fails { HostError } { fail .Unsupported }
+    fn heap_min() fails { HostError } { fail .Unsupported }
+    fn heap_walk(_prev_ptr: u64) -> HostWalkResult { .Unsupported }
+    fn crt_aligned_size(_ptr: u64) -> Option<u64> { .None }
+    fn crt_aligned_free(_ptr: u64) -> bool { false }
+
+    fn is_valid_codepage(_cp: u32) -> bool { false }
+    fn decode_mb_char(_cp: u32, _ch: u32) -> Option<u16> { .None }
+    fn compare_locale_utf16(_bcp47: str, _ic: bool, _a: [u16], _b: [u16]) -> i32 fails { HostError } {
+        fail .Unsupported
+    }
+    fn sort_key_utf16(_bcp47: str, _units: [u16]) -> Vec<u8> fails { HostError } {
+        fail .Unsupported
+    }
+    fn flush_all_streams() {}
+}
+
+// ---------------------------------------------------------------------------
+// Owned `SysArena` and `UcrtSysState`
+// ---------------------------------------------------------------------------
+
+pub struct SysArena {
+    pub slabs: Vec<(u64, u64)>
+    pub cursor: u64
+    pub mapped_bytes: u64
+}
+
+priv fn SysArena.new() -> SysArena {
+    SysArena { slabs: Vec.new(), cursor: 0u64, mapped_bytes: 0u64 }
+}
+
+pub fn SysArena.alloc(
+    mut a: SysArena,
+    bytes: u64,
+    align: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let eff_align = if align < 8u64 { 8u64 } else { align }
+    let need = if bytes == 0u64 { 1u64 } else { bytes }
+    let n = a.slabs.len()
+    if n > 0u64 {
+        let slab = a.slabs[n - 1u64]
+        if align_up64(a.cursor, eff_align) is .Some(off) {
+            if checked_add64(off, need) is .Some(end) && end <= slab.1 {
+                a.cursor = end
+                return .Some(slab.0 + off)
+            }
+        }
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { GUEST_PAGE_SIZE } else { ps }
+    let .Some(padded) = checked_add64(need, eff_align) else { return .None }
+    let want = std.num.max(ARENA_SLAB_BYTES, padded)
+    let .Some(len) = align_up64(want, eff_ps) else { return .None }
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, len, port_guest_mem.PROT_RW, 0i32)
+    if base == 0u64 { return .None }
+    port_guest_mem.GuestMemSys.zero(base, len)
+    a.slabs.push((base, len))
+    a.cursor = need
+    a.mapped_bytes += len
+    .Some(base)
+}
+
+pub fn SysArena.destroy(mut a: SysArena) needs { port_guest_mem.GuestMemSys } {
+    for slab in a.slabs {
+        if slab.0 != 0u64 && slab.1 != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(slab.0, slab.1)
+        }
+    }
+    a.slabs.clear()
+    a.cursor = 0u64
+    a.mapped_bytes = 0u64
+}
+
+/// Tracking record for a live `_aligned_offset_malloc` / `_aligned_recalloc` block.
+@derive(Copy, Eq, Show)
+pub struct AlignedOffsetBlock {
+    pub raw_ptr: u64
+    pub requested_size: u64
+    pub alignment: u64
+    pub offset: u64
+}
+
+/// Reusable guest-memory buffer slot `{ va, cap }`.
+@derive(Copy, Default, Eq, Show)
+pub struct BufSlot {
+    pub va: u64 = 0u64
+    pub cap: u64 = 0u64
+}
+
+/// Per-thread C++ EH / runtime handler state (indexed by OS thread ID).
+@derive(Copy, Default, Eq, Show)
+pub struct CxxThreadState {
+    pub image_base: u64 = 0u64
+    pub throw_image_base: u64 = 0u64
+    pub frame_info_head: u64 = 0u64
+    pub terminate_handler: u64 = 0u64
+    pub unexpected_handler: u64 = 0u64
+    pub se_translator: u64 = 0u64
+    pub xcptinfo_va: u64 = 0u64
+    pub fpecode_va: u64 = 0u64
+}
+
+/// Parsed CRT timezone rule (`tzn[+|-]hh[:mm[:ss]][dzn]`).
+@derive(Copy, Default, Eq, Show)
+pub struct TzRule {
+    pub west_secs: i32 = 0i32
+    pub bias_secs: i32 = -3600i32
+    pub daylight: bool = false
+    pub from_tz_env: bool = false
+}
+
+/// Mutable CRT environment entry with stable narrow and wide guest strings.
+@derive(Eq, Show)
+pub struct SysEnvEntry {
+    pub key_upper: str
+    pub name: str
+    pub value: str
+    pub narrow_va: u64
+    pub wide_va: u64
+    pub narrow_val_va: u64
+    pub wide_val_va: u64
+}
+
+/// Single locale category entry.
+@derive(Eq, Show)
+pub struct LocaleCategory {
+    pub is_c: bool
+    pub bcp47: str
+    pub crt_name: str
+    pub cp: u32
+}
+
+/// Five-category locale snapshot (`LC_COLLATE=0 .. LC_TIME=4`).
+@derive(Eq, Show)
+pub struct LocaleSnapshot {
+    pub cats: Vec<LocaleCategory>
+    pub mbcs_cp: u32
+    pub locinfo_va: u64
+    pub mbcinfo_va: u64
+}
+
+/// Owned runtime state for `win32_ucrt_sys`. Claims zero TLS or global slots.
+/// Call `destroy()` to release all mapped guest arena slabs (idempotent).
+pub struct UcrtSysState {
+    pub arena: SysArena
+    pub destroyed: bool
+    pub fma3_enabled: bool
+    pub os_error_mode: u32
+    pub winrt_oom_cb: u64
+    pub lconv_unsigned_char: bool
+
+    // Data export and startup pointer slots
+    pub initial_narrow_env_slot_va: u64
+    pub acmdln_slot_va: u64
+    pub wcmdln_slot_va: u64
+    pub pgmptr_slot_va: u64
+    pub wpgmptr_slot_va: u64
+    pub pgm_initialized: bool
+
+    // Timezone & calendar storage
+    pub dstbias_va: u64
+    pub tz_rule: TzRule
+    pub tz_env_gen: u64
+    pub tz_std_buf_va: u64
+    pub tz_dst_buf_va: u64
+    pub tm_bufs: Map<u64, u64>
+    pub asc_bufs: Map<u64, u64>
+    pub wasc_bufs: Map<u64, u64>
+
+    // Per-thread strerror / wcserror buffers
+    pub err_narrow_bufs: Map<u64, BufSlot>
+    pub err_wide_bufs: Map<u64, BufSlot>
+
+    // Per-thread MXCSR fallback and _except1 / _fpieee_flt scratch
+    pub thread_mxcsr: Map<u64, u32>
+    pub except1_op_va: u64
+    pub fpieee_scratch_va: u64
+
+    // Per-thread C++ EH state
+    pub cxx_threads: Map<u64, CxxThreadState>
+
+    // Aligned-offset heap allocations
+    pub aligned_blocks: Map<u64, AlignedOffsetBlock>
+
+    // Mutable CRT environment mirror
+    pub env_initialized: bool
+    pub env_gen: u64
+    pub env_entries: Vec<SysEnvEntry>
+
+    // Locale & MBCS state
+    pub global_mbcp: i32
+    pub thread_mbcp: Map<u64, i32>
+    pub mbctype_global_va: u64
+    pub mbctype_threads: Map<u64, u64>
+    pub global_cats: Vec<LocaleCategory>
+    pub thread_cats: Map<u64, Vec<LocaleCategory>>
+    pub locale_handles: Map<u64, LocaleSnapshot>
+    pub intern_wide: Map<str, u64>
+    pub intern_narrow: Map<str, u64>
+    pub c_pctype_va: u64
+    pub c_time_snapshot_va: u64
+    pub c_lconv_va: u64
+}
+
+/// Construct a fresh `UcrtSysState` with its initial guest data-export slots.
+pub fn UcrtSysState.new() -> UcrtSysState needs { port_guest_mem.GuestMemSys } fails { UcrtSysError } {
+    let arena = SysArena.new()
+    let .Some(init_env_va) = arena.alloc(8u64, 8u64) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    let .Some(dstbias_va) = arena.alloc(4u64, 4u64) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    port_guest_mem.GuestMemSys.wr_u32(dstbias_va, (-3600i32).cast_unsigned())
+    let .Some(tz_std_va) = arena.alloc(64u64, 8u64) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    let .Some(tz_dst_va) = arena.alloc(64u64, 8u64) else {
+        arena.destroy()
+        fail .OutOfMemory
+    }
+    port_guest_mem.GuestMemSys.write_from(tz_std_va, std.bytes.of_str("UTC\0").view_of(), 4u64)
+    UcrtSysState {
+        arena: move arena
+        destroyed: false
+        fma3_enabled: true
+        os_error_mode: 0u32
+        winrt_oom_cb: 0u64
+        lconv_unsigned_char: false
+        initial_narrow_env_slot_va: init_env_va
+        acmdln_slot_va: 0u64
+        wcmdln_slot_va: 0u64
+        pgmptr_slot_va: 0u64
+        wpgmptr_slot_va: 0u64
+        pgm_initialized: false
+        dstbias_va
+        tz_rule: TzRule { west_secs: 0i32, bias_secs: -3600i32, daylight: false, from_tz_env: false }
+        tz_env_gen: std.u64.MAX
+        tz_std_buf_va: tz_std_va
+        tz_dst_buf_va: tz_dst_va
+        tm_bufs: Map.new()
+        asc_bufs: Map.new()
+        wasc_bufs: Map.new()
+        err_narrow_bufs: Map.new()
+        err_wide_bufs: Map.new()
+        thread_mxcsr: Map.new()
+        except1_op_va: 0u64
+        fpieee_scratch_va: 0u64
+        cxx_threads: Map.new()
+        aligned_blocks: Map.new()
+        env_initialized: false
+        env_gen: 0u64
+        env_entries: Vec.new()
+        global_mbcp: 65001i32
+        thread_mbcp: Map.new()
+        mbctype_global_va: 0u64
+        mbctype_threads: Map.new()
+        global_cats: default_c_categories()
+        thread_cats: Map.new()
+        locale_handles: Map.new()
+        intern_wide: Map.new()
+        intern_narrow: Map.new()
+        c_pctype_va: 0u64
+        c_time_snapshot_va: 0u64
+        c_lconv_va: 0u64
+    }
+}
+
+/// True iff `destroy()` has been called.
+pub fn UcrtSysState.is_destroyed(s: UcrtSysState) -> bool {
+    s.destroyed
+}
+
+/// Return the total guest arena bytes currently mapped by `s`.
+pub fn UcrtSysState.arena_mapped_bytes(s: UcrtSysState) -> u64 {
+    s.arena.mapped_bytes
+}
+
+/// Synchronize `__dcrt_initial_narrow_environment` with `crt`'s initial narrow
+/// environment pointer (`char**`) so direct data imports observe the live table.
+pub fn UcrtSysState.sync_initial_env(
+    s: UcrtSysState,
+    crt: win32_crt.CrtState,
+) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed || s.initial_narrow_env_slot_va == 0u64 { return }
+    let envp = win32_crt.crt_get_initial_narrow_environment(crt)
+    port_guest_mem.GuestMemSys.wr_u64(s.initial_narrow_env_slot_va, envp)
+}
+
+/// Return the global data exports owned by `s` (`__dcrt_initial_narrow_environment`).
+pub fn data_exports(s: UcrtSysState) -> Vec<UcrtSysDataExport> {
+    let out: Vec<UcrtSysDataExport> = Vec.new()
+    if s.destroyed || s.initial_narrow_env_slot_va == 0u64 {
+        return move out
+    }
+    out.push(UcrtSysDataExport {
+        dll: UCRTBASE_DLL
+        name: "__dcrt_initial_narrow_environment"
+        va: s.initial_narrow_env_slot_va
+        size: 8u64
+    })
+    move out
+}
+
+/// Register `DataPtr` exports (`__dcrt_initial_narrow_environment`) on `ucrtbase.dll`.
+pub fn register_data_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    s: UcrtSysState,
+) -> u64 {
+    let items = data_exports(s)
+    for i in 0u64..items.len() {
+        let e = items[i]
+        reg.register_export(e.dll, .Name(e.name.clone()), .DataPtr(e.va))
+    }
+    items.len()
+}
+
+/// Unmap all guest arena slabs and clear tracked maps. Safe to call repeatedly.
+pub fn UcrtSysState.destroy(mut s: UcrtSysState) needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    s.arena.destroy()
+    s.initial_narrow_env_slot_va = 0u64
+    s.acmdln_slot_va = 0u64
+    s.wcmdln_slot_va = 0u64
+    s.pgmptr_slot_va = 0u64
+    s.wpgmptr_slot_va = 0u64
+    s.dstbias_va = 0u64
+    s.tz_std_buf_va = 0u64
+    s.tz_dst_buf_va = 0u64
+    s.except1_op_va = 0u64
+    s.fpieee_scratch_va = 0u64
+    s.mbctype_global_va = 0u64
+    s.c_pctype_va = 0u64
+    s.c_time_snapshot_va = 0u64
+    s.c_lconv_va = 0u64
+    s.tm_bufs = Map.new()
+    s.asc_bufs = Map.new()
+    s.wasc_bufs = Map.new()
+    s.err_narrow_bufs = Map.new()
+    s.err_wide_bufs = Map.new()
+    s.thread_mxcsr = Map.new()
+    s.cxx_threads = Map.new()
+    s.aligned_blocks = Map.new()
+    s.env_entries = Vec.new()
+    s.thread_mbcp = Map.new()
+    s.mbctype_threads = Map.new()
+    s.thread_cats = Map.new()
+    s.locale_handles = Map.new()
+    s.intern_wide = Map.new()
+    s.intern_narrow = Map.new()
+}
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic, unaligned guest memory, and error helpers
+// ---------------------------------------------------------------------------
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+pub fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_sub(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+pub fn align_up64(val: u64, align: u64) -> Option<u64> {
+    (try port_bytes.align_up_u64(val, align)).ok()
+}
+
+pub fn checked_add_signed64(base: u64, delta: i64) -> Option<u64> {
+    if delta >= 0i64 {
+        checked_add64(base, delta.cast_unsigned())
+    } else {
+        let mag = std.u64.wrapping_neg(delta.cast_unsigned())
+        checked_sub64(base, mag)
+    }
+}
+
+pub fn span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return addr != 0u64 }
+    addr != 0u64 && checked_add64(addr, len).is_some()
+}
+
+pub fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if rd_u32(addr) is .Some(v) { .Some(v.cast_signed()) } else { .None }
+}
+
+pub fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return .None }
+    .Some(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr)))
+}
+
+pub fn rd_f64(addr: u64) -> Option<f64> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return .None }
+    .Some(std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(addr)))
+}
+
+pub fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, v.to_bits())
+}
+
+pub fn wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u64(addr, v.to_bits())
+}
+
+pub fn wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 { return true }
+    if !span_ok(addr, n) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+pub fn rd_bytes_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some(Vec.new()) }
+    if !span_ok(addr, len) { return .None }
+    let buf = std.bytes.Bytes.zeroed(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.slice_mut(0u64, len), len)
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn read_cstr_bytes_bounded(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_cstr_bytes(addr, max_bytes)).ok()
+}
+
+pub fn read_cstr_lossy(addr: u64, max_bytes: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_cstr_u8_lossy(addr, max_bytes)).ok()
+}
+
+pub fn read_cstr_strict(addr: u64, max_bytes: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys } {
+    match try win32_rt_base.read_cstr_u8(addr, max_bytes) {
+        .Ok(s) => .Ok(s.clone())
+        .Err(win32_rt_base.StringError.Unterminated) => .Err(E2BIG)
+        .Err(win32_rt_base.StringError.InvalidUtf8) => .Err(EILSEQ)
+        .Err(_) => .Err(EFAULT)
+    }
+}
+
+pub fn read_wstr_lossy(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+pub fn read_wstr_strict(addr: u64, max_units: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys } {
+    match try win32_rt_base.read_wstr_u16(addr, max_units) {
+        .Ok(s) => .Ok(s.clone())
+        .Err(win32_rt_base.StringError.Unterminated) => .Err(E2BIG)
+        .Err(win32_rt_base.StringError.InvalidUtf16) => .Err(EILSEQ)
+        .Err(_) => .Err(EFAULT)
+    }
+}
+
+pub fn read_wunits_z(addr: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = Vec.new()
+    if addr == 0u64 { return move out }
+    let i: u64 = 0u64
+    while i < max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { break }
+        let .Some(cur) = checked_add64(addr, off) else { break }
+        let u = port_guest_mem.GuestMemSys.rd_u16(cur)
+        if u == 0u16 { break }
+        out.push(u)
+        i += 1u64
+    }
+    move out
+}
+
+pub fn arena_alloc_cstr(mut s: UcrtSysState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let raw = std.bytes.of_str(text)
+    let .Some(need) = checked_add64(raw.len(), 1u64) else { return 0u64 }
+    let .Some(va) = s.arena.alloc(need, 1u64) else { return 0u64 }
+    if raw.len() > 0u64 { let _ = wr_bytes(va, raw.view_of()) }
+    let _ = wr_u8(va + raw.len(), 0u8)
+    va
+}
+
+pub fn arena_alloc_wstr(mut s: UcrtSysState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if s.destroyed { return 0u64 }
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let .Some(va) = s.arena.alloc(raw.len(), 2u64) else { return 0u64 }
+    let _ = wr_bytes(va, raw.view_of())
+    va
+}
+
+pub fn current_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = port_guest_mem.thr_self_id()
+    if tid == 0u64 || tid == std.u64.MAX { 1u64 } else { tid }
+}
+
+pub fn set_errno(mut crt: win32_crt.CrtState, e: i32) needs { port_guest_mem.GuestMemSys } {
+    let _ = win32_crt.crt_set_errno(mut crt, e)
+}
+
+pub fn get_errno(mut crt: win32_crt.CrtState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cell = win32_crt.crt_errno(mut crt)
+    if cell == 0u64 { 0i32 } else { rd_i32(cell) ?? 0i32 }
+}
+
+/// Map a Windows `GetLastError()` code into both `_doserrno` and `_errno`.
+pub fn dosmaperr(mut crt: win32_crt.CrtState, code: u32) needs { port_guest_mem.GuestMemSys } {
+    let e = match code {
+        5u32 | 12u32 | 16u32 | 32u32 | 33u32 | 65u32 | 82u32 | 83u32 | 108u32 | 132u32 | 158u32 | 167u32 => EACCES
+        2u32 | 3u32 | 15u32 | 18u32 | 53u32 | 67u32 | 161u32 | 206u32 => ENOENT
+        1117u32 => EIO
+        11u32 | 188u32 | 189u32 | 190u32 | 191u32 | 192u32 | 193u32 | 194u32 | 195u32 | 196u32 | 197u32 | 198u32 | 199u32 | 200u32 | 201u32 | 202u32 | 216u32 => ENOEXEC
+        6u32 => EBADF
+        7u32 | 8u32 | 9u32 | 14u32 | 1816u32 => ENOMEM
+        170u32 => EBUSY
+        80u32 | 183u32 => EEXIST
+        1200u32 => ENODEV
+        4u32 => EMFILE
+        112u32 => ENOSPC
+        109u32 => EPIPE
+        1131u32 => EDEADLK
+        145u32 => ENOTEMPTY
+        10u32 => E2BIG
+        128u32 | 129u32 => ECHILD
+        89u32 | 164u32 | 215u32 => EAGAIN
+        50u32 | 120u32 => ENOSYS
+        998u32 => EFAULT
+        1113u32 => EILSEQ
+        _ => EINVAL
+    }
+    let _ = win32_crt.crt_set_doserrno(mut crt, code)
+    set_errno(mut crt, e)
+}
+
+/// Map a `HostError` to `_errno` (and `_doserrno` when a Win32 code is given).
+pub fn host_err_to_errno(mut crt: win32_crt.CrtState, err: HostError) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match err {
+        .Unsupported => {
+            set_errno(mut crt, ENOSYS)
+            ENOSYS
+        }
+        .Win32 { code } => {
+            dosmaperr(mut crt, code)
+            get_errno(mut crt)
+        }
+        .Errno { code } => {
+            set_errno(mut crt, code)
+            code
+        }
+    }
+}
+
+/// Invoke the active invalid-parameter handler (thread-local, then process-wide)
+/// if installed, leaving the caller to return its error code.
+pub fn notify_invalid_param(
+    crt: win32_crt.CrtState,
+) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let handler = win32_crt.active_invalid_param_handler(crt)
+    if handler != 0u64 {
+        let _ = (try x86_eh.GuestDispatch.call_guest4(handler, 0u64, 0u64, 0u64, 0u64)).is_ok()
+    }
+}
+
+/// Extract the low `i16` from a Win64 64-bit register.
+pub fn arg_i16(v: u64) -> i16 {
+    let lo = (v & 0xFFFFu64).to_u32()
+    if lo >= 0x8000u32 {
+        (lo.cast_signed() - 0x1_0000i32).to_i16()
+    } else {
+        lo.cast_signed().to_i16()
+    }
+}
+
+/// Extract the low `i32` from a Win64 64-bit register.
+pub fn arg_i32(v: u64) -> i32 {
+    (v & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+/// Extract the low `u32` from a Win64 64-bit register.
+pub fn arg_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Extract the low `u16` from a Win64 64-bit register.
+pub fn arg_u16(v: u64) -> u16 {
+    (v & 0xFFFFu64).to_u16()
+}
+
+/// Extract the low `u8` from a Win64 64-bit register.
+pub fn arg_u8(v: u64) -> u8 {
+    (v & 0xFFu64).to_u8()
+}

@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Focused unit tests for `win32_ucrt_sys`.
+namespace win32_ucrt_sys
+
+priv fn t_alloc(len: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    let base = port_guest_mem.GuestMemSys.vm_alloc(0u64, rounded, port_guest_mem.PROT_RW, 0i32)
+    assert base != 0u64
+    port_guest_mem.GuestMemSys.zero(base, rounded)
+    base
+}
+
+priv fn t_free(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return }
+    let ps = port_guest_mem.page_size()
+    let eff = if ps == 0u64 { 4096u64 } else { ps }
+    let rounded = align_up64(len, eff) ?? eff
+    let _ = port_guest_mem.GuestMemSys.vm_free(va, rounded)
+}
+
+priv fn t_put_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() { assert wr_bytes(va, raw.view_of()) }
+    assert wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_get_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_cstr_lossy(va, 4096u64) ?? ""
+}
+
+priv fn t_put_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    assert wr_bytes(va, raw.view_of())
+}
+
+priv fn t_get_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_wstr_lossy(va, 4096u64) ?? ""
+}
+
+priv fn args0() -> win32_crt.Win64Args {
+    win32_crt.Win64Args { rcx: 0u64, rdx: 0u64, r8: 0u64, r9: 0u64, stack_args_va: 0u64 }
+}
+
+priv fn args4(rcx: u64, rdx: u64, r8: u64, r9: u64) -> win32_crt.Win64Args {
+    win32_crt.Win64Args { rcx, rdx, r8, r9, stack_args_va: 0u64 }
+}
+
+priv fn xmm0_none() -> win32_crt.Win64XmmArgs {
+    win32_crt.Win64XmmArgs.new(0u64, 0u64, 0u64, 0u64)
+}
+
+priv fn xmm_f64(a: f64, b: f64, c: f64, d: f64) -> win32_crt.Win64XmmArgs {
+    win32_crt.Win64XmmArgs.new(a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits())
+}
+
+priv fn xmm_f32(a: f32, b: f32, c: f32, d: f32) -> win32_crt.Win64XmmArgs {
+    win32_crt.Win64XmmArgs.new(
+        a.to_bits().to_u64(),
+        b.to_bits().to_u64(),
+        c.to_bits().to_u64(),
+        d.to_bits().to_u64(),
+    )
+}
+
+priv fn close64(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+// Mock GuestDispatch supporting a synthetic allocator VA and callback counter VA.
+priv const MOCK_ALLOC_FN: u64 = 0x1000_1000u64
+priv const MOCK_FPIEEE_FN: u64 = 0x1000_2000u64
+priv const MOCK_MATHERR_FN: u64 = 0x1000_3000u64
+
+priv layer MockDispatch(alloc_buf: u64): x86_eh.GuestDispatch needs { port_guest_mem.GuestMemSys } {
+    fn is_executable_guest(addr: u64) -> bool {
+        addr == MOCK_ALLOC_FN || addr == MOCK_FPIEEE_FN || addr == MOCK_MATHERR_FN
+    }
+    fn call_guest4(target_va: u64, rcx: u64, _rdx: u64, _r8: u64, _r9: u64) -> u64 fails { x86_eh.EhError } {
+        if target_va == MOCK_ALLOC_FN {
+            let _ = wr_u64(alloc_buf, rcx)
+            return alloc_buf + 16u64
+        }
+        if target_va == MOCK_FPIEEE_FN {
+            // Write 42.5 into IeeeRecord.result (offset 80) and return EXCEPTION_CONTINUE_EXECUTION (-1).
+            let _ = wr_f64(rcx + 80u64, 42.5)
+            return (-1i64).cast_unsigned()
+        }
+        if target_va == MOCK_MATHERR_FN {
+            // Override _exception.retval (offset 32) and return 1 (handled).
+            let _ = wr_f64(rcx + 32u64, 19.125)
+            return 1u64
+        }
+        fail .GuestDispatchUnavailable
+    }
+}
+
+priv layer MockClockHost(sec: i64, nsec: u32): UcrtSysHost {
+    fn now_unix_clock() -> Option<HostClock> { .Some(HostClock { unix_sec: sec, subsec_nsec: nsec }) }
+    fn host_tz_for(_u: i64) -> Option<HostTzInfo> { .None }
+    fn set_local_time(_y: u16, _mo: u16, _d: u16, _h: u16, _mi: u16, _s: u16, _ms: u16) -> u32 { WIN32_ERR_PRIVILEGE_NOT_HELD }
+    fn read_mxcsr() -> Option<u32> { .None }
+    fn write_mxcsr(_v: u32) -> bool { false }
+    fn fma3_available() -> bool { true }
+    fn thread_id() -> Option<u32> { .Some(77u32) }
+    fn abnormal_termination() -> i32 { 0i32 }
+    fn reset_stack_overflow() -> bool { false }
+    fn exe_path() -> Option<str> { .Some("C:\\Games\\App.exe") }
+    fn set_env_var(_n: str, _v: Option<str>) {}
+    fn os_wide_env_block() -> Option<Vec<u16>> { .None }
+    fn cwd() -> str fails { HostError } { "C:\\Work" }
+    fn set_cwd(_p: str) fails { HostError } { fail .Unsupported }
+    fn logical_drives() -> u32 fails { HostError } { 0x04u32 }
+    fn disk_free_space(_d: u32) -> HostDiskFree fails { HostError } {
+        HostDiskFree { total_clusters: 100u32, avail_clusters: 50u32, sectors_per_cluster: 8u32, bytes_per_sector: 512u32 }
+    }
+    fn file_attrs(path: str) -> u32 fails { HostError } {
+        if path == "C:\\Bin\\tool.exe" { return FILE_ATTR_NORMAL }
+        fail .Win32 { code: 2u32 }
+    }
+    fn set_file_attrs(_p: str, _a: u32) fails { HostError } { fail .Unsupported }
+    fn create_dir(_p: str) fails { HostError } { fail .Unsupported }
+    fn remove_dir(_p: str) fails { HostError } { fail .Unsupported }
+    fn delete_file(_p: str) fails { HostError } { fail .Unsupported }
+    fn full_path(path: str) -> str fails { HostError } {
+        if path.starts_with("C:") { path.clone() } else { "C:\\Work\\$path" }
+    }
+    fn stat_path(path: str) -> HostStat fails { HostError } {
+        if path == "C:\\Bin\\tool.exe" {
+            return HostStat { kind: 0u8, attrs: FILE_ATTR_NORMAL, nlink: 1u16, size: 1234i64, atime_sec: 1000i64, mtime_sec: 2000i64, ctime_sec: 500i64 }
+        }
+        fail .Win32 { code: 2u32 }
+    }
+    fn stat_fd(_fd: i32) -> HostStat fails { HostError } { fail .Errno { code: EBADF } }
+    fn find_first(pattern: str) -> (u64, HostFindEntry) fails { HostError } {
+        if pattern == "C:\\Bin\\*" {
+            return (0x55u64, HostFindEntry { attrs: FILE_ATTR_NORMAL, create_sec: 100i64, access_sec: 200i64, write_sec: 300i64, size: 4096u64, name: "tool.exe" })
+        }
+        fail .Win32 { code: 2u32 }
+    }
+    fn find_next(_h: u64) -> HostFindEntry fails { HostError } { fail .Win32 { code: 18u32 } }
+    fn find_close(_h: u64) fails { HostError } {}
+    fn set_os_error_mode(_m: u32) {}
+    fn sleep_ms(_m: u32) {}
+    fn beep(_f: u32, _d: u32) {}
+    fn load_library(_n: str) -> u64 fails { HostError } { fail .Win32 { code: 126u32 } }
+    fn free_library(_h: u64) fails { HostError } { fail .Win32 { code: 126u32 } }
+    fn get_proc_address(_h: u64, _n: Option<str>, _o: u16) -> u64 fails { HostError } { fail .Win32 { code: 126u32 } }
+    fn wait_child_process(_h: u64) -> u32 fails { HostError } { fail .Win32 { code: 6u32 } }
+    fn spawn_process(_m: i32, _f: str, _c: str, _e: Option<Vec<str>>, _p: bool) -> HostSpawnResult fails { HostError } { fail .Unsupported }
+    fn has_command_interpreter() -> bool { false }
+    fn system_command(_c: str) -> i32 fails { HostError } { fail .Unsupported }
+    fn console_getch() -> i32 fails { HostError } { fail .Unsupported }
+    fn console_kbhit() -> i32 { 0i32 }
+    fn heap_expand(_p: u64, _s: u64) -> u64 fails { HostError } { fail .Unsupported }
+    fn heap_min() fails { HostError } { fail .Unsupported }
+    fn heap_walk(_p: u64) -> HostWalkResult { .Unsupported }
+    fn crt_aligned_size(_p: u64) -> Option<u64> { .None }
+    fn crt_aligned_free(_p: u64) -> bool { false }
+    fn is_valid_codepage(_c: u32) -> bool { false }
+    fn decode_mb_char(_c: u32, _ch: u32) -> Option<u16> { .None }
+    fn compare_locale_utf16(_b: str, _ic: bool, _a: [u16], _c: [u16]) -> i32 fails { HostError } { fail .Unsupported }
+    fn sort_key_utf16(_b: str, _u: [u16]) -> Vec<u8> fails { HostError } { fail .Unsupported }
+    fn flush_all_streams() {}
+}
+
+test "registration zero overlap with win32 crt and os mode aliases" {
+    provide { port_guest_mem.GuestMemSys } {
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = win32_crt.register_exports_table(mut reg, 0xFFFF_5000_0000_0000u64, 16u64)
+
+        // Zero overlap between win32-crt and our 561 primary exports on ucrtbase.dll.
+        for i in 0u64..EXPORT_COUNT {
+            let .Some(nm) = export_name_by_id(i) else {
+                assert false
+                return
+            }
+            assert !reg.contains_direct(UCRTBASE_DLL, .Name(nm.clone()))
+            assert export_id_by_name(nm) == .Some(i)
+            if i + 1u64 < EXPORT_COUNT {
+                let .Some(nxt) = export_name_by_id(i + 1u64) else {
+                    assert false
+                    return
+                }
+                assert nm < nxt
+            }
+            let .Some(tok) = export_token(i) else {
+                assert false
+                return
+            }
+            assert tok == DISPATCH_BASE + i * DISPATCH_STRIDE
+            assert export_id_from_va(tok) == .Some(i)
+            assert is_dispatch_va(tok)
+        }
+        assert DISPATCH_END == DISPATCH_BASE + EXPORT_COUNT * DISPATCH_STRIDE
+        assert !is_dispatch_va(DISPATCH_BASE - 16u64)
+        assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+        assert !is_dispatch_va(DISPATCH_END)
+        assert export_id_by_name("__acrt_get_qualified_locale").is_none()
+        assert export_id_by_name("__dcrt_initial_narrow_environment").is_none()
+
+        assert register_exports(mut reg) == 561u64
+        // Check a vcruntime140-only symbol from win32-crt is now present on ucrtbase.dll.
+        assert (try reg.resolve_name(UCRTBASE_DLL, "__CxxFrameHandler4")).is_ok()
+        assert (try reg.resolve_name(UCRTBASE_DLL, "_is_exception_typeof")).is_ok()
+        assert (try reg.resolve_name(UCRTBASE_DLL, "wcsftime")).is_ok()
+
+        // DataPtr export & idempotent destroy.
+        let crt = win32_crt.CrtState.default_state()?
+        defer crt.destroy()
+        let sys = UcrtSysState.new()?
+        assert sys.arena_mapped_bytes() > 0u64
+        sys.sync_initial_env(crt)
+        assert register_data_exports(mut reg, sys) == 1u64
+        assert (try reg.resolve_name(UCRTBASE_DLL, "__dcrt_initial_narrow_environment")) is .Ok(.DataPtr(_))
+
+        // Add a WineStub for a target not yet registered and confirm os_mode skips it.
+        reg.register_export(UCRTBASE_DLL, .Name("fopen"), .WineStub { module: UCRTBASE_DLL, key: .Name("fopen"), syscall: false })
+        let added = register_os_mode_aliases(mut reg)
+        assert added > 600u64 && added < OS_MODE_ALIAS_COUNT
+        assert (try reg.resolve_name(UCRTBASE_DLL, "_o_acosh")) == (try reg.resolve_name(UCRTBASE_DLL, "acosh"))
+        assert (try reg.resolve_name(UCRTBASE_DLL, "_o_malloc")) == (try reg.resolve_name(UCRTBASE_DLL, "malloc"))
+        assert !reg.contains_direct(UCRTBASE_DLL, .Name("_o_fopen"))
+        // _o__set_new_handler belongs to win32-crt and is excluded from OS_MODE_TARGETS.
+        for i in 0u64..OS_MODE_ALIAS_COUNT {
+            assert OS_MODE_TARGETS[i] != "_set_new_handler"
+        }
+
+        sys.destroy()
+        assert sys.is_destroyed()
+        assert sys.arena_mapped_bytes() == 0u64
+        sys.destroy()
+    }
+}
+
+test "fenv rounding modes controlfp and mxcsr math rounding" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        UcrtSysHost.Unavailable,
+    } {
+        let crt = win32_crt.CrtState.default_state()?
+        defer crt.destroy()
+        let sys = UcrtSysState.new()?
+        defer sys.destroy()
+        let buf = t_alloc(64u64)
+        defer t_free(buf, 64u64)
+
+        assert dispatch_by_name(mut sys, mut crt, "fegetround", args0(), xmm0_none()).rax == 0u64
+        assert dispatch_by_name(mut sys, mut crt, "__fpe_flt_rounds", args0(), xmm0_none()).rax == 1u64
+        assert dispatch_by_name(mut sys, mut crt, "fesetround", args4(0x200u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+        assert dispatch_by_name(mut sys, mut crt, "__fpe_flt_rounds", args0(), xmm0_none()).rax == 2u64
+        // Invalid rounding mode rejected.
+        assert dispatch_by_name(mut sys, mut crt, "fesetround", args4(0x400u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 1u64
+
+        // rint(1.25) rounds UP to 2.0 and sets FE_INEXACT (0x1).
+        let r = dispatch_by_name(mut sys, mut crt, "rint", args0(), xmm_f64(1.25, 0.0, 0.0, 0.0))
+        assert r.returns_xmm0
+        assert std.f64.from_bits(r.xmm0) == 2.0
+        assert dispatch_by_name(mut sys, mut crt, "fetestexcept", args4(0x1Fu64, 0u64, 0u64, 0u64), xmm0_none()).rax == 1u64
+
+        // feholdexcept saves env, clears sticky flags, restores masks.
+        assert dispatch_by_name(mut sys, mut crt, "feholdexcept", args4(buf, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+        assert dispatch_by_name(mut sys, mut crt, "_statusfp", args0(), xmm0_none()).rax == 0u64
+        assert dispatch_by_name(mut sys, mut crt, "fesetenv", args4(buf, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+        assert dispatch_by_name(mut sys, mut crt, "fetestexcept", args4(0x1Fu64, 0u64, 0u64, 0u64), xmm0_none()).rax == 1u64
+        // Reject corrupted fenv_t (non-mirrored top byte).
+        assert wr_u32(buf + 16u64, 0x1234u32)
+        assert dispatch_by_name(mut sys, mut crt, "fesetenv", args4(buf + 16u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 1u64
+        // FE_DFL_ENV (0, 0) resets.
+        assert dispatch_by_name(mut sys, mut crt, "fesetenv", args4(buf + 32u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+        assert dispatch_by_name(mut sys, mut crt, "fegetround", args0(), xmm0_none()).rax == 0u64
+    }
+}
+
+test "math core remquo nextafter primitives gamma bessel and fpieee" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        UcrtSysHost.Unavailable,
+    } {
+        let crt = win32_crt.CrtState.default_state()?
+        defer crt.destroy()
+        let sys = UcrtSysState.new()?
+        defer sys.destroy()
+        let buf = t_alloc(4096u64)
+        defer t_free(buf, 4096u64)
+
+        provide { MockDispatch(buf + 2048u64) } {
+            let ac = dispatch_by_name(mut sys, mut crt, "acosh", args0(), xmm_f64(2.0, 0.0, 0.0, 0.0))
+            assert close64(std.f64.from_bits(ac.xmm0), 1.3169578969248166, 1e-15)
+            let as_ = dispatch_by_name(mut sys, mut crt, "asinh", args0(), xmm_f64(-1.0, 0.0, 0.0, 0.0))
+            assert close64(std.f64.from_bits(as_.xmm0), -0.881373587019543, 1e-15)
+            let at = dispatch_by_name(mut sys, mut crt, "atanh", args0(), xmm_f64(0.5, 0.0, 0.0, 0.0))
+            assert close64(std.f64.from_bits(at.xmm0), 0.5493061443340548, 1e-15)
+
+            // remquo preserves 31-bit signed quotient & ties-to-even.
+            let rq = dispatch_by_name(mut sys, mut crt, "remquo", args4(0u64, 0u64, buf, 0u64), xmm_f64(3.0, 2.0, 0.0, 0.0))
+            assert std.f64.from_bits(rq.xmm0) == -1.0
+            assert (rd_i32(buf) ?? 0i32) == 2i32
+            let rq2 = dispatch_by_name(mut sys, mut crt, "remquo", args4(0u64, 0u64, buf, 0u64), xmm_f64(-5.0, 2.0, 0.0, 0.0))
+            assert std.f64.from_bits(rq2.xmm0) == -1.0
+            assert (rd_i32(buf) ?? 0i32) == -2i32
+
+            // ilogb(NaN) = INT_MAX on MSVC, ilogb(0) = INT_MIN.
+            assert arg_i32(dispatch_by_name(mut sys, mut crt, "ilogb", args0(), xmm_f64(std.f64.NAN, 0.0, 0.0, 0.0)).rax) == std.i32.MAX
+            assert arg_i32(dispatch_by_name(mut sys, mut crt, "ilogb", args0(), xmm_f64(0.0, 0.0, 0.0, 0.0)).rax) == std.i32.MIN
+
+            // nexttowardf compares in f64 before narrowing.
+            let nt = dispatch_by_name(mut sys, mut crt, "nexttowardf", args0(), win32_crt.Win64XmmArgs.new((1.0f32).to_bits().to_u64(), (1.0f64 + 1e-12f64).to_bits(), 0u64, 0u64))
+            assert nt.xmm0 == ((1.0f32).to_bits() + 1u32).to_u64()
+
+            // lround overflow -> 0 + EDOM.
+            set_errno(mut crt, 0i32)
+            assert arg_i32(dispatch_by_name(mut sys, mut crt, "lround", args0(), xmm_f64(1e20, 0.0, 0.0, 0.0)).rax) == 0i32
+            assert get_errno(mut crt) == EDOM
+
+            // _dnorm / _fdnorm (matching math.rs test).
+            let odd = buf + 17u64
+            assert wr_u64(odd, 0x8000_0000_0000_0003u64)
+            assert arg_i16(dispatch_by_name(mut sys, mut crt, "_dnorm", args4(odd, 0u64, 0u64, 0u64), xmm0_none()).rax) == -50i16
+            assert (rd_u64(odd) ?? 0u64) == (0x8000_0000_0000_0000u64 | (1u64 << 51))
+            assert wr_u32(odd, 1u32)
+            assert arg_i16(dispatch_by_name(mut sys, mut crt, "_fdnorm", args4(odd, 0u64, 0u64, 0u64), xmm0_none()).rax) == -22i16
+            assert (rd_u32(odd) ?? 1u32) == 0u32
+
+            // tgamma & lgamma.
+            assert close64(std.f64.from_bits(dispatch_by_name(mut sys, mut crt, "tgamma", args0(), xmm_f64(5.0, 0.0, 0.0, 0.0)).xmm0), 24.0, 1e-12)
+            assert close64(std.f64.from_bits(dispatch_by_name(mut sys, mut crt, "tgamma", args0(), xmm_f64(0.5, 0.0, 0.0, 0.0)).xmm0), 1.772453850905516, 1e-12)
+            assert close64(std.f64.from_bits(dispatch_by_name(mut sys, mut crt, "lgamma", args0(), xmm_f64(10.0, 0.0, 0.0, 0.0)).xmm0), 12.801827480081469, 1e-11)
+
+            // Bessel J0/J1/Y0/Y1 & _matherr callback.
+            assert close64(std.f64.from_bits(dispatch_by_name(mut sys, mut crt, "_j0", args0(), xmm_f64(1.0, 0.0, 0.0, 0.0)).xmm0), 0.7651976865579666, 1e-13)
+            assert close64(std.f64.from_bits(dispatch_by_name(mut sys, mut crt, "_j1", args0(), xmm_f64(2.0, 0.0, 0.0, 0.0)).xmm0), 0.5767248077568734, 1e-13)
+            assert close64(std.f64.from_bits(dispatch_by_name(mut sys, mut crt, "_y0", args0(), xmm_f64(2.0, 0.0, 0.0, 0.0)).xmm0), 0.5103756726497451, 1e-12)
+            assert close64(std.f64.from_bits(dispatch_by_name(mut sys, mut crt, "_y1", args0(), xmm_f64(2.0, 0.0, 0.0, 0.0)).xmm0), -0.10703243154093756, 1e-12)
+            crt.user_matherr = MOCK_MATHERR_FN
+            set_errno(mut crt, 72i32)
+            let yn = dispatch_by_name(mut sys, mut crt, "_yn", args4(7u64, 0u64, 0u64, 0u64), xmm_f64(100.0, -3.25, 0.0, 0.0))
+            assert std.f64.from_bits(yn.xmm0) == 19.125
+            assert get_errno(mut crt) == 72i32
+
+            // _except1 masked vs unmasked + _fpieee_flt continuation.
+            let stk = buf + 64u64
+            assert wr_u64(stk, 0x1F80u64)
+            let e_res = dispatch_by_name(mut sys, mut crt, "_except1", win32_crt.Win64Args { rcx: 1u64, rdx: 5u64, r8: 0u64, r9: 0u64, stack_args_va: stk }, xmm_f64(0.0, 0.0, 3.0, -0.5))
+            assert std.f64.from_bits(e_res.xmm0) == std.f64.NEG_INFINITY
+            assert wr_u64(stk, 0x0000u64)
+            let e_unm = dispatch_by_name(mut sys, mut crt, "_except1", win32_crt.Win64Args { rcx: 4u64, rdx: 5u64, r8: 0u64, r9: 0u64, stack_args_va: stk }, xmm_f64(0.0, 0.0, 3.0, -6.0))
+            assert e_unm.outcome is .RaiseException(_)
+            let rec_va = buf + 256u64
+            let ctx_va = buf + 512u64
+            let ptrs_va = buf + 128u64
+            assert wr_u32(rec_va, FLT_DIVIDE_BY_ZERO)
+            assert wr_u32(rec_va + 0x18u64, 1u32)
+            assert wr_u64(rec_va + 0x20u64, rec_va + 152u64)
+            assert wr_u16(rec_va + 152u64, 160u16)
+            assert wr_u32(ctx_va + 0x30u64, 0x0010_0008u32)
+            assert wr_u32(ctx_va + 0x34u64, 0x1F80u32)
+            assert wr_f64(ctx_va + 0x1A0u64, -6.0)
+            assert wr_u64(ptrs_va, rec_va)
+            assert wr_u64(ptrs_va + 8u64, ctx_va)
+            assert arg_i32(dispatch_by_name(mut sys, mut crt, "_fpieee_flt", args4(FLT_DIVIDE_BY_ZERO.to_u64(), ptrs_va, MOCK_FPIEEE_FN, 0u64), xmm0_none()).rax) == -1i32
+            assert (rd_f64(ctx_va + 0x1A0u64) ?? 0.0) == 42.5
+        }
+    }
+}
+
+test "complex values win64 abi branch cuts and snan preservation" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        UcrtSysHost.Unavailable,
+    } {
+        let crt = win32_crt.CrtState.default_state()?
+        defer crt.destroy()
+        let sys = UcrtSysState.new()?
+        defer sys.destroy()
+        let buf = t_alloc(256u64)
+        defer t_free(buf, 256u64)
+
+        let z = buf + 1u64
+        let out = buf + 33u64
+        assert dispatch_by_name(mut sys, mut crt, "_Cbuild", args4(z, 0u64, 0u64, 0u64), xmm_f64(99.0, 0.5, -0.25, 0.0)).rax == z
+        assert dispatch_by_name(mut sys, mut crt, "csqrt", args4(out, z, 0u64, 0u64), xmm0_none()).rax == out
+        assert close64(rd_f64(out) ?? 0.0, 0.7276733451126774, 2e-15)
+        assert close64(rd_f64(out + 8u64) ?? 0.0, -0.17178037486125622, 2e-15)
+        assert dispatch_by_name(mut sys, mut crt, "catanh", args4(out, z, 0u64, 0u64), xmm0_none()).rax == out
+        assert close64(rd_f64(out) ?? 0.0, 0.5003700000525311, 2e-15)
+        assert close64(rd_f64(out + 8u64) ?? 0.0, -0.3143981432077165, 2e-15)
+        assert dispatch_by_name(mut sys, mut crt, "cacos", args4(out, z, 0u64, 0u64), xmm0_none()).rax == out
+        assert close64(rd_f64(out) ?? 0.0, 1.069187473519396, 2e-15)
+        assert close64(rd_f64(out + 8u64) ?? 0.0, 0.28139605624529274, 2e-15)
+        assert dispatch_by_name(mut sys, mut crt, "clog", args4(out, z, 0u64, 0u64), xmm0_none()).rax == out
+        assert close64(rd_f64(out) ?? 0.0, -0.5815754049028404, 2e-15)
+        assert close64(rd_f64(out + 8u64) ?? 0.0, -0.4636476090008061, 2e-15)
+
+        // _FCbuild / _FCmulcr / conjf sNaN payload preservation.
+        let f = dispatch_by_name(mut sys, mut crt, "_FCbuild", args0(), xmm_f32(3.0f32, 4.0f32, 0.0f32, 0.0f32)).rax
+        let fm = dispatch_by_name(mut sys, mut crt, "_FCmulcr", args4(f, 0u64, 0u64, 0u64), xmm_f32(-11.0f32, 0.5f32, 0.0f32, 0.0f32)).rax
+        assert fm == ucrt_fcbuild(1.5f32, 2.0f32)
+        let snan = 0xFF80_5678_7F80_1234u64
+        assert dispatch_by_name(mut sys, mut crt, "conjf", args4(snan, 0u64, 0u64, 0u64), xmm0_none()).rax == 0x7F80_5678_7F80_1234u64
+        assert dispatch_by_name(mut sys, mut crt, "cprojf", args4(snan, 0u64, 0u64, 0u64), xmm0_none()).rax == snan
+
+        // _Cmulcc infinite-factor direction: (0+1i)*(inf+inf*i) = -inf+inf*i.
+        assert wr_f64(z, 0.0)
+        assert wr_f64(z + 8u64, 1.0)
+        let w = buf + 64u64
+        assert wr_f64(w, std.f64.INFINITY)
+        assert wr_f64(w + 8u64, std.f64.INFINITY)
+        assert dispatch_by_name(mut sys, mut crt, "_Cmulcc", args4(out, z, w, 0u64), xmm0_none()).rax == out
+        assert (rd_f64(out) ?? 0.0) == std.f64.NEG_INFINITY
+        assert (rd_f64(out + 8u64) ?? 0.0) == std.f64.INFINITY
+    }
+}
+
+test "undname cxx rtti and std type info list" {
+    provide { port_guest_mem.GuestMemSys } {
+        let heap = win32_crt.CrtHeap.new()?
+        let href = heap.share()
+        defer heap.destroy()
+        let buf = t_alloc(4096u64)
+        defer t_free(buf, 4096u64)
+        provide { win32_crt.CrtAllocator.SharedHeap(move href), UcrtSysHost.Unavailable } {
+            provide { MockDispatch(buf + 1024u64) } {
+                let crt = win32_crt.CrtState.default_state()?
+                defer crt.destroy()
+                let sys = UcrtSysState.new()?
+                defer sys.destroy()
+
+                assert demangle_msvc(".?AVFoo@ns@@", 0u32) == "class ns::Foo"
+                assert demangle_msvc("?bar@ns@@YAXH@Z", 0u32) == "void __cdecl ns::bar(int)"
+                assert demangle_msvc("??0Cls@@QEAA@XZ", 0u32) == "public: __cdecl Cls::Cls(void)"
+                assert demangle_msvc("??1Cls@@QEAA@XZ", 0u32) == "public: __cdecl Cls::~Cls(void)"
+                assert demangle_msvc(".?AV?$$Vec@H@std@@", 0u32) == "class std::Vec<int>"
+                assert demangle_msvc("plain_c", 0u32) == "plain_c"
+
+                // __unDName with NULL output allocates via mock p_alloc.
+                t_put_cstr(buf, ".?AVFoo@ns@@")
+                let stk = buf + 128u64
+                assert wr_u64(stk, 0u64)
+                assert wr_u64(stk + 8u64, 0u64)
+                let p = dispatch_by_name(mut sys, mut crt, "__unDName", win32_crt.Win64Args { rcx: 0u64, rdx: buf, r8: 0u64, r9: MOCK_ALLOC_FN, stack_args_va: stk }, xmm0_none()).rax
+                assert p == buf + 1024u64 + 16u64
+                assert t_get_cstr(p) == "class ns::Foo"
+
+                // __std_type_info_name + __std_type_info_destroy_list.
+                let ti = buf + 256u64
+                let root = buf + 320u64
+                t_put_cstr(ti + 8u64, ".?AVWidget@ui@@")
+                let nm_ptr = dispatch_by_name(mut sys, mut crt, "__std_type_info_name", args4(ti, root, 0u64, 0u64), xmm0_none()).rax
+                assert nm_ptr != 0u64
+                assert t_get_cstr(nm_ptr) == "class ui::Widget"
+                assert dispatch_by_name(mut sys, mut crt, "__std_type_info_name", args4(ti, 0u64, 0u64, 0u64), xmm0_none()).rax == nm_ptr
+                let _ = dispatch_by_name(mut sys, mut crt, "__std_type_info_destroy_list", args4(root, 0u64, 0u64, 0u64), xmm0_none())
+                assert (rd_u64(root + 8u64) ?? 1u64) == 0u64
+
+                // _is_exception_typeof + __CxxRegisterExceptionObject + Unregister + _CreateFrameInfo.
+                let base = buf + 2048u64
+                let td = base + 0x100u64
+                let ct = base + 0x180u64
+                let cta = base + 0x1C0u64
+                let tinfo = base + 0x200u64
+                let obj = base + 0x240u64
+                let rec = base + 0x280u64
+                let ptrs = base + 0x340u64
+                let storage = base + 0x380u64
+                t_put_cstr(td + 16u64, ".?AVMyErr@@")
+                assert wr_u32(ct, 1u32)
+                assert wr_i32(ct + 4u64, 0x100i32)
+                assert wr_i32(ct + 12u64, -1i32)
+                assert wr_i32(ct + 20u64, 4i32)
+                assert wr_i32(cta, 1i32)
+                assert wr_i32(cta + 4u64, 0x180i32)
+                assert wr_i32(tinfo + 12u64, 0x1C0i32)
+                assert wr_i32(obj, 99i32)
+                assert wr_u32(rec, CXX_EXCEPTION_CODE)
+                assert wr_u32(rec + 0x18u64, 4u32)
+                assert wr_u64(rec + 0x20u64, 0x1993_0520u64)
+                assert wr_u64(rec + 0x28u64, obj)
+                assert wr_u64(rec + 0x30u64, tinfo)
+                assert wr_u64(rec + 0x38u64, base)
+                assert wr_u64(ptrs, rec)
+                assert dispatch_by_name(mut sys, mut crt, "_is_exception_typeof", args4(td, ptrs, 0u64, 0u64), xmm0_none()).rax == 1u64
+                let other_td = base + 0x400u64
+                t_put_cstr(other_td + 16u64, ".?AVOther@@")
+                assert dispatch_by_name(mut sys, mut crt, "_is_exception_typeof", args4(other_td, ptrs, 0u64, 0u64), xmm0_none()).rax == 0u64
+                // Invalid exception record triggers terminate -> ExitProcess(3).
+                assert dispatch_by_name(mut sys, mut crt, "_is_exception_typeof", args4(td, 0u64, 0u64, 0u64), xmm0_none()).outcome is .ExitProcess(_)
+
+                assert dispatch_by_name(mut sys, mut crt, "__CxxRegisterExceptionObject", args4(ptrs, storage, 0u64, 0u64), xmm0_none()).rax == 1u64
+                assert (rd_u64(win32_crt.crt_current_exception(mut crt)) ?? 0u64) == rec
+                let _ = dispatch_by_name(mut sys, mut crt, "__CxxUnregisterExceptionObject", args4(storage, 0u64, 0u64, 0u64), xmm0_none())
+                assert (rd_u64(win32_crt.crt_current_exception(mut crt)) ?? 1u64) == 0u64
+                assert dispatch_by_name(mut sys, mut crt, "__CxxQueryExceptionSize", args0(), xmm0_none()).rax == 16u64
+            }
+        }
+    }
+}
+
+test "time tz dst calendar strftime and honest unavailable clock" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        UcrtSysHost.Unavailable,
+    } {
+        let crt = win32_crt.CrtState.default_state()?
+        defer crt.destroy()
+        let sys = UcrtSysState.new()?
+        defer sys.destroy()
+        let buf = t_alloc(1024u64)
+        defer t_free(buf, 1024u64)
+
+        // Default unavailable clock returns honest -1 / ENOSYS / 0.
+        assert arg_i32(dispatch_by_name(mut sys, mut crt, "_time32", args4(buf, 0u64, 0u64, 0u64), xmm0_none()).rax) == -1i32
+        assert get_errno(mut crt) == ENOSYS
+        assert dispatch_by_name(mut sys, mut crt, "_timespec64_get", args4(buf + 16u64, 1u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+
+        // Set TZ=EST5EDT and verify DST transition in 2024 (2024-03-10 07:00 UTC -> 03:00 EDT).
+        t_put_cstr(buf, "TZ=EST5EDT")
+        assert arg_i32(dispatch_by_name(mut sys, mut crt, "_putenv", args4(buf, 0u64, 0u64, 0u64), xmm0_none()).rax) == 0i32
+        let t_before = 1710053999i32 // 2024-03-10 06:59:59 UTC = 01:59:59 EST
+        let t_after = 1710054000i32  // 2024-03-10 07:00:00 UTC = 03:00:00 EDT
+        assert wr_i32(buf + 32u64, t_before)
+        assert dispatch_by_name(mut sys, mut crt, "_localtime32_s", args4(buf + 64u64, buf + 32u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+        assert (rd_i32(buf + 64u64 + 8u64) ?? -1i32) == 1i32
+        assert (rd_i32(buf + 64u64 + 32u64) ?? -1i32) == 0i32
+        assert wr_i32(buf + 32u64, t_after)
+        assert dispatch_by_name(mut sys, mut crt, "_localtime32_s", args4(buf + 64u64, buf + 32u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+        assert (rd_i32(buf + 64u64 + 8u64) ?? -1i32) == 3i32
+        assert (rd_i32(buf + 64u64 + 32u64) ?? -1i32) == 1i32
+
+        // _get_tzname, _get_timezone, asctime_s, wcsftime.
+        assert dispatch_by_name(mut sys, mut crt, "_get_timezone", args4(buf + 128u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+        assert (rd_i32(buf + 128u64) ?? 0i32) == 18000i32
+        assert dispatch_by_name(mut sys, mut crt, "asctime_s", args4(buf + 200u64, 32u64, buf + 64u64, 0u64), xmm0_none()).rax == 0u64
+        assert t_get_cstr(buf + 200u64) == "Sun Mar 10 03:00:00 2024\n"
+        t_put_wstr(buf + 256u64, "%Y-%m-%d %H:%M %Z")
+        let n = dispatch_by_name(mut sys, mut crt, "wcsftime", args4(buf + 320u64, 64u64, buf + 256u64, buf + 64u64), xmm0_none()).rax
+        assert n == 20u64
+        assert t_get_wstr(buf + 320u64) == "2024-03-10 03:00 EDT"
+
+        // Mock clock test.
+        provide { MockClockHost(1710054000i64, 250_000_000u32) } {
+            assert dispatch_by_name(mut sys, mut crt, "_timespec64_get", args4(buf + 512u64, 1u64, 0u64, 0u64), xmm0_none()).rax == 1u64
+            assert (rd_u64(buf + 512u64) ?? 0u64) == 1710054000u64
+            assert (rd_u32(buf + 520u64) ?? 0u32) == 250_000_000u32
+        }
+    }
+}
+
+test "env splitpath cp932 locale mbcs heap aligned and process" {
+    provide { port_guest_mem.GuestMemSys } {
+        let heap = win32_crt.CrtHeap.new()?
+        let href = heap.share()
+        defer heap.destroy()
+        let buf = t_alloc(4096u64)
+        defer t_free(buf, 4096u64)
+        provide { win32_crt.CrtAllocator.SharedHeap(move href), UcrtSysHost.Unavailable } {
+            provide { MockClockHost(1000i64, 0u32), x86_eh.GuestDispatch.Unavailable } {
+                let crt = win32_crt.CrtState.default_state()?
+                defer crt.destroy()
+                let sys = UcrtSysState.new()?
+                defer sys.destroy()
+
+                // _putenv_s -> _wgetenv / _dupenv_s + *__p__environ sync.
+                t_put_cstr(buf, "MY_KEY")
+                t_put_cstr(buf + 16u64, "hello")
+                assert dispatch_by_name(mut sys, mut crt, "_putenv_s", args4(buf, buf + 16u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+                t_put_wstr(buf + 32u64, "my_key")
+                let wv = dispatch_by_name(mut sys, mut crt, "_wgetenv", args4(buf + 32u64, 0u64, 0u64, 0u64), xmm0_none()).rax
+                assert wv != 0u64 && t_get_wstr(wv) == "hello"
+                assert dispatch_by_name(mut sys, mut crt, "_dupenv_s", args4(buf + 64u64, buf + 72u64, buf, 0u64), xmm0_none()).rax == 0u64
+                let dp = rd_u64(buf + 64u64) ?? 0u64
+                assert dp != 0u64 && t_get_cstr(dp) == "hello"
+                assert (rd_u64(buf + 72u64) ?? 0u64) == 6u64
+                win32_crt.crt_free(dp)
+
+                // _searchenv_s / _stat32 / _findfirst64 / _getdiskfree / _get_pgmptr.
+                t_put_cstr(buf + 96u64, "PATH=C:\\Bin")
+                let _ = dispatch_by_name(mut sys, mut crt, "_putenv", args4(buf + 96u64, 0u64, 0u64, 0u64), xmm0_none())
+                t_put_cstr(buf + 128u64, "tool.exe")
+                t_put_cstr(buf + 144u64, "PATH")
+                assert dispatch_by_name(mut sys, mut crt, "_searchenv_s", args4(buf + 128u64, buf + 144u64, buf + 160u64, 64u64), xmm0_none()).rax == 0u64
+                assert t_get_cstr(buf + 160u64) == "C:\\Bin\\tool.exe"
+                assert dispatch_by_name(mut sys, mut crt, "_stat32", args4(buf + 160u64, buf + 256u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+                assert (rd_i32(buf + 256u64 + 20u64) ?? 0i32) == 1234i32
+                t_put_cstr(buf + 320u64, "C:\\Bin\\*")
+                let fh = dispatch_by_name(mut sys, mut crt, "_findfirst64", args4(buf + 320u64, buf + 384u64, 0u64, 0u64), xmm0_none()).rax
+                assert fh == 0x55u64
+                assert t_get_cstr(buf + 384u64 + 40u64) == "tool.exe"
+                assert dispatch_by_name(mut sys, mut crt, "_findclose", args4(fh, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+                assert dispatch_by_name(mut sys, mut crt, "_get_pgmptr", args4(buf + 352u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+                assert t_get_cstr(rd_u64(buf + 352u64) ?? 0u64) == "C:\\Games\\App.exe"
+
+                // Locale & CP932 _setmbcp + Shift-JIS + _wcreate_locale + _makepath_s trailing 0x5C safety.
+                assert dispatch_by_name(mut sys, mut crt, "_setmbcp", args4(932u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+                assert dispatch_by_name(mut sys, mut crt, "_getmbcp", args0(), xmm0_none()).rax == 932u64
+                assert dispatch_by_name(mut sys, mut crt, "_mbbtombc", args4(0x41u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0x8260u64
+                assert dispatch_by_name(mut sys, mut crt, "_mbctombb", args4(0x8260u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0x41u64
+                assert dispatch_by_name(mut sys, mut crt, "_mbctokata", args4(0x829Fu64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0x8340u64
+                assert dispatch_by_name(mut sys, mut crt, "_mbctohira", args4(0x8340u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0x829Fu64
+                assert dispatch_by_name(mut sys, mut crt, "__initialize_lconv_for_unsigned_char", args0(), xmm0_none()).rax == 0u64
+                let lc = win32_crt.crt_localeconv(mut crt)
+                assert (rd_u8(lc + 80u64) ?? 0u8) == 0xFFu8
+
+                // CP932 '表' = [0x95, 0x5C] at end of dir must still get a '\\' separator in _makepath_s.
+                let dir_va = buf + 1024u64
+                assert wr_u8(dir_va, 0x95u8)
+                assert wr_u8(dir_va + 1u64, 0x5Cu8)
+                assert wr_u8(dir_va + 2u64, 0u8)
+                t_put_cstr(buf + 1040u64, "a")
+                t_put_cstr(buf + 1048u64, "txt")
+                let mstk = buf + 1056u64
+                assert wr_u64(mstk, buf + 1040u64)
+                assert wr_u64(mstk + 8u64, buf + 1048u64)
+                assert dispatch_by_name(mut sys, mut crt, "_makepath_s", win32_crt.Win64Args { rcx: buf + 1088u64, rdx: 32u64, r8: 0u64, r9: dir_va, stack_args_va: mstk }, xmm0_none()).rax == 0u64
+                assert (rd_u8(buf + 1088u64 + 2u64) ?? 0u8) == 0x5Cu8
+                assert (rd_u8(buf + 1088u64 + 3u64) ?? 0u8) == 0x61u8
+
+                t_put_wstr(buf + 1152u64, "Japanese_Japan.932")
+                let loc = dispatch_by_name(mut sys, mut crt, "_wcreate_locale", args4(0u64, buf + 1152u64, 0u64, 0u64), xmm0_none()).rax
+                assert loc != 0u64
+                assert dispatch_by_name(mut sys, mut crt, "___mb_cur_max_l_func", args4(loc, 0u64, 0u64, 0u64), xmm0_none()).rax == 2u64
+                assert try_free_locale(mut sys, loc)
+
+                // Heap aligned-offset allocation, realloc, msize, and honest _heapwalk.
+                let ap = dispatch_by_name(mut sys, mut crt, "_aligned_offset_malloc", args4(100u64, 64u64, 7u64, 0u64), xmm0_none()).rax
+                assert ap != 0u64 && ((ap + 7u64) & 63u64) == 0u64
+                assert dispatch_by_name(mut sys, mut crt, "_aligned_msize", args4(ap, 64u64, 7u64, 0u64), xmm0_none()).rax == 100u64
+                assert wr_u64(ap, 0xCAFE_BABE_1234_5678u64)
+                let ap2 = dispatch_by_name(mut sys, mut crt, "_aligned_offset_realloc", args4(ap, 200u64, 64u64, 11u64), xmm0_none()).rax
+                assert ap2 != 0u64 && ((ap2 + 11u64) & 63u64) == 0u64
+                assert (rd_u64(ap2) ?? 0u64) == 0xCAFE_BABE_1234_5678u64
+                assert try_aligned_free(mut sys, ap2)
+                assert arg_i32(dispatch_by_name(mut sys, mut crt, "_heapwalk", args4(buf + 1280u64, 0u64, 0u64, 0u64), xmm0_none()).rax) == -5i32
+                assert get_errno(mut crt) == ENOSYS
+
+                // Errno formatting (_strerror / _strerror_s / _wcserror / _wcserror_s).
+                set_errno(mut crt, ENOENT)
+                t_put_cstr(buf + 1344u64, "open")
+                let se = dispatch_by_name(mut sys, mut crt, "_strerror", args4(buf + 1344u64, 0u64, 0u64, 0u64), xmm0_none()).rax
+                assert se != 0u64 && t_get_cstr(se).starts_with("open: ") && t_get_cstr(se).ends_with("\n")
+                assert dispatch_by_name(mut sys, mut crt, "_strerror_s", args4(buf + 1408u64, 64u64, buf + 1344u64, 0u64), xmm0_none()).rax == 0u64
+                assert t_get_cstr(buf + 1408u64) == t_get_cstr(se)
+                let we = dispatch_by_name(mut sys, mut crt, "_wcserror", args4(EINVAL.cast_unsigned().to_u64(), 0u64, 0u64, 0u64), xmm0_none()).rax
+                assert we != 0u64 && t_get_wstr(we) == "Invalid argument"
+                assert dispatch_by_name(mut sys, mut crt, "_wcserror_s", args4(buf + 1536u64, 32u64, EINVAL.cast_unsigned().to_u64(), 0u64), xmm0_none()).rax == 0u64
+                assert t_get_wstr(buf + 1536u64) == "Invalid argument"
+
+                // Runtime NLG preserve_rax, terminate/unexpected/gsfailure, dispatch_va, & process honest ENOSYS.
+                assert dispatch_by_name(mut sys, mut crt, "set_terminate", args4(0x2000_0000u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+                assert dispatch_by_name(mut sys, mut crt, "_get_terminate", args0(), xmm0_none()).rax == 0x2000_0000u64
+                assert dispatch_by_name(mut sys, mut crt, "set_unexpected", args4(0x2000_0010u64, 0u64, 0u64, 0u64), xmm0_none()).rax == 0u64
+                assert dispatch_by_name(mut sys, mut crt, "_get_unexpected", args0(), xmm0_none()).rax == 0x2000_0010u64
+                assert dispatch_by_name(mut sys, mut crt, "__report_gsfailure", args0(), xmm0_none()).outcome is .ExitProcess(_)
+                assert dispatch_by_name(mut sys, mut crt, "__NLG_Dispatch2", args0(), xmm0_none()).preserve_rax
+                let tid_id = export_id_by_name("__threadid") ?? 0u64
+                assert dispatch_va(mut sys, mut crt, DISPATCH_BASE + tid_id * DISPATCH_STRIDE, args0(), xmm0_none()).rax == 77u64
+                assert dispatch_va(mut sys, mut crt, DISPATCH_END, args0(), xmm0_none()).outcome is .Unimplemented
+                t_put_cstr(buf + 1312u64, "echo hi")
+                assert arg_i32(dispatch_by_name(mut sys, mut crt, "system", args4(buf + 1312u64, 0u64, 0u64, 0u64), xmm0_none()).rax) == -1i32
+                assert get_errno(mut crt) == ENOSYS
+                assert dispatch_by_name(mut sys, mut crt, "system", args0(), xmm0_none()).rax == 0u64
+            }
+        }
+    }
+}

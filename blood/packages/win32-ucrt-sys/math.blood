@@ -1,0 +1,841 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/math.rs, Wine 12.0-rc2
+// dlls/msvcrt/{math,except}.c (Copyright 2000 Jon Griffiths, 2005 Juan Lang),
+// and Wine libs/musl/src/math/{frexp,frexpf,nextafter,nextafterf}.c
+// (Copyright 2005-2020 Rich Felker et al., MIT).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// UCRT core math exports not covered by `win32_crt`: inverse hyperbolics,
+/// `cbrt`/`erf`/`erfc`/`expm1`/`log1p`/`fdim`/`fma`, `_hypot`/`hypotf`,
+/// `_chgsign*`/`_copysign*`, `frexpf`/`ldexpf`/`scalbn*`/`scalbln*`/`_scalb*`,
+/// `ilogb*`/`logb*`, bit-exact `nextafter*`/`nexttoward*`, MXCSR-honoring
+/// `rint*`/`nearbyintl`/`lrint*`/`llrint*`/`lround*`/`llround*`, bit-exact
+/// IEEE-754 `remainder*`/`remquo*` (31-bit signed quotient), `_get_FMA3_enable`
+/// / `_set_FMA3_enable`, `_except1`, and `_fpieee_flt`.
+namespace win32_ucrt_sys
+
+priv const F64_SIGN_BIT: u64 = 0x8000_0000_0000_0000u64
+priv const F64_EXP_MASK: u64 = 0x7FF0_0000_0000_0000u64
+priv const F64_FRAC_MASK: u64 = 0x000F_FFFF_FFFF_FFFFu64
+priv const F64_QNAN_BIT: u64 = 0x0008_0000_0000_0000u64
+priv const F64_INF_BITS: u64 = 0x7FF0_0000_0000_0000u64
+priv const F64_IMP_BIT: u64 = 0x0010_0000_0000_0000u64
+
+priv const F32_SIGN_BIT: u32 = 0x8000_0000u32
+priv const F32_EXP_MASK: u32 = 0x7F80_0000u32
+priv const F32_FRAC_MASK: u32 = 0x007F_FFFFu32
+priv const F32_QNAN_BIT: u32 = 0x0040_0000u32
+priv const F32_INF_BITS: u32 = 0x7F80_0000u32
+
+pub const LN_2_F64: f64 = 0.693147180559945309417232121458176568
+pub const LOG10_E_F64: f64 = 0.434294481903251827651128918916605082
+priv const TWO_POW_28: f64 = 268435456.0
+priv const TWO_POW_NEG28: f64 = 3.7252902984619140625e-9
+priv const I32_MIN_F64: f64 = -2147483648.0
+priv const I64_MIN_F64: f64 = -9223372036854775808.0
+
+priv const EXC_RECORD_SIZE: u64 = 152u64
+priv const CONTEXT_SIZE: u64 = 1232u64
+priv const CONTEXT_FLAGS_OFF: u64 = 0x30u64
+priv const CONTEXT_MXCSR_OFF: u64 = 0x34u64
+priv const CONTEXT_XMM0_OFF: u64 = 0x1A0u64
+priv const CONTEXT_XMM2_OFF: u64 = 0x1C0u64
+priv const CONTEXT_FLOATING_POINT: u32 = 0x0010_0008u32
+priv const IEEE_RECORD_SIZE: u64 = 112u64
+priv const IEEE_RESULT_OFF: u64 = 80u64
+
+pub fn quiet_nan64(x: f64) -> f64 {
+    std.f64.from_bits(x.to_bits() | F64_QNAN_BIT)
+}
+
+pub fn quiet_nan32(x: f32) -> f32 {
+    std.f32.from_bits(x.to_bits() | F32_QNAN_BIT)
+}
+
+pub fn is_sign_neg64(x: f64) -> bool {
+    (x.to_bits() & F64_SIGN_BIT) != 0u64
+}
+
+pub fn is_sign_neg32(x: f32) -> bool {
+    (x.to_bits() & F32_SIGN_BIT) != 0u32
+}
+
+pub fn is_subnormal64(x: f64) -> bool {
+    let b = x.to_bits() & (F64_SIGN_BIT ^ std.u64.MAX)
+    b != 0u64 && (b & F64_EXP_MASK) == 0u64
+}
+
+pub fn is_subnormal32(x: f32) -> bool {
+    let b = x.to_bits() & (F32_SIGN_BIT ^ std.u32.MAX)
+    b != 0u32 && (b & F32_EXP_MASK) == 0u32
+}
+
+pub fn ldexp64_raw(x: f64, exp_in: i32) -> f64 {
+    if !std.f64.is_finite(x) || x == 0.0 || exp_in == 0i32 { return x }
+    let cur = x
+    let rem = exp_in
+    while rem > 1023i32 {
+        cur = cur * std.f64.from_bits(0x7FE0_0000_0000_0000u64)
+        rem -= 1023i32
+        if !std.f64.is_finite(cur) { return cur }
+    }
+    while rem < -1022i32 {
+        cur = cur * std.f64.from_bits(0x0010_0000_0000_0000u64)
+        rem += 1022i32
+        if cur == 0.0 { return cur }
+    }
+    let scale = std.f64.from_bits(((rem + 1023i32).cast_unsigned().to_u64()) << 52)
+    cur * scale
+}
+
+pub fn ldexp32_raw(x: f32, exp_in: i32) -> f32 {
+    if !std.f32.is_finite(x) || x == 0.0f32 || exp_in == 0i32 { return x }
+    let cur = x
+    let rem = exp_in
+    while rem > 127i32 {
+        cur = cur * std.f32.from_bits(0x7F00_0000u32)
+        rem -= 127i32
+        if !std.f32.is_finite(cur) { return cur }
+    }
+    while rem < -126i32 {
+        cur = cur * std.f32.from_bits(0x0080_0000u32)
+        rem += 126i32
+        if cur == 0.0f32 { return cur }
+    }
+    let scale = std.f32.from_bits(((rem + 127i32).cast_unsigned()) << 23)
+    cur * scale
+}
+
+pub fn frexp64_raw(x: f64) -> (f64, i32) {
+    let bits = x.to_bits()
+    let sign = bits & F64_SIGN_BIT
+    let exp = (bits >> 52) & 0x7FFu64
+    let frac = bits & F64_FRAC_MASK
+    if exp == 0x7FFu64 { return (x, 0i32) }
+    if exp == 0u64 {
+        if frac == 0u64 { return (x, 0i32) }
+        let lz = std.u64.leading_zeros(frac)
+        let sh = lz - 11u64
+        let norm_frac = (frac << sh) & F64_FRAC_MASK
+        let out = std.f64.from_bits(sign | (0x3FEu64 << 52) | norm_frac)
+        return (out, -1021i32 - sh.to_u32().cast_signed())
+    }
+    let out = std.f64.from_bits(sign | (0x3FEu64 << 52) | frac)
+    (out, exp.to_u32().cast_signed() - 1022i32)
+}
+
+pub fn frexp32_raw(x: f32) -> (f32, i32) {
+    let bits = x.to_bits()
+    let sign = bits & F32_SIGN_BIT
+    let exp = (bits >> 23) & 0xFFu32
+    let frac = bits & F32_FRAC_MASK
+    if exp == 0xFFu32 { return (x, 0i32) }
+    if exp == 0u32 {
+        if frac == 0u32 { return (x, 0i32) }
+        let lz = std.u64.leading_zeros(frac.to_u64())
+        let sh = (lz - 40u64).to_u32()
+        let norm_frac = (frac << sh) & F32_FRAC_MASK
+        let out = std.f32.from_bits(sign | (0x7Eu32 << 23) | norm_frac)
+        return (out, -125i32 - sh.cast_signed())
+    }
+    let out = std.f32.from_bits(sign | (0x7Eu32 << 23) | frac)
+    (out, exp.cast_signed() - 126i32)
+}
+
+// ---------------------------------------------------------------------------
+// Inverse hyperbolics & elementary wrappers
+// ---------------------------------------------------------------------------
+
+pub fn acosh64_raw(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return quiet_nan64(x) }
+    if x < 1.0 { return std.f64.NAN }
+    if x == 1.0 { return 0.0 }
+    if std.f64.is_infinite(x) { return x }
+    if x >= TWO_POW_28 { return std.f64.ln(x) + LN_2_F64 }
+    if x >= 2.0 {
+        let t = x * x
+        return std.f64.ln(2.0 * x - 1.0 / (x + std.f64.sqrt(t - 1.0)))
+    }
+    let t = x - 1.0
+    std.f64.log1p(t + std.f64.sqrt(2.0 * t + t * t))
+}
+
+pub fn asinh64_raw(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return quiet_nan64(x) }
+    if !std.f64.is_finite(x) || x == 0.0 { return x }
+    let ax = std.f64.abs(x)
+    let r = if ax < TWO_POW_NEG28 {
+        ax
+    } else if ax >= TWO_POW_28 {
+        std.f64.ln(ax) + LN_2_F64
+    } else if ax > 2.0 {
+        std.f64.ln(2.0 * ax + 1.0 / (std.f64.sqrt(ax * ax + 1.0) + ax))
+    } else {
+        let t = ax * ax
+        std.f64.log1p(ax + t / (1.0 + std.f64.sqrt(1.0 + t)))
+    }
+    std.f64.copysign(r, x)
+}
+
+pub fn atanh64_raw(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return quiet_nan64(x) }
+    if x == 0.0 { return x }
+    let ax = std.f64.abs(x)
+    if ax > 1.0 { return std.f64.NAN }
+    if ax == 1.0 { return std.f64.copysign(std.f64.INFINITY, x) }
+    let r = if ax < 0.5 {
+        let t = ax + ax
+        0.5 * std.f64.log1p(t + t * ax / (1.0 - ax))
+    } else {
+        0.5 * std.f64.log1p((ax + ax) / (1.0 - ax))
+    }
+    std.f64.copysign(r, x)
+}
+
+pub fn ucrt_acosh(mut crt: win32_crt.CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if x < 1.0 { set_errno(mut crt, EDOM) }
+    acosh64_raw(x)
+}
+
+pub fn ucrt_acoshf(mut crt: win32_crt.CrtState, x: f32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if x < 1.0f32 { set_errno(mut crt, EDOM) }
+    if std.f32.is_nan(x) { return quiet_nan32(x) }
+    acosh64_raw(x.to_f64()).to_f32()
+}
+
+pub fn ucrt_asinhf(x: f32) -> f32 {
+    if std.f32.is_nan(x) { return quiet_nan32(x) }
+    asinh64_raw(x.to_f64()).to_f32()
+}
+
+pub fn ucrt_atanh(mut crt: win32_crt.CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let ax = std.f64.abs(x)
+    if ax > 1.0 {
+        set_errno(mut crt, EDOM)
+    } else if ax == 1.0 {
+        set_errno(mut crt, ERANGE)
+    }
+    atanh64_raw(x)
+}
+
+pub fn ucrt_atanhf(mut crt: win32_crt.CrtState, x: f32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let ax = std.f32.abs(x)
+    if ax > 1.0f32 {
+        set_errno(mut crt, EDOM)
+    } else if ax == 1.0f32 {
+        set_errno(mut crt, ERANGE)
+    }
+    if std.f32.is_nan(x) { return quiet_nan32(x) }
+    atanh64_raw(x.to_f64()).to_f32()
+}
+
+pub fn ucrt_fdim(x: f64, y: f64) -> f64 {
+    if std.f64.is_nan(x) { x } else if std.f64.is_nan(y) { y } else if x > y { x - y } else { 0.0 }
+}
+
+pub fn ucrt_fdimf(x: f32, y: f32) -> f32 {
+    if std.f32.is_nan(x) { x } else if std.f32.is_nan(y) { y } else if x > y { x - y } else { 0.0f32 }
+}
+
+pub fn ucrt_chgsign(x: f64) -> f64 {
+    std.f64.from_bits(x.to_bits() ^ F64_SIGN_BIT)
+}
+
+pub fn ucrt_chgsignf(x: f32) -> f32 {
+    std.f32.from_bits(x.to_bits() ^ F32_SIGN_BIT)
+}
+
+pub fn ucrt_frexpf(x: f32, e_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if !std.f32.is_finite(x) { return x }
+    let pair = frexp32_raw(x)
+    if e_va != 0u64 { let _ = wr_i32(e_va, pair.1) }
+    pair.0
+}
+
+pub fn ucrt_ldexpf(mut crt: win32_crt.CrtState, x: f32, e: i32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let r = ldexp32_raw(x, e)
+    if std.f32.is_finite(x) && x != 0.0f32 && (!std.f32.is_finite(r) || r == 0.0f32) {
+        set_errno(mut crt, ERANGE)
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// ilogb / logb / nextafter / nexttoward
+// ---------------------------------------------------------------------------
+
+priv fn integer_exponent(bits: u64, frac_bits: u32, exp_mask: u64) -> i32 {
+    let exp = (bits >> frac_bits) & exp_mask
+    let bias = (exp_mask >> 1).to_u32().cast_signed()
+    if exp == exp_mask { return std.i32.MAX }
+    if exp != 0u64 { return exp.to_u32().cast_signed() - bias }
+    let frac = bits & ((1u64 << frac_bits) - 1u64)
+    if frac == 0u64 { return std.i32.MIN }
+    let ilog2 = (63u64 - std.u64.leading_zeros(frac)).to_u32().cast_signed()
+    1i32 - bias - frac_bits.cast_signed() + ilog2
+}
+
+pub fn ucrt_ilogb(x: f64) -> i32 {
+    integer_exponent(x.to_bits(), 52u32, 0x7FFu64)
+}
+
+pub fn ucrt_logb(mut crt: win32_crt.CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if std.f64.is_nan(x) { return quiet_nan64(x) }
+    if std.f64.is_infinite(x) { return std.f64.INFINITY }
+    if x == 0.0 {
+        set_errno(mut crt, ERANGE)
+        return std.f64.NEG_INFINITY
+    }
+    ucrt_ilogb(x).to_f64()
+}
+
+pub fn ucrt_logbf(mut crt: win32_crt.CrtState, x: f32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if std.f32.is_nan(x) { return quiet_nan32(x) }
+    if std.f32.is_infinite(x) { return std.f32.INFINITY }
+    if x == 0.0f32 {
+        set_errno(mut crt, ERANGE)
+        return std.f32.NEG_INFINITY
+    }
+    integer_exponent(x.to_bits().to_u64(), 23u32, 0xFFu64).to_f64().to_f32()
+}
+
+priv fn nextafter64_raw(x: f64, y: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return x + y }
+    if x == y { return y }
+    let ux = x.to_bits()
+    if (ux << 1) == 0u64 {
+        return std.f64.from_bits((y.to_bits() & F64_SIGN_BIT) | 1u64)
+    }
+    let ax = ux & (F64_SIGN_BIT ^ std.u64.MAX)
+    let ay = y.to_bits() & (F64_SIGN_BIT ^ std.u64.MAX)
+    let same_sign = ((ux ^ y.to_bits()) & F64_SIGN_BIT) == 0u64
+    let next = if !same_sign || ax > ay { ux - 1u64 } else { ux + 1u64 }
+    std.f64.from_bits(next)
+}
+
+priv fn nextafter32_raw(x: f32, y: f32) -> f32 {
+    if std.f32.is_nan(x) || std.f32.is_nan(y) { return x + y }
+    if x == y { return y }
+    let ux = x.to_bits()
+    if (ux << 1) == 0u32 {
+        return std.f32.from_bits((y.to_bits() & F32_SIGN_BIT) | 1u32)
+    }
+    let ax = ux & (F32_SIGN_BIT ^ std.u32.MAX)
+    let ay = y.to_bits() & (F32_SIGN_BIT ^ std.u32.MAX)
+    let same_sign = ((ux ^ y.to_bits()) & F32_SIGN_BIT) == 0u32
+    let next = if !same_sign || ax > ay { ux - 1u32 } else { ux + 1u32 }
+    std.f32.from_bits(next)
+}
+
+pub fn ucrt_nextafter(mut crt: win32_crt.CrtState, x: f64, y: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if x.to_bits() == y.to_bits() && (x == 0.0 || is_subnormal64(x)) {
+        set_errno(mut crt, ERANGE)
+        return y
+    }
+    let r = nextafter64_raw(x, y)
+    if x != y && (std.f64.is_infinite(r) || is_subnormal64(r) || r == 0.0) {
+        set_errno(mut crt, ERANGE)
+    }
+    r
+}
+
+pub fn ucrt_nextafterf(mut crt: win32_crt.CrtState, x: f32, y: f32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if x.to_bits() == y.to_bits() && (x == 0.0f32 || is_subnormal32(x)) {
+        set_errno(mut crt, ERANGE)
+        return y
+    }
+    let r = nextafter32_raw(x, y)
+    if x != y && (std.f32.is_infinite(r) || is_subnormal32(r) || r == 0.0f32) {
+        set_errno(mut crt, ERANGE)
+    }
+    r
+}
+
+pub fn ucrt_nexttowardf(mut crt: win32_crt.CrtState, x: f32, toward: f64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if std.f32.is_nan(x) || std.f64.is_nan(toward) {
+        return (x.to_f64() + toward).to_f32()
+    }
+    let x64 = x.to_f64()
+    if x64 == toward {
+        return toward.to_f32()
+    }
+    ucrt_nextafterf(mut crt, x, if toward > x64 { std.f32.INFINITY } else { std.f32.NEG_INFINITY })
+}
+
+// ---------------------------------------------------------------------------
+// MXCSR-honoring rounding (`rint*`, `nearbyintl`, `lrint*`, `llrint*`, `lround*`)
+// ---------------------------------------------------------------------------
+
+priv fn integral_bits(
+    mut state: UcrtSysState,
+    bits: u64,
+    frac_bits: u32,
+    exp_bits: u32,
+    inexact: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let sign = bits & (1u64 << (frac_bits + exp_bits))
+    let mag = bits ^ sign
+    let exp = (mag >> frac_bits).to_u32()
+    let max_exp = (1u32 << exp_bits) - 1u32
+    let bias = max_exp >> 1
+    if exp == max_exp {
+        let quiet = 1u64 << (frac_bits - 1u32)
+        if (mag & quiet) == 0u64 && (mag & (quiet - 1u64)) != 0u64 {
+            let m = get_mxcsr(state)
+            set_mxcsr(mut state, m | 1u32)
+            return bits | quiet
+        }
+        return bits
+    }
+    if mag == 0u64 || exp >= bias + frac_bits { return bits }
+    let mxcsr = get_mxcsr(state)
+    if exp == 0u32 && (mxcsr & 0x40u32) != 0u32 { return sign }
+    let truncated: u64 = 0u64
+    let step: u64 = 0u64
+    let nearest_up = false
+    if exp < bias {
+        let half = (bias - 1u32).to_u64() << frac_bits
+        step = bias.to_u64() << frac_bits
+        nearest_up = mag > half
+    } else {
+        step = 1u64 << (bias + frac_bits - exp)
+        let tail = mag & (step - 1u64)
+        if tail == 0u64 { return bits }
+        let odd = exp == bias || (mag & step) != 0u64
+        truncated = mag - tail
+        nearest_up = tail > (step >> 1) || (tail == (step >> 1) && odd)
+    }
+    let inc = match (mxcsr >> 13) & 3u32 {
+        0u32 => nearest_up
+        1u32 => sign != 0u64
+        2u32 => sign == 0u64
+        _ => false
+    }
+    if inexact {
+        set_mxcsr(mut state, mxcsr | 0x20u32)
+    }
+    sign | (truncated + (if inc { step } else { 0u64 }))
+}
+
+pub fn ucrt_nearbyint(
+    mut state: UcrtSysState,
+    x: f64,
+) -> f64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    std.f64.from_bits(integral_bits(mut state, x.to_bits(), 52u32, 11u32, false))
+}
+
+pub fn ucrt_rint(
+    mut state: UcrtSysState,
+    x: f64,
+) -> f64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    std.f64.from_bits(integral_bits(mut state, x.to_bits(), 52u32, 11u32, true))
+}
+
+pub fn ucrt_rintf(
+    mut state: UcrtSysState,
+    x: f32,
+) -> f32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    std.f32.from_bits(integral_bits(mut state, x.to_bits().to_u64(), 23u32, 8u32, true).to_u32())
+}
+
+priv fn rounded_integer(
+    mut crt: win32_crt.CrtState,
+    value: f64,
+    minimum: f64,
+) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    if value >= minimum && value < -minimum {
+        .Some(value.to_i64())
+    } else {
+        set_errno(mut crt, EDOM)
+        .None
+    }
+}
+
+priv fn checked_rint(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    value: f64,
+    minimum: f64,
+) -> i64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if rounded_integer(mut crt, value, minimum) is .Some(v) {
+        v
+    } else {
+        let m = get_mxcsr(state)
+        set_mxcsr(mut state, m | 1u32)
+        0i64
+    }
+}
+
+pub fn ucrt_lrint(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    x: f64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let r = ucrt_rint(mut state, x)
+    checked_rint(mut state, mut crt, r, I32_MIN_F64).cast_unsigned().to_u32().cast_signed()
+}
+
+pub fn ucrt_lrintf(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    x: f32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let r = ucrt_rintf(mut state, x).to_f64()
+    checked_rint(mut state, mut crt, r, I32_MIN_F64).cast_unsigned().to_u32().cast_signed()
+}
+
+pub fn ucrt_llrint(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    x: f64,
+) -> i64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let r = ucrt_rint(mut state, x)
+    checked_rint(mut state, mut crt, r, I64_MIN_F64)
+}
+
+pub fn ucrt_llrintf(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    x: f32,
+) -> i64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let r = ucrt_rintf(mut state, x).to_f64()
+    checked_rint(mut state, mut crt, r, I64_MIN_F64)
+}
+
+pub fn ucrt_lround(mut crt: win32_crt.CrtState, x: f64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    (rounded_integer(mut crt, std.f64.round(x), I32_MIN_F64) ?? 0i64).cast_unsigned().to_u32().cast_signed()
+}
+
+pub fn ucrt_lroundf(mut crt: win32_crt.CrtState, x: f32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    (rounded_integer(mut crt, std.f32.round(x).to_f64(), I32_MIN_F64) ?? 0i64).cast_unsigned().to_u32().cast_signed()
+}
+
+pub fn ucrt_llround(mut crt: win32_crt.CrtState, x: f64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    rounded_integer(mut crt, std.f64.round(x), I64_MIN_F64) ?? 0i64
+}
+
+pub fn ucrt_llroundf(mut crt: win32_crt.CrtState, x: f32) -> i64 needs { port_guest_mem.GuestMemSys } {
+    rounded_integer(mut crt, std.f32.round(x).to_f64(), I64_MIN_F64) ?? 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Exact IEEE-754 remainder & 31-bit signed remquo
+// ---------------------------------------------------------------------------
+
+priv fn norm_sig64(v: f64) -> (u64, i32) {
+    let bits = v.to_bits() & (F64_SIGN_BIT ^ std.u64.MAX)
+    let exp = (bits >> 52).to_u32().cast_signed()
+    let frac = bits & F64_FRAC_MASK
+    if exp != 0i32 {
+        (frac | F64_IMP_BIT, exp)
+    } else {
+        let lz = std.u64.leading_zeros(frac)
+        let sh = (lz - 11u64).to_u32()
+        (frac << sh, 1i32 - sh.cast_signed())
+    }
+}
+
+priv fn pack_sig64(r_in: u64, rexp_in: i32, neg: bool) -> f64 {
+    let sign = if neg { F64_SIGN_BIT } else { 0u64 }
+    if r_in == 0u64 { return std.f64.from_bits(sign) }
+    let r = r_in
+    let rexp = rexp_in
+    if (r & F64_IMP_BIT) == 0u64 {
+        let lz = std.u64.leading_zeros(r)
+        let sh = (lz - 11u64).to_u32()
+        r = r << sh
+        rexp -= sh.cast_signed()
+    }
+    if rexp <= 0i32 {
+        let sh = (1i32 - rexp).cast_unsigned()
+        if sh >= 64u32 { return std.f64.from_bits(sign) }
+        return std.f64.from_bits(sign | (r >> sh))
+    }
+    std.f64.from_bits(sign | (rexp.cast_unsigned().to_u64() << 52) | (r & F64_FRAC_MASK))
+}
+
+@overflow(wrap)
+priv fn remquo64_core(x: f64, y: f64) -> (f64, i32) {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) { return (x + y, 0i32) }
+    if (y.to_bits() << 1) == 0u64 || std.f64.is_infinite(x) { return (std.f64.NAN, 0i32) }
+    if std.f64.is_infinite(y) || (x.to_bits() << 1) == 0u64 { return (x, 0i32) }
+    let x_neg = is_sign_neg64(x)
+    let y_neg = is_sign_neg64(y)
+    let pa = norm_sig64(x)
+    let pb = norm_sig64(y)
+    let a = pa.0
+    let ea = pa.1
+    let b = pb.0
+    let eb = pb.1
+    let r: u64 = a
+    let rexp: i32 = eb
+    let q: u32 = 0u32
+    let flip = false
+    if ea >= eb {
+        if r >= b {
+            r -= b
+            q = 1u32
+        }
+        let steps = (ea - eb).cast_unsigned()
+        for _ in 0u32..steps {
+            r = r << 1
+            q = q << 1
+            if r >= b {
+                r -= b
+                q = q | 1u32
+            }
+        }
+        let r2 = r << 1
+        if r2 > b || (r2 == b && (q & 1u32) != 0u32) {
+            r = b - r
+            q = q + 1u32
+            flip = true
+        }
+    } else if ea == eb - 1i32 {
+        if a > b {
+            r = (b << 1) - a
+            rexp = eb - 1i32
+            q = 1u32
+            flip = true
+        } else {
+            return (x, 0i32)
+        }
+    } else {
+        return (x, 0i32)
+    }
+    let rem = pack_sig64(r, rexp, x_neg != flip)
+    let q_signed = (q & 0x7FFF_FFFFu32).cast_signed()
+    (rem, if x_neg != y_neg { -q_signed } else { q_signed })
+}
+
+pub fn ucrt_remainder(mut crt: win32_crt.CrtState, x: f64, y: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if (y.to_bits() << 1) == 0u64 || std.f64.is_infinite(x) { set_errno(mut crt, EDOM) }
+    remquo64_core(x, y).0
+}
+
+pub fn ucrt_remainderf(mut crt: win32_crt.CrtState, x: f32, y: f32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if (y.to_bits() << 1) == 0u32 || std.f32.is_infinite(x) { set_errno(mut crt, EDOM) }
+    if std.f32.is_nan(x) || std.f32.is_nan(y) { return x + y }
+    remquo64_core(x.to_f64(), y.to_f64()).0.to_f32()
+}
+
+pub fn ucrt_remquo(
+    mut crt: win32_crt.CrtState,
+    x: f64,
+    y: f64,
+    out_va: u64,
+) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if (y.to_bits() << 1) == 0u64 || std.f64.is_infinite(x) { set_errno(mut crt, EDOM) }
+    let pair = remquo64_core(x, y)
+    if out_va != 0u64 { let _ = wr_i32(out_va, pair.1) }
+    pair.0
+}
+
+pub fn ucrt_remquof(
+    mut crt: win32_crt.CrtState,
+    x: f32,
+    y: f32,
+    out_va: u64,
+) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if (y.to_bits() << 1) == 0u32 || std.f32.is_infinite(x) { set_errno(mut crt, EDOM) }
+    if std.f32.is_nan(x) || std.f32.is_nan(y) {
+        if out_va != 0u64 { let _ = wr_i32(out_va, 0i32) }
+        return x + y
+    }
+    let pair = remquo64_core(x.to_f64(), y.to_f64())
+    if out_va != 0u64 { let _ = wr_i32(out_va, pair.1) }
+    pair.0.to_f32()
+}
+
+// ---------------------------------------------------------------------------
+// FMA3 CRT switch
+// ---------------------------------------------------------------------------
+
+pub fn ucrt_get_fma3_enable(state: UcrtSysState) -> i32 needs { UcrtSysHost } {
+    if state.fma3_enabled && UcrtSysHost.fma3_available() { 1i32 } else { 0i32 }
+}
+
+pub fn ucrt_set_fma3_enable(mut state: UcrtSysState, flag: i32) -> i32 needs { UcrtSysHost } {
+    let enabled = flag != 0i32 && UcrtSysHost.fma3_available()
+    state.fma3_enabled = enabled
+    if enabled { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// `_except1` and `_fpieee_flt`
+// ---------------------------------------------------------------------------
+
+priv fn math_exception(fpe: u32, cw: u32, result: f64) -> Result<(f64, u32), u32> {
+    if fpe == 0u32 { return .Ok((result, 0u32)) }
+    let tz = std.u32.trailing_zeros(fpe)
+    let reason: u32 = 0u32
+    let status: u32 = 0u32
+    let exc: u32 = 0u32
+    match tz {
+        0u32 => {
+            reason = 1u32
+            status = 8u32
+            exc = FLT_OVERFLOW
+        }
+        1u32 => {
+            reason = 2u32
+            status = 16u32
+            exc = FLT_UNDERFLOW
+        }
+        2u32 => {
+            reason = 4u32
+            status = 4u32
+            exc = FLT_DIVIDE_BY_ZERO
+        }
+        3u32 => {
+            reason = 8u32
+            status = 1u32
+            exc = FLT_INVALID_OPERATION
+        }
+        4u32 => {
+            reason = 16u32
+            status = 32u32
+            exc = FLT_INEXACT_RESULT
+        }
+        _ => return .Ok((result, 0u32))
+    }
+    let flags = if fpe == reason {
+        status
+    } else if reason <= 4u32 && fpe == (reason | 16u32) {
+        status | 32u32
+    } else {
+        return .Err(exc)
+    }
+    if ((cw >> 7) & flags) == 0u32 {
+        return .Err(exc)
+    }
+    let adjusted = if exc == FLT_OVERFLOW {
+        std.f64.copysign(std.f64.INFINITY, result)
+    } else if exc == FLT_UNDERFLOW {
+        std.f64.copysign(0.0, result)
+    } else {
+        result
+    }
+    .Ok((adjusted, flags))
+}
+
+priv fn exception_mxcsr(old: u32, cw: u32, flags: u32) -> u32 {
+    if ((old ^ cw) & 0x7F80u32) == 0u32 {
+        old | flags
+    } else {
+        (old & 0x8040u32) | (cw & 0x7F80u32)
+    }
+}
+
+/// UCRT `_except1(fpe: ecx, op: edx, arg: xmm2, result: xmm3, cw: stack[4], reserved: stack[5])`.
+/// When all triggered exceptions are masked by `cw`, updates guest MXCSR and
+/// returns the adjusted `f64` in `XMM0`. Otherwise stores `(op << 5) as u16` in
+/// `state.except1_op_va` and returns `CrtCallOutcome.RaiseException`.
+pub fn ucrt_except1(
+    mut state: UcrtSysState,
+    fpe: u32,
+    op: u32,
+    result: f64,
+    cw: u32,
+) -> UcrtSysDispatchResult needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let old = get_mxcsr(state)
+    match math_exception(fpe, cw, result) {
+        .Ok(pair) => {
+            set_mxcsr(mut state, exception_mxcsr(old, cw, pair.1))
+            res_f64(pair.0)
+        }
+        .Err(code) => {
+            set_mxcsr(mut state, exception_mxcsr(old, cw, 0u32))
+            if !state.destroyed && state.except1_op_va == 0u64 {
+                if state.arena.alloc(8u64, 8u64) is .Some(va) {
+                    state.except1_op_va = va
+                }
+            }
+            let op_va = state.except1_op_va
+            if op_va != 0u64 {
+                let op_word = ((op << 5) & 0xFFFFu32).to_u16()
+                let _ = wr_u16(op_va, op_word)
+            }
+            res_outcome(.RaiseException(win32_crt.RaiseTarget {
+                code
+                flags: 0u32
+                param_count: if op_va != 0u64 { 1u32 } else { 0u32 }
+                param0: op_va
+                param1: 0u64
+                param2: 0u64
+                param3: 0u64
+            }))
+        }
+    }
+}
+
+priv fn wr_ieee_double(base: u64, off: u64, bits: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.zero(base + off, 32u64)
+    let _ = wr_u64(base + off, bits)
+    let _ = wr_u32(base + off + 16u64, 3u32)
+}
+
+/// UCRT `_fpieee_flt(code: ecx, ptrs: rdx, handler: r8) -> i32`.
+/// Accepts software math exceptions whose `ExceptionInformation[0]` points to
+/// the `u16` operation word right after `ExceptionRecord` (offset 152) or to
+/// `state.except1_op_va`. Hardware traps continue search (`0`).
+pub fn ucrt_fpieee_flt(
+    mut state: UcrtSysState,
+    code: u32,
+    ptrs_va: u64,
+    handler: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let cause = match code {
+        FLT_INEXACT_RESULT => 1u32
+        FLT_UNDERFLOW => 2u32
+        FLT_OVERFLOW => 4u32
+        FLT_DIVIDE_BY_ZERO => 8u32
+        FLT_INVALID_OPERATION => 16u32
+        _ => return 0i32
+    }
+    if ptrs_va == 0u64 || handler == 0u64 || !span_ok(ptrs_va, 16u64) { return 0i32 }
+    let .Some(rec_va) = rd_u64(ptrs_va) else { return 0i32 }
+    let .Some(ctx_va) = rd_u64(ptrs_va + 8u64) else { return 0i32 }
+    if !span_ok(rec_va, EXC_RECORD_SIZE) || !span_ok(ctx_va, CONTEXT_SIZE) { return 0i32 }
+    let .Some(rec_code) = rd_u32(rec_va) else { return 0i32 }
+    let .Some(nparams) = rd_u32(rec_va + 0x18u64) else { return 0i32 }
+    let .Some(info0) = rd_u64(rec_va + 0x20u64) else { return 0i32 }
+    let inline_op_va = checked_add64(rec_va, EXC_RECORD_SIZE) ?? 0u64
+    let known_op = info0 != 0u64 && (info0 == inline_op_va || (state.except1_op_va != 0u64 && info0 == state.except1_op_va))
+    if rec_code != code || nparams != 1u32 || !known_op { return 0i32 }
+    let .Some(op_word) = rd_u16(info0) else { return 0i32 }
+    let .Some(ctx_flags) = rd_u32(ctx_va + CONTEXT_FLAGS_OFF) else { return 0i32 }
+    if (ctx_flags & CONTEXT_FLOATING_POINT) != CONTEXT_FLOATING_POINT { return 0i32 }
+    let .Some(mxcsr) = rd_u32(ctx_va + CONTEXT_MXCSR_OFF) else { return 0i32 }
+    let .Some(xmm0_bits) = rd_u64(ctx_va + CONTEXT_XMM0_OFF) else { return 0i32 }
+    let .Some(xmm2_bits) = rd_u64(ctx_va + CONTEXT_XMM2_OFF) else { return 0i32 }
+    if !state.destroyed && state.fpieee_scratch_va == 0u64 {
+        if state.arena.alloc(IEEE_RECORD_SIZE, 16u64) is .Some(va) {
+            state.fpieee_scratch_va = va
+        }
+    }
+    let ieee_va = state.fpieee_scratch_va
+    if ieee_va == 0u64 { return 0i32 }
+    let op = op_word.to_u32()
+    let control = (op & (31u32 ^ std.u32.MAX)) | (1u32 << 2) | ((mxcsr >> 13) & 3u32)
+    let enable = (status_from_mxcsr(mxcsr >> 7) ^ std.u32.MAX) & 31u32
+    let status = status_from_mxcsr(mxcsr) & 31u32
+    let _ = wr_u32(ieee_va, control)
+    let _ = wr_u32(ieee_va + 4u64, cause)
+    let _ = wr_u32(ieee_va + 8u64, enable)
+    let _ = wr_u32(ieee_va + 12u64, status)
+    wr_ieee_double(ieee_va, 16u64, xmm2_bits)
+    port_guest_mem.GuestMemSys.zero(ieee_va + 48u64, 32u64)
+    wr_ieee_double(ieee_va, IEEE_RESULT_OFF, xmm0_bits)
+    let action_u64 = match try x86_eh.GuestDispatch.call_guest4(handler, ieee_va, 0u64, 0u64, 0u64) {
+        .Ok(v) => v
+        .Err(_) => return 0i32
+    }
+    let action = arg_i32(action_u64)
+    if action == -1i32 {
+        if rd_u64(ieee_va + IEEE_RESULT_OFF) is .Some(updated) {
+            let _ = wr_u64(ctx_va + CONTEXT_XMM0_OFF, updated)
+        }
+    }
+    action
+}

@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/errno.rs and Wine 12.0-rc2
+// dlls/msvcrt/errno.c, Copyright 2000 Jon Griffiths.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// UCRT prefixed and wide error message exports (`_strerror`, `_strerror_s`,
+/// `_wcserror`, `_wcserror_s`, `__wcserror`, `__wcserror_s`) using independent
+/// per-thread guest arena buffers inside `UcrtSysState`.
+namespace win32_ucrt_sys
+
+priv const MAX_ERROR_PREFIX: u64 = 94u64
+
+/// Full 44-entry Windows MSVC `sys_errlist` (`0..=43`).
+pub const ERRNO_MESSAGES: [str; 44] = [
+    "No error"
+    "Operation not permitted"
+    "No such file or directory"
+    "No such process"
+    "Interrupted function call"
+    "Input/output error"
+    "No such device or address"
+    "Arg list too long"
+    "Exec format error"
+    "Bad file descriptor"
+    "No child processes"
+    "Resource temporarily unavailable"
+    "Not enough space"
+    "Permission denied"
+    "Bad address"
+    "Unknown error"
+    "Device or resource busy"
+    "File exists"
+    "Improper link"
+    "No such device"
+    "Not a directory"
+    "Is a directory"
+    "Invalid argument"
+    "Too many open files in system"
+    "Too many open files"
+    "Inappropriate I/O control operation"
+    "Unknown error"
+    "File too large"
+    "No space left on device"
+    "Invalid seek"
+    "Read-only file system"
+    "Too many links"
+    "Broken pipe"
+    "Domain error"
+    "Result too large"
+    "Unknown error"
+    "Resource deadlock avoided"
+    "Unknown error"
+    "Filename too long"
+    "No locks available"
+    "Function not implemented"
+    "Directory not empty"
+    "Illegal byte sequence"
+    "Unknown error"
+]
+
+/// Return the standard MSVC error string for `err` (`"Unknown error"` outside `0..44`).
+pub fn errno_message(err: i32) -> str {
+    if err >= 0i32 && err < 44i32 {
+        ERRNO_MESSAGES[err.cast_unsigned().to_u64()]
+    } else {
+        "Unknown error"
+    }
+}
+
+priv fn ensure_narrow_err_buf(
+    mut state: UcrtSysState,
+    need: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let tid = current_tid()
+    if state.err_narrow_bufs.get_cloned(tid) is .Some(slot) {
+        if slot.va != 0u64 && slot.cap >= need {
+            return slot.va
+        }
+    }
+    let cap = std.num.max(need, 256u64)
+    let .Some(va) = state.arena.alloc(cap, 8u64) else { return 0u64 }
+    state.err_narrow_bufs.insert(tid, BufSlot { va, cap })
+    va
+}
+
+priv fn ensure_wide_err_buf(
+    mut state: UcrtSysState,
+    need_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let tid = current_tid()
+    if state.err_wide_bufs.get_cloned(tid) is .Some(slot) {
+        if slot.va != 0u64 && slot.cap >= need_bytes {
+            return slot.va
+        }
+    }
+    let cap = std.num.max(need_bytes, 512u64)
+    let .Some(va) = state.arena.alloc(cap, 8u64) else { return 0u64 }
+    state.err_wide_bufs.insert(tid, BufSlot { va, cap })
+    va
+}
+
+priv fn build_narrow_error_line(prefix: [u8], err: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 64u64)
+    if prefix.len() > 0u64 {
+        out.push_bytes(prefix)
+        out.push_str(": ")
+    }
+    out.push_str(errno_message(err))
+    out.push_byte('\n')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_wide_error_line(prefix_va: u64, max_units: u64, err: i32) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let out = read_wunits_z(prefix_va, max_units)
+    if !out.is_empty() {
+        out.push(0x3Au16)
+        out.push(0x20u16)
+    }
+    let msg = errno_message(err)
+    let raw = std.bytes.of_str(msg)
+    for b in raw.view_of() {
+        out.push(b.to_u16())
+    }
+    out.push(0x0Au16)
+    move out
+}
+
+/// UCRT `_strerror(const char *prefix) -> char*`.
+/// Snapshots `prefix` before writing so aliasing the previous return value is safe.
+pub fn ucrt_strerror_prefixed(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    prefix_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let prefix = if prefix_va == 0u64 {
+        Vec.new()
+    } else {
+        read_cstr_bytes_bounded(prefix_va, MAX_STR_SCAN) ?? Vec.new()
+    }
+    let err = get_errno(mut crt)
+    let line = build_narrow_error_line(prefix.view_of(), err)
+    let va = ensure_narrow_err_buf(mut state, line.len() + 1u64)
+    if va == 0u64 { return 0u64 }
+    let _ = wr_bytes(va, line.view_of())
+    let _ = wr_u8(va + line.len(), 0u8)
+    va
+}
+
+/// UCRT `_strerror_s(char *buf, size_t size, const char *prefix) -> errno_t`.
+pub fn ucrt_strerror_s_prefixed(
+    mut crt: win32_crt.CrtState,
+    buf_va: u64,
+    size: u64,
+    prefix_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if buf_va == 0u64 || size == 0u64 {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return EINVAL
+    }
+    let prefix = std.bytes.Bytes.new()
+    if prefix_va != 0u64 {
+        for i in 0u64..MAX_ERROR_PREFIX {
+            let .Some(cur) = checked_add64(prefix_va, i) else { break }
+            let ch = port_guest_mem.GuestMemSys.rd_u8(cur)
+            if ch == 0u8 { break }
+            prefix.push_byte(ch)
+        }
+    }
+    let err = get_errno(mut crt)
+    let text = build_narrow_error_line(prefix.view_of(), err)
+    let copy_len = std.num.min(text.len(), size - 1u64)
+    if copy_len > 0u64 {
+        let _ = wr_bytes(buf_va, text.slice(0u64, copy_len).view_of())
+    }
+    let _ = wr_u8(buf_va + copy_len, 0u8)
+    0i32
+}
+
+/// UCRT `_wcserror(int errnum) -> wchar_t*`.
+pub fn ucrt_wcserror(
+    mut state: UcrtSysState,
+    err: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(errno_message(err))
+    let va = ensure_wide_err_buf(mut state, raw.len())
+    if va == 0u64 { return 0u64 }
+    let _ = wr_bytes(va, raw.view_of())
+    va
+}
+
+/// UCRT `_wcserror_s(wchar_t *buf, size_t size_in_words, int errnum) -> errno_t`.
+pub fn ucrt_wcserror_s(
+    mut crt: win32_crt.CrtState,
+    buf_va: u64,
+    count: u64,
+    err: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if buf_va == 0u64 || count == 0u64 {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return EINVAL
+    }
+    let msg = std.bytes.of_str(errno_message(err))
+    let copy_len = std.num.min(msg.len(), count - 1u64)
+    for i in 0u64..copy_len {
+        let _ = wr_u16(buf_va + i * 2u64, msg[i].to_u16())
+    }
+    let _ = wr_u16(buf_va + copy_len * 2u64, 0u16)
+    0i32
+}
+
+/// UCRT `__wcserror(const wchar_t *prefix) -> wchar_t*`.
+pub fn ucrt_wcserror_prefixed(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    prefix_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let err = get_errno(mut crt)
+    let units = build_wide_error_line(prefix_va, MAX_STR_SCAN, err)
+    let need_bytes = (units.len() + 1u64) * 2u64
+    let va = ensure_wide_err_buf(mut state, need_bytes)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..units.len() {
+        let _ = wr_u16(va + i * 2u64, units[i])
+    }
+    let _ = wr_u16(va + units.len() * 2u64, 0u16)
+    va
+}
+
+/// UCRT `__wcserror_s(wchar_t *buf, size_t size_in_words, const wchar_t *prefix) -> errno_t`.
+pub fn ucrt_wcserror_s_prefixed(
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+    count: u64,
+    prefix_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if out_va == 0u64 || count == 0u64 {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return EINVAL
+    }
+    let err = get_errno(mut crt)
+    let units = build_wide_error_line(prefix_va, MAX_ERROR_PREFIX, err)
+    let copy_len = std.num.min(units.len(), count - 1u64)
+    for i in 0u64..copy_len {
+        let _ = wr_u16(out_va + i * 2u64, units[i])
+    }
+    let _ = wr_u16(out_va + copy_len * 2u64, 0u16)
+    0i32
+}

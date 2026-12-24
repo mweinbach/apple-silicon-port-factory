@@ -1,0 +1,740 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/ucrt/complex.rs (independent C11 Annex G /
+// Microsoft CRT `<complex.h>` implementation; Hull-Fairgrieve-Tang 1997 for
+// inverse circular/hyperbolic functions).
+
+/// All 82 UCRT complex math exports (72 from `complex.rs` + 10 from `math.rs`).
+///
+/// Win64 ABI:
+/// - `_Dcomplex` and `_Lcomplex` (16B) return via hidden pointer `out` in `rcx`
+///   (echoed in `rax`, `returns_xmm0 = false`), inputs by pointer in `rdx`, `r8`.
+/// - `_Fcomplex` (8B) is packed into a single integer register (real low 32 bits,
+///   imag high 32 bits), returned in `rax` (`returns_xmm0 = false`).
+/// - Scalar projections (`creal*`, `cimag*`, `carg*`, `cabs*`, `_cabs`, `norm*`)
+///   return `f64`/`f32` in `XMM0`.
+namespace win32_ucrt_sys
+
+@derive(Copy, Default, Eq, Show)
+pub struct Cpx {
+    pub re: f64 = 0.0
+    pub im: f64 = 0.0
+}
+
+priv const CPX_SAFE_MAX: f64 = 1.6759759912428244e153
+priv const CPX_SAFE_MIN: f64 = 5.966672584960166e-154
+priv const CPX_CROSSOVER_A: f64 = 1.5
+priv const CPX_CROSSOVER_B: f64 = 0.6417
+
+priv fn cpx_finite(z: Cpx) -> bool {
+    let ar = z.re.to_bits() & (F64_SIGN_BIT ^ std.u64.MAX)
+    let ai = z.im.to_bits() & (F64_SIGN_BIT ^ std.u64.MAX)
+    ar < F64_INF_BITS && ai < F64_INF_BITS
+}
+
+priv fn cpx_infinite(z: Cpx) -> bool {
+    let ar = z.re.to_bits() & (F64_SIGN_BIT ^ std.u64.MAX)
+    let ai = z.im.to_bits() & (F64_SIGN_BIT ^ std.u64.MAX)
+    ar == F64_INF_BITS || ai == F64_INF_BITS
+}
+
+priv fn cpx_nan(z: Cpx) -> bool {
+    std.f64.is_nan(z.re) || std.f64.is_nan(z.im)
+}
+
+priv fn cpx_zero(z: Cpx) -> bool {
+    z.re == 0.0 && z.im == 0.0
+}
+
+priv fn cpx_rd(va: u64) -> Option<Cpx> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(va, 16u64) { return .None }
+    let .Some(r) = rd_f64(va) else { return .None }
+    let .Some(i) = rd_f64(va + 8u64) else { return .None }
+    .Some(Cpx { re: r, im: i })
+}
+
+priv fn cpx_wr(out_va: u64, z: Cpx) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(out_va, 16u64) { return 0u64 }
+    let _ = wr_f64(out_va, z.re)
+    let _ = wr_f64(out_va + 8u64, z.im)
+    out_va
+}
+
+pub fn ucrt_fcbuild(re: f32, im: f32) -> u64 {
+    re.to_bits().to_u64() | (im.to_bits().to_u64() << 32)
+}
+
+pub fn ucrt_crealf(v: u64) -> f32 {
+    std.f32.from_bits((v & 0xFFFF_FFFFu64).to_u32())
+}
+
+pub fn ucrt_cimagf(v: u64) -> f32 {
+    std.f32.from_bits((v >> 32).to_u32())
+}
+
+priv fn cpx_unpack(v: u64) -> Cpx {
+    Cpx { re: ucrt_crealf(v).to_f64(), im: ucrt_cimagf(v).to_f64() }
+}
+
+priv fn cpx_checked(mut crt: win32_crt.CrtState, r: Cpx, finite_in: bool, nan_in: bool) -> Cpx needs { port_guest_mem.GuestMemSys } {
+    if finite_in && cpx_infinite(r) {
+        set_errno(mut crt, ERANGE)
+    } else if !nan_in && cpx_nan(r) {
+        set_errno(mut crt, EDOM)
+    }
+    r
+}
+
+priv fn cpx_narrow(mut crt: win32_crt.CrtState, r: Cpx) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let re = r.re.to_f32()
+    let im = r.im.to_f32()
+    if cpx_finite(r) && (std.f32.is_infinite(re) || std.f32.is_infinite(im) || (!cpx_zero(r) && re == 0.0f32 && im == 0.0f32)) {
+        set_errno(mut crt, ERANGE)
+    }
+    ucrt_fcbuild(re, im)
+}
+
+priv fn inf_factor(z: Cpx) -> Cpx {
+    let inf = cpx_infinite(z)
+    let r = if std.f64.is_infinite(z.re) {
+        std.f64.copysign(1.0, z.re)
+    } else if inf || std.f64.is_nan(z.re) {
+        std.f64.copysign(0.0, z.re)
+    } else {
+        z.re
+    }
+    let i = if std.f64.is_infinite(z.im) {
+        std.f64.copysign(1.0, z.im)
+    } else if inf || std.f64.is_nan(z.im) {
+        std.f64.copysign(0.0, z.im)
+    } else {
+        z.im
+    }
+    Cpx { re: r, im: i }
+}
+
+priv fn cpx_mul(a: Cpx, b: Cpx) -> Cpx {
+    let rr = a.re * b.re
+    let ii = a.im * b.im
+    let ri = a.re * b.im
+    let ir = a.im * b.re
+    let res = Cpx { re: rr - ii, im: ri + ir }
+    let any_inf = cpx_infinite(a) || cpx_infinite(b)
+        || std.f64.is_infinite(rr) || std.f64.is_infinite(ii)
+        || std.f64.is_infinite(ri) || std.f64.is_infinite(ir)
+    if std.f64.is_nan(res.re) && std.f64.is_nan(res.im) && any_inf {
+        let fa = inf_factor(a)
+        let fb = inf_factor(b)
+        return Cpx {
+            re: (fa.re * fb.re - fa.im * fb.im) * std.f64.INFINITY
+            im: (fa.re * fb.im + fa.im * fb.re) * std.f64.INFINITY
+        }
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Core C11 Annex G transcendentals
+// ---------------------------------------------------------------------------
+
+priv fn cpx_sqrt(z: Cpx) -> Cpx {
+    if std.f64.is_infinite(z.im) {
+        return Cpx { re: std.f64.INFINITY, im: z.im }
+    }
+    if std.f64.is_infinite(z.re) {
+        if z.re < 0.0 {
+            let im = if std.f64.is_nan(z.im) { std.f64.NAN } else { std.f64.copysign(std.f64.INFINITY, z.im) }
+            return Cpx { re: if std.f64.is_nan(z.im) { std.f64.NAN } else { 0.0 }, im }
+        }
+        return Cpx { re: std.f64.INFINITY, im: if std.f64.is_nan(z.im) { std.f64.NAN } else { std.f64.copysign(0.0, z.im) } }
+    }
+    if cpx_nan(z) { return Cpx { re: std.f64.NAN, im: std.f64.NAN } }
+    if z.re == 0.0 && z.im == 0.0 {
+        return Cpx { re: 0.0, im: z.im }
+    }
+    let ax = std.f64.abs(z.re)
+    let ay = std.f64.abs(z.im)
+    let scale_shift: i32 = 0i32
+    let sx = ax
+    let sy = ay
+    if ax > 1e150 || ay > 1e150 {
+        scale_shift = 256i32
+        sx = ldexp64_raw(ax, -512i32)
+        sy = ldexp64_raw(ay, -512i32)
+    } else if ax < 1e-150 && ay < 1e-150 {
+        scale_shift = -256i32
+        sx = ldexp64_raw(ax, 512i32)
+        sy = ldexp64_raw(ay, 512i32)
+    }
+    let r = std.f64.hypot(sx, sy)
+    let u = std.f64.sqrt(0.5 * (r + sx))
+    let v = if u == 0.0 { 0.0 } else { (0.5 * sy) / u }
+    let ru = ldexp64_raw(u, scale_shift)
+    let rv = ldexp64_raw(v, scale_shift)
+    if z.re >= 0.0 {
+        Cpx { re: ru, im: std.f64.copysign(rv, z.im) }
+    } else {
+        Cpx { re: rv, im: std.f64.copysign(ru, z.im) }
+    }
+}
+
+priv fn cpx_exp(mut crt: win32_crt.CrtState, z: Cpx) -> Cpx needs { port_guest_mem.GuestMemSys } {
+    let x = z.re
+    let y = z.im
+    if !std.f64.is_finite(y) {
+        if x == std.f64.NEG_INFINITY {
+            return Cpx { re: 0.0, im: std.f64.copysign(0.0, y) }
+        }
+        if std.f64.is_infinite(y) && !std.f64.is_nan(x) {
+            set_errno(mut crt, EDOM)
+        }
+        let re = if x == std.f64.INFINITY { x } else { std.f64.NAN }
+        return Cpx { re, im: std.f64.NAN }
+    }
+    let re = 0.0
+    let im = 0.0
+    if y == 0.0 {
+        re = std.f64.exp(x)
+        im = y
+    } else {
+        let sc = std.f64.sin_cos(y)
+        if std.f64.is_finite(x) && x > 709.0 && x < 1455.0 {
+            let f = std.f64.exp(x * 0.25)
+            re = (((sc.1 * f) * f) * f) * f
+            im = (((sc.0 * f) * f) * f) * f
+        } else {
+            let f = std.f64.exp(x)
+            re = f * sc.1
+            im = f * sc.0
+        }
+    }
+    if std.f64.is_finite(x) && (std.f64.is_infinite(re) || std.f64.is_infinite(im) || (re == 0.0 && im == 0.0)) {
+        set_errno(mut crt, ERANGE)
+    }
+    Cpx { re, im }
+}
+
+priv fn cpx_log(z: Cpx) -> Cpx {
+    let im = std.f64.atan2(z.im, z.re)
+    if std.f64.is_infinite(z.re) || std.f64.is_infinite(z.im) {
+        return Cpx { re: std.f64.INFINITY, im }
+    }
+    if cpx_nan(z) { return Cpx { re: std.f64.NAN, im: std.f64.NAN } }
+    let ax = std.f64.abs(z.re)
+    let ay = std.f64.abs(z.im)
+    let hi = std.f64.max(ax, ay)
+    let lo = std.f64.min(ax, ay)
+    let re = if hi == 0.0 {
+        std.f64.NEG_INFINITY
+    } else if hi > 1e150 {
+        std.f64.ln(std.f64.hypot(ldexp64_raw(hi, -512i32), ldexp64_raw(lo, -512i32))) + 512.0 * LN_2_F64
+    } else if hi < 1e-150 {
+        std.f64.ln(std.f64.hypot(ldexp64_raw(hi, 512i32), ldexp64_raw(lo, 512i32))) - 512.0 * LN_2_F64
+    } else if hi >= 0.7071067811865475 && hi <= 1.4142135623730951 {
+        let d = (hi - 1.0) * (hi + 1.0) + lo * lo
+        0.5 * std.f64.log1p(d)
+    } else {
+        std.f64.ln(std.f64.hypot(hi, lo))
+    }
+    Cpx { re, im }
+}
+
+priv fn cpx_exp_pure(z: Cpx) -> Cpx {
+    let x = z.re
+    let y = z.im
+    if !std.f64.is_finite(y) {
+        if x == std.f64.NEG_INFINITY {
+            return Cpx { re: 0.0, im: std.f64.copysign(0.0, y) }
+        }
+        return Cpx { re: if x == std.f64.INFINITY { x } else { std.f64.NAN }, im: std.f64.NAN }
+    }
+    if y == 0.0 { return Cpx { re: std.f64.exp(x), im: y } }
+    let sc = std.f64.sin_cos(y)
+    if std.f64.is_finite(x) && x > 709.0 && x < 1455.0 {
+        let f = std.f64.exp(x * 0.25)
+        return Cpx { re: (((sc.1 * f) * f) * f) * f, im: (((sc.0 * f) * f) * f) * f }
+    }
+    let f = std.f64.exp(x)
+    Cpx { re: f * sc.1, im: f * sc.0 }
+}
+
+priv fn cpx_sinh(z: Cpx) -> Cpx {
+    let x = z.re
+    let y = z.im
+    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+        if x == 0.0 && !std.f64.is_finite(y) { return Cpx { re: x, im: std.f64.NAN } }
+        if std.f64.is_infinite(x) {
+            if y == 0.0 { return Cpx { re: x, im: y } }
+            return Cpx { re: std.f64.INFINITY, im: std.f64.NAN }
+        }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    if !std.f64.is_finite(y) {
+        if x == 0.0 { return Cpx { re: x, im: std.f64.NAN } }
+        if std.f64.is_infinite(x) { return Cpx { re: std.f64.INFINITY, im: std.f64.NAN } }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    if y == 0.0 { return Cpx { re: std.f64.sinh(x), im: y } }
+    if std.f64.is_infinite(x) {
+        let sc = std.f64.sin_cos(y)
+        return Cpx { re: x * sc.1, im: std.f64.INFINITY * sc.0 }
+    }
+    let sc = std.f64.sin_cos(y)
+    let ax = std.f64.abs(x)
+    if ax > 709.0 && ax < 1455.0 {
+        let f = std.f64.exp((ax - LN_2_F64) * 0.25)
+        let rc = (((sc.1 * f) * f) * f) * f
+        let rs = (((sc.0 * f) * f) * f) * f
+        return Cpx { re: if x < 0.0 { -rc } else { rc }, im: rs }
+    }
+    Cpx { re: std.f64.sinh(x) * sc.1, im: std.f64.cosh(x) * sc.0 }
+}
+
+priv fn cpx_cosh(z: Cpx) -> Cpx {
+    let x = z.re
+    let y = z.im
+    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+        if x == 0.0 && !std.f64.is_finite(y) { return Cpx { re: std.f64.NAN, im: 0.0 } }
+        if std.f64.is_infinite(x) { return Cpx { re: std.f64.INFINITY, im: std.f64.NAN } }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    if !std.f64.is_finite(y) {
+        if x == 0.0 { return Cpx { re: std.f64.NAN, im: std.f64.copysign(0.0, x) } }
+        if std.f64.is_infinite(x) { return Cpx { re: std.f64.INFINITY, im: std.f64.NAN } }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    if y == 0.0 { return Cpx { re: std.f64.cosh(x), im: std.f64.copysign(0.0, x) * y } }
+    if std.f64.is_infinite(x) {
+        let sc = std.f64.sin_cos(y)
+        return Cpx { re: std.f64.INFINITY * sc.1, im: x * sc.0 }
+    }
+    let sc = std.f64.sin_cos(y)
+    let ax = std.f64.abs(x)
+    if ax > 709.0 && ax < 1455.0 {
+        let f = std.f64.exp((ax - LN_2_F64) * 0.25)
+        let rc = (((sc.1 * f) * f) * f) * f
+        let rs = (((sc.0 * f) * f) * f) * f
+        return Cpx { re: rc, im: if x < 0.0 { -rs } else { rs } }
+    }
+    Cpx { re: std.f64.cosh(x) * sc.1, im: std.f64.sinh(x) * sc.0 }
+}
+
+priv fn cpx_tanh(z: Cpx) -> Cpx {
+    let x = z.re
+    let y = z.im
+    if std.f64.is_nan(x) {
+        if y == 0.0 { return Cpx { re: x, im: y } }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    if std.f64.is_infinite(x) {
+        let im = if std.f64.is_finite(y) { std.f64.copysign(0.0, std.f64.sin(2.0 * y)) } else { 0.0 }
+        return Cpx { re: std.f64.copysign(1.0, x), im }
+    }
+    if !std.f64.is_finite(y) {
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    let ax = std.f64.abs(x)
+    if ax > 20.0 {
+        let re = std.f64.copysign(1.0, x)
+        let im = if ax > 400.0 {
+            std.f64.copysign(0.0, std.f64.sin(2.0 * y))
+        } else {
+            let e = std.f64.exp(-ax)
+            ((2.0 * std.f64.sin(2.0 * y)) * e) * e
+        }
+        return Cpx { re, im }
+    }
+    let t = std.f64.tan(y)
+    let beta = 1.0 + t * t
+    let s = std.f64.sinh(x)
+    let rho = std.f64.sqrt(1.0 + s * s)
+    let denom = 1.0 + beta * s * s
+    if std.f64.is_infinite(beta) || std.f64.is_infinite(denom) {
+        return Cpx { re: rho / s, im: 1.0 / (t * (1.0 + s * s)) }
+    }
+    Cpx { re: (beta * rho * s) / denom, im: t / denom }
+}
+
+priv fn cpx_sin(z: Cpx) -> Cpx {
+    let w = cpx_sinh(Cpx { re: -z.im, im: z.re })
+    Cpx { re: w.im, im: -w.re }
+}
+
+priv fn cpx_cos(z: Cpx) -> Cpx {
+    cpx_cosh(Cpx { re: -z.im, im: z.re })
+}
+
+priv fn cpx_tan(z: Cpx) -> Cpx {
+    let w = cpx_tanh(Cpx { re: -z.im, im: z.re })
+    Cpx { re: w.im, im: -w.re }
+}
+
+// Hull-Fairgrieve-Tang (1997) inverse hyperbolic cosine for non-negative (x, y).
+priv fn cpx_acosh_q1(x: f64, y: f64) -> (f64, f64) {
+    if x >= CPX_SAFE_MAX || y >= CPX_SAFE_MAX {
+        let re = std.f64.ln(std.f64.hypot(ldexp64_raw(x, -512i32), ldexp64_raw(y, -512i32))) + 513.0 * LN_2_F64
+        let im = std.f64.atan2(y, x)
+        return (re, im)
+    }
+    let xm1 = x - 1.0
+    let xp1 = x + 1.0
+    let r = std.f64.hypot(xp1, y)
+    let s = std.f64.hypot(xm1, y)
+    let a = 0.5 * (r + s)
+    let re = if a < CPX_CROSSOVER_A {
+        if x <= 1.0 {
+            let am1 = if y >= 1.5e-8 {
+                let d1 = if r + xp1 > 0.0 { 0.5 * (y * y) / (r + xp1) } else { 0.0 }
+                let d2 = if s - xm1 > 0.0 { 0.5 * (y * y) / (s - xm1) } else { 0.0 }
+                d1 + d2
+            } else {
+                0.5 * (r + s) - 1.0
+            }
+            std.f64.log1p(std.f64.max(am1, 0.0) + std.f64.sqrt(std.f64.max(am1, 0.0) * (a + 1.0)))
+        } else {
+            let am1 = 0.5 * ((y * y) / (r + xp1) + (s + xm1))
+            std.f64.log1p(am1 + std.f64.sqrt(am1 * (a + 1.0)))
+        }
+    } else {
+        std.f64.ln(a + std.f64.sqrt((a - 1.0) * (a + 1.0)))
+    }
+    let b = x / a
+    let im = if b <= CPX_CROSSOVER_B {
+        std.f64.acos(b)
+    } else if x <= 1.0 {
+        let num = std.f64.sqrt(0.5 * (a + x) * ((y * y) / (r + xp1) + (s - xm1)))
+        std.f64.atan2(num, x)
+    } else {
+        let num = y * std.f64.sqrt(0.5 * (a + x) * (1.0 / (r + xp1) + 1.0 / (s + xm1)))
+        std.f64.atan2(num, x)
+    }
+    (re, im)
+}
+
+priv fn cpx_acos(z: Cpx) -> Cpx {
+    let x = z.re
+    let y = z.im
+    if std.f64.is_nan(x) {
+        if std.f64.is_infinite(y) { return Cpx { re: std.f64.NAN, im: -y } }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    if std.f64.is_nan(y) {
+        if x == 0.0 { return Cpx { re: std.f64.HALF_PI, im: std.f64.NAN } }
+        if std.f64.is_infinite(x) { return Cpx { re: std.f64.NAN, im: std.f64.INFINITY } }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    if std.f64.is_infinite(x) || std.f64.is_infinite(y) {
+        let re = if std.f64.is_infinite(x) && std.f64.is_infinite(y) {
+            if x < 0.0 { 3.0 * FRAC_PI_4 } else { FRAC_PI_4 }
+        } else if std.f64.is_infinite(x) {
+            if x < 0.0 { std.f64.PI } else { 0.0 }
+        } else {
+            std.f64.HALF_PI
+        }
+        return Cpx { re, im: std.f64.copysign(std.f64.INFINITY, -y) }
+    }
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    let q = cpx_acosh_q1(ax, ay)
+    let re = if x < 0.0 { std.f64.PI - q.1 } else { q.1 }
+    let im = if is_sign_neg64(y) { q.0 } else { -q.0 }
+    Cpx { re, im }
+}
+
+priv fn cpx_acosh(z: Cpx) -> Cpx {
+    let x = z.re
+    let y = z.im
+    if std.f64.is_nan(x) || std.f64.is_nan(y) {
+        if std.f64.is_infinite(x) || std.f64.is_infinite(y) {
+            return Cpx { re: std.f64.INFINITY, im: std.f64.NAN }
+        }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    let w = cpx_acos(z)
+    let im = if is_sign_neg64(y) { -w.re } else { w.re }
+    Cpx { re: std.f64.abs(w.im), im }
+}
+
+priv fn cpx_asinh(z: Cpx) -> Cpx {
+    let x = z.re
+    let y = z.im
+    if std.f64.is_nan(x) {
+        if y == 0.0 { return Cpx { re: x, im: y } }
+        if std.f64.is_infinite(y) { return Cpx { re: std.f64.INFINITY, im: std.f64.NAN } }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    if std.f64.is_nan(y) {
+        if std.f64.is_infinite(x) { return Cpx { re: x, im: std.f64.NAN } }
+        return Cpx { re: std.f64.NAN, im: std.f64.NAN }
+    }
+    if std.f64.is_infinite(x) || std.f64.is_infinite(y) {
+        let im = if std.f64.is_infinite(x) && std.f64.is_infinite(y) {
+            FRAC_PI_4
+        } else if std.f64.is_infinite(y) {
+            std.f64.HALF_PI
+        } else {
+            0.0
+        }
+        return Cpx { re: std.f64.copysign(std.f64.INFINITY, x), im: std.f64.copysign(im, y) }
+    }
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    let q = cpx_acosh_q1(ay, ax)
+    let im = if ay <= 0.5 && ax <= 0.5 {
+        let r = std.f64.hypot(ay + 1.0, ax)
+        let s = std.f64.hypot(ay - 1.0, ax)
+        std.f64.asin(std.f64.min(2.0 * ay / (r + s), 1.0))
+    } else {
+        std.f64.HALF_PI - q.1
+    }
+    Cpx { re: std.f64.copysign(q.0, x), im: std.f64.copysign(im, y) }
+}
+
+priv fn cpx_asin(z: Cpx) -> Cpx {
+    let w = cpx_asinh(Cpx { re: -z.im, im: z.re })
+    Cpx { re: w.im, im: -w.re }
+}
+
+priv fn atanh_nan(z: Cpx) -> Cpx {
+    let nan = z.re + z.im
+    let re = if z.re == 0.0 || cpx_infinite(z) {
+        std.f64.copysign(0.0, z.re)
+    } else {
+        nan
+    }
+    let im = if std.f64.is_infinite(z.im) {
+        std.f64.copysign(std.f64.HALF_PI, z.im)
+    } else {
+        nan
+    }
+    Cpx { re, im }
+}
+
+priv fn cpx_atanh(z: Cpx) -> Cpx {
+    if cpx_nan(z) { return atanh_nan(z) }
+    let x = z.re
+    let y = z.im
+    let ax = std.f64.abs(x)
+    let ay = std.f64.abs(y)
+    if ax == 1.0 && y == 0.0 {
+        return Cpx { re: std.f64.copysign(std.f64.INFINITY, x), im: y }
+    }
+    if std.f64.is_infinite(x) || std.f64.is_infinite(y) {
+        return Cpx { re: std.f64.copysign(0.0, x), im: std.f64.copysign(std.f64.HALF_PI, y) }
+    }
+    if ax >= TWO_POW_28 || ay >= TWO_POW_28 {
+        let re = if ax >= CPX_SAFE_MAX || ay >= CPX_SAFE_MAX {
+            let sx = ldexp64_raw(ax, -512i32)
+            let sy = ldexp64_raw(ay, -512i32)
+            ldexp64_raw(sx / (sx * sx + sy * sy), -512i32)
+        } else {
+            ax / (ax * ax + ay * ay)
+        }
+        return Cpx { re: std.f64.copysign(re, x), im: std.f64.copysign(std.f64.HALF_PI, y) }
+    }
+    let xm1 = 1.0 - ax
+    let denom = xm1 * xm1 + ay * ay
+    let re = if denom == 0.0 {
+        std.f64.INFINITY
+    } else {
+        0.25 * std.f64.log1p(4.0 * ax / denom)
+    }
+    let im = 0.5 * std.f64.atan2(2.0 * ay, (1.0 - ax) * (1.0 + ax) - ay * ay)
+    Cpx { re: std.f64.copysign(re, x), im: std.f64.copysign(im, y) }
+}
+
+priv fn cpx_atan(z: Cpx) -> Cpx {
+    if cpx_nan(z) {
+        let rot = atanh_nan(Cpx { re: -z.im, im: z.re })
+        return Cpx { re: rot.im, im: -rot.re }
+    }
+    let w = cpx_atanh(Cpx { re: -z.im, im: z.re })
+    let re = if z.re == 0.0 && std.f64.abs(z.im) == 1.0 { z.re } else { w.im }
+    Cpx { re, im: -w.re }
+}
+
+priv fn cpx_pow(x: Cpx, y: Cpx) -> Cpx {
+    cpx_exp_pure(cpx_mul(y, cpx_log(x)))
+}
+
+priv fn eval_unary(op: u8, z: Cpx) -> Cpx {
+    match op {
+        0u8 => cpx_acos(z)
+        1u8 => cpx_acosh(z)
+        2u8 => cpx_asin(z)
+        3u8 => cpx_asinh(z)
+        4u8 => cpx_atan(z)
+        5u8 => cpx_atanh(z)
+        6u8 => cpx_cos(z)
+        7u8 => cpx_cosh(z)
+        8u8 => cpx_log(z)
+        9u8 => {
+            let l = cpx_log(z)
+            Cpx { re: l.re * LOG10_E_F64, im: l.im * LOG10_E_F64 }
+        }
+        10u8 => cpx_sin(z)
+        11u8 => cpx_sinh(z)
+        12u8 => cpx_sqrt(z)
+        13u8 => cpx_tan(z)
+        _ => cpx_tanh(z)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Win64 entry points
+// ---------------------------------------------------------------------------
+
+pub fn ucrt_cbuild(out_va: u64, re: f64, im: f64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    cpx_wr(out_va, Cpx { re, im })
+}
+
+pub fn ucrt_creal(z_va: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    rd_f64(z_va) ?? std.f64.NAN
+}
+
+pub fn ucrt_cimag(z_va: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    rd_f64(checked_add64(z_va, 8u64) ?? 0u64) ?? std.f64.NAN
+}
+
+pub fn ucrt_carg(z_va: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    std.f64.atan2(ucrt_cimag(z_va), ucrt_creal(z_va))
+}
+
+pub fn ucrt_cargf(v: u64) -> f32 {
+    std.f32.atan2(ucrt_cimagf(v), ucrt_crealf(v))
+}
+
+pub fn ucrt_cabs_unchecked(z_va: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    std.f64.hypot(ucrt_creal(z_va), ucrt_cimag(z_va))
+}
+
+pub fn ucrt_cabs(mut crt: win32_crt.CrtState, z_va: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(z) = cpx_rd(z_va) else { return std.f64.NAN }
+    let mag = std.f64.hypot(z.re, z.im)
+    if cpx_finite(z) && std.f64.is_infinite(mag) { set_errno(mut crt, ERANGE) }
+    mag
+}
+
+pub fn ucrt_cabsf(mut crt: win32_crt.CrtState, v: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let z = cpx_unpack(v)
+    let mag = std.f64.hypot(z.re, z.im).to_f32()
+    if cpx_finite(z) && std.f32.is_infinite(mag) { set_errno(mut crt, ERANGE) }
+    mag
+}
+
+pub fn ucrt_norm(z_va: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(z) = cpx_rd(z_va) else { return std.f64.NAN }
+    z.re * z.re + z.im * z.im
+}
+
+pub fn ucrt_normf(v: u64) -> f32 {
+    let z = cpx_unpack(v)
+    (z.re * z.re + z.im * z.im).to_f32()
+}
+
+pub fn ucrt_cexp(mut crt: win32_crt.CrtState, out_va: u64, z_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return 0u64 }
+    let .Some(z) = cpx_rd(z_va) else { return 0u64 }
+    cpx_wr(out_va, cpx_exp(mut crt, z))
+}
+
+pub fn ucrt_cexpf(mut crt: win32_crt.CrtState, v: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    cpx_narrow(mut crt, cpx_exp(mut crt, cpx_unpack(v)))
+}
+
+/// Dispatch unary `_Dcomplex`/`_Lcomplex` transcendentals (`op`: 0..14).
+pub fn ucrt_cpx_unary(mut crt: win32_crt.CrtState, op: u8, out_va: u64, z_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return 0u64 }
+    let .Some(z) = cpx_rd(z_va) else { return 0u64 }
+    cpx_wr(out_va, cpx_checked(mut crt, eval_unary(op, z), cpx_finite(z), cpx_nan(z)))
+}
+
+/// Dispatch unary `_Fcomplex` transcendentals (`op`: 0..14).
+pub fn ucrt_cpx_unaryf(mut crt: win32_crt.CrtState, op: u8, v: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let z = cpx_unpack(v)
+    cpx_narrow(mut crt, cpx_checked(mut crt, eval_unary(op, z), cpx_finite(z), cpx_nan(z)))
+}
+
+priv fn cpx_pow_checked(mut crt: win32_crt.CrtState, x: Cpx, y: Cpx) -> Cpx needs { port_guest_mem.GuestMemSys } {
+    let r = cpx_pow(x, y)
+    let finite = cpx_finite(x) && cpx_finite(y)
+    if finite && !cpx_zero(x) && cpx_zero(r) { set_errno(mut crt, ERANGE) }
+    cpx_checked(mut crt, r, finite, cpx_nan(x) || cpx_nan(y))
+}
+
+pub fn ucrt_cpow(mut crt: win32_crt.CrtState, out_va: u64, x_va: u64, y_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return 0u64 }
+    let .Some(x) = cpx_rd(x_va) else { return 0u64 }
+    let .Some(y) = cpx_rd(y_va) else { return 0u64 }
+    cpx_wr(out_va, cpx_pow_checked(mut crt, x, y))
+}
+
+pub fn ucrt_cpowf(mut crt: win32_crt.CrtState, x: u64, y: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    cpx_narrow(mut crt, cpx_pow_checked(mut crt, cpx_unpack(x), cpx_unpack(y)))
+}
+
+/// Bit-exact `conj`/`conjl` preserving signaling NaN payloads.
+pub fn ucrt_conj(out_va: u64, z_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(out_va, 16u64) || !span_ok(z_va, 16u64) { return 0u64 }
+    let .Some(rb) = rd_u64(z_va) else { return 0u64 }
+    let .Some(ib) = rd_u64(z_va + 8u64) else { return 0u64 }
+    let _ = wr_u64(out_va, rb)
+    let _ = wr_u64(out_va + 8u64, ib ^ F64_SIGN_BIT)
+    out_va
+}
+
+/// Bit-exact `conjf` preserving signaling NaN payloads.
+pub fn ucrt_conjf(v: u64) -> u64 {
+    v ^ F64_SIGN_BIT
+}
+
+/// Bit-exact `cproj`/`cprojl` preserving signaling NaN payloads.
+pub fn ucrt_cproj(out_va: u64, z_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(out_va, 16u64) || !span_ok(z_va, 16u64) { return 0u64 }
+    let .Some(rb) = rd_u64(z_va) else { return 0u64 }
+    let .Some(ib) = rd_u64(z_va + 8u64) else { return 0u64 }
+    let ar = rb & (F64_SIGN_BIT ^ std.u64.MAX)
+    let ai = ib & (F64_SIGN_BIT ^ std.u64.MAX)
+    if ar == F64_INF_BITS || ai == F64_INF_BITS {
+        let _ = wr_u64(out_va, F64_INF_BITS)
+        let _ = wr_u64(out_va + 8u64, ib & F64_SIGN_BIT)
+    } else {
+        let _ = wr_u64(out_va, rb)
+        let _ = wr_u64(out_va + 8u64, ib)
+    }
+    out_va
+}
+
+/// Bit-exact `cprojf` preserving signaling NaN payloads.
+pub fn ucrt_cprojf(v: u64) -> u64 {
+    let ar = (v & 0xFFFF_FFFFu64).to_u32() & (F32_SIGN_BIT ^ std.u32.MAX)
+    let ai = (v >> 32).to_u32() & (F32_SIGN_BIT ^ std.u32.MAX)
+    if ar == F32_INF_BITS || ai == F32_INF_BITS {
+        F32_INF_BITS.to_u64() | (v & F64_SIGN_BIT)
+    } else {
+        v
+    }
+}
+
+pub fn ucrt_cmulcc(out_va: u64, x_va: u64, y_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return 0u64 }
+    let .Some(x) = cpx_rd(x_va) else { return 0u64 }
+    let .Some(y) = cpx_rd(y_va) else { return 0u64 }
+    cpx_wr(out_va, cpx_mul(x, y))
+}
+
+pub fn ucrt_fcmulcc(x: u64, y: u64) -> u64 {
+    let r = cpx_mul(cpx_unpack(x), cpx_unpack(y))
+    ucrt_fcbuild(r.re.to_f32(), r.im.to_f32())
+}
+
+pub fn ucrt_cmulcr(out_va: u64, x_va: u64, y: f64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return 0u64 }
+    let .Some(x) = cpx_rd(x_va) else { return 0u64 }
+    cpx_wr(out_va, Cpx { re: x.re * y, im: x.im * y })
+}
+
+pub fn ucrt_fcmulcr(x: u64, y: f32) -> u64 {
+    let a = cpx_unpack(x)
+    let s = y.to_f64()
+    ucrt_fcbuild((a.re * s).to_f32(), (a.im * s).to_f32())
+}

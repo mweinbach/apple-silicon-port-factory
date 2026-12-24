@@ -1,0 +1,802 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/math.rs,
+// crates/win32-rt/src/misc/msvcp140/legacy/floating.rs, and Wine 12.0-rc2
+// dlls/msvcrt/math.c (Copyright 2000 Jon Griffiths).
+// Gamma uses Paul Godfrey's public-domain Lanczos approximation (g=7, n=9);
+// Bessel functions use standard power/Miller/Neumann/Hankel series.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// UCRT special math (`tgamma*`, `lgamma*`, `_j0`, `_j1`, `_jn`, `_y0`, `_y1`,
+/// `_yn`), `_matherr` callback support, MSVC floating-point primitives
+/// (`_d_*`, `_fd_*`, `_ld_*`, `_dnorm`, `_fdnorm`), and scalar classifiers
+/// (`_ldtest`, `_fdtest`, `_ldpcomp`, `_fdpcomp`, `_finitef`, `_isnanf`,
+/// `isnan`, `_fpclassf`).
+namespace win32_ucrt_sys
+
+priv const FP_INFINITE: i16 = 1i16
+priv const FP_NAN: i16 = 2i16
+priv const FP_NORMAL: i16 = -1i16
+priv const FP_SUBNORMAL: i16 = -2i16
+priv const FP_ZERO: i16 = 0i16
+
+priv const MATH_DOMAIN: i32 = 1i32
+priv const MATH_SING: i32 = 2i32
+priv const MATH_OVERFLOW: i32 = 3i32
+
+priv const EULER_GAMMA: f64 = 0.577215664901532860606512090082402431
+priv const TWO_OVER_PI: f64 = 0.636619772367581343075535053490057448
+priv const SQRT_TWO_PI: f64 = 2.506628274631000502415765284811045253
+priv const HALF_LN_TWO_PI: f64 = 0.918938533204672741780329736405617640
+priv const FRAC_PI_4: f64 = 0.785398163397448309615660845819875721
+
+priv const LANCZOS_G: f64 = 7.0
+priv const LANCZOS_COEFFS: [f64; 9] = [
+    0.99999999999980993227684700473478
+    676.520368121885098567009190444019
+    -1259.13921672240287047156078755283
+    771.3234287776530788486528258894
+    -176.61502916214059906584551354
+    12.507343278686904814458936853
+    -0.13857109526572011689554707
+    9.984369578019570859563e-6
+    1.50563273514931155834e-7
+]
+
+// ---------------------------------------------------------------------------
+// Gamma & log-gamma (Lanczos g=7, n=9 + Euler reflection)
+// ---------------------------------------------------------------------------
+
+priv fn lanczos_sum(z: f64) -> f64 {
+    let s = LANCZOS_COEFFS[0]
+    for i in 1u64..9u64 {
+        s += LANCZOS_COEFFS[i] / (z + i.to_f64())
+    }
+    s
+}
+
+priv fn is_nonpos_int(x: f64) -> bool {
+    x <= 0.0 && std.f64.is_finite(x) && std.f64.trunc(x) == x
+}
+
+priv fn tgamma64_raw(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return quiet_nan64(x) }
+    if x == 0.0 { return std.f64.copysign(std.f64.INFINITY, x) }
+    if x == std.f64.NEG_INFINITY || is_nonpos_int(x) { return std.f64.NAN }
+    if x == std.f64.INFINITY { return x }
+    if x > 171.624376956302725 { return std.f64.INFINITY }
+    if x < -184.0 {
+        let k = std.f64.floor(x)
+        let neg = (k - 2.0 * std.f64.floor(k * 0.5)) == 0.0
+        return if neg { -0.0 } else { 0.0 }
+    }
+    if x >= 1.0 && x <= 23.0 && std.f64.trunc(x) == x {
+        let n = x.to_i32()
+        let acc = 1.0
+        for i in 2i32..n {
+            acc = acc * i.to_f64()
+        }
+        return acc
+    }
+    if x < 0.5 {
+        let denom = std.f64.sin(std.f64.PI * x) * tgamma64_raw(1.0 - x)
+        return std.f64.PI / denom
+    }
+    let z = x - 1.0
+    let s = lanczos_sum(z)
+    let t = z + LANCZOS_G + 0.5
+    if z > 140.0 {
+        let log_g = HALF_LN_TWO_PI + (z + 0.5) * std.f64.ln(t) - t + std.f64.ln(s)
+        return std.f64.exp(log_g)
+    }
+    SQRT_TWO_PI * std.f64.pow(t, z + 0.5) * std.f64.exp(-t) * s
+}
+
+priv fn lgamma64_raw(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return quiet_nan64(x) }
+    if std.f64.is_infinite(x) || is_nonpos_int(x) { return std.f64.INFINITY }
+    if x == 1.0 || x == 2.0 { return 0.0 }
+    if x < 0.5 {
+        let frac = std.f64.abs(x - std.f64.round(x))
+        let sin_px = std.f64.abs(std.f64.sin(std.f64.PI * frac))
+        return std.f64.ln(std.f64.PI / sin_px) - lgamma64_raw(1.0 - x)
+    }
+    let z = x - 1.0
+    let s = lanczos_sum(z)
+    let t = z + LANCZOS_G + 0.5
+    HALF_LN_TWO_PI + (z + 0.5) * std.f64.ln(t) - t + std.f64.ln(s)
+}
+
+pub fn ucrt_tgamma(mut crt: win32_crt.CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let r = tgamma64_raw(x)
+    if x < 0.0 && (std.f64.is_infinite(x) || std.f64.trunc(x) == x) {
+        set_errno(mut crt, EDOM)
+    } else if std.f64.is_finite(x) && (std.f64.is_infinite(r) || r == 0.0) {
+        set_errno(mut crt, ERANGE)
+    }
+    r
+}
+
+pub fn ucrt_tgammaf(mut crt: win32_crt.CrtState, x: f32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let r = tgamma64_raw(x.to_f64()).to_f32()
+    if x < 0.0f32 && (std.f32.is_infinite(x) || std.f32.trunc(x) == x) {
+        set_errno(mut crt, EDOM)
+    } else if std.f32.is_finite(x) && (std.f32.is_infinite(r) || r == 0.0f32) {
+        set_errno(mut crt, ERANGE)
+    }
+    r
+}
+
+pub fn ucrt_lgamma(mut crt: win32_crt.CrtState, x: f64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let r = lgamma64_raw(x)
+    if std.f64.is_finite(x) && std.f64.is_infinite(r) { set_errno(mut crt, ERANGE) }
+    r
+}
+
+pub fn ucrt_lgammaf(mut crt: win32_crt.CrtState, x: f32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let r = lgamma64_raw(x.to_f64()).to_f32()
+    if std.f32.is_finite(x) && std.f32.is_infinite(r) { set_errno(mut crt, ERANGE) }
+    r
+}
+
+// ---------------------------------------------------------------------------
+// Bessel functions J0, J1, Jn, Y0, Y1, Yn + `_matherr`
+// ---------------------------------------------------------------------------
+
+priv fn bessel_hankel(n_f: f64, x: f64, is_y: bool) -> f64 {
+    let mu = 4.0 * n_f * n_f
+    let inv_8x = 1.0 / (8.0 * x)
+    let p = 1.0
+    let q = 0.0
+    let term = 1.0
+    for k in 1i32..18i32 {
+        let odd = (2i32 * k - 1i32).to_f64()
+        let next = term * (mu - odd * odd) * inv_8x / k.to_f64()
+        if std.f64.abs(next) > std.f64.abs(term) && k > 2i32 { break }
+        term = next
+        if (k & 1i32) == 1i32 {
+            let sgn = if ((k - 1i32) & 2i32) == 0i32 { 1.0 } else { -1.0 }
+            q += sgn * term
+        } else {
+            let sgn = if (k & 2i32) == 0i32 { 1.0 } else { -1.0 }
+            p += sgn * term
+        }
+        if std.f64.abs(term) < 1e-17 * (std.f64.abs(p) + std.f64.abs(q)) { break }
+    }
+    let chi = x - (0.5 * n_f + 0.25) * std.f64.PI
+    let sc = std.f64.sin_cos(chi)
+    let amp = std.f64.sqrt(TWO_OVER_PI / x)
+    if is_y {
+        amp * (p * sc.0 + q * sc.1)
+    } else {
+        amp * (p * sc.1 - q * sc.0)
+    }
+}
+
+priv fn bessel_j_series(n: i32, x: f64) -> f64 {
+    let half = 0.5 * x
+    let half2 = half * half
+    let log_lead = n.to_f64() * std.f64.ln(half) - lgamma64_raw((n + 1i32).to_f64())
+    let term = if log_lead < -745.0 { 0.0 } else { std.f64.exp(log_lead) }
+    if term == 0.0 { return 0.0 }
+    let sum = term
+    for k in 1i32..80i32 {
+        term = -term * half2 / (k.to_f64() * (n + k).to_f64())
+        sum += term
+        if std.f64.abs(term) <= std.f64.abs(sum) * 1e-17 { break }
+    }
+    sum
+}
+
+priv fn bessel_j0_pos(x: f64) -> f64 {
+    if std.f64.is_infinite(x) { return 0.0 }
+    if x == 0.0 { return 1.0 }
+    if x >= 30.0 { return bessel_hankel(0.0, x, false) }
+    if x <= 4.0 { return bessel_j_series(0i32, x) }
+    bessel_jn_miller(0i32, x)
+}
+
+priv fn bessel_j1_pos(x: f64) -> f64 {
+    if std.f64.is_infinite(x) { return 0.0 }
+    if x == 0.0 { return 0.0 }
+    if x >= 30.0 { return bessel_hankel(1.0, x, false) }
+    if x <= 4.0 { return bessel_j_series(1i32, x) }
+    bessel_jn_miller(1i32, x)
+}
+
+priv fn bessel_jn_miller(n: i32, x: f64) -> f64 {
+    let m_base = std.num.max(n, x.to_i32())
+    let m = ((m_base + 48i32 + (m_base / 4i32)) / 2i32) * 2i32
+    let inv_x2 = 2.0 / x
+    let bjp = 0.0
+    let bj = 1.0
+    let sum = 0.0
+    let ans = 0.0
+    let j = m
+    while j > 0i32 {
+        let bjm = j.to_f64() * inv_x2 * bj - bjp
+        bjp = bj
+        bj = bjm
+        let jm1 = j - 1i32
+        if jm1 == n { ans = bj }
+        if (jm1 & 1i32) == 0i32 && jm1 > 0i32 { sum += bj }
+        if std.f64.abs(bj) > 1e200 {
+            bj = bj * 1e-200
+            bjp = bjp * 1e-200
+            ans = ans * 1e-200
+            sum = sum * 1e-200
+        }
+        j = jm1
+    }
+    sum = 2.0 * sum + bj
+    if n == 0i32 { ans = bj }
+    if sum == 0.0 { 0.0 } else { ans / sum }
+}
+
+priv fn bessel_jn_raw(n_in: i32, x_in: f64) -> f64 {
+    if std.f64.is_infinite(x_in) { return 0.0 }
+    let sign: f64 = 1.0
+    let n = n_in
+    if n < 0i32 {
+        if (n & 1i32) != 0i32 { sign = -sign }
+        if n == std.i32.MIN {
+            return if x_in == 0.0 { 0.0 } else { bessel_hankel(2147483648.0, std.f64.abs(x_in), false) }
+        }
+        n = -n
+    }
+    let x = x_in
+    if x < 0.0 {
+        if (n & 1i32) != 0i32 { sign = -sign }
+        x = -x
+    }
+    let val = if n == 0i32 {
+        bessel_j0_pos(x)
+    } else if n == 1i32 {
+        bessel_j1_pos(x)
+    } else if x == 0.0 {
+        0.0
+    } else if x > 30.0 && x > (n.to_f64() * n.to_f64()) * 0.1 + n.to_f64() {
+        bessel_hankel(n.to_f64(), x, false)
+    } else if x < 0.5 * n.to_f64() && n <= 120i32 {
+        bessel_j_series(n, x)
+    } else if n > 4000i32 && x < n.to_f64() {
+        bessel_j_series(n, x)
+    } else {
+        bessel_jn_miller(n, x)
+    }
+    sign * val
+}
+
+priv fn bessel_y0_pos(x: f64) -> f64 {
+    if std.f64.is_infinite(x) { return 0.0 }
+    if x >= 30.0 { return bessel_hankel(0.0, x, true) }
+    if x <= 6.0 {
+        let half = 0.5 * x
+        let half2 = half * half
+        let term = 1.0
+        let jsum = 1.0
+        let h = 0.0
+        let ssum = 0.0
+        for k in 1i32..60i32 {
+            let kf = k.to_f64()
+            term = -term * half2 / (kf * kf)
+            h += 1.0 / kf
+            jsum += term
+            ssum += term * h
+            if std.f64.abs(term) <= 1e-17 { break }
+        }
+        return TWO_OVER_PI * ((std.f64.ln(half) + EULER_GAMMA) * jsum - ssum)
+    }
+    // Neumann expansion using normalized Miller recurrence:
+    // Y_0(x) = (2/pi) * ((ln(x/2) + gamma) * J_0(x) - 2 * sum_{m>=1} (-1)^m J_{2m}(x) / m)
+    let m_base = x.to_i32()
+    let m = ((m_base + 56i32 + (m_base / 4i32)) / 2i32) * 2i32
+    let inv_x2 = 2.0 / x
+    let bjp = 0.0
+    let bj = 1.0
+    let norm = 0.0
+    let nsum = 0.0
+    let j = m
+    while j > 0i32 {
+        let bjm = j.to_f64() * inv_x2 * bj - bjp
+        bjp = bj
+        bj = bjm
+        let jm1 = j - 1i32
+        if (jm1 & 1i32) == 0i32 && jm1 > 0i32 {
+            norm += bj
+            let half_k = jm1 >> 1
+            let sgn = if (half_k & 1i32) == 0i32 { 1.0 } else { -1.0 }
+            nsum += sgn * bj / half_k.to_f64()
+        }
+        if std.f64.abs(bj) > 1e200 {
+            bj = bj * 1e-200
+            bjp = bjp * 1e-200
+            norm = norm * 1e-200
+            nsum = nsum * 1e-200
+        }
+        j = jm1
+    }
+    norm = 2.0 * norm + bj
+    let j0 = bj / norm
+    let tail = nsum / norm
+    TWO_OVER_PI * ((std.f64.ln(0.5 * x) + EULER_GAMMA) * j0 - 2.0 * tail)
+}
+
+priv fn bessel_y1_pos(x: f64) -> f64 {
+    if std.f64.is_infinite(x) { return 0.0 }
+    if x >= 30.0 { return bessel_hankel(1.0, x, true) }
+    if x <= 6.0 {
+        let half = 0.5 * x
+        let half2 = half * half
+        let term = half
+        let j1 = term
+        let h = 0.0
+        let ssum = term * 1.0
+        for k in 1i32..60i32 {
+            let kf = k.to_f64()
+            term = -term * half2 / (kf * (kf + 1.0))
+            h += 1.0 / kf
+            j1 += term
+            ssum += term * (2.0 * h + 1.0 / (kf + 1.0))
+            if std.f64.abs(term) <= 1e-17 { break }
+        }
+        return TWO_OVER_PI * ((std.f64.ln(half) + EULER_GAMMA) * j1 - 0.5 * ssum) - TWO_OVER_PI / x
+    }
+    let j0 = bessel_j0_pos(x)
+    let j1 = bessel_j1_pos(x)
+    let y0 = bessel_y0_pos(x)
+    if std.f64.abs(j0) > 1e-3 {
+        return (j1 * y0 - TWO_OVER_PI / x) / j0
+    }
+    let m_base = x.to_i32()
+    let m = ((m_base + 56i32 + (m_base / 4i32)) / 2i32) * 2i32
+    let inv_x2 = 2.0 / x
+    let bjp = 0.0
+    let bj = 1.0
+    let norm = 0.0
+    let s1 = 0.0
+    let j = m
+    while j > 0i32 {
+        let bjm = j.to_f64() * inv_x2 * bj - bjp
+        bjp = bj
+        bj = bjm
+        let jm1 = j - 1i32
+        if (jm1 & 1i32) == 0i32 && jm1 > 0i32 {
+            norm += bj
+        } else if (jm1 & 1i32) == 1i32 && jm1 >= 3i32 {
+            let k = (jm1 - 1i32) >> 1
+            let kf = k.to_f64()
+            let sgn = if (k & 1i32) == 0i32 { 1.0 } else { -1.0 }
+            s1 += sgn * (2.0 * kf + 1.0) * bj / (kf * (kf + 1.0))
+        }
+        if std.f64.abs(bj) > 1e200 {
+            bj = bj * 1e-200
+            bjp = bjp * 1e-200
+            norm = norm * 1e-200
+            s1 = s1 * 1e-200
+        }
+        j = jm1
+    }
+    norm = 2.0 * norm + bj
+    let j1_n = bjp / norm
+    TWO_OVER_PI * ((std.f64.ln(0.5 * x) + EULER_GAMMA) * j1_n - 1.0 / x - 0.5 * j1_n - s1 / norm)
+}
+
+priv fn bessel_yn_pos(n_in: i32, x: f64) -> f64 {
+    if std.f64.is_infinite(x) { return 0.0 }
+    let sign: f64 = 1.0
+    let n = n_in
+    if n < 0i32 {
+        if (n & 1i32) != 0i32 { sign = -1.0 }
+        if n == std.i32.MIN { return std.f64.NEG_INFINITY }
+        n = -n
+    }
+    if n == 0i32 { return sign * bessel_y0_pos(x) }
+    if n == 1i32 { return sign * bessel_y1_pos(x) }
+    let by_m = bessel_y0_pos(x)
+    let by = bessel_y1_pos(x)
+    let inv_x2 = 2.0 / x
+    for j in 1i32..n {
+        let next = j.to_f64() * inv_x2 * by - by_m
+        by_m = by
+        by = next
+        if std.f64.is_infinite(by) { break }
+    }
+    sign * by
+}
+
+priv fn invoke_math_error(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    kind: i32,
+    name: str,
+    arg1: f64,
+    arg2: f64,
+    retval: f64,
+) -> f64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let handler = crt.user_matherr
+    let out_val = retval
+    let handled = false
+    if handler != 0u64 && !state.destroyed {
+        let name_va = intern_narrow_str(mut state, name)
+        if state.arena.alloc(40u64, 8u64) is .Some(err_va) {
+            let _ = wr_i32(err_va, kind)
+            let _ = wr_u32(err_va + 4u64, 0u32)
+            let _ = wr_u64(err_va + 8u64, name_va)
+            let _ = wr_f64(err_va + 16u64, arg1)
+            let _ = wr_f64(err_va + 24u64, arg2)
+            let _ = wr_f64(err_va + 32u64, retval)
+            if (try x86_eh.GuestDispatch.call_guest4(handler, err_va, 0u64, 0u64, 0u64)) is .Ok(raw) {
+                handled = arg_i32(raw) != 0i32
+                out_val = rd_f64(err_va + 32u64) ?? retval
+            }
+        }
+    }
+    if !handled {
+        if kind == MATH_DOMAIN {
+            set_errno(mut crt, EDOM)
+        } else if kind == MATH_SING || kind == MATH_OVERFLOW {
+            set_errno(mut crt, ERANGE)
+        }
+    }
+    out_val
+}
+
+pub fn intern_narrow_str(mut state: UcrtSysState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    if state.intern_narrow.get_cloned(s) is .Some(va) { return va }
+    let va = arena_alloc_cstr(mut state, s)
+    if va != 0u64 { state.intern_narrow.insert(s.clone(), va) }
+    va
+}
+
+pub fn intern_wide_str(mut state: UcrtSysState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    if state.intern_wide.get_cloned(s) is .Some(va) { return va }
+    let va = arena_alloc_wstr(mut state, s)
+    if va != 0u64 { state.intern_wide.insert(s.clone(), va) }
+    va
+}
+
+/// Dispatch any of `_j0`, `_j1`, `_jn`, `_y0`, `_y1`, `_yn` (`kind`: 0..5).
+pub fn ucrt_bessel(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    kind: u8,
+    order: i32,
+    x: f64,
+) -> f64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    let second_kind = kind >= 3u8
+    let has_order = kind == 2u8 || kind == 5u8
+    let name = match kind {
+        0u8 => "_j0"
+        1u8 => "_j1"
+        2u8 => "_jn"
+        3u8 => "_y0"
+        4u8 => "_y1"
+        _ => "_yn"
+    }
+    if std.f64.is_nan(x) {
+        let m = get_mxcsr(state)
+        set_mxcsr(mut state, m | 1u32)
+        let a1 = if has_order { order.to_f64() } else { x }
+        let a2 = if has_order { x } else { 0.0 }
+        return invoke_math_error(mut state, mut crt, MATH_DOMAIN, name, a1, a2, quiet_nan64(x))
+    }
+    if second_kind && x < 0.0 {
+        let m = get_mxcsr(state)
+        set_mxcsr(mut state, m | 1u32)
+        let a1 = if has_order { order.to_f64() } else { x }
+        let a2 = if has_order { x } else { 0.0 }
+        return invoke_math_error(mut state, mut crt, MATH_DOMAIN, name, a1, a2, std.f64.INFINITY)
+    }
+    if second_kind && x == 0.0 {
+        let m = get_mxcsr(state)
+        set_mxcsr(mut state, m | 4u32)
+        let flip = has_order && order < 0i32 && (order & 1i32) != 0i32
+        let proposed = if flip { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+        let a1 = if has_order { order.to_f64() } else { x }
+        let a2 = if has_order { x } else { 0.0 }
+        return invoke_math_error(mut state, mut crt, MATH_SING, name, a1, a2, proposed)
+    }
+    match kind {
+        0u8 => bessel_j0_pos(std.f64.abs(x))
+        1u8 => if x < 0.0 { -bessel_j1_pos(-x) } else { bessel_j1_pos(x) }
+        2u8 => bessel_jn_raw(order, x)
+        3u8 => bessel_y0_pos(x)
+        4u8 => bessel_y1_pos(x)
+        _ => bessel_yn_pos(order, x)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MSVC float classifiers & primitives (`_d_*`, `_fd_*`, `_ld_*`, `_dnorm`, ...)
+// ---------------------------------------------------------------------------
+
+pub fn fp_class64(x: f64) -> i16 {
+    let bits = x.to_bits()
+    let mag = bits & (F64_SIGN_BIT ^ std.u64.MAX)
+    if mag == 0u64 { return FP_ZERO }
+    let exp = mag & F64_EXP_MASK
+    if exp == F64_EXP_MASK {
+        return if (mag & F64_FRAC_MASK) == 0u64 { FP_INFINITE } else { FP_NAN }
+    }
+    if exp == 0u64 { FP_SUBNORMAL } else { FP_NORMAL }
+}
+
+pub fn fp_class32(x: f32) -> i16 {
+    let bits = x.to_bits()
+    let mag = bits & (F32_SIGN_BIT ^ std.u32.MAX)
+    if mag == 0u32 { return FP_ZERO }
+    let exp = mag & F32_EXP_MASK
+    if exp == F32_EXP_MASK {
+        return if (mag & F32_FRAC_MASK) == 0u32 { FP_INFINITE } else { FP_NAN }
+    }
+    if exp == 0u32 { FP_SUBNORMAL } else { FP_NORMAL }
+}
+
+pub fn ucrt_fpclassf(x: f32) -> i32 {
+    let bits = x.to_bits()
+    let neg = (bits >> 31) != 0u32
+    match fp_class32(x) {
+        FP_NAN => if (bits & F32_QNAN_BIT) != 0u32 { 2i32 } else { 1i32 }
+        FP_INFINITE => if neg { 4i32 } else { 0x200i32 }
+        FP_NORMAL => if neg { 8i32 } else { 0x100i32 }
+        FP_SUBNORMAL => if neg { 0x10i32 } else { 0x80i32 }
+        _ => if neg { 0x20i32 } else { 0x40i32 }
+    }
+}
+
+pub fn ucrt_pcomp(x: f64, y: f64) -> i32 {
+    if x < y { 1i32 } else if x == y { 2i32 } else if x > y { 4i32 } else { 0i32 }
+}
+
+pub fn ucrt_ldtest(px: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if rd_f64(px) is .Some(x) { fp_class64(x) } else { FP_NAN }
+}
+
+pub fn ucrt_fdtest(px: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if rd_f32(px) is .Some(x) { fp_class32(x) } else { FP_NAN }
+}
+
+priv fn invalid_prim(mut crt: win32_crt.CrtState) -> i16 needs { port_guest_mem.GuestMemSys } {
+    set_errno(mut crt, EINVAL)
+    FP_NAN
+}
+
+priv fn truncate_below64(x: f64, exp: i16) -> f64 {
+    let bits = x.to_bits()
+    let raw_exp = std.num.max((bits >> 52) & 0x7FFu64, 1u64).to_u32().cast_signed() - 1023i32
+    let shift = exp.to_i32() - raw_exp + 52i32
+    if shift > 52i32 {
+        std.f64.copysign(0.0, x)
+    } else if shift <= 0i32 {
+        x
+    } else {
+        std.f64.from_bits(bits & (std.u64.MAX << shift.cast_unsigned()))
+    }
+}
+
+pub fn ucrt_d_int(mut crt: win32_crt.CrtState, px: u64, exp: i16) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(x) = rd_f64(px) else { return invalid_prim(mut crt) }
+    if !std.f64.is_finite(x) { return fp_class64(x) }
+    let r = truncate_below64(x, exp)
+    let _ = wr_f64(px, r)
+    fp_class64(r)
+}
+
+pub fn ucrt_fd_int(mut crt: win32_crt.CrtState, px: u64, exp: i16) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(x) = rd_f32(px) else { return invalid_prim(mut crt) }
+    if !std.f32.is_finite(x) { return fp_class32(x) }
+    let r = truncate_below64(x.to_f64(), exp).to_f32()
+    let _ = wr_f32(px, r)
+    fp_class32(r)
+}
+
+pub fn ucrt_dscale(mut crt: win32_crt.CrtState, px: u64, exp: i32) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(x) = rd_f64(px) else { return invalid_prim(mut crt) }
+    if !std.f64.is_finite(x) { return fp_class64(x) }
+    let r = ldexp64_raw(x, exp)
+    let _ = wr_f64(px, r)
+    fp_class64(r)
+}
+
+pub fn ucrt_fdscale(mut crt: win32_crt.CrtState, px: u64, exp: i32) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(x) = rd_f32(px) else { return invalid_prim(mut crt) }
+    if !std.f32.is_finite(x) { return fp_class32(x) }
+    let r = ldexp32_raw(x, exp)
+    let _ = wr_f32(px, r)
+    fp_class32(r)
+}
+
+pub fn ucrt_dunscale(mut crt: win32_crt.CrtState, pexp: u64, px: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if pexp == 0u64 || px == 0u64 || !span_ok(pexp, 2u64) { return invalid_prim(mut crt) }
+    let .Some(x) = rd_f64(px) else { return invalid_prim(mut crt) }
+    if std.f64.is_finite(x) {
+        let pair = frexp64_raw(x)
+        let _ = wr_f64(px, pair.0)
+        let _ = wr_u16(pexp, pair.1.cast_unsigned().to_u16())
+        fp_class64(pair.0)
+    } else {
+        let _ = wr_u16(pexp, 0u16)
+        fp_class64(x)
+    }
+}
+
+pub fn ucrt_fdunscale(mut crt: win32_crt.CrtState, pexp: u64, px: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if pexp == 0u64 || px == 0u64 || !span_ok(pexp, 2u64) { return invalid_prim(mut crt) }
+    let .Some(x) = rd_f32(px) else { return invalid_prim(mut crt) }
+    if std.f32.is_finite(x) {
+        let pair = frexp32_raw(x)
+        let _ = wr_f32(px, pair.0)
+        let _ = wr_u16(pexp, pair.1.cast_unsigned().to_u16())
+        fp_class32(pair.0)
+    } else {
+        let _ = wr_u16(pexp, 0u16)
+        fp_class32(x)
+    }
+}
+
+pub fn ucrt_dexp(mut crt: win32_crt.CrtState, px: u64, y: f64, exp: i32) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(px, 8u64) { return invalid_prim(mut crt) }
+    let v = if std.f64.is_finite(y) { ldexp64_raw(y, exp) } else { y }
+    let _ = wr_f64(px, v)
+    fp_class64(v)
+}
+
+pub fn ucrt_fdexp(mut crt: win32_crt.CrtState, px: u64, y: f32, exp: i32) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(px, 4u64) { return invalid_prim(mut crt) }
+    let v = if std.f32.is_finite(y) { ldexp32_raw(y, exp) } else { y }
+    let _ = wr_f32(px, v)
+    fp_class32(v)
+}
+
+pub fn ucrt_dpoly(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    x: f64,
+    table_va: u64,
+    n: i32,
+) -> f64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if n < 0i32 || table_va == 0u64 {
+        set_errno(mut crt, EINVAL)
+        return std.f64.NAN
+    }
+    let count = n.cast_unsigned().to_u64() + 1u64
+    let .Some(bytes) = checked_mul64(count, 8u64) else {
+        set_errno(mut crt, EINVAL)
+        return std.f64.NAN
+    }
+    if !span_ok(table_va, bytes) {
+        set_errno(mut crt, EINVAL)
+        return std.f64.NAN
+    }
+    let fused = ucrt_get_fma3_enable(state) != 0i32
+    let idx = n.cast_unsigned().to_u64()
+    let val = rd_f64(table_va + idx * 8u64) ?? std.f64.NAN
+    while idx > 0u64 {
+        idx -= 1u64
+        let coeff = rd_f64(table_va + idx * 8u64) ?? std.f64.NAN
+        val = if fused { std.f64.fma(val, x, coeff) } else { val * x + coeff }
+    }
+    val
+}
+
+pub fn ucrt_fdpoly(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    x: f32,
+    table_va: u64,
+    n: i32,
+) -> f32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if n < 0i32 || table_va == 0u64 {
+        set_errno(mut crt, EINVAL)
+        return std.f32.NAN
+    }
+    let count = n.cast_unsigned().to_u64() + 1u64
+    let .Some(bytes) = checked_mul64(count, 4u64) else {
+        set_errno(mut crt, EINVAL)
+        return std.f32.NAN
+    }
+    if !span_ok(table_va, bytes) {
+        set_errno(mut crt, EINVAL)
+        return std.f32.NAN
+    }
+    let fused = ucrt_get_fma3_enable(state) != 0i32
+    let idx = n.cast_unsigned().to_u64()
+    let val = rd_f32(table_va + idx * 4u64) ?? std.f32.NAN
+    while idx > 0u64 {
+        idx -= 1u64
+        let coeff = rd_f32(table_va + idx * 4u64) ?? std.f32.NAN
+        val = if fused { std.f32.fma(val, x, coeff) } else { val * x + coeff }
+    }
+    val
+}
+
+pub fn ucrt_dlog(mut crt: win32_crt.CrtState, x: f64, base: i32) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if x < 0.0 { set_errno(mut crt, EDOM) } else if x == 0.0 { set_errno(mut crt, ERANGE) }
+    if base == 0i32 { std.f64.ln(x) } else { std.f64.log10(x) }
+}
+
+pub fn ucrt_fdlog(mut crt: win32_crt.CrtState, x: f32, base: i32) -> f32 needs { port_guest_mem.GuestMemSys } {
+    if x < 0.0f32 { set_errno(mut crt, EDOM) } else if x == 0.0f32 { set_errno(mut crt, ERANGE) }
+    if base == 0i32 { std.f32.ln(x) } else { std.f32.log10(x) }
+}
+
+priv fn madd_opt(fused: bool, a: f64, b: f64, c: f64) -> f64 {
+    if fused { std.f64.fma(a, b, c) } else { a * b + c }
+}
+
+priv fn quadrant_sine(fused: bool, x: f64, quadrant: u32) -> f64 {
+    let cosine = (quadrant & 1u32) != 0u32
+    let ax = std.f64.abs(x)
+    let r = if ax < 7.450580596923828e-9 {
+        if cosine { 1.0 } else { x }
+    } else if ax <= 0.125 {
+        let z = x * x
+        if cosine {
+            let p = madd_opt(fused, z, 1.0 / 479001600.0, -1.0 / 3628800.0)
+            p = madd_opt(fused, z, p, 1.0 / 40320.0)
+            p = madd_opt(fused, z, p, -1.0 / 720.0)
+            p = madd_opt(fused, z, p, 1.0 / 24.0)
+            madd_opt(fused, z, madd_opt(fused, z, p, -0.5), 1.0)
+        } else {
+            let p = madd_opt(fused, z, -1.0 / 39916800.0, 1.0 / 362880.0)
+            p = madd_opt(fused, z, p, -1.0 / 5040.0)
+            p = madd_opt(fused, z, p, 1.0 / 120.0)
+            madd_opt(fused, x * z, madd_opt(fused, z, p, -1.0 / 6.0), x)
+        }
+    } else if cosine {
+        std.f64.cos(x)
+    } else {
+        std.f64.sin(x)
+    }
+    if (quadrant & 2u32) != 0u32 { -r } else { r }
+}
+
+pub fn ucrt_dsin(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    x: f64,
+    quadrant: u32,
+) -> f64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if std.f64.is_infinite(x) { set_errno(mut crt, EDOM) }
+    quadrant_sine(ucrt_get_fma3_enable(state) != 0i32, x, quadrant)
+}
+
+pub fn ucrt_fdsin(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    x: f32,
+    quadrant: u32,
+) -> f32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if std.f32.is_infinite(x) { set_errno(mut crt, EDOM) }
+    quadrant_sine(ucrt_get_fma3_enable(state) != 0i32, x.to_f64(), quadrant).to_f32()
+}
+
+pub fn ucrt_dnorm(words_va: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits) = rd_u64(words_va) else { return 0i16 }
+    let sign = bits & F64_SIGN_BIT
+    let mant = bits & F64_FRAC_MASK
+    if mant == 0u64 {
+        let _ = wr_u64(words_va, sign)
+        return 1i16
+    }
+    let ilog2 = 63u64 - std.u64.leading_zeros(mant)
+    let sh = (52u64 - ilog2).to_u32()
+    let _ = wr_u64(words_va, sign | ((mant << sh) & F64_FRAC_MASK))
+    1i16 - sh.cast_signed().to_i16()
+}
+
+pub fn ucrt_fdnorm(words_va: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(bits32) = rd_u32(words_va) else { return 0i16 }
+    let sign = bits32 & F32_SIGN_BIT
+    let mant = bits32 & F32_FRAC_MASK
+    if mant == 0u32 {
+        let _ = wr_u32(words_va, sign)
+        return 1i16
+    }
+    let ilog2 = 63u64 - std.u64.leading_zeros(mant.to_u64())
+    let sh = (23u64 - ilog2).to_u32()
+    let _ = wr_u32(words_va, sign | ((mant << sh) & F32_FRAC_MASK))
+    1i16 - sh.cast_signed().to_i16()
+}

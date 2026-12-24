@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/runtime.rs, misc/vcruntime140.rs, and
+// Wine 12.0-rc2 dlls/msvcrt/{math,except,data,misc,errno,except_x86_64}.c and
+// include/msvcrt/fenv.h.
+// Copyright 1996, 1998 Marcus Meissner, 2000 Jon Griffiths, 2005 Juan Lang,
+// 2011 Alexandre Julliard.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// UCRT floating-point environment / MXCSR control (16 exports) and remaining
+/// startup/runtime/handler exports (34 `FnPtr` exports) from `ucrt/runtime.rs`.
+/// (The 51st missing export, `__dcrt_initial_narrow_environment`, is a `DataPtr`
+/// registered via `register_data_exports` in `lib.blood`.)
+namespace win32_ucrt_sys
+
+priv const EM_INEXACT: u32 = 0x0000_0001u32
+priv const EM_UNDERFLOW: u32 = 0x0000_0002u32
+priv const EM_OVERFLOW: u32 = 0x0000_0004u32
+priv const EM_ZERODIVIDE: u32 = 0x0000_0008u32
+priv const EM_INVALID: u32 = 0x0000_0010u32
+priv const EM_DENORMAL: u32 = 0x0008_0000u32
+priv const FE_ALL_EXCEPT: u32 = EM_INEXACT | EM_UNDERFLOW | EM_OVERFLOW | EM_ZERODIVIDE | EM_INVALID
+priv const MCW_EM: u32 = FE_ALL_EXCEPT | EM_DENORMAL
+priv const MCW_RC: u32 = 0x0000_0300u32
+priv const MCW_DN: u32 = 0x0300_0000u32
+
+priv const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005u32
+priv const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xC000_001Du32
+priv const STATUS_PRIVILEGED_INSTRUCTION: u32 = 0xC000_0096u32
+
+// ---------------------------------------------------------------------------
+// Per-thread MXCSR & fenv encoding
+// ---------------------------------------------------------------------------
+
+pub fn get_mxcsr(state: UcrtSysState) -> u32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if UcrtSysHost.read_mxcsr() is .Some(v) { return v & 0xFFFFu32 }
+    state.thread_mxcsr.get_cloned(current_tid()) ?? DEFAULT_MXCSR
+}
+
+pub fn set_mxcsr(mut state: UcrtSysState, val: u32) needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let masked = val & 0xFFFFu32
+    let _ = UcrtSysHost.write_mxcsr(masked)
+    if !state.destroyed {
+        state.thread_mxcsr.insert(current_tid(), masked)
+    }
+}
+
+pub fn status_from_mxcsr(m: u32) -> u32 {
+    let s: u32 = 0u32
+    if (m & 0x01u32) != 0u32 { s = s | EM_INVALID }
+    if (m & 0x02u32) != 0u32 { s = s | EM_DENORMAL }
+    if (m & 0x04u32) != 0u32 { s = s | EM_ZERODIVIDE }
+    if (m & 0x08u32) != 0u32 { s = s | EM_OVERFLOW }
+    if (m & 0x10u32) != 0u32 { s = s | EM_UNDERFLOW }
+    if (m & 0x20u32) != 0u32 { s = s | EM_INEXACT }
+    s
+}
+
+priv fn status_to_mxcsr(s: u32) -> u32 {
+    ((s & EM_INVALID) >> 4)
+        | ((s & EM_DENORMAL) >> 18)
+        | ((s & EM_ZERODIVIDE) >> 1)
+        | ((s & EM_OVERFLOW) << 1)
+        | ((s & EM_UNDERFLOW) << 3)
+        | ((s & EM_INEXACT) << 5)
+}
+
+priv fn mxcsr_to_cw(m: u32) -> u32 {
+    let cw = status_from_mxcsr(m >> 7) | ((m >> 5) & MCW_RC)
+    let ftz = (m & 0x8000u32) != 0u32
+    let daz = (m & 0x0040u32) != 0u32
+    if ftz && daz {
+        cw | 0x0100_0000u32
+    } else if daz {
+        cw | 0x0200_0000u32
+    } else if ftz {
+        cw | 0x0300_0000u32
+    } else {
+        cw
+    }
+}
+
+priv fn cw_to_mxcsr(cw: u32) -> u32 {
+    let m = (status_to_mxcsr(cw) << 7) | ((cw & MCW_RC) << 5)
+    match cw & MCW_DN {
+        0x0100_0000u32 => m | 0x8040u32
+        0x0200_0000u32 => m | 0x0040u32
+        0x0300_0000u32 => m | 0x8000u32
+        _ => m
+    }
+}
+
+priv fn controlfp_core(
+    mut state: UcrtSysState,
+    new_val: u32,
+    mask_in: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let mask = mask_in & (MCW_EM | MCW_RC | MCW_DN)
+    let old = get_mxcsr(state)
+    let cur = mxcsr_to_cw(old)
+    let cw = (cur & (mask ^ std.u32.MAX)) | (new_val & mask)
+    if cw != cur {
+        set_mxcsr(mut state, cw_to_mxcsr(cw))
+    }
+    cw
+}
+
+priv fn fenv_encode(word: u32) -> u32 {
+    let flags = (word & FE_ALL_EXCEPT) | ((word & EM_DENORMAL) >> 14)
+    let round = word & MCW_RC
+    flags | (flags << 24) | round | (round << 22) | ((word & MCW_DN) >> 14)
+}
+
+priv fn fenv_decode(encoded: u32) -> Option<u32> {
+    let word = (encoded & (FE_ALL_EXCEPT | MCW_RC)) | ((encoded & 0x0C20u32) << 14)
+    if fenv_encode(word) == encoded { .Some(word) } else { .None }
+}
+
+priv fn set_exception_bits(
+    mut state: UcrtSysState,
+    mask: u32,
+    value: u32,
+) needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let bits = status_to_mxcsr(mask & FE_ALL_EXCEPT)
+    let cur = get_mxcsr(state)
+    set_mxcsr(mut state, (cur & (bits ^ std.u32.MAX)) | (status_to_mxcsr(value) & bits))
+}
+
+pub fn ucrt_controlfp(
+    mut state: UcrtSysState,
+    new_val: u32,
+    mask: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    controlfp_core(mut state, new_val, mask & (EM_DENORMAL ^ std.u32.MAX))
+}
+
+pub fn ucrt_control87_2(
+    mut state: UcrtSysState,
+    new_val: u32,
+    mask: u32,
+    x87_va: u64,
+    sse_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let v = controlfp_core(mut state, new_val, mask)
+    if x87_va != 0u64 { let _ = wr_u32(x87_va, v) }
+    if sse_va != 0u64 { let _ = wr_u32(sse_va, v) }
+    1i32
+}
+
+pub fn ucrt_fpreset(mut state: UcrtSysState) needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    set_mxcsr(mut state, DEFAULT_MXCSR)
+}
+
+pub fn ucrt_statusfp(state: UcrtSysState) -> u32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    status_from_mxcsr(get_mxcsr(state))
+}
+
+pub fn ucrt_statusfp2(
+    state: UcrtSysState,
+    x87_va: u64,
+    sse_va: u64,
+) needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let s = status_from_mxcsr(get_mxcsr(state))
+    if x87_va != 0u64 { let _ = wr_u32(x87_va, 0u32) }
+    if sse_va != 0u64 { let _ = wr_u32(sse_va, s) }
+}
+
+pub fn ucrt_fegetround(state: UcrtSysState) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    (((get_mxcsr(state) >> 13) & 3u32) << 8).cast_signed()
+}
+
+pub fn ucrt_fpe_flt_rounds(state: UcrtSysState) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    match (get_mxcsr(state) >> 13) & 3u32 {
+        0u32 => 1i32
+        1u32 => 3i32
+        2u32 => 2i32
+        3u32 => 0i32
+        _ => -1i32
+    }
+}
+
+pub fn ucrt_fesetround(
+    mut state: UcrtSysState,
+    r: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let ur = r.cast_unsigned()
+    if (ur & (MCW_RC ^ std.u32.MAX)) != 0u32 { return 1i32 }
+    let _ = controlfp_core(mut state, ur, MCW_RC)
+    0i32
+}
+
+pub fn ucrt_fegetenv(
+    state: UcrtSysState,
+    env_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if !span_ok(env_va, 8u64) { return 1i32 }
+    let m = get_mxcsr(state)
+    let _ = wr_u32(env_va, fenv_encode(mxcsr_to_cw(m)))
+    let _ = wr_u32(env_va + 4u64, fenv_encode(status_from_mxcsr(m)))
+    0i32
+}
+
+pub fn ucrt_fesetenv(
+    mut state: UcrtSysState,
+    env_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if !span_ok(env_va, 8u64) { return 1i32 }
+    let .Some(ctrl) = rd_u32(env_va) else { return 1i32 }
+    let .Some(stat) = rd_u32(env_va + 4u64) else { return 1i32 }
+    if ctrl == 0u32 && stat == 0u32 {
+        ucrt_fpreset(mut state)
+        return 0i32
+    }
+    let .Some(cw) = fenv_decode(ctrl) else { return 1i32 }
+    let .Some(sw) = fenv_decode(stat) else { return 1i32 }
+    set_mxcsr(mut state, cw_to_mxcsr(cw) | status_to_mxcsr(sw))
+    0i32
+}
+
+pub fn ucrt_fegetexceptflag(
+    state: UcrtSysState,
+    status_va: u64,
+    excepts: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if status_va == 0u64 { return 1i32 }
+    let _ = wr_u32(status_va, fenv_encode(ucrt_statusfp(state) & excepts.cast_unsigned()))
+    0i32
+}
+
+pub fn ucrt_fesetexceptflag(
+    mut state: UcrtSysState,
+    status_va: u64,
+    excepts: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let mask = excepts.cast_unsigned() & FE_ALL_EXCEPT
+    if mask == 0u32 { return 0i32 }
+    let .Some(raw) = rd_u32(status_va) else { return 1i32 }
+    let .Some(val) = fenv_decode(raw & fenv_encode(mask)) else { return 1i32 }
+    set_exception_bits(mut state, mask, val)
+    0i32
+}
+
+pub fn ucrt_feclearexcept(
+    mut state: UcrtSysState,
+    e: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    set_exception_bits(mut state, e.cast_unsigned(), 0u32)
+    0i32
+}
+
+pub fn ucrt_fetestexcept(
+    state: UcrtSysState,
+    e: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    status_from_mxcsr(get_mxcsr(state)).cast_signed() & e
+}
+
+pub fn ucrt_feholdexcept(
+    mut state: UcrtSysState,
+    env_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if ucrt_fegetenv(state, env_va) != 0i32 { return 1i32 }
+    let cur = get_mxcsr(state)
+    set_mxcsr(mut state, (cur & (0x3Fu32 ^ std.u32.MAX)) | DEFAULT_MXCSR)
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread C++ / runtime state helpers (shared with `cxx.blood`)
+// ---------------------------------------------------------------------------
+
+pub fn get_cxx_thread(state: UcrtSysState) -> CxxThreadState needs { port_guest_mem.GuestMemSys } {
+    state.cxx_threads.get_cloned(current_tid()) ?? CxxThreadState {
+        image_base: 0u64
+        throw_image_base: 0u64
+        frame_info_head: 0u64
+        terminate_handler: 0u64
+        unexpected_handler: 0u64
+        se_translator: 0u64
+        xcptinfo_va: 0u64
+        fpecode_va: 0u64
+    }
+}
+
+pub fn set_cxx_thread(mut state: UcrtSysState, ts: CxxThreadState) needs { port_guest_mem.GuestMemSys } {
+    if !state.destroyed {
+        state.cxx_threads.insert(current_tid(), ts)
+    }
+}
+
+pub fn ucrt_pxcptinfoptrs(mut state: UcrtSysState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let ts = get_cxx_thread(state)
+    if ts.xcptinfo_va != 0u64 { return ts.xcptinfo_va }
+    let .Some(va) = state.arena.alloc(8u64, 8u64) else { return 0u64 }
+    ts.xcptinfo_va = va
+    set_cxx_thread(mut state, ts)
+    va
+}
+
+pub fn ucrt_fpecode(mut state: UcrtSysState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let ts = get_cxx_thread(state)
+    if ts.fpecode_va != 0u64 { return ts.fpecode_va }
+    let .Some(va) = state.arena.alloc(4u64, 4u64) else { return 0u64 }
+    ts.fpecode_va = va
+    set_cxx_thread(mut state, ts)
+    va
+}
+
+pub fn ucrt_terminate_now(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let h = get_cxx_thread(state).terminate_handler
+    if h != 0u64 {
+        let _ = (try x86_eh.GuestDispatch.call_guest4(h, 0u64, 0u64, 0u64, 0u64)).is_ok()
+    }
+    win32_crt.crt_abort(mut crt)
+}
+
+pub fn ucrt_get_terminate(state: UcrtSysState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    get_cxx_thread(state).terminate_handler
+}
+
+pub fn ucrt_set_terminate(mut state: UcrtSysState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ts = get_cxx_thread(state)
+    let prev = ts.terminate_handler
+    ts.terminate_handler = h
+    set_cxx_thread(mut state, ts)
+    prev
+}
+
+pub fn ucrt_get_unexpected(state: UcrtSysState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    get_cxx_thread(state).unexpected_handler
+}
+
+pub fn ucrt_set_unexpected(mut state: UcrtSysState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ts = get_cxx_thread(state)
+    let prev = ts.unexpected_handler
+    ts.unexpected_handler = h
+    set_cxx_thread(mut state, ts)
+    prev
+}
+
+pub fn ucrt_unexpected(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let h = get_cxx_thread(state).unexpected_handler
+    if h != 0u64 {
+        let _ = (try x86_eh.GuestDispatch.call_guest4(h, 0u64, 0u64, 0u64, 0u64)).is_ok()
+    }
+    ucrt_terminate_now(state, mut crt)
+}
+
+pub fn ucrt_set_se_translator(mut state: UcrtSysState, h: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ts = get_cxx_thread(state)
+    let prev = ts.se_translator
+    ts.se_translator = h
+    set_cxx_thread(mut state, ts)
+    prev
+}
+
+// ---------------------------------------------------------------------------
+// Startup pointers, command line, signals, assert, OS env, thread, console
+// ---------------------------------------------------------------------------
+
+priv fn find_crt_data_va(crt: win32_crt.CrtState, name: str) -> u64 {
+    let items = win32_crt.crt_data_exports(crt)
+    for i in 0u64..items.len() {
+        if items[i].name == name && items[i].va != 0u64 { return items[i].va }
+    }
+    0u64
+}
+
+pub fn ucrt_p_acmdln(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.acmdln_slot_va == 0u64 {
+        let existing = find_crt_data_va(crt, "_acmdln")
+        if existing != 0u64 {
+            state.acmdln_slot_va = existing
+        } else if !state.destroyed {
+            if state.arena.alloc(8u64, 8u64) is .Some(va) {
+                let s = win32_crt.crt_get_narrow_winmain_command_line(mut crt)
+                let _ = wr_u64(va, s)
+                state.acmdln_slot_va = va
+            }
+        }
+    }
+    state.acmdln_slot_va
+}
+
+pub fn ucrt_p_wcmdln(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.wcmdln_slot_va == 0u64 {
+        let existing = find_crt_data_va(crt, "_wcmdln")
+        if existing != 0u64 {
+            state.wcmdln_slot_va = existing
+        } else if !state.destroyed {
+            if state.arena.alloc(8u64, 8u64) is .Some(va) {
+                let s = win32_crt.crt_get_wide_winmain_command_line(mut crt)
+                let _ = wr_u64(va, s)
+                state.wcmdln_slot_va = va
+            }
+        }
+    }
+    state.wcmdln_slot_va
+}
+
+priv fn ensure_pgm_slots(
+    mut state: UcrtSysState,
+    crt: win32_crt.CrtState,
+) needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if state.pgm_initialized || state.destroyed { return }
+    state.pgm_initialized = true
+    let exe = if UcrtSysHost.exe_path() is .Some(p) {
+        move p
+    } else {
+        let p_argv = win32_crt.crt_p_argv(crt)
+        let argv = if p_argv != 0u64 { rd_u64(p_argv) ?? 0u64 } else { 0u64 }
+        let a0 = if argv != 0u64 { rd_u64(argv) ?? 0u64 } else { 0u64 }
+        if a0 != 0u64 { read_cstr_lossy(a0, MAX_STR_SCAN) ?? "" } else { "" }
+    }
+    if state.arena.alloc(8u64, 8u64) is .Some(sa) {
+        let _ = wr_u64(sa, arena_alloc_cstr(mut state, exe))
+        state.pgmptr_slot_va = sa
+    }
+    if state.arena.alloc(8u64, 8u64) is .Some(sw) {
+        let _ = wr_u64(sw, arena_alloc_wstr(mut state, exe))
+        state.wpgmptr_slot_va = sw
+    }
+}
+
+pub fn ucrt_p_pgmptr(
+    mut state: UcrtSysState,
+    crt: win32_crt.CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    ensure_pgm_slots(mut state, crt)
+    state.pgmptr_slot_va
+}
+
+pub fn ucrt_p_wpgmptr(
+    mut state: UcrtSysState,
+    crt: win32_crt.CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    ensure_pgm_slots(mut state, crt)
+    state.wpgmptr_slot_va
+}
+
+pub fn ucrt_get_pgmptr(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    out_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    if out_va == 0u64 {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return EINVAL
+    }
+    ensure_pgm_slots(mut state, crt)
+    let slot = if wide { state.wpgmptr_slot_va } else { state.pgmptr_slot_va }
+    let val = if slot != 0u64 { rd_u64(slot) ?? 0u64 } else { 0u64 }
+    let _ = wr_u64(out_va, val)
+    0i32
+}
+
+pub fn ucrt_dcrt_get_wide_env_from_os(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, UcrtSysHost } {
+    let units: Vec<u16> = if UcrtSysHost.os_wide_env_block() is .Some(u) {
+        move u
+    } else {
+        ensure_env_initialized(mut state, mut crt)
+        let built: Vec<u16> = Vec.new()
+        for i in 0u64..state.env_entries.len() {
+            let e = state.env_entries[i]
+            let part = read_wunits_z(e.wide_va, MAX_STR_SCAN)
+            for j in 0u64..part.len() { built.push(part[j]) }
+            built.push(0u16)
+        }
+        if built.is_empty() { built.push(0u16) }
+        built.push(0u16)
+        move built
+    }
+    let .Some(bytes) = checked_mul64(units.len(), 2u64) else {
+        set_errno(mut crt, ENOMEM)
+        return 0u64
+    }
+    let ptr = win32_crt.crt_malloc(mut crt, bytes)
+    if ptr == 0u64 { return 0u64 }
+    for i in 0u64..units.len() { let _ = wr_u16(ptr + i * 2u64, units[i]) }
+    ptr
+}
+
+pub fn ucrt_xcpt_filter(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    ptrs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if ptrs_va == 0u64 { return 0i32 }
+    let .Some(rec_va) = rd_u64(ptrs_va) else { return 0i32 }
+    if rec_va == 0u64 { return 0i32 }
+    let .Some(code) = rd_u32(rec_va) else { return 0i32 }
+    let sig: i32 = 0i32
+    let detail: i32 = 0i32
+    if code == STATUS_ACCESS_VIOLATION {
+        sig = win32_crt.SIGSEGV
+    } else if code == STATUS_ILLEGAL_INSTRUCTION || code == STATUS_PRIVILEGED_INSTRUCTION {
+        sig = win32_crt.SIGILL
+    } else if code >= 0xC000_008Du32 && code <= 0xC000_0093u32 {
+        sig = win32_crt.SIGFPE
+        detail = match code {
+            0xC000_008Du32 => 0x82i32
+            0xC000_008Eu32 => 0x83i32
+            0xC000_008Fu32 => 0x86i32
+            0xC000_0090u32 => 0x81i32
+            0xC000_0091u32 => 0x84i32
+            0xC000_0092u32 => 0x8Ai32
+            _ => 0x85i32
+        }
+    } else {
+        return 0i32
+    }
+    let handler = win32_crt.crt_signal(mut crt, sig, win32_crt.SIG_GET)
+    if handler == win32_crt.SIG_DFL || handler == win32_crt.SIG_ERR { return 0i32 }
+    if handler == win32_crt.SIG_IGN { return -1i32 }
+    let _ = win32_crt.crt_signal(mut crt, sig, win32_crt.SIG_DFL)
+    let xslot = ucrt_pxcptinfoptrs(mut state)
+    let fslot = ucrt_fpecode(mut state)
+    let saved_x = if xslot != 0u64 { rd_u64(xslot) ?? 0u64 } else { 0u64 }
+    let saved_f = if fslot != 0u64 { rd_i32(fslot) ?? 0i32 } else { 0i32 }
+    if xslot != 0u64 { let _ = wr_u64(xslot, ptrs_va) }
+    if sig == win32_crt.SIGFPE && fslot != 0u64 { let _ = wr_i32(fslot, detail) }
+    let _ = (try x86_eh.GuestDispatch.call_guest4(
+        handler,
+        sig.cast_unsigned().to_u64(),
+        detail.cast_unsigned().to_u64(),
+        0u64,
+        0u64,
+    )).is_ok()
+    if sig == win32_crt.SIGFPE && fslot != 0u64 { let _ = wr_i32(fslot, saved_f) }
+    if xslot != 0u64 { let _ = wr_u64(xslot, saved_x) }
+    -1i32
+}
+
+pub fn ucrt_assert(
+    mut crt: win32_crt.CrtState,
+    msg_va: u64,
+    file_va: u64,
+    line: u32,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    let msg = if msg_va != 0u64 { read_cstr_lossy(msg_va, 4096u64) ?? "" } else { "" }
+    let file = if file_va != 0u64 { read_cstr_lossy(file_va, 4096u64) ?? "" } else { "" }
+    let text = "Assertion failed: $msg, file $file, line ${u64_to_dec(line.to_u64())}\n"
+    let raw = std.bytes.of_str(text)
+    port_guest_mem.GuestMemSys.write_stderr(raw.view_of(), raw.len())
+    win32_crt.crt_abort(mut crt)
+}
+
+pub fn ucrt_threadid() -> u32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if UcrtSysHost.thread_id() is .Some(t) { return t }
+    (current_tid() & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn ucrt_getch(mut crt: win32_crt.CrtState) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    match try UcrtSysHost.console_getch() {
+        .Ok(c) => c
+        .Err(e) => {
+            let _ = host_err_to_errno(mut crt, e)
+            -1i32
+        }
+    }
+}
+
+pub fn ucrt_local_unwind(frame: u64, target_ip: u64) -> win32_crt.CrtCallOutcome {
+    .UnwindToHandler(win32_crt.HandlerTarget {
+        target_frame: frame
+        target_ip
+        exception_record_va: 0u64
+        return_value: 0u64
+        context_va: 0u64
+    })
+}
+
+pub fn ucrt_nlg_passthrough() -> UcrtSysDispatchResult {
+    UcrtSysDispatchResult {
+        outcome: .Return64(0u64)
+        rax: 0u64
+        xmm0: 0u64
+        returns_xmm0: false
+        preserve_rax: true
+    }
+}

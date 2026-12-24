@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/cxx.rs, misc/vcruntime140/frames.rs,
+// and Wine 12.0-rc2 dlls/msvcrt/{cpp,except}.c, include/msvcrt/corecrt.h,
+// and dlls/msvcrt/{cppexcept,cxx,msvcrt}.h.
+// Copyright 2000-2001 Jon Griffiths, 2002-2004 Alexandre Julliard,
+// 2004 Dimitrie O. Paun, 2005 Juan Lang, 2010, 2012, 2017, 2021 Piotr Caban
+// and 2022 Torge Matthies for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// All 24 missing `ucrtbase.dll` C++ EH & RTTI exports from `ucrt/cxx.rs`
+/// (including `_is_exception_typeof`, `__CxxExceptionFilter`, `__TypeMatch`,
+/// `__BuildCatchObject{,Helper}`, `__AdjustPointer`, `_CreateFrameInfo`,
+/// `_FindAndUnlinkFrame`, `__CxxRegisterExceptionObject`,
+/// `__CxxUnregisterExceptionObject`, `__DestructExceptionObject`,
+/// `__CxxDetectRethrow`, `__CxxQueryExceptionSize`, `__FrameUnwindFilter`,
+/// `__GetPlatformExceptionInfo`, `_{Get,Set}{,Throw}ImageBase`,
+/// `__CxxFrameHandler4`, and `__std_type_info_{compare,hash,name,destroy_list}`).
+namespace win32_ucrt_sys
+
+priv const TYPE_CONST: u32 = 1u32
+priv const TYPE_VOLATILE: u32 = 2u32
+priv const TYPE_UNALIGNED: u32 = 4u32
+priv const TYPE_REFERENCE: u32 = 8u32
+priv const TYPE_BAD_ALLOC_COMPAT: u32 = 0x80u32
+priv const TYPE_COMPLUS: u32 = 0x8000_0000u32
+
+priv const CLASS_SIMPLE: u32 = 1u32
+priv const CLASS_BY_REFERENCE_ONLY: u32 = 2u32
+priv const CLASS_VIRTUAL_BASE: u32 = 4u32
+priv const CLASS_WINRT: u32 = 8u32
+priv const CLASS_STD_BAD_ALLOC: u32 = 0x10u32
+priv const THROW_WINRT: u32 = 0x10u32
+
+priv const CLR_EXCEPTION: u32 = 0xE043_4F4Du32
+priv const CLR_EXCEPTION_V4: u32 = 0xE043_4352u32
+priv const NO_RECORD: u64 = std.u64.MAX
+priv const MAX_FRAME_CHAIN: u64 = 4096u64
+priv const SLIST_ENTRY_SIZE: u64 = 16u64
+priv const TYPE_NAME_OFFSET: u64 = 9u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct ThrowInfo {
+    attributes: u32 = 0u32
+    destructor: i32 = 0i32
+    forward_compat: i32 = 0i32
+    table: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CatchableType {
+    properties: u32 = 0u32
+    descriptor: i32 = 0i32
+    off_member: i32 = 0i32
+    off_vbptr: i32 = -1i32
+    off_vbslot: i32 = 0i32
+    size: i32 = 0i32
+    copy_ctor: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct HandlerType {
+    flags: u32 = 0u32
+    descriptor: i32 = 0i32
+    offset: i32 = 0i32
+    handler: i32 = 0i32
+    frame: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct CaughtInfo {
+    object: u64 = 0u64
+    base: u64 = 0u64
+    ty: CatchableType = CatchableType {}
+}
+
+priv fn disp_addr(base: u64, delta: i32) -> Option<u64> {
+    checked_add_signed64(base, delta.to_i64())
+}
+
+priv fn rd_throw_info(va: u64) -> Option<ThrowInfo> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(va, 16u64) { return .None }
+    .Some(ThrowInfo {
+        attributes: rd_u32(va) ?? 0u32
+        destructor: rd_i32(va + 4u64) ?? 0i32
+        forward_compat: rd_i32(va + 8u64) ?? 0i32
+        table: rd_i32(va + 12u64) ?? 0i32
+    })
+}
+
+priv fn rd_catchable(va: u64) -> Option<CatchableType> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(va, 28u64) { return .None }
+    .Some(CatchableType {
+        properties: rd_u32(va) ?? 0u32
+        descriptor: rd_i32(va + 4u64) ?? 0i32
+        off_member: rd_i32(va + 8u64) ?? 0i32
+        off_vbptr: rd_i32(va + 12u64) ?? -1i32
+        off_vbslot: rd_i32(va + 16u64) ?? 0i32
+        size: rd_i32(va + 20u64) ?? 0i32
+        copy_ctor: rd_i32(va + 24u64) ?? 0i32
+    })
+}
+
+priv fn rd_handler_type(va: u64) -> Option<HandlerType> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(va, 20u64) { return .None }
+    .Some(HandlerType {
+        flags: rd_u32(va) ?? 0u32
+        descriptor: rd_i32(va + 4u64) ?? 0i32
+        offset: rd_i32(va + 8u64) ?? 0i32
+        handler: rd_i32(va + 12u64) ?? 0i32
+        frame: rd_i32(va + 16u64) ?? 0i32
+    })
+}
+
+priv fn rd_exception_args(rec_va: u64) -> Option<(u64, u64, u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(rec_va, 0x40u64) { return .None }
+    let .Some(code) = rd_u32(rec_va) else { return .None }
+    let .Some(nparams) = rd_u32(rec_va + 0x18u64) else { return .None }
+    if code != CXX_EXCEPTION_CODE || nparams != 4u32 { return .None }
+    let .Some(a0) = rd_u64(rec_va + 0x20u64) else { return .None }
+    if a0 != 0x1993_0520u64 && a0 != 0x1993_0521u64 && a0 != 0x1993_0522u64 { return .None }
+    let .Some(a1) = rd_u64(rec_va + 0x28u64) else { return .None }
+    let .Some(a2) = rd_u64(rec_va + 0x30u64) else { return .None }
+    let .Some(a3) = rd_u64(rec_va + 0x38u64) else { return .None }
+    .Some((a0, a1, a2, a3))
+}
+
+priv fn same_type_descriptor(left: u64, right: u64) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    if left == 0u64 || right == 0u64 { return .None }
+    if left == right { return .Some(true) }
+    let .Some(a) = checked_add64(left, 16u64) else { return .None }
+    let .Some(b) = checked_add64(right, 16u64) else { return .None }
+    for i in 0u64..MAX_STR_SCAN {
+        let .Some(ba) = rd_u8(checked_add64(a, i) ?? 0u64) else { return .None }
+        let .Some(bb) = rd_u8(checked_add64(b, i) ?? 0u64) else { return .None }
+        if ba != bb { return .Some(false) }
+        if ba == 0u8 { return .Some(true) }
+    }
+    .None
+}
+
+priv fn descriptor_is_name(td_va: u64, expected: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(addr) = checked_add64(td_va, 16u64) else { return false }
+    if read_cstr_lossy(addr, 128u64) is .Some(s) { s == expected } else { false }
+}
+
+priv fn adjust_ptr_raw(obj_in: u64, member: i32, vbptr: i32, vbslot: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if obj_in == 0u64 { return .Some(0u64) }
+    let obj = obj_in
+    if vbptr >= 0i32 {
+        let .Some(vp) = disp_addr(obj, vbptr) else { return .None }
+        let .Some(table) = rd_u64(vp) else { return .None }
+        if table == 0u64 { return .None }
+        let .Some(slot_va) = disp_addr(table, vbslot) else { return .None }
+        let .Some(off) = rd_i32(slot_va) else { return .None }
+        let .Some(adj) = disp_addr(vp, off) else { return .None }
+        obj = adj
+    }
+    disp_addr(obj, member)
+}
+
+pub fn ucrt_adjust_pointer(obj: u64, pmd_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 || !span_ok(pmd_va, 12u64) { return obj }
+    let m = rd_i32(pmd_va) ?? 0i32
+    let vp = rd_i32(pmd_va + 4u64) ?? -1i32
+    let vs = rd_i32(pmd_va + 8u64) ?? 0i32
+    adjust_ptr_raw(obj, m, vp, vs) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Image base & FrameInfo list helpers
+// ---------------------------------------------------------------------------
+
+pub fn ucrt_get_image_base(state: UcrtSysState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    get_cxx_thread(state).image_base
+}
+
+pub fn ucrt_set_image_base(mut state: UcrtSysState, base: u64) needs { port_guest_mem.GuestMemSys } {
+    let ts = get_cxx_thread(state)
+    ts.image_base = base
+    set_cxx_thread(mut state, ts)
+}
+
+pub fn ucrt_get_throw_image_base(state: UcrtSysState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    get_cxx_thread(state).throw_image_base
+}
+
+pub fn ucrt_set_throw_image_base(mut state: UcrtSysState, base: u64) needs { port_guest_mem.GuestMemSys } {
+    let ts = get_cxx_thread(state)
+    ts.throw_image_base = base
+    set_cxx_thread(mut state, ts)
+}
+
+priv fn frame_list_contains_node(head: u64, target: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let cur = head
+    for _ in 0u64..MAX_FRAME_CHAIN {
+        if cur == 0u64 { return false }
+        if cur == target { return true }
+        cur = rd_u64(cur + 8u64) ?? 0u64
+    }
+    true
+}
+
+priv fn frame_list_contains_obj(head: u64, obj: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let cur = head
+    for _ in 0u64..MAX_FRAME_CHAIN {
+        if cur == 0u64 { return false }
+        if (rd_u64(cur) ?? 0u64) == obj { return true }
+        cur = rd_u64(cur + 8u64) ?? 0u64
+    }
+    true
+}
+
+priv fn unlink_frame_node(mut state: UcrtSysState, target: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if target == 0u64 { return false }
+    let ts = get_cxx_thread(state)
+    if ts.frame_info_head == target {
+        ts.frame_info_head = rd_u64(target + 8u64) ?? 0u64
+        set_cxx_thread(mut state, ts)
+        return true
+    }
+    let prev = ts.frame_info_head
+    for _ in 0u64..MAX_FRAME_CHAIN {
+        if prev == 0u64 { return false }
+        let cur = rd_u64(prev + 8u64) ?? 0u64
+        if cur == target {
+            let nxt = rd_u64(target + 8u64) ?? 0u64
+            let _ = wr_u64(prev + 8u64, nxt)
+            return true
+        }
+        prev = cur
+    }
+    false
+}
+
+pub fn ucrt_create_frame_info(
+    mut state: UcrtSysState,
+    frame_va: u64,
+    obj_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(frame_va, 16u64) { return 0u64 }
+    let ts = get_cxx_thread(state)
+    if frame_list_contains_node(ts.frame_info_head, frame_va) { return 0u64 }
+    let _ = wr_u64(frame_va, obj_va)
+    let _ = wr_u64(frame_va + 8u64, ts.frame_info_head)
+    ts.frame_info_head = frame_va
+    set_cxx_thread(mut state, ts)
+    frame_va
+}
+
+pub fn ucrt_find_and_unlink_frame(
+    mut state: UcrtSysState,
+    frame_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if frame_va != 0u64 {
+        let _ = unlink_frame_node(mut state, frame_va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exception destruction, registration, detection, unwind filter, platform info
+// ---------------------------------------------------------------------------
+
+pub fn ucrt_destruct_exception_object(
+    rec_va: u64,
+) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let .Some(args) = rd_exception_args(rec_va) else { return }
+    let obj = args.1
+    let info_va = args.2
+    let base = args.3
+    if obj == 0u64 || info_va == 0u64 { return }
+    let .Some(info) = rd_throw_info(info_va) else { return }
+    if info.destructor != 0i32 {
+        let .Some(dtor) = disp_addr(base, info.destructor) else { return }
+        if dtor != 0u64 && x86_eh.GuestDispatch.is_executable_guest(dtor) {
+            let _ = (try x86_eh.GuestDispatch.call_guest4(dtor, obj, 0u64, 0u64, 0u64)).is_ok()
+        }
+    } else if (info.attributes & THROW_WINRT) != 0u32 {
+        let .Some(unk) = rd_u64(obj) else { return }
+        if unk == 0u64 { return }
+        let .Some(vtbl) = rd_u64(unk) else { return }
+        let .Some(release_fn) = rd_u64(checked_add64(vtbl, 16u64) ?? 0u64) else { return }
+        if release_fn != 0u64 && x86_eh.GuestDispatch.is_executable_guest(release_fn) {
+            let _ = (try x86_eh.GuestDispatch.call_guest4(release_fn, unk, 0u64, 0u64, 0u64)).is_ok()
+        }
+    }
+}
+
+pub fn ucrt_cxx_register_exception_object(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    ptrs_va: u64,
+    storage_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(storage_va, 32u64) || (ptrs_va != 0u64 && !span_ok(ptrs_va, 16u64)) { return 0i32 }
+    let rec_va = if ptrs_va == 0u64 { 0u64 } else { rd_u64(ptrs_va) ?? 0u64 }
+    if rec_va == 0u64 {
+        let _ = wr_u64(storage_va + 16u64, NO_RECORD)
+        let _ = wr_u64(storage_va + 24u64, NO_RECORD)
+        return 1i32
+    }
+    let ctx_va = rd_u64(ptrs_va + 8u64) ?? 0u64
+    if !span_ok(rec_va, 0x30u64) { return 0i32 }
+    let nparams = rd_u32(rec_va + 0x18u64) ?? 0u32
+    let obj = if nparams >= 2u32 { rd_u64(rec_va + 0x28u64) ?? 0u64 } else { 0u64 }
+    if ucrt_create_frame_info(mut state, storage_va, obj) == 0u64 { return 0i32 }
+    let cur_exc_slot = win32_crt.crt_current_exception(mut crt)
+    let cur_ctx_slot = win32_crt.crt_current_exception_context(mut crt)
+    let prev_rec = if cur_exc_slot != 0u64 { rd_u64(cur_exc_slot) ?? 0u64 } else { 0u64 }
+    let prev_ctx = if cur_ctx_slot != 0u64 { rd_u64(cur_ctx_slot) ?? 0u64 } else { 0u64 }
+    let _ = wr_u64(storage_va + 16u64, prev_rec)
+    let _ = wr_u64(storage_va + 24u64, prev_ctx)
+    if cur_exc_slot != 0u64 { let _ = wr_u64(cur_exc_slot, rec_va) }
+    if cur_ctx_slot != 0u64 { let _ = wr_u64(cur_ctx_slot, ctx_va) }
+    1i32
+}
+
+pub fn ucrt_cxx_unregister_exception_object(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    storage_va: u64,
+    in_use: i32,
+) needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if !span_ok(storage_va, 32u64) { return }
+    let prev_rec = rd_u64(storage_va + 16u64) ?? NO_RECORD
+    if prev_rec == NO_RECORD || !unlink_frame_node(mut state, storage_va) { return }
+    let prev_ctx = rd_u64(storage_va + 24u64) ?? 0u64
+    let cur_exc_slot = win32_crt.crt_current_exception(mut crt)
+    let cur_ctx_slot = win32_crt.crt_current_exception_context(mut crt)
+    if in_use == 0i32 && cur_exc_slot != 0u64 {
+        let cur_rec = rd_u64(cur_exc_slot) ?? 0u64
+        if rd_exception_args(cur_rec) is .Some(args) {
+            let head = get_cxx_thread(state).frame_info_head
+            let in_sys = frame_list_contains_obj(head, args.1)
+            let can_destroy_crt = win32_crt.crt_is_exception_object_to_be_destroyed(crt, args.1) != 0i32
+            if !in_sys && can_destroy_crt {
+                ucrt_destruct_exception_object(cur_rec)
+            }
+        }
+    }
+    if cur_exc_slot != 0u64 { let _ = wr_u64(cur_exc_slot, prev_rec) }
+    if cur_ctx_slot != 0u64 { let _ = wr_u64(cur_ctx_slot, prev_ctx) }
+}
+
+pub fn ucrt_cxx_detect_rethrow(
+    mut crt: win32_crt.CrtState,
+    ptrs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(rec_va) = rd_u64(ptrs_va) else { return 0i32 }
+    if rec_va == 0u64 { return 0i32 }
+    let cur_slot = win32_crt.crt_current_exception(mut crt)
+    let cur = if cur_slot != 0u64 { rd_u64(cur_slot) ?? 0u64 } else { 0u64 }
+    if rd_exception_args(rec_va) is .Some(args) && args.2 != 0u64 {
+        let _ = wr_u64(ptrs_va, cur)
+        return 1i32
+    }
+    if rec_va == cur { 1i32 } else { 0i32 }
+}
+
+pub fn ucrt_frame_unwind_filter(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    ptrs_va: u64,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if rd_u64(ptrs_va) is .Some(rec_va) && rec_va != 0u64 {
+        if rd_u32(rec_va) is .Some(code) {
+            let p_slot = win32_crt.crt_processing_throw(mut crt)
+            if code == CXX_EXCEPTION_CODE {
+                if p_slot != 0u64 { let _ = wr_i32(p_slot, 0i32) }
+                return ucrt_terminate_now(state, mut crt)
+            }
+            if (code == CLR_EXCEPTION || code == CLR_EXCEPTION_V4) && p_slot != 0u64 {
+                let pending = rd_i32(p_slot) ?? 0i32
+                if pending > 0i32 { let _ = wr_i32(p_slot, pending - 1i32) }
+            }
+        }
+    }
+    .Return(0u32)
+}
+
+pub fn ucrt_get_platform_exception_info(
+    mut crt: win32_crt.CrtState,
+    is_bad_alloc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if is_bad_alloc_va == 0u64 { return 0u64 }
+    let _ = wr_i32(is_bad_alloc_va, 0i32)
+    let cur_slot = win32_crt.crt_current_exception(mut crt)
+    let rec_va = if cur_slot != 0u64 { rd_u64(cur_slot) ?? 0u64 } else { 0u64 }
+    let .Some(args) = rd_exception_args(rec_va) else { return 0u64 }
+    let .Some(info) = rd_throw_info(args.2) else { return 0u64 }
+    if (info.attributes & THROW_WINRT) == 0u32 {
+        if info.table != 0i32 {
+            if disp_addr(args.3, info.table) is .Some(tbl) {
+                let count = rd_i32(tbl) ?? 0i32
+                if count > 0i32 {
+                    for i in 0u64..count.cast_unsigned().to_u64() {
+                        let rva = rd_i32(tbl + 4u64 + i * 4u64) ?? 0i32
+                        if rva == 0i32 { break }
+                        if disp_addr(args.3, rva) is .Some(row) {
+                            if rd_catchable(row) is .Some(ct) {
+                                if disp_addr(args.3, ct.descriptor) is .Some(td) {
+                                    if descriptor_is_name(td, ".?AVbad_alloc@std@@") {
+                                        let _ = wr_i32(is_bad_alloc_va, 1i32)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return 0u64
+    }
+    let .Some(unk) = rd_u64(args.1) else { return 0u64 }
+    let .Some(prefix) = checked_sub64(unk, 8u64) else { return 0u64 }
+    rd_u64(prefix) ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// `_is_exception_typeof`, `__CxxExceptionFilter`, `__TypeMatch`, `__BuildCatchObject*`
+// ---------------------------------------------------------------------------
+
+// Return: `0` = not found, `1` = found, `-1` = invalid exception record.
+priv fn find_caught_type(
+    mut crt: win32_crt.CrtState,
+    ptrs_va: u64,
+    wanted_va: u64,
+    filter_flags: Option<u32>,
+) -> (i32, CaughtInfo) needs { port_guest_mem.GuestMemSys } {
+    let empty = CaughtInfo {}
+    let .Some(rec_va) = rd_u64(ptrs_va) else { return (-1i32, empty) }
+    let .Some(args0) = rd_exception_args(rec_va) else { return (-1i32, empty) }
+    let args = args0
+    if filter_flags.is_some() && args.1 == 0u64 && args.2 == 0u64 {
+        let cur_slot = win32_crt.crt_current_exception(mut crt)
+        let cur = if cur_slot != 0u64 { rd_u64(cur_slot) ?? 0u64 } else { 0u64 }
+        let .Some(ra) = rd_exception_args(cur) else { return (-1i32, empty) }
+        args = ra
+    }
+    let .Some(info) = rd_throw_info(args.2) else { return (-1i32, empty) }
+    if filter_flags is .Some(flags) {
+        if ((info.attributes & (TYPE_CONST | TYPE_VOLATILE)) & (flags ^ std.u32.MAX)) != 0u32 {
+            return (0i32, empty)
+        }
+    }
+    if info.table == 0i32 {
+        return if (info.attributes & THROW_WINRT) != 0u32 { (0i32, empty) } else { (-1i32, empty) }
+    }
+    let base = args.3
+    let .Some(tbl) = disp_addr(base, info.table) else { return (-1i32, empty) }
+    let .Some(count_i) = rd_i32(tbl) else { return (-1i32, empty) }
+    if count_i < 0i32 { return (-1i32, empty) }
+    let count = count_i.cast_unsigned().to_u64()
+    let .Some(rows) = checked_add64(tbl, 4u64) else { return (-1i32, empty) }
+    let .Some(rbytes) = checked_mul64(count, 4u64) else { return (-1i32, empty) }
+    if !span_ok(rows, rbytes) { return (-1i32, empty) }
+    for i in 0u64..count {
+        let .Some(off) = rd_i32(rows + i * 4u64) else { return (-1i32, empty) }
+        if off == 0i32 { return (-1i32, empty) }
+        let .Some(conv_va) = disp_addr(base, off) else { return (-1i32, empty) }
+        let .Some(ct) = rd_catchable(conv_va) else { return (-1i32, empty) }
+        let .Some(td_va) = disp_addr(base, ct.descriptor) else { return (-1i32, empty) }
+        let .Some(eq) = same_type_descriptor(wanted_va, td_va) else { return (-1i32, empty) }
+        if eq {
+            return (1i32, CaughtInfo { object: args.1, base, ty: ct })
+        }
+    }
+    (0i32, empty)
+}
+
+// `mode`: `0` = Filter, `1` = DeferConstructor, `2` = Construct.
+priv fn copy_caught_object(
+    c: CaughtInfo,
+    dest_va: u64,
+    flags: u32,
+    mode: u8,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if (flags & TYPE_REFERENCE) != 0u32 {
+        let .Some(addr) = adjust_ptr_raw(c.object, c.ty.off_member, c.ty.off_vbptr, c.ty.off_vbslot) else { return .None }
+        if addr == 0u64 || !span_ok(dest_va, 8u64) { return .None }
+        let _ = wr_u64(dest_va, addr)
+        return .Some(0i32)
+    }
+    if c.ty.size <= 0i32 { return .None }
+    let size = c.ty.size.cast_unsigned().to_u64()
+    let simple = (c.ty.properties & CLASS_SIMPLE) != 0u32
+    let src = if simple {
+        c.object
+    } else {
+        let .Some(a) = adjust_ptr_raw(c.object, c.ty.off_member, c.ty.off_vbptr, c.ty.off_vbslot) else { return .None }
+        a
+    }
+    if src == 0u64 || !span_ok(src, size) || !span_ok(dest_va, size) { return .None }
+    if !simple && c.ty.copy_ctor != 0i32 {
+        let .Some(ctor) = disp_addr(c.base, c.ty.copy_ctor) else { return .None }
+        if ctor == 0u64 || !x86_eh.GuestDispatch.is_executable_guest(ctor) { return .None }
+        let with_vb: u64 = if (c.ty.properties & CLASS_VIRTUAL_BASE) != 0u32 { 1u64 } else { 0u64 }
+        if mode == 1u8 { return .Some(1i32 + with_vb.to_u32().cast_signed()) }
+        let _ = (try x86_eh.GuestDispatch.call_guest4(ctor, dest_va, src, with_vb, 0u64)).is_ok()
+        return .Some(0i32)
+    }
+    let has_adj = simple && size == 8u64
+    let adj_val: u64 = 0u64
+    if has_adj {
+        let .Some(raw_ptr) = rd_u64(src) else { return .None }
+        let .Some(av) = adjust_ptr_raw(raw_ptr, c.ty.off_member, c.ty.off_vbptr, c.ty.off_vbslot) else { return .None }
+        adj_val = av
+    }
+    if mode == 0u8 && simple && (c.ty.properties & CLASS_WINRT) != 0u32 {
+        if size != 8u64 { return .None }
+        let .Some(unk) = rd_u64(c.object) else { return .None }
+        if unk != 0u64 {
+            let .Some(vtbl) = rd_u64(unk) else { return .None }
+            let .Some(addref) = rd_u64(checked_add64(vtbl, 8u64) ?? 0u64) else { return .None }
+            if addref == 0u64 || !x86_eh.GuestDispatch.is_executable_guest(addref) { return .None }
+            let _ = (try x86_eh.GuestDispatch.call_guest4(addref, unk, 0u64, 0u64, 0u64)).is_ok()
+        }
+    }
+    if has_adj {
+        if !wr_u64(dest_va, adj_val) { return .None }
+    } else if (try port_guest_mem.move_bytes(dest_va, src, size)).is_err() {
+        return .None
+    }
+    .Some(0i32)
+}
+
+pub fn ucrt_cxx_exception_filter(
+    mut crt: win32_crt.CrtState,
+    ptrs_va: u64,
+    ty_va: u64,
+    flags: u32,
+    copy_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if ptrs_va == 0u64 { return 0i32 }
+    if ty_va == 0u64 { return 1i32 }
+    let res = find_caught_type(mut crt, ptrs_va, ty_va, .Some(flags))
+    if res.0 != 1i32 { return 0i32 }
+    if copy_va != 0u64 && copy_caught_object(res.1, copy_va, flags, 0u8).is_none() { return 0i32 }
+    1i32
+}
+
+pub fn ucrt_is_exception_typeof(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    ty_va: u64,
+    ptrs_va: u64,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let res = find_caught_type(mut crt, ptrs_va, ty_va, .None)
+    if res.0 == -1i32 { return ucrt_terminate_now(state, mut crt) }
+    .Return(if res.0 == 1i32 { 1u32 } else { 0u32 })
+}
+
+priv fn handler_descriptor(h: HandlerType, image: u64) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys } {
+    if h.descriptor == 0i32 { return .Some(.None) }
+    let .Some(addr) = disp_addr(image, h.descriptor) else { return .None }
+    let .Some(name_va) = checked_add64(addr, 16u64) else { return .None }
+    let .Some(first) = rd_u8(name_va) else { return .None }
+    if first == 0u8 { .Some(.None) } else { .Some(.Some(addr)) }
+}
+
+pub fn ucrt_type_match(
+    state: UcrtSysState,
+    handler_va: u64,
+    conv_va: u64,
+    thrown_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(h) = rd_handler_type(handler_va) else { return 0i32 }
+    let ts = get_cxx_thread(state)
+    let .Some(wanted_opt) = handler_descriptor(h, ts.image_base) else { return 0i32 }
+    let .Some(wanted) = wanted_opt else { return 1i32 }
+    let .Some(ct) = rd_catchable(conv_va) else { return 0i32 }
+    if (h.flags & TYPE_BAD_ALLOC_COMPAT) != 0u32 && (ct.properties & CLASS_STD_BAD_ALLOC) != 0u32 {
+        return 1i32
+    }
+    if (ct.properties & CLASS_BY_REFERENCE_ONLY) != 0u32 && (h.flags & TYPE_REFERENCE) == 0u32 {
+        return 0i32
+    }
+    let .Some(info) = rd_throw_info(thrown_va) else { return 0i32 }
+    if ((info.attributes & (TYPE_CONST | TYPE_VOLATILE | TYPE_UNALIGNED)) & (h.flags ^ std.u32.MAX)) != 0u32 {
+        return 0i32
+    }
+    let .Some(td) = disp_addr(ts.throw_image_base, ct.descriptor) else { return 0i32 }
+    if same_type_descriptor(wanted, td) is .Some(true) { 1i32 } else { 0i32 }
+}
+
+priv fn build_catch_common(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    rec_va: u64,
+    frame_va: u64,
+    handler_va: u64,
+    conv_va: u64,
+    mode: u8,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let .Some(h) = rd_handler_type(handler_va) else { return ucrt_terminate_now(state, mut crt) }
+    let ts = get_cxx_thread(state)
+    let direct = (h.flags & TYPE_COMPLUS) != 0u32
+    let .Some(desc_opt) = handler_descriptor(h, ts.image_base) else { return ucrt_terminate_now(state, mut crt) }
+    if (!direct && h.offset == 0i32) || desc_opt.is_none() { return .Return(0u32) }
+    let base = if !direct {
+        let .Some(f) = rd_u64(frame_va) else { return ucrt_terminate_now(state, mut crt) }
+        f
+    } else {
+        frame_va
+    }
+    let dest = if direct {
+        base
+    } else {
+        let .Some(d) = disp_addr(base, h.offset) else { return ucrt_terminate_now(state, mut crt) }
+        d
+    }
+    let .Some(ct) = rd_catchable(conv_va) else { return ucrt_terminate_now(state, mut crt) }
+    let c = CaughtInfo { object: 0u64, base: ts.throw_image_base, ty: ct }
+    if (h.flags & TYPE_BAD_ALLOC_COMPAT) != 0u32 && (ct.properties & CLASS_STD_BAD_ALLOC) != 0u32 {
+        let cb = state.winrt_oom_cb
+        if cb != 0u64 {
+            if !x86_eh.GuestDispatch.is_executable_guest(cb) { return ucrt_terminate_now(state, mut crt) }
+            let .Ok(obj) = try x86_eh.GuestDispatch.call_guest4(cb, 0u64, 0u64, 0u64, 0u64) else {
+                return ucrt_terminate_now(state, mut crt)
+            }
+            if obj == 0u64 { return ucrt_terminate_now(state, mut crt) }
+            c.object = obj
+            let .Some(rc) = copy_caught_object(c, dest, TYPE_REFERENCE, mode) else {
+                return ucrt_terminate_now(state, mut crt)
+            }
+            return .Return(rc.cast_unsigned())
+        }
+    }
+    let .Some(obj_slot) = checked_add64(rec_va, 0x28u64) else { return ucrt_terminate_now(state, mut crt) }
+    let .Some(obj) = rd_u64(obj_slot) else { return ucrt_terminate_now(state, mut crt) }
+    if obj == 0u64 { return ucrt_terminate_now(state, mut crt) }
+    c.object = obj
+    let .Some(rc) = copy_caught_object(c, dest, h.flags, mode) else {
+        return ucrt_terminate_now(state, mut crt)
+    }
+    .Return(rc.cast_unsigned())
+}
+
+pub fn ucrt_build_catch_object_helper(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    rec_va: u64,
+    frame_va: u64,
+    handler_va: u64,
+    conv_va: u64,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    build_catch_common(state, mut crt, rec_va, frame_va, handler_va, conv_va, 1u8)
+}
+
+pub fn ucrt_build_catch_object(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    rec_va: u64,
+    frame_va: u64,
+    handler_va: u64,
+    conv_va: u64,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let oc = build_catch_common(state, mut crt, rec_va, frame_va, handler_va, conv_va, 2u8)
+    if oc is .Return(_) { .Return64(0u64) } else { oc }
+}
+
+// ---------------------------------------------------------------------------
+// `__std_type_info_name` & `__std_type_info_destroy_list` (SLIST_HEADER)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn slist_push(head_va: u64, entry_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let lo = rd_u64(head_va) ?? 0u64
+    let hi = rd_u64(head_va + 8u64) ?? 0u64
+    let old = (hi >> 4) << 4
+    let _ = wr_u64(entry_va, old)
+    let depth = (lo & 0xFFFFu64).to_u16() + 1u16
+    let seq = (lo >> 16) + 1u64
+    let _ = wr_u64(head_va, depth.to_u64() | (seq << 16))
+    let _ = wr_u64(head_va + 8u64, (entry_va >> 4) << 4)
+}
+
+@overflow(wrap)
+priv fn slist_flush(head_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let lo = rd_u64(head_va) ?? 0u64
+    let hi = rd_u64(head_va + 8u64) ?? 0u64
+    let first = (hi >> 4) << 4
+    if first == 0u64 { return 0u64 }
+    let seq = (lo >> 16) + 1u64
+    let _ = wr_u64(head_va, seq << 16)
+    let _ = wr_u64(head_va + 8u64, 0u64)
+    first
+}
+
+pub fn ucrt_std_type_info_name(
+    data_va: u64,
+    root_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if !span_ok(data_va, 8u64) { return 0u64 }
+    let cached = rd_u64(data_va) ?? 0u64
+    if cached != 0u64 { return cached }
+    if root_va == 0u64 || !span_ok(root_va, 16u64) { return 0u64 }
+    let .Some(raw_va) = checked_add64(data_va, TYPE_NAME_OFFSET) else { return 0u64 }
+    let .Some(raw) = read_cstr_bytes_bounded(raw_va, MAX_STR_SCAN) else { return 0u64 }
+    let demangled = match try std.text.from_utf8_slice(raw.view_of()) {
+        .Ok(text) => std.bytes.of_str(demangle_msvc(text, UNDNAME_TYPE_ONLY | UNDNAME_32_BIT_DECODE))
+        .Err(_) => move raw
+    }
+    let len = demangled.len()
+    while len > 0u64 && demangled[len - 1u64] == 0x20u8 {
+        len -= 1u64
+    }
+    let .Some(size) = checked_add64(len, SLIST_ENTRY_SIZE + 1u64) else { return 0u64 }
+    let block = win32_crt.CrtAllocator.alloc(size, false)
+    if block == 0u64 { return rd_u64(data_va) ?? 0u64 }
+    let name_va = block + SLIST_ENTRY_SIZE
+    if len > 0u64 { let _ = wr_bytes(name_va, demangled.slice(0u64, len).view_of()) }
+    let _ = wr_u8(name_va + len, 0u8)
+    let _ = wr_u64(data_va, name_va)
+    slist_push(root_va, block)
+    name_va
+}
+
+pub fn ucrt_std_type_info_destroy_list(
+    root_va: u64,
+) needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if root_va == 0u64 || !span_ok(root_va, 16u64) { return }
+    let entry = slist_flush(root_va)
+    for _ in 0u64..1_048_576u64 {
+        if entry == 0u64 { break }
+        let sz_opt = win32_crt.CrtAllocator.size(entry)
+        if sz_opt is .Some(sz) && sz >= 8u64 {
+            let nxt = rd_u64(entry) ?? 0u64
+            let _ = win32_crt.CrtAllocator.free(entry)
+            entry = nxt
+        } else {
+            break
+        }
+    }
+}

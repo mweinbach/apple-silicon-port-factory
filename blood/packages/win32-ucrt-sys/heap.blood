@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/heap.rs and Wine 12.0-rc2
+// dlls/msvcrt/heap.c and include/msvcrt/malloc.h, Copyright 2000 Jon Griffiths.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// UCRT remaining heap exports (`_*_base`, `_expand`, `_aligned_offset_*`,
+/// `_aligned_recalloc`, `_aligned_msize`, `_heapmin`, `_heapwalk`,
+/// `_set_sbh_threshold`) layered over `win32_crt.CrtAllocator` and `UcrtSysHost`.
+namespace win32_ucrt_sys
+
+priv const HEAP_MAXREQ: u64 = std.u64.MAX - 31u64
+priv const MAX_ALIGNED_ALLOC: u64 = 1u64 << 30
+priv const HEAP_OK: i32 = -2
+priv const HEAP_BAD_BEGIN: i32 = -3
+priv const HEAP_BAD_NODE: i32 = -4
+priv const HEAP_END: i32 = -5
+priv const HEAP_BAD_PTR: i32 = -6
+
+priv fn is_pow2(v: u64) -> bool {
+    v != 0u64 && (v & (v - 1u64)) == 0u64
+}
+
+pub fn ucrt_malloc_base(
+    mut crt: win32_crt.CrtState,
+    size: u64,
+) -> win32_crt.CrtCallOutcome needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+} {
+    if size > HEAP_MAXREQ {
+        set_errno(mut crt, ENOMEM)
+        return .Return64(0u64)
+    }
+    win32_crt.crt_malloc_outcome(mut crt, size)
+}
+
+pub fn ucrt_calloc_base(
+    mut crt: win32_crt.CrtState,
+    n: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    win32_crt.crt_calloc(mut crt, n, size)
+}
+
+pub fn ucrt_free_base(p: u64) needs { win32_crt.CrtAllocator } {
+    win32_crt.crt_free(p)
+}
+
+pub fn ucrt_realloc_base(
+    mut crt: win32_crt.CrtState,
+    p: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    win32_crt.crt_realloc(mut crt, p, size)
+}
+
+pub fn ucrt_recalloc_base(
+    mut crt: win32_crt.CrtState,
+    p: u64,
+    n: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    win32_crt.crt_recalloc(mut crt, p, n, size)
+}
+
+pub fn ucrt_msize_base(
+    mut crt: win32_crt.CrtState,
+    p: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, x86_eh.GuestDispatch } {
+    let sz = win32_crt.crt_msize(mut crt, p)
+    if sz == std.u64.MAX {
+        notify_invalid_param(crt)
+    }
+    sz
+}
+
+/// UCRT `_expand(void *memblock, size_t size)`. Never moves `memblock`.
+pub fn ucrt_expand(
+    mut crt: win32_crt.CrtState,
+    p: u64,
+    size: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    if p == 0u64 {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return 0u64
+    }
+    let want = if size == 0u64 { 1u64 } else { size }
+    match try UcrtSysHost.heap_expand(p, want) {
+        .Ok(r) => {
+            if r == 0u64 {
+                set_errno(mut crt, ENOMEM)
+            }
+            r
+        }
+        .Err(_) => {
+            set_errno(mut crt, ENOMEM)
+            0u64
+        }
+    }
+}
+
+/// Helper for `port-runner` to free a block created by `_aligned_offset_malloc`
+/// when guest code calls `win32_crt._aligned_free(ptr)`.
+pub fn try_aligned_free(
+    mut state: UcrtSysState,
+    ptr: u64,
+) -> bool needs { win32_crt.CrtAllocator } {
+    if ptr == 0u64 || state.destroyed { return false }
+    let .Some(blk) = state.aligned_blocks.remove(ptr) else { return false }
+    let _ = win32_crt.CrtAllocator.free(blk.raw_ptr)
+    true
+}
+
+/// Helper for `port-runner` to query a block tracked by `win32_ucrt_sys`.
+pub fn try_aligned_size(state: UcrtSysState, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 || state.destroyed { return .None }
+    if state.aligned_blocks.get_cloned(ptr) is .Some(blk) {
+        .Some(blk.requested_size)
+    } else {
+        .None
+    }
+}
+
+/// UCRT `_aligned_offset_malloc(size, alignment, offset)`.
+/// Guarantees `(ptr + offset) % max(alignment, 1) == 0`.
+pub fn ucrt_aligned_offset_malloc(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    size: u64,
+    alignment: u64,
+    offset: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, x86_eh.GuestDispatch } {
+    if !is_pow2(alignment) || alignment > MAX_ALIGNED_ALLOC || (offset != 0u64 && offset >= size) {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return 0u64
+    }
+    if state.destroyed {
+        set_errno(mut crt, ENOMEM)
+        return 0u64
+    }
+    let payload = if size == 0u64 { 1u64 } else { size }
+    let .Some(total) = checked_add64(payload, alignment - 1u64) else {
+        set_errno(mut crt, ENOMEM)
+        return 0u64
+    }
+    let raw = win32_crt.CrtAllocator.alloc(total, false)
+    if raw == 0u64 {
+        set_errno(mut crt, ENOMEM)
+        return 0u64
+    }
+    let .Some(raw_plus_off) = checked_add64(raw, offset) else {
+        let _ = win32_crt.CrtAllocator.free(raw)
+        set_errno(mut crt, ENOMEM)
+        return 0u64
+    }
+    let rem = raw_plus_off & (alignment - 1u64)
+    let delta = if rem == 0u64 { 0u64 } else { alignment - rem }
+    let .Some(user_ptr) = checked_add64(raw, delta) else {
+        let _ = win32_crt.CrtAllocator.free(raw)
+        set_errno(mut crt, ENOMEM)
+        return 0u64
+    }
+    state.aligned_blocks.insert(user_ptr, AlignedOffsetBlock {
+        raw_ptr: raw
+        requested_size: size
+        alignment
+        offset
+    })
+    user_ptr
+}
+
+priv fn lookup_aligned_old_size(
+    state: UcrtSysState,
+    ptr: u64,
+) -> Option<(u64, bool)> needs { UcrtSysHost } {
+    if ptr == 0u64 { return .Some((0u64, false)) }
+    if state.aligned_blocks.get_cloned(ptr) is .Some(blk) {
+        return .Some((blk.requested_size, true))
+    }
+    if UcrtSysHost.crt_aligned_size(ptr) is .Some(sz) {
+        return .Some((sz, false))
+    }
+    .None
+}
+
+/// UCRT `_aligned_offset_realloc(memblock, size, alignment, offset)`.
+pub fn ucrt_aligned_offset_realloc(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    ptr: u64,
+    size: u64,
+    alignment: u64,
+    offset: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    UcrtSysHost,
+} {
+    if !is_pow2(alignment) || alignment > MAX_ALIGNED_ALLOC || (offset != 0u64 && offset >= size) {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return 0u64
+    }
+    if ptr == 0u64 {
+        return ucrt_aligned_offset_malloc(mut state, mut crt, size, alignment, offset)
+    }
+    if size == 0u64 {
+        if !try_aligned_free(mut state, ptr) && !UcrtSysHost.crt_aligned_free(ptr) {
+            win32_crt.crt_aligned_free(mut crt, ptr)
+        }
+        return 0u64
+    }
+    let .Some(old_info) = lookup_aligned_old_size(state, ptr) else {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return 0u64
+    }
+    let new_ptr = ucrt_aligned_offset_malloc(mut state, mut crt, size, alignment, offset)
+    if new_ptr == 0u64 {
+        return 0u64
+    }
+    let copy_len = std.num.min(old_info.0, size)
+    if copy_len > 0u64 {
+        port_guest_mem.GuestMemSys.copy(new_ptr, ptr, copy_len)
+    }
+    if old_info.1 {
+        let _ = try_aligned_free(mut state, ptr)
+    } else {
+        let _ = UcrtSysHost.crt_aligned_free(ptr)
+    }
+    new_ptr
+}
+
+/// UCRT `_aligned_offset_recalloc(memblock, num, size, alignment, offset)`.
+pub fn ucrt_aligned_offset_recalloc(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    ptr: u64,
+    num: u64,
+    size: u64,
+    alignment: u64,
+    offset: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    UcrtSysHost,
+} {
+    let .Some(total) = checked_mul64(num, size) else {
+        set_errno(mut crt, ENOMEM)
+        return 0u64
+    }
+    if !is_pow2(alignment) || alignment > MAX_ALIGNED_ALLOC || (offset != 0u64 && offset >= total) {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return 0u64
+    }
+    let old_size = if ptr == 0u64 {
+        0u64
+    } else if lookup_aligned_old_size(state, ptr) is .Some(info) {
+        info.0
+    } else if total == 0u64 {
+        0u64
+    } else {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return 0u64
+    }
+    let new_ptr = ucrt_aligned_offset_realloc(mut state, mut crt, ptr, total, alignment, offset)
+    if new_ptr != 0u64 && total > old_size {
+        if checked_add64(new_ptr, old_size) is .Some(tail) {
+            port_guest_mem.GuestMemSys.zero(tail, total - old_size)
+        }
+    }
+    new_ptr
+}
+
+/// UCRT `_aligned_recalloc(memblock, num, size, alignment)`.
+pub fn ucrt_aligned_recalloc(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    ptr: u64,
+    num: u64,
+    size: u64,
+    alignment: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    x86_eh.GuestDispatch,
+    UcrtSysHost,
+} {
+    ucrt_aligned_offset_recalloc(mut state, mut crt, ptr, num, size, alignment, 0u64)
+}
+
+/// UCRT `_aligned_msize(memblock, alignment, offset)`.
+pub fn ucrt_aligned_msize(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    ptr: u64,
+    alignment: u64,
+    _offset: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    if ptr == 0u64 || !is_pow2(alignment) {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return std.u64.MAX
+    }
+    if try_aligned_size(state, ptr) is .Some(sz) {
+        return sz
+    }
+    if UcrtSysHost.crt_aligned_size(ptr) is .Some(sz) {
+        return sz
+    }
+    set_errno(mut crt, EINVAL)
+    notify_invalid_param(crt)
+    std.u64.MAX
+}
+
+/// UCRT `_heapmin() -> int` (`0` on success, `-1` with `ENOSYS` if unsupported).
+pub fn ucrt_heapmin(
+    mut crt: win32_crt.CrtState,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    match try UcrtSysHost.heap_min() {
+        .Ok(_) => 0i32
+        .Err(e) => {
+            let _ = host_err_to_errno(mut crt, e)
+            -1i32
+        }
+    }
+}
+
+/// UCRT `_heapwalk(_HEAPINFO *entry) -> int`.
+/// Writes only the 20 active bytes (`_pentry`, `_size`, `_useflag`), preserving
+/// the trailing 4 bytes of padding.
+pub fn ucrt_heapwalk(
+    mut crt: win32_crt.CrtState,
+    entry_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    if entry_va == 0u64 {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return HEAP_BAD_PTR
+    }
+    let .Some(prev) = rd_u64(entry_va) else {
+        set_errno(mut crt, ENOSYS)
+        return HEAP_BAD_PTR
+    }
+    match UcrtSysHost.heap_walk(prev) {
+        .Entry { ptr, size, used } => {
+            if !span_ok(entry_va, 20u64) {
+                set_errno(mut crt, ENOSYS)
+                return HEAP_BAD_PTR
+            }
+            let _ = wr_u64(entry_va, ptr)
+            let _ = wr_u64(entry_va + 8u64, size)
+            let _ = wr_i32(entry_va + 16u64, used)
+            HEAP_OK
+        }
+        .End => HEAP_END
+        .Unsupported => {
+            set_errno(mut crt, ENOSYS)
+            HEAP_END
+        }
+        .BadBegin => {
+            set_errno(mut crt, ENOSYS)
+            HEAP_BAD_BEGIN
+        }
+        .BadPtr => {
+            set_errno(mut crt, ENOSYS)
+            HEAP_BAD_PTR
+        }
+        .BadNode => {
+            set_errno(mut crt, ENOSYS)
+            HEAP_BAD_NODE
+        }
+    }
+}

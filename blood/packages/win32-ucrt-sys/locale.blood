@@ -1,0 +1,1080 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/locale.rs, locale/legacy_layout.rs,
+// kernel32/string/dbcs.rs, and Wine 12.0-rc2 dlls/msvcrt/{ctype,locale,mbcs,
+// string,wcs}.c and include/msvcrt/corecrt.h.
+// Copyright 1995 Martin von Loewis, 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+// 1997, 2000 Uwe Bonnes, 1999, 2000, 2002, 2019 Alexandre Julliard, 2000 Francois Gouget,
+// 2000, 2001 Jon Griffiths, 2004 Dimitrie O. Paun, 2010 Detlef Riekenberg.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// UCRT remaining locale, MBCS, wide ctype, Shift-JIS mapping, and collation
+/// exports (106 of 107 missing exports from `ucrt/locale.rs`; `__acrt_get_qualified_locale`
+/// is omitted because the Rust runtime has only a permanent `return 0` stub).
+namespace win32_ucrt_sys
+
+priv const LC_ALL: i32 = 0i32
+priv const LC_COLLATE: i32 = 1i32
+priv const LC_CTYPE: i32 = 2i32
+priv const LC_MONETARY: i32 = 3i32
+priv const LC_NUMERIC: i32 = 4i32
+priv const LC_TIME: i32 = 5i32
+
+priv const MB_CP_SBCS: i32 = 0i32
+priv const MB_CP_OEM: i32 = -2i32
+priv const MB_CP_ANSI: i32 = -3i32
+priv const MB_CP_LOCALE: i32 = -4i32
+
+priv const MB_KANA: u8 = 0x01u8
+priv const MB_PUNCT: u8 = 0x02u8
+priv const MB_LEAD: u8 = 0x04u8
+priv const MB_TRAIL: u8 = 0x08u8
+priv const MB_UPPER: u8 = 0x10u8
+priv const MB_LOWER: u8 = 0x20u8
+
+priv const MBC_ILLEGAL: i32 = -1i32
+priv const MBC_SINGLE: i32 = 0i32
+priv const MBC_LEAD: i32 = 1i32
+priv const MBC_TRAIL: i32 = 2i32
+priv const NLSCMPERROR: i32 = std.i32.MAX
+
+priv const LOCALE_PUBLIC_SIZE: u64 = 16u64
+priv const MBCINFO_SIZE: u64 = 544u64
+priv const MBCINFO_MBCTYPE_OFF: u64 = 28u64
+priv const MBCINFO_MBCASEMAP_OFF: u64 = 285u64
+priv const THREADLOCALE_SIZE: u64 = 400u64
+
+// Exact CP932 halfwidth/fullwidth tables from Wine 12.0-rc2 dlls/msvcrt/mbcs.c.
+priv const DB_932: [u8; 158] = [
+    0x40, 0x49, 0x68, 0x94, 0x90, 0x93, 0x95, 0x66, 0x69, 0x6a, 0x96, 0x7b, 0x43, 0x7c, 0x44,
+    0x5e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x46, 0x47, 0x83, 0x81,
+    0x84, 0x48, 0x97, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b,
+    0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x6d,
+    0x8f, 0x6e, 0x4f, 0x76, 0x77, 0x78, 0x79, 0x6d, 0x8f, 0x6e, 0x4f, 0x51, 0x65, 0x81, 0x82,
+    0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91,
+    0x92, 0x93, 0x94, 0x95, 0x50, 0x42, 0x75, 0x76, 0x41, 0x45, 0x92, 0x40, 0x42, 0x44, 0x46,
+    0x48, 0x83, 0x85, 0x87, 0x62, 0x5b, 0x41, 0x43, 0x45, 0x47, 0x49, 0x4a, 0x4c, 0x4e, 0x50,
+    0x52, 0x54, 0x56, 0x58, 0x5a, 0x5c, 0x5e, 0x60, 0x63, 0x65, 0x67, 0x69, 0x6a, 0x6b, 0x6c,
+    0x6d, 0x6e, 0x71, 0x74, 0x77, 0x7a, 0x7d, 0x7e, 0x80, 0x81, 0x82, 0x84, 0x86, 0x88, 0x89,
+    0x8a, 0x8b, 0x8c, 0x8d, 0x8f, 0x93, 0x4a, 0x4b,
+]
+
+priv const SB_PUNCT_932: [u8; 88] = [
+    0x20, 0xa4, 0xa1, 0x2c, 0x2e, 0xa5, 0x3a, 0x3b, 0x3f, 0x21, 0xde, 0xdf, 0x00, 0x00, 0x00,
+    0x5e, 0x7e, 0x5f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb0, 0x00, 0x00,
+    0x2f, 0x00, 0x00, 0x00, 0x7c, 0x00, 0x00, 0x60, 0x27, 0x00, 0x22, 0x28, 0x29, 0x00, 0x00,
+    0x5b, 0x5d, 0x7b, 0x7d, 0x00, 0x00, 0x00, 0x00, 0xa2, 0xa3, 0x00, 0x00, 0x00, 0x00, 0x2b,
+    0x2d, 0x00, 0x00, 0x00, 0x00, 0x3d, 0x00, 0x3c, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x5c, 0x24, 0x00, 0x00, 0x25, 0x23, 0x26, 0x2a, 0x40,
+]
+
+priv const SB_KANA_932: [u8; 86] = [
+    0xa7, 0xb1, 0xa8, 0xb2, 0xa9, 0xb3, 0xaa, 0xb4, 0xab, 0xb5, 0xb6, 0xb6, 0xb7, 0xb7, 0xb8,
+    0xb8, 0xb9, 0xb9, 0xba, 0xba, 0xbb, 0xbb, 0xbc, 0xbc, 0xbd, 0xbd, 0xbe, 0xbe, 0xbf, 0xbf,
+    0xc0, 0xc0, 0xc1, 0xc1, 0xaf, 0xc2, 0xc2, 0xc3, 0xc3, 0xc4, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8,
+    0xc9, 0xca, 0xca, 0xca, 0xcb, 0xcb, 0xcb, 0xcc, 0xcc, 0xcc, 0xcd, 0xcd, 0xcd, 0xce, 0xce,
+    0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xac, 0xd4, 0xad, 0xd5, 0xae, 0xd6, 0xd7, 0xd8, 0xd9,
+    0xda, 0xdb, 0xdc, 0xdc, 0xb2, 0xb4, 0xa6, 0xdd, 0xb3, 0xb6, 0xb9,
+]
+
+// ---------------------------------------------------------------------------
+// Category helpers & locale parsing
+// ---------------------------------------------------------------------------
+
+pub fn c_category() -> LocaleCategory {
+    LocaleCategory { is_c: true, bcp47: "", crt_name: "C", cp: 0u32 }
+}
+
+priv fn clone_cat(c: LocaleCategory) -> LocaleCategory {
+    LocaleCategory { is_c: c.is_c, bcp47: c.bcp47.clone(), crt_name: c.crt_name.clone(), cp: c.cp }
+}
+
+priv fn clone_cats(src: Vec<LocaleCategory>) -> Vec<LocaleCategory> {
+    let out: Vec<LocaleCategory> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() { out.push(clone_cat(src[i])) }
+    move out
+}
+
+pub fn default_c_categories() -> Vec<LocaleCategory> {
+    let out: Vec<LocaleCategory> = Vec.with_capacity(5u64)
+    for _ in 0u64..5u64 { out.push(c_category()) }
+    move out
+}
+
+priv fn per_thread_locale_enabled(mut crt: win32_crt.CrtState) -> bool needs { port_guest_mem.GuestMemSys } {
+    win32_crt.crt_configthreadlocale(mut crt, 0i32) == win32_crt.CRT_ENABLE_PER_THREAD_LOCALE
+}
+
+pub fn cp_max_char_size(cp: u32) -> i32 {
+    if cp == 0u32 { return 1i32 }
+    if cp == 65001u32 { return 4i32 }
+    match cp {
+        932u32 | 936u32 | 949u32 | 950u32 | 1361u32 | 10001u32 | 10002u32 | 10003u32 | 10008u32 | 20932u32 | 20949u32 => 2i32
+        54936u32 => 4i32
+        _ => 1i32
+    }
+}
+
+priv fn is_known_codepage(cp: u32) -> bool needs { UcrtSysHost } {
+    match cp {
+        37u32 | 437u32 | 500u32 | 720u32 | 737u32 | 775u32 | 850u32 | 852u32 | 855u32
+        | 857u32 | 858u32 | 860u32 | 861u32 | 862u32 | 863u32 | 865u32 | 866u32 | 869u32
+        | 874u32 | 875u32 | 932u32 | 936u32 | 949u32 | 950u32 | 1026u32
+        | 1250u32 | 1251u32 | 1252u32 | 1253u32 | 1254u32 | 1255u32 | 1256u32 | 1257u32 | 1258u32
+        | 1361u32 | 10000u32 | 10001u32 | 10002u32 | 10003u32 | 10008u32 | 20127u32
+        | 20866u32 | 20932u32 | 20949u32 | 28591u32 | 28592u32 | 28593u32 | 28594u32
+        | 28595u32 | 28596u32 | 28597u32 | 28598u32 | 28599u32 | 28603u32 | 28605u32
+        | 54936u32 | 65000u32 | 65001u32 => true
+        _ => UcrtSysHost.is_valid_codepage(cp)
+    }
+}
+
+priv fn parse_cp_suffix(s: str) -> Option<u32> needs { UcrtSysHost } {
+    let u = ascii_upper(s.trim())
+    if u == "UTF8" || u == "UTF-8" || u == "ACP" || u == "OCP" { return .Some(65001u32) }
+    let parsed: Option<u64> = try std.num.parse_u64(u)
+    let .Some(n64) = parsed else { return .None }
+    if n64 > std.u32.MAX.to_u64() { return .None }
+    let cp = n64.to_u32()
+    if is_known_codepage(cp) { .Some(cp) } else { .None }
+}
+
+priv fn map_legacy_locale(base: str) -> Option<(str, str, u32)> {
+    let lc = ascii_lower(base.trim()).replace("-", "_")
+    match lc {
+        "english" | "enu" | "english_united states" | "english_usa" | "english_us" | "en" | "en_us" => .Some(("en-US", "English_United States", 1252u32))
+        "eng" | "english_united kingdom" | "english_uk" | "english_gbr" | "en_gb" => .Some(("en-GB", "English_United Kingdom", 1252u32))
+        "enc" | "english_canada" | "en_ca" => .Some(("en-CA", "English_Canada", 1252u32))
+        "ena" | "english_australia" | "en_au" => .Some(("en-AU", "English_Australia", 1252u32))
+        "german" | "deu" | "ger" | "german_germany" | "de" | "de_de" => .Some(("de-DE", "German_Germany", 1252u32))
+        "french" | "fra" | "fre" | "french_france" | "fr" | "fr_fr" => .Some(("fr-FR", "French_France", 1252u32))
+        "frc" | "french_canada" | "fr_ca" => .Some(("fr-CA", "French_Canada", 1252u32))
+        "japanese" | "jpn" | "japanese_japan" | "ja" | "ja_jp" => .Some(("ja-JP", "Japanese_Japan", 932u32))
+        "chinese" | "chs" | "chinese_simplified" | "chinese_china" | "zh" | "zh_cn" => .Some(("zh-CN", "Chinese (Simplified)_China", 936u32))
+        "cht" | "chinese_traditional" | "chinese_taiwan" | "zh_tw" => .Some(("zh-TW", "Chinese (Traditional)_Taiwan", 950u32))
+        "korean" | "kor" | "korean_korea" | "ko" | "ko_kr" => .Some(("ko-KR", "Korean_Korea", 949u32))
+        "spanish" | "esp" | "esn" | "spanish_spain" | "es" | "es_es" => .Some(("es-ES", "Spanish_Spain", 1252u32))
+        "italian" | "ita" | "italian_italy" | "it" | "it_it" => .Some(("it-IT", "Italian_Italy", 1252u32))
+        "portuguese" | "ptb" | "portuguese_brazil" | "pt_br" => .Some(("pt-BR", "Portuguese_Brazil", 1252u32))
+        "ptg" | "portuguese_portugal" | "pt_pt" => .Some(("pt-PT", "Portuguese_Portugal", 1252u32))
+        "russian" | "rus" | "russian_russia" | "ru" | "ru_ru" => .Some(("ru-RU", "Russian_Russia", 1251u32))
+        "polish" | "plk" | "polish_poland" | "pl" | "pl_pl" => .Some(("pl-PL", "Polish_Poland", 1250u32))
+        "turkish" | "trk" | "turkish_turkey" | "tr" | "tr_tr" => .Some(("tr-TR", "Turkish_Turkey", 1254u32))
+        "dutch" | "nld" | "dutch_netherlands" | "nl" | "nl_nl" => .Some(("nl-NL", "Dutch_Netherlands", 1252u32))
+        "swedish" | "sve" | "swedish_sweden" | "sv" | "sv_se" => .Some(("sv-SE", "Swedish_Sweden", 1252u32))
+        "finnish" | "fin" | "finnish_finland" | "fi" | "fi_fi" => .Some(("fi-FI", "Finnish_Finland", 1252u32))
+        _ => .None
+    }
+}
+
+priv fn rsplit_once_dot(s: str) -> Option<(str, str)> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 0x2Eu8 {
+            return .Some((s[0u64..i].clone(), s[(i + 1u64)..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn format_cp_tag(cp: u32) -> str {
+    if cp == 65001u32 { return "utf8" }
+    u64_to_dec(cp.to_u64())
+}
+
+priv fn parse_single_locale(raw: str) -> Option<LocaleCategory> needs { UcrtSysHost } {
+    let trimmed = raw.trim()
+    let up = ascii_upper(trimmed)
+    if up == "C" || up == "POSIX" { return .Some(c_category()) }
+    if trimmed.is_empty() {
+        return .Some(LocaleCategory {
+            is_c: false
+            bcp47: "en-US"
+            crt_name: "English_United States.utf8"
+            cp: 65001u32
+        })
+    }
+    if trimmed.starts_with(".") {
+        let .Some(cp) = parse_cp_suffix(trimmed[1u64..trimmed.len()].clone()) else { return .None }
+        let tag = format_cp_tag(cp)
+        return .Some(LocaleCategory {
+            is_c: false
+            bcp47: "en-US"
+            crt_name: "English_United States.$tag"
+            cp
+        })
+    }
+    let no_mod = if split_once_byte(trimmed, 0x40u8) is .Some(p) { p.0.trim() } else { trimmed.clone() }
+    let base = no_mod.clone()
+    let cp_opt: Option<u32> = .None
+    if rsplit_once_dot(no_mod) is .Some(dp) {
+        let .Some(cp) = parse_cp_suffix(dp.1) else { return .None }
+        base = dp.0.trim()
+        cp_opt = .Some(cp)
+    }
+    let bup = ascii_upper(base)
+    if bup == "C" || bup == "POSIX" {
+        let cp = cp_opt ?? 0u32
+        if cp == 0u32 { return .Some(c_category()) }
+        let tag = u64_to_dec(cp.to_u64())
+        return .Some(LocaleCategory { is_c: false, bcp47: "en-US", crt_name: "C.$tag", cp })
+    }
+    let .Some(info) = map_legacy_locale(base) else { return .None }
+    let cp = cp_opt ?? info.2
+    let tag = format_cp_tag(cp)
+    .Some(LocaleCategory {
+        is_c: false
+        bcp47: info.0.clone()
+        crt_name: "${info.1}.$tag"
+        cp
+    })
+}
+
+priv fn apply_locale_str(mut cats: Vec<LocaleCategory>, cat: i32, raw: str) -> bool needs { UcrtSysHost } {
+    if cat == LC_ALL && raw.contains(";") && raw.contains("=") {
+        let next = clone_cats(cats)
+        let parts = raw.split(";")
+        for i in 0u64..parts.len() {
+            let .Some(kv) = split_once_byte(parts[i], 0x3Du8) else { return false }
+            let k = kv.0.trim()
+            let idx: u64 = match k {
+                "LC_COLLATE" => 0u64
+                "LC_CTYPE" => 1u64
+                "LC_MONETARY" => 2u64
+                "LC_NUMERIC" => 3u64
+                "LC_TIME" => 4u64
+                _ => return false
+            }
+            let .Some(entry) = parse_single_locale(kv.1) else { return false }
+            let _ = (try next.set(idx, move entry)).is_ok()
+        }
+        for i in 0u64..5u64 { let _ = (try cats.set(i, clone_cat(next[i]))).is_ok() }
+        return true
+    }
+    let .Some(entry) = parse_single_locale(raw) else { return false }
+    if cat == LC_ALL {
+        for i in 0u64..5u64 { let _ = (try cats.set(i, clone_cat(entry))).is_ok() }
+    } else {
+        let _ = (try cats.set((cat - 1i32).cast_unsigned().to_u64(), move entry)).is_ok()
+    }
+    true
+}
+
+priv fn format_cats_name(cats: Vec<LocaleCategory>, cat: i32) -> str {
+    if cat != LC_ALL { return cats[(cat - 1i32).cast_unsigned().to_u64()].crt_name.clone() }
+    let first = cats[0].crt_name.clone()
+    let all_same = true
+    for i in 1u64..5u64 {
+        if cats[i].crt_name != first { all_same = false }
+    }
+    if all_same { return move first }
+    "LC_COLLATE=${cats[0].crt_name};LC_CTYPE=${cats[1].crt_name};LC_MONETARY=${cats[2].crt_name};LC_NUMERIC=${cats[3].crt_name};LC_TIME=${cats[4].crt_name}"
+}
+
+priv fn lookup_snapshot(state: UcrtSysState, loc_va: u64) -> Option<LocaleSnapshot> needs { port_guest_mem.GuestMemSys } {
+    if loc_va == 0u64 || !span_ok(loc_va, 16u64) { return .None }
+    let .Some(p0) = rd_u64(loc_va) else { return .None }
+    let .Some(p1) = rd_u64(loc_va + 8u64) else { return .None }
+    if state.locale_handles.get_view(loc_va) is .Some(snap) {
+        if snap.locinfo_va == p0 && snap.mbcinfo_va == p1 {
+            return .Some(LocaleSnapshot {
+                cats: clone_cats(snap.cats)
+                mbcs_cp: snap.mbcs_cp
+                locinfo_va: snap.locinfo_va
+                mbcinfo_va: snap.mbcinfo_va
+            })
+        }
+    }
+    let keys = state.locale_handles.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if state.locale_handles.get_view(k) is .Some(snap) {
+            if snap.locinfo_va == p0 && snap.mbcinfo_va == p1 {
+                return .Some(LocaleSnapshot {
+                    cats: clone_cats(snap.cats)
+                    mbcs_cp: snap.mbcs_cp
+                    locinfo_va: snap.locinfo_va
+                    mbcinfo_va: snap.mbcinfo_va
+                })
+            }
+        }
+    }
+    .None
+}
+
+pub fn locale_time_is_c(state: UcrtSysState, loc_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if loc_va != 0u64 {
+        if lookup_snapshot(state, loc_va) is .Some(s) { return s.cats[4].is_c }
+        return true
+    }
+    let tid = current_tid()
+    if state.thread_cats.get_view(tid) is .Some(cats) { return cats[4].is_c }
+    state.global_cats[4].is_c
+}
+
+priv fn active_ctype_cp(state: UcrtSysState, loc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if loc_va != 0u64 {
+        if lookup_snapshot(state, loc_va) is .Some(s) {
+            return if s.cats[1].is_c { 0u32 } else { s.cats[1].cp }
+        }
+        return 0u32
+    }
+    let tid = current_tid()
+    if state.thread_cats.get_view(tid) is .Some(cats) {
+        return if cats[1].is_c { 0u32 } else { cats[1].cp }
+    }
+    if state.global_cats[1].is_c { 0u32 } else { state.global_cats[1].cp }
+}
+
+priv fn active_collate(state: UcrtSysState, loc_va: u64) -> (bool, u32, str) needs { port_guest_mem.GuestMemSys } {
+    if loc_va != 0u64 {
+        if lookup_snapshot(state, loc_va) is .Some(s) {
+            let c = s.cats[0]
+            return (c.is_c, c.cp, c.bcp47.clone())
+        }
+        return (true, 0u32, "")
+    }
+    let tid = current_tid()
+    if state.thread_cats.get_view(tid) is .Some(cats) {
+        let c = cats[0]
+        return (c.is_c, c.cp, c.bcp47.clone())
+    }
+    let c = state.global_cats[0]
+    (c.is_c, c.cp, c.bcp47.clone())
+}
+
+pub fn active_mbcp(state: UcrtSysState, _crt: win32_crt.CrtState, loc_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if loc_va != 0u64 {
+        if lookup_snapshot(state, loc_va) is .Some(s) { return s.mbcs_cp }
+        return 0u32
+    }
+    let tid = current_tid()
+    let raw = state.thread_mbcp.get_cloned(tid) ?? state.global_mbcp
+    if raw < 0i32 { 0u32 } else { raw.cast_unsigned() }
+}
+
+// ---------------------------------------------------------------------------
+// Guest-visible `LocalePublic` (16B), `MbcInfo` (544B), `ThreadLocale` (400B)
+// ---------------------------------------------------------------------------
+
+priv fn ascii_ctype_mask(c: u32) -> u16 {
+    let m: u16 = 0u16
+    if c >= 0x41u32 && c <= 0x5Au32 { m = m | CT_UPPER }
+    if c >= 0x61u32 && c <= 0x7Au32 { m = m | CT_LOWER }
+    if c >= 0x30u32 && c <= 0x39u32 { m = m | CT_DIGIT }
+    if c == 0x20u32 || (c >= 0x09u32 && c <= 0x0Du32) { m = m | CT_SPACE }
+    if c == 0x20u32 || c == 0x09u32 { m = m | CT_BLANK }
+    if c < 0x20u32 || c == 0x7Fu32 { m = m | CT_CONTROL }
+    if (c >= 0x30u32 && c <= 0x39u32) || (c >= 0x41u32 && c <= 0x46u32) || (c >= 0x61u32 && c <= 0x66u32) {
+        m = m | CT_HEX
+    }
+    if (c >= 0x21u32 && c <= 0x2Fu32) || (c >= 0x3Au32 && c <= 0x40u32)
+        || (c >= 0x5Bu32 && c <= 0x60u32) || (c >= 0x7Bu32 && c <= 0x7Eu32)
+    {
+        m = m | CT_PUNCT
+    }
+    m
+}
+
+priv fn ensure_pctype_table(mut state: UcrtSysState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.c_pctype_va != 0u64 { return state.c_pctype_va }
+    let .Some(base) = state.arena.alloc(257u64 * 2u64, 8u64) else { return 0u64 }
+    let _ = wr_u16(base, 0u16)
+    for b in 0u32..256u32 {
+        let _ = wr_u16(base + (b.to_u64() + 1u64) * 2u64, ascii_ctype_mask(b))
+    }
+    state.c_pctype_va = base + 2u64
+    state.c_pctype_va
+}
+
+priv fn fill_mbctype_table(dst_va: u64, cp: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u8(dst_va, 0u8)
+    for b_u32 in 0u32..256u32 {
+        let b = b_u32.to_u8()
+        let flags: u8 = if dbcs_is_trail(cp, b) { MB_TRAIL } else { 0u8 }
+        if dbcs_is_lead(cp, b) {
+            flags = flags | MB_LEAD
+        } else if b_u32 < 0x80u32 && has_ascii_prefix(cp) {
+            if b >= 0x41u8 && b <= 0x5Au8 { flags = flags | MB_UPPER }
+            if b >= 0x61u8 && b <= 0x7Au8 { flags = flags | MB_LOWER }
+        }
+        if cp == 932u32 {
+            if b >= 0xA1u8 && b <= 0xA5u8 { flags = flags | MB_PUNCT }
+            if b >= 0xA6u8 && b <= 0xDFu8 { flags = flags | MB_KANA }
+        }
+        let _ = wr_u8(dst_va + b_u32.to_u64() + 1u64, flags)
+    }
+}
+
+priv fn alloc_mbcinfo(mut state: UcrtSysState, cp: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = state.arena.alloc(MBCINFO_SIZE, 8u64) else { return 0u64 }
+    let _ = wr_i32(va, 1i32)
+    let _ = wr_u32(va + 4u64, cp)
+    let _ = wr_i32(va + 8u64, if cp != 0u32 && cp_max_char_size(cp) == 2i32 { 1i32 } else { 0i32 })
+    fill_mbctype_table(va + MBCINFO_MBCTYPE_OFF, cp)
+    for b in 0u32..256u32 {
+        let mapped = if b >= 0x41u32 && b <= 0x5Au32 {
+            (b + 32u32).to_u8()
+        } else if b >= 0x61u32 && b <= 0x7Au32 {
+            (b - 32u32).to_u8()
+        } else {
+            b.to_u8()
+        }
+        let _ = wr_u8(va + MBCINFO_MBCASEMAP_OFF + b.to_u64(), mapped)
+    }
+    va
+}
+
+/// Build a guest-visible legacy `ThreadLocale` (400 bytes) for callers needing
+/// pre-UCRT offsets (`categories @ 72`, `max_char_size @ 268`, `lconv @ 296`,
+/// `pctype @ 320`, `time @ 344`, `locale_names @ 352`).
+pub fn alloc_thread_locale_view(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    cats: Vec<LocaleCategory>,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = state.arena.alloc(THREADLOCALE_SIZE, 8u64) else { return 0u64 }
+    let ctype = cats[1]
+    let pctype = ensure_pctype_table(mut state)
+    let lconv = win32_crt.crt_localeconv(mut crt)
+    let _ = wr_i32(va, 1i32)
+    let _ = wr_u32(va + 4u64, ctype.cp)
+    let _ = wr_u32(va + 8u64, cats[0].cp)
+    let _ = wr_i32(va + 264u64, if ctype.is_c { 1i32 } else { 0i32 })
+    let _ = wr_i32(va + 268u64, if ctype.is_c { 1i32 } else { cp_max_char_size(ctype.cp) })
+    let _ = wr_u64(va + 296u64, lconv)
+    let _ = wr_u64(va + 312u64, if pctype >= 2u64 { pctype - 2u64 } else { 0u64 })
+    let _ = wr_u64(va + 320u64, pctype)
+    let _ = wr_u64(va + 344u64, state.c_time_snapshot_va)
+    for i in 0u64..5u64 {
+        let cat_off = 72u64 + (i + 1u64) * 32u64
+        let na = intern_narrow_str(mut state, cats[i].crt_name)
+        let nw = intern_wide_str(mut state, cats[i].crt_name)
+        let _ = wr_u64(va + cat_off, na)
+        let _ = wr_u64(va + cat_off + 8u64, nw)
+        if !cats[i].is_c {
+            let bw = intern_wide_str(mut state, cats[i].bcp47)
+            let _ = wr_u64(va + 352u64 + (i + 1u64) * 8u64, bw)
+        }
+    }
+    va
+}
+
+/// Helper for `port-runner` to free handles created by `ucrt_wcreate_locale`.
+pub fn try_free_locale(mut state: UcrtSysState, loc_va: u64) -> bool {
+    if loc_va == 0u64 || state.destroyed { return false }
+    state.locale_handles.remove(loc_va).is_some()
+}
+
+pub fn ucrt_wcreate_locale(
+    mut state: UcrtSysState,
+    cat: i32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if cat < LC_ALL || cat > LC_TIME || name_va == 0u64 || state.destroyed { return 0u64 }
+    let .Some(raw) = read_wstr_lossy(name_va, MAX_STR_SCAN) else { return 0u64 }
+    let cats = default_c_categories()
+    if !apply_locale_str(mut cats, cat, raw) { return 0u64 }
+    let ctype = cats[1]
+    let mbcs_cp = ctype.cp
+    let pctype = ensure_pctype_table(mut state)
+    let .Some(locinfo_va) = state.arena.alloc(LOCALE_PUBLIC_SIZE, 8u64) else { return 0u64 }
+    let _ = wr_u64(locinfo_va, pctype)
+    let _ = wr_i32(locinfo_va + 8u64, if ctype.is_c { 1i32 } else { cp_max_char_size(ctype.cp) })
+    let _ = wr_u32(locinfo_va + 12u64, ctype.cp)
+    let mbcinfo_va = alloc_mbcinfo(mut state, mbcs_cp)
+    if mbcinfo_va == 0u64 { return 0u64 }
+    let .Some(handle_va) = state.arena.alloc(16u64, 8u64) else { return 0u64 }
+    let _ = wr_u64(handle_va, locinfo_va)
+    let _ = wr_u64(handle_va + 8u64, mbcinfo_va)
+    state.locale_handles.insert(handle_va, LocaleSnapshot {
+        cats: move cats
+        mbcs_cp
+        locinfo_va
+        mbcinfo_va
+    })
+    handle_va
+}
+
+pub fn ucrt_wsetlocale(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    cat: i32,
+    name_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    if cat < LC_ALL || cat > LC_TIME || state.destroyed { return 0u64 }
+    let per_thr = per_thread_locale_enabled(mut crt)
+    let tid = current_tid()
+    let cats = if per_thr {
+        if state.thread_cats.get_view(tid) is .Some(tc) { clone_cats(tc) } else { clone_cats(state.global_cats) }
+    } else {
+        clone_cats(state.global_cats)
+    }
+    if name_va != 0u64 {
+        let .Some(raw) = read_wstr_lossy(name_va, MAX_STR_SCAN) else { return 0u64 }
+        if !apply_locale_str(mut cats, cat, raw) { return 0u64 }
+        if per_thr {
+            state.thread_cats.insert(tid, clone_cats(cats))
+        } else {
+            state.global_cats = clone_cats(cats)
+        }
+    }
+    intern_wide_str(mut state, format_cats_name(cats, cat))
+}
+
+pub fn ucrt_mb_cur_max_l_func(
+    state: UcrtSysState,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    cp_max_char_size(active_ctype_cp(state, loc_va))
+}
+
+pub fn ucrt_initialize_lconv_unsigned_char(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    state.lconv_unsigned_char = true
+    let lc = win32_crt.crt_localeconv(mut crt)
+    if lc != 0u64 && span_ok(lc + 80u64, 8u64) {
+        for i in 0u64..8u64 {
+            let _ = wr_u8(lc + 80u64 + i, 0xFFu8)
+        }
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// `_getmbcp`, `_setmbcp`, `__p__mbctype`, DBCS predicates
+// ---------------------------------------------------------------------------
+
+pub fn dbcs_is_lead(cp: u32, b: u8) -> bool {
+    match cp {
+        932u32 | 10001u32 => (b >= 0x81u8 && b <= 0x9Fu8) || (b >= 0xE0u8 && b <= 0xFCu8)
+        936u32 | 949u32 | 950u32 => b >= 0x81u8 && b <= 0xFEu8
+        1361u32 => (b >= 0x84u8 && b <= 0xD3u8) || (b >= 0xD8u8 && b <= 0xDEu8) || (b >= 0xE0u8 && b <= 0xF9u8)
+        10002u32 => b >= 0x81u8 && b <= 0xFCu8
+        10003u32 | 20949u32 => (b >= 0xA1u8 && b <= 0xACu8) || (b >= 0xB0u8 && b <= 0xC8u8) || (b >= 0xCAu8 && b <= 0xFDu8)
+        10008u32 => (b >= 0xA1u8 && b <= 0xA9u8) || (b >= 0xB0u8 && b <= 0xF7u8)
+        20932u32 => b == 0x8Eu8 || (b >= 0xA1u8 && b <= 0xFEu8)
+        _ => false
+    }
+}
+
+priv fn dbcs_is_trail(cp: u32, b: u8) -> bool {
+    match cp {
+        932u32 => (b >= 0x40u8 && b <= 0x7Eu8) || (b >= 0x80u8 && b <= 0xFCu8)
+        936u32 => b >= 0x40u8 && b <= 0xFEu8
+        949u32 => b >= 0x41u8 && b <= 0xFEu8
+        950u32 => (b >= 0x40u8 && b <= 0x7Eu8) || (b >= 0xA1u8 && b <= 0xFEu8)
+        _ => false
+    }
+}
+
+priv fn has_ascii_prefix(cp: u32) -> bool {
+    cp != 37u32 && cp != 500u32 && cp != 875u32 && cp != 1026u32
+}
+
+priv fn mb_legal(cp: u32, c: u32) -> bool {
+    dbcs_is_lead(cp, ((c >> 8) & 0xFFu32).to_u8()) && dbcs_is_trail(cp, (c & 0xFFu32).to_u8())
+}
+
+pub fn ucrt_getmbcp(state: UcrtSysState) -> i32 needs { port_guest_mem.GuestMemSys } {
+    state.thread_mbcp.get_cloned(current_tid()) ?? state.global_mbcp
+}
+
+pub fn ucrt_setmbcp(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    cp: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let resolved: i32 = match cp {
+        MB_CP_SBCS => 0i32
+        MB_CP_OEM => 437i32
+        MB_CP_ANSI => 65001i32
+        MB_CP_LOCALE => active_ctype_cp(state, 0u64).cast_signed()
+        _ => {
+            if cp > 0i32 && is_known_codepage(cp.cast_unsigned()) {
+                cp
+            } else {
+                set_errno(mut crt, EINVAL)
+                return -1i32
+            }
+        }
+    }
+    let per_thr = per_thread_locale_enabled(mut crt)
+    if per_thr {
+        let tid = current_tid()
+        state.thread_mbcp.insert(tid, resolved)
+        if state.mbctype_threads.get_cloned(tid) is .Some(va) && va != 0u64 {
+            fill_mbctype_table(va, resolved.cast_unsigned())
+        }
+    } else {
+        state.global_mbcp = resolved
+        if state.mbctype_global_va != 0u64 {
+            fill_mbctype_table(state.mbctype_global_va, resolved.cast_unsigned())
+        }
+    }
+    0i32
+}
+
+pub fn ucrt_p_mbctype(
+    mut state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let cp = ucrt_getmbcp(state)
+    let ucp = if cp < 0i32 { 0u32 } else { cp.cast_unsigned() }
+    if per_thread_locale_enabled(mut crt) {
+        let tid = current_tid()
+        if state.mbctype_threads.get_cloned(tid) is .Some(va) && va != 0u64 { return va }
+        let .Some(va) = state.arena.alloc(264u64, 8u64) else { return 0u64 }
+        fill_mbctype_table(va, ucp)
+        state.mbctype_threads.insert(tid, va)
+        return va
+    }
+    if state.mbctype_global_va == 0u64 {
+        let .Some(va) = state.arena.alloc(264u64, 8u64) else { return 0u64 }
+        fill_mbctype_table(va, ucp)
+        state.mbctype_global_va = va
+    }
+    state.mbctype_global_va
+}
+
+// ---------------------------------------------------------------------------
+// Narrow/wide ctype & `wctype` / `wctrans` / `towctrans`
+// ---------------------------------------------------------------------------
+
+pub fn ucrt_isleadbyte_l(state: UcrtSysState, c: i32, loc_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if c < 0i32 || c > 255i32 { return 0i32 }
+    if dbcs_is_lead(active_ctype_cp(state, loc_va), c.cast_unsigned().to_u8()) { 1i32 } else { 0i32 }
+}
+
+pub fn ucrt_isblank_l(c: i32) -> i32 {
+    if c == 0x20i32 || c == 0x09i32 { CT_BLANK.to_u32().cast_signed() } else { 0i32 }
+}
+
+pub fn ucrt_iswcsym(c: u16) -> i32 {
+    if c == 0x5Fu16 || win32_crt.crt_wctype_test(c, CT_ALPHA | CT_DIGIT) != 0i32 { 1i32 } else { 0i32 }
+}
+
+pub fn ucrt_iswcsymf(c: u16) -> i32 {
+    if c == 0x5Fu16 || win32_crt.crt_wctype_test(c, CT_ALPHA) != 0i32 { 1i32 } else { 0i32 }
+}
+
+pub fn ucrt_wctype(prop_va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = read_cstr_lossy(prop_va, 64u64) else { return 0u16 }
+    match p {
+        "alnum" => CT_ALPHA | CT_DIGIT
+        "alpha" => CT_ALPHA
+        "cntrl" => CT_CONTROL
+        "digit" => CT_DIGIT
+        "graph" => CT_GRAPH
+        "lower" => CT_LOWER
+        "print" => CT_PRINT
+        "punct" => CT_PUNCT
+        "space" => CT_SPACE
+        "upper" => CT_UPPER
+        "xdigit" => CT_HEX
+        _ => 0u16
+    }
+}
+
+pub fn ucrt_wctrans(prop_va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    let .Some(p) = read_cstr_lossy(prop_va, 64u64) else { return 0u16 }
+    if p == "toupper" { 1u16 } else if p == "tolower" { 2u16 } else { 0u16 }
+}
+
+pub fn ucrt_towctrans(c: u16, cat: u16) -> u16 {
+    if cat == 1u16 { win32_crt.crt_towupper(c) } else { win32_crt.crt_towlower(c) }
+}
+
+// ---------------------------------------------------------------------------
+// `_ismb*`, `_mbbtype*`, `_mbsbtype*`, Shift-JIS conversions
+// ---------------------------------------------------------------------------
+
+priv fn mb_class_bits(cp: u32, c: u32) -> u16 needs { UcrtSysHost } {
+    if c < 0x80u32 && has_ascii_prefix(cp) { return ascii_ctype_mask(c) }
+    if cp == 0u32 { return 0u16 }
+    let .Some(wc) = UcrtSysHost.decode_mb_char(cp, c) else { return 0u16 }
+    let bits = ascii_ctype_mask(wc.to_u32())
+    if wc >= 0xFF10u16 && wc <= 0xFF19u16 { bits = bits | CT_DIGIT }
+    bits
+}
+
+/// Dispatch all 19 `_ismb*` / `_ismb*_l` predicates (`kind`: 0..18).
+pub fn ucrt_mb_classify(
+    state: UcrtSysState,
+    crt: win32_crt.CrtState,
+    kind: u8,
+    c: u32,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UcrtSysHost } {
+    let cp = active_mbcp(state, crt, loc_va)
+    let lo = (c & 0xFFu32).to_u8()
+    let hit = match kind {
+        0u8 => dbcs_is_lead(cp, lo)
+        1u8 => dbcs_is_trail(cp, lo)
+        2u8 => mb_legal(cp, c)
+        3u8 => cp == 932u32 && c >= 0xA1u32 && c <= 0xDFu32
+        4u8 => cp == 932u32 && c >= 0x829Fu32 && c <= 0x82F1u32
+        5u8 => cp == 932u32 && c >= 0x8340u32 && c <= 0x8396u32 && c != 0x837Fu32
+        6u8 => cp == 932u32 && c >= 0x8140u32 && c <= 0x889Eu32 && mb_legal(cp, c)
+        7u8 => cp == 932u32 && c >= 0x889Fu32 && c <= 0x9872u32 && mb_legal(cp, c)
+        8u8 => cp == 932u32 && c >= 0x989Fu32 && c <= 0xEAA4u32 && mb_legal(cp, c)
+        9u8 => (mb_class_bits(cp, c) & (CT_ALPHA | CT_DIGIT)) != 0u16
+        10u8 => (mb_class_bits(cp, c) & CT_ALPHA) != 0u16
+        11u8 => (mb_class_bits(cp, c) & CT_DIGIT) != 0u16
+        12u8 => (mb_class_bits(cp, c) & CT_GRAPH) != 0u16
+        13u8 => (mb_class_bits(cp, c) & CT_LOWER) != 0u16
+        14u8 => (mb_class_bits(cp, c) & CT_PRINT) != 0u16
+        15u8 => (mb_class_bits(cp, c) & CT_PUNCT) != 0u16
+        16u8 => (mb_class_bits(cp, c) & CT_SPACE) != 0u16
+        17u8 => (mb_class_bits(cp, c) & CT_UPPER) != 0u16
+        _ => (mb_class_bits(cp, c) & CT_PUNCT) != 0u16 && (c >= 0x8140u32)
+    }
+    if kind >= 9u8 && kind <= 17u8 {
+        let mask = match kind {
+            9u8 => CT_ALPHA | CT_DIGIT
+            10u8 => CT_ALPHA
+            11u8 => CT_DIGIT
+            12u8 => CT_GRAPH
+            13u8 => CT_LOWER
+            14u8 => CT_PRINT
+            15u8 => CT_PUNCT
+            16u8 => CT_SPACE
+            _ => CT_UPPER
+        }
+        return (mb_class_bits(cp, c) & mask).to_u32().cast_signed()
+    }
+    if hit { 1i32 } else { 0i32 }
+}
+
+priv fn follows_lead(s_va: u64, count: u64, cp: u32) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    let lead = false
+    for i in 0u64..count {
+        let .Some(cur) = checked_add64(s_va, i) else { return .None }
+        let .Some(b) = rd_u8(cur) else { return .None }
+        if b == 0u8 { return .None }
+        lead = !lead && dbcs_is_lead(cp, b)
+    }
+    .Some(lead)
+}
+
+pub fn ucrt_mbs_pos_l(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    start_va: u64,
+    pos_va: u64,
+    loc_va: u64,
+    trail: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if start_va == 0u64 || pos_va == 0u64 {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return 0i32
+    }
+    let .Some(count) = checked_sub64(pos_va, start_va) else { return 0i32 }
+    let cp = active_mbcp(state, crt, loc_va)
+    if cp != 932u32 && cp != 936u32 && cp != 949u32 && cp != 950u32 { return 0i32 }
+    let .Some(after_lead) = follows_lead(start_va, count, cp) else { return 0i32 }
+    let .Some(cur_b) = rd_u8(pos_va) else { return 0i32 }
+    let ok = if trail { after_lead } else { !after_lead && dbcs_is_lead(cp, cur_b) }
+    if ok { -1i32 } else { 0i32 }
+}
+
+pub fn ucrt_mbbtype_l(
+    state: UcrtSysState,
+    crt: win32_crt.CrtState,
+    c: u8,
+    prev: i32,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let cp = active_mbcp(state, crt, loc_va)
+    if prev == MBC_LEAD {
+        return if dbcs_is_trail(cp, c) { MBC_TRAIL } else { MBC_ILLEGAL }
+    }
+    if dbcs_is_lead(cp, c) { return MBC_LEAD }
+    if (ascii_ctype_mask(c.to_u32()) & CT_PRINT) != 0u16 { MBC_SINGLE } else { MBC_ILLEGAL }
+}
+
+pub fn ucrt_mbsbtype_l(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    s_va: u64,
+    count: u64,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if s_va == 0u64 {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return MBC_ILLEGAL
+    }
+    let cp = active_mbcp(state, crt, loc_va)
+    let .Some(lead) = follows_lead(s_va, count, cp) else { return MBC_ILLEGAL }
+    let .Some(cur) = checked_add64(s_va, count) else { return MBC_ILLEGAL }
+    let .Some(b) = rd_u8(cur) else { return MBC_ILLEGAL }
+    if lead {
+        if dbcs_is_trail(cp, b) { MBC_TRAIL } else { MBC_ILLEGAL }
+    } else if dbcs_is_lead(cp, b) {
+        MBC_LEAD
+    } else {
+        MBC_SINGLE
+    }
+}
+
+priv fn jis_to_sjis(c: u32) -> u32 {
+    let row = (c >> 8) & 0xFFu32
+    let cell = c & 0xFFu32
+    if row < 0x21u32 || row > 0x7Eu32 || cell < 0x21u32 || cell > 0x7Eu32 { return 0u32 }
+    let lead = (row - 0x21u32) / 2u32 + (if row < 0x5Fu32 { 0x81u32 } else { 0xC1u32 })
+    let trail = cell + (if (row & 1u32) != 0u32 { 0x1Fu32 } else { 0x7Du32 })
+    if trail >= 0x7Fu32 { trail += 1u32 }
+    (lead << 8) | trail
+}
+
+priv fn sjis_to_jis(c: u32) -> u32 {
+    let lead = (c >> 8) & 0xFFu32
+    let trail = c & 0xFFu32
+    if !mb_legal(932u32, c) || lead >= 0xF0u32 { return 0u32 }
+    let row = 0x21u32 + (lead - (if lead >= 0xE0u32 { 0xC1u32 } else { 0x81u32 })) * 2u32
+    let cell = if trail >= 0x9Fu32 {
+        row += 1u32
+        trail - 0x7Eu32
+    } else {
+        trail - 0x1Fu32 - (if trail > 0x7Fu32 { 1u32 } else { 0u32 })
+    }
+    (row << 8) | cell
+}
+
+priv fn sjis_to_db(c: u32) -> u32 {
+    if c >= 0x20u32 && c <= 0x7Eu32 {
+        let prefix = if is_ascii_alnum(c.to_u8()) { 0x8200u32 } else { 0x8100u32 }
+        return prefix | DB_932[(c - 0x20u32).to_u64()].to_u32()
+    }
+    if c >= 0xA1u32 && c <= 0xDFu32 {
+        let prefix = if c >= 0xA6u32 && c <= 0xDDu32 && c != 0xB0u32 { 0x8300u32 } else { 0x8100u32 }
+        return prefix | DB_932[(c - 0xA1u32 + 0x5Fu32).to_u64()].to_u32()
+    }
+    c
+}
+
+priv fn sjis_to_sb(c: u32) -> u32 {
+    if c >= 0x829Fu32 && c <= 0x82F1u32 { return SB_KANA_932[(c - 0x829Fu32).to_u64()].to_u32() }
+    if c >= 0x8340u32 && c <= 0x8396u32 && c != 0x837Fu32 {
+        let adj = if c > 0x837Fu32 { 1u32 } else { 0u32 }
+        return SB_KANA_932[(c - 0x8340u32 - adj).to_u64()].to_u32()
+    }
+    if c >= 0x8140u32 && c <= 0x8197u32 {
+        let b = SB_PUNCT_932[(c - 0x8140u32).to_u64()]
+        return if b == 0u8 { c } else { b.to_u32() }
+    }
+    if (c >= 0x824Fu32 && c <= 0x8258u32) || (c >= 0x8260u32 && c <= 0x8279u32) { return c - 0x821Fu32 }
+    if c >= 0x8281u32 && c <= 0x829Au32 { return c - 0x8220u32 }
+    c
+}
+
+/// Dispatch the 6 Shift-JIS conversion functions (`kind`: 0..5).
+pub fn ucrt_sjis_map(
+    state: UcrtSysState,
+    crt: win32_crt.CrtState,
+    kind: u8,
+    c: u32,
+    loc_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if active_mbcp(state, crt, loc_va) != 932u32 { return c }
+    match kind {
+        0u8 => jis_to_sjis(c)
+        1u8 => sjis_to_jis(c)
+        2u8 => sjis_to_db(c)
+        3u8 => sjis_to_sb(c)
+        4u8 => {
+            if c >= 0x8340u32 && c <= 0x8393u32 && c != 0x837Fu32 {
+                c - 0x8340u32 + 0x829Fu32 - (if c > 0x837Fu32 { 1u32 } else { 0u32 })
+            } else {
+                c
+            }
+        }
+        _ => {
+            if c >= 0x829Fu32 && c <= 0x82F1u32 {
+                c - 0x829Fu32 + 0x8340u32 + (if c >= 0x82DEu32 { 1u32 } else { 0u32 })
+            } else {
+                c
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collation (`_str*coll_l`, `_wcs*coll_l`, `_mbs*coll*`, `_strxfrm_l`, `_wcsxfrm_l`)
+// ---------------------------------------------------------------------------
+
+priv fn bytes_to_utf16_ascii(va: u64, max_len: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+    let n = win32_crt.crt_strnlen(va, max_len)
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if rd_u8(va + i) is .Some(b) { out.push(b.to_u16()) }
+    }
+    move out
+}
+
+pub fn ucrt_narrow_coll_l(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    a_va: u64,
+    b_va: u64,
+    max_opt: Option<u64>,
+    ignore_case: bool,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    let max_n = max_opt ?? std.u64.MAX
+    if max_n == 0u64 { return 0i32 }
+    let i32_max = std.i32.MAX.cast_unsigned().to_u64()
+    if a_va == 0u64 || b_va == 0u64 || (max_opt is .Some(mv) && mv > i32_max) {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return NLSCMPERROR
+    }
+    let col = active_collate(state, loc_va)
+    if col.0 {
+        return if ignore_case {
+            win32_crt.crt_strnicmp(a_va, b_va, max_opt ?? i32_max)
+        } else {
+            win32_crt.crt_strncmp(a_va, b_va, max_n)
+        }
+    }
+    let wa = bytes_to_utf16_ascii(a_va, max_n)
+    let wb = bytes_to_utf16_ascii(b_va, max_n)
+    match try UcrtSysHost.compare_locale_utf16(col.2, ignore_case, wa.view_of(), wb.view_of()) {
+        .Ok(r) => r
+        .Err(_) => {
+            if ignore_case {
+                win32_crt.crt_strnicmp(a_va, b_va, max_opt ?? i32_max)
+            } else {
+                win32_crt.crt_strncmp(a_va, b_va, max_n)
+            }
+        }
+    }
+}
+
+pub fn ucrt_wide_coll_l(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    a_va: u64,
+    b_va: u64,
+    max_opt: Option<u64>,
+    ignore_case: bool,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    let max_n = max_opt ?? std.u64.MAX
+    if max_n == 0u64 { return 0i32 }
+    let i32_max = std.i32.MAX.cast_unsigned().to_u64()
+    if a_va == 0u64 || b_va == 0u64 || (max_opt is .Some(mv) && mv > i32_max) {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return NLSCMPERROR
+    }
+    let col = active_collate(state, loc_va)
+    if col.0 {
+        return if ignore_case {
+            win32_crt.crt_wcsnicmp(a_va, b_va, max_n)
+        } else {
+            win32_crt.crt_wcsncmp(a_va, b_va, max_n)
+        }
+    }
+    let wa = read_wunits_z(a_va, max_n)
+    let wb = read_wunits_z(b_va, max_n)
+    match try UcrtSysHost.compare_locale_utf16(col.2, ignore_case, wa.view_of(), wb.view_of()) {
+        .Ok(r) => r
+        .Err(_) => {
+            if ignore_case {
+                win32_crt.crt_wcsnicmp(a_va, b_va, max_n)
+            } else {
+                win32_crt.crt_wcsncmp(a_va, b_va, max_n)
+            }
+        }
+    }
+}
+
+pub fn ucrt_mbs_coll_l(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    a_va: u64,
+    b_va: u64,
+    n: u64,
+    ignore_case: bool,
+    loc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    if n == 0u64 { return 0i32 }
+    let i32_max = std.i32.MAX.cast_unsigned().to_u64()
+    if a_va == 0u64 || b_va == 0u64 || n > i32_max {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return NLSCMPERROR
+    }
+    let cp = active_mbcp(state, crt, loc_va)
+    let tag = match cp {
+        932u32 => "ja-JP"
+        936u32 => "zh-CN"
+        949u32 => "ko-KR"
+        950u32 => "zh-TW"
+        _ => return ucrt_narrow_coll_l(state, mut crt, a_va, b_va, .Some(n), ignore_case, loc_va)
+    }
+    let wa = bytes_to_utf16_ascii(a_va, n)
+    let wb = bytes_to_utf16_ascii(b_va, n)
+    match try UcrtSysHost.compare_locale_utf16(tag, ignore_case, wa.view_of(), wb.view_of()) {
+        .Ok(r) => r
+        .Err(_) => {
+            if ignore_case {
+                win32_crt.crt_strnicmp(a_va, b_va, n)
+            } else {
+                win32_crt.crt_strncmp(a_va, b_va, n)
+            }
+        }
+    }
+}
+
+pub fn ucrt_xfrm_l(
+    state: UcrtSysState,
+    mut crt: win32_crt.CrtState,
+    dst_va: u64,
+    src_va: u64,
+    n: u64,
+    loc_va: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch, UcrtSysHost } {
+    let i32_max = std.i32.MAX.cast_unsigned().to_u64()
+    if src_va == 0u64 || (dst_va == 0u64 && n != 0u64) || n > i32_max {
+        set_errno(mut crt, EINVAL)
+        notify_invalid_param(crt)
+        return i32_max
+    }
+    let col = active_collate(state, loc_va)
+    let slen = if wide { win32_crt.crt_wcslen(src_va) } else { win32_crt.crt_strlen(src_va) }
+    let unit: u64 = if wide { 2u64 } else { 1u64 }
+    if col.0 || slen == 0u64 {
+        let copied = std.num.min(n, slen)
+        if copied != 0u64 { port_guest_mem.GuestMemSys.copy(dst_va, src_va, copied * unit) }
+        if n > copied { port_guest_mem.GuestMemSys.zero(dst_va + copied * unit, (n - copied) * unit) }
+        return slen
+    }
+    let units = if wide { read_wunits_z(src_va, slen) } else { bytes_to_utf16_ascii(src_va, slen) }
+    let key = match try UcrtSysHost.sort_key_utf16(col.2, units.view_of()) {
+        .Ok(k) => move k
+        .Err(_) => {
+            if n != 0u64 { wr_nul_unit(dst_va, wide) }
+            set_errno(mut crt, EILSEQ)
+            return i32_max
+        }
+    }
+    let need = key.len() + 1u64
+    if n != 0u64 {
+        if n < need {
+            wr_nul_unit(dst_va, wide)
+            set_errno(mut crt, ERANGE)
+        } else {
+            wr_ascii_units(dst_va, key.view_of(), wide)
+            wr_nul_unit(dst_va + key.len() * unit, wide)
+        }
+    }
+    key.len()
+}

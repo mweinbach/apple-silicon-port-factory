@@ -1,0 +1,1395 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ucrt/undname.rs and Wine 12.0-rc2
+// dlls/msvcrt/undname.c, Copyright 2000 Jon Griffiths, 2004 Eric Pouech.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// MSVC C++ symbol demangler (`__unDName`, `__unDNameEx`, and internal
+/// `demangle_msvc` shared with `__std_type_info_name`).
+namespace win32_ucrt_sys
+
+pub const UNDNAME_NO_LEADING_UNDERSCORES: u32 = 0x0001u32
+pub const UNDNAME_NO_MS_KEYWORDS: u32 = 0x0002u32
+pub const UNDNAME_NO_FUNCTION_RETURNS: u32 = 0x0004u32
+pub const UNDNAME_NO_ALLOCATION_LANGUAGE: u32 = 0x0010u32
+pub const UNDNAME_NO_THISTYPE: u32 = 0x0060u32
+pub const UNDNAME_NO_ACCESS_SPECIFIERS: u32 = 0x0080u32
+pub const UNDNAME_NO_MEMBER_TYPE: u32 = 0x0200u32
+pub const UNDNAME_32_BIT_DECODE: u32 = 0x0800u32
+pub const UNDNAME_NAME_ONLY: u32 = 0x1000u32
+pub const UNDNAME_TYPE_ONLY: u32 = 0x2000u32
+pub const UNDNAME_NO_ECSU: u32 = 0x8000u32
+pub const UNDNAME_NO_IDENT_CHAR_CHECK: u32 = 0x0001_0000u32
+pub const UNDNAME_NO_PTR64: u32 = 0x0002_0000u32
+
+priv const UND_MAX_DEPTH: u64 = 64u64
+priv const UND_MAX_OUT: u64 = 65_536u64
+priv const CV_CONST: u8 = 1u8
+priv const CV_VOLATILE: u8 = 2u8
+
+// ASCII byte constants (avoiding `$` interpolation pitfalls).
+priv const CH_DOLLAR: u8 = 0x24u8
+priv const CH_DOT: u8 = 0x2Eu8
+priv const CH_ZERO: u8 = 0x30u8
+priv const CH_NINE: u8 = 0x39u8
+priv const CH_LT: u8 = 0x3Cu8
+priv const CH_GT: u8 = 0x3Eu8
+priv const CH_QMARK: u8 = 0x3Fu8
+priv const CH_AT: u8 = 0x40u8
+priv const CH_UNDERSCORE: u8 = 0x5Fu8
+
+priv fn format_cv(cv: u8) -> str {
+    match cv & (CV_CONST | CV_VOLATILE) {
+        0u8 => ""
+        CV_CONST => "const"
+        CV_VOLATILE => "volatile"
+        _ => "const volatile"
+    }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+priv fn strip_leading_underscores(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && s.byte(i) == CH_UNDERSCORE {
+        i += 1u64
+    }
+    if i == 0u64 { return s.clone() }
+    s[i..n].clone()
+}
+
+priv fn u64_to_dec(v: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, v)
+    move s
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpecialKind {
+    Normal
+    CtorOrDtor
+    Conversion
+    VbaseDestructor
+}
+
+@derive(Copy, Eq, Show)
+priv enum NameContext {
+    Standalone
+    Symbol
+    Class
+}
+
+priv struct TypeRepr {
+    prefix: str
+    suffix: str
+    cv: u8
+}
+
+priv fn TypeRepr.plain(move prefix: str, cv: u8) -> TypeRepr {
+    TypeRepr { prefix: move prefix, suffix: "", cv }
+}
+
+priv fn TypeRepr.duplicate(t: TypeRepr) -> TypeRepr {
+    TypeRepr { prefix: t.prefix.clone(), suffix: t.suffix.clone(), cv: t.cv }
+}
+
+priv fn TypeRepr.byte_len(t: TypeRepr) -> u64 {
+    checked_add64(t.prefix.len(), t.suffix.len()) ?? std.u64.MAX
+}
+
+priv fn TypeRepr.render(t: TypeRepr) -> str {
+    if t.suffix.is_empty() { return t.prefix.clone() }
+    let s = t.prefix.clone()
+    s.push(t.suffix)
+    move s
+}
+
+priv struct UndParser {
+    src: Vec<u8>
+    pos: u64
+    flags: u32
+    depth: u64
+    budget: u64
+    names: Vec<str>
+    next_name: u64
+    types: Vec<TypeRepr>
+}
+
+priv fn UndParser.new(move src: Vec<u8>, flags: u32) -> UndParser {
+    UndParser {
+        src: move src
+        pos: 0u64
+        flags
+        depth: 0u64
+        budget: UND_MAX_OUT
+        names: Vec.new()
+        next_name: 0u64
+        types: Vec.new()
+    }
+}
+
+priv fn UndParser.charge(mut p: UndParser, bytes: u64) -> bool {
+    let .Some(rem) = checked_sub64(p.budget, bytes) else { return false }
+    p.budget = rem
+    true
+}
+
+priv fn UndParser.peek(p: UndParser) -> Option<u8> {
+    if p.pos < p.src.len() { .Some(p.src[p.pos]) } else { .None }
+}
+
+priv fn UndParser.peek_at(p: UndParser, off: u64) -> Option<u8> {
+    let .Some(idx) = checked_add64(p.pos, off) else { return .None }
+    if idx < p.src.len() { .Some(p.src[idx]) } else { .None }
+}
+
+priv fn UndParser.bump(mut p: UndParser) -> Option<u8> {
+    let .Some(b) = p.peek() else { return .None }
+    p.pos += 1u64
+    .Some(b)
+}
+
+priv fn UndParser.eat(mut p: UndParser, expected: u8) -> bool {
+    if p.peek() is .Some(b) && b == expected {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn UndParser.starts_with2(p: UndParser, a: u8, b: u8) -> bool {
+    if p.peek() is .Some(x) && x == a {
+        if p.peek_at(1u64) is .Some(y) && y == b { return true }
+    }
+    false
+}
+
+priv fn UndParser.starts_with3(p: UndParser, a: u8, b: u8, c: u8) -> bool {
+    if p.starts_with2(a, b) {
+        if p.peek_at(2u64) is .Some(z) && z == c { return true }
+    }
+    false
+}
+
+priv fn UndParser.enter(mut p: UndParser) -> bool {
+    if p.depth >= UND_MAX_DEPTH { return false }
+    p.depth += 1u64
+    true
+}
+
+priv fn UndParser.leave(mut p: UndParser) {
+    if p.depth > 0u64 { p.depth -= 1u64 }
+}
+
+priv fn UndParser.push_name_ref(mut p: UndParser, name: str) -> bool {
+    if p.next_name < 10u64 {
+        if !p.charge(name.len()) { return false }
+        if p.next_name < p.names.len() {
+            let _ = (try p.names.set(p.next_name, name.clone())).is_ok()
+        } else {
+            p.names.push(name.clone())
+        }
+        p.next_name += 1u64
+    }
+    true
+}
+
+priv fn UndParser.push_type_ref(mut p: UndParser, ty: TypeRepr) -> bool {
+    if p.types.len() < 10u64 {
+        if !p.charge(ty.byte_len()) { return false }
+        p.types.push(ty.duplicate())
+    }
+    true
+}
+
+priv fn UndParser.kw(p: UndParser, s: str) -> str {
+    if (p.flags & UNDNAME_NO_MS_KEYWORDS) != 0u32 {
+        ""
+    } else if (p.flags & UNDNAME_NO_LEADING_UNDERSCORES) != 0u32 {
+        strip_leading_underscores(s)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn UndParser.parse_simple_ident(mut p: UndParser) -> Option<str> {
+    if p.peek() is .Some(b) && b >= CH_ZERO && b <= CH_NINE {
+        p.pos += 1u64
+        let idx = (b - CH_ZERO).to_u64()
+        if idx >= p.names.len() { return .None }
+        let s = p.names[idx].clone()
+        if !p.charge(s.len()) { return .None }
+        return .Some(move s)
+    }
+    let start = p.pos
+    while p.peek() is .Some(b) {
+        if b == CH_AT { break }
+        if (p.flags & UNDNAME_NO_IDENT_CHAR_CHECK) == 0u32
+            && b < 0x80u8
+            && !is_ascii_alnum(b)
+            && b != CH_UNDERSCORE
+            && b != CH_DOLLAR
+            && b != CH_LT
+            && b != CH_GT
+        {
+            return .None
+        }
+        p.pos += 1u64
+    }
+    if p.pos == start || !p.eat(CH_AT) { return .None }
+    let raw_end = p.pos - 1u64
+    let slice = p.src.slice(start, raw_end)
+    let .Ok(s) = try std.text.from_utf8_slice(slice.view_of()) else { return .None }
+    if !p.charge(s.len()) { return .None }
+    if !p.push_name_ref(s) { return .None }
+    .Some(move s)
+}
+
+priv fn UndParser.parse_signed_number(mut p: UndParser) -> Option<(bool, u64)> {
+    let neg = p.eat(CH_QMARK)
+    let .Some(b) = p.bump() else { return .None }
+    if b >= CH_ZERO && b <= CH_NINE {
+        return .Some((neg, (b - CH_ZERO).to_u64() + 1u64))
+    }
+    if b == CH_AT { return .Some((neg, 0u64)) }
+    if b >= 0x41u8 && b <= 0x50u8 {
+        let v = (b - 0x41u8).to_u64()
+        let closed = false
+        while p.bump() is .Some(c) {
+            if c == CH_AT {
+                closed = true
+                break
+            }
+            if c < 0x41u8 || c > 0x50u8 { return .None }
+            let .Some(m) = checked_mul64(v, 16u64) else { return .None }
+            let .Some(a) = checked_add64(m, (c - 0x41u8).to_u64()) else { return .None }
+            v = a
+        }
+        if !closed { return .None }
+        return .Some((neg, v))
+    }
+    .None
+}
+
+priv fn UndParser.diagnostic_number(mut p: UndParser) -> Option<str> {
+    if p.peek() is .Some(b) && b == CH_AT { return .None }
+    if p.starts_with2(CH_QMARK, CH_AT) { return .None }
+    let .Some(pair) = p.parse_signed_number() else { return .None }
+    if pair.1 > std.u32.MAX.to_u64() { return .None }
+    if !p.charge(11u64) { return .None }
+    let out = if pair.0 { "-" } else { "" }
+    std.text.push_u64(mut out, pair.1)
+    .Some(move out)
+}
+
+priv fn UndParser.array_dimensions(mut p: UndParser) -> Option<str> {
+    let .Some(rk) = p.parse_signed_number() else { return .None }
+    let rank = rk.1
+    if rk.0 || rank == 0u64 || rank >= p.src.len() - p.pos || rank > p.budget / 3u64 {
+        return .None
+    }
+    let bounds = ""
+    for _ in 0u64..rank {
+        let .Some(ext) = p.parse_signed_number() else { return .None }
+        if ext.0 { return .None }
+        let s = u64_to_dec(ext.1)
+        if !p.charge(s.len() + 2u64) { return .None }
+        bounds.push("[")
+        bounds.push(s)
+        bounds.push("]")
+    }
+    .Some(move bounds)
+}
+
+priv fn UndParser.array_indirection(mut p: UndParser, cv: u8, op: str) -> Option<TypeRepr> {
+    let .Some(bounds) = p.array_dimensions() else { return .None }
+    let .Some(elem) = p.parse_type_with_cv(false, 0u8) else { return .None }
+    let .Some(c1) = checked_add64(elem.byte_len(), bounds.len()) else { return .None }
+    let .Some(c2) = checked_add64(c1, op.len()) else { return .None }
+    let .Some(c3) = checked_add64(c2, 24u64) else { return .None }
+    if !p.charge(c3) { return .None }
+    if elem.suffix.is_empty() {
+        elem.prefix.push(" ")
+    } else if elem.suffix.starts_with(")(") && elem.prefix.ends_with(" *") {
+        let n = elem.prefix.len()
+        let trimmed = elem.prefix[0u64..(n - 2u64)].clone()
+        trimmed.push("*")
+        elem.prefix = move trimmed
+    }
+    elem.prefix.push("(")
+    let qual = format_cv(cv)
+    if !qual.is_empty() {
+        elem.prefix.push(qual)
+        elem.prefix.push(" ")
+    }
+    elem.prefix.push(op)
+    let suf = ")"
+    suf.push(bounds)
+    suf.push(elem.suffix)
+    elem.suffix = move suf
+    .Some(move elem)
+}
+
+priv fn UndParser.parse_template_body(mut p: UndParser, context: NameContext) -> Option<(str, SpecialKind)> {
+    let base = ""
+    let kind = SpecialKind.Normal
+    if context == NameContext.Symbol && p.peek() is .Some(b) && b == CH_QMARK {
+        let .Some(sp) = p.parse_special_name() else { return .None }
+        if sp.1 == SpecialKind.VbaseDestructor
+            || (sp.1 == SpecialKind.Normal && !sp.0.starts_with("operator"))
+        {
+            return .None
+        }
+        base = move sp.0
+        kind = sp.1
+    } else {
+        let .Some(id) = p.parse_simple_ident() else { return .None }
+        base = move id
+    }
+    let args: Vec<str> = Vec.new()
+    let closed = false
+    while p.peek() is .Some(b) {
+        if b == CH_AT {
+            p.pos += 1u64
+            closed = true
+            break
+        }
+        if p.starts_with3(CH_DOLLAR, CH_DOLLAR, 0x56u8) {
+            p.pos += 3u64
+            continue
+        }
+        if b == CH_QMARK || p.starts_with2(CH_DOLLAR, 0x44u8) {
+            p.pos += if b == CH_QMARK { 1u64 } else { 2u64 }
+            let .Some(num) = p.parse_signed_number() else { return .None }
+            let arg = "`template-parameter"
+            if b == CH_QMARK { arg.push("-") }
+            if num.0 { arg.push("-") }
+            std.text.push_u64(mut arg, num.1)
+            arg.push("'")
+            if !p.charge(arg.len()) { return .None }
+            args.push(move arg)
+        } else if b == CH_DOLLAR && !p.starts_with2(CH_DOLLAR, CH_DOLLAR) {
+            p.pos += 1u64
+            let .Some(tag) = p.bump() else { return .None }
+            if tag == CH_ZERO {
+                let .Some(num) = p.parse_signed_number() else { return .None }
+                let s = if num.0 && num.1 != 0u64 { "-" } else { "" }
+                std.text.push_u64(mut s, num.1)
+                if !p.charge(s.len()) { return .None }
+                args.push(move s)
+            } else if tag == 0x31u8 || tag == 0x48u8 {
+                let .Some(sym) = p.parse_symbol_or_raw() else { return .None }
+                let .Some(need) = checked_add64(sym.len(), 1u64) else { return .None }
+                if !p.charge(need) { return .None }
+                let s = "&"
+                s.push(sym)
+                args.push(move s)
+            } else {
+                return .None
+            }
+        } else {
+            let .Some(arg) = p.parse_type(true) else { return .None }
+            args.push(move arg)
+        }
+        if args.len() > 64u64 { return .None }
+    }
+    if !closed && context != NameContext.Standalone { return .None }
+    let .Some(total0) = checked_add64(base.len(), 3u64) else { return .None }
+    let total = total0
+    for i in 0u64..args.len() {
+        let .Some(t1) = checked_add64(total, args[i].len()) else { return .None }
+        let .Some(t2) = checked_add64(t1, 1u64) else { return .None }
+        total = t2
+    }
+    if !p.charge(total) { return .None }
+    let joined = std.text.join(args, ",")
+    let space = if joined.ends_with(">") { " " } else { "" }
+    let out = if kind == SpecialKind.Conversion { "operator<" } else { base.clone() }
+    if kind != SpecialKind.Conversion { out.push("<") }
+    out.push(joined)
+    out.push(space)
+    out.push(if kind == SpecialKind.Conversion { "> {conv}" } else { ">" })
+    .Some((move out, kind))
+}
+
+priv fn UndParser.parse_template_name(mut p: UndParser, context: NameContext) -> Option<(str, SpecialKind)> {
+    if !p.enter() { return .None }
+    let saved_names = std.mem.replace(mut p.names, Vec.new())
+    let saved_next = std.mem.replace(mut p.next_name, 0u64)
+    let saved_types = std.mem.replace(mut p.types, Vec.new())
+    let res = p.parse_template_body(context)
+    p.names = move saved_names
+    p.next_name = saved_next
+    p.types = move saved_types
+    p.leave()
+    let .Some(pair) = res else { return .None }
+    if context == NameContext.Class {
+        if !p.push_name_ref(pair.0) { return .None }
+    }
+    .Some(move pair)
+}
+
+priv fn UndParser.parse_special_name(mut p: UndParser) -> Option<(str, SpecialKind)> {
+    let _ = p.eat(CH_QMARK)
+    let .Some(c) = p.bump() else { return .None }
+    if c == CH_UNDERSCORE {
+        let .Some(c2) = p.bump() else { return .None }
+        if c2 == CH_UNDERSCORE && p.eat(0x4Bu8) {
+            let .Some(lit) = p.parse_simple_ident() else { return .None }
+            let .Some(need) = checked_add64(lit.len(), 12u64) else { return .None }
+            if !p.charge(need) { return .None }
+            let out = "operator \"\" "
+            out.push(lit)
+            return .Some((move out, SpecialKind.Normal))
+        }
+        if c2 == 0x52u8 {
+            let .Some(r) = p.bump() else { return .None }
+            if r == 0x30u8 {
+                let .Some(ty) = p.parse_type(false) else { return .None }
+                let .Some(need) = checked_add64(ty.len(), 24u64) else { return .None }
+                if !p.charge(need) { return .None }
+                let out = move ty
+                out.push(" `RTTI Type Descriptor'")
+                return .Some((move out, SpecialKind.Normal))
+            }
+            if r == 0x31u8 {
+                let .Some(m) = p.diagnostic_number() else { return .None }
+                let .Some(vp) = p.diagnostic_number() else { return .None }
+                let .Some(vs) = p.diagnostic_number() else { return .None }
+                let .Some(at) = p.diagnostic_number() else { return .None }
+                let .Some(nxt) = p.peek() else { return .None }
+                if nxt == CH_AT { return .None }
+                if !p.charge(48u64) { return .None }
+                let out = "`RTTI Base Class Descriptor at ($m,$vp,$vs,$at)'"
+                return .Some((move out, SpecialKind.Normal))
+            }
+            return match r {
+                0x32u8 => .Some(("`RTTI Base Class Array'", SpecialKind.Normal))
+                0x33u8 => .Some(("`RTTI Class Hierarchy Descriptor'", SpecialKind.Normal))
+                0x34u8 => .Some(("`RTTI Complete Object Locator'", SpecialKind.Normal))
+                _ => .None
+            }
+        }
+        return match c2 {
+            0x30u8 => .Some(("operator/=", SpecialKind.Normal))
+            0x31u8 => .Some(("operator%=", SpecialKind.Normal))
+            0x32u8 => .Some(("operator>>=", SpecialKind.Normal))
+            0x33u8 => .Some(("operator<<=", SpecialKind.Normal))
+            0x34u8 => .Some(("operator&=", SpecialKind.Normal))
+            0x35u8 => .Some(("operator|=", SpecialKind.Normal))
+            0x36u8 => .Some(("operator^=", SpecialKind.Normal))
+            0x37u8 => .Some(("`vftable'", SpecialKind.Normal))
+            0x38u8 => .Some(("`vbtable'", SpecialKind.Normal))
+            0x39u8 => .Some(("`vcall'", SpecialKind.Normal))
+            0x41u8 => .Some(("`typeof'", SpecialKind.Normal))
+            0x42u8 => .Some(("`local static guard'", SpecialKind.Normal))
+            0x44u8 => .Some(("`vbase destructor'", SpecialKind.VbaseDestructor))
+            0x45u8 => .Some(("`vector deleting destructor'", SpecialKind.Normal))
+            0x46u8 => .Some(("`default constructor closure'", SpecialKind.Normal))
+            0x47u8 => .Some(("`scalar deleting destructor'", SpecialKind.Normal))
+            0x48u8 => .Some(("`vector constructor iterator'", SpecialKind.Normal))
+            0x49u8 => .Some(("`vector destructor iterator'", SpecialKind.Normal))
+            0x55u8 => .Some(("operator new[]", SpecialKind.Normal))
+            0x56u8 => .Some(("operator delete[]", SpecialKind.Normal))
+            _ => .None
+        }
+    }
+    match c {
+        0x30u8 => .Some(("{ctor}", SpecialKind.CtorOrDtor))
+        0x31u8 => .Some(("{dtor}", SpecialKind.CtorOrDtor))
+        0x32u8 => .Some(("operator new", SpecialKind.Normal))
+        0x33u8 => .Some(("operator delete", SpecialKind.Normal))
+        0x34u8 => .Some(("operator=", SpecialKind.Normal))
+        0x35u8 => .Some(("operator>>", SpecialKind.Normal))
+        0x36u8 => .Some(("operator<<", SpecialKind.Normal))
+        0x37u8 => .Some(("operator!", SpecialKind.Normal))
+        0x38u8 => .Some(("operator==", SpecialKind.Normal))
+        0x39u8 => .Some(("operator!=", SpecialKind.Normal))
+        0x41u8 => .Some(("operator[]", SpecialKind.Normal))
+        0x42u8 => .Some(("operator {conv}", SpecialKind.Conversion))
+        0x43u8 => .Some(("operator->", SpecialKind.Normal))
+        0x44u8 => .Some(("operator*", SpecialKind.Normal))
+        0x45u8 => .Some(("operator++", SpecialKind.Normal))
+        0x46u8 => .Some(("operator--", SpecialKind.Normal))
+        0x47u8 => .Some(("operator-", SpecialKind.Normal))
+        0x48u8 => .Some(("operator+", SpecialKind.Normal))
+        0x49u8 => .Some(("operator&", SpecialKind.Normal))
+        0x4Au8 => .Some(("operator->*", SpecialKind.Normal))
+        0x4Bu8 => .Some(("operator/", SpecialKind.Normal))
+        0x4Cu8 => .Some(("operator%", SpecialKind.Normal))
+        0x4Du8 => .Some(("operator<", SpecialKind.Normal))
+        0x4Eu8 => .Some(("operator<=", SpecialKind.Normal))
+        0x4Fu8 => .Some(("operator>", SpecialKind.Normal))
+        0x50u8 => .Some(("operator>=", SpecialKind.Normal))
+        0x51u8 => .Some(("operator,", SpecialKind.Normal))
+        0x52u8 => .Some(("operator()", SpecialKind.Normal))
+        0x53u8 => .Some(("operator~", SpecialKind.Normal))
+        0x54u8 => .Some(("operator^", SpecialKind.Normal))
+        0x55u8 => .Some(("operator|", SpecialKind.Normal))
+        0x56u8 => .Some(("operator&&", SpecialKind.Normal))
+        0x57u8 => .Some(("operator||", SpecialKind.Normal))
+        0x58u8 => .Some(("operator*=", SpecialKind.Normal))
+        0x59u8 => .Some(("operator+=", SpecialKind.Normal))
+        0x5Au8 => .Some(("operator-=", SpecialKind.Normal))
+        _ => .None
+    }
+}
+
+priv fn UndParser.parse_unqualified_name(mut p: UndParser, context: NameContext) -> Option<(str, SpecialKind)> {
+    if p.starts_with2(CH_QMARK, CH_DOLLAR) {
+        p.pos += 2u64
+        return p.parse_template_name(context)
+    }
+    if p.peek() is .Some(b) && b == CH_QMARK {
+        return p.parse_special_name()
+    }
+    let .Some(id) = p.parse_simple_ident() else { return .None }
+    .Some((move id, SpecialKind.Normal))
+}
+
+priv fn UndParser.parse_scope_chain(mut p: UndParser) -> Option<Vec<str>> {
+    let scopes: Vec<str> = Vec.new()
+    while p.peek() is .Some(b) {
+        if b == CH_AT {
+            p.pos += 1u64
+            return .Some(move scopes)
+        }
+        if p.starts_with2(CH_QMARK, CH_DOLLAR) {
+            p.pos += 2u64
+            let .Some(tp) = p.parse_template_name(NameContext.Class) else { return .None }
+            scopes.push(move tp.0)
+        } else if p.starts_with2(CH_QMARK, 0x41u8) {
+            let closed = false
+            while p.bump() is .Some(c) {
+                if c == CH_AT {
+                    closed = true
+                    break
+                }
+            }
+            if !closed || !p.charge(21u64) { return .None }
+            scopes.push("`anonymous namespace'")
+        } else if b == CH_QMARK {
+            p.pos += 1u64
+            if p.peek() is .Some(nb) && nb == CH_QMARK {
+                if !p.enter() { return .None }
+                let before = p.next_name
+                let enc = p.parse_symbol_or_raw()
+                p.next_name = before
+                p.leave()
+                let .Some(es) = enc else { return .None }
+                let .Some(need) = checked_add64(es.len(), 2u64) else { return .None }
+                if !p.charge(need) { return .None }
+                scopes.push("`$es'")
+            } else {
+                let .Some(num) = p.parse_signed_number() else { return .None }
+                if !p.charge(23u64) { return .None }
+                let out = "`"
+                if num.0 { out.push("-") }
+                std.text.push_u64(mut out, num.1)
+                out.push("'")
+                scopes.push(move out)
+            }
+        } else {
+            let .Some(id) = p.parse_simple_ident() else { return .None }
+            scopes.push(move id)
+        }
+        if scopes.len() > 64u64 { return .None }
+    }
+    .None
+}
+
+priv fn UndParser.parse_qualified_name(mut p: UndParser, context: NameContext) -> Option<(str, SpecialKind)> {
+    let .Some(up) = p.parse_unqualified_name(context) else { return .None }
+    let unqual = move up.0
+    let kind = up.1
+    let .Some(scopes) = p.parse_scope_chain() else { return .None }
+    scopes.reverse()
+    let leaf = if kind == SpecialKind.CtorOrDtor {
+        if scopes.is_empty() { return .None }
+        let base = scopes[scopes.len() - 1u64].clone()
+        let is_ctor = unqual.starts_with("{ctor}")
+        if !is_ctor && !unqual.starts_with("{dtor}") { return .None }
+        let tail = unqual[6u64..unqual.len()].clone()
+        let .Some(c1) = checked_add64(base.len(), tail.len()) else { return .None }
+        let .Some(c2) = checked_add64(c1, 1u64) else { return .None }
+        if !p.charge(c2) { return .None }
+        let out = if is_ctor { "" } else { "~" }
+        out.push(base)
+        out.push(tail)
+        move out
+    } else {
+        move unqual
+    }
+    if scopes.is_empty() { return .Some((move leaf, kind)) }
+    let total = leaf.len()
+    for i in 0u64..scopes.len() {
+        let .Some(t1) = checked_add64(total, scopes[i].len()) else { return .None }
+        let .Some(t2) = checked_add64(t1, 2u64) else { return .None }
+        total = t2
+    }
+    if !p.charge(total) { return .None }
+    scopes.push(move leaf)
+    .Some((std.text.join(scopes, "::"), kind))
+}
+
+priv fn UndParser.parse_cv_bits(mut p: UndParser) -> Option<u8> {
+    let .Some(b) = p.bump() else { return .None }
+    match b {
+        0x41u8 => .Some(0u8)
+        0x42u8 => .Some(CV_CONST)
+        0x43u8 => .Some(CV_VOLATILE)
+        0x44u8 => .Some(CV_CONST | CV_VOLATILE)
+        _ => .None
+    }
+}
+
+priv fn UndParser.pointer_extensions(mut p: UndParser) -> Option<(str, str)> {
+    let left = ""
+    let right = ""
+    let seen: u8 = 0u8
+    while p.peek() is .Some(code) && (code == 0x45u8 || code == 0x46u8 || code == 0x49u8) {
+        let bit = 1u8 << (code - 0x45u8)
+        if (seen & bit) != 0u8 { return .None }
+        seen = seen | bit
+        p.pos += 1u64
+        if code == 0x45u8 {
+            if (p.flags & UNDNAME_NO_PTR64) != 0u32 { continue }
+            let kw = p.kw("__ptr64")
+            if !kw.is_empty() {
+                if !p.charge(kw.len() + 1u64) { return .None }
+                if !right.is_empty() { right.push(" ") }
+                right.push(kw)
+            }
+        } else if code == 0x49u8 {
+            let kw = p.kw("__restrict")
+            if !kw.is_empty() {
+                if !p.charge(kw.len() + 1u64) { return .None }
+                if !right.is_empty() { right.push(" ") }
+                right.push(kw)
+            }
+        } else {
+            left = p.kw("__unaligned")
+        }
+    }
+    .Some((move left, move right))
+}
+
+priv fn UndParser.member_class(mut p: UndParser) -> Option<str> {
+    let .Some(pair) = p.parse_qualified_name(NameContext.Class) else { return .None }
+    if pair.1 == SpecialKind.Normal { .Some(move pair.0) } else { .None }
+}
+
+priv fn UndParser.member_cv(mut p: UndParser) -> Option<(u8, Option<str>)> {
+    if p.peek() is .Some(code) && code >= 0x51u8 && code <= 0x54u8 {
+        p.pos += 1u64
+        let .Some(cls) = p.member_class() else { return .None }
+        return .Some((code - 0x51u8, .Some(move cls)))
+    }
+    let .Some(cv) = p.parse_cv_bits() else { return .None }
+    .Some((cv, .None))
+}
+
+priv fn UndParser.method_qualifier(mut p: UndParser, explicit_this: bool) -> Option<str> {
+    let .Some(ext) = p.pointer_extensions() else { return .None }
+    let unaligned = move ext.0
+    let right = move ext.1
+    let managed = p.starts_with2(CH_DOLLAR, 0x41u8)
+    if managed { p.pos += 2u64 }
+    let ref_s = if p.eat(0x47u8) { "&" } else if p.eat(0x48u8) { "&&" } else { "" }
+    let .Some(cv_bits) = p.parse_cv_bits() else { return .None }
+    let cv = format_cv(cv_bits)
+    if !p.charge(52u64) { return .None }
+    let ptr64_kw = p.kw("__ptr64")
+    if !explicit_this && !managed && ref_s.is_empty() && unaligned.is_empty()
+        && (right.is_empty() || right == ptr64_kw)
+    {
+        return .Some(if cv.is_empty() { "" } else { " $cv" })
+    }
+    let qual = cv.clone()
+    if !unaligned.is_empty() {
+        if !qual.is_empty() { qual.push(" ") }
+        qual.push(unaligned)
+    }
+    if !qual.is_empty() || !right.is_empty() { qual.push(" ") }
+    qual.push(right)
+    if !ref_s.is_empty() {
+        qual.push(ref_s)
+        qual.push(" ")
+    }
+    .Some(move qual)
+}
+
+priv fn UndParser.parse_calling_conv(mut p: UndParser) -> Option<str> {
+    let .Some(b) = p.bump() else { return .None }
+    match b {
+        0x41u8 | 0x42u8 => .Some("__cdecl")
+        0x43u8 | 0x44u8 => .Some("__pascal")
+        0x45u8 | 0x46u8 => .Some("__thiscall")
+        0x47u8 | 0x48u8 => .Some("__stdcall")
+        0x49u8 | 0x4Au8 => .Some("__fastcall")
+        0x51u8 | 0x52u8 => .Some("__vectorcall")
+        _ => .None
+    }
+}
+
+priv fn UndParser.function_type(mut p: UndParser) -> Option<TypeRepr> {
+    let .Some(conv) = p.parse_calling_conv() else { return .None }
+    let cc = p.kw(conv)
+    let .Some(ret) = p.parse_type(false) else { return .None }
+    let .Some(params) = p.parse_param_list(true) else { return .None }
+    let .Some(c1) = checked_add64(ret.len(), cc.len()) else { return .None }
+    let .Some(c2) = checked_add64(c1, params.len()) else { return .None }
+    let .Some(c3) = checked_add64(c2, 3u64) else { return .None }
+    if !p.charge(c3) { return .None }
+    .Some(TypeRepr.plain("$ret $cc($params)", 0u8))
+}
+
+priv fn UndParser.function_pointer(mut p: UndParser, cv: u8) -> Option<TypeRepr> {
+    let .Some(tag) = p.bump() else { return .None }
+    let cls = ""
+    let qual = ""
+    if tag == 0x38u8 {
+        let .Some(mc) = p.member_class() else { return .None }
+        let .Some(mq) = p.method_qualifier(true) else { return .None }
+        cls = move mc
+        qual = move mq
+    } else if tag != 0x36u8 {
+        return .None
+    }
+    let .Some(raw_cc) = p.parse_calling_conv() else { return .None }
+    let .Some(ret) = p.parse_type_with_cv(false, 0u8) else { return .None }
+    let .Some(params) = p.parse_param_list(false) else { return .None }
+    let cc = if (p.flags & UNDNAME_NO_ALLOCATION_LANGUAGE) == 0u32 { p.kw(raw_cc) } else { "" }
+    let ptr_cv = format_cv(cv)
+    let .Some(need) = checked_add64(ret.byte_len(), cc.len() + params.len() + ptr_cv.len() + cls.len() + qual.len() + 12u64) else { return .None }
+    if !p.charge(need) { return .None }
+    let prefix = move ret.prefix
+    if ret.suffix.is_empty() { prefix.push(" ") }
+    prefix.push("(")
+    if !cc.is_empty() {
+        prefix.push(cc)
+        prefix.push(" ")
+    }
+    if !cls.is_empty() {
+        prefix.push(cls)
+        prefix.push("::")
+    }
+    prefix.push("*")
+    if !ptr_cv.is_empty() {
+        if cls.is_empty() { prefix.push(" ") }
+        prefix.push(ptr_cv)
+    }
+    let suffix = ")($params)$qual${ret.suffix}"
+    .Some(TypeRepr { prefix: move prefix, suffix: move suffix, cv })
+}
+
+priv fn UndParser.indirection(mut p: UndParser, op_in: str, own_cv: u8, outer_cv: u8, in_args: bool) -> Option<TypeRepr> {
+    let .Some(ext) = p.pointer_extensions() else { return .None }
+    let unaligned = move ext.0
+    let right = move ext.1
+    let op = if p.starts_with2(CH_DOLLAR, 0x41u8) {
+        p.pos += 2u64
+        if op_in == "*" { "^" } else if op_in == "&" { "%" } else { return .None }
+    } else {
+        op_in.clone()
+    }
+    let .Some(mcv) = p.member_cv() else { return .None }
+    let pointee_cv = mcv.0
+    let has_cls = mcv.1.is_some()
+    if has_cls && op != "*" { return .None }
+    let cv = if has_cls && !in_args { outer_cv } else { own_cv | outer_cv }
+    let cls = mcv.1 ?? ""
+    if !p.charge(cls.len() + unaligned.len() + right.len() + 24u64) { return .None }
+    let decl = ""
+    if !unaligned.is_empty() {
+        decl.push(unaligned)
+        decl.push(" ")
+    }
+    if !cls.is_empty() {
+        decl.push(cls)
+        decl.push("::")
+    }
+    decl.push(op)
+    if !right.is_empty() {
+        decl.push(" ")
+        decl.push(right)
+    }
+    if cv != 0u8 {
+        decl.push(" ")
+        decl.push(format_cv(cv))
+    }
+    if p.eat(0x59u8) {
+        let .Some(t) = p.array_indirection(pointee_cv, decl) else { return .None }
+        t.cv = cv
+        return .Some(move t)
+    }
+    let .Some(target) = p.parse_type_with_cv(false, pointee_cv) else { return .None }
+    let .Some(need) = checked_add64(target.byte_len(), decl.len() + 1u64) else { return .None }
+    if !p.charge(need) { return .None }
+    if !decl.starts_with("*") || target.suffix.is_empty() || !target.prefix.ends_with("*") {
+        target.prefix.push(" ")
+    }
+    target.prefix.push(decl)
+    target.cv = cv
+    .Some(move target)
+}
+
+priv fn UndParser.parse_type(mut p: UndParser, record_backref: bool) -> Option<str> {
+    let .Some(t) = p.parse_type_with_cv(record_backref, 0u8) else { return .None }
+    .Some(t.render())
+}
+
+priv fn UndParser.parse_type_with_cv(mut p: UndParser, record_backref: bool, outer_cv: u8) -> Option<TypeRepr> {
+    if !p.enter() { return .None }
+    let res = p.parse_type_inner(record_backref, outer_cv)
+    p.leave()
+    move res
+}
+
+priv fn UndParser.wrap_plain_cv(mut p: UndParser, move base: str, outer_cv: u8) -> Option<TypeRepr> {
+    let cv = format_cv(outer_cv)
+    if cv.is_empty() { return .Some(TypeRepr.plain(move base, 0u8)) }
+    let .Some(need) = checked_add64(base.len(), cv.len() + 1u64) else { return .None }
+    if !p.charge(need) { return .None }
+    base.push(" ")
+    base.push(cv)
+    .Some(TypeRepr.plain(move base, outer_cv))
+}
+
+priv fn UndParser.parse_type_inner(mut p: UndParser, record_backref: bool, outer_cv: u8) -> Option<TypeRepr> {
+    if p.peek() is .Some(b) && b >= CH_ZERO && b <= CH_NINE {
+        p.pos += 1u64
+        let idx = (b - CH_ZERO).to_u64()
+        if idx >= p.types.len() { return .None }
+        let r = p.types[idx].duplicate()
+        let extra = format_cv(outer_cv & (r.cv ^ 0xFFu8))
+        let .Some(need) = checked_add64(r.byte_len(), extra.len() + 1u64) else { return .None }
+        if !p.charge(need) { return .None }
+        if !extra.is_empty() {
+            r.prefix.push(" ")
+            r.prefix.push(extra)
+        }
+        r.cv = r.cv | outer_cv
+        return .Some(move r)
+    }
+    let start_pos = p.pos
+    let .Some(b) = p.bump() else { return .None }
+    let ty_opt: Option<TypeRepr> = match b {
+        0x43u8 => p.wrap_plain_cv("signed char", outer_cv)
+        0x44u8 => p.wrap_plain_cv("char", outer_cv)
+        0x45u8 => p.wrap_plain_cv("unsigned char", outer_cv)
+        0x46u8 => p.wrap_plain_cv("short", outer_cv)
+        0x47u8 => p.wrap_plain_cv("unsigned short", outer_cv)
+        0x48u8 => p.wrap_plain_cv("int", outer_cv)
+        0x49u8 => p.wrap_plain_cv("unsigned int", outer_cv)
+        0x4Au8 => p.wrap_plain_cv("long", outer_cv)
+        0x4Bu8 => p.wrap_plain_cv("unsigned long", outer_cv)
+        0x4Du8 => p.wrap_plain_cv("float", outer_cv)
+        0x4Eu8 => p.wrap_plain_cv("double", outer_cv)
+        0x4Fu8 => p.wrap_plain_cv("long double", outer_cv)
+        0x58u8 => p.wrap_plain_cv("void", outer_cv)
+        0x5Au8 => .Some(TypeRepr.plain("...", 0u8))
+        CH_UNDERSCORE => {
+            let .Some(c) = p.bump() else { return .None }
+            let nm = match c {
+                0x44u8 => "__int8"
+                0x45u8 => "unsigned __int8"
+                0x46u8 => "__int16"
+                0x47u8 => "unsigned __int16"
+                0x48u8 => "__int32"
+                0x49u8 => "unsigned __int32"
+                0x4Au8 => "__int64"
+                0x4Bu8 => "unsigned __int64"
+                0x4Cu8 => "__int128"
+                0x4Du8 => "unsigned __int128"
+                0x4Eu8 => "bool"
+                0x51u8 => "char8_t"
+                0x53u8 => "char16_t"
+                0x55u8 => "char32_t"
+                0x57u8 => "wchar_t"
+                _ => return .None
+            }
+            p.wrap_plain_cv(nm, outer_cv)
+        }
+        0x56u8 | 0x55u8 | 0x54u8 | 0x57u8 => {
+            let tag = match b {
+                0x56u8 => "class "
+                0x55u8 => "struct "
+                0x54u8 => "union "
+                _ => {
+                    let _ = p.bump() ?? return .None
+                    "enum "
+                }
+            }
+            let .Some(qp) = p.parse_qualified_name(NameContext.Class) else { return .None }
+            let base = if (p.flags & UNDNAME_NO_ECSU) != 0u32 {
+                move qp.0
+            } else {
+                let .Some(need) = checked_add64(tag.len(), qp.0.len()) else { return .None }
+                if !p.charge(need) { return .None }
+                "$tag${qp.0}"
+            }
+            p.wrap_plain_cv(move base, outer_cv)
+        }
+        0x50u8 | 0x51u8 | 0x52u8 | 0x53u8 | 0x41u8 | 0x42u8 => {
+            let is_ref = b == 0x41u8 || b == 0x42u8
+            let own_cv = match b {
+                0x51u8 => CV_CONST
+                0x52u8 | 0x42u8 => CV_VOLATILE
+                0x53u8 => CV_CONST | CV_VOLATILE
+                _ => 0u8
+            }
+            let nxt = p.peek() ?? 0u8
+            if !is_ref && (nxt == 0x36u8 || nxt == 0x38u8) {
+                let cv = if !record_backref && nxt == 0x38u8 { outer_cv } else { own_cv | outer_cv }
+                p.function_pointer(cv)
+            } else {
+                p.indirection(if is_ref { "&" } else { "*" }, own_cv, outer_cv, record_backref)
+            }
+        }
+        CH_QMARK => {
+            let .Some(cv) = p.parse_cv_bits() else { return .None }
+            let .Some(inner) = p.parse_type_with_cv(false, cv | outer_cv) else { return .None }
+            if record_backref && inner.byte_len() > 0u64 && (p.pos - start_pos) > 1u64 {
+                if !p.push_type_ref(inner) { return .None }
+            }
+            return .Some(move inner)
+        }
+        CH_DOLLAR => {
+            if !p.eat(CH_DOLLAR) { return .None }
+            let .Some(c) = p.bump() else { return .None }
+            if c == 0x41u8 && outer_cv == 0u8 && p.eat(0x36u8) {
+                p.function_type()
+            } else if c == 0x42u8 {
+                let bounds: Option<str> = if p.eat(0x59u8) {
+                    let .Some(bd) = p.array_dimensions() else { return .None }
+                    .Some(move bd)
+                } else {
+                    .None
+                }
+                let .Some(el) = p.parse_type_with_cv(false, outer_cv) else { return .None }
+                if bounds is .Some(bd) {
+                    let .Some(need) = checked_add64(el.byte_len(), bd.len() + 1u64) else { return .None }
+                    if !p.charge(need) { return .None }
+                    el.prefix.push(" ")
+                    el.prefix.push(bd)
+                }
+                .Some(move el)
+            } else if c == 0x43u8 {
+                let .Some(cv) = p.parse_cv_bits() else { return .None }
+                p.parse_type_with_cv(false, cv | outer_cv)
+            } else if c == 0x51u8 {
+                p.indirection("&&", 0u8, 0u8, record_backref)
+            } else if c == 0x54u8 {
+                p.wrap_plain_cv("std::nullptr_t", outer_cv)
+            } else if c == 0x56u8 {
+                .Some(TypeRepr.plain("", 0u8))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let .Some(ty) = ty_opt else { return .None }
+    if record_backref && ty.byte_len() > 0u64 && (p.pos - start_pos) > 1u64 {
+        if !p.push_type_ref(ty) { return .None }
+    }
+    .Some(move ty)
+}
+
+priv fn UndParser.parse_param_list(mut p: UndParser, require_z: bool) -> Option<str> {
+    if p.peek() is .Some(b) && b == 0x58u8 {
+        p.pos += 1u64
+        if !p.eat(0x5Au8) && require_z { return .None }
+        return .Some("void")
+    }
+    let params: Vec<str> = Vec.new()
+    let closed = false
+    while p.peek() is .Some(b) {
+        if b == CH_AT {
+            p.pos += 1u64
+            closed = true
+            break
+        }
+        if b == 0x5Au8 {
+            p.pos += 1u64
+            params.push("...")
+            closed = true
+            break
+        }
+        let .Some(pt) = p.parse_type(true) else { return .None }
+        params.push(move pt)
+        if params.len() > 64u64 { return .None }
+    }
+    if !closed || (!p.eat(0x5Au8) && require_z) { return .None }
+    if params.is_empty() { return .Some("void") }
+    let total: u64 = 0u64
+    for i in 0u64..params.len() {
+        let .Some(t1) = checked_add64(total, params[i].len() + 1u64) else { return .None }
+        total = t1
+    }
+    if !p.charge(total) { return .None }
+    .Some(std.text.join(params, ","))
+}
+
+priv fn UndParser.thunk_adjustment(mut p: UndParser, sc: u8, mut name: str) -> Option<str> {
+    let access: u8 = 0u8
+    let kind = "adjustor"
+    let count: u64 = 1u64
+    if sc == 0x47u8 || sc == 0x48u8 {
+        access = 0u8
+    } else if sc == 0x4Fu8 || sc == 0x50u8 {
+        access = 1u8
+    } else if sc == 0x57u8 || sc == 0x58u8 {
+        access = 2u8
+    } else if sc == CH_DOLLAR {
+        let ext = p.eat(0x52u8)
+        let .Some(c) = p.bump() else { return .None }
+        access = match c {
+            0x30u8 | 0x31u8 => 0u8
+            0x32u8 | 0x33u8 => 1u8
+            0x34u8 | 0x35u8 => 2u8
+            _ => return .None
+        }
+        kind = if ext { "vtordispex" } else { "vtordisp" }
+        count = if ext { 4u64 } else { 2u64 }
+    } else {
+        return .None
+    }
+    let .Some(need) = checked_add64(name.len(), 64u64) else { return .None }
+    if !p.charge(need) { return .None }
+    name.push("`")
+    name.push(kind)
+    name.push("{")
+    for idx in 0u64..count {
+        if idx != 0u64 { name.push(",") }
+        let .Some(dn) = p.diagnostic_number() else { return .None }
+        name.push(dn)
+    }
+    name.push("}' ")
+    match access {
+        0u8 => .Some("[thunk]:private: ")
+        1u8 => .Some("[thunk]:protected: ")
+        _ => .Some("[thunk]:public: ")
+    }
+}
+
+priv fn UndParser.parse_symbol_or_raw(mut p: UndParser) -> Option<str> {
+    if !p.eat(CH_QMARK) { return .None }
+    if p.eat(CH_DOLLAR) {
+        let .Some(tp) = p.parse_template_name(NameContext.Standalone) else { return .None }
+        return .Some(move tp.0)
+    }
+    let op_tpl = p.starts_with3(CH_QMARK, CH_DOLLAR, CH_QMARK)
+    let .Some(qp) = p.parse_qualified_name(NameContext.Symbol) else { return .None }
+    let qname = move qp.0
+    let kind = qp.1
+    let name_only = (p.flags & UNDNAME_NAME_ONLY) != 0u32
+    if name_only && p.depth == 0u64 && kind != SpecialKind.Conversion {
+        return .Some(move qname)
+    }
+    let .Some(sc) = p.bump() else {
+        return if kind == SpecialKind.Conversion { .None } else { .Some(move qname) }
+    }
+    if sc >= CH_ZERO && sc <= 0x35u8 {
+        let access = match sc {
+            0x30u8 => "private: "
+            0x31u8 => "protected: "
+            0x32u8 => "public: "
+            _ => ""
+        }
+        let is_static = sc <= 0x32u8
+        let .Some(ty) = p.parse_type_with_cv(false, 0u8) else { return .None }
+        let .Some(ext) = p.pointer_extensions() else { return .None }
+        let mcv: (u8, Option<str>) = if p.peek().is_some() {
+            let .Some(m) = p.member_cv() else { return .None }
+            move m
+        } else {
+            (0u8, .None)
+        }
+        if name_only { return .Some(move qname) }
+        let cv = format_cv(mcv.0 & (ty.cv ^ 0xFFu8))
+        if mcv.1.is_some() {
+            if !ext.0.is_empty() {
+                if !cv.is_empty() { cv.push(" ") }
+                cv.push(ext.0)
+            }
+            if !ext.1.is_empty() {
+                if !cv.is_empty() { cv.push(" ") }
+                cv.push(ext.1)
+            }
+        }
+        let .Some(need) = checked_add64(ty.byte_len(), access.len() + cv.len() + qname.len() + 10u64) else { return .None }
+        if !p.charge(need) { return .None }
+        let out = ""
+        if (p.flags & UNDNAME_NO_ACCESS_SPECIFIERS) == 0u32 && !access.is_empty() { out.push(access) }
+        if (p.flags & UNDNAME_NO_MEMBER_TYPE) == 0u32 && is_static { out.push("static ") }
+        out.push(ty.prefix)
+        if !cv.is_empty() {
+            out.push(" ")
+            out.push(cv)
+        }
+        out.push(" ")
+        out.push(qname)
+        out.push(ty.suffix)
+        return .Some(move out)
+    }
+    if sc == 0x36u8 || sc == 0x37u8 {
+        let .Some(cv_bits) = p.parse_cv_bits() else { return .None }
+        let cv = format_cv(cv_bits)
+        if p.peek() is .Some(ch) && ch != CH_AT {
+            let .Some(cls) = p.member_class() else { return .None }
+            if !name_only {
+                let .Some(need) = checked_add64(qname.len(), cls.len() + 8u64) else { return .None }
+                if !p.charge(need) { return .None }
+                qname.push("{for `")
+                qname.push(cls)
+                qname.push("'}")
+            }
+        }
+        if name_only || cv.is_empty() { return .Some(move qname) }
+        let .Some(need) = checked_add64(cv.len(), qname.len() + 1u64) else { return .None }
+        if !p.charge(need) { return .None }
+        return .Some("$cv $qname")
+    }
+    if sc == CH_DOLLAR && p.eat(0x42u8) {
+        let .Some(slot) = p.diagnostic_number() else { return .None }
+        if !p.eat(0x41u8) { return .None }
+        let .Some(conv) = p.parse_calling_conv() else { return .None }
+        let cc = p.kw(conv)
+        let .Some(need) = checked_add64(qname.len(), 64u64) else { return .None }
+        if !p.charge(need) { return .None }
+        let out = ""
+        if !name_only && (p.flags & UNDNAME_NO_ACCESS_SPECIFIERS) == 0u32 { out.push("[thunk]: ") }
+        if !name_only && (p.flags & UNDNAME_NO_ALLOCATION_LANGUAGE) == 0u32 && !cc.is_empty() {
+            out.push(cc)
+            out.push(" ")
+        }
+        out.push(qname)
+        out.push("{")
+        out.push(slot)
+        out.push(",{flat}}' }'")
+        return .Some(move out)
+    }
+    let is_thunk = sc == 0x47u8 || sc == 0x48u8 || sc == 0x4Fu8 || sc == 0x50u8
+        || sc == 0x57u8 || sc == 0x58u8 || sc == CH_DOLLAR
+    let access = ""
+    let is_static = false
+    let is_virtual = false
+    let is_member = false
+    if is_thunk {
+        let .Some(ta) = p.thunk_adjustment(sc, mut qname) else { return .None }
+        access = move ta
+        is_virtual = true
+        is_member = true
+    } else {
+        match sc {
+            0x41u8 | 0x42u8 => {
+                access = "private: "
+                is_member = true
+            }
+            0x43u8 | 0x44u8 => {
+                access = "private: "
+                is_static = true
+                is_member = true
+            }
+            0x45u8 | 0x46u8 => {
+                access = "private: "
+                is_virtual = true
+                is_member = true
+            }
+            0x49u8 | 0x4Au8 => {
+                access = "protected: "
+                is_member = true
+            }
+            0x4Bu8 | 0x4Cu8 => {
+                access = "protected: "
+                is_static = true
+                is_member = true
+            }
+            0x4Du8 | 0x4Eu8 => {
+                access = "protected: "
+                is_virtual = true
+                is_member = true
+            }
+            0x51u8 | 0x52u8 => {
+                access = "public: "
+                is_member = true
+            }
+            0x53u8 | 0x54u8 => {
+                access = "public: "
+                is_static = true
+                is_member = true
+            }
+            0x55u8 | 0x56u8 => {
+                access = "public: "
+                is_virtual = true
+                is_member = true
+            }
+            0x59u8 | 0x5Au8 => {}
+            _ => return .Some(move qname)
+        }
+    }
+    let this_qual = if is_member && !is_static {
+        let explicit = op_tpl || is_thunk || kind == SpecialKind.VbaseDestructor
+        let .Some(mq) = p.method_qualifier(explicit) else { return .None }
+        move mq
+    } else {
+        ""
+    }
+    let .Some(cc) = p.parse_calling_conv() else { return .None }
+    let ret: Option<TypeRepr> = if kind == SpecialKind.CtorOrDtor {
+        let _ = p.eat(CH_AT)
+        .None
+    } else {
+        let .Some(rt) = p.parse_type_with_cv(false, 0u8) else { return .None }
+        .Some(move rt)
+    }
+    if kind == SpecialKind.Conversion {
+        let .Some(rt) = ret else { return .None }
+        let target = rt.render()
+        let .Some(need) = checked_add64(qname.len(), target.len()) else { return .None }
+        if !p.charge(need) || !qname.ends_with("{conv}") { return .None }
+        let head = qname[0u64..(qname.len() - 6u64)].clone()
+        head.push(target)
+        qname = move head
+        if name_only && p.depth == 0u64 { return .Some(move qname) }
+        ret = .Some(move rt)
+    }
+    let .Some(params) = p.parse_param_list(false) else { return .None }
+    if name_only { return .Some(move qname) }
+    let ret_len = if ret is .Some(rt) { rt.byte_len() } else { 0u64 }
+    let .Some(need) = checked_add64(qname.len() + params.len(), ret_len + 64u64) else { return .None }
+    if !p.charge(need) { return .None }
+    let out = ""
+    if (p.flags & UNDNAME_NO_ACCESS_SPECIFIERS) == 0u32 && !access.is_empty() { out.push(access) }
+    if (p.flags & UNDNAME_NO_MEMBER_TYPE) == 0u32 {
+        if is_static { out.push("static ") }
+        if is_virtual { out.push("virtual ") }
+    }
+    let ret_suffix = ""
+    if (p.flags & UNDNAME_NO_FUNCTION_RETURNS) == 0u32
+        && !(op_tpl && kind == SpecialKind.Conversion)
+    {
+        if ret is .Some(rt) {
+            out.push(rt.prefix)
+            out.push(" ")
+            ret_suffix = rt.suffix.clone()
+        }
+    }
+    if (p.flags & UNDNAME_NO_ALLOCATION_LANGUAGE) == 0u32 {
+        let k = p.kw(cc)
+        if !k.is_empty() {
+            out.push(k)
+            out.push(" ")
+        }
+    }
+    out.push(qname)
+    out.push("(")
+    out.push(params)
+    out.push(")")
+    if (p.flags & UNDNAME_NO_THISTYPE) == 0u32 { out.push(this_qual) }
+    out.push(ret_suffix)
+    .Some(move out)
+}
+
+priv fn parse_type_only(move bytes: Vec<u8>, flags: u32) -> Option<str> {
+    let p = UndParser.new(move bytes, flags)
+    let .Some(ty) = p.parse_type(false) else { return .None }
+    if p.pos == p.src.len() { .Some(move ty) } else { .None }
+}
+
+/// Demangle an MSVC decorated symbol or RTTI `TypeDescriptor` name.
+/// Returns `input` unchanged if unrecognized.
+pub fn demangle_msvc(input: str, flags_in: u32) -> str {
+    if input.is_empty() { return "" }
+    let flags = if (flags_in & UNDNAME_NAME_ONLY) != 0u32 {
+        flags_in | UNDNAME_NO_ECSU
+    } else {
+        flags_in
+    }
+    let parsed: Option<str> = if input.byte(0u64) == CH_DOT {
+        let raw = std.bytes.of_str(input)
+        parse_type_only(raw.slice(1u64, raw.len()), flags)
+    } else if (flags & UNDNAME_TYPE_ONLY) != 0u32 {
+        let t1 = parse_type_only(std.bytes.of_str(input), flags)
+        if t1.is_some() {
+            move t1
+        } else if input.byte(0u64) == CH_QMARK {
+            let p = UndParser.new(std.bytes.of_str(input), flags)
+            p.parse_symbol_or_raw()
+        } else {
+            .None
+        }
+    } else if input.byte(0u64) == CH_QMARK {
+        let p = UndParser.new(std.bytes.of_str(input), flags)
+        p.parse_symbol_or_raw()
+    } else {
+        .None
+    }
+    let out = parsed ?? input.clone()
+    if out.len() > UND_MAX_OUT {
+        let end = out.floor_char_boundary(UND_MAX_OUT)
+        return out[0u64..end].clone()
+    }
+    move out
+}
+
+priv fn undname_impl(
+    out_va: u64,
+    name_va: u64,
+    max_len: i32,
+    p_alloc: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let allocate = out_va == 0u64 || max_len == 0i32
+    if !allocate && max_len < 0i32 { return 0u64 }
+    let .Some(raw) = read_cstr_bytes_bounded(name_va, MAX_STR_SCAN) else { return 0u64 }
+    let bytes = match try std.text.from_utf8_slice(raw.view_of()) {
+        .Ok(text) => std.bytes.of_str(demangle_msvc(text, flags))
+        .Err(_) => move raw
+    }
+    let cap = if allocate {
+        UND_MAX_OUT
+    } else {
+        std.num.min((max_len - 1i32).cast_unsigned().to_u64(), UND_MAX_OUT)
+    }
+    if bytes.len() > cap { bytes.truncate(cap) }
+    bytes.push(0u8)
+    let dst = if !allocate {
+        out_va
+    } else {
+        if p_alloc == 0u64 || !x86_eh.GuestDispatch.is_executable_guest(p_alloc) {
+            return 0u64
+        }
+        match try x86_eh.GuestDispatch.call_guest4(p_alloc, bytes.len(), 0u64, 0u64, 0u64) {
+            .Ok(va) => va
+            .Err(_) => return 0u64
+        }
+    }
+    if dst == 0u64 || !wr_bytes(dst, bytes.view_of()) { return 0u64 }
+    dst
+}
+
+pub fn ucrt_undname(
+    out_va: u64,
+    name_va: u64,
+    max_len: i32,
+    p_alloc: u64,
+    flags: u16,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    undname_impl(out_va, name_va, max_len, p_alloc, flags.to_u32())
+}
+
+pub fn ucrt_undname_ex(
+    out_va: u64,
+    name_va: u64,
+    max_len: i32,
+    p_alloc: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    undname_impl(out_va, name_va, max_len, p_alloc, flags)
+}
