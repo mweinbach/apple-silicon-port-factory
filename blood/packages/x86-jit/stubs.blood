@@ -1126,14 +1126,13 @@ priv fn emit_pinned_reload_xmm_body(mut a: a64_encode.Asm) {
 /// Clobbers only `x7`, `x17`, and `x8` bit 1; preserves `x0..x6`, `x9..x16`, `v0..v31`, and `NZCV`.
 priv fn emit_pinned_clear_ymm_hi_body(mut a: a64_encode.Asm) {
     a.ldr(16u32, 17u32, PINNED_CPU_REG, O_YMM_DIRTY)
-    let all_clean = a.cbz(false, 17u32)
     a.logic_rr(false, 0u32, 7u32, 7u32, 17u32, 0u32, 0u32) // w7 = todo = mask & ymm_dirty
-    let nothing = a.cbz(false, 7u32)
     a.bic_rr(false, 17u32, 17u32, 7u32) // w17 = remaining
-    a.str(16u32, 17u32, PINNED_CPU_REG, O_YMM_DIRTY)
     let keep_bit = a.cbnz(false, 17u32)
     stub_logic_imm64(mut a, 0u32, PINNED_BUDGET_REG, PINNED_BUDGET_REG, std.u64.MAX ^ XBUD_FLAG_YMM_DIRTY)
     a.bind(keep_bit)
+    let nothing = a.cbz(false, 7u32)
+    a.str(16u32, 17u32, PINNED_CPU_REG, O_YMM_DIRTY)
     let lp = a.pos()
     a.rbit(false, 17u32, 7u32)
     a.clz(false, 17u32, 17u32) // w17 = lowest set bit index (0..15), zero-extended
@@ -1143,11 +1142,7 @@ priv fn emit_pinned_clear_ymm_hi_body(mut a: a64_encode.Asm) {
     a.logic_rr(false, 0u32, 7u32, 7u32, 17u32, 0u32, 0u32)
     let back = a.cbnz(false, 7u32)
     a.patch(back, lp)
-    let done = a.b()
-    a.bind(all_clean)
-    stub_logic_imm64(mut a, 0u32, PINNED_BUDGET_REG, PINNED_BUDGET_REG, std.u64.MAX ^ XBUD_FLAG_YMM_DIRTY)
     a.bind(nothing)
-    a.bind(done)
 }
 
 /// Emit the shared pinned exit body (`x0` = return value, `w6` = `BlockExitReason` 0..=6).
@@ -1155,11 +1150,7 @@ priv fn emit_pinned_clear_ymm_hi_body(mut a: a64_encode.Asm) {
 /// spills `HG[0..16]`, lazily spills `v16..v31` iff `XBUD` bit 2 is clear, writes signed
 /// `x8 >> 3` to `OFF_BUDGET` and `x6` to `OFF_TARGET`, restores the 96-byte frame, and returns `x0`.
 /// Returns the word offset of `exit_restore` (for `stub_enter` null-target error exit).
-priv fn emit_pinned_exit_body(mut a: a64_encode.Asm) -> u64 {
-    a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 6u32, BlockExitReason.Bailout.to_u64().to_u32(), .Lsl0)
-    let skip_rip = a.bcond(a64_encode.EQ)
-    a.str(64u32, 0u32, PINNED_CPU_REG, O_RIP)
-    a.bind(skip_rip)
+priv fn emit_pinned_exit_body_after_rip(mut a: a64_encode.Asm) -> u64 {
     for i in 0u64..8u64 {
         let r0 = PINNED_GPR_MAP[i * 2u64]
         let r1 = PINNED_GPR_MAP[i * 2u64 + 1u64]
@@ -1183,6 +1174,14 @@ priv fn emit_pinned_exit_body(mut a: a64_encode.Asm) -> u64 {
     a.ldp_post(29u32, 30u32, R_SP, 96i32)
     a.ret()
     restore
+}
+
+priv fn emit_pinned_exit_body(mut a: a64_encode.Asm) -> u64 {
+    a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 6u32, BlockExitReason.Bailout.to_u64().to_u32(), .Lsl0)
+    let skip_rip = a.bcond(a64_encode.EQ)
+    a.str(64u32, 0u32, PINNED_CPU_REG, O_RIP)
+    a.bind(skip_rip)
+    emit_pinned_exit_body_after_rip(mut a)
 }
 
 /// Emit the 9-instruction pinned shadow RAS ring push of `(reg_rip, reg_host)`.
@@ -1233,11 +1232,27 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.bind(enter_go)
     a.br(16u32)
 
-    // 2. `stub_budget_exit` (`w6 = Fallthrough = 0`) falling into `stub_exit`.
+    // 2. `stub_budget_exit` (`w6 = Fallthrough = 0`) skips the 0-debit clamp so backedge
+    //    exhaustion still reports 0 executed insns. `stub_exit` clamps a 0-debit normal
+    //    exit (when `budget_no_fwd_dec` skipped forward-block debits and `clamped > 0`)
+    //    to 1 executed instruction so callers do not mistake it for a 0-step bailout.
     let budget_exit_pos = a.pos()
     a.movz(false, 6u32, BlockExitReason.Fallthrough.to_u64().to_u32(), 0u32)
+    let exit_raw_j = a.b()
     let exit_pos = a.pos()
-    let restore_pos = emit_pinned_exit_body(mut a)
+    a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 6u32, BlockExitReason.Bailout.to_u64().to_u32(), .Lsl0)
+    let exit_bail_j = a.bcond(a64_encode.EQ)
+    a.ldr(64u32, 17u32, PINNED_CPU_REG, O_BUDGET)
+    let exit_z_j = a.cbz(true, 17u32)
+    a.logic_rr(true, 2u32, 16u32, 17u32, PINNED_BUDGET_REG, 2u32, 3u32) // eor x16, x17, x8, asr #3
+    let exit_dec_j = a.cbnz(true, 16u32)
+    a.addsub_ri(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, 8u32, .Lsl0)
+    a.bind(exit_raw_j)
+    a.bind(exit_z_j)
+    a.bind(exit_dec_j)
+    a.str(64u32, 0u32, PINNED_CPU_REG, O_RIP)
+    a.bind(exit_bail_j)
+    let restore_pos = emit_pinned_exit_body_after_rip(mut a)
 
     a.bind(enter_null)
     a.movn(true, 0u32, 0u32, 0u32) // EXIT_BAILOUT
@@ -1413,6 +1428,11 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     a.addsub_ri(.W64, .Sub, .Yes, R_ZR, PINNED_BUDGET_REG, 7u32, .Lsl0)
     let exit_bud = a.bcond(a64_encode.LE)
     a.patch(exit_bud, exit_pos)
+    // Debit 1 instruction when `budget_no_fwd_dec` set `(w1[0] ^ w1[31]) == 1`.
+    a.logic_rr(false, 2u32, 17u32, 1u32, 1u32, 1u32, 31u32)
+    let skip_lt_dec = a.tbz(17u32, 0u32)
+    a.addsub_ri(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, 8u32, .Lsl0)
+    a.bind(skip_lt_dec)
     let ret_adr = a.adr(16u32)
     let call_probe = a.b()
     a.patch(call_probe, probe_pos)
@@ -1436,42 +1456,32 @@ pub fn emit_pinned_stub_bank_into(mut a: a64_encode.Asm) -> StubBankOffsets {
     let ras_no_ring = a.cbz(true, 4u32)
     a.patch(ras_no_ring, lookup_tail)
 
-    // Depth 1 (`x5`).
+    // Depth 1..3 (`x5`, `(x5 - 1) & 4095`, `(x5 - 2) & 4095`).
+    a.movz(false, 16u32, 3u32, 0u32)
+    let ras_lp = a.pos()
     a.addsub_rr(.W64, .Add, .No, 17u32, 4u32, 5u32, 4u32)
     a.ldp_x(2u32, 3u32, 17u32, 0i32)
     a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 2u32, 0u32, 0u32)
-    let ras_ne0 = a.bcond(a64_encode.NE)
+    let ras_ne = a.bcond(a64_encode.NE)
     let ras_hit0 = a.cbnz(true, 3u32)
-
-    // Depth 2 (`x16 = (x5 - 1) & 4095`).
-    a.bind(ras_ne0)
-    a.addsub_ri(.W64, .Sub, .No, 16u32, 5u32, 1u32, .Lsl0)
-    stub_and_imm64(mut a, 16u32, 16u32, STUB_RAS_MASK)
-    a.addsub_rr(.W64, .Add, .No, 17u32, 4u32, 16u32, 4u32)
-    a.ldp_x(2u32, 3u32, 17u32, 0i32)
-    a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 2u32, 0u32, 0u32)
-    let ras_ne1 = a.bcond(a64_encode.NE)
-    let ras_hit1 = a.cbnz(true, 3u32)
-
-    // Depth 3 (`x16 = (x16 - 1) & 4095`).
-    a.bind(ras_ne1)
-    a.addsub_ri(.W64, .Sub, .No, 16u32, 16u32, 1u32, .Lsl0)
-    stub_and_imm64(mut a, 16u32, 16u32, STUB_RAS_MASK)
-    a.addsub_rr(.W64, .Add, .No, 17u32, 4u32, 16u32, 4u32)
-    a.ldp_x(2u32, 3u32, 17u32, 0i32)
-    a.addsub_rr(.W64, .Sub, .Yes, R_ZR, 2u32, 0u32, 0u32)
-    let ras_miss_j = a.bcond(a64_encode.NE)
+    a.bind(ras_ne)
+    a.addsub_ri(.W32, .Sub, .Yes, 16u32, 16u32, 1u32, .Lsl0)
+    let ras_miss_j = a.bcond(a64_encode.EQ)
     a.patch(ras_miss_j, lookup_tail)
-    let ras_miss_z = a.cbz(true, 3u32)
-    a.patch(ras_miss_z, lookup_tail)
-
-    a.bind(ras_hit1)
-    a.mov_rr(true, 5u32, 16u32)
+    a.addsub_ri(.W64, .Sub, .No, 5u32, 5u32, 1u32, .Lsl0)
+    stub_and_imm64(mut a, 5u32, 5u32, STUB_RAS_MASK)
+    let ras_back = a.b()
+    a.patch(ras_back, ras_lp)
 
     a.bind(ras_hit0)
     a.addsub_ri(.W64, .Sub, .No, 5u32, 5u32, 1u32, .Lsl0)
     stub_and_imm64(mut a, 5u32, 5u32, STUB_RAS_MASK)
     a.str(64u32, 5u32, 7u32, STUB_CTX_OFF_RAS_IDX.to_u32())
+    // Debit 1 instruction when `budget_no_fwd_dec` set `(w1[0] ^ w1[31]) == 1`.
+    a.logic_rr(false, 2u32, 17u32, 1u32, 1u32, 1u32, 31u32)
+    let skip_ras_dec = a.tbz(17u32, 0u32)
+    a.addsub_ri(.W64, .Sub, .No, PINNED_BUDGET_REG, PINNED_BUDGET_REG, 8u32, .Lsl0)
+    a.bind(skip_ras_dec)
     a.br(3u32)
 
     let total = a.pos() - start

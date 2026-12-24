@@ -159,7 +159,7 @@ priv fn try_lower_fused_zero_jcc(
     emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
     em.a.bind(taken_br)
     record_direct_cond_link(mut em, taken_br, target)
-    emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+    emit_static_exit_inline(mut em, target, .CondBranch, .CondTaken)
     em.flags = FlagState { src: .None, host: 0u8, mem: 0u8 }
     .Some(.Terminated { exit_reason: .CondBranch, next_rip: fall, branch_target: target })
 }
@@ -196,14 +196,14 @@ priv fn lower_jcc(
             emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
             em.a.bind(taken_br)
             record_direct_cond_link(mut em, taken_br, target)
-            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+            emit_static_exit_inline(mut em, target, .CondBranch, .CondTaken)
         }
         .Reg { reg, inv } => {
             let taken_br = if inv { em.a.cbz(false, reg) } else { em.a.cbnz(false, reg) }
             emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
             em.a.bind(taken_br)
             record_direct_cond_link(mut em, taken_br, target)
-            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+            emit_static_exit_inline(mut em, target, .CondBranch, .CondTaken)
         }
     }
     .Terminated { exit_reason: .CondBranch, next_rip: fall, branch_target: target }
@@ -291,6 +291,9 @@ priv fn lower_call(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) ->
                 emit_push_return_rip(mut em, ret_rip)
             }
             emit_sub_budget(mut em, total)
+            if em.opts.pin_regs && em.opts.budget_no_fwd_dec && !em.budget_debited_at_entry {
+                em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, -(total.to_i64() * 8i64))
+            }
             if em.opts.pin_regs {
                 em.a.addsub_ri(.W64, .Sub, .Yes, R_ZR, PINNED_BUDGET_REG, 7u32, .Lsl0)
                 let bud_out = em.a.bcond(a64_encode.LE)
@@ -382,6 +385,10 @@ priv fn lower_ret(mut em: Emitter, ins: x86_ir.DecodedInsn, done_count: u32) -> 
     if em.stub_opts.mode != .None {
         flush_and_clobber_nzcv(mut em, em.cur_live_out)
         emit_sub_budget(mut em, total)
+        if !em.stub_opts.enable_ras && em.opts.pin_regs && em.opts.budget_no_fwd_dec && !em.budget_debited_at_entry {
+            // `stub_lookup_ret` overwrites `w1 = STUB_NO_IC_SITE`, clearing the bit-0 tag.
+            em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, -(total.to_i64() * 8i64))
+        }
         emit_load_ic_site_off(mut em, ins.ip)
         let kind: StubKind = if em.stub_opts.enable_ras { .RetRas } else { .LookupRet }
         emit_stub_exit(mut em, kind, .Ret)
@@ -433,7 +440,7 @@ priv fn lower_jcxz(
     emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
     em.a.bind(taken_br)
     record_direct_cond_link(mut em, taken_br, target)
-    emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+    emit_static_exit_inline(mut em, target, .CondBranch, .CondTaken)
     .Terminated { exit_reason: .CondBranch, next_rip: fall, branch_target: target }
 }
 
@@ -489,7 +496,7 @@ priv fn lower_loop(
             emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
             em.a.bind(taken_br)
             record_direct_cond_link(mut em, taken_br, target)
-            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+            emit_static_exit_inline(mut em, target, .CondBranch, .CondTaken)
         }
         .Host(a64_cc) => {
             let zero_fall = em.a.cbz(is_64, cnt_r)
@@ -498,7 +505,7 @@ priv fn lower_loop(
             emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
             em.a.bind(taken_br)
             record_direct_cond_link(mut em, taken_br, target)
-            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+            emit_static_exit_inline(mut em, target, .CondBranch, .CondTaken)
         }
         .Reg { reg, inv } => {
             let zero_fall = em.a.cbz(is_64, cnt_r)
@@ -507,7 +514,7 @@ priv fn lower_loop(
             emit_static_exit(mut em, fall, .Fallthrough, .CondFallthrough)
             em.a.bind(taken_br)
             record_direct_cond_link(mut em, taken_br, target)
-            emit_static_exit(mut em, target, .CondBranch, .CondTaken)
+            emit_static_exit_inline(mut em, target, .CondBranch, .CondTaken)
         }
     }
     .Terminated { exit_reason: .CondBranch, next_rip: fall, branch_target: target }

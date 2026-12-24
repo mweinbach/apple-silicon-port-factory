@@ -1220,12 +1220,22 @@ priv fn trace_baseline_block_pc_with_words(
     loop {
         let cur_slice = insns[0u64..slice_len]
         let entry_rip = cur_slice[0u64].ip
-        let live = compute_block_liveness(cur_slice, opts, exit_mask)
+        let (uses_xmm, has_backedge, hoist_zmm) = if opts.pin_regs {
+            prescan_pinned_block_opts(cur_slice, opts)
+        } else {
+            (false, false, false)
+        }
+        let live = compute_block_liveness_opts(
+            cur_slice,
+            opts,
+            exit_mask,
+            hoist_zmm,
+            opts.pin_regs && opts.budget_light,
+        )
         let em = emitter_new(entry_rip, opts)
         em.stub_opts = eff_stub
         if opts.pin_regs {
-            let (uses_xmm, has_backedge) = prescan_pinned_block(cur_slice, opts.max_insns)
-            emit_pinned_prologue(mut em, uses_xmm, !opts.budget_light || has_backedge)
+            emit_pinned_prologue_with_zmm(mut em, uses_xmm, !opts.budget_light || has_backedge, hoist_zmm)
         } else {
             emit_prologue(mut em)
         }
@@ -1275,6 +1285,28 @@ priv fn trace_baseline_block_pc_with_words(
                 }
             }
 
+            if count == 0u32 || ins.ip == expected_rip {
+                let p_start_w = em.a.pos()
+                let p_fs_before = em.flags
+                if try_lower_paired_stack_ops(
+                    mut em,
+                    cur_slice,
+                    live.view_of(),
+                    i,
+                    opts.max_insns - count,
+                    std.u32.MAX - guest_bytes,
+                ) is .Some((p_cnt, p_bytes, p_nxt)) {
+                    pc_trace_push(mut log, p_start_w, em.a.pos(), ins.ip, count, p_fs_before)
+                    last_insn_rip = cur_slice[i + p_cnt.to_u64() - 1u64].ip
+                    count += p_cnt
+                    guest_bytes += p_bytes
+                    expected_rip = p_nxt
+                    i += p_cnt.to_u64()
+                    continue
+                }
+            }
+
+            em.cur_live_in = live[i]
             em.cur_live_out = live[i + 1u64]
             let start_w = em.a.pos()
             let fs_before = em.flags

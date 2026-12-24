@@ -207,6 +207,7 @@ priv fn shift_imm_is_nonzero(ins: x86_ir.DecodedInsn, cnt_op_idx: u8, bits: u32)
 priv fn insn_flag_effects(
     ins: x86_ir.DecodedInsn,
     opts: JitOptions,
+    ignore_deopt_bail: bool,
     mut mxcsr_checked: bool,
     mut mxcsr_no_daz_checked: bool,
     mut zmm_checked: bool,
@@ -250,7 +251,7 @@ priv fn insn_flag_effects(
         if ins.mnemonic == .Kmovw {
             return (F_ALL, 0u8, false)
         }
-        let zmm_r: u8 = if !zmm_checked && vex_writes_vec_reg(ins) && vex_op_enabled(ins, opts) {
+        let zmm_r: u8 = if !ignore_deopt_bail && !zmm_checked && vex_writes_vec_reg(ins) && vex_op_enabled(ins, opts) {
             zmm_checked = true
             F_ALL
         } else {
@@ -316,7 +317,7 @@ priv fn insn_flag_effects(
                 if opts_has_pmull(opts) { (0u8, 0u8, false) } else { (F_ALL, 0u8, true) }
             }
             .Vmovaps | .Vmovapd | .Vmovdqa | .Vmovntdq | .Vmovntdqa | .Vmovntpd | .Vmovntps => {
-                (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false)
+                (if !ignore_deopt_bail && insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false)
             }
             .Andn | .Blsi | .Blsmsk | .Blsr | .Bzhi => {
                 // Match `x86_avx/bmi.blood`: updates `SF/ZF/CF/OF` only, preserving `PF`.
@@ -334,7 +335,7 @@ priv fn insn_flag_effects(
                 }
             }
             .Vcvtsi2ss | .Vcvtsi2sd => {
-                if opts.hw_fpcr || mxcsr_checked { (0u8, 0u8, false) } else { (F_ALL, 0u8, false) }
+                if ignore_deopt_bail || opts.hw_fpcr || mxcsr_checked { (0u8, 0u8, false) } else { (F_ALL, 0u8, false) }
             }
             .Vaddss | .Vsubss | .Vmulss | .Vdivss | .Vsqrtss
             | .Vaddsd | .Vsubsd | .Vmulsd | .Vdivsd | .Vsqrtsd
@@ -369,19 +370,19 @@ priv fn insn_flag_effects(
             | .Vcmpps | .Vcmppd | .Vcmpss | .Vcmpsd
             | .Vaddsubps | .Vaddsubpd | .Vhaddps | .Vhaddpd | .Vhsubps | .Vhsubpd
             | .Vdpps | .Vdppd | .Vrcpps | .Vrcpss => {
-                let r = if !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
+                let r = if !ignore_deopt_bail && !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 (r, 0u8, false)
             }
             .Vrsqrtps | .Vrsqrtss => {
-                let r = if opts.hw_fpcr || !mxcsr_checked { F_ALL } else { 0u8 }
+                let r = if !ignore_deopt_bail && (opts.hw_fpcr || !mxcsr_checked) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 (r, 0u8, false)
             }
             .Vminps | .Vmaxps | .Vminpd | .Vmaxpd | .Vminss | .Vmaxss | .Vminsd | .Vmaxsd => {
                 let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
                 let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
-                let r = if need_def || need_daz { F_ALL } else { 0u8 }
+                let r = if !ignore_deopt_bail && (need_def || need_daz) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 if opts.hw_fpcr {
                     mxcsr_no_daz_checked = true
@@ -391,7 +392,7 @@ priv fn insn_flag_effects(
             .Vcvtps2ph => (F_ALL, 0u8, false)
             .Vucomiss | .Vcomiss | .Vucomisd | .Vcomisd => {
                 if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && x86_interp.xmm16_index(ins.op(0u8).reg).is_some() && validate_xmm_or_mem(ins, 1u8).is_none() {
-                    let r = if !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
+                    let r = if !ignore_deopt_bail && !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
                     mxcsr_checked = true
                     (r, F_ALL, false)
                 } else {
@@ -429,7 +430,7 @@ priv fn insn_flag_effects(
             let is_mem = ins.op(0u8).kind == .Mem || ins.op(1u8).kind == .Mem
             if is_mem {
                 let reg_op = if ins.op(0u8).kind == .Reg { ins.op(0u8).reg } else { ins.op(1u8).reg }
-                let r = if reg_op.is_gpr() && reg_op.bit_width() != 8u16 { F_ALL } else { 0u8 }
+                let r = if !ignore_deopt_bail && reg_op.is_gpr() && reg_op.bit_width() != 8u16 { F_ALL } else { 0u8 }
                 return (r, 0u8, false)
             }
             if ins.is_lock() {
@@ -439,7 +440,7 @@ priv fn insn_flag_effects(
         }
         .Cmpxchg8b | .Cmpxchg16b => {
             return if ins.op_count == 1u8 && ins.op(0u8).kind == .Mem {
-                (F_ALL, F_ZF, false)
+                (if !ignore_deopt_bail { F_ALL } else { 0u8 }, F_ZF, false)
             } else {
                 (F_ALL, 0u8, true)
             }
@@ -455,7 +456,7 @@ priv fn insn_flag_effects(
                 return (F_ALL, 0u8, true)
             }
             if op0.kind == .Mem {
-                let bail_r = if bits != 8u32 { F_ALL } else { 0u8 }
+                let bail_r = if !ignore_deopt_bail && bits != 8u32 { F_ALL } else { 0u8 }
                 return (bail_r, F_ALL, false)
             }
             if !ins.is_lock() && op0.kind == .Reg && op0.reg.is_gpr() && op0.reg.bit_width().to_u32() == bits {
@@ -477,7 +478,7 @@ priv fn insn_flag_effects(
             }
             _ => x86_interp.op_bits(ins, 0u8)
         }
-        let bail_r = if bits != 8u32 { F_ALL } else { 0u8 }
+        let bail_r = if !ignore_deopt_bail && bits != 8u32 { F_ALL } else { 0u8 }
         return match ins.mnemonic {
             .Cmpxchg | .Xadd | .Add | .Sub | .And | .Or | .Xor | .Neg => {
                 if ins.op(0u8).kind == .Mem { (bail_r, F_ALL, false) } else { (F_ALL, 0u8, true) }
@@ -666,26 +667,26 @@ priv fn insn_flag_effects(
 
         // Scalar SSE FP arithmetic & compare (MXCSR guard).
         .Cvtsi2ss | .Cvtsi2sd => {
-            if opts.hw_fpcr || mxcsr_checked { (0u8, 0u8, false) } else { (F_ALL, 0u8, false) }
+            if ignore_deopt_bail || opts.hw_fpcr || mxcsr_checked { (0u8, 0u8, false) } else { (F_ALL, 0u8, false) }
         }
         .Addss | .Subss | .Mulss | .Divss | .Sqrtss
         | .Addsd | .Subsd | .Mulsd | .Divsd | .Sqrtsd
         | .Cvtss2sd | .Cvtsd2ss
         | .Cvtss2si | .Cvttss2si | .Cvtsd2si | .Cvttsd2si
         | .Cvtps2pd | .Roundss | .Roundsd | .Cmpss | .Cmpsd => {
-            let r = if !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
+            let r = if !ignore_deopt_bail && !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
             mxcsr_checked = true
             (r, 0u8, false)
         }
         .Rcpss | .Rsqrtss => {
-            let r = if opts.hw_fpcr || !mxcsr_checked { F_ALL } else { 0u8 }
+            let r = if !ignore_deopt_bail && (opts.hw_fpcr || !mxcsr_checked) { F_ALL } else { 0u8 }
             mxcsr_checked = true
             (r, 0u8, false)
         }
         .Minss | .Maxss | .Minsd | .Maxsd => {
             let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
             let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
-            let r = if need_def || need_daz { F_ALL } else { 0u8 }
+            let r = if !ignore_deopt_bail && (need_def || need_daz) { F_ALL } else { 0u8 }
             mxcsr_checked = true
             if opts.hw_fpcr {
                 mxcsr_no_daz_checked = true
@@ -694,7 +695,7 @@ priv fn insn_flag_effects(
         }
         .Ucomiss | .Comiss | .Ucomisd | .Comisd => {
             if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && x86_interp.xmm16_index(ins.op(0u8).reg).is_some() && validate_xmm_or_mem(ins, 1u8).is_none() {
-                let r = if !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
+                let r = if !ignore_deopt_bail && !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts)) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 (r, F_ALL, false)
             } else {
@@ -729,30 +730,30 @@ priv fn insn_flag_effects(
         | .Phaddw | .Phaddd | .Phaddsw | .Phsubw | .Phsubd | .Phsubsw
         | .Psignb | .Psignw | .Psignd | .Phminposuw
         | .Gf2p8mulb | .Gf2p8affineqb | .Gf2p8affineinvqb => {
-            (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false)
+            (if !ignore_deopt_bail && insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false)
         }
         .Aesenc | .Aesenclast | .Aesdec | .Aesdeclast | .Aesimc | .Aeskeygenassist => {
-            if opts_has_aes(opts) { (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false) } else { (F_ALL, 0u8, true) }
+            if opts_has_aes(opts) { (if !ignore_deopt_bail && insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false) } else { (F_ALL, 0u8, true) }
         }
         .Pclmulqdq => {
-            if opts_has_pmull(opts) { (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false) } else { (F_ALL, 0u8, true) }
+            if opts_has_pmull(opts) { (if !ignore_deopt_bail && insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false) } else { (F_ALL, 0u8, true) }
         }
         .Sha1msg1 | .Sha1msg2 | .Sha1nexte | .Sha1rnds4 => {
-            if opts_has_sha1(opts) { (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false) } else { (F_ALL, 0u8, true) }
+            if opts_has_sha1(opts) { (if !ignore_deopt_bail && insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false) } else { (F_ALL, 0u8, true) }
         }
         .Sha256rnds2 | .Sha256msg1 | .Sha256msg2 => {
-            if opts_has_sha256(opts) { (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false) } else { (F_ALL, 0u8, true) }
+            if opts_has_sha256(opts) { (if !ignore_deopt_bail && insn_has_mem_op(ins) { F_ALL } else { 0u8 }, 0u8, false) } else { (F_ALL, 0u8, true) }
         }
         .Ptest => {
             if validate_xmm_rm128(ins).is_ok() {
-                (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, F_ALL, false)
+                (if !ignore_deopt_bail && insn_has_mem_op(ins) { F_ALL } else { 0u8 }, F_ALL, false)
             } else {
                 (F_ALL, 0u8, true)
             }
         }
         .Pcmpestri | .Pcmpestri64 | .Pcmpestrm | .Pcmpestrm64 | .Pcmpistri | .Pcmpistrm => {
             if ins.op_count == 3u8 && ins.op(0u8).kind == .Reg && ins.op(2u8).kind == .Imm && x86_interp.xmm16_index(ins.op(0u8).reg).is_some() && validate_xmm_or_mem(ins, 1u8).is_none() {
-                (if insn_has_mem_op(ins) { F_ALL } else { 0u8 }, F_ALL, false)
+                (if !ignore_deopt_bail && insn_has_mem_op(ins) { F_ALL } else { 0u8 }, F_ALL, false)
             } else {
                 (F_ALL, 0u8, true)
             }
@@ -762,12 +763,13 @@ priv fn insn_flag_effects(
         | .Haddps | .Haddpd | .Hsubps | .Hsubpd
         | .Cvtpd2ps | .Cvtdq2ps | .Cvtps2dq | .Cvttps2dq | .Cvtpd2dq | .Cvttpd2dq => {
             let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
-            let r = if need_def || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
+            let r = if !ignore_deopt_bail && (need_def || insn_has_mem_op(ins)) { F_ALL } else { 0u8 }
             mxcsr_checked = true
             (r, 0u8, false)
         }
         .Rcpps | .Rsqrtps => {
-            let r = if opts.hw_fpcr || !mxcsr_checked || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
+            let need_def = opts.hw_fpcr || !mxcsr_checked
+            let r = if !ignore_deopt_bail && (need_def || insn_has_mem_op(ins)) { F_ALL } else { 0u8 }
             mxcsr_checked = true
             (r, 0u8, false)
         }
@@ -777,7 +779,7 @@ priv fn insn_flag_effects(
         | .Sqrtps | .Sqrtpd => {
             if validate_xmm_rm128(ins).is_ok() {
                 let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
-                let r = if need_def || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
+                let r = if !ignore_deopt_bail && (need_def || insn_has_mem_op(ins)) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 (r, 0u8, false)
             } else {
@@ -789,7 +791,7 @@ priv fn insn_flag_effects(
             if validate_xmm_rm128(ins).is_ok() {
                 let need_def = !mxcsr_checked && !(opts.hw_fpcr && opts_has_afp(opts))
                 let need_daz = opts.hw_fpcr && !mxcsr_no_daz_checked
-                let r = if need_def || need_daz || insn_has_mem_op(ins) { F_ALL } else { 0u8 }
+                let r = if !ignore_deopt_bail && (need_def || need_daz || insn_has_mem_op(ins)) { F_ALL } else { 0u8 }
                 mxcsr_checked = true
                 if opts.hw_fpcr {
                     mxcsr_no_daz_checked = true
@@ -822,10 +824,12 @@ priv fn insn_flag_effects(
 /// flags live immediately before `insns[i]`, and `live_in[i + 1]` is live
 /// immediately after `insns[i]`). Flags at `limit` (block exit, terminator, or
 /// compile-time stop) start at `exit_live_flags & F_ALL`.
-priv fn compute_block_liveness(
+priv fn compute_block_liveness_opts(
     insns: [x86_ir.DecodedInsn],
     opts: JitOptions,
     exit_live_flags: u8,
+    init_zmm_checked: bool,
+    ignore_deopt_bail: bool,
 ) -> Vec<u8> {
     let n = insns.len()
     let live: Vec<u8> = Vec.with_capacity(n + 1u64)
@@ -844,7 +848,7 @@ priv fn compute_block_liveness(
     let expected_rip = insns[0u64].ip
     let mxcsr_checked = false
     let mxcsr_no_daz_checked = false
-    let zmm_checked = false
+    let zmm_checked = init_zmm_checked
     let max_n = opts.max_insns.to_u64()
 
     let last_was_term = false
@@ -860,7 +864,7 @@ priv fn compute_block_liveness(
             live[limit] = F_ALL
             break
         }
-        let (r, k, is_term) = insn_flag_effects(ins, opts, mut mxcsr_checked, mut mxcsr_no_daz_checked, mut zmm_checked)
+        let (r, k, is_term) = insn_flag_effects(ins, opts, ignore_deopt_bail, mut mxcsr_checked, mut mxcsr_no_daz_checked, mut zmm_checked)
         reads.push(r)
         kills.push(k)
         limit += 1u64
@@ -892,6 +896,14 @@ priv fn compute_block_liveness(
         live[idx] = clear_f(after, kills[idx]) | reads[idx]
     }
     live
+}
+
+priv fn compute_block_liveness(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+) -> Vec<u8> {
+    compute_block_liveness_opts(insns, opts, exit_live_flags, false, false)
 }
 
 // ---------------------------------------------------------------------------

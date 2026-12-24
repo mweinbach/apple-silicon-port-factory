@@ -4208,3 +4208,248 @@ test "g2 ext pinned stub bank bounds non-overlap enter_ymm plain_call and sys_he
         assert cp_out.jx.plain_call_hits == 1u64
     }
 }
+
+priv fn g4_count_ops(words: [u32]) -> (u64, u64, u64) {
+    let sub_x8: u64 = 0u64
+    let ldp: u64 = 0u64
+    let stp: u64 = 0u64
+    for w in words {
+        if (w & 0xFF80_03FFu32) == (0xD100_0000u32 | (8u32 << 5u32) | 8u32) {
+            sub_x8 += 1u64
+        }
+        if (w & 0xFE40_0000u32) == 0xA840_0000u32 {
+            ldp += 1u64
+        } else if (w & 0xFE40_0000u32) == 0xA800_0000u32 {
+            stp += 1u64
+        }
+    }
+    (sub_x8, ldp, stp)
+}
+
+test "g4 codegen density budget_no_fwd_dec paired stack hoisted zmm and cold static exit" {
+    let pb_img = emit_pinned_stub_bank_words(0x1_0000_0000u64)?
+    assert pb_img.words.len() == 241u64
+    assert pb_img.words.len() * 4u64 <= STATIC_FAST_THUNK_BANK_OFF.to_u64()
+
+    let base_pin = JitOptions.new_pinned()
+    base_pin.hw_fpcr = false
+    let light_pin = base_pin.with_budget_no_fwd_dec(true)
+    let so_d = StubCompileOptions { mode: .Direct, guard_indirect_call: false, enable_ic: true, enable_ras: true }
+    let so_g = StubCompileOptions { mode: .Direct, guard_indirect_call: true, enable_ic: true, enable_ras: true }
+    let so_noras = StubCompileOptions { mode: .Direct, guard_indirect_call: false, enable_ic: true, enable_ras: false }
+
+    // 1. Forward block omits `sub x8` and emits a deferred unconditional `b cold_exit` link slot.
+    let fwd_ins = x86_decode_mini.decode_all([0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0xEBu8, 0x20u8], 0x4000u64)?
+    let .Compiled(fwd_c) = compile_block_outcome_with_stubs(fwd_ins.view_of(), light_pin, 0u8, so_d)? else {
+        assert false
+        return
+    }
+    let (fwd_sub, _, _) = g4_count_ops(fwd_c.block.aot_words.view_of())
+    assert fwd_sub == 0u64
+    assert fwd_c.block.links.len() == 1u64
+    assert (fwd_c.block.links[0u64].orig_word & 0xFC00_0000u32) == 0x1400_0000u32
+
+    // 2. Backedge, guarded indirect call, and non-RAS `ret` still emit explicit `sub x8`.
+    let be_ins = x86_decode_mini.decode_all([0x48u8, 0xFFu8, 0xC9u8, 0x75u8, 0xFBu8], 0x4000u64)?
+    let .Compiled(be_c) = compile_block_outcome_with_stubs(be_ins.view_of(), light_pin, 0u8, so_d)? else {
+        assert false
+        return
+    }
+    let (be_sub, _, _) = g4_count_ops(be_c.block.aot_words.view_of())
+    assert be_sub >= 1u64
+
+    let ic_ins = x86_decode_mini.decode_all([0xFFu8, 0xD0u8], 0x4000u64)?
+    let .Compiled(ic_c) = compile_block_outcome_with_stubs(ic_ins.view_of(), light_pin, 0u8, so_g)? else {
+        assert false
+        return
+    }
+    let (ic_sub, _, _) = g4_count_ops(ic_c.block.aot_words.view_of())
+    assert ic_sub >= 1u64
+
+    let ret_ins = x86_decode_mini.decode_all([0xC3u8], 0x4000u64)?
+    let .Compiled(ret_nr) = compile_block_outcome_with_stubs(ret_ins.view_of(), light_pin, 0u8, so_noras)? else {
+        assert false
+        return
+    }
+    let (rnr_sub, _, _) = g4_count_ops(ret_nr.block.aot_words.view_of())
+    assert rnr_sub >= 1u64
+
+    // 3. Default pinned stack pairing (`push`/`sub`, `mov [rsp+d]`, `add`/`pop`) + negative cases.
+    let pair_bytes: [u8; 32] = [
+        0x53u8, 0x55u8, 0x56u8, // push rbx; push rbp; push rsi
+        0x48u8, 0x83u8, 0xECu8, 0x20u8, // sub rsp, 0x20
+        0x4Cu8, 0x89u8, 0x04u8, 0x24u8, // mov [rsp], r8
+        0x4Cu8, 0x89u8, 0x4Cu8, 0x24u8, 0x08u8, // mov [rsp+8], r9
+        0x4Cu8, 0x8Bu8, 0x54u8, 0x24u8, 0x08u8, // mov r10, [rsp+8]
+        0x4Cu8, 0x8Bu8, 0x1Cu8, 0x24u8, // mov r11, [rsp]
+        0x48u8, 0x83u8, 0xC4u8, 0x20u8, // add rsp, 0x20
+        0x5Eu8, 0x5Du8, 0x5Bu8, // pop rsi; pop rbp; pop rbx
+    ]
+    let pair_ins = x86_decode_mini.decode_all(pair_bytes, 0x4000u64)?
+    let .Compiled(pair_c) = compile_block_outcome_with_stubs(pair_ins.view_of(), base_pin, 0u8, so_d)? else {
+        assert false
+        return
+    }
+    let (_, p_ldp, p_stp) = g4_count_ops(pair_c.block.aot_words.view_of())
+    assert p_stp >= 2u64 && p_ldp >= 2u64
+
+    let dup_pop = x86_decode_mini.decode_all([0x58u8, 0x58u8, 0xC3u8], 0x4000u64)?
+    let .Compiled(dp_c) = compile_block_outcome_with_stubs(dup_pop.view_of(), base_pin, 0u8, so_d)? else {
+        assert false
+        return
+    }
+    let (_, dp_ldp, _) = g4_count_ops(dp_c.block.aot_words.view_of())
+    assert dp_ldp == 0u64
+
+    let rsp_ld = x86_decode_mini.decode_all([0x48u8, 0x8Bu8, 0x24u8, 0x24u8, 0x48u8, 0x8Bu8, 0x44u8, 0x24u8, 0x08u8, 0xC3u8], 0x4000u64)?
+    let .Compiled(rl_c) = compile_block_outcome_with_stubs(rsp_ld.view_of(), base_pin, 0u8, so_d)? else {
+        assert false
+        return
+    }
+    let (_, rl_ldp, _) = g4_count_ops(rl_c.block.aot_words.view_of())
+    assert rl_ldp == 0u64
+
+    // 4. Runtime checks: clamp vs budget_exit, indirect-jmp cycle termination, paired stack,
+    //    hoisted `zmm_hi_dirty` guard, and aligned-SSE bailout flag liveness (using full decoder).
+    provide { port_guest_mem.GuestMemSys } {
+        let (code_pg, code_len) = alloc_rw_page()?
+        defer { let _ = try port_guest_mem.vm_free(code_pg, code_len) }
+
+        let zmm_bytes: [u8; 13] = [
+            0x48u8, 0x83u8, 0xECu8, 0x20u8, // sub rsp, 0x20
+            0xC5u8, 0xF9u8, 0xEFu8, 0xC0u8, // vpxor xmm0, xmm0, xmm0
+            0x48u8, 0x83u8, 0xC4u8, 0x20u8, // add rsp, 0x20
+            0xC3u8,
+        ]
+        let zmm_ins = decode_all_via_mem(code_pg, zmm_bytes)?
+        let .Compiled(zmm_c) = compile_block_outcome_with_stubs(zmm_ins.view_of(), base_pin, 0u8, so_d)? else {
+            assert false
+            return
+        }
+        assert compile_stats(zmm_c.block).flag_stores == 0u64
+
+        let aps_bytes: [u8; 19] = [
+            0x48u8, 0x83u8, 0xECu8, 0x20u8, // sub rsp, 0x20
+            0xC5u8, 0xF8u8, 0x29u8, 0x04u8, 0x24u8, // vmovaps [rsp], xmm0
+            0xC5u8, 0xF8u8, 0x29u8, 0x4Cu8, 0x24u8, 0x10u8, // vmovaps [rsp+0x10], xmm1
+            0x48u8, 0x83u8, 0xC4u8, 0x20u8, // add rsp, 0x20
+        ]
+        let aps_ins = decode_all_via_mem(code_pg, aps_bytes)?
+        let strict_pin = base_pin
+        strict_pin.budget_light = false
+        let .Compiled(aps_strict) = compile_block_outcome_with_stubs(aps_ins.view_of(), strict_pin, 0u8, so_d)? else {
+            assert false
+            return
+        }
+        let .Compiled(aps_light) = compile_block_outcome_with_stubs(aps_ins.view_of(), base_pin, 0u8, so_d)? else {
+            assert false
+            return
+        }
+        assert compile_stats(aps_strict.block).flag_stores > 0u64
+        assert compile_stats(aps_light.block).flag_stores == 0u64
+        let .Compiled(aps_aot) = compile_block_outcome_with_stubs(aps_ins.view_of(), light_pin, 0u8, so_d)? else {
+            assert false
+            return
+        }
+        let .Some(tr) = trace_baseline_block_pc_with_words(aps_ins.view_of(), light_pin, 0u8, so_d, 0u64) else {
+            assert false
+            return
+        }
+        assert tr.words == aps_aot.block.aot_words
+
+        if !port_guest_mem.jit_probe_writable() {
+            return
+        }
+        let (stack_pg, stack_len) = alloc_rw_page()?
+        let (cpu_pg, cpu_len) = alloc_rw_page()?
+        let arena = x86_exec.JitArena.new(256u64 * 1024u64)?
+        let rt = StubRuntime.new(StubRuntimeConfig { enable_ic: true, enable_ras: true, jit_sets: 64u64 })?
+        defer {
+            rt.destroy()
+            let _ = try arena.destroy()
+            let _ = try port_guest_mem.vm_free(stack_pg, stack_len)
+            let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
+        }
+        let pb = emit_pinned_stub_bank(mut arena)?
+        rt.bind_pinned_bank(pb)
+        let rsp_top = (stack_pg + stack_len - 0x100u64) & (std.u64.MAX ^ 15u64)
+
+        let fb = move fwd_c.block
+        let fwd_va = emit_block_with_pinned_stubs(mut fb, fwd_c.stub_sites.view_of(), pb, mut arena)?
+        let c0 = x86_cpu.Cpu.new()
+        c0.gpr[x86_cpu.GPR_RAX] = 41u64
+        c0.gpr[x86_cpu.GPR_RSP] = rsp_top
+        c0.jx.budget = 10i64
+        c0.jx.table = rt.ctx_addr()
+        c0.jx.target = fwd_va
+        x86_exec.write_cpu_raw(cpu_pg, c0)?
+        assert port_guest_mem.call_jit(pb.enter(), cpu_pg)? == 0x4026u64
+        let c0_out = x86_exec.read_cpu_raw(cpu_pg)?
+        assert c0_out.gpr[x86_cpu.GPR_RAX] == 42u64 && c0_out.jx.budget == 9i64
+
+        c0.jx.budget = 0i64
+        x86_exec.write_cpu_raw(cpu_pg, c0)?
+        assert port_guest_mem.call_jit(pb.enter(), cpu_pg)? == 0x4026u64
+        assert x86_exec.read_cpu_raw(cpu_pg)?.jx.budget == 0i64
+
+        let bb = move be_c.block
+        let be_va = emit_block_with_pinned_stubs(mut bb, be_c.stub_sites.view_of(), pb, mut arena)?
+        c0.gpr[x86_cpu.GPR_RCX] = 5u64
+        c0.jx.budget = -1i64
+        c0.jx.target = be_va
+        x86_exec.write_cpu_raw(cpu_pg, c0)?
+        assert port_guest_mem.call_jit(pb.enter(), cpu_pg)? == 0x4000u64
+        let bb_out = x86_exec.read_cpu_raw(cpu_pg)?
+        assert bb_out.gpr[x86_cpu.GPR_RCX] == 5u64 && bb_out.jx.budget == -1i64
+
+        let self_ins = x86_decode_mini.decode_all([0xFFu8, 0xE0u8], 0x5000u64)?
+        let .Compiled(self_c) = compile_block_outcome_with_stubs(self_ins.view_of(), light_pin, 0u8, so_d)? else {
+            assert false
+            return
+        }
+        let sb = move self_c.block
+        let self_va = emit_block_with_pinned_stubs(mut sb, self_c.stub_sites.view_of(), pb, mut arena)?
+        rt.insert_jit(0x5000u64, self_va)
+        c0.gpr[x86_cpu.GPR_RAX] = 0x5000u64
+        c0.jx.budget = 5i64
+        c0.jx.target = self_va
+        x86_exec.write_cpu_raw(cpu_pg, c0)?
+        assert port_guest_mem.call_jit(pb.enter(), cpu_pg)? == 0x5000u64
+        assert x86_exec.read_cpu_raw(cpu_pg)?.jx.budget <= 0i64
+
+        let pbk = move pair_c.block
+        let pair_va = emit_block_with_pinned_stubs(mut pbk, pair_c.stub_sites.view_of(), pb, mut arena)?
+        let cp = x86_cpu.Cpu.new()
+        cp.gpr[x86_cpu.GPR_RBX] = 0x11u64
+        cp.gpr[x86_cpu.GPR_RBP] = 0x22u64
+        cp.gpr[x86_cpu.GPR_RSI] = 0x33u64
+        cp.gpr[x86_cpu.GPR_R8] = 0x88u64
+        cp.gpr[x86_cpu.GPR_R9] = 0x99u64
+        cp.gpr[x86_cpu.GPR_RSP] = rsp_top
+        cp.jx.budget = 64i64
+        cp.jx.table = rt.ctx_addr()
+        cp.jx.target = pair_va
+        x86_exec.write_cpu_raw(cpu_pg, cp)?
+        assert port_guest_mem.call_jit(pb.enter(), cpu_pg)? == 0x4020u64
+        let cp_out = x86_exec.read_cpu_raw(cpu_pg)?
+        assert cp_out.gpr[x86_cpu.GPR_RSP] == rsp_top
+        assert cp_out.gpr[x86_cpu.GPR_RBX] == 0x11u64 && cp_out.gpr[x86_cpu.GPR_RBP] == 0x22u64 && cp_out.gpr[x86_cpu.GPR_RSI] == 0x33u64
+        assert cp_out.gpr[x86_cpu.GPR_R10] == 0x99u64 && cp_out.gpr[x86_cpu.GPR_R11] == 0x88u64
+        assert port_guest_mem.rd_u64(rsp_top - 8u64)? == 0x11u64
+        assert port_guest_mem.rd_u64(rsp_top - 16u64)? == 0x22u64
+        assert port_guest_mem.rd_u64(rsp_top - 24u64)? == 0x33u64
+
+        let zbk = move zmm_c.block
+        let zmm_va = emit_block_with_pinned_stubs(mut zbk, zmm_c.stub_sites.view_of(), pb, mut arena)?
+        let cz = x86_cpu.Cpu.new()
+        cz.gpr[x86_cpu.GPR_RSP] = rsp_top
+        cz.jx.budget = 64i64
+        cz.jx.zmm_hi_dirty = 1u16
+        cz.jx.table = rt.ctx_addr()
+        cz.jx.target = zmm_va
+        x86_exec.write_cpu_raw(cpu_pg, cz)?
+        assert port_guest_mem.call_jit(pb.enter(), cpu_pg)? == std.u64.MAX
+        let cz_out = x86_exec.read_cpu_raw(cpu_pg)?
+        assert cz_out.rip == code_pg && cz_out.gpr[x86_cpu.GPR_RSP] == rsp_top
+    }
+}

@@ -250,6 +250,19 @@ pub struct JitOptions {
     /// Opt-in stack-frame leaf-call inlining (`<= 12` insns, preserving guest push/pop + mismatch
     /// dispatch) in `opt_region` (requires `opt_region`).
     pub opt_frame_leaf: bool = false
+    /// When `pin_regs` and `budget_light` are `true`, also omit the per-block `sub x8`
+    /// budget decrement on forward-only blocks that do not test the budget at entry
+    /// (matching Rust `PORT_JIT_BUDGET_LIGHT`). Static backedges, guarded indirect calls,
+    /// and shared `stub_lookup_*`/`stub_ret_ras` stubs still debit `XBUD`, and `stub_exit`
+    /// clamps 0-debit normal exits to 1 executed instruction. Defaults to `false` so
+    /// strict unit/JIT step-count tests remain exact.
+    pub budget_no_fwd_dec: bool = false
+}
+
+pub fn JitOptions.with_budget_no_fwd_dec(opts: JitOptions, enabled: bool) -> JitOptions {
+    let out = opts
+    out.budget_no_fwd_dec = enabled
+    out
 }
 
 pub fn JitOptions.with_pin_ymm_hi(opts: JitOptions, enabled: bool) -> JitOptions {
@@ -645,6 +658,18 @@ pub fn compute_liveness(
     compute_block_liveness(insns, opts, exit_live_flags)
 }
 
+/// Like `compute_liveness`, ignoring JIT-internal deoptimization guards (`zmm_hi_dirty`
+/// and `MXCSR` mode checks, which never raise architectural exceptions) while keeping
+/// architectural flag reads and `#GP`/`#DE`/atomic bailouts conservative. Intended for
+/// inter-block successor liveness peeking during AOT prewarming.
+pub fn compute_arch_liveness(
+    insns: [x86_ir.DecodedInsn],
+    opts: JitOptions,
+    exit_live_flags: u8,
+) -> Vec<u8> {
+    compute_block_liveness_opts(insns, opts, exit_live_flags, false, true)
+}
+
 /// Consume `em` after `emit_epilogue_and_patch` and finalize a `CompiledBlockWithMeta`.
 pub fn Emitter.finish_block(
     move em: Emitter,
@@ -754,10 +779,28 @@ pub fn compile_block_outcome_with_stubs(
 }
 
 /// Pre-scan `insns` (up to `max_insns` or the first terminator) to detect whether a
-/// pinned block needs a lazy `XMM0..15` reload check or an entry budget guard.
+/// pinned block needs a lazy `XMM0..15` reload check, an entry budget guard, or a
+/// prologue-hoisted `zmm_hi_dirty` guard (when a supported VEX vector write precedes
+/// any EVEX or `fxrstor`/`xrstor` instruction).
 priv fn prescan_pinned_block(insns: [x86_ir.DecodedInsn], max_insns: u32) -> (bool, bool) {
+    let (uses_xmm, has_backedge, _) = prescan_pinned_block_impl(insns, max_insns, false, JitOptions.default())
+    (uses_xmm, has_backedge)
+}
+
+priv fn prescan_pinned_block_opts(insns: [x86_ir.DecodedInsn], opts: JitOptions) -> (bool, bool, bool) {
+    prescan_pinned_block_impl(insns, opts.max_insns, true, opts)
+}
+
+priv fn prescan_pinned_block_impl(
+    insns: [x86_ir.DecodedInsn],
+    max_insns: u32,
+    check_zmm: bool,
+    opts: JitOptions,
+) -> (bool, bool, bool) {
     let uses_xmm = false
     let has_backedge = false
+    let needs_zmm_guard = false
+    let zmm_decided = !check_zmm
     let n = insns.len()
     let cap = max_insns.to_u64()
     let limit = if n < cap { n } else { cap }
@@ -772,6 +815,26 @@ priv fn prescan_pinned_block(insns: [x86_ir.DecodedInsn], max_insns: u32) -> (bo
         let ilen = ins.len.to_u32()
         if gbytes > std.u32.MAX - ilen || (k > 0u64 && ins.ip != exp_rip) {
             break
+        }
+        if !zmm_decided {
+            if ins.is_evex()
+                || ins.mnemonic == .Fxrstor
+                || ins.mnemonic == .Fxrstor64
+                || ins.mnemonic == .Xrstor
+                || ins.mnemonic == .Xrstor64
+            {
+                zmm_decided = true
+            } else if (ins.flags & x86_ir.InsnFlags.VEX) != 0u32
+                && (ins.flags & UNSUPPORTED_VEX_FLAGS) == 0u32
+                && ins.rounding_control == x86_ir.ROUNDING_NONE
+                && ins.mnemonic != .Kmovw
+                && !has_disallowed_gs(ins, opts, false)
+                && vex_writes_vec_reg(ins)
+                && vex_op_enabled(ins, opts)
+            {
+                needs_zmm_guard = true
+                zmm_decided = true
+            }
         }
         if !uses_xmm && (ins.mnemonic == .Vzeroall || x86_interp.is_xstate_mnemonic(ins.mnemonic)) {
             uses_xmm = true
@@ -821,7 +884,7 @@ priv fn prescan_pinned_block(insns: [x86_ir.DecodedInsn], max_insns: u32) -> (bo
         exp_rip = nxt
         k += 1u64
     }
-    (uses_xmm, has_backedge)
+    (uses_xmm, has_backedge, needs_zmm_guard)
 }
 
 priv fn compile_block_outcome_impl(
@@ -845,12 +908,22 @@ priv fn compile_block_outcome_impl(
     loop {
         let cur_slice = insns[0u64..slice_len]
         let entry_rip = cur_slice[0u64].ip
-        let live = compute_block_liveness(cur_slice, opts, exit_mask)
+        let (uses_xmm, has_backedge, hoist_zmm) = if opts.pin_regs {
+            prescan_pinned_block_opts(cur_slice, opts)
+        } else {
+            (false, false, false)
+        }
+        let live = compute_block_liveness_opts(
+            cur_slice,
+            opts,
+            exit_mask,
+            hoist_zmm,
+            opts.pin_regs && opts.budget_light,
+        )
         let em = emitter_new(entry_rip, opts)
         em.stub_opts = stub_opts
         if opts.pin_regs {
-            let (uses_xmm, has_backedge) = prescan_pinned_block(cur_slice, opts.max_insns)
-            emit_pinned_prologue(mut em, uses_xmm, !opts.budget_light || has_backedge)
+            emit_pinned_prologue_with_zmm(mut em, uses_xmm, !opts.budget_light || has_backedge, hoist_zmm)
         } else {
             emit_prologue(mut em)
         }
@@ -905,6 +978,26 @@ priv fn compile_block_outcome_impl(
                 }
             }
 
+            // Pair consecutive `push`/`pop` (with optional dead-flags `sub`/`add rsp`)
+            // and adjacent 64-bit `[rsp+disp]` `mov` ops into `ldp`/`stp`.
+            if count == 0u32 || ins.ip == expected_rip {
+                if try_lower_paired_stack_ops(
+                    mut em,
+                    cur_slice,
+                    live.view_of(),
+                    i,
+                    opts.max_insns - count,
+                    std.u32.MAX - guest_bytes,
+                ) is .Some((p_cnt, p_bytes, p_nxt)) {
+                    count += p_cnt
+                    guest_bytes += p_bytes
+                    expected_rip = p_nxt
+                    i += p_cnt.to_u64()
+                    continue
+                }
+            }
+
+            em.cur_live_in = live[i]
             em.cur_live_out = live[i + 1u64]
             let step = lower_one_insn(mut em, ins, count, expected_rip)
             match step {

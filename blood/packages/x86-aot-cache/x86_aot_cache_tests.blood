@@ -4482,3 +4482,98 @@ test "pinned AOT loader stamps ExtPinnedStubBank in bank 0 without overlap and e
         assert !l_unpin.ext_pinned_stub_bank().is_valid()
     }
 }
+
+priv fn g4_aot_count_flag_sub(code: [u32], blk: aot_format.BlockEnt) -> (u64, u64) {
+    let stubs_b = aot_format.AOT_STUBS_BYTES
+    let hs = (blk.code_off.to_u64() - stubs_b) / 4u64
+    let cs = (blk.cold_off.to_u64() - stubs_b) / 4u64
+    let cold_n = blk.words.to_u64() - blk.main.to_u64()
+    let strb: u64 = 0u64
+    let sub_x8: u64 = 0u64
+    for k in 0u64..blk.main.to_u64() {
+        let w = code[hs + k]
+        let imm12 = (w >> 10u32) & 0xFFFu32
+        if (w & 0xFFC0_03E0u32) == (0x3900_0000u32 | (15u32 << 5u32)) && imm12 >= 0x288u32 && imm12 <= 0x28Cu32 {
+            strb += 1u64
+        }
+        if (w & 0xFF80_03FFu32) == (0xD100_0000u32 | (8u32 << 5u32) | 8u32) {
+            sub_x8 += 1u64
+        }
+    }
+    for k in 0u64..cold_n {
+        let w = code[cs + k]
+        let imm12 = (w >> 10u32) & 0xFFFu32
+        if (w & 0xFFC0_03E0u32) == (0x3900_0000u32 | (15u32 << 5u32)) && imm12 >= 0x288u32 && imm12 <= 0x28Cu32 {
+            strb += 1u64
+        }
+        if (w & 0xFF80_03FFu32) == (0xD100_0000u32 | (8u32 << 5u32) | 8u32) {
+            sub_x8 += 1u64
+        }
+    }
+    (strb, sub_x8)
+}
+
+test "g4 pe win64 flags_dead_at_ret default override and hot cold split" {
+    let base: u64 = 0x1_4000_0000u64
+    let text: Vec<u8> = Vec.filled(0x80u64, 0x90u8)
+    // 0x1000: `add rax, 1; ret`
+    let f0: [u8; 5] = [0x48u8, 0x83u8, 0xC0u8, 0x01u8, 0xC3u8]
+    for i in 0u64..f0.len() { text[i] = f0[i] }
+    // 0x1010: `mov eax, 1; jmp +0x20` (-> 0x1037, adjacent after scheduling -> tail-trimmed)
+    let f1: [u8; 7] = [0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xEBu8, 0x20u8]
+    for i in 0u64..f1.len() { text[0x10u64 + i] = f1[i] }
+    // 0x1020: `mov eax, 2; jmp +0x1000` (uncompiled target -> cold static exit stays split)
+    let f2: [u8; 10] = [0xB8u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xE9u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8]
+    for i in 0u64..f2.len() { text[0x20u64 + i] = f2[i] }
+    // 0x1037: `ret`
+    text[0x37u64] = 0xC3u8
+
+    let pe_bytes = build_synthetic_mapped_pe(base, 0x1000u32, text.view_of(), 0x1010u32, 0x1000u32, 0x1005u32)?
+    let jit = runner_aot_jit_opts()
+    jit.hw_fpcr = false
+    let want_key = module_key_for_mapped_pe(pe_bytes.view_of(), base, jit, .Base, 0u64, .None)?
+
+    let opts_def = PrewarmOptions.default()
+    opts_def.jit = jit
+    opts_def.split_hot_cold_override = .Some(true)
+    let extra_roots: [u64; 1] = [base + 0x1020u64]
+    let r_def = prewarm_pe_bytes("g4win64.dll", pe_bytes.view_of(), .Mapped, .None, extra_roots, opts_def)?
+    assert r_def.key == want_key
+
+    let opts_keep = PrewarmOptions.default()
+    opts_keep.jit = jit
+    opts_keep.split_hot_cold_override = .Some(true)
+    opts_keep.flags_dead_at_ret_override = .Some(false)
+    let r_keep = prewarm_pe_bytes("g4win64.dll", pe_bytes.view_of(), .Mapped, .None, extra_roots, opts_keep)?
+    assert r_keep.key.knobs != r_def.key.knobs
+
+    let found_f0_def = false
+    let found_f1_def = false
+    let found_f2_def = false
+    for b in r_def.image.blocks {
+        if b.ip == base + 0x1000u64 {
+            let (strb, sub_x8) = g4_aot_count_flag_sub(r_def.image.code.view_of(), b)
+            assert strb == 0u64 && sub_x8 == 0u64
+            found_f0_def = true
+        } else if b.ip == base + 0x1010u64 {
+            let (_, sub_x8) = g4_aot_count_flag_sub(r_def.image.code.view_of(), b)
+            assert sub_x8 == 0u64 && b.main == 1u32 && b.words == 1u32
+            found_f1_def = true
+        } else if b.ip == base + 0x1020u64 {
+            let (_, sub_x8) = g4_aot_count_flag_sub(r_def.image.code.view_of(), b)
+            assert sub_x8 == 0u64 && b.main <= 2u32 && b.words >= b.main + 4u32
+            found_f2_def = true
+        }
+    }
+    assert found_f0_def && found_f1_def && found_f2_def
+
+    let found_f0_keep = false
+    for b in r_keep.image.blocks {
+        if b.ip == base + 0x1000u64 {
+            let (strb, _) = g4_aot_count_flag_sub(r_keep.image.code.view_of(), b)
+            assert strb > 0u64
+            found_f0_keep = true
+        }
+    }
+    assert found_f0_keep
+}

@@ -134,9 +134,18 @@ priv struct BailSite {
     done_count: u32
     kind: RuntimeBailKind
     flags: FlagState
+    live_mask: u8
     x87_top_known: u8
     x87_top_dirty: bool
     x87_sw_top_dirty: bool
+}
+
+@derive(Copy)
+priv struct ColdStaticExit {
+    br_pos: u64
+    target_rip: u64
+    reason: BlockExitReason
+    link_idx: u64
 }
 
 @derive(Copy)
@@ -181,9 +190,11 @@ pub struct Emitter {
     priv mxcsr_checked: bool
     priv mxcsr_no_daz_checked: bool
     priv flags: FlagState
+    priv cur_live_in: u8
     priv cur_live_out: u8
     priv stub_opts: StubCompileOptions
     priv stub_sites: Vec<StubPatchSite>
+    priv cold_exits: Vec<ColdStaticExit>
     priv ret_pads: Vec<RetPadSite>
     priv guarded_call_bails: Vec<GuardedCallBail>
     priv has_guarded_ind_call: bool
@@ -247,9 +258,11 @@ pub fn Emitter.with_asm(move a: a64_encode.Asm, entry_rip: u64, opts: JitOptions
         mxcsr_checked: false
         mxcsr_no_daz_checked: false
         flags: flag_state_mem_all()
+        cur_live_in: F_ALL
         cur_live_out: F_ALL
         stub_opts: StubCompileOptions.default()
         stub_sites: []
+        cold_exits: []
         ret_pads: []
         guarded_call_bails: []
         has_guarded_ind_call: false
@@ -283,7 +296,12 @@ priv fn emitter_new(entry_rip: u64, opts: JitOptions) -> Emitter {
 // Prologue, chain budget guard, exits, bailout stubs, and shared epilogue
 // ---------------------------------------------------------------------------
 
-priv fn emit_pinned_prologue(mut em: Emitter, uses_xmm: bool, needs_entry_budget: bool) {
+priv fn emit_pinned_prologue_with_zmm(
+    mut em: Emitter,
+    uses_xmm: bool,
+    needs_entry_budget: bool,
+    hoist_zmm_guard: bool,
+) {
     if uses_xmm {
         em.has_xmm_reload = true
         em.xmm_reload_br_pos = em.a.tbnz(PINNED_BUDGET_REG, 2u32)
@@ -301,7 +319,17 @@ priv fn emit_pinned_prologue(mut em: Emitter, uses_xmm: bool, needs_entry_budget
             em.budget_sub_pos = em.a.b()
         }
     }
+    if hoist_zmm_guard {
+        // Hoist the once-per-block `zmm_hi_dirty` guard ahead of body instructions while
+        // `em.flags.host == 0` so its cold bailout stub emits zero flag-spill words and
+        // earlier ALU ops (e.g. `sub rsp, imm`) are not forced to spill `PFV`.
+        emit_vex_zmm_guard(mut em, em.entry_rip, 0u32)
+    }
     em.body_pos = em.a.pos()
+}
+
+priv fn emit_pinned_prologue(mut em: Emitter, uses_xmm: bool, needs_entry_budget: bool) {
+    emit_pinned_prologue_with_zmm(mut em, uses_xmm, needs_entry_budget, false)
 }
 
 priv fn emit_prologue(mut em: Emitter) {
@@ -325,13 +353,15 @@ priv fn emit_prologue(mut em: Emitter) {
 
 /// Subtract `done_count` from the remaining signed instruction budget.
 /// In pinned mode, shifts by 3 (`XBUD` bits 63..3) and is a no-op on normal exits
-/// when the entry prologue already debited the full block. Preserves `NZCV`.
+/// when the entry prologue already debited the full block or `budget_no_fwd_dec`
+/// skips forward-only block debits (cycles are still debited on backedges, guarded
+/// indirect calls, and `stub_lookup_*`/`stub_ret_ras`). Preserves `NZCV`.
 priv fn emit_sub_budget(mut em: Emitter, done_count: u32) {
     if done_count == 0u32 {
         return
     }
     if em.opts.pin_regs {
-        if !em.budget_debited_at_entry {
+        if !em.budget_debited_at_entry && !em.opts.budget_no_fwd_dec {
             em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, -(done_count.to_i64() * 8i64))
         }
         return
@@ -345,7 +375,7 @@ priv fn emit_pinned_bail_budget_adjust(mut em: Emitter, insn_count: u32, done_co
             let refund = (insn_count - done_count).to_i64() * 8i64
             em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, refund)
         }
-    } else if done_count > 0u32 {
+    } else if done_count > 0u32 && !em.opts.budget_no_fwd_dec {
         em.a.add_imm(true, PINNED_BUDGET_REG, PINNED_BUDGET_REG, -(done_count.to_i64() * 8i64))
     }
 }
@@ -377,14 +407,52 @@ priv fn emit_pinned_stub_exit(mut em: Emitter, kind: StubKind) {
     }
 }
 
-/// Emit a static exit targeting `target_rip` with optional patchable `NOP` chain slot.
-priv fn emit_static_exit(
+priv fn emit_pinned_static_fallback_body(mut em: Emitter, target_rip: u64, reason: BlockExitReason) {
+    em.a.mov_imm(true, R_T0, target_rip)
+    // When `budget_no_fwd_dec` skipped the forward-block debit, route `.Fallthrough`
+    // unlinked exits through `.Exit` (with `w6 = 0`) so `stub_exit` clamps a 0-debit
+    // normal exit to 1 executed instruction (while `.BudgetExit` stays reserved for
+    // 0-progress backedge exhaustion).
+    if reason == .Fallthrough && !(em.opts.budget_no_fwd_dec && !em.budget_debited_at_entry) {
+        emit_pinned_stub_exit(mut em, .BudgetExit)
+    } else {
+        em.a.movz(false, 6u32, reason.to_u64().to_u32(), 0u32)
+        emit_pinned_stub_exit(mut em, .Exit)
+    }
+}
+
+priv fn emit_static_exit_impl(
     mut em: Emitter,
     target_rip: u64,
     reason: BlockExitReason,
     kind: LinkKind,
+    allow_defer: bool,
 ) {
     emit_x87_flush_top(mut em)
+    if allow_defer
+        && em.opts.pin_regs
+        && em.opts.emit_chain_slots
+        && em.stub_opts.mode == .Direct
+        && !em.opts.opt_region
+        && !em.a.overflow()
+    {
+        // Keep the hot exit to a single 4-byte `b cold_exit` slot (matching Rust
+        // `exit_to`); linking overwrites it with `b target` (or `NOP` when adjacent),
+        // and the `mov_imm x0[, movz w6]; b stub` fallback lives in the cold tail.
+        let br_pos = em.a.b()
+        if !em.a.overflow() && br_pos <= std.u32.MAX.to_u64() {
+            let link_idx = em.links.len()
+            em.links.push(BlockLink {
+                word_offset: br_pos.to_u32()
+                kind
+                target_rip
+                patched_host_addr: 0u64
+                orig_word: A64_NOP
+            })
+            em.cold_exits.push(ColdStaticExit { br_pos, target_rip, reason, link_idx })
+            return
+        }
+    }
     if em.opts.emit_chain_slots && !em.a.overflow() {
         let slot_pos = em.a.pos()
         em.a.emit(A64_NOP)
@@ -398,19 +466,35 @@ priv fn emit_static_exit(
             })
         }
     }
-    em.a.mov_imm(true, R_T0, target_rip)
     if em.opts.pin_regs {
-        if reason == .Fallthrough {
-            emit_pinned_stub_exit(mut em, .BudgetExit)
-        } else {
-            em.a.movz(false, 6u32, reason.to_u64().to_u32(), 0u32)
-            emit_pinned_stub_exit(mut em, .Exit)
-        }
+        emit_pinned_static_fallback_body(mut em, target_rip, reason)
         return
     }
+    em.a.mov_imm(true, R_T0, target_rip)
     em.a.movz(false, R_T1, reason.to_u64().to_u32(), 0u32)
     let j = em.a.b()
     em.epilogue_jumps.push(j)
+}
+
+/// Emit a static exit targeting `target_rip` with optional patchable chain slot.
+priv fn emit_static_exit(
+    mut em: Emitter,
+    target_rip: u64,
+    reason: BlockExitReason,
+    kind: LinkKind,
+) {
+    emit_static_exit_impl(mut em, target_rip, reason, kind, true)
+}
+
+/// Emit a static exit inline (used for `CondTaken` landing pads already placed past
+/// the hot `b cold_fall` terminator, keeping `NOP; mov_imm; b stub` paired with `cond_off`).
+priv fn emit_static_exit_inline(
+    mut em: Emitter,
+    target_rip: u64,
+    reason: BlockExitReason,
+    kind: LinkKind,
+) {
+    emit_static_exit_impl(mut em, target_rip, reason, kind, false)
 }
 
 /// Emit a dynamic exit whose next guest `RIP` is already in `R_T0`.
@@ -444,7 +528,20 @@ priv fn record_direct_cond_link(mut em: Emitter, br_pos: u64, target_rip: u64) {
 }
 
 /// Load `w1` with the 2-way stub IC byte offset (`0..0xFFE0`) or `STUB_NO_IC_SITE`.
+/// When `budget_no_fwd_dec` skipped the block's budget debit, toggles bit 0 relative
+/// to bit 31 (`off | 1` or `0xFFFF_FFFE`) so `stub_lookup_*` / `stub_ret_ras` detect
+/// `(w1[0] ^ w1[31]) == 1` and debit `XBUD` by 1 instruction to guarantee indirect/ret
+/// cycles terminate while leaving `budget_no_fwd_dec == false` accounting bit-exact.
 priv fn emit_load_ic_site_off(mut em: Emitter, insn_rip: u64) {
+    let light = em.opts.pin_regs && em.opts.budget_no_fwd_dec && !em.budget_debited_at_entry
+    if em.stub_opts.mode != .None && light {
+        if em.stub_opts.enable_ic {
+            em.a.movz(false, R_T1, stub_ic_site_off(insn_rip) | 1u32, 0u32)
+        } else {
+            em.a.movn(false, R_T1, 1u32, 0u32)
+        }
+        return
+    }
     if em.stub_opts.enable_ic {
         em.a.movz(false, R_T1, stub_ic_site_off(insn_rip), 0u32)
     } else {
@@ -561,6 +658,19 @@ priv fn emit_stub_ret_pad_adr(mut em: Emitter, dst: u32, ret_rip: u64) {
 
 /// Emit the tail `chain_check`, shared normal epilogue, and deferred bailout stubs.
 priv fn emit_pinned_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
+    // 0. Deferred cold static-exit fallback bodies (emitted first so a pure-fallthrough
+    //    block with no other cold stubs keeps `b +1; mov_imm x0; b stub` tail-trimmable).
+    if !em.cold_exits.is_empty() {
+        let exits = std.mem.replace(mut em.cold_exits, [])
+        for ce in exits {
+            em.a.bind(ce.br_pos)
+            if ce.link_idx < em.links.len() && ce.br_pos < em.a.pos() {
+                em.links[ce.link_idx].orig_word = em.a.read(ce.br_pos)
+            }
+            emit_pinned_static_fallback_body(mut em, ce.target_rip, ce.reason)
+        }
+    }
+
     // 1. Entry budget pre-debit / exhaustion cold exit (only when `budget_debited_at_entry`).
     if em.budget_debited_at_entry {
         let debit = insn_count.to_u64() * 8u64
@@ -658,7 +768,7 @@ priv fn emit_pinned_epilogue_and_patch(mut em: Emitter, insn_count: u32) {
         let cur_b: u64 = 0u64
         for site in em.bail_sites {
             em.a.bind(site.branch_pos)
-            let _ = emit_flush_flag_state_to_cpu(mut em.a, site.flags, F_ALL, PINNED_CPU_REG)
+            let _ = emit_flush_flag_state_to_cpu(mut em.a, site.flags, site.live_mask, PINNED_CPU_REG)
             emit_x87_flush_top_raw(mut em.a, PINNED_CPU_REG, site.x87_top_known, site.x87_top_dirty, site.x87_sw_top_dirty)
             emit_pinned_bail_budget_adjust(mut em, insn_count, site.done_count)
             em.a.mov_imm(true, R_TMP, site.at_rip)
@@ -977,12 +1087,22 @@ priv fn emit_bail_br_kind(
     done_count: u32,
     kind: RuntimeBailKind,
 ) {
+    // Under pinned `budget_light`, flush only the live-in architectural flags at
+    // bailout sites (matching Rust `side_exit` and keeping pinned JIT/AOT instruction
+    // offsets aligned for hardware-fault PC recovery); non-pinned and strict
+    // `budget_light = false` compilations keep conservative `F_ALL`.
+    let live_mask = if em.opts.pin_regs && em.opts.budget_light {
+        em.cur_live_in
+    } else {
+        F_ALL
+    }
     em.bail_sites.push(BailSite {
         branch_pos: br_pos
         at_rip
         done_count
         kind
         flags: em.flags
+        live_mask
         x87_top_known: em.x87_top_known
         x87_top_dirty: em.x87_top_dirty
         x87_sw_top_dirty: em.x87_sw_top_dirty
