@@ -4884,3 +4884,153 @@ test "SyncHandleCache lookup invalidation, LazyCell boxed layout, uga_msg_wake, 
         assert js.contains("\"tier1_compiles\":15")
     }
 }
+
+priv fn sum_counts_for_rva(pairs: [(u64, u64)], rva: u64) -> u64 {
+    let total: u64 = 0u64
+    for p in pairs {
+        if p.1 == rva {
+            total += p.0
+        }
+    }
+    total
+}
+
+priv fn sum_nonblocking_while_shard_held(h: RunnerHandle, shard: u64, rva: u64) -> u64 {
+    std.sync.Shared.with(h.inner) { ri =>
+        sum_nonblocking_while_table_shard_held(ri.call_counts, h, shard, rva)
+    }
+}
+
+priv fn sum_nonblocking_while_table_shard_held(
+    t: std.sync.Shared<CallCountShards64>,
+    h: RunnerHandle,
+    shard: u64,
+    rva: u64,
+) -> u64 {
+    std.sync.Shared.with(t) { tbl =>
+        sum_nonblocking_while_one_shard_held(call_count_shards_64_get(tbl, shard), h, rva)
+    }
+}
+
+priv fn sum_nonblocking_while_one_shard_held(
+    sh: view CallCountShard,
+    h: RunnerHandle,
+    rva: u64,
+) -> u64 {
+    sh.mu.with { mut _cc =>
+        sum_counts_for_rva(collect_call_counts(h, true).view_of(), rva)
+    }
+}
+
+test "sharded call counts aggregate across 64 shards, boxed RunnerJitSlot round-trips, and PSO telemetry works with trace_gpu=false" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_exec.JitRunner.Disabled,
+        x86_eh.EhCallbackSyms,
+        RunnerSyms,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        OutputSink.Discard,
+    } {
+        assert std.mem.size_of<Vec<RunnerJitSlot>>() == 24u64
+        let tmp = std.r#test.TempDir.with_prefix("pr-g5p-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let (h, ch) = make_test_runner_handle(tmp.path(), 1u32, false, RunLimits.new(.Some(10_000u64), .Some(5u64), std.sys.Clock.now()))?
+        defer {
+            close_and_drop_spawn_ch(move ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+
+        // 1. 64 unique shard IDs before wrap, exact aggregation across shards & wrap,
+        //    and `RunnerThreadLocalLive` cached shard routing.
+        for i in 0u64..CALL_COUNT_SHARDS {
+            assert next_call_count_shard(h) == i
+        }
+        assert next_call_count_shard(h) == 0u64
+
+        let rva_a: u64 = 0x1000_0010u64
+        let rva_b: u64 = 0x2000_0020u64
+        let want_a: u64 = 0u64
+        for s in 0u64..70u64 {
+            let reps = (s % 3u64) + 1u64
+            for _ in 0u64..reps {
+                record_call_count_shard(h, s, rva_a)
+                want_a += 1u64
+            }
+        }
+        provide { RunnerThreadLocalLive(new_thread_local_state(0x1000u64, 0u64, 0x2000u64, true, 19u64)) } {
+            record_call_count(h, rva_b)
+            record_call_count(h, rva_b)
+            record_call_count(h, rva_a)
+            want_a += 1u64
+
+            // 2. Boxed 0/1-element `RunnerJitSlot` round-trip via `RunnerThreadLocalLive`.
+            assert !has_jit_engine(h)
+            assert take_jit_engine(h).is_empty()
+            put_jit_engine(h, x86_exec.ExecEngine.new(), RunnerFastThunkCfg {})
+            assert has_jit_engine(h)
+            let taken = take_jit_engine(h)
+            assert taken.len() == 1u64 && !has_jit_engine(h)
+            taken[0].hooks_synced = 77u64
+            put_jit_slot(h, move taken)
+            assert has_jit_engine(h)
+            let taken2 = take_jit_engine(h)
+            assert taken2.len() == 1u64 && taken2[0].hooks_synced == 77u64
+            put_jit_slot(h, move taken2)
+            destroy_jit_engine(h)
+            assert !has_jit_engine(h)
+        }
+        let blocking = collect_call_counts(h, false)
+        assert blocking.len() == 2u64
+        assert sum_counts_for_rva(blocking.view_of(), rva_a) == want_a
+        assert sum_counts_for_rva(blocking.view_of(), rva_b) == 2u64
+        let nonblocking = collect_call_counts(h, true)
+        assert nonblocking.len() == 2u64
+        assert sum_counts_for_rva(nonblocking.view_of(), rva_a) == want_a
+        assert sum_counts_for_rva(nonblocking.view_of(), rva_b) == 2u64
+
+        // Non-blocking snapshot skips a currently held shard instead of deadlocking.
+        assert sum_nonblocking_while_shard_held(h, 19u64, rva_b) == 0u64
+
+        // 3. `report-json` emits `pso_compiled`, `pso_failures`, `pso_archive_hits`, and
+        //    distinct `pso_memory_hits` even when `trace_gpu = false` (and `dispatch_d3d12_create_pso_unlocked`
+        //    increments `gpu_pso_ok`/`gpu_pso_err` unconditionally).
+        set_runner_trace_gpu(h, false)
+        std.sync.Shared.with(h.inner) { ri =>
+            let _ = ri.atomics.gpu_pso_ok.fetch_add(42u64, .Relaxed)
+            let _ = ri.atomics.gpu_pso_err.fetch_add(3u64, .Relaxed)
+        }
+        with_fence_waits(h) { mut q => q.pso_archive_hits = 19u64 }
+        let _ = dispatch_d3d12_create_pso_unlocked(h, 0u64, .Graphics, 0u64, 0u64, 0u64, 0u64, 0x1000u64)
+        let rep_path = std.path.join(tmp.path(), "rep-pso-notrace.json")
+        let ds = make_diag_state(
+            RunnerConfig {}, RunnerEnv {}, "demo", "demo.exe", tmp.path(),
+            .None, "jit", 1u32, 0u64, .Some(rep_path.clone()), .None, false,
+        )
+        install_diag_state(h, move ds)
+        finalize_and_write_diag_reports(h, .Some(rep_path.clone()), "demo.exe", EXIT_OK, "ok", 0u64, 0u64, [], 1u64, [], false)
+        let js = std.sys.Fs.read_text(rep_path)?
+        assert js.contains("\"pso_compiled\":42")
+        assert js.contains("\"pso_compiles\":42")
+        assert js.contains("\"pso_failures\":4")
+        assert js.contains("\"pso_archive_hits\":19")
+        assert js.contains("\"pso_memory_hits\":0")
+        assert js.contains("\"pso_initialized\":true")
+    }
+}

@@ -6954,6 +6954,14 @@ int32_t aspf_mtl4_mesh_pso_new(
             aspf_write_err_cstr(err, err_cap, "requiredThreadsPerMeshThreadgroup must be all zero or all non-zero");
             return ASPF_M4_ERR_INVALID_ARG;
         }
+        if (!has_fs_lib && opts->rasterization_enabled != 0u) {
+            for (uint32_t i = 0; i < color_count; ++i) {
+                if (colors[i].pixel_format != 0u) {
+                    aspf_write_err_cstr(err, err_cap, "mesh PSO requires a fragment function when rasterization is enabled with an active color attachment");
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+            }
+        }
         if (NSClassFromString(@"MTL4MeshRenderPipelineDescriptor") == Nil) {
             aspf_write_err_cstr(err, err_cap, "MTL4MeshRenderPipelineDescriptor unavailable");
             return ASPF_M4_ERR_UNSUPPORTED;
@@ -9056,6 +9064,14 @@ int32_t aspf_mtl4_mesh_pso_new_v4(
             (has_req_mesh && (opts->req_mesh_tg_x == 0u || opts->req_mesh_tg_y == 0u || opts->req_mesh_tg_z == 0u))) {
             aspf_write_err_cstr(err, err_cap, "mesh PSO required threadgroup dims must be all zero or all non-zero");
             return ASPF_M4_ERR_INVALID_ARG;
+        }
+        if (fs_fd == nil && opts->rasterization_enabled != 0u) {
+            for (uint32_t i = 0u; i < color_count; ++i) {
+                if (colors[i].pixel_format != 0u) {
+                    aspf_write_err_cstr(err, err_cap, "mesh PSO v4 requires a fragment function when rasterization is enabled with an active color attachment");
+                    return ASPF_M4_ERR_INVALID_ARG;
+                }
+            }
         }
         @autoreleasepool {
             BOOL arc_ok = YES;

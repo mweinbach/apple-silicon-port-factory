@@ -1751,6 +1751,20 @@ test "v3 mesh render pipeline and direct indirect mesh draw" {
             compiler, Archive.null(), PipelineSerializer.null(),
             Library.null(), "", mlib, "", mlib, "v3_mfs", colors, MeshRenderPipelineOpts.defaults(), "bad"
         )).is_err()
+        // Nil fragment with active color attachment & rasterization enabled must fail cleanly (no SIGABRT).
+        assert (try MeshRenderPipeline.new(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            Library.null(), "", mlib, "v3_ms", Library.null(), "", colors, MeshRenderPipelineOpts.defaults(), "no-fs-color"
+        )).is_err()
+        // Nil fragment with no color attachments & rasterization disabled is accepted by Metal 4.
+        let no_rast = MeshRenderPipelineOpts.defaults()
+        no_rast.rasterization_enabled = 0
+        let empty_colors: [ColorAttachmentDesc; 0] = []
+        let nr_pso = MeshRenderPipeline.new(
+            compiler, Archive.null(), PipelineSerializer.null(),
+            Library.null(), "", mlib, "v3_ms", Library.null(), "", empty_colors, no_rast, "no-fs-norast"
+        )?
+        release(nr_pso.handle())
 
         let mpso = MeshRenderPipeline.new(
             compiler, Archive.null(), PipelineSerializer.null(),

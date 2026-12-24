@@ -374,6 +374,20 @@ priv fn finalize_and_write_diag_reports(
     )
 }
 
+priv fn d3d12_pso_memory_hits(inner: LazyInner<win32_d3d12_com.D3d12ComState>) -> u64 {
+    if inner.state == LAZY_READY && !inner.val.is_empty() {
+        match inner.val[0].backend {
+            .Some(be) => {
+                let ps = be.psos.stats()
+                ps.graphics_pso_hits + ps.compute_pso_hits
+            }
+            .None => 0u64
+        }
+    } else {
+        0u64
+    }
+}
+
 priv fn finalize_and_write_diag_reports_mode(
     h: RunnerHandle,
     report_json_path: Option<str>,
@@ -399,14 +413,21 @@ priv fn finalize_and_write_diag_reports_mode(
         with_aot_rt(h) { mut rt => (rt.static_mods, rt.total_blocks) }
     }
     let (pso_ok, pso_err) = std.sync.Shared.with(h.inner) { ri =>
-        (ri.atomics.gpu_pso_ok.load(.Relaxed), ri.atomics.gpu_pso_err.load(.Relaxed))
+        (ri.atomics.gpu_pso_ok.load(.Acquire), ri.atomics.gpu_pso_err.load(.Acquire))
     }
-    let pso_hits = if nonblocking {
+    let pso_archive_hits = if nonblocking {
         std.sync.Shared.with(h.inner) { ri =>
             ri.ext.fence_waits.try_with { mut q => q.pso_archive_hits } ?? 0u64
         }
     } else {
         with_fence_waits(h) { mut q => q.pso_archive_hits }
+    }
+    let pso_mem_hits = std.sync.Shared.with(h.inner) { ri =>
+        if nonblocking {
+            std.sync.Shared.try_with_mutex(ri.ext.d3d12.mu) { mut inner => d3d12_pso_memory_hits(inner) } ?? 0u64
+        } else {
+            std.sync.Shared.with_mutex(ri.ext.d3d12.mu) { mut inner => d3d12_pso_memory_hits(inner) }
+        }
     }
     let st_stats = std.sync.Shared.with(h.inner) { ri =>
         if nonblocking {
@@ -440,7 +461,8 @@ priv fn finalize_and_write_diag_reports_mode(
         rep.static_aot_modules = sm
         rep.pso_compiled = pso_ok
         rep.pso_failures = pso_err
-        rep.pso_cache_hits = pso_hits
+        rep.pso_cache_hits = pso_mem_hits
+        rep.pso_archive_hits = pso_archive_hits
         rep.tier1_initialized = tier1_initialized
         rep.tier1_cache_hits = st_stats.hits
         rep.tier1_disk_hits = st_stats.disk_hits

@@ -1278,41 +1278,108 @@ test "phase 0c and 1a minmax daz gs teb stack tso ro range and dmb ishst" {
         let (cpu_pg, cpu_len) = alloc_rw_page()?
         let (teb_pg, teb_len) = alloc_rw_page()?
         let arena = x86_exec.JitArena.new(128u64 * 1024u64)?
+        let orig_fpcr = port_guest_mem.read_fpcr()
+        let has_afp = (port_guest_mem.cpu_features() & port_guest_mem.CPU_FEAT_AFP) != 0u32
         defer {
+            port_guest_mem.write_fpcr(orig_fpcr)
             let _ = try arena.close()
             let _ = try port_guest_mem.vm_free(cpu_pg, cpu_len)
             let _ = try port_guest_mem.vm_free(teb_pg, teb_len)
         }
 
-        // `minps`/`maxps`/`minpd`/`maxpd` under `hw_fpcr = true` bail when `MXCSR.DAZ = 1` (`0x9FC0`).
+        // `minps`/`maxps`/`minpd`/`maxpd` under `hw_fpcr = true` handle `MXCSR.DAZ = 1`
+        // (`0x9FC0`) inline without bailing, matching `x86_interp` bit-for-bit on
+        // `±subnorm`, `±0.0`, `NaN`, and normal lanes.
         let hw_opts = def
         hw_opts.hw_fpcr = true
         let mx_ftz_daz: u32 = 0x9FC0u32
+        let fpcr_ftz_daz = (orig_fpcr & (std.u64.MAX ^ x86_cpu.FPCR_GUEST_MASK))
+            | x86_cpu.mxcsr_to_fpcr(mx_ftz_daz, has_afp)
+        let ictx = x86_interp.InterpCtx.default()
         let orig_x0 = (0x8000_0001_0000_0001u64, 0x0000_0000_0000_0001u64)
+        let f32_pairs: [((u64, u64), (u64, u64)); 4] = [
+            (orig_x0, (0u64, 0u64)),
+            (
+                pack_f32x4(0x0000_0001u32, 0x8000_0001u32, 0x0000_0000u32, 0x8000_0000u32),
+                pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x8000_0001u32, 0x0000_0001u32),
+            ),
+            (
+                pack_f32x4(0x7FC0_1234u32, 0x0000_0001u32, 0x7F80_1234u32, 0x8000_0001u32),
+                pack_f32x4(0x8000_0001u32, 0x7FC0_5678u32, 0x0000_0000u32, 0x7F80_5678u32),
+            ),
+            (
+                pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x0000_0001u32, 0xBF80_0000u32),
+                pack_f32x4(0x0000_0000u32, 0x8000_0000u32, 0x3F80_0000u32, 0x8000_0001u32),
+            ),
+        ]
+        let f64_pairs: [((u64, u64), (u64, u64)); 4] = [
+            (orig_x0, (0u64, 0u64)),
+            (
+                (0x0000_0000_0000_0001u64, 0x8000_0000_0000_0001u64),
+                (0x8000_0000_0000_0000u64, 0x0000_0000_0000_0000u64),
+            ),
+            (
+                (0x7FF8_0000_0000_1234u64, 0x0000_0000_0000_0001u64),
+                (0x8000_0000_0000_0001u64, 0x7FF0_0000_0000_5678u64),
+            ),
+            (
+                (0x8000_0000_0000_0000u64, 0xBFF0_0000_0000_0000u64),
+                (0x0000_0000_0000_0000u64, 0x8000_0000_0000_0001u64),
+            ),
+        ]
         for mn in [x86_ir.Mnemonic.Minps, .Maxps, .Minpd, .Maxpd] {
-            let c = seed_cpu()
-            c.set_mxcsr(mx_ftz_daz)
-            c.xmm_set(0u8, orig_x0.0, orig_x0.1)
-            c.xmm_set(1u8, 0u64, 0u64)
-            let r = run_single_ext(mut arena, cpu_pg, ins2(mn, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x4000u64), hw_opts, mut c, 8u64)?
-            assert r.reason == .Bailout && r.raw_x0 == x86_jit.EXIT_BAILOUT
-            assert c.rip == 0x4000u64 && r.insns_executed == 0u64 && c.xmm_get(0u8) == orig_x0
+            let is_f64 = mn == .Minpd || mn == .Maxpd
+            let ins = ins2(mn, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x4000u64)
+            let mblk = compile_ext_insn(ins, hw_opts)?
+            let _ = x86_jit.emit_block_to_arena(mut mblk, mut arena)?
+            for pi in 0u64..4u64 {
+                let (va, vb) = if is_f64 { f64_pairs[pi] } else { f32_pairs[pi] }
+                let ref_c = seed_cpu()
+                ref_c.rip = 0x4000u64
+                ref_c.set_mxcsr(mx_ftz_daz)
+                ref_c.xmm_set(0u8, va.0, va.1)
+                ref_c.xmm_set(1u8, vb.0, vb.1)
+                assert x86_interp.step(mut ref_c, ins, ictx)? == .Step
+
+                let c = seed_cpu()
+                c.rip = 0x4000u64
+                c.set_mxcsr(mx_ftz_daz)
+                c.xmm_set(0u8, va.0, va.1)
+                c.xmm_set(1u8, vb.0, vb.1)
+                port_guest_mem.write_fpcr(fpcr_ftz_daz)
+                let r = x86_jit.exec_block_with_buf(mblk.host_addr, cpu_pg, mut c, 8u64)?
+                port_guest_mem.write_fpcr(orig_fpcr)
+                assert r.reason == .Fallthrough && r.next_rip == 0x4004u64
+                assert c.rip == 0x4004u64 && r.insns_executed == 1u64
+                assert c.xmm_get(0u8) == ref_c.xmm_get(0u8) && c.xmm_get(1u8) == ref_c.xmm_get(1u8)
+            }
         }
-        // `[addps; minps]` under `hw_fpcr = true` with `MXCSR = 0x9FC0`: `addps` runs, `minps` bails!
-        let blk = compile_ext_block([
-            ins2(.Addps, x86_ir.Operand.reg(.XMM2), x86_ir.Operand.reg(.XMM3), 0u32, 128u16, 0x5000u64),
-            ins2(.Minps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x5004u64),
-        ], hw_opts)?
+        // `[addps; minps]` under `hw_fpcr = true` with `MXCSR = 0x9FC0`: both execute without bailing.
+        let add_ins = ins2(.Addps, x86_ir.Operand.reg(.XMM2), x86_ir.Operand.reg(.XMM3), 0u32, 128u16, 0x5000u64)
+        let min_ins = ins2(.Minps, x86_ir.Operand.reg(.XMM0), x86_ir.Operand.reg(.XMM1), 0u32, 128u16, 0x5004u64)
+        let blk = compile_ext_block([add_ins.clone(), min_ins.clone()], hw_opts)?
         let _ = x86_jit.emit_block_to_arena(mut blk, mut arena)?
+        let ref2 = seed_cpu()
+        ref2.rip = 0x5000u64
+        ref2.set_mxcsr(mx_ftz_daz)
+        ref2.xmm_set(0u8, orig_x0.0, orig_x0.1)
+        ref2.xmm_set(1u8, pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x7FC0_0001u32, 0x8000_0001u32).0, pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x7FC0_0001u32, 0x8000_0001u32).1)
+        ref2.xmm_set(2u8, pack_f32x4(0x8000_0001u32, 0x0000_0001u32, 0x3F80_0000u32, 0x8000_0000u32).0, pack_f32x4(0x8000_0001u32, 0x0000_0001u32, 0x3F80_0000u32, 0x8000_0000u32).1)
+        ref2.xmm_set(3u8, pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x0000_0001u32, 0x0000_0000u32).0, pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x0000_0001u32, 0x0000_0000u32).1)
+        assert x86_interp.step(mut ref2, add_ins, ictx)? == .Step
+        assert x86_interp.step(mut ref2, min_ins, ictx)? == .Step
         let c2 = seed_cpu()
+        c2.rip = 0x5000u64
         c2.set_mxcsr(mx_ftz_daz)
         c2.xmm_set(0u8, orig_x0.0, orig_x0.1)
-        c2.xmm_set(1u8, 0u64, 0u64)
-        c2.xmm_set(2u8, 0u64, 0u64)
-        c2.xmm_set(3u8, 0u64, 0u64)
+        c2.xmm_set(1u8, pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x7FC0_0001u32, 0x8000_0001u32).0, pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x7FC0_0001u32, 0x8000_0001u32).1)
+        c2.xmm_set(2u8, pack_f32x4(0x8000_0001u32, 0x0000_0001u32, 0x3F80_0000u32, 0x8000_0000u32).0, pack_f32x4(0x8000_0001u32, 0x0000_0001u32, 0x3F80_0000u32, 0x8000_0000u32).1)
+        c2.xmm_set(3u8, pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x0000_0001u32, 0x0000_0000u32).0, pack_f32x4(0x8000_0000u32, 0x0000_0000u32, 0x0000_0001u32, 0x0000_0000u32).1)
+        port_guest_mem.write_fpcr(fpcr_ftz_daz)
         let r2 = x86_jit.exec_block_with_buf(blk.host_addr, cpu_pg, mut c2, 8u64)?
-        assert r2.reason == .Bailout && r2.insns_executed == 1u64 && c2.rip == 0x5004u64
-        assert c2.xmm_get(0u8) == orig_x0
+        port_guest_mem.write_fpcr(orig_fpcr)
+        assert r2.reason == .Fallthrough && r2.next_rip == 0x5008u64 && r2.insns_executed == 2u64 && c2.rip == 0x5008u64
+        assert c2.xmm_get(0u8) == ref2.xmm_get(0u8) && c2.xmm_get(2u8) == ref2.xmm_get(2u8)
 
         // `minps` with `RC = RZ` (`DAZ == FTZ == 0`) stays in JIT under `hw_fpcr = true`.
         let c3 = seed_cpu()

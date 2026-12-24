@@ -960,16 +960,20 @@ priv fn dispatch_d3d12_create_pso_unlocked(
             }
         }
     }
-    if trace {
-        let ok = hr == 0u32
-        let cnt = std.sync.Shared.with(h.inner) { ri =>
-            if ok {
-                let _ = ri.atomics.gpu_pso_ok.fetch_add(1u64, .Relaxed)
-            } else {
-                let _ = ri.atomics.gpu_pso_err.fetch_add(1u64, .Relaxed)
-            }
-            ri.atomics.gpu_pso_ok.load(.Relaxed) + ri.atomics.gpu_pso_err.load(.Relaxed)
+    let ok = hr == 0u32
+    let cnt = std.sync.Shared.with(h.inner) { ri =>
+        if ok {
+            let _ = ri.atomics.gpu_pso_ok.fetch_add(1u64, .Relaxed)
+        } else {
+            let _ = ri.atomics.gpu_pso_err.fetch_add(1u64, .Relaxed)
         }
+        if trace {
+            ri.atomics.gpu_pso_ok.load(.Relaxed) + ri.atomics.gpu_pso_err.load(.Relaxed)
+        } else {
+            0u64
+        }
+    }
+    if trace {
         if comp_ms >= 100u64 {
             if has_bstats {
                 let lms = bstats.lower_ns / 1_000_000u64
@@ -1367,27 +1371,7 @@ priv fn emit_gpu_and_call_summary_mode(h: RunnerHandle, nonblocking: bool) needs
     let show = verbose || trace
     if !show { return }
     let counts: Vec<(u64, u64)> = if trace {
-        if nonblocking {
-            std.sync.Shared.with(h.inner) { ri =>
-                ri.call_counts.try_with { mut cc =>
-                    let pairs: Vec<(u64, u64)> = []
-                    for k in cc.keys_view() {
-                        if cc.lookup(k) is .Some(c) { pairs.push((c, k)) }
-                    }
-                    pairs
-                } ?? []
-            }
-        } else {
-            with_call_counts(h) { mut cc =>
-                let pairs: Vec<(u64, u64)> = []
-                for k in cc.keys_view() {
-                    if cc.lookup(k) is .Some(c) {
-                        pairs.push((c, k))
-                    }
-                }
-                pairs
-            }
-        }
+        collect_call_counts(h, nonblocking)
     } else {
         []
     }

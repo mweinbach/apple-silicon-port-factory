@@ -1601,6 +1601,7 @@ test "boot report emits aligned schema and parses via factory_doctor report_diff
     r.jit_fallbacks = 7
     r.pso_compiled = 12
     r.pso_cache_hits = 88
+    r.pso_archive_hits = 37
     r.tier1_compiles = 4
     r.tier1_cache_hits = 40
     r.tier1_disk_hits = 3
@@ -1652,6 +1653,7 @@ test "boot report emits aligned schema and parses via factory_doctor report_diff
     assert parsed.aot_fallbacks.total_fallbacks == 7
     assert parsed.pso_compiles == 12
     assert parsed.pso_memory_hits == 88
+    assert parsed.pso_archive_hits == 37
     assert parsed.tier1_disk_hits == 3
     assert parsed.stubs.total_hits == 5
     assert parsed.unresolved_imports == ["user32.dll!MissingApi"]
@@ -1673,6 +1675,14 @@ test "boot report emits aligned schema and parses via factory_doctor report_diff
     let disk_json = r_disk.to_json()
     assert disk_json.contains("\"tier1_initialized\":true")
     assert disk_json.contains("\"tier1_disk_hits\":2")
+
+    // `pso_archive_hits` alone marks `pso_initialized: true` and keeps `pso_memory_hits: 0`.
+    let r_arc = BootReport.new("arc_app")
+    r_arc.pso_archive_hits = 5
+    let arc_json = r_arc.to_json()
+    assert arc_json.contains("\"pso_initialized\":true")
+    assert arc_json.contains("\"pso_memory_hits\":0")
+    assert arc_json.contains("\"pso_archive_hits\":5")
 }
 
 test "frame breakdown supports thread roles range filtering and pc sample ring" {

@@ -1346,15 +1346,26 @@ pub fn MeshRenderPipeline.create_from_desc(
     }
     let mtl_dev = try { dev.mtl_device()? } catch { e => fail err_from_resource(e) }
     let blend = try { d3d12_pipeline.translate_blend_state(desc.blend)? } catch { e => fail err_from_pipeline(e) }
+    let active_colors: u64 = 0u64
     let colors: Vec<port_metal4.ColorAttachmentDesc> = Vec.with_capacity(desc.rtv_formats.len())
     for i in 0u64..desc.rtv_formats.len() {
         let dxgi = desc.rtv_formats[i]
+        if dxgi != 0u32 { active_colors += 1u64 }
         let mtl_fmt = if dxgi == 0u32 { port_metal4.PIXEL_FORMAT_INVALID } else { d3d12_types.format_info(dxgi).mtl }
         let att_idx = if desc.blend.independent_blend_enable != 0i32 { i } else { 0u64 }
         colors.push(blend.attachments[att_idx].to_color_attachment(mtl_fmt, true))
     }
+    let raster_enabled = d3d12_pipeline.resolve_rasterization_enabled(
+        desc.pixel.is_some(), active_colors, desc.dsv_format, .None,
+    )
+    if desc.pixel.is_none() && raster_enabled && active_colors > 0u64 {
+        fail .InvalidArg {
+            message: "mesh pipeline requires a pixel shader when rasterization is enabled with active color attachments"
+        }
+    }
     let opts = port_metal4.MeshRenderPipelineOpts.defaults()
     opts.raster_sample_count = desc.sample_count
+    opts.rasterization_enabled = if raster_enabled { 1u32 } else { 0u32 }
     opts.alpha_to_coverage = if blend.alpha_to_coverage {
         port_metal4.ALPHA_TO_COVERAGE_ENABLED
     } else {

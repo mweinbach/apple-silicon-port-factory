@@ -195,11 +195,12 @@ priv linear struct ThreadLocalState {
     stack_limit: u64
     stack_base: u64
     is_worker: bool
+    call_shard: u64
     active_rsp: std.sync.Atomic<u64>
     has_jit: std.sync.Atomic<u32>
     teb_tls_reg: std.sync.Atomic<u64>
     thunk_gen: std.sync.Atomic<u64>
-    jit_slot: std.sync.Mutex<Option<RunnerJitSlot>>
+    jit_slot: std.sync.Mutex<Vec<RunnerJitSlot>>
     thunk_cache: std.sync.Mutex<Map<u64, u64>>
 }
 
@@ -208,24 +209,26 @@ priv fn new_thread_local_state(
     stack_limit: u64,
     stack_base: u64,
     is_worker: bool,
+    call_shard: u64,
 ) -> ThreadLocalState {
     ThreadLocalState {
         teb_va
         stack_limit
         stack_base
         is_worker
+        call_shard: call_shard & (CALL_COUNT_SHARDS - 1u64)
         active_rsp: std.sync.Atomic.new(stack_base)
         has_jit: std.sync.Atomic.new(0u32)
         teb_tls_reg: std.sync.Atomic.new(0u64)
         thunk_gen: std.sync.Atomic.new(0u64)
-        jit_slot: std.sync.Mutex.new(.None)
+        jit_slot: std.sync.Mutex.new([])
         thunk_cache: std.sync.Mutex.new(Map.new())
     }
 }
 
 priv fn close_thread_local_state(move st: ThreadLocalState) {
     let ThreadLocalState {
-        teb_va: _, stack_limit: _, stack_base: _, is_worker: _,
+        teb_va: _, stack_limit: _, stack_base: _, is_worker: _, call_shard: _,
         active_rsp: _, has_jit: _, teb_tls_reg: _, thunk_gen: _,
         jit_slot, thunk_cache,
     } = st
@@ -238,9 +241,10 @@ priv fn close_thread_local_state(move st: ThreadLocalState) {
 priv service RunnerThreadLocal default RunnerThreadLocalNone {
     fn get_frame() -> Option<ThreadFrame>
     fn set_active_rsp(rsp: u64) -> bool
+    fn call_shard() -> u64
     fn has_jit() -> Option<bool>
-    fn take_jit() -> Option<Option<RunnerJitSlot>>
-    fn put_jit(move slot: RunnerJitSlot) -> Option<RunnerJitSlot>
+    fn take_jit() -> Option<Vec<RunnerJitSlot>>
+    fn put_jit(move slot: Vec<RunnerJitSlot>) -> Vec<RunnerJitSlot>
     fn set_teb_tls_registered(teb: u64) -> bool
     fn get_teb_tls_registered() -> u64
     fn lookup_thunk(va: u64, gen: u64) -> u64
@@ -250,9 +254,10 @@ priv service RunnerThreadLocal default RunnerThreadLocalNone {
 priv layer RunnerThreadLocalNone: RunnerThreadLocal {
     fn get_frame() -> Option<ThreadFrame> { .None }
     fn set_active_rsp(_rsp: u64) -> bool { false }
+    fn call_shard() -> u64 { 0u64 }
     fn has_jit() -> Option<bool> { .None }
-    fn take_jit() -> Option<Option<RunnerJitSlot>> { .None }
-    fn put_jit(move slot: RunnerJitSlot) -> Option<RunnerJitSlot> { .Some(move slot) }
+    fn take_jit() -> Option<Vec<RunnerJitSlot>> { .None }
+    fn put_jit(move slot: Vec<RunnerJitSlot>) -> Vec<RunnerJitSlot> { move slot }
     fn set_teb_tls_registered(_teb: u64) -> bool { false }
     fn get_teb_tls_registered() -> u64 { 0u64 }
     fn lookup_thunk(_va: u64, _gen: u64) -> u64 { 0u64 }
@@ -277,26 +282,31 @@ priv layer RunnerThreadLocalLive(move st: ThreadLocalState): RunnerThreadLocal {
         true
     }
 
+    fn call_shard() -> u64 {
+        st.call_shard
+    }
+
     fn has_jit() -> Option<bool> {
         .Some(st.has_jit.load(.Relaxed) != 0u32)
     }
 
-    fn take_jit() -> Option<Option<RunnerJitSlot>> {
-        let got = st.jit_slot.with { mut slot => std.mem.take(mut slot) }
-        if got.is_some() {
+    fn take_jit() -> Option<Vec<RunnerJitSlot>> {
+        let got: Vec<RunnerJitSlot> = st.jit_slot.with { mut slot =>
+            if slot.is_empty() { [] } else { std.mem.replace(mut slot, []) }
+        }
+        if !got.is_empty() {
             st.has_jit.store(0u32, .Relaxed)
         }
         .Some(move got)
     }
 
-    fn put_jit(move slot: RunnerJitSlot) -> Option<RunnerJitSlot> {
-        let staged = std.sync.Mutex.new(Option<RunnerJitSlot>.Some(move slot))
+    fn put_jit(move slot: Vec<RunnerJitSlot>) -> Vec<RunnerJitSlot> {
+        let pending = move slot
         st.jit_slot.with { mut dst =>
-            dst = staged.with { mut src => std.mem.take(mut src) }
+            dst = std.mem.replace(mut pending, [])
         }
-        let _ = std.sync.Mutex.into_inner(move staged)
         st.has_jit.store(1u32, .Relaxed)
-        .None
+        []
     }
 
     fn set_teb_tls_registered(teb: u64) -> bool {
@@ -1060,6 +1070,97 @@ priv struct RunnerJitSlot {
     fast_thunk_tls_mask_synced: u64
 }
 
+priv const CALL_COUNT_SHARDS: u64 = 64u64
+
+priv struct CallCountShard {
+    mu: std.sync.Mutex<Map<u64, u64>>
+    _pad: [u64; 10]
+}
+
+priv fn new_call_count_shard() -> CallCountShard {
+    CallCountShard {
+        mu: std.sync.Mutex.new(Map.new())
+        _pad: [0u64; 10]
+    }
+}
+
+priv fn close_call_count_shard(move sh: CallCountShard) {
+    let CallCountShard { mu, _pad: _ } = sh
+    let _ = std.sync.Mutex.into_inner(move mu)
+}
+
+priv struct CallCountShards16 {
+    s0: CallCountShard, s1: CallCountShard, s2: CallCountShard, s3: CallCountShard
+    s4: CallCountShard, s5: CallCountShard, s6: CallCountShard, s7: CallCountShard
+    s8: CallCountShard, s9: CallCountShard, s10: CallCountShard, s11: CallCountShard
+    s12: CallCountShard, s13: CallCountShard, s14: CallCountShard, s15: CallCountShard
+}
+
+priv fn new_call_count_shards_16() -> CallCountShards16 {
+    CallCountShards16 {
+        s0: new_call_count_shard(), s1: new_call_count_shard(), s2: new_call_count_shard(), s3: new_call_count_shard()
+        s4: new_call_count_shard(), s5: new_call_count_shard(), s6: new_call_count_shard(), s7: new_call_count_shard()
+        s8: new_call_count_shard(), s9: new_call_count_shard(), s10: new_call_count_shard(), s11: new_call_count_shard()
+        s12: new_call_count_shard(), s13: new_call_count_shard(), s14: new_call_count_shard(), s15: new_call_count_shard()
+    }
+}
+
+priv fn close_call_count_shards_16(move v: CallCountShards16) {
+    let CallCountShards16 { s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 } = v
+    close_call_count_shard(move s0); close_call_count_shard(move s1); close_call_count_shard(move s2); close_call_count_shard(move s3)
+    close_call_count_shard(move s4); close_call_count_shard(move s5); close_call_count_shard(move s6); close_call_count_shard(move s7)
+    close_call_count_shard(move s8); close_call_count_shard(move s9); close_call_count_shard(move s10); close_call_count_shard(move s11)
+    close_call_count_shard(move s12); close_call_count_shard(move s13); close_call_count_shard(move s14); close_call_count_shard(move s15)
+}
+
+priv fn call_count_shards_16_get(v: view CallCountShards16, idx: u64) -> view CallCountShard {
+    match idx {
+        0u64 => v.s0, 1u64 => v.s1, 2u64 => v.s2, 3u64 => v.s3
+        4u64 => v.s4, 5u64 => v.s5, 6u64 => v.s6, 7u64 => v.s7
+        8u64 => v.s8, 9u64 => v.s9, 10u64 => v.s10, 11u64 => v.s11
+        12u64 => v.s12, 13u64 => v.s13, 14u64 => v.s14, _ => v.s15
+    }
+}
+
+priv struct CallCountShards64 {
+    r0: CallCountShards16
+    r1: CallCountShards16
+    r2: CallCountShards16
+    r3: CallCountShards16
+}
+
+priv fn new_call_count_shards() -> std.sync.Shared<CallCountShards64> {
+    std.sync.Shared.new(CallCountShards64 {
+        r0: new_call_count_shards_16()
+        r1: new_call_count_shards_16()
+        r2: new_call_count_shards_16()
+        r3: new_call_count_shards_16()
+    })
+}
+
+priv fn close_call_count_shards(move shards: std.sync.Shared<CallCountShards64>) {
+    std.sync.Shared.release_with(move shards) { move v =>
+        let CallCountShards64 { r0, r1, r2, r3 } = v
+        close_call_count_shards_16(move r0)
+        close_call_count_shards_16(move r1)
+        close_call_count_shards_16(move r2)
+        close_call_count_shards_16(move r3)
+    }
+}
+
+priv fn call_count_shards_64_row(v: view CallCountShards64, hi: u64) -> view CallCountShards16 {
+    match hi {
+        0u64 => v.r0
+        1u64 => v.r1
+        2u64 => v.r2
+        _ => v.r3
+    }
+}
+
+priv fn call_count_shards_64_get(v: view CallCountShards64, idx: u64) -> view CallCountShard {
+    call_count_shards_16_get(call_count_shards_64_row(v, (idx >> 4u32) & 3u64), idx & 15u64)
+}
+
 priv struct RunnerInner {
     nt: std.sync.Mutex<Option<win32_ntdll.NtdllState>>
     k32: std.sync.Mutex<Option<win32_kernel32.Kernel32State>>
@@ -1071,12 +1172,13 @@ priv struct RunnerInner {
     reg_state: std.sync.Mutex<Option<win32_registry.RegistryState>>
     com: std.sync.Mutex<Option<win32_com_shell.ComShellState>>
     ext: ExtStates
-    jit_engines: std.sync.Mutex<Map<u64, RunnerJitSlot>>
+    jit_engines: std.sync.Mutex<Map<u64, Vec<RunnerJitSlot>>>
     aot_table: std.sync.Mutex<x86_jit_exec.AotCodeTable>
     aot_rt: std.sync.Mutex<AotRuntime>
     mapper: std.sync.Mutex<Option<port_mapper.ImageMapper>>
     meta: std.sync.Mutex<SharedMeta>
-    call_counts: std.sync.Mutex<Map<u64, u64>>
+    call_counts: std.sync.Shared<CallCountShards64>
+    next_call_shard: std.sync.Atomic<u64>
     atomics: RunnerAtomics
     cv_wakes: std.sync.Shared<WakeBucket256>
     sync_wakes: std.sync.Shared<WakeBucket256>
@@ -1132,7 +1234,8 @@ priv fn new_runner_handle(
         aot_rt: std.sync.Mutex.new(move aot_rt)
         mapper: std.sync.Mutex.new(move mapper)
         meta: std.sync.Mutex.new(move meta)
-        call_counts: std.sync.Mutex.new(Map.new())
+        call_counts: new_call_count_shards()
+        next_call_shard: std.sync.Atomic.new(0u64)
         atomics: move atomics
         cv_wakes: new_wake_table_256()
         sync_wakes: new_wake_table_256()
@@ -1156,7 +1259,7 @@ priv fn RunnerHandle.share(h: RunnerHandle) -> RunnerHandle {
 priv fn close_runner_inner(move r: RunnerInner) {
     let RunnerInner {
         nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext,
-        jit_engines, aot_table, aot_rt, mapper, meta, call_counts, atomics: _,
+        jit_engines, aot_table, aot_rt, mapper, meta, call_counts, next_call_shard: _, atomics: _,
         cv_wakes, sync_wakes, sync_global_wake, exit_wake, uga_msg_wake, slot_wakes,
         last_code_gen: _, code_inv, code_inv_seq: _, tls_alloc_mask_lo: _, spawn_tx,
     } = r
@@ -1168,7 +1271,7 @@ priv fn close_runner_inner(move r: RunnerInner) {
     close_wake_bucket(move sync_global_wake)
     close_wake_table_256(move sync_wakes)
     close_wake_table_256(move cv_wakes)
-    let _ = std.sync.Mutex.into_inner(move call_counts)
+    close_call_count_shards(move call_counts)
     let _ = std.sync.Mutex.into_inner(move jit_engines)
     let aot_table_val = std.sync.Mutex.into_inner(move aot_table)
     aot_table_val.destroy()
@@ -1216,8 +1319,10 @@ priv fn with_meta<R: ?Discard>(h: RunnerHandle, f: |mut SharedMeta| -> R from { 
     std.sync.Shared.with(h.inner) { ri => ri.meta.with(f) }
 }
 
-priv fn with_call_counts<R: ?Discard>(h: RunnerHandle, f: |mut Map<u64, u64>| -> R from { f }) -> R {
-    std.sync.Shared.with(h.inner) { ri => ri.call_counts.with(f) }
+priv fn next_call_count_shard(h: RunnerHandle) -> u64 {
+    std.sync.Shared.with(h.inner) { ri =>
+        ri.next_call_shard.fetch_add(1u64, .Relaxed) & (CALL_COUNT_SHARDS - 1u64)
+    }
 }
 
 priv fn with_crt_files<R: ?Discard>(h: RunnerHandle, f: |mut CrtFileTable| -> R from { f }) -> R {
@@ -1252,7 +1357,7 @@ priv fn with_aot_table<R: ?Discard>(h: RunnerHandle, f: |mut x86_jit_exec.AotCod
     std.sync.Shared.with(h.inner) { ri => ri.aot_table.with(f) }
 }
 
-priv fn with_jit_engines<R: ?Discard>(h: RunnerHandle, f: |mut Map<u64, RunnerJitSlot>| -> R from { f }) -> R {
+priv fn with_jit_engines<R: ?Discard>(h: RunnerHandle, f: |mut Map<u64, Vec<RunnerJitSlot>>| -> R from { f }) -> R {
     std.sync.Shared.with(h.inner) { ri => ri.jit_engines.with(f) }
 }
 
@@ -1497,11 +1602,79 @@ priv fn meta_get_pending(h: RunnerHandle) -> PendingStop {
         }
 }
 
-priv fn record_call_count(h: RunnerHandle, rva: u64) {
-    with_call_counts(h) { mut cc =>
+priv fn call_count_shard_inc(sh: view CallCountShard, rva: u64) {
+    sh.mu.with { mut cc =>
         let prev = cc.lookup(rva) ?? 0u64
         cc.insert(rva, prev + 1u64)
     }
+}
+
+priv fn call_count_table_inc(t: std.sync.Shared<CallCountShards64>, idx: u64, rva: u64) {
+    std.sync.Shared.with(t) { tbl =>
+        call_count_shard_inc(call_count_shards_64_get(tbl, idx), rva)
+    }
+}
+
+priv fn record_call_count_shard(h: RunnerHandle, shard: u64, rva: u64) {
+    let idx = shard & (CALL_COUNT_SHARDS - 1u64)
+    std.sync.Shared.with(h.inner) { ri =>
+        call_count_table_inc(ri.call_counts, idx, rva)
+    }
+}
+
+priv fn record_call_count(h: RunnerHandle, rva: u64) needs { RunnerThreadLocal } {
+    record_call_count_shard(h, RunnerThreadLocal.call_shard(), rva)
+}
+
+priv fn snapshot_call_count_map(cc: Map<u64, u64>) -> Vec<(u64, u64)> {
+    if cc.len() == 0u64 {
+        return []
+    }
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity(cc.len())
+    for k in cc.keys_view() {
+        if cc.lookup(k) is .Some(c) {
+            pairs.push((k, c))
+        }
+    }
+    pairs
+}
+
+priv fn call_count_shard_snapshot(sh: view CallCountShard, nonblocking: bool) -> Vec<(u64, u64)> {
+    if nonblocking {
+        sh.mu.try_with { mut cc => snapshot_call_count_map(cc) } ?? []
+    } else {
+        sh.mu.with { mut cc => snapshot_call_count_map(cc) }
+    }
+}
+
+priv fn call_count_table_snapshot_shard(
+    t: std.sync.Shared<CallCountShards64>,
+    idx: u64,
+    nonblocking: bool,
+) -> Vec<(u64, u64)> {
+    std.sync.Shared.with(t) { tbl =>
+        call_count_shard_snapshot(call_count_shards_64_get(tbl, idx), nonblocking)
+    }
+}
+
+priv fn collect_call_counts(h: RunnerHandle, nonblocking: bool) -> Vec<(u64, u64)> {
+    let merged: Map<u64, u64> = Map.new()
+    for i in 0u64..CALL_COUNT_SHARDS {
+        let shard_pairs = std.sync.Shared.with(h.inner) { ri =>
+            call_count_table_snapshot_shard(ri.call_counts, i, nonblocking)
+        }
+        for p in shard_pairs {
+            let prev = merged.lookup(p.0) ?? 0u64
+            merged.insert(p.0, prev + p.1)
+        }
+    }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(merged.len())
+    for k in merged.keys_view() {
+        if merged.lookup(k) is .Some(c) {
+            out.push((c, k))
+        }
+    }
+    out
 }
 
 priv fn set_runner_trace_gpu(h: RunnerHandle, enabled: bool) {
@@ -6310,27 +6483,26 @@ priv fn has_jit_engine(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemS
     with_jit_engines(h) { mut tbl => tbl.contains(tid) }
 }
 
-priv fn take_jit_engine(h: RunnerHandle) -> Option<RunnerJitSlot> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
-    if RunnerThreadLocal.take_jit() is .Some(slot_opt) {
-        return move slot_opt
+priv fn take_jit_engine(h: RunnerHandle) -> Vec<RunnerJitSlot> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if RunnerThreadLocal.take_jit() is .Some(slot_vec) {
+        return move slot_vec
     }
     let tid = current_jit_tid()
-    with_jit_engines(h) { mut tbl => tbl.remove(tid) }
+    with_jit_engines(h) { mut tbl => tbl.remove(tid) ?? [] }
 }
 
-priv fn put_jit_slot(h: RunnerHandle, move slot: RunnerJitSlot) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
-    let .Some(rem) = RunnerThreadLocal.put_jit(move slot) else {
+priv fn put_jit_slot(h: RunnerHandle, move slot: Vec<RunnerJitSlot>) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if slot.is_empty() {
+        return
+    }
+    let rem = RunnerThreadLocal.put_jit(move slot)
+    if rem.is_empty() {
         return
     }
     let tid = current_jit_tid()
-    let staged = std.sync.Mutex.new(Option<RunnerJitSlot>.Some(move rem))
     with_jit_engines(h) { mut tbl =>
-        let got = staged.with { mut b => std.mem.take(mut b) }
-        if got is .Some(s) {
-            tbl.insert(tid, move s)
-        }
+        tbl.insert(tid, std.mem.replace(mut rem, []))
     }
-    let _ = std.sync.Mutex.into_inner(move staged)
 }
 
 priv fn mark_teb_tls_registered(h: RunnerHandle, cur_teb: u64) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
@@ -6340,7 +6512,9 @@ priv fn mark_teb_tls_registered(h: RunnerHandle, cur_teb: u64) needs { port_gues
     let tid = current_jit_tid()
     with_jit_engines(h) { mut tbl =>
         if tbl.remove(tid) is .Some(s) {
-            s.teb_tls_registered = cur_teb
+            if !s.is_empty() {
+                s[0].teb_tls_registered = cur_teb
+            }
             tbl.insert(tid, move s)
         }
     }
@@ -6354,7 +6528,8 @@ priv fn put_jit_engine(
     let tid = current_jit_tid()
     let synced = with_meta(h) { mut m => m.jit_synced_hooks.lookup(tid) ?? 0u64 }
     let (init_cgen, init_iseq) = load_code_inv_cursor(h)
-    put_jit_slot(h, RunnerJitSlot {
+    let boxed: Vec<RunnerJitSlot> = Vec.with_capacity(1u64)
+    boxed.push(RunnerJitSlot {
         eng: move eng
         leaf_k32: Map.new()
         leaf_crt: Map.new()
@@ -6369,6 +6544,7 @@ priv fn put_jit_engine(
         ft: move ft
         fast_thunk_tls_mask_synced: 0u64
     })
+    put_jit_slot(h, move boxed)
 }
 
 priv fn host_has_lse2_tso() -> bool needs { port_guest_mem.GuestMemSys } {
@@ -6815,9 +6991,9 @@ priv fn destroy_jit_engine(
 ) needs { port_guest_mem.GuestMemSys, x86_exec.JitRunner, RunnerThreadLocal } {
     let tid = current_jit_tid()
     with_meta(h) { mut m => let _ = m.jit_synced_hooks.remove(tid) }
-    let eng_opt = take_jit_engine(h)
-    if eng_opt is .Some(slot) {
-        let _ = (try slot.eng.destroy_jit()).is_ok()
+    let eng_vec = take_jit_engine(h)
+    if !eng_vec.is_empty() {
+        let _ = (try eng_vec[0].eng.destroy_jit()).is_ok()
     }
 }
 
@@ -7895,25 +8071,25 @@ priv fn try_dispatch_runtime_exception(
 
 priv fn release_held_jit_slot(
     h: RunnerHandle,
-    mut held_slot: Option<RunnerJitSlot>,
+    mut held_slot: Vec<RunnerJitSlot>,
     mut cpu: x86_cpu.Cpu,
     x87_addr: u64,
     avx_addr: u64,
 ) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
-    if std.mem.take(mut held_slot) is .Some(s) {
+    if !held_slot.is_empty() {
         if cpu.jx.x87_state == x87_addr {
             if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
-                s.eng.set_x87_state(move st)
+                held_slot[0].eng.set_x87_state(move st)
             }
             cpu.jx.x87_state = 0u64
         }
         if cpu.jx.avx512_state == avx_addr {
             if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
-                s.eng.set_avx512_state(move ast)
+                held_slot[0].eng.set_avx512_state(move ast)
             }
             cpu.jx.avx512_state = 0u64
         }
-        put_jit_slot(h, move s)
+        put_jit_slot(h, std.mem.replace(mut held_slot, []))
     }
 }
 
@@ -7952,25 +8128,11 @@ priv fn run_guest_call_jit(
     let pending_calls: u64 = 0u64
     let last_fault_rip: u64 = 0u64
     let consec_faults: u32 = 0u32
-    let held_slot: Option<RunnerJitSlot> = .None
+    let held_slot: Vec<RunnerJitSlot> = []
     defer {
         if pending_steps > 0u64 { record_runner_steps(h, pending_steps) }
         if pending_calls > 0u64 { add_host_calls(h, pending_calls) }
-        if std.mem.take(mut held_slot) is .Some(s) {
-            if cpu.jx.x87_state == x87_addr {
-                if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
-                    s.eng.set_x87_state(move st)
-                }
-                cpu.jx.x87_state = 0u64
-            }
-            if cpu.jx.avx512_state == avx_addr {
-                if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
-                    s.eng.set_avx512_state(move ast)
-                }
-                cpu.jx.avx512_state = 0u64
-            }
-            put_jit_slot(h, move s)
-        }
+        release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
     }
 
     loop {
@@ -8032,18 +8194,15 @@ priv fn run_guest_call_jit(
             }
         }
 
-        let jslot = match std.mem.take(mut held_slot) {
-            .Some(s) => move s
-            .None => {
-                let .Some(s) = take_jit_engine(h) else {
-                    emit_stderr_line("error: JIT ExecEngine unavailable")
-                    return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit engine unavailable" })
-                }
-                move s
+        if held_slot.is_empty() {
+            held_slot = take_jit_engine(h)
+            if held_slot.is_empty() {
+                emit_stderr_line("error: JIT ExecEngine unavailable")
+                return .Stopped(.Fault { exit_code: EXIT_FAULT, reason: "jit engine unavailable" })
             }
         }
-        if hooks_total > jslot.hooks_synced {
-            let start_h = jslot.hooks_synced
+        if hooks_total > held_slot[0].hooks_synced {
+            let start_h = held_slot[0].hooks_synced
             let hook_delta: Vec<u64> = with_meta(h) { mut m =>
                     let total = m.hook_vas.len()
                     if start_h >= total {
@@ -8058,27 +8217,27 @@ priv fn run_guest_call_jit(
                     out
                 }
             for va in hook_delta {
-                if !jslot.eng.hooks.is_host_target(va) {
-                    let _ = (try jslot.eng.hooks.register(va, "thunk", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
+                if !held_slot[0].eng.hooks.is_host_target(va) {
+                    let _ = (try held_slot[0].eng.hooks.register(va, "thunk", "dispatch", x86_exec.HOOK_FLAG_NONE)).is_ok()
                 }
-                jslot.hooks_synced += 1u64
+                held_slot[0].hooks_synced += 1u64
             }
         }
         let tls_reg_now = RunnerThreadLocal.get_teb_tls_registered()
-        if tls_reg_now != 0u64 && jslot.teb_tls_registered != tls_reg_now {
-            jslot.teb_tls_registered = tls_reg_now
+        if tls_reg_now != 0u64 && held_slot[0].teb_tls_registered != tls_reg_now {
+            held_slot[0].teb_tls_registered = tls_reg_now
         }
         let cur_cgen = win32_ntdll.code_gen()
         let cur_iseq = load_code_inv_seq(h)
-        if jslot.last_decode_code_gen != cur_cgen || jslot.seen_inv_seq != cur_iseq {
-            sync_thread_code_invalidations(h, mut jslot)
+        if held_slot[0].last_decode_code_gen != cur_cgen || held_slot[0].seen_inv_seq != cur_iseq {
+            sync_thread_code_invalidations(h, mut held_slot[0])
         }
         if !verbose_mode
-            && (jslot.leaf_synced < k32_total
-                || jslot.leaf_crt_synced < crt_total
-                || jslot.d3d12_synced < d3d_total)
+            && (held_slot[0].leaf_synced < k32_total
+                || held_slot[0].leaf_crt_synced < crt_total
+                || held_slot[0].d3d12_synced < d3d_total)
         {
-            let (need_leaf, need_crt, need_d3d) = (jslot.leaf_synced, jslot.leaf_crt_synced, jslot.d3d12_synced)
+            let (need_leaf, need_crt, need_d3d) = (held_slot[0].leaf_synced, held_slot[0].leaf_crt_synced, held_slot[0].d3d12_synced)
             let (leaf_delta, crt_delta, d3d_delta) = with_meta(h) { mut m =>
                 let ld: Vec<(u64, u32)> = if need_leaf < m.leaf_k32_thunks.len() {
                     let out: Vec<(u64, u32)> = Vec.with_capacity(m.leaf_k32_thunks.len() - need_leaf)
@@ -8110,29 +8269,28 @@ priv fn run_guest_call_jit(
                 (ld, cd, dd)
             }
             for pair in leaf_delta {
-                jslot.leaf_k32.insert(pair.0, pair.1)
-                jslot.leaf_synced += 1u64
+                held_slot[0].leaf_k32.insert(pair.0, pair.1)
+                held_slot[0].leaf_synced += 1u64
             }
             for pair in crt_delta {
-                jslot.leaf_crt.insert(pair.0, pair.1)
-                jslot.leaf_crt_synced += 1u64
+                held_slot[0].leaf_crt.insert(pair.0, pair.1)
+                held_slot[0].leaf_crt_synced += 1u64
             }
             for va in d3d_delta {
-                let _ = jslot.d3d12_thunks.insert(va)
-                jslot.d3d12_synced += 1u64
+                let _ = held_slot[0].d3d12_thunks.insert(va)
+                held_slot[0].d3d12_synced += 1u64
             }
         }
-        sync_runner_jit_fast_thunks_for_burst(h, mut jslot, teb, ft_total, active_sft_base)
+        sync_runner_jit_fast_thunks_for_burst(h, mut held_slot[0], teb, ft_total, active_sft_base)
 
         if !entered {
             entered = true
             let ga = std.mem.take(mut init_args_opt) ?? x86_exec.GuestArgs.empty()
             let hc_opt: Option<x86_exec.HostCall> = .None
-            let exec_res = try jslot.eng.call_guest_jit(mut cpu, entry_rip, ga, burst_cap) { call, mut _c =>
+            let exec_res = try held_slot[0].eng.call_guest_jit(mut cpu, entry_rip, ga, burst_cap) { call, mut _c =>
                 hc_opt = .Some(call)
                 .Exit { code: JIT_HOST_CALL_STOP_CODE }
             }
-            held_slot = .Some(move jslot)
 
             match exec_res {
                 .Err(e) => {
@@ -8153,8 +8311,8 @@ priv fn run_guest_call_jit(
                     record_runner_steps(h, steps)
                     if steps > 0u64 { consec_faults = 0u32 }
                     if code == JIT_HOST_CALL_STOP_CODE && hc_opt is .Some(hc) {
-                        if std.mem.take(mut held_slot) is .Some(s) {
-                            put_jit_slot(h, move s)
+                        if !held_slot.is_empty() {
+                            put_jit_slot(h, std.mem.replace(mut held_slot, []))
                         }
                         if handle_host_call_result(h, hc.target_va, hc.return_rip, hc.call_rip, cpu_addr, sentinel, orig_rsp, mut cpu) is .Some(done) {
                             return done
@@ -8273,13 +8431,13 @@ priv fn run_guest_call_jit(
         ictx.features = runner_cpuid_features()
         ictx.topo = x86_cpu.CpuTopology.with_cores(jit_cpu_count)
         if cpu.jx.x87_state == 0u64 {
-            let x87_copy = jslot.eng.x87_state()
+            let x87_copy = held_slot[0].eng.x87_state()
             if (try x86_interp.write_x87_raw(x87_addr, x87_copy)).is_ok() {
                 cpu.jx.x87_state = x87_addr
             }
         }
         if cpu.jx.avx512_state == 0u64 {
-            let avx_copy = jslot.eng.avx512_state()
+            let avx_copy = held_slot[0].eng.avx512_state()
             if (try x86_avx512.write_avx512_raw(avx_addr, avx_copy)).is_ok() {
                 cpu.jx.avx512_state = avx_addr
             }
@@ -8289,9 +8447,9 @@ priv fn run_guest_call_jit(
             ictx,
             burst_cap,
             cpu_addr,
-            mut jslot.eng.cache,
-            mut jslot.eng.jit,
-            jslot.eng.hooks,
+            mut held_slot[0].eng.cache,
+            mut held_slot[0].eng.jit,
+            held_slot[0].eng.hooks,
         )
         // Fast-path uncontended, lock-free kernel32 leaf calls (both direct band
         // VAs and mapped IAT thunk VAs) without leaving the burst or touching
@@ -8301,7 +8459,7 @@ priv fn run_guest_call_jit(
             loop {
                 match burst {
                     .Stopped { stop: .HostCall { target_va, return_rip }, stats, .. } => {
-                        let kid_opt: Option<u32> = match jslot.leaf_k32.lookup(target_va) {
+                        let kid_opt: Option<u32> = match held_slot[0].leaf_k32.lookup(target_va) {
                             .Some(k) => .Some(k)
                             .None => if band_slot(target_va, BAND_KERNEL32_BASE, win32_kernel32.KERNEL32_EXPORT_COUNT.to_u64()) is .Some(kid) {
                                 let k32 = kid.to_u32()
@@ -8315,7 +8473,7 @@ priv fn run_guest_call_jit(
                             } else {
                                 0u64
                             }
-                            if try_fast_leaf_k32(kid32, cpu.gpr[x86_cpu.GPR_RCX], cpu.gpr[x86_cpu.GPR_RDX], tls_mask, jslot.teb_tls_registered == teb) is .Some(rax) {
+                            if try_fast_leaf_k32(kid32, cpu.gpr[x86_cpu.GPR_RCX], cpu.gpr[x86_cpu.GPR_RDX], tls_mask, held_slot[0].teb_tls_registered == teb) is .Some(rax) {
                                 if kid32 == win32_kernel32.EXP_LEAVE_CRITSEC {
                                     notify_lock_one(h, cpu.gpr[x86_cpu.GPR_RCX])
                                 } else if kid32 == win32_kernel32.EXP_RELEASE_SRW_EXCL || kid32 == win32_kernel32.EXP_RELEASE_SRW_SHARED {
@@ -8328,7 +8486,7 @@ priv fn run_guest_call_jit(
                                 false
                             }
                         } else {
-                            let cid_opt: Option<u32> = match jslot.leaf_crt.lookup(target_va) {
+                            let cid_opt: Option<u32> = match held_slot[0].leaf_crt.lookup(target_va) {
                                 .Some(c) => .Some(c)
                                 .None => if band_slot(target_va, BAND_CRT_BASE, win32_crt.CRT_SYMBOL_COUNT.to_u64()) is .Some(cid) {
                                     let c32 = cid.to_u32()
@@ -8352,7 +8510,6 @@ priv fn run_guest_call_jit(
                             cpu.rip = return_rip
                             if return_rip == sentinel {
                                 let ret_rax = cpu.gpr[x86_cpu.GPR_RAX]
-                                held_slot = .Some(move jslot)
                                 cpu.write_gpr(.RSP, orig_rsp)
                                 return .Returned { rax: ret_rax }
                             }
@@ -8370,9 +8527,9 @@ priv fn run_guest_call_jit(
                                 ictx,
                                 rem,
                                 cpu_addr,
-                                mut jslot.eng.cache,
-                                mut jslot.eng.jit,
-                                jslot.eng.hooks,
+                                mut held_slot[0].eng.cache,
+                                mut held_slot[0].eng.jit,
+                                held_slot[0].eng.hooks,
                             )
                             continue
                         }
@@ -8389,7 +8546,6 @@ priv fn run_guest_call_jit(
                 pending_calls = 0u64
             }
         }
-        held_slot = .Some(move jslot)
 
         match burst {
             .NullRip { stats } => {
@@ -8455,26 +8611,9 @@ priv fn run_guest_call_jit(
                         // `win32-d3d12-com` never invokes nested guest callbacks, so keep
                         // `held_slot` and `x87`/`avx512` attached across D3D12 COM calls.
                         let is_d3d = win32_d3d12_com.is_d3d12_va(target_va)
-                            || match held_slot {
-                                .Some(s) => s.d3d12_thunks.contains(target_va)
-                                .None => false
-                            }
+                            || (!held_slot.is_empty() && held_slot[0].d3d12_thunks.contains(target_va))
                         if !is_d3d {
-                            if std.mem.take(mut held_slot) is .Some(s) {
-                                if cpu.jx.x87_state == x87_addr {
-                                    if (try x86_interp.read_x87_raw(x87_addr)) is .Ok(st) {
-                                        s.eng.set_x87_state(move st)
-                                    }
-                                    cpu.jx.x87_state = 0u64
-                                }
-                                if cpu.jx.avx512_state == avx_addr {
-                                    if (try x86_avx512.read_avx512_raw(avx_addr)) is .Ok(ast) {
-                                        s.eng.set_avx512_state(move ast)
-                                    }
-                                    cpu.jx.avx512_state = 0u64
-                                }
-                                put_jit_slot(h, move s)
-                            }
+                            release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
                         }
                         if handle_host_call_result(h, target_va, return_rip, call_rip, cpu_addr, sentinel, orig_rsp, mut cpu) is .Some(done) {
                             return done
@@ -9476,7 +9615,7 @@ priv fn run_main_guest_body(
         RunnerEventSignaler(handle.share()),
         RunnerComRegistry(handle.share()),
         RunnerChainHooks(handle.share()),
-        RunnerThreadLocalLive(new_thread_local_state(teb_va, main_stack_limit, stack_base, false)),
+        RunnerThreadLocalLive(new_thread_local_state(teb_va, main_stack_limit, stack_base, false, next_call_count_shard(handle))),
     } {
         if jit_enabled || aot_only {
             let (use_lse2, pin_ymm_hi) = with_meta(handle) { mut m => (m.jit_lse2, m.pin_ymm_hi) }

@@ -2170,16 +2170,21 @@ test "metal backend wires CreateMeshPipelineState and DispatchMesh and rejects D
             b.destroy()
         }
 
-        // 2. Real DXIL ms_6_5 fixture fails honestly with .Unsupported (until native-dxil lowers mesh).
-        let fx_paths: [str; 3] = [
-            "../crates/d3d12-metal/tests/fixtures/mesh.ms.dxil",
-            "../../../crates/d3d12-metal/tests/fixtures/mesh.ms.dxil",
-            "crates/d3d12-metal/tests/fixtures/mesh.ms.dxil",
+        // 2. Real DXIL ms_6_5 fixture: `native-dxil` lowers it, so omitting PS with an active
+        // RTV must fail honestly (no SIGABRT from Metal's nil-fragment assertion), while
+        // pairing it with `mesh.as.dxil` + `mesh.ps.dxil` (or `mesh_direct.ms.dxil` + `mesh.ps.dxil`)
+        // compiles cleanly, and empty-RTV rasterization-disabled mesh also avoids SIGABRT.
+        let fx_prefixes: [str; 3] = [
+            "../crates/d3d12-metal/tests/fixtures/",
+            "../../../crates/d3d12-metal/tests/fixtures/",
+            "crates/d3d12-metal/tests/fixtures/",
         ]
         let ms_dxil: Option<Vec<u8>> = .None
+        let fx_dir = ""
         for i in 0u64..3u64 {
-            if (try std.sys.Fs.read_regular_bounded_nofollow(fx_paths[i], 1024u64 * 1024u64)) is .Ok(buf) {
+            if (try std.sys.Fs.read_regular_bounded_nofollow("${fx_prefixes[i]}mesh.ms.dxil", 1024u64 * 1024u64)) is .Ok(buf) {
                 ms_dxil = .Some(std.bytes.Bytes.into_vec(move buf))
+                fx_dir = fx_prefixes[i]
                 break
             }
         }
@@ -2197,8 +2202,27 @@ test "metal backend wires CreateMeshPipelineState and DispatchMesh and rejects D
             }
         }, 0, 2)?
         let (drep, _) = replay_metal(wd.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
-        assert drep.failed.total == 0u64
-        assert drep.unsupported.get_cloned("CreateMeshPipelineState") == .Some(1u64)
+        assert drep.failed.total == 1u64
+        assert drep.unsupported_total() == 0u64
+
+        // 3. Real DXIL direct mesh + pixel fixture lowers and compiles cleanly on Metal 4.
+        let msd_blob = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow("${fx_dir}mesh_direct.ms.dxil", 1024u64 * 1024u64)?)
+        let ps_blob = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow("${fx_dir}mesh.ps.dxil", 1024u64 * 1024u64)?)
+        let wdx = trace_format.Writer.new()
+        wdx.write(.CreateDevice { device: 0x10, feature_level: 0xC100 }, 0, 1)?
+        wdx.write(.CreateMeshPipelineState {
+            device: 0x10, pso: 0x9A, amplification: b"", mesh: msd_blob.view_of()
+            desc: trace_format.GraphicsPipeline {
+                root_signature: 0u64, vs: b"", ps: ps_blob.view_of(), ds: b"", hs: b"", gs: b"",
+                stream_output: b"", blend: b"", sample_mask: std.u32.MAX, rasterizer: b"",
+                raster_version: 0, depth_stencil: b"", depth_stencil_version: 0, input_layout: b"",
+                ib_strip_cut_value: 0, primitive_topology_type: 3, rtv_formats: rtvs_u, dsv_format: 0,
+                sample_count: 1, sample_quality: 0, node_mask: 0, flags: 0,
+            }
+        }, 0, 2)?
+        let (dxrep, _) = replay_metal(wdx.as_bytes(), ReplayOptions.default(), MetalCaptureConfig {})?
+        assert dxrep.failed.total == 0u64
+        assert dxrep.unsupported_total() == 0u64
     }
 }
 
