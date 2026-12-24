@@ -128,9 +128,29 @@ pub service DshowVfw1Host default DshowVfw1Host.Unavailable {
     fn co_create_external(clsid: port_bytes.Guid, iid: port_bytes.Guid) -> HostPtrResult
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `DshowVfw1Host` layer used by `dispatch_va`.
-pub layer DshowVfw1Host.Unavailable: DshowVfw1Host {
-    fn probe_memory(_a: u64, _l: u64, _w: bool) -> Option<bool> { .None }
+pub layer DshowVfw1Host.Unavailable: DshowVfw1Host needs { port_guest_mem.GuestMemSys } {
+    fn probe_memory(addr: u64, len: u64, write: bool) -> Option<bool> {
+        .Some(probe_guest_span(addr, len, write))
+    }
     fn is_code_ptr(_a: u64) -> Option<bool> { .None }
     fn call_guest8(
         _f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,

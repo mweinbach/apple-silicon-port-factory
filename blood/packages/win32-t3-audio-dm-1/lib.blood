@@ -444,38 +444,56 @@ pub fn guest_span_ok(addr: u64, len: u64) -> bool {
     checked_add_u64(addr, len - 1u64).is_some()
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Some(last) = checked_add_u64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add_u64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 1u64) { return .None }
-    (try port_guest_mem.rd_u8(addr)).ok()
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .None }
+    (try port_guest_mem.probe_ld8(addr)).ok()
 }
 
 pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 2u64) { return .None }
+    if !probe_guest_span(addr, 2u64, false) { return .None }
     (try port_guest_mem.rd_u16(addr)).ok()
 }
 
 pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return .None }
+    if !probe_guest_span(addr, 4u64, false) { return .None }
     (try port_guest_mem.rd_u32(addr)).ok()
 }
 
 pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 8u64) { return .None }
+    if !probe_guest_span(addr, 8u64, false) { return .None }
     (try port_guest_mem.rd_u64(addr)).ok()
 }
 
 pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 1u64) { return false }
+    if !probe_guest_span(addr, 1u64, true) { return false }
     (try port_guest_mem.wr_u8(addr, v)).is_ok()
 }
 
 pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 2u64) { return false }
+    if !probe_guest_span(addr, 2u64, true) { return false }
     (try port_guest_mem.wr_u16(addr, v)).is_ok()
 }
 
 pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return false }
+    if !probe_guest_span(addr, 4u64, true) { return false }
     (try port_guest_mem.wr_u32(addr, v)).is_ok()
 }
 
@@ -484,12 +502,12 @@ pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSy
 }
 
 pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 8u64) { return false }
+    if !probe_guest_span(addr, 8u64, true) { return false }
     (try port_guest_mem.wr_u64(addr, v)).is_ok()
 }
 
 pub fn guest_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 8u64) { return false }
+    if !probe_guest_span(addr, 8u64, true) { return false }
     (try port_guest_mem.wr_f64(addr, v)).is_ok()
 }
 
@@ -499,7 +517,7 @@ pub fn write_null_out(ppv: u64) needs { port_guest_mem.GuestMemSys } {
 
 pub fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
     if len == 0u64 { return .Some([]) }
-    if !guest_span_ok(addr, len) { return .None }
+    if !probe_guest_span(addr, len, false) { return .None }
     let buf: Vec<u8> = Vec.filled(len, 0u8)
     let .Ok(_) = (try port_guest_mem.read_into(addr, mut buf.view_of_mut())) else { return .None }
     .Some(move buf)
@@ -507,7 +525,7 @@ pub fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest
 
 pub fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
     if data.len() == 0u64 { return true }
-    if !guest_span_ok(addr, data.len()) { return false }
+    if !probe_guest_span(addr, data.len(), true) { return false }
     (try port_guest_mem.write_from(addr, data)).is_ok()
 }
 
@@ -521,14 +539,23 @@ pub fn guest_rd_guid(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemS
 }
 
 pub fn guest_wr_guid(addr: u64, g: Guid) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, GUID_SIZE) { return false }
+    if !probe_guest_span(addr, GUID_SIZE, true) { return false }
     let arr = g.to_le_bytes()
     (try port_guest_mem.write_from(addr, arr)).is_ok()
 }
 
 pub fn guest_rd_wstr_opt(addr: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try win32_rt_base.read_wstr_u16_lossy(addr, MAX_GUEST_WSTR_UNITS)).ok()
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .None }
+    let raw = std.bytes.Bytes.new()
+    for i in 0u64..MAX_GUEST_WSTR_UNITS {
+        let .Some(cur) = checked_add_u64(addr, i * 2u64) else { return .None }
+        let .Some(u) = guest_rd_u16(cur) else { return .None }
+        if u == 0u16 {
+            return (try win32_rt_base.utf16le_to_utf8_lossy(raw.view_of())).ok()
+        }
+        raw.push_u16_le(u)
+    }
+    .None
 }
 
 // ---------------------------------------------------------------------------

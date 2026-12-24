@@ -258,14 +258,32 @@ pub service PdhPerfExtHost default PdhPerfExtHost.Unavailable {
     fn wbem_numeric_map(class_name: str, property_name: str) -> Option<Vec<WbemMapEntry>>
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    if len == 0u64 { return true }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `PdhPerfExtHost` layer when no host runtime is wired.
-pub layer PdhPerfExtHost.Unavailable: PdhPerfExtHost {
-    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
-        is_valid_guest_span(addr, len)
+pub layer PdhPerfExtHost.Unavailable: PdhPerfExtHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        probe_guest_span(addr, len, write)
     }
     fn output_span_token(_addr: u64, _len: u64) -> u64 { 0u64 }
     fn output_span_still_valid(addr: u64, len: u64, _token: u64) -> bool {
-        is_valid_guest_span(addr, len)
+        probe_guest_span(addr, len, false)
     }
     fn process_heap_alloc(_bytes: u64, _zero: bool) -> u64 { 0u64 }
     fn process_heap_free(_ptr: u64) -> bool { false }

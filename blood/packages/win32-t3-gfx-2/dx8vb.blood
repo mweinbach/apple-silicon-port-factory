@@ -42,7 +42,7 @@ pub fn dx8_copy_memory(
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
     if byte_len == 0u32 { return win32_abi_core.S_OK }
     let n = byte_len.to_u64()
-    if !guest_span_ok(dst_va, n) || !guest_span_ok(src_va, n) {
+    if !probe_guest_span(dst_va, n, true) || !probe_guest_span(src_va, n, false) {
         return win32_abi_core.E_INVALIDARG
     }
     if (try port_guest_mem.move_bytes(dst_va, src_va, n)).is_err() {
@@ -109,18 +109,23 @@ priv fn dx8_buffer_transfer_lock_copy(
     let .Some(hr_raw) = lock_res else { return win32_abi_core.E_FAIL }
     let hr = low_i32(hr_raw)
     if hr < 0i32 { return hr }
+    let copy_ok = true
     if locked_ptr != 0u64 {
         let n = size.to_u64()
         if is_set {
-            let _ = (try port_guest_mem.copy(locked_ptr, data_va, n)).is_ok()
+            copy_ok = probe_guest_span(locked_ptr, n, true)
+                && probe_guest_span(data_va, n, false)
+                && (try port_guest_mem.copy(locked_ptr, data_va, n)).is_ok()
         } else {
-            let _ = (try port_guest_mem.copy(data_va, locked_ptr, n)).is_ok()
+            copy_ok = probe_guest_span(data_va, n, true)
+                && probe_guest_span(locked_ptr, n, false)
+                && (try port_guest_mem.copy(data_va, locked_ptr, n)).is_ok()
         }
     }
     if unlock_fn != 0u64 {
         let _ = Gfx2Host.call_guest8(unlock_fn, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
-    win32_abi_core.S_OK
+    if copy_ok { win32_abi_core.S_OK } else { win32_abi_core.E_INVALIDARG }
 }
 
 pub fn dx8_vb_set_data(obj: u64, off: u32, sz: u32, fl: u32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gfx2Host } {

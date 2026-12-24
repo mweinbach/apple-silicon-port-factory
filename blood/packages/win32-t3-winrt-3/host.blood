@@ -164,9 +164,29 @@ pub service Winrt3Host default Winrt3Host.Unavailable {
     fn local_machine_hostname() -> Option<str>
 }
 
+priv fn probe_guest_span_inaccessible(addr: u64, len: u64, write: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .None }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .Some(addr) }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return .Some(addr) }
+    if last >= 0xFFFF_0000_0000_0000u64 { return .Some(addr) }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return .Some(cur) }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return .Some(cur)
+        }
+        if cur >= last { return .None }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return .Some(cur) }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `Winrt3Host` layer used by `dispatch_va`.
-pub layer Winrt3Host.Unavailable: Winrt3Host {
-    fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
+pub layer Winrt3Host.Unavailable: Winrt3Host needs { port_guest_mem.GuestMemSys } {
+    fn inaccessible_at(addr: u64, len: u64, write: bool) -> Option<Option<u64>> {
+        .Some(probe_guest_span_inaccessible(addr, len, write))
+    }
     fn is_unregistered_host_text(_a: u64) -> Option<bool> { .None }
     fn call_guest4(_f: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> Option<u64> { .None }
     fn hstring_create(_s: u64, _l: u32) -> HostHresultU64 { HostHresultU64 { handled: false, hr: E_NOTIMPL, value: 0u64 } }

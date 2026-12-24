@@ -138,20 +138,40 @@ pub service DshowVfw2Host default DshowVfw2Host.Unavailable {
     fn comdlg_get_save_file_name_w(lpofn: u64) -> i32
 }
 
-/// Fail-closed default `DshowVfw2Host` layer. `is_accessible` checks only
-/// `addr >= MIN_USER_ADDR` and non-overflow (so standalone `vm_alloc` tests run
-/// without a full VM probe); all external COM, VFS, GDI, User32, and callback
-/// hooks fail closed honestly.
-pub layer DshowVfw2Host.Unavailable: DshowVfw2Host {
-    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
-        if len == 0u64 { return true }
-        if addr < MIN_USER_ADDR { return false }
-        checked_add64(addr, len).is_some()
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
+/// Fail-closed default `DshowVfw2Host` layer. `is_accessible` and
+/// `string_page_prefix` probe 4 KiB pages via `port_guest_mem.probe_ld8` and
+/// `GuestMemSys.probe_st8` (preserving the byte on write); all external COM,
+/// VFS, GDI, User32, and callback hooks fail closed honestly.
+pub layer DshowVfw2Host.Unavailable: DshowVfw2Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        probe_guest_span(addr, len, write)
     }
     fn string_page_prefix(addr: u64, max_len: u64) -> u64 {
-        if addr < MIN_USER_ADDR || max_len == 0u64 { return 0u64 }
-        let rem = std.u64.MAX - addr
-        if max_len - 1u64 > rem { rem + 1u64 } else { max_len }
+        if max_len == 0u64 || addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return 0u64 }
+        let page_base = addr & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(page_end) = checked_add64(page_base, 0x1000u64) else { return 0u64 }
+        let limit = if page_end > 0xFFFF_0000_0000_0000u64 { 0xFFFF_0000_0000_0000u64 } else { page_end }
+        let avail = limit - addr
+        let take = if max_len < avail { max_len } else { avail }
+        if probe_guest_span(addr, take, false) { take } else { 0u64 }
     }
     fn call_guest8(
         _fn_va: u64,

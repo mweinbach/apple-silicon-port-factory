@@ -115,12 +115,30 @@ pub service PrintImgHost default PrintImgHost.Unavailable {
     fn set_display_calibration_gamma(source: u32, ramp: Option<CalibrationGammaRamp>) -> u32
 }
 
+priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return false }
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return false
+        }
+        if cur >= last { return true }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return false }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `PrintImgHost` layer when no external host is wired.
-/// `is_accessible` verifies non-null and no `u64` span overflow; `port-runner`
-/// binds the real guest VM probe.
-pub layer PrintImgHost.Unavailable: PrintImgHost {
-    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
-        is_valid_guest_span(addr, len)
+/// `is_accessible` probes each 4 KiB page via `port_guest_mem.probe_ld8` and
+/// `GuestMemSys.probe_st8` (preserving the byte on write).
+pub layer PrintImgHost.Unavailable: PrintImgHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        probe_guest_span(addr, len, write)
     }
     fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
     fn com_call_slot(_iface_va: u64, _slot: u64, _args: [u64]) -> Option<u64> { .None }

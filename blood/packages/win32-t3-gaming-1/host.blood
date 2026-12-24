@@ -147,9 +147,29 @@ pub service Gaming1Host default Gaming1Host.Unavailable {
     fn hid_raw_preparsed_descriptor(token: u64) -> Option<Vec<u8>>
 }
 
+priv fn probe_guest_span_inaccessible(addr: u64, len: u64, write: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .None }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .Some(addr) }
+    let .Some(last) = checked_add64(addr, len - 1u64) else { return .Some(addr) }
+    if last >= 0xFFFF_0000_0000_0000u64 { return .Some(addr) }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return .Some(cur) }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 {
+            return .Some(cur)
+        }
+        if cur >= last { return .None }
+        let page_base = cur & 0xFFFF_FFFF_FFFF_F000u64
+        let .Some(next) = checked_add64(page_base, 0x1000u64) else { return .Some(cur) }
+        cur = if next > last { last } else { next }
+    }
+}
+
 /// Fail-closed default `Gaming1Host` layer used by `dispatch_va`.
-pub layer Gaming1Host.Unavailable: Gaming1Host {
-    fn probe_inaccessible(_addr: u64, _len: u64, _write: bool) -> Option<u64> { .None }
+pub layer Gaming1Host.Unavailable: Gaming1Host needs { port_guest_mem.GuestMemSys } {
+    fn probe_inaccessible(addr: u64, len: u64, write: bool) -> Option<u64> {
+        probe_guest_span_inaccessible(addr, len, write)
+    }
     fn call_guest8(
         _fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
         _a4: u64, _a5: u64, _a6: u64, _a7: u64,
