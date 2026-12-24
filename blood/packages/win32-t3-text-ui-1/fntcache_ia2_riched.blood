@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{fntcache,ia2comproxy,riched20,
+// riched32}.rs (ported from Wine 11.23 dlls/{fntcache,ia2comproxy,riched20,
+// riched32}/). Copyright the Wine project authors.
+
+/// `fntcache.dll` (`3` exports + `FNTCACHE_HANDLER_VA`), `ia2comproxy.dll`
+/// (`4` exports + `IClassFactory` / `IPSFactoryBuffer`), `riched20.dll` (`5`
+/// 16-byte PE `.DataPtr` IID exports), and `riched32.dll` (`DllGetVersion` `#2`).
+namespace win32_t3_text_ui_1
+
+// ---------------------------------------------------------------------------
+// `fntcache.dll` (Windows Font Cache Service)
+// ---------------------------------------------------------------------------
+
+priv const SERVICE_WIN32: u32 = 0x0000_0030u32
+priv const SERVICE_STOPPED: u32 = 0x0000_0001u32
+priv const SERVICE_STOP_PENDING: u32 = 0x0000_0003u32
+priv const SERVICE_RUNNING: u32 = 0x0000_0004u32
+priv const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001u32
+priv const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004u32
+priv const SERVICE_CONTROL_STOP: u32 = 0x0000_0001u32
+priv const SERVICE_CONTROL_SHUTDOWN: u32 = 0x0000_0005u32
+priv const WAIT_INFINITE: u32 = 0xFFFF_FFFFu32
+priv const NO_ERROR: u32 = 0u32
+
+/// `LPHANDLER_FUNCTION_EX` handler for `fntcache.dll!ServiceMain`.
+priv fn fntcache_service_handler(
+    st: Win32T3TextUi1State,
+    ctrl: u32,
+) -> u32 needs { Win32T3TextUi1Host } {
+    let sh = st.fntcache_service_handle
+    let ev = st.fntcache_stop_event
+    if ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN {
+        let status = ServiceStatus {
+            service_type: SERVICE_WIN32
+            current_state: SERVICE_STOP_PENDING
+            controls_accepted: 0u32
+        }
+        if sh != 0u64 {
+            let _ = Win32T3TextUi1Host.advapi32_set_service_status(sh, status)
+        }
+        if ev != 0u64 {
+            let _ = Win32T3TextUi1Host.kernel32_set_event(ev)
+        }
+        return NO_ERROR
+    }
+    let status = ServiceStatus {
+        service_type: SERVICE_WIN32
+        current_state: SERVICE_RUNNING
+        controls_accepted: SERVICE_ACCEPT_STOP
+    }
+    if sh != 0u64 {
+        let _ = Win32T3TextUi1Host.advapi32_set_service_status(sh, status)
+    }
+    NO_ERROR
+}
+
+priv fn fntcache_service_main(mut st: Win32T3TextUi1State) needs { Win32T3TextUi1Host } {
+    let ev = Win32T3TextUi1Host.kernel32_create_event_w(true, false)
+    if ev == 0u64 { return }
+    st.fntcache_stop_event = ev
+    let handler_va = internal_va(st, INTERNAL_SLOT_FNTCACHE_HANDLER)
+    let sh = Win32T3TextUi1Host.advapi32_register_service_ctrl_handler_ex_w("FontCache", handler_va, 0u64)
+    if sh == 0u64 {
+        st.fntcache_stop_event = 0u64
+        let _ = Win32T3TextUi1Host.kernel32_close_handle(ev)
+        return
+    }
+    st.fntcache_service_handle = sh
+    let running = ServiceStatus {
+        service_type: SERVICE_WIN32
+        current_state: SERVICE_RUNNING
+        controls_accepted: SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        wait_hint: 10_000u32
+    }
+    let _ = Win32T3TextUi1Host.advapi32_set_service_status(sh, running)
+    let _ = Win32T3TextUi1Host.kernel32_wait_for_single_object(ev, WAIT_INFINITE)
+    let stopped = ServiceStatus {
+        service_type: SERVICE_WIN32
+        current_state: SERVICE_STOPPED
+        controls_accepted: 0u32
+        wait_hint: 0u32
+    }
+    let _ = Win32T3TextUi1Host.advapi32_set_service_status(sh, stopped)
+    st.fntcache_service_handle = 0u64
+    st.fntcache_stop_event = 0u64
+    let _ = Win32T3TextUi1Host.kernel32_close_handle(ev)
+}
+
+// ---------------------------------------------------------------------------
+// `ia2comproxy.dll` (IAccessible2 COM Proxy/Stub Factory)
+// ---------------------------------------------------------------------------
+
+priv fn clsid_ia2_ps_factory() -> Guid16 {
+    guid_le(0x01C2_0F2Bu32, 0x3DD2u16, 0x400Fu16, 0x94u8, 0x9Fu8, 0xADu8, 0x00u8, 0xBDu8, 0xABu8, 0x1Du8, 0x41u8)
+}
+
+priv fn iid_ips_factory_buffer() -> Guid16 {
+    guid_le(0xD5F5_69D0u32, 0x593Bu16, 0x101Au16, 0xB5u8, 0x69u8, 0x08u8, 0x00u8, 0x2Bu8, 0x2Du8, 0xBFu8, 0x7Au8)
+}
+
+priv fn ia2_psf_add_ref(mut st: Win32T3TextUi1State, this_va: u64) -> u32 {
+    let .Some(cur) = st.ia2_psf_refs.remove(this_va) else { return 0u32 }
+    let next = sat_add_u32(cur, 1u32)
+    st.ia2_psf_refs.insert(this_va, next)
+    next
+}
+
+priv fn ia2_psf_release(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cur) = st.ia2_psf_refs.remove(this_va) else { return 0u32 }
+    if cur <= 1u32 {
+        heap_free(mut st, this_va)
+        st.ia2_active_objects = sat_sub_u32(st.ia2_active_objects, 1u32)
+        return 0u32
+    }
+    let next = cur - 1u32
+    st.ia2_psf_refs.insert(this_va, next)
+    next
+}
+
+priv fn ia2_psf_qi(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if this_va == 0u64 || !st.ia2_psf_refs.contains(this_va) { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    if guid_eq(iid, iid_iunknown()) || guid_eq(iid, iid_ips_factory_buffer()) {
+        let _ = ia2_psf_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ia2_cf_add_ref(mut st: Win32T3TextUi1State, this_va: u64) -> u32 {
+    let .Some(cur) = st.ia2_cf_refs.remove(this_va) else { return 0u32 }
+    let next = sat_add_u32(cur, 1u32)
+    st.ia2_cf_refs.insert(this_va, next)
+    next
+}
+
+priv fn ia2_cf_release(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(cur) = st.ia2_cf_refs.remove(this_va) else { return 0u32 }
+    if cur <= 1u32 {
+        heap_free(mut st, this_va)
+        st.ia2_active_objects = sat_sub_u32(st.ia2_active_objects, 1u32)
+        return 0u32
+    }
+    let next = cur - 1u32
+    st.ia2_cf_refs.insert(this_va, next)
+    next
+}
+
+priv fn ia2_cf_qi(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if this_va == 0u64 || !st.ia2_cf_refs.contains(this_va) { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    if guid_eq(iid, iid_iunknown()) || guid_eq(iid, iid_iclass_factory()) {
+        let _ = ia2_cf_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ia2_cf_create_instance(
+    mut st: Win32T3TextUi1State,
+    outer: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let obj_va = heap_alloc_zero(mut st, 8u64)
+    if obj_va == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(obj_va, st.vtables.ia2_psf)
+    st.ia2_psf_refs.insert(obj_va, 1u32)
+    st.ia2_active_objects = sat_add_u32(st.ia2_active_objects, 1u32)
+    let hr = ia2_psf_qi(mut st, obj_va, riid_va, ppv)
+    let _ = ia2_psf_release(mut st, obj_va)
+    hr
+}
+
+priv fn ia2_cf_lock_server(mut st: Win32T3TextUi1State, flock: i32) -> i32 {
+    if flock != WIN32_FALSE {
+        st.ia2_server_locks = sat_add_u32(st.ia2_server_locks, 1u32)
+    } else {
+        st.ia2_server_locks = sat_sub_u32(st.ia2_server_locks, 1u32)
+    }
+    S_OK
+}
+
+priv fn ia2_dll_get_class_object(
+    mut st: Win32T3TextUi1State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_INVALIDARG }
+    if !guid_eq(clsid, clsid_ia2_ps_factory()) { return CLASS_E_CLASSNOTAVAILABLE }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let cf_va = heap_alloc_zero(mut st, 8u64)
+    if cf_va == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(cf_va, st.vtables.ia2_cf)
+    st.ia2_cf_refs.insert(cf_va, 1u32)
+    st.ia2_active_objects = sat_add_u32(st.ia2_active_objects, 1u32)
+    let hr = ia2_cf_qi(mut st, cf_va, riid_va, ppv)
+    let _ = ia2_cf_release(mut st, cf_va)
+    hr
+}
+
+priv fn ia2_dll_can_unload_now(st: Win32T3TextUi1State) -> i32 {
+    if st.ia2_active_objects == 0u32 && st.ia2_server_locks == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn dispatch_ia2_internal(
+    mut st: Win32T3TextUi1State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if slot >= INTERNAL_SLOT_IA2_CF_BASE && slot < INTERNAL_SLOT_IA2_PSF_BASE {
+        match slot - INTERNAL_SLOT_IA2_CF_BASE {
+            0u64 => return .Some(i32_to_rax(ia2_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
+            1u64 => return .Some(ia2_cf_add_ref(mut st, a.rcx).to_u64())
+            2u64 => return .Some(ia2_cf_release(mut st, a.rcx).to_u64())
+            3u64 => return .Some(i32_to_rax(ia2_cf_create_instance(mut st, a.rdx, a.r8, a.r9)))
+            4u64 => return .Some(i32_to_rax(ia2_cf_lock_server(mut st, a.i32(1u64))))
+            _ => return .None
+        }
+    }
+    if slot >= INTERNAL_SLOT_IA2_PSF_BASE && slot < INTERNAL_SLOT_EF_CF_BASE {
+        match slot - INTERNAL_SLOT_IA2_PSF_BASE {
+            0u64 => return .Some(i32_to_rax(ia2_psf_qi(mut st, a.rcx, a.rdx, a.r8)))
+            1u64 => return .Some(ia2_psf_add_ref(mut st, a.rcx).to_u64())
+            2u64 => return .Some(ia2_psf_release(mut st, a.rcx).to_u64())
+            3u64 => {
+                write_null_out(a.r9)
+                write_null_out(a.arg(4u64))
+                return .Some(i32_to_rax(E_NOTIMPL))
+            }
+            4u64 => {
+                write_null_out(a.r9)
+                return .Some(i32_to_rax(E_NOTIMPL))
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `riched20.dll` (5 16-byte PE `.DataPtr` IID exports)
+// ---------------------------------------------------------------------------
+
+/// Return the 16-byte little-endian `GUID` for one of the 5 `riched20.dll` IIDs.
+pub fn riched20_iid_by_index(idx: u64) -> Option<Guid16> {
+    match idx {
+        // 0: IID_IRichEditOle (#2): 00020d00-0000-0000-c000-000000000046
+        0u64 => .Some(guid_le(0x0002_0D00u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8))
+        // 1: IID_IRichEditOleCallback (#3): 00020d03-0000-0000-c000-000000000046
+        1u64 => .Some(guid_le(0x0002_0D03u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8))
+        // 2: IID_ITextHost (#6): 13e670f4-1a5a-11cf-abeb-00aa00b65ea1
+        2u64 => .Some(guid_le(0x13E6_70F4u32, 0x1A5Au16, 0x11CFu16, 0xABu8, 0xEBu8, 0x00u8, 0xAAu8, 0x00u8, 0xB6u8, 0x5Eu8, 0xA1u8))
+        // 3: IID_ITextHost2 (#7): 13e670f5-1a5a-11cf-abeb-00aa00b65ea1
+        3u64 => .Some(guid_le(0x13E6_70F5u32, 0x1A5Au16, 0x11CFu16, 0xABu8, 0xEBu8, 0x00u8, 0xAAu8, 0x00u8, 0xB6u8, 0x5Eu8, 0xA1u8))
+        // 4: IID_ITextServices (#5): 8d33f740-cf58-11ce-a89d-00aa006cadc5
+        4u64 => .Some(guid_le(0x8D33_F740u32, 0xCF58u16, 0x11CEu16, 0xA8u8, 0x9Du8, 0x00u8, 0xAAu8, 0x00u8, 0x6Cu8, 0xADu8, 0xC5u8))
+        _ => .None
+    }
+}
+
+priv fn init_riched20_iid_data(mut st: Win32T3TextUi1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.riched20_iid_va != 0u64 { return true }
+    let va = heap_alloc_zero(mut st, DATA_EXPORT_COUNT * 16u64)
+    if va == 0u64 { return false }
+    for i in 0u64..DATA_EXPORT_COUNT {
+        let .Some(g) = riched20_iid_by_index(i) else { return false }
+        let _ = guest_wr_guid(va + i * 16u64, g)
+    }
+    st.riched20_iid_va = va
+    true
+}
+
+// ---------------------------------------------------------------------------
+// `riched32.dll` (Rich Edit 1.0 wrapper: `DllGetVersion` `#2`)
+// ---------------------------------------------------------------------------
+
+priv const DLLVER_PLATFORM_NT: u32 = 2u32
+priv const DLLVERSIONINFO_SIZE: u32 = 20u32
+priv const DLLVERSIONINFO2_SIZE: u32 = 32u32
+
+priv fn riched32_dll_get_version(
+    pdvi: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let _ = Win32T3TextUi1Host.riched20_ensure_class("RICHEDIT", false)
+    if pdvi == 0u64 { return E_INVALIDARG }
+    let .Some(cb) = guest_rd_u32(pdvi) else { return E_INVALIDARG }
+    if cb != DLLVERSIONINFO_SIZE && cb != DLLVERSIONINFO2_SIZE {
+        return E_INVALIDARG
+    }
+    let _ = guest_wr_u32(pdvi, cb)
+    let _ = guest_wr_u32(pdvi + 4u64, 5u32)
+    let _ = guest_wr_u32(pdvi + 8u64, 0u32)
+    let _ = guest_wr_u32(pdvi + 12u64, 0u32)
+    let _ = guest_wr_u32(pdvi + 16u64, DLLVER_PLATFORM_NT)
+    if cb == DLLVERSIONINFO2_SIZE {
+        let _ = guest_wr_u32(pdvi + 20u64, 0u32)
+        let _ = guest_wr_u64(pdvi + 24u64, 5u64 << 48u64)
+    }
+    S_OK
+}

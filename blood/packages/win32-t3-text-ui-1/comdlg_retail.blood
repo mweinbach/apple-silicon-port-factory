@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/comdlg32/retail.rs.
+// Copyright (c) Apple Silicon Port Factory contributors.
+
+/// Guest-local implementations for the 4 legacy `comdlg32.dll` helper exports:
+/// `LoadAlterBitmap`, `WantArrows`, `dwLBSubclass`, and `dwOKSubclass`.
+namespace win32_t3_text_ui_1
+
+priv const RT_BITMAP: u64 = 2u64
+priv const BITMAPINFOHEADER_SIZE: u64 = 40u64
+priv const MAX_DIB_RESOURCE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv const COMMDLG_PROP_ATOM: u16 = 0xA000u16
+priv const GWL_ID: i32 = -12i32
+
+priv const WM_SETFOCUS: u32 = 0x0007u32
+priv const WM_KILLFOCUS: u32 = 0x0008u32
+priv const WM_GETDLGCODE: u32 = 0x0087u32
+priv const WM_KEYDOWN: u32 = 0x0100u32
+priv const WM_CHAR: u32 = 0x0102u32
+priv const LB_SETCURSEL: u32 = 0x0186u32
+
+priv const DLGC_WANTARROWS_AND_CHARS: i64 = 0x0081i64
+
+priv const COLOR_BOX1: i32 = 0x02D0i32
+priv const COLOR_CUSTOM1: i32 = 0x02D1i32
+priv const COLORINFO_CUSTOM_BOX_OFFSET: u64 = 0x38u64
+priv const COLORINFO_BASIC_BOX_OFFSET: u64 = 0x3Au64
+priv const COLOR_BOX_BASIC_COUNT: u64 = 48u64
+priv const COLOR_BOX_TOTAL_COUNT: u64 = 64u64
+
+priv const IDOK_CTRL: i32 = 1i32
+priv const LST2_ID: i32 = 0x0461i32
+priv const OFN_DIR_CURSEL_OFFSET: u64 = 0x1054u64
+
+priv const WNDPROC_HANDLE_DEF_WINDOW_W: u64 = 0xFFFF_0001u64
+priv const WNDPROC_HANDLE_BUTTON: u64 = 0xFFFF_0005u64
+priv const WNDPROC_HANDLE_DEFAULT_CTRL: u64 = 0xFFFF_0007u64
+priv const WNDPROC_HANDLE_STATIC: u64 = 0xFFFF_0008u64
+
+priv const VGA16_RGBQUAD: [u32; 16] = [
+    0x0000_0000u32 // 0: black
+    0x0080_0000u32 // 1: dark red
+    0x0000_8000u32 // 2: dark green
+    0x0080_8000u32 // 3: olive
+    0x0000_0080u32 // 4: navy
+    0x0080_0080u32 // 5: purple
+    0x0000_8080u32 // 6: teal
+    0x00C0_C0C0u32 // 7: silver
+    0x0080_8080u32 // 8: gray
+    0x00FF_0000u32 // 9: red
+    0x0000_FF00u32 // 10: green
+    0x00FF_FF00u32 // 11: yellow
+    0x0000_00FFu32 // 12: blue (COLORREF 0x00FF0000 key for 0x0240)
+    0x00FF_00FFu32 // 13: magenta
+    0x0000_FFFFu32 // 14: cyan
+    0x00FF_FFFFu32 // 15: white (COLORREF 0x00FFFFFF key for 0x0026)
+]
+
+priv fn colorref_to_rgbquad(colorref: u32) -> u32 {
+    let r = colorref & 0xFFu32
+    let g = (colorref >> 8u32) & 0xFFu32
+    let b = (colorref >> 16u32) & 0xFFu32
+    (r << 16u32) | (g << 8u32) | b
+}
+
+priv fn build_builtin_4bpp_dib(
+    width: u64,
+    height: u64,
+    glyph_w: u64,
+    bg_idx: u8,
+    border_idx: u8,
+    fill_idx: u8,
+) -> Vec<u8> {
+    let stride = div_ceil_u64(width * 4u64, 32u64) * 4u64
+    let pixel_bytes = stride * height
+    let dib: Vec<u8> = Vec.with_capacity(BITMAPINFOHEADER_SIZE + 64u64 + pixel_bytes)
+    push_le_u32(mut dib, BITMAPINFOHEADER_SIZE.to_u32())
+    push_le_u32(mut dib, width.to_u32())
+    push_le_u32(mut dib, height.to_u32())
+    push_le_u16(mut dib, 1u16) // biPlanes
+    push_le_u16(mut dib, 4u16) // biBitCount
+    push_le_u32(mut dib, 0u32) // BI_RGB
+    push_le_u32(mut dib, pixel_bytes.to_u32())
+    push_le_u32(mut dib, 0u32)
+    push_le_u32(mut dib, 0u32)
+    push_le_u32(mut dib, 0u32)
+    push_le_u32(mut dib, 0u32)
+    for i in 0u64..16u64 {
+        push_le_u32(mut dib, VGA16_RGBQUAD[i])
+    }
+    let pixels_start = dib.len()
+    for _ in 0u64..pixel_bytes {
+        dib.push(0u8)
+    }
+    for vis_y in 0u64..height {
+        let dib_row = height - 1u64 - vis_y
+        let row_off = pixels_start + dib_row * stride
+        for x in 0u64..width {
+            let local_x = x % glyph_w
+            let on_frame_x = local_x >= 2u64 && local_x + 2u64 < glyph_w
+            let on_frame_y = vis_y >= 2u64 && vis_y + 2u64 < height
+            let idx = if !on_frame_x || !on_frame_y {
+                bg_idx
+            } else if local_x == 2u64
+                || local_x + 3u64 == glyph_w
+                || vis_y == 2u64
+                || vis_y + 3u64 == height
+            {
+                border_idx
+            } else {
+                fill_idx
+            }
+            let byte_off = row_off + (x / 2u64)
+            if (x & 1u64) == 0u64 {
+                dib[byte_off] = dib[byte_off] | ((idx & 0x0Fu8) << 4u8)
+            } else {
+                dib[byte_off] = dib[byte_off] | (idx & 0x0Fu8)
+            }
+        }
+    }
+    move dib
+}
+
+priv fn load_comdlg_bitmap_dib(
+    res_id: u16,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let hmod = Win32T3TextUi1Host.module_get_handle("comdlg32.dll")
+    if hmod != 0u64 {
+        let hres = Win32T3TextUi1Host.module_find_resource_w(hmod, res_id.to_u64(), RT_BITMAP)
+        if hres != 0u64 {
+            let hmem = Win32T3TextUi1Host.module_load_resource(hmod, hres)
+            let cb = Win32T3TextUi1Host.module_sizeof_resource(hmod, hres).to_u64()
+            let ptr = Win32T3TextUi1Host.module_lock_resource(hmem)
+            if ptr != 0u64
+                && cb >= BITMAPINFOHEADER_SIZE
+                && cb <= MAX_DIB_RESOURCE_BYTES
+                && is_accessible(ptr, cb, false)
+            {
+                if guest_read_bytes(ptr, cb) is .Some(buf) {
+                    return .Some(move buf)
+                }
+            }
+        }
+    }
+    match res_id {
+        0x0240u16 => .Some(build_builtin_4bpp_dib(128u64, 12u64, 16u64, 12u8, 0u8, 11u8))
+        0x0026u16 => .Some(build_builtin_4bpp_dib(100u64, 12u64, 20u64, 15u8, 0u8, 7u8))
+        _ => .None
+    }
+}
+
+priv fn valid_indexed_dib_pixels(dib: [u8], bit_count: u64, bits_off: u64) -> bool {
+    let width = le_u32(dib, 4u64).cast_signed()
+    let height = le_u32(dib, 8u64).cast_signed()
+    let planes = le_u16(dib, 12u64)
+    if width <= 0i32 || height == 0i32 || height == std.i32.MIN || planes != 1u16 {
+        return false
+    }
+    let abs_h = if height < 0i32 { (0i32 - height).to_u64() } else { height.to_u64() }
+    let .Some(row_bits) = checked_mul64(width.to_u64(), bit_count) else { return false }
+    let .Some(row_bits_p) = checked_add64(row_bits, 31u64) else { return false }
+    let .Some(stride) = checked_mul64(row_bits_p / 32u64, 4u64) else { return false }
+    let .Some(need) = checked_mul64(stride, abs_h) else { return false }
+    bits_off < dib.len() && need <= (dib.len() - bits_off)
+}
+
+priv fn comdlg_load_alter_bitmap(
+    id: i32,
+    rgb_replace: u32,
+    rgb_instead: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let .Some(dib) = load_comdlg_bitmap_dib(low_u16(id.cast_unsigned().to_u64())) else {
+        return 0u64
+    }
+    if dib.len() < BITMAPINFOHEADER_SIZE { return 0u64 }
+    let bi_size = le_u32(dib.view_of(), 0u64).to_u64()
+    if bi_size < BITMAPINFOHEADER_SIZE || bi_size > dib.len() { return 0u64 }
+    let bi_bit_count = le_u16(dib.view_of(), 14u64).to_u64()
+    let bi_compression = le_u32(dib.view_of(), 16u64)
+    let bi_clr_used = le_u32(dib.view_of(), 32u64).to_u64()
+    if !(bi_bit_count == 1u64 || bi_bit_count == 4u64 || bi_bit_count == 8u64)
+        || bi_compression != 0u32
+    {
+        return 0u64
+    }
+    let full = 1u64 << bi_bit_count
+    if bi_clr_used > full { return 0u64 }
+    let palette_entries = if bi_clr_used == 0u64 { full } else { bi_clr_used }
+    let .Some(palette_bytes) = checked_mul64(palette_entries, 4u64) else { return 0u64 }
+    let .Some(bits_off) = checked_add64(bi_size, palette_bytes) else { return 0u64 }
+    if !valid_indexed_dib_pixels(dib.view_of(), bi_bit_count, bits_off) {
+        return 0u64
+    }
+    let replace_quad = colorref_to_rgbquad(rgb_replace)
+    let instead_quad = colorref_to_rgbquad(rgb_instead)
+    for i in 0u64..palette_entries {
+        let off = bi_size + i * 4u64
+        if le_u32(dib.view_of(), off) == replace_quad {
+            wr_le_u32_vec(mut dib, off, instead_quad)
+            break
+        }
+    }
+    let hdc = Win32T3TextUi1Host.user32_get_dc(0u64)
+    if hdc == 0u64 { return 0u64 }
+    let hbm = Win32T3TextUi1Host.gdi_create_dibitmap(hdc, dib.view_of(), bits_off)
+    Win32T3TextUi1Host.user32_release_dc(0u64, hdc)
+    hbm
+}
+
+priv fn read_u16_checked(
+    base: u64,
+    offset: u64,
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if base == 0u64 { return .None }
+    let .Some(addr) = checked_add64(base, offset) else { return .None }
+    if !is_accessible(addr, 2u64, false) { return .None }
+    guest_rd_u16(addr)
+}
+
+priv fn read_u32_checked(
+    base: u64,
+    offset: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if base == 0u64 { return .None }
+    let .Some(addr) = checked_add64(base, offset) else { return .None }
+    if !is_accessible(addr, 4u64, false) { return .None }
+    guest_rd_u32(addr)
+}
+
+priv fn class_wndproc(name: str, fallback: u64) -> u64 needs { Win32T3TextUi1Host } {
+    let p = Win32T3TextUi1Host.user32_get_class_wndproc(name)
+    if p != 0u64 {
+        p
+    } else if fallback != 0u64 {
+        fallback
+    } else {
+        WNDPROC_HANDLE_DEF_WINDOW_W
+    }
+}
+
+priv fn color_box_rect(parent: u64, box_idx: u64) -> Option<Rect> needs { Win32T3TextUi1Host } {
+    if box_idx >= COLOR_BOX_TOTAL_COUNT { return .None }
+    let h_box1 = Win32T3TextUi1Host.user32_get_dlg_item(parent, COLOR_BOX1)
+    if h_box1 == 0u64 { return .None }
+    let .Some(raw_basic) = Win32T3TextUi1Host.user32_get_window_rect(h_box1) else { return .None }
+    let r_basic = Win32T3TextUi1Host.user32_map_rect_to_client(parent, raw_basic)
+    let basic_left = wrap_add_i32(r_basic.left, 4i32)
+    let basic_right = wrap_add_i32(r_basic.right, 4i32)
+    let basic_top = wrap_add_i32(r_basic.top, 3i32)
+    let basic_bottom = wrap_sub_i32(r_basic.bottom, 3i32)
+    let dx = u16_to_i32_sext(low_u16((wrap_sub_i32(basic_right, basic_left) / 8i32).cast_unsigned().to_u64()))
+    let dy = u16_to_i32_sext(low_u16((wrap_sub_i32(basic_bottom, basic_top) / 6i32).cast_unsigned().to_u64()))
+    if box_idx < COLOR_BOX_BASIC_COUNT {
+        let col = (box_idx & 7u64).to_i32()
+        let row = (box_idx >> 3u64).to_i32()
+        let left = wrap_add_i32(basic_left, wrap_mul_i32(col, dx))
+        let top = wrap_add_i32(basic_top, wrap_mul_i32(row, dy))
+        return .Some(Rect {
+            left
+            top
+            right: wrap_sub_i32(wrap_add_i32(left, dx), 7i32)
+            bottom: wrap_sub_i32(wrap_add_i32(top, dy), 5i32)
+        })
+    }
+    let h_custom = Win32T3TextUi1Host.user32_get_dlg_item(parent, COLOR_CUSTOM1)
+    if h_custom == 0u64 { return .None }
+    let .Some(raw_custom) = Win32T3TextUi1Host.user32_get_window_rect(h_custom) else { return .None }
+    let r_custom = Win32T3TextUi1Host.user32_map_rect_to_client(parent, raw_custom)
+    let custom_left = wrap_add_i32(r_custom.left, 4i32)
+    let custom_top = wrap_add_i32(r_custom.top, 3i32)
+    let rel = (box_idx - COLOR_BOX_BASIC_COUNT).to_i32()
+    let col = rel % 8i32
+    let row = rel / 8i32
+    let left = wrap_add_i32(custom_left, wrap_mul_i32(col, dx))
+    let top = wrap_add_i32(custom_top, wrap_mul_i32(row, dy))
+    .Some(Rect {
+        left
+        top
+        right: wrap_sub_i32(wrap_add_i32(left, dx), 7i32)
+        bottom: wrap_sub_i32(wrap_add_i32(top, dy), 5i32)
+    })
+}
+
+priv fn comdlg_want_arrows(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if msg == WM_GETDLGCODE {
+        return DLGC_WANTARROWS_AND_CHARS
+    }
+    if msg == WM_KEYDOWN || msg == WM_CHAR {
+        let parent = Win32T3TextUi1Host.user32_get_parent(hwnd)
+        if parent == 0u64 {
+            return 0i64
+        }
+        return Win32T3TextUi1Host.user32_send_message_w(parent, msg, wp, lp)
+    }
+    if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
+        let parent = Win32T3TextUi1Host.user32_get_parent(hwnd)
+        if parent != 0u64 {
+            let prop = Win32T3TextUi1Host.user32_get_prop_atom(parent, COMMDLG_PROP_ATOM)
+            if prop != 0u64 {
+                let ctrl_id = Win32T3TextUi1Host.user32_get_window_long_w(hwnd, GWL_ID)
+                let offset = if ctrl_id == COLOR_BOX1 {
+                    COLORINFO_BASIC_BOX_OFFSET
+                } else {
+                    COLORINFO_CUSTOM_BOX_OFFSET
+                }
+                if read_u16_checked(prop, offset) is .Some(box_idx) {
+                    if color_box_rect(parent, box_idx.to_u64()) is .Some(src_rect) {
+                        let dc_parent = Win32T3TextUi1Host.user32_get_parent(hwnd)
+                        let hdc = Win32T3TextUi1Host.user32_get_dc(dc_parent)
+                        if hdc != 0u64 {
+                            let rc = Rect {
+                                left: wrap_sub_i32(src_rect.left, 3i32)
+                                top: wrap_sub_i32(src_rect.top, 3i32)
+                                right: wrap_add_i32(src_rect.right, 3i32)
+                                bottom: wrap_add_i32(src_rect.bottom, 3i32)
+                            }
+                            Win32T3TextUi1Host.user32_draw_focus_rect(hdc, rc)
+                            Win32T3TextUi1Host.user32_release_dc(dc_parent, hdc)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let proc_va = class_wndproc("Static", WNDPROC_HANDLE_STATIC)
+    Win32T3TextUi1Host.user32_call_window_proc_w(proc_va, hwnd, msg, wp, lp)
+}
+
+priv fn comdlg_dw_lb_subclass(
+    mut st: Win32T3TextUi1State,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if msg == WM_KILLFOCUS {
+        let parent = Win32T3TextUi1Host.user32_get_parent(hwnd)
+        let h_ok = if parent == 0u64 {
+            0u64
+        } else {
+            Win32T3TextUi1Host.user32_get_dlg_item(parent, IDOK_CTRL)
+        }
+        let to_ok = h_ok != 0u64 && h_ok == wp
+        st.comdlg_kill_focus_ok = to_ok
+        if !to_ok && parent != 0u64 {
+            let prop = Win32T3TextUi1Host.user32_get_prop_atom(parent, COMMDLG_PROP_ATOM)
+            if read_u32_checked(prop, OFN_DIR_CURSEL_OFFSET) is .Some(val) {
+                let sel = wrap_sub32(val, 1u32).to_u64()
+                let _ = Win32T3TextUi1Host.user32_send_message_w(hwnd, LB_SETCURSEL, sel, 0i64)
+            }
+        }
+    }
+    let proc_va = class_wndproc("ListBox", WNDPROC_HANDLE_DEFAULT_CTRL)
+    Win32T3TextUi1Host.user32_call_window_proc_w(proc_va, hwnd, msg, wp, lp)
+}
+
+priv fn comdlg_dw_ok_subclass(
+    mut st: Win32T3TextUi1State,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if msg == WM_KILLFOCUS && st.comdlg_kill_focus_ok {
+        st.comdlg_kill_focus_ok = false
+        let parent = Win32T3TextUi1Host.user32_get_parent(hwnd)
+        if parent != 0u64 {
+            let prop = Win32T3TextUi1Host.user32_get_prop_atom(parent, COMMDLG_PROP_ATOM)
+            if read_u32_checked(prop, OFN_DIR_CURSEL_OFFSET) is .Some(val) {
+                let sel = wrap_sub32(val, 1u32).to_u64()
+                let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(
+                    parent,
+                    LST2_ID,
+                    LB_SETCURSEL,
+                    sel,
+                    0i64,
+                )
+            }
+        }
+    }
+    let proc_va = class_wndproc("Button", WNDPROC_HANDLE_BUTTON)
+    Win32T3TextUi1Host.user32_call_window_proc_w(proc_va, hwnd, msg, wp, lp)
+}

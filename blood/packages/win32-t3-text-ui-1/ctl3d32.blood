@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ctl3d32.rs (ported from Wine 11.23
+// dlls/ctl3d32/). Copyright the Wine project authors.
+
+/// `ctl3d32.dll` (`25` named exports, all with fixed dual PE32+ ordinals
+/// `1..=13, 16..=27`): 3D Control library compatibility layer.
+namespace win32_t3_text_ui_1
+
+/// `Ctl3dGetVer() -> u16`: `MAKEWORD(31, 2)` (`0x021F`, v2.31).
+pub const CTL3D_VERSION: u64 = 0x021Fu64
+
+priv fn dispatch_ctl3d32(
+    mut st: Win32T3TextUi1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    match id {
+        // 84: BtnWndProc3d (#7), 85: ComboWndProc3d (#10), 89: Ctl3dCtlColor (#4),
+        // 90: Ctl3dCtlColorEx (#18), 92: Ctl3dDlgProc (#17), 106: EditWndProc3d (#8),
+        // 107: ListWndProc3d (#9), 108: StaticWndProc3d (#11)
+        84u32 | 85u32 | 89u32 | 90u32 | 92u32 | 106u32 | 107u32 | 108u32 => .Some(0u64)
+        // 86: Ctl3dAutoSubclass (#16), 87: Ctl3dAutoSubclassEx (#27)
+        86u32 | 87u32 => {
+            st.ctl3d_auto_subclass = true
+            .Some(i32_to_rax(WIN32_TRUE))
+        }
+        // 88: Ctl3dColorChange (#6), 96: Ctl3dRegister (#12)
+        88u32 | 96u32 => .Some(i32_to_rax(WIN32_TRUE))
+        // 91: Ctl3dDlgFramePaint (#20)
+        91u32 => {
+            let r = Win32T3TextUi1Host.user32_def_window_proc_a(
+                a.rcx,
+                a.u32(1u64),
+                a.r8,
+                a.i64(3u64),
+            )
+            .Some(i32_to_rax(low_u32(r.cast_unsigned()).cast_signed()))
+        }
+        // 93: Ctl3dEnabled (#5), 97: Ctl3dSetStyle (#19), 98: Ctl3dSubclassCtl (#3),
+        // 99: Ctl3dSubclassCtlEx (#25), 100: Ctl3dSubclassDlg (#2),
+        // 101: Ctl3dSubclassDlgEx (#21), 104: Ctl3dUnsubclassCtl (#26)
+        93u32 | 97u32 | 98u32 | 99u32 | 100u32 | 101u32 | 104u32 => .Some(i32_to_rax(WIN32_FALSE))
+        // 94: Ctl3dGetVer (#1)
+        94u32 => .Some(CTL3D_VERSION)
+        // 95: Ctl3dIsAutoSubclass (#23)
+        95u32 => .Some(i32_to_rax(bool_to_win32(st.ctl3d_auto_subclass)))
+        // 102: Ctl3dUnAutoSubclass (#24)
+        102u32 => {
+            st.ctl3d_auto_subclass = false
+            .Some(i32_to_rax(WIN32_FALSE))
+        }
+        // 103: Ctl3dUnregister (#13)
+        103u32 => {
+            st.ctl3d_auto_subclass = false
+            .Some(i32_to_rax(WIN32_TRUE))
+        }
+        // 105: Ctl3dWinIniChange (#22)
+        105u32 => .Some(0u64)
+        _ => .None
+    }
+}

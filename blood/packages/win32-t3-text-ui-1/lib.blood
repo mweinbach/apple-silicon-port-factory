@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{atmlib,comdlg32,ctl3d32,explorerframe,
+// fntcache,ia2comproxy,msls31,riched20,riched32,t2embed,usp10}.rs (adapted from
+// Wine 11.23/12.0-rc2 dlls/*).
+// Copyright 1998, 1999 Bertho A. Stultiens, 2005 Steven Edwards for
+// CodeWeavers, 2006 Hans Leidekker, 2010, 2012 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// Root constants, slot `0xAE` dispatch band (`0xFFFF_4000_AE00_0000`, stride
+/// `16`, 16 MiB band), ABI types, `Win64Args`, caller-owned
+/// `Win32T3TextUi1State`, lifecycle entry points (`new()`, `with_dispatch_band()`,
+/// `.destroy()`, `destroy_with_host()`), COM vtable allocation, and external
+/// teardown hooks (`on_window_destroyed`, `on_usp_cache_freed`).
+namespace win32_t3_text_ui_1
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL names registered into `win32_abi_core.DllRegistry`.
+pub const ATMLIB_DLL: str = "atmlib.dll"
+pub const COMDLG32_DLL: str = "comdlg32.dll"
+pub const CTL3D32_DLL: str = "ctl3d32.dll"
+pub const EXPLORERFRAME_DLL: str = "explorerframe.dll"
+pub const FNTCACHE_DLL: str = "fntcache.dll"
+pub const IA2COMPROXY_DLL: str = "ia2comproxy.dll"
+pub const MSLS31_DLL: str = "msls31.dll"
+pub const RICHED20_DLL: str = "riched20.dll"
+pub const RICHED32_DLL: str = "riched32.dll"
+pub const T2EMBED_DLL: str = "t2embed.dll"
+pub const USP10_DLL: str = "usp10.dll"
+
+/// All 11 canonical DLL names covered by Wave W5 slot `0xAE` (ASCII-sorted).
+pub const SLICE_DLL_NAMES: [str; 11] = [
+    "atmlib.dll"
+    "comdlg32.dll"
+    "ctl3d32.dll"
+    "explorerframe.dll"
+    "fntcache.dll"
+    "ia2comproxy.dll"
+    "msls31.dll"
+    "riched20.dll"
+    "riched32.dll"
+    "t2embed.dll"
+    "usp10.dll"
+]
+
+/// The 8 DLL names from this slice not yet listed in `port-runner`'s `BUILTIN_DLL_NAMES`.
+/// (`comdlg32.dll`, `riched20.dll`, and `usp10.dll` are already present.)
+pub const NEW_BUILTIN_DLL_NAMES: [str; 8] = [
+    "atmlib.dll"
+    "ctl3d32.dll"
+    "explorerframe.dll"
+    "fntcache.dll"
+    "ia2comproxy.dll"
+    "msls31.dll"
+    "riched32.dll"
+    "t2embed.dll"
+]
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_AE00_0000, 0xFFFF_4000_AF00_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_AE00_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0xAE` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_AF00_0000u64
+
+/// Per-DLL dense `.FnPtr` export counts and slice offsets (`0..247`).
+pub const ATMLIB_START: u64 = 0u64
+pub const ATMLIB_EXPORT_COUNT: u64 = 76u64
+pub const COMDLG32_START: u64 = 76u64
+pub const COMDLG32_EXPORT_COUNT: u64 = 8u64
+pub const CTL3D32_START: u64 = 84u64
+pub const CTL3D32_EXPORT_COUNT: u64 = 25u64
+pub const EXPLORERFRAME_START: u64 = 109u64
+pub const EXPLORERFRAME_EXPORT_COUNT: u64 = 5u64
+pub const FNTCACHE_START: u64 = 114u64
+pub const FNTCACHE_EXPORT_COUNT: u64 = 3u64
+pub const IA2COMPROXY_START: u64 = 117u64
+pub const IA2COMPROXY_EXPORT_COUNT: u64 = 4u64
+pub const MSLS31_START: u64 = 121u64
+pub const MSLS31_EXPORT_COUNT: u64 = 79u64
+pub const RICHED32_START: u64 = 200u64
+pub const RICHED32_EXPORT_COUNT: u64 = 1u64
+pub const T2EMBED_START: u64 = 201u64
+pub const T2EMBED_EXPORT_COUNT: u64 = 25u64
+pub const USP10_START: u64 = 226u64
+pub const USP10_EXPORT_COUNT: u64 = 21u64
+
+/// Total primary `.FnPtr` dispatch slots (`247`).
+pub const EXPORT_COUNT: u64 = 247u64
+/// Number of PE `.DataPtr` exports (`5` `riched20.dll` 16-byte IIDs).
+pub const DATA_EXPORT_COUNT: u64 = 5u64
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Number of fixed dual ordinals attached to `.FnPtr` exports (`25` `ctl3d32` + `1` `riched32`).
+pub const FN_ORDINAL_COUNT: u64 = 26u64
+/// Number of fixed dual ordinals attached to `.DataPtr` exports (`5` `riched20` IIDs).
+pub const DATA_ORDINAL_COUNT: u64 = 5u64
+/// Total fixed PE32+ ordinals owned by this slice (`26 + 5 = 31`; `0` ordinal-only).
+pub const ORDINAL_COUNT: u64 = FN_ORDINAL_COUNT + DATA_ORDINAL_COUNT
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Slot offset (in `stride` units) from `base` for internal callback / COM vtable VAs.
+pub const INTERNAL_BASE_INDEX: u64 = 4096u64 // 0x0001_0000 bytes at stride 16
+pub const INTERNAL_SLOT_COMDLG_FIND_PROC: u64 = 0u64
+pub const INTERNAL_SLOT_FNTCACHE_HANDLER: u64 = 1u64
+pub const INTERNAL_SLOT_IA2_CF_BASE: u64 = 2u64
+pub const INTERNAL_SLOT_IA2_CF_COUNT: u64 = 5u64
+pub const INTERNAL_SLOT_IA2_PSF_BASE: u64 = 7u64
+pub const INTERNAL_SLOT_IA2_PSF_COUNT: u64 = 5u64
+pub const INTERNAL_SLOT_EF_CF_BASE: u64 = 12u64
+pub const INTERNAL_SLOT_EF_CF_COUNT: u64 = 5u64
+pub const INTERNAL_SLOT_EF_NSTC2_BASE: u64 = 17u64
+pub const INTERNAL_SLOT_EF_NSTC2_COUNT: u64 = 26u64
+pub const INTERNAL_SLOT_EF_NSTC_OW_BASE: u64 = 43u64
+pub const INTERNAL_SLOT_EF_NSTC_OW_COUNT: u64 = 5u64
+pub const INTERNAL_SLOT_EF_TBL4_BASE: u64 = 48u64
+pub const INTERNAL_SLOT_EF_TBL4_COUNT: u64 = 22u64
+pub const INTERNAL_SLOT_EF_SIA_BASE: u64 = 70u64
+pub const INTERNAL_SLOT_EF_SIA_COUNT: u64 = 10u64
+pub const INTERNAL_SLOT_EF_ESI_BASE: u64 = 80u64
+pub const INTERNAL_SLOT_EF_ESI_COUNT: u64 = 7u64
+/// Total internal synthetic dispatch tokens (`2` callbacks + `85` COM vtable slots).
+pub const INTERNAL_SLOT_COUNT: u64 = 87u64
+
+/// Default-band synthetic callback VA for `comdlg32` `FindText`/`ReplaceText` dialog proc.
+pub const COMDLG_FIND_PROC_VA: u64 =
+    DISPATCH_BASE + (INTERNAL_BASE_INDEX + INTERNAL_SLOT_COMDLG_FIND_PROC) * DISPATCH_STRIDE
+/// Default-band synthetic callback VA for `fntcache` `LPHANDLER_FUNCTION_EX`.
+pub const FNTCACHE_HANDLER_VA: u64 =
+    DISPATCH_BASE + (INTERNAL_BASE_INDEX + INTERNAL_SLOT_FNTCACHE_HANDLER) * DISPATCH_STRIDE
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// Dense 0x00-top-byte monotonic u32 handle seeds (zero top-byte handle tags).
+priv const SEED_T2EMBED_HANDLE: u32 = 0x00AE_0001u32
+priv const SEED_MSLS_HANDLE: u32 = 0x00AE_4001u32
+priv const SEED_USP_CACHE_HANDLE: u32 = 0x00AE_8001u32
+priv const MAX_U32_HANDLE: u32 = 0x7FFF_FFFEu32
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_PENDING: i32 = win32_abi_core.E_PENDING
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_NOINTERFACE: i32 = win32_abi_core.E_NOINTERFACE
+pub const E_POINTER: i32 = win32_abi_core.E_POINTER
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+pub const CLASS_E_NOAGGREGATION: i32 = win32_abi_core.CLASS_E_NOAGGREGATION
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = win32_abi_core.CLASS_E_CLASSNOTAVAILABLE
+
+// ---------------------------------------------------------------------------
+// Geometry, GUID, errors, ABI args, registration descriptors, and data exports
+// ---------------------------------------------------------------------------
+
+/// Win32 `RECT` (16 bytes, four signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Construct a `Rect`.
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+/// Win32 `POINT` (8 bytes, two signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// Raw 16-byte Windows little-endian `GUID` value.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid16 {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+/// Initialization error for `Win32T3TextUi1State.new()`.
+@derive(Copy, Eq, Show)
+pub enum TextUi1Error {
+    OutOfMemory
+    InvalidBand
+}
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports*` / `register_data_exports`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// One fixed PE32+ ordinal entry registered by this slice.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub id: Option<u32>
+    pub label: str
+    pub is_data: bool
+    pub ordinal_only: bool
+}
+
+/// Descriptor for one exported global PE `.DataPtr` symbol (`riched20.dll` IIDs).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub ordinal: Option<u16>
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 {
+        0u64
+    } else {
+        checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` for a raw callee-entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 {
+        0u64
+    } else {
+        checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64
+    }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` directly from registers and stack-argument pointer.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read the low 16 bits of Win64 argument `index`.
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}
+
+/// Read Win64 argument `index` as signed `i64`.
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+// ---------------------------------------------------------------------------
+// Standard COM IIDs
+// ---------------------------------------------------------------------------
+
+priv fn iid_iunknown() -> Guid16 {
+    guid_le(0x0000_0000u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+}
+
+priv fn iid_iclass_factory() -> Guid16 {
+    guid_le(0x0000_0001u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+}
+
+// ---------------------------------------------------------------------------
+// Owned internal COM vtable table & aggregate state
+// ---------------------------------------------------------------------------
+
+@derive(Default, Eq, Show)
+priv struct ComVtables {
+    initialized: bool = false
+    ia2_cf: u64 = 0u64
+    ia2_psf: u64 = 0u64
+    ef_cf: u64 = 0u64
+    ef_nstc2: u64 = 0u64
+    ef_nstc_ow: u64 = 0u64
+    ef_tbl4: u64 = 0u64
+    ef_sia: u64 = 0u64
+    ef_esi: u64 = 0u64
+}
+
+/// Caller-owned, global-free runtime state for `win32_t3_text_ui_1` (slot `0xAE`).
+pub struct Win32T3TextUi1State {
+    priv heap: win32_rt_base.GuestHeap
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    priv vtables: ComVtables
+    priv riched20_iid_va: u64
+    // comdlg32
+    priv last_commdlg_err: u32
+    priv comdlg_kill_focus_ok: bool
+    priv find_dialogs: Vec<FindDialogRecord>
+    priv next_find_dialog_id: u32
+    // ctl3d32
+    priv ctl3d_auto_subclass: bool
+    // fntcache
+    priv fntcache_service_handle: u64
+    priv fntcache_stop_event: u64
+    // ia2comproxy
+    priv ia2_active_objects: u32
+    priv ia2_server_locks: u32
+    priv ia2_cf_refs: Map<u64, u32>
+    priv ia2_psf_refs: Map<u64, u32>
+    // explorerframe
+    priv ef_module_refs: u32
+    priv ef_factories: Map<u64, EfFactoryObj>
+    priv ef_nstc: Map<u64, EfNstcObj>
+    priv ef_taskbars: Map<u64, EfTaskbarObj>
+    priv ef_shell_arrays: Map<u64, EfShellArrayObj>
+    priv ef_shell_enums: Map<u64, EfShellEnumObj>
+    // msls31
+    priv msls_contexts: Map<u64, LsContext>
+    priv msls_lines: Map<u64, LsLine>
+    priv msls_sublines: Map<u64, LsSubline>
+    priv next_msls_handle: u32
+    // t2embed
+    priv t2_fonts: Map<u64, EmbeddedFont>
+    priv next_t2_handle: u32
+    // usp10
+    priv usp_caches: Map<u64, UspScriptCache>
+    priv next_usp_handle: u32
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `Win32T3TextUi1State` anchored at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn Win32T3TextUi1State.new() -> Win32T3TextUi1State needs { port_guest_mem.GuestMemSys } fails { TextUi1Error } {
+    Win32T3TextUi1State.with_dispatch_band(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Allocate a fresh `Win32T3TextUi1State` anchored at a custom `(base, stride)`.
+pub fn Win32T3TextUi1State.with_dispatch_band(
+    base: u64,
+    stride: u64,
+) -> Win32T3TextUi1State needs { port_guest_mem.GuestMemSys } fails { TextUi1Error } {
+    if base == 0u64 || stride == 0u64 {
+        fail .InvalidBand
+    }
+    let last_idx = INTERNAL_BASE_INDEX + INTERNAL_SLOT_COUNT - 1u64
+    let .Some(span) = checked_mul64(last_idx, stride) else { fail .InvalidBand }
+    if checked_add64(base, span).is_none() { fail .InvalidBand }
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    let st = Win32T3TextUi1State {
+        heap: move heap
+        dispatch_base: base
+        dispatch_stride: stride
+        vtables: ComVtables {}
+        riched20_iid_va: 0u64
+        last_commdlg_err: 0u32
+        comdlg_kill_focus_ok: false
+        find_dialogs: Vec.new()
+        next_find_dialog_id: 1u32
+        ctl3d_auto_subclass: false
+        fntcache_service_handle: 0u64
+        fntcache_stop_event: 0u64
+        ia2_active_objects: 0u32
+        ia2_server_locks: 0u32
+        ia2_cf_refs: Map.new()
+        ia2_psf_refs: Map.new()
+        ef_module_refs: 0u32
+        ef_factories: Map.new()
+        ef_nstc: Map.new()
+        ef_taskbars: Map.new()
+        ef_shell_arrays: Map.new()
+        ef_shell_enums: Map.new()
+        msls_contexts: Map.new()
+        msls_lines: Map.new()
+        msls_sublines: Map.new()
+        next_msls_handle: SEED_MSLS_HANDLE
+        t2_fonts: Map.new()
+        next_t2_handle: SEED_T2EMBED_HANDLE
+        usp_caches: Map.new()
+        next_usp_handle: SEED_USP_CACHE_HANDLE
+        destroyed: false
+    }
+    if !init_riched20_iid_data(mut st) {
+        let _ = (try st.heap.destroy()).is_ok()
+        fail .OutOfMemory
+    }
+    move st
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> Win32T3TextUi1State needs { port_guest_mem.GuestMemSys } fails { TextUi1Error } {
+    Win32T3TextUi1State.new()?
+}
+
+/// Return `true` after `.destroy()` or `destroy_with_host()` has run.
+pub fn Win32T3TextUi1State.is_destroyed(st: Win32T3TextUi1State) -> bool {
+    st.destroyed
+}
+
+/// Clear all tracked tables and unmap the owned `GuestHeap`. Idempotent.
+/// Call `destroy_with_host` to also release host font handles and external COM refs.
+pub fn Win32T3TextUi1State.destroy(mut st: Win32T3TextUi1State) needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3TextUi1Host.Unavailable } {
+        destroy_with_host(mut st)
+    }
+}
+
+/// Release host-held resources (`t2embed` GDI font handles, `explorerframe`
+/// retained COM pointers), clear all tables, and destroy the owned `GuestHeap`.
+/// Idempotent.
+pub fn destroy_with_host(
+    mut st: Win32T3TextUi1State,
+) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if st.destroyed { return }
+    // Collect host font handles to release without holding map borrows.
+    let font_handles: Vec<u64> = Vec.new()
+    for entry in st.t2_fonts.values_view() {
+        if entry.gdi_handle != 0u64 {
+            font_handles.push(entry.gdi_handle)
+        }
+    }
+    st.t2_fonts.clear()
+    for i in 0u64..font_handles.len() {
+        let _ = Win32T3TextUi1Host.gdi_remove_font_mem_resource_ex(font_handles[i])
+    }
+    ef_release_all_on_destroy(mut st)
+    st.find_dialogs.clear()
+    st.ia2_cf_refs.clear()
+    st.ia2_psf_refs.clear()
+    st.ia2_active_objects = 0u32
+    st.ia2_server_locks = 0u32
+    st.msls_contexts.clear()
+    st.msls_lines.clear()
+    st.msls_sublines.clear()
+    st.usp_caches.clear()
+    st.fntcache_service_handle = 0u64
+    st.fntcache_stop_event = 0u64
+    st.ctl3d_auto_subclass = false
+    st.comdlg_kill_focus_ok = false
+    st.last_commdlg_err = 0u32
+    st.vtables = ComVtables {}
+    st.riched20_iid_va = 0u64
+    st.destroyed = true
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Return the most recent `CommDlgExtendedError` recorded by `FindText*`/`ReplaceText*`.
+pub fn last_commdlg_error(st: Win32T3TextUi1State) -> u32 {
+    st.last_commdlg_err
+}
+
+/// Notify this slice when a Win32 `HWND` is destroyed (even if subclassed) so
+/// modeless `FindText`/`ReplaceText` state is cleaned up promptly.
+pub fn on_window_destroyed(mut st: Win32T3TextUi1State, hwnd: u64) {
+    if st.destroyed || hwnd == 0u64 { return }
+    comdlg_find_cleanup_hwnd(mut st, hwnd)
+}
+
+/// Notify this slice when `ScriptFreeCache` frees a `SCRIPT_CACHE` handle.
+/// Returns `true` if the handle belonged to this slice and was removed.
+pub fn on_usp_cache_freed(mut st: Win32T3TextUi1State, handle: u64) -> bool {
+    if st.destroyed || handle == 0u64 { return false }
+    st.usp_caches.remove(handle).is_some()
+}
+
+/// Return `(service_handle, stop_event)` currently active in `fntcache.dll!ServiceMain`.
+pub fn fntcache_handles(st: Win32T3TextUi1State) -> (u64, u64) {
+    (st.fntcache_service_handle, st.fntcache_stop_event)
+}
+
+priv fn internal_va(st: Win32T3TextUi1State, slot: u64) -> u64 {
+    st.dispatch_base + (INTERNAL_BASE_INDEX + slot) * st.dispatch_stride
+}
+
+priv fn alloc_one_vtbl(
+    mut st: Win32T3TextUi1State,
+    slot_base: u64,
+    count: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = heap_alloc_zero(mut st, count * 8u64)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..count {
+        port_guest_mem.GuestMemSys.wr_u64(va + i * 8u64, internal_va(st, slot_base + i))
+    }
+    va
+}
+
+priv fn ensure_vtables(mut st: Win32T3TextUi1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return false }
+    if st.vtables.initialized { return true }
+    let ia2_cf = alloc_one_vtbl(mut st, INTERNAL_SLOT_IA2_CF_BASE, INTERNAL_SLOT_IA2_CF_COUNT)
+    let ia2_psf = alloc_one_vtbl(mut st, INTERNAL_SLOT_IA2_PSF_BASE, INTERNAL_SLOT_IA2_PSF_COUNT)
+    let ef_cf = alloc_one_vtbl(mut st, INTERNAL_SLOT_EF_CF_BASE, INTERNAL_SLOT_EF_CF_COUNT)
+    let ef_nstc2 = alloc_one_vtbl(mut st, INTERNAL_SLOT_EF_NSTC2_BASE, INTERNAL_SLOT_EF_NSTC2_COUNT)
+    let ef_nstc_ow = alloc_one_vtbl(mut st, INTERNAL_SLOT_EF_NSTC_OW_BASE, INTERNAL_SLOT_EF_NSTC_OW_COUNT)
+    let ef_tbl4 = alloc_one_vtbl(mut st, INTERNAL_SLOT_EF_TBL4_BASE, INTERNAL_SLOT_EF_TBL4_COUNT)
+    let ef_sia = alloc_one_vtbl(mut st, INTERNAL_SLOT_EF_SIA_BASE, INTERNAL_SLOT_EF_SIA_COUNT)
+    let ef_esi = alloc_one_vtbl(mut st, INTERNAL_SLOT_EF_ESI_BASE, INTERNAL_SLOT_EF_ESI_COUNT)
+    if ia2_cf == 0u64 || ia2_psf == 0u64 || ef_cf == 0u64 || ef_nstc2 == 0u64
+        || ef_nstc_ow == 0u64 || ef_tbl4 == 0u64 || ef_sia == 0u64 || ef_esi == 0u64
+    {
+        heap_free(mut st, ia2_cf)
+        heap_free(mut st, ia2_psf)
+        heap_free(mut st, ef_cf)
+        heap_free(mut st, ef_nstc2)
+        heap_free(mut st, ef_nstc_ow)
+        heap_free(mut st, ef_tbl4)
+        heap_free(mut st, ef_sia)
+        heap_free(mut st, ef_esi)
+        return false
+    }
+    st.vtables = ComVtables {
+        initialized: true
+        ia2_cf
+        ia2_psf
+        ef_cf
+        ef_nstc2
+        ef_nstc_ow
+        ef_tbl4
+        ef_sia
+        ef_esi
+    }
+    true
+}
+
+priv fn alloc_t2_handle(mut st: Win32T3TextUi1State) -> Option<u64> {
+    let tries: u32 = 0u32
+    while tries < 65_536u32 {
+        let cur = st.next_t2_handle
+        st.next_t2_handle = if cur >= MAX_U32_HANDLE { SEED_T2EMBED_HANDLE } else { cur + 1u32 }
+        let h = cur.to_u64()
+        if h != 0u64 && !st.t2_fonts.contains(h) {
+            return .Some(h)
+        }
+        tries += 1u32
+    }
+    .None
+}
+
+priv fn alloc_msls_handle(mut st: Win32T3TextUi1State) -> Option<u64> {
+    let tries: u32 = 0u32
+    while tries < 65_536u32 {
+        let cur = st.next_msls_handle
+        st.next_msls_handle = if cur >= MAX_U32_HANDLE { SEED_MSLS_HANDLE } else { cur + 1u32 }
+        let h = cur.to_u64()
+        if h != 0u64
+            && !st.msls_contexts.contains(h)
+            && !st.msls_lines.contains(h)
+            && !st.msls_sublines.contains(h)
+        {
+            return .Some(h)
+        }
+        tries += 1u32
+    }
+    .None
+}
+
+priv fn alloc_usp_cache_handle(mut st: Win32T3TextUi1State) -> Option<u64> {
+    let tries: u32 = 0u32
+    while tries < 65_536u32 {
+        let cur = st.next_usp_handle
+        st.next_usp_handle = if cur >= MAX_U32_HANDLE { SEED_USP_CACHE_HANDLE } else { cur + 1u32 }
+        let h = cur.to_u64()
+        if h != 0u64 && !st.usp_caches.contains(h) {
+            return .Some(h)
+        }
+        tries += 1u32
+    }
+    .None
+}

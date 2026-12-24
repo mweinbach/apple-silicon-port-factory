@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{atmlib,comdlg32,
+// ctl3d32,explorerframe,fntcache,ia2comproxy,msls31,riched20,riched32,t2embed,
+// usp10}.rs (Wine 11.23/12.0-rc2).
+// Copyright 1998, 1999 Bertho A. Stultiens, 2005 Steven Edwards for
+// CodeWeavers, 2006 Hans Leidekker, 2010, 2012 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// Range-split Win64 ABI dispatch for all `247` primary `.FnPtr` exports and
+/// `87` internal synthetic callback / COM vtable method slots in slot `0xAE`.
+/// Every `match` has strictly `<= 32` arms. Max arity: `14` integer/pointer
+/// args (`ScriptTextOut`, zero XMM, zero sret).
+namespace win32_t3_text_ui_1
+
+priv fn dispatch_ef_fnt_ia2(
+    mut st: Win32T3TextUi1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    match id {
+        // explorerframe.dll (109..114)
+        109u32 => .Some(i32_to_rax(ef_dll_can_unload_now(st)))
+        110u32 => .Some(i32_to_rax(ef_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        111u32 => .Some(i32_to_rax(ef_dll_get_version(a.rcx)))
+        112u32 | 113u32 => .Some(i32_to_rax(S_OK))
+        // fntcache.dll (114..117)
+        114u32 | 115u32 => .Some(i32_to_rax(S_OK))
+        116u32 => {
+            fntcache_service_main(mut st)
+            .Some(0u64)
+        }
+        // ia2comproxy.dll (117..121)
+        117u32 => .Some(i32_to_rax(ia2_dll_can_unload_now(st)))
+        118u32 => .Some(i32_to_rax(ia2_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8)))
+        119u32 | 120u32 => .Some(i32_to_rax(S_OK))
+        _ => .None
+    }
+}
+
+priv fn dispatch_internal(
+    mut st: Win32T3TextUi1State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if slot == INTERNAL_SLOT_COMDLG_FIND_PROC {
+        return .Some(i64_to_rax(comdlg_find_proc(mut st, a.rcx, a.u32(1u64), a.r8, a.i64(3u64))))
+    }
+    if slot == INTERNAL_SLOT_FNTCACHE_HANDLER {
+        return .Some(fntcache_service_handler(st, a.u32(0u64)).to_u64())
+    }
+    if slot < INTERNAL_SLOT_EF_CF_BASE {
+        return dispatch_ia2_internal(mut st, slot, a)
+    }
+    dispatch_ef_internal(mut st, slot, a)
+}
+
+/// Dispatch dense primary slot `id` (`0..247`) using the active `Win32T3TextUi1Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3TextUi1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if st.destroyed { return .None }
+    if id < 76u32 { return dispatch_atmlib(id, a) }
+    if id < 84u32 { return dispatch_comdlg32(mut st, id, a) }
+    if id < 109u32 { return dispatch_ctl3d32(mut st, id, a) }
+    if id < 121u32 { return dispatch_ef_fnt_ia2(mut st, id, a) }
+    if id < 200u32 { return dispatch_msls31(mut st, id, a) }
+    if id == 200u32 { return .Some(i32_to_rax(riched32_dll_get_version(a.rcx))) }
+    if id < 226u32 { return dispatch_t2embed(mut st, id, a) }
+    if id < 247u32 { return dispatch_usp10(mut st, id, a) }
+    .None
+}
+
+/// Dispatch dense primary slot `id` (`0..247`) using fail-closed `Win32T3TextUi1Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Win32T3TextUi1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3TextUi1Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a VA relative to `(base, stride)` (primary export or internal
+/// callback/COM vtable slot) using the active `Win32T3TextUi1Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: Win32T3TextUi1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if internal_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_internal(mut st, slot, a)
+    }
+    .None
+}
+
+/// Dispatch a VA relative to `(base, stride)` using `Win32T3TextUi1Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: Win32T3TextUi1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3TextUi1Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) using the
+/// active `Win32T3TextUi1Host`.
+pub fn dispatch_va_with_host(
+    mut st: Win32T3TextUi1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band VA using fail-closed `Win32T3TextUi1Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: Win32T3TextUi1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3TextUi1Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    }
+}
+
+/// Alias of `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: Win32T3TextUi1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias of `dispatch_va`.
+pub fn dispatch_token(
+    mut st: Win32T3TextUi1State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using the active `Win32T3TextUi1Host`.
+pub fn dispatch_host_call_with_host(
+    mut st: Win32T3TextUi1State,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    dispatch_va_with_host(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using `Win32T3TextUi1Host.Unavailable`.
+pub fn dispatch_host_call(
+    mut st: Win32T3TextUi1State,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` using the active
+/// `Win32T3TextUi1Host`, writing `RAX`. Returns `false` if outside band or destroyed.
+pub fn dispatch_context_with_host(
+    mut st: Win32T3TextUi1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` using
+/// `Win32T3TextUi1Host.Unavailable`.
+pub fn dispatch_context(
+    mut st: Win32T3TextUi1State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3TextUi1Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}
+
+/// Dispatch a named export on `dll` using `Win32T3TextUi1Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Win32T3TextUi1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}
+
+/// Dispatch a fixed-ordinal export on `dll` using the active `Win32T3TextUi1Host`.
+pub fn dispatch_by_ordinal_with_host(
+    mut st: Win32T3TextUi1State,
+    dll: str,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let .Some(id) = export_id_by_ordinal(dll, ordinal) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a fixed-ordinal export on `dll` using `Win32T3TextUi1Host.Unavailable`.
+pub fn dispatch_by_ordinal(
+    mut st: Win32T3TextUi1State,
+    dll: str,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_ordinal(dll, ordinal) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}

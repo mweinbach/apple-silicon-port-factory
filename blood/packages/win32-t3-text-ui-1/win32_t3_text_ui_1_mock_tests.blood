@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{comdlg32,explorerframe,fntcache,
+// t2embed,usp10}.rs (Wine 11.23/12.0-rc2).
+// Copyright 1998, 1999 Bertho A. Stultiens, 2005 Steven Edwards for
+// CodeWeavers, 2006 Hans Leidekker, 2010, 2012 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// Shared test buffer helpers, `MockTextUi1Host`, and host-backed behavioral
+/// tests for `comdlg32.dll`, `fntcache.dll`, `explorerframe.dll`,
+/// `t2embed.dll`, and `usp10.dll` (including OpenType GSUB/GPOS queries).
+namespace win32_t3_text_ui_1
+
+priv const TBUF_LEN: u64 = 131_072u64
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv struct MockState {
+    last_dib_len: u64
+    last_dib_replaced_quad: u32
+    last_commdlg_err: u32
+    next_hwnd: u64
+    windows: Set<u64>
+    dlg_text: Map<i32, Vec<u16>>
+    sent_msgs: Vec<(u64, u32, u64)>
+    svc_states: Vec<u32>
+    com_refs: Map<u64, i32>
+    reg_dwords: Map<str, u32>
+    stream_data: Vec<u8>
+    stream_pos: u64
+    font_handles: Set<u64>
+    font_tables: Map<u32, Vec<u8>>
+    ext_text_glyphs: Vec<u16>
+    ext_text_dx: Vec<i32>
+    ssa_info: Option<UspSsaInfo>
+    heap_cursor: u64
+}
+
+priv fn mock_state_new(heap_base: u64) -> MockState {
+    MockState {
+        last_dib_len: 0u64
+        last_dib_replaced_quad: 0u32
+        last_commdlg_err: 0u32
+        next_hwnd: 0x2000u64
+        windows: Set.new()
+        dlg_text: Map.new()
+        sent_msgs: Vec.new()
+        svc_states: Vec.new()
+        com_refs: Map.new()
+        reg_dwords: Map.new()
+        stream_data: Vec.new()
+        stream_pos: 0u64
+        font_handles: Set.new()
+        font_tables: Map.new()
+        ext_text_glyphs: Vec.new()
+        ext_text_dx: Vec.new()
+        ssa_info: .None
+        heap_cursor: heap_base
+    }
+}
+
+priv layer MockTextUi1Host(
+    move ms: std.sync.Shared<std.sync.Mutex<MockState>>,
+): Win32T3TextUi1Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn accessible_host_end(_addr: u64, _write: bool) -> Option<u64> { .None }
+    fn process_heap_alloc_zero(bytes: u64) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let p = s.heap_cursor
+            let sz = max_u64(bytes, 16u64)
+            s.heap_cursor += sz
+            port_guest_mem.GuestMemSys.zero(p, sz)
+            p
+        }
+    }
+    fn process_heap_free(_ptr: u64) -> bool { true }
+    fn global_is_handle(_handle: u64) -> bool { false }
+    fn global_lock(_handle: u64) -> u64 { 0u64 }
+    fn global_unlock(_handle: u64) {}
+    fn global_size(_handle: u64) -> u64 { 0u64 }
+    fn kernel32_create_event_w(_manual_reset: bool, _initial_state: bool) -> u64 { 0xE001u64 }
+    fn kernel32_set_event(_handle: u64) -> bool { true }
+    fn kernel32_wait_for_single_object(_handle: u64, _timeout_ms: u32) -> u32 { 0u32 }
+    fn kernel32_close_handle(_handle: u64) -> bool { true }
+
+    fn has_loader() -> bool { false }
+    fn module_get_handle(_name: str) -> u64 { 0u64 }
+    fn module_find_resource_w(_hmod: u64, _name_or_id: u64, _res_type: u64) -> u64 { 0u64 }
+    fn module_find_resource_a(_hmod: u64, _name_or_id: u64, _res_type: u64) -> u64 { 0u64 }
+    fn module_load_resource(_hmod: u64, _hres: u64) -> u64 { 0u64 }
+    fn module_sizeof_resource(_hmod: u64, _hres: u64) -> u32 { 0u32 }
+    fn module_lock_resource(_hmem: u64) -> u64 { 0u64 }
+
+    fn can_invoke_guest_hooks() -> bool { true }
+    fn call_guest8(
+        _target: u64,
+        _a0: u64,
+        a1: u64,
+        a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let avail = sat_sub_u64(s.stream_data.len(), s.stream_pos)
+            let take = min_u64(avail, a2)
+            for i in 0u64..take {
+                port_guest_mem.GuestMemSys.wr_u8(a1 + i, s.stream_data[s.stream_pos + i])
+            }
+            s.stream_pos += take
+            .Some(take)
+        }
+    }
+    fn com_add_ref(obj: u64) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let cur = s.com_refs.get_cloned(obj) ?? 0i32
+            let next = cur + 1i32
+            s.com_refs.insert(obj, next)
+            next.cast_unsigned()
+        }
+    }
+    fn com_release(obj: u64) -> u32 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let cur = s.com_refs.get_cloned(obj) ?? 0i32
+            let next = cur - 1i32
+            s.com_refs.insert(obj, next)
+            if next < 0i32 { 0u32 } else { next.cast_unsigned() }
+        }
+    }
+    fn com_query_interface(_obj: u64, _iid: Guid16) -> Option<u64> { .None }
+    fn com_call_slot(_obj: u64, _slot: u32, _args: [u64]) -> Option<u64> { .None }
+
+    fn advapi32_reg_enum_dwords(_root: u64, _subkey: str) -> Option<Vec<RegDwordEntry>> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let out: Vec<RegDwordEntry> = Vec.new()
+            for k in s.reg_dwords.keys_view() {
+                if s.reg_dwords.get_cloned_str(k) is .Some(v) {
+                    out.push(RegDwordEntry { name: k.clone(), value: v })
+                }
+            }
+            .Some(move out)
+        }
+    }
+    fn advapi32_reg_set_dword(_root: u64, _subkey: str, value_name: str, value: u32) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.reg_dwords.insert(value_name.clone(), value)
+            true
+        }
+    }
+    fn advapi32_register_service_ctrl_handler_ex_w(
+        _service_name: str,
+        _handler_va: u64,
+        _context: u64,
+    ) -> u64 { 0x5001u64 }
+    fn advapi32_set_service_status(_service_handle: u64, status: ServiceStatus) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.svc_states.push(status.current_state)
+            true
+        }
+    }
+
+    fn multi_byte_to_wide_char(
+        _codepage: u32,
+        _flags: u32,
+        src_va: u64,
+        src_len: i32,
+        dst_va: u64,
+        dst_len: i32,
+    ) -> i32 {
+        let n = min_i32(src_len, dst_len)
+        if n <= 0i32 { return 0i32 }
+        for i in 0u64..n.to_u64() {
+            let b = port_guest_mem.GuestMemSys.rd_u8(src_va + i)
+            port_guest_mem.GuestMemSys.wr_u16(dst_va + i * 2u64, b.to_u16())
+        }
+        n
+    }
+
+    fn set_commdlg_extended_error(code: u32) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.last_commdlg_err = code }
+    }
+    fn user32_def_window_proc_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 7i64 }
+    fn user32_register_window_message_w(name: str) -> u32 {
+        if name == "commdlg_FindReplace" { 0xC001u32 } else { 0xC002u32 }
+    }
+    fn user32_get_class_wndproc(_name: str) -> u64 { 0u64 }
+    fn user32_is_window(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => s.windows.contains(hwnd) }
+    }
+    fn user32_get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn user32_get_dlg_item(_parent: u64, _id: i32) -> u64 { 0u64 }
+    fn user32_get_prop_atom(_hwnd: u64, _atom: u16) -> u64 { 0u64 }
+    fn user32_get_window_long_w(_hwnd: u64, _index: i32) -> i32 { 0i32 }
+    fn user32_get_window_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn user32_map_rect_to_client(_parent: u64, rect: Rect) -> Rect { rect }
+    fn user32_get_dc(_hwnd: u64) -> u64 { 0xDC01u64 }
+    fn user32_release_dc(_hwnd: u64, _hdc: u64) {}
+    fn user32_draw_focus_rect(_hdc: u64, _rect: Rect) {}
+    fn user32_send_message_w(hwnd: u64, msg: u32, wp: u64, _lp: i64) -> i64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.sent_msgs.push((hwnd, msg, wp))
+            1i64
+        }
+    }
+    fn user32_send_dlg_item_message_w(_parent: u64, id: i32, msg: u32, _wp: u64, _lp: i64) -> i64 {
+        if msg == WM_GETTEXTLENGTH {
+            return std.sync.Shared.with_mutex(ms) { s =>
+                match s.dlg_text.get_view(id) {
+                    .Some(v) => sat_sub_u64(v.len(), 1u64).cast_signed()
+                    .None => 0i64
+                }
+            }
+        }
+        0i64
+    }
+    fn user32_call_window_proc_w(_proc_va: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn user32_dispatch_wndproc(_proc_va: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 1i64 }
+    fn user32_valid_dialog_proc(_proc_va: u64) -> bool { false }
+    fn user32_enable_window(_hwnd: u64, _enable: bool) {}
+    fn user32_show_window(_hwnd: u64, _cmd: i32) {}
+    fn user32_update_window(_hwnd: u64) {}
+    fn user32_destroy_window(hwnd: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => let _ = s.windows.remove(hwnd) }
+    }
+    fn user32_check_dlg_button(_hwnd: u64, _id: i32, _check: u32) {}
+    fn user32_is_dlg_button_checked(_hwnd: u64, _id: i32) -> u32 { 0u32 }
+    fn user32_set_dlg_item_text_w(_hwnd: u64, id: i32, text: [u16]) {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let v: Vec<u16> = Vec.with_capacity(text.len())
+            for i in 0u64..text.len() { v.push(text[i]) }
+            s.dlg_text.insert(id, move v)
+        }
+    }
+    fn user32_get_dlg_item_text_w(_hwnd: u64, id: i32, _max_units: u64) -> Vec<u16> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            s.dlg_text.get_cloned(id) ?? Vec.new()
+        }
+    }
+    fn user32_create_modeless_dialog_bytes(
+        _instance: u64,
+        _template: [u8],
+        _owner: u64,
+        _proc_va: u64,
+        _init_param: i64,
+    ) -> CreatedDialog {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let h = s.next_hwnd
+            s.next_hwnd += 1u64
+            let _ = s.windows.insert(h)
+            CreatedDialog { hwnd: h, init_wparam: 0u64, init_dispatched: false }
+        }
+    }
+    fn user32_create_modeless_dialog_va(
+        _instance: u64,
+        _template_va: u64,
+        _template_size: u64,
+        _owner: u64,
+        _proc_va: u64,
+        _init_param: i64,
+    ) -> CreatedDialog { CreatedDialog {} }
+    fn user32_set_dialog_cleanup(_hwnd: u64) -> bool { true }
+
+    fn gdi_get_current_object(hdc: u64, _obj_type: u32) -> u64 { if hdc != 0u64 { 0xF001u64 } else { 0u64 } }
+    fn gdi_get_text_metrics(_hdc: u64) -> Option<TextMetricInfo> {
+        .Some(TextMetricInfo { height: 20i32, ave_char_width: 10i32, pitch_and_family: 4u8 })
+    }
+    fn gdi_get_glyph_indices(_hdc: u64, chars: [u16], _flags: u32) -> Option<Vec<u16>> {
+        let out: Vec<u16> = Vec.with_capacity(chars.len())
+        for i in 0u64..chars.len() {
+            let c = chars[i]
+            if c == 0x0640u16 { out.push(9u16) } else if c == 0x0020u16 { out.push(3u16) } else { out.push(0u16) }
+        }
+        .Some(move out)
+    }
+    fn gdi_get_char_abc_widths_i(_hdc: u64, glyphs: [u16]) -> Option<Vec<Abc>> {
+        let out: Vec<Abc> = Vec.with_capacity(glyphs.len())
+        for i in 0u64..glyphs.len() {
+            if glyphs[i] == 9u16 {
+                out.push(Abc { abc_a: 0i32, abc_b: 5u32, abc_c: 0i32 })
+            } else {
+                out.push(Abc { abc_a: 1i32, abc_b: 6u32, abc_c: 2i32 })
+            }
+        }
+        .Some(move out)
+    }
+    fn gdi_get_font_data(_hdc: u64, table_tag: u32, offset: u32, size: u32) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let .Some(tbl) = s.font_tables.get_view(table_tag) else { return .None }
+            let start = offset.to_u64()
+            let end = start + size.to_u64()
+            if end > tbl.len() { return .None }
+            .Some(tbl.slice(start, end))
+        }
+    }
+    fn gdi_get_font_data_size(_hdc: u64, table_tag: u32) -> u32 {
+        std.sync.Shared.with_mutex(ms) { s =>
+            match s.font_tables.get_view(table_tag) {
+                .Some(tbl) => tbl.len().to_u32()
+                .None => std.u32.MAX
+            }
+        }
+    }
+    fn gdi_create_dibitmap(_hdc: u64, dib: [u8], _bits_off: u64) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.last_dib_len = dib.len()
+            // Entry 12 is at 40 + 12 * 4 = 88.
+            if dib.len() >= 92u64 { s.last_dib_replaced_quad = le_u32(dib, 88u64) }
+            0xB171u64
+        }
+    }
+    fn gdi_add_font_mem_resource_ex(_data: [u8]) -> u64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let h = 0x9001u64
+            let _ = s.font_handles.insert(h)
+            h
+        }
+    }
+    fn gdi_remove_font_mem_resource_ex(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.font_handles.remove(handle) }
+    }
+    fn gdi_ext_text_out_w(
+        _hdc: u64,
+        _x: i32,
+        _y: i32,
+        _options: u32,
+        _clip_rect_va: u64,
+        glyphs: [u16],
+        dx: [i32],
+    ) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let gs: Vec<u16> = Vec.with_capacity(glyphs.len())
+            for i in 0u64..glyphs.len() { gs.push(glyphs[i]) }
+            let ds: Vec<i32> = Vec.with_capacity(dx.len())
+            for i in 0u64..dx.len() { ds.push(dx[i]) }
+            s.ext_text_glyphs = move gs
+            s.ext_text_dx = move ds
+            true
+        }
+    }
+
+    fn riched20_ensure_class(_name: str, _unicode: bool) -> u16 { 0xC100u16 }
+    fn usp_ssa_info(_ssa: u64) -> Option<UspSsaInfo> {
+        std.sync.Shared.with_mutex(ms) { s => s.ssa_info.clone() }
+    }
+}
+
+priv fn push_be16(mut v: Vec<u8>, x: u16) {
+    v.push(((x >> 8u16) & 0xFFu16).to_u8())
+    v.push((x & 0xFFu16).to_u8())
+}
+
+priv fn push_be32(mut v: Vec<u8>, x: u32) {
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push((x & 0xFFu32).to_u8())
+}
+
+priv fn build_minimal_gsub() -> Vec<u8> {
+    // GSUB v1.0 with script 'latn', default langSys, feature 'smcp', Lookup 0 = SingleSubstFmt1(glyph 2 -> +3 = 5).
+    // Offsets: header=10, scriptList=10, featureList=30, lookupList=44.
+    let v: Vec<u8> = Vec.new()
+    push_be32(mut v, 0x0001_0000u32) // version
+    push_be16(mut v, 10u16) // scriptList
+    push_be16(mut v, 30u16) // featureList
+    push_be16(mut v, 44u16) // lookupList
+    // ScriptList @10 (len 20): count=1, 'latn' -> 8 (@18: dflt=4 @22, langCnt=0; LangSys @22: order=0, req=FFFF, cnt=1, idx=0)
+    push_be16(mut v, 1u16)
+    v.push(0x6Cu8)
+    v.push(0x61u8)
+    v.push(0x74u8)
+    v.push(0x6Eu8)
+    push_be16(mut v, 8u16)
+    push_be16(mut v, 4u16)
+    push_be16(mut v, 0u16)
+    push_be16(mut v, 0u16)
+    push_be16(mut v, 0xFFFFu16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 0u16)
+    // FeatureList @30 (len 14): count=1, 'smcp' -> 8 (@38: params=0, cnt=1, idx=0)
+    push_be16(mut v, 1u16)
+    v.push(0x73u8)
+    v.push(0x6Du8)
+    v.push(0x63u8)
+    v.push(0x70u8)
+    push_be16(mut v, 8u16)
+    push_be16(mut v, 0u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 0u16)
+    // LookupList @44: count=1, off=4 (@48: type=1, flags=0, cnt=1, sub=8 @56: fmt=1, cov=6 @62, delta=3; cov @62: fmt=1, cnt=1, glyph=2)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 4u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 0u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 8u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 6u16)
+    push_be16(mut v, 3u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 2u16)
+    move v
+}
+
+priv fn build_minimal_gpos() -> Vec<u8> {
+    // GPOS v1.0 with 'latn' / 'dflt' / 'kern', Lookup 0 = SinglePosFmt1(vf=5: xPlacement+xAdvance, glyph 2 -> +100, +50 design units).
+    let v: Vec<u8> = Vec.new()
+    push_be32(mut v, 0x0001_0000u32)
+    push_be16(mut v, 10u16)
+    push_be16(mut v, 30u16)
+    push_be16(mut v, 44u16)
+    // ScriptList @10
+    push_be16(mut v, 1u16)
+    v.push(0x6Cu8)
+    v.push(0x61u8)
+    v.push(0x74u8)
+    v.push(0x6Eu8)
+    push_be16(mut v, 8u16)
+    push_be16(mut v, 4u16)
+    push_be16(mut v, 0u16)
+    push_be16(mut v, 0u16)
+    push_be16(mut v, 0xFFFFu16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 0u16)
+    // FeatureList @30 ('kern')
+    push_be16(mut v, 1u16)
+    v.push(0x6Bu8)
+    v.push(0x65u8)
+    v.push(0x72u8)
+    v.push(0x6Eu8)
+    push_be16(mut v, 8u16)
+    push_be16(mut v, 0u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 0u16)
+    // LookupList @44: SinglePosFmt1 @56 (fmt=1, cov=10 @66, vf=5, xPlace=100, xAdv=50)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 4u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 0u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 8u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 10u16)
+    push_be16(mut v, 5u16)
+    push_be16(mut v, 100u16)
+    push_be16(mut v, 50u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 1u16)
+    push_be16(mut v, 2u16)
+    move v
+}
+
+test "mock host comdlg32 fntcache t2embed and usp10 opentype" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(mock_state_new(buf + 0x10000u64))
+        defer std.sync.Shared.release_mutex(move mock)
+        let maxp: Vec<u8> = [0u8, 1u8, 0u8, 0u8, 0u8, 16u8]
+        let head = Vec.zeroed_u8(20u64)
+        head[18u64] = 0u8
+        head[19u64] = 100u8 // upem = 100
+        let gsub = build_minimal_gsub()
+        let gpos = build_minimal_gpos()
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            let _ = s.windows.insert(0x1000u64)
+            s.stream_data = [0x00u8, 0x01u8, 0x00u8, 0x00u8]
+            s.font_tables.insert(ot_tag(0x6Du8, 0x61u8, 0x78u8, 0x70u8), move maxp)
+            s.font_tables.insert(ot_tag(0x68u8, 0x65u8, 0x61u8, 0x64u8), move head)
+            s.font_tables.insert(ot_tag(0x47u8, 0x53u8, 0x55u8, 0x42u8), move gsub)
+            s.font_tables.insert(ot_tag(0x47u8, 0x50u8, 0x4Fu8, 0x53u8), move gpos)
+        }
+        let mref = std.sync.Shared.share(mock)
+        provide { MockTextUi1Host(move mref) } {
+            let .Ok(st) = try new() else {
+                assert false
+                return
+            }
+            defer destroy_with_host(mut st)
+
+            // comdlg32 LoadAlterBitmap replaces blue (COLORREF 0x00FF0000 -> RGBQUAD 0x000000FF) with green (0x0000FF00)
+            let hbm = dispatch_va_with_host(
+                mut st,
+                DISPATCH_BASE + 78u64 * 16u64,
+                Win64Args.from_regs(0x240u64, 0x00FF_0000u64, 0x0000_FF00u64, 0u64, 0u64),
+            ) ?? 0u64
+            assert hbm == 0xB171u64
+            assert std.sync.Shared.with_mutex(mock) { s => s.last_dib_replaced_quad == 0x0000_FF00u32 }
+
+            // comdlg32 FindTextW opens dialog & handles IDOK notification
+            let fr = buf + 0x100u64
+            let fbuf = buf + 0x180u64
+            port_guest_mem.GuestMemSys.wr_u16(fbuf, 0x41u16)
+            port_guest_mem.GuestMemSys.wr_u16(fbuf + 2u64, 0u16)
+            port_guest_mem.GuestMemSys.wr_u32(fr, 80u32)
+            port_guest_mem.GuestMemSys.wr_u64(fr + 0x08u64, 0x1000u64)
+            port_guest_mem.GuestMemSys.wr_u64(fr + 0x20u64, fbuf)
+            port_guest_mem.GuestMemSys.wr_u16(fr + 0x30u64, 16u16)
+            let dlg = dispatch_va_with_host(
+                mut st,
+                DISPATCH_BASE + 77u64 * 16u64,
+                Win64Args.from_regs(fr, 0u64, 0u64, 0u64, 0u64),
+            ) ?? 0u64
+            assert dlg == 0x2000u64
+            let _ = dispatch_va_with_host(
+                mut st,
+                COMDLG_FIND_PROC_VA,
+                Win64Args.from_regs(dlg, WM_COMMAND.to_u64(), 1u64, 0u64, 0u64),
+            )
+            assert (port_guest_mem.GuestMemSys.rd_u32(fr + 0x18u64) & FR_FINDNEXT) != 0u32
+            on_window_destroyed(mut st, dlg)
+
+            // fntcache ServiceMain transitions RUNNING -> STOPPED
+            let _ = dispatch_va_with_host(mut st, DISPATCH_BASE + 116u64 * 16u64, Win64Args {})
+            assert std.sync.Shared.with_mutex(mock) { s => s.svc_states.len() == 2u64 && s.svc_states[0u64] == 4u32 && s.svc_states[1u64] == 1u32 }
+
+            // t2embed load / query name / delete (and stdcall alias)
+            let href_va = buf + 0x200u64
+            let wname_out = buf + 0x220u64
+            let stk = buf + 0x300u64
+            port_guest_mem.GuestMemSys.wr_u64(stk, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, 0x1234u64) // lpfnReadFromStream
+            port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 24u64, 0u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 32u64, 0u64)
+            let load_rc = dispatch_va_with_host(
+                mut st,
+                DISPATCH_BASE + 224u64 * 16u64, // _TTLoadEmbeddedFont@40
+                Win64Args.from_regs(href_va, 0u64, 0u64, 0u64, stk),
+            ) ?? 99u64
+            assert load_rc == 0u64
+            let fh = port_guest_mem.GuestMemSys.rd_u64(href_va)
+            assert fh != 0u64 && (fh >> 56u64) == 0u64
+            let _ = dispatch_va_with_host(
+                mut st,
+                DISPATCH_BASE + 209u64 * 16u64,
+                Win64Args.from_regs(href_va, wname_out, 32u64, 0u64, stk),
+            )
+            assert guest_read_wstr_opt(wname_out) == .Some("EmbeddedFont")
+            assert dispatch_va_with_host(
+                mut st,
+                DISPATCH_BASE + 216u64 * 16u64, // _TTDeleteEmbeddedFont@12
+                Win64Args.from_regs(fh, 0u64, 0u64, 0u64, 0u64),
+            ) == .Some(0u64)
+            assert std.sync.Shared.with_mutex(mock) { s => s.font_handles.is_empty() }
+
+            // usp10 cache height, ABC, OpenType tags, substitute, position, and ScriptTextOut kashida
+            let psc = buf + 0x400u64
+            let h_out = buf + 0x408u64
+            assert dispatch_va_with_host(mut st, DISPATCH_BASE + 229u64 * 16u64, Win64Args.from_regs(1u64, psc, h_out, 0u64, 0u64)) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u32(h_out) == 20u32
+            let sc = port_guest_mem.GuestMemSys.rd_u64(psc)
+            assert sc != 0u64 && (sc >> 56u64) == 0u64
+
+            let latn = ot_tag(0x6Cu8, 0x61u8, 0x74u8, 0x6Eu8).to_u64()
+            let dflt = ot_default_lang().to_u64()
+            let smcp = ot_tag(0x73u8, 0x6Du8, 0x63u8, 0x70u8).to_u64()
+            let kern = ot_tag(0x6Bu8, 0x65u8, 0x72u8, 0x6Eu8).to_u64()
+            let out_g = buf + 0x410u64
+            port_guest_mem.GuestMemSys.wr_u64(stk, dflt)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, smcp)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, 1u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 24u64, 2u64)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 32u64, out_g)
+            assert dispatch_va_with_host(
+                mut st,
+                DISPATCH_BASE + 242u64 * 16u64, // ScriptSubstituteSingleGlyph
+                Win64Args.from_regs(1u64, psc, 0u64, latn, stk),
+            ) == .Some(0u64)
+            assert port_guest_mem.GuestMemSys.rd_u16(out_g) == 5u16
+
+            let out_adv = buf + 0x420u64
+            let out_goff = buf + 0x428u64
+            port_guest_mem.GuestMemSys.wr_u64(stk, dflt)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, kern)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 16u64, 1u64) // enabled
+            port_guest_mem.GuestMemSys.wr_u64(stk + 24u64, 2u64) // glyph 2
+            port_guest_mem.GuestMemSys.wr_u64(stk + 32u64, 10u64) // iAdvance
+            port_guest_mem.GuestMemSys.wr_u64(stk + 40u64, 0u64) // GOFFSET {0, 0}
+            port_guest_mem.GuestMemSys.wr_u64(stk + 48u64, out_adv)
+            port_guest_mem.GuestMemSys.wr_u64(stk + 56u64, out_goff)
+            assert dispatch_va_with_host(
+                mut st,
+                DISPATCH_BASE + 237u64 * 16u64, // ScriptPositionSingleGlyph
+                Win64Args.from_regs(1u64, psc, 0u64, latn, stk),
+            ) == .Some(0u64)
+            // height=20, upem=100: xPlace=100 -> +20, xAdv=50 -> +10 (10 + 10 = 20)
+            assert port_guest_mem.GuestMemSys.rd_u32(out_adv) == 20u32
+            assert port_guest_mem.GuestMemSys.rd_u32(out_goff) == 20u32
+
+            assert on_usp_cache_freed(mut st, sc)
+            assert !on_usp_cache_freed(mut st, sc)
+        }
+    }
+}

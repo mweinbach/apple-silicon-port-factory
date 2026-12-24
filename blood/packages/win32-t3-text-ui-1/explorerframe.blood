@@ -1,0 +1,1243 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/explorerframe.rs (ported from Wine
+// 11.23 dlls/explorerframe/). Copyright the Wine project authors.
+
+/// `explorerframe.dll` (`5` exports): `CLSID_NamespaceTreeControl`
+/// (`INameSpaceTreeControl` / `INameSpaceTreeControl2` / `IOleWindow`,
+/// `IShellItemArray`, `IEnumShellItems`) and `CLSID_TaskbarList`
+/// (`ITaskbarList`..`ITaskbarList4`).
+namespace win32_t3_text_ui_1
+
+priv fn clsid_nstc() -> Guid16 {
+    guid_le(0xAE05_4212u32, 0x3535u16, 0x4430u16, 0x83u8, 0xEDu8, 0xD5u8, 0x01u8, 0xAAu8, 0x66u8, 0x80u8, 0xE6u8)
+}
+
+priv fn clsid_taskbar_list() -> Guid16 {
+    guid_le(0x56FD_F344u32, 0xFD6Du16, 0x11D0u16, 0x95u8, 0x8Au8, 0x00u8, 0x60u8, 0x97u8, 0xC9u8, 0xA0u8, 0x90u8)
+}
+
+priv fn iid_nstc() -> Guid16 {
+    guid_le(0x0282_12A3u32, 0xB627u16, 0x47E9u16, 0x88u8, 0x56u8, 0xC1u8, 0x42u8, 0x65u8, 0x55u8, 0x4Eu8, 0x4Fu8)
+}
+
+priv fn iid_nstc2() -> Guid16 {
+    guid_le(0x7CC7_AED8u32, 0x290Eu16, 0x49BCu16, 0x89u8, 0x45u8, 0xC1u8, 0x40u8, 0x1Cu8, 0xC9u8, 0x30u8, 0x6Cu8)
+}
+
+priv fn iid_nstc_events() -> Guid16 {
+    guid_le(0x93D7_7985u32, 0xB3D8u16, 0x4484u16, 0x83u8, 0x18u8, 0x67u8, 0x2Cu8, 0xDDu8, 0xA0u8, 0x02u8, 0xCEu8)
+}
+
+priv fn iid_nstc_customdraw() -> Guid16 {
+    guid_le(0x2D3B_A758u32, 0x33EEu16, 0x42D5u16, 0xBBu8, 0x7Bu8, 0x5Fu8, 0x34u8, 0x31u8, 0xD8u8, 0x6Cu8, 0x78u8)
+}
+
+priv fn iid_nstc_dragdrop() -> Guid16 {
+    guid_le(0xF9C6_65D6u32, 0xC2F2u16, 0x4C19u16, 0xBFu8, 0x33u8, 0x83u8, 0x22u8, 0xD7u8, 0x35u8, 0x2Fu8, 0x51u8)
+}
+
+priv fn iid_taskbar1() -> Guid16 {
+    guid_le(0x56FD_F342u32, 0xFD6Du16, 0x11D0u16, 0x95u8, 0x8Au8, 0x00u8, 0x60u8, 0x97u8, 0xC9u8, 0xA0u8, 0x90u8)
+}
+
+priv fn iid_taskbar2() -> Guid16 {
+    guid_le(0x602D_4995u32, 0xB13Au16, 0x429Bu16, 0xA6u8, 0x6Eu8, 0x19u8, 0x35u8, 0xE4u8, 0x4Fu8, 0x43u8, 0x17u8)
+}
+
+priv fn iid_taskbar3() -> Guid16 {
+    guid_le(0xEA1A_FB91u32, 0x9E28u16, 0x4B86u16, 0x90u8, 0xE9u8, 0x9Eu8, 0x9Fu8, 0x8Au8, 0x5Eu8, 0xEFu8, 0xAFu8)
+}
+
+priv fn iid_taskbar4() -> Guid16 {
+    guid_le(0xC43D_C798u32, 0x95D1u16, 0x4BEAu16, 0x90u8, 0x30u8, 0xBBu8, 0x99u8, 0xE2u8, 0x98u8, 0x3Au8, 0x1Au8)
+}
+
+priv fn iid_ole_window() -> Guid16 {
+    guid_le(0x0000_0114u32, 0x0000u16, 0x0000u16, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8)
+}
+
+priv fn iid_shell_item_array() -> Guid16 {
+    guid_le(0xB63E_A76Du32, 0x1F85u16, 0x456Fu16, 0xA1u8, 0x9Cu8, 0x48u8, 0x15u8, 0x9Eu8, 0xFAu8, 0x85u8, 0x8Bu8)
+}
+
+priv fn iid_enum_shell_items() -> Guid16 {
+    guid_le(0x7062_9033u32, 0xE363u16, 0x4A28u16, 0xA5u8, 0x67u8, 0x0Du8, 0xB7u8, 0x80u8, 0x06u8, 0xE6u8, 0xD7u8)
+}
+
+priv const KNOWN_NSTC_STYLES: u32 = 0xF0CB_BEEFu32
+priv const NSTCIS_SELECTED: u32 = 0x0001u32
+priv const NSTCIS_EXPANDED: u32 = 0x0002u32
+priv const NSTCIS_BOLD: u32 = 0x0004u32
+priv const NSTCIS_DISABLED: u32 = 0x0008u32
+priv const NSTCIS_SELECTEDNOEXPAND: u32 = 0x0010u32
+priv const NSTCRS_EXPANDED: u32 = 0x0002u32
+
+@derive(Copy, Eq, Show)
+priv enum EfFactoryKind {
+    Nstc
+    TaskbarList
+}
+
+@derive(Copy, Eq, Show)
+priv struct EfFactoryObj {
+    refs: u32
+    kind: EfFactoryKind
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct NstcRootEntry {
+    psi: u64 = 0u64
+    filter: u64 = 0u64
+    state: u32 = 0u32
+    custom_state: i32 = 0i32
+}
+
+priv struct EfNstcObj {
+    refs: u32
+    hwnd_parent: u64
+    hwnd_main: u64
+    rect: Rect
+    style: u32
+    style2: u32
+    theme: str
+    roots: Vec<NstcRootEntry>
+    selected_idx: Option<u64>
+    events: u64
+    customdraw: u64
+    dragdrop: u64
+}
+
+@derive(Default, Eq, Show)
+priv struct EfTaskbarTab {
+    fullscreen: bool = false
+    progress_completed: u64 = 0u64
+    progress_total: u64 = 0u64
+    progress_state: u32 = 0u32
+    overlay_icon: u64 = 0u64
+    overlay_desc: str = ""
+    tooltip: str = ""
+    clip: Option<Rect> = .None
+    tab_props: u32 = 0u32
+    mdi_parent: u64 = 0u64
+}
+
+priv struct EfTaskbarObj {
+    refs: u32
+    initialized: bool
+    tabs: Map<u64, EfTaskbarTab>
+    active_tab: u64
+}
+
+priv struct EfShellArrayObj {
+    refs: u32
+    items: Vec<u64>
+}
+
+priv struct EfShellEnumObj {
+    refs: u32
+    items: Vec<u64>
+    pos: u64
+}
+
+priv fn ef_release_ptr(ptr: u64) needs { Win32T3TextUi1Host } {
+    if ptr != 0u64 {
+        let _ = Win32T3TextUi1Host.com_release(ptr)
+    }
+}
+
+priv fn ef_add_ref_ptr(ptr: u64) needs { Win32T3TextUi1Host } {
+    if ptr != 0u64 {
+        let _ = Win32T3TextUi1Host.com_add_ref(ptr)
+    }
+}
+
+priv fn ef_release_all_on_destroy(mut st: Win32T3TextUi1State) needs { Win32T3TextUi1Host } {
+    let to_release: Vec<u64> = Vec.new()
+    for obj in st.ef_nstc.values_view() {
+        for i in 0u64..obj.roots.len() {
+            to_release.push(obj.roots[i].psi)
+            to_release.push(obj.roots[i].filter)
+        }
+        to_release.push(obj.events)
+        to_release.push(obj.customdraw)
+        to_release.push(obj.dragdrop)
+    }
+    for obj in st.ef_shell_arrays.values_view() {
+        for i in 0u64..obj.items.len() { to_release.push(obj.items[i]) }
+    }
+    for obj in st.ef_shell_enums.values_view() {
+        for i in 0u64..obj.items.len() { to_release.push(obj.items[i]) }
+    }
+    st.ef_factories.clear()
+    st.ef_nstc.clear()
+    st.ef_taskbars.clear()
+    st.ef_shell_arrays.clear()
+    st.ef_shell_enums.clear()
+    st.ef_module_refs = 0u32
+    for i in 0u64..to_release.len() {
+        ef_release_ptr(to_release[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEnumShellItems & IShellItemArray
+// ---------------------------------------------------------------------------
+
+priv fn ef_create_enum_shell_items(
+    mut st: Win32T3TextUi1State,
+    move items: Vec<u64>,
+    pos: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let va = heap_alloc_zero(mut st, 8u64)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..items.len() { ef_add_ref_ptr(items[i]) }
+    port_guest_mem.GuestMemSys.wr_u64(va, st.vtables.ef_esi)
+    st.ef_shell_enums.insert(va, EfShellEnumObj { refs: 1u32, items: move items, pos })
+    va
+}
+
+priv fn ef_create_shell_item_array(
+    mut st: Win32T3TextUi1State,
+    move items: Vec<u64>,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if !ensure_vtables(mut st) { return 0u64 }
+    let va = heap_alloc_zero(mut st, 8u64)
+    if va == 0u64 { return 0u64 }
+    for i in 0u64..items.len() { ef_add_ref_ptr(items[i]) }
+    port_guest_mem.GuestMemSys.wr_u64(va, st.vtables.ef_sia)
+    st.ef_shell_arrays.insert(va, EfShellArrayObj { refs: 1u32, items: move items })
+    va
+}
+
+priv fn ef_esi_add_ref(mut st: Win32T3TextUi1State, this_va: u64) -> u32 {
+    let .Some(obj) = st.ef_shell_enums.remove(this_va) else { return 0u32 }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    let r = obj.refs
+    st.ef_shell_enums.insert(this_va, move obj)
+    r
+}
+
+priv fn ef_esi_release(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let .Some(obj) = st.ef_shell_enums.remove(this_va) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let items = move obj.items
+        heap_free(mut st, this_va)
+        for i in 0u64..items.len() { ef_release_ptr(items[i]) }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    st.ef_shell_enums.insert(this_va, move obj)
+    r
+}
+
+priv fn ef_esi_dispatch(
+    mut st: Win32T3TextUi1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let this_va = a.rcx
+    match slot {
+        0u64 => {
+            let ppv = a.r8
+            if ppv == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(ppv)
+            if this_va == 0u64 || !st.ef_shell_enums.contains(this_va) { return i32_to_rax(E_INVALIDARG) }
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if guid_eq(iid, iid_iunknown()) || guid_eq(iid, iid_enum_shell_items()) {
+                let _ = ef_esi_add_ref(mut st, this_va)
+                let _ = guest_wr_u64(ppv, this_va)
+                return i32_to_rax(S_OK)
+            }
+            i32_to_rax(E_NOINTERFACE)
+        }
+        1u64 => ef_esi_add_ref(mut st, this_va).to_u64()
+        2u64 => ef_esi_release(mut st, this_va).to_u64()
+        3u64 => {
+            let celt = a.u32(1u64)
+            let rgelt = a.r8
+            let fetched = a.r9
+            if fetched != 0u64 { let _ = guest_wr_u32(fetched, 0u32) }
+            if this_va == 0u64 || rgelt == 0u64 { return i32_to_rax(E_INVALIDARG) }
+            let .Some(obj) = st.ef_shell_enums.remove(this_va) else { return i32_to_rax(E_INVALIDARG) }
+            let avail = sat_sub_u64(obj.items.len(), obj.pos)
+            let take = min_u64(celt.to_u64(), avail)
+            let slice: Vec<u64> = Vec.with_capacity(take)
+            for i in 0u64..take { slice.push(obj.items[obj.pos + i]) }
+            obj.pos += take
+            st.ef_shell_enums.insert(this_va, move obj)
+            for i in 0u64..slice.len() {
+                ef_add_ref_ptr(slice[i])
+                let _ = guest_wr_u64(rgelt + i * 8u64, slice[i])
+            }
+            if fetched != 0u64 { let _ = guest_wr_u32(fetched, take.to_u32()) }
+            i32_to_rax(if take == celt.to_u64() { S_OK } else { S_FALSE })
+        }
+        4u64 => {
+            let celt = a.u32(1u64).to_u64()
+            let .Some(obj) = st.ef_shell_enums.remove(this_va) else { return i32_to_rax(E_INVALIDARG) }
+            let len = obj.items.len()
+            let np = sat_add_u64(obj.pos, celt)
+            let hr = if np > len {
+                obj.pos = len
+                S_FALSE
+            } else {
+                obj.pos = np
+                S_OK
+            }
+            st.ef_shell_enums.insert(this_va, move obj)
+            i32_to_rax(hr)
+        }
+        5u64 => {
+            let .Some(obj) = st.ef_shell_enums.remove(this_va) else { return i32_to_rax(E_INVALIDARG) }
+            obj.pos = 0u64
+            st.ef_shell_enums.insert(this_va, move obj)
+            i32_to_rax(S_OK)
+        }
+        6u64 => {
+            let ppenum = a.rdx
+            if ppenum == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(ppenum)
+            let (cloned, pos) = match st.ef_shell_enums.get_view(this_va) {
+                .Some(o) => (o.items.clone(), o.pos)
+                .None => return i32_to_rax(E_INVALIDARG)
+            }
+            let va = ef_create_enum_shell_items(mut st, move cloned, pos)
+            if va == 0u64 { return i32_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(ppenum, va)
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn ef_sia_add_ref(mut st: Win32T3TextUi1State, this_va: u64) -> u32 {
+    let .Some(obj) = st.ef_shell_arrays.remove(this_va) else { return 0u32 }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    let r = obj.refs
+    st.ef_shell_arrays.insert(this_va, move obj)
+    r
+}
+
+priv fn ef_sia_release(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let .Some(obj) = st.ef_shell_arrays.remove(this_va) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let items = move obj.items
+        heap_free(mut st, this_va)
+        for i in 0u64..items.len() { ef_release_ptr(items[i]) }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    st.ef_shell_arrays.insert(this_va, move obj)
+    r
+}
+
+priv fn ef_sia_dispatch(
+    mut st: Win32T3TextUi1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let this_va = a.rcx
+    match slot {
+        0u64 => {
+            let ppv = a.r8
+            if ppv == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(ppv)
+            if this_va == 0u64 || !st.ef_shell_arrays.contains(this_va) { return i32_to_rax(E_INVALIDARG) }
+            let .Some(iid) = guest_rd_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if guid_eq(iid, iid_iunknown()) || guid_eq(iid, iid_shell_item_array()) {
+                let _ = ef_sia_add_ref(mut st, this_va)
+                let _ = guest_wr_u64(ppv, this_va)
+                return i32_to_rax(S_OK)
+            }
+            i32_to_rax(E_NOINTERFACE)
+        }
+        1u64 => ef_sia_add_ref(mut st, this_va).to_u64()
+        2u64 => ef_sia_release(mut st, this_va).to_u64()
+        6u64 => {
+            if a.r9 == 0u64 { return i32_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.r9, 0u32)
+            i32_to_rax(S_OK)
+        }
+        7u64 => {
+            if a.rdx == 0u64 { return i32_to_rax(E_POINTER) }
+            let .Some(obj) = st.ef_shell_arrays.get_view(this_va) else { return i32_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, obj.items.len().to_u32())
+            i32_to_rax(S_OK)
+        }
+        8u64 => {
+            let ppsi = a.r8
+            if ppsi == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(ppsi)
+            let idx = a.u32(1u64).to_u64()
+            let ptr = match st.ef_shell_arrays.get_view(this_va) {
+                .Some(obj) => if idx < obj.items.len() { obj.items[idx] } else { return i32_to_rax(E_FAIL) }
+                .None => return i32_to_rax(E_INVALIDARG)
+            }
+            ef_add_ref_ptr(ptr)
+            let _ = guest_wr_u64(ppsi, ptr)
+            i32_to_rax(S_OK)
+        }
+        9u64 => {
+            let ppenum = a.rdx
+            if ppenum == 0u64 { return i32_to_rax(E_POINTER) }
+            write_null_out(ppenum)
+            let cloned = match st.ef_shell_arrays.get_view(this_va) {
+                .Some(obj) => obj.items.clone()
+                .None => return i32_to_rax(E_INVALIDARG)
+            }
+            let va = ef_create_enum_shell_items(mut st, move cloned, 0u64)
+            if va == 0u64 { return i32_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(ppenum, va)
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NamespaceTreeControl (INameSpaceTreeControl2 + IOleWindow at +8)
+// ---------------------------------------------------------------------------
+
+priv fn ef_shell_items_equal(
+    mut st: Win32T3TextUi1State,
+    a: u64,
+    b: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if a == b { return true }
+    if a == 0u64 || b == 0u64 { return false }
+    let order_va = heap_alloc_zero(mut st, 4u64)
+    if order_va == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u32(order_va, (-1i32).cast_unsigned())
+    let args: [u64; 3] = [b, 0u64, order_va]
+    let hr_opt = Win32T3TextUi1Host.com_call_slot(a, 7u32, args)
+    let order = port_guest_mem.GuestMemSys.rd_u32(order_va).cast_signed()
+    heap_free(mut st, order_va)
+    match hr_opt {
+        .Some(raw) => low_u32(raw).cast_signed() == S_OK && order == 0i32
+        .None => false
+    }
+}
+
+priv fn ef_nstc_find_root(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+    psi: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if psi == 0u64 { return .None }
+    let snap: Vec<u64> = Vec.new()
+    if st.ef_nstc.get_view(this_va) is .Some(obj) {
+        for i in 0u64..obj.roots.len() {
+            snap.push(obj.roots[i].psi)
+        }
+    } else {
+        return .None
+    }
+    for i in 0u64..snap.len() {
+        if ef_shell_items_equal(mut st, psi, snap[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ef_nstc_fire(ev: u64, slot: u32, psi: u64) needs { Win32T3TextUi1Host } {
+    if ev == 0u64 || psi == 0u64 { return }
+    ef_add_ref_ptr(psi)
+    let args: [u64; 2] = [psi, 1u64]
+    let _ = Win32T3TextUi1Host.com_call_slot(ev, slot, args)
+    ef_release_ptr(psi)
+}
+
+priv fn ef_nstc_add_ref(mut st: Win32T3TextUi1State, this_va: u64) -> u32 {
+    let .Some(obj) = st.ef_nstc.remove(this_va) else { return 0u32 }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    let r = obj.refs
+    st.ef_nstc.insert(this_va, move obj)
+    r
+}
+
+priv fn ef_nstc_release(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let .Some(obj) = st.ef_nstc.remove(this_va) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        let rel: Vec<u64> = Vec.new()
+        for i in 0u64..obj.roots.len() {
+            rel.push(obj.roots[i].psi)
+            rel.push(obj.roots[i].filter)
+        }
+        rel.push(obj.events)
+        rel.push(obj.customdraw)
+        rel.push(obj.dragdrop)
+        heap_free(mut st, this_va)
+        st.ef_module_refs = sat_sub_u32(st.ef_module_refs, 1u32)
+        for i in 0u64..rel.len() { ef_release_ptr(rel[i]) }
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    st.ef_nstc.insert(this_va, move obj)
+    r
+}
+
+priv fn ef_nstc_qi(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if this_va == 0u64 || !st.ef_nstc.contains(this_va) { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    if guid_eq(iid, iid_iunknown()) || guid_eq(iid, iid_nstc()) || guid_eq(iid, iid_nstc2()) {
+        let _ = ef_nstc_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv, this_va)
+        return S_OK
+    }
+    if guid_eq(iid, iid_ole_window()) {
+        let _ = ef_nstc_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv, this_va + 8u64)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ef_nstc_insert_root(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+    i_index: i32,
+    psi_root: u64,
+    root_style: u32,
+    pif: u64,
+) -> i32 needs { Win32T3TextUi1Host } {
+    if this_va == 0u64 || psi_root == 0u64 { return E_INVALIDARG }
+    if !st.ef_nstc.contains(this_va) { return E_INVALIDARG }
+    ef_add_ref_ptr(psi_root)
+    if pif != 0u64 { ef_add_ref_ptr(pif) }
+    let init_state = if (root_style & NSTCRS_EXPANDED) != 0u32 { NSTCIS_EXPANDED } else { 0u32 }
+    let .Some(obj) = st.ef_nstc.remove(this_va) else {
+        ef_release_ptr(psi_root)
+        ef_release_ptr(pif)
+        return E_INVALIDARG
+    }
+    let idx = min_u64(if i_index < 0i32 { 0u64 } else { i_index.to_u64() }, obj.roots.len())
+    let next_roots: Vec<NstcRootEntry> = Vec.with_capacity(obj.roots.len() + 1u64)
+    for k in 0u64..idx { next_roots.push(obj.roots[k]) }
+    next_roots.push(NstcRootEntry { psi: psi_root, filter: pif, state: init_state, custom_state: 0i32 })
+    for k in idx..obj.roots.len() { next_roots.push(obj.roots[k]) }
+    obj.roots = move next_roots
+    if obj.selected_idx is .Some(sel) && idx <= sel {
+        obj.selected_idx = .Some(sel + 1u64)
+    }
+    let ev = obj.events
+    st.ef_nstc.insert(this_va, move obj)
+    ef_nstc_fire(ev, 15u32, psi_root)
+    S_OK
+}
+
+priv fn ef_nstc_dispatch_a(
+    mut st: Win32T3TextUi1State,
+    slot: u64,
+    this_va: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    match slot {
+        3u64 => {
+            let rect = if a.r8 == 0u64 { Rect {} } else { guest_rd_rect(a.r8) ?? Rect {} }
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            obj.hwnd_parent = a.rdx
+            obj.hwnd_main = if a.rdx != 0u64 { a.rdx } else { this_va }
+            obj.rect = rect
+            obj.style = a.u32(3u64)
+            st.ef_nstc.insert(this_va, move obj)
+            S_OK
+        }
+        4u64 => {
+            let handler = a.rdx
+            let cookie = a.r8
+            if cookie == 0u64 { return E_POINTER }
+            let _ = guest_wr_u32(cookie, 0u32)
+            if this_va == 0u64 || handler == 0u64 { return E_INVALIDARG }
+            let .Some(busy) = (match st.ef_nstc.get_view(this_va) {
+                .Some(o) => .Some(o.events != 0u64 || o.customdraw != 0u64 || o.dragdrop != 0u64)
+                .None => .None
+            }) else { return E_INVALIDARG }
+            if busy { return E_FAIL }
+            let ev = Win32T3TextUi1Host.com_query_interface(handler, iid_nstc_events()) ?? 0u64
+            let cd = Win32T3TextUi1Host.com_query_interface(handler, iid_nstc_customdraw()) ?? 0u64
+            let dd = Win32T3TextUi1Host.com_query_interface(handler, iid_nstc_dragdrop()) ?? 0u64
+            if ev == 0u64 && cd == 0u64 && dd == 0u64 { return E_FAIL }
+            let .Some(obj) = st.ef_nstc.remove(this_va) else {
+                ef_release_ptr(ev)
+                ef_release_ptr(cd)
+                ef_release_ptr(dd)
+                return E_INVALIDARG
+            }
+            if obj.events != 0u64 || obj.customdraw != 0u64 || obj.dragdrop != 0u64 {
+                st.ef_nstc.insert(this_va, move obj)
+                ef_release_ptr(ev)
+                ef_release_ptr(cd)
+                ef_release_ptr(dd)
+                return E_FAIL
+            }
+            obj.events = ev
+            obj.customdraw = cd
+            obj.dragdrop = dd
+            st.ef_nstc.insert(this_va, move obj)
+            let _ = guest_wr_u32(cookie, 1u32)
+            S_OK
+        }
+        5u64 => {
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            let ev = obj.events
+            let cd = obj.customdraw
+            let dd = obj.dragdrop
+            obj.events = 0u64
+            obj.customdraw = 0u64
+            obj.dragdrop = 0u64
+            st.ef_nstc.insert(this_va, move obj)
+            ef_release_ptr(ev)
+            ef_release_ptr(cd)
+            ef_release_ptr(dd)
+            S_OK
+        }
+        6u64 => {
+            let len = match st.ef_nstc.get_view(this_va) {
+                .Some(o) => o.roots.len().to_i32()
+                .None => return E_INVALIDARG
+            }
+            ef_nstc_insert_root(mut st, this_va, len, a.rdx, a.u32(3u64), a.arg(4u64))
+        }
+        7u64 => ef_nstc_insert_root(mut st, this_va, a.i32(1u64), a.r8, a.u32(4u64), a.arg(5u64))
+        8u64 => {
+            if this_va == 0u64 { return E_INVALIDARG }
+            if a.rdx == 0u64 { return E_NOINTERFACE }
+            let .Some(idx) = ef_nstc_find_root(mut st, this_va, a.rdx) else { return E_FAIL }
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            if idx >= obj.roots.len() {
+                st.ef_nstc.insert(this_va, move obj)
+                return E_FAIL
+            }
+            let removed = obj.roots[idx]
+            let kept: Vec<NstcRootEntry> = Vec.with_capacity(obj.roots.len() - 1u64)
+            for k in 0u64..obj.roots.len() {
+                if k != idx { kept.push(obj.roots[k]) }
+            }
+            obj.roots = move kept
+            if obj.selected_idx is .Some(sel) {
+                if sel == idx {
+                    obj.selected_idx = .None
+                } else if sel > idx {
+                    obj.selected_idx = .Some(sel - 1u64)
+                }
+            }
+            let ev = obj.events
+            st.ef_nstc.insert(this_va, move obj)
+            ef_nstc_fire(ev, 16u32, removed.psi)
+            ef_release_ptr(removed.psi)
+            ef_release_ptr(removed.filter)
+            S_OK
+        }
+        9u64 => {
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            if obj.roots.is_empty() {
+                st.ef_nstc.insert(this_va, move obj)
+                return E_INVALIDARG
+            }
+            let removed = std.mem.replace(mut obj.roots, Vec.new())
+            obj.selected_idx = .None
+            let ev = obj.events
+            st.ef_nstc.insert(this_va, move obj)
+            for k in 0u64..removed.len() {
+                ef_nstc_fire(ev, 16u32, removed[k].psi)
+                ef_release_ptr(removed[k].psi)
+                ef_release_ptr(removed[k].filter)
+            }
+            S_OK
+        }
+        10u64 => {
+            let ppsia = a.rdx
+            if ppsia == 0u64 { return E_POINTER }
+            write_null_out(ppsia)
+            let ptrs: Vec<u64> = Vec.new()
+            if st.ef_nstc.get_view(this_va) is .Some(obj) {
+                for k in 0u64..obj.roots.len() { ptrs.push(obj.roots[k].psi) }
+            } else {
+                return E_INVALIDARG
+            }
+            if ptrs.is_empty() { return E_INVALIDARG }
+            let arr = ef_create_shell_item_array(mut st, move ptrs)
+            if arr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(ppsia, arr)
+            S_OK
+        }
+        11u64 => {
+            if this_va == 0u64 { return E_INVALIDARG }
+            let .Some(idx) = ef_nstc_find_root(mut st, this_va, a.rdx) else { return E_INVALIDARG }
+            let mask = a.u32(2u64)
+            let flags = a.u32(3u64)
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            if idx < obj.roots.len() {
+                let eff_sel = (mask & flags) & (NSTCIS_SELECTED | NSTCIS_SELECTEDNOEXPAND)
+                if eff_sel != 0u32 {
+                    for root in mut obj.roots {
+                        root.state = root.state & bitnot32(NSTCIS_SELECTED)
+                    }
+                    obj.roots[idx].state = obj.roots[idx].state | NSTCIS_SELECTED
+                    obj.selected_idx = .Some(idx)
+                } else if (mask & NSTCIS_SELECTED) != 0u32 && (flags & NSTCIS_SELECTED) == 0u32 {
+                    obj.roots[idx].state = obj.roots[idx].state & bitnot32(NSTCIS_SELECTED)
+                    if obj.selected_idx == .Some(idx) { obj.selected_idx = .None }
+                }
+                if ((mask | flags) & NSTCIS_EXPANDED) != 0u32 {
+                    if (flags & NSTCIS_EXPANDED) != 0u32 {
+                        obj.roots[idx].state = obj.roots[idx].state | NSTCIS_EXPANDED
+                    } else {
+                        obj.roots[idx].state = obj.roots[idx].state & bitnot32(NSTCIS_EXPANDED)
+                    }
+                }
+                if (mask & NSTCIS_BOLD) != 0u32 {
+                    if (flags & NSTCIS_BOLD) != 0u32 {
+                        obj.roots[idx].state = obj.roots[idx].state | NSTCIS_BOLD
+                    } else {
+                        obj.roots[idx].state = obj.roots[idx].state & bitnot32(NSTCIS_BOLD)
+                    }
+                }
+                if (mask & NSTCIS_DISABLED) != 0u32 {
+                    if (flags & NSTCIS_DISABLED) != 0u32 {
+                        obj.roots[idx].state = obj.roots[idx].state | NSTCIS_DISABLED
+                    } else {
+                        obj.roots[idx].state = obj.roots[idx].state & bitnot32(NSTCIS_DISABLED)
+                    }
+                }
+            }
+            st.ef_nstc.insert(this_va, move obj)
+            S_OK
+        }
+        12u64 => {
+            if a.r9 == 0u64 { return E_POINTER }
+            if this_va == 0u64 { return E_INVALIDARG }
+            let .Some(idx) = ef_nstc_find_root(mut st, this_va, a.rdx) else { return E_INVALIDARG }
+            let state = match st.ef_nstc.get_view(this_va) {
+                .Some(o) => if idx < o.roots.len() { o.roots[idx].state } else { 0u32 }
+                .None => 0u32
+            }
+            let _ = guest_wr_u32(a.r9, state & a.u32(2u64))
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn ef_nstc_dispatch_b(
+    mut st: Win32T3TextUi1State,
+    slot: u64,
+    this_va: u64,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    match slot {
+        13u64 => {
+            if a.rdx == 0u64 { return E_POINTER }
+            write_null_out(a.rdx)
+            let sel_ptr = match st.ef_nstc.get_view(this_va) {
+                .Some(o) => match o.selected_idx {
+                    .Some(i) if i < o.roots.len() => o.roots[i].psi
+                    _ => return E_FAIL
+                }
+                .None => return E_INVALIDARG
+            }
+            let arr = ef_create_shell_item_array(mut st, [sel_ptr])
+            if arr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(a.rdx, arr)
+            S_OK
+        }
+        14u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            if this_va == 0u64 { return E_INVALIDARG }
+            let .Some(idx) = ef_nstc_find_root(mut st, this_va, a.rdx) else { return E_INVALIDARG }
+            let v = match st.ef_nstc.get_view(this_va) {
+                .Some(o) => if idx < o.roots.len() { o.roots[idx].custom_state } else { 0i32 }
+                .None => 0i32
+            }
+            let _ = guest_wr_i32(a.r8, v)
+            S_OK
+        }
+        15u64 => {
+            if this_va == 0u64 { return E_INVALIDARG }
+            let .Some(idx) = ef_nstc_find_root(mut st, this_va, a.rdx) else { return E_INVALIDARG }
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            let ok = idx < obj.roots.len()
+            if ok { obj.roots[idx].custom_state = a.i32(2u64) }
+            st.ef_nstc.insert(this_va, move obj)
+            if ok { S_OK } else { E_INVALIDARG }
+        }
+        16u64 => {
+            if this_va == 0u64 { return E_INVALIDARG }
+            if ef_nstc_find_root(mut st, this_va, a.rdx).is_some() { S_OK } else { E_INVALIDARG }
+        }
+        17u64 => {
+            let theme = guest_read_wstr_opt(a.rdx) ?? ""
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            obj.theme = move theme
+            st.ef_nstc.insert(this_va, move obj)
+            S_OK
+        }
+        18u64 => {
+            let ppsi_next = a.r9
+            if ppsi_next == 0u64 { return E_POINTER }
+            write_null_out(ppsi_next)
+            if this_va == 0u64 || a.rdx == 0u64 { return E_FAIL }
+            let .Some(idx) = ef_nstc_find_root(mut st, this_va, a.rdx) else { return E_INVALIDARG }
+            let nstcgi = a.u32(2u64)
+            let next_opt: Option<u64> = match st.ef_nstc.get_view(this_va) {
+                .Some(o) => {
+                    let len = o.roots.len()
+                    match nstcgi {
+                        0u32 | 1u32 => if idx + 1u64 < len { .Some(o.roots[idx + 1u64].psi) } else { .None }
+                        2u32 | 3u32 => if idx > 0u64 { .Some(o.roots[idx - 1u64].psi) } else { .None }
+                        6u32 => if len > 0u64 { .Some(o.roots[0u64].psi) } else { .None }
+                        7u32 => if len > 0u64 { .Some(o.roots[len - 1u64].psi) } else { .None }
+                        _ => .None
+                    }
+                }
+                .None => .None
+            }
+            if next_opt is .Some(p) {
+                ef_add_ref_ptr(p)
+                let _ = guest_wr_u64(ppsi_next, p)
+                return S_OK
+            }
+            E_FAIL
+        }
+        19u64 => {
+            let ppt = a.rdx
+            let ppsi_out = a.r8
+            if ppt == 0u64 || ppsi_out == 0u64 { return E_POINTER }
+            write_null_out(ppsi_out)
+            if !st.ef_nstc.contains(this_va) { return E_INVALIDARG }
+            let .Some(px) = guest_rd_i32(ppt) else { return E_POINTER }
+            let .Some(py) = guest_rd_i32(ppt + 4u64) else { return E_POINTER }
+            if px < 0i32 || py < 0i32 { return S_FALSE }
+            let row = (py / 20i32).to_u64()
+            let hit: Option<u64> = match st.ef_nstc.get_view(this_va) {
+                .Some(o) if row < o.roots.len() => .Some(o.roots[row].psi)
+                _ => .None
+            }
+            if hit is .Some(p) {
+                ef_add_ref_ptr(p)
+                let _ = guest_wr_u64(ppsi_out, p)
+                return S_OK
+            }
+            S_FALSE
+        }
+        20u64 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return E_POINTER }
+            if this_va == 0u64 { return E_INVALIDARG }
+            let .Some(idx) = ef_nstc_find_root(mut st, this_va, a.rdx) else { return E_INVALIDARG }
+            let .Some(r) = (match st.ef_nstc.get_view(this_va) {
+                .Some(o) => .Some(o.rect)
+                .None => .None
+            }) else { return E_INVALIDARG }
+            let top = sat_add_i32(r.top, (idx * 20u64).to_i32())
+            let width = max_i32(sat_sub_i32(r.right, r.left), 160i32)
+            let _ = guest_wr_rect(a.r8, Rect.new(r.left, top, sat_add_i32(r.left, width), sat_add_i32(top, 20i32)))
+            S_OK
+        }
+        21u64 => {
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            for root in mut obj.roots {
+                root.state = root.state & bitnot32(NSTCIS_EXPANDED)
+            }
+            st.ef_nstc.insert(this_va, move obj)
+            S_OK
+        }
+        22u64 => {
+            let mask = a.u32(1u64)
+            let style = a.u32(2u64)
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            if (mask & bitnot32(KNOWN_NSTC_STYLES)) != 0u32 {
+                st.ef_nstc.insert(this_va, move obj)
+                return E_FAIL
+            }
+            obj.style = (obj.style & bitnot32(mask)) | (style & mask)
+            st.ef_nstc.insert(this_va, move obj)
+            S_OK
+        }
+        23u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            let .Some(obj) = st.ef_nstc.get_view(this_va) else { return E_INVALIDARG }
+            let _ = guest_wr_u32(a.r8, obj.style & a.u32(1u64))
+            S_OK
+        }
+        24u64 => {
+            let mask = a.u32(1u64)
+            let style2 = a.u32(2u64)
+            let .Some(obj) = st.ef_nstc.remove(this_va) else { return E_INVALIDARG }
+            obj.style2 = (obj.style2 & bitnot32(mask)) | (style2 & mask)
+            st.ef_nstc.insert(this_va, move obj)
+            S_OK
+        }
+        25u64 => {
+            if a.r8 == 0u64 { return E_POINTER }
+            let .Some(obj) = st.ef_nstc.get_view(this_va) else { return E_INVALIDARG }
+            let _ = guest_wr_u32(a.r8, obj.style2 & a.u32(1u64))
+            S_OK
+        }
+        _ => E_NOTIMPL
+    }
+}
+
+priv fn ef_create_nstc(
+    mut st: Win32T3TextUi1State,
+    outer: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let va = heap_alloc_zero(mut st, 16u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(va, st.vtables.ef_nstc2)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, st.vtables.ef_nstc_ow)
+    st.ef_module_refs = sat_add_u32(st.ef_module_refs, 1u32)
+    st.ef_nstc.insert(va, EfNstcObj {
+        refs: 1u32
+        hwnd_parent: 0u64
+        hwnd_main: 0u64
+        rect: Rect {}
+        style: 0u32
+        style2: 0u32
+        theme: ""
+        roots: Vec.new()
+        selected_idx: .None
+        events: 0u64
+        customdraw: 0u64
+        dragdrop: 0u64
+    })
+    let hr = ef_nstc_qi(mut st, va, riid_va, ppv)
+    let _ = ef_nstc_release(mut st, va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// TaskbarList (ITaskbarList..ITaskbarList4)
+// ---------------------------------------------------------------------------
+
+priv fn ef_tbl_add_ref(mut st: Win32T3TextUi1State, this_va: u64) -> u32 {
+    let .Some(obj) = st.ef_taskbars.remove(this_va) else { return 0u32 }
+    obj.refs = sat_add_u32(obj.refs, 1u32)
+    let r = obj.refs
+    st.ef_taskbars.insert(this_va, move obj)
+    r
+}
+
+priv fn ef_tbl_release(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = st.ef_taskbars.remove(this_va) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        heap_free(mut st, this_va)
+        st.ef_module_refs = sat_sub_u32(st.ef_module_refs, 1u32)
+        return 0u32
+    }
+    obj.refs -= 1u32
+    let r = obj.refs
+    st.ef_taskbars.insert(this_va, move obj)
+    r
+}
+
+priv fn ef_tbl_qi(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if this_va == 0u64 || !st.ef_taskbars.contains(this_va) { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    if guid_eq(iid, iid_iunknown())
+        || guid_eq(iid, iid_taskbar1())
+        || guid_eq(iid, iid_taskbar2())
+        || guid_eq(iid, iid_taskbar3())
+        || guid_eq(iid, iid_taskbar4())
+    {
+        let _ = ef_tbl_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ef_tbl_take_tab(mut obj: EfTaskbarObj, hwnd: u64) -> EfTaskbarTab {
+    match obj.tabs.remove(hwnd) {
+        .Some(t) => move t
+        .None => EfTaskbarTab {}
+    }
+}
+
+priv fn ef_tbl_dispatch(
+    mut st: Win32T3TextUi1State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let this_va = a.rcx
+    if slot == 0u64 { return i32_to_rax(ef_tbl_qi(mut st, this_va, a.rdx, a.r8)) }
+    if slot == 1u64 { return ef_tbl_add_ref(mut st, this_va).to_u64() }
+    if slot == 2u64 { return ef_tbl_release(mut st, this_va).to_u64() }
+    if slot == 13u64 || slot == 15u64 || slot == 16u64 || slot == 17u64 {
+        return i32_to_rax(S_OK)
+    }
+    let .Some(obj) = st.ef_taskbars.remove(this_va) else { return i32_to_rax(E_INVALIDARG) }
+    match slot {
+        3u64 => obj.initialized = true
+        4u64 => {
+            let tab = ef_tbl_take_tab(mut obj, a.rdx)
+            obj.tabs.insert(a.rdx, move tab)
+        }
+        5u64 | 12u64 => {
+            let _ = obj.tabs.remove(a.rdx)
+            if obj.active_tab == a.rdx { obj.active_tab = 0u64 }
+        }
+        6u64 | 7u64 | 14u64 => obj.active_tab = a.rdx
+        8u64 => {
+            let tab = ef_tbl_take_tab(mut obj, a.rdx)
+            tab.fullscreen = a.i32(2u64) != WIN32_FALSE
+            obj.tabs.insert(a.rdx, move tab)
+        }
+        9u64 => {
+            let tab = ef_tbl_take_tab(mut obj, a.rdx)
+            tab.progress_completed = a.r8
+            tab.progress_total = a.r9
+            obj.tabs.insert(a.rdx, move tab)
+        }
+        10u64 => {
+            let tab = ef_tbl_take_tab(mut obj, a.rdx)
+            tab.progress_state = a.u32(2u64)
+            obj.tabs.insert(a.rdx, move tab)
+        }
+        11u64 => {
+            let tab = ef_tbl_take_tab(mut obj, a.rdx)
+            tab.mdi_parent = a.r8
+            obj.tabs.insert(a.rdx, move tab)
+        }
+        18u64 => {
+            let tab = ef_tbl_take_tab(mut obj, a.rdx)
+            tab.overlay_icon = a.r8
+            tab.overlay_desc = guest_read_wstr_opt(a.r9) ?? ""
+            obj.tabs.insert(a.rdx, move tab)
+        }
+        19u64 => {
+            let tab = ef_tbl_take_tab(mut obj, a.rdx)
+            tab.tooltip = guest_read_wstr_opt(a.r8) ?? ""
+            obj.tabs.insert(a.rdx, move tab)
+        }
+        20u64 => {
+            let tab = ef_tbl_take_tab(mut obj, a.rdx)
+            tab.clip = if a.r8 == 0u64 { .None } else { guest_rd_rect(a.r8) }
+            obj.tabs.insert(a.rdx, move tab)
+        }
+        21u64 => {
+            let tab = ef_tbl_take_tab(mut obj, a.rdx)
+            tab.tab_props = a.u32(2u64)
+            obj.tabs.insert(a.rdx, move tab)
+        }
+        _ => {}
+    }
+    st.ef_taskbars.insert(this_va, move obj)
+    i32_to_rax(S_OK)
+}
+
+priv fn ef_create_taskbar_list(
+    mut st: Win32T3TextUi1State,
+    outer: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if outer != 0u64 { return CLASS_E_NOAGGREGATION }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let va = heap_alloc_zero(mut st, 8u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(va, st.vtables.ef_tbl4)
+    st.ef_module_refs = sat_add_u32(st.ef_module_refs, 1u32)
+    st.ef_taskbars.insert(va, EfTaskbarObj {
+        refs: 1u32
+        initialized: false
+        tabs: Map.new()
+        active_tab: 0u64
+    })
+    let hr = ef_tbl_qi(mut st, va, riid_va, ppv)
+    let _ = ef_tbl_release(mut st, va)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Class Factory & DLL entry points
+// ---------------------------------------------------------------------------
+
+priv fn ef_cf_add_ref(mut st: Win32T3TextUi1State, this_va: u64) -> u32 {
+    let .Some(obj) = st.ef_factories.remove(this_va) else { return 0u32 }
+    let next = sat_add_u32(obj.refs, 1u32)
+    st.ef_factories.insert(this_va, EfFactoryObj { refs: next, kind: obj.kind })
+    next
+}
+
+priv fn ef_cf_release(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(obj) = st.ef_factories.remove(this_va) else { return 0u32 }
+    if obj.refs <= 1u32 {
+        heap_free(mut st, this_va)
+        return 0u32
+    }
+    let next = obj.refs - 1u32
+    st.ef_factories.insert(this_va, EfFactoryObj { refs: next, kind: obj.kind })
+    next
+}
+
+priv fn ef_cf_qi(
+    mut st: Win32T3TextUi1State,
+    this_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    if this_va == 0u64 || !st.ef_factories.contains(this_va) { return E_INVALIDARG }
+    let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
+    if guid_eq(iid, iid_iunknown()) || guid_eq(iid, iid_iclass_factory()) {
+        let _ = ef_cf_add_ref(mut st, this_va)
+        let _ = guest_wr_u64(ppv, this_va)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn ef_dll_can_unload_now(st: Win32T3TextUi1State) -> i32 {
+    if st.ef_module_refs == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn ef_dll_get_class_object(
+    mut st: Win32T3TextUi1State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return E_POINTER }
+    write_null_out(ppv)
+    let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_INVALIDARG }
+    if riid_va == 0u64 { return E_INVALIDARG }
+    let kind: EfFactoryKind = if guid_eq(clsid, clsid_nstc()) {
+        .Nstc
+    } else if guid_eq(clsid, clsid_taskbar_list()) {
+        .TaskbarList
+    } else {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
+    let cf_va = heap_alloc_zero(mut st, 8u64)
+    if cf_va == 0u64 { return E_OUTOFMEMORY }
+    port_guest_mem.GuestMemSys.wr_u64(cf_va, st.vtables.ef_cf)
+    st.ef_factories.insert(cf_va, EfFactoryObj { refs: 1u32, kind })
+    let hr = ef_cf_qi(mut st, cf_va, riid_va, ppv)
+    let _ = ef_cf_release(mut st, cf_va)
+    hr
+}
+
+priv fn ef_dll_get_version(pdvi: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pdvi == 0u64 { return E_INVALIDARG }
+    let .Some(cb) = guest_rd_u32(pdvi) else { return E_INVALIDARG }
+    if cb < 20u32 { return E_INVALIDARG }
+    let _ = guest_wr_u32(pdvi, cb)
+    let _ = guest_wr_u32(pdvi + 4u64, 6u32)
+    let _ = guest_wr_u32(pdvi + 8u64, 1u32)
+    let _ = guest_wr_u32(pdvi + 12u64, 7601u32)
+    let _ = guest_wr_u32(pdvi + 16u64, 2u32)
+    S_OK
+}
+
+priv fn dispatch_ef_internal(
+    mut st: Win32T3TextUi1State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if slot >= INTERNAL_SLOT_EF_CF_BASE && slot < INTERNAL_SLOT_EF_NSTC2_BASE {
+        match slot - INTERNAL_SLOT_EF_CF_BASE {
+            0u64 => return .Some(i32_to_rax(ef_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
+            1u64 => return .Some(ef_cf_add_ref(mut st, a.rcx).to_u64())
+            2u64 => return .Some(ef_cf_release(mut st, a.rcx).to_u64())
+            3u64 => {
+                let .Some(obj) = st.ef_factories.get_cloned(a.rcx) else {
+                    return .Some(i32_to_rax(E_INVALIDARG))
+                }
+                let hr = match obj.kind {
+                    .Nstc => ef_create_nstc(mut st, a.rdx, a.r8, a.r9)
+                    .TaskbarList => ef_create_taskbar_list(mut st, a.rdx, a.r8, a.r9)
+                }
+                return .Some(i32_to_rax(hr))
+            }
+            4u64 => {
+                if a.i32(1u64) != WIN32_FALSE {
+                    st.ef_module_refs = sat_add_u32(st.ef_module_refs, 1u32)
+                } else {
+                    st.ef_module_refs = sat_sub_u32(st.ef_module_refs, 1u32)
+                }
+                return .Some(i32_to_rax(S_OK))
+            }
+            _ => return .None
+        }
+    }
+    if slot >= INTERNAL_SLOT_EF_NSTC2_BASE && slot < INTERNAL_SLOT_EF_NSTC_OW_BASE {
+        let s = slot - INTERNAL_SLOT_EF_NSTC2_BASE
+        if s == 0u64 { return .Some(i32_to_rax(ef_nstc_qi(mut st, a.rcx, a.rdx, a.r8))) }
+        if s == 1u64 { return .Some(ef_nstc_add_ref(mut st, a.rcx).to_u64()) }
+        if s == 2u64 { return .Some(ef_nstc_release(mut st, a.rcx).to_u64()) }
+        if s <= 12u64 { return .Some(i32_to_rax(ef_nstc_dispatch_a(mut st, s, a.rcx, a))) }
+        return .Some(i32_to_rax(ef_nstc_dispatch_b(mut st, s, a.rcx, a)))
+    }
+    if slot >= INTERNAL_SLOT_EF_NSTC_OW_BASE && slot < INTERNAL_SLOT_EF_TBL4_BASE {
+        let base_va = if a.rcx >= 8u64 { a.rcx - 8u64 } else { 0u64 }
+        match slot - INTERNAL_SLOT_EF_NSTC_OW_BASE {
+            0u64 => return .Some(i32_to_rax(ef_nstc_qi(mut st, base_va, a.rdx, a.r8)))
+            1u64 => return .Some(ef_nstc_add_ref(mut st, base_va).to_u64())
+            2u64 => return .Some(ef_nstc_release(mut st, base_va).to_u64())
+            3u64 => {
+                if a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
+                let .Some(obj) = st.ef_nstc.get_view(base_va) else {
+                    return .Some(i32_to_rax(E_INVALIDARG))
+                }
+                let _ = guest_wr_u64(a.rdx, obj.hwnd_main)
+                return .Some(i32_to_rax(S_OK))
+            }
+            4u64 => return .Some(i32_to_rax(E_NOTIMPL))
+            _ => return .None
+        }
+    }
+    if slot >= INTERNAL_SLOT_EF_TBL4_BASE && slot < INTERNAL_SLOT_EF_SIA_BASE {
+        return .Some(ef_tbl_dispatch(mut st, slot - INTERNAL_SLOT_EF_TBL4_BASE, a))
+    }
+    if slot >= INTERNAL_SLOT_EF_SIA_BASE && slot < INTERNAL_SLOT_EF_ESI_BASE {
+        return .Some(ef_sia_dispatch(mut st, slot - INTERNAL_SLOT_EF_SIA_BASE, a))
+    }
+    if slot >= INTERNAL_SLOT_EF_ESI_BASE && slot < INTERNAL_SLOT_COUNT {
+        return .Some(ef_esi_dispatch(mut st, slot - INTERNAL_SLOT_EF_ESI_BASE, a))
+    }
+    .None
+}

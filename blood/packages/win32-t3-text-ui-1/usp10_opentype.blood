@@ -1,0 +1,660 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/usp10/opentype.rs (adapted from Wine
+// 12.0-rc2 dlls/gdi32/uniscribe/{shape,opentype}.c).
+// Copyright 2010, 2012 CodeWeavers, Aric Stewart, and the Wine project authors.
+
+/// OpenType `GSUB`/`GPOS`/`GDEF` layout table queries supporting
+/// `ScriptGetFontScriptTags`, `ScriptGetFontLanguageTags`,
+/// `ScriptGetFontFeatureTags`, `ScriptGetFontAlternateGlyphs`,
+/// `ScriptSubstituteSingleGlyph`, and `ScriptPositionSingleGlyph`.
+namespace win32_t3_text_ui_1
+
+priv fn ot_default_lang() -> u32 { ot_tag(0x64u8, 0x66u8, 0x6Cu8, 0x74u8) } // "dflt"
+
+priv struct OtLayout {
+    gsub: Vec<u8>
+    gpos: Vec<u8>
+    gdef: Vec<u8>
+    glyph_count: u16
+    units_per_em: u16
+}
+
+@derive(Copy, Eq, Show)
+priv enum OtQuery {
+    Scripts
+    Languages(u32)
+    Features(u32, u32)
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct OtLookupFlags {
+    flags: u16 = 0u16
+    has_mark_set: bool = false
+    mark_set: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct OtGlyphFilter {
+    flags: u16 = 0u16
+    classes_off: u64 = 0u64
+    attachment_off: u64 = 0u64
+    coverage_off: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct OtLookupRef {
+    flags: OtLookupFlags = OtLookupFlags {}
+    kind: u16 = 0u16
+    sub_off: u64 = 0u64
+}
+
+priv fn ot_word(buf: [u8], base: u64, off: u64) -> Option<u16> {
+    let .Some(at) = checked_add64(base, off) else { return .None }
+    let .Some(end) = checked_add64(at, 2u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(be_u16(buf, at))
+}
+
+priv fn ot_dword(buf: [u8], base: u64, off: u64) -> Option<u32> {
+    let .Some(at) = checked_add64(base, off) else { return .None }
+    let .Some(end) = checked_add64(at, 4u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(be_u32(buf, at))
+}
+
+priv fn ot_tag_at(buf: [u8], base: u64, off: u64) -> Option<u32> {
+    let .Some(at) = checked_add64(base, off) else { return .None }
+    let .Some(end) = checked_add64(at, 4u64) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(le_u32(buf, at))
+}
+
+priv fn ot_child(buf: [u8], base: u64, rel: u64) -> Option<u64> {
+    if rel == 0u64 { return .None }
+    let .Some(pos) = checked_add64(base, rel) else { return .None }
+    if pos >= buf.len() { return .None }
+    .Some(pos)
+}
+
+priv fn ot_offset(buf: [u8], base: u64, at: u64) -> Option<u64> {
+    let .Some(rel) = ot_word(buf, base, at) else { return .None }
+    ot_child(buf, base, rel.to_u64())
+}
+
+priv fn ot_count(buf: [u8], base: u64, at: u64, stride: u64) -> Option<u64> {
+    let .Some(n_u16) = ot_word(buf, base, at) else { return .None }
+    let n = n_u16.to_u64()
+    let .Some(span) = checked_mul64(n, stride) else { return .None }
+    let .Some(start) = checked_add64(base, at) else { return .None }
+    let .Some(hdr) = checked_add64(start, 2u64) else { return .None }
+    let .Some(end) = checked_add64(hdr, span) else { return .None }
+    if end > buf.len() { return .None }
+    .Some(n)
+}
+
+priv fn ot_element(buf: [u8], base: u64, at: u64, index: u64) -> Option<u16> {
+    let .Some(cnt) = ot_count(buf, base, at, 2u64) else { return .None }
+    if index >= cnt { return .None }
+    ot_word(buf, base, at + 2u64 + index * 2u64)
+}
+
+priv fn ot_tagged(buf: [u8], base: u64, at: u64, want: u32) -> (Option<u64>, bool) {
+    let .Some(cnt) = ot_count(buf, base, at, 6u64) else { return (.None, false) }
+    for i in 0u64..cnt {
+        let .Some(t) = ot_tag_at(buf, base, at + 2u64 + i * 6u64) else { return (.None, false) }
+        if t == want {
+            let .Some(child) = ot_offset(buf, base, at + 6u64 + i * 6u64) else { return (.None, false) }
+            return (.Some(child), true)
+        }
+    }
+    (.None, true)
+}
+
+priv fn ot_scripts(buf: [u8]) -> Option<u64> {
+    let .Some(ver) = ot_dword(buf, 0u64, 0u64) else { return .None }
+    if ver != 0x0001_0000u32 && ver != 0x0001_0001u32 { return .None }
+    ot_offset(buf, 0u64, 4u64)
+}
+
+priv fn ot_language(buf: [u8], script: u32, language: u32) -> (Option<u64>, bool) {
+    let .Some(scripts_off) = ot_scripts(buf) else { return (.None, false) }
+    let (sc_opt, ok) = ot_tagged(buf, scripts_off, 0u64, script)
+    if !ok { return (.None, false) }
+    let .Some(sc_off) = sc_opt else { return (.None, true) }
+    if language == 0u32 || language == ot_default_lang() {
+        let .Some(dflt) = ot_word(buf, sc_off, 0u64) else { return (.None, false) }
+        if dflt == 0u16 { return (.None, true) }
+        let .Some(child) = ot_child(buf, sc_off, dflt.to_u64()) else { return (.None, false) }
+        return (.Some(child), true)
+    }
+    ot_tagged(buf, sc_off, 2u64, language)
+}
+
+priv fn ot_features(buf: [u8], script: u32, language: u32) -> Option<Vec<(u32, u64)>> {
+    let (lang_opt, ok) = ot_language(buf, script, language)
+    if !ok { return .None }
+    let .Some(lang_off) = lang_opt else { return .Some(Vec.new()) }
+    let .Some(list_off) = ot_offset(buf, 0u64, 6u64) else { return .None }
+    let .Some(count) = ot_count(buf, list_off, 0u64, 6u64) else { return .None }
+    let .Some(required) = ot_word(buf, lang_off, 2u64) else { return .None }
+    let indices: Vec<u16> = Vec.new()
+    let seen: Set<u16> = Set.new()
+    if required != std.u16.MAX {
+        indices.push(required)
+        let _ = seen.insert(required)
+    }
+    let .Some(f_cnt) = ot_count(buf, lang_off, 4u64, 2u64) else { return .None }
+    for i in 0u64..f_cnt {
+        let .Some(idx) = ot_word(buf, lang_off, 6u64 + i * 2u64) else { return .None }
+        if seen.insert(idx) {
+            indices.push(idx)
+        }
+    }
+    let out: Vec<(u32, u64)> = Vec.with_capacity(indices.len())
+    for i in 0u64..indices.len() {
+        let idx = indices[i].to_u64()
+        if idx >= count { return .None }
+        let at = 2u64 + idx * 6u64
+        let .Some(tag) = ot_tag_at(buf, list_off, at) else { return .None }
+        let .Some(foff) = ot_offset(buf, list_off, at + 4u64) else { return .None }
+        out.push((tag, foff))
+    }
+    .Some(move out)
+}
+
+priv fn ot_coverage(buf: [u8], base: u64, glyph: u16) -> (Option<u64>, bool) {
+    let .Some(fmt) = ot_word(buf, base, 0u64) else { return (.None, false) }
+    let stride = if fmt == 1u16 { 2u64 } else if fmt == 2u16 { 6u64 } else { return (.None, false) }
+    let .Some(cnt) = ot_count(buf, base, 2u64, stride) else { return (.None, false) }
+    let lo: u64 = 0u64
+    let hi = cnt
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let at = 4u64 + mid * stride
+        let .Some(first) = ot_word(buf, base, at) else { return (.None, false) }
+        let last = if stride == 6u64 {
+            let .Some(l) = ot_word(buf, base, at + 2u64) else { return (.None, false) }
+            l
+        } else {
+            first
+        }
+        if last < first { return (.None, false) }
+        if glyph < first {
+            hi = mid
+        } else if glyph > last {
+            lo = mid + 1u64
+        } else if stride == 2u64 {
+            return (.Some(mid), true)
+        } else {
+            let delta = (glyph - first).to_u64()
+            let .Some(start_idx) = ot_word(buf, base, at + 4u64) else { return (.None, false) }
+            let sum = start_idx.to_u64() + delta
+            if sum > std.u16.MAX.to_u64() { return (.None, false) }
+            return (.Some(sum), true)
+        }
+    }
+    (.None, true)
+}
+
+priv fn ot_class(buf: [u8], base: u64, glyph: u16) -> Option<u64> {
+    let .Some(fmt) = ot_word(buf, base, 0u64) else { return .None }
+    if fmt == 1u16 {
+        let .Some(start) = ot_word(buf, base, 2u64) else { return .None }
+        let .Some(cnt) = ot_count(buf, base, 4u64, 2u64) else { return .None }
+        if glyph < start || (glyph - start).to_u64() >= cnt { return .Some(0u64) }
+        let .Some(cls) = ot_word(buf, base, 6u64 + (glyph - start).to_u64() * 2u64) else { return .None }
+        return .Some(cls.to_u64())
+    }
+    if fmt == 2u16 {
+        let .Some(cnt) = ot_count(buf, base, 2u64, 6u64) else { return .None }
+        let lo: u64 = 0u64
+        let hi = cnt
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let at = 4u64 + mid * 6u64
+            let .Some(start) = ot_word(buf, base, at) else { return .None }
+            let .Some(end) = ot_word(buf, base, at + 2u64) else { return .None }
+            if start > end { return .None }
+            if glyph < start {
+                hi = mid
+            } else if glyph > end {
+                lo = mid + 1u64
+            } else {
+                let .Some(cls) = ot_word(buf, base, at + 4u64) else { return .None }
+                return .Some(cls.to_u64())
+            }
+        }
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv fn ot_build_filter(gdef: [u8], lf: OtLookupFlags) -> Option<OtGlyphFilter> {
+    let flags = lf.flags
+    if (flags & 0x00E0u16) != 0u16 { return .None }
+    if (flags & (0xFFFFu16 ^ 1u16)) == 0u16 {
+        return .Some(OtGlyphFilter { flags })
+    }
+    let .Some(ver) = ot_dword(gdef, 0u64, 0u64) else { return .None }
+    if ver != 0x0001_0000u32 && ver != 0x0001_0002u32 && ver != 0x0001_0003u32 { return .None }
+    let .Some(classes_off) = ot_offset(gdef, 0u64, 4u64) else { return .None }
+    let att_off: u64 = 0u64
+    let cov_off: u64 = 0u64
+    if (flags & 8u16) == 0u16 {
+        if lf.has_mark_set {
+            if ver < 0x0001_0002u32 { return .None }
+            let .Some(sets_off) = ot_offset(gdef, 0u64, 12u64) else { return .None }
+            let .Some(sfmt) = ot_word(gdef, sets_off, 0u64) else { return .None }
+            let .Some(scnt) = ot_count(gdef, sets_off, 2u64, 4u64) else { return .None }
+            if sfmt != 1u16 || lf.mark_set >= scnt { return .None }
+            let .Some(rel) = ot_dword(gdef, sets_off, 4u64 + lf.mark_set * 4u64) else { return .None }
+            let .Some(c) = ot_child(gdef, sets_off, rel.to_u64()) else { return .None }
+            cov_off = c
+        } else if (flags >> 8u16) != 0u16 {
+            let .Some(a) = ot_offset(gdef, 0u64, 10u64) else { return .None }
+            att_off = a
+        }
+    }
+    .Some(OtGlyphFilter { flags, classes_off, attachment_off: att_off, coverage_off: cov_off })
+}
+
+priv fn ot_filter_skip(gdef: [u8], f: OtGlyphFilter, glyph: u16) -> Option<bool> {
+    if f.classes_off == 0u64 { return .Some(false) }
+    let .Some(cls) = ot_class(gdef, f.classes_off, glyph) else { return .None }
+    match cls {
+        0u64 | 4u64 => .Some(false)
+        1u64 => .Some((f.flags & 2u16) != 0u16)
+        2u64 => .Some((f.flags & 4u16) != 0u16)
+        3u64 => {
+            if (f.flags & 8u16) != 0u16 { return .Some(true) }
+            if f.coverage_off != 0u64 {
+                let (hit, ok) = ot_coverage(gdef, f.coverage_off, glyph)
+                if !ok { return .None }
+                return .Some(hit.is_none())
+            }
+            if f.attachment_off != 0u64 {
+                let .Some(ac) = ot_class(gdef, f.attachment_off, glyph) else { return .None }
+                return .Some(ac != (f.flags >> 8u16).to_u64())
+            }
+            .Some(false)
+        }
+        _ => .None
+    }
+}
+
+priv fn ot_collect_lookups(
+    buf: [u8],
+    script: u32,
+    language: u32,
+    feature: u32,
+    extension_kind: u16,
+) -> Option<Vec<Vec<OtLookupRef>>> {
+    let .Some(list_off) = ot_offset(buf, 0u64, 8u64) else { return .None }
+    let remaining = sat_mul_u64(buf.len(), 4u64)
+    let seen: Set<u64> = Set.new()
+    let .Some(feats) = ot_features(buf, script, language) else { return .None }
+    let groups: Vec<Vec<OtLookupRef>> = Vec.new()
+    for fi in 0u64..feats.len() {
+        let (tag, foff) = feats[fi]
+        if tag != feature { continue }
+        let .Some(cnt) = ot_count(buf, foff, 2u64, 2u64) else { return .None }
+        if cnt > remaining { return .None }
+        remaining -= cnt
+        for i in 0u64..cnt {
+            let .Some(id_u16) = ot_word(buf, foff, 4u64 + i * 2u64) else { return .None }
+            let id = id_u16.to_u64()
+            if !seen.insert(id) { continue }
+            let .Some(rel) = ot_element(buf, list_off, 0u64, id) else { return .None }
+            let .Some(l_off) = ot_child(buf, list_off, rel.to_u64()) else { return .None }
+            let .Some(kind) = ot_word(buf, l_off, 0u64) else { return .None }
+            let .Some(flags) = ot_word(buf, l_off, 2u64) else { return .None }
+            let .Some(sub_cnt) = ot_count(buf, l_off, 4u64, 2u64) else { return .None }
+            if sub_cnt > remaining { return .None }
+            remaining -= sub_cnt
+            let (has_ms, ms) = if (flags & 0x0010u16) != 0u16 {
+                let .Some(m) = ot_word(buf, l_off, 6u64 + sub_cnt * 2u64) else { return .None }
+                (true, m.to_u64())
+            } else {
+                (false, 0u64)
+            }
+            let lf = OtLookupFlags { flags, has_mark_set: has_ms, mark_set: ms }
+            let subs: Vec<OtLookupRef> = Vec.with_capacity(sub_cnt)
+            for j in 0u64..sub_cnt {
+                let .Some(sub_init) = ot_offset(buf, l_off, 6u64 + j * 2u64) else { return .None }
+                let sub = sub_init
+                let ty = kind
+                if ty == extension_kind {
+                    let .Some(efmt) = ot_word(buf, sub, 0u64) else { return .None }
+                    if efmt != 1u16 { return .None }
+                    let .Some(ety) = ot_word(buf, sub, 2u64) else { return .None }
+                    if ety == extension_kind { return .None }
+                    let .Some(erel) = ot_dword(buf, sub, 4u64) else { return .None }
+                    let .Some(esub) = ot_child(buf, sub, erel.to_u64()) else { return .None }
+                    ty = ety
+                    sub = esub
+                }
+                subs.push(OtLookupRef { flags: lf, kind: ty, sub_off: sub })
+            }
+            groups.push(move subs)
+        }
+    }
+    .Some(move groups)
+}
+
+priv fn ot_device(buf: [u8], base: u64, ppem: i32) -> (i32, i32) {
+    let .Some(s_u16) = ot_word(buf, base, 0u64) else { return (0i32, E_FAIL) }
+    let .Some(e_u16) = ot_word(buf, base, 2u64) else { return (0i32, E_FAIL) }
+    let .Some(fmt) = ot_word(buf, base, 4u64) else { return (0i32, E_FAIL) }
+    if fmt == 0x8000u16 { return (0i32, E_NOTIMPL) }
+    let start = s_u16.to_i32()
+    let end = e_u16.to_i32()
+    if start > end || fmt < 1u16 || fmt > 3u16 { return (0i32, E_FAIL) }
+    if ppem < start || ppem > end { return (0i32, S_OK) }
+    let width = 1u64 << fmt.to_u64()
+    let bit = (ppem - start).to_u64() * width
+    let .Some(packed) = ot_word(buf, base, 6u64 + (bit / 16u64) * 2u64) else { return (0i32, E_FAIL) }
+    let sh_l = (bit % 16u64).to_u32()
+    let sh_r = 16i32 - width.to_i32()
+    let top16 = ((packed.to_u32() << sh_l) & 0xFFFFu32).to_u16()
+    (u16_to_i32_sext(top16) >> sh_r, S_OK)
+}
+
+priv fn ot_single_pos(
+    buf: [u8],
+    sub: u64,
+    index: u64,
+    ppem: i32,
+    em: u16,
+) -> ([i32; 3], i32) {
+    let zero: [i32; 3] = [0i32, 0i32, 0i32]
+    let .Some(fmt_sub) = ot_word(buf, sub, 0u64) else { return (zero, E_FAIL) }
+    let .Some(vf) = ot_word(buf, sub, 4u64) else { return (zero, E_FAIL) }
+    if (vf & 0xFF00u16) != 0u16 { return (zero, E_FAIL) }
+    let stride = popcount_u16(vf) * 2u64
+    let at = if fmt_sub == 1u16 {
+        6u64
+    } else if fmt_sub == 2u16 {
+        let .Some(cnt) = ot_count(buf, sub, 6u64, stride) else { return (zero, E_FAIL) }
+        if index >= cnt { return (zero, E_FAIL) }
+        8u64 + index * stride
+    } else {
+        return (zero, E_FAIL)
+    }
+    let res: [i32; 3] = [0i32, 0i32, 0i32]
+    for bit in 0u64..8u64 {
+        if (vf & (1u16 << bit.to_u16())) == 0u16 { continue }
+        let .Some(raw) = ot_word(buf, sub, at) else { return (zero, E_FAIL) }
+        at += 2u64
+        if raw == 0u16 { continue }
+        let val = if bit < 4u64 {
+            let scaled = u16_to_i32_sext(raw).to_f64() * ppem.to_f64() / em.to_f64()
+            f64_round_half_away_i32(scaled)
+        } else {
+            let .Some(dev_off) = ot_child(buf, sub, raw.to_u64()) else { return (zero, E_FAIL) }
+            let (dv, hr) = ot_device(buf, dev_off, ppem)
+            if hr != S_OK { return (zero, hr) }
+            dv
+        }
+        let field = bit % 4u64
+        if field == 3u64 {
+            if bit == 3u64 || val != 0i32 { return (zero, E_NOTIMPL) }
+        } else {
+            res[field] = sat_add_i32(res[field], val)
+        }
+    }
+    (res, S_OK)
+}
+
+priv fn ot_read_table(hdc: u64, tag: u32) -> (Vec<u8>, i32) needs { Win32T3TextUi1Host } {
+    let sz = Win32T3TextUi1Host.gdi_get_font_data_size(hdc, tag)
+    if sz == std.u32.MAX || sz == 0u32 {
+        return (Vec.new(), S_OK)
+    }
+    let .Some(data) = Win32T3TextUi1Host.gdi_get_font_data(hdc, tag, 0u32, sz) else {
+        return (Vec.new(), E_FAIL)
+    }
+    if data.len() != sz.to_u64() {
+        return (Vec.new(), E_FAIL)
+    }
+    (move data, S_OK)
+}
+
+priv fn ot_font_word(hdc: u64, tag: u32, offset: u32) -> Option<u16> needs { Win32T3TextUi1Host } {
+    let .Some(data) = Win32T3TextUi1Host.gdi_get_font_data(hdc, tag, offset, 2u32) else {
+        return .None
+    }
+    if data.len() != 2u64 { return .None }
+    .Some(be_u16(data.view_of(), 0u64))
+}
+
+priv fn ot_layout_load(hdc: u64) -> (Option<OtLayout>, i32) needs { Win32T3TextUi1Host } {
+    let .Some(glyph_count) = ot_font_word(hdc, ot_tag(0x6Du8, 0x61u8, 0x78u8, 0x70u8), 4u32) else {
+        return (.None, E_FAIL)
+    }
+    let .Some(units_per_em) = ot_font_word(hdc, ot_tag(0x68u8, 0x65u8, 0x61u8, 0x64u8), 18u32) else {
+        return (.None, E_FAIL)
+    }
+    if glyph_count == 0u16 || units_per_em == 0u16 { return (.None, E_FAIL) }
+    let (gsub, hr1) = ot_read_table(hdc, ot_tag(0x47u8, 0x53u8, 0x55u8, 0x42u8))
+    if hr1 != S_OK { return (.None, hr1) }
+    let (gpos, hr2) = ot_read_table(hdc, ot_tag(0x47u8, 0x50u8, 0x4Fu8, 0x53u8))
+    if hr2 != S_OK { return (.None, hr2) }
+    let (gdef, hr3) = ot_read_table(hdc, ot_tag(0x47u8, 0x44u8, 0x45u8, 0x46u8))
+    if hr3 != S_OK { return (.None, hr3) }
+    (.Some(OtLayout { gsub: move gsub, gpos: move gpos, gdef: move gdef, glyph_count, units_per_em }), S_OK)
+}
+
+priv fn ot_layout_tags_one(
+    buf: [u8],
+    query: OtQuery,
+    mut tags: Vec<u32>,
+    mut seen: Set<u32>,
+    mut script_present: bool,
+    mut default_language: bool,
+) -> bool {
+    if buf.is_empty() { return true }
+    let .Some(scripts_off) = ot_scripts(buf) else { return false }
+    match query {
+        .Scripts => {
+            let .Some(cnt) = ot_count(buf, scripts_off, 0u64, 6u64) else { return false }
+            for i in 0u64..cnt {
+                let .Some(t) = ot_tag_at(buf, scripts_off, 2u64 + i * 6u64) else { return false }
+                if seen.insert(t) { tags.push(t) }
+            }
+            true
+        }
+        .Languages(script) => {
+            let (sys_opt, ok) = ot_tagged(buf, scripts_off, 0u64, script)
+            if !ok { return false }
+            let .Some(sys_off) = sys_opt else { return true }
+            script_present = true
+            let .Some(dflt) = ot_word(buf, sys_off, 0u64) else { return false }
+            if dflt != 0u16 { default_language = true }
+            let .Some(cnt) = ot_count(buf, sys_off, 2u64, 6u64) else { return false }
+            for i in 0u64..cnt {
+                let .Some(t) = ot_tag_at(buf, sys_off, 4u64 + i * 6u64) else { return false }
+                if seen.insert(t) { tags.push(t) }
+            }
+            true
+        }
+        .Features(script, language) => {
+            let (sys_opt, ok) = ot_tagged(buf, scripts_off, 0u64, script)
+            if !ok { return false }
+            if sys_opt.is_some() { script_present = true }
+            let .Some(feats) = ot_features(buf, script, language) else { return false }
+            for i in 0u64..feats.len() {
+                let (t, _) = feats[i]
+                if seen.insert(t) { tags.push(t) }
+            }
+            true
+        }
+    }
+}
+
+priv fn ot_layout_tags(
+    layout: OtLayout,
+    query: OtQuery,
+    analysis_script: Option<u16>,
+) -> (Vec<u32>, i32) {
+    let tags: Vec<u32> = Vec.new()
+    let seen: Set<u32> = Set.new()
+    let script_present = false
+    let default_language = false
+    if !ot_layout_tags_one(layout.gsub.view_of(), query, mut tags, mut seen, mut script_present, mut default_language) {
+        return (Vec.new(), E_FAIL)
+    }
+    if !ot_layout_tags_one(layout.gpos.view_of(), query, mut tags, mut seen, mut script_present, mut default_language) {
+        return (Vec.new(), E_FAIL)
+    }
+    let dflt_tag = ot_default_lang()
+    if default_language && seen.insert(dflt_tag) {
+        tags.push(dflt_tag)
+    }
+    if analysis_script is .Some(sid) {
+        if query is .Scripts {
+            if sid != SCRIPT_UNDEFINED {
+                let requested = script_ot_tag(sid)
+                if !seen.contains(requested) {
+                    return (Vec.new(), USP_E_SCRIPT_NOT_IN_FONT)
+                }
+                return ([requested], S_OK)
+            }
+        } else if !script_present {
+            return (Vec.new(), E_INVALIDARG)
+        }
+    }
+    (move tags, S_OK)
+}
+
+priv fn ot_layout_check_script(layout: OtLayout, script: u32, analysis_script: Option<u16>) -> i32 {
+    if analysis_script.is_none() { return S_OK }
+    if !layout.gsub.is_empty() {
+        let .Some(s1) = ot_scripts(layout.gsub.view_of()) else { return E_FAIL }
+        let (h1, ok1) = ot_tagged(layout.gsub.view_of(), s1, 0u64, script)
+        if !ok1 { return E_FAIL }
+        if h1.is_some() { return S_OK }
+    }
+    if !layout.gpos.is_empty() {
+        let .Some(s2) = ot_scripts(layout.gpos.view_of()) else { return E_FAIL }
+        let (h2, ok2) = ot_tagged(layout.gpos.view_of(), s2, 0u64, script)
+        if !ok2 { return E_FAIL }
+        if h2.is_some() { return S_OK }
+    }
+    E_INVALIDARG
+}
+
+priv fn ot_layout_alternates(
+    layout: OtLayout,
+    script: u32,
+    language: u32,
+    feature: u32,
+    glyph: u16,
+) -> (Vec<u16>, i32) {
+    if glyph >= layout.glyph_count { return (Vec.new(), E_INVALIDARG) }
+    let result: Vec<u16> = [glyph]
+    if layout.gsub.is_empty() { return (move result, S_OK) }
+    let buf = layout.gsub.view_of()
+    let gdef = layout.gdef.view_of()
+    let .Some(groups) = ot_collect_lookups(buf, script, language, feature, 7u16) else {
+        return (Vec.new(), E_FAIL)
+    }
+    let remaining = sat_mul_u64(buf.len(), 4u64)
+    let seen: Set<u16> = Set.new()
+    let _ = seen.insert(glyph)
+    for gi in 0u64..groups.len() {
+        let subs = groups[gi].view_of()
+        for si in 0u64..subs.len() {
+            let lr = subs[si]
+            if lr.kind != 1u16 && lr.kind != 3u16 { continue }
+            let .Some(flt) = ot_build_filter(gdef, lr.flags) else { return (Vec.new(), E_FAIL) }
+            let .Some(skip) = ot_filter_skip(gdef, flt, glyph) else { return (Vec.new(), E_FAIL) }
+            if skip { continue }
+            let .Some(cov_off) = ot_offset(buf, lr.sub_off, 2u64) else { return (Vec.new(), E_FAIL) }
+            let (idx_opt, cov_ok) = ot_coverage(buf, cov_off, glyph)
+            if !cov_ok { return (Vec.new(), E_FAIL) }
+            let .Some(index) = idx_opt else { continue }
+            let .Some(sfmt) = ot_word(buf, lr.sub_off, 0u64) else { return (Vec.new(), E_FAIL) }
+            if lr.kind == 1u16 && sfmt == 1u16 {
+                let .Some(delta) = ot_word(buf, lr.sub_off, 4u64) else { return (Vec.new(), E_FAIL) }
+                let v = wrap_add16(glyph, delta)
+                if v >= layout.glyph_count { return (Vec.new(), E_FAIL) }
+                if seen.insert(v) { result.push(v) }
+            } else if lr.kind == 1u16 && sfmt == 2u16 {
+                let .Some(v) = ot_element(buf, lr.sub_off, 4u64, index) else { return (Vec.new(), E_FAIL) }
+                if v >= layout.glyph_count { return (Vec.new(), E_FAIL) }
+                if seen.insert(v) { result.push(v) }
+            } else if lr.kind == 3u16 && sfmt == 1u16 {
+                let .Some(set_rel) = ot_element(buf, lr.sub_off, 4u64, index) else { return (Vec.new(), E_FAIL) }
+                let .Some(set_off) = ot_child(buf, lr.sub_off, set_rel.to_u64()) else { return (Vec.new(), E_FAIL) }
+                let .Some(cnt) = ot_count(buf, set_off, 0u64, 2u64) else { return (Vec.new(), E_FAIL) }
+                if cnt > remaining { return (Vec.new(), E_FAIL) }
+                remaining -= cnt
+                for k in 0u64..cnt {
+                    let .Some(v) = ot_word(buf, set_off, 2u64 + k * 2u64) else { return (Vec.new(), E_FAIL) }
+                    if v >= layout.glyph_count { return (Vec.new(), E_FAIL) }
+                    if seen.insert(v) { result.push(v) }
+                }
+            } else {
+                return (Vec.new(), E_FAIL)
+            }
+            break
+        }
+    }
+    (move result, S_OK)
+}
+
+priv fn ot_layout_substitution(
+    layout: OtLayout,
+    script: u32,
+    language: u32,
+    feature: u32,
+    glyph: u16,
+    index: u64,
+) -> (u16, i32) {
+    if glyph >= layout.glyph_count { return (0u16, E_INVALIDARG) }
+    if index == 0u64 { return (glyph, S_OK) }
+    let (list, hr) = ot_layout_alternates(layout, script, language, feature, glyph)
+    if hr != S_OK { return (0u16, hr) }
+    if index >= list.len() { return (0u16, E_INVALIDARG) }
+    (list[index], S_OK)
+}
+
+priv fn ot_layout_position(
+    layout: OtLayout,
+    script: u32,
+    language: u32,
+    feature: u32,
+    glyph: u16,
+    height: i32,
+    enabled: bool,
+) -> ([i32; 3], i32) {
+    let total: [i32; 3] = [0i32, 0i32, 0i32]
+    if glyph >= layout.glyph_count { return (total, E_INVALIDARG) }
+    if !enabled || layout.gpos.is_empty() { return (total, S_OK) }
+    let buf = layout.gpos.view_of()
+    let gdef = layout.gdef.view_of()
+    let .Some(groups) = ot_collect_lookups(buf, script, language, feature, 9u16) else {
+        return (total, E_FAIL)
+    }
+    for gi in 0u64..groups.len() {
+        let subs = groups[gi].view_of()
+        for si in 0u64..subs.len() {
+            let lr = subs[si]
+            if lr.kind != 1u16 { continue }
+            let .Some(flt) = ot_build_filter(gdef, lr.flags) else { return (total, E_FAIL) }
+            let .Some(skip) = ot_filter_skip(gdef, flt, glyph) else { return (total, E_FAIL) }
+            if skip { continue }
+            let .Some(cov_off) = ot_offset(buf, lr.sub_off, 2u64) else { return (total, E_FAIL) }
+            let (idx_opt, cov_ok) = ot_coverage(buf, cov_off, glyph)
+            if !cov_ok { return (total, E_FAIL) }
+            let .Some(index) = idx_opt else { continue }
+            let (delta, hr) = ot_single_pos(buf, lr.sub_off, index, height, layout.units_per_em)
+            if hr != S_OK { return (total, hr) }
+            total[0u64] = sat_add_i32(total[0u64], delta[0u64])
+            total[1u64] = sat_add_i32(total[1u64], delta[1u64])
+            total[2u64] = sat_add_i32(total[2u64], delta[2u64])
+            break
+        }
+    }
+    (total, S_OK)
+}

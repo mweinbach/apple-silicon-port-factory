@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{atmlib,comdlg32,
+// ctl3d32,explorerframe,fntcache,ia2comproxy,msls31,riched20,riched32,t2embed,
+// usp10}.rs (Wine 11.23/12.0-rc2).
+// Copyright 1998, 1999 Bertho A. Stultiens, 2005 Steven Edwards for
+// CodeWeavers, 2006 Hans Leidekker, 2010, 2012 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// Catalog integrity, zero-overlap, ordinal/DataPtr registration rules,
+/// lifecycle, fail-closed host, and standalone DLL unit tests for
+/// `win32_t3_text_ui_1` (slot `0xAE`).
+namespace win32_t3_text_ui_1
+
+priv const BASE_COMDLG32: [str; 17] = [
+    "CommDlgExtendedError", "GetOpenFileNameA", "GetOpenFileNameW",
+    "GetSaveFileNameA", "GetSaveFileNameW", "ChooseColorA", "ChooseColorW",
+    "ChooseFontA", "ChooseFontW", "PrintDlgA", "PrintDlgW", "PrintDlgExA",
+    "PrintDlgExW", "PageSetupDlgA", "PageSetupDlgW", "GetFileTitleA", "GetFileTitleW",
+]
+
+priv const BASE_USP10: [str; 23] = [
+    "ScriptItemize", "ScriptItemizeOpenType", "ScriptShape", "ScriptShapeOpenType",
+    "ScriptPlace", "ScriptPlaceOpenType", "ScriptBreak", "ScriptCPtoX", "ScriptXtoCP",
+    "ScriptGetLogicalWidths", "ScriptGetFontProperties", "ScriptGetCMap",
+    "ScriptGetProperties", "ScriptFreeCache", "ScriptRecordDigitSubstitution",
+    "ScriptIsComplex", "ScriptStringAnalyse", "ScriptStringOut", "ScriptStringFree",
+    "ScriptString_pSize", "ScriptString_pcOutChars", "ScriptStringCPtoX", "ScriptStringXtoCP",
+]
+
+priv const BASE_RICHED20: [str; 4] = [
+    "CreateTextServices", "REExtendedRegisterClass",
+    "RichEdit10ANSIWndProc", "RichEditANSIWndProc",
+]
+
+priv fn t_str_lt(a: str, b: str) -> bool {
+    let n = min_u64(a.len(), b.len())
+    for i in 0u64..n {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+priv fn t_call(
+    mut st: Win32T3TextUi1State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(r) = dispatch_by_name(mut st, dll, name, a) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn t_com_call(
+    mut st: Win32T3TextUi1State,
+    obj: u64,
+    slot: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj)
+    let fn_va = port_guest_mem.GuestMemSys.rd_u64(vtbl + slot * 8u64)
+    let .Some(r) = dispatch_va(mut st, fn_va, Win64Args.from_regs(obj, a1, a2, a3, 0u64)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+test "catalog integrity sorting zero overlap and band layout" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_AE00_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_BAND_END == 0xFFFF_4000_AF00_0000u64
+    assert EXPORT_COUNT == 247u64
+    assert DATA_EXPORT_COUNT == 5u64
+    assert FORWARD_COUNT == 0u64
+    assert FN_ORDINAL_COUNT == 26u64
+    assert DATA_ORDINAL_COUNT == 5u64
+    assert ORDINAL_COUNT == 31u64
+    assert SLICE_DLL_NAMES.len() == 11u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 8u64
+    assert DISPATCH_END == DISPATCH_BASE + 247u64 * 16u64
+    assert DISPATCH_END < COMDLG_FIND_PROC_VA
+    assert FNTCACHE_HANDLER_VA == COMDLG_FIND_PROC_VA + 16u64
+    let internals = all_internal_dispatch_vas()
+    assert internals.len() == INTERNAL_SLOT_COUNT
+    assert internals[internals.len() - 1u64] < DISPATCH_BAND_END
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_dispatch_va(COMDLG_FIND_PROC_VA)
+    assert is_dispatch_va(FNTCACHE_HANDLER_VA)
+
+    // Strict per-DLL ASCII sorting and zero duplicate `(dll, name)`.
+    let seen: Set<str> = Set.new()
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = dll_name_for_id(i.to_u32()) else         {
+            assert false
+            return
+        }
+        let .Some(name) = export_name_by_id(i.to_u32()) else         {
+            assert false
+            return
+        }
+        assert !name.starts_with("#")
+        assert export_id_by_name(dll, name) == .Some(i.to_u32())
+        let .Some(tok) = export_token(i.to_u32()) else         {
+            assert false
+            return
+        }
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, tok) == .Some(i.to_u32())
+        assert seen.insert("$dll!$name")
+        if i > 0u64 {
+            let .Some(pdll) = dll_name_for_id((i - 1u64).to_u32()) else {
+                assert false
+                return
+            }
+            if pdll == dll {
+                assert t_str_lt(EXPORT_NAMES[i - 1u64], name)
+            }
+        }
+    }
+    assert seen.len() == 247u64
+    assert ordinal_exports().len() == 31u64
+
+    // Zero overlap with win32_system_misc (comdlg32) and win32_media_extra (usp10, riched20).
+    for i in 0u64..17u64 {
+        assert export_id_by_name("comdlg32.dll", BASE_COMDLG32[i]).is_none()
+    }
+    for i in 0u64..23u64 {
+        assert export_id_by_name("usp10.dll", BASE_USP10[i]).is_none()
+    }
+    for i in 0u64..4u64 {
+        assert export_id_by_name("riched20.dll", BASE_RICHED20[i]).is_none()
+        for j in 0u64..5u64 {
+            assert RICHED20_IID_NAMES[j] != BASE_RICHED20[i]
+        }
+    }
+}
+
+test "registry preservation upgrade ordinals and riched20 DataPtr" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try new() else         {
+            assert false
+            return
+        }
+        defer st.destroy()
+
+        // Validation errors on register_exports_at.
+        let reg = win32_abi_core.DllRegistry.new()
+        assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+        assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+        assert (try register_exports_at(mut reg, std.u64.MAX - 8u64, 16u64)) is .Err(.AddressOverflow)
+
+        // Pre-seed concrete FnPtr, DataPtr, WineStub, Forward, and base riched20 exports.
+        let pinned_fn = 0x1111_2222u64
+        let pinned_data = 0x3333_4444u64
+        reg.register_export("ctl3d32.dll", .Name("Ctl3dGetVer"), .FnPtr(pinned_fn))
+        reg.register_export("atmlib.dll", .Name("ATMFinish"), .DataPtr(pinned_data))
+        reg.register_export("atmlib.dll", .Name("ATMProperlyLoaded"), .WineStub {
+            module: "atmlib.dll"
+            key: .Name("ATMProperlyLoaded")
+            syscall: false
+        })
+        reg.register_forward("usp10.dll", .Name("LpkPresent"), "kernel32.dll", .Name("Sleep"))
+        for i in 0u64..4u64 {
+            reg.register_export("riched20.dll", .Name(BASE_RICHED20[i].clone()), .FnPtr(0x5000u64 + i * 16u64))
+        }
+        reg.register_export("riched20.dll", .Name("IID_ITextHost"), .WineStub {
+            module: "riched20.dll"
+            key: .Name("IID_ITextHost")
+            syscall: false
+        })
+
+        let stats = register_all_exports(mut reg, st)
+        assert stats.fn_added == 245u64
+        assert stats.data_added == 5u64
+        assert stats.fwd_added == 0u64
+        assert stats.ord_added == 31u64
+        assert stats.skipped_existing == 2u64
+
+        // Concrete entries preserved; dual ordinal follows existing concrete FnPtr.
+        assert (try reg.resolve_name("ctl3d32.dll", "Ctl3dGetVer")) == .Ok(.FnPtr(pinned_fn))
+        assert (try reg.resolve_ordinal("ctl3d32.dll", 1u16)) == .Ok(.FnPtr(pinned_fn))
+        assert (try reg.resolve_name("atmlib.dll", "ATMFinish")) == .Ok(.DataPtr(pinned_data))
+
+        // WineStub and Forward upgraded to our concrete dispatch tokens.
+        assert (try reg.resolve_name("atmlib.dll", "ATMProperlyLoaded")) is .Ok(.FnPtr(va)) && is_dispatch_va(va)
+        assert (try reg.resolve_name("usp10.dll", "LpkPresent")) is .Ok(.FnPtr(va2)) && is_dispatch_va(va2)
+
+        // All 5 riched20 IIDs registered as DataPtr by name AND ordinal with exact bytes.
+        let dexps = data_exports(st)
+        assert dexps.len() == 5u64
+        let .Ok(.DataPtr(ts_va)) = (try reg.resolve_name("riched20.dll", "IID_ITextServices")) else {
+            assert false
+            return
+        }
+        assert (try reg.resolve_ordinal("riched20.dll", 5u16)) == .Ok(.DataPtr(ts_va))
+        // Cross-check against wine_pe_data/guest.c: {0x8d33f740, 0xcf58, 0x11ce, {a8,9d,0,aa,0,6c,ad,c5}}
+        assert port_guest_mem.GuestMemSys.rd_u32(ts_va) == 0x8D33_F740u32
+        assert port_guest_mem.GuestMemSys.rd_u16(ts_va + 4u64) == 0xCF58u16
+        assert port_guest_mem.GuestMemSys.rd_u16(ts_va + 6u64) == 0x11CEu16
+        assert port_guest_mem.GuestMemSys.rd_u8(ts_va + 8u64) == 0xA8u8
+        assert port_guest_mem.GuestMemSys.rd_u8(ts_va + 9u64) == 0x9Du8
+        assert port_guest_mem.GuestMemSys.rd_u8(ts_va + 15u64) == 0xC5u8
+
+        // Bind existing riched20 ordinals #4, #8, #9, #10 without touching names.
+        assert bind_existing_riched20_ordinals(mut reg) == 4u64
+        assert (try reg.resolve_ordinal("riched20.dll", 4u16)) == .Ok(.FnPtr(0x5000u64))
+        assert (try reg.resolve_ordinal("riched20.dll", 10u16)) == .Ok(.FnPtr(0x5030u64))
+        assert bind_existing_riched20_ordinals(mut reg) == 0u64
+
+        // riched32 #2 and ctl3d32 gap (#14, #15 absent).
+        assert (try reg.resolve_ordinal("riched32.dll", 2u16)) is .Ok(.FnPtr(_))
+        assert (try reg.resolve_ordinal("ctl3d32.dll", 14u16)) is .Err(_)
+        assert (try reg.resolve_ordinal("ctl3d32.dll", 15u16)) is .Err(_)
+
+        // Idempotent second registration skips everything.
+        let again = register_all_exports(mut reg, st)
+        assert again.fn_added == 0u64
+        assert again.data_added == 0u64
+        assert again.ord_added == 0u64
+        assert again.skipped_existing == 247u64 + 26u64 + 5u64 + 5u64
+
+        // Idempotent destroy clears state & data_exports.
+        st.destroy()
+        assert st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert dispatch_va(mut st, DISPATCH_BASE, Win64Args {}).is_none()
+        st.destroy()
+    }
+}
+
+test "atmlib ctl3d32 riched32 msls31 and fail-closed defaults" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let .Ok(st) = try new() else         {
+            assert false
+            return
+        }
+        defer st.destroy()
+
+        // atmlib
+        assert t_call(mut st, "atmlib.dll", "ATMProperlyLoaded", Win64Args {}) == 0u64
+        assert t_call(mut st, "atmlib.dll", "ATMFinish", Win64Args {}) == 0u64
+        assert t_call(mut st, "atmlib.dll", "ATMGetVersion", Win64Args {}) == 0u64
+        assert low_u32(t_call(mut st, "atmlib.dll", "ATMGetVersionEx", Win64Args {})).cast_signed() == ATM_BADPARAM
+        assert low_u32(t_call(mut st, "atmlib.dll", "ATMGetVersionExW", Win64Args.from_regs(buf, 0u64, 0u64, 0u64, 0u64))).cast_signed() == ATM_NOTRUNNING
+        port_guest_mem.GuestMemSys.wr_u8(buf, 0x41u8)
+        assert low_u32(t_call(mut st, "atmlib.dll", "ATMGetBuildStrA", Win64Args.from_regs(buf, 4u64, 0u64, 0u64, 0u64))).cast_signed() == ATM_NOTRUNNING
+        assert port_guest_mem.GuestMemSys.rd_u8(buf) == 0u8
+        port_guest_mem.GuestMemSys.wr_u16(buf + 8u64, 0x4142u16)
+        let _ = t_call(mut st, "atmlib.dll", "ATMGetBuildStrW", Win64Args.from_regs(buf + 8u64, 4u64, 0u64, 0u64, 0u64))
+        assert port_guest_mem.GuestMemSys.rd_u16(buf + 8u64) == 0u16
+
+        // ctl3d32
+        assert dispatch_by_ordinal(mut st, "ctl3d32.dll", 1u16, Win64Args {}) == .Some(0x021Fu64)
+        assert t_call(mut st, "ctl3d32.dll", "Ctl3dEnabled", Win64Args {}) == 0u64
+        assert t_call(mut st, "ctl3d32.dll", "Ctl3dAutoSubclass", Win64Args {}) == 1u64
+        assert t_call(mut st, "ctl3d32.dll", "Ctl3dIsAutoSubclass", Win64Args {}) == 1u64
+        assert t_call(mut st, "ctl3d32.dll", "Ctl3dUnAutoSubclass", Win64Args {}) == 0u64
+        assert t_call(mut st, "ctl3d32.dll", "Ctl3dIsAutoSubclass", Win64Args {}) == 0u64
+
+        // riched32 (v5.0 NT, cbSize 20 and 32)
+        assert low_u32(t_call(mut st, "riched32.dll", "DllGetVersion", Win64Args {})).cast_signed() == E_INVALIDARG
+        port_guest_mem.GuestMemSys.wr_u32(buf + 0x40u64, 32u32)
+        assert dispatch_by_ordinal(mut st, "riched32.dll", 2u16, Win64Args.from_regs(buf + 0x40u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64)
+        assert port_guest_mem.GuestMemSys.rd_u32(buf + 0x44u64) == 5u32
+        assert port_guest_mem.GuestMemSys.rd_u32(buf + 0x50u64) == 2u32
+        assert port_guest_mem.GuestMemSys.rd_u64(buf + 0x58u64) == (5u64 << 48u64)
+
+        // msls31 context / line / subline / math
+        let ctx_out = buf + 0x80u64
+        assert t_call(mut st, "msls31.dll", "LsCreateContext", Win64Args.from_regs(buf, ctx_out, 0u64, 0u64, 0u64)) == 0u64
+        let hctx = port_guest_mem.GuestMemSys.rd_u64(ctx_out)
+        assert hctx != 0u64 && (hctx >> 56u64) == 0u64
+        let devres = buf + 0x90u64
+        port_guest_mem.GuestMemSys.wr_u32(devres, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(devres + 4u64, 96u32)
+        assert low_u32(t_call(mut st, "msls31.dll", "LsSetDoc", Win64Args.from_regs(hctx, 1u64, 1u64, devres, 0u64))).cast_signed() == LSERR_INVALID_DEVICE_RESOLUTION
+        let line_out = buf + 0xA0u64
+        let stk = buf + 0x200u64
+        port_guest_mem.GuestMemSys.wr_u64(stk + 5u64 * 8u64, line_out)
+        assert t_call(mut st, "msls31.dll", "LsCreateLine", Win64Args.from_regs(hctx, 0u64, 100u64, 0u64, stk)) == 0u64
+        let hline = port_guest_mem.GuestMemSys.rd_u64(line_out)
+        assert hline != 0u64
+        let empty_out = buf + 0xB0u64
+        assert t_call(mut st, "msls31.dll", "LsQueryFLineEmpty", Win64Args.from_regs(hline, empty_out, 0u64, 0u64, 0u64)) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(empty_out) == 1u32
+        assert low_u32(t_call(mut st, "msls31.dll", "LsLwMultDivR", Win64Args.from_regs(3u64, 5u64, 2u64, 0u64, 0u64))).cast_signed() == 8i32
+        assert low_u32(t_call(mut st, "msls31.dll", "LsdnDistribute", Win64Args {})).cast_signed() == LSERR_INVALID_DNODE
+        assert low_u32(t_call(mut st, "msls31.dll", "LssbGetObjDimSubline", Win64Args {})).cast_signed() == LSERR_NOT_IMPLEMENTED
+        assert t_call(mut st, "msls31.dll", "LsDestroyContext", Win64Args.from_regs(hctx, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert low_u32(t_call(mut st, "msls31.dll", "LsDisplayLine", Win64Args.from_regs(hline, 0u64, 0u64, 0u64, 0u64))).cast_signed() == LSERR_INVALID_LINE
+
+        // Fail-closed under Unavailable host
+        assert low_u32(t_call(mut st, "usp10.dll", "UspAllocCache", Win64Args.from_regs(16u64, buf + 0xC0u64, 0u64, 0u64, 0u64))).cast_signed() == E_OUTOFMEMORY
+        assert t_call(mut st, "comdlg32.dll", "LoadAlterBitmap", Win64Args.from_regs(0x240u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert t_call(mut st, "comdlg32.dll", "FindTextW", Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == 0u64
+        assert last_commdlg_error(st) == CDERR_INITIALIZATION
+    }
+}
+
+test "ia2comproxy explorerframe COM lifecycle and usp10 pure math" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let .Ok(st) = try new() else         {
+            assert false
+            return
+        }
+        defer st.destroy()
+
+        // ia2comproxy
+        let clsid_va = buf
+        let iid_cf_va = buf + 16u64
+        let iid_psf_va = buf + 32u64
+        let ppv = buf + 48u64
+        let _ = guest_wr_guid(clsid_va, clsid_ia2_ps_factory())
+        let _ = guest_wr_guid(iid_cf_va, iid_iclass_factory())
+        let _ = guest_wr_guid(iid_psf_va, iid_ips_factory_buffer())
+        assert t_call(mut st, "ia2comproxy.dll", "DllCanUnloadNow", Win64Args {}) == 0u64
+        assert t_call(mut st, "ia2comproxy.dll", "DllGetClassObject", Win64Args.from_regs(clsid_va, iid_cf_va, ppv, 0u64, 0u64)) == 0u64
+        let cf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        assert cf != 0u64
+        assert t_call(mut st, "ia2comproxy.dll", "DllCanUnloadNow", Win64Args {}) == 1u64
+        assert t_com_call(mut st, cf, 3u64, 0u64, iid_psf_va, ppv) == 0u64
+        let psf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        assert low_u32(t_com_call(mut st, psf, 4u64, iid_psf_va, 0u64, ppv)).cast_signed() == E_NOTIMPL
+        assert t_com_call(mut st, psf, 2u64, 0u64, 0u64, 0u64) == 0u64
+        assert t_com_call(mut st, cf, 2u64, 0u64, 0u64, 0u64) == 0u64
+        assert t_call(mut st, "ia2comproxy.dll", "DllCanUnloadNow", Win64Args {}) == 0u64
+
+        // explorerframe TaskbarList4 + NSTC IOleWindow
+        let ef_clsid = buf + 64u64
+        let ef_iid = buf + 80u64
+        let _ = guest_wr_guid(ef_clsid, clsid_taskbar_list())
+        let _ = guest_wr_guid(ef_iid, iid_taskbar4())
+        assert t_call(mut st, "explorerframe.dll", "DllGetClassObject", Win64Args.from_regs(ef_clsid, iid_cf_va, ppv, 0u64, 0u64)) == 0u64
+        let ef_cf = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        assert t_com_call(mut st, ef_cf, 3u64, 0u64, ef_iid, ppv) == 0u64
+        let tbl = port_guest_mem.GuestMemSys.rd_u64(ppv)
+        assert t_com_call(mut st, tbl, 3u64, 0u64, 0u64, 0u64) == 0u64 // HrInit
+        assert t_com_call(mut st, tbl, 9u64, 0x100u64, 50u64, 100u64) == 0u64 // SetProgressValue
+        assert t_com_call(mut st, tbl, 2u64, 0u64, 0u64, 0u64) == 0u64
+        assert t_com_call(mut st, ef_cf, 2u64, 0u64, 0u64, 0u64) == 0u64
+        assert t_call(mut st, "explorerframe.dll", "DllCanUnloadNow", Win64Args {}) == 0u64
+
+        // usp10 ScriptLayout (UAX #9 L2)
+        let lvls = buf + 0x100u64
+        let v2l = buf + 0x110u64
+        let l2v = buf + 0x130u64
+        port_guest_mem.GuestMemSys.wr_u8(lvls, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(lvls + 1u64, 1u8)
+        port_guest_mem.GuestMemSys.wr_u8(lvls + 2u64, 2u8)
+        port_guest_mem.GuestMemSys.wr_u8(lvls + 3u64, 1u8)
+        assert t_call(mut st, "usp10.dll", "ScriptLayout", Win64Args.from_regs(4u64, lvls, v2l, l2v, 0u64)) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(v2l) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(v2l + 4u64) == 3u32
+        assert port_guest_mem.GuestMemSys.rd_u32(v2l + 8u64) == 2u32
+        assert port_guest_mem.GuestMemSys.rd_u32(v2l + 12u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(l2v + 4u64) == 3u32
+
+        // usp10 ScriptJustify (distributes +6 across 2 blanks)
+        let sva = buf + 0x150u64
+        let adv = buf + 0x160u64
+        let just = buf + 0x170u64
+        port_guest_mem.GuestMemSys.wr_u16(sva, SCRIPT_JUSTIFY_BLANK)
+        port_guest_mem.GuestMemSys.wr_u16(sva + 2u64, 0u16)
+        port_guest_mem.GuestMemSys.wr_u16(sva + 4u64, SCRIPT_JUSTIFY_BLANK)
+        port_guest_mem.GuestMemSys.wr_u32(adv, 4u32)
+        port_guest_mem.GuestMemSys.wr_u32(adv + 4u64, 8u32)
+        port_guest_mem.GuestMemSys.wr_u32(adv + 8u64, 4u32)
+        let stk = buf + 0x200u64
+        port_guest_mem.GuestMemSys.wr_u64(stk, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(stk + 8u64, just)
+        assert t_call(mut st, "usp10.dll", "ScriptJustify", Win64Args.from_regs(sva, adv, 3u64, 6u64, stk)) == 0u64
+        assert port_guest_mem.GuestMemSys.rd_u32(just) == 7u32
+        assert port_guest_mem.GuestMemSys.rd_u32(just + 4u64) == 8u32
+        assert port_guest_mem.GuestMemSys.rd_u32(just + 8u64) == 7u32
+    }
+}

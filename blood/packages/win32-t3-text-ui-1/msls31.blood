@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msls31.rs (ported from Wine 11.23
+// dlls/msls31/). Copyright the Wine project authors.
+
+/// `msls31.dll` (`79` exports): Microsoft Line Services 3.1 context, line,
+/// subline, coordinate transform, and layout entry points.
+namespace win32_t3_text_ui_1
+
+pub const LSERR_NONE: i32 = 0i32
+pub const LSERR_NULL_OUTPUT_PARAMETER: i32 = -2i32
+pub const LSERR_INVALID_ARGUMENT: i32 = -3i32
+pub const LSERR_INVALID_CONTEXT: i32 = -4i32
+pub const LSERR_INVALID_LINE: i32 = -5i32
+pub const LSERR_INVALID_DNODE: i32 = -6i32
+pub const LSERR_INVALID_DEVICE_RESOLUTION: i32 = -7i32
+pub const LSERR_NOT_IMPLEMENTED: i32 = -100i32
+
+@derive(Copy, Default, Eq, Show)
+priv struct LsDevRes {
+    dxp_inch: u32 = 96u32
+    dyp_inch: u32 = 96u32
+    dxr_inch: u32 = 96u32
+    dyr_inch: u32 = 96u32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct LsContext {
+    display: bool = true
+    dev_res: LsDevRes = LsDevRes {}
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct LsLine {
+    ctx: u64 = 0u64
+    cp_first: i32 = 0i32
+    dup: i32 = 0i32
+    dur: i32 = 0i32
+    empty: bool = true
+    height_asc: i32 = 12i32
+    height_dsc: i32 = 4i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct LsSubline {
+    ctx: u64 = 0u64
+    dup: i32 = 0i32
+    dur_trail: i32 = 0i32
+    empty: bool = true
+    done_display: bool = false
+    done_pres: bool = false
+}
+
+priv fn ls_create_context(
+    mut st: Win32T3TextUi1State,
+    plsci: u64,
+    plsc_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if plsc_out == 0u64 { return LSERR_NULL_OUTPUT_PARAMETER }
+    let _ = guest_wr_u64(plsc_out, 0u64)
+    if plsci == 0u64 { return LSERR_INVALID_ARGUMENT }
+    let .Some(h) = alloc_msls_handle(mut st) else { return LSERR_INVALID_ARGUMENT }
+    st.msls_contexts.insert(h, LsContext {})
+    let _ = guest_wr_u64(plsc_out, h)
+    LSERR_NONE
+}
+
+priv fn ls_destroy_context(mut st: Win32T3TextUi1State, plsc: u64) -> i32 {
+    if plsc == 0u64 || st.msls_contexts.remove(plsc).is_none() {
+        return LSERR_INVALID_CONTEXT
+    }
+    let dead_lines: Vec<u64> = Vec.new()
+    for k in st.msls_lines.keys_view() {
+        if st.msls_lines.get_view(k) is .Some(l) && l.ctx == plsc {
+            dead_lines.push(k)
+        }
+    }
+    for i in 0u64..dead_lines.len() {
+        let _ = st.msls_lines.remove(dead_lines[i])
+    }
+    let dead_subs: Vec<u64> = Vec.new()
+    for k in st.msls_sublines.keys_view() {
+        if st.msls_sublines.get_view(k) is .Some(s) && s.ctx == plsc {
+            dead_subs.push(k)
+        }
+    }
+    for i in 0u64..dead_subs.len() {
+        let _ = st.msls_sublines.remove(dead_subs[i])
+    }
+    LSERR_NONE
+}
+
+priv fn ls_set_doc(
+    mut st: Win32T3TextUi1State,
+    plsc: u64,
+    f_display: i32,
+    f_pres_equal_ref: i32,
+    plsdevres: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ctx) = st.msls_contexts.get_cloned(plsc) else { return LSERR_INVALID_CONTEXT }
+    ctx.display = f_display != WIN32_FALSE
+    if plsdevres != 0u64 {
+        if !is_valid_guest_span(plsdevres, 16u64) { return LSERR_INVALID_ARGUMENT }
+        let dxp = port_guest_mem.GuestMemSys.rd_u32(plsdevres)
+        let dyp = port_guest_mem.GuestMemSys.rd_u32(plsdevres + 4u64)
+        let dxr = port_guest_mem.GuestMemSys.rd_u32(plsdevres + 8u64)
+        let dyr = port_guest_mem.GuestMemSys.rd_u32(plsdevres + 12u64)
+        if dxp == 0u32 || dyp == 0u32 {
+            return LSERR_INVALID_DEVICE_RESOLUTION
+        }
+        ctx.dev_res = LsDevRes {
+            dxp_inch: dxp
+            dyp_inch: dyp
+            dxr_inch: if f_pres_equal_ref != WIN32_FALSE { dxp } else { dxr }
+            dyr_inch: if f_pres_equal_ref != WIN32_FALSE { dyp } else { dyr }
+        }
+    }
+    st.msls_contexts.insert(plsc, ctx)
+    LSERR_NONE
+}
+
+priv fn ls_require_ctx(st: Win32T3TextUi1State, plsc: u64) -> i32 {
+    if st.msls_contexts.contains(plsc) { LSERR_NONE } else { LSERR_INVALID_CONTEXT }
+}
+
+priv fn ls_create_line(
+    mut st: Win32T3TextUi1State,
+    plsc: u64,
+    cp_first: i32,
+    plsline_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if plsline_out == 0u64 { return LSERR_NULL_OUTPUT_PARAMETER }
+    let _ = guest_wr_u64(plsline_out, 0u64)
+    if !st.msls_contexts.contains(plsc) { return LSERR_INVALID_CONTEXT }
+    let .Some(h) = alloc_msls_handle(mut st) else { return LSERR_INVALID_ARGUMENT }
+    st.msls_lines.insert(h, LsLine { ctx: plsc, cp_first })
+    let _ = guest_wr_u64(plsline_out, h)
+    LSERR_NONE
+}
+
+priv fn ls_destroy_line(mut st: Win32T3TextUi1State, plsc: u64, plsline: u64) -> i32 {
+    if !st.msls_contexts.contains(plsc) { return LSERR_INVALID_CONTEXT }
+    if st.msls_lines.remove(plsline).is_some() { LSERR_NONE } else { LSERR_INVALID_LINE }
+}
+
+priv fn ls_require_line(st: Win32T3TextUi1State, plsline: u64) -> i32 {
+    if st.msls_lines.contains(plsline) { LSERR_NONE } else { LSERR_INVALID_LINE }
+}
+
+priv fn ls_query_line_dup(
+    st: Win32T3TextUi1State,
+    plsline: u64,
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+    p4: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(line) = st.msls_lines.get_cloned(plsline) else { return LSERR_INVALID_LINE }
+    let ptrs: [u64; 5] = [p0, p1, p2, p3, p4]
+    for i in 0u64..5u64 {
+        if ptrs[i] != 0u64 { let _ = guest_wr_i32(ptrs[i], line.dup) }
+    }
+    LSERR_NONE
+}
+
+priv fn ls_query_f_line_empty(
+    st: Win32T3TextUi1State,
+    plsline: u64,
+    pf_empty: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pf_empty == 0u64 { return LSERR_NULL_OUTPUT_PARAMETER }
+    let .Some(line) = st.msls_lines.get_cloned(plsline) else { return LSERR_INVALID_LINE }
+    let _ = guest_wr_i32(pf_empty, bool_to_win32(line.empty))
+    LSERR_NONE
+}
+
+priv fn ls_get_line_dur_pair(
+    st: Win32T3TextUi1State,
+    plsc: u64,
+    plsline: u64,
+    pa: u64,
+    pb: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !st.msls_contexts.contains(plsc) { return LSERR_INVALID_CONTEXT }
+    let .Some(line) = st.msls_lines.get_cloned(plsline) else { return LSERR_INVALID_LINE }
+    if pa != 0u64 { let _ = guest_wr_i32(pa, line.dur) }
+    if pb != 0u64 { let _ = guest_wr_i32(pb, line.dur) }
+    LSERR_NONE
+}
+
+priv fn ls_modify_line_height(
+    mut st: Win32T3TextUi1State,
+    plsc: u64,
+    plsline: u64,
+    dvp_asc: i32,
+    dvp_dsc: i32,
+) -> i32 {
+    if !st.msls_contexts.contains(plsc) { return LSERR_INVALID_CONTEXT }
+    let .Some(line) = st.msls_lines.get_cloned(plsline) else { return LSERR_INVALID_LINE }
+    line.height_asc = dvp_asc
+    line.height_dsc = dvp_dsc
+    st.msls_lines.insert(plsline, line)
+    LSERR_NONE
+}
+
+priv fn ls_query_line_depth(
+    st: Win32T3TextUi1State,
+    plsline: u64,
+    pc_depth: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !st.msls_lines.contains(plsline) { return LSERR_INVALID_LINE }
+    if pc_depth != 0u64 { let _ = guest_wr_u32(pc_depth, 0u32) }
+    LSERR_NONE
+}
+
+priv fn ls_lw_mult_div_r(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0i32 { return 0i32 }
+    let num = a.to_i64() * b.to_i64()
+    let den = c.to_i64()
+    let half = abs_i64(den) / 2i64
+    let adjusted = if (num >= 0i64) == (den >= 0i64) { num + half } else { num - half }
+    clamp_i64_to_i32(adjusted / den)
+}
+
+priv fn ls_point_xy_from_point_uv(
+    ppt_origin: u64,
+    lstflow: u32,
+    ppt_uv: u64,
+    ppt_xy_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppt_origin == 0u64 || ppt_uv == 0u64 || ppt_xy_out == 0u64 {
+        return LSERR_INVALID_ARGUMENT
+    }
+    if !is_valid_guest_span(ppt_origin, 8u64)
+        || !is_valid_guest_span(ppt_uv, 8u64)
+        || !is_valid_guest_span(ppt_xy_out, 8u64)
+    {
+        return LSERR_INVALID_ARGUMENT
+    }
+    let ox = port_guest_mem.GuestMemSys.rd_u32(ppt_origin).cast_signed()
+    let oy = port_guest_mem.GuestMemSys.rd_u32(ppt_origin + 4u64).cast_signed()
+    let u = port_guest_mem.GuestMemSys.rd_u32(ppt_uv).cast_signed()
+    let v = port_guest_mem.GuestMemSys.rd_u32(ppt_uv + 4u64).cast_signed()
+    let (dx, dy) = match lstflow & 7u32 {
+        0u32 => (u, sat_neg_i32(v))
+        1u32 => (u, v)
+        2u32 => (sat_neg_i32(v), sat_neg_i32(u))
+        3u32 => (v, sat_neg_i32(u))
+        4u32 => (sat_neg_i32(u), sat_neg_i32(v))
+        5u32 => (sat_neg_i32(u), v)
+        6u32 => (sat_neg_i32(v), u)
+        _ => (v, u)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(ppt_xy_out, sat_add_i32(ox, dx).cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(ppt_xy_out + 4u64, sat_add_i32(oy, dy).cast_unsigned())
+    LSERR_NONE
+}
+
+priv fn ls_point_uv2_from_point_uv1(
+    lstflow1: u32,
+    ppt_uv1_origin: u64,
+    ppt_uv1: u64,
+    lstflow2: u32,
+    ppt_uv2_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppt_uv1_origin == 0u64 || ppt_uv1 == 0u64 || ppt_uv2_out == 0u64 {
+        return LSERR_INVALID_ARGUMENT
+    }
+    if !is_valid_guest_span(ppt_uv1_origin, 8u64)
+        || !is_valid_guest_span(ppt_uv1, 8u64)
+        || !is_valid_guest_span(ppt_uv2_out, 8u64)
+    {
+        return LSERR_INVALID_ARGUMENT
+    }
+    let ou = port_guest_mem.GuestMemSys.rd_u32(ppt_uv1_origin).cast_signed()
+    let ov = port_guest_mem.GuestMemSys.rd_u32(ppt_uv1_origin + 4u64).cast_signed()
+    let pu = port_guest_mem.GuestMemSys.rd_u32(ppt_uv1).cast_signed()
+    let pv = port_guest_mem.GuestMemSys.rd_u32(ppt_uv1 + 4u64).cast_signed()
+    let du = sat_sub_i32(pu, ou)
+    let dv = sat_sub_i32(pv, ov)
+    let out_u = if lstflow1 == lstflow2 { du } else { sat_neg_i32(du) }
+    port_guest_mem.GuestMemSys.wr_u32(ppt_uv2_out, out_u.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(ppt_uv2_out + 4u64, dv.cast_unsigned())
+    LSERR_NONE
+}
+
+priv fn ls_finish_current_subline(
+    mut st: Win32T3TextUi1State,
+    plsc: u64,
+    plssubl_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if plssubl_out == 0u64 { return LSERR_NULL_OUTPUT_PARAMETER }
+    let _ = guest_wr_u64(plssubl_out, 0u64)
+    if !st.msls_contexts.contains(plsc) { return LSERR_INVALID_CONTEXT }
+    let .Some(h) = alloc_msls_handle(mut st) else { return LSERR_INVALID_ARGUMENT }
+    st.msls_sublines.insert(h, LsSubline { ctx: plsc })
+    let _ = guest_wr_u64(plssubl_out, h)
+    LSERR_NONE
+}
+
+priv fn ls_destroy_subline(mut st: Win32T3TextUi1State, plssubl: u64) -> i32 {
+    if st.msls_sublines.remove(plssubl).is_some() { LSERR_NONE } else { LSERR_INVALID_LINE }
+}
+
+priv fn ls_display_subline(mut st: Win32T3TextUi1State, plssubl: u64) -> i32 {
+    let .Some(sub) = st.msls_sublines.get_cloned(plssubl) else { return LSERR_INVALID_LINE }
+    sub.done_display = true
+    st.msls_sublines.insert(plssubl, sub)
+    LSERR_NONE
+}
+
+priv fn ls_subline_query_i32(
+    st: Win32T3TextUi1State,
+    plssubl: u64,
+    out: u64,
+    which: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return LSERR_NULL_OUTPUT_PARAMETER }
+    let .Some(sub) = st.msls_sublines.get_cloned(plssubl) else { return LSERR_INVALID_LINE }
+    let v = match which {
+        0u32 => bool_to_win32(sub.done_display)
+        1u32 => bool_to_win32(sub.done_pres)
+        2u32 => bool_to_win32(sub.empty)
+        3u32 => sub.dup
+        4u32 => sub.dur_trail
+        _ => 0i32
+    }
+    let _ = guest_wr_i32(out, v)
+    LSERR_NONE
+}
+
+priv fn dispatch_msls31(
+    mut st: Win32T3TextUi1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if id < 121u32 || id >= 200u32 { return .None }
+    if id >= 169u32 && id <= 189u32 {
+        // LsdnDistribute .. LsdnSubmitSublines (21 exports)
+        return .Some(i32_to_rax(LSERR_INVALID_DNODE))
+    }
+    match id {
+        123u32 => .Some(i32_to_rax(ls_create_context(mut st, a.rcx, a.rdx)))
+        124u32 => .Some(i32_to_rax(ls_create_line(mut st, a.rcx, a.i32(1u64), a.arg(9u64))))
+        125u32 | 162u32 | 163u32 | 165u32 | 166u32 => .Some(i32_to_rax(ls_require_ctx(st, a.rcx)))
+        126u32 => .Some(i32_to_rax(ls_destroy_context(mut st, a.rcx)))
+        127u32 => .Some(i32_to_rax(ls_destroy_line(mut st, a.rcx, a.rdx)))
+        128u32 => .Some(i32_to_rax(ls_destroy_subline(mut st, a.rcx)))
+        129u32 | 131u32 => .Some(i32_to_rax(ls_require_line(st, a.rcx)))
+        130u32 => .Some(i32_to_rax(ls_display_subline(mut st, a.rcx)))
+        132u32 => .Some(i32_to_rax(if st.msls_sublines.contains(a.rcx) { LSERR_NONE } else { LSERR_INVALID_LINE }))
+        138u32 => .Some(i32_to_rax(ls_finish_current_subline(mut st, a.rcx, a.rdx)))
+        141u32 | 142u32 => .Some(i32_to_rax(ls_get_line_dur_pair(st, a.rcx, a.rdx, a.r8, a.r9)))
+        148u32 => .Some(i32_to_rax(ls_lw_mult_div_r(a.i32(0u64), a.i32(1u64), a.i32(2u64))))
+        150u32 => .Some(i32_to_rax(ls_modify_line_height(mut st, a.rcx, a.rdx, a.i32(2u64), a.i32(3u64))))
+        151u32 => .Some(i32_to_rax(ls_point_uv2_from_point_uv1(a.u32(0u64), a.rdx, a.r8, a.u32(3u64), a.arg(4u64))))
+        152u32 => .Some(i32_to_rax(ls_point_xy_from_point_uv(a.rcx, a.u32(1u64), a.r8, a.r9)))
+        154u32 => .Some(i32_to_rax(ls_query_f_line_empty(st, a.rcx, a.rdx)))
+        155u32 | 157u32 => .Some(i32_to_rax(ls_query_line_depth(st, a.rcx, a.arg(4u64))))
+        156u32 => .Some(i32_to_rax(ls_query_line_dup(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64))))
+        164u32 => .Some(i32_to_rax(ls_set_doc(mut st, a.rcx, a.i32(1u64), a.i32(2u64), a.r9)))
+        190u32 => .Some(i32_to_rax(ls_subline_query_i32(st, a.rcx, a.rdx, 0u32)))
+        191u32 => .Some(i32_to_rax(ls_subline_query_i32(st, a.rcx, a.rdx, 1u32)))
+        192u32 => .Some(i32_to_rax(ls_subline_query_i32(st, a.rcx, a.rdx, 2u32)))
+        193u32 => .Some(i32_to_rax(ls_subline_query_i32(st, a.rcx, a.rdx, 3u32)))
+        194u32 | 195u32 => .Some(i32_to_rax(ls_subline_query_i32(st, a.rcx, a.rdx, 4u32)))
+        196u32 | 199u32 => .Some(i32_to_rax(ls_subline_query_i32(st, a.rcx, a.rdx, 5u32)))
+        _ => .Some(i32_to_rax(LSERR_NOT_IMPLEMENTED))
+    }
+}

@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{comdlg32,ctl3d32,explorerframe,
+// fntcache,riched32,t2embed,usp10}.rs (adapted from Wine 11.23/12.0-rc2).
+// Copyright 1998, 1999 Bertho A. Stultiens, 2005 Steven Edwards for
+// CodeWeavers, 2006 Hans Leidekker, 2010, 2012 CodeWeavers, Aric Stewart,
+// and the Wine project authors.
+
+/// Decoupled, fail-closed host service `Win32T3TextUi1Host` (default
+/// `Win32T3TextUi1Host.Unavailable`) and transfer types bridging
+/// `win32_t3_text_ui_1` to the runner's kernel32, advapi32, user32, gdi32,
+/// COM, `win32_system_misc` (`CommDlgExtendedError`), `win32_media_extra`
+/// (`ScriptCache` / `ScriptStringAnalysis` / `riched20` class registration),
+/// and guest Win64 callback dispatch.
+namespace win32_t3_text_ui_1
+
+/// Subset of Win32 `TEXTMETRICW` consumed by `t2embed.dll` and `usp10.dll`.
+@derive(Copy, Default, Eq, Show)
+pub struct TextMetricInfo {
+    pub height: i32 = 0i32
+    pub ave_char_width: i32 = 0i32
+    pub pitch_and_family: u8 = 0u8
+}
+
+/// Win32 `ABC` glyph width triple (12 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct Abc {
+    pub abc_a: i32 = 0i32
+    pub abc_b: u32 = 0u32
+    pub abc_c: i32 = 0i32
+}
+
+/// Win32 `GOFFSET` glyph placement offset (8 bytes).
+@derive(Copy, Default, Eq, Show)
+pub struct GOffset {
+    pub du: i32 = 0i32
+    pub dv: i32 = 0i32
+}
+
+/// Win32 `SERVICE_STATUS` payload passed to `SetServiceStatus` by `fntcache.dll`.
+@derive(Copy, Default, Eq, Show)
+pub struct ServiceStatus {
+    pub service_type: u32 = 0u32
+    pub current_state: u32 = 0u32
+    pub controls_accepted: u32 = 0u32
+    pub win32_exit_code: u32 = 0u32
+    pub service_specific_exit_code: u32 = 0u32
+    pub check_point: u32 = 0u32
+    pub wait_hint: u32 = 0u32
+}
+
+/// Result of `user32_create_modeless_dialog` for `comdlg32.dll` Find/Replace.
+@derive(Copy, Default, Eq, Show)
+pub struct CreatedDialog {
+    pub hwnd: u64 = 0u64
+    pub init_wparam: u64 = 0u64
+    pub init_dispatched: bool = false
+}
+
+/// One `(name, value)` `REG_DWORD` entry enumerated from a registry key.
+@derive(Eq, Show)
+pub struct RegDwordEntry {
+    pub name: str
+    pub value: u32
+}
+
+/// One analyzed item run inside a host-owned `SCRIPT_STRING_ANALYSIS`.
+@derive(Eq, Show)
+pub struct UspAnalyzedRun {
+    pub char_pos: i32
+    pub analysis_word0: u16
+    pub analysis_state: u16
+    pub char_len: u64
+    pub glyph_count: u64
+    pub log_clust: Vec<u16>
+    pub visattr: Vec<u16>
+    pub advances: Vec<i32>
+}
+
+/// Snapshot of a host-owned `SCRIPT_STRING_ANALYSIS` handle for
+/// `ScriptStringValidate`, `ScriptString_pLogAttr`,
+/// `ScriptStringGetLogicalWidths`, and `ScriptStringGetOrder`.
+@derive(Eq, Show)
+pub struct UspSsaInfo {
+    pub flags: u32
+    pub out_chars: i32
+    pub log_attr_va: u64
+    pub runs: Vec<UspAnalyzedRun>
+    pub vis_to_log: Vec<i32>
+}
+
+/// Decoupled host bridge for `win32_t3_text_ui_1` (slot `0xAE`).
+pub service Win32T3TextUi1Host default Win32T3TextUi1Host.Unavailable {
+    // Guest memory probing, heap, HGLOBAL, and kernel32 synchronization
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn accessible_host_end(addr: u64, write: bool) -> Option<u64>
+    fn process_heap_alloc_zero(bytes: u64) -> u64
+    fn process_heap_free(ptr: u64) -> bool
+    fn global_is_handle(handle: u64) -> bool
+    fn global_lock(handle: u64) -> u64
+    fn global_unlock(handle: u64)
+    fn global_size(handle: u64) -> u64
+    fn kernel32_create_event_w(manual_reset: bool, initial_state: bool) -> u64
+    fn kernel32_set_event(handle: u64) -> bool
+    fn kernel32_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32
+    fn kernel32_close_handle(handle: u64) -> bool
+
+    // PE module / resource queries
+    fn has_loader() -> bool
+    fn module_get_handle(name: str) -> u64
+    fn module_find_resource_w(hmod: u64, name_or_id: u64, res_type: u64) -> u64
+    fn module_find_resource_a(hmod: u64, name_or_id: u64, res_type: u64) -> u64
+    fn module_load_resource(hmod: u64, hres: u64) -> u64
+    fn module_sizeof_resource(hmod: u64, hres: u64) -> u32
+    fn module_lock_resource(hmem: u64) -> u64
+
+    // Guest callback & external COM invocation
+    fn can_invoke_guest_hooks() -> bool
+    fn call_guest8(
+        target: u64,
+        a0: u64,
+        a1: u64,
+        a2: u64,
+        a3: u64,
+        a4: u64,
+        a5: u64,
+        a6: u64,
+        a7: u64,
+    ) -> Option<u64>
+    fn com_add_ref(obj: u64) -> u32
+    fn com_release(obj: u64) -> u32
+    fn com_query_interface(obj: u64, iid: Guid16) -> Option<u64>
+    fn com_call_slot(obj: u64, slot: u32, args: [u64]) -> Option<u64>
+
+    // Registry & Service Control Manager
+    fn advapi32_reg_enum_dwords(root: u64, subkey: str) -> Option<Vec<RegDwordEntry>>
+    fn advapi32_reg_set_dword(root: u64, subkey: str, value_name: str, value: u32) -> bool
+    fn advapi32_register_service_ctrl_handler_ex_w(
+        service_name: str,
+        handler_va: u64,
+        context: u64,
+    ) -> u64
+    fn advapi32_set_service_status(service_handle: u64, status: ServiceStatus) -> bool
+
+    // Codepage conversion (`MultiByteToWideChar`)
+    fn multi_byte_to_wide_char(
+        codepage: u32,
+        flags: u32,
+        src_va: u64,
+        src_len: i32,
+        dst_va: u64,
+        dst_len: i32,
+    ) -> i32
+
+    // CommDlg & User32 / Dialog
+    fn set_commdlg_extended_error(code: u32)
+    fn user32_def_window_proc_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn user32_register_window_message_w(name: str) -> u32
+    fn user32_get_class_wndproc(name: str) -> u64
+    fn user32_is_window(hwnd: u64) -> bool
+    fn user32_get_parent(hwnd: u64) -> u64
+    fn user32_get_dlg_item(parent: u64, id: i32) -> u64
+    fn user32_get_prop_atom(hwnd: u64, atom: u16) -> u64
+    fn user32_get_window_long_w(hwnd: u64, index: i32) -> i32
+    fn user32_get_window_rect(hwnd: u64) -> Option<Rect>
+    fn user32_map_rect_to_client(parent: u64, rect: Rect) -> Rect
+    fn user32_get_dc(hwnd: u64) -> u64
+    fn user32_release_dc(hwnd: u64, hdc: u64)
+    fn user32_draw_focus_rect(hdc: u64, rect: Rect)
+    fn user32_send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn user32_send_dlg_item_message_w(
+        parent: u64,
+        id: i32,
+        msg: u32,
+        wp: u64,
+        lp: i64,
+    ) -> i64
+    fn user32_call_window_proc_w(proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn user32_dispatch_wndproc(proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn user32_valid_dialog_proc(proc_va: u64) -> bool
+    fn user32_enable_window(hwnd: u64, enable: bool)
+    fn user32_show_window(hwnd: u64, cmd: i32)
+    fn user32_update_window(hwnd: u64)
+    fn user32_destroy_window(hwnd: u64)
+    fn user32_check_dlg_button(hwnd: u64, id: i32, check: u32)
+    fn user32_is_dlg_button_checked(hwnd: u64, id: i32) -> u32
+    fn user32_set_dlg_item_text_w(hwnd: u64, id: i32, text: [u16])
+    fn user32_get_dlg_item_text_w(hwnd: u64, id: i32, max_units: u64) -> Vec<u16>
+    fn user32_create_modeless_dialog_bytes(
+        instance: u64,
+        template: [u8],
+        owner: u64,
+        proc_va: u64,
+        init_param: i64,
+    ) -> CreatedDialog
+    fn user32_create_modeless_dialog_va(
+        instance: u64,
+        template_va: u64,
+        template_size: u64,
+        owner: u64,
+        proc_va: u64,
+        init_param: i64,
+    ) -> CreatedDialog
+    fn user32_set_dialog_cleanup(hwnd: u64) -> bool
+
+    // GDI32 font / bitmap / text output
+    fn gdi_get_current_object(hdc: u64, obj_type: u32) -> u64
+    fn gdi_get_text_metrics(hdc: u64) -> Option<TextMetricInfo>
+    fn gdi_get_glyph_indices(hdc: u64, chars: [u16], flags: u32) -> Option<Vec<u16>>
+    fn gdi_get_char_abc_widths_i(hdc: u64, glyphs: [u16]) -> Option<Vec<Abc>>
+    fn gdi_get_font_data(hdc: u64, table_tag: u32, offset: u32, size: u32) -> Option<Vec<u8>>
+    fn gdi_get_font_data_size(hdc: u64, table_tag: u32) -> u32
+    fn gdi_create_dibitmap(hdc: u64, dib: [u8], bits_off: u64) -> u64
+    fn gdi_add_font_mem_resource_ex(data: [u8]) -> u64
+    fn gdi_remove_font_mem_resource_ex(handle: u64) -> bool
+    fn gdi_ext_text_out_w(
+        hdc: u64,
+        x: i32,
+        y: i32,
+        options: u32,
+        clip_rect_va: u64,
+        glyphs: [u16],
+        dx: [i32],
+    ) -> bool
+
+    // RichEdit & Uniscribe interop with `win32_media_extra` / runner
+    fn riched20_ensure_class(name: str, unicode: bool) -> u16
+    fn usp_ssa_info(ssa: u64) -> Option<UspSsaInfo>
+}
+
+/// Default fail-closed `Win32T3TextUi1Host` implementation (zero host I/O).
+pub layer Win32T3TextUi1Host.Unavailable: Win32T3TextUi1Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn accessible_host_end(_addr: u64, _write: bool) -> Option<u64> { .None }
+    fn process_heap_alloc_zero(_bytes: u64) -> u64 { 0u64 }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+    fn global_is_handle(_handle: u64) -> bool { false }
+    fn global_lock(_handle: u64) -> u64 { 0u64 }
+    fn global_unlock(_handle: u64) {}
+    fn global_size(_handle: u64) -> u64 { 0u64 }
+    fn kernel32_create_event_w(_manual_reset: bool, _initial_state: bool) -> u64 { 0u64 }
+    fn kernel32_set_event(_handle: u64) -> bool { false }
+    fn kernel32_wait_for_single_object(_handle: u64, _timeout_ms: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn kernel32_close_handle(_handle: u64) -> bool { false }
+
+    fn has_loader() -> bool { false }
+    fn module_get_handle(_name: str) -> u64 { 0u64 }
+    fn module_find_resource_w(_hmod: u64, _name_or_id: u64, _res_type: u64) -> u64 { 0u64 }
+    fn module_find_resource_a(_hmod: u64, _name_or_id: u64, _res_type: u64) -> u64 { 0u64 }
+    fn module_load_resource(_hmod: u64, _hres: u64) -> u64 { 0u64 }
+    fn module_sizeof_resource(_hmod: u64, _hres: u64) -> u32 { 0u32 }
+    fn module_lock_resource(_hmem: u64) -> u64 { 0u64 }
+
+    fn can_invoke_guest_hooks() -> bool { false }
+    fn call_guest8(
+        _target: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+        _a3: u64,
+        _a4: u64,
+        _a5: u64,
+        _a6: u64,
+        _a7: u64,
+    ) -> Option<u64> { .None }
+    fn com_add_ref(_obj: u64) -> u32 { 0u32 }
+    fn com_release(_obj: u64) -> u32 { 0u32 }
+    fn com_query_interface(_obj: u64, _iid: Guid16) -> Option<u64> { .None }
+    fn com_call_slot(_obj: u64, _slot: u32, _args: [u64]) -> Option<u64> { .None }
+
+    fn advapi32_reg_enum_dwords(_root: u64, _subkey: str) -> Option<Vec<RegDwordEntry>> { .None }
+    fn advapi32_reg_set_dword(_root: u64, _subkey: str, _value_name: str, _value: u32) -> bool { false }
+    fn advapi32_register_service_ctrl_handler_ex_w(
+        _service_name: str,
+        _handler_va: u64,
+        _context: u64,
+    ) -> u64 { 0u64 }
+    fn advapi32_set_service_status(_service_handle: u64, _status: ServiceStatus) -> bool { false }
+
+    fn multi_byte_to_wide_char(
+        _codepage: u32,
+        _flags: u32,
+        _src_va: u64,
+        _src_len: i32,
+        _dst_va: u64,
+        _dst_len: i32,
+    ) -> i32 { 0i32 }
+
+    fn set_commdlg_extended_error(_code: u32) {}
+    fn user32_def_window_proc_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn user32_register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn user32_get_class_wndproc(_name: str) -> u64 { 0u64 }
+    fn user32_is_window(_hwnd: u64) -> bool { false }
+    fn user32_get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn user32_get_dlg_item(_parent: u64, _id: i32) -> u64 { 0u64 }
+    fn user32_get_prop_atom(_hwnd: u64, _atom: u16) -> u64 { 0u64 }
+    fn user32_get_window_long_w(_hwnd: u64, _index: i32) -> i32 { 0i32 }
+    fn user32_get_window_rect(_hwnd: u64) -> Option<Rect> { .None }
+    fn user32_map_rect_to_client(_parent: u64, rect: Rect) -> Rect { rect }
+    fn user32_get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn user32_release_dc(_hwnd: u64, _hdc: u64) {}
+    fn user32_draw_focus_rect(_hdc: u64, _rect: Rect) {}
+    fn user32_send_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn user32_send_dlg_item_message_w(
+        _parent: u64,
+        _id: i32,
+        _msg: u32,
+        _wp: u64,
+        _lp: i64,
+    ) -> i64 { 0i64 }
+    fn user32_call_window_proc_w(_proc_va: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn user32_dispatch_wndproc(_proc_va: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn user32_valid_dialog_proc(_proc_va: u64) -> bool { false }
+    fn user32_enable_window(_hwnd: u64, _enable: bool) {}
+    fn user32_show_window(_hwnd: u64, _cmd: i32) {}
+    fn user32_update_window(_hwnd: u64) {}
+    fn user32_destroy_window(_hwnd: u64) {}
+    fn user32_check_dlg_button(_hwnd: u64, _id: i32, _check: u32) {}
+    fn user32_is_dlg_button_checked(_hwnd: u64, _id: i32) -> u32 { 0u32 }
+    fn user32_set_dlg_item_text_w(_hwnd: u64, _id: i32, _text: [u16]) {}
+    fn user32_get_dlg_item_text_w(_hwnd: u64, _id: i32, _max_units: u64) -> Vec<u16> { Vec.new() }
+    fn user32_create_modeless_dialog_bytes(
+        _instance: u64,
+        _template: [u8],
+        _owner: u64,
+        _proc_va: u64,
+        _init_param: i64,
+    ) -> CreatedDialog { CreatedDialog {} }
+    fn user32_create_modeless_dialog_va(
+        _instance: u64,
+        _template_va: u64,
+        _template_size: u64,
+        _owner: u64,
+        _proc_va: u64,
+        _init_param: i64,
+    ) -> CreatedDialog { CreatedDialog {} }
+    fn user32_set_dialog_cleanup(_hwnd: u64) -> bool { false }
+
+    fn gdi_get_current_object(_hdc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn gdi_get_text_metrics(_hdc: u64) -> Option<TextMetricInfo> { .None }
+    fn gdi_get_glyph_indices(_hdc: u64, _chars: [u16], _flags: u32) -> Option<Vec<u16>> { .None }
+    fn gdi_get_char_abc_widths_i(_hdc: u64, _glyphs: [u16]) -> Option<Vec<Abc>> { .None }
+    fn gdi_get_font_data(_hdc: u64, _table_tag: u32, _offset: u32, _size: u32) -> Option<Vec<u8>> { .None }
+    fn gdi_get_font_data_size(_hdc: u64, _table_tag: u32) -> u32 { std.u32.MAX }
+    fn gdi_create_dibitmap(_hdc: u64, _dib: [u8], _bits_off: u64) -> u64 { 0u64 }
+    fn gdi_add_font_mem_resource_ex(_data: [u8]) -> u64 { 0u64 }
+    fn gdi_remove_font_mem_resource_ex(_handle: u64) -> bool { false }
+    fn gdi_ext_text_out_w(
+        _hdc: u64,
+        _x: i32,
+        _y: i32,
+        _options: u32,
+        _clip_rect_va: u64,
+        _glyphs: [u16],
+        _dx: [i32],
+    ) -> bool { false }
+
+    fn riched20_ensure_class(_name: str, _unicode: bool) -> u16 { 0u16 }
+    fn usp_ssa_info(_ssa: u64) -> Option<UspSsaInfo> { .None }
+}

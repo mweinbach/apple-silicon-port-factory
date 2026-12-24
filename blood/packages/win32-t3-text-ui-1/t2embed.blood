@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/t2embed.rs (ported from Wine 11.23
+// dlls/t2embed/ and include/t2embapi.h). Copyright the Wine project authors.
+
+/// `t2embed.dll` (`25` exports: `14` base + `11` stdcall-decorated `@N`
+/// aliases): Embedded OpenType / TrueType font embedding API.
+namespace win32_t3_text_ui_1
+
+pub const T2_E_NONE: i32 = 0x0000i32
+pub const T2_E_API_NOTIMPL: i32 = 0x0001i32
+pub const T2_E_CHARCODECOUNTINVALID: i32 = 0x0002i32
+pub const T2_E_HDCINVALID: i32 = 0x0006i32
+pub const T2_E_FONTREFERENCEINVALID: i32 = 0x0008i32
+pub const T2_E_NOTATRUETYPEFONT: i32 = 0x000Ai32
+pub const T2_E_ERRORACCESSINGFONTDATA: i32 = 0x000Ci32
+pub const T2_E_ERRORACCESSINGFACENAME: i32 = 0x000Di32
+pub const T2_E_STREAMREADERROR: i32 = 0x0101i32
+pub const T2_E_FACENAMEINVALID: i32 = 0x0113i32
+pub const T2_E_PERMISSIONSINVALID: i32 = 0x0117i32
+pub const T2_E_PBENABLEDINVALID: i32 = 0x0118i32
+
+pub const EMBED_PREVIEWPRINT: u32 = 1u32
+pub const EMBED_EDITABLE: u32 = 2u32
+pub const EMBED_INSTALLABLE: u32 = 3u32
+pub const EMBED_NOEMBEDDING: u32 = 4u32
+
+priv const LICENSE_NOEMBEDDING: u32 = 0x0002u32
+priv const LICENSE_PREVIEWPRINT: u32 = 0x0004u32
+priv const LICENSE_EDITABLE: u32 = 0x0008u32
+
+priv const TMPF_TRUETYPE: u8 = 0x04u8
+priv const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+priv const T2EMBED_REG_SUBKEY: str = "Software\\Microsoft\\Shared Tools\\t2embed"
+priv const MAX_FONT_STREAM_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const EOT_MAGIC: u16 = 0x504Cu16
+priv const STREAM_CHUNK_BYTES: u64 = 4096u64
+
+priv struct EmbeddedFont {
+    gdi_handle: u64
+    win_family_name: str
+    mac_family_name: str
+    raw_bytes: Vec<u8>
+}
+
+priv fn priv_status_from_fs_type(fs_type: u32) -> u32 {
+    let masked = fs_type & 0x0Fu32
+    if masked == 0u32 {
+        EMBED_INSTALLABLE
+    } else if (masked & LICENSE_EDITABLE) != 0u32 {
+        EMBED_EDITABLE
+    } else if (masked & LICENSE_PREVIEWPRINT) != 0u32 {
+        EMBED_PREVIEWPRINT
+    } else if (masked & LICENSE_NOEMBEDDING) != 0u32 {
+        EMBED_NOEMBEDDING
+    } else {
+        EMBED_INSTALLABLE
+    }
+}
+
+priv fn parse_eot_or_ttf(data: [u8]) -> (u64, u32) {
+    if data.len() >= 82u64 && le_u16(data, 34u64) == EOT_MAGIC {
+        let font_data_size = le_u32(data, 4u64).to_u64()
+        let fs_type = le_u16(data, 32u64).to_u32()
+        if font_data_size > 0u64 && font_data_size <= data.len() {
+            return (data.len() - font_data_size, fs_type)
+        }
+        return (0u64, fs_type)
+    }
+    (0u64, 0u32)
+}
+
+priv fn read_embedded_stream(
+    mut st: Win32T3TextUi1State,
+    read_fn: u64,
+    read_ctx: u64,
+) -> (Option<Vec<u8>>, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if read_fn == 0u64 { return (.None, T2_E_STREAMREADERROR) }
+    let chunk_va = heap_alloc_zero(mut st, STREAM_CHUNK_BYTES)
+    if chunk_va == 0u64 { return (.None, T2_E_ERRORACCESSINGFONTDATA) }
+    let data: Vec<u8> = Vec.new()
+    while data.len() < MAX_FONT_STREAM_BYTES {
+        let remain = min_u64(MAX_FONT_STREAM_BYTES - data.len(), STREAM_CHUNK_BYTES)
+        let .Some(ret) = Win32T3TextUi1Host.call_guest8(
+            read_fn, read_ctx, chunk_va, remain, 0u64, 0u64, 0u64, 0u64, 0u64,
+        ) else {
+            heap_free(mut st, chunk_va)
+            return (.None, T2_E_STREAMREADERROR)
+        }
+        let got = low_u32(ret).to_u64()
+        if got == 0u64 { break }
+        let n = min_u64(got, remain)
+        let .Some(bytes) = guest_read_bytes(chunk_va, n) else {
+            heap_free(mut st, chunk_va)
+            return (.None, T2_E_STREAMREADERROR)
+        }
+        for i in 0u64..bytes.len() {
+            data.push(bytes[i])
+        }
+        if n < remain { break }
+    }
+    heap_free(mut st, chunk_va)
+    if data.is_empty() {
+        return (.None, T2_E_ERRORACCESSINGFONTDATA)
+    }
+    (.Some(move data), T2_E_NONE)
+}
+
+priv fn tt_load_embedded_font(
+    mut st: Win32T3TextUi1State,
+    ph_font_ref: u64,
+    pul_priv_status: u64,
+    pul_status: u64,
+    lpfn_read: u64,
+    lpv_read: u64,
+    sz_win_name: u64,
+    sz_mac_name: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if ph_font_ref == 0u64 { return T2_E_FONTREFERENCEINVALID }
+    let _ = guest_wr_u64(ph_font_ref, 0u64)
+    if lpfn_read == 0u64 { return T2_E_STREAMREADERROR }
+    let (raw_opt, err) = read_embedded_stream(mut st, lpfn_read, lpv_read)
+    let .Some(raw) = raw_opt else { return err }
+    let (start_off, fs_type) = parse_eot_or_ttf(raw.view_of())
+    let priv_status = priv_status_from_fs_type(fs_type)
+    if pul_priv_status != 0u64 { let _ = guest_wr_u32(pul_priv_status, priv_status) }
+    if pul_status != 0u64 { let _ = guest_wr_u32(pul_status, 0u32) }
+    let gdi_handle = if start_off == 0u64 {
+        Win32T3TextUi1Host.gdi_add_font_mem_resource_ex(raw.view_of())
+    } else {
+        let payload = raw.slice(start_off, raw.len())
+        Win32T3TextUi1Host.gdi_add_font_mem_resource_ex(payload.view_of())
+    }
+    if gdi_handle == 0u64 { return T2_E_ERRORACCESSINGFONTDATA }
+    let win_name = match guest_read_wstr_opt(sz_win_name) {
+        .Some(s) if !s.is_empty() => move s
+        _ => "EmbeddedFont"
+    }
+    let mac_name = match guest_read_ansi_opt(sz_mac_name) {
+        .Some(s) if !s.is_empty() => move s
+        _ => win_name.clone()
+    }
+    let .Some(h) = alloc_t2_handle(mut st) else {
+        let _ = Win32T3TextUi1Host.gdi_remove_font_mem_resource_ex(gdi_handle)
+        return T2_E_ERRORACCESSINGFONTDATA
+    }
+    st.t2_fonts.insert(h, EmbeddedFont {
+        gdi_handle
+        win_family_name: move win_name
+        mac_family_name: move mac_name
+        raw_bytes: move raw
+    })
+    let _ = guest_wr_u64(ph_font_ref, h)
+    T2_E_NONE
+}
+
+priv fn tt_delete_embedded_font(
+    mut st: Win32T3TextUi1State,
+    h_font_ref: u64,
+    pul_status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if pul_status != 0u64 { let _ = guest_wr_u32(pul_status, 0u32) }
+    if h_font_ref == 0u64 { return T2_E_FONTREFERENCEINVALID }
+    let .Some(entry) = st.t2_fonts.remove(h_font_ref) else { return T2_E_FONTREFERENCEINVALID }
+    let _ = entry.raw_bytes.len()
+    let _ = Win32T3TextUi1Host.gdi_remove_font_mem_resource_ex(entry.gdi_handle)
+    T2_E_NONE
+}
+
+priv fn tt_get_new_font_name(
+    st: Win32T3TextUi1State,
+    ph_font_ref: u64,
+    sz_win_name: u64,
+    cch_max_win: i32,
+    sz_mac_name: u64,
+    cch_max_mac: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph_font_ref == 0u64 { return T2_E_FONTREFERENCEINVALID }
+    let .Some(h) = guest_rd_u64(ph_font_ref) else { return T2_E_FONTREFERENCEINVALID }
+    let .Some(entry) = st.t2_fonts.get_view(h) else { return T2_E_FONTREFERENCEINVALID }
+    let win_name = entry.win_family_name.clone()
+    let mac_name = entry.mac_family_name.clone()
+    if sz_win_name != 0u64 && cch_max_win > 0i32 {
+        let cap = cch_max_win.to_u64()
+        let units = str_to_utf16_units(win_name)
+        let n = min_u64(units.len(), cap - 1u64)
+        for i in 0u64..n {
+            let _ = guest_wr_u16(sz_win_name + i * 2u64, units[i])
+        }
+        let _ = guest_wr_u16(sz_win_name + n * 2u64, 0u16)
+    }
+    if sz_mac_name != 0u64 && cch_max_mac > 0i32 {
+        let cap = cch_max_mac.to_u64()
+        let n = min_u64(mac_name.len(), cap - 1u64)
+        for i in 0u64..n {
+            let _ = guest_wr_u8(sz_mac_name + i, mac_name.byte(i))
+        }
+        let _ = guest_wr_u8(sz_mac_name + n, 0u8)
+    }
+    T2_E_NONE
+}
+
+priv fn tt_get_embedded_font_info(
+    mut st: Win32T3TextUi1State,
+    pul_priv_status: u64,
+    pul_status: u64,
+    lpfn_read: u64,
+    lpv_read: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if lpfn_read == 0u64 { return T2_E_STREAMREADERROR }
+    let (raw_opt, err) = read_embedded_stream(mut st, lpfn_read, lpv_read)
+    let .Some(raw) = raw_opt else { return err }
+    let (_, fs_type) = parse_eot_or_ttf(raw.view_of())
+    if pul_priv_status != 0u64 { let _ = guest_wr_u32(pul_priv_status, priv_status_from_fs_type(fs_type)) }
+    if pul_status != 0u64 { let _ = guest_wr_u32(pul_status, 0u32) }
+    T2_E_NONE
+}
+
+priv fn tt_get_embedding_type(
+    hdc: u64,
+    status: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if hdc == 0u64 { return T2_E_HDCINVALID }
+    let .Some(tm) = Win32T3TextUi1Host.gdi_get_text_metrics(hdc) else {
+        return T2_E_NOTATRUETYPEFONT
+    }
+    if (tm.pitch_and_family & TMPF_TRUETYPE) == 0u8 {
+        return T2_E_NOTATRUETYPEFONT
+    }
+    if status == 0u64 { return T2_E_PERMISSIONSINVALID }
+    let _ = guest_wr_u32(status, EMBED_INSTALLABLE)
+    T2_E_NONE
+}
+
+priv fn tt_is_embedding_enabled_for_str(
+    face_str: str,
+    enabled: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if enabled == 0u64 { return T2_E_PBENABLEDINVALID }
+    let _ = guest_wr_i32(enabled, WIN32_TRUE)
+    let .Some(entries) = Win32T3TextUi1Host.advapi32_reg_enum_dwords(HKEY_LOCAL_MACHINE, T2EMBED_REG_SUBKEY) else {
+        return T2_E_NONE
+    }
+    for i in 0u64..entries.len() {
+        if win32_rt_base.ascii_eq_ignore_case(entries[i].name, face_str) {
+            let _ = guest_wr_i32(enabled, bool_to_win32(entries[i].value != 0u32))
+            break
+        }
+    }
+    T2_E_NONE
+}
+
+priv fn tt_is_embedding_enabled_for_facename(
+    facename: u64,
+    enabled: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if facename == 0u64 { return T2_E_FACENAMEINVALID }
+    if enabled == 0u64 { return T2_E_PBENABLEDINVALID }
+    let .Some(face_str) = guest_read_ansi_opt(facename) else { return T2_E_FACENAMEINVALID }
+    tt_is_embedding_enabled_for_str(face_str, enabled)
+}
+
+priv fn tt_enable_embedding_for_facename(
+    facename: u64,
+    b_enable: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if facename == 0u64 { return T2_E_FACENAMEINVALID }
+    let .Some(face_str) = guest_read_ansi_opt(facename) else { return T2_E_FACENAMEINVALID }
+    let val = if b_enable != WIN32_FALSE { 1u32 } else { 0u32 }
+    if Win32T3TextUi1Host.advapi32_reg_set_dword(HKEY_LOCAL_MACHINE, T2EMBED_REG_SUBKEY, face_str, val) {
+        T2_E_NONE
+    } else {
+        T2_E_ERRORACCESSINGFACENAME
+    }
+}
+
+priv fn tt_is_embedding_enabled(
+    hdc: u64,
+    enabled: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if hdc == 0u64 { return T2_E_HDCINVALID }
+    if Win32T3TextUi1Host.gdi_get_text_metrics(hdc).is_none() {
+        return T2_E_ERRORACCESSINGFACENAME
+    }
+    if enabled == 0u64 { return T2_E_PBENABLEDINVALID }
+    tt_is_embedding_enabled_for_str("Arial", enabled)
+}
+
+priv fn tt_char_to_unicode(
+    hdc: u64,
+    puc_char_codes: u64,
+    ul_char_code_size: u32,
+    pus_short_codes: u64,
+    ul_short_code_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if hdc == 0u64 { return T2_E_HDCINVALID }
+    if puc_char_codes == 0u64 || pus_short_codes == 0u64 || ul_char_code_size == 0u32 {
+        return T2_E_CHARCODECOUNTINVALID
+    }
+    if Win32T3TextUi1Host.gdi_get_text_metrics(hdc).is_none() {
+        return T2_E_HDCINVALID
+    }
+    let written = Win32T3TextUi1Host.multi_byte_to_wide_char(
+        0u32,
+        0u32,
+        puc_char_codes,
+        ul_char_code_size.cast_signed(),
+        pus_short_codes,
+        ul_short_code_size.cast_signed(),
+    )
+    if written <= 0i32 { T2_E_CHARCODECOUNTINVALID } else { T2_E_NONE }
+}
+
+priv fn tt_embed_notimpl(hdc: u64) -> i32 {
+    if hdc == 0u64 { T2_E_HDCINVALID } else { T2_E_API_NOTIMPL }
+}
+
+priv fn tt_embed_from_file_notimpl(hdc: u64, path_va: u64) -> i32 {
+    if hdc == 0u64 { return T2_E_HDCINVALID }
+    if path_va == 0u64 { return T2_E_FACENAMEINVALID }
+    T2_E_API_NOTIMPL
+}
+
+priv fn dispatch_t2embed(
+    mut st: Win32T3TextUi1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    match id {
+        201u32 | 215u32 => .Some(i32_to_rax(tt_char_to_unicode(
+            a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64),
+        )))
+        202u32 | 216u32 => .Some(i32_to_rax(tt_delete_embedded_font(mut st, a.rcx, a.r8)))
+        203u32 | 204u32 | 213u32 | 214u32 | 217u32 | 225u32 => .Some(i32_to_rax(tt_embed_notimpl(a.rcx)))
+        205u32 | 218u32 => .Some(i32_to_rax(tt_embed_from_file_notimpl(a.rcx, a.rdx)))
+        206u32 | 219u32 => .Some(i32_to_rax(tt_enable_embedding_for_facename(a.rcx, a.i32(1u64))))
+        207u32 | 220u32 => .Some(i32_to_rax(tt_get_embedded_font_info(
+            mut st, a.rdx, a.r9, a.arg(4u64), a.arg(5u64),
+        )))
+        208u32 | 221u32 => .Some(i32_to_rax(tt_get_embedding_type(a.rcx, a.rdx)))
+        209u32 => .Some(i32_to_rax(tt_get_new_font_name(
+            st, a.rcx, a.rdx, a.i32(2u64), a.r9, a.i32(4u64),
+        )))
+        210u32 | 222u32 => .Some(i32_to_rax(tt_is_embedding_enabled(a.rcx, a.rdx)))
+        211u32 | 223u32 => .Some(i32_to_rax(tt_is_embedding_enabled_for_facename(a.rcx, a.rdx)))
+        212u32 | 224u32 => .Some(i32_to_rax(tt_load_embedded_font(
+            mut st, a.rcx, a.r8, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
+        )))
+        _ => .None
+    }
+}
