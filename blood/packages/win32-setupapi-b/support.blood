@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/{setup150,dev110,support}.rs
+// and support/helpers.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/{misc.c,tests/misc.c},
+// Copyright 2005 Eric Kohl and 2007 Hans Leidekker; ReactOS
+// dll/win32/setupapi/{misc.c,install.c} and sdk/include/psdk/setupapi.h;
+// and Windows SetupAPI / SPINF contracts (see THIRD_PARTY_NOTICES.md).
+
+/// SetupAPI SCM lock (`AcquireSCMLock`), INF exclusion (`ShouldDeviceBeExcluded`),
+/// process global flags, privilege queries, delayed move, activity/error log,
+/// GUID string utilities, path concatenation, file title, timestamps, window
+/// centering, PE version extraction, directory creation, and `GroupOrderList`
+/// tag updates (`25` exports).
+namespace win32_setupapi_b
+
+priv const LOCK_RETRY_DELAY_MS: u32 = 500u32
+priv const SPSVCINST_TAGTOFRONT: u32 = 1u32
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
+
+// ---------------------------------------------------------------------------
+// setup150.rs: AcquireSCMLock (1 export)
+// ---------------------------------------------------------------------------
+
+pub fn op_acquire_scm_lock(scm_handle: u64, scm_lock: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(scm_lock, 8u64, true) || !guest_wr_u64(scm_lock, 0u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let retries: u32 = 5u32
+    loop {
+        match SetupApiBHost.lock_service_database(scm_handle) {
+            .Ok(lock) => {
+                if lock != 0u64 {
+                    if !accessible(scm_lock, 8u64, true) || !guest_wr_u64(scm_lock, lock) {
+                        let _ = SetupApiBHost.unlock_service_database(lock)
+                        return ERROR_INVALID_PARAMETER
+                    }
+                    return ERROR_SUCCESS
+                }
+                let err = last_error()
+                return if err == 0u32 { ERROR_INVALID_PARAMETER } else { err }
+            }
+            .Err(err) => {
+                if retries == 0u32 || err != ERROR_SERVICE_DATABASE_LOCKED {
+                    return if err == 0u32 { ERROR_INVALID_PARAMETER } else { err }
+                }
+                retries -= 1u32
+                SetupApiBHost.sleep_ms(LOCK_RETRY_DELAY_MS)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dev110.rs: ShouldDeviceBeExcluded (1 export)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum ExcludeScan {
+    Matched(bool)
+    NotMatched
+    InvalidDeviceId
+}
+
+priv fn scan_control_flags(
+    rows: [InfRow],
+    device_id: u64,
+    cached_state_in: i32,
+    move cached_id_in: Vec<u16>,
+    k0: str,
+    k1: str,
+    k2: str,
+) -> (ExcludeScan, i32, Vec<u16>) needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let cached_state = cached_state_in
+    let cached_id = move cached_id_in
+    for r in 0u64..rows.len() {
+        let row = rows[r]
+        if row.key.is_empty() { continue }
+        let arch = if ascii_eq_ignore_case(row.key, k0) || ascii_eq_ignore_case(row.key, k1) {
+            false
+        } else if ascii_eq_ignore_case(row.key, k2) {
+            true
+        } else {
+            continue
+        }
+        for fi in 0u64..row.fields.len() {
+            let field = row.fields[fi]
+            if field == "*" {
+                return (.Matched(arch), cached_state, move cached_id)
+            }
+            if cached_state == 0i32 {
+                if device_id == 0u64 {
+                    cached_state = 1i32
+                } else {
+                    match guest_rd_wstr_units(device_id, 4096u64) {
+                        .Some(u) => {
+                            cached_id = move u
+                            cached_state = 2i32
+                        }
+                        .None => { cached_state = 1i32 }
+                    }
+                }
+            }
+            if cached_state != 2i32 {
+                return (.InvalidDeviceId, cached_state, move cached_id)
+            }
+            let fu = win32_rt_base.utf8_to_utf16_units(field)
+            if fu.len() == cached_id.len() {
+                let eq = for j in 0u64..fu.len() {
+                    if SetupApiBHost.downcase_unicode_char(fu[j])
+                        != SetupApiBHost.downcase_unicode_char(cached_id[j])
+                    {
+                        break false
+                    }
+                } else { true }
+                if eq {
+                    return (.Matched(arch), cached_state, move cached_id)
+                }
+            }
+        }
+    }
+    (.NotMatched, cached_state, move cached_id)
+}
+
+pub fn op_should_device_be_excluded(device_id: u64, inf_handle: u64, arch_only: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if inf_handle == 0u64 || inf_handle == INVALID_HANDLE_VALUE {
+        return WIN32_FALSE
+    }
+    let .Some(rows) = SetupApiBHost.inf_get_section_rows(inf_handle, "ControlFlags") else {
+        return WIN32_FALSE
+    }
+    let c_state: i32 = 0i32
+    let c_id: Vec<u16> = []
+    let (s1, cs1, ci1) = scan_control_flags(
+        rows.view_of(),
+        device_id,
+        c_state,
+        move c_id,
+        "ExcludeFromSelect",
+        "ExcludeFromSelect.NT",
+        "ExcludeFromSelect.NTamd64",
+    )
+    let matched: Option<bool> = match s1 {
+        .Matched(a) => .Some(a)
+        .InvalidDeviceId => return WIN32_FALSE
+        .NotMatched => {
+            let cs_in = cs1
+            let (s2, _, _) = scan_control_flags(
+                rows.view_of(),
+                device_id,
+                cs_in,
+                move ci1,
+                "AlwaysExcludeFromSelect",
+                "AlwaysExcludeFromSelect.NT",
+                "AlwaysExcludeFromSelect.NTamd64",
+            )
+            match s2 {
+                .Matched(a) => .Some(a)
+                _ => .None
+            }
+        }
+    }
+    let .Some(arch_specific) = matched else { return WIN32_FALSE }
+    if arch_only != 0u64 {
+        if !accessible(arch_only, 4u64, true) { return WIN32_FALSE }
+        let _ = guest_wr_u32(arch_only, if arch_specific { 1u32 } else { 0u32 })
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// support.rs: flags, assert, admin/privilege, delayed move, logs (12 exports)
+// ---------------------------------------------------------------------------
+
+pub fn op_get_global_flags(st: SetupApiBState) -> u32 { st.global_flags }
+pub fn op_set_global_flags(mut st: SetupApiBState, flags: u32) { st.global_flags = flags }
+pub fn op_assert_fail(_file: u64, _line: u32, _msg: u64) {}
+
+pub fn op_is_user_admin() -> i32 needs { SetupApiBHost } {
+    if SetupApiBHost.is_user_admin() { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn sup_has_privilege(name: str) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    match SetupApiBHost.has_privilege(name) {
+        .Ok(yes) => if yes { WIN32_TRUE } else { WIN32_FALSE }
+        .Err(code) => {
+            set_err(code)
+            WIN32_FALSE
+        }
+    }
+}
+
+pub fn op_does_user_have_privilege(name_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let .Ok(.Some(name)) = guest_opt_text(name_va, true) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    sup_has_privilege(name)
+}
+
+pub fn op_enable_privilege(name_va: u64, enable: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let .Ok(.Some(name)) = guest_opt_text(name_va, true) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match SetupApiBHost.enable_privilege(name, enable != 0i32) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => {
+            set_err(code)
+            WIN32_FALSE
+        }
+    }
+}
+
+pub fn op_delayed_move(source_va: u64, target_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let .Ok(.Some(from)) = guest_opt_text(source_va, true) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Ok(to) = guest_opt_text(target_va, true) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    match SetupApiBHost.fs_move_file_delayed(from, to) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => {
+            set_err(code)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn sup_log_path(leaf: str) -> str needs { SetupApiBHost } {
+    "${SetupApiBHost.windows_dir()}\\${leaf}"
+}
+
+pub fn op_setup_open_log(mut st: SetupApiBState, _reserved: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if st.log_open {
+        return WIN32_TRUE
+    }
+    let prior = last_error()
+    let act = SetupApiBHost.fs_append_file(sup_log_path("setupact.log"), [])
+    if act is .Err(code) {
+        set_err(code)
+        return WIN32_FALSE
+    }
+    let err = SetupApiBHost.fs_append_file(sup_log_path("setuperr.log"), [])
+    if err is .Err(code) {
+        set_err(code)
+        return WIN32_FALSE
+    }
+    st.log_open = true
+    set_err(prior)
+    WIN32_TRUE
+}
+
+pub fn op_setup_close_log(mut st: SetupApiBState) {
+    st.log_open = false
+}
+
+pub fn op_setup_log_error(st: SetupApiBState, msg_va: u64, severity: u32, wide: bool) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !st.log_open {
+        set_err(ERROR_FILE_INVALID)
+        return WIN32_FALSE
+    }
+    let .Ok(opt_msg) = guest_opt_text(msg_va, wide) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let text = opt_msg ?? "(null)"
+    let bytes = std.bytes.of_str(text)
+    let prev = last_error()
+    if SetupApiBHost.fs_append_file(sup_log_path("setupact.log"), bytes) is .Err(code) {
+        set_err(code)
+        return WIN32_FALSE
+    }
+    if severity >= 4u32 {
+        set_err(prev)
+        return WIN32_FALSE
+    }
+    if severity == 0u32 {
+        return WIN32_TRUE
+    }
+    let bytes2 = std.bytes.of_str(text)
+    match SetupApiBHost.fs_append_file(sup_log_path("setuperr.log"), bytes2) {
+        .Ok(_) => WIN32_TRUE
+        .Err(code) => {
+            set_err(code)
+            WIN32_FALSE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// support/helpers.rs: GUID, path, window, version, group order (11 exports)
+// ---------------------------------------------------------------------------
+
+pub fn op_guid_from_string(src: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if src == 0u64 || out == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let units: Vec<u16> = Vec.with_capacity(38u64)
+    for i in 0u64..39u64 {
+        let .Some(u) = guest_rd_u16(src + i * 2u64) else { return RPC_S_INVALID_STRING_UUID }
+        if u == 0u16 {
+            if i != 38u64 { return RPC_S_INVALID_STRING_UUID }
+            break
+        }
+        if i == 38u64 {
+            return RPC_S_INVALID_STRING_UUID
+        }
+        units.push(u)
+    }
+    let .Some(g) = parse_braced_guid_u16(units.view_of()) else { return RPC_S_INVALID_STRING_UUID }
+    let _ = guest_wr_guid(out, g)
+    ERROR_SUCCESS
+}
+
+pub fn op_string_from_guid(guid_va: u64, out: u64, out_len: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if guid_va == 0u64 || out == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    if out_len < 39u32 {
+        return ERROR_INSUFFICIENT_BUFFER
+    }
+    let b: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(guid_va, mut b) { return ERROR_INVALID_PARAMETER }
+    let g = port_bytes.Guid.from_le_bytes(b)
+    let raw = win32_rt_base.utf8_to_utf16le_z(format_braced_guid_upper(g))
+    let _ = guest_write_exact(out, raw.view_of())
+    ERROR_SUCCESS
+}
+
+pub fn op_is_guid_null(guid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if guid_va == 0u64 { return WIN32_FALSE }
+    let b: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(guid_va, mut b) { return WIN32_FALSE }
+    let g = port_bytes.Guid.from_le_bytes(b)
+    if g == port_bytes.Guid.nil() { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn op_concatenate_paths(target: u64, path: u64, target_buf_size: u32, required: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if target == 0u64 || path == 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let lhs: Vec<u16> = []
+    if target_buf_size > 0u32 {
+        for i in 0u64..target_buf_size.to_u64() {
+            let .Some(u) = guest_rd_u16(target + i * 2u64) else { break }
+            if u == 0u16 { break }
+            lhs.push(u)
+        }
+    }
+    let .Some(rhs_full) = guest_rd_wstr_units(path, MAX_GUEST_STR_LEN) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let joined: Vec<u16> = Vec.with_capacity(lhs.len() + rhs_full.len() + 2u64)
+    if lhs.is_empty() {
+        for i in 0u64..rhs_full.len() { joined.push(rhs_full[i]) }
+    } else if rhs_full.is_empty() {
+        for i in 0u64..lhs.len() { joined.push(lhs[i]) }
+    } else {
+        let lhs_end = lhs.len()
+        while lhs_end > 0u64 && lhs[lhs_end - 1u64] == 0x5Cu16 {
+            lhs_end -= 1u64
+        }
+        let rhs_start: u64 = 0u64
+        while rhs_start < rhs_full.len() && rhs_full[rhs_start] == 0x5Cu16 {
+            rhs_start += 1u64
+        }
+        for i in 0u64..lhs_end { joined.push(lhs[i]) }
+        joined.push(0x5Cu16)
+        for i in rhs_start..rhs_full.len() { joined.push(rhs_full[i]) }
+    }
+    let needed = joined.len() + 1u64
+    if required != 0u64 {
+        let _ = guest_wr_u32(required, needed.to_u32())
+    }
+    if needed > target_buf_size.to_u64() {
+        set_err(ERROR_INSUFFICIENT_BUFFER)
+        return WIN32_FALSE
+    }
+    let raw = u16_to_le_bytes(joined.view_of())
+    if raw.len() > 0u64 {
+        let _ = guest_write_exact(target, raw.view_of())
+    }
+    let _ = guest_wr_u16(target + joined.len() * 2u64, 0u16)
+    WIN32_TRUE
+}
+
+pub fn op_my_get_file_title(file_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if file_path == 0u64 { return 0u64 }
+    let title = file_path
+    let cur = file_path
+    for _ in 0u64..MAX_GUEST_STR_LEN {
+        let .Some(u) = guest_rd_u16(cur) else { break }
+        if u == 0u16 { break }
+        if u == 0x5Cu16 || u == 0x2Fu16 || u == 0x3Au16 {
+            title = cur + 2u64
+        }
+        cur += 2u64
+    }
+    title
+}
+
+pub fn op_get_set_file_timestamp(
+    file_name: u64,
+    create_va: u64,
+    access_va: u64,
+    write_va: u64,
+    set_time: u8,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let .Some(path) = guest_req_text(file_name, true) else { return ERROR_INVALID_PARAMETER }
+    if set_time != 0u8 {
+        let c: Option<u64> = if create_va != 0u64 { guest_rd_u64(create_va) } else { .None }
+        let a: Option<u64> = if access_va != 0u64 { guest_rd_u64(access_va) } else { .None }
+        let w: Option<u64> = if write_va != 0u64 { guest_rd_u64(write_va) } else { .None }
+        match SetupApiBHost.fs_set_file_time(path, c, a, w) {
+            .Ok(_) => ERROR_SUCCESS
+            .Err(code) => code
+        }
+    } else {
+        match SetupApiBHost.fs_get_file_time(path) {
+            .Ok(ft) => {
+                if create_va != 0u64 { let _ = guest_wr_u64(create_va, ft.creation) }
+                if access_va != 0u64 { let _ = guest_wr_u64(access_va, ft.access) }
+                if write_va != 0u64 { let _ = guest_wr_u64(write_va, ft.write) }
+                ERROR_SUCCESS
+            }
+            .Err(code) => code
+        }
+    }
+}
+
+pub fn op_center_window_relative_to_parent(hwnd: u64) needs { SetupApiBHost } {
+    if hwnd == 0u64 { return }
+    let owner = SetupApiBHost.get_window_owner(hwnd)
+    if owner == 0u64 { return }
+    let .Some((ox, oy)) = SetupApiBHost.client_to_screen(owner, 0i32, 0i32) else { return }
+    let .Some((wl, wt, wr, wb)) = SetupApiBHost.get_window_rect(hwnd) else { return }
+    let .Some((ol, ot, or_, ob)) = SetupApiBHost.get_client_rect(owner) else { return }
+    let w = (wr.to_i64() - wl.to_i64()).to_i32()
+    let h = (wb.to_i64() - wt.to_i64()).to_i32()
+    let ow = (or_.to_i64() - ol.to_i64()).to_i32()
+    let oh = (ob.to_i64() - ot.to_i64()).to_i32()
+    let px = ((ow.to_i64() - w.to_i64()) / 2i64 + ox.to_i64()).to_i32()
+    let py = ((oh.to_i64() - h.to_i64()) / 2i64 + oy.to_i64()).to_i32()
+    let _ = SetupApiBHost.move_window(hwnd, px, py, w, h, false)
+}
+
+pub fn op_get_version_info_from_image(
+    file_name: u64,
+    file_version: u64,
+    lang_id: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if file_name == 0u64 || !accessible(file_version, 8u64, true) || !accessible(lang_id, 2u64, true) {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(path) = guest_req_text(file_name, true) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some((ver, lang)) = SetupApiBHost.get_file_version_info(path) else {
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u64(file_version, ver)
+    let _ = guest_wr_u16(lang_id, lang)
+    WIN32_TRUE
+}
+
+pub fn op_make_sure_path_exists(full_filespec: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if full_filespec == 0u64 { return ERROR_INVALID_PARAMETER }
+    let .Some(units) = guest_rd_wstr_units(full_filespec, MAX_GUEST_STR_LEN) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if units.is_empty() { return ERROR_INVALID_PARAMETER }
+    let .Some(raw) = u16_to_str_strict(units.view_of()) else { return ERROR_INVALID_PARAMETER }
+    let norm = normalize_slashes(raw)
+    let .Some(sep) = rfind_byte(norm, '\\') else { return ERROR_SUCCESS }
+    let parent = norm[0u64..sep].clone()
+    if parent.is_empty() || (parent.len() == 2u64 && parent.byte(1u64) == ':') {
+        return ERROR_SUCCESS
+    }
+    let pos: u64 = if parent.len() >= 3u64 && is_ascii_alpha(parent.byte(0u64))
+        && parent.byte(1u64) == ':' && parent.byte(2u64) == '\\'
+    {
+        3u64
+    } else if parent.byte(0u64) == '\\' {
+        1u64
+    } else {
+        0u64
+    }
+    while pos <= parent.len() {
+        let next = parent.len()
+        for k in pos..parent.len() {
+            if parent.byte(k) == '\\' {
+                next = k
+                break
+            }
+        }
+        let prefix = parent[0u64..next].clone()
+        if !prefix.is_empty() && !(prefix.len() == 2u64 && prefix.byte(1u64) == ':') {
+            if SetupApiBHost.fs_create_dir(prefix) is .Err(err) {
+                if err == ERROR_ALREADY_EXISTS {
+                    match SetupApiBHost.fs_get_attrs(prefix) {
+                        .Ok(attrs) => {
+                            if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u32 {
+                                return ERROR_CANNOT_MAKE
+                            }
+                        }
+                        .Err(_) => return ERROR_CANNOT_MAKE
+                    }
+                } else {
+                    return err
+                }
+            }
+        }
+        if next == parent.len() { break }
+        pos = next + 1u64
+    }
+    ERROR_SUCCESS
+}
+
+pub fn op_add_tag_to_group_order_list_entry(
+    group_name_va: u64,
+    tag: u32,
+    flags: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if group_name_va == 0u64 || tag == 0u32 { return ERROR_INVALID_PARAMETER }
+    let .Some(units) = guest_rd_wstr_units(group_name_va, MAX_GUEST_STR_LEN) else {
+        return ERROR_INVALID_PARAMETER
+    }
+    if units.is_empty() { return ERROR_INVALID_PARAMETER }
+    let name = u16_to_str_lossy(units.view_of())
+    let (rc, key, _) = SetupApiBHost.reg_create_key(
+        HKLM,
+        "SYSTEM\\CurrentControlSet\\Control\\GroupOrderList",
+        KEY_QUERY_VALUE | KEY_SET_VALUE,
+    )
+    if rc != ERROR_SUCCESS { return rc }
+    let (qrc, ty, raw) = SetupApiBHost.reg_query_value(key, name)
+    let tags: Vec<u32> = []
+    if qrc == ERROR_SUCCESS {
+        if ty != REG_BINARY || raw.len() < 4u64 || (raw.len() % 4u64) != 0u64 || raw.len() > 65536u64 {
+            let _ = SetupApiBHost.reg_close_key(key)
+            return ERROR_INVALID_DATA
+        }
+        let count = rd_u32_le(raw.view_of(), 0u64).to_u64()
+        let avail = (raw.len() - 4u64) / 4u64
+        let take = if count < avail { count } else { avail }
+        for i in 0u64..take {
+            tags.push(rd_u32_le(raw.view_of(), 4u64 + i * 4u64))
+        }
+    } else if qrc != ERROR_FILE_NOT_FOUND {
+        let _ = SetupApiBHost.reg_close_key(key)
+        return qrc
+    }
+    let updated: Vec<u32> = Vec.with_capacity(tags.len() + 1u64)
+    if (flags & SPSVCINST_TAGTOFRONT) != 0u32 {
+        updated.push(tag)
+        for i in 0u64..tags.len() {
+            if tags[i] != tag { updated.push(tags[i]) }
+        }
+    } else {
+        let found = false
+        for i in 0u64..tags.len() {
+            if tags[i] == tag { found = true }
+            updated.push(tags[i])
+        }
+        if !found { updated.push(tag) }
+    }
+    let out: Vec<u8> = Vec.with_capacity((updated.len() + 1u64) * 4u64)
+    push_u32_le(mut out, updated.len().to_u32())
+    for i in 0u64..updated.len() {
+        push_u32_le(mut out, updated[i])
+    }
+    let src = SetupApiBHost.reg_set_value(key, name, REG_BINARY, out)
+    let _ = SetupApiBHost.reg_close_key(key)
+    src
+}

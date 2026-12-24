@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/cfgmgr/query/software.rs and
+// query/software/input.rs.
+// Adapted from Microsoft Learn SwDeviceCreate / swdevice.h / swdevicedef.h
+// and Wine 12.0-rc2 include/devpropdef.h (Copyright 2010 Maarten Lankhorst
+// for CodeWeavers, 2023 Mohamad Al-Jaf, and 2025 Vibhav Pant).
+
+/// Software devices scoped to the local, in-memory PnP inventory (`9` exports).
+namespace win32_setupapi_b
+
+priv const SW_INFO_SIZE: u64 = 72u64
+
+@derive(Copy)
+priv struct SwSession {
+    inst: u32
+    lifetime: u32
+    closing: bool
+    pinned_mod: u64
+}
+
+priv struct SwUpdate {
+    key: DevPropKey
+    ty: u32
+    data: Vec<u8>
+}
+
+priv struct SwRequest {
+    id: str
+    description: Option<str>
+    software: SoftwareInfo
+    properties: Vec<SwUpdate>
+}
+
+priv fn sw_from_cr(cr: u32) -> u32 {
+    0x8007_0000u32 | op_cm_map_cr_to_win32_err(cr, 31u32)
+}
+
+priv fn sw_read_properties(n: u32, array_va: u64) -> Result<Vec<SwUpdate>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    dq_check_pair(n, array_va, DQ_PROP_SIZE)?
+    let bytes_left: u64 = DQ_MAX_RESULT_BYTES
+    let updates: Vec<SwUpdate> = []
+    let seen: Set<DevPropKey> = Set.new()
+    for i in 0u64..n.to_u64() {
+        let .Some(p) = dq_rd_prop(array_va + i * DQ_PROP_SIZE) else { return .Err(E_INVALIDARG_U32) }
+        let comp = dq_comp_validate(p.comp)?
+        let key = comp.key
+        let len = p.size.to_u64()
+        if comp.store != 0u32
+            || key.pid < 2u32
+            || key.fmtid == port_bytes.Guid.nil()
+            || !seen.insert(key)
+            || len > 65534u64
+            || !accessible(p.data, len, false)
+        {
+            return .Err(E_INVALIDARG_U32)
+        }
+        if len > bytes_left { return .Err(E_OUTOFMEMORY_U32) }
+        bytes_left -= len
+        let data: Vec<u8> = if len == 0u64 {
+            []
+        } else {
+            let .Some(buf) = guest_rd_bytes(p.data, len) else { return .Err(E_INVALIDARG_U32) }
+            move buf
+        }
+        if !prop_valid_value(p.ty, data.view_of()) { return .Err(E_INVALIDARG_U32) }
+        updates.push(SwUpdate { key, ty: p.ty, data: move data })
+    }
+    .Ok(move updates)
+}
+
+priv fn sw_read_opt_wstr(va: u64) -> Result<Option<str>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if va == 0u64 { return .Ok(.None) }
+    match guest_req_text(va, true) {
+        .Some(s) => .Ok(.Some(move s))
+        .None => .Err(E_INVALIDARG_U32)
+    }
+}
+
+priv fn sw_read_id_list(start_va: u64) -> Result<Vec<str>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let out: Vec<str> = []
+    if start_va == 0u64 { return .Ok(move out) }
+    let addr = start_va
+    let remaining: u64 = 32767u64
+    loop {
+        let cap = if remaining < 200u64 { remaining } else { 200u64 }
+        let .Some(units) = guest_rd_wstr_units(addr, cap + 1u64) else { return .Err(E_INVALIDARG_U32) }
+        if units.is_empty() { return .Ok(move out) }
+        let .Some(id) = u16_to_str_strict(units.view_of()) else { return .Err(E_INVALIDARG_U32) }
+        for i in 0u64..id.len() {
+            let b = id.byte(i)
+            if b == ',' || b == '/' || b < 0x21u8 || b > 0x7Eu8 { return .Err(E_INVALIDARG_U32) }
+        }
+        let step_units = units.len() + 1u64
+        if step_units > remaining { return .Err(E_INVALIDARG_U32) }
+        remaining -= step_units
+        let .Ok(next_addr) = (try port_bytes.checked_add_u64(addr, step_units * 2u64)) else {
+            return .Err(E_INVALIDARG_U32)
+        }
+        addr = next_addr
+        out.push(move id)
+    }
+    .Ok(move out)
+}
+
+priv fn sw_capture(
+    bus_va: u64,
+    parent_va: u64,
+    info_va: u64,
+    n: u32,
+    props_va: u64,
+) -> Result<SwRequest, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(info_va, 4u64, false)
+        || (guest_rd_u32(info_va) ?? 0u32).to_u64() != SW_INFO_SIZE
+        || !accessible(info_va, SW_INFO_SIZE, false)
+    {
+        return .Err(E_INVALIDARG_U32)
+    }
+    let id_va = guest_rd_u64(info_va + 8u64) ?? 0u64
+    let hw_va = guest_rd_u64(info_va + 16u64) ?? 0u64
+    let compat_va = guest_rd_u64(info_va + 24u64) ?? 0u64
+    let cont_va = guest_rd_u64(info_va + 32u64) ?? 0u64
+    let caps = guest_rd_u32(info_va + 40u64) ?? 0u32
+    let desc_va = guest_rd_u64(info_va + 48u64) ?? 0u64
+    let loc_va = guest_rd_u64(info_va + 56u64) ?? 0u64
+    let sec_va = guest_rd_u64(info_va + 64u64) ?? 0u64
+    let .Some(bus) = guest_req_text(bus_va, true) else { return .Err(E_INVALIDARG_U32) }
+    let .Some(parent) = guest_req_text(parent_va, true) else { return .Err(E_INVALIDARG_U32) }
+    let .Some(instance) = guest_req_text(id_va, true) else { return .Err(E_INVALIDARG_U32) }
+    if !loc_component(instance) || !loc_component(bus) || parent.is_empty() || (caps & not32(15u32)) != 0u32 {
+        return .Err(E_INVALIDARG_U32)
+    }
+    let id = ascii_upper_str("SWD\\${bus}\\${instance}")
+    if id.len() >= 200u64 { return .Err(E_INVALIDARG_U32) }
+    let hardware = sw_read_id_list(hw_va)?
+    let compatible = sw_read_id_list(compat_va)?
+    if (caps & 8u32) != 0u32 && hardware.is_empty() && compatible.is_empty() {
+        return .Err(E_INVALIDARG_U32)
+    }
+    let container: Option<port_bytes.Guid> = if cont_va == 0u64 {
+        .None
+    } else {
+        let .Some(g) = guest_rd_guid(cont_va) else { return .Err(E_INVALIDARG_U32) }
+        .Some(g)
+    }
+    let description = sw_read_opt_wstr(desc_va)?
+    let location = sw_read_opt_wstr(loc_va)?
+    let properties = sw_read_properties(n, props_va)?
+    if !ascii_eq_ignore_case(parent, ROOT_ID) || sec_va != 0u64 || (caps & 8u32) != 0u32 {
+        return .Err(HR_NOT_SUPPORTED_U32)
+    }
+    let fallbacks: [str; 2] = ["SWD\\GenericRaw", "SWD\\Generic"]
+    for fi in 0u64..2u64 {
+        let fb = fallbacks[fi]
+        let has = false
+        for ci in 0u64..compatible.len() {
+            if ascii_eq_ignore_case(compatible[ci], fb) { has = true }
+        }
+        if !has { compatible.push(fb.clone()) }
+    }
+    .Ok(SwRequest {
+        id: move id
+        description: move description
+        software: SoftwareInfo {
+            hardware: move hardware
+            compatible: move compatible
+            container
+            location: move location
+            capabilities: caps
+        }
+        properties: move properties
+    })
+}
+
+priv fn sw_apply(
+    st: SetupApiBState,
+    entry: DevEntryKind,
+    is_iface: bool,
+    changes: [SwUpdate],
+) -> Result<(), u32> needs { SetupApiBHost } {
+    let target = if is_iface { PropTarget.Interface(dev_clone(entry)) } else { PropTarget.Device(dev_clone(entry)) }
+    let old_keys: Vec<DevPropKey> = Vec.with_capacity(changes.len())
+    let old_vals: Vec<Option<PropVal>> = Vec.with_capacity(changes.len())
+    for i in 0u64..changes.len() {
+        let ch = changes[i]
+        let prev: Option<PropVal> = if !is_iface && ch.key.fmtid == FMTID_DEVICE && (ch.key.pid == 14u32 || ch.key.pid == 15u32) {
+            if ch.ty > 1u32 && ch.ty != DEVPROP_TYPE_STRING { return .Err(E_INVALIDARG_U32) }
+            match prop_legacy_value(st, entry, ch.key.pid - 2u32, false) {
+                .Some(pv) => .Some(PropVal { ty: DEVPROP_TYPE_STRING, data: move pv.data })
+                .None => .None
+            }
+        } else if prop_target_custom(prop_clone_target(target), ch.key) {
+            prop_target_get(st, prop_clone_target(target), ch.key)
+        } else {
+            return .Err(E_ACCESSDENIED_U32)
+        }
+        old_keys.push(ch.key)
+        old_vals.push(move prev)
+    }
+    for i in 0u64..changes.len() {
+        let ch = changes[i]
+        if prop_target_set(st, prop_clone_target(target), ch.key, ch.ty, ch.data.view_of()) is .Err(cr) {
+            let ri = i
+            while ri > 0u64 {
+                ri -= 1u64
+                let rk = old_keys[ri]
+                match old_vals.get_view(ri) {
+                    .Some(.Some(pv)) => { let _ = prop_target_set(st, prop_clone_target(target), rk, pv.ty, pv.data.view_of()) }
+                    _ => { let _ = prop_target_set(st, prop_clone_target(target), rk, 0u32, []) }
+                }
+            }
+            return .Err(sw_from_cr(cr))
+        }
+    }
+    .Ok(())
+}
+
+priv fn sw_active_session_inst(st: SetupApiBState, handle: u64) -> Result<u32, u32> {
+    let .Some(s) = st.sw_sessions.get_view(handle) else { return .Err(E_HANDLE_U32) }
+    if s.closing { return .Err(E_HANDLE_U32) }
+    let .Some(n) = st.local_nodes.get_view(s.inst) else { return .Err(E_HANDLE_U32) }
+    if n.removed { return .Err(E_HANDLE_U32) }
+    .Ok(s.inst)
+}
+
+priv fn sw_owned_link(st: SetupApiBState, inst: u32, path: str) -> Result<DevEntryKind, u32> {
+    let .Some(e) = loc_by_path(st, path) else { return .Err(HR_NOT_FOUND_U32) }
+    let .Guest { inst: e_inst, iface_path: .Some(ep) } = e else { return .Err(HR_NOT_FOUND_U32) }
+    if e_inst != inst { return .Err(HR_NOT_FOUND_U32) }
+    if dev_is_guest_iface_removed(st, .Guest { inst: e_inst, iface_path: .Some(ep.clone()) }) {
+        return .Err(HR_NOT_FOUND_U32)
+    }
+    .Ok(.Guest { inst: e_inst, iface_path: .Some(move ep) })
+}
+
+priv fn sw_set_link_enabled(mut st: SetupApiBState, inst: u32, path: str, enabled: bool) -> bool {
+    let .Some(n) = st.local_nodes.remove(inst) else { return false }
+    let found = for i in 0u64..n.interfaces.len() {
+        if ascii_eq_ignore_case(n.interfaces[i].path, path) {
+            n.interfaces[i].enabled = enabled
+            break true
+        }
+    } else { false }
+    st.local_nodes.insert(inst, move n)
+    found
+}
+
+priv fn sw_info_eq(a: SoftwareInfo, b: SoftwareInfo) -> bool {
+    a.hardware == b.hardware
+        && a.compatible == b.compatible
+        && a.container == b.container
+        && a.location == b.location
+        && a.capabilities == b.capabilities
+}
+
+priv fn sw_opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public SwDevice exports (9)
+// ---------------------------------------------------------------------------
+
+pub fn op_sw_device_create(
+    mut st: SetupApiBState,
+    bus_va: u64,
+    parent_va: u64,
+    info_va: u64,
+    count: u32,
+    props_va: u64,
+    callback: u64,
+    _context: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(out_va, 8u64, true) { return E_POINTER_U32 }
+    if bus_va == 0u64 || parent_va == 0u64 || info_va == 0u64 || callback == 0u64 {
+        return E_INVALIDARG_U32
+    }
+    let req = match sw_capture(bus_va, parent_va, info_va, count, props_va) {
+        .Ok(r) => move r
+        .Err(hr) => return hr
+    }
+    if !SetupApiBHost.is_user_admin() { return E_ACCESSDENIED_U32 }
+    let .Some(pinned_mod) = SetupApiBHost.retain_callback_module(callback) else {
+        return E_INVALIDARG_U32
+    }
+    let tok = st_next_cookie(mut st)
+    if !SetupApiBHost.spawn_async_task(2u32, tok) {
+        SetupApiBHost.release_callback_module(pinned_mod)
+        return E_OUTOFMEMORY_U32
+    }
+    // Check duplicate active session for this identity.
+    let sk = st.sw_sessions.keys_view()
+    for i in 0u64..sk.len() {
+        if st.sw_sessions.get_view(sk[i]) is .Some(s) {
+            if st.local_nodes.get_view(s.inst) is .Some(n) && n.id == req.id && !n.removed {
+                SetupApiBHost.release_callback_module(pinned_mod)
+                return HR_ALREADY_EXISTS_U32
+            }
+        }
+    }
+    let old = loc_by_id(st, req.id)
+    let (inst, is_new): (u32, bool) = match old {
+        .Some(.Guest { inst: oi, .. }) => {
+            let valid_old = match st.local_nodes.get_view(oi) {
+                .Some(n) => match n.software {
+                    .Some(sw) => sw_info_eq(sw, req.software) && sw_opt_str_eq(n.description, req.description)
+                    .None => false
+                }
+                .None => false
+            }
+            if !valid_old {
+                SetupApiBHost.release_callback_module(pinned_mod)
+                return E_INVALIDARG_U32
+            }
+            (oi, false)
+        }
+        .None => match loc_software_node(mut st, req.id, move req.description, move req.software) {
+            .Ok(ni) => (ni, true)
+            .Err(cr) => {
+                SetupApiBHost.release_callback_module(pinned_mod)
+                return sw_from_cr(cr)
+            }
+        }
+        _ => {
+            SetupApiBHost.release_callback_module(pinned_mod)
+            return E_ACCESSDENIED_U32
+        }
+    }
+    let prior = match st.local_nodes.get_view(inst) {
+        .Some(n) => loc_node_present(n)
+        .None => false
+    }
+    let apply_res = sw_apply(st, .Guest { inst, iface_path: .None }, false, req.properties.view_of())
+    let err_hr: u32 = match apply_res {
+        .Ok(_) => match loc_register(mut st, inst) {
+            .Ok(_) => S_OK_U32
+            .Err(cr) => sw_from_cr(cr)
+        }
+        .Err(hr) => hr
+    }
+    if err_hr != S_OK_U32 {
+        if is_new { let _ = loc_remove(mut st, inst, .None) }
+        SetupApiBHost.release_callback_module(pinned_mod)
+        return err_hr
+    }
+    st.sw_sessions.insert(tok, SwSession {
+        inst
+        lifetime: if prior { 1u32 } else { 0u32 }
+        closing: false
+        pinned_mod
+    })
+    let _ = guest_wr_u64(out_va, tok)
+    S_OK_U32
+}
+
+pub fn op_sw_device_close(mut st: SetupApiBState, handle: u64) needs { SetupApiBHost } {
+    let .Some(s) = st.sw_sessions.remove(handle) else { return }
+    if s.lifetime == 0u32 {
+        let removed = match st.local_nodes.get_view(s.inst) {
+            .Some(n) => n.removed
+            .None => true
+        }
+        if !removed { let _ = loc_unplug_software(mut st, s.inst) }
+    }
+    if s.pinned_mod != 0u64 {
+        SetupApiBHost.release_callback_module(s.pinned_mod)
+    }
+}
+
+pub fn op_sw_device_get_lifetime(
+    st: SetupApiBState,
+    handle: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(out_va, 4u64, true) { return E_POINTER_U32 }
+    if sw_active_session_inst(st, handle) is .Err(hr) { return hr }
+    let .Some(s) = st.sw_sessions.get_view(handle) else { return E_HANDLE_U32 }
+    let _ = guest_wr_u32(out_va, s.lifetime)
+    S_OK_U32
+}
+
+pub fn op_sw_device_set_lifetime(mut st: SetupApiBState, handle: u64, lifetime: u32) -> u32 {
+    if lifetime > 1u32 { return E_INVALIDARG_U32 }
+    if sw_active_session_inst(st, handle) is .Err(hr) { return hr }
+    let .Some(s) = st.sw_sessions.remove(handle) else { return E_HANDLE_U32 }
+    s.lifetime = lifetime
+    st.sw_sessions.insert(handle, move s)
+    S_OK_U32
+}
+
+pub fn op_sw_device_property_set(
+    st: SetupApiBState,
+    handle: u64,
+    count: u32,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if count == 0u32 { return E_INVALIDARG_U32 }
+    let props = match sw_read_properties(count, props_va) { .Ok(p) => move p, .Err(hr) => return hr }
+    let inst = match sw_active_session_inst(st, handle) { .Ok(i) => i, .Err(hr) => return hr }
+    match sw_apply(st, .Guest { inst, iface_path: .None }, false, props.view_of()) {
+        .Ok(_) => S_OK_U32
+        .Err(hr) => hr
+    }
+}
+
+pub fn op_sw_device_interface_property_set(
+    st: SetupApiBState,
+    handle: u64,
+    id_va: u64,
+    count: u32,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if count == 0u32 { return E_INVALIDARG_U32 }
+    let .Some(path) = guest_req_text(id_va, true) else { return E_INVALIDARG_U32 }
+    let props = match sw_read_properties(count, props_va) { .Ok(p) => move p, .Err(hr) => return hr }
+    let inst = match sw_active_session_inst(st, handle) { .Ok(i) => i, .Err(hr) => return hr }
+    let entry = match sw_owned_link(st, inst, path) { .Ok(e) => move e, .Err(hr) => return hr }
+    match sw_apply(st, entry, true, props.view_of()) {
+        .Ok(_) => S_OK_U32
+        .Err(hr) => hr
+    }
+}
+
+pub fn op_sw_device_interface_register(
+    mut st: SetupApiBState,
+    handle: u64,
+    class_va: u64,
+    ref_va: u64,
+    count: u32,
+    props_va: u64,
+    enabled: i32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if out_va != 0u64 && !accessible(out_va, 8u64, true) { return E_POINTER_U32 }
+    let .Some(cls) = guest_rd_guid(class_va) else { return E_INVALIDARG_U32 }
+    if cls == port_bytes.Guid.nil() { return E_INVALIDARG_U32 }
+    let reference = match guest_opt_text(ref_va, true) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => ""
+        .Err(_) => return E_INVALIDARG_U32
+    }
+    let props = match sw_read_properties(count, props_va) { .Ok(p) => move p, .Err(hr) => return hr }
+    let inst = match sw_active_session_inst(st, handle) { .Ok(i) => i, .Err(hr) => return hr }
+    let node_id = match st.local_nodes.get_view(inst) {
+        .Some(n) => n.id.clone()
+        .None => return E_HANDLE_U32
+    }
+    let path = match loc_endpoint_path(node_id, cls, reference) {
+        .Ok(p) => move p
+        .Err(cr) => return sw_from_cr(cr)
+    }
+    let previous = sw_owned_link(st, inst, path).is_ok()
+    let entry = match loc_attach(mut st, inst, cls, reference) {
+        .Ok(e) => move e
+        .Err(cr) => return sw_from_cr(cr)
+    }
+    if sw_apply(st, entry, true, props.view_of()) is .Err(hr) {
+        if !previous { let _ = loc_detach(mut st, entry) }
+        return hr
+    }
+    let .Guest { iface_path: .Some(link_path), .. } = entry else { return E_FAIL_U32 }
+    let _ = sw_set_link_enabled(mut st, inst, link_path, enabled != WIN32_FALSE)
+    if out_va != 0u64 {
+        let w = win32_rt_base.utf8_to_utf16le_z(link_path)
+        let (va, mapped) = st_vm_alloc(mut st, w.len())
+        if va == 0u64 { return E_OUTOFMEMORY_U32 }
+        if !guest_write_exact(va, w.view_of()) {
+            st_vm_free(mut st, va)
+            return E_OUTOFMEMORY_U32
+        }
+        st.sw_allocs.insert(va, mapped)
+        let _ = guest_wr_u64(out_va, va)
+    }
+    S_OK_U32
+}
+
+pub fn op_sw_device_interface_set_state(
+    mut st: SetupApiBState,
+    handle: u64,
+    id_va: u64,
+    enabled: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(path) = guest_req_text(id_va, true) else { return E_INVALIDARG_U32 }
+    let inst = match sw_active_session_inst(st, handle) { .Ok(i) => i, .Err(hr) => return hr }
+    let entry = match sw_owned_link(st, inst, path) { .Ok(e) => move e, .Err(hr) => return hr }
+    let .Guest { iface_path: .Some(lp), .. } = entry else { return HR_NOT_FOUND_U32 }
+    let _ = sw_set_link_enabled(mut st, inst, lp, enabled != WIN32_FALSE)
+    S_OK_U32
+}
+
+pub fn op_sw_mem_free(mut st: SetupApiBState, mem_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if mem_va == 0u64 { return }
+    if st.sw_allocs.remove(mem_va).is_some() {
+        st_vm_free(mut st, mem_va)
+    }
+}

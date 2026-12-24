@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/retail.rs.
+// Retail-verified guest-local `setupapi.dll` ABI contracts (`pSetupStringTableEnum`,
+// `DriverStoreEnumDriverPackage{A,W}`, `QueryMultiSzValueToArray`,
+// `SetArrayToMultiSzValue`, `RetrieveServiceConfig`); see THIRD_PARTY_NOTICES.md.
+
+/// Retail-verified guest-local `setupapi.dll` exports: string-table enumeration
+/// (`pSetupStringTableEnum` / `StringTableEnum`), driver-store package
+/// enumeration (`DriverStoreEnumDriverPackage{A,W}`), `REG_MULTI_SZ` array
+/// helpers (`QueryMultiSzValueToArray`, `SetArrayToMultiSzValue`), and
+/// `RetrieveServiceConfig` (`7` exports).
+namespace win32_setupapi_b
+
+priv const RET_MAX_INF_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const RET_MAX_STORE_ENTRIES: u64 = 8192u64
+priv const RET_MAX_PUBLISHED_BYTES: u64 = RET_MAX_INF_BYTES * 8u64
+priv const RET_MAX_SERVICE_RETRIES: u64 = 8u64
+
+priv const PROC_ARCH_INTEL: u16 = 0u16
+priv const PROC_ARCH_ARM: u16 = 5u16
+priv const PROC_ARCH_IA64: u16 = 6u16
+priv const PROC_ARCH_AMD64: u16 = 9u16
+priv const PROC_ARCH_ARM64: u16 = 12u16
+priv const DRIVER_PACKAGE_INBOX: u32 = 1u32
+priv const LOCALE_NAME_MAX_LEN: u64 = 85u64
+priv const MAX_PATH_CHARS: u64 = 260u64
+
+// ---------------------------------------------------------------------------
+// pSetupStringTableEnum / StringTableEnum (2 exports)
+// ---------------------------------------------------------------------------
+
+pub fn op_string_table_enum(
+    mut st: SetupApiBState,
+    table: u64,
+    extra_buf: u64,
+    extra_buf_size: u32,
+    callback: u64,
+    lparam: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !SetupApiBHost.valid_callback(callback) {
+        return WIN32_FALSE
+    }
+    let cap: Option<u32> = if extra_buf != 0u64 { .Some(extra_buf_size) } else { .None }
+    let .Some(entries) = stbl_enum_entries(st, table, cap) else {
+        return WIN32_FALSE
+    }
+    for i in 0u64..entries.len() {
+        let .Some(ent) = entries.get_view(i) else { break }
+        if !ent.extra.is_empty() {
+            if !accessible(extra_buf, ent.extra.len(), true) {
+                return WIN32_FALSE
+            }
+            let _ = guest_write_exact(extra_buf, ent.extra.view_of())
+        }
+        let (txt_va, _) = st_vm_alloc(mut st, ent.text_le.len())
+        if txt_va == 0u64 {
+            return WIN32_FALSE
+        }
+        let _ = guest_write_exact(txt_va, ent.text_le.view_of())
+        let keep = low_i32(SetupApiBHost.call_guest6(
+            callback,
+            table,
+            ent.id.to_u64(),
+            txt_va,
+            extra_buf,
+            ent.extra.len(),
+            lparam,
+        ) ?? 0u64)
+        st_vm_free(mut st, txt_va)
+        if keep == WIN32_FALSE {
+            break
+        }
+    }
+    WIN32_TRUE
+}
+
+// ---------------------------------------------------------------------------
+// DriverStoreEnumDriverPackageW / DriverStoreEnumDriverPackageA (2 exports)
+// ---------------------------------------------------------------------------
+
+priv struct PublishedCand {
+    leaf: str
+    guest: str
+    size: u64
+}
+
+priv struct StagedPkg {
+    guest_path: str
+    arch: u16
+    flags: u32
+    published_inf: str
+}
+
+priv fn ret_is_inf_leaf(leaf: str) -> bool {
+    leaf.len() > 4u64 && ascii_ends_with_ic(leaf, ".inf") && is_path_component(leaf)
+}
+
+priv fn ret_is_oem_leaf(leaf: str) -> bool {
+    if !ascii_starts_with_ic(leaf, "oem") || !ascii_ends_with_ic(leaf, ".inf") || leaf.len() <= 7u64 {
+        return false
+    }
+    for i in 3u64..(leaf.len() - 4u64) {
+        if !is_ascii_digit(leaf.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ret_parse_dir_arch(dir: str, leaf: str) -> Option<u16> {
+    if !ret_is_inf_leaf(leaf) || !is_path_component(dir) { return .None }
+    let dl = ascii_lower_str(dir)
+    let ll = ascii_lower_str(leaf)
+    let stem = ll[0u64..(ll.len() - 4u64)].clone()
+    let after = if dl.starts_with(ll) {
+        dl[ll.len()..dl.len()].clone()
+    } else if dl.starts_with(stem) {
+        dl[stem.len()..dl.len()].clone()
+    } else {
+        return .None
+    }
+    if !after.starts_with("_") { return .None }
+    let suffix = after[1u64..after.len()].clone()
+    let (arch, hash) = if suffix.starts_with("amd64_") {
+        (PROC_ARCH_AMD64, suffix[6u64..suffix.len()].clone())
+    } else if suffix.starts_with("x86_") {
+        (PROC_ARCH_INTEL, suffix[4u64..suffix.len()].clone())
+    } else if suffix.starts_with("arm64_") {
+        (PROC_ARCH_ARM64, suffix[6u64..suffix.len()].clone())
+    } else if suffix.starts_with("arm_") {
+        (PROC_ARCH_ARM, suffix[4u64..suffix.len()].clone())
+    } else if suffix.starts_with("ia64_") {
+        (PROC_ARCH_IA64, suffix[5u64..suffix.len()].clone())
+    } else if suffix.starts_with("neutral_") {
+        (PROC_ARCH_AMD64, suffix[8u64..suffix.len()].clone())
+    } else {
+        (PROC_ARCH_AMD64, suffix)
+    }
+    if hash.is_empty() { return .None }
+    for i in 0u64..hash.len() {
+        if !is_ascii_hex(hash.byte(i)) { return .None }
+    }
+    .Some(arch)
+}
+
+priv fn ret_collect_published() -> Result<Vec<PublishedCand>, u32> needs { SetupApiBHost } {
+    let root = "${SetupApiBHost.windows_dir()}\\inf"
+    let list = match SetupApiBHost.fs_list_dir(root) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND { return .Ok([]) }
+            return .Err(e)
+        }
+    }
+    if list.len() > RET_MAX_STORE_ENTRIES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+    let out: Vec<PublishedCand> = []
+    for i in 0u64..list.len() {
+        let .Some(ent) = list.get_view(i) else { break }
+        if ent.is_file && ret_is_inf_leaf(ent.name) && ent.size <= RET_MAX_INF_BYTES {
+            out.push(PublishedCand {
+                leaf: ent.name.clone()
+                guest: "${root}\\${ent.name}"
+                size: ent.size
+            })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn ret_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ret_match_published(
+    cands: [PublishedCand],
+    orig_leaf: str,
+    data: [u8],
+    mut bytes_left: u64,
+) -> (u32, str, u64) needs { SetupApiBHost } {
+    let matched_count: u32 = 0u32
+    let matched_flags: u32 = 0u32
+    let matched_leaf: str = ""
+    for i in 0u64..cands.len() {
+        let c = cands[i]
+        if c.size != data.len() { continue }
+        let is_oem = ret_is_oem_leaf(c.leaf)
+        let is_same = ascii_eq_ignore_case(c.leaf, orig_leaf)
+        if !is_oem && !is_same { continue }
+        let cap = if bytes_left < RET_MAX_INF_BYTES { bytes_left } else { RET_MAX_INF_BYTES }
+        if cap < data.len() { break }
+        match SetupApiBHost.fs_read_file(c.guest, cap) {
+            .Ok(b) => {
+                bytes_left -= b.len()
+                if ret_bytes_eq(b.view_of(), data) {
+                    matched_count += 1u32
+                    if matched_count > 1u32 {
+                        return (0u32, "", bytes_left)
+                    }
+                    matched_flags = if is_oem { 0u32 } else { DRIVER_PACKAGE_INBOX }
+                    matched_leaf = c.leaf.clone()
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    if matched_count == 1u32 { (matched_flags, move matched_leaf, bytes_left) } else { (0u32, "", bytes_left) }
+}
+
+priv fn ret_collect_packages() -> Result<Vec<StagedPkg>, u32> needs { SetupApiBHost } {
+    let root = "${SetupApiBHost.system_dir()}\\DriverStore\\FileRepository"
+    let dirs = match SetupApiBHost.fs_list_dir(root) {
+        .Ok(v) => move v
+        .Err(e) => {
+            if e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND { return .Ok([]) }
+            return .Err(e)
+        }
+    }
+    let cands = match ret_collect_published() {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let bytes_left = RET_MAX_PUBLISHED_BYTES
+    let seen: u64 = 0u64
+    let pkgs: Vec<StagedPkg> = []
+    for di in 0u64..dirs.len() {
+        seen += 1u64
+        if seen > RET_MAX_STORE_ENTRIES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+        let .Some(d) = dirs.get_view(di) else { break }
+        if !d.is_dir || !is_path_component(d.name) { continue }
+        let gdir = "${root}\\${d.name}"
+        let files = match SetupApiBHost.fs_list_dir(gdir) {
+            .Ok(v) => move v
+            .Err(_) => continue
+        }
+        for fi in 0u64..files.len() {
+            seen += 1u64
+            if seen > RET_MAX_STORE_ENTRIES { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
+            let .Some(f) = files.get_view(fi) else { break }
+            if !f.is_file { continue }
+            let .Some(arch) = ret_parse_dir_arch(d.name, f.name) else { continue }
+            let gpath = "${gdir}\\${f.name}"
+            let .Ok(bytes) = SetupApiBHost.fs_read_file(gpath, RET_MAX_INF_BYTES) else { continue }
+            if !SetupApiBHost.inf_validate_win4(gpath) { continue }
+            let (flags, pub_inf, rem) = ret_match_published(cands.view_of(), f.name, bytes.view_of(), mut bytes_left)
+            bytes_left = rem
+            pkgs.push(StagedPkg { guest_path: move gpath, arch, flags, published_inf: move pub_inf })
+        }
+    }
+    // Insertion sort by ASCII-lowercased guest_path.
+    let i: u64 = 1u64
+    while i < pkgs.len() {
+        let j = i
+        while j > 0u64 {
+            let a = ascii_lower_str(pkgs[j - 1u64].guest_path)
+            let b = ascii_lower_str(pkgs[j].guest_path)
+            if a <= b { break }
+            if (try pkgs.replace(j - 1u64, StagedPkg { guest_path: "", arch: 0u16, flags: 0u32, published_inf: "" })) is .Ok(tmp) {
+                if (try pkgs.replace(j, move tmp)) is .Ok(cur) {
+                    let _ = (try pkgs.replace(j - 1u64, move cur)).is_ok()
+                }
+            }
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    .Ok(move pkgs)
+}
+
+pub fn op_driver_store_enum(
+    mut st: SetupApiBState,
+    callback: u64,
+    context: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !SetupApiBHost.valid_callback(callback) { return E_INVALIDARG_U32 }
+    let pkgs = match ret_collect_packages() {
+        .Ok(v) => move v
+        .Err(e) => return hresult_from_setup_error(e)
+    }
+    if pkgs.is_empty() { return S_OK_U32 }
+    let (scratch, _) = st_vm_alloc(mut st, 4096u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY_U32 }
+    let info_va = scratch
+    let path_va = scratch + 0x400u64
+    for i in 0u64..pkgs.len() {
+        let .Some(pkg) = pkgs.get_view(i) else { break }
+        if wide {
+            guest_zero(info_va, 0x2B8u64)
+            let _ = guest_wr_u32(info_va, pkg.flags & DRIVER_PACKAGE_INBOX)
+            let _ = guest_wr_u16(info_va + 4u64, pkg.arch)
+            let (pub_b, pub_u) = encode_text_noz(pkg.published_inf, true)
+            if pub_u >= MAX_PATH_CHARS {
+                st_vm_free(mut st, scratch)
+                return hresult_from_setup_error(ERROR_INVALID_DATA)
+            }
+            let _ = guest_write_exact(info_va + 0xB0u64, pub_b.view_of())
+            let (p_b, _) = encode_text_z(pkg.guest_path, true)
+            let _ = guest_write_exact(path_va, p_b.view_of())
+        } else {
+            guest_zero(info_va, 0x160u64)
+            let _ = guest_wr_u32(info_va, pkg.flags & DRIVER_PACKAGE_INBOX)
+            let _ = guest_wr_u16(info_va + 4u64, pkg.arch)
+            let pub_u = win32_rt_base.utf8_to_utf16_units(pkg.published_inf)
+            let .Ok(pub_a) = SetupApiBHost.wide_to_mb(0u32, pub_u) else {
+                st_vm_free(mut st, scratch)
+                return hresult_from_setup_error(ERROR_INVALID_DATA)
+            }
+            if pub_a.len() >= MAX_PATH_CHARS {
+                st_vm_free(mut st, scratch)
+                return hresult_from_setup_error(ERROR_INVALID_DATA)
+            }
+            let _ = guest_write_exact(info_va + 0x5Bu64, pub_a.view_of())
+            let gp_u = win32_rt_base.utf8_to_utf16_units(pkg.guest_path)
+            let .Ok(gp_a) = SetupApiBHost.wide_to_mb(0u32, gp_u) else {
+                st_vm_free(mut st, scratch)
+                return hresult_from_setup_error(ERROR_INVALID_DATA)
+            }
+            gp_a.push(0u8)
+            let _ = guest_write_exact(path_va, gp_a.view_of())
+        }
+        let cont = low_i32(SetupApiBHost.call_guest6(callback, path_va, info_va, context, 0u64, 0u64, 0u64) ?? 0u64)
+        if cont == WIN32_FALSE { break }
+    }
+    st_vm_free(mut st, scratch)
+    S_OK_U32
+}
+
+// ---------------------------------------------------------------------------
+// QueryMultiSzValueToArray / SetArrayToMultiSzValue (2 exports)
+// ---------------------------------------------------------------------------
+
+priv fn ret_write_empty_array(mut st: SetupApiBState, arr_out: u64, cnt_out: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let arr = op_my_malloc(mut st, 8u32)
+    if arr == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    let _ = guest_wr_u64(arr, 0u64)
+    let _ = guest_wr_u64(arr_out, arr)
+    let _ = guest_wr_u32(cnt_out, 0u32)
+    ERROR_SUCCESS
+}
+
+pub fn op_query_multisz_value_to_array(
+    mut st: SetupApiBState,
+    root: u64,
+    subkey_va: u64,
+    val_va: u64,
+    arr_out: u64,
+    cnt_out: u64,
+    fail_if_missing: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(arr_out, 8u64, true) || !accessible(cnt_out, 4u64, true) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Ok(sub_opt) = guest_opt_text(subkey_va, true) else { return ERROR_INVALID_PARAMETER }
+    let .Ok(val_opt) = guest_opt_text(val_va, true) else { return ERROR_INVALID_PARAMETER }
+    let sub = sub_opt ?? ""
+    let val = val_opt ?? ""
+    let (open_rc, hkey) = SetupApiBHost.reg_open_key(root, sub, KEY_READ)
+    if open_rc != ERROR_SUCCESS {
+        return if fail_if_missing != 0i32 { open_rc } else { ret_write_empty_array(mut st, arr_out, cnt_out) }
+    }
+    let (qrc, ty, raw) = SetupApiBHost.reg_query_value(hkey, val)
+    let _ = SetupApiBHost.reg_close_key(hkey)
+    if qrc != ERROR_SUCCESS {
+        return if fail_if_missing != 0i32 { qrc } else { ret_write_empty_array(mut st, arr_out, cnt_out) }
+    }
+    if ty != REG_MULTI_SZ { return ERROR_INVALID_DATA }
+    if raw.is_empty() { return ret_write_empty_array(mut st, arr_out, cnt_out) }
+    let wcnt = raw.len() / 2u64
+    let slices: Vec<(u64, u64)> = []
+    let pos: u64 = 0u64
+    loop {
+        if pos >= wcnt { return ERROR_INVALID_DATA }
+        if rd_u16_le(raw.view_of(), pos * 2u64) == 0u16 { break }
+        let found: Option<u64> = .None
+        for k in pos..wcnt {
+            if rd_u16_le(raw.view_of(), k * 2u64) == 0u16 {
+                found = .Some(k)
+                break
+            }
+        }
+        let .Some(end_idx) = found else { return ERROR_INVALID_DATA }
+        slices.push((pos, end_idx + 1u64))
+        pos = end_idx + 1u64
+    }
+    if slices.is_empty() { return ret_write_empty_array(mut st, arr_out, cnt_out) }
+    let alloc_bytes = slices.len() * 8u64
+    if alloc_bytes > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY }
+    let arr = op_my_malloc(mut st, alloc_bytes.to_u32())
+    if arr == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    for i in 0u64..slices.len() {
+        let (s, e) = slices[i]
+        let byte_len = (e - s) * 2u64
+        let dup = op_my_malloc(mut st, byte_len.to_u32())
+        if dup == 0u64 {
+            for j in 0u64..i {
+                if guest_rd_u64(arr + j * 8u64) is .Some(p) {
+                    op_my_free(mut st, p)
+                }
+            }
+            op_my_free(mut st, arr)
+            return ERROR_NOT_ENOUGH_MEMORY
+        }
+        let _ = guest_write_exact(dup, raw.view_of()[(s * 2u64)..(e * 2u64)])
+        let _ = guest_wr_u64(arr + i * 8u64, dup)
+    }
+    let _ = guest_wr_u64(arr_out, arr)
+    let _ = guest_wr_u32(cnt_out, slices.len().to_u32())
+    ERROR_SUCCESS
+}
+
+pub fn op_set_array_to_multisz_value(
+    root: u64,
+    subkey_va: u64,
+    val_va: u64,
+    arr_va: u64,
+    count: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if count != 0u32 {
+        let .Ok(pb) = (try port_bytes.checked_mul_u64(count.to_u64(), 8u64)) else {
+            return ERROR_INVALID_PARAMETER
+        }
+        if !accessible(arr_va, pb, false) { return ERROR_INVALID_PARAMETER }
+    }
+    let .Ok(sub_opt) = guest_opt_text(subkey_va, true) else { return ERROR_INVALID_PARAMETER }
+    let .Ok(val_opt) = guest_opt_text(val_va, true) else { return ERROR_INVALID_PARAMETER }
+    let multisz: Vec<u8> = []
+    if count == 0u32 {
+        push_u32_le(mut multisz, 0u32)
+    } else {
+        for i in 0u64..count.to_u64() {
+            let .Some(elem) = guest_rd_u64(arr_va + i * 8u64) else { return ERROR_INVALID_PARAMETER }
+            if elem == 0u64 { return ERROR_INVALID_PARAMETER }
+            let .Some(units) = guest_rd_wstr_units(elem, MAX_GUEST_STR_LEN) else {
+                return ERROR_INVALID_PARAMETER
+            }
+            if units.is_empty() { return ERROR_INVALID_DATA }
+            let raw = u16_to_le_bytes(units.view_of())
+            vec_extend(mut multisz, raw.view_of())
+            push_u16_le(mut multisz, 0u16)
+        }
+        push_u16_le(mut multisz, 0u16)
+    }
+    let sub = sub_opt ?? ""
+    let val = val_opt ?? ""
+    let (target_key, close_target) = if !sub.is_empty() {
+        let (rc, created, _) = SetupApiBHost.reg_create_key(root, sub, KEY_SET_VALUE)
+        if rc != ERROR_SUCCESS { return rc }
+        (created, true)
+    } else {
+        (root, false)
+    }
+    let set_rc = SetupApiBHost.reg_set_value(target_key, val, REG_MULTI_SZ, multisz)
+    if close_target {
+        let _ = SetupApiBHost.reg_close_key(target_key)
+    }
+    set_rc
+}
+
+// ---------------------------------------------------------------------------
+// RetrieveServiceConfig (1 export)
+// ---------------------------------------------------------------------------
+
+pub fn op_retrieve_service_config(
+    mut st: SetupApiBState,
+    svc_handle: u64,
+    out_cfg: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(out_cfg, 8u64, true) { return ERROR_INVALID_PARAMETER }
+    let _ = guest_wr_u64(out_cfg, 0u64)
+    let buf: u64 = 0u64
+    let buf_size: u32 = 0u32
+    for _ in 0u64..RET_MAX_SERVICE_RETRIES {
+        let (ok, needed, err) = SetupApiBHost.query_service_config(svc_handle, buf, buf_size)
+        if ok { return ERROR_SUCCESS }
+        if buf != 0u64 { op_my_free(mut st, buf) }
+        if err == ERROR_INSUFFICIENT_BUFFER && needed > 0u32 {
+            let next = op_my_malloc(mut st, needed)
+            if next == 0u64 {
+                let _ = guest_wr_u64(out_cfg, 0u64)
+                return ERROR_NOT_ENOUGH_MEMORY
+            }
+            let _ = guest_wr_u64(out_cfg, next)
+            buf = next
+            buf_size = needed
+            continue
+        }
+        let _ = guest_wr_u64(out_cfg, 0u64)
+        return if err == 0u32 { ERROR_INVALID_PARAMETER } else { err }
+    }
+    if buf != 0u64 { op_my_free(mut st, buf) }
+    let _ = guest_wr_u64(out_cfg, 0u64)
+    ERROR_INSUFFICIENT_BUFFER
+}

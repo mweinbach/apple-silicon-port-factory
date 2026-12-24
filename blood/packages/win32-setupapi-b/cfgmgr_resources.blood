@@ -1,0 +1,922 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/cfgmgr/registry/resources.rs,
+// resources/packed.rs, and resources/conflicts.rs.
+// Adapted from Wine 12.0-rc2 include/cfgmgr32.h (Copyright 2000 Andreas Mohr,
+// 2005 Mike McCormack, and the Wine project authors) and SDK cfg.h/ddk/wdm.h.
+
+/// Guest PnP logical-configuration, resource-descriptor, and conflict-list
+/// snapshots (`35` exports). No Apple host resource map is exposed.
+namespace win32_setupapi_b
+
+priv const RES_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const RES_MAX_DESCRIPTORS: u64 = 65_536u64
+
+priv struct ResDescriptor {
+    kind: u32
+    bytes: Vec<u8>
+}
+
+priv struct ResLogical {
+    priority: u32
+    descriptors: Vec<ResDescriptor>
+}
+
+priv struct ResCursor {
+    configs: Vec<ResLogical>
+    index: u64
+    descriptor: Option<u64>
+}
+
+priv struct ResConflict {
+    node: u32
+    description: str
+    cursor: ResCursor
+}
+
+@derive(Copy)
+priv struct ResRequest {
+    space: u32
+    low: u64
+    high: u64
+    shared: bool
+    edge: bool
+    affinity: u64
+}
+
+priv fn res_desc_clone(d: ResDescriptor) -> ResDescriptor {
+    ResDescriptor { kind: d.kind, bytes: clone_bytes(d.bytes.view_of()) }
+}
+
+priv fn res_logical_clone(l: ResLogical) -> ResLogical {
+    let ds: Vec<ResDescriptor> = Vec.with_capacity(l.descriptors.len())
+    for i in 0u64..l.descriptors.len() {
+        if l.descriptors.get_view(i) is .Some(d) { ds.push(res_desc_clone(d)) }
+    }
+    ResLogical { priority: l.priority, descriptors: move ds }
+}
+
+priv fn res_configs_clone(cs: [ResLogical]) -> Vec<ResLogical> {
+    let out: Vec<ResLogical> = Vec.with_capacity(cs.len())
+    for i in 0u64..cs.len() { out.push(res_logical_clone(cs[i])) }
+    move out
+}
+
+priv fn res_cursor_clone(c: ResCursor) -> ResCursor {
+    ResCursor { configs: res_configs_clone(c.configs.view_of()), index: c.index, descriptor: c.descriptor }
+}
+
+priv fn res_output_cursor(
+    mut st: SetupApiBState,
+    move cur: ResCursor,
+    out: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 { return .Ok(()) }
+    let h = st_next_cookie(mut st)
+    st.log_conf_handles.insert(h, move cur)
+    let _ = guest_wr_u64(out, h)
+    .Ok(())
+}
+
+priv fn res_lookup(st: SetupApiBState, handle: u64, want_desc: Option<bool>) -> Result<ResCursor, u32> {
+    let code = if want_desc == .Some(false) { CR_INVALID_LOG_CONF } else { CR_INVALID_RES_DES }
+    let .Some(cur) = st.log_conf_handles.get_view(handle) else { return .Err(code) }
+    if want_desc is .Some(w) {
+        if cur.descriptor.is_some() != w { return .Err(code) }
+    }
+    .Ok(res_cursor_clone(cur))
+}
+
+priv fn res_release(mut st: SetupApiBState, handle: u64, is_desc: bool) -> u32 {
+    let ok = match st.log_conf_handles.get_view(handle) {
+        .Some(cur) => cur.descriptor.is_some() == is_desc
+        .None => false
+    }
+    if !ok {
+        return if is_desc { CR_INVALID_RES_DES } else { CR_INVALID_LOG_CONF }
+    }
+    let _ = st.log_conf_handles.remove(handle)
+    CR_SUCCESS
+}
+
+priv fn res_devnode(st: SetupApiBState, node: u32) -> Result<DevEntryKind, u32> needs { SetupApiBHost } {
+    if node == ROOT_DEVINST { return .Ok(.Root) }
+    match cm_device(st, node) {
+        .Some(e) => .Ok(move e)
+        .None => .Err(CR_INVALID_DEVNODE)
+    }
+}
+
+priv fn res_out_ok(va: u64, len: u64) -> Result<(), u32> needs { SetupApiBHost } {
+    if accessible(va, len, true) { .Ok(()) } else { .Err(CR_INVALID_POINTER) }
+}
+
+priv fn res_opt_ok(va: u64, len: u64) -> Result<(), u32> needs { SetupApiBHost } {
+    if va == 0u64 { .Ok(()) } else { res_out_ok(va, len) }
+}
+
+priv fn res_kind_valid(id: u32) -> Result<(), u32> {
+    if (id >= 1u32 && id <= 4u32) || id == 6u32 || id == 7u32
+        || (id >= 0x8000u32 && id <= 0x8004u32) || id == 0xFFFFu32
+    {
+        return .Ok(())
+    }
+    .Err(CR_INVALID_RESOURCEID)
+}
+
+priv fn res_priority_valid(p: u32) -> bool {
+    match p {
+        0u32 | 1u32 | 0x2000u32 | 0x3000u32 | 0x3FFFu32 | 0x5000u32 | 0x7FFFu32
+        | 0x8000u32 | 0x9000u32 | 0xA000u32 | 0xC000u32 | 0xE000u32 | 0xF000u32 | 0xFFFFu32 => true
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed CM_RESOURCE_LIST / IO_RESOURCE_REQUIREMENTS_LIST codecs
+// ---------------------------------------------------------------------------
+
+priv fn pk_take(src: [u8], pos: u64, size: u64) -> Result<(u64, u64), u32> {
+    if size > src.len() - pos { return .Err(CR_INVALID_DATA) }
+    .Ok((pos, pos + size))
+}
+
+priv fn pk_word(b: [u8], off: u64) -> u32 { rd_u16_le(b, off).to_u32() }
+
+priv fn pk_layout(kind: u32) -> Result<(u64, u64), u32> {
+    match kind {
+        1u32 => .Ok((32u64, 36u64))
+        2u32 => .Ok((28u64, 40u64))
+        3u32 => .Ok((16u64, 12u64))
+        4u32 => .Ok((24u64, 12u64))
+        6u32 => .Ok((20u64, 16u64))
+        7u32 => .Ok((32u64, 40u64))
+        _ => .Err(CR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn pk_bounds(low: u64, high: u64, length: u64) -> Result<(), u32> {
+    if length == 0u64 || low > high || (length - 1u64) > (high - low) {
+        return .Err(CR_INVALID_DATA)
+    }
+    .Ok(())
+}
+
+priv fn pk_validate(kind: u32, data: [u8]) -> Result<(), u32> {
+    let (hdr, unit) = pk_layout(kind)?
+    if data.len() < hdr || rd_u32_le(data, 4u64).to_u64() != unit {
+        return .Err(CR_INVALID_DATA)
+    }
+    let count = rd_u32_le(data, 0u64).to_u64()
+    if count > RES_MAX_DESCRIPTORS
+        || (data.len() != hdr + unit * count && !(count == 0u64 && data.len() == hdr + unit))
+    {
+        return .Err(CR_INVALID_DATA)
+    }
+    if count == 0u64 {
+        let valid = match kind {
+            1u32 | 2u32 | 7u32 => rd_u64_le(data, 8u64) <= rd_u64_le(data, 16u64)
+            6u32 => rd_u32_le(data, 12u64) <= rd_u32_le(data, 16u64)
+            _ => true
+        }
+        if !valid { return .Err(CR_INVALID_DATA) }
+        return .Ok(())
+    }
+    for i in 0u64..count {
+        let off = hdr + i * unit
+        match kind {
+            1u32 | 2u32 => pk_bounds(rd_u64_le(data, off + 12u64), rd_u64_le(data, off + 20u64), rd_u32_le(data, off + 8u64).to_u64())?
+            7u32 => pk_bounds(rd_u64_le(data, off + 16u64), rd_u64_le(data, off + 24u64), rd_u64_le(data, off + 8u64))?
+            6u32 => pk_bounds(rd_u32_le(data, off).to_u64(), rd_u32_le(data, off + 4u64).to_u64(), rd_u32_le(data, off + 8u64).to_u64())?
+            _ => pk_bounds(rd_u32_le(data, off).to_u64(), rd_u32_le(data, off + 4u64).to_u64(), 1u64)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn pk_kind(raw: u8) -> Result<u32, u32> {
+    match raw {
+        1u8 => .Ok(2u32)
+        2u8 => .Ok(4u32)
+        3u8 => .Ok(1u32)
+        4u8 => .Ok(3u32)
+        6u8 | 7u8 => .Ok(raw.to_u32())
+        _ => .Err(CR_CALL_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn pk_flags(kind: u32, shared: u8, raw: u32) -> Result<u32, u32> {
+    if shared > 3u8 { return .Err(CR_INVALID_DATA) }
+    match kind {
+        1u32 | 7u32 => {
+            if (raw & 3u32) == 3u32 { return .Err(CR_INVALID_DATA) }
+            let b0: u32 = if (raw & 1u32) == 0u32 { 1u32 } else { 0u32 }
+            let b1: u32 = if (raw & 16u32) == 0u32 { 2u32 } else { 0u32 }
+            .Ok(b0 | b1 | ((raw & 2u32) * 4u32) | ((raw & 8u32) * 2u32) | (raw & 0xE4u32))
+        }
+        2u32 => .Ok(raw & 0x1FDu32)
+        3u32 => {
+            let width: u32 = match raw & 7u32 {
+                0u32 => 0u32
+                1u32 => 1u32
+                2u32 => 2u32
+                4u32 => 3u32
+                _ => return .Err(CR_INVALID_DATA)
+            }
+            let dma_ty: u32 = match raw & 0x70u32 {
+                0u32 => 0u32
+                16u32 => 8u32
+                32u32 => 16u32
+                64u32 => 24u32
+                _ => return .Err(CR_INVALID_DATA)
+            }
+            .Ok(width | dma_ty | ((raw & 8u32) >> 1u32))
+        }
+        4u32 => {
+            if (raw & 2u32) != 0u32 { return .Err(CR_CALL_NOT_IMPLEMENTED) }
+            let sh: u32 = if shared == 3u8 { 1u32 } else { 0u32 }
+            .Ok(sh | ((raw & 1u32) << 1u32))
+        }
+        _ => .Ok(raw)
+    }
+}
+
+priv fn pk_large_size(value: u32, flags: u32) -> Result<u64, u32> {
+    let shift: u64 = match flags & 0xE00u32 {
+        0x200u32 => 8u64
+        0x400u32 => 16u64
+        0x800u32 => 32u64
+        _ => return .Err(CR_INVALID_DATA)
+    }
+    .Ok(value.to_u64() << shift)
+}
+
+priv fn pk_blank(kind: u32, flags: u32) -> Result<ResDescriptor, u32> {
+    let (size, unit) = pk_layout(kind)?
+    let bytes = vec_zeroed(size)
+    wr_u32_le(mut bytes, 4u64, unit.to_u32())
+    let pos: u64 = if kind == 1u32 || kind == 2u32 || kind == 7u32 { 24u64 } else { 8u64 }
+    wr_u32_le(mut bytes, pos, flags)
+    .Ok(ResDescriptor { kind, bytes: move bytes })
+}
+
+priv fn pk_assigned(src: [u8], off: u64) -> Result<ResDescriptor, u32> {
+    let kind = pk_kind(src[off])?
+    let fl = pk_flags(kind, src[off + 1u64], pk_word(src, off + 2u64))?
+    let item = pk_blank(kind, fl)?
+    match kind {
+        1u32 | 2u32 | 7u32 => {
+            let base = rd_u64_le(src, off + 4u64)
+            let len = if kind == 7u32 {
+                pk_large_size(rd_u32_le(src, off + 12u64), pk_word(src, off + 2u64))?
+            } else {
+                rd_u32_le(src, off + 12u64).to_u64()
+            }
+            pk_bounds(base, std.u64.MAX, len)?
+            wr_u64_le(mut item.bytes, 8u64, base)
+            wr_u64_le(mut item.bytes, 16u64, base + (len - 1u64))
+        }
+        3u32 => wr_u32_le(mut item.bytes, 12u64, rd_u32_le(src, off + 4u64))
+        4u32 => {
+            wr_u32_le(mut item.bytes, 12u64, rd_u32_le(src, off + 8u64))
+            wr_u64_le(mut item.bytes, 16u64, rd_u64_le(src, off + 12u64))
+        }
+        6u32 => {
+            let base = rd_u32_le(src, off + 4u64)
+            let count = rd_u32_le(src, off + 8u64)
+            pk_bounds(base.to_u64(), std.u32.MAX.to_u64(), count.to_u64())?
+            wr_u32_le(mut item.bytes, 12u64, base)
+            wr_u32_le(mut item.bytes, 16u64, base + (count - 1u32))
+        }
+        _ => return .Err(CR_INVALID_RESOURCEID)
+    }
+    .Ok(move item)
+}
+
+priv fn pk_allocated(bytes: [u8], list_type: u32) -> Result<Vec<ResLogical>, u32> {
+    let pos: u64 = 0u64
+    let (h0, p0) = pk_take(bytes, pos, 4u64)?
+    pos = p0
+    let n = rd_u32_le(bytes, h0).to_u64()
+    if n > RES_MAX_DESCRIPTORS { return .Err(CR_INVALID_DATA) }
+    let prio: u32 = match list_type {
+        3u32 => 1u32
+        4u32 => 0u32
+        _ => 0x3000u32
+    }
+    let descs: Vec<ResDescriptor> = []
+    let total: u64 = 0u64
+    for _ in 0u64..n {
+        let (ho, p1) = pk_take(bytes, pos, 16u64)?
+        pos = p1
+        let count = rd_u32_le(bytes, ho + 12u64).to_u64()
+        total += count
+        if total > RES_MAX_DESCRIPTORS { return .Err(CR_INVALID_DATA) }
+        for _ in 0u64..count {
+            let (ro, p2) = pk_take(bytes, pos, 20u64)?
+            pos = p2
+            if bytes[ro] != 0u8 {
+                descs.push(pk_assigned(bytes, ro)?)
+            }
+        }
+    }
+    if pos != bytes.len() { return .Err(CR_INVALID_DATA) }
+    if n == 0u64 { return .Ok([]) }
+    let out: Vec<ResLogical> = []
+    out.push(ResLogical { priority: prio, descriptors: move descs })
+    .Ok(move out)
+}
+
+priv fn pk_requirement(kind: u32, src: [u8], off: u64, mapped_flags: u32) -> Result<Vec<u8>, u32> {
+    let (_, unit) = pk_layout(kind)?
+    let out = vec_zeroed(unit)
+    match kind {
+        1u32 | 2u32 | 7u32 => {
+            let len = rd_u32_le(src, off + 8u64).to_u64()
+            let align = rd_u32_le(src, off + 12u64).to_u64()
+            if kind == 7u32 {
+                let raw_fl = pk_word(src, off + 4u64)
+                len = pk_large_size(rd_u32_le(src, off + 8u64), raw_fl)?
+                align = pk_large_size(rd_u32_le(src, off + 12u64), raw_fl)?
+            }
+            if align > 0u64 && !is_pow2_u64(align) { return .Err(CR_INVALID_DATA) }
+            let eff_a = if align == 0u64 { 1u64 } else { align }
+            wr_u64_le(mut out, 0u64, wrap_neg_u64(eff_a))
+            let dst_off: u64 = if kind == 7u32 {
+                wr_u64_le(mut out, 8u64, len)
+                16u64
+            } else {
+                wr_u32_le(mut out, 8u64, (len & 0xFFFF_FFFFu64).to_u32())
+                12u64
+            }
+            let low = rd_u64_le(src, off + 16u64)
+            let high = rd_u64_le(src, off + 24u64)
+            pk_bounds(low, high, len)?
+            wr_u64_le(mut out, dst_off, low)
+            wr_u64_le(mut out, dst_off + 8u64, high)
+            wr_u32_le(mut out, dst_off + 16u64, mapped_flags)
+            if kind == 2u32 {
+                let alias: u64 = match mapped_flags & 0x3Cu32 {
+                    4u32 => 4u64
+                    8u32 => 16u64
+                    32u32 => 255u64
+                    _ => 0u64
+                }
+                wr_u64_le(mut out, 32u64, alias)
+            }
+        }
+        3u32 | 4u32 => {
+            let low = rd_u32_le(src, off + 8u64)
+            let high = rd_u32_le(src, off + 12u64)
+            pk_bounds(low.to_u64(), high.to_u64(), 1u64)?
+            wr_u32_le(mut out, 0u64, low)
+            wr_u32_le(mut out, 4u64, high)
+            wr_u32_le(mut out, 8u64, mapped_flags)
+        }
+        6u32 => {
+            let len = rd_u32_le(src, off + 8u64)
+            let low = rd_u32_le(src, off + 12u64)
+            let high = rd_u32_le(src, off + 16u64)
+            pk_bounds(low.to_u64(), high.to_u64(), len.to_u64())?
+            wr_u32_le(mut out, 0u64, low)
+            wr_u32_le(mut out, 4u64, high)
+            wr_u32_le(mut out, 8u64, len)
+            wr_u32_le(mut out, 12u64, mapped_flags)
+        }
+        _ => return .Err(CR_INVALID_RESOURCEID)
+    }
+    .Ok(move out)
+}
+
+priv fn pk_requirements(bytes: [u8]) -> Result<Vec<ResLogical>, u32> {
+    let size = bytes.len()
+    let pos: u64 = 0u64
+    let (po, p0) = pk_take(bytes, pos, 32u64)?
+    pos = p0
+    let lists = rd_u32_le(bytes, po + 28u64).to_u64()
+    if rd_u32_le(bytes, po).to_u64() != size || lists > RES_MAX_DESCRIPTORS {
+        return .Err(CR_INVALID_DATA)
+    }
+    let total: u64 = 0u64
+    let configs: Vec<ResLogical> = []
+    for _ in 0u64..lists {
+        let (ho, p1) = pk_take(bytes, pos, 8u64)?
+        pos = p1
+        let count = rd_u32_le(bytes, ho + 4u64).to_u64()
+        total += count
+        if total > RES_MAX_DESCRIPTORS { return .Err(CR_INVALID_DATA) }
+        let prio: u32 = 0x3000u32
+        let descs: Vec<ResDescriptor> = []
+        for n in 0u64..count {
+            let (ro, p2) = pk_take(bytes, pos, 32u64)?
+            pos = p2
+            let raw_ty = bytes[ro + 1u64]
+            if raw_ty == 128u8 {
+                let p = rd_u32_le(bytes, ro + 8u64)
+                if n != 0u64 || !res_priority_valid(p) { return .Err(CR_INVALID_PRIORITY) }
+                prio = p
+                continue
+            }
+            if raw_ty == 0u8 { continue }
+            let id = pk_kind(raw_ty)?
+            let fl = pk_flags(id, bytes[ro + 2u64], pk_word(bytes, ro + 4u64))?
+            let rng = pk_requirement(id, bytes, ro, fl)?
+            if (bytes[ro] & 8u8) == 0u8 {
+                descs.push(pk_blank(id, fl)?)
+            }
+            if descs.is_empty() { return .Err(CR_INVALID_DATA) }
+            let last_idx = descs.len() - 1u64
+            let .Some(last_d) = (try descs.pop()).ok() else { return .Err(CR_INVALID_DATA) }
+            if last_d.kind != id { return .Err(CR_INVALID_DATA) }
+            let c = rd_u32_le(last_d.bytes.view_of(), 0u64) + 1u32
+            wr_u32_le(mut last_d.bytes, 0u64, c)
+            vec_extend(mut last_d.bytes, rng.view_of())
+            descs.push(move last_d)
+            let _ = last_idx
+        }
+        configs.push(ResLogical { priority: prio, descriptors: move descs })
+    }
+    if pos != size { return .Err(CR_INVALID_DATA) }
+    configs.sort_by { a, b =>
+        if a.priority < b.priority { .Less } else if a.priority > b.priority { .Greater } else { .Equal }
+    }
+    .Ok(move configs)
+}
+
+priv fn res_configs(st: SetupApiBState, entry: DevEntryKind, flags: u32) -> Result<Vec<ResLogical>, u32> needs {
+    SetupApiBHost,
+} {
+    let (key, name, reg_type): (str, str, u32) = match flags {
+        0u32 => ("LogConf", "BasicConfigVector", REG_RESOURCE_REQUIREMENTS_LIST)
+        1u32 => ("Control", "FilteredConfigVector", REG_RESOURCE_REQUIREMENTS_LIST)
+        2u32 => ("Control", "AllocConfig", REG_RESOURCE_LIST)
+        3u32 => ("LogConf", "BootConfig", REG_RESOURCE_LIST)
+        4u32 => ("LogConf", "ForcedConfig", REG_RESOURCE_LIST)
+        5u32 => ("LogConf", "OverrideConfigVector", REG_RESOURCE_REQUIREMENTS_LIST)
+        _ => return .Err(CR_INVALID_FLAG)
+    }
+    let path = "${ENUM_KEY}\\${dev_instance_id(st, entry)}\\${key}"
+    let hk = match reg_open_hklm(path, KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING) {
+        .Ok(h) => h
+        .Err(cr) => {
+            if cr == CR_NO_SUCH_REGISTRY_KEY { return .Ok([]) }
+            return .Err(cr)
+        }
+    }
+    let q = reg_query_owned(hk, name, false)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    let pv = match q {
+        .Ok(v) => move v
+        .Err(cr) => {
+            if cr == CR_NO_SUCH_REGISTRY_KEY || cr == CR_NO_SUCH_VALUE { return .Ok([]) }
+            return .Err(cr)
+        }
+    }
+    if pv.ty != reg_type { return .Err(CR_WRONG_TYPE) }
+    if pv.data.len() > RES_MAX_BYTES { return .Err(CR_OUT_OF_MEMORY) }
+    if pv.ty == REG_RESOURCE_LIST {
+        pk_allocated(pv.data.view_of(), flags)
+    } else {
+        pk_requirements(pv.data.view_of())
+    }
+}
+
+priv fn res_descriptor_bytes(st: SetupApiBState, handle: u64, flags: u32) -> Result<Vec<u8>, u32> {
+    if flags > 2u32 { return .Err(CR_INVALID_FLAG) }
+    let cur = res_lookup(st, handle, .Some(true))?
+    let .Some(di) = cur.descriptor else { return .Err(CR_INVALID_RES_DES) }
+    let .Some(log) = cur.configs.get_view(cur.index) else { return .Err(CR_INVALID_LOG_CONF) }
+    let .Some(val) = log.descriptors.get_view(di) else { return .Err(CR_INVALID_RES_DES) }
+    if val.kind == 4u32 && flags == 1u32 {
+        if val.bytes.len() < 24u64 { return .Err(CR_INVALID_DATA) }
+        if val.bytes[20u64] != 0u8 || val.bytes[21u64] != 0u8 || val.bytes[22u64] != 0u8 || val.bytes[23u64] != 0u8 {
+            return .Err(CR_INVALID_DATA)
+        }
+        let out: Vec<u8> = Vec.with_capacity(val.bytes.len() - 4u64)
+        for i in 0u64..20u64 { out.push(val.bytes[i]) }
+        for i in 24u64..val.bytes.len() { out.push(val.bytes[i]) }
+        return .Ok(move out)
+    }
+    .Ok(clone_bytes(val.bytes.view_of()))
+}
+
+priv fn res_mutation() -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let saved = last_error()
+    let priv_ok = sup_has_privilege("SeLoadDriverPrivilege") != WIN32_FALSE
+    set_err(saved)
+    if priv_ok { .Err(CR_CALL_NOT_IMPLEMENTED) } else { .Err(CR_ACCESS_DENIED) }
+}
+
+priv fn res_supplied(id: u32, data_va: u64, length: u32) -> Result<ResDescriptor, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    res_kind_valid(id)?
+    let n = length.to_u64()
+    if n > RES_MAX_BYTES || n == 0u64 { return .Err(CR_INVALID_DATA) }
+    if !accessible(data_va, n, false) { return .Err(CR_INVALID_POINTER) }
+    let .Some(buf) = guest_rd_bytes(data_va, n) else { return .Err(CR_INVALID_POINTER) }
+    pk_validate(id, buf.view_of())?
+    .Ok(ResDescriptor { kind: id, bytes: move buf })
+}
+
+priv fn res_status(r: Result<(), u32>) -> u32 {
+    match r { .Ok(_) => CR_SUCCESS, .Err(cr) => cr }
+}
+
+// ---------------------------------------------------------------------------
+// Public resource configuration & descriptor exports (28)
+// ---------------------------------------------------------------------------
+
+pub fn op_cm_get_first_log_conf(
+    mut st: SetupApiBState,
+    out: u64,
+    node: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if res_opt_ok(out, 8u64) is .Err(cr) { return cr }
+    if flags > 5u32 { return CR_INVALID_FLAG }
+    let entry = match res_devnode(st, node) { .Ok(e) => move e, .Err(cr) => return cr }
+    let cfgs = match res_configs(st, entry, flags) { .Ok(c) => move c, .Err(cr) => return cr }
+    if cfgs.is_empty() { return CR_NO_MORE_LOG_CONF }
+    res_status(res_output_cursor(mut st, ResCursor { configs: move cfgs, index: 0u64, descriptor: .None }, out))
+}
+
+pub fn op_cm_get_next_log_conf(
+    mut st: SetupApiBState,
+    out: u64,
+    handle: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if res_opt_ok(out, 8u64) is .Err(cr) { return cr }
+    let cur = match res_lookup(st, handle, .Some(false)) { .Ok(c) => move c, .Err(cr) => return cr }
+    cur.index += 1u64
+    if cur.index >= cur.configs.len() { return CR_NO_MORE_LOG_CONF }
+    res_status(res_output_cursor(mut st, move cur, out))
+}
+
+pub fn op_cm_get_log_conf_priority(
+    st: SetupApiBState,
+    handle: u64,
+    prio_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if res_out_ok(prio_va, 4u64) is .Err(cr) { return cr }
+    let cur = match res_lookup(st, handle, .Some(false)) { .Ok(c) => move c, .Err(cr) => return cr }
+    let .Some(log) = cur.configs.get_view(cur.index) else { return CR_INVALID_LOG_CONF }
+    let _ = guest_wr_u32(prio_va, log.priority)
+    CR_SUCCESS
+}
+
+pub fn op_cm_free_log_conf_handle(mut st: SetupApiBState, handle: u64) -> u32 {
+    res_release(mut st, handle, false)
+}
+
+pub fn op_cm_free_res_des_handle(mut st: SetupApiBState, handle: u64) -> u32 {
+    res_release(mut st, handle, true)
+}
+
+pub fn op_cm_get_next_res_des(
+    mut st: SetupApiBState,
+    out: u64,
+    handle: u64,
+    filter: u32,
+    res_id_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if res_out_ok(out, 8u64) is .Err(cr) { return cr }
+    if filter == 0u32 {
+        if res_out_ok(res_id_va, 4u64) is .Err(cr) { return cr }
+    } else if res_kind_valid(filter) is .Err(cr) {
+        return cr
+    }
+    let cur = match res_lookup(st, handle, .None) { .Ok(c) => move c, .Err(cr) => return cr }
+    let start: u64 = match cur.descriptor { .Some(i) => i + 1u64, .None => 0u64 }
+    let found_idx: Option<u64> = .None
+    let found_id: u32 = 0u32
+    if cur.configs.get_view(cur.index) is .Some(log) {
+        for i in start..log.descriptors.len() {
+            if log.descriptors.get_view(i) is .Some(d) {
+                if filter == 0u32 || d.kind == filter {
+                    found_idx = .Some(i)
+                    found_id = d.kind
+                    break
+                }
+            }
+        }
+    }
+    let .Some(idx) = found_idx else { return CR_NO_MORE_RES_DES }
+    cur.descriptor = .Some(idx)
+    if res_output_cursor(mut st, move cur, out) is .Err(cr) { return cr }
+    if filter == 0u32 { let _ = guest_wr_u32(res_id_va, found_id) }
+    CR_SUCCESS
+}
+
+pub fn op_cm_get_res_des_data_size(
+    st: SetupApiBState,
+    size_va: u64,
+    handle: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if res_out_ok(size_va, 4u64) is .Err(cr) { return cr }
+    let data = match res_descriptor_bytes(st, handle, flags) { .Ok(d) => move d, .Err(cr) => return cr }
+    let _ = guest_wr_u32(size_va, data.len().to_u32())
+    CR_SUCCESS
+}
+
+pub fn op_cm_get_res_des_data(
+    st: SetupApiBState,
+    handle: u64,
+    buf_va: u64,
+    length: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if buf_va == 0u64 { return CR_INVALID_POINTER }
+    let data = match res_descriptor_bytes(st, handle, flags) { .Ok(d) => move d, .Err(cr) => return cr }
+    if length.to_u64() < data.len() { return CR_BUFFER_SMALL }
+    if !accessible(buf_va, data.len(), true) { return CR_INVALID_POINTER }
+    let _ = guest_write_exact(buf_va, data.view_of())
+    CR_SUCCESS
+}
+
+pub fn op_cm_add_empty_log_conf(
+    st: SetupApiBState,
+    out: u64,
+    node: u32,
+    prio: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if res_out_ok(out, 8u64) is .Err(cr) { return cr }
+    let kind_bits = flags & 7u32
+    if (flags & not32(15u32)) != 0u32 || !(kind_bits == 0u32 || kind_bits == 3u32 || kind_bits == 4u32 || kind_bits == 5u32) {
+        return CR_INVALID_FLAG
+    }
+    if !res_priority_valid(prio) { return CR_INVALID_PRIORITY }
+    if res_devnode(st, node) is .Err(cr) { return cr }
+    res_status(res_mutation())
+}
+
+pub fn op_cm_free_log_conf(st: SetupApiBState, handle: u64, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if res_lookup(st, handle, .Some(false)) is .Err(cr) { return cr }
+    res_status(res_mutation())
+}
+
+pub fn op_cm_add_res_des(
+    st: SetupApiBState,
+    out: u64,
+    config: u64,
+    id: u32,
+    bytes_va: u64,
+    length: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if res_opt_ok(out, 8u64) is .Err(cr) { return cr }
+    if res_lookup(st, config, .Some(false)) is .Err(cr) { return cr }
+    if res_supplied(id, bytes_va, length) is .Err(cr) { return cr }
+    res_status(res_mutation())
+}
+
+pub fn op_cm_modify_res_des(
+    st: SetupApiBState,
+    out: u64,
+    handle: u64,
+    id: u32,
+    bytes_va: u64,
+    length: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if res_out_ok(out, 8u64) is .Err(cr) { return cr }
+    if res_lookup(st, handle, .Some(true)) is .Err(cr) { return cr }
+    if res_supplied(id, bytes_va, length) is .Err(cr) { return cr }
+    res_status(res_mutation())
+}
+
+pub fn op_cm_free_res_des(
+    st: SetupApiBState,
+    prev: u64,
+    handle: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if res_opt_ok(prev, 8u64) is .Err(cr) { return cr }
+    if res_lookup(st, handle, .Some(true)) is .Err(cr) { return cr }
+    res_status(res_mutation())
+}
+
+priv fn res_arbitrator(st: SetupApiBState, node: u32, id: u32, flags: u32) -> u32 needs { SetupApiBHost } {
+    if flags > 1u32 { return CR_INVALID_FLAG }
+    if res_kind_valid(id) is .Err(cr) { return cr }
+    if res_devnode(st, node) is .Err(cr) { return cr }
+    CR_NO_ARBITRATOR
+}
+
+pub fn op_cm_query_arbitrator_free_size(
+    st: SetupApiBState,
+    size_va: u64,
+    node: u32,
+    id: u32,
+    flags: u32,
+) -> u32 needs { SetupApiBHost } {
+    if res_out_ok(size_va, 4u64) is .Err(cr) { return cr }
+    res_arbitrator(st, node, id, flags)
+}
+
+pub fn op_cm_query_arbitrator_free_data(
+    st: SetupApiBState,
+    data_va: u64,
+    length: u32,
+    node: u32,
+    id: u32,
+    flags: u32,
+) -> u32 needs { SetupApiBHost } {
+    if !accessible(data_va, length.to_u64(), true) { return CR_INVALID_POINTER }
+    res_arbitrator(st, node, id, flags)
+}
+
+// ---------------------------------------------------------------------------
+// Resource conflict detection & query lists (7 exports)
+// ---------------------------------------------------------------------------
+
+priv fn res_req_parse(item: ResDescriptor) -> Result<ResRequest, u32> {
+    let b = item.bytes.view_of()
+    if rd_u32_le(b, 0u64) != 0u32 { return .Err(CR_INVALID_DATA) }
+    let (space, low, high): (u32, u64, u64) = match item.kind {
+        1u32 | 7u32 => (1u32, rd_u64_le(b, 8u64), rd_u64_le(b, 16u64))
+        2u32 => {
+            let sp: u32 = if (rd_u32_le(b, 24u64) & 1u32) == 0u32 { 1u32 } else { 2u32 }
+            (sp, rd_u64_le(b, 8u64), rd_u64_le(b, 16u64))
+        }
+        3u32 | 4u32 => (item.kind, rd_u32_le(b, 12u64).to_u64(), rd_u32_le(b, 12u64).to_u64())
+        6u32 => (6u32, rd_u32_le(b, 12u64).to_u64(), rd_u32_le(b, 16u64).to_u64())
+        _ => return .Err(CR_INVALID_RESOURCEID)
+    }
+    .Ok(ResRequest {
+        space
+        low
+        high
+        shared: space == 4u32 && (rd_u32_le(b, 8u64) & 1u32) != 0u32
+        edge: space == 4u32 && (rd_u32_le(b, 8u64) & 2u32) != 0u32
+        affinity: if space == 4u32 { rd_u64_le(b, 16u64) } else { 0u64 }
+    })
+}
+
+priv fn res_req_intersects(a: ResRequest, b: ResRequest) -> bool {
+    if a.space != b.space || a.low > b.high || a.high < b.low { return false }
+    if a.space == 4u32 {
+        if a.affinity != 0u64 && b.affinity != 0u64 && (a.affinity & b.affinity) == 0u64 {
+            return false
+        }
+        if a.shared && b.shared && a.edge == b.edge { return false }
+    }
+    true
+}
+
+priv fn res_collect_conflicts(
+    st: SetupApiBState,
+    node: u32,
+    id: u32,
+    data_va: u64,
+    length: u32,
+    flags: u32,
+) -> Result<Vec<ResConflict>, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return .Err(CR_INVALID_FLAG) }
+    let _ = res_devnode(st, node)?
+    let sup = res_supplied(id, data_va, length)?
+    let wanted = res_req_parse(sup)?
+    let conflicts: Vec<ResConflict> = []
+    let budget: u64 = RES_MAX_BYTES
+    let nodes: Vec<DevEntryKind> = [.Root]
+    let live = cm_live_nodes(st)
+    for i in 0u64..live.len() {
+        if live.get_view(i) is .Some(e) { nodes.push(dev_clone(e)) }
+    }
+    let sources: [u32; 3] = [2u32, 4u32, 3u32]
+    for ni in 0u64..nodes.len() {
+        let .Some(entry) = nodes.get_view(ni) else { break }
+        let e_inst = dev_inst(entry)
+        if e_inst == node { continue }
+        let active: Vec<ResLogical> = []
+        for si in 0u64..3u64 {
+            active = res_configs(st, entry, sources[si])?
+            if !active.is_empty() { break }
+        }
+        if active.is_empty() { continue }
+        for li in 0u64..active.len() {
+            let .Some(log) = active.get_view(li) else { break }
+            for di in 0u64..log.descriptors.len() {
+                let .Some(res_d) = log.descriptors.get_view(di) else { break }
+                let cost = res_d.bytes.len() + 32u64
+                if cost > budget { return .Err(CR_OUT_OF_MEMORY) }
+                budget -= cost
+                let parsed = res_req_parse(res_d)?
+                if !res_req_intersects(wanted, parsed) { continue }
+                let desc = dev_instance_id(st, entry)
+                let ccost = desc.len() + 64u64
+                if ccost > budget { return .Err(CR_OUT_OF_MEMORY) }
+                budget -= ccost
+                conflicts.push(ResConflict {
+                    node: e_inst
+                    description: move desc
+                    cursor: ResCursor { configs: res_configs_clone(active.view_of()), index: li, descriptor: .Some(di) }
+                })
+            }
+        }
+    }
+    .Ok(move conflicts)
+}
+
+pub fn op_cm_detect_resource_conflict(
+    st: SetupApiBState,
+    node: u32,
+    id: u32,
+    data_va: u64,
+    length: u32,
+    detected_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if res_out_ok(detected_va, 4u64) is .Err(cr) { return cr }
+    let res = match res_collect_conflicts(st, node, id, data_va, length, flags) {
+        .Ok(v) => move v
+        .Err(cr) => return cr
+    }
+    let _ = guest_wr_u32(detected_va, if res.is_empty() { 0u32 } else { 1u32 })
+    CR_SUCCESS
+}
+
+pub fn op_cm_query_resource_conflict_list(
+    mut st: SetupApiBState,
+    out: u64,
+    node: u32,
+    id: u32,
+    data_va: u64,
+    length: u32,
+    flags: u32,
+    machine: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !cm_local_machine(st, machine) { return CR_CALL_NOT_IMPLEMENTED }
+    if res_out_ok(out, 8u64) is .Err(cr) { return cr }
+    let list = match res_collect_conflicts(st, node, id, data_va, length, flags) {
+        .Ok(v) => move v
+        .Err(cr) => return cr
+    }
+    let h = st_next_cookie(mut st)
+    st.conflict_lists.insert(h, move list)
+    let _ = guest_wr_u64(out, h)
+    CR_SUCCESS
+}
+
+pub fn op_cm_free_resource_conflict_handle(mut st: SetupApiBState, handle: u64) -> u32 {
+    if st.conflict_lists.remove(handle).is_some() { CR_SUCCESS } else { CR_INVALID_CONFLICT_LIST }
+}
+
+pub fn op_cm_get_resource_conflict_count(
+    st: SetupApiBState,
+    handle: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if res_out_ok(count_va, 4u64) is .Err(cr) { return cr }
+    let .Some(recs) = st.conflict_lists.get_view(handle) else { return CR_INVALID_CONFLICT_LIST }
+    let _ = guest_wr_u32(count_va, recs.len().to_u32())
+    CR_SUCCESS
+}
+
+pub fn op_cm_get_resource_conflict_details(
+    mut st: SetupApiBState,
+    handle: u64,
+    index: u32,
+    out: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(out, 8u64, false) { return CR_INVALID_POINTER }
+    let size: u64 = if wide { 552u64 } else { 288u64 }
+    if (guest_rd_u32(out) ?? 0u32).to_u64() != size { return CR_INVALID_STRUCTURE_SIZE }
+    let mask = guest_rd_u32(out + 4u64) ?? 0u32
+    if (mask & not32(15u32)) != 0u32 { return CR_INVALID_FLAG }
+    if !accessible(out, size, true) { return CR_INVALID_POINTER }
+    let (item_node, item_desc, item_cur) = match st.conflict_lists.get_view(handle) {
+        .None => return CR_INVALID_CONFLICT_LIST
+        .Some(recs) => match recs.get_view(index.to_u64()) {
+            .None => return CR_INVALID_INDEX
+            .Some(it) => (it.node, it.description.clone(), res_cursor_clone(it.cursor))
+        }
+    }
+    let (raw, units) = encode_text_z(item_desc, wide)
+    if (mask & 8u32) != 0u32 && units > 260u64 { return CR_BUFFER_SMALL }
+    if (mask & 2u32) != 0u32 {
+        if res_output_cursor(mut st, move item_cur, out + 16u64) is .Err(cr) { return cr }
+    }
+    if (mask & 1u32) != 0u32 { let _ = guest_wr_u32(out + 8u64, item_node) }
+    if (mask & 4u32) != 0u32 {
+        let _ = guest_wr_u32(out + 24u64, if item_node == ROOT_DEVINST { 2u32 } else { 0u32 })
+    }
+    if (mask & 8u32) != 0u32 { let _ = guest_write_exact(out + 28u64, raw.view_of()) }
+    CR_SUCCESS
+}

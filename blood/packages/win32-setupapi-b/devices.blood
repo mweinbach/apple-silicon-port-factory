@@ -1,0 +1,1272 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/devices.rs and devices/managed.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/{devinst.c,tests/devinst.c} and
+// include/setupapi.h. Copyright (C) 2000 Andreas Mohr for CodeWeavers.
+
+/// `HDEVINFO` device-info sets and managed guest-created `ROOT\` device
+/// lifecycle (`23` missing `setupapi.dll` exports; the `11` exports already
+/// registered by `win32_setupapi` are skipped from registration).
+namespace win32_setupapi_b
+
+priv const DEV_DATA_SIZE: u32 = 32u32
+priv const SONY_VID: u16 = 0x054Cu16
+priv const DUALSENSE_PID: u16 = 0x0CE6u16
+priv const DUALSENSE_EDGE_PID: u16 = 0x0DF2u16
+
+/// Unified device/interface snapshot identity shared across `SetupDi`, `CM_*`,
+/// and `DevQuery`.
+priv enum DevEntryKind {
+    Root
+    Hid {
+        dev: HostHidDevice
+        hid_index: u32
+    }
+    Display(HostDisplayAdapter)
+    Guest {
+        inst: u32
+        iface_path: Option<str>
+    }
+}
+
+priv struct AttachedIface {
+    entry: DevEntryKind
+    cookie: u64
+}
+
+priv struct DevRecord {
+    entry: DevEntryKind
+    device_cookie: u64
+    interfaces: Vec<AttachedIface>
+    install: InstallParams
+}
+
+priv struct DevSet {
+    class_guid: Option<port_bytes.Guid>
+    devices: Vec<DevRecord>
+    selected: Option<u64>
+    install: InstallParams
+}
+
+priv struct InterfaceDefaults {
+    hid: Option<str>
+    display: Option<str>
+}
+
+priv fn hid_clone(d: HostHidDevice) -> HostHidDevice {
+    HostHidDevice {
+        inst: d.inst
+        path: d.path.clone()
+        vendor_id: d.vendor_id
+        product_id: d.product_id
+        version: d.version
+        usage_page: d.usage_page
+        usage: d.usage
+        location: d.location
+        device_id: d.device_id
+        bluetooth: d.bluetooth
+        connected: d.connected
+        product: d.product.clone()
+        container_id: d.container_id
+    }
+}
+
+priv fn disp_clone(d: HostDisplayAdapter) -> HostDisplayAdapter {
+    HostDisplayAdapter {
+        name: d.name.clone()
+        vendor_name: d.vendor_name.clone()
+        vendor_id: d.vendor_id
+        device_id: d.device_id
+        subsys_id: d.subsys_id
+        pci_id: d.pci_id.clone()
+        instance_id: d.instance_id.clone()
+        interface_path: d.interface_path.clone()
+        adapter_luid: d.adapter_luid
+    }
+}
+
+priv fn dev_clone(e: DevEntryKind) -> DevEntryKind {
+    match e {
+        .Root => .Root
+        .Hid { dev, hid_index } => .Hid { dev: hid_clone(dev), hid_index }
+        .Display(d) => .Display(disp_clone(d))
+        .Guest { inst, iface_path } => .Guest {
+            inst
+            iface_path: match iface_path {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn dev_class_guid(st: SetupApiBState, e: DevEntryKind) -> port_bytes.Guid {
+    match e {
+        .Root => port_bytes.Guid.nil()
+        .Hid { .. } => GUID_HIDCLASS
+        .Display(_) => GUID_DEVCLASS_DISPLAY
+        .Guest { inst, .. } => {
+            match st.local_nodes.get_view(inst) {
+                .Some(n) => n.class_guid
+                .None => port_bytes.Guid.nil()
+            }
+        }
+    }
+}
+
+priv fn dev_iface_guid(st: SetupApiBState, e: DevEntryKind) -> Option<port_bytes.Guid> {
+    match e {
+        .Root => .None
+        .Hid { .. } => .Some(GUID_DEVINTERFACE_HID)
+        .Display(_) => .Some(GUID_DEVINTERFACE_DISPLAY_ADAPTER)
+        .Guest { inst, iface_path } => {
+            let .Some(p) = iface_path else { return .None }
+            let .Some(n) = st.local_nodes.get_view(inst) else { return .None }
+            for i in 0u64..n.interfaces.len() {
+                if ascii_eq_ignore_case(n.interfaces[i].path, p) {
+                    return .Some(n.interfaces[i].class_guid)
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn dev_iface_active(st: SetupApiBState, e: DevEntryKind) -> bool {
+    match e {
+        .Root => false
+        .Hid { dev, .. } => dev.connected
+        .Display(_) => true
+        .Guest { inst, iface_path } => {
+            let .Some(p) = iface_path else { return false }
+            let .Some(n) = st.local_nodes.get_view(inst) else { return false }
+            if !loc_node_present(n) || n.problem != 0u32 { return false }
+            for i in 0u64..n.interfaces.len() {
+                let ep = n.interfaces[i]
+                if ascii_eq_ignore_case(ep.path, p) {
+                    return !ep.removed && ep.enabled
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn dev_inst(e: DevEntryKind) -> u32 {
+    match e {
+        .Root => ROOT_DEVINST
+        .Hid { dev, .. } => dev.inst
+        .Display(_) => DISPLAY_DEVINST
+        .Guest { inst, .. } => inst
+    }
+}
+
+priv fn dev_iface_path(e: DevEntryKind) -> Option<str> {
+    match e {
+        .Root => .None
+        .Hid { dev, .. } => .Some(dev.path.clone())
+        .Display(d) => .Some(d.interface_path.clone())
+        .Guest { iface_path, .. } => match iface_path {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+    }
+}
+
+priv fn dev_hid_instance_id(vid: u16, pid: u16, idx: u32) -> str {
+    "HID\\VID_${fmt_hex_u32_min4(vid.to_u32())}&PID_${fmt_hex_u32_min4(pid.to_u32())}\\${idx}"
+}
+
+priv fn dev_instance_id(st: SetupApiBState, e: DevEntryKind) -> str {
+    match e {
+        .Root => ROOT_ID.clone()
+        .Hid { dev, hid_index } => dev_hid_instance_id(dev.vendor_id, dev.product_id, hid_index)
+        .Display(d) => d.instance_id.clone()
+        .Guest { inst, .. } => match st.local_nodes.get_view(inst) {
+            .Some(n) => n.id.clone()
+            .None => ""
+        }
+    }
+}
+
+priv fn dev_container_guid(st: SetupApiBState, e: DevEntryKind) -> Option<port_bytes.Guid> {
+    match e {
+        .Root => .None
+        .Display(_) => .Some(GUID_INTERNAL_CONTAINER)
+        .Hid { dev, .. } => {
+            if dev.container_id is .Some(g) { return .Some(g) }
+            let a = 0xA2C0_0000u32 ^ dev.location
+            let bt_bits: u16 = if dev.bluetooth { 1u16 << 12u16 } else { 0u16 }
+            let d3 = 0x8000u16 | bt_bits | (dev.version & 0x0FFFu16)
+            let hi = ((dev.device_id >> 32u64) & 0xFFFFu64).to_u16()
+            let lo = (dev.device_id & 0xFFFF_FFFFu64).to_u32()
+            .Some(port_bytes.Guid {
+                data1: a
+                data2: dev.vendor_id
+                data3: dev.product_id
+                data4: [
+                    ((d3 >> 8u16) & 0xFFu16).to_u8(),
+                    (d3 & 0xFFu16).to_u8(),
+                    ((hi >> 8u16) & 0xFFu16).to_u8(),
+                    (hi & 0xFFu16).to_u8(),
+                    ((lo >> 24u32) & 0xFFu32).to_u8(),
+                    ((lo >> 16u32) & 0xFFu32).to_u8(),
+                    ((lo >> 8u32) & 0xFFu32).to_u8(),
+                    (lo & 0xFFu32).to_u8(),
+                ]
+            })
+        }
+        .Guest { inst, .. } => {
+            let .Some(n) = st.local_nodes.get_view(inst) else { return .None }
+            if n.software is .Some(sw) { sw.container } else { .None }
+        }
+    }
+}
+
+priv fn dev_is_guest_removed(st: SetupApiBState, e: DevEntryKind) -> bool {
+    match e {
+        .Guest { inst, .. } => match st.local_nodes.get_view(inst) {
+            .Some(n) => n.removed
+            .None => true
+        }
+        _ => false
+    }
+}
+
+priv fn dev_is_guest_iface_removed(st: SetupApiBState, e: DevEntryKind) -> bool {
+    match e {
+        .Guest { inst, iface_path } => {
+            let .Some(p) = iface_path else { return false }
+            let .Some(n) = st.local_nodes.get_view(inst) else { return true }
+            if n.removed { return true }
+            for i in 0u64..n.interfaces.len() {
+                if ascii_eq_ignore_case(n.interfaces[i].path, p) {
+                    return n.interfaces[i].removed
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn dev_defaults_read(only: Option<port_bytes.Guid>) -> InterfaceDefaults needs { SetupApiBHost } {
+    let hid: Option<str> = if only is .Some(g) && g != GUID_DEVINTERFACE_HID {
+        .None
+    } else {
+        reg_default_interface(GUID_DEVINTERFACE_HID)
+    }
+    let display: Option<str> = if only is .Some(g) && g != GUID_DEVINTERFACE_DISPLAY_ADAPTER {
+        .None
+    } else {
+        reg_default_interface(GUID_DEVINTERFACE_DISPLAY_ADAPTER)
+    }
+    InterfaceDefaults { hid, display }
+}
+
+priv fn dev_iface_flags(st: SetupApiBState, defs: InterfaceDefaults, e: DevEntryKind) -> u32 {
+    if e is .Guest { iface_path: .Some(_), .. } {
+        if dev_is_guest_removed(st, e) || dev_is_guest_iface_removed(st, e) {
+            return SPINT_REMOVED
+        }
+        return if dev_iface_active(st, e) { SPINT_ACTIVE } else { 0u32 }
+    }
+    if !dev_iface_active(st, e) { return SPINT_REMOVED }
+    let pub_path: Option<str> = match e {
+        .Hid { .. } => match defs.hid { .Some(s) => .Some(s.clone()), .None => .None }
+        .Display(_) => match defs.display { .Some(s) => .Some(s.clone()), .None => .None }
+        _ => .None
+    }
+    if pub_path is .Some(exp) {
+        if dev_iface_path(e) is .Some(act) {
+            if ascii_eq_ignore_case(exp, act) { return SPINT_ACTIVE | SPINT_DEFAULT }
+        }
+    }
+    SPINT_ACTIVE
+}
+
+priv fn dev_check_output(out: u64) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if out == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !accessible(out, DEV_DATA_SIZE.to_u64(), true) { return .Err(ERROR_INVALID_USER_BUFFER) }
+    let cb = guest_rd_u32(out) ?? 0u32
+    if cb != DEV_DATA_SIZE { return .Err(ERROR_INVALID_USER_BUFFER) }
+    .Ok(())
+}
+
+priv fn dev_write_device(st: SetupApiBState, rec: DevRecord, out: u64) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let _ = dev_check_output(out)?
+    let _ = guest_wr_guid(out + 4u64, dev_class_guid(st, rec.entry))
+    let _ = guest_wr_u32(out + 20u64, dev_inst(rec.entry))
+    let _ = guest_wr_u64(out + 24u64, rec.device_cookie)
+    .Ok(())
+}
+
+priv fn dev_write_interface(
+    st: SetupApiBState,
+    att: AttachedIface,
+    out: u64,
+    defs: InterfaceDefaults,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let _ = dev_check_output(out)?
+    let .Some(ig) = dev_iface_guid(st, att.entry) else { return .Err(ERROR_NO_SUCH_DEVICE_INTERFACE) }
+    let flags = dev_iface_flags(st, defs, att.entry)
+    let _ = guest_wr_guid(out + 4u64, ig)
+    let _ = guest_wr_u32(out + 20u64, flags)
+    let _ = guest_wr_u64(out + 24u64, att.cookie)
+    .Ok(())
+}
+
+priv fn dev_finish(res: Result<(), u32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(_) => {
+            set_err(ERROR_SUCCESS)
+            WIN32_TRUE
+        }
+        .Err(e) => {
+            set_err(e)
+            WIN32_FALSE
+        }
+    }
+}
+
+priv fn dev_opt_class(va: u64) -> Result<Option<port_bytes.Guid>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if va == 0u64 { return .Ok(.None) }
+    match guest_rd_guid(va) {
+        .Some(g) => .Ok(.Some(g))
+        .None => .Err(ERROR_INVALID_PARAMETER)
+    }
+}
+
+priv fn dev_check_local(machine_va: u64, reserved: u64, wide: bool) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if reserved != 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let m = guest_opt_text(machine_va, wide)?
+    if m is .Some(name) {
+        if !name.is_empty() { return .Err(ERROR_INVALID_MACHINENAME) }
+    }
+    .Ok(())
+}
+
+priv fn dev_setup_status(cr: u32) -> u32 {
+    if cr == CR_NO_SUCH_DEVNODE { return ERROR_NO_SUCH_DEVINST }
+    if cr == CR_ALREADY_SUCH_DEVNODE { return ERROR_DEVINST_ALREADY_EXISTS }
+    if cr == CR_INVALID_DEVICE_ID { return ERROR_INVALID_DEVINST_NAME }
+    if cr == CR_DEVICE_INTERFACE_ACTIVE { return 0xE000_021Bu32 }
+    if cr == CR_NO_SUCH_DEVICE_INTERFACE { return ERROR_NO_SUCH_DEVICE_INTERFACE }
+    op_cm_map_cr_to_win32_err(cr, ERROR_INVALID_PARAMETER)
+}
+
+priv fn dev_create_set(mut st: SetupApiBState, class_opt: Option<port_bytes.Guid>, parent: u64) -> u64 {
+    let cookie = st_next_cookie(mut st)
+    let cls: Option<port_bytes.Guid> = match class_opt {
+        .Some(g) => if g == port_bytes.Guid.nil() { .None } else { .Some(g) }
+        .None => .None
+    }
+    st.dev_sets.insert(cookie, DevSet {
+        class_guid: cls
+        devices: []
+        selected: .None
+        install: ins_params_new(parent)
+    })
+    cookie
+}
+
+priv fn dev_set_attach(
+    st: SetupApiBState,
+    mut next_cookie_out: u64,
+    mut list: DevSet,
+    index: u64,
+    move entry: DevEntryKind,
+) -> (u64, u64) {
+    let active = dev_iface_active(st, entry)
+    let new_path = dev_iface_path(entry)
+    if active && new_path is .Some(np) {
+        for i in 0u64..list.devices.len() {
+            if i == index { continue }
+            let keep: Vec<AttachedIface> = []
+            let old_len = list.devices[i].interfaces.len()
+            for j in 0u64..old_len {
+                let att = list.devices[i].interfaces[j]
+                let att_act = dev_iface_active(st, att.entry)
+                let same = match dev_iface_path(att.entry) {
+                    .Some(op) => ascii_eq_ignore_case(op, np)
+                    .None => false
+                }
+                if att_act || !same {
+                    keep.push(AttachedIface { entry: dev_clone(att.entry), cookie: att.cookie })
+                }
+            }
+            list.devices[i].interfaces = move keep
+        }
+    }
+    let rec_ifaces = list.devices[index].interfaces.view_of()
+    for j in 0u64..rec_ifaces.len() {
+        let same = match (dev_iface_path(rec_ifaces[j].entry), dev_iface_path(entry)) {
+            (.Some(a), .Some(b)) => ascii_eq_ignore_case(a, b)
+            (.None, .None) => true
+            _ => false
+        }
+        if same {
+            return (j, next_cookie_out)
+        }
+    }
+    let pos = list.devices[index].interfaces.len()
+    let c = next_cookie_out
+    next_cookie_out += 1u64
+    list.devices[index].interfaces.push(AttachedIface { entry: move entry, cookie: c })
+    (pos, next_cookie_out)
+}
+
+priv fn dev_set_insert(
+    mut st: SetupApiBState,
+    mut list: DevSet,
+    entry: DevEntryKind,
+    with_iface: bool,
+    parent: u64,
+) -> u64 {
+    let want_inst = dev_inst(entry)
+    let found: Option<u64> = .None
+    for i in 0u64..list.devices.len() {
+        if dev_inst(list.devices[i].entry) == want_inst {
+            found = .Some(i)
+            break
+        }
+    }
+    let index = match found {
+        .Some(i) => i
+        .None => {
+            let idx = list.devices.len()
+            let base_entry = match entry {
+                .Guest { inst, .. } => DevEntryKind.Guest { inst, iface_path: .None }
+                _ => dev_clone(entry)
+            }
+            let dc = st_next_cookie(mut st)
+            let p = if parent == 0u64 { list.install.parent } else { parent }
+            list.devices.push(DevRecord {
+                entry: move base_entry
+                device_cookie: dc
+                interfaces: []
+                install: ins_params_new(p)
+            })
+            idx
+        }
+    }
+    if with_iface && dev_iface_guid(st, entry).is_some() {
+        let nc = st.next_cookie
+        let (_, nc2) = dev_set_attach(st, mut nc, mut list, index, dev_clone(entry))
+        st.next_cookie = nc2
+    }
+    index
+}
+
+priv fn dev_set_raw_index(
+    list: DevSet,
+    data: u64,
+    is_iface: bool,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(data, DEV_DATA_SIZE.to_u64(), false) { return .Err(ERROR_INVALID_PARAMETER) }
+    if (guest_rd_u32(data) ?? 0u32) != DEV_DATA_SIZE { return .Err(ERROR_INVALID_PARAMETER) }
+    let cookie = guest_rd_u64(data + 24u64) ?? 0u64
+    for i in 0u64..list.devices.len() {
+        let rec = list.devices[i]
+        if is_iface {
+            for j in 0u64..rec.interfaces.len() {
+                if rec.interfaces[j].cookie == cookie { return .Ok(i) }
+            }
+        } else if rec.device_cookie == cookie {
+            return .Ok(i)
+        }
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+priv fn dev_set_index(
+    st: SetupApiBState,
+    list: DevSet,
+    data: u64,
+    is_iface: bool,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let idx = dev_set_raw_index(list, data, is_iface)?
+    if dev_is_guest_removed(st, list.devices[idx].entry) {
+        return .Err(ERROR_NO_SUCH_DEVINST)
+    }
+    .Ok(idx)
+}
+
+priv fn dev_set_attached(
+    st: SetupApiBState,
+    list: DevSet,
+    data: u64,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let idx = dev_set_index(st, list, data, true)?
+    let cookie = guest_rd_u64(data + 24u64) ?? 0u64
+    for j in 0u64..list.devices[idx].interfaces.len() {
+        if list.devices[idx].interfaces[j].cookie == cookie {
+            return .Ok((idx, j))
+        }
+    }
+    .Err(ERROR_NO_SUCH_DEVICE_INTERFACE)
+}
+
+priv fn dev_lookup_entry(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    is_iface: bool,
+) -> Result<DevEntryKind, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.get_view(set_h) else { return .Err(ERROR_INVALID_HANDLE) }
+    if is_iface {
+        let (idx, link) = dev_set_attached(st, list, data)?
+        let e = list.devices[idx].interfaces[link].entry
+        if dev_is_guest_iface_removed(st, e) { return .Err(ERROR_NO_SUCH_DEVICE_INTERFACE) }
+        .Ok(dev_clone(e))
+    } else {
+        let idx = dev_set_index(st, list, data, false)?
+        .Ok(dev_clone(list.devices[idx].entry))
+    }
+}
+
+priv fn dev_lookup_set_class(st: SetupApiBState, set_h: u64) -> Result<Option<port_bytes.Guid>, u32> {
+    let .Some(list) = st.dev_sets.get_view(set_h) else { return .Err(ERROR_INVALID_HANDLE) }
+    .Ok(list.class_guid)
+}
+
+priv fn dev_write_text(
+    text: str,
+    out: u64,
+    cap: u32,
+    required: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let (raw, units) = encode_text_z(text, wide)
+    if units > std.u32.MAX.to_u64() { return .Err(ERROR_INVALID_DATA) }
+    let count = units.to_u32()
+    if required != 0u64 && !accessible(required, 4u64, true) { return .Err(ERROR_INVALID_PARAMETER) }
+    if out != 0u64 && cap >= count && !accessible(out, raw.len(), true) {
+        return .Err(ERROR_INVALID_USER_BUFFER)
+    }
+    if required != 0u64 { let _ = guest_wr_u32(required, count) }
+    if out == 0u64 || cap < count { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    let _ = guest_write_exact(out, raw.view_of())
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Missing SetupDi* device-info-set exports (17 exports)
+// ---------------------------------------------------------------------------
+
+pub fn op_setup_di_create_device_info_list(
+    mut st: SetupApiBState,
+    class_va: u64,
+    parent: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    match dev_opt_class(class_va) {
+        .Ok(g) => {
+            set_err(ERROR_SUCCESS)
+            dev_create_set(mut st, g, parent)
+        }
+        .Err(e) => {
+            set_err(e)
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+pub fn op_setup_di_create_device_info_list_ex(
+    mut st: SetupApiBState,
+    class_va: u64,
+    parent: u64,
+    machine_va: u64,
+    reserved: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if dev_check_local(machine_va, reserved, wide) is .Err(e) {
+        set_err(e)
+        return INVALID_HANDLE_VALUE
+    }
+    op_setup_di_create_device_info_list(mut st, class_va, parent)
+}
+
+pub fn op_setup_di_get_device_info_list_class(
+    st: SetupApiBState,
+    set_h: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    if !accessible(out, 16u64, true) { return dev_finish(.Err(ERROR_INVALID_PARAMETER)) }
+    let .Some(cls) = list.class_guid else { return dev_finish(.Err(ERROR_NO_ASSOCIATED_CLASS)) }
+    let _ = guest_wr_guid(out, cls)
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_get_device_info_list_detail(
+    st: SetupApiBState,
+    set_h: u64,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let raw_sz: u64 = 32u64 + 263u64 * (if wide { 2u64 } else { 1u64 })
+    let expected = ((raw_sz + 7u64) & not64(7u64)).to_u32()
+    let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    if !accessible(out, expected.to_u64(), true) || (guest_rd_u32(out) ?? 0u32) != expected {
+        return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let _ = guest_wr_guid(out + 4u64, list.class_guid ?? port_bytes.Guid.nil())
+    let _ = guest_wr_u64(out + 24u64, 0u64)
+    if wide { let _ = guest_wr_u16(out + 32u64, 0u16) } else { let _ = guest_wr_u8(out + 32u64, 0u8) }
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_get_class_devs_ex(
+    mut st: SetupApiBState,
+    class_va: u64,
+    enum_va: u64,
+    parent: u64,
+    flags: u32,
+    existing: u64,
+    machine_va: u64,
+    reserved: u64,
+    wide: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if dev_check_local(machine_va, reserved, wide) is .Err(e) {
+        set_err(e)
+        return INVALID_HANDLE_VALUE
+    }
+    let all = (flags & DIGCF_ALLCLASSES) != 0u32
+    let interfaces = (flags & DIGCF_DEVICEINTERFACE) != 0u32
+    if !all && class_va == 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return INVALID_HANDLE_VALUE
+    }
+    let valid_mask = DIGCF_DEFAULT | DIGCF_PRESENT | DIGCF_ALLCLASSES | DIGCF_PROFILE | DIGCF_DEVICEINTERFACE
+    if (flags & not32(valid_mask)) != 0u32 {
+        set_err(ERROR_INVALID_FLAGS)
+        return INVALID_HANDLE_VALUE
+    }
+    let guid: Option<port_bytes.Guid> = if all {
+        .None
+    } else {
+        match dev_opt_class(class_va) {
+            .Ok(g) => g
+            .Err(e) => {
+                set_err(e)
+                return INVALID_HANDLE_VALUE
+            }
+        }
+    }
+    let setup_class: Option<port_bytes.Guid> = if interfaces { .None } else { guid }
+    let filter_opt: Option<str> = match guest_opt_text(enum_va, wide) {
+        .Ok(.Some(s)) => .Some(ascii_upper_str(s))
+        .Ok(.None) => .None
+        .Err(e) => {
+            set_err(e)
+            return INVALID_HANDLE_VALUE
+        }
+    }
+    let bus_opt: Option<str> = if filter_opt is .Some(f) {
+        let parts = f.split("\\")
+        if parts.len() > 3u64 {
+            set_err(ERROR_INVALID_DATA)
+            return INVALID_HANDLE_VALUE
+        }
+        for i in 0u64..parts.len() {
+            if parts[i].is_empty() {
+                set_err(ERROR_INVALID_DATA)
+                return INVALID_HANDLE_VALUE
+            }
+        }
+        .Some(parts[0u64].clone())
+    } else {
+        .None
+    }
+    let restriction: Option<port_bytes.Guid> = if existing == 0u64 {
+        setup_class
+    } else {
+        match st.dev_sets.get_view(existing) {
+            .None => {
+                set_err(ERROR_INVALID_HANDLE)
+                return INVALID_HANDLE_VALUE
+            }
+            .Some(list) => {
+                if setup_class is .Some(sc) {
+                    if list.class_guid != .Some(sc) {
+                        set_err(ERROR_CLASS_MISMATCH)
+                        return INVALID_HANDLE_VALUE
+                    }
+                }
+                list.class_guid
+            }
+        }
+    }
+    let need_def = interfaces && (flags & DIGCF_DEFAULT) != 0u32
+    let defs = if need_def { dev_defaults_read(guid) } else { InterfaceDefaults { hid: .None, display: .None } }
+    let match_hid = (if bus_opt is .Some(b) { b == "HID" } else { true })
+        && (if restriction is .Some(r) { r == GUID_HIDCLASS } else { true })
+        && (if guid is .Some(g) { g == (if interfaces { GUID_DEVINTERFACE_HID } else { GUID_HIDCLASS }) } else { true })
+        && (!need_def || defs.hid.is_some())
+    let match_pci = (if bus_opt is .Some(b) { b == "PCI" } else { true })
+        && (if restriction is .Some(r) { r == GUID_DEVCLASS_DISPLAY } else { true })
+        && (if guid is .Some(g) { g == (if interfaces { GUID_DEVINTERFACE_DISPLAY_ADAPTER } else { GUID_DEVCLASS_DISPLAY }) } else { true })
+        && (!need_def || defs.display.is_some())
+    let snap = cm_snapshot(match_hid, match_pci)
+    let want_guest = if bus_opt is .Some(b) { b == "ROOT" || b == "SWD" } else { true }
+    if want_guest {
+        let g_list = loc_entries(st, interfaces, (flags & DIGCF_PRESENT) == 0u32)
+        for i in 0u64..g_list.len() {
+            let .Some(ge) = g_list.get_view(i) else { break }
+            let id = dev_instance_id(st, ge)
+            let b_ok = if bus_opt is .Some(b) { ascii_starts_with_ic(id, "${b}\\") } else { true }
+            let r_ok = if restriction is .Some(r) { dev_class_guid(st, ge) == r } else { true }
+            let g_ok = if guid is .Some(g) {
+                if interfaces { dev_iface_guid(st, ge) == .Some(g) } else { dev_class_guid(st, ge) == g }
+            } else { true }
+            if b_ok && r_ok && g_ok {
+                snap.push(dev_clone(ge))
+            }
+        }
+    }
+    let set_h = if existing == 0u64 { dev_create_set(mut st, setup_class, parent) } else { existing }
+    let .Some(list) = st.dev_sets.remove(set_h) else {
+        set_err(ERROR_INVALID_HANDLE)
+        return INVALID_HANDLE_VALUE
+    }
+    for i in 0u64..snap.len() {
+        let .Some(dev) = snap.get_view(i) else { break }
+        if need_def && (dev_iface_flags(st, defs, dev) & SPINT_DEFAULT) == 0u32 { continue }
+        if filter_opt is .Some(f) && f.contains("\\") {
+            let cand = dev_instance_id(st, dev)
+            let base_ok = match rfind_byte(cand, '\\') {
+                .Some(pos) => ascii_eq_ignore_case(cand[0u64..pos].clone(), f)
+                .None => false
+            }
+            if !ascii_eq_ignore_case(cand, f) && !base_ok { continue }
+        }
+        let _ = dev_set_insert(mut st, mut list, dev_clone(dev), true, parent)
+    }
+    st.dev_sets.insert(set_h, move list)
+    set_err(ERROR_SUCCESS)
+    set_h
+}
+
+pub fn op_setup_di_open_device_info(
+    mut st: SetupApiBState,
+    set_h: u64,
+    inst_va: u64,
+    parent: u64,
+    flags: u32,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !st.dev_sets.contains(set_h) { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let raw_id = match guest_opt_text(inst_va, wide) {
+        .Ok(.Some(s)) => if s.is_empty() { ROOT_ID.clone() } else { move s }
+        .Ok(.None) => ROOT_ID.clone()
+        .Err(e) => return dev_finish(.Err(e))
+    }
+    let parts = raw_id.split("\\")
+    if win32_rt_base.utf16_code_unit_len(raw_id) >= MAX_DEVICE_ID_LEN || parts.len() != 3u64
+        || parts[0u64].is_empty() || parts[1u64].is_empty() || parts[2u64].is_empty()
+    {
+        return dev_finish(.Err(ERROR_INVALID_DEVINST_NAME))
+    }
+    if (flags & not32(6u32)) != 0u32 { return dev_finish(.Err(ERROR_INVALID_FLAGS)) }
+    if (flags & 4u32) != 0u32 { return dev_finish(.Err(ERROR_NOT_SUPPORTED)) }
+    let .Some(dev) = cm_instance_entry(st, raw_id) else { return dev_finish(.Err(ERROR_NO_SUCH_DEVINST)) }
+    if dev is .Guest { inst, .. } {
+        let .Some(n) = st.local_nodes.get_view(inst) else { return dev_finish(.Err(ERROR_NO_SUCH_DEVINST)) }
+        if !loc_node_present(n) { return dev_finish(.Err(ERROR_NO_SUCH_DEVINST)) }
+    }
+    let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let dev_cls = dev_class_guid(st, dev)
+    if list.class_guid is .Some(lc) && lc != dev_cls {
+        st.dev_sets.insert(set_h, move list)
+        return dev_finish(.Err(ERROR_CLASS_MISMATCH))
+    }
+    let idx = dev_set_insert(mut st, mut list, dev, false, parent)
+    let res: Result<(), u32> = if out != 0u64 { dev_write_device(st, list.devices[idx], out) } else { .Ok(()) }
+    st.dev_sets.insert(set_h, move list)
+    dev_finish(res)
+}
+
+pub fn op_setup_di_create_device_interface(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    class_va: u64,
+    ref_va: u64,
+    flags: u32,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let (token, entry) = match st.dev_sets.get_view(set_h) {
+        .None => return dev_finish(.Err(ERROR_INVALID_HANDLE))
+        .Some(list) => match dev_set_index(st, list, data, false) {
+            .Err(e) => return dev_finish(.Err(e))
+            .Ok(idx) => (list.devices[idx].device_cookie, dev_clone(list.devices[idx].entry))
+        }
+    }
+    let cls = match dev_opt_class(class_va) {
+        .Ok(.Some(g)) => g
+        .Ok(.None) => return dev_finish(.Err(ERROR_INVALID_USER_BUFFER))
+        .Err(e) => return dev_finish(.Err(e))
+    }
+    if flags != 0u32 { return dev_finish(.Err(ERROR_INVALID_FLAGS)) }
+    if entry is .Guest { inst, .. } {
+        let ref_str = match guest_opt_text(ref_va, wide) {
+            .Ok(s) => s ?? ""
+            .Err(e) => return dev_finish(.Err(e))
+        }
+        let ep = match loc_attach(mut st, inst, cls, ref_str) {
+            .Ok(e) => move e
+            .Err(cr) => return dev_finish(.Err(dev_setup_status(cr)))
+        }
+        return dev_finish(dev_attach_endpoint(mut st, set_h, token, ep, out))
+    }
+    if !dev_iface_active(st, entry) { return dev_finish(.Err(ERROR_NO_SUCH_DEVINST)) }
+    let unit_sz: u64 = if wide { 2u64 } else { 1u64 }
+    if ref_va != 0u64 && !accessible(ref_va, unit_sz, false) {
+        return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let referenced = if ref_va == 0u64 {
+        false
+    } else if wide {
+        (guest_rd_u16(ref_va) ?? 0u16) != 0u16
+    } else {
+        (guest_rd_u8(ref_va) ?? 0u8) != 0u8
+    }
+    if dev_iface_guid(st, entry) != .Some(cls) || referenced {
+        return dev_finish(.Err(ERROR_NOT_SUPPORTED))
+    }
+    if reg_ensure_interface_parameters(st, entry) is .Err(e) { return dev_finish(.Err(e)) }
+    let defs = dev_defaults_read(.Some(cls))
+    let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let found: Option<u64> = .None
+    for i in 0u64..list.devices.len() {
+        if list.devices[i].device_cookie == token {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        st.dev_sets.insert(set_h, move list)
+        return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let nc = st.next_cookie
+    let (pos, nc2) = dev_set_attach(st, mut nc, mut list, idx, dev_clone(entry))
+    st.next_cookie = nc2
+    let res: Result<(), u32> = if out != 0u64 { dev_write_interface(st, list.devices[idx].interfaces[pos], out, defs) } else { .Ok(()) }
+    st.dev_sets.insert(set_h, move list)
+    dev_finish(res)
+}
+
+pub fn op_setup_di_open_device_interface(
+    mut st: SetupApiBState,
+    set_h: u64,
+    path_va: u64,
+    flags: u32,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let target = match guest_opt_text(path_va, wide) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+        .Err(e) => return dev_finish(.Err(e))
+    }
+    if (flags & not32(DIODI_NO_ADD)) != 0u32 { return dev_finish(.Err(ERROR_INVALID_FLAGS)) }
+    let defs = if out == 0u64 { InterfaceDefaults { hid: .None, display: .None } } else { dev_defaults_read(.None) }
+    let .Some(list0) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    for i in 0u64..list0.devices.len() {
+        for j in 0u64..list0.devices[i].interfaces.len() {
+            let att = list0.devices[i].interfaces[j]
+            if dev_iface_path(att.entry) is .Some(p) {
+                if ascii_eq_ignore_case(p, target) && (dev_iface_flags(st, defs, att.entry) & SPINT_REMOVED) == 0u32 {
+                    let r: Result<(), u32> = if out != 0u64 { dev_write_interface(st, att, out, defs) } else { .Ok(()) }
+                    return dev_finish(r)
+                }
+            }
+        }
+    }
+    let .Some(device) = cm_interface_entry(st, target) else { return dev_finish(.Err(ERROR_NO_SUCH_DEVICE_INTERFACE)) }
+    if (dev_iface_flags(st, defs, device) & SPINT_REMOVED) != 0u32 {
+        return dev_finish(.Err(ERROR_NO_SUCH_DEVICE_INTERFACE))
+    }
+    let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    if list.class_guid is .Some(lc) && lc != dev_class_guid(st, device) {
+        st.dev_sets.insert(set_h, move list)
+        return dev_finish(.Err(ERROR_CLASS_MISMATCH))
+    }
+    let d_inst = dev_inst(device)
+    if (flags & DIODI_NO_ADD) != 0u32 {
+        let has = false
+        for i in 0u64..list.devices.len() {
+            if dev_inst(list.devices[i].entry) == d_inst { has = true }
+        }
+        if !has {
+            st.dev_sets.insert(set_h, move list)
+            return dev_finish(.Err(ERROR_NO_SUCH_DEVICE_INTERFACE))
+        }
+    }
+    let idx = dev_set_insert(mut st, mut list, dev_clone(device), false, 0u64)
+    let nc = st.next_cookie
+    let (link, nc2) = dev_set_attach(st, mut nc, mut list, idx, move device)
+    st.next_cookie = nc2
+    let res: Result<(), u32> = if out != 0u64 { dev_write_interface(st, list.devices[idx].interfaces[link], out, defs) } else { .Ok(()) }
+    st.dev_sets.insert(set_h, move list)
+    dev_finish(res)
+}
+
+pub fn op_setup_di_delete_device_info(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let idx = match dev_set_raw_index(list, data, false) {
+        .Ok(i) => i
+        .Err(e) => {
+            st.dev_sets.insert(set_h, move list)
+            return dev_finish(.Err(e))
+        }
+    }
+    let rem_cookie = list.devices[idx].device_cookie
+    let rem_entry = dev_clone(list.devices[idx].entry)
+    let new_devs: Vec<DevRecord> = Vec.with_capacity(list.devices.len() - 1u64)
+    let n = list.devices.len()
+    for i in 0u64..n {
+        if (try list.devices.replace(i, DevRecord { entry: .Root, device_cookie: 0u64, interfaces: [], install: ins_params_new(0u64) })) is .Ok(item) {
+            if i != idx { new_devs.push(move item) }
+        }
+    }
+    list.devices = move new_devs
+    if list.selected == .Some(rem_cookie) { list.selected = .None }
+    st.dev_sets.insert(set_h, move list)
+    dev_discard_provisional(mut st, set_h, rem_entry)
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_delete_device_interface_data(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let (idx, link) = match dev_set_attached(st, list, data) {
+        .Ok(v) => v
+        .Err(e) => {
+            st.dev_sets.insert(set_h, move list)
+            return dev_finish(.Err(e))
+        }
+    }
+    let keep: Vec<AttachedIface> = []
+    let n = list.devices[idx].interfaces.len()
+    for j in 0u64..n {
+        if (try list.devices[idx].interfaces.replace(j, AttachedIface { entry: .Root, cookie: 0u64 })) is .Ok(att) {
+            if j != link { keep.push(move att) }
+        }
+    }
+    list.devices[idx].interfaces = move keep
+    st.dev_sets.insert(set_h, move list)
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_set_selected_device(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let idx = match dev_set_index(st, list, data, false) {
+        .Ok(i) => i
+        .Err(e) => {
+            st.dev_sets.insert(set_h, move list)
+            return dev_finish(.Err(e))
+        }
+    }
+    list.selected = .Some(list.devices[idx].device_cookie)
+    st.dev_sets.insert(set_h, move list)
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_get_selected_device(
+    st: SetupApiBState,
+    set_h: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    if dev_check_output(out) is .Err(e) { return dev_finish(.Err(e)) }
+    let .Some(sel) = list.selected else { return dev_finish(.Err(ERROR_NO_DEVICE_SELECTED)) }
+    for i in 0u64..list.devices.len() {
+        if list.devices[i].device_cookie == sel {
+            return dev_finish(dev_write_device(st, list.devices[i], out))
+        }
+    }
+    dev_finish(.Err(ERROR_NO_DEVICE_SELECTED))
+}
+
+// ---------------------------------------------------------------------------
+// Managed guest ROOT device lifecycle (6 exports)
+// ---------------------------------------------------------------------------
+
+priv fn dev_discard_provisional(mut st: SetupApiBState, set_h: u64, e: DevEntryKind) needs {
+    SetupApiBHost,
+} {
+    if e is .Guest { inst, .. } {
+        let should = match st.local_nodes.get_view(inst) {
+            .Some(n) => !n.removed && !loc_node_present(n)
+            .None => false
+        }
+        if should {
+            let _ = loc_remove(mut st, inst, .Some(set_h))
+        }
+    }
+}
+
+priv fn dev_attach_endpoint(
+    mut st: SetupApiBState,
+    set_h: u64,
+    dev_cookie: u64,
+    entry: DevEntryKind,
+    out: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.remove(set_h) else { return .Err(ERROR_INVALID_HANDLE) }
+    let found: Option<u64> = .None
+    for i in 0u64..list.devices.len() {
+        if list.devices[i].device_cookie == dev_cookie {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        st.dev_sets.insert(set_h, move list)
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let nc = st.next_cookie
+    let (pos, nc2) = dev_set_attach(st, mut nc, mut list, idx, dev_clone(entry))
+    st.next_cookie = nc2
+    let empty_defs = InterfaceDefaults { hid: .None, display: .None }
+    let res = if out != 0u64 {
+        dev_write_interface(st, list.devices[idx].interfaces[pos], out, empty_defs)
+    } else {
+        .Ok(())
+    }
+    st.dev_sets.insert(set_h, move list)
+    res
+}
+
+pub fn op_setup_di_create_device_info(
+    mut st: SetupApiBState,
+    set_h: u64,
+    name_va: u64,
+    class_va: u64,
+    desc_va: u64,
+    parent: u64,
+    flags: u32,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let name = match guest_opt_text(name_va, wide) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => return dev_finish(.Err(ERROR_INVALID_DEVINST_NAME))
+        .Err(e) => return dev_finish(.Err(e))
+    }
+    let desc = match guest_opt_text(desc_va, wide) {
+        .Ok(v) => move v
+        .Err(e) => return dev_finish(.Err(e))
+    }
+    if name.is_empty() || win32_rt_base.utf16_code_unit_len(name) >= MAX_DEVICE_ID_LEN {
+        return dev_finish(.Err(ERROR_INVALID_DEVINST_NAME))
+    }
+    if (flags & not32(3u32)) != 0u32 { return dev_finish(.Err(ERROR_INVALID_FLAGS)) }
+    let cls = match dev_opt_class(class_va) {
+        .Ok(.Some(g)) => g
+        .Ok(.None) => return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+        .Err(e) => return dev_finish(.Err(e))
+    }
+    match st.dev_sets.get_view(set_h) {
+        .None => return dev_finish(.Err(ERROR_INVALID_HANDLE))
+        .Some(list) => {
+            if list.class_guid is .Some(lc) && lc != cls {
+                return dev_finish(.Err(ERROR_CLASS_MISMATCH))
+            }
+        }
+    }
+    let inst = match loc_create(mut st, name, (flags & 1u32) != 0u32, cls, move desc, set_h, true) {
+        .Ok(id) => id
+        .Err(cr) => return dev_finish(.Err(dev_setup_status(cr)))
+    }
+    let entry = DevEntryKind.Guest { inst, iface_path: .None }
+    let .Some(list) = st.dev_sets.remove(set_h) else {
+        dev_discard_provisional(mut st, set_h, entry)
+        return dev_finish(.Err(ERROR_INVALID_HANDLE))
+    }
+    let idx = dev_set_insert(mut st, mut list, entry, false, parent)
+    let res: Result<(), u32> = if out != 0u64 { dev_write_device(st, list.devices[idx], out) } else { .Ok(()) }
+    st.dev_sets.insert(set_h, move list)
+    dev_finish(res)
+}
+
+pub fn op_setup_di_register_device_info(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    flags: u32,
+    callback: u64,
+    context: u64,
+    duplicate: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let current = match dev_lookup_entry(st, set_h, data, false) {
+        .Ok(e) => move e
+        .Err(e) => return dev_finish(.Err(e))
+    }
+    if (flags & not32(1u32)) != 0u32 || (callback != 0u64 && flags == 0u32) {
+        return dev_finish(.Err(ERROR_INVALID_FLAGS))
+    }
+    let .Guest { inst, .. } = current else {
+        return dev_finish(if current is .Root { .Err(ERROR_ACCESS_DENIED) } else { .Ok(()) })
+    }
+    let already_present = match st.local_nodes.get_view(inst) {
+        .Some(n) => loc_node_present(n)
+        .None => return dev_finish(.Err(ERROR_NO_SUCH_DEVINST))
+    }
+    if already_present { return dev_finish(.Ok(())) }
+    if callback != 0u64 {
+        if !SetupApiBHost.valid_callback(callback) { return dev_finish(.Err(ERROR_INVALID_PARAMETER)) }
+        if duplicate != 0u64 {
+            if dev_check_output(duplicate) is .Err(e) { return dev_finish(.Err(e)) }
+        }
+        let cur_cls = dev_class_guid(st, current)
+        let cands = cm_snapshot(cur_cls == GUID_HIDCLASS, cur_cls == GUID_DEVCLASS_DISPLAY)
+        let gc = loc_entries(st, false, false)
+        for i in 0u64..gc.len() {
+            cands.push(dev_clone(gc[i]))
+        }
+        for i in 0u64..cands.len() {
+            let .Some(c) = cands.get_view(i) else { break }
+            if dev_inst(c) == inst || dev_class_guid(st, c) != cur_cls { continue }
+            if !SetupApiBHost.valid_callback(callback) { return dev_finish(.Err(ERROR_INVALID_PARAMETER)) }
+            let (info_va, _) = st_vm_alloc(mut st, 64u64)
+            if info_va == 0u64 { return dev_finish(.Err(ERROR_NOT_ENOUGH_MEMORY)) }
+            let _ = guest_wr_u32(info_va, DEV_DATA_SIZE)
+            let .Some(list) = st.dev_sets.remove(set_h) else {
+                st_vm_free(mut st, info_va)
+                return dev_finish(.Err(ERROR_INVALID_HANDLE))
+            }
+            let old_cnt = list.devices.len()
+            let idx = dev_set_insert(mut st, mut list, dev_clone(c), false, 0u64)
+            let token = list.devices[idx].device_cookie
+            let existed = idx < old_cnt
+            let wres = dev_write_device(st, list.devices[idx], info_va)
+            st.dev_sets.insert(set_h, move list)
+            if wres is .Err(e) {
+                st_vm_free(mut st, info_va)
+                return dev_finish(.Err(e))
+            }
+            let status = low_u32(SetupApiBHost.call_guest6(callback, set_h, data, info_va, context, 0u64, 0u64) ?? 0u64)
+            st_vm_free(mut st, info_va)
+            let .Some(list2) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+            let pos_opt: Option<u64> = .None
+            for k in 0u64..list2.devices.len() {
+                if list2.devices[k].device_cookie == token {
+                    pos_opt = .Some(k)
+                    break
+                }
+            }
+            let .Some(pos) = pos_opt else {
+                st.dev_sets.insert(set_h, move list2)
+                return dev_finish(.Err(ERROR_NO_SUCH_DEVINST))
+            }
+            if status == ERROR_DUPLICATE_FOUND && duplicate != 0u64 {
+                let dr = dev_write_device(st, list2.devices[pos], duplicate)
+                st.dev_sets.insert(set_h, move list2)
+                if dr is .Err(e) { return dev_finish(.Err(e)) }
+                return dev_finish(.Err(status))
+            }
+            if !existed {
+                let keep: Vec<DevRecord> = []
+                let n = list2.devices.len()
+                for k in 0u64..n {
+                    if (try list2.devices.replace(k, DevRecord { entry: .Root, device_cookie: 0u64, interfaces: [], install: ins_params_new(0u64) })) is .Ok(it) {
+                        if k != pos { keep.push(move it) }
+                    }
+                }
+                list2.devices = move keep
+                if list2.selected == .Some(token) { list2.selected = .None }
+            }
+            let still_ok = match dev_set_index(st, list2, data, false) {
+                .Ok(ui) => dev_inst(list2.devices[ui].entry) == inst
+                .Err(_) => false
+            }
+            st.dev_sets.insert(set_h, move list2)
+            if !still_ok { return dev_finish(.Err(ERROR_NO_SUCH_DEVINST)) }
+            if status != 0u32 { return dev_finish(.Err(status)) }
+        }
+    }
+    if !accessible(data, DEV_DATA_SIZE.to_u64(), true) { return dev_finish(.Err(ERROR_INVALID_USER_BUFFER)) }
+    if loc_register(mut st, inst) is .Err(cr) { return dev_finish(.Err(dev_setup_status(cr))) }
+    let _ = guest_wr_u32(data + 20u64, inst)
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_remove_device(mut st: SetupApiBState, set_h: u64, data: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    match dev_lookup_entry(st, set_h, data, false) {
+        .Ok(.Guest { inst, .. }) => match loc_remove(mut st, inst, .None) {
+            .Ok(_) => dev_finish(.Ok(()))
+            .Err(cr) => dev_finish(.Err(dev_setup_status(cr)))
+        }
+        .Ok(_) => dev_finish(.Err(ERROR_ACCESS_DENIED))
+        .Err(e) => dev_finish(.Err(e))
+    }
+}
+
+pub fn op_setup_di_get_device_interface_alias(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    class_va: u64,
+    out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let cls = match dev_opt_class(class_va) {
+        .Ok(.Some(g)) => g
+        .Ok(.None) => return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+        .Err(e) => return dev_finish(.Err(e))
+    }
+    if dev_check_output(out) is .Err(e) { return dev_finish(.Err(e)) }
+    let (dev_cookie, orig) = match st.dev_sets.get_view(set_h) {
+        .None => return dev_finish(.Err(ERROR_INVALID_HANDLE))
+        .Some(list) => match dev_set_attached(st, list, data) {
+            .Err(e) => return dev_finish(.Err(e))
+            .Ok((idx, link)) => (list.devices[idx].device_cookie, dev_clone(list.devices[idx].interfaces[link].entry))
+        }
+    }
+    let .Some(alias) = loc_alias(st, orig, cls) else { return dev_finish(.Err(ERROR_NO_SUCH_DEVICE_INTERFACE)) }
+    dev_finish(dev_attach_endpoint(mut st, set_h, dev_cookie, alias, out))
+}
+
+pub fn op_setup_di_remove_device_interface(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let cur = match dev_lookup_entry(st, set_h, data, true) {
+        .Ok(e) => move e
+        .Err(e) => return dev_finish(.Err(e))
+    }
+    if dev_check_output(data) is .Err(e) { return dev_finish(.Err(e)) }
+    if loc_detach(mut st, cur) is .Err(cr) { return dev_finish(.Err(dev_setup_status(cr))) }
+    let old_flags = guest_rd_u32(data + 20u64) ?? 0u32
+    let _ = guest_wr_u32(data + 20u64, (old_flags & not32(SPINT_ACTIVE)) | SPINT_REMOVED)
+    dev_finish(.Ok(()))
+}

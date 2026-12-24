@@ -1,0 +1,937 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/cfgmgr/{ranges,icons,notifications,callback}.rs.
+// Adapted from Wine 12.0-rc2 dlls/cfgmgr32/notification.c, include/cfgmgr32.h,
+// include/devguid.h, and include/setupapi.h. Copyright (C) 2000 Andreas Mohr,
+// 2004 CodeWeavers (Aric Stewart), 2005 Mike McCormack, 2023 Mohamad Al-Jaf,
+// and 2025 Vibhav Pant.
+
+/// Inclusive 64-bit resource range lists (`12` exports), setup class icons and
+/// owned image lists (`8` exports), and Configuration Manager notification
+/// registration (`2` exports + `notify_hid_change`). Total: `22` exports.
+namespace win32_setupapi_b
+
+// ---------------------------------------------------------------------------
+// cfgmgr/ranges.rs (12 exports)
+// ---------------------------------------------------------------------------
+
+priv const RNG_KEEP_NONCONFLICTING: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+priv struct RangeSpan {
+    low: u64
+    high: u64
+}
+
+priv struct RangeList {
+    spans: Vec<RangeSpan>
+    tokens: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct RangeElemRef {
+    list_handle: u64
+    index: u64
+}
+
+priv fn rng_push(mut spans: Vec<RangeSpan>, sp: RangeSpan) {
+    if !spans.is_empty() {
+        let last = spans[spans.len() - 1u64]
+        if sp.low <= sat_add_u64(last.high, 1u64) {
+            let hi = if sp.high > last.high { sp.high } else { last.high }
+            spans[spans.len() - 1u64] = RangeSpan { low: last.low, high: hi }
+            return
+        }
+    }
+    spans.push(sp)
+}
+
+priv fn rng_overlaps(spans: [RangeSpan], sp: RangeSpan) -> bool {
+    for i in 0u64..spans.len() {
+        let s = spans[i]
+        if s.high >= sp.low {
+            return s.low <= sp.high
+        }
+    }
+    false
+}
+
+priv fn rng_merge(a: [RangeSpan], b: [RangeSpan]) -> Vec<RangeSpan> {
+    let out: Vec<RangeSpan> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() {
+            if a[i].low <= b[j].low {
+                rng_push(mut out, a[i])
+                i += 1u64
+            } else {
+                rng_push(mut out, b[j])
+                j += 1u64
+            }
+        } else if i < a.len() {
+            rng_push(mut out, a[i])
+            i += 1u64
+        } else {
+            rng_push(mut out, b[j])
+            j += 1u64
+        }
+    }
+    move out
+}
+
+priv fn rng_intersect(a: [RangeSpan], b: [RangeSpan]) -> Vec<RangeSpan> {
+    let out: Vec<RangeSpan> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        let lo = if a[i].low > b[j].low { a[i].low } else { b[j].low }
+        let hi = if a[i].high < b[j].high { a[i].high } else { b[j].high }
+        if lo <= hi { rng_push(mut out, RangeSpan { low: lo, high: hi }) }
+        let ah = a[i].high
+        let bh = b[j].high
+        if ah <= bh { i += 1u64 }
+        if bh <= ah { j += 1u64 }
+    }
+    move out
+}
+
+priv fn rng_invert(spans: [RangeSpan], maximum: u64) -> Vec<RangeSpan> {
+    let out: Vec<RangeSpan> = []
+    let cursor: u64 = 0u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.low > maximum { break }
+        if cursor < sp.low {
+            rng_push(mut out, RangeSpan { low: cursor, high: sp.low - 1u64 })
+        }
+        if sp.high >= maximum { return move out }
+        cursor = sp.high + 1u64
+    }
+    rng_push(mut out, RangeSpan { low: cursor, high: maximum })
+    move out
+}
+
+priv fn rng_align_up(n: u64, stride: u64) -> Option<u64> {
+    let .Ok(v) = (try port_bytes.checked_add_u64(n, stride - 1u64)) else { return .None }
+    .Some(v & not64(stride - 1u64))
+}
+
+priv fn rng_find(spans: [RangeSpan], low: u64, high: u64, length: u32, alignment: u64) -> Result<u64, u32> {
+    if low > high || length == 0u32 { return .Err(CR_INVALID_RANGE) }
+    let stride = if alignment == 0u64 {
+        1u64
+    } else if is_pow2_u64(alignment) {
+        alignment
+    } else if is_pow2_u64(wrap_neg_u64(alignment)) {
+        wrap_neg_u64(alignment)
+    } else {
+        return .Err(CR_INVALID_RANGE)
+    }
+    let len_m1 = length.to_u64() - 1u64
+    if high < len_m1 { return .Err(CR_FAILURE) }
+    let last = high - len_m1
+    let .Some(pos) = rng_align_up(low, stride) else { return .Err(CR_FAILURE) }
+    for i in 0u64..spans.len() {
+        if pos > last { return .Err(CR_FAILURE) }
+        let sp = spans[i]
+        if sp.low > pos + len_m1 { break }
+        if sp.high >= pos {
+            if sp.high == std.u64.MAX { return .Err(CR_FAILURE) }
+            let .Some(next) = rng_align_up(sp.high + 1u64, stride) else { return .Err(CR_FAILURE) }
+            pos = next
+        }
+    }
+    if pos <= last { .Ok(pos) } else { .Err(CR_FAILURE) }
+}
+
+priv fn rng_replace(mut st: SetupApiBState, handle: u64, move next: Vec<RangeSpan>) -> u32 {
+    let .Some(old) = st.range_lists.remove(handle) else { return CR_INVALID_RANGE_LIST }
+    for i in 0u64..old.tokens.len() {
+        let _ = st.range_elems.remove(old.tokens[i])
+    }
+    let tokens: Vec<u64> = Vec.with_capacity(next.len())
+    for i in 0u64..next.len() {
+        let tok = st_next_cookie(mut st)
+        st.range_elems.insert(tok, RangeElemRef { list_handle: handle, index: i })
+        tokens.push(tok)
+    }
+    st.range_lists.insert(handle, RangeList { spans: move next, tokens: move tokens })
+    CR_SUCCESS
+}
+
+pub fn op_cm_create_range_list(mut st: SetupApiBState, out: u64, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if !accessible(out, 8u64, true) { return CR_INVALID_POINTER }
+    let h = st_next_cookie(mut st)
+    st.range_lists.insert(h, RangeList { spans: [], tokens: [] })
+    let _ = guest_wr_u64(out, h)
+    CR_SUCCESS
+}
+
+pub fn op_cm_free_range_list(mut st: SetupApiBState, handle: u64, flags: u32) -> u32 {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(list) = st.range_lists.remove(handle) else { return CR_INVALID_RANGE_LIST }
+    for i in 0u64..list.tokens.len() {
+        let _ = st.range_elems.remove(list.tokens[i])
+    }
+    CR_SUCCESS
+}
+
+pub fn op_cm_add_range(mut st: SetupApiBState, start: u64, end: u64, handle: u64, flags: u32) -> u32 {
+    if (flags & not32(RNG_KEEP_NONCONFLICTING)) != 0u32 { return CR_INVALID_FLAG }
+    let .Some(old) = st.range_lists.get_view(handle) else { return CR_INVALID_RANGE_LIST }
+    if start > end { return CR_INVALID_RANGE }
+    let sp = RangeSpan { low: start, high: end }
+    if flags != 0u32 && rng_overlaps(old.spans.view_of(), sp) { return CR_FAILURE }
+    let add: [RangeSpan; 1] = [sp]
+    let next = rng_merge(old.spans.view_of(), add)
+    rng_replace(mut st, handle, move next)
+}
+
+pub fn op_cm_delete_range(mut st: SetupApiBState, start: u64, end: u64, handle: u64, flags: u32) -> u32 {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(old) = st.range_lists.get_view(handle) else { return CR_INVALID_RANGE_LIST }
+    if start > end { return CR_INVALID_RANGE }
+    let sp = RangeSpan { low: start, high: end }
+    if !rng_overlaps(old.spans.view_of(), sp) { return CR_FAILURE }
+    let rem: [RangeSpan; 1] = [sp]
+    let keep = rng_invert(rem, std.u64.MAX)
+    let next = rng_intersect(old.spans.view_of(), keep.view_of())
+    rng_replace(mut st, handle, move next)
+}
+
+pub fn op_cm_test_range_available(st: SetupApiBState, start: u64, end: u64, handle: u64, flags: u32) -> u32 {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(list) = st.range_lists.get_view(handle) else { return CR_INVALID_RANGE_LIST }
+    if start > end { return CR_INVALID_RANGE }
+    if rng_overlaps(list.spans.view_of(), RangeSpan { low: start, high: end }) { CR_FAILURE } else { CR_SUCCESS }
+}
+
+pub fn op_cm_dup_range_list(mut st: SetupApiBState, src: u64, tgt: u64, flags: u32) -> u32 {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(sl) = st.range_lists.get_view(src) else { return CR_INVALID_RANGE_LIST }
+    let copy: Vec<RangeSpan> = Vec.with_capacity(sl.spans.len())
+    for i in 0u64..sl.spans.len() { copy.push(sl.spans[i]) }
+    rng_replace(mut st, tgt, move copy)
+}
+
+pub fn op_cm_intersect_range_list(mut st: SetupApiBState, first: u64, second: u64, tgt: u64, flags: u32) -> u32 {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(a) = st.range_lists.get_view(first) else { return CR_INVALID_RANGE_LIST }
+    let .Some(b) = st.range_lists.get_view(second) else { return CR_INVALID_RANGE_LIST }
+    let res = rng_intersect(a.spans.view_of(), b.spans.view_of())
+    rng_replace(mut st, tgt, move res)
+}
+
+pub fn op_cm_merge_range_list(mut st: SetupApiBState, first: u64, second: u64, tgt: u64, flags: u32) -> u32 {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(a) = st.range_lists.get_view(first) else { return CR_INVALID_RANGE_LIST }
+    let .Some(b) = st.range_lists.get_view(second) else { return CR_INVALID_RANGE_LIST }
+    let res = rng_merge(a.spans.view_of(), b.spans.view_of())
+    rng_replace(mut st, tgt, move res)
+}
+
+pub fn op_cm_invert_range_list(mut st: SetupApiBState, src: u64, tgt: u64, maximum: u64, flags: u32) -> u32 {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(sl) = st.range_lists.get_view(src) else { return CR_INVALID_RANGE_LIST }
+    let res = rng_invert(sl.spans.view_of(), maximum)
+    rng_replace(mut st, tgt, move res)
+}
+
+pub fn op_cm_find_range(
+    st: SetupApiBState,
+    out: u64,
+    start: u64,
+    length: u32,
+    alignment: u64,
+    end: u64,
+    handle: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if !accessible(out, 8u64, true) { return CR_INVALID_POINTER }
+    let .Some(list) = st.range_lists.get_view(handle) else { return CR_INVALID_RANGE_LIST }
+    match rng_find(list.spans.view_of(), start, end, length, alignment) {
+        .Ok(pos) => {
+            let _ = guest_wr_u64(out, pos)
+            CR_SUCCESS
+        }
+        .Err(cr) => cr
+    }
+}
+
+priv fn rng_select(
+    st: SetupApiBState,
+    first_handle: Option<u64>,
+    start_va: u64,
+    end_va: u64,
+    cursor_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(start_va, 8u64, true) || !accessible(end_va, 8u64, true)
+        || !accessible(cursor_va, 8u64, true)
+    {
+        return CR_INVALID_POINTER
+    }
+    let (h, idx) = match first_handle {
+        .Some(lh) => (lh, 0u64)
+        .None => {
+            let tok = guest_rd_u64(cursor_va) ?? 0u64
+            let .Some(r) = st.range_elems.lookup(tok) else { return CR_INVALID_RANGE }
+            (r.list_handle, r.index + 1u64)
+        }
+    }
+    let .Some(list) = st.range_lists.get_view(h) else { return CR_INVALID_RANGE_LIST }
+    if idx >= list.spans.len() { return CR_FAILURE }
+    let sp = list.spans[idx]
+    let _ = guest_wr_u64(start_va, sp.low)
+    let _ = guest_wr_u64(end_va, sp.high)
+    let _ = guest_wr_u64(cursor_va, list.tokens[idx])
+    CR_SUCCESS
+}
+
+pub fn op_cm_first_range(
+    st: SetupApiBState,
+    handle: u64,
+    start_va: u64,
+    end_va: u64,
+    cursor_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    rng_select(st, .Some(handle), start_va, end_va, cursor_va)
+}
+
+pub fn op_cm_next_range(
+    st: SetupApiBState,
+    cursor_va: u64,
+    start_va: u64,
+    end_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    rng_select(st, .None, start_va, end_va, cursor_va)
+}
+
+// ---------------------------------------------------------------------------
+// cfgmgr/icons.rs (8 exports)
+// ---------------------------------------------------------------------------
+
+priv const ICO_UNKNOWN_INDEX: i32 = 18i32
+priv const ICO_LIST_SIZE: u32 = 24u32
+priv const ILC_MASK_COLOR32: u32 = 0x21u32
+
+@derive(Eq, Show)
+priv struct IconResource {
+    file: str
+    index: i32
+}
+
+priv struct MiniIconEntry {
+    file: str
+    res_index: i32
+    slot_index: i32
+    hicon: u64
+}
+
+priv struct ClassImageList {
+    himl: u64
+    indices: Map<port_bytes.Guid, i32>
+}
+
+priv fn ico_predefined(g: port_bytes.Guid) -> Option<i32> {
+    if g.data2 != GUID_DEVCLASS_UNKNOWN.data2 || g.data3 != GUID_DEVCLASS_UNKNOWN.data3 {
+        return .None
+    }
+    for i in 0u64..8u64 {
+        if g.data4[i] != GUID_DEVCLASS_UNKNOWN.data4[i] { return .None }
+    }
+    match g.data1 {
+        0x4D36_E966u32 | 0x4D36_E97Du32 => .Some(0i32)
+        0x4D36_E968u32 | 0x4D36_E96Eu32 => .Some(2i32)
+        0x4D36_E972u32 => .Some(3i32)
+        0x4D36_E96Fu32 => .Some(5i32)
+        0x4D36_E96Bu32 => .Some(6i32)
+        0x4D36_E96Cu32 => .Some(8i32)
+        0x4D36_E969u32 | 0x4D36_E96Au32 => .Some(9i32)
+        0x4D36_E978u32 => .Some(10i32)
+        0x4D36_E979u32 => .Some(14i32)
+        0x4D36_E975u32 => .Some(15i32)
+        0x4D36_E973u32 => .Some(16i32)
+        0x4D36_E974u32 => .Some(17i32)
+        0x4D36_E97Eu32 => .Some(ICO_UNKNOWN_INDEX)
+        _ => .None
+    }
+}
+
+priv fn ico_make_resource(raw: str, index: i32, system_dll: bool) -> Option<IconResource> needs {
+    SetupApiBHost,
+} {
+    if index == std.i32.MIN { return .None }
+    let p = normalize_slashes(ps_trim_quotes(raw))
+    if p.is_empty() { return .None }
+    let file = if ascii_starts_with_ic(p, "%SystemRoot%\\") {
+        "${SetupApiBHost.windows_dir()}${p[12u64..p.len()]}"
+    } else if ascii_starts_with_ic(p, "%windir%\\") {
+        "${SetupApiBHost.windows_dir()}${p[8u64..p.len()]}"
+    } else {
+        p.clone()
+    }
+    if system_dll && !file.contains(":") && !file.contains("\\") {
+        file = "${SetupApiBHost.system_dir()}\\${file}"
+    }
+    if file.len() < 4u64 || !is_ascii_alpha(file.byte(0u64)) || file.byte(1u64) != ':'
+        || file.byte(2u64) != '\\' || win32_rt_base.utf16_code_unit_len(file) >= 260u64
+    {
+        return .None
+    }
+    let tail = file[3u64..file.len()].clone()
+    let parts = tail.split("\\")
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg.contains("%") || !is_path_component(seg) { return .None }
+    }
+    .Some(IconResource { file: move file, index })
+}
+
+priv fn ico_parse_spec(spec: str) -> Option<IconResource> needs { SetupApiBHost } {
+    let .Some(comma) = rfind_byte(spec, ',') else { return .None }
+    let lhs = spec[0u64..comma].clone()
+    let rhs = spec[(comma + 1u64)..spec.len()].trim()
+    let .Some(idx64) = parse_i64_opt(rhs) else { return .None }
+    if idx64 < std.i32.MIN.to_i64() || idx64 > std.i32.MAX.to_i64() { return .None }
+    ico_make_resource(lhs, idx64.to_i32(), false)
+}
+
+priv fn ico_extract(res: IconResource, small: bool) -> u64 needs { SetupApiBHost } {
+    let metric = if small { 49i32 } else { 11i32 }
+    let cx = SetupApiBHost.get_system_metrics(metric)
+    let cy = SetupApiBHost.get_system_metrics(metric + 1i32)
+    SetupApiBHost.extract_icon(res.file, res.index, cx, cy)
+}
+
+priv fn ico_candidates(g: port_bytes.Guid) -> Vec<IconResource> needs { SetupApiBHost } {
+    let out: Vec<IconResource> = []
+    if g != GUID_DEVCLASS_UNKNOWN && !guid_is_known_setup_class(g) { return move out }
+    if reg_class_value(g, DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 12u32 }, 0u32) is .Ok(pv) {
+        if pv.ty == DEVPROP_TYPE_STRING_LIST && prop_valid_value(DEVPROP_TYPE_STRING_LIST, pv.data.view_of()) {
+            let n = pv.data.len() / 2u64
+            let start: u64 = 0u64
+            for i in 0u64..n {
+                if rd_u16_le(pv.data.view_of(), i * 2u64) == 0u16 {
+                    if i == start { break }
+                    if decode_utf16le_to_str(pv.data.view_of()[(start * 2u64)..(i * 2u64)]) is .Some(s) {
+                        if ico_parse_spec(s) is .Some(r) { out.push(move r) }
+                    }
+                    start = i + 1u64
+                }
+            }
+        }
+    }
+    if reg_class_text(g, DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 4u32 }) is .Some(vs) {
+        if parse_i64_opt(vs.trim()) is .Some(v64) {
+            if v64 > std.i32.MIN.to_i64() && v64 <= std.i32.MAX.to_i64() && v64 != 1i64 {
+                let v = v64.to_i32()
+                if v < 0i32 {
+                    if ico_make_resource("setupapi.dll", v, true) is .Some(r) { out.push(move r) }
+                } else {
+                    let dll_opt: Option<str> = match reg_class_text(g, DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 5u32 }) {
+                        .Some(s) => .Some(move s)
+                        .None => reg_class_text(g, DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 6u32 })
+                    }
+                    if dll_opt is .Some(dll) {
+                        let t = dll.trim()
+                        let nm = if t.starts_with("\"") {
+                            let rest = t[1u64..t.len()].clone()
+                            match (try rest.find("\"")) { .Ok(q) => rest[0u64..q].clone(), .Err(_) => "" }
+                        } else {
+                            match (try t.find(",")) { .Ok(c) => t[0u64..c].clone(), .Err(_) => t.clone() }
+                        }
+                        if ico_make_resource(nm, -v, true) is .Some(r) { out.push(move r) }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn ico_get_mini(mut st: SetupApiBState, g: port_bytes.Guid, res: IconResource) -> Option<(i32, u64)> needs {
+    SetupApiBHost,
+} {
+    if st.mini_icons.get_view(g) is .Some(ent) {
+        if ent.file == res.file && ent.res_index == res.index {
+            return .Some((ent.slot_index, ent.hicon))
+        }
+    }
+    let hicon = ico_extract(res, true)
+    if hicon == 0u64 { return .None }
+    let slot = match ico_predefined(g) {
+        .Some(s) => s
+        .None => match st.mini_icons.get_view(g) {
+            .Some(ent) => ent.slot_index
+            .None => {
+                if st.next_mini_index == std.i32.MAX {
+                    SetupApiBHost.destroy_icon(hicon)
+                    return .None
+                }
+                let s = st.next_mini_index
+                st.next_mini_index += 1i32
+                s
+            }
+        }
+    }
+    if st.mini_icons.remove(g) is .Some(old) {
+        SetupApiBHost.destroy_icon(old.hicon)
+    }
+    st.mini_icons.insert(g, MiniIconEntry { file: res.file.clone(), res_index: res.index, slot_index: slot, hicon })
+    .Some((slot, hicon))
+}
+
+priv fn ico_registered_mini(mut st: SetupApiBState, g: port_bytes.Guid) -> Option<(i32, u64)> needs {
+    SetupApiBHost,
+} {
+    let cands = ico_candidates(g)
+    for i in 0u64..cands.len() {
+        if ico_get_mini(mut st, g, cands[i]) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+pub fn op_setup_di_get_class_bitmap_index(mut st: SetupApiBState, class_va: u64, index_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(index_va, 4u64, true) || (class_va != 0u64 && !accessible(class_va, 16u64, false)) {
+        return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let val: Option<i32> = if guest_rd_guid(class_va) is .Some(g) {
+        match ico_predefined(g) {
+            .Some(i) => .Some(i)
+            .None => match ico_registered_mini(mut st, g) { .Some((i, _)) => .Some(i), .None => .None }
+        }
+    } else {
+        .None
+    }
+    let _ = guest_wr_u32(index_va, (val ?? ICO_UNKNOWN_INDEX).cast_unsigned())
+    if val.is_some() { dev_finish(.Ok(())) } else { dev_finish(.Err(ERROR_NO_DEVICE_ICON)) }
+}
+
+pub fn op_setup_di_load_class_icon(
+    mut st: SetupApiBState,
+    class_va: u64,
+    large_va: u64,
+    mini_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if (large_va == 0u64 && mini_va == 0u64)
+        || (class_va != 0u64 && !accessible(class_va, 16u64, false))
+        || (large_va != 0u64 && !accessible(large_va, 8u64, true))
+        || (mini_va != 0u64 && !accessible(mini_va, 4u64, true))
+    {
+        return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    if large_va == 0u64 { return op_setup_di_get_class_bitmap_index(mut st, class_va, mini_va) }
+    let guid = guest_rd_guid(class_va) ?? GUID_DEVCLASS_UNKNOWN
+    let found_res: Option<IconResource> = .None
+    let found_hicon: u64 = 0u64
+    let c1 = ico_candidates(guid)
+    for i in 0u64..c1.len() {
+        let h = ico_extract(c1[i], false)
+        if h != 0u64 {
+            found_res = .Some(IconResource { file: c1[i].file.clone(), index: c1[i].index })
+            found_hicon = h
+            break
+        }
+    }
+    if found_hicon == 0u64 && guid != GUID_DEVCLASS_UNKNOWN {
+        guid = GUID_DEVCLASS_UNKNOWN
+        let c2 = ico_candidates(guid)
+        for i in 0u64..c2.len() {
+            let h = ico_extract(c2[i], false)
+            if h != 0u64 {
+                found_res = .Some(IconResource { file: c2[i].file.clone(), index: c2[i].index })
+                found_hicon = h
+                break
+            }
+        }
+    }
+    let .Some(res) = found_res else { return dev_finish(.Err(ERROR_NO_DEVICE_ICON)) }
+    if mini_va != 0u64 {
+        let mi: Option<i32> = match ico_predefined(guid) {
+            .Some(i) => .Some(i)
+            .None => match ico_get_mini(mut st, guid, res) { .Some((i, _)) => .Some(i), .None => .None }
+        }
+        let .Some(slot) = mi else {
+            SetupApiBHost.destroy_icon(found_hicon)
+            return dev_finish(.Err(ERROR_NO_DEVICE_ICON))
+        }
+        let _ = guest_wr_u32(mini_va, slot.cast_unsigned())
+    }
+    let _ = guest_wr_u64(large_va, found_hicon)
+    dev_finish(.Ok(()))
+}
+
+priv fn ico_valid_list_data(data: u64, write: bool) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    accessible(data, ICO_LIST_SIZE.to_u64(), write) && (guest_rd_u32(data) ?? 0u32) == ICO_LIST_SIZE
+}
+
+pub fn op_setup_di_get_class_image_list(mut st: SetupApiBState, data: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !ico_valid_list_data(data, true) { return dev_finish(.Err(ERROR_INVALID_USER_BUFFER)) }
+    let classes = match reg_setup_classes_all() {
+        .Ok(v) => move v
+        .Err(cr) => return dev_finish(.Err(op_cm_map_cr_to_win32_err(cr, ERROR_INVALID_PARAMETER)))
+    }
+    let cx = SetupApiBHost.get_system_metrics(49i32)
+    let cy = SetupApiBHost.get_system_metrics(50i32)
+    let himl = SetupApiBHost.image_list_create(cx, cy, ILC_MASK_COLOR32, (classes.len() + 1u64).to_i32(), 1i32)
+    if himl == 0u64 { return dev_finish(.Err(ERROR_NOT_ENOUGH_MEMORY)) }
+    let indices: Map<port_bytes.Guid, i32> = Map.new()
+    let .Some((_, unk_h)) = ico_registered_mini(mut st, GUID_DEVCLASS_UNKNOWN) else {
+        let _ = SetupApiBHost.image_list_destroy(himl)
+        return dev_finish(.Err(ERROR_NO_DEVICE_ICON))
+    }
+    let unk_i = SetupApiBHost.image_list_replace_icon(himl, -1i32, unk_h)
+    if unk_i < 0i32 {
+        let _ = SetupApiBHost.image_list_destroy(himl)
+        return dev_finish(.Err(ERROR_NOT_ENOUGH_MEMORY))
+    }
+    indices.insert(GUID_DEVCLASS_UNKNOWN, unk_i)
+    for i in 0u64..classes.len() {
+        let cg = classes[i]
+        if ico_registered_mini(mut st, cg) is .Some((_, h)) {
+            let ii = SetupApiBHost.image_list_replace_icon(himl, -1i32, h)
+            if ii < 0i32 {
+                let _ = SetupApiBHost.image_list_destroy(himl)
+                return dev_finish(.Err(ERROR_NOT_ENOUGH_MEMORY))
+            }
+            indices.insert(cg, ii)
+        }
+    }
+    let tok = st_next_cookie(mut st)
+    st.class_image_lists.insert(tok, ClassImageList { himl, indices: move indices })
+    let _ = guest_wr_u64(data + 8u64, himl)
+    let _ = guest_wr_u64(data + 16u64, tok)
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_get_class_image_index(st: SetupApiBState, data: u64, class_va: u64, index_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !ico_valid_list_data(data, false) { return dev_finish(.Err(ERROR_INVALID_USER_BUFFER)) }
+    if !accessible(index_va, 4u64, true) || !accessible(class_va, 16u64, false) {
+        return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let himl = guest_rd_u64(data + 8u64) ?? 0u64
+    let tok = guest_rd_u64(data + 16u64) ?? 0u64
+    let .Some(list) = st.class_image_lists.get_view(tok) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    if list.himl != himl { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let .Some(g) = guest_rd_guid(class_va) else { return dev_finish(.Err(ERROR_INVALID_PARAMETER)) }
+    let val = match list.indices.lookup(g) {
+        .Some(v) => v
+        .None => list.indices.lookup(GUID_DEVCLASS_UNKNOWN) ?? 0i32
+    }
+    if val >= SetupApiBHost.image_list_get_image_count(list.himl) {
+        return dev_finish(.Err(ERROR_INVALID_HANDLE))
+    }
+    let _ = guest_wr_u32(index_va, val.cast_unsigned())
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_destroy_class_image_list(mut st: SetupApiBState, data: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !ico_valid_list_data(data, true) { return dev_finish(.Err(ERROR_INVALID_USER_BUFFER)) }
+    let himl = guest_rd_u64(data + 8u64) ?? 0u64
+    let tok = guest_rd_u64(data + 16u64) ?? 0u64
+    let matches_h = match st.class_image_lists.get_view(tok) {
+        .Some(l) => l.himl == himl
+        .None => false
+    }
+    if !matches_h { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let .Some(list) = st.class_image_lists.remove(tok) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    if !SetupApiBHost.image_list_destroy(list.himl) {
+        return dev_finish(.Err(ERROR_INVALID_HANDLE))
+    }
+    let _ = guest_wr_u64(data + 8u64, 0u64)
+    let _ = guest_wr_u64(data + 16u64, 0u64)
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_draw_mini_icon(
+    mut st: SetupApiBState,
+    dc: u64,
+    rect_va: u64,
+    index: i32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(rect_va, 16u64, false) || index < 0i32 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if (flags & 0xFFF8u32) != 0u32 {
+        set_err(ERROR_INVALID_FLAGS)
+        return 0i32
+    }
+    let left = (guest_rd_u32(rect_va) ?? 0u32).cast_signed()
+    let top = (guest_rd_u32(rect_va + 4u64) ?? 0u32).cast_signed()
+    let right = (guest_rd_u32(rect_va + 8u64) ?? 0u32).cast_signed()
+    let bottom = (guest_rd_u32(rect_va + 12u64) ?? 0u32).cast_signed()
+    let width64 = right.to_i64() - left.to_i64()
+    let height64 = bottom.to_i64() - top.to_i64()
+    if width64 <= 0i64 || height64 <= 0i64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let (w, h, y) = if (flags & 4u32) != 0u32 {
+        (width64.to_i32(), height64.to_i32(), top)
+    } else {
+        let sw = SetupApiBHost.get_system_metrics(49i32)
+        let sh = SetupApiBHost.get_system_metrics(50i32)
+        (sw, sh, (top.to_i64() + (height64 - sh.to_i64()) / 2i64).to_i32())
+    }
+    if w <= 0i32 || h <= 0i32 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let hicon: u64 = st.custom_mini_icons.lookup(index) ?? 0u64
+    if hicon == 0u64 {
+        let ks = st.mini_icons.keys_view()
+        for i in 0u64..ks.len() {
+            if st.mini_icons.get_view(ks[i]) is .Some(ent) && ent.slot_index == index {
+                hicon = ent.hicon
+                break
+            }
+        }
+    }
+    if hicon == 0u64 {
+        let known: [port_bytes.Guid; 3] = [GUID_HIDCLASS, GUID_DEVCLASS_DISPLAY, GUID_DEVCLASS_UNKNOWN]
+        for i in 0u64..3u64 {
+            if ico_predefined(known[i]) == .Some(index) {
+                if ico_registered_mini(mut st, known[i]) is .Some((_, hi)) {
+                    hicon = hi
+                    break
+                }
+            }
+        }
+    }
+    if hicon == 0u64 {
+        set_err(ERROR_NO_DEVICE_ICON)
+        return 0i32
+    }
+    let color = if (flags & 2u32) != 0u32 { (flags >> 16u32).to_i32() } else { 5i32 }
+    let brush = SetupApiBHost.get_sys_color_brush(color)
+    if brush == 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    let mode = if (flags & 1u32) != 0u32 { 1u32 } else { 3u32 }
+    match SetupApiBHost.draw_icon_ex(dc, left, y, hicon, w, h, brush, mode) {
+        .Ok(_) => w
+        .Err(e) => {
+            set_err(if e == 0u32 { 1u32 } else { e })
+            0i32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cfgmgr/notifications.rs (2 exports)
+// ---------------------------------------------------------------------------
+
+priv const CM_NOTIFY_FILTER_SIZE: u32 = 416u32
+
+priv enum NotifyFilter {
+    Interface(Option<port_bytes.Guid>)
+    Handle(u32)
+    Instance(Option<str>)
+}
+
+priv struct CmNotification {
+    filter: NotifyFilter
+    callback: u64
+    pinned_mod: u64
+    context: u64
+    initial_max: u32
+    initial_devices: Set<u32>
+}
+
+pub fn op_cm_register_notification(
+    mut st: SetupApiBState,
+    filter_va: u64,
+    context: u64,
+    callback: u64,
+    handle_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(handle_out, 8u64, true) { return CR_FAILURE }
+    let _ = guest_wr_u64(handle_out, 0u64)
+    if callback == 0u64 { return CR_INVALID_DATA }
+    if !accessible(filter_va, CM_NOTIFY_FILTER_SIZE.to_u64(), false)
+        || (guest_rd_u32(filter_va) ?? 0u32) != CM_NOTIFY_FILTER_SIZE
+    {
+        return CR_INVALID_DATA
+    }
+    let flags = guest_rd_u32(filter_va + 4u64) ?? 0u32
+    let kind = guest_rd_u32(filter_va + 8u64) ?? 0u32
+    if (guest_rd_u32(filter_va + 12u64) ?? 0u32) != 0u32 { return CR_INVALID_DATA }
+    let data = filter_va + 16u64
+    let filter = if kind == 0u32 {
+        let .Some(cls) = guest_rd_guid(data) else { return CR_INVALID_DATA }
+        if flags == 0u32 {
+            NotifyFilter.Interface(.Some(cls))
+        } else if flags == 1u32 && cls == port_bytes.Guid.nil() {
+            NotifyFilter.Interface(.None)
+        } else {
+            return CR_INVALID_DATA
+        }
+    } else if kind == 1u32 && flags == 0u32 {
+        let hfile = guest_rd_u64(data) ?? 0u64
+        let .Some((inst, connected)) = SetupApiBHost.hid_handle_devinst(hfile) else {
+            return CR_INVALID_DATA
+        }
+        if !connected { return CR_NO_SUCH_DEVNODE }
+        NotifyFilter.Handle(inst)
+    } else if kind == 2u32 {
+        let .Ok(units) = guest_rd_fixed_field(data, 200u64, true) else { return CR_INVALID_DATA }
+        if flags == 0u32 && !units.is_empty() {
+            let .Some(s) = u16_to_str_strict(units.view_of()) else { return CR_INVALID_DATA }
+            NotifyFilter.Instance(.Some(move s))
+        } else if flags == 2u32 && units.is_empty() {
+            NotifyFilter.Instance(.None)
+        } else {
+            return CR_INVALID_DATA
+        }
+    } else {
+        return CR_INVALID_DATA
+    }
+    if !SetupApiBHost.can_spawn_thread() { return CR_CALL_NOT_IMPLEMENTED }
+    let pinned: u64 = match SetupApiBHost.retain_callback_module(callback) {
+        .Some(m) => m
+        .None => {
+            if !SetupApiBHost.valid_callback(callback) { return CR_INVALID_DATA }
+            0u64
+        }
+    }
+    SetupApiBHost.ensure_hid_started()
+    let present = SetupApiBHost.hid_devices()
+    let initial_max = SetupApiBHost.hid_max_inst()
+    let init_set: Set<u32> = Set.new()
+    for i in 0u64..present.len() {
+        let _ = init_set.insert(present[i].inst)
+    }
+    if filter is .Handle(inst) && !init_set.contains(inst) {
+        if pinned != 0u64 { SetupApiBHost.release_callback_module(pinned) }
+        return CR_NO_SUCH_DEVNODE
+    }
+    let tok = st_next_cookie(mut st)
+    st.notifications.insert(tok, CmNotification {
+        filter: move filter
+        callback
+        pinned_mod: pinned
+        context
+        initial_max
+        initial_devices: move init_set
+    })
+    let _ = guest_wr_u64(handle_out, tok)
+    CR_SUCCESS
+}
+
+pub fn op_cm_unregister_notification(mut st: SetupApiBState, handle: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let tid = port_guest_mem.thr_self_id()
+    if st.active_notify_call == .Some((handle, tid)) {
+        return CR_FAILURE
+    }
+    let .Some(reg) = st.notifications.remove(handle) else { return CR_INVALID_DATA }
+    if reg.pinned_mod != 0u64 {
+        SetupApiBHost.release_callback_module(reg.pinned_mod)
+    }
+    CR_SUCCESS
+}
+
+/// Deliver a HID arrival/removal event synchronously to matching active
+/// `CM_Register_Notification` subscribers (caller invokes on a guest worker).
+pub fn notify_hid_change(
+    mut st: SetupApiBState,
+    inst: u32,
+    id: str,
+    path: str,
+    arrived: bool,
+) needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if st.notifications.is_empty() { return }
+    let tokens: Vec<u64> = []
+    let ks = st.notifications.keys_view()
+    for i in 0u64..ks.len() { tokens.push(ks[i]) }
+    let tid = port_guest_mem.thr_self_id()
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        let .Some(reg) = st.notifications.get_view(tok) else { continue }
+        if inst <= reg.initial_max {
+            if arrived || !reg.initial_devices.contains(inst) { continue }
+        }
+        let events: Vec<(u32, u32, str)> = []
+        match reg.filter {
+            .Interface(.None) => {
+                events.push((if arrived { 0u32 } else { 1u32 }, 0u32, path.clone()))
+            }
+            .Interface(.Some(g)) => {
+                if g == GUID_DEVINTERFACE_HID {
+                    events.push((if arrived { 0u32 } else { 1u32 }, 0u32, path.clone()))
+                }
+            }
+            .Instance(fopt) => {
+                let ok = match fopt { .None => true, .Some(f) => ascii_eq_ignore_case(f, id) }
+                if ok {
+                    if arrived {
+                        events.push((7u32, 2u32, id.clone()))
+                        events.push((8u32, 2u32, id.clone()))
+                    } else {
+                        events.push((9u32, 2u32, id.clone()))
+                    }
+                }
+            }
+            .Handle(target) => {
+                if !arrived && target == inst {
+                    events.push((5u32, 1u32, ""))
+                }
+            }
+        }
+        let cb = reg.callback
+        let ctx = reg.context
+        for ei in 0u64..events.len() {
+            let (action, kind, text) = events[ei]
+            let pkt: Vec<u8> = []
+            push_u32_le(mut pkt, kind)
+            push_u32_le(mut pkt, 0u32)
+            if kind == 1u32 {
+                if 32u64 > pkt.len() { pkt.resize_u8(32u64, 0u8) }
+            } else {
+                if kind == 0u32 {
+                    let gb = GUID_DEVINTERFACE_HID.to_le_bytes()
+                    vec_extend(mut pkt, gb)
+                }
+                let tw = win32_rt_base.utf8_to_utf16le_z(text)
+                vec_extend(mut pkt, tw.view_of())
+            }
+            let (va, _) = st_vm_alloc(mut st, pkt.len())
+            if va != 0u64 {
+                let _ = guest_write_exact(va, pkt.view_of())
+                st.active_notify_call = .Some((tok, tid))
+                let _ = SetupApiBHost.call_guest6(cb, tok, ctx, action.to_u64(), va, pkt.len(), 0u64)
+                st.active_notify_call = .None
+                st_vm_free(mut st, va)
+            }
+        }
+    }
+}

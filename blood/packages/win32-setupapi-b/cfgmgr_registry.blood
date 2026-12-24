@@ -1,0 +1,864 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/cfgmgr/registry.rs and
+// cfgmgr/registry/config.rs.
+// Adapted from Wine 12.0-rc2 dlls/cfgmgr32/cfgmgr32.c, dlls/setupapi/devinst.c,
+// include/cfgmgr32.h, include/devpkey.h, and include/setupapi.h.
+// Copyright (C) 2000 Andreas Mohr, 2010 Maarten Lankhorst for CodeWeavers,
+// 2023 Mohamad Al-Jaf, and 2025 Vibhav Pant.
+
+/// SetupAPI and Configuration Manager registry-key open/create/delete, class
+/// attribute queries/setters, and custom device property queries (`40` missing
+/// exports; skips `SetupDiOpenDevRegKey` already registered by `win32_setupapi`).
+namespace win32_setupapi_b
+
+priv const REG_DISP_OPEN_ALWAYS: u32 = 0u32
+priv const REG_DISP_OPEN_EXISTING: u32 = 1u32
+priv const CM_REGISTRY_SOFTWARE: u32 = 1u32
+priv const CM_REGISTRY_USER: u32 = 0x100u32
+priv const CM_REGISTRY_CONFIG: u32 = 0x200u32
+priv const DIBCI_NOINSTALLCLASS: u32 = 1u32
+priv const DIBCI_NODISPLAYCLASS: u32 = 2u32
+priv const KEY_CLASS_COINSTALLERS: DevPropKey = DevPropKey { fmtid: FMTID_CLASS_COINSTALLERS, pid: 2u32 }
+
+priv struct ClassAttrSpec {
+    key: DevPropKey
+    name: str
+    reg_type: u32
+    prop_type: u32
+}
+
+priv fn reg_map_status(status: u32) -> u32 {
+    if status == 2u32 { return CR_NO_SUCH_REGISTRY_KEY }
+    if status == 5u32 { return CR_ACCESS_DENIED }
+    if status == 8u32 || status == 14u32 { return CR_OUT_OF_MEMORY }
+    if status == 234u32 { return CR_BUFFER_SMALL }
+    CR_FAILURE
+}
+
+priv fn reg_open(root: u64, path: str, access: u32, disp: u32) -> Result<u64, u32> needs { SetupApiBHost } {
+    if disp == REG_DISP_OPEN_EXISTING {
+        let (rc, hk) = SetupApiBHost.reg_open_key(root, path, access)
+        if rc == ERROR_SUCCESS && hk != 0u64 { return .Ok(hk) }
+        return .Err(reg_map_status(rc))
+    }
+    if disp == REG_DISP_OPEN_ALWAYS {
+        let (rc, hk, _) = SetupApiBHost.reg_create_key(root, path, access)
+        if rc == ERROR_SUCCESS && hk != 0u64 { return .Ok(hk) }
+        return .Err(reg_map_status(rc))
+    }
+    .Err(CR_INVALID_DATA)
+}
+
+priv fn reg_open_hklm(path: str, access: u32, disp: u32) -> Result<u64, u32> needs { SetupApiBHost } {
+    reg_open(HKLM, path, access, disp)
+}
+
+priv fn reg_contains_owned(hk: u64, name: str) -> Result<bool, u32> needs { SetupApiBHost } {
+    let (rc, _, _) = SetupApiBHost.reg_query_value(hk, name)
+    if rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA { return .Ok(true) }
+    if rc == ERROR_FILE_NOT_FOUND { return .Ok(false) }
+    .Err(reg_map_status(rc))
+}
+
+priv fn reg_query_owned(hk: u64, name: str, ansi: bool) -> Result<PropVal, u32> needs { SetupApiBHost } {
+    let (rc, ty, raw) = SetupApiBHost.reg_query_value(hk, name)
+    if rc == ERROR_FILE_NOT_FOUND { return .Err(CR_NO_SUCH_VALUE) }
+    if rc != ERROR_SUCCESS { return .Err(reg_map_status(rc)) }
+    if ansi && (ty == REG_SZ || ty == REG_EXPAND_SZ || ty == REG_MULTI_SZ) {
+        let s = utf16le_lossy_str(raw.view_of())
+        return .Ok(PropVal { ty, data: std.bytes.of_str(s) })
+    }
+    .Ok(PropVal { ty, data: move raw })
+}
+
+priv fn reg_class_path(cls: Option<port_bytes.Guid>, is_iface: bool) -> str {
+    let base = if is_iface { DEVICE_CLASSES } else { CONTROL_CLASS }
+    match cls {
+        .Some(g) => "${base}\\${format_braced_guid_lower(g)}"
+        .None => base.clone()
+    }
+}
+
+priv fn reg_open_class(cls: Option<port_bytes.Guid>, access: u32, disp: u32, flags: u32) -> Result<u64, u32> needs {
+    SetupApiBHost,
+} {
+    if flags > 1u32 { return .Err(CR_INVALID_FLAG) }
+    let is_iface = flags == 1u32
+    let path = reg_class_path(cls, is_iface)
+    if disp == REG_DISP_OPEN_ALWAYS && cls is .Some(g) {
+        let known = if is_iface { guid_is_known_iface_class(g) } else { guid_is_known_setup_class(g) }
+        if !known {
+            return match reg_open_hklm(path, access, REG_DISP_OPEN_EXISTING) {
+                .Ok(h) => .Ok(h)
+                .Err(e) if e == CR_NO_SUCH_REGISTRY_KEY => .Err(CR_ACCESS_DENIED)
+                .Err(cr) => .Err(cr)
+            }
+        }
+    }
+    reg_open_hklm(path, access, disp)
+}
+
+priv fn reg_setup_key_ret(res: Result<u64, u32>) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match res {
+        .Ok(h) => {
+            set_err(ERROR_SUCCESS)
+            h
+        }
+        .Err(e) => {
+            set_err(e)
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+priv fn reg_setup_status(cr: u32) -> u32 {
+    op_cm_map_cr_to_win32_err(cr, ERROR_INVALID_PARAMETER)
+}
+
+pub fn op_cm_open_class_key(
+    class_va: u64,
+    name_va: u64,
+    access: u32,
+    disp: u32,
+    out_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if name_va != 0u64 { return CR_INVALID_DATA }
+    let .Ok(g) = dev_opt_class(class_va) else { return CR_INVALID_POINTER }
+    if !accessible(out_va, 8u64, true) { return CR_INVALID_POINTER }
+    match reg_open_class(g, access, disp, flags) {
+        .Ok(hk) => {
+            let _ = guest_wr_u64(out_va, hk)
+            CR_SUCCESS
+        }
+        .Err(cr) => cr
+    }
+}
+
+pub fn op_setup_di_open_class_reg_key(class_va: u64, access: u32, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let cm_flags = if flags == 1u32 { 0u32 } else if flags == 2u32 { 1u32 } else {
+        return reg_setup_key_ret(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let .Ok(g) = dev_opt_class(class_va) else {
+        return reg_setup_key_ret(.Err(ERROR_INVALID_PARAMETER))
+    }
+    match reg_open_class(g, access, REG_DISP_OPEN_EXISTING, cm_flags) {
+        .Ok(hk) => reg_setup_key_ret(.Ok(hk))
+        .Err(cr) => reg_setup_key_ret(.Err(reg_setup_status(cr)))
+    }
+}
+
+priv fn reg_iface_path(st: SetupApiBState, e: DevEntryKind) -> Result<str, u32> {
+    let .Some(p) = dev_iface_path(e) else { return .Err(CR_NO_SUCH_DEVICE_INTERFACE) }
+    let .Some(cls) = dev_iface_guid(st, e) else { return .Err(CR_NO_SUCH_DEVICE_INTERFACE) }
+    root_iface_reg_path(p, cls)
+}
+
+priv fn reg_parameter_path(st: SetupApiBState, e: DevEntryKind, is_iface: bool) -> Result<str, u32> {
+    let base = if is_iface {
+        reg_iface_path(st, e)?
+    } else if e is .Root {
+        return .Err(CR_NO_SUCH_REGISTRY_KEY)
+    } else {
+        "${ENUM_KEY}\\${dev_instance_id(st, e)}"
+    }
+    .Ok("${base}\\Device Parameters")
+}
+
+priv fn reg_open_node(
+    st: SetupApiBState,
+    e: DevEntryKind,
+    access: u32,
+    profile: u32,
+    disp: u32,
+    flags: u32,
+) -> Result<u64, u32> needs { SetupApiBHost } {
+    let scope = flags & not32(CM_REGISTRY_SOFTWARE)
+    let root = if scope == 0u32 {
+        HKLM
+    } else if scope == CM_REGISTRY_USER {
+        HKCU
+    } else if scope == CM_REGISTRY_CONFIG {
+        if profile != 0u32 { return .Err(CR_CALL_NOT_IMPLEMENTED) }
+        HKCC
+    } else {
+        return .Err(CR_INVALID_FLAG)
+    }
+    if e is .Root { return .Err(CR_NO_SUCH_REGISTRY_KEY) }
+    let path = if (flags & CM_REGISTRY_SOFTWARE) != 0u32 {
+        if !(e is .Display(_)) { return .Err(CR_NO_SUCH_VALUE) }
+        DISPLAY_DRIVER_REG_SUBKEY.clone()
+    } else if root == HKLM {
+        reg_parameter_path(st, e, false)?
+    } else {
+        "${ENUM_KEY}\\${dev_instance_id(st, e)}"
+    }
+    reg_open(root, path, access, disp)
+}
+
+pub fn op_cm_open_devnode_key(
+    st: SetupApiBState,
+    node: u32,
+    access: u32,
+    profile: u32,
+    disp: u32,
+    out_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(out_va, 8u64, true) { return CR_INVALID_POINTER }
+    let .Some(e) = cm_device(st, node) else { return CR_NO_SUCH_DEVNODE }
+    match reg_open_node(st, e, access, profile, disp, flags) {
+        .Ok(hk) => {
+            let _ = guest_wr_u64(out_va, hk)
+            CR_SUCCESS
+        }
+        .Err(cr) => cr
+    }
+}
+
+priv fn reg_open_setup_node(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    scope: u32,
+    profile: u32,
+    kind: u32,
+    access: u32,
+    disp: u32,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = dev_lookup_entry(st, set_h, data, false)?
+    let sf = if scope == 1u32 { 0u32 } else if scope == 2u32 { CM_REGISTRY_CONFIG } else {
+        return .Err(ERROR_INVALID_FLAGS)
+    }
+    let kf = if kind == DIREG_DEV { 0u32 } else if kind == DIREG_DRV { CM_REGISTRY_SOFTWARE } else {
+        return .Err(ERROR_INVALID_FLAGS)
+    }
+    if e is .Guest { inst, .. } {
+        let .Some(n) = st.local_nodes.get_view(inst) else { return .Err(ERROR_DEVINFO_NOT_REGISTERED) }
+        if !loc_node_present(n) { return .Err(ERROR_DEVINFO_NOT_REGISTERED) }
+    }
+    match reg_open_node(st, e, access, profile, disp, sf | kf) {
+        .Ok(hk) => .Ok(hk)
+        .Err(e) if e == CR_NO_SUCH_REGISTRY_KEY || e == CR_NO_SUCH_VALUE => .Err(ERROR_KEY_DOES_NOT_EXIST)
+        .Err(cr) => .Err(reg_setup_status(cr))
+    }
+}
+
+priv fn reg_check_no_inf(inf_h: u64, section_va: u64) -> Result<(), u32> {
+    if inf_h == 0u64 { return .Ok(()) }
+    if section_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    .Err(ERROR_CALL_NOT_IMPLEMENTED)
+}
+
+pub fn op_setup_di_create_dev_reg_key(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    scope: u32,
+    profile: u32,
+    kind: u32,
+    inf_h: u64,
+    section_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if reg_check_no_inf(inf_h, section_va) is .Err(e) { return reg_setup_key_ret(.Err(e)) }
+    reg_setup_key_ret(reg_open_setup_node(st, set_h, data, scope, profile, kind, KEY_READ_WRITE, REG_DISP_OPEN_ALWAYS))
+}
+
+priv fn reg_ensure_interface_parameters(st: SetupApiBState, e: DevEntryKind) -> Result<(), u32> needs {
+    SetupApiBHost,
+} {
+    let p = match reg_parameter_path(st, e, true) {
+        .Ok(v) => move v
+        .Err(cr) => return .Err(reg_setup_status(cr))
+    }
+    match reg_open_hklm(p, KEY_READ_WRITE, REG_DISP_OPEN_ALWAYS) {
+        .Ok(hk) => {
+            let _ = SetupApiBHost.reg_close_key(hk)
+            .Ok(())
+        }
+        .Err(cr) => .Err(reg_setup_status(cr))
+    }
+}
+
+priv fn reg_resolve_iface(st: SetupApiBState, path_va: u64, wide: bool) -> Result<DevEntryKind, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let .Ok(.Some(p)) = guest_opt_text(path_va, wide) else { return .Err(CR_INVALID_POINTER) }
+    if !p.starts_with("\\\\?\\") || !p.contains("#") { return .Err(CR_INVALID_DATA) }
+    match cm_interface_entry(st, p) {
+        .Some(e) => .Ok(move e)
+        .None => .Err(CR_NO_SUCH_DEVICE_INTERFACE)
+    }
+}
+
+pub fn op_cm_open_device_interface_key(
+    st: SetupApiBState,
+    path_va: u64,
+    access: u32,
+    disp: u32,
+    out_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(out_va, 8u64, true) { return CR_INVALID_POINTER }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let e = match reg_resolve_iface(st, path_va, wide) { .Ok(v) => move v, .Err(cr) => return cr }
+    let p = match reg_parameter_path(st, e, true) { .Ok(v) => move v, .Err(cr) => return cr }
+    match reg_open_hklm(p, access, disp) {
+        .Ok(hk) => {
+            let _ = guest_wr_u64(out_va, hk)
+            CR_SUCCESS
+        }
+        .Err(cr) => cr
+    }
+}
+
+pub fn op_setup_di_open_device_interface_reg_key(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    reserved: u32,
+    access: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if reserved != 0u32 { return reg_setup_key_ret(.Err(ERROR_INVALID_PARAMETER)) }
+    let e = match dev_lookup_entry(st, set_h, data, true) { .Ok(v) => move v, .Err(er) => return reg_setup_key_ret(.Err(er)) }
+    let p = match reg_parameter_path(st, e, true) { .Ok(v) => move v, .Err(cr) => return reg_setup_key_ret(.Err(reg_setup_status(cr))) }
+    match reg_open_hklm(p, access, REG_DISP_OPEN_EXISTING) {
+        .Ok(hk) => reg_setup_key_ret(.Ok(hk))
+        .Err(cr) => reg_setup_key_ret(.Err(reg_setup_status(cr)))
+    }
+}
+
+pub fn op_setup_di_create_device_interface_reg_key(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    reserved: u32,
+    access: u32,
+    inf_h: u64,
+    section_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if reg_check_no_inf(inf_h, section_va) is .Err(er) { return reg_setup_key_ret(.Err(er)) }
+    if reserved != 0u32 { return reg_setup_key_ret(.Err(ERROR_INVALID_PARAMETER)) }
+    let e = match dev_lookup_entry(st, set_h, data, true) { .Ok(v) => move v, .Err(er) => return reg_setup_key_ret(.Err(er)) }
+    let p = match reg_parameter_path(st, e, true) { .Ok(v) => move v, .Err(cr) => return reg_setup_key_ret(.Err(reg_setup_status(cr))) }
+    match reg_open_hklm(p, access, REG_DISP_OPEN_ALWAYS) {
+        .Ok(hk) => reg_setup_key_ret(.Ok(hk))
+        .Err(cr) => reg_setup_key_ret(.Err(reg_setup_status(cr)))
+    }
+}
+
+priv fn reg_delete_parameters(st: SetupApiBState, e: DevEntryKind, is_iface: bool) -> u32 needs {
+    SetupApiBHost,
+} {
+    let p = match reg_parameter_path(st, e, is_iface) { .Ok(v) => move v, .Err(cr) => return cr }
+    let rc = SetupApiBHost.reg_delete_key(HKLM, p, false)
+    if rc == ERROR_SUCCESS { CR_SUCCESS } else { reg_map_status(rc) }
+}
+
+pub fn op_cm_delete_devnode_key(st: SetupApiBState, node: u32, profile: u32, flags: u32) -> u32 needs {
+    SetupApiBHost,
+} {
+    let .Some(e) = cm_device(st, node) else { return CR_NO_SUCH_DEVNODE }
+    let scope = flags & not32(CM_REGISTRY_SOFTWARE)
+    if scope == CM_REGISTRY_CONFIG || scope == CM_REGISTRY_USER { return CR_CALL_NOT_IMPLEMENTED }
+    if scope != 0u32 { return CR_INVALID_FLAG }
+    if (flags & CM_REGISTRY_SOFTWARE) != 0u32 { return CR_ACCESS_DENIED }
+    if profile != 0u32 { return CR_CALL_NOT_IMPLEMENTED }
+    reg_delete_parameters(st, e, false)
+}
+
+pub fn op_cm_delete_device_interface_key(st: SetupApiBState, path_va: u64, flags: u32, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    match reg_resolve_iface(st, path_va, wide) {
+        .Ok(e) => reg_delete_parameters(st, e, true)
+        .Err(cr) => cr
+    }
+}
+
+pub fn op_setup_di_delete_dev_reg_key(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    scope: u32,
+    profile: u32,
+    kind: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = match dev_lookup_entry(st, set_h, data, false) { .Ok(v) => move v, .Err(er) => return cm_setup_error(er) }
+    if (scope != 1u32 && scope != 2u32) || (kind != 1u32 && kind != DIREG_DRV && kind != 4u32) {
+        return cm_setup_error(ERROR_INVALID_FLAGS)
+    }
+    if kind != 1u32 { return cm_setup_result(CR_ACCESS_DENIED) }
+    if scope != 1u32 || profile != 0u32 { return cm_setup_result(CR_CALL_NOT_IMPLEMENTED) }
+    cm_setup_result(reg_delete_parameters(st, e, false))
+}
+
+pub fn op_setup_di_delete_device_interface_reg_key(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    reserved: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if reserved != 0u32 { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    match dev_lookup_entry(st, set_h, data, true) {
+        .Ok(e) => cm_setup_result(reg_delete_parameters(st, e, true))
+        .Err(er) => cm_setup_error(er)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Class attributes, visibility, and class/custom registry properties
+// ---------------------------------------------------------------------------
+
+priv fn reg_class_attrs() -> Vec<ClassAttrSpec> {
+    [
+        ClassAttrSpec { key: KEY_CLASS_NAME, name: "Class", reg_type: REG_SZ, prop_type: DEVPROP_TYPE_STRING }
+        ClassAttrSpec { key: KEY_CLASS_DESC, name: "", reg_type: REG_SZ, prop_type: DEVPROP_TYPE_STRING }
+        ClassAttrSpec { key: KEY_NAME, name: "", reg_type: REG_SZ, prop_type: DEVPROP_TYPE_STRING }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid: 19u32 }, name: "UpperFilters", reg_type: REG_MULTI_SZ, prop_type: DEVPROP_TYPE_STRING_LIST }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid: 20u32 }, name: "LowerFilters", reg_type: REG_MULTI_SZ, prop_type: DEVPROP_TYPE_STRING_LIST }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid: 25u32 }, name: "Security", reg_type: REG_BINARY, prop_type: DEVPROP_TYPE_SECURITY_DESCRIPTOR }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid: 26u32 }, name: "SecuritySDS", reg_type: REG_SZ, prop_type: DEVPROP_TYPE_SECURITY_DESCRIPTOR_STRING }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid: 27u32 }, name: "DevType", reg_type: REG_DWORD, prop_type: DEVPROP_TYPE_UINT32 }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid: 28u32 }, name: "Exclusive", reg_type: REG_DWORD, prop_type: DEVPROP_TYPE_BOOLEAN }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid: 29u32 }, name: "Characteristics", reg_type: REG_DWORD, prop_type: DEVPROP_TYPE_INT32 }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 4u32 }, name: "Icon", reg_type: REG_SZ, prop_type: DEVPROP_TYPE_STRING }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 5u32 }, name: "Installer32", reg_type: REG_SZ, prop_type: DEVPROP_TYPE_STRING }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 6u32 }, name: "EnumPropPages32", reg_type: REG_SZ, prop_type: DEVPROP_TYPE_STRING }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 11u32 }, name: "Default Service", reg_type: REG_SZ, prop_type: DEVPROP_TYPE_STRING }
+        ClassAttrSpec { key: DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 12u32 }, name: "IconPath", reg_type: REG_MULTI_SZ, prop_type: DEVPROP_TYPE_STRING_LIST }
+    ]
+}
+
+priv fn reg_find_attr(k: DevPropKey) -> Option<ClassAttrSpec> {
+    let attrs = reg_class_attrs()
+    for i in 0u64..attrs.len() {
+        let a = attrs[i]
+        if a.key == k {
+            return .Some(ClassAttrSpec { key: a.key, name: a.name.clone(), reg_type: a.reg_type, prop_type: a.prop_type })
+        }
+    }
+    .None
+}
+
+priv fn reg_read_attr(hk: u64, k: DevPropKey, ansi: bool, raw: bool) -> Result<PropVal, u32> needs {
+    SetupApiBHost,
+} {
+    let .Some(spec) = reg_find_attr(k) else { return .Err(CR_NO_SUCH_VALUE) }
+    let pv = reg_query_owned(hk, spec.name, ansi)?
+    if pv.ty != spec.reg_type || (pv.ty == REG_DWORD && pv.data.len() != 4u64) { return .Err(CR_WRONG_TYPE) }
+    if raw { return .Ok(move pv) }
+    if spec.prop_type == DEVPROP_TYPE_BOOLEAN {
+        let nz = false
+        for i in 0u64..pv.data.len() { if pv.data[i] != 0u8 { nz = true } }
+        return .Ok(PropVal { ty: DEVPROP_TYPE_BOOLEAN, data: [if nz { 0xFFu8 } else { 0u8 }] })
+    }
+    .Ok(PropVal { ty: spec.prop_type, data: move pv.data })
+}
+
+priv fn reg_marker_name(k: DevPropKey) -> Option<str> {
+    if k.fmtid != FMTID_DEVICE_CLASS { return .None }
+    match k.pid {
+        7u32 => .Some("NoInstallClass")
+        8u32 => .Some("NoDisplayClass")
+        9u32 => .Some("SilentInstall")
+        10u32 => .Some("NoUseClass")
+        _ => .None
+    }
+}
+
+priv fn reg_class_coinstallers(g: port_bytes.Guid) -> Result<PropVal, u32> needs { SetupApiBHost } {
+    let hk = match reg_open_hklm(CLASS_INSTALLERS, KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING) {
+        .Ok(h) => h
+        .Err(e) if e == CR_NO_SUCH_REGISTRY_KEY => return .Err(CR_NO_SUCH_VALUE)
+        .Err(cr) => return .Err(cr)
+    }
+    let res = reg_query_owned(hk, format_braced_guid_lower(g), false)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    let pv = res?
+    if pv.ty != REG_MULTI_SZ { return .Err(CR_WRONG_TYPE) }
+    .Ok(PropVal { ty: DEVPROP_TYPE_STRING_LIST, data: move pv.data })
+}
+
+priv fn reg_class_value(g: port_bytes.Guid, k: DevPropKey, flags: u32) -> Result<PropVal, u32> needs {
+    SetupApiBHost,
+} {
+    let hk = reg_open_class(.Some(g), KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING, flags)?
+    if flags == 0u32 {
+        if reg_find_attr(k).is_some() {
+            let r = reg_read_attr(hk, k, false, false)
+            let _ = SetupApiBHost.reg_close_key(hk)
+            return r
+        }
+        if reg_marker_name(k) is .Some(mn) {
+            let has = reg_contains_owned(hk, mn)
+            let _ = SetupApiBHost.reg_close_key(hk)
+            return match has {
+                .Ok(true) => .Ok(PropVal { ty: DEVPROP_TYPE_BOOLEAN, data: [0xFFu8] })
+                .Ok(false) => .Err(CR_NO_SUCH_VALUE)
+                .Err(cr) => .Err(cr)
+            }
+        }
+        let _ = SetupApiBHost.reg_close_key(hk)
+        if k == KEY_CLASS_COINSTALLERS { return reg_class_coinstallers(g) }
+    } else {
+        let _ = SetupApiBHost.reg_close_key(hk)
+    }
+    match prop_target_get_class(g, flags == 1u32, k) {
+        .Some(v) => .Ok(move v)
+        .None => .Err(CR_NO_SUCH_VALUE)
+    }
+}
+
+priv fn reg_class_text(g: port_bytes.Guid, k: DevPropKey) -> Option<str> needs { SetupApiBHost } {
+    let .Ok(pv) = reg_class_value(g, k, 0u32) else { return .None }
+    decode_utf16le_z_lossy(pv.data.view_of())
+}
+
+priv fn reg_default_interface(g: port_bytes.Guid) -> Option<str> needs { SetupApiBHost } {
+    let .Some(pv) = prop_target_get_class(g, true, KEY_DEFAULT_IFACE) else { return .None }
+    if pv.ty != DEVPROP_TYPE_STRING { return .None }
+    let .Some(s) = decode_utf16le_z_lossy(pv.data.view_of()) else { return .None }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+priv fn reg_class_keys(g: port_bytes.Guid, flags: u32) -> Result<Vec<DevPropKey>, u32> needs { SetupApiBHost } {
+    let hk = reg_open_class(.Some(g), KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING, flags)?
+    let out: Vec<DevPropKey> = []
+    if flags == 0u32 {
+        let attrs = reg_class_attrs()
+        for i in 0u64..attrs.len() {
+            let k = attrs[i].key
+            if reg_read_attr(hk, k, false, false).is_ok() { out.push(k) }
+        }
+        for pid in 7u32..11u32 {
+            let k = DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid }
+            if reg_marker_name(k) is .Some(mn) {
+                match reg_contains_owned(hk, mn) {
+                    .Ok(true) => out.push(k)
+                    .Ok(false) => {}
+                    .Err(cr) => {
+                        let _ = SetupApiBHost.reg_close_key(hk)
+                        return .Err(cr)
+                    }
+                }
+            }
+        }
+        let _ = SetupApiBHost.reg_close_key(hk)
+        if reg_class_coinstallers(g).is_ok() { out.push(KEY_CLASS_COINSTALLERS) }
+    } else {
+        let _ = SetupApiBHost.reg_close_key(hk)
+    }
+    prop_target_extend_keys_class(g, flags == 1u32, mut out)
+    .Ok(move out)
+}
+
+priv fn reg_setup_classes_query(mode: u32, name_filter: str, vis_flags: u32) -> Result<Vec<port_bytes.Guid>, u32> needs {
+    SetupApiBHost,
+} {
+    let known: [port_bytes.Guid; 2] = [GUID_HIDCLASS, GUID_DEVCLASS_DISPLAY]
+    let out: Vec<port_bytes.Guid> = []
+    for i in 0u64..2u64 {
+        let g = known[i]
+        let hk = match reg_open_class(.Some(g), KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING, 0u32) {
+            .Ok(h) => h
+            .Err(e) if e == CR_NO_SUCH_REGISTRY_KEY => continue
+            .Err(cr) => return .Err(cr)
+        }
+        let inc = if mode == 0u32 {
+            true
+        } else if mode == 1u32 {
+            match reg_read_attr(hk, KEY_CLASS_NAME, false, false) {
+                .Ok(pv) => match decode_utf16le_z_lossy(pv.data.view_of()) {
+                    .Some(s) => ascii_eq_ignore_case(s, name_filter)
+                    .None => false
+                }
+                .Err(cr) => {
+                    if cr == CR_NO_SUCH_VALUE || cr == CR_WRONG_TYPE {
+                        false
+                    } else {
+                        let _ = SetupApiBHost.reg_close_key(hk)
+                        return .Err(cr)
+                    }
+                }
+            }
+        } else {
+            let nu = reg_contains_owned(hk, "NoUseClass")
+            let ni: Result<bool, u32> = if (vis_flags & DIBCI_NOINSTALLCLASS) != 0u32 { reg_contains_owned(hk, "NoInstallClass") } else { .Ok(false) }
+            let nd: Result<bool, u32> = if (vis_flags & DIBCI_NODISPLAYCLASS) != 0u32 { reg_contains_owned(hk, "NoDisplayClass") } else { .Ok(false) }
+            match (nu, ni, nd) {
+                (.Ok(a), .Ok(b), .Ok(c)) => !a && !b && !c
+                (.Err(cr), _, _) => {
+                    let _ = SetupApiBHost.reg_close_key(hk)
+                    return .Err(cr)
+                }
+                (_, .Err(cr), _) => {
+                    let _ = SetupApiBHost.reg_close_key(hk)
+                    return .Err(cr)
+                }
+                (_, _, .Err(cr)) => {
+                    let _ = SetupApiBHost.reg_close_key(hk)
+                    return .Err(cr)
+                }
+            }
+        }
+        let _ = SetupApiBHost.reg_close_key(hk)
+        if inc { out.push(g) }
+    }
+    .Ok(move out)
+}
+
+priv fn reg_setup_classes_all() -> Result<Vec<port_bytes.Guid>, u32> needs { SetupApiBHost } {
+    reg_setup_classes_query(0u32, "", 0u32)
+}
+priv fn reg_setup_classes_by_name(name: str) -> Result<Vec<port_bytes.Guid>, u32> needs { SetupApiBHost } {
+    reg_setup_classes_query(1u32, name, 0u32)
+}
+priv fn reg_setup_classes_visible(flags: u32) -> Result<Vec<port_bytes.Guid>, u32> needs { SetupApiBHost } {
+    reg_setup_classes_query(2u32, "", flags)
+}
+
+priv fn reg_cm_output(ty_va: u64, out: u64, size_va: u64, move res: Result<PropVal, u32>) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let cap = guest_rd_u32(size_va) ?? 0u32
+    match res {
+        .Ok(v) => cm_write_value(ty_va, out, cap, size_va, .Some(move v))
+        .Err(cr) => {
+            if cr == CR_NO_SUCH_VALUE || cr == CR_NO_SUCH_REGISTRY_KEY {
+                let _ = guest_wr_u32(size_va, 0u32)
+            }
+            cr
+        }
+    }
+}
+
+pub fn op_cm_get_class_registry_property(
+    st: SetupApiBState,
+    class_va: u64,
+    prop: u32,
+    ty_va: u64,
+    out: u64,
+    size_va: u64,
+    flags: u32,
+    machine: u64,
+    ansi: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !cm_local_machine(st, machine) { return CR_CALL_NOT_IMPLEMENTED }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(g) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
+    if !accessible(size_va, 4u64, true) || (out == 0u64 && (guest_rd_u32(size_va) ?? 0u32) != 0u32) {
+        return CR_INVALID_POINTER
+    }
+    if prop != 0x12u32 && prop != 0x13u32 && !(prop >= 0x18u32 && prop <= 0x1Cu32) {
+        return CR_INVALID_PROPERTY
+    }
+    let hk = match reg_open_class(.Some(g), KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING, 0u32) {
+        .Ok(h) => h
+        .Err(cr) => {
+            if cr == CR_NO_SUCH_REGISTRY_KEY { let _ = guest_wr_u32(size_va, 0u32) }
+            return cr
+        }
+    }
+    let res = reg_read_attr(hk, DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid: prop + 1u32 }, ansi, true)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    reg_cm_output(ty_va, out, size_va, move res)
+}
+
+pub fn op_setup_di_get_class_registry_property_w(
+    st: SetupApiBState,
+    class_va: u64,
+    prop: u32,
+    ty_va: u64,
+    out: u64,
+    cap: u32,
+    req_va: u64,
+    machine: u64,
+    reserved: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !cm_local_setup(machine, reserved) { return WIN32_FALSE }
+    if class_va == 0u64 { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    if req_va != 0u64 && !accessible(req_va, 4u64, true) { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    let .Some(g) = guest_rd_guid(class_va) else { return cm_setup_error(ERROR_INVALID_USER_BUFFER) }
+    let cm_prop = sat_add_u32(prop, 1u32)
+    if out == 0u64 && cap != 0u32 { return cm_setup_error(ERROR_INVALID_USER_BUFFER) }
+    let cr = if cm_prop != 0x12u32 && cm_prop != 0x13u32 && !(cm_prop >= 0x18u32 && cm_prop <= 0x1Cu32) {
+        CR_INVALID_PROPERTY
+    } else {
+        match reg_open_class(.Some(g), KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING, 0u32) {
+            .Err(c) => c
+            .Ok(hk) => {
+                let res = reg_read_attr(hk, DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid: cm_prop + 1u32 }, false, true)
+                let _ = SetupApiBHost.reg_close_key(hk)
+                match res {
+                    .Ok(pv) => {
+                        let c = cm_write_value(ty_va, out, cap, 0u64, .Some(PropVal { ty: pv.ty, data: clone_bytes(pv.data.view_of()) }))
+                        if (c == CR_SUCCESS || c == CR_BUFFER_SMALL) && req_va != 0u64 {
+                            let _ = guest_wr_u32(req_va, pv.data.len().to_u32())
+                        }
+                        c
+                    }
+                    .Err(c) => c
+                }
+            }
+        }
+    }
+    let _ = st.destroyed
+    if cr == CR_NO_SUCH_VALUE || cr == CR_WRONG_TYPE { return cm_setup_error(ERROR_INVALID_DATA) }
+    if cr == CR_INVALID_PROPERTY { return cm_setup_error(ERROR_INVALID_REG_PROPERTY) }
+    cm_setup_result(cr)
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    vec_extend(mut out, src)
+    move out
+}
+
+priv fn reg_query_custom_prop(
+    st: SetupApiBState,
+    e: DevEntryKind,
+    name: str,
+    flags: u32,
+    ansi: bool,
+) -> Result<PropVal, u32> needs { SetupApiBHost } {
+    if (flags & not32(1u32)) != 0u32 { return .Err(CR_INVALID_FLAG) }
+    let hk = match reg_open_node(st, e, KEY_QUERY_VALUE, 0u32, REG_DISP_OPEN_EXISTING, 0u32) {
+        .Ok(h) => h
+        .Err(err_c) if err_c == CR_NO_SUCH_REGISTRY_KEY => return .Err(CR_NO_SUCH_VALUE)
+        .Err(cr) => return .Err(cr)
+    }
+    let res = reg_query_owned(hk, name, ansi)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    let pv = res?
+    if flags == 1u32 && pv.ty != REG_MULTI_SZ { return .Err(CR_WRONG_TYPE) }
+    .Ok(move pv)
+}
+
+pub fn op_cm_get_devnode_custom_property(
+    st: SetupApiBState,
+    node: u32,
+    name_va: u64,
+    ty_va: u64,
+    out: u64,
+    size_va: u64,
+    flags: u32,
+    ansi: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(e) = cm_device(st, node) else { return CR_NO_SUCH_DEVNODE }
+    if (flags & not32(1u32)) != 0u32 { return CR_INVALID_FLAG }
+    let .Ok(.Some(nm)) = guest_opt_text(name_va, !ansi) else { return CR_INVALID_POINTER }
+    if !accessible(size_va, 4u64, true) || (out == 0u64 && (guest_rd_u32(size_va) ?? 0u32) != 0u32) {
+        return CR_INVALID_POINTER
+    }
+    reg_cm_output(ty_va, out, size_va, reg_query_custom_prop(st, e, nm, flags, ansi))
+}
+
+pub fn op_setup_di_get_custom_device_property(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    name_va: u64,
+    flags: u32,
+    ty_va: u64,
+    out: u64,
+    cap: u32,
+    req_va: u64,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = match dev_lookup_entry(st, set_h, data, false) { .Ok(v) => move v, .Err(er) => return cm_setup_error(er) }
+    if name_va == 0u64 { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    if req_va != 0u64 && !accessible(req_va, 4u64, true) { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    let .Ok(.Some(nm)) = guest_opt_text(name_va, !ansi) else { return cm_setup_error(ERROR_INVALID_USER_BUFFER) }
+    if out == 0u64 && cap != 0u32 { return cm_setup_error(ERROR_INVALID_USER_BUFFER) }
+    let cr = match reg_query_custom_prop(st, e, nm, flags, ansi) {
+        .Err(c) => c
+        .Ok(pv) => {
+            let c = cm_write_value(ty_va, out, cap, 0u64, .Some(PropVal { ty: pv.ty, data: clone_bytes(pv.data.view_of()) }))
+            if (c == CR_SUCCESS || c == CR_BUFFER_SMALL) && req_va != 0u64 {
+                let _ = guest_wr_u32(req_va, pv.data.len().to_u32())
+            }
+            c
+        }
+    }
+    if cr == CR_NO_SUCH_VALUE || cr == CR_WRONG_TYPE { return cm_setup_error(ERROR_INVALID_DATA) }
+    if cr == CR_INVALID_PROPERTY { return cm_setup_error(ERROR_INVALID_REG_PROPERTY) }
+    cm_setup_result(cr)
+}
+
+// ---------------------------------------------------------------------------
+// cfgmgr/registry/config.rs (4 exports)
+// ---------------------------------------------------------------------------
+
+pub fn op_cm_set_class_registry_property(
+    st: SetupApiBState,
+    class_va: u64,
+    prop: u32,
+    data_va: u64,
+    size: u32,
+    flags: u32,
+    machine: u64,
+    ansi: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !cm_local_machine(st, machine) { return CR_CALL_NOT_IMPLEMENTED }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(cls) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
+    let .Ok(pid) = (try port_bytes.checked_add_u32(prop, 1u32)) else { return CR_INVALID_PROPERTY }
+    let .Some(spec) = reg_find_attr(DevPropKey { fmtid: FMTID_CLASS_REGISTRY, pid }) else {
+        return CR_INVALID_PROPERTY
+    }
+    if size > 65534u32 { return CR_INVALID_DATA }
+    if !accessible(data_va, size.to_u64(), false) { return CR_INVALID_POINTER }
+    if prop == 0x18u32 || prop == 0x19u32 { return CR_ACCESS_DENIED }
+    let payload: Vec<u8> = if size == 0u32 {
+        []
+    } else {
+        let .Some(raw) = guest_rd_bytes(data_va, size.to_u64()) else { return CR_INVALID_POINTER }
+        if spec.reg_type == REG_MULTI_SZ {
+            let norm = if ansi {
+                let .Ok(s) = (try std.text.from_utf8_slice(raw.view_of())) else { return CR_INVALID_DATA }
+                win32_rt_base.utf8_to_utf16le(s)
+            } else {
+                move raw
+            }
+            if !prop_valid_value(DEVPROP_TYPE_STRING_LIST, norm.view_of()) { return CR_INVALID_DATA }
+            move norm
+        } else if spec.reg_type == REG_DWORD && size == 4u32 {
+            move raw
+        } else {
+            return CR_INVALID_DATA
+        }
+    }
+    let hk = match reg_open_class(.Some(cls), KEY_SET_VALUE, REG_DISP_OPEN_EXISTING, 0u32) {
+        .Ok(h) => h
+        .Err(cr) => return cr
+    }
+    let rc = if payload.is_empty() {
+        SetupApiBHost.reg_delete_value(hk, spec.name)
+    } else {
+        SetupApiBHost.reg_set_value(hk, spec.name, spec.reg_type, payload)
+    }
+    let _ = SetupApiBHost.reg_close_key(hk)
+    if rc == ERROR_SUCCESS { CR_SUCCESS } else if rc == ERROR_FILE_NOT_FOUND { CR_NO_SUCH_VALUE } else { reg_map_status(rc) }
+}
+
+pub fn op_cm_delete_class_key(class_va: u64, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if (flags & not32(3u32)) != 0u32 { return CR_INVALID_FLAG }
+    let .Some(g) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
+    let is_iface = (flags & 2u32) != 0u32
+    let known = if is_iface { guid_is_known_iface_class(g) } else { guid_is_known_setup_class(g) }
+    if known { return CR_ACCESS_DENIED }
+    let rc = SetupApiBHost.reg_delete_key(HKLM, reg_class_path(.Some(g), is_iface), (flags & 1u32) != 0u32)
+    if rc == ERROR_SUCCESS { CR_SUCCESS } else { reg_map_status(rc) }
+}

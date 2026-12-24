@@ -1,0 +1,778 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/cfgmgr/registry/properties.rs,
+// profiles.rs, and profiles/details.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/devinst.c (set_device_reg_property),
+// include/cfgmgr32.h, include/devpropdef.h, include/devpkey.h, and
+// include/setupapi.h. Copyright (C) 2000 Andreas Mohr, 2005 Mike McCormack,
+// and 2010 Maarten Lankhorst for CodeWeavers.
+
+/// Unified and legacy device property storage (`14` exports) plus hardware
+/// profile enumeration, friendly names, configuration flags, docking state,
+/// and `CM_Request_Eject_PC` (`25` exports). Total: `39` exports.
+namespace win32_setupapi_b
+
+priv const UNICODE_STRING_MAX_BYTES: u64 = 65534u64
+priv const DEVPROP_TYPE_PREFIX: u32 = 0xFFFF_0000u32
+priv const CSCONFIGFLAG_BITS: u32 = 7u32
+
+priv enum PropTarget {
+    Device(DevEntryKind)
+    Interface(DevEntryKind)
+    Class(port_bytes.Guid, bool)
+}
+
+priv fn prop_target_path_class(g: port_bytes.Guid, is_iface: bool) -> Result<str, u32> {
+    let known = if is_iface { guid_is_known_iface_class(g) } else { guid_is_known_setup_class(g) }
+    if !known { return .Err(CR_NO_SUCH_REGISTRY_KEY) }
+    .Ok(reg_class_path(.Some(g), is_iface))
+}
+
+priv fn prop_target_path(st: SetupApiBState, t: PropTarget) -> Result<str, u32> {
+    match t {
+        .Device(.Root) => .Err(CR_ACCESS_DENIED)
+        .Device(e) => .Ok("${ENUM_KEY}\\${dev_instance_id(st, e)}")
+        .Interface(e) => reg_iface_path(st, e)
+        .Class(g, is_iface) => prop_target_path_class(g, is_iface)
+    }
+}
+
+priv fn prop_is_custom_fmtid(g: port_bytes.Guid) -> bool {
+    g != port_bytes.Guid.nil()
+        && g != FMTID_DEVICE && g != FMTID_DEVICE_CLASS && g != FMTID_DEVICE_DRIVER
+        && g != FMTID_CLASS_REGISTRY && g != FMTID_CLASS_COINSTALLERS
+        && g != FMTID_DEVINTERFACE && g != FMTID_INSTANCE_ID && g != FMTID_CONTAINER_ID
+        && g != FMTID_PRESENCE && g != FMTID_RELATIONS && g != FMTID_GPU_LUID && g != FMTID_NAME
+}
+
+priv fn prop_target_custom(t: PropTarget, k: DevPropKey) -> bool {
+    if k.fmtid == FMTID_IFACE_CLASS_PROPS {
+        return match t { .Class(_, true) => k.pid == 2u32 || k.pid == 3u32, _ => false }
+    }
+    if k == KEY_IFACE_NAME {
+        return match t { .Interface(_) => true, _ => false }
+    }
+    k.pid >= 2u32 && prop_is_custom_fmtid(k.fmtid)
+}
+
+priv fn prop_key_path(base: str, k: DevPropKey) -> str {
+    "${base}\\Properties\\${format_braced_guid_lower(k.fmtid)}\\${fmt_hex_u32_min4(k.pid)}"
+}
+
+priv fn prop_read_at_base(
+    st_opt: Option<(SetupApiBState, DevEntryKind)>,
+    base: str,
+    k: DevPropKey,
+) -> Option<PropVal> needs { SetupApiBHost } {
+    let hk = match reg_open_hklm(prop_key_path(base, k), KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING) {
+        .Ok(h) => h
+        .Err(_) => return .None
+    }
+    let res = reg_query_owned(hk, "", false)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    let .Ok(pv) = res else { return .None }
+    let ty = pv.ty & 0xFFFFu32
+    if (pv.ty & DEVPROP_TYPE_PREFIX) != DEVPROP_TYPE_PREFIX
+        || ty <= DEVPROP_TYPE_NULL
+        || !prop_valid_value(ty, pv.data.view_of())
+    {
+        return .None
+    }
+    if (k == KEY_IFACE_NAME || k.fmtid == FMTID_IFACE_CLASS_PROPS) && ty != DEVPROP_TYPE_STRING {
+        return .None
+    }
+    if st_opt is .Some((st, e)) {
+        if !rel_validate(st, e, ty, pv.data.view_of()) { return .None }
+    }
+    .Some(PropVal { ty, data: move pv.data })
+}
+
+priv fn prop_target_get_class(g: port_bytes.Guid, is_iface: bool, k: DevPropKey) -> Option<PropVal> needs {
+    SetupApiBHost,
+} {
+    let t = PropTarget.Class(g, is_iface)
+    if !prop_target_custom(t, k) { return .None }
+    let .Ok(base) = prop_target_path_class(g, is_iface) else { return .None }
+    prop_read_at_base(.None, base, k)
+}
+
+priv fn prop_target_get(st: SetupApiBState, t: PropTarget, k: DevPropKey) -> Option<PropVal> needs {
+    SetupApiBHost,
+} {
+    let is_rel = match t { .Device(_) => rel_is_relation(k), _ => false }
+    if !is_rel && !prop_target_custom(t, k) { return .None }
+    let .Ok(base) = prop_target_path(st, t) else { return .None }
+    let hk = match reg_open_hklm(prop_key_path(base, k), KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING) {
+        .Ok(h) => h
+        .Err(_) => return .None
+    }
+    let res = reg_query_owned(hk, "", false)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    let .Ok(pv) = res else { return .None }
+    let ty = pv.ty & 0xFFFFu32
+    if (pv.ty & DEVPROP_TYPE_PREFIX) != DEVPROP_TYPE_PREFIX
+        || ty <= DEVPROP_TYPE_NULL
+        || !prop_valid_value(ty, pv.data.view_of())
+    {
+        return .None
+    }
+    if (k == KEY_IFACE_NAME || k.fmtid == FMTID_IFACE_CLASS_PROPS) && ty != DEVPROP_TYPE_STRING {
+        return .None
+    }
+    if is_rel && t is .Device(e) {
+        if !rel_validate(st, e, ty, pv.data.view_of()) { return .None }
+    }
+    .Some(PropVal { ty, data: move pv.data })
+}
+
+priv fn prop_extend_from_base_class(g: port_bytes.Guid, is_iface: bool, base: str, mut ks: Vec<DevPropKey>) needs {
+    SetupApiBHost,
+} {
+    let props_root = "${base}\\Properties"
+    let groups = SetupApiBHost.reg_enum_subkeys(HKLM, props_root)
+    for gi in 0u64..groups.len() {
+        let .Some(gg) = parse_braced_guid(groups[gi]) else { continue }
+        let pids = SetupApiBHost.reg_enum_subkeys(HKLM, "${props_root}\\${groups[gi]}")
+        for pi in 0u64..pids.len() {
+            let pn = pids[pi]
+            if pn.len() < 4u64 || pn.len() > 8u64 { continue }
+            let .Some(pid) = parse_hex_u32_str(pn) else { continue }
+            let k = DevPropKey { fmtid: gg, pid }
+            if !ks.contains(k) && prop_target_get_class(g, is_iface, k).is_some() {
+                ks.push(k)
+            }
+        }
+    }
+}
+
+priv fn prop_target_extend_keys_class(g: port_bytes.Guid, is_iface: bool, mut ks: Vec<DevPropKey>) needs {
+    SetupApiBHost,
+} {
+    if prop_target_path_class(g, is_iface) is .Ok(base) {
+        prop_extend_from_base_class(g, is_iface, base, mut ks)
+    }
+}
+
+priv fn prop_target_extend_keys(st: SetupApiBState, t: PropTarget, mut ks: Vec<DevPropKey>) needs {
+    SetupApiBHost,
+} {
+    let .Ok(base) = prop_target_path(st, t) else { return }
+    let props_root = "${base}\\Properties"
+    let groups = SetupApiBHost.reg_enum_subkeys(HKLM, props_root)
+    for gi in 0u64..groups.len() {
+        let .Some(gg) = parse_braced_guid(groups[gi]) else { continue }
+        let pids = SetupApiBHost.reg_enum_subkeys(HKLM, "${props_root}\\${groups[gi]}")
+        for pi in 0u64..pids.len() {
+            let pn = pids[pi]
+            if pn.len() < 4u64 || pn.len() > 8u64 { continue }
+            let .Some(pid) = parse_hex_u32_str(pn) else { continue }
+            let k = DevPropKey { fmtid: gg, pid }
+            if !ks.contains(k) && prop_target_get(st, prop_clone_target(t), k).is_some() {
+                ks.push(k)
+            }
+        }
+    }
+}
+
+priv fn prop_clone_target(t: PropTarget) -> PropTarget {
+    match t {
+        .Device(e) => .Device(dev_clone(e))
+        .Interface(e) => .Interface(dev_clone(e))
+        .Class(g, f) => .Class(g, f)
+    }
+}
+
+priv fn prop_valid_text(bytes: [u8], is_list: bool) -> bool {
+    if (bytes.len() % 2u64) != 0u64 || bytes.len() < 2u64 { return false }
+    if bytes[bytes.len() - 2u64] != 0u8 || bytes[bytes.len() - 1u64] != 0u8 { return false }
+    if is_list && bytes[0u64] == 0u8 && bytes[1u64] == 0u8 {
+        if bytes.len() == 2u64 { return true }
+        return bytes.len() == 4u64 && bytes[2u64] == 0u8 && bytes[3u64] == 0u8
+    }
+    let prev_nul = false
+    let n = (bytes.len() - 2u64) / 2u64
+    for i in 0u64..n {
+        let is_nul = bytes[i * 2u64] == 0u8 && bytes[i * 2u64 + 1u64] == 0u8
+        if is_nul && (!is_list || prev_nul) { return false }
+        prev_nul = is_nul
+    }
+    !is_list || prev_nul
+}
+
+priv fn prop_valid_value(ty: u32, bytes: [u8]) -> bool {
+    if bytes.len() > UNICODE_STRING_MAX_BYTES { return false }
+    if ty == DEVPROP_TYPE_EMPTY || ty == DEVPROP_TYPE_NULL { return bytes.is_empty() }
+    if ty == DEVPROP_TYPE_STRING || ty == DEVPROP_TYPE_STRING_INDIRECT { return prop_valid_text(bytes, false) }
+    if ty == DEVPROP_TYPE_STRING_LIST { return prop_valid_text(bytes, true) }
+    let elem = ty & not32(DEVPROP_TYPEMOD_ARRAY)
+    let width: u64 = match elem {
+        2u32 | 3u32 | 17u32 => 1u64
+        4u32 | 5u32 => 2u64
+        6u32 | 7u32 | 10u32 | 22u32 | 23u32 | 24u32 => 4u64
+        8u32 | 9u32 | 11u32 | 14u32 | 15u32 | 16u32 => 8u64
+        12u32 | 13u32 => 16u64
+        21u32 => 20u64
+        _ => return false
+    }
+    let len_ok = if (ty & DEVPROP_TYPEMOD_ARRAY) != 0u32 {
+        (bytes.len() % width) == 0u64
+    } else {
+        bytes.len() == width
+    }
+    if !len_ok { return false }
+    if elem == DEVPROP_TYPE_BOOLEAN {
+        for i in 0u64..bytes.len() {
+            if bytes[i] != 0u8 && bytes[i] != 0xFFu8 { return false }
+        }
+    }
+    true
+}
+
+priv fn prop_value_status(rc: u32) -> Result<(), u32> {
+    if rc == ERROR_SUCCESS { .Ok(()) }
+    else if rc == ERROR_FILE_NOT_FOUND { .Err(CR_NO_SUCH_VALUE) }
+    else { .Err(reg_map_status(rc)) }
+}
+
+priv fn prop_set_reg_value(path: str, name: str, kind: u32, move data: Option<Vec<u8>>) -> Result<(), u32> needs {
+    SetupApiBHost,
+} {
+    let disp = if data.is_some() { REG_DISP_OPEN_ALWAYS } else { REG_DISP_OPEN_EXISTING }
+    let hk = match reg_open_hklm(path, KEY_SET_VALUE, disp) {
+        .Ok(h) => h
+        .Err(e) if e == CR_NO_SUCH_REGISTRY_KEY => return .Err(CR_NO_SUCH_VALUE)
+        .Err(cr) => return .Err(cr)
+    }
+    let rc = match data {
+        .Some(b) => SetupApiBHost.reg_set_value(hk, name, kind, b)
+        .None => SetupApiBHost.reg_delete_value(hk, name)
+    }
+    let _ = SetupApiBHost.reg_close_key(hk)
+    prop_value_status(rc)
+}
+
+priv fn prop_writable_name(prop: u32) -> Option<str> {
+    if prop == 0x0Cu32 { return .Some("FriendlyName") }
+    if prop == 0x0Du32 { return .Some("LocationInformation") }
+    .None
+}
+
+priv fn prop_registered_spec(prop: u32) -> Option<(str, u32)> {
+    match prop {
+        0x02u32 => .Some(("CompatibleIDs", REG_MULTI_SZ))
+        0x04u32 => .Some(("Service", REG_SZ))
+        0x0Au32 => .Some(("ConfigFlags", REG_DWORD))
+        0x0Fu32 => .Some(("Capabilities", REG_DWORD))
+        0x10u32 => .Some(("UINumber", REG_DWORD))
+        0x11u32 => .Some(("UpperFilters", REG_MULTI_SZ))
+        0x12u32 => .Some(("LowerFilters", REG_MULTI_SZ))
+        _ => match prop_writable_name(prop) { .Some(n) => .Some((move n, REG_SZ)), .None => .None }
+    }
+}
+
+priv fn prop_driver_value(st: SetupApiBState, e: DevEntryKind, pid: u32) -> Option<PropVal> needs {
+    SetupApiBHost,
+} {
+    let name = match pid {
+        2u32 => "DriverDateData"
+        3u32 => "DriverVersion"
+        4u32 => "DriverDesc"
+        5u32 => "InfPath"
+        6u32 => "InfSection"
+        7u32 => "InfSectionExt"
+        8u32 => "MatchingDeviceId"
+        9u32 => "ProviderName"
+        _ => return .None
+    }
+    let .Ok(hk) = reg_open_node(st, e, KEY_QUERY_VALUE, 0u32, REG_DISP_OPEN_EXISTING, CM_REGISTRY_SOFTWARE) else {
+        return .None
+    }
+    let res = reg_query_owned(hk, name, false)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    let .Ok(pv) = res else { return .None }
+    if pid == 2u32 && pv.ty == REG_BINARY && pv.data.len() == 8u64 {
+        return .Some(PropVal { ty: DEVPROP_TYPE_FILETIME, data: move pv.data })
+    }
+    if pid >= 3u32 && pid <= 9u32 && pv.ty == REG_SZ && prop_valid_value(DEVPROP_TYPE_STRING, pv.data.view_of()) {
+        return .Some(PropVal { ty: DEVPROP_TYPE_STRING, data: move pv.data })
+    }
+    .None
+}
+
+priv fn prop_legacy_value(st: SetupApiBState, e: DevEntryKind, prop: u32, ansi: bool) -> Option<PropVal> needs {
+    SetupApiBHost,
+} {
+    let (name, expected) = if prop == 1u32 && e is .Guest { .. } {
+        ("HardwareID", REG_MULTI_SZ)
+    } else {
+        match prop_registered_spec(prop) { .Some(v) => move v, .None => return .None }
+    }
+    let .Ok(path) = prop_target_path(st, .Device(dev_clone(e))) else { return .None }
+    let .Ok(hk) = reg_open_hklm(path, KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING) else { return .None }
+    let res = reg_query_owned(hk, name, false)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    let .Ok(pv) = res else { return .None }
+    if pv.ty != expected { return .None }
+    if pv.ty == REG_DWORD {
+        return if pv.data.len() == 4u64 { .Some(move pv) } else { .None }
+    }
+    let dty = if pv.ty == REG_SZ { DEVPROP_TYPE_STRING } else if pv.ty == REG_MULTI_SZ { DEVPROP_TYPE_STRING_LIST } else { return .None }
+    if !prop_valid_value(dty, pv.data.view_of()) { return .None }
+    if !ansi { return .Some(move pv) }
+    let .Some(s) = decode_utf16le_to_str(pv.data.view_of()) else { return .None }
+    .Some(PropVal { ty: pv.ty, data: std.bytes.of_str(s) })
+}
+
+priv fn prop_set_legacy(st: SetupApiBState, e: DevEntryKind, prop: u32, bytes: [u8], ansi: bool) -> Result<(), u32> needs {
+    SetupApiBHost,
+} {
+    if e is .Guest { inst, .. } {
+        let .Some(n) = st.local_nodes.get_view(inst) else { return .Err(CR_NO_SUCH_DEVNODE) }
+        if n.removed { return .Err(CR_NO_SUCH_DEVNODE) }
+        if prop == 1u32 || prop == 2u32 {
+            let nm = if prop == 1u32 { "HardwareID" } else { "CompatibleIDs" }
+            let path = prop_target_path(st, .Device(dev_clone(e)))?
+            if bytes.is_empty() { return prop_set_reg_value(path, nm, REG_MULTI_SZ, .None) }
+            let norm = if ansi {
+                let .Ok(s) = (try std.text.from_utf8_slice(bytes)) else { return .Err(CR_INVALID_DATA) }
+                win32_rt_base.utf8_to_utf16le(s)
+            } else {
+                clone_bytes(bytes)
+            }
+            if !prop_valid_value(DEVPROP_TYPE_STRING_LIST, norm.view_of()) { return .Err(CR_INVALID_DATA) }
+            return prop_set_reg_value(path, nm, REG_MULTI_SZ, .Some(move norm))
+        }
+    }
+    let .Some(nm) = prop_writable_name(prop) else { return .Err(CR_INVALID_PROPERTY) }
+    let path = prop_target_path(st, .Device(dev_clone(e)))?
+    if bytes.is_empty() { return prop_set_reg_value(path, nm, REG_SZ, .None) }
+    let norm = if ansi {
+        let .Ok(s) = (try std.text.from_utf8_slice(bytes)) else { return .Err(CR_INVALID_DATA) }
+        win32_rt_base.utf8_to_utf16le(s)
+    } else {
+        clone_bytes(bytes)
+    }
+    if !prop_valid_value(DEVPROP_TYPE_STRING, norm.view_of()) { return .Err(CR_INVALID_DATA) }
+    prop_set_reg_value(path, nm, REG_SZ, .Some(move norm))
+}
+
+priv fn prop_target_set(st: SetupApiBState, t: PropTarget, k: DevPropKey, ty: u32, bytes: [u8]) -> Result<(), u32> needs {
+    SetupApiBHost,
+} {
+    if !prop_valid_value(ty, bytes) || k.pid < 2u32 || k.fmtid == port_bytes.Guid.nil() {
+        return .Err(CR_INVALID_DATA)
+    }
+    if t is .Device(e) && k.fmtid == FMTID_DEVICE && prop_writable_name(k.pid - 2u32).is_some() {
+        if ty > DEVPROP_TYPE_NULL && ty != DEVPROP_TYPE_STRING { return .Err(CR_INVALID_DATA) }
+        return prop_set_legacy(st, e, k.pid - 2u32, bytes, false)
+    }
+    if t is .Interface(e) {
+        if k == KEY_IFACE_ENABLED {
+            if ty != DEVPROP_TYPE_BOOLEAN { return .Err(CR_INVALID_DATA) }
+            if cm_get_prop_value(st, e, k, true) is .Some(cur) && ret_bytes_eq(cur.data.view_of(), bytes) {
+                return .Ok(())
+            }
+            return .Err(CR_ACCESS_DENIED)
+        }
+        if k == KEY_IFACE_NAME && ty > DEVPROP_TYPE_NULL && ty != DEVPROP_TYPE_STRING {
+            return .Err(CR_INVALID_DATA)
+        }
+    }
+    if !prop_target_custom(t, k) || k.fmtid == FMTID_IFACE_CLASS_PROPS { return .Err(CR_ACCESS_DENIED) }
+    let base = prop_target_path(st, t)?
+    let p = prop_key_path(base, k)
+    if ty == DEVPROP_TYPE_EMPTY {
+        return prop_value_status(SetupApiBHost.reg_delete_key(HKLM, p, false))
+    }
+    let payload: Option<Vec<u8>> = if ty == DEVPROP_TYPE_NULL { .None } else { .Some(clone_bytes(bytes)) }
+    prop_set_reg_value(p, "", DEVPROP_TYPE_PREFIX | ty, move payload)
+}
+
+priv fn prop_read_input(buf_va: u64, size: u32) -> Result<Vec<u8>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if size == 0u32 { return .Ok([]) }
+    if buf_va == 0u64 { return .Err(CR_INVALID_POINTER) }
+    if size.to_u64() > UNICODE_STRING_MAX_BYTES { return .Err(CR_INVALID_DATA) }
+    if !accessible(buf_va, size.to_u64(), false) { return .Err(CR_INVALID_POINTER) }
+    match guest_rd_bytes(buf_va, size.to_u64()) {
+        .Some(b) => .Ok(move b)
+        .None => .Err(CR_INVALID_POINTER)
+    }
+}
+
+priv fn prop_setup_write(cr: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cr == CR_INVALID_DATA { cm_setup_error(ERROR_INVALID_DATA) } else { cm_setup_result(cr) }
+}
+
+pub fn op_setup_di_set_property(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    key_va: u64,
+    ty: u32,
+    buf_va: u64,
+    size: u32,
+    flags: u32,
+    is_iface: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = match dev_lookup_entry(st, set_h, data, is_iface) { .Ok(v) => move v, .Err(er) => return cm_setup_error(er) }
+    if flags != 0u32 { return cm_setup_error(ERROR_INVALID_FLAGS) }
+    let .Some(k) = guest_rd_devpropkey(key_va) else { return prop_setup_write(CR_INVALID_DATA) }
+    let bytes = match prop_read_input(buf_va, size) { .Ok(b) => move b, .Err(cr) => return prop_setup_write(cr) }
+    let tgt = if is_iface { PropTarget.Interface(move e) } else { PropTarget.Device(move e) }
+    match prop_target_set(st, tgt, k, ty, bytes.view_of()) {
+        .Ok(_) => prop_setup_write(CR_SUCCESS)
+        .Err(cr) => prop_setup_write(cr)
+    }
+}
+
+pub fn op_cm_set_devnode_property(
+    st: SetupApiBState,
+    node: u32,
+    key_va: u64,
+    ty: u32,
+    buf_va: u64,
+    size: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(e) = cm_device(st, node) else { return CR_INVALID_DEVNODE }
+    let .Some(k) = guest_rd_devpropkey(key_va) else { return CR_INVALID_DATA }
+    let bytes = match prop_read_input(buf_va, size) { .Ok(b) => move b, .Err(cr) => return cr }
+    match prop_target_set(st, .Device(move e), k, ty, bytes.view_of()) { .Ok(_) => CR_SUCCESS, .Err(cr) => cr }
+}
+
+pub fn op_cm_set_device_interface_property(
+    st: SetupApiBState,
+    path_va: u64,
+    key_va: u64,
+    ty: u32,
+    buf_va: u64,
+    size: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Ok(.Some(p)) = guest_opt_text(path_va, true) else { return CR_INVALID_POINTER }
+    let .Some(e) = cm_interface_entry(st, p) else { return CR_NO_SUCH_DEVICE_INTERFACE }
+    let .Some(k) = guest_rd_devpropkey(key_va) else { return CR_INVALID_DATA }
+    let bytes = match prop_read_input(buf_va, size) { .Ok(b) => move b, .Err(cr) => return cr }
+    match prop_target_set(st, .Interface(move e), k, ty, bytes.view_of()) { .Ok(_) => CR_SUCCESS, .Err(cr) => cr }
+}
+
+pub fn op_cm_set_class_property(
+    st: SetupApiBState,
+    class_va: u64,
+    key_va: u64,
+    ty: u32,
+    buf_va: u64,
+    size: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags > 1u32 { return CR_INVALID_FLAG }
+    let .Some(g) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
+    let .Some(k) = guest_rd_devpropkey(key_va) else { return CR_INVALID_DATA }
+    let bytes = match prop_read_input(buf_va, size) { .Ok(b) => move b, .Err(cr) => return cr }
+    match prop_target_set(st, .Class(g, flags == 1u32), k, ty, bytes.view_of()) { .Ok(_) => CR_SUCCESS, .Err(cr) => cr }
+}
+
+priv fn prop_legacy_call(st: SetupApiBState, e: DevEntryKind, prop: u32, buf_va: u64, size: u32, ansi: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if buf_va != 0u64 && size == 0u32 { return CR_INVALID_DATA }
+    let bytes = match prop_read_input(buf_va, size) { .Ok(b) => move b, .Err(cr) => return cr }
+    match prop_set_legacy(st, e, prop, bytes.view_of(), ansi) { .Ok(_) => CR_SUCCESS, .Err(cr) => cr }
+}
+
+pub fn op_setup_di_set_device_registry_property(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    prop: u32,
+    buf_va: u64,
+    size: u32,
+    ansi: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = match dev_lookup_entry(st, set_h, data, false) { .Ok(v) => move v, .Err(er) => return cm_setup_error(er) }
+    let cr = prop_legacy_call(st, e, prop, buf_va, size, ansi)
+    if cr == CR_NO_SUCH_VALUE { return cm_setup_error(ERROR_INVALID_DATA) }
+    prop_setup_write(cr)
+}
+
+pub fn op_cm_set_devnode_registry_property(
+    st: SetupApiBState,
+    node: u32,
+    prop: u32,
+    buf_va: u64,
+    size: u32,
+    flags: u32,
+    ansi: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(e) = cm_device(st, node) else { return CR_INVALID_DEVNODE }
+    if prop == 0u32 { return CR_INVALID_PROPERTY }
+    prop_legacy_call(st, e, prop - 1u32, buf_va, size, ansi)
+}
+
+// ---------------------------------------------------------------------------
+// Hardware profiles (profiles.rs 13 + details.rs 12 = 25 exports)
+// ---------------------------------------------------------------------------
+
+priv fn prof_ids() -> Vec<u32> needs { SetupApiBHost } {
+    let names = SetupApiBHost.reg_enum_subkeys(HKLM, PROFILES_KEY)
+    let out: Vec<u32> = []
+    for i in 0u64..names.len() {
+        let nm = names[i]
+        if nm.len() != 4u64 { continue }
+        if parse_u64_opt(nm) is .Some(v) {
+            if v != 0u64 && v <= 9999u64 && nm == fmt_dec_u32_pad4(v.to_u32()) {
+                let id = v.to_u32()
+                if !out.contains(id) { out.push(id) }
+            }
+        }
+    }
+    out.sort()
+    move out
+}
+
+priv fn prof_current_id_win32() -> Result<u32, u32> needs { SetupApiBHost } {
+    let (rc, hk) = SetupApiBHost.reg_open_key(HKLM, "SYSTEM\\CurrentControlSet\\Control\\IDConfigDB", KEY_QUERY_VALUE)
+    if rc != ERROR_SUCCESS { return .Err(rc) }
+    let (qrc, ty, raw) = SetupApiBHost.reg_query_value(hk, "CurrentConfig")
+    let _ = SetupApiBHost.reg_close_key(hk)
+    if qrc != ERROR_SUCCESS { return .Err(qrc) }
+    if ty != REG_DWORD || raw.len() != 4u64 { return .Err(ERROR_INVALID_DATA) }
+    let id = rd_u32_le(raw.view_of(), 0u64)
+    if id == 0u32 { return .Err(ERROR_INVALID_DATA) }
+    .Ok(id)
+}
+
+priv fn prof_current_id_cr() -> Result<u32, u32> needs { SetupApiBHost } {
+    match prof_current_id_win32() {
+        .Ok(id) => .Ok(id)
+        .Err(e) if e == ERROR_INVALID_DATA => .Err(CR_INVALID_DATA)
+        .Err(e) => .Err(reg_map_status(e))
+    }
+}
+
+priv fn prof_name_win32(id: u32) -> Result<str, u32> needs { SetupApiBHost } {
+    let (rc, hk) = SetupApiBHost.reg_open_key(HKLM, "${PROFILES_KEY}\\${fmt_dec_u32_pad4(id)}", KEY_QUERY_VALUE)
+    if rc != ERROR_SUCCESS { return .Err(rc) }
+    let (qrc, ty, raw) = SetupApiBHost.reg_query_value(hk, "FriendlyName")
+    let _ = SetupApiBHost.reg_close_key(hk)
+    if qrc != ERROR_SUCCESS { return .Err(qrc) }
+    if ty != REG_SZ { return .Err(ERROR_INVALID_DATA) }
+    match decode_utf16le_z_lossy(raw.view_of()) {
+        .Some(s) => .Ok(move s)
+        .None => .Err(ERROR_INVALID_DATA)
+    }
+}
+
+priv fn prof_dword(hk: u64, name: str) -> Result<u32, u32> needs { SetupApiBHost } {
+    let pv = reg_query_owned(hk, name, false)?
+    if pv.ty != REG_DWORD { return .Err(CR_WRONG_TYPE) }
+    if pv.data.len() != 4u64 { return .Err(CR_INVALID_DATA) }
+    .Ok(rd_u32_le(pv.data.view_of(), 0u64))
+}
+
+priv fn prof_read_flags(st: SetupApiBState, e: DevEntryKind, profile: u32) -> Result<u32, u32> needs {
+    SetupApiBHost,
+} {
+    let cur = prof_current_id_cr()?
+    if profile != 0u32 && profile != cur { return .Err(CR_CALL_NOT_IMPLEMENTED) }
+    let pk = reg_open_hklm("${PROFILES_KEY}\\${fmt_dec_u32_pad4(cur)}", KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING)?
+    let _ = SetupApiBHost.reg_close_key(pk)
+    let hk = match reg_open_node(st, e, KEY_QUERY_VALUE, 0u32, REG_DISP_OPEN_EXISTING, CM_REGISTRY_CONFIG) {
+        .Ok(h) => h
+        .Err(err_c) if err_c == CR_NO_SUCH_REGISTRY_KEY => return .Ok(0u32)
+        .Err(cr) => return .Err(cr)
+    }
+    let res = prof_dword(hk, "CSConfigFlags")
+    let _ = SetupApiBHost.reg_close_key(hk)
+    match res {
+        .Ok(bits) => if (bits & not32(CSCONFIGFLAG_BITS)) == 0u32 { .Ok(bits) } else { .Err(CR_INVALID_DATA) }
+        .Err(err_c) if err_c == CR_NO_SUCH_VALUE => .Ok(0u32)
+        .Err(cr) => .Err(cr)
+    }
+}
+
+priv fn prof_docked() -> Result<i32, u32> needs { SetupApiBHost } {
+    let cur = prof_current_id_cr()?
+    let hk = reg_open_hklm("${PROFILES_KEY}\\${fmt_dec_u32_pad4(cur)}", KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING)?
+    let res = prof_dword(hk, "DockState")
+    let _ = SetupApiBHost.reg_close_key(hk)
+    match res? {
+        1u32 | 5u32 => .Ok(WIN32_FALSE)
+        2u32 | 6u32 => .Ok(WIN32_TRUE)
+        0u32 | 4u32 | 7u32 => .Err(CR_NO_SUCH_VALUE)
+        _ => .Err(CR_INVALID_DATA)
+    }
+}
+
+pub fn op_setup_di_get_hw_profile_list(out: u64, cap: u32, req_va: u64, active_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if req_va == 0u64 || (out == 0u64 && cap != 0u32) { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    let cur = match prof_current_id_win32() { .Ok(id) => id, .Err(e) => return cm_setup_error(e) }
+    let profiles = prof_ids()
+    let active_idx: Option<u64> = .None
+    for i in 0u64..profiles.len() {
+        if profiles[i] == cur {
+            active_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ai) = active_idx else { return dev_finish(.Err(ERROR_NOT_FOUND)) }
+    let take = if profiles.len() < cap.to_u64() { profiles.len() } else { cap.to_u64() }
+    if !accessible(req_va, 4u64, true)
+        || (active_va != 0u64 && !accessible(active_va, 4u64, true))
+        || !accessible(out, take * 4u64, true)
+    {
+        return dev_finish(.Err(ERROR_INVALID_PARAMETER))
+    }
+    let _ = guest_wr_u32(req_va, profiles.len().to_u32())
+    if active_va != 0u64 { let _ = guest_wr_u32(active_va, ai.to_u32()) }
+    for i in 0u64..take { let _ = guest_wr_u32(out + i * 4u64, profiles[i]) }
+    if cap.to_u64() < profiles.len() { return dev_finish(.Err(ERROR_INSUFFICIENT_BUFFER)) }
+    dev_finish(.Ok(()))
+}
+
+pub fn op_setup_di_get_hw_profile_friendly_name(
+    id: u32,
+    out: u64,
+    cap: u32,
+    req_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let real_id = if id == 0u32 {
+        match prof_current_id_win32() { .Ok(v) => v, .Err(e) => return dev_finish(.Err(e)) }
+    } else { id }
+    let nm = match prof_name_win32(real_id) { .Ok(s) => move s, .Err(e) => return dev_finish(.Err(e)) }
+    dev_finish(dev_write_text(nm, out, cap, req_va, wide))
+}
+
+pub fn op_cm_get_hw_prof_flags(
+    st: SetupApiBState,
+    id_va: u64,
+    profile: u32,
+    out: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if !accessible(out, 4u64, true) || id_va == 0u64 { return CR_INVALID_POINTER }
+    let .Ok(id_opt) = guest_opt_text(id_va, wide) else { return CR_INVALID_POINTER }
+    let node = match cm_locate_by_str(st, id_opt ?? "", 0u32) { .Ok(v) => v, .Err(cr) => return cr }
+    let .Some(e) = cm_device(st, node) else { return CR_NO_SUCH_DEVNODE }
+    match prof_read_flags(st, e, profile) {
+        .Ok(bits) => {
+            let _ = guest_wr_u32(out, bits)
+            CR_SUCCESS
+        }
+        .Err(cr) => cr
+    }
+}
+
+pub fn op_cm_is_dock_station_present(out: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(out, 4u64, true) { return CR_INVALID_POINTER }
+    match prof_docked() {
+        .Ok(v) => {
+            let _ = guest_wr_u32(out, v.cast_unsigned())
+            CR_SUCCESS
+        }
+        .Err(cr) => cr
+    }
+}
+
+pub fn op_cm_get_hardware_profile_info(index: u32, out: u64, flags: u32, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let w: u64 = if wide { 2u64 } else { 1u64 }
+    let bytes = 8u64 + 80u64 * w
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if !accessible(out, bytes, true) { return CR_INVALID_POINTER }
+    let id = if index == std.u32.MAX {
+        match prof_current_id_cr() { .Ok(v) => v, .Err(cr) => return cr }
+    } else {
+        let list = prof_ids()
+        if index.to_u64() >= list.len() { return CR_NO_MORE_HW_PROFILES }
+        list[index.to_u64()]
+    }
+    let nm = match prof_name_win32(id) {
+        .Ok(s) => move s
+        .Err(cr) => {
+            if cr == ERROR_INSUFFICIENT_BUFFER { return CR_BUFFER_SMALL }
+            if cr == ERROR_INVALID_DATA { return CR_INVALID_DATA }
+            return reg_map_status(cr)
+        }
+    }
+    let hk = match reg_open_hklm("${PROFILES_KEY}\\${fmt_dec_u32_pad4(id)}", KEY_QUERY_VALUE, REG_DISP_OPEN_EXISTING) {
+        .Ok(h) => h
+        .Err(cr) => return cr
+    }
+    let ds = prof_dword(hk, "DockState")
+    let _ = SetupApiBHost.reg_close_key(hk)
+    let dock: u32 = match ds {
+        .Ok(1u32) | .Ok(5u32) => 1u32
+        .Ok(2u32) | .Ok(6u32) => 2u32
+        .Ok(0u32) | .Ok(4u32) | .Ok(7u32) => 0u32
+        .Err(e) if e == CR_NO_SUCH_VALUE => 0u32
+        .Ok(_) => return CR_INVALID_DATA
+        .Err(cr) => return cr
+    }
+    let (raw, units) = encode_text_noz(nm, wide)
+    if units >= 80u64 { return CR_BUFFER_SMALL }
+    let _ = guest_wr_u32(out, id)
+    guest_zero(out + 4u64, 80u64 * w)
+    if raw.len() > 0u64 { let _ = guest_write_exact(out + 4u64, raw.view_of()) }
+    let _ = guest_wr_u32(out + bytes - 4u64, dock)
+    CR_SUCCESS
+}
+
+pub fn op_cm_set_hw_prof_flags(
+    st: SetupApiBState,
+    id_va: u64,
+    profile: u32,
+    value: u32,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if (flags & not32(1u32)) != 0u32 { return CR_INVALID_FLAG }
+    if (value & not32(CSCONFIGFLAG_BITS)) != 0u32 { return CR_INVALID_DATA }
+    if id_va == 0u64 { return CR_INVALID_POINTER }
+    let .Ok(id_opt) = guest_opt_text(id_va, wide) else { return CR_INVALID_POINTER }
+    let node = match cm_locate_by_str(st, id_opt ?? "", 0u32) { .Ok(v) => v, .Err(cr) => return cr }
+    let .Some(e) = cm_device(st, node) else { return CR_NO_SUCH_DEVNODE }
+    if prof_read_flags(st, e, profile) is .Err(cr) { return cr }
+    let hk = match reg_open_node(st, e, KEY_SET_VALUE, 0u32, REG_DISP_OPEN_ALWAYS, CM_REGISTRY_CONFIG) {
+        .Ok(h) => h
+        .Err(cr) => return cr
+    }
+    let b: Vec<u8> = []
+    push_u32_le(mut b, value)
+    let rc = SetupApiBHost.reg_set_value(hk, "CSConfigFlags", REG_DWORD, b)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    if rc == ERROR_SUCCESS { CR_SUCCESS } else { reg_map_status(rc) }
+}
+
+pub fn op_cm_set_hw_prof(id: u32, flags: u32) -> u32 needs { SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if !prof_ids().contains(id) { return CR_NO_SUCH_REGISTRY_KEY }
+    match prof_current_id_cr() {
+        .Ok(cur) => if cur == id { CR_SUCCESS } else { CR_CALL_NOT_IMPLEMENTED }
+        .Err(cr) => cr
+    }
+}
+
+pub fn op_cm_request_eject_pc() -> u32 needs { SetupApiBHost } {
+    match prof_docked() {
+        .Ok(v) => if v == WIN32_FALSE { CR_DEVICE_NOT_THERE } else { CR_ACCESS_DENIED }
+        .Err(cr) => cr
+    }
+}

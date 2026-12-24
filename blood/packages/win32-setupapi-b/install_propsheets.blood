@@ -1,0 +1,684 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/{install,propsheets}.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/devinst.c, include/setupapi.h,
+// include/prsht.h (Copyright (C) 2000 Andreas Mohr for CodeWeavers), and
+// ReactOS dll/win32/setupapi/devclass.c.
+
+/// Per-set and per-device SetupAPI install parameters (`8` exports) plus
+/// property sheet and wizard page providers (`4` exports, including the
+/// `PROP_PAGE_CB_VA` collector trampoline). Total: `12` exports.
+namespace win32_setupapi_b
+
+priv const DI_CLASSINSTALLPARAMS: u32 = 0x0010_0000u32
+priv const INS_DRIVER_PATH_OFF: u64 = 60u64
+priv const INS_PATH_UNITS: u64 = 260u64
+priv const INS_CLASS_HEADER: u64 = 8u64
+
+priv const PSH_PROPSHEETPAGE: u32 = 0x0008u32
+priv const PROPSHEETHEADER_V1_SIZE: u32 = 72u32
+priv const PSH_OFF_FLAGS: u64 = 4u64
+priv const PSH_OFF_NPAGES: u64 = 40u64
+priv const PSH_OFF_PHPAGE: u64 = 56u64
+priv const DIGCDP_FLAG_BASIC: u32 = 1u32
+priv const DIGCDP_FLAG_ADVANCED: u32 = 2u32
+priv const DIGCDP_FLAG_REMOTE_BASIC: u32 = 3u32
+priv const DIGCDP_FLAG_REMOTE_ADVANCED: u32 = 4u32
+priv const SPPSR_SELECT_DEVICE_RESOURCES: u32 = 1u32
+priv const SPPSR_ENUM_BASIC_DEVICE_PROPERTIES: u32 = 2u32
+priv const SPPSR_ENUM_ADV_DEVICE_PROPERTIES: u32 = 3u32
+priv const SPWPT_SELECTDEVICE: u32 = 1u32
+priv const SPWP_USE_DEVINFO_DATA: u32 = 1u32
+priv const DIF_ADDPROPERTYPAGE_ADVANCED: u32 = 0x23u32
+priv const DIF_ADDPROPERTYPAGE_BASIC: u32 = 0x24u32
+priv const MAX_INSTALLWIZARD_DYNAPAGES: u64 = 20u64
+priv const SP_PROPSHEETPAGE_REQUEST_SIZE: u64 = 24u64
+priv const SP_INSTALLWIZARD_DATA_SIZE: u64 = 208u64
+priv const SP_ADDPROPERTYPAGE_DATA_SIZE: u64 = 192u64
+priv const PROPSHEETPAGE_V4_SIZE: u64 = 104u64
+
+priv enum ClassParams {
+    Fixed(Vec<u8>)
+    Text {
+        function: u32
+        fields: Vec<Vec<u16>>
+    }
+}
+
+priv struct InstallParams {
+    flags: u32
+    flags_ex: u32
+    parent: u64
+    handler: u64
+    context: u64
+    file_queue: u64
+    class_reserved: u64
+    reserved: u32
+    driver_path: Vec<u16>
+    class_params: Option<ClassParams>
+}
+
+@derive(Copy)
+priv struct PropCollector {
+    phpage: u64
+    cap: u32
+    n_pages: u32
+    added: u32
+    dont_cancel: bool
+}
+
+priv fn ins_params_new(parent: u64) -> InstallParams {
+    InstallParams {
+        flags: 0u32
+        flags_ex: 0u32
+        parent
+        handler: 0u64
+        context: 0u64
+        file_queue: 0u64
+        class_reserved: 0u64
+        reserved: 0u32
+        driver_path: []
+        class_params: .None
+    }
+}
+
+priv fn ins_field_bytes(value: [u16], units: u64, wide: bool) -> Result<Vec<u8>, u32> {
+    let bytes = if wide {
+        u16_to_le_bytes(value)
+    } else {
+        std.bytes.of_str(u16_to_str_lossy(value))
+    }
+    let cap = units * (if wide { 2u64 } else { 1u64 })
+    if bytes.len() >= cap { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    if cap > bytes.len() { bytes.resize_u8(cap, 0u8) }
+    .Ok(move bytes)
+}
+
+priv fn ins_check_params(va: u64, wide: bool, write: bool) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    let expected: u64 = if wide { 584u64 } else { 320u64 }
+    if !accessible(va, expected, write) || (guest_rd_u32(va) ?? 0u32) != expected.to_u32() {
+        return .Err(ERROR_INVALID_USER_BUFFER)
+    }
+    .Ok(())
+}
+
+priv fn ins_field_lengths(func: u32) -> Vec<u64> {
+    if func == 0x01u32 { return [60u64, 256u64, 30u64, 256u64] }
+    if func == 0x26u32 { return [260u64, 260u64] }
+    if func == 0x27u32 { return [512u64] }
+    []
+}
+
+priv fn ins_text_size(func: u32, wide: bool) -> u64 {
+    let lens = ins_field_lengths(func)
+    let sum: u64 = 0u64
+    for i in 0u64..lens.len() { sum += lens[i] }
+    let raw = INS_CLASS_HEADER + sum * (if wide { 2u64 } else { 1u64 })
+    (raw + 3u64) & not64(3u64)
+}
+
+priv fn ins_read_class_params(va: u64, size: u64, wide: bool) -> Result<ClassParams, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if size < INS_CLASS_HEADER || !accessible(va, INS_CLASS_HEADER, false)
+        || (guest_rd_u32(va) ?? 0u32) != INS_CLASS_HEADER.to_u32()
+    {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let func = guest_rd_u32(va + 4u64) ?? 0u32
+    if func == 0x01u32 || func == 0x26u32 || func == 0x27u32 {
+        if size != ins_text_size(func, wide) || !accessible(va, size, false) {
+            return .Err(ERROR_INVALID_PARAMETER)
+        }
+        let lens = ins_field_lengths(func)
+        let fields: Vec<Vec<u16>> = Vec.with_capacity(lens.len())
+        let off = INS_CLASS_HEADER
+        for i in 0u64..lens.len() {
+            let f = guest_rd_fixed_field(va + off, lens[i], wide)?
+            fields.push(move f)
+            off += lens[i] * (if wide { 2u64 } else { 1u64 })
+        }
+        return .Ok(.Text { function: func, fields: move fields })
+    }
+    let expected: u64 = match func {
+        0x05u32 | 0x16u32 => 16u64
+        0x0Fu32 => 24u64
+        0x12u32 => 20u64
+        0x13u32 => 28u64
+        0x23u32 | 0x24u32 => 192u64
+        _ => return .Err(ERROR_NOT_SUPPORTED)
+    }
+    if size != expected || !accessible(va, size, false) { return .Err(ERROR_INVALID_PARAMETER) }
+    let .Some(bytes) = guest_rd_bytes(va, size) else { return .Err(ERROR_INVALID_PARAMETER) }
+    .Ok(.Fixed(move bytes))
+}
+
+priv fn ins_class_bytes(cp: ClassParams, wide: bool) -> Result<Vec<u8>, u32> {
+    match cp {
+        .Fixed(bytes) => {
+            let out: Vec<u8> = Vec.with_capacity(bytes.len())
+            vec_extend(mut out, bytes.view_of())
+            .Ok(move out)
+        }
+        .Text { function, fields } => {
+            let total = ins_text_size(function, wide)
+            let out: Vec<u8> = Vec.with_capacity(total)
+            push_u32_le(mut out, INS_CLASS_HEADER.to_u32())
+            push_u32_le(mut out, function)
+            let lens = ins_field_lengths(function)
+            for i in 0u64..lens.len() {
+                let fb = ins_field_bytes(fields[i].view_of(), lens[i], wide)?
+                vec_extend(mut out, fb.view_of())
+            }
+            if total > out.len() { out.resize_u8(total, 0u8) }
+            .Ok(move out)
+        }
+    }
+}
+
+priv fn ins_apply_get(p: InstallParams, out: u64, wide: bool) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let _ = ins_check_params(out, wide, true)?
+    let path = ins_field_bytes(p.driver_path.view_of(), INS_PATH_UNITS, wide)?
+    let _ = guest_wr_u32(out + 4u64, p.flags)
+    let _ = guest_wr_u32(out + 8u64, p.flags_ex)
+    let _ = guest_wr_u64(out + 16u64, p.parent)
+    let _ = guest_wr_u64(out + 24u64, p.handler)
+    let _ = guest_wr_u64(out + 32u64, p.context)
+    let _ = guest_wr_u64(out + 40u64, p.file_queue)
+    let _ = guest_wr_u64(out + 48u64, p.class_reserved)
+    let _ = guest_wr_u32(out + 56u64, p.reserved)
+    let _ = guest_write_exact(out + INS_DRIVER_PATH_OFF, path.view_of())
+    .Ok(())
+}
+
+priv fn ins_apply_set(mut p: InstallParams, input: u64, wide: bool) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let _ = ins_check_params(input, wide, false)?
+    let flags = guest_rd_u32(input + 4u64) ?? 0u32
+    if (flags & DI_CLASSINSTALLPARAMS) != 0u32 && p.class_params.is_none() {
+        return .Err(ERROR_NO_CLASSINSTALL_PARAMS)
+    }
+    let dp = guest_rd_fixed_field(input + INS_DRIVER_PATH_OFF, INS_PATH_UNITS, wide)?
+    p.flags = (flags & not32(0x430u32)) | (p.flags & 0x430u32)
+    p.flags_ex = ((guest_rd_u32(input + 8u64) ?? 0u32) & not32(0x30u32)) | (p.flags_ex & 0x30u32)
+    p.parent = guest_rd_u64(input + 16u64) ?? 0u64
+    p.handler = guest_rd_u64(input + 24u64) ?? 0u64
+    p.context = guest_rd_u64(input + 32u64) ?? 0u64
+    p.file_queue = guest_rd_u64(input + 40u64) ?? 0u64
+    p.class_reserved = guest_rd_u64(input + 48u64) ?? 0u64
+    p.reserved = guest_rd_u32(input + 56u64) ?? 0u32
+    p.driver_path = move dp
+    .Ok(())
+}
+
+pub fn op_setup_di_get_device_install_params(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    out: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    if data == 0u64 {
+        return dev_finish(ins_apply_get(list.install, out, wide))
+    }
+    match dev_set_index(st, list, data, false) {
+        .Ok(idx) => dev_finish(ins_apply_get(list.devices[idx].install, out, wide))
+        .Err(e) => dev_finish(.Err(e))
+    }
+}
+
+pub fn op_setup_di_set_device_install_params(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    input: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let res: Result<(), u32> = if data == 0u64 {
+        ins_apply_set(mut list.install, input, wide)
+    } else {
+        match dev_set_index(st, list, data, false) {
+            .Ok(idx) => ins_apply_set(mut list.devices[idx].install, input, wide)
+            .Err(e) => .Err(e)
+        }
+    }
+    st.dev_sets.insert(set_h, move list)
+    dev_finish(res)
+}
+
+priv fn ins_apply_set_class(
+    mut p: InstallParams,
+    input: u64,
+    size: u32,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if input == 0u64 {
+        if size != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
+        p.class_params = .None
+        p.flags &= not32(DI_CLASSINSTALLPARAMS)
+        return .Ok(())
+    }
+    let cp = ins_read_class_params(input, size.to_u64(), wide)?
+    p.class_params = .Some(move cp)
+    p.flags |= DI_CLASSINSTALLPARAMS
+    .Ok(())
+}
+
+priv fn ins_apply_get_class(
+    p: InstallParams,
+    out: u64,
+    size: u32,
+    required: u64,
+    wide: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if out == 0u64 && size != 0u32 { return .Err(ERROR_INVALID_USER_BUFFER) }
+    let .Some(cp) = p.class_params else { return .Err(ERROR_NO_CLASSINSTALL_PARAMS) }
+    let bytes = ins_class_bytes(cp, wide)?
+    if required != 0u64 {
+        if !accessible(required, 4u64, true) { return .Err(ERROR_INVALID_PARAMETER) }
+        let _ = guest_wr_u32(required, bytes.len().to_u32())
+    }
+    if size.to_u64() < bytes.len() { return .Err(ERROR_INSUFFICIENT_BUFFER) }
+    if !accessible(out, bytes.len(), true)
+        || (guest_rd_u32(out) ?? 0u32) != INS_CLASS_HEADER.to_u32()
+    {
+        return .Err(ERROR_INVALID_USER_BUFFER)
+    }
+    let _ = guest_write_exact(out, bytes.view_of())
+    .Ok(())
+}
+
+pub fn op_setup_di_set_class_install_params(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    input: u64,
+    size: u32,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    let res: Result<(), u32> = if data == 0u64 {
+        ins_apply_set_class(mut list.install, input, size, wide)
+    } else {
+        match dev_set_index(st, list, data, false) {
+            .Ok(idx) => ins_apply_set_class(mut list.devices[idx].install, input, size, wide)
+            .Err(e) => .Err(e)
+        }
+    }
+    st.dev_sets.insert(set_h, move list)
+    dev_finish(res)
+}
+
+pub fn op_setup_di_get_class_install_params(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    out: u64,
+    size: u32,
+    required: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
+    if data == 0u64 {
+        return dev_finish(ins_apply_get_class(list.install, out, size, required, wide))
+    }
+    match dev_set_index(st, list, data, false) {
+        .Ok(idx) => dev_finish(ins_apply_get_class(list.devices[idx].install, out, size, required, wide))
+        .Err(e) => dev_finish(.Err(e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// propsheets.rs (4 exports + `PROP_PAGE_CB_VA` trampoline)
+// ---------------------------------------------------------------------------
+
+/// Internal callback invoked when a provider DLL calls `PROP_PAGE_CB_VA`
+/// (`LPFNADDPROPSHEETPAGE(hpage, lparam) -> BOOL`).
+pub fn dispatch_prop_page_cb(
+    mut st: SetupApiBState,
+    hpage: u64,
+    lparam: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if hpage == 0u64 || lparam == 0u64 { return WIN32_FALSE }
+    let .Some(col) = st.prop_collectors.remove(lparam) else { return WIN32_FALSE }
+    col.added = sat_add_u32(col.added, 1u32)
+    let ret = if col.n_pages < col.cap && col.phpage != 0u64 {
+        let _ = guest_wr_u64(col.phpage + col.n_pages.to_u64() * 8u64, hpage)
+        col.n_pages += 1u32
+        WIN32_TRUE
+    } else if col.dont_cancel {
+        let _ = SetupApiBHost.destroy_property_sheet_page(hpage)
+        WIN32_TRUE
+    } else {
+        WIN32_FALSE
+    }
+    st.prop_collectors.insert(lparam, move col)
+    ret
+}
+
+priv fn ps_create_synthetic_page(mut st: SetupApiBState) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let (psp_va, _) = st_vm_alloc(mut st, PROPSHEETPAGE_V4_SIZE)
+    if psp_va == 0u64 { return 0u64 }
+    let _ = guest_wr_u32(psp_va, PROPSHEETPAGE_V4_SIZE.to_u32())
+    let h = SetupApiBHost.create_property_sheet_page(psp_va)
+    st_vm_free(mut st, psp_va)
+    h
+}
+
+pub fn op_extension_prop_sheet_page_proc(
+    mut st: SetupApiBState,
+    request_va: u64,
+    add_page_proc: u64,
+    lparam: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(request_va, SP_PROPSHEETPAGE_REQUEST_SIZE, false)
+        || !SetupApiBHost.valid_callback(add_page_proc)
+    {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cb_size = guest_rd_u32(request_va) ?? 0u32
+    if cb_size.to_u64() != SP_PROPSHEETPAGE_REQUEST_SIZE {
+        set_err(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    let page_req = guest_rd_u32(request_va + 4u64) ?? 0u32
+    if page_req != SPPSR_SELECT_DEVICE_RESOURCES {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let set_h = guest_rd_u64(request_va + 8u64) ?? 0u64
+    let dev_data = guest_rd_u64(request_va + 16u64) ?? 0u64
+    if dev_lookup_entry(st, set_h, dev_data, false) is .Err(e) {
+        set_err(e)
+        return WIN32_FALSE
+    }
+    let hpage = ps_create_synthetic_page(mut st)
+    if hpage == 0u64 {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let accepted = low_i32(SetupApiBHost.call_guest6(add_page_proc, hpage, lparam, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+    if accepted == WIN32_FALSE {
+        let _ = SetupApiBHost.destroy_property_sheet_page(hpage)
+        return WIN32_FALSE
+    }
+    set_err(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
+pub fn op_setup_di_get_wizard_page(
+    mut st: SetupApiBState,
+    set_h: u64,
+    dev_info: u64,
+    wizard_data: u64,
+    page_type: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if page_type != SPWPT_SELECTDEVICE {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if (flags & not32(SPWP_USE_DEVINFO_DATA)) != 0u32 {
+        set_err(ERROR_INVALID_FLAGS)
+        return 0u64
+    }
+    if wizard_data == 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    if !accessible(wizard_data, SP_INSTALLWIZARD_DATA_SIZE, false)
+        || (guest_rd_u32(wizard_data) ?? 0u32) != 8u32
+    {
+        set_err(ERROR_INVALID_USER_BUFFER)
+        return 0u64
+    }
+    if (flags & SPWP_USE_DEVINFO_DATA) != 0u32 || dev_info != 0u64 {
+        if dev_lookup_entry(st, set_h, dev_info, false) is .Err(e) {
+            set_err(e)
+            return 0u64
+        }
+    } else if dev_lookup_set_class(st, set_h) is .Err(e) {
+        set_err(e)
+        return 0u64
+    }
+    let hpage = ps_create_synthetic_page(mut st)
+    if hpage == 0u64 {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    set_err(ERROR_SUCCESS)
+    hpage
+}
+
+priv fn ps_query_reg_str(hkey: u64, name: str) -> Option<str> needs { SetupApiBHost } {
+    if hkey == 0u64 || hkey == INVALID_HANDLE_VALUE { return .None }
+    let (rc, ty, raw) = SetupApiBHost.reg_query_value(hkey, name)
+    if rc != ERROR_SUCCESS || (ty != REG_SZ && ty != REG_EXPAND_SZ) || raw.len() < 2u64 || raw.len() > 65536u64 {
+        return .None
+    }
+    let .Some(s) = decode_utf16le_z_lossy(raw.view_of()) else { return .None }
+    let t = s.trim()
+    if t.is_empty() { .None } else { .Some(move t) }
+}
+
+priv fn ps_trim_quotes(s: str) -> str {
+    let t = s.trim()
+    let lo: u64 = 0u64
+    let hi = t.len()
+    while lo < hi && t.byte(lo) == '"' { lo += 1u64 }
+    while hi > lo && t.byte(hi - 1u64) == '"' { hi -= 1u64 }
+    t[lo..hi].clone()
+}
+
+pub fn op_setup_di_get_class_dev_property_sheets(
+    mut st: SetupApiBState,
+    set_h: u64,
+    dev_info: u64,
+    psh: u64,
+    page_list_size: u32,
+    required_size: u64,
+    sheet_type: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if psh == 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if required_size != 0u64 && !accessible(required_size, 4u64, true) {
+        set_err(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    if !accessible(psh, PROPSHEETHEADER_V1_SIZE.to_u64(), true)
+        || (guest_rd_u32(psh) ?? 0u32) < PROPSHEETHEADER_V1_SIZE
+    {
+        set_err(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    if ((guest_rd_u32(psh + PSH_OFF_FLAGS) ?? 0u32) & PSH_PROPSHEETPAGE) != 0u32 {
+        set_err(ERROR_INVALID_FLAGS)
+        return WIN32_FALSE
+    }
+    let (reg_val, page_req, dif_code) = if sheet_type == DIGCDP_FLAG_BASIC {
+        ("BasicProperties32", SPPSR_ENUM_BASIC_DEVICE_PROPERTIES, DIF_ADDPROPERTYPAGE_BASIC)
+    } else if sheet_type == DIGCDP_FLAG_ADVANCED {
+        ("EnumPropPages32", SPPSR_ENUM_ADV_DEVICE_PROPERTIES, DIF_ADDPROPERTYPAGE_ADVANCED)
+    } else if sheet_type == DIGCDP_FLAG_REMOTE_BASIC || sheet_type == DIGCDP_FLAG_REMOTE_ADVANCED {
+        set_err(ERROR_CALL_NOT_IMPLEMENTED)
+        return WIN32_FALSE
+    } else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let class_guid = if dev_info != 0u64 {
+        match dev_lookup_entry(st, set_h, dev_info, false) {
+            .Ok(e) => dev_class_guid(st, e)
+            .Err(err) => {
+                set_err(err)
+                return WIN32_FALSE
+            }
+        }
+    } else {
+        match dev_lookup_set_class(st, set_h) {
+            .Ok(.Some(g)) => g
+            .Ok(.None) => {
+                set_err(ERROR_INVALID_PARAMETER)
+                return WIN32_FALSE
+            }
+            .Err(err) => {
+                set_err(err)
+                return WIN32_FALSE
+            }
+        }
+    }
+    let initial_pages = guest_rd_u32(psh + PSH_OFF_NPAGES) ?? 0u32
+    let phpage = guest_rd_u64(psh + PSH_OFF_PHPAGE) ?? 0u64
+    if page_list_size > 0u32 && phpage == 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if page_list_size > 0u32 && !accessible(phpage, page_list_size.to_u64() * 8u64, true) {
+        set_err(ERROR_INVALID_USER_BUFFER)
+        return WIN32_FALSE
+    }
+    let providers: Vec<str> = []
+    if reg_open_class(.Some(class_guid), KEY_QUERY_VALUE, 1u32, 0u32) is .Ok(ck) {
+        if ps_query_reg_str(ck, reg_val) is .Some(sp) { providers.push(move sp) }
+        let _ = SetupApiBHost.reg_close_key(ck)
+    }
+    if dev_info != 0u64 {
+        if reg_open_setup_node(st, set_h, dev_info, 1u32, 0u32, DIREG_DRV, KEY_QUERY_VALUE, 1u32) is .Ok(dk) {
+            if ps_query_reg_str(dk, reg_val) is .Some(sp) { providers.push(move sp) }
+            let _ = SetupApiBHost.reg_close_key(dk)
+        }
+    }
+    let col_cookie = st_next_cookie(mut st)
+    st.prop_collectors.insert(col_cookie, PropCollector {
+        phpage
+        cap: page_list_size
+        n_pages: initial_pages
+        added: 0u32
+        dont_cancel: required_size != 0u64
+    })
+    let (req_va, _) = st_vm_alloc(mut st, SP_PROPSHEETPAGE_REQUEST_SIZE)
+    if req_va == 0u64 {
+        let _ = st.prop_collectors.remove(col_cookie)
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return WIN32_FALSE
+    }
+    let _ = guest_wr_u32(req_va, SP_PROPSHEETPAGE_REQUEST_SIZE.to_u32())
+    let _ = guest_wr_u32(req_va + 4u64, page_req)
+    let _ = guest_wr_u64(req_va + 8u64, set_h)
+    let _ = guest_wr_u64(req_va + 16u64, dev_info)
+    for i in 0u64..providers.len() {
+        let spec = providers[i]
+        let .Ok(comma) = (try spec.find(",")) else {
+            st_vm_free(mut st, req_va)
+            let _ = st.prop_collectors.remove(col_cookie)
+            set_err(ERROR_INVALID_PROPPAGE_PROVIDER)
+            return WIN32_FALSE
+        }
+        let dll = ps_trim_quotes(spec[0u64..comma].clone())
+        let proc_name = spec[(comma + 1u64)..spec.len()].trim()
+        if dll.is_empty() || proc_name.is_empty() || !str_is_ascii(proc_name) {
+            st_vm_free(mut st, req_va)
+            let _ = st.prop_collectors.remove(col_cookie)
+            set_err(ERROR_INVALID_PROPPAGE_PROVIDER)
+            return WIN32_FALSE
+        }
+        let hmod = SetupApiBHost.load_library(dll)
+        if hmod == 0u64 {
+            st_vm_free(mut st, req_va)
+            let _ = st.prop_collectors.remove(col_cookie)
+            set_err(ERROR_INVALID_PROPPAGE_PROVIDER)
+            return WIN32_FALSE
+        }
+        let proc_ptr = SetupApiBHost.get_proc_address(hmod, proc_name)
+        if proc_ptr == 0u64 {
+            SetupApiBHost.free_library(hmod)
+            st_vm_free(mut st, req_va)
+            let _ = st.prop_collectors.remove(col_cookie)
+            set_err(ERROR_INVALID_PROPPAGE_PROVIDER)
+            return WIN32_FALSE
+        }
+        let before = match st.prop_collectors.get_view(col_cookie) { .Some(c) => c.added, .None => 0u32 }
+        let _ = SetupApiBHost.call_guest6(proc_ptr, req_va, PROP_PAGE_CB_VA, col_cookie, 0u64, 0u64, 0u64)
+        let after = match st.prop_collectors.get_view(col_cookie) { .Some(c) => c.added, .None => 0u32 }
+        if after == before { SetupApiBHost.free_library(hmod) }
+    }
+    st_vm_free(mut st, req_va)
+    let .Some(col) = st.prop_collectors.remove(col_cookie) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    // Also collect pre-staged SP_ADDPROPERTYPAGE_DATA dynamic pages.
+    if st.dev_sets.get_view(set_h) is .Some(list) {
+        let cp_opt: Option<ClassParams> = if data_is_null(dev_info) {
+            match list.install.class_params { .Some(c) => .Some(ins_clone_cp(c)), .None => .None }
+        } else {
+            match dev_set_index(st, list, dev_info, false) {
+                .Ok(idx) => match list.devices[idx].install.class_params { .Some(c) => .Some(ins_clone_cp(c)), .None => .None }
+                .Err(_) => .None
+            }
+        }
+        if cp_opt is .Some(.Fixed(bytes)) && bytes.len() == SP_ADDPROPERTYPAGE_DATA_SIZE {
+            if rd_u32_le(bytes.view_of(), 4u64) == dif_code {
+                let num_raw = rd_u32_le(bytes.view_of(), 176u64).to_u64()
+                let num = if num_raw < MAX_INSTALLWIZARD_DYNAPAGES { num_raw } else { MAX_INSTALLWIZARD_DYNAPAGES }
+                for i in 0u64..num {
+                    let hp = rd_u64_le(bytes.view_of(), 16u64 + i * 8u64)
+                    if hp != 0u64 {
+                        col.added = sat_add_u32(col.added, 1u32)
+                        if col.n_pages < col.cap && col.phpage != 0u64 {
+                            let _ = guest_wr_u64(col.phpage + col.n_pages.to_u64() * 8u64, hp)
+                            col.n_pages += 1u32
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = guest_wr_u32(psh + PSH_OFF_NPAGES, col.n_pages)
+    if required_size != 0u64 { let _ = guest_wr_u32(required_size, col.added) }
+    if sat_add_u32(initial_pages, col.added) <= page_list_size {
+        set_err(ERROR_SUCCESS)
+        WIN32_TRUE
+    } else {
+        set_err(ERROR_INSUFFICIENT_BUFFER)
+        WIN32_FALSE
+    }
+}
+
+priv fn data_is_null(va: u64) -> bool { va == 0u64 }
+
+priv fn ins_clone_cp(cp: ClassParams) -> ClassParams {
+    match cp {
+        .Fixed(b) => {
+            let out: Vec<u8> = Vec.with_capacity(b.len())
+            vec_extend(mut out, b.view_of())
+            .Fixed(move out)
+        }
+        .Text { function, fields } => {
+            let out: Vec<Vec<u16>> = Vec.with_capacity(fields.len())
+            for i in 0u64..fields.len() {
+                let row: Vec<u16> = Vec.with_capacity(fields[i].len())
+                for j in 0u64..fields[i].len() { row.push(fields[i][j]) }
+                out.push(move row)
+            }
+            .Text { function, fields: move out }
+        }
+    }
+}

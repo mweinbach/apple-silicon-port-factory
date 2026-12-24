@@ -1,0 +1,1016 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/cfgmgr/query.rs,
+// query/async_query.rs, query/filter.rs, query/inventory.rs, and query/output.rs.
+// Adapted from Wine 12.0-rc2 dlls/cfgmgr32/devobject.c and
+// include/{devquery,devquerydef,devpropdef,devfiltertypes,devpkey,propkey}.h.
+// Copyright (C) 2010 Maarten Lankhorst for CodeWeavers, 2023 Mohamad Al-Jaf,
+// and 2025 Vibhav Pant.
+
+/// Device query enumeration, filtering, property packing, and async query
+/// handles (`14` exports).
+namespace win32_setupapi_b
+
+priv const DQ_INTERFACE: u32 = 1u32
+priv const DQ_CONTAINER: u32 = 2u32
+priv const DQ_DEVICE_NODE: u32 = 3u32
+priv const DQ_INTERFACE_CLASS: u32 = 4u32
+priv const DQ_SETUP_CLASS: u32 = 7u32
+priv const DQ_INTERFACE_DISPLAY: u32 = 8u32
+priv const DQ_CONTAINER_DISPLAY: u32 = 9u32
+priv const DQ_FLAG_UPDATE: u32 = 1u32
+priv const DQ_FLAG_ALL_PROPERTIES: u32 = 2u32
+priv const DQ_FLAG_LOCALIZE: u32 = 4u32
+priv const DQ_FLAG_ASYNC_CLOSE: u32 = 8u32
+priv const DQ_MAX_INPUT_ITEMS: u32 = 65536u32
+priv const DQ_MAX_RESULT_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const DQ_COMPKEY_SIZE: u64 = 32u64
+priv const DQ_PROP_SIZE: u64 = 48u64
+priv const DQ_OBJ_SIZE: u64 = 32u64
+priv const DQ_EXPR_SIZE: u64 = 56u64
+
+priv const DQ_OP_NOT: u32 = 0x1_0000u32
+priv const DQ_OP_IGNORE_CASE: u32 = 0x2_0000u32
+priv const DQ_OP_AND_OPEN: u32 = 0x10_0000u32
+priv const DQ_OP_AND_CLOSE: u32 = 0x20_0000u32
+priv const DQ_OP_OR_OPEN: u32 = 0x30_0000u32
+priv const DQ_OP_OR_CLOSE: u32 = 0x40_0000u32
+priv const DQ_OP_NOT_OPEN: u32 = 0x50_0000u32
+priv const DQ_OP_NOT_CLOSE: u32 = 0x60_0000u32
+priv const DQ_OP_ARRAY_CONTAINS: u32 = 0x1000_0000u32
+priv const DQ_OP_ARRAY: u32 = 0x1000u32
+
+priv const DQ_KEY_CONTAINER_CONNECTED: DevPropKey = DevPropKey { fmtid: FMTID_INSTANCE_ID, pid: 55u32 }
+priv const DQ_KEY_CONTAINER_LOCAL: DevPropKey = DevPropKey { fmtid: FMTID_INSTANCE_ID, pid: 70u32 }
+priv const DQ_KEY_CONTAINER_PROBLEM: DevPropKey = DevPropKey { fmtid: FMTID_INSTANCE_ID, pid: 83u32 }
+priv const DQ_KEY_HARDWARE_IDS: DevPropKey = DevPropKey { fmtid: FMTID_DEVICE, pid: 3u32 }
+priv const DQ_KEY_COMPATIBLE_IDS: DevPropKey = DevPropKey { fmtid: FMTID_DEVICE, pid: 4u32 }
+
+@derive(Copy)
+priv struct DevQueryAlloc {
+    is_props: bool
+    count: u32
+    vm_size: u64
+}
+
+@derive(Copy)
+priv struct AsyncQuery {
+    closing: bool
+    done: bool
+    updates: bool
+    asynchronous: bool
+    callback: u64
+    pinned_mod: u64
+    context: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct DqComposite {
+    key: DevPropKey
+    store: u32
+    locale: u64
+}
+
+@derive(Copy)
+priv struct DqPropRaw {
+    comp: DqComposite
+    ty: u32
+    size: u32
+    data: u64
+}
+
+priv enum DqInstr {
+    Open(u32)
+    Close
+    Test {
+        operator: u32
+        comp: DqComposite
+        operand: PropVal
+    }
+}
+
+priv struct DqContainer {
+    guid: port_bytes.Guid
+    members: Vec<DevEntryKind>
+    display: bool
+}
+
+priv enum DqSubject {
+    Device(DevEntryKind)
+    Interface(DevEntryKind)
+    Container(DqContainer)
+    Class { guid: port_bytes.Guid, flags: u32 }
+}
+
+priv struct DqField {
+    comp: DqComposite
+    val: Option<PropVal>
+}
+
+priv struct DqRow {
+    kind: u32
+    id: str
+    fields: Vec<DqField>
+}
+
+priv struct DqQuery {
+    kind: u32
+    all: bool
+    requested: Vec<DqComposite>
+    filters: Vec<DqInstr>
+}
+
+priv struct DqView {
+    cache: Map<DevPropKey, Option<PropVal>>
+    remaining: u64
+}
+
+priv fn dq_comp_validate(c: DqComposite) -> Result<DqComposite, u32> {
+    if c.store > 1u32 || c.locale != 0u64 { return .Err(E_INVALIDARG_U32) }
+    .Ok(c)
+}
+
+priv fn dq_rd_comp(va: u64) -> Option<DqComposite> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(g) = guest_rd_guid(va) else { return .None }
+    let .Some(pid) = guest_rd_u32(va + 16u64) else { return .None }
+    let .Some(store) = guest_rd_u32(va + 20u64) else { return .None }
+    let .Some(locale) = guest_rd_u64(va + 24u64) else { return .None }
+    .Some(DqComposite { key: DevPropKey { fmtid: g, pid }, store, locale })
+}
+
+priv fn dq_rd_prop(va: u64) -> Option<DqPropRaw> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(comp) = dq_rd_comp(va) else { return .None }
+    let .Some(ty) = guest_rd_u32(va + 32u64) else { return .None }
+    let .Some(size) = guest_rd_u32(va + 36u64) else { return .None }
+    let .Some(data) = guest_rd_u64(va + 40u64) else { return .None }
+    .Some(DqPropRaw { comp, ty, size, data })
+}
+
+priv fn dq_check_pair(count: u32, array_va: u64, width: u64) -> Result<(), u32> needs { SetupApiBHost } {
+    if (count == 0u32) != (array_va == 0u64) { return .Err(E_INVALIDARG_U32) }
+    if count > DQ_MAX_INPUT_ITEMS { return .Err(E_OUTOFMEMORY_U32) }
+    if !accessible(array_va, count.to_u64() * width, false) { return .Err(E_INVALIDARG_U32) }
+    .Ok(())
+}
+
+priv fn dq_class_error(cr: u32) -> u32 {
+    0x8007_0000u32 | (op_cm_map_cr_to_win32_err(cr, 31u32) & 0xFFFFu32)
+}
+
+priv fn dq_prop_clone(p: PropVal) -> PropVal {
+    PropVal { ty: p.ty, data: clone_bytes(p.data.view_of()) }
+}
+
+priv fn dq_prop_clone_opt(o: Option<PropVal>) -> Option<PropVal> {
+    match o { .Some(p) => .Some(dq_prop_clone(p)), .None => .None }
+}
+
+// ---------------------------------------------------------------------------
+// Filter parsing & iterative evaluation
+// ---------------------------------------------------------------------------
+
+priv fn dq_read_filters(count: u32, data_va: u64) -> Result<Vec<DqInstr>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let result: Vec<DqInstr> = Vec.with_capacity(count.to_u64())
+    let groups: Vec<(u32, u64)> = []
+    let remaining: u64 = 16u64 * 1024u64 * 1024u64
+    for i in 0u64..count.to_u64() {
+        let base = data_va + i * DQ_EXPR_SIZE
+        let .Some(operator) = guest_rd_u32(base) else { return .Err(E_INVALIDARG_U32) }
+        let .Some(prop) = dq_rd_prop(base + 8u64) else { return .Err(E_INVALIDARG_U32) }
+        if (prop.data == 0u64) != (prop.size == 0u32) { return .Err(E_INVALIDARG_U32) }
+        if operator == DQ_OP_AND_OPEN || operator == DQ_OP_OR_OPEN || operator == DQ_OP_NOT_OPEN {
+            groups.push((operator, i))
+            result.push(.Open(operator))
+            continue
+        }
+        if operator == DQ_OP_AND_CLOSE || operator == DQ_OP_OR_CLOSE || operator == DQ_OP_NOT_CLOSE {
+            let .Some((open_op, pos)) = (try groups.pop()).ok() else { return .Err(E_INVALIDARG_U32) }
+            if operator != open_op + 0x10_0000u32 || pos + 1u64 == i { return .Err(E_INVALIDARG_U32) }
+            result.push(.Close)
+            continue
+        }
+        let comp = dq_comp_validate(prop.comp)?
+        let cmp = operator & not32(DQ_OP_NOT | DQ_OP_IGNORE_CASE)
+        let bytes: Vec<u8> = []
+        if cmp == 0u32 {
+            if operator != 0u32 { return .Err(E_INVALIDARG_U32) }
+        } else if cmp == 1u32 {
+            // EXISTS ignores operand type and contents.
+        } else if (cmp >= 2u32 && cmp <= 11u32)
+            || cmp == 0x1000u32 || cmp == 0x2000u32 || cmp == 0x3000u32 || cmp == 0x4000u32
+            || cmp == DQ_OP_ARRAY_CONTAINS
+        {
+            if cmp == DQ_OP_ARRAY_CONTAINS && operator != DQ_OP_ARRAY_CONTAINS {
+                return .Err(E_INVALIDARG_U32)
+            }
+            let n = prop.size.to_u64()
+            if n > 65534u64 || !accessible(prop.data, n, false) { return .Err(E_INVALIDARG_U32) }
+            if n > remaining { return .Err(E_OUTOFMEMORY_U32) }
+            remaining -= n
+            if n != 0u64 {
+                let .Some(buf) = guest_rd_bytes(prop.data, n) else { return .Err(E_INVALIDARG_U32) }
+                bytes = move buf
+            }
+            if !prop_valid_value(prop.ty, bytes.view_of()) { return .Err(E_INVALIDARG_U32) }
+        } else {
+            return .Err(E_INVALIDARG_U32)
+        }
+        result.push(.Test { operator, comp, operand: PropVal { ty: prop.ty, data: move bytes } })
+    }
+    if !groups.is_empty() { return .Err(E_INVALIDARG_U32) }
+    .Ok(move result)
+}
+
+priv fn dq_cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn dq_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn dq_cmp_f32_bits(a: u32, b: u32) -> Option<Ordering> {
+    let a_nan = (a & 0x7F80_0000u32) == 0x7F80_0000u32 && (a & 0x007F_FFFFu32) != 0u32
+    let b_nan = (b & 0x7F80_0000u32) == 0x7F80_0000u32 && (b & 0x007F_FFFFu32) != 0u32
+    if a_nan || b_nan { return .None }
+    let fa = a & 0x7FFF_FFFFu32
+    let fb = b & 0x7FFF_FFFFu32
+    if fa == 0u32 && fb == 0u32 { return .Some(.Equal) }
+    let ka = if (a & 0x8000_0000u32) != 0u32 { not32(a) } else { a ^ 0x8000_0000u32 }
+    let kb = if (b & 0x8000_0000u32) != 0u32 { not32(b) } else { b ^ 0x8000_0000u32 }
+    .Some(dq_cmp_u64(ka.to_u64(), kb.to_u64()))
+}
+
+priv fn dq_cmp_f64_bits(a: u64, b: u64) -> Option<Ordering> {
+    let a_nan = (a & 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64 && (a & 0x000F_FFFF_FFFF_FFFFu64) != 0u64
+    let b_nan = (b & 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64 && (b & 0x000F_FFFF_FFFF_FFFFu64) != 0u64
+    if a_nan || b_nan { return .None }
+    let fa = a & 0x7FFF_FFFF_FFFF_FFFFu64
+    let fb = b & 0x7FFF_FFFF_FFFF_FFFFu64
+    if fa == 0u64 && fb == 0u64 { return .Some(.Equal) }
+    let ka = if (a & 0x8000_0000_0000_0000u64) != 0u64 { not64(a) } else { a ^ 0x8000_0000_0000_0000u64 }
+    let kb = if (b & 0x8000_0000_0000_0000u64) != 0u64 { not64(b) } else { b ^ 0x8000_0000_0000_0000u64 }
+    .Some(dq_cmp_u64(ka, kb))
+}
+
+priv fn dq_numeric(ty: u32, a: [u8], b: [u8]) -> Option<Ordering> {
+    match ty {
+        2u32 => if a.len() == 1u64 {
+            let av = if a[0u64] >= 128u8 { a[0u64].to_i64() - 256i64 } else { a[0u64].to_i64() }
+            let bv = if b[0u64] >= 128u8 { b[0u64].to_i64() - 256i64 } else { b[0u64].to_i64() }
+            .Some(dq_cmp_i64(av, bv))
+        } else { .None }
+        3u32 => if a.len() == 1u64 { .Some(dq_cmp_u64(a[0u64].to_u64(), b[0u64].to_u64())) } else { .None }
+        4u32 => if a.len() == 2u64 {
+            let au = rd_u16_le(a, 0u64)
+            let bu = rd_u16_le(b, 0u64)
+            let av = if au >= 32768u16 { au.to_i64() - 65536i64 } else { au.to_i64() }
+            let bv = if bu >= 32768u16 { bu.to_i64() - 65536i64 } else { bu.to_i64() }
+            .Some(dq_cmp_i64(av, bv))
+        } else { .None }
+        5u32 => if a.len() == 2u64 { .Some(dq_cmp_u64(rd_u16_le(a, 0u64).to_u64(), rd_u16_le(b, 0u64).to_u64())) } else { .None }
+        6u32 | 24u32 => if a.len() == 4u64 { .Some(dq_cmp_i64(rd_u32_le(a, 0u64).cast_signed().to_i64(), rd_u32_le(b, 0u64).cast_signed().to_i64())) } else { .None }
+        7u32 | 22u32 | 23u32 => if a.len() == 4u64 { .Some(dq_cmp_u64(rd_u32_le(a, 0u64).to_u64(), rd_u32_le(b, 0u64).to_u64())) } else { .None }
+        8u32 | 14u32 => if a.len() == 8u64 { .Some(dq_cmp_i64(rd_u64_le(a, 0u64).cast_signed(), rd_u64_le(b, 0u64).cast_signed())) } else { .None }
+        9u32 | 16u32 => if a.len() == 8u64 { .Some(dq_cmp_u64(rd_u64_le(a, 0u64), rd_u64_le(b, 0u64))) } else { .None }
+        10u32 => if a.len() == 4u64 { dq_cmp_f32_bits(rd_u32_le(a, 0u64), rd_u32_le(b, 0u64)) } else { .None }
+        11u32 | 15u32 => if a.len() == 8u64 { dq_cmp_f64_bits(rd_u64_le(a, 0u64), rd_u64_le(b, 0u64)) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn dq_text(data: [u8], ignore_case: bool) -> str {
+    let n = data.len() / 2u64
+    let end = if n > 0u64 && rd_u16_le(data, (n - 1u64) * 2u64) == 0u16 { n - 1u64 } else { n }
+    let s = utf16le_lossy_str(data[0u64..(end * 2u64)])
+    if ignore_case { ascii_lower_str(s) } else { move s }
+}
+
+priv fn dq_str_match(op: u32, actual: str, operand: str) -> bool {
+    match op {
+        2u32 => actual == operand
+        9u32 => actual.starts_with(operand)
+        10u32 => actual.ends_with(operand)
+        11u32 => actual.contains(operand)
+        _ => false
+    }
+}
+
+priv fn dq_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn dq_compare(operator: u32, actual: Option<PropVal>, operand: PropVal) -> bool {
+    let op = operator & not32(DQ_OP_NOT | DQ_OP_IGNORE_CASE)
+    let ignore = (operator & DQ_OP_IGNORE_CASE) != 0u32
+    let res = match actual {
+        .None => false
+        .Some(pv) => {
+            if op == 1u32 {
+                pv.ty != 0u32
+            } else if op == DQ_OP_ARRAY_CONTAINS {
+                let elen = operand.data.len()
+                if elen == 0u64 || pv.ty != (operand.ty | DQ_OP_ARRAY) || (operand.ty & DQ_OP_ARRAY) != 0u32 {
+                    false
+                } else {
+                    let hit = false
+                    let n = pv.data.len() / elen
+                    for i in 0u64..n {
+                        if dq_bytes_eq(pv.data.view_of()[(i * elen)..((i + 1u64) * elen)], operand.data.view_of()) {
+                            hit = true
+                            break
+                        }
+                    }
+                    hit
+                }
+            } else if pv.ty == DEVPROP_TYPE_STRING_LIST
+                && (op == 0x1000u32 || op == 0x2000u32 || op == 0x3000u32 || op == 0x4000u32)
+                && operand.ty == DEVPROP_TYPE_STRING
+            {
+                let target = dq_text(operand.data.view_of(), ignore)
+                let sop: u32 = match op {
+                    0x1000u32 => 2u32
+                    0x2000u32 => 9u32
+                    0x3000u32 => 10u32
+                    _ => 11u32
+                }
+                let full = dq_text(pv.data.view_of(), ignore)
+                let parts = full.split("\0")
+                let hit = for i in 0u64..parts.len() {
+                    let p = parts[i]
+                    if !p.is_empty() && dq_str_match(sop, p, target) {
+                        break true
+                    }
+                } else { false }
+                hit
+            } else if pv.ty == DEVPROP_TYPE_STRING && operand.ty == DEVPROP_TYPE_STRING {
+                dq_str_match(op, dq_text(pv.data.view_of(), ignore), dq_text(operand.data.view_of(), ignore))
+            } else if pv.ty == operand.ty && pv.data.len() == operand.data.len() {
+                if op == 2u32 {
+                    dq_bytes_eq(pv.data.view_of(), operand.data.view_of())
+                } else if op >= 3u32 && op <= 6u32 {
+                    match dq_numeric(pv.ty, pv.data.view_of(), operand.data.view_of()) {
+                        .None => false
+                        .Some(ord) => match op {
+                            3u32 => ord == .Greater
+                            4u32 => ord == .Less
+                            5u32 => ord == .Greater || ord == .Equal
+                            _ => ord == .Less || ord == .Equal
+                        }
+                    }
+                } else if (op == 7u32 || op == 8u32) && pv.ty == DEVPROP_TYPE_UINT32 && pv.data.len() == 4u64 {
+                    let av = rd_u32_le(pv.data.view_of(), 0u64)
+                    let bv = rd_u32_le(operand.data.view_of(), 0u64)
+                    (if op == 7u32 { av & bv } else { av | bv }) != 0u32
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    }
+    if (operator & DQ_OP_NOT) != 0u32 { !res } else { res }
+}
+
+// ---------------------------------------------------------------------------
+// Inventory & property projection
+// ---------------------------------------------------------------------------
+
+priv fn dq_collect_containers(st: SetupApiBState, devs: [DevEntryKind], display: bool) -> Vec<DqSubject> {
+    let groups: Vec<DqContainer> = []
+    let indices: Map<port_bytes.Guid, u64> = Map.new()
+    for i in 0u64..devs.len() {
+        let .Some(g) = dev_container_guid(st, devs[i]) else { continue }
+        match indices.lookup(g) {
+            .Some(idx) => {
+                if idx < groups.len() {
+                    // Replace container entry with appended member.
+                    groups[idx].members.push(dev_clone(devs[i]))
+                }
+            }
+            .None => {
+                let idx = groups.len()
+                let members: Vec<DevEntryKind> = [dev_clone(devs[i])]
+                groups.push(DqContainer { guid: g, members: move members, display })
+                indices.insert(g, idx)
+            }
+        }
+    }
+    let out: Vec<DqSubject> = Vec.with_capacity(groups.len())
+    for i in 0u64..groups.len() {
+        if (try groups.replace(i, DqContainer { guid: port_bytes.Guid.nil(), members: [], display })) is .Ok(c) {
+            out.push(.Container(move c))
+        }
+    }
+    move out
+}
+
+priv fn dq_container_keys(c: DqContainer) -> Vec<DevPropKey> {
+    let ks: Vec<DevPropKey> = [DQ_KEY_CONTAINER_CONNECTED, DQ_KEY_CONTAINER_LOCAL, DQ_KEY_CONTAINER_PROBLEM]
+    if c.display {
+        ks.push(DQ_KEY_HARDWARE_IDS)
+        ks.push(DQ_KEY_COMPATIBLE_IDS)
+    }
+    move ks
+}
+
+priv fn dq_container_val(st: SetupApiBState, c: DqContainer, k: DevPropKey) -> Option<PropVal> needs {
+    SetupApiBHost,
+} {
+    if k == DQ_KEY_CONTAINER_CONNECTED {
+        let any_act = for i in 0u64..c.members.len() {
+            if c.members.get_view(i) is .Some(m) && dev_iface_active(st, m) {
+                break true
+            }
+        } else { false }
+        return .Some(PropVal { ty: DEVPROP_TYPE_BOOLEAN, data: [if any_act { 0xFFu8 } else { 0u8 }] })
+    }
+    if k == DQ_KEY_CONTAINER_PROBLEM {
+        let any_prob = for i in 0u64..c.members.len() {
+            if c.members.get_view(i) is .Some(m) && cm_node_status(st, .Some(dev_clone(m))).1 != 0u32 {
+                break true
+            }
+        } else { false }
+        return .Some(PropVal { ty: DEVPROP_TYPE_BOOLEAN, data: [if any_prob { 0xFFu8 } else { 0u8 }] })
+    }
+    if k == DQ_KEY_CONTAINER_LOCAL {
+        return .Some(PropVal { ty: DEVPROP_TYPE_BOOLEAN, data: [if c.guid == GUID_INTERNAL_CONTAINER { 0xFFu8 } else { 0u8 }] })
+    }
+    if c.display && (k == DQ_KEY_HARDWARE_IDS || k == DQ_KEY_COMPATIBLE_IDS) {
+        let raw: Vec<u8> = []
+        let seen: Set<str> = Set.new()
+        let compat = k == DQ_KEY_COMPATIBLE_IDS
+        for i in 0u64..c.members.len() {
+            let .Some(m) = c.members.get_view(i) else { break }
+            let ids = cm_device_ids(st, m, compat)
+            for j in 0u64..ids.len() {
+                if seen.insert(ascii_lower_str(ids[j])) {
+                    let w = win32_rt_base.utf8_to_utf16le_z(ids[j])
+                    vec_extend(mut raw, w.view_of())
+                }
+            }
+        }
+        if raw.is_empty() { return .None }
+        push_u16_le(mut raw, 0u16)
+        return .Some(PropVal { ty: DEVPROP_TYPE_STRING_LIST, data: move raw })
+    }
+    .None
+}
+
+priv fn dq_subject_id(st: SetupApiBState, s: DqSubject) -> Result<str, u32> {
+    match s {
+        .Device(d) => .Ok(dev_instance_id(st, d))
+        .Container(c) => .Ok(format_braced_guid_lower(c.guid))
+        .Interface(d) => match dev_iface_path(d) {
+            .Some(p) => .Ok(move p)
+            .None => .Err(HR_FILE_NOT_FOUND_U32)
+        }
+        .Class { guid, .. } => .Ok(format_braced_guid_lower(guid))
+    }
+}
+
+priv fn dq_subject_keys(st: SetupApiBState, s: DqSubject) -> Result<Vec<DevPropKey>, u32> needs { SetupApiBHost } {
+    match s {
+        .Device(d) => .Ok(cm_get_prop_keys(st, d, false))
+        .Container(c) => .Ok(dq_container_keys(c))
+        .Interface(d) => .Ok(cm_get_prop_keys(st, d, true))
+        .Class { guid, flags } => match reg_class_keys(guid, flags) {
+            .Ok(ks) => .Ok(move ks)
+            .Err(cr) => if cr == CR_NO_SUCH_REGISTRY_KEY && flags == 1u32 { .Ok([]) } else { .Err(dq_class_error(cr)) }
+        }
+    }
+}
+
+priv fn dq_subject_val(st: SetupApiBState, s: DqSubject, k: DevPropKey) -> Result<Option<PropVal>, u32> needs {
+    SetupApiBHost,
+} {
+    match s {
+        .Device(d) => .Ok(cm_get_prop_value(st, d, k, false))
+        .Container(c) => .Ok(dq_container_val(st, c, k))
+        .Interface(d) => .Ok(cm_get_prop_value(st, d, k, true))
+        .Class { guid, flags } => match reg_class_value(guid, k, flags) {
+            .Ok(v) => .Ok(.Some(move v))
+            .Err(cr) => if cr == CR_NO_SUCH_VALUE || cr == CR_NO_SUCH_REGISTRY_KEY { .Ok(.None) } else { .Err(dq_class_error(cr)) }
+        }
+    }
+}
+
+priv fn dq_view_get(
+    st: SetupApiBState,
+    subj: DqSubject,
+    mut view: DqView,
+    comp: DqComposite,
+) -> Result<Option<PropVal>, u32> needs { SetupApiBHost } {
+    if comp.store != 0u32 { return .Ok(.None) }
+    if view.cache.get_view(comp.key) is .Some(cached) {
+        return .Ok(dq_prop_clone_opt(cached))
+    }
+    let found = dq_subject_val(st, subj, comp.key)?
+    let sz: u64 = match found { .Some(p) => p.data.len(), .None => 0u64 }
+    if sz > view.remaining { return .Err(E_OUTOFMEMORY_U32) }
+    view.remaining -= sz
+    let ret = dq_prop_clone_opt(found)
+    view.cache.insert(comp.key, move found)
+    .Ok(move ret)
+}
+
+priv fn dq_filter_matches(
+    st: SetupApiBState,
+    subj: DqSubject,
+    mut view: DqView,
+    instrs: [DqInstr],
+) -> Result<bool, u32> needs { SetupApiBHost } {
+    let group: u32 = DQ_OP_AND_OPEN
+    let res: bool = true
+    let outer: Vec<(u32, bool)> = []
+    for i in 0u64..instrs.len() {
+        let matched: bool = match instrs[i] {
+            .Open(op) => {
+                outer.push((group, res))
+                group = op
+                res = group != DQ_OP_OR_OPEN
+                continue
+            }
+            .Close => {
+                let m = if group == DQ_OP_NOT_OPEN { !res } else { res }
+                let .Some((pg, pr)) = (try outer.pop()).ok() else { return .Err(E_INVALIDARG_U32) }
+                group = pg
+                res = pr
+                m
+            }
+            .Test { operator, comp, operand } => {
+                if operator == 0u32 {
+                    false
+                } else {
+                    let got = dq_view_get(st, subj, mut view, comp)?
+                    dq_compare(operator, got, operand)
+                }
+            }
+        }
+        if group == DQ_OP_OR_OPEN { res = res || matched } else { res = res && matched }
+    }
+    .Ok(res)
+}
+
+priv fn dq_check_provider(kind: u32) -> Result<(), u32> {
+    if kind == 0u32 || kind >= 13u32
+        || kind == DQ_INTERFACE || kind == DQ_INTERFACE_DISPLAY || kind == DQ_DEVICE_NODE
+        || kind == DQ_SETUP_CLASS || kind == DQ_INTERFACE_CLASS
+        || kind == DQ_CONTAINER || kind == DQ_CONTAINER_DISPLAY
+    {
+        return .Ok(())
+    }
+    .Err(E_NOTIMPL_U32)
+}
+
+priv fn dq_inventory(st: SetupApiBState, kind: u32) -> Result<Vec<DqSubject>, u32> needs { SetupApiBHost } {
+    dq_check_provider(kind)?
+    let out: Vec<DqSubject> = []
+    if kind == DQ_INTERFACE || kind == DQ_INTERFACE_DISPLAY {
+        let snap = cm_snapshot(true, true)
+        for i in 0u64..snap.len() {
+            if snap.get_view(i) is .Some(d) { out.push(.Interface(dev_clone(d))) }
+        }
+        let loc = loc_entries(st, true, true)
+        for i in 0u64..loc.len() {
+            if loc.get_view(i) is .Some(d) { out.push(.Interface(dev_clone(d))) }
+        }
+        return .Ok(move out)
+    }
+    if kind == DQ_CONTAINER || kind == DQ_CONTAINER_DISPLAY {
+        let snap = cm_snapshot(true, true)
+        return .Ok(dq_collect_containers(st, snap.view_of(), kind == DQ_CONTAINER_DISPLAY))
+    }
+    if kind == DQ_DEVICE_NODE {
+        out.push(.Device(.Root))
+        let live = cm_live_nodes(st)
+        for i in 0u64..live.len() {
+            if live.get_view(i) is .Some(d) { out.push(.Device(dev_clone(d))) }
+        }
+        return .Ok(move out)
+    }
+    if kind == DQ_SETUP_CLASS {
+        let cls = match reg_setup_classes_all() { .Ok(v) => move v, .Err(cr) => return .Err(dq_class_error(cr)) }
+        for i in 0u64..cls.len() { out.push(.Class { guid: cls[i], flags: 0u32 }) }
+        return .Ok(move out)
+    }
+    if kind == DQ_INTERFACE_CLASS {
+        out.push(.Class { guid: GUID_DEVINTERFACE_HID, flags: 1u32 })
+        out.push(.Class { guid: GUID_DEVINTERFACE_DISPLAY_ADAPTER, flags: 1u32 })
+        return .Ok(move out)
+    }
+    .Ok(move out)
+}
+
+priv fn dq_lookup(st: SetupApiBState, kind: u32, id: str) -> Result<DqSubject, u32> needs { SetupApiBHost } {
+    dq_check_provider(kind)?
+    if kind == DQ_INTERFACE || kind == DQ_INTERFACE_DISPLAY {
+        return match cm_interface_entry(st, id) {
+            .Some(d) => .Ok(.Interface(move d))
+            .None => .Err(HR_FILE_NOT_FOUND_U32)
+        }
+    }
+    if kind == DQ_DEVICE_NODE {
+        return match cm_instance_entry(st, id) {
+            .Some(d) => .Ok(.Device(move d))
+            .None => .Err(HR_FILE_NOT_FOUND_U32)
+        }
+    }
+    if kind == DQ_SETUP_CLASS || kind == DQ_INTERFACE_CLASS || kind == DQ_CONTAINER || kind == DQ_CONTAINER_DISPLAY {
+        let inv = dq_inventory(st, kind)?
+        let found: Option<u64> = .None
+        for i in 0u64..inv.len() {
+            if inv.get_view(i) is .Some(s) {
+                if dq_subject_id(st, s) is .Ok(sid) && ascii_eq_ignore_case(sid, id) {
+                    found = .Some(i)
+                    break
+                }
+            }
+        }
+        if found is .Some(idx) {
+            if (try inv.remove(idx)).ok() is .Some(s) { return .Ok(move s) }
+        }
+    }
+    .Err(HR_FILE_NOT_FOUND_U32)
+}
+
+priv fn dq_read_query(
+    kind: u32,
+    flags: u32,
+    nkeys: u32,
+    keys_va: u64,
+    nfilters: u32,
+    filters_va: u64,
+    nparams: u32,
+    params_va: u64,
+) -> Result<DqQuery, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let all = (flags & DQ_FLAG_ALL_PROPERTIES) != 0u32
+    if (flags & not32(DQ_FLAG_ALL_PROPERTIES | DQ_FLAG_LOCALIZE)) != 0u32
+        || (all && nkeys != 0u32) || nparams != 0u32 || params_va != 0u64
+    {
+        return .Err(E_INVALIDARG_U32)
+    }
+    dq_check_pair(nkeys, keys_va, DQ_COMPKEY_SIZE)?
+    dq_check_pair(nfilters, filters_va, DQ_EXPR_SIZE)?
+    let req: Vec<DqComposite> = Vec.with_capacity(nkeys.to_u64())
+    for i in 0u64..nkeys.to_u64() {
+        let .Some(c) = dq_rd_comp(keys_va + i * DQ_COMPKEY_SIZE) else { return .Err(E_INVALIDARG_U32) }
+        req.push(dq_comp_validate(c)?)
+    }
+    let filters = dq_read_filters(nfilters, filters_va)?
+    .Ok(DqQuery { kind, all, requested: move req, filters: move filters })
+}
+
+priv fn dq_eval_rows(st: SetupApiBState, q: DqQuery, entries: [DqSubject]) -> Result<Vec<DqRow>, u32> needs {
+    SetupApiBHost,
+} {
+    let rows: Vec<DqRow> = []
+    let remaining: u64 = DQ_MAX_RESULT_BYTES
+    for i in 0u64..entries.len() {
+        let subj = entries[i]
+        let view = DqView { cache: Map.new(), remaining: DQ_MAX_RESULT_BYTES }
+        let id = dq_subject_id(st, subj)?
+        if !dq_filter_matches(st, subj, mut view, q.filters.view_of())? { continue }
+        let req_keys: Vec<DqComposite> = []
+        if q.all {
+            let ks = dq_subject_keys(st, subj)?
+            for ki in 0u64..ks.len() {
+                req_keys.push(DqComposite { key: ks[ki], store: 0u32, locale: 0u64 })
+            }
+        } else {
+            for ki in 0u64..q.requested.len() { req_keys.push(q.requested[ki]) }
+        }
+        let fields: Vec<DqField> = []
+        for ki in 0u64..req_keys.len() {
+            let ck = req_keys[ki]
+            let val = dq_view_get(st, subj, mut view, ck)?
+            if val.is_none() && q.all { continue }
+            let sz: u64 = match val { .Some(p) => p.data.len(), .None => 0u64 }
+            let cost = 56u64 + sz
+            if cost > remaining { return .Err(E_OUTOFMEMORY_U32) }
+            remaining -= cost
+            fields.push(DqField { comp: ck, val: move val })
+        }
+        rows.push(DqRow { kind: q.kind, id: move id, fields: move fields })
+    }
+    .Ok(move rows)
+}
+
+priv fn dq_align8(n: u64) -> u64 { (n + 7u64) & not64(7u64) }
+
+priv fn dq_publish_rows(
+    mut st: SetupApiBState,
+    rows: [DqRow],
+    is_props: bool,
+    count_va: u64,
+    out_ptr_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if is_props {
+        if rows.is_empty() || rows[0u64].fields.is_empty() {
+            let _ = guest_wr_u32(count_va, 0u32)
+            let _ = guest_wr_u64(out_ptr_va, 0u64)
+            return S_OK_U32
+        }
+    } else if rows.is_empty() {
+        let _ = guest_wr_u32(count_va, 0u32)
+        let _ = guest_wr_u64(out_ptr_va, 0u64)
+        return S_OK_U32
+    }
+    // Single-slab layout: [DEV_OBJECT*N (if !is_props)] [DEVPROPERTY*] [UTF-16LE IDs] [8B-aligned payloads]
+    let obj_bytes: u64 = if is_props { 0u64 } else { rows.len() * DQ_OBJ_SIZE }
+    let total_props: u64 = 0u64
+    let id_bytes: u64 = 0u64
+    let pay_bytes: u64 = 0u64
+    for ri in 0u64..rows.len() {
+        let r = rows[ri]
+        total_props += r.fields.len()
+        if !is_props {
+            let w = win32_rt_base.utf8_to_utf16le_z(r.id)
+            id_bytes += dq_align8(w.len())
+        }
+        for fi in 0u64..r.fields.len() {
+            if r.fields[fi].val is .Some(pv) && !pv.data.is_empty() {
+                pay_bytes += dq_align8(pv.data.len())
+            }
+        }
+    }
+    let prop_bytes = total_props * DQ_PROP_SIZE
+    let total = obj_bytes + prop_bytes + id_bytes + pay_bytes
+    if total > DQ_MAX_RESULT_BYTES { return E_OUTOFMEMORY_U32 }
+    let (base, mapped) = st_vm_alloc(mut st, total)
+    if base == 0u64 { return E_OUTOFMEMORY_U32 }
+    let slab = vec_zeroed(total)
+    let prop_cursor = obj_bytes
+    let id_cursor = obj_bytes + prop_bytes
+    let pay_cursor = obj_bytes + prop_bytes + id_bytes
+    for ri in 0u64..rows.len() {
+        let r = rows[ri]
+        let row_props_va: u64 = if r.fields.is_empty() { 0u64 } else { base + prop_cursor }
+        for fi in 0u64..r.fields.len() {
+            let f = r.fields[fi]
+            let po = prop_cursor
+            prop_cursor += DQ_PROP_SIZE
+            let gb = f.comp.key.fmtid.to_le_bytes()
+            for bi in 0u64..16u64 { slab[po + bi] = gb[bi] }
+            wr_u32_le(mut slab, po + 16u64, f.comp.key.pid)
+            wr_u32_le(mut slab, po + 20u64, f.comp.store)
+            wr_u64_le(mut slab, po + 24u64, f.comp.locale)
+            if f.val is .Some(pv) {
+                wr_u32_le(mut slab, po + 32u64, pv.ty)
+                wr_u32_le(mut slab, po + 36u64, pv.data.len().to_u32())
+                if !pv.data.is_empty() {
+                    let dva = base + pay_cursor
+                    for bi in 0u64..pv.data.len() { slab[pay_cursor + bi] = pv.data[bi] }
+                    pay_cursor += dq_align8(pv.data.len())
+                    wr_u64_le(mut slab, po + 40u64, dva)
+                }
+            }
+        }
+        if !is_props {
+            let oo = ri * DQ_OBJ_SIZE
+            let w = win32_rt_base.utf8_to_utf16le_z(r.id)
+            let id_va = base + id_cursor
+            for bi in 0u64..w.len() { slab[id_cursor + bi] = w[bi] }
+            id_cursor += dq_align8(w.len())
+            wr_u32_le(mut slab, oo, r.kind)
+            wr_u64_le(mut slab, oo + 8u64, id_va)
+            wr_u32_le(mut slab, oo + 16u64, r.fields.len().to_u32())
+            wr_u64_le(mut slab, oo + 24u64, row_props_va)
+        }
+    }
+    if !guest_write_exact(base, slab.view_of()) {
+        st_vm_free(mut st, base)
+        return E_OUTOFMEMORY_U32
+    }
+    let out_count: u32 = if is_props { rows[0u64].fields.len().to_u32() } else { rows.len().to_u32() }
+    st.devquery_allocs.insert(base, DevQueryAlloc { is_props, count: out_count, vm_size: mapped })
+    let _ = guest_wr_u32(count_va, out_count)
+    let _ = guest_wr_u64(out_ptr_va, base)
+    S_OK_U32
+}
+
+// ---------------------------------------------------------------------------
+// Public synchronous DevQuery exports (7)
+// ---------------------------------------------------------------------------
+
+pub fn op_dev_get_objects_ex(
+    mut st: SetupApiBState,
+    kind: u32,
+    flags: u32,
+    nkeys: u32,
+    keys_va: u64,
+    nfilters: u32,
+    filters_va: u64,
+    nparams: u32,
+    params_va: u64,
+    count_va: u64,
+    objs_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(count_va, 4u64, true) || !accessible(objs_va, 8u64, true) {
+        return E_INVALIDARG_U32
+    }
+    let q = match dq_read_query(kind, flags, nkeys, keys_va, nfilters, filters_va, nparams, params_va) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let _ = guest_wr_u32(count_va, 0u32)
+    let _ = guest_wr_u64(objs_va, 0u64)
+    let inv = match dq_inventory(st, kind) { .Ok(v) => move v, .Err(hr) => return hr }
+    let rows = match dq_eval_rows(st, q, inv.view_of()) { .Ok(v) => move v, .Err(hr) => return hr }
+    dq_publish_rows(mut st, rows.view_of(), false, count_va, objs_va)
+}
+
+pub fn op_dev_get_object_properties_ex(
+    mut st: SetupApiBState,
+    kind: u32,
+    id_va: u64,
+    flags: u32,
+    nkeys: u32,
+    keys_va: u64,
+    nparams: u32,
+    params_va: u64,
+    count_va: u64,
+    props_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if (flags & not32(DQ_FLAG_ALL_PROPERTIES | DQ_FLAG_LOCALIZE)) != 0u32 { return E_INVALIDARG_U32 }
+    if kind < 1u32 || kind > 12u32 { return HR_FILE_NOT_FOUND_U32 }
+    if id_va == 0u64 { return E_INVALIDARG_U32 }
+    let q = match dq_read_query(kind, flags, nkeys, keys_va, 0u32, 0u64, nparams, params_va) {
+        .Ok(v) => move v
+        .Err(hr) => return hr
+    }
+    let .Some(id) = guest_req_text(id_va, true) else { return E_INVALIDARG_U32 }
+    let entry = match dq_lookup(st, kind, id) { .Ok(e) => move e, .Err(hr) => return hr }
+    if !accessible(count_va, 4u64, true) || !accessible(props_va, 8u64, true) { return E_INVALIDARG_U32 }
+    let list: Vec<DqSubject> = [move entry]
+    let rows = match dq_eval_rows(st, q, list.view_of()) { .Ok(v) => move v, .Err(hr) => return hr }
+    dq_publish_rows(mut st, rows.view_of(), true, count_va, props_va)
+}
+
+priv fn dq_rd_locale(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(u) = guest_rd_wstr_units(va, 85u64) else { return .None }
+    u16_to_str_strict(u.view_of())
+}
+
+pub fn op_dev_find_property(
+    key_va: u64,
+    store: u32,
+    locale_va: u64,
+    count: u32,
+    props_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if count == 0u32 || !accessible(key_va, 20u64, false)
+        || !accessible(props_va, count.to_u64() * DQ_PROP_SIZE, false)
+    {
+        return 0u64
+    }
+    let .Some(key) = guest_rd_devpropkey(key_va) else { return 0u64 }
+    let wanted_loc: Option<str> = if locale_va == 0u64 {
+        .None
+    } else {
+        let .Some(s) = dq_rd_locale(locale_va) else { return 0u64 }
+        .Some(move s)
+    }
+    for i in 0u64..count.to_u64() {
+        let item_va = props_va + i * DQ_PROP_SIZE
+        let .Some(cand) = dq_rd_comp(item_va) else { return 0u64 }
+        if cand.key != key || cand.store != store { continue }
+        let matched = match wanted_loc {
+            .None => cand.locale == 0u64
+            .Some(w) => cand.locale != 0u64
+                && (match dq_rd_locale(cand.locale) { .Some(t) => ascii_eq_ignore_case(t, w), .None => false })
+        }
+        if matched { return item_va }
+    }
+    0u64
+}
+
+pub fn op_dev_free_objects(mut st: SetupApiBState, count: u32, ptr_va: u64) needs { port_guest_mem.GuestMemSys } {
+    dq_release_alloc(mut st, false, count, ptr_va)
+}
+
+pub fn op_dev_free_object_properties(mut st: SetupApiBState, count: u32, ptr_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    dq_release_alloc(mut st, true, count, ptr_va)
+}
+
+priv fn dq_release_alloc(mut st: SetupApiBState, is_props: bool, count: u32, ptr_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if ptr_va == 0u64 { return }
+    let match_ok = match st.devquery_allocs.get_view(ptr_va) {
+        .Some(a) => a.is_props == is_props && a.count == count && a.vm_size > 0u64
+        .None => false
+    }
+    if match_ok {
+        let _ = st.devquery_allocs.remove(ptr_va)
+        st_vm_free(mut st, ptr_va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public async DevQuery exports (7)
+// ---------------------------------------------------------------------------
+
+// scope_mode: 0=All, 1=One, 2=Many
+priv fn dq_read_scope(mode: u32, src_va: u64) -> Result<Option<Set<str>>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if mode == 0u32 { return .Ok(.None) }
+    if src_va == 0u64 { return .Err(E_INVALIDARG_U32) }
+    let multi = mode == 2u32
+    let ids: Set<str> = Set.new()
+    let words: Vec<u16> = []
+    for i in 0u64..DQ_MAX_INPUT_ITEMS.to_u64() {
+        let .Ok(off) = (try port_bytes.checked_mul_u64(i, 2u64)) else { return .Err(E_INVALIDARG_U32) }
+        let .Ok(addr) = (try port_bytes.checked_add_u64(src_va, off)) else { return .Err(E_INVALIDARG_U32) }
+        if !accessible(addr, 2u64, false) { return .Err(E_INVALIDARG_U32) }
+        let .Some(u) = guest_rd_u16(addr) else { return .Err(E_INVALIDARG_U32) }
+        if u != 0u16 {
+            words.push(u)
+        } else if words.is_empty() {
+            if ids.is_empty() { return .Err(E_INVALIDARG_U32) }
+            return .Ok(.Some(move ids))
+        } else {
+            let .Some(id) = u16_to_str_strict(words.view_of()) else { return .Err(E_INVALIDARG_U32) }
+            let _ = ids.insert(ascii_lower_str(id))
+            if !multi { return .Ok(.Some(move ids)) }
+            words = []
+        }
+    }
+    .Err(E_INVALIDARG_U32)
+}
+
+pub fn op_dev_create_object_query(
+    mut st: SetupApiBState,
+    kind: u32,
+    scope_mode: u32,
+    scope_va: u64,
+    flags: u32,
+    nkeys: u32,
+    keys_va: u64,
+    nfilters: u32,
+    filters_va: u64,
+    nparams: u32,
+    params_va: u64,
+    callback: u64,
+    context: u64,
+    handle_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(handle_va, 8u64, true) { return E_INVALIDARG_U32 }
+    let _ = guest_wr_u64(handle_va, 0u64)
+    if callback == 0u64 { return E_INVALIDARG_U32 }
+    let q_flags = flags & not32(DQ_FLAG_UPDATE | DQ_FLAG_ASYNC_CLOSE)
+    if dq_read_query(kind, q_flags, nkeys, keys_va, nfilters, filters_va, nparams, params_va) is .Err(hr) {
+        return hr
+    }
+    if dq_check_provider(kind) is .Err(hr) { return hr }
+    if dq_read_scope(scope_mode, scope_va) is .Err(hr) { return hr }
+    let .Some(pinned_mod) = SetupApiBHost.retain_callback_module(callback) else {
+        return E_INVALIDARG_U32
+    }
+    if (flags & DQ_FLAG_UPDATE) != 0u32 {
+        let (rc, hk) = SetupApiBHost.reg_open_key(HKLM, "SYSTEM\\CurrentControlSet", 0x10u32)
+        if rc != ERROR_SUCCESS {
+            SetupApiBHost.release_callback_module(pinned_mod)
+            return hresult_from_win32(rc)
+        }
+        let _ = SetupApiBHost.reg_close_key(hk)
+    }
+    let tok = st_next_cookie(mut st)
+    if !SetupApiBHost.spawn_async_task(1u32, tok) {
+        SetupApiBHost.release_callback_module(pinned_mod)
+        return E_OUTOFMEMORY_U32
+    }
+    st.async_queries.insert(tok, AsyncQuery {
+        closing: false
+        done: false
+        updates: (flags & DQ_FLAG_UPDATE) != 0u32
+        asynchronous: (flags & DQ_FLAG_ASYNC_CLOSE) != 0u32
+        callback
+        pinned_mod
+        context
+    })
+    let _ = guest_wr_u64(handle_va, tok)
+    S_OK_U32
+}
+
+pub fn op_dev_close_object_query(mut st: SetupApiBState, handle: u64) needs { SetupApiBHost } {
+    let .Some(q) = st.async_queries.remove(handle) else { return }
+    let _ = q.closing
+    let _ = q.done
+    let _ = q.updates
+    let _ = q.asynchronous
+    let _ = q.callback
+    let _ = q.context
+    if q.pinned_mod != 0u64 {
+        SetupApiBHost.release_callback_module(q.pinned_mod)
+    }
+}

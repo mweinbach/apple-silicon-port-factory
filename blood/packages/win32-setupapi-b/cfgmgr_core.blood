@@ -1,0 +1,1273 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/cfgmgr.rs and cfgmgr/relations.rs.
+// Adapted from Wine 12.0-rc2 dlls/cfgmgr32/cfgmgr32.c, dlls/setupapi/devinst.c,
+// include/cfgmgr32.h, include/devpkey.h, and loader/wine.inf.in.
+// Copyright (C) 2000 Andreas Mohr, 2004 Chris Morgan, 2004 Brian Vincent,
+// 2004 Alexandre Julliard, 2010 Maarten Lankhorst for CodeWeavers,
+// 2023 Mohamad Al-Jaf, and 2025 Vibhav Pant.
+
+/// Local Configuration Manager core bindings, machine connections, PnP tree
+/// queries, device/interface/class property getters, relations, and `SetupDi`
+/// class-list/description helpers (`75` missing exports; skips the `13` `CM_*`
+/// and `2` `SetupDiClassNameFromGuid{A,W}` already in `win32_setupapi`).
+namespace win32_setupapi_b
+
+priv const KEY_INSTANCE_ID: DevPropKey = DevPropKey { fmtid: FMTID_INSTANCE_ID, pid: 256u32 }
+priv const KEY_CONTAINER_ID: DevPropKey = DevPropKey { fmtid: FMTID_CONTAINER_ID, pid: 2u32 }
+priv const KEY_IFACE_NAME: DevPropKey = DevPropKey { fmtid: FMTID_DEVINTERFACE, pid: 2u32 }
+priv const KEY_IFACE_ENABLED: DevPropKey = DevPropKey { fmtid: FMTID_DEVINTERFACE, pid: 3u32 }
+priv const KEY_IFACE_CLASS: DevPropKey = DevPropKey { fmtid: FMTID_DEVINTERFACE, pid: 4u32 }
+priv const KEY_GPU_LUID: DevPropKey = DevPropKey { fmtid: FMTID_GPU_LUID, pid: 2u32 }
+priv const KEY_DEVNODE_STATUS: DevPropKey = DevPropKey { fmtid: FMTID_RELATIONS, pid: 2u32 }
+priv const KEY_PROBLEM_CODE: DevPropKey = DevPropKey { fmtid: FMTID_RELATIONS, pid: 3u32 }
+priv const KEY_PARENT: DevPropKey = DevPropKey { fmtid: FMTID_RELATIONS, pid: 8u32 }
+priv const KEY_CHILDREN: DevPropKey = DevPropKey { fmtid: FMTID_RELATIONS, pid: 9u32 }
+priv const KEY_SIBLINGS: DevPropKey = DevPropKey { fmtid: FMTID_RELATIONS, pid: 10u32 }
+priv const KEY_IS_PRESENT: DevPropKey = DevPropKey { fmtid: FMTID_PRESENCE, pid: 5u32 }
+priv const KEY_HAS_PROBLEM: DevPropKey = DevPropKey { fmtid: FMTID_PRESENCE, pid: 6u32 }
+priv const KEY_CLASS_DESC: DevPropKey = DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 2u32 }
+priv const KEY_CLASS_NAME: DevPropKey = DevPropKey { fmtid: FMTID_DEVICE_CLASS, pid: 3u32 }
+priv const KEY_NAME: DevPropKey = DevPropKey { fmtid: FMTID_NAME, pid: 10u32 }
+priv const KEY_DEFAULT_IFACE: DevPropKey = DevPropKey { fmtid: FMTID_IFACE_CLASS_PROPS, pid: 2u32 }
+
+priv fn cm_local_machine(st: SetupApiBState, machine: u64) -> bool {
+    machine == 0u64 || st.machines.contains(machine)
+}
+
+priv fn cm_local_setup(machine: u64, reserved: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if reserved != 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return false
+    }
+    if machine != 0u64 {
+        set_err(ERROR_NOT_SUPPORTED)
+        return false
+    }
+    true
+}
+
+priv fn cm_setup_error(err: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_err(err)
+    WIN32_FALSE
+}
+
+priv fn cm_setup_result(cr: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    set_err(op_cm_map_cr_to_win32_err(cr, ERROR_INVALID_PARAMETER))
+    if cr == CR_SUCCESS { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+priv fn cm_copy_text(out: u64, raw: [u8]) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(out, raw.len(), true) { return CR_INVALID_POINTER }
+    let _ = guest_write_exact(out, raw)
+    CR_SUCCESS
+}
+
+pub fn op_cm_map_cr_to_win32_err(cr: u32, default_err: u32) -> u32 {
+    match cr {
+        0u32 => ERROR_SUCCESS
+        2u32 => ERROR_NOT_ENOUGH_MEMORY
+        3u32 => ERROR_INVALID_USER_BUFFER
+        4u32 => ERROR_INVALID_FLAGS
+        5u32 | 0x1Eu32 | 0x2Fu32 | 0x35u32 | 0x38u32 => ERROR_INVALID_DATA
+        0x0Du32 | 0x25u32 | 0x37u32 => ERROR_NOT_FOUND
+        0x10u32 => ERROR_ALREADY_EXISTS
+        0x1Au32 => ERROR_INSUFFICIENT_BUFFER
+        0x1Cu32 => ERROR_INVALID_HANDLE
+        0x1Du32 => ERROR_REGISTRY_CORRUPT
+        0x2Eu32 => ERROR_FILE_NOT_FOUND
+        0x30u32 | 0x31u32 | 0x32u32 => ERROR_SERVICE_NOT_ACTIVE
+        0x33u32 => ERROR_ACCESS_DENIED
+        0x34u32 => ERROR_CALL_NOT_IMPLEMENTED
+        _ => default_err
+    }
+}
+
+pub fn op_cm_get_version() -> u16 { 0x0400u16 }
+pub fn op_cm_get_version_ex(st: SetupApiBState, machine: u64) -> u16 {
+    if cm_local_machine(st, machine) { 0x0400u16 } else { 0u16 }
+}
+pub fn op_cm_is_version_available(ver: u16) -> i32 {
+    if ver <= 0x0400u16 { WIN32_TRUE } else { WIN32_FALSE }
+}
+pub fn op_cm_is_version_available_ex(st: SetupApiBState, ver: u16, machine: u64) -> i32 {
+    if cm_local_machine(st, machine) && ver <= 0x0400u16 { WIN32_TRUE } else { WIN32_FALSE }
+}
+
+pub fn op_cm_connect_machine(
+    mut st: SetupApiBState,
+    name_va: u64,
+    out_machine: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(out_machine, 8u64, true) { return CR_INVALID_POINTER }
+    let .Ok(name_opt) = guest_opt_text(name_va, wide) else { return CR_INVALID_POINTER }
+    if name_opt is .Some(name) && !name.is_empty() { return CR_ACCESS_DENIED }
+    let tok = st_next_cookie(mut st)
+    let _ = st.machines.insert(tok)
+    let _ = guest_wr_u64(out_machine, tok)
+    CR_SUCCESS
+}
+
+pub fn op_cm_disconnect_machine(mut st: SetupApiBState, machine: u64) -> u32 {
+    if st.machines.remove(machine) { CR_SUCCESS } else { CR_INVALID_DATA }
+}
+
+pub fn op_cm_enumerate_classes(index: u32, class_out: u64, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(class_out, 16u64, true) { return CR_INVALID_POINTER }
+    let guid_opt: Option<port_bytes.Guid> = if flags == 0u32 {
+        match reg_setup_classes_all() {
+            .Ok(list) => if index.to_u64() < list.len() { .Some(list[index.to_u64()]) } else { .None }
+            .Err(cr) => return cr
+        }
+    } else if flags == 1u32 {
+        if index == 0u32 { .Some(GUID_DEVINTERFACE_HID) }
+        else if index == 1u32 { .Some(GUID_DEVINTERFACE_DISPLAY_ADAPTER) }
+        else { .None }
+    } else {
+        return CR_INVALID_FLAG
+    }
+    let .Some(g) = guid_opt else { return CR_NO_SUCH_VALUE }
+    let _ = guest_wr_guid(class_out, g)
+    CR_SUCCESS
+}
+
+pub fn op_cm_get_class_key_name(class_va: u64, out: u64, len_va: u64, flags: u32, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(class_va, 16u64, false) || !accessible(len_va, 4u64, true) {
+        return CR_INVALID_POINTER
+    }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let cap = guest_rd_u32(len_va) ?? 0u32
+    if cap != 0u32 && out == 0u64 { return CR_INVALID_POINTER }
+    let .Some(g) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
+    let _ = guest_wr_u32(len_va, 39u32)
+    if cap < 39u32 { return CR_BUFFER_SMALL }
+    let (raw, _) = encode_text_z(format_braced_guid_lower(g), wide)
+    cm_copy_text(out, raw.view_of())
+}
+
+pub fn op_cm_get_class_name(class_va: u64, out: u64, len_va: u64, flags: u32, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(class_va, 16u64, false) || !accessible(len_va, 4u64, true) {
+        return CR_INVALID_POINTER
+    }
+    let cap = (guest_rd_u32(len_va) ?? 0u32).to_u64()
+    if out == 0u64 && cap != 0u64 { return CR_INVALID_POINTER }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(g) = guest_rd_guid(class_va) else { return CR_NO_SUCH_VALUE }
+    let .Some(name) = reg_class_text(g, KEY_CLASS_NAME) else { return CR_NO_SUCH_VALUE }
+    let (raw, units) = encode_text_z(name, wide)
+    let _ = guest_wr_u32(len_va, units.to_u32())
+    if cap < units { return CR_BUFFER_SMALL }
+    cm_copy_text(out, raw.view_of())
+}
+
+priv fn cm_snapshot(need_hid: bool, need_pci: bool) -> Vec<DevEntryKind> needs { SetupApiBHost } {
+    let out: Vec<DevEntryKind> = []
+    if need_hid {
+        SetupApiBHost.ensure_hid_started()
+        let hids = SetupApiBHost.hid_devices()
+        for i in 0u64..hids.len() {
+            let .Some(d) = hids.get_view(i) else { break }
+            let idx = sat_sub_u32(d.inst, 1u32)
+            out.push(.Hid { dev: hid_clone(d), hid_index: idx })
+        }
+    }
+    if need_pci {
+        if SetupApiBHost.display_adapter() is .Some(da) {
+            out.push(.Display(move da))
+        }
+    }
+    move out
+}
+
+priv fn cm_live_nodes(st: SetupApiBState) -> Vec<DevEntryKind> needs { SetupApiBHost } {
+    let nodes = cm_snapshot(true, true)
+    let g = loc_entries(st, false, false)
+    for i in 0u64..g.len() { nodes.push(dev_clone(g[i])) }
+    move nodes
+}
+
+priv fn cm_device(st: SetupApiBState, node: u32) -> Option<DevEntryKind> needs { SetupApiBHost } {
+    if node == 0u32 || node == ROOT_DEVINST { return .None }
+    if node == DISPLAY_DEVINST {
+        return match SetupApiBHost.display_adapter() {
+            .Some(da) => .Some(.Display(move da))
+            .None => .None
+        }
+    }
+    if node >= LOCAL_DEVINST_START {
+        return loc_by_number(st, node)
+    }
+    let hids = cm_snapshot(true, false)
+    for i in 0u64..hids.len() {
+        if dev_inst(hids[i]) == node { return .Some(dev_clone(hids[i])) }
+    }
+    .None
+}
+
+priv fn cm_devnode_entry(st: SetupApiBState, node: u32) -> Result<DevEntryKind, u32> needs {
+    SetupApiBHost,
+} {
+    if node == ROOT_DEVINST { return .Ok(.Root) }
+    match cm_device(st, node) {
+        .Some(e) => .Ok(move e)
+        .None => .Err(CR_INVALID_DEVNODE)
+    }
+}
+
+priv fn cm_known(st: SetupApiBState, node: u32) -> bool needs { SetupApiBHost } {
+    node == ROOT_DEVINST || cm_device(st, node).is_some()
+}
+
+priv fn cm_node_status(st: SetupApiBState, entry: Option<DevEntryKind>) -> (u32, u32) {
+    match entry {
+        .None | .Some(.Root) => (9u32, 0u32)
+        .Some(.Display(_)) => (8u32, 0u32)
+        .Some(.Guest { inst, .. }) => match st.local_nodes.get_view(inst) {
+            .Some(n) => loc_node_status(n)
+            .None => (0x2401u32, 0x2Du32)
+        }
+        .Some(.Hid { dev, .. }) => {
+            if dev.connected { (0x4008u32, 0u32) } else { (0x4400u32, 0x2Du32) }
+        }
+    }
+}
+
+priv fn cm_device_id_str(st: SetupApiBState, node: u32) -> Option<str> needs { SetupApiBHost } {
+    if node == ROOT_DEVINST { return .Some(ROOT_ID.clone()) }
+    match cm_device(st, node) {
+        .Some(e) => .Some(dev_instance_id(st, e))
+        .None => .None
+    }
+}
+
+priv fn cm_instance_entry(st: SetupApiBState, id: str) -> Option<DevEntryKind> needs { SetupApiBHost } {
+    if ascii_eq_ignore_case(id, ROOT_ID) { return .Some(.Root) }
+    let .Ok(bs) = (try id.find("\\")) else { return .None }
+    let bus = id[0u64..bs].clone()
+    if ascii_eq_ignore_case(bus, "ROOT") || ascii_eq_ignore_case(bus, "SWD") {
+        return loc_by_id(st, id)
+    }
+    let snap = cm_snapshot(ascii_eq_ignore_case(bus, "HID"), ascii_eq_ignore_case(bus, "PCI"))
+    for i in 0u64..snap.len() {
+        if ascii_eq_ignore_case(dev_instance_id(st, snap[i]), id) {
+            return .Some(dev_clone(snap[i]))
+        }
+    }
+    .None
+}
+
+priv fn cm_interface_entry(st: SetupApiBState, path: str) -> Option<DevEntryKind> needs { SetupApiBHost } {
+    let .Ok(hp) = (try path.find("#")) else { return .None }
+    let bus = path[0u64..hp].clone()
+    if ascii_eq_ignore_case(bus, "\\\\?\\root") || ascii_eq_ignore_case(bus, "\\\\?\\swd") {
+        return loc_by_path(st, path)
+    }
+    let snap = cm_snapshot(ascii_eq_ignore_case(bus, "\\\\?\\hid"), ascii_eq_ignore_case(bus, "\\\\?\\pci"))
+    for i in 0u64..snap.len() {
+        if dev_iface_path(snap[i]) is .Some(p) && ascii_eq_ignore_case(p, path) {
+            return .Some(dev_clone(snap[i]))
+        }
+    }
+    .None
+}
+
+// rel_kind: 0=Child, 1=Parent, 2=Sibling, 3=Depth
+pub fn op_cm_relation(st: SetupApiBState, out: u64, node: u32, flags: u32, rel_kind: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(out, 4u64, true) { return CR_INVALID_POINTER }
+    let _ = guest_wr_u32(out, 0u32)
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if node == 0u32 { return CR_INVALID_DEVNODE }
+    if node == ROOT_DEVINST {
+        if rel_kind == 3u32 {
+            let _ = guest_wr_u32(out, 0u32)
+            return CR_SUCCESS
+        }
+        if rel_kind == 0u32 {
+            let nodes = cm_live_nodes(st)
+            if nodes.is_empty() { return CR_NO_SUCH_DEVNODE }
+            let _ = guest_wr_u32(out, dev_inst(nodes[0u64]))
+            return CR_SUCCESS
+        }
+        return CR_NO_SUCH_DEVNODE
+    }
+    if rel_kind == 2u32 {
+        let nodes = cm_live_nodes(st)
+        for i in 0u64..nodes.len() {
+            if dev_inst(nodes[i]) == node {
+                if i + 1u64 >= nodes.len() { return CR_NO_SUCH_DEVNODE }
+                let _ = guest_wr_u32(out, dev_inst(nodes[i + 1u64]))
+                return CR_SUCCESS
+            }
+        }
+        return CR_INVALID_DEVNODE
+    }
+    if cm_device(st, node).is_none() { return CR_INVALID_DEVNODE }
+    if rel_kind == 1u32 {
+        let _ = guest_wr_u32(out, ROOT_DEVINST)
+        return CR_SUCCESS
+    }
+    if rel_kind == 3u32 {
+        let _ = guest_wr_u32(out, 1u32)
+        return CR_SUCCESS
+    }
+    CR_NO_SUCH_DEVNODE
+}
+
+pub fn op_cm_get_devnode_status(
+    st: SetupApiBState,
+    status_va: u64,
+    problem_va: u64,
+    node: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(status_va, 4u64, true) || !accessible(problem_va, 4u64, true) {
+        return CR_INVALID_POINTER
+    }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let entry = cm_device(st, node)
+    if entry.is_none() && node != ROOT_DEVINST { return CR_INVALID_DEVNODE }
+    let (bits, code) = cm_node_status(st, entry)
+    let _ = guest_wr_u32(status_va, bits)
+    let _ = guest_wr_u32(problem_va, code)
+    CR_SUCCESS
+}
+
+pub fn cm_locate_by_str(st: SetupApiBState, id: str, flags: u32) -> Result<u32, u32> needs {
+    SetupApiBHost,
+} {
+    if (flags & not32(1u32)) != 0u32 { return .Err(CR_INVALID_FLAG) }
+    if id.is_empty() || ascii_eq_ignore_case(id, ROOT_ID) { return .Ok(ROOT_DEVINST) }
+    if !id.contains("\\") { return .Err(CR_INVALID_DEVICE_ID) }
+    let .Some(e) = cm_instance_entry(st, id) else { return .Err(CR_NO_SUCH_DEVNODE) }
+    if (flags & 1u32) == 0u32 && e is .Guest { inst, .. } {
+        let .Some(n) = st.local_nodes.get_view(inst) else { return .Err(CR_NO_SUCH_DEVNODE) }
+        if !loc_node_present(n) { return .Err(CR_NO_SUCH_DEVNODE) }
+    }
+    .Ok(dev_inst(e))
+}
+
+pub fn op_cm_locate_devnode(st: SetupApiBState, out: u64, id_va: u64, flags: u32, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(out, 4u64, true) { return CR_INVALID_POINTER }
+    let .Ok(id_opt) = guest_opt_text(id_va, wide) else { return CR_INVALID_POINTER }
+    let _ = guest_wr_u32(out, 0u32)
+    match cm_locate_by_str(st, id_opt ?? "", flags) {
+        .Ok(inst) => {
+            let _ = guest_wr_u32(out, inst)
+            CR_SUCCESS
+        }
+        .Err(cr) => cr
+    }
+}
+
+pub fn op_cm_get_device_id_size(st: SetupApiBState, len_va: u64, node: u32, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(len_va, 4u64, true) { return CR_INVALID_POINTER }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(id) = cm_device_id_str(st, node) else { return CR_INVALID_DEVNODE }
+    let _ = guest_wr_u32(len_va, win32_rt_base.utf16_code_unit_len(id).to_u32())
+    CR_SUCCESS
+}
+
+pub fn op_cm_get_device_id(
+    st: SetupApiBState,
+    node: u32,
+    out: u64,
+    cap: u32,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if out == 0u64 || cap == 0u32 { return CR_INVALID_POINTER }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(id) = cm_device_id_str(st, node) else { return CR_INVALID_DEVNODE }
+    let (raw, units) = encode_text_noz(ascii_upper_str(id), wide)
+    let need = units + (if wide { 0u64 } else { 1u64 })
+    if cap.to_u64() < need { return CR_BUFFER_SMALL }
+    if cap.to_u64() > units {
+        if wide { push_u16_le(mut raw, 0u16) } else { raw.push(0u8) }
+    }
+    cm_copy_text(out, raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Relations (cfgmgr/relations.rs)
+// ---------------------------------------------------------------------------
+
+priv fn rel_pid_for_flag(flag: u32) -> Option<u32> {
+    match flag {
+        0x04u32 => .Some(4u32)
+        0x08u32 => .Some(5u32)
+        0x10u32 => .Some(6u32)
+        0x20u32 => .Some(7u32)
+        0x80u32 => .Some(11u32)
+        _ => .None
+    }
+}
+
+priv fn rel_is_relation(k: DevPropKey) -> bool {
+    k.fmtid == FMTID_RELATIONS && (k.pid == 4u32 || k.pid == 5u32 || k.pid == 6u32 || k.pid == 7u32 || k.pid == 11u32)
+}
+
+priv fn rel_validate(st: SetupApiBState, entry: DevEntryKind, ty: u32, data: [u8]) -> bool needs {
+    SetupApiBHost,
+} {
+    if ty != DEVPROP_TYPE_STRING_LIST { return false }
+    let .Some(list) = decode_utf16le_to_str(data) else { return false }
+    if list.len() < 2u64 || list.byte(list.len() - 1u64) != 0u8 || list.byte(list.len() - 2u64) != 0u8 {
+        return false
+    }
+    let nodes = cm_live_nodes(st)
+    let ids: Set<str> = Set.new()
+    for i in 0u64..nodes.len() { let _ = ids.insert(ascii_lower_str(dev_instance_id(st, nodes[i]))) }
+    if !ids.remove(ascii_lower_str(dev_instance_id(st, entry))) { return false }
+    let body = list[0u64..(list.len() - 2u64)].clone()
+    let parts = body.split("\0")
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || !ids.remove(ascii_lower_str(p)) { return false }
+    }
+    true
+}
+
+priv fn rel_siblings(st: SetupApiBState, entry: DevEntryKind) -> Option<PropVal> needs { SetupApiBHost } {
+    let nodes = cm_live_nodes(st)
+    let me = dev_inst(entry)
+    let present = false
+    for i in 0u64..nodes.len() { if dev_inst(nodes[i]) == me { present = true } }
+    if !present { return .None }
+    let out: Vec<u8> = []
+    for i in 0u64..nodes.len() {
+        if dev_inst(nodes[i]) != me {
+            let w = win32_rt_base.utf8_to_utf16le_z(dev_instance_id(st, nodes[i]))
+            vec_extend(mut out, w.view_of())
+        }
+    }
+    if out.is_empty() { return .None }
+    push_u16_le(mut out, 0u16)
+    .Some(PropVal { ty: DEVPROP_TYPE_STRING_LIST, data: move out })
+}
+
+// ---------------------------------------------------------------------------
+// ID lists & interface lists & enumerators
+// ---------------------------------------------------------------------------
+
+priv fn cm_build_id_list(st: SetupApiBState, filter: Option<str>, flags: u32) -> Result<Vec<str>, u32> needs {
+    SetupApiBHost,
+} {
+    let present_only = (flags & 0x100u32) != 0u32
+    let mode = flags & not32(0x100u32 | 0x1000_0040u32)
+    let items: Vec<str> = []
+    if mode != 0u32 && mode != 1u32 && mode != 2u32 && mode != 0x200u32 {
+        let .Some(pid) = rel_pid_for_flag(mode) else { return .Err(CR_INVALID_FLAG) }
+        let .Some(fname) = filter else { return .Err(CR_NO_SUCH_VALUE) }
+        let .Some(entry) = cm_instance_entry(st, fname) else { return .Err(CR_NO_SUCH_VALUE) }
+        let .Some(pv) = cm_get_prop_value(st, entry, DevPropKey { fmtid: FMTID_RELATIONS, pid }, false) else {
+            return .Err(CR_NO_SUCH_VALUE)
+        }
+        if pv.ty != DEVPROP_TYPE_STRING_LIST { return .Err(CR_INVALID_DATA) }
+        let n = pv.data.len() / 2u64
+        let start: u64 = 0u64
+        for i in 0u64..n {
+            if rd_u16_le(pv.data.view_of(), i * 2u64) == 0u16 {
+                if i == start { break }
+                if decode_utf16le_to_str(pv.data.view_of()[(start * 2u64)..(i * 2u64)]) is .Some(s) {
+                    items.push(move s)
+                } else {
+                    return .Err(CR_INVALID_DATA)
+                }
+                start = i + 1u64
+            }
+        }
+        return .Ok(move items)
+    }
+    let need_hid = false
+    let need_pci = false
+    let need_root = false
+    let svc_filter: Option<str> = .None
+    let cls_filter: Option<port_bytes.Guid> = .None
+    let bus_filter: Option<str> = .None
+    if mode == 0u32 {
+        need_hid = true
+        need_pci = true
+        need_root = true
+    } else if mode == 1u32 {
+        let .Some(bus) = filter else { return .Err(CR_INVALID_POINTER) }
+        if bus.is_empty() { return .Err(CR_NO_SUCH_VALUE) }
+        need_hid = ascii_eq_ignore_case(bus, "HID")
+        need_pci = ascii_eq_ignore_case(bus, "PCI")
+        need_root = ascii_eq_ignore_case(bus, "HTREE")
+        bus_filter = .Some(bus.clone())
+    } else if mode == 0x200u32 {
+        let .Some(nm) = filter else { return .Err(CR_INVALID_POINTER) }
+        let .Some(g) = parse_braced_guid(nm) else { return .Err(CR_INVALID_DATA) }
+        need_hid = g == GUID_HIDCLASS
+        need_pci = g == GUID_DEVCLASS_DISPLAY
+        cls_filter = .Some(g)
+    } else {
+        let .Some(nm) = filter else { return .Err(CR_INVALID_POINTER) }
+        need_hid = true
+        need_pci = true
+        if nm.is_empty() { need_root = true } else { svc_filter = .Some(nm.clone()) }
+    }
+    if need_root { items.push(ROOT_ID.clone()) }
+    let all = cm_snapshot(need_hid, need_pci)
+    let guests = loc_entries(st, false, !present_only)
+    for i in 0u64..guests.len() {
+        let .Some(ge) = guests.get_view(i) else { break }
+        let ok = if mode == 1u32 {
+            match bus_filter { .Some(b) => ascii_starts_with_ic(dev_instance_id(st, ge), "${b}\\"), .None => false }
+        } else if mode == 0x200u32 {
+            match cls_filter { .Some(g) => dev_class_guid(st, ge) == g, .None => false }
+        } else { true }
+        if ok { all.push(dev_clone(ge)) }
+    }
+    for i in 0u64..all.len() {
+        let .Some(e) = all.get_view(i) else { break }
+        if svc_filter is .Some(sn) {
+            let .Some(pv) = cm_registry_value(st, e, 4u32, true) else { continue }
+            if pv.ty != REG_SZ || pv.data.is_empty() || pv.data[pv.data.len() - 1u64] != 0u8 { continue }
+            let .Ok(sv) = (try std.text.from_utf8_slice(pv.data.view_of()[0u64..(pv.data.len() - 1u64)])) else { continue }
+            if !ascii_eq_ignore_case(sv, sn) { continue }
+        }
+        items.push(dev_instance_id(st, e))
+    }
+    .Ok(move items)
+}
+
+priv fn cm_build_iface_list(
+    st: SetupApiBState,
+    cls: port_bytes.Guid,
+    id_opt: Option<str>,
+    flags: u32,
+) -> Result<Vec<str>, u32> needs { SetupApiBHost } {
+    if (flags & not32(1u32)) != 0u32 { return .Err(CR_INVALID_FLAG) }
+    let id_f: Option<str> = match id_opt {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) }
+        .None => .None
+    }
+    if id_f is .Some(s) {
+        let parts = s.split("\\")
+        if parts.len() != 3u64 || parts[0u64].is_empty() || parts[1u64].is_empty() || parts[2u64].is_empty() {
+            return .Err(CR_INVALID_DEVNODE)
+        }
+    }
+    let all = cm_snapshot(cls == GUID_DEVINTERFACE_HID, cls == GUID_DEVINTERFACE_DISPLAY_ADAPTER)
+    let guests = loc_entries(st, true, (flags & 1u32) != 0u32)
+    for i in 0u64..guests.len() { all.push(dev_clone(guests[i])) }
+    let out: Vec<str> = []
+    for i in 0u64..all.len() {
+        let .Some(e) = all.get_view(i) else { break }
+        if dev_iface_guid(st, e) != .Some(cls) { continue }
+        if id_f is .Some(want) && !ascii_eq_ignore_case(want, dev_instance_id(st, e)) { continue }
+        let .Some(p) = dev_iface_path(e) else { return .Err(CR_NO_SUCH_DEVICE_INTERFACE) }
+        out.push(move p)
+    }
+    .Ok(move out)
+}
+
+priv fn cm_encode_multisz(items: [str], wide: bool) -> (Vec<u8>, u64) {
+    let raw: Vec<u8> = []
+    let units: u64 = 0u64
+    for i in 0u64..items.len() {
+        let (b, u) = encode_text_z(items[i], wide)
+        vec_extend(mut raw, b.view_of())
+        units += u
+    }
+    if wide { push_u16_le(mut raw, 0u16) } else { raw.push(0u8) }
+    units += 1u64
+    (move raw, units)
+}
+
+priv fn op_cm_list_size(
+    st: SetupApiBState,
+    count_va: u64,
+    filter_va: u64,
+    flags: u32,
+    is_iface: bool,
+    class_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let cls_opt: Option<port_bytes.Guid> = if is_iface {
+        let .Some(g) = guest_rd_guid(class_va) else { return CR_FAILURE }
+        .Some(g)
+    } else { .None }
+    if !accessible(count_va, 4u64, true) { return CR_INVALID_POINTER }
+    let .Ok(f_opt) = guest_opt_text(filter_va, wide) else { return CR_INVALID_POINTER }
+    let res = match cls_opt {
+        .Some(g) => cm_build_iface_list(st, g, f_opt, flags)
+        .None => cm_build_id_list(st, f_opt, flags)
+    }
+    match res {
+        .Ok(items) => {
+            let (_, units) = cm_encode_multisz(items.view_of(), wide)
+            let _ = guest_wr_u32(count_va, units.to_u32())
+            CR_SUCCESS
+        }
+        .Err(cr) => {
+            let _ = guest_wr_u32(count_va, 0u32)
+            cr
+        }
+    }
+}
+
+priv fn op_cm_list_data(
+    st: SetupApiBState,
+    filter_va: u64,
+    out: u64,
+    cap: u32,
+    flags: u32,
+    is_iface: bool,
+    class_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let cls_opt: Option<port_bytes.Guid> = if is_iface {
+        let .Some(g) = guest_rd_guid(class_va) else { return CR_FAILURE }
+        .Some(g)
+    } else { .None }
+    if out == 0u64 || (cap == 0u32 && cls_opt.is_none()) { return CR_INVALID_POINTER }
+    if cap == 0u32 { return CR_BUFFER_SMALL }
+    let .Ok(f_opt) = guest_opt_text(filter_va, wide) else { return CR_INVALID_POINTER }
+    let res = match cls_opt {
+        .Some(g) => cm_build_iface_list(st, g, f_opt, flags)
+        .None => cm_build_id_list(st, f_opt, flags)
+    }
+    let items = match res {
+        .Ok(v) => move v
+        .Err(cr) => return cr
+    }
+    let (raw, units) = cm_encode_multisz(items.view_of(), wide)
+    let u_sz: u64 = if wide { 2u64 } else { 1u64 }
+    let chk_len = if cap.to_u64() < units { u_sz } else { raw.len() }
+    if !accessible(out, chk_len, true) { return CR_INVALID_POINTER }
+    if cap.to_u64() < units {
+        if wide { let _ = guest_wr_u16(out, 0u16) } else { let _ = guest_wr_u8(out, 0u8) }
+        return CR_BUFFER_SMALL
+    }
+    let _ = guest_write_exact(out, raw.view_of())
+    CR_SUCCESS
+}
+
+pub fn op_cm_enumerate_enumerators(
+    st: SetupApiBState,
+    index: u32,
+    out: u64,
+    len_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if out == 0u64 || !accessible(len_va, 4u64, true) { return CR_INVALID_POINTER }
+    let cap = (guest_rd_u32(len_va) ?? 0u32).to_u64()
+    if cap == 0u64 { return CR_INVALID_DATA }
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let buses: Vec<str> = ["HID", "HTREE", "PCI"]
+    let guests = loc_entries(st, false, true)
+    let has_root = false
+    let has_swd = false
+    for i in 0u64..guests.len() {
+        let id = dev_instance_id(st, guests[i])
+        if id.starts_with("ROOT\\") { has_root = true }
+        if id.starts_with("SWD\\") { has_swd = true }
+    }
+    if has_root { buses.push("ROOT") }
+    if has_swd { buses.push("SWD") }
+    if index.to_u64() >= buses.len() { return CR_NO_SUCH_VALUE }
+    let (raw, units) = encode_text_z(buses[index.to_u64()], wide)
+    let _ = guest_wr_u32(len_va, units.to_u32())
+    if cap < units { return CR_BUFFER_SMALL }
+    cm_copy_text(out, raw.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Built-in & unified device properties
+// ---------------------------------------------------------------------------
+
+priv fn cm_builtin_legacy_strings(st: SetupApiBState, e: DevEntryKind, prop: u32) -> Option<(u32, Vec<str>)> {
+    match e {
+        .Root => .None
+        .Guest { inst, .. } => match st.local_nodes.get_view(inst) {
+            .Some(n) => loc_node_property_no_reg(n, prop)
+            .None => .None
+        }
+        .Hid { dev, .. } => {
+            if prop == 0u32 {
+                let d = if dev.product.is_empty() { "HID-compliant game controller" } else { dev.product.clone() }
+                return .Some((REG_SZ, [move d]))
+            }
+            if prop == 1u32 {
+                let vid = fmt_hex_u32_min4(dev.vendor_id.to_u32())
+                let pid = fmt_hex_u32_min4(dev.product_id.to_u32())
+                let ver = fmt_hex_u32_min4(dev.version.to_u32())
+                let bus = if dev.bluetooth {
+                    "HID\\{00001124-0000-1000-8000-00805f9b34fb}_VID&0002${vid}_PID&${pid}"
+                } else {
+                    "HID\\VID_${vid}&PID_${pid}"
+                }
+                let up = "HID_DEVICE_UP:${fmt_hex_u32_min4(dev.usage_page.to_u32())}_U:${fmt_hex_u32_min4(dev.usage.to_u32())}"
+                return .Some((REG_MULTI_SZ, ["${bus}&REV_${ver}", move bus, "HID_DEVICE_SYSTEM_GAME", move up, "HID_DEVICE"]))
+            }
+            if prop == 7u32 { return .Some((REG_SZ, ["HIDClass"])) }
+            if prop == 8u32 { return .Some((REG_SZ, ["{745a17a0-74d3-11d0-b6fe-00a0c90f57da}"])) }
+            if prop == 0x0Bu32 { return .Some((REG_SZ, ["(Standard system devices)"])) }
+            if prop == 0x16u32 { return .Some((REG_SZ, ["HID"])) }
+            if prop == SPDRP_BASE_CONTAINERID {
+                let .Some(g) = dev_container_guid(st, e) else { return .None }
+                return .Some((REG_SZ, [format_braced_guid_lower(g)]))
+            }
+            .None
+        }
+        .Display(d) => {
+            if prop == 0u32 { return .Some((REG_SZ, [d.name.clone()])) }
+            if prop == 1u32 {
+                let vid = fmt_hex_u32_min4(d.vendor_id)
+                let did = fmt_hex_u32_min4(d.device_id)
+                let ven_dev = "PCI\\VEN_${vid}&DEV_${did}"
+                let sub = fmt_hex_u32_min4(d.subsys_id)
+                return .Some((REG_MULTI_SZ, [
+                    d.pci_id.clone(),
+                    "${ven_dev}&SUBSYS_${sub}",
+                    "${ven_dev}&CC_030000",
+                    "${ven_dev}&CC_0300",
+                    move ven_dev,
+                ]))
+            }
+            if prop == 7u32 { return .Some((REG_SZ, ["Display"])) }
+            if prop == 8u32 { return .Some((REG_SZ, [DISPLAY_CLASS_GUID_STR.clone()])) }
+            if prop == 9u32 { return .Some((REG_SZ, [DISPLAY_DRIVER_KEY_STR.clone()])) }
+            if prop == 0x0Bu32 { return .Some((REG_SZ, [d.vendor_name.clone()])) }
+            if prop == 0x0Cu32 { return .Some((REG_SZ, [d.name.clone()])) }
+            if prop == 0x16u32 { return .Some((REG_SZ, ["PCI"])) }
+            if prop == SPDRP_BASE_CONTAINERID {
+                return .Some((REG_SZ, [format_braced_guid_lower(GUID_INTERNAL_CONTAINER)]))
+            }
+            .None
+        }
+    }
+}
+
+priv fn cm_registry_value(st: SetupApiBState, e: DevEntryKind, prop: u32, ansi: bool) -> Option<PropVal> needs {
+    SetupApiBHost,
+} {
+    if prop_legacy_value(st, e, prop, ansi) is .Some(v) { return .Some(move v) }
+    let pair: (u32, Vec<str>) = match cm_builtin_legacy_strings(st, e, prop) {
+        .Some(v) => move v
+        .None => {
+            if prop == 7u32 && e is .Guest { inst, .. } {
+                let .Some(n) = st.local_nodes.get_view(inst) else { return .None }
+                let .Some(cn) = reg_class_text(n.class_guid, KEY_CLASS_NAME) else { return .None }
+                let v: Vec<str> = [move cn]
+                (REG_SZ, move v)
+            } else {
+                return .None
+            }
+        }
+    }
+    let (kind, items) = move pair
+    let wide = !ansi
+    if kind == REG_MULTI_SZ {
+        let (raw, _) = cm_encode_multisz(items.view_of(), wide)
+        .Some(PropVal { ty: kind, data: move raw })
+    } else {
+        let s = if items.is_empty() { "" } else { items[0u64].clone() }
+        let (raw, _) = encode_text_z(s, wide)
+        .Some(PropVal { ty: kind, data: move raw })
+    }
+}
+
+priv fn cm_device_ids(st: SetupApiBState, e: DevEntryKind, compatible: bool) -> Vec<str> needs {
+    SetupApiBHost,
+} {
+    let prop = if compatible { 2u32 } else { 1u32 }
+    let .Some(pv) = cm_registry_value(st, e, prop, true) else { return [] }
+    if pv.ty != REG_MULTI_SZ { return [] }
+    let .Ok(txt) = (try std.text.from_utf8_slice(pv.data.view_of())) else { return [] }
+    let parts = txt.split("\0")
+    let out: Vec<str> = []
+    for i in 0u64..parts.len() {
+        if !parts[i].is_empty() { out.push(parts[i].clone()) }
+    }
+    move out
+}
+
+priv fn cm_node_property(st: SetupApiBState, is_root: bool, e: Option<DevEntryKind>, k: DevPropKey) -> Option<PropVal> needs {
+    SetupApiBHost,
+} {
+    let (bits, prob) = cm_node_status(st, e)
+    if k == KEY_DEVNODE_STATUS {
+        let b: Vec<u8> = []
+        push_u32_le(mut b, bits)
+        return .Some(PropVal { ty: DEVPROP_TYPE_UINT32, data: move b })
+    }
+    if k == KEY_PROBLEM_CODE {
+        let b: Vec<u8> = []
+        push_u32_le(mut b, prob)
+        return .Some(PropVal { ty: DEVPROP_TYPE_UINT32, data: move b })
+    }
+    if k == KEY_IS_PRESENT {
+        return .Some(PropVal { ty: DEVPROP_TYPE_BOOLEAN, data: [if prob == 0x2Du32 { 0u8 } else { 0xFFu8 }] })
+    }
+    if k == KEY_HAS_PROBLEM {
+        return .Some(PropVal { ty: DEVPROP_TYPE_BOOLEAN, data: [if prob != 0u32 { 0xFFu8 } else { 0u8 }] })
+    }
+    if k == KEY_PARENT && !is_root {
+        return .Some(PropVal { ty: DEVPROP_TYPE_STRING, data: win32_rt_base.utf8_to_utf16le_z(ROOT_ID) })
+    }
+    if k == KEY_CHILDREN && is_root {
+        let nodes = cm_live_nodes(st)
+        let ids: Vec<str> = Vec.with_capacity(nodes.len())
+        for i in 0u64..nodes.len() { ids.push(dev_instance_id(st, nodes[i])) }
+        let (raw, _) = cm_encode_multisz(ids.view_of(), true)
+        return .Some(PropVal { ty: DEVPROP_TYPE_STRING_LIST, data: move raw })
+    }
+    .None
+}
+
+priv fn cm_builtin_prop_value(st: SetupApiBState, e: DevEntryKind, k: DevPropKey, is_iface: bool) -> Option<PropVal> needs {
+    SetupApiBHost,
+} {
+    if k == KEY_INSTANCE_ID {
+        return .Some(PropVal { ty: DEVPROP_TYPE_STRING, data: win32_rt_base.utf8_to_utf16le_z(dev_instance_id(st, e)) })
+    }
+    if e is .Root { return cm_node_property(st, true, .None, k) }
+    if k == KEY_CONTAINER_ID {
+        let .Some(g) = dev_container_guid(st, e) else { return .None }
+        let b: Vec<u8> = []
+        vec_extend(mut b, g.to_le_bytes())
+        return .Some(PropVal { ty: DEVPROP_TYPE_GUID, data: move b })
+    }
+    if is_iface {
+        if k == KEY_IFACE_ENABLED {
+            return .Some(PropVal { ty: DEVPROP_TYPE_BOOLEAN, data: [if dev_iface_active(st, e) { 0xFFu8 } else { 0u8 }] })
+        }
+        if k == KEY_IFACE_CLASS {
+            let .Some(g) = dev_iface_guid(st, e) else { return .None }
+            let b: Vec<u8> = []
+            vec_extend(mut b, g.to_le_bytes())
+            return .Some(PropVal { ty: DEVPROP_TYPE_GUID, data: move b })
+        }
+        if k == KEY_NAME {
+            return prop_target_get(st, .Interface(dev_clone(e)), KEY_IFACE_NAME)
+        }
+        return .None
+    }
+    if k == KEY_NAME {
+        let pv = match cm_registry_value(st, e, 0x0Cu32, false) {
+            .Some(v) => move v
+            .None => match cm_registry_value(st, e, 0u32, false) {
+                .Some(v) => move v
+                .None => return .None
+            }
+        }
+        return .Some(PropVal { ty: DEVPROP_TYPE_STRING, data: move pv.data })
+    }
+    if k == KEY_DEVNODE_STATUS || k == KEY_PROBLEM_CODE || k == KEY_IS_PRESENT || k == KEY_HAS_PROBLEM || k == KEY_PARENT {
+        return cm_node_property(st, false, .Some(dev_clone(e)), k)
+    }
+    if k == KEY_SIBLINGS { return rel_siblings(st, e) }
+    if k == KEY_GPU_LUID && e is .Display(d) {
+        if d.adapter_luid == 0u64 { return .None }
+        let b: Vec<u8> = []
+        push_u64_le(mut b, d.adapter_luid)
+        return .Some(PropVal { ty: DEVPROP_TYPE_UINT64, data: move b })
+    }
+    if k.fmtid == FMTID_DEVICE_DRIVER { return prop_driver_value(st, e, k.pid) }
+    if k.fmtid == FMTID_DEVICE && k.pid == 10u32 {
+        let b: Vec<u8> = []
+        vec_extend(mut b, dev_class_guid(st, e).to_le_bytes())
+        return .Some(PropVal { ty: DEVPROP_TYPE_GUID, data: move b })
+    }
+    if k.fmtid == FMTID_DEVICE && k.pid == 38u32 {
+        let .Some(g) = dev_container_guid(st, e) else { return .None }
+        let b: Vec<u8> = []
+        vec_extend(mut b, g.to_le_bytes())
+        return .Some(PropVal { ty: DEVPROP_TYPE_GUID, data: move b })
+    }
+    if k.fmtid == FMTID_DEVICE && k.pid >= 2u32 && k.pid <= 38u32 {
+        let .Some(pv) = cm_registry_value(st, e, k.pid - 2u32, false) else { return .None }
+        let dt = if pv.ty == REG_MULTI_SZ { DEVPROP_TYPE_STRING_LIST }
+            else if pv.ty == REG_DWORD { DEVPROP_TYPE_UINT32 }
+            else if pv.ty == REG_SZ { DEVPROP_TYPE_STRING }
+            else { return .None }
+        return .Some(PropVal { ty: dt, data: move pv.data })
+    }
+    .None
+}
+
+priv fn cm_get_prop_value(st: SetupApiBState, e: DevEntryKind, k: DevPropKey, is_iface: bool) -> Option<PropVal> needs {
+    SetupApiBHost,
+} {
+    match cm_builtin_prop_value(st, e, k, is_iface) {
+        .Some(v) => .Some(move v)
+        .None => {
+            let tgt = if is_iface { PropTarget.Interface(dev_clone(e)) } else { PropTarget.Device(dev_clone(e)) }
+            prop_target_get(st, tgt, k)
+        }
+    }
+}
+
+priv fn cm_root_keys() -> Vec<DevPropKey> {
+    [KEY_INSTANCE_ID, KEY_DEVNODE_STATUS, KEY_PROBLEM_CODE, KEY_IS_PRESENT, KEY_HAS_PROBLEM, KEY_CHILDREN]
+}
+
+priv fn cm_get_prop_keys(st: SetupApiBState, e: DevEntryKind, is_iface: bool) -> Vec<DevPropKey> needs {
+    SetupApiBHost,
+} {
+    let out: Vec<DevPropKey> = []
+    if e is .Root {
+        out = cm_root_keys()
+    } else if is_iface {
+        out.push(KEY_IFACE_ENABLED)
+        out.push(KEY_INSTANCE_ID)
+        out.push(KEY_IFACE_CLASS)
+        if dev_container_guid(st, e).is_some() { out.push(KEY_CONTAINER_ID) }
+        if cm_builtin_prop_value(st, e, KEY_NAME, true).is_some() { out.push(KEY_NAME) }
+    } else {
+        for pid in 2u32..39u32 {
+            let k = DevPropKey { fmtid: FMTID_DEVICE, pid }
+            if cm_builtin_prop_value(st, e, k, false).is_some() { out.push(k) }
+        }
+        for pid in 2u32..10u32 {
+            let k = DevPropKey { fmtid: FMTID_DEVICE_DRIVER, pid }
+            if cm_builtin_prop_value(st, e, k, false).is_some() { out.push(k) }
+        }
+        let extras: [DevPropKey; 10] = [
+            KEY_INSTANCE_ID, KEY_CONTAINER_ID, KEY_NAME, KEY_GPU_LUID,
+            KEY_DEVNODE_STATUS, KEY_PROBLEM_CODE, KEY_IS_PRESENT, KEY_HAS_PROBLEM,
+            KEY_PARENT, KEY_SIBLINGS,
+        ]
+        for i in 0u64..10u64 {
+            if cm_builtin_prop_value(st, e, extras[i], false).is_some() { out.push(extras[i]) }
+        }
+    }
+    let tgt = if is_iface { PropTarget.Interface(dev_clone(e)) } else { PropTarget.Device(dev_clone(e)) }
+    prop_target_extend_keys(st, tgt, mut out)
+    move out
+}
+
+priv fn cm_write_keys(out: u64, cap: u32, count_va: u64, ks: [DevPropKey]) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if (count_va != 0u64 && !accessible(count_va, 4u64, true))
+        || (out != 0u64 && cap.to_u64() >= ks.len() && !accessible(out, ks.len() * 20u64, true))
+    {
+        return CR_INVALID_POINTER
+    }
+    if count_va != 0u64 { let _ = guest_wr_u32(count_va, ks.len().to_u32()) }
+    if out == 0u64 || cap.to_u64() < ks.len() { return CR_BUFFER_SMALL }
+    for i in 0u64..ks.len() {
+        let _ = guest_wr_devpropkey(out + i * 20u64, ks[i])
+    }
+    CR_SUCCESS
+}
+
+priv fn cm_write_value(ty_va: u64, out: u64, cap: u32, size_va: u64, val: Option<PropVal>) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if (ty_va != 0u64 && !accessible(ty_va, 4u64, true))
+        || (size_va != 0u64 && !accessible(size_va, 4u64, true))
+    {
+        return CR_INVALID_POINTER
+    }
+    let .Some(pv) = val else {
+        if size_va != 0u64 { let _ = guest_wr_u32(size_va, 0u32) }
+        return CR_NO_SUCH_VALUE
+    }
+    if out != 0u64 && cap.to_u64() >= pv.data.len() && !accessible(out, pv.data.len(), true) {
+        return CR_INVALID_POINTER
+    }
+    if ty_va != 0u64 { let _ = guest_wr_u32(ty_va, pv.ty) }
+    if size_va != 0u64 { let _ = guest_wr_u32(size_va, pv.data.len().to_u32()) }
+    if out == 0u64 || cap.to_u64() < pv.data.len() { return CR_BUFFER_SMALL }
+    let _ = guest_write_exact(out, pv.data.view_of())
+    CR_SUCCESS
+}
+
+pub fn op_cm_get_devnode_registry_property(
+    st: SetupApiBState,
+    node: u32,
+    prop: u32,
+    ty_va: u64,
+    out: u64,
+    size_va: u64,
+    flags: u32,
+    ansi: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(entry) = cm_device(st, node) else { return CR_INVALID_DEVNODE }
+    if !accessible(size_va, 4u64, true) { return CR_INVALID_POINTER }
+    let cap = guest_rd_u32(size_va) ?? 0u32
+    if out == 0u64 && cap != 0u32 { return CR_INVALID_POINTER }
+    if prop == 0u32 || prop > 0x25u32 { return CR_INVALID_PROPERTY }
+    cm_write_value(ty_va, out, cap, size_va, cm_registry_value(st, entry, prop - 1u32, ansi))
+}
+
+priv fn cm_get_prop_common(
+    st: SetupApiBState,
+    entry: Option<DevEntryKind>,
+    is_iface: bool,
+    key_va: u64,
+    ty_va: u64,
+    out: u64,
+    size_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(k) = guest_rd_devpropkey(key_va) else { return CR_FAILURE }
+    if ty_va == 0u64 || !accessible(size_va, 4u64, true) { return CR_INVALID_POINTER }
+    let cap = guest_rd_u32(size_va) ?? 0u32
+    if out == 0u64 && cap != 0u32 { return CR_INVALID_POINTER }
+    let res: Option<PropVal> = match entry {
+        .Some(e) => cm_get_prop_value(st, e, k, is_iface)
+        .None => {
+            if k == KEY_INSTANCE_ID {
+                .Some(PropVal { ty: DEVPROP_TYPE_STRING, data: win32_rt_base.utf8_to_utf16le_z(ROOT_ID) })
+            } else {
+                cm_node_property(st, true, .None, k)
+            }
+        }
+    }
+    cm_write_value(ty_va, out, cap, size_va, res)
+}
+
+pub fn op_cm_get_devnode_property(
+    st: SetupApiBState,
+    node: u32,
+    key_va: u64,
+    ty_va: u64,
+    out: u64,
+    size_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let e = cm_device(st, node)
+    if e.is_none() && node != ROOT_DEVINST { return CR_INVALID_DEVNODE }
+    cm_get_prop_common(st, e, false, key_va, ty_va, out, size_va, flags)
+}
+
+pub fn op_cm_get_devnode_property_keys(
+    st: SetupApiBState,
+    node: u32,
+    out: u64,
+    count_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if !accessible(count_va, 4u64, true) { return CR_INVALID_POINTER }
+    let cap = guest_rd_u32(count_va) ?? 0u32
+    if out == 0u64 && cap != 0u32 { return CR_INVALID_POINTER }
+    let ks = match cm_device(st, node) {
+        .Some(e) => cm_get_prop_keys(st, e, false)
+        .None => if node == ROOT_DEVINST { cm_root_keys() } else { return CR_INVALID_DEVNODE }
+    }
+    cm_write_keys(out, cap, count_va, ks.view_of())
+}
+
+pub fn op_cm_get_device_interface_property(
+    st: SetupApiBState,
+    path_va: u64,
+    key_va: u64,
+    ty_va: u64,
+    out: u64,
+    size_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Ok(.Some(path)) = guest_opt_text(path_va, true) else { return CR_INVALID_POINTER }
+    if !accessible(size_va, 4u64, true) { return CR_INVALID_POINTER }
+    let .Some(e) = cm_interface_entry(st, path) else {
+        let _ = guest_wr_u32(size_va, 0u32)
+        return CR_NO_SUCH_DEVICE_INTERFACE
+    }
+    cm_get_prop_common(st, .Some(move e), true, key_va, ty_va, out, size_va, flags)
+}
+
+pub fn op_cm_get_device_interface_property_keys(
+    st: SetupApiBState,
+    path_va: u64,
+    out: u64,
+    count_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if !accessible(count_va, 4u64, true) { return CR_INVALID_POINTER }
+    let cap = guest_rd_u32(count_va) ?? 0u32
+    if out == 0u64 && cap != 0u32 { return CR_INVALID_POINTER }
+    let .Ok(.Some(path)) = guest_opt_text(path_va, true) else { return CR_INVALID_POINTER }
+    let .Some(e) = cm_interface_entry(st, path) else {
+        let _ = guest_wr_u32(count_va, 0u32)
+        let valid = path.starts_with("\\\\?\\") && match rfind_byte(path, '#') {
+            .Some(hp) => parse_braced_guid(path[(hp + 1u64)..path.len()].clone()).is_some()
+            .None => false
+        }
+        return if valid { CR_NO_SUCH_DEVICE_INTERFACE } else { CR_INVALID_DATA }
+    }
+    let ks = cm_get_prop_keys(st, e, true)
+    cm_write_keys(out, cap, count_va, ks.view_of())
+}
+
+pub fn op_cm_get_class_property(
+    class_va: u64,
+    key_va: u64,
+    ty_va: u64,
+    out: u64,
+    size_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags > 1u32 { return CR_INVALID_FLAG }
+    let .Some(g) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
+    let .Some(k) = guest_rd_devpropkey(key_va) else { return CR_FAILURE }
+    if ty_va == 0u64 || !accessible(size_va, 4u64, true) { return CR_INVALID_POINTER }
+    let cap = guest_rd_u32(size_va) ?? 0u32
+    if out == 0u64 && cap != 0u32 { return CR_INVALID_POINTER }
+    match reg_class_value(g, k, flags) {
+        .Ok(v) => cm_write_value(ty_va, out, cap, size_va, .Some(move v))
+        .Err(cr) => {
+            let _ = guest_wr_u32(size_va, 0u32)
+            cr
+        }
+    }
+}
+
+pub fn op_cm_get_class_property_keys(
+    class_va: u64,
+    out: u64,
+    count_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags > 1u32 { return CR_INVALID_FLAG }
+    let .Some(g) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
+    if !accessible(count_va, 4u64, true) { return CR_INVALID_POINTER }
+    let cap = guest_rd_u32(count_va) ?? 0u32
+    if out == 0u64 && cap != 0u32 { return CR_INVALID_POINTER }
+    match reg_class_keys(g, flags) {
+        .Ok(ks) => {
+            if ks.is_empty() {
+                let _ = guest_wr_u32(count_va, 0u32)
+                CR_SUCCESS
+            } else {
+                cm_write_keys(out, cap, count_va, ks.view_of())
+            }
+        }
+        .Err(cr) => {
+            let _ = guest_wr_u32(count_va, 0u32)
+            cr
+        }
+    }
+}
+
+pub fn op_setup_di_get_property_keys(
+    st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    out: u64,
+    cap: u32,
+    count_va: u64,
+    flags: u32,
+    is_iface: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return cm_setup_error(ERROR_INVALID_FLAGS) }
+    if out == 0u64 && cap != 0u32 { return cm_setup_error(ERROR_INVALID_USER_BUFFER) }
+    let e = match dev_lookup_entry(st, set_h, data, is_iface) {
+        .Ok(v) => move v
+        .Err(err) => return cm_setup_error(err)
+    }
+    let ks = cm_get_prop_keys(st, e, is_iface)
+    cm_setup_result(cm_write_keys(out, cap, count_va, ks.view_of()))
+}
+
+priv fn cm_write_class_list(name: Option<str>, flags: u32, out: u64, cap: u32, count_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let classes = match name {
+        .Some(nm) => reg_setup_classes_by_name(nm)
+        .None => reg_setup_classes_visible(flags)
+    }
+    let list = match classes {
+        .Ok(v) => move v
+        .Err(cr) => return cm_setup_result(cr)
+    }
+    let take = if list.len() < cap.to_u64() { list.len() } else { cap.to_u64() }
+    if (count_va != 0u64 && !accessible(count_va, 4u64, true)) || !accessible(out, take * 16u64, true) {
+        return cm_setup_error(ERROR_INVALID_PARAMETER)
+    }
+    if count_va != 0u64 { let _ = guest_wr_u32(count_va, list.len().to_u32()) }
+    for i in 0u64..take {
+        let _ = guest_wr_guid(out + i * 16u64, list[i])
+    }
+    if cap.to_u64() < list.len() { return cm_setup_error(ERROR_INSUFFICIENT_BUFFER) }
+    cm_setup_result(CR_SUCCESS)
+}
+
+pub fn op_setup_di_build_class_info_list(flags: u32, out: u64, cap: u32, count_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if (flags & not32(3u32)) != 0u32 { return cm_setup_error(ERROR_INVALID_FLAGS) }
+    if out == 0u64 && cap != 0u32 { return cm_setup_error(ERROR_INVALID_USER_BUFFER) }
+    cm_write_class_list(.None, flags, out, cap, count_va)
+}
+
+pub fn op_setup_di_class_guids_from_name_ex(
+    name_va: u64,
+    out: u64,
+    cap: u32,
+    req_va: u64,
+    machine: u64,
+    reserved: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !cm_local_setup(machine, reserved) { return WIN32_FALSE }
+    let .Ok(.Some(nm)) = guest_opt_text(name_va, wide) else {
+        return cm_setup_error(ERROR_INVALID_PARAMETER)
+    }
+    if req_va == 0u64 || (cap != 0u32 && out == 0u64) {
+        return cm_setup_error(ERROR_INVALID_PARAMETER)
+    }
+    cm_write_class_list(.Some(move nm), 0u32, out, cap, req_va)
+}
+
+pub fn op_setup_di_class_name_from_guid_ex(
+    class_va: u64,
+    out: u64,
+    cap: u32,
+    req_va: u64,
+    machine: u64,
+    reserved: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !cm_local_setup(machine, reserved) { return WIN32_FALSE }
+    let .Some(g) = guest_rd_guid(class_va) else { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    let .Some(nm) = reg_class_text(g, KEY_CLASS_NAME) else { return cm_setup_error(ERROR_FILE_NOT_FOUND) }
+    dev_finish(dev_write_text(nm, out, cap, req_va, wide))
+}
+
+pub fn op_setup_di_get_class_description(
+    class_va: u64,
+    out: u64,
+    cap: u32,
+    req_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(g) = guest_rd_guid(class_va) else { return cm_setup_error(ERROR_INVALID_PARAMETER) }
+    let .Some(desc) = reg_class_text(g, KEY_CLASS_DESC) else { return cm_setup_error(ERROR_INVALID_CLASS) }
+    dev_finish(dev_write_text(desc, out, cap, req_va, wide))
+}

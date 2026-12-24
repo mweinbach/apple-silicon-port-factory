@@ -1,0 +1,1037 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/ (slice 0x10 owned modules).
+// Adapted from Wine 12.0-rc2 dlls/setupapi/setupapi.spec and
+// dlls/cfgmgr32/cfgmgr32.spec (Copyright 2000 Andreas Mohr, 2005 Mike McCormack,
+// 2010 Maarten Lankhorst for CodeWeavers, 2023 Mohamad Al-Jaf, and
+// 2025 Vibhav Pant).
+
+/// Export catalog (396 `.FnPtr` on `setupapi.dll`, 0 `.DataPtr`, 0 `.Forward`),
+/// `DllRegistry` registration preserving existing concrete bindings, VA/token
+/// helpers, and range-split Win64 ABI dispatch (`<= 100` arms per `match`).
+namespace win32_setupapi_b
+
+/// Exact sorted names of all 396 `setupapi.dll` exports owned by slot `0x10`.
+pub const EXPORT_NAMES: [str; 396] = [
+    "AcquireSCMLock"
+    "AddTagToGroupOrderListEntry"
+    "AssertFail"
+    "CMP_WaitNoPendingInstallEvents"
+    "CM_Add_Empty_Log_Conf"
+    "CM_Add_Empty_Log_Conf_Ex"
+    "CM_Add_IDA"
+    "CM_Add_IDW"
+    "CM_Add_ID_ExA"
+    "CM_Add_ID_ExW"
+    "CM_Add_Range"
+    "CM_Add_Res_Des"
+    "CM_Add_Res_Des_Ex"
+    "CM_Connect_MachineA"
+    "CM_Connect_MachineW"
+    "CM_Create_DevNodeA"
+    "CM_Create_DevNodeW"
+    "CM_Create_DevNode_ExA"
+    "CM_Create_DevNode_ExW"
+    "CM_Create_Range_List"
+    "CM_Delete_Class_Key"
+    "CM_Delete_Class_Key_Ex"
+    "CM_Delete_DevNode_Key"
+    "CM_Delete_DevNode_Key_Ex"
+    "CM_Delete_Device_Interface_KeyA"
+    "CM_Delete_Device_Interface_KeyW"
+    "CM_Delete_Device_Interface_Key_ExA"
+    "CM_Delete_Device_Interface_Key_ExW"
+    "CM_Delete_Range"
+    "CM_Detect_Resource_Conflict"
+    "CM_Detect_Resource_Conflict_Ex"
+    "CM_Disable_DevNode"
+    "CM_Disable_DevNode_Ex"
+    "CM_Disconnect_Machine"
+    "CM_Dup_Range_List"
+    "CM_Enable_DevNode"
+    "CM_Enable_DevNode_Ex"
+    "CM_Enumerate_Classes"
+    "CM_Enumerate_Classes_Ex"
+    "CM_Enumerate_EnumeratorsA"
+    "CM_Enumerate_EnumeratorsW"
+    "CM_Enumerate_Enumerators_ExA"
+    "CM_Enumerate_Enumerators_ExW"
+    "CM_Find_Range"
+    "CM_First_Range"
+    "CM_Free_Log_Conf"
+    "CM_Free_Log_Conf_Ex"
+    "CM_Free_Log_Conf_Handle"
+    "CM_Free_Range_List"
+    "CM_Free_Res_Des"
+    "CM_Free_Res_Des_Ex"
+    "CM_Free_Res_Des_Handle"
+    "CM_Free_Resource_Conflict_Handle"
+    "CM_Get_Child_Ex"
+    "CM_Get_Class_Key_NameA"
+    "CM_Get_Class_Key_NameW"
+    "CM_Get_Class_Key_Name_ExA"
+    "CM_Get_Class_Key_Name_ExW"
+    "CM_Get_Class_NameA"
+    "CM_Get_Class_NameW"
+    "CM_Get_Class_Name_ExA"
+    "CM_Get_Class_Name_ExW"
+    "CM_Get_Class_PropertyW"
+    "CM_Get_Class_Property_ExW"
+    "CM_Get_Class_Property_Keys"
+    "CM_Get_Class_Property_Keys_Ex"
+    "CM_Get_Class_Registry_PropertyA"
+    "CM_Get_Class_Registry_PropertyW"
+    "CM_Get_Depth"
+    "CM_Get_Depth_Ex"
+    "CM_Get_DevNode_Custom_PropertyA"
+    "CM_Get_DevNode_Custom_PropertyW"
+    "CM_Get_DevNode_Custom_Property_ExA"
+    "CM_Get_DevNode_Custom_Property_ExW"
+    "CM_Get_DevNode_Property_ExW"
+    "CM_Get_DevNode_Property_Keys"
+    "CM_Get_DevNode_Property_Keys_Ex"
+    "CM_Get_DevNode_Registry_PropertyA"
+    "CM_Get_DevNode_Registry_PropertyW"
+    "CM_Get_DevNode_Registry_Property_ExA"
+    "CM_Get_DevNode_Registry_Property_ExW"
+    "CM_Get_DevNode_Status"
+    "CM_Get_DevNode_Status_Ex"
+    "CM_Get_Device_ID_ExA"
+    "CM_Get_Device_ID_ExW"
+    "CM_Get_Device_ID_ListA"
+    "CM_Get_Device_ID_ListW"
+    "CM_Get_Device_ID_List_ExA"
+    "CM_Get_Device_ID_List_ExW"
+    "CM_Get_Device_ID_List_SizeA"
+    "CM_Get_Device_ID_List_SizeW"
+    "CM_Get_Device_ID_List_Size_ExA"
+    "CM_Get_Device_ID_List_Size_ExW"
+    "CM_Get_Device_ID_Size_Ex"
+    "CM_Get_Device_Interface_AliasA"
+    "CM_Get_Device_Interface_AliasW"
+    "CM_Get_Device_Interface_Alias_ExA"
+    "CM_Get_Device_Interface_Alias_ExW"
+    "CM_Get_Device_Interface_List_ExA"
+    "CM_Get_Device_Interface_List_ExW"
+    "CM_Get_Device_Interface_List_Size_ExA"
+    "CM_Get_Device_Interface_List_Size_ExW"
+    "CM_Get_Device_Interface_PropertyW"
+    "CM_Get_Device_Interface_Property_ExW"
+    "CM_Get_Device_Interface_Property_KeysW"
+    "CM_Get_Device_Interface_Property_Keys_ExW"
+    "CM_Get_First_Log_Conf"
+    "CM_Get_First_Log_Conf_Ex"
+    "CM_Get_Global_State"
+    "CM_Get_Global_State_Ex"
+    "CM_Get_HW_Prof_FlagsA"
+    "CM_Get_HW_Prof_FlagsW"
+    "CM_Get_HW_Prof_Flags_ExA"
+    "CM_Get_HW_Prof_Flags_ExW"
+    "CM_Get_Hardware_Profile_InfoA"
+    "CM_Get_Hardware_Profile_InfoW"
+    "CM_Get_Hardware_Profile_Info_ExA"
+    "CM_Get_Hardware_Profile_Info_ExW"
+    "CM_Get_Log_Conf_Priority"
+    "CM_Get_Log_Conf_Priority_Ex"
+    "CM_Get_Next_Log_Conf"
+    "CM_Get_Next_Log_Conf_Ex"
+    "CM_Get_Next_Res_Des"
+    "CM_Get_Next_Res_Des_Ex"
+    "CM_Get_Parent_Ex"
+    "CM_Get_Res_Des_Data"
+    "CM_Get_Res_Des_Data_Ex"
+    "CM_Get_Res_Des_Data_Size"
+    "CM_Get_Res_Des_Data_Size_Ex"
+    "CM_Get_Resource_Conflict_Count"
+    "CM_Get_Resource_Conflict_DetailsA"
+    "CM_Get_Resource_Conflict_DetailsW"
+    "CM_Get_Sibling_Ex"
+    "CM_Get_Version"
+    "CM_Get_Version_Ex"
+    "CM_Intersect_Range_List"
+    "CM_Invert_Range_List"
+    "CM_Is_Dock_Station_Present"
+    "CM_Is_Dock_Station_Present_Ex"
+    "CM_Is_Version_Available"
+    "CM_Is_Version_Available_Ex"
+    "CM_Locate_DevNode_ExA"
+    "CM_Locate_DevNode_ExW"
+    "CM_MapCrToWin32Err"
+    "CM_Merge_Range_List"
+    "CM_Modify_Res_Des"
+    "CM_Modify_Res_Des_Ex"
+    "CM_Move_DevNode"
+    "CM_Move_DevNode_Ex"
+    "CM_Next_Range"
+    "CM_Open_Class_KeyA"
+    "CM_Open_Class_KeyW"
+    "CM_Open_Class_Key_ExA"
+    "CM_Open_Class_Key_ExW"
+    "CM_Open_DevNode_Key"
+    "CM_Open_DevNode_Key_Ex"
+    "CM_Open_Device_Interface_KeyA"
+    "CM_Open_Device_Interface_KeyW"
+    "CM_Open_Device_Interface_Key_ExA"
+    "CM_Open_Device_Interface_Key_ExW"
+    "CM_Query_And_Remove_SubTreeA"
+    "CM_Query_And_Remove_SubTreeW"
+    "CM_Query_And_Remove_SubTree_ExA"
+    "CM_Query_And_Remove_SubTree_ExW"
+    "CM_Query_Arbitrator_Free_Data"
+    "CM_Query_Arbitrator_Free_Data_Ex"
+    "CM_Query_Arbitrator_Free_Size"
+    "CM_Query_Arbitrator_Free_Size_Ex"
+    "CM_Query_Remove_SubTree"
+    "CM_Query_Remove_SubTree_Ex"
+    "CM_Query_Resource_Conflict_List"
+    "CM_Reenumerate_DevNode"
+    "CM_Reenumerate_DevNode_Ex"
+    "CM_Register_Device_Driver"
+    "CM_Register_Device_Driver_Ex"
+    "CM_Register_Device_InterfaceA"
+    "CM_Register_Device_InterfaceW"
+    "CM_Register_Device_Interface_ExA"
+    "CM_Register_Device_Interface_ExW"
+    "CM_Register_Notification"
+    "CM_Remove_SubTree"
+    "CM_Remove_SubTree_Ex"
+    "CM_Request_Device_EjectA"
+    "CM_Request_Device_EjectW"
+    "CM_Request_Device_Eject_ExA"
+    "CM_Request_Device_Eject_ExW"
+    "CM_Request_Eject_PC"
+    "CM_Request_Eject_PC_Ex"
+    "CM_Set_Class_PropertyW"
+    "CM_Set_Class_Property_ExW"
+    "CM_Set_Class_Registry_PropertyA"
+    "CM_Set_Class_Registry_PropertyW"
+    "CM_Set_DevNode_Problem"
+    "CM_Set_DevNode_Problem_Ex"
+    "CM_Set_DevNode_PropertyW"
+    "CM_Set_DevNode_Property_ExW"
+    "CM_Set_DevNode_Registry_PropertyA"
+    "CM_Set_DevNode_Registry_PropertyW"
+    "CM_Set_DevNode_Registry_Property_ExA"
+    "CM_Set_DevNode_Registry_Property_ExW"
+    "CM_Set_Device_Interface_PropertyW"
+    "CM_Set_Device_Interface_Property_ExW"
+    "CM_Set_HW_Prof"
+    "CM_Set_HW_Prof_Ex"
+    "CM_Set_HW_Prof_FlagsA"
+    "CM_Set_HW_Prof_FlagsW"
+    "CM_Set_HW_Prof_Flags_ExA"
+    "CM_Set_HW_Prof_Flags_ExW"
+    "CM_Setup_DevNode"
+    "CM_Setup_DevNode_Ex"
+    "CM_Test_Range_Available"
+    "CM_Uninstall_DevNode"
+    "CM_Uninstall_DevNode_Ex"
+    "CM_Unregister_Device_InterfaceA"
+    "CM_Unregister_Device_InterfaceW"
+    "CM_Unregister_Device_Interface_ExA"
+    "CM_Unregister_Device_Interface_ExW"
+    "CM_Unregister_Notification"
+    "CaptureAndConvertAnsiArg"
+    "CaptureStringArg"
+    "CenterWindowRelativeToParent"
+    "ConcatenatePaths"
+    "DelayedMove"
+    "DevCloseObjectQuery"
+    "DevCreateObjectQuery"
+    "DevCreateObjectQueryEx"
+    "DevCreateObjectQueryFromId"
+    "DevCreateObjectQueryFromIdEx"
+    "DevCreateObjectQueryFromIds"
+    "DevCreateObjectQueryFromIdsEx"
+    "DevFindProperty"
+    "DevFreeObjectProperties"
+    "DevFreeObjects"
+    "DevGetObjectProperties"
+    "DevGetObjectPropertiesEx"
+    "DevGetObjects"
+    "DevGetObjectsEx"
+    "DoesUserHavePrivilege"
+    "DriverStoreEnumDriverPackageA"
+    "DriverStoreEnumDriverPackageW"
+    "DuplicateString"
+    "EnablePrivilege"
+    "ExtensionPropSheetPageProc"
+    "GetSetFileTimestamp"
+    "GetVersionInfoFromImage"
+    "IsUserAdmin"
+    "MultiByteToUnicode"
+    "MyFree"
+    "MyGetFileTitle"
+    "MyMalloc"
+    "MyRealloc"
+    "QueryMultiSzValueToArray"
+    "RetrieveServiceConfig"
+    "SetArrayToMultiSzValue"
+    "SetupCloseLog"
+    "SetupDecompressOrCopyFileA"
+    "SetupDecompressOrCopyFileW"
+    "SetupDiBuildClassInfoList"
+    "SetupDiBuildClassInfoListExA"
+    "SetupDiBuildClassInfoListExW"
+    "SetupDiClassGuidsFromNameExA"
+    "SetupDiClassGuidsFromNameExW"
+    "SetupDiClassNameFromGuidExA"
+    "SetupDiClassNameFromGuidExW"
+    "SetupDiCreateDevRegKeyA"
+    "SetupDiCreateDevRegKeyW"
+    "SetupDiCreateDeviceInfoA"
+    "SetupDiCreateDeviceInfoList"
+    "SetupDiCreateDeviceInfoListExA"
+    "SetupDiCreateDeviceInfoListExW"
+    "SetupDiCreateDeviceInfoW"
+    "SetupDiCreateDeviceInterfaceA"
+    "SetupDiCreateDeviceInterfaceRegKeyA"
+    "SetupDiCreateDeviceInterfaceRegKeyW"
+    "SetupDiCreateDeviceInterfaceW"
+    "SetupDiDeleteDevRegKey"
+    "SetupDiDeleteDeviceInfo"
+    "SetupDiDeleteDeviceInterfaceData"
+    "SetupDiDeleteDeviceInterfaceRegKey"
+    "SetupDiDeleteDeviceRegKey"
+    "SetupDiDestroyClassImageList"
+    "SetupDiDrawMiniIcon"
+    "SetupDiGetClassBitmapIndex"
+    "SetupDiGetClassDescriptionA"
+    "SetupDiGetClassDescriptionExA"
+    "SetupDiGetClassDescriptionExW"
+    "SetupDiGetClassDescriptionW"
+    "SetupDiGetClassDevPropertySheetsA"
+    "SetupDiGetClassDevPropertySheetsW"
+    "SetupDiGetClassDevsExA"
+    "SetupDiGetClassDevsExW"
+    "SetupDiGetClassImageIndex"
+    "SetupDiGetClassImageList"
+    "SetupDiGetClassImageListExA"
+    "SetupDiGetClassImageListExW"
+    "SetupDiGetClassInstallParamsA"
+    "SetupDiGetClassInstallParamsW"
+    "SetupDiGetClassRegistryPropertyW"
+    "SetupDiGetCustomDevicePropertyA"
+    "SetupDiGetCustomDevicePropertyW"
+    "SetupDiGetDeviceInfoListClass"
+    "SetupDiGetDeviceInfoListDetailA"
+    "SetupDiGetDeviceInfoListDetailW"
+    "SetupDiGetDeviceInstallParamsA"
+    "SetupDiGetDeviceInstallParamsW"
+    "SetupDiGetDeviceInterfaceAlias"
+    "SetupDiGetDeviceInterfacePropertyKeys"
+    "SetupDiGetDevicePropertyKeys"
+    "SetupDiGetHwProfileFriendlyNameA"
+    "SetupDiGetHwProfileFriendlyNameExA"
+    "SetupDiGetHwProfileFriendlyNameExW"
+    "SetupDiGetHwProfileFriendlyNameW"
+    "SetupDiGetHwProfileList"
+    "SetupDiGetHwProfileListExA"
+    "SetupDiGetHwProfileListExW"
+    "SetupDiGetSelectedDevice"
+    "SetupDiGetWizardPage"
+    "SetupDiLoadClassIcon"
+    "SetupDiOpenClassRegKey"
+    "SetupDiOpenClassRegKeyExA"
+    "SetupDiOpenClassRegKeyExW"
+    "SetupDiOpenDeviceInfoA"
+    "SetupDiOpenDeviceInfoW"
+    "SetupDiOpenDeviceInterfaceA"
+    "SetupDiOpenDeviceInterfaceRegKey"
+    "SetupDiOpenDeviceInterfaceW"
+    "SetupDiRegisterDeviceInfo"
+    "SetupDiRemoveDevice"
+    "SetupDiRemoveDeviceInterface"
+    "SetupDiSetClassInstallParamsA"
+    "SetupDiSetClassInstallParamsW"
+    "SetupDiSetDeviceInstallParamsA"
+    "SetupDiSetDeviceInstallParamsW"
+    "SetupDiSetDeviceInterfacePropertyW"
+    "SetupDiSetDevicePropertyW"
+    "SetupDiSetDeviceRegistryPropertyA"
+    "SetupDiSetDeviceRegistryPropertyW"
+    "SetupDiSetSelectedDevice"
+    "SetupGetFileCompressionInfoA"
+    "SetupGetFileCompressionInfoExA"
+    "SetupGetFileCompressionInfoExW"
+    "SetupGetFileCompressionInfoW"
+    "SetupGetNonInteractiveMode"
+    "SetupIterateCabinetA"
+    "SetupIterateCabinetW"
+    "SetupLogErrorA"
+    "SetupLogErrorW"
+    "SetupOpenLog"
+    "SetupSetNonInteractiveMode"
+    "ShouldDeviceBeExcluded"
+    "StringTableAddString"
+    "StringTableAddStringEx"
+    "StringTableDestroy"
+    "StringTableDuplicate"
+    "StringTableEnum"
+    "StringTableGetExtraData"
+    "StringTableInitialize"
+    "StringTableInitializeEx"
+    "StringTableLookUpString"
+    "StringTableLookUpStringEx"
+    "StringTableSetExtraData"
+    "StringTableStringFromId"
+    "StringTableStringFromIdEx"
+    "StringTableTrim"
+    "SwDeviceClose"
+    "SwDeviceCreate"
+    "SwDeviceGetLifetime"
+    "SwDeviceInterfacePropertySet"
+    "SwDeviceInterfaceRegister"
+    "SwDeviceInterfaceSetState"
+    "SwDevicePropertySet"
+    "SwDeviceSetLifetime"
+    "SwMemFree"
+    "UnicodeToMultiByte"
+    "pSetupAddTagToGroupOrderListEntry"
+    "pSetupFree"
+    "pSetupGetGlobalFlags"
+    "pSetupGuidFromString"
+    "pSetupIsGuidNull"
+    "pSetupIsUserAdmin"
+    "pSetupMakeSurePathExists"
+    "pSetupMalloc"
+    "pSetupRealloc"
+    "pSetupSetGlobalFlags"
+    "pSetupStringFromGuid"
+    "pSetupStringTableAddString"
+    "pSetupStringTableAddStringEx"
+    "pSetupStringTableDestroy"
+    "pSetupStringTableDuplicate"
+    "pSetupStringTableEnum"
+    "pSetupStringTableGetExtraData"
+    "pSetupStringTableInitialize"
+    "pSetupStringTableInitializeEx"
+    "pSetupStringTableLookUpString"
+    "pSetupStringTableLookUpStringEx"
+    "pSetupStringTableSetExtraData"
+]
+
+/// Return the exact symbol name for slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(EXPORT_NAMES[idx].clone())
+}
+
+/// Look up the slot `id` (`0..EXPORT_COUNT`) for a symbol name.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    for i in 0u64..EXPORT_COUNT {
+        if EXPORT_NAMES[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for slot `id` (`0..EXPORT_COUNT`).
+pub fn export_token(id: u32) -> Option<u64> {
+    if id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a dispatch VA relative to `(base, stride)` back into its slot ID.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` is a default dispatch token or `PROP_PAGE_CB_VA`.
+pub fn is_dispatch_va(va: u64) -> bool {
+    va == PROP_PAGE_CB_VA || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
+
+priv fn has_direct_non_stub(reg: win32_abi_core.DllRegistry, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(SETUPAPI_DLL, key) { return false }
+    let .Ok(res) = try reg.resolve_detailed(SETUPAPI_DLL, key) else { return false }
+    if res.hops != 0u64 { return true }
+    !(res.target is .WineStub { .. })
+}
+
+/// Register all 396 `.FnPtr` exports on `setupapi.dll` at `(DISPATCH_BASE, DISPATCH_STRIDE)`,
+/// preserving any existing direct non-stub binding (e.g. `win32_setupapi` or `win32_setupapi_core`)
+/// while upgrading `.WineStub` entries.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+/// Validate `(base, stride)` and register all 396 `.FnPtr` exports on `setupapi.dll`.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Ok(span) = (try port_bytes.checked_mul_u64(EXPORT_COUNT - 1u64, stride)) else {
+        fail .AddressOverflow
+    }
+    if (try port_bytes.checked_add_u64(base, span)).is_err() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let name = EXPORT_NAMES[i]
+        if has_direct_non_stub(reg, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            reg.register_export(SETUPAPI_DLL, .Name(name.clone()), .FnPtr(base + i * stride))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}
+
+priv fn dispatch_0_99(
+    mut st: SetupApiBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    match id {
+        0u32 => .Some((op_acquire_scm_lock(a.rcx, a.rdx)).to_u64())
+        1u32 => .Some((op_add_tag_to_group_order_list_entry(a.rcx, low_u32(a.rdx), low_u32(a.r8))).to_u64())
+        2u32 => {
+            op_assert_fail(a.rcx, low_u32(a.rdx), a.r8)
+            .Some(0u64)
+        }
+        3u32 => .Some((op_cmp_wait_no_pending_install_events(low_u32(a.rcx))).to_u64())
+        4u32 => .Some((op_cm_add_empty_log_conf(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9))).to_u64())
+        5u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_add_empty_log_conf(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        6u32 => .Some((op_cm_add_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), false)).to_u64())
+        7u32 => .Some((op_cm_add_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), true)).to_u64())
+        8u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_add_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        9u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_add_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        10u32 => .Some((op_cm_add_range(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        11u32 => .Some((op_cm_add_res_des(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64())
+        12u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_add_res_des(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        13u32 => .Some((op_cm_connect_machine(mut st, a.rcx, a.rdx, false)).to_u64())
+        14u32 => .Some((op_cm_connect_machine(mut st, a.rcx, a.rdx, true)).to_u64())
+        15u32 => .Some((op_cm_create_devnode(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)).to_u64())
+        16u32 => .Some((op_cm_create_devnode(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), true)).to_u64())
+        17u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_create_devnode(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        18u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_create_devnode(mut st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        19u32 => .Some((op_cm_create_range_list(mut st, a.rcx, low_u32(a.rdx))).to_u64())
+        20u32 => .Some((op_cm_delete_class_key(a.rcx, low_u32(a.rdx))).to_u64())
+        21u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_delete_class_key(a.rcx, low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        22u32 => .Some((op_cm_delete_devnode_key(st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8))).to_u64())
+        23u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_delete_devnode_key(st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        24u32 => .Some((op_cm_delete_device_interface_key(st, a.rcx, low_u32(a.rdx), false)).to_u64())
+        25u32 => .Some((op_cm_delete_device_interface_key(st, a.rcx, low_u32(a.rdx), true)).to_u64())
+        26u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_delete_device_interface_key(st, a.rcx, low_u32(a.rdx), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        27u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_delete_device_interface_key(st, a.rcx, low_u32(a.rdx), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        28u32 => .Some((op_cm_delete_range(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        29u32 => .Some((op_cm_detect_resource_conflict(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64())
+        30u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_detect_resource_conflict(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        31u32 => .Some((op_cm_disable_devnode(mut st, low_u32(a.rcx), low_u32(a.rdx))).to_u64())
+        32u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_disable_devnode(mut st, low_u32(a.rcx), low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        33u32 => .Some((op_cm_disconnect_machine(mut st, a.rcx)).to_u64())
+        34u32 => .Some((op_cm_dup_range_list(mut st, a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        35u32 => .Some((op_cm_enable_devnode(mut st, low_u32(a.rcx), low_u32(a.rdx))).to_u64())
+        36u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_enable_devnode(mut st, low_u32(a.rcx), low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        37u32 => .Some((op_cm_enumerate_classes(low_u32(a.rcx), a.rdx, low_u32(a.r8))).to_u64())
+        38u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_enumerate_classes(low_u32(a.rcx), a.rdx, low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        39u32 => .Some((op_cm_enumerate_enumerators(st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), false)).to_u64())
+        40u32 => .Some((op_cm_enumerate_enumerators(st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), true)).to_u64())
+        41u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_enumerate_enumerators(st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        42u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_enumerate_enumerators(st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        43u32 => .Some((op_cm_find_range(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64), low_u32(win64_arg(a, 6u64)))).to_u64())
+        44u32 => .Some((op_cm_first_range(st, a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64)))).to_u64())
+        45u32 => .Some((op_cm_free_log_conf(st, a.rcx, low_u32(a.rdx))).to_u64())
+        46u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_free_log_conf(st, a.rcx, low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        47u32 => .Some((op_cm_free_log_conf_handle(mut st, a.rcx)).to_u64())
+        48u32 => .Some((op_cm_free_range_list(mut st, a.rcx, low_u32(a.rdx))).to_u64())
+        49u32 => .Some((op_cm_free_res_des(st, a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        50u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_free_res_des(st, a.rcx, a.rdx, low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        51u32 => .Some((op_cm_free_res_des_handle(mut st, a.rcx)).to_u64())
+        52u32 => .Some((op_cm_free_resource_conflict_handle(mut st, a.rcx)).to_u64())
+        53u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_relation(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), 0u32)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        54u32 => .Some((op_cm_get_class_key_name(a.rcx, a.rdx, a.r8, low_u32(a.r9), false)).to_u64())
+        55u32 => .Some((op_cm_get_class_key_name(a.rcx, a.rdx, a.r8, low_u32(a.r9), true)).to_u64())
+        56u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_class_key_name(a.rcx, a.rdx, a.r8, low_u32(a.r9), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        57u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_class_key_name(a.rcx, a.rdx, a.r8, low_u32(a.r9), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        58u32 => .Some((op_cm_get_class_name(a.rcx, a.rdx, a.r8, low_u32(a.r9), false)).to_u64())
+        59u32 => .Some((op_cm_get_class_name(a.rcx, a.rdx, a.r8, low_u32(a.r9), true)).to_u64())
+        60u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_class_name(a.rcx, a.rdx, a.r8, low_u32(a.r9), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        61u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_class_name(a.rcx, a.rdx, a.r8, low_u32(a.r9), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        62u32 => .Some((op_cm_get_class_property(a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64())
+        63u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_get_class_property(a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        64u32 => .Some((op_cm_get_class_property_keys(a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        65u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_class_property_keys(a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        66u32 => .Some((op_cm_get_class_registry_property(st, a.rcx, low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), true)).to_u64())
+        67u32 => .Some((op_cm_get_class_registry_property(st, a.rcx, low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), false)).to_u64())
+        68u32 => .Some((op_cm_relation(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), 3u32)).to_u64())
+        69u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_relation(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), 3u32)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        70u32 => .Some((op_cm_get_devnode_custom_property(st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), true)).to_u64())
+        71u32 => .Some((op_cm_get_devnode_custom_property(st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), false)).to_u64())
+        72u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_get_devnode_custom_property(st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        73u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_get_devnode_custom_property(st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        74u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_get_devnode_property(st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        75u32 => .Some((op_cm_get_devnode_property_keys(st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        76u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_devnode_property_keys(st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        77u32 => .Some((op_cm_get_devnode_registry_property(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), true)).to_u64())
+        78u32 => .Some((op_cm_get_devnode_registry_property(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), false)).to_u64())
+        79u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_get_devnode_registry_property(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        80u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_get_devnode_registry_property(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        81u32 => .Some((op_cm_get_devnode_status(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))).to_u64())
+        82u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_devnode_status(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        83u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_device_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        84u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_device_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        85u32 => .Some((op_cm_list_data(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false, 0u64, false)).to_u64())
+        86u32 => .Some((op_cm_list_data(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false, 0u64, true)).to_u64())
+        87u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_list_data(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false, 0u64, false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        88u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_list_data(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), false, 0u64, true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        89u32 => .Some((op_cm_list_size(st, a.rcx, a.rdx, low_u32(a.r8), false, 0u64, false)).to_u64())
+        90u32 => .Some((op_cm_list_size(st, a.rcx, a.rdx, low_u32(a.r8), false, 0u64, true)).to_u64())
+        91u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_list_size(st, a.rcx, a.rdx, low_u32(a.r8), false, 0u64, false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        92u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_list_size(st, a.rcx, a.rdx, low_u32(a.r8), false, 0u64, true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        93u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_get_device_id_size(st, a.rcx, low_u32(a.rdx), low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        94u32 => .Some((op_cm_get_device_interface_alias(st, a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64)), false)).to_u64())
+        95u32 => .Some((op_cm_get_device_interface_alias(st, a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64)), true)).to_u64())
+        96u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_get_device_interface_alias(st, a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64)), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        97u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_get_device_interface_alias(st, a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64)), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        98u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_list_data(st, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true, a.rcx, false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        99u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_list_data(st, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true, a.rcx, true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        _ => .None
+    }
+}
+
+priv fn dispatch_100_199(
+    mut st: SetupApiBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    match id {
+        100u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_list_size(st, a.rcx, a.r8, low_u32(a.r9), true, a.rdx, false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        101u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_list_size(st, a.rcx, a.r8, low_u32(a.r9), true, a.rdx, true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        102u32 => .Some((op_cm_get_device_interface_property(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64())
+        103u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_get_device_interface_property(st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        104u32 => .Some((op_cm_get_device_interface_property_keys(st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        105u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_device_interface_property_keys(st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        106u32 => .Some((op_cm_get_first_log_conf(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8))).to_u64())
+        107u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_get_first_log_conf(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        108u32 => .Some((op_cm_get_global_state(a.rcx, low_u32(a.rdx))).to_u64())
+        109u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_get_global_state(a.rcx, low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        110u32 => .Some((op_cm_get_hw_prof_flags(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false)).to_u64())
+        111u32 => .Some((op_cm_get_hw_prof_flags(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true)).to_u64())
+        112u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_hw_prof_flags(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        113u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_hw_prof_flags(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        114u32 => .Some((op_cm_get_hardware_profile_info(low_u32(a.rcx), a.rdx, low_u32(a.r8), false)).to_u64())
+        115u32 => .Some((op_cm_get_hardware_profile_info(low_u32(a.rcx), a.rdx, low_u32(a.r8), true)).to_u64())
+        116u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_get_hardware_profile_info(low_u32(a.rcx), a.rdx, low_u32(a.r8), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        117u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_get_hardware_profile_info(low_u32(a.rcx), a.rdx, low_u32(a.r8), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        118u32 => .Some((op_cm_get_log_conf_priority(st, a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        119u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_get_log_conf_priority(st, a.rcx, a.rdx, low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        120u32 => .Some((op_cm_get_next_log_conf(mut st, a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        121u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_get_next_log_conf(mut st, a.rcx, a.rdx, low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        122u32 => .Some((op_cm_get_next_res_des(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)))).to_u64())
+        123u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_get_next_res_des(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        124u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_relation(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), 1u32)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        125u32 => .Some((op_cm_get_res_des_data(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))).to_u64())
+        126u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_get_res_des_data(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        127u32 => .Some((op_cm_get_res_des_data_size(st, a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        128u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_get_res_des_data_size(st, a.rcx, a.rdx, low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        129u32 => .Some((op_cm_get_resource_conflict_count(st, a.rcx, a.rdx)).to_u64())
+        130u32 => .Some((op_cm_get_resource_conflict_details(mut st, a.rcx, low_u32(a.rdx), a.r8, false)).to_u64())
+        131u32 => .Some((op_cm_get_resource_conflict_details(mut st, a.rcx, low_u32(a.rdx), a.r8, true)).to_u64())
+        132u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_relation(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), 2u32)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        133u32 => .Some((op_cm_get_version()).to_u64())
+        134u32 => .Some((op_cm_get_version_ex(st, a.rcx)).to_u64())
+        135u32 => .Some((op_cm_intersect_range_list(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        136u32 => .Some((op_cm_invert_range_list(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        137u32 => .Some((op_cm_is_dock_station_present(a.rcx)).to_u64())
+        138u32 => .Some(if cm_local_machine(st, a.rdx) { (op_cm_is_dock_station_present(a.rcx)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        139u32 => .Some(bool_rax(op_cm_is_version_available(low_u16(a.rcx))))
+        140u32 => .Some(bool_rax(op_cm_is_version_available_ex(st, low_u16(a.rcx), a.rdx)))
+        141u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_locate_devnode(st, a.rcx, a.rdx, low_u32(a.r8), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        142u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_locate_devnode(st, a.rcx, a.rdx, low_u32(a.r8), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        143u32 => .Some((op_cm_map_cr_to_win32_err(low_u32(a.rcx), low_u32(a.rdx))).to_u64())
+        144u32 => .Some((op_cm_merge_range_list(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        145u32 => .Some((op_cm_modify_res_des(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64())
+        146u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_modify_res_des(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        147u32 => .Some((op_cm_move_devnode(st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8))).to_u64())
+        148u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_move_devnode(st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        149u32 => .Some((op_cm_next_range(st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        150u32 => .Some((op_cm_open_class_key(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64())
+        151u32 => .Some((op_cm_open_class_key(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64())
+        152u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_open_class_key(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        153u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_open_class_key(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        154u32 => .Some((op_cm_open_devnode_key(st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64())
+        155u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_open_devnode_key(st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        156u32 => .Some((op_cm_open_device_interface_key(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), false)).to_u64())
+        157u32 => .Some((op_cm_open_device_interface_key(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), true)).to_u64())
+        158u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_open_device_interface_key(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        159u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_open_device_interface_key(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        160u32 => .Some((op_cm_request_eject_or_remove(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), false, false)).to_u64())
+        161u32 => .Some((op_cm_request_eject_or_remove(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), false, true)).to_u64())
+        162u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_request_eject_or_remove(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), false, false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        163u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_request_eject_or_remove(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), false, true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        164u32 => .Some((op_cm_query_arbitrator_free_data(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), low_u32(win64_arg(a, 4u64)))).to_u64())
+        165u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_query_arbitrator_free_data(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), low_u32(win64_arg(a, 4u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        166u32 => .Some((op_cm_query_arbitrator_free_size(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9))).to_u64())
+        167u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_query_arbitrator_free_size(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        168u32 => .Some((op_cm_release_subtree(mut st, low_u32(a.rcx), low_u32(a.rdx), true, false)).to_u64())
+        169u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_release_subtree(mut st, low_u32(a.rcx), low_u32(a.rdx), true, false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        170u32 => .Some((op_cm_query_resource_conflict_list(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64))).to_u64())
+        171u32 => .Some((op_cm_reenumerate_devnode(st, low_u32(a.rcx), low_u32(a.rdx))).to_u64())
+        172u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_reenumerate_devnode(st, low_u32(a.rcx), low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        173u32 => .Some((op_cm_register_device_driver(st, low_u32(a.rcx), low_u32(a.rdx))).to_u64())
+        174u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_register_device_driver(st, low_u32(a.rcx), low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        175u32 => .Some((op_cm_register_device_interface(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), false)).to_u64())
+        176u32 => .Some((op_cm_register_device_interface(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), true)).to_u64())
+        177u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_register_device_interface(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        178u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_register_device_interface(mut st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        179u32 => .Some((op_cm_register_notification(mut st, a.rcx, a.rdx, a.r8, a.r9)).to_u64())
+        180u32 => .Some((op_cm_release_subtree(mut st, low_u32(a.rcx), low_u32(a.rdx), false, false)).to_u64())
+        181u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_release_subtree(mut st, low_u32(a.rcx), low_u32(a.rdx), false, false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        182u32 => .Some((op_cm_request_eject_or_remove(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true, false)).to_u64())
+        183u32 => .Some((op_cm_request_eject_or_remove(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true, true)).to_u64())
+        184u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_request_eject_or_remove(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true, false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        185u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_request_eject_or_remove(mut st, low_u32(a.rcx), a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true, true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        186u32 => .Some((op_cm_request_eject_pc()).to_u64())
+        187u32 => .Some(if cm_local_machine(st, a.rcx) { (op_cm_request_eject_pc()).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        188u32 => .Some((op_cm_set_class_property(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64())
+        189u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_set_class_property(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        190u32 => .Some((op_cm_set_class_registry_property(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), true)).to_u64())
+        191u32 => .Some((op_cm_set_class_registry_property(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), false)).to_u64())
+        192u32 => .Some((op_cm_set_devnode_problem(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8))).to_u64())
+        193u32 => .Some(if cm_local_machine(st, a.r9) { (op_cm_set_devnode_problem(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        194u32 => .Some((op_cm_set_devnode_property(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64())
+        195u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_set_devnode_property(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        196u32 => .Some((op_cm_set_devnode_registry_property(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true)).to_u64())
+        197u32 => .Some((op_cm_set_devnode_registry_property(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), false)).to_u64())
+        198u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_set_devnode_registry_property(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        199u32 => .Some(if cm_local_machine(st, win64_arg(a, 5u64)) { (op_cm_set_devnode_registry_property(st, low_u32(a.rcx), low_u32(a.rdx), a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        _ => .None
+    }
+}
+
+priv fn dispatch_200_299(
+    mut st: SetupApiBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    match id {
+        200u32 => .Some((op_cm_set_device_interface_property(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64())
+        201u32 => .Some(if cm_local_machine(st, win64_arg(a, 6u64)) { (op_cm_set_device_interface_property(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), low_u32(win64_arg(a, 5u64)))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        202u32 => .Some((op_cm_set_hw_prof(low_u32(a.rcx), low_u32(a.rdx))).to_u64())
+        203u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_set_hw_prof(low_u32(a.rcx), low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        204u32 => .Some((op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), false)).to_u64())
+        205u32 => .Some((op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), true)).to_u64())
+        206u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        207u32 => .Some(if cm_local_machine(st, win64_arg(a, 4u64)) { (op_cm_set_hw_prof_flags(st, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        208u32 => .Some((op_cm_setup_devnode(st, low_u32(a.rcx), low_u32(a.rdx))).to_u64())
+        209u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_setup_devnode(st, low_u32(a.rcx), low_u32(a.rdx))).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        210u32 => .Some((op_cm_test_range_available(st, a.rcx, a.rdx, a.r8, low_u32(a.r9))).to_u64())
+        211u32 => .Some((op_cm_release_subtree(mut st, low_u32(a.rcx), low_u32(a.rdx), false, true)).to_u64())
+        212u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_release_subtree(mut st, low_u32(a.rcx), low_u32(a.rdx), false, true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        213u32 => .Some((op_cm_unregister_device_interface(mut st, a.rcx, low_u32(a.rdx), false)).to_u64())
+        214u32 => .Some((op_cm_unregister_device_interface(mut st, a.rcx, low_u32(a.rdx), true)).to_u64())
+        215u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_unregister_device_interface(mut st, a.rcx, low_u32(a.rdx), false)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        216u32 => .Some(if cm_local_machine(st, a.r8) { (op_cm_unregister_device_interface(mut st, a.rcx, low_u32(a.rdx), true)).to_u64() } else { CR_CALL_NOT_IMPLEMENTED.to_u64() })
+        217u32 => .Some((op_cm_unregister_notification(mut st, a.rcx)).to_u64())
+        218u32 => .Some((op_capture_and_convert_ansi_arg(mut st, a.rcx, a.rdx)).to_u64())
+        219u32 => .Some((op_capture_string_arg(mut st, a.rcx, a.rdx)).to_u64())
+        220u32 => {
+            op_center_window_relative_to_parent(a.rcx)
+            .Some(0u64)
+        }
+        221u32 => .Some(bool_rax(op_concatenate_paths(a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        222u32 => .Some(bool_rax(op_delayed_move(a.rcx, a.rdx)))
+        223u32 => {
+            op_dev_close_object_query(mut st, a.rcx)
+            .Some(0u64)
+        }
+        224u32 => .Some(hr_rax(op_dev_create_object_query(mut st, low_u32(a.rcx), 0u32, 0u64, low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), 0u32, 0u64, win64_arg(a, 6u64), win64_arg(a, 7u64), win64_arg(a, 8u64))))
+        225u32 => .Some(hr_rax(op_dev_create_object_query(mut st, low_u32(a.rcx), 0u32, 0u64, low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), low_u32(win64_arg(a, 6u64)), win64_arg(a, 7u64), win64_arg(a, 8u64), win64_arg(a, 9u64), win64_arg(a, 10u64))))
+        226u32 => .Some(hr_rax(op_dev_create_object_query(mut st, low_u32(a.rcx), 1u32, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), 0u32, 0u64, win64_arg(a, 7u64), win64_arg(a, 8u64), win64_arg(a, 9u64))))
+        227u32 => .Some(hr_rax(op_dev_create_object_query(mut st, low_u32(a.rcx), 1u32, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), low_u32(win64_arg(a, 7u64)), win64_arg(a, 8u64), win64_arg(a, 9u64), win64_arg(a, 10u64), win64_arg(a, 11u64))))
+        228u32 => .Some(hr_rax(op_dev_create_object_query(mut st, low_u32(a.rcx), 2u32, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), 0u32, 0u64, win64_arg(a, 7u64), win64_arg(a, 8u64), win64_arg(a, 9u64))))
+        229u32 => .Some(hr_rax(op_dev_create_object_query(mut st, low_u32(a.rcx), 2u32, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), low_u32(win64_arg(a, 7u64)), win64_arg(a, 8u64), win64_arg(a, 9u64), win64_arg(a, 10u64), win64_arg(a, 11u64))))
+        230u32 => .Some(op_dev_find_property(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), win64_arg(a, 4u64)))
+        231u32 => {
+            op_dev_free_object_properties(mut st, low_u32(a.rcx), a.rdx)
+            .Some(0u64)
+        }
+        232u32 => {
+            op_dev_free_objects(mut st, low_u32(a.rcx), a.rdx)
+            .Some(0u64)
+        }
+        233u32 => .Some(hr_rax(op_dev_get_object_properties_ex(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), 0u32, 0u64, win64_arg(a, 5u64), win64_arg(a, 6u64))))
+        234u32 => .Some(hr_rax(op_dev_get_object_properties_ex(mut st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), win64_arg(a, 7u64), win64_arg(a, 8u64))))
+        235u32 => .Some(hr_rax(op_dev_get_objects_ex(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), 0u32, 0u64, win64_arg(a, 6u64), win64_arg(a, 7u64))))
+        236u32 => .Some(hr_rax(op_dev_get_objects_ex(mut st, low_u32(a.rcx), low_u32(a.rdx), low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), low_u32(win64_arg(a, 6u64)), win64_arg(a, 7u64), win64_arg(a, 8u64), win64_arg(a, 9u64))))
+        237u32 => .Some(bool_rax(op_does_user_have_privilege(a.rcx)))
+        238u32 => .Some((op_driver_store_enum(mut st, a.rcx, a.rdx, false)).to_u64())
+        239u32 => .Some((op_driver_store_enum(mut st, a.rcx, a.rdx, true)).to_u64())
+        240u32 => .Some(op_duplicate_string(mut st, a.rcx))
+        241u32 => .Some(bool_rax(op_enable_privilege(a.rcx, low_i32(a.rdx))))
+        242u32 => .Some(bool_rax(op_extension_prop_sheet_page_proc(mut st, a.rcx, a.rdx, a.r8)))
+        243u32 => .Some((op_get_set_file_timestamp(a.rcx, a.rdx, a.r8, a.r9, low_u8(win64_arg(a, 4u64)))).to_u64())
+        244u32 => .Some(bool_rax(op_get_version_info_from_image(a.rcx, a.rdx, a.r8)))
+        245u32 => .Some(bool_rax(op_is_user_admin()))
+        246u32 => .Some(op_multi_byte_to_unicode(mut st, a.rcx, low_u32(a.rdx)))
+        247u32 => {
+            op_my_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        248u32 => .Some(op_my_get_file_title(a.rcx))
+        249u32 => .Some(op_my_malloc(mut st, low_u32(a.rcx)))
+        250u32 => .Some(op_my_realloc(mut st, a.rcx, low_u32(a.rdx)))
+        251u32 => .Some((op_query_multisz_value_to_array(mut st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_i32(win64_arg(a, 5u64)))).to_u64())
+        252u32 => .Some((op_retrieve_service_config(mut st, a.rcx, a.rdx)).to_u64())
+        253u32 => .Some((op_set_array_to_multisz_value(a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64)))).to_u64())
+        254u32 => {
+            op_setup_close_log(mut st)
+            .Some(0u64)
+        }
+        255u32 => .Some((op_decompress_or_copy_file(a.rcx, a.rdx, a.r8, false)).to_u64())
+        256u32 => .Some((op_decompress_or_copy_file(a.rcx, a.rdx, a.r8, true)).to_u64())
+        257u32 => .Some(bool_rax(op_setup_di_build_class_info_list(low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9)))
+        258u32 => .Some(if cm_local_setup(win64_arg(a, 4u64), win64_arg(a, 5u64)) { bool_rax(op_setup_di_build_class_info_list(low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9)) } else { 0u64 })
+        259u32 => .Some(if cm_local_setup(win64_arg(a, 4u64), win64_arg(a, 5u64)) { bool_rax(op_setup_di_build_class_info_list(low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9)) } else { 0u64 })
+        260u32 => .Some(bool_rax(op_setup_di_class_guids_from_name_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64), false)))
+        261u32 => .Some(bool_rax(op_setup_di_class_guids_from_name_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64), true)))
+        262u32 => .Some(bool_rax(op_setup_di_class_name_from_guid_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64), false)))
+        263u32 => .Some(bool_rax(op_setup_di_class_name_from_guid_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64), true)))
+        264u32 => .Some(op_setup_di_create_dev_reg_key(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), win64_arg(a, 6u64)))
+        265u32 => .Some(op_setup_di_create_dev_reg_key(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), win64_arg(a, 6u64)))
+        266u32 => .Some(bool_rax(op_setup_di_create_device_info(mut st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), false)))
+        267u32 => .Some(op_setup_di_create_device_info_list(mut st, a.rcx, a.rdx))
+        268u32 => .Some(op_setup_di_create_device_info_list_ex(mut st, a.rcx, a.rdx, a.r8, a.r9, false))
+        269u32 => .Some(op_setup_di_create_device_info_list_ex(mut st, a.rcx, a.rdx, a.r8, a.r9, true))
+        270u32 => .Some(bool_rax(op_setup_di_create_device_info(mut st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), win64_arg(a, 6u64), true)))
+        271u32 => .Some(bool_rax(op_setup_di_create_device_interface(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), false)))
+        272u32 => .Some(op_setup_di_create_device_interface_reg_key(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64)))
+        273u32 => .Some(op_setup_di_create_device_interface_reg_key(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64)))
+        274u32 => .Some(bool_rax(op_setup_di_create_device_interface(mut st, a.rcx, a.rdx, a.r8, a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), true)))
+        275u32 => .Some(bool_rax(op_setup_di_delete_dev_reg_key(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(win64_arg(a, 4u64)))))
+        276u32 => .Some(bool_rax(op_setup_di_delete_device_info(mut st, a.rcx, a.rdx)))
+        277u32 => .Some(bool_rax(op_setup_di_delete_device_interface_data(mut st, a.rcx, a.rdx)))
+        278u32 => .Some(bool_rax(op_setup_di_delete_device_interface_reg_key(st, a.rcx, a.rdx, low_u32(a.r8))))
+        279u32 => .Some(bool_rax(op_setup_di_delete_dev_reg_key(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), low_u32(win64_arg(a, 4u64)))))
+        280u32 => .Some(bool_rax(op_setup_di_destroy_class_image_list(mut st, a.rcx)))
+        281u32 => .Some(bool_rax(op_setup_di_draw_mini_icon(mut st, a.rcx, a.rdx, low_i32(a.r8), low_u32(a.r9))))
+        282u32 => .Some(bool_rax(op_setup_di_get_class_bitmap_index(mut st, a.rcx, a.rdx)))
+        283u32 => .Some(bool_rax(op_setup_di_get_class_description(a.rcx, a.rdx, low_u32(a.r8), a.r9, false)))
+        284u32 => .Some(if cm_local_setup(win64_arg(a, 4u64), win64_arg(a, 5u64)) { bool_rax(op_setup_di_get_class_description(a.rcx, a.rdx, low_u32(a.r8), a.r9, false)) } else { 0u64 })
+        285u32 => .Some(if cm_local_setup(win64_arg(a, 4u64), win64_arg(a, 5u64)) { bool_rax(op_setup_di_get_class_description(a.rcx, a.rdx, low_u32(a.r8), a.r9, true)) } else { 0u64 })
+        286u32 => .Some(bool_rax(op_setup_di_get_class_description(a.rcx, a.rdx, low_u32(a.r8), a.r9, true)))
+        287u32 => .Some(bool_rax(op_setup_di_get_class_dev_property_sheets(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))))
+        288u32 => .Some(bool_rax(op_setup_di_get_class_dev_property_sheets(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)))))
+        289u32 => .Some(op_setup_di_get_class_devs_ex(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64), false))
+        290u32 => .Some(op_setup_di_get_class_devs_ex(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64), true))
+        291u32 => .Some(bool_rax(op_setup_di_get_class_image_index(st, a.rcx, a.rdx, a.r8)))
+        292u32 => .Some(bool_rax(op_setup_di_get_class_image_list(mut st, a.rcx)))
+        293u32 => .Some(if cm_local_setup(a.rdx, a.r8) { bool_rax(op_setup_di_get_class_image_list(mut st, a.rcx)) } else { 0u64 })
+        294u32 => .Some(if cm_local_setup(a.rdx, a.r8) { bool_rax(op_setup_di_get_class_image_list(mut st, a.rcx)) } else { 0u64 })
+        295u32 => .Some(bool_rax(op_setup_di_get_class_install_params(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), false)))
+        296u32 => .Some(bool_rax(op_setup_di_get_class_install_params(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), true)))
+        297u32 => .Some(bool_rax(op_setup_di_get_class_registry_property_w(st, a.rcx, low_u32(a.rdx), a.r8, a.r9, low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64), win64_arg(a, 6u64), win64_arg(a, 7u64))))
+        298u32 => .Some(bool_rax(op_setup_di_get_custom_device_property(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), low_u32(win64_arg(a, 6u64)), win64_arg(a, 7u64), true)))
+        299u32 => .Some(bool_rax(op_setup_di_get_custom_device_property(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), low_u32(win64_arg(a, 6u64)), win64_arg(a, 7u64), false)))
+        _ => .None
+    }
+}
+
+priv fn dispatch_300_395(
+    mut st: SetupApiBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    match id {
+        300u32 => .Some(bool_rax(op_setup_di_get_device_info_list_class(st, a.rcx, a.rdx)))
+        301u32 => .Some(bool_rax(op_setup_di_get_device_info_list_detail(st, a.rcx, a.rdx, false)))
+        302u32 => .Some(bool_rax(op_setup_di_get_device_info_list_detail(st, a.rcx, a.rdx, true)))
+        303u32 => .Some(bool_rax(op_setup_di_get_device_install_params(st, a.rcx, a.rdx, a.r8, false)))
+        304u32 => .Some(bool_rax(op_setup_di_get_device_install_params(st, a.rcx, a.rdx, a.r8, true)))
+        305u32 => .Some(bool_rax(op_setup_di_get_device_interface_alias(mut st, a.rcx, a.rdx, a.r8, a.r9)))
+        306u32 => .Some(bool_rax(op_setup_di_get_property_keys(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), true)))
+        307u32 => .Some(bool_rax(op_setup_di_get_property_keys(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), false)))
+        308u32 => .Some(bool_rax(op_setup_di_get_hw_profile_friendly_name(low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, false)))
+        309u32 => .Some(if cm_local_setup(win64_arg(a, 4u64), win64_arg(a, 5u64)) { bool_rax(op_setup_di_get_hw_profile_friendly_name(low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, false)) } else { 0u64 })
+        310u32 => .Some(if cm_local_setup(win64_arg(a, 4u64), win64_arg(a, 5u64)) { bool_rax(op_setup_di_get_hw_profile_friendly_name(low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, true)) } else { 0u64 })
+        311u32 => .Some(bool_rax(op_setup_di_get_hw_profile_friendly_name(low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, true)))
+        312u32 => .Some(bool_rax(op_setup_di_get_hw_profile_list(a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        313u32 => .Some(if cm_local_setup(win64_arg(a, 4u64), win64_arg(a, 5u64)) { bool_rax(op_setup_di_get_hw_profile_list(a.rcx, low_u32(a.rdx), a.r8, a.r9)) } else { 0u64 })
+        314u32 => .Some(if cm_local_setup(win64_arg(a, 4u64), win64_arg(a, 5u64)) { bool_rax(op_setup_di_get_hw_profile_list(a.rcx, low_u32(a.rdx), a.r8, a.r9)) } else { 0u64 })
+        315u32 => .Some(bool_rax(op_setup_di_get_selected_device(st, a.rcx, a.rdx)))
+        316u32 => .Some(op_setup_di_get_wizard_page(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64))))
+        317u32 => .Some(bool_rax(op_setup_di_load_class_icon(mut st, a.rcx, a.rdx, a.r8)))
+        318u32 => .Some(op_setup_di_open_class_reg_key(a.rcx, low_u32(a.rdx), 1u32))
+        319u32 => .Some(if cm_local_setup(a.r9, win64_arg(a, 4u64)) { op_setup_di_open_class_reg_key(a.rcx, low_u32(a.rdx), low_u32(a.r8)) } else { INVALID_HANDLE_VALUE })
+        320u32 => .Some(if cm_local_setup(a.r9, win64_arg(a, 4u64)) { op_setup_di_open_class_reg_key(a.rcx, low_u32(a.rdx), low_u32(a.r8)) } else { INVALID_HANDLE_VALUE })
+        321u32 => .Some(bool_rax(op_setup_di_open_device_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), false)))
+        322u32 => .Some(bool_rax(op_setup_di_open_device_info(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), true)))
+        323u32 => .Some(bool_rax(op_setup_di_open_device_interface(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, false)))
+        324u32 => .Some(op_setup_di_open_device_interface_reg_key(st, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)))
+        325u32 => .Some(bool_rax(op_setup_di_open_device_interface(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, true)))
+        326u32 => .Some(bool_rax(op_setup_di_register_device_info(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64))))
+        327u32 => .Some(bool_rax(op_setup_di_remove_device(mut st, a.rcx, a.rdx)))
+        328u32 => .Some(bool_rax(op_setup_di_remove_device_interface(mut st, a.rcx, a.rdx)))
+        329u32 => .Some(bool_rax(op_setup_di_set_class_install_params(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), false)))
+        330u32 => .Some(bool_rax(op_setup_di_set_class_install_params(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), true)))
+        331u32 => .Some(bool_rax(op_setup_di_set_device_install_params(mut st, a.rcx, a.rdx, a.r8, false)))
+        332u32 => .Some(bool_rax(op_setup_di_set_device_install_params(mut st, a.rcx, a.rdx, a.r8, true)))
+        333u32 => .Some(bool_rax(op_setup_di_set_property(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), low_u32(win64_arg(a, 6u64)), true)))
+        334u32 => .Some(bool_rax(op_setup_di_set_property(st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64)), low_u32(win64_arg(a, 6u64)), false)))
+        335u32 => .Some(bool_rax(op_setup_di_set_device_registry_property(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), true)))
+        336u32 => .Some(bool_rax(op_setup_di_set_device_registry_property(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)), false)))
+        337u32 => .Some(bool_rax(op_setup_di_set_selected_device(mut st, a.rcx, a.rdx)))
+        338u32 => .Some((op_get_file_compression_info(mut st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), false)).to_u64())
+        339u32 => .Some(bool_rax(op_get_file_compression_info_ex(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64), false)))
+        340u32 => .Some(bool_rax(op_get_file_compression_info_ex(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64), true)))
+        341u32 => .Some((op_get_file_compression_info(mut st, a.rcx, a.rdx, a.r8, a.r9, win64_arg(a, 4u64), true)).to_u64())
+        342u32 => .Some(bool_rax(op_setup_get_non_interactive_mode(st)))
+        343u32 => .Some(bool_rax(op_iterate_cabinet(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, false)))
+        344u32 => .Some(bool_rax(op_iterate_cabinet(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9, true)))
+        345u32 => .Some(bool_rax(op_setup_log_error(st, a.rcx, low_u32(a.rdx), false)))
+        346u32 => .Some(bool_rax(op_setup_log_error(st, a.rcx, low_u32(a.rdx), true)))
+        347u32 => .Some(bool_rax(op_setup_open_log(mut st, low_i32(a.rcx))))
+        348u32 => .Some(bool_rax(op_setup_set_non_interactive_mode(mut st, low_i32(a.rcx))))
+        349u32 => .Some(bool_rax(op_should_device_be_excluded(a.rcx, a.rdx, a.r8)))
+        350u32 => .Some((op_string_table_add_string(mut st, a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        351u32 => .Some((op_string_table_add_string_ex(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)))).to_u64())
+        352u32 => {
+            op_string_table_destroy(mut st, a.rcx)
+            .Some(0u64)
+        }
+        353u32 => .Some(op_string_table_duplicate(mut st, a.rcx))
+        354u32 => .Some(bool_rax(op_string_table_enum(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64))))
+        355u32 => .Some(bool_rax(op_string_table_get_extra_data(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9))))
+        356u32 => .Some(op_string_table_initialize(mut st))
+        357u32 => .Some(op_string_table_initialize_ex(mut st, low_u32(a.rcx), low_u32(a.rdx)))
+        358u32 => .Some((op_string_table_lookup_string(st, a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        359u32 => .Some((op_string_table_lookup_string_ex(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)))).to_u64())
+        360u32 => .Some(bool_rax(op_string_table_set_extra_data(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9))))
+        361u32 => .Some(op_string_table_string_from_id(st, a.rcx, low_u32(a.rdx)))
+        362u32 => .Some(bool_rax(op_string_table_string_from_id_ex(st, a.rcx, low_u32(a.rdx), a.r8, a.r9)))
+        363u32 => {
+            op_string_table_trim(mut st, a.rcx)
+            .Some(0u64)
+        }
+        364u32 => {
+            op_sw_device_close(mut st, a.rcx)
+            .Some(0u64)
+        }
+        365u32 => .Some(hr_rax(op_sw_device_create(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64), win64_arg(a, 6u64), win64_arg(a, 7u64))))
+        366u32 => .Some(hr_rax(op_sw_device_get_lifetime(st, a.rcx, a.rdx)))
+        367u32 => .Some(hr_rax(op_sw_device_interface_property_set(st, a.rcx, a.rdx, low_u32(a.r8), a.r9)))
+        368u32 => .Some(hr_rax(op_sw_device_interface_register(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), win64_arg(a, 4u64), low_i32(win64_arg(a, 5u64)), win64_arg(a, 6u64))))
+        369u32 => .Some(hr_rax(op_sw_device_interface_set_state(mut st, a.rcx, a.rdx, low_i32(a.r8))))
+        370u32 => .Some(hr_rax(op_sw_device_property_set(st, a.rcx, low_u32(a.rdx), a.r8)))
+        371u32 => .Some(hr_rax(op_sw_device_set_lifetime(mut st, a.rcx, low_u32(a.rdx))))
+        372u32 => {
+            op_sw_mem_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        373u32 => .Some(op_unicode_to_multi_byte(mut st, a.rcx, low_u32(a.rdx)))
+        374u32 => .Some((op_add_tag_to_group_order_list_entry(a.rcx, low_u32(a.rdx), low_u32(a.r8))).to_u64())
+        375u32 => {
+            op_my_free(mut st, a.rcx)
+            .Some(0u64)
+        }
+        376u32 => .Some((op_get_global_flags(st)).to_u64())
+        377u32 => .Some((op_guid_from_string(a.rcx, a.rdx)).to_u64())
+        378u32 => .Some(bool_rax(op_is_guid_null(a.rcx)))
+        379u32 => .Some(bool_rax(op_is_user_admin()))
+        380u32 => .Some((op_make_sure_path_exists(a.rcx)).to_u64())
+        381u32 => .Some(op_my_malloc(mut st, low_u32(a.rcx)))
+        382u32 => .Some(op_my_realloc(mut st, a.rcx, low_u32(a.rdx)))
+        383u32 => {
+            op_set_global_flags(mut st, low_u32(a.rcx))
+            .Some(0u64)
+        }
+        384u32 => .Some((op_string_from_guid(a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        385u32 => .Some((op_string_table_add_string(mut st, a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        386u32 => .Some((op_string_table_add_string_ex(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)))).to_u64())
+        387u32 => {
+            op_string_table_destroy(mut st, a.rcx)
+            .Some(0u64)
+        }
+        388u32 => .Some(op_string_table_duplicate(mut st, a.rcx))
+        389u32 => .Some(bool_rax(op_string_table_enum(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, win64_arg(a, 4u64))))
+        390u32 => .Some(bool_rax(op_string_table_get_extra_data(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9))))
+        391u32 => .Some(op_string_table_initialize(mut st))
+        392u32 => .Some(op_string_table_initialize_ex(mut st, low_u32(a.rcx), low_u32(a.rdx)))
+        393u32 => .Some((op_string_table_lookup_string(st, a.rcx, a.rdx, low_u32(a.r8))).to_u64())
+        394u32 => .Some((op_string_table_lookup_string_ex(st, a.rcx, a.rdx, low_u32(a.r8), a.r9, low_u32(win64_arg(a, 4u64)))).to_u64())
+        395u32 => .Some(bool_rax(op_string_table_set_extra_data(st, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9))))
+        _ => .None
+    }
+}
+
+/// Dispatch slot `id` (`0..EXPORT_COUNT`) using the active `SetupApiBHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: SetupApiBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if st.destroyed { return .None }
+    if id < 100u32 { return dispatch_0_99(mut st, id, a) }
+    if id < 200u32 { return dispatch_100_199(mut st, id, a) }
+    if id < 300u32 { return dispatch_200_299(mut st, id, a) }
+    if id < 396u32 { return dispatch_300_395(mut st, id, a) }
+    .None
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using active `SetupApiBHost`.
+/// Also routes the internal `PROP_PAGE_CB_VA` callback trampoline.
+pub fn dispatch_va_with_host(
+    mut st: SetupApiBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if st.destroyed { return .None }
+    if va == PROP_PAGE_CB_VA {
+        return .Some(bool_rax(dispatch_prop_page_cb(mut st, a.rcx, a.rdx)))
+    }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` using `SetupApiBHost.Unavailable`.
+pub fn dispatch_va(
+    mut st: SetupApiBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { SetupApiBHost.Unavailable } {
+        dispatch_va_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` with active `SetupApiBHost`.
+pub fn dispatch_token_with_host(
+    mut st: SetupApiBState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a default-band token in `[DISPATCH_BASE, DISPATCH_END)` using `SetupApiBHost.Unavailable`.
+pub fn dispatch_token(
+    mut st: SetupApiBState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a symbol by exact export name using the active `SetupApiBHost`.
+pub fn dispatch_by_name(
+    mut st: SetupApiBState,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(id) = export_id_by_name(name) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}

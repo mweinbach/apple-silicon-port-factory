@@ -1,0 +1,613 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/strings.rs and strings/table.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/{misc.c,stringtable.c,setupapi.spec}.
+// Copyright 2005 Eric Kohl, 2007 Hans Leidekker, 2014 Nikolay Sivov for
+// CodeWeavers; tests informed by dlls/setupapi/tests/stringtable.c,
+// Copyright 2005 Steven Edwards for ReactOS.
+
+/// SetupAPI process-heap string helpers (`MyMalloc`/`MyRealloc`/`MyFree` and
+/// `pSetup*` aliases, `DuplicateString`, `MultiByteToUnicode`,
+/// `UnicodeToMultiByte`, `CaptureStringArg`, `CaptureAndConvertAnsiArg`),
+/// non-interactive mode flags, and the UTF-16 byte-offset `StringTable*` /
+/// `pSetupStringTable*` subsystem (`36` exports).
+namespace win32_setupapi_b
+
+priv const STBL_BUCKETS: u32 = 509u32
+priv const STBL_FIRST_ID: u32 = STBL_BUCKETS * 4u32
+priv const STBL_END: u32 = std.u32.MAX
+priv const STBL_CASE_SENSITIVE: u32 = 1u32
+priv const STBL_MAX_ENUM_NEXT: u32 = 64u32 * 1024u32 * 1024u32
+
+/// Internal state of one guest-visible SetupAPI UTF-16 string table.
+/// `header_va` points to a 40-byte Win64 `STRING_TABLE` header followed by a
+/// 2-byte NUL sentinel at `header_va + 40`; `data_va` is the guest-visible arena.
+priv struct StringTableEntry {
+    header_va: u64
+    data_va: u64
+    allocated: u32
+    next: u32
+    extra: u32
+    locale: u32
+    text_bytes: Map<u32, u32>
+}
+
+/// Snapshot entry returned by `stbl_enum_entries` for `pSetupStringTableEnum`.
+priv struct StringTableEnumItem {
+    id: u32
+    text_le: Vec<u8>
+    extra: Vec<u8>
+}
+
+@derive(Copy)
+priv enum StblSearch {
+    Found(u32)
+    Vacant(u64)
+}
+
+// ---------------------------------------------------------------------------
+// Heap, string capture, and non-interactive mode (13 exports)
+// ---------------------------------------------------------------------------
+
+pub fn op_my_malloc(mut st: SetupApiBState, size: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    st_heap_alloc(mut st, size.to_u64(), false)
+}
+
+pub fn op_my_free(mut st: SetupApiBState, mem: u64) needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    st_heap_free(mut st, mem)
+}
+
+pub fn op_my_realloc(mut st: SetupApiBState, mem: u64, size: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    st_heap_realloc(mut st, mem, size.to_u64())
+}
+
+priv fn str_capture_bytes(mut st: SetupApiBState, raw: [u8], term_len: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let .Ok(total) = (try port_bytes.checked_add_u64(raw.len(), term_len)) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    if total > std.u32.MAX.to_u64() {
+        set_err(ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    let out = op_my_malloc(mut st, total.to_u32())
+    if out == 0u64 {
+        return 0u64
+    }
+    if raw.len() > 0u64 {
+        let _ = guest_write_exact(out, raw)
+    }
+    guest_zero(out + raw.len(), term_len)
+    out
+}
+
+pub fn op_duplicate_string(mut st: SetupApiBState, src: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if src == 0u64 {
+        return 0u64
+    }
+    let .Some(units) = guest_rd_wstr_units(src, 1u64 << 24u64) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let raw = u16_to_le_bytes(units.view_of())
+    str_capture_bytes(mut st, raw.view_of(), 2u64)
+}
+
+pub fn op_multi_byte_to_unicode(mut st: SetupApiBState, src: u64, code_page: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if src == 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(bytes) = guest_rd_cstr_bytes(src, 1u64 << 24u64) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    match SetupApiBHost.mb_to_wide(code_page, bytes) {
+        .Ok(units) => {
+            let raw = u16_to_le_bytes(units.view_of())
+            str_capture_bytes(mut st, raw.view_of(), 2u64)
+        }
+        .Err(code) => {
+            set_err(code)
+            0u64
+        }
+    }
+}
+
+pub fn op_unicode_to_multi_byte(mut st: SetupApiBState, src: u64, code_page: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if src == 0u64 {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let .Some(units) = guest_rd_wstr_units(src, 1u64 << 24u64) else {
+        set_err(ERROR_INVALID_PARAMETER)
+        return 0u64
+    }
+    match SetupApiBHost.wide_to_mb(code_page, units) {
+        .Ok(bytes) => str_capture_bytes(mut st, bytes.view_of(), 1u64)
+        .Err(code) => {
+            set_err(code)
+            0u64
+        }
+    }
+}
+
+pub fn op_capture_string_arg(mut st: SetupApiBState, src: u64, out: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if src == 0u64 || out == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let copy = op_duplicate_string(mut st, src)
+    let _ = guest_wr_u64(out, copy)
+    if copy == 0u64 { ERROR_NOT_ENOUGH_MEMORY } else { ERROR_SUCCESS }
+}
+
+pub fn op_capture_and_convert_ansi_arg(mut st: SetupApiBState, src: u64, out: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if src == 0u64 || out == 0u64 {
+        return ERROR_INVALID_PARAMETER
+    }
+    let copy = op_multi_byte_to_unicode(mut st, src, 0u32)
+    let _ = guest_wr_u64(out, copy)
+    if copy == 0u64 { ERROR_NOT_ENOUGH_MEMORY } else { ERROR_SUCCESS }
+}
+
+pub fn op_setup_get_non_interactive_mode(st: SetupApiBState) -> i32 {
+    st.non_interactive
+}
+
+pub fn op_setup_set_non_interactive_mode(mut st: SetupApiBState, enabled: i32) -> i32 {
+    let prev = st.non_interactive
+    st.non_interactive = enabled
+    prev
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16 byte-offset StringTable (23 exports incl. 10 `pSetupStringTable*`)
+// ---------------------------------------------------------------------------
+
+priv fn stbl_refresh_header(t: StringTableEntry) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u64(t.header_va, t.data_va)
+    let _ = guest_wr_u32(t.header_va + 8u64, t.next)
+    let _ = guest_wr_u32(t.header_va + 12u64, t.allocated)
+    let _ = guest_wr_u64(t.header_va + 16u64, 0u64)
+    let _ = guest_wr_u64(t.header_va + 24u64, 0u64)
+    let _ = guest_wr_u32(t.header_va + 32u64, t.extra)
+    let _ = guest_wr_u32(t.header_va + 36u64, t.locale)
+    let _ = guest_wr_u16(t.header_va + 40u64, 0u16)
+}
+
+priv fn stbl_read_key(text_va: u64, flags: u32) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let .Some(units) = guest_rd_wstr_units(text_va, 1u64 << 20u64) else { return .None }
+    if (flags & STBL_CASE_SENSITIVE) == 0u32 {
+        for u in mut units {
+            u = SetupApiBHost.downcase_unicode_char(u)
+        }
+    }
+    .Some(move units)
+}
+
+priv fn stbl_search(t: StringTableEntry, key: [u16], flags: u32) -> Option<StblSearch> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let hash: u32 = 0u32
+    for i in 0u64..key.len() {
+        let u = key[i]
+        hash = wrap_add_u32(hash, u.to_u32())
+        if u > 0xFFu16 {
+            hash |= 1u32
+        }
+    }
+    let link = ((hash % STBL_BUCKETS) * 4u32).to_u64()
+    loop {
+        let .Some(id) = guest_rd_u32(t.data_va + link) else { return .None }
+        if id == STBL_END {
+            return .Some(.Vacant(link))
+        }
+        if id.to_u64() <= link {
+            return .None
+        }
+        let .Some(bytes) = t.text_bytes.lookup(id) else { return .None }
+        if bytes < 2u32 { return .None }
+        link = id.to_u64()
+        let text_len = (bytes - 2u32).to_u64()
+        if key.len() * 2u64 == text_len {
+            let cs = (flags & STBL_CASE_SENSITIVE) != 0u32
+            let eq = for j in 0u64..key.len() {
+                let .Some(u) = guest_rd_u16(t.data_va + link + 4u64 + j * 2u64) else { return .None }
+                let cmp = if cs { u } else { SetupApiBHost.downcase_unicode_char(u) }
+                if cmp != key[j] {
+                    break false
+                }
+            } else { true }
+            if eq {
+                return .Some(.Found(id))
+            }
+        }
+    }
+}
+
+priv fn stbl_extra_start(t: StringTableEntry, id: u32) -> Option<u64> {
+    let .Some(bytes) = t.text_bytes.lookup(id) else { return .None }
+    .Some(id.to_u64() + 4u64 + bytes.to_u64())
+}
+
+priv fn stbl_read_extra(t: StringTableEntry, id: u32, out: u64, count: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let .Some(start) = stbl_extra_start(t, id) else { return WIN32_FALSE }
+    if count > 0u32 {
+        if out == 0u64 { return WIN32_FALSE }
+        let n = (if count < t.extra { count } else { t.extra }).to_u64()
+        if n > 0u64 {
+            let .Some(raw) = guest_rd_bytes(t.data_va + start, n) else { return WIN32_FALSE }
+            let _ = guest_write_exact(out, raw.view_of())
+        }
+    }
+    WIN32_TRUE
+}
+
+priv fn stbl_enum_entries(
+    st: SetupApiBState,
+    handle: u64,
+    capacity: Option<u32>,
+) -> Option<Vec<StringTableEnumItem>> needs { port_guest_mem.GuestMemSys } {
+    let .Some(t) = st.string_tables.get_view(handle) else { return .None }
+    if capacity is .Some(cap) {
+        if cap < t.extra { return .None }
+    }
+    if t.next > STBL_MAX_ENUM_NEXT { return .None }
+    let result: Vec<StringTableEnumItem> = Vec.with_capacity(t.text_bytes.len())
+    let seen: Set<u32> = Set.new()
+    for bucket in 0u32..STBL_BUCKETS {
+        let link = (bucket * 4u32).to_u64()
+        loop {
+            if link + 4u64 > t.allocated.to_u64() { return .None }
+            let .Some(id) = guest_rd_u32(t.data_va + link) else { return .None }
+            if id == STBL_END { break }
+            if id.to_u64() <= link || !seen.insert(id) { return .None }
+            let .Some(tb) = t.text_bytes.lookup(id) else { return .None }
+            if tb < 2u32 { return .None }
+            let end = id.to_u64() + 4u64 + tb.to_u64()
+            if end + t.extra.to_u64() > t.allocated.to_u64() { return .None }
+            let .Some(text_le) = guest_rd_bytes(t.data_va + id.to_u64() + 4u64, tb.to_u64()) else {
+                return .None
+            }
+            if text_le[text_le.len() - 2u64] != 0u8 || text_le[text_le.len() - 1u64] != 0u8 {
+                return .None
+            }
+            let extra_bytes: Vec<u8> = if capacity.is_some() && t.extra > 0u32 {
+                let .Some(eb) = guest_rd_bytes(t.data_va + end, t.extra.to_u64()) else { return .None }
+                move eb
+            } else {
+                []
+            }
+            result.push(StringTableEnumItem { id, text_le: move text_le, extra: move extra_bytes })
+            link = id.to_u64()
+        }
+    }
+    if result.len() != t.text_bytes.len() { return .None }
+    .Some(move result)
+}
+
+pub fn op_string_table_initialize_ex(mut st: SetupApiBState, extra: u32, _reserved: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let init_cap = (STBL_FIRST_ID + 4096u32 + 15u32) & not32(15u32)
+    let (data_va, _) = st_vm_alloc(mut st, init_cap.to_u64())
+    if data_va == 0u64 { return 0u64 }
+    let (header_va, _) = st_vm_alloc(mut st, 64u64)
+    if header_va == 0u64 {
+        st_vm_free(mut st, data_va)
+        return 0u64
+    }
+    port_guest_mem.GuestMemSys.fill(data_va, 0xFFu8, STBL_FIRST_ID.to_u64())
+    let entry = StringTableEntry {
+        header_va
+        data_va
+        allocated: init_cap
+        next: STBL_FIRST_ID
+        extra
+        locale: SetupApiBHost.get_thread_locale()
+        text_bytes: Map.new()
+    }
+    stbl_refresh_header(entry)
+    st.string_tables.insert(header_va, move entry)
+    header_va
+}
+
+pub fn op_string_table_initialize(mut st: SetupApiBState) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    op_string_table_initialize_ex(mut st, 0u32, 0u32)
+}
+
+pub fn op_string_table_destroy(mut st: SetupApiBState, handle: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.string_tables.remove(handle) is .Some(t) {
+        st_vm_free(mut st, t.data_va)
+        st_vm_free(mut st, t.header_va)
+    }
+}
+
+pub fn op_string_table_duplicate(mut st: SetupApiBState, handle: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let .Some(src) = st.string_tables.remove(handle) else { return 0u64 }
+    let (new_data, _) = st_vm_alloc(mut st, src.allocated.to_u64())
+    let (new_hdr, _) = if new_data != 0u64 { st_vm_alloc(mut st, 64u64) } else { (0u64, 0u64) }
+    if new_data == 0u64 || new_hdr == 0u64 {
+        st_vm_free(mut st, new_data)
+        st_vm_free(mut st, new_hdr)
+        st.string_tables.insert(handle, move src)
+        return 0u64
+    }
+    if src.next > 0u32 {
+        port_guest_mem.GuestMemSys.copy(new_data, src.data_va, src.next.to_u64())
+    }
+    let copied_tb: Map<u32, u32> = Map.new()
+    let ks = src.text_bytes.keys_view()
+    for i in 0u64..ks.len() {
+        let k = ks[i]
+        if src.text_bytes.lookup(k) is .Some(v) {
+            copied_tb.insert(k, v)
+        }
+    }
+    let dup = StringTableEntry {
+        header_va: new_hdr
+        data_va: new_data
+        allocated: src.allocated
+        next: src.next
+        extra: src.extra
+        locale: src.locale
+        text_bytes: move copied_tb
+    }
+    stbl_refresh_header(dup)
+    st.string_tables.insert(handle, move src)
+    st.string_tables.insert(new_hdr, move dup)
+    new_hdr
+}
+
+pub fn op_string_table_trim(mut st: SetupApiBState, handle: u64) needs { port_guest_mem.GuestMemSys } {
+    let .Some(t) = st.string_tables.remove(handle) else { return }
+    let new_cap = (sat_add_u32(t.next, 15u32)) & not32(15u32)
+    if new_cap > 0u32 && new_cap < t.allocated {
+        let (new_data, _) = st_vm_alloc(mut st, new_cap.to_u64())
+        if new_data != 0u64 {
+            port_guest_mem.GuestMemSys.copy(new_data, t.data_va, t.next.to_u64())
+            st_vm_free(mut st, t.data_va)
+            t.data_va = new_data
+            t.allocated = new_cap
+            stbl_refresh_header(t)
+        }
+    }
+    st.string_tables.insert(handle, move t)
+}
+
+pub fn op_string_table_add_string_ex(
+    mut st: SetupApiBState,
+    handle: u64,
+    text: u64,
+    flags: u32,
+    extra: u64,
+    size: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if text == 0u64 { return STBL_END }
+    let .Some(key) = stbl_read_key(text, flags) else { return STBL_END }
+    let .Some(t) = st.string_tables.remove(handle) else { return STBL_END }
+    let res = stbl_add_inner(mut st, mut t, key.view_of(), flags, extra, size)
+    st.string_tables.insert(handle, move t)
+    res
+}
+
+priv fn stbl_add_inner(
+    mut st: SetupApiBState,
+    mut t: StringTableEntry,
+    key: [u16],
+    flags: u32,
+    extra: u64,
+    size: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    let link = match stbl_search(t, key, flags) {
+        .Some(.Found(id)) => return id
+        .Some(.Vacant(l)) => l
+        .None => return STBL_END
+    }
+    if size > t.extra || (size != 0u32 && extra == 0u64) {
+        return STBL_END
+    }
+    let bytes_u64 = (key.len() + 1u64) * 2u64
+    if bytes_u64 > std.u32.MAX.to_u64() { return STBL_END }
+    let bytes = bytes_u64.to_u32()
+    let id = t.next
+    let next_u64 = id.to_u64() + 4u64 + bytes_u64 + t.extra.to_u64()
+    if next_u64 > std.u32.MAX.to_u64() { return STBL_END }
+    let next = next_u64.to_u32()
+    let cap = t.allocated.to_u64()
+    while next_u64 >= cap {
+        cap *= 2u64
+        if cap > std.u32.MAX.to_u64() { return STBL_END }
+    }
+    let extra_copy: Vec<u8> = if size != 0u32 {
+        let .Some(ec) = guest_rd_bytes(extra, size.to_u64()) else { return STBL_END }
+        move ec
+    } else {
+        []
+    }
+    if cap > t.allocated.to_u64() {
+        let (new_data, _) = st_vm_alloc(mut st, cap)
+        if new_data == 0u64 { return STBL_END }
+        port_guest_mem.GuestMemSys.copy(new_data, t.data_va, t.next.to_u64())
+        st_vm_free(mut st, t.data_va)
+        t.data_va = new_data
+        t.allocated = cap.to_u32()
+    }
+    let start = id.to_u64() + 4u64
+    let end = start + bytes_u64
+    if size != 0u32 {
+        let _ = guest_write_exact(t.data_va + end, extra_copy.view_of())
+    }
+    let _ = guest_wr_u32(t.data_va + link, id)
+    let _ = guest_wr_u32(t.data_va + id.to_u64(), STBL_END)
+    let text_raw = u16_to_le_bytes(key)
+    if text_raw.len() > 0u64 {
+        let _ = guest_write_exact(t.data_va + start, text_raw.view_of())
+    }
+    let _ = guest_wr_u16(t.data_va + end - 2u64, 0u16)
+    t.text_bytes.insert(id, bytes)
+    t.next = next
+    stbl_refresh_header(t)
+    id
+}
+
+pub fn op_string_table_add_string(
+    mut st: SetupApiBState,
+    handle: u64,
+    text: u64,
+    flags: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    op_string_table_add_string_ex(mut st, handle, text, flags, 0u64, 0u32)
+}
+
+pub fn op_string_table_lookup_string_ex(
+    st: SetupApiBState,
+    handle: u64,
+    text: u64,
+    flags: u32,
+    extra: u64,
+    size: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if text == 0u64 { return STBL_END }
+    let .Some(key) = stbl_read_key(text, flags) else { return STBL_END }
+    let .Some(t) = st.string_tables.get_view(handle) else { return STBL_END }
+    let .Some(.Found(id)) = stbl_search(t, key.view_of(), flags) else { return STBL_END }
+    if extra != 0u64 {
+        let _ = stbl_read_extra(t, id, extra, size)
+    }
+    id
+}
+
+pub fn op_string_table_lookup_string(
+    st: SetupApiBState,
+    handle: u64,
+    text: u64,
+    flags: u32,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    op_string_table_lookup_string_ex(st, handle, text, flags, 0u64, 0u32)
+}
+
+pub fn op_string_table_get_extra_data(
+    st: SetupApiBState,
+    handle: u64,
+    id: u32,
+    extra: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(t) = st.string_tables.get_view(handle) else { return WIN32_FALSE }
+    if size < t.extra { return WIN32_FALSE }
+    stbl_read_extra(t, id, extra, t.extra)
+}
+
+pub fn op_string_table_set_extra_data(
+    st: SetupApiBState,
+    handle: u64,
+    id: u32,
+    extra: u64,
+    size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(t) = st.string_tables.get_view(handle) else { return WIN32_FALSE }
+    let .Some(start) = stbl_extra_start(t, id) else { return WIN32_FALSE }
+    if size > t.extra || (size != 0u32 && extra == 0u64) { return WIN32_FALSE }
+    if size != 0u32 {
+        let .Some(raw) = guest_rd_bytes(extra, size.to_u64()) else { return WIN32_FALSE }
+        let _ = guest_write_exact(t.data_va + start, raw.view_of())
+    }
+    if t.extra > size {
+        guest_zero(t.data_va + start + size.to_u64(), (t.extra - size).to_u64())
+    }
+    WIN32_TRUE
+}
+
+pub fn op_string_table_string_from_id(
+    st: SetupApiBState,
+    handle: u64,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(t) = st.string_tables.get_view(handle) else { return 0u64 }
+    if !t.text_bytes.contains(id) {
+        let _ = guest_wr_u16(t.header_va + 40u64, 0u16)
+        return t.header_va + 40u64
+    }
+    t.data_va + id.to_u64() + 4u64
+}
+
+pub fn op_string_table_string_from_id_ex(
+    st: SetupApiBState,
+    handle: u64,
+    id: u32,
+    buffer: u64,
+    buffer_bytes: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if buffer_bytes == 0u64 { return WIN32_FALSE }
+    let .Some(t) = st.string_tables.get_view(handle) else {
+        let _ = guest_wr_u32(buffer_bytes, 0u32)
+        return WIN32_FALSE
+    }
+    let .Some(bytes) = t.text_bytes.lookup(id) else {
+        let _ = guest_wr_u32(buffer_bytes, 0u32)
+        return WIN32_FALSE
+    }
+    let cap = guest_rd_u32(buffer_bytes) ?? 0u32
+    let fits = buffer != 0u64 && cap >= bytes
+    if fits {
+        if guest_rd_bytes(t.data_va + id.to_u64() + 4u64, bytes.to_u64()) is .Some(raw) {
+            let _ = guest_write_exact(buffer, raw.view_of())
+        }
+    }
+    let _ = guest_wr_u32(buffer_bytes, bytes)
+    if fits { WIN32_TRUE } else { WIN32_FALSE }
+}

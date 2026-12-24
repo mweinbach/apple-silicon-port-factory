@@ -1,0 +1,1484 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/{cfgmgr,devices,install}.rs.
+// Adapted from Wine 12.0-rc2 dlls/{cfgmgr32,setupapi}/ and include/.
+// Copyright (C) 2000 Andreas Mohr, 2005 Mike McCormack, 2010 Maarten
+// Lankhorst for CodeWeavers, 2023 Mohamad Al-Jaf, and 2025 Vibhav Pant.
+
+/// Core constants, Win64 ABI record helpers, `SetupApiBHost` fail-closed
+/// service hook, owned `SetupApiBState`, guest-memory / string / GUID helpers,
+/// and shared device-inventory primitives for `win32_setupapi_b`.
+namespace win32_setupapi_b
+
+/// Package ABI version for `win32_setupapi_b`.
+pub const ABI_VERSION: u32 = 1u32
+/// Canonical lowercase DLL name registered in `DllRegistry`.
+pub const SETUPAPI_DLL: str = "setupapi.dll"
+
+/// Reserved 16 MiB synthetic dispatch band base (`[0xFFFF_4000_1000_0000, 0xFFFF_4000_1100_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_1000_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Total `.FnPtr` exports registered by `win32_setupapi_b` (`0..396`).
+pub const EXPORT_COUNT: u64 = 396u64
+/// Exclusive upper bound of the default export dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Exclusive upper bound of the reserved 16 MiB slot `0x10` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_1100_0000u64
+/// Number of exported `.DataPtr` globals (`setupapi.dll` has none).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Synthetic internal callback trampoline VA for `ExtensionPropSheetPageProc` collector.
+pub const PROP_PAGE_CB_VA: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Byte offset from `rsp` to the 5th Win64 argument (`index = 4`) at `HostCall`.
+pub const WIN64_STACK_ARG_BASE: u64 = 0x20u64
+/// Maximum units scanned when reading a bounded NUL-terminated guest string.
+pub const MAX_GUEST_STR_LEN: u64 = 32_768u64
+
+priv const GUEST_ADDR_MIN: u64 = 0x1000u64
+priv const GUEST_ADDR_MAX: u64 = 0xFFFF_0000_0000_0000u64
+
+// Predefined handles, Win32 booleans, HRESULTs, and error codes
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+pub const INVALID_HANDLE_VALUE: u64 = std.u64.MAX
+pub const INVALID_FILE_ATTRIBUTES: u32 = std.u32.MAX
+
+pub const HKCU: u64 = 0x8000_0001u64
+pub const HKLM: u64 = 0x8000_0002u64
+pub const HKCC: u64 = 0x8000_0005u64
+
+pub const KEY_QUERY_VALUE: u32 = 0x0001u32
+pub const KEY_SET_VALUE: u32 = 0x0002u32
+pub const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008u32
+pub const KEY_READ: u32 = 0x0002_0019u32
+pub const KEY_READ_WRITE: u32 = 0x0002_001Fu32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_INVALID_DATA: u32 = 13u32
+pub const ERROR_OUTOFMEMORY_WIN32: u32 = 14u32
+pub const ERROR_WRITE_FAULT: u32 = 29u32
+pub const ERROR_READ_FAULT: u32 = 30u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_SHARING_VIOLATION: u32 = 32u32
+pub const ERROR_HANDLE_EOF: u32 = 38u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+pub const ERROR_FILE_EXISTS: u32 = 80u32
+pub const ERROR_CANNOT_MAKE: u32 = 82u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120u32
+pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122u32
+pub const ERROR_INVALID_NAME: u32 = 123u32
+pub const ERROR_BAD_PATHNAME: u32 = 161u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_FILE_TOO_LARGE: u32 = 223u32
+pub const ERROR_MORE_DATA: u32 = 234u32
+pub const ERROR_NO_MORE_ITEMS: u32 = 259u32
+pub const ERROR_INVALID_FLAGS: u32 = 1004u32
+pub const ERROR_FILE_INVALID: u32 = 1006u32
+pub const ERROR_REGISTRY_CORRUPT: u32 = 1015u32
+pub const ERROR_SERVICE_DATABASE_LOCKED: u32 = 1055u32
+pub const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062u32
+pub const ERROR_NOT_FOUND: u32 = 1168u32
+pub const ERROR_NO_SUCH_PRIVILEGE: u32 = 1313u32
+pub const RPC_S_INVALID_STRING_UUID: u32 = 1705u32
+pub const ERROR_INVALID_USER_BUFFER: u32 = 1784u32
+
+pub const ERROR_NO_ASSOCIATED_CLASS: u32 = 0xE000_0200u32
+pub const ERROR_CLASS_MISMATCH: u32 = 0xE000_0201u32
+pub const ERROR_DUPLICATE_FOUND: u32 = 0xE000_0202u32
+pub const ERROR_KEY_DOES_NOT_EXIST: u32 = 0xE000_0204u32
+pub const ERROR_INVALID_DEVINST_NAME: u32 = 0xE000_0205u32
+pub const ERROR_INVALID_CLASS: u32 = 0xE000_0206u32
+pub const ERROR_DEVINST_ALREADY_EXISTS: u32 = 0xE000_0207u32
+pub const ERROR_DEVINFO_NOT_REGISTERED: u32 = 0xE000_0208u32
+pub const ERROR_INVALID_REG_PROPERTY: u32 = 0xE000_0209u32
+pub const ERROR_NO_SUCH_DEVINST: u32 = 0xE000_020Bu32
+pub const ERROR_NO_DEVICE_SELECTED: u32 = 0xE000_0211u32
+pub const ERROR_NO_CLASSINSTALL_PARAMS: u32 = 0xE000_0215u32
+pub const ERROR_INVALID_MACHINENAME: u32 = 0xE000_0220u32
+pub const ERROR_INVALID_PROPPAGE_PROVIDER: u32 = 0xE000_0224u32
+pub const ERROR_NO_SUCH_DEVICE_INTERFACE: u32 = 0xE000_0225u32
+pub const ERROR_NO_DEVICE_ICON: u32 = 0xE000_0229u32
+
+pub const S_OK_U32: u32 = 0x0000_0000u32
+pub const E_NOTIMPL_U32: u32 = 0x8000_4001u32
+pub const E_POINTER_U32: u32 = 0x8000_4003u32
+pub const E_FAIL_U32: u32 = 0x8000_4005u32
+pub const E_ACCESSDENIED_U32: u32 = 0x8007_0005u32
+pub const E_HANDLE_U32: u32 = 0x8007_0006u32
+pub const E_OUTOFMEMORY_U32: u32 = 0x8007_000Eu32
+pub const E_INVALIDARG_U32: u32 = 0x8007_0057u32
+pub const HR_FILE_NOT_FOUND_U32: u32 = 0x8007_0002u32
+pub const HR_NOT_SUPPORTED_U32: u32 = 0x8007_0032u32
+pub const HR_ALREADY_EXISTS_U32: u32 = 0x8007_00B7u32
+pub const HR_NOT_FOUND_U32: u32 = 0x8007_0490u32
+
+// Configuration Manager `CONFIGRET` status codes (`cfgmgr32.h`).
+pub const CR_SUCCESS: u32 = 0x00u32
+pub const CR_OUT_OF_MEMORY: u32 = 0x02u32
+pub const CR_INVALID_POINTER: u32 = 0x03u32
+pub const CR_INVALID_FLAG: u32 = 0x04u32
+pub const CR_INVALID_DEVNODE: u32 = 0x05u32
+pub const CR_INVALID_RES_DES: u32 = 0x06u32
+pub const CR_INVALID_LOG_CONF: u32 = 0x07u32
+pub const CR_INVALID_RESOURCEID: u32 = 0x0Bu32
+pub const CR_NO_SUCH_DEVNODE: u32 = 0x0Du32
+pub const CR_NO_MORE_LOG_CONF: u32 = 0x0Eu32
+pub const CR_NO_MORE_RES_DES: u32 = 0x0Fu32
+pub const CR_ALREADY_SUCH_DEVNODE: u32 = 0x10u32
+pub const CR_INVALID_RANGE_LIST: u32 = 0x11u32
+pub const CR_INVALID_RANGE: u32 = 0x12u32
+pub const CR_FAILURE: u32 = 0x13u32
+pub const CR_CREATE_BLOCKED: u32 = 0x15u32
+pub const CR_REMOVE_VETOED: u32 = 0x17u32
+pub const CR_BUFFER_SMALL: u32 = 0x1Au32
+pub const CR_NO_ARBITRATOR: u32 = 0x1Bu32
+pub const CR_INVALID_DEVICE_ID: u32 = 0x1Eu32
+pub const CR_INVALID_DATA: u32 = 0x1Fu32
+pub const CR_NO_MORE_HW_PROFILES: u32 = 0x23u32
+pub const CR_DEVICE_NOT_THERE: u32 = 0x24u32
+pub const CR_NO_SUCH_VALUE: u32 = 0x25u32
+pub const CR_WRONG_TYPE: u32 = 0x26u32
+pub const CR_INVALID_PRIORITY: u32 = 0x27u32
+pub const CR_NOT_DISABLEABLE: u32 = 0x28u32
+pub const CR_NO_SUCH_REGISTRY_KEY: u32 = 0x2Eu32
+pub const CR_ACCESS_DENIED: u32 = 0x33u32
+pub const CR_CALL_NOT_IMPLEMENTED: u32 = 0x34u32
+pub const CR_INVALID_PROPERTY: u32 = 0x35u32
+pub const CR_DEVICE_INTERFACE_ACTIVE: u32 = 0x36u32
+pub const CR_NO_SUCH_DEVICE_INTERFACE: u32 = 0x37u32
+pub const CR_INVALID_REFERENCE_STRING: u32 = 0x38u32
+pub const CR_INVALID_CONFLICT_LIST: u32 = 0x39u32
+pub const CR_INVALID_INDEX: u32 = 0x3Au32
+pub const CR_INVALID_STRUCTURE_SIZE: u32 = 0x3Bu32
+
+// Registry, DEVPROP, SetupAPI, and CM constants.
+pub const REG_SZ: u32 = 1u32
+pub const REG_EXPAND_SZ: u32 = 2u32
+pub const REG_BINARY: u32 = 3u32
+pub const REG_DWORD: u32 = 4u32
+pub const REG_MULTI_SZ: u32 = 7u32
+pub const REG_RESOURCE_LIST: u32 = 8u32
+pub const REG_RESOURCE_REQUIREMENTS_LIST: u32 = 10u32
+
+pub const DEVPROP_TYPEMOD_ARRAY: u32 = 0x1000u32
+pub const DEVPROP_TYPE_EMPTY: u32 = 0u32
+pub const DEVPROP_TYPE_NULL: u32 = 1u32
+pub const DEVPROP_TYPE_INT32: u32 = 6u32
+pub const DEVPROP_TYPE_UINT32: u32 = 7u32
+pub const DEVPROP_TYPE_UINT64: u32 = 9u32
+pub const DEVPROP_TYPE_GUID: u32 = 13u32
+pub const DEVPROP_TYPE_FILETIME: u32 = 16u32
+pub const DEVPROP_TYPE_BOOLEAN: u32 = 17u32
+pub const DEVPROP_TYPE_STRING: u32 = 18u32
+pub const DEVPROP_TYPE_SECURITY_DESCRIPTOR: u32 = 19u32
+pub const DEVPROP_TYPE_SECURITY_DESCRIPTOR_STRING: u32 = 20u32
+pub const DEVPROP_TYPE_STRING_INDIRECT: u32 = 25u32
+pub const DEVPROP_TYPE_STRING_LIST: u32 = 0x2012u32
+
+pub const DIGCF_DEFAULT: u32 = 0x01u32
+pub const DIGCF_PRESENT: u32 = 0x02u32
+pub const DIGCF_ALLCLASSES: u32 = 0x04u32
+pub const DIGCF_PROFILE: u32 = 0x08u32
+pub const DIGCF_DEVICEINTERFACE: u32 = 0x10u32
+pub const DIODI_NO_ADD: u32 = 0x01u32
+pub const DIREG_DEV: u32 = 1u32
+pub const DIREG_DRV: u32 = 2u32
+pub const SPINT_ACTIVE: u32 = 1u32
+pub const SPINT_DEFAULT: u32 = 2u32
+pub const SPINT_REMOVED: u32 = 4u32
+pub const SPDRP_BASE_CONTAINERID: u32 = 0x24u32
+pub const MAX_DEVICE_ID_LEN: u64 = 200u64
+
+pub const ROOT_DEVINST: u32 = 0x4450_0000u32
+pub const DISPLAY_DEVINST: u32 = 0x4450_0001u32
+pub const LOCAL_DEVINST_START: u32 = 0x524F_0001u32
+pub const ROOT_ID: str = "HTREE\\ROOT\\0"
+pub const DISPLAY_CLASS_GUID_STR: str = "{4d36e968-e325-11ce-bfc1-08002be10318}"
+pub const DISPLAY_DRIVER_KEY_STR: str = "{4d36e968-e325-11ce-bfc1-08002be10318}\\0000"
+pub const DISPLAY_DRIVER_REG_SUBKEY: str = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000"
+
+pub const CONTROL_CLASS: str = "SYSTEM\\CurrentControlSet\\Control\\Class"
+pub const CLASS_INSTALLERS: str = "SYSTEM\\CurrentControlSet\\Control\\CoDeviceInstallers"
+pub const DEVICE_CLASSES: str = "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses"
+pub const ENUM_KEY: str = "SYSTEM\\CurrentControlSet\\Enum"
+pub const PROFILES_KEY: str = "SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles"
+
+// Standard GUIDs and DEVPROPKEYs
+
+pub const GUID_HIDCLASS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x745A_17A0u32, data2: 0x74D3u16, data3: 0x11D0u16,
+    data4: [0xB6u8, 0xFEu8, 0x00u8, 0xA0u8, 0xC9u8, 0x0Fu8, 0x57u8, 0xDAu8],
+}
+pub const GUID_DEVCLASS_DISPLAY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E968u32, data2: 0xE325u16, data3: 0x11CEu16,
+    data4: [0xBFu8, 0xC1u8, 0x08u8, 0x00u8, 0x2Bu8, 0xE1u8, 0x03u8, 0x18u8],
+}
+pub const GUID_DEVCLASS_UNKNOWN: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D36_E97Eu32, data2: 0xE325u16, data3: 0x11CEu16,
+    data4: [0xBFu8, 0xC1u8, 0x08u8, 0x00u8, 0x2Bu8, 0xE1u8, 0x03u8, 0x18u8],
+}
+pub const GUID_DEVCLASS_SWD: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x62F9_C741u32, data2: 0xB25Au16, data3: 0x46CEu16,
+    data4: [0xB5u8, 0x4Cu8, 0x9Bu8, 0xCCu8, 0xCEu8, 0x08u8, 0xB6u8, 0xF2u8],
+}
+pub const GUID_DEVINTERFACE_HID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4D1E_55B2u32, data2: 0xF16Fu16, data3: 0x11CFu16,
+    data4: [0x88u8, 0xCBu8, 0x00u8, 0x11u8, 0x11u8, 0x00u8, 0x00u8, 0x30u8],
+}
+pub const GUID_DEVINTERFACE_DISPLAY_ADAPTER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x5B45_201Du32, data2: 0xF2F2u16, data3: 0x4F3Bu16,
+    data4: [0x85u8, 0xBBu8, 0x30u8, 0xFFu8, 0x1Fu8, 0x95u8, 0x35u8, 0x99u8],
+}
+pub const GUID_INTERNAL_CONTAINER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0u32, data2: 0u16, data3: 0u16,
+    data4: [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+}
+
+priv const FMTID_DEVICE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA45C_254Eu32, data2: 0xDF1Cu16, data3: 0x4EFDu16,
+    data4: [0x80u8, 0x20u8, 0x67u8, 0xD1u8, 0x46u8, 0xA8u8, 0x50u8, 0xE0u8],
+}
+priv const FMTID_DEVICE_CLASS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x259A_BFFCu32, data2: 0x50A7u16, data3: 0x47CEu16,
+    data4: [0xAFu8, 0x08u8, 0x68u8, 0xC9u8, 0xA7u8, 0xD7u8, 0x33u8, 0x66u8],
+}
+priv const FMTID_DEVICE_DRIVER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xA8B8_65DDu32, data2: 0x2E3Du16, data3: 0x4094u16,
+    data4: [0xADu8, 0x97u8, 0xE5u8, 0x93u8, 0xA7u8, 0x0Cu8, 0x75u8, 0xD6u8],
+}
+priv const FMTID_CLASS_REGISTRY: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4321_918Bu32, data2: 0xF69Eu16, data3: 0x470Du16,
+    data4: [0xA5u8, 0xDEu8, 0x4Du8, 0x88u8, 0xC7u8, 0x5Au8, 0xD2u8, 0x4Bu8],
+}
+priv const FMTID_CLASS_COINSTALLERS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x713D_1703u32, data2: 0xA2E2u16, data3: 0x49F5u16,
+    data4: [0x92u8, 0x14u8, 0x56u8, 0x47u8, 0x2Eu8, 0xF3u8, 0xDAu8, 0x5Cu8],
+}
+priv const FMTID_DEVINTERFACE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x026E_516Eu32, data2: 0xB814u16, data3: 0x414Bu16,
+    data4: [0x83u8, 0xCDu8, 0x85u8, 0x6Du8, 0x6Fu8, 0xEFu8, 0x48u8, 0x22u8],
+}
+priv const FMTID_INSTANCE_ID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x78C3_4FC8u32, data2: 0x104Au16, data3: 0x4ACAu16,
+    data4: [0x9Eu8, 0xA4u8, 0x52u8, 0x4Du8, 0x52u8, 0x99u8, 0x6Eu8, 0x57u8],
+}
+priv const FMTID_CONTAINER_ID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x8C7E_D206u32, data2: 0x3F8Au16, data3: 0x4827u16,
+    data4: [0xB3u8, 0xABu8, 0xAEu8, 0x9Eu8, 0x1Fu8, 0xAEu8, 0xFCu8, 0x6Cu8],
+}
+priv const FMTID_RELATIONS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4340_A6C5u32, data2: 0x93FAu16, data3: 0x4706u16,
+    data4: [0x97u8, 0x2Cu8, 0x7Bu8, 0x64u8, 0x80u8, 0x08u8, 0xA5u8, 0xA7u8],
+}
+priv const FMTID_PRESENCE: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x540B_947Eu32, data2: 0x8B40u16, data3: 0x45BCu16,
+    data4: [0xA8u8, 0xA2u8, 0x6Au8, 0x0Bu8, 0x89u8, 0x4Cu8, 0xBDu8, 0xA2u8],
+}
+priv const FMTID_GPU_LUID: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x60B1_93CBu32, data2: 0x5276u16, data3: 0x4D0Fu16,
+    data4: [0x96u8, 0xFCu8, 0xF1u8, 0x73u8, 0xABu8, 0xADu8, 0x3Eu8, 0xC6u8],
+}
+priv const FMTID_NAME: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB725_F130u32, data2: 0x47EFu16, data3: 0x101Au16,
+    data4: [0xA5u8, 0xF1u8, 0x02u8, 0x60u8, 0x8Cu8, 0x9Eu8, 0xEBu8, 0xACu8],
+}
+priv const FMTID_IFACE_CLASS_PROPS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x14C8_3A99u32, data2: 0x0B3Fu16, data3: 0x44B7u16,
+    data4: [0xBEu8, 0x4Cu8, 0xA1u8, 0x78u8, 0xD3u8, 0x99u8, 0x05u8, 0x64u8],
+}
+
+/// Unified device property key (`DEVPROPKEY`, 20 bytes on wire).
+@derive(Copy, Eq, Hash, Show)
+pub struct DevPropKey {
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+}
+
+/// Typed unified property or legacy registry value payload.
+@derive(Eq, Show)
+pub struct PropVal {
+    pub ty: u32
+    pub data: Vec<u8>
+}
+
+// Uniform W2 contract types (`Win64Args`, `RegisterError`, `DataExport`)
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Registration counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Exported `.DataPtr` descriptor (empty for `setupapi.dll`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer arguments passed from a `HostCall` stop.
+/// `rsp` points at the 32-byte shadow space (`5th arg = [rsp + 0x20]`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+}
+
+/// Construct `Win64Args` from `HostCall` register values.
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// Construct `Win64Args` from `HostCall` register values (alias).
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp }
+}
+
+/// HID device snapshot exposed by `SetupApiBHost.hid_devices`.
+@derive(Eq, Show)
+pub struct HostHidDevice {
+    pub inst: u32
+    pub path: str
+    pub vendor_id: u16
+    pub product_id: u16
+    pub version: u16
+    pub usage_page: u16
+    pub usage: u16
+    pub location: u32
+    pub device_id: u64
+    pub bluetooth: bool
+    pub connected: bool
+    pub product: str
+    pub container_id: Option<port_bytes.Guid>
+}
+
+/// Primary PCI display adapter metadata exposed by `SetupApiBHost.display_adapter`.
+@derive(Eq, Show)
+pub struct HostDisplayAdapter {
+    pub name: str
+    pub vendor_name: str
+    pub vendor_id: u32
+    pub device_id: u32
+    pub subsys_id: u32
+    pub pci_id: str
+    pub instance_id: str
+    pub interface_path: str
+    pub adapter_luid: u64
+}
+
+/// Directory entry returned by `SetupApiBHost.fs_list_dir`.
+@derive(Eq, Show)
+pub struct HostDirEntry {
+    pub name: str
+    pub is_dir: bool
+    pub is_file: bool
+    pub size: u64
+}
+
+/// File timestamps `(creation, last_access, last_write)` as raw 64-bit `FILETIME`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostFileTimes {
+    pub creation: u64 = 0u64
+    pub access: u64 = 0u64
+    pub write: u64 = 0u64
+}
+
+/// Single parsed INF section line `(key, 1-based fields)` for `ShouldDeviceBeExcluded`.
+@derive(Eq, Show)
+pub struct InfRow {
+    pub key: str
+    pub fields: Vec<str>
+}
+
+/// Optional host-integration service bridging `win32_setupapi_b` to `port-runner`
+/// (memory probe, process heap, callbacks/loader, registry, HID/display snapshot,
+/// privileges, SCM, VFS, cabinet decompression, INF lookup, and UI/icon shims).
+///
+/// The default `SetupApiBHost.Unavailable` layer fails closed without faking
+/// success: heap ops fall back to `SetupApiBState`'s private lazy `GuestHeap`,
+/// `check_memory` falls back to non-wrapping user-span bounds checking, and all
+/// privileged/OS/UI/callback/async/registry/VFS queries return documented errors.
+pub service SetupApiBHost default SetupApiBHost.Unavailable {
+    // Memory & allocator
+    fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn heap_alloc(size: u64, zero: bool) -> u64
+    fn heap_realloc(ptr: u64, size: u64) -> u64
+    fn heap_free(ptr: u64) -> bool
+
+    // Guest callbacks & module loader
+    fn valid_callback(va: u64) -> bool
+    fn call_guest6(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<u64>
+    fn retain_callback_module(va: u64) -> Option<u64>
+    fn release_callback_module(hmod: u64)
+    fn load_library(name: str) -> u64
+    fn get_proc_address(hmod: u64, name: str) -> u64
+    fn free_library(hmod: u64)
+
+    // Registry (Win32 `advapi32` / `win32_registry`)
+    fn reg_open_key(root: u64, subkey: str, access: u32) -> (u32, u64)
+    fn reg_create_key(root: u64, subkey: str, access: u32) -> (u32, u64, u32)
+    fn reg_close_key(hkey: u64) -> u32
+    fn reg_query_value(hkey: u64, name: str) -> (u32, u32, Vec<u8>)
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: Vec<u8>) -> u32
+    fn reg_delete_value(hkey: u64, name: str) -> u32
+    fn reg_delete_key(root: u64, subkey: str, recursive: bool) -> u32
+    fn reg_enum_subkeys(root: u64, subkey: str) -> Vec<str>
+
+    // HID & display adapter inventory
+    fn ensure_hid_started()
+    fn hid_devices() -> Vec<HostHidDevice>
+    fn hid_max_inst() -> u32
+    fn hid_handle_devinst(hfile: u64) -> Option<(u32, bool)>
+    fn display_adapter() -> Option<HostDisplayAdapter>
+
+    // Security, SCM, locale, directories, async workers
+    fn get_thread_locale() -> u32
+    fn windows_dir() -> str
+    fn system_dir() -> str
+    fn is_user_admin() -> bool
+    fn has_privilege(name: str) -> Result<bool, u32>
+    fn enable_privilege(name: str, enable: bool) -> Result<(), u32>
+    fn lock_service_database(hscm: u64) -> Result<u64, u32>
+    fn unlock_service_database(hlock: u64) -> bool
+    fn query_service_config(hsvc: u64, buf_va: u64, buf_size: u32) -> (bool, u32, u32)
+    fn sleep_ms(ms: u32)
+    fn can_spawn_thread() -> bool
+    fn spawn_async_task(kind: u32, token: u64) -> bool
+
+    // Virtual filesystem, compression, INF, version, NLS
+    fn abs_win_path(p: str) -> str
+    fn fs_read_file(win_path: str, max_bytes: u64) -> Result<Vec<u8>, u32>
+    fn fs_file_size(win_path: str) -> Result<u64, u32>
+    fn fs_write_file_staged(win_path: str, data: Vec<u8>, overwrite: bool) -> Result<(), u32>
+    fn fs_append_file(win_path: str, data: Vec<u8>) -> Result<(), u32>
+    fn fs_create_dir(win_path: str) -> Result<(), u32>
+    fn fs_get_attrs(win_path: str) -> Result<u32, u32>
+    fn fs_same_file(a: str, b: str) -> bool
+    fn fs_move_file_delayed(src: str, dst: Option<str>) -> Result<(), u32>
+    fn fs_get_file_time(win_path: str) -> Result<HostFileTimes, u32>
+    fn fs_set_file_time(win_path: str, creation: Option<u64>, access: Option<u64>, write: Option<u64>) -> Result<(), u32>
+    fn fs_list_dir(win_path: str) -> Result<Vec<HostDirEntry>, u32>
+    fn extract_cab_member(cab_path: str, member: str, max_bytes: u64) -> Result<Vec<u8>, u32>
+    fn inf_get_section_rows(hinf: u64, section: str) -> Option<Vec<InfRow>>
+    fn inf_validate_win4(win_path: str) -> bool
+    fn get_file_version_info(win_path: str) -> Option<(u64, u16)>
+    fn mb_to_wide(code_page: u32, bytes: Vec<u8>) -> Result<Vec<u16>, u32>
+    fn wide_to_mb(code_page: u32, units: Vec<u16>) -> Result<Vec<u8>, u32>
+    fn downcase_unicode_char(ch: u16) -> u16
+
+    // Optional UI / icon / image list / property sheet hooks
+    fn get_window_owner(hwnd: u64) -> u64
+    fn client_to_screen(hwnd: u64, x: i32, y: i32) -> Option<(i32, i32)>
+    fn get_window_rect(hwnd: u64) -> Option<(i32, i32, i32, i32)>
+    fn get_client_rect(hwnd: u64) -> Option<(i32, i32, i32, i32)>
+    fn move_window(hwnd: u64, x: i32, y: i32, w: i32, h: i32, repaint: bool) -> bool
+    fn get_system_metrics(index: i32) -> i32
+    fn extract_icon(file: str, index: i32, cx: i32, cy: i32) -> u64
+    fn destroy_icon(hicon: u64)
+    fn get_sys_color_brush(color: i32) -> u64
+    fn draw_icon_ex(dc: u64, x: i32, y: i32, hicon: u64, w: i32, h: i32, brush: u64, flags: u32) -> Result<(), u32>
+    fn image_list_create(cx: i32, cy: i32, flags: u32, initial: i32, grow: i32) -> u64
+    fn image_list_replace_icon(himl: u64, index: i32, hicon: u64) -> i32
+    fn image_list_get_image_count(himl: u64) -> i32
+    fn image_list_destroy(himl: u64) -> bool
+    fn create_property_sheet_page(psp_va: u64) -> u64
+    fn destroy_property_sheet_page(hpage: u64) -> bool
+}
+
+/// Default fail-closed `SetupApiBHost` layer.
+pub layer SetupApiBHost.Unavailable: SetupApiBHost {
+    fn check_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn heap_alloc(_size: u64, _zero: bool) -> u64 { 0u64 }
+    fn heap_realloc(_ptr: u64, _size: u64) -> u64 { 0u64 }
+    fn heap_free(_ptr: u64) -> bool { false }
+
+    fn valid_callback(_va: u64) -> bool { false }
+    fn call_guest6(_fn_va: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> Option<u64> { .None }
+    fn retain_callback_module(_va: u64) -> Option<u64> { .None }
+    fn release_callback_module(_hmod: u64) {}
+    fn load_library(_name: str) -> u64 { 0u64 }
+    fn get_proc_address(_hmod: u64, _name: str) -> u64 { 0u64 }
+    fn free_library(_hmod: u64) {}
+
+    fn reg_open_key(_root: u64, _subkey: str, _access: u32) -> (u32, u64) { (ERROR_FILE_NOT_FOUND, 0u64) }
+    fn reg_create_key(_root: u64, _subkey: str, _access: u32) -> (u32, u64, u32) { (ERROR_ACCESS_DENIED, 0u64, 0u32) }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn reg_query_value(_hkey: u64, _name: str) -> (u32, u32, Vec<u8>) { (ERROR_FILE_NOT_FOUND, 0u32, []) }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: Vec<u8>) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_delete_value(_hkey: u64, _name: str) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_delete_key(_root: u64, _subkey: str, _recursive: bool) -> u32 { ERROR_ACCESS_DENIED }
+    fn reg_enum_subkeys(_root: u64, _subkey: str) -> Vec<str> { [] }
+
+    fn ensure_hid_started() {}
+    fn hid_devices() -> Vec<HostHidDevice> { [] }
+    fn hid_max_inst() -> u32 { 0u32 }
+    fn hid_handle_devinst(_hfile: u64) -> Option<(u32, bool)> { .None }
+    fn display_adapter() -> Option<HostDisplayAdapter> { .None }
+
+    fn get_thread_locale() -> u32 { 0x0409u32 }
+    fn windows_dir() -> str { "C:\\Windows" }
+    fn system_dir() -> str { "C:\\Windows\\System32" }
+    fn is_user_admin() -> bool { false }
+    fn has_privilege(_name: str) -> Result<bool, u32> { .Ok(false) }
+    fn enable_privilege(_name: str, _enable: bool) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn lock_service_database(_hscm: u64) -> Result<u64, u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn unlock_service_database(_hlock: u64) -> bool { false }
+    fn query_service_config(_hsvc: u64, _buf_va: u64, _buf_size: u32) -> (bool, u32, u32) { (false, 0u32, ERROR_CALL_NOT_IMPLEMENTED) }
+    fn sleep_ms(_ms: u32) {}
+    fn can_spawn_thread() -> bool { false }
+    fn spawn_async_task(_kind: u32, _token: u64) -> bool { false }
+
+    fn abs_win_path(p: str) -> str { normalize_slashes(p) }
+    fn fs_read_file(_win_path: str, _max_bytes: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn fs_file_size(_win_path: str) -> Result<u64, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn fs_write_file_staged(_win_path: str, _data: Vec<u8>, _overwrite: bool) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn fs_append_file(_win_path: str, _data: Vec<u8>) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn fs_create_dir(_win_path: str) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn fs_get_attrs(_win_path: str) -> Result<u32, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn fs_same_file(a: str, b: str) -> bool { ascii_eq_ignore_case(normalize_slashes(a), normalize_slashes(b)) }
+    fn fs_move_file_delayed(_src: str, _dst: Option<str>) -> Result<(), u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn fs_get_file_time(_win_path: str) -> Result<HostFileTimes, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn fs_set_file_time(_p: str, _c: Option<u64>, _a: Option<u64>, _w: Option<u64>) -> Result<(), u32> { .Err(ERROR_ACCESS_DENIED) }
+    fn fs_list_dir(_win_path: str) -> Result<Vec<HostDirEntry>, u32> { .Err(ERROR_FILE_NOT_FOUND) }
+    fn extract_cab_member(_p: str, _m: str, _max: u64) -> Result<Vec<u8>, u32> { .Err(ERROR_NOT_SUPPORTED) }
+    fn inf_get_section_rows(_hinf: u64, _section: str) -> Option<Vec<InfRow>> { .None }
+    fn inf_validate_win4(_win_path: str) -> bool { false }
+    fn get_file_version_info(_win_path: str) -> Option<(u64, u16)> { .None }
+    fn mb_to_wide(cp: u32, bytes: Vec<u8>) -> Result<Vec<u16>, u32> { default_mb_to_wide(cp, bytes.view_of()) }
+    fn wide_to_mb(cp: u32, units: Vec<u16>) -> Result<Vec<u8>, u32> { default_wide_to_mb(cp, units.view_of()) }
+    fn downcase_unicode_char(ch: u16) -> u16 { default_downcase_u16(ch) }
+
+    fn get_window_owner(_hwnd: u64) -> u64 { 0u64 }
+    fn client_to_screen(_hwnd: u64, _x: i32, _y: i32) -> Option<(i32, i32)> { .None }
+    fn get_window_rect(_hwnd: u64) -> Option<(i32, i32, i32, i32)> { .None }
+    fn get_client_rect(_hwnd: u64) -> Option<(i32, i32, i32, i32)> { .None }
+    fn move_window(_hwnd: u64, _x: i32, _y: i32, _w: i32, _h: i32, _repaint: bool) -> bool { false }
+    fn get_system_metrics(index: i32) -> i32 {
+        if index == 49i32 || index == 50i32 { return 16i32 }
+        if index == 11i32 || index == 12i32 { return 32i32 }
+        0i32
+    }
+    fn extract_icon(_file: str, _index: i32, _cx: i32, _cy: i32) -> u64 { 0u64 }
+    fn destroy_icon(_hicon: u64) {}
+    fn get_sys_color_brush(_color: i32) -> u64 { 0u64 }
+    fn draw_icon_ex(_dc: u64, _x: i32, _y: i32, _hi: u64, _w: i32, _h: i32, _b: u64, _f: u32) -> Result<(), u32> { .Err(ERROR_CALL_NOT_IMPLEMENTED) }
+    fn image_list_create(_cx: i32, _cy: i32, _flags: u32, _initial: i32, _grow: i32) -> u64 { 0u64 }
+    fn image_list_replace_icon(_himl: u64, _index: i32, _hicon: u64) -> i32 { -1i32 }
+    fn image_list_get_image_count(_himl: u64) -> i32 { 0i32 }
+    fn image_list_destroy(_himl: u64) -> bool { false }
+    fn create_property_sheet_page(_psp_va: u64) -> u64 { 0u64 }
+    fn destroy_property_sheet_page(_hpage: u64) -> bool { false }
+}
+
+// Owned aggregate subsystem state
+
+/// Owned, global-free state for `win32_setupapi_b`.
+/// All opaque handles/cookies are generated from `next_cookie` with `0x00` top
+/// byte (no top-byte handle tag constants are defined).
+pub struct SetupApiBState {
+    priv destroyed: bool
+    priv next_cookie: u64
+    priv next_local_inst: u32
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv vm_allocs: Map<u64, u64>
+    priv non_interactive: i32
+    priv global_flags: u32
+    priv log_open: bool
+    priv string_tables: Map<u64, StringTableEntry>
+    priv dev_sets: Map<u64, DevSet>
+    priv machines: Set<u64>
+    priv local_nodes: Map<u32, LocalNode>
+    priv range_lists: Map<u64, RangeList>
+    priv range_elems: Map<u64, RangeElemRef>
+    priv mini_icons: Map<port_bytes.Guid, MiniIconEntry>
+    priv custom_mini_icons: Map<i32, u64>
+    priv next_mini_index: i32
+    priv class_image_lists: Map<u64, ClassImageList>
+    priv notifications: Map<u64, CmNotification>
+    priv active_notify_call: Option<(u64, u64)>
+    priv log_conf_handles: Map<u64, ResCursor>
+    priv conflict_lists: Map<u64, Vec<ResConflict>>
+    priv devquery_allocs: Map<u64, DevQueryAlloc>
+    priv async_queries: Map<u64, AsyncQuery>
+    priv sw_sessions: Map<u64, SwSession>
+    priv sw_allocs: Map<u64, u64>
+    priv prop_collectors: Map<u64, PropCollector>
+}
+
+/// Construct an empty, lazy `SetupApiBState` (infallible; allocates on demand).
+pub fn SetupApiBState.new() -> SetupApiBState {
+    SetupApiBState {
+        destroyed: false
+        next_cookie: 0x0000_5344_0000_0001u64
+        next_local_inst: LOCAL_DEVINST_START
+        heap: .None
+        vm_allocs: Map.new()
+        non_interactive: WIN32_FALSE
+        global_flags: 0u32
+        log_open: false
+        string_tables: Map.new()
+        dev_sets: Map.new()
+        machines: Set.new()
+        local_nodes: Map.new()
+        range_lists: Map.new()
+        range_elems: Map.new()
+        mini_icons: Map.new()
+        custom_mini_icons: Map.new()
+        next_mini_index: 19i32
+        class_image_lists: Map.new()
+        notifications: Map.new()
+        active_notify_call: .None
+        log_conf_handles: Map.new()
+        conflict_lists: Map.new()
+        devquery_allocs: Map.new()
+        async_queries: Map.new()
+        sw_sessions: Map.new()
+        sw_allocs: Map.new()
+        prop_collectors: Map.new()
+    }
+}
+
+/// Release all owned VM mappings, private `GuestHeap` segments, and tables.
+/// Idempotent; safe to call multiple times.
+pub fn SetupApiBState.destroy(mut st: SetupApiBState) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return
+    }
+    st.destroyed = true
+    let keys = st.vm_allocs.keys_view()
+    let to_free: Vec<(u64, u64)> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let va = keys[i]
+        if st.vm_allocs.lookup(va) is .Some(sz) {
+            to_free.push((va, sz))
+        }
+    }
+    for i in 0u64..to_free.len() {
+        let (va, sz) = to_free[i]
+        if va != 0u64 && sz != 0u64 {
+            let _ = port_guest_mem.GuestMemSys.vm_free(va, sz)
+        }
+    }
+    st.vm_allocs = Map.new()
+    if std.mem.take(mut st.heap) is .Some(h) {
+        let _ = (try h.destroy()).is_ok()
+    }
+    st.string_tables = Map.new()
+    st.dev_sets = Map.new()
+    st.machines = Set.new()
+    st.local_nodes = Map.new()
+    st.range_lists = Map.new()
+    st.range_elems = Map.new()
+    st.mini_icons = Map.new()
+    st.custom_mini_icons = Map.new()
+    st.class_image_lists = Map.new()
+    st.notifications = Map.new()
+    st.active_notify_call = .None
+    st.log_conf_handles = Map.new()
+    st.conflict_lists = Map.new()
+    st.devquery_allocs = Map.new()
+    st.async_queries = Map.new()
+    st.sw_sessions = Map.new()
+    st.sw_allocs = Map.new()
+    st.prop_collectors = Map.new()
+    st.log_open = false
+}
+
+/// Return `true` iff `.destroy()` has been called on `st`.
+pub fn SetupApiBState.is_destroyed(st: SetupApiBState) -> bool {
+    st.destroyed
+}
+
+/// Return the empty `.DataPtr` export list for uniform wiring contract parity.
+pub fn data_exports(_st: SetupApiBState) -> Vec<DataExport> {
+    []
+}
+
+/// Allocate the next opaque `0x00`-top-byte cookie handle.
+priv fn st_next_cookie(mut st: SetupApiBState) -> u64 {
+    let c = st.next_cookie
+    st.next_cookie = c + 1u64
+    if (st.next_cookie & 0xFF00_0000_0000_0000u64) != 0u64 || st.next_cookie == 0u64 {
+        st.next_cookie = 0x0000_5344_0000_0001u64
+    }
+    c
+}
+
+/// Allocate a page-rounded demand-zeroed guest-visible RW mapping tracked in `st`.
+priv fn st_vm_alloc(mut st: SetupApiBState, min_bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed {
+        return (0u64, 0u64)
+    }
+    let ps = port_guest_mem.page_size()
+    let eff_ps = if ps == 0u64 { 4096u64 } else { ps }
+    let req = if min_bytes == 0u64 { 1u64 } else { min_bytes }
+    let .Ok(mapped) = (try port_bytes.align_up_u64(req, eff_ps)) else { return (0u64, 0u64) }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, mapped, port_guest_mem.PROT_RW, false)) else {
+        return (0u64, 0u64)
+    }
+    if va == 0u64 {
+        return (0u64, 0u64)
+    }
+    st.vm_allocs.insert(va, mapped)
+    (va, mapped)
+}
+
+/// Release a guest-visible RW mapping previously returned by `st_vm_alloc`.
+priv fn st_vm_free(mut st: SetupApiBState, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 {
+        return
+    }
+    if st.vm_allocs.remove(va) is .Some(sz) {
+        let _ = port_guest_mem.GuestMemSys.vm_free(va, sz)
+    }
+}
+
+/// Allocate a guest-visible block via `SetupApiBHost` or fallback private `GuestHeap`.
+priv fn st_heap_alloc(mut st: SetupApiBState, size: u64, zero: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if st.destroyed {
+        return 0u64
+    }
+    let hosted = SetupApiBHost.heap_alloc(size, zero)
+    if hosted != 0u64 {
+        return hosted
+    }
+    let flags = if zero { 8u32 } else { 0u32 }
+    if st.heap is .None {
+        let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 65536u64, 0u64)) else { return 0u64 }
+        st.heap = .Some(move h)
+    }
+    let .Some(h) = std.mem.take(mut st.heap) else { return 0u64 }
+    let res = (try h.alloc(flags, size)).ok() ?? 0u64
+    st.heap = .Some(move h)
+    res
+}
+
+/// Reallocate a guest-visible block via `SetupApiBHost` or fallback private `GuestHeap`.
+priv fn st_heap_realloc(mut st: SetupApiBState, ptr: u64, size: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if ptr == 0u64 {
+        return st_heap_alloc(mut st, size, false)
+    }
+    if size == 0u64 {
+        st_heap_free(mut st, ptr)
+        return 0u64
+    }
+    if std.mem.take(mut st.heap) is .Some(h) {
+        if h.validate(ptr) {
+            let res = (try h.realloc(0u32, ptr, size)).ok() ?? 0u64
+            st.heap = .Some(move h)
+            return res
+        }
+        st.heap = .Some(move h)
+    }
+    SetupApiBHost.heap_realloc(ptr, size)
+}
+
+/// Free a guest-visible block via `SetupApiBHost` or fallback private `GuestHeap`.
+priv fn st_heap_free(mut st: SetupApiBState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if ptr == 0u64 {
+        return
+    }
+    if std.mem.take(mut st.heap) is .Some(h) {
+        if h.validate(ptr) {
+            let _ = (try h.free(ptr)).is_ok()
+            st.heap = .Some(move h)
+            return
+        }
+        st.heap = .Some(move h)
+    }
+    let _ = SetupApiBHost.heap_free(ptr)
+}
+
+// Scalar, LastError, wrapping arithmetic, and unaligned guest-VA helpers
+
+pub fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+pub fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+pub fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+pub fn low_i32(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+priv fn bool_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+priv fn hr_rax(hr: u32) -> u64 { hr.to_u64() }
+priv fn not32(x: u32) -> u32 { x ^ 0xFFFF_FFFFu32 }
+priv fn not64(x: u64) -> u64 { x ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+priv fn parse_u64_opt(s: str) -> Option<u64> { let r: Option<u64> = try std.num.parse_u64(s)
+ r }
+priv fn parse_i64_opt(s: str) -> Option<i64> { let r: Option<i64> = try std.num.parse_i64(s)
+ r }
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_neg_u64(a: u64) -> u64 { 0u64 - a }
+
+priv fn is_pow2_u64(x: u64) -> bool {
+    x != 0u64 && (x & (x - 1u64)) == 0u64
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    let s = a.to_u64() + b.to_u64()
+    if s > std.u32.MAX.to_u64() { std.u32.MAX } else { s.to_u32() }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { 0u32 }
+}
+
+priv fn set_err(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+/// Read Win64 stack argument `k` (`[rsp + 0x20 + k * 8]`) unaligned-safely.
+pub fn win64_arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.rsp == 0u64 { return 0u64 }
+            let .Ok(off) = (try port_bytes.checked_mul_u64(index - 4u64, 8u64)) else { return 0u64 }
+            let .Ok(tot) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_BASE, off)) else { return 0u64 }
+            let .Ok(addr) = (try port_bytes.checked_add_u64(a.rsp, tot)) else { return 0u64 }
+            guest_rd_u64(addr) ?? 0u64
+        }
+    }
+}
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if addr < GUEST_ADDR_MIN {
+        return false
+    }
+    match (try port_bytes.checked_add_u64(addr, len)) {
+        .Ok(end) => end <= GUEST_ADDR_MAX
+        .Err(_) => false
+    }
+}
+
+priv fn accessible(addr: u64, len: u64, write: bool) -> bool needs { SetupApiBHost } {
+    if len == 0u64 {
+        return true
+    }
+    if addr == 0u64 {
+        return false
+    }
+    match SetupApiBHost.check_memory(addr, len, write) {
+        .Some(ok) => ok
+        .None => is_valid_guest_span(addr, len)
+    }
+}
+
+priv fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if dst.len() == 0u64 { return true }
+    if !is_valid_guest_span(va, dst.len()) { return false }
+    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+}
+
+priv fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.len() == 0u64 { return true }
+    if !is_valid_guest_span(va, src.len()) { return false }
+    (try port_guest_mem.write_from(va, src)).is_ok()
+}
+
+priv fn guest_rd_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !is_valid_guest_span(va, len) { return .None }
+    let buf = vec_zeroed(len)
+    if !guest_read_exact(va, mut buf.items.slice_mut(0u64, len)) { return .None }
+    .Some(move buf)
+}
+
+priv fn guest_rd_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 1] = [0u8; 1]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(b[0u64])
+}
+
+priv fn guest_wr_u8(va: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 1] = [v]
+    guest_write_exact(va, b)
+}
+
+priv fn guest_rd_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 2] = [0u8; 2]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(std.bytes.load_u16_le(b, 0u64))
+}
+
+priv fn guest_wr_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut b, 0u64, v)
+    guest_write_exact(va, b)
+}
+
+priv fn guest_rd_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 4] = [0u8; 4]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(std.bytes.load_u32_le(b, 0u64))
+}
+
+priv fn guest_wr_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut b, 0u64, v)
+    guest_write_exact(va, b)
+}
+
+priv fn guest_rd_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 8] = [0u8; 8]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(std.bytes.load_u64_le(b, 0u64))
+}
+
+priv fn guest_wr_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut b, 0u64, v)
+    guest_write_exact(va, b)
+}
+
+priv fn guest_rd_guid(va: u64) -> Option<port_bytes.Guid> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(va, 16u64, false) { return .None }
+    let b: [u8; 16] = [0u8; 16]
+    if !guest_read_exact(va, mut b) { return .None }
+    .Some(port_bytes.Guid.from_le_bytes(b))
+}
+
+priv fn guest_wr_guid(va: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys } {
+    let b = g.to_le_bytes()
+    guest_write_exact(va, b)
+}
+
+priv fn guest_rd_devpropkey(va: u64) -> Option<DevPropKey> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(va, 20u64, false) { return .None }
+    let .Some(g) = guest_rd_guid(va) else { return .None }
+    let .Some(pid) = guest_rd_u32(va + 16u64) else { return .None }
+    .Some(DevPropKey { fmtid: g, pid })
+}
+
+priv fn guest_wr_devpropkey(va: u64, k: DevPropKey) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_guid(va, k.fmtid) && guest_wr_u32(va + 16u64, k.pid)
+}
+
+priv fn guest_zero(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 || !is_valid_guest_span(va, len) { return }
+    port_guest_mem.GuestMemSys.zero(va, len)
+}
+
+priv fn guest_opt_text(va: u64, wide: bool) -> Result<Option<str>, u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if va == 0u64 { return .Ok(.None) }
+    if wide {
+        let units = guest_rd_wstr_units(va, MAX_GUEST_STR_LEN)
+        let .Some(u) = units else { return .Err(ERROR_INVALID_PARAMETER) }
+        .Ok(.Some(u16_to_str_lossy(u.view_of())))
+    } else {
+        let bytes = guest_rd_cstr_bytes(va, MAX_GUEST_STR_LEN)
+        let .Some(b) = bytes else { return .Err(ERROR_INVALID_PARAMETER) }
+        match (try std.text.from_utf8_slice(b.view_of())) {
+            .Ok(s) => .Ok(.Some(move s))
+            .Err(_) => .Ok(.Some(bytes_latin1_to_str(b.view_of())))
+        }
+    }
+}
+
+priv fn guest_req_text(va: u64, wide: bool) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    match guest_opt_text(va, wide) {
+        .Ok(.Some(s)) => .Some(move s)
+        _ => .None
+    }
+}
+
+priv fn guest_rd_cstr_bytes(va: u64, max_len: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if va == 0u64 { return .None }
+    let out: Vec<u8> = []
+    for i in 0u64..max_len {
+        if !accessible(va + i, 1u64, false) { return .None }
+        let .Some(b) = guest_rd_u8(va + i) else { return .None }
+        if b == 0u8 { return .Some(move out) }
+        out.push(b)
+    }
+    .None
+}
+
+priv fn guest_rd_wstr_units(va: u64, max_units: u64) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if va == 0u64 { return .None }
+    let out: Vec<u16> = []
+    for i in 0u64..max_units {
+        let addr = va + i * 2u64
+        if !accessible(addr, 2u64, false) { return .None }
+        let .Some(u) = guest_rd_u16(addr) else { return .None }
+        if u == 0u16 { return .Some(move out) }
+        out.push(u)
+    }
+    .None
+}
+
+priv fn guest_rd_fixed_field(va: u64, units: u64, wide: bool) -> Result<Vec<u16>, u32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    if wide {
+        let out: Vec<u16> = []
+        for i in 0u64..units {
+            let .Some(u) = guest_rd_u16(va + i * 2u64) else { return .Err(ERROR_INVALID_PARAMETER) }
+            if u == 0u16 { return .Ok(move out) }
+            out.push(u)
+        }
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let raw: Vec<u8> = []
+    for i in 0u64..units {
+        let .Some(b) = guest_rd_u8(va + i) else { return .Err(ERROR_INVALID_PARAMETER) }
+        if b == 0u8 {
+            let s = match (try std.text.from_utf8_slice(raw.view_of())) {
+                .Ok(v) => move v
+                .Err(_) => bytes_latin1_to_str(raw.view_of())
+            }
+            return .Ok(win32_rt_base.utf8_to_utf16_units(s))
+        }
+        raw.push(b)
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+// Byte, UTF-8/UTF-16, ASCII, and GUID formatting helpers
+
+priv fn vec_zeroed(len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        v.push(0u8)
+    }
+    move v
+}
+
+priv fn vec_extend(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn push_u16_le(mut dst: Vec<u8>, v: u16) {
+    dst.push((v & 0xFFu16).to_u8())
+    dst.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut dst: Vec<u8>, v: u32) {
+    dst.push((v & 0xFFu32).to_u8())
+    dst.push(((v >> 8u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 16u32) & 0xFFu32).to_u8())
+    dst.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut dst: Vec<u8>, v: u64) {
+    push_u32_le(mut dst, (v & 0xFFFF_FFFFu64).to_u32())
+    push_u32_le(mut dst, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn rd_u16_le(b: [u8], off: u64) -> u16 { std.bytes.load_u16_le(b, off) }
+priv fn rd_u32_le(b: [u8], off: u64) -> u32 { std.bytes.load_u32_le(b, off) }
+priv fn rd_u64_le(b: [u8], off: u64) -> u64 { std.bytes.load_u64_le(b, off) }
+
+priv fn wr_u32_le(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn wr_u64_le(mut b: Vec<u8>, off: u64, v: u64) {
+    wr_u32_le(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    wr_u32_le(mut b, off + 4u64, ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn u16_to_le_bytes(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        push_u16_le(mut out, units[i])
+    }
+    move out
+}
+
+priv fn utf16le_lossy_str(bytes: [u8]) -> str {
+    (try win32_rt_base.utf16le_to_utf8_lossy(bytes)).ok() ?? ""
+}
+
+priv fn u16_to_str_lossy(units: [u16]) -> str {
+    let raw = u16_to_le_bytes(units)
+    utf16le_lossy_str(raw.view_of())
+}
+
+priv fn u16_to_str_strict(units: [u16]) -> Option<str> {
+    let raw = u16_to_le_bytes(units)
+    (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()
+}
+
+priv fn bytes_latin1_to_str(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xC0u8 | (b >> 6u8))
+            out.push_byte(0x80u8 | (b & 0x3Fu8))
+        }
+    }
+    match (try std.bytes.Bytes.into_str(move out)) {
+        .Ok(s) => move s
+        .Err(_) => ""
+    }
+}
+
+priv fn encode_text_z(s: str, wide: bool) -> (Vec<u8>, u64) {
+    if wide {
+        let raw = win32_rt_base.utf8_to_utf16le_z(s)
+        let units = raw.len() / 2u64
+        (move raw, units)
+    } else {
+        let raw = std.bytes.of_str(s)
+        raw.push(0u8)
+        let units = raw.len()
+        (move raw, units)
+    }
+}
+
+priv fn encode_text_noz(s: str, wide: bool) -> (Vec<u8>, u64) {
+    if wide {
+        let raw = win32_rt_base.utf8_to_utf16le(s)
+        let units = raw.len() / 2u64
+        (move raw, units)
+    } else {
+        let raw = std.bytes.of_str(s)
+        let units = raw.len()
+        (move raw, units)
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_starts_with_ic(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != std.text.ascii_lower(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_ends_with_ic(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if std.text.ascii_lower(s.byte(off + i)) != std.text.ascii_lower(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_is_ascii(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_nibble_u16(u: u16) -> Option<u8> {
+    if u >= 0x30u16 && u <= 0x39u16 { return .Some((u - 0x30u16).to_u8()) }
+    if u >= 0x41u16 && u <= 0x46u16 { return .Some((u - 0x41u16 + 10u16).to_u8()) }
+    if u >= 0x61u16 && u <= 0x66u16 { return .Some((u - 0x61u16 + 10u16).to_u8()) }
+    .None
+}
+
+priv fn hex_nibble_u8(b: u8) -> Option<u8> { hex_nibble_u16(b.to_u16()) }
+
+priv fn normalize_slashes(s: str) -> str { s.replace("/", "\\") }
+
+priv fn rfind_byte(s: str, ch: u8) -> Option<u64> {
+    let n = s.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == ch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn format_braced_guid_lower(g: port_bytes.Guid) -> str {
+    let inner = ascii_lower_str(g.to_string())
+    "{${inner}}"
+}
+
+priv fn format_braced_guid_upper(g: port_bytes.Guid) -> str {
+    let inner = ascii_upper_str(g.to_string())
+    "{${inner}}"
+}
+
+priv fn parse_braced_guid(s: str) -> Option<port_bytes.Guid> {
+    if s.len() != 38u64 || !str_is_ascii(s) { return .None }
+    if s.byte(0u64) != '{' || s.byte(37u64) != '}' { return .None }
+    if s.byte(9u64) != '-' || s.byte(14u64) != '-' || s.byte(19u64) != '-' || s.byte(24u64) != '-' {
+        return .None
+    }
+    let units: Vec<u16> = Vec.with_capacity(38u64)
+    for i in 0u64..38u64 {
+        units.push(s.byte(i).to_u16())
+    }
+    parse_braced_guid_u16(units.view_of())
+}
+
+priv fn parse_braced_guid_u16(u: [u16]) -> Option<port_bytes.Guid> {
+    if u.len() != 38u64 { return .None }
+    if u[0u64] != 0x7Bu16 || u[9u64] != 0x2Du16 || u[14u64] != 0x2Du16
+        || u[19u64] != 0x2Du16 || u[24u64] != 0x2Du16 || u[37u64] != 0x7Du16
+    {
+        return .None
+    }
+    let d1: u32 = 0u32
+    for i in 1u64..9u64 {
+        let .Some(n) = hex_nibble_u16(u[i]) else { return .None }
+        d1 = (d1 << 4u32) | n.to_u32()
+    }
+    let d2: u16 = 0u16
+    for i in 10u64..14u64 {
+        let .Some(n) = hex_nibble_u16(u[i]) else { return .None }
+        d2 = (d2 << 4u16) | n.to_u16()
+    }
+    let d3: u16 = 0u16
+    for i in 15u64..19u64 {
+        let .Some(n) = hex_nibble_u16(u[i]) else { return .None }
+        d3 = (d3 << 4u16) | n.to_u16()
+    }
+    let offs: [u64; 8] = [20u64, 22u64, 25u64, 27u64, 29u64, 31u64, 33u64, 35u64]
+    let d4: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        let o = offs[i]
+        let .Some(hi) = hex_nibble_u16(u[o]) else { return .None }
+        let .Some(lo) = hex_nibble_u16(u[o + 1u64]) else { return .None }
+        d4[i] = (hi << 4u8) | lo
+    }
+    .Some(port_bytes.Guid { data1: d1, data2: d2, data3: d3, data4: d4 })
+}
+
+priv fn parse_hex_u32_str(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8u64 { return .None }
+    let out: u32 = 0u32
+    for i in 0u64..s.len() {
+        let .Some(n) = hex_nibble_u8(s.byte(i)) else { return .None }
+        out = (out << 4u32) | n.to_u32()
+    }
+    .Some(out)
+}
+
+priv fn fmt_hex_u32_min4(v: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let raw: Vec<u8> = Vec.with_capacity(8u64)
+    let x = v
+    loop {
+        raw.push(digits.byte((x & 0xFu32).to_u64()))
+        x >>= 4u32
+        if x == 0u32 { break }
+    }
+    if 4u64 > raw.len() { raw.resize_u8(4u64, '0') }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = raw.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(raw[i])
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "0000" }
+}
+
+priv fn fmt_dec_u32_pad4(v: u32) -> str {
+    let d0 = ((v / 1000u32) % 10u32).to_u8() + '0'
+    let d1 = ((v / 100u32) % 10u32).to_u8() + '0'
+    let d2 = ((v / 10u32) % 10u32).to_u8() + '0'
+    let d3 = (v % 10u32).to_u8() + '0'
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    if v >= 10000u32 {
+        out.push_u64(v.to_u64())
+    } else {
+        out.push_byte(d0)
+        out.push_byte(d1)
+        out.push_byte(d2)
+        out.push_byte(d3)
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "0000" }
+}
+
+priv fn default_downcase_u16(ch: u16) -> u16 {
+    if ch >= 0x41u16 && ch <= 0x5Au16 { return ch + 32u16 }
+    if ch >= 0xC0u16 && ch <= 0xDEu16 && ch != 0xD7u16 { return ch + 32u16 }
+    if ch >= 0x0391u16 && ch <= 0x03ABu16 && ch != 0x03A2u16 { return ch + 32u16 }
+    if ch >= 0x0410u16 && ch <= 0x042Fu16 { return ch + 32u16 }
+    ch
+}
+
+priv fn default_mb_to_wide(code_page: u32, bytes: [u8]) -> Result<Vec<u16>, u32> {
+    if code_page != 0u32 && code_page != 65001u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let s = match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(v) => move v
+        .Err(_) => {
+            if code_page == 65001u32 {
+                return .Err(ERROR_INVALID_DATA)
+            }
+            bytes_latin1_to_str(bytes)
+        }
+    }
+    .Ok(win32_rt_base.utf8_to_utf16_units(s))
+}
+
+priv fn default_wide_to_mb(code_page: u32, units: [u16]) -> Result<Vec<u8>, u32> {
+    if code_page != 0u32 && code_page != 65001u32 {
+        return .Err(ERROR_INVALID_PARAMETER)
+    }
+    let s = u16_to_str_lossy(units)
+    .Ok(std.bytes.of_str(s))
+}
+
+priv fn hresult_from_win32(err: u32) -> u32 {
+    if err == 0u32 { S_OK_U32 } else { 0x8007_0000u32 | (err & 0xFFFFu32) }
+}
+
+priv fn hresult_from_setup_error(err: u32) -> u32 {
+    if err == 0u32 {
+        return S_OK_U32
+    }
+    if (err & 0xE000_0000u32) == 0xE000_0000u32 {
+        return 0x800F_0000u32 | (err & 0xFFFFu32)
+    }
+    if err.cast_signed() <= 0i32 {
+        return err
+    }
+    0x8007_0000u32 | (err & 0xFFFFu32)
+}
+
+priv fn is_path_component(value: str) -> bool {
+    if value.is_empty() || value == "." || value == ".." {
+        return false
+    }
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b == '\\' || b == '/' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' || b < 0x20u8 {
+            return false
+        }
+    }
+    let last = value.byte(value.len() - 1u64)
+    last != '.' && last != ' '
+}
+
+priv fn decode_utf16le_to_str(bytes: [u8]) -> Option<str> {
+    if (bytes.len() % 2u64) != 0u64 { return .None }
+    (try win32_rt_base.utf16le_to_utf8(bytes)).ok()
+}
+
+priv fn decode_utf16le_z_lossy(bytes: [u8]) -> Option<str> {
+    if (bytes.len() % 2u64) != 0u64 { return .None }
+    let n = bytes.len() / 2u64
+    let end = n
+    for i in 0u64..n {
+        if rd_u16_le(bytes, i * 2u64) == 0u16 {
+            end = i
+            break
+        }
+    }
+    .Some(utf16le_lossy_str(bytes[0u64..(end * 2u64)]))
+}
+
+priv fn guid_is_known_setup_class(g: port_bytes.Guid) -> bool {
+    g == GUID_HIDCLASS || g == GUID_DEVCLASS_DISPLAY
+}
+
+priv fn guid_is_known_iface_class(g: port_bytes.Guid) -> bool {
+    g == GUID_DEVINTERFACE_HID || g == GUID_DEVINTERFACE_DISPLAY_ADAPTER
+}

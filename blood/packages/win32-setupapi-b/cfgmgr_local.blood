@@ -1,0 +1,903 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/setupapi/cfgmgr/local.rs and
+// cfgmgr/registry/root.rs.
+// Adapted from Wine 12.0-rc2 dlls/setupapi/devinst.c (Copyright 2000 Andreas
+// Mohr for CodeWeavers) and include/cfgmgr32.h.
+
+/// Guest-owned root-enumerated (`ROOT\`) and software (`SWD\`) device nodes,
+/// interface registration/alias/detachment, devnode lifecycle operations
+/// (`47` exports), and `CM_Add_ID{A,W,_ExA,_ExW}` (`4` exports). Total: `51`.
+namespace win32_setupapi_b
+
+priv const CM_PROB_DISABLED: u32 = 0x16u32
+priv const CM_PROB_PHANTOM: u32 = 0x2Du32
+priv const CM_CREATE_DEVNODE_PHANTOM: u32 = 2u32
+priv const CM_CREATE_DEVNODE_GENERATE_ID: u32 = 4u32
+priv const CM_CREATE_DEVNODE_DO_NOT_INSTALL: u32 = 8u32
+
+@derive(Eq, Show)
+priv struct SoftwareInfo {
+    hardware: Vec<str>
+    compatible: Vec<str>
+    container: Option<port_bytes.Guid>
+    location: Option<str>
+    capabilities: u32
+}
+
+priv struct LocalInterface {
+    class_guid: port_bytes.Guid
+    path: str
+    reference: str
+    enabled: bool
+    removed: bool
+}
+
+priv struct LocalNode {
+    inst: u32
+    id: str
+    class_guid: port_bytes.Guid
+    description: Option<str>
+    software: Option<SoftwareInfo>
+    owner: u64
+    phantom: bool
+    removed: bool
+    problem: u32
+    interfaces: Vec<LocalInterface>
+}
+
+priv fn loc_node_present(n: LocalNode) -> bool { !n.phantom && !n.removed }
+priv fn loc_node_visible(n: LocalNode) -> bool { n.owner == 0u64 || loc_node_present(n) }
+
+priv fn loc_node_status(n: LocalNode) -> (u32, u32) {
+    let prob = if loc_node_present(n) { n.problem } else { CM_PROB_PHANTOM }
+    (0x2001u32 | (if prob != 0u32 { 0x400u32 } else { 0u32 }), prob)
+}
+
+priv fn loc_node_property_no_reg(n: LocalNode, prop: u32) -> Option<(u32, Vec<str>)> {
+    if prop == 0u32 {
+        return match n.description { .Some(s) => .Some((REG_SZ, [s.clone()])), .None => .None }
+    }
+    if prop == 7u32 {
+        if n.software.is_some() { return .Some((REG_SZ, ["SoftwareDevice"])) }
+        return .None
+    }
+    if prop == 8u32 { return .Some((REG_SZ, [format_braced_guid_lower(n.class_guid)])) }
+    if prop == 0x0Du32 {
+        if n.software is .Some(sw) {
+            return match sw.location { .Some(s) => .Some((REG_SZ, [s.clone()])), .None => .None }
+        }
+        return .None
+    }
+    if prop == SPDRP_BASE_CONTAINERID {
+        if n.software is .Some(sw) {
+            return match sw.container { .Some(g) => .Some((REG_SZ, [format_braced_guid_lower(g)])), .None => .None }
+        }
+        return .None
+    }
+    if prop == 0x16u32 {
+        return .Some((REG_SZ, [if n.software.is_some() { "SWD" } else { "ROOT" }]))
+    }
+    .None
+}
+
+priv fn loc_component(v: str) -> bool {
+    if v.is_empty() || v == "." || v == ".." { return false }
+    for i in 0u64..v.len() {
+        let b = v.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 || b == '\\' || b == '/' || b == '#' || b == ':' || b == ',' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn loc_entries(st: SetupApiBState, interfaces: bool, include_phantom: bool) -> Vec<DevEntryKind> {
+    let ks = st.local_nodes.keys_view()
+    let sorted: Vec<u32> = Vec.with_capacity(ks.len())
+    for i in 0u64..ks.len() { sorted.push(ks[i]) }
+    sorted.sort()
+    let out: Vec<DevEntryKind> = []
+    for i in 0u64..sorted.len() {
+        let inst = sorted[i]
+        let .Some(n) = st.local_nodes.get_view(inst) else { continue }
+        if !loc_node_visible(n) || (!include_phantom && !loc_node_present(n)) { continue }
+        if interfaces {
+            for j in 0u64..n.interfaces.len() {
+                let ep = n.interfaces[j]
+                let act = loc_node_present(n) && n.problem == 0u32 && !ep.removed && ep.enabled
+                if include_phantom || act {
+                    out.push(.Guest { inst, iface_path: .Some(ep.path.clone()) })
+                }
+            }
+        } else {
+            out.push(.Guest { inst, iface_path: .None })
+        }
+    }
+    move out
+}
+
+priv fn loc_by_number(st: SetupApiBState, inst: u32) -> Option<DevEntryKind> {
+    if st.local_nodes.contains(inst) { .Some(.Guest { inst, iface_path: .None }) } else { .None }
+}
+
+priv fn loc_by_id(st: SetupApiBState, id: str) -> Option<DevEntryKind> {
+    let ks = st.local_nodes.keys_view()
+    for i in 0u64..ks.len() {
+        let inst = ks[i]
+        if st.local_nodes.get_view(inst) is .Some(n) {
+            if loc_node_visible(n) && ascii_eq_ignore_case(n.id, id) {
+                return .Some(.Guest { inst, iface_path: .None })
+            }
+        }
+    }
+    .None
+}
+
+priv fn loc_by_path(st: SetupApiBState, path: str) -> Option<DevEntryKind> {
+    let all = loc_entries(st, true, true)
+    for i in 0u64..all.len() {
+        if dev_iface_path(all[i]) is .Some(p) && ascii_eq_ignore_case(p, path) {
+            return .Some(dev_clone(all[i]))
+        }
+    }
+    .None
+}
+
+priv fn loc_endpoint_path(node_id: str, cls: port_bytes.Guid, reference: str) -> Result<str, u32> {
+    if !reference.is_empty() && (!loc_component(reference) || reference.len() >= 200u64) {
+        return .Err(CR_INVALID_REFERENCE_STRING)
+    }
+    let flat = node_id.replace("\\", "#")
+    let base = "\\\\?\\${flat}#${format_braced_guid_lower(cls)}"
+    let full = if reference.is_empty() { move base } else { "${base}\\${reference}" }
+    .Ok(ascii_lower_str(full))
+}
+
+priv fn loc_insert_node(
+    mut st: SetupApiBState,
+    raw_name: str,
+    generate: bool,
+    cls: port_bytes.Guid,
+    move desc: Option<str>,
+    owner: u64,
+    phantom: bool,
+    move sw: Option<SoftwareInfo>,
+) -> Result<u32, u32> needs { SetupApiBHost } {
+    let name = ascii_upper_str(raw_name)
+    if name.len() >= 200u64 { return .Err(CR_INVALID_DEVICE_ID) }
+    if generate {
+        if !loc_component(name) || name.len() + 10u64 >= 200u64 { return .Err(CR_INVALID_DEVICE_ID) }
+    } else {
+        let parts = name.split("\\")
+        if parts.len() != 3u64 || !loc_component(parts[0u64]) || !loc_component(parts[1u64]) || !loc_component(parts[2u64]) {
+            return .Err(CR_INVALID_DEVICE_ID)
+        }
+        let bus = if sw.is_some() { "SWD\\" } else { "ROOT\\" }
+        if !name.starts_with(bus) {
+            return .Err(if cm_instance_entry(st, name).is_some() { CR_ALREADY_SUCH_DEVNODE } else { CR_ACCESS_DENIED })
+        }
+    }
+    let limit: u32 = if generate { 9999u32 } else { 0u32 }
+    let idx: u32 = 0u32
+    let fixed_id = if generate { "" } else { name.clone() }
+    loop {
+        let id = if generate { "ROOT\\${name}\\${fmt_dec_u32_pad4(idx)}" } else { "" }
+        let cur_id = if generate { id } else { fixed_id }
+        let dup = false
+        let ks = st.local_nodes.keys_view()
+        for i in 0u64..ks.len() {
+            if st.local_nodes.get_view(ks[i]) is .Some(n) && n.id == cur_id {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            if st.next_local_inst == std.u32.MAX { return .Err(CR_CREATE_BLOCKED) }
+            let inst = st.next_local_inst
+            st.next_local_inst += 1u32
+            let node = LocalNode {
+                inst
+                id: cur_id.clone()
+                class_guid: cls
+                description: match desc { .Some(s) => .Some(s.clone()), .None => .None }
+                software: sw_info_clone_opt(sw)
+                owner
+                phantom
+                removed: false
+                problem: 0u32
+                interfaces: []
+            }
+            match root_reserve_node(node, phantom) {
+                .Ok(_) => {
+                    st.local_nodes.insert(inst, move node)
+                    return .Ok(inst)
+                }
+                .Err(e) if e == CR_ALREADY_SUCH_DEVNODE => {}
+                .Err(cr) => return .Err(cr)
+            }
+        }
+        if idx >= limit { break }
+        idx += 1u32
+    }
+    .Err(if generate { CR_CREATE_BLOCKED } else { CR_ALREADY_SUCH_DEVNODE })
+}
+
+priv fn sw_info_clone_opt(o: Option<SoftwareInfo>) -> Option<SoftwareInfo> {
+    let .Some(sw) = o else { return .None }
+    let hw: Vec<str> = Vec.with_capacity(sw.hardware.len())
+    for i in 0u64..sw.hardware.len() { hw.push(sw.hardware[i].clone()) }
+    let cp: Vec<str> = Vec.with_capacity(sw.compatible.len())
+    for i in 0u64..sw.compatible.len() { cp.push(sw.compatible[i].clone()) }
+    .Some(SoftwareInfo {
+        hardware: move hw
+        compatible: move cp
+        container: sw.container
+        location: match sw.location { .Some(s) => .Some(s.clone()), .None => .None }
+        capabilities: sw.capabilities
+    })
+}
+
+priv fn loc_create(
+    mut st: SetupApiBState,
+    name: str,
+    generate: bool,
+    cls: port_bytes.Guid,
+    move desc: Option<str>,
+    owner: u64,
+    phantom: bool,
+) -> Result<u32, u32> needs { SetupApiBHost } {
+    loc_insert_node(mut st, name, generate, cls, move desc, owner, phantom, .None)
+}
+
+priv fn loc_software_node(
+    mut st: SetupApiBState,
+    name: str,
+    move desc: Option<str>,
+    move sw: SoftwareInfo,
+) -> Result<u32, u32> needs { SetupApiBHost } {
+    loc_insert_node(mut st, name, false, GUID_DEVCLASS_SWD, move desc, 0u64, true, .Some(move sw))
+}
+
+priv fn loc_register(mut st: SetupApiBState, inst: u32) -> Result<(), u32> needs { SetupApiBHost } {
+    let .Some(n) = st.local_nodes.remove(inst) else { return .Err(CR_NO_SUCH_DEVNODE) }
+    if !loc_node_present(n) {
+        if root_publish_node(n.id) is .Err(cr) {
+            st.local_nodes.insert(inst, move n)
+            return .Err(cr)
+        }
+        n.phantom = false
+    }
+    st.local_nodes.insert(inst, move n)
+    .Ok(())
+}
+
+priv fn loc_remove(mut st: SetupApiBState, inst: u32, owner: Option<u64>) -> Result<(), u32> needs {
+    SetupApiBHost,
+} {
+    let .Some(n) = st.local_nodes.remove(inst) else { return .Err(CR_NO_SUCH_DEVNODE) }
+    if owner is .Some(set_h) {
+        if n.owner != set_h || loc_node_present(n) {
+            st.local_nodes.insert(inst, move n)
+            return .Ok(())
+        }
+    }
+    if root_retire_node(n.id) is .Err(cr) {
+        st.local_nodes.insert(inst, move n)
+        return .Err(cr)
+    }
+    for i in 0u64..n.interfaces.len() {
+        let ep = n.interfaces[i]
+        let _ = root_retire_endpoint_path(ep.path, ep.class_guid)
+    }
+    .Ok(())
+}
+
+priv fn loc_unplug_software(mut st: SetupApiBState, inst: u32) -> Result<(), u32> needs { SetupApiBHost } {
+    let .Some(n) = st.local_nodes.remove(inst) else { return .Err(CR_INVALID_DEVNODE) }
+    if n.software.is_none() {
+        st.local_nodes.insert(inst, move n)
+        return .Err(CR_INVALID_DEVNODE)
+    }
+    n.phantom = true
+    for ep in mut n.interfaces {
+        ep.enabled = false
+    }
+    let res = root_set_phantom(n.id)
+    st.local_nodes.insert(inst, move n)
+    res
+}
+
+priv fn loc_attach(
+    mut st: SetupApiBState,
+    inst: u32,
+    cls: port_bytes.Guid,
+    reference: str,
+) -> Result<DevEntryKind, u32> needs { SetupApiBHost } {
+    let .Some(n) = st.local_nodes.remove(inst) else { return .Err(CR_NO_SUCH_DEVNODE) }
+    let path = match loc_endpoint_path(n.id, cls, reference) {
+        .Ok(p) => move p
+        .Err(cr) => {
+            st.local_nodes.insert(inst, move n)
+            return .Err(cr)
+        }
+    }
+    for i in 0u64..n.interfaces.len() {
+        if n.interfaces[i].path == path {
+            st.local_nodes.insert(inst, move n)
+            return .Ok(.Guest { inst, iface_path: .Some(move path) })
+        }
+    }
+    if root_reserve_endpoint_path(path, cls) is .Err(cr) {
+        st.local_nodes.insert(inst, move n)
+        return .Err(cr)
+    }
+    n.interfaces.push(LocalInterface {
+        class_guid: cls
+        path: path.clone()
+        reference: ascii_lower_str(reference)
+        enabled: false
+        removed: false
+    })
+    st.local_nodes.insert(inst, move n)
+    .Ok(.Guest { inst, iface_path: .Some(move path) })
+}
+
+priv fn loc_detach(mut st: SetupApiBState, e: DevEntryKind) -> Result<(), u32> needs { SetupApiBHost } {
+    let .Guest { inst, iface_path: .Some(path) } = e else { return .Err(CR_DEVICE_INTERFACE_ACTIVE) }
+    let .Some(n) = st.local_nodes.remove(inst) else { return .Err(CR_NO_SUCH_DEVNODE) }
+    let found: Option<u64> = .None
+    for i in 0u64..n.interfaces.len() {
+        if ascii_eq_ignore_case(n.interfaces[i].path, path) {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else {
+        st.local_nodes.insert(inst, move n)
+        return .Err(CR_NO_SUCH_DEVICE_INTERFACE)
+    }
+    let ep_path = n.interfaces[idx].path.clone()
+    let ep_cls = n.interfaces[idx].class_guid
+    if root_retire_endpoint_path(ep_path, ep_cls) is .Err(cr) {
+        st.local_nodes.insert(inst, move n)
+        return .Err(cr)
+    }
+    let keep: Vec<LocalInterface> = []
+    let len = n.interfaces.len()
+    for i in 0u64..len {
+        if (try n.interfaces.replace(i, LocalInterface { class_guid: port_bytes.Guid.nil(), path: "", reference: "", enabled: false, removed: true })) is .Ok(it) {
+            if i != idx { keep.push(move it) }
+        }
+    }
+    n.interfaces = move keep
+    st.local_nodes.insert(inst, move n)
+    .Ok(())
+}
+
+priv fn loc_alias(st: SetupApiBState, e: DevEntryKind, cls: port_bytes.Guid) -> Option<DevEntryKind> {
+    let .Guest { inst, iface_path: .Some(path) } = e else { return .None }
+    let .Some(n) = st.local_nodes.get_view(inst) else { return .None }
+    if n.removed { return .None }
+    let ref_opt: Option<str> = .None
+    for i in 0u64..n.interfaces.len() {
+        let ep = n.interfaces[i]
+        if ascii_eq_ignore_case(ep.path, path) {
+            if ep.removed || ep.class_guid == cls { return .None }
+            ref_opt = .Some(ep.reference.clone())
+            break
+        }
+    }
+    let .Some(want_ref) = ref_opt else { return .None }
+    for i in 0u64..n.interfaces.len() {
+        let ep = n.interfaces[i]
+        if !ep.removed && ep.class_guid == cls && ep.reference == want_ref {
+            return .Some(.Guest { inst, iface_path: .Some(ep.path.clone()) })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Exported CM_* local-node operations (47 exports)
+// ---------------------------------------------------------------------------
+
+pub fn op_cm_create_devnode(
+    mut st: SetupApiBState,
+    out: u64,
+    id_va: u64,
+    parent: u32,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if !accessible(out, 4u64, true) { return CR_INVALID_POINTER }
+    let .Some(raw) = guest_req_text(id_va, wide) else { return CR_INVALID_POINTER }
+    if (flags & not32(0xFu32)) != 0u32 { return CR_INVALID_FLAG }
+    if parent != ROOT_DEVINST {
+        return if cm_device(st, parent).is_some() { CR_CREATE_BLOCKED } else { CR_INVALID_DEVNODE }
+    }
+    let generate = (flags & CM_CREATE_DEVNODE_GENERATE_ID) != 0u32
+    let name = if generate && ascii_starts_with_ic(raw, "ROOT\\") {
+        raw[5u64..raw.len()].clone()
+    } else {
+        move raw
+    }
+    if name.is_empty() || name.len() >= 200u64 { return CR_INVALID_DEVICE_ID }
+    if generate {
+        if !loc_component(name) { return CR_INVALID_DEVICE_ID }
+    } else {
+        let parts = name.split("\\")
+        if parts.len() != 3u64 || !loc_component(parts[0u64]) || !loc_component(parts[1u64]) || !loc_component(parts[2u64]) {
+            return CR_INVALID_DEVICE_ID
+        }
+    }
+    let phantom = (flags & CM_CREATE_DEVNODE_PHANTOM) != 0u32
+    if !phantom && (flags & CM_CREATE_DEVNODE_DO_NOT_INSTALL) == 0u32 { return CR_ACCESS_DENIED }
+    match loc_create(mut st, name, generate, port_bytes.Guid.nil(), .None, 0u64, phantom) {
+        .Ok(inst) => {
+            let _ = guest_wr_u32(out, inst)
+            CR_SUCCESS
+        }
+        .Err(cr) => cr
+    }
+}
+
+priv fn loc_check_emit_path(path: str, out: u64, len_va: u64, wide: bool) -> Result<(Vec<u8>, u64), u32> needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if !accessible(len_va, 4u64, true) || out == 0u64 { return .Err(CR_INVALID_POINTER) }
+    let cap = (guest_rd_u32(len_va) ?? 0u32).to_u64()
+    if cap == 0u64 { return .Err(CR_INVALID_DATA) }
+    let (raw, units) = encode_text_z(path, wide)
+    if cap < units {
+        let _ = guest_wr_u32(len_va, units.to_u32())
+        return .Err(CR_BUFFER_SMALL)
+    }
+    if !accessible(out, raw.len(), true) { return .Err(CR_INVALID_POINTER) }
+    .Ok((move raw, units))
+}
+
+pub fn op_cm_get_device_interface_alias(
+    st: SetupApiBState,
+    path_va: u64,
+    class_va: u64,
+    out: u64,
+    len_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(path) = guest_req_text(path_va, wide) else { return CR_INVALID_POINTER }
+    let .Some(cls) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
+    if !accessible(len_va, 4u64, true) || out == 0u64 { return CR_INVALID_POINTER }
+    if (guest_rd_u32(len_va) ?? 0u32) == 0u32 { return CR_INVALID_DATA }
+    let .Some(orig) = cm_interface_entry(st, path) else { return CR_NO_SUCH_DEVICE_INTERFACE }
+    let .Some(found) = loc_alias(st, orig, cls) else { return CR_NO_SUCH_DEVICE_INTERFACE }
+    let .Some(apath) = dev_iface_path(found) else { return CR_NO_SUCH_DEVICE_INTERFACE }
+    let (raw, units) = match loc_check_emit_path(apath, out, len_va, wide) {
+        .Ok(v) => move v
+        .Err(cr) => return cr
+    }
+    let _ = guest_write_exact(out, raw.view_of())
+    let _ = guest_wr_u32(len_va, units.to_u32())
+    CR_SUCCESS
+}
+
+pub fn op_cm_register_device_interface(
+    mut st: SetupApiBState,
+    inst: u32,
+    class_va: u64,
+    ref_va: u64,
+    out: u64,
+    len_va: u64,
+    flags: u32,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(cls) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
+    let .Ok(ref_opt) = guest_opt_text(ref_va, wide) else { return CR_INVALID_POINTER }
+    if !accessible(len_va, 4u64, true) || out == 0u64 { return CR_INVALID_POINTER }
+    let .Some(entry) = cm_device(st, inst) else { return CR_INVALID_DEVNODE }
+    let ref_s = ref_opt ?? ""
+    if entry is .Guest { inst: gi, .. } {
+        let .Some(n) = st.local_nodes.get_view(gi) else { return CR_NO_SUCH_DEVNODE }
+        let p = match loc_endpoint_path(n.id, cls, ref_s) {
+            .Ok(v) => move v
+            .Err(cr) => return cr
+        }
+        let (raw, units) = match loc_check_emit_path(p, out, len_va, wide) {
+            .Ok(v) => move v
+            .Err(cr) => return cr
+        }
+        if loc_attach(mut st, gi, cls, ref_s) is .Err(cr) { return cr }
+        let _ = guest_write_exact(out, raw.view_of())
+        let _ = guest_wr_u32(len_va, units.to_u32())
+        return CR_SUCCESS
+    }
+    if dev_iface_guid(st, entry) == .Some(cls) && ref_s.is_empty() {
+        let .Some(p) = dev_iface_path(entry) else { return CR_NO_SUCH_DEVICE_INTERFACE }
+        let (raw, units) = match loc_check_emit_path(p, out, len_va, wide) {
+            .Ok(v) => move v
+            .Err(cr) => return cr
+        }
+        if reg_ensure_interface_parameters(st, entry) is .Err(e) { return reg_map_status(e) }
+        let _ = guest_write_exact(out, raw.view_of())
+        let _ = guest_wr_u32(len_va, units.to_u32())
+        return CR_SUCCESS
+    }
+    CR_ACCESS_DENIED
+}
+
+pub fn op_cm_unregister_device_interface(mut st: SetupApiBState, path_va: u64, flags: u32, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(p) = guest_req_text(path_va, wide) else { return CR_INVALID_POINTER }
+    let .Some(e) = cm_interface_entry(st, p) else { return CR_NO_SUCH_DEVICE_INTERFACE }
+    match loc_detach(mut st, e) { .Ok(_) => CR_SUCCESS, .Err(cr) => cr }
+}
+
+pub fn op_cm_reenumerate_devnode(st: SetupApiBState, node: u32, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if (flags & not32(7u32)) != 0u32 || (flags & 5u32) == 5u32 { return CR_INVALID_FLAG }
+    if !cm_known(st, node) { return CR_INVALID_DEVNODE }
+    if sup_has_privilege("SeLoadDriverPrivilege") == WIN32_FALSE { return CR_ACCESS_DENIED }
+    if (flags & 6u32) != 0u32 { return CR_CALL_NOT_IMPLEMENTED }
+    if node == ROOT_DEVINST { let _ = cm_snapshot(true, true) }
+    CR_SUCCESS
+}
+
+priv fn loc_change_problem(mut st: SetupApiBState, inst: u32, prob: u32, override_old: bool) -> u32 needs {
+    SetupApiBHost,
+} {
+    let .Some(n) = st.local_nodes.remove(inst) else {
+        return if cm_known(st, inst) { CR_NOT_DISABLEABLE } else { CR_INVALID_DEVNODE }
+    }
+    let res = if !loc_node_present(n) {
+        CR_NO_SUCH_DEVNODE
+    } else if n.problem == 0u32 || override_old || n.problem == prob {
+        n.problem = prob
+        CR_SUCCESS
+    } else {
+        CR_FAILURE
+    }
+    st.local_nodes.insert(inst, move n)
+    res
+}
+
+pub fn op_cm_set_devnode_problem(mut st: SetupApiBState, node: u32, prob: u32, flags: u32) -> u32 needs {
+    SetupApiBHost,
+} {
+    if (flags & not32(1u32)) != 0u32 { return CR_INVALID_FLAG }
+    if prob >= 0x3Au32 || prob == CM_PROB_PHANTOM { return CR_INVALID_DATA }
+    loc_change_problem(mut st, node, prob, flags != 0u32)
+}
+
+pub fn op_cm_disable_devnode(mut st: SetupApiBState, node: u32, flags: u32) -> u32 needs { SetupApiBHost } {
+    if (flags & not32(0xFu32)) != 0u32 { return CR_INVALID_FLAG }
+    if (flags & 10u32) != 0u32 { return CR_ACCESS_DENIED }
+    loc_change_problem(mut st, node, CM_PROB_DISABLED, true)
+}
+
+pub fn op_cm_enable_devnode(mut st: SetupApiBState, node: u32, flags: u32) -> u32 needs { SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    let .Some(n) = st.local_nodes.remove(node) else {
+        return if cm_known(st, node) { CR_ACCESS_DENIED } else { CR_INVALID_DEVNODE }
+    }
+    let res = if !loc_node_present(n) {
+        CR_NO_SUCH_DEVNODE
+    } else if n.problem == CM_PROB_DISABLED || n.problem == 0u32 {
+        n.problem = 0u32
+        CR_SUCCESS
+    } else {
+        CR_FAILURE
+    }
+    st.local_nodes.insert(node, move n)
+    res
+}
+
+priv fn op_cm_release_subtree(
+    mut st: SetupApiBState,
+    inst: u32,
+    flags: u32,
+    query: bool,
+    uninstall: bool,
+) -> u32 needs { SetupApiBHost } {
+    let allowed = if query { 1u32 } else if uninstall { 0u32 } else { 7u32 }
+    if (flags & not32(allowed)) != 0u32 { return CR_INVALID_FLAG }
+    if !st.local_nodes.contains(inst) {
+        if !cm_known(st, inst) { return CR_INVALID_DEVNODE }
+        if uninstall { return CR_ACCESS_DENIED }
+        return if query { 0x2Au32 } else { CR_REMOVE_VETOED }
+    }
+    if query { return CR_SUCCESS }
+    if (flags & 4u32) != 0u32 { return loc_change_problem(mut st, inst, CM_PROB_DISABLED, true) }
+    match loc_remove(mut st, inst, .None) { .Ok(_) => CR_SUCCESS, .Err(cr) => cr }
+}
+
+priv fn op_cm_request_eject_or_remove(
+    mut st: SetupApiBState,
+    node: u32,
+    veto_va: u64,
+    name_va: u64,
+    len: u32,
+    flags: u32,
+    eject: bool,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    if (flags & not32(if eject { 0u32 } else { 7u32 })) != 0u32 { return CR_INVALID_FLAG }
+    if veto_va != 0u64 && !accessible(veto_va, 4u64, true) { return CR_INVALID_POINTER }
+    let u_sz: u64 = if wide { 2u64 } else { 1u64 }
+    if name_va != 0u64 && (len == 0u32 || !accessible(name_va, len.to_u64() * u_sz, true)) {
+        return CR_INVALID_POINTER
+    }
+    let .Some(id) = cm_device_id_str(st, node) else { return CR_INVALID_DEVNODE }
+    if !eject && st.local_nodes.contains(node) {
+        return op_cm_release_subtree(mut st, node, flags, false, false)
+    }
+    let is_hid = match cm_device(st, node) { .Some(.Hid { .. }) => true, _ => false }
+    let txt = if is_hid { "" } else { move id }
+    let (raw, units) = encode_text_z(txt, wide)
+    if name_va != 0u64 && len.to_u64() < units { return CR_BUFFER_SMALL }
+    if veto_va != 0u64 { let _ = guest_wr_u32(veto_va, if is_hid { 12u32 } else { 10u32 }) }
+    if name_va != 0u64 { let _ = guest_write_exact(name_va, raw.view_of()) }
+    CR_REMOVE_VETOED
+}
+
+pub fn op_cm_move_devnode(st: SetupApiBState, from: u32, to: u32, flags: u32) -> u32 needs { SetupApiBHost } {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if !cm_known(st, from) || !cm_known(st, to) { return CR_INVALID_DEVNODE }
+    if from == to || from == ROOT_DEVINST { return CR_INVALID_DATA }
+    CR_ACCESS_DENIED
+}
+
+pub fn op_cm_register_device_driver(st: SetupApiBState, node: u32, flags: u32) -> u32 needs { SetupApiBHost } {
+    if (flags & not32(3u32)) != 0u32 { return CR_INVALID_FLAG }
+    if !cm_known(st, node) { return CR_INVALID_DEVNODE }
+    CR_ACCESS_DENIED
+}
+
+pub fn op_cm_setup_devnode(st: SetupApiBState, node: u32, flags: u32) -> u32 needs { SetupApiBHost } {
+    if flags > 8u32 { return CR_INVALID_FLAG }
+    if !cm_known(st, node) { return CR_INVALID_DEVNODE }
+    CR_ACCESS_DENIED
+}
+
+pub fn op_cm_get_global_state(out: u64, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if flags != 0u32 { return CR_INVALID_FLAG }
+    if !accessible(out, 4u64, true) { return CR_INVALID_POINTER }
+    let _ = guest_wr_u32(out, 0u32)
+    CR_SUCCESS
+}
+
+pub fn op_cmp_wait_no_pending_install_events(_timeout: u32) -> u32 { 0u32 }
+
+// ---------------------------------------------------------------------------
+// cfgmgr/registry/root.rs: root registry storage + CM_Add_ID* (4 exports)
+// ---------------------------------------------------------------------------
+
+priv fn root_reserve_key(path: str) -> Result<u64, u32> needs { SetupApiBHost } {
+    let (rc, hk, disp) = SetupApiBHost.reg_create_key(HKLM, path, KEY_READ_WRITE)
+    if rc != ERROR_SUCCESS { return .Err(reg_map_status(rc)) }
+    if disp != 1u32 {
+        let _ = SetupApiBHost.reg_close_key(hk)
+        return .Err(CR_ALREADY_SUCH_DEVNODE)
+    }
+    .Ok(hk)
+}
+
+priv fn root_wr_val(hk: u64, name: str, kind: u32, move bytes: Vec<u8>) -> Result<(), u32> needs {
+    SetupApiBHost,
+} {
+    let rc = SetupApiBHost.reg_set_value(hk, name, kind, bytes)
+    if rc == ERROR_SUCCESS { .Ok(()) } else { .Err(reg_map_status(rc)) }
+}
+
+priv fn root_wr_sz(hk: u64, name: str, val: str) -> Result<(), u32> needs { SetupApiBHost } {
+    root_wr_val(hk, name, REG_SZ, win32_rt_base.utf8_to_utf16le_z(val))
+}
+
+priv fn root_del_tree(path: str) -> Result<(), u32> needs { SetupApiBHost } {
+    let rc = SetupApiBHost.reg_delete_key(HKLM, path, true)
+    if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND { .Ok(()) } else { .Err(reg_map_status(rc)) }
+}
+
+priv fn root_reserve_node(n: LocalNode, phantom: bool) -> Result<(), u32> needs { SetupApiBHost } {
+    let path = "${ENUM_KEY}\\${n.id}"
+    let hk = root_reserve_key(path)?
+    let ok = true
+    let err_cr = CR_SUCCESS
+    if phantom {
+        let b: Vec<u8> = []
+        push_u32_le(mut b, 1u32)
+        if root_wr_val(hk, "Phantom", REG_DWORD, move b) is .Err(cr) {
+            ok = false
+            err_cr = cr
+        }
+    }
+    if ok {
+        if n.description is .Some(d) {
+            if root_wr_sz(hk, "DeviceDesc", d) is .Err(cr) {
+                ok = false
+                err_cr = cr
+            }
+        }
+    }
+    if ok {
+        let cls_nm: Option<str> = if n.software.is_some() {
+            .Some("SoftwareDevice")
+        } else {
+            reg_class_text(n.class_guid, KEY_CLASS_NAME)
+        }
+        if cls_nm is .Some(cn) {
+            if root_wr_sz(hk, "Class", cn) is .Err(cr) {
+                ok = false
+                err_cr = cr
+            }
+        }
+    }
+    if ok {
+        if root_wr_sz(hk, "ClassGUID", format_braced_guid_lower(n.class_guid)) is .Err(cr) {
+            ok = false
+            err_cr = cr
+        }
+    }
+    if ok && n.software is .Some(sw) {
+        if !sw.hardware.is_empty() {
+            let (raw, _) = cm_encode_multisz(sw.hardware.view_of(), true)
+            if root_wr_val(hk, "HardwareID", REG_MULTI_SZ, move raw) is .Err(cr) {
+                ok = false
+                err_cr = cr
+            }
+        }
+        if ok && !sw.compatible.is_empty() {
+            let (raw, _) = cm_encode_multisz(sw.compatible.view_of(), true)
+            if root_wr_val(hk, "CompatibleIDs", REG_MULTI_SZ, move raw) is .Err(cr) {
+                ok = false
+                err_cr = cr
+            }
+        }
+        if ok && sw.location is .Some(loc) {
+            if root_wr_sz(hk, "LocationInformation", loc) is .Err(cr) {
+                ok = false
+                err_cr = cr
+            }
+        }
+        if ok && sw.container is .Some(cg) {
+            if root_wr_sz(hk, "ContainerID", format_braced_guid_lower(cg)) is .Err(cr) {
+                ok = false
+                err_cr = cr
+            }
+        }
+        if ok && (sw.capabilities & 1u32) != 0u32 {
+            let cb: Vec<u8> = []
+            push_u32_le(mut cb, 4u32)
+            if root_wr_val(hk, "Capabilities", REG_DWORD, move cb) is .Err(cr) {
+                ok = false
+                err_cr = cr
+            }
+        }
+    }
+    let _ = SetupApiBHost.reg_close_key(hk)
+    if !ok {
+        let _ = root_del_tree(path)
+        return .Err(err_cr)
+    }
+    .Ok(())
+}
+
+priv fn root_publish_node(id: str) -> Result<(), u32> needs { SetupApiBHost } {
+    let hk = reg_open_hklm("${ENUM_KEY}\\${id}", KEY_SET_VALUE, 1u32)?
+    let rc = SetupApiBHost.reg_delete_value(hk, "Phantom")
+    let _ = SetupApiBHost.reg_close_key(hk)
+    if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND { .Ok(()) } else { .Err(reg_map_status(rc)) }
+}
+
+priv fn root_set_phantom(id: str) -> Result<(), u32> needs { SetupApiBHost } {
+    let hk = reg_open_hklm("${ENUM_KEY}\\${id}", KEY_SET_VALUE, 1u32)?
+    let b: Vec<u8> = []
+    push_u32_le(mut b, 1u32)
+    let res = root_wr_val(hk, "Phantom", REG_DWORD, move b)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    res
+}
+
+priv fn root_retire_node(id: str) -> Result<(), u32> needs { SetupApiBHost } {
+    root_del_tree("${ENUM_KEY}\\${id}")
+}
+
+priv fn root_iface_reg_path(sym_link: str, cls: port_bytes.Guid) -> Result<str, u32> {
+    if !sym_link.starts_with("\\\\?\\") { return .Err(CR_NO_SUCH_DEVICE_INTERFACE) }
+    let body = sym_link[4u64..sym_link.len()].clone()
+    let base = "${DEVICE_CLASSES}\\${format_braced_guid_lower(cls)}"
+    match (try body.find("\\")) {
+        .Ok(bs) => .Ok("${base}\\##?#${body[0u64..bs]}\\#${body[(bs + 1u64)..body.len()]}")
+        .Err(_) => .Ok("${base}\\##?#${body}\\#")
+    }
+}
+
+priv fn root_reserve_endpoint_path(sym_link: str, cls: port_bytes.Guid) -> Result<(), u32> needs {
+    SetupApiBHost,
+} {
+    let path = root_iface_reg_path(sym_link, cls)?
+    let hk = root_reserve_key(path)?
+    let res = root_wr_sz(hk, "SymbolicLink", sym_link)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    if res.is_err() { let _ = root_del_tree(path) }
+    res
+}
+
+priv fn root_retire_endpoint_path(sym_link: str, cls: port_bytes.Guid) -> Result<(), u32> needs {
+    SetupApiBHost,
+} {
+    let path = root_iface_reg_path(sym_link, cls)?
+    root_del_tree(path)
+}
+
+pub fn op_cm_add_id(st: SetupApiBState, inst: u32, id_va: u64, flags: u32, wide: bool) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    SetupApiBHost,
+} {
+    if (flags & not32(1u32)) != 0u32 { return CR_INVALID_FLAG }
+    let .Some(id) = guest_req_text(id_va, wide) else { return CR_INVALID_POINTER }
+    if id.is_empty() || id.len() >= 200u64 || id.contains(",") || id.contains("/") {
+        return CR_INVALID_DEVICE_ID
+    }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if b < 0x21u8 || b > 0x7Eu8 { return CR_INVALID_DEVICE_ID }
+    }
+    let .Some(entry) = cm_device(st, inst) else { return CR_INVALID_DEVNODE }
+    let .Guest { inst: gi, .. } = entry else { return CR_ACCESS_DENIED }
+    let .Some(n) = st.local_nodes.get_view(gi) else { return CR_NO_SUCH_DEVNODE }
+    if n.removed { return CR_NO_SUCH_DEVNODE }
+    let val_name = if flags == 0u32 { "HardwareID" } else { "CompatibleIDs" }
+    let hk = match reg_open_hklm("${ENUM_KEY}\\${n.id}", KEY_QUERY_VALUE | KEY_SET_VALUE, 1u32) {
+        .Ok(h) => h
+        .Err(cr) => return cr
+    }
+    let cur: Vec<str> = []
+    match reg_query_owned(hk, val_name, false) {
+        .Err(cr) => {
+            if cr != CR_NO_SUCH_VALUE {
+                let _ = SetupApiBHost.reg_close_key(hk)
+                return cr
+            }
+        }
+        .Ok(pv) => {
+            if pv.ty != REG_MULTI_SZ || !prop_valid_value(DEVPROP_TYPE_STRING_LIST, pv.data.view_of()) {
+                let _ = SetupApiBHost.reg_close_key(hk)
+                return CR_WRONG_TYPE
+            }
+            let .Some(txt) = decode_utf16le_to_str(pv.data.view_of()) else {
+                let _ = SetupApiBHost.reg_close_key(hk)
+                return CR_INVALID_DATA
+            }
+            let parts = txt.split("\0")
+            for i in 0u64..parts.len() {
+                if !parts[i].is_empty() { cur.push(parts[i].clone()) }
+            }
+        }
+    }
+    for i in 0u64..cur.len() {
+        if ascii_eq_ignore_case(cur[i], id) {
+            let _ = SetupApiBHost.reg_close_key(hk)
+            return CR_SUCCESS
+        }
+    }
+    cur.push(move id)
+    let (raw, _) = cm_encode_multisz(cur.view_of(), true)
+    if !prop_valid_value(DEVPROP_TYPE_STRING_LIST, raw.view_of()) {
+        let _ = SetupApiBHost.reg_close_key(hk)
+        return CR_INVALID_DATA
+    }
+    let res = root_wr_val(hk, val_name, REG_MULTI_SZ, move raw)
+    let _ = SetupApiBHost.reg_close_key(hk)
+    match res { .Ok(_) => CR_SUCCESS, .Err(cr) => cr }
+}
