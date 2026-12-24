@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{faultrep,wdscore,wevtapi,wmiutils}.rs,
+// faultrep/{local460,queue271}.rs, and wevtapi/{archive,classic,evt137,format,
+// query,retail51}.rs.
+// Upstream Wine 12.0-rc2 dlls/faultrep/faultrep.c (Copyright 2007 Peter Dons
+// Tychsen) and Wine 11.23 dlls/{wdscore,wevtapi,wmiutils}/ (Copyright (C) the
+// Wine project authors, LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Core constants, Wave W5 slot `0xB1` dispatch band layout, COM vtable slot
+/// layout, error/status codes, and public contract types for
+/// `win32_t3_diag_wmi_2`.
+namespace win32_t3_diag_wmi_2
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL key for `faultrep.dll` (identity-mapped by `canonical_dll`).
+pub const FAULTREP_DLL: str = "faultrep.dll"
+/// Canonical lowercase DLL key for `wdscore.dll` (identity-mapped by `canonical_dll`).
+pub const WDSCORE_DLL: str = "wdscore.dll"
+/// Canonical lowercase DLL key for `wevtapi.dll` (identity-mapped by `canonical_dll`).
+pub const WEVTAPI_DLL: str = "wevtapi.dll"
+/// Canonical lowercase DLL key for `wmiutils.dll` (identity-mapped by `canonical_dll`).
+pub const WMIUTILS_DLL: str = "wmiutils.dll"
+
+/// All 4 canonical DLLs covered by Wave W5 slice `0xB1` (ASCII-sorted).
+pub const SLICE_DLL_NAMES: [str; 4] = [
+    "faultrep.dll"
+    "wdscore.dll"
+    "wevtapi.dll"
+    "wmiutils.dll"
+]
+
+/// All 4 slice DLLs are absent from `port-runner`'s `BUILTIN_DLL_NAMES` (`162`)
+/// and must be appended when wiring slot `0xB1`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 4] = [
+    "faultrep.dll"
+    "wdscore.dll"
+    "wevtapi.dll"
+    "wmiutils.dll"
+]
+
+/// Reserved Wave W5 slot `0xB1` dispatch base (16 MiB band, stride 16).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_B100_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0xB1` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_B200_0000u64
+
+/// Total concrete `.FnPtr` primary exports owned by this package (`150`).
+pub const EXPORT_COUNT: u64 = 150u64
+/// Total writable `.DataPtr` exports owned by this package (`2`: `wdscore.dll` globals).
+pub const DATA_EXPORT_COUNT: u64 = 2u64
+/// Total `.Forward` entries owned by this package (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Total fixed PE ordinals owned by this package (`0`).
+pub const ORDINAL_COUNT: u64 = 0u64
+/// Exclusive upper bound of the primary `.FnPtr` dispatch range.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal `wmiutils.dll` COM vtable dispatch tokens (`stride = 16`).
+pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
+/// Fixed token-index stride allocated per COM interface (`4 * 64 = 256` tokens).
+pub const COM_IFACE_TOKEN_STRIDE: u64 = 64u64
+/// Number of distinct synthetic `wmiutils.dll` COM interfaces.
+pub const COM_IFACE_COUNT: u64 = 4u64
+/// Exclusive upper bound of the internal COM vtable token range.
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_IFACE_COUNT * COM_IFACE_TOKEN_STRIDE * DISPATCH_STRIDE)
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP + 0x20]` = arg 4).
+pub const WIN64_HOST_CALL_STACK_ARGS_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP + 0x28]` = arg 4).
+pub const WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET: u64 = 0x28u64
+
+/// Dense COM interface IDs (`0..4`) for `wmiutils.dll`.
+priv const IFACE_WMI_CF: u32 = 0u32
+priv const IFACE_WMI_PATH: u32 = 1u32
+priv const IFACE_WMI_KEYLIST: u32 = 2u32
+priv const IFACE_WMI_STATUS: u32 = 3u32
+
+priv const IFACE_SLOT_COUNTS: [u64; 4] = [5u64, 29u64, 13u64, 5u64]
+priv const TOTAL_VTABLE_SLOTS: u64 = 52u64
+
+/// Byte offsets of the 2 mutable `wdscore.dll` `.DataPtr` globals inside the
+/// separate `PROT_RW` data page (never mixed with the `PROT_READ` vtable page).
+priv const DATA_OFF_ENABLE_DIAG_MODE: u64 = 0u64
+priv const DATA_SIZE_ENABLE_DIAG_MODE: u64 = 4u64
+priv const DATA_OFF_KERNEL32: u64 = 8u64
+priv const DATA_SIZE_KERNEL32: u64 = 8u64
+
+// Primary export slot IDs (contiguous per-DLL ranges).
+priv const ID_FAULTREP_BASE: u32 = 0u32
+priv const ID_WDSCORE_BASE: u32 = 7u32
+priv const ID_WDS_CURRENT_IP: u64 = 11u64 // 7 + 4 (`CurrentIP`)
+priv const ID_WEVTAPI_BASE: u32 = 102u32
+priv const ID_WMIUTILS_BASE: u32 = 146u32
+
+// ---------------------------------------------------------------------------
+// Shared Win32 / NTSTATUS / HRESULT / WBEM / EVT error constants
+// ---------------------------------------------------------------------------
+
+priv const ERR_SUCCESS: u32 = 0u32
+priv const ERR_FILE_NOT_FOUND: u32 = 2u32
+priv const ERR_PATH_NOT_FOUND: u32 = 3u32
+priv const ERR_ACCESS_DENIED: u32 = 5u32
+priv const ERR_INVALID_HANDLE: u32 = 6u32
+priv const ERR_NOT_ENOUGH_MEMORY: u32 = 8u32
+priv const ERR_INVALID_DATA: u32 = 13u32
+priv const ERR_WRITE_FAULT: u32 = 29u32
+priv const ERR_NOT_SUPPORTED: u32 = 50u32
+priv const ERR_FILE_EXISTS: u32 = 80u32
+priv const ERR_INVALID_PARAMETER: u32 = 87u32
+priv const ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+priv const ERR_BUSY: u32 = 170u32
+priv const ERR_ALREADY_EXISTS: u32 = 183u32
+priv const ERR_MORE_DATA: u32 = 234u32
+priv const ERR_NO_MORE_ITEMS: u32 = 259u32
+priv const ERR_ARITHMETIC_OVERFLOW: u32 = 534u32
+priv const ERR_NOACCESS: u32 = 998u32
+priv const ERR_NOT_FOUND: u32 = 1168u32
+priv const ERR_INVALID_INDEX: u32 = 1413u32
+priv const ERR_EVENTLOG_FILE_CORRUPT: u32 = 1500u32
+priv const ERR_RPC_S_SERVER_UNAVAILABLE: u32 = 1722u32
+priv const ERR_EVT_INVALID_QUERY: u32 = 15001u32
+priv const ERR_EVT_PUBLISHER_METADATA_NOT_FOUND: u32 = 15002u32
+priv const ERR_EVT_CHANNEL_NOT_FOUND: u32 = 15007u32
+priv const ERR_EVT_MESSAGE_NOT_FOUND: u32 = 15027u32
+priv const ERR_EVT_MESSAGE_ID_NOT_FOUND: u32 = 15028u32
+priv const ERR_EVT_UNRESOLVED_VALUE_INSERT: u32 = 15029u32
+
+/// `EFaultRepRetVal::frrvOk`.
+pub const FRRV_OK: u32 = 0u32
+/// `EFaultRepRetVal::frrvOkQueued`.
+pub const FRRV_OK_QUEUED: u32 = 2u32
+/// `EFaultRepRetVal::frrvErr`.
+pub const FRRV_ERR: u32 = 3u32
+/// `EFaultRepRetVal::frrvErrNoDW`.
+pub const FRRV_ERR_NO_DW: u32 = 4u32
+
+/// `STATUS_SUCCESS` (`0x00000000`).
+pub const NT_STATUS_SUCCESS: i32 = 0i32
+/// `STATUS_UNSUCCESSFUL` (`0xC0000001`).
+pub const NT_STATUS_UNSUCCESSFUL: i32 = -0x3FFF_FFFFi32
+/// `STATUS_INVALID_PARAMETER` (`0xC000000D`).
+pub const NT_STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3i32
+/// `STATUS_ACCESS_DENIED` (`0xC0000022`).
+pub const NT_STATUS_ACCESS_DENIED: i32 = -0x3FFF_FFDEi32
+
+priv const HR_S_OK: i32 = 0i32
+priv const HR_S_FALSE: i32 = 1i32
+priv const HR_E_NOINTERFACE: i32 = -0x7FFF_BFFEi32
+priv const HR_E_POINTER: i32 = -0x7FFF_BFFDi32
+priv const HR_E_OUTOFMEMORY: i32 = -0x7FF8_FFF2i32
+priv const HR_E_INVALIDARG: i32 = -0x7FF8_FFA9i32
+priv const HR_CLASS_E_NOAGGREGATION: i32 = -0x7FFB_FEF0i32
+priv const HR_CLASS_E_CLASSNOTAVAILABLE: i32 = -0x7FFB_FEEFi32
+priv const HR_WBEM_E_INVALID_PARAMETER: i32 = -0x7FFB_EFF8i32 // 0x8004_1008
+priv const HR_WBEM_E_NOT_AVAILABLE: i32 = -0x7FFB_EFF7i32     // 0x8004_1009
+priv const HR_WBEM_E_INVALID_OBJECT_PATH: i32 = -0x7FFB_EFC6i32 // 0x8004_103A
+priv const HR_WBEM_E_BUFFER_TOO_SMALL: i32 = -0x7FFB_EFC4i32  // 0x8004_103C
+
+// Shared registry & file constants
+priv const REG_SZ: u32 = 1u32
+priv const REG_EXPAND_SZ: u32 = 2u32
+priv const REG_BINARY: u32 = 3u32
+priv const REG_DWORD: u32 = 4u32
+priv const REG_QWORD: u32 = 11u32
+priv const KEY_SET_VALUE: u32 = 0x0000_0002u32
+priv const KEY_READ: u32 = 0x0002_0019u32
+priv const KEY_ALL_LOCAL: u32 = 0x000F_003Fu32
+
+priv const GENERIC_READ: u32 = 0x8000_0000u32
+priv const GENERIC_WRITE: u32 = 0x4000_0000u32
+priv const GENERIC_READ_WRITE: u32 = 0xC000_0000u32
+priv const FILE_SHARE_READ: u32 = 0x0000_0001u32
+priv const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003u32
+priv const CREATE_NEW: u32 = 1u32
+priv const CREATE_ALWAYS: u32 = 2u32
+priv const OPEN_EXISTING: u32 = 3u32
+priv const OPEN_ALWAYS: u32 = 4u32
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+priv const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080u32
+priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400u32
+priv const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+priv const FILE_TYPE_DISK: u32 = 1u32
+
+/// 100-nanosecond ticks between 1601-01-01 and 1970-01-01.
+priv const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000u64
+
+/// 16-bit/8-bit registry queue ranking mode passed to `DiagWmi2Host.reg_publish_queue_entry`.
+pub const QUEUE_RANK_SQUEUE_ENTRY: u32 = 0u32
+/// 8-byte little-endian `FILETIME` queue ranking mode (`KernelFaults` / `ShutdownEvents`).
+pub const QUEUE_RANK_FILETIME64: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Public contract types
+// ---------------------------------------------------------------------------
+
+/// Errors returned by `DiagWmi2State.new()` / `.with_dispatch_base()`.
+@derive(Copy, Eq, Show)
+pub enum StateError {
+    NullDispatchBase
+    ZeroDispatchStride
+    DispatchOverflow
+    Memory(port_guest_mem.MemError)
+    Heap(win32_rt_base.HeapError)
+}
+
+/// Errors returned by `register_exports_at()`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counters returned by `register_exports*` / `register_data_exports` / `register_all`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Descriptor for a writable `.DataPtr` export (`wdscore.dll!g_Kernel32`,
+/// `wdscore.dll!g_bEnableDiagnosticMode`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Descriptor for a `.Forward` export (always empty for slot `0xB1`).
+@derive(Eq, Show)
+pub struct ForwardExport {
+    pub dll: str
+    pub name: str
+    pub target_dll: str
+    pub target_name: str
+}
+
+/// Decoded internal `wmiutils.dll` COM vtable dispatch token.
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+/// Distinguishes a host-handled heap allocation (`0` = OOM) from an unwired host.
+@derive(Copy, Eq, Show)
+pub enum HostPtrResult {
+    Handled(u64)
+    Unavailable
+}
+
+/// Live loaded guest module descriptor returned by `DiagWmi2Host`.
+@derive(Eq, Show)
+pub struct LoadedModuleInfo {
+    pub base: u64
+    pub size: u64
+    pub path: str
+}
+
+/// Result of querying the current guest process's main PE image.
+@derive(Eq, Show)
+pub enum LoaderMainModule {
+    None
+    Inconsistent
+    Loaded {
+        pub base: u64
+        pub size: u64
+        pub path: str
+    }
+}
+
+/// Win32 `SYSTEMTIME` (UTC).
+@derive(Copy, Default, Eq, Show)
+pub struct SystemTime {
+    pub year: u16 = 0u16
+    pub month: u16 = 0u16
+    pub day_of_week: u16 = 0u16
+    pub day: u16 = 0u16
+    pub hour: u16 = 0u16
+    pub minute: u16 = 0u16
+    pub second: u16 = 0u16
+    pub milliseconds: u16 = 0u16
+}
+
+/// Win64 integer/pointer arguments (40 bytes; zero XMM exports or COM methods
+/// exist in slot `0xB1`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Build `Win64Args` from `InterpStop.HostCall` (`stack_args_va = rsp + 0x20`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Build `Win64Args` from raw callee entry (`stack_args_va = rsp + 0x28`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Build `Win64Args` directly from registers and an explicit `stack_args_va`.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Build `Win64Args` from a `win32_abi_core.Context` (at `HostCall`).
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    let rsp = ctx.gpr[win32_abi_core.RSP]
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_ARGS_OFFSET) ?? 0u64 }
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        stack_args_va: sva
+    }
+}
+
+/// Read Win64 argument slot `index` (`0..3` from `rcx..r9`, `4+` from guest stack).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument slot `index`.
+pub fn Win64Args.u32_at(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 16 bits of Win64 argument slot `index`.
+pub fn Win64Args.u16_at(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    low_u16(a.arg(index))
+}

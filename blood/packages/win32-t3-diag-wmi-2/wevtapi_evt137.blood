@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wevtapi/evt137.rs.
+// Ported from Wine 11.23 dlls/wevtapi/ (LGPL-2.1-or-later) and Port Factory
+// contributors. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Retail `wevtapi.dll` configuration assertion/retraction
+/// (`EvtIntAssertConfig`, `EvtIntRetractConfig`) and asynchronous event
+/// reporting (`EvtIntReportEventAndSourceAsync`).
+namespace win32_t3_diag_wmi_2
+
+priv const EVT_RPC_CHANNEL_PATH: u32 = 0u32
+priv const EVT_RPC_PUBLISHER_NAME: u32 = 1u32
+
+priv const EVT_MAX_CHANNELS: u64 = 4096u64
+priv const EVT_MAX_ASSERTED_PUBLISHERS: u64 = 1024u64
+priv const EVT_MAX_CHANNEL_EVENTS: u64 = 4096u64
+priv const EVT_MAX_REG_ENUM_KEYS: u32 = 2048u32
+priv const EVT_MAX_CHANNEL_PATH_SEGMENTS: u32 = 16u32
+priv const EVT_MAX_SOURCE_CHARS: u64 = 512u64
+priv const EVT_MAX_REPORT_STRING_CHARS: u64 = 31_839u64
+priv const EVT_MAX_ETW_DESCRIPTORS: u64 = 128u64
+priv const EVT_MAX_ETW_PAYLOAD: u64 = 65_535u64 - 80u64
+
+priv const WINEVT_CHANNELS_KEY: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels"
+priv const WINEVT_PUBLISHERS_KEY: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers"
+
+priv const WINEVENT_KEYWORD_CLASSIC: u64 = 0x8000_0000_0000_0000u64
+priv const WINEVENT_KEYWORD_AUDIT_FAILURE: u64 = 0x0010_0000_0000_0000u64
+priv const WINEVENT_KEYWORD_AUDIT_SUCCESS: u64 = 0x0020_0000_0000_0000u64
+
+priv struct AssertedPublisher {
+    name: str
+    guid: [u8; 16]
+    guid_text: Option<str>
+    resource_file: Option<str>
+    message_file: Option<str>
+    parameter_file: Option<str>
+}
+
+priv fn evt137_read_config_path(ptr: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let s = match read_guest_wstr_strict(ptr, EVT_MAX_RPC_CHANNEL_LEN) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if s.is_empty()
+        || is_ascii_ws_only(s)
+        || s.contains("\\")
+        || s.contains("..")
+        || s.starts_with("/")
+        || s.ends_with("/")
+        || s.contains("//")
+    {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    for cp in s.chars() {
+        if cp < 0x20u32 { return .Err(ERR_INVALID_PARAMETER) }
+    }
+    .Ok(s)
+}
+
+priv fn evt137_parse_guid_braced(s0: str) -> Option<[u8; 16]> {
+    let s = trim_ascii(s0)
+    if s.len() != 38u64 || !s.starts_with("{") || !s.ends_with("}") { return .None }
+    if s.byte(9u64) != 45u8 || s.byte(14u64) != 45u8 || s.byte(19u64) != 45u8 || s.byte(24u64) != 45u8 {
+        return .None
+    }
+    let .Some(d1) = parse_hex_u64(s[1u64..9u64].clone()) else { return .None }
+    let .Some(d2) = parse_hex_u64(s[10u64..14u64].clone()) else { return .None }
+    let .Some(d3) = parse_hex_u64(s[15u64..19u64].clone()) else { return .None }
+    let .Some(d4_hi) = parse_hex_u64(s[20u64..24u64].clone()) else { return .None }
+    let .Some(d4_lo) = parse_hex_u64(s[25u64..37u64].clone()) else { return .None }
+    let out: [u8; 16] = [0u8; 16]
+    wr_u32_le(mut out, 0u64, low_u32(d1))
+    wr_u16_le(mut out, 4u64, low_u16(d2))
+    wr_u16_le(mut out, 6u64, low_u16(d3))
+    out[8] = ((d4_hi >> 8u64) & 0xFFu64).to_u8()
+    out[9] = (d4_hi & 0xFFu64).to_u8()
+    out[10] = ((d4_lo >> 40u64) & 0xFFu64).to_u8()
+    out[11] = ((d4_lo >> 32u64) & 0xFFu64).to_u8()
+    out[12] = ((d4_lo >> 24u64) & 0xFFu64).to_u8()
+    out[13] = ((d4_lo >> 16u64) & 0xFFu64).to_u8()
+    out[14] = ((d4_lo >> 8u64) & 0xFFu64).to_u8()
+    out[15] = (d4_lo & 0xFFu64).to_u8()
+    .Some(out)
+}
+
+priv fn evt137_is_valid_win_path(path: str) -> bool {
+    let t = trim_ascii(path)
+    if t.is_empty() || t.starts_with("/") { return false }
+    let i: u64 = 0u64
+    while i < t.len() {
+        let start = i
+        while i < t.len() && t.byte(i) != 92u8 && t.byte(i) != 47u8 {
+            if t.byte(i) == 0u8 { return false }
+            i += 1u64
+        }
+        if i - start == 2u64 && t.byte(start) == 46u8 && t.byte(start + 1u64) == 46u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn evt137_query_reg_u64(hkey: u64, name: str) -> Result<Option<u64>, u32> needs { DiagWmi2Host } {
+    let (ty, buf) = match DiagWmi2Host.reg_query_value(hkey, .Some(name.clone())) {
+        .Ok(v) => v
+        .Err(ERR_FILE_NOT_FOUND) => return .Ok(.None)
+        .Err(ERR_PATH_NOT_FOUND) => return .Ok(.None)
+        .Err(ERR_NOT_SUPPORTED) => return .Err(ERR_NOT_SUPPORTED)
+        .Err(_) => return .Err(ERR_INVALID_DATA)
+    }
+    if ty == REG_QWORD && buf.len() == 8u64 { return .Ok(.Some(rd_u64_le(buf.view_of(), 0u64))) }
+    if ty == REG_DWORD && buf.len() == 4u64 { return .Ok(.Some(rd_u32_le(buf.view_of(), 0u64).to_u64())) }
+    .Err(ERR_INVALID_DATA)
+}
+
+priv fn evt137_expand_env(text: str, reg_type: u32) -> Result<str, u32> needs { DiagWmi2Host } {
+    if reg_type != REG_EXPAND_SZ || !text.contains("%") { return .Ok(text.clone()) }
+    match DiagWmi2Host.expand_env_strings(text) {
+        .Some(s) if s.len() < 32_767u64 => .Ok(s)
+        _ => .Err(ERR_INVALID_DATA)
+    }
+}
+
+priv fn evt137_canonical_subpath(root_key: u64, sub_key: u64) -> Option<str> needs { DiagWmi2Host } {
+    let .Some(rp) = DiagWmi2Host.reg_key_path(root_key) else { return .None }
+    let .Some(kp) = DiagWmi2Host.reg_key_path(sub_key) else { return .None }
+    if kp.len() <= rp.len() + 1u64 || !kp.starts_with(rp) || kp.byte(rp.len()) != 92u8 { return .None }
+    .Some(kp[rp.len() + 1u64..kp.len()].clone().replace("\\", "/"))
+}
+
+priv fn evt137_enum_subkeys(parent: u64) -> Vec<str> needs { DiagWmi2Host } {
+    let out: Vec<str> = []
+    for idx in 0u32..EVT_MAX_REG_ENUM_KEYS {
+        match DiagWmi2Host.reg_enum_subkey(parent, idx) {
+            .Ok(.Some(name)) if !name.is_empty() => out.push(name)
+            .Ok(_) => break
+            .Err(ERR_NO_MORE_ITEMS) => break
+            .Err(_) => {}
+        }
+    }
+    move out
+}
+
+priv fn evt137_resolve_pub_from_guid(guid_str: str) -> Option<str> needs { DiagWmi2Host } {
+    let .Ok(k) = DiagWmi2Host.reg_open_hklm("$WINEVT_PUBLISHERS_KEY\\$guid_str", KEY_READ) else { return .None }
+    let res = evt_query_reg_string(k, .None)
+    DiagWmi2Host.reg_close(k)
+    match res {
+        .Ok(.Some((name, _))) if !is_ascii_ws_only(name) => .Some(name)
+        _ => .None
+    }
+}
+
+priv fn evt137_load_channel_open(hkey: u64, mut cfg: ChannelConfig) -> Result<(), u32> needs {
+    DiagWmi2Host
+} {
+    match evt_query_reg_dword(hkey, "Enabled") { .Ok(.Some(v)) => cfg.enabled = v != 0u32, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_dword(hkey, "Isolation") {
+        .Ok(.Some(v)) => { if v > 2u32 { return .Err(ERR_INVALID_PARAMETER) }; cfg.isolation = v }
+        .Ok(.None) => {}, .Err(e) => return .Err(e)
+    }
+    match evt_query_reg_dword(hkey, "Type") {
+        .Ok(.Some(v)) => { if v > 3u32 { return .Err(ERR_INVALID_PARAMETER) }; cfg.channel_type = v }
+        .Ok(.None) => {}, .Err(e) => return .Err(e)
+    }
+    match evt_query_reg_string(hkey, .Some("OwningPublisher")) {
+        .Ok(.Some((owner, _))) => if !is_ascii_ws_only(owner) {
+            cfg.owning_publisher = if owner.starts_with("{") && owner.ends_with("}") {
+                evt137_resolve_pub_from_guid(owner) ?? owner
+            } else { owner }
+        }
+        .Ok(.None) => {}, .Err(e) => return .Err(e)
+    }
+    match evt_query_reg_string(hkey, .Some("ChannelAccess")) {
+        .Ok(.Some((sddl, _))) if !sddl.is_empty() => cfg.access_sddl = sddl
+        .Ok(_) => {}, .Err(e) => return .Err(e)
+    }
+    match evt_query_reg_dword(hkey, "Retention") { .Ok(.Some(v)) => cfg.retention = v != 0u32, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_dword(hkey, "AutoBackup") { .Ok(.Some(v)) => cfg.auto_backup = v != 0u32, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt137_query_reg_u64(hkey, "MaxSize") { .Ok(.Some(v)) => cfg.max_size = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_string(hkey, .Some("FileName")) {
+        .Ok(.Some((p, ty))) => {
+            let exp = match evt137_expand_env(p, ty) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if !exp.is_empty() {
+                if !evt137_is_valid_win_path(exp) { return .Err(ERR_INVALID_PARAMETER) }
+                cfg.log_file_path = exp
+            }
+        }
+        .Ok(.None) => {}, .Err(e) => return .Err(e)
+    }
+    match evt_query_reg_dword(hkey, "Level") { .Ok(.Some(v)) => cfg.level = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt137_query_reg_u64(hkey, "Keywords") { .Ok(.Some(v)) => cfg.keywords = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_string(hkey, .Some("ControlGuid")) {
+        .Ok(.Some((gs, _))) => if evt137_parse_guid_braced(gs) is .Some(g) { cfg.control_guid = g }
+        .Ok(.None) => {}, .Err(e) => return .Err(e)
+    }
+    match evt_query_reg_dword(hkey, "BufferSize") { .Ok(.Some(v)) => cfg.buffer_size = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_dword(hkey, "MinBuffers") { .Ok(.Some(v)) => cfg.min_buffers = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_dword(hkey, "MaxBuffers") { .Ok(.Some(v)) => cfg.max_buffers = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_dword(hkey, "Latency") { .Ok(.Some(v)) => cfg.latency = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_dword(hkey, "ClockType") { .Ok(.Some(v)) => cfg.clock_type = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_dword(hkey, "SidType") { .Ok(.Some(v)) => cfg.sid_type = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    match evt_query_reg_dword(hkey, "FileMax") { .Ok(.Some(v)) => cfg.file_max = v, .Ok(.None) => {}, .Err(e) => return .Err(e) }
+    .Ok(())
+}
+
+priv fn evt137_load_channel(ch_name: str, move existing: Option<ChannelConfig>) -> Result<ChannelConfig, u32> needs {
+    DiagWmi2Host
+} {
+    let ch_root = match DiagWmi2Host.reg_open_hklm(WINEVT_CHANNELS_KEY, KEY_READ) {
+        .Ok(h) => h
+        .Err(ERR_NOT_SUPPORTED) => return .Err(ERR_NOT_SUPPORTED)
+        .Err(_) => return .Ok(existing ?? channel_config_default(ch_name, false, 0u32))
+    }
+    let key = match DiagWmi2Host.reg_open_subkey(ch_root, ch_name, KEY_READ) {
+        .Ok(h) => h
+        .Err(ERR_NOT_SUPPORTED) => { DiagWmi2Host.reg_close(ch_root); return .Err(ERR_NOT_SUPPORTED) }
+        .Err(_) => {
+            DiagWmi2Host.reg_close(ch_root)
+            return .Ok(existing ?? channel_config_default(ch_name, false, 0u32))
+        }
+    }
+    let canon = evt137_canonical_subpath(ch_root, key) ?? ch_name.clone()
+    let base = existing ?? channel_config_default(canon, false, 0u32)
+    base.name = canon
+    let res = evt137_load_channel_open(key, mut base)
+    DiagWmi2Host.reg_close(key)
+    DiagWmi2Host.reg_close(ch_root)
+    match res {
+        .Ok(()) => .Ok(move base)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn evt137_verify_resource_file(path: str) -> Result<(), u32> needs { DiagWmi2Host } {
+    if !evt137_is_valid_win_path(path) { return .Err(ERR_INVALID_PARAMETER) }
+    let fh = match DiagWmi2Host.file_open(path, GENERIC_READ, FILE_SHARE_READ_WRITE, OPEN_EXISTING, 0u32) {
+        .Ok(h) => h
+        .Err(e) => return .Err(if e != 0u32 { e } else { ERR_FILE_NOT_FOUND })
+    }
+    let ft = DiagWmi2Host.file_type(fh)
+    let _ = DiagWmi2Host.file_close(fh)
+    if ft != FILE_TYPE_DISK { return .Err(ERR_INVALID_PARAMETER) }
+    .Ok(())
+}
+
+priv fn evt137_load_publisher(path: str) -> Result<AssertedPublisher, u32> needs { DiagWmi2Host } {
+    let matched_sub: Option<str> = .None
+    let matched_key: u64 = 0u64
+    let resolved_name = path.clone()
+    match DiagWmi2Host.reg_open_hklm(WINEVT_PUBLISHERS_KEY, KEY_READ) {
+        .Err(ERR_NOT_SUPPORTED) => return .Err(ERR_NOT_SUPPORTED)
+        .Err(_) => {}
+        .Ok(pub_root) => {
+            if DiagWmi2Host.reg_open_subkey(pub_root, path, KEY_READ) is .Ok(dk) {
+                let canon = evt137_canonical_subpath(pub_root, dk) ?? path.clone()
+                match evt_query_reg_string(dk, .None) {
+                    .Ok(.Some((dn, _))) if !is_ascii_ws_only(dn) => resolved_name = dn
+                    .Ok(_) => resolved_name = canon.clone()
+                    .Err(e) => { DiagWmi2Host.reg_close(dk); DiagWmi2Host.reg_close(pub_root); return .Err(e) }
+                }
+                matched_sub = .Some(canon)
+                matched_key = dk
+            } else {
+                let subs = evt137_enum_subkeys(pub_root)
+                for i in 0u64..subs.len() {
+                    let sub = subs[i].clone()
+                    let .Ok(k) = DiagWmi2Host.reg_open_subkey(pub_root, sub, KEY_READ) else { continue }
+                    if eq_ignore_ascii_case(sub, path) {
+                        resolved_name = match evt_query_reg_string(k, .None) {
+                            .Ok(.Some((dn, _))) if !is_ascii_ws_only(dn) => dn
+                            _ => sub.clone()
+                        }
+                        matched_sub = .Some(sub)
+                        matched_key = k
+                        break
+                    }
+                    if evt_query_reg_string(k, .None) is .Ok(.Some((dn, _))) && eq_ignore_ascii_case(dn, path) {
+                        matched_sub = .Some(sub)
+                        resolved_name = dn
+                        matched_key = k
+                        break
+                    }
+                    DiagWmi2Host.reg_close(k)
+                }
+            }
+            DiagWmi2Host.reg_close(pub_root)
+        }
+    }
+    let resource_file: Option<str> = .None
+    let message_file: Option<str> = .None
+    let parameter_file: Option<str> = .None
+    let guid_text: Option<str> = .None
+    let guid = deterministic_publisher_guid(resolved_name)
+    if matched_sub is .Some(sub) {
+        if evt137_parse_guid_braced(sub) is .Some(g) {
+            guid = g
+            guid_text = .Some(sub)
+        }
+        if matched_key != 0u64 {
+            match evt_query_reg_string(matched_key, .Some("ResourceFileName")) {
+                .Ok(.Some((raw, ty))) => match evt137_expand_env(raw, ty) {
+                    .Ok(exp) => if !exp.is_empty() {
+                        if evt137_verify_resource_file(exp) is .Err(e) { DiagWmi2Host.reg_close(matched_key); return .Err(e) }
+                        resource_file = .Some(exp)
+                    }
+                    .Err(e) => { DiagWmi2Host.reg_close(matched_key); return .Err(e) }
+                }
+                .Ok(.None) => {}
+                .Err(e) => { DiagWmi2Host.reg_close(matched_key); return .Err(e) }
+            }
+            match evt_query_reg_string(matched_key, .Some("MessageFileName")) {
+                .Ok(.Some((raw, ty))) => match evt137_expand_env(raw, ty) {
+                    .Ok(exp) => if !exp.is_empty() {
+                        if !evt137_is_valid_win_path(exp) { DiagWmi2Host.reg_close(matched_key); return .Err(ERR_INVALID_PARAMETER) }
+                        message_file = .Some(exp)
+                    }
+                    .Err(e) => { DiagWmi2Host.reg_close(matched_key); return .Err(e) }
+                }
+                .Ok(.None) => {}
+                .Err(e) => { DiagWmi2Host.reg_close(matched_key); return .Err(e) }
+            }
+            match evt_query_reg_string(matched_key, .Some("ParameterFileName")) {
+                .Ok(.Some((raw, ty))) => match evt137_expand_env(raw, ty) {
+                    .Ok(exp) => if !exp.is_empty() {
+                        if !evt137_is_valid_win_path(exp) { DiagWmi2Host.reg_close(matched_key); return .Err(ERR_INVALID_PARAMETER) }
+                        parameter_file = .Some(exp)
+                    }
+                    .Err(e) => { DiagWmi2Host.reg_close(matched_key); return .Err(e) }
+                }
+                .Ok(.None) => {}
+                .Err(e) => { DiagWmi2Host.reg_close(matched_key); return .Err(e) }
+            }
+            DiagWmi2Host.reg_close(matched_key)
+        }
+    }
+    .Ok(AssertedPublisher { name: resolved_name, guid, guid_text, resource_file, message_file, parameter_file })
+}
+
+priv fn evt137_walk_pub_channels(
+    parent: u64,
+    prefix: str,
+    depth: u32,
+    visited: u32,
+    pub_cfg: AssertedPublisher,
+    mut owned: Vec<ChannelConfig>,
+) -> Result<u32, u32> needs { DiagWmi2Host } {
+    if depth >= EVT_MAX_CHANNEL_PATH_SEGMENTS || visited >= EVT_MAX_REG_ENUM_KEYS { return .Ok(visited) }
+    let vis = visited
+    let subs = evt137_enum_subkeys(parent)
+    for i in 0u64..subs.len() {
+        if vis >= EVT_MAX_REG_ENUM_KEYS { break }
+        vis += 1u32
+        let seg = subs[i].clone()
+        if seg.is_empty() || seg.contains("\\") || seg.contains("..") { continue }
+        let bad = for cp in seg.chars() { if cp < 0x20u32 { break true } } else { false }
+        if bad { continue }
+        let ch_name = if prefix.is_empty() { seg.clone() } else { "$prefix/$seg" }
+        if win32_rt_base.utf16_code_unit_len(ch_name) > EVT_MAX_RPC_CHANNEL_LEN { continue }
+        let .Ok(k) = DiagWmi2Host.reg_open_subkey(parent, seg, KEY_READ) else { continue }
+        if evt_query_reg_string(k, .Some("OwningPublisher")) is .Ok(.Some((owner_raw, _))) {
+            let match_name = eq_ignore_ascii_case(owner_raw, pub_cfg.name)
+            let match_guid = match pub_cfg.guid_text {
+                .Some(g) => eq_ignore_ascii_case(owner_raw, g)
+                .None => false
+            }
+            if match_name || match_guid {
+                let def = channel_config_default(ch_name, false, 0u32)
+                match evt137_load_channel_open(k, mut def) {
+                    .Ok(()) => {
+                        def.owning_publisher = pub_cfg.name.clone()
+                        owned.push(move def)
+                    }
+                    .Err(e) => { DiagWmi2Host.reg_close(k); return .Err(e) }
+                }
+            }
+        }
+        let wres = evt137_walk_pub_channels(k, ch_name, depth + 1u32, vis, pub_cfg, mut owned)
+        DiagWmi2Host.reg_close(k)
+        match wres {
+            .Ok(nv) => vis = nv
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(vis)
+}
+
+priv fn evt_int_assert_config(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let res = evt137_assert_impl(mut state, session, path_ptr, flags)
+    match res {
+        .Ok(()) => { set_last_err(ERR_SUCCESS); 1u32 }
+        .Err(e) => { set_last_err(e); 0u32 }
+    }
+}
+
+priv fn evt137_assert_impl(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(ERR_INVALID_PARAMETER) }
+    if evt_validate_session(state.evt, session) is .Err(e) { return .Err(e) }
+    let name = match evt137_read_config_path(path_ptr) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    if flags == EVT_RPC_CHANNEL_PATH {
+        let key = to_ascii_lower(name)
+        let existing: Option<ChannelConfig> = match state.evt.channels.lookup(key.clone()) {
+            .Some(c) => {
+                if !c.asserted { return .Err(ERR_ACCESS_DENIED) }
+                .Some(move c)
+            }
+            .None => .None
+        }
+        let updated = match evt137_load_channel(name, move existing) { .Ok(c) => move c, .Err(e) => return .Err(e) }
+        updated.asserted = true
+        if !state.evt.channels.contains(key) && state.evt.channels.len() >= EVT_MAX_CHANNELS {
+            return .Err(ERR_NOT_ENOUGH_MEMORY)
+        }
+        state.evt.channels.insert(key, move updated)
+        return .Ok(())
+    }
+    let pub_cfg = match evt137_load_publisher(name) { .Ok(p) => move p, .Err(e) => return .Err(e) }
+    let owned: Vec<ChannelConfig> = []
+    if DiagWmi2Host.reg_open_hklm(WINEVT_CHANNELS_KEY, KEY_READ) is .Ok(ch_root) {
+        let wres = evt137_walk_pub_channels(ch_root, "", 0u32, 0u32, pub_cfg, mut owned)
+        DiagWmi2Host.reg_close(ch_root)
+        if wres is .Err(e) { return .Err(e) }
+    }
+    let added: u64 = 0u64
+    for i in 0u64..owned.len() {
+        let ck = to_ascii_lower(owned[i].name.clone())
+        if state.evt.channels.get_view(ck) is .Some(c) {
+            if !c.asserted { return .Err(ERR_ACCESS_DENIED) }
+        } else {
+            added += 1u64
+        }
+    }
+    if state.evt.channels.len() + added > EVT_MAX_CHANNELS { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+    let pk = to_ascii_lower(pub_cfg.name)
+    if !state.evt.asserted_publishers.contains(pk) && state.evt.asserted_publishers.len() >= EVT_MAX_ASSERTED_PUBLISHERS {
+        return .Err(ERR_NOT_ENOUGH_MEMORY)
+    }
+    state.evt.asserted_publishers.insert(pk, move pub_cfg)
+    for i in 0u64..owned.len() {
+        let cfg = owned[i].clone()
+        cfg.asserted = true
+        let ck = to_ascii_lower(cfg.name)
+        state.evt.channels.insert(ck, move cfg)
+    }
+    .Ok(())
+}
+
+priv fn evt_int_retract_config(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    match evt137_retract_impl(mut state, session, path_ptr, flags) {
+        .Ok(()) => { set_last_err(ERR_SUCCESS); 1u32 }
+        .Err(e) => { set_last_err(e); 0u32 }
+    }
+}
+
+priv fn evt137_retract_impl(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(ERR_INVALID_PARAMETER) }
+    if evt_validate_session(state.evt, session) is .Err(e) { return .Err(e) }
+    let name = match evt137_read_config_path(path_ptr) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    if flags == EVT_RPC_CHANNEL_PATH {
+        let key = to_ascii_lower(name)
+        if state.evt.channels.get_view(key) is .Some(c) && !c.asserted { return .Err(ERR_ACCESS_DENIED) }
+        let _ = state.evt.channels.remove(key.clone())
+        let _ = state.evt.events.remove(key)
+        return .Ok(())
+    }
+    let targets: Vec<str> = [name.clone()]
+    if name.starts_with("{") && name.ends_with("}") {
+        if evt137_resolve_pub_from_guid(name) is .Some(rn) { targets.push(rn) }
+    }
+    let matched: Vec<str> = []
+    for k in state.evt.asserted_publishers.keys_view() {
+        if state.evt.asserted_publishers.get_view(k) is .Some(p) {
+            let hit = for ti in 0u64..targets.len() {
+                if eq_ignore_ascii_case(p.name, targets[ti]) { break true }
+                if p.guid_text is .Some(gt) && eq_ignore_ascii_case(gt, targets[ti]) { break true }
+            } else { false }
+            if hit { matched.push(k.clone()) }
+        }
+    }
+    for i in 0u64..matched.len() {
+        if state.evt.asserted_publishers.remove(matched[i]) is .Some(rem) {
+            targets.push(rem.name)
+            if rem.guid_text is .Some(gt) { targets.push(gt) }
+        }
+    }
+    let drop_keys: Vec<str> = []
+    for k in state.evt.channels.keys_view() {
+        if state.evt.channels.get_view(k) is .Some(c) && c.asserted {
+            for ti in 0u64..targets.len() {
+                if eq_ignore_ascii_case(c.owning_publisher, targets[ti]) { drop_keys.push(k.clone()); break }
+            }
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        let dk = drop_keys[i].clone()
+        let _ = state.evt.channels.remove(dk.clone())
+        let _ = state.evt.events.remove(dk)
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// EvtIntReportEventAndSourceAsync
+// ---------------------------------------------------------------------------
+
+priv fn evt137_map_classic_type(ev_type: u16) -> (u8, u64) {
+    match ev_type {
+        0x0001u16 => (2u8, WINEVENT_KEYWORD_CLASSIC)
+        0x0002u16 => (3u8, WINEVENT_KEYWORD_CLASSIC)
+        0x0004u16 => (4u8, WINEVENT_KEYWORD_CLASSIC)
+        0x0008u16 => (0u8, WINEVENT_KEYWORD_CLASSIC | WINEVENT_KEYWORD_AUDIT_SUCCESS)
+        0x0010u16 => (0u8, WINEVENT_KEYWORD_CLASSIC | WINEVENT_KEYWORD_AUDIT_FAILURE)
+        _ => (0u8, WINEVENT_KEYWORD_CLASSIC)
+    }
+}
+
+priv fn evt_int_report_event_and_source_async(
+    mut state: DiagWmi2State,
+    thread_ctx: u64,
+    src_ptr: u64,
+    ev_type: u16,
+    ev_cat: u16,
+    ev_id: u32,
+    sid_ptr: u64,
+    num_strings: u16,
+    data_size: u32,
+    strings_ptr: u64,
+    raw_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    match evt137_report_impl(mut state, thread_ctx, src_ptr, ev_type, ev_cat, ev_id, sid_ptr, num_strings, data_size, strings_ptr, raw_ptr) {
+        .Ok(()) => { set_last_err(ERR_SUCCESS); 1u32 }
+        .Err(e) => { set_last_err(e); 0u32 }
+    }
+}
+
+priv fn evt137_report_impl(
+    mut state: DiagWmi2State,
+    thread_ctx: u64,
+    src_ptr: u64,
+    ev_type: u16,
+    ev_cat: u16,
+    ev_id: u32,
+    sid_ptr: u64,
+    num_strings: u16,
+    data_size: u32,
+    strings_ptr: u64,
+    raw_ptr: u64,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if (data_size != 0u32 && raw_ptr == 0u64) || (num_strings != 0u16 && strings_ptr == 0u64) || src_ptr == 0u64 {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let src_units = match read_guest_wide_units_checked(src_ptr, EVT_MAX_SOURCE_CHARS) { .Ok(u) => move u, .Err(e) => return .Err(e) }
+    let src_text = decode_u16_units_lossy(src_units.view_of())
+    src_units.push(0u16)
+    let src_cch = low_u16(src_units.len())
+
+    let sid_bytes: Vec<u8> = if sid_ptr == 0u64 {
+        []
+    } else {
+        let hdr = match checked_read_bytes(sid_ptr, 8u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+        if hdr[0] != 1u8 || hdr[1] > 15u8 { return .Err(ERR_INVALID_PARAMETER) }
+        let tlen = 8u64 + 4u64 * hdr[1].to_u64()
+        match checked_read_bytes(sid_ptr, tlen) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    }
+    let desc_count = 7u64
+        + (if sid_bytes.is_empty() { 0u64 } else { 1u64 })
+        + num_strings.to_u64()
+        + (if data_size != 0u32 { 1u64 } else { 0u64 })
+    if desc_count > EVT_MAX_ETW_DESCRIPTORS { return .Err(ERR_INVALID_PARAMETER) }
+
+    let str_units_list: Vec<Vec<u16>> = []
+    if num_strings > 0u16 {
+        let pbytes = match checked_read_bytes(strings_ptr, num_strings.to_u64() * 8u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+        for i in 0u64..num_strings.to_u64() {
+            let addr = rd_u64_le(pbytes.view_of(), i * 8u64)
+            if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+            let u = match read_guest_wide_units_checked(addr, EVT_MAX_REPORT_STRING_CHARS) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            u.push(0u16)
+            str_units_list.push(move u)
+        }
+    }
+    let raw_data: Vec<u8> = if data_size == 0u32 {
+        []
+    } else {
+        if data_size.to_u64() > EVT_MAX_ETW_PAYLOAD { return .Err(ERR_ARITHMETIC_OVERFLOW) }
+        match checked_read_bytes(raw_ptr, data_size.to_u64()) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    }
+
+    let payload_len = 22u64 + src_units.len() * 2u64 + sid_bytes.len()
+    for i in 0u64..str_units_list.len() {
+        let .Some(next) = checked_add64(payload_len, str_units_list[i].len() * 2u64) else { return .Err(ERR_ARITHMETIC_OVERFLOW) }
+        payload_len = next
+    }
+    let .Some(final_len) = checked_add64(payload_len, raw_data.len()) else { return .Err(ERR_ARITHMETIC_OVERFLOW) }
+    if final_len > EVT_MAX_ETW_PAYLOAD { return .Err(ERR_ARITHMETIC_OVERFLOW) }
+
+    let (level, keywords) = evt137_map_classic_type(ev_type)
+    let time_created = DiagWmi2Host.now_filetime()
+    let desc: [u8; 16] = [0u8; 16]
+    desc[4] = level
+    wr_u16_le(mut desc, 6u64, ev_cat)
+    wr_u64_le(mut desc, 8u64, keywords)
+
+    let payload = std.bytes.Bytes.with_capacity(final_len)
+    let lens: Vec<u32> = Vec.with_capacity(desc_count)
+    payload.push_u64_le(time_created); lens.push(8u32)
+    payload.push_u32_le(ev_id); lens.push(4u32)
+    payload.push_u16_le(src_cch); lens.push(2u32)
+    let src_le = u16_units_to_le_bytes(src_units.view_of())
+    payload.push_bytes(src_le.view_of()); lens.push(low_u32(src_le.len()))
+    payload.push_u16_le(low_u16(sid_bytes.len())); lens.push(2u32)
+    if !sid_bytes.is_empty() {
+        payload.push_bytes(sid_bytes.view_of()); lens.push(low_u32(sid_bytes.len()))
+    }
+    payload.push_u16_le(num_strings); lens.push(2u32)
+    let msg_parts: Vec<str> = Vec.with_capacity(str_units_list.len())
+    for i in 0u64..str_units_list.len() {
+        let su = str_units_list[i].view_of()
+        let le = u16_units_to_le_bytes(su)
+        payload.push_bytes(le.view_of()); lens.push(low_u32(le.len()))
+        let stripped = str_units_list[i].slice(0u64, su.len() - 1u64)
+        msg_parts.push(decode_u16_units_lossy(stripped.view_of()))
+    }
+    payload.push_u32_le(data_size); lens.push(4u32)
+    if !raw_data.is_empty() {
+        payload.push_bytes(raw_data.view_of()); lens.push(low_u32(raw_data.len()))
+    }
+
+    let rc = DiagWmi2Host.etw_event_write_transfer(thread_ctx, desc, payload.view_of(), lens.view_of())
+    if rc != ERR_SUCCESS { return .Err(rc) }
+
+    let message = if msg_parts.is_empty() { "" } else { std.text.join(msg_parts, "\n") }
+    let prov_guid = match state.evt.asserted_publishers.get_view(to_ascii_lower(src_text)) {
+        .Some(p) => p.guid
+        .None => deterministic_publisher_guid(src_text)
+    }
+    let target_ch = "Application"
+    let ch_keys = sorted_channel_keys(state.evt)
+    for i in 0u64..ch_keys.len() {
+        if state.evt.channels.get_view(ch_keys[i]) is .Some(c) && c.asserted && eq_ignore_ascii_case(c.owning_publisher, src_text) {
+            target_ch = c.name.clone()
+            break
+        }
+    }
+    let ch_key = to_ascii_lower(target_ch)
+    if state.evt.channels.get_view(ch_key) is .Some(c) && c.enabled {} else { return .Ok(()) }
+    let rid = state.evt.next_record_id
+    state.evt.next_record_id = wrap_add64(rid, 1u64)
+    let rec = EvtRecord {
+        record_id: rid
+        channel: target_ch
+        provider_name: src_text
+        provider_guid: prov_guid
+        event_id: low_u16(ev_id.to_u64())
+        qualifiers: low_u16((ev_id >> 16u32).to_u64())
+        level
+        task: ev_cat
+        opcode: 0u8
+        keywords
+        time_created
+        process_id: DiagWmi2Host.current_process_id()
+        thread_id: DiagWmi2Host.current_thread_id()
+        computer: DiagWmi2Host.computer_name() ?? "APPLE-SILICON"
+        version: 0u8
+        message
+    }
+    let bucket: Vec<EvtRecord> = state.evt.events.remove(ch_key.clone()) ?? []
+    if bucket.len() >= EVT_MAX_CHANNEL_EVENTS {
+        let drop_n = bucket.len() - EVT_MAX_CHANNEL_EVENTS + 1u64
+        let trimmed: Vec<EvtRecord> = Vec.with_capacity(EVT_MAX_CHANNEL_EVENTS)
+        for i in drop_n..bucket.len() { trimmed.push(bucket[i].clone()) }
+        bucket = move trimmed
+    }
+    bucket.push(move rec)
+    state.evt.events.insert(ch_key, move bucket)
+    .Ok(())
+}

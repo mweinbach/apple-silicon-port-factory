@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{faultrep,wdscore,wevtapi,wmiutils}.rs,
+// faultrep/{local460,queue271}.rs, and wevtapi/{archive,classic,evt137,format,
+// query,retail51}.rs.
+// Upstream Wine 12.0-rc2 dlls/faultrep/faultrep.c (Copyright 2007 Peter Dons
+// Tychsen) and Wine 11.23 dlls/{wdscore,wevtapi,wmiutils}/ (Copyright (C) the
+// Wine project authors, LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Caller-owned, global-free state (`DiagWmi2State`), sealed read-only COM
+/// vtable page (strict W^X), separate writable `.DataPtr` page for `wdscore.dll`
+/// globals (`g_bEnableDiagnosticMode`, `g_Kernel32`), private `GuestHeap`
+/// fallback allocator, and idempotent `.destroy()` / `.destroy_with_host()`
+/// lifecycle for `win32_t3_diag_wmi_2` (Wave W5 slot `0xB1`).
+///
+/// Zero new `port_guest_mem` TLS or process-global slots, and zero top-byte
+/// handle tags (all `wdscore`/`wevtapi` handles are dense `u32` IDs with `0x00`
+/// top byte; `wmiutils` COM pointers are exact `GuestHeap` face VAs).
+namespace win32_t3_diag_wmi_2
+
+@derive(Copy, Eq, Show)
+priv struct ComFace {
+    iface: u32
+    id: u32
+}
+
+/// Owned, global-free state backing all 4 DLLs (`faultrep.dll`, `wdscore.dll`,
+/// `wevtapi.dll`, `wmiutils.dll`) in `win32_t3_diag_wmi_2`.
+pub struct DiagWmi2State {
+    pub dispatch_base: u64
+    pub dispatch_stride: u64
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv iface_vtbl_offsets: [u64; 4]
+    priv data_page_va: u64
+    priv data_page_len: u64
+    priv heap: win32_rt_base.GuestHeap
+    priv owned_allocs: Map<u64, u64>
+    // faultrep.dll
+    priv faultrep_active: bool
+    priv faultrep_hang_seq: u32
+    priv faultrep_dump_seq: u32
+    // wdscore.dll
+    priv wds: WdsState
+    // wevtapi.dll
+    priv evt: EvtState
+    // wmiutils.dll
+    priv wmi: WmiState
+    priv destroyed: bool
+}
+
+/// Package-level constructor alias for `DiagWmi2State.new()`.
+pub fn new() -> DiagWmi2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    DiagWmi2State.new()?
+}
+
+/// Construct a `DiagWmi2State` rooted at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn DiagWmi2State.new() -> DiagWmi2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    DiagWmi2State.with_dispatch_base(DISPATCH_BASE, DISPATCH_STRIDE)?
+}
+
+/// Construct a `DiagWmi2State` with a custom primary export dispatch base and
+/// stride. Allocates a sealed read-only vtable page (`wmiutils.dll`) and a
+/// separate read-write data page (`wdscore.dll` `g_bEnableDiagnosticMode` and
+/// `g_Kernel32`) so mutable globals never share a page with read-only vtables.
+pub fn DiagWmi2State.with_dispatch_base(
+    dispatch_base: u64,
+    dispatch_stride: u64,
+) -> DiagWmi2State needs { port_guest_mem.GuestMemSys } fails { StateError } {
+    if dispatch_base == 0u64 { fail .NullDispatchBase }
+    if dispatch_stride == 0u64 { fail .ZeroDispatchStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, dispatch_stride) else {
+        fail .DispatchOverflow
+    }
+    if checked_add64(dispatch_base, span).is_none() {
+        fail .DispatchOverflow
+    }
+
+    let raw_ps = port_guest_mem.page_size()
+    let page_sz = if raw_ps == 0u64 { 4096u64 } else { raw_ps }
+    let vtbl_min = TOTAL_VTABLE_SLOTS * 8u64
+    let vtbl_len = try {
+        port_bytes.align_up_u64(vtbl_min, page_sz)?
+    } catch {
+        _ => fail .DispatchOverflow
+    }
+    let vtbl_va = try {
+        port_guest_mem.vm_alloc(0u64, vtbl_len, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => fail .Memory(e)
+    }
+
+    let offsets: [u64; 4] = [0u64; 4]
+    let cursor: u64 = 0u64
+    let init_res: Result<(), port_guest_mem.MemError> = try {
+        for iface in 0u64..COM_IFACE_COUNT {
+            offsets[iface] = cursor * 8u64
+            let nslots = IFACE_SLOT_COUNTS[iface]
+            for s in 0u64..nslots {
+                let token = COM_VTABLE_BASE + (iface * COM_IFACE_TOKEN_STRIDE + s) * DISPATCH_STRIDE
+                port_guest_mem.wr_u64(vtbl_va + (cursor + s) * 8u64, token)?
+            }
+            cursor += nslots
+        }
+    }
+    if init_res is .Err(e) {
+        let _ = (try port_guest_mem.vm_free(vtbl_va, vtbl_len)).is_ok()
+        fail .Memory(e)
+    }
+    let _ = (try port_guest_mem.vm_protect(vtbl_va, vtbl_len, port_guest_mem.PROT_READ)).is_ok()
+
+    let data_va = try {
+        port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(vtbl_va, vtbl_len)).is_ok()
+            fail .Memory(e)
+        }
+    }
+    guest_zero(data_va, 16u64)
+
+    let heap = try {
+        win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
+    } catch {
+        e => {
+            let _ = (try port_guest_mem.vm_free(data_va, page_sz)).is_ok()
+            let _ = (try port_guest_mem.vm_free(vtbl_va, vtbl_len)).is_ok()
+            fail .Heap(e)
+        }
+    }
+
+    DiagWmi2State {
+        dispatch_base
+        dispatch_stride
+        vtbl_page_va: vtbl_va
+        vtbl_page_len: vtbl_len
+        iface_vtbl_offsets: offsets
+        data_page_va: data_va
+        data_page_len: page_sz
+        heap: move heap
+        owned_allocs: Map.new()
+        faultrep_active: false
+        faultrep_hang_seq: 1u32
+        faultrep_dump_seq: 0u32
+        wds: wds_state_new()
+        evt: evt_state_new()
+        wmi: wmi_state_new()
+        destroyed: false
+    }
+}
+
+/// Return `true` after `.destroy()` or `.destroy_with_host()` has executed.
+pub fn DiagWmi2State.is_destroyed(state: DiagWmi2State) -> bool {
+    state.destroyed
+}
+
+/// Return the number of currently live synthetic `wmiutils.dll` COM interface faces.
+pub fn DiagWmi2State.live_wmi_face_count(state: DiagWmi2State) -> u64 {
+    state.wmi.faces.len()
+}
+
+/// Populate `wdscore.dll!g_Kernel32` (8-byte RW guest slot) once `port-runner`
+/// knows the `kernel32.dll` fake PE base address.
+pub fn DiagWmi2State.set_kernel32_handle(
+    state: DiagWmi2State,
+    h_kernel32: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if !state.destroyed && state.data_page_va != 0u64 {
+        guest_wr_u64(state.data_page_va + DATA_OFF_KERNEL32, h_kernel32)
+    }
+}
+
+/// Return the writable `.DataPtr` VA of `wdscore.dll!g_bEnableDiagnosticMode` (`0` if destroyed).
+pub fn DiagWmi2State.diag_mode_va(state: DiagWmi2State) -> u64 {
+    if state.destroyed || state.data_page_va == 0u64 { 0u64 } else { state.data_page_va + DATA_OFF_ENABLE_DIAG_MODE }
+}
+
+/// Return the writable `.DataPtr` VA of `wdscore.dll!g_Kernel32` (`0` if destroyed).
+pub fn DiagWmi2State.kernel32_global_va(state: DiagWmi2State) -> u64 {
+    if state.destroyed || state.data_page_va == 0u64 { 0u64 } else { state.data_page_va + DATA_OFF_KERNEL32 }
+}
+
+/// Free `ptr` if it was allocated from this package's private fallback `GuestHeap`.
+pub fn DiagWmi2State.try_free_alloc(
+    mut state: DiagWmi2State,
+    ptr: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 || state.destroyed { return false }
+    if state.owned_allocs.remove(ptr).is_some() {
+        priv_heap_free(mut state, ptr)
+        return true
+    }
+    false
+}
+
+/// Return the `2` writable `wdscore.dll` `.DataPtr` exports (`g_Kernel32` and
+/// `g_bEnableDiagnosticMode`), or empty if `state` has been destroyed.
+pub fn data_exports(state: DiagWmi2State) -> Vec<DataExport> {
+    if state.destroyed || state.data_page_va == 0u64 { return [] }
+    let out: Vec<DataExport> = Vec.with_capacity(DATA_EXPORT_COUNT)
+    out.push(DataExport {
+        dll: WDSCORE_DLL
+        name: "g_Kernel32"
+        va: state.data_page_va + DATA_OFF_KERNEL32
+        size: DATA_SIZE_KERNEL32
+    })
+    out.push(DataExport {
+        dll: WDSCORE_DLL
+        name: "g_bEnableDiagnosticMode"
+        va: state.data_page_va + DATA_OFF_ENABLE_DIAG_MODE
+        size: DATA_SIZE_ENABLE_DIAG_MODE
+    })
+    move out
+}
+
+/// Idempotently flush and close any open `wevtapi` local EVTX file handles via
+/// `DiagWmi2Host`, clear all tracked state, unmap both pages, and destroy the
+/// private `GuestHeap`.
+pub fn DiagWmi2State.destroy_with_host(
+    mut state: DiagWmi2State,
+) needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if state.destroyed { return }
+    let keys: Vec<u32> = []
+    for k in state.evt.local_logs.keys_view() {
+        keys.push(k)
+    }
+    for i in 0u64..keys.len() {
+        if state.evt.local_logs.remove(keys[i]) is .Some(log) {
+            let _ = DiagWmi2Host.file_flush(log.file_handle)
+            let _ = DiagWmi2Host.file_close(log.file_handle)
+        }
+    }
+    state.destroy_memory_only()
+}
+
+/// Idempotently clear all tracked state, unmap the sealed RO vtable page and RW
+/// data page, and destroy the private `GuestHeap` (no host callbacks).
+pub fn DiagWmi2State.destroy(
+    mut state: DiagWmi2State,
+) needs { port_guest_mem.GuestMemSys } {
+    state.destroy_memory_only()
+}
+
+priv fn DiagWmi2State.destroy_memory_only(
+    mut state: DiagWmi2State,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return }
+    state.destroyed = true
+    state.faultrep_active = false
+    state.owned_allocs.clear()
+    wds_state_clear(mut state.wds)
+    evt_state_clear(mut state.evt)
+    wmi_state_clear(mut state.wmi)
+    if state.data_page_va != 0u64 && state.data_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.data_page_va, state.data_page_len)).is_ok()
+        state.data_page_va = 0u64
+        state.data_page_len = 0u64
+    }
+    if state.vtbl_page_va != 0u64 && state.vtbl_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(state.vtbl_page_va, state.vtbl_page_len)).is_ok()
+        state.vtbl_page_va = 0u64
+        state.vtbl_page_len = 0u64
+    }
+    let _ = (try state.heap.destroy()).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Internal heap & COM face helpers
+// ---------------------------------------------------------------------------
+
+priv fn priv_heap_alloc_zero(
+    mut state: DiagWmi2State,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed { return 0u64 }
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    (try state.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, sz)).ok() ?? 0u64
+}
+
+priv fn priv_heap_free(
+    mut state: DiagWmi2State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if ptr != 0u64 && !state.destroyed {
+        let _ = (try state.heap.free(ptr)).is_ok()
+    }
+}
+
+priv fn wds_alloc_guest(
+    mut state: DiagWmi2State,
+    bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let sz = if bytes == 0u64 { 1u64 } else { bytes }
+    match DiagWmi2Host.heap_alloc(sz, true) {
+        .Handled(ptr) => ptr
+        .Unavailable => {
+            let p = priv_heap_alloc_zero(mut state, sz)
+            if p != 0u64 {
+                state.owned_allocs.insert(p, sz)
+            }
+            p
+        }
+    }
+}
+
+priv fn wds_free_guest(
+    mut state: DiagWmi2State,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if ptr == 0u64 { return }
+    if state.owned_allocs.remove(ptr).is_some() {
+        priv_heap_free(mut state, ptr)
+        return
+    }
+    let _ = DiagWmi2Host.heap_free(ptr)
+}
+
+priv fn vtbl_va(state: DiagWmi2State, iface: u32) -> u64 {
+    state.vtbl_page_va + state.iface_vtbl_offsets[iface.to_u64()]
+}
+
+priv fn alloc_wmi_face(
+    mut state: DiagWmi2State,
+    iface: u32,
+    id: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let face_va = priv_heap_alloc_zero(mut state, 8u64)
+    if face_va == 0u64 { return 0u64 }
+    guest_wr_u64(face_va, vtbl_va(state, iface))
+    state.wmi.faces.insert(face_va, ComFace { iface, id })
+    face_va
+}
+
+priv fn free_wmi_face(
+    mut state: DiagWmi2State,
+    face_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if face_va == 0u64 { return }
+    let _ = state.wmi.faces.remove(face_va)
+    priv_heap_free(mut state, face_va)
+}

@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{faultrep,wdscore,wevtapi,wmiutils}.rs,
+// faultrep/{local460,queue271}.rs, and wevtapi/{archive,classic,evt137,retail51}.rs.
+// Upstream Wine 12.0-rc2 dlls/faultrep/faultrep.c (Copyright 2007 Peter Dons
+// Tychsen) and Wine 11.23 dlls/{wdscore,wevtapi,wmiutils}/ (Copyright (C) the
+// Wine project authors, LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Decoupled, fail-closed host hook service (`DiagWmi2Host`, default
+/// `DiagWmi2Host.Unavailable`) bridging `win32_t3_diag_wmi_2` (slot `0xB1`)
+/// to `port-runner`, `win32-registry`, `win32-kernel32` (VFS/process/time/env),
+/// `win32-user-gdi-advapi` (windowing/ETW), `win32-oleaut32` (`SysAllocString`),
+/// `win32-dbghelp-imm` / minidump snapshot writers, `wer.dll`, pinned dump
+/// staging, and CommonCrypto-backed SHA-256 (no unaudited stdlib crypto).
+namespace win32_t3_diag_wmi_2
+
+/// Host hook service for `win32_t3_diag_wmi_2`.
+pub service DiagWmi2Host default DiagWmi2Host.Unavailable {
+    // 1. Guest memory probing, process/thread identity, clock, locale & env
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn current_process_id() -> u32
+    fn current_thread_id() -> u32
+    fn is_live_guest_thread(tid: u32) -> bool
+    fn now_filetime() -> u64
+    fn get_thread_locale() -> u32
+    fn computer_name() -> Option<str>
+    fn expand_env_strings(raw: str) -> Option<str>
+    fn system_windows_dir() -> Option<str>
+    fn query_process_image_name() -> Option<str>
+
+    // 2. Guest heap & OLEAUT32 BSTR allocators
+    fn heap_alloc(bytes: u64, zero: bool) -> HostPtrResult
+    fn heap_free(ptr: u64) -> bool
+    fn sys_alloc_string(text: str) -> u64
+
+    // 3. Guest virtual registry (`HKLM` and subkeys)
+    fn reg_open_hklm(subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_create_hklm(subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_open_subkey(parent: u64, subkey: str, access: u32) -> Result<u64, u32>
+    fn reg_close(hkey: u64)
+    fn reg_query_value(hkey: u64, name: Option<str>) -> Result<(u32, Vec<u8>), u32>
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32
+    fn reg_enum_subkey(hkey: u64, index: u32) -> Result<Option<str>, u32>
+    fn reg_key_path(hkey: u64) -> Option<str>
+    /// Atomically publish `entry_name` into bounded `queue_key` (evicting
+    /// corrupt and oldest-first entries ranked per `rank_mode`:
+    /// `QUEUE_RANK_SQUEUE_ENTRY` = 0 or `QUEUE_RANK_FILETIME64` = 1) and write
+    /// `run_name` into `run_key`. Returns displaced value names on success.
+    fn reg_publish_queue_entry(
+        queue_key: u64,
+        entry_name: str,
+        entry_type: u32,
+        entry_data: [u8],
+        run_key: u64,
+        run_name: str,
+        run_type: u32,
+        run_data: [u8],
+        limit: u32,
+        rank_mode: u32,
+    ) -> Result<Vec<str>, u32>
+
+    // 4. Guest VFS file & directory operations
+    fn file_open(win_path: str, access: u32, share: u32, disposition: u32, attrs: u32) -> Result<u64, u32>
+    fn file_read(handle: u64, max_bytes: u32) -> Result<Vec<u8>, u32>
+    fn file_write(handle: u64, data: [u8]) -> Result<u32, u32>
+    fn file_seek(handle: u64, offset: i64) -> u32
+    fn file_set_eof(handle: u64) -> u32
+    fn file_flush(handle: u64) -> u32
+    fn file_size(handle: u64) -> Result<u64, u32>
+    fn file_type(handle: u64) -> u32
+    fn file_close(handle: u64) -> bool
+    fn file_delete(win_path: str) -> u32
+    fn file_attributes(win_path: str) -> u32
+    fn file_exists(win_path: str) -> bool
+    fn dir_create(win_path: str) -> u32
+    fn dir_remove(win_path: str) -> u32
+    fn append_log_line(win_path: str, line: str)
+
+    // 5. Replacement-safe pinned `UserDumps` staging (`faultrep!ReportFaultToQueue`)
+    fn faultrep_verify_user_dumps_dir(win_dir: str) -> Result<u64, u32>
+    fn faultrep_close_dir_token(dir_token: u64)
+    fn faultrep_create_pinned_dump(dir_token: u64, leaf: str) -> Result<(u64, u64, str), u32>
+    fn faultrep_verify_and_pin_dump(dir_token: u64, dump_token: u64) -> Result<u64, u32>
+    fn faultrep_abort_pinned_dump(dir_token: u64, dump_token: u64)
+    fn faultrep_commit_slot(slot_token: u64)
+    fn faultrep_rollback_slot(slot_token: u64)
+    fn faultrep_evict_owned_dump(dir_token: u64, win_path: str)
+
+    // 6. Minidump, crash context, PE loader, windowing, WER, ETW & SHA-256
+    fn minidump_write_current(pid: u32, h_file: u64) -> u32
+    fn write_fault_snapshot(
+        h_file: u64,
+        tid: u32,
+        has_er: bool,
+        er_bytes: [u8],
+        has_ctx: bool,
+        ctx_bytes: [u8],
+    ) -> u32
+    fn capture_guest_context() -> Option<Vec<u8>>
+    fn loader_main_module() -> LoaderMainModule
+    fn loader_module_from_addr(addr: u64) -> Option<LoadedModuleInfo>
+    fn is_guest_stack_or_vm(addr: u64, tid: u32) -> bool
+    fn is_guest_code_addr(addr: u64) -> bool
+    fn is_live_host_or_heap_addr(addr: u64, tid: u32) -> bool
+    fn get_desktop_window() -> u64
+    fn get_window_thread_process_id(hwnd: u64) -> (u32, u32)
+    fn wer_is_hang_disabled(event_type: str, app_name: str, app_path: str, hwnd: u64) -> bool
+    fn wer_publish_machine_report(report_dir: str, report_wer_bytes: [u8]) -> bool
+    fn load_datafile_message(path: str, msg_id: u32, lang_id: u16) -> Option<str>
+    /// Deliver an ETW event built from a 16-byte `EVENT_DESCRIPTOR` and packed
+    /// `EVENT_DATA_DESCRIPTOR` payloads (`lens[i]` bytes each in `payload`).
+    fn etw_event_write_transfer(
+        reg_handle: u64,
+        desc_bytes: [u8],
+        payload: [u8],
+        lens: [u32],
+    ) -> u32
+    /// Compute SHA-256 via host CommonCrypto (no unaudited stdlib crypto).
+    fn sha256(data: [u8]) -> Option<Vec<u8>>
+}
+
+/// Fail-closed default `DiagWmi2Host` layer when no external host is wired.
+pub layer DiagWmi2Host.Unavailable: DiagWmi2Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+        let .Some(end) = checked_add64(addr, len) else { return false }
+        end <= 0xFFFF_0000_0000_0000u64
+    }
+    fn current_process_id() -> u32 { 0u32 }
+    fn current_thread_id() -> u32 { 0u32 }
+    fn is_live_guest_thread(_tid: u32) -> bool { false }
+    fn now_filetime() -> u64 { 0u64 }
+    fn get_thread_locale() -> u32 { 0u32 }
+    fn computer_name() -> Option<str> { .None }
+    fn expand_env_strings(_raw: str) -> Option<str> { .None }
+    fn system_windows_dir() -> Option<str> { .None }
+    fn query_process_image_name() -> Option<str> { .None }
+
+    fn heap_alloc(_bytes: u64, _zero: bool) -> HostPtrResult { .Unavailable }
+    fn heap_free(_ptr: u64) -> bool { false }
+    fn sys_alloc_string(_text: str) -> u64 { 0u64 }
+
+    fn reg_open_hklm(_subkey: str, _access: u32) -> Result<u64, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn reg_create_hklm(_subkey: str, _access: u32) -> Result<u64, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn reg_open_subkey(_parent: u64, _subkey: str, _access: u32) -> Result<u64, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn reg_close(_hkey: u64) {}
+    fn reg_query_value(_hkey: u64, _name: Option<str>) -> Result<(u32, Vec<u8>), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn reg_set_value(_hkey: u64, _name: str, _reg_type: u32, _data: [u8]) -> u32 { ERR_NOT_SUPPORTED }
+    fn reg_enum_subkey(_hkey: u64, _index: u32) -> Result<Option<str>, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn reg_key_path(_hkey: u64) -> Option<str> { .None }
+    fn reg_publish_queue_entry(
+        _queue_key: u64,
+        _entry_name: str,
+        _entry_type: u32,
+        _entry_data: [u8],
+        _run_key: u64,
+        _run_name: str,
+        _run_type: u32,
+        _run_data: [u8],
+        _limit: u32,
+        _rank_mode: u32,
+    ) -> Result<Vec<str>, u32> { .Err(ERR_NOT_SUPPORTED) }
+
+    fn file_open(_win_path: str, _access: u32, _share: u32, _disposition: u32, _attrs: u32) -> Result<u64, u32> {
+        .Err(ERR_NOT_SUPPORTED)
+    }
+    fn file_read(_handle: u64, _max_bytes: u32) -> Result<Vec<u8>, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn file_write(_handle: u64, _data: [u8]) -> Result<u32, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn file_seek(_handle: u64, _offset: i64) -> u32 { ERR_NOT_SUPPORTED }
+    fn file_set_eof(_handle: u64) -> u32 { ERR_NOT_SUPPORTED }
+    fn file_flush(_handle: u64) -> u32 { ERR_NOT_SUPPORTED }
+    fn file_size(_handle: u64) -> Result<u64, u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn file_type(_handle: u64) -> u32 { 0u32 }
+    fn file_close(_handle: u64) -> bool { false }
+    fn file_delete(_win_path: str) -> u32 { ERR_NOT_SUPPORTED }
+    fn file_attributes(_win_path: str) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn file_exists(_win_path: str) -> bool { false }
+    fn dir_create(_win_path: str) -> u32 { ERR_NOT_SUPPORTED }
+    fn dir_remove(_win_path: str) -> u32 { ERR_NOT_SUPPORTED }
+    fn append_log_line(_win_path: str, _line: str) {}
+
+    fn faultrep_verify_user_dumps_dir(_win_dir: str) -> Result<u64, u32> { .Err(ERR_ACCESS_DENIED) }
+    fn faultrep_close_dir_token(_dir_token: u64) {}
+    fn faultrep_create_pinned_dump(_dir_token: u64, _leaf: str) -> Result<(u64, u64, str), u32> {
+        .Err(ERR_ACCESS_DENIED)
+    }
+    fn faultrep_verify_and_pin_dump(_dir_token: u64, _dump_token: u64) -> Result<u64, u32> {
+        .Err(ERR_ACCESS_DENIED)
+    }
+    fn faultrep_abort_pinned_dump(_dir_token: u64, _dump_token: u64) {}
+    fn faultrep_commit_slot(_slot_token: u64) {}
+    fn faultrep_rollback_slot(_slot_token: u64) {}
+    fn faultrep_evict_owned_dump(_dir_token: u64, _win_path: str) {}
+
+    fn minidump_write_current(_pid: u32, _h_file: u64) -> u32 { ERR_NOT_SUPPORTED }
+    fn write_fault_snapshot(
+        _h_file: u64,
+        _tid: u32,
+        _has_er: bool,
+        _er_bytes: [u8],
+        _has_ctx: bool,
+        _ctx_bytes: [u8],
+    ) -> u32 { ERR_NOT_SUPPORTED }
+    fn capture_guest_context() -> Option<Vec<u8>> { .None }
+    fn loader_main_module() -> LoaderMainModule { .None }
+    fn loader_module_from_addr(_addr: u64) -> Option<LoadedModuleInfo> { .None }
+    fn is_guest_stack_or_vm(_addr: u64, _tid: u32) -> bool { false }
+    fn is_guest_code_addr(_addr: u64) -> bool { false }
+    fn is_live_host_or_heap_addr(_addr: u64, _tid: u32) -> bool { false }
+    fn get_desktop_window() -> u64 { 0u64 }
+    fn get_window_thread_process_id(_hwnd: u64) -> (u32, u32) { (0u32, 0u32) }
+    fn wer_is_hang_disabled(_event_type: str, _app_name: str, _app_path: str, _hwnd: u64) -> bool { true }
+    fn wer_publish_machine_report(_report_dir: str, _report_wer_bytes: [u8]) -> bool { false }
+    fn load_datafile_message(_path: str, _msg_id: u32, _lang_id: u16) -> Option<str> { .None }
+    fn etw_event_write_transfer(
+        _reg_handle: u64,
+        _desc_bytes: [u8],
+        _payload: [u8],
+        _lens: [u32],
+    ) -> u32 { ERR_NOT_SUPPORTED }
+    fn sha256(_data: [u8]) -> Option<Vec<u8>> { .None }
+}

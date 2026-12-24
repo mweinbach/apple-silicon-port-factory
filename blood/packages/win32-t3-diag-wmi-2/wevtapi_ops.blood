@@ -1,0 +1,689 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wevtapi.rs.
+// Ported from Wine 11.23 dlls/wevtapi/ (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors; Port Factory contributors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `wevtapi.dll` core Windows Event Log API (Vista+): sessions, channel
+/// config/enumeration, queries/seeking, render contexts and XML/system-values
+/// rendering, publisher metadata, object arrays, event metadata, bookmarks,
+/// subscriptions, log info/export/clear, extended status, and `EvtFormatMessage`.
+namespace win32_t3_diag_wmi_2
+
+// EVT_LOGIN_CLASS
+
+priv fn evt_create_render_context(mut state: DiagWmi2State, count: u32, paths_ptr: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if flags > EVT_RENDER_CONTEXT_USER || (flags == EVT_RENDER_CONTEXT_VALUES && count > 0u32 && paths_ptr == 0u64) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let paths: Vec<str> = []
+    if flags == EVT_RENDER_CONTEXT_VALUES && paths_ptr != 0u64 {
+        for i in 0u64..count.to_u64() {
+            let p = guest_rd_u64(paths_ptr + i * 8u64) ?? 0u64
+            if p == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
+            paths.push(read_wstr_lossy(p, EVT_MAX_WSTR))
+        }
+    }
+    evt_alloc_handle(mut state.evt, .RenderContext { flags, paths: move paths })
+}
+
+priv fn evt_render(
+    state: DiagWmi2State,
+    h_ctx: u64,
+    h_frag: u64,
+    flags: u32,
+    buf_size: u32,
+    buf: u64,
+    used: u64,
+    prop_count: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if used == 0u64 || prop_count == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    if flags == EVT_RENDER_EVENT_XML || flags == EVT_RENDER_BOOKMARK {
+        let .Some(fid) = evt_decode_handle(h_frag) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+        let xml = if flags == EVT_RENDER_EVENT_XML {
+            let .Some(.Event(qe)) = state.evt.handles.lookup(fid) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+            evt_record_to_xml(qe.record)
+        } else {
+            let .Some(.Bookmark { xml }) = state.evt.handles.lookup(fid) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+            xml
+        }
+        let raw = win32_rt_base.utf8_to_utf16le_z(xml)
+        let needed = low_u32(raw.len())
+        guest_wr_u32(used, needed)
+        guest_wr_u32(prop_count, 1u32)
+        if buf == 0u64 || buf_size < needed { set_last_err(ERR_INSUFFICIENT_BUFFER); return 0u32 }
+        let _ = guest_write_bytes_raw(buf, raw.view_of())
+        return 1u32
+    }
+    if flags != EVT_RENDER_EVENT_VALUES { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    let .Some(cid) = evt_decode_handle(h_ctx) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.RenderContext { flags: ctx_flags, paths }) = state.evt.handles.lookup(cid) else {
+        set_last_err(ERR_INVALID_HANDLE); return 0u32
+    }
+    let .Some(fid) = evt_decode_handle(h_frag) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.Event(qe)) = state.evt.handles.lookup(fid) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let rec = qe.record
+    if ctx_flags == EVT_RENDER_CONTEXT_SYSTEM {
+        let pcnt: u64 = 18u64
+        let prov_w = win32_rt_base.utf8_to_utf16le_z(rec.provider_name)
+        let chan_w = win32_rt_base.utf8_to_utf16le_z(rec.channel)
+        let comp_w = win32_rt_base.utf8_to_utf16le_z(rec.computer)
+        let var_bytes = pcnt * EVT_VARIANT_SIZE
+        let needed = low_u32(var_bytes + 16u64 + prov_w.len() + chan_w.len() + comp_w.len())
+        guest_wr_u32(used, needed)
+        guest_wr_u32(prop_count, low_u32(pcnt))
+        if buf == 0u64 || buf_size < needed { set_last_err(ERR_INSUFFICIENT_BUFFER); return 0u32 }
+        let tail = buf + var_bytes
+        let guid_ptr = tail
+        let _ = guest_write_bytes_raw(guid_ptr, rec.provider_guid)
+        tail += 16u64
+        let prov_ptr = tail
+        let _ = guest_write_bytes_raw(prov_ptr, prov_w.view_of())
+        tail += prov_w.len()
+        let chan_ptr = tail
+        let _ = guest_write_bytes_raw(chan_ptr, chan_w.view_of())
+        tail += chan_w.len()
+        let comp_ptr = tail
+        let _ = guest_write_bytes_raw(comp_ptr, comp_w.view_of())
+        let vals: [u64; 18] = [
+            prov_ptr, guid_ptr, rec.event_id.to_u64(), rec.qualifiers.to_u64(),
+            rec.level.to_u64(), rec.task.to_u64(), rec.opcode.to_u64(), rec.keywords,
+            rec.time_created, rec.record_id, 0u64, 0u64,
+            rec.process_id.to_u64(), rec.thread_id.to_u64(), chan_ptr, comp_ptr,
+            0u64, rec.version.to_u64(),
+        ]
+        let tys: [u32; 18] = [
+            EVT_VAR_TYPE_STRING, EVT_VAR_TYPE_GUID, EVT_VAR_TYPE_UINT16, EVT_VAR_TYPE_UINT16,
+            EVT_VAR_TYPE_BYTE, EVT_VAR_TYPE_UINT16, EVT_VAR_TYPE_BYTE, EVT_VAR_TYPE_HEX_INT64,
+            EVT_VAR_TYPE_FILETIME, EVT_VAR_TYPE_UINT64, EVT_VAR_TYPE_NULL, EVT_VAR_TYPE_NULL,
+            EVT_VAR_TYPE_UINT32, EVT_VAR_TYPE_UINT32, EVT_VAR_TYPE_STRING, EVT_VAR_TYPE_STRING,
+            EVT_VAR_TYPE_NULL, EVT_VAR_TYPE_BYTE,
+        ]
+        for i in 0u64..18u64 {
+            let off = buf + i * EVT_VARIANT_SIZE
+            guest_wr_u64(off, vals[i])
+            guest_wr_u32(off + 8u64, 0u32)
+            guest_wr_u32(off + 12u64, tys[i])
+        }
+        return 1u32
+    }
+    let count = if ctx_flags == EVT_RENDER_CONTEXT_USER { 1u64 } else { paths.len() }
+    let msg_w = win32_rt_base.utf8_to_utf16le_z(rec.message)
+    let var_bytes = count * EVT_VARIANT_SIZE
+    let needed = low_u32(var_bytes + (if ctx_flags == EVT_RENDER_CONTEXT_USER { msg_w.len() } else { 0u64 }))
+    guest_wr_u32(used, needed)
+    guest_wr_u32(prop_count, low_u32(count))
+    if buf == 0u64 || buf_size < needed { set_last_err(ERR_INSUFFICIENT_BUFFER); return 0u32 }
+    if ctx_flags == EVT_RENDER_CONTEXT_USER {
+        let dst = buf + var_bytes
+        let _ = guest_write_bytes_raw(dst, msg_w.view_of())
+        guest_wr_u64(buf, dst)
+        guest_wr_u32(buf + 8u64, 0u32)
+        guest_wr_u32(buf + 12u64, EVT_VAR_TYPE_STRING)
+    } else {
+        for i in 0u64..count {
+            let off = buf + i * EVT_VARIANT_SIZE
+            guest_wr_u64(off, 0u64)
+            guest_wr_u32(off + 8u64, 0u32)
+            guest_wr_u32(off + 12u64, EVT_VAR_TYPE_NULL)
+        }
+    }
+    1u32
+}
+
+priv fn evt_open_publisher_metadata(
+    mut state: DiagWmi2State,
+    session: u64,
+    pub_ptr: u64,
+    _log_path: u64,
+    locale: u32,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if pub_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
+    let pub_id = read_wstr_lossy(pub_ptr, EVT_MAX_WSTR)
+    if pub_id.is_empty() { set_last_err(ERR_EVT_PUBLISHER_METADATA_NOT_FOUND); return 0u64 }
+    if evt_validate_session(state.evt, session) is .Err(e) { set_last_err(e); return 0u64 }
+    let key = to_ascii_lower(pub_id)
+    let guid = deterministic_publisher_guid(pub_id)
+    let has_files = false
+    let files: [str; 3] = ["", "", ""]
+    if state.evt.asserted_publishers.get_view(key) is .Some(ap) {
+        guid = ap.guid
+        has_files = true
+        files = [ap.resource_file.clone() ?? "", ap.parameter_file.clone() ?? "", ap.message_file.clone() ?? ""]
+    }
+    evt_alloc_handle(mut state.evt, .PublisherMetadata { publisher_id: pub_id, guid, has_files, files, locale })
+}
+
+priv fn evt_get_publisher_metadata_property(
+    mut state: DiagWmi2State,
+    h_pm: u64,
+    prop_id: u32,
+    flags: u32,
+    buf_size: u32,
+    buf: u64,
+    used: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32 || used == 0u64 || (buf_size > 0u32 && buf == 0u64) {
+        set_last_err(ERR_INVALID_PARAMETER); return 0u32
+    }
+    let .Some(id) = evt_decode_handle(h_pm) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.PublisherMetadata { publisher_id, guid, has_files, files, .. }) = state.evt.handles.lookup(id) else {
+        set_last_err(ERR_INVALID_HANDLE); return 0u32
+    }
+    if prop_id == 6u32 || prop_id == 12u32 || prop_id == 16u32 || prop_id == 21u32 || prop_id == 25u32 {
+        let needed = low_u32(EVT_VARIANT_SIZE)
+        guest_wr_u32(used, needed)
+        if buf == 0u64 || buf_size < needed { set_last_err(ERR_INSUFFICIENT_BUFFER); return 0u32 }
+        let arr: EvtObjectArray = match prop_id {
+            6u32 => .ChannelReferences(collect_publisher_channel_refs(state.evt, publisher_id))
+            12u32 => .Levels
+            16u32 => .Tasks
+            21u32 => .Opcodes
+            _ => .Keywords
+        }
+        let ah = evt_alloc_handle(mut state.evt, .ObjectArray(move arr))
+        return write_variant_scalar(ah, EVT_VAR_TYPE_EVT_HANDLE, buf_size, buf, used)
+    }
+    match prop_id {
+        0u32 => write_variant_guid(guid, buf_size, buf, used)
+        1u32 | 2u32 | 3u32 => {
+            let p = if has_files { files[(prop_id - 1u32).to_u64()].clone() } else { "C:\\Windows\\System32\\$publisher_id.dll" }
+            write_variant_string(p, buf_size, buf, used)
+        }
+        4u32 => write_variant_string("", buf_size, buf, used)
+        5u32 => write_variant_scalar(0xFFFF_FFFFu64, EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+        _ => { set_last_err(ERR_INVALID_PARAMETER); 0u32 }
+    }
+}
+
+priv fn evt_subscribe(
+    mut state: DiagWmi2State,
+    session: u64,
+    signal_event: u64,
+    ch_ptr: u64,
+    q_ptr: u64,
+    _bm: u64,
+    _ctx: u64,
+    callback: u64,
+    flags: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let valid = EVT_SUBSCRIBE_ORIGIN_MASK | EVT_SUBSCRIBE_TOLERATE_QUERY_ERRORS | EVT_SUBSCRIBE_STRICT
+    if (signal_event == 0u64 && callback == 0u64)
+        || (signal_event != 0u64 && callback != 0u64)
+        || (flags & (valid ^ 0xFFFF_FFFFu32)) != 0u32
+    {
+        set_last_err(ERR_INVALID_PARAMETER); return 0u64
+    }
+    let origin = flags & EVT_SUBSCRIBE_ORIGIN_MASK
+    if origin != EVT_SUBSCRIBE_TO_FUTURE_EVENTS && origin != EVT_SUBSCRIBE_START_AT_OLDEST_RECORD && origin != EVT_SUBSCRIBE_START_AFTER_BOOKMARK {
+        set_last_err(ERR_INVALID_PARAMETER); return 0u64
+    }
+    let ch_opt: Option<str> = if ch_ptr == 0u64 {
+        .None
+    } else {
+        let s = read_wstr_lossy(ch_ptr, EVT_MAX_WSTR)
+        if s.is_empty() { .None } else { .Some(s) }
+    }
+    let q_opt: Option<str> = if q_ptr == 0u64 { .None } else { .Some(read_wstr_lossy(q_ptr, EVT_MAX_WSTR)) }
+    if evt_validate_session(state.evt, session) is .Err(e) { set_last_err(e); return 0u64 }
+    let tolerate = (flags & EVT_SUBSCRIBE_TOLERATE_QUERY_ERRORS) != 0u32
+    let query_names: Vec<str> = []
+    let query_statuses: Vec<u32> = []
+    let ch_label = ""
+    let is_xml = match q_opt { .Some(q) => evt_is_structured_xml_query(q), .None => false }
+    if is_xml {
+        let .Some(q_str) = q_opt else { return 0u64 }
+        let parsed = match evt_parse_query_list(q_str, ch_opt) {
+            .Ok(p) => move p
+            .Err(e) => { set_last_err(e); return 0u64 }
+        }
+        for i in 0u64..parsed.selects.len() {
+            let p = parsed.selects[i].path.clone()
+            query_names.push(p.clone())
+            if state.evt.channels.contains(to_ascii_lower(p)) {
+                query_statuses.push(ERR_SUCCESS)
+            } else if tolerate {
+                query_statuses.push(ERR_EVT_CHANNEL_NOT_FOUND)
+            } else { set_last_err(ERR_EVT_CHANNEL_NOT_FOUND); return 0u64 }
+        }
+        ch_label = ch_opt ?? ""
+    } else {
+        let .Some(ch) = ch_opt else { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
+        let q_raw = q_opt.clone() ?? "*"
+        if evt_predicate_parse(q_raw).is_err() { set_last_err(ERR_EVT_INVALID_QUERY); return 0u64 }
+        query_names.push(ch.clone())
+        if state.evt.channels.contains(to_ascii_lower(ch)) {
+            query_statuses.push(ERR_SUCCESS)
+        } else if tolerate {
+            query_statuses.push(ERR_EVT_CHANNEL_NOT_FOUND)
+        } else { set_last_err(ERR_EVT_CHANNEL_NOT_FOUND); return 0u64 }
+        ch_label = ch
+    }
+    evt_alloc_handle(mut state.evt, .Subscription {
+        channel: ch_label
+        query: q_opt ?? "*"
+        signal_event
+        query_names: move query_names
+        query_statuses: move query_statuses
+    })
+}
+
+priv fn evt_export_log_str(state: DiagWmi2State, session: u64, ch: str, target: str) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if ch.is_empty() || target.is_empty() { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    if evt_validate_session(state.evt, session) is .Err(e) { set_last_err(e); return 0u32 }
+    let recs: Vec<EvtRecord> = match state.evt.events.get_view(to_ascii_lower(ch)) {
+        .Some(v) => {
+            let cp: Vec<EvtRecord> = Vec.with_capacity(v.len())
+            for i in 0u64..v.len() { cp.push(v[i].clone()) }
+            move cp
+        }
+        .None => []
+    }
+    let out = evt_export_xml(recs.view_of(), false)
+    let raw = std.bytes.of_str(out)
+    let fh = match DiagWmi2Host.file_open(target, GENERIC_WRITE, 0u32, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL) {
+        .Ok(h) => h
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let wres = DiagWmi2Host.file_write(fh, raw.view_of())
+    let _ = DiagWmi2Host.file_close(fh)
+    match wres {
+        .Ok(n) if n.to_u64() == raw.len() => 1u32
+        .Ok(_) => { set_last_err(ERR_WRITE_FAULT); 0u32 }
+        .Err(e) => { set_last_err(e); 0u32 }
+    }
+}
+
+priv fn evt_export_log(state: DiagWmi2State, session: u64, path_ptr: u64, _q: u64, target_ptr: u64, _flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if path_ptr == 0u64 || target_ptr == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    evt_export_log_str(state, session, read_wstr_lossy(path_ptr, EVT_MAX_WSTR), read_wstr_lossy(target_ptr, EVT_MAX_WSTR))
+}
+
+priv fn evt_clear_log_str(mut state: DiagWmi2State, session: u64, ch: str, target_opt: Option<str>, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if ch.is_empty() || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    if target_opt is .Some(t) {
+        if evt_export_log_str(state, session, ch, t) == 0u32 { return 0u32 }
+    }
+    if evt_validate_session(state.evt, session) is .Err(e) { set_last_err(e); return 0u32 }
+    let key = to_ascii_lower(ch)
+    if !state.evt.channels.contains(key) { set_last_err(ERR_EVT_CHANNEL_NOT_FOUND); return 0u32 }
+    let _ = state.evt.events.remove(key)
+    1u32
+}
+
+priv fn evt_clear_log(mut state: DiagWmi2State, session: u64, ch_ptr: u64, target_ptr: u64, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if ch_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    let ch = read_wstr_lossy(ch_ptr, EVT_MAX_WSTR)
+    let t: Option<str> = if target_ptr == 0u64 { .None } else { .Some(read_wstr_lossy(target_ptr, EVT_MAX_WSTR)) }
+    evt_clear_log_str(mut state, session, ch, t, flags)
+}
+
+priv fn evt_open_log(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if path_ptr == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
+    let s = read_wstr_lossy(path_ptr, EVT_MAX_WSTR)
+    if s.is_empty() { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
+    if evt_validate_session(state.evt, session) is .Err(e) { set_last_err(e); return 0u64 }
+    evt_alloc_handle(mut state.evt, .Log { channel_key: to_ascii_lower(s), flags })
+}
+
+priv fn evt_get_log_info(state: DiagWmi2State, h_log: u64, prop_id: u32, buf_size: u32, buf: u64, used: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if used == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    let .Some(id) = evt_decode_handle(h_log) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.Log { channel_key, .. }) = state.evt.handles.lookup(id) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let count: u64 = 0u64
+    let oldest: u64 = 0u64
+    if state.evt.events.get_view(channel_key) is .Some(v) {
+        count = v.len()
+        if !v.is_empty() { oldest = v[0].record_id }
+    }
+    match prop_id {
+        0u32 | 1u32 | 2u32 => write_variant_scalar(DiagWmi2Host.now_filetime(), EVT_VAR_TYPE_FILETIME, buf_size, buf, used)
+        3u32 => write_variant_scalar(count * 512u64, EVT_VAR_TYPE_UINT64, buf_size, buf, used)
+        4u32 => write_variant_scalar(0x20u64, EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+        5u32 => write_variant_scalar(count, EVT_VAR_TYPE_UINT64, buf_size, buf, used)
+        6u32 => write_variant_scalar(oldest, EVT_VAR_TYPE_UINT64, buf_size, buf, used)
+        7u32 => write_variant_scalar(0u64, EVT_VAR_TYPE_BOOLEAN, buf_size, buf, used)
+        _ => { set_last_err(ERR_INVALID_PARAMETER); 0u32 }
+    }
+}
+
+priv fn evt_create_bookmark(mut state: DiagWmi2State, xml_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let xml = if xml_ptr == 0u64 { "<BookmarkList></BookmarkList>" } else { read_wstr_lossy(xml_ptr, EVT_MAX_WSTR) }
+    evt_alloc_handle(mut state.evt, .Bookmark { xml })
+}
+
+priv fn evt_update_bookmark(mut state: DiagWmi2State, h_bm: u64, h_ev: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(eid) = evt_decode_handle(h_ev) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.Event(qe)) = state.evt.handles.lookup(eid) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(bid) = evt_decode_handle(h_bm) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.Bookmark { .. }) = state.evt.handles.get_view(bid) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let xml = "<BookmarkList><Bookmark Channel='${qe.record.channel}' RecordId='${qe.record.record_id}' IsCurrent='true'/></BookmarkList>"
+    state.evt.handles.insert(bid, .Bookmark { xml })
+    1u32
+}
+
+priv fn evt_cancel(state: DiagWmi2State, obj: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if obj == 0u64 || evt_retail_is_local_logfile(state, obj) { return 1u32 }
+    let .Some(id) = evt_decode_handle(obj) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    if state.evt.handles.contains(id) { 1u32 } else { set_last_err(ERR_INVALID_HANDLE); 0u32 }
+}
+
+priv fn evt_open_publisher_enum(mut state: DiagWmi2State, session: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
+    if evt_validate_session(state.evt, session) is .Err(e) { set_last_err(e); return 0u64 }
+    let pubs: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let cands: Vec<str> = ["Microsoft-Windows-Eventlog"]
+    let ap_names: Vec<str> = []
+    for k in state.evt.asserted_publishers.keys_view() {
+        if state.evt.asserted_publishers.get_view(k) is .Some(p) { ap_names.push(p.name.clone()) }
+    }
+    ap_names.sort_by { a, b => cmp_str_bytes(a, b) }
+    for i in 0u64..ap_names.len() { cands.push(ap_names[i].clone()) }
+    let ch_keys = sorted_channel_keys(state.evt)
+    for i in 0u64..ch_keys.len() {
+        if state.evt.channels.get_view(ch_keys[i]) is .Some(c) { cands.push(c.owning_publisher.clone()) }
+    }
+    let ev_pubs: Vec<str> = []
+    for k in state.evt.events.keys_view() {
+        if state.evt.events.get_view(k) is .Some(recs) {
+            for j in 0u64..recs.len() { ev_pubs.push(recs[j].provider_name.clone()) }
+        }
+    }
+    ev_pubs.sort_by { a, b => cmp_str_bytes(a, b) }
+    for i in 0u64..ev_pubs.len() { cands.push(ev_pubs[i].clone()) }
+    for i in 0u64..cands.len() {
+        let name = cands[i]
+        if !name.is_empty() && seen.insert(to_ascii_lower(name)) {
+            pubs.push(name.clone())
+        }
+    }
+    evt_alloc_handle(mut state.evt, .PublisherEnum { publishers: move pubs, cursor: 0u64 })
+}
+
+priv fn evt_next_publisher_id(mut state: DiagWmi2State, h_enum: u64, buf_size: u32, buf: u64, used: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if used == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    let .Some(id) = evt_decode_handle(h_enum) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(h) = state.evt.handles.remove(id) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    match move h {
+        .PublisherEnum { publishers, cursor } => {
+            if cursor >= publishers.len() {
+                state.evt.handles.insert(id, .PublisherEnum { publishers: move publishers, cursor })
+                guest_wr_u32(used, 0u32)
+                set_last_err(ERR_NO_MORE_ITEMS)
+                return 0u32
+            }
+            let raw = win32_rt_base.utf8_to_utf16le_z(publishers[cursor])
+            let rc = write_wide_chars_out(raw.view_of(), buf_size, buf, used)
+            let next_cur = if rc != 0u32 { cursor + 1u64 } else { cursor }
+            state.evt.handles.insert(id, .PublisherEnum { publishers: move publishers, cursor: next_cur })
+            rc
+        }
+        other => {
+            state.evt.handles.insert(id, move other)
+            set_last_err(ERR_INVALID_HANDLE)
+            0u32
+        }
+    }
+}
+
+priv fn evt_get_extended_status(buf_size: u32, buf: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if used == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    guest_wr_u32(used, 1u32)
+    if buf == 0u64 || buf_size < 1u32 { set_last_err(ERR_INSUFFICIENT_BUFFER); return 0u32 }
+    guest_wr_u16(buf, 0u16)
+    1u32
+}
+
+priv fn evt_get_event_info(state: DiagWmi2State, h_ev: u64, prop_id: u32, buf_size: u32, buf: u64, used: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if used == 0u64 || (buf_size > 0u32 && buf == 0u64) { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    let .Some(id) = evt_decode_handle(h_ev) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.Event(qe)) = state.evt.handles.lookup(id) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    match prop_id {
+        0u32 => write_variant_u32_array(qe.query_ids.view_of(), buf_size, buf, used)
+        1u32 => write_variant_string(qe.source_path, buf_size, buf, used)
+        _ => { set_last_err(ERR_INVALID_PARAMETER); 0u32 }
+    }
+}
+
+priv fn evt_get_query_info(state: DiagWmi2State, h_q: u64, prop_id: u32, buf_size: u32, buf: u64, used: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if used == 0u64 || (buf_size > 0u32 && buf == 0u64) { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    let .Some(id) = evt_decode_handle(h_q) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let (names, statuses) = match state.evt.handles.lookup(id) {
+        .Some(.QueryResult { query_names, query_statuses, .. }) => (move query_names, move query_statuses)
+        .Some(.Subscription { query_names, query_statuses, .. }) => (move query_names, move query_statuses)
+        _ => { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    }
+    match prop_id {
+        0u32 => write_variant_string_array(names.view_of(), buf_size, buf, used)
+        1u32 => write_variant_u32_array(statuses.view_of(), buf_size, buf, used)
+        _ => { set_last_err(ERR_INVALID_PARAMETER); 0u32 }
+    }
+}
+
+priv fn evt_format_message(
+    state: DiagWmi2State,
+    h_pm: u64,
+    h_ev: u64,
+    _msg_id: u32,
+    val_count: u32,
+    vals_ptr: u64,
+    flags: u32,
+    buf_size: u32,
+    buf: u64,
+    used: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if used == 0u64 || (buf_size > 0u32 && buf == 0u64) || (val_count > 0u32 && vals_ptr == 0u64) || flags < 1u32 || flags > 9u32 {
+        set_last_err(ERR_INVALID_PARAMETER); return 0u32
+    }
+    if flags == EVT_FORMAT_MESSAGE_ID {
+        if h_ev != 0u64 || h_pm == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+        let .Some(pid) = evt_decode_handle(h_pm) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+        let .Some(.PublisherMetadata { .. }) = state.evt.handles.get_view(pid) else {
+            set_last_err(ERR_INVALID_HANDLE); return 0u32
+        }
+        guest_wr_u32(used, 0u32)
+        set_last_err(ERR_EVT_MESSAGE_ID_NOT_FOUND)
+        return 0u32
+    }
+    if h_ev == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    if h_pm != 0u64 {
+        let .Some(pid) = evt_decode_handle(h_pm) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+        let .Some(.PublisherMetadata { .. }) = state.evt.handles.get_view(pid) else {
+            set_last_err(ERR_INVALID_HANDLE); return 0u32
+        }
+    }
+    let .Some(eid) = evt_decode_handle(h_ev) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.Event(qe)) = state.evt.handles.lookup(eid) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let rec = qe.record
+    match flags {
+        EVT_FORMAT_MESSAGE_EVENT => {
+            if rec.message.is_empty() { guest_wr_u32(used, 0u32); set_last_err(ERR_EVT_MESSAGE_NOT_FOUND); return 0u32 }
+            let inserts = match evt_read_insert_values(val_count, vals_ptr) { .Ok(v) => move v, .Err(e) => { set_last_err(e); return 0u32 } }
+            let text = match evt_expand_inserts(rec.message, inserts.view_of()) { .Ok(s) => s, .Err(e) => { guest_wr_u32(used, 0u32); set_last_err(e); return 0u32 } }
+            let raw = win32_rt_base.utf8_to_utf16le_z(text)
+            write_wide_chars_out(raw.view_of(), buf_size, buf, used)
+        }
+        EVT_FORMAT_MESSAGE_LEVEL => {
+            let .Some(name) = evt_winmeta_level(rec.level) else { guest_wr_u32(used, 0u32); set_last_err(ERR_EVT_MESSAGE_NOT_FOUND); return 0u32 }
+            let raw = win32_rt_base.utf8_to_utf16le_z(name)
+            write_wide_chars_out(raw.view_of(), buf_size, buf, used)
+        }
+        EVT_FORMAT_MESSAGE_TASK => { guest_wr_u32(used, 0u32); set_last_err(ERR_EVT_MESSAGE_NOT_FOUND); 0u32 }
+        EVT_FORMAT_MESSAGE_OPCODE => {
+            let .Some(name) = evt_winmeta_opcode(rec.opcode) else { guest_wr_u32(used, 0u32); set_last_err(ERR_EVT_MESSAGE_NOT_FOUND); return 0u32 }
+            let raw = win32_rt_base.utf8_to_utf16le_z(name)
+            write_wide_chars_out(raw.view_of(), buf_size, buf, used)
+        }
+        EVT_FORMAT_MESSAGE_KEYWORD => {
+            let kws = evt_winmeta_keywords(rec.keywords)
+            if kws.is_empty() { guest_wr_u32(used, 0u32); set_last_err(ERR_EVT_MESSAGE_NOT_FOUND); return 0u32 }
+            let multi = evt_encode_keyword_multi_sz(kws.view_of())
+            write_wide_chars_out(multi.view_of(), buf_size, buf, used)
+        }
+        EVT_FORMAT_MESSAGE_CHANNEL => {
+            if rec.channel.is_empty() { guest_wr_u32(used, 0u32); set_last_err(ERR_EVT_MESSAGE_NOT_FOUND); return 0u32 }
+            let raw = win32_rt_base.utf8_to_utf16le_z(rec.channel)
+            write_wide_chars_out(raw.view_of(), buf_size, buf, used)
+        }
+        EVT_FORMAT_MESSAGE_PROVIDER => {
+            if rec.provider_name.is_empty() { guest_wr_u32(used, 0u32); set_last_err(ERR_EVT_MESSAGE_NOT_FOUND); return 0u32 }
+            let raw = win32_rt_base.utf8_to_utf16le_z(rec.provider_name)
+            write_wide_chars_out(raw.view_of(), buf_size, buf, used)
+        }
+        EVT_FORMAT_MESSAGE_XML => {
+            let inserts = match evt_read_insert_values(val_count, vals_ptr) { .Ok(v) => move v, .Err(e) => { set_last_err(e); return 0u32 } }
+            let fmsg: Option<str> = if rec.message.is_empty() {
+                .None
+            } else {
+                match evt_expand_inserts(rec.message, inserts.view_of()) {
+                    .Ok(s) => .Some(s)
+                    .Err(e) => { guest_wr_u32(used, 0u32); set_last_err(e); return 0u32 }
+                }
+            }
+            let raw = win32_rt_base.utf8_to_utf16le_z(evt_format_event_xml(rec, fmsg))
+            write_wide_chars_out(raw.view_of(), buf_size, buf, used)
+        }
+        _ => { set_last_err(ERR_INVALID_PARAMETER); 0u32 }
+    }
+}
+
+priv fn evt_get_object_array_size(state: DiagWmi2State, h_arr: u64, out_ptr: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if out_ptr == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    let .Some(id) = evt_decode_handle(h_arr) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.ObjectArray(arr)) = state.evt.handles.lookup(id) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let n = match arr {
+        .ChannelReferences(v) => low_u32(v.len())
+        _ => 0u32
+    }
+    guest_wr_u32(out_ptr, n)
+    1u32
+}
+
+priv fn evt_get_object_array_property(
+    state: DiagWmi2State,
+    h_arr: u64,
+    prop_id: u32,
+    idx: u32,
+    flags: u32,
+    buf_size: u32,
+    buf: u64,
+    used: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32 || used == 0u64 || (buf_size > 0u32 && buf == 0u64) {
+        set_last_err(ERR_INVALID_PARAMETER); return 0u32
+    }
+    let .Some(id) = evt_decode_handle(h_arr) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.ObjectArray(arr)) = state.evt.handles.lookup(id) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    match arr {
+        .ChannelReferences(refs) => {
+            if prop_id < 7u32 || prop_id > 11u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+            if idx.to_u64() >= refs.len() { set_last_err(ERR_INVALID_INDEX); return 0u32 }
+            let item = refs[idx.to_u64()].clone()
+            match prop_id {
+                7u32 => write_variant_string(item.path, buf_size, buf, used)
+                8u32 => write_variant_scalar(idx.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+                9u32 => write_variant_scalar(item.id.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+                10u32 => write_variant_scalar(item.flags.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+                _ => write_variant_scalar(item.message_id.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+            }
+        }
+        .Levels => { set_last_err(if prop_id >= 13u32 && prop_id <= 15u32 { ERR_INVALID_INDEX } else { ERR_INVALID_PARAMETER }); 0u32 }
+        .Tasks => { set_last_err(if prop_id >= 17u32 && prop_id <= 20u32 { ERR_INVALID_INDEX } else { ERR_INVALID_PARAMETER }); 0u32 }
+        .Opcodes => { set_last_err(if prop_id >= 22u32 && prop_id <= 24u32 { ERR_INVALID_INDEX } else { ERR_INVALID_PARAMETER }); 0u32 }
+        .Keywords => { set_last_err(if prop_id >= 26u32 && prop_id <= 28u32 { ERR_INVALID_INDEX } else { ERR_INVALID_PARAMETER }); 0u32 }
+    }
+}
+
+priv fn evt_open_event_metadata_enum(mut state: DiagWmi2State, h_pm: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
+    let .Some(id) = evt_decode_handle(h_pm) else { set_last_err(ERR_INVALID_HANDLE); return 0u64 }
+    let .Some(.PublisherMetadata { .. }) = state.evt.handles.get_view(id) else {
+        set_last_err(ERR_INVALID_HANDLE); return 0u64
+    }
+    evt_alloc_handle(mut state.evt, .EventMetadataEnum { defs: [], cursor: 0u64 })
+}
+
+priv fn evt_next_event_metadata(mut state: DiagWmi2State, h_enum: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
+    let .Some(id) = evt_decode_handle(h_enum) else { set_last_err(ERR_INVALID_HANDLE); return 0u64 }
+    let .Some(h) = state.evt.handles.remove(id) else { set_last_err(ERR_INVALID_HANDLE); return 0u64 }
+    match move h {
+        .EventMetadataEnum { defs, cursor } => {
+            if cursor >= defs.len() {
+                state.evt.handles.insert(id, .EventMetadataEnum { defs: move defs, cursor })
+                set_last_err(ERR_NO_MORE_ITEMS)
+                return 0u64
+            }
+            let d = defs[cursor].clone()
+            state.evt.handles.insert(id, .EventMetadataEnum { defs: move defs, cursor: cursor + 1u64 })
+            evt_alloc_handle(mut state.evt, .EventMetadata(move d))
+        }
+        other => {
+            state.evt.handles.insert(id, move other)
+            set_last_err(ERR_INVALID_HANDLE)
+            0u64
+        }
+    }
+}
+
+priv fn evt_get_event_metadata_property(
+    state: DiagWmi2State,
+    h_em: u64,
+    prop_id: u32,
+    flags: u32,
+    buf_size: u32,
+    buf: u64,
+    used: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if flags != 0u32 || used == 0u64 || (buf_size > 0u32 && buf == 0u64) {
+        set_last_err(ERR_INVALID_PARAMETER); return 0u32
+    }
+    let .Some(id) = evt_decode_handle(h_em) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    let .Some(.EventMetadata(def)) = state.evt.handles.lookup(id) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
+    match prop_id {
+        0u32 => write_variant_scalar(def.event_id.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+        1u32 => write_variant_scalar(def.version.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+        2u32 => write_variant_scalar(def.channel.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+        3u32 => write_variant_scalar(def.level.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+        4u32 => write_variant_scalar(def.opcode.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+        5u32 => write_variant_scalar(def.task.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+        6u32 => write_variant_scalar(def.keyword, EVT_VAR_TYPE_UINT64, buf_size, buf, used)
+        7u32 => write_variant_scalar(def.message_id.to_u64(), EVT_VAR_TYPE_UINT32, buf_size, buf, used)
+        8u32 => match def.template {
+            .Some(tpl) => write_variant_string(tpl, buf_size, buf, used)
+            .None => write_variant_scalar(0u64, EVT_VAR_TYPE_NULL, buf_size, buf, used)
+        }
+        _ => { set_last_err(ERR_INVALID_PARAMETER); 0u32 }
+    }
+}

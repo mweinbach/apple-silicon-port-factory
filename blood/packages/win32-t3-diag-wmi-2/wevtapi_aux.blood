@@ -1,0 +1,727 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wevtapi/{format,query,archive,classic}.rs.
+// Ported from Wine 11.23 dlls/wevtapi/ (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors; Port Factory contributors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `wevtapi.dll` formatting helpers (`Winmeta.xml` tables, insert expansion,
+/// `<RenderingInfo>` XML), structured XML `<QueryList>` parser and XPath
+/// predicate matcher, `EvtArchiveExportedLog`, and `EvtIntGetClassicLogDisplayName`.
+namespace win32_t3_diag_wmi_2
+
+// ---------------------------------------------------------------------------
+// format.rs
+// ---------------------------------------------------------------------------
+
+priv fn evt_winmeta_level(level: u8) -> Option<str> {
+    match level {
+        0u8 => .Some("LogAlways")
+        1u8 => .Some("Critical")
+        2u8 => .Some("Error")
+        3u8 => .Some("Warning")
+        4u8 => .Some("Information")
+        5u8 => .Some("Verbose")
+        _ => .None
+    }
+}
+
+priv fn evt_winmeta_opcode(opcode: u8) -> Option<str> {
+    match opcode {
+        0u8 => .Some("Info")
+        1u8 => .Some("Start")
+        2u8 => .Some("Stop")
+        3u8 => .Some("DC_Start")
+        4u8 => .Some("DC_Stop")
+        5u8 => .Some("Extension")
+        6u8 => .Some("Reply")
+        7u8 => .Some("Resume")
+        8u8 => .Some("Suspend")
+        9u8 => .Some("Send")
+        240u8 => .Some("Receive")
+        _ => .None
+    }
+}
+
+priv fn evt_winmeta_keywords(mask: u64) -> Vec<str> {
+    let bits: [u64; 8] = [
+        0x0001_0000_0000_0000u64, 0x0002_0000_0000_0000u64,
+        0x0004_0000_0000_0000u64, 0x0008_0000_0000_0000u64,
+        0x0010_0000_0000_0000u64, 0x0020_0000_0000_0000u64,
+        0x0040_0000_0000_0000u64, 0x0080_0000_0000_0000u64,
+    ]
+    let names: [str; 8] = [
+        "Response Time", "WDI Context", "WDI Diag", "SQM",
+        "Audit Failure", "Audit Success", "Correlation Hint", "Classic",
+    ]
+    let out: Vec<str> = []
+    for i in 0u64..8u64 {
+        if (mask & bits[i]) != 0u64 { out.push(names[i].clone()) }
+    }
+    move out
+}
+
+priv fn evt_encode_keyword_multi_sz(keywords: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..keywords.len() {
+        port_bytes.encode_utf16_le_into(keywords[i], mut out)
+        out.push_u16_le(0u16)
+    }
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn evt_read_systime_guest(addr: u64) -> SystemTime needs { port_guest_mem.GuestMemSys } {
+    SystemTime {
+        year: guest_rd_u16(addr) ?? 0u16
+        month: guest_rd_u16(addr + 2u64) ?? 0u16
+        day_of_week: guest_rd_u16(addr + 4u64) ?? 0u16
+        day: guest_rd_u16(addr + 6u64) ?? 0u16
+        hour: guest_rd_u16(addr + 8u64) ?? 0u16
+        minute: guest_rd_u16(addr + 10u64) ?? 0u16
+        second: guest_rd_u16(addr + 12u64) ?? 0u16
+        milliseconds: guest_rd_u16(addr + 14u64) ?? 0u16
+    }
+}
+
+priv fn evt_format_variant(val: u64, count: u32, ty: u32) -> str needs { port_guest_mem.GuestMemSys } {
+    let base = ty & EVT_VARIANT_TYPE_MASK
+    let is_arr = (ty & EVT_VARIANT_TYPE_ARRAY) != 0u32
+    if is_arr {
+        if val == 0u64 || count == 0u32 { return "" }
+        let n = count.to_u64()
+        let parts: Vec<str> = Vec.with_capacity(min_u64(n, 64u64))
+        for i in 0u64..n {
+            let item = match base {
+                EVT_VAR_TYPE_STRING | EVT_VAR_TYPE_EVT_XML => read_wstr_lossy(guest_rd_u64(val + i * 8u64) ?? 0u64, EVT_MAX_WSTR)
+                EVT_VAR_TYPE_ANSI_STRING => read_cstr_lossy(guest_rd_u64(val + i * 8u64) ?? 0u64, EVT_MAX_WSTR)
+                EVT_VAR_TYPE_SBYTE => "${u8_signed(guest_rd_u8(val + i) ?? 0u8)}"
+                EVT_VAR_TYPE_BYTE => "${guest_rd_u8(val + i) ?? 0u8}"
+                EVT_VAR_TYPE_INT16 => "${u16_signed(guest_rd_u16(val + i * 2u64) ?? 0u16)}"
+                EVT_VAR_TYPE_UINT16 => "${guest_rd_u16(val + i * 2u64) ?? 0u16}"
+                EVT_VAR_TYPE_INT32 => "${(guest_rd_u32(val + i * 4u64) ?? 0u32).cast_signed()}"
+                EVT_VAR_TYPE_UINT32 => "${guest_rd_u32(val + i * 4u64) ?? 0u32}"
+                EVT_VAR_TYPE_INT64 => "${(guest_rd_u64(val + i * 8u64) ?? 0u64).cast_signed()}"
+                EVT_VAR_TYPE_UINT64 | EVT_VAR_TYPE_SIZE_T => "${guest_rd_u64(val + i * 8u64) ?? 0u64}"
+                EVT_VAR_TYPE_HEX_INT32 => "0x${fmt_hex_u64((guest_rd_u32(val + i * 4u64) ?? 0u32).to_u64(), 1u64, false)}"
+                EVT_VAR_TYPE_HEX_INT64 => "0x${fmt_hex_u64(guest_rd_u64(val + i * 8u64) ?? 0u64, 1u64, false)}"
+                EVT_VAR_TYPE_BOOLEAN => if (guest_rd_u32(val + i * 4u64) ?? 0u32) != 0u32 { "true" } else { "false" }
+                EVT_VAR_TYPE_GUID => format_guid_slice_upper((guest_read_bytes_raw(val + i * 16u64, 16u64) ?? []).view_of())
+                _ => return ""
+            }
+            parts.push(item)
+        }
+        return std.text.join(parts, ", ")
+    }
+    match base {
+        EVT_VAR_TYPE_NULL => ""
+        EVT_VAR_TYPE_STRING | EVT_VAR_TYPE_EVT_XML => read_wstr_lossy(val, EVT_MAX_WSTR)
+        EVT_VAR_TYPE_ANSI_STRING => read_cstr_lossy(val, EVT_MAX_WSTR)
+        EVT_VAR_TYPE_SBYTE => "${u8_signed(low_u8(val))}"
+        EVT_VAR_TYPE_BYTE => "${low_u8(val)}"
+        EVT_VAR_TYPE_INT16 => "${u16_signed(low_u16(val))}"
+        EVT_VAR_TYPE_UINT16 => "${low_u16(val)}"
+        EVT_VAR_TYPE_INT32 => "${low_u32(val).cast_signed()}"
+        EVT_VAR_TYPE_UINT32 => "${low_u32(val)}"
+        EVT_VAR_TYPE_INT64 => "${val.cast_signed()}"
+        EVT_VAR_TYPE_UINT64 | EVT_VAR_TYPE_SIZE_T => "$val"
+        EVT_VAR_TYPE_SINGLE => std.text.show(std.f32.from_bits(low_u32(val)))
+        EVT_VAR_TYPE_DOUBLE => std.text.show(std.f64.from_bits(val))
+        EVT_VAR_TYPE_BOOLEAN => if val != 0u64 { "true" } else { "false" }
+        EVT_VAR_TYPE_BINARY => {
+            if val == 0u64 || count == 0u32 { return "" }
+            let raw = guest_read_bytes_raw(val, count.to_u64()) ?? []
+            let hex = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+            for i in 0u64..raw.len() { push_hex_u64(mut hex, raw[i].to_u64(), 2u64, true) }
+            (try hex.to_str()).ok() ?? ""
+        }
+        EVT_VAR_TYPE_GUID => if val == 0u64 { "" } else { format_guid_slice_upper((guest_read_bytes_raw(val, 16u64) ?? []).view_of()) }
+        EVT_VAR_TYPE_FILETIME => format_filetime_iso(val, 3u64)
+        EVT_VAR_TYPE_SYSTIME => if val == 0u64 { "" } else { format_systime_iso(evt_read_systime_guest(val)) }
+        EVT_VAR_TYPE_HEX_INT32 => "0x${fmt_hex_u64(low_u32(val).to_u64(), 1u64, false)}"
+        EVT_VAR_TYPE_HEX_INT64 => "0x${fmt_hex_u64(val, 1u64, false)}"
+        _ => ""
+    }
+}
+
+priv fn evt_read_insert_values(count: u32, vals_ptr: u64) -> Result<Vec<str>, u32> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if count == 0u32 { return .Ok([]) }
+    if vals_ptr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    let out: Vec<str> = Vec.with_capacity(min_u64(count.to_u64(), 64u64))
+    for i in 0u64..count.to_u64() {
+        let off = vals_ptr + i * EVT_VARIANT_SIZE
+        let v = guest_rd_u64(off) ?? 0u64
+        let c = guest_rd_u32(off + 8u64) ?? 0u32
+        let t = guest_rd_u32(off + 12u64) ?? 0u32
+        out.push(evt_format_variant(v, c, t))
+    }
+    .Ok(move out)
+}
+
+priv fn evt_expand_inserts(tmpl: str, inserts: [str]) -> Result<str, u32> {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len())
+    let i: u64 = 0u64
+    let n = tmpl.len()
+    while i < n {
+        let b = tmpl.byte(i)
+        if b == 37u8 && i + 1u64 < n {
+            let next = tmpl.byte(i + 1u64)
+            if next == 37u8 { out.push_byte(37u8); i += 2u64; continue }
+            if next == 110u8 { out.push_str("\r\n"); i += 2u64; continue }
+            if next == 116u8 { out.push_byte(9u8); i += 2u64; continue }
+            if next == 48u8 { return .Err(ERR_EVT_UNRESOLVED_VALUE_INSERT) }
+            if next >= 49u8 && next <= 57u8 {
+                let idx = (next - 48u8).to_u64()
+                let consumed: u64 = 2u64
+                if i + 2u64 < n && is_ascii_digit(tmpl.byte(i + 2u64)) {
+                    idx = idx * 10u64 + (tmpl.byte(i + 2u64) - 48u8).to_u64()
+                    consumed = 3u64
+                }
+                if idx - 1u64 >= inserts.len() { return .Err(ERR_EVT_UNRESOLVED_VALUE_INSERT) }
+                out.push_str(inserts[idx - 1u64])
+                i += consumed
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .Ok((try out.to_str()).ok() ?? "")
+}
+
+priv fn evt_xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        match b {
+            38u8 => out.push_str("&amp;")
+            60u8 => out.push_str("&lt;")
+            62u8 => out.push_str("&gt;")
+            39u8 => out.push_str("&apos;")
+            34u8 => out.push_str("&quot;")
+            _ => out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn evt_format_event_xml(rec: EvtRecord, fmsg: Option<str>) -> str {
+    let ri = std.bytes.Bytes.new()
+    ri.push_str("<RenderingInfo Culture='en-US'>")
+    if fmsg is .Some(msg) && !msg.is_empty() {
+        ri.push_str("<Message>")
+        ri.push_str(evt_xml_escape(msg))
+        ri.push_str("</Message>")
+    }
+    if evt_winmeta_level(rec.level) is .Some(lvl) {
+        ri.push_str("<Level>$lvl</Level>")
+    }
+    if evt_winmeta_opcode(rec.opcode) is .Some(op) {
+        ri.push_str("<Opcode>$op</Opcode>")
+    }
+    if !rec.channel.is_empty() {
+        ri.push_str("<Channel>")
+        ri.push_str(evt_xml_escape(rec.channel))
+        ri.push_str("</Channel>")
+    }
+    if !rec.provider_name.is_empty() {
+        ri.push_str("<Provider>")
+        ri.push_str(evt_xml_escape(rec.provider_name))
+        ri.push_str("</Provider>")
+    }
+    let kws = evt_winmeta_keywords(rec.keywords)
+    if !kws.is_empty() {
+        ri.push_str("<Keywords>")
+        for i in 0u64..kws.len() { ri.push_str("<Keyword>${kws[i]}</Keyword>") }
+        ri.push_str("</Keywords>")
+    }
+    ri.push_str("</RenderingInfo>")
+    let ri_s = (try ri.to_str()).ok() ?? ""
+    let base = evt_record_to_xml(rec)
+    if base.ends_with("</Event>") {
+        let prefix = base[0u64..base.len() - 8u64].clone()
+        "$prefix$ri_s</Event>"
+    } else {
+        "$base$ri_s"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// query.rs
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum EvtPredicate {
+    All
+    EventId(u32)
+    Level(u8)
+}
+
+priv struct EvtQueryClause {
+    query_id: u32
+    path: str
+    xpath: EvtPredicate
+}
+
+priv struct ParsedQueryList {
+    selects: Vec<EvtQueryClause>
+    suppresses: Vec<EvtQueryClause>
+}
+
+priv fn evt_is_structured_xml_query(q: str) -> bool {
+    trim_start_ascii(q).starts_with("<")
+}
+
+priv fn ql_skip_ws_comments(s0: str) -> Result<str, u32> {
+    let s = s0.clone()
+    while true {
+        s = trim_start_ascii(s)
+        if s.starts_with("<!--") {
+            let rest = s[4u64..s.len()].clone()
+            let .Ok(end) = (try rest.find("-->")) else { return .Err(ERR_EVT_INVALID_QUERY) }
+            s = rest[end + 3u64..rest.len()].clone()
+        } else {
+            return .Ok(s)
+        }
+    }
+    .Ok("")
+}
+
+priv fn ql_parse_attr(attrs: str, name: str) -> Result<Option<str>, u32> {
+    let rem = attrs.clone()
+    while !rem.is_empty() {
+        rem = trim_start_ascii(rem)
+        if rem.is_empty() { break }
+        let name_end: u64 = 0u64
+        let found = for i in 0u64..rem.len() {
+            let b = rem.byte(i)
+            if is_ascii_ws(b) || b == 61u8 { name_end = i; break true }
+        } else { false }
+        if !found || name_end == 0u64 { return .Err(ERR_EVT_INVALID_QUERY) }
+        let key = rem[0u64..name_end].clone()
+        rem = trim_start_ascii(rem[name_end..rem.len()].clone())
+        if !rem.starts_with("=") { return .Err(ERR_EVT_INVALID_QUERY) }
+        rem = trim_start_ascii(rem[1u64..rem.len()].clone())
+        if rem.is_empty() { return .Err(ERR_EVT_INVALID_QUERY) }
+        let q = rem.byte(0u64)
+        if q != 34u8 && q != 39u8 { return .Err(ERR_EVT_INVALID_QUERY) }
+        let rest = rem[1u64..rem.len()].clone()
+        let q_str = if q == 34u8 { "\"" } else { "'" }
+        let .Ok(close) = (try rest.find(q_str)) else { return .Err(ERR_EVT_INVALID_QUERY) }
+        let val = rest[0u64..close].clone()
+        rem = rest[close + 1u64..rest.len()].clone()
+        if eq_ignore_ascii_case(key, name) { return .Ok(.Some(val)) }
+    }
+    .Ok(.None)
+}
+
+priv fn ql_find_tag_end(s: str) -> Option<u64> {
+    let quote: u8 = 0u8
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 62u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ql_find_closing_tag(s: str, tag: str) -> Option<(u64, u64)> {
+    let pos: u64 = 0u64
+    let tlen = tag.len()
+    while pos < s.len() {
+        let .Ok(start) = (try s.find_from("</", pos)) else { return .None }
+        if start + 2u64 + tlen <= s.len() {
+            if eq_ignore_ascii_case(s[start + 2u64..start + 2u64 + tlen].clone(), tag) {
+                let tail_i = start + 2u64 + tlen
+                while tail_i < s.len() && is_ascii_ws(s.byte(tail_i)) { tail_i += 1u64 }
+                if tail_i < s.len() && s.byte(tail_i) == 62u8 {
+                    return .Some((start, tail_i + 1u64))
+                }
+            }
+        }
+        pos = start + 2u64
+    }
+    .None
+}
+
+priv fn ql_strip_tag_prefix(s: str, tag: str) -> Option<str> {
+    if !s.starts_with("<") { return .None }
+    let tlen = tag.len()
+    if s.len() < 2u64 + tlen { return .None }
+    if !eq_ignore_ascii_case(s[1u64..1u64 + tlen].clone(), tag) { return .None }
+    let next = s.byte(1u64 + tlen)
+    if next == 62u8 || next == 47u8 || is_ascii_ws(next) {
+        .Some(s[1u64 + tlen..s.len()].clone())
+    } else { .None }
+}
+
+priv fn evt_predicate_parse(xpath: str) -> Result<EvtPredicate, u32> {
+    let s = trim_ascii(xpath)
+    if s.is_empty() || s == "*" { return .Ok(.All) }
+    if !s.starts_with("*[System[") || !s.ends_with("]]") || s.len() < 11u64 {
+        return .Err(ERR_EVT_INVALID_QUERY)
+    }
+    let expr = trim_ascii(s[9u64..s.len() - 2u64].clone())
+    while expr.len() >= 2u64 && expr.starts_with("(") && expr.ends_with(")") {
+        expr = trim_ascii(expr[1u64..expr.len() - 1u64].clone())
+    }
+    let .Ok(eq) = (try expr.find("=")) else { return .Err(ERR_EVT_INVALID_QUERY) }
+    let lhs = trim_ascii(expr[0u64..eq].clone())
+    let rhs = trim_ascii(expr[eq + 1u64..expr.len()].clone())
+    if lhs == "EventID" {
+        let .Some(v) = parse_dec_u32(rhs) else { return .Err(ERR_EVT_INVALID_QUERY) }
+        .Ok(.EventId(v))
+    } else if lhs == "Level" {
+        let .Some(v) = parse_dec_u32(rhs) else { return .Err(ERR_EVT_INVALID_QUERY) }
+        if v > 255u32 { return .Err(ERR_EVT_INVALID_QUERY) }
+        .Ok(.Level(v.to_u8()))
+    } else {
+        .Err(ERR_EVT_INVALID_QUERY)
+    }
+}
+
+priv fn evt_predicate_matches(p: EvtPredicate, rec: EvtRecord) -> bool {
+    match p {
+        .All => true
+        .EventId(id) => rec.event_id.to_u32() == id
+        .Level(lvl) => rec.level == lvl
+    }
+}
+
+priv fn evt_parse_query_list(xml: str, default_path: Option<str>) -> Result<ParsedQueryList, u32> {
+    let rem = match ql_skip_ws_comments(xml) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let .Some(after_ql) = ql_strip_tag_prefix(rem, "QueryList") else { return .Err(ERR_EVT_INVALID_QUERY) }
+    let .Some(ql_end) = ql_find_tag_end(after_ql) else { return .Err(ERR_EVT_INVALID_QUERY) }
+    if trim_end_ascii(after_ql[0u64..ql_end].clone()).ends_with("/") { return .Err(ERR_EVT_INVALID_QUERY) }
+    let after_open = after_ql[ql_end + 1u64..after_ql.len()].clone()
+    let .Some((body_end, after_close)) = ql_find_closing_tag(after_open, "QueryList") else {
+        return .Err(ERR_EVT_INVALID_QUERY)
+    }
+    let tail = match ql_skip_ws_comments(after_open[after_close..after_open.len()].clone()) {
+        .Ok(s) => s, .Err(e) => return .Err(e)
+    }
+    if !tail.is_empty() { return .Err(ERR_EVT_INVALID_QUERY) }
+
+    let selects: Vec<EvtQueryClause> = []
+    let suppresses: Vec<EvtQueryClause> = []
+    rem = match ql_skip_ws_comments(after_open[0u64..body_end].clone()) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    while !rem.is_empty() {
+        let .Some(after_q) = ql_strip_tag_prefix(rem, "Query") else { return .Err(ERR_EVT_INVALID_QUERY) }
+        let .Some(q_end) = ql_find_tag_end(after_q) else { return .Err(ERR_EVT_INVALID_QUERY) }
+        let q_attrs = after_q[0u64..q_end].clone()
+        if trim_end_ascii(q_attrs).ends_with("/") { return .Err(ERR_EVT_INVALID_QUERY) }
+        let qid_opt = match ql_parse_attr(q_attrs, "Id") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let query_id = match qid_opt {
+            .Some(v) => match parse_dec_u32(trim_ascii(v)) { .Some(n) => n, .None => return .Err(ERR_EVT_INVALID_QUERY) }
+            .None => 0u32
+        }
+        let query_path = match ql_parse_attr(q_attrs, "Path") { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let after_q_open = after_q[q_end + 1u64..after_q.len()].clone()
+        let .Some((qb_end, qa_close)) = ql_find_closing_tag(after_q_open, "Query") else {
+            return .Err(ERR_EVT_INVALID_QUERY)
+        }
+        let inner = match ql_skip_ws_comments(after_q_open[0u64..qb_end].clone()) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        while !inner.is_empty() {
+            let is_select = false
+            let after_child = ""
+            if ql_strip_tag_prefix(inner, "Select") is .Some(r) {
+                is_select = true
+                after_child = r
+            } else if ql_strip_tag_prefix(inner, "Suppress") is .Some(r) {
+                after_child = r
+            } else {
+                return .Err(ERR_EVT_INVALID_QUERY)
+            }
+            let tag_name = if is_select { "Select" } else { "Suppress" }
+            let .Some(c_end) = ql_find_tag_end(after_child) else { return .Err(ERR_EVT_INVALID_QUERY) }
+            let raw_attrs = after_child[0u64..c_end].clone()
+            let trimmed_attrs = trim_end_ascii(raw_attrs)
+            let self_closing = trimmed_attrs.ends_with("/")
+            let attrs_part = if self_closing { trimmed_attrs[0u64..trimmed_attrs.len() - 1u64].clone() } else { raw_attrs }
+            let cp_opt = match ql_parse_attr(attrs_part, "Path") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            let clause_path = cp_opt ?? (query_path.clone() ?? (default_path.clone() ?? ""))
+            if clause_path.is_empty() { return .Err(ERR_EVT_INVALID_QUERY) }
+            let xpath_raw = "*"
+            let next_inner = ""
+            if self_closing {
+                next_inner = after_child[c_end + 1u64..after_child.len()].clone()
+            } else {
+                let aco = after_child[c_end + 1u64..after_child.len()].clone()
+                let .Some((ce, ca)) = ql_find_closing_tag(aco, tag_name) else {
+                    return .Err(ERR_EVT_INVALID_QUERY)
+                }
+                xpath_raw = aco[0u64..ce].clone()
+                next_inner = aco[ca..aco.len()].clone()
+            }
+            let xpath = match evt_predicate_parse(xpath_raw) { .Ok(p) => p, .Err(e) => return .Err(e) }
+            let clause = EvtQueryClause { query_id, path: clause_path, xpath }
+            if is_select { selects.push(move clause) } else { suppresses.push(move clause) }
+            inner = match ql_skip_ws_comments(next_inner) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        }
+        rem = match ql_skip_ws_comments(after_q_open[qa_close..after_q_open.len()].clone()) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    }
+    if selects.is_empty() { return .Err(ERR_EVT_INVALID_QUERY) }
+    .Ok(ParsedQueryList { selects: move selects, suppresses: move suppresses })
+}
+
+// ---------------------------------------------------------------------------
+// archive.rs (`EvtArchiveExportedLog`)
+// ---------------------------------------------------------------------------
+
+priv const EVT_ARCHIVE_MAX_LOG: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn evt_export_xml(records: [EvtRecord], render: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<Events>\n")
+    for i in 0u64..records.len() {
+        let rec = records[i].clone()
+        let ev = if render {
+            let m = rec.message.clone()
+            evt_format_event_xml(rec, .Some(m))
+        } else {
+            evt_record_to_xml(rec)
+        }
+        out.push_str(ev)
+        out.push_byte(10u8)
+    }
+    out.push_str("</Events>\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn bytes_eq_str(a: [u8], s: str) -> bool {
+    if a.len() != s.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+priv fn evt_archive_localize(input: [u8], e: EvtState) -> Result<str, u32> {
+    for k in e.events.keys_view() {
+        if e.events.get_view(k) is .Some(recs) {
+            if bytes_eq_str(input, evt_export_xml(recs.view_of(), false)) {
+                return .Ok(evt_export_xml(recs.view_of(), true))
+            }
+            let rendered = evt_export_xml(recs.view_of(), true)
+            if bytes_eq_str(input, rendered) {
+                return .Ok(rendered)
+            }
+        }
+    }
+    let empty: Vec<EvtRecord> = []
+    if bytes_eq_str(input, evt_export_xml(empty.view_of(), false)) {
+        return .Ok(evt_export_xml(empty.view_of(), true))
+    }
+    .Err(ERR_INVALID_DATA)
+}
+
+priv fn evt_replace_file_contents(handle: u64, data: [u8]) -> Result<(), u32> needs { DiagWmi2Host } {
+    let s_err = DiagWmi2Host.file_seek(handle, 0i64)
+    if s_err != ERR_SUCCESS { return .Err(s_err) }
+    match DiagWmi2Host.file_write(handle, data) {
+        .Ok(w) if w.to_u64() != data.len() => return .Err(ERR_WRITE_FAULT)
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    let eof_err = DiagWmi2Host.file_set_eof(handle)
+    if eof_err != ERR_SUCCESS { return .Err(eof_err) }
+    .Ok(())
+}
+
+priv fn evt_archive_exported_log(state: DiagWmi2State, session: u64, path_ptr: u64, locale0: u32, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if path_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    if session != 0u64 {
+        if evt_validate_session(state.evt, session) is .Err(e) { set_last_err(e); return 0u32 }
+        set_last_err(ERR_NOT_SUPPORTED)
+        return 0u32
+    }
+    let locale = if locale0 == 0u32 { DiagWmi2Host.get_thread_locale() } else { locale0 }
+    if locale != 0x0409u32 { set_last_err(ERR_NOT_SUPPORTED); return 0u32 }
+    let name = match read_guest_wstr_strict(path_ptr, 65_536u64) {
+        .Ok(s) => s
+        .Err(_) => { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    }
+    if !is_drive_abs_win_path(name) || is_reserved_dos_device_path(name) {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let fh = match DiagWmi2Host.file_open(name, GENERIC_READ_WRITE, 0u32, OPEN_EXISTING, 0u32) {
+        .Ok(h) => h
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let res = evt_archive_handle(fh, state.evt)
+    let _ = DiagWmi2Host.file_close(fh)
+    match res {
+        .Ok(()) => 1u32
+        .Err(e) => { set_last_err(e); 0u32 }
+    }
+}
+
+priv fn evt_archive_handle(fh: u64, e: EvtState) -> Result<(), u32> needs { DiagWmi2Host } {
+    if DiagWmi2Host.file_type(fh) != FILE_TYPE_DISK { return .Err(ERR_INVALID_PARAMETER) }
+    let size = match DiagWmi2Host.file_size(fh) { .Ok(s) => s, .Err(err) => return .Err(err) }
+    if size < 1u64 || size > EVT_ARCHIVE_MAX_LOG { return .Err(ERR_INVALID_DATA) }
+    let bytes = match DiagWmi2Host.file_read(fh, low_u32(size)) { .Ok(b) => move b, .Err(err) => return .Err(err) }
+    if bytes.len() != size { return .Err(ERR_INVALID_DATA) }
+    let rendered = match evt_archive_localize(bytes.view_of(), e) { .Ok(s) => s, .Err(err) => return .Err(err) }
+    if rendered.len() > EVT_ARCHIVE_MAX_LOG { return .Err(ERR_NOT_SUPPORTED) }
+    if !bytes_eq_str(bytes.view_of(), rendered) {
+        let rbytes = std.bytes.of_str(rendered)
+        if evt_replace_file_contents(fh, rbytes.view_of()) is .Err(err) {
+            let _ = evt_replace_file_contents(fh, bytes.view_of())
+            return .Err(err)
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// classic.rs (`EvtIntGetClassicLogDisplayName`)
+// ---------------------------------------------------------------------------
+
+priv const EVT_CLASSIC_FALLBACK: u32 = 0x100u32
+priv const EVT_MAX_RPC_CHANNEL_LEN: u64 = 512u64
+
+priv fn evt_query_reg_string(hkey: u64, name: Option<str>) -> Result<Option<(str, u32)>, u32> needs {
+    DiagWmi2Host
+} {
+    let (ty, buf) = match DiagWmi2Host.reg_query_value(hkey, name) {
+        .Ok(v) => v
+        .Err(ERR_FILE_NOT_FOUND) => return .Ok(.None)
+        .Err(ERR_PATH_NOT_FOUND) => return .Ok(.None)
+        .Err(ERR_NOT_SUPPORTED) => return .Err(ERR_NOT_SUPPORTED)
+        .Err(_) => return .Err(ERR_INVALID_DATA)
+    }
+    if (ty != REG_SZ && ty != REG_EXPAND_SZ) || buf.is_empty() || buf.len() > 65_536u64 || (buf.len() & 1u64) != 0u64 {
+        return .Err(ERR_INVALID_DATA)
+    }
+    let count = buf.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let u = rd_u16_le(buf.view_of(), i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    let .Some(text) = decode_u16_units_strict(units.view_of()) else { return .Err(ERR_INVALID_DATA) }
+    .Ok(.Some((text, ty)))
+}
+
+priv fn evt_query_reg_dword(hkey: u64, name: str) -> Result<Option<u32>, u32> needs { DiagWmi2Host } {
+    let (ty, buf) = match DiagWmi2Host.reg_query_value(hkey, .Some(name.clone())) {
+        .Ok(v) => v
+        .Err(ERR_FILE_NOT_FOUND) => return .Ok(.None)
+        .Err(ERR_PATH_NOT_FOUND) => return .Ok(.None)
+        .Err(ERR_NOT_SUPPORTED) => return .Err(ERR_NOT_SUPPORTED)
+        .Err(_) => return .Err(ERR_INVALID_DATA)
+    }
+    if ty != REG_DWORD || buf.len() != 4u64 { return .Err(ERR_INVALID_DATA) }
+    .Ok(.Some(rd_u32_le(buf.view_of(), 0u64)))
+}
+
+priv fn evt_lookup_classic_reg_name(log_name: str, eff_locale: u32, allow_fb: bool) -> Result<Option<str>, u32> needs {
+    DiagWmi2Host
+} {
+    let hkey = match DiagWmi2Host.reg_open_hklm("SYSTEM\\CurrentControlSet\\Services\\EventLog\\$log_name", KEY_READ) {
+        .Ok(h) => h
+        .Err(ERR_FILE_NOT_FOUND) => return .Ok(.None)
+        .Err(ERR_PATH_NOT_FOUND) => return .Ok(.None)
+        .Err(e) => return .Err(e)
+    }
+    let f_res = evt_query_reg_string(hkey, .Some("DisplayNameFile"))
+    let id_res = evt_query_reg_dword(hkey, "DisplayNameID")
+    DiagWmi2Host.reg_close(hkey)
+    let (raw_file, file_ty) = match f_res {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => return .Err(ERR_INVALID_DATA)
+        .Err(e) => return .Err(e)
+    }
+    let display_id = match id_res {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => return .Err(ERR_INVALID_DATA)
+        .Err(e) => return .Err(e)
+    }
+    let path = if file_ty == REG_EXPAND_SZ {
+        match DiagWmi2Host.expand_env_strings(raw_file) {
+            .Some(s) if s.len() < 32_767u64 => s
+            _ => return .Err(ERR_INVALID_DATA)
+        }
+    } else { raw_file }
+    if path.is_empty() || path.starts_with("/") || path.starts_with("\\\\") || is_reserved_dos_device_path(path) {
+        return .Err(ERR_INVALID_DATA)
+    }
+    let lang_id = low_u16(eff_locale.to_u64())
+    if lang_id != 0u16 {
+        if DiagWmi2Host.load_datafile_message(path, display_id, lang_id) is .Some(msg) {
+            return .Ok(.Some(msg))
+        }
+    }
+    if allow_fb {
+        let primary = lang_id & 0x03FFu16
+        if primary != 0u16 {
+            let def_sub = (1u16 << 10u16) | primary
+            if def_sub != lang_id {
+                if DiagWmi2Host.load_datafile_message(path, display_id, def_sub) is .Some(msg) {
+                    return .Ok(.Some(msg))
+                }
+            }
+        }
+        if DiagWmi2Host.load_datafile_message(path, display_id, 0u16) is .Some(msg) {
+            return .Ok(.Some(msg))
+        }
+    }
+    .Err(ERR_NOT_FOUND)
+}
+
+priv fn evt_int_get_classic_log_display_name(
+    state: DiagWmi2State,
+    session: u64,
+    log_name_ptr: u64,
+    locale0: u32,
+    flags: u32,
+    buf_size: u32,
+    buf: u64,
+    used: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if log_name_ptr == 0u64 || used == 0u64 || (buf_size > 0u32 && buf == 0u64) || (flags & (EVT_CLASSIC_FALLBACK ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_err(ERR_INVALID_PARAMETER); return 0u32
+    }
+    if !DiagWmi2Host.is_accessible(used, 4u64, true) { set_last_err(ERR_NOACCESS); return 0u32 }
+    if buf_size > 0u32 {
+        let .Some(bbytes) = checked_mul64(buf_size.to_u64(), 2u64) else { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+        if !DiagWmi2Host.is_accessible(buf, bbytes, true) { set_last_err(ERR_NOACCESS); return 0u32 }
+    }
+    let name = match read_guest_wstr_strict(log_name_ptr, EVT_MAX_RPC_CHANNEL_LEN) {
+        .Ok(s) => s
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    if name.is_empty() || name.contains("\\") { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
+    if evt_validate_session(state.evt, session) is .Err(e) { set_last_err(e); return 0u32 }
+    let builtin: Option<str> = match state.evt.channels.get_view(to_ascii_lower(name)) {
+        .Some(c) if c.classic_eventlog => .Some(c.name.clone())
+        _ => .None
+    }
+    let eff_locale = if locale0 == 0u32 { DiagWmi2Host.get_thread_locale() } else { locale0 }
+    let allow_fb = (flags & EVT_CLASSIC_FALLBACK) != 0u32
+    let display = match evt_lookup_classic_reg_name(name, eff_locale, allow_fb) {
+        .Ok(.Some(s)) => s
+        .Ok(.None) => match builtin {
+            .Some(cn) => if eff_locale == 0x0409u32 || allow_fb { cn } else { set_last_err(ERR_NOT_FOUND); return 0u32 }
+            .None => { set_last_err(ERR_NOT_FOUND); return 0u32 }
+        }
+        .Err(e) => { set_last_err(e); return 0u32 }
+    }
+    let raw = win32_rt_base.utf8_to_utf16le_z(display)
+    let needed = low_u32(raw.len() / 2u64)
+    if checked_write_u32(used, needed).is_err() { set_last_err(ERR_NOACCESS); return 0u32 }
+    if buf == 0u64 || buf_size < needed { set_last_err(ERR_INSUFFICIENT_BUFFER); return 0u32 }
+    if checked_write_bytes(buf, raw.view_of()).is_err() { set_last_err(ERR_NOACCESS); return 0u32 }
+    1u32
+}

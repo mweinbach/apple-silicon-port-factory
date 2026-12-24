@@ -1,0 +1,1099 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wmiutils.rs.
+// Ported from Wine 11.23 dlls/wmiutils/ (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors; Port Factory contributors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `wmiutils.dll`: WMI object path parser/builder (`CLSID_WbemDefPath`,
+/// `IWbemPath`, `IWbemPathKeyList`) and WMI status code text formatter
+/// (`CLSID_WbemStatusCode`, `IWbemStatusCodeText`).
+namespace win32_t3_diag_wmi_2
+
+priv const IID_IUNKNOWN: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0000u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+priv const IID_ICLASS_FACTORY: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0001u32, data2: 0x0000u16, data3: 0x0000u16, data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8] }
+
+/// `CLSID_WbemDefPath` (`cf4cc405-e2c5-4ddd-b3ce-5e7582d8c9fa`).
+pub const CLSID_WBEM_DEF_PATH: port_bytes.Guid = port_bytes.Guid { data1: 0xCF4C_C405u32, data2: 0xE2C5u16, data3: 0x4DDDu16, data4: [0xB3u8, 0xCEu8, 0x5Eu8, 0x75u8, 0x82u8, 0xD8u8, 0xC9u8, 0xFAu8] }
+/// `CLSID_WbemStatusCode` (`eb87e1bd-3233-11d2-aec9-00c04fb68820`).
+pub const CLSID_WBEM_STATUS_CODE: port_bytes.Guid = port_bytes.Guid { data1: 0xEB87_E1BDu32, data2: 0x3233u16, data3: 0x11D2u16, data4: [0xAEu8, 0xC9u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB6u8, 0x88u8, 0x20u8] }
+/// `IID_IWbemPath` (`3bc15af2-736c-477e-9e51-238af8667dcc`).
+pub const IID_IWBEM_PATH: port_bytes.Guid = port_bytes.Guid { data1: 0x3BC1_5AF2u32, data2: 0x736Cu16, data3: 0x477Eu16, data4: [0x9Eu8, 0x51u8, 0x23u8, 0x8Au8, 0xF8u8, 0x66u8, 0x7Du8, 0xCCu8] }
+/// `IID_IWbemPathKeyList` (`9ae62877-7544-4bb0-aa26-a13824659ed6`).
+pub const IID_IWBEM_PATH_KEY_LIST: port_bytes.Guid = port_bytes.Guid { data1: 0x9AE6_2877u32, data2: 0x7544u16, data3: 0x4BB0u16, data4: [0xAAu8, 0x26u8, 0xA1u8, 0x38u8, 0x24u8, 0x65u8, 0x9Eu8, 0xD6u8] }
+/// `IID_IWbemStatusCodeText` (`eb87e1bc-3233-11d2-aec9-00c04fb68820`).
+pub const IID_IWBEM_STATUS_CODE_TEXT: port_bytes.Guid = port_bytes.Guid { data1: 0xEB87_E1BCu32, data2: 0x3233u16, data3: 0x11D2u16, data4: [0xAEu8, 0xC9u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xB6u8, 0x88u8, 0x20u8] }
+
+priv const WBEMPATH_INFO_ANON_LOCAL_MACHINE: u64 = 0x1u64
+priv const WBEMPATH_INFO_HAS_MACHINE_NAME: u64 = 0x2u64
+priv const WBEMPATH_INFO_IS_CLASS_REF: u64 = 0x4u64
+priv const WBEMPATH_INFO_IS_INST_REF: u64 = 0x8u64
+priv const WBEMPATH_INFO_HAS_SUBSCOPES: u64 = 0x10u64
+priv const WBEMPATH_INFO_HAS_IMPLIED_KEY: u64 = 0x80u64
+priv const WBEMPATH_INFO_V1_COMPLIANT: u64 = 0x200u64
+priv const WBEMPATH_INFO_V2_COMPLIANT: u64 = 0x400u64
+priv const WBEMPATH_INFO_CIM_COMPLIANT: u64 = 0x800u64
+priv const WBEMPATH_INFO_IS_SINGLETON: u64 = 0x1000u64
+priv const WBEMPATH_INFO_SERVER_NAMESPACE_ONLY: u64 = 0x4000u64
+priv const WBEMPATH_INFO_PATH_HAD_SERVER: u64 = 0x20000u64
+
+priv const WBEMPATH_COMPRESSED: i32 = 0x1i32
+priv const WBEMPATH_GET_RELATIVE_ONLY: i32 = 0x2i32
+priv const WBEMPATH_GET_SERVER_TOO: i32 = 0x4i32
+priv const WBEMPATH_GET_SERVER_AND_NAMESPACE_ONLY: i32 = 0x8i32
+priv const WBEMPATH_GET_NAMESPACE_ONLY: i32 = 0x10i32
+priv const WBEMPATH_GET_ORIGINAL: i32 = 0x20i32
+
+priv const CIM_STRING: u32 = 8u32
+priv const CIM_UINT32: u32 = 19u32
+priv const VT_BSTR: u16 = 8u16
+priv const WMI_MAX_WSTR: u64 = 32_768u64
+
+priv struct WmiPathKey {
+    name: str
+    value: str
+    cim_type: u32
+}
+
+priv struct WmiPathData {
+    owners: u32
+    original_text: Option<str>
+    server: Option<str>
+    namespaces: Vec<str>
+    scopes: Vec<str>
+    class_name: Option<str>
+    keys: Vec<WmiPathKey>
+    singleton: bool
+    flags: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct WmiCfObj {
+    face_va: u64
+    refs: u32
+    kind: u32 // 0 = DefPath, 1 = StatusCode
+}
+
+@derive(Copy, Eq, Show)
+priv struct WmiPathRefObj {
+    face_va: u64
+    refs: u32
+    data_id: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct WmiStatusObj {
+    face_va: u64
+    refs: u32
+}
+
+priv struct WmiState {
+    next_id: u32
+    active_objects: u32
+    faces: Map<u64, ComFace>
+    factories: Map<u32, WmiCfObj>
+    path_datas: Map<u32, WmiPathData>
+    path_objs: Map<u32, WmiPathRefObj>
+    keylist_objs: Map<u32, WmiPathRefObj>
+    status_objs: Map<u32, WmiStatusObj>
+}
+
+priv fn wmi_state_new() -> WmiState {
+    WmiState {
+        next_id: 1u32
+        active_objects: 0u32
+        faces: Map.new()
+        factories: Map.new()
+        path_datas: Map.new()
+        path_objs: Map.new()
+        keylist_objs: Map.new()
+        status_objs: Map.new()
+    }
+}
+
+priv fn wmi_state_clear(mut w: WmiState) {
+    w.active_objects = 0u32
+    w.faces.clear()
+    w.factories.clear()
+    w.path_datas.clear()
+    w.path_objs.clear()
+    w.keylist_objs.clear()
+    w.status_objs.clear()
+}
+
+priv fn wmi_alloc_id(mut w: WmiState) -> u32 {
+    let id = w.next_id
+    w.next_id = if id == 0xFFFF_FFFEu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn wmi_lookup_face(state: DiagWmi2State, this_va: u64, iface: u32) -> Option<u32> {
+    let .Some(f) = state.wmi.faces.lookup(this_va) else { return .None }
+    if f.iface != iface { return .None }
+    .Some(f.id)
+}
+
+priv fn wmi_write_wstr_buf(s: str, out_len_ptr: u64, buf_ptr: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let needed = low_u32(raw.len() / 2u64)
+    let cap = guest_rd_u32(out_len_ptr) ?? 0u32
+    guest_wr_u32(out_len_ptr, needed)
+    if cap < needed { return HR_S_OK }
+    if buf_ptr == 0u64 { return HR_WBEM_E_INVALID_PARAMETER }
+    let _ = guest_write_bytes_raw(buf_ptr, raw.view_of())
+    HR_S_OK
+}
+
+priv fn wmi_infer_cim_type(val: str) -> u32 {
+    if val.len() >= 2u64 {
+        let f = val.byte(0u64)
+        let l = val.byte(val.len() - 1u64)
+        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) { return CIM_STRING }
+    }
+    if parse_dec_u32(val).is_some() { CIM_UINT32 } else { CIM_STRING }
+}
+
+priv fn wmi_path_data_reset(mut d: WmiPathData) {
+    d.original_text = .None
+    d.server = .None
+    d.namespaces.clear()
+    d.scopes.clear()
+    d.class_name = .None
+    d.keys.clear()
+    d.singleton = false
+    d.flags = 0u64
+}
+
+priv fn wmi_parse_keys(mut d: WmiPathData, s: str) -> i32 {
+    if s == "@" {
+        d.singleton = true
+        d.flags = d.flags | WBEMPATH_INFO_IS_SINGLETON
+        return HR_S_OK
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let in_quote: u8 = 0u8
+    let prev_bs = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if in_quote != 0u8 {
+            if b == in_quote && !prev_bs { in_quote = 0u8 }
+            prev_bs = b == 92u8 && !prev_bs
+        } else if b == 34u8 || b == 39u8 {
+            in_quote = b
+            prev_bs = false
+        } else if b == 44u8 {
+            parts.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    parts.push(s[start..s.len()].clone())
+    for i in 0u64..parts.len() {
+        let part = parts[i]
+        let .Ok(eq) = (try part.find("=")) else { return HR_WBEM_E_INVALID_PARAMETER }
+        let k = part[0u64..eq].clone()
+        let v = part[eq + 1u64..part.len()].clone()
+        for cp in k.chars() {
+            if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 {
+                return HR_WBEM_E_INVALID_PARAMETER
+            }
+        }
+        if v.is_empty() { return HR_WBEM_E_INVALID_PARAMETER }
+        let ct = wmi_infer_cim_type(v)
+        d.keys.push(WmiPathKey { name: k, value: v, cim_type: ct })
+    }
+    HR_S_OK
+}
+
+priv fn wmi_parse_text(mut d: WmiPathData, text: str) -> i32 {
+    wmi_path_data_reset(mut d)
+    if text.is_empty() { return HR_S_OK }
+    let rest = text.clone()
+    if rest.starts_with("\\\\") || rest.starts_with("//") {
+        let after = rest[2u64..rest.len()].clone()
+        let end = after.len()
+        for i in 0u64..after.len() {
+            let b = after.byte(i)
+            if b == 92u8 || b == 47u8 { end = i; break }
+        }
+        d.server = .Some(after[0u64..end].clone())
+        d.flags = d.flags | WBEMPATH_INFO_PATH_HAD_SERVER
+        rest = after[end..after.len()].clone()
+    }
+    let head_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 46u8 || b == 61u8 || b == 34u8 || b == 39u8 { head_end = i; break }
+    }
+    let head = rest[0u64..head_end].clone()
+    let ns_part = ""
+    let class_part: Option<str> = .None
+    if (try head.find(":")) is .Ok(colon) {
+        ns_part = rest[0u64..colon].clone()
+        class_part = .Some(rest[colon + 1u64..rest.len()].clone())
+    } else if head.contains("\\") || head.contains("/") {
+        ns_part = rest.clone()
+    } else {
+        class_part = .Some(rest.clone())
+    }
+    if !ns_part.is_empty() {
+        let i: u64 = 0u64
+        while i < ns_part.len() {
+            let start = i
+            while i < ns_part.len() && ns_part.byte(i) != 92u8 && ns_part.byte(i) != 47u8 { i += 1u64 }
+            if i > start { d.namespaces.push(ns_part[start..i].clone()) }
+            i += 1u64
+        }
+    }
+    if class_part is .Some(cp) && !cp.is_empty() {
+        if (try cp.find(".")) is .Ok(dot_idx) {
+            d.class_name = .Some(cp[0u64..dot_idx].clone())
+            let hr = wmi_parse_keys(mut d, cp[dot_idx + 1u64..cp.len()].clone())
+            if hr != HR_S_OK { return hr }
+        } else if (try cp.find("=")) is .Ok(eq_idx) {
+            let cls = cp[0u64..eq_idx].clone()
+            let val = cp[eq_idx + 1u64..cp.len()].clone()
+            d.class_name = .Some(cls)
+            if val == "@" {
+                d.singleton = true
+                d.flags = d.flags | WBEMPATH_INFO_IS_SINGLETON
+            } else if !val.is_empty() {
+                let ct = wmi_infer_cim_type(val)
+                d.keys.push(WmiPathKey { name: "", value: val, cim_type: ct })
+            } else {
+                return HR_WBEM_E_INVALID_PARAMETER
+            }
+        } else {
+            d.class_name = .Some(cp)
+        }
+    }
+    d.original_text = .Some(text.clone())
+    d.flags = d.flags | WBEMPATH_INFO_CIM_COMPLIANT | WBEMPATH_INFO_V2_COMPLIANT
+    HR_S_OK
+}
+
+priv fn wmi_build_namespace(d: view WmiPathData, leading: bool) -> str {
+    if d.namespaces.is_empty() { return "" }
+    let b = std.bytes.Bytes.new()
+    if leading { b.push_byte(92u8) }
+    for i in 0u64..d.namespaces.len() {
+        if i > 0u64 { b.push_byte(92u8) }
+        b.push_str(d.namespaces[i])
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn wmi_build_server(d: view WmiPathData) -> str {
+    match d.server {
+        .Some(s) if !s.is_empty() => "\\\\$s"
+        _ => "\\\\."
+    }
+}
+
+priv fn wmi_build_keylist(d: view WmiPathData) -> str {
+    if d.singleton { return "=@" }
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..d.keys.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(d.keys[i].name)
+        b.push_byte(61u8)
+        b.push_str(d.keys[i].value)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn wmi_build_relative(d: view WmiPathData) -> Option<str> {
+    let .Some(cls) = d.class_name else { return .None }
+    if cls.is_empty() { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_str(cls)
+    if d.singleton {
+        b.push_str("=@")
+    } else if !d.keys.is_empty() {
+        let kl = wmi_build_keylist(d)
+        if !kl.starts_with("=") { b.push_byte(46u8) }
+        b.push_str(kl)
+    }
+    .Some((try b.to_str()).ok() ?? "")
+}
+
+priv fn wmi_build_text(d: view WmiPathData, flags: i32) -> Option<str> {
+    match flags {
+        0i32 | WBEMPATH_COMPRESSED => {
+            let ns = wmi_build_namespace(d, false)
+            match wmi_build_relative(d) {
+                .Some(rel) => .Some(if ns.is_empty() { rel } else { "$ns:$rel" })
+                .None => .Some(ns)
+            }
+        }
+        WBEMPATH_GET_RELATIVE_ONLY => wmi_build_relative(d)
+        WBEMPATH_GET_SERVER_TOO => {
+            let b = std.bytes.Bytes.new()
+            b.push_str(wmi_build_server(d))
+            b.push_str(wmi_build_namespace(d, true))
+            if wmi_build_relative(d) is .Some(rel) {
+                b.push_byte(58u8)
+                b.push_str(rel)
+            }
+            .Some((try b.to_str()).ok() ?? "")
+        }
+        WBEMPATH_GET_SERVER_AND_NAMESPACE_ONLY => .Some("${wmi_build_server(d)}${wmi_build_namespace(d, true)}")
+        WBEMPATH_GET_NAMESPACE_ONLY => .Some(wmi_build_namespace(d, false))
+        WBEMPATH_GET_ORIGINAL => d.original_text.clone()
+        _ => .None
+    }
+}
+
+priv fn wmi_trim_quotes(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi = s.len()
+    while lo < hi && s.byte(lo) == 34u8 { lo += 1u64 }
+    while hi > lo && s.byte(hi - 1u64) == 34u8 { hi -= 1u64 }
+    while lo < hi && s.byte(lo) == 39u8 { lo += 1u64 }
+    while hi > lo && s.byte(hi - 1u64) == 39u8 { hi -= 1u64 }
+    s[lo..hi].clone()
+}
+
+priv fn wmi_release_path_data(mut state: DiagWmi2State, data_id: u32) {
+    let .Some(d) = state.wmi.path_datas.remove(data_id) else { return }
+    if d.owners > 1u32 {
+        d.owners -= 1u32
+        state.wmi.path_datas.insert(data_id, move d)
+    }
+}
+
+priv fn wmi_dec_active(mut state: DiagWmi2State) {
+    if state.wmi.active_objects > 0u32 { state.wmi.active_objects -= 1u32 }
+}
+
+priv fn wmi_vec_str_insert(v: Vec<str>, idx: u64, val: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(v.len() + 1u64)
+    for i in 0u64..idx { out.push(v[i].clone()) }
+    out.push(val.clone())
+    for i in idx..v.len() { out.push(v[i].clone()) }
+    move out
+}
+
+priv fn wmi_vec_str_remove(v: Vec<str>, idx: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(v.len() - 1u64)
+    for i in 0u64..v.len() {
+        if i != idx { out.push(v[i].clone()) }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// IWbemPathKeyList (13 slots)
+// ---------------------------------------------------------------------------
+
+priv fn wmi_kl_dispatch(
+    mut state: DiagWmi2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if slot == 0u32 {
+        guest_wr_null_ptr(a.r8)
+        if a.r8 == 0u64 { return hr_to_rax(HR_E_POINTER) }
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_KEYLIST) else { return hr_to_rax(HR_E_INVALIDARG) }
+        let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(HR_E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IWBEM_PATH_KEY_LIST {
+            if state.wmi.keylist_objs.lookup(id) is .Some(obj) {
+                state.wmi.keylist_objs.insert(id, WmiPathRefObj { face_va: obj.face_va, refs: obj.refs + 1u32, data_id: obj.data_id })
+                guest_wr_u64(a.r8, obj.face_va)
+                return hr_to_rax(HR_S_OK)
+            }
+        }
+        return hr_to_rax(HR_E_NOINTERFACE)
+    }
+    if slot == 1u32 {
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_KEYLIST) else { return 0u64 }
+        let .Some(obj) = state.wmi.keylist_objs.lookup(id) else { return 0u64 }
+        let n = obj.refs + 1u32
+        state.wmi.keylist_objs.insert(id, WmiPathRefObj { face_va: obj.face_va, refs: n, data_id: obj.data_id })
+        return n.to_u64()
+    }
+    if slot == 2u32 {
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_KEYLIST) else { return 0u64 }
+        let .Some(obj) = state.wmi.keylist_objs.lookup(id) else { return 0u64 }
+        if obj.refs <= 1u32 {
+            let _ = state.wmi.keylist_objs.remove(id)
+            free_wmi_face(mut state, obj.face_va)
+            wmi_release_path_data(mut state, obj.data_id)
+            wmi_dec_active(mut state)
+            return 0u64
+        }
+        let n = obj.refs - 1u32
+        state.wmi.keylist_objs.insert(id, WmiPathRefObj { face_va: obj.face_va, refs: n, data_id: obj.data_id })
+        return n.to_u64()
+    }
+    let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_KEYLIST) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+    let .Some(obj) = state.wmi.keylist_objs.lookup(id) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+    let did = obj.data_id
+    match slot {
+        3u32 => { // GetCount
+            if a.rdx == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            guest_wr_u32(a.rdx, low_u32(d.keys.len()))
+            hr_to_rax(HR_S_OK)
+        }
+        4u32 => { // SetKey
+            let flags = low_u32(a.r8)
+            let cim_type = low_u32(a.r9)
+            let key_val = a.arg(4u64)
+            if flags != 0u32 || key_val == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let kname = read_wstr_lossy(a.rdx, WMI_MAX_WSTR)
+            let val_str = if cim_type == CIM_STRING {
+                "\"${read_wstr_lossy(key_val, WMI_MAX_WSTR)}\""
+            } else if cim_type == CIM_UINT32 {
+                "${guest_rd_u32(key_val) ?? 0u32}"
+            } else {
+                "${(guest_rd_u32(key_val) ?? 0u32).cast_signed()}"
+            }
+            hr_to_rax(wmi_set_key_common(mut state, did, kname, val_str, cim_type))
+        }
+        5u32 => { // SetKey2
+            let flags = low_u32(a.r8)
+            let cim_type = low_u32(a.r9)
+            let pval = a.arg(4u64)
+            if flags != 0u32 || pval == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let kname = read_wstr_lossy(a.rdx, WMI_MAX_WSTR)
+            let vt = guest_rd_u16(pval) ?? 0u16
+            let val_str = if vt == VT_BSTR {
+                let b = guest_rd_u64(pval + 8u64) ?? 0u64
+                "\"${read_wstr_lossy(b, WMI_MAX_WSTR)}\""
+            } else if vt == 3u16 {
+                "${(guest_rd_u32(pval + 8u64) ?? 0u32).cast_signed()}"
+            } else if vt == 19u16 {
+                "${guest_rd_u32(pval + 8u64) ?? 0u32}"
+            } else {
+                return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER)
+            }
+            hr_to_rax(wmi_set_key_common(mut state, did, kname, val_str, cim_type))
+        }
+        6u32 => hr_to_rax(wmi_kl_get_key(state, did, low_u32(a.rdx), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)))
+        7u32 => hr_to_rax(wmi_kl_get_key2(state, did, low_u32(a.rdx), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
+        8u32 => { // RemoveKey
+            if a.rdx == 0u64 || low_u32(a.r8) != 0u32 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let kname = read_wstr_lossy(a.rdx, WMI_MAX_WSTR)
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let kept: Vec<WmiPathKey> = []
+            for i in 0u64..d.keys.len() {
+                if !eq_ignore_ascii_case(d.keys[i].name, kname) { kept.push(d.keys[i].clone()) }
+            }
+            d.keys = move kept
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        9u32 => { // RemoveAllKeys
+            if low_u32(a.rdx) != 0u32 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            d.keys.clear()
+            d.singleton = false
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        10u32 => { // MakeSingleton
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            d.singleton = low_u8(a.rdx) != 0u8
+            if d.singleton {
+                d.keys.clear()
+                d.flags = d.flags | WBEMPATH_INFO_IS_SINGLETON
+            } else {
+                d.flags = d.flags & (WBEMPATH_INFO_IS_SINGLETON ^ std.u64.MAX)
+            }
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        11u32 => { // GetInfo
+            if low_u32(a.rdx) != 0u32 || a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let out: u64 = 0u64
+            if d.singleton { out = out | WBEMPATH_INFO_IS_SINGLETON }
+            for i in 0u64..d.keys.len() {
+                if d.keys[i].name.is_empty() { out = out | WBEMPATH_INFO_HAS_IMPLIED_KEY; break }
+            }
+            guest_wr_u64(a.r8, out)
+            hr_to_rax(HR_S_OK)
+        }
+        12u32 => { // GetText
+            if a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let text = wmi_build_keylist(d)
+            hr_to_rax(wmi_write_wstr_buf(text, a.r8, a.r9))
+        }
+        _ => hr_to_rax(HR_WBEM_E_INVALID_PARAMETER)
+    }
+}
+
+priv fn wmi_set_key_common(mut state: DiagWmi2State, did: u32, kname: str, val_str: str, cim_type: u32) -> i32 {
+    let .Some(d) = state.wmi.path_datas.remove(did) else { return HR_WBEM_E_INVALID_PARAMETER }
+    let updated = for i in 0u64..d.keys.len() {
+        if eq_ignore_ascii_case(d.keys[i].name, kname) {
+            d.keys[i] = WmiPathKey { name: d.keys[i].name.clone(), value: val_str.clone(), cim_type }
+            break true
+        }
+    } else { false }
+    if !updated { d.keys.push(WmiPathKey { name: kname.clone(), value: val_str.clone(), cim_type }) }
+    d.singleton = false
+    state.wmi.path_datas.insert(did, move d)
+    HR_S_OK
+}
+
+priv fn wmi_kl_get_key(
+    state: DiagWmi2State,
+    did: u32,
+    idx: u32,
+    pname_len: u64,
+    pname: u64,
+    pval_len: u64,
+    pval: u64,
+    pcim: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(d) = state.wmi.path_datas.get_view(did) else { return HR_WBEM_E_INVALID_PARAMETER }
+    if idx.to_u64() >= d.keys.len() { return HR_WBEM_E_INVALID_PARAMETER }
+    let k = d.keys[idx.to_u64()].clone()
+    if pname_len != 0u64 {
+        let hr = wmi_write_wstr_buf(k.name, pname_len, pname)
+        if hr != HR_S_OK { return hr }
+    }
+    if pcim != 0u64 { guest_wr_u32(pcim, k.cim_type) }
+    if pval_len != 0u64 {
+        let raw = win32_rt_base.utf8_to_utf16le_z(wmi_trim_quotes(k.value))
+        let needed = low_u32(raw.len())
+        let cap = guest_rd_u32(pval_len) ?? 0u32
+        guest_wr_u32(pval_len, needed)
+        if cap >= needed && pval != 0u64 {
+            let _ = guest_write_bytes_raw(pval, raw.view_of())
+        } else if cap < needed && pval != 0u64 {
+            return HR_WBEM_E_BUFFER_TOO_SMALL
+        }
+    }
+    HR_S_OK
+}
+
+priv fn wmi_kl_get_key2(
+    state: DiagWmi2State,
+    did: u32,
+    idx: u32,
+    pname_len: u64,
+    pname: u64,
+    pval: u64,
+    pcim: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let .Some(d) = state.wmi.path_datas.get_view(did) else { return HR_WBEM_E_INVALID_PARAMETER }
+    if idx.to_u64() >= d.keys.len() { return HR_WBEM_E_INVALID_PARAMETER }
+    let k = d.keys[idx.to_u64()].clone()
+    if pname_len != 0u64 {
+        let hr = wmi_write_wstr_buf(k.name, pname_len, pname)
+        if hr != HR_S_OK { return hr }
+    }
+    if pcim != 0u64 { guest_wr_u32(pcim, k.cim_type) }
+    if pval != 0u64 {
+        guest_zero(pval, 24u64)
+        let b = DiagWmi2Host.sys_alloc_string(wmi_trim_quotes(k.value))
+        if b == 0u64 { return HR_E_OUTOFMEMORY }
+        guest_wr_u16(pval, VT_BSTR)
+        guest_wr_u64(pval + 8u64, b)
+    }
+    HR_S_OK
+}
+
+// ---------------------------------------------------------------------------
+// IWbemPath (29 slots)
+// ---------------------------------------------------------------------------
+
+priv fn wmi_path_dispatch(
+    mut state: DiagWmi2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if slot == 0u32 {
+        guest_wr_null_ptr(a.r8)
+        if a.r8 == 0u64 { return hr_to_rax(HR_E_POINTER) }
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_PATH) else { return hr_to_rax(HR_E_INVALIDARG) }
+        let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(HR_E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IWBEM_PATH {
+            if state.wmi.path_objs.lookup(id) is .Some(obj) {
+                state.wmi.path_objs.insert(id, WmiPathRefObj { face_va: obj.face_va, refs: obj.refs + 1u32, data_id: obj.data_id })
+                guest_wr_u64(a.r8, obj.face_va)
+                return hr_to_rax(HR_S_OK)
+            }
+        }
+        return hr_to_rax(HR_E_NOINTERFACE)
+    }
+    if slot == 1u32 {
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_PATH) else { return 0u64 }
+        let .Some(obj) = state.wmi.path_objs.lookup(id) else { return 0u64 }
+        let n = obj.refs + 1u32
+        state.wmi.path_objs.insert(id, WmiPathRefObj { face_va: obj.face_va, refs: n, data_id: obj.data_id })
+        return n.to_u64()
+    }
+    if slot == 2u32 {
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_PATH) else { return 0u64 }
+        let .Some(obj) = state.wmi.path_objs.lookup(id) else { return 0u64 }
+        if obj.refs <= 1u32 {
+            let _ = state.wmi.path_objs.remove(id)
+            free_wmi_face(mut state, obj.face_va)
+            wmi_release_path_data(mut state, obj.data_id)
+            wmi_dec_active(mut state)
+            return 0u64
+        }
+        let n = obj.refs - 1u32
+        state.wmi.path_objs.insert(id, WmiPathRefObj { face_va: obj.face_va, refs: n, data_id: obj.data_id })
+        return n.to_u64()
+    }
+    if slot == 27u32 { // IsLocal (ignores null `this` in Rust parity)
+        if a.rdx == 0u64 { return 1u64 }
+        let m = read_wstr_lossy(a.rdx, WMI_MAX_WSTR)
+        return if m.is_empty() || m == "." || eq_ignore_ascii_case(m, "localhost") { 1u64 } else { 0u64 }
+    }
+    if slot == 25u32 || slot == 26u32 {
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_PATH) else { return 0u64 }
+        let .Some(obj) = state.wmi.path_objs.lookup(id) else { return 0u64 }
+        let .Some(d) = state.wmi.path_datas.get_view(obj.data_id) else { return 0u64 }
+        if d.server is .Some(srv) && a.rdx != 0u64 {
+            let m = read_wstr_lossy(a.rdx, WMI_MAX_WSTR)
+            if !eq_ignore_ascii_case(srv, m) { return 0u64 }
+        }
+        if a.r8 != 0u64 {
+            let target_ns = read_wstr_lossy(a.r8, WMI_MAX_WSTR).replace("/", "\\")
+            let cur_ns = wmi_build_namespace(d, false)
+            if !cur_ns.is_empty() && !eq_ignore_ascii_case(cur_ns, target_ns) { return 0u64 }
+        }
+        return 1u64
+    }
+    if slot == 28u32 {
+        if a.rdx == 0u64 { return 0u64 }
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_PATH) else { return 0u64 }
+        let .Some(obj) = state.wmi.path_objs.lookup(id) else { return 0u64 }
+        let .Some(d) = state.wmi.path_datas.get_view(obj.data_id) else { return 0u64 }
+        let target = read_wstr_lossy(a.rdx, WMI_MAX_WSTR)
+        return match d.class_name {
+            .Some(c) if eq_ignore_ascii_case(c, target) => 1u64
+            _ => 0u64
+        }
+    }
+    if slot == 16u32 { guest_wr_null_ptr(a.arg(4u64)) }
+    if slot == 22u32 { guest_wr_null_ptr(a.rdx) }
+    let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_PATH) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+    let .Some(obj) = state.wmi.path_objs.lookup(id) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+    let did = obj.data_id
+    match slot {
+        3u32 => { // SetText
+            if low_u32(a.rdx) == 0u32 || a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let s = read_wstr_lossy(a.r8, WMI_MAX_WSTR)
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let hr = wmi_parse_text(mut d, s)
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(hr)
+        }
+        4u32 => { // GetText
+            if a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let text = wmi_build_text(d, low_u32(a.rdx).cast_signed()) ?? ""
+            hr_to_rax(wmi_write_wstr_buf(text, a.r8, a.r9))
+        }
+        5u32 => { // GetInfo
+            if low_u32(a.rdx) != 0u32 || a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let resp = d.flags
+            resp = match d.server {
+                .None => resp | WBEMPATH_INFO_ANON_LOCAL_MACHINE
+                .Some(s) if s == "." || s.is_empty() => resp | WBEMPATH_INFO_ANON_LOCAL_MACHINE
+                .Some(_) => resp | WBEMPATH_INFO_HAS_MACHINE_NAME
+            }
+            let has_cls = match d.class_name { .Some(c) if !c.is_empty() => true, _ => false }
+            if !has_cls {
+                resp = resp | WBEMPATH_INFO_SERVER_NAMESPACE_ONLY
+            } else {
+                resp = resp | WBEMPATH_INFO_HAS_SUBSCOPES
+                if d.singleton {
+                    resp = resp | WBEMPATH_INFO_IS_SINGLETON | WBEMPATH_INFO_IS_INST_REF
+                } else if !d.keys.is_empty() {
+                    for i in 0u64..d.keys.len() {
+                        if d.keys[i].name.is_empty() { resp = resp | WBEMPATH_INFO_HAS_IMPLIED_KEY; break }
+                    }
+                    resp = resp | WBEMPATH_INFO_IS_INST_REF
+                } else {
+                    resp = resp | WBEMPATH_INFO_IS_CLASS_REF
+                }
+            }
+            guest_wr_u64(a.r8, resp)
+            hr_to_rax(HR_S_OK)
+        }
+        6u32 => { // SetServer
+            let mask = WBEMPATH_INFO_PATH_HAD_SERVER | WBEMPATH_INFO_V1_COMPLIANT | WBEMPATH_INFO_V2_COMPLIANT | WBEMPATH_INFO_CIM_COMPLIANT
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            if a.rdx == 0u64 {
+                d.server = .None
+                d.flags = d.flags & (mask ^ std.u64.MAX)
+            } else {
+                d.server = .Some(read_wstr_lossy(a.rdx, WMI_MAX_WSTR))
+                d.flags = d.flags | mask
+            }
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        7u32 => { // GetServer
+            if a.rdx == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let cap = guest_rd_u32(a.rdx) ?? 0u32
+            if cap > 0u32 && a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(s) = d.server else { return hr_to_rax(HR_WBEM_E_NOT_AVAILABLE) }
+            hr_to_rax(wmi_write_wstr_buf(s, a.rdx, a.r8))
+        }
+        8u32 => { // GetNamespaceCount
+            if a.rdx == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            guest_wr_u32(a.rdx, low_u32(d.namespaces.len()))
+            hr_to_rax(HR_S_OK)
+        }
+        9u32 => { // SetNamespaceAt
+            if a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let ns = read_wstr_lossy(a.r8, WMI_MAX_WSTR)
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            if idx > d.namespaces.len() {
+                state.wmi.path_datas.insert(did, move d)
+                return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER)
+            }
+            d.namespaces = wmi_vec_str_insert(d.namespaces, idx, ns)
+            d.flags = d.flags | WBEMPATH_INFO_V1_COMPLIANT | WBEMPATH_INFO_V2_COMPLIANT | WBEMPATH_INFO_CIM_COMPLIANT
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        10u32 => { // GetNamespaceAt
+            if a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let cap = guest_rd_u32(a.r8) ?? 0u32
+            if cap > 0u32 && a.r9 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            if idx >= d.namespaces.len() { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            hr_to_rax(wmi_write_wstr_buf(d.namespaces[idx].clone(), a.r8, a.r9))
+        }
+        11u32 => { // RemoveNamespaceAt
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            if idx >= d.namespaces.len() {
+                state.wmi.path_datas.insert(did, move d)
+                return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER)
+            }
+            d.namespaces = wmi_vec_str_remove(d.namespaces, idx)
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        12u32 => { // RemoveAllNamespaces
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            d.namespaces.clear()
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        13u32 => { // GetScopeCount
+            if a.rdx == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            guest_wr_u32(a.rdx, low_u32(d.scopes.len()))
+            hr_to_rax(HR_S_OK)
+        }
+        14u32 | 15u32 => { // SetScope / SetScopeFromText
+            if a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let sc = read_wstr_lossy(a.r8, WMI_MAX_WSTR)
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            if idx > d.scopes.len() {
+                state.wmi.path_datas.insert(did, move d)
+                return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER)
+            }
+            d.scopes = wmi_vec_str_insert(d.scopes, idx, sc)
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        16u32 | 17u32 => { // GetScope / GetScopeAsText
+            if a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            if idx >= d.scopes.len() { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            hr_to_rax(wmi_write_wstr_buf(d.scopes[idx].clone(), a.r8, a.r9))
+        }
+        18u32 => { // RemoveScope
+            let idx = low_u32(a.rdx).to_u64()
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            if idx >= d.scopes.len() {
+                state.wmi.path_datas.insert(did, move d)
+                return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER)
+            }
+            d.scopes = wmi_vec_str_remove(d.scopes, idx)
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        19u32 => { // RemoveAllScopes
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            d.scopes.clear()
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        20u32 => { // SetClassName
+            if a.rdx == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let s = read_wstr_lossy(a.rdx, WMI_MAX_WSTR)
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            d.class_name = .Some(s)
+            d.flags = d.flags | WBEMPATH_INFO_V2_COMPLIANT | WBEMPATH_INFO_CIM_COMPLIANT
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        21u32 => { // GetClassName
+            if a.rdx == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let cap = guest_rd_u32(a.rdx) ?? 0u32
+            if cap > 0u32 && a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.get_view(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(c) = d.class_name else { return hr_to_rax(HR_WBEM_E_INVALID_OBJECT_PATH) }
+            hr_to_rax(wmi_write_wstr_buf(c, a.rdx, a.r8))
+        }
+        22u32 => { // GetKeyList
+            if a.rdx == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            if d.class_name.is_none() {
+                state.wmi.path_datas.insert(did, move d)
+                return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER)
+            }
+            d.owners += 1u32
+            state.wmi.path_datas.insert(did, move d)
+            let kl_id = wmi_alloc_id(mut state.wmi)
+            let face_va = alloc_wmi_face(mut state, IFACE_WMI_KEYLIST, kl_id)
+            if face_va == 0u64 {
+                wmi_release_path_data(mut state, did)
+                return hr_to_rax(HR_E_OUTOFMEMORY)
+            }
+            state.wmi.active_objects += 1u32
+            state.wmi.keylist_objs.insert(kl_id, WmiPathRefObj { face_va, refs: 1u32, data_id: did })
+            guest_wr_u64(a.rdx, face_va)
+            hr_to_rax(HR_S_OK)
+        }
+        23u32 => { // CreateClassPart
+            if a.r8 == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            let s = read_wstr_lossy(a.r8, WMI_MAX_WSTR)
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            d.class_name = .Some(s)
+            d.flags = d.flags | WBEMPATH_INFO_V2_COMPLIANT | WBEMPATH_INFO_CIM_COMPLIANT
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        24u32 => { // DeleteClassPart
+            let .Some(d) = state.wmi.path_datas.remove(did) else { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+            d.class_name = .None
+            d.keys.clear()
+            d.singleton = false
+            state.wmi.path_datas.insert(did, move d)
+            hr_to_rax(HR_S_OK)
+        }
+        _ => hr_to_rax(HR_WBEM_E_INVALID_PARAMETER)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IWbemStatusCodeText (5 slots)
+// ---------------------------------------------------------------------------
+
+priv fn wbem_error_message(code: u32) -> str {
+    match code {
+        0x0000_0000u32 => "No error"
+        0x0000_0001u32 => "False"
+        0x0004_0005u32 => "No more data"
+        0x8004_1001u32 => "Generic failure"
+        0x8004_1002u32 => "Not found"
+        0x8004_1003u32 => "Access denied"
+        0x8004_1004u32 => "Provider failure"
+        0x8004_1005u32 => "Type mismatch"
+        0x8004_1006u32 => "Out of memory"
+        0x8004_1008u32 => "Invalid parameter"
+        0x8004_1009u32 => "Not available"
+        0x8004_100Cu32 => "Not supported"
+        0x8004_100Eu32 => "Invalid namespace"
+        0x8004_1010u32 => "Invalid class"
+        0x8004_1015u32 => "Transport failure"
+        0x8004_1017u32 => "Invalid query"
+        0x8004_1018u32 => "Invalid query type"
+        0x8004_103Au32 => "Invalid object path"
+        0x8004_103Cu32 => "Buffer too small"
+        _ => "Error code: 0x${fmt_hex_u64(code.to_u64(), 8u64, false)}"
+    }
+}
+
+priv fn wmi_status_dispatch(
+    mut state: DiagWmi2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if slot == 0u32 {
+        guest_wr_null_ptr(a.r8)
+        if a.r8 == 0u64 { return hr_to_rax(HR_E_POINTER) }
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_STATUS) else { return hr_to_rax(HR_E_INVALIDARG) }
+        let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(HR_E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_IWBEM_STATUS_CODE_TEXT {
+            if state.wmi.status_objs.lookup(id) is .Some(obj) {
+                state.wmi.status_objs.insert(id, WmiStatusObj { face_va: obj.face_va, refs: obj.refs + 1u32 })
+                guest_wr_u64(a.r8, obj.face_va)
+                return hr_to_rax(HR_S_OK)
+            }
+        }
+        return hr_to_rax(HR_E_NOINTERFACE)
+    }
+    if slot == 1u32 {
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_STATUS) else { return 0u64 }
+        let .Some(obj) = state.wmi.status_objs.lookup(id) else { return 0u64 }
+        let n = obj.refs + 1u32
+        state.wmi.status_objs.insert(id, WmiStatusObj { face_va: obj.face_va, refs: n })
+        return n.to_u64()
+    }
+    if slot == 2u32 {
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_STATUS) else { return 0u64 }
+        let .Some(obj) = state.wmi.status_objs.lookup(id) else { return 0u64 }
+        if obj.refs <= 1u32 {
+            let _ = state.wmi.status_objs.remove(id)
+            free_wmi_face(mut state, obj.face_va)
+            wmi_dec_active(mut state)
+            return 0u64
+        }
+        let n = obj.refs - 1u32
+        state.wmi.status_objs.insert(id, WmiStatusObj { face_va: obj.face_va, refs: n })
+        return n.to_u64()
+    }
+    let ptext = a.arg(4u64)
+    if ptext == 0u64 { return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER) }
+    let code = low_u32(a.rdx)
+    let msg = if slot == 3u32 {
+        wbem_error_message(code)
+    } else if slot == 4u32 {
+        let fac = (code >> 16u32) & 0x1FFFu32
+        if fac == 4u32 { "WMI" } else if fac == 7u32 { "Win32" } else { "Facility code: 0x${fmt_hex_u64(code.to_u64(), 8u64, false)}" }
+    } else {
+        return hr_to_rax(HR_WBEM_E_INVALID_PARAMETER)
+    }
+    let b = DiagWmi2Host.sys_alloc_string(msg)
+    if b == 0u64 { return hr_to_rax(HR_E_OUTOFMEMORY) }
+    guest_wr_u64(ptext, b)
+    hr_to_rax(HR_S_OK)
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory (5 slots) & DLL exports
+// ---------------------------------------------------------------------------
+
+priv fn wmi_create_def_path(mut state: DiagWmi2State, riid_ptr: u64, ppv: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if ppv == 0u64 { return HR_E_POINTER }
+    guest_wr_null_ptr(ppv)
+    let .Some(iid) = guest_rd_guid(riid_ptr) else { return HR_E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_IWBEM_PATH { return HR_E_NOINTERFACE }
+    let did = wmi_alloc_id(mut state.wmi)
+    let oid = wmi_alloc_id(mut state.wmi)
+    let face_va = alloc_wmi_face(mut state, IFACE_WMI_PATH, oid)
+    if face_va == 0u64 { return HR_E_OUTOFMEMORY }
+    state.wmi.path_datas.insert(did, WmiPathData {
+        owners: 1u32
+        original_text: .None
+        server: .None
+        namespaces: []
+        scopes: []
+        class_name: .None
+        keys: []
+        singleton: false
+        flags: 0u64
+    })
+    state.wmi.path_objs.insert(oid, WmiPathRefObj { face_va, refs: 1u32, data_id: did })
+    state.wmi.active_objects += 1u32
+    guest_wr_u64(ppv, face_va)
+    HR_S_OK
+}
+
+priv fn wmi_cf_dispatch(
+    mut state: DiagWmi2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if slot == 0u32 {
+        guest_wr_null_ptr(a.r8)
+        if a.r8 == 0u64 { return hr_to_rax(HR_E_POINTER) }
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_CF) else { return hr_to_rax(HR_E_INVALIDARG) }
+        let .Some(iid) = guest_rd_guid(a.rdx) else { return hr_to_rax(HR_E_POINTER) }
+        if iid == IID_IUNKNOWN || iid == IID_ICLASS_FACTORY {
+            if state.wmi.factories.lookup(id) is .Some(obj) {
+                state.wmi.factories.insert(id, WmiCfObj { face_va: obj.face_va, refs: obj.refs + 1u32, kind: obj.kind })
+                guest_wr_u64(a.r8, obj.face_va)
+                return hr_to_rax(HR_S_OK)
+            }
+        }
+        return hr_to_rax(HR_E_NOINTERFACE)
+    }
+    if slot == 1u32 {
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_CF) else { return 0u64 }
+        let .Some(obj) = state.wmi.factories.lookup(id) else { return 0u64 }
+        let n = obj.refs + 1u32
+        state.wmi.factories.insert(id, WmiCfObj { face_va: obj.face_va, refs: n, kind: obj.kind })
+        return n.to_u64()
+    }
+    if slot == 2u32 {
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_CF) else { return 0u64 }
+        let .Some(obj) = state.wmi.factories.lookup(id) else { return 0u64 }
+        if obj.refs <= 1u32 {
+            let _ = state.wmi.factories.remove(id)
+            free_wmi_face(mut state, obj.face_va)
+            return 0u64
+        }
+        let n = obj.refs - 1u32
+        state.wmi.factories.insert(id, WmiCfObj { face_va: obj.face_va, refs: n, kind: obj.kind })
+        return n.to_u64()
+    }
+    if slot == 3u32 { // CreateInstance
+        if a.r9 == 0u64 { return hr_to_rax(HR_E_POINTER) }
+        guest_wr_null_ptr(a.r9)
+        if a.rdx != 0u64 { return hr_to_rax(HR_CLASS_E_NOAGGREGATION) }
+        let .Some(id) = wmi_lookup_face(state, a.rcx, IFACE_WMI_CF) else { return hr_to_rax(HR_E_INVALIDARG) }
+        let .Some(obj) = state.wmi.factories.lookup(id) else { return hr_to_rax(HR_E_INVALIDARG) }
+        if obj.kind == 0u32 {
+            return hr_to_rax(wmi_create_def_path(mut state, a.r8, a.r9))
+        }
+        let .Some(iid) = guest_rd_guid(a.r8) else { return hr_to_rax(HR_E_POINTER) }
+        if iid != IID_IUNKNOWN && iid != IID_IWBEM_STATUS_CODE_TEXT { return hr_to_rax(HR_E_NOINTERFACE) }
+        let sid = wmi_alloc_id(mut state.wmi)
+        let face_va = alloc_wmi_face(mut state, IFACE_WMI_STATUS, sid)
+        if face_va == 0u64 { return hr_to_rax(HR_E_OUTOFMEMORY) }
+        state.wmi.status_objs.insert(sid, WmiStatusObj { face_va, refs: 1u32 })
+        state.wmi.active_objects += 1u32
+        guest_wr_u64(a.r9, face_va)
+        return hr_to_rax(HR_S_OK)
+    }
+    if slot == 4u32 { return hr_to_rax(HR_S_OK) } // LockServer
+    hr_to_rax(HR_E_INVALIDARG)
+}
+
+priv fn wmi_dll_get_class_object(
+    mut state: DiagWmi2State,
+    rclsid_ptr: u64,
+    riid_ptr: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ppv == 0u64 { return HR_E_POINTER }
+    guest_wr_null_ptr(ppv)
+    let .Some(clsid) = guest_rd_guid(rclsid_ptr) else { return HR_E_POINTER }
+    let kind = if clsid == CLSID_WBEM_DEF_PATH {
+        0u32
+    } else if clsid == CLSID_WBEM_STATUS_CODE {
+        1u32
+    } else {
+        return HR_CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(iid) = guest_rd_guid(riid_ptr) else { return HR_E_POINTER }
+    if iid != IID_IUNKNOWN && iid != IID_ICLASS_FACTORY { return HR_E_NOINTERFACE }
+    let id = wmi_alloc_id(mut state.wmi)
+    let face_va = alloc_wmi_face(mut state, IFACE_WMI_CF, id)
+    if face_va == 0u64 { return HR_E_OUTOFMEMORY }
+    state.wmi.factories.insert(id, WmiCfObj { face_va, refs: 1u32, kind })
+    guest_wr_u64(ppv, face_va)
+    HR_S_OK
+}
+
+priv fn wmi_dll_can_unload_now(state: DiagWmi2State) -> i32 {
+    if state.wmi.active_objects == 0u32 { HR_S_OK } else { HR_S_FALSE }
+}

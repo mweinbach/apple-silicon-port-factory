@@ -1,0 +1,937 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/faultrep/local460.rs.
+// Upstream Wine 12.0-rc2 dlls/faultrep/ (Copyright 2007 Peter Dons Tychsen) and
+// Port Factory contributors (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Guest-local legacy `faultrep.dll` queue producers (`ReportFaultToQueue`,
+/// `ReportEREvent`) with exact `SQueueEntry` binary serialization, mapped PE
+/// `TimeDateStamp` / `RT_VERSION` parsing, `ExceptionRecord` / `Context`
+/// sanitization, and host-delegated replacement-safe pinned dump staging.
+namespace win32_t3_diag_wmi_2
+
+priv const EET_KERNEL_FAULT: u32 = 0u32
+priv const EET_SHUTDOWN: u32 = 1u32
+priv const EET_USE_EVENT_INFO: u32 = 2u32
+
+priv const FAULT_REP_INFO_SIZE: u64 = 0x40u64
+priv const EVENT_INFO_MIN_SIZE: u64 = 0x38u64
+priv const EVENT_INFO_FULL_SIZE: u64 = 0x78u64
+priv const QUEUE_ENTRY_HEADER_SIZE: u64 = 0x68u64
+priv const MIN_QUEUE_ENTRY_SIZE: u64 = 0x6Cu64
+priv const MAX_QUEUE_ENTRY_BYTES: u64 = 4096u64
+priv const MAX_FR_PATH_CHARS: u64 = 260u64
+priv const MAX_FR_EXE_PATH_CHARS: u64 = 1024u64
+priv const MAX_FR_EVENT_TEXT_CHARS: u64 = 1024u64
+priv const DEFAULT_MAX_USER_QUEUE_SIZE: u32 = 10u32
+priv const MAX_USER_QUEUE_CAP: u32 = 128u32
+priv const MAX_ER_EVENT_QUEUE_SIZE: u32 = 128u32
+
+priv const EXCEPTION_RECORD_SIZE: u64 = 152u64
+priv const CONTEXT_SIZE: u64 = 1232u64
+priv const CTX_OFF_GPR_BASE: u64 = 0x78u64
+priv const CTX_OFF_RSP: u64 = 0x98u64
+priv const CTX_OFF_RIP: u64 = 0xF8u64
+
+priv const KEY_ER_BASE: str = "Software\\Microsoft\\PCHealth\\ErrorReporting"
+priv const KEY_ER_POLICIES: str = "Software\\Policies\\Microsoft\\PCHealth\\ErrorReporting"
+priv const KEY_USER_FAULTS: str = "SOFTWARE\\Microsoft\\PCHealth\\ErrorReporting\\UserFaults"
+priv const KEY_KERNEL_FAULTS: str = "SOFTWARE\\Microsoft\\PCHealth\\ErrorReporting\\KernelFaults"
+priv const KEY_SHUTDOWN_EVENTS: str = "SOFTWARE\\Microsoft\\PCHealth\\ErrorReporting\\ShutdownEvents"
+priv const KEY_RUN: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const KEY_SYSTEM_SETUP: str = "System\\Setup"
+
+priv const RUN_VAL_USER_FAULT_CHECK: str = "UserFaultCheck"
+priv const RUN_CMD_USER_FAULT_CHECK: str = "%systemroot%\\system32\\dumprep 0 -u"
+priv const RUN_VAL_KERNEL_FAULT_CHECK: str = "KernelFaultCheck"
+priv const RUN_CMD_KERNEL_FAULT_CHECK: str = "%systemroot%\\system32\\dumprep 0 -k"
+priv const RUN_VAL_SHUTDOWN_EVENT_CHECK: str = "ShutdownEventCheck"
+priv const RUN_CMD_SHUTDOWN_EVENT_CHECK: str = "%systemroot%\\system32\\dumprep 0 -s"
+
+@derive(Copy, Eq, Show)
+priv struct ParsedFaultRepInfo {
+    dw_pid: u32
+    f_is_64bit: u32
+    dw_tid: u32
+    pv_fault_addr: u64
+    wsz_exe_path_ptr: u64
+    pep_ptr: u64
+    dw_ex_code: u32
+    pv_ex_param: u64
+    dw_hook_flag: u32
+}
+
+priv fn read_fault_rep_info(pfri: u64) -> Option<ParsedFaultRepInfo> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let .Ok(raw) = checked_read_bytes(pfri, FAULT_REP_INFO_SIZE) else { return .None }
+    let v = raw.view_of()
+    .Some(ParsedFaultRepInfo {
+        dw_pid: rd_u32_le(v, 0x00u64)
+        f_is_64bit: rd_u32_le(v, 0x04u64)
+        dw_tid: rd_u32_le(v, 0x08u64)
+        pv_fault_addr: rd_u64_le(v, 0x10u64)
+        wsz_exe_path_ptr: rd_u64_le(v, 0x18u64)
+        pep_ptr: rd_u64_le(v, 0x20u64)
+        dw_ex_code: rd_u32_le(v, 0x28u64)
+        pv_ex_param: rd_u64_le(v, 0x30u64)
+        dw_hook_flag: rd_u32_le(v, 0x38u64)
+    })
+}
+
+priv fn is_safe_exe_basename(name: str) -> bool {
+    if name.is_empty() || name.len() > 200u64 || name == "." || name == ".." { return false }
+    let last = name.byte(name.len() - 1u64)
+    if last == 46u8 || last == 32u8 { return false }
+    if is_reserved_dos_device_path(name) { return false }
+    for cp in name.chars() {
+        if cp < 0x20u32 || cp == 0x7Fu32 { return false }
+        if cp == 92u32 || cp == 47u32 || cp == 58u32 || cp == 42u32 || cp == 63u32
+            || cp == 34u32 || cp == 60u32 || cp == 62u32 || cp == 124u32 || cp == 37u32
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_unsafe_guest_path_syntax(path: str) -> bool {
+    if path.is_empty() || path.contains("%") || is_unc_win_path(path) { return true }
+    for cp in path.chars() {
+        if cp < 0x20u32 || cp == 0x7Fu32 { return true }
+        if cp == 42u32 || cp == 63u32 || cp == 34u32 || cp == 60u32 || cp == 62u32 || cp == 124u32 {
+            return true
+        }
+    }
+    let i: u64 = 0u64
+    while i < path.len() {
+        let start = i
+        while i < path.len() && path.byte(i) != 92u8 && path.byte(i) != 47u8 { i += 1u64 }
+        if i - start == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn extract_exe_basename(exe_path: str) -> Option<str> {
+    if has_unsafe_guest_path_syntax(exe_path) { return .None }
+    let last = exe_path.byte(exe_path.len() - 1u64)
+    if last == 92u8 || last == 47u8 { return .None }
+    let leaf = rsplit_backslash(exe_path)
+    if is_safe_exe_basename(leaf) { .Some(leaf) } else { .None }
+}
+
+priv fn has_ctrl_char(s: str) -> bool {
+    for cp in s.chars() {
+        if cp < 0x20u32 || cp == 0x7Fu32 { return true }
+    }
+    false
+}
+
+priv fn query_reg_dword_checked(subkey: str, value_name: str) -> Result<Option<u32>, u32> needs {
+    DiagWmi2Host
+} {
+    let hkey = match DiagWmi2Host.reg_open_hklm(subkey, KEY_READ) {
+        .Ok(h) => h
+        .Err(st) => {
+            if st == ERR_FILE_NOT_FOUND || st == ERR_PATH_NOT_FOUND { return .Ok(.None) }
+            return .Err(st)
+        }
+    }
+    let res = DiagWmi2Host.reg_query_value(hkey, .Some(value_name.clone()))
+    DiagWmi2Host.reg_close(hkey)
+    match res {
+        .Ok((ty, data)) => {
+            if ty != REG_DWORD || data.len() != 4u64 { return .Err(ERR_INVALID_DATA) }
+            .Ok(.Some(rd_u32_le(data.view_of(), 0u64)))
+        }
+        .Err(st) => {
+            if st == ERR_FILE_NOT_FOUND || st == ERR_PATH_NOT_FOUND { return .Ok(.None) }
+            if st == ERR_MORE_DATA { return .Err(ERR_INVALID_DATA) }
+            .Err(st)
+        }
+    }
+}
+
+priv fn query_policy_or_base_dword(value_name: str, default_val: u32) -> Result<u32, u32> needs {
+    DiagWmi2Host
+} {
+    match query_reg_dword_checked(KEY_ER_POLICIES, value_name) {
+        .Ok(.Some(v)) => return .Ok(v)
+        .Ok(.None) => {}
+        .Err(e) => return .Err(e)
+    }
+    match query_reg_dword_checked(KEY_ER_BASE, value_name) {
+        .Ok(.Some(v)) => .Ok(v)
+        .Ok(.None) => .Ok(default_val)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn read_setup_status() -> Result<u32, u32> needs { DiagWmi2Host } {
+    let sys_setup = match query_reg_dword_checked(KEY_SYSTEM_SETUP, "SystemSetupInProgress") {
+        .Ok(v) => v ?? 0u32
+        .Err(e) => return .Err(e)
+    }
+    let mini_setup = match query_reg_dword_checked(KEY_SYSTEM_SETUP, "MiniSetupInProgress") {
+        .Ok(v) => v ?? 0u32
+        .Err(e) => return .Err(e)
+    }
+    let oobe = match query_reg_dword_checked(KEY_SYSTEM_SETUP, "OobeInProgress") {
+        .Ok(v) => v ?? 0u32
+        .Err(e) => return .Err(e)
+    }
+    if sys_setup != 0u32 {
+        return .Ok(if mini_setup != 0u32 { 2u32 } else { 1u32 })
+    }
+    .Ok(if oobe != 0u32 { 2u32 } else { 0u32 })
+}
+
+priv fn open_or_create_hklm_key(subkey: str, access: u32) -> Result<u64, u32> needs { DiagWmi2Host } {
+    match DiagWmi2Host.reg_create_hklm(subkey, access) {
+        .Ok(h) => .Ok(h)
+        .Err(_) => DiagWmi2Host.reg_open_hklm(subkey, access)
+    }
+}
+
+priv fn is_valid_fixed_guest_root_prefix(path: str) -> bool {
+    if !is_drive_abs_win_path(path) { return false }
+    let drv = path.byte(0u64)
+    if drv == 90u8 || drv == 122u8 { return false } // Z:\
+    for i in 2u64..path.len() {
+        if path.byte(i) == 58u8 { return false }
+    }
+    !has_unsafe_guest_path_syntax(path)
+}
+
+/// Validate a complete `SQueueEntry` binary record (`0x68`-byte header +
+/// NUL-terminated UTF-16LE `wszAppPath`, `wszModPath`, trailing NUL word, and
+/// valid UTC `SYSTEMTIME`) and return its UTC `FILETIME` (`u64`) for eviction.
+pub fn parse_systemtime_from_queue_entry(data: [u8]) -> Option<u64> {
+    if data.len() < MIN_QUEUE_ENTRY_SIZE || data.len() > MAX_QUEUE_ENTRY_BYTES || (data.len() & 1u64) != 0u64 {
+        return .None
+    }
+    let cb_total = rd_u32_le(data, 0x00u64).to_u64()
+    let cb_header = rd_u32_le(data, 0x04u64).to_u64()
+    if cb_header != QUEUE_ENTRY_HEADER_SIZE || cb_total != data.len() { return .None }
+    let cb_app_off = rd_u64_le(data, 0x08u64)
+    let cb_mod_off = rd_u64_le(data, 0x10u64)
+    if cb_app_off != QUEUE_ENTRY_HEADER_SIZE
+        || cb_mod_off < cb_app_off + 2u64
+        || cb_mod_off > data.len() - 4u64
+        || (cb_mod_off & 1u64) != 0u64
+    {
+        return .None
+    }
+    if rd_u16_le(data, cb_mod_off - 2u64) != 0u16
+        || rd_u16_le(data, data.len() - 4u64) != 0u16
+        || rd_u16_le(data, data.len() - 2u64) != 0u16
+    {
+        return .None
+    }
+    let st = SystemTime {
+        year: rd_u16_le(data, 0x34u64)
+        month: rd_u16_le(data, 0x36u64)
+        day_of_week: rd_u16_le(data, 0x38u64)
+        day: rd_u16_le(data, 0x3Au64)
+        hour: rd_u16_le(data, 0x3Cu64)
+        minute: rd_u16_le(data, 0x3Eu64)
+        second: rd_u16_le(data, 0x40u64)
+        milliseconds: rd_u16_le(data, 0x42u64)
+    }
+    systemtime_to_filetime(st)
+}
+
+// ---------------------------------------------------------------------------
+// Mapped guest PE timestamp & RT_VERSION parsing (zero disk I/O)
+// ---------------------------------------------------------------------------
+
+priv fn read_mapped_pe_slice(base: u64, image_size: u64, rva: u64, len: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let .Some(end) = checked_add64(rva, len) else { return .None }
+    if end > image_size { return .None }
+    let .Some(addr) = checked_add64(base, rva) else { return .None }
+    checked_read_bytes(addr, len).ok()
+}
+
+priv fn read_pe_timestamp_from_memory(base: u64, image_size: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if base == 0u64 || image_size < 0x40u64 { return 0u32 }
+    let .Some(dos) = read_mapped_pe_slice(base, image_size, 0u64, 0x40u64) else { return 0u32 }
+    if dos[0] != 77u8 || dos[1] != 90u8 { return 0u32 }
+    let e_lfanew = rd_u32_le(dos.view_of(), 0x3Cu64).to_u64()
+    if e_lfanew < 0x40u64 || e_lfanew > 0x10_0000u64 { return 0u32 }
+    let .Some(pe) = read_mapped_pe_slice(base, image_size, e_lfanew, 24u64) else { return 0u32 }
+    if pe[0] != 80u8 || pe[1] != 69u8 || pe[2] != 0u8 || pe[3] != 0u8 { return 0u32 }
+    rd_u32_le(pe.view_of(), 8u64)
+}
+
+priv fn find_mapped_resource_entry(
+    base: u64,
+    image_size: u64,
+    res_root: u64,
+    res_size: u64,
+    dir_off: u64,
+    want_a: u32,
+    want_b: u32,
+    has_b: bool,
+    allow_fallback: bool,
+    want_subdir: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if checked_add64(dir_off, 16u64) is .Some(end) && end <= res_size {
+        let .Some(hdr) = read_mapped_pe_slice(base, image_size, res_root + dir_off, 16u64) else { return .None }
+        let count = rd_u16_le(hdr.view_of(), 12u64).to_u64() + rd_u16_le(hdr.view_of(), 14u64).to_u64()
+        if count == 0u64 || count > 256u64 { return .None }
+        let tbytes = count * 8u64
+        let toff = dir_off + 16u64
+        if checked_add64(toff, tbytes) is .Some(tend) && tend <= res_size {
+            let .Some(table) = read_mapped_pe_slice(base, image_size, res_root + toff, tbytes) else { return .None }
+            let want_len: u32 = if has_b { 2u32 } else { 1u32 }
+            let best_rank: u32 = want_len + (if allow_fallback { 1u32 } else { 0u32 })
+            let best_val: Option<u32> = .None
+            for i in 0u64..count {
+                let key = rd_u32_le(table.view_of(), i * 8u64)
+                let val = rd_u32_le(table.view_of(), i * 8u64 + 4u64)
+                let rank = if key == want_a {
+                    0u32
+                } else if has_b && key == want_b {
+                    1u32
+                } else {
+                    want_len
+                }
+                if rank < best_rank {
+                    best_rank = rank
+                    best_val = .Some(val)
+                }
+            }
+            let .Some(chosen) = best_val else { return .None }
+            if ((chosen & 0x8000_0000u32) != 0u32) != want_subdir { return .None }
+            return .Some((chosen & 0x7FFF_FFFFu32).to_u64())
+        }
+    }
+    .None
+}
+
+priv fn read_version_words_from_memory(base: u64, image_size: u64) -> [u16; 4] needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let zero: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    if base == 0u64 || image_size < 0x40u64 { return zero }
+    let .Some(dos) = read_mapped_pe_slice(base, image_size, 0u64, 0x40u64) else { return zero }
+    if dos[0] != 77u8 || dos[1] != 90u8 { return zero }
+    let e_lfanew = rd_u32_le(dos.view_of(), 0x3Cu64).to_u64()
+    if e_lfanew < 0x40u64 || e_lfanew > 0x10_0000u64 { return zero }
+    let .Some(coff) = read_mapped_pe_slice(base, image_size, e_lfanew, 24u64) else { return zero }
+    if coff[0] != 80u8 || coff[1] != 69u8 || coff[2] != 0u8 || coff[3] != 0u8 { return zero }
+    let opt_off = e_lfanew + 24u64
+    let opt_size = rd_u16_le(coff.view_of(), 20u64).to_u64()
+    let .Some(magic_b) = read_mapped_pe_slice(base, image_size, opt_off, 2u64) else { return zero }
+    let magic = rd_u16_le(magic_b.view_of(), 0u64)
+    let dd_rel = if magic == 0x010Bu16 { 96u64 } else if magic == 0x020Bu16 { 112u64 } else { return zero }
+    if opt_size < dd_rel + 24u64 { return zero }
+    let .Some(nrva_b) = read_mapped_pe_slice(base, image_size, opt_off + dd_rel - 4u64, 4u64) else { return zero }
+    if rd_u32_le(nrva_b.view_of(), 0u64) <= 2u32 { return zero }
+    let .Some(rdir) = read_mapped_pe_slice(base, image_size, opt_off + dd_rel + 16u64, 8u64) else { return zero }
+    let res_rva = rd_u32_le(rdir.view_of(), 0u64).to_u64()
+    let res_size = rd_u32_le(rdir.view_of(), 4u64).to_u64()
+    let .Some(res_end) = checked_add64(res_rva, res_size) else { return zero }
+    if res_rva == 0u64 || res_size < 16u64 || res_end > image_size {
+        return zero
+    }
+    let .Some(names) = find_mapped_resource_entry(base, image_size, res_rva, res_size, 0u64, 16u32, 0u32, false, false, true) else { return zero }
+    let .Some(langs) = find_mapped_resource_entry(base, image_size, res_rva, res_size, names, 1u32, 0u32, false, true, true) else { return zero }
+    let .Some(data_off) = find_mapped_resource_entry(base, image_size, res_rva, res_size, langs, 0x0409u32, 0u32, true, true, false) else { return zero }
+    let .Some(dent) = read_mapped_pe_slice(base, image_size, res_rva + data_off, 16u64) else { return zero }
+    let ver_rva = rd_u32_le(dent.view_of(), 0u64).to_u64()
+    let ver_len = rd_u32_le(dent.view_of(), 4u64).to_u64()
+    if ver_len < 6u64 { return zero }
+    let .Some(first) = read_mapped_pe_slice(base, image_size, ver_rva, 6u64) else { return zero }
+    let tree_size = rd_u16_le(first.view_of(), 0u64).to_u64()
+    let val_len = rd_u16_le(first.view_of(), 2u64).to_u64()
+    if tree_size < 6u64 || tree_size > ver_len || rd_u16_le(first.view_of(), 4u64) != 0u16 || val_len < 16u64 {
+        return zero
+    }
+    let .Some(block) = read_mapped_pe_slice(base, image_size, ver_rva, tree_size) else { return zero }
+    let pos: u64 = 6u64
+    while pos + 2u64 <= tree_size {
+        let u = rd_u16_le(block.view_of(), pos)
+        pos += 2u64
+        if u == 0u16 { break }
+    }
+    let val_off = (pos + 3u64) & (3u64 ^ std.u64.MAX)
+    if val_off + val_len > tree_size || val_off + 16u64 > tree_size { return zero }
+    if rd_u32_le(block.view_of(), val_off) != 0xFEEF_04BDu32 { return zero }
+    let ms = rd_u32_le(block.view_of(), val_off + 8u64)
+    let ls = rd_u32_le(block.view_of(), val_off + 12u64)
+    [
+        ((ms >> 16u32) & 0xFFFFu32).to_u16(),
+        (ms & 0xFFFFu32).to_u16(),
+        ((ls >> 16u32) & 0xFFFFu32).to_u16(),
+        (ls & 0xFFFFu32).to_u16(),
+    ]
+}
+
+priv fn sanitize_dump_context(mut raw: [u8], tid: u32) needs { DiagWmi2Host } {
+    if raw.len() < CONTEXT_SIZE { return }
+    let rsp = rd_u64_le(raw, CTX_OFF_RSP)
+    if rsp < 0x1000u64 || !DiagWmi2Host.is_guest_stack_or_vm(rsp, tid) {
+        wr_u64_le(mut raw, CTX_OFF_RSP, 0u64)
+    }
+    let rip = rd_u64_le(raw, CTX_OFF_RIP)
+    if rip < 0x1000u64 || !DiagWmi2Host.is_guest_code_addr(rip) {
+        wr_u64_le(mut raw, CTX_OFF_RIP, 0u64)
+    }
+    for i in 0u64..16u64 {
+        let off = CTX_OFF_GPR_BASE + i * 8u64
+        let reg = rd_u64_le(raw, off)
+        if reg >= 0x1000u64 && DiagWmi2Host.is_live_host_or_heap_addr(reg, tid) {
+            wr_u64_le(mut raw, off, 0u64)
+        }
+    }
+}
+
+priv fn sanitize_exception_record(mut raw: [u8], tid: u32) needs { DiagWmi2Host } {
+    if raw.len() < EXCEPTION_RECORD_SIZE { return }
+    let rec_addr = rd_u64_le(raw, 8u64)
+    if rec_addr != 0u64 && (rec_addr < 0x1000u64 || !DiagWmi2Host.is_guest_stack_or_vm(rec_addr, tid)) {
+        wr_u64_le(mut raw, 8u64, 0u64)
+    }
+    let exc_addr = rd_u64_le(raw, 16u64)
+    if exc_addr >= 0x1000u64 && DiagWmi2Host.is_live_host_or_heap_addr(exc_addr, tid) {
+        wr_u64_le(mut raw, 16u64, 0u64)
+    }
+    let nparams = min_u32(rd_u32_le(raw, 24u64), 15u32)
+    wr_u32_le(mut raw, 24u64, nparams)
+    for i in 0u64..15u64 {
+        let off = 32u64 + i * 8u64
+        if i >= nparams.to_u64() {
+            wr_u64_le(mut raw, off, 0u64)
+        } else {
+            let slot = rd_u64_le(raw, off)
+            if slot >= 0x1000u64 && DiagWmi2Host.is_live_host_or_heap_addr(slot, tid) {
+                wr_u64_le(mut raw, off, 0u64)
+            }
+        }
+    }
+}
+
+priv fn snapshot_exception_pointers(
+    pep_ptr: u64,
+    tid: u32,
+    cur_tid: u32,
+) -> Option<(Option<Vec<u8>>, Option<Vec<u8>>)> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if pep_ptr == 0u64 {
+        let ctx: Option<Vec<u8>> = if tid == cur_tid {
+            match DiagWmi2Host.capture_guest_context() {
+                .Some(c) if c.len() >= CONTEXT_SIZE => {
+                    sanitize_dump_context(mut c.view_of_mut(), tid)
+                    .Some(move c)
+                }
+                _ => .None
+            }
+        } else { .None }
+        return .Some((.None, move ctx))
+    }
+    let .Ok(ep) = checked_read_bytes(pep_ptr, 16u64) else { return .None }
+    let er_ptr = rd_u64_le(ep.view_of(), 0u64)
+    let ctx_ptr = rd_u64_le(ep.view_of(), 8u64)
+    let er: Option<Vec<u8>> = if er_ptr != 0u64 {
+        let .Ok(raw) = checked_read_bytes(er_ptr, EXCEPTION_RECORD_SIZE) else { return .None }
+        sanitize_exception_record(mut raw.view_of_mut(), tid)
+        .Some(move raw)
+    } else { .None }
+    let ctx: Option<Vec<u8>> = if ctx_ptr != 0u64 {
+        let .Ok(raw) = checked_read_bytes(ctx_ptr, CONTEXT_SIZE) else { return .None }
+        sanitize_dump_context(mut raw.view_of_mut(), tid)
+        .Some(move raw)
+    } else if tid == cur_tid {
+        match DiagWmi2Host.capture_guest_context() {
+            .Some(c) if c.len() >= CONTEXT_SIZE => {
+                sanitize_dump_context(mut c.view_of_mut(), tid)
+                .Some(move c)
+            }
+            _ => .None
+        }
+    } else { .None }
+    .Some((move er, move ctx))
+}
+
+priv fn encode_utf16_trunc_z(s: str, max_with_nul: u64) -> Vec<u16> {
+    let cap = if max_with_nul == 0u64 { 1u64 } else { max_with_nul }
+    let all = win32_rt_base.utf8_to_utf16_units(s)
+    let take = min_u64(all.len(), cap - 1u64)
+    let out: Vec<u16> = Vec.with_capacity(take + 1u64)
+    for i in 0u64..take { out.push(all[i]) }
+    out.push(0u16)
+    move out
+}
+
+priv fn serialize_queue_entry(
+    app_path: str,
+    mod_path: str,
+    app_ver: [u16; 4],
+    mod_ver: [u16; 4],
+    app_stamp: u32,
+    mod_stamp: u32,
+    ul_offset: u64,
+    st_fault: SystemTime,
+    info: ParsedFaultRepInfo,
+) -> Vec<u8> {
+    let app_units = encode_utf16_trunc_z(app_path, MAX_FR_PATH_CHARS)
+    let mod_units = encode_utf16_trunc_z(mod_path, MAX_FR_PATH_CHARS)
+    let app_len = app_units.len()
+    let mod_no_nul = sat_sub64(mod_units.len(), 1u64)
+    let cb_total = 0x6Cu64 + 2u64 * (app_len + mod_no_nul)
+    let cb_mod_off = QUEUE_ENTRY_HEADER_SIZE + 2u64 * app_len
+    let out = Vec.zeroed_u8(cb_total)
+    let v = out.view_of_mut()
+    wr_u32_le(mut v, 0x00u64, low_u32(cb_total))
+    wr_u32_le(mut v, 0x04u64, low_u32(QUEUE_ENTRY_HEADER_SIZE))
+    wr_u64_le(mut v, 0x08u64, QUEUE_ENTRY_HEADER_SIZE)
+    wr_u64_le(mut v, 0x10u64, cb_mod_off)
+    wr_u64_le(mut v, 0x18u64, ul_offset)
+    for i in 0u64..4u64 {
+        wr_u16_le(mut v, 0x20u64 + i * 2u64, app_ver[i])
+        wr_u16_le(mut v, 0x28u64 + i * 2u64, mod_ver[i])
+    }
+    wr_u32_le(mut v, 0x30u64, info.f_is_64bit)
+    wr_u16_le(mut v, 0x34u64, st_fault.year)
+    wr_u16_le(mut v, 0x36u64, st_fault.month)
+    wr_u16_le(mut v, 0x38u64, st_fault.day_of_week)
+    wr_u16_le(mut v, 0x3Au64, st_fault.day)
+    wr_u16_le(mut v, 0x3Cu64, st_fault.hour)
+    wr_u16_le(mut v, 0x3Eu64, st_fault.minute)
+    wr_u16_le(mut v, 0x40u64, st_fault.second)
+    wr_u16_le(mut v, 0x42u64, st_fault.milliseconds)
+    wr_u32_le(mut v, 0x48u64, info.dw_ex_code)
+    wr_u64_le(mut v, 0x50u64, info.pv_ex_param)
+    wr_u32_le(mut v, 0x58u64, app_stamp)
+    wr_u32_le(mut v, 0x5Cu64, mod_stamp)
+    wr_u32_le(mut v, 0x60u64, info.dw_hook_flag)
+    let pos = QUEUE_ENTRY_HEADER_SIZE
+    for i in 0u64..app_units.len() {
+        wr_u16_le(mut v, pos, app_units[i])
+        pos += 2u64
+    }
+    for i in 0u64..mod_units.len() {
+        wr_u16_le(mut v, pos, mod_units[i])
+        pos += 2u64
+    }
+    move out
+}
+
+priv fn faultrep_report_fault_to_queue(
+    mut state: DiagWmi2State,
+    pfri: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if state.faultrep_active {
+        set_last_err(ERR_BUSY)
+        return FRRV_ERR_NO_DW
+    }
+    state.faultrep_active = true
+    let rc = report_fault_to_queue_inner(mut state, pfri)
+    state.faultrep_active = false
+    rc
+}
+
+priv fn report_fault_to_queue_inner(
+    mut state: DiagWmi2State,
+    pfri: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let .Some(info) = read_fault_rep_info(pfri) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return FRRV_ERR_NO_DW
+    }
+    if info.dw_pid == 0u32 || info.wsz_exe_path_ptr == 0u64 {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return FRRV_ERR_NO_DW
+    }
+    let exe_path = match read_guest_wstr_strict(info.wsz_exe_path_ptr, MAX_FR_EXE_PATH_CHARS) {
+        .Ok(s) => s
+        .Err(e) => {
+            set_last_err(e)
+            return FRRV_ERR_NO_DW
+        }
+    }
+    let .Some(exe_name) = extract_exe_basename(exe_path) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return FRRV_ERR_NO_DW
+    }
+    let cur_pid = DiagWmi2Host.current_process_id()
+    if cur_pid == 0u32 || info.dw_pid != cur_pid {
+        set_last_err(ERR_ACCESS_DENIED)
+        return FRRV_ERR_NO_DW
+    }
+    let cur_tid = DiagWmi2Host.current_thread_id()
+    let target_tid = if info.dw_tid == 0u32 {
+        cur_tid
+    } else if info.dw_tid == cur_tid || DiagWmi2Host.is_live_guest_thread(info.dw_tid) {
+        info.dw_tid
+    } else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return FRRV_ERR_NO_DW
+    }
+
+    let main_base: u64 = 0u64
+    let main_size: u64 = 0u64
+    let has_main = false
+    match DiagWmi2Host.loader_main_module() {
+        .None => {}
+        .Inconsistent => {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return FRRV_ERR_NO_DW
+        }
+        .Loaded { base, size, path } => {
+            if !eq_ignore_ascii_case(normalize_win_slashes(exe_path), normalize_win_slashes(path)) {
+                set_last_err(ERR_INVALID_PARAMETER)
+                return FRRV_ERR_NO_DW
+            }
+            main_base = base
+            main_size = size
+            has_main = true
+        }
+    }
+
+    let .Some((er_opt, ctx_opt)) = snapshot_exception_pointers(info.pep_ptr, target_tid, cur_tid) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return FRRV_ERR_NO_DW
+    }
+
+    match read_setup_status() {
+        .Ok(0u32) => {}
+        .Ok(_) => return FRRV_ERR_NO_DW
+        .Err(e) => { set_last_err(e); return FRRV_ERR_NO_DW }
+    }
+    match query_policy_or_base_dword("DoReport", 1u32) {
+        .Ok(0u32) => return FRRV_ERR_NO_DW
+        .Ok(_) => {}
+        .Err(e) => { set_last_err(e); return FRRV_ERR_NO_DW }
+    }
+    match query_policy_or_base_dword("ShowUI", 1u32) {
+        .Ok(_) => {}
+        .Err(e) => { set_last_err(e); return FRRV_ERR_NO_DW }
+    }
+    match query_reg_dword_checked(FR_EXCLUSION_LIST, exe_name) {
+        .Ok(.Some(v)) if v != 0u32 => return FRRV_ERR_NO_DW
+        .Ok(_) => {}
+        .Err(e) => { set_last_err(e); return FRRV_ERR_NO_DW }
+    }
+    let max_queue = match query_policy_or_base_dword("MaxUserQueueSize", DEFAULT_MAX_USER_QUEUE_SIZE) {
+        .Ok(0u32) => return FRRV_ERR_NO_DW
+        .Ok(v) => min_u32(v, MAX_USER_QUEUE_CAP)
+        .Err(e) => { set_last_err(e); return FRRV_ERR_NO_DW }
+    }
+
+    let .Some(win_dir_raw) = DiagWmi2Host.system_windows_dir() else {
+        set_last_err(ERR_ACCESS_DENIED)
+        return FRRV_ERR_NO_DW
+    }
+    let win_dir = trim_trailing_win_seps(win_dir_raw)
+    if !is_valid_fixed_guest_root_prefix(win_dir) {
+        set_last_err(ERR_ACCESS_DENIED)
+        return FRRV_ERR_NO_DW
+    }
+    let user_dumps_dir = "$win_dir\\PCHealth\\ErrorRep\\UserDumps"
+    let dir_token = match DiagWmi2Host.faultrep_verify_user_dumps_dir(user_dumps_dir) {
+        .Ok(tok) => tok
+        .Err(_) => {
+            set_last_err(ERR_ACCESS_DENIED)
+            return FRRV_ERR_NO_DW
+        }
+    }
+
+    let uf_key = match open_or_create_hklm_key(KEY_USER_FAULTS, KEY_ALL_LOCAL) {
+        .Ok(k) => k
+        .Err(e) => {
+            DiagWmi2Host.faultrep_close_dir_token(dir_token)
+            set_last_err(e)
+            return FRRV_ERR_NO_DW
+        }
+    }
+    let run_key = match open_or_create_hklm_key(KEY_RUN, KEY_SET_VALUE) {
+        .Ok(k) => k
+        .Err(e) => {
+            DiagWmi2Host.reg_close(uf_key)
+            DiagWmi2Host.faultrep_close_dir_token(dir_token)
+            set_last_err(e)
+            return FRRV_ERR_NO_DW
+        }
+    }
+
+    let st = filetime_to_systemtime(DiagWmi2Host.now_filetime())
+    let first = state.faultrep_dump_seq
+    let dump_tok: u64 = 0u64
+    let h_file: u64 = 0u64
+    let dump_path = ""
+    let create_err = ERR_FILE_EXISTS
+    for off in 0u32..100u32 {
+        let seq = (first + off) % 100u32
+        let lb = std.bytes.Bytes.new()
+        lb.push_str(exe_name)
+        lb.push_byte(46u8)
+        push_dec_padded(mut lb, st.year.to_u64(), 4u64)
+        push_dec_padded(mut lb, st.month.to_u64(), 2u64)
+        push_dec_padded(mut lb, st.day.to_u64(), 2u64)
+        lb.push_byte(45u8)
+        push_dec_padded(mut lb, st.hour.to_u64(), 2u64)
+        push_dec_padded(mut lb, st.minute.to_u64(), 2u64)
+        push_dec_padded(mut lb, st.second.to_u64(), 2u64)
+        lb.push_byte(45u8)
+        push_dec_padded(mut lb, seq.to_u64(), 2u64)
+        lb.push_str(".mdmp")
+        let leaf = (try lb.to_str()).ok() ?? ""
+        if !is_safe_exe_basename(leaf) {
+            create_err = ERR_INVALID_PARAMETER
+            break
+        }
+        match DiagWmi2Host.faultrep_create_pinned_dump(dir_token, leaf) {
+            .Ok((dt, hf, full)) => {
+                dump_tok = dt
+                h_file = hf
+                dump_path = full
+                state.faultrep_dump_seq = (seq + 1u32) % 100u32
+                create_err = ERR_SUCCESS
+                break
+            }
+            .Err(ERR_FILE_EXISTS) => {}
+            .Err(e) => {
+                create_err = e
+                break
+            }
+        }
+    }
+    if create_err != ERR_SUCCESS {
+        DiagWmi2Host.reg_close(run_key)
+        DiagWmi2Host.reg_close(uf_key)
+        DiagWmi2Host.faultrep_close_dir_token(dir_token)
+        set_last_err(create_err)
+        return FRRV_ERR_NO_DW
+    }
+
+    let has_er = er_opt.is_some()
+    let has_ctx = ctx_opt.is_some()
+    let er_vec = er_opt ?? []
+    let ctx_vec = ctx_opt ?? []
+    let snap_err = DiagWmi2Host.write_fault_snapshot(
+        h_file,
+        target_tid,
+        has_er,
+        er_vec.view_of(),
+        has_ctx,
+        ctx_vec.view_of(),
+    )
+    let _ = DiagWmi2Host.file_close(h_file)
+    if snap_err != ERR_SUCCESS {
+        DiagWmi2Host.faultrep_abort_pinned_dump(dir_token, dump_tok)
+        DiagWmi2Host.reg_close(run_key)
+        DiagWmi2Host.reg_close(uf_key)
+        DiagWmi2Host.faultrep_close_dir_token(dir_token)
+        set_last_err(snap_err)
+        return FRRV_ERR_NO_DW
+    }
+
+    let slot_tok = match DiagWmi2Host.faultrep_verify_and_pin_dump(dir_token, dump_tok) {
+        .Ok(s) => s
+        .Err(e) => {
+            DiagWmi2Host.faultrep_abort_pinned_dump(dir_token, dump_tok)
+            DiagWmi2Host.reg_close(run_key)
+            DiagWmi2Host.reg_close(uf_key)
+            DiagWmi2Host.faultrep_close_dir_token(dir_token)
+            set_last_err(e)
+            return FRRV_ERR_NO_DW
+        }
+    }
+
+    let app_stamp = if has_main { read_pe_timestamp_from_memory(main_base, main_size) } else { 0u32 }
+    let app_ver = if has_main { read_version_words_from_memory(main_base, main_size) } else { [0u16, 0u16, 0u16, 0u16] }
+    let mod_path = ""
+    let mod_ver: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    let mod_stamp: u32 = 0u32
+    let ul_offset: u64 = 0u64
+    if info.pv_fault_addr != 0u64 {
+        if DiagWmi2Host.loader_module_from_addr(info.pv_fault_addr) is .Some(mi) {
+            ul_offset = wrap_sub64(info.pv_fault_addr, mi.base)
+            mod_stamp = read_pe_timestamp_from_memory(mi.base, mi.size)
+            mod_ver = read_version_words_from_memory(mi.base, mi.size)
+            mod_path = mi.path
+        } else if info.pv_fault_addr >= 0x1000u64 && DiagWmi2Host.is_live_host_or_heap_addr(info.pv_fault_addr, target_tid) {
+            ul_offset = 0u64
+        } else {
+            ul_offset = info.pv_fault_addr
+        }
+    }
+
+    let entry = serialize_queue_entry(exe_path, mod_path, app_ver, mod_ver, app_stamp, mod_stamp, ul_offset, st, info)
+    let run_cmd_bytes = win32_rt_base.utf8_to_utf16le_z(RUN_CMD_USER_FAULT_CHECK)
+    let pub_res = DiagWmi2Host.reg_publish_queue_entry(
+        uf_key,
+        dump_path,
+        REG_BINARY,
+        entry.view_of(),
+        run_key,
+        RUN_VAL_USER_FAULT_CHECK,
+        REG_EXPAND_SZ,
+        run_cmd_bytes.view_of(),
+        max_queue,
+        QUEUE_RANK_SQUEUE_ENTRY,
+    )
+    match pub_res {
+        .Ok(displaced) => {
+            for i in 0u64..displaced.len() {
+                DiagWmi2Host.faultrep_evict_owned_dump(dir_token, displaced[i].clone())
+            }
+            DiagWmi2Host.faultrep_commit_slot(slot_tok)
+            DiagWmi2Host.reg_close(run_key)
+            DiagWmi2Host.reg_close(uf_key)
+            DiagWmi2Host.faultrep_close_dir_token(dir_token)
+            FRRV_OK_QUEUED
+        }
+        .Err(e) => {
+            DiagWmi2Host.faultrep_rollback_slot(slot_tok)
+            DiagWmi2Host.reg_close(run_key)
+            DiagWmi2Host.reg_close(uf_key)
+            DiagWmi2Host.faultrep_close_dir_token(dir_token)
+            set_last_err(e)
+            FRRV_ERR_NO_DW
+        }
+    }
+}
+
+priv fn faultrep_report_er_event(
+    mut state: DiagWmi2State,
+    eet: u32,
+    wsz_dump: u64,
+    pei: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if state.faultrep_active {
+        set_last_err(ERR_BUSY)
+        return FRRV_ERR
+    }
+    state.faultrep_active = true
+    let rc = report_er_event_inner(eet, wsz_dump, pei)
+    state.faultrep_active = false
+    rc
+}
+
+priv fn report_er_event_inner(
+    eet: u32,
+    wsz_dump: u64,
+    pei: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if eet > EET_USE_EVENT_INFO {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return FRRV_ERR
+    }
+    if eet == EET_USE_EVENT_INFO {
+        let .Ok(head) = checked_read_bytes(pei, EVENT_INFO_MIN_SIZE) else {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return FRRV_ERR
+        }
+        let cb_size = rd_u32_le(head.view_of(), 0x00u64)
+        let p_name = rd_u64_le(head.view_of(), 0x08u64)
+        let p_title = rd_u64_le(head.view_of(), 0x20u64)
+        let p_stage2 = rd_u64_le(head.view_of(), 0x30u64)
+        if p_name == 0u64 || p_title == 0u64 || p_stage2 == 0u64 {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return FRRV_ERR
+        }
+        let ptrs: [u64; 3] = [p_name, p_title, p_stage2]
+        for i in 0u64..3u64 {
+            match read_guest_wstr_strict(ptrs[i], MAX_FR_EVENT_TEXT_CHARS) {
+                .Ok(s) if !s.is_empty() && !has_ctrl_char(s) => {}
+                .Ok(_) => { set_last_err(ERR_INVALID_PARAMETER); return FRRV_ERR }
+                .Err(e) => { set_last_err(e); return FRRV_ERR }
+            }
+        }
+        if cb_size.to_u64() != EVENT_INFO_FULL_SIZE {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return FRRV_ERR
+        }
+        if checked_read_bytes(pei, EVENT_INFO_FULL_SIZE).is_err() {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return FRRV_ERR
+        }
+    }
+
+    let dump_path = if eet == EET_KERNEL_FAULT || eet == EET_SHUTDOWN {
+        if wsz_dump == 0u64 {
+            set_last_err(ERR_INVALID_PARAMETER)
+            return FRRV_ERR
+        }
+        match read_guest_wstr_strict(wsz_dump, MAX_FR_PATH_CHARS) {
+            .Ok(s) if !s.is_empty() && s.len() <= MAX_FR_PATH_CHARS && !has_ctrl_char(s) => s
+            .Ok(_) => { set_last_err(ERR_INVALID_PARAMETER); return FRRV_ERR }
+            .Err(e) => { set_last_err(e); return FRRV_ERR }
+        }
+    } else { "" }
+
+    let do_report = match query_policy_or_base_dword("DoReport", 1u32) {
+        .Ok(v) => v
+        .Err(e) => { set_last_err(e); return FRRV_ERR }
+    }
+    let show_ui = match query_policy_or_base_dword("ShowUI", 1u32) {
+        .Ok(v) => v
+        .Err(e) => { set_last_err(e); return FRRV_ERR }
+    }
+    let setup_status = match read_setup_status() {
+        .Ok(v) => v
+        .Err(e) => { set_last_err(e); return FRRV_ERR }
+    }
+
+    if eet == EET_USE_EVENT_INFO {
+        return if setup_status != 0u32 { FRRV_ERR } else { FRRV_ERR_NO_DW }
+    }
+    if do_report == 0u32 { return FRRV_ERR_NO_DW }
+    let inc_name = if eet == EET_SHUTDOWN { "IncludeShutdownErrs" } else { "IncludeKernelFaults" }
+    match query_policy_or_base_dword(inc_name, 1u32) {
+        .Ok(0u32) => return FRRV_ERR_NO_DW
+        .Ok(_) => {}
+        .Err(e) => { set_last_err(e); return FRRV_ERR }
+    }
+    if setup_status == 0u32 && show_ui == 0u32 {
+        return FRRV_ERR_NO_DW
+    }
+
+    let ft = DiagWmi2Host.now_filetime()
+    let ft_bytes: [u8; 8] = [0u8; 8]
+    wr_u64_le(mut ft_bytes, 0u64, ft)
+    let q_subkey = if eet == EET_SHUTDOWN { KEY_SHUTDOWN_EVENTS } else { KEY_KERNEL_FAULTS }
+    let r_name = if eet == EET_SHUTDOWN { RUN_VAL_SHUTDOWN_EVENT_CHECK } else { RUN_VAL_KERNEL_FAULT_CHECK }
+    let r_cmd = if eet == EET_SHUTDOWN { RUN_CMD_SHUTDOWN_EVENT_CHECK } else { RUN_CMD_KERNEL_FAULT_CHECK }
+
+    let q_key = match open_or_create_hklm_key(q_subkey, KEY_ALL_LOCAL) {
+        .Ok(k) => k
+        .Err(e) => { set_last_err(e); return FRRV_ERR }
+    }
+    let r_key = match open_or_create_hklm_key(KEY_RUN, KEY_SET_VALUE) {
+        .Ok(k) => k
+        .Err(e) => {
+            DiagWmi2Host.reg_close(q_key)
+            set_last_err(e)
+            return FRRV_ERR
+        }
+    }
+    let r_cmd_bytes = win32_rt_base.utf8_to_utf16le_z(r_cmd)
+    let res = DiagWmi2Host.reg_publish_queue_entry(
+        q_key,
+        dump_path,
+        REG_BINARY,
+        ft_bytes,
+        r_key,
+        r_name,
+        REG_EXPAND_SZ,
+        r_cmd_bytes.view_of(),
+        MAX_ER_EVENT_QUEUE_SIZE,
+        QUEUE_RANK_FILETIME64,
+    )
+    DiagWmi2Host.reg_close(r_key)
+    DiagWmi2Host.reg_close(q_key)
+    match res {
+        .Ok(_) => FRRV_OK
+        .Err(e) => { set_last_err(e); FRRV_ERR }
+    }
+}

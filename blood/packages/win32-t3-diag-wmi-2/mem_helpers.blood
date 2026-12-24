@@ -1,0 +1,721 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Clean-room unaligned guest memory, checked arithmetic, string/formatting,
+// calendar conversion, and Windows path validation helpers for
+// `win32_t3_diag_wmi_2`.
+
+/// Clean-room utility primitives for `win32_t3_diag_wmi_2` using unaligned-safe
+/// `port_guest_mem` transfers (`align 1`, never raw typed pointer reads/writes).
+namespace win32_t3_diag_wmi_2
+
+// ---------------------------------------------------------------------------
+// Checked, saturating, and wrapping integer helpers
+// ---------------------------------------------------------------------------
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+priv fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_add_u32(a, b)).ok()
+}
+
+priv fn checked_mul32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_mul_u32(a, b)).ok()
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b { return std.i64.MAX }
+    if b < 0i64 && a < std.i64.MIN - b { return std.i64.MIN }
+    a + b
+}
+
+priv fn sat_sub64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0u64 }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn wrap_add32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_mul32(a: u32, b: u32) -> u32 { a * b }
+
+@overflow(wrap)
+priv fn wrap_neg32(a: u32) -> u32 { 0u32 - a }
+
+@overflow(wrap)
+priv fn wrap_add64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul64(a: u64, b: u64) -> u64 { a * b }
+
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+
+priv fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+
+priv fn hr_to_rax(hr: i32) -> u64 { hr.cast_unsigned().to_u64() }
+
+priv fn u8_signed(v: u8) -> i32 {
+    let x = v.to_i32()
+    if x >= 128i32 { x - 256i32 } else { x }
+}
+
+priv fn u16_signed(v: u16) -> i32 {
+    let x = v.to_i32()
+    if x >= 32768i32 { x - 65536i32 } else { x }
+}
+
+priv fn rd_u16_le(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn rd_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rd_u64_le(buf: [u8], off: u64) -> u64 {
+    rd_u32_le(buf, off).to_u64() | (rd_u32_le(buf, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn wr_u16_le(mut buf: [u8], off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn wr_u32_le(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn wr_u64_le(mut buf: [u8], off: u64, v: u64) {
+    wr_u32_le(mut buf, off, low_u32(v))
+    wr_u32_le(mut buf, off + 4u64, low_u32(v >> 32u64))
+}
+
+priv fn copy_slice(src: [u8], start: u64, len: u64) -> Vec<u8> {
+    if len == 0u64 || start >= src.len() { return [] }
+    let take = min_u64(len, src.len() - start)
+    let out: Vec<u8> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        out.push(src[start + i])
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` helpers & LastError
+// ---------------------------------------------------------------------------
+
+priv fn set_last_err(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+priv fn get_last_err() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+priv fn guest_wr_u8(addr: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = (try port_guest_mem.wr_u8(addr, v)).is_ok() }
+}
+
+priv fn guest_wr_u16(addr: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = (try port_guest_mem.wr_u16(addr, v)).is_ok() }
+}
+
+priv fn guest_wr_u32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = (try port_guest_mem.wr_u32(addr, v)).is_ok() }
+}
+
+priv fn guest_wr_u64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 { let _ = (try port_guest_mem.wr_u64(addr, v)).is_ok() }
+}
+
+priv fn guest_wr_null_ptr(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(addr, 0u64)
+}
+
+priv fn guest_zero(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr != 0u64 && len != 0u64 {
+        let _ = (try port_guest_mem.zero(addr, len)).is_ok()
+    }
+}
+
+priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    let buf: [u8; 16] = [0u8; 16]
+    if (try port_guest_mem.read_into(addr, mut buf)).is_err() { return .None }
+    .Some(port_bytes.Guid.from_le_bytes(buf))
+}
+
+priv fn guest_read_bytes_raw(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if addr == 0u64 { return .None }
+    let buf = Vec.zeroed_u8(len)
+    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() { return .None }
+    .Some(move buf)
+}
+
+priv fn guest_write_bytes_raw(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src.is_empty() { return true }
+    if addr == 0u64 { return false }
+    (try port_guest_mem.write_from(addr, src)).is_ok()
+}
+
+priv fn checked_read_bytes(addr: u64, len: u64) -> Result<Vec<u8>, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if len == 0u64 { return .Ok([]) }
+    if addr == 0u64 || !DiagWmi2Host.is_accessible(addr, len, false) { return .Err(ERR_NOACCESS) }
+    match guest_read_bytes_raw(addr, len) {
+        .Some(v) => .Ok(move v)
+        .None => .Err(ERR_NOACCESS)
+    }
+}
+
+priv fn checked_write_bytes(addr: u64, src: [u8]) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if src.is_empty() { return .Ok(()) }
+    if addr == 0u64 || !DiagWmi2Host.is_accessible(addr, src.len(), true) { return .Err(ERR_NOACCESS) }
+    if guest_write_bytes_raw(addr, src) { .Ok(()) } else { .Err(ERR_NOACCESS) }
+}
+
+priv fn checked_write_u32(addr: u64, v: u32) -> Result<(), u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let b: [u8; 4] = [0u8; 4]
+    wr_u32_le(mut b, 0u64, v)
+    checked_write_bytes(addr, b)
+}
+
+/// Read a NUL-terminated UTF-16LE string inspecting up to `max_units` code
+/// units (excluding trailing NUL). Strict surrogate decoding.
+priv fn read_guest_wstr_strict(addr: u64, max_units: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..=max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(ERR_NOACCESS) }
+        let .Some(cur) = checked_add64(addr, off) else { return .Err(ERR_NOACCESS) }
+        if !DiagWmi2Host.is_accessible(cur, 2u64, false) { return .Err(ERR_NOACCESS) }
+        let .Some(u) = guest_rd_u16(cur) else { return .Err(ERR_NOACCESS) }
+        if u == 0u16 {
+            let .Ok(s) = (try port_bytes.decode_utf16_le(out.view_of())) else {
+                return .Err(ERR_INVALID_PARAMETER)
+            }
+            return .Ok(move s)
+        }
+        if i == max_units { return .Err(ERR_INVALID_PARAMETER) }
+        out.push_u16_le(u)
+    }
+    .Err(ERR_INVALID_PARAMETER)
+}
+
+/// Read NUL-terminated raw UTF-16LE code units (excluding NUL), up to `max_units`.
+priv fn read_guest_wide_units_checked(addr: u64, max_units: u64) -> Result<Vec<u16>, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if addr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+    let units: Vec<u16> = []
+    for i in 0u64..=max_units {
+        let .Some(off) = checked_mul64(i, 2u64) else { return .Err(ERR_NOACCESS) }
+        let .Some(cur) = checked_add64(addr, off) else { return .Err(ERR_NOACCESS) }
+        if !DiagWmi2Host.is_accessible(cur, 2u64, false) { return .Err(ERR_NOACCESS) }
+        let .Some(u) = guest_rd_u16(cur) else { return .Err(ERR_NOACCESS) }
+        if u == 0u16 { return .Ok(move units) }
+        if i == max_units { return .Err(ERR_INVALID_PARAMETER) }
+        units.push(u)
+    }
+    .Err(ERR_INVALID_PARAMETER)
+}
+
+/// Read NUL-terminated UTF-16LE string lossily (empty string on null/error).
+priv fn read_wstr_lossy(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return "" }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok() ?? ""
+}
+
+/// Read NUL-terminated UTF-16LE string lossily as `Option<str>`.
+priv fn read_wstr_lossy_opt(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+}
+
+/// Read NUL-terminated narrow (UTF-8/ACP) string lossily (empty on null/error).
+priv fn read_cstr_lossy(addr: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return "" }
+    (try win32_rt_base.read_cstr_u8_lossy(addr, max_bytes)).ok() ?? ""
+}
+
+/// Read NUL-terminated Latin-1 byte string (checked accessibility).
+priv fn read_latin1_checked(addr: u64, max_bytes: u64) -> Result<str, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if addr == 0u64 { return .Ok("") }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..max_bytes {
+        let .Some(cur) = checked_add64(addr, i) else { return .Err(ERR_NOACCESS) }
+        if !DiagWmi2Host.is_accessible(cur, 1u64, false) { return .Err(ERR_NOACCESS) }
+        let .Some(b) = guest_rd_u8(cur) else { return .Err(ERR_NOACCESS) }
+        if b == 0u8 {
+            return .Ok((try out.to_str()).ok() ?? "")
+        }
+        push_utf8_cp(mut out, b.to_u32())
+    }
+    .Err(ERR_INVALID_DATA)
+}
+
+/// Decode `u16` code units to UTF-8 lossily.
+priv fn decode_u16_units_lossy(units: [u16]) -> str {
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    (try port_bytes.decode_utf16_le_lossy(raw.view_of())).ok() ?? ""
+}
+
+/// Decode `u16` code units to UTF-8 strictly.
+priv fn decode_u16_units_strict(units: [u16]) -> Option<str> {
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    (try port_bytes.decode_utf16_le(raw.view_of())).ok()
+}
+
+/// Encode `u16` code units into little-endian bytes.
+priv fn u16_units_to_le_bytes(units: [u16]) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() {
+        raw.push_u16_le(units[i])
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+/// Copy at most `cap - 1` bytes of `text` plus NUL to `dst` (matching `wdscore`).
+priv fn copy_ansi_trunc(dst: u64, cap: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let n = min_u64(text.len(), cap - 1u64)
+    if n > 0u64 {
+        let raw = std.bytes.of_str(text)
+        let _ = guest_write_bytes_raw(dst, raw.view_range(0u64, n))
+    }
+    guest_wr_u8(dst + n, 0u8)
+}
+
+/// Copy at most `cap - 1` UTF-16 code units of `text` plus NUL to `dst`.
+priv fn copy_wide_trunc(dst: u64, cap: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u64 { return }
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let n = min_u64(units.len(), cap - 1u64)
+    if n > 0u64 {
+        let raw = std.bytes.Bytes.with_capacity(n * 2u64)
+        for i in 0u64..n {
+            raw.push_u16_le(units[i])
+        }
+        let _ = guest_write_bytes_raw(dst, raw.view_of())
+    }
+    guest_wr_u16(dst + n * 2u64, 0u16)
+}
+
+// ---------------------------------------------------------------------------
+// Text, hex, decimal, GUID, and calendar formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        b.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+            b.push_byte(0xEFu8)
+            b.push_byte(0xBFu8)
+            b.push_byte(0xBDu8)
+        } else {
+            b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+    } else if cp <= 0x10_FFFFu32 {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte(0xEFu8)
+        b.push_byte(0xBFu8)
+        b.push_byte(0xBDu8)
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        let lo = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+        b.push_byte(lo)
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        let up = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+        b.push_byte(up)
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    win32_rt_base.ascii_eq_ignore_case(a, b)
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let n = min_u64(a.len(), b.len())
+    for i in 0u64..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn push_hex_u64(mut b: std.bytes.Bytes, v: u64, min_digits: u64, upper: bool) {
+    let buf: [u8; 16] = [0u8; 16]
+    let cur = v
+    let count: u64 = 0u64
+    if cur == 0u64 {
+        buf[0] = 48u8
+        count = 1u64
+    } else {
+        while cur != 0u64 {
+            let d = (cur & 0xFu64).to_u8()
+            buf[count] = if d < 10u8 { 48u8 + d } else if upper { 55u8 + d } else { 87u8 + d }
+            count += 1u64
+            cur = cur >> 4u64
+        }
+    }
+    let pad = min_digits
+    while count < pad {
+        b.push_byte(48u8)
+        pad -= 1u64
+    }
+    let idx = count
+    while idx > 0u64 {
+        idx -= 1u64
+        b.push_byte(buf[idx])
+    }
+}
+
+priv fn fmt_hex_u64(v: u64, min_digits: u64, upper: bool) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    push_hex_u64(mut b, v, min_digits, upper)
+    (try b.to_str()).ok() ?? "0"
+}
+
+priv fn push_dec_padded(mut b: std.bytes.Bytes, v: u64, width: u64) {
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_u64(v)
+    let len = tmp.len()
+    let pad = width
+    while pad > len {
+        b.push_byte(48u8)
+        pad -= 1u64
+    }
+    b.push_bytes(tmp.view_of())
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 16u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        let d: u64 = if ch >= 48u8 && ch <= 57u8 {
+            (ch - 48u8).to_u64()
+        } else if ch >= 65u8 && ch <= 70u8 {
+            (ch - 55u8).to_u64()
+        } else if ch >= 97u8 && ch <= 102u8 {
+            (ch - 87u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+priv fn parse_dec_u32(s: str) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let .Some(v) = parsed else { return .None }
+    if v > 0xFFFF_FFFFu64 { return .None }
+    .Some(low_u32(v))
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_ascii_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+
+priv fn is_ascii_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+priv fn is_ascii_ws_only(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if !is_ascii_ws(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn trim_start_ascii(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1u64 }
+    s[i..s.len()].clone()
+}
+
+priv fn trim_end_ascii(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && is_ascii_ws(s.byte(end - 1u64)) { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn trim_ascii(s: str) -> str {
+    trim_end_ascii(trim_start_ascii(s))
+}
+
+/// Format 16 little-endian GUID bytes as `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+priv fn format_guid_le_upper(b: [u8; 16]) -> str {
+    let d1 = rd_u32_le(b, 0u64).to_u64()
+    let d2 = rd_u16_le(b, 4u64).to_u64()
+    let d3 = rd_u16_le(b, 6u64).to_u64()
+    let out = std.bytes.Bytes.with_capacity(38u64)
+    out.push_byte(123u8) // '{'
+    push_hex_u64(mut out, d1, 8u64, true)
+    out.push_byte(45u8)
+    push_hex_u64(mut out, d2, 4u64, true)
+    out.push_byte(45u8)
+    push_hex_u64(mut out, d3, 4u64, true)
+    out.push_byte(45u8)
+    push_hex_u64(mut out, b[8].to_u64(), 2u64, true)
+    push_hex_u64(mut out, b[9].to_u64(), 2u64, true)
+    out.push_byte(45u8)
+    for i in 10u64..16u64 {
+        push_hex_u64(mut out, b[i].to_u64(), 2u64, true)
+    }
+    out.push_byte(125u8) // '}'
+    (try out.to_str()).ok() ?? "{00000000-0000-0000-0000-000000000000}"
+}
+
+priv fn format_guid_slice_upper(b: [u8]) -> str {
+    if b.len() < 16u64 { return "{00000000-0000-0000-0000-000000000000}" }
+    let arr: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { arr[i] = b[i] }
+    format_guid_le_upper(arr)
+}
+
+/// Convert a UTC `FILETIME` (100ns ticks since 1601-01-01) to `SystemTime`.
+priv fn filetime_to_systemtime(ft: u64) -> SystemTime {
+    let total_secs = ft / 10_000_000u64
+    let millis = ((ft % 10_000_000u64) / 10_000u64).to_u16()
+    let days_since_1601 = (total_secs / 86_400u64).cast_signed()
+    let rem = total_secs % 86_400u64
+    let hour = (rem / 3600u64).to_u16()
+    let minute = ((rem % 3600u64) / 60u64).to_u16()
+    let second = (rem % 60u64).to_u16()
+    // 1601-01-01 is 134_774 days before 1970-01-01, and was a Monday (1).
+    let days_unix = days_since_1601 - 134_774i64
+    let dow = ((days_since_1601 + 1i64) % 7i64).to_u16()
+    let z = days_unix + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = (z - era * 146_097i64).cast_unsigned()
+    let yoe = (doe - doe / 1460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let y = yoe.cast_signed() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = (doy - (153u64 * mp + 2u64) / 5u64 + 1u64).to_u16()
+    let m = (if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }).to_u16()
+    let year = (if m <= 2u16 { y + 1i64 } else { y }).to_u16()
+    SystemTime { year, month: m, day_of_week: dow, day: d, hour, minute, second, milliseconds: millis }
+}
+
+priv fn is_leap_year(y: u16) -> bool {
+    let yu = y.to_u32()
+    ((yu % 4u32) == 0u32 && (yu % 100u32) != 0u32) || (yu % 400u32) == 0u32
+}
+
+priv fn days_in_month(y: u16, m: u16) -> u16 {
+    match m {
+        1u16 | 3u16 | 5u16 | 7u16 | 8u16 | 10u16 | 12u16 => 31u16
+        4u16 | 6u16 | 9u16 | 11u16 => 30u16
+        2u16 => if is_leap_year(y) { 29u16 } else { 28u16 }
+        _ => 0u16
+    }
+}
+
+/// Convert a validated UTC `SystemTime` to 100ns `FILETIME` ticks since 1601-01-01.
+priv fn systemtime_to_filetime(st: SystemTime) -> Option<u64> {
+    if st.year < 1601u16 || st.year > 30827u16 { return .None }
+    let dim = days_in_month(st.year, st.month)
+    if st.day < 1u16 || st.day > dim { return .None }
+    if st.hour > 23u16 || st.minute > 59u16 || st.second > 59u16 || st.milliseconds > 999u16 {
+        return .None
+    }
+    let y = st.year.to_i64() - (if st.month <= 2u16 { 1i64 } else { 0i64 })
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = (y - era * 400i64).cast_unsigned()
+    let m_adj = if st.month > 2u16 { st.month.to_u64() - 3u64 } else { st.month.to_u64() + 9u64 }
+    let doy = (153u64 * m_adj + 2u64) / 5u64 + st.day.to_u64() - 1u64
+    let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    let days_unix = era * 146_097i64 + doe.cast_signed() - 719_468i64
+    let days_1601 = days_unix + 134_774i64
+    if days_1601 < 0i64 { return .None }
+    let secs = days_1601.cast_unsigned() * 86_400u64
+        + st.hour.to_u64() * 3600u64
+        + st.minute.to_u64() * 60u64
+        + st.second.to_u64()
+    .Some(secs * 10_000_000u64 + st.milliseconds.to_u64() * 10_000u64)
+}
+
+priv fn format_filetime_iso(ft: u64, frac_digits: u64) -> str {
+    if ft < EPOCH_DIFF_100NS {
+        return "$ft"
+    }
+    let st = filetime_to_systemtime(ft)
+    let frac = if frac_digits == 7u64 {
+        (ft - EPOCH_DIFF_100NS) % 10_000_000u64
+    } else {
+        st.milliseconds.to_u64()
+    }
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    push_dec_padded(mut b, st.year.to_u64(), 4u64)
+    b.push_byte(45u8)
+    push_dec_padded(mut b, st.month.to_u64(), 2u64)
+    b.push_byte(45u8)
+    push_dec_padded(mut b, st.day.to_u64(), 2u64)
+    b.push_byte(84u8) // 'T'
+    push_dec_padded(mut b, st.hour.to_u64(), 2u64)
+    b.push_byte(58u8)
+    push_dec_padded(mut b, st.minute.to_u64(), 2u64)
+    b.push_byte(58u8)
+    push_dec_padded(mut b, st.second.to_u64(), 2u64)
+    b.push_byte(46u8)
+    push_dec_padded(mut b, frac, frac_digits)
+    b.push_byte(90u8) // 'Z'
+    (try b.to_str()).ok() ?? "$ft"
+}
+
+priv fn format_systime_iso(st: SystemTime) -> str {
+    let b = std.bytes.Bytes.with_capacity(28u64)
+    push_dec_padded(mut b, st.year.to_u64(), 4u64)
+    b.push_byte(45u8)
+    push_dec_padded(mut b, st.month.to_u64(), 2u64)
+    b.push_byte(45u8)
+    push_dec_padded(mut b, st.day.to_u64(), 2u64)
+    b.push_byte(84u8)
+    push_dec_padded(mut b, st.hour.to_u64(), 2u64)
+    b.push_byte(58u8)
+    push_dec_padded(mut b, st.minute.to_u64(), 2u64)
+    b.push_byte(58u8)
+    push_dec_padded(mut b, st.second.to_u64(), 2u64)
+    b.push_byte(46u8)
+    push_dec_padded(mut b, st.milliseconds.to_u64(), 3u64)
+    b.push_byte(90u8)
+    (try b.to_str()).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Windows reserved DOS device name & path helpers
+// ---------------------------------------------------------------------------
+
+priv fn last_path_component(path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0u64..path.len() {
+        let ch = path.byte(i)
+        if ch == 92u8 || ch == 47u8 { start = i + 1u64 }
+    }
+    path[start..path.len()].clone()
+}
+
+priv fn is_reserved_dos_device_path(path: str) -> bool {
+    if path.starts_with("\\\\.\\") || path.starts_with("\\\\?\\") || path.starts_with("\\??\\") {
+        return true
+    }
+    let leaf = last_path_component(path)
+    // Strip trailing dots/spaces and anything after the first dot.
+    let end = leaf.len()
+    while end > 0u64 && (leaf.byte(end - 1u64) == 32u8 || leaf.byte(end - 1u64) == 46u8) {
+        end -= 1u64
+    }
+    let stem_end = end
+    for i in 0u64..end {
+        if leaf.byte(i) == 46u8 {
+            stem_end = i
+            break
+        }
+    }
+    let stem = to_ascii_upper(leaf[0u64..stem_end].clone())
+    match stem {
+        "CON" | "PRN" | "AUX" | "NUL"
+        | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+        | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9" => true
+        _ => false
+    }
+}
+
+priv fn is_drive_abs_win_path(path: str) -> bool {
+    path.len() >= 3u64
+        && is_ascii_alpha(path.byte(0u64))
+        && path.byte(1u64) == 58u8
+        && path.byte(2u64) == 92u8
+}
+
+priv fn is_unc_win_path(path: str) -> bool {
+    path.starts_with("\\\\") || path.starts_with("//")
+}
+
+priv fn normalize_win_slashes(path: str) -> str {
+    (try win32_rt_base.normalize_win_path(path, "C:\\")).ok() ?? path.clone()
+}

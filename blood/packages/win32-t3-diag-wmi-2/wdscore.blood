@@ -1,0 +1,1095 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wdscore.rs.
+// Ported from Wine 11.23 dlls/wdscore/ (LGPL-2.1-or-later).
+// Copyright (C) the Wine project authors; Port Factory contributors.
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// `wdscore.dll`: Windows Deployment Services Core (Panther setup engine).
+/// Covers all `95` `.FnPtr` exports and coordinates the `2` writable `.DataPtr`
+/// globals (`g_bEnableDiagnosticMode`, `g_Kernel32`) mapped on `DiagWmi2State`'s
+/// separate RW data page.
+namespace win32_t3_diag_wmi_2
+
+priv const WDS_DATA_NONE: u32 = 0u32
+priv const WDS_DATA_STRING: u32 = 1u32
+priv const WDS_DATA_UINT32: u32 = 2u32
+priv const WDS_DATA_UINT64: u32 = 3u32
+priv const WDS_DATA_BINARY: u32 = 4u32
+priv const WDS_DATA_STRING_A: u32 = 5u32
+
+priv const WDS_MAX_DATA_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const WDS_MAX_LOG_LINES: u64 = 4096u64
+
+@derive(Eq, Show)
+priv struct WdsPartialMsg {
+    severity: u32
+    text: str
+}
+
+@derive(Eq, Show)
+priv struct WdsStoredValue {
+    ty: u32
+    bytes: Vec<u8>
+}
+
+@derive(Eq, Hash, Show)
+priv struct WdsBbKey {
+    ns: str
+    key: str
+}
+
+priv struct WdsBbEntry {
+    ns: str
+    key: str
+    val: WdsStoredValue
+}
+
+priv struct WdsBlackboard {
+    items: Map<WdsBbKey, WdsStoredValue>
+}
+
+priv struct WdsBbEnum {
+    entries: Vec<WdsStoredValue>
+    index: u64
+}
+
+priv struct WdsCollection {
+    values: Vec<WdsStoredValue>
+}
+
+priv struct WdsCollEnum {
+    values: Vec<WdsStoredValue>
+    index: u64
+}
+
+priv struct WdsState {
+    next_handle: u32
+    initialized: bool
+    assert_flags: u32
+    ui_language: u32
+    exit_enabled: bool
+    setup_log_handle: u32
+    setup_log_path: Option<str>
+    log_lines: Vec<str>
+    logs: Map<u32, Option<str>>
+    providers: Map<u32, u64>
+    partial_msgs: Map<u32, WdsPartialMsg>
+    blackboards: Map<u32, WdsBlackboard>
+    bb_enums: Map<u32, WdsBbEnum>
+    collections: Map<u32, WdsCollection>
+    coll_enums: Map<u32, WdsCollEnum>
+    major_task: str
+    minor_task: str
+    current_exec_group: str
+    next_exec_group: str
+    exec_group_locked: bool
+    subscriptions: Map<u32, str>
+}
+
+priv fn wds_state_new() -> WdsState {
+    WdsState {
+        next_handle: 0x0001_0001u32
+        initialized: false
+        assert_flags: 0u32
+        ui_language: 0x0409u32
+        exit_enabled: false
+        setup_log_handle: 0u32
+        setup_log_path: .None
+        log_lines: []
+        logs: Map.new()
+        providers: Map.new()
+        partial_msgs: Map.new()
+        blackboards: Map.new()
+        bb_enums: Map.new()
+        collections: Map.new()
+        coll_enums: Map.new()
+        major_task: ""
+        minor_task: ""
+        current_exec_group: ""
+        next_exec_group: ""
+        exec_group_locked: false
+        subscriptions: Map.new()
+    }
+}
+
+priv fn wds_state_clear(mut w: WdsState) {
+    w.initialized = false
+    w.setup_log_handle = 0u32
+    w.setup_log_path = .None
+    w.log_lines.clear()
+    w.logs.clear()
+    w.providers.clear()
+    w.partial_msgs.clear()
+    w.blackboards.clear()
+    w.bb_enums.clear()
+    w.collections.clear()
+    w.coll_enums.clear()
+    w.major_task = ""
+    w.minor_task = ""
+    w.current_exec_group = ""
+    w.next_exec_group = ""
+    w.exec_group_locked = false
+    w.subscriptions.clear()
+}
+
+priv fn wds_alloc_handle(mut w: WdsState) -> u32 {
+    let h = w.next_handle
+    w.next_handle = if h >= 0x000F_FFFEu32 { 0x0001_0001u32 } else { h + 1u32 }
+    h
+}
+
+priv fn wds_decode_handle(raw: u64) -> Option<u32> {
+    if raw == 0u64 || raw > 0xFFFF_FFFFu64 { return .None }
+    .Some(low_u32(raw))
+}
+
+priv fn wds_current_ip(state: DiagWmi2State) -> u64 {
+    state.dispatch_base + ID_WDS_CURRENT_IP * state.dispatch_stride
+}
+
+priv fn wds_enable_diagnostic_mode(state: DiagWmi2State, f_enable: u32) needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.data_page_va != 0u64 {
+        guest_wr_u32(state.data_page_va + DATA_OFF_ENABLE_DIAG_MODE, if f_enable != 0u32 { 1u32 } else { 0u32 })
+    }
+}
+
+priv fn wds_is_diagnostic_mode_enabled(state: DiagWmi2State) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if state.data_page_va == 0u64 { return 0u32 }
+    let v = guest_rd_u32(state.data_page_va + DATA_OFF_ENABLE_DIAG_MODE) ?? 0u32
+    if v != 0u32 { 1u32 } else { 0u32 }
+}
+
+/// Safe printf-subset formatter supporting both guest `va_list` (`is_inline = false`)
+/// and Win64 variadic register+stack args (`is_inline = true`, slot 0 = `r9`).
+priv fn wds_format_printf(
+    fmt: str,
+    is_inline: bool,
+    r9_slot: u64,
+    base_va: u64,
+    wide_default: bool,
+) -> str needs { port_guest_mem.GuestMemSys } {
+    if !fmt.contains("%") || (!is_inline && base_va == 0u64) {
+        return fmt.clone()
+    }
+    let cps: Vec<u32> = []
+    for cp in fmt.chars() { cps.push(cp | 0u32) }
+    let out = std.bytes.Bytes.with_capacity(fmt.len() + 32u64)
+    let i: u64 = 0u64
+    let arg_idx: u64 = 0u64
+    while i < cps.len() {
+        if cps[i] != 37u32 {
+            push_utf8_cp(mut out, cps[i])
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= cps.len() {
+            out.push_byte(37u8)
+            break
+        }
+        if cps[i] == 37u32 {
+            out.push_byte(37u8)
+            i += 1u64
+            continue
+        }
+        while i < cps.len() {
+            let c = cps[i]
+            if c == 45u32 || c == 43u32 || c == 32u32 || c == 35u32 || c == 48u32 {
+                i += 1u64
+            } else { break }
+        }
+        while i < cps.len() && cps[i] >= 48u32 && cps[i] <= 57u32 { i += 1u64 }
+        if i < cps.len() && cps[i] == 46u32 {
+            i += 1u64
+            while i < cps.len() && cps[i] >= 48u32 && cps[i] <= 57u32 { i += 1u64 }
+        }
+        let is_long = false
+        let is_short = false
+        if i < cps.len() && cps[i] == 108u32 { // 'l'
+            is_long = true
+            i += 1u64
+            if i < cps.len() && cps[i] == 108u32 { i += 1u64 }
+        } else if i < cps.len() && cps[i] == 104u32 { // 'h'
+            is_short = true
+            i += 1u64
+        } else if i < cps.len() && cps[i] == 73u32 { // 'I'
+            i += 1u64
+            if i + 1u64 < cps.len() && cps[i] == 54u32 && cps[i + 1u64] == 52u32 {
+                is_long = true
+                i += 2u64
+            } else if i + 1u64 < cps.len() && cps[i] == 51u32 && cps[i + 1u64] == 50u32 {
+                i += 2u64
+            }
+        }
+        if i >= cps.len() { break }
+        let spec = cps[i]
+        i += 1u64
+        let val: u64 = if is_inline {
+            if arg_idx == 0u64 {
+                r9_slot
+            } else if base_va == 0u64 {
+                0u64
+            } else {
+                match checked_add64(base_va, (arg_idx - 1u64) * 8u64) {
+                    .Some(va) => guest_rd_u64(va) ?? 0u64
+                    .None => 0u64
+                }
+            }
+        } else {
+            match checked_add64(base_va, arg_idx * 8u64) {
+                .Some(va) => guest_rd_u64(va) ?? 0u64
+                .None => 0u64
+            }
+        }
+        arg_idx += 1u64
+        if spec == 100u32 || spec == 105u32 { // d, i
+            if is_long { out.push_i64(val.cast_signed()) } else { out.push_i64(low_u32(val).cast_signed().to_i64()) }
+        } else if spec == 117u32 { // u
+            if is_long { out.push_u64(val) } else { out.push_u64(low_u32(val).to_u64()) }
+        } else if spec == 120u32 { // x
+            push_hex_u64(mut out, if is_long { val } else { low_u32(val).to_u64() }, 1u64, false)
+        } else if spec == 88u32 { // X
+            push_hex_u64(mut out, if is_long { val } else { low_u32(val).to_u64() }, 1u64, true)
+        } else if spec == 112u32 { // p
+            out.push_str("0x")
+            push_hex_u64(mut out, val, 16u64, true)
+        } else if spec == 99u32 || spec == 67u32 { // c, C
+            let ch = (val & 0xFFFFu64).to_u32()
+            if ch >= 0xD800u32 && ch <= 0xDFFFu32 { out.push_byte(63u8) } else { push_utf8_cp(mut out, ch) }
+        } else if spec == 115u32 || spec == 83u32 { // s, S
+            let use_wide = if is_long {
+                true
+            } else if is_short {
+                false
+            } else if spec == 83u32 {
+                !wide_default
+            } else {
+                wide_default
+            }
+            if val == 0u64 {
+                out.push_str("(null)")
+            } else if use_wide {
+                out.push_str(read_wstr_lossy(val, 4096u64))
+            } else {
+                out.push_str(read_cstr_lossy(val, 65536u64))
+            }
+        } else {
+            out.push_byte(37u8)
+            push_utf8_cp(mut out, spec)
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn wds_write_data_out(
+    mut state: DiagWmi2State,
+    out_ptr: u64,
+    stored: WdsStoredValue,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if out_ptr == 0u64 {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let buf = wds_alloc_guest(mut state, stored.bytes.len())
+    if buf == 0u64 {
+        set_last_err(ERR_NOT_ENOUGH_MEMORY)
+        return 0u32
+    }
+    if !stored.bytes.is_empty() {
+        let _ = guest_write_bytes_raw(buf, stored.bytes.view_of())
+    }
+    guest_wr_u32(out_ptr, stored.ty)
+    guest_wr_u32(out_ptr + 4u64, low_u32(stored.bytes.len()))
+    guest_wr_u64(out_ptr + 8u64, buf)
+    1u32
+}
+
+priv fn wds_read_data_in(p_data: u64) -> Option<WdsStoredValue> needs { port_guest_mem.GuestMemSys } {
+    if p_data == 0u64 { return .None }
+    let ty = guest_rd_u32(p_data) ?? 0u32
+    let cb = (guest_rd_u32(p_data + 4u64) ?? 0u32).to_u64()
+    let ptr = guest_rd_u64(p_data + 8u64) ?? 0u64
+    let len = min_u64(cb, WDS_MAX_DATA_BYTES)
+    let bytes = if len > 0u64 && ptr != 0u64 {
+        guest_read_bytes_raw(ptr, len) ?? Vec.zeroed_u8(len)
+    } else {
+        Vec.zeroed_u8(len)
+    }
+    .Some(WdsStoredValue { ty, bytes: move bytes })
+}
+
+priv fn wds_append_log(mut state: DiagWmi2State, line: str) needs { DiagWmi2Host } {
+    if state.wds.log_lines.len() < WDS_MAX_LOG_LINES {
+        state.wds.log_lines.push(line.clone())
+    }
+    if state.wds.setup_log_path is .Some(win_path) {
+        DiagWmi2Host.append_log_line(win_path, line)
+    }
+}
+
+priv fn wds_setup_log_init(
+    mut state: DiagWmi2State,
+    _h_reserved: u64,
+    _dw_flags: u32,
+    psz_path: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let path: Option<str> = match read_wstr_lossy_opt(psz_path, 1024u64) {
+        .Some(s) if !s.is_empty() => .Some(s)
+        _ => .None
+    }
+    let h = wds_alloc_handle(mut state.wds)
+    state.wds.setup_log_handle = h
+    state.wds.setup_log_path = path.clone()
+    state.wds.logs.insert(h, move path)
+    set_last_err(ERR_SUCCESS)
+    h.to_u64()
+}
+
+priv fn wds_setup_log_destroy(mut state: DiagWmi2State) {
+    let h = state.wds.setup_log_handle
+    if h != 0u32 {
+        let _ = state.wds.logs.remove(h)
+        state.wds.setup_log_handle = 0u32
+    }
+    state.wds.setup_log_path = .None
+}
+
+priv fn wds_get_setup_log(mut state: DiagWmi2State) -> u64 {
+    if state.wds.setup_log_handle == 0u32 {
+        let h = wds_alloc_handle(mut state.wds)
+        state.wds.setup_log_handle = h
+        state.wds.logs.insert(h, .None)
+    }
+    state.wds.setup_log_handle.to_u64()
+}
+
+priv fn wds_log_create(mut state: DiagWmi2State, psz_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let path: Option<str> = match read_wstr_lossy_opt(psz_path, 1024u64) {
+        .Some(s) if !s.is_empty() => .Some(s)
+        _ => .None
+    }
+    let h = wds_alloc_handle(mut state.wds)
+    state.wds.logs.insert(h, move path)
+    h.to_u64()
+}
+
+priv fn wds_log_destroy(mut state: DiagWmi2State, h_log: u64) -> u32 {
+    let .Some(id) = wds_decode_handle(h_log) else { return 0u32 }
+    let removed = state.wds.logs.remove(id).is_some()
+    if state.wds.setup_log_handle == id { state.wds.setup_log_handle = 0u32 }
+    if removed { 1u32 } else { 0u32 }
+}
+
+priv fn wds_log_register_provider(mut state: DiagWmi2State, h_log: u64) -> u64 {
+    let id = wds_alloc_handle(mut state.wds)
+    state.wds.providers.insert(id, h_log)
+    id.to_u64()
+}
+
+priv fn wds_log_unregister_provider(mut state: DiagWmi2State, h_prov: u64) -> u32 {
+    let .Some(id) = wds_decode_handle(h_prov) else { return 0u32 }
+    if state.wds.providers.remove(id).is_some() { 1u32 } else { 0u32 }
+}
+
+priv fn wds_store_partial(mut state: DiagWmi2State, severity: u32, move text: str) -> u64 {
+    let h = wds_alloc_handle(mut state.wds)
+    state.wds.partial_msgs.insert(h, WdsPartialMsg { severity, text })
+    h.to_u64()
+}
+
+priv fn wds_construct_partial_msg_va(
+    mut state: DiagWmi2State,
+    severity: u32,
+    psz_fmt: u64,
+    va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let fmt = read_cstr_lossy(psz_fmt, 65536u64)
+    wds_store_partial(mut state, severity, wds_format_printf(fmt, false, 0u64, va, false))
+}
+
+priv fn wds_construct_partial_msg_vw(
+    mut state: DiagWmi2State,
+    severity: u32,
+    psz_fmt: u64,
+    va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let fmt = read_wstr_lossy(psz_fmt, 4096u64)
+    wds_store_partial(mut state, severity, wds_format_printf(fmt, false, 0u64, va, true))
+}
+
+priv fn wds_construct_partial_msg_if_a(
+    mut state: DiagWmi2State,
+    cond: u32,
+    severity: u32,
+    psz_fmt: u64,
+    r9: u64,
+    stack_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cond == 0u32 { return 0u64 }
+    let fmt = read_cstr_lossy(psz_fmt, 65536u64)
+    wds_store_partial(mut state, severity, wds_format_printf(fmt, true, r9, stack_va, false))
+}
+
+priv fn wds_construct_partial_msg_if_w(
+    mut state: DiagWmi2State,
+    cond: u32,
+    severity: u32,
+    psz_fmt: u64,
+    r9: u64,
+    stack_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if cond == 0u32 { return 0u64 }
+    let fmt = read_wstr_lossy(psz_fmt, 4096u64)
+    wds_store_partial(mut state, severity, wds_format_printf(fmt, true, r9, stack_va, true))
+}
+
+priv fn wds_setup_log_msg_a(
+    mut state: DiagWmi2State,
+    p_partial: u64,
+    dw_severity: u32,
+    psz_module: u64,
+    dw_line: u32,
+    psz_file: u64,
+    psz_func: u64,
+    dw_error: u32,
+    psz_msg: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let partial: Option<WdsPartialMsg> = match wds_decode_handle(p_partial) {
+        .Some(id) => state.wds.partial_msgs.remove(id)
+        .None => .None
+    }
+    let sev = match partial { .Some(p) => p.severity, .None => dw_severity }
+    let module = if psz_module == 0u64 { "WDS" } else { read_cstr_lossy(psz_module, 4096u64) }
+    let file = read_cstr_lossy(psz_file, 4096u64)
+    let func = read_cstr_lossy(psz_func, 4096u64)
+    let body = match partial {
+        .Some(p) => p.text
+        .None => if psz_msg != 0u64 { read_cstr_lossy(psz_msg, 65536u64) } else { "" }
+    }
+    let sev_hex = fmt_hex_u64(sev.to_u64(), 8u64, true)
+    wds_append_log(mut state, "[0x$sev_hex][$module] $file:$dw_line $func (err=$dw_error): $body")
+    ERR_SUCCESS
+}
+
+priv fn wds_setup_log_msg_w(
+    mut state: DiagWmi2State,
+    p_partial: u64,
+    dw_severity: u32,
+    psz_module: u64,
+    dw_line: u32,
+    psz_file: u64,
+    psz_func: u64,
+    dw_error: u32,
+    psz_msg: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let partial: Option<WdsPartialMsg> = match wds_decode_handle(p_partial) {
+        .Some(id) => state.wds.partial_msgs.remove(id)
+        .None => .None
+    }
+    let sev = match partial { .Some(p) => p.severity, .None => dw_severity }
+    let module = read_wstr_lossy_opt(psz_module, 256u64) ?? "WDS"
+    let file = read_wstr_lossy(psz_file, 260u64)
+    let func = read_wstr_lossy(psz_func, 256u64)
+    let body = match partial {
+        .Some(p) => p.text
+        .None => read_wstr_lossy_opt(psz_msg, 4096u64) ?? ""
+    }
+    let sev_hex = fmt_hex_u64(sev.to_u64(), 8u64, true)
+    wds_append_log(mut state, "[0x$sev_hex][$module] $file:$dw_line $func (err=$dw_error): $body")
+    ERR_SUCCESS
+}
+
+priv fn wds_log_structured_exception(
+    mut state: DiagWmi2State,
+    dw_severity: u32,
+    psz_module: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let module = read_wstr_lossy_opt(psz_module, 256u64) ?? "WDS"
+    let sev_hex = fmt_hex_u64(dw_severity.to_u64(), 8u64, true)
+    wds_append_log(mut state, "[0x$sev_hex][$module] Structured exception recorded")
+    ERR_SUCCESS
+}
+
+// Tasks
+priv fn wds_start_major_task(mut state: DiagWmi2State, psz: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    state.wds.major_task = read_wstr_lossy(psz, 512u64)
+    1u32
+}
+priv fn wds_end_major_task(mut state: DiagWmi2State) -> u32 { state.wds.major_task = ""; 1u32 }
+priv fn wds_get_major_task(state: DiagWmi2State, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 { return 0u32 }
+    copy_wide_trunc(dst, cap.to_u64(), state.wds.major_task)
+    1u32
+}
+priv fn wds_get_major_task_a(state: DiagWmi2State, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 { return 0u32 }
+    copy_ansi_trunc(dst, cap.to_u64(), state.wds.major_task)
+    1u32
+}
+priv fn wds_start_minor_task(mut state: DiagWmi2State, psz: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    state.wds.minor_task = read_wstr_lossy(psz, 512u64)
+    1u32
+}
+priv fn wds_end_minor_task(mut state: DiagWmi2State) -> u32 { state.wds.minor_task = ""; 1u32 }
+priv fn wds_get_minor_task(state: DiagWmi2State, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 { return 0u32 }
+    copy_wide_trunc(dst, cap.to_u64(), state.wds.minor_task)
+    1u32
+}
+priv fn wds_get_minor_task_a(state: DiagWmi2State, dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 { return 0u32 }
+    copy_ansi_trunc(dst, cap.to_u64(), state.wds.minor_task)
+    1u32
+}
+
+// Typed WdsData
+priv fn wds_init_data_binary(mut state: DiagWmi2State, p_data: u64, p_src: u64, cb: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if p_data == 0u64 { return 0u32 }
+    let len = cb.to_u64()
+    let bytes = if len > 0u64 && p_src != 0u64 {
+        guest_read_bytes_raw(p_src, len) ?? Vec.zeroed_u8(len)
+    } else { Vec.zeroed_u8(len) }
+    wds_write_data_out(mut state, p_data, WdsStoredValue { ty: WDS_DATA_BINARY, bytes: move bytes })
+}
+
+priv fn wds_init_data_string_a(mut state: DiagWmi2State, p_data: u64, psz: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if p_data == 0u64 { return 0u32 }
+    let s = read_cstr_lossy(psz, 65536u64)
+    let bytes = std.bytes.of_str(s)
+    bytes.push(0u8)
+    wds_write_data_out(mut state, p_data, WdsStoredValue { ty: WDS_DATA_STRING_A, bytes: move bytes })
+}
+
+priv fn wds_init_data_string_w(mut state: DiagWmi2State, p_data: u64, psz: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if p_data == 0u64 { return 0u32 }
+    let s = read_wstr_lossy(psz, 4096u64)
+    let bytes = win32_rt_base.utf8_to_utf16le_z(s)
+    wds_write_data_out(mut state, p_data, WdsStoredValue { ty: WDS_DATA_STRING, bytes: move bytes })
+}
+
+priv fn wds_init_data_u32(mut state: DiagWmi2State, p_data: u64, val: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if p_data == 0u64 { return 0u32 }
+    let bytes = Vec.zeroed_u8(4u64)
+    wr_u32_le(mut bytes.view_of_mut(), 0u64, val)
+    wds_write_data_out(mut state, p_data, WdsStoredValue { ty: WDS_DATA_UINT32, bytes: move bytes })
+}
+
+priv fn wds_init_data_u64(mut state: DiagWmi2State, p_data: u64, val: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if p_data == 0u64 { return 0u32 }
+    let bytes = Vec.zeroed_u8(8u64)
+    wr_u64_le(mut bytes.view_of_mut(), 0u64, val)
+    wds_write_data_out(mut state, p_data, WdsStoredValue { ty: WDS_DATA_UINT64, bytes: move bytes })
+}
+
+priv fn wds_duplicate_data(mut state: DiagWmi2State, p_src: u64, p_dst: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let .Some(stored) = wds_read_data_in(p_src) else { return 0u32 }
+    wds_write_data_out(mut state, p_dst, stored)
+}
+
+priv fn wds_free_data(mut state: DiagWmi2State, p_data: u64) needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if p_data == 0u64 { return }
+    let ptr = guest_rd_u64(p_data + 8u64) ?? 0u64
+    if ptr != 0u64 { wds_free_guest(mut state, ptr) }
+    guest_wr_u32(p_data, WDS_DATA_NONE)
+    guest_wr_u32(p_data + 4u64, 0u32)
+    guest_wr_u64(p_data + 8u64, 0u64)
+}
+
+// Blackboard
+priv fn wds_create_blackboard(mut state: DiagWmi2State, _path: u64, _flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let h = wds_alloc_handle(mut state.wds)
+    state.wds.blackboards.insert(h, WdsBlackboard { items: Map.new() })
+    set_last_err(ERR_SUCCESS)
+    h.to_u64()
+}
+
+priv fn wds_destroy_blackboard(mut state: DiagWmi2State, h_bb: u64) {
+    if wds_decode_handle(h_bb) is .Some(id) {
+        let _ = state.wds.blackboards.remove(id)
+    }
+}
+
+priv fn wds_valid_blackboard(state: DiagWmi2State, h_bb: u64) -> u32 {
+    match wds_decode_handle(h_bb) {
+        .Some(id) => if state.wds.blackboards.contains(id) { 1u32 } else { 0u32 }
+        .None => 0u32
+    }
+}
+
+priv fn wds_bb_key(ns_ptr: u64, key_ptr: u64) -> WdsBbKey needs { port_guest_mem.GuestMemSys } {
+    WdsBbKey {
+        ns: to_ascii_upper(read_wstr_lossy(ns_ptr, 1024u64))
+        key: to_ascii_upper(read_wstr_lossy(key_ptr, 1024u64))
+    }
+}
+
+priv fn wds_set_bb_value(
+    mut state: DiagWmi2State,
+    h_bb: u64,
+    ns_ptr: u64,
+    key_ptr: u64,
+    p_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(val) = wds_read_data_in(p_data) else {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let k = wds_bb_key(ns_ptr, key_ptr)
+    let .Some(id) = wds_decode_handle(h_bb) else {
+        set_last_err(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(bb) = state.wds.blackboards.remove(id) else {
+        set_last_err(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    bb.items.insert(move k, move val)
+    state.wds.blackboards.insert(id, move bb)
+    set_last_err(ERR_SUCCESS)
+    1u32
+}
+
+priv fn wds_bb_lookup(state: DiagWmi2State, h_bb: u64, ns_ptr: u64, key_ptr: u64) -> Option<WdsStoredValue> needs {
+    port_guest_mem.GuestMemSys
+} {
+    let k = wds_bb_key(ns_ptr, key_ptr)
+    let .Some(id) = wds_decode_handle(h_bb) else { return .None }
+    let .Some(bb) = state.wds.blackboards.get_view(id) else { return .None }
+    bb.items.lookup(k)
+}
+
+priv fn wds_get_bb_value(
+    mut state: DiagWmi2State,
+    h_bb: u64,
+    ns_ptr: u64,
+    key_ptr: u64,
+    p_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if p_data == 0u64 {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(val) = wds_bb_lookup(state, h_bb, ns_ptr, key_ptr) else {
+        set_last_err(ERR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    wds_write_data_out(mut state, p_data, val)
+}
+
+priv fn wds_stored_as_text(val: WdsStoredValue) -> str {
+    if val.ty == WDS_DATA_STRING {
+        let count = val.bytes.len() / 2u64
+        let units: Vec<u16> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let u = rd_u16_le(val.bytes.view_of(), i * 2u64)
+            if u == 0u16 { break }
+            units.push(u)
+        }
+        decode_u16_units_lossy(units.view_of())
+    } else {
+        let end = val.bytes.len()
+        for i in 0u64..val.bytes.len() {
+            if val.bytes[i] == 0u8 { end = i; break }
+        }
+        std.text.from_utf8_lossy(val.bytes.view_range(0u64, end))
+    }
+}
+
+priv fn wds_get_bb_string_w(
+    state: DiagWmi2State,
+    h_bb: u64,
+    ns_ptr: u64,
+    key_ptr: u64,
+    dst: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(val) = wds_bb_lookup(state, h_bb, ns_ptr, key_ptr) else {
+        set_last_err(ERR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    copy_wide_trunc(dst, cap.to_u64(), wds_stored_as_text(val))
+    1u32
+}
+
+priv fn wds_get_bb_string_a(
+    state: DiagWmi2State,
+    h_bb: u64,
+    ns_ptr: u64,
+    key_ptr: u64,
+    dst: u64,
+    cap: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(val) = wds_bb_lookup(state, h_bb, ns_ptr, key_ptr) else {
+        set_last_err(ERR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    copy_ansi_trunc(dst, cap.to_u64(), wds_stored_as_text(val))
+    1u32
+}
+
+priv fn wds_get_bb_binary_data(
+    state: DiagWmi2State,
+    h_bb: u64,
+    ns_ptr: u64,
+    key_ptr: u64,
+    p_buf: u64,
+    pcb_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pcb_buf == 0u64 {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(val) = wds_bb_lookup(state, h_bb, ns_ptr, key_ptr) else {
+        set_last_err(ERR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    let cap = (guest_rd_u32(pcb_buf) ?? 0u32).to_u64()
+    guest_wr_u32(pcb_buf, low_u32(val.bytes.len()))
+    if p_buf == 0u64 || cap < val.bytes.len() {
+        set_last_err(ERR_INSUFFICIENT_BUFFER)
+        return 0u32
+    }
+    if !val.bytes.is_empty() {
+        let _ = guest_write_bytes_raw(p_buf, val.bytes.view_of())
+    }
+    1u32
+}
+
+priv fn wds_get_bb_uintptr(
+    state: DiagWmi2State,
+    h_bb: u64,
+    ns_ptr: u64,
+    key_ptr: u64,
+    p_out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if p_out == 0u64 {
+        set_last_err(ERR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(val) = wds_bb_lookup(state, h_bb, ns_ptr, key_ptr) else {
+        set_last_err(ERR_FILE_NOT_FOUND)
+        return 0u32
+    }
+    let num: u64 = if val.bytes.len() >= 8u64 {
+        rd_u64_le(val.bytes.view_of(), 0u64)
+    } else if val.bytes.len() >= 4u64 {
+        rd_u32_le(val.bytes.view_of(), 0u64).to_u64()
+    } else { 0u64 }
+    guest_wr_u64(p_out, num)
+    1u32
+}
+
+priv fn wds_delete_bb_value(
+    mut state: DiagWmi2State,
+    h_bb: u64,
+    ns_ptr: u64,
+    key_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let k = wds_bb_key(ns_ptr, key_ptr)
+    let .Some(id) = wds_decode_handle(h_bb) else {
+        set_last_err(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let .Some(bb) = state.wds.blackboards.remove(id) else {
+        set_last_err(ERR_INVALID_HANDLE)
+        return 0u32
+    }
+    let removed = bb.items.remove(k).is_some()
+    state.wds.blackboards.insert(id, move bb)
+    if removed { 1u32 } else { 0u32 }
+}
+
+priv fn wds_copy_bb_items_ex(
+    mut state: DiagWmi2State,
+    h_src: u64,
+    h_dst: u64,
+    prefix_ptr: u64,
+    _flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let prefix = to_ascii_upper(read_wstr_lossy(prefix_ptr, 1024u64))
+    let .Some(sid) = wds_decode_handle(h_src) else { return 0u32 }
+    let .Some(did) = wds_decode_handle(h_dst) else { return 0u32 }
+    let copied: Vec<WdsBbEntry> = []
+    let .Some(src) = state.wds.blackboards.get_view(sid) else { return 0u32 }
+    let keys = src.items.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if prefix.is_empty() || k.ns.starts_with(prefix) {
+            if src.items.lookup(k) is .Some(v) {
+                copied.push(WdsBbEntry { ns: k.ns.clone(), key: k.key.clone(), val: move v })
+            }
+        }
+    }
+    let .Some(dst) = state.wds.blackboards.remove(did) else { return 0u32 }
+    for i in 0u64..copied.len() {
+        let e = copied[i].clone()
+        dst.items.insert(WdsBbKey { ns: e.ns, key: e.key }, e.val)
+    }
+    state.wds.blackboards.insert(did, move dst)
+    1u32
+}
+
+priv fn wds_enum_first_bb_item(
+    mut state: DiagWmi2State,
+    h_bb: u64,
+    prefix_ptr: u64,
+    p_data: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let prefix = to_ascii_upper(read_wstr_lossy(prefix_ptr, 1024u64))
+    let .Some(id) = wds_decode_handle(h_bb) else { return 0u64 }
+    let matched: Vec<WdsBbEntry> = []
+    let .Some(bb) = state.wds.blackboards.get_view(id) else { return 0u64 }
+    let keys = bb.items.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if prefix.is_empty() || k.ns.starts_with(prefix) {
+            if bb.items.lookup(k) is .Some(v) {
+                matched.push(WdsBbEntry { ns: k.ns.clone(), key: k.key.clone(), val: move v })
+            }
+        }
+    }
+    if matched.is_empty() { return 0u64 }
+    matched.sort_by { a, b =>
+        let c = cmp_str_bytes(a.ns, b.ns)
+        if c is .Equal { cmp_str_bytes(a.key, b.key) } else { c }
+    }
+    let vals: Vec<WdsStoredValue> = Vec.with_capacity(matched.len())
+    for i in 0u64..matched.len() { vals.push(matched[i].val.clone()) }
+    if p_data != 0u64 {
+        let _ = wds_write_data_out(mut state, p_data, vals[0].clone())
+    }
+    let eh = wds_alloc_handle(mut state.wds)
+    state.wds.bb_enums.insert(eh, WdsBbEnum { entries: move vals, index: 1u64 })
+    eh.to_u64()
+}
+
+priv fn wds_enum_next_bb_item(
+    mut state: DiagWmi2State,
+    h_enum: u64,
+    p_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let .Some(id) = wds_decode_handle(h_enum) else { return 0u32 }
+    let .Some(cur) = state.wds.bb_enums.remove(id) else { return 0u32 }
+    if cur.index >= cur.entries.len() {
+        state.wds.bb_enums.insert(id, move cur)
+        return 0u32
+    }
+    let v = cur.entries[cur.index].clone()
+    cur.index += 1u64
+    state.wds.bb_enums.insert(id, move cur)
+    if p_data != 0u64 {
+        return wds_write_data_out(mut state, p_data, v)
+    }
+    1u32
+}
+
+priv fn wds_abort_bb_item_enum(mut state: DiagWmi2State, h_enum: u64) -> u32 {
+    let .Some(id) = wds_decode_handle(h_enum) else { return 0u32 }
+    if state.wds.bb_enums.remove(id).is_some() { 1u32 } else { 0u32 }
+}
+
+// Collections
+priv fn wds_alloc_collection(mut state: DiagWmi2State) -> u64 {
+    let h = wds_alloc_handle(mut state.wds)
+    state.wds.collections.insert(h, WdsCollection { values: [] })
+    h.to_u64()
+}
+
+priv fn wds_free_collection(mut state: DiagWmi2State, h_coll: u64) {
+    if wds_decode_handle(h_coll) is .Some(id) {
+        let _ = state.wds.collections.remove(id)
+    }
+}
+
+priv fn wds_collection_add_value(
+    mut state: DiagWmi2State,
+    h_coll: u64,
+    p_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(val) = wds_read_data_in(p_data) else { return 0u32 }
+    let .Some(id) = wds_decode_handle(h_coll) else { return 0u32 }
+    let .Some(coll) = state.wds.collections.remove(id) else { return 0u32 }
+    coll.values.push(move val)
+    state.wds.collections.insert(id, move coll)
+    1u32
+}
+
+priv fn wds_collection_get_value(
+    mut state: DiagWmi2State,
+    h_coll: u64,
+    index: u32,
+    p_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let .Some(id) = wds_decode_handle(h_coll) else { return 0u32 }
+    let found: Option<WdsStoredValue> = match state.wds.collections.get_view(id) {
+        .Some(c) if index.to_u64() < c.values.len() => .Some(c.values[index.to_u64()].clone())
+        _ => .None
+    }
+    let .Some(val) = found else { return 0u32 }
+    wds_write_data_out(mut state, p_data, val)
+}
+
+priv fn wds_enum_first_coll_value(
+    mut state: DiagWmi2State,
+    h_coll: u64,
+    p_data: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let .Some(id) = wds_decode_handle(h_coll) else { return 0u64 }
+    let .Some(c) = state.wds.collections.get_view(id) else { return 0u64 }
+    if c.values.is_empty() { return 0u64 }
+    let vals: Vec<WdsStoredValue> = Vec.with_capacity(c.values.len())
+    for i in 0u64..c.values.len() { vals.push(c.values[i].clone()) }
+    if p_data != 0u64 {
+        let _ = wds_write_data_out(mut state, p_data, vals[0].clone())
+    }
+    let eh = wds_alloc_handle(mut state.wds)
+    state.wds.coll_enums.insert(eh, WdsCollEnum { values: move vals, index: 1u64 })
+    eh.to_u64()
+}
+
+priv fn wds_enum_next_coll_value(
+    mut state: DiagWmi2State,
+    h_enum: u64,
+    p_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let .Some(id) = wds_decode_handle(h_enum) else { return 0u32 }
+    let .Some(cur) = state.wds.coll_enums.remove(id) else { return 0u32 }
+    if cur.index >= cur.values.len() {
+        state.wds.coll_enums.insert(id, move cur)
+        return 0u32
+    }
+    let v = cur.values[cur.index].clone()
+    cur.index += 1u64
+    state.wds.coll_enums.insert(id, move cur)
+    if p_data != 0u64 {
+        return wds_write_data_out(mut state, p_data, v)
+    }
+    1u32
+}
+
+priv fn wds_pack_collection(
+    mut state: DiagWmi2State,
+    h_coll: u64,
+    pp_buf: u64,
+    pcb_buf: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if pp_buf == 0u64 || pcb_buf == 0u64 { return 0u32 }
+    let .Some(id) = wds_decode_handle(h_coll) else { return 0u32 }
+    let packed = std.bytes.Bytes.new()
+    let .Some(c) = state.wds.collections.get_view(id) else { return 0u32 }
+    packed.push_u32_le(low_u32(c.values.len()))
+    for i in 0u64..c.values.len() {
+        packed.push_u32_le(c.values[i].ty)
+        packed.push_u32_le(low_u32(c.values[i].bytes.len()))
+        packed.push_bytes(c.values[i].bytes.view_of())
+    }
+    let total = packed.len()
+    let buf = wds_alloc_guest(mut state, total)
+    if buf == 0u64 { return 0u32 }
+    let _ = guest_write_bytes_raw(buf, packed.view_of())
+    guest_wr_u64(pp_buf, buf)
+    guest_wr_u32(pcb_buf, low_u32(total))
+    1u32
+}
+
+priv fn wds_unpack_collection(
+    mut state: DiagWmi2State,
+    p_buf: u64,
+    cb_buf: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if p_buf == 0u64 || cb_buf < 4u32 { return 0u64 }
+    let len_u64 = cb_buf.to_u64()
+    let .Some(raw) = guest_read_bytes_raw(p_buf, len_u64) else { return 0u64 }
+    let rv = raw.view_of()
+    let count = rd_u32_le(rv, 0u64).to_u64()
+    let off: u64 = 4u64
+    let values: Vec<WdsStoredValue> = Vec.with_capacity(min_u64(count, 4096u64))
+    for _ in 0u64..count {
+        if off + 8u64 > len_u64 { return 0u64 }
+        let ty = rd_u32_le(rv, off)
+        let vlen = rd_u32_le(rv, off + 4u64).to_u64()
+        off += 8u64
+        if vlen > len_u64 - off { return 0u64 }
+        values.push(WdsStoredValue { ty, bytes: copy_slice(rv, off, vlen) })
+        off += vlen
+    }
+    let h = wds_alloc_handle(mut state.wds)
+    state.wds.collections.insert(h, WdsCollection { values: move values })
+    h.to_u64()
+}
+
+// Lifecycle, execution groups, pub/sub
+priv fn wds_initialize(mut state: DiagWmi2State) -> u64 {
+    state.wds.initialized = true
+    wds_alloc_handle(mut state.wds).to_u64()
+}
+
+priv fn wds_enable_exit(mut state: DiagWmi2State, f_enable: u32) -> u32 {
+    let prev = state.wds.exit_enabled
+    state.wds.exit_enabled = f_enable != 0u32
+    if prev { 1u32 } else { 0u32 }
+}
+
+priv fn wds_temp_dir(dst: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap == 0u32 { return 0u32 }
+    copy_wide_trunc(dst, cap.to_u64(), "C:\\Windows\\Temp")
+    1u32
+}
+
+priv fn wds_get_current_exec_group(state: DiagWmi2State, dst: u64, cap: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if dst == 0u64 || cap == 0u32 { return 0u32 }
+    copy_wide_trunc(dst, cap.to_u64(), state.wds.current_exec_group)
+    1u32
+}
+
+priv fn wds_set_next_exec_group(mut state: DiagWmi2State, psz: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let grp = read_wstr_lossy(psz, 256u64)
+    if state.wds.exec_group_locked { return 0u32 }
+    state.wds.next_exec_group = grp.clone()
+    if state.wds.current_exec_group.is_empty() {
+        state.wds.current_exec_group = grp
+    }
+    1u32
+}
+
+priv fn wds_subscribe_ex(mut state: DiagWmi2State, psz: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let name = read_wstr_lossy(psz, 256u64)
+    let h = wds_alloc_handle(mut state.wds)
+    state.wds.subscriptions.insert(h, name)
+    h.to_u64()
+}
+
+priv fn wds_unsubscribe(mut state: DiagWmi2State, h_sub: u64) -> u32 {
+    let .Some(id) = wds_decode_handle(h_sub) else { return 0u32 }
+    if state.wds.subscriptions.remove(id).is_some() { 1u32 } else { 0u32 }
+}

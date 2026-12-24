@@ -1,0 +1,1262 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/wevtapi/retail51.rs.
+// Ported from Wine 11.23 dlls/wevtapi/ (LGPL-2.1-or-later) and Port Factory
+// contributors. See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Retail `wevtapi.dll` guest-local exports: `EvtIntSysprepCleanup`,
+/// `EvtIntCreateBinXMLFromCustomXML`, `EvtIntRenderResourceEventTemplate`,
+/// `EvtIntCreateLocalLogfile`, and `EvtIntWriteXmlEventToLocalLogfile`.
+///
+/// SHA-256 for `EvtIntCreateBinXMLFromCustomXML` `TemplateId` delegates to
+/// `DiagWmi2Host.sha256` (CommonCrypto in `port-runner`, zero in-tree stdlib hash,
+/// fail-closed `ERROR_NOT_SUPPORTED` when unwired).
+namespace win32_t3_diag_wmi_2
+
+priv const RET_MAX_XML_CHARS: u64 = 512u64 * 1024u64
+priv const RET_MAX_BINXML_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+priv const RET_MAX_ARG_COUNT: u64 = 4096u64
+priv const RET_MAX_XML_DEPTH: u32 = 64u32
+
+priv const EVTX_FILE_HEADER_SIZE: u64 = 4096u64
+priv const EVTX_CHUNK_SIZE: u64 = 65536u64
+priv const EVTX_INITIAL_FILE_SIZE: u64 = 69632u64 // 0x11000
+priv const EVTX_CHUNK_DATA_OFFSET: u64 = 512u64
+priv const EVTX_HEADER_META_SIZE: u32 = 128u32
+priv const EVTX_MINOR_VERSION: u16 = 1u16
+priv const EVTX_MAJOR_VERSION: u16 = 3u16
+
+priv const BINXML_EOF: u8 = 0x00u8
+priv const BINXML_OPEN_START_ELEM: u8 = 0x01u8
+priv const BINXML_CLOSE_START_ELEM: u8 = 0x02u8
+priv const BINXML_CLOSE_EMPTY_ELEM: u8 = 0x03u8
+priv const BINXML_END_ELEM: u8 = 0x04u8
+priv const BINXML_VALUE: u8 = 0x05u8
+priv const BINXML_ATTRIBUTE: u8 = 0x06u8
+priv const BINXML_CDATA: u8 = 0x07u8
+priv const BINXML_CHAR_REF: u8 = 0x08u8
+priv const BINXML_ENTITY_REF: u8 = 0x09u8
+priv const BINXML_PI_TARGET: u8 = 0x0Au8
+priv const BINXML_PI_DATA: u8 = 0x0Bu8
+priv const BINXML_NORMAL_SUBST: u8 = 0x0Du8
+priv const BINXML_OPTIONAL_SUBST: u8 = 0x0Eu8
+priv const BINXML_FRAGMENT_HEADER: u8 = 0x0Fu8
+priv const BINXML_MORE_DATA_FLAG: u8 = 0x40u8
+priv const BINXML_TYPE_STRING: u8 = 0x01u8
+
+priv struct LocalLogfile {
+    file_handle: u64
+    file_header: Vec<u8>
+    active_chunk_index: u64
+    active_chunk: Vec<u8>
+    next_record_id: u64
+    chunk_count: u16
+    free_space_offset: u64
+}
+
+priv fn evt_retail_close_local_logfile(mut state: DiagWmi2State, obj: u64) -> bool needs { DiagWmi2Host } {
+    let .Some(id) = evt_decode_handle(obj) else { return false }
+    let .Some(log) = state.evt.local_logs.remove(id) else { return false }
+    let _ = DiagWmi2Host.file_flush(log.file_handle)
+    let _ = DiagWmi2Host.file_close(log.file_handle)
+    true
+}
+
+priv fn evt_retail_is_local_logfile(state: DiagWmi2State, obj: u64) -> bool {
+    match evt_decode_handle(obj) {
+        .Some(id) => state.evt.local_logs.contains(id)
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IEEE 802.3 CRC32 & BinXML name hash
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn crc32_update_range(crc0: u32, data: [u8], start: u64, len: u64) -> u32 {
+    let crc = crc0
+    for i in 0u64..len {
+        crc = crc ^ data[start + i].to_u32()
+        for _ in 0u32..8u32 {
+            let mask = 0u32 - (crc & 1u32)
+            crc = (crc >> 1u32) ^ (0xEDB8_8320u32 & mask)
+        }
+    }
+    crc
+}
+
+priv fn ieee_crc32_range(data: [u8], start: u64, len: u64) -> u32 {
+    crc32_update_range(0xFFFF_FFFFu32, data, start, len) ^ 0xFFFF_FFFFu32
+}
+
+priv fn evtx_chunk_header_crc32(chunk: [u8]) -> u32 {
+    let c1 = crc32_update_range(0xFFFF_FFFFu32, chunk, 0u64, 120u64)
+    let c2 = crc32_update_range(c1, chunk, 128u64, 384u64)
+    c2 ^ 0xFFFF_FFFFu32
+}
+
+@overflow(wrap)
+priv fn binxml_name_hash(name: str) -> u16 {
+    let units = win32_rt_base.utf8_to_utf16_units(name)
+    let h: u32 = 0u32
+    for i in 0u64..units.len() {
+        h = h * 0x0001_003Fu32 + units[i].to_u32()
+    }
+    (h & 0xFFFFu32).to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Strict XML parser (flat arena for zero recursive ownership issues)
+// ---------------------------------------------------------------------------
+
+priv struct RXmlAttr {
+    name: str
+    value: str
+}
+
+priv enum RXmlChild {
+    Elem(u64)
+    Text(str)
+    CData(str)
+}
+
+priv struct RXmlElem {
+    name: str
+    attrs: Vec<RXmlAttr>
+    children: Vec<RXmlChild>
+}
+
+priv struct RXmlParser {
+    src: str
+    pos: u64
+    elems: Vec<RXmlElem>
+}
+
+priv fn rxml_starts_with(p: RXmlParser, pat: str) -> bool {
+    if p.pos + pat.len() > p.src.len() { return false }
+    for i in 0u64..pat.len() {
+        if p.src.byte(p.pos + i) != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn rxml_find(p: RXmlParser, pat: str) -> Option<u64> {
+    (try p.src.find_from(pat, p.pos)).ok()
+}
+
+priv fn rxml_skip_ws(mut p: RXmlParser) {
+    while p.pos < p.src.len() && is_ascii_ws(p.src.byte(p.pos)) { p.pos += 1u64 }
+}
+
+priv fn rxml_skip_prolog(mut p: RXmlParser) -> Result<(), u32> {
+    while true {
+        rxml_skip_ws(mut p)
+        if rxml_starts_with(p, "<?") {
+            let .Some(end) = rxml_find(p, "?>") else { return .Err(ERR_INVALID_DATA) }
+            p.pos = end + 2u64
+        } else if rxml_starts_with(p, "<!--") {
+            let .Some(end) = rxml_find(p, "-->") else { return .Err(ERR_INVALID_DATA) }
+            p.pos = end + 3u64
+        } else {
+            return .Ok(())
+        }
+    }
+    .Ok(())
+}
+
+priv fn rxml_is_name_start(cp: u32) -> bool {
+    (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || cp == 95u32 || cp == 58u32 || cp >= 0xC0u32
+}
+
+priv fn rxml_is_name_char(cp: u32) -> bool {
+    rxml_is_name_start(cp) || (cp >= 48u32 && cp <= 57u32) || cp == 45u32 || cp == 46u32
+}
+
+priv fn rxml_parse_name(mut p: RXmlParser) -> Result<str, u32> {
+    if p.pos >= p.src.len() { return .Err(ERR_INVALID_DATA) }
+    let start = p.pos
+    let first = std.text.decode_char(p.src, p.pos)
+    if !rxml_is_name_start(first.c | 0u32) { return .Err(ERR_INVALID_DATA) }
+    p.pos += first.len
+    while p.pos < p.src.len() {
+        let dec = std.text.decode_char(p.src, p.pos)
+        if rxml_is_name_char(dec.c | 0u32) { p.pos += dec.len } else { break }
+    }
+    .Ok(p.src[start..p.pos].clone())
+}
+
+priv fn rxml_decode_entity(mut p: RXmlParser) -> Result<u32, u32> {
+    p.pos += 1u64
+    let .Some(semi) = rxml_find(p, ";") else { return .Err(ERR_INVALID_DATA) }
+    let ent = p.src[p.pos..semi].clone()
+    p.pos = semi + 1u64
+    match ent {
+        "lt" => .Ok(60u32)
+        "gt" => .Ok(62u32)
+        "amp" => .Ok(38u32)
+        "apos" => .Ok(39u32)
+        "quot" => .Ok(34u32)
+        _ => {
+            let code_opt: Option<u64> = if ent.starts_with("#x") || ent.starts_with("#X") {
+                parse_hex_u64(ent[2u64..ent.len()].clone())
+            } else if ent.starts_with("#") {
+                (try std.num.parse_u64(ent[1u64..ent.len()].clone())).ok()
+            } else { .None }
+            let .Some(c) = code_opt else { return .Err(ERR_INVALID_DATA) }
+            if c > 0x10_FFFFu64 || (c >= 0xD800u64 && c <= 0xDFFFu64) { return .Err(ERR_INVALID_DATA) }
+            .Ok(low_u32(c))
+        }
+    }
+}
+
+priv fn rxml_parse_attr_val(mut p: RXmlParser) -> Result<str, u32> {
+    if p.pos >= p.src.len() { return .Err(ERR_INVALID_DATA) }
+    let q = p.src.byte(p.pos)
+    if q != 34u8 && q != 39u8 { return .Err(ERR_INVALID_DATA) }
+    p.pos += 1u64
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == q { p.pos += 1u64; return .Ok((try out.to_str()).ok() ?? "") }
+        if b == 60u8 { return .Err(ERR_INVALID_DATA) }
+        if b == 38u8 {
+            match rxml_decode_entity(mut p) { .Ok(cp) => push_utf8_cp(mut out, cp), .Err(e) => return .Err(e) }
+        } else {
+            out.push_byte(b)
+            p.pos += 1u64
+        }
+    }
+    .Err(ERR_INVALID_DATA)
+}
+
+priv fn rxml_parse_text(mut p: RXmlParser) -> Result<str, u32> {
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 60u8 { break }
+        if b == 38u8 {
+            match rxml_decode_entity(mut p) { .Ok(cp) => push_utf8_cp(mut out, cp), .Err(e) => return .Err(e) }
+        } else {
+            out.push_byte(b)
+            p.pos += 1u64
+        }
+    }
+    .Ok((try out.to_str()).ok() ?? "")
+}
+
+priv fn rxml_parse_elem(mut p: RXmlParser, depth: u32) -> Result<u64, u32> {
+    if depth > RET_MAX_XML_DEPTH || p.pos >= p.src.len() || p.src.byte(p.pos) != 60u8 {
+        return .Err(ERR_INVALID_DATA)
+    }
+    p.pos += 1u64
+    let name = match rxml_parse_name(mut p) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    let attrs: Vec<RXmlAttr> = []
+    let self_close = false
+    while true {
+        rxml_skip_ws(mut p)
+        if rxml_starts_with(p, "/>") { p.pos += 2u64; self_close = true; break }
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 62u8 { p.pos += 1u64; break }
+        let aname = match rxml_parse_name(mut p) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        rxml_skip_ws(mut p)
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 61u8 { return .Err(ERR_INVALID_DATA) }
+        p.pos += 1u64
+        rxml_skip_ws(mut p)
+        let aval = match rxml_parse_attr_val(mut p) { .Ok(s) => s, .Err(e) => return .Err(e) }
+        attrs.push(RXmlAttr { name: aname, value: aval })
+    }
+    let idx = p.elems.len()
+    p.elems.push(RXmlElem { name: name.clone(), attrs: move attrs, children: [] })
+    if self_close { return .Ok(idx) }
+    let children: Vec<RXmlChild> = []
+    while p.pos < p.src.len() {
+        if rxml_starts_with(p, "</") {
+            p.pos += 2u64
+            let cname = match rxml_parse_name(mut p) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            rxml_skip_ws(mut p)
+            if p.pos >= p.src.len() || p.src.byte(p.pos) != 62u8 || cname != name { return .Err(ERR_INVALID_DATA) }
+            p.pos += 1u64
+            p.elems[idx].children = move children
+            return .Ok(idx)
+        } else if rxml_starts_with(p, "<!--") {
+            let .Some(end) = rxml_find(p, "-->") else { return .Err(ERR_INVALID_DATA) }
+            p.pos = end + 3u64
+        } else if rxml_starts_with(p, "<![CDATA[") {
+            p.pos += 9u64
+            let .Some(end) = rxml_find(p, "]]>") else { return .Err(ERR_INVALID_DATA) }
+            children.push(.CData(p.src[p.pos..end].clone()))
+            p.pos = end + 3u64
+        } else if p.src.byte(p.pos) == 60u8 {
+            match rxml_parse_elem(mut p, depth + 1u32) {
+                .Ok(cidx) => children.push(.Elem(cidx))
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            let text = match rxml_parse_text(mut p) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if !text.is_empty() { children.push(.Text(text)) }
+        }
+    }
+    .Err(ERR_INVALID_DATA)
+}
+
+// ---------------------------------------------------------------------------
+// BinXML encoder
+// ---------------------------------------------------------------------------
+
+priv enum TextRun {
+    Literal(str)
+    Subst { index: u16, val_type: u8 }
+}
+
+priv fn parse_template_runs(s: str, has_types: bool, arg_types: [u32], in_attr: bool) -> Result<Vec<TextRun>, u32> {
+    let runs: Vec<TextRun> = []
+    let lit = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 37u8 {
+            if i + 1u64 < s.len() && s.byte(i + 1u64) == 37u8 {
+                lit.push_byte(37u8)
+                i += 2u64
+                continue
+            }
+            let start = i + 1u64
+            let end = start
+            while end < s.len() && is_ascii_digit(s.byte(end)) { end += 1u64 }
+            let dc = end - start
+            if dc == 0u64 || dc > 2u64 { return .Err(ERR_INVALID_DATA) }
+            let .Some(n) = parse_dec_u32(s[start..end].clone()) else { return .Err(ERR_INVALID_DATA) }
+            if n == 0u32 { return .Err(ERR_INVALID_DATA) }
+            let sub_idx = (n - 1u32).to_u64()
+            let vt = if has_types {
+                if sub_idx >= arg_types.len() { return .Err(ERR_INVALID_DATA) }
+                let tb = low_u8(arg_types[sub_idx].to_u64())
+                if in_attr && (tb & 0x80u8) != 0u8 { return .Err(ERR_NOT_SUPPORTED) }
+                tb
+            } else { BINXML_TYPE_STRING }
+            if !lit.is_empty() {
+                runs.push(.Literal((try lit.to_str()).ok() ?? ""))
+                lit.clear()
+            }
+            runs.push(.Subst { index: low_u16(sub_idx), val_type: vt })
+            i = end
+        } else {
+            lit.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    if !lit.is_empty() { runs.push(.Literal((try lit.to_str()).ok() ?? "")) }
+    .Ok(move runs)
+}
+
+priv fn bxml_write_name(mut out: std.bytes.Bytes, name: str) -> Result<(), u32> {
+    let units = win32_rt_base.utf8_to_utf16_units(name)
+    if units.len() > 0xFFFFu64 { return .Err(ERR_INVALID_DATA) }
+    out.push_u16_le(binxml_name_hash(name))
+    out.push_u16_le(low_u16(units.len()))
+    for i in 0u64..units.len() { out.push_u16_le(units[i]) }
+    out.push_u16_le(0u16)
+    .Ok(())
+}
+
+priv fn bxml_write_str_val(mut out: std.bytes.Bytes, text: str, more: bool) -> Result<(), u32> {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    if units.len() > 0xFFFFu64 { return .Err(ERR_INVALID_DATA) }
+    out.push_byte(BINXML_VALUE | (if more { BINXML_MORE_DATA_FLAG } else { 0u8 }))
+    out.push_byte(BINXML_TYPE_STRING)
+    out.push_u16_le(low_u16(units.len()))
+    for i in 0u64..units.len() { out.push_u16_le(units[i]) }
+    .Ok(())
+}
+
+priv fn bxml_write_cdata(mut out: std.bytes.Bytes, text: str) -> Result<(), u32> {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    if units.len() > 0xFFFFu64 { return .Err(ERR_INVALID_DATA) }
+    out.push_byte(BINXML_CDATA)
+    out.push_u16_le(low_u16(units.len()))
+    for i in 0u64..units.len() { out.push_u16_le(units[i]) }
+    .Ok(())
+}
+
+priv fn bxml_patch_u32(mut out: std.bytes.Bytes, off: u64, val: u32) {
+    let s = out.slice_mut(off, off + 4u64)
+    wr_u32_le(mut s, 0u64, val)
+}
+
+priv fn bxml_write_elem(
+    mut out: std.bytes.Bytes,
+    elems: [RXmlElem],
+    idx: u64,
+    is_template: bool,
+    has_types: bool,
+    arg_types: [u32],
+) -> Result<(), u32> {
+    let el = elems[idx].clone()
+    let has_attrs = !el.attrs.is_empty()
+    out.push_byte(BINXML_OPEN_START_ELEM | (if has_attrs { BINXML_MORE_DATA_FLAG } else { 0u8 }))
+    if is_template { out.push_u16_le(0xFFFFu16) }
+    let size_pos = out.len()
+    out.push_u32_le(0u32)
+    let body_start = out.len()
+    if bxml_write_name(mut out, el.name) is .Err(e) { return .Err(e) }
+    if has_attrs {
+        let attr_sz_pos = out.len()
+        out.push_u32_le(0u32)
+        let attr_start = out.len()
+        for ai in 0u64..el.attrs.len() {
+            let more_a = ai + 1u64 < el.attrs.len()
+            out.push_byte(BINXML_ATTRIBUTE | (if more_a { BINXML_MORE_DATA_FLAG } else { 0u8 }))
+            if bxml_write_name(mut out, el.attrs[ai].name.clone()) is .Err(e) { return .Err(e) }
+            if is_template {
+                let runs = match parse_template_runs(el.attrs[ai].value.clone(), has_types, arg_types, true) {
+                    .Ok(r) => move r, .Err(e) => return .Err(e)
+                }
+                if runs.is_empty() {
+                    if bxml_write_str_val(mut out, "", false) is .Err(e) { return .Err(e) }
+                } else {
+                    for ri in 0u64..runs.len() {
+                        let more = ri + 1u64 < runs.len()
+                        match runs[ri] {
+                            .Literal(s) => if bxml_write_str_val(mut out, s, more) is .Err(e) { return .Err(e) }
+                            .Subst { index, val_type } => {
+                                out.push_byte(BINXML_NORMAL_SUBST)
+                                out.push_u16_le(index)
+                                out.push_byte(val_type)
+                            }
+                        }
+                    }
+                }
+            } else {
+                if bxml_write_str_val(mut out, el.attrs[ai].value.clone(), false) is .Err(e) { return .Err(e) }
+            }
+        }
+        let abytes = out.len() - attr_start
+        if abytes > 0xFFFF_FFFFu64 { return .Err(ERR_INVALID_DATA) }
+        bxml_patch_u32(mut out, attr_sz_pos, low_u32(abytes))
+    }
+    let has_child_elem = for ci in 0u64..el.children.len() {
+        if el.children[ci] is .Elem(_) { break true }
+    } else { false }
+    let kept: Vec<RXmlChild> = []
+    for ci in 0u64..el.children.len() {
+        match el.children[ci] {
+            .Text(t) if has_child_elem && is_ascii_ws_only(t) => {}
+            _ => kept.push(el.children[ci].clone())
+        }
+    }
+    if kept.is_empty() {
+        out.push_byte(BINXML_CLOSE_EMPTY_ELEM)
+    } else {
+        out.push_byte(BINXML_CLOSE_START_ELEM)
+        for ci in 0u64..kept.len() {
+            match kept[ci] {
+                .Elem(cidx) => if bxml_write_elem(mut out, elems, cidx, is_template, has_types, arg_types) is .Err(e) { return .Err(e) }
+                .CData(cd) => if bxml_write_cdata(mut out, cd) is .Err(e) { return .Err(e) }
+                .Text(t) => if is_template {
+                    let runs = match parse_template_runs(t, has_types, arg_types, false) {
+                        .Ok(r) => move r, .Err(e) => return .Err(e)
+                    }
+                    for ri in 0u64..runs.len() {
+                        match runs[ri] {
+                            .Literal(s) => if bxml_write_str_val(mut out, s, false) is .Err(e) { return .Err(e) }
+                            .Subst { index, val_type } => {
+                                out.push_byte(BINXML_NORMAL_SUBST)
+                                out.push_u16_le(index)
+                                out.push_byte(val_type)
+                            }
+                        }
+                    }
+                } else {
+                    if bxml_write_str_val(mut out, t, false) is .Err(e) { return .Err(e) }
+                }
+            }
+        }
+        out.push_byte(BINXML_END_ELEM)
+    }
+    let esz = out.len() - body_start
+    if esz > 0xFFFF_FFFFu64 { return .Err(ERR_INVALID_DATA) }
+    bxml_patch_u32(mut out, size_pos, low_u32(esz))
+    .Ok(())
+}
+
+priv fn encode_xml_to_binxml(xml: str, is_template: bool, has_types: bool, arg_types: [u32]) -> Result<Vec<u8>, u32> {
+    let p = RXmlParser { src: xml.clone(), pos: 0u64, elems: [] }
+    if rxml_skip_prolog(mut p) is .Err(e) { return .Err(e) }
+    let root = match rxml_parse_elem(mut p, 0u32) { .Ok(r) => r, .Err(e) => return .Err(e) }
+    if rxml_skip_prolog(mut p) is .Err(e) { return .Err(e) }
+    if p.pos != p.src.len() { return .Err(ERR_INVALID_DATA) }
+    let out = std.bytes.Bytes.with_capacity(xml.len() * 2u64 + 32u64)
+    out.push_byte(BINXML_FRAGMENT_HEADER)
+    out.push_byte(0x01u8)
+    out.push_byte(0x01u8)
+    out.push_byte(0x00u8)
+    if bxml_write_elem(mut out, p.elems.view_of(), root, is_template, has_types, arg_types) is .Err(e) { return .Err(e) }
+    out.push_byte(BINXML_EOF)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// ---------------------------------------------------------------------------
+// BinXML decoder/renderer
+// ---------------------------------------------------------------------------
+
+priv enum RenderedValue {
+    Null
+    Text(str)
+    RawXml(str)
+}
+
+priv fn format_sid_checked(ptr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if ptr == 0u64 { return .Ok("") }
+    let hdr = match checked_read_bytes(ptr, 8u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+    let rev = hdr[0]
+    let sc = hdr[1].to_u64()
+    if rev != 1u8 || sc > 15u64 { return .Err(ERR_INVALID_DATA) }
+    let auth: u64 = 0u64
+    for i in 2u64..8u64 { auth = (auth << 8u64) | hdr[i].to_u64() }
+    let out = std.bytes.Bytes.new()
+    out.push_str("S-$rev-$auth")
+    if sc > 0u64 {
+        let subs = match checked_read_bytes(ptr + 8u64, sc * 4u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+        for i in 0u64..sc {
+            out.push_byte(45u8)
+            out.push_u64(rd_u32_le(subs.view_of(), i * 4u64).to_u64())
+        }
+    }
+    .Ok((try out.to_str()).ok() ?? "")
+}
+
+priv fn read_guest_wstr_data(addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let u = match read_guest_wide_units_checked(addr, RET_MAX_XML_CHARS) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    match decode_u16_units_strict(u.view_of()) { .Some(s) => .Ok(s), .None => .Err(ERR_INVALID_DATA) }
+}
+
+priv fn decode_evt_variant_checked(val: u64, count: u32, ty: u32) -> Result<RenderedValue, u32> needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let is_arr = (ty & EVT_VARIANT_TYPE_ARRAY) != 0u32
+    let base = ty & EVT_VARIANT_TYPE_MASK
+    if is_arr {
+        let n = count.to_u64()
+        if n == 0u64 { return .Ok(.Text("")) }
+        if n > RET_MAX_ARG_COUNT || val == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+        let parts: Vec<str> = Vec.with_capacity(n)
+        if base == EVT_VAR_TYPE_STRING || base == EVT_VAR_TYPE_ANSI_STRING {
+            let pb = match checked_read_bytes(val, n * 8u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+            for i in 0u64..n {
+                let p = rd_u64_le(pb.view_of(), i * 8u64)
+                if base == EVT_VAR_TYPE_STRING {
+                    if p == 0u64 { parts.push("") } else {
+                        match read_guest_wstr_data(p) { .Ok(s) => parts.push(s), .Err(e) => return .Err(e) }
+                    }
+                } else {
+                    match read_latin1_checked(p, RET_MAX_XML_CHARS) { .Ok(s) => parts.push(s), .Err(e) => return .Err(e) }
+                }
+            }
+            return .Ok(.Text(std.text.join(parts, " ")))
+        }
+        let elem_sz: u64 = match base {
+            EVT_VAR_TYPE_SBYTE | EVT_VAR_TYPE_BYTE => 1u64
+            EVT_VAR_TYPE_INT16 | EVT_VAR_TYPE_UINT16 => 2u64
+            EVT_VAR_TYPE_INT32 | EVT_VAR_TYPE_UINT32 | EVT_VAR_TYPE_HEX_INT32 | EVT_VAR_TYPE_BOOLEAN => 4u64
+            EVT_VAR_TYPE_INT64 | EVT_VAR_TYPE_UINT64 | EVT_VAR_TYPE_HEX_INT64 => 8u64
+            EVT_VAR_TYPE_GUID => 16u64
+            _ => return .Err(ERR_INVALID_DATA)
+        }
+        let raw = match checked_read_bytes(val, n * elem_sz) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+        let rv = raw.view_of()
+        for i in 0u64..n {
+            let o = i * elem_sz
+            let s = match base {
+                EVT_VAR_TYPE_SBYTE => "${u8_signed(rv[o])}"
+                EVT_VAR_TYPE_BYTE => "${rv[o]}"
+                EVT_VAR_TYPE_INT16 => "${u16_signed(rd_u16_le(rv, o))}"
+                EVT_VAR_TYPE_UINT16 => "${rd_u16_le(rv, o)}"
+                EVT_VAR_TYPE_INT32 => "${rd_u32_le(rv, o).cast_signed()}"
+                EVT_VAR_TYPE_UINT32 => "${rd_u32_le(rv, o)}"
+                EVT_VAR_TYPE_HEX_INT32 => "0x${fmt_hex_u64(rd_u32_le(rv, o).to_u64(), 1u64, false)}"
+                EVT_VAR_TYPE_BOOLEAN => if rd_u32_le(rv, o) != 0u32 { "true" } else { "false" }
+                EVT_VAR_TYPE_INT64 => "${rd_u64_le(rv, o).cast_signed()}"
+                EVT_VAR_TYPE_UINT64 => "${rd_u64_le(rv, o)}"
+                EVT_VAR_TYPE_HEX_INT64 => "0x${fmt_hex_u64(rd_u64_le(rv, o), 1u64, false)}"
+                _ => format_guid_slice_upper(raw.view_range(o, o + 16u64))
+            }
+            parts.push(s)
+        }
+        return .Ok(.Text(std.text.join(parts, " ")))
+    }
+    match base {
+        EVT_VAR_TYPE_NULL => .Ok(.Null)
+        EVT_VAR_TYPE_STRING => if val == 0u64 { .Ok(.Text("")) } else { match read_guest_wstr_data(val) { .Ok(s) => .Ok(.Text(s)), .Err(e) => .Err(e) } }
+        EVT_VAR_TYPE_EVT_XML => if val == 0u64 { .Ok(.RawXml("")) } else { match read_guest_wstr_data(val) { .Ok(s) => .Ok(.RawXml(s)), .Err(e) => .Err(e) } }
+        EVT_VAR_TYPE_ANSI_STRING => match read_latin1_checked(val, RET_MAX_XML_CHARS) { .Ok(s) => .Ok(.Text(s)), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_SBYTE => .Ok(.Text("${u8_signed(low_u8(val))}"))
+        EVT_VAR_TYPE_BYTE => .Ok(.Text("${low_u8(val)}"))
+        EVT_VAR_TYPE_INT16 => .Ok(.Text("${u16_signed(low_u16(val))}"))
+        EVT_VAR_TYPE_UINT16 => .Ok(.Text("${low_u16(val)}"))
+        EVT_VAR_TYPE_INT32 => .Ok(.Text("${low_u32(val).cast_signed()}"))
+        EVT_VAR_TYPE_UINT32 => .Ok(.Text("${low_u32(val)}"))
+        EVT_VAR_TYPE_INT64 => .Ok(.Text("${val.cast_signed()}"))
+        EVT_VAR_TYPE_UINT64 => .Ok(.Text("$val"))
+        EVT_VAR_TYPE_SINGLE => .Ok(.Text(std.text.show(std.f32.from_bits(low_u32(val)))))
+        EVT_VAR_TYPE_DOUBLE => .Ok(.Text(std.text.show(std.f64.from_bits(val))))
+        EVT_VAR_TYPE_BOOLEAN => .Ok(.Text(if low_u32(val) != 0u32 { "true" } else { "false" }))
+        EVT_VAR_TYPE_BINARY => {
+            let n = count.to_u64()
+            if n == 0u64 { return .Ok(.Text("")) }
+            if n > RET_MAX_BINXML_BYTES || val == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
+            let raw = match checked_read_bytes(val, n) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+            let hex = std.bytes.Bytes.with_capacity(n * 2u64)
+            for i in 0u64..n { push_hex_u64(mut hex, raw[i].to_u64(), 2u64, true) }
+            .Ok(.Text((try hex.to_str()).ok() ?? ""))
+        }
+        EVT_VAR_TYPE_GUID => {
+            if val == 0u64 { return .Err(ERR_INVALID_DATA) }
+            let raw = match checked_read_bytes(val, 16u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+            .Ok(.Text(format_guid_slice_upper(raw.view_of())))
+        }
+        EVT_VAR_TYPE_SIZE_T => .Ok(.Text("0x${fmt_hex_u64(val, 1u64, false)}"))
+        EVT_VAR_TYPE_FILETIME => .Ok(.Text(format_filetime_iso(val, 7u64)))
+        EVT_VAR_TYPE_SYSTIME => {
+            if val == 0u64 { return .Err(ERR_INVALID_DATA) }
+            let raw = match checked_read_bytes(val, 16u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
+            let rv = raw.view_of()
+            .Ok(.Text(format_systime_iso(SystemTime {
+                year: rd_u16_le(rv, 0u64), month: rd_u16_le(rv, 2u64), day_of_week: rd_u16_le(rv, 4u64), day: rd_u16_le(rv, 6u64),
+                hour: rd_u16_le(rv, 8u64), minute: rd_u16_le(rv, 10u64), second: rd_u16_le(rv, 12u64), milliseconds: rd_u16_le(rv, 14u64)
+            })))
+        }
+        EVT_VAR_TYPE_SID => match format_sid_checked(val) { .Ok(s) => .Ok(.Text(s)), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_HEX_INT32 => .Ok(.Text("0x${fmt_hex_u64(low_u32(val).to_u64(), 1u64, false)}"))
+        EVT_VAR_TYPE_HEX_INT64 => .Ok(.Text("0x${fmt_hex_u64(val, 1u64, false)}"))
+        _ => .Err(ERR_INVALID_DATA)
+    }
+}
+
+priv fn escape_bxml_text(s: str, mut out: std.bytes.Bytes) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 38u8 { out.push_str("&amp;") }
+        else { out.push_byte(b) }
+    }
+}
+
+priv fn escape_bxml_attr(s: str, mut out: std.bytes.Bytes) {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 60u8 { out.push_str("&lt;") }
+        else if b == 38u8 { out.push_str("&amp;") }
+        else if b == 39u8 { out.push_str("&apos;") }
+        else { out.push_byte(b) }
+    }
+}
+
+priv struct BxmlReader {
+    data: Vec<u8>
+    pos: u64
+    has_dep_id: bool
+}
+
+priv fn br_u8(mut r: BxmlReader) -> Result<u8, u32> {
+    if r.pos >= r.data.len() { return .Err(ERR_INVALID_DATA) }
+    let b = r.data[r.pos]; r.pos += 1u64; .Ok(b)
+}
+priv fn br_u16(mut r: BxmlReader) -> Result<u16, u32> {
+    if r.pos + 2u64 > r.data.len() { return .Err(ERR_INVALID_DATA) }
+    let v = rd_u16_le(r.data.view_of(), r.pos); r.pos += 2u64; .Ok(v)
+}
+priv fn br_u32(mut r: BxmlReader) -> Result<u32, u32> {
+    if r.pos + 4u64 > r.data.len() { return .Err(ERR_INVALID_DATA) }
+    let v = rd_u32_le(r.data.view_of(), r.pos); r.pos += 4u64; .Ok(v)
+}
+priv fn br_u64(mut r: BxmlReader) -> Result<u64, u32> {
+    if r.pos + 8u64 > r.data.len() { return .Err(ERR_INVALID_DATA) }
+    let v = rd_u64_le(r.data.view_of(), r.pos); r.pos += 8u64; .Ok(v)
+}
+
+priv fn br_utf16(mut r: BxmlReader, nchars: u64) -> Result<str, u32> {
+    let .Some(blen) = checked_mul64(nchars, 2u64) else { return .Err(ERR_INVALID_DATA) }
+    let .Some(end) = checked_add64(r.pos, blen) else { return .Err(ERR_INVALID_DATA) }
+    if end > r.data.len() { return .Err(ERR_INVALID_DATA) }
+    let .Ok(s) = (try port_bytes.decode_utf16_le(r.data.view_range(r.pos, end))) else { return .Err(ERR_INVALID_DATA) }
+    r.pos = end
+    .Ok(move s)
+}
+
+priv fn br_name(mut r: BxmlReader) -> Result<str, u32> {
+    if br_u16(mut r) is .Err(e) { return .Err(e) }
+    let nc = match br_u16(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    let s = match br_utf16(mut r, nc) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let nul = match br_u16(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if nul != 0u16 { return .Err(ERR_INVALID_DATA) }
+    .Ok(s)
+}
+
+priv fn br_typed_value(mut r: BxmlReader) -> Result<RenderedValue, u32> {
+    let ty = match br_u8(mut r) { .Ok(v) => v.to_u32(), .Err(e) => return .Err(e) }
+    match ty {
+        EVT_VAR_TYPE_NULL => .Ok(.Null)
+        EVT_VAR_TYPE_STRING => {
+            let nc = match br_u16(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            match br_utf16(mut r, nc) { .Ok(s) => .Ok(.Text(s)), .Err(e) => .Err(e) }
+        }
+        EVT_VAR_TYPE_EVT_XML => {
+            let nc = match br_u16(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            match br_utf16(mut r, nc) { .Ok(s) => .Ok(.RawXml(s)), .Err(e) => .Err(e) }
+        }
+        EVT_VAR_TYPE_ANSI_STRING => {
+            let n = match br_u16(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            if r.pos + n > r.data.len() { return .Err(ERR_INVALID_DATA) }
+            let b = std.bytes.Bytes.new()
+            for i in 0u64..n { push_utf8_cp(mut b, r.data[r.pos + i].to_u32()) }
+            r.pos += n
+            .Ok(.Text((try b.to_str()).ok() ?? ""))
+        }
+        EVT_VAR_TYPE_SBYTE => match br_u8(mut r) { .Ok(v) => .Ok(.Text("${u8_signed(v)}")), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_BYTE => match br_u8(mut r) { .Ok(v) => .Ok(.Text("$v")), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_INT16 => match br_u16(mut r) { .Ok(v) => .Ok(.Text("${u16_signed(v)}")), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_UINT16 => match br_u16(mut r) { .Ok(v) => .Ok(.Text("$v")), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_INT32 => match br_u32(mut r) { .Ok(v) => .Ok(.Text("${v.cast_signed()}")), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_UINT32 => match br_u32(mut r) { .Ok(v) => .Ok(.Text("$v")), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_INT64 => match br_u64(mut r) { .Ok(v) => .Ok(.Text("${v.cast_signed()}")), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_UINT64 => match br_u64(mut r) { .Ok(v) => .Ok(.Text("$v")), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_SINGLE => match br_u32(mut r) { .Ok(v) => .Ok(.Text(std.text.show(std.f32.from_bits(v)))), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_DOUBLE => match br_u64(mut r) { .Ok(v) => .Ok(.Text(std.text.show(std.f64.from_bits(v)))), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_BOOLEAN => match br_u32(mut r) { .Ok(v) => .Ok(.Text(if v != 0u32 { "true" } else { "false" })), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_GUID => {
+            if r.pos + 16u64 > r.data.len() { return .Err(ERR_INVALID_DATA) }
+            let s = format_guid_slice_upper(r.data.view_range(r.pos, r.pos + 16u64))
+            r.pos += 16u64
+            .Ok(.Text(s))
+        }
+        EVT_VAR_TYPE_FILETIME => match br_u64(mut r) { .Ok(v) => .Ok(.Text(format_filetime_iso(v, 7u64))), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_SYSTIME => {
+            if r.pos + 16u64 > r.data.len() { return .Err(ERR_INVALID_DATA) }
+            let rv = r.data.view_of()
+            let o = r.pos
+            r.pos += 16u64
+            .Ok(.Text(format_systime_iso(SystemTime {
+                year: rd_u16_le(rv, o), month: rd_u16_le(rv, o + 2u64), day_of_week: rd_u16_le(rv, o + 4u64), day: rd_u16_le(rv, o + 6u64),
+                hour: rd_u16_le(rv, o + 8u64), minute: rd_u16_le(rv, o + 10u64), second: rd_u16_le(rv, o + 12u64), milliseconds: rd_u16_le(rv, o + 14u64)
+            })))
+        }
+        EVT_VAR_TYPE_HEX_INT32 => match br_u32(mut r) { .Ok(v) => .Ok(.Text("0x${fmt_hex_u64(v.to_u64(), 1u64, false)}")), .Err(e) => .Err(e) }
+        EVT_VAR_TYPE_HEX_INT64 => match br_u64(mut r) { .Ok(v) => .Ok(.Text("0x${fmt_hex_u64(v, 1u64, false)}")), .Err(e) => .Err(e) }
+        _ => .Err(ERR_INVALID_DATA)
+    }
+}
+
+priv fn br_next_is_attr_val(r: BxmlReader, attr_end: u64) -> bool {
+    if r.pos >= attr_end || r.pos >= r.data.len() { return false }
+    let base = r.data[r.pos] & (BINXML_MORE_DATA_FLAG ^ 0xFFu8)
+    base == BINXML_VALUE || base == BINXML_CHAR_REF || base == BINXML_ENTITY_REF || base == BINXML_NORMAL_SUBST || base == BINXML_OPTIONAL_SUBST
+}
+
+priv fn br_render_attr_val(mut r: BxmlReader, values: [RenderedValue], attr_end: u64) -> Result<Option<str>, u32> {
+    let buf = std.bytes.Bytes.new()
+    let omitted = false
+    while true {
+        let tok = match br_u8(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let base = tok & (BINXML_MORE_DATA_FLAG ^ 0xFFu8)
+        let more = (tok & BINXML_MORE_DATA_FLAG) != 0u8
+        if base == BINXML_VALUE {
+            match br_typed_value(mut r) {
+                .Ok(.Null) => {}
+                .Ok(.Text(s)) => escape_bxml_attr(s, mut buf)
+                .Ok(.RawXml(s)) => escape_bxml_attr(s, mut buf)
+                .Err(e) => return .Err(e)
+            }
+        } else if base == BINXML_CHAR_REF {
+            let cp = match br_u16(mut r) { .Ok(v) => v.to_u32(), .Err(e) => return .Err(e) }
+            if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return .Err(ERR_INVALID_DATA) }
+            let tmp = std.bytes.Bytes.new()
+            push_utf8_cp(mut tmp, cp)
+            escape_bxml_attr((try tmp.to_str()).ok() ?? "", mut buf)
+        } else if base == BINXML_ENTITY_REF {
+            let ent = match br_name(mut r) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            buf.push_byte(38u8); buf.push_str(ent); buf.push_byte(59u8)
+        } else if base == BINXML_NORMAL_SUBST || base == BINXML_OPTIONAL_SUBST {
+            let sid = match br_u16(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            if br_u8(mut r) is .Err(e) { return .Err(e) }
+            if base == BINXML_NORMAL_SUBST {
+                if sid >= values.len() { return .Err(ERR_INVALID_DATA) }
+                match values[sid] {
+                    .Null => {}
+                    .Text(s) => escape_bxml_attr(s, mut buf)
+                    .RawXml(s) => escape_bxml_attr(s, mut buf)
+                }
+            } else {
+                if sid >= values.len() {
+                    omitted = true
+                } else {
+                    match values[sid] {
+                        .Null => omitted = true
+                        .Text(s) => escape_bxml_attr(s, mut buf)
+                        .RawXml(s) => escape_bxml_attr(s, mut buf)
+                    }
+                }
+            }
+            more = br_next_is_attr_val(r, attr_end)
+        } else {
+            return .Err(ERR_INVALID_DATA)
+        }
+        if !more { break }
+    }
+    if omitted { .Ok(.None) } else { .Ok(.Some((try buf.to_str()).ok() ?? "")) }
+}
+
+priv fn br_render_elem(mut r: BxmlReader, first_tok: u8, values: [RenderedValue], mut out: std.bytes.Bytes, depth: u32) -> Result<(), u32> {
+    if depth > RET_MAX_XML_DEPTH { return .Err(ERR_INVALID_DATA) }
+    let has_attrs = (first_tok & BINXML_MORE_DATA_FLAG) != 0u8
+    if r.has_dep_id {
+        if br_u16(mut r) is .Err(e) { return .Err(e) }
+    }
+    let data_sz = match br_u32(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    let .Some(end_pos) = checked_add64(r.pos, data_sz) else { return .Err(ERR_INVALID_DATA) }
+    if end_pos > r.data.len() { return .Err(ERR_INVALID_DATA) }
+    let ename = match br_name(mut r) { .Ok(s) => s, .Err(e) => return .Err(e) }
+    out.push_byte(60u8); out.push_str(ename)
+    if has_attrs {
+        let asz = match br_u32(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        let .Some(aend) = checked_add64(r.pos, asz) else { return .Err(ERR_INVALID_DATA) }
+        if aend > end_pos { return .Err(ERR_INVALID_DATA) }
+        while true {
+            let atok = match br_u8(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if (atok & (BINXML_MORE_DATA_FLAG ^ 0xFFu8)) != BINXML_ATTRIBUTE { return .Err(ERR_INVALID_DATA) }
+            let more_a = (atok & BINXML_MORE_DATA_FLAG) != 0u8
+            let aname = match br_name(mut r) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            match br_render_attr_val(mut r, values, aend) {
+                .Ok(.Some(rv)) => { out.push_byte(32u8); out.push_str(aname); out.push_str("='"); out.push_str(rv); out.push_byte(39u8) }
+                .Ok(.None) => {}
+                .Err(e) => return .Err(e)
+            }
+            if !more_a { break }
+        }
+        if r.pos != aend { return .Err(ERR_INVALID_DATA) }
+    }
+    let ctok = match br_u8(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if ctok == BINXML_CLOSE_EMPTY_ELEM {
+        out.push_str("/>")
+        if r.pos != end_pos { return .Err(ERR_INVALID_DATA) }
+        return .Ok(())
+    }
+    if ctok != BINXML_CLOSE_START_ELEM { return .Err(ERR_INVALID_DATA) }
+    out.push_byte(62u8)
+    while true {
+        let tok = match br_u8(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let base = tok & (BINXML_MORE_DATA_FLAG ^ 0xFFu8)
+        if base == BINXML_END_ELEM {
+            out.push_str("</"); out.push_str(ename); out.push_byte(62u8)
+            if r.pos != end_pos { return .Err(ERR_INVALID_DATA) }
+            return .Ok(())
+        } else if base == BINXML_OPEN_START_ELEM {
+            if br_render_elem(mut r, tok, values, mut out, depth + 1u32) is .Err(e) { return .Err(e) }
+        } else if base == BINXML_VALUE {
+            match br_typed_value(mut r) {
+                .Ok(.Null) => {}
+                .Ok(.Text(s)) => escape_bxml_text(s, mut out)
+                .Ok(.RawXml(s)) => out.push_str(s)
+                .Err(e) => return .Err(e)
+            }
+        } else if base == BINXML_CDATA {
+            let nc = match br_u16(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            let t = match br_utf16(mut r, nc) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            out.push_str("<![CDATA["); out.push_str(t); out.push_str("]]>")
+        } else if base == BINXML_CHAR_REF {
+            let cp = match br_u16(mut r) { .Ok(v) => v.to_u32(), .Err(e) => return .Err(e) }
+            if cp >= 0xD800u32 && cp <= 0xDFFFu32 { return .Err(ERR_INVALID_DATA) }
+            let tmp = std.bytes.Bytes.new(); push_utf8_cp(mut tmp, cp)
+            escape_bxml_text((try tmp.to_str()).ok() ?? "", mut out)
+        } else if base == BINXML_ENTITY_REF {
+            let ent = match br_name(mut r) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            out.push_byte(38u8); out.push_str(ent); out.push_byte(59u8)
+        } else if base == BINXML_PI_TARGET {
+            let tgt = match br_name(mut r) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            out.push_str("<?"); out.push_str(tgt)
+            let nxt = match br_u8(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if nxt != BINXML_PI_DATA { return .Err(ERR_INVALID_DATA) }
+            let nc = match br_u16(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            let pd = match br_utf16(mut r, nc) { .Ok(s) => s, .Err(e) => return .Err(e) }
+            if !pd.is_empty() { out.push_byte(32u8); out.push_str(pd) }
+            out.push_str("?>")
+        } else if base == BINXML_NORMAL_SUBST || base == BINXML_OPTIONAL_SUBST {
+            let sid = match br_u16(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+            if br_u8(mut r) is .Err(e) { return .Err(e) }
+            if sid >= values.len() {
+                if base == BINXML_NORMAL_SUBST { return .Err(ERR_INVALID_DATA) }
+            } else {
+                match values[sid] {
+                    .Null => {}
+                    .Text(s) => escape_bxml_text(s, mut out)
+                    .RawXml(s) => out.push_str(s)
+                }
+            }
+        } else {
+            return .Err(ERR_INVALID_DATA)
+        }
+    }
+    .Err(ERR_INVALID_DATA)
+}
+
+priv fn br_render_fragment(move data: Vec<u8>, has_dep_id: bool, values: [RenderedValue]) -> Result<str, u32> {
+    let r = BxmlReader { data: move data, pos: 0u64, has_dep_id }
+    let htok = match br_u8(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if htok != BINXML_FRAGMENT_HEADER { return .Err(ERR_INVALID_DATA) }
+    let maj = match br_u8(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if br_u8(mut r) is .Err(e) { return .Err(e) }
+    if br_u8(mut r) is .Err(e) { return .Err(e) }
+    if maj != 1u8 { return .Err(ERR_INVALID_DATA) }
+    let out = std.bytes.Bytes.new()
+    let saw_root = false
+    while true {
+        let tok = match br_u8(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let base = tok & (BINXML_MORE_DATA_FLAG ^ 0xFFu8)
+        if base == BINXML_EOF { break }
+        if base == BINXML_OPEN_START_ELEM {
+            if br_render_elem(mut r, tok, values, mut out, 0u32) is .Err(e) { return .Err(e) }
+            saw_root = true
+        } else { return .Err(ERR_INVALID_DATA) }
+    }
+    if !saw_root { return .Err(ERR_INVALID_DATA) }
+    .Ok((try out.to_str()).ok() ?? "")
+}
+
+// ---------------------------------------------------------------------------
+// EVTX file engine
+// ---------------------------------------------------------------------------
+
+priv fn evtx_write_at(handle: u64, offset: i64, data: [u8]) -> Result<(), u32> needs { DiagWmi2Host } {
+    let se = DiagWmi2Host.file_seek(handle, offset)
+    if se != ERR_SUCCESS { return .Err(se) }
+    match DiagWmi2Host.file_write(handle, data) {
+        .Ok(w) if w.to_u64() == data.len() => .Ok(())
+        .Ok(_) => .Err(ERR_WRITE_FAULT)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn evtx_read_at(handle: u64, offset: i64, len: u64) -> Result<Vec<u8>, u32> needs { DiagWmi2Host } {
+    let se = DiagWmi2Host.file_seek(handle, offset)
+    if se != ERR_SUCCESS { return .Err(se) }
+    match DiagWmi2Host.file_read(handle, low_u32(len)) {
+        .Ok(b) if b.len() == len => .Ok(move b)
+        .Ok(_) => .Err(ERR_EVENTLOG_FILE_CORRUPT)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn evtx_init_file_header(first_chunk: u64, last_chunk: u64, next_rec: u64, chunk_count: u16) -> Vec<u8> {
+    let hdr = Vec.zeroed_u8(EVTX_FILE_HEADER_SIZE)
+    let v = hdr.view_of_mut()
+    let magic: [u8; 8] = [69u8, 108u8, 102u8, 70u8, 105u8, 108u8, 101u8, 0u8] // ElfFile\0
+    for i in 0u64..8u64 { v[i] = magic[i] }
+    wr_u64_le(mut v, 8u64, first_chunk)
+    wr_u64_le(mut v, 16u64, last_chunk)
+    wr_u64_le(mut v, 24u64, next_rec)
+    wr_u32_le(mut v, 32u64, EVTX_HEADER_META_SIZE)
+    wr_u16_le(mut v, 36u64, EVTX_MINOR_VERSION)
+    wr_u16_le(mut v, 38u64, EVTX_MAJOR_VERSION)
+    wr_u16_le(mut v, 40u64, low_u16(EVTX_FILE_HEADER_SIZE))
+    wr_u16_le(mut v, 42u64, chunk_count)
+    let crc = ieee_crc32_range(v, 0u64, 120u64)
+    wr_u32_le(mut v, 124u64, crc)
+    move hdr
+}
+
+priv fn evtx_init_chunk() -> Vec<u8> {
+    let ch = Vec.zeroed_u8(EVTX_CHUNK_SIZE)
+    let v = ch.view_of_mut()
+    let magic: [u8; 8] = [69u8, 108u8, 102u8, 67u8, 104u8, 110u8, 107u8, 0u8] // ElfChnk\0
+    for i in 0u64..8u64 { v[i] = magic[i] }
+    wr_u64_le(mut v, 8u64, std.u64.MAX)
+    wr_u64_le(mut v, 16u64, std.u64.MAX)
+    wr_u64_le(mut v, 24u64, std.u64.MAX)
+    wr_u64_le(mut v, 32u64, std.u64.MAX)
+    wr_u32_le(mut v, 40u64, EVTX_HEADER_META_SIZE)
+    wr_u32_le(mut v, 48u64, low_u32(EVTX_CHUNK_DATA_OFFSET))
+    let hcrc = evtx_chunk_header_crc32(v)
+    wr_u32_le(mut v, 124u64, hcrc)
+    move ch
+}
+
+priv fn evtx_has_magic(buf: [u8], magic: [u8; 8]) -> bool {
+    if buf.len() < 8u64 { return false }
+    for i in 0u64..8u64 { if buf[i] != magic[i] { return false } }
+    true
+}
+
+priv fn evtx_open_or_create(path: str) -> Result<LocalLogfile, u32> needs { DiagWmi2Host } {
+    if path.is_empty() || path.starts_with("/") || path.starts_with("\\\\") || is_reserved_dos_device_path(path) {
+        return .Err(ERR_INVALID_PARAMETER)
+    }
+    let fmagic: [u8; 8] = [69u8, 108u8, 102u8, 70u8, 105u8, 108u8, 101u8, 0u8]
+    let cmagic: [u8; 8] = [69u8, 108u8, 102u8, 67u8, 104u8, 110u8, 107u8, 0u8]
+    match DiagWmi2Host.file_open(path, GENERIC_READ_WRITE, FILE_SHARE_READ, OPEN_EXISTING, 0u32) {
+        .Ok(fh) => {
+            if DiagWmi2Host.file_type(fh) != FILE_TYPE_DISK { let _ = DiagWmi2Host.file_close(fh); return .Err(ERR_INVALID_PARAMETER) }
+            let sz = match DiagWmi2Host.file_size(fh) { .Ok(s) => s, .Err(e) => { let _ = DiagWmi2Host.file_close(fh); return .Err(e) } }
+            if sz < EVTX_INITIAL_FILE_SIZE || ((sz - EVTX_FILE_HEADER_SIZE) % EVTX_CHUNK_SIZE) != 0u64 {
+                let _ = DiagWmi2Host.file_close(fh); return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+            }
+            let hdr = match evtx_read_at(fh, 0i64, EVTX_FILE_HEADER_SIZE) { .Ok(b) => move b, .Err(e) => { let _ = DiagWmi2Host.file_close(fh); return .Err(e) } }
+            let hv = hdr.view_of()
+            if !evtx_has_magic(hv, fmagic)
+                || rd_u32_le(hv, 32u64) != EVTX_HEADER_META_SIZE
+                || rd_u16_le(hv, 36u64) != EVTX_MINOR_VERSION
+                || rd_u16_le(hv, 38u64) != EVTX_MAJOR_VERSION
+                || rd_u16_le(hv, 40u64).to_u64() != EVTX_FILE_HEADER_SIZE
+                || rd_u16_le(hv, 42u64) == 0u16
+                || rd_u32_le(hv, 124u64) != ieee_crc32_range(hv, 0u64, 120u64)
+            {
+                let _ = DiagWmi2Host.file_close(fh); return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+            }
+            let last_chunk = rd_u64_le(hv, 16u64)
+            let next_rec = rd_u64_le(hv, 24u64)
+            let ccount = rd_u16_le(hv, 42u64)
+            let exp_chunks = (sz - EVTX_FILE_HEADER_SIZE) / EVTX_CHUNK_SIZE
+            if last_chunk >= exp_chunks || last_chunk + 1u64 != exp_chunks || ccount.to_u64() != exp_chunks || next_rec == 0u64 {
+                let _ = DiagWmi2Host.file_close(fh); return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+            }
+            let coff = (EVTX_FILE_HEADER_SIZE + last_chunk * EVTX_CHUNK_SIZE).cast_signed()
+            let ch = match evtx_read_at(fh, coff, EVTX_CHUNK_SIZE) { .Ok(b) => move b, .Err(e) => { let _ = DiagWmi2Host.file_close(fh); return .Err(e) } }
+            let cv = ch.view_of()
+            let free_off = rd_u32_le(cv, 48u64).to_u64()
+            if !evtx_has_magic(cv, cmagic)
+                || rd_u32_le(cv, 40u64) != EVTX_HEADER_META_SIZE
+                || free_off < EVTX_CHUNK_DATA_OFFSET
+                || free_off > EVTX_CHUNK_SIZE
+                || rd_u32_le(cv, 124u64) != evtx_chunk_header_crc32(cv)
+            {
+                let _ = DiagWmi2Host.file_close(fh); return .Err(ERR_EVENTLOG_FILE_CORRUPT)
+            }
+            return .Ok(LocalLogfile {
+                file_handle: fh, file_header: move hdr, active_chunk_index: last_chunk,
+                active_chunk: move ch, next_record_id: next_rec, chunk_count: ccount, free_space_offset: free_off
+            })
+        }
+        .Err(ERR_FILE_NOT_FOUND) => {}
+        .Err(e) => return .Err(e)
+    }
+    let fh = match DiagWmi2Host.file_open(path, GENERIC_READ_WRITE, FILE_SHARE_READ, OPEN_ALWAYS, 0u32) {
+        .Ok(h) => h, .Err(e) => return .Err(e)
+    }
+    let hdr = evtx_init_file_header(0u64, 0u64, 1u64, 1u16)
+    let ch = evtx_init_chunk()
+    if evtx_write_at(fh, 0i64, hdr.view_of()) is .Err(e) { let _ = DiagWmi2Host.file_close(fh); return .Err(e) }
+    if evtx_write_at(fh, EVTX_FILE_HEADER_SIZE.cast_signed(), ch.view_of()) is .Err(e) { let _ = DiagWmi2Host.file_close(fh); return .Err(e) }
+    let eof_e = DiagWmi2Host.file_set_eof(fh)
+    if eof_e != ERR_SUCCESS { let _ = DiagWmi2Host.file_close(fh); return .Err(eof_e) }
+    let _ = DiagWmi2Host.file_flush(fh)
+    .Ok(LocalLogfile {
+        file_handle: fh, file_header: move hdr, active_chunk_index: 0u64,
+        active_chunk: move ch, next_record_id: 1u64, chunk_count: 1u16, free_space_offset: EVTX_CHUNK_DATA_OFFSET
+    })
+}
+
+priv fn evtx_append_record(mut log: LocalLogfile, binxml: [u8]) -> Result<(), u32> needs { DiagWmi2Host } {
+    let .Some(s1) = checked_add64(24u64, binxml.len()) else { return .Err(ERR_INVALID_DATA) }
+    let .Some(rec_sz) = checked_add64(s1, 4u64) else { return .Err(ERR_INVALID_DATA) }
+    if rec_sz > EVTX_CHUNK_SIZE - EVTX_CHUNK_DATA_OFFSET || log.next_record_id == std.u64.MAX {
+        return .Err(ERR_INVALID_DATA)
+    }
+    if log.free_space_offset + rec_sz > EVTX_CHUNK_SIZE {
+        if log.chunk_count == 0xFFFFu16 { return .Err(ERR_WRITE_FAULT) }
+        log.active_chunk_index += 1u64
+        log.chunk_count += 1u16
+        log.active_chunk = evtx_init_chunk()
+        log.free_space_offset = EVTX_CHUNK_DATA_OFFSET
+    }
+    let roff = log.free_space_offset
+    let rid = log.next_record_id
+    let ts = DiagWmi2Host.now_filetime()
+    let rsz32 = low_u32(rec_sz)
+    let cv = log.active_chunk.view_of_mut()
+    cv[roff] = 0x2Au8; cv[roff + 1u64] = 0x2Au8; cv[roff + 2u64] = 0u8; cv[roff + 3u64] = 0u8
+    wr_u32_le(mut cv, roff + 4u64, rsz32)
+    wr_u64_le(mut cv, roff + 8u64, rid)
+    wr_u64_le(mut cv, roff + 16u64, ts)
+    for i in 0u64..binxml.len() { cv[roff + 24u64 + i] = binxml[i] }
+    wr_u32_le(mut cv, roff + 24u64 + binxml.len(), rsz32)
+    let new_free = roff + rec_sz
+    if roff == EVTX_CHUNK_DATA_OFFSET {
+        wr_u64_le(mut cv, 8u64, rid)
+        wr_u64_le(mut cv, 24u64, rid)
+    }
+    wr_u64_le(mut cv, 16u64, rid)
+    wr_u64_le(mut cv, 32u64, rid)
+    wr_u32_le(mut cv, 44u64, low_u32(roff))
+    wr_u32_le(mut cv, 48u64, low_u32(new_free))
+    let dcrc = ieee_crc32_range(cv, EVTX_CHUNK_DATA_OFFSET, new_free - EVTX_CHUNK_DATA_OFFSET)
+    wr_u32_le(mut cv, 52u64, dcrc)
+    let hcrc = evtx_chunk_header_crc32(cv)
+    wr_u32_le(mut cv, 124u64, hcrc)
+    log.free_space_offset = new_free
+    log.next_record_id = wrap_add64(rid, 1u64)
+    log.file_header = evtx_init_file_header(0u64, log.active_chunk_index, log.next_record_id, log.chunk_count)
+    let coff = (EVTX_FILE_HEADER_SIZE + log.active_chunk_index * EVTX_CHUNK_SIZE).cast_signed()
+    if evtx_write_at(log.file_handle, coff, log.active_chunk.view_of()) is .Err(e) { return .Err(e) }
+    if evtx_write_at(log.file_handle, 0i64, log.file_header.view_of()) is .Err(e) { return .Err(e) }
+    let fe = DiagWmi2Host.file_flush(log.file_handle)
+    if fe != ERR_SUCCESS { return .Err(fe) }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Exported Win64 APIs
+// ---------------------------------------------------------------------------
+
+priv fn evt_int_sysprep_cleanup(mut state: DiagWmi2State) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if evt_clear_log_str(mut state, 0u64, "System", .None, 0u32) == 0u32 {
+        let err = get_last_err()
+        set_last_err(err)
+        return err
+    }
+    let first_err = ERR_SUCCESS
+    let rest: [str; 3] = ["Application", "Security", "Setup"]
+    for i in 0u64..3u64 {
+        if evt_clear_log_str(mut state, 0u64, rest[i], .None, 0u32) == 0u32 && first_err == ERR_SUCCESS {
+            first_err = get_last_err()
+        }
+    }
+    set_last_err(first_err)
+    first_err
+}
+
+priv fn evt_int_create_binxml_from_custom_xml(
+    xml_len: u32,
+    custom_xml_ptr: u64,
+    arg_count: u32,
+    arg_types_ptr: u64,
+    buf_size: u32,
+    buf_ptr: u64,
+    used_ptr: u64,
+    tpl_id_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if used_ptr == 0u64 { return ERR_INVALID_PARAMETER }
+    if checked_write_u32(used_ptr, 0u32).is_err() { return ERR_NOACCESS }
+    if custom_xml_ptr == 0u64 || xml_len == 0u32 || xml_len.to_u64() > RET_MAX_XML_CHARS
+        || (arg_count > 0u32 && arg_types_ptr == 0u64) || (buf_size > 0u32 && buf_ptr == 0u64)
+    {
+        return ERR_INVALID_PARAMETER
+    }
+    let .Some(xml_bytes_len) = checked_mul64(xml_len.to_u64(), 2u64) else { return ERR_INVALID_PARAMETER }
+    let xml_raw = match checked_read_bytes(custom_xml_ptr, xml_bytes_len) { .Ok(b) => move b, .Err(e) => return e }
+    let ucount = xml_len.to_u64()
+    while ucount > 0u64 && rd_u16_le(xml_raw.view_of(), (ucount - 1u64) * 2u64) == 0u16 { ucount -= 1u64 }
+    if ucount == 0u64 { return ERR_INVALID_DATA }
+    for i in 0u64..ucount {
+        if rd_u16_le(xml_raw.view_of(), i * 2u64) == 0u16 { return ERR_INVALID_DATA }
+    }
+    let .Ok(xml_str) = (try port_bytes.decode_utf16_le(xml_raw.view_range(0u64, ucount * 2u64))) else {
+        return ERR_INVALID_DATA
+    }
+    let arg_vals: Vec<u32> = []
+    let arg_raw: Vec<u8> = []
+    if arg_count > 0u32 {
+        if arg_count.to_u64() > RET_MAX_ARG_COUNT { return ERR_INVALID_PARAMETER }
+        let .Some(ablen) = checked_mul64(arg_count.to_u64(), 4u64) else { return ERR_INVALID_PARAMETER }
+        let raw = match checked_read_bytes(arg_types_ptr, ablen) { .Ok(b) => move b, .Err(e) => return e }
+        for i in 0u64..arg_count.to_u64() { arg_vals.push(rd_u32_le(raw.view_of(), i * 4u64)) }
+        arg_raw = move raw
+    }
+    let encoded = match encode_xml_to_binxml(xml_str, true, arg_types_ptr != 0u64, arg_vals.view_of()) {
+        .Ok(b) => move b, .Err(e) => return e
+    }
+    if encoded.len() > 0xFFFF_FFFFu64 { return ERR_INVALID_DATA }
+    let needed = low_u32(encoded.len())
+    if checked_write_u32(used_ptr, needed).is_err() { return ERR_NOACCESS }
+    if buf_ptr == 0u64 || buf_size < needed { return ERR_INSUFFICIENT_BUFFER }
+    if tpl_id_ptr == 0u64 { return ERR_INVALID_PARAMETER }
+    if !DiagWmi2Host.is_accessible(buf_ptr, encoded.len(), true) || !DiagWmi2Host.is_accessible(tpl_id_ptr, 16u64, true) {
+        return ERR_NOACCESS
+    }
+    let hi = std.bytes.Bytes.with_capacity(8u64 + xml_raw.len() + arg_raw.len())
+    hi.push_str("MS-WEVT")
+    hi.push_byte(0u8)
+    hi.push_bytes(xml_raw.view_of())
+    hi.push_bytes(arg_raw.view_of())
+    let .Some(digest) = DiagWmi2Host.sha256(hi.view_of()) else { return ERR_NOT_SUPPORTED }
+    if digest.len() < 16u64 { return ERR_NOT_SUPPORTED }
+    let guid: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { guid[i] = digest[i] }
+    guid[7] = (guid[7] & 0x0Fu8) | 0x50u8
+    if checked_write_bytes(buf_ptr, encoded.view_of()).is_err() { return ERR_NOACCESS }
+    if checked_write_bytes(tpl_id_ptr, guid).is_err() { return ERR_NOACCESS }
+    ERR_SUCCESS
+}
+
+priv fn evt_int_render_resource_event_template(
+    tpl_ptr: u64,
+    tpl_size: u32,
+    vals_ptr: u64,
+    val_count: u32,
+    flags: u32,
+    buf_size: u32,
+    buf_ptr: u64,
+    used_ptr: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if tpl_ptr == 0u64 || flags != 0u32 || used_ptr == 0u64 || (val_count > 0u32 && vals_ptr == 0u64) || (buf_size > 0u32 && buf_ptr == 0u64) {
+        return ERR_INVALID_PARAMETER
+    }
+    if checked_write_u32(used_ptr, 0u32).is_err() { return ERR_NOACCESS }
+    if tpl_size == 0u32 || tpl_size.to_u64() > RET_MAX_BINXML_BYTES || val_count.to_u64() > RET_MAX_ARG_COUNT {
+        return ERR_INVALID_DATA
+    }
+    let tpl_bytes = match checked_read_bytes(tpl_ptr, tpl_size.to_u64()) { .Ok(b) => move b, .Err(e) => return e }
+    let decoded: Vec<RenderedValue> = Vec.with_capacity(val_count.to_u64())
+    if val_count > 0u32 {
+        let .Some(vlen) = checked_mul64(val_count.to_u64(), EVT_VARIANT_SIZE) else { return ERR_INVALID_PARAMETER }
+        let raw_vars = match checked_read_bytes(vals_ptr, vlen) { .Ok(b) => move b, .Err(e) => return e }
+        let rv = raw_vars.view_of()
+        for i in 0u64..val_count.to_u64() {
+            let o = i * EVT_VARIANT_SIZE
+            match decode_evt_variant_checked(rd_u64_le(rv, o), rd_u32_le(rv, o + 8u64), rd_u32_le(rv, o + 12u64)) {
+                .Ok(dv) => decoded.push(move dv)
+                .Err(e) => return e
+            }
+        }
+    }
+    let rendered = match br_render_fragment(move tpl_bytes, true, decoded.view_of()) { .Ok(s) => s, .Err(e) => return e }
+    let raw = win32_rt_base.utf8_to_utf16le_z(rendered)
+    if raw.len() > 0xFFFF_FFFFu64 { return ERR_INVALID_DATA }
+    let needed_bytes = low_u32(raw.len())
+    if checked_write_u32(used_ptr, needed_bytes).is_err() { return ERR_NOACCESS }
+    let cap_bytes = buf_size.to_u64() * 2u64
+    if buf_ptr == 0u64 || cap_bytes < raw.len() { return ERR_INSUFFICIENT_BUFFER }
+    if checked_write_bytes(buf_ptr, raw.view_of()).is_err() { return ERR_NOACCESS }
+    ERR_SUCCESS
+}
+
+priv fn evt_int_create_local_logfile(mut state: DiagWmi2State, path_ptr: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if path_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
+    let path = match read_guest_wstr_strict(path_ptr, 32_768u64) { .Ok(s) => s, .Err(e) => { set_last_err(e); return 0u64 } }
+    let log = match evtx_open_or_create(path) { .Ok(l) => move l, .Err(e) => { set_last_err(e); return 0u64 } }
+    let id = evt_alloc_id(mut state.evt)
+    state.evt.local_logs.insert(id, move log)
+    set_last_err(ERR_SUCCESS)
+    id.to_u64()
+}
+
+priv fn evt_int_write_xml_event_to_local_logfile(mut state: DiagWmi2State, h_log: u64, xml_ptr: u64, flags: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    if h_log == 0u64 || xml_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return ERR_INVALID_PARAMETER }
+    let xml = match read_guest_wstr_data(xml_ptr) { .Ok(s) => s, .Err(e) => { set_last_err(e); return e } }
+    if xml.is_empty() { set_last_err(ERR_INVALID_DATA); return ERR_INVALID_DATA }
+    let .Some(id) = evt_decode_handle(h_log) else { set_last_err(ERR_INVALID_HANDLE); return ERR_INVALID_HANDLE }
+    if !state.evt.local_logs.contains(id) { set_last_err(ERR_INVALID_HANDLE); return ERR_INVALID_HANDLE }
+    let empty_types: [u32; 0] = []
+    let binxml = match encode_xml_to_binxml(xml, false, false, empty_types) {
+        .Ok(b) => move b, .Err(e) => { set_last_err(e); return e }
+    }
+    let .Some(log) = state.evt.local_logs.remove(id) else { set_last_err(ERR_INVALID_HANDLE); return ERR_INVALID_HANDLE }
+    let res = evtx_append_record(mut log, binxml.view_of())
+    state.evt.local_logs.insert(id, move log)
+    match res {
+        .Ok(()) => { set_last_err(ERR_SUCCESS); ERR_SUCCESS }
+        .Err(e) => { set_last_err(e); e }
+    }
+}

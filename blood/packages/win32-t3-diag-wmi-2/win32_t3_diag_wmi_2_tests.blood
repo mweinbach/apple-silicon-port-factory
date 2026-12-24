@@ -1,0 +1,1389 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{faultrep,wdscore,wevtapi,wmiutils}.rs,
+// faultrep/{local460,queue271}.rs, and wevtapi/{archive,classic,evt137,format,
+// query,retail51}.rs unit contracts (Wave W5 slot 0xB1).
+// Copyright (C) 2026 Port Factory contributors; upstream Wine 11.23 / 12.0-rc2
+// test specifications (LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Unit and mock-host parity tests for `win32_t3_diag_wmi_2` (slot `0xB1`).
+namespace win32_t3_diag_wmi_2
+
+priv const TEST_BUF_SIZE: u64 = 512u64 * 1024u64
+priv const TEST_MOCK_HEAP_OFF: u64 = 384u64 * 1024u64
+
+priv struct MockRegVal {
+    ty: u32
+    data: Vec<u8>
+}
+
+priv struct MockOpenFile {
+    path_key: str
+    pos: u64
+    flushed: bool
+}
+
+priv struct MockState {
+    bump_ptr: u64
+    bump_end: u64
+    pid: u32
+    tid: u32
+    now_ft: u64
+    locale: u32
+    desktop_hwnd: u64
+    valid_hwnd: u64
+    valid_hwnd_pid: u32
+    valid_hwnd_tid: u32
+    image_path: str
+    win_dir: str
+    all_users_dir: str
+    enable_host_heap: bool
+    enable_sha256: bool
+    host_frees: u32
+    fail_dump_write: bool
+    fail_publish: bool
+    wer_hang_disabled: bool
+    next_hkey: u64
+    next_hfile: u64
+    next_tok: u64
+    reg_exists: Set<str>
+    reg_keys: Map<u64, str>
+    reg_canon: Map<str, str>
+    reg_vals: Map<str, MockRegVal>
+    files: Map<str, Vec<u8>>
+    open_files: Map<u64, MockOpenFile>
+    closed_file_count: u32
+    flushed_file_count: u32
+    dirs: Set<str>
+    log_lines: Vec<str>
+    evict_to_return: Vec<str>
+    evicted_dumps: Vec<str>
+    committed_slots: u32
+    rolled_back_slots: u32
+    aborted_dumps: u32
+    last_queue_entry_name: str
+    last_queue_entry_data: Vec<u8>
+    last_queue_rank_mode: u32
+    last_run_name: str
+    last_wer_dir: str
+    last_wer_bytes: Vec<u8>
+    etw_writes: u32
+    etw_last_desc: Vec<u8>
+    etw_last_lens: Vec<u32>
+    sha256_calls: u32
+    sha256_last_len: u64
+    sha256_last_prefix_ok: bool
+    datafile_msgs: Map<str, str>
+}
+
+priv fn mock_state_new(buf: u64) -> MockState {
+    let dirs: Set<str> = Set.new()
+    dirs.insert("c:\\programdata")
+    dirs.insert("c:\\windows")
+    let reg_exists: Set<str> = Set.new()
+    reg_exists.insert("")
+    MockState {
+        bump_ptr: buf + TEST_MOCK_HEAP_OFF
+        bump_end: buf + TEST_BUF_SIZE - 16384u64
+        pid: 4242u32
+        tid: 101u32
+        now_ft: 133_500_000_000_000_000u64
+        locale: 0x0409u32
+        desktop_hwnd: 0x10010u64
+        valid_hwnd: 0x20020u64
+        valid_hwnd_pid: 4242u32
+        valid_hwnd_tid: 101u32
+        image_path: "C:\\App\\Sample.exe"
+        win_dir: "C:\\Windows"
+        all_users_dir: "C:\\ProgramData"
+        enable_host_heap: false
+        enable_sha256: false
+        host_frees: 0u32
+        fail_dump_write: false
+        fail_publish: false
+        wer_hang_disabled: false
+        next_hkey: 0x100u64
+        next_hfile: 0x1000u64
+        next_tok: 0x10u64
+        reg_exists: move reg_exists
+        reg_keys: Map.new()
+        reg_canon: Map.new()
+        reg_vals: Map.new()
+        files: Map.new()
+        open_files: Map.new()
+        closed_file_count: 0u32
+        flushed_file_count: 0u32
+        dirs: move dirs
+        log_lines: []
+        evict_to_return: []
+        evicted_dumps: []
+        committed_slots: 0u32
+        rolled_back_slots: 0u32
+        aborted_dumps: 0u32
+        last_queue_entry_name: ""
+        last_queue_entry_data: []
+        last_queue_rank_mode: 99u32
+        last_run_name: ""
+        last_wer_dir: ""
+        last_wer_bytes: []
+        etw_writes: 0u32
+        etw_last_desc: []
+        etw_last_lens: []
+        sha256_calls: 0u32
+        sha256_last_len: 0u64
+        sha256_last_prefix_ok: false
+        datafile_msgs: Map.new()
+    }
+}
+
+priv fn mk_bump(mut s: MockState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let sz = if bytes == 0u64 { 8u64 } else { ((bytes + 7u64) / 8u64) * 8u64 }
+    if s.bump_ptr == 0u64 || s.bump_ptr + sz > s.bump_end { return 0u64 }
+    let p = s.bump_ptr
+    s.bump_ptr += sz
+    guest_zero(p, sz)
+    p
+}
+
+priv fn mk_reg_ensure_parents(mut s: MockState, key_low: str) {
+    s.reg_exists.insert(key_low.clone())
+    for i in 0u64..key_low.len() {
+        if key_low.byte(i) == 92u8 && i > 0u64 {
+            s.reg_exists.insert(key_low[0u64..i].clone())
+        }
+    }
+}
+
+priv fn mk_reg_put_dword(mut s: MockState, subkey: str, val_name: str, v: u32) {
+    let kl = to_ascii_lower(subkey)
+    mk_reg_ensure_parents(mut s, kl)
+    let b = Vec.zeroed_u8(4u64)
+    wr_u32_le(mut b.view_of_mut(), 0u64, v)
+    let vk = "$kl|${to_ascii_lower(val_name)}"
+    s.reg_vals.insert(vk, MockRegVal { ty: REG_DWORD, data: move b })
+}
+
+priv fn mk_reg_put_sz(mut s: MockState, subkey: str, val_name: str, ty: u32, text: str) {
+    let kl = to_ascii_lower(subkey)
+    mk_reg_ensure_parents(mut s, kl)
+    let data = win32_rt_base.utf8_to_utf16le_z(text)
+    let vk = "$kl|${to_ascii_lower(val_name)}"
+    s.reg_vals.insert(vk, MockRegVal { ty, data: move data })
+}
+
+priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv fn mock_open_file_inner(
+    mut s: MockState,
+    win_path: str,
+    disposition: u32,
+) -> Result<u64, u32> {
+    let pk = to_ascii_lower(win_path)
+    let exists = s.files.contains(pk)
+    if disposition == CREATE_NEW && exists { return .Err(ERR_FILE_EXISTS) }
+    if disposition == OPEN_EXISTING && !exists { return .Err(ERR_FILE_NOT_FOUND) }
+    if disposition == CREATE_NEW || disposition == CREATE_ALWAYS || (disposition == OPEN_ALWAYS && !exists) {
+        s.files.insert(pk.clone(), [])
+    }
+    let h = s.next_hfile
+    s.next_hfile += 1u64
+    s.open_files.insert(h, MockOpenFile { path_key: pk, pos: 0u64, flushed: false })
+    .Ok(h)
+}
+
+priv fn mock_write_file_inner(mut s: MockState, h: u64, data: [u8]) -> Result<u32, u32> {
+    let .Some(of) = s.open_files.remove(h) else { return .Err(ERR_INVALID_HANDLE) }
+    let buf = s.files.remove(of.path_key) ?? []
+    let end = of.pos + data.len()
+    while buf.len() < end { buf.push(0u8) }
+    for i in 0u64..data.len() { buf[of.pos + i] = data[i] }
+    s.files.insert(of.path_key.clone(), move buf)
+    s.open_files.insert(h, MockOpenFile { path_key: of.path_key, pos: end, flushed: false })
+    .Ok(low_u32(data.len()))
+}
+
+priv fn mock_read_file_inner(mut s: MockState, h: u64, max_bytes: u32) -> Result<Vec<u8>, u32> {
+    let .Some(of) = s.open_files.remove(h) else { return .Err(ERR_INVALID_HANDLE) }
+    let out: Vec<u8> = []
+    let npos = of.pos
+    if s.files.get_view(of.path_key) is .Some(buf) {
+        if of.pos < buf.len() {
+            let take = min_u64(max_bytes.to_u64(), buf.len() - of.pos)
+            for i in 0u64..take { out.push(buf[of.pos + i]) }
+            npos += take
+        }
+    }
+    s.open_files.insert(h, MockOpenFile { path_key: of.path_key, pos: npos, flushed: of.flushed })
+    .Ok(move out)
+}
+
+priv layer MockDiagHost(
+    move st: std.sync.Shared<std.sync.Mutex<MockState>>,
+): DiagWmi2Host needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move st)
+
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+        checked_add64(addr, len).is_some()
+    }
+    fn current_process_id() -> u32 { std.sync.Shared.with_mutex(st) { mut s => s.pid } }
+    fn current_thread_id() -> u32 { std.sync.Shared.with_mutex(st) { mut s => s.tid } }
+    fn is_live_guest_thread(tid: u32) -> bool { std.sync.Shared.with_mutex(st) { mut s => tid == s.tid } }
+    fn now_filetime() -> u64 { std.sync.Shared.with_mutex(st) { mut s => s.now_ft } }
+    fn get_thread_locale() -> u32 { std.sync.Shared.with_mutex(st) { mut s => s.locale } }
+    fn computer_name() -> Option<str> { .Some("TESTHOST") }
+    fn expand_env_strings(raw: str) -> Option<str> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let r = raw.replace("%ALLUSERSPROFILE%", s.all_users_dir)
+            let r2 = r.replace("%SystemRoot%", s.win_dir)
+            .Some(r2)
+        }
+    }
+    fn system_windows_dir() -> Option<str> { std.sync.Shared.with_mutex(st) { mut s => .Some(s.win_dir.clone()) } }
+    fn query_process_image_name() -> Option<str> { std.sync.Shared.with_mutex(st) { mut s => .Some(s.image_path.clone()) } }
+
+    fn heap_alloc(bytes: u64, _zero: bool) -> HostPtrResult {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if !s.enable_host_heap { HostPtrResult.Unavailable } else { HostPtrResult.Handled(mk_bump(mut s, bytes)) }
+        }
+    }
+    fn heap_free(_ptr: u64) -> bool {
+        std.sync.Shared.with_mutex(st) { mut s => s.host_frees += 1u32; true }
+    }
+    fn sys_alloc_string(text: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let raw = win32_rt_base.utf8_to_utf16le_z(text)
+            let p = mk_bump(mut s, 4u64 + raw.len())
+            if p == 0u64 {
+                0u64
+            } else {
+                guest_wr_u32(p, low_u32(raw.len() - 2u64))
+                let _ = guest_write_bytes_raw(p + 4u64, raw.view_of())
+                p + 4u64
+            }
+        }
+    }
+
+    fn reg_open_hklm(subkey: str, _access: u32) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let kl = to_ascii_lower(subkey)
+            if !s.reg_exists.contains(kl) {
+                Result.Err(ERR_FILE_NOT_FOUND)
+            } else {
+                let h = s.next_hkey
+                s.next_hkey += 1u64
+                s.reg_keys.insert(h, kl)
+                Result.Ok(h)
+            }
+        }
+    }
+    fn reg_create_hklm(subkey: str, _access: u32) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let kl = to_ascii_lower(subkey)
+            mk_reg_ensure_parents(mut s, kl)
+            let h = s.next_hkey
+            s.next_hkey += 1u64
+            s.reg_keys.insert(h, kl)
+            Result.Ok(h)
+        }
+    }
+    fn reg_open_subkey(parent: u64, subkey: str, _access: u32) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let p_opt = s.reg_keys.lookup(parent)
+            if p_opt is .Some(base) {
+                let full = if base.is_empty() { to_ascii_lower(subkey) } else { "$base\\${to_ascii_lower(subkey)}" }
+                if !s.reg_exists.contains(full) {
+                    Result.Err(ERR_FILE_NOT_FOUND)
+                } else {
+                    let h = s.next_hkey
+                    s.next_hkey += 1u64
+                    s.reg_keys.insert(h, full)
+                    Result.Ok(h)
+                }
+            } else {
+                Result.Err(ERR_INVALID_HANDLE)
+            }
+        }
+    }
+    fn reg_close(hkey: u64) {
+        std.sync.Shared.with_mutex(st) { mut s => let _ = s.reg_keys.remove(hkey) }
+    }
+    fn reg_query_value(hkey: u64, name: Option<str>) -> Result<(u32, Vec<u8>), u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.reg_keys.lookup(hkey) is .Some(base) {
+                let vn = match name { .Some(n) => to_ascii_lower(n), .None => "" }
+                let vk = "$base|$vn"
+                if s.reg_vals.get_view(vk) is .Some(rv) {
+                    Result.Ok((rv.ty, rv.data.clone()))
+                } else {
+                    Result.Err(ERR_FILE_NOT_FOUND)
+                }
+            } else {
+                Result.Err(ERR_INVALID_HANDLE)
+            }
+        }
+    }
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.reg_keys.lookup(hkey) is .Some(base) {
+                let vk = "$base|${to_ascii_lower(name)}"
+                s.reg_vals.insert(vk, MockRegVal { ty: reg_type, data: copy_slice(data, 0u64, data.len()) })
+                ERR_SUCCESS
+            } else {
+                ERR_INVALID_HANDLE
+            }
+        }
+    }
+    fn reg_enum_subkey(hkey: u64, index: u32) -> Result<Option<str>, u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.reg_keys.lookup(hkey) is .Some(base) {
+                let pref = "$base\\"
+                let children: Vec<str> = []
+                for k in s.reg_exists.items_view() {
+                    if k.starts_with(pref) {
+                        let rest = k[pref.len()..k.len()].clone()
+                        if !rest.is_empty() && !rest.contains("\\") {
+                            let label = s.reg_canon.lookup(k) ?? rest
+                            children.push(label)
+                        }
+                    }
+                }
+                children.sort_by { a, b => cmp_str_bytes(a, b) }
+                if index.to_u64() < children.len() {
+                    Result.Ok(.Some(children[index.to_u64()].clone()))
+                } else {
+                    Result.Err(ERR_NO_MORE_ITEMS)
+                }
+            } else {
+                Result.Err(ERR_INVALID_HANDLE)
+            }
+        }
+    }
+    fn reg_key_path(hkey: u64) -> Option<str> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.reg_keys.lookup(hkey) is .Some(base) {
+                let label = s.reg_canon.lookup(base) ?? base
+                .Some("HKLM\\$label")
+            } else {
+                .None
+            }
+        }
+    }
+    fn reg_publish_queue_entry(
+        _queue_key: u64,
+        entry_name: str,
+        _entry_type: u32,
+        entry_data: [u8],
+        _run_key: u64,
+        run_name: str,
+        _run_type: u32,
+        _run_data: [u8],
+        _limit: u32,
+        rank_mode: u32,
+    ) -> Result<Vec<str>, u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.fail_publish {
+                Result.Err(ERR_WRITE_FAULT)
+            } else {
+                s.last_queue_entry_name = entry_name.clone()
+                s.last_queue_entry_data = copy_slice(entry_data, 0u64, entry_data.len())
+                s.last_queue_rank_mode = rank_mode
+                s.last_run_name = run_name.clone()
+                let ev = s.evict_to_return.clone()
+                s.evict_to_return = []
+                Result.Ok(move ev)
+            }
+        }
+    }
+
+    fn file_open(win_path: str, _access: u32, _share: u32, disposition: u32, _attrs: u32) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(st) { mut s => mock_open_file_inner(mut s, win_path, disposition) }
+    }
+    fn file_read(handle: u64, max_bytes: u32) -> Result<Vec<u8>, u32> {
+        std.sync.Shared.with_mutex(st) { mut s => mock_read_file_inner(mut s, handle, max_bytes) }
+    }
+    fn file_write(handle: u64, data: [u8]) -> Result<u32, u32> {
+        std.sync.Shared.with_mutex(st) { mut s => mock_write_file_inner(mut s, handle, data) }
+    }
+    fn file_seek(handle: u64, offset: i64) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if offset < 0i64 {
+                ERR_INVALID_PARAMETER
+            } else if s.open_files.remove(handle) is .Some(of) {
+                s.open_files.insert(handle, MockOpenFile { path_key: of.path_key, pos: offset.cast_unsigned(), flushed: of.flushed })
+                ERR_SUCCESS
+            } else {
+                ERR_INVALID_HANDLE
+            }
+        }
+    }
+    fn file_set_eof(handle: u64) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.open_files.get_view(handle) is .Some(of) {
+                let pk = of.path_key.clone()
+                let pos = of.pos
+                let buf = s.files.remove(pk) ?? []
+                let out = copy_slice(buf.view_of(), 0u64, pos)
+                while out.len() < pos { out.push(0u8) }
+                s.files.insert(pk, move out)
+                ERR_SUCCESS
+            } else {
+                ERR_INVALID_HANDLE
+            }
+        }
+    }
+    fn file_flush(handle: u64) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.open_files.remove(handle) is .Some(of) {
+                s.open_files.insert(handle, MockOpenFile { path_key: of.path_key, pos: of.pos, flushed: true })
+                s.flushed_file_count += 1u32
+                ERR_SUCCESS
+            } else {
+                ERR_INVALID_HANDLE
+            }
+        }
+    }
+    fn file_size(handle: u64) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.open_files.get_view(handle) is .Some(of) {
+                let len = match s.files.get_view(of.path_key) { .Some(b) => b.len(), .None => 0u64 }
+                Result.Ok(len)
+            } else {
+                Result.Err(ERR_INVALID_HANDLE)
+            }
+        }
+    }
+    fn file_type(handle: u64) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s => if s.open_files.contains(handle) { FILE_TYPE_DISK } else { 0u32 } }
+    }
+    fn file_close(handle: u64) -> bool {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let ok = s.open_files.remove(handle).is_some()
+            if ok { s.closed_file_count += 1u32 }
+            ok
+        }
+    }
+    fn file_delete(win_path: str) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let pk = to_ascii_lower(win_path)
+            if s.files.remove(pk).is_some() { ERR_SUCCESS } else { ERR_FILE_NOT_FOUND }
+        }
+    }
+    fn file_attributes(win_path: str) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let pk = to_ascii_lower(win_path)
+            if s.dirs.contains(pk) {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else if s.files.contains(pk) {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                INVALID_FILE_ATTRIBUTES
+            }
+        }
+    }
+    fn file_exists(win_path: str) -> bool {
+        std.sync.Shared.with_mutex(st) { mut s => s.files.contains(to_ascii_lower(win_path)) }
+    }
+    fn dir_create(win_path: str) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let pk = to_ascii_lower(win_path)
+            if s.dirs.contains(pk) {
+                ERR_ALREADY_EXISTS
+            } else {
+                s.dirs.insert(pk)
+                ERR_SUCCESS
+            }
+        }
+    }
+    fn dir_remove(win_path: str) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let _ = s.dirs.remove(to_ascii_lower(win_path))
+            ERR_SUCCESS
+        }
+    }
+    fn append_log_line(_win_path: str, line: str) {
+        std.sync.Shared.with_mutex(st) { mut s => s.log_lines.push(line.clone()) }
+    }
+
+    fn faultrep_verify_user_dumps_dir(_win_dir: str) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let t = s.next_tok
+            s.next_tok += 1u64
+            Result.Ok(t)
+        }
+    }
+    fn faultrep_close_dir_token(_dir_token: u64) {}
+    fn faultrep_create_pinned_dump(_dir_token: u64, leaf: str) -> Result<(u64, u64, str), u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let dt = s.next_tok
+            s.next_tok += 1u64
+            let full = "${s.win_dir}\\PCHealth\\ErrorRep\\UserDumps\\$leaf"
+            match mock_open_file_inner(mut s, full, CREATE_ALWAYS) {
+                .Ok(fh) => Result.Ok((fh, dt, full))
+                .Err(e) => Result.Err(e)
+            }
+        }
+    }
+    fn faultrep_verify_and_pin_dump(_dir_token: u64, _dump_token: u64) -> Result<u64, u32> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let t = s.next_tok
+            s.next_tok += 1u64
+            Result.Ok(t)
+        }
+    }
+    fn faultrep_abort_pinned_dump(_dir_token: u64, _dump_token: u64) {
+        std.sync.Shared.with_mutex(st) { mut s => s.aborted_dumps += 1u32 }
+    }
+    fn faultrep_commit_slot(_slot_token: u64) {
+        std.sync.Shared.with_mutex(st) { mut s => s.committed_slots += 1u32 }
+    }
+    fn faultrep_rollback_slot(_slot_token: u64) {
+        std.sync.Shared.with_mutex(st) { mut s => s.rolled_back_slots += 1u32 }
+    }
+    fn faultrep_evict_owned_dump(_dir_token: u64, win_path: str) {
+        std.sync.Shared.with_mutex(st) { mut s => s.evicted_dumps.push(win_path.clone()) }
+    }
+
+    fn minidump_write_current(_pid: u32, h_file: u64) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.fail_dump_write {
+                ERR_WRITE_FAULT
+            } else {
+                let hdr: [u8; 4] = [77u8, 68u8, 77u8, 80u8]
+                let _ = mock_write_file_inner(mut s, h_file, hdr)
+                ERR_SUCCESS
+            }
+        }
+    }
+    fn write_fault_snapshot(h_file: u64, _tid: u32, _has_er: bool, _er: [u8], _has_ctx: bool, _ctx: [u8]) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.fail_dump_write {
+                ERR_WRITE_FAULT
+            } else {
+                let hdr: [u8; 4] = [77u8, 68u8, 77u8, 80u8]
+                let _ = mock_write_file_inner(mut s, h_file, hdr)
+                ERR_SUCCESS
+            }
+        }
+    }
+    fn capture_guest_context() -> Option<Vec<u8>> { .Some(Vec.zeroed_u8(CONTEXT_SIZE)) }
+    fn loader_main_module() -> LoaderMainModule {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            LoaderMainModule.Loaded { base: s.bump_end + 4096u64, size: 4096u64, path: s.image_path.clone() }
+        }
+    }
+    fn loader_module_from_addr(_addr: u64) -> Option<LoadedModuleInfo> { .None }
+    fn is_guest_stack_or_vm(addr: u64, _tid: u32) -> bool { addr >= 0x1_0000u64 }
+    fn is_guest_code_addr(addr: u64) -> bool { addr >= 0x1_0000u64 }
+    fn is_live_host_or_heap_addr(_addr: u64, _tid: u32) -> bool { false }
+    fn get_desktop_window() -> u64 { std.sync.Shared.with_mutex(st) { mut s => s.desktop_hwnd } }
+    fn get_window_thread_process_id(hwnd: u64) -> (u32, u32) {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if hwnd == s.valid_hwnd { (s.valid_hwnd_tid, s.valid_hwnd_pid) } else { (0u32, 0u32) }
+        }
+    }
+    fn wer_is_hang_disabled(_ev: str, _app: str, _p: str, _hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(st) { mut s => s.wer_hang_disabled }
+    }
+    fn wer_publish_machine_report(report_dir: str, report_wer_bytes: [u8]) -> bool {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.last_wer_dir = report_dir.clone()
+            s.last_wer_bytes = copy_slice(report_wer_bytes, 0u64, report_wer_bytes.len())
+            true
+        }
+    }
+    fn load_datafile_message(p: str, msg_id: u32, _lang: u16) -> Option<str> {
+        std.sync.Shared.with_mutex(st) { mut s => s.datafile_msgs.lookup("${to_ascii_lower(p)}#$msg_id") }
+    }
+    fn etw_event_write_transfer(_rh: u64, desc: [u8], _payload: [u8], lens: [u32]) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.etw_writes += 1u32
+            s.etw_last_desc = copy_slice(desc, 0u64, desc.len())
+            let lv: Vec<u32> = Vec.with_capacity(lens.len())
+            for i in 0u64..lens.len() { lv.push(lens[i]) }
+            s.etw_last_lens = move lv
+            ERR_SUCCESS
+        }
+    }
+    fn sha256(data: [u8]) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.sha256_calls += 1u32
+            s.sha256_last_len = data.len()
+            s.sha256_last_prefix_ok = data.len() >= 8u64
+                && data[0] == 77u8 && data[1] == 83u8 && data[2] == 45u8 && data[3] == 87u8
+                && data[4] == 69u8 && data[5] == 86u8 && data[6] == 84u8 && data[7] == 0u8
+            if !s.enable_sha256 {
+                Option.None
+            } else {
+                // Deterministic 32-byte test digest (mock only; host uses CommonCrypto).
+                let out = Vec.zeroed_u8(32u64)
+                let h = fnv1a_step(0xCBF2_9CE4_8422_2325u64, data)
+                for i in 0u64..4u64 {
+                    wr_u64_le(mut out.view_of_mut(), i * 8u64, h ^ wrap_mul64(i, 0x9E37_79B9_7F4A_7C15u64))
+                }
+                Option.Some(move out)
+            }
+        }
+    }
+}
+
+priv fn t_alloc_buf() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Ok(p) = (try port_guest_mem.vm_alloc(0u64, TEST_BUF_SIZE, port_guest_mem.PROT_RW, false)) else {
+        assert false
+        return 0u64
+    }
+    p
+}
+
+priv fn t_free_buf(p: u64) needs { port_guest_mem.GuestMemSys } {
+    if p != 0u64 { let _ = (try port_guest_mem.vm_free(p, TEST_BUF_SIZE)).is_ok() }
+}
+
+priv fn t_wstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(text)
+    let _ = guest_write_bytes_raw(addr, raw.view_of())
+}
+
+priv fn t_cstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(text)
+    let _ = guest_write_bytes_raw(addr, raw.view_of())
+    guest_wr_u8(addr + raw.len(), 0u8)
+}
+
+priv fn t_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, g.data1)
+    guest_wr_u16(addr + 4u64, g.data2)
+    guest_wr_u16(addr + 6u64, g.data3)
+    for i in 0u64..8u64 { guest_wr_u8(addr + 8u64 + i, g.data4[i]) }
+}
+
+priv fn t_call(mut st: DiagWmi2State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let .Some(va) = export_va(dll, name) else { assert false; return 0u64 }
+    let .Some(r) = dispatch_va_with_host(mut st, va, a) else { assert false; return 0u64 }
+    r
+}
+
+priv fn t_call_unavail(mut st: DiagWmi2State, dll: str, name: str, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys
+} {
+    let .Some(va) = export_va(dll, name) else { assert false; return 0u64 }
+    let .Some(r) = dispatch_va(mut st, va, a) else { assert false; return 0u64 }
+    r
+}
+
+priv fn t_com(mut st: DiagWmi2State, obj: u64, slot: u64, a: Win64Args) -> u64 needs {
+    port_guest_mem.GuestMemSys, DiagWmi2Host
+} {
+    let vt = guest_rd_u64(obj) ?? 0u64
+    let fva = guest_rd_u64(vt + slot * 8u64) ?? 0u64
+    let .Some(r) = dispatch_va_with_host(mut st, fva, a) else { assert false; return 0u64 }
+    r
+}
+
+priv fn t_a0() -> Win64Args { Win64Args.default() }
+priv fn t_a1(a0: u64) -> Win64Args { Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64) }
+priv fn t_a3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
+priv fn t_a4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
+
+priv fn t_as(sp: u64, a0: u64, a1: u64, a2: u64, a3: u64, extra: [u64]) -> Win64Args needs {
+    port_guest_mem.GuestMemSys
+} {
+    for i in 0u64..extra.len() { guest_wr_u64(sp + i * 8u64, extra[i]) }
+    Win64Args.from_regs(a0, a1, a2, a3, sp)
+}
+
+priv fn t_new_state() -> Option<DiagWmi2State> needs { port_guest_mem.GuestMemSys } {
+    (try DiagWmi2State.new()).ok()
+}
+
+priv fn t_hr(v: u64) -> i32 { low_u32(v).cast_signed() }
+
+test "registry band contract data exports and concrete preservation" {
+    assert ABI_VERSION == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_B100_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_BAND_END == 0xFFFF_4000_B200_0000u64
+    assert EXPORT_COUNT == 150u64
+    assert DATA_EXPORT_COUNT == 2u64
+    assert FORWARD_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 150u64 * 16u64
+    assert NEW_BUILTIN_DLL_NAMES.len() == 4u64
+    assert forward_exports().is_empty()
+    assert export_name_by_id(0u32) == .Some("AddERExcludedApplicationA")
+    assert export_dll_by_id(6u32) == .Some("faultrep.dll")
+    assert export_name_by_id(7u32) == .Some("ConstructPartialMsgIfA")
+    assert export_name_by_id(102u32) == .Some("EvtArchiveExportedLog")
+    assert export_name_by_id(146u32) == .Some("DllCanUnloadNow")
+    assert export_name_by_id(149u32) == .Some("DllUnregisterServer")
+    assert export_name_by_id(150u32).is_none()
+    for i in 0u64..EXPORT_COUNT {
+        let id = low_u32(i)
+        assert ordinal_for_id(id).is_none()
+        assert !export_uses_xmm(id)
+        let .Some(va) = export_va_by_id(id) else { assert false; return }
+        assert export_id_from_va(va) == .Some(id)
+    }
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert is_dispatch_va(COM_VTABLE_BASE)
+    assert !is_dispatch_va(COM_VTABLE_BASE + 5u64 * 16u64)
+    assert decode_vtable_va(COM_VTABLE_BASE + (1u64 * 64u64 + 28u64) * 16u64).is_some()
+    assert decode_vtable_va(COM_VTABLE_BASE + (1u64 * 64u64 + 29u64) * 16u64).is_none()
+
+    let reg = win32_abi_core.DllRegistry.new()
+    let s1 = register_exports(mut reg)
+    assert s1.fn_added == 150u64 && s1.skipped_existing == 0u64 && s1.ord_added == 0u64 && s1.fwd_added == 0u64
+    let s2 = register_exports(mut reg)
+    assert s2.fn_added == 0u64 && s2.skipped_existing == 150u64
+    assert (try reg.resolve_name("FAULTREP.DLL", "ReportFault")) == .Ok(.FnPtr(export_va("faultrep.dll", "ReportFault") ?? 0u64))
+
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase)
+    assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) == .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let .Some(st) = t_new_state() else { assert false; return }
+        defer st.destroy()
+        let des = data_exports(st)
+        assert des.len() == 2u64
+        assert des[0].dll == "wdscore.dll" && des[0].name == "g_Kernel32" && des[0].size == 8u64
+        assert des[1].dll == "wdscore.dll" && des[1].name == "g_bEnableDiagnosticMode" && des[1].size == 4u64
+        assert st.diag_mode_va() != 0u64 && st.kernel32_global_va() != 0u64
+        assert st.data_page_va != st.vtbl_page_va
+        assert (guest_rd_u64(st.kernel32_global_va()) ?? 1u64) == 0u64
+        st.set_kernel32_handle(0x7700_0000u64)
+        assert (guest_rd_u64(st.kernel32_global_va()) ?? 0u64) == 0x7700_0000u64
+
+        let reg2 = win32_abi_core.DllRegistry.new()
+        let sent_fn = 0x1234_0000_0000_0010u64
+        let sent_data = 0x1234_0000_0000_0020u64
+        reg2.register_export("faultrep.dll", .Name("ReportFault"), .FnPtr(sent_fn))
+        reg2.register_export("wdscore.dll", .Name("g_Kernel32"), .DataPtr(sent_data))
+        reg2.register_export("wevtapi.dll", .Name("EvtClose"), .WineStub { module: "wevtapi.dll", key: .Name("EvtClose"), syscall: false })
+        reg2.register_forward("wmiutils.dll", .Name("DllRegisterServer"), "other.dll", .Name("Foo"))
+        reg2.register_export("wdscore.dll", .Name("g_bEnableDiagnosticMode"), .WineStub { module: "wdscore.dll", key: .Name("g_bEnableDiagnosticMode"), syscall: false })
+        let sa = register_all(st, mut reg2)
+        assert sa.fn_added == 149u64 && sa.data_added == 1u64 && sa.skipped_existing == 2u64
+        assert (try reg2.resolve_name("faultrep.dll", "ReportFault")) == .Ok(.FnPtr(sent_fn))
+        assert (try reg2.resolve_name("wdscore.dll", "g_Kernel32")) == .Ok(.DataPtr(sent_data))
+        assert (try reg2.resolve_name("wevtapi.dll", "EvtClose")) == .Ok(.FnPtr(export_va("wevtapi.dll", "EvtClose") ?? 0u64))
+        assert (try reg2.resolve_name("wmiutils.dll", "DllRegisterServer")) == .Ok(.FnPtr(export_va("wmiutils.dll", "DllRegisterServer") ?? 0u64))
+        assert (try reg2.resolve_name("wdscore.dll", "g_bEnableDiagnosticMode")) == .Ok(.DataPtr(st.diag_mode_va()))
+
+        // Private allocator fallback + idempotent destroy
+        let p = t_call_unavail(mut st, "wdscore.dll", "WdsSeqAlloc", t_a1(64u64))
+        assert p != 0u64
+        assert st.try_free_alloc(p)
+        assert !st.try_free_alloc(p)
+        st.destroy()
+        assert st.is_destroyed()
+        assert data_exports(st).is_empty()
+        assert dispatch_va(mut st, DISPATCH_BASE, t_a0()).is_none()
+        st.destroy()
+    }
+}
+
+test "fail closed defaults under unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc_buf()
+        defer t_free_buf(buf)
+        let .Some(st) = t_new_state() else { assert false; return }
+        defer st.destroy()
+        let p_app = buf + 17u64
+        t_wstr(p_app, "game.exe")
+        assert t_call_unavail(mut st, "faultrep.dll", "AddERExcludedApplicationW", t_a1(p_app)) == 0u64
+        assert t_call_unavail(mut st, "faultrep.dll", "ReportFault", t_a2(0u64, 0u64)) == FRRV_ERR_NO_DW.to_u64()
+        assert t_call_unavail(mut st, "faultrep.dll", "CreateMinidumpW", t_a3(1u64, p_app, 0u64)) == 0u64
+        assert t_hr(t_call_unavail(mut st, "faultrep.dll", "ReportHang", t_a2(0x100u64, 0u64))) == NT_STATUS_INVALID_PARAMETER
+        assert t_call_unavail(mut st, "wevtapi.dll", "EvtIntCreateLocalLogfile", t_a2(p_app, 0u64)) == 0u64
+        assert t_call_unavail(mut st, "wevtapi.dll", "EvtIntAssertConfig", t_a3(0u64, p_app, 0u64)) == 0u64
+        let p_xml = buf + 128u64
+        let p_out = buf + 256u64
+        let p_used = buf + 512u64
+        let p_tid = buf + 528u64
+        t_wstr(p_xml, "<E/>")
+        let a_bx = t_as(buf + 600u64, 4u64, p_xml, 0u64, 0u64, [256u64, p_out, p_used, p_tid])
+        assert t_call_unavail(mut st, "wevtapi.dll", "EvtIntCreateBinXMLFromCustomXML", a_bx) == ERR_NOT_SUPPORTED.to_u64()
+        // Low unmapped probe address rejected cleanly
+        let a_bad = t_as(buf + 600u64, 4u64, 0x1000u64, 0u64, 0u64, [256u64, p_out, p_used, p_tid])
+        assert t_call_unavail(mut st, "wevtapi.dll", "EvtIntCreateBinXMLFromCustomXML", a_bad) == ERR_NOACCESS.to_u64()
+        // wmiutils IWbemStatusCodeText returns E_OUTOFMEMORY without SysAllocString
+        let p_clsid = buf + 700u64
+        let p_icf = buf + 716u64
+        let p_ist = buf + 732u64
+        let p_cf = buf + 760u64
+        let p_obj = buf + 768u64
+        let p_bstr = buf + 776u64
+        t_guid(p_clsid, CLSID_WBEM_STATUS_CODE)
+        t_guid(p_icf, IID_ICLASS_FACTORY)
+        t_guid(p_ist, IID_IWBEM_STATUS_CODE_TEXT)
+        assert t_hr(t_call_unavail(mut st, "wmiutils.dll", "DllGetClassObject", t_a3(p_clsid, p_icf, p_cf))) == HR_S_OK
+        let cf = guest_rd_u64(p_cf) ?? 0u64
+        provide { DiagWmi2Host.Unavailable } {
+            assert t_hr(t_com(mut st, cf, 3u64, t_a3(cf, 0u64, p_ist))) == HR_E_POINTER
+            assert t_hr(t_com(mut st, cf, 3u64, t_a4(cf, 0u64, p_ist, p_obj))) == HR_S_OK
+            let obj = guest_rd_u64(p_obj) ?? 0u64
+            let a_sc = t_as(buf + 800u64, obj, 0x8004_1001u64, 0u64, 0u64, [p_bstr])
+            assert t_hr(t_com(mut st, obj, 3u64, a_sc)) == HR_E_OUTOFMEMORY
+            let _ = t_com(mut st, obj, 2u64, t_a1(obj))
+            let _ = t_com(mut st, cf, 2u64, t_a1(cf))
+        }
+    }
+}
+
+test "faultrep exclusion minidump hang queue and er event" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc_buf()
+        defer t_free_buf(buf)
+        let mock = std.sync.Shared.new_mutex(mock_state_new(buf))
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockDiagHost(move mref) } {
+            let .Some(st) = t_new_state() else { assert false; return }
+            defer st.destroy()
+
+            // AddERExcludedApplicationA/W (unaligned, basename, empty rejected)
+            let p_a = buf + 19u64
+            let p_w = buf + 97u64
+            t_cstr(p_a, "C:\\Games\\Foo.exe")
+            assert t_call(mut st, "faultrep.dll", "AddERExcludedApplicationA", t_a1(p_a)) == 1u64
+            t_wstr(p_w, "")
+            assert t_call(mut st, "faultrep.dll", "AddERExcludedApplicationW", t_a1(p_w)) == 0u64
+            t_wstr(p_w, "D:\\Dir\\Bar.exe")
+            assert t_call(mut st, "faultrep.dll", "AddERExcludedApplicationW", t_a1(p_w)) == 1u64
+            let has_foo = std.sync.Shared.with_mutex(mock) { mut s =>
+                s.reg_vals.contains("${to_ascii_lower(FR_EXCLUSION_LIST)}|foo.exe")
+            }
+            assert has_foo
+
+            // CreateMinidumpW
+            let p_dmp = buf + 200u64
+            t_wstr(p_dmp, "C:\\Windows\\crash.dmp")
+            assert t_call(mut st, "faultrep.dll", "CreateMinidumpW", t_a3(4242u64, p_dmp, 0u64)) == 1u64
+            assert t_call(mut st, "faultrep.dll", "CreateMinidumpW", t_a3(9999u64, p_dmp, 0u64)) == 0u64
+            assert get_last_err() == ERR_ACCESS_DENIED
+            assert t_call(mut st, "faultrep.dll", "CreateMinidumpW", t_a3(4242u64, p_dmp, 123u64)) == 0u64
+            assert get_last_err() == ERR_NOT_SUPPORTED
+            let p_con = buf + 300u64
+            t_wstr(p_con, "C:\\Windows\\CON")
+            assert t_call(mut st, "faultrep.dll", "CreateMinidumpW", t_a3(4242u64, p_con, 0u64)) == 0u64
+            std.sync.Shared.with_mutex(mock) { mut s => s.fail_dump_write = true }
+            let p_dmp2 = buf + 360u64
+            t_wstr(p_dmp2, "C:\\Windows\\fail.dmp")
+            assert t_call(mut st, "faultrep.dll", "CreateMinidumpW", t_a3(4242u64, p_dmp2, 0u64)) == 0u64
+            assert !std.sync.Shared.with_mutex(mock) { mut s => s.files.contains("c:\\windows\\fail.dmp") }
+            std.sync.Shared.with_mutex(mock) { mut s => s.fail_dump_write = false }
+
+            // ReportHang
+            assert t_hr(t_call(mut st, "faultrep.dll", "ReportHang", t_a2(0u64, 0u64))) == NT_STATUS_INVALID_PARAMETER
+            assert t_hr(t_call(mut st, "faultrep.dll", "ReportHang", t_a2(0x10010u64, 0u64))) == NT_STATUS_INVALID_PARAMETER
+            assert t_hr(t_call(mut st, "faultrep.dll", "ReportHang", t_a2(0x20020u64, 0x8000_0000u64))) == NT_STATUS_INVALID_PARAMETER
+            assert t_hr(t_call(mut st, "faultrep.dll", "ReportHang", t_a2(0x20020u64, 0u64))) == NT_STATUS_SUCCESS
+            let wer_ok = std.sync.Shared.with_mutex(mock) { mut s =>
+                s.last_wer_bytes.len() > 20u64 && s.last_wer_bytes[0] == 0xFFu8 && s.last_wer_bytes[1] == 0xFEu8
+            }
+            assert wer_ok
+            std.sync.Shared.with_mutex(mock) { mut s => s.valid_hwnd_pid = 9999u32 }
+            assert t_hr(t_call(mut st, "faultrep.dll", "ReportHang", t_a2(0x20020u64, 0u64))) == NT_STATUS_ACCESS_DENIED
+
+            // ReportFaultToQueue + SQueueEntry roundtrip + eviction + rollback + DoReport=0
+            let p_exe = buf + 500u64
+            t_wstr(p_exe, "C:\\App\\Sample.exe")
+            let pfri = buf + 700u64
+            guest_zero(pfri, FAULT_REP_INFO_SIZE)
+            guest_wr_u32(pfri + 0x00u64, 4242u32)
+            guest_wr_u32(pfri + 0x04u64, 1u32)
+            guest_wr_u32(pfri + 0x08u64, 101u32)
+            guest_wr_u64(pfri + 0x18u64, p_exe)
+            guest_wr_u32(pfri + 0x28u64, 0xC000_0005u32)
+            std.sync.Shared.with_mutex(mock) { mut s => s.evict_to_return.push("C:\\Windows\\PCHealth\\ErrorRep\\UserDumps\\old.dmp") }
+            assert t_call(mut st, "faultrep.dll", "ReportFaultToQueue", t_a1(pfri)) == FRRV_OK_QUEUED.to_u64()
+            let (qdata, rmode, comm, evn) = std.sync.Shared.with_mutex(mock) { mut s =>
+                (s.last_queue_entry_data.clone(), s.last_queue_rank_mode, s.committed_slots, s.evicted_dumps.len())
+            }
+            assert rmode == QUEUE_RANK_SQUEUE_ENTRY && comm == 1u32 && evn == 1u64
+            assert parse_systemtime_from_queue_entry(qdata.view_of()).is_some()
+            assert parse_systemtime_from_queue_entry(copy_slice(qdata.view_of(), 0u64, 16u64).view_of()).is_none()
+
+            std.sync.Shared.with_mutex(mock) { mut s => s.fail_publish = true }
+            assert t_call(mut st, "faultrep.dll", "ReportFaultToQueue", t_a1(pfri)) == FRRV_ERR_NO_DW.to_u64()
+            assert std.sync.Shared.with_mutex(mock) { mut s => s.rolled_back_slots } == 1u32
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                s.fail_publish = false
+                mk_reg_put_dword(mut s, KEY_ER_BASE, "DoReport", 0u32)
+            }
+            assert t_call(mut st, "faultrep.dll", "ReportFaultToQueue", t_a1(pfri)) == FRRV_ERR_NO_DW.to_u64()
+
+            // ReportEREvent (eet=0/1/2)
+            std.sync.Shared.with_mutex(mock) { mut s => mk_reg_put_dword(mut s, KEY_ER_BASE, "DoReport", 1u32) }
+            let p_kdump = buf + 900u64
+            t_wstr(p_kdump, "C:\\Windows\\Minidump\\k.dmp")
+            assert t_call(mut st, "faultrep.dll", "ReportEREvent", t_a3(0u64, p_kdump, 0u64)) == FRRV_OK.to_u64()
+            assert std.sync.Shared.with_mutex(mock) { mut s => s.last_queue_rank_mode } == QUEUE_RANK_FILETIME64
+            assert t_call(mut st, "faultrep.dll", "ReportEREvent", t_a3(1u64, p_kdump, 0u64)) == FRRV_OK.to_u64()
+            let pei = buf + 1024u64
+            let pn = buf + 1200u64
+            t_wstr(pn, "AppErr")
+            guest_zero(pei, EVENT_INFO_FULL_SIZE)
+            guest_wr_u32(pei + 0x00u64, 16u32)
+            guest_wr_u64(pei + 0x08u64, pn)
+            guest_wr_u64(pei + 0x20u64, pn)
+            guest_wr_u64(pei + 0x30u64, pn)
+            assert t_call(mut st, "faultrep.dll", "ReportEREvent", t_a3(2u64, 0u64, pei)) == FRRV_ERR.to_u64()
+            guest_wr_u32(pei + 0x00u64, low_u32(EVENT_INFO_FULL_SIZE))
+            assert t_call(mut st, "faultrep.dll", "ReportEREvent", t_a3(2u64, 0u64, pei)) == FRRV_ERR_NO_DW.to_u64()
+            std.sync.Shared.with_mutex(mock) { mut s => mk_reg_put_dword(mut s, KEY_SYSTEM_SETUP, "SystemSetupInProgress", 1u32) }
+            assert t_call(mut st, "faultrep.dll", "ReportEREvent", t_a3(2u64, 0u64, pei)) == FRRV_ERR.to_u64()
+            assert t_call(mut st, "faultrep.dll", "ReportEREvent", t_a3(9u64, 0u64, 0u64)) == FRRV_ERR.to_u64()
+        }
+    }
+}
+
+test "wdscore diagnostics logging printf blackboard and collections" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc_buf()
+        defer t_free_buf(buf)
+        let mock = std.sync.Shared.new_mutex(mock_state_new(buf))
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockDiagHost(move mref) } {
+            let .Some(st) = t_new_state() else { assert false; return }
+            defer st.destroy()
+
+            assert t_call(mut st, "wdscore.dll", "CurrentIP", t_a0()) == (export_va("wdscore.dll", "CurrentIP") ?? 0u64)
+            assert t_call(mut st, "wdscore.dll", "WdsIsDiagnosticModeEnabled", t_a0()) == 0u64
+            let _ = t_call(mut st, "wdscore.dll", "WdsEnableDiagnosticMode", t_a1(7u64))
+            assert t_call(mut st, "wdscore.dll", "WdsIsDiagnosticModeEnabled", t_a0()) == 1u64
+            assert (guest_rd_u32(st.diag_mode_va()) ?? 0u32) == 1u32
+            let _ = t_call(mut st, "wdscore.dll", "WdsEnableDiagnosticMode", t_a1(0u64))
+            assert (guest_rd_u32(st.diag_mode_va()) ?? 9u32) == 0u32
+
+            // Setup log + variadic ConstructPartialMsgIfA (cond=0, r9 + stack arg)
+            let p_log = buf + 64u64
+            t_wstr(p_log, "C:\\Windows\\setup.log")
+            let hlog = t_call(mut st, "wdscore.dll", "WdsSetupLogInit", t_a3(0u64, 0u64, p_log))
+            assert hlog != 0u64
+            assert t_call(mut st, "wdscore.dll", "WdsGetSetupLog", t_a0()) == hlog
+            let p_fmt = buf + 160u64
+            let p_word = buf + 220u64
+            t_cstr(p_fmt, "hi %s n=%d")
+            t_cstr(p_word, "wds")
+            assert t_call(mut st, "wdscore.dll", "ConstructPartialMsgIfA", t_a4(0u64, 0x0400_0000u64, p_fmt, p_word)) == 0u64
+            let a_if = t_as(buf + 260u64, 1u64, 0x0400_0000u64, p_fmt, p_word, [0xFFFF_FFFF_FFFF_FFFBu64])
+            let pm = t_call(mut st, "wdscore.dll", "ConstructPartialMsgIfA", a_if)
+            assert pm != 0u64
+            let p_mod = buf + 300u64
+            t_cstr(p_mod, "MOD")
+            let a_lm = t_as(buf + 340u64, pm, 0u64, p_mod, 0u64, [12u64, 0u64, 0u64, 0u64, 0u64, 0u64])
+            assert t_call(mut st, "wdscore.dll", "WdsSetupLogMessageA", a_lm) == ERR_SUCCESS.to_u64()
+            let logged = std.sync.Shared.with_mutex(mock) { mut s =>
+                s.log_lines.len() == 1u64 && s.log_lines[0].contains("hi wds n=-5")
+            }
+            assert logged
+            let _ = t_call(mut st, "wdscore.dll", "WdsSetupLogDestroy", t_a0())
+
+            // Tasks & execution groups & temp dir & host heap
+            let p_task = buf + 400u64
+            let p_out = buf + 500u64
+            t_wstr(p_task, "Phase1")
+            assert t_call(mut st, "wdscore.dll", "StartMajorTask", t_a1(p_task)) == 1u64
+            assert t_call(mut st, "wdscore.dll", "GetMajorTaskA", t_a2(p_out, 32u64)) == 1u64
+            assert read_cstr_lossy(p_out, 32u64) == "Phase1"
+            assert t_call(mut st, "wdscore.dll", "EndMajorTask", t_a0()) == 1u64
+            assert t_call(mut st, "wdscore.dll", "WdsSetNextExecutionGroup", t_a1(p_task)) == 1u64
+            assert t_call(mut st, "wdscore.dll", "WdsGetCurrentExecutionGroup", t_a2(p_out, 32u64)) == 1u64
+            assert read_wstr_lossy(p_out, 32u64) == "Phase1"
+            assert t_call(mut st, "wdscore.dll", "WdsLockExecutionGroup", t_a0()) == 1u64
+            assert t_call(mut st, "wdscore.dll", "WdsUnlockExecutionGroup", t_a0()) == 1u64
+            assert t_call(mut st, "wdscore.dll", "WdsTempDir", t_a2(p_out, 64u64)) > 0u64
+
+            // Blackboard case-insensitivity + sorted enum + copy + delete
+            let hbb = t_call(mut st, "wdscore.dll", "WdsCreateBlackboard", t_a2(0u64, 0u64))
+            assert hbb != 0u64 && t_call(mut st, "wdscore.dll", "WdsValidBlackboard", t_a1(hbb)) == 1u64
+            let p_ns = buf + 600u64
+            let p_kb = buf + 640u64
+            let p_ka = buf + 680u64
+            let p_val = buf + 720u64
+            let p_d1 = buf + 800u64
+            let p_d2 = buf + 832u64
+            let p_got = buf + 864u64
+            t_wstr(p_ns, "NS")
+            t_wstr(p_kb, "b_key")
+            t_wstr(p_ka, "A_KEY")
+            t_wstr(p_val, "hello")
+            assert t_call(mut st, "wdscore.dll", "WdsInitializeDataStringW", t_a2(p_d1, p_val)) == 1u64
+            assert t_call(mut st, "wdscore.dll", "WdsInitializeDataUInt32", t_a2(p_d2, 42u64)) == 1u64
+            assert t_call(mut st, "wdscore.dll", "WdsSetBlackboardValue", t_a4(hbb, p_ns, p_kb, p_d1)) == 1u64
+            assert t_call(mut st, "wdscore.dll", "WdsSetBlackboardValue", t_a4(hbb, p_ns, p_ka, p_d2)) == 1u64
+            let p_uptr = buf + 900u64
+            assert t_call(mut st, "wdscore.dll", "WdsGetBlackboardUintPtr", t_as(buf + 920u64, hbb, p_ns, p_ka, p_uptr, [])) == 1u64
+            assert (guest_rd_u64(p_uptr) ?? 0u64) == 42u64
+            let p_str_out = buf + 960u64
+            assert t_call(mut st, "wdscore.dll", "WdsGetBlackboardStringW", t_as(buf + 920u64, hbb, p_ns, p_kb, p_str_out, [32u64])) == 1u64
+            assert read_wstr_lossy(p_str_out, 32u64) == "hello"
+            // Enum sorted: a_key (42) before b_key ("hello")
+            let he = t_call(mut st, "wdscore.dll", "WdsEnumFirstBlackboardItem", t_a3(hbb, p_ns, p_got))
+            assert he != 0u64 && (guest_rd_u32(p_got) ?? 0u32) == WDS_DATA_UINT32
+            let _ = t_call(mut st, "wdscore.dll", "WdsFreeData", t_a1(p_got))
+            assert t_call(mut st, "wdscore.dll", "WdsEnumNextBlackboardItem", t_a2(he, p_got)) == 1u64
+            assert (guest_rd_u32(p_got) ?? 0u32) == WDS_DATA_STRING
+            let _ = t_call(mut st, "wdscore.dll", "WdsFreeData", t_a1(p_got))
+            assert t_call(mut st, "wdscore.dll", "WdsEnumNextBlackboardItem", t_a2(he, p_got)) == 0u64
+            assert t_call(mut st, "wdscore.dll", "WdsAbortBlackboardItemEnum", t_a1(he)) == 1u64
+            let _ = t_call(mut st, "wdscore.dll", "WdsDestroyBlackboard", t_a1(hbb))
+
+            // Collections + Pack/Unpack roundtrip
+            let hc = t_call(mut st, "wdscore.dll", "WdsAllocCollection", t_a0())
+            assert hc != 0u64
+            assert t_call(mut st, "wdscore.dll", "WdsCollectionAddValue", t_a2(hc, p_d1)) == 1u64
+            assert t_call(mut st, "wdscore.dll", "WdsCollectionAddValue", t_a2(hc, p_d2)) == 1u64
+            let p_pp = buf + 1040u64
+            let p_cb = buf + 1048u64
+            assert t_call(mut st, "wdscore.dll", "WdsPackCollection", t_a3(hc, p_pp, p_cb)) == 1u64
+            let packed = guest_rd_u64(p_pp) ?? 0u64
+            let packed_cb = guest_rd_u32(p_cb) ?? 0u32
+            let hc2 = t_call(mut st, "wdscore.dll", "WdsUnpackCollection", t_a2(packed, packed_cb.to_u64()))
+            assert hc2 != 0u64
+            assert t_call(mut st, "wdscore.dll", "WdsCollectionGetValue", t_a3(hc2, 1u64, p_got)) == 1u64
+            assert (guest_rd_u32(p_got) ?? 0u32) == WDS_DATA_UINT32
+            let _ = t_call(mut st, "wdscore.dll", "WdsFreeData", t_a1(p_got))
+            let hsub = t_call(mut st, "wdscore.dll", "WdsSubscribeEx", t_a1(p_task))
+            assert hsub != 0u64 && t_call(mut st, "wdscore.dll", "WdsUnsubscribe", t_a1(hsub)) == 1u64
+            let p_dup = buf + 1080u64
+            assert t_call(mut st, "wdscore.dll", "WdsDuplicateData", t_a2(p_d2, p_dup)) == 1u64
+            assert (guest_rd_u32(p_dup) ?? 0u32) == WDS_DATA_UINT32
+            let _ = t_call(mut st, "wdscore.dll", "WdsFreeData", t_a1(p_dup))
+            let _ = t_call(mut st, "wdscore.dll", "WdsFreeData", t_a1(p_d1))
+            let _ = t_call(mut st, "wdscore.dll", "WdsFreeData", t_a1(p_d2))
+            let _ = t_call(mut st, "wdscore.dll", "WdsSeqFree", t_a1(packed))
+            let _ = t_call(mut st, "wdscore.dll", "WdsFreeCollection", t_a1(hc))
+            let _ = t_call(mut st, "wdscore.dll", "WdsFreeCollection", t_a1(hc2))
+        }
+    }
+}
+
+test "wmiutils com factory path keylist and status code text" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc_buf()
+        defer t_free_buf(buf)
+        let mock = std.sync.Shared.new_mutex(mock_state_new(buf))
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockDiagHost(move mref) } {
+            let .Some(st) = t_new_state() else { assert false; return }
+            defer st.destroy()
+
+            assert t_hr(t_call(mut st, "wmiutils.dll", "DllCanUnloadNow", t_a0())) == HR_S_OK
+            let g_path = buf + 16u64
+            let g_cf = buf + 32u64
+            let g_ip = buf + 48u64
+            let g_bad = buf + 64u64
+            let g_sc = buf + 80u64
+            let g_isc = buf + 96u64
+            t_guid(g_path, CLSID_WBEM_DEF_PATH)
+            t_guid(g_cf, IID_ICLASS_FACTORY)
+            t_guid(g_ip, IID_IWBEM_PATH)
+            t_guid(g_bad, port_bytes.Guid.from_le_bytes([1u8; 16]))
+            t_guid(g_sc, CLSID_WBEM_STATUS_CODE)
+            t_guid(g_isc, IID_IWBEM_STATUS_CODE_TEXT)
+
+            let p_cf = buf + 128u64
+            assert t_hr(t_call(mut st, "wmiutils.dll", "DllGetClassObject", t_a3(g_bad, g_cf, p_cf))) == HR_CLASS_E_CLASSNOTAVAILABLE
+            assert t_hr(t_call(mut st, "wmiutils.dll", "DllGetClassObject", t_a3(g_path, g_cf, p_cf))) == HR_S_OK
+            let cf = guest_rd_u64(p_cf) ?? 0u64
+            let p_obj = buf + 136u64
+            assert t_hr(t_com(mut st, cf, 3u64, t_a4(cf, 0u64, g_ip, p_obj))) == HR_S_OK
+            assert t_hr(t_call(mut st, "wmiutils.dll", "DllCanUnloadNow", t_a0())) == HR_S_FALSE
+            let po = guest_rd_u64(p_obj) ?? 0u64
+
+            let p_in = buf + 200u64
+            t_wstr(p_in, "\\\\SRV\\root\\cimv2:Win32_LogicalDisk.DeviceID=\"C:\"")
+            assert t_hr(t_com(mut st, po, 3u64, t_a3(po, 2u64, p_in))) == HR_S_OK
+            let p_len = buf + 400u64
+            let p_txt = buf + 416u64
+            guest_wr_u32(p_len, 128u32)
+            assert t_hr(t_com(mut st, po, 4u64, t_a4(po, WBEMPATH_GET_RELATIVE_ONLY.cast_unsigned().to_u64(), p_len, p_txt))) == HR_S_OK
+            assert read_wstr_lossy(p_txt, 128u64) == "Win32_LogicalDisk.DeviceID=\"C:\""
+            guest_wr_u32(p_len, 128u32)
+            assert t_hr(t_com(mut st, po, 7u64, t_a3(po, p_len, p_txt))) == HR_S_OK
+            assert read_wstr_lossy(p_txt, 128u64) == "SRV"
+            let p_nsc = buf + 404u64
+            assert t_hr(t_com(mut st, po, 8u64, t_a2(po, p_nsc))) == HR_S_OK
+            assert (guest_rd_u32(p_nsc) ?? 0u32) == 2u32
+
+            // Shared IWbemPathKeyList mutation
+            let p_kl = buf + 144u64
+            assert t_hr(t_com(mut st, po, 22u64, t_a2(po, p_kl))) == HR_S_OK
+            let kl = guest_rd_u64(p_kl) ?? 0u64
+            let p_cnt = buf + 408u64
+            assert t_hr(t_com(mut st, kl, 3u64, t_a2(kl, p_cnt))) == HR_S_OK
+            assert (guest_rd_u32(p_cnt) ?? 0u32) == 1u32
+            assert t_hr(t_com(mut st, kl, 10u64, t_a2(kl, 1u64))) == HR_S_OK
+            guest_wr_u32(p_len, 128u32)
+            assert t_hr(t_com(mut st, po, 4u64, t_a4(po, WBEMPATH_GET_RELATIVE_ONLY.cast_unsigned().to_u64(), p_len, p_txt))) == HR_S_OK
+            assert read_wstr_lossy(p_txt, 128u64) == "Win32_LogicalDisk=@"
+            let _ = t_com(mut st, kl, 2u64, t_a1(kl))
+            let _ = t_com(mut st, po, 2u64, t_a1(po))
+            let _ = t_com(mut st, cf, 2u64, t_a1(cf))
+
+            // IWbemStatusCodeText with mock SysAllocString
+            assert t_hr(t_call(mut st, "wmiutils.dll", "DllGetClassObject", t_a3(g_sc, g_cf, p_cf))) == HR_S_OK
+            let cf2 = guest_rd_u64(p_cf) ?? 0u64
+            assert t_hr(t_com(mut st, cf2, 3u64, t_a4(cf2, 0u64, g_isc, p_obj))) == HR_S_OK
+            let so = guest_rd_u64(p_obj) ?? 0u64
+            let p_bstr = buf + 152u64
+            assert t_hr(t_com(mut st, so, 4u64, t_as(buf + 700u64, so, 0x8004_1001u64, 0u64, 0u64, [p_bstr]))) == HR_S_OK
+            assert read_wstr_lossy(guest_rd_u64(p_bstr) ?? 0u64, 64u64) == "WMI"
+            assert t_hr(t_com(mut st, so, 3u64, t_as(buf + 700u64, so, 0x8004_1002u64, 0u64, 0u64, [p_bstr]))) == HR_S_OK
+            assert !read_wstr_lossy(guest_rd_u64(p_bstr) ?? 0u64, 128u64).is_empty()
+            let _ = t_com(mut st, so, 2u64, t_a1(so))
+            let _ = t_com(mut st, cf2, 2u64, t_a1(cf2))
+            assert st.live_wmi_face_count() == 0u64
+            assert t_hr(t_call(mut st, "wmiutils.dll", "DllCanUnloadNow", t_a0())) == HR_S_OK
+        }
+    }
+}
+
+test "wevtapi core query render config format archive and classic" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc_buf()
+        defer t_free_buf(buf)
+        let mock = std.sync.Shared.new_mutex(mock_state_new(buf))
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockDiagHost(move mref) } {
+            let .Some(st) = t_new_state() else { assert false; return }
+            defer st.destroy()
+
+            // Session (local ok, remote 1722)
+            let p_login = buf + 16u64
+            let p_rem = buf + 64u64
+            t_wstr(p_rem, "REMOTEPC")
+            guest_zero(p_login, 48u64)
+            guest_wr_u64(p_login, p_rem)
+            assert t_call(mut st, "wevtapi.dll", "EvtOpenSession", t_a4(EVT_RPC_LOGIN.to_u64(), p_login, 0u64, 0u64)) == 0u64
+            assert get_last_err() == ERR_RPC_S_SERVER_UNAVAILABLE
+            let hs = t_call(mut st, "wevtapi.dll", "EvtOpenSession", t_a4(EVT_RPC_LOGIN.to_u64(), 0u64, 0u64, 0u64))
+            assert hs != 0u64
+
+            // Channel config get/set/save (including scalar string Count preservation)
+            let p_ch = buf + 128u64
+            t_wstr(p_ch, "System")
+            let hc = t_call(mut st, "wevtapi.dll", "EvtOpenChannelConfig", t_a3(hs, p_ch, 0u64))
+            assert hc != 0u64
+            let p_vbuf = buf + 200u64
+            let p_used = buf + 400u64
+            guest_wr_u32(p_vbuf + 8u64, 0xCAFEu32)
+            assert t_call(mut st, "wevtapi.dll", "EvtGetChannelConfigProperty", t_as(buf + 440u64, hc, 9u64, 0u64, 160u64, [p_vbuf, p_used])) == 1u64
+            assert (guest_rd_u32(p_vbuf + 8u64) ?? 0u32) == 0xCAFEu32
+            let p_newv = buf + 480u64
+            guest_wr_u64(p_newv, 65536u64)
+            guest_wr_u32(p_newv + 12u64, EVT_VAR_TYPE_UINT64)
+            assert t_call(mut st, "wevtapi.dll", "EvtSetChannelConfigProperty", t_a4(hc, 8u64, 0u64, p_newv)) == 1u64
+            assert t_call(mut st, "wevtapi.dll", "EvtSaveChannelConfig", t_a2(hc, 0u64)) == 1u64
+            assert t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hc)) == 1u64
+
+            // Sorted channel enum
+            let he = t_call(mut st, "wevtapi.dll", "EvtOpenChannelEnum", t_a2(0u64, 0u64))
+            assert he != 0u64
+            let p_nm = buf + 520u64
+            assert t_call(mut st, "wevtapi.dll", "EvtNextChannelPath", t_a4(he, 64u64, p_nm, p_used)) == 1u64
+            assert read_wstr_lossy(p_nm, 64u64) == "Application"
+            assert t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(he)) == 1u64
+
+            // Query seeded 6005 event, render XML, format message, bookmark, seek
+            let p_q = buf + 600u64
+            t_wstr(p_q, "*[System[EventID=6005]]")
+            let hq = t_call(mut st, "wevtapi.dll", "EvtQuery", t_a4(0u64, p_ch, p_q, EVT_QUERY_CHANNEL_PATH.to_u64()))
+            assert hq != 0u64
+            let p_ev = buf + 680u64
+            let p_ret = buf + 688u64
+            assert t_call(mut st, "wevtapi.dll", "EvtNext", t_as(buf + 700u64, hq, 1u64, p_ev, 0u64, [0u64, p_ret])) == 1u64
+            assert (guest_rd_u32(p_ret) ?? 0u32) == 1u32
+            let hev = guest_rd_u64(p_ev) ?? 0u64
+            let p_xml = buf + 4096u64
+            let p_pc = buf + 760u64
+            assert t_call(mut st, "wevtapi.dll", "EvtRender", t_as(buf + 700u64, 0u64, hev, EVT_RENDER_EVENT_XML.to_u64(), 4096u64, [p_xml, p_used, p_pc])) == 1u64
+            let xml_out = read_wstr_lossy(p_xml, 2048u64)
+            assert xml_out.contains("<EventID Qualifiers='") && xml_out.contains(">6005</EventID>")
+            let hrc = t_call(mut st, "wevtapi.dll", "EvtCreateRenderContext", t_a3(0u64, 0u64, EVT_RENDER_CONTEXT_SYSTEM.to_u64()))
+            assert hrc != 0u64
+            assert t_call(mut st, "wevtapi.dll", "EvtRender", t_as(buf + 700u64, hrc, hev, EVT_RENDER_EVENT_VALUES.to_u64(), 4096u64, [p_xml, p_used, p_pc])) == 1u64
+            assert (guest_rd_u32(p_pc) ?? 0u32) == 18u32
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hrc))
+            let hbm = t_call(mut st, "wevtapi.dll", "EvtCreateBookmark", t_a1(0u64))
+            assert t_call(mut st, "wevtapi.dll", "EvtUpdateBookmark", t_a2(hbm, hev)) == 1u64
+            assert t_call(mut st, "wevtapi.dll", "EvtRender", t_as(buf + 700u64, 0u64, hbm, EVT_RENDER_BOOKMARK.to_u64(), 512u64, [p_xml, p_used, p_pc])) == 1u64
+            assert read_wstr_lossy(p_xml, 256u64).contains("Bookmark")
+            assert t_call(mut st, "wevtapi.dll", "EvtSeek", t_as(buf + 700u64, hq, 0u64, 0u64, 0u64, [EVT_SEEK_RELATIVE_TO_FIRST.to_u64()])) == 1u64
+            assert t_call(mut st, "wevtapi.dll", "EvtNext", t_as(buf + 700u64, hq, 1u64, p_ev, 0u64, [0u64, p_ret])) == 1u64
+            let hev2 = guest_rd_u64(p_ev) ?? 0u64
+            assert t_call(mut st, "wevtapi.dll", "EvtFormatMessage", t_as(buf + 700u64, 0u64, hev, 0u64, 0u64, [0u64, EVT_FORMAT_MESSAGE_LEVEL.to_u64(), 64u64, p_xml, p_used])) == 1u64
+            assert read_wstr_lossy(p_xml, 64u64) == "Information"
+            // QueryList with Suppress
+            let p_ql = buf + 2200u64
+            t_wstr(p_ql, "<QueryList><Query Id='0'><Select Path='System'>*</Select><Suppress Path='System'>*[System[EventID=6005]]</Suppress></Query></QueryList>")
+            let hql = t_call(mut st, "wevtapi.dll", "EvtQuery", t_a4(0u64, 0u64, p_ql, EVT_QUERY_CHANNEL_PATH.to_u64()))
+            assert hql != 0u64
+            assert t_call(mut st, "wevtapi.dll", "EvtNext", t_as(buf + 700u64, hql, 1u64, p_ev, 0u64, [0u64, p_ret])) == 0u64
+            assert get_last_err() == ERR_NO_MORE_ITEMS
+
+            // Classic log display name (builtin + registry override)
+            let p_dn = buf + 2600u64
+            assert t_call(mut st, "wevtapi.dll", "EvtIntGetClassicLogDisplayName", t_as(buf + 700u64, 0u64, p_ch, 0x0409u64, 0u64, [64u64, p_dn, p_used])) == 1u64
+            assert read_wstr_lossy(p_dn, 64u64) == "System"
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                mk_reg_put_sz(mut s, "SYSTEM\\CurrentControlSet\\Services\\EventLog\\CustomLog", "DisplayNameFile", REG_SZ, "C:\\Windows\\msg.dll")
+                mk_reg_put_dword(mut s, "SYSTEM\\CurrentControlSet\\Services\\EventLog\\CustomLog", "DisplayNameID", 7u32)
+                s.datafile_msgs.insert("c:\\windows\\msg.dll#7", "Custom Display")
+            }
+            let p_cl = buf + 2800u64
+            t_wstr(p_cl, "CustomLog")
+            assert t_call(mut st, "wevtapi.dll", "EvtIntGetClassicLogDisplayName", t_as(buf + 700u64, 0u64, p_cl, 0x0409u64, 0u64, [64u64, p_dn, p_used])) == 1u64
+            assert read_wstr_lossy(p_dn, 64u64) == "Custom Display"
+
+            // Publisher enum, EvtFormatMessage ID/TASK errors, EvtExportLog + EvtArchiveExportedLog
+            let hpe = t_call(mut st, "wevtapi.dll", "EvtOpenPublisherEnum", t_a2(0u64, 0u64))
+            assert hpe != 0u64 && t_call(mut st, "wevtapi.dll", "EvtNextPublisherId", t_a4(hpe, 64u64, p_dn, p_used)) == 1u64
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hpe))
+            let hpm = t_call(mut st, "wevtapi.dll", "EvtOpenPublisherMetadata", t_as(buf + 700u64, 0u64, p_dn, 0u64, 0u64, [0u64]))
+            assert hpm != 0u64
+            assert t_call(mut st, "wevtapi.dll", "EvtFormatMessage", t_as(buf + 700u64, hpm, 0u64, 9u64, 0u64, [0u64, EVT_FORMAT_MESSAGE_ID.to_u64(), 64u64, p_xml, p_used])) == 0u64
+            assert get_last_err() == ERR_EVT_MESSAGE_ID_NOT_FOUND
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hpm))
+            assert t_call(mut st, "wevtapi.dll", "EvtFormatMessage", t_as(buf + 700u64, 0u64, hev, 0u64, 0u64, [0u64, EVT_FORMAT_MESSAGE_TASK.to_u64(), 64u64, p_xml, p_used])) == 0u64
+            assert get_last_err() == ERR_EVT_MESSAGE_NOT_FOUND
+            let p_exp = buf + 2900u64
+            t_wstr(p_exp, "C:\\Windows\\sys_export.evtx")
+            assert t_call(mut st, "wevtapi.dll", "EvtExportLog", t_as(buf + 700u64, 0u64, p_ch, 0u64, p_exp, [0u64])) == 1u64
+            assert t_call(mut st, "wevtapi.dll", "EvtArchiveExportedLog", t_a4(0u64, p_exp, 0x0409u64, 0u64)) == 1u64
+            assert t_call(mut st, "wevtapi.dll", "EvtGetEventInfo", t_as(buf + 700u64, hev, 0u64, 160u64, p_vbuf, [p_used])) == 1u64
+            assert t_call(mut st, "wevtapi.dll", "EvtGetQueryInfo", t_as(buf + 700u64, hq, 0u64, 160u64, p_vbuf, [p_used])) == 1u64
+            let hlog = t_call(mut st, "wevtapi.dll", "EvtOpenLog", t_a3(0u64, p_ch, 1u64))
+            assert hlog != 0u64 && t_call(mut st, "wevtapi.dll", "EvtGetLogInfo", t_as(buf + 700u64, hlog, 5u64, 64u64, p_vbuf, [p_used])) == 1u64
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hlog))
+
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hql))
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hbm))
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hev2))
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hev))
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hq))
+            let _ = t_call(mut st, "wevtapi.dll", "EvtClose", t_a1(hs))
+        }
+    }
+}
+
+test "wevtapi evt137 binxml roundtrip and local evtx logfile" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc_buf()
+        defer t_free_buf(buf)
+        let mock = std.sync.Shared.new_mutex(mock_state_new(buf))
+        defer std.sync.Shared.release_mutex(move mock)
+        let mref = std.sync.Shared.share(mock)
+        provide { MockDiagHost(move mref) } {
+            let .Some(st) = t_new_state() else { assert false; return }
+
+            // EvtIntAssertConfig / RetractConfig (builtin channel rejected with ACCESS_DENIED)
+            let p_sys = buf + 16u64
+            let p_custom = buf + 64u64
+            t_wstr(p_sys, "System")
+            t_wstr(p_custom, "Acme/Operational")
+            assert t_call(mut st, "wevtapi.dll", "EvtIntAssertConfig", t_a3(0u64, p_sys, EVT_RPC_CHANNEL_PATH.to_u64())) == 0u64
+            assert get_last_err() == ERR_ACCESS_DENIED
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                mk_reg_put_dword(mut s, "$WINEVT_CHANNELS_KEY\\Acme/Operational", "Enabled", 1u32)
+            }
+            assert t_call(mut st, "wevtapi.dll", "EvtIntAssertConfig", t_a3(0u64, p_custom, EVT_RPC_CHANNEL_PATH.to_u64())) == 1u64
+            assert t_call(mut st, "wevtapi.dll", "EvtIntRetractConfig", t_a3(0u64, p_custom, EVT_RPC_CHANNEL_PATH.to_u64())) == 1u64
+
+            // EvtIntReportEventAndSourceAsync
+            let p_src = buf + 160u64
+            let p_s0 = buf + 200u64
+            let p_sarr = buf + 240u64
+            t_wstr(p_src, "MySrc")
+            t_wstr(p_s0, "hello-evt")
+            guest_wr_u64(p_sarr, p_s0)
+            let a_rep = t_as(buf + 300u64, 0x1111u64, p_src, 4u64, 2u64, [777u64, 0u64, 1u64, 0u64, p_sarr, 0u64])
+            assert t_call(mut st, "wevtapi.dll", "EvtIntReportEventAndSourceAsync", a_rep) == 1u64
+            assert get_last_err() == ERR_SUCCESS
+            assert std.sync.Shared.with_mutex(mock) { mut s => s.etw_writes } == 1u32
+            assert t_call(mut st, "wevtapi.dll", "EvtIntSysprepCleanup", t_a0()) == ERR_SUCCESS.to_u64()
+
+            // EvtIntCreateBinXMLFromCustomXML + EvtIntRenderResourceEventTemplate
+            let p_tpl_xml = buf + 500u64
+            let tpl_str = "<Ev a=\"%1\">%2</Ev>"
+            t_wstr(p_tpl_xml, tpl_str)
+            let p_at = buf + 700u64
+            guest_wr_u32(p_at, EVT_VAR_TYPE_STRING)
+            guest_wr_u32(p_at + 4u64, EVT_VAR_TYPE_UINT32)
+            let p_bin = buf + 800u64
+            let p_used = buf + 1800u64
+            let p_guid = buf + 1816u64
+            let a_sz = t_as(buf + 1900u64, tpl_str.len(), p_tpl_xml, 2u64, p_at, [0u64, 0u64, p_used, p_guid])
+            assert t_call(mut st, "wevtapi.dll", "EvtIntCreateBinXMLFromCustomXML", a_sz) == ERR_INSUFFICIENT_BUFFER.to_u64()
+            let need = guest_rd_u32(p_used) ?? 0u32
+            assert need > 0u32
+            let a_mk = t_as(buf + 1900u64, tpl_str.len(), p_tpl_xml, 2u64, p_at, [512u64, p_bin, p_used, p_guid])
+            assert t_call(mut st, "wevtapi.dll", "EvtIntCreateBinXMLFromCustomXML", a_mk) == ERR_NOT_SUPPORTED.to_u64()
+            std.sync.Shared.with_mutex(mock) { mut s => s.enable_sha256 = true }
+            assert t_call(mut st, "wevtapi.dll", "EvtIntCreateBinXMLFromCustomXML", a_mk) == ERR_SUCCESS.to_u64()
+            assert ((guest_rd_u8(p_guid + 7u64) ?? 0u8) & 0xF0u8) == 0x50u8
+            assert std.sync.Shared.with_mutex(mock) { mut s => s.sha256_last_prefix_ok }
+            let p_v0 = buf + 2100u64
+            let p_vars = buf + 2200u64
+            t_wstr(p_v0, "x&y")
+            guest_zero(p_vars, 32u64)
+            guest_wr_u64(p_vars, p_v0)
+            guest_wr_u32(p_vars + 12u64, EVT_VAR_TYPE_STRING)
+            guest_wr_u64(p_vars + 16u64, 99u64)
+            guest_wr_u32(p_vars + 28u64, EVT_VAR_TYPE_UINT32)
+            let p_ren = buf + 2400u64
+            let a_ren = t_as(buf + 1900u64, p_bin, need.to_u64(), p_vars, 2u64, [0u64, 256u64, p_ren, p_used])
+            assert t_call(mut st, "wevtapi.dll", "EvtIntRenderResourceEventTemplate", a_ren) == ERR_SUCCESS.to_u64()
+            let rendered = read_wstr_lossy(p_ren, 256u64)
+            assert rendered == "<Ev a='x&amp;y'>99</Ev>"
+            assert (guest_rd_u32(p_used) ?? 0u32) == low_u32((rendered.len() + 1u64) * 2u64)
+            // Array substitution inside attribute rejected with ERROR_NOT_SUPPORTED
+            guest_wr_u32(p_at, EVT_VAR_TYPE_STRING | EVT_VARIANT_TYPE_ARRAY)
+            assert t_call(mut st, "wevtapi.dll", "EvtIntCreateBinXMLFromCustomXML", a_mk) == ERR_NOT_SUPPORTED.to_u64()
+
+            // EvtIntCreateLocalLogfile + EvtIntWriteXmlEventToLocalLogfile + destroy_with_host
+            let p_evtx = buf + 3000u64
+            t_wstr(p_evtx, "C:\\Windows\\local.evtx")
+            let hl = t_call(mut st, "wevtapi.dll", "EvtIntCreateLocalLogfile", t_a2(p_evtx, 0u64))
+            assert hl != 0u64
+            let p_evxml = buf + 3200u64
+            t_wstr(p_evxml, "<Event><System><EventID>1</EventID></System></Event>")
+            assert t_call(mut st, "wevtapi.dll", "EvtIntWriteXmlEventToLocalLogfile", t_a3(hl, p_evxml, 0u64)) == ERR_SUCCESS.to_u64()
+            let (sz, magic_ok) = std.sync.Shared.with_mutex(mock) { mut s =>
+                match s.files.get_view("c:\\windows\\local.evtx") {
+                    .Some(b) => (
+                        b.len(),
+                        b.len() == 0x11000u64 && b[0] == 69u8 && b[1] == 108u8 && b[2] == 102u8
+                            && b[4096] == 69u8 && b[4097] == 108u8 && b[4098] == 102u8
+                            && b[4096 + 512] == 42u8 && b[4096 + 513] == 42u8,
+                    )
+                    .None => (0u64, false)
+                }
+            }
+            assert sz == 0x11000u64 && magic_ok
+            // Corrupt EVTX rejected with 1500
+            std.sync.Shared.with_mutex(mock) { mut s => s.files.insert("c:\\windows\\bad.evtx", Vec.zeroed_u8(64u64)) }
+            let p_bad = buf + 3600u64
+            t_wstr(p_bad, "C:\\Windows\\bad.evtx")
+            assert t_call(mut st, "wevtapi.dll", "EvtIntCreateLocalLogfile", t_a2(p_bad, 0u64)) == 0u64
+            assert get_last_err() == ERR_EVENTLOG_FILE_CORRUPT
+            // destroy_with_host flushes and closes the open EVTX handle
+            st.destroy_with_host()
+            assert st.is_destroyed()
+            assert std.sync.Shared.with_mutex(mock) { mut s => s.open_files.is_empty() && s.closed_file_count >= 1u32 }
+        }
+    }
+}

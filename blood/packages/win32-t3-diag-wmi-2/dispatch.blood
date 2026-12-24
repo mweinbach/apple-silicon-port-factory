@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{faultrep,wdscore,wevtapi,wmiutils}.rs,
+// faultrep/{local460,queue271}.rs, and wevtapi/{archive,classic,evt137,retail51}.rs.
+// Upstream Wine 12.0-rc2 dlls/faultrep/faultrep.c (Copyright 2007 Peter Dons
+// Tychsen) and Wine 11.23 dlls/{wdscore,wevtapi,wmiutils}/ (Copyright (C) the
+// Wine project authors, LGPL-2.1-or-later).
+// See LICENSE-LGPL-2.1 and THIRD_PARTY_NOTICES.md.
+
+/// Uniform Win64 ABI dispatch entry points for all `150` concrete `.FnPtr`
+/// primary exports (split by DLL so every `match` stays well below `128` arms)
+/// and all `4` internal `wmiutils.dll` COM vtable interfaces of
+/// `win32_t3_diag_wmi_2` (slot `0xB1`, `0xFFFF_4000_B100_0000`).
+namespace win32_t3_diag_wmi_2
+
+priv fn dispatch_faultrep(
+    mut state: DiagWmi2State,
+    rel: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    match rel {
+        0u32 => .Some(faultrep_add_er_excluded_a(a.rcx).to_u64())
+        1u32 => .Some(faultrep_add_er_excluded_w(a.rcx).to_u64())
+        2u32 => .Some(faultrep_create_minidump_w(low_u32(a.rcx), a.rdx, a.r8).to_u64())
+        3u32 => .Some(faultrep_report_er_event(mut state, low_u32(a.rcx), a.rdx, a.r8).to_u64())
+        4u32 => .Some(faultrep_report_fault(a.rcx, low_u32(a.rdx)).to_u64())
+        5u32 => .Some(faultrep_report_fault_to_queue(mut state, a.rcx).to_u64())
+        6u32 => .Some(hr_to_rax(faultrep_report_hang(mut state, a.rcx, low_u32(a.rdx))))
+        _ => .None
+    }
+}
+
+priv fn dispatch_wdscore(
+    mut state: DiagWmi2State,
+    rel: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    match rel {
+        0u32 => .Some(wds_construct_partial_msg_if_a(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, a.stack_args_va))
+        1u32 => .Some(wds_construct_partial_msg_if_w(mut state, low_u32(a.rcx), low_u32(a.rdx), a.r8, a.r9, a.stack_args_va))
+        2u32 => .Some(wds_construct_partial_msg_va(mut state, low_u32(a.rcx), a.rdx, a.r8))
+        3u32 => .Some(wds_construct_partial_msg_vw(mut state, low_u32(a.rcx), a.rdx, a.r8))
+        4u32 => .Some(wds_current_ip(state))
+        5u32 => .Some(wds_end_major_task(mut state).to_u64())
+        6u32 => .Some(wds_end_minor_task(mut state).to_u64())
+        7u32 => .Some(wds_get_major_task(state, a.rcx, low_u32(a.rdx)).to_u64())
+        8u32 => .Some(wds_get_major_task_a(state, a.rcx, low_u32(a.rdx)).to_u64())
+        9u32 => .Some(wds_get_minor_task(state, a.rcx, low_u32(a.rdx)).to_u64())
+        10u32 => .Some(wds_get_minor_task_a(state, a.rcx, low_u32(a.rdx)).to_u64())
+        11u32 => .Some(wds_start_major_task(mut state, a.rcx).to_u64())
+        12u32 => .Some(wds_start_minor_task(mut state, a.rcx).to_u64())
+        13u32 => .Some(wds_abort_bb_item_enum(mut state, a.rcx).to_u64())
+        14u32 => .Some(1u64) // WdsAddModule
+        15u32 => .Some(1u64) // WdsAddUsmtLogStack
+        16u32 => .Some(wds_alloc_collection(mut state))
+        17u32 => .Some(wds_collection_add_value(mut state, a.rcx, a.rdx).to_u64())
+        18u32 => .Some(wds_collection_get_value(mut state, a.rcx, low_u32(a.rdx), a.r8).to_u64())
+        19u32 => .Some(wds_copy_bb_items_ex(mut state, a.rcx, a.rdx, a.r8, 0u32).to_u64())
+        20u32 => .Some(wds_copy_bb_items_ex(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        21u32 => .Some(wds_create_blackboard(mut state, a.rcx, low_u32(a.rdx)))
+        22u32 => .Some(wds_delete_bb_value(mut state, a.rcx, a.rdx, a.r8).to_u64())
+        23u32 => .Some(1u64) // WdsDeleteEvent
+        24u32 => { wds_destroy_blackboard(mut state, a.rcx); .Some(0u64) }
+        25u32 => .Some(wds_duplicate_data(mut state, a.rcx, a.rdx).to_u64())
+        26u32 => { wds_enable_diagnostic_mode(state, low_u32(a.rcx)); .Some(0u64) }
+        27u32 => .Some(wds_enable_exit(mut state, low_u32(a.rcx)).to_u64())
+        28u32 => .Some(wds_enable_exit(mut state, low_u32(a.rcx)).to_u64())
+        29u32 => .Some(wds_enum_first_bb_item(mut state, a.rcx, a.rdx, a.r8))
+        30u32 => .Some(wds_enum_first_coll_value(mut state, a.rcx, a.rdx))
+        31u32 => .Some(wds_enum_next_bb_item(mut state, a.rcx, a.rdx).to_u64())
+        32u32 => .Some(wds_enum_next_coll_value(mut state, a.rcx, a.rdx).to_u64())
+        33u32 => .Some(1u64) // WdsExecuteWorkQueue
+        34u32 => .Some(1u64) // WdsExecuteWorkQueue2
+        35u32 => .Some(1u64) // WdsExecuteWorkQueueEx
+        36u32 => .Some(0u64) // WdsExitImmediately
+        37u32 => .Some(0u64) // WdsExitImmediatelyEx
+        38u32 => { wds_free_collection(mut state, a.rcx); .Some(0u64) }
+        39u32 => { wds_free_data(mut state, a.rcx); .Some(0u64) }
+        40u32 => .Some(wds_setup_log_init(mut state, 0u64, low_u32(a.rdx), a.rcx))
+        41u32 => .Some(state.wds.assert_flags.to_u64())
+        42u32 => .Some(wds_get_bb_binary_data(state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)).to_u64())
+        43u32 => .Some(wds_get_bb_string_a(state, a.rcx, a.rdx, a.r8, a.r9, a.u32_at(4u64)).to_u64())
+        44u32 => .Some(wds_get_bb_string_w(state, a.rcx, a.rdx, a.r8, a.r9, a.u32_at(4u64)).to_u64())
+        45u32 => .Some(wds_get_bb_uintptr(state, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        46u32 => .Some(wds_get_bb_value(mut state, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        47u32 => .Some(wds_get_current_exec_group(state, a.rcx, low_u32(a.rdx)).to_u64())
+        48u32 => .Some(0u64) // WdsGetPointer
+        49u32 => .Some(wds_get_setup_log(mut state))
+        50u32 => .Some(wds_initialize(mut state))
+        51u32 => .Some(1u64) // WdsInitializeCallbackArray
+        52u32 => .Some(wds_init_data_binary(mut state, a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        53u32 => .Some(wds_init_data_string_a(mut state, a.rcx, a.rdx).to_u64())
+        54u32 => .Some(wds_init_data_string_w(mut state, a.rcx, a.rdx).to_u64())
+        55u32 => .Some(wds_init_data_u32(mut state, a.rcx, low_u32(a.rdx)).to_u64())
+        56u32 => .Some(wds_init_data_u64(mut state, a.rcx, a.rdx).to_u64())
+        57u32 => .Some(wds_is_diagnostic_mode_enabled(state).to_u64())
+        58u32 => .Some(1u64) // WdsIterateOfflineQueue
+        59u32 => .Some(1u64) // WdsIterateQueue
+        60u32 => .Some(wds_valid_blackboard(state, a.rcx).to_u64()) // WdsLockBlackboardValue
+        61u32 => { state.wds.exec_group_locked = true; .Some(1u64) }
+        62u32 => .Some(wds_log_create(mut state, a.rcx))
+        63u32 => .Some(wds_log_destroy(mut state, a.rcx).to_u64())
+        64u32 => .Some(1u64) // WdsLogRegStockProviders
+        65u32 => .Some(wds_log_register_provider(mut state, a.rcx))
+        66u32 => .Some(wds_log_structured_exception(mut state, low_u32(a.rdx), a.r8).to_u64())
+        67u32 => .Some(1u64) // WdsLogUnRegStockProviders
+        68u32 => .Some(wds_log_unregister_provider(mut state, a.rcx).to_u64())
+        69u32 => .Some(wds_pack_collection(mut state, a.rcx, a.rdx, a.r8).to_u64())
+        70u32 => .Some(1u64) // WdsPublish
+        71u32 => .Some(1u64) // WdsPublishEx
+        72u32 => .Some(1u64) // WdsPublishImmediateAsynch
+        73u32 => .Some(1u64) // WdsPublishImmediateEx
+        74u32 => .Some(1u64) // WdsPublishOffline
+        75u32 => .Some(wds_alloc_guest(mut state, a.rcx))
+        76u32 => { wds_free_guest(mut state, a.rcx); .Some(0u64) }
+        77u32 => {
+            let prev = state.wds.assert_flags
+            state.wds.assert_flags = low_u32(a.rcx)
+            .Some(prev.to_u64())
+        }
+        78u32 => .Some(wds_set_bb_value(mut state, a.rcx, a.rdx, a.r8, a.r9).to_u64())
+        79u32 => .Some(wds_setup_log_msg_a(mut state, a.rcx, low_u32(a.rdx), a.r8, a.u32_at(4u64), a.arg(5u64), a.arg(6u64), a.u32_at(8u64), a.arg(9u64)).to_u64())
+        80u32 => .Some(wds_setup_log_msg_w(mut state, a.rcx, low_u32(a.rdx), a.r8, a.u32_at(4u64), a.arg(5u64), a.arg(6u64), a.u32_at(8u64), a.arg(9u64)).to_u64())
+        81u32 => .Some(wds_set_next_exec_group(mut state, a.rcx).to_u64())
+        82u32 => { state.wds.ui_language = low_u16(a.rcx).to_u32(); .Some(1u64) }
+        83u32 => { wds_setup_log_destroy(mut state); .Some(0u64) }
+        84u32 => .Some(wds_setup_log_init(mut state, a.rcx, low_u32(a.rdx), a.r8))
+        85u32 => .Some(wds_setup_log_msg_a(mut state, a.rcx, low_u32(a.rdx), a.r8, a.u32_at(4u64), a.arg(5u64), a.arg(6u64), a.u32_at(8u64), a.arg(9u64)).to_u64())
+        86u32 => .Some(wds_setup_log_msg_w(mut state, a.rcx, low_u32(a.rdx), a.r8, a.u32_at(4u64), a.arg(5u64), a.arg(6u64), a.u32_at(8u64), a.arg(9u64)).to_u64())
+        87u32 => .Some(wds_subscribe_ex(mut state, a.rcx))
+        88u32 => .Some(wds_temp_dir(a.rcx, low_u32(a.rdx)).to_u64())
+        89u32 => { state.wds.initialized = false; .Some(0u64) }
+        90u32 => { state.wds.exec_group_locked = false; .Some(1u64) }
+        91u32 => .Some(wds_unpack_collection(mut state, a.rcx, low_u32(a.rdx)))
+        92u32 => .Some(wds_unsubscribe(mut state, a.rcx).to_u64())
+        93u32 => .Some(wds_unsubscribe(mut state, a.rcx).to_u64())
+        94u32 => .Some(wds_valid_blackboard(state, a.rcx).to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_wevtapi(
+    mut state: DiagWmi2State,
+    rel: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    match rel {
+        0u32 => .Some(evt_archive_exported_log(state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9)).to_u64())
+        1u32 => .Some(evt_cancel(state, a.rcx).to_u64())
+        2u32 => .Some(evt_clear_log(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
+        3u32 => .Some(evt_close(mut state, a.rcx).to_u64())
+        4u32 => .Some(evt_create_bookmark(mut state, a.rcx))
+        5u32 => .Some(evt_create_render_context(mut state, low_u32(a.rcx), a.rdx, low_u32(a.r8)))
+        6u32 => .Some(evt_export_log(state, a.rcx, a.rdx, a.r8, a.r9, a.u32_at(4u64)).to_u64())
+        7u32 => .Some(evt_format_message(state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.u32_at(5u64), a.u32_at(6u64), a.arg(7u64), a.arg(8u64)).to_u64())
+        8u32 => .Some(evt_get_channel_config_property(state, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64)).to_u64())
+        9u32 => .Some(evt_get_event_info(state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64)).to_u64())
+        10u32 => .Some(evt_get_event_metadata_property(state, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64)).to_u64())
+        11u32 => .Some(evt_get_extended_status(low_u32(a.rcx), a.rdx, a.r8).to_u64())
+        12u32 => .Some(evt_get_log_info(state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64)).to_u64())
+        13u32 => .Some(evt_get_object_array_property(state, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.u32_at(4u64), a.arg(5u64), a.arg(6u64)).to_u64())
+        14u32 => .Some(evt_get_object_array_size(state, a.rcx, a.rdx).to_u64())
+        15u32 => .Some(evt_get_publisher_metadata_property(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64)).to_u64())
+        16u32 => .Some(evt_get_query_info(state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9, a.arg(4u64)).to_u64())
+        17u32 => .Some(evt_int_assert_config(mut state, a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        18u32 => .Some(evt_int_create_binxml_from_custom_xml(low_u32(a.rcx), a.rdx, low_u32(a.r8), a.r9, a.u32_at(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).to_u64())
+        19u32 => .Some(evt_int_create_local_logfile(mut state, a.rcx, low_u32(a.rdx)))
+        20u32 => .Some(evt_int_get_classic_log_display_name(state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.u32_at(4u64), a.arg(5u64), a.arg(6u64)).to_u64())
+        21u32 => .Some(evt_int_render_resource_event_template(a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.u32_at(4u64), a.u32_at(5u64), a.arg(6u64), a.arg(7u64)).to_u64())
+        22u32 => .Some(evt_int_report_event_and_source_async(mut state, a.rcx, a.rdx, low_u16(a.r8), low_u16(a.r9), a.u32_at(4u64), a.arg(5u64), a.u16_at(6u64), a.u32_at(7u64), a.arg(8u64), a.arg(9u64)).to_u64())
+        23u32 => .Some(evt_int_retract_config(mut state, a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        24u32 => .Some(evt_int_sysprep_cleanup(mut state).to_u64())
+        25u32 => .Some(evt_int_write_xml_event_to_local_logfile(mut state, a.rcx, a.rdx, low_u32(a.r8)).to_u64())
+        26u32 => .Some(evt_next(mut state, a.rcx, low_u32(a.rdx), a.r8, low_u32(a.r9), a.u32_at(4u64), a.arg(5u64)).to_u64())
+        27u32 => .Some(evt_next_channel_path(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        28u32 => .Some(evt_next_event_metadata(mut state, a.rcx, low_u32(a.rdx)))
+        29u32 => .Some(evt_next_publisher_id(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
+        30u32 => .Some(evt_open_channel_config(mut state, a.rcx, a.rdx, low_u32(a.r8)))
+        31u32 => .Some(evt_open_channel_enum(mut state, a.rcx, low_u32(a.rdx)))
+        32u32 => .Some(evt_open_event_metadata_enum(mut state, a.rcx, low_u32(a.rdx)))
+        33u32 => .Some(evt_open_log(mut state, a.rcx, a.rdx, low_u32(a.r8)))
+        34u32 => .Some(evt_open_publisher_enum(mut state, a.rcx, low_u32(a.rdx)))
+        35u32 => .Some(evt_open_publisher_metadata(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32_at(4u64)))
+        36u32 => .Some(evt_open_session(mut state, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9)))
+        37u32 => .Some(evt_query(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9)))
+        38u32 => .Some(evt_render(state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64)).to_u64())
+        39u32 => .Some(evt_save_channel_config(mut state, a.rcx, low_u32(a.rdx)).to_u64())
+        40u32 => .Some(evt_seek(mut state, a.rcx, a.rdx.cast_signed(), a.r8, low_u32(a.r9), a.u32_at(4u64)).to_u64())
+        41u32 => .Some(evt_set_channel_config_property(mut state, a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9).to_u64())
+        42u32 => .Some(evt_subscribe(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.u32_at(7u64)))
+        43u32 => .Some(evt_update_bookmark(mut state, a.rcx, a.rdx).to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_wmiutils(
+    mut state: DiagWmi2State,
+    rel: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    match rel {
+        0u32 => .Some(hr_to_rax(wmi_dll_can_unload_now(state)))
+        1u32 => .Some(hr_to_rax(wmi_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8)))
+        2u32 => .Some(hr_to_rax(HR_S_OK))
+        3u32 => .Some(hr_to_rax(HR_S_OK))
+        _ => .None
+    }
+}
+
+priv fn dispatch_primary(
+    mut state: DiagWmi2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if id < ID_WDSCORE_BASE {
+        return dispatch_faultrep(mut state, id - ID_FAULTREP_BASE, a)
+    }
+    if id < ID_WEVTAPI_BASE {
+        return dispatch_wdscore(mut state, id - ID_WDSCORE_BASE, a)
+    }
+    if id < ID_WMIUTILS_BASE {
+        return dispatch_wevtapi(mut state, id - ID_WEVTAPI_BASE, a)
+    }
+    if id.to_u64() < EXPORT_COUNT {
+        return dispatch_wmiutils(mut state, id - ID_WMIUTILS_BASE, a)
+    }
+    .None
+}
+
+priv fn dispatch_com_slot(
+    mut state: DiagWmi2State,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    match iface {
+        IFACE_WMI_CF => wmi_cf_dispatch(mut state, slot, a)
+        IFACE_WMI_PATH => wmi_path_dispatch(mut state, slot, a)
+        IFACE_WMI_KEYLIST => wmi_kl_dispatch(mut state, slot, a)
+        IFACE_WMI_STATUS => wmi_status_dispatch(mut state, slot, a)
+        _ => hr_to_rax(HR_E_INVALIDARG)
+    }
+}
+
+/// Dispatch primary export slot `id` (`0..150`) with active `DiagWmi2Host`.
+pub fn dispatch_by_id_with_host(
+    mut state: DiagWmi2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, a)
+}
+
+/// Dispatch primary export slot `id` (`0..150`) under `DiagWmi2Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut state: DiagWmi2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi2Host.Unavailable } {
+        dispatch_by_id_with_host(mut state, id, a)
+    }
+}
+
+/// Dispatch a primary export VA at `(base, stride)` or internal `wmiutils.dll`
+/// COM vtable token with active `DiagWmi2Host`.
+pub fn dispatch_va_at_with_host(
+    mut state: DiagWmi2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    if state.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_primary(mut state, id, a)
+    }
+    if decode_vtable_va(va) is .Some(t) {
+        return .Some(dispatch_com_slot(mut state, t.iface, t.slot, a))
+    }
+    .None
+}
+
+/// Dispatch at `(base, stride)` under fail-closed `DiagWmi2Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut state: DiagWmi2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi2Host.Unavailable } {
+        dispatch_va_at_with_host(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with active `DiagWmi2Host`.
+pub fn dispatch_va_with_host(
+    mut state: DiagWmi2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, va, a)
+}
+
+/// Dispatch a default-band synthetic VA under `DiagWmi2Host.Unavailable`.
+pub fn dispatch_va(
+    mut state: DiagWmi2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi2Host.Unavailable } {
+        dispatch_va_with_host(mut state, va, a)
+    }
+}
+
+/// Alias for `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut state: DiagWmi2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    dispatch_va_with_host(mut state, token, a)
+}
+
+/// Alias for `dispatch_va`.
+pub fn dispatch_token(
+    mut state: DiagWmi2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut state, token, a)
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` using active `DiagWmi2Host`,
+/// storing the return value in `RAX`.
+pub fn dispatch_context_with_host(
+    mut state: DiagWmi2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+    let .Some(rax) = dispatch_va_with_host(mut state, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch `va` against a `win32_abi_core.Context` under `DiagWmi2Host.Unavailable`.
+pub fn dispatch_context(
+    mut state: DiagWmi2State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { DiagWmi2Host.Unavailable } {
+        dispatch_context_with_host(mut state, va, mut ctx)
+    }
+}
