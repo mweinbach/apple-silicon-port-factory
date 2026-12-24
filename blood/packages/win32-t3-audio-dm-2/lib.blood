@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{dmime,dmloader,dmscript,dmsynth,dmusic32,msg711_acm,xactengine3_7}.rs
+// and crates/win32-rt/src/misc/mmdevapi/{activate402,audio53,ord285,trace403}.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{dmime,dmloader,dmscript,dmsynth,dmusic32,mmdevapi,msg711.acm,xactengine3_7}/.
+// Copyright (C) 2003-2004 Rok Mandeljc, Raphael Junqueira
+// Copyright (C) 2009 Maarten Lankhorst, 2011 Andrew Eikum for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Owned `AudioDm2State` (with idempotent `.destroy()`), `Win64Args` (including
+/// `XMM0..XMM3` lanes for the 4 XACT3 `f32` COM methods), lazy `PROT_RW`
+/// `GuestHeap`, shared `PROT_RW` COM vtable page, tamper-checked multi-interface
+/// COM object header table with retired-VA quarantine, and ABI descriptors.
+namespace win32_t3_audio_dm_2
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 {
+    ABI_VERSION
+}
+
+/// Return exported `.DataPtr` descriptors (empty for `win32_t3_audio_dm_2`).
+pub fn data_exports(_st: AudioDm2State) -> Vec<DataExport> {
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Public errors, stats, descriptors, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub id: u32
+    pub name: str
+    pub ordinal_only: bool
+}
+
+/// Win64 call frame (`rcx..r9`, stack args base, and low-64-bit `XMM0..XMM3`).
+/// `from_host_call` uses `rsp + 0x20` (past the 32-byte shadow space);
+/// `from_callee_entry` uses `rsp + 0x28` (past return address + shadow space).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm0_bits: u32 = 0u32
+    pub xmm1_bits: u32 = 0u32
+    pub xmm2_bits: u32 = 0u32
+    pub xmm3_bits: u32 = 0u32
+}
+
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0_bits: 0u32, xmm1_bits: 0u32, xmm2_bits: 0u32, xmm3_bits: 0u32 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u32,
+    xmm1: u32,
+    xmm2: u32,
+    xmm3: u32,
+) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0_bits: xmm0, xmm1_bits: xmm1, xmm2_bits: xmm2, xmm3_bits: xmm3 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm0_bits: 0u32, xmm1_bits: 0u32, xmm2_bits: 0u32, xmm3_bits: 0u32 }
+}
+
+pub fn Win64Args.from_call_frame(frame: port_guest_mem.CallFrame, rsp: u64) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        frame.gpr[0],
+        frame.gpr[1],
+        frame.gpr[2],
+        frame.gpr[3],
+        rsp,
+        low_u32(frame.xmm[0]),
+        low_u32(frame.xmm[2]),
+        low_u32(frame.xmm[4]),
+        low_u32(frame.xmm[6]),
+    )
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+        low_u32(ctx.xmm(0u64).low),
+        low_u32(ctx.xmm(1u64).low),
+        low_u32(ctx.xmm(2u64).low),
+        low_u32(ctx.xmm(3u64).low),
+    )
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm0_bits: 0u32, xmm1_bits: 0u32, xmm2_bits: 0u32, xmm3_bits: 0u32 }
+}
+
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.stack_args_va == 0u64 { return 0u64 }
+    let .Some(off) = checked_mul64(k, 8u64) else { return 0u64 }
+    let .Some(addr) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+    guest_rd_u64(addr) ?? 0u64
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index)).cast_signed()
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.i16_arg(a: Win64Args, index: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    u16_to_i16((a.arg(index) & 0xFFFFu64).to_u16())
+}
+
+pub fn Win64Args.u8_arg(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+pub fn Win64Args.i64_arg(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    u64_to_i64(a.arg(index))
+}
+
+/// Read an `f32` argument at 0-based Win64 slot `index` (`XMM0..XMM3` or stack).
+pub fn Win64Args.f32_arg(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let bits: u32 = match index {
+        0u64 => a.xmm0_bits
+        1u64 => a.xmm1_bits
+        2u64 => a.xmm2_bits
+        3u64 => a.xmm3_bits
+        _ => low_u32(a.stack_arg(index - 4u64))
+    }
+    std.f32.from_bits(bits)
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM object header registry entry
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ComEntry {
+    pub kind: u32
+    pub iface: u32
+    pub id: u32
+    pub base: u64
+    pub iface_count: u32
+    pub expected_vtbl: u64
+}
+
+// ---------------------------------------------------------------------------
+// Top-level owned state (`AudioDm2State`)
+// ---------------------------------------------------------------------------
+
+priv const RETIRED_HEADER_LIMIT: u64 = 4096u64
+priv const DEFAULT_PAGE_SIZE: u64 = 4096u64
+
+/// Caller-owned runtime state for all 8 modules in `win32_t3_audio_dm_2`.
+/// Claims zero TLS or process-global slots.
+pub struct AudioDm2State {
+    pub destroyed: bool
+    priv heap: Option<win32_rt_base.GuestHeap>
+    priv vtbl_page_va: u64
+    priv vtbl_page_len: u64
+    priv vtbl_addrs: Vec<u64>
+    priv com_map: Map<u64, ComEntry>
+    priv com_spans: Map<u64, u64>
+    priv retired_headers: Vec<u64>
+    priv next_id: u32
+    priv com_call_depth: u32
+    priv teardown_errors: u32
+
+    // DirectMusic objects
+    priv dm_cfs: Map<u32, DmClassFactory>
+    priv dm_clocks: Map<u32, DmRefClock>
+    priv dm_streams: Map<u32, DmMemStream>
+    priv dm_simples: Map<u32, DmSimpleObj>
+    priv dm_tracks: Map<u32, DmTrackObj>
+    priv dm_graphs: Map<u32, DmGraphObj>
+    priv dm_audiopaths: Map<u32, DmAudioPathObj>
+    priv dm_segstates: Map<u32, DmSegStateObj>
+    priv dm_segments: Map<u32, DmSegmentObj>
+    priv dm_perfs: Map<u32, DmPerfObj>
+    priv dm_containers: Map<u32, DmContainerObj>
+    priv dm_loaders: Map<u32, DmLoaderObj>
+    priv dm_scripts: Map<u32, DmScriptObj>
+    priv dm_synths: Map<u32, DmSynthObj>
+    priv dm_sinks: Map<u32, DmSynthSinkObj>
+    priv dm_next_track_token: u32
+
+    // msg711.acm streams
+    priv g711_streams: Map<u32, G711Stream>
+    priv g711_next_id: u32
+
+    // XACT3 objects
+    priv xact_cfs: Map<u32, XactFactoryObj>
+    priv xact_engines: Map<u32, XactEngineObj>
+    priv xact_sbs: Map<u32, XactSoundBankObj>
+    priv xact_wbs: Map<u32, XactWaveBankObj>
+    priv xact_cues: Map<u32, XactCueObj>
+    priv xact_waves: Map<u32, XactWaveObj>
+    priv xact_active_engines: u32
+    priv xact_server_locks: u32
+
+    // mmdevapi ordinal-only objects & buses
+    priv mmdev_stores: Map<u32, MmdevRegStoreObj>
+    priv mmdev_producers: Map<u32, MmdevProducerObj>
+    priv mmdev_devices: Map<u32, MmdevDeviceObj>
+    priv mmdev_notify_bus: Vec<MmdevNotifyClient>
+    priv mmdev_notify_depth: u32
+    priv mmdev_audioses_cache: Option<HostAudiosesModule>
+    priv mmdev_audioses_gen: u64
+    priv mmdev_audioses_depth: u32
+    priv mmdev_audioses_frames: u32
+    priv mmdev_trace_line_start: bool
+    priv mmdev_next_guid_seq: u64
+}
+
+/// Construct a fresh, uninitialized-heap `AudioDm2State`.
+pub fn AudioDm2State.new() -> AudioDm2State {
+    AudioDm2State {
+        destroyed: false
+        heap: .None
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        vtbl_addrs: []
+        com_map: Map.new()
+        com_spans: Map.new()
+        retired_headers: []
+        next_id: 1u32
+        com_call_depth: 0u32
+        teardown_errors: 0u32
+
+        dm_cfs: Map.new()
+        dm_clocks: Map.new()
+        dm_streams: Map.new()
+        dm_simples: Map.new()
+        dm_tracks: Map.new()
+        dm_graphs: Map.new()
+        dm_audiopaths: Map.new()
+        dm_segstates: Map.new()
+        dm_segments: Map.new()
+        dm_perfs: Map.new()
+        dm_containers: Map.new()
+        dm_loaders: Map.new()
+        dm_scripts: Map.new()
+        dm_synths: Map.new()
+        dm_sinks: Map.new()
+        dm_next_track_token: 1u32
+
+        g711_streams: Map.new()
+        g711_next_id: 1u32
+
+        xact_cfs: Map.new()
+        xact_engines: Map.new()
+        xact_sbs: Map.new()
+        xact_wbs: Map.new()
+        xact_cues: Map.new()
+        xact_waves: Map.new()
+        xact_active_engines: 0u32
+        xact_server_locks: 0u32
+
+        mmdev_stores: Map.new()
+        mmdev_producers: Map.new()
+        mmdev_devices: Map.new()
+        mmdev_notify_bus: []
+        mmdev_notify_depth: 0u32
+        mmdev_audioses_cache: .None
+        mmdev_audioses_gen: 0u64
+        mmdev_audioses_depth: 0u32
+        mmdev_audioses_frames: 0u32
+        mmdev_trace_line_start: true
+        mmdev_next_guid_seq: 1u64
+    }
+}
+
+/// Top-level convenience constructor forwarding to `AudioDm2State.new()`.
+pub fn new() -> AudioDm2State {
+    AudioDm2State.new()
+}
+
+/// Return `true` iff `.destroy()` has already been called.
+pub fn AudioDm2State.is_destroyed(st: AudioDm2State) -> bool {
+    st.destroyed
+}
+
+/// Return the count of `GuestHeap` / `vm_free` teardown errors encountered.
+pub fn AudioDm2State.teardown_error_count(st: AudioDm2State) -> u32 {
+    st.teardown_errors
+}
+
+/// Return the number of live `GuestHeap` blocks currently owned by `st`.
+pub fn AudioDm2State.live_heap_blocks(mut st: AudioDm2State) -> u64 {
+    let .Some(h) = std.mem.replace(mut st.heap, .None) else { return 0u64 }
+    let n = h.stats().live_blocks
+    st.heap = .Some(move h)
+    n
+}
+
+/// Return the number of live `mmdevapi` objects (stores + producers + devices + notify clients).
+pub fn AudioDm2State.mmdevapi_live_count(st: AudioDm2State) -> u64 {
+    st.mmdev_stores.len() + st.mmdev_producers.len() + st.mmdev_devices.len() + st.mmdev_notify_bus.len()
+}
+
+/// Idempotently tear down all state, unmapping the `PROT_RW` vtable page and
+/// lazy `GuestHeap`, using `AudioDm2Host.Unavailable`.
+pub fn AudioDm2State.destroy(mut st: AudioDm2State) needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm2Host.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+/// Idempotently tear down all state, closing open registry keys and releasing
+/// any cached `AUDIOSES.DLL` handle via `AudioDm2Host`.
+pub fn AudioDm2State.destroy_with_host(
+    mut st: AudioDm2State,
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if st.destroyed { return }
+    let cached_mod = std.mem.replace(mut st.mmdev_audioses_cache, .None)
+    st.mmdev_audioses_gen = wrapping_add_u64(st.mmdev_audioses_gen, 1u64)
+
+    // Collect open registry keys before clearing maps.
+    let open_hkeys: Vec<u64> = []
+    let skeys = st.mmdev_stores.keys_view()
+    for i in 0u64..skeys.len() {
+        if st.mmdev_stores.get_view(skeys[i]) is .Some(s) {
+            if s.hkey != 0u64 { open_hkeys.push(s.hkey) }
+        }
+    }
+
+    st.destroyed = true
+    st.com_map = Map.new()
+    st.com_spans = Map.new()
+    st.retired_headers = []
+    st.vtbl_addrs = []
+    st.dm_cfs = Map.new()
+    st.dm_clocks = Map.new()
+    st.dm_streams = Map.new()
+    st.dm_simples = Map.new()
+    st.dm_tracks = Map.new()
+    st.dm_graphs = Map.new()
+    st.dm_audiopaths = Map.new()
+    st.dm_segstates = Map.new()
+    st.dm_segments = Map.new()
+    st.dm_perfs = Map.new()
+    st.dm_containers = Map.new()
+    st.dm_loaders = Map.new()
+    st.dm_scripts = Map.new()
+    st.dm_synths = Map.new()
+    st.dm_sinks = Map.new()
+    st.g711_streams = Map.new()
+    st.xact_cfs = Map.new()
+    st.xact_engines = Map.new()
+    st.xact_sbs = Map.new()
+    st.xact_wbs = Map.new()
+    st.xact_cues = Map.new()
+    st.xact_waves = Map.new()
+    st.xact_active_engines = 0u32
+    st.xact_server_locks = 0u32
+    st.mmdev_stores = Map.new()
+    st.mmdev_producers = Map.new()
+    st.mmdev_devices = Map.new()
+    st.mmdev_notify_bus = []
+    st.mmdev_notify_depth = 0u32
+    st.mmdev_audioses_depth = 0u32
+    st.mmdev_audioses_frames = 0u32
+    st.mmdev_trace_line_start = true
+
+    for i in 0u64..open_hkeys.len() {
+        AudioDm2Host.reg_close_key(open_hkeys[i])
+    }
+    if cached_mod is .Some(m) {
+        if AudioDm2Host.audioses_is_module_live(m) {
+            AudioDm2Host.audioses_free_library(m)
+        }
+    }
+    if st.vtbl_page_va != 0u64 && st.vtbl_page_len != 0u64 {
+        if (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)).is_err() {
+            st.teardown_errors += 1u32
+        }
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+    if std.mem.replace(mut st.heap, .None) is .Some(h) {
+        if (try h.destroy()).is_err() {
+            st.teardown_errors += 1u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy `GuestHeap`, `PROT_RW` vtable page, and COM object header helpers
+// ---------------------------------------------------------------------------
+
+pub fn alloc_id(mut st: AudioDm2State) -> Option<u32> {
+    if st.next_id == std.u32.MAX { return .None }
+    let id = st.next_id
+    st.next_id += 1u32
+    .Some(id)
+}
+
+pub fn heap_alloc_zero(mut st: AudioDm2State, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return 0u64 }
+    let req = if size == 0u64 { 1u64 } else { size }
+    let heap = match std.mem.replace(mut st.heap, .None) {
+        .Some(h) => move h
+        .None => {
+            let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+                return 0u64
+            }
+            move h
+        }
+    }
+    let va = match (try heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, req)) {
+        .Ok(p) => p
+        .Err(_) => 0u64
+    }
+    st.heap = .Some(move heap)
+    va
+}
+
+pub fn heap_free_va(mut st: AudioDm2State, ptr: u64) needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return }
+    let .Some(heap) = std.mem.replace(mut st.heap, .None) else { return }
+    let _ = (try heap.free(ptr)).is_ok()
+    st.heap = .Some(move heap)
+}
+
+priv fn ensure_vtables(mut st: AudioDm2State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtbl_page_va != 0u64 { return true }
+    let total_slots: u64 = 0u64
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        total_slots += VTABLE_SLOT_COUNTS[i].to_u64()
+    }
+    let raw_bytes = total_slots * 8u64
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { DEFAULT_PAGE_SIZE } else { ps }
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(raw_bytes, page)) else { return false }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let addrs: Vec<u64> = []
+    let cursor = va
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        addrs.push(cursor)
+        let cnt = VTABLE_SLOT_COUNTS[i].to_u64()
+        for s in 0u64..cnt {
+            let thunk = COM_VTABLE_BASE + i * COM_VTABLE_IFACE_STRIDE + s * DISPATCH_STRIDE
+            if (try port_guest_mem.wr_u64(cursor + s * 8u64, thunk)).is_err() {
+                let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+                return false
+            }
+        }
+        cursor += cnt * 8u64
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = alloc_len
+    st.vtbl_addrs = move addrs
+    true
+}
+
+/// Allocate a 1-, 2-, or 3-interface COM vtable header block in `GuestHeap`.
+/// Each interface `k` in `0..ifaces.len()` sits at `base + k * 8` and is
+/// recorded in `com_map` with its expected untampered vtable pointer.
+pub fn alloc_com_object(
+    mut st: AudioDm2State,
+    kind: u32,
+    id: u32,
+    ifaces: [u32],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || ifaces.is_empty() || ifaces.len() > 3u64 { return .None }
+    if !ensure_vtables(mut st) { return .None }
+    let cnt = ifaces.len()
+    let size = if cnt * 8u64 < 16u64 { 16u64 } else { cnt * 8u64 }
+    let base = heap_alloc_zero(mut st, size)
+    if base == 0u64 { return .None }
+    for k in 0u64..cnt {
+        let iface = ifaces[k]
+        let vptr = st.vtbl_addrs[iface.to_u64()]
+        if (try port_guest_mem.wr_u64(base + k * 8u64, vptr)).is_err() {
+            heap_free_va(mut st, base)
+            return .None
+        }
+    }
+    for k in 0u64..cnt {
+        let iface = ifaces[k]
+        let vptr = st.vtbl_addrs[iface.to_u64()]
+        st.com_map.insert(
+            base + k * 8u64,
+            ComEntry { kind, iface, id, base, iface_count: low_u32(cnt), expected_vtbl: vptr },
+        )
+    }
+    st.com_spans.insert(base, size)
+    .Some(base)
+}
+
+pub fn free_com_object(mut st: AudioDm2State, base: u64, iface_count: u32) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 { return }
+    let cnt = iface_count.to_u64()
+    for k in 0u64..cnt {
+        let slot_va = base + k * 8u64
+        let _ = st.com_map.remove(slot_va)
+        let _ = (try port_guest_mem.wr_u64(slot_va, 0u64)).is_ok()
+    }
+    let _ = st.com_spans.remove(base)
+    if st.retired_headers.len() < RETIRED_HEADER_LIMIT {
+        st.retired_headers.push(base)
+    } else {
+        heap_free_va(mut st, base)
+    }
+}
+
+pub fn lookup_com(st: AudioDm2State, this_va: u64) -> Option<ComEntry> {
+    if this_va == 0u64 { return .None }
+    st.com_map.lookup(this_va)
+}
+
+pub fn lookup_com_kind(st: AudioDm2State, this_va: u64, expected_kind: u32) -> Option<ComEntry> {
+    let .Some(e) = lookup_com(st, this_va) else { return .None }
+    if e.kind != expected_kind { return .None }
+    .Some(e)
+}
+
+/// Tamper-checked lookup: verifies `this_va` is live, matches `expected_kind`,
+/// and still contains its untampered vtable pointer.
+pub fn lookup_com_checked(
+    st: AudioDm2State,
+    this_va: u64,
+    expected_kind: u32,
+) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, this_va, expected_kind) else { return .None }
+    if !AudioDm2Host.is_accessible(this_va, 8u64, false) { return .None }
+    let .Some(vt) = guest_rd_u64(this_va) else { return .None }
+    if vt != e.expected_vtbl { return .None }
+    .Some(e)
+}
+
+/// Return `true` iff `[addr, addr + len)` overlaps any live COM object header
+/// or the internal vtable page (prevents caller out-pointers from aliasing headers).
+pub fn overlaps_com_headers(st: AudioDm2State, addr: u64, len: u64) -> bool {
+    if len == 0u64 { return false }
+    if st.vtbl_page_va != 0u64 && spans_overlap(addr, len, st.vtbl_page_va, st.vtbl_page_len) {
+        return true
+    }
+    let keys = st.com_spans.keys_view()
+    for i in 0u64..keys.len() {
+        let base = keys[i]
+        if st.com_spans.lookup(base) is .Some(sz) {
+            if spans_overlap(addr, len, base, sz) { return true }
+        }
+    }
+    false
+}

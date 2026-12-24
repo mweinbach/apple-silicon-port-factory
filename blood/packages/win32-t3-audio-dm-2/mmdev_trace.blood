@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from clean-room repository source crates/win32-rt/src/misc/mmdevapi/trace403.rs.
+
+/// `mmdevapi.dll` ordinal `#13` (`MMDevAPI` 10.0.10240.16384 RVA `0x4de30`):
+/// `IsDebuggerPresent`-gated debug trace logger. Continues lines across calls
+/// and prepends `MM/DD HH:MM:SS.mmmm T:tttt ` at the start of each line.
+///
+/// Delegates `printf` formatting to `AudioDm2Host.format_diagnostic_record`
+/// when provided, falling back to a bounded safe formatter for common integer,
+/// hex, pointer, char, narrow/wide string, and `%%` specifiers.
+namespace win32_t3_audio_dm_2
+
+priv const TRACE_BUF_SIZE: u64 = 4096u64
+priv const TRACE_MAX_SLOTS: u64 = 12u64
+
+priv fn push_dec_padded(mut b: std.bytes.Bytes, v: u64, width: u64) {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    let raw: [u8] = s
+    if raw.len() < width {
+        for _ in 0u64..(width - raw.len()) { b.push_byte('0') }
+    }
+    b.push_bytes(raw)
+}
+
+priv fn push_hex_padded(mut b: std.bytes.Bytes, v: u64, width: u64, upper: bool) {
+    let s: str = ""
+    if upper { std.text.push_hex_u64_upper(mut s, v, width) }
+    else { std.text.push_hex_u64(mut s, v, width) }
+    b.push_str(s)
+}
+
+priv fn push_capped(mut out: Vec<u8>, src: [u8], limit: u64) {
+    for i in 0u64..src.len() {
+        if out.len() >= limit { break }
+        out.push(src[i])
+    }
+}
+
+priv fn fallback_format_record(
+    slots: [u64],
+    limit: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if slots.is_empty() || slots[0] == 0u64 { return .None }
+    let .Some(fmt) = guest_read_ansi_bytes(slots[0], TRACE_BUF_SIZE) else { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let arg_i: u64 = 1u64
+    while i < fmt.len() && out.len() < limit {
+        let c = fmt[i]
+        if c != '%' {
+            out.push(c)
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= fmt.len() { break }
+        if fmt[i] == '%' { out.push('%'); i += 1u64; continue }
+        // Skip flags (-, +, space, #, 0)
+        while i < fmt.len() && (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '#' || fmt[i] == '0') {
+            i += 1u64
+        }
+        // Skip decimal width
+        while i < fmt.len() && fmt[i] >= '0' && fmt[i] <= '9' { i += 1u64 }
+        // Skip precision
+        if i < fmt.len() && fmt[i] == '.' {
+            i += 1u64
+            while i < fmt.len() && fmt[i] >= '0' && fmt[i] <= '9' { i += 1u64 }
+        }
+        // Length modifier
+        let is_long = false
+        let is_64 = false
+        while i < fmt.len() {
+            let m = fmt[i]
+            if m == 'l' {
+                if is_long { is_64 = true } else { is_long = true }
+                i += 1u64
+            } else if m == 'h' || m == 'z' {
+                if m == 'z' { is_64 = true }
+                i += 1u64
+            } else if m == 'I' && i + 2u64 < fmt.len() && fmt[i + 1u64] == '6' && fmt[i + 2u64] == '4' {
+                is_64 = true
+                i += 3u64
+            } else {
+                break
+            }
+        }
+        if i >= fmt.len() { break }
+        let spec = fmt[i]
+        i += 1u64
+        if arg_i >= slots.len() { return .None }
+        let val = slots[arg_i]
+        arg_i += 1u64
+        let tmp = std.bytes.Bytes.new()
+        match spec {
+            'd' | 'i' => {
+                if is_64 { tmp.push_i64(u64_to_i64(val)) }
+                else { tmp.push_i64(low_u32(val).cast_signed().to_i64()) }
+            }
+            'u' => {
+                if is_64 { tmp.push_u64(val) } else { tmp.push_u64(low_u32(val).to_u64()) }
+            }
+            'x' => {
+                push_hex_padded(mut tmp, if is_64 { val } else { low_u32(val).to_u64() }, 1u64, false)
+            }
+            'X' => {
+                push_hex_padded(mut tmp, if is_64 { val } else { low_u32(val).to_u64() }, 1u64, true)
+            }
+            'p' => {
+                push_hex_padded(mut tmp, val, 16u64, true)
+            }
+            'c' => {
+                tmp.push_byte((val & 0x7Fu64).to_u8())
+            }
+            's' => {
+                if is_long {
+                    if val == 0u64 { tmp.push_str("(null)") }
+                    else { tmp.push_str(guest_read_wstr_opt(val, TRACE_BUF_SIZE) ?? "(null)") }
+                } else if val == 0u64 {
+                    tmp.push_str("(null)")
+                } else {
+                    match guest_read_ansi_bytes(val, TRACE_BUF_SIZE) {
+                        .Some(sb) => tmp.push_bytes(sb.view_of())
+                        .None => return .None
+                    }
+                }
+            }
+            'S' => {
+                if val == 0u64 { tmp.push_str("(null)") }
+                else { tmp.push_str(guest_read_wstr_opt(val, TRACE_BUF_SIZE) ?? "(null)") }
+            }
+            _ => return .None
+        }
+        push_capped(mut out, tmp.view_of(), limit)
+    }
+    .Some(move out)
+}
+
+/// `mmdevapi.dll` ordinal `#13` entry point.
+pub fn mmdev_ord13_trace(
+    mut st: AudioDm2State,
+    a: Win64Args,
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !AudioDm2Host.is_debugger_present() { return }
+    let slots: Vec<u64> = Vec.with_capacity(TRACE_MAX_SLOTS)
+    for k in 0u64..TRACE_MAX_SLOTS {
+        if k < 4u64 {
+            slots.push(a.arg(k))
+        } else if a.stack_args_va != 0u64 {
+            let .Some(addr) = checked_add64(a.stack_args_va, (k - 4u64) * 8u64) else { break }
+            if !is_readable(addr, 8u64) { break }
+            slots.push(guest_rd_u64(addr) ?? 0u64)
+        } else {
+            break
+        }
+    }
+    let data: Vec<u8> = []
+    if st.mmdev_trace_line_start {
+        let t = AudioDm2Host.local_time()
+        let tid = AudioDm2Host.current_tid()
+        let hdr = std.bytes.Bytes.with_capacity(32u64)
+        push_dec_padded(mut hdr, t.month.to_u64(), 2u64)
+        hdr.push_byte('/')
+        push_dec_padded(mut hdr, t.day.to_u64(), 2u64)
+        hdr.push_byte(' ')
+        push_dec_padded(mut hdr, t.hour.to_u64(), 2u64)
+        hdr.push_byte(':')
+        push_dec_padded(mut hdr, t.minute.to_u64(), 2u64)
+        hdr.push_byte(':')
+        push_dec_padded(mut hdr, t.second.to_u64(), 2u64)
+        hdr.push_byte('.')
+        push_dec_padded(mut hdr, t.milliseconds.to_u64(), 4u64)
+        hdr.push_str(" T:")
+        push_hex_padded(mut hdr, tid.to_u64(), 4u64, false)
+        hdr.push_byte(' ')
+        vec_extend_bytes(mut data, hdr.view_of())
+    }
+    let limit = sat_sub_u64(TRACE_BUF_SIZE - 1u64, data.len())
+    let body_opt: Option<Vec<u8>> = match AudioDm2Host.format_diagnostic_record(slots.view_of(), limit) {
+        .Some(b) => .Some(move b)
+        .None => fallback_format_record(slots.view_of(), limit)
+    }
+    let .Some(body) = body_opt else { return }
+    push_capped(mut data, body.view_of(), TRACE_BUF_SIZE - 1u64)
+    let newline = !data.is_empty() && data[data.len() - 1u64] == '\n'
+    if newline && TRACE_BUF_SIZE > 2u64 {
+        let _ = (try data.pop()).is_ok()
+        data.push('\r')
+        data.push('\n')
+    }
+    data.push(0u8)
+    st.mmdev_trace_line_start = newline
+    AudioDm2Host.output_debug_string_a(data.view_of())
+}

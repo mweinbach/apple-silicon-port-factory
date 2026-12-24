@@ -1,0 +1,746 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/dmime/ (LGPL-2.1-or-later)
+// Performance clock, segment state, stop and wave PMsg handling adapted from Wine 12.0-rc2
+// dlls/dmime/{performance.c,segment.c,segmentstate.c,graph.c,audiopath.c} (LGPL-2.1-or-later).
+// Copyright (C) 2003-2004 Rok Mandeljc, Raphael Junqueira
+// Copyright (C) 2012, 2014 Michael Stefaniuc
+// Derived from crates/win32-rt/src/misc/dmime.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IDirectMusicPerformance8` 53-slot vtable dispatch and `dmime.dll` class
+/// factory exports.
+namespace win32_t3_audio_dm_2
+
+// ---------------------------------------------------------------------------
+// `IDirectMusicPerformance8` vtable dispatch (53 slots)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_dm_perf_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_PERF) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !guest_write_null_out(a.r8) { return hr_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let ok = iid == IID_IUnknown
+                || iid == IID_IDirectMusicPerformance
+                || iid == IID_IDirectMusicPerformance2
+                || iid == IID_IDirectMusicPerformance8
+            if !ok { return hr_to_rax(E_NOINTERFACE) }
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                o.refs += 1u32
+                st.dm_perfs.insert(e.id, move o)
+            }
+            let _ = guest_wr_u64(a.r8, a.rcx)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(o) = st.dm_perfs.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.dm_perfs.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => perf_release_obj(mut st, e)
+        3u32 => hr_to_rax(perf_init_impl(mut st, e.id, a.rdx, a.r8))
+        4u32 => hr_to_rax(perf_play_segment_ex_impl(
+            mut st, e.id, a.rdx, 0u64, 0u64, a.u32_arg(2u64), a.i64_arg(3u64), a.arg(4u64), 0u64, 0u64,
+        ))
+        5u32 => {
+            let obj = if a.r8 == 0u64 { a.rdx } else { a.r8 }
+            hr_to_rax(perf_stop_ex_impl(mut st, e.id, obj, a.i32_arg(3u64).to_i64(), a.u32_arg(4u64) & (DMUS_SEGF_REFTIME ^ 0xFFFF_FFFFu32)))
+        }
+        6u32 => {
+            if a.rdx == 0u64 || !guest_write_null_out(a.rdx) { return hr_to_rax(E_POINTER) }
+            let mt_time = a.i32_arg(2u64)
+            let snap = match sample_perf_time(mut st, e.id) {
+                .Ok(s) => s
+                .Err(hr) => return hr_to_rax(if hr == DMUS_E_NO_MASTER_CLOCK { DMUS_E_NOT_FOUND } else { hr })
+            }
+            let found: u64 = 0u64
+            if st.dm_perfs.get_view(e.id) is .Some(o) {
+                let i = o.segments.len()
+                let now64 = snap.mt.to_i64()
+                while i > 0u64 {
+                    i -= 1u64
+                    let s = o.segments[i]
+                    if !s.secondary && now64 < s.end
+                        && (mt_time == 0i32 || (s.start <= mt_time && mt_time.to_i64() < s.end))
+                    {
+                        found = s.state
+                        break
+                    }
+                }
+            }
+            if found != 0u64 { safe_com_addref(mut st, found) }
+            prune_finished_segments(mut st, e.id, snap.mt)
+            if found == 0u64 { return hr_to_rax(DMUS_E_NOT_FOUND) }
+            let _ = guest_wr_u64(a.rdx, found)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                o.prepare_time_ms = a.u32_arg(1u64)
+                st.dm_perfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dm_perfs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.prepare_time_ms)
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                o.bumper_length_ms = a.u32_arg(1u64)
+                st.dm_perfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dm_perfs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, o.bumper_length_ms)
+            hr_to_rax(S_OK)
+        }
+        11u32 => hr_to_rax(perf_send_pmsg_impl(mut st, e.base, e.id, a.rdx))
+        12u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_i64(a.r8, 0i64)
+            let .Some(o) = st.dm_perfs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.clock == 0u64 { return hr_to_rax(DMUS_E_NO_MASTER_CLOCK) }
+            let _ = guest_wr_i64(a.r8, perf_music_to_ref(o.tempos.view_of(), a.i32_arg(1u64)))
+            hr_to_rax(S_OK)
+        }
+        13u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_i32(a.r8, 0i32)
+            let .Some(o) = st.dm_perfs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.clock == 0u64 { return hr_to_rax(DMUS_E_NO_MASTER_CLOCK) }
+            let _ = guest_wr_i32(a.r8, perf_ref_to_music(o.tempos.view_of(), a.i64_arg(1u64)))
+            hr_to_rax(S_OK)
+        }
+        14u32 => {
+            let snap = match sample_perf_time(mut st, e.id) {
+                .Ok(s) => s
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            if a.rdx == 0u64 && a.r8 == 0u64 {
+                prune_finished_segments(mut st, e.id, snap.mt)
+                return hr_to_rax(E_POINTER)
+            }
+            let playing = false
+            if st.dm_perfs.get_view(e.id) is .Some(o) {
+                let now64 = snap.mt.to_i64()
+                for i in 0u64..o.segments.len() {
+                    let s = o.segments[i]
+                    if s.start <= snap.mt && now64 < s.end
+                        && ((a.rdx != 0u64 && s.segment == a.rdx) || (a.r8 != 0u64 && s.state == a.r8))
+                    {
+                        playing = true
+                        break
+                    }
+                }
+            }
+            prune_finished_segments(mut st, e.id, snap.mt)
+            hr_to_rax(if playing { S_OK } else { S_FALSE })
+        }
+        15u32 => {
+            match sample_perf_time(mut st, e.id) {
+                .Ok(s) => {
+                    prune_finished_segments(mut st, e.id, s.mt)
+                    if a.rdx != 0u64 { let _ = guest_wr_i64(a.rdx, s.rt) }
+                    if a.r8 != 0u64 { let _ = guest_wr_i32(a.r8, s.mt) }
+                    hr_to_rax(S_OK)
+                }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        16u32 => {
+            if a.r8 == 0u64 || !guest_write_null_out(a.r8) { return hr_to_rax(E_POINTER) }
+            let cb = a.u32_arg(1u64)
+            if cb.to_u64() < DMUS_PMSG_SIZE || cb > 1024u32 * 1024u32 { return hr_to_rax(E_INVALIDARG) }
+            let addr = heap_alloc_zero(mut st, cb.to_u64())
+            if addr == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u32(addr, cb)
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                o.pmsgs.insert(addr, DmPmsgEntry { len: cb.to_u64(), sending: false, refs: 1u32, live: true })
+                st.dm_perfs.insert(e.id, move o)
+            }
+            let _ = guest_wr_u64(a.r8, addr)
+            hr_to_rax(S_OK)
+        }
+        17u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let status: i32 = E_INVALIDARG
+            if st.dm_perfs.get_view(e.id) is .Some(o) {
+                if o.pmsgs.lookup(a.rdx) is .Some(entry) && entry.live {
+                    status = if entry.sending { DMUS_E_CANNOT_FREE } else { S_OK }
+                }
+            }
+            if status != S_OK { return hr_to_rax(status) }
+            perf_pmsg_decref(mut st, e.id, a.rdx, true, false)
+            hr_to_rax(S_OK)
+        }
+        18u32 => {
+            if a.rdx == 0u64 || !guest_write_null_out(a.rdx) { return hr_to_rax(E_POINTER) }
+            let g = if st.dm_perfs.get_view(e.id) is .Some(o) { o.graph } else { 0u64 }
+            if g == 0u64 { return hr_to_rax(DMUS_E_NOT_FOUND) }
+            safe_com_addref(mut st, g)
+            let _ = guest_wr_u64(a.rdx, g)
+            hr_to_rax(S_OK)
+        }
+        19u32 => {
+            safe_com_addref(mut st, a.rdx)
+            let old: u64 = 0u64
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                old = o.graph
+                o.graph = a.rdx
+                st.dm_perfs.insert(e.id, move o)
+            }
+            safe_com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        20u32 => {
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                o.notif_handle = a.rdx
+                st.dm_perfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        21u32 => {
+            if a.rdx == 0u64 || !guest_write_null_out(a.rdx) { return hr_to_rax(E_POINTER) }
+            hr_to_rax(S_FALSE)
+        }
+        22u32 => {
+            let .Some(g) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                let has = for i in 0u64..o.notif_types.len() {
+                    if o.notif_types[i] == g { break true }
+                } else { false }
+                if !has { o.notif_types.push(g) }
+                st.dm_perfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        23u32 => {
+            let .Some(g) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                let kept: Vec<port_bytes.Guid> = []
+                for i in 0u64..o.notif_types.len() {
+                    if o.notif_types[i] != g { kept.push(o.notif_types[i]) }
+                }
+                o.notif_types = move kept
+                st.dm_perfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        24u32 => {
+            if st.dm_perfs.get_view(e.id) is .Some(o) {
+                if !o.inited { return hr_to_rax(DMUS_E_NOT_INIT) }
+                if o.audio_paths_enabled { return hr_to_rax(DMUS_E_AUDIOPATHS_IN_USE) }
+            }
+            let port = a.rdx
+            if port != 0u64 { safe_com_addref(mut st, port) }
+            let new_routes: Option<Map<u32, [DmChannelRoute; 16]>> = .None
+            if port == 0u64 {
+                match build_default_routes(mut st, 1u32, 2u32) {
+                    .Ok(r) => { new_routes = .Some(move r) }
+                    .Err(hr) => return hr_to_rax(hr)
+                }
+            }
+            let old_rel: Vec<u64> = []
+            let hr = S_OK
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                if !o.inited {
+                    hr = DMUS_E_NOT_INIT
+                } else if o.audio_paths_enabled {
+                    hr = DMUS_E_AUDIOPATHS_IN_USE
+                } else {
+                    if port != 0u64 { o.ports.push(port) }
+                    if std.mem.replace(mut new_routes, .None) is .Some(nr) {
+                        let old = std.mem.replace(mut o.routes, move nr)
+                        collect_routes_ports(old, mut old_rel)
+                    }
+                }
+                st.dm_perfs.insert(e.id, move o)
+            }
+            if hr != S_OK && port != 0u64 { old_rel.push(port) }
+            if new_routes is .Some(nr) { collect_routes_ports(nr, mut old_rel) }
+            release_all_ptrs(mut st, old_rel.view_of())
+            hr_to_rax(hr)
+        }
+        25u32 => {
+            if st.dm_perfs.get_view(e.id) is .Some(o) {
+                if o.audio_paths_enabled { return hr_to_rax(DMUS_E_AUDIOPATHS_IN_USE) }
+            }
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let removed: u64 = 0u64
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                let kept: Vec<u64> = []
+                for i in 0u64..o.ports.len() {
+                    if removed == 0u64 && o.ports[i] == a.rdx {
+                        removed = o.ports[i]
+                    } else {
+                        kept.push(o.ports[i])
+                    }
+                }
+                o.ports = move kept
+                st.dm_perfs.insert(e.id, move o)
+            }
+            if removed == 0u64 { return hr_to_rax(DMUS_E_NOT_FOUND) }
+            safe_com_release(mut st, removed)
+            hr_to_rax(S_OK)
+        }
+        26u32 => {
+            let block = a.u32_arg(1u64)
+            let port = a.r8
+            let group = a.u32_arg(3u64)
+            if port == 0u64 { return hr_to_rax(E_POINTER) }
+            if block >= std.u32.MAX / 16u32 - 1u32 { return hr_to_rax(E_INVALIDARG) }
+            if st.dm_perfs.get_view(e.id) is .Some(o) && o.audio_paths_enabled {
+                return hr_to_rax(DMUS_E_AUDIOPATHS_IN_USE)
+            }
+            let blk = make_channel_block(mut st, port, group)
+            let old_rel: Vec<u64> = []
+            let hr = S_OK
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                if o.audio_paths_enabled {
+                    hr = DMUS_E_AUDIOPATHS_IN_USE
+                    collect_block_ports(blk, mut old_rel)
+                } else {
+                    if o.routes.remove(block) is .Some(ob) { collect_block_ports(ob, mut old_rel) }
+                    o.routes.insert(block, blk)
+                }
+                st.dm_perfs.insert(e.id, move o)
+            }
+            release_all_ptrs(mut st, old_rel.view_of())
+            hr_to_rax(hr)
+        }
+        27u32 => {
+            let pch = a.u32_arg(1u64)
+            let port = a.r8
+            let group = a.u32_arg(3u64)
+            let mch = a.u32_arg(4u64)
+            if port == 0u64 { return hr_to_rax(E_POINTER) }
+            if st.dm_perfs.get_view(e.id) is .Some(o) && o.audio_paths_enabled {
+                return hr_to_rax(DMUS_E_AUDIOPATHS_IN_USE)
+            }
+            let has_blk = if st.dm_perfs.get_view(e.id) is .Some(o) { o.routes.contains(pch / 16u32) } else { false }
+            let fresh: Option<[DmChannelRoute; 16]> = if !has_blk {
+                .Some(make_channel_block(mut st, port, 0u32))
+            } else {
+                safe_com_addref(mut st, port)
+                .None
+            }
+            let old_rel: Vec<u64> = []
+            let hr = S_OK
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                if o.audio_paths_enabled {
+                    hr = DMUS_E_AUDIOPATHS_IN_USE
+                    if fresh is .Some(fb) { collect_block_ports(fb, mut old_rel) } else { old_rel.push(port) }
+                } else {
+                    let blk = match o.routes.remove(pch / 16u32) {
+                        .Some(eb) => {
+                            if fresh is .Some(fb) {
+                                // Keep one ref from `fb[0]` for the overwritten slot, release remaining 15.
+                                for k in 1u64..16u64 { old_rel.push(fb[k].port) }
+                            }
+                            eb
+                        }
+                        .None => match fresh {
+                            .Some(fb) => {
+                                // Replacing one slot below; need +1 balanced or keep the existing ref.
+                                safe_com_addref(mut st, port)
+                                fb
+                            }
+                            .None => make_channel_block(mut st, port, 0u32)
+                        }
+                    }
+                    let slot_idx = (pch % 16u32).to_u64()
+                    if blk[slot_idx].port != 0u64 { old_rel.push(blk[slot_idx].port) }
+                    blk[slot_idx] = DmChannelRoute { port, group, channel: mch }
+                    o.routes.insert(pch / 16u32, blk)
+                }
+                st.dm_perfs.insert(e.id, move o)
+            }
+            release_all_ptrs(mut st, old_rel.view_of())
+            hr_to_rax(hr)
+        }
+        28u32 => hr_to_rax(perf_pchannel_info_impl(mut st, e.id, a.u32_arg(1u64), a.r8, a.r9, a.arg(4u64)))
+        29u32 => {
+            if a.rdx == 0u64 || a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let sc = heap_alloc_zero(mut st, 16u64)
+            if sc == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let phr = perf_pchannel_info_impl(mut st, e.id, a.u32_arg(2u64), sc, sc + 8u64, sc + 12u64)
+            let port = guest_rd_u64(sc) ?? 0u64
+            let grp = guest_rd_u32(sc + 8u64) ?? 0u32
+            let mch = guest_rd_u32(sc + 12u64) ?? 0u32
+            heap_free_va(mut st, sc)
+            if phr < 0i32 { return hr_to_rax(phr) }
+            if port == 0u64 { return hr_to_rax(DMUS_E_NOT_FOUND) }
+            let dhr = low_u32(invoke_com_slot(mut st, port, 6u32, [a.rdx, a.r9, a.arg(4u64), a.arg(5u64)])).cast_signed()
+            let pp_port = a.arg(6u64)
+            if pp_port != 0u64 {
+                safe_com_addref(mut st, port)
+                let _ = guest_wr_u64(pp_port, port)
+            }
+            if a.arg(7u64) != 0u64 { let _ = guest_wr_u32(a.arg(7u64), grp) }
+            if a.arg(8u64) != 0u64 { let _ = guest_wr_u32(a.arg(8u64), mch) }
+            safe_com_release(mut st, port)
+            hr_to_rax(dhr)
+        }
+        30u32 => hr_to_rax(S_OK)
+        31u32 => hr_to_rax(perf_get_param_impl(mut st, e.id, a.rdx, a.u32_arg(2u64), a.u32_arg(3u64), a.i32_arg(4u64), a.arg(5u64), a.arg(6u64)))
+        32u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let t = match perf_param_targets(mut st, e.id) {
+                .Ok(v) => v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let segs: [u64; 2] = [if t[1] != 0u64 { t[0] } else { 0u64 }, if t[3] != 0u64 { t[2] } else { 0u64 }]
+            let last: u64 = 0u64
+            let hr = DMUS_E_NOT_FOUND
+            for i in 0u64..2u64 {
+                let seg = segs[i]
+                if seg == 0u64 || seg == last { continue }
+                last = seg
+                hr = low_u32(invoke_com_slot(
+                    mut st,
+                    seg,
+                    19u32,
+                    [a.rdx, a.u32_arg(2u64).to_u64(), a.u32_arg(3u64).to_u64(), a.i32_arg(4u64).cast_unsigned().to_u64(), a.arg(5u64)],
+                )).cast_signed()
+                if hr >= 0i32 || (hr != DMUS_E_TRACK_NOT_FOUND && hr != DMUS_E_NOT_FOUND && hr != DMUS_E_TYPE_UNSUPPORTED) {
+                    break
+                }
+            }
+            safe_com_release(mut st, t[1])
+            safe_com_release(mut st, t[3])
+            hr_to_rax(hr)
+        }
+        33u32 => {
+            let .Some(g) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let sz = a.u32_arg(3u64)
+            let .Some(o) = st.dm_perfs.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if g == GUID_PerfMasterTempo {
+                if sz < 4u32 { return hr_to_rax(E_INVALIDARG) }
+                let _ = guest_wr_f32(a.r8, o.master_tempo)
+                hr_to_rax(S_OK)
+            } else if g == GUID_PerfMasterVolume {
+                if sz < 4u32 { return hr_to_rax(E_INVALIDARG) }
+                let _ = guest_wr_i32(a.r8, o.master_volume)
+                hr_to_rax(S_OK)
+            } else if g == GUID_PerfMasterGrooveLevel {
+                if sz < 1u32 { return hr_to_rax(E_INVALIDARG) }
+                let _ = guest_wr_u8(a.r8, i8_to_u8(o.master_groove))
+                hr_to_rax(S_OK)
+            } else {
+                hr_to_rax(DMUS_E_TYPE_UNSUPPORTED)
+            }
+        }
+        34u32 => {
+            let .Some(g) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let sz = a.u32_arg(3u64)
+            if g == GUID_PerfMasterTempo {
+                if sz < 4u32 { return hr_to_rax(E_INVALIDARG) }
+                let .Some(v) = guest_rd_f32(a.r8) else { return hr_to_rax(E_POINTER) }
+                if !(v >= 0.01f32 && v <= 100.0f32) { return hr_to_rax(DMUS_E_OUT_OF_RANGE) }
+                let need_anchor = false
+                if st.dm_perfs.remove(e.id) is .Some(o) {
+                    if !o.inited || o.master_tempo == v {
+                        o.master_tempo = v
+                    } else {
+                        need_anchor = true
+                    }
+                    st.dm_perfs.insert(e.id, move o)
+                }
+                if !need_anchor { return hr_to_rax(S_OK) }
+                let snap = match sample_perf_time(mut st, e.id) {
+                    .Ok(s) => s
+                    .Err(hr) => return hr_to_rax(hr)
+                }
+                if st.dm_perfs.remove(e.id) is .Some(o) {
+                    let music = perf_music_ticks(o.tempos.view_of(), snap.rt)
+                    let keep: u64 = 0u64
+                    while keep < o.tempos.len() && o.tempos[keep].reference < snap.rt {
+                        keep += 1u64
+                    }
+                    let rebuilt: Vec<DmTempoAnchor> = Vec.with_capacity(keep + 1u64)
+                    for i in 0u64..keep { rebuilt.push(o.tempos[i]) }
+                    rebuilt.push(DmTempoAnchor { reference: snap.rt, music, factor: v })
+                    o.tempos = move rebuilt
+                    o.master_tempo = v
+                    st.dm_perfs.insert(e.id, move o)
+                }
+                prune_finished_segments(mut st, e.id, snap.mt)
+                hr_to_rax(S_OK)
+            } else if g == GUID_PerfMasterVolume {
+                if sz < 4u32 { return hr_to_rax(E_INVALIDARG) }
+                let .Some(v) = guest_rd_i32(a.r8) else { return hr_to_rax(E_POINTER) }
+                if st.dm_perfs.remove(e.id) is .Some(o) {
+                    o.master_volume = v
+                    st.dm_perfs.insert(e.id, move o)
+                }
+                hr_to_rax(S_OK)
+            } else if g == GUID_PerfMasterGrooveLevel {
+                if sz < 1u32 { return hr_to_rax(E_INVALIDARG) }
+                let .Some(v) = guest_rd_u8(a.r8) else { return hr_to_rax(E_POINTER) }
+                if st.dm_perfs.remove(e.id) is .Some(o) {
+                    o.master_groove = u8_to_i8(v)
+                    st.dm_perfs.insert(e.id, move o)
+                }
+                hr_to_rax(S_OK)
+            } else {
+                hr_to_rax(DMUS_E_TYPE_UNSUPPORTED)
+            }
+        }
+        35u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            match sample_perf_time(mut st, e.id) {
+                .Ok(s) => {
+                    prune_finished_segments(mut st, e.id, s.mt)
+                    let _ = guest_wr_i64(a.rdx, sat_add_i64(s.rt, 500_000i64))
+                    hr_to_rax(S_OK)
+                }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        36u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            match sample_perf_time(mut st, e.id) {
+                .Ok(s) => {
+                    prune_finished_segments(mut st, e.id, s.mt)
+                    let bumper = if st.dm_perfs.get_view(e.id) is .Some(o) { o.bumper_length_ms.to_u64().to_i64() } else { 50i64 }
+                    let _ = guest_wr_i64(a.rdx, sat_add_i64(s.rt, bumper * 10_000i64))
+                    hr_to_rax(S_OK)
+                }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        37u32 => {
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                o.time_offset_100ns = sat_add_i64(o.time_offset_100ns, a.i64_arg(1u64))
+                st.dm_perfs.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        38u32 => {
+            let rel: Vec<u64> = []
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                take_perf_playback_refs(mut o, mut rel)
+                st.dm_perfs.insert(e.id, move o)
+            }
+            release_all_ptrs(mut st, rel.view_of())
+            hr_to_rax(S_OK)
+        }
+        39u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_i64(a.r8, a.i64_arg(1u64))
+            hr_to_rax(S_OK)
+        }
+        40u32 => {
+            let pw = a.arg(5u64)
+            if pw == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u16(pw, a.u8_arg(1u64).to_u16())
+            hr_to_rax(S_OK)
+        }
+        41u32 => {
+            let pb = a.arg(5u64)
+            if pb == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u8(pb, (a.u16_arg(1u64) & 0x7Fu16).to_u8())
+            hr_to_rax(S_OK)
+        }
+        42u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let ts_mt = guest_rd_i32(a.r8) ?? 0i32
+            let bpm = std.num.max(guest_rd_u8(a.r8 + 4u64) ?? 4u8, 1u8).to_u32().cast_signed()
+            let beat_b = guest_rd_u8(a.r8 + 5u64) ?? 4u8
+            let beat_len = if beat_b == 0u8 { DMUS_PPQ } else { (DMUS_PPQ * 4i32) / beat_b.to_u32().cast_signed() }
+            let gpb = std.num.max(guest_rd_u16(a.r8 + 6u64) ?? 4u16, 1u16).to_u32().cast_signed()
+            let grid_len = std.num.max(beat_len / gpb, 1i32)
+            let meas_len = beat_len * bpm
+            let rel_raw = sat_sub_i32(a.i32_arg(1u64), ts_mt)
+            let rel = if rel_raw < 0i32 { 0i32 } else { rel_raw }
+            let measure = (rel / meas_len).cast_unsigned().to_u16()
+            let rem_m = rel % meas_len
+            let beat = (rem_m / beat_len).cast_unsigned().to_u8()
+            let rem_b = rem_m % beat_len
+            let grid = (rem_b / grid_len).cast_unsigned().to_u8()
+            let off = (rem_b % grid_len).to_i16()
+            if a.r9 != 0u64 { let _ = guest_wr_u16(a.r9, measure) }
+            if a.arg(4u64) != 0u64 { let _ = guest_wr_u8(a.arg(4u64), beat) }
+            if a.arg(5u64) != 0u64 { let _ = guest_wr_u8(a.arg(5u64), grid) }
+            if a.arg(6u64) != 0u64 { let _ = guest_wr_i16(a.arg(6u64), off) }
+            hr_to_rax(S_OK)
+        }
+        43u32 => {
+            let p_ts = a.arg(5u64)
+            let p_mt = a.arg(6u64)
+            if p_ts == 0u64 || p_mt == 0u64 { return hr_to_rax(E_POINTER) }
+            let ts_mt = guest_rd_i32(p_ts) ?? 0i32
+            let bpm = std.num.max(guest_rd_u8(p_ts + 4u64) ?? 4u8, 1u8).to_u32().cast_signed()
+            let beat_b = guest_rd_u8(p_ts + 5u64) ?? 4u8
+            let beat_len = if beat_b == 0u8 { DMUS_PPQ } else { (DMUS_PPQ * 4i32) / beat_b.to_u32().cast_signed() }
+            let gpb = std.num.max(guest_rd_u16(p_ts + 6u64) ?? 4u16, 1u16).to_u32().cast_signed()
+            let grid_len = std.num.max(beat_len / gpb, 1i32)
+            let mt = ts_mt
+                + a.u16_arg(1u64).to_u32().cast_signed() * bpm * beat_len
+                + a.u8_arg(2u64).to_u32().cast_signed() * beat_len
+                + a.u8_arg(3u64).to_u32().cast_signed() * grid_len
+                + a.i16_arg(4u64).to_i32()
+            let _ = guest_wr_i32(p_mt, mt)
+            hr_to_rax(S_OK)
+        }
+        44u32 => hr_to_rax(perf_init_audio_impl(mut st, e.id, a.rdx, a.r8, a.u32_arg(4u64), a.u32_arg(5u64)))
+        45u32 => hr_to_rax(perf_play_segment_ex_impl(
+            mut st, e.id, a.rdx, a.r8, a.r9, a.u32_arg(4u64), a.i64_arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
+        ))
+        46u32 => hr_to_rax(perf_stop_ex_impl(mut st, e.id, a.rdx, a.i64_arg(2u64), a.u32_arg(3u64)))
+        47u32 => {
+            // ClonePMsg
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let local_len: u64 = 0u64
+            let is_local = false
+            if st.dm_perfs.get_view(e.id) is .Some(o) {
+                if o.pmsgs.lookup(a.rdx) is .Some(entry) && entry.live {
+                    is_local = true
+                    local_len = entry.len
+                }
+            }
+            if !is_local && !is_readable(a.rdx, 4u64) { return hr_to_rax(E_POINTER) }
+            let cb = (guest_rd_u32(a.rdx) ?? 0u32).to_u64()
+            if cb < DMUS_PMSG_SIZE || cb > 1024u64 * 1024u64 || (is_local && cb > local_len) {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let .Some(bytes) = guest_read_vec(a.rdx, cb) else { return hr_to_rax(E_POINTER) }
+            let copy = heap_alloc_zero(mut st, cb)
+            if copy == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            if !guest_write_bytes(copy, bytes.view_of()) {
+                heap_free_va(mut st, copy)
+                return hr_to_rax(E_OUTOFMEMORY)
+            }
+            safe_com_addref(mut st, slice_u64_le(bytes.view_of(), 32u64) ?? 0u64)
+            safe_com_addref(mut st, slice_u64_le(bytes.view_of(), 40u64) ?? 0u64)
+            safe_com_addref(mut st, slice_u64_le(bytes.view_of(), 64u64) ?? 0u64)
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                o.pmsgs.insert(copy, DmPmsgEntry { len: cb, sending: false, refs: 1u32, live: true })
+                st.dm_perfs.insert(e.id, move o)
+            }
+            let _ = guest_wr_u64(a.r8, copy)
+            hr_to_rax(S_OK)
+        }
+        48u32 => hr_to_rax(perf_create_ap_impl(mut st, e.id, a.rdx, a.i32_arg(2u64), a.r9))
+        49u32 => hr_to_rax(perf_create_std_ap_impl(mut st, e.id, a.u32_arg(1u64), a.u32_arg(2u64), a.i32_arg(3u64), a.arg(4u64)))
+        50u32 => {
+            if st.dm_perfs.get_view(e.id) is .Some(o) {
+                if !o.audio_paths_enabled { return hr_to_rax(DMUS_E_AUDIOPATH_INACTIVE) }
+            }
+            safe_com_addref(mut st, a.rdx)
+            let old: u64 = 0u64
+            let hr = S_OK
+            if st.dm_perfs.remove(e.id) is .Some(o) {
+                if !o.audio_paths_enabled {
+                    hr = DMUS_E_AUDIOPATH_INACTIVE
+                    old = a.rdx
+                } else {
+                    old = o.default_path
+                    o.default_path = a.rdx
+                }
+                st.dm_perfs.insert(e.id, move o)
+            }
+            safe_com_release(mut st, old)
+            hr_to_rax(hr)
+        }
+        51u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let ap: u64 = 0u64
+            if st.dm_perfs.get_view(e.id) is .Some(o) {
+                if !o.audio_paths_enabled { return hr_to_rax(DMUS_E_AUDIOPATH_INACTIVE) }
+                ap = o.default_path
+            } else {
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let _ = guest_write_null_out(a.rdx)
+            if ap != 0u64 {
+                safe_com_addref(mut st, ap)
+                let _ = guest_wr_u64(a.rdx, ap)
+            }
+            hr_to_rax(S_OK)
+        }
+        52u32 => {
+            if a.rdx == 0u64 || a.arg(7u64) == 0u64 { return hr_to_rax(E_POINTER) }
+            if a.u32_arg(2u64) != 0u32 { return hr_to_rax(DMUS_E_TRACK_NOT_FOUND) }
+            hr_to_rax(perf_get_param_impl(mut st, e.id, a.rdx, a.u32_arg(3u64), a.u32_arg(4u64), a.i32_arg(5u64), a.arg(6u64), a.arg(7u64)))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `dmime.dll` class factory registration
+// ---------------------------------------------------------------------------
+
+pub fn dmime_supports_clsid(c: port_bytes.Guid) -> bool {
+    c == CLSID_DirectMusicPerformance
+        || c == CLSID_DirectMusicSegment
+        || c == CLSID_DirectMusicSegmentState
+        || c == CLSID_DirectMusicGraph
+        || c == CLSID_DirectMusicAudioPathConfig
+        || c == CLSID_DirectMusicSong
+        || c == CLSID_DirectMusicTempoTrack
+        || c == CLSID_DirectMusicSeqTrack
+        || c == CLSID_DirectMusicSysExTrack
+        || c == CLSID_DirectMusicTimeSigTrack
+        || c == CLSID_DirectMusicParamControlTrack
+        || c == CLSID_DirectMusicMarkerTrack
+        || c == CLSID_DirectMusicLyricsTrack
+        || c == CLSID_DirectMusicSegTriggerTrack
+        || c == CLSID_DirectMusicWaveTrack
+}
+
+pub fn create_dmime_instance(
+    mut st: AudioDm2State,
+    clsid: port_bytes.Guid,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if clsid == CLSID_DirectMusicPerformance {
+        create_dm_performance_qi(mut st, riid_va, ppv_va)
+    } else if clsid == CLSID_DirectMusicSegment {
+        create_dm_segment_qi(mut st, riid_va, ppv_va)
+    } else if clsid == CLSID_DirectMusicSegmentState {
+        let ss = create_dm_segstate(mut st, 0u64, 0u32, -1i32, 0i32)
+        if ss == 0u64 { return E_OUTOFMEMORY }
+        let hr = com_call_qi_ptrs(mut st, ss, riid_va, ppv_va)
+        safe_com_release(mut st, ss)
+        hr
+    } else if clsid == CLSID_DirectMusicGraph {
+        create_dm_graph_qi(mut st, riid_va, ppv_va)
+    } else if clsid == CLSID_DirectMusicAudioPathConfig {
+        create_dm_audiopath_qi(mut st, 1u32, 64u32, false, riid_va, ppv_va)
+    } else if clsid == CLSID_DirectMusicSong {
+        create_dm_simple_qi(mut st, CLSID_DirectMusicSong, riid_va, ppv_va)
+    } else if dmime_supports_clsid(clsid) {
+        create_dm_track_qi(mut st, clsid, riid_va, ppv_va)
+    } else {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+pub fn dmime_dll_get_class_object(
+    mut st: AudioDm2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    dmus_get_class_object(mut st, rclsid, riid, ppv, DM_DOMAIN_DMIME)
+}

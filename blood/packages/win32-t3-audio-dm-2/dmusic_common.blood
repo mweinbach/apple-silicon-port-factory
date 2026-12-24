@@ -1,0 +1,1320 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/dmusic/, dlls/dmime/, dlls/dmloader/ (LGPL-2.1-or-later)
+// Wine 12.0-rc2 dlls/dmusic/dmusic.c, master_IReferenceClock_GetTime.
+// Wine 12.0-rc2 dlls/dmime/tempotrack.c and include/dmusicf.h.
+// Copyright (C) 2003-2004 Rok Mandeljc, 2004 Raphael Junqueira, 2012 Christian Costa (LGPL-2.1-or-later).
+// Derived from crates/win32-rt/src/misc/dmusic/common.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Shared DirectMusic 8 descriptors (`DmusObjectDesc`, `DmObjMeta`), RIFF chunk
+/// parser, `IStream` reader/writer, `IReferenceClock`, in-memory `IStream`,
+/// generic `IDirectMusicObject` + `IPersistStream` (`DmSimpleObj`), generic
+/// `IDirectMusicTrack8` + `IPersistStream` (`DmTrackObj`, including `tetr`
+/// tempo track serialization/lookup), shared `IClassFactory`, and shared
+/// tearoff dispatchers for `IDirectMusicObject` and `IPersistStream`.
+namespace win32_t3_audio_dm_2
+
+// ---------------------------------------------------------------------------
+// Value types & owned COM object state structs
+// ---------------------------------------------------------------------------
+
+pub struct DmusObjectDesc {
+    pub dw_valid_data: u32
+    pub guid_object: port_bytes.Guid
+    pub guid_class: port_bytes.Guid
+    pub ft_date_lo: u32
+    pub ft_date_hi: u32
+    pub ver_ms: u32
+    pub ver_ls: u32
+    pub name: str
+    pub category: str
+    pub file_name: str
+    pub ll_mem_length: i64
+    pub pb_mem_data: u64
+    pub p_stream: u64
+}
+
+pub fn DmusObjectDesc.empty() -> DmusObjectDesc {
+    DmusObjectDesc {
+        dw_valid_data: 0u32
+        guid_object: GUID_NULL
+        guid_class: GUID_NULL
+        ft_date_lo: 0u32
+        ft_date_hi: 0u32
+        ver_ms: 0u32
+        ver_ls: 0u32
+        name: ""
+        category: ""
+        file_name: ""
+        ll_mem_length: 0i64
+        pb_mem_data: 0u64
+        p_stream: 0u64
+    }
+}
+
+pub fn DmusObjectDesc.clone_desc(d: DmusObjectDesc) -> DmusObjectDesc {
+    DmusObjectDesc {
+        dw_valid_data: d.dw_valid_data
+        guid_object: d.guid_object
+        guid_class: d.guid_class
+        ft_date_lo: d.ft_date_lo
+        ft_date_hi: d.ft_date_hi
+        ver_ms: d.ver_ms
+        ver_ls: d.ver_ls
+        name: d.name.clone()
+        category: d.category.clone()
+        file_name: d.file_name.clone()
+        ll_mem_length: d.ll_mem_length
+        pb_mem_data: d.pb_mem_data
+        p_stream: d.p_stream
+    }
+}
+
+pub struct DmObjMeta {
+    pub clsid: port_bytes.Guid
+    pub desc: DmusObjectDesc
+    pub raw_data: Vec<u8>
+    pub dirty: bool
+}
+
+pub fn DmObjMeta.new(clsid: port_bytes.Guid) -> DmObjMeta {
+    let d = DmusObjectDesc.empty()
+    d.guid_class = clsid
+    d.dw_valid_data = DMUS_OBJ_CLASS
+    DmObjMeta { clsid, desc: move d, raw_data: [], dirty: false }
+}
+
+@derive(Copy, Default, Eq)
+pub struct DmusTimeSignature {
+    pub mt_time: i32 = 0i32
+    pub beats_per_measure: u8 = 4u8
+    pub beat: u8 = 4u8
+    pub grids_per_beat: u16 = 4u16
+}
+
+@derive(Copy, Eq)
+pub struct DmClassFactory {
+    pub refs: u32
+    pub domain: u32
+    pub clsid: port_bytes.Guid
+}
+
+@derive(Copy, Eq)
+pub struct DmRefClock {
+    pub refs: u32
+    pub has_last: bool
+    pub last_time: i64
+    pub next_cookie: u64
+}
+
+pub struct DmMemStream {
+    pub refs: u32
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+pub struct DmSimpleObj {
+    pub refs: u32
+    pub meta: DmObjMeta
+}
+
+pub struct DmTrackRawParam {
+    pub guid: port_bytes.Guid
+    pub bytes: Vec<u8>
+}
+
+pub struct DmTrackObj {
+    pub refs: u32
+    pub clsid: port_bytes.Guid
+    pub meta: DmObjMeta
+    pub tempo_bpm: f64
+    pub time_sig: DmusTimeSignature
+    pub notifications: Vec<port_bytes.Guid>
+    pub downloaded: bool
+    pub raw_params: Vec<DmTrackRawParam>
+}
+
+// ---------------------------------------------------------------------------
+// `DmusObjectDesc` guest codec (856 bytes on Win64)
+// ---------------------------------------------------------------------------
+
+priv fn read_fixed_wide_from_buf(buf: [u8], off: u64, cap: u64) -> str {
+    let units: Vec<u16> = []
+    for i in 0u64..cap {
+        let p = off + i * 2u64
+        if p + 2u64 > buf.len() { break }
+        let u = std.bytes.load_u16_le(buf, p)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    utf16_to_str_lossy(units.view_of())
+}
+
+pub fn read_dmus_object_desc(
+    va: u64,
+) -> Option<DmusObjectDesc> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if va == 0u64 || !is_readable(va, 4u64) { return .None }
+    let sz = (guest_rd_u32(va) ?? 0u32).to_u64()
+    if sz == 0u64 || sz > DMUS_OBJECT_DESC_SIZE * 2u64 { return .None }
+    let copy_len = if sz > DMUS_OBJECT_DESC_SIZE { DMUS_OBJECT_DESC_SIZE } else { sz }
+    let .Some(raw) = guest_read_vec(va, copy_len) else { return .None }
+    let buf: Vec<u8> = Vec.with_capacity(DMUS_OBJECT_DESC_SIZE)
+    buf.resize_u8(DMUS_OBJECT_DESC_SIZE, 0u8)
+    for i in 0u64..copy_len { buf[i] = raw[i] }
+    let v = buf.view_of()
+    let d = DmusObjectDesc.empty()
+    d.dw_valid_data = slice_u32_le(v, 0x04u64) ?? 0u32
+    d.guid_object = (try port_bytes.Guid.from_le_slice(v[0x08u64..0x18u64])).ok() ?? GUID_NULL
+    d.guid_class = (try port_bytes.Guid.from_le_slice(v[0x18u64..0x28u64])).ok() ?? GUID_NULL
+    d.ft_date_lo = slice_u32_le(v, 0x28u64) ?? 0u32
+    d.ft_date_hi = slice_u32_le(v, 0x2Cu64) ?? 0u32
+    d.ver_ms = slice_u32_le(v, 0x30u64) ?? 0u32
+    d.ver_ls = slice_u32_le(v, 0x34u64) ?? 0u32
+    d.name = read_fixed_wide_from_buf(v, 0x38u64, DMUS_MAX_NAME)
+    d.category = read_fixed_wide_from_buf(v, 0xB8u64, DMUS_MAX_CATEGORY)
+    d.file_name = read_fixed_wide_from_buf(v, 0x138u64, DMUS_MAX_FILENAME)
+    d.ll_mem_length = u64_to_i64(slice_u64_le(v, 0x340u64) ?? 0u64)
+    d.pb_mem_data = slice_u64_le(v, 0x348u64) ?? 0u64
+    d.p_stream = slice_u64_le(v, 0x350u64) ?? 0u64
+    .Some(move d)
+}
+
+pub fn write_dmus_object_desc(
+    dst: u64,
+    src: DmusObjectDesc,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if dst == 0u64 || !is_readable(dst, 4u64) { return E_POINTER }
+    let dst_sz = (guest_rd_u32(dst) ?? 0u32).to_u64()
+    let copy_len = if dst_sz == 0u64 || dst_sz >= DMUS_OBJECT_DESC_SIZE {
+        DMUS_OBJECT_DESC_SIZE
+    } else {
+        dst_sz
+    }
+    let buf: Vec<u8> = Vec.with_capacity(DMUS_OBJECT_DESC_SIZE)
+    buf.resize_u8(DMUS_OBJECT_DESC_SIZE, 0u8)
+    vec_put_u32_le(mut buf, 0x00u64, low_u32(copy_len))
+    vec_put_u32_le(mut buf, 0x04u64, src.dw_valid_data)
+    let go = src.guid_object.to_le_bytes()
+    let gc = src.guid_class.to_le_bytes()
+    for i in 0u64..16u64 {
+        buf[0x08u64 + i] = go[i]
+        buf[0x18u64 + i] = gc[i]
+    }
+    vec_put_u32_le(mut buf, 0x28u64, src.ft_date_lo)
+    vec_put_u32_le(mut buf, 0x2Cu64, src.ft_date_hi)
+    vec_put_u32_le(mut buf, 0x30u64, src.ver_ms)
+    vec_put_u32_le(mut buf, 0x34u64, src.ver_ls)
+    vec_write_wide_fixed(mut buf, 0x38u64, DMUS_MAX_NAME, src.name)
+    vec_write_wide_fixed(mut buf, 0xB8u64, DMUS_MAX_CATEGORY, src.category)
+    vec_write_wide_fixed(mut buf, 0x138u64, DMUS_MAX_FILENAME, src.file_name)
+    vec_put_u64_le(mut buf, 0x340u64, i64_to_u64(src.ll_mem_length))
+    vec_put_u64_le(mut buf, 0x348u64, src.pb_mem_data)
+    vec_put_u64_le(mut buf, 0x350u64, src.p_stream)
+    if !guest_write_bytes(dst, buf.view_of()[0u64..copy_len]) { return E_POINTER }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// RIFF chunk parser & DirectMusic descriptor extraction
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct RiffSpan {
+    pub id: [u8; 4]
+    pub has_form: bool
+    pub form: [u8; 4]
+    pub start: u64
+    pub end: u64
+}
+
+pub fn fourcc_eq(id: [u8; 4], a: u8, b: u8, c: u8, d: u8) -> bool {
+    id[0] == a && id[1] == b && id[2] == c && id[3] == d
+}
+
+pub fn parse_riff_header(data: [u8]) -> Option<RiffSpan> {
+    if data.len() < 12u64 { return .None }
+    let id: [u8; 4] = [data[0], data[1], data[2], data[3]]
+    if !fourcc_eq(id, 'R', 'I', 'F', 'F') && !fourcc_eq(id, 'L', 'I', 'S', 'T') { return .None }
+    let sz = (slice_u32_le(data, 4u64) ?? 0u32).to_u64()
+    let end = std.num.min(sat_add_u64(8u64, sz), data.len())
+    if end < 12u64 { return .None }
+    .Some(RiffSpan { id, has_form: true, form: [data[8], data[9], data[10], data[11]], start: 12u64, end })
+}
+
+pub fn iter_riff_subchunks(data: [u8], p_start: u64, p_end: u64) -> Vec<RiffSpan> {
+    let out: Vec<RiffSpan> = []
+    let off = p_start
+    let limit = std.num.min(p_end, data.len())
+    while off + 8u64 <= limit {
+        let id: [u8; 4] = [data[off], data[off + 1u64], data[off + 2u64], data[off + 3u64]]
+        let sz = (slice_u32_le(data, off + 4u64) ?? 0u32).to_u64()
+        let ds = off + 8u64
+        let de = std.num.min(sat_add_u64(ds, sz), limit)
+        if (fourcc_eq(id, 'R', 'I', 'F', 'F') || fourcc_eq(id, 'L', 'I', 'S', 'T')) && de >= ds + 4u64 {
+            out.push(RiffSpan {
+                id,
+                has_form: true,
+                form: [data[ds], data[ds + 1u64], data[ds + 2u64], data[ds + 3u64]],
+                start: ds + 4u64,
+                end: de,
+            })
+        } else {
+            out.push(RiffSpan { id, has_form: false, form: [0u8; 4], start: ds, end: de })
+        }
+        let step = sat_add_u64(sz, sz & 1u64)
+        off = sat_add_u64(ds, step)
+    }
+    move out
+}
+
+pub fn parse_dmus_riff_descriptor(data: [u8], clsid: port_bytes.Guid) -> DmusObjectDesc {
+    let desc = DmusObjectDesc.empty()
+    desc.guid_class = clsid
+    desc.dw_valid_data = DMUS_OBJ_CLASS
+    let .Some(root) = parse_riff_header(data) else { return move desc }
+    let subs = iter_riff_subchunks(data, root.start, root.end)
+    for i in 0u64..subs.len() {
+        let sub = subs[i]
+        let slen = sub.end - sub.start
+        if fourcc_eq(sub.id, 'g', 'u', 'i', 'd') && slen >= 16u64 {
+            if (try port_bytes.Guid.from_le_slice(data[sub.start..sub.start + 16u64])) is .Ok(g) {
+                desc.guid_object = g
+                desc.dw_valid_data |= DMUS_OBJ_OBJECT
+            }
+        } else if fourcc_eq(sub.id, 'v', 'e', 'r', 's') && slen >= 8u64 {
+            desc.ver_ms = slice_u32_le(data, sub.start) ?? 0u32
+            desc.ver_ls = slice_u32_le(data, sub.start + 4u64) ?? 0u32
+            desc.dw_valid_data |= DMUS_OBJ_VERSION
+        } else if fourcc_eq(sub.id, 'L', 'I', 'S', 'T') && sub.has_form
+            && (fourcc_eq(sub.form, 'U', 'N', 'F', 'O') || fourcc_eq(sub.form, 'I', 'N', 'F', 'O'))
+        {
+            let infos = iter_riff_subchunks(data, sub.start, sub.end)
+            for j in 0u64..infos.len() {
+                let info = infos[j]
+                let ilen = info.end - info.start
+                if fourcc_eq(info.id, 'U', 'N', 'A', 'M') && ilen >= 2u64 {
+                    let wlen = ilen / 2u64
+                    let units: Vec<u16> = Vec.with_capacity(wlen)
+                    for k in 0u64..wlen {
+                        let u = slice_u16_le(data, info.start + k * 2u64) ?? 0u16
+                        if u == 0u16 { break }
+                        units.push(u)
+                    }
+                    desc.name = utf16_to_str_lossy(units.view_of())
+                    desc.dw_valid_data |= DMUS_OBJ_NAME
+                } else if fourcc_eq(info.id, 'I', 'N', 'A', 'M')
+                    && (desc.dw_valid_data & DMUS_OBJ_NAME) == 0u32
+                    && ilen > 0u64
+                {
+                    let nul = ilen
+                    for k in 0u64..ilen {
+                        if data[info.start + k] == 0u8 { nul = k; break }
+                    }
+                    desc.name = bytes_to_str_utf8_or_lossy(data[info.start..info.start + nul])
+                    desc.dw_valid_data |= DMUS_OBJ_NAME
+                }
+            }
+        }
+    }
+    move desc
+}
+
+pub fn DmObjMeta.apply_set_desc(mut m: DmObjMeta, inc: DmusObjectDesc) {
+    let mask = inc.dw_valid_data
+    if (mask & DMUS_OBJ_OBJECT) != 0u32 { m.desc.guid_object = inc.guid_object; m.desc.dw_valid_data |= DMUS_OBJ_OBJECT }
+    if (mask & DMUS_OBJ_NAME) != 0u32 { m.desc.name = inc.name.clone(); m.desc.dw_valid_data |= DMUS_OBJ_NAME }
+    if (mask & DMUS_OBJ_CATEGORY) != 0u32 { m.desc.category = inc.category.clone(); m.desc.dw_valid_data |= DMUS_OBJ_CATEGORY }
+    if (mask & DMUS_OBJ_FILENAME) != 0u32 { m.desc.file_name = inc.file_name.clone(); m.desc.dw_valid_data |= DMUS_OBJ_FILENAME }
+    if (mask & DMUS_OBJ_VERSION) != 0u32 { m.desc.ver_ms = inc.ver_ms; m.desc.ver_ls = inc.ver_ls; m.desc.dw_valid_data |= DMUS_OBJ_VERSION }
+    if (mask & DMUS_OBJ_DATE) != 0u32 { m.desc.ft_date_lo = inc.ft_date_lo; m.desc.ft_date_hi = inc.ft_date_hi; m.desc.dw_valid_data |= DMUS_OBJ_DATE }
+    m.dirty = true
+}
+
+pub fn DmObjMeta.apply_loaded_bytes(mut m: DmObjMeta, move data: Vec<u8>) {
+    let parsed = parse_dmus_riff_descriptor(data.view_of(), m.clsid)
+    if (parsed.dw_valid_data & DMUS_OBJ_OBJECT) != 0u32 { m.desc.guid_object = parsed.guid_object; m.desc.dw_valid_data |= DMUS_OBJ_OBJECT }
+    if (parsed.dw_valid_data & DMUS_OBJ_NAME) != 0u32 { m.desc.name = parsed.name.clone(); m.desc.dw_valid_data |= DMUS_OBJ_NAME }
+    if (parsed.dw_valid_data & DMUS_OBJ_VERSION) != 0u32 { m.desc.ver_ms = parsed.ver_ms; m.desc.ver_ls = parsed.ver_ls; m.desc.dw_valid_data |= DMUS_OBJ_VERSION }
+    m.desc.dw_valid_data |= DMUS_OBJ_LOADED
+    m.raw_data = move data
+    m.dirty = false
+}
+
+// ---------------------------------------------------------------------------
+// `IStream` helpers (via internal shortcut or `invoke_com_slot`)
+// ---------------------------------------------------------------------------
+
+pub fn read_istream_all(
+    mut st: AudioDm2State,
+    p_stream: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if p_stream == 0u64 { return .Err(E_POINTER) }
+    // Fast-path for owned in-memory stream.
+    if lookup_com_kind(st, p_stream, KIND_DM_MEMSTREAM) is .Some(e) {
+        if st.dm_streams.remove(e.id) is .Some(ms) {
+            let avail = sat_sub_u64(ms.data.len(), ms.pos)
+            let out = vec_slice_copy(ms.data.view_of(), ms.pos, ms.pos + avail)
+            ms.pos += avail
+            st.dm_streams.insert(e.id, move ms)
+            return .Ok(move out)
+        }
+    }
+    let scratch = heap_alloc_zero(mut st, 4104u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let cb_va = scratch + 4096u64
+    let out: Vec<u8> = []
+    let total: u64 = 0u64
+    loop {
+        let _ = guest_wr_u32(cb_va, 0u32)
+        let hr = low_u32(invoke_com_slot(mut st, p_stream, 3u32, [scratch, 4096u64, cb_va])).cast_signed()
+        if hr < 0i32 { heap_free_va(mut st, scratch); return .Err(hr) }
+        let n = (guest_rd_u32(cb_va) ?? 0u32).to_u64()
+        if n > 4096u64 { heap_free_va(mut st, scratch); return .Err(DMUS_E_CANNOTREAD) }
+        if n == 0u64 { break }
+        total += n
+        if total > DMUS_MAX_STREAM_BYTES { heap_free_va(mut st, scratch); return .Err(DMUS_E_CANNOTREAD) }
+        let .Some(chunk) = guest_read_vec(scratch, n) else { heap_free_va(mut st, scratch); return .Err(DMUS_E_CANNOTREAD) }
+        vec_extend_bytes(mut out, chunk.view_of())
+        if hr == S_FALSE { break }
+    }
+    heap_free_va(mut st, scratch)
+    .Ok(move out)
+}
+
+pub fn write_istream_all(
+    mut st: AudioDm2State,
+    p_stream: u64,
+    data: [u8],
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if p_stream == 0u64 { return E_POINTER }
+    if data.is_empty() { return S_OK }
+    if data.len() > std.u32.MAX.to_u64() { return E_INVALIDARG }
+    if lookup_com_kind(st, p_stream, KIND_DM_MEMSTREAM) is .Some(e) {
+        if st.dm_streams.remove(e.id) is .Some(ms) {
+            let .Some(end) = checked_add64(ms.pos, data.len()) else {
+                st.dm_streams.insert(e.id, move ms)
+                return E_OUTOFMEMORY
+            }
+            if end > DMUS_MAX_STREAM_BYTES {
+                st.dm_streams.insert(e.id, move ms)
+                return E_OUTOFMEMORY
+            }
+            if end > ms.data.len() { ms.data.resize_u8(end, 0u8) }
+            for i in 0u64..data.len() { ms.data[ms.pos + i] = data[i] }
+            ms.pos = end
+            st.dm_streams.insert(e.id, move ms)
+            return S_OK
+        }
+    }
+    let scratch = heap_alloc_zero(mut st, data.len() + 8u64)
+    if scratch == 0u64 { return E_OUTOFMEMORY }
+    if !guest_write_bytes(scratch, data) { heap_free_va(mut st, scratch); return E_POINTER }
+    let wr_va = scratch + data.len()
+    let _ = guest_wr_u32(wr_va, 0u32)
+    let hr = low_u32(invoke_com_slot(mut st, p_stream, 4u32, [scratch, data.len(), wr_va])).cast_signed()
+    let written = (guest_rd_u32(wr_va) ?? 0u32).to_u64()
+    heap_free_va(mut st, scratch)
+    if hr >= 0i32 && written != data.len() { DMUS_E_CANNOTWRITE } else { hr }
+}
+
+// ---------------------------------------------------------------------------
+// `IClassFactory` (shared by dmime/dmloader/dmscript/dmsynth)
+// ---------------------------------------------------------------------------
+
+pub fn dmus_get_class_object(
+    mut st: AudioDm2State,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+    domain: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
+    let .Some(clsid) = guest_read_guid(rclsid_va) else { return CLASS_E_CLASSNOTAVAILABLE }
+    let supported = match domain {
+        DM_DOMAIN_DMIME => dmime_supports_clsid(clsid)
+        DM_DOMAIN_DMLOADER => clsid == CLSID_DirectMusicLoader || clsid == CLSID_DirectMusicContainer
+        DM_DOMAIN_DMSCRIPT => dmscript_supports_clsid(clsid)
+        DM_DOMAIN_DMSYNTH => clsid == CLSID_DirectMusicSynth || clsid == CLSID_DirectMusicSynthSink
+        _ => false
+    }
+    if !supported { return CLASS_E_CLASSNOTAVAILABLE }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if iid != IID_IUnknown && iid != IID_IClassFactory { return E_NOINTERFACE }
+    let .Some(id) = alloc_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_object(mut st, KIND_DM_CF, id, [IFACE_DM_CF]) else { return E_OUTOFMEMORY }
+    st.dm_cfs.insert(id, DmClassFactory { refs: 1u32, domain, clsid })
+    if !guest_wr_u64(ppv_va, base) {
+        let _ = st.dm_cfs.remove(id)
+        free_com_object(mut st, base, 1u32)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn dispatch_dm_cf_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_CF) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !guest_write_null_out(a.r8) { return hr_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUnknown && iid != IID_IClassFactory { return hr_to_rax(E_NOINTERFACE) }
+            let .Some(cf) = st.dm_cfs.lookup(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            st.dm_cfs.insert(e.id, DmClassFactory { refs: cf.refs + 1u32, domain: cf.domain, clsid: cf.clsid })
+            let _ = guest_wr_u64(a.r8, a.rcx)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(cf) = st.dm_cfs.lookup(e.id) else { return 0u64 }
+            let nr = cf.refs + 1u32
+            st.dm_cfs.insert(e.id, DmClassFactory { refs: nr, domain: cf.domain, clsid: cf.clsid })
+            nr.to_u64()
+        }
+        2u32 => {
+            let .Some(cf) = st.dm_cfs.lookup(e.id) else { return 0u64 }
+            if cf.refs <= 1u32 {
+                let _ = st.dm_cfs.remove(e.id)
+                free_com_object(mut st, e.base, 1u32)
+                0u64
+            } else {
+                let nr = cf.refs - 1u32
+                st.dm_cfs.insert(e.id, DmClassFactory { refs: nr, domain: cf.domain, clsid: cf.clsid })
+                nr.to_u64()
+            }
+        }
+        3u32 => {
+            if a.r9 == 0u64 || !guest_write_null_out(a.r9) { return hr_to_rax(E_POINTER) }
+            if a.rdx != 0u64 { return hr_to_rax(CLASS_E_NOAGGREGATION) }
+            let .Some(cf) = st.dm_cfs.lookup(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = match cf.domain {
+                DM_DOMAIN_DMIME => create_dmime_instance(mut st, cf.clsid, a.r8, a.r9)
+                DM_DOMAIN_DMLOADER => create_dmloader_instance(mut st, cf.clsid, a.r8, a.r9)
+                DM_DOMAIN_DMSCRIPT => create_dmscript_instance(mut st, cf.clsid, a.r8, a.r9)
+                DM_DOMAIN_DMSYNTH => create_dmsynth_instance(mut st, cf.clsid, a.r8, a.r9)
+                _ => CLASS_E_CLASSNOTAVAILABLE
+            }
+            hr_to_rax(hr)
+        }
+        4u32 => hr_to_rax(S_OK)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IReferenceClock` (7 slots)
+// ---------------------------------------------------------------------------
+
+pub fn create_dm_refclock(mut st: AudioDm2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_id(mut st) else { return 0u64 }
+    let .Some(base) = alloc_com_object(mut st, KIND_DM_REFCLOCK, id, [IFACE_DM_REFCLOCK]) else { return 0u64 }
+    st.dm_clocks.insert(id, DmRefClock { refs: 1u32, has_last: false, last_time: 0i64, next_cookie: 1u64 })
+    base
+}
+
+pub fn dispatch_dm_refclock_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_REFCLOCK) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    let .Some(clk) = st.dm_clocks.lookup(e.id) else { return hr_to_rax(E_INVALIDARG) }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !guest_write_null_out(a.r8) { return hr_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUnknown && iid != IID_IReferenceClock { return hr_to_rax(E_NOINTERFACE) }
+            st.dm_clocks.insert(e.id, DmRefClock { refs: clk.refs + 1u32, has_last: clk.has_last, last_time: clk.last_time, next_cookie: clk.next_cookie })
+            let _ = guest_wr_u64(a.r8, a.rcx)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let nr = clk.refs + 1u32
+            st.dm_clocks.insert(e.id, DmRefClock { refs: nr, has_last: clk.has_last, last_time: clk.last_time, next_cookie: clk.next_cookie })
+            nr.to_u64()
+        }
+        2u32 => {
+            if clk.refs <= 1u32 {
+                let _ = st.dm_clocks.remove(e.id)
+                free_com_object(mut st, e.base, 1u32)
+                0u64
+            } else {
+                let nr = clk.refs - 1u32
+                st.dm_clocks.insert(e.id, DmRefClock { refs: nr, has_last: clk.has_last, last_time: clk.last_time, next_cookie: clk.next_cookie })
+                nr.to_u64()
+            }
+        }
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let now = u64_to_i64(AudioDm2Host.interrupt_time_100ns())
+            if !guest_wr_i64(a.rdx, now) { return hr_to_rax(E_POINTER) }
+            let same = clk.has_last && clk.last_time == now
+            st.dm_clocks.insert(e.id, DmRefClock { refs: clk.refs, has_last: true, last_time: now, next_cookie: clk.next_cookie })
+            hr_to_rax(if same { S_FALSE } else { S_OK })
+        }
+        4u32 | 5u32 => {
+            let pdw = a.arg(4u64)
+            if pdw == 0u64 { return hr_to_rax(E_POINTER) }
+            let c = clk.next_cookie
+            let next = wrapping_add_u64(c, 1u64)
+            st.dm_clocks.insert(e.id, DmRefClock { refs: clk.refs, has_last: clk.has_last, last_time: clk.last_time, next_cookie: if next == 0u64 { 1u64 } else { next } })
+            let _ = guest_wr_u64(pdw, c)
+            hr_to_rax(S_OK)
+        }
+        6u32 => hr_to_rax(S_OK)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In-memory `IStream` (14 slots)
+// ---------------------------------------------------------------------------
+
+pub fn create_dm_memstream(mut st: AudioDm2State, move data: Vec<u8>) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_id(mut st) else { return 0u64 }
+    let .Some(base) = alloc_com_object(mut st, KIND_DM_MEMSTREAM, id, [IFACE_DM_MEMSTREAM]) else { return 0u64 }
+    st.dm_streams.insert(id, DmMemStream { refs: 1u32, data: move data, pos: 0u64 })
+    base
+}
+
+pub fn dispatch_dm_memstream_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_MEMSTREAM) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    if slot == 7u32 {
+        // CopyTo
+        let pstm = a.rdx
+        let cb = a.r8
+        let pcb_r = a.r9
+        let pcb_w = a.arg(4u64)
+        if pstm == 0u64 { return hr_to_rax(E_POINTER) }
+        let .Some(ms) = st.dm_streams.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+        let avail = sat_sub_u64(ms.data.len(), ms.pos)
+        let n = std.num.min(cb, avail)
+        let slice = vec_slice_copy(ms.data.view_of(), ms.pos, ms.pos + n)
+        ms.pos += n
+        st.dm_streams.insert(e.id, move ms)
+        let hr = write_istream_all(mut st, pstm, slice.view_of())
+        if pcb_r != 0u64 { let _ = guest_wr_u64(pcb_r, slice.len()) }
+        if pcb_w != 0u64 { let _ = guest_wr_u64(pcb_w, if hr >= 0i32 { slice.len() } else { 0u64 }) }
+        return hr_to_rax(hr)
+    }
+    let .Some(ms) = st.dm_streams.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+    let ret: u64 = match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !guest_write_null_out(a.r8) {
+                hr_to_rax(E_POINTER)
+            } else if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_ISequentialStream || iid == IID_IStream {
+                    ms.refs += 1u32
+                    let _ = guest_wr_u64(a.r8, a.rcx)
+                    hr_to_rax(S_OK)
+                } else {
+                    hr_to_rax(E_NOINTERFACE)
+                }
+            } else {
+                hr_to_rax(E_POINTER)
+            }
+        }
+        1u32 => { ms.refs += 1u32; ms.refs.to_u64() }
+        2u32 => {
+            if ms.refs <= 1u32 {
+                free_com_object(mut st, e.base, 1u32)
+                return 0u64
+            }
+            ms.refs -= 1u32
+            ms.refs.to_u64()
+        }
+        3u32 => {
+            let pv = a.rdx
+            let cb = a.u32_arg(2u64).to_u64()
+            let pcb_r = a.r9
+            if pv == 0u64 {
+                hr_to_rax(E_POINTER)
+            } else {
+                let avail = sat_sub_u64(ms.data.len(), ms.pos)
+                let n = std.num.min(cb, avail)
+                if n > 0u64 && !guest_write_bytes(pv, ms.data.view_of()[ms.pos..ms.pos + n]) {
+                    hr_to_rax(E_POINTER)
+                } else {
+                    ms.pos += n
+                    if pcb_r != 0u64 { let _ = guest_wr_u32(pcb_r, low_u32(n)) }
+                    hr_to_rax(if n < cb { S_FALSE } else { S_OK })
+                }
+            }
+        }
+        4u32 => {
+            let pv = a.rdx
+            let cb = a.u32_arg(2u64).to_u64()
+            let pcb_w = a.r9
+            if pv == 0u64 {
+                hr_to_rax(E_POINTER)
+            } else if checked_add64(ms.pos, cb) is .Some(end) && end <= DMUS_MAX_STREAM_BYTES {
+                if cb > 0u64 {
+                    if guest_read_vec(pv, cb) is .Some(chunk) {
+                        if end > ms.data.len() { ms.data.resize_u8(end, 0u8) }
+                        for i in 0u64..cb { ms.data[ms.pos + i] = chunk[i] }
+                        ms.pos = end
+                        if pcb_w != 0u64 { let _ = guest_wr_u32(pcb_w, low_u32(cb)) }
+                        hr_to_rax(S_OK)
+                    } else {
+                        hr_to_rax(E_POINTER)
+                    }
+                } else {
+                    if pcb_w != 0u64 { let _ = guest_wr_u32(pcb_w, 0u32) }
+                    hr_to_rax(S_OK)
+                }
+            } else {
+                hr_to_rax(E_OUTOFMEMORY)
+            }
+        }
+        5u32 => {
+            let mv = a.i64_arg(1u64)
+            let origin = a.u32_arg(2u64)
+            let plib = a.r9
+            let base_pos: i64 = match origin {
+                0u32 => 0i64
+                1u32 => u64_to_i64(ms.pos)
+                2u32 => u64_to_i64(ms.data.len())
+                _ => {
+                    st.dm_streams.insert(e.id, move ms)
+                    return hr_to_rax(E_INVALIDARG)
+                }
+            }
+            let next = sat_add_i64(base_pos, mv)
+            if next < 0i64 {
+                hr_to_rax(E_INVALIDARG)
+            } else {
+                ms.pos = i64_to_u64(next)
+                if plib != 0u64 { let _ = guest_wr_u64(plib, ms.pos) }
+                hr_to_rax(S_OK)
+            }
+        }
+        6u32 => {
+            let ns = a.rdx
+            if ns > DMUS_MAX_STREAM_BYTES {
+                hr_to_rax(E_OUTOFMEMORY)
+            } else {
+                if ns > ms.data.len() { ms.data.resize_u8(ns, 0u8) } else { ms.data.truncate(ns) }
+                hr_to_rax(S_OK)
+            }
+        }
+        8u32 => hr_to_rax(S_OK)
+        9u32 | 10u32 | 11u32 => hr_to_rax(E_NOTIMPL)
+        12u32 => {
+            if a.rdx == 0u64 || !guest_zero(a.rdx, 80u64) {
+                hr_to_rax(E_POINTER)
+            } else {
+                let _ = guest_wr_u32(a.rdx + 8u64, 2u32)
+                let _ = guest_wr_u64(a.rdx + 16u64, ms.data.len())
+                hr_to_rax(S_OK)
+            }
+        }
+        13u32 => {
+            if a.rdx == 0u64 {
+                hr_to_rax(E_POINTER)
+            } else {
+                let copy = vec_slice_copy(ms.data.view_of(), 0u64, ms.data.len())
+                let pos = ms.pos
+                st.dm_streams.insert(e.id, move ms)
+                let cva = create_dm_memstream(mut st, move copy)
+                if cva == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+                if lookup_com_kind(st, cva, KIND_DM_MEMSTREAM) is .Some(ce) {
+                    if st.dm_streams.remove(ce.id) is .Some(cms) {
+                        cms.pos = pos
+                        st.dm_streams.insert(ce.id, move cms)
+                    }
+                }
+                let _ = guest_wr_u64(a.rdx, cva)
+                return hr_to_rax(S_OK)
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+    st.dm_streams.insert(e.id, move ms)
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// Generic `DmSimpleObj` (`IDirectMusicObject` + `IPersistStream`)
+// ---------------------------------------------------------------------------
+
+pub fn create_dm_simple_qi(
+    mut st: AudioDm2State,
+    clsid: port_bytes.Guid,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    let off: u64 = if iid == IID_IUnknown || iid == IID_IDirectMusicObject { 0u64 }
+    else if iid == IID_IPersist || iid == IID_IPersistStream { 8u64 }
+    else { return E_NOINTERFACE }
+    let .Some(id) = alloc_id(mut st) else { return E_OUTOFMEMORY }
+    let .Some(base) = alloc_com_object(mut st, KIND_DM_SIMPLE, id, [IFACE_DM_SIMPLE_OBJ, IFACE_DM_SIMPLE_PS]) else { return E_OUTOFMEMORY }
+    st.dm_simples.insert(id, DmSimpleObj { refs: 1u32, meta: DmObjMeta.new(clsid) })
+    let _ = guest_wr_u64(ppv_va, base + off)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Shared `IDirectMusicObject` (6 slots) and `IPersistStream` (8 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dm_meta_ref_op(mut st: AudioDm2State, e: ComEntry, op: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    // op: 1 = AddRef, 2 = Release
+    let delta_add = op == 1u32
+    match e.kind {
+        KIND_DM_SIMPLE => {
+            let .Some(o) = st.dm_simples.remove(e.id) else { return 0u32 }
+            if delta_add { o.refs += 1u32; let r = o.refs; st.dm_simples.insert(e.id, move o); return r }
+            if o.refs <= 1u32 { free_com_object(mut st, e.base, 2u32); return 0u32 }
+            o.refs -= 1u32; let r = o.refs; st.dm_simples.insert(e.id, move o); r
+        }
+        KIND_DM_TRACK => {
+            let .Some(o) = st.dm_tracks.remove(e.id) else { return 0u32 }
+            if delta_add { o.refs += 1u32; let r = o.refs; st.dm_tracks.insert(e.id, move o); return r }
+            if o.refs <= 1u32 { free_com_object(mut st, e.base, 2u32); return 0u32 }
+            o.refs -= 1u32; let r = o.refs; st.dm_tracks.insert(e.id, move o); r
+        }
+        KIND_DM_GRAPH => dm_graph_ref(mut st, e, delta_add)
+        KIND_DM_AUDIOPATH => dm_audiopath_ref(mut st, e, delta_add)
+        KIND_DM_SEGMENT => dm_segment_ref(mut st, e, delta_add)
+        KIND_DM_CONTAINER => dm_container_ref(mut st, e, delta_add)
+        KIND_DM_SCRIPT => dm_script_ref(mut st, e, delta_add)
+        _ => 0u32
+    }
+}
+
+priv fn dm_meta_qi(
+    mut st: AudioDm2State,
+    e: ComEntry,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    let off: i64 = match e.kind {
+        KIND_DM_SIMPLE => if iid == IID_IUnknown || iid == IID_IDirectMusicObject { 0i64 } else if iid == IID_IPersist || iid == IID_IPersistStream { 8i64 } else { -1i64 }
+        KIND_DM_TRACK => if iid == IID_IUnknown || iid == IID_IDirectMusicTrack || iid == IID_IDirectMusicTrack8 { 0i64 } else if iid == IID_IPersist || iid == IID_IPersistStream { 8i64 } else { -1i64 }
+        KIND_DM_GRAPH => if iid == IID_IUnknown || iid == IID_IDirectMusicGraph { 0i64 } else if iid == IID_IDirectMusicObject { 8i64 } else if iid == IID_IPersist || iid == IID_IPersistStream { 16i64 } else { -1i64 }
+        KIND_DM_AUDIOPATH => if iid == IID_IUnknown || iid == IID_IDirectMusicAudioPath { 0i64 } else if iid == IID_IDirectMusicObject { 8i64 } else if iid == IID_IPersist || iid == IID_IPersistStream { 16i64 } else { -1i64 }
+        KIND_DM_SEGMENT => if iid == IID_IUnknown || iid == IID_IDirectMusicSegment || iid == IID_IDirectMusicSegment2 || iid == IID_IDirectMusicSegment8 { 0i64 } else if iid == IID_IDirectMusicObject { 8i64 } else if iid == IID_IPersist || iid == IID_IPersistStream { 16i64 } else { -1i64 }
+        KIND_DM_CONTAINER => if iid == IID_IUnknown || iid == IID_IDirectMusicContainer { 0i64 } else if iid == IID_IDirectMusicObject { 8i64 } else if iid == IID_IPersist || iid == IID_IPersistStream { 16i64 } else { -1i64 }
+        KIND_DM_SCRIPT => if iid == IID_IUnknown || iid == IID_IDirectMusicScript { 0i64 } else if iid == IID_IDirectMusicObject { 8i64 } else if iid == IID_IPersist || iid == IID_IPersistStream { 16i64 } else { -1i64 }
+        _ => -1i64
+    }
+    if off < 0i64 { return E_NOINTERFACE }
+    let _ = dm_meta_ref_op(mut st, e, 1u32)
+    let _ = guest_wr_u64(ppv_va, e.base + i64_to_u64(off))
+    S_OK
+}
+
+priv fn dm_meta_clsid(st: AudioDm2State, e: ComEntry) -> port_bytes.Guid {
+    match e.kind {
+        KIND_DM_SIMPLE => if st.dm_simples.get_view(e.id) is .Some(o) { o.meta.clsid } else { GUID_NULL }
+        KIND_DM_TRACK => if st.dm_tracks.get_view(e.id) is .Some(o) { o.clsid } else { GUID_NULL }
+        KIND_DM_GRAPH => CLSID_DirectMusicGraph
+        KIND_DM_AUDIOPATH => CLSID_DirectMusicAudioPathConfig
+        KIND_DM_SEGMENT => CLSID_DirectMusicSegment
+        KIND_DM_CONTAINER => CLSID_DirectMusicContainer
+        KIND_DM_SCRIPT => CLSID_DirectMusicScript
+        _ => GUID_NULL
+    }
+}
+
+priv fn dm_meta_get_desc_copy(st: AudioDm2State, e: ComEntry) -> Option<DmusObjectDesc> {
+    match e.kind {
+        KIND_DM_SIMPLE => if st.dm_simples.get_view(e.id) is .Some(o) { .Some(o.meta.desc.clone_desc()) } else { .None }
+        KIND_DM_TRACK => if st.dm_tracks.get_view(e.id) is .Some(o) { .Some(o.meta.desc.clone_desc()) } else { .None }
+        KIND_DM_GRAPH => if st.dm_graphs.get_view(e.id) is .Some(o) { .Some(o.meta.desc.clone_desc()) } else { .None }
+        KIND_DM_AUDIOPATH => if st.dm_audiopaths.get_view(e.id) is .Some(o) { .Some(o.meta.desc.clone_desc()) } else { .None }
+        KIND_DM_SEGMENT => if st.dm_segments.get_view(e.id) is .Some(o) { .Some(o.meta.desc.clone_desc()) } else { .None }
+        KIND_DM_CONTAINER => if st.dm_containers.get_view(e.id) is .Some(o) { .Some(o.meta.desc.clone_desc()) } else { .None }
+        KIND_DM_SCRIPT => if st.dm_scripts.get_view(e.id) is .Some(o) { .Some(o.meta.desc.clone_desc()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn dm_meta_set_desc(mut st: AudioDm2State, e: ComEntry, inc: DmusObjectDesc) {
+    match e.kind {
+        KIND_DM_SIMPLE => if st.dm_simples.remove(e.id) is .Some(o) { o.meta.apply_set_desc(inc); st.dm_simples.insert(e.id, move o) }
+        KIND_DM_GRAPH => if st.dm_graphs.remove(e.id) is .Some(o) { o.meta.apply_set_desc(inc); st.dm_graphs.insert(e.id, move o) }
+        KIND_DM_AUDIOPATH => if st.dm_audiopaths.remove(e.id) is .Some(o) { o.meta.apply_set_desc(inc); st.dm_audiopaths.insert(e.id, move o) }
+        KIND_DM_SEGMENT => if st.dm_segments.remove(e.id) is .Some(o) { o.meta.apply_set_desc(inc); st.dm_segments.insert(e.id, move o) }
+        KIND_DM_CONTAINER => if st.dm_containers.remove(e.id) is .Some(o) { o.meta.apply_set_desc(inc); st.dm_containers.insert(e.id, move o) }
+        KIND_DM_SCRIPT => if st.dm_scripts.remove(e.id) is .Some(o) { o.meta.apply_set_desc(inc); st.dm_scripts.insert(e.id, move o) }
+        _ => {}
+    }
+}
+
+priv fn dm_meta_is_dirty(st: AudioDm2State, e: ComEntry) -> bool {
+    match e.kind {
+        KIND_DM_SIMPLE => if st.dm_simples.get_view(e.id) is .Some(o) { o.meta.dirty } else { false }
+        KIND_DM_TRACK => if st.dm_tracks.get_view(e.id) is .Some(o) { o.meta.dirty } else { false }
+        KIND_DM_GRAPH => if st.dm_graphs.get_view(e.id) is .Some(o) { o.meta.dirty } else { false }
+        KIND_DM_AUDIOPATH => if st.dm_audiopaths.get_view(e.id) is .Some(o) { o.meta.dirty } else { false }
+        KIND_DM_SEGMENT => if st.dm_segments.get_view(e.id) is .Some(o) { o.meta.dirty } else { false }
+        KIND_DM_CONTAINER => if st.dm_containers.get_view(e.id) is .Some(o) { o.meta.dirty } else { false }
+        KIND_DM_SCRIPT => if st.dm_scripts.get_view(e.id) is .Some(o) { o.meta.dirty } else { false }
+        _ => false
+    }
+}
+
+priv fn dm_meta_raw_copy(st: AudioDm2State, e: ComEntry) -> Vec<u8> {
+    match e.kind {
+        KIND_DM_SIMPLE => if st.dm_simples.get_view(e.id) is .Some(o) { vec_slice_copy(o.meta.raw_data.view_of(), 0u64, o.meta.raw_data.len()) } else { [] }
+        KIND_DM_TRACK => if st.dm_tracks.get_view(e.id) is .Some(o) { vec_slice_copy(o.meta.raw_data.view_of(), 0u64, o.meta.raw_data.len()) } else { [] }
+        KIND_DM_GRAPH => if st.dm_graphs.get_view(e.id) is .Some(o) { vec_slice_copy(o.meta.raw_data.view_of(), 0u64, o.meta.raw_data.len()) } else { [] }
+        KIND_DM_AUDIOPATH => if st.dm_audiopaths.get_view(e.id) is .Some(o) { vec_slice_copy(o.meta.raw_data.view_of(), 0u64, o.meta.raw_data.len()) } else { [] }
+        KIND_DM_SEGMENT => if st.dm_segments.get_view(e.id) is .Some(o) { vec_slice_copy(o.meta.raw_data.view_of(), 0u64, o.meta.raw_data.len()) } else { [] }
+        KIND_DM_CONTAINER => if st.dm_containers.get_view(e.id) is .Some(o) { vec_slice_copy(o.meta.raw_data.view_of(), 0u64, o.meta.raw_data.len()) } else { [] }
+        KIND_DM_SCRIPT => if st.dm_scripts.get_view(e.id) is .Some(o) { vec_slice_copy(o.meta.raw_data.view_of(), 0u64, o.meta.raw_data.len()) } else { [] }
+        _ => []
+    }
+}
+
+priv fn dm_meta_clear_dirty_if_unchanged(mut st: AudioDm2State, e: ComEntry, saved: [u8]) {
+    match e.kind {
+        KIND_DM_SIMPLE => if st.dm_simples.remove(e.id) is .Some(o) { if bytes_eq(o.meta.raw_data.view_of(), saved) { o.meta.dirty = false }; st.dm_simples.insert(e.id, move o) }
+        KIND_DM_TRACK => if st.dm_tracks.remove(e.id) is .Some(o) { if bytes_eq(o.meta.raw_data.view_of(), saved) { o.meta.dirty = false }; st.dm_tracks.insert(e.id, move o) }
+        KIND_DM_GRAPH => if st.dm_graphs.remove(e.id) is .Some(o) { if bytes_eq(o.meta.raw_data.view_of(), saved) { o.meta.dirty = false }; st.dm_graphs.insert(e.id, move o) }
+        KIND_DM_AUDIOPATH => if st.dm_audiopaths.remove(e.id) is .Some(o) { if bytes_eq(o.meta.raw_data.view_of(), saved) { o.meta.dirty = false }; st.dm_audiopaths.insert(e.id, move o) }
+        KIND_DM_SEGMENT => if st.dm_segments.remove(e.id) is .Some(o) { if bytes_eq(o.meta.raw_data.view_of(), saved) { o.meta.dirty = false }; st.dm_segments.insert(e.id, move o) }
+        KIND_DM_CONTAINER => if st.dm_containers.remove(e.id) is .Some(o) { if bytes_eq(o.meta.raw_data.view_of(), saved) { o.meta.dirty = false }; st.dm_containers.insert(e.id, move o) }
+        KIND_DM_SCRIPT => if st.dm_scripts.remove(e.id) is .Some(o) { if bytes_eq(o.meta.raw_data.view_of(), saved) { o.meta.dirty = false }; st.dm_scripts.insert(e.id, move o) }
+        _ => {}
+    }
+}
+
+priv fn dm_meta_load_bytes(mut st: AudioDm2State, e: ComEntry, move data: Vec<u8>) -> i32 {
+    match e.kind {
+        KIND_DM_SIMPLE => if st.dm_simples.remove(e.id) is .Some(o) { o.meta.apply_loaded_bytes(move data); st.dm_simples.insert(e.id, move o) }
+        KIND_DM_TRACK => {
+            let .Some(o) = st.dm_tracks.remove(e.id) else { return E_INVALIDARG }
+            if o.clsid == CLSID_DirectMusicTempoTrack {
+                let hr = validate_tempo_chunk(data.view_of())
+                if hr < 0i32 { st.dm_tracks.insert(e.id, move o); return hr }
+            }
+            o.meta.apply_loaded_bytes(move data)
+            st.dm_tracks.insert(e.id, move o)
+        }
+        KIND_DM_GRAPH => if st.dm_graphs.remove(e.id) is .Some(o) { o.meta.apply_loaded_bytes(move data); st.dm_graphs.insert(e.id, move o) }
+        KIND_DM_AUDIOPATH => if st.dm_audiopaths.remove(e.id) is .Some(o) { o.meta.apply_loaded_bytes(move data); st.dm_audiopaths.insert(e.id, move o) }
+        KIND_DM_SEGMENT => {
+            let .Some(o) = st.dm_segments.remove(e.id) else { return E_INVALIDARG }
+            if parse_riff_header(data.view_of()) is .Some(root) {
+                let subs = iter_riff_subchunks(data.view_of(), root.start, root.end)
+                for i in 0u64..subs.len() {
+                    let sub = subs[i]
+                    if fourcc_eq(sub.id, 's', 'e', 'g', 'h') && sub.end - sub.start >= 12u64 {
+                        o.repeats = slice_u32_le(data.view_of(), sub.start) ?? 0u32
+                        let l = slice_i32_le(data.view_of(), sub.start + 4u64) ?? 0i32
+                        if l > 0i32 { o.length = l }
+                    }
+                }
+            }
+            o.meta.apply_loaded_bytes(move data)
+            st.dm_segments.insert(e.id, move o)
+        }
+        KIND_DM_CONTAINER => if st.dm_containers.remove(e.id) is .Some(o) { o.meta.apply_loaded_bytes(move data); st.dm_containers.insert(e.id, move o) }
+        KIND_DM_SCRIPT => if st.dm_scripts.remove(e.id) is .Some(o) { o.meta.apply_loaded_bytes(move data); st.dm_scripts.insert(e.id, move o) }
+        _ => return E_INVALIDARG
+    }
+    S_OK
+}
+
+pub fn dispatch_dm_obj_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com(st, a.rcx) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(dm_meta_qi(mut st, e, a.rdx, a.r8))
+        1u32 => dm_meta_ref_op(mut st, e, 1u32).to_u64()
+        2u32 => dm_meta_ref_op(mut st, e, 2u32).to_u64()
+        3u32 => {
+            let .Some(d) = dm_meta_get_desc_copy(st, e) else { return hr_to_rax(E_INVALIDARG) }
+            hr_to_rax(write_dmus_object_desc(a.rdx, d))
+        }
+        4u32 => {
+            let .Some(inc) = read_dmus_object_desc(a.rdx) else { return hr_to_rax(E_POINTER) }
+            dm_meta_set_desc(mut st, e, inc)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let clsid = dm_meta_clsid(st, e)
+            match read_istream_all(mut st, a.rdx) {
+                .Ok(data) => {
+                    let parsed = parse_dmus_riff_descriptor(data.view_of(), clsid)
+                    hr_to_rax(write_dmus_object_desc(a.r8, parsed))
+                }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+pub fn dispatch_dm_ps_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com(st, a.rcx) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(dm_meta_qi(mut st, e, a.rdx, a.r8))
+        1u32 => dm_meta_ref_op(mut st, e, 1u32).to_u64()
+        2u32 => dm_meta_ref_op(mut st, e, 2u32).to_u64()
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let _ = guest_write_guid(a.rdx, dm_meta_clsid(st, e))
+            hr_to_rax(S_OK)
+        }
+        4u32 => hr_to_rax(if dm_meta_is_dirty(st, e) { S_OK } else { S_FALSE })
+        5u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            match read_istream_all(mut st, a.rdx) {
+                .Ok(data) => hr_to_rax(dm_meta_load_bytes(mut st, e, move data))
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        6u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let bytes = dm_meta_raw_copy(st, e)
+            let hr = write_istream_all(mut st, a.rdx, bytes.view_of())
+            if hr >= 0i32 && a.i32_arg(2u64) != 0i32 {
+                dm_meta_clear_dirty_if_unchanged(mut st, e, bytes.view_of())
+            }
+            hr_to_rax(hr)
+        }
+        7u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let sz = dm_meta_raw_copy(st, e).len()
+            let _ = guest_wr_u64(a.rdx, sz)
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic `IDirectMusicTrack8` (18 slots) + `tetr` tempo track codec
+// ---------------------------------------------------------------------------
+
+priv fn validate_tempo_chunk(data: [u8]) -> i32 {
+    if data.len() < 12u64 { return E_FAIL }
+    if data[0] != 't' || data[1] != 'e' || data[2] != 't' || data[3] != 'r' {
+        return DMUS_E_UNSUPPORTED_STREAM
+    }
+    if (slice_u32_le(data, 8u64) ?? 0u32) != 16u32 { return DMUS_E_UNSUPPORTED_STREAM }
+    let sz = (slice_u32_le(data, 4u64) ?? 0u32).to_u64()
+    if sz != data.len() - 8u64 || ((data.len() - 12u64) % 16u64) != 0u64 { return E_FAIL }
+    let count = (data.len() - 12u64) / 16u64
+    let prev_set = false
+    let prev_t: i32 = 0i32
+    for i in 0u64..count {
+        let off = 12u64 + i * 16u64
+        let t = slice_i32_le(data, off) ?? 0i32
+        let bpm = slice_f64_le(data, off + 8u64) ?? 0.0f64
+        if prev_set && t < prev_t { return DMUS_E_OUT_OF_RANGE }
+        if !(bpm >= 1.0f64 && bpm <= 1000.0f64) { return DMUS_E_OUT_OF_RANGE }
+        prev_t = t
+        prev_set = true
+    }
+    S_OK
+}
+
+priv fn set_tempo_at(mut data: Vec<u8>, time: i32, tempo: f64) -> i32 {
+    if !(tempo >= 1.0f64 && tempo <= 1000.0f64) { return DMUS_E_OUT_OF_RANGE }
+    if data.is_empty() {
+        data.push('t'); data.push('e'); data.push('t'); data.push('r')
+        vec_push_u32_le(mut data, 4u32)
+        vec_push_u32_le(mut data, 16u32)
+    }
+    let count = (data.len() - 12u64) / 16u64
+    let idx: u64 = 0u64
+    while idx < count {
+        let t = slice_i32_le(data.view_of(), 12u64 + idx * 16u64) ?? 0i32
+        if t <= time { idx += 1u64 } else { break }
+    }
+    let bits = std.f64.to_bits(tempo)
+    if idx != 0u64 && (slice_i32_le(data.view_of(), 12u64 + (idx - 1u64) * 16u64) ?? 0i32) == time {
+        let pos = 12u64 + (idx - 1u64) * 16u64
+        vec_put_u32_le(mut data, pos, time.cast_unsigned())
+        vec_put_u32_le(mut data, pos + 4u64, 0u32)
+        vec_put_u64_le(mut data, pos + 8u64, bits)
+        return S_OK
+    }
+    let new_sz = data.len() + 8u64
+    if new_sz > std.u32.MAX.to_u64() { return E_OUTOFMEMORY }
+    let end = 12u64 + idx * 16u64
+    let rebuilt: Vec<u8> = Vec.with_capacity(data.len() + 16u64)
+    vec_extend_bytes(mut rebuilt, data.view_of()[0u64..end])
+    vec_push_u32_le(mut rebuilt, time.cast_unsigned())
+    vec_push_u32_le(mut rebuilt, 0u32)
+    vec_push_u64_le(mut rebuilt, bits)
+    vec_extend_bytes(mut rebuilt, data.view_of()[end..data.len()])
+    vec_put_u32_le(mut rebuilt, 4u64, low_u32(new_sz))
+    data = move rebuilt
+    S_OK
+}
+
+pub fn create_dm_track_raw(mut st: AudioDm2State, clsid: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_id(mut st) else { return 0u64 }
+    let .Some(base) = alloc_com_object(mut st, KIND_DM_TRACK, id, [IFACE_DM_TRACK, IFACE_DM_TRACK_PS]) else { return 0u64 }
+    st.dm_tracks.insert(id, DmTrackObj {
+        refs: 1u32
+        clsid
+        meta: DmObjMeta.new(clsid)
+        tempo_bpm: 120.0f64
+        time_sig: DmusTimeSignature.default()
+        notifications: []
+        downloaded: false
+        raw_params: []
+    })
+    base
+}
+
+pub fn create_dm_track_qi(
+    mut st: AudioDm2State,
+    clsid: port_bytes.Guid,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    let off: u64 = if iid == IID_IUnknown || iid == IID_IDirectMusicTrack || iid == IID_IDirectMusicTrack8 { 0u64 }
+    else if iid == IID_IPersist || iid == IID_IPersistStream { 8u64 }
+    else { return E_NOINTERFACE }
+    let base = create_dm_track_raw(mut st, clsid)
+    if base == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(ppv_va, base + off)
+    S_OK
+}
+
+priv fn track_is_param_supported(clsid: port_bytes.Guid, g: port_bytes.Guid) -> bool {
+    if clsid == CLSID_DirectMusicTempoTrack { return g == GUID_TempoParam || g == GUID_EnableTempo }
+    if clsid == CLSID_DirectMusicTimeSigTrack { return g == GUID_TimeSignature || g == GUID_EnableTimeSig }
+    if clsid == CLSID_DirectMusicBandTrack {
+        return g == GUID_BandParam || g == GUID_Download || g == GUID_Unload
+            || g == GUID_DownloadToAudioPath || g == GUID_UnloadFromAudioPath
+            || g == GUID_Clear_All_Bands || g == GUID_StandardMIDIFile
+    }
+    if clsid == CLSID_DirectMusicWaveTrack {
+        return g == GUID_Download || g == GUID_Unload
+            || g == GUID_DownloadToAudioPath || g == GUID_UnloadFromAudioPath
+    }
+    if clsid == CLSID_DirectMusicChordTrack { return g == GUID_ChordParam }
+    if clsid == CLSID_DirectMusicCommandTrack { return g == GUID_CommandParam }
+    if clsid == CLSID_DirectMusicStyleTrack { return g == GUID_IDirectMusicStyle }
+    g == GUID_Download || g == GUID_Unload
+}
+
+priv fn track_get_param_impl(
+    o: DmTrackObj,
+    rguid_va: u64,
+    mt_time: i32,
+    pmt_next: u64,
+    p_param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(g) = guest_read_guid(rguid_va) else { return E_POINTER }
+    if p_param == 0u64 { return E_POINTER }
+    if pmt_next != 0u64 { let _ = guest_wr_i32(pmt_next, 0i32) }
+    if g == GUID_TempoParam && o.clsid == CLSID_DirectMusicTempoTrack {
+        let d = o.meta.raw_data.view_of()
+        if d.len() < 12u64 { return DMUS_E_NOT_FOUND }
+        let count = (d.len() - 12u64) / 16u64
+        if count == 0u64 { return DMUS_E_NOT_FOUND }
+        let next: u64 = 0u64
+        while next < count {
+            if (slice_i32_le(d, 12u64 + next * 16u64) ?? 0i32) <= mt_time { next += 1u64 } else { break }
+        }
+        let cur_idx = if next == 0u64 { 0u64 } else { next - 1u64 }
+        let cur_t = slice_i32_le(d, 12u64 + cur_idx * 16u64) ?? 0i32
+        let cur_bpm = slice_f64_le(d, 12u64 + cur_idx * 16u64 + 8u64) ?? 0.0f64
+        let .Some(offset) = checked_sub_i32(cur_t, mt_time) else { return DMUS_E_OUT_OF_RANGE }
+        let next_time: i32 = if next < count {
+            let nt = slice_i32_le(d, 12u64 + next * 16u64) ?? 0i32
+            let .Some(diff) = checked_sub_i32(nt, mt_time) else { return DMUS_E_OUT_OF_RANGE }
+            diff
+        } else {
+            0i32
+        }
+        let _ = guest_wr_i32(p_param, offset)
+        let _ = guest_wr_f64(p_param + 8u64, cur_bpm)
+        if pmt_next != 0u64 { let _ = guest_wr_i32(pmt_next, next_time) }
+        return S_OK
+    }
+    if g == GUID_TimeSignature && o.clsid == CLSID_DirectMusicTimeSigTrack {
+        let _ = guest_wr_i32(p_param, mt_time)
+        let _ = guest_wr_u8(p_param + 4u64, o.time_sig.beats_per_measure)
+        let _ = guest_wr_u8(p_param + 5u64, o.time_sig.beat)
+        let _ = guest_wr_u16(p_param + 6u64, o.time_sig.grids_per_beat)
+        return S_OK
+    }
+    for i in 0u64..o.raw_params.len() {
+        if o.raw_params[i].guid == g {
+            let _ = guest_write_bytes(p_param, o.raw_params[i].bytes.view_of())
+            return S_OK
+        }
+    }
+    DMUS_E_GET_UNSUPPORTED
+}
+
+priv fn track_set_param_impl(
+    mut o: DmTrackObj,
+    rguid_va: u64,
+    mt_time: i32,
+    p_param: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(g) = guest_read_guid(rguid_va) else { return E_POINTER }
+    if g == GUID_Download || g == GUID_DownloadToAudioPath { o.downloaded = true; return S_OK }
+    if g == GUID_Unload || g == GUID_UnloadFromAudioPath || g == GUID_Clear_All_Bands { o.downloaded = false; return S_OK }
+    if g == GUID_EnableTempo || g == GUID_EnableTimeSig || g == GUID_StandardMIDIFile { return S_OK }
+    if g == GUID_TempoParam && o.clsid == CLSID_DirectMusicTempoTrack {
+        if p_param == 0u64 { return E_POINTER }
+        let .Some(tempo) = guest_rd_f64(p_param + 8u64) else { return E_POINTER }
+        let hr = set_tempo_at(mut o.meta.raw_data, mt_time, tempo)
+        if hr < 0i32 { return hr }
+        o.meta.dirty = true
+        return S_OK
+    }
+    if g == GUID_TimeSignature && p_param != 0u64 {
+        o.time_sig = DmusTimeSignature {
+            mt_time: guest_rd_i32(p_param) ?? 0i32
+            beats_per_measure: guest_rd_u8(p_param + 4u64) ?? 4u8
+            beat: guest_rd_u8(p_param + 5u64) ?? 4u8
+            grids_per_beat: guest_rd_u16(p_param + 6u64) ?? 4u16
+        }
+        return S_OK
+    }
+    DMUS_E_SET_UNSUPPORTED
+}
+
+priv fn track_clone_impl(
+    mut st: AudioDm2State,
+    e: ComEntry,
+    pp_track: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_track == 0u64 || !guest_write_null_out(pp_track) { return E_POINTER }
+    let .Some(src) = st.dm_tracks.get_view(e.id) else { return E_INVALIDARG }
+    let clsid = src.clsid
+    let tempo = src.tempo_bpm
+    let ts = src.time_sig
+    let raw = vec_slice_copy(src.meta.raw_data.view_of(), 0u64, src.meta.raw_data.len())
+    let notifs: Vec<port_bytes.Guid> = []
+    for i in 0u64..src.notifications.len() { notifs.push(src.notifications[i]) }
+    let cva = create_dm_track_raw(mut st, clsid)
+    if cva == 0u64 { return E_OUTOFMEMORY }
+    if lookup_com_kind(st, cva, KIND_DM_TRACK) is .Some(ce) {
+        if st.dm_tracks.remove(ce.id) is .Some(dst) {
+            dst.tempo_bpm = tempo
+            dst.time_sig = ts
+            dst.meta.raw_data = move raw
+            dst.notifications = move notifs
+            st.dm_tracks.insert(ce.id, move dst)
+        }
+    }
+    let _ = guest_wr_u64(pp_track, cva)
+    S_OK
+}
+
+pub fn dispatch_dm_track_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_TRACK) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => hr_to_rax(dm_meta_qi(mut st, e, a.rdx, a.r8))
+        1u32 => dm_meta_ref_op(mut st, e, 1u32).to_u64()
+        2u32 => dm_meta_ref_op(mut st, e, 2u32).to_u64()
+        3u32 => hr_to_rax(S_OK) // Init
+        4u32 => {
+            let pp_sd = a.r9
+            if pp_sd != 0u64 {
+                let tok = st.dm_next_track_token.to_u64()
+                st.dm_next_track_token = wrapping_add_u32(st.dm_next_track_token, 1u32)
+                if st.dm_next_track_token == 0u32 { st.dm_next_track_token = 1u32 }
+                let _ = guest_wr_u64(pp_sd, tok)
+            }
+            hr_to_rax(S_OK)
+        }
+        5u32 => hr_to_rax(S_OK) // EndPlay
+        6u32 | 13u32 => hr_to_rax(DMUS_S_END) // Play / PlayEx
+        7u32 => {
+            let .Some(o) = st.dm_tracks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = track_get_param_impl(o, a.rdx, a.i32_arg(2u64), a.r9, a.arg(4u64))
+            st.dm_tracks.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        8u32 | 15u32 => {
+            let .Some(o) = st.dm_tracks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let hr = track_set_param_impl(mut o, a.rdx, a.i32_arg(2u64), a.r9)
+            st.dm_tracks.insert(e.id, move o)
+            hr_to_rax(hr)
+        }
+        9u32 => {
+            let .Some(g) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let clsid = dm_meta_clsid(st, e)
+            hr_to_rax(if track_is_param_supported(clsid, g) { S_OK } else { DMUS_E_TYPE_UNSUPPORTED })
+        }
+        10u32 => {
+            let .Some(g) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dm_tracks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let has = for i in 0u64..o.notifications.len() {
+                if o.notifications[i] == g { break true }
+            } else { false }
+            if !has { o.notifications.push(g) }
+            st.dm_tracks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            let .Some(g) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dm_tracks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let kept: Vec<port_bytes.Guid> = []
+            for i in 0u64..o.notifications.len() { if o.notifications[i] != g { kept.push(o.notifications[i]) } }
+            o.notifications = move kept
+            st.dm_tracks.insert(e.id, move o)
+            hr_to_rax(S_OK)
+        }
+        12u32 | 16u32 => hr_to_rax(track_clone_impl(mut st, e, a.r9))
+        14u32 => {
+            let prt_next = a.r9
+            let tmp = if prt_next != 0u64 { heap_alloc_zero(mut st, 4u64) } else { 0u64 }
+            let .Some(o) = st.dm_tracks.remove(e.id) else {
+                if tmp != 0u64 { heap_free_va(mut st, tmp) }
+                return hr_to_rax(E_INVALIDARG)
+            }
+            let hr = track_get_param_impl(o, a.rdx, a.i32_arg(2u64), tmp, a.arg(4u64))
+            st.dm_tracks.insert(e.id, move o)
+            if tmp != 0u64 {
+                let nv = guest_rd_i32(tmp) ?? 0i32
+                let _ = guest_wr_i64(prt_next, nv.to_i64())
+                heap_free_va(mut st, tmp)
+            }
+            hr_to_rax(hr)
+        }
+        17u32 => hr_to_rax(track_clone_impl(mut st, e, a.arg(5u64)))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

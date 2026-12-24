@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/msg711.acm/ (LGPL-2.1-or-later)
+// Ported from Wine 11.23 include/msacmdrv.h, include/mmreg.h, and
+// dlls/{imaadp32,msadp32,msg711,msgsm32,l3codeca}.acm/ (LGPL-2.1-or-later)
+// Derived from crates/win32-rt/src/misc/msg711_acm.rs,
+// crates/win32-rt/src/misc/imaadp32_acm/acm_drv.rs, and
+// crates/win32-rt/src/misc/msacm32/codecs.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `msg711_acm.dll` (`msg711.acm`): Microsoft CCITT G.711 A-Law and u-Law Audio
+/// Compression Manager codec driver (`DriverProc`).
+///
+/// Handles standard installable driver lifecycle messages (`DRV_*`),
+/// `ACMDM_DRIVER_DETAILS`, `ACMDM_FORMATTAG_DETAILS`, `ACMDM_FORMAT_DETAILS`,
+/// `ACMDM_FORMAT_SUGGEST`, `ACMDM_STREAM_OPEN`, `ACMDM_STREAM_CLOSE`,
+/// `ACMDM_STREAM_SIZE`, and `ACMDM_STREAM_CONVERT` with ITU-T G.711 A-law,
+/// u-law, and 16-bit PCM conversions matching `msacm32/codecs.rs`.
+namespace win32_t3_audio_dm_2
+
+// DRV_* / ACMDM_* messages
+priv const DRV_LOAD: u32 = 0x0001u32
+priv const DRV_ENABLE: u32 = 0x0002u32
+priv const DRV_OPEN: u32 = 0x0003u32
+priv const DRV_CLOSE: u32 = 0x0004u32
+priv const DRV_DISABLE: u32 = 0x0005u32
+priv const DRV_FREE: u32 = 0x0006u32
+priv const DRV_CONFIGURE: u32 = 0x0007u32
+priv const DRV_QUERYCONFIGURE: u32 = 0x0008u32
+priv const DRV_INSTALL: u32 = 0x0009u32
+priv const DRV_REMOVE: u32 = 0x000Au32
+priv const DRV_EXITSESSION: u32 = 0x000Bu32
+priv const DRV_POWER: u32 = 0x000Fu32
+priv const DRVCNF_OK: u64 = 1u64
+priv const DRVCNF_RESTART: u64 = 2u64
+
+priv const ACMDM_DRIVER_NOTIFY: u32 = 0x6001u32
+priv const ACMDM_DRIVER_DETAILS: u32 = 0x600Au32
+priv const ACMDM_DRIVER_ABOUT: u32 = 0x600Bu32
+priv const ACMDM_HARDWARE_WAVE_CAPS_INPUT: u32 = 0x6014u32
+priv const ACMDM_HARDWARE_WAVE_CAPS_OUTPUT: u32 = 0x6015u32
+priv const ACMDM_FORMATTAG_DETAILS: u32 = 0x6019u32
+priv const ACMDM_FORMAT_DETAILS: u32 = 0x601Au32
+priv const ACMDM_FORMAT_SUGGEST: u32 = 0x601Bu32
+priv const ACMDM_FILTERTAG_DETAILS: u32 = 0x6032u32
+priv const ACMDM_FILTER_DETAILS: u32 = 0x6033u32
+priv const ACMDM_STREAM_OPEN: u32 = 0x604Cu32
+priv const ACMDM_STREAM_CLOSE: u32 = 0x604Du32
+priv const ACMDM_STREAM_SIZE: u32 = 0x604Eu32
+priv const ACMDM_STREAM_CONVERT: u32 = 0x604Fu32
+priv const ACMDM_STREAM_RESET: u32 = 0x6050u32
+priv const ACMDM_STREAM_PREPARE: u32 = 0x6051u32
+priv const ACMDM_STREAM_UNPREPARE: u32 = 0x6052u32
+
+priv const WF_UNKNOWN: u16 = 0x0000u16
+priv const WF_PCM: u16 = 0x0001u16
+priv const WF_ALAW: u16 = 0x0006u16
+priv const WF_MULAW: u16 = 0x0007u16
+
+priv const MM_MICROSOFT: u16 = 0x0001u16
+priv const MM_MSFT_ACM_G711: u16 = 0x0025u16
+priv const FCC_AUDC: u32 = 0x6364_7561u32 // "audc" LE
+priv const ACMDRIVERDETAILS_SUPPORTF_CODEC: u32 = 0x0000_0001u32
+
+priv const PCM_WFX_SIZE: u32 = 16u32
+priv const WFX_SIZE: u32 = 18u32
+priv const ACM_DRV_DETAILS_W_SIZE: u64 = 1804u64
+priv const ACM_FTD_W_SIZE: u64 = 120u64
+priv const ACM_FD_W_SIZE: u64 = 284u64
+
+priv const ACM_FORMATTAGDETAILSF_INDEX: u32 = 0u32
+priv const ACM_FORMATTAGDETAILSF_FORMATTAG: u32 = 1u32
+priv const ACM_FORMATTAGDETAILSF_LARGESTSIZE: u32 = 2u32
+priv const ACM_FORMATDETAILSF_INDEX: u32 = 0u32
+priv const ACM_FORMATDETAILSF_FORMAT: u32 = 1u32
+priv const ACM_FORMATSUGGESTF_WFORMATTAG: u32 = 0x0001_0000u32
+priv const ACM_FORMATSUGGESTF_NCHANNELS: u32 = 0x0002_0000u32
+priv const ACM_FORMATSUGGESTF_NSAMPLESPERSEC: u32 = 0x0004_0000u32
+priv const ACM_FORMATSUGGESTF_WBITSPERSAMPLE: u32 = 0x0008_0000u32
+priv const ACM_STREAMOPENF_QUERY: u32 = 0x0001u32
+priv const ACM_STREAMOPENF_ASYNC: u32 = 0x0002u32
+priv const ACM_STREAMSIZEF_SOURCE: u32 = 0u32
+priv const ACM_STREAMSIZEF_DESTINATION: u32 = 1u32
+priv const ACM_STREAMSIZEF_QUERYMASK: u32 = 0x0Fu32
+
+priv const MMSYSERR_NOERROR: u32 = 0u32
+priv const MMSYSERR_INVALHANDLE: u32 = 5u32
+priv const MMSYSERR_NOMEM: u32 = 7u32
+priv const MMSYSERR_NOTSUPPORTED: u32 = 8u32
+priv const MMSYSERR_INVALPARAM: u32 = 11u32
+priv const ACMERR_NOTPOSSIBLE: u32 = 512u32
+
+@derive(Copy, Default, Eq)
+priv struct G711Wfx {
+    fmt_tag: u16 = 0u16
+    channels: u16 = 0u16
+    rate: u32 = 0u32
+    avg_bps: u32 = 0u32
+    block_align: u16 = 0u16
+    bits: u16 = 0u16
+    cb_size: u16 = 0u16
+}
+
+@derive(Copy, Eq)
+pub struct G711Stream {
+    pub src_tag: u16
+    pub dst_tag: u16
+    pub channels: u16
+    pub min_src_block: u32
+}
+
+priv const STD_CHANNELS: [u16; 8] = [1u16, 2u16, 1u16, 2u16, 1u16, 2u16, 1u16, 2u16]
+priv const STD_RATES: [u32; 8] = [8000u32, 8000u32, 11025u32, 11025u32, 22050u32, 22050u32, 44100u32, 44100u32]
+
+priv fn g711_format_index(w: G711Wfx) -> Option<u32> {
+    let want_bits: u16 = match w.fmt_tag {
+        WF_PCM => 16u16
+        WF_ALAW | WF_MULAW => 8u16
+        _ => return .None
+    }
+    for i in 0u64..8u64 {
+        if w.channels == STD_CHANNELS[i] && w.rate == STD_RATES[i] && w.bits == want_bits {
+            return .Some(low_u32(i))
+        }
+    }
+    if w.channels >= 1u16 && w.channels <= 2u16 && w.bits == want_bits && w.rate > 0u32 {
+        let want_ba = if w.fmt_tag == WF_PCM { w.channels * 2u16 } else { w.channels }
+        if w.block_align == 0u16 || w.block_align == want_ba {
+            return .Some(8u32)
+        }
+    }
+    .None
+}
+
+priv fn read_wfx_bounded(
+    va: u64,
+    cb: u32,
+) -> Option<G711Wfx> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if va == 0u64 || cb < PCM_WFX_SIZE || !is_readable(va, 16u64) { return .None }
+    let tag = guest_rd_u16(va)?
+    let ch = guest_rd_u16(va + 2u64)?
+    let rate = guest_rd_u32(va + 4u64)?
+    let avg = guest_rd_u32(va + 8u64)?
+    let ba = guest_rd_u16(va + 12u64)?
+    let bits = guest_rd_u16(va + 14u64)?
+    let cb_sz = if tag == WF_PCM || cb < WFX_SIZE {
+        0u16
+    } else if is_readable(va + 16u64, 2u64) {
+        guest_rd_u16(va + 16u64) ?? 0u16
+    } else {
+        return .None
+    }
+    .Some(G711Wfx { fmt_tag: tag, channels: ch, rate, avg_bps: avg, block_align: ba, bits, cb_size: cb_sz })
+}
+
+priv fn read_wfx_safe(va: u64) -> Option<G711Wfx> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    read_wfx_bounded(va, WFX_SIZE)
+}
+
+priv fn write_pcm_wfx(dst: u64, ch: u16, rate: u32) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let ba = ch * 2u16
+    let avg = sat_mul_u32(rate, ba.to_u32())
+    if !is_writable(dst, 16u64) { return false }
+    guest_wr_u16(dst, WF_PCM)
+        && guest_wr_u16(dst + 2u64, ch)
+        && guest_wr_u32(dst + 4u64, rate)
+        && guest_wr_u32(dst + 8u64, avg)
+        && guest_wr_u16(dst + 12u64, ba)
+        && guest_wr_u16(dst + 14u64, 16u16)
+}
+
+priv fn write_law_wfx(dst: u64, tag: u16, ch: u16, rate: u32) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let avg = sat_mul_u32(rate, ch.to_u32())
+    if !is_writable(dst, 18u64) { return false }
+    guest_wr_u16(dst, tag)
+        && guest_wr_u16(dst + 2u64, ch)
+        && guest_wr_u32(dst + 4u64, rate)
+        && guest_wr_u32(dst + 8u64, avg)
+        && guest_wr_u16(dst + 12u64, ch)
+        && guest_wr_u16(dst + 14u64, 8u16)
+        && guest_wr_u16(dst + 16u64, 0u16)
+}
+
+priv fn g711_driver_details(padd: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if padd == 0u64 || !is_readable(padd, 4u64) { return MMSYSERR_INVALPARAM }
+    let req = (guest_rd_u32(padd) ?? 0u32).to_u64()
+    if req != 0u64 && req < 4u64 { return MMSYSERR_INVALPARAM }
+    let copy_len = if req == 0u64 || req > ACM_DRV_DETAILS_W_SIZE { ACM_DRV_DETAILS_W_SIZE } else { req }
+    let buf: Vec<u8> = Vec.with_capacity(ACM_DRV_DETAILS_W_SIZE)
+    buf.resize_u8(ACM_DRV_DETAILS_W_SIZE, 0u8)
+    vec_put_u32_le(mut buf, 0x00u64, low_u32(copy_len))
+    vec_put_u32_le(mut buf, 0x04u64, FCC_AUDC)
+    vec_put_u32_le(mut buf, 0x08u64, 0u32)
+    vec_put_u16_le(mut buf, 0x0Cu64, MM_MICROSOFT)
+    vec_put_u16_le(mut buf, 0x0Eu64, MM_MSFT_ACM_G711)
+    vec_put_u32_le(mut buf, 0x10u64, 0x0100_0000u32)
+    vec_put_u32_le(mut buf, 0x14u64, 0x0100_0000u32)
+    vec_put_u32_le(mut buf, 0x18u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
+    vec_put_u32_le(mut buf, 0x1Cu64, 3u32)
+    vec_put_u32_le(mut buf, 0x20u64, 0u32)
+    vec_put_u64_le(mut buf, 0x24u64, 0u64)
+    vec_write_wide_fixed(mut buf, 0x2Cu64, 32u64, "Microsoft CCITT G.711")
+    vec_write_wide_fixed(mut buf, 0x6Cu64, 128u64, "Microsoft CCITT G.711 A-Law and u-Law CODEC")
+    vec_write_wide_fixed(mut buf, 0x16Cu64, 80u64, "Builtin ACM Audio Codec")
+    vec_write_wide_fixed(mut buf, 0x20Cu64, 128u64, "LGPL-2.1-or-later")
+    if !guest_write_bytes(padd, buf.view_of()[0u64..copy_len]) { return MMSYSERR_INVALPARAM }
+    MMSYSERR_NOERROR
+}
+
+priv fn g711_format_tag_details(paftd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if paftd == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(buf) = guest_read_vec(paftd, ACM_FTD_W_SIZE) else { return MMSYSERR_INVALPARAM }
+    let in_idx = slice_u32_le(buf.view_of(), 4u64) ?? 0u32
+    let in_tag = ((slice_u32_le(buf.view_of(), 8u64) ?? 0u32) & 0xFFFFu32).to_u16()
+    let idx: u32 = match dw_query {
+        ACM_FORMATTAGDETAILSF_INDEX => {
+            if in_idx >= 3u32 { return ACMERR_NOTPOSSIBLE }
+            in_idx
+        }
+        ACM_FORMATTAGDETAILSF_LARGESTSIZE => match in_tag {
+            WF_UNKNOWN | WF_ALAW => 1u32
+            WF_PCM => 0u32
+            WF_MULAW => 2u32
+            _ => return ACMERR_NOTPOSSIBLE
+        }
+        ACM_FORMATTAGDETAILSF_FORMATTAG => match in_tag {
+            WF_PCM => 0u32
+            WF_ALAW => 1u32
+            WF_MULAW => 2u32
+            _ => return ACMERR_NOTPOSSIBLE
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    vec_put_u32_le(mut buf, 4u64, idx)
+    vec_put_u32_le(mut buf, 16u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
+    vec_put_u32_le(mut buf, 20u64, 8u32)
+    match idx {
+        0u32 => {
+            vec_put_u32_le(mut buf, 8u64, WF_PCM.to_u32())
+            vec_put_u32_le(mut buf, 12u64, PCM_WFX_SIZE)
+            vec_write_wide_fixed(mut buf, 24u64, 48u64, "PCM")
+        }
+        1u32 => {
+            vec_put_u32_le(mut buf, 8u64, WF_ALAW.to_u32())
+            vec_put_u32_le(mut buf, 12u64, WFX_SIZE)
+            vec_write_wide_fixed(mut buf, 24u64, 48u64, "CCITT A-Law")
+        }
+        _ => {
+            vec_put_u32_le(mut buf, 8u64, WF_MULAW.to_u32())
+            vec_put_u32_le(mut buf, 12u64, WFX_SIZE)
+            vec_write_wide_fixed(mut buf, 24u64, 48u64, "CCITT u-Law")
+        }
+    }
+    if !guest_write_bytes(paftd, buf.view_of()) { return MMSYSERR_INVALPARAM }
+    MMSYSERR_NOERROR
+}
+
+priv fn g711_format_details(pafd: u64, dw_query: u32) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if pafd == 0u64 { return MMSYSERR_INVALPARAM }
+    let .Some(buf) = guest_read_vec(pafd, ACM_FD_W_SIZE) else { return MMSYSERR_INVALPARAM }
+    let fmt_idx = slice_u32_le(buf.view_of(), 4u64) ?? 0u32
+    let fmt_tag = ((slice_u32_le(buf.view_of(), 8u64) ?? 0u32) & 0xFFFFu32).to_u16()
+    let pwfx = slice_u64_le(buf.view_of(), 16u64) ?? 0u64
+    let cbwfx = slice_u32_le(buf.view_of(), 24u64) ?? 0u32
+    if pwfx == 0u64 { return MMSYSERR_INVALPARAM }
+    match dw_query {
+        ACM_FORMATDETAILSF_FORMAT => {
+            let .Some(wfx) = read_wfx_bounded(pwfx, cbwfx) else { return ACMERR_NOTPOSSIBLE }
+            if g711_format_index(wfx).is_none() { return ACMERR_NOTPOSSIBLE }
+        }
+        ACM_FORMATDETAILSF_INDEX => match fmt_tag {
+            WF_PCM => {
+                if cbwfx < PCM_WFX_SIZE || fmt_idx >= 8u32 { return ACMERR_NOTPOSSIBLE }
+                if !write_pcm_wfx(pwfx, STD_CHANNELS[fmt_idx.to_u64()], STD_RATES[fmt_idx.to_u64()]) {
+                    return MMSYSERR_INVALPARAM
+                }
+            }
+            WF_ALAW | WF_MULAW => {
+                if cbwfx < WFX_SIZE || fmt_idx >= 8u32 { return ACMERR_NOTPOSSIBLE }
+                if !write_law_wfx(pwfx, fmt_tag, STD_CHANNELS[fmt_idx.to_u64()], STD_RATES[fmt_idx.to_u64()]) {
+                    return MMSYSERR_INVALPARAM
+                }
+            }
+            _ => return MMSYSERR_INVALPARAM
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    vec_put_u32_le(mut buf, 12u64, ACMDRIVERDETAILS_SUPPORTF_CODEC)
+    vec_write_wide_fixed(mut buf, 28u64, 128u64, "")
+    if !guest_write_bytes(pafd, buf.view_of()) { return MMSYSERR_INVALPARAM }
+    MMSYSERR_NOERROR
+}
+
+priv fn g711_format_suggest(padfs: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if padfs == 0u64 || !is_readable(padfs, 40u64) { return MMSYSERR_INVALPARAM }
+    let fdw = guest_rd_u32(padfs + 4u64) ?? 0u32
+    let pwfx_src = guest_rd_u64(padfs + 8u64) ?? 0u64
+    let cbwfx_src = guest_rd_u32(padfs + 16u64) ?? 0u32
+    let pwfx_dst = guest_rd_u64(padfs + 24u64) ?? 0u64
+    let cbwfx_dst = guest_rd_u32(padfs + 32u64) ?? 0u32
+    if pwfx_src == 0u64 || pwfx_dst == 0u64 || cbwfx_src < PCM_WFX_SIZE || cbwfx_dst < PCM_WFX_SIZE {
+        return ACMERR_NOTPOSSIBLE
+    }
+    let .Some(src) = read_wfx_bounded(pwfx_src, cbwfx_src) else { return ACMERR_NOTPOSSIBLE }
+    if g711_format_index(src).is_none() { return ACMERR_NOTPOSSIBLE }
+    let dst_cur = read_wfx_bounded(pwfx_dst, cbwfx_dst) ?? G711Wfx.default()
+
+    let dst_tag = if (fdw & ACM_FORMATSUGGESTF_WFORMATTAG) != 0u32 {
+        dst_cur.fmt_tag
+    } else if src.fmt_tag == WF_PCM {
+        WF_ALAW
+    } else {
+        WF_PCM
+    }
+    if dst_tag == src.fmt_tag { return ACMERR_NOTPOSSIBLE }
+    let dst_ch = if (fdw & ACM_FORMATSUGGESTF_NCHANNELS) != 0u32 { dst_cur.channels } else { src.channels }
+    let dst_rate = if (fdw & ACM_FORMATSUGGESTF_NSAMPLESPERSEC) != 0u32 { dst_cur.rate } else { src.rate }
+    let dst_bits = if (fdw & ACM_FORMATSUGGESTF_WBITSPERSAMPLE) != 0u32 {
+        dst_cur.bits
+    } else if dst_tag == WF_PCM {
+        16u16
+    } else {
+        8u16
+    }
+    if dst_ch != src.channels || dst_rate != src.rate { return ACMERR_NOTPOSSIBLE }
+    match dst_tag {
+        WF_PCM => {
+            if dst_bits != 16u16 { return ACMERR_NOTPOSSIBLE }
+            if !write_pcm_wfx(pwfx_dst, dst_ch, dst_rate) { return MMSYSERR_INVALPARAM }
+            MMSYSERR_NOERROR
+        }
+        WF_ALAW | WF_MULAW => {
+            if dst_bits != 8u16 || cbwfx_dst < WFX_SIZE { return ACMERR_NOTPOSSIBLE }
+            if !write_law_wfx(pwfx_dst, dst_tag, dst_ch, dst_rate) { return MMSYSERR_INVALPARAM }
+            MMSYSERR_NOERROR
+        }
+        _ => ACMERR_NOTPOSSIBLE
+    }
+}
+
+priv fn g711_stream_open(
+    mut st: AudioDm2State,
+    adsi: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if adsi == 0u64 || !is_readable(adsi, 72u64) { return MMSYSERR_INVALPARAM }
+    let pwfx_src = guest_rd_u64(adsi + 0x08u64) ?? 0u64
+    let pwfx_dst = guest_rd_u64(adsi + 0x10u64) ?? 0u64
+    let fdw_open = guest_rd_u32(adsi + 0x30u64) ?? 0u32
+    if (fdw_open & ACM_STREAMOPENF_ASYNC) != 0u32 { return ACMERR_NOTPOSSIBLE }
+    let .Some(src) = read_wfx_safe(pwfx_src) else { return MMSYSERR_INVALPARAM }
+    let .Some(dst) = read_wfx_safe(pwfx_dst) else { return MMSYSERR_INVALPARAM }
+    if g711_format_index(src).is_none() || g711_format_index(dst).is_none() {
+        return ACMERR_NOTPOSSIBLE
+    }
+    if src.rate != dst.rate || src.channels != dst.channels { return MMSYSERR_NOTSUPPORTED }
+    let ok_pair = (src.fmt_tag == WF_PCM && (dst.fmt_tag == WF_ALAW || dst.fmt_tag == WF_MULAW))
+        || ((src.fmt_tag == WF_ALAW || src.fmt_tag == WF_MULAW) && dst.fmt_tag == WF_PCM)
+        || (src.fmt_tag == WF_ALAW && dst.fmt_tag == WF_MULAW)
+        || (src.fmt_tag == WF_MULAW && dst.fmt_tag == WF_ALAW)
+    if !ok_pair { return MMSYSERR_NOTSUPPORTED }
+    if (fdw_open & ACM_STREAMOPENF_QUERY) != 0u32 { return MMSYSERR_NOERROR }
+    if st.g711_next_id == std.u32.MAX { return MMSYSERR_NOMEM }
+    let id = st.g711_next_id
+    st.g711_next_id += 1u32
+    let min_src = if src.block_align == 0u16 { 1u32 } else { src.block_align.to_u32() }
+    if !is_writable(adsi + 0x38u64, 8u64) || !guest_wr_u64(adsi + 0x38u64, id.to_u64()) {
+        return MMSYSERR_INVALPARAM
+    }
+    st.g711_streams.insert(id, G711Stream {
+        src_tag: src.fmt_tag
+        dst_tag: dst.fmt_tag
+        channels: src.channels
+        min_src_block: min_src
+    })
+    MMSYSERR_NOERROR
+}
+
+priv fn g711_stream_close(
+    mut st: AudioDm2State,
+    adsi: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if adsi == 0u64 || !is_readable(adsi + 0x38u64, 8u64) { return MMSYSERR_INVALPARAM }
+    let dw_drv = guest_rd_u64(adsi + 0x38u64) ?? 0u64
+    if dw_drv == 0u64 { return MMSYSERR_NOERROR }
+    let _ = guest_wr_u64(adsi + 0x38u64, 0u64)
+    if dw_drv > std.u32.MAX.to_u64() { return MMSYSERR_INVALHANDLE }
+    match st.g711_streams.remove(low_u32(dw_drv)) {
+        .Some(_) => MMSYSERR_NOERROR
+        .None => MMSYSERR_INVALHANDLE
+    }
+}
+
+priv fn g711_stream_size(adsi: u64, adss: u64) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if adsi == 0u64 || adss == 0u64 || !is_readable(adsi, 24u64) || !is_readable(adss, 16u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let pwfx_src = guest_rd_u64(adsi + 0x08u64) ?? 0u64
+    let pwfx_dst = guest_rd_u64(adsi + 0x10u64) ?? 0u64
+    let .Some(src) = read_wfx_safe(pwfx_src) else { return MMSYSERR_INVALPARAM }
+    let .Some(dst) = read_wfx_safe(pwfx_dst) else { return MMSYSERR_INVALPARAM }
+    let fdw_size = guest_rd_u32(adss + 4u64) ?? 0u32
+    let cb_src = guest_rd_u32(adss + 8u64) ?? 0u32
+    let cb_dst = guest_rd_u32(adss + 12u64) ?? 0u32
+    let src_law = src.fmt_tag == WF_ALAW || src.fmt_tag == WF_MULAW
+    let dst_law = dst.fmt_tag == WF_ALAW || dst.fmt_tag == WF_MULAW
+    let out_src = cb_src
+    let out_dst = cb_dst
+    match fdw_size & ACM_STREAMSIZEF_QUERYMASK {
+        ACM_STREAMSIZEF_DESTINATION => {
+            if src.fmt_tag == WF_PCM && dst_law { out_src = sat_mul_u32(cb_dst, 2u32) }
+            else if src_law && dst.fmt_tag == WF_PCM { out_src = cb_dst / 2u32 }
+            else if src_law && dst_law { out_src = cb_dst }
+            else { return MMSYSERR_NOTSUPPORTED }
+        }
+        ACM_STREAMSIZEF_SOURCE => {
+            if src.fmt_tag == WF_PCM && dst_law { out_dst = cb_src / 2u32 }
+            else if src_law && dst.fmt_tag == WF_PCM { out_dst = sat_mul_u32(cb_src, 2u32) }
+            else if src_law && dst_law { out_dst = cb_src }
+            else { return MMSYSERR_NOTSUPPORTED }
+        }
+        _ => return MMSYSERR_NOTSUPPORTED
+    }
+    if !is_writable(adss + 8u64, 8u64)
+        || !guest_wr_u32(adss + 8u64, out_src)
+        || !guest_wr_u32(adss + 12u64, out_dst)
+    {
+        return MMSYSERR_INVALPARAM
+    }
+    MMSYSERR_NOERROR
+}
+
+// ---------------------------------------------------------------------------
+// ITU-T G.711 A-Law & u-Law scalar codecs (matches msacm32/codecs.rs)
+// ---------------------------------------------------------------------------
+
+priv const SEG_AEND: [i32; 8] = [0x1Fi32, 0x3Fi32, 0x7Fi32, 0x0FFi32, 0x1FFi32, 0x3FFi32, 0x7FFi32, 0x0FFFi32]
+priv const SEG_UEND: [i32; 8] = [0x3Fi32, 0x7Fi32, 0xFFi32, 0x1FFi32, 0x3FFi32, 0x7FFi32, 0xFFFi32, 0x1FFFi32]
+priv const ULAW_BIAS: i32 = 0x84i32
+priv const ULAW_CLIP: i32 = 8159i32
+
+@overflow(wrap)
+pub fn g711_alaw_to_linear(a_val: u8) -> i16 {
+    let a = a_val ^ 0x55u8
+    let t: i32 = ((a & 0x0Fu8).to_i32()) << 4i32
+    let seg: i32 = ((a & 0x70u8) >> 4u8).to_i32()
+    if seg == 0i32 { t += 8i32 }
+    else if seg == 1i32 { t += 0x108i32 }
+    else { t = (t + 0x108i32) << (seg - 1i32) }
+    if (a & 0x80u8) != 0u8 { t.to_i16() } else { (0i32 - t).to_i16() }
+}
+
+@overflow(wrap)
+pub fn g711_linear_to_alaw(pcm_val: i16) -> u8 {
+    let v: i32 = pcm_val.to_i32() >> 3i32
+    let mask: u8 = if v >= 0i32 { 0xD5u8 } else { 0x55u8 }
+    if v < 0i32 { v = (0i32 - v) - 1i32 }
+    let seg: u32 = 8u32
+    for i in 0u64..8u64 {
+        if v <= SEG_AEND[i] { seg = low_u32(i); break }
+    }
+    if seg >= 8u32 { return 0x7Fu8 ^ mask }
+    let shift: i32 = if seg < 2u32 { 1i32 } else { seg.cast_signed() }
+    let aval: u8 = ((seg << 4u32) | (((v >> shift) & 0x0Fi32).cast_unsigned())).to_u8()
+    aval ^ mask
+}
+
+@overflow(wrap)
+pub fn g711_ulaw_to_linear(u_val: u8) -> i16 {
+    let u = u_val ^ 0xFFu8
+    let t: i32 = ((((u & 0x0Fu8).to_i32()) << 3i32) + ULAW_BIAS) << (((u & 0x70u8) >> 4u8).to_i32())
+    if (u & 0x80u8) != 0u8 { (ULAW_BIAS - t).to_i16() } else { (t - ULAW_BIAS).to_i16() }
+}
+
+@overflow(wrap)
+pub fn g711_linear_to_ulaw(pcm_val: i16) -> u8 {
+    let v: i32 = pcm_val.to_i32() >> 2i32
+    let mask: u8 = if v < 0i32 { 0x7Fu8 } else { 0xFFu8 }
+    if v < 0i32 { v = 0i32 - v }
+    if v > ULAW_CLIP { v = ULAW_CLIP }
+    v += ULAW_BIAS >> 2i32
+    let seg: u32 = 8u32
+    for i in 0u64..8u64 {
+        if v <= SEG_UEND[i] { seg = low_u32(i); break }
+    }
+    if seg >= 8u32 { return 0x7Fu8 ^ mask }
+    let uval: u8 = ((seg << 4u32) | (((v >> (seg.cast_signed() + 1i32)) & 0x0Fi32).cast_unsigned())).to_u8()
+    uval ^ mask
+}
+
+priv fn g711_stream_convert(
+    st: AudioDm2State,
+    adsi: u64,
+    adsh: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if adsi == 0u64 || adsh == 0u64 || !is_readable(adsi + 0x38u64, 8u64) || !is_readable(adsh, 0x38u64) {
+        return MMSYSERR_INVALPARAM
+    }
+    let dw_drv = guest_rd_u64(adsi + 0x38u64) ?? 0u64
+    if dw_drv == 0u64 || dw_drv > std.u32.MAX.to_u64() { return MMSYSERR_INVALHANDLE }
+    let .Some(stream) = st.g711_streams.lookup(low_u32(dw_drv)) else { return MMSYSERR_INVALHANDLE }
+    let pb_src = guest_rd_u64(adsh + 0x10u64) ?? 0u64
+    let cb_src = guest_rd_u32(adsh + 0x18u64) ?? 0u32
+    let pb_dst = guest_rd_u64(adsh + 0x28u64) ?? 0u64
+    let cb_dst = guest_rd_u32(adsh + 0x30u64) ?? 0u32
+    let _ = guest_wr_u32(adsh + 0x1Cu64, 0u32)
+    let _ = guest_wr_u32(adsh + 0x34u64, 0u32)
+    if cb_src == 0u32 || cb_dst == 0u32 || pb_src == 0u64 || pb_dst == 0u64 || cb_src < stream.min_src_block {
+        return MMSYSERR_NOERROR
+    }
+    let ch = if stream.channels == 0u16 { 1u64 } else { stream.channels.to_u64() }
+    let src_bps: u64 = if stream.src_tag == WF_PCM { 2u64 } else { 1u64 }
+    let dst_bps: u64 = if stream.dst_tag == WF_PCM { 2u64 } else { 1u64 }
+    let max_src_frames = cb_src.to_u64() / (ch * src_bps)
+    let max_dst_frames = cb_dst.to_u64() / (ch * dst_bps)
+    let samples = std.num.min(max_src_frames, max_dst_frames) * ch
+    let src_used = samples * src_bps
+    let dst_used = samples * dst_bps
+    if samples == 0u64 { return MMSYSERR_NOERROR }
+    let .Some(src_bytes) = guest_read_vec(pb_src, src_used) else { return MMSYSERR_INVALPARAM }
+    let dst_bytes: Vec<u8> = Vec.with_capacity(dst_used)
+    for i in 0u64..samples {
+        if stream.src_tag == WF_PCM && stream.dst_tag == WF_ALAW {
+            let s = u16_to_i16(std.bytes.load_u16_le(src_bytes.view_of(), i * 2u64))
+            dst_bytes.push(g711_linear_to_alaw(s))
+        } else if stream.src_tag == WF_PCM && stream.dst_tag == WF_MULAW {
+            let s = u16_to_i16(std.bytes.load_u16_le(src_bytes.view_of(), i * 2u64))
+            dst_bytes.push(g711_linear_to_ulaw(s))
+        } else if stream.src_tag == WF_ALAW && stream.dst_tag == WF_PCM {
+            let s = g711_alaw_to_linear(src_bytes[i])
+            vec_push_u16_le(mut dst_bytes, i16_to_u16(s))
+        } else if stream.src_tag == WF_MULAW && stream.dst_tag == WF_PCM {
+            let s = g711_ulaw_to_linear(src_bytes[i])
+            vec_push_u16_le(mut dst_bytes, i16_to_u16(s))
+        } else if stream.src_tag == WF_ALAW && stream.dst_tag == WF_MULAW {
+            dst_bytes.push(g711_linear_to_ulaw(g711_alaw_to_linear(src_bytes[i])))
+        } else {
+            dst_bytes.push(g711_linear_to_alaw(g711_ulaw_to_linear(src_bytes[i])))
+        }
+    }
+    if !guest_write_bytes(pb_dst, dst_bytes.view_of()) { return MMSYSERR_INVALPARAM }
+    let _ = guest_wr_u32(adsh + 0x1Cu64, low_u32(src_used))
+    let _ = guest_wr_u32(adsh + 0x34u64, low_u32(dst_used))
+    MMSYSERR_NOERROR
+}
+
+/// Exported ACM driver entry point (`msg711_acm.dll!DriverProc` / `msg711.acm!DriverProc`).
+pub fn msg711_driver_proc(
+    mut st: AudioDm2State,
+    _dw_dev_id: u64,
+    _h_driv: u64,
+    w_msg: u32,
+    l_param1: u64,
+    l_param2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    match w_msg {
+        DRV_LOAD | DRV_FREE | DRV_OPEN | DRV_CLOSE | DRV_ENABLE | DRV_DISABLE | DRV_QUERYCONFIGURE => 1u64
+        DRV_CONFIGURE => DRVCNF_OK
+        DRV_INSTALL | DRV_REMOVE => DRVCNF_RESTART
+        ACMDM_DRIVER_NOTIFY | ACMDM_STREAM_PREPARE | ACMDM_STREAM_UNPREPARE => MMSYSERR_NOERROR.to_u64()
+        ACMDM_DRIVER_ABOUT
+        | ACMDM_HARDWARE_WAVE_CAPS_INPUT
+        | ACMDM_HARDWARE_WAVE_CAPS_OUTPUT
+        | ACMDM_FILTERTAG_DETAILS
+        | ACMDM_FILTER_DETAILS
+        | ACMDM_STREAM_RESET => MMSYSERR_NOTSUPPORTED.to_u64()
+        ACMDM_DRIVER_DETAILS => g711_driver_details(l_param1).to_u64()
+        ACMDM_FORMATTAG_DETAILS => g711_format_tag_details(l_param1, low_u32(l_param2)).to_u64()
+        ACMDM_FORMAT_DETAILS => g711_format_details(l_param1, low_u32(l_param2)).to_u64()
+        ACMDM_FORMAT_SUGGEST => g711_format_suggest(l_param1).to_u64()
+        ACMDM_STREAM_OPEN => g711_stream_open(mut st, l_param1).to_u64()
+        ACMDM_STREAM_CLOSE => g711_stream_close(mut st, l_param1).to_u64()
+        ACMDM_STREAM_SIZE => g711_stream_size(l_param1, l_param2).to_u64()
+        ACMDM_STREAM_CONVERT => g711_stream_convert(st, l_param1, l_param2).to_u64()
+        DRV_EXITSESSION | DRV_POWER => 1u64
+        _ => 0u64
+    }
+}

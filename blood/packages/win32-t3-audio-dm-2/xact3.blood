@@ -1,0 +1,721 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/xactengine3_7/ and include/xact3.h (LGPL-2.1-or-later)
+// Derived from crates/win32-rt/src/misc/xactengine3_7.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `xactengine3_7.dll`: Microsoft XACT3 runtime (`IXACT3Engine` 24 slots,
+/// non-`IUnknown` `IXACT3SoundBank` 8 slots, `IXACT3WaveBank` 8 slots,
+/// `IXACT3Cue` 12 slots, `IXACT3Wave` 9 slots, `IClassFactory` 5 slots).
+///
+/// The 4 `f32`-taking COM methods read their `f32` operand from Win64 XMM lanes
+/// via `Win64Args.f32_arg`:
+/// - `IXACT3Cue::SetVariable` (slot 6, `XMM2`)
+/// - `IXACT3Wave::SetVolume` (slot 6, `XMM1`)
+/// - `IXACT3Engine::SetVolume` (slot 19, `XMM2`)
+/// - `IXACT3Engine::SetGlobalVariable` (slot 22, `XMM2`)
+namespace win32_t3_audio_dm_2
+
+priv const XACTINDEX_INVALID: u16 = 0xFFFFu16
+priv const XACTVARIABLEINDEX_INVALID: u16 = 0xFFFFu16
+priv const XACTCATEGORY_INVALID: u16 = 0xFFFFu16
+
+priv const XACT_STATE_PREPARED: u32 = 0x0000_0004u32
+priv const XACT_STATE_PLAYING: u32 = 0x0000_0008u32
+priv const XACT_STATE_STOPPED: u32 = 0x0000_0020u32
+priv const XACT_STATE_PAUSED: u32 = 0x0000_0040u32
+priv const XACT_STATE_INUSE: u32 = 0x0000_0080u32
+
+priv const XACTNOTE_CUEPREPARED: u8 = 1u8
+priv const XACTNOTE_CUEPLAY: u8 = 2u8
+priv const XACTNOTE_CUESTOP: u8 = 3u8
+priv const XACTNOTE_CUEDESTROYED: u8 = 4u8
+priv const XACTNOTE_SOUNDBANKDESTROYED: u8 = 6u8
+priv const XACTNOTE_WAVEBANKDESTROYED: u8 = 7u8
+priv const XACTNOTE_LOCALVARCHANGED: u8 = 8u8
+priv const XACTNOTE_GLOBALVARCHANGED: u8 = 9u8
+priv const XACTNOTE_WAVEPREPARED: u8 = 12u8
+priv const XACTNOTE_WAVEPLAY: u8 = 13u8
+priv const XACTNOTE_WAVESTOP: u8 = 14u8
+priv const XACTNOTE_WAVEDESTROYED: u8 = 16u8
+priv const XACTNOTE_WAVEBANKPREPARED: u8 = 17u8
+priv const XACTNOTE_WAVEBANKSTREAMING_INVALID: u8 = 18u8
+priv const XACT_FLAG_NOTE_PERSIST: u8 = 0x01u8
+
+priv const XACT_MAX_BANK_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// State structs
+// ---------------------------------------------------------------------------
+
+pub struct XactCategory {
+    pub name: str
+    pub volume: f32
+    pub paused: bool
+}
+
+pub struct XactVariable {
+    pub name: str
+    pub value: f32
+    pub min_value: f32
+    pub max_value: f32
+    pub is_global: bool
+}
+
+@derive(Copy, Default, Eq)
+pub struct XactSampleRegion {
+    pub start_sample: u32 = 0u32
+    pub total_samples: u32 = 0u32
+}
+
+pub struct XactWaveEntry {
+    pub name: str
+    pub format_value: u32
+    pub duration_samples: u32
+    pub loop_region: XactSampleRegion
+    pub play_offset: u32
+    pub play_length: u32
+}
+
+pub struct XactCueEntry {
+    pub name: str
+    pub category: u16
+    pub volume: f32
+    pub pitch: i16
+    pub max_instances: u8
+    pub current_instances: u8
+}
+
+@derive(Copy, Eq)
+pub struct XactNoteReg {
+    pub ntype: u8
+    pub flags: u8
+    pub sb: u64
+    pub wb: u64
+    pub cue: u64
+    pub wave: u64
+    pub cue_idx: u16
+    pub wave_idx: u16
+    pub ctx: u64
+}
+
+@derive(Copy, Eq)
+pub struct XactNote {
+    pub ntype: u8
+    pub time_stamp: i32
+    pub ctx: u64
+    pub payload: [u8; 36]
+}
+
+@derive(Copy, Eq)
+pub struct XactFactoryObj {
+    pub refs: u32
+}
+
+pub struct XactEngineObj {
+    pub refs: u32
+    pub initialized: bool
+    pub notification_cb: u64
+    pub categories: Vec<XactCategory>
+    pub variables: Vec<XactVariable>
+    pub registrations: Vec<XactNoteReg>
+    pub pending: Vec<XactNote>
+}
+
+pub struct XactSoundBankObj {
+    pub engine_id: u32
+    pub cues: Vec<XactCueEntry>
+    pub in_use: u32
+}
+
+pub struct XactWaveBankObj {
+    pub engine_id: u32
+    pub bank_name: str
+    pub streaming: bool
+    pub entries: Vec<XactWaveEntry>
+    pub in_use: u32
+}
+
+pub struct XactCueObj {
+    pub engine_id: u32
+    pub sb_va: u64
+    pub cue_index: u16
+    pub name: str
+    pub category: u16
+    pub play_state: u32
+    pub volume: f32
+    pub pitch: i16
+    pub vars: Vec<XactVariable>
+    pub matrix: Vec<f32>
+}
+
+pub struct XactWaveObj {
+    pub engine_id: u32
+    pub wb_va: u64
+    pub wave_index: u16
+    pub name: str
+    pub format_value: u32
+    pub duration_samples: u32
+    pub loop_region: XactSampleRegion
+    pub streaming: bool
+    pub background_music: bool
+    pub play_state: u32
+    pub pitch: i16
+    pub volume: f32
+    pub matrix: Vec<f32>
+}
+
+// ---------------------------------------------------------------------------
+// Defaults & binary parsers (`XGSF`, `WBND`, `SDBK`)
+// ---------------------------------------------------------------------------
+
+priv fn clone_xact_vars(src: [XactVariable]) -> Vec<XactVariable> {
+    let out: Vec<XactVariable> = Vec.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push(XactVariable {
+            name: src[i].name.clone()
+            value: src[i].value
+            min_value: src[i].min_value
+            max_value: src[i].max_value
+            is_global: src[i].is_global
+        })
+    }
+    move out
+}
+
+priv fn default_xact_categories() -> Vec<XactCategory> {
+    [
+        XactCategory { name: "Global", volume: 1.0f32, paused: false },
+        XactCategory { name: "Default", volume: 1.0f32, paused: false },
+        XactCategory { name: "Music", volume: 1.0f32, paused: false },
+    ]
+}
+
+priv fn default_xact_variables() -> Vec<XactVariable> {
+    [
+        XactVariable { name: "OrientationAngle", value: 0.0f32, min_value: 0.0f32, max_value: 180.0f32, is_global: false },
+        XactVariable { name: "DopplerPitchScalar", value: 1.0f32, min_value: 0.0f32, max_value: 100.0f32, is_global: false },
+        XactVariable { name: "SpeedOfSound", value: 343.5f32, min_value: 0.0f32, max_value: 1_000_000.0f32, is_global: true },
+        XactVariable { name: "NumCueInstances", value: 0.0f32, min_value: 0.0f32, max_value: 255.0f32, is_global: false },
+        XactVariable { name: "Distance", value: 0.0f32, min_value: 0.0f32, max_value: std.f32.MAX, is_global: false },
+        XactVariable { name: "AttackTime", value: 0.0f32, min_value: 0.0f32, max_value: 100.0f32, is_global: false },
+        XactVariable { name: "ReleaseTime", value: 0.0f32, min_value: 0.0f32, max_value: 100.0f32, is_global: false },
+    ]
+}
+
+priv struct ParsedXgs {
+    pub categories: Vec<XactCategory>
+    pub variables: Vec<XactVariable>
+}
+
+priv fn parse_xgsf(data: [u8]) -> Result<ParsedXgs, i32> {
+    if data.len() < 76u64 { return .Err(XACTENGINE_E_INVALIDDATA) }
+    let m: [u8; 4] = [data[0], data[1], data[2], data[3]]
+    if !fourcc_eq(m, 'X', 'G', 'S', 'F') && !fourcc_eq(m, 'F', 'S', 'G', 'X') {
+        return .Err(XACTENGINE_E_INVALIDDATA)
+    }
+    let num_cats = std.num.min((slice_u16_le(data, 18u64) ?? 0u16).to_u64(), 1024u64)
+    let num_vars = std.num.min((slice_u16_le(data, 20u64) ?? 0u16).to_u64(), 1024u64)
+    let cat_off = (slice_u32_le(data, 44u64) ?? 0u32).to_u64()
+    let var_off = (slice_u32_le(data, 48u64) ?? 0u32).to_u64()
+    let cat_names_off = (slice_u32_le(data, 52u64) ?? 0u32).to_u64()
+    let var_names_off = (slice_u32_le(data, 56u64) ?? 0u32).to_u64()
+
+    let categories: Vec<XactCategory> = []
+    let npos = cat_names_off
+    for i in 0u64..num_cats {
+        let name: str = if npos > 0u64 && npos < data.len() {
+            let s = read_cstr_slice(data, npos)
+            let slen = s.len()
+            npos = sat_add_u64(npos, slen + 1u64)
+            move s
+        } else {
+            "Category$i"
+        }
+        let vol = 1.0f32
+        let eoff = sat_add_u64(cat_off, i * 16u64)
+        if slice_u16_le(data, sat_add_u64(eoff, 4u64)) is .Some(raw_vol) {
+            let db = u16_to_i16(raw_vol).to_f32() * 0.01f32
+            if db <= 6.0f32 && db >= -96.0f32 {
+                vol = std.f32.pow(10.0f32, db / 20.0f32)
+            }
+        }
+        categories.push(XactCategory { name: move name, volume: vol, paused: false })
+    }
+    if categories.is_empty() { categories = default_xact_categories() }
+
+    let variables: Vec<XactVariable> = []
+    let vpos = var_names_off
+    for i in 0u64..num_vars {
+        let name: str = if vpos > 0u64 && vpos < data.len() {
+            let s = read_cstr_slice(data, vpos)
+            let slen = s.len()
+            vpos = sat_add_u64(vpos, slen + 1u64)
+            move s
+        } else {
+            "Var$i"
+        }
+        let eoff = sat_add_u64(var_off, i * 13u64)
+        let flags = if eoff < data.len() { data[eoff] } else { 0u8 }
+        let iv0 = slice_f32_le(data, sat_add_u64(eoff, 1u64)) ?? 0.0f32
+        let min0 = slice_f32_le(data, sat_add_u64(eoff, 5u64)) ?? (0.0f32 - std.f32.MAX)
+        let max0 = slice_f32_le(data, sat_add_u64(eoff, 9u64)) ?? std.f32.MAX
+        let init_val = if std.f32.is_finite(iv0) { iv0 } else { 0.0f32 }
+        let min_val = if std.f32.is_finite(min0) { min0 } else { 0.0f32 - std.f32.MAX }
+        let max_val = if std.f32.is_finite(max0) { max0 } else { std.f32.MAX }
+        variables.push(XactVariable {
+            name: move name
+            value: init_val
+            min_value: min_val
+            max_value: max_val
+            is_global: (flags & 0x04u8) == 0u8
+        })
+    }
+    if variables.is_empty() { variables = default_xact_variables() }
+    .Ok(ParsedXgs { categories: move categories, variables: move variables })
+}
+
+priv struct ParsedWb {
+    pub name: str
+    pub entries: Vec<XactWaveEntry>
+}
+
+priv fn parse_wbnd(data: [u8]) -> Result<ParsedWb, i32> {
+    if data.len() < 52u64 { return .Err(XACTENGINE_E_INVALIDDATA) }
+    let sig = slice_u32_le(data, 0u64) ?? 0u32
+    if sig != 0x444E_4257u32 && sig != 0x5742_4E44u32 {
+        return .Err(XACTENGINE_E_INVALIDDATA)
+    }
+    let bd_off = (slice_u32_le(data, 12u64) ?? 0u32).to_u64()
+    let meta_off = (slice_u32_le(data, 20u64) ?? 0u32).to_u64()
+    let names_off = (slice_u32_le(data, 36u64) ?? 0u32).to_u64()
+    let names_len = (slice_u32_le(data, 40u64) ?? 0u32).to_u64()
+    let .Some(bd_end) = checked_add64(bd_off, 92u64) else { return .Err(XACTENGINE_E_INVALIDDATA) }
+    if bd_end > data.len() { return .Err(XACTENGINE_E_INVALIDDATA) }
+    let flags = slice_u32_le(data, bd_off) ?? 0u32
+    let count = std.num.min((slice_u32_le(data, bd_off + 4u64) ?? 0u32).to_u64(), 65534u64)
+    let bank_name = read_cstr_slice(data[bd_off + 8u64..bd_off + 72u64], 0u64)
+    let meta_sz = std.num.max((slice_u32_le(data, bd_off + 72u64) ?? 24u32).to_u64(), 4u64)
+    let name_sz = std.num.max((slice_u32_le(data, bd_off + 76u64) ?? 64u32).to_u64(), 1u64)
+    let compact_fmt = slice_u32_le(data, bd_off + 84u64) ?? 0u32
+    let is_compact = (flags & 0x0002_0000u32) != 0u32
+
+    let entries: Vec<XactWaveEntry> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let noff = sat_add_u64(names_off, sat_mul_u64(i, name_sz))
+        let name: str = if names_len > 0u64 && noff < data.len() {
+            let nend = std.num.min(sat_add_u64(noff, name_sz), data.len())
+            read_cstr_slice(data[noff..nend], 0u64)
+        } else {
+            "Wave$i"
+        }
+        let off = sat_add_u64(meta_off, sat_mul_u64(i, meta_sz))
+        if is_compact {
+            let raw = slice_u32_le(data, off) ?? 0u32
+            entries.push(XactWaveEntry {
+                name: move name
+                format_value: compact_fmt
+                duration_samples: 0u32
+                loop_region: XactSampleRegion.default()
+                play_offset: raw & 0x001F_FFFFu32
+                play_length: 0u32
+            })
+        } else if checked_add64(off, 24u64) is .Some(end) && end <= data.len() {
+            let fd = slice_u32_le(data, off) ?? 0u32
+            entries.push(XactWaveEntry {
+                name: move name
+                format_value: slice_u32_le(data, off + 4u64) ?? 0u32
+                duration_samples: fd >> 4u32
+                loop_region: XactSampleRegion {
+                    start_sample: slice_u32_le(data, off + 16u64) ?? 0u32
+                    total_samples: slice_u32_le(data, off + 20u64) ?? 0u32
+                }
+                play_offset: slice_u32_le(data, off + 8u64) ?? 0u32
+                play_length: slice_u32_le(data, off + 12u64) ?? 0u32
+            })
+        } else {
+            entries.push(XactWaveEntry {
+                name: move name
+                format_value: 0u32
+                duration_samples: 0u32
+                loop_region: XactSampleRegion.default()
+                play_offset: 0u32
+                play_length: 0u32
+            })
+        }
+    }
+    .Ok(ParsedWb { name: move bank_name, entries: move entries })
+}
+
+priv fn parse_sdbk(data: [u8]) -> Result<Vec<XactCueEntry>, i32> {
+    if data.len() < 46u64 { return .Err(XACTENGINE_E_INVALIDDATA) }
+    let m: [u8; 4] = [data[0], data[1], data[2], data[3]]
+    if !fourcc_eq(m, 'S', 'D', 'B', 'K') && !fourcc_eq(m, 'K', 'B', 'D', 'S') {
+        return .Err(XACTENGINE_E_INVALIDDATA)
+    }
+    let simple = (slice_u16_le(data, 19u64) ?? 0u16).to_u64()
+    let complex = (slice_u16_le(data, 21u64) ?? 0u16).to_u64()
+    let total = (slice_u16_le(data, 25u64) ?? 0u16).to_u64()
+    let names_off = (slice_u32_le(data, 42u64) ?? 0u32).to_u64()
+    let count = std.num.min(std.num.max(total, simple + complex), 65534u64)
+    let cues: Vec<XactCueEntry> = Vec.with_capacity(count)
+    let pos = names_off
+    for i in 0u64..count {
+        let name: str = if pos > 0u64 && pos < data.len() {
+            let s = read_cstr_slice(data, pos)
+            let slen = s.len()
+            pos = sat_add_u64(pos, slen + 1u64)
+            move s
+        } else {
+            "Cue$i"
+        }
+        cues.push(XactCueEntry {
+            name: move name
+            category: 1u16
+            volume: 1.0f32
+            pitch: 0i16
+            max_instances: 255u8
+            current_instances: 0u8
+        })
+    }
+    .Ok(move cues)
+}
+
+// ---------------------------------------------------------------------------
+// Notification queueing & payload packing
+// ---------------------------------------------------------------------------
+
+priv fn put_arr_u16_le(mut p: [u8; 36], off: u64, v: u16) {
+    p[off] = (v & 0xFFu16).to_u8()
+    p[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn put_arr_u64_le(mut p: [u8; 36], off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        p[off + i] = ((v >> (i * 8u64).to_u32()) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn xact_queue_note(
+    mut eng: XactEngineObj,
+    ntype: u8,
+    sb: u64,
+    wb: u64,
+    cue: u64,
+    wave: u64,
+    cue_idx: u16,
+    wave_idx: u16,
+) {
+    if eng.notification_cb == 0u64 { return }
+    let keep: Vec<XactNoteReg> = Vec.with_capacity(eng.registrations.len())
+    for i in 0u64..eng.registrations.len() {
+        let r = eng.registrations[i]
+        let ok = r.ntype == ntype
+            && (r.sb == 0u64 || r.sb == sb)
+            && (r.wb == 0u64 || r.wb == wb)
+            && (r.cue == 0u64 || r.cue == cue)
+            && (r.wave == 0u64 || r.wave == wave)
+            && (r.cue_idx == XACTINDEX_INVALID || r.cue_idx == cue_idx)
+            && (r.wave_idx == XACTINDEX_INVALID || r.wave_idx == wave_idx)
+        if ok {
+            let payload: [u8; 36] = [0u8; 36]
+            match ntype {
+                1u8 | 2u8 | 3u8 | 4u8 => {
+                    put_arr_u16_le(mut payload, 0u64, cue_idx)
+                    put_arr_u64_le(mut payload, 2u64, sb)
+                    put_arr_u64_le(mut payload, 10u64, cue)
+                }
+                6u8 => {
+                    put_arr_u64_le(mut payload, 0u64, sb)
+                }
+                7u8 | 17u8 | 18u8 => {
+                    put_arr_u64_le(mut payload, 0u64, wb)
+                }
+                12u8 | 13u8 | 14u8 | 16u8 => {
+                    put_arr_u64_le(mut payload, 0u64, wb)
+                    put_arr_u16_le(mut payload, 8u64, wave_idx)
+                    put_arr_u16_le(mut payload, 10u64, cue_idx)
+                    put_arr_u64_le(mut payload, 12u64, sb)
+                    put_arr_u64_le(mut payload, 20u64, cue)
+                    put_arr_u64_le(mut payload, 28u64, wave)
+                }
+                _ => {}
+            }
+            eng.pending.push(XactNote { ntype, time_stamp: 0i32, ctx: r.ctx, payload })
+            if (r.flags & XACT_FLAG_NOTE_PERSIST) != 0u8 { keep.push(r) }
+        } else {
+            keep.push(r)
+        }
+    }
+    eng.registrations = move keep
+}
+
+priv fn xact_emit(
+    mut st: AudioDm2State,
+    engine_id: u32,
+    ntype: u8,
+    sb: u64,
+    wb: u64,
+    cue: u64,
+    wave: u64,
+    cue_idx: u16,
+    wave_idx: u16,
+) {
+    if st.xact_engines.remove(engine_id) is .Some(eng) {
+        xact_queue_note(mut eng, ntype, sb, wb, cue, wave, cue_idx, wave_idx)
+        st.xact_engines.insert(engine_id, move eng)
+    }
+}
+
+priv fn write_ascii_fixed(mut buf: Vec<u8>, off: u64, cap: u64, s: str) {
+    let raw: [u8] = s
+    let n = std.num.min(raw.len(), cap - 1u64)
+    for i in 0u64..n { buf[off + i] = raw[i] }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ---------------------------------------------------------------------------
+// `IXACT3Cue` (12 slots, NO `IUnknown`)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_xact_cue_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if slot == 10u32 || slot == 11u32 { return hr_to_rax(S_OK) }
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_XACT_CUE) else {
+        return if slot == 5u32 { XACTVARIABLEINDEX_INVALID.to_u64() } else { hr_to_rax(E_POINTER) }
+    }
+    match slot {
+        0u32 => {
+            let .Some(c) = st.xact_cues.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            c.play_state = XACT_STATE_PLAYING
+            let eid = c.engine_id
+            let sb = c.sb_va
+            let ci = c.cue_index
+            st.xact_cues.insert(e.id, move c)
+            xact_emit(mut st, eid, XACTNOTE_CUEPLAY, sb, 0u64, a.rcx, 0u64, ci, XACTINDEX_INVALID)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(c) = st.xact_cues.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            c.play_state = XACT_STATE_STOPPED
+            let eid = c.engine_id
+            let sb = c.sb_va
+            let ci = c.cue_index
+            st.xact_cues.insert(e.id, move c)
+            xact_emit(mut st, eid, XACTNOTE_CUESTOP, sb, 0u64, a.rcx, 0u64, ci, XACTINDEX_INVALID)
+            hr_to_rax(S_OK)
+        }
+        2u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(c) = st.xact_cues.get_view(e.id) else { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, c.play_state)
+            hr_to_rax(S_OK)
+        }
+        3u32 => {
+            let .Some(c) = st.xact_cues.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let eid = c.engine_id
+            let sb = c.sb_va
+            let ci = c.cue_index
+            free_com_object(mut st, e.base, 1u32)
+            xact_emit(mut st, eid, XACTNOTE_CUEDESTROYED, sb, 0u64, a.rcx, 0u64, ci, XACTINDEX_INVALID)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let n = std.num.min(sat_mul_u64(a.u32_arg(1u64).to_u64(), a.u32_arg(2u64).to_u64()), 1024u64)
+            let mtx: Vec<f32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let f = guest_rd_f32(a.r9 + i * 4u64) ?? 0.0f32
+                mtx.push(if std.f32.is_finite(f) { f } else { 0.0f32 })
+            }
+            if st.xact_cues.remove(e.id) is .Some(c) {
+                c.matrix = move mtx
+                st.xact_cues.insert(e.id, move c)
+            }
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let .Some(target) = guest_read_cstr_lossy(a.rdx, 4096u64) else {
+                return XACTVARIABLEINDEX_INVALID.to_u64()
+            }
+            let .Some(c) = st.xact_cues.get_view(e.id) else { return XACTVARIABLEINDEX_INVALID.to_u64() }
+            for i in 0u64..c.vars.len() {
+                if std.text.eq_ignore_ascii_case(c.vars[i].name, target) { return i }
+            }
+            XACTVARIABLEINDEX_INVALID.to_u64()
+        }
+        6u32 => {
+            // SetVariable(idx: u16, value: f32 in XMM2)
+            let idx = a.u16_arg(1u64).to_u64()
+            let val = a.f32_arg(2u64)
+            if !std.f32.is_finite(val) { return hr_to_rax(E_INVALIDARG) }
+            let .Some(c) = st.xact_cues.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            if idx >= c.vars.len() {
+                st.xact_cues.insert(e.id, move c)
+                return hr_to_rax(XACTENGINE_E_INVALIDVARIABLEINDEX)
+            }
+            c.vars[idx].value = clamp_f32(val, c.vars[idx].min_value, c.vars[idx].max_value)
+            let eid = c.engine_id
+            let sb = c.sb_va
+            let ci = c.cue_index
+            st.xact_cues.insert(e.id, move c)
+            xact_emit(mut st, eid, XACTNOTE_LOCALVARCHANGED, sb, 0u64, a.rcx, 0u64, ci, XACTINDEX_INVALID)
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let idx = a.u16_arg(1u64).to_u64()
+            let .Some(c) = st.xact_cues.get_view(e.id) else { return hr_to_rax(E_POINTER) }
+            if idx >= c.vars.len() { return hr_to_rax(XACTENGINE_E_INVALIDVARIABLEINDEX) }
+            let _ = guest_wr_f32(a.r8, c.vars[idx].value)
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            let pause = a.i32_arg(1u64) != 0i32
+            if st.xact_cues.remove(e.id) is .Some(c) {
+                if pause { c.play_state |= XACT_STATE_PAUSED } else { c.play_state &= XACT_STATE_PAUSED ^ 0xFFFF_FFFFu32 }
+                st.xact_cues.insert(e.id, move c)
+            }
+            hr_to_rax(S_OK)
+        }
+        9u32 => {
+            // GetProperties -> 316-byte XactCueInstanceProperties via CoTaskMemAlloc
+            if a.rdx == 0u64 || !guest_write_null_out(a.rdx) { return hr_to_rax(E_POINTER) }
+            let .Some(c) = st.xact_cues.get_view(e.id) else { return hr_to_rax(E_POINTER) }
+            let buf: Vec<u8> = Vec.with_capacity(316u64)
+            buf.resize_u8(316u64, 0u8)
+            write_ascii_fixed(mut buf, 4u64, 255u64, c.name)
+            vec_put_u16_le(mut buf, 264u64, XACTVARIABLEINDEX_INVALID)
+            vec_put_u16_le(mut buf, 266u64, 1u16)
+            buf[268] = 255u8
+            buf[269] = 1u8
+            vec_put_u16_le(mut buf, 288u64, c.category)
+            buf[290] = 128u8
+            vec_put_u16_le(mut buf, 292u64, i16_to_u16(c.pitch))
+            vec_put_u32_le(mut buf, 296u64, std.f32.to_bits(c.volume))
+            vec_put_u16_le(mut buf, 300u64, 1u16)
+            vec_put_u16_le(mut buf, 308u64, 1u16)
+            buf[310] = 2u8
+            match co_alloc_bytes(mut st, buf.view_of()) {
+                .Ok(mem) => {
+                    let _ = guest_wr_u64(a.rdx, mem)
+                    hr_to_rax(S_OK)
+                }
+                .Err(hr) => hr_to_rax(hr)
+            }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `IXACT3Wave` (9 slots, NO `IUnknown`)
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_xact_wave_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_XACT_WAVE) else { return hr_to_rax(E_POINTER) }
+    match slot {
+        0u32 => {
+            let .Some(w) = st.xact_waves.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            let eid = w.engine_id
+            let wb = w.wb_va
+            let wi = w.wave_index
+            free_com_object(mut st, e.base, 1u32)
+            xact_emit(mut st, eid, XACTNOTE_WAVEDESTROYED, 0u64, wb, 0u64, a.rcx, XACTINDEX_INVALID, wi)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(w) = st.xact_waves.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            w.play_state = XACT_STATE_PLAYING
+            let eid = w.engine_id
+            let wb = w.wb_va
+            let wi = w.wave_index
+            st.xact_waves.insert(e.id, move w)
+            xact_emit(mut st, eid, XACTNOTE_WAVEPLAY, 0u64, wb, 0u64, a.rcx, XACTINDEX_INVALID, wi)
+            hr_to_rax(S_OK)
+        }
+        2u32 => {
+            let .Some(w) = st.xact_waves.remove(e.id) else { return hr_to_rax(E_POINTER) }
+            w.play_state = XACT_STATE_STOPPED
+            let eid = w.engine_id
+            let wb = w.wb_va
+            let wi = w.wave_index
+            st.xact_waves.insert(e.id, move w)
+            xact_emit(mut st, eid, XACTNOTE_WAVESTOP, 0u64, wb, 0u64, a.rcx, XACTINDEX_INVALID, wi)
+            hr_to_rax(S_OK)
+        }
+        3u32 => {
+            let pause = a.i32_arg(1u64) != 0i32
+            if st.xact_waves.remove(e.id) is .Some(w) {
+                if pause { w.play_state |= XACT_STATE_PAUSED } else { w.play_state &= XACT_STATE_PAUSED ^ 0xFFFF_FFFFu32 }
+                st.xact_waves.insert(e.id, move w)
+            }
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(w) = st.xact_waves.get_view(e.id) else { return hr_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, w.play_state)
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let p0 = a.i16_arg(1u64)
+            let p = if p0 < -2400i16 { -2400i16 } else if p0 > 2400i16 { 2400i16 } else { p0 }
+            if st.xact_waves.remove(e.id) is .Some(w) {
+                w.pitch = p
+                st.xact_waves.insert(e.id, move w)
+            }
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            // SetVolume(vol: f32 in XMM1)
+            let vol = a.f32_arg(1u64)
+            if !std.f32.is_finite(vol) || vol < 0.0f32 { return hr_to_rax(E_INVALIDARG) }
+            if st.xact_waves.remove(e.id) is .Some(w) {
+                w.volume = vol
+                st.xact_waves.insert(e.id, move w)
+            }
+            hr_to_rax(S_OK)
+        }
+        7u32 => {
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let n = std.num.min(sat_mul_u64(a.u32_arg(1u64).to_u64(), a.u32_arg(2u64).to_u64()), 1024u64)
+            let mtx: Vec<f32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let f = guest_rd_f32(a.r9 + i * 4u64) ?? 0.0f32
+                mtx.push(if std.f32.is_finite(f) { f } else { 0.0f32 })
+            }
+            if st.xact_waves.remove(e.id) is .Some(w) {
+                w.matrix = move mtx
+                st.xact_waves.insert(e.id, move w)
+            }
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(w) = st.xact_waves.get_view(e.id) else { return hr_to_rax(E_POINTER) }
+            let buf: Vec<u8> = Vec.with_capacity(88u64)
+            buf.resize_u8(88u64, 0u8)
+            write_ascii_fixed(mut buf, 0u64, 64u64, w.name)
+            vec_put_u32_le(mut buf, 64u64, w.format_value)
+            vec_put_u32_le(mut buf, 68u64, w.duration_samples)
+            vec_put_u32_le(mut buf, 72u64, w.loop_region.start_sample)
+            vec_put_u32_le(mut buf, 76u64, w.loop_region.total_samples)
+            vec_put_u32_le(mut buf, 80u64, if w.streaming { 1u32 } else { 0u32 })
+            vec_put_u32_le(mut buf, 84u64, if w.background_music { 1u32 } else { 0u32 })
+            let _ = guest_write_bytes(a.rdx, buf.view_of())
+            hr_to_rax(S_OK)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+

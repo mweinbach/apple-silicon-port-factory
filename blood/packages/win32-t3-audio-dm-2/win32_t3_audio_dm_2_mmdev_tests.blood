@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests for mmdevapi.dll ordinal-only exports (#2, #4..=#16) in win32_t3_audio_dm_2 (slot 0x9A).
+// Derived from crates/win32-rt/src/misc/mmdevapi/{activate402,audio53,ord285,trace403}.rs.
+// Upstream: clean-room verified Win64 MMDevAPI ordinal specs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `mmdevapi.dll` ordinal-only exports `#2` and `#4..=#16`
+/// (registry property store, endpoint ID parsing, notification bus, trace
+/// logger, device producer + heuristics, and `AUDIOSES.DLL` PE verification).
+namespace win32_t3_audio_dm_2
+
+priv fn t_call_mmdev_ord(
+    mut st: AudioDm2State,
+    ord: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let id = export_id_by_ordinal("mmdevapi.dll", ord) ?? 999u32
+    dispatch_by_id_with_host(mut st, id, a) ?? 0xDEADu64
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: mmdevapi #2, #4, #5, #7, #8, #9, #10, #11, #12, #13, #15, #16
+// ---------------------------------------------------------------------------
+
+test "mmdevapi ordinals propstore parsers notify bus and trace" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = t_setup_ctrl(mut st)
+        provide { MockAudioDm2Host(ctrl) } {
+            // #7 GetEndpointType & #9 GetEndpointInstanceId
+            let id_ep = t_write_wstr(mut st, "{0.0.0.1a2b}.{11111111-2222-3333-4444-555555555555}")
+            let id_sub = t_write_wstr(mut st, "{3.0.0.0xFF}")
+            let id_dev = t_write_wstr(mut st, "{2.0.0.99}")
+            let id_short = t_write_wstr(mut st, "{")
+            assert(t_call_mmdev_ord(mut st, 7u16, Win64Args.from_regs(id_ep, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_call_mmdev_ord(mut st, 7u16, Win64Args.from_regs(id_dev, 0u64, 0u64, 0u64, 0u64)) == 2u64)
+            assert(t_call_mmdev_ord(mut st, 7u16, Win64Args.from_regs(id_sub, 0u64, 0u64, 0u64, 0u64)) == 3u64)
+            assert(t_call_mmdev_ord(mut st, 7u16, Win64Args.from_regs(id_short, 0u64, 0u64, 0u64, 0u64)) == std.u32.MAX.to_u64())
+            assert(t_call_mmdev_ord(mut st, 7u16, Win64Args.zero()) == std.u32.MAX.to_u64())
+
+            assert(t_call_mmdev_ord(mut st, 9u16, Win64Args.from_regs(id_ep, 0u64, 0u64, 0u64, 0u64)) == 0x1A2Bu64)
+            assert(t_call_mmdev_ord(mut st, 9u16, Win64Args.from_regs(id_sub, 0u64, 0u64, 0u64, 0u64)) == 0xFFu64)
+            assert(t_call_mmdev_ord(mut st, 9u16, Win64Args.from_regs(id_dev, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_call_mmdev_ord(mut st, 9u16, Win64Args.from_regs(id_short, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+
+            // #4 CreateRegistryPropertyStore round-trips
+            assert(t_call_mmdev_ord(mut st, 16u16, Win64Args.zero()) == hr_to_rax(S_OK))
+            let sk = t_write_wstr(mut st, "SOFTWARE\\Test\\Store1")
+            let pp_ps = heap_alloc_zero(mut st, 8u64)
+            assert(t_call_mmdev_ord(mut st, 4u16, Win64Args.from_regs(sk, KEY_READ_WRITE.to_u64(), pp_ps, 0u64, 0u64)) == 0u64)
+            let ps = t_rd64(pp_ps)
+            assert(t_call_mmdev_ord(mut st, 16u16, Win64Args.zero()) == hr_to_rax(S_FALSE))
+
+            // VT_UI4
+            let pk = heap_alloc_zero(mut st, 20u64)
+            let _ = guest_write_guid(pk, PKEY_AUDIO_ENDPOINT_GUID_FMTID)
+            t_wr32(pk + 16u64, 99u32)
+            let pv = heap_alloc_zero(mut st, 24u64)
+            let _ = (try port_guest_mem.wr_u16(pv, VT_UI4)).is_ok()
+            t_wr32(pv + 8u64, 0x1234_5678u32)
+            assert(invoke_com_slot(mut st, ps, 6u32, [pk, pv]) == 0u64)
+            let pv_out = heap_alloc_zero(mut st, 24u64)
+            assert(invoke_com_slot(mut st, ps, 5u32, [pk, pv_out]) == 0u64)
+            assert((try port_guest_mem.rd_u16(pv_out)).ok() == .Some(VT_UI4))
+            assert(t_rd32(pv_out + 8u64) == 0x1234_5678u32)
+
+            // VT_LPWSTR indirect resolution
+            t_wr32(pk + 16u64, 100u32)
+            let ind = t_write_wstr(mut st, "@test.dll,-100")
+            let _ = guest_zero(pv, 24u64)
+            let _ = (try port_guest_mem.wr_u16(pv, VT_LPWSTR)).is_ok()
+            t_wr64(pv + 8u64, ind)
+            assert(invoke_com_slot(mut st, ps, 6u32, [pk, pv]) == 0u64)
+            assert(invoke_com_slot(mut st, ps, 5u32, [pk, pv_out]) == 0u64)
+            assert(guest_read_wstr_opt(t_rd64(pv_out + 8u64), 128u64) == .Some("Resolved Speaker"))
+
+            // VT_BLOB
+            t_wr32(pk + 16u64, 101u32)
+            let blob = heap_alloc_zero(mut st, 4u64)
+            t_wr32(blob, 0xAABB_CCDDu32)
+            let _ = guest_zero(pv, 24u64)
+            let _ = (try port_guest_mem.wr_u16(pv, VT_BLOB)).is_ok()
+            t_wr32(pv + 8u64, 4u32)
+            t_wr64(pv + 16u64, blob)
+            assert(invoke_com_slot(mut st, ps, 6u32, [pk, pv]) == 0u64)
+            assert(invoke_com_slot(mut st, ps, 5u32, [pk, pv_out]) == 0u64)
+            assert(t_rd32(pv_out + 8u64) == 4u32)
+            assert(t_rd32(t_rd64(pv_out + 16u64)) == 0xAABB_CCDDu32)
+
+            // GetCount & GetAt & VT_EMPTY delete
+            let cnt = heap_alloc_zero(mut st, 4u64)
+            assert(invoke_com_slot(mut st, ps, 3u32, [cnt]) == 0u64)
+            assert(t_rd32(cnt) == 3u32)
+            let _ = guest_zero(pv, 24u64)
+            assert(invoke_com_slot(mut st, ps, 6u32, [pk, pv]) == 0u64)
+            assert(invoke_com_slot(mut st, ps, 3u32, [cnt]) == 0u64)
+            assert(t_rd32(cnt) == 2u32)
+
+            // Store PKEY_AUDIO_ENDPOINT_GUID for #8 GetEndpointGuid
+            t_wr32(pk + 16u64, PKEY_AUDIO_ENDPOINT_GUID_PID)
+            let gs = t_write_wstr(mut st, "{11111111-2222-3333-4444-555555555555}")
+            let _ = (try port_guest_mem.wr_u16(pv, VT_LPWSTR)).is_ok()
+            t_wr64(pv + 8u64, gs)
+            assert(invoke_com_slot(mut st, ps, 6u32, [pk, pv]) == 0u64)
+            safe_com_addref(mut st, ps) // for mock OpenPropertyStore return
+            t_wr64(ctrl + C_ENUM_STORE_VA, ps)
+            let g_out = heap_alloc_zero(mut st, 16u64)
+            assert(t_call_mmdev_ord(mut st, 8u16, Win64Args.from_regs(id_ep, g_out, 0u64, 0u64, 0u64)) == 0u64)
+            assert(guest_rd_u32(g_out) == .Some(0x1111_1111u32))
+
+            // Read-only store rejects SetValue
+            let pp_ro = heap_alloc_zero(mut st, 8u64)
+            assert(t_call_mmdev_ord(mut st, 4u16, Win64Args.from_regs(sk, KEY_READ.to_u64(), pp_ro, 0u64, 0u64)) == 0u64)
+            let ps_ro = t_rd64(pp_ro)
+            assert(invoke_com_slot(mut st, ps_ro, 6u32, [pk, pv]) == hr_to_rax(E_ACCESSDENIED))
+            safe_com_release(mut st, ps_ro)
+            safe_com_release(mut st, ps)
+
+            // #5 GetMMDeviceEnumerator
+            let pp_en = heap_alloc_zero(mut st, 8u64)
+            assert(t_call_mmdev_ord(mut st, 5u16, Win64Args.from_regs(pp_en, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_rd64(pp_en) == t_rd64(ctrl + C_ENUM_VA))
+
+            // #10 / #11 / #12 notification bus
+            let cb = t_make_mock_com(mut st, TK_NOTIFY, 4u64)
+            assert(t_call_mmdev_ord(mut st, 10u16, Win64Args.from_regs(0x04u64, cb, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_rd64(ctrl + C_NOTIFY_ADDREF) == 1u64)
+            let pkt = heap_alloc_zero(mut st, 0x20u64)
+            t_wr32(pkt, 0x10u32) // too small
+            assert(t_call_mmdev_ord(mut st, 12u16, Win64Args.from_regs(pkt, 0u64, 0u64, 0u64, 0u64)) == hr_to_rax(E_INVALIDARG))
+            t_wr32(pkt, 0x20u32)
+            t_wr32(pkt + 4u64, 0x01u32) // mask mismatch
+            assert(t_call_mmdev_ord(mut st, 12u16, Win64Args.from_regs(pkt, 7u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_rd64(ctrl + C_NOTIFY_CNT) == 0u64)
+            t_wr32(pkt + 4u64, 0x04u32) // match
+            assert(t_call_mmdev_ord(mut st, 12u16, Win64Args.from_regs(pkt, 7u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_rd64(ctrl + C_NOTIFY_CNT) == 1u64)
+            assert(t_rd64(ctrl + C_NOTIFY_LAST_PID) == 4242u64)
+            assert(t_rd64(ctrl + C_NOTIFY_LAST_FLAGS) == 7u64)
+            assert(t_call_mmdev_ord(mut st, 11u16, Win64Args.from_regs(cb, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_rd64(ctrl + C_NOTIFY_REL) == 1u64)
+            assert(t_call_mmdev_ord(mut st, 11u16, Win64Args.from_regs(cb, 0u64, 0u64, 0u64, 0u64)) == hr_to_rax(E_NOTFOUND))
+
+            // #13 trace (gated by debugger)
+            let fmt1 = t_write_cstr(mut st, "hi %d\n")
+            let _ = t_call_mmdev_ord(mut st, 13u16, Win64Args.from_regs(fmt1, 9u64, 0u64, 0u64, 0u64))
+            assert(t_rd64(ctrl + C_DBG_LEN) == 0u64)
+            t_wr64(ctrl + C_DEBUGGER, 1u64)
+            let _ = t_call_mmdev_ord(mut st, 13u16, Win64Args.from_regs(fmt1, 9u64, 0u64, 0u64, 0u64))
+            assert(t_rd64(ctrl + C_DBG_LEN) > 10u64)
+
+            // #15 purge & #2 teardown
+            assert(t_call_mmdev_ord(mut st, 15u16, Win64Args.zero()) == 0u64)
+            assert(t_call_mmdev_ord(mut st, 2u16, Win64Args.zero()) == 0u64)
+            assert(t_call_mmdev_ord(mut st, 16u16, Win64Args.zero()) == hr_to_rax(S_OK))
+        }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: mmdevapi #6 producer, hardening, and DefaultDeviceHeuristics
+// ---------------------------------------------------------------------------
+
+test "mmdevapi ord6 producer hardening and heuristics rank" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = t_setup_ctrl(mut st)
+        provide { MockAudioDm2Host(ctrl) } {
+            let pp1 = heap_alloc_zero(mut st, 8u64)
+            let pp2 = heap_alloc_zero(mut st, 8u64)
+            assert(t_call_mmdev_ord(mut st, 6u16, Win64Args.from_regs(pp1, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_call_mmdev_ord(mut st, 6u16, Win64Args.from_regs(pp2, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            let p1 = t_rd64(pp1)
+            let p2 = t_rd64(pp2)
+
+            // GetReservedZero
+            let z = heap_alloc_zero(mut st, 4u64)
+            t_wr32(z, 99u32)
+            assert(invoke_com_slot(mut st, p1, 10u32, [z]) == 0u64)
+            assert(t_rd32(z) == 0u32)
+
+            // CreateEndpoint fails closed when CoCreateGuid returns .None
+            let pp_dev = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, p1, 3u32, [0u64, 1u64, pp_dev]) == hr_to_rax(E_FAIL))
+
+            // Enable GUIDs and create Render endpoint
+            t_wr64(ctrl + C_GUID_ENABLE, 1u64)
+            t_wr64(ctrl + C_GUID_SEQ, 1u64)
+            assert(invoke_com_slot(mut st, p1, 3u32, [0u64, 1u64, pp_dev]) == 0u64)
+            let dev = t_rd64(pp_dev)
+            assert(dev != 0u64)
+
+            // QI secondary IMMEndpoint at +8
+            let ep_iid = t_write_guid(mut st, IID_IMMEndpoint)
+            let pp_ep = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, dev, 0u32, [ep_iid, pp_ep]) == 0u64)
+            let ep = t_rd64(pp_ep)
+            assert(ep == dev + 8u64)
+            let flow_out = heap_alloc_zero(mut st, 4u64)
+            assert(invoke_com_slot(mut st, ep, 3u32, [flow_out]) == 0u64)
+            assert(t_rd32(flow_out) == 0u32)
+
+            // Reject secondary IMMEndpoint, cross-producer device, and header-overlapping out-ptr
+            assert(invoke_com_slot(mut st, p1, 6u32, [ep, 1u64]) == hr_to_rax(E_INVALIDARG))
+            assert(invoke_com_slot(mut st, p2, 6u32, [dev, 1u64]) == hr_to_rax(E_INVALIDARG))
+            assert(invoke_com_slot(mut st, p1, 10u32, [dev]) == hr_to_rax(E_POINTER))
+
+            // Staged -> Publish -> SetEndpointState(ACTIVE) -> SetDefaultEndpoint(0)
+            let st_out = heap_alloc_zero(mut st, 4u64)
+            assert(invoke_com_slot(mut st, dev, 6u32, [st_out]) == 0u64)
+            assert(t_rd32(st_out) == DEVICE_STATE_NOTPRESENT)
+            assert(invoke_com_slot(mut st, p1, 11u32, [dev]) == 0u64) // Publish
+            assert(invoke_com_slot(mut st, p1, 6u32, [dev, 1u64]) == 0u64) // ACTIVE
+            assert(invoke_com_slot(mut st, dev, 6u32, [st_out]) == 0u64)
+            assert(t_rd32(st_out) == DEVICE_STATE_ACTIVE)
+            assert(invoke_com_slot(mut st, p1, 5u32, [dev, 0u64]) == 0u64) // SetDefault eConsole
+            assert(invoke_com_slot(mut st, p1, 7u32, [dev, 0u64]) == 0u64) // Disable
+            assert(invoke_com_slot(mut st, dev, 6u32, [st_out]) == 0u64)
+            assert(t_rd32(st_out) == DEVICE_STATE_DISABLED)
+            assert(invoke_com_slot(mut st, p1, 8u32, [dev, 1u64]) == 0u64) // Hide
+            assert(invoke_com_slot(mut st, dev, 6u32, [st_out]) == 0u64)
+            assert(t_rd32(st_out) == DEVICE_STATE_NOTPRESENT)
+            assert(invoke_com_slot(mut st, p1, 4u32, [dev]) == 0u64) // Remove
+
+            // ComputeEndpointRank: default base 0x6000_0000 when no rules exist
+            let factors = heap_alloc_zero(mut st, 140u64)
+            for i in 0u64..7u64 { t_wr32(factors + i * 20u64, 8u32) } // skip all
+            let rank_out = heap_alloc_zero(mut st, 4u64)
+            assert(invoke_com_slot(mut st, p1, 9u32, [0u64, 0u64, 0u64, factors, rank_out]) == 0u64)
+            assert(t_rd32(rank_out) == 0x6000_0000u32)
+
+            // Seed Factor_2 (USB = 3) weight=10, rank=5 -> 0x6000_0000 + 50
+            let rva = t_rd64(ctrl + C_REG_VA)
+            if mreg_open_or_create(rva, HKEY_LOCAL_MACHINE, "$HEURISTICS_HKLM_BASE\\Default\\Role_0\\Factor_2", true) is .Ok { hkey: hf2, disposition: _ } {
+                let _ = reg_set_dword(hf2, "WeightFactor", 10u32)
+                let _ = reg_set_dword(hf2, "USB", 5u32)
+            }
+            t_wr32(factors + 40u64, 0u32) // enable Factor_2
+            t_wr32(factors + 44u64, 3u32) // USB
+            assert(invoke_com_slot(mut st, p1, 9u32, [0u64, 0u64, 0u64, factors, rank_out]) == 0u64)
+            assert(t_rd32(rank_out) == 0x6000_0032u32)
+
+            safe_com_release(mut st, ep)
+            safe_com_release(mut st, dev)
+            safe_com_release(mut st, p1)
+            safe_com_release(mut st, p2)
+            assert(t_call_mmdev_ord(mut st, 16u16, Win64Args.zero()) == hr_to_rax(S_OK))
+        }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: mmdevapi #14 AUDIOSES.DLL static PE verifier & activation
+// ---------------------------------------------------------------------------
+
+priv fn t_build_min_pe64(dll_name: str, export_name: str, func_rva: u32, is_dll: bool) -> Vec<u8> {
+    // 0x400 header + 0x200 .text (RVA 0x1000) + 0x200 .rdata (RVA 0x2000) = 0x800
+    let b: Vec<u8> = Vec.with_capacity(0x800u64)
+    b.resize_u8(0x800u64, 0u8)
+    b[0] = 'M'
+    b[1] = 'Z'
+    vec_put_u32_le(mut b, 0x3Cu64, 0x80u32) // e_lfanew
+    b[0x80] = 'P'
+    b[0x81] = 'E'
+    vec_put_u16_le(mut b, 0x84u64, 0x8664u16) // AMD64
+    vec_put_u16_le(mut b, 0x86u64, 2u16) // NumberOfSections
+    vec_put_u16_le(mut b, 0x94u64, 0xF0u16) // SizeOfOptionalHeader
+    let chars: u16 = if is_dll { 0x2022u16 } else { 0x0022u16 }
+    vec_put_u16_le(mut b, 0x96u64, chars)
+    // Optional header PE32+ at 0x98
+    vec_put_u16_le(mut b, 0x98u64, 0x020Bu16)
+    vec_put_u32_le(mut b, 0xB8u64, 0x1000u32) // SectionAlignment
+    vec_put_u32_le(mut b, 0xBCu64, 0x0200u32) // FileAlignment
+    vec_put_u32_le(mut b, 0xD0u64, 0x3000u32) // SizeOfImage
+    vec_put_u32_le(mut b, 0xD4u64, 0x0200u32) // SizeOfHeaders
+    vec_put_u32_le(mut b, 0x104u64, 16u32) // NumberOfRvaAndSizes
+    vec_put_u32_le(mut b, 0x108u64, 0x2000u32) // Export dir RVA
+    vec_put_u32_le(mut b, 0x10Cu64, 0x0100u32) // Export dir size
+    // Section 0: .text at 0x188
+    vec_put_u32_le(mut b, 0x190u64, 0x200u32) // VirtualSize
+    vec_put_u32_le(mut b, 0x194u64, 0x1000u32) // VirtualAddress
+    vec_put_u32_le(mut b, 0x198u64, 0x200u32) // SizeOfRawData
+    vec_put_u32_le(mut b, 0x19Cu64, 0x200u32) // PointerToRawData
+    vec_put_u32_le(mut b, 0x1ACu64, 0x6000_0020u32) // CODE|EXEC|READ
+    // Section 1: .rdata at 0x1B0
+    vec_put_u32_le(mut b, 0x1B8u64, 0x200u32)
+    vec_put_u32_le(mut b, 0x1BCu64, 0x2000u32)
+    vec_put_u32_le(mut b, 0x1C0u64, 0x200u32)
+    vec_put_u32_le(mut b, 0x1C4u64, 0x400u32)
+    vec_put_u32_le(mut b, 0x1D4u64, 0x4000_0040u32) // READ
+    // Export directory at file offset 0x400 (RVA 0x2000)
+    vec_put_u32_le(mut b, 0x40Cu64, 0x2040u32) // Name RVA
+    vec_put_u32_le(mut b, 0x410u64, 1u32) // Base
+    vec_put_u32_le(mut b, 0x414u64, 1u32) // NumberOfFunctions
+    vec_put_u32_le(mut b, 0x418u64, 1u32) // NumberOfNames
+    vec_put_u32_le(mut b, 0x41Cu64, 0x2028u32) // AddressOfFunctions
+    vec_put_u32_le(mut b, 0x420u64, 0x202Cu32) // AddressOfNames
+    vec_put_u32_le(mut b, 0x424u64, 0x2030u32) // AddressOfNameOrdinals
+    vec_put_u32_le(mut b, 0x428u64, func_rva)
+    vec_put_u32_le(mut b, 0x42Cu64, 0x2060u32)
+    vec_put_u16_le(mut b, 0x430u64, 0u16)
+    write_ascii_fixed(mut b, 0x440u64, 32u64, dll_name)
+    write_ascii_fixed(mut b, 0x460u64, 32u64, export_name)
+    move b
+}
+
+test "mmdevapi ord14 audioses pe verifier and cached activation" {
+    let good = t_build_min_pe64("AUDIOSES.DLL", "DllGetClassObject", 0x1010u32, true)
+    assert(inspect_audioses_pe_bytes(good.view_of()) == .Ok(0x1010u32))
+    let renamed = t_build_min_pe64("mmdevapi.dll", "DllGetClassObject", 0x1010u32, true)
+    assert(inspect_audioses_pe_bytes(renamed.view_of()) == .Err(ERROR_BAD_EXE_FORMAT))
+    let non_dll = t_build_min_pe64("AUDIOSES.DLL", "DllGetClassObject", 0x1010u32, false)
+    assert(inspect_audioses_pe_bytes(non_dll.view_of()) == .Err(ERROR_BAD_EXE_FORMAT))
+    let fwd = t_build_min_pe64("AUDIOSES.DLL", "DllGetClassObject", 0x2080u32, true)
+    assert(inspect_audioses_pe_bytes(fwd.view_of()) == .Err(ERROR_PROC_NOT_FOUND))
+    let non_exec = t_build_min_pe64("AUDIOSES.DLL", "DllGetClassObject", 0x2180u32, true)
+    assert(inspect_audioses_pe_bytes(non_exec.view_of()) == .Err(ERROR_PROC_NOT_FOUND))
+    let bad_hdr: [u8; 4] = [0u8; 4]
+    assert(inspect_audioses_pe_bytes(bad_hdr) == .Err(ERROR_BAD_EXE_FORMAT))
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = t_setup_ctrl(mut st)
+        let out = heap_alloc_zero(mut st, 8u64)
+        t_wr64(out, 0x1111_2222u64)
+        // Unavailable host preserves caller `*out` and returns HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND).
+        assert(dispatch_by_id(mut st, 35u32, Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64)) == .Some(hr_to_rax(hresult_from_win32(ERROR_MOD_NOT_FOUND))))
+        assert(t_rd64(out) == 0x1111_2222u64)
+
+        provide { MockAudioDm2Host(ctrl) } {
+            let pe_va = heap_alloc_zero(mut st, good.len())
+            t_write_bytes(pe_va, good.view_of())
+            t_wr64(ctrl + C_AS_PE_VA, pe_va)
+            t_wr64(ctrl + C_AS_PE_LEN, good.len())
+            t_wr64(ctrl + C_AS_LIVE, 1u64)
+
+            assert(t_call_mmdev_ord(mut st, 14u16, Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_rd64(out) == t_rd64(ctrl + C_AS_OBJ_VA))
+            assert(t_rd64(ctrl + C_AS_LOAD_CNT) == 1u64)
+            assert(t_rd64(ctrl + C_AS_FAC_REL) == 1u64)
+
+            // Second call reuses cached module.
+            assert(t_call_mmdev_ord(mut st, 14u16, Win64Args.from_regs(out, 0u64, 0u64, 0u64, 0u64)) == 0u64)
+            assert(t_rd64(ctrl + C_AS_LOAD_CNT) == 1u64)
+            assert(t_rd64(ctrl + C_AS_FAC_REL) == 2u64)
+
+            // #2 teardown frees cached live module.
+            assert(t_call_mmdev_ord(mut st, 2u16, Win64Args.zero()) == 0u64)
+            assert(t_rd64(ctrl + C_AS_FREE_CNT) == 1u64)
+        }
+        st.destroy()
+    }
+}

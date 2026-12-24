@@ -1,0 +1,1122 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Unit tests and guest-memory-backed mock host layer for win32_t3_audio_dm_2 (slot 0x9A).
+// Derived from crates/win32-rt/src/misc/{dmime,dmloader,dmscript,dmsynth,dmusic32,msg711_acm,xactengine3_7}.rs
+// and crates/win32-rt/src/misc/mmdevapi/{activate402,audio53,ord285,trace403}.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{dmime,dmloader,dmscript,dmsynth,dmusic32,mmdevapi,msg711.acm,xactengine3_7}/.
+// Copyright (C) 2003-2004 Rok Mandeljc, Raphael Junqueira
+// Copyright (C) 2009 Maarten Lankhorst, 2011 Andrew Eikum for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests and guest-memory-backed `MockAudioDm2Host` layer for
+/// `win32_t3_audio_dm_2` (registration, `msg711.acm`, DirectMusic, XACT3).
+namespace win32_t3_audio_dm_2
+
+// ---------------------------------------------------------------------------
+// Guest-memory-backed mock host (zero captured `mut` borrows)
+// ---------------------------------------------------------------------------
+
+priv const TF_BASE: u64 = 0x2000_0000u64
+priv const TF_STRIDE: u64 = 0x0100u64
+priv const TF_END: u64 = 0x2001_0000u64
+
+priv const TK_CLOCK: u64 = 1u64
+priv const TK_DMUSIC: u64 = 2u64
+priv const TK_PORT: u64 = 3u64
+priv const TK_DSBUF: u64 = 4u64
+priv const TK_TOOL: u64 = 5u64
+priv const TK_NOTIFY: u64 = 6u64
+priv const TK_XACT_CB: u64 = 7u64
+priv const TK_ENUM: u64 = 8u64
+priv const TK_ENUM_DEV: u64 = 9u64
+priv const TK_AUDIOSES_GCO: u64 = 10u64
+priv const TK_AUDIOSES_FAC: u64 = 11u64
+priv const TK_AUDIOSES_OBJ: u64 = 12u64
+
+priv fn t_fn(kind: u64, slot: u64) -> u64 {
+    TF_BASE + kind * TF_STRIDE + slot * 8u64
+}
+
+// Control page offsets
+priv const C_REG_VA: u64 = 0x00u64
+priv const C_CLOCK_TIME: u64 = 0x08u64
+priv const C_CLOCK_VA: u64 = 0x10u64
+priv const C_DMUSIC_VA: u64 = 0x18u64
+priv const C_PORT_VA: u64 = 0x20u64
+priv const C_TOOL_CALLS: u64 = 0x28u64
+priv const C_TOOL_RET: u64 = 0x30u64
+priv const C_DS_PLAYS: u64 = 0x38u64
+priv const C_HAS_DEVICE: u64 = 0x40u64
+priv const C_XACT_CB_CNT: u64 = 0x48u64
+priv const C_XACT_LAST_TYPE: u64 = 0x50u64
+priv const C_XACT_LAST_CTX: u64 = 0x58u64
+priv const C_VFS_VA: u64 = 0x60u64
+priv const C_VFS_LEN: u64 = 0x68u64
+priv const C_FILE_VA: u64 = 0x70u64
+priv const C_FILE_LEN: u64 = 0x78u64
+priv const C_NOTIFY_ADDREF: u64 = 0x80u64
+priv const C_NOTIFY_REL: u64 = 0x88u64
+priv const C_NOTIFY_CNT: u64 = 0x90u64
+priv const C_NOTIFY_LAST_PID: u64 = 0x98u64
+priv const C_NOTIFY_LAST_FLAGS: u64 = 0xA0u64
+priv const C_NOTIFY_LAST_TYPE: u64 = 0xA8u64
+priv const C_DEBUGGER: u64 = 0xB0u64
+priv const C_DBG_BUF: u64 = 0xB8u64
+priv const C_DBG_LEN: u64 = 0xC0u64
+priv const C_ENUM_VA: u64 = 0xC8u64
+priv const C_ENUM_DEV_VA: u64 = 0xD0u64
+priv const C_ENUM_STORE_VA: u64 = 0xD8u64
+priv const C_GUID_SEQ: u64 = 0xE0u64
+priv const C_GUID_ENABLE: u64 = 0xE8u64
+priv const C_UNBIASED: u64 = 0xF0u64
+priv const C_AS_PE_VA: u64 = 0xF8u64
+priv const C_AS_PE_LEN: u64 = 0x100u64
+priv const C_AS_LIVE: u64 = 0x108u64
+priv const C_AS_LOAD_CNT: u64 = 0x110u64
+priv const C_AS_FREE_CNT: u64 = 0x118u64
+priv const C_AS_FAC_VA: u64 = 0x120u64
+priv const C_AS_OBJ_VA: u64 = 0x128u64
+priv const C_AS_FAC_REL: u64 = 0x130u64
+priv const C_AS_OBJ_REL: u64 = 0x138u64
+priv const C_AS_RVA: u64 = 0x140u64
+priv const C_PID: u64 = 0x148u64
+priv const C_TID: u64 = 0x150u64
+
+// Virtual registry block layout (64 KiB)
+priv const R_NEXT_HK: u64 = 0x00u64
+priv const R_KEY_CNT: u64 = 0x08u64
+priv const R_KEYS_OFF: u64 = 0x100u64
+priv const R_KEY_STRIDE: u64 = 160u64
+priv const R_KEY_MAX: u64 = 48u64
+priv const R_VAL_CNT: u64 = 0x2000u64
+priv const R_VALS_OFF: u64 = 0x2100u64
+priv const R_VAL_STRIDE: u64 = 512u64
+priv const R_VAL_MAX: u64 = 96u64
+priv const R_TOTAL_SIZE: u64 = 0x10000u64
+
+priv fn t_rd64(addr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
+}
+
+priv fn t_wr64(addr: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+priv fn t_rd32(addr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (try port_guest_mem.rd_u32(addr)).ok() ?? 0u32
+}
+
+priv fn t_wr32(addr: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+priv fn t_inc(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    t_wr64(addr, t_rd64(addr) + 1u64)
+}
+
+priv fn t_read_str(addr: u64, len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return "" }
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    buf.resize_u8(len, 0u8)
+    let _ = (try port_guest_mem.read_into(addr, mut buf)).is_ok()
+    bytes_to_str_utf8_or_lossy(buf.view_of())
+}
+
+priv fn t_write_bytes(addr: u64, data: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if data.is_empty() { return }
+    let _ = (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+priv fn mreg_key_path(rva: u64, idx: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let slot = rva + R_KEYS_OFF + idx * R_KEY_STRIDE
+    let plen = t_rd32(slot + 12u64).to_u64()
+    t_read_str(slot + 16u64, plen)
+}
+
+priv fn mreg_find_by_hkey(rva: u64, hkey: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let cnt = t_rd64(rva + R_KEY_CNT)
+    for i in 0u64..cnt {
+        let slot = rva + R_KEYS_OFF + i * R_KEY_STRIDE
+        if t_rd32(slot + 8u64) != 0u32 && t_rd64(slot) == hkey { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mreg_find_by_path(rva: u64, p: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let cnt = t_rd64(rva + R_KEY_CNT)
+    for i in 0u64..cnt {
+        let slot = rva + R_KEYS_OFF + i * R_KEY_STRIDE
+        if t_rd32(slot + 8u64) != 0u32 && std.text.eq_ignore_ascii_case(mreg_key_path(rva, i), p) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mreg_full_path(rva: u64, root: u64, subkey: str) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if root == HKEY_LOCAL_MACHINE { return .Some(subkey.clone()) }
+    let .Some(idx) = mreg_find_by_hkey(rva, root) else { return .None }
+    let base = mreg_key_path(rva, idx)
+    if subkey.is_empty() { return .Some(move base) }
+    base.push("\\")
+    base.push(subkey)
+    .Some(move base)
+}
+
+priv fn mreg_open_or_create(rva: u64, root: u64, subkey: str, create: bool) -> HostRegKeyResult needs { port_guest_mem.GuestMemSys } {
+    if rva == 0u64 { return .Err(ERROR_FILE_NOT_FOUND) }
+    let .Some(full) = mreg_full_path(rva, root, subkey) else { return .Err(ERROR_FILE_NOT_FOUND) }
+    if mreg_find_by_path(rva, full) is .Some(idx) {
+        let hk = t_rd64(rva + R_KEYS_OFF + idx * R_KEY_STRIDE)
+        return .Ok { hkey: hk, disposition: 2u32 }
+    }
+    if !create { return .Err(ERROR_FILE_NOT_FOUND) }
+    let cnt = t_rd64(rva + R_KEY_CNT)
+    let raw: [u8] = full
+    if cnt >= R_KEY_MAX || raw.len() > R_KEY_STRIDE - 16u64 { return .Err(ERROR_ACCESS_DENIED) }
+    let hk = t_rd64(rva + R_NEXT_HK)
+    t_wr64(rva + R_NEXT_HK, hk + 1u64)
+    let slot = rva + R_KEYS_OFF + cnt * R_KEY_STRIDE
+    t_wr64(slot, hk)
+    t_wr32(slot + 8u64, 1u32)
+    t_wr32(slot + 12u64, low_u32(raw.len()))
+    t_write_bytes(slot + 16u64, raw)
+    t_wr64(rva + R_KEY_CNT, cnt + 1u64)
+    .Ok { hkey: hk, disposition: REG_CREATED_NEW_KEY }
+}
+
+priv fn mreg_val_name(rva: u64, vi: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let slot = rva + R_VALS_OFF + vi * R_VAL_STRIDE
+    t_read_str(slot + 24u64, t_rd32(slot + 12u64).to_u64())
+}
+
+priv fn mreg_set_value(rva: u64, hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ki) = mreg_find_by_hkey(rva, hkey) else { return ERROR_INVALID_PARAMETER }
+    let nraw: [u8] = name
+    if nraw.len() > 120u64 || data.len() > 368u64 { return ERROR_INVALID_PARAMETER }
+    let cnt = t_rd64(rva + R_VAL_CNT)
+    let target = cnt
+    for i in 0u64..cnt {
+        let slot = rva + R_VALS_OFF + i * R_VAL_STRIDE
+        if t_rd32(slot + 4u64) != 0u32 && t_rd32(slot).to_u64() == ki
+            && std.text.eq_ignore_ascii_case(mreg_val_name(rva, i), name)
+        {
+            target = i
+            break
+        }
+    }
+    if target == cnt {
+        if cnt >= R_VAL_MAX { return ERROR_ACCESS_DENIED }
+        t_wr64(rva + R_VAL_CNT, cnt + 1u64)
+    }
+    let slot = rva + R_VALS_OFF + target * R_VAL_STRIDE
+    t_wr32(slot, low_u32(ki))
+    t_wr32(slot + 4u64, 1u32)
+    t_wr32(slot + 8u64, reg_type)
+    t_wr32(slot + 12u64, low_u32(nraw.len()))
+    t_wr32(slot + 16u64, low_u32(data.len()))
+    t_write_bytes(slot + 24u64, nraw)
+    t_write_bytes(slot + 144u64, data)
+    ERROR_SUCCESS
+}
+
+priv fn mreg_query_value(rva: u64, hkey: u64, name: str) -> HostRegValueResult needs { port_guest_mem.GuestMemSys } {
+    let .Some(ki) = mreg_find_by_hkey(rva, hkey) else { return .Err(ERROR_INVALID_PARAMETER) }
+    let cnt = t_rd64(rva + R_VAL_CNT)
+    for i in 0u64..cnt {
+        let slot = rva + R_VALS_OFF + i * R_VAL_STRIDE
+        if t_rd32(slot + 4u64) != 0u32 && t_rd32(slot).to_u64() == ki
+            && std.text.eq_ignore_ascii_case(mreg_val_name(rva, i), name)
+        {
+            let rt = t_rd32(slot + 8u64)
+            let dlen = t_rd32(slot + 16u64).to_u64()
+            let buf: Vec<u8> = Vec.with_capacity(dlen)
+            buf.resize_u8(dlen, 0u8)
+            if dlen > 0u64 { let _ = (try port_guest_mem.read_into(slot + 144u64, mut buf)).is_ok() }
+            return .Ok { reg_type: rt, data: move buf }
+        }
+    }
+    .Err(ERROR_FILE_NOT_FOUND)
+}
+
+priv fn mreg_delete_value(rva: u64, hkey: u64, name: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ki) = mreg_find_by_hkey(rva, hkey) else { return ERROR_INVALID_PARAMETER }
+    let cnt = t_rd64(rva + R_VAL_CNT)
+    for i in 0u64..cnt {
+        let slot = rva + R_VALS_OFF + i * R_VAL_STRIDE
+        if t_rd32(slot + 4u64) != 0u32 && t_rd32(slot).to_u64() == ki
+            && std.text.eq_ignore_ascii_case(mreg_val_name(rva, i), name)
+        {
+            t_wr32(slot + 4u64, 0u32)
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_FILE_NOT_FOUND
+}
+
+priv fn mreg_delete_tree(rva: u64, root: u64, subkey: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(full) = mreg_full_path(rva, root, subkey) else { return ERROR_FILE_NOT_FOUND }
+    let fl = ascii_to_lower(full)
+    let prefix = fl.clone()
+    prefix.push("\\")
+    let cnt = t_rd64(rva + R_KEY_CNT)
+    let vcnt = t_rd64(rva + R_VAL_CNT)
+    for i in 0u64..cnt {
+        let slot = rva + R_KEYS_OFF + i * R_KEY_STRIDE
+        if t_rd32(slot + 8u64) == 0u32 { continue }
+        let pl = ascii_to_lower(mreg_key_path(rva, i))
+        if pl == fl || pl.starts_with(prefix) {
+            t_wr32(slot + 8u64, 0u32)
+            for vi in 0u64..vcnt {
+                let vslot = rva + R_VALS_OFF + vi * R_VAL_STRIDE
+                if t_rd32(vslot).to_u64() == i { t_wr32(vslot + 4u64, 0u32) }
+            }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+priv fn mock_call_guest(ctrl: u64, fn_va: u64, args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if fn_va < TF_BASE || fn_va >= TF_END { return .None }
+    let rel = fn_va - TF_BASE
+    let kind = rel / TF_STRIDE
+    let slot = (rel % TF_STRIDE) / 8u64
+    let a0 = if args.len() > 0u64 { args[0] } else { 0u64 }
+    let a1 = if args.len() > 1u64 { args[1] } else { 0u64 }
+    let a2 = if args.len() > 2u64 { args[2] } else { 0u64 }
+    let a3 = if args.len() > 3u64 { args[3] } else { 0u64 }
+    match kind {
+        TK_CLOCK => match slot {
+            0u64 => { t_wr64(a2, a0); .Some(0u64) }
+            1u64 | 2u64 => .Some(1u64)
+            3u64 => { t_wr64(a1, t_rd64(ctrl + C_CLOCK_TIME)); .Some(0u64) }
+            _ => .Some(hr_to_rax(E_NOTIMPL))
+        }
+        TK_DMUSIC => match slot {
+            0u64 => { t_wr64(a2, a0); .Some(0u64) }
+            1u64 | 2u64 => .Some(1u64)
+            7u64 => { t_wr64(a2, t_rd64(ctrl + C_CLOCK_VA)); .Some(0u64) }
+            _ => .Some(hr_to_rax(E_NOTIMPL))
+        }
+        TK_PORT => match slot {
+            0u64 => { t_wr64(a2, a0); .Some(0u64) }
+            1u64 | 2u64 => .Some(1u64)
+            6u64 => { t_wr64(a2, 0x7777u64); .Some(0u64) }
+            15u64 => .Some(0u64)
+            _ => .Some(0u64)
+        }
+        TK_DSBUF => match slot {
+            0u64 => { t_wr64(a2, a0); .Some(0u64) }
+            1u64 | 2u64 => .Some(1u64)
+            3u64 => { t_wr32(a1 + 8u64, 48000u32 * 4u32); .Some(0u64) }
+            5u64 => {
+                t_wr32(a1 + 4u64, 48000u32)
+                let _ = (try port_guest_mem.wr_u16(a1 + 12u64, 4u16)).is_ok()
+                .Some(0u64)
+            }
+            12u64 => { t_inc(ctrl + C_DS_PLAYS); .Some(0u64) }
+            13u64 | 18u64 => .Some(0u64)
+            _ => .Some(0u64)
+        }
+        TK_TOOL => match slot {
+            1u64 | 2u64 => .Some(1u64)
+            3u64 => .Some(0u64)
+            4u64 => { t_wr32(a1, DMUS_PMSGF_TOOL_IMMEDIATE); .Some(0u64) }
+            7u64 => {
+                t_inc(ctrl + C_TOOL_CALLS)
+                .Some(t_rd64(ctrl + C_TOOL_RET))
+            }
+            _ => .Some(0u64)
+        }
+        TK_NOTIFY => match slot {
+            1u64 => { t_inc(ctrl + C_NOTIFY_ADDREF); .Some(t_rd64(ctrl + C_NOTIFY_ADDREF)) }
+            2u64 => { t_inc(ctrl + C_NOTIFY_REL); .Some(0u64) }
+            3u64 => {
+                t_inc(ctrl + C_NOTIFY_CNT)
+                t_wr64(ctrl + C_NOTIFY_LAST_PID, t_rd64(a1 + 8u64))
+                t_wr64(ctrl + C_NOTIFY_LAST_FLAGS, t_rd64(a1 + 16u64))
+                t_wr64(ctrl + C_NOTIFY_LAST_TYPE, t_rd32(a1 + 0x18u64).to_u64())
+                .Some(0u64)
+            }
+            _ => .Some(0u64)
+        }
+        TK_XACT_CB => {
+            t_inc(ctrl + C_XACT_CB_CNT)
+            let ty = (try port_guest_mem.rd_u8(a0)).ok() ?? 0u8
+            t_wr64(ctrl + C_XACT_LAST_TYPE, ty.to_u64())
+            t_wr64(ctrl + C_XACT_LAST_CTX, t_rd64(a0 + 5u64))
+            .Some(0u64)
+        }
+        TK_ENUM => match slot {
+            1u64 | 2u64 => .Some(1u64)
+            5u64 => { t_wr64(a2, t_rd64(ctrl + C_ENUM_DEV_VA)); .Some(0u64) }
+            _ => .Some(0u64)
+        }
+        TK_ENUM_DEV => match slot {
+            1u64 | 2u64 => .Some(1u64)
+            4u64 => { t_wr64(a2, t_rd64(ctrl + C_ENUM_STORE_VA)); .Some(0u64) }
+            _ => .Some(0u64)
+        }
+        TK_AUDIOSES_GCO => {
+            t_wr64(a2, t_rd64(ctrl + C_AS_FAC_VA))
+            .Some(0u64)
+        }
+        TK_AUDIOSES_FAC => match slot {
+            2u64 => { t_inc(ctrl + C_AS_FAC_REL); .Some(0u64) }
+            3u64 => { t_wr64(a3, t_rd64(ctrl + C_AS_OBJ_VA)); .Some(0u64) }
+            _ => .Some(0u64)
+        }
+        TK_AUDIOSES_OBJ => match slot {
+            2u64 => { t_inc(ctrl + C_AS_OBJ_REL); .Some(0u64) }
+            _ => .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn mock_is_callable(fn_va: u64) -> bool {
+    fn_va >= TF_BASE && fn_va < TF_END
+}
+
+priv layer MockAudioDm2Host(ctrl: u64): AudioDm2Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_span(addr, len) }
+    fn is_callable(fn_va: u64) -> bool { mock_is_callable(fn_va) }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { mock_call_guest(ctrl, fn_va, args) }
+    fn set_last_error(_code: u32) {}
+
+    fn current_pid() -> u32 { low_u32(t_rd64(ctrl + C_PID)) }
+    fn current_tid() -> u32 { low_u32(t_rd64(ctrl + C_TID)) }
+    fn interrupt_time_100ns() -> u64 { t_rd64(ctrl + C_CLOCK_TIME) }
+    fn unbiased_interrupt_time() -> Option<u64> { .Some(t_rd64(ctrl + C_UNBIASED)) }
+    fn local_time() -> HostSystemTime {
+        HostSystemTime { year: 2026u16, month: 4u16, day_of_week: 5u16, day: 10u16, hour: 12u16, minute: 34u16, second: 56u16, milliseconds: 789u16 }
+    }
+    fn system_time() -> HostSystemTime {
+        HostSystemTime { year: 2026u16, month: 4u16, day_of_week: 5u16, day: 10u16, hour: 12u16, minute: 0u16, second: 0u16, milliseconds: 0u16 }
+    }
+    fn is_debugger_present() -> bool { t_rd64(ctrl + C_DEBUGGER) != 0u64 }
+    fn output_debug_string_a(text: [u8]) {
+        let dst = t_rd64(ctrl + C_DBG_BUF)
+        if dst == 0u64 || text.is_empty() { return }
+        let cur = t_rd64(ctrl + C_DBG_LEN)
+        let n = if text[text.len() - 1u64] == 0u8 { text.len() - 1u64 } else { text.len() }
+        let copy = std.num.min(n, sat_sub_u64(4096u64, cur))
+        if copy > 0u64 { t_write_bytes(dst + cur, text[0u64..copy]) }
+        t_wr64(ctrl + C_DBG_LEN, cur + copy)
+    }
+    fn format_diagnostic_record(_slots: [u64], _limit: u64) -> Option<Vec<u8>> { .None }
+
+    fn co_task_mem_alloc(_bytes: u64) -> HostPtrResult { .Unavailable }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_create_guid() -> Option<port_bytes.Guid> {
+        if t_rd64(ctrl + C_GUID_ENABLE) == 0u64 { return .None }
+        let seq = low_u32(t_rd64(ctrl + C_GUID_SEQ))
+        t_wr64(ctrl + C_GUID_SEQ, seq.to_u64() + 1u64)
+        .Some(port_bytes.Guid { data1: 0x1122_0000u32 + seq, data2: 0x3344u16, data3: 0x5566u16, data4: [0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8] })
+    }
+    fn prop_variant_clear(_pv_va: u64) -> HostI32Result { .Unavailable }
+    fn sh_load_indirect_string(src: str) -> HostStrResult {
+        if src == "@test.dll,-100" { .Ok("Resolved Speaker") } else { .Err }
+    }
+
+    fn read_vfs_file(_path: str, _max_bytes: u64) -> HostBytesResult {
+        let va = t_rd64(ctrl + C_VFS_VA)
+        let len = t_rd64(ctrl + C_VFS_LEN)
+        if va == 0u64 || len == 0u64 { return .Err(ERROR_FILE_NOT_FOUND) }
+        let buf: Vec<u8> = Vec.with_capacity(len)
+        buf.resize_u8(len, 0u8)
+        let _ = (try port_guest_mem.read_into(va, mut buf)).is_ok()
+        .Ok(move buf)
+    }
+    fn list_vfs_dir(_dir: str) -> HostStrListResult {
+        if t_rd64(ctrl + C_VFS_LEN) > 0u64 { .Ok(["demo.sgt"]) } else { .Ok([]) }
+    }
+    fn read_file_handle_at(handle: u64, offset: u32, _max_bytes: u64) -> HostBytesResult {
+        if handle != 0x55u64 { return .Err(ERROR_INVALID_PARAMETER) }
+        let va = t_rd64(ctrl + C_FILE_VA)
+        let len = t_rd64(ctrl + C_FILE_LEN)
+        if va == 0u64 || offset.to_u64() >= len { return .Err(ERROR_FILE_NOT_FOUND) }
+        let rem = len - offset.to_u64()
+        let buf: Vec<u8> = Vec.with_capacity(rem)
+        buf.resize_u8(rem, 0u8)
+        let _ = (try port_guest_mem.read_into(va + offset.to_u64(), mut buf)).is_ok()
+        .Ok(move buf)
+    }
+
+    fn reg_open_key(root: u64, subkey: str, _sam: u32) -> HostRegKeyResult {
+        mreg_open_or_create(t_rd64(ctrl + C_REG_VA), root, subkey, false)
+    }
+    fn reg_create_key(root: u64, subkey: str, _sam: u32) -> HostRegKeyResult {
+        mreg_open_or_create(t_rd64(ctrl + C_REG_VA), root, subkey, true)
+    }
+    fn reg_close_key(_hkey: u64) {}
+    fn reg_query_value(hkey: u64, name: str, _max_bytes: u64) -> HostRegValueResult {
+        mreg_query_value(t_rd64(ctrl + C_REG_VA), hkey, name)
+    }
+    fn reg_set_value(hkey: u64, name: str, reg_type: u32, data: [u8]) -> u32 {
+        mreg_set_value(t_rd64(ctrl + C_REG_VA), hkey, name, reg_type, data)
+    }
+    fn reg_delete_value(hkey: u64, name: str) -> u32 {
+        mreg_delete_value(t_rd64(ctrl + C_REG_VA), hkey, name)
+    }
+    fn reg_delete_tree(root: u64, subkey: str) -> u32 {
+        mreg_delete_tree(t_rd64(ctrl + C_REG_VA), root, subkey)
+    }
+    fn reg_enum_value_name(hkey: u64, index: u32) -> HostRegEnumResult {
+        let rva = t_rd64(ctrl + C_REG_VA)
+        let .Some(ki) = mreg_find_by_hkey(rva, hkey) else { return .Err(ERROR_NO_MORE_ITEMS) }
+        let cnt = t_rd64(rva + R_VAL_CNT)
+        let seen: u32 = 0u32
+        for i in 0u64..cnt {
+            let slot = rva + R_VALS_OFF + i * R_VAL_STRIDE
+            if t_rd32(slot + 4u64) != 0u32 && t_rd32(slot).to_u64() == ki {
+                if seen == index { return .Ok(mreg_val_name(rva, i)) }
+                seen += 1u32
+            }
+        }
+        .Err(ERROR_NO_MORE_ITEMS)
+    }
+    fn reg_enum_key_name(hkey: u64, index: u32) -> HostRegEnumResult {
+        let rva = t_rd64(ctrl + C_REG_VA)
+        let .Some(ki) = mreg_find_by_hkey(rva, hkey) else { return .Err(ERROR_NO_MORE_ITEMS) }
+        let base = ascii_to_lower(mreg_key_path(rva, ki))
+        base.push("\\")
+        let cnt = t_rd64(rva + R_KEY_CNT)
+        let seen: u32 = 0u32
+        for i in 0u64..cnt {
+            let slot = rva + R_KEYS_OFF + i * R_KEY_STRIDE
+            if t_rd32(slot + 8u64) == 0u32 { continue }
+            let orig = mreg_key_path(rva, i)
+            let pl = ascii_to_lower(orig)
+            if pl.starts_with(base) {
+                let tail = orig[base.len()..orig.len()].clone()
+                if !tail.contains("\\") {
+                    if seen == index { return .Ok(move tail) }
+                    seen += 1u32
+                }
+            }
+        }
+        .Err(ERROR_NO_MORE_ITEMS)
+    }
+
+    fn output_devices() -> Vec<HostAudioDevice> {
+        if t_rd64(ctrl + C_HAS_DEVICE) == 0u64 { return [] }
+        [HostAudioDevice { uid: "dev-0", name: "Built-in Output" }]
+    }
+
+    fn dmus_create_default_port(_has_params: bool, _params: HostDmusPortParams) -> HostI32PtrResult {
+        let p = t_rd64(ctrl + C_PORT_VA)
+        if p == 0u64 { .Unavailable } else { .Handled { hr: S_OK, ptr: p } }
+    }
+    fn dmus_create_dmusic8() -> HostI32PtrResult {
+        let p = t_rd64(ctrl + C_DMUSIC_VA)
+        if p == 0u64 { .Unavailable } else { .Handled { hr: S_OK, ptr: p } }
+    }
+    fn dmus_instantiate_class(_clsid: port_bytes.Guid, _iid: port_bytes.Guid) -> HostI32PtrResult { .Unavailable }
+    fn dsound_create8() -> HostI32PtrResult { .Unavailable }
+
+    fn mmdevapi_create_enumerator(_iid: port_bytes.Guid) -> HostI32PtrResult {
+        let p = t_rd64(ctrl + C_ENUM_VA)
+        if p == 0u64 { .Unavailable } else { .Handled { hr: S_OK, ptr: p } }
+    }
+    fn mmdevapi_purge_device_cache() {}
+    fn mmdevapi_server_lock_count() -> u32 { 0u32 }
+
+    fn audioses_read_system32_candidate(_max_bytes: u64) -> HostAudiosesCandidateResult {
+        let va = t_rd64(ctrl + C_AS_PE_VA)
+        let len = t_rd64(ctrl + C_AS_PE_LEN)
+        if va == 0u64 || len == 0u64 { return .Err(ERROR_MOD_NOT_FOUND) }
+        let buf: Vec<u8> = Vec.with_capacity(len)
+        buf.resize_u8(len, 0u8)
+        let _ = (try port_guest_mem.read_into(va, mut buf)).is_ok()
+        .Ok(HostAudiosesCandidate { win_path: "C:\\Windows\\System32\\AUDIOSES.DLL", dev: 1u64, ino: 2u64, digest: [0xABu8; 32], bytes: move buf })
+    }
+    fn audioses_load_verified(win_path: str, dev: u64, ino: u64, digest: [u8; 32], rva: u32) -> HostAudiosesLoadResult {
+        t_inc(ctrl + C_AS_LOAD_CNT)
+        t_wr64(ctrl + C_AS_RVA, rva.to_u64())
+        let base = t_fn(TK_AUDIOSES_GCO, 0u64) - rva.to_u64()
+        .Ok(HostAudiosesModule { hmod: base, win_path: win_path.clone(), dev, ino, digest, has_image_info: true, image_size: 0x4000u32, image_base: base, dll_get_class_object_rva: rva })
+    }
+    fn audioses_is_module_live(_mod_info: HostAudiosesModule) -> bool { t_rd64(ctrl + C_AS_LIVE) != 0u64 }
+    fn audioses_get_dll_get_class_object(_mod_info: HostAudiosesModule) -> Option<u64> { .Some(t_fn(TK_AUDIOSES_GCO, 0u64)) }
+    fn audioses_is_valid_proc(_mod_info: HostAudiosesModule, proc_va: u64) -> bool { proc_va == t_fn(TK_AUDIOSES_GCO, 0u64) }
+    fn audioses_free_library(_mod_info: HostAudiosesModule) { t_inc(ctrl + C_AS_FREE_CNT) }
+}
+
+priv fn t_make_mock_com(mut st: AudioDm2State, kind: u64, slots: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let vtbl = heap_alloc_zero(mut st, slots * 8u64)
+    for s in 0u64..slots {
+        t_wr64(vtbl + s * 8u64, t_fn(kind, s))
+    }
+    let obj = heap_alloc_zero(mut st, 16u64)
+    t_wr64(obj, vtbl)
+    obj
+}
+
+priv fn t_setup_ctrl(mut st: AudioDm2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ctrl = heap_alloc_zero(mut st, 0x200u64)
+    let rva = heap_alloc_zero(mut st, R_TOTAL_SIZE)
+    t_wr64(rva + R_NEXT_HK, 100u64)
+    t_wr64(ctrl + C_REG_VA, rva)
+    t_wr64(ctrl + C_PID, 4242u64)
+    t_wr64(ctrl + C_TID, 0x00ABu64)
+    t_wr64(ctrl + C_UNBIASED, 9_876_543u64)
+    t_wr64(ctrl + C_CLOCK_VA, t_make_mock_com(mut st, TK_CLOCK, 4u64))
+    t_wr64(ctrl + C_DMUSIC_VA, t_make_mock_com(mut st, TK_DMUSIC, 8u64))
+    t_wr64(ctrl + C_PORT_VA, t_make_mock_com(mut st, TK_PORT, 16u64))
+    t_wr64(ctrl + C_TOOL_RET, hr_to_rax(DMUS_S_FREE))
+    t_wr64(ctrl + C_DBG_BUF, heap_alloc_zero(mut st, 4096u64))
+    t_wr64(ctrl + C_ENUM_VA, t_make_mock_com(mut st, TK_ENUM, 6u64))
+    t_wr64(ctrl + C_ENUM_DEV_VA, t_make_mock_com(mut st, TK_ENUM_DEV, 6u64))
+    t_wr64(ctrl + C_AS_FAC_VA, t_make_mock_com(mut st, TK_AUDIOSES_FAC, 5u64))
+    t_wr64(ctrl + C_AS_OBJ_VA, t_make_mock_com(mut st, TK_AUDIOSES_OBJ, 4u64))
+    ctrl
+}
+
+priv fn t_write_guid(mut st: AudioDm2State, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let va = heap_alloc_zero(mut st, 16u64)
+    let _ = guest_write_guid(va, g)
+    va
+}
+
+priv fn t_write_wstr(mut st: AudioDm2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let units = str_to_utf16(s)
+    let va = heap_alloc_zero(mut st, (units.len() + 1u64) * 2u64)
+    let _ = guest_write_wstr(va, units.len() + 1u64, s)
+    va
+}
+
+priv fn t_write_cstr(mut st: AudioDm2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let raw: [u8] = s
+    let va = heap_alloc_zero(mut st, raw.len() + 1u64)
+    t_write_bytes(va, raw)
+    va
+}
+
+priv fn t_create_com(
+    mut st: AudioDm2State,
+    dll: str,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let cva = t_write_guid(mut st, clsid)
+    let cf_iid = t_write_guid(mut st, IID_IClassFactory)
+    let pp_cf = heap_alloc_zero(mut st, 8u64)
+    let id = export_id_by_name(dll, "DllGetClassObject") ?? 999u32
+    let r1 = dispatch_by_id_with_host(mut st, id, Win64Args.from_regs(cva, cf_iid, pp_cf, 0u64, 0u64))
+    assert(r1 == .Some(0u64))
+    let cf = t_rd64(pp_cf)
+    assert(cf != 0u64)
+    let iva = t_write_guid(mut st, iid)
+    let pp = heap_alloc_zero(mut st, 8u64)
+    let r2 = invoke_com_slot(mut st, cf, 3u32, [0u64, iva, pp])
+    assert(r2 == 0u64)
+    safe_com_release(mut st, cf)
+    t_rd64(pp)
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Registration, ordinals, aliases, upgrade invariants, and destroy
+// ---------------------------------------------------------------------------
+
+test "audio dm 2 exports registration ordinals aliases and destroy" {
+    assert(abi_version() == 1u32)
+    assert(DISPATCH_BASE == 0xFFFF_4000_9A00_0000u64)
+    assert(DISPATCH_STRIDE == 16u64)
+    assert(EXPORT_COUNT == 38u64)
+    assert(NAMED_EXPORT_COUNT == 24u64)
+    assert(ORDINAL_ONLY_COUNT == 14u64)
+    assert(FIXED_ORDINAL_COUNT == 16u64)
+    assert(DATA_EXPORT_COUNT == 0u64)
+    assert(FORWARD_COUNT == 0u64)
+    assert(DISPATCH_END == DISPATCH_BASE + 38u64 * 16u64)
+    assert(COM_VTABLE_BASE == 0xFFFF_4000_9A01_0000u64)
+    assert(COM_VTABLE_END == 0xFFFF_4000_9A03_5000u64)
+    assert(NEW_BUILTIN_DLL_NAMES.len() == 7u64)
+    assert(NEW_BUILTIN_DLL_ALIASES.len() == 1u64)
+    assert(NEW_BUILTIN_DLL_ALIASES[0] == "msg711.acm")
+
+    for i in 0u32..38u32 {
+        assert(!export_uses_xmm(i))
+        assert(export_dll_by_id(i).is_some())
+        assert(export_label_by_id(i).is_some())
+        let .Some(va) = export_va(i) else { assert(false); return }
+        assert(export_id_from_va(va) == .Some(i))
+        assert(is_dispatch_va(va))
+        if i < 24u32 {
+            assert(!is_ordinal_only(i))
+            assert(export_name_by_id(i).is_some())
+        } else {
+            assert(is_ordinal_only(i))
+            assert(export_name_by_id(i).is_none())
+        }
+    }
+    assert(export_name_by_id(38u32).is_none())
+    assert(ordinal_exports().len() == 16u64)
+    assert(export_id_by_name("msg711.acm", "DriverProc") == .Some(19u32))
+    assert(export_id_by_name("msg711_acm.dll", "DriverProc") == .Some(19u32))
+    assert(export_id_by_ordinal("mmdevapi.dll", 2u16) == .Some(24u32))
+    assert(export_id_by_ordinal("mmdevapi.dll", 3u16).is_none())
+    assert(export_id_by_ordinal("mmdevapi.dll", 16u16) == .Some(37u32))
+    assert(export_id_by_ordinal("mmdevapi.dll", 17u16).is_none())
+    assert(export_id_by_ordinal("dmusic32.dll", 1u16) == .Some(16u32))
+    assert(export_id_by_ordinal("dmusic32.dll", 2u16) == .Some(18u32))
+
+    assert(vtable_slot_uses_xmm(IFACE_XACT_CUE, 6u32))
+    assert(vtable_slot_uses_xmm(IFACE_XACT_WAVE, 6u32))
+    assert(vtable_slot_uses_xmm(IFACE_XACT_ENGINE, 19u32))
+    assert(vtable_slot_uses_xmm(IFACE_XACT_ENGINE, 22u32))
+    assert(!vtable_slot_uses_xmm(IFACE_XACT_ENGINE, 6u32))
+
+    let reg = win32_abi_core.DllRegistry.new()
+    assert((try register_exports_at(mut reg, 0u64, 16u64)) == .Err(.NullBase))
+    assert((try register_exports_at(mut reg, 0x1000u64, 0u64)) == .Err(.ZeroStride))
+    assert((try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow))
+
+    // Pre-seed concrete FnPtr (preserved) and WineStub (upgraded).
+    reg.register_export("dmime.dll", .Name("DllRegisterServer"), .FnPtr(0x1234_5678u64))
+    reg.register_export("mmdevapi.dll", .Ordinal(4u16), .WineStub { module: "mmdevapi.dll", key: .Ordinal(4u16), syscall: false })
+    let stats = register_exports(mut reg)
+    assert(stats.fn_added == 23u64)
+    assert(stats.ord_added == 16u64)
+    assert(stats.skipped_existing == 1u64)
+    let kept = (try reg.resolve_detailed("dmime.dll", .Name("DllRegisterServer"))).ok()
+    assert(kept is .Some(r) && r.target == .FnPtr(0x1234_5678u64))
+    let upg = (try reg.resolve_detailed("mmdevapi.dll", .Ordinal(4u16))).ok()
+    assert(upg is .Some(r) && r.target == .FnPtr(DISPATCH_BASE + 25u64 * 16u64))
+    assert(!reg.contains_direct("mmdevapi.dll", .Name("#2")))
+    assert(!reg.contains_direct("mmdevapi.dll", .Ordinal(3u16)))
+    assert(!reg.contains_direct("mmdevapi.dll", .Ordinal(17u16)))
+    assert(!reg.contains_direct("mmdevapi.dll", .Name("DllGetClassObject")))
+    assert(!reg.contains_direct("mmdevapi.dll", .Name("DllCanUnloadNow")))
+    let alias_res = (try reg.resolve_detailed("msg711.acm", .Name("DriverProc"))).ok()
+    assert(alias_res is .Some(r) && r.target == .FnPtr(DISPATCH_BASE + 19u64 * 16u64))
+    let stats2 = register_exports(mut reg)
+    assert(stats2.fn_added == 0u64 && stats2.ord_added == 0u64 && stats2.skipped_existing == 40u64)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        assert(data_exports(st).is_empty())
+        assert(!st.is_destroyed())
+        st.destroy()
+        assert(st.is_destroyed())
+        st.destroy()
+        assert(st.teardown_error_count() == 0u32)
+        assert(dispatch_va(mut st, DISPATCH_BASE, Win64Args.zero()).is_none())
+        assert(dispatch_by_id(mut st, 0u32, Win64Args.zero()).is_none())
+        assert(dispatch_by_name(mut st, "dmime.dll", "DllCanUnloadNow", Win64Args.zero()).is_none())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: msg711.acm DriverProc & ITU-T G.711 codec round-trips
+// ---------------------------------------------------------------------------
+
+priv fn t_drv(mut st: AudioDm2State, msg: u32, l1: u64, l2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    dispatch_by_name(mut st, "msg711.acm", "DriverProc", Win64Args.from_regs(0u64, 0u64, msg.to_u64(), l1, l2)) ?? 999u64
+}
+
+test "msg711 acm driver lifecycle format tag and codec roundtrips" {
+    assert(g711_alaw_to_linear(g711_linear_to_alaw(0i16)) == 8i16 || g711_alaw_to_linear(g711_linear_to_alaw(0i16)) == -8i16)
+    let a_pos = g711_alaw_to_linear(g711_linear_to_alaw(10000i16))
+    let a_neg = g711_alaw_to_linear(g711_linear_to_alaw(-10000i16))
+    assert(a_pos > 9000i16 && a_pos < 11000i16)
+    assert(a_neg < -9000i16 && a_neg > -11000i16)
+    assert(g711_ulaw_to_linear(g711_linear_to_ulaw(0i16)) == 0i16)
+    let u_pos = g711_ulaw_to_linear(g711_linear_to_ulaw(12000i16))
+    assert(u_pos > 11000i16 && u_pos < 13000i16)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let stack = heap_alloc_zero(mut st, 16u64)
+        t_wr64(stack, 0u64)
+        assert(dispatch_by_name(mut st, "msg711.acm", "DriverProc", Win64Args.from_regs(0u64, 0u64, DRV_LOAD.to_u64(), 0u64, stack)) == .Some(1u64))
+        assert(dispatch_by_name(mut st, "msg711.acm", "DriverProc", Win64Args.from_regs(0u64, 0u64, DRV_OPEN.to_u64(), 0u64, stack)) == .Some(1u64))
+
+        // ACMDM_FORMATTAG_DETAILS by FORMATTAG (tests `??` / `&` precedence).
+        let ftd = heap_alloc_zero(mut st, ACM_FTD_W_SIZE)
+        t_wr32(ftd, low_u32(ACM_FTD_W_SIZE))
+        t_wr32(ftd + 8u64, WF_ALAW.to_u32())
+        t_wr64(stack, ACM_FORMATTAGDETAILSF_FORMATTAG.to_u64())
+        assert(t_drv(mut st, ACMDM_FORMATTAG_DETAILS, ftd, stack) == 0u64)
+        assert(t_rd32(ftd + 4u64) == 1u32)
+        assert(t_rd32(ftd + 8u64) == WF_ALAW.to_u32())
+
+        // Open PCM 8kHz mono -> A-law stream and convert 4 samples.
+        let src_wfx = heap_alloc_zero(mut st, 18u64)
+        let dst_wfx = heap_alloc_zero(mut st, 18u64)
+        let _ = (try port_guest_mem.wr_u16(src_wfx, WF_PCM)).is_ok()
+        let _ = (try port_guest_mem.wr_u16(src_wfx + 2u64, 1u16)).is_ok()
+        t_wr32(src_wfx + 4u64, 8000u32)
+        t_wr32(src_wfx + 8u64, 16000u32)
+        let _ = (try port_guest_mem.wr_u16(src_wfx + 12u64, 2u16)).is_ok()
+        let _ = (try port_guest_mem.wr_u16(src_wfx + 14u64, 16u16)).is_ok()
+
+        let _ = (try port_guest_mem.wr_u16(dst_wfx, WF_ALAW)).is_ok()
+        let _ = (try port_guest_mem.wr_u16(dst_wfx + 2u64, 1u16)).is_ok()
+        t_wr32(dst_wfx + 4u64, 8000u32)
+        t_wr32(dst_wfx + 8u64, 8000u32)
+        let _ = (try port_guest_mem.wr_u16(dst_wfx + 12u64, 1u16)).is_ok()
+        let _ = (try port_guest_mem.wr_u16(dst_wfx + 14u64, 8u16)).is_ok()
+
+        let adsi = heap_alloc_zero(mut st, 0x48u64)
+        t_wr32(adsi, 0x48u32)
+        t_wr64(adsi + 0x08u64, src_wfx)
+        t_wr64(adsi + 0x10u64, dst_wfx)
+        t_wr64(stack, 0u64)
+        assert(t_drv(mut st, ACMDM_STREAM_OPEN, adsi, stack) == 0u64)
+        assert(t_rd64(adsi + 0x38u64) != 0u64)
+
+        let pcm = heap_alloc_zero(mut st, 8u64)
+        let enc = heap_alloc_zero(mut st, 4u64)
+        let _ = (try port_guest_mem.wr_u16(pcm, i16_to_u16(0i16))).is_ok()
+        let _ = (try port_guest_mem.wr_u16(pcm + 2u64, i16_to_u16(4096i16))).is_ok()
+        let _ = (try port_guest_mem.wr_u16(pcm + 4u64, i16_to_u16(-4096i16))).is_ok()
+        let _ = (try port_guest_mem.wr_u16(pcm + 6u64, i16_to_u16(16384i16))).is_ok()
+
+        let adsh = heap_alloc_zero(mut st, 0x40u64)
+        t_wr64(adsh + 0x10u64, pcm)
+        t_wr32(adsh + 0x18u64, 8u32)
+        t_wr64(adsh + 0x28u64, enc)
+        t_wr32(adsh + 0x30u64, 4u32)
+        t_wr64(stack, adsh)
+        assert(t_drv(mut st, ACMDM_STREAM_CONVERT, adsi, stack) == 0u64)
+        assert(t_rd32(adsh + 0x1Cu64) == 8u32)
+        assert(t_rd32(adsh + 0x34u64) == 4u32)
+        assert(t_drv(mut st, ACMDM_STREAM_CLOSE, adsi, 0u64) == 0u64)
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: dmsynth, dmusic32, dmloader, dmscript
+// ---------------------------------------------------------------------------
+
+test "dmsynth dmusic32 dmloader and dmscript com lifecycles" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = t_setup_ctrl(mut st)
+        // dmusic32 fail-closed under Unavailable
+        let pp_port = heap_alloc_zero(mut st, 8u64)
+        assert(dispatch_by_name(mut st, "dmusic32.dll", "CreateCDirectMusicEmulatePort", Win64Args.from_regs(0u64, 0u64, pp_port, 0u64, 0u64)) == .Some(hr_to_rax(E_NOTIMPL)))
+        assert(dispatch_by_name(mut st, "dmusic32.dll", "EnumLegacyDevices", Win64Args.zero()) == .Some(0u64))
+
+        provide { MockAudioDm2Host(ctrl) } {
+            // dmsynth lifecycle
+            let synth = t_create_com(mut st, "dmsynth.dll", CLSID_DirectMusicSynth, IID_IDirectMusicSynth8)
+            let sink = t_create_com(mut st, "dmsynth.dll", CLSID_DirectMusicSynthSink, IID_IDirectMusicSynthSink)
+            assert(invoke_com_slot(mut st, synth, 3u32, [0u64]) == 0u64) // Open
+            assert(invoke_com_slot(mut st, synth, 14u32, [sink]) == 0u64) // SetSynthSink
+            assert(invoke_com_slot(mut st, synth, 13u32, [1u64]) == 0u64) // Activate
+            let rbuf = heap_alloc_zero(mut st, 16u64)
+            t_wr64(rbuf, 0xFFFF_FFFF_FFFF_FFFFu64)
+            assert(invoke_com_slot(mut st, synth, 15u32, [rbuf, 4u64, 0u64]) == 0u64)
+            assert(t_rd64(rbuf) == 0u64)
+            assert(invoke_com_slot(mut st, synth, 4u32, []) == 0u64) // Close
+            safe_com_release(mut st, sink)
+            safe_com_release(mut st, synth)
+
+            // dmscript variables & init check
+            let scr = t_create_com(mut st, "dmscript.dll", CLSID_DirectMusicScript, IID_IDirectMusicScript)
+            let rname = t_write_wstr(mut st, "Play")
+            assert(invoke_com_slot(mut st, scr, 4u32, [rname, 0u64]) == hr_to_rax(DMUS_E_NOT_INIT))
+            let v_b = t_write_wstr(mut st, "Beta")
+            let v_a = t_write_wstr(mut st, "Alpha")
+            assert(invoke_com_slot(mut st, scr, 7u32, [v_b, 20u64, 0u64]) == 0u64)
+            assert(invoke_com_slot(mut st, scr, 7u32, [v_a, 10u64, 0u64]) == 0u64)
+            let out_n = heap_alloc_zero(mut st, 4u64)
+            assert(invoke_com_slot(mut st, scr, 8u32, [v_b, out_n, 0u64]) == 0u64)
+            assert(t_rd32(out_n) == 20u32)
+            let out_nm = heap_alloc_zero(mut st, 128u64)
+            assert(invoke_com_slot(mut st, scr, 12u32, [0u64, out_nm]) == 0u64)
+            assert(guest_read_wstr_opt(out_nm, 64u64) == .Some("Alpha"))
+            safe_com_release(mut st, scr)
+
+            // dmloader from memory RIFF (DMSG with segh)
+            let ldr = t_create_com(mut st, "dmloader.dll", CLSID_DirectMusicLoader, IID_IDirectMusicLoader8)
+            let riff: Vec<u8> = []
+            vec_extend_bytes(mut riff, "RIFF")
+            vec_push_u32_le(mut riff, 24u32)
+            vec_extend_bytes(mut riff, "DMSG")
+            vec_extend_bytes(mut riff, "segh")
+            vec_push_u32_le(mut riff, 12u32)
+            vec_push_u32_le(mut riff, 3u32) // repeats
+            vec_push_u32_le(mut riff, 1536u32) // length
+            vec_push_u32_le(mut riff, 0u32)
+            let riff_va = heap_alloc_zero(mut st, riff.len())
+            t_write_bytes(riff_va, riff.view_of())
+
+            let desc_va = heap_alloc_zero(mut st, DMUS_OBJECT_DESC_SIZE)
+            t_wr32(desc_va, low_u32(DMUS_OBJECT_DESC_SIZE))
+            let d = DmusObjectDesc.empty()
+            d.guid_class = CLSID_DirectMusicSegment
+            d.dw_valid_data = DMUS_OBJ_CLASS | DMUS_OBJ_MEMORY | DMUS_OBJ_NAME
+            d.name = "HeroTheme"
+            d.ll_mem_length = u64_to_i64(riff.len())
+            d.pb_mem_data = riff_va
+            assert(write_dmus_object_desc(desc_va, d) == S_OK)
+            let seg_iid = t_write_guid(mut st, IID_IDirectMusicSegment8)
+            let pp_seg = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, ldr, 3u32, [desc_va, seg_iid, pp_seg]) == 0u64)
+            let seg = t_rd64(pp_seg)
+            let out_len = heap_alloc_zero(mut st, 4u64)
+            assert(invoke_com_slot(mut st, seg, 3u32, [out_len]) == 0u64)
+            assert(t_rd32(out_len) == 1536u32)
+            safe_com_release(mut st, seg)
+            let all_va = t_write_guid(mut st, GUID_DirectMusicAllTypes)
+            assert(invoke_com_slot(mut st, ldr, 9u32, [all_va]) == 0u64)
+            safe_com_release(mut st, ldr)
+        }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: dmime graph, audiopath, segment, tempo track, performance
+// ---------------------------------------------------------------------------
+
+test "dmime tempo track graph segment and performance lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = t_setup_ctrl(mut st)
+        provide { MockAudioDm2Host(ctrl) } {
+            let trk = t_create_com(mut st, "dmime.dll", CLSID_DirectMusicTempoTrack, IID_IDirectMusicTrack8)
+            let tg = t_write_guid(mut st, GUID_TempoParam)
+            let tp = heap_alloc_zero(mut st, 16u64)
+            let _ = guest_wr_f64(tp + 8u64, 140.0f64)
+            assert(invoke_com_slot(mut st, trk, 8u32, [tg, 0u64, tp]) == 0u64)
+            let tp_out = heap_alloc_zero(mut st, 16u64)
+            assert(invoke_com_slot(mut st, trk, 7u32, [tg, 100u64, 0u64, tp_out]) == 0u64)
+            assert(guest_rd_i32(tp_out) == .Some(-100i32))
+            assert(guest_rd_f64(tp_out + 8u64) == .Some(140.0f64))
+
+            let seg = t_create_com(mut st, "dmime.dll", CLSID_DirectMusicSegment, IID_IDirectMusicSegment8)
+            assert(invoke_com_slot(mut st, seg, 11u32, [trk, 1u64]) == 0u64) // InsertTrack
+            assert(invoke_com_slot(mut st, seg, 11u32, [trk, 1u64]) == hr_to_rax(E_FAIL)) // duplicate
+            let pp_ss = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, seg, 13u32, [pp_ss, 0u64, 0u64]) == 0u64) // InitPlay
+            let ss0 = t_rd64(pp_ss)
+            let st_t = heap_alloc_zero(mut st, 4u64)
+            assert(invoke_com_slot(mut st, ss0, 5u32, [st_t]) == 0u64)
+            assert(guest_rd_i32(st_t) == .Some(-1i32))
+            safe_com_release(mut st, ss0)
+
+            let perf = t_create_com(mut st, "dmime.dll", CLSID_DirectMusicPerformance, IID_IDirectMusicPerformance8)
+            // Invalid path type leaves InitAudio retryable.
+            assert(invoke_com_slot(mut st, perf, 44u32, [0u64, 0u64, 0u64, 99u64, 16u64, 0u64, 0u64]) == hr_to_rax(E_INVALIDARG))
+            t_wr64(ctrl + C_CLOCK_TIME, 1_000_000u64)
+            assert(invoke_com_slot(mut st, perf, 3u32, [0u64, 0u64, 0u64]) == 0u64) // Init
+            assert(invoke_com_slot(mut st, perf, 3u32, [0u64, 0u64, 0u64]) == hr_to_rax(DMUS_E_ALREADY_INITED))
+
+            // Piecewise tempo conversion: 120 BPM * 1.0 -> 5_000_000 ticks = 768 music ticks.
+            t_wr64(ctrl + C_CLOCK_TIME, 6_000_000u64)
+            let mt_out = heap_alloc_zero(mut st, 4u64)
+            assert(invoke_com_slot(mut st, perf, 15u32, [0u64, mt_out]) == 0u64)
+            assert(guest_rd_i32(mt_out) == .Some(768i32))
+
+            // Double master tempo at rt=6_000_000 -> +5_000_000 more = 768 + 1536 = 2304.
+            let mtg = t_write_guid(mut st, GUID_PerfMasterTempo)
+            let f2 = heap_alloc_zero(mut st, 4u64)
+            let _ = guest_wr_f32(f2, 2.0f32)
+            assert(invoke_com_slot(mut st, perf, 34u32, [mtg, f2, 4u64]) == 0u64)
+            t_wr64(ctrl + C_CLOCK_TIME, 11_000_000u64)
+            assert(invoke_com_slot(mut st, perf, 15u32, [0u64, mt_out]) == 0u64)
+            assert(guest_rd_i32(mt_out) == .Some(2304i32))
+
+            // PlaySegment, IsPlaying, StopEx, PMsg send via graph tool
+            assert(invoke_com_slot(mut st, perf, 4u32, [seg, 0u64, 0u64, pp_ss]) == 0u64)
+            let ss1 = t_rd64(pp_ss)
+            assert(invoke_com_slot(mut st, perf, 14u32, [seg, 0u64]) == hr_to_rax(S_OK))
+            assert(invoke_com_slot(mut st, perf, 46u32, [ss1, 0u64, 0u64]) == hr_to_rax(S_OK))
+            assert(invoke_com_slot(mut st, perf, 14u32, [seg, 0u64]) == hr_to_rax(S_FALSE))
+            safe_com_release(mut st, ss1)
+
+            let graph = t_create_com(mut st, "dmime.dll", CLSID_DirectMusicGraph, IID_IDirectMusicGraph)
+            let tool = t_make_mock_com(mut st, TK_TOOL, 8u64)
+            assert(invoke_com_slot(mut st, graph, 4u32, [tool, 0u64, 0u64, 0u64]) == 0u64)
+            let pp_msg = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, perf, 16u32, [DMUS_PMSG_SIZE, pp_msg]) == 0u64)
+            let msg = t_rd64(pp_msg)
+            t_wr32(msg + 20u64, DMUS_PMSGF_REFTIME)
+            assert(invoke_com_slot(mut st, graph, 3u32, [msg]) == 0u64) // StampPMsg
+            assert(t_rd64(msg + 32u64) == tool)
+            assert(invoke_com_slot(mut st, perf, 11u32, [msg]) == 0u64) // SendPMsg -> DMUS_S_FREE -> S_OK
+            assert(t_rd64(ctrl + C_TOOL_CALLS) == 1u64)
+            safe_com_release(mut st, graph)
+
+            // Wave PMsg delivery to mock IDirectSoundBuffer
+            let dsbuf = t_make_mock_com(mut st, TK_DSBUF, 19u64)
+            assert(invoke_com_slot(mut st, perf, 16u32, [DMUS_WAVE_PMSG_SIZE, pp_msg]) == 0u64)
+            let wmsg = t_rd64(pp_msg)
+            t_wr32(wmsg + 20u64, DMUS_PMSGF_REFTIME)
+            t_wr32(wmsg + 48u64, DMUS_PMSGT_WAVE)
+            t_wr64(wmsg + 64u64, dsbuf)
+            assert(invoke_com_slot(mut st, perf, 11u32, [wmsg]) == 0u64)
+            assert(t_rd64(ctrl + C_DS_PLAYS) == 1u64)
+
+            // InitAudio + DMAP validation via AudioPathConfig
+            assert(invoke_com_slot(mut st, perf, 38u32, []) == 0u64) // CloseDown
+            assert(invoke_com_slot(mut st, perf, 44u32, [0u64, 0u64, 0u64, 8u64, 32u64, 0u64, 0u64]) == 0u64)
+            let pp_ap = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, perf, 51u32, [pp_ap]) == 0u64)
+            let ap = t_rd64(pp_ap)
+            assert(ap != 0u64)
+            assert(invoke_com_slot(mut st, ap, 5u32, [(-10000i32).cast_unsigned().to_u64(), 0u64]) == hr_to_rax(E_INVALIDARG))
+            assert(invoke_com_slot(mut st, ap, 5u32, [(-1200i32).cast_unsigned().to_u64(), 0u64]) == 0u64)
+            safe_com_release(mut st, ap)
+
+            assert(invoke_com_slot(mut st, seg, 12u32, [trk]) == 0u64)
+            safe_com_release(mut st, trk)
+            safe_com_release(mut st, seg)
+            safe_com_release(mut st, perf)
+        }
+        st.destroy()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: xactengine3_7 parsers, XMM f32 methods, and notifications
+// ---------------------------------------------------------------------------
+
+priv fn t_make_wbnd() -> Vec<u8> {
+    // 52 B header + 96 B bankdata + 24 B entry + 64 B name = 236 B
+    let b: Vec<u8> = Vec.with_capacity(236u64)
+    b.resize_u8(236u64, 0u8)
+    vec_put_u32_le(mut b, 0u64, 0x444E_4257u32) // WBND
+    vec_put_u32_le(mut b, 12u64, 52u32) // bankdata_off
+    vec_put_u32_le(mut b, 16u64, 96u32)
+    vec_put_u32_le(mut b, 20u64, 148u32) // meta_off
+    vec_put_u32_le(mut b, 24u64, 24u32)
+    vec_put_u32_le(mut b, 36u64, 172u32) // names_off
+    vec_put_u32_le(mut b, 40u64, 64u32)
+    vec_put_u32_le(mut b, 56u64, 1u32) // entry_count
+    write_ascii_fixed(mut b, 60u64, 64u64, "TestBank")
+    vec_put_u32_le(mut b, 124u64, 24u32) // meta_elem_sz
+    vec_put_u32_le(mut b, 128u64, 64u32) // name_elem_sz
+    vec_put_u32_le(mut b, 148u64, 48000u32 << 4u32) // duration=48000
+    vec_put_u32_le(mut b, 152u64, 0x1234u32) // format_value
+    write_ascii_fixed(mut b, 172u64, 64u64, "Boom")
+    move b
+}
+
+priv fn t_make_sdbk() -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(64u64)
+    b.resize_u8(64u64, 0u8)
+    b[0] = 'S'
+    b[1] = 'D'
+    b[2] = 'B'
+    b[3] = 'K'
+    vec_put_u16_le(mut b, 19u64, 1u16)
+    vec_put_u16_le(mut b, 25u64, 1u16)
+    vec_put_u32_le(mut b, 42u64, 48u32)
+    write_ascii_fixed(mut b, 48u64, 16u64, "Explode")
+    move b
+}
+
+test "xact3 parsers xmm f32 methods and notifications" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let ctrl = t_setup_ctrl(mut st)
+        assert(xact_dll_can_unload_now(st) == S_OK)
+        provide { MockAudioDm2Host(ctrl) } {
+            let eng = t_create_com(mut st, "xactengine3_7.dll", CLSID_XACT_ENGINE_3_7, IID_IXACT3Engine_3_7)
+            assert(xact_dll_can_unload_now(st) == S_FALSE)
+
+            // No fabricated devices when host returns empty.
+            let cnt_va = heap_alloc_zero(mut st, 2u64)
+            assert(invoke_com_slot(mut st, eng, 3u32, [cnt_va]) == 0u64)
+            assert((try port_guest_mem.rd_u16(cnt_va)).ok() == .Some(0u16))
+            let det_va = heap_alloc_zero(mut st, 1024u64)
+            assert(invoke_com_slot(mut st, eng, 4u32, [0u64, det_va]) == hr_to_rax(E_INVALIDARG))
+            t_wr64(ctrl + C_HAS_DEVICE, 1u64)
+            assert(invoke_com_slot(mut st, eng, 3u32, [cnt_va]) == 0u64)
+            assert((try port_guest_mem.rd_u16(cnt_va)).ok() == .Some(1u16))
+            assert(invoke_com_slot(mut st, eng, 4u32, [0u64, det_va]) == 0u64)
+            assert(guest_read_wstr_opt(det_va, 255u64) == .Some("dev-0"))
+            assert(guest_read_wstr_opt(det_va + 510u64, 255u64) == .Some("Built-in Output"))
+            assert(t_rd32(det_va + 1020u64) == 1u32)
+
+            // Initialize with notification callback.
+            let params = heap_alloc_zero(mut st, 80u64)
+            t_wr64(params + 48u64, t_fn(TK_XACT_CB, 0u64))
+            assert(invoke_com_slot(mut st, eng, 6u32, [params]) == 0u64)
+            assert(invoke_com_slot(mut st, eng, 6u32, [params]) == hr_to_rax(XACTENGINE_E_ALREADYINITIALIZED))
+
+            // Register persistent CUEPLAY notification.
+            let nd = heap_alloc_zero(mut st, 46u64)
+            let _ = (try port_guest_mem.wr_u8(nd, XACTNOTE_CUEPLAY)).is_ok()
+            let _ = (try port_guest_mem.wr_u8(nd + 1u64, XACT_FLAG_NOTE_PERSIST)).is_ok()
+            let _ = (try port_guest_mem.wr_u16(nd + 34u64, XACTINDEX_INVALID)).is_ok()
+            let _ = (try port_guest_mem.wr_u16(nd + 36u64, XACTINDEX_INVALID)).is_ok()
+            t_wr64(nd + 38u64, 0xCAFE_BABEu64)
+            assert(invoke_com_slot(mut st, eng, 15u32, [nd]) == 0u64)
+
+            // SoundBank + Cue + XMM2 SetVariable
+            let sdbk = t_make_sdbk()
+            let sdbk_va = heap_alloc_zero(mut st, sdbk.len())
+            t_write_bytes(sdbk_va, sdbk.view_of())
+            let pp_sb = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, eng, 9u32, [sdbk_va, sdbk.len(), 0u64, 0u64, pp_sb]) == 0u64)
+            let sb = t_rd64(pp_sb)
+            let cname = t_write_cstr(mut st, "explode")
+            assert(invoke_com_slot(mut st, sb, 0u32, [cname]) == 0u64)
+            let pp_cue = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, sb, 4u32, [0u64, 0u64, 0u64, pp_cue]) == 0u64)
+            let cue = t_rd64(pp_cue)
+
+            let vname = t_write_cstr(mut st, "Distance")
+            let vidx = invoke_com_slot(mut st, cue, 5u32, [vname])
+            assert(vidx == 4u64)
+            let set_va = COM_VTABLE_BASE + IFACE_XACT_CUE.to_u64() * COM_VTABLE_IFACE_STRIDE + 6u64 * DISPATCH_STRIDE
+            let xmm_args = Win64Args.from_host_call_xmm(cue, vidx, 0u64, 0u64, 0u64, 0u32, 0u32, std.f32.to_bits(42.5f32), 0u32)
+            assert(dispatch_va_with_host(mut st, set_va, xmm_args) == .Some(0u64))
+            let fv = heap_alloc_zero(mut st, 4u64)
+            assert(invoke_com_slot(mut st, cue, 7u32, [vidx, fv]) == 0u64)
+            assert(guest_rd_f32(fv) == .Some(42.5f32))
+
+            // DoWork delivers CUEPLAY notification.
+            assert(invoke_com_slot(mut st, eng, 8u32, []) == 0u64)
+            assert(t_rd64(ctrl + C_XACT_CB_CNT) == 1u64)
+            assert(t_rd64(ctrl + C_XACT_LAST_TYPE) == XACTNOTE_CUEPLAY.to_u64())
+            assert(t_rd64(ctrl + C_XACT_LAST_CTX) == 0xCAFE_BABEu64)
+
+            // WaveBank in-memory & streaming + XMM1 SetVolume
+            let wbnd = t_make_wbnd()
+            let wbnd_va = heap_alloc_zero(mut st, wbnd.len())
+            t_write_bytes(wbnd_va, wbnd.view_of())
+            t_wr64(ctrl + C_FILE_VA, wbnd_va)
+            t_wr64(ctrl + C_FILE_LEN, wbnd.len())
+            let sp = heap_alloc_zero(mut st, 24u64)
+            let pp_wb = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, eng, 11u32, [sp, pp_wb]) == hr_to_rax(E_INVALIDARG))
+            t_wr64(sp, 0x55u64)
+            assert(invoke_com_slot(mut st, eng, 11u32, [sp, pp_wb]) == 0u64)
+            let wb = t_rd64(pp_wb)
+            let wname = t_write_cstr(mut st, "BOOM")
+            assert(invoke_com_slot(mut st, wb, 2u32, [wname]) == 0u64)
+            let pp_w = heap_alloc_zero(mut st, 8u64)
+            assert(invoke_com_slot(mut st, wb, 4u32, [0u64, 0u64, 0u64, 0u64, pp_w]) == 0u64)
+            let wave = t_rd64(pp_w)
+            let wvol_va = COM_VTABLE_BASE + IFACE_XACT_WAVE.to_u64() * COM_VTABLE_IFACE_STRIDE + 6u64 * DISPATCH_STRIDE
+            let wargs = Win64Args.from_host_call_xmm(wave, 0u64, 0u64, 0u64, 0u64, 0u32, std.f32.to_bits(0.75f32), 0u32, 0u32)
+            assert(dispatch_va_with_host(mut st, wvol_va, wargs) == .Some(0u64))
+
+            // Engine SetVolume (XMM2) & SetGlobalVariable (XMM2)
+            let evol_va = COM_VTABLE_BASE + IFACE_XACT_ENGINE.to_u64() * COM_VTABLE_IFACE_STRIDE + 19u64 * DISPATCH_STRIDE
+            let eargs = Win64Args.from_host_call_xmm(eng, 1u64, 0u64, 0u64, 0u64, 0u32, 0u32, std.f32.to_bits(0.5f32), 0u32)
+            assert(dispatch_va_with_host(mut st, evol_va, eargs) == .Some(0u64))
+            let egv_va = COM_VTABLE_BASE + IFACE_XACT_ENGINE.to_u64() * COM_VTABLE_IFACE_STRIDE + 22u64 * DISPATCH_STRIDE
+            let gargs = Win64Args.from_host_call_xmm(eng, 2u64, 0u64, 0u64, 0u64, 0u32, 0u32, std.f32.to_bits(340.0f32), 0u32)
+            assert(dispatch_va_with_host(mut st, egv_va, gargs) == .Some(0u64))
+            assert(invoke_com_slot(mut st, eng, 23u32, [2u64, fv]) == 0u64)
+            assert(guest_rd_f32(fv) == .Some(340.0f32))
+
+            assert(invoke_com_slot(mut st, wave, 0u32, []) == 0u64)
+            assert(invoke_com_slot(mut st, wb, 0u32, []) == 0u64)
+            assert(invoke_com_slot(mut st, cue, 3u32, []) == 0u64)
+            assert(invoke_com_slot(mut st, sb, 6u32, []) == 0u64)
+            safe_com_release(mut st, eng)
+            assert(xact_dll_can_unload_now(st) == S_OK)
+        }
+        st.destroy()
+    }
+}

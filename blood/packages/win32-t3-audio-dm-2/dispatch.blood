@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and
+// crates/win32-rt/src/misc/{dmime,dmloader,dmscript,dmsynth,dmusic32,mmdevapi,msg711_acm,xactengine3_7}.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{dmime,dmloader,dmscript,dmsynth,dmusic32,mmdevapi,msg711.acm,xactengine3_7}/.
+// Copyright (C) 2003-2004 Rok Mandeljc, Raphael Junqueira
+// Copyright (C) 2009 Maarten Lankhorst, 2011 Andrew Eikum for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Win64 ABI dispatcher for all `38` public exports across 8 modules and all
+/// `37` internal COM vtable interfaces inside slot `0x9A`
+/// (`[0xFFFF_4000_9A00_0000, 0xFFFF_4000_9B00_0000)`).
+namespace win32_t3_audio_dm_2
+
+priv fn dispatch_export_id(
+    mut st: AudioDm2State,
+    id: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    match id {
+        // dmime.dll (0..4)
+        0u32 => hr_to_rax(S_FALSE) // DllCanUnloadNow
+        1u32 => hr_to_rax(dmime_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        2u32 => hr_to_rax(S_OK) // DllRegisterServer
+        3u32 => hr_to_rax(S_OK) // DllUnregisterServer
+        // dmloader.dll (4..8)
+        4u32 => hr_to_rax(S_FALSE) // DllCanUnloadNow
+        5u32 => hr_to_rax(dmloader_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        6u32 => hr_to_rax(S_OK) // DllRegisterServer
+        7u32 => hr_to_rax(S_OK) // DllUnregisterServer
+        // dmscript.dll (8..12)
+        8u32 => hr_to_rax(S_FALSE) // DllCanUnloadNow
+        9u32 => hr_to_rax(dmscript_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        10u32 => hr_to_rax(S_OK) // DllRegisterServer
+        11u32 => hr_to_rax(S_OK) // DllUnregisterServer
+        // dmsynth.dll (12..16)
+        12u32 => hr_to_rax(S_FALSE) // DllCanUnloadNow
+        13u32 => hr_to_rax(dmsynth_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        14u32 => hr_to_rax(S_OK) // DllRegisterServer
+        15u32 => hr_to_rax(S_OK) // DllUnregisterServer
+        // dmusic32.dll (16..19)
+        16u32 => hr_to_rax(dmusic32_create_emulate_port(a.rcx, a.rdx, a.r8))
+        17u32 => hr_to_rax(dmusic32_create_port(a.rcx, a.rdx, a.r8))
+        18u32 => hr_to_rax(dmusic32_enum_legacy_devices(a.rcx, a.rdx))
+        // msg711_acm.dll (19)
+        19u32 => msg711_driver_proc(mut st, a.rcx, a.rdx, a.u32_arg(2u64), a.r9, a.arg(4u64))
+        // xactengine3_7.dll (20..24)
+        20u32 => hr_to_rax(xact_dll_can_unload_now(st))
+        21u32 => hr_to_rax(xact_dll_get_class_object(mut st, a.rcx, a.rdx, a.r8))
+        22u32 => hr_to_rax(S_OK) // DllRegisterServer
+        23u32 => hr_to_rax(S_OK) // DllUnregisterServer
+        // mmdevapi.dll ordinal-only (24..38)
+        24u32 => hr_to_rax(mmdev_ord2_teardown(mut st))
+        25u32 => hr_to_rax(mmdev_ord4_create_reg_prop_store(mut st, a.rcx, a.u32_arg(1u64), a.r8))
+        26u32 => hr_to_rax(mmdev_ord5_get_enumerator(mut st, a.rcx))
+        27u32 => hr_to_rax(mmdev_ord6_create_producer(mut st, a.rcx))
+        28u32 => mmdev_ord7_get_endpoint_type(a.rcx).to_u64()
+        29u32 => hr_to_rax(mmdev_ord8_get_endpoint_guid(mut st, a.rcx, a.rdx))
+        30u32 => mmdev_ord9_get_endpoint_instance_id(a.rcx).to_u64()
+        31u32 => hr_to_rax(mmdev_ord10_register_notify(mut st, a.u32_arg(0u64), a.rdx))
+        32u32 => hr_to_rax(mmdev_ord11_unregister_notify(mut st, a.rcx))
+        33u32 => hr_to_rax(mmdev_ord12_send_notify(mut st, a.rcx, a.u32_arg(1u64)))
+        34u32 => {
+            mmdev_ord13_trace(mut st, a)
+            0u64
+        }
+        35u32 => hr_to_rax(mmdev_ord14_activate(mut st, a.rcx))
+        36u32 => hr_to_rax(mmdev_ord15_purge_devices())
+        37u32 => hr_to_rax(mmdev_ord16_dll_can_unload_now(st))
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch an internal COM vtable slot `(iface, slot)` (`0..37`).
+pub fn dispatch_com_vtable(
+    mut st: AudioDm2State,
+    iface: u32,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if st.destroyed { return hr_to_rax(E_INVALIDARG) }
+    match iface {
+        0u32 => dispatch_dm_cf_slot(mut st, slot, a)
+        1u32 => dispatch_dm_refclock_slot(mut st, slot, a)
+        2u32 => dispatch_dm_memstream_slot(mut st, slot, a)
+        3u32 | 8u32 | 11u32 | 15u32 | 19u32 | 23u32 => dispatch_dm_obj_slot(mut st, slot, a)
+        4u32 | 6u32 | 9u32 | 12u32 | 16u32 | 20u32 | 24u32 => dispatch_dm_ps_slot(mut st, slot, a)
+        5u32 => dispatch_dm_track_slot(mut st, slot, a)
+        7u32 => dispatch_dm_graph_slot(mut st, slot, a)
+        10u32 => dispatch_dm_audiopath_slot(mut st, slot, a)
+        13u32 => dispatch_dm_segstate_slot(mut st, slot, a)
+        14u32 => dispatch_dm_segment_slot(mut st, slot, a)
+        17u32 => dispatch_dm_perf_slot(mut st, slot, a)
+        18u32 => dispatch_dm_container_slot(mut st, slot, a)
+        21u32 => dispatch_dm_loader_slot(mut st, slot, a)
+        22u32 => dispatch_dm_script_slot(mut st, slot, a)
+        25u32 => dispatch_dm_synth_slot(mut st, slot, a)
+        26u32 => dispatch_dm_synth_sink_slot(mut st, slot, a)
+        27u32 => dispatch_xact_cf_slot(mut st, slot, a)
+        28u32 => dispatch_xact_engine_slot(mut st, slot, a)
+        29u32 => dispatch_xact_sb_slot(mut st, slot, a)
+        30u32 => dispatch_xact_wb_slot(mut st, slot, a)
+        31u32 => dispatch_xact_cue_slot(mut st, slot, a)
+        32u32 => dispatch_xact_wave_slot(mut st, slot, a)
+        33u32 => dispatch_mmdev_propstore_slot(mut st, slot, a)
+        34u32 => dispatch_mmdev_producer_slot(mut st, slot, a)
+        35u32 => dispatch_mmdev_device_slot(mut st, slot, a)
+        36u32 => dispatch_mmdev_endpoint_slot(mut st, slot, a)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+/// Dispatch a primary export by dense ID (`0..38`) with active `AudioDm2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: AudioDm2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    .Some(dispatch_export_id(mut st, id, a))
+}
+
+/// Dispatch a primary export by dense ID (`0..38`) with `AudioDm2Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: AudioDm2State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm2Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a primary export VA (relative to `base`/`stride`) or internal COM
+/// vtable token with active `AudioDm2Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: AudioDm2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return .Some(dispatch_export_id(mut st, id, a))
+    }
+    if decode_vtable_va(va) is .Some(target) {
+        return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))
+    }
+    .None
+}
+
+/// Dispatch relative to `(base, stride)` with `AudioDm2Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: AudioDm2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm2Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic export VA or COM vtable token at default `(DISPATCH_BASE,
+/// DISPATCH_STRIDE)` with active `AudioDm2Host`.
+pub fn dispatch_va_with_host(
+    mut st: AudioDm2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a synthetic export VA or COM vtable token with `AudioDm2Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: AudioDm2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { AudioDm2Host.Unavailable } {
+        dispatch_va_with_host(mut st, va, a)
+    }
+}
+
+/// Alias of `dispatch_va`.
+pub fn dispatch_token(
+    mut st: AudioDm2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Alias of `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: AudioDm2State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Dispatch a named export by `(dll, name)` with `AudioDm2Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: AudioDm2State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}
+
+/// Dispatch from a `win32_abi_core.Context` snapshot with active `AudioDm2Host`.
+pub fn dispatch_context_with_host(
+    mut st: AudioDm2State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch from a `win32_abi_core.Context` snapshot with `AudioDm2Host.Unavailable`.
+pub fn dispatch_context(
+    mut st: AudioDm2State,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, va, Win64Args.from_context(ctx))
+}

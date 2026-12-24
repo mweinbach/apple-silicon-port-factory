@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mmdevapi/activate402.rs.
+// Upstream: clean-room verified Win64 MMDevAPI ordinal #14 activation contract.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `mmdevapi.dll` ordinal `#14` (`CLSID_PolicyConfigClient` /
+/// `IID_IPolicyConfigClient` activation via verified guest
+/// `System32\AUDIOSES.DLL!DllGetClassObject`) and cache teardown hook invoked
+/// by ordinal `#2`.
+///
+/// Uses `pe_image.Pe.parse` for static PE32+ AMD64 export verification, a
+/// 64-byte private `GuestHeap` `StagedComBuf` non-overlapping caller `out`,
+/// generation-guarded caching, reentry depth guard (`<= 8`), active frame cap
+/// (`<= 64`), and stale-unload suppression. Digest computation and
+/// `System32` path/fd pinning remain strictly in `AudioDm2Host` (zero
+/// `std.crypto`).
+namespace win32_t3_audio_dm_2
+
+priv const MAX_AUDIOSES_PATH_BYTES: u64 = 260u64
+priv const MAX_PE_INSPECT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_PE_SECTIONS: u64 = 96u64
+priv const MAX_PE_EXPORTS: u32 = 65_536u32
+priv const MAX_ACTIVATE_REENTRY: u32 = 8u32
+priv const MAX_ACTIVATE_FRAMES: u32 = 64u32
+priv const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664u16
+priv const STAGED_COM_BUF_SIZE: u64 = 64u64
+
+priv fn is_forbidden_audioses_path(p: str) -> bool {
+    let trimmed = p.trim()
+    let raw: [u8] = trimmed
+    if raw.is_empty() || raw.len() > MAX_AUDIOSES_PATH_BYTES { return true }
+    for i in 0u64..raw.len() {
+        if raw[i] < 0x20u8 { return true }
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") { return true }
+    !std.text.eq_ignore_ascii_case(path_basename(trimmed), "AUDIOSES.DLL")
+}
+
+priv fn pe_span_valid(pe: pe_image.Pe, rva: u32, len: u32) -> bool {
+    let .Some(sec) = pe.section_for_rva(rva) else { return false }
+    let .Some(end) = checked_add32(rva, len) else { return false }
+    let sec_limit = std.num.min(sec.raw_size, sec.mem_size())
+    let .Some(sec_end) = checked_add32(sec.rva, sec_limit) else { return false }
+    if end > sec_end || end > pe.headers.size_of_image { return false }
+    (try pe.bytes_at(rva, len.to_u64())).is_ok()
+}
+
+/// Static PE32+ AMD64 verifier for candidate guest `AUDIOSES.DLL` bytes.
+/// Returns `.Ok(dll_get_class_object_rva)` or `.Err(win32_error_code)`.
+pub fn inspect_audioses_pe_bytes(bytes: [u8]) -> Result<u32, u32> {
+    let .Ok(pe) = (try pe_image.Pe.parse(bytes)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if pe.headers.machine != IMAGE_FILE_MACHINE_AMD64
+        || !pe.headers.is_dll()
+        || pe.sections.is_empty()
+        || pe.sections.len() > MAX_PE_SECTIONS
+    {
+        return .Err(ERROR_BAD_EXE_FORMAT)
+    }
+    let dir = pe.headers.dir(0u64)
+    if dir.rva == 0u32 { return .Err(ERROR_PROC_NOT_FOUND) }
+    let .Some(dir_end) = checked_add32(dir.rva, dir.size) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if dir.size < 40u32 || dir_end > pe.headers.size_of_image { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if !pe_span_valid(pe, dir.rva, dir.size) { return .Err(ERROR_BAD_EXE_FORMAT) }
+
+    // Reject a renamed `mmdevapi.dll` copy to prevent recursive self-forwarding.
+    let .Ok(dll_name_rva) = (try pe.u32_at(dir.rva + 12u32)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if dll_name_rva != 0u32 {
+        let .Some(noff) = pe.rva_to_offset(dll_name_rva) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        if noff >= bytes.len() { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let cap = std.num.min(bytes.len() - noff, 256u64)
+        let nlen: i64 = -1i64
+        for i in 0u64..cap {
+            if bytes[noff + i] == 0u8 {
+                nlen = u64_to_i64(i)
+                break
+            }
+        }
+        if nlen < 0i64 { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let nl = i64_to_u64(nlen)
+        if !pe_span_valid(pe, dll_name_rva, low_u32(nl + 1u64)) { return .Err(ERROR_BAD_EXE_FORMAT) }
+        if (try std.text.from_utf8_slice(bytes[noff..noff + nl])) is .Ok(dname) {
+            if std.text.eq_ignore_ascii_case(path_basename(dname), "mmdevapi.dll") {
+                return .Err(ERROR_BAD_EXE_FORMAT)
+            }
+        }
+    }
+
+    let .Ok(n_funcs) = (try pe.u32_at(dir.rva + 20u32)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Ok(n_names) = (try pe.u32_at(dir.rva + 24u32)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if n_funcs > MAX_PE_EXPORTS || n_names > MAX_PE_EXPORTS { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if n_funcs == 0u32 || n_names == 0u32 { return .Err(ERROR_PROC_NOT_FOUND) }
+    let .Ok(functions) = (try pe.u32_at(dir.rva + 28u32)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Ok(names) = (try pe.u32_at(dir.rva + 32u32)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Ok(ordinals) = (try pe.u32_at(dir.rva + 36u32)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(fb) = checked_mul32(n_funcs, 4u32) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(nb) = checked_mul32(n_names, 4u32) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let .Some(ob) = checked_mul32(n_names, 2u32) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+    if !pe_span_valid(pe, functions, fb) || !pe_span_valid(pe, names, nb) || !pe_span_valid(pe, ordinals, ob) {
+        return .Err(ERROR_BAD_EXE_FORMAT)
+    }
+
+    let target: [u8] = "DllGetClassObject"
+    let found_rva: Option<u32> = .None
+    for i in 0u32..n_names {
+        let .Ok(ord_u16) = (try pe.u16_at(ordinals + i * 2u32)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let ord_idx = ord_u16.to_u32()
+        if ord_idx >= n_funcs { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Ok(name_rva) = (try pe.u32_at(names + i * 4u32)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Some(noff) = pe.rva_to_offset(name_rva) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        if noff >= bytes.len() { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let cap = std.num.min(bytes.len() - noff, 256u64)
+        let nlen: i64 = -1i64
+        for k in 0u64..cap {
+            if bytes[noff + k] == 0u8 {
+                nlen = u64_to_i64(k)
+                break
+            }
+        }
+        if nlen < 0i64 { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let nl = i64_to_u64(nlen)
+        if !pe_span_valid(pe, name_rva, low_u32(nl + 1u64)) { return .Err(ERROR_BAD_EXE_FORMAT) }
+        if !bytes_eq(bytes[noff..noff + nl], target) { continue }
+        if found_rva.is_some() { return .Err(ERROR_BAD_EXE_FORMAT) }
+        let .Ok(func_rva) = (try pe.u32_at(functions + ord_idx * 4u32)) else { return .Err(ERROR_BAD_EXE_FORMAT) }
+        if func_rva != 0u32
+            && (func_rva < dir.rva || func_rva >= dir_end)
+            && pe_span_valid(pe, func_rva, 1u32)
+            && pe.section_for_rva(func_rva) is .Some(sec)
+            && sec.is_exec()
+        {
+            found_rva = .Some(func_rva)
+        } else {
+            return .Err(ERROR_PROC_NOT_FOUND)
+        }
+    }
+    match found_rva {
+        .Some(rva) => .Ok(rva)
+        .None => .Err(ERROR_PROC_NOT_FOUND)
+    }
+}
+
+priv fn clone_audioses_mod(m: HostAudiosesModule) -> HostAudiosesModule {
+    HostAudiosesModule {
+        hmod: m.hmod
+        win_path: m.win_path.clone()
+        dev: m.dev
+        ino: m.ino
+        digest: m.digest
+        has_image_info: m.has_image_info
+        image_size: m.image_size
+        image_base: m.image_base
+        dll_get_class_object_rva: m.dll_get_class_object_rva
+    }
+}
+
+priv fn audioses_same_identity(a: HostAudiosesModule, b: HostAudiosesModule) -> bool {
+    a.hmod == b.hmod
+        && a.dev == b.dev
+        && a.ino == b.ino
+        && bytes_eq(a.digest, b.digest)
+        && a.dll_get_class_object_rva == b.dll_get_class_object_rva
+        && std.text.eq_ignore_ascii_case(a.win_path, b.win_path)
+}
+
+priv fn audioses_evict_stale(mut st: AudioDm2State, stale: HostAudiosesModule) {
+    let matches = if st.mmdev_audioses_cache is .Some(cur) {
+        audioses_same_identity(cur, stale)
+    } else {
+        false
+    }
+    if matches {
+        st.mmdev_audioses_cache = .None
+        // Suppress FreeLibrary on stale/recycled handle.
+    }
+}
+
+priv fn audioses_is_retained(st: AudioDm2State, pinned: HostAudiosesModule) -> bool {
+    if st.mmdev_audioses_cache is .Some(cur) {
+        audioses_same_identity(cur, pinned)
+    } else {
+        false
+    }
+}
+
+priv fn audioses_release_com(obj_va: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if obj_va == 0u64 { return }
+    if validate_external_com_method(obj_va, 2u32) is .Ok(rel_fn) {
+        let _ = AudioDm2Host.call_guest(rel_fn, [obj_va])
+    }
+}
+
+priv struct AcquiredAudioses {
+    pub mod_info: HostAudiosesModule
+    pub owned_unpinned: bool
+}
+
+priv fn acquire_audioses(
+    mut st: AudioDm2State,
+) -> Result<AcquiredAudioses, u32> needs { AudioDm2Host } {
+    let gen_before = st.mmdev_audioses_gen
+    if st.mmdev_audioses_cache is .Some(existing) {
+        if AudioDm2Host.audioses_is_module_live(existing) {
+            return .Ok(AcquiredAudioses { mod_info: clone_audioses_mod(existing), owned_unpinned: false })
+        }
+        // Stale or identity-mismatched: evict without calling FreeLibrary.
+        st.mmdev_audioses_cache = .None
+    }
+
+    let cand = match AudioDm2Host.audioses_read_system32_candidate(MAX_PE_INSPECT_BYTES) {
+        .Ok(c) => move c
+        .Err(code) => return .Err(code)
+        .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+    }
+    if is_forbidden_audioses_path(cand.win_path) { return .Err(ERROR_MOD_NOT_FOUND) }
+    if cand.bytes.is_empty() || cand.bytes.len() > MAX_PE_INSPECT_BYTES { return .Err(ERROR_BAD_EXE_FORMAT) }
+    let rva = match inspect_audioses_pe_bytes(cand.bytes.view_of()) {
+        .Ok(r) => r
+        .Err(code) => return .Err(code)
+    }
+    let loaded = match AudioDm2Host.audioses_load_verified(cand.win_path, cand.dev, cand.ino, cand.digest, rva) {
+        .Ok(m) => move m
+        .Err(code) => return .Err(code)
+        .Unavailable => return .Err(ERROR_MOD_NOT_FOUND)
+    }
+    let valid = loaded.hmod != 0u64
+        && (loaded.hmod & 3u64) == 0u64
+        && loaded.dev == cand.dev
+        && loaded.ino == cand.ino
+        && bytes_eq(loaded.digest, cand.digest)
+        && loaded.dll_get_class_object_rva == rva
+        && std.text.eq_ignore_ascii_case(loaded.win_path, cand.win_path)
+        && AudioDm2Host.audioses_is_module_live(loaded)
+    if !valid {
+        if loaded.hmod != 0u64 && (loaded.hmod & 3u64) == 0u64 && AudioDm2Host.audioses_is_module_live(loaded) {
+            AudioDm2Host.audioses_free_library(loaded)
+        }
+        return .Err(ERROR_MOD_NOT_FOUND)
+    }
+
+    // Do not repopulate across a concurrent/reentrant `mmdev_clear_audioses_cache`.
+    if st.mmdev_audioses_gen != gen_before {
+        return .Ok(AcquiredAudioses { mod_info: move loaded, owned_unpinned: true })
+    }
+    if st.mmdev_audioses_cache is .Some(existing) {
+        if AudioDm2Host.audioses_is_module_live(existing) && audioses_same_identity(existing, loaded) {
+            let chosen = clone_audioses_mod(existing)
+            AudioDm2Host.audioses_free_library(loaded)
+            return .Ok(AcquiredAudioses { mod_info: move chosen, owned_unpinned: false })
+        }
+        let was_live = AudioDm2Host.audioses_is_module_live(existing)
+        let prev = std.mem.replace(mut st.mmdev_audioses_cache, .Some(clone_audioses_mod(loaded)))
+        if was_live && prev is .Some(pm) { AudioDm2Host.audioses_free_library(pm) }
+        return .Ok(AcquiredAudioses { mod_info: move loaded, owned_unpinned: false })
+    }
+    st.mmdev_audioses_cache = .Some(clone_audioses_mod(loaded))
+    .Ok(AcquiredAudioses { mod_info: move loaded, owned_unpinned: false })
+}
+
+priv fn release_acquired_audioses(
+    mut st: AudioDm2State,
+    acq: AcquiredAudioses,
+    suppress_unload: bool,
+) needs { AudioDm2Host } {
+    if suppress_unload || !acq.owned_unpinned { return }
+    if AudioDm2Host.audioses_is_module_live(acq.mod_info) {
+        AudioDm2Host.audioses_free_library(acq.mod_info)
+    }
+}
+
+/// Drops the cached `AUDIOSES.DLL` handle outside callbacks. Invoked by
+/// `mmdevapi.dll` ordinal `#2`.
+pub fn mmdev_clear_audioses_cache(mut st: AudioDm2State) needs { AudioDm2Host } {
+    st.mmdev_audioses_gen = wrapping_add_u64(st.mmdev_audioses_gen, 1u64)
+    if std.mem.replace(mut st.mmdev_audioses_cache, .None) is .Some(m) {
+        if AudioDm2Host.audioses_is_module_live(m) {
+            AudioDm2Host.audioses_free_library(m)
+        }
+    }
+}
+
+/// `mmdevapi.dll` ordinal `#14`: activates `CLSID_PolicyConfigClient` /
+/// `IID_IPolicyConfigClient` via verified guest `System32\AUDIOSES.DLL`.
+pub fn mmdev_ord14_activate(
+    mut st: AudioDm2State,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !is_writable(out_va, 8u64) { return E_POINTER }
+    if st.mmdev_audioses_depth >= MAX_ACTIVATE_REENTRY { return E_FAIL }
+    if st.mmdev_audioses_frames >= MAX_ACTIVATE_FRAMES { return E_OUTOFMEMORY }
+
+    st.mmdev_audioses_depth += 1u32
+    st.mmdev_audioses_frames += 1u32
+    let stage = heap_alloc_zero(mut st, STAGED_COM_BUF_SIZE)
+    let hr = if stage == 0u64 {
+        E_OUTOFMEMORY
+    } else if spans_overlap(out_va, 8u64, stage, STAGED_COM_BUF_SIZE) || !is_writable(stage, STAGED_COM_BUF_SIZE) {
+        E_POINTER
+    } else {
+        activate_with_stage(mut st, out_va, stage)
+    }
+    heap_free_va(mut st, stage)
+    st.mmdev_audioses_frames -= 1u32
+    st.mmdev_audioses_depth -= 1u32
+    hr
+}
+
+priv fn activate_with_stage(
+    mut st: AudioDm2State,
+    out_va: u64,
+    stage: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let acq = match acquire_audioses(mut st) {
+        .Ok(a) => move a
+        .Err(code) => {
+            AudioDm2Host.set_last_error(code)
+            return hresult_from_win32(code)
+        }
+    }
+    let m = clone_audioses_mod(acq.mod_info)
+    let .Some(proc_va) = AudioDm2Host.audioses_get_dll_get_class_object(m) else {
+        let live = AudioDm2Host.audioses_is_module_live(m)
+        if !live { audioses_evict_stale(mut st, m) }
+        release_acquired_audioses(mut st, acq, !live)
+        AudioDm2Host.set_last_error(ERROR_PROC_NOT_FOUND)
+        return hresult_from_win32(ERROR_PROC_NOT_FOUND)
+    }
+    let clsid_va = stage
+    let iid_cf_va = stage + 16u64
+    let iid_pc_va = stage + 32u64
+    let fac_va = stage + 48u64
+    let obj_va = stage + 56u64
+    if !is_writable(stage, STAGED_COM_BUF_SIZE)
+        || !guest_write_guid(clsid_va, CLSID_PolicyConfigClient)
+        || !guest_write_guid(iid_cf_va, IID_IClassFactory)
+        || !guest_wr_u64(fac_va, 0u64)
+    {
+        release_acquired_audioses(mut st, acq, false)
+        return E_POINTER
+    }
+    let expected_proc = checked_add64(m.hmod, m.dll_get_class_object_rva.to_u64())
+    let proc_ok = proc_va != 0u64
+        && expected_proc == .Some(proc_va)
+        && AudioDm2Host.audioses_is_valid_proc(m, proc_va)
+        && AudioDm2Host.is_callable(proc_va)
+    if !proc_ok {
+        let live = AudioDm2Host.audioses_is_module_live(m)
+        if !live { audioses_evict_stale(mut st, m) }
+        release_acquired_audioses(mut st, acq, !live)
+        AudioDm2Host.set_last_error(ERROR_PROC_NOT_FOUND)
+        return hresult_from_win32(ERROR_PROC_NOT_FOUND)
+    }
+
+    let hr_gco = match AudioDm2Host.call_guest(proc_va, [clsid_va, iid_cf_va, fac_va]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => {
+            release_acquired_audioses(mut st, acq, false)
+            AudioDm2Host.set_last_error(ERROR_NOT_SUPPORTED)
+            return hresult_from_win32(ERROR_NOT_SUPPORTED)
+        }
+    }
+    let fac_opt: Option<u64> = if is_readable(fac_va, 8u64) { guest_rd_u64(fac_va) } else { .None }
+    let .Some(factory) = fac_opt else {
+        let live = AudioDm2Host.audioses_is_module_live(m)
+        if !live { audioses_evict_stale(mut st, m) }
+        release_acquired_audioses(mut st, acq, !live)
+        return if hr_gco < 0i32 { hr_gco } else { E_POINTER }
+    }
+    if !AudioDm2Host.audioses_is_module_live(m) {
+        audioses_evict_stale(mut st, m)
+        audioses_release_com(factory)
+        release_acquired_audioses(mut st, acq, true)
+        if hr_gco < 0i32 { return hr_gco }
+        AudioDm2Host.set_last_error(ERROR_MOD_NOT_FOUND)
+        return hresult_from_win32(ERROR_MOD_NOT_FOUND)
+    }
+    if hr_gco < 0i32 {
+        audioses_release_com(factory)
+        release_acquired_audioses(mut st, acq, false)
+        return hr_gco
+    }
+    if factory == 0u64 || validate_external_com_method(factory, 2u32).is_err() {
+        release_acquired_audioses(mut st, acq, false)
+        return E_POINTER
+    }
+    if !is_writable(stage, STAGED_COM_BUF_SIZE)
+        || !guest_write_guid(iid_pc_va, IID_IPolicyConfigClient)
+        || !guest_wr_u64(obj_va, 0u64)
+    {
+        audioses_release_com(factory)
+        release_acquired_audioses(mut st, acq, false)
+        return E_POINTER
+    }
+    let .Ok(create_fn) = validate_external_com_method(factory, 3u32) else {
+        audioses_release_com(factory)
+        release_acquired_audioses(mut st, acq, false)
+        return E_POINTER
+    }
+    // Preserve caller `out` on all failures prior to `CreateInstance`.
+    if !is_writable(out_va, 8u64) || !guest_write_null_out(out_va) {
+        audioses_release_com(factory)
+        release_acquired_audioses(mut st, acq, false)
+        return E_POINTER
+    }
+    let hr_ci = match AudioDm2Host.call_guest(create_fn, [factory, 0u64, iid_pc_va, obj_va]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_POINTER
+    }
+    let created_opt: Option<u64> = if is_readable(obj_va, 8u64) { guest_rd_u64(obj_va) } else { .None }
+    audioses_release_com(factory)
+
+    if !AudioDm2Host.audioses_is_module_live(m) {
+        audioses_evict_stale(mut st, m)
+        if hr_ci >= 0i32 && created_opt is .Some(obj) { audioses_release_com(obj) }
+        release_acquired_audioses(mut st, acq, true)
+        if hr_ci < 0i32 { return hr_ci }
+        AudioDm2Host.set_last_error(ERROR_MOD_NOT_FOUND)
+        return hresult_from_win32(ERROR_MOD_NOT_FOUND)
+    }
+    if hr_ci < 0i32 {
+        release_acquired_audioses(mut st, acq, false)
+        return hr_ci
+    }
+    let obj = match created_opt {
+        .Some(p) if p != 0u64 => p
+        _ => {
+            release_acquired_audioses(mut st, acq, false)
+            return E_POINTER
+        }
+    }
+    if validate_external_com_method(obj, 2u32).is_err() {
+        release_acquired_audioses(mut st, acq, false)
+        return E_POINTER
+    }
+    if !audioses_is_retained(st, m) {
+        audioses_release_com(obj)
+        release_acquired_audioses(mut st, acq, false)
+        return E_FAIL
+    }
+    if !is_writable(out_va, 8u64) || !guest_wr_u64(out_va, obj) {
+        audioses_release_com(obj)
+        release_acquired_audioses(mut st, acq, false)
+        return E_POINTER
+    }
+    release_acquired_audioses(mut st, acq, false)
+    hr_ci
+}

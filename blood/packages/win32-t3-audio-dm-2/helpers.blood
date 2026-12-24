@@ -1,0 +1,874 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{dmime,dmloader,dmscript,dmsynth,dmusic/common,xactengine3_7}.rs
+// and crates/win32-rt/src/misc/mmdevapi/{activate402,audio53,ord285}.rs.
+// Upstream Wine 11.23 / 12.0-rc2 dlls/{dmime,dmloader,dmscript,dmsynth,dmusic,mmdevapi,xactengine3_7}/.
+// Copyright (C) 2003-2004 Rok Mandeljc, Raphael Junqueira
+// Copyright (C) 2009 Maarten Lankhorst, 2011 Andrew Eikum for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unaligned-safe (`align 1`) `port_guest_mem` helpers, checked/wrapping math,
+/// exact 128-bit `mul_div` via `std.u64.mul_wide`, UTF-16LE / ASCII / GUID
+/// codecs, `CoTaskMem` host wrappers, and validated COM vtable invocation.
+namespace win32_t3_audio_dm_2
+
+// ---------------------------------------------------------------------------
+// Checked & wrapping integer helpers
+// ---------------------------------------------------------------------------
+
+pub fn low_u32(v: u64) -> u32 {
+    (v & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn u64_to_i64(v: u64) -> i64 {
+    v.to_i64()
+}
+
+pub fn i64_to_u64(v: i64) -> u64 {
+    v.to_u64()
+}
+
+pub fn u16_to_i16(v: u16) -> i16 {
+    v.to_i16()
+}
+
+pub fn i16_to_u16(v: i16) -> u16 {
+    v.to_u16()
+}
+
+pub fn u8_to_i8(v: u8) -> i8 {
+    v.to_i8()
+}
+
+pub fn i8_to_u8(v: i8) -> u8 {
+    v.to_u8()
+}
+
+@overflow(wrap)
+pub fn wrapping_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+pub fn wrapping_sub_u32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+pub fn wrapping_mul_u32(a: u32, b: u32) -> u32 { a * b }
+
+@overflow(wrap)
+pub fn wrapping_neg_u32(a: u32) -> u32 { 0u32 - a }
+
+@overflow(wrap)
+pub fn wrapping_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+pub fn wrapping_add_i32(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+pub fn wrapping_sub_i32(a: i32, b: i32) -> i32 { a - b }
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_sub_u64(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_add_u32(a, b)).ok()
+}
+
+pub fn checked_sub32(a: u32, b: u32) -> Option<u32> {
+    if a < b { .None } else { .Some(a - b) }
+}
+
+pub fn checked_mul32(a: u32, b: u32) -> Option<u32> {
+    (try port_bytes.checked_mul_u32(a, b)).ok()
+}
+
+pub fn checked_sub_i32(a: i32, b: i32) -> Option<i32> {
+    (try std.i32.checked_sub(a, b)).ok()
+}
+
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    match (try std.i64.checked_add(a, b)) {
+        .Ok(v) => v
+        .Err(_) => if b >= 0i64 { std.i64.MAX } else { std.i64.MIN }
+    }
+}
+
+pub fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    match (try std.i64.checked_sub(a, b)) {
+        .Ok(v) => v
+        .Err(_) => if b <= 0i64 { std.i64.MAX } else { std.i64.MIN }
+    }
+}
+
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    match (try std.i32.checked_sub(a, b)) {
+        .Ok(v) => v
+        .Err(_) => if b <= 0i32 { std.i32.MAX } else { std.i32.MIN }
+    }
+}
+
+pub fn sat_mul_u32(a: u32, b: u32) -> u32 {
+    checked_mul32(a, b) ?? std.u32.MAX
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? std.u64.MAX
+}
+
+pub fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a <= b { 0u64 } else { a - b }
+}
+
+pub fn f64_to_i32_sat(v: f64) -> i32 {
+    if std.f64.is_nan(v) { return 0i32 }
+    std.f64.to_i32_sat(v)
+}
+
+pub fn f64_to_i64_sat(v: f64) -> i64 {
+    if std.f64.is_nan(v) { return 0i64 }
+    if v >= 9223372036854775807.0f64 { return std.i64.MAX }
+    if v <= -9223372036854775808.0f64 { return std.i64.MIN }
+    std.f64.to_i64(v)
+}
+
+/// Sign-extend or zero-extend an `HRESULT` to Win64 `RAX` (matches `u32 as u64` in sibling crates).
+pub fn hr_to_rax(hr: i32) -> u64 {
+    hr.cast_unsigned().to_u64()
+}
+
+/// Convert a Win32 error code to `HRESULT` (`HRESULT_FROM_WIN32`).
+pub fn hresult_from_win32(code: u32) -> i32 {
+    if code == 0u32 { return S_OK }
+    let s = code.cast_signed()
+    if s < 0i32 { return s }
+    (0x8007_0000u32 | (code & 0xFFFFu32)).cast_signed()
+}
+
+/// Exact `(a * b) / d` on unsigned 64-bit integers using `std.u64.mul_wide`
+/// (with `d > 0`). Returns `.None` if quotient overflows `u64`.
+pub fn mul_div_u64(a: u64, b: u64, d: u64) -> Option<u64> {
+    if d == 0u64 { return .None }
+    let w = std.u64.mul_wide(a, b)
+    if w.hi == 0u64 { return .Some(w.lo / d) }
+    if w.hi >= d { return .None }
+    // Binary long division of 128-bit `(w.hi, w.lo)` by `d`.
+    let rem: u64 = w.hi
+    let quot: u64 = 0u64
+    let i: u32 = 64u32
+    while i > 0u32 {
+        i -= 1u32
+        let top = (rem >> 63u32) & 1u64
+        let bit = (w.lo >> i) & 1u64
+        rem = (rem << 1u32) | bit
+        quot = quot << 1u32
+        if top != 0u64 || rem >= d {
+            rem = wrapping_sub_u64(rem, d)
+            quot |= 1u64
+        }
+    }
+    .Some(quot)
+}
+
+@overflow(wrap)
+priv fn wrapping_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+/// Exact `(x * num) / den` for signed `i64` with positive `u64` `num`, `den` (truncating toward 0).
+pub fn mul_div_i64(x: i64, num: u64, den: u64) -> i64 {
+    if den == 0u64 { return 0i64 }
+    let neg = x < 0i64
+    let mag: u64 = if neg {
+        if x == std.i64.MIN { 0x8000_0000_0000_0000u64 } else { (0i64 - x).to_u64() }
+    } else {
+        x.to_u64()
+    }
+    let q = mul_div_u64(mag, num, den) ?? 0x7FFF_FFFF_FFFF_FFFFu64
+    if neg {
+        if q >= 0x8000_0000_0000_0000u64 { std.i64.MIN } else { u64_to_i64(wrapping_sub_u64(0u64, q)) }
+    } else {
+        u64_to_i64(q)
+    }
+}
+
+pub fn is_valid_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len).is_some()
+}
+
+pub fn spans_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len == 0u64 || b_len == 0u64 { return false }
+    let a_end = checked_add64(a, a_len) ?? std.u64.MAX
+    let b_end = checked_add64(b, b_len) ?? std.u64.MAX
+    a < b_end && b < a_end
+}
+
+pub fn is_readable(addr: u64, len: u64) -> bool needs { AudioDm2Host } {
+    if len == 0u64 { return true }
+    addr != 0u64 && is_valid_span(addr, len) && AudioDm2Host.is_accessible(addr, len, false)
+}
+
+pub fn is_writable(addr: u64, len: u64) -> bool needs { AudioDm2Host } {
+    if len == 0u64 { return true }
+    addr != 0u64 && is_valid_span(addr, len) && AudioDm2Host.is_accessible(addr, len, true)
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` reads & writes
+// ---------------------------------------------------------------------------
+
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u8(addr)).ok()
+}
+
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u16(addr)).ok()
+}
+
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u32(addr)).ok()
+}
+
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_u64(addr)).ok()
+}
+
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_rd_u32(addr) else { return .None }
+    .Some(v.cast_signed())
+}
+
+pub fn guest_rd_i64(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(v) = guest_rd_u64(addr) else { return .None }
+    .Some(u64_to_i64(v))
+}
+
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_f32(addr)).ok()
+}
+
+pub fn guest_rd_f64(addr: u64) -> Option<f64> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    (try port_guest_mem.rd_f64(addr)).ok()
+}
+
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+}
+
+pub fn guest_wr_i16(addr: u64, v: i16) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u16(addr, i16_to_u16(v))
+}
+
+pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn guest_wr_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(addr, i64_to_u64(v))
+}
+
+pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_f32(addr, v)).is_ok()
+}
+
+pub fn guest_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    (try port_guest_mem.wr_f64(addr, v)).is_ok()
+}
+
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr == 0u64 || !is_valid_span(addr, len) { return false }
+    (try port_guest_mem.zero(addr, len)).is_ok()
+}
+
+pub fn guest_write_null_out(ppv: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    guest_wr_u64(ppv, 0u64)
+}
+
+pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if len == 0u64 { return .Some([]) }
+    if !is_readable(addr, len) { return .None }
+    let buf: Vec<u8> = Vec.with_capacity(len)
+    buf.resize_u8(len, 0u8)
+    if (try port_guest_mem.read_into(addr, mut buf)).is_err() { return .None }
+    .Some(move buf)
+}
+
+pub fn guest_write_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let len = data.len()
+    if len == 0u64 { return true }
+    if !is_writable(addr, len) { return false }
+    (try port_guest_mem.write_from(addr, data)).is_ok()
+}
+
+pub fn guest_read_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !is_readable(addr, 16u64) { return .None }
+    let raw: [u8; 16] = [0u8; 16]
+    if (try port_guest_mem.read_into(addr, mut raw)).is_err() { return .None }
+    .Some(port_bytes.Guid.from_le_bytes(raw))
+}
+
+pub fn guest_write_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let raw = g.to_le_bytes()
+    guest_write_bytes(addr, raw)
+}
+
+// ---------------------------------------------------------------------------
+// Slice LE readers/writers & UTF-16LE / ASCII string helpers
+// ---------------------------------------------------------------------------
+
+pub fn slice_u16_le(b: [u8], off: u64) -> Option<u16> {
+    if checked_add64(off, 2u64) is .Some(end) && end <= b.len() {
+        .Some(std.bytes.load_u16_le(b, off))
+    } else {
+        .None
+    }
+}
+
+pub fn slice_u32_le(b: [u8], off: u64) -> Option<u32> {
+    if checked_add64(off, 4u64) is .Some(end) && end <= b.len() {
+        .Some(std.bytes.load_u32_le(b, off))
+    } else {
+        .None
+    }
+}
+
+pub fn slice_i32_le(b: [u8], off: u64) -> Option<i32> {
+    let .Some(v) = slice_u32_le(b, off) else { return .None }
+    .Some(v.cast_signed())
+}
+
+pub fn slice_u64_le(b: [u8], off: u64) -> Option<u64> {
+    if checked_add64(off, 8u64) is .Some(end) && end <= b.len() {
+        .Some(std.bytes.load_u64_le(b, off))
+    } else {
+        .None
+    }
+}
+
+pub fn slice_f32_le(b: [u8], off: u64) -> Option<f32> {
+    let .Some(v) = slice_u32_le(b, off) else { return .None }
+    .Some(std.f32.from_bits(v))
+}
+
+pub fn slice_f64_le(b: [u8], off: u64) -> Option<f64> {
+    let .Some(v) = slice_u64_le(b, off) else { return .None }
+    .Some(std.f64.from_bits(v))
+}
+
+pub fn vec_put_u16_le(mut v: Vec<u8>, off: u64, x: u16) {
+    v[off] = (x & 0xFFu16).to_u8()
+    v[off + 1u64] = ((x >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn vec_put_u32_le(mut v: Vec<u8>, off: u64, x: u32) {
+    v[off] = (x & 0xFFu32).to_u8()
+    v[off + 1u64] = ((x >> 8u32) & 0xFFu32).to_u8()
+    v[off + 2u64] = ((x >> 16u32) & 0xFFu32).to_u8()
+    v[off + 3u64] = ((x >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn vec_put_u64_le(mut v: Vec<u8>, off: u64, x: u64) {
+    for i in 0u64..8u64 {
+        v[off + i] = ((x >> (i * 8u64).to_u32()) & 0xFFu64).to_u8()
+    }
+}
+
+pub fn vec_push_u16_le(mut v: Vec<u8>, x: u16) {
+    v.push((x & 0xFFu16).to_u8())
+    v.push(((x >> 8u16) & 0xFFu16).to_u8())
+}
+
+pub fn vec_push_u32_le(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xFFu32).to_u8())
+    v.push(((x >> 8u32) & 0xFFu32).to_u8())
+    v.push(((x >> 16u32) & 0xFFu32).to_u8())
+    v.push(((x >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn vec_push_u64_le(mut v: Vec<u8>, x: u64) {
+    for i in 0u64..8u64 {
+        v.push(((x >> (i * 8u64).to_u32()) & 0xFFu64).to_u8())
+    }
+}
+
+pub fn vec_extend_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0u64..src.len() { dst.push(src[i]) }
+}
+
+pub fn vec_slice_copy(src: [u8], start: u64, end: u64) -> Vec<u8> {
+    if start >= end || start >= src.len() { return [] }
+    let e = if end > src.len() { src.len() } else { end }
+    let out: Vec<u8> = Vec.with_capacity(e - start)
+    for i in start..e { out.push(src[i]) }
+    move out
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn bytes_to_str_lossy(src: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        let c = src[i]
+        if c < 0x80u8 { b.push_byte(c) } else { b.push_byte('?') }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn bytes_to_str_utf8_or_lossy(src: [u8]) -> str {
+    if (try std.text.from_utf8_slice(src)) is .Ok(s) {
+        return move s
+    }
+    bytes_to_str_lossy(src)
+}
+
+pub fn str_to_utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x1_0000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    move out
+}
+
+pub fn utf16_to_str_lossy(units: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u = units[i]
+        i += 1u64
+        let cp: u32 = if u >= 0xD800u16 && u <= 0xDBFFu16 && i < units.len() {
+            let lo = units[i]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                i += 1u64
+                0x1_0000u32 + ((u.to_u32() - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
+            } else {
+                0xFFFDu32
+            }
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            0xFFFDu32
+        } else {
+            u.to_u32()
+        }
+        if cp < 0x80u32 {
+            b.push_byte(cp.to_u8())
+        } else if cp < 0x800u32 {
+            b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp < 0x1_0000u32 {
+            b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn ascii_to_lower(s: str) -> str {
+    let raw: [u8] = s
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+pub fn read_cstr_slice(b: [u8], off: u64) -> str {
+    if off >= b.len() { return "" }
+    let end = off
+    while end < b.len() && b[end] != 0u8 { end += 1u64 }
+    bytes_to_str_utf8_or_lossy(b[off..end])
+}
+
+/// Read a NUL-terminated narrow C string from guest memory (returns raw bytes without NUL).
+pub fn guest_read_ansi_bytes(
+    addr: u64,
+    max_len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u8> = []
+    for i in 0u64..max_len {
+        let .Some(p) = checked_add64(addr, i) else { return .None }
+        if !AudioDm2Host.is_accessible(p, 1u64, false) { return .None }
+        let .Some(c) = guest_rd_u8(p) else { return .None }
+        if c == 0u8 { return .Some(move out) }
+        out.push(c)
+    }
+    .None
+}
+
+pub fn guest_read_cstr_lossy(
+    addr: u64,
+    max_len: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(bytes) = guest_read_ansi_bytes(addr, max_len) else { return .None }
+    .Some(bytes_to_str_utf8_or_lossy(bytes.view_of()))
+}
+
+/// Read a NUL-terminated UTF-16LE string from guest memory.
+/// Returns `.Ok(units)` without NUL, `.Err(ERROR_NOACCESS)` on null/unreadable,
+/// or `.Err(ERROR_INVALID_PARAMETER)` if missing NUL within `max_chars`.
+pub fn guest_read_wide_units(
+    addr: u64,
+    max_chars: u64,
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if addr == 0u64 { return .Err(ERROR_NOACCESS) }
+    let out: Vec<u16> = []
+    for i in 0u64..max_chars {
+        let .Some(p) = checked_add64(addr, i * 2u64) else { return .Err(ERROR_NOACCESS) }
+        if !is_readable(p, 2u64) { return .Err(ERROR_NOACCESS) }
+        let .Some(u) = guest_rd_u16(p) else { return .Err(ERROR_NOACCESS) }
+        if u == 0u16 { return .Ok(move out) }
+        out.push(u)
+    }
+    .Err(ERROR_INVALID_PARAMETER)
+}
+
+pub fn guest_read_wstr_opt(
+    addr: u64,
+    max_chars: u64,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if addr == 0u64 { return .None }
+    let out: Vec<u16> = []
+    for i in 0u64..max_chars {
+        let .Some(p) = checked_add64(addr, i * 2u64) else { break }
+        if !is_readable(p, 2u64) { return .None }
+        let .Some(u) = guest_rd_u16(p) else { return .None }
+        if u == 0u16 { break }
+        out.push(u)
+    }
+    .Some(utf16_to_str_lossy(out.view_of()))
+}
+
+pub fn guest_write_wstr(
+    dst: u64,
+    cap_chars: u64,
+    s: str,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap_chars == 0u64 { return E_POINTER }
+    let units = str_to_utf16(s)
+    let max_copy = cap_chars - 1u64
+    let n = if units.len() > max_copy { max_copy } else { units.len() }
+    for i in 0u64..n {
+        if !guest_wr_u16(dst + i * 2u64, units[i]) { return E_POINTER }
+    }
+    if !guest_wr_u16(dst + n * 2u64, 0u16) { return E_POINTER }
+    if units.len() > max_copy { DMUS_S_STRING_TRUNCATED } else { S_OK }
+}
+
+pub fn vec_write_wide_fixed(mut buf: Vec<u8>, off: u64, cap_chars: u64, s: str) {
+    if cap_chars == 0u64 { return }
+    let units = str_to_utf16(s)
+    let max_copy = cap_chars - 1u64
+    let n = if units.len() > max_copy { max_copy } else { units.len() }
+    for i in 0u64..cap_chars {
+        let u = if i < n { units[i] } else { 0u16 }
+        vec_put_u16_le(mut buf, off + i * 2u64, u)
+    }
+}
+
+pub fn format_guid_braced(g: port_bytes.Guid) -> str {
+    let s: str = "{"
+    s.push(g.to_string())
+    s.push("}")
+    move s
+}
+
+pub fn format_guid_braced_upper(g: port_bytes.Guid) -> str {
+    let s: str = "{"
+    std.text.push_hex_u64_upper(mut s, g.data1.to_u64(), 8u64)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, g.data2.to_u64(), 4u64)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, g.data3.to_u64(), 4u64)
+    s.push("-")
+    std.text.push_hex_u64_upper(mut s, g.data4[0].to_u64(), 2u64)
+    std.text.push_hex_u64_upper(mut s, g.data4[1].to_u64(), 2u64)
+    s.push("-")
+    for i in 2u64..8u64 {
+        std.text.push_hex_u64_upper(mut s, g.data4[i].to_u64(), 2u64)
+    }
+    s.push("}")
+    move s
+}
+
+pub fn parse_guid_str(text: str) -> Option<port_bytes.Guid> {
+    (try port_bytes.Guid.parse(text.trim())).ok()
+}
+
+/// Parse a `wcstoul(..., 10)`-compatible `u32` from UTF-16 code units.
+pub fn parse_decimal_u32_w(units: [u16]) -> u32 {
+    let i: u64 = 0u64
+    while i < units.len() && is_ws_u16(units[i]) { i += 1u64 }
+    let neg = false
+    if i < units.len() {
+        if units[i] == 0x2Du16 { neg = true; i += 1u64 }
+        else if units[i] == 0x2Bu16 { i += 1u64 }
+    }
+    let acc: u64 = 0u64
+    let overflow = false
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0x30u16 && u <= 0x39u16 {
+            acc = sat_add_u64(sat_mul_u64(acc, 10u64), (u - 0x30u16).to_u64())
+            if acc > std.u32.MAX.to_u64() { overflow = true }
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if overflow { std.u32.MAX }
+    else if neg { wrapping_neg_u32(low_u32(acc)) }
+    else { low_u32(acc) }
+}
+
+/// Parse a `wcstoul(..., 16)`-compatible `u32` from UTF-16 code units.
+pub fn parse_hex_u32_w(units: [u16]) -> u32 {
+    let i: u64 = 0u64
+    while i < units.len() && is_ws_u16(units[i]) { i += 1u64 }
+    let neg = false
+    if i < units.len() {
+        if units[i] == 0x2Du16 { neg = true; i += 1u64 }
+        else if units[i] == 0x2Bu16 { i += 1u64 }
+    }
+    if i + 1u64 < units.len() && units[i] == 0x30u16 && (units[i + 1u64] == 0x78u16 || units[i + 1u64] == 0x58u16) {
+        i += 2u64
+    }
+    let acc: u64 = 0u64
+    let overflow = false
+    while i < units.len() {
+        let u = units[i]
+        let d: u64 = if u >= 0x30u16 && u <= 0x39u16 { (u - 0x30u16).to_u64() }
+        else if u >= 0x61u16 && u <= 0x66u16 { (u - 0x61u16 + 10u16).to_u64() }
+        else if u >= 0x41u16 && u <= 0x46u16 { (u - 0x41u16 + 10u16).to_u64() }
+        else { break }
+        acc = sat_add_u64(sat_mul_u64(acc, 16u64), d)
+        if acc > std.u32.MAX.to_u64() { overflow = true }
+        i += 1u64
+    }
+    if overflow { std.u32.MAX }
+    else if neg { wrapping_neg_u32(low_u32(acc)) }
+    else { low_u32(acc) }
+}
+
+priv fn is_ws_u16(u: u16) -> bool {
+    u == 0x20u16 || (u >= 0x09u16 && u <= 0x0Du16)
+}
+
+// ---------------------------------------------------------------------------
+// `CoTaskMem` host wrappers (with fallback to owned `GuestHeap`)
+// ---------------------------------------------------------------------------
+
+pub fn co_alloc_bytes(
+    mut st: AudioDm2State,
+    data: [u8],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let alloc_len = if data.is_empty() { 1u64 } else { data.len() }
+    let ptr: u64 = match AudioDm2Host.co_task_mem_alloc(alloc_len) {
+        .Handled(p) => p
+        .Unavailable => heap_alloc_zero(mut st, alloc_len)
+    }
+    if ptr == 0u64 { return .Err(E_OUTOFMEMORY) }
+    if !data.is_empty() {
+        if !guest_write_bytes(ptr, data) {
+            co_free_va(mut st, ptr)
+            return .Err(E_OUTOFMEMORY)
+        }
+    } else if !guest_wr_u8(ptr, 0u8) {
+        co_free_va(mut st, ptr)
+        return .Err(E_OUTOFMEMORY)
+    }
+    .Ok(ptr)
+}
+
+pub fn co_alloc_wide_z(
+    mut st: AudioDm2State,
+    units: [u16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(count1) = checked_add64(units.len(), 1u64) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(bytes) = checked_mul64(count1, 2u64) else { return .Err(E_OUTOFMEMORY) }
+    let buf: Vec<u8> = Vec.with_capacity(bytes)
+    for i in 0u64..units.len() { vec_push_u16_le(mut buf, units[i]) }
+    vec_push_u16_le(mut buf, 0u16)
+    co_alloc_bytes(mut st, buf.view_of())
+}
+
+pub fn co_free_va(mut st: AudioDm2State, ptr: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if ptr == 0u64 { return }
+    if !AudioDm2Host.co_task_mem_free(ptr) {
+        heap_free_va(mut st, ptr)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validated COM vtable invocation (internal direct or external via host)
+// ---------------------------------------------------------------------------
+
+priv const MAX_COM_CALL_DEPTH: u32 = 16u32
+
+/// Validate that `obj_va` has a readable vtable pointer and readable callable
+/// entry at `slot`. For external objects, returns the method VA; rejects
+/// forged headers pointing into our own internal vtable sub-band.
+pub fn validate_external_com_method(
+    obj_va: u64,
+    slot: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if obj_va == 0u64 || !is_readable(obj_va, 8u64) { return .Err(E_POINTER) }
+    let .Some(vtbl) = guest_rd_u64(obj_va) else { return .Err(E_POINTER) }
+    if vtbl == 0u64 { return .Err(E_POINTER) }
+    let .Some(entry_va) = checked_add64(vtbl, slot.to_u64() * 8u64) else { return .Err(E_POINTER) }
+    if !is_readable(entry_va, 8u64) { return .Err(E_POINTER) }
+    let .Some(fn_va) = guest_rd_u64(entry_va) else { return .Err(E_POINTER) }
+    if fn_va == 0u64 || decode_vtable_va(fn_va).is_some() { return .Err(E_POINTER) }
+    if !AudioDm2Host.is_callable(fn_va) { return .Err(E_POINTER) }
+    .Ok(fn_va)
+}
+
+/// Invoke `obj_va->vtbl[slot](obj_va, args...)` either directly on an owned
+/// internal COM object (verifying its untampered vtable pointer) or via
+/// `AudioDm2Host.call_guest` for external guest COM objects.
+pub fn invoke_com_slot(
+    mut st: AudioDm2State,
+    obj_va: u64,
+    slot: u32,
+    extra_args: [u64],
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if obj_va == 0u64 { return hr_to_rax(E_POINTER) }
+    if st.com_call_depth >= MAX_COM_CALL_DEPTH { return hr_to_rax(E_FAIL) }
+    st.com_call_depth += 1u32
+    let res: u64 = if lookup_com(st, obj_va) is .Some(e) {
+        if !is_readable(obj_va, 8u64) || guest_rd_u64(obj_va) != .Some(e.expected_vtbl) {
+            hr_to_rax(E_INVALIDARG)
+        } else {
+            let a1 = if extra_args.len() > 0u64 { extra_args[0] } else { 0u64 }
+            let a2 = if extra_args.len() > 1u64 { extra_args[1] } else { 0u64 }
+            let a3 = if extra_args.len() > 2u64 { extra_args[2] } else { 0u64 }
+            if extra_args.len() <= 3u64 {
+                dispatch_com_vtable(mut st, e.iface, slot, Win64Args.from_regs(obj_va, a1, a2, a3, 0u64))
+            } else {
+                let n_stack = extra_args.len() - 3u64
+                let sbuf = heap_alloc_zero(mut st, n_stack * 8u64)
+                if sbuf == 0u64 {
+                    hr_to_rax(E_OUTOFMEMORY)
+                } else {
+                    for k in 0u64..n_stack {
+                        let _ = guest_wr_u64(sbuf + k * 8u64, extra_args[3u64 + k])
+                    }
+                    let r = dispatch_com_vtable(mut st, e.iface, slot, Win64Args.from_regs(obj_va, a1, a2, a3, sbuf))
+                    heap_free_va(mut st, sbuf)
+                    r
+                }
+            }
+        }
+    } else {
+        match validate_external_com_method(obj_va, slot) {
+            .Ok(fn_va) => {
+                let full: Vec<u64> = Vec.with_capacity(1u64 + extra_args.len())
+                full.push(obj_va)
+                for i in 0u64..extra_args.len() { full.push(extra_args[i]) }
+                AudioDm2Host.call_guest(fn_va, full.view_of()) ?? hr_to_rax(E_POINTER)
+            }
+            .Err(hr) => hr_to_rax(hr)
+        }
+    }
+    st.com_call_depth -= 1u32
+    res
+}
+
+pub fn safe_com_addref(mut st: AudioDm2State, obj_va: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if obj_va == 0u64 { return }
+    let _ = invoke_com_slot(mut st, obj_va, 1u32, [])
+}
+
+pub fn safe_com_release(mut st: AudioDm2State, obj_va: u64) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if obj_va == 0u64 { return }
+    let _ = invoke_com_slot(mut st, obj_va, 2u32, [])
+}
+
+pub fn safe_com_qi(
+    mut st: AudioDm2State,
+    obj_va: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if obj_va == 0u64 { return .Err(E_POINTER) }
+    let scratch = heap_alloc_zero(mut st, 24u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_guid(scratch, iid)
+    let _ = guest_wr_u64(scratch + 16u64, 0u64)
+    let hr = low_u32(invoke_com_slot(mut st, obj_va, 0u32, [scratch, scratch + 16u64])).cast_signed()
+    let out = guest_rd_u64(scratch + 16u64) ?? 0u64
+    heap_free_va(mut st, scratch)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+/// Forward `QueryInterface` directly using caller-supplied `(riid_va, ppv_va)`.
+pub fn com_call_qi_ptrs(
+    mut st: AudioDm2State,
+    obj_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    low_u32(invoke_com_slot(mut st, obj_va, 0u32, [riid_va, ppv_va])).cast_signed()
+}
+
+/// Return the standard uppercase/lowercase basename after the last `\` or `/`.
+pub fn path_basename(p: str) -> str {
+    let raw: [u8] = p
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == '\\' || raw[i] == '/' { start = i + 1u64 }
+    }
+    p[start..raw.len()].clone()
+}

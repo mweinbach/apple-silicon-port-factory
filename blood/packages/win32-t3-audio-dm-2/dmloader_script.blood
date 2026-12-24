@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/dmloader/ (LGPL-2.1-or-later)
+// Ported from Wine 11.23 dlls/dmscript/ (LGPL-2.1-or-later)
+// Derived from crates/win32-rt/src/misc/dmloader.rs and crates/win32-rt/src/misc/dmscript.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `dmloader.dll` (`IDirectMusicLoader8` 15 slots, `IDirectMusicContainer` 4
+/// slots + `IDirectMusicObject` + `IPersistStream`) and `dmscript.dll`
+/// (`IDirectMusicScript` 13 slots + `IDirectMusicObject` + `IPersistStream`,
+/// `CLSID_DirectMusicScriptTrack`, and simple script automation objects).
+namespace win32_t3_audio_dm_2
+
+// ---------------------------------------------------------------------------
+// `dmloader.dll` state structs
+// ---------------------------------------------------------------------------
+
+pub struct DmContainerEntry {
+    pub desc: DmusObjectDesc
+    pub alias: str
+}
+
+pub struct DmContainerObj {
+    pub refs: u32
+    pub meta: DmObjMeta
+    pub entries: Vec<DmContainerEntry>
+}
+
+pub struct DmLoaderEntry {
+    pub desc: DmusObjectDesc
+    pub obj: u64
+}
+
+pub struct DmLoaderObj {
+    pub refs: u32
+    pub search_dirs: Map<port_bytes.Guid, str>
+    pub cache_enabled: Map<port_bytes.Guid, bool>
+    pub default_cache: bool
+    pub entries: Vec<DmLoaderEntry>
+}
+
+priv fn instantiate_dmus_class(
+    mut st: AudioDm2State,
+    clsid: port_bytes.Guid,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let scratch = heap_alloc_zero(mut st, 24u64)
+    if scratch == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_write_guid(scratch, iid)
+    let _ = guest_wr_u64(scratch + 16u64, 0u64)
+    let hr: i32 = if clsid == CLSID_DirectMusicContainer {
+        create_dmloader_instance(mut st, clsid, scratch, scratch + 16u64)
+    } else if dmime_supports_clsid(clsid) {
+        create_dmime_instance(mut st, clsid, scratch, scratch + 16u64)
+    } else if dmscript_supports_clsid(clsid) {
+        create_dmscript_instance(mut st, clsid, scratch, scratch + 16u64)
+    } else if clsid == CLSID_DirectMusicSynth || clsid == CLSID_DirectMusicSynthSink {
+        create_dmsynth_instance(mut st, clsid, scratch, scratch + 16u64)
+    } else {
+        match AudioDm2Host.dmus_instantiate_class(clsid, iid) {
+            .Handled { hr: h, ptr } => {
+                if h >= 0i32 { let _ = guest_wr_u64(scratch + 16u64, ptr) }
+                h
+            }
+            .Unavailable => DMUS_E_LOADER_FAILEDCREATE
+        }
+    }
+    let out = guest_rd_u64(scratch + 16u64) ?? 0u64
+    heap_free_va(mut st, scratch)
+    if hr < 0i32 || out == 0u64 { return .Err(if hr < 0i32 { hr } else { DMUS_E_LOADER_FAILEDCREATE }) }
+    .Ok(out)
+}
+
+pub fn create_dmloader_instance(
+    mut st: AudioDm2State,
+    clsid: port_bytes.Guid,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if clsid == CLSID_DirectMusicLoader {
+        if iid != IID_IUnknown && iid != IID_IDirectMusicLoader && iid != IID_IDirectMusicLoader8 {
+            return E_NOINTERFACE
+        }
+        let .Some(id) = alloc_id(mut st) else { return E_OUTOFMEMORY }
+        let .Some(base) = alloc_com_object(mut st, KIND_DM_LOADER, id, [IFACE_DM_LOADER]) else { return E_OUTOFMEMORY }
+        st.dm_loaders.insert(id, DmLoaderObj {
+            refs: 1u32
+            search_dirs: Map.new()
+            cache_enabled: Map.new()
+            default_cache: true
+            entries: []
+        })
+        let _ = guest_wr_u64(ppv_va, base)
+        S_OK
+    } else if clsid == CLSID_DirectMusicContainer {
+        let off: u64 = if iid == IID_IUnknown || iid == IID_IDirectMusicContainer { 0u64 }
+        else if iid == IID_IDirectMusicObject { 8u64 }
+        else if iid == IID_IPersist || iid == IID_IPersistStream { 16u64 }
+        else { return E_NOINTERFACE }
+        let .Some(id) = alloc_id(mut st) else { return E_OUTOFMEMORY }
+        let .Some(base) = alloc_com_object(mut st, KIND_DM_CONTAINER, id, [IFACE_DM_CONTAINER, IFACE_DM_CONTAINER_OBJ, IFACE_DM_CONTAINER_PS]) else {
+            return E_OUTOFMEMORY
+        }
+        st.dm_containers.insert(id, DmContainerObj {
+            refs: 1u32
+            meta: DmObjMeta.new(CLSID_DirectMusicContainer)
+            entries: []
+        })
+        let _ = guest_wr_u64(ppv_va, base + off)
+        S_OK
+    } else {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+pub fn dmloader_dll_get_class_object(
+    mut st: AudioDm2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    dmus_get_class_object(mut st, rclsid, riid, ppv, DM_DOMAIN_DMLOADER)
+}
+
+pub fn dm_container_ref(mut st: AudioDm2State, e: ComEntry, add: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(o) = st.dm_containers.remove(e.id) else { return 0u32 }
+    if add { o.refs += 1u32; let r = o.refs; st.dm_containers.insert(e.id, move o); return r }
+    if o.refs <= 1u32 { free_com_object(mut st, e.base, 3u32); return 0u32 }
+    o.refs -= 1u32; let r = o.refs; st.dm_containers.insert(e.id, move o); r
+}
+
+pub fn dispatch_dm_container_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_CONTAINER) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 | 1u32 | 2u32 => dispatch_dm_obj_slot(mut st, slot, a)
+        3u32 => {
+            let .Some(cls) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let want = a.u32_arg(2u64)
+            let p_desc = a.r9
+            let p_alias = a.arg(4u64)
+            let .Some(o) = st.dm_containers.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let seen: u32 = 0u32
+            for i in 0u64..o.entries.len() {
+                if cls == GUID_DirectMusicAllTypes || cls == GUID_NULL || o.entries[i].desc.guid_class == cls {
+                    if seen == want {
+                        let dc = o.entries[i].desc.clone_desc()
+                        let al = o.entries[i].alias.clone()
+                        if p_desc != 0u64 { let _ = write_dmus_object_desc(p_desc, dc) }
+                        if p_alias != 0u64 { let _ = guest_write_wstr(p_alias, 260u64, al) }
+                        return hr_to_rax(S_OK)
+                    }
+                    seen += 1u32
+                }
+            }
+            hr_to_rax(S_FALSE)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+priv fn loader_desc_matches(a: DmusObjectDesc, b: DmusObjectDesc) -> bool {
+    if (b.dw_valid_data & DMUS_OBJ_CLASS) != 0u32 && a.guid_class != b.guid_class { return false }
+    if (b.dw_valid_data & DMUS_OBJ_OBJECT) != 0u32
+        && (a.dw_valid_data & DMUS_OBJ_OBJECT) != 0u32
+        && a.guid_object == b.guid_object
+    {
+        return true
+    }
+    if (b.dw_valid_data & DMUS_OBJ_FILENAME) != 0u32 && (a.dw_valid_data & DMUS_OBJ_FILENAME) != 0u32 {
+        if !a.file_name.is_empty() && std.text.eq_ignore_ascii_case(a.file_name, b.file_name) { return true }
+    }
+    if (b.dw_valid_data & DMUS_OBJ_NAME) != 0u32 && (a.dw_valid_data & DMUS_OBJ_NAME) != 0u32 {
+        if !a.name.is_empty() && std.text.eq_ignore_ascii_case(a.name, b.name) { return true }
+    }
+    false
+}
+
+priv fn trim_trailing_seps(s: str) -> str {
+    let raw: [u8] = s
+    let end = raw.len()
+    while end > 0u64 && (raw[end - 1u64] == '\\' || raw[end - 1u64] == '/') { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn loader_get_object_impl(
+    mut st: AudioDm2State,
+    id: u32,
+    p_desc: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
+    let .Some(desc) = read_dmus_object_desc(p_desc) else { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if (desc.dw_valid_data & DMUS_OBJ_CLASS) == 0u32 || desc.guid_class == GUID_NULL {
+        return DMUS_E_LOADER_NOCLASSID
+    }
+    let cached_obj: u64 = 0u64
+    let dir_opt: Option<str> = .None
+    let cache_on = true
+    if st.dm_loaders.get_view(id) is .Some(o) {
+        for i in 0u64..o.entries.len() {
+            if loader_desc_matches(o.entries[i].desc, desc) {
+                if o.entries[i].obj != 0u64 { cached_obj = o.entries[i].obj }
+                if (desc.dw_valid_data & DMUS_OBJ_FILENAME) == 0u32
+                    && (o.entries[i].desc.dw_valid_data & DMUS_OBJ_FILENAME) != 0u32
+                {
+                    desc.file_name = o.entries[i].desc.file_name.clone()
+                    desc.dw_valid_data |= DMUS_OBJ_FILENAME | (o.entries[i].desc.dw_valid_data & DMUS_OBJ_FULLPATH)
+                }
+                break
+            }
+        }
+        if o.search_dirs.get_view(desc.guid_class) is .Some(d) {
+            dir_opt = .Some(d.to_owned())
+        } else if o.search_dirs.get_view(GUID_DirectMusicAllTypes) is .Some(d) {
+            dir_opt = .Some(d.to_owned())
+        }
+        cache_on = o.cache_enabled.lookup(desc.guid_class) ?? o.default_cache
+    }
+    if cached_obj != 0u64 {
+        return com_call_qi_ptrs(mut st, cached_obj, riid_va, ppv_va)
+    }
+    if desc.guid_class == CLSID_DirectMusicCollection
+        && (desc.dw_valid_data & DMUS_OBJ_OBJECT) != 0u32
+        && desc.guid_object == GUID_DefaultGMCollection
+    {
+        return match AudioDm2Host.dmus_instantiate_class(CLSID_DirectMusicCollection, iid) {
+            .Handled { hr, ptr } => {
+                if hr >= 0i32 { let _ = guest_wr_u64(ppv_va, ptr) }
+                hr
+            }
+            .Unavailable => DMUS_E_LOADER_FAILEDCREATE
+        }
+    }
+    let owned_stream: u64 = 0u64
+    let stream_va: u64 = if (desc.dw_valid_data & DMUS_OBJ_MEMORY) != 0u32
+        && desc.pb_mem_data != 0u64
+        && desc.ll_mem_length > 0i64
+    {
+        let mlen = std.num.min(i64_to_u64(desc.ll_mem_length), DMUS_MAX_STREAM_BYTES)
+        let .Some(bytes) = guest_read_vec(desc.pb_mem_data, mlen) else { return E_POINTER }
+        owned_stream = create_dm_memstream(mut st, move bytes)
+        owned_stream
+    } else if (desc.dw_valid_data & DMUS_OBJ_STREAM) != 0u32 && desc.p_stream != 0u64 {
+        desc.p_stream
+    } else if (desc.dw_valid_data & DMUS_OBJ_FILENAME) != 0u32 {
+        let is_full = (desc.dw_valid_data & DMUS_OBJ_FULLPATH) != 0u32
+            || desc.file_name.contains(":")
+            || desc.file_name.starts_with("/")
+        let loaded: Option<Vec<u8>> = .None
+        if is_full {
+            if AudioDm2Host.read_vfs_file(desc.file_name, DMUS_MAX_STREAM_BYTES) is .Ok(b) {
+                loaded = .Some(move b)
+            }
+        }
+        if loaded.is_none() && dir_opt is .Some(dir) {
+            let joined = trim_trailing_seps(dir)
+            joined.push("\\")
+            joined.push(desc.file_name)
+            if AudioDm2Host.read_vfs_file(joined, DMUS_MAX_STREAM_BYTES) is .Ok(b) {
+                loaded = .Some(move b)
+            }
+        }
+        if loaded.is_none() {
+            if AudioDm2Host.read_vfs_file(desc.file_name, DMUS_MAX_STREAM_BYTES) is .Ok(b) {
+                loaded = .Some(move b)
+            }
+        }
+        let .Some(bytes) = loaded else { return DMUS_E_LOADER_FAILEDOPEN }
+        owned_stream = create_dm_memstream(mut st, move bytes)
+        owned_stream
+    } else {
+        return DMUS_E_LOADER_OBJECTNOTFOUND
+    }
+    if stream_va == 0u64 { return E_OUTOFMEMORY }
+
+    let dmobj = match instantiate_dmus_class(mut st, desc.guid_class, IID_IDirectMusicObject) {
+        .Ok(p) => p
+        .Err(hr) => { safe_com_release(mut st, owned_stream); return hr }
+    }
+    if safe_com_qi(mut st, dmobj, IID_IPersistStream) is .Ok(ps) {
+        let lhr = low_u32(invoke_com_slot(mut st, ps, 5u32, [stream_va])).cast_signed()
+        safe_com_release(mut st, ps)
+        if lhr < 0i32 {
+            safe_com_release(mut st, owned_stream)
+            safe_com_release(mut st, dmobj)
+            return lhr
+        }
+    }
+    safe_com_release(mut st, owned_stream)
+
+    desc.dw_valid_data |= DMUS_OBJ_LOADED
+    let d_scratch = heap_alloc_zero(mut st, DMUS_OBJECT_DESC_SIZE)
+    if d_scratch != 0u64 {
+        let _ = write_dmus_object_desc(d_scratch, desc)
+        let _ = invoke_com_slot(mut st, dmobj, 4u32, [d_scratch])
+        heap_free_va(mut st, d_scratch)
+    }
+    if cache_on {
+        safe_com_addref(mut st, dmobj)
+        if st.dm_loaders.remove(id) is .Some(o) {
+            o.entries.push(DmLoaderEntry { desc: desc.clone_desc(), obj: dmobj })
+            st.dm_loaders.insert(id, move o)
+        }
+    }
+    let qhr = com_call_qi_ptrs(mut st, dmobj, riid_va, ppv_va)
+    safe_com_release(mut st, dmobj)
+    qhr
+}
+
+priv fn loader_release_obj_impl(
+    mut st: AudioDm2State,
+    id: u32,
+    p_obj: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if p_obj == 0u64 { return E_POINTER }
+    let removed: u64 = 0u64
+    if st.dm_loaders.remove(id) is .Some(o) {
+        let kept: Vec<DmLoaderEntry> = []
+        for i in 0u64..o.entries.len() {
+            if removed == 0u64 && o.entries[i].obj == p_obj {
+                removed = p_obj
+            } else {
+                kept.push(DmLoaderEntry { desc: o.entries[i].desc.clone_desc(), obj: o.entries[i].obj })
+            }
+        }
+        o.entries = move kept
+        st.dm_loaders.insert(id, move o)
+    }
+    if removed != 0u64 { safe_com_release(mut st, removed); S_OK } else { S_FALSE }
+}
+
+priv fn loader_clear_cache_impl(
+    mut st: AudioDm2State,
+    id: u32,
+    cls: port_bytes.Guid,
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let to_rel: Vec<u64> = []
+    if st.dm_loaders.remove(id) is .Some(o) {
+        for i in 0u64..o.entries.len() {
+            if o.entries[i].obj != 0u64 && (cls == GUID_DirectMusicAllTypes || o.entries[i].desc.guid_class == cls) {
+                to_rel.push(o.entries[i].obj)
+                o.entries[i].obj = 0u64
+            }
+        }
+        st.dm_loaders.insert(id, move o)
+    }
+    for i in 0u64..to_rel.len() { safe_com_release(mut st, to_rel[i]) }
+}
+
+priv fn file_ext_lower(name: str) -> str {
+    let raw: [u8] = name
+    let dot: i64 = -1i64
+    for i in 0u64..raw.len() {
+        if raw[i] == '.' { dot = u64_to_i64(i) }
+        else if raw[i] == '\\' || raw[i] == '/' { dot = -1i64 }
+    }
+    if dot < 0i64 { return "" }
+    let s = i64_to_u64(dot) + 1u64
+    if s >= raw.len() { return "" }
+    ascii_to_lower(name[s..raw.len()].clone())
+}
+
+pub fn dispatch_dm_loader_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_LOADER) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !guest_write_null_out(a.r8) { return hr_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUnknown && iid != IID_IDirectMusicLoader && iid != IID_IDirectMusicLoader8 {
+                return hr_to_rax(E_NOINTERFACE)
+            }
+            if st.dm_loaders.remove(e.id) is .Some(o) {
+                o.refs += 1u32
+                st.dm_loaders.insert(e.id, move o)
+            }
+            let _ = guest_wr_u64(a.r8, a.rcx)
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(o) = st.dm_loaders.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.dm_loaders.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(o) = st.dm_loaders.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                let objs: Vec<u64> = []
+                for i in 0u64..o.entries.len() { if o.entries[i].obj != 0u64 { objs.push(o.entries[i].obj) } }
+                free_com_object(mut st, e.base, 1u32)
+                for i in 0u64..objs.len() { safe_com_release(mut st, objs[i]) }
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.dm_loaders.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 => hr_to_rax(loader_get_object_impl(mut st, e.id, a.rdx, a.r8, a.r9))
+        4u32 => {
+            let .Some(desc) = read_dmus_object_desc(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if (desc.dw_valid_data & DMUS_OBJ_CLASS) == 0u32 { return hr_to_rax(DMUS_E_LOADER_NOCLASSID) }
+            if st.dm_loaders.remove(e.id) is .Some(o) {
+                let found = for i in 0u64..o.entries.len() {
+                    if loader_desc_matches(o.entries[i].desc, desc) {
+                        o.entries[i].desc = desc.clone_desc()
+                        break true
+                    }
+                } else { false }
+                if !found { o.entries.push(DmLoaderEntry { desc: move desc, obj: 0u64 }) }
+                st.dm_loaders.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        5u32 => {
+            let .Some(cls) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let path = guest_read_wstr_opt(a.r8, 4096u64) ?? ""
+            let clear = a.i32_arg(3u64) != 0i32
+            if st.dm_loaders.remove(e.id) is .Some(o) {
+                if clear {
+                    let kept: Vec<DmLoaderEntry> = []
+                    for i in 0u64..o.entries.len() {
+                        if o.entries[i].obj != 0u64 || (cls != GUID_DirectMusicAllTypes && o.entries[i].desc.guid_class != cls) {
+                            kept.push(DmLoaderEntry { desc: o.entries[i].desc.clone_desc(), obj: o.entries[i].obj })
+                        }
+                    }
+                    o.entries = move kept
+                }
+                if path.is_empty() { let _ = o.search_dirs.remove(cls) }
+                else { o.search_dirs.insert(cls, move path) }
+                st.dm_loaders.insert(e.id, move o)
+            }
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            let .Some(cls) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let raw_ext = guest_read_wstr_opt(a.r8, 256u64) ?? ""
+            let ext = ascii_to_lower(if raw_ext.starts_with(".") { raw_ext[1u64..raw_ext.len()].clone() } else { raw_ext })
+            let dir_opt: Option<str> = .None
+            if st.dm_loaders.get_view(e.id) is .Some(o) {
+                if o.search_dirs.get_view(cls) is .Some(d) { dir_opt = .Some(d.to_owned()) }
+                else if o.search_dirs.get_view(GUID_DirectMusicAllTypes) is .Some(d) { dir_opt = .Some(d.to_owned()) }
+            }
+            let .Some(dir) = dir_opt else { return hr_to_rax(DMUS_E_LOADER_BADPATH) }
+            let .Ok(names) = AudioDm2Host.list_vfs_dir(dir) else { return hr_to_rax(DMUS_E_LOADER_BADPATH) }
+            let base = trim_trailing_seps(dir)
+            let count: u64 = 0u64
+            let found: Vec<DmusObjectDesc> = []
+            for i in 0u64..names.len() {
+                let nm = names[i]
+                if !ext.is_empty() && ext != "*" && file_ext_lower(nm) != ext { continue }
+                let full = base.clone()
+                full.push("\\")
+                full.push(nm)
+                if AudioDm2Host.read_vfs_file(full, DMUS_MAX_STREAM_BYTES) is .Ok(bytes) {
+                    let d = parse_dmus_riff_descriptor(bytes.view_of(), cls)
+                    d.file_name = nm.clone()
+                    d.dw_valid_data |= DMUS_OBJ_FILENAME
+                    found.push(move d)
+                    count += 1u64
+                }
+            }
+            if st.dm_loaders.remove(e.id) is .Some(o) {
+                for i in 0u64..found.len() {
+                    o.entries.push(DmLoaderEntry { desc: found[i].clone_desc(), obj: 0u64 })
+                }
+                st.dm_loaders.insert(e.id, move o)
+            }
+            hr_to_rax(if count > 0u64 { S_OK } else { S_FALSE })
+        }
+        7u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let scratch = heap_alloc_zero(mut st, DMUS_OBJECT_DESC_SIZE)
+            let desc = DmusObjectDesc.empty()
+            if scratch != 0u64 {
+                let _ = guest_wr_u32(scratch, low_u32(DMUS_OBJECT_DESC_SIZE))
+                let _ = invoke_com_slot(mut st, a.rdx, 3u32, [scratch])
+                desc = read_dmus_object_desc(scratch) ?? DmusObjectDesc.empty()
+                heap_free_va(mut st, scratch)
+            }
+            safe_com_addref(mut st, a.rdx)
+            let dup = false
+            if st.dm_loaders.remove(e.id) is .Some(o) {
+                for i in 0u64..o.entries.len() {
+                    if o.entries[i].obj == a.rdx { dup = true; break }
+                }
+                if !dup { o.entries.push(DmLoaderEntry { desc: move desc, obj: a.rdx }) }
+                st.dm_loaders.insert(e.id, move o)
+            }
+            if dup { safe_com_release(mut st, a.rdx); hr_to_rax(S_FALSE) } else { hr_to_rax(S_OK) }
+        }
+        8u32 => hr_to_rax(loader_release_obj_impl(mut st, e.id, a.rdx))
+        9u32 => {
+            let .Some(cls) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            loader_clear_cache_impl(mut st, e.id, cls)
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            let .Some(cls) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let en = a.i32_arg(2u64) != 0i32
+            if st.dm_loaders.remove(e.id) is .Some(o) {
+                if cls == GUID_DirectMusicAllTypes {
+                    o.default_cache = en
+                    o.cache_enabled = Map.new()
+                } else {
+                    o.cache_enabled.insert(cls, en)
+                }
+                st.dm_loaders.insert(e.id, move o)
+            }
+            if !en { loader_clear_cache_impl(mut st, e.id, cls) }
+            hr_to_rax(S_OK)
+        }
+        11u32 => {
+            let .Some(cls) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let want = a.u32_arg(2u64)
+            if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dm_loaders.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let seen: u32 = 0u32
+            for i in 0u64..o.entries.len() {
+                if cls == GUID_DirectMusicAllTypes || cls == GUID_NULL || o.entries[i].desc.guid_class == cls {
+                    if seen == want {
+                        let dc = o.entries[i].desc.clone_desc()
+                        return hr_to_rax(write_dmus_object_desc(a.r9, dc))
+                    }
+                    seen += 1u32
+                }
+            }
+            hr_to_rax(S_FALSE)
+        }
+        12u32 => 0u64 // CollectGarbage
+        13u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Ok(dmobj) = safe_com_qi(mut st, a.rdx, IID_IDirectMusicObject) else { return hr_to_rax(E_NOINTERFACE) }
+            let hr = loader_release_obj_impl(mut st, e.id, dmobj)
+            safe_com_release(mut st, dmobj)
+            hr_to_rax(hr)
+        }
+        14u32 => {
+            let pp_obj = a.arg(4u64)
+            if pp_obj == 0u64 || !guest_write_null_out(pp_obj) { return hr_to_rax(E_POINTER) }
+            let .Some(cls) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(path) = guest_read_wstr_opt(a.r9, 4096u64) else { return hr_to_rax(E_POINTER) }
+            let scratch = heap_alloc_zero(mut st, DMUS_OBJECT_DESC_SIZE)
+            if scratch == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let d = DmusObjectDesc.empty()
+            d.guid_class = cls
+            d.dw_valid_data = DMUS_OBJ_CLASS | DMUS_OBJ_FILENAME | DMUS_OBJ_FULLPATH
+            d.file_name = move path
+            let _ = guest_wr_u32(scratch, low_u32(DMUS_OBJECT_DESC_SIZE))
+            let _ = write_dmus_object_desc(scratch, d)
+            let hr = loader_get_object_impl(mut st, e.id, scratch, a.r8, pp_obj)
+            heap_free_va(mut st, scratch)
+            hr_to_rax(hr)
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `dmscript.dll` (`IDirectMusicScript` 13 slots)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum DmScriptVar {
+    Number(i32)
+    Variant([u8; 24])
+    Object(u64)
+}
+
+pub struct DmScriptObj {
+    pub refs: u32
+    pub meta: DmObjMeta
+    pub perf: u64
+    pub routines: Vec<str>
+    pub vars: Map<str, DmScriptVar>
+}
+
+pub fn dmscript_supports_clsid(c: port_bytes.Guid) -> bool {
+    c == CLSID_DirectMusicScript
+        || c == CLSID_DirectMusicScriptTrack
+        || c == CLSID_DirectMusicScriptAutoImpSegment
+        || c == CLSID_DirectMusicScriptAutoImpPerformance
+        || c == CLSID_DirectMusicScriptSourceCodeLoader
+        || c == CLSID_DirectMusicScriptAutoImpSegmentState
+        || c == CLSID_DirectMusicScriptAutoImpAudioPathConfig
+        || c == CLSID_DirectMusicScriptAutoImpAudioPath
+        || c == CLSID_DirectMusicScriptAutoImpSong
+        || c == CLSID_AudioVBScript
+}
+
+pub fn create_dmscript_instance(
+    mut st: AudioDm2State,
+    clsid: port_bytes.Guid,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
+    if clsid == CLSID_DirectMusicScript {
+        let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+        let off: u64 = if iid == IID_IUnknown || iid == IID_IDirectMusicScript { 0u64 }
+        else if iid == IID_IDirectMusicObject { 8u64 }
+        else if iid == IID_IPersist || iid == IID_IPersistStream { 16u64 }
+        else { return E_NOINTERFACE }
+        let .Some(id) = alloc_id(mut st) else { return E_OUTOFMEMORY }
+        let .Some(base) = alloc_com_object(mut st, KIND_DM_SCRIPT, id, [IFACE_DM_SCRIPT, IFACE_DM_SCRIPT_OBJ, IFACE_DM_SCRIPT_PS]) else {
+            return E_OUTOFMEMORY
+        }
+        st.dm_scripts.insert(id, DmScriptObj {
+            refs: 1u32
+            meta: DmObjMeta.new(CLSID_DirectMusicScript)
+            perf: 0u64
+            routines: []
+            vars: Map.new()
+        })
+        let _ = guest_wr_u64(ppv_va, base + off)
+        S_OK
+    } else if clsid == CLSID_DirectMusicScriptTrack {
+        create_dm_track_qi(mut st, CLSID_DirectMusicScriptTrack, riid_va, ppv_va)
+    } else if dmscript_supports_clsid(clsid) {
+        create_dm_simple_qi(mut st, clsid, riid_va, ppv_va)
+    } else {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+pub fn dmscript_dll_get_class_object(
+    mut st: AudioDm2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    dmus_get_class_object(mut st, rclsid, riid, ppv, DM_DOMAIN_DMSCRIPT)
+}
+
+pub fn dm_script_ref(
+    mut st: AudioDm2State,
+    e: ComEntry,
+    add: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(o) = st.dm_scripts.remove(e.id) else { return 0u32 }
+    if add { o.refs += 1u32; let r = o.refs; st.dm_scripts.insert(e.id, move o); return r }
+    if o.refs <= 1u32 {
+        let perf = o.perf
+        let objs: Vec<u64> = []
+        let ks = o.vars.keys_view()
+        for i in 0u64..ks.len() {
+            if o.vars.get_view(ks[i]) is .Some(.Object(p)) && p != 0u64 { objs.push(p) }
+        }
+        free_com_object(mut st, e.base, 3u32)
+        safe_com_release(mut st, perf)
+        for i in 0u64..objs.len() { safe_com_release(mut st, objs[i]) }
+        return 0u32
+    }
+    o.refs -= 1u32; let r = o.refs; st.dm_scripts.insert(e.id, move o); r
+}
+
+priv fn script_insert_var(
+    mut st: AudioDm2State,
+    id: u32,
+    move name: str,
+    move val: DmScriptVar,
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let old_obj: u64 = 0u64
+    if st.dm_scripts.remove(id) is .Some(o) {
+        if o.vars.remove(name) is .Some(.Object(p)) { old_obj = p }
+        o.vars.insert(move name, move val)
+        st.dm_scripts.insert(id, move o)
+    }
+    safe_com_release(mut st, old_obj)
+}
+
+pub fn dispatch_dm_script_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_SCRIPT) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        0u32 | 1u32 | 2u32 => dispatch_dm_obj_slot(mut st, slot, a)
+        3u32 => {
+            if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+            safe_com_addref(mut st, a.rdx)
+            let old: u64 = 0u64
+            if st.dm_scripts.remove(e.id) is .Some(o) {
+                old = o.perf
+                o.perf = a.rdx
+                st.dm_scripts.insert(e.id, move o)
+            }
+            safe_com_release(mut st, old)
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            let .Some(name) = guest_read_wstr_opt(a.rdx, 4096u64) else { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dm_scripts.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if o.perf == 0u64 { return hr_to_rax(DMUS_E_NOT_INIT) }
+            for i in 0u64..o.routines.len() {
+                if std.text.eq_ignore_ascii_case(o.routines[i], name) { return hr_to_rax(S_OK) }
+            }
+            hr_to_rax(DMUS_E_SCRIPT_ROUTINE_NOT_FOUND)
+        }
+        5u32 => {
+            // SetVariableVariant (24-byte VARIANT passed by pointer on Win64)
+            let .Some(name) = guest_read_wstr_opt(a.rdx, 4096u64) else { return hr_to_rax(E_POINTER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(v) = guest_read_vec(a.r8, 24u64) else { return hr_to_rax(E_POINTER) }
+            let raw: [u8; 24] = [0u8; 24]
+            for i in 0u64..24u64 { raw[i] = v[i] }
+            script_insert_var(mut st, e.id, move name, .Variant(raw))
+            hr_to_rax(S_OK)
+        }
+        6u32 => {
+            let .Some(name) = guest_read_wstr_opt(a.rdx, 4096u64) else { return hr_to_rax(E_POINTER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dm_scripts.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            match o.vars.get_view(name) {
+                .Some(.Variant(raw)) => {
+                    let _ = guest_write_bytes(a.r8, raw)
+                    hr_to_rax(S_OK)
+                }
+                .Some(.Number(n)) => {
+                    let _ = guest_zero(a.r8, 24u64)
+                    let _ = guest_wr_u16(a.r8, VT_I4)
+                    let _ = guest_wr_i32(a.r8 + 8u64, n)
+                    hr_to_rax(S_OK)
+                }
+                _ => hr_to_rax(DMUS_E_SCRIPT_VARIABLE_NOT_FOUND)
+            }
+        }
+        7u32 => {
+            let .Some(name) = guest_read_wstr_opt(a.rdx, 4096u64) else { return hr_to_rax(E_POINTER) }
+            script_insert_var(mut st, e.id, move name, .Number(a.i32_arg(2u64)))
+            hr_to_rax(S_OK)
+        }
+        8u32 => {
+            let .Some(name) = guest_read_wstr_opt(a.rdx, 4096u64) else { return hr_to_rax(E_POINTER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let .Some(o) = st.dm_scripts.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            match o.vars.get_view(name) {
+                .Some(.Number(n)) => { let _ = guest_wr_i32(a.r8, n); hr_to_rax(S_OK) }
+                _ => hr_to_rax(DMUS_E_SCRIPT_VARIABLE_NOT_FOUND)
+            }
+        }
+        9u32 => {
+            let .Some(name) = guest_read_wstr_opt(a.rdx, 4096u64) else { return hr_to_rax(E_POINTER) }
+            safe_com_addref(mut st, a.r8)
+            script_insert_var(mut st, e.id, move name, .Object(a.r8))
+            hr_to_rax(S_OK)
+        }
+        10u32 => {
+            if a.r9 == 0u64 || !guest_write_null_out(a.r9) { return hr_to_rax(E_POINTER) }
+            let .Some(name) = guest_read_wstr_opt(a.rdx, 4096u64) else { return hr_to_rax(E_POINTER) }
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let obj: u64 = 0u64
+            if st.dm_scripts.get_view(e.id) is .Some(o) {
+                if o.vars.get_view(name) is .Some(.Object(p)) { obj = p }
+            }
+            if obj != 0u64 { hr_to_rax(com_call_qi_ptrs(mut st, obj, a.r8, a.r9)) }
+            else { hr_to_rax(DMUS_E_SCRIPT_VARIABLE_NOT_FOUND) }
+        }
+        11u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let idx = a.u32_arg(1u64).to_u64()
+            let .Some(o) = st.dm_scripts.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            if idx >= o.routines.len() { return hr_to_rax(S_FALSE) }
+            hr_to_rax(guest_write_wstr(a.r8, DMUS_MAX_NAME, o.routines[idx].clone()))
+        }
+        12u32 => {
+            if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
+            let idx = a.u32_arg(1u64).to_u64()
+            let .Some(o) = st.dm_scripts.get_view(e.id) else { return hr_to_rax(E_INVALIDARG) }
+            let ks = o.vars.keys_view()
+            let sorted: Vec<str> = Vec.with_capacity(ks.len())
+            for i in 0u64..ks.len() { sorted.push(ks[i].clone()) }
+            sorted.sort()
+            if idx >= sorted.len() { return hr_to_rax(S_FALSE) }
+            hr_to_rax(guest_write_wstr(a.r8, DMUS_MAX_NAME, sorted[idx].clone()))
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}

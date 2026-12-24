@@ -1,0 +1,957 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mmdevapi/audio53.rs and crates/win32-rt/src/misc/mmdevapi.rs.
+// Upstream: Wine 12.0-rc2 dlls/mmdevapi/main.c (Copyright (C) 2009 Maarten Lankhorst,
+// 2011 Andrew Eikum for CodeWeavers) and clean-room verified Win64 MMDevAPI ordinal specs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `mmdevapi.dll` ordinal-only exports `#2`, `#4`, `#5`, `#7`, `#8`, `#9`,
+/// `#10`, `#11`, `#12`, `#15`, and `#16` (all strictly guest-local via
+/// `AudioDm2Host`).
+namespace win32_t3_audio_dm_2
+
+priv const MAX_SUBKEY_CHARS: u64 = 260u64
+priv const MAX_ENDPOINT_ID_CHARS: u64 = 512u64
+priv const MAX_PROP_STR_CHARS: u64 = 32_768u64
+priv const MAX_REG_VALUE_BYTES: u64 = 1024u64 * 1024u64
+priv const MAX_MULTI_SZ_ELEMS: u64 = 4096u64
+priv const MAX_ENUM_PROPS: u32 = 65_536u32
+priv const MAX_NOTIFY_CLIENTS: u64 = 256u64
+priv const MAX_NOTIFY_PACKET_BYTES: u64 = 65_536u64
+priv const MIN_NOTIFY_PACKET_BYTES: u64 = 0x18u64
+priv const MAX_DISPATCH_DEPTH: u32 = 16u32
+
+// ---------------------------------------------------------------------------
+// Owned state structs
+// ---------------------------------------------------------------------------
+
+pub struct MmdevRegStoreObj {
+    pub refs: u32
+    pub subkey: str
+    pub sam_desired: u32
+    pub hkey: u64
+}
+
+@derive(Copy, Eq)
+pub struct MmdevNotifyClient {
+    pub id: u32
+    pub ptr: u64
+    pub mask: u32
+    pub active: bool
+    pub pins: u32
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: PKEY formatting, PROPVARIANT <-> Registry codec
+// ---------------------------------------------------------------------------
+
+pub fn format_pkey_str(fmtid: port_bytes.Guid, pid: u32) -> str {
+    let s = ascii_to_lower(format_guid_braced(fmtid))
+    s.push(",")
+    std.text.push_u64(mut s, pid.to_u64())
+    move s
+}
+
+priv fn read_pkey_guest(
+    addr: u64,
+) -> Option<PKeyVal> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(fmtid) = guest_read_guid(addr) else { return .None }
+    let .Some(pid) = guest_rd_u32(addr + 16u64) else { return .None }
+    .Some(PKeyVal { fmtid, pid })
+}
+
+@derive(Copy, Eq)
+priv struct PKeyVal {
+    pub fmtid: port_bytes.Guid
+    pub pid: u32
+}
+
+priv fn write_pkey_guest(
+    addr: u64,
+    k: PKeyVal,
+) -> bool needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    guest_write_guid(addr, k.fmtid) && guest_wr_u32(addr + 16u64, k.pid)
+}
+
+priv fn scalar_vt_size(vt: u16) -> Option<u64> {
+    match vt {
+        VT_UI1 => .Some(1u64)
+        VT_I2 | VT_UI2 | VT_BOOL => .Some(2u64)
+        VT_I4 | VT_R4 | VT_ERROR | VT_UI4 => .Some(4u64)
+        VT_R8 | VT_CY | VT_DATE | VT_I8 | VT_UI8 | VT_FILETIME => .Some(8u64)
+        _ => .None
+    }
+}
+
+priv fn vector_elem_size(base: u16) -> Option<u64> {
+    if base == VT_CLSID { .Some(16u64) } else { scalar_vt_size(base) }
+}
+
+priv fn read_checked_prop_bytes(
+    addr: u64,
+    len: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if len == 0u64 { return .Ok([]) }
+    if addr == 0u64 || len > MAX_REG_VALUE_BYTES || !is_readable(addr, len) { return .Err(E_POINTER) }
+    match guest_read_vec(addr, len) {
+        .Some(v) => .Ok(move v)
+        .None => .Err(E_POINTER)
+    }
+}
+
+priv fn put_pv_u16(mut pv: [u8; 24], off: u64, v: u16) {
+    pv[off] = (v & 0xFFu16).to_u8()
+    pv[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn put_pv_u32(mut pv: [u8; 24], off: u64, v: u32) {
+    for i in 0u64..4u64 {
+        pv[off + i] = ((v >> (i * 8u64).to_u32()) & 0xFFu32).to_u8()
+    }
+}
+
+priv fn put_pv_u64(mut pv: [u8; 24], off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        pv[off + i] = ((v >> (i * 8u64).to_u32()) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn clear_pv_raw(
+    mut st: AudioDm2State,
+    pv: [u8],
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if pv.len() < 24u64 { return }
+    let vt = slice_u16_le(pv, 0u64) ?? 0u16
+    if vt == (VT_VECTOR | VT_LPWSTR) {
+        let count = (slice_u32_le(pv, 8u64) ?? 0u32).to_u64()
+        let arr = slice_u64_le(pv, 16u64) ?? 0u64
+        if arr != 0u64 {
+            let cap = std.num.min(count, MAX_MULTI_SZ_ELEMS)
+            for i in 0u64..cap {
+                if guest_rd_u64(arr + i * 8u64) is .Some(p) && p != 0u64 {
+                    co_free_va(mut st, p)
+                }
+            }
+            co_free_va(mut st, arr)
+        }
+    } else if (vt & VT_VECTOR) != 0u16 || vt == VT_BLOB {
+        let ptr = slice_u64_le(pv, 16u64) ?? 0u64
+        if ptr != 0u64 { co_free_va(mut st, ptr) }
+    } else if vt == VT_LPWSTR || vt == VT_LPSTR || vt == VT_CLSID {
+        let ptr = slice_u64_le(pv, 8u64) ?? 0u64
+        if ptr != 0u64 { co_free_va(mut st, ptr) }
+    }
+}
+
+priv fn decode_reg_binary_to_pv(
+    mut st: AudioDm2State,
+    buf: [u8],
+) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if buf.len() < 8u64 { return .Err(E_INVALIDARG) }
+    let vt = slice_u16_le(buf, 0u64) ?? 0u16
+    let count = slice_u32_le(buf, 4u64) ?? 0u32
+    let payload_len = buf.len() - 8u64
+    let pv: [u8; 24] = [0u8; 24]
+    put_pv_u16(mut pv, 0u64, vt)
+
+    if (vt & VT_VECTOR) != 0u16 {
+        let base = vt & 0x0FFFu16
+        if base == VT_LPSTR || base == VT_LPWSTR || base == VT_BLOB { return .Err(E_INVALIDARG) }
+        let .Some(elem_sz) = vector_elem_size(base) else { return .Err(E_INVALIDARG) }
+        let .Some(expected) = checked_mul64(count.to_u64(), elem_sz) else { return .Err(E_INVALIDARG) }
+        if payload_len != expected { return .Err(E_INVALIDARG) }
+        put_pv_u32(mut pv, 8u64, count)
+        if count > 0u32 {
+            let ptr = match co_alloc_bytes(mut st, buf[8u64..buf.len()]) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            put_pv_u64(mut pv, 16u64, ptr)
+        }
+        return .Ok(pv)
+    }
+
+    if vt == VT_BLOB {
+        put_pv_u32(mut pv, 8u64, low_u32(payload_len))
+        if payload_len > 0u64 {
+            let ptr = match co_alloc_bytes(mut st, buf[8u64..buf.len()]) {
+                .Ok(p) => p
+                .Err(hr) => return .Err(hr)
+            }
+            put_pv_u64(mut pv, 16u64, ptr)
+        }
+        return .Ok(pv)
+    }
+    if vt == VT_CLSID {
+        if payload_len != 16u64 { return .Err(E_INVALIDARG) }
+        let ptr = match co_alloc_bytes(mut st, buf[8u64..24u64]) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        put_pv_u64(mut pv, 8u64, ptr)
+        return .Ok(pv)
+    }
+    if vt == VT_LPSTR {
+        let s = vec_slice_copy(buf, 8u64, buf.len())
+        if s.is_empty() || s[s.len() - 1u64] != 0u8 { s.push(0u8) }
+        let ptr = match co_alloc_bytes(mut st, s.view_of()) {
+            .Ok(p) => p
+            .Err(hr) => return .Err(hr)
+        }
+        put_pv_u64(mut pv, 8u64, ptr)
+        return .Ok(pv)
+    }
+    let .Some(need) = scalar_vt_size(vt) else { return .Err(E_INVALIDARG) }
+    if payload_len < need || payload_len > 16u64 { return .Err(E_INVALIDARG) }
+    for i in 0u64..payload_len { pv[8u64 + i] = buf[8u64 + i] }
+    .Ok(pv)
+}
+
+priv fn decode_reg_multi_sz_to_pv(
+    mut st: AudioDm2State,
+    buf: [u8],
+) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let n_units = buf.len() / 2u64
+    let units: Vec<u16> = Vec.with_capacity(n_units)
+    for i in 0u64..n_units {
+        units.push(slice_u16_le(buf, i * 2u64) ?? 0u16)
+    }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let pos: u64 = 0u64
+    while pos < units.len() && starts.len() < MAX_MULTI_SZ_ELEMS {
+        if units[pos] == 0u16 { break }
+        let end = pos
+        while end < units.len() && units[end] != 0u16 { end += 1u64 }
+        starts.push(pos)
+        ends.push(end)
+        pos = sat_add_u64(end, 1u64)
+    }
+    let pv: [u8; 24] = [0u8; 24]
+    put_pv_u16(mut pv, 0u64, VT_VECTOR | VT_LPWSTR)
+    put_pv_u32(mut pv, 8u64, low_u32(starts.len()))
+    if starts.is_empty() { return .Ok(pv) }
+
+    let .Some(arr_bytes) = checked_mul64(starts.len(), 8u64) else { return .Err(E_OUTOFMEMORY) }
+    let arr_zeros: Vec<u8> = Vec.with_capacity(arr_bytes)
+    arr_zeros.resize_u8(arr_bytes, 0u8)
+    let arr = match co_alloc_bytes(mut st, arr_zeros.view_of()) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let ptrs: Vec<u64> = Vec.with_capacity(starts.len())
+    for i in 0u64..starts.len() {
+        let sub = units.view_of()[starts[i]..ends[i]]
+        match co_alloc_wide_z(mut st, sub) {
+            .Ok(p) => {
+                let _ = guest_wr_u64(arr + i * 8u64, p)
+                ptrs.push(p)
+            }
+            .Err(hr) => {
+                for j in 0u64..ptrs.len() { co_free_va(mut st, ptrs[j]) }
+                co_free_va(mut st, arr)
+                return .Err(hr)
+            }
+        }
+    }
+    put_pv_u64(mut pv, 16u64, arr)
+    .Ok(pv)
+}
+
+priv struct SerializedRegVal {
+    pub reg_type: u32
+    pub data: Vec<u8>
+}
+
+priv fn serialize_pv_to_reg(
+    pv: [u8],
+) -> Result<SerializedRegVal, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if pv.len() < 24u64 { return .Err(E_POINTER) }
+    let vt = slice_u16_le(pv, 0u64) ?? 0u16
+
+    if vt == (VT_VECTOR | VT_LPWSTR) {
+        let count = (slice_u32_le(pv, 8u64) ?? 0u32).to_u64()
+        if count > MAX_MULTI_SZ_ELEMS { return .Err(E_INVALIDARG) }
+        let arr = slice_u64_le(pv, 16u64) ?? 0u64
+        let out: Vec<u8> = []
+        if count > 0u64 {
+            if arr == 0u64 { return .Err(E_POINTER) }
+            let pbytes = match read_checked_prop_bytes(arr, count * 8u64) {
+                .Ok(b) => move b
+                .Err(hr) => return .Err(hr)
+            }
+            for i in 0u64..count {
+                let s_addr = slice_u64_le(pbytes.view_of(), i * 8u64) ?? 0u64
+                let units = match guest_read_wide_units(s_addr, MAX_PROP_STR_CHARS) {
+                    .Ok(u) => move u
+                    .Err(code) => return .Err(if code == ERROR_NOACCESS { E_POINTER } else { E_INVALIDARG })
+                }
+                for k in 0u64..units.len() { vec_push_u16_le(mut out, units[k]) }
+                vec_push_u16_le(mut out, 0u16)
+                if out.len() + 2u64 > MAX_REG_VALUE_BYTES { return .Err(E_OUTOFMEMORY) }
+            }
+        }
+        vec_push_u16_le(mut out, 0u16)
+        return .Ok(SerializedRegVal { reg_type: REG_MULTI_SZ, data: move out })
+    }
+
+    if (vt & VT_VECTOR) != 0u16 {
+        let base = vt & 0x0FFFu16
+        if base == VT_LPSTR || base == VT_BLOB { return .Err(HRESULT_UNSUPPORTED_TYPE) }
+        let .Some(elem_sz) = vector_elem_size(base) else { return .Err(HRESULT_UNSUPPORTED_TYPE) }
+        let count = slice_u32_le(pv, 8u64) ?? 0u32
+        let .Some(total) = checked_mul64(count.to_u64(), elem_sz) else { return .Err(E_INVALIDARG) }
+        if total > MAX_REG_VALUE_BYTES - 8u64 { return .Err(E_INVALIDARG) }
+        let ptr = slice_u64_le(pv, 16u64) ?? 0u64
+        let payload = if total == 0u64 {
+            []
+        } else {
+            match read_checked_prop_bytes(ptr, total) {
+                .Ok(b) => move b
+                .Err(hr) => return .Err(hr)
+            }
+        }
+        let out: Vec<u8> = Vec.with_capacity(8u64 + payload.len())
+        vec_push_u16_le(mut out, vt)
+        vec_push_u16_le(mut out, 0u16)
+        vec_push_u32_le(mut out, count)
+        vec_extend_bytes(mut out, payload.view_of())
+        return .Ok(SerializedRegVal { reg_type: REG_BINARY, data: move out })
+    }
+
+    if vt == VT_UI4 {
+        return .Ok(SerializedRegVal { reg_type: REG_DWORD, data: vec_slice_copy(pv, 8u64, 12u64) })
+    }
+    if vt == VT_LPWSTR {
+        let s_addr = slice_u64_le(pv, 8u64) ?? 0u64
+        if s_addr == 0u64 { return .Err(E_POINTER) }
+        let units = match guest_read_wide_units(s_addr, MAX_PROP_STR_CHARS) {
+            .Ok(u) => move u
+            .Err(code) => return .Err(if code == ERROR_NOACCESS { E_POINTER } else { E_INVALIDARG })
+        }
+        let out: Vec<u8> = Vec.with_capacity((units.len() + 1u64) * 2u64)
+        for k in 0u64..units.len() { vec_push_u16_le(mut out, units[k]) }
+        vec_push_u16_le(mut out, 0u16)
+        return .Ok(SerializedRegVal { reg_type: REG_SZ, data: move out })
+    }
+    if vt == VT_BLOB {
+        let cb = (slice_u32_le(pv, 8u64) ?? 0u32).to_u64()
+        if cb > MAX_REG_VALUE_BYTES - 8u64 { return .Err(E_INVALIDARG) }
+        let ptr = slice_u64_le(pv, 16u64) ?? 0u64
+        let payload = if cb == 0u64 {
+            []
+        } else {
+            match read_checked_prop_bytes(ptr, cb) {
+                .Ok(b) => move b
+                .Err(hr) => return .Err(hr)
+            }
+        }
+        let out: Vec<u8> = Vec.with_capacity(8u64 + payload.len())
+        vec_push_u16_le(mut out, VT_BLOB)
+        vec_push_u16_le(mut out, 0u16)
+        vec_push_u32_le(mut out, 1u32)
+        vec_extend_bytes(mut out, payload.view_of())
+        return .Ok(SerializedRegVal { reg_type: REG_BINARY, data: move out })
+    }
+    if vt == VT_CLSID {
+        let ptr = slice_u64_le(pv, 8u64) ?? 0u64
+        let g16 = match read_checked_prop_bytes(ptr, 16u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let out: Vec<u8> = Vec.with_capacity(24u64)
+        vec_push_u16_le(mut out, VT_CLSID)
+        vec_push_u16_le(mut out, 0u16)
+        vec_push_u32_le(mut out, 1u32)
+        vec_extend_bytes(mut out, g16.view_of())
+        return .Ok(SerializedRegVal { reg_type: REG_BINARY, data: move out })
+    }
+    if vt == VT_LPSTR {
+        let s_addr = slice_u64_le(pv, 8u64) ?? 0u64
+        if s_addr == 0u64 { return .Err(E_POINTER) }
+        let .Some(bytes) = guest_read_ansi_bytes(s_addr, MAX_PROP_STR_CHARS) else {
+            return .Err(E_POINTER)
+        }
+        let out: Vec<u8> = Vec.with_capacity(9u64 + bytes.len())
+        vec_push_u16_le(mut out, VT_LPSTR)
+        vec_push_u16_le(mut out, 0u16)
+        vec_push_u32_le(mut out, 1u32)
+        vec_extend_bytes(mut out, bytes.view_of())
+        out.push(0u8)
+        return .Ok(SerializedRegVal { reg_type: REG_BINARY, data: move out })
+    }
+    let .Some(sz) = scalar_vt_size(vt) else { return .Err(HRESULT_UNSUPPORTED_TYPE) }
+    let out: Vec<u8> = Vec.with_capacity(8u64 + sz)
+    vec_push_u16_le(mut out, vt)
+    vec_push_u16_le(mut out, 0u16)
+    vec_push_u32_le(mut out, 1u32)
+    vec_extend_bytes(mut out, pv[8u64..8u64 + sz])
+    .Ok(SerializedRegVal { reg_type: REG_BINARY, data: move out })
+}
+
+// ---------------------------------------------------------------------------
+// Ordinal #4: HKLM-backed `IPropertyStore` (8 slots)
+// ---------------------------------------------------------------------------
+
+pub fn mmdev_create_reg_store_str(
+    mut st: AudioDm2State,
+    subkey: str,
+    sam_desired: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if subkey.is_empty() { return .Err(E_INVALIDARG) }
+    let .Some(id) = alloc_id(mut st) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(base) = alloc_com_object(mut st, KIND_MMDEV_PROPSTORE, id, [IFACE_MMDEV_PROPSTORE]) else {
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.mmdev_stores.insert(id, MmdevRegStoreObj {
+        refs: 1u32
+        subkey: subkey.clone()
+        sam_desired
+        hkey: 0u64
+    })
+    .Ok(base)
+}
+
+pub fn mmdev_ord4_create_reg_prop_store(
+    mut st: AudioDm2State,
+    reg_subkey_va: u64,
+    sam_desired: u32,
+    out_store: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !is_writable(out_store, 8u64) || !guest_write_null_out(out_store) { return E_POINTER }
+    let units = match guest_read_wide_units(reg_subkey_va, MAX_SUBKEY_CHARS) {
+        .Ok(u) => move u
+        .Err(code) => return if code == ERROR_NOACCESS || reg_subkey_va == 0u64 { E_POINTER } else { E_INVALIDARG }
+    }
+    if units.is_empty() { return E_INVALIDARG }
+    let subkey = utf16_to_str_lossy(units.view_of())
+    let base = match mmdev_create_reg_store_str(mut st, subkey, sam_desired) {
+        .Ok(p) => p
+        .Err(hr) => return hr
+    }
+    if !guest_wr_u64(out_store, base) {
+        let _ = invoke_com_slot(mut st, base, 2u32, [])
+        return E_POINTER
+    }
+    S_OK
+}
+
+priv fn reg_store_ensure_key(
+    mut st: AudioDm2State,
+    id: u32,
+) -> Result<u64, i32> needs { AudioDm2Host } {
+    let .Some(s) = st.mmdev_stores.get_view(id) else { return .Err(E_POINTER) }
+    if s.hkey != 0u64 { return .Ok(s.hkey) }
+    let subkey = s.subkey.clone()
+    let sam = s.sam_desired | KEY_WOW64_64KEY
+    let create = (s.sam_desired & KEY_SET_VALUE) != 0u32
+    let res = if create {
+        AudioDm2Host.reg_create_key(HKEY_LOCAL_MACHINE, subkey, sam)
+    } else {
+        AudioDm2Host.reg_open_key(HKEY_LOCAL_MACHINE, subkey, sam)
+    }
+    match res {
+        .Ok { hkey, disposition: _ } => {
+            if st.mmdev_stores.remove(id) is .Some(s2) {
+                s2.hkey = hkey
+                st.mmdev_stores.insert(id, move s2)
+            }
+            .Ok(hkey)
+        }
+        .Err(code) => .Err(hresult_from_win32(code))
+        .Unavailable => .Err(hresult_from_win32(ERROR_NOT_SUPPORTED))
+    }
+}
+
+priv fn reg_store_get_value_impl(
+    mut st: AudioDm2State,
+    id: u32,
+    pkey_va: u64,
+    pv_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !is_writable(pv_out, 24u64) || !guest_zero(pv_out, 24u64) { return E_POINTER }
+    let .Some(key) = read_pkey_guest(pkey_va) else { return E_POINTER }
+    let hkey = match reg_store_ensure_key(mut st, id) {
+        .Ok(h) => h
+        .Err(hr) => return hr
+    }
+    let val_name = format_pkey_str(key.fmtid, key.pid)
+    let (reg_type, data) = match AudioDm2Host.reg_query_value(hkey, val_name, MAX_REG_VALUE_BYTES) {
+        .Ok { reg_type: rt, data: d } => (rt, move d)
+        .Err(code) => return if code == ERROR_ACCESS_DENIED { E_ACCESSDENIED } else { S_OK }
+        .Unavailable => return hresult_from_win32(ERROR_NOT_SUPPORTED)
+    }
+    if data.len() > MAX_REG_VALUE_BYTES { return E_OUTOFMEMORY }
+    let built: Result<[u8; 24], i32> = match reg_type {
+        REG_DWORD => {
+            if data.len() != 4u64 {
+                .Err(HRESULT_DATATYPE_MISMATCH)
+            } else {
+                let pv: [u8; 24] = [0u8; 24]
+                put_pv_u16(mut pv, 0u64, VT_UI4)
+                for i in 0u64..4u64 { pv[8u64 + i] = data[i] }
+                .Ok(pv)
+            }
+        }
+        REG_SZ | REG_EXPAND_SZ => {
+            let n = data.len() / 2u64
+            let units: Vec<u16> = Vec.with_capacity(n)
+            for i in 0u64..n { units.push(slice_u16_le(data.view_of(), i * 2u64) ?? 0u16) }
+            while !units.is_empty() && units[units.len() - 1u64] == 0u16 {
+                let _ = (try units.pop()).is_ok()
+            }
+            if !units.is_empty() && units[0] == 0x40u16 {
+                let src_s = utf16_to_str_lossy(units.view_of())
+                if AudioDm2Host.sh_load_indirect_string(src_s) is .Ok(resolved) {
+                    units = str_to_utf16(resolved)
+                }
+            }
+            match co_alloc_wide_z(mut st, units.view_of()) {
+                .Ok(ptr) => {
+                    let pv: [u8; 24] = [0u8; 24]
+                    put_pv_u16(mut pv, 0u64, VT_LPWSTR)
+                    put_pv_u64(mut pv, 8u64, ptr)
+                    .Ok(pv)
+                }
+                .Err(hr) => .Err(hr)
+            }
+        }
+        REG_MULTI_SZ => decode_reg_multi_sz_to_pv(mut st, data.view_of())
+        REG_BINARY => decode_reg_binary_to_pv(mut st, data.view_of())
+        _ => .Err(HRESULT_DATATYPE_MISMATCH)
+    }
+    let pv = match built {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if !guest_write_bytes(pv_out, pv) {
+        clear_pv_raw(mut st, pv)
+        return E_POINTER
+    }
+    S_OK
+}
+
+pub fn dispatch_mmdev_propstore_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_checked(st, a.rcx, KIND_MMDEV_PROPSTORE) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
+    }
+    match slot {
+        0u32 => {
+            if !is_writable(a.r8, 8u64) || !guest_write_null_out(a.r8) { return hr_to_rax(E_POINTER) }
+            let .Some(iid) = guest_read_guid(a.rdx) else { return hr_to_rax(E_POINTER) }
+            if iid != IID_IUnknown && iid != IID_IPropertyStore { return hr_to_rax(E_NOINTERFACE) }
+            if st.mmdev_stores.remove(e.id) is .Some(s) {
+                s.refs += 1u32
+                st.mmdev_stores.insert(e.id, move s)
+            }
+            if !guest_wr_u64(a.r8, a.rcx) {
+                let _ = dispatch_mmdev_propstore_slot(mut st, 2u32, Win64Args.from_regs(a.rcx, 0u64, 0u64, 0u64, 0u64))
+                return hr_to_rax(E_POINTER)
+            }
+            hr_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(s) = st.mmdev_stores.remove(e.id) else { return 0u64 }
+            s.refs += 1u32
+            let r = s.refs
+            st.mmdev_stores.insert(e.id, move s)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(s) = st.mmdev_stores.remove(e.id) else { return 0u64 }
+            if s.refs <= 1u32 {
+                let h = s.hkey
+                free_com_object(mut st, e.base, 1u32)
+                if h != 0u64 { AudioDm2Host.reg_close_key(h) }
+                return 0u64
+            }
+            s.refs -= 1u32
+            let r = s.refs
+            st.mmdev_stores.insert(e.id, move s)
+            r.to_u64()
+        }
+        3u32 => {
+            if !is_writable(a.rdx, 4u64) || !guest_wr_u32(a.rdx, 0u32) { return hr_to_rax(E_POINTER) }
+            let hkey = match reg_store_ensure_key(mut st, e.id) {
+                .Ok(h) => h
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let count: u32 = 0u32
+            while count < MAX_ENUM_PROPS {
+                match AudioDm2Host.reg_enum_value_name(hkey, count) {
+                    .Ok(_) => { count += 1u32 }
+                    _ => { break }
+                }
+            }
+            if !guest_wr_u32(a.rdx, count) { return hr_to_rax(E_POINTER) }
+            hr_to_rax(S_OK)
+        }
+        4u32 => {
+            if !is_writable(a.r8, 20u64) { return hr_to_rax(E_POINTER) }
+            let hkey = match reg_store_ensure_key(mut st, e.id) {
+                .Ok(h) => h
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let name = match AudioDm2Host.reg_enum_value_name(hkey, a.u32_arg(1u64)) {
+                .Ok(n) => move n
+                _ => return hr_to_rax(E_INVALIDARG)
+            }
+            let raw: [u8] = name
+            let comma: i64 = -1i64
+            for i in 0u64..raw.len() {
+                if raw[i] == ',' { comma = u64_to_i64(i) }
+            }
+            let guid_part = if comma >= 0i64 { name[0u64..i64_to_u64(comma)].clone() } else { name.clone() }
+            let pid_part = if comma >= 0i64 { name[i64_to_u64(comma) + 1u64..raw.len()].clone() } else { "" }
+            let .Some(fmtid) = parse_guid_str(guid_part) else { return hr_to_rax(E_INVALIDARG) }
+            let pid = parse_decimal_u32_w(str_to_utf16(pid_part).view_of())
+            if !write_pkey_guest(a.r8, PKeyVal { fmtid, pid }) { return hr_to_rax(E_POINTER) }
+            hr_to_rax(S_OK)
+        }
+        5u32 => hr_to_rax(reg_store_get_value_impl(mut st, e.id, a.rdx, a.r8))
+        6u32 => {
+            let .Some(key) = read_pkey_guest(a.rdx) else { return hr_to_rax(E_POINTER) }
+            let .Some(pv_vec) = guest_read_vec(a.r8, 24u64) else { return hr_to_rax(E_POINTER) }
+            let hkey = match reg_store_ensure_key(mut st, e.id) {
+                .Ok(h) => h
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let can_write = if st.mmdev_stores.get_view(e.id) is .Some(s) { (s.sam_desired & KEY_SET_VALUE) != 0u32 } else { false }
+            if !can_write { return hr_to_rax(E_ACCESSDENIED) }
+            let val_name = format_pkey_str(key.fmtid, key.pid)
+            let vt = slice_u16_le(pv_vec.view_of(), 0u64) ?? 0u16
+            if vt == VT_EMPTY {
+                let rc = AudioDm2Host.reg_delete_value(hkey, val_name)
+                if rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND { return hr_to_rax(S_OK) }
+                return hr_to_rax(hresult_from_win32(rc))
+            }
+            let ser = match serialize_pv_to_reg(pv_vec.view_of()) {
+                .Ok(v) => move v
+                .Err(hr) => return hr_to_rax(hr)
+            }
+            let rc = AudioDm2Host.reg_set_value(hkey, val_name, ser.reg_type, ser.data.view_of())
+            hr_to_rax(hresult_from_win32(rc))
+        }
+        7u32 => hr_to_rax(S_OK)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ordinals #5, #7, #8, #9
+// ---------------------------------------------------------------------------
+
+pub fn mmdev_ord5_get_enumerator(
+    mut st: AudioDm2State,
+    out_enum: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !is_writable(out_enum, 8u64) || !guest_write_null_out(out_enum) { return E_POINTER }
+    match AudioDm2Host.mmdevapi_create_enumerator(IID_IMMDeviceEnumerator) {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 { return hr }
+            if !guest_wr_u64(out_enum, ptr) {
+                safe_com_release(mut st, ptr)
+                return E_POINTER
+            }
+            S_OK
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+pub fn mmdev_ord7_get_endpoint_type(
+    device_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !is_readable(device_id_va, 4u64) { return std.u32.MAX }
+    let .Some(c0) = guest_rd_u16(device_id_va) else { return std.u32.MAX }
+    let .Some(c1) = guest_rd_u16(device_id_va + 2u64) else { return std.u32.MAX }
+    if c0 == 0u16 || c1 == 0u16 { return std.u32.MAX }
+    wrapping_sub_u32(c1.to_u32(), 0x30u32)
+}
+
+pub fn mmdev_ord9_get_endpoint_instance_id(
+    device_id_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Ok(units) = guest_read_wide_units(device_id_va, MAX_ENDPOINT_ID_CHARS) else { return 0u32 }
+    if units.len() < 8u64 { return 0u32 }
+    let tag = wrapping_sub_u32(units[1].to_u32(), 0x30u32)
+    if tag != 0u32 && tag != 3u32 { return 0u32 }
+    parse_hex_u32_w(units.view_of()[7u64..units.len()])
+}
+
+pub fn mmdev_ord8_get_endpoint_guid(
+    mut st: AudioDm2State,
+    device_id_va: u64,
+    out_guid: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !is_writable(out_guid, 16u64) { return E_POINTER }
+    let units = match guest_read_wide_units(device_id_va, MAX_ENDPOINT_ID_CHARS) {
+        .Ok(u) => move u
+        .Err(code) => return if code == ERROR_NOACCESS || device_id_va == 0u64 { E_POINTER } else { E_INVALIDARG }
+    }
+    let enum_va: u64 = match AudioDm2Host.mmdevapi_create_enumerator(IID_IMMDeviceEnumerator) {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 { return hr }
+            if ptr == 0u64 { return E_FAIL }
+            ptr
+        }
+        .Unavailable => return E_NOTIMPL
+    }
+    let id_bytes = (units.len() + 1u64) * 2u64
+    let scratch = heap_alloc_zero(mut st, 64u64 + id_bytes)
+    if scratch == 0u64 {
+        safe_com_release(mut st, enum_va)
+        return E_OUTOFMEMORY
+    }
+    let dev_out = scratch
+    let store_out = scratch + 8u64
+    let pkey_va = scratch + 16u64
+    let pv_va = scratch + 40u64
+    let id_va = scratch + 64u64
+    for i in 0u64..units.len() { let _ = guest_wr_u16(id_va + i * 2u64, units[i]) }
+    let _ = guest_wr_u16(id_va + units.len() * 2u64, 0u16)
+    let _ = write_pkey_guest(pkey_va, PKeyVal { fmtid: PKEY_AUDIO_ENDPOINT_GUID_FMTID, pid: PKEY_AUDIO_ENDPOINT_GUID_PID })
+
+    let dev_va: u64 = 0u64
+    let store_va: u64 = 0u64
+    let res = low_u32(invoke_com_slot(mut st, enum_va, 5u32, [id_va, dev_out])).cast_signed()
+    if res >= 0i32 {
+        dev_va = guest_rd_u64(dev_out) ?? 0u64
+        if dev_va == 0u64 {
+            res = E_NOTFOUND
+        } else {
+            res = low_u32(invoke_com_slot(mut st, dev_va, 4u32, [0u64, store_out])).cast_signed()
+        }
+    }
+    if res >= 0i32 {
+        store_va = guest_rd_u64(store_out) ?? 0u64
+        if store_va == 0u64 {
+            res = E_NOTFOUND
+        } else {
+            res = low_u32(invoke_com_slot(mut st, store_va, 5u32, [pkey_va, pv_va])).cast_signed()
+        }
+    }
+    if res >= 0i32 {
+        let vt = guest_rd_u16(pv_va) ?? 0u16
+        let pwsz = guest_rd_u64(pv_va + 8u64) ?? 0u64
+        if vt != VT_LPWSTR || pwsz == 0u64 {
+            res = E_NOTFOUND
+        } else {
+            match guest_read_wide_units(pwsz, 128u64) {
+                .Ok(gu) => {
+                    let gs = utf16_to_str_lossy(gu.view_of())
+                    match parse_guid_str(gs) {
+                        .Some(g) => {
+                            res = if guest_write_guid(out_guid, g) { S_OK } else { E_POINTER }
+                        }
+                        .None => { res = E_INVALIDARG }
+                    }
+                }
+                .Err(_) => { res = E_INVALIDARG }
+            }
+        }
+    }
+    match AudioDm2Host.prop_variant_clear(pv_va) {
+        .Handled(_) => {}
+        .Unavailable => {
+            if guest_read_vec(pv_va, 24u64) is .Some(pv_raw) {
+                clear_pv_raw(mut st, pv_raw.view_of())
+            }
+        }
+    }
+    safe_com_release(mut st, store_va)
+    safe_com_release(mut st, dev_va)
+    safe_com_release(mut st, enum_va)
+    heap_free_va(mut st, scratch)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Ordinals #10, #11, #12, #2, #15, #16: Notification bus & teardown
+// ---------------------------------------------------------------------------
+
+priv fn validate_notify_client(
+    cb_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if cb_va == 0u64 { return .Err(E_POINTER) }
+    if validate_external_com_method(cb_va, 1u32).is_err() { return .Err(E_POINTER) }
+    if validate_external_com_method(cb_va, 2u32).is_err() { return .Err(E_POINTER) }
+    validate_external_com_method(cb_va, 3u32)
+}
+
+priv fn active_notify_count(st: AudioDm2State) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..st.mmdev_notify_bus.len() {
+        if st.mmdev_notify_bus[i].active { n += 1u64 }
+    }
+    n
+}
+
+priv fn release_unpinned_notify(
+    mut st: AudioDm2State,
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let to_rel: Vec<u64> = []
+    let kept: Vec<MmdevNotifyClient> = []
+    for i in 0u64..st.mmdev_notify_bus.len() {
+        let c = st.mmdev_notify_bus[i]
+        if !c.active && c.pins == 0u32 {
+            to_rel.push(c.ptr)
+        } else {
+            kept.push(c)
+        }
+    }
+    st.mmdev_notify_bus = move kept
+    for i in 0u64..to_rel.len() {
+        if validate_external_com_method(to_rel[i], 2u32) is .Ok(rel_fn) {
+            let _ = AudioDm2Host.call_guest(rel_fn, [to_rel[i]])
+        }
+    }
+}
+
+pub fn mmdev_ord10_register_notify(
+    mut st: AudioDm2State,
+    event_mask: u32,
+    cb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if cb_va == 0u64 { return E_POINTER }
+    let .Ok(add_fn) = validate_external_com_method(cb_va, 1u32) else { return E_POINTER }
+    let .Ok(rel_fn) = validate_external_com_method(cb_va, 2u32) else { return E_POINTER }
+    if validate_external_com_method(cb_va, 3u32).is_err() { return E_POINTER }
+    if active_notify_count(st) >= MAX_NOTIFY_CLIENTS { return E_OUTOFMEMORY }
+    let _ = AudioDm2Host.call_guest(add_fn, [cb_va])
+    if active_notify_count(st) >= MAX_NOTIFY_CLIENTS {
+        let _ = AudioDm2Host.call_guest(rel_fn, [cb_va])
+        return E_OUTOFMEMORY
+    }
+    let .Some(nid) = alloc_id(mut st) else {
+        let _ = AudioDm2Host.call_guest(rel_fn, [cb_va])
+        return E_OUTOFMEMORY
+    }
+    st.mmdev_notify_bus.push(MmdevNotifyClient { id: nid, ptr: cb_va, mask: event_mask, active: true, pins: 0u32 })
+    S_OK
+}
+
+pub fn mmdev_ord11_unregister_notify(
+    mut st: AudioDm2State,
+    cb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if cb_va == 0u64 { return E_POINTER }
+    let found = for c in mut st.mmdev_notify_bus {
+        if c.active && c.ptr == cb_va {
+            c.active = false
+            break true
+        }
+    } else { false }
+    if !found { return E_NOTFOUND }
+    release_unpinned_notify(mut st)
+    S_OK
+}
+
+pub fn mmdev_send_notify_bytes(
+    mut st: AudioDm2State,
+    packet: [u8],
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let cb_size = packet.len()
+    if cb_size < MIN_NOTIFY_PACKET_BYTES || cb_size > MAX_NOTIFY_PACKET_BYTES { return E_INVALIDARG }
+    let pkt_mask = slice_u32_le(packet, 4u64) ?? 0u32
+    let target_ids: Vec<u32> = []
+    let target_ptrs: Vec<u64> = []
+    for i in 0u64..st.mmdev_notify_bus.len() {
+        let c = st.mmdev_notify_bus[i]
+        if c.active && (c.mask & pkt_mask) != 0u32 {
+            target_ids.push(c.id)
+            target_ptrs.push(c.ptr)
+        }
+    }
+    if target_ids.is_empty() { return S_OK }
+    if st.mmdev_notify_depth >= MAX_DISPATCH_DEPTH { return S_OK }
+
+    let staged = heap_alloc_zero(mut st, cb_size)
+    if staged == 0u64 { return E_OUTOFMEMORY }
+    if !guest_write_bytes(staged, packet) {
+        heap_free_va(mut st, staged)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(staged + 8u64, AudioDm2Host.current_pid().to_u64())
+    let _ = guest_wr_u64(staged + 16u64, flags.to_u64())
+
+    // Pin snapshot entries across callbacks so Release is deferred until after dispatch.
+    for t in 0u64..target_ids.len() {
+        let tid = target_ids[t]
+        for i in 0u64..st.mmdev_notify_bus.len() {
+            let c = st.mmdev_notify_bus[i]
+            if c.id == tid {
+                st.mmdev_notify_bus[i] = MmdevNotifyClient { id: c.id, ptr: c.ptr, mask: c.mask, active: c.active, pins: c.pins + 1u32 }
+                break
+            }
+        }
+    }
+    st.mmdev_notify_depth += 1u32
+    for t in 0u64..target_ptrs.len() {
+        let obj = target_ptrs[t]
+        if validate_notify_client(obj) is .Ok(nfn) {
+            let _ = AudioDm2Host.call_guest(nfn, [obj, staged])
+        }
+    }
+    st.mmdev_notify_depth -= 1u32
+    heap_free_va(mut st, staged)
+
+    for t in 0u64..target_ids.len() {
+        let tid = target_ids[t]
+        for i in 0u64..st.mmdev_notify_bus.len() {
+            let c = st.mmdev_notify_bus[i]
+            if c.id == tid {
+                let np = if c.pins > 0u32 { c.pins - 1u32 } else { 0u32 }
+                st.mmdev_notify_bus[i] = MmdevNotifyClient { id: c.id, ptr: c.ptr, mask: c.mask, active: c.active, pins: np }
+                break
+            }
+        }
+    }
+    release_unpinned_notify(mut st)
+    S_OK
+}
+
+pub fn mmdev_ord12_send_notify(
+    mut st: AudioDm2State,
+    packet_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if !is_readable(packet_va, 4u64) { return E_POINTER }
+    let cb_size = (guest_rd_u32(packet_va) ?? 0u32).to_u64()
+    if cb_size < MIN_NOTIFY_PACKET_BYTES || cb_size > MAX_NOTIFY_PACKET_BYTES { return E_INVALIDARG }
+    let bytes = match read_checked_prop_bytes(packet_va, cb_size) {
+        .Ok(b) => move b
+        .Err(hr) => return hr
+    }
+    mmdev_send_notify_bytes(mut st, bytes.view_of(), flags)
+}
+
+pub fn mmdev_ord15_purge_devices() -> i32 needs { AudioDm2Host } {
+    AudioDm2Host.mmdevapi_purge_device_cache()
+    S_OK
+}
+
+pub fn mmdev_ord2_teardown(
+    mut st: AudioDm2State,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    AudioDm2Host.mmdevapi_purge_device_cache()
+    mmdev_clear_audioses_cache(mut st)
+    for c in mut st.mmdev_notify_bus {
+        c.active = false
+    }
+    release_unpinned_notify(mut st)
+    S_OK
+}
+
+pub fn mmdev_ord16_dll_can_unload_now(st: AudioDm2State) -> i32 needs { AudioDm2Host } {
+    let locked = AudioDm2Host.mmdevapi_server_lock_count() != 0u32
+        || !st.mmdev_stores.is_empty()
+        || !st.mmdev_producers.is_empty()
+        || !st.mmdev_devices.is_empty()
+        || active_notify_count(st) != 0u64
+    if locked { S_FALSE } else { S_OK }
+}

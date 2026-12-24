@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from Wine 11.23 dlls/dmsynth/ (LGPL-2.1-or-later)
+// Ported from Wine 11.23 dlls/dmusic32/ (LGPL-2.1-or-later)
+// Derived from crates/win32-rt/src/misc/dmsynth.rs and crates/win32-rt/src/misc/dmusic32.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `dmsynth.dll` (`IDirectMusicSynth8` 25 slots, `IDirectMusicSynthSink` 11
+/// slots) and `dmusic32.dll` (`CreateCDirectMusicEmulatePort@1`,
+/// `CreateDMusicPort`, `EnumLegacyDevices@2`).
+namespace win32_t3_audio_dm_2
+
+pub struct DmSynthObj {
+    pub refs: u32
+    pub open: bool
+    pub active: bool
+    pub sample_rate: u32
+    pub channels: u32
+    pub voices: u32
+    pub channel_groups: u32
+    pub effects: u32
+    pub master_clock: u64
+    pub synth_sink: u64
+    pub next_dl_id: u32
+    pub downloads: Map<u64, u64>
+    pub priorities: Map<u64, u32>
+    pub active_voices: Map<u32, i64>
+}
+
+@derive(Copy)
+pub struct DmSynthSinkObj {
+    pub refs: u32
+    pub synth: u64
+    pub master_clock: u64
+    pub latency_clock: u64
+    pub dsound: u64
+    pub dsbuffer: u64
+    pub active: bool
+    pub sample_rate: u32
+}
+
+priv fn prio_key(group: u32, ch: u32) -> u64 {
+    (group.to_u64() << 32u32) | ch.to_u64()
+}
+
+pub fn read_port_params8(
+    va: u64,
+) -> Option<HostDmusPortParams> needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if va == 0u64 || !is_readable(va, 4u64) { return .None }
+    let sz = (guest_rd_u32(va) ?? 0u32).to_u64()
+    if sz < 8u64 { return .None }
+    let copy_len = std.num.min(sz, DMUS_PORT_PARAMS8_SIZE)
+    let .Some(raw) = guest_read_vec(va, copy_len) else { return .None }
+    let buf: Vec<u8> = Vec.with_capacity(DMUS_PORT_PARAMS8_SIZE)
+    buf.resize_u8(DMUS_PORT_PARAMS8_SIZE, 0u8)
+    for i in 0u64..copy_len { buf[i] = raw[i] }
+    let v = buf.view_of()
+    .Some(HostDmusPortParams {
+        dw_size: low_u32(copy_len)
+        dw_valid_params: slice_u32_le(v, 4u64) ?? 0u32
+        dw_voices: slice_u32_le(v, 8u64) ?? 0u32
+        dw_channel_groups: slice_u32_le(v, 12u64) ?? 0u32
+        dw_audio_channels: slice_u32_le(v, 16u64) ?? 0u32
+        dw_sample_rate: slice_u32_le(v, 20u64) ?? 0u32
+        dw_effect_flags: slice_u32_le(v, 24u64) ?? 0u32
+        f_share: slice_i32_le(v, 28u64) ?? 0i32
+        dw_features: slice_u32_le(v, 32u64) ?? 0u32
+    })
+}
+
+priv fn write_port_params8(
+    va: u64,
+    copy_len: u64,
+    p: HostDmusPortParams,
+) needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let buf: Vec<u8> = Vec.with_capacity(DMUS_PORT_PARAMS8_SIZE)
+    buf.resize_u8(DMUS_PORT_PARAMS8_SIZE, 0u8)
+    vec_put_u32_le(mut buf, 0u64, p.dw_size)
+    vec_put_u32_le(mut buf, 4u64, p.dw_valid_params)
+    vec_put_u32_le(mut buf, 8u64, p.dw_voices)
+    vec_put_u32_le(mut buf, 12u64, p.dw_channel_groups)
+    vec_put_u32_le(mut buf, 16u64, p.dw_audio_channels)
+    vec_put_u32_le(mut buf, 20u64, p.dw_sample_rate)
+    vec_put_u32_le(mut buf, 24u64, p.dw_effect_flags)
+    vec_put_u32_le(mut buf, 28u64, p.f_share.cast_unsigned())
+    vec_put_u32_le(mut buf, 32u64, p.dw_features)
+    let _ = guest_write_bytes(va, buf.view_of()[0u64..std.num.min(copy_len, DMUS_PORT_PARAMS8_SIZE)])
+}
+
+pub fn create_dmsynth_instance(
+    mut st: AudioDm2State,
+    clsid: port_bytes.Guid,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if ppv_va == 0u64 || !guest_write_null_out(ppv_va) { return E_POINTER }
+    let .Some(iid) = guest_read_guid(riid_va) else { return E_POINTER }
+    if clsid == CLSID_DirectMusicSynth {
+        if iid != IID_IUnknown && iid != IID_IDirectMusicSynth && iid != IID_IDirectMusicSynth8 {
+            return E_NOINTERFACE
+        }
+        let .Some(id) = alloc_id(mut st) else { return E_OUTOFMEMORY }
+        let .Some(base) = alloc_com_object(mut st, KIND_DM_SYNTH, id, [IFACE_DM_SYNTH]) else { return E_OUTOFMEMORY }
+        st.dm_synths.insert(id, DmSynthObj {
+            refs: 1u32
+            open: false
+            active: false
+            sample_rate: 44100u32
+            channels: 2u32
+            voices: 64u32
+            channel_groups: 1u32
+            effects: 0u32
+            master_clock: 0u64
+            synth_sink: 0u64
+            next_dl_id: 1u32
+            downloads: Map.new()
+            priorities: Map.new()
+            active_voices: Map.new()
+        })
+        let _ = guest_wr_u64(ppv_va, base)
+        S_OK
+    } else if clsid == CLSID_DirectMusicSynthSink {
+        if iid != IID_IUnknown && iid != IID_IDirectMusicSynthSink { return E_NOINTERFACE }
+        let lclk = create_dm_refclock(mut st)
+        if lclk == 0u64 { return E_OUTOFMEMORY }
+        let .Some(id) = alloc_id(mut st) else { safe_com_release(mut st, lclk); return E_OUTOFMEMORY }
+        let .Some(base) = alloc_com_object(mut st, KIND_DM_SYNTH_SINK, id, [IFACE_DM_SYNTH_SINK]) else {
+            safe_com_release(mut st, lclk)
+            return E_OUTOFMEMORY
+        }
+        st.dm_sinks.insert(id, DmSynthSinkObj {
+            refs: 1u32
+            synth: 0u64
+            master_clock: 0u64
+            latency_clock: lclk
+            dsound: 0u64
+            dsbuffer: 0u64
+            active: false
+            sample_rate: 44100u32
+        })
+        let _ = guest_wr_u64(ppv_va, base)
+        S_OK
+    } else {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
+pub fn dmsynth_dll_get_class_object(
+    mut st: AudioDm2State,
+    rclsid: u64,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    dmus_get_class_object(mut st, rclsid, riid, ppv, DM_DOMAIN_DMSYNTH)
+}
+
+pub fn dispatch_dm_synth_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_SYNTH) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    if slot == 11u32 {
+        // SetMasterClock
+        if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+        safe_com_addref(mut st, a.rdx)
+        let .Some(o) = st.dm_synths.remove(e.id) else { safe_com_release(mut st, a.rdx); return hr_to_rax(E_INVALIDARG) }
+        let old = o.master_clock
+        o.master_clock = a.rdx
+        st.dm_synths.insert(e.id, move o)
+        safe_com_release(mut st, old)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 12u32 {
+        // GetLatencyClock
+        if a.rdx == 0u64 || !guest_write_null_out(a.rdx) { return hr_to_rax(E_POINTER) }
+        let clk = if st.dm_synths.get_view(e.id) is .Some(o) { o.master_clock } else { 0u64 }
+        if clk != 0u64 {
+            safe_com_addref(mut st, clk)
+            let _ = guest_wr_u64(a.rdx, clk)
+        } else {
+            let nc = create_dm_refclock(mut st)
+            if nc == 0u64 { return hr_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.rdx, nc)
+        }
+        return hr_to_rax(S_OK)
+    }
+    if slot == 14u32 {
+        // SetSynthSink
+        safe_com_addref(mut st, a.rdx)
+        let .Some(o) = st.dm_synths.remove(e.id) else { safe_com_release(mut st, a.rdx); return hr_to_rax(E_INVALIDARG) }
+        if o.active {
+            st.dm_synths.insert(e.id, move o)
+            safe_com_release(mut st, a.rdx)
+            return hr_to_rax(DMUS_E_SYNTHACTIVE)
+        }
+        let old = o.synth_sink
+        o.synth_sink = a.rdx
+        st.dm_synths.insert(e.id, move o)
+        safe_com_release(mut st, old)
+        return hr_to_rax(S_OK)
+    }
+    let .Some(o) = st.dm_synths.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+    let ret: u64 = match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !guest_write_null_out(a.r8) {
+                hr_to_rax(E_POINTER)
+            } else if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_IDirectMusicSynth || iid == IID_IDirectMusicSynth8 {
+                    o.refs += 1u32
+                    let _ = guest_wr_u64(a.r8, a.rcx)
+                    hr_to_rax(S_OK)
+                } else { hr_to_rax(E_NOINTERFACE) }
+            } else { hr_to_rax(E_POINTER) }
+        }
+        1u32 => { o.refs += 1u32; o.refs.to_u64() }
+        2u32 => {
+            if o.refs <= 1u32 {
+                let mc = o.master_clock
+                let sk = o.synth_sink
+                free_com_object(mut st, e.base, 1u32)
+                safe_com_release(mut st, mc)
+                safe_com_release(mut st, sk)
+                return 0u64
+            }
+            o.refs -= 1u32; o.refs.to_u64()
+        }
+        3u32 => {
+            // Open
+            if o.open {
+                hr_to_rax(DMUS_E_ALREADYOPEN)
+            } else {
+                if a.rdx != 0u64 && read_port_params8(a.rdx) is .Some(p) {
+                    let vp = p.dw_valid_params
+                    if (vp & 0x01u32) != 0u32 && p.dw_voices > 0u32 { o.voices = std.num.min(p.dw_voices, 1000u32) }
+                    if (vp & 0x02u32) != 0u32 && p.dw_channel_groups > 0u32 { o.channel_groups = std.num.min(p.dw_channel_groups, 1000u32) }
+                    if (vp & 0x04u32) != 0u32 && (p.dw_audio_channels == 1u32 || p.dw_audio_channels == 2u32) { o.channels = p.dw_audio_channels }
+                    if (vp & 0x08u32) != 0u32 && p.dw_sample_rate >= 8000u32 { o.sample_rate = std.num.min(p.dw_sample_rate, 96000u32) }
+                    if (vp & 0x10u32) != 0u32 { o.effects = p.dw_effect_flags }
+                    let orig_sz = (guest_rd_u32(a.rdx) ?? 0u32).to_u64()
+                    let out_p = HostDmusPortParams {
+                        dw_size: orig_sz.to_u32()
+                        dw_valid_params: p.dw_valid_params
+                        dw_voices: o.voices
+                        dw_channel_groups: o.channel_groups
+                        dw_audio_channels: o.channels
+                        dw_sample_rate: o.sample_rate
+                        dw_effect_flags: o.effects
+                        f_share: p.f_share
+                        dw_features: p.dw_features
+                    }
+                    write_port_params8(a.rdx, orig_sz, out_p)
+                }
+                o.open = true
+                hr_to_rax(S_OK)
+            }
+        }
+        4u32 => {
+            if !o.open { hr_to_rax(DMUS_E_ALREADYCLOSED) }
+            else { o.open = false; o.active = false; o.active_voices = Map.new(); hr_to_rax(S_OK) }
+        }
+        5u32 => {
+            let g = a.u32_arg(1u64)
+            if g == 0u32 || g > 1000u32 { hr_to_rax(E_INVALIDARG) }
+            else { o.channel_groups = g; hr_to_rax(S_OK) }
+        }
+        6u32 => {
+            if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { hr_to_rax(E_POINTER) }
+            else if !o.open { hr_to_rax(DMUS_E_SYNTHNOTCONFIGURED) }
+            else {
+                let dl = o.next_dl_id.to_u64()
+                o.next_dl_id = wrapping_add_u32(o.next_dl_id, 1u32)
+                if o.next_dl_id == 0u32 { o.next_dl_id = 1u32 }
+                o.downloads.insert(dl, a.r8)
+                let _ = guest_wr_u64(a.rdx, dl)
+                let _ = guest_wr_i32(a.r9, 1i32)
+                hr_to_rax(S_OK)
+            }
+        }
+        7u32 => {
+            match o.downloads.remove(a.rdx) {
+                .Some(_) => hr_to_rax(S_OK)
+                .None => hr_to_rax(DMUS_E_INVALID_DOWNLOADID)
+            }
+        }
+        8u32 => {
+            if a.r8 == 0u64 { hr_to_rax(E_POINTER) }
+            else if !o.active { hr_to_rax(DMUS_E_SYNTHINACTIVE) }
+            else { hr_to_rax(S_OK) }
+        }
+        9u32 => {
+            // GetRunningStats
+            if a.rdx == 0u64 { hr_to_rax(E_POINTER) }
+            else {
+                let sz = (guest_rd_u32(a.rdx) ?? 0u32).to_u64()
+                if sz < 32u64 { hr_to_rax(E_INVALIDARG) }
+                else {
+                    let buf: Vec<u8> = Vec.with_capacity(DMUS_SYNTH_STATS8_SIZE)
+                    buf.resize_u8(DMUS_SYNTH_STATS8_SIZE, 0u8)
+                    vec_put_u32_le(mut buf, 0u64, low_u32(sz))
+                    vec_put_u32_le(mut buf, 4u64, 0x3Fu32)
+                    vec_put_u32_le(mut buf, 8u64, low_u32(o.active_voices.len()))
+                    vec_put_u32_le(mut buf, 24u64, 32u32 * 1024u32 * 1024u32)
+                    vec_put_u32_le(mut buf, 32u64, low_u32(o.downloads.len() * 4096u64))
+                    let _ = guest_write_bytes(a.rdx, buf.view_of()[0u64..std.num.min(sz, DMUS_SYNTH_STATS8_SIZE)])
+                    hr_to_rax(S_OK)
+                }
+            }
+        }
+        10u32 => {
+            // GetPortCaps
+            if a.rdx == 0u64 { hr_to_rax(E_POINTER) }
+            else if (guest_rd_u32(a.rdx) ?? 0u32).to_u64() < DMUS_PORT_CAPS_SIZE { hr_to_rax(E_INVALIDARG) }
+            else {
+                let buf: Vec<u8> = Vec.with_capacity(DMUS_PORT_CAPS_SIZE)
+                buf.resize_u8(DMUS_PORT_CAPS_SIZE, 0u8)
+                vec_put_u32_le(mut buf, 0x00u64, low_u32(DMUS_PORT_CAPS_SIZE))
+                let flags = DMUS_PC_DLS | DMUS_PC_SOFTWARESYNTH | DMUS_PC_DIRECTSOUND
+                    | DMUS_PC_DLS2 | DMUS_PC_AUDIOPATH | DMUS_PC_WAVE
+                    | DMUS_PC_GMINHARDWARE | DMUS_PC_SHAREABLE
+                vec_put_u32_le(mut buf, 0x04u64, flags)
+                let gb = CLSID_DirectMusicSynth.to_le_bytes()
+                for i in 0u64..16u64 { buf[0x08u64 + i] = gb[i] }
+                vec_put_u32_le(mut buf, 0x18u64, DMUS_PORT_CLASS_OUTPUT)
+                vec_put_u32_le(mut buf, 0x1Cu64, DMUS_PORT_USER_MODE_SYNTH)
+                vec_put_u32_le(mut buf, 0x20u64, 32u32 * 1024u32 * 1024u32)
+                vec_put_u32_le(mut buf, 0x24u64, 1000u32)
+                vec_put_u32_le(mut buf, 0x28u64, 1000u32)
+                vec_put_u32_le(mut buf, 0x2Cu64, 2u32)
+                vec_put_u32_le(mut buf, 0x30u64, 0x01u32)
+                vec_write_wide_fixed(mut buf, 0x34u64, DMUS_MAX_DESCRIPTION, "Microsoft Synthesizer")
+                let _ = guest_write_bytes(a.rdx, buf.view_of())
+                hr_to_rax(S_OK)
+            }
+        }
+        13u32 => {
+            let en = a.i32_arg(1u64) != 0i32
+            if en {
+                if !o.open { hr_to_rax(DMUS_E_SYNTHNOTCONFIGURED) }
+                else if o.synth_sink == 0u64 { hr_to_rax(DMUS_E_NOSYNTHSINK) }
+                else if o.active { hr_to_rax(S_FALSE) }
+                else { o.active = true; hr_to_rax(S_OK) }
+            } else if !o.active { hr_to_rax(S_FALSE) }
+            else { o.active = false; hr_to_rax(S_OK) }
+        }
+        15u32 => {
+            // Render
+            if a.rdx == 0u64 { hr_to_rax(E_POINTER) }
+            else if !o.open { hr_to_rax(DMUS_E_SYNTHNOTCONFIGURED) }
+            else {
+                let ch = std.num.max(o.channels, 1u32).to_u64()
+                let blen = sat_mul_u64(sat_mul_u64(a.u32_arg(2u64).to_u64(), ch), 2u64)
+                if blen > 0u64 && (!is_writable(a.rdx, blen) || !guest_zero(a.rdx, blen)) {
+                    hr_to_rax(E_POINTER)
+                } else { hr_to_rax(S_OK) }
+            }
+        }
+        16u32 => {
+            o.priorities.insert(prio_key(a.u32_arg(1u64), a.u32_arg(2u64)), a.u32_arg(3u64))
+            hr_to_rax(S_OK)
+        }
+        17u32 => {
+            if a.r9 == 0u64 { hr_to_rax(E_POINTER) }
+            else {
+                let p = o.priorities.lookup(prio_key(a.u32_arg(1u64), a.u32_arg(2u64))) ?? 0x8000_0000u32
+                let _ = guest_wr_u32(a.r9, p)
+                hr_to_rax(S_OK)
+            }
+        }
+        18u32 => {
+            // GetFormat
+            if a.r8 == 0u64 { hr_to_rax(E_POINTER) }
+            else if !o.open { hr_to_rax(DMUS_E_SYNTHNOTCONFIGURED) }
+            else if a.rdx == 0u64 {
+                let _ = guest_wr_u32(a.r8, 18u32)
+                hr_to_rax(S_OK)
+            } else {
+                let avail = guest_rd_u32(a.r8) ?? 0u32
+                if avail < 18u32 {
+                    let _ = guest_wr_u32(a.r8, 18u32)
+                    hr_to_rax(E_INVALIDARG)
+                } else {
+                    let ba = (o.channels * 2u32).to_u16()
+                    let _ = guest_wr_u16(a.rdx, 1u16)
+                    let _ = guest_wr_u16(a.rdx + 2u64, o.channels.to_u16())
+                    let _ = guest_wr_u32(a.rdx + 4u64, o.sample_rate)
+                    let _ = guest_wr_u32(a.rdx + 8u64, o.sample_rate * ba.to_u32())
+                    let _ = guest_wr_u16(a.rdx + 12u64, ba)
+                    let _ = guest_wr_u16(a.rdx + 14u64, 16u16)
+                    let _ = guest_wr_u16(a.rdx + 16u64, 0u16)
+                    let _ = guest_wr_u32(a.r8, 18u32)
+                    hr_to_rax(S_OK)
+                }
+            }
+        }
+        19u32 => {
+            if a.rdx == 0u64 { hr_to_rax(E_POINTER) }
+            else { let _ = guest_wr_u32(a.rdx, 2u32); hr_to_rax(S_OK) }
+        }
+        20u32 => {
+            // PlayVoice(rt, dwVoiceId, group, ch, dlId, pitch, vol, stStart, ...)
+            o.active_voices.insert(a.u32_arg(2u64), a.i64_arg(8u64))
+            hr_to_rax(S_OK)
+        }
+        21u32 => {
+            let _ = o.active_voices.remove(a.u32_arg(2u64))
+            hr_to_rax(S_OK)
+        }
+        22u32 => {
+            // GetVoiceState(dwVoice*, cbVoice, dwVoiceState*)
+            if a.rdx == 0u64 || a.r9 == 0u64 { hr_to_rax(E_POINTER) }
+            else {
+                let n = a.u32_arg(2u64).to_u64()
+                for i in 0u64..n {
+                    let vid = guest_rd_u32(a.rdx + i * 4u64) ?? 0u32
+                    let entry = a.r9 + i * 16u64
+                    let _ = guest_zero(entry, 16u64)
+                    if o.active_voices.lookup(vid) is .Some(pos) {
+                        let _ = guest_wr_i32(entry, 1i32)
+                        let _ = guest_wr_i64(entry + 8u64, pos)
+                    }
+                }
+                hr_to_rax(S_OK)
+            }
+        }
+        23u32 | 24u32 => hr_to_rax(S_OK)
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+    st.dm_synths.insert(e.id, move o)
+    ret
+}
+
+pub fn dispatch_dm_synth_sink_slot(
+    mut st: AudioDm2State,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    let .Some(e) = lookup_com_kind(st, a.rcx, KIND_DM_SYNTH_SINK) else {
+        return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
+    }
+    if slot == 4u32 {
+        if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+        safe_com_addref(mut st, a.rdx)
+        let .Some(o) = st.dm_sinks.remove(e.id) else { safe_com_release(mut st, a.rdx); return hr_to_rax(E_INVALIDARG) }
+        let old = o.master_clock
+        o.master_clock = a.rdx
+        st.dm_sinks.insert(e.id, move o)
+        safe_com_release(mut st, old)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 5u32 {
+        if a.rdx == 0u64 { return hr_to_rax(E_POINTER) }
+        let lc = if st.dm_sinks.get_view(e.id) is .Some(o) { o.latency_clock } else { 0u64 }
+        safe_com_addref(mut st, lc)
+        let _ = guest_wr_u64(a.rdx, lc)
+        return hr_to_rax(S_OK)
+    }
+    if slot == 9u32 {
+        safe_com_addref(mut st, a.rdx)
+        safe_com_addref(mut st, a.r8)
+        let .Some(o) = st.dm_sinks.remove(e.id) else {
+            safe_com_release(mut st, a.rdx)
+            safe_com_release(mut st, a.r8)
+            return hr_to_rax(E_INVALIDARG)
+        }
+        let old_ds = o.dsound
+        let old_dsb = o.dsbuffer
+        o.dsound = a.rdx
+        o.dsbuffer = a.r8
+        st.dm_sinks.insert(e.id, move o)
+        safe_com_release(mut st, old_ds)
+        safe_com_release(mut st, old_dsb)
+        return hr_to_rax(S_OK)
+    }
+    let .Some(o) = st.dm_sinks.remove(e.id) else { return hr_to_rax(E_INVALIDARG) }
+    let ret: u64 = match slot {
+        0u32 => {
+            if a.r8 == 0u64 || !guest_write_null_out(a.r8) { hr_to_rax(E_POINTER) }
+            else if guest_read_guid(a.rdx) is .Some(iid) {
+                if iid == IID_IUnknown || iid == IID_IDirectMusicSynthSink {
+                    o.refs += 1u32
+                    let _ = guest_wr_u64(a.r8, a.rcx)
+                    hr_to_rax(S_OK)
+                } else { hr_to_rax(E_NOINTERFACE) }
+            } else { hr_to_rax(E_POINTER) }
+        }
+        1u32 => { o.refs += 1u32; o.refs.to_u64() }
+        2u32 => {
+            if o.refs <= 1u32 {
+                let mc = o.master_clock
+                let lc = o.latency_clock
+                let ds = o.dsound
+                let dsb = o.dsbuffer
+                free_com_object(mut st, e.base, 1u32)
+                safe_com_release(mut st, mc)
+                safe_com_release(mut st, lc)
+                safe_com_release(mut st, ds)
+                safe_com_release(mut st, dsb)
+                return 0u64
+            }
+            o.refs -= 1u32; o.refs.to_u64()
+        }
+        3u32 => { o.synth = a.rdx; hr_to_rax(S_OK) }
+        6u32 => { o.active = a.i32_arg(1u64) != 0i32; hr_to_rax(S_OK) }
+        7u32 => {
+            if a.r8 == 0u64 { hr_to_rax(E_POINTER) }
+            else {
+                let sr = std.num.max(o.sample_rate, 1u32).to_u64()
+                let _ = guest_wr_i64(a.r8, mul_div_i64(a.i64_arg(1u64), 10_000_000u64, sr))
+                hr_to_rax(S_OK)
+            }
+        }
+        8u32 => {
+            if a.r8 == 0u64 { hr_to_rax(E_POINTER) }
+            else {
+                let sr = std.num.max(o.sample_rate, 1u32).to_u64()
+                let _ = guest_wr_i64(a.r8, mul_div_i64(a.i64_arg(1u64), sr, 10_000_000u64))
+                hr_to_rax(S_OK)
+            }
+        }
+        10u32 => {
+            if a.rdx == 0u64 { hr_to_rax(E_POINTER) }
+            else { let _ = guest_wr_u32(a.rdx, o.sample_rate * 8u32); hr_to_rax(S_OK) }
+        }
+        _ => hr_to_rax(E_NOTIMPL)
+    }
+    st.dm_sinks.insert(e.id, move o)
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// `dmusic32.dll` exports
+// ---------------------------------------------------------------------------
+
+pub fn dmusic32_create_emulate_port(
+    _p_caps: u64,
+    _p_dmusic: u64,
+    pp_port: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if pp_port == 0u64 || !guest_write_null_out(pp_port) { return E_POINTER }
+    match AudioDm2Host.dmus_create_default_port(false, HostDmusPortParams.default()) {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 { return hr }
+            if ptr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(pp_port, ptr)
+            S_OK
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+pub fn dmusic32_create_port(
+    _p_dmusic: u64,
+    p_params: u64,
+    pp_port: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, AudioDm2Host } {
+    if pp_port == 0u64 || !guest_write_null_out(pp_port) { return E_POINTER }
+    let has_p = false
+    let params = HostDmusPortParams.default()
+    if p_params != 0u64 && is_readable(p_params, 4u64) {
+        let sz = (guest_rd_u32(p_params) ?? 0u32).to_u64()
+        if sz >= DMUS_PORT_PARAMS8_SIZE {
+            if read_port_params8(p_params) is .Some(parsed) {
+                has_p = true
+                params = parsed
+            }
+        }
+    }
+    match AudioDm2Host.dmus_create_default_port(has_p, params) {
+        .Handled { hr, ptr } => {
+            if hr < 0i32 { return hr }
+            if ptr == 0u64 { return E_OUTOFMEMORY }
+            let _ = guest_wr_u64(pp_port, ptr)
+            S_OK
+        }
+        .Unavailable => E_NOTIMPL
+    }
+}
+
+pub fn dmusic32_enum_legacy_devices(_p_ctx: u64, _p_cb: u64) -> i32 {
+    S_OK
+}
