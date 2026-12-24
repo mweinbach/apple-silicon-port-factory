@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/hostfxr.rs.
+
+/// `hostfxr.dll`: .NET Host FX Resolver bridge (`11` exports) plus `4`
+/// synthetic Win64 runtime-delegate adapter slots in `INTERNAL_BASE..INTERNAL_END`
+/// (`5=load_assembly_and_get_function_pointer`, `6=get_function_pointer`,
+/// `7=load_assembly`, `8=load_assembly_bytes`).
+namespace win32_t3_dotnet_aux
+
+priv const WIN_HOSTFXR_INIT_PARAMS_SIZE: u64 = 24u64
+priv const UNMANAGED_CALLERS_ONLY: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const MAX_HOSTFXR_ARGS: u64 = 65_536u64
+priv const MAX_HOSTFXR_WIDE: u64 = 32_768u64
+priv const MAX_HOSTFXR_ASM_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Return the currently registered guest `hostfxr_error_writer_fn` VA (`0` if unset).
+pub fn hostfxr_error_writer(st: DotnetAuxState) -> u64 {
+    st.hostfxr_error_writer
+}
+
+/// Return the number of contexts currently holding cached UTF-16 property strings.
+pub fn hostfxr_cached_context_count(st: DotnetAuxState) -> u64 {
+    st.hostfxr_wide_cache.len()
+}
+
+priv fn hostfxr_cache_wide(
+    mut st: DotnetAuxState,
+    ctx: u64,
+    text: str,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = alloc_guest_wstr(mut st, text) else { return .None }
+    let list = match st.hostfxr_wide_cache.remove(ctx) {
+        .Some(existing) => move existing
+        .None => []
+    }
+    list.push(va)
+    st.hostfxr_wide_cache.insert(ctx, move list)
+    .Some(va)
+}
+
+priv fn hostfxr_free_cache(mut st: DotnetAuxState, ctx: u64) needs { port_guest_mem.GuestMemSys } {
+    if st.hostfxr_wide_cache.remove(ctx) is .Some(list) {
+        for i in 0u64..list.len() {
+            let _ = (try st.heap.free(list[i])).is_ok()
+        }
+    }
+}
+
+priv struct ParsedInitParams {
+    host_path: Option<str>
+    dotnet_root: Option<str>
+}
+
+priv fn read_init_params(params_va: u64) -> ParsedInitParams needs { port_guest_mem.GuestMemSys } {
+    if params_va == 0u64 {
+        return ParsedInitParams { host_path: .None, dotnet_root: .None }
+    }
+    let sz = guest_rd_u64(params_va) ?? 0u64
+    if sz < WIN_HOSTFXR_INIT_PARAMS_SIZE {
+        return ParsedInitParams { host_path: .None, dotnet_root: .None }
+    }
+    let hp_va = guest_rd_u64(params_va + 8u64) ?? 0u64
+    let dr_va = guest_rd_u64(params_va + 16u64) ?? 0u64
+    ParsedInitParams {
+        host_path: read_wide_z_opt(hp_va, MAX_HOSTFXR_WIDE)
+        dotnet_root: read_wide_z_opt(dr_va, MAX_HOSTFXR_WIDE)
+    }
+}
+
+priv fn read_wide_argv(argc: i32, argv_va: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<str> = []
+    if argc <= 0i32 || argv_va == 0u64 { return out }
+    let cnt = min_u64(argc.cast_unsigned().to_u64(), MAX_HOSTFXR_ARGS)
+    for i in 0u64..cnt {
+        let .Some(off) = checked_mul64(i, 8u64) else { break }
+        let wp = (checked_add64(argv_va, off).map { move a => guest_rd_u64(a) ?? 0u64 }) ?? 0u64
+        if read_wide_z_opt(wp, MAX_HOSTFXR_WIDE) is .Some(s) {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+priv fn api_hostfxr_init_for_cmdline(
+    argc: i32,
+    argv_va: u64,
+    params_va: u64,
+    out_ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if out_ctx_va == 0u64 { return HOSTFXR_INVALID_ARG }
+    guest_wr_null(out_ctx_va)
+    let args = read_wide_argv(argc, argv_va)
+    let p = read_init_params(params_va)
+    match DotnetAuxHost.hostfxr_init_for_cmdline(args.view_of(), p.host_path, p.dotnet_root) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_ctx_va, h)
+            HOSTFXR_STATUS_SUCCESS
+        }
+        .Err(rc) => rc
+        .Unavailable => HOST_API_MISSING
+    }
+}
+
+priv fn api_hostfxr_init_for_config(
+    cfg_path_va: u64,
+    params_va: u64,
+    out_ctx_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if out_ctx_va == 0u64 { return HOSTFXR_INVALID_ARG }
+    guest_wr_null(out_ctx_va)
+    let .Some(cfg_s) = read_wide_z_opt(cfg_path_va, MAX_HOSTFXR_WIDE) else {
+        return HOSTFXR_INVALID_ARG
+    }
+    let p = read_init_params(params_va)
+    match DotnetAuxHost.hostfxr_init_for_config(cfg_s, p.host_path, p.dotnet_root) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(out_ctx_va, h)
+            HOSTFXR_STATUS_SUCCESS
+        }
+        .Err(rc) => rc
+        .Unavailable => HOST_API_MISSING
+    }
+}
+
+priv fn api_hostfxr_get_runtime_delegate(
+    ctx: u64,
+    delegate_type: i32,
+    delegate_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if delegate_va == 0u64 { return HOSTFXR_INVALID_ARG }
+    guest_wr_null(delegate_va)
+    if ctx == 0u64 { return HOSTFXR_INVALID_ARG }
+    match DotnetAuxHost.hostfxr_get_runtime_delegate(ctx, delegate_type) {
+        .UseAdapter => {
+            let slot_opt: Option<u64> = match delegate_type {
+                5i32 => .Some(SLOT_HOSTFXR_LOAD_ASM_AND_GET_FP)
+                6i32 => .Some(SLOT_HOSTFXR_GET_FP)
+                7i32 => .Some(SLOT_HOSTFXR_LOAD_ASM)
+                8i32 => .Some(SLOT_HOSTFXR_LOAD_ASM_BYTES)
+                _ => .None
+            }
+            let .Some(slot) = slot_opt else { return HOSTFXR_INVALID_ARG }
+            let _ = guest_wr_u64(delegate_va, INTERNAL_BASE + slot * DISPATCH_STRIDE)
+            HOSTFXR_STATUS_SUCCESS
+        }
+        .Direct(va) => {
+            if va == 0u64 { return HOST_API_MISSING }
+            let _ = guest_wr_u64(delegate_va, va)
+            HOSTFXR_STATUS_SUCCESS
+        }
+        .Err(rc) => rc
+        .Unavailable => HOSTFXR_INVALID_ARG
+    }
+}
+
+priv fn api_hostfxr_run_app(ctx: u64) -> i32 needs { DotnetAuxHost } {
+    if ctx == 0u64 { return HOSTFXR_INVALID_ARG }
+    match DotnetAuxHost.hostfxr_run_app(ctx) {
+        .Hr(rc) => rc
+        .Unavailable => HOSTFXR_INVALID_ARG
+    }
+}
+
+priv fn api_hostfxr_get_runtime_property_value(
+    mut st: DotnetAuxState,
+    ctx: u64,
+    name_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if value_va == 0u64 { return HOSTFXR_INVALID_ARG }
+    guest_wr_null(value_va)
+    if ctx == 0u64 || name_va == 0u64 { return HOSTFXR_INVALID_ARG }
+    let .Some(key) = read_wide_z_opt(name_va, MAX_HOSTFXR_WIDE) else {
+        return HOSTFXR_INVALID_ARG
+    }
+    match DotnetAuxHost.hostfxr_get_property(ctx, key) {
+        .Ok(val) => {
+            let .Some(wptr) = hostfxr_cache_wide(mut st, ctx, val) else {
+                return E_OUTOFMEMORY
+            }
+            let _ = guest_wr_u64(value_va, wptr)
+            HOSTFXR_STATUS_SUCCESS
+        }
+        .Err(rc) => rc
+        .Unavailable => HOSTFXR_INVALID_ARG
+    }
+}
+
+priv fn api_hostfxr_set_runtime_property_value(
+    ctx: u64,
+    name_va: u64,
+    value_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ctx == 0u64 || name_va == 0u64 { return HOSTFXR_INVALID_ARG }
+    let .Some(key) = read_wide_z_opt(name_va, MAX_HOSTFXR_WIDE) else {
+        return HOSTFXR_INVALID_ARG
+    }
+    let val_opt = read_wide_z_opt(value_va, MAX_HOSTFXR_WIDE)
+    match DotnetAuxHost.hostfxr_set_property(ctx, key, val_opt) {
+        .Hr(rc) => rc
+        .Unavailable => HOSTFXR_INVALID_ARG
+    }
+}
+
+priv fn api_hostfxr_get_runtime_properties(
+    mut st: DotnetAuxState,
+    ctx: u64,
+    count_va: u64,
+    keys_va: u64,
+    values_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if count_va == 0u64 { return HOSTFXR_INVALID_ARG }
+    if ctx == 0u64 {
+        let _ = guest_wr_u64(count_va, 0u64)
+        return HOSTFXR_INVALID_ARG
+    }
+    let caller_cap = guest_rd_u64(count_va) ?? 0u64
+    let pairs = match DotnetAuxHost.hostfxr_get_properties(ctx) {
+        .Ok(p) => move p
+        .Err(rc) => {
+            let _ = guest_wr_u64(count_va, 0u64)
+            return rc
+        }
+        .Unavailable => {
+            let _ = guest_wr_u64(count_va, 0u64)
+            return HOSTFXR_INVALID_ARG
+        }
+    }
+    let needed = pairs.len()
+    let _ = guest_wr_u64(count_va, needed)
+    if keys_va == 0u64 || values_va == 0u64 || caller_cap < needed {
+        return if needed == 0u64 { HOSTFXR_STATUS_SUCCESS } else { HOSTFXR_BUFFER_TOO_SMALL }
+    }
+    for i in 0u64..needed {
+        let .Some(kp) = hostfxr_cache_wide(mut st, ctx, pairs[i].key) else {
+            return E_OUTOFMEMORY
+        }
+        let .Some(vp) = hostfxr_cache_wide(mut st, ctx, pairs[i].value) else {
+            return E_OUTOFMEMORY
+        }
+        let _ = guest_wr_u64(keys_va + i * 8u64, kp)
+        let _ = guest_wr_u64(values_va + i * 8u64, vp)
+    }
+    HOSTFXR_STATUS_SUCCESS
+}
+
+priv fn api_hostfxr_close(
+    mut st: DotnetAuxState,
+    ctx: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ctx == 0u64 { return HOSTFXR_INVALID_ARG }
+    hostfxr_free_cache(mut st, ctx)
+    match DotnetAuxHost.hostfxr_close(ctx) {
+        .Hr(rc) => rc
+        .Unavailable => HOSTFXR_INVALID_ARG
+    }
+}
+
+priv fn api_hostfxr_set_error_writer(
+    mut st: DotnetAuxState,
+    error_writer_va: u64,
+) -> u64 needs { DotnetAuxHost } {
+    let prev = st.hostfxr_error_writer
+    st.hostfxr_error_writer = error_writer_va
+    DotnetAuxHost.hostfxr_set_error_writer(error_writer_va)
+    prev
+}
+
+priv fn api_hostfxr_main(
+    mut st: DotnetAuxState,
+    argc: i32,
+    argv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let args = read_wide_argv(argc, argv_va)
+    match DotnetAuxHost.hostfxr_main_native(args.view_of()) {
+        .Hr(rc) => return rc
+        .Unavailable => {}
+    }
+    let ctx = match DotnetAuxHost.hostfxr_init_for_cmdline(args.view_of(), .None, .None) {
+        .Ok(h) => h
+        .Err(rc) => return rc
+        .Unavailable => return HOST_API_MISSING
+    }
+    if ctx == 0u64 { return HOSTFXR_STATUS_SUCCESS }
+    let run_rc = api_hostfxr_run_app(ctx)
+    let _ = api_hostfxr_close(mut st, ctx)
+    run_rc
+}
+
+priv fn api_hostfxr_main_startupinfo(
+    mut st: DotnetAuxState,
+    argc: i32,
+    argv_va: u64,
+    host_path_va: u64,
+    dotnet_root_va: u64,
+    app_path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let args = read_wide_argv(argc, argv_va)
+    let host_opt = read_wide_z_opt(host_path_va, MAX_HOSTFXR_WIDE)
+    let root_opt = read_wide_z_opt(dotnet_root_va, MAX_HOSTFXR_WIDE)
+    let app_opt = read_wide_z_opt(app_path_va, MAX_HOSTFXR_WIDE)
+    match DotnetAuxHost.hostfxr_main_startupinfo_native(
+        args.view_of(),
+        host_opt,
+        root_opt,
+        app_opt,
+    ) {
+        .Hr(rc) => return rc
+        .Unavailable => {}
+    }
+    let .Some(app_s) = read_wide_z_opt(app_path_va, MAX_HOSTFXR_WIDE) else {
+        return api_hostfxr_main(mut st, argc, argv_va)
+    }
+    let tail: Vec<str> = []
+    if argc > 1i32 && argv_va != 0u64 {
+        let cnt = min_u64(argc.cast_unsigned().to_u64(), MAX_HOSTFXR_ARGS)
+        for i in 1u64..cnt {
+            let .Some(off) = checked_mul64(i, 8u64) else { break }
+            let wp = (checked_add64(argv_va, off).map { move a => guest_rd_u64(a) ?? 0u64 }) ?? 0u64
+            if read_wide_z_opt(wp, MAX_HOSTFXR_WIDE) is .Some(s) {
+                tail.push(move s)
+            }
+        }
+    }
+    match DotnetAuxHost.coreclr_execute_managed_entry(app_s, tail.view_of()) {
+        .Hr(rc) => rc
+        .Unavailable => HOST_API_MISSING
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic Win64 runtime delegate adapters (`INTERNAL_BASE..INTERNAL_END`)
+// ---------------------------------------------------------------------------
+
+priv fn hostfxr_del_load_asm_and_get_fp(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let asm_va = a.rcx
+    let ty_va = a.rdx
+    let meth_va = a.r8
+    let dt_va = a.r9
+    let reserved = a.arg(4u64)
+    let del_va = a.arg(5u64)
+    if del_va == 0u64 { return HOSTFXR_INVALID_ARG }
+    guest_wr_null(del_va)
+    let .Some(asm_s) = read_wide_z_opt(asm_va, MAX_HOSTFXR_WIDE) else { return HOSTFXR_INVALID_ARG }
+    let .Some(ty_s) = read_wide_z_opt(ty_va, MAX_HOSTFXR_WIDE) else { return HOSTFXR_INVALID_ARG }
+    let .Some(m_s) = read_wide_z_opt(meth_va, MAX_HOSTFXR_WIDE) else { return HOSTFXR_INVALID_ARG }
+    let is_unmanaged = dt_va == UNMANAGED_CALLERS_ONLY
+    let dt_opt: Option<str> = if is_unmanaged { .None } else { read_wide_z_opt(dt_va, MAX_HOSTFXR_WIDE) }
+    match DotnetAuxHost.hostfxr_del_load_assembly_and_get_fp(
+        asm_s,
+        ty_s,
+        m_s,
+        dt_opt,
+        is_unmanaged,
+        reserved,
+    ) {
+        .Ok(fp) => {
+            let _ = guest_wr_u64(del_va, fp)
+            HOSTFXR_STATUS_SUCCESS
+        }
+        .Err(rc) => rc
+        .Unavailable => HOST_API_MISSING
+    }
+}
+
+priv fn hostfxr_del_get_fp(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let ty_va = a.rcx
+    let meth_va = a.rdx
+    let dt_va = a.r8
+    let load_ctx = a.r9
+    let reserved = a.arg(4u64)
+    let del_va = a.arg(5u64)
+    if del_va == 0u64 { return HOSTFXR_INVALID_ARG }
+    guest_wr_null(del_va)
+    let .Some(ty_s) = read_wide_z_opt(ty_va, MAX_HOSTFXR_WIDE) else { return HOSTFXR_INVALID_ARG }
+    let .Some(m_s) = read_wide_z_opt(meth_va, MAX_HOSTFXR_WIDE) else { return HOSTFXR_INVALID_ARG }
+    let is_unmanaged = dt_va == UNMANAGED_CALLERS_ONLY
+    let dt_opt: Option<str> = if is_unmanaged { .None } else { read_wide_z_opt(dt_va, MAX_HOSTFXR_WIDE) }
+    match DotnetAuxHost.hostfxr_del_get_fp(ty_s, m_s, dt_opt, is_unmanaged, load_ctx, reserved) {
+        .Ok(fp) => {
+            let _ = guest_wr_u64(del_va, fp)
+            HOSTFXR_STATUS_SUCCESS
+        }
+        .Err(rc) => rc
+        .Unavailable => HOST_API_MISSING
+    }
+}
+
+priv fn hostfxr_del_load_asm(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let .Some(asm_s) = read_wide_z_opt(a.rcx, MAX_HOSTFXR_WIDE) else { return HOSTFXR_INVALID_ARG }
+    match DotnetAuxHost.hostfxr_del_load_assembly(asm_s, a.rdx, a.r8) {
+        .Hr(rc) => rc
+        .Unavailable => HOST_API_MISSING
+    }
+}
+
+priv fn hostfxr_del_load_asm_bytes(
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let asm_va = a.rcx
+    let asm_len = a.rdx
+    let sym_va = a.r8
+    let sym_len = a.r9
+    let load_ctx = a.arg(4u64)
+    let reserved = a.arg(5u64)
+    if asm_va == 0u64 || asm_len == 0u64 { return HOSTFXR_INVALID_ARG }
+    if asm_len > MAX_HOSTFXR_ASM_BYTES || sym_len > MAX_HOSTFXR_ASM_BYTES { return E_OUTOFMEMORY }
+    if !is_accessible(asm_va, asm_len, false) { return E_POINTER }
+    let .Some(asm_bytes) = guest_read_vec(asm_va, asm_len) else { return E_POINTER }
+    let sym_bytes: Vec<u8> = if sym_va != 0u64 && sym_len != 0u64 {
+        if !is_accessible(sym_va, sym_len, false) { return E_POINTER }
+        let .Some(sb) = guest_read_vec(sym_va, sym_len) else { return E_POINTER }
+        move sb
+    } else {
+        []
+    }
+    match DotnetAuxHost.hostfxr_del_load_assembly_bytes(
+        asm_bytes.view_of(),
+        sym_bytes.view_of(),
+        load_ctx,
+        reserved,
+    ) {
+        .Hr(rc) => rc
+        .Unavailable => HOST_API_MISSING
+    }
+}

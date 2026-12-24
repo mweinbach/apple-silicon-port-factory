@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and Wine 12.0-rc2
+// dlls/{diasymreader,fusion,pwrshplugin,rometadata,wminet_utils}/*.spec.
+// Copyright 2008 James Hawkins
+// Copyright (C) 2022 Esme Povirk
+// Copyright 2024 Zhiyi Zhang for CodeWeavers
+// Copyright 2025-2026 Vibhav Pant
+// Copyright 2026 Esme Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Authoritative export catalog (`190` concrete `.FnPtr` exports across 8
+/// canonical DLLs, `0` `.DataPtr`, `0` `.Forward`, `0` fixed ordinals, `0`
+/// `-noname`), lookup helpers, VA/token decoding, and `DllRegistry`
+/// registration preserving existing direct concrete `.FnPtr`/`.DataPtr` and
+/// upgrading `.WineStub`/`.Forward`.
+namespace win32_t3_dotnet_aux
+
+/// ASCII-sorted `coreclr.dll` exports (`0..7`).
+pub const CORECLR_EXPORT_NAMES: [str; 7] = [
+    "GetCLRRuntimeHost"
+    "coreclr_create_delegate"
+    "coreclr_execute_assembly"
+    "coreclr_initialize"
+    "coreclr_set_error_writer"
+    "coreclr_shutdown"
+    "coreclr_shutdown_2"
+]
+
+/// ASCII-sorted `diasymreader.dll` exports (`7..15`).
+pub const DIASYMREADER_EXPORT_NAMES: [str; 8] = [
+    "CreateNGenPdbWriter"
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+    "DllGetClassObjectInternal"
+    "DllRegisterServer"
+    "DllUnregisterServer"
+    "VSDllRegisterServer"
+    "VSDllUnregisterServer"
+]
+
+/// ASCII-sorted `fusion.dll` `impl` exports (`15..25`; excludes `9` TSV `failing` rows).
+pub const FUSION_EXPORT_NAMES: [str; 10] = [
+    "ClearDownloadCache"
+    "CompareAssemblyIdentity"
+    "CreateAssemblyCache"
+    "CreateAssemblyEnum"
+    "CreateAssemblyNameObject"
+    "CreateInstallReferenceEnum"
+    "GetAssemblyIdentityFromFile"
+    "GetCachePath"
+    "InitializeFusion"
+    "NukeDownloadedCache"
+]
+
+/// ASCII-sorted `hostfxr.dll` exports (`25..36`).
+pub const HOSTFXR_EXPORT_NAMES: [str; 11] = [
+    "hostfxr_close"
+    "hostfxr_get_runtime_delegate"
+    "hostfxr_get_runtime_properties"
+    "hostfxr_get_runtime_property_value"
+    "hostfxr_initialize_for_dotnet_command_line"
+    "hostfxr_initialize_for_runtime_config"
+    "hostfxr_main"
+    "hostfxr_main_startupinfo"
+    "hostfxr_run_app"
+    "hostfxr_set_error_writer"
+    "hostfxr_set_runtime_property_value"
+]
+
+/// ASCII-sorted `mono_2_0_bdwgc.dll` exports (`36..112`).
+pub const MONO_EXPORT_NAMES: [str; 76] = [
+    "mono_add_internal_call"
+    "mono_array_addr_with_size"
+    "mono_array_element_size"
+    "mono_array_length"
+    "mono_array_new"
+    "mono_assembly_get_image"
+    "mono_assembly_load_from_full"
+    "mono_assembly_open"
+    "mono_class_from_name"
+    "mono_class_get_field_from_name"
+    "mono_class_get_fields"
+    "mono_class_get_method_from_name"
+    "mono_class_get_methods"
+    "mono_class_get_name"
+    "mono_class_get_namespace"
+    "mono_class_get_properties"
+    "mono_class_get_property_from_name"
+    "mono_class_vtable"
+    "mono_config_parse"
+    "mono_domain_assembly_open"
+    "mono_domain_get"
+    "mono_domain_set"
+    "mono_field_get_name"
+    "mono_field_get_value"
+    "mono_field_set_value"
+    "mono_field_static_get_value"
+    "mono_field_static_set_value"
+    "mono_free"
+    "mono_gchandle_free"
+    "mono_gchandle_get_target"
+    "mono_gchandle_new"
+    "mono_gchandle_new_weakref"
+    "mono_get_boolean_class"
+    "mono_get_byte_class"
+    "mono_get_corlib"
+    "mono_get_double_class"
+    "mono_get_int32_class"
+    "mono_get_int64_class"
+    "mono_get_object_class"
+    "mono_get_root_domain"
+    "mono_get_single_class"
+    "mono_get_string_class"
+    "mono_get_uint32_class"
+    "mono_image_get_name"
+    "mono_image_open_from_data_full"
+    "mono_jit_cleanup"
+    "mono_jit_exec"
+    "mono_jit_init"
+    "mono_jit_init_version"
+    "mono_method_desc_free"
+    "mono_method_desc_new"
+    "mono_method_desc_search_in_class"
+    "mono_method_desc_search_in_image"
+    "mono_method_get_name"
+    "mono_object_get_class"
+    "mono_object_new"
+    "mono_object_unbox"
+    "mono_property_get_get_method"
+    "mono_property_get_name"
+    "mono_property_get_set_method"
+    "mono_runtime_class_init"
+    "mono_runtime_invoke"
+    "mono_runtime_object_init"
+    "mono_set_assemblies_path"
+    "mono_set_dirs"
+    "mono_string_chars"
+    "mono_string_length"
+    "mono_string_new"
+    "mono_string_new_len"
+    "mono_string_new_utf16"
+    "mono_string_to_utf8"
+    "mono_thread_attach"
+    "mono_thread_current"
+    "mono_thread_detach"
+    "mono_unity_set_vprintf_func"
+    "mono_value_box"
+]
+
+/// ASCII-sorted `pwrshplugin.dll` exports (`112..124`).
+pub const PWRSHPLUGIN_EXPORT_NAMES: [str; 12] = [
+    "GetCLRVersionForPSVersion"
+    "PerformWSManPluginReportCompletion"
+    "WSManPluginCommand"
+    "WSManPluginConnect"
+    "WSManPluginReceive"
+    "WSManPluginReleaseCommandContext"
+    "WSManPluginReleaseShellContext"
+    "WSManPluginSend"
+    "WSManPluginShell"
+    "WSManPluginShutdown"
+    "WSManPluginSignal"
+    "WSManPluginStartup"
+]
+
+/// ASCII-sorted `rometadata.dll` export (`124..125`).
+pub const ROMETADATA_EXPORT_NAMES: [str; 1] = [
+    "MetaDataGetDispenser"
+]
+
+/// ASCII-sorted `wminet_utils.dll` exports (`125..190`).
+pub const WMINET_UTILS_EXPORT_NAMES: [str; 65] = [
+    "BeginEnumeration"
+    "BeginMethodEnumeration"
+    "BlessIWbemServices"
+    "BlessIWbemServicesObject"
+    "Clone"
+    "CloneEnumWbemClassObject"
+    "CompareTo"
+    "ConnectServerWmi"
+    "CreateClassEnumWmi"
+    "CreateInstanceEnumWmi"
+    "Delete"
+    "DeleteMethod"
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+    "DllRegisterServer"
+    "DllUnregisterServer"
+    "EndEnumeration"
+    "EndMethodEnumeration"
+    "ExecNotificationQueryWmi"
+    "ExecQueryWmi"
+    "Get"
+    "GetCurrentApartmentType"
+    "GetDemultiplexedStub"
+    "GetErrorInfo"
+    "GetMethod"
+    "GetMethodOrigin"
+    "GetMethodQualifierSet"
+    "GetNames"
+    "GetObjectText"
+    "GetPropertyHandle"
+    "GetPropertyInfoByHandle"
+    "GetPropertyOrigin"
+    "GetPropertyQualifierSet"
+    "GetQualifierSet"
+    "InheritsFrom"
+    "Initialize"
+    "Lock"
+    "Next"
+    "NextMethod"
+    "Put"
+    "PutClassWmi"
+    "PutInstanceWmi"
+    "PutMethod"
+    "QualifierSet_BeginEnumeration"
+    "QualifierSet_Delete"
+    "QualifierSet_EndEnumeration"
+    "QualifierSet_Get"
+    "QualifierSet_GetNames"
+    "QualifierSet_Next"
+    "QualifierSet_Put"
+    "ReadDWORD"
+    "ReadPropertyValue"
+    "ReadQWORD"
+    "ResetSecurity"
+    "SetSecurity"
+    "SpawnDerivedClass"
+    "SpawnInstance"
+    "UFunc"
+    "Unlock"
+    "VerifyClientKey"
+    "WriteDWORD"
+    "WriteDouble"
+    "WritePropertyValue"
+    "WriteQWORD"
+    "WriteSingle"
+]
+
+/// Return the owning canonical lowercase DLL name for dense slot `id` (`0..190`).
+pub fn export_dll_by_id(id: u32) -> Option<str> {
+    let i = id.to_u64()
+    if i < DIASYMREADER_OFFSET { return .Some(CORECLR_DLL.clone()) }
+    if i < FUSION_OFFSET { return .Some(DIASYMREADER_DLL.clone()) }
+    if i < HOSTFXR_OFFSET { return .Some(FUSION_DLL.clone()) }
+    if i < MONO_OFFSET { return .Some(HOSTFXR_DLL.clone()) }
+    if i < PWRSHPLUGIN_OFFSET { return .Some(MONO_DLL.clone()) }
+    if i < ROMETADATA_OFFSET { return .Some(PWRSHPLUGIN_DLL.clone()) }
+    if i < WMINET_UTILS_OFFSET { return .Some(ROMETADATA_DLL.clone()) }
+    if i < EXPORT_COUNT { return .Some(WMINET_UTILS_DLL.clone()) }
+    .None
+}
+
+/// Return the exact case-sensitive symbol name for dense slot `id` (`0..190`).
+pub fn export_name_by_id(id: u32) -> Option<str> {
+    let i = id.to_u64()
+    if i < DIASYMREADER_OFFSET { return .Some(CORECLR_EXPORT_NAMES[i - CORECLR_OFFSET].clone()) }
+    if i < FUSION_OFFSET { return .Some(DIASYMREADER_EXPORT_NAMES[i - DIASYMREADER_OFFSET].clone()) }
+    if i < HOSTFXR_OFFSET { return .Some(FUSION_EXPORT_NAMES[i - FUSION_OFFSET].clone()) }
+    if i < MONO_OFFSET { return .Some(HOSTFXR_EXPORT_NAMES[i - HOSTFXR_OFFSET].clone()) }
+    if i < PWRSHPLUGIN_OFFSET { return .Some(MONO_EXPORT_NAMES[i - MONO_OFFSET].clone()) }
+    if i < ROMETADATA_OFFSET { return .Some(PWRSHPLUGIN_EXPORT_NAMES[i - PWRSHPLUGIN_OFFSET].clone()) }
+    if i < WMINET_UTILS_OFFSET { return .Some(ROMETADATA_EXPORT_NAMES[i - ROMETADATA_OFFSET].clone()) }
+    if i < EXPORT_COUNT { return .Some(WMINET_UTILS_EXPORT_NAMES[i - WMINET_UTILS_OFFSET].clone()) }
+    .None
+}
+
+/// Return `(dll, name)` for dense slot `id` (`0..190`).
+pub fn export_entry_by_id(id: u32) -> Option<(str, str)> {
+    let .Some(dll) = export_dll_by_id(id) else { return .None }
+    let .Some(name) = export_name_by_id(id) else { return .None }
+    .Some((move dll, move name))
+}
+
+priv fn bsearch_str(table: [str], name: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = table.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match std.text.cmp(table[mid], name) {
+            .Equal => return .Some(mid)
+            .Less => { lo = mid + 1u64 }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+priv fn normalize_slice_dll(dll: str) -> str {
+    let lower = ascii_lower(dll)
+    match lower {
+        "clr.dll" => CORECLR_DLL.clone()
+        "mono-2.0-bdwgc.dll" | "mono.dll" | "mono-2.0-sgen.dll" => MONO_DLL.clone()
+        _ => move lower
+    }
+}
+
+/// Unambiguous lookup of dense slot `id` (`0..190`) by `(dll, name)`.
+/// (Prefer this over `export_id_by_name` for `DllCanUnloadNow`,
+/// `DllGetClassObject`, `DllRegisterServer`, and `DllUnregisterServer`, which
+/// appear in both `diasymreader.dll` and `wminet_utils.dll`.)
+pub fn export_id_by_dll_name(dll: str, name: str) -> Option<u32> {
+    match normalize_slice_dll(dll) {
+        "coreclr.dll" => bsearch_str(CORECLR_EXPORT_NAMES, name).map { move i => (CORECLR_OFFSET + i).to_u32() }
+        "diasymreader.dll" => bsearch_str(DIASYMREADER_EXPORT_NAMES, name).map { move i => (DIASYMREADER_OFFSET + i).to_u32() }
+        "fusion.dll" => bsearch_str(FUSION_EXPORT_NAMES, name).map { move i => (FUSION_OFFSET + i).to_u32() }
+        "hostfxr.dll" => bsearch_str(HOSTFXR_EXPORT_NAMES, name).map { move i => (HOSTFXR_OFFSET + i).to_u32() }
+        "mono_2_0_bdwgc.dll" => bsearch_str(MONO_EXPORT_NAMES, name).map { move i => (MONO_OFFSET + i).to_u32() }
+        "pwrshplugin.dll" => bsearch_str(PWRSHPLUGIN_EXPORT_NAMES, name).map { move i => (PWRSHPLUGIN_OFFSET + i).to_u32() }
+        "rometadata.dll" => bsearch_str(ROMETADATA_EXPORT_NAMES, name).map { move i => (ROMETADATA_OFFSET + i).to_u32() }
+        "wminet_utils.dll" => bsearch_str(WMINET_UTILS_EXPORT_NAMES, name).map { move i => (WMINET_UTILS_OFFSET + i).to_u32() }
+        _ => .None
+    }
+}
+
+/// Look up the first dense slot `id` (`0..190`) matching exact `name`.
+pub fn export_id_by_name(name: str) -> Option<u32> {
+    if bsearch_str(CORECLR_EXPORT_NAMES, name) is .Some(i) { return .Some((CORECLR_OFFSET + i).to_u32()) }
+    if bsearch_str(DIASYMREADER_EXPORT_NAMES, name) is .Some(i) { return .Some((DIASYMREADER_OFFSET + i).to_u32()) }
+    if bsearch_str(FUSION_EXPORT_NAMES, name) is .Some(i) { return .Some((FUSION_OFFSET + i).to_u32()) }
+    if bsearch_str(HOSTFXR_EXPORT_NAMES, name) is .Some(i) { return .Some((HOSTFXR_OFFSET + i).to_u32()) }
+    if bsearch_str(MONO_EXPORT_NAMES, name) is .Some(i) { return .Some((MONO_OFFSET + i).to_u32()) }
+    if bsearch_str(PWRSHPLUGIN_EXPORT_NAMES, name) is .Some(i) { return .Some((PWRSHPLUGIN_OFFSET + i).to_u32()) }
+    if bsearch_str(ROMETADATA_EXPORT_NAMES, name) is .Some(i) { return .Some((ROMETADATA_OFFSET + i).to_u32()) }
+    if bsearch_str(WMINET_UTILS_EXPORT_NAMES, name) is .Some(i) { return .Some((WMINET_UTILS_OFFSET + i).to_u32()) }
+    .None
+}
+
+/// Fixed PE32+ ordinal for slot `id` (always `.None`; none of the 8 DLLs define fixed ordinals).
+pub fn ordinal_for_id(_id: u32) -> Option<u16> { .None }
+
+/// Return the default synthetic dispatch VA for dense slot `id` (`0..190`).
+pub fn export_va_by_id(id: u32) -> Option<u64> {
+    let idx = id.to_u64()
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(DISPATCH_BASE + idx * DISPATCH_STRIDE)
+}
+
+/// Decode a primary export VA relative to `(base, stride)` into dense ID `0..190`.
+pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx >= EXPORT_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// Decode an internal `hostfxr` delegate adapter VA into `0..4`.
+pub fn internal_id_from_va(va: u64) -> Option<u64> {
+    if va < INTERNAL_BASE || va >= INTERNAL_END { return .None }
+    let delta = va - INTERNAL_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    .Some(delta / DISPATCH_STRIDE)
+}
+
+/// Return `true` iff `va` maps to an internal adapter or COM vtable slot in slot `0xA0`.
+pub fn is_internal_va(va: u64) -> bool {
+    internal_id_from_va(va).is_some() || decode_vtable_va(va).is_some()
+}
+
+/// Return `true` iff `va` maps to a primary export token, internal adapter, or COM vtable slot.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_internal_va(va)
+}
+
+priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, dll: str, name: str) -> bool {
+    let key = win32_abi_core.ExportKey.Name(name.clone())
+    if !reg.contains_direct(dll, key) { return false }
+    let .Ok(res) = (try reg.resolve_detailed(dll, key)) else { return false }
+    res.hops == 0u64 && (res.target is .FnPtr(_) | .DataPtr(_))
+}
+
+/// Register all `190` `.FnPtr` exports across the 8 canonical DLLs at
+/// `(DISPATCH_BASE, DISPATCH_STRIDE)`. Preserves existing direct concrete
+/// `.FnPtr`/`.DataPtr` entries and upgrades `.WineStub`/`.Forward`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> RegisterStats {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? RegisterStats {}
+}
+
+/// Atomically validate `(base, stride)` and register all `190` concrete `.FnPtr` exports.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> RegisterStats fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(span) = checked_mul64(EXPORT_COUNT - 1u64, stride) else { fail .AddressOverflow }
+    if checked_add64(base, span).is_none() { fail .AddressOverflow }
+    let stats = RegisterStats {}
+    for i in 0u64..EXPORT_COUNT {
+        let .Some(dll) = export_dll_by_id(i.to_u32()) else { continue }
+        let .Some(name) = export_name_by_id(i.to_u32()) else { continue }
+        if has_direct_concrete(reg, dll, name) {
+            stats.skipped_existing += 1u64
+        } else {
+            let va = base + i * stride
+            reg.register_export(dll, .Name(move name), .FnPtr(va))
+            stats.fn_added += 1u64
+        }
+    }
+    stats
+}

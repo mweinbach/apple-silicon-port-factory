@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Ported from crates/win32-rt/src/misc/coreclr.rs.
+
+/// `coreclr.dll`: CoreCLR execution engine hosting bridge (`7` exports).
+///
+/// Validates Win64 parameters, zeroes out-parameters, swaps the owned error
+/// writer pointer, translates Windows path-list properties via helpers, and
+/// delegates runtime initialization/execution to `DotnetAuxHost` (zero
+/// `dlopen`, fail-closed under `DotnetAuxHost.Unavailable`).
+namespace win32_t3_dotnet_aux
+
+priv const MAX_CORECLR_PROPS: u64 = 65_536u64
+priv const MAX_CORECLR_ARGS: u64 = 65_536u64
+priv const MAX_CORECLR_STR: u64 = 32_768u64
+
+/// Return the currently registered guest `coreclr_error_writer_fn` VA (`0` if unset).
+pub fn coreclr_error_writer(st: DotnetAuxState) -> u64 {
+    st.coreclr_error_writer
+}
+
+/// Return `true` iff `key` is a semicolon-delimited CoreCLR path-list property.
+pub fn is_coreclr_path_list_property(key: str) -> bool {
+    match key {
+        "TRUSTED_PLATFORM_ASSEMBLIES"
+        | "APP_PATHS"
+        | "APP_NI_PATHS"
+        | "NATIVE_DLL_SEARCH_DIRECTORIES"
+        | "PLATFORM_RESOURCE_ROOTS" => true
+        _ => false
+    }
+}
+
+/// Translate Windows paths inside a CoreCLR host property value for native host runtimes.
+pub fn translate_coreclr_property_value(key: str, val: str) -> str needs { DotnetAuxHost } {
+    if is_coreclr_path_list_property(key) {
+        let parts = val.split(";")
+        let out: Vec<str> = []
+        for i in 0u64..parts.len() {
+            if !parts[i].is_empty() {
+                out.push(translate_path_or_self(parts[i]))
+            }
+        }
+        return std.text.join(out, ":")
+    }
+    if key == "APP_CONTEXT_BASE_DIRECTORY" {
+        return translate_path_or_self(val)
+    }
+    val.clone()
+}
+
+/// Cross-slice helper invoked by `win32-mscoree-core` (`_CorExeMain` / `_CorExeMain2`).
+pub fn execute_managed_entry_with_host(win_exe_path: str) -> i32 needs { DotnetAuxHost } {
+    let empty: [str; 0] = []
+    match DotnetAuxHost.coreclr_execute_managed_entry(win_exe_path, empty) {
+        .Hr(code) => code
+        .Unavailable => CLR_E_SHIM_RUNTIMELOAD
+    }
+}
+
+/// Target invocation for `execute_managed_method_with_host`.
+@derive(Eq, Show)
+pub struct ManagedMethodCall {
+    pub win_asm_path: str
+    pub type_name: str
+    pub method_name: str
+    pub argument: str
+}
+
+/// Cross-slice helper invoked by `win32-mscoree-core` (`ICLRRuntimeHost::ExecuteInDefaultAppDomain`).
+pub fn execute_managed_method_with_host(
+    call: ManagedMethodCall,
+) -> Result<u32, i32> needs { DotnetAuxHost } {
+    if call.win_asm_path.is_empty() || call.type_name.is_empty() || call.method_name.is_empty() {
+        return .Err(E_INVALIDARG)
+    }
+    match DotnetAuxHost.coreclr_execute_managed_method(
+        call.win_asm_path,
+        call.type_name,
+        call.method_name,
+        call.argument,
+    ) {
+        .Ok(rc) => .Ok(rc)
+        .Err(hr) => .Err(hr)
+        .Unavailable => .Err(CLR_E_SHIM_RUNTIMELOAD)
+    }
+}
+
+priv fn api_coreclr_initialize(
+    exe_path_va: u64,
+    domain_name_va: u64,
+    property_count: i32,
+    property_keys_va: u64,
+    property_values_va: u64,
+    host_handle_va: u64,
+    domain_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if host_handle_va == 0u64 || domain_id_va == 0u64 {
+        return E_INVALIDARG
+    }
+    guest_wr_null(host_handle_va)
+    let _ = guest_wr_u32(domain_id_va, 0u32)
+
+    let exe_s = read_ansi_z_opt(exe_path_va, MAX_CORECLR_STR) ?? ""
+    let dom_s = read_ansi_z_opt(domain_name_va, MAX_CORECLR_STR) ?? ""
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    if property_count > 0i32 && property_keys_va != 0u64 && property_values_va != 0u64 {
+        let cnt = min_u64(property_count.cast_unsigned().to_u64(), MAX_CORECLR_PROPS)
+        for i in 0u64..cnt {
+            let .Some(off) = checked_mul64(i, 8u64) else { break }
+            let kp = (checked_add64(property_keys_va, off).map { move a => guest_rd_u64(a) ?? 0u64 }) ?? 0u64
+            let vp = (checked_add64(property_values_va, off).map { move a => guest_rd_u64(a) ?? 0u64 }) ?? 0u64
+            keys.push(read_ansi_z_opt(kp, MAX_CORECLR_STR) ?? "")
+            vals.push(read_ansi_z_opt(vp, MAX_CORECLR_STR) ?? "")
+        }
+    }
+    match DotnetAuxHost.coreclr_initialize(exe_s, dom_s, keys.view_of(), vals.view_of()) {
+        .Ok { host_handle, domain_id } => {
+            let _ = guest_wr_u64(host_handle_va, host_handle)
+            let _ = guest_wr_u32(domain_id_va, domain_id)
+            S_OK
+        }
+        .Err(hr) => hr
+        .Unavailable => HOST_API_MISSING
+    }
+}
+
+priv fn api_coreclr_execute_assembly(
+    host_handle: u64,
+    domain_id: u32,
+    argc: i32,
+    argv_va: u64,
+    asm_path_va: u64,
+    exit_code_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if exit_code_va != 0u64 {
+        let _ = guest_wr_u32(exit_code_va, 0u32)
+    }
+    if host_handle == 0u64 || asm_path_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let asm_raw = read_ansi_z_opt(asm_path_va, MAX_CORECLR_STR) ?? ""
+    let args: Vec<str> = []
+    if argc > 0i32 && argv_va != 0u64 {
+        let cnt = min_u64(argc.cast_unsigned().to_u64(), MAX_CORECLR_ARGS)
+        for i in 0u64..cnt {
+            let .Some(off) = checked_mul64(i, 8u64) else { break }
+            let ap = (checked_add64(argv_va, off).map { move a => guest_rd_u64(a) ?? 0u64 }) ?? 0u64
+            args.push(read_ansi_z_opt(ap, MAX_CORECLR_STR) ?? "")
+        }
+    }
+    match DotnetAuxHost.coreclr_execute_assembly(host_handle, domain_id, args.view_of(), asm_raw) {
+        .Ok(code) => {
+            if exit_code_va != 0u64 {
+                let _ = guest_wr_u32(exit_code_va, code)
+            }
+            S_OK
+        }
+        .Err(hr) => hr
+        .Unavailable => E_INVALIDARG
+    }
+}
+
+priv fn api_coreclr_create_delegate(
+    host_handle: u64,
+    domain_id: u32,
+    asm_name_va: u64,
+    type_name_va: u64,
+    method_name_va: u64,
+    delegate_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if delegate_va == 0u64 {
+        return E_INVALIDARG
+    }
+    guest_wr_null(delegate_va)
+    if host_handle == 0u64 {
+        return E_INVALIDARG
+    }
+    let asm = read_ansi_z_opt(asm_name_va, MAX_CORECLR_STR) ?? ""
+    let ty = read_ansi_z_opt(type_name_va, MAX_CORECLR_STR) ?? ""
+    let meth = read_ansi_z_opt(method_name_va, MAX_CORECLR_STR) ?? ""
+    match DotnetAuxHost.coreclr_create_delegate(host_handle, domain_id, asm, ty, meth) {
+        .Ok(fp) => {
+            let _ = guest_wr_u64(delegate_va, fp)
+            S_OK
+        }
+        .Err(hr) => hr
+        .Unavailable => E_INVALIDARG
+    }
+}
+
+priv fn api_coreclr_shutdown(host_handle: u64, domain_id: u32) -> i32 needs { DotnetAuxHost } {
+    if host_handle == 0u64 { return E_INVALIDARG }
+    match DotnetAuxHost.coreclr_shutdown(host_handle, domain_id) {
+        .Hr(hr) => hr
+        .Unavailable => E_INVALIDARG
+    }
+}
+
+priv fn api_coreclr_shutdown_2(
+    host_handle: u64,
+    domain_id: u32,
+    latched_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if latched_va != 0u64 {
+        let _ = guest_wr_i32(latched_va, 0i32)
+    }
+    if host_handle == 0u64 { return E_INVALIDARG }
+    match DotnetAuxHost.coreclr_shutdown_2(host_handle, domain_id) {
+        .Ok(latched) => {
+            if latched_va != 0u64 {
+                let _ = guest_wr_i32(latched_va, latched)
+            }
+            S_OK
+        }
+        .Err(hr) => hr
+        .Unavailable => E_INVALIDARG
+    }
+}
+
+priv fn api_coreclr_set_error_writer(
+    mut st: DotnetAuxState,
+    error_writer_va: u64,
+) -> u64 needs { DotnetAuxHost } {
+    let prev = st.coreclr_error_writer
+    st.coreclr_error_writer = error_writer_va
+    DotnetAuxHost.coreclr_set_error_writer(error_writer_va)
+    prev
+}
+
+priv fn api_get_clr_runtime_host(
+    _riid_va: u64,
+    pp_unk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if pp_unk_va == 0u64 { return E_INVALIDARG }
+    guest_wr_null(pp_unk_va)
+    let .Some(inst) = DotnetAuxHost.get_clr_runtime_host() else {
+        return CLR_E_SHIM_RUNTIMELOAD
+    }
+    if inst == 0u64 {
+        return CLR_E_SHIM_RUNTIMELOAD
+    }
+    let _ = guest_wr_u64(pp_unk_va, inst)
+    S_OK
+}

@@ -1,0 +1,560 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/diasymreader.rs (Wine 11.23 / 12.0-rc2
+// dlls/diasymreader/).
+// Copyright (C) 2022 Esme Povirk
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `diasymreader.dll`: Managed PDB symbol writer (`8` exports) exposing
+/// `IClassFactory` (`CLSID_CorSymWriter_SxS`), `ISymUnmanagedDocumentWriter`,
+/// and multi-interface `SymWriter` (`ISymUnmanagedWriter`..`5` + `IPdbWriter`).
+namespace win32_t3_dotnet_aux
+
+priv const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2u32
+
+pub struct DiaDocObj {
+    pub refs: u32
+    pub base: u64
+    pub url: str
+    pub source: Vec<u8>
+    pub checksum_alg: [u8; 16]
+    pub checksum: Vec<u8>
+}
+
+pub struct DiaWriterObj {
+    pub refs: u32
+    pub base: u64
+    pub pdb_guid: [u8; 16]
+    pub pdb_timestamp: u32
+    pub pdb_age: u32
+    pub pdb_filename: str
+    pub entry_point: u32
+    pub next_scope_id: u32
+}
+
+priv fn make_pdb_guid(id: u32) -> [u8; 16] needs { DotnetAuxHost } {
+    if DotnetAuxHost.random_guid_bytes() is .Some(g) {
+        return g
+    }
+    let g: [u8; 16] = [0u8; 16]
+    g[0] = (id & 0xFFu32).to_u8()
+    g[1] = ((id >> 8u32) & 0xFFu32).to_u8()
+    g[2] = ((id >> 16u32) & 0xFFu32).to_u8()
+    g[3] = ((id >> 24u32) & 0xFFu32).to_u8()
+    g
+}
+
+// ---------------------------------------------------------------------------
+// ISymUnmanagedDocumentWriter (5 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dia_doc_qi(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null(ppv_va)
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_DOC_WRITER) else { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_ISYM_UNMANAGED_DOCUMENT_WRITER) {
+        return E_NOINTERFACE
+    }
+    let .Some(doc) = st.dia_docs.remove(e.id) else { return E_INVALIDARG }
+    doc.refs += 1u32
+    let base = doc.base
+    st.dia_docs.insert(e.id, move doc)
+    let _ = guest_wr_u64(ppv_va, base)
+    S_OK
+}
+
+priv fn dia_doc_addref(mut st: DotnetAuxState, this_va: u64) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_DOC_WRITER) else { return 0u32 }
+    let .Some(doc) = st.dia_docs.remove(e.id) else { return 0u32 }
+    doc.refs += 1u32
+    let r = doc.refs
+    st.dia_docs.insert(e.id, move doc)
+    r
+}
+
+priv fn dia_doc_release(mut st: DotnetAuxState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_DOC_WRITER) else { return 0u32 }
+    let .Some(doc) = st.dia_docs.remove(e.id) else { return 0u32 }
+    if doc.refs <= 1u32 {
+        if st.dia_live_objects > 0u32 { st.dia_live_objects -= 1u32 }
+        free_com_header(mut st, doc.base, 1u32)
+        return 0u32
+    }
+    doc.refs -= 1u32
+    let r = doc.refs
+    st.dia_docs.insert(e.id, move doc)
+    r
+}
+
+priv fn dia_doc_set_source(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    size: u32,
+    src_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_DOC_WRITER) else { return E_INVALIDARG }
+    let .Some(doc) = st.dia_docs.remove(e.id) else { return E_INVALIDARG }
+    if src_va == 0u64 || size == 0u32 {
+        doc.source = []
+    } else if guest_read_vec(src_va, size.to_u64()) is .Some(b) {
+        doc.source = move b
+    } else {
+        st.dia_docs.insert(e.id, move doc)
+        return E_POINTER
+    }
+    st.dia_docs.insert(e.id, move doc)
+    S_OK
+}
+
+priv fn dia_doc_set_checksum(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    alg_va: u64,
+    size: u32,
+    cs_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_DOC_WRITER) else { return E_INVALIDARG }
+    let .Some(doc) = st.dia_docs.remove(e.id) else { return E_INVALIDARG }
+    doc.checksum_alg = read_guest_guid(alg_va) ?? GUID_ZERO
+    if cs_va == 0u64 || size == 0u32 {
+        doc.checksum = []
+    } else if guest_read_vec(cs_va, size.to_u64()) is .Some(b) {
+        doc.checksum = move b
+    } else {
+        st.dia_docs.insert(e.id, move doc)
+        return E_POINTER
+    }
+    st.dia_docs.insert(e.id, move doc)
+    S_OK
+}
+
+priv fn dispatch_dia_doc_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    match slot {
+        0u32 => i32_to_rax(dia_doc_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => dia_doc_addref(mut st, a.rcx).to_u64()
+        2u32 => dia_doc_release(mut st, a.rcx).to_u64()
+        3u32 => i32_to_rax(dia_doc_set_source(mut st, a.rcx, a.u32(1u64), a.r8))
+        4u32 => i32_to_rax(dia_doc_set_checksum(mut st, a.rcx, a.rdx, a.u32(2u64), a.r9))
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SymWriter (multi-interface: ISymUnmanagedWriter5 [view 0] + IPdbWriter [view 1])
+// ---------------------------------------------------------------------------
+
+priv fn dia_writer_qi(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    expected_view: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null(ppv_va)
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
+    if e.view != expected_view { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let out_off: u64 = if guid_eq(iid, IID_IUNKNOWN)
+        || guid_eq(iid, IID_ISYM_UNMANAGED_WRITER)
+        || guid_eq(iid, IID_ISYM_UNMANAGED_WRITER2)
+        || guid_eq(iid, IID_ISYM_UNMANAGED_WRITER3)
+        || guid_eq(iid, IID_ISYM_UNMANAGED_WRITER4)
+        || guid_eq(iid, IID_ISYM_UNMANAGED_WRITER5)
+    {
+        0u64
+    } else if guid_eq(iid, IID_IPDB_WRITER) {
+        8u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(w) = st.dia_writers.remove(e.id) else { return E_INVALIDARG }
+    w.refs += 1u32
+    let base = w.base
+    st.dia_writers.insert(e.id, move w)
+    let _ = guest_wr_u64(ppv_va, base + out_off)
+    S_OK
+}
+
+priv fn dia_writer_addref(mut st: DotnetAuxState, this_va: u64, expected_view: u32) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return 0u32 }
+    if e.view != expected_view { return 0u32 }
+    let .Some(w) = st.dia_writers.remove(e.id) else { return 0u32 }
+    w.refs += 1u32
+    let r = w.refs
+    st.dia_writers.insert(e.id, move w)
+    r
+}
+
+priv fn dia_writer_release(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    expected_view: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return 0u32 }
+    if e.view != expected_view { return 0u32 }
+    let .Some(w) = st.dia_writers.remove(e.id) else { return 0u32 }
+    if w.refs <= 1u32 {
+        if st.dia_live_objects > 0u32 { st.dia_live_objects -= 1u32 }
+        free_com_header(mut st, w.base, 2u32)
+        return 0u32
+    }
+    w.refs -= 1u32
+    let r = w.refs
+    st.dia_writers.insert(e.id, move w)
+    r
+}
+
+priv fn dia_create_sym_writer(
+    mut st: DotnetAuxState,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null(ppv_va)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 2] = [VT_DIA_SYM_WRITER, VT_DIA_PDB_WRITER]
+    let .Some(base) = alloc_com_header(mut st, KIND_DIA_SYM_WRITER, id, views) else {
+        return E_OUTOFMEMORY
+    }
+    let now = DotnetAuxHost.unix_timestamp_secs()
+    let g = make_pdb_guid(id)
+    st.dia_writers.insert(
+        id,
+        DiaWriterObj {
+            refs: 1u32
+            base
+            pdb_guid: g
+            pdb_timestamp: now
+            pdb_age: 1u32
+            pdb_filename: ""
+            entry_point: 0u32
+            next_scope_id: 1u32
+        },
+    )
+    st.dia_live_objects += 1u32
+    let hr = dia_writer_qi(mut st, base, 0u32, riid_va, ppv_va)
+    let _ = dia_writer_release(mut st, base, 0u32)
+    hr
+}
+
+priv fn dia_sw_define_document(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    url_va: u64,
+    ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
+    if e.view != 0u32 { return E_INVALIDARG }
+    if ret_va == 0u64 { return E_POINTER }
+    let url = read_wide_z_opt(url_va, 4096u64) ?? ""
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_DIA_DOC_WRITER]
+    let .Some(base) = alloc_com_header(mut st, KIND_DIA_DOC_WRITER, id, views) else {
+        return E_OUTOFMEMORY
+    }
+    st.dia_docs.insert(
+        id,
+        DiaDocObj {
+            refs: 1u32
+            base
+            url
+            source: []
+            checksum_alg: GUID_ZERO
+            checksum: []
+        },
+    )
+    st.dia_live_objects += 1u32
+    let _ = guest_wr_u64(ret_va, base)
+    S_OK
+}
+
+priv fn dia_sw_set_entry_point(mut st: DotnetAuxState, this_va: u64, entry: u32) -> i32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
+    if e.view != 0u32 { return E_INVALIDARG }
+    let .Some(w) = st.dia_writers.remove(e.id) else { return E_INVALIDARG }
+    w.entry_point = entry
+    st.dia_writers.insert(e.id, move w)
+    S_OK
+}
+
+priv fn dia_sw_open_scope(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    ret_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
+    if e.view != 0u32 { return E_INVALIDARG }
+    if ret_va == 0u64 { return E_POINTER }
+    let .Some(w) = st.dia_writers.remove(e.id) else { return E_INVALIDARG }
+    let sid = w.next_scope_id
+    let nxt = wrap_add32(sid, 1u32)
+    w.next_scope_id = if nxt == 0u32 { 1u32 } else { nxt }
+    st.dia_writers.insert(e.id, move w)
+    let _ = guest_wr_u32(ret_va, sid)
+    S_OK
+}
+
+priv fn dia_sw_initialize(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    filename_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
+    if e.view != 0u32 { return E_INVALIDARG }
+    let .Some(w) = st.dia_writers.remove(e.id) else { return E_INVALIDARG }
+    if read_wide_z_opt(filename_va, 4096u64) is .Some(fname) {
+        w.pdb_filename = move fname
+    }
+    w.pdb_timestamp = DotnetAuxHost.unix_timestamp_secs()
+    st.dia_writers.insert(e.id, move w)
+    S_OK
+}
+
+priv fn dia_sw_get_debug_info(
+    st: DotnetAuxState,
+    this_va: u64,
+    idd_va: u64,
+    c_data: u32,
+    pc_data_va: u64,
+    data_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
+    if e.view != 0u32 { return E_INVALIDARG }
+    let .Some(w) = st.dia_writers.get_view(e.id) else { return E_INVALIDARG }
+    let pdb_guid = w.pdb_guid
+    let pdb_age = w.pdb_age
+    let pdb_ts = w.pdb_timestamp
+    let name_bytes = std.bytes.of_str(w.pdb_filename)
+    name_bytes.push(0u8)
+    let data_size = (24u64 + name_bytes.len()).to_u32()
+
+    if pc_data_va != 0u64 { let _ = guest_wr_u32(pc_data_va, data_size) }
+    if idd_va != 0u64 {
+        let _ = guest_wr_u32(idd_va, 0u32)
+        let _ = guest_wr_u32(idd_va + 4u64, pdb_ts)
+        let _ = guest_wr_u16(idd_va + 8u64, 0u16)
+        let _ = guest_wr_u16(idd_va + 10u64, 0u16)
+        let _ = guest_wr_u32(idd_va + 12u64, IMAGE_DEBUG_TYPE_CODEVIEW)
+        let _ = guest_wr_u32(idd_va + 16u64, data_size)
+    }
+    if data_va != 0u64 {
+        if c_data < data_size { return E_INSUFFICIENT_BUFFER }
+        let sig: [u8; 4] = [82u8, 83u8, 68u8, 83u8] // "RSDS"
+        let _ = guest_write_slice(data_va, sig)
+        let _ = write_guest_guid(data_va + 4u64, pdb_guid)
+        let _ = guest_wr_u32(data_va + 20u64, pdb_age)
+        let _ = guest_write_slice(data_va + 24u64, name_bytes.view_of())
+    }
+    S_OK
+}
+
+priv fn dispatch_dia_sym_writer_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    match slot {
+        0u32 => i32_to_rax(dia_writer_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
+        1u32 => dia_writer_addref(mut st, a.rcx, 0u32).to_u64()
+        2u32 => dia_writer_release(mut st, a.rcx, 0u32).to_u64()
+        3u32 => i32_to_rax(dia_sw_define_document(mut st, a.rcx, a.rdx, a.arg(5u64)))
+        4u32 => i32_to_rax(dia_sw_set_entry_point(mut st, a.rcx, a.u32(1u64)))
+        7u32 => i32_to_rax(dia_sw_open_scope(mut st, a.rcx, a.r8))
+        20u32 => i32_to_rax(dia_sw_initialize(mut st, a.rcx, a.r8))
+        21u32 | 32u32 => i32_to_rax(dia_sw_get_debug_info(st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64)))
+        24u32 => {
+            let final_va = a.arg(5u64)
+            let chosen = if final_va != 0u64 { final_va } else { a.r8 }
+            i32_to_rax(dia_sw_initialize(mut st, a.rcx, chosen))
+        }
+        _ => i32_to_rax(S_OK)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPdbWriter (8 slots, view 1)
+// ---------------------------------------------------------------------------
+
+priv fn dia_pdb_set_path(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    fullpath_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
+    if e.view != 1u32 { return E_INVALIDARG }
+    if read_wide_z_opt(fullpath_va, 4096u64) is .Some(p) {
+        if st.dia_writers.remove(e.id) is .Some(w) {
+            w.pdb_filename = move p
+            st.dia_writers.insert(e.id, move w)
+        }
+    }
+    S_OK
+}
+
+priv fn dia_pdb_get_path(
+    st: DotnetAuxState,
+    this_va: u64,
+    cc_data: u32,
+    pcc_va: u64,
+    path_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
+    if e.view != 1u32 { return E_INVALIDARG }
+    let .Some(w) = st.dia_writers.get_view(e.id) else { return E_INVALIDARG }
+    let needed = (utf16_len(w.pdb_filename) + 1u64).to_u32()
+    if pcc_va != 0u64 { let _ = guest_wr_u32(pcc_va, needed) }
+    if path_va != 0u64 {
+        if cc_data < needed { return E_INSUFFICIENT_BUFFER }
+        write_wide_z_trunc(path_va, cc_data.to_u64(), w.pdb_filename)
+    }
+    S_OK
+}
+
+priv fn dia_pdb_get_sig_age(
+    st: DotnetAuxState,
+    this_va: u64,
+    ts_va: u64,
+    age_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_SYM_WRITER) else { return E_INVALIDARG }
+    if e.view != 1u32 { return E_INVALIDARG }
+    let .Some(w) = st.dia_writers.get_view(e.id) else { return E_INVALIDARG }
+    if ts_va != 0u64 { let _ = guest_wr_u32(ts_va, w.pdb_timestamp) }
+    if age_va != 0u64 { let _ = guest_wr_u32(age_va, w.pdb_age) }
+    S_OK
+}
+
+priv fn dispatch_dia_pdb_writer_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    match slot {
+        0u32 => i32_to_rax(dia_writer_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
+        1u32 => dia_writer_addref(mut st, a.rcx, 1u32).to_u64()
+        2u32 => dia_writer_release(mut st, a.rcx, 1u32).to_u64()
+        3u32 => i32_to_rax(dia_pdb_set_path(mut st, a.rcx, a.rdx))
+        4u32 | 5u32 => i32_to_rax(S_OK)
+        6u32 => i32_to_rax(dia_pdb_get_path(st, a.rcx, a.u32(1u64), a.r8, a.r9))
+        7u32 => i32_to_rax(dia_pdb_get_sig_age(st, a.rcx, a.rdx, a.r8))
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IClassFactory (5 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dia_cf_qi(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null(ppv_va)
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_CLASS_FACTORY) else { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_ICLASS_FACTORY) {
+        return E_NOINTERFACE
+    }
+    let .Some(refs) = st.dia_factories.remove(e.id) else { return E_INVALIDARG }
+    st.dia_factories.insert(e.id, refs + 1u32)
+    let _ = guest_wr_u64(ppv_va, e.base)
+    S_OK
+}
+
+priv fn dia_cf_addref(mut st: DotnetAuxState, this_va: u64) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_CLASS_FACTORY) else { return 0u32 }
+    let .Some(refs) = st.dia_factories.remove(e.id) else { return 0u32 }
+    let nxt = refs + 1u32
+    st.dia_factories.insert(e.id, nxt)
+    nxt
+}
+
+priv fn dia_cf_release(mut st: DotnetAuxState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_DIA_CLASS_FACTORY) else { return 0u32 }
+    let .Some(refs) = st.dia_factories.remove(e.id) else { return 0u32 }
+    if refs <= 1u32 {
+        free_com_header(mut st, e.base, 1u32)
+        return 0u32
+    }
+    let nxt = refs - 1u32
+    st.dia_factories.insert(e.id, nxt)
+    nxt
+}
+
+priv fn dia_cf_create_instance(
+    mut st: DotnetAuxState,
+    outer_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null(ppv_va)
+    if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
+    dia_create_sym_writer(mut st, riid_va, ppv_va)
+}
+
+priv fn dispatch_dia_cf_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    match slot {
+        0u32 => i32_to_rax(dia_cf_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => dia_cf_addref(mut st, a.rcx).to_u64()
+        2u32 => dia_cf_release(mut st, a.rcx).to_u64()
+        3u32 => i32_to_rax(dia_cf_create_instance(mut st, a.rdx, a.r8, a.r9))
+        4u32 => i32_to_rax(S_OK)
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported diasymreader.dll entry points
+// ---------------------------------------------------------------------------
+
+priv fn api_dia_get_class_object(
+    mut st: DotnetAuxState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    guest_wr_null(ppv_va)
+    if rclsid_va == 0u64 || riid_va == 0u64 || ppv_va == 0u64 {
+        return E_INVALIDARG
+    }
+    let .Some(clsid) = read_guest_guid(rclsid_va) else { return E_INVALIDARG }
+    if !guid_eq(clsid, CLSID_COR_SYM_WRITER_SXS) {
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_DIA_CLASS_FACTORY]
+    let .Some(base) = alloc_com_header(mut st, KIND_DIA_CLASS_FACTORY, id, views) else {
+        return E_OUTOFMEMORY
+    }
+    st.dia_factories.insert(id, 1u32)
+    let hr = dia_cf_qi(mut st, base, riid_va, ppv_va)
+    let _ = dia_cf_release(mut st, base)
+    hr
+}
+
+priv fn api_dia_can_unload_now(st: DotnetAuxState) -> i32 {
+    if st.dia_live_objects == 0u32 { S_OK } else { S_FALSE }
+}
+
+priv fn api_dia_create_ngen_pdb_writer(pp_writer_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    guest_wr_null(pp_writer_va)
+    E_NOTIMPL
+}

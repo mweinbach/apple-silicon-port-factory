@@ -1,0 +1,916 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/clr/metadata.rs and
+// crates/win32-rt/src/misc/mscoree/{identity,tokens,hash}.rs (adapted from
+// Wine 12.0-rc2 dlls/fusion/assembly.c).
+// Copyright 2008 James Hawkins
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Pure-Blood ECMA-335 PE32/PE32+ `IMAGE_COR20_HEADER`, `BSJB` metadata root,
+/// `#~`/`#-` compressed table reader, heap slice accessors, strong-name public
+/// key token verification (delegating SHA-1 to `DotnetAuxHost`), and Fusion
+/// assembly identity query matching for `rometadata.dll`.
+namespace win32_t3_dotnet_aux
+
+priv const MD_BSJB_SIG: u32 = 0x424A_5342u32
+priv const MD_MAX_KEY_LEN: u64 = 2080u64 // 32 + 16384 / 8
+priv const MD_ECMA_KEY: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+priv const TBL_MODULE: u8 = 0x00u8
+priv const TBL_TYPE_REF: u8 = 0x01u8
+priv const TBL_TYPE_DEF: u8 = 0x02u8
+priv const TBL_FIELD_PTR: u8 = 0x03u8
+priv const TBL_FIELD: u8 = 0x04u8
+priv const TBL_METHOD_PTR: u8 = 0x05u8
+priv const TBL_METHOD_DEF: u8 = 0x06u8
+priv const TBL_PARAM_PTR: u8 = 0x07u8
+priv const TBL_PARAM: u8 = 0x08u8
+priv const TBL_INTERFACE_IMPL: u8 = 0x09u8
+priv const TBL_MEMBER_REF: u8 = 0x0Au8
+priv const TBL_CONSTANT: u8 = 0x0Bu8
+priv const TBL_CUSTOM_ATTR: u8 = 0x0Cu8
+priv const TBL_FIELD_MARSHAL: u8 = 0x0Du8
+priv const TBL_DECL_SECURITY: u8 = 0x0Eu8
+priv const TBL_CLASS_LAYOUT: u8 = 0x0Fu8
+priv const TBL_FIELD_LAYOUT: u8 = 0x10u8
+priv const TBL_STAND_ALONE_SIG: u8 = 0x11u8
+priv const TBL_EVENT_MAP: u8 = 0x12u8
+priv const TBL_EVENT_PTR: u8 = 0x13u8
+priv const TBL_EVENT: u8 = 0x14u8
+priv const TBL_PROPERTY_MAP: u8 = 0x15u8
+priv const TBL_PROPERTY_PTR: u8 = 0x16u8
+priv const TBL_PROPERTY: u8 = 0x17u8
+priv const TBL_METHOD_SEMANTICS: u8 = 0x18u8
+priv const TBL_METHOD_IMPL: u8 = 0x19u8
+priv const TBL_MODULE_REF: u8 = 0x1Au8
+priv const TBL_TYPE_SPEC: u8 = 0x1Bu8
+priv const TBL_IMPL_MAP: u8 = 0x1Cu8
+priv const TBL_FIELD_RVA: u8 = 0x1Du8
+priv const TBL_ENC_LOG: u8 = 0x1Eu8
+priv const TBL_ENC_MAP: u8 = 0x1Fu8
+priv const TBL_ASSEMBLY: u8 = 0x20u8
+priv const TBL_ASSEMBLY_PROC: u8 = 0x21u8
+priv const TBL_ASSEMBLY_OS: u8 = 0x22u8
+priv const TBL_ASSEMBLY_REF: u8 = 0x23u8
+priv const TBL_ASSEMBLY_REF_PROC: u8 = 0x24u8
+priv const TBL_ASSEMBLY_REF_OS: u8 = 0x25u8
+priv const TBL_FILE: u8 = 0x26u8
+priv const TBL_EXPORTED_TYPE: u8 = 0x27u8
+priv const TBL_MANIFEST_RES: u8 = 0x28u8
+priv const TBL_NESTED_CLASS: u8 = 0x29u8
+priv const TBL_GENERIC_PARAM: u8 = 0x2Au8
+priv const TBL_METHOD_SPEC: u8 = 0x2Bu8
+priv const TBL_GENERIC_PARAM_CONSTR: u8 = 0x2Cu8
+
+priv const CODED_TYPE_DEF_OR_REF: [u8; 3] = [TBL_TYPE_DEF, TBL_TYPE_REF, TBL_TYPE_SPEC]
+priv const CODED_HAS_CONSTANT: [u8; 3] = [TBL_FIELD, TBL_PARAM, TBL_PROPERTY]
+priv const CODED_HAS_CUSTOM_ATTR: [u8; 22] = [
+    TBL_METHOD_DEF, TBL_FIELD, TBL_TYPE_REF, TBL_TYPE_DEF, TBL_PARAM, TBL_INTERFACE_IMPL,
+    TBL_MEMBER_REF, TBL_MODULE, TBL_DECL_SECURITY, TBL_PROPERTY, TBL_EVENT, TBL_STAND_ALONE_SIG,
+    TBL_MODULE_REF, TBL_TYPE_SPEC, TBL_ASSEMBLY, TBL_ASSEMBLY_REF, TBL_FILE, TBL_EXPORTED_TYPE,
+    TBL_MANIFEST_RES, TBL_GENERIC_PARAM, TBL_GENERIC_PARAM_CONSTR, TBL_METHOD_SPEC,
+]
+priv const CODED_HAS_FIELD_MARSHAL: [u8; 2] = [TBL_FIELD, TBL_PARAM]
+priv const CODED_HAS_DECL_SECURITY: [u8; 3] = [TBL_TYPE_DEF, TBL_METHOD_DEF, TBL_ASSEMBLY]
+priv const CODED_MEMBER_REF_PARENT: [u8; 5] = [
+    TBL_TYPE_DEF, TBL_TYPE_REF, TBL_MODULE_REF, TBL_METHOD_DEF, TBL_TYPE_SPEC,
+]
+priv const CODED_HAS_SEMANTICS: [u8; 2] = [TBL_EVENT, TBL_PROPERTY]
+priv const CODED_METHOD_DEF_OR_REF: [u8; 2] = [TBL_METHOD_DEF, TBL_MEMBER_REF]
+priv const CODED_MEMBER_FORWARDED: [u8; 2] = [TBL_FIELD, TBL_METHOD_DEF]
+priv const CODED_IMPLEMENTATION: [u8; 3] = [TBL_FILE, TBL_ASSEMBLY_REF, TBL_EXPORTED_TYPE]
+priv const CODED_CUSTOM_ATTR_TYPE: [u8; 5] = [0xFFu8, 0xFFu8, TBL_METHOD_DEF, TBL_MEMBER_REF, 0xFFu8]
+priv const CODED_RESOLUTION_SCOPE: [u8; 4] = [TBL_MODULE, TBL_MODULE_REF, TBL_ASSEMBLY_REF, TBL_TYPE_REF]
+priv const CODED_TYPE_OR_METHOD_DEF: [u8; 2] = [TBL_TYPE_DEF, TBL_METHOD_DEF]
+
+@derive(Copy)
+priv struct MdPeSection {
+    rva: u32
+    virtual_size: u32
+    raw_offset: u32
+    raw_size: u32
+}
+
+@derive(Copy)
+priv struct MdStreamRange {
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+pub struct MdModuleRow {
+    pub name: u32
+    pub mvid: u32
+}
+
+@derive(Copy)
+pub struct MdTypeRefRow {
+    pub resolution_scope: u32
+    pub name: u32
+    pub ns: u32
+}
+
+@derive(Copy)
+pub struct MdTypeDefRow {
+    pub flags: u32
+    pub name: u32
+    pub ns: u32
+    pub extends: u32
+    pub field_list: u32
+    pub method_list: u32
+}
+
+@derive(Copy)
+pub struct MdFieldRow {
+    pub flags: u16
+    pub name: u32
+    pub signature: u32
+}
+
+@derive(Copy)
+pub struct MdMethodDefRow {
+    pub rva: u32
+    pub impl_flags: u16
+    pub flags: u16
+    pub name: u32
+    pub signature: u32
+}
+
+@derive(Copy)
+pub struct MdAssemblyRow {
+    pub hash_alg: u32
+    pub version: [u16; 4]
+    pub flags: u32
+    pub public_key: u32
+    pub name: u32
+    pub culture: u32
+    pub hash_value: u32
+}
+
+@derive(Copy)
+pub struct MdFileRow {
+    pub flags: u32
+    pub name: u32
+    pub hash_value: u32
+}
+
+@derive(Copy)
+pub struct MdExportedTypeRow {
+    pub flags: u32
+    pub type_def_id: u32
+    pub name: u32
+    pub ns: u32
+    pub implementation: u32
+}
+
+@derive(Copy)
+pub struct MdManifestResourceRow {
+    pub offset: u32
+    pub flags: u32
+    pub name: u32
+    pub implementation: u32
+}
+
+pub struct MdImage {
+    pub version_string: str
+    pub table_counts: [u32; 64]
+    pub cor20_flags: u32
+    pub root: Vec<u8>
+    pub strings_heap: Vec<u8>
+    pub us_heap: Vec<u8>
+    pub guid_heap: Vec<u8>
+    pub blob_heap: Vec<u8>
+    pub modules: Vec<MdModuleRow>
+    pub type_refs: Vec<MdTypeRefRow>
+    pub type_defs: Vec<MdTypeDefRow>
+    pub fields: Vec<MdFieldRow>
+    pub method_defs: Vec<MdMethodDefRow>
+    pub assemblies: Vec<MdAssemblyRow>
+    pub assembly_refs: Vec<MdAssemblyRow>
+    pub files: Vec<MdFileRow>
+    pub exported_types: Vec<MdExportedTypeRow>
+    pub manifest_resources: Vec<MdManifestResourceRow>
+}
+
+priv fn md_u8(b: [u8], o: u64) -> Option<u8> {
+    if o < b.len() { .Some(b[o]) } else { .None }
+}
+
+priv fn md_u16(b: [u8], o: u64) -> Option<u16> {
+    let .Some(end) = checked_add64(o, 2u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(b[o].to_u16() | (b[o + 1u64].to_u16() << 8u16))
+}
+
+priv fn md_u32(b: [u8], o: u64) -> Option<u32> {
+    let .Some(end) = checked_add64(o, 4u64) else { return .None }
+    if end > b.len() { return .None }
+    .Some(
+        b[o].to_u32()
+            | (b[o + 1u64].to_u32() << 8u32)
+            | (b[o + 2u64].to_u32() << 16u32)
+            | (b[o + 3u64].to_u32() << 24u32),
+    )
+}
+
+priv fn md_u64(b: [u8], o: u64) -> Option<u64> {
+    let .Some(lo) = md_u32(b, o) else { return .None }
+    let .Some(hi) = md_u32(b, o + 4u64) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+priv fn md_idx(b: [u8], o: u64, wide: bool) -> Option<(u32, u64)> {
+    if wide {
+        let .Some(v) = md_u32(b, o) else { return .None }
+        .Some((v, o + 4u64))
+    } else {
+        let .Some(v) = md_u16(b, o) else { return .None }
+        .Some((v.to_u32(), o + 2u64))
+    }
+}
+
+priv fn md_copy_slice(b: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end { out.push(b[i]) }
+    out
+}
+
+priv fn md_read_cstr(b: [u8], start: u64) -> str {
+    if start >= b.len() { return "" }
+    let end = start
+    while end < b.len() && b[end] != 0u8 { end += 1u64 }
+    let raw = md_copy_slice(b, start, end)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Decode an ECMA-335 compressed unsigned integer (II.23.2), returning `(value, next_pos)`.
+priv fn md_read_compressed_uint(b: [u8], pos: u64) -> Option<(u32, u64)> {
+    let .Some(b0) = md_u8(b, pos) else { return .None }
+    if (b0 & 0x80u8) == 0u8 {
+        return .Some((b0.to_u32(), pos + 1u64))
+    }
+    if (b0 & 0xC0u8) == 0x80u8 {
+        let .Some(b1) = md_u8(b, pos + 1u64) else { return .None }
+        return .Some((((b0 & 0x3Fu8).to_u32() << 8u32) | b1.to_u32(), pos + 2u64))
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 {
+        let .Some(b1) = md_u8(b, pos + 1u64) else { return .None }
+        let .Some(b2) = md_u8(b, pos + 2u64) else { return .None }
+        let .Some(b3) = md_u8(b, pos + 3u64) else { return .None }
+        let v = ((b0 & 0x1Fu8).to_u32() << 24u32)
+            | (b1.to_u32() << 16u32)
+            | (b2.to_u32() << 8u32)
+            | b3.to_u32()
+        return .Some((v, pos + 4u64))
+    }
+    .None
+}
+
+priv fn md_decode_coded(raw: u32, tag_bits: u32, tables: [u8]) -> u32 {
+    if raw == 0u32 { return 0u32 }
+    let mask = (1u32 << tag_bits) - 1u32
+    let tag = (raw & mask).to_u64()
+    let rid = raw >> tag_bits
+    if rid == 0u32 || tag >= tables.len() { return 0u32 }
+    let t = tables[tag]
+    if t == 0xFFu8 { 0u32 } else { (t.to_u32() << 24u32) | rid }
+}
+
+priv fn md_tbl_wide(counts: [u32; 64], t: u8) -> bool {
+    counts[t.to_u64()] >= 65_536u32
+}
+
+priv fn md_tbl_sz(counts: [u32; 64], t: u8) -> u64 {
+    if md_tbl_wide(counts, t) { 4u64 } else { 2u64 }
+}
+
+priv fn md_coded_wide(counts: [u32; 64], tag_bits: u32, tables: [u8]) -> bool {
+    let limit = 1u32 << (16u32 - tag_bits)
+    for i in 0u64..tables.len() {
+        let t = tables[i]
+        if t != 0xFFu8 && counts[t.to_u64()] >= limit { return true }
+    }
+    false
+}
+
+priv fn md_coded_sz(counts: [u32; 64], tag_bits: u32, tables: [u8]) -> u64 {
+    if md_coded_wide(counts, tag_bits, tables) { 4u64 } else { 2u64 }
+}
+
+priv fn md_rva_to_off(sections: [MdPeSection], hdr_sz: u32, data_len: u64, rva: u32) -> Option<u64> {
+    if rva < hdr_sz {
+        let o = rva.to_u64()
+        return if o < data_len { .Some(o) } else { .None }
+    }
+    for i in 0u64..sections.len() {
+        let s = sections[i]
+        let span = max_u32(s.raw_size, s.virtual_size)
+        let rva64 = rva.to_u64()
+        let srva = s.rva.to_u64()
+        if rva64 >= srva && rva64 < srva + span.to_u64() {
+            let delta = rva64 - srva
+            if delta >= s.raw_size.to_u64() { return .None }
+            let off = s.raw_offset.to_u64() + delta
+            return if off < data_len { .Some(off) } else { .None }
+        }
+    }
+    .None
+}
+
+priv struct MdStreams {
+    version_string: str
+    tables_stream: Vec<u8>
+    strings_heap: Vec<u8>
+    us_heap: Vec<u8>
+    guid_heap: Vec<u8>
+    blob_heap: Vec<u8>
+}
+
+priv fn md_parse_streams(md: [u8]) -> Option<MdStreams> {
+    if md.len() < 16u64 { return .None }
+    if (md_u32(md, 0u64) ?? 0u32) != MD_BSJB_SIG { return .None }
+    let ver_len = (md_u32(md, 12u64) ?? 0u32).to_u64()
+    let .Some(ver_end) = checked_add64(16u64, ver_len) else { return .None }
+    if ver_end > md.len() { return .None }
+    let nul = 16u64
+    while nul < ver_end && md[nul] != 0u8 { nul += 1u64 }
+    let ver_raw = md_copy_slice(md, 16u64, nul)
+    let version_string = std.text.from_utf8_lossy(ver_raw.view_of())
+
+    let .Some(aligned_pre) = checked_add64(ver_end, 3u64) else { return .None }
+    let aligned = aligned_pre & 0xFFFF_FFFF_FFFF_FFFCu64
+    let .Some(num_streams_u16) = md_u16(md, aligned + 2u64) else { return .None }
+    let num_streams = num_streams_u16.to_u64()
+    let cur = aligned + 4u64
+
+    let tables_stream: Vec<u8> = []
+    let strings_heap: Vec<u8> = []
+    let us_heap: Vec<u8> = []
+    let guid_heap: Vec<u8> = []
+    let blob_heap: Vec<u8> = []
+    let ranges: Vec<MdStreamRange> = []
+
+    for _ in 0u64..num_streams {
+        let .Some(hdr_end) = checked_add64(cur, 8u64) else { return .None }
+        if hdr_end > md.len() { return .None }
+        let s_off = (md_u32(md, cur) ?? 0u32).to_u64()
+        let s_size = (md_u32(md, cur + 4u64) ?? 0u32).to_u64()
+        cur = hdr_end
+        let name_end = cur
+        while name_end < md.len() && md[name_end] != 0u8 { name_end += 1u64 }
+        if name_end >= md.len() { return .None }
+        let name_raw = md_copy_slice(md, cur, name_end)
+        let name = std.text.from_utf8_lossy(name_raw.view_of())
+        let name_len = name_end - cur
+        cur += (name_len + 4u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+        if cur > md.len() { return .None }
+
+        let .Some(s_end) = checked_add64(s_off, s_size) else { return .None }
+        if s_end > md.len() { return .None }
+        if s_size != 0u64 {
+            ranges.push(MdStreamRange { start: s_off, end: s_end })
+        }
+        if name == "#~" || name == "#-" {
+            tables_stream = md_copy_slice(md, s_off, s_end)
+        } else if name == "#Strings" {
+            strings_heap = md_copy_slice(md, s_off, s_end)
+        } else if name == "#US" {
+            us_heap = md_copy_slice(md, s_off, s_end)
+        } else if name == "#GUID" {
+            guid_heap = md_copy_slice(md, s_off, s_end)
+        } else if name == "#Blob" {
+            blob_heap = md_copy_slice(md, s_off, s_end)
+        }
+    }
+
+    // Insertion sort ranges and reject directory or inter-stream overlap.
+    for i in 1u64..ranges.len() {
+        let j = i
+        while j > 0u64 && ranges[j].start < ranges[j - 1u64].start {
+            let tmp = ranges[j]
+            ranges[j] = ranges[j - 1u64]
+            ranges[j - 1u64] = tmp
+            j -= 1u64
+        }
+    }
+    if ranges.len() > 0u64 && ranges[0u64].start < cur { return .None }
+    for i in 1u64..ranges.len() {
+        if ranges[i - 1u64].end > ranges[i].start { return .None }
+    }
+    .Some(MdStreams {
+        version_string
+        tables_stream: move tables_stream
+        strings_heap: move strings_heap
+        us_heap: move us_heap
+        guid_heap: move guid_heap
+        blob_heap: move blob_heap
+    })
+}
+
+priv fn md_parse_tables(mut img: MdImage, t: [u8]) -> bool {
+    if t.len() < 24u64 { return false }
+    let heap_sizes = md_u8(t, 6u64) ?? 0u8
+    let valid = md_u64(t, 8u64) ?? 0u64
+    let cur: u64 = 24u64
+    let counts: [u32; 64] = [0u32; 64]
+    for i in 0u64..64u64 {
+        if (valid & (1u64 << i)) != 0u64 {
+            let .Some(c) = md_u32(t, cur) else { return false }
+            counts[i] = c
+            cur += 4u64
+        }
+    }
+    if (heap_sizes & 0x40u8) != 0u8 { cur += 4u64 }
+    if cur > t.len() { return false }
+    for i in 0u64..64u64 {
+        if counts[i] > 0x00FF_FFFFu32 { return false }
+    }
+    img.table_counts = counts
+    let str_w = (heap_sizes & 0x01u8) != 0u8
+    let guid_w = (heap_sizes & 0x02u8) != 0u8
+    let blob_w = (heap_sizes & 0x04u8) != 0u8
+    let str_sz: u64 = if str_w { 4u64 } else { 2u64 }
+    let guid_sz: u64 = if guid_w { 4u64 } else { 2u64 }
+    let blob_sz: u64 = if blob_w { 4u64 } else { 2u64 }
+
+    for tid_u64 in 0u64..64u64 {
+        let n = counts[tid_u64].to_u64()
+        if n == 0u64 { continue }
+        let tid = tid_u64.to_u8()
+        match tid {
+            0x00u8 => { // Module
+                for _ in 0u64..n {
+                    cur += 2u64
+                    let .Some((name, c1)) = md_idx(t, cur, str_w) else { return false }
+                    let .Some((mvid, c2)) = md_idx(t, c1, guid_w) else { return false }
+                    cur = c2 + guid_sz * 2u64
+                    img.modules.push(MdModuleRow { name, mvid })
+                }
+            }
+            0x01u8 => { // TypeRef
+                let rs_w = md_coded_wide(counts, 2u32, CODED_RESOLUTION_SCOPE)
+                for _ in 0u64..n {
+                    let .Some((rs_raw, c1)) = md_idx(t, cur, rs_w) else { return false }
+                    let .Some((name, c2)) = md_idx(t, c1, str_w) else { return false }
+                    let .Some((ns, c3)) = md_idx(t, c2, str_w) else { return false }
+                    cur = c3
+                    img.type_refs.push(MdTypeRefRow {
+                        resolution_scope: md_decode_coded(rs_raw, 2u32, CODED_RESOLUTION_SCOPE)
+                        name
+                        ns
+                    })
+                }
+            }
+            0x02u8 => { // TypeDef
+                let ext_w = md_coded_wide(counts, 2u32, CODED_TYPE_DEF_OR_REF)
+                let f_w = md_tbl_wide(counts, TBL_FIELD)
+                let m_w = md_tbl_wide(counts, TBL_METHOD_DEF)
+                for _ in 0u64..n {
+                    let .Some(flags) = md_u32(t, cur) else { return false }
+                    let .Some((name, c1)) = md_idx(t, cur + 4u64, str_w) else { return false }
+                    let .Some((ns, c2)) = md_idx(t, c1, str_w) else { return false }
+                    let .Some((ext_raw, c3)) = md_idx(t, c2, ext_w) else { return false }
+                    let .Some((fl, c4)) = md_idx(t, c3, f_w) else { return false }
+                    let .Some((ml, c5)) = md_idx(t, c4, m_w) else { return false }
+                    cur = c5
+                    img.type_defs.push(MdTypeDefRow {
+                        flags
+                        name
+                        ns
+                        extends: md_decode_coded(ext_raw, 2u32, CODED_TYPE_DEF_OR_REF)
+                        field_list: fl
+                        method_list: ml
+                    })
+                }
+            }
+            0x03u8 => { cur += n * md_tbl_sz(counts, TBL_FIELD) }
+            0x04u8 => { // Field
+                for _ in 0u64..n {
+                    let .Some(flags) = md_u16(t, cur) else { return false }
+                    let .Some((name, c1)) = md_idx(t, cur + 2u64, str_w) else { return false }
+                    let .Some((sig, c2)) = md_idx(t, c1, blob_w) else { return false }
+                    cur = c2
+                    img.fields.push(MdFieldRow { flags, name, signature: sig })
+                }
+            }
+            0x05u8 => { cur += n * md_tbl_sz(counts, TBL_METHOD_DEF) }
+            0x06u8 => { // MethodDef
+                let p_sz = md_tbl_sz(counts, TBL_PARAM)
+                for _ in 0u64..n {
+                    let .Some(rva) = md_u32(t, cur) else { return false }
+                    let .Some(impl_flags) = md_u16(t, cur + 4u64) else { return false }
+                    let .Some(flags) = md_u16(t, cur + 6u64) else { return false }
+                    let .Some((name, c1)) = md_idx(t, cur + 8u64, str_w) else { return false }
+                    let .Some((sig, c2)) = md_idx(t, c1, blob_w) else { return false }
+                    cur = c2 + p_sz
+                    img.method_defs.push(MdMethodDefRow { rva, impl_flags, flags, name, signature: sig })
+                }
+            }
+            0x07u8 => { cur += n * md_tbl_sz(counts, TBL_PARAM) }
+            0x08u8 => { cur += n * (4u64 + str_sz) }
+            0x09u8 => { cur += n * (md_tbl_sz(counts, TBL_TYPE_DEF) + md_coded_sz(counts, 2u32, CODED_TYPE_DEF_OR_REF)) }
+            0x0Au8 => { cur += n * (md_coded_sz(counts, 3u32, CODED_MEMBER_REF_PARENT) + str_sz + blob_sz) }
+            0x0Bu8 => { cur += n * (2u64 + md_coded_sz(counts, 2u32, CODED_HAS_CONSTANT) + blob_sz) }
+            0x0Cu8 => { cur += n * (md_coded_sz(counts, 5u32, CODED_HAS_CUSTOM_ATTR) + md_coded_sz(counts, 3u32, CODED_CUSTOM_ATTR_TYPE) + blob_sz) }
+            0x0Du8 => { cur += n * (md_coded_sz(counts, 1u32, CODED_HAS_FIELD_MARSHAL) + blob_sz) }
+            0x0Eu8 => { cur += n * (2u64 + md_coded_sz(counts, 2u32, CODED_HAS_DECL_SECURITY) + blob_sz) }
+            0x0Fu8 => { cur += n * (6u64 + md_tbl_sz(counts, TBL_TYPE_DEF)) }
+            0x10u8 => { cur += n * (4u64 + md_tbl_sz(counts, TBL_FIELD)) }
+            0x11u8 => { cur += n * blob_sz }
+            0x12u8 => { cur += n * (md_tbl_sz(counts, TBL_TYPE_DEF) + md_tbl_sz(counts, TBL_EVENT)) }
+            0x13u8 => { cur += n * md_tbl_sz(counts, TBL_EVENT) }
+            0x14u8 => { cur += n * (2u64 + str_sz + md_coded_sz(counts, 2u32, CODED_TYPE_DEF_OR_REF)) }
+            0x15u8 => { cur += n * (md_tbl_sz(counts, TBL_TYPE_DEF) + md_tbl_sz(counts, TBL_PROPERTY)) }
+            0x16u8 => { cur += n * md_tbl_sz(counts, TBL_PROPERTY) }
+            0x17u8 => { cur += n * (2u64 + str_sz + blob_sz) }
+            0x18u8 => { cur += n * (2u64 + md_tbl_sz(counts, TBL_METHOD_DEF) + md_coded_sz(counts, 1u32, CODED_HAS_SEMANTICS)) }
+            0x19u8 => { cur += n * (md_tbl_sz(counts, TBL_TYPE_DEF) + md_coded_sz(counts, 1u32, CODED_METHOD_DEF_OR_REF) * 2u64) }
+            0x1Au8 => { cur += n * str_sz }
+            0x1Bu8 => { cur += n * blob_sz }
+            0x1Cu8 => { cur += n * (2u64 + md_coded_sz(counts, 1u32, CODED_MEMBER_FORWARDED) + str_sz + md_tbl_sz(counts, TBL_MODULE_REF)) }
+            0x1Du8 => { cur += n * (4u64 + md_tbl_sz(counts, TBL_FIELD)) }
+            0x1Eu8 => { cur += n * 8u64 }
+            0x1Fu8 => { cur += n * 4u64 }
+            0x20u8 | 0x23u8 => { // Assembly / AssemblyRef
+                let is_ref = tid == 0x23u8
+                for _ in 0u64..n {
+                    let hash_alg = 0u32
+                    if !is_ref {
+                        let .Some(ha) = md_u32(t, cur) else { return false }
+                        hash_alg = ha
+                        cur += 4u64
+                    }
+                    let ver: [u16; 4] = [0u16; 4]
+                    for k in 0u64..4u64 {
+                        let .Some(vp) = md_u16(t, cur) else { return false }
+                        ver[k] = vp
+                        cur += 2u64
+                    }
+                    let .Some(flags) = md_u32(t, cur) else { return false }
+                    let .Some((pk, c1)) = md_idx(t, cur + 4u64, blob_w) else { return false }
+                    let .Some((name, c2)) = md_idx(t, c1, str_w) else { return false }
+                    let .Some((cult, c3)) = md_idx(t, c2, str_w) else { return false }
+                    cur = c3
+                    let hv = 0u32
+                    if is_ref {
+                        let .Some((hval, c4)) = md_idx(t, cur, blob_w) else { return false }
+                        hv = hval
+                        cur = c4
+                    }
+                    let row = MdAssemblyRow { hash_alg, version: ver, flags, public_key: pk, name, culture: cult, hash_value: hv }
+                    if is_ref { img.assembly_refs.push(row) } else { img.assemblies.push(row) }
+                }
+            }
+            0x21u8 => { cur += n * 4u64 }
+            0x22u8 => { cur += n * 12u64 }
+            0x24u8 => { cur += n * (4u64 + md_tbl_sz(counts, TBL_ASSEMBLY_REF)) }
+            0x25u8 => { cur += n * (12u64 + md_tbl_sz(counts, TBL_ASSEMBLY_REF)) }
+            0x26u8 => { // File
+                for _ in 0u64..n {
+                    let .Some(flags) = md_u32(t, cur) else { return false }
+                    let .Some((name, c1)) = md_idx(t, cur + 4u64, str_w) else { return false }
+                    let .Some((hv, c2)) = md_idx(t, c1, blob_w) else { return false }
+                    cur = c2
+                    img.files.push(MdFileRow { flags, name, hash_value: hv })
+                }
+            }
+            0x27u8 => { // ExportedType
+                let impl_w = md_coded_wide(counts, 2u32, CODED_IMPLEMENTATION)
+                for _ in 0u64..n {
+                    let .Some(flags) = md_u32(t, cur) else { return false }
+                    let .Some(td_id) = md_u32(t, cur + 4u64) else { return false }
+                    let .Some((name, c1)) = md_idx(t, cur + 8u64, str_w) else { return false }
+                    let .Some((ns, c2)) = md_idx(t, c1, str_w) else { return false }
+                    let .Some((coded, c3)) = md_idx(t, c2, impl_w) else { return false }
+                    cur = c3
+                    img.exported_types.push(MdExportedTypeRow {
+                        flags
+                        type_def_id: td_id
+                        name
+                        ns
+                        implementation: md_decode_coded(coded, 2u32, CODED_IMPLEMENTATION)
+                    })
+                }
+            }
+            0x28u8 => { // ManifestResource
+                let impl_w = md_coded_wide(counts, 2u32, CODED_IMPLEMENTATION)
+                for _ in 0u64..n {
+                    let .Some(offset) = md_u32(t, cur) else { return false }
+                    let .Some(flags) = md_u32(t, cur + 4u64) else { return false }
+                    let .Some((name, c1)) = md_idx(t, cur + 8u64, str_w) else { return false }
+                    let .Some((coded, c2)) = md_idx(t, c1, impl_w) else { return false }
+                    cur = c2
+                    img.manifest_resources.push(MdManifestResourceRow {
+                        offset
+                        flags
+                        name
+                        implementation: md_decode_coded(coded, 2u32, CODED_IMPLEMENTATION)
+                    })
+                }
+            }
+            0x29u8 => { cur += n * (md_tbl_sz(counts, TBL_TYPE_DEF) * 2u64) }
+            0x2Au8 => { cur += n * (4u64 + md_coded_sz(counts, 1u32, CODED_TYPE_OR_METHOD_DEF) + str_sz) }
+            0x2Bu8 => { cur += n * (md_coded_sz(counts, 1u32, CODED_METHOD_DEF_OR_REF) + blob_sz) }
+            0x2Cu8 => { cur += n * (md_tbl_sz(counts, TBL_GENERIC_PARAM) + md_coded_sz(counts, 2u32, CODED_TYPE_DEF_OR_REF)) }
+            _ => return false
+        }
+        if cur > t.len() { return false }
+    }
+    true
+}
+
+priv fn md_parse_bytes(data: [u8]) -> Option<MdImage> {
+    let is_bsjb = data.len() >= 4u64 && (md_u32(data, 0u64) ?? 0u32) == MD_BSJB_SIG
+    let md_start: u64 = 0u64
+    let md_end = data.len()
+    let cor20_flags = 0u32
+    if !is_bsjb {
+        if data.len() < 0x40u64 || data[0u64] != 77u8 || data[1u64] != 90u8 { return .None }
+        let pe_off = (md_u32(data, 0x3Cu64) ?? 0u32).to_u64()
+        let .Some(pe_sig) = md_u32(data, pe_off) else { return .None }
+        if pe_sig != 0x0000_4550u32 { return .None }
+        let coff_off = pe_off + 4u64
+        let .Some(num_sec_u16) = md_u16(data, coff_off + 2u64) else { return .None }
+        let .Some(opt_sz_u16) = md_u16(data, coff_off + 16u64) else { return .None }
+        let opt_off = coff_off + 20u64
+        let opt_sz = opt_sz_u16.to_u64()
+        let .Some(opt_end) = checked_add64(opt_off, opt_sz) else { return .None }
+        if opt_sz < 96u64 || opt_end > data.len() { return .None }
+        let .Some(magic) = md_u16(data, opt_off) else { return .None }
+        let is_64 = if magic == 0x020Bu16 { true } else if magic == 0x010Bu16 { false } else { return .None }
+        let .Some(hdr_sz) = md_u32(data, opt_off + 60u64) else { return .None }
+        let dd_base = if is_64 { opt_off + 112u64 } else { opt_off + 96u64 }
+        let nrva_off = if is_64 { opt_off + 108u64 } else { opt_off + 92u64 }
+        let clr_dd = dd_base + 14u64 * 8u64
+        if clr_dd + 8u64 > opt_end { return .None }
+        if (md_u32(data, nrva_off) ?? 0u32) <= 14u32 { return .None }
+        let cor_rva = md_u32(data, clr_dd) ?? 0u32
+        let cor_sz = md_u32(data, clr_dd + 4u64) ?? 0u32
+        if cor_rva == 0u32 || cor_sz < 72u32 { return .None }
+
+        let sections: Vec<MdPeSection> = Vec.with_capacity(num_sec_u16.to_u64())
+        for i in 0u64..num_sec_u16.to_u64() {
+            let so = opt_end + i * 40u64
+            let .Some(se) = checked_add64(so, 40u64) else { return .None }
+            if se > data.len() { return .None }
+            sections.push(MdPeSection {
+                virtual_size: md_u32(data, so + 8u64) ?? 0u32
+                rva: md_u32(data, so + 12u64) ?? 0u32
+                raw_size: md_u32(data, so + 16u64) ?? 0u32
+                raw_offset: md_u32(data, so + 20u64) ?? 0u32
+            })
+        }
+        let .Some(cor_off) = md_rva_to_off(sections.view_of(), hdr_sz, data.len(), cor_rva) else { return .None }
+        let cor_last = cor_rva.to_u64() + cor_sz.to_u64() - 1u64
+        if cor_last > std.u32.MAX.to_u64() { return .None }
+        if md_rva_to_off(sections.view_of(), hdr_sz, data.len(), cor_last.to_u32()) != .Some(cor_off + cor_sz.to_u64() - 1u64) {
+            return .None
+        }
+        let cb = md_u32(data, cor_off) ?? 0u32
+        if cb < 72u32 || cb > cor_sz { return .None }
+        let m_rva = md_u32(data, cor_off + 8u64) ?? 0u32
+        let m_sz = md_u32(data, cor_off + 12u64) ?? 0u32
+        cor20_flags = md_u32(data, cor_off + 16u64) ?? 0u32
+        if m_rva == 0u32 || m_sz < 16u32 { return .None }
+        let .Some(mo) = md_rva_to_off(sections.view_of(), hdr_sz, data.len(), m_rva) else { return .None }
+        let m_last = m_rva.to_u64() + m_sz.to_u64() - 1u64
+        if m_last > std.u32.MAX.to_u64() { return .None }
+        if md_rva_to_off(sections.view_of(), hdr_sz, data.len(), m_last.to_u32()) != .Some(mo + m_sz.to_u64() - 1u64) {
+            return .None
+        }
+        md_start = mo
+        md_end = mo + m_sz.to_u64()
+        if md_end > data.len() { return .None }
+    }
+    let root = md_copy_slice(data, md_start, md_end)
+    let .Some(streams) = md_parse_streams(root.view_of()) else { return .None }
+    let img = MdImage {
+        version_string: move streams.version_string
+        table_counts: [0u32; 64]
+        cor20_flags
+        root: move root
+        strings_heap: move streams.strings_heap
+        us_heap: move streams.us_heap
+        guid_heap: move streams.guid_heap
+        blob_heap: move streams.blob_heap
+        modules: []
+        type_refs: []
+        type_defs: []
+        fields: []
+        method_defs: []
+        assemblies: []
+        assembly_refs: []
+        files: []
+        exported_types: []
+        manifest_resources: []
+    }
+    if streams.tables_stream.len() > 0u64 {
+        if !md_parse_tables(mut img, streams.tables_stream.view_of()) { return .None }
+    }
+    let any_rows = false
+    for i in 0u64..64u64 {
+        if img.table_counts[i] > 0u32 { any_rows = true }
+    }
+    if !any_rows || img.assemblies.len() > 1u64 { return .None }
+    .Some(move img)
+}
+
+priv fn md_get_string(img: MdImage, offset: u32) -> str {
+    if offset == 0u32 { return "" }
+    md_read_cstr(img.strings_heap.view_of(), offset.to_u64())
+}
+
+priv fn md_blob_range(heap: [u8], idx: u32) -> Option<(u64, u32)> {
+    let .Some((len, pos)) = md_read_compressed_uint(heap, idx.to_u64()) else { return .None }
+    let .Some(end) = checked_add64(pos, len.to_u64()) else { return .None }
+    if end <= heap.len() { .Some((pos, len)) } else { .None }
+}
+
+priv fn md_type_field_range(img: MdImage, td_rid: u32) -> (u32, u32) {
+    if td_rid == 0u32 || td_rid.to_u64() > img.type_defs.len() { return (1u32, 1u32) }
+    let idx = td_rid.to_u64() - 1u64
+    let fl = img.type_defs[idx].field_list
+    let start = if fl < 1u32 { 1u32 } else { fl }
+    let limit = img.fields.len().to_u32() + 1u32
+    let end = if idx + 1u64 < img.type_defs.len() {
+        let next = img.type_defs[idx + 1u64].field_list
+        if next < limit { next } else { limit }
+    } else {
+        limit
+    }
+    if start <= end { (start, end) } else { (start, start) }
+}
+
+priv fn md_type_method_range(img: MdImage, td_rid: u32) -> (u32, u32) {
+    if td_rid == 0u32 || td_rid.to_u64() > img.type_defs.len() { return (1u32, 1u32) }
+    let idx = td_rid.to_u64() - 1u64
+    let ml = img.type_defs[idx].method_list
+    let start = if ml < 1u32 { 1u32 } else { ml }
+    let limit = img.method_defs.len().to_u32() + 1u32
+    let end = if idx + 1u64 < img.type_defs.len() {
+        let next = img.type_defs[idx + 1u64].method_list
+        if next < limit { next } else { limit }
+    } else {
+        limit
+    }
+    if start <= end { (start, end) } else { (start, start) }
+}
+
+// ---------------------------------------------------------------------------
+// Strong-name token & `mscoree/identity.rs` Query matcher
+// ---------------------------------------------------------------------------
+
+priv fn strong_name_public_key_valid(bytes: [u8]) -> bool {
+    if bytes.len() == 16u64 {
+        let eq = true
+        for i in 0u64..16u64 {
+            if bytes[i] != MD_ECMA_KEY[i] { eq = false }
+        }
+        if eq { return true }
+    }
+    if bytes.len() < 32u64 || bytes.len() > MD_MAX_KEY_LEN { return false }
+    let w0 = md_u32(bytes, 0u64) ?? 0u32
+    let w4 = md_u32(bytes, 4u64) ?? 0u32
+    let w8 = md_u32(bytes, 8u64) ?? 0u32
+    if w8.to_u64() != bytes.len() - 12u64 { return false }
+    if bytes[12u64] != 6u8 || bytes[13u64] != 2u8 || bytes[14u64] != 0u8 || bytes[15u64] != 0u8 { return false }
+    if bytes[20u64] != 82u8 || bytes[21u64] != 83u8 || bytes[22u64] != 65u8 || bytes[23u64] != 49u8 { return false } // "RSA1"
+    let w16 = md_u32(bytes, 16u64) ?? 0u32
+    if (w0 != 0u32 && w0 != 0x2400u32) || w16 != 0x2400u32 { return false }
+    if w4 != 0u32 && w4 != 0x8004u32 && w4 != 0x800Cu32 && w4 != 0x800Du32 && w4 != 0x800Eu32 {
+        return false
+    }
+    let bits = (md_u32(bytes, 24u64) ?? 0u32).to_u64()
+    let exp = md_u32(bytes, 28u64) ?? 0u32
+    bits > 0u64 && (bits % 8u64) == 0u64 && (bits / 8u64) == bytes.len() - 32u64 && exp >= 3u32 && (exp % 2u32) != 0u32
+}
+
+priv fn strong_name_token(bytes: [u8]) -> Result<[u8; 8], i32> needs { DotnetAuxHost } {
+    if !strong_name_public_key_valid(bytes) { return .Err(CORSEC_E_INVALID_PUBLICKEY) }
+    let .Some(digest) = DotnetAuxHost.sha1_digest(bytes) else { return .Err(CORSEC_E_CRYPTO) }
+    let tok: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        tok[i] = digest[19u64 - i]
+    }
+    .Ok(tok)
+}
+
+priv fn is_valid_id_component(s: str) -> bool {
+    if s.is_empty() { return false }
+    let last = s.byte(s.len() - 1u64)
+    if last == 46u8 || last == 32u8 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 58u8 || b == 47u8 || b == 92u8 || b == 34u8 || b == 42u8
+            || b == 63u8 || b == 60u8 || b == 62u8 || b == 124u8 || b == 44u8
+            || b == 59u8 || b == 61u8
+        {
+            return false
+        }
+    }
+    !is_dos_device_name(s)
+}
+
+priv struct IdentityQuery {
+    simple: str
+    has_culture: bool
+    culture: str
+    version: Vec<u16>
+    token_mode: u8 // 0=absent, 1=null, 2=value
+    token_val: [u8; 8]
+    has_arch: bool
+    arch: str
+}
+
+priv fn parse_identity_query(display: str) -> Result<IdentityQuery, i32> {
+    let parts = display.split(",")
+    if parts.len() == 0u64 { return .Err(FUSION_E_INVALID_NAME) }
+    let first = parts[0u64].trim()
+    if !is_valid_id_component(first) { return .Err(FUSION_E_INVALID_NAME) }
+    let q = IdentityQuery {
+        simple: move first
+        has_culture: false
+        culture: ""
+        version: []
+        token_mode: 0u8
+        token_val: [0u8; 8]
+        has_arch: false
+        arch: ""
+    }
+    for i in 1u64..parts.len() {
+        let part = parts[i].trim()
+        let .Some((attr, v_raw)) = split_once_byte(part, 61u8) else { return .Err(FUSION_E_INVALID_NAME) }
+        let key = ascii_lower(attr.trim())
+        let val = strip_single_quote_pair(v_raw.trim())
+        if key == "version" && q.version.len() == 0u64 {
+            let pieces = val.split(".")
+            for j in 0u64..pieces.len() {
+                if q.version.len() == 4u64 { return .Err(FUSION_E_INVALID_NAME) }
+                let .Some(n) = parse_u16_dec(pieces[j]) else { return .Err(FUSION_E_INVALID_NAME) }
+                q.version.push(n)
+            }
+        } else if key == "culture" && !q.has_culture {
+            if !is_valid_id_component(val) { return .Err(FUSION_E_INVALID_NAME) }
+            q.has_culture = true
+            q.culture = if eq_ascii_ci(val, "neutral") { "" } else { move val }
+        } else if key == "publickeytoken" && q.token_mode == 0u8 {
+            if eq_ascii_ci(val, "null") {
+                q.token_mode = 1u8
+            } else if val.len() == 16u64 {
+                let .Some(tok) = parse_hex_token_8(val) else { return .Err(FUSION_E_INVALID_NAME) }
+                q.token_mode = 2u8
+                q.token_val = tok
+            } else {
+                return .Err(FUSION_E_INVALID_NAME)
+            }
+        } else if key == "processorarchitecture" && !q.has_arch {
+            if eq_ascii_ci(val, "MSIL") || eq_ascii_ci(val, "x86") || eq_ascii_ci(val, "IA64")
+                || eq_ascii_ci(val, "AMD64") || eq_ascii_ci(val, "ARM") || eq_ascii_ci(val, "ARM64")
+            {
+                q.has_arch = true
+                q.arch = move val
+            } else {
+                return .Err(FUSION_E_INVALID_NAME)
+            }
+        } else {
+            return .Err(FUSION_E_INVALID_NAME)
+        }
+    }
+    .Ok(move q)
+}
+
+priv fn pe_architecture(img: MdImage, bytes: [u8]) -> Option<str> {
+    let .Some(nt_u32) = md_u32(bytes, 0x3Cu64) else { return .None }
+    let .Some(mach) = md_u16(bytes, nt_u32.to_u64() + 4u64) else { return .None }
+    match mach {
+        0x014Cu16 => if (img.cor20_flags & 3u32) == 1u32 { .Some("MSIL") } else { .Some("x86") }
+        0x8664u16 => .Some("AMD64")
+        0x0200u16 => .Some("IA64")
+        0x01C4u16 => .Some("ARM")
+        0xAA64u16 => .Some("ARM64")
+        _ => .None
+    }
+}
+
+priv fn identity_query_matches(q: IdentityQuery, img: MdImage, bytes: [u8]) -> bool needs { DotnetAuxHost } {
+    if img.assemblies.len() == 0u64 { return false }
+    let row = img.assemblies[0u64]
+    if !eq_ascii_ci(md_get_string(img, row.name), q.simple) { return false }
+    for i in 0u64..q.version.len() {
+        if row.version[i] != q.version[i] { return false }
+    }
+    if q.has_culture && !eq_ascii_ci(md_get_string(img, row.culture), q.culture) { return false }
+    if q.has_arch {
+        let .Some(a) = pe_architecture(img, bytes) else { return false }
+        if !eq_ascii_ci(a, q.arch) { return false }
+    }
+    if q.token_mode == 0u8 { return true }
+    if q.token_mode == 1u8 { return row.public_key == 0u32 }
+    if row.public_key == 0u32 { return false }
+    let .Some((pos, len)) = md_blob_range(img.blob_heap.view_of(), row.public_key) else { return false }
+    let blob = md_copy_slice(img.blob_heap.view_of(), pos, pos + len.to_u64())
+    match strong_name_token(blob.view_of()) {
+        .Ok(tok) => bytes_eq_8(tok, q.token_val)
+        .Err(_) => false
+    }
+}

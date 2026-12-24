@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/pwrshplugin.rs (Wine 11.23 / 12.0-rc2
+// dlls/pwrshplugin/pwrshplugin.spec; Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `pwrshplugin.dll`: Windows PowerShell WS-Management (WinRM) plugin (`12`
+/// exports). All plugin, shell, and command session state lives in
+/// `DotnetAuxState` with dense `u32` `0x00`-top-byte context IDs.
+namespace win32_t3_dotnet_aux
+
+pub struct PwrshPlugin {
+    pub app_id: str
+    pub extra_info: str
+    pub shells: Vec<u32>
+}
+
+pub struct PwrshShell {
+    pub plugin_id: u32
+    pub extra_info: str
+    pub connected: bool
+    pub terminated: bool
+    pub commands: Vec<u32>
+    pub signals: Vec<str>
+}
+
+pub struct PwrshCommand {
+    pub shell_id: u32
+    pub command_line: str
+    pub received_streams: Vec<str>
+    pub signals: Vec<str>
+    pub terminated: bool
+}
+
+priv fn pwrsh_alloc_ctx(mut st: DotnetAuxState) -> Option<u32> {
+    if st.pwrsh_next_ctx == std.u32.MAX { return .None }
+    let id = st.pwrsh_next_ctx
+    st.pwrsh_next_ctx += 1u32
+    .Some(id)
+}
+
+priv fn pwrsh_ctx_u32(va: u64) -> Option<u32> {
+    if va == 0u64 || va > std.u32.MAX.to_u64() { .None } else { .Some(va.to_u32()) }
+}
+
+priv fn remove_u32(xs: Vec<u32>, target: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..xs.len() {
+        if xs[i] != target { out.push(xs[i]) }
+    }
+    out
+}
+
+/// Return the last created shell context ID for `plugin_ctx`, if any.
+pub fn pwrsh_last_shell_id(st: DotnetAuxState, plugin_ctx: u64) -> Option<u32> {
+    let .Some(pid) = pwrsh_ctx_u32(plugin_ctx) else { return .None }
+    let .Some(p) = st.pwrsh_plugins.get_view(pid) else { return .None }
+    if p.shells.len() == 0u64 { return .None }
+    .Some(p.shells[p.shells.len() - 1u64])
+}
+
+/// Return the last created command context ID for `shell_ctx`, if any.
+pub fn pwrsh_last_command_id(st: DotnetAuxState, shell_ctx: u64) -> Option<u32> {
+    let .Some(sid) = pwrsh_ctx_u32(shell_ctx) else { return .None }
+    let .Some(sh) = st.pwrsh_shells.get_view(sid) else { return .None }
+    if sh.commands.len() == 0u64 { return .None }
+    .Some(sh.commands[sh.commands.len() - 1u64])
+}
+
+priv fn api_wsman_plugin_startup(
+    mut st: DotnetAuxState,
+    _flags: u32,
+    app_id_va: u64,
+    extra_va: u64,
+    out_ctx_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if out_ctx_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return ERROR_INVALID_PARAMETER
+    }
+    let app_id = read_wide_z_opt(app_id_va, 512u64) ?? ""
+    let extra_info = read_wide_z_opt(extra_va, 1024u64) ?? ""
+    let .Some(id) = pwrsh_alloc_ctx(mut st) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return ERROR_INVALID_HANDLE
+    }
+    st.pwrsh_plugins.insert(id, PwrshPlugin { app_id, extra_info, shells: [] })
+    let _ = guest_wr_u64(out_ctx_va, id.to_u64())
+    set_last_error(ERROR_SUCCESS)
+    ERROR_SUCCESS
+}
+
+priv fn api_wsman_plugin_shutdown(
+    mut st: DotnetAuxState,
+    plugin_ctx: u64,
+    _flags: u32,
+    _reason: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if plugin_ctx == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(id) = pwrsh_ctx_u32(plugin_ctx) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return ERROR_INVALID_HANDLE
+    }
+    let .Some(plugin) = st.pwrsh_plugins.remove(id) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return ERROR_INVALID_HANDLE
+    }
+    for i in 0u64..plugin.shells.len() {
+        let sh_id = plugin.shells[i]
+        if st.pwrsh_shells.remove(sh_id) is .Some(sh) {
+            for j in 0u64..sh.commands.len() {
+                let _ = st.pwrsh_commands.remove(sh.commands[j])
+            }
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    ERROR_SUCCESS
+}
+
+priv fn api_wsman_plugin_shell(
+    mut st: DotnetAuxState,
+    plugin_ctx: u64,
+    extra_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(pid) = pwrsh_ctx_u32(plugin_ctx) else { return }
+    let extra_info = read_wide_z_opt(extra_va, 1024u64) ?? ""
+    let .Some(plugin) = st.pwrsh_plugins.remove(pid) else { return }
+    let .Some(sh_id) = pwrsh_alloc_ctx(mut st) else {
+        st.pwrsh_plugins.insert(pid, move plugin)
+        return
+    }
+    plugin.shells.push(sh_id)
+    st.pwrsh_plugins.insert(pid, move plugin)
+    st.pwrsh_shells.insert(
+        sh_id,
+        PwrshShell {
+            plugin_id: pid
+            extra_info
+            connected: true
+            terminated: false
+            commands: []
+            signals: []
+        },
+    )
+}
+
+priv fn api_wsman_plugin_release_shell_context(mut st: DotnetAuxState, shell_ctx: u64) {
+    let .Some(sh_id) = pwrsh_ctx_u32(shell_ctx) else { return }
+    let .Some(sh) = st.pwrsh_shells.remove(sh_id) else { return }
+    for i in 0u64..sh.commands.len() {
+        let _ = st.pwrsh_commands.remove(sh.commands[i])
+    }
+    if st.pwrsh_plugins.remove(sh.plugin_id) is .Some(plugin) {
+        plugin.shells = remove_u32(plugin.shells, sh_id)
+        st.pwrsh_plugins.insert(sh.plugin_id, move plugin)
+    }
+}
+
+priv fn api_wsman_plugin_command(
+    mut st: DotnetAuxState,
+    shell_ctx: u64,
+    cmd_line_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(sh_id) = pwrsh_ctx_u32(shell_ctx) else { return }
+    let command_line = read_wide_z_opt(cmd_line_va, 4096u64) ?? ""
+    let .Some(sh) = st.pwrsh_shells.remove(sh_id) else { return }
+    let .Some(cmd_id) = pwrsh_alloc_ctx(mut st) else {
+        st.pwrsh_shells.insert(sh_id, move sh)
+        return
+    }
+    sh.commands.push(cmd_id)
+    st.pwrsh_shells.insert(sh_id, move sh)
+    st.pwrsh_commands.insert(
+        cmd_id,
+        PwrshCommand {
+            shell_id: sh_id
+            command_line
+            received_streams: []
+            signals: []
+            terminated: false
+        },
+    )
+}
+
+priv fn api_wsman_plugin_release_command_context(
+    mut st: DotnetAuxState,
+    shell_ctx: u64,
+    command_ctx: u64,
+) {
+    let .Some(cmd_id) = pwrsh_ctx_u32(command_ctx) else { return }
+    let .Some(cmd) = st.pwrsh_commands.remove(cmd_id) else { return }
+    let sh_id = if shell_ctx == 0u64 {
+        cmd.shell_id
+    } else {
+        let .Some(s) = pwrsh_ctx_u32(shell_ctx) else { return }
+        s
+    }
+    if st.pwrsh_shells.remove(sh_id) is .Some(sh) {
+        sh.commands = remove_u32(sh.commands, cmd_id)
+        st.pwrsh_shells.insert(sh_id, move sh)
+    }
+}
+
+priv fn api_wsman_plugin_send(
+    mut st: DotnetAuxState,
+    command_ctx: u64,
+    stream_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(cmd_id) = pwrsh_ctx_u32(command_ctx) else { return }
+    let stream_name = read_wide_z_opt(stream_va, 256u64) ?? "stdin"
+    if st.pwrsh_commands.remove(cmd_id) is .Some(cmd) {
+        cmd.received_streams.push(move stream_name)
+        st.pwrsh_commands.insert(cmd_id, move cmd)
+    }
+}
+
+priv fn api_wsman_plugin_signal(
+    mut st: DotnetAuxState,
+    shell_ctx: u64,
+    command_ctx: u64,
+    code_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let sig = read_wide_z_opt(code_va, 512u64) ?? ""
+    let is_term = ascii_lower(sig).contains("terminate")
+    if command_ctx != 0u64 {
+        if pwrsh_ctx_u32(command_ctx) is .Some(cmd_id) {
+            if st.pwrsh_commands.remove(cmd_id) is .Some(cmd) {
+                cmd.signals.push(move sig)
+                if is_term { cmd.terminated = true }
+                st.pwrsh_commands.insert(cmd_id, move cmd)
+            }
+        }
+    } else if shell_ctx != 0u64 {
+        if pwrsh_ctx_u32(shell_ctx) is .Some(sh_id) {
+            if st.pwrsh_shells.remove(sh_id) is .Some(sh) {
+                sh.signals.push(move sig)
+                if is_term { sh.terminated = true }
+                st.pwrsh_shells.insert(sh_id, move sh)
+            }
+        }
+    }
+}
+
+priv fn api_wsman_plugin_connect(mut st: DotnetAuxState, shell_ctx: u64) {
+    let .Some(sh_id) = pwrsh_ctx_u32(shell_ctx) else { return }
+    if st.pwrsh_shells.remove(sh_id) is .Some(sh) {
+        sh.connected = true
+        st.pwrsh_shells.insert(sh_id, move sh)
+    }
+}
+
+priv fn api_perform_wsman_report_completion(
+    st: DotnetAuxState,
+    plugin_ctx: u64,
+    _flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if plugin_ctx != 0u64 {
+        let .Some(pid) = pwrsh_ctx_u32(plugin_ctx) else {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return ERROR_INVALID_HANDLE
+        }
+        if !st.pwrsh_plugins.contains(pid) {
+            set_last_error(ERROR_INVALID_HANDLE)
+            return ERROR_INVALID_HANDLE
+        }
+    }
+    set_last_error(ERROR_SUCCESS)
+    ERROR_SUCCESS
+}
+
+priv fn api_get_clr_version_for_ps_version(
+    ps_ver_va: u64,
+    clr_ver_va: u64,
+    cch_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cch_va == 0u64 { return E_INVALIDARG }
+    let ps = read_wide_z_opt(ps_ver_va, 64u64) ?? ""
+    let trimmed = ps.trim()
+    let clr = if trimmed.starts_with("1.")
+        || trimmed.starts_with("2.")
+        || trimmed == "1"
+        || trimmed == "2"
+    {
+        "v2.0.50727"
+    } else {
+        "v4.0.30319"
+    }
+    let units = win32_rt_base.utf8_to_utf16_units(clr)
+    let needed = (units.len() + 1u64).to_u32()
+    let cap = guest_rd_u32(cch_va) ?? 0u32
+    let _ = guest_wr_u32(cch_va, needed)
+    if clr_ver_va == 0u64 || cap < needed {
+        return E_INSUFFICIENT_BUFFER
+    }
+    for i in 0u64..units.len() {
+        let _ = guest_wr_u16(clr_ver_va + i * 2u64, units[i])
+    }
+    let _ = guest_wr_u16(clr_ver_va + units.len() * 2u64, 0u16)
+    S_OK
+}

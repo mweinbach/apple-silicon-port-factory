@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{coreclr,diasymreader,fusion,hostfxr,
+// mono_2_0_bdwgc,pwrshplugin,rometadata,wminet_utils}.rs.
+// Upstream Wine 12.0-rc2 dlls/{diasymreader,fusion,pwrshplugin,rometadata,
+// wminet_utils}/:
+// Copyright 2008 James Hawkins
+// Copyright (C) 2022 Esme Povirk
+// Copyright 2024 Zhiyi Zhang for CodeWeavers
+// Copyright 2025-2026 Vibhav Pant
+// Copyright 2026 Vibhav Pant for CodeWeavers
+// Copyright 2026 Esme Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Core constants, Wave W5 slot `0xA0` dispatch band layout, GUIDs, HRESULT and
+/// status constants, `Win64Args` (with the low-64-bit `XMM3` lane for
+/// `wminet_utils` `WriteSingle`/`WriteDouble`), COM vtable/header lifecycle,
+/// and caller-owned `DotnetAuxState` with idempotent `.destroy()` /
+/// `.destroy_with_host()`.
+namespace win32_t3_dotnet_aux
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+// Canonical lowercase DLL names registered into `win32_abi_core.DllRegistry`.
+pub const CORECLR_DLL: str = "coreclr.dll"
+pub const DIASYMREADER_DLL: str = "diasymreader.dll"
+pub const FUSION_DLL: str = "fusion.dll"
+pub const HOSTFXR_DLL: str = "hostfxr.dll"
+pub const MONO_DLL: str = "mono_2_0_bdwgc.dll"
+pub const PWRSHPLUGIN_DLL: str = "pwrshplugin.dll"
+pub const ROMETADATA_DLL: str = "rometadata.dll"
+pub const WMINET_UTILS_DLL: str = "wminet_utils.dll"
+
+/// All 8 canonical built-in DLL names owned by slot `0xA0` that must be added
+/// to `port-runner`'s `BUILTIN_DLL_NAMES`.
+pub const NEW_BUILTIN_DLL_NAMES: [str; 8] = [
+    "coreclr.dll"
+    "diasymreader.dll"
+    "fusion.dll"
+    "hostfxr.dll"
+    "mono_2_0_bdwgc.dll"
+    "pwrshplugin.dll"
+    "rometadata.dll"
+    "wminet_utils.dll"
+]
+
+/// Default synthetic dispatch base (Wave W5 slot `0xA0`, exclusive 16 MiB band
+/// `[0xFFFF_4000_A000_0000, 0xFFFF_4000_A100_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_A000_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens.
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Reserved slot band size (`16 MiB`).
+pub const BAND_SIZE: u64 = 0x0100_0000u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0xA0` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_A100_0000u64
+
+// Per-DLL dense slice offsets and counts (sum = 190).
+pub const CORECLR_OFFSET: u64 = 0u64
+pub const CORECLR_COUNT: u64 = 7u64
+pub const DIASYMREADER_OFFSET: u64 = 7u64
+pub const DIASYMREADER_COUNT: u64 = 8u64
+pub const FUSION_OFFSET: u64 = 15u64
+pub const FUSION_COUNT: u64 = 10u64
+pub const HOSTFXR_OFFSET: u64 = 25u64
+pub const HOSTFXR_COUNT: u64 = 11u64
+pub const MONO_OFFSET: u64 = 36u64
+pub const MONO_COUNT: u64 = 76u64
+pub const PWRSHPLUGIN_OFFSET: u64 = 112u64
+pub const PWRSHPLUGIN_COUNT: u64 = 12u64
+pub const ROMETADATA_OFFSET: u64 = 124u64
+pub const ROMETADATA_COUNT: u64 = 1u64
+pub const WMINET_UTILS_OFFSET: u64 = 125u64
+pub const WMINET_UTILS_COUNT: u64 = 65u64
+
+/// Total number of locally dispatched concrete `.FnPtr` exports (`190`).
+pub const EXPORT_COUNT: u64 = 190u64
+/// Number of exported `.DataPtr` symbols (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` symbols (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Number of fixed-ordinal / `-noname` symbols (`0`).
+pub const ORDINAL_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Internal synthetic VA sub-band for `hostfxr` runtime delegate adapters (`0..4`).
+pub const INTERNAL_BASE: u64 = 0xFFFF_4000_A001_0000u64
+pub const SLOT_HOSTFXR_LOAD_ASM_AND_GET_FP: u64 = 0u64
+pub const SLOT_HOSTFXR_GET_FP: u64 = 1u64
+pub const SLOT_HOSTFXR_LOAD_ASM: u64 = 2u64
+pub const SLOT_HOSTFXR_LOAD_ASM_BYTES: u64 = 3u64
+pub const INTERNAL_COUNT: u64 = 4u64
+pub const INTERNAL_END: u64 = INTERNAL_BASE + (INTERNAL_COUNT * DISPATCH_STRIDE)
+
+/// Base VA of internal COM vtable dispatch tokens (`0x1000` bytes = 256 slots per interface).
+pub const COM_VTABLE_BASE: u64 = 0xFFFF_4000_A002_0000u64
+pub const COM_VTABLE_IFACE_STRIDE: u64 = 0x1000u64
+pub const COM_VTABLE_IFACE_COUNT: u32 = 12u32
+pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_IFACE_COUNT.to_u64() * COM_VTABLE_IFACE_STRIDE)
+
+// COM vtable interface indices (`0..12`).
+pub const VT_DIA_DOC_WRITER: u32 = 0u32
+pub const VT_DIA_SYM_WRITER: u32 = 1u32
+pub const VT_DIA_PDB_WRITER: u32 = 2u32
+pub const VT_DIA_CLASS_FACTORY: u32 = 3u32
+pub const VT_FUSION_ASM_NAME: u32 = 4u32
+pub const VT_FUSION_ASM_ENUM: u32 = 5u32
+pub const VT_FUSION_REF_ENUM: u32 = 6u32
+pub const VT_FUSION_ASM_CACHE: u32 = 7u32
+pub const VT_RO_DISPENSER: u32 = 8u32
+pub const VT_RO_IMPORT: u32 = 9u32
+pub const VT_RO_TABLES: u32 = 10u32
+pub const VT_RO_ASSEMBLY: u32 = 11u32
+
+pub const VTABLE_SLOT_COUNTS: [u32; 12] = [
+    5u32  // 0: ISymUnmanagedDocumentWriter
+    36u32 // 1: ISymUnmanagedWriter..ISymUnmanagedWriter5
+    8u32  // 2: IPdbWriter
+    5u32  // 3: DiaClassFactory (IClassFactory)
+    12u32 // 4: IAssemblyName
+    6u32  // 5: IAssemblyEnum
+    4u32  // 6: IInstallReferenceEnum
+    8u32  // 7: IAssemblyCache
+    12u32 // 8: IMetaDataDispenserEx
+    73u32 // 9: IMetaDataImport / IMetaDataImport2
+    22u32 // 10: IMetaDataTables
+    17u32 // 11: IMetaDataAssemblyImport
+]
+
+// Dense `u32` COM object owner kinds (zero top-byte tag constants).
+pub const KIND_DIA_DOC_WRITER: u32 = 1u32
+pub const KIND_DIA_SYM_WRITER: u32 = 2u32
+pub const KIND_DIA_CLASS_FACTORY: u32 = 3u32
+pub const KIND_FUSION_NAME: u32 = 4u32
+pub const KIND_FUSION_ENUM: u32 = 5u32
+pub const KIND_FUSION_REF_ENUM: u32 = 6u32
+pub const KIND_FUSION_CACHE: u32 = 7u32
+pub const KIND_RO_DISPENSER: u32 = 8u32
+pub const KIND_RO_SCOPE: u32 = 9u32
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+priv const RETIRED_HEADER_LIMIT: u64 = 4096u64
+priv const DEFAULT_PAGE_SIZE: u64 = 4096u64
+priv const PWRSH_NEXT_CTX_INIT: u32 = 0x0053_0001u32
+
+// ---------------------------------------------------------------------------
+// Win32 / COM / CLR / hostfxr / Mono status constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = 0i32
+pub const WIN32_TRUE: i32 = 1i32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_FILE_NOT_FOUND: u32 = 2u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_NOACCESS: u32 = 998u32
+
+pub const S_OK: i32 = 0i32
+pub const S_FALSE: i32 = 1i32
+pub const CLDB_S_TRUNCATION: i32 = 0x0013_1106i32
+pub const E_NOTIMPL: i32 = 0x8000_4001u32.cast_signed()
+pub const E_NOINTERFACE: i32 = 0x8000_4002u32.cast_signed()
+pub const E_POINTER: i32 = 0x8000_4003u32.cast_signed()
+pub const E_FAIL: i32 = 0x8000_4005u32.cast_signed()
+pub const CLASS_E_NOAGGREGATION: i32 = 0x8004_0110u32.cast_signed()
+pub const CLASS_E_CLASSNOTAVAILABLE: i32 = 0x8004_0111u32.cast_signed()
+pub const CO_E_NOTINITIALIZED: i32 = 0x8004_01F0u32.cast_signed()
+pub const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002u32.cast_signed()
+pub const COR_E_BADIMAGEFORMAT: i32 = 0x8007_000Bu32.cast_signed()
+pub const E_OUTOFMEMORY: i32 = 0x8007_000Eu32.cast_signed()
+pub const E_INVALIDARG: i32 = 0x8007_0057u32.cast_signed()
+pub const E_INSUFFICIENT_BUFFER: i32 = 0x8007_007Au32.cast_signed()
+pub const FUSION_E_INVALID_NAME: i32 = 0x8013_1047u32.cast_signed()
+pub const CLDB_E_FILE_BADREAD: i32 = 0x8013_1107u32.cast_signed()
+pub const CLDB_E_FILE_CORRUPT: i32 = 0x8013_110Eu32.cast_signed()
+pub const CLDB_E_RECORD_NOTFOUND: i32 = 0x8013_1130u32.cast_signed()
+pub const CORSEC_E_INVALID_PUBLICKEY: i32 = 0x8013_141Eu32.cast_signed()
+pub const CORSEC_E_CRYPTO: i32 = 0x8013_1430u32.cast_signed()
+pub const CLR_E_SHIM_RUNTIMELOAD: i32 = 0x8013_1700u32.cast_signed()
+
+pub const HOSTFXR_STATUS_SUCCESS: i32 = 0i32
+pub const HOSTFXR_INVALID_ARG: i32 = 0x8000_8081u32.cast_signed()
+pub const HOST_API_MISSING: i32 = 0x8000_8083u32.cast_signed()
+pub const HOSTFXR_INVALID_CONFIG_FILE: i32 = 0x8000_8092u32.cast_signed()
+pub const HOSTFXR_APP_ARG_NOT_RUNNABLE: i32 = 0x8000_8093u32.cast_signed()
+pub const HOSTFXR_BUFFER_TOO_SMALL: i32 = 0x8000_8098u32.cast_signed()
+pub const HOSTFXR_PROPERTY_NOT_FOUND: i32 = 0x8000_80A1u32.cast_signed()
+
+pub const MONO_IMAGE_OK: i32 = 0i32
+pub const MONO_IMAGE_ERROR_ERRNO: i32 = 1i32
+pub const MONO_IMAGE_IMAGE_INVALID: i32 = 3i32
+
+// ---------------------------------------------------------------------------
+// Standard COM / CLR / Fusion / DIA / RoMetaData GUIDs (mixed-endian bytes)
+// ---------------------------------------------------------------------------
+
+pub const IID_IUNKNOWN: [u8; 16] = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+pub const IID_ICLASS_FACTORY: [u8; 16] = [0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+pub const CLSID_COR_SYM_WRITER_SXS: [u8; 16] = [0xB0u8, 0xDEu8, 0xE2u8, 0x0Au8, 0x01u8, 0xF9u8, 0x8Bu8, 0x47u8, 0xBBu8, 0x9Fu8, 0x88u8, 0x1Eu8, 0xE8u8, 0x06u8, 0x67u8, 0x88u8]
+pub const IID_ISYM_UNMANAGED_DOCUMENT_WRITER: [u8; 16] = [0xEBu8, 0xAFu8, 0x1Fu8, 0xB0u8, 0x50u8, 0xC4u8, 0x4Du8, 0x3Au8, 0xBEu8, 0xECu8, 0xB4u8, 0xCEu8, 0xECu8, 0x01u8, 0xE0u8, 0x06u8]
+pub const IID_ISYM_UNMANAGED_WRITER: [u8; 16] = [0x72u8, 0xAAu8, 0x14u8, 0xEDu8, 0xE2u8, 0x78u8, 0x84u8, 0x48u8, 0x84u8, 0xE2u8, 0x33u8, 0x42u8, 0x93u8, 0xAEu8, 0x52u8, 0x14u8]
+pub const IID_ISYM_UNMANAGED_WRITER2: [u8; 16] = [0x6Eu8, 0x72u8, 0x97u8, 0x0Bu8, 0x6Du8, 0x9Eu8, 0x05u8, 0x4Fu8, 0x9Au8, 0x26u8, 0x42u8, 0x40u8, 0x22u8, 0x09u8, 0x3Cu8, 0xAAu8]
+pub const IID_ISYM_UNMANAGED_WRITER3: [u8; 16] = [0x2Cu8, 0xE0u8, 0xF1u8, 0x12u8, 0x05u8, 0x1Eu8, 0x0Eu8, 0x4Bu8, 0x94u8, 0x68u8, 0xEBu8, 0xC9u8, 0xD1u8, 0xBBu8, 0x04u8, 0x0Fu8]
+pub const IID_ISYM_UNMANAGED_WRITER4: [u8; 16] = [0x53u8, 0x3Fu8, 0x7Eu8, 0xBCu8, 0x58u8, 0xF4u8, 0x23u8, 0x4Cu8, 0x9Du8, 0xBDu8, 0xA1u8, 0x89u8, 0xE6u8, 0xE9u8, 0x65u8, 0x94u8]
+pub const IID_ISYM_UNMANAGED_WRITER5: [u8; 16] = [0x0Du8, 0x78u8, 0xF7u8, 0xDCu8, 0xE9u8, 0xBDu8, 0xDFu8, 0x45u8, 0xACu8, 0xFEu8, 0x21u8, 0x73u8, 0x1Au8, 0x32u8, 0x00u8, 0x0Cu8]
+pub const IID_IPDB_WRITER: [u8; 16] = [0x1Eu8, 0xEEu8, 0xECu8, 0x98u8, 0x2Du8, 0x75u8, 0xD3u8, 0x11u8, 0x8Du8, 0x56u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x68u8, 0x0Bu8, 0x2Bu8]
+pub const IID_IASSEMBLY_CACHE: [u8; 16] = [0xDEu8, 0xDCu8, 0x07u8, 0xE7u8, 0xCDu8, 0xD1u8, 0xD2u8, 0x11u8, 0xBAu8, 0xB9u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xCEu8, 0xAEu8]
+pub const IID_IASSEMBLY_CACHE_ITEM: [u8; 16] = [0xB4u8, 0xAEu8, 0x3Au8, 0x9Eu8, 0xCDu8, 0xD1u8, 0xD2u8, 0x11u8, 0xBAu8, 0xB9u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xCEu8, 0xAEu8]
+pub const IID_IASSEMBLY_NAME: [u8; 16] = [0xC0u8, 0x3Bu8, 0x19u8, 0xCDu8, 0xBCu8, 0xB4u8, 0xD2u8, 0x11u8, 0x98u8, 0x33u8, 0x00u8, 0xC0u8, 0x4Fu8, 0xC3u8, 0x1Du8, 0x2Eu8]
+pub const IID_IASSEMBLY_ENUM: [u8; 16] = [0x6Cu8, 0x91u8, 0xB8u8, 0x21u8, 0x8Eu8, 0xF2u8, 0xD2u8, 0x11u8, 0xA4u8, 0x73u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x8Eu8, 0xF4u8, 0x48u8]
+pub const IID_IINSTALL_REFERENCE_ITEM: [u8; 16] = [0x66u8, 0xACu8, 0x2Du8, 0x58u8, 0x78u8, 0xE6u8, 0x9Fu8, 0x44u8, 0xABu8, 0xA6u8, 0x6Fu8, 0xAAu8, 0xECu8, 0x8Au8, 0x93u8, 0x94u8]
+pub const IID_IINSTALL_REFERENCE_ENUM: [u8; 16] = [0x88u8, 0xA9u8, 0xB1u8, 0x56u8, 0x0Cu8, 0x7Cu8, 0xA2u8, 0x4Au8, 0x86u8, 0x39u8, 0xC3u8, 0xEBu8, 0x5Au8, 0x90u8, 0x22u8, 0x6Fu8]
+pub const CLSID_COR_METADATA_DISPENSER: [u8; 16] = [0x31u8, 0x7Au8, 0xCBu8, 0xE5u8, 0x12u8, 0x75u8, 0xD2u8, 0x11u8, 0x89u8, 0xCEu8, 0x00u8, 0x80u8, 0xC7u8, 0x92u8, 0xE5u8, 0xD8u8]
+pub const CLSID_COR_METADATA_DISPENSER_RUNTIME: [u8; 16] = [0x53u8, 0xDEu8, 0xC2u8, 0x1Eu8, 0xCCu8, 0x75u8, 0xD2u8, 0x11u8, 0x97u8, 0x75u8, 0x00u8, 0xA0u8, 0xC9u8, 0xB4u8, 0xD5u8, 0x0Cu8]
+pub const IID_IMETADATA_DISPENSER: [u8; 16] = [0x2Eu8, 0x65u8, 0x9Cu8, 0x80u8, 0x96u8, 0x73u8, 0xD2u8, 0x11u8, 0x97u8, 0x71u8, 0x00u8, 0xA0u8, 0xC9u8, 0xB4u8, 0xD5u8, 0x0Cu8]
+pub const IID_IMETADATA_DISPENSER_EX: [u8; 16] = [0xE2u8, 0xFCu8, 0xBCu8, 0x31u8, 0xFBu8, 0xDAu8, 0xD2u8, 0x11u8, 0x9Fu8, 0x81u8, 0x00u8, 0xC0u8, 0x4Fu8, 0x79u8, 0xA0u8, 0xA3u8]
+pub const IID_IMETADATA_TABLES: [u8; 16] = [0xABu8, 0x79u8, 0xF5u8, 0xD8u8, 0x2Du8, 0x40u8, 0x8Eu8, 0x4Bu8, 0x82u8, 0xD9u8, 0x5Du8, 0x63u8, 0xB1u8, 0x06u8, 0x5Cu8, 0x68u8]
+pub const IID_IMETADATA_IMPORT: [u8; 16] = [0x07u8, 0x82u8, 0xACu8, 0x7Du8, 0xAEu8, 0xD3u8, 0x75u8, 0x4Cu8, 0x9Bu8, 0x67u8, 0x92u8, 0x80u8, 0x1Au8, 0x49u8, 0x7Du8, 0x44u8]
+pub const IID_IMETADATA_IMPORT2: [u8; 16] = [0xA0u8, 0xEFu8, 0xE5u8, 0xFCu8, 0xBAu8, 0x8Bu8, 0x8Eu8, 0x4Fu8, 0xA0u8, 0x36u8, 0x8Fu8, 0x20u8, 0x22u8, 0xB0u8, 0x84u8, 0x66u8]
+pub const IID_IMETADATA_ASSEMBLY_IMPORT: [u8; 16] = [0x0Bu8, 0x47u8, 0x62u8, 0xEEu8, 0x4Bu8, 0xE9u8, 0x4Eu8, 0x42u8, 0x9Bu8, 0x7Cu8, 0x2Fu8, 0x00u8, 0xC9u8, 0x24u8, 0x9Fu8, 0x93u8]
+pub const GUID_ZERO: [u8; 16] = [0u8; 16]
+
+// ---------------------------------------------------------------------------
+// Public ABI errors, stats, descriptors, and Win64 argument frame
+// ---------------------------------------------------------------------------
+
+/// Initialization error returned by `DotnetAuxState.new()`.
+@derive(Copy, Eq, Show)
+pub enum DotnetAuxError {
+    OutOfMemory
+}
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// Descriptor for an exported `.DataPtr` symbol (empty in `win32_t3_dotnet_aux`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Decoded COM vtable dispatch target `(iface, slot)`.
+@derive(Copy, Eq, Show)
+pub struct VtableTarget {
+    pub iface: u32
+    pub slot: u32
+}
+
+/// Win64 integer/pointer and `XMM3` low-64-bit call frame (`48` bytes, `Copy`).
+///
+/// Only `wminet_utils.dll!WriteSingle` (`f32` in low 32 bits of `xmm3`) and
+/// `wminet_utils.dll!WriteDouble` (`f64` in `xmm3`) read floating-point inputs.
+/// All 190 exports return in `RAX` (or `void`); zero exports return in `XMM0`.
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_host_call_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    _xmm0: u64,
+    _xmm1: u64,
+    _xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm3 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+        ctx.xmm(0u64).low,
+        ctx.xmm(1u64).low,
+        ctx.xmm(2u64).low,
+        ctx.xmm(3u64).low,
+    )
+}
+
+pub fn Win64Args.from_call_frame(frame: port_guest_mem.CallFrame, rsp: u64) -> Win64Args {
+    Win64Args.from_host_call_xmm(
+        frame.gpr[0],
+        frame.gpr[1],
+        frame.gpr[2],
+        frame.gpr[3],
+        rsp,
+        frame.xmm[0],
+        frame.xmm[2],
+        frame.xmm[4],
+        frame.xmm[6],
+    )
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+pub fn Win64Args.u16(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u8(a: Win64Args, index: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFu64).to_u8()
+}
+
+pub fn Win64Args.xmm_bits(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 | 1u64 | 2u64 => 0u64
+        3u64 => a.xmm3
+        _ => a.arg(index)
+    }
+}
+
+/// Return `ABI_VERSION`.
+pub fn abi_version() -> u32 { ABI_VERSION }
+
+/// Return exported `.DataPtr` descriptors (empty for `win32_t3_dotnet_aux`).
+pub fn data_exports(_st: DotnetAuxState) -> Vec<DataExport> { [] }
+
+/// Return the synthetic VA for internal `hostfxr` delegate adapter slot `slot` (`0..4`).
+pub fn internal_slot_va(slot: u64) -> Option<u64> {
+    if slot >= INTERNAL_COUNT { return .None }
+    .Some(INTERNAL_BASE + slot * DISPATCH_STRIDE)
+}
+
+/// Return the synthetic thunk VA for COM interface `iface` vtable `slot`.
+pub fn vtable_slot_va(iface: u32, slot: u32) -> Option<u64> {
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(COM_VTABLE_BASE + iface.to_u64() * COM_VTABLE_IFACE_STRIDE + slot.to_u64() * DISPATCH_STRIDE)
+}
+
+/// Decode a synthetic COM vtable thunk VA into `(iface, slot)`.
+pub fn decode_vtable_va(va: u64) -> Option<VtableTarget> {
+    if va < COM_VTABLE_BASE || va >= COM_VTABLE_END { return .None }
+    let rel = va - COM_VTABLE_BASE
+    if (rel & 0xFu64) != 0u64 { return .None }
+    let iface = (rel >> 12u64).to_u32()
+    let slot = ((rel & 0xFFFu64) >> 4u64).to_u32()
+    if iface >= COM_VTABLE_IFACE_COUNT { return .None }
+    if slot >= VTABLE_SLOT_COUNTS[iface.to_u64()] { return .None }
+    .Some(VtableTarget { iface, slot })
+}
+
+/// Map entry connecting any guest-visible COM view pointer VA to its owner.
+@derive(Copy, Eq, Show)
+pub struct ComEntry {
+    pub kind: u32
+    pub view: u32
+    pub id: u32
+    pub base: u64
+    pub size: u64
+    pub num_views: u32
+}
+
+/// Caller-owned runtime state for `win32_t3_dotnet_aux` (slot `0xA0`).
+/// Zero process globals, zero new TLS slots; call `.destroy()` on teardown.
+pub struct DotnetAuxState {
+    pub destroyed: bool
+    pub heap: win32_rt_base.GuestHeap
+    pub vtbl_page_va: u64
+    pub vtbl_page_len: u64
+    pub vtbl_addrs: Vec<u64>
+    pub next_id: u32
+    pub com_map: Map<u64, ComEntry>
+    pub retired_headers: Vec<u64>
+
+    // `coreclr.dll`
+    pub coreclr_error_writer: u64
+
+    // `hostfxr.dll`
+    pub hostfxr_error_writer: u64
+    pub hostfxr_wide_cache: Map<u64, Vec<u64>>
+
+    // `mono_2_0_bdwgc.dll`
+    pub mono_unity_vprintf: u64
+    pub mono_utf8_allocs: Set<u64>
+
+    // `diasymreader.dll`
+    pub dia_live_objects: u32
+    pub dia_docs: Map<u32, DiaDocObj>
+    pub dia_writers: Map<u32, DiaWriterObj>
+    pub dia_factories: Map<u32, u32>
+
+    // `fusion.dll`
+    pub fusion_gac: Vec<InstalledAssembly>
+    pub fusion_names: Map<u32, FusionNameObj>
+    pub fusion_enums: Map<u32, FusionEnumObj>
+    pub fusion_ref_enums: Map<u32, u32>
+    pub fusion_caches: Map<u32, u32>
+
+    // `pwrshplugin.dll`
+    pub pwrsh_next_ctx: u32
+    pub pwrsh_plugins: Map<u32, PwrshPlugin>
+    pub pwrsh_shells: Map<u32, PwrshShell>
+    pub pwrsh_commands: Map<u32, PwrshCommand>
+
+    // `rometadata.dll`
+    pub ro_dispensers: Map<u32, RoDispenserObj>
+    pub ro_scopes: Map<u32, RoScopeObj>
+    pub ro_table_name_vas: Vec<u64>
+}
+
+/// Allocate and initialize a fresh `DotnetAuxState`.
+pub fn DotnetAuxState.new() -> DotnetAuxState needs { port_guest_mem.GuestMemSys } fails { DotnetAuxError } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    DotnetAuxState {
+        destroyed: false
+        heap: move heap
+        vtbl_page_va: 0u64
+        vtbl_page_len: 0u64
+        vtbl_addrs: []
+        next_id: 1u32
+        com_map: Map.new()
+        retired_headers: []
+        coreclr_error_writer: 0u64
+        hostfxr_error_writer: 0u64
+        hostfxr_wide_cache: Map.new()
+        mono_unity_vprintf: 0u64
+        mono_utf8_allocs: Set.new()
+        dia_live_objects: 0u32
+        dia_docs: Map.new()
+        dia_writers: Map.new()
+        dia_factories: Map.new()
+        fusion_gac: []
+        fusion_names: Map.new()
+        fusion_enums: Map.new()
+        fusion_ref_enums: Map.new()
+        fusion_caches: Map.new()
+        pwrsh_next_ctx: PWRSH_NEXT_CTX_INIT
+        pwrsh_plugins: Map.new()
+        pwrsh_shells: Map.new()
+        pwrsh_commands: Map.new()
+        ro_dispensers: Map.new()
+        ro_scopes: Map.new()
+        ro_table_name_vas: []
+    }
+}
+
+/// Free-standing constructor matching the uniform leaf contract.
+pub fn new() -> DotnetAuxState needs { port_guest_mem.GuestMemSys } fails { DotnetAuxError } {
+    DotnetAuxState.new()?
+}
+
+/// Return `true` iff `.destroy()` / `.destroy_with_host()` has already run.
+pub fn DotnetAuxState.is_destroyed(st: DotnetAuxState) -> bool {
+    st.destroyed
+}
+
+/// Release owned `PROT_RW` vtable pages, `GuestHeap`, metadata heap mappings,
+/// and all internal tables. Safe to call repeatedly.
+pub fn DotnetAuxState.destroy_with_host(
+    mut st: DotnetAuxState,
+) needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if st.destroyed { return }
+    st.destroyed = true
+    if st.coreclr_error_writer != 0u64 {
+        DotnetAuxHost.coreclr_set_error_writer(0u64)
+        st.coreclr_error_writer = 0u64
+    }
+    if st.hostfxr_error_writer != 0u64 {
+        DotnetAuxHost.hostfxr_set_error_writer(0u64)
+        st.hostfxr_error_writer = 0u64
+    }
+    if st.mono_unity_vprintf != 0u64 {
+        DotnetAuxHost.mono_unity_set_vprintf_func(0u64)
+        st.mono_unity_vprintf = 0u64
+    }
+    ro_release_all_vm_heaps(mut st)
+    st.com_map.clear()
+    st.retired_headers.clear()
+    st.vtbl_addrs.clear()
+    st.hostfxr_wide_cache.clear()
+    st.mono_utf8_allocs.clear()
+    st.dia_live_objects = 0u32
+    st.dia_docs.clear()
+    st.dia_writers.clear()
+    st.dia_factories.clear()
+    st.fusion_gac.clear()
+    st.fusion_names.clear()
+    st.fusion_enums.clear()
+    st.fusion_ref_enums.clear()
+    st.fusion_caches.clear()
+    st.pwrsh_plugins.clear()
+    st.pwrsh_shells.clear()
+    st.pwrsh_commands.clear()
+    st.ro_dispensers.clear()
+    st.ro_scopes.clear()
+    st.ro_table_name_vas.clear()
+    if st.vtbl_page_va != 0u64 && st.vtbl_page_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(st.vtbl_page_va, st.vtbl_page_len)).is_ok()
+        st.vtbl_page_va = 0u64
+        st.vtbl_page_len = 0u64
+    }
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Idempotent teardown using `DotnetAuxHost.Unavailable`.
+pub fn DotnetAuxState.destroy(mut st: DotnetAuxState) needs { port_guest_mem.GuestMemSys } {
+    provide { DotnetAuxHost.Unavailable } {
+        st.destroy_with_host()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal COM vtable page & object header lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_obj_id(mut st: DotnetAuxState) -> Option<u32> {
+    if st.next_id == std.u32.MAX { return .None }
+    let id = st.next_id
+    st.next_id += 1u32
+    .Some(id)
+}
+
+priv fn ensure_vtables(mut st: DotnetAuxState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.vtbl_page_va != 0u64 { return true }
+    let total_slots: u64 = 0u64
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        total_slots += VTABLE_SLOT_COUNTS[i].to_u64()
+    }
+    let raw_bytes = total_slots * 8u64
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { DEFAULT_PAGE_SIZE } else { ps }
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(raw_bytes, page)) else { return false }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return false
+    }
+    let addrs: Vec<u64> = []
+    let cursor = va
+    for i in 0u64..COM_VTABLE_IFACE_COUNT.to_u64() {
+        addrs.push(cursor)
+        let cnt = VTABLE_SLOT_COUNTS[i].to_u64()
+        for s in 0u64..cnt {
+            let thunk = COM_VTABLE_BASE + i * COM_VTABLE_IFACE_STRIDE + s * DISPATCH_STRIDE
+            if (try port_guest_mem.wr_u64(cursor + s * 8u64, thunk)).is_err() {
+                let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+                return false
+            }
+        }
+        cursor += cnt * 8u64
+    }
+    st.vtbl_page_va = va
+    st.vtbl_page_len = alloc_len
+    st.vtbl_addrs = move addrs
+    true
+}
+
+priv fn alloc_com_header(
+    mut st: DotnetAuxState,
+    kind: u32,
+    id: u32,
+    views: [u32],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed || views.len() == 0u64 { return .None }
+    if !ensure_vtables(mut st) { return .None }
+    let n = views.len()
+    let raw_size = n * 8u64
+    let size = if raw_size < 16u64 { 16u64 } else { raw_size }
+    let .Ok(base) = (try st.heap.alloc(0u32, size)) else { return .None }
+    for i in 0u64..n {
+        let iface = views[i].to_u64()
+        let vptr = st.vtbl_addrs[iface]
+        if (try port_guest_mem.wr_u64(base + i * 8u64, vptr)).is_err() {
+            let _ = (try st.heap.free(base)).is_ok()
+            return .None
+        }
+    }
+    for i in 0u64..n {
+        st.com_map.insert(
+            base + i * 8u64,
+            ComEntry { kind, view: i.to_u32(), id, base, size, num_views: n.to_u32() },
+        )
+    }
+    .Some(base)
+}
+
+priv fn free_com_header(mut st: DotnetAuxState, base: u64, num_views: u32) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..num_views.to_u64() {
+        let _ = st.com_map.remove(base + i * 8u64)
+        let _ = (try port_guest_mem.wr_u64(base + i * 8u64, 0u64)).is_ok()
+    }
+    if st.retired_headers.len() < RETIRED_HEADER_LIMIT {
+        st.retired_headers.push(base)
+    } else {
+        let _ = (try st.heap.free(base)).is_ok()
+    }
+}
+
+priv fn lookup_com(st: DotnetAuxState, this_va: u64, expected_kind: u32) -> Option<ComEntry> {
+    if this_va == 0u64 { return .None }
+    let .Some(e) = st.com_map.lookup(this_va) else { return .None }
+    if e.kind != expected_kind { return .None }
+    .Some(e)
+}

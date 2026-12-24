@@ -1,0 +1,975 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/rometadata.rs (Wine 11.23 / 12.0-rc2
+// dlls/rometadata/{main,mdtables,assembly}.c).
+// Copyright 2024 Zhiyi Zhang for CodeWeavers
+// Copyright 2025-2026 Vibhav Pant
+// Copyright 2026 Vibhav Pant for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `rometadata.dll`: Windows Runtime / ECMA-335 CLI metadata dispenser and
+/// reader (`1` export: `MetaDataGetDispenser`, registered as a local `.FnPtr`
+/// with zero forward cycle back to `mscoree.dll`).
+///
+/// Exposes `IMetaDataDispenser` / `IMetaDataDispenserEx` (`12` slots) and the
+/// multi-interface scope (`IMetaDataImport` / `IMetaDataImport2` `73` slots,
+/// `IMetaDataTables` `22` slots, `IMetaDataAssemblyImport` `17` slots in
+/// `rometadata_asm.blood`).
+namespace win32_t3_dotnet_aux
+
+priv const RO_READ_FLAGS: u32 = 0x1092u32 // 0x0002 | 0x0010 | 0x0080 | 0x1000
+priv const RO_MAX_IMAGE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const RO_VM_HEAP_THRESHOLD: u64 = 65_536u64
+
+priv const RO_TABLE_NAMES: [str; 45] = [
+    "Module", "TypeRef", "TypeDef", "FieldPtr", "Field", "MethodPtr", "MethodDef",
+    "ParamPtr", "Param", "InterfaceImpl", "MemberRef", "Constant", "CustomAttribute",
+    "FieldMarshal", "DeclSecurity", "ClassLayout", "FieldLayout", "StandAloneSig",
+    "EventMap", "EventPtr", "Event", "PropertyMap", "PropertyPtr", "Property",
+    "MethodSemantics", "MethodImpl", "ModuleRef", "TypeSpec", "ImplMap", "FieldRVA",
+    "ENCLog", "ENCMap", "Assembly", "AssemblyProcessor", "AssemblyOS", "AssemblyRef",
+    "AssemblyRefProcessor", "AssemblyRefOS", "File", "ExportedType", "ManifestResource",
+    "NestedClass", "GenericParam", "MethodSpec", "GenericParamConstraint",
+]
+
+@derive(Copy)
+pub struct RoDispenserOption {
+    pub key: [u8; 16]
+    pub val: [u8; 24]
+}
+
+pub struct RoDispenserObj {
+    pub refs: u32
+    pub base: u64
+    pub options: Vec<RoDispenserOption>
+}
+
+pub struct RoEnumCursor {
+    pub tokens: Vec<u32>
+    pub pos: u64
+}
+
+@derive(Copy)
+pub struct RoHeapSpan {
+    pub va: u64
+    /// `0` when backed by `st.heap`; non-zero aligned byte length when backed by `vm_alloc`.
+    pub vm_len: u64
+}
+
+@derive(Copy)
+pub struct RoGuestHeaps {
+    pub strings: RoHeapSpan
+    pub guid: RoHeapSpan
+    pub blob: RoHeapSpan
+    pub us: RoHeapSpan
+}
+
+pub struct RoScopeObj {
+    pub refs: u32
+    pub base: u64
+    pub scope_name: str
+    pub image: MdImage
+    pub heaps: RoGuestHeaps
+    /// Heap allocations retired by `ReOpenMetaDataWithMemory`; retained until final `Release`.
+    pub retired: Vec<RoHeapSpan>
+    pub enums: Map<u32, RoEnumCursor>
+    pub next_enum_id: u32
+}
+
+priv fn ro_empty_span() -> RoHeapSpan { RoHeapSpan { va: 0u64, vm_len: 0u64 } }
+
+priv fn ro_alloc_span(mut st: DotnetAuxState, data: [u8]) -> Option<RoHeapSpan> needs { port_guest_mem.GuestMemSys } {
+    let n = data.len()
+    if n == 0u64 { return .Some(ro_empty_span()) }
+    if n <= RO_VM_HEAP_THRESHOLD {
+        let .Some(va) = alloc_guest_bytes(mut st, data) else { return .None }
+        return .Some(RoHeapSpan { va, vm_len: 0u64 })
+    }
+    let ps = port_guest_mem.page_size()
+    let page = if ps == 0u64 { 4096u64 } else { ps }
+    let .Ok(alloc_len) = (try port_bytes.align_up_u64(n, page)) else { return .None }
+    let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) else {
+        return .None
+    }
+    if !guest_write_slice(va, data) {
+        let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+        return .None
+    }
+    .Some(RoHeapSpan { va, vm_len: alloc_len })
+}
+
+priv fn ro_free_span(mut st: DotnetAuxState, sp: RoHeapSpan, free_heap: bool) needs { port_guest_mem.GuestMemSys } {
+    if sp.va == 0u64 { return }
+    if sp.vm_len != 0u64 {
+        let _ = (try port_guest_mem.vm_free(sp.va, sp.vm_len)).is_ok()
+    } else if free_heap {
+        let _ = (try st.heap.free(sp.va)).is_ok()
+    }
+}
+
+priv fn ro_alloc_heaps(mut st: DotnetAuxState, img: MdImage) -> Option<RoGuestHeaps> needs { port_guest_mem.GuestMemSys } {
+    let .Some(s) = ro_alloc_span(mut st, img.strings_heap.view_of()) else { return .None }
+    let .Some(g) = ro_alloc_span(mut st, img.guid_heap.view_of()) else {
+        ro_free_span(mut st, s, true)
+        return .None
+    }
+    let .Some(b) = ro_alloc_span(mut st, img.blob_heap.view_of()) else {
+        ro_free_span(mut st, s, true)
+        ro_free_span(mut st, g, true)
+        return .None
+    }
+    let .Some(u) = ro_alloc_span(mut st, img.us_heap.view_of()) else {
+        ro_free_span(mut st, s, true)
+        ro_free_span(mut st, g, true)
+        ro_free_span(mut st, b, true)
+        return .None
+    }
+    .Some(RoGuestHeaps { strings: s, guid: g, blob: b, us: u })
+}
+
+priv fn ro_release_scope_spans(mut st: DotnetAuxState, heaps: RoGuestHeaps, retired: [RoHeapSpan], free_heap: bool) needs { port_guest_mem.GuestMemSys } {
+    ro_free_span(mut st, heaps.strings, free_heap)
+    ro_free_span(mut st, heaps.guid, free_heap)
+    ro_free_span(mut st, heaps.blob, free_heap)
+    ro_free_span(mut st, heaps.us, free_heap)
+    for i in 0u64..retired.len() {
+        ro_free_span(mut st, retired[i], free_heap)
+    }
+}
+
+priv fn ro_release_all_vm_heaps(mut st: DotnetAuxState) needs { port_guest_mem.GuestMemSys } {
+    let keys = st.ro_scopes.keys()
+    for i in 0u64..keys.len() {
+        if st.ro_scopes.remove(keys[i]) is .Some(sc) {
+            ro_release_scope_spans(mut st, sc.heaps, sc.retired.view_of(), false)
+        }
+    }
+}
+
+priv fn ro_ensure_table_names(mut st: DotnetAuxState) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.ro_table_name_vas.len() == 45u64 { return true }
+    let vas: Vec<u64> = Vec.with_capacity(45u64)
+    for i in 0u64..45u64 {
+        let .Some(va) = alloc_guest_cstr(mut st, RO_TABLE_NAMES[i]) else { return false }
+        vas.push(va)
+    }
+    st.ro_table_name_vas = move vas
+    true
+}
+
+priv fn ro_write_wide_meta(s: str, buf: u64, cap: u32, pch_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let needed = (utf16_len(s) + 1u64).to_u32()
+    if pch_va != 0u64 { let _ = guest_wr_u32(pch_va, needed) }
+    if buf != 0u64 && cap > 0u32 {
+        write_wide_z_trunc(buf, cap.to_u64(), s)
+    }
+}
+
+priv fn ro_blob_guest_ptr(sc: RoScopeObj, idx: u32) -> Option<(u64, u32)> {
+    let .Some((pos, len)) = md_blob_range(sc.image.blob_heap.view_of(), idx) else { return .None }
+    if sc.heaps.blob.va == 0u64 {
+        return if len == 0u32 { .Some((0u64, 0u32)) } else { .None }
+    }
+    .Some((sc.heaps.blob.va + pos, len))
+}
+
+priv fn ro_us_guest_ptr(sc: RoScopeObj, idx: u32) -> Option<(u64, u32)> {
+    let .Some((pos, len)) = md_blob_range(sc.image.us_heap.view_of(), idx) else { return .None }
+    if sc.heaps.us.va == 0u64 {
+        return if len == 0u32 { .Some((0u64, 0u32)) } else { .None }
+    }
+    .Some((sc.heaps.us.va + pos, len))
+}
+
+priv fn ro_typedef_full_name(img: MdImage, td_idx: u64) -> Option<(str, u32, u32)> {
+    if td_idx >= img.type_defs.len() { return .None }
+    let row = img.type_defs[td_idx]
+    let ns = md_get_string(img, row.ns)
+    let name = md_get_string(img, row.name)
+    let full = if ns.is_empty() { move name } else { "$ns.$name" }
+    .Some((move full, row.flags, row.extends))
+}
+
+priv fn ro_enum_step(
+    mut st: DotnetAuxState,
+    scope_id: u32,
+    ph_enum_va: u64,
+    enum_kind: u8,
+    enum_arg: u32,
+    out_buf_va: u64,
+    c_max: u32,
+    pc_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ph_enum_va == 0u64 { return E_INVALIDARG }
+    let .Some(sc) = st.ro_scopes.remove(scope_id) else { return E_INVALIDARG }
+    let cur_raw = guest_rd_u64(ph_enum_va) ?? 0u64
+    let cur_id: u32 = if cur_raw == 0u64 {
+        let nid = sc.next_enum_id
+        sc.next_enum_id = wrap_add32(nid, 1u32)
+        if sc.next_enum_id == 0u32 { sc.next_enum_id = 1u32 }
+        let tokens: Vec<u32> = []
+        match enum_kind {
+            0u8 => { // table rows: enum_arg = table id
+                let tbl = enum_arg.to_u64()
+                let cnt = sc.image.table_counts[tbl]
+                for rid in 1u32..(cnt + 1u32) {
+                    tokens.push((enum_arg << 24u32) | rid)
+                }
+            }
+            1u8 => { // methods for typedef enum_arg
+                let (s, e) = md_type_method_range(sc.image, enum_arg & 0x00FF_FFFFu32)
+                for mrid in s..e { tokens.push(0x0600_0000u32 | mrid) }
+            }
+            2u8 => { // fields for typedef enum_arg
+                let (s, e) = md_type_field_range(sc.image, enum_arg & 0x00FF_FFFFu32)
+                for frid in s..e { tokens.push(0x0400_0000u32 | frid) }
+            }
+            _ => {}
+        }
+        sc.enums.insert(nid, RoEnumCursor { tokens: move tokens, pos: 0u64 })
+        let _ = guest_wr_u64(ph_enum_va, nid.to_u64())
+        nid
+    } else {
+        if cur_raw > std.u32.MAX.to_u64() {
+            st.ro_scopes.insert(scope_id, move sc)
+            return E_INVALIDARG
+        }
+        cur_raw.to_u32()
+    }
+    let .Some(cursor) = sc.enums.remove(cur_id) else {
+        st.ro_scopes.insert(scope_id, move sc)
+        return E_INVALIDARG
+    }
+    let rem = if cursor.tokens.len() > cursor.pos { cursor.tokens.len() - cursor.pos } else { 0u64 }
+    let take = min_u64(rem, c_max.to_u64())
+    if out_buf_va != 0u64 {
+        for i in 0u64..take {
+            let _ = guest_wr_u32(out_buf_va + i * 4u64, cursor.tokens[cursor.pos + i])
+        }
+    }
+    cursor.pos += take
+    sc.enums.insert(cur_id, move cursor)
+    st.ro_scopes.insert(scope_id, move sc)
+    if pc_out_va != 0u64 { let _ = guest_wr_u32(pc_out_va, take.to_u32()) }
+    if take > 0u64 { S_OK } else { S_FALSE }
+}
+
+priv fn ro_snapshot(
+    ptr: u64,
+    len: u32,
+    flags: u32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ptr == 0u64 || len == 0u32 || (flags & (RO_READ_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32 {
+        return .Err(E_INVALIDARG)
+    }
+    let len64 = len.to_u64()
+    if len64 > RO_MAX_IMAGE_BYTES { return .Err(E_OUTOFMEMORY) }
+    if !is_accessible(ptr, len64, false) { return .Err(E_POINTER) }
+    let .Some(bytes) = guest_read_vec(ptr, len64) else { return .Err(E_POINTER) }
+    .Ok(move bytes)
+}
+
+priv fn ro_read_local_path(
+    name_va: u64,
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if name_va == 0u64 { return .Err(E_POINTER) }
+    let .Some(s) = read_wide_z_strict(name_va, 32_768u64) else {
+        return .Err(file_error_hr(ERROR_NOACCESS))
+    }
+    if s.is_empty() { return .Err(E_INVALIDARG) }
+    if s.len() >= 2u64 {
+        let b0 = s.byte(0u64)
+        let b1 = s.byte(1u64)
+        if (b0 == 47u8 || b0 == 92u8) && (b1 == 47u8 || b1 == 92u8) {
+            return .Err(E_NOTIMPL)
+        }
+    }
+    .Ok(move s)
+}
+
+priv fn ro_read_image_by_path(win_path: str) -> Result<Vec<u8>, i32> needs { DotnetAuxHost } {
+    match DotnetAuxHost.read_local_image(win_path, RO_MAX_IMAGE_BYTES) {
+        .Ok(b) => .Ok(move b)
+        .ErrWin32(code) => .Err(file_error_hr(code))
+        .ErrHr(hr) => .Err(hr)
+        .Unavailable => .Err(HRESULT_FILE_NOT_FOUND)
+    }
+}
+
+priv fn ro_scope_qi(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    expected_view: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null(ppv_va)
+    let .Some(e) = lookup_com(st, this_va, KIND_RO_SCOPE) else { return E_INVALIDARG }
+    if e.view != expected_view { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let off: u64 = if guid_eq(iid, IID_IUNKNOWN) || guid_eq(iid, IID_IMETADATA_IMPORT) || guid_eq(iid, IID_IMETADATA_IMPORT2) {
+        0u64
+    } else if guid_eq(iid, IID_IMETADATA_TABLES) {
+        8u64
+    } else if guid_eq(iid, IID_IMETADATA_ASSEMBLY_IMPORT) {
+        16u64
+    } else {
+        return E_NOINTERFACE
+    }
+    let .Some(sc) = st.ro_scopes.remove(e.id) else { return E_INVALIDARG }
+    sc.refs += 1u32
+    let base = sc.base
+    st.ro_scopes.insert(e.id, move sc)
+    let _ = guest_wr_u64(ppv_va, base + off)
+    S_OK
+}
+
+priv fn ro_scope_addref(mut st: DotnetAuxState, this_va: u64, expected_view: u32) -> u32 {
+    let .Some(e) = lookup_com(st, this_va, KIND_RO_SCOPE) else { return 0u32 }
+    if e.view != expected_view { return 0u32 }
+    let .Some(sc) = st.ro_scopes.remove(e.id) else { return 0u32 }
+    sc.refs += 1u32
+    let r = sc.refs
+    st.ro_scopes.insert(e.id, move sc)
+    r
+}
+
+priv fn ro_scope_release(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    expected_view: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_RO_SCOPE) else { return 0u32 }
+    if e.view != expected_view { return 0u32 }
+    let .Some(sc) = st.ro_scopes.remove(e.id) else { return 0u32 }
+    if sc.refs <= 1u32 {
+        ro_release_scope_spans(mut st, sc.heaps, sc.retired.view_of(), true)
+        free_com_header(mut st, sc.base, 3u32)
+        return 0u32
+    }
+    sc.refs -= 1u32
+    let r = sc.refs
+    st.ro_scopes.insert(e.id, move sc)
+    r
+}
+
+priv fn ro_open_parsed_scope(
+    mut st: DotnetAuxState,
+    move img: MdImage,
+    scope_name: str,
+    iid: [u8; 16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let view_off: u64 = if guid_eq(iid, IID_IUNKNOWN) || guid_eq(iid, IID_IMETADATA_IMPORT) || guid_eq(iid, IID_IMETADATA_IMPORT2) {
+        0u64
+    } else if guid_eq(iid, IID_IMETADATA_TABLES) {
+        8u64
+    } else if guid_eq(iid, IID_IMETADATA_ASSEMBLY_IMPORT) {
+        16u64
+    } else {
+        return .Err(E_NOINTERFACE)
+    }
+    let .Some(heaps) = ro_alloc_heaps(mut st, img) else { return .Err(E_OUTOFMEMORY) }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        let empty: [RoHeapSpan; 0] = []
+        ro_release_scope_spans(mut st, heaps, empty, true)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let views: [u32; 3] = [VT_RO_IMPORT, VT_RO_TABLES, VT_RO_ASSEMBLY]
+    let .Some(base) = alloc_com_header(mut st, KIND_RO_SCOPE, id, views) else {
+        let empty: [RoHeapSpan; 0] = []
+        ro_release_scope_spans(mut st, heaps, empty, true)
+        return .Err(E_OUTOFMEMORY)
+    }
+    st.ro_scopes.insert(
+        id,
+        RoScopeObj {
+            refs: 1u32
+            base
+            scope_name: scope_name.clone()
+            image: move img
+            heaps
+            retired: []
+            enums: Map.new()
+            next_enum_id: 1u32
+        },
+    )
+    .Ok(base + view_off)
+}
+
+priv fn ro_close_enum_by_id(mut st: DotnetAuxState, scope_id: u32, h_enum: u64) {
+    if h_enum == 0u64 || h_enum > std.u32.MAX.to_u64() { return }
+    if st.ro_scopes.remove(scope_id) is .Some(sc) {
+        let _ = sc.enums.remove(h_enum.to_u32())
+        st.ro_scopes.insert(scope_id, move sc)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMetaDataImport / IMetaDataImport2 (73 slots, view 0)
+// ---------------------------------------------------------------------------
+
+priv fn ro_imp_find_typedef(
+    st: DotnetAuxState,
+    scope_id: u32,
+    sz_va: u64,
+    ptd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ptd_va == 0u64 { return E_POINTER }
+    let _ = guest_wr_u32(ptd_va, 0u32)
+    let .Some(want) = read_wide_z_opt(sz_va, 2048u64) else { return E_INVALIDARG }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    for i in 0u64..sc.image.type_defs.len() {
+        if ro_typedef_full_name(sc.image, i) is .Some((full, _, _)) {
+            if full == want {
+                let _ = guest_wr_u32(ptd_va, 0x0200_0000u32 | (i.to_u32() + 1u32))
+                return S_OK
+            }
+        }
+    }
+    CLDB_E_RECORD_NOTFOUND
+}
+
+priv fn ro_imp_get_scope_props(
+    st: DotnetAuxState,
+    scope_id: u32,
+    sz_va: u64,
+    cch: u32,
+    pch_va: u64,
+    pmvid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    let mod_name = if sc.image.modules.len() > 0u64 {
+        let mn = md_get_string(sc.image, sc.image.modules[0u64].name)
+        if mn.is_empty() { sc.scope_name.clone() } else { move mn }
+    } else {
+        sc.scope_name.clone()
+    }
+    ro_write_wide_meta(mod_name, sz_va, cch, pch_va)
+    if pmvid_va != 0u64 {
+        let g = GUID_ZERO
+        if sc.image.modules.len() > 0u64 {
+            let mvid = sc.image.modules[0u64].mvid
+            if mvid > 0u32 {
+                let off = (mvid.to_u64() - 1u64) * 16u64
+                if off + 16u64 <= sc.image.guid_heap.len() {
+                    for i in 0u64..16u64 { g[i] = sc.image.guid_heap[off + i] }
+                }
+            }
+        }
+        let _ = write_guest_guid(pmvid_va, g)
+    }
+    S_OK
+}
+
+priv fn ro_imp_get_typedef_props(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let td = a.u32(1u64)
+    if (td >> 24u32) != 0x02u32 || (td & 0x00FF_FFFFu32) == 0u32 { return E_INVALIDARG }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    let idx = (td & 0x00FF_FFFFu32).to_u64() - 1u64
+    let .Some((full, flags, extends)) = ro_typedef_full_name(sc.image, idx) else { return CLDB_E_RECORD_NOTFOUND }
+    ro_write_wide_meta(full, a.r8, a.u32(3u64), a.arg(4u64))
+    let pflags = a.arg(5u64)
+    let pext = a.arg(6u64)
+    if pflags != 0u64 { let _ = guest_wr_u32(pflags, flags) }
+    if pext != 0u64 { let _ = guest_wr_u32(pext, extends) }
+    S_OK
+}
+
+priv fn ro_imp_get_typeref_props(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let tr = a.u32(1u64)
+    if (tr >> 24u32) != 0x01u32 || (tr & 0x00FF_FFFFu32) == 0u32 { return E_INVALIDARG }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    let idx = (tr & 0x00FF_FFFFu32).to_u64() - 1u64
+    if idx >= sc.image.type_refs.len() { return CLDB_E_RECORD_NOTFOUND }
+    let row = sc.image.type_refs[idx]
+    let ns = md_get_string(sc.image, row.ns)
+    let name = md_get_string(sc.image, row.name)
+    let full = if ns.is_empty() { move name } else { "$ns.$name" }
+    if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, row.resolution_scope) }
+    ro_write_wide_meta(full, a.r9, a.u32(4u64), a.arg(5u64))
+    S_OK
+}
+
+priv fn ro_imp_get_method_props(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let mb = a.u32(1u64)
+    let rid = mb & 0x00FF_FFFFu32
+    if (mb >> 24u32) != 0x06u32 || rid == 0u32 { return E_INVALIDARG }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    if rid.to_u64() > sc.image.method_defs.len() { return CLDB_E_RECORD_NOTFOUND }
+    let row = sc.image.method_defs[rid.to_u64() - 1u64]
+    if a.r8 != 0u64 {
+        let owner = 0u32
+        for td_rid in 1u32..(sc.image.type_defs.len().to_u32() + 1u32) {
+            let (s, e) = md_type_method_range(sc.image, td_rid)
+            if rid >= s && rid < e {
+                owner = 0x0200_0000u32 | td_rid
+                break
+            }
+        }
+        let _ = guest_wr_u32(a.r8, owner)
+    }
+    ro_write_wide_meta(md_get_string(sc.image, row.name), a.r9, a.u32(4u64), a.arg(5u64))
+    let pattr = a.arg(6u64)
+    if pattr != 0u64 { let _ = guest_wr_u32(pattr, row.flags.to_u32()) }
+    if ro_blob_guest_ptr(sc, row.signature) is .Some((ptr, len)) {
+        if a.arg(7u64) != 0u64 { let _ = guest_wr_u64(a.arg(7u64), ptr) }
+        if a.arg(8u64) != 0u64 { let _ = guest_wr_u32(a.arg(8u64), len) }
+    }
+    if a.arg(9u64) != 0u64 { let _ = guest_wr_u32(a.arg(9u64), row.rva) }
+    if a.arg(10u64) != 0u64 { let _ = guest_wr_u32(a.arg(10u64), row.impl_flags.to_u32()) }
+    S_OK
+}
+
+priv fn ro_imp_get_field_props(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let mb = a.u32(1u64)
+    let rid = mb & 0x00FF_FFFFu32
+    if (mb >> 24u32) != 0x04u32 || rid == 0u32 { return E_INVALIDARG }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    if rid.to_u64() > sc.image.fields.len() { return CLDB_E_RECORD_NOTFOUND }
+    let row = sc.image.fields[rid.to_u64() - 1u64]
+    if a.r8 != 0u64 {
+        let owner = 0u32
+        for td_rid in 1u32..(sc.image.type_defs.len().to_u32() + 1u32) {
+            let (s, e) = md_type_field_range(sc.image, td_rid)
+            if rid >= s && rid < e {
+                owner = 0x0200_0000u32 | td_rid
+                break
+            }
+        }
+        let _ = guest_wr_u32(a.r8, owner)
+    }
+    ro_write_wide_meta(md_get_string(sc.image, row.name), a.r9, a.u32(4u64), a.arg(5u64))
+    if a.arg(6u64) != 0u64 { let _ = guest_wr_u32(a.arg(6u64), row.flags.to_u32()) }
+    if ro_blob_guest_ptr(sc, row.signature) is .Some((ptr, len)) {
+        if a.arg(7u64) != 0u64 { let _ = guest_wr_u64(a.arg(7u64), ptr) }
+        if a.arg(8u64) != 0u64 { let _ = guest_wr_u32(a.arg(8u64), len) }
+    }
+    if a.arg(9u64) != 0u64 { let _ = guest_wr_u32(a.arg(9u64), 0u32) }
+    guest_wr_null(a.arg(10u64))
+    if a.arg(11u64) != 0u64 { let _ = guest_wr_u32(a.arg(11u64), 0u32) }
+    S_OK
+}
+
+priv fn dispatch_ro_import_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if slot == 0u32 { return i32_to_rax(ro_scope_qi(mut st, a.rcx, 0u32, a.rdx, a.r8)) }
+    if slot == 1u32 { return ro_scope_addref(mut st, a.rcx, 0u32).to_u64() }
+    if slot == 2u32 { return ro_scope_release(mut st, a.rcx, 0u32).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_RO_SCOPE) else {
+        if slot == 3u32 { return 0u64 }
+        if slot == 61u32 { return 0u64 }
+        return i32_to_rax(E_INVALIDARG)
+    }
+    if e.view != 0u32 {
+        return if slot == 3u32 || slot == 61u32 { 0u64 } else { i32_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        3u32 => { ro_close_enum_by_id(mut st, e.id, a.rdx); 0u64 }
+        4u32 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            let cnt = 0u32
+            if a.rdx != 0u64 && a.rdx <= std.u32.MAX.to_u64() {
+                if st.ro_scopes.get_view(e.id) is .Some(sc) {
+                    if sc.enums.get_view(a.rdx.to_u32()) is .Some(c) {
+                        cnt = c.tokens.len().to_u32()
+                    }
+                }
+            }
+            let _ = guest_wr_u32(a.r8, cnt)
+            i32_to_rax(S_OK)
+        }
+        5u32 => {
+            if a.rdx == 0u64 || a.rdx > std.u32.MAX.to_u64() { return i32_to_rax(E_INVALIDARG) }
+            let .Some(sc) = st.ro_scopes.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            let hr = E_INVALIDARG
+            if sc.enums.remove(a.rdx.to_u32()) is .Some(c) {
+                let pos = a.u32(2u64).to_u64()
+                c.pos = min_u64(pos, c.tokens.len())
+                sc.enums.insert(a.rdx.to_u32(), move c)
+                hr = S_OK
+            }
+            st.ro_scopes.insert(e.id, move sc)
+            i32_to_rax(hr)
+        }
+        6u32 => i32_to_rax(ro_enum_step(mut st, e.id, a.rdx, 0u8, 0x02u32, a.r8, a.u32(3u64), a.arg(4u64)))
+        8u32 => i32_to_rax(ro_enum_step(mut st, e.id, a.rdx, 0u8, 0x01u32, a.r8, a.u32(3u64), a.arg(4u64)))
+        9u32 => i32_to_rax(ro_imp_find_typedef(st, e.id, a.rdx, a.r9))
+        10u32 => i32_to_rax(ro_imp_get_scope_props(st, e.id, a.rdx, a.u32(2u64), a.r9, a.arg(4u64)))
+        11u32 => {
+            if a.rdx == 0u64 { return i32_to_rax(E_POINTER) }
+            let _ = guest_wr_u32(a.rdx, 0x0000_0001u32)
+            i32_to_rax(S_OK)
+        }
+        12u32 => i32_to_rax(ro_imp_get_typedef_props(st, e.id, a))
+        14u32 => i32_to_rax(ro_imp_get_typeref_props(st, e.id, a))
+        18u32 => i32_to_rax(ro_enum_step(mut st, e.id, a.rdx, 1u8, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64)))
+        20u32 => i32_to_rax(ro_enum_step(mut st, e.id, a.rdx, 2u8, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64)))
+        30u32 => i32_to_rax(ro_imp_get_method_props(st, e.id, a))
+        47u32 => { // GetUserString
+            let .Some(sc) = st.ro_scopes.get_view(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            let off = a.u32(1u64) & 0x00FF_FFFFu32
+            let .Some((pos, len)) = md_blob_range(sc.image.us_heap.view_of(), off) else {
+                return i32_to_rax(CLDB_E_RECORD_NOTFOUND)
+            }
+            let chars = (len / 2u32).to_u64()
+            let pch = a.arg(4u64)
+            if pch != 0u64 { let _ = guest_wr_u32(pch, chars.to_u32()) }
+            let cch = a.u32(3u64).to_u64()
+            if a.r8 != 0u64 && cch > 0u64 {
+                let copy_bytes = min_u64(chars, cch) * 2u64
+                for i in 0u64..copy_bytes {
+                    let _ = guest_wr_u8(a.r8 + i, sc.image.us_heap[pos + i])
+                }
+            }
+            i32_to_rax(S_OK)
+        }
+        57u32 => i32_to_rax(ro_imp_get_field_props(st, e.id, a))
+        61u32 => { // IsValidToken -> BOOL
+            let .Some(sc) = st.ro_scopes.get_view(e.id) else { return 0u64 }
+            let tk = a.u32(1u64)
+            let tbl = (tk >> 24u32).to_u64()
+            let rid = tk & 0x00FF_FFFFu32
+            if tbl < 64u64 && rid > 0u32 && rid <= sc.image.table_counts[tbl] { 1u64 } else { 0u64 }
+        }
+        71u32 => { // GetVersionString
+            let .Some(sc) = st.ro_scopes.get_view(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            ro_write_wide_meta(sc.image.version_string, a.rdx, a.u32(2u64), a.r9)
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IMetaDataTables (22 slots, view 1)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_ro_tables_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if slot == 0u32 { return i32_to_rax(ro_scope_qi(mut st, a.rcx, 1u32, a.rdx, a.r8)) }
+    if slot == 1u32 { return ro_scope_addref(mut st, a.rcx, 1u32).to_u64() }
+    if slot == 2u32 { return ro_scope_release(mut st, a.rcx, 1u32).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_RO_SCOPE) else { return i32_to_rax(E_INVALIDARG) }
+    if e.view != 1u32 { return i32_to_rax(E_INVALIDARG) }
+    if slot == 9u32 {
+        let idx = a.u32(1u64).to_u64()
+        if idx >= 45u64 { return i32_to_rax(E_INVALIDARG) }
+        let pp_name = a.arg(6u64)
+        let name_va = 0u64
+        if pp_name != 0u64 {
+            if !ro_ensure_table_names(mut st) { return i32_to_rax(E_OUTOFMEMORY) }
+            name_va = st.ro_table_name_vas[idx]
+        }
+        let .Some(sc) = st.ro_scopes.get_view(e.id) else { return i32_to_rax(E_INVALIDARG) }
+        if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, 0u32) }
+        if a.r9 != 0u64 { let _ = guest_wr_u32(a.r9, sc.image.table_counts[idx]) }
+        if a.arg(4u64) != 0u64 { let _ = guest_wr_u32(a.arg(4u64), 0u32) }
+        if a.arg(5u64) != 0u64 { let _ = guest_wr_u32(a.arg(5u64), std.u32.MAX) }
+        if pp_name != 0u64 { let _ = guest_wr_u64(pp_name, name_va) }
+        return i32_to_rax(S_OK)
+    }
+    let .Some(sc) = st.ro_scopes.get_view(e.id) else { return i32_to_rax(E_INVALIDARG) }
+    let hr = match slot {
+        3u32 => {
+            if a.rdx == 0u64 { E_POINTER } else { let _ = guest_wr_u32(a.rdx, sc.image.strings_heap.len().to_u32()); S_OK }
+        }
+        4u32 => {
+            if a.rdx == 0u64 { E_POINTER } else { let _ = guest_wr_u32(a.rdx, sc.image.blob_heap.len().to_u32()); S_OK }
+        }
+        5u32 => {
+            if a.rdx == 0u64 { E_POINTER } else { let _ = guest_wr_u32(a.rdx, sc.image.guid_heap.len().to_u32()); S_OK }
+        }
+        6u32 => {
+            if a.rdx == 0u64 { E_POINTER } else { let _ = guest_wr_u32(a.rdx, sc.image.us_heap.len().to_u32()); S_OK }
+        }
+        7u32 => {
+            if a.rdx == 0u64 { E_POINTER } else { let _ = guest_wr_u32(a.rdx, 45u32); S_OK }
+        }
+        8u32 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            let idx = a.u32(1u64) >> 24u32
+            if idx >= 45u32 { E_INVALIDARG } else { let _ = guest_wr_u32(a.r8, idx); S_OK }
+        }
+        14u32 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            let ix = a.u32(1u64).to_u64()
+            if ix >= sc.image.strings_heap.len() || sc.heaps.strings.va == 0u64 {
+                E_INVALIDARG
+            } else {
+                let _ = guest_wr_u64(a.r8, sc.heaps.strings.va + ix)
+                S_OK
+            }
+        }
+        15u32 => {
+            let .Some((ptr, len)) = ro_blob_guest_ptr(sc, a.u32(1u64)) else { return i32_to_rax(E_INVALIDARG) }
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, len) }
+            if a.r9 != 0u64 { let _ = guest_wr_u64(a.r9, ptr) }
+            S_OK
+        }
+        16u32 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            let ix = a.u32(1u64)
+            if ix == 0u32 { return i32_to_rax(E_INVALIDARG) }
+            let off = (ix.to_u64() - 1u64) * 16u64
+            if off + 16u64 > sc.image.guid_heap.len() || sc.heaps.guid.va == 0u64 {
+                E_INVALIDARG
+            } else {
+                let _ = guest_wr_u64(a.r8, sc.heaps.guid.va + off)
+                S_OK
+            }
+        }
+        17u32 => {
+            let .Some((ptr, len)) = ro_us_guest_ptr(sc, a.u32(1u64)) else { return i32_to_rax(E_INVALIDARG) }
+            if a.r8 != 0u64 { let _ = guest_wr_u32(a.r8, len) }
+            if a.r9 != 0u64 { let _ = guest_wr_u64(a.r9, ptr) }
+            S_OK
+        }
+        18u32 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            let ix = a.u32(1u64).to_u64()
+            let end = ix
+            while end < sc.image.strings_heap.len() && sc.image.strings_heap[end] != 0u8 { end += 1u64 }
+            let nxt = end + 1u64
+            if nxt < sc.image.strings_heap.len() {
+                let _ = guest_wr_u32(a.r8, nxt.to_u32())
+                S_OK
+            } else {
+                let _ = guest_wr_u32(a.r8, 0u32)
+                S_FALSE
+            }
+        }
+        _ => E_NOTIMPL
+    }
+    i32_to_rax(hr)
+}
+
+// ---------------------------------------------------------------------------
+// IMetaDataDispenserEx (12 slots)
+// ---------------------------------------------------------------------------
+
+priv fn ro_disp_open_scope(
+    mut st: DotnetAuxState,
+    sz_va: u64,
+    open_flags: u32,
+    riid_va: u64,
+    pp_unk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if pp_unk_va == 0u64 { return E_POINTER }
+    guest_wr_null(pp_unk_va)
+    if sz_va == 0u64 || riid_va == 0u64 { return E_INVALIDARG }
+    if (open_flags & (RO_READ_FLAGS ^ 0xFFFF_FFFFu32)) != 0u32 { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let path = match ro_read_local_path(sz_va) { .Ok(p) => move p, .Err(hr) => return hr }
+    let bytes = match ro_read_image_by_path(path) { .Ok(b) => move b, .Err(hr) => return hr }
+    match rometadata_open_scope_from_bytes(mut st, bytes.view_of(), path, iid) {
+        .Ok(va) => { let _ = guest_wr_u64(pp_unk_va, va); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn ro_disp_open_scope_mem(
+    mut st: DotnetAuxState,
+    data_va: u64,
+    cb_data: u32,
+    open_flags: u32,
+    riid_va: u64,
+    pp_unk_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if pp_unk_va == 0u64 { return E_POINTER }
+    guest_wr_null(pp_unk_va)
+    if data_va == 0u64 || cb_data == 0u32 || riid_va == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    let bytes = match ro_snapshot(data_va, cb_data, open_flags) { .Ok(b) => move b, .Err(hr) => return hr }
+    match rometadata_open_scope_from_bytes(mut st, bytes.view_of(), "<memory>", iid) {
+        .Ok(va) => { let _ = guest_wr_u64(pp_unk_va, va); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn dispatch_ro_dispenser_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            guest_wr_null(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_RO_DISPENSER) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_IMETADATA_DISPENSER) && !guid_eq(iid, IID_IMETADATA_DISPENSER_EX) {
+                return i32_to_rax(E_NOINTERFACE)
+            }
+            let .Some(d) = st.ro_dispensers.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            d.refs += 1u32
+            let base = d.base
+            st.ro_dispensers.insert(e.id, move d)
+            let _ = guest_wr_u64(a.r8, base)
+            i32_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_RO_DISPENSER) else { return 0u64 }
+            let .Some(d) = st.ro_dispensers.remove(e.id) else { return 0u64 }
+            d.refs += 1u32
+            let r = d.refs
+            st.ro_dispensers.insert(e.id, move d)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_RO_DISPENSER) else { return 0u64 }
+            let .Some(d) = st.ro_dispensers.remove(e.id) else { return 0u64 }
+            if d.refs <= 1u32 {
+                free_com_header(mut st, d.base, 1u32)
+                return 0u64
+            }
+            d.refs -= 1u32
+            let r = d.refs
+            st.ro_dispensers.insert(e.id, move d)
+            r.to_u64()
+        }
+        3u32 | 8u32 => {
+            guest_wr_null(a.arg(4u64))
+            i32_to_rax(E_NOTIMPL)
+        }
+        4u32 => i32_to_rax(ro_disp_open_scope(mut st, a.rdx, a.u32(2u64), a.r9, a.arg(4u64)))
+        5u32 => i32_to_rax(ro_disp_open_scope_mem(mut st, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64)))
+        6u32 => { // SetOption
+            if a.r8 == 0u64 { return i32_to_rax(E_INVALIDARG) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_RO_DISPENSER) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(opt) = read_guest_guid(a.rdx) else { return i32_to_rax(E_INVALIDARG) }
+            let raw: [u8; 24] = [0u8; 24]
+            for i in 0u64..24u64 { raw[i] = guest_rd_u8(a.r8 + i) ?? 0u8 }
+            let .Some(d) = st.ro_dispensers.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            let updated = for i in 0u64..d.options.len() {
+                if guid_eq(d.options[i].key, opt) {
+                    d.options[i] = RoDispenserOption { key: opt, val: raw }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !updated { d.options.push(RoDispenserOption { key: opt, val: raw }) }
+            st.ro_dispensers.insert(e.id, move d)
+            i32_to_rax(S_OK)
+        }
+        7u32 => { // GetOption
+            if a.r8 == 0u64 { return i32_to_rax(E_INVALIDARG) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_RO_DISPENSER) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(opt) = read_guest_guid(a.rdx) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(d) = st.ro_dispensers.get_view(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            for i in 0u64..d.options.len() {
+                if guid_eq(d.options[i].key, opt) {
+                    for j in 0u64..24u64 { let _ = guest_wr_u8(a.r8 + j, d.options[i].val[j]) }
+                    return i32_to_rax(S_OK)
+                }
+            }
+            i32_to_rax(CLDB_E_FILE_BADREAD)
+        }
+        9u32 => { // GetCORSystemDirectory
+            ro_write_wide_meta(r"C:\Windows\System32\", a.rdx, a.u32(2u64), a.r9)
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported rometadata.dll entry point & public cross-slice helpers
+// ---------------------------------------------------------------------------
+
+/// Cross-slice helper for `0x80` (`mscorwks`) and `0x82` (`mscoree`).
+pub fn rometadata_get_dispenser(
+    mut st: DotnetAuxState,
+    clsid: [u8; 16],
+    iid: [u8; 16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .Err(E_FAIL) }
+    if !guid_eq(clsid, CLSID_COR_METADATA_DISPENSER) && !guid_eq(clsid, CLSID_COR_METADATA_DISPENSER_RUNTIME) {
+        return .Err(CLASS_E_CLASSNOTAVAILABLE)
+    }
+    if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_IMETADATA_DISPENSER) && !guid_eq(iid, IID_IMETADATA_DISPENSER_EX) {
+        return .Err(E_NOINTERFACE)
+    }
+    let .Some(id) = alloc_obj_id(mut st) else { return .Err(E_OUTOFMEMORY) }
+    let views: [u32; 1] = [VT_RO_DISPENSER]
+    let .Some(base) = alloc_com_header(mut st, KIND_RO_DISPENSER, id, views) else { return .Err(E_OUTOFMEMORY) }
+    st.ro_dispensers.insert(id, RoDispenserObj { refs: 1u32, base, options: [] })
+    .Ok(base)
+}
+
+/// Cross-slice helper for `0x81` (`mscorwks-ext`) and `0x82` (`mscoree-core`).
+pub fn rometadata_open_scope_from_bytes(
+    mut st: DotnetAuxState,
+    bytes: [u8],
+    scope_name: str,
+    iid: [u8; 16],
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .Err(E_FAIL) }
+    let .Some(img) = md_parse_bytes(bytes) else { return .Err(CLDB_E_FILE_CORRUPT) }
+    ro_open_parsed_scope(mut st, move img, scope_name, iid)
+}
+
+/// Cross-slice helper for `0x82` (`mscoree!ReOpenMetaDataWithMemory[Ex]`).
+pub fn rometadata_reopen_scope_with_host(
+    mut st: DotnetAuxState,
+    scope_va: u64,
+    data_va: u64,
+    size: u32,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if st.destroyed { return E_FAIL }
+    if scope_va == 0u64 { return E_INVALIDARG }
+    let bytes = match ro_snapshot(data_va, size, flags) { .Ok(b) => move b, .Err(hr) => return hr }
+    let .Some(img) = md_parse_bytes(bytes.view_of()) else { return CLDB_E_FILE_CORRUPT }
+    let .Some(e) = lookup_com(st, scope_va, KIND_RO_SCOPE) else { return E_NOINTERFACE }
+    let .Some(new_heaps) = ro_alloc_heaps(mut st, img) else { return E_OUTOFMEMORY }
+    let .Some(sc) = st.ro_scopes.remove(e.id) else {
+        let empty: [RoHeapSpan; 0] = []
+        ro_release_scope_spans(mut st, new_heaps, empty, true)
+        return E_NOINTERFACE
+    }
+    if sc.heaps.strings.va != 0u64 { sc.retired.push(sc.heaps.strings) }
+    if sc.heaps.guid.va != 0u64 { sc.retired.push(sc.heaps.guid) }
+    if sc.heaps.blob.va != 0u64 { sc.retired.push(sc.heaps.blob) }
+    if sc.heaps.us.va != 0u64 { sc.retired.push(sc.heaps.us) }
+    sc.scope_name = "<memory>"
+    sc.image = move img
+    sc.heaps = new_heaps
+    sc.enums.clear()
+    st.ro_scopes.insert(e.id, move sc)
+    S_OK
+}
+
+/// Cross-slice helper for `0x81` (`mscorwks-ext!GetMetaDataInternalInterfaceFromPublic`).
+/// Returns a copy of the validated `BSJB` metadata root iff `import_va` is a live
+/// `IMetaDataImport` view pointer (view `0`).
+pub fn rometadata_import_root(st: DotnetAuxState, import_va: u64) -> Option<Vec<u8>> {
+    if st.destroyed { return .None }
+    let .Some(e) = lookup_com(st, import_va, KIND_RO_SCOPE) else { return .None }
+    if e.view != 0u32 { return .None }
+    let .Some(sc) = st.ro_scopes.get_view(e.id) else { return .None }
+    .Some(md_copy_slice(sc.image.root.view_of(), 0u64, sc.image.root.len()))
+}
+
+priv fn api_metadata_get_dispenser(
+    mut st: DotnetAuxState,
+    rclsid_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null(ppv_va)
+    let .Some(clsid) = read_guest_guid(rclsid_va) else { return E_INVALIDARG }
+    if riid_va == 0u64 { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    match rometadata_get_dispenser(mut st, clsid, iid) {
+        .Ok(va) => { let _ = guest_wr_u64(ppv_va, va); S_OK }
+        .Err(hr) => hr
+    }
+}

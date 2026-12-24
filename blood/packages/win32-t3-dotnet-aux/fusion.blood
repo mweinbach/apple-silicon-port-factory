@@ -1,0 +1,1258 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/fusion.rs (Wine 11.23 / 12.0-rc2
+// dlls/fusion/{asmcache,asmenum,asmname,assembly,fusion}.c).
+// Copyright 2008 James Hawkins
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `fusion.dll`: .NET Framework Global Assembly Cache (GAC) and assembly
+/// identity APIs (`10` local `.FnPtr` `real` exports; excludes the `9` TSV
+/// `failing` rows). All 9 exports forwarded from `0x80` (`mscorwks.dll`) are
+/// registered directly as local `.FnPtr`s here (zero forward cycle).
+namespace win32_t3_dotnet_aux
+
+pub const ASM_CACHE_ZAP: u32 = 0x1u32
+pub const ASM_CACHE_GAC: u32 = 0x2u32
+pub const ASM_CACHE_DOWNLOAD: u32 = 0x4u32
+pub const ASM_CACHE_ROOT: u32 = 0x8u32
+pub const ASM_CACHE_ROOT_EX: u32 = 0x80u32
+
+pub const PE_NONE: u32 = 0u32
+pub const PE_MSIL: u32 = 1u32
+pub const PE_I386: u32 = 2u32
+pub const PE_IA64: u32 = 3u32
+pub const PE_AMD64: u32 = 4u32
+pub const PE_ARM: u32 = 5u32
+
+pub const CANOF_PARSE_DISPLAY_NAME: u32 = 0x1u32
+pub const CANOF_SET_DEFAULT_VALUES: u32 = 0x2u32
+
+pub const ASM_NAME_PUBLIC_KEY: u32 = 0u32
+pub const ASM_NAME_PUBLIC_KEY_TOKEN: u32 = 1u32
+pub const ASM_NAME_NAME: u32 = 3u32
+pub const ASM_NAME_MAJOR_VERSION: u32 = 4u32
+pub const ASM_NAME_MINOR_VERSION: u32 = 5u32
+pub const ASM_NAME_BUILD_NUMBER: u32 = 6u32
+pub const ASM_NAME_REVISION_NUMBER: u32 = 7u32
+pub const ASM_NAME_CULTURE: u32 = 8u32
+pub const ASM_NAME_CODEBASE_URL: u32 = 13u32
+pub const ASM_NAME_NULL_PUBLIC_KEY: u32 = 15u32
+pub const ASM_NAME_NULL_PUBLIC_KEY_TOKEN: u32 = 16u32
+pub const ASM_NAME_NULL_CUSTOM: u32 = 18u32
+pub const ASM_NAME_ARCHITECTURE: u32 = 27u32
+
+pub const ASM_DISPLAYF_VERSION: u32 = 0x1u32
+pub const ASM_DISPLAYF_CULTURE: u32 = 0x2u32
+pub const ASM_DISPLAYF_PUBLIC_KEY_TOKEN: u32 = 0x4u32
+pub const ASM_DISPLAYF_PROCESSORARCHITECTURE: u32 = 0x20u32
+pub const ASM_DISPLAYF_FULL: u32 = 0xA7u32
+
+pub const ASM_CMPF_NAME: u32 = 0x1u32
+pub const ASM_CMPF_MAJOR_VERSION: u32 = 0x2u32
+pub const ASM_CMPF_MINOR_VERSION: u32 = 0x4u32
+pub const ASM_CMPF_BUILD_NUMBER: u32 = 0x8u32
+pub const ASM_CMPF_REVISION_NUMBER: u32 = 0x10u32
+pub const ASM_CMPF_VERSION: u32 = 0x1Eu32
+pub const ASM_CMPF_PUBLIC_KEY_TOKEN: u32 = 0x20u32
+pub const ASM_CMPF_CULTURE: u32 = 0x40u32
+pub const ASM_CMPF_DEFAULT: u32 = 0x100u32
+pub const ASM_CMPF_ARCHITECTURE: u32 = 0x400u32
+pub const ASM_CMPF_IL_ALL: u32 = 0x7Fu32
+
+pub const ACR_UNKNOWN: u32 = 0u32
+pub const ACR_EQUIVALENT_FULL_MATCH: u32 = 1u32
+pub const ACR_EQUIVALENT_WEAK_NAMED: u32 = 2u32
+pub const ACR_NON_EQUIVALENT_VERSION: u32 = 5u32
+pub const ACR_NON_EQUIVALENT: u32 = 6u32
+pub const ACR_EQUIVALENT_PARTIAL_MATCH: u32 = 7u32
+
+pub const ASSEMBLYINFO_FLAG_INSTALLED: u32 = 0x1u32
+pub const IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED: u32 = 1u32
+pub const IASSEMBLYCACHE_UNINSTALL_DISPOSITION_ALREADY_UNINSTALLED: u32 = 3u32
+
+priv const ASSEMBLY_INFO_SIZE: u32 = 32u32
+
+pub struct FusionAssemblyNameData {
+    pub display_name: str
+    pub name: str
+    pub has_culture: bool
+    pub culture: str
+    pub version: [u16; 4]
+    pub ver_count: u64
+    pub has_pubkey_token: bool
+    pub pubkey_token: [u8; 8]
+    pub pubkey_blob: Vec<u8>
+    pub pekind: u32
+    pub has_codebase: bool
+    pub codebase: str
+    pub has_path: bool
+    pub path: str
+    pub finalized: bool
+}
+
+priv fn fusion_name_empty() -> FusionAssemblyNameData {
+    FusionAssemblyNameData {
+        display_name: ""
+        name: ""
+        has_culture: false
+        culture: ""
+        version: [0u16; 4]
+        ver_count: 0u64
+        has_pubkey_token: false
+        pubkey_token: [0u8; 8]
+        pubkey_blob: []
+        pekind: PE_NONE
+        has_codebase: false
+        codebase: ""
+        has_path: false
+        path: ""
+        finalized: false
+    }
+}
+
+priv fn fusion_name_clone_data(d: FusionAssemblyNameData) -> FusionAssemblyNameData {
+    let blob: Vec<u8> = Vec.with_capacity(d.pubkey_blob.len())
+    for i in 0u64..d.pubkey_blob.len() { blob.push(d.pubkey_blob[i]) }
+    FusionAssemblyNameData {
+        display_name: d.display_name.clone()
+        name: d.name.clone()
+        has_culture: d.has_culture
+        culture: d.culture.clone()
+        version: d.version
+        ver_count: d.ver_count
+        has_pubkey_token: d.has_pubkey_token
+        pubkey_token: d.pubkey_token
+        pubkey_blob: move blob
+        pekind: d.pekind
+        has_codebase: d.has_codebase
+        codebase: d.codebase.clone()
+        has_path: d.has_path
+        path: d.path.clone()
+        finalized: d.finalized
+    }
+}
+
+pub struct InstalledAssembly {
+    pub identity: FusionAssemblyNameData
+    pub win_path: str
+    pub size_kb: u64
+}
+
+pub struct FusionNameObj {
+    pub refs: u32
+    pub base: u64
+    pub data: FusionAssemblyNameData
+}
+
+pub struct FusionEnumObj {
+    pub refs: u32
+    pub base: u64
+    pub items: Vec<FusionAssemblyNameData>
+    pub cursor: u64
+}
+
+priv fn pekind_from_str(s: str) -> u32 {
+    match ascii_lower(s.trim()) {
+        "msil" => PE_MSIL
+        "x86" => PE_I386
+        "ia64" => PE_IA64
+        "amd64" => PE_AMD64
+        "arm" => PE_ARM
+        _ => PE_NONE
+    }
+}
+
+priv fn pekind_to_str(k: u32) -> Option<str> {
+    match k {
+        1u32 => .Some("MSIL")
+        2u32 => .Some("x86")
+        3u32 => .Some("IA64")
+        4u32 => .Some("AMD64")
+        5u32 => .Some("ARM")
+        _ => .None
+    }
+}
+
+priv fn fusion_parse_display(display: str) -> Result<FusionAssemblyNameData, i32> {
+    let trimmed = display.trim()
+    if trimmed.is_empty() { return .Err(FUSION_E_INVALID_NAME) }
+    let data = fusion_name_empty()
+    data.display_name = trimmed.clone()
+    let parts = trimmed.split(",")
+    if parts.len() == 0u64 { return .Err(FUSION_E_INVALID_NAME) }
+    let first = parts[0u64].trim()
+    if first.is_empty() || first.contains("=") {
+        return .Err(FUSION_E_INVALID_NAME)
+    }
+    data.name = move first
+    for i in 1u64..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        let .Some((k_raw, v_raw)) = split_once_byte(p, 61u8) else {
+            return .Err(FUSION_E_INVALID_NAME)
+        }
+        let key = k_raw.trim()
+        let val = trim_ascii_quotes(v_raw.trim())
+        if eq_ascii_ci(key, "Version") {
+            let vparts = val.split(".")
+            let cnt: u64 = 0u64
+            for j in 0u64..vparts.len() {
+                if cnt >= 4u64 { return .Err(FUSION_E_INVALID_NAME) }
+                let .Some(n) = parse_u16_dec(vparts[j]) else { return .Err(FUSION_E_INVALID_NAME) }
+                data.version[cnt] = n
+                cnt += 1u64
+            }
+            if cnt == 0u64 { return .Err(FUSION_E_INVALID_NAME) }
+            data.ver_count = cnt
+        } else if eq_ascii_ci(key, "Culture") {
+            data.has_culture = true
+            data.culture = if eq_ascii_ci(val, "neutral") { "" } else { move val }
+        } else if eq_ascii_ci(key, "PublicKeyToken") {
+            if eq_ascii_ci(val, "null") {
+                data.has_pubkey_token = false
+                data.pubkey_token = [0u8; 8]
+            } else if parse_hex_token_8(val) is .Some(tok) {
+                data.has_pubkey_token = true
+                data.pubkey_token = tok
+            } else {
+                return .Err(FUSION_E_INVALID_NAME)
+            }
+        } else if eq_ascii_ci(key, "processorArchitecture") {
+            data.pekind = pekind_from_str(val)
+        }
+    }
+    .Ok(move data)
+}
+
+priv fn fusion_format_display(d: FusionAssemblyNameData, flags: u32) -> Result<str, i32> {
+    if flags == 0u32 {
+        if d.display_name.is_empty() {
+            if d.name.is_empty() { return .Err(FUSION_E_INVALID_NAME) }
+            return .Ok(d.name.clone())
+        }
+        return .Ok(d.display_name.clone())
+    }
+    if d.name.is_empty() { return .Err(FUSION_E_INVALID_NAME) }
+    let out = d.name.clone()
+    if (flags & ASM_DISPLAYF_VERSION) != 0u32 && d.ver_count > 0u64 {
+        out.push(", Version=")
+        for i in 0u64..d.ver_count {
+            if i > 0u64 { out.push(".") }
+            std.text.push_u64(mut out, d.version[i].to_u64())
+        }
+    }
+    if (flags & ASM_DISPLAYF_CULTURE) != 0u32 && d.has_culture {
+        out.push(", Culture=")
+        if d.culture.is_empty() { out.push("neutral") } else { out.push(d.culture) }
+    }
+    if (flags & ASM_DISPLAYF_PUBLIC_KEY_TOKEN) != 0u32 && d.has_pubkey_token {
+        out.push(", PublicKeyToken=")
+        out.push(format_hex_token_8(d.pubkey_token))
+    }
+    if (flags & ASM_DISPLAYF_PROCESSORARCHITECTURE) != 0u32 {
+        if pekind_to_str(d.pekind) is .Some(arch) {
+            out.push(", processorArchitecture=")
+            out.push(arch)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fusion_matches(a: FusionAssemblyNameData, b: FusionAssemblyNameData, raw_flags: u32) -> bool {
+    let flags = if raw_flags == ASM_CMPF_DEFAULT || raw_flags == 0u32 {
+        ASM_CMPF_IL_ALL
+    } else {
+        raw_flags
+    }
+    if (flags & ASM_CMPF_NAME) != 0u32 && !eq_ascii_ci(a.name, b.name) { return false }
+    if (flags & ASM_CMPF_MAJOR_VERSION) != 0u32 && a.ver_count >= 1u64 && b.ver_count >= 1u64 && a.version[0] != b.version[0] {
+        return false
+    }
+    if (flags & ASM_CMPF_MINOR_VERSION) != 0u32 && a.ver_count >= 2u64 && b.ver_count >= 2u64 && a.version[1] != b.version[1] {
+        return false
+    }
+    if (flags & ASM_CMPF_BUILD_NUMBER) != 0u32 && a.ver_count >= 3u64 && b.ver_count >= 3u64 && a.version[2] != b.version[2] {
+        return false
+    }
+    if (flags & ASM_CMPF_REVISION_NUMBER) != 0u32 && a.ver_count >= 4u64 && b.ver_count >= 4u64 && a.version[3] != b.version[3] {
+        return false
+    }
+    if (flags & ASM_CMPF_PUBLIC_KEY_TOKEN) != 0u32 {
+        if a.has_pubkey_token != b.has_pubkey_token { return false }
+        if a.has_pubkey_token && !bytes_eq_8(a.pubkey_token, b.pubkey_token) { return false }
+    }
+    if (flags & ASM_CMPF_CULTURE) != 0u32 {
+        let ca = if a.has_culture { a.culture.clone() } else { "" }
+        let cb = if b.has_culture { b.culture.clone() } else { "" }
+        if !eq_ascii_ci(ca, cb) { return false }
+    }
+    if (flags & ASM_CMPF_ARCHITECTURE) != 0u32 && a.pekind != PE_NONE && b.pekind != PE_NONE && a.pekind != b.pekind {
+        return false
+    }
+    true
+}
+
+priv fn fusion_name_lt(a: FusionAssemblyNameData, b: FusionAssemblyNameData) -> bool {
+    match std.text.cmp(ascii_lower(a.name), ascii_lower(b.name)) {
+        .Less => return true
+        .Greater => return false
+        .Equal => {}
+    }
+    for i in 0u64..4u64 {
+        if a.version[i] < b.version[i] { return true }
+        if a.version[i] > b.version[i] { return false }
+    }
+    false
+}
+
+priv fn fusion_sort_names(move items: Vec<FusionAssemblyNameData>) -> Vec<FusionAssemblyNameData> {
+    let sorted: Vec<FusionAssemblyNameData> = []
+    for item in move items {
+        sorted.push(move item)
+        let j = sorted.len() - 1u64
+        while j > 0u64 && fusion_name_lt(sorted[j], sorted[j - 1u64]) {
+            let .Ok(cur) = (try sorted.replace(j, fusion_name_empty())) else { break }
+            let .Ok(prev) = (try sorted.replace(j - 1u64, move cur)) else { break }
+            let _ = (try sorted.replace(j, move prev)).is_ok()
+            j -= 1u64
+        }
+    }
+    sorted
+}
+
+priv fn fusion_scan_gac(
+    st: DotnetAuxState,
+    has_filter: bool,
+    filter: FusionAssemblyNameData,
+) -> Vec<FusionAssemblyNameData> needs { DotnetAuxHost } {
+    let results: Vec<FusionAssemblyNameData> = []
+    for i in 0u64..st.fusion_gac.len() {
+        let entry_ok = !has_filter || fusion_matches(filter, st.fusion_gac[i].identity, ASM_CMPF_NAME)
+        if entry_ok {
+            let id = fusion_name_clone_data(st.fusion_gac[i].identity)
+            id.has_path = true
+            id.path = st.fusion_gac[i].win_path.clone()
+            results.push(move id)
+        }
+    }
+    let roots: [str; 7] = [
+        r"C:\Windows\assembly\GAC_32"
+        r"C:\Windows\assembly\GAC_64"
+        r"C:\Windows\assembly\GAC_MSIL"
+        r"C:\Windows\assembly\GAC"
+        r"C:\Windows\Microsoft.NET\assembly\GAC_32"
+        r"C:\Windows\Microsoft.NET\assembly\GAC_64"
+        r"C:\Windows\Microsoft.NET\assembly\GAC_MSIL"
+    ]
+    let pekinds: [u32; 7] = [PE_I386, PE_AMD64, PE_MSIL, PE_NONE, PE_I386, PE_AMD64, PE_MSIL]
+    let prefixes: [str; 7] = ["", "", "", "", "v4.0_", "v4.0_", "v4.0_"]
+    for r in 0u64..7u64 {
+        let win_root = roots[r]
+        let pekind = pekinds[r]
+        let prefix = prefixes[r]
+        let asm_dirs = DotnetAuxHost.list_subdirs(win_root)
+        for ai in 0u64..asm_dirs.len() {
+            let asm_name = asm_dirs[ai].clone()
+            if has_filter && !filter.name.is_empty() && !eq_ascii_ci(filter.name, asm_name) {
+                continue
+            }
+            let asm_path = "$win_root\\$asm_name"
+            let ver_dirs = DotnetAuxHost.list_subdirs(asm_path)
+            for vi in 0u64..ver_dirs.len() {
+                let dir_str = ver_dirs[vi].clone()
+                let .Some((ver_part, tok_part)) = split_once_double_underscore(dir_str) else {
+                    continue
+                }
+                let ver_clean = if !prefix.is_empty() && starts_with_ascii_ci(ver_part, prefix) {
+                    slice_str_bytes(ver_part, prefix.len(), ver_part.len())
+                } else {
+                    ver_part.clone()
+                }
+                let disp = "$asm_name, Version=$ver_clean, Culture=neutral, PublicKeyToken=$tok_part"
+                if fusion_parse_display(disp) is .Ok(parsed) {
+                    parsed.pekind = pekind
+                    parsed.has_path = true
+                    parsed.path = "$win_root\\$asm_name\\$dir_str\\$asm_name.dll"
+                    if !has_filter || fusion_matches(filter, parsed, ASM_CMPF_IL_ALL) {
+                        results.push(move parsed)
+                    }
+                }
+            }
+        }
+    }
+    fusion_sort_names(move results)
+}
+
+/// Return GAC candidate file paths matching `simple` assembly name (for `rometadata`).
+pub fn fusion_metadata_candidate_paths_with_host(
+    st: DotnetAuxState,
+    simple: str,
+) -> Vec<str> needs { DotnetAuxHost } {
+    let rows = fusion_scan_gac(st, false, fusion_name_empty())
+    let out: Vec<str> = []
+    for row in move rows {
+        if eq_ascii_ci(row.name, simple) && row.has_path {
+            out.push(move row.path)
+        }
+    }
+    out
+}
+
+priv fn fusion_alloc_name_obj(
+    mut st: DotnetAuxState,
+    move data: FusionAssemblyNameData,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let views: [u32; 1] = [VT_FUSION_ASM_NAME]
+    let .Some(base) = alloc_com_header(mut st, KIND_FUSION_NAME, id, views) else { return .None }
+    st.fusion_names.insert(id, FusionNameObj { refs: 1u32, base, data: move data })
+    .Some(base)
+}
+
+// ---------------------------------------------------------------------------
+// IAssemblyName (12 slots)
+// ---------------------------------------------------------------------------
+
+priv fn fn_name_qi(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ppv_va == 0u64 { return E_POINTER }
+    guest_wr_null(ppv_va)
+    let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_POINTER }
+    if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_IASSEMBLY_NAME) { return E_NOINTERFACE }
+    let .Some(obj) = st.fusion_names.remove(e.id) else { return E_INVALIDARG }
+    obj.refs += 1u32
+    let base = obj.base
+    st.fusion_names.insert(e.id, move obj)
+    let _ = guest_wr_u64(ppv_va, base)
+    S_OK
+}
+
+priv fn fn_name_set_property(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    prop_id: u32,
+    pv_prop: u64,
+    cb_prop: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
+    let .Some(obj) = st.fusion_names.remove(e.id) else { return E_INVALIDARG }
+    if obj.data.finalized {
+        st.fusion_names.insert(e.id, move obj)
+        return E_FAIL
+    }
+    let hr = match prop_id {
+        3u32 => { // ASM_NAME_NAME
+            if pv_prop == 0u64 || cb_prop == 0u32 {
+                obj.data.name = ""
+            } else if read_wide_z_opt(pv_prop, (cb_prop / 2u32).to_u64()) is .Some(s) {
+                obj.data.name = move s
+            }
+            S_OK
+        }
+        4u32 | 5u32 | 6u32 | 7u32 => {
+            if cb_prop >= 2u32 && pv_prop != 0u64 {
+                let idx = (prop_id - 4u32).to_u64()
+                obj.data.version[idx] = guest_rd_u16(pv_prop) ?? 0u16
+                if obj.data.ver_count < idx + 1u64 { obj.data.ver_count = idx + 1u64 }
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+        }
+        8u32 => { // ASM_NAME_CULTURE
+            if pv_prop == 0u64 || cb_prop == 0u32 {
+                obj.data.has_culture = false
+                obj.data.culture = ""
+            } else if read_wide_z_opt(pv_prop, (cb_prop / 2u32).to_u64()) is .Some(s) {
+                obj.data.has_culture = true
+                obj.data.culture = move s
+            }
+            S_OK
+        }
+        1u32 => { // ASM_NAME_PUBLIC_KEY_TOKEN
+            if pv_prop == 0u64 || cb_prop == 0u32 {
+                obj.data.has_pubkey_token = false
+                obj.data.pubkey_token = [0u8; 8]
+                S_OK
+            } else if cb_prop == 8u32 {
+                for i in 0u64..8u64 {
+                    obj.data.pubkey_token[i] = guest_rd_u8(pv_prop + i) ?? 0u8
+                }
+                obj.data.has_pubkey_token = true
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+        }
+        0u32 => { // ASM_NAME_PUBLIC_KEY
+            if pv_prop == 0u64 || cb_prop == 0u32 {
+                obj.data.pubkey_blob = []
+            } else if guest_read_vec(pv_prop, cb_prop.to_u64()) is .Some(b) {
+                obj.data.pubkey_blob = move b
+            }
+            S_OK
+        }
+        13u32 => { // ASM_NAME_CODEBASE_URL
+            if pv_prop == 0u64 || cb_prop == 0u32 {
+                obj.data.has_codebase = false
+                obj.data.codebase = ""
+            } else if read_wide_z_opt(pv_prop, (cb_prop / 2u32).to_u64()) is .Some(s) {
+                obj.data.has_codebase = true
+                obj.data.codebase = move s
+            }
+            S_OK
+        }
+        27u32 => { // ASM_NAME_ARCHITECTURE
+            if cb_prop >= 4u32 && pv_prop != 0u64 {
+                obj.data.pekind = guest_rd_u32(pv_prop) ?? PE_NONE
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+        }
+        _ => E_INVALIDARG
+    }
+    st.fusion_names.insert(e.id, move obj)
+    hr
+}
+
+priv fn fn_name_get_property(
+    st: DotnetAuxState,
+    this_va: u64,
+    prop_id: u32,
+    pv_prop: u64,
+    pcb_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcb_va == 0u64 { return E_INVALIDARG }
+    let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
+    let .Some(obj) = st.fusion_names.get_view(e.id) else { return E_INVALIDARG }
+    let cap = guest_rd_u32(pcb_va) ?? 0u32
+    match prop_id {
+        15u32 | 16u32 => if obj.data.has_pubkey_token { S_OK } else { S_FALSE }
+        18u32 => S_OK
+        3u32 => {
+            if obj.data.name.is_empty() {
+                let _ = guest_wr_u32(pcb_va, 0u32)
+                return S_OK
+            }
+            let needed = ((utf16_len(obj.data.name) + 1u64) * 2u64).to_u32()
+            let _ = guest_wr_u32(pcb_va, needed)
+            if cap < needed || pv_prop == 0u64 { return E_INSUFFICIENT_BUFFER }
+            write_wide_z_trunc(pv_prop, (cap / 2u32).to_u64(), obj.data.name)
+            S_OK
+        }
+        4u32 | 5u32 | 6u32 | 7u32 => {
+            let idx = (prop_id - 4u32).to_u64()
+            if obj.data.ver_count <= idx {
+                let _ = guest_wr_u32(pcb_va, 0u32)
+                return S_OK
+            }
+            let _ = guest_wr_u32(pcb_va, 2u32)
+            if cap < 2u32 || pv_prop == 0u64 { return E_INSUFFICIENT_BUFFER }
+            let _ = guest_wr_u16(pv_prop, obj.data.version[idx])
+            S_OK
+        }
+        8u32 => {
+            if !obj.data.has_culture {
+                let _ = guest_wr_u32(pcb_va, 0u32)
+                return S_OK
+            }
+            let needed = ((utf16_len(obj.data.culture) + 1u64) * 2u64).to_u32()
+            let _ = guest_wr_u32(pcb_va, needed)
+            if cap < needed || pv_prop == 0u64 { return E_INSUFFICIENT_BUFFER }
+            write_wide_z_trunc(pv_prop, (cap / 2u32).to_u64(), obj.data.culture)
+            S_OK
+        }
+        1u32 => {
+            if !obj.data.has_pubkey_token {
+                let _ = guest_wr_u32(pcb_va, 0u32)
+                return S_OK
+            }
+            let _ = guest_wr_u32(pcb_va, 8u32)
+            if cap < 8u32 || pv_prop == 0u64 { return E_INSUFFICIENT_BUFFER }
+            for i in 0u64..8u64 { let _ = guest_wr_u8(pv_prop + i, obj.data.pubkey_token[i]) }
+            S_OK
+        }
+        0u32 => {
+            if obj.data.pubkey_blob.len() == 0u64 {
+                let _ = guest_wr_u32(pcb_va, 0u32)
+                return S_OK
+            }
+            let needed = obj.data.pubkey_blob.len().to_u32()
+            let _ = guest_wr_u32(pcb_va, needed)
+            if cap < needed || pv_prop == 0u64 { return E_INSUFFICIENT_BUFFER }
+            let _ = guest_write_slice(pv_prop, obj.data.pubkey_blob.view_of())
+            S_OK
+        }
+        27u32 => {
+            if obj.data.pekind == PE_NONE {
+                let _ = guest_wr_u32(pcb_va, 0u32)
+                return S_OK
+            }
+            let _ = guest_wr_u32(pcb_va, 4u32)
+            if cap < 4u32 || pv_prop == 0u64 { return E_INSUFFICIENT_BUFFER }
+            let _ = guest_wr_u32(pv_prop, obj.data.pekind)
+            S_OK
+        }
+        _ => {
+            let _ = guest_wr_u32(pcb_va, 0u32)
+            S_OK
+        }
+    }
+}
+
+priv fn fn_name_get_display_name(
+    st: DotnetAuxState,
+    this_va: u64,
+    sz_va: u64,
+    pcc_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcc_va == 0u64 { return E_INVALIDARG }
+    let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
+    let .Some(obj) = st.fusion_names.get_view(e.id) else { return E_INVALIDARG }
+    let disp = match fusion_format_display(obj.data, flags) {
+        .Ok(s) => move s
+        .Err(hr) => return hr
+    }
+    let needed = (utf16_len(disp) + 1u64).to_u32()
+    let cap = guest_rd_u32(pcc_va) ?? 0u32
+    let _ = guest_wr_u32(pcc_va, needed)
+    if cap < needed || sz_va == 0u64 { return E_INSUFFICIENT_BUFFER }
+    write_wide_z_trunc(sz_va, cap.to_u64(), disp)
+    S_OK
+}
+
+priv fn fn_name_get_name(
+    st: DotnetAuxState,
+    this_va: u64,
+    lpcw_va: u64,
+    pwz_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lpcw_va == 0u64 { return E_INVALIDARG }
+    let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
+    let .Some(obj) = st.fusion_names.get_view(e.id) else { return E_INVALIDARG }
+    let needed = (utf16_len(obj.data.name) + 1u64).to_u32()
+    let cap = guest_rd_u32(lpcw_va) ?? 0u32
+    let _ = guest_wr_u32(lpcw_va, needed)
+    if cap < needed || pwz_va == 0u64 { return E_INSUFFICIENT_BUFFER }
+    write_wide_z_trunc(pwz_va, cap.to_u64(), obj.data.name)
+    S_OK
+}
+
+priv fn fn_name_get_version(
+    st: DotnetAuxState,
+    this_va: u64,
+    hi_va: u64,
+    lo_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
+    let .Some(obj) = st.fusion_names.get_view(e.id) else { return E_INVALIDARG }
+    if obj.data.ver_count == 0u64 {
+        if hi_va != 0u64 { let _ = guest_wr_u32(hi_va, 0u32) }
+        if lo_va != 0u64 { let _ = guest_wr_u32(lo_va, 0u32) }
+        return FUSION_E_INVALID_NAME
+    }
+    let vhi = (obj.data.version[0].to_u32() << 16u32) | obj.data.version[1].to_u32()
+    let vlo = (obj.data.version[2].to_u32() << 16u32) | obj.data.version[3].to_u32()
+    if hi_va != 0u64 { let _ = guest_wr_u32(hi_va, vhi) }
+    if lo_va != 0u64 { let _ = guest_wr_u32(lo_va, vlo) }
+    S_OK
+}
+
+priv fn fn_name_is_equal(st: DotnetAuxState, this_va: u64, other_va: u64, flags: u32) -> i32 {
+    if this_va == 0u64 || other_va == 0u64 { return E_INVALIDARG }
+    let .Some(ea) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
+    let .Some(eb) = lookup_com(st, other_va, KIND_FUSION_NAME) else { return S_FALSE }
+    let .Some(oa) = st.fusion_names.get_view(ea.id) else { return E_INVALIDARG }
+    let .Some(ob) = st.fusion_names.get_view(eb.id) else { return S_FALSE }
+    if fusion_matches(oa.data, ob.data, flags) { S_OK } else { S_FALSE }
+}
+
+priv fn fn_name_clone(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let .Some(e) = lookup_com(st, this_va, KIND_FUSION_NAME) else { return E_INVALIDARG }
+    let .Some(cloned) = (match st.fusion_names.get_view(e.id) {
+        .Some(o) => .Some(fusion_name_clone_data(o.data))
+        .None => .None
+    }) else { return E_INVALIDARG }
+    let .Some(base) = fusion_alloc_name_obj(mut st, move cloned) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(out_va, base)
+    S_OK
+}
+
+priv fn dispatch_fusion_name_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    match slot {
+        0u32 => i32_to_rax(fn_name_qi(mut st, a.rcx, a.rdx, a.r8))
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_NAME) else { return 0u64 }
+            let .Some(o) = st.fusion_names.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.fusion_names.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_NAME) else { return 0u64 }
+            let .Some(o) = st.fusion_names.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut st, o.base, 1u32)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.fusion_names.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 => i32_to_rax(fn_name_set_property(mut st, a.rcx, a.u32(1u64), a.r8, a.u32(3u64)))
+        4u32 => i32_to_rax(fn_name_get_property(st, a.rcx, a.u32(1u64), a.r8, a.r9))
+        5u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_NAME) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.fusion_names.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            o.data.finalized = true
+            st.fusion_names.insert(e.id, move o)
+            i32_to_rax(S_OK)
+        }
+        6u32 => i32_to_rax(fn_name_get_display_name(st, a.rcx, a.rdx, a.r8, a.u32(3u64)))
+        7u32 => i32_to_rax(E_NOTIMPL)
+        8u32 => i32_to_rax(fn_name_get_name(st, a.rcx, a.rdx, a.r8))
+        9u32 => i32_to_rax(fn_name_get_version(st, a.rcx, a.rdx, a.r8))
+        10u32 => i32_to_rax(fn_name_is_equal(st, a.rcx, a.rdx, a.u32(2u64)))
+        11u32 => i32_to_rax(fn_name_clone(mut st, a.rcx, a.rdx))
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IAssemblyEnum (6 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_fusion_enum_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            guest_wr_null(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_ENUM) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_IASSEMBLY_ENUM) { return i32_to_rax(E_NOINTERFACE) }
+            let .Some(o) = st.fusion_enums.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            o.refs += 1u32
+            let base = o.base
+            st.fusion_enums.insert(e.id, move o)
+            let _ = guest_wr_u64(a.r8, base)
+            i32_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_ENUM) else { return 0u64 }
+            let .Some(o) = st.fusion_enums.remove(e.id) else { return 0u64 }
+            o.refs += 1u32
+            let r = o.refs
+            st.fusion_enums.insert(e.id, move o)
+            r.to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_ENUM) else { return 0u64 }
+            let .Some(o) = st.fusion_enums.remove(e.id) else { return 0u64 }
+            if o.refs <= 1u32 {
+                free_com_header(mut st, o.base, 1u32)
+                return 0u64
+            }
+            o.refs -= 1u32
+            let r = o.refs
+            st.fusion_enums.insert(e.id, move o)
+            r.to_u64()
+        }
+        3u32 => { // GetNextAssembly(this, reserved, ppName, flags)
+            if a.rcx == 0u64 || a.r8 == 0u64 { return i32_to_rax(E_INVALIDARG) }
+            guest_wr_null(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_ENUM) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.fusion_enums.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            if o.cursor >= o.items.len() {
+                st.fusion_enums.insert(e.id, move o)
+                return i32_to_rax(S_FALSE)
+            }
+            let item = fusion_name_clone_data(o.items[o.cursor])
+            o.cursor += 1u64
+            st.fusion_enums.insert(e.id, move o)
+            let .Some(base) = fusion_alloc_name_obj(mut st, move item) else { return i32_to_rax(E_OUTOFMEMORY) }
+            let _ = guest_wr_u64(a.r8, base)
+            i32_to_rax(S_OK)
+        }
+        4u32 => { // Reset
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_ENUM) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.fusion_enums.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            o.cursor = 0u64
+            st.fusion_enums.insert(e.id, move o)
+            i32_to_rax(S_OK)
+        }
+        5u32 => { // Clone
+            if a.rdx == 0u64 { return i32_to_rax(E_INVALIDARG) }
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_ENUM) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(o) = st.fusion_enums.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            let copy_items: Vec<FusionAssemblyNameData> = []
+            for i in 0u64..o.items.len() { copy_items.push(fusion_name_clone_data(o.items[i])) }
+            let cur = o.cursor
+            st.fusion_enums.insert(e.id, move o)
+            let .Some(nid) = alloc_obj_id(mut st) else { return i32_to_rax(E_OUTOFMEMORY) }
+            let views: [u32; 1] = [VT_FUSION_ASM_ENUM]
+            let .Some(base) = alloc_com_header(mut st, KIND_FUSION_ENUM, nid, views) else {
+                return i32_to_rax(E_OUTOFMEMORY)
+            }
+            st.fusion_enums.insert(nid, FusionEnumObj { refs: 1u32, base, items: move copy_items, cursor: cur })
+            let _ = guest_wr_u64(a.rdx, base)
+            i32_to_rax(S_OK)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IInstallReferenceEnum (4 slots)
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_fusion_ref_enum_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            guest_wr_null(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_REF_ENUM) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_IINSTALL_REFERENCE_ENUM) { return i32_to_rax(E_NOINTERFACE) }
+            let .Some(r) = st.fusion_ref_enums.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            st.fusion_ref_enums.insert(e.id, r + 1u32)
+            let _ = guest_wr_u64(a.r8, e.base)
+            i32_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_REF_ENUM) else { return 0u64 }
+            let .Some(r) = st.fusion_ref_enums.remove(e.id) else { return 0u64 }
+            st.fusion_ref_enums.insert(e.id, r + 1u32)
+            (r + 1u32).to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_REF_ENUM) else { return 0u64 }
+            let .Some(r) = st.fusion_ref_enums.remove(e.id) else { return 0u64 }
+            if r <= 1u32 {
+                free_com_header(mut st, e.base, 1u32)
+                return 0u64
+            }
+            st.fusion_ref_enums.insert(e.id, r - 1u32)
+            (r - 1u32).to_u64()
+        }
+        3u32 => {
+            guest_wr_null(a.rdx)
+            i32_to_rax(S_FALSE)
+        }
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IAssemblyCache (8 slots)
+// ---------------------------------------------------------------------------
+
+priv fn fn_cache_uninstall(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    asm_name_va: u64,
+    ref_data_va: u64,
+    disp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if lookup_com(st, this_va, KIND_FUSION_CACHE).is_none() { return E_INVALIDARG }
+    if ref_data_va != 0u64 { return E_NOTIMPL }
+    let .Some(s) = read_wide_z_opt(asm_name_va, 4096u64) else { return E_INVALIDARG }
+    let parsed = match fusion_parse_display(s) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let old = std.mem.take(mut st.fusion_gac)
+    let kept: Vec<InstalledAssembly> = []
+    let removed = false
+    for entry in move old {
+        if fusion_matches(parsed, entry.identity, ASM_CMPF_IL_ALL) {
+            removed = true
+        } else {
+            kept.push(move entry)
+        }
+    }
+    st.fusion_gac = move kept
+    if disp_va != 0u64 {
+        let _ = guest_wr_u32(
+            disp_va,
+            if removed {
+                IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED
+            } else {
+                IASSEMBLYCACHE_UNINSTALL_DISPOSITION_ALREADY_UNINSTALLED
+            },
+        )
+    }
+    if removed { S_OK } else { S_FALSE }
+}
+
+priv fn fn_cache_query_info(
+    st: DotnetAuxState,
+    this_va: u64,
+    asm_name_va: u64,
+    info_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if lookup_com(st, this_va, KIND_FUSION_CACHE).is_none() { return E_INVALIDARG }
+    if info_va != 0u64 {
+        let cb = guest_rd_u32(info_va) ?? 0u32
+        if cb == 0u32 {
+            let _ = guest_wr_u32(info_va, ASSEMBLY_INFO_SIZE)
+        } else if cb != ASSEMBLY_INFO_SIZE {
+            return E_INVALIDARG
+        }
+    }
+    let .Some(s) = read_wide_z_opt(asm_name_va, 4096u64) else { return E_INVALIDARG }
+    let parsed = match fusion_parse_display(s) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let matches = fusion_scan_gac(st, true, fusion_name_clone_data(parsed))
+    let found_path: Option<str> = .None
+    for m in move matches {
+        if fusion_matches(parsed, m, ASM_CMPF_IL_ALL) {
+            found_path = .Some(if m.has_path { m.path.clone() } else { "" })
+            break
+        }
+    }
+    let .Some(win_path) = found_path else { return HRESULT_FILE_NOT_FOUND }
+    if info_va == 0u64 { return S_OK }
+    let _ = guest_wr_u32(info_va + 4u64, ASSEMBLYINFO_FLAG_INSTALLED)
+    for i in 0u64..st.fusion_gac.len() {
+        if fusion_matches(parsed, st.fusion_gac[i].identity, ASM_CMPF_IL_ALL) {
+            let _ = guest_wr_u64(info_va + 8u64, st.fusion_gac[i].size_kb)
+            break
+        }
+    }
+    let buf_va = guest_rd_u64(info_va + 16u64) ?? 0u64
+    let cch_buf = guest_rd_u32(info_va + 24u64) ?? 0u32
+    let needed = (utf16_len(win_path) + 1u64).to_u32()
+    let _ = guest_wr_u32(info_va + 24u64, needed)
+    if buf_va == 0u64 { return S_OK }
+    if cch_buf < needed { return E_INSUFFICIENT_BUFFER }
+    write_wide_z_trunc(buf_va, cch_buf.to_u64(), win_path)
+    S_OK
+}
+
+priv fn fn_cache_install(
+    mut st: DotnetAuxState,
+    this_va: u64,
+    manifest_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if lookup_com(st, this_va, KIND_FUSION_CACHE).is_none() { return E_INVALIDARG }
+    let .Some(win_path) = read_wide_z_opt(manifest_va, 4096u64) else { return E_INVALIDARG }
+    if win_path.is_empty() { return E_INVALIDARG }
+    let .Some(sz) = DotnetAuxHost.file_size(win_path) else { return HRESULT_FILE_NOT_FOUND }
+    let raw_stem = file_stem(win_path)
+    let stem = if raw_stem.is_empty() { "Assembly" } else { move raw_stem }
+    let id = fusion_name_empty()
+    id.name = stem.clone()
+    id.display_name = "$stem, Version=1.0.0.0, Culture=neutral"
+    id.version = [1u16, 0u16, 0u16, 0u16]
+    id.ver_count = 4u64
+    id.has_culture = true
+    id.culture = ""
+    id.pekind = PE_MSIL
+    id.has_path = true
+    id.path = win_path.clone()
+
+    let old = std.mem.take(mut st.fusion_gac)
+    let kept: Vec<InstalledAssembly> = []
+    for entry in move old {
+        if !eq_ascii_ci(entry.identity.name, id.name) { kept.push(move entry) }
+    }
+    let size_kb = (checked_add64(sz, 1023u64) ?? sz) / 1024u64
+    kept.push(InstalledAssembly { identity: move id, win_path, size_kb })
+    st.fusion_gac = move kept
+    S_OK
+}
+
+priv fn dispatch_fusion_cache_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    match slot {
+        0u32 => {
+            if a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            guest_wr_null(a.r8)
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_CACHE) else { return i32_to_rax(E_INVALIDARG) }
+            let .Some(iid) = read_guest_guid(a.rdx) else { return i32_to_rax(E_POINTER) }
+            if !guid_eq(iid, IID_IUNKNOWN) && !guid_eq(iid, IID_IASSEMBLY_CACHE) { return i32_to_rax(E_NOINTERFACE) }
+            let .Some(r) = st.fusion_caches.remove(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            st.fusion_caches.insert(e.id, r + 1u32)
+            let _ = guest_wr_u64(a.r8, e.base)
+            i32_to_rax(S_OK)
+        }
+        1u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_CACHE) else { return 0u64 }
+            let .Some(r) = st.fusion_caches.remove(e.id) else { return 0u64 }
+            st.fusion_caches.insert(e.id, r + 1u32)
+            (r + 1u32).to_u64()
+        }
+        2u32 => {
+            let .Some(e) = lookup_com(st, a.rcx, KIND_FUSION_CACHE) else { return 0u64 }
+            let .Some(r) = st.fusion_caches.remove(e.id) else { return 0u64 }
+            if r <= 1u32 {
+                free_com_header(mut st, e.base, 1u32)
+                return 0u64
+            }
+            st.fusion_caches.insert(e.id, r - 1u32)
+            (r - 1u32).to_u64()
+        }
+        3u32 => i32_to_rax(fn_cache_uninstall(mut st, a.rcx, a.r8, a.r9, a.arg(4u64)))
+        4u32 => i32_to_rax(fn_cache_query_info(st, a.rcx, a.r8, a.r9))
+        5u32 => {
+            guest_wr_null(a.r9)
+            i32_to_rax(E_NOTIMPL)
+        }
+        6u32 => {
+            guest_wr_null(a.rdx)
+            i32_to_rax(E_NOTIMPL)
+        }
+        7u32 => i32_to_rax(fn_cache_install(mut st, a.rcx, a.r8))
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported fusion.dll entry points (`10`) & cross-slice helpers
+// ---------------------------------------------------------------------------
+
+/// Cross-slice helper for `win32-mscorwks-core` (`0x80`).
+pub fn fusion_initialize() -> i32 { S_OK }
+
+/// Cross-slice helper for `win32-mscorwks-core` (`0x80`).
+pub fn fusion_create_assembly_name(
+    mut st: DotnetAuxState,
+    display: str,
+    flags: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if st.destroyed { return .Err(E_FAIL) }
+    let data = if (flags & CANOF_PARSE_DISPLAY_NAME) != 0u32 {
+        match fusion_parse_display(display) {
+            .Ok(d) => move d
+            .Err(hr) => return .Err(hr)
+        }
+    } else {
+        let d = fusion_name_empty()
+        d.name = display.clone()
+        d.display_name = display.clone()
+        move d
+    }
+    let .Some(base) = fusion_alloc_name_obj(mut st, move data) else { return .Err(E_OUTOFMEMORY) }
+    .Ok(base)
+}
+
+priv fn api_fusion_create_assembly_cache(
+    mut st: DotnetAuxState,
+    pp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0u64 { return E_INVALIDARG }
+    guest_wr_null(pp_va)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_FUSION_ASM_CACHE]
+    let .Some(base) = alloc_com_header(mut st, KIND_FUSION_CACHE, id, views) else {
+        return E_OUTOFMEMORY
+    }
+    st.fusion_caches.insert(id, 1u32)
+    let _ = guest_wr_u64(pp_va, base)
+    S_OK
+}
+
+priv fn api_fusion_create_assembly_name_object(
+    mut st: DotnetAuxState,
+    pp_va: u64,
+    sz_va: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0u64 { return E_INVALIDARG }
+    guest_wr_null(pp_va)
+    let data = if (dw_flags & CANOF_PARSE_DISPLAY_NAME) != 0u32 {
+        let .Some(disp) = read_wide_z_opt(sz_va, 4096u64) else { return E_INVALIDARG }
+        match fusion_parse_display(disp) {
+            .Ok(d) => move d
+            .Err(hr) => return hr
+        }
+    } else {
+        let d = fusion_name_empty()
+        if read_wide_z_opt(sz_va, 4096u64) is .Some(s) {
+            d.name = s.clone()
+            d.display_name = move s
+        }
+        move d
+    }
+    let .Some(base) = fusion_alloc_name_obj(mut st, move data) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_va, base)
+    S_OK
+}
+
+priv fn api_fusion_create_assembly_enum(
+    mut st: DotnetAuxState,
+    pp_va: u64,
+    p_name_va: u64,
+    dw_flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if pp_va == 0u64 { return E_INVALIDARG }
+    guest_wr_null(pp_va)
+    if dw_flags == 0u32 { return E_INVALIDARG }
+    let has_filter = false
+    let filter = fusion_name_empty()
+    if p_name_va != 0u64 {
+        if lookup_com(st, p_name_va, KIND_FUSION_NAME) is .Some(e) {
+            if st.fusion_names.get_view(e.id) is .Some(o) {
+                has_filter = true
+                filter = fusion_name_clone_data(o.data)
+            }
+        }
+    }
+    let items: Vec<FusionAssemblyNameData> = if (dw_flags & ASM_CACHE_GAC) != 0u32 {
+        fusion_scan_gac(st, has_filter, filter)
+    } else {
+        []
+    }
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_FUSION_ASM_ENUM]
+    let .Some(base) = alloc_com_header(mut st, KIND_FUSION_ENUM, id, views) else {
+        return E_OUTOFMEMORY
+    }
+    st.fusion_enums.insert(id, FusionEnumObj { refs: 1u32, base, items: move items, cursor: 0u64 })
+    let _ = guest_wr_u64(pp_va, base)
+    S_OK
+}
+
+priv fn api_fusion_create_install_ref_enum(
+    mut st: DotnetAuxState,
+    pp_va: u64,
+    p_name_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_va == 0u64 || p_name_va == 0u64 { return E_INVALIDARG }
+    guest_wr_null(pp_va)
+    let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
+    let views: [u32; 1] = [VT_FUSION_REF_ENUM]
+    let .Some(base) = alloc_com_header(mut st, KIND_FUSION_REF_ENUM, id, views) else {
+        return E_OUTOFMEMORY
+    }
+    st.fusion_ref_enums.insert(id, 1u32)
+    let _ = guest_wr_u64(pp_va, base)
+    S_OK
+}
+
+priv fn api_fusion_get_cache_path(
+    flags: u32,
+    pwz_va: u64,
+    pcch_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pcch_va == 0u64 { return E_INVALIDARG }
+    let path = match flags {
+        0x1u32 => r"C:\Windows\assembly\NativeImages_v4.0.30319_64"
+        0x2u32 => r"C:\Windows\assembly\GAC"
+        0x4u32 => r"C:\Windows\assembly\Download"
+        0x8u32 => r"C:\Windows\assembly"
+        0x80u32 => r"C:\Windows\Microsoft.NET\assembly"
+        _ => return E_INVALIDARG
+    }
+    let needed = (utf16_len(path) + 1u64).to_u32()
+    let cap = guest_rd_u32(pcch_va) ?? 0u32
+    let _ = guest_wr_u32(pcch_va, needed)
+    if pwz_va == 0u64 || cap < needed { return E_INSUFFICIENT_BUFFER }
+    write_wide_z_trunc(pwz_va, cap.to_u64(), path)
+    S_OK
+}
+
+priv fn api_fusion_clear_download_cache() -> i32 needs { DotnetAuxHost } {
+    DotnetAuxHost.clear_dir_contents(r"C:\Windows\assembly\Download")
+    S_OK
+}
+
+priv fn api_fusion_compare_assembly_identity(
+    id1_va: u64,
+    id2_va: u64,
+    pf_equiv_va: u64,
+    p_res_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pf_equiv_va != 0u64 { let _ = guest_wr_i32(pf_equiv_va, WIN32_FALSE) }
+    if p_res_va != 0u64 { let _ = guest_wr_u32(p_res_va, ACR_UNKNOWN) }
+    let .Some(s1) = read_wide_z_opt(id1_va, 4096u64) else { return E_INVALIDARG }
+    let .Some(s2) = read_wide_z_opt(id2_va, 4096u64) else { return E_INVALIDARG }
+    let a = match fusion_parse_display(s1) { .Ok(v) => move v, .Err(hr) => return hr }
+    let b = match fusion_parse_display(s2) { .Ok(v) => move v, .Err(hr) => return hr }
+    let ca = if a.has_culture { ascii_lower(a.culture) } else { "" }
+    let cb = if b.has_culture { ascii_lower(b.culture) } else { "" }
+    let same_tok = a.has_pubkey_token == b.has_pubkey_token
+        && (!a.has_pubkey_token || bytes_eq_8(a.pubkey_token, b.pubkey_token))
+    let same_ver = a.version[0] == b.version[0]
+        && a.version[1] == b.version[1]
+        && a.version[2] == b.version[2]
+        && a.version[3] == b.version[3]
+    let equiv = WIN32_FALSE
+    let res = ACR_NON_EQUIVALENT
+    if eq_ascii_ci(a.name, b.name) && same_tok && ca == cb {
+        if !a.has_pubkey_token {
+            equiv = WIN32_TRUE
+            res = ACR_EQUIVALENT_WEAK_NAMED
+        } else if a.ver_count == 0u64 || b.ver_count == 0u64 {
+            equiv = WIN32_TRUE
+            res = ACR_EQUIVALENT_PARTIAL_MATCH
+        } else if same_ver {
+            equiv = WIN32_TRUE
+            res = ACR_EQUIVALENT_FULL_MATCH
+        } else {
+            equiv = WIN32_FALSE
+            res = ACR_NON_EQUIVALENT_VERSION
+        }
+    }
+    if pf_equiv_va != 0u64 { let _ = guest_wr_i32(pf_equiv_va, equiv) }
+    if p_res_va != 0u64 { let _ = guest_wr_u32(p_res_va, res) }
+    S_OK
+}
+
+priv fn api_fusion_get_assembly_identity_from_file(
+    mut st: DotnetAuxState,
+    file_va: u64,
+    riid_va: u64,
+    pp_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if pp_id_va == 0u64 { return E_POINTER }
+    guest_wr_null(pp_id_va)
+    let .Some(win_path) = read_wide_z_opt(file_va, 4096u64) else { return E_INVALIDARG }
+    let .Some(iid) = read_guest_guid(riid_va) else { return E_INVALIDARG }
+    if DotnetAuxHost.file_size(win_path).is_none() { return HRESULT_FILE_NOT_FOUND }
+    if !guid_eq(iid, IID_IASSEMBLY_NAME) && !guid_eq(iid, IID_IUNKNOWN) { return E_NOINTERFACE }
+    let raw_stem = file_stem(win_path)
+    let stem = if raw_stem.is_empty() { "Assembly" } else { move raw_stem }
+    let data = fusion_name_empty()
+    data.name = stem.clone()
+    data.display_name = "$stem, Version=0.0.0.0, Culture=neutral"
+    data.version = [0u16; 4]
+    data.ver_count = 4u64
+    data.has_culture = true
+    data.culture = ""
+    data.has_path = true
+    data.path = win_path
+    let .Some(base) = fusion_alloc_name_obj(mut st, move data) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(pp_id_va, base)
+    S_OK
+}

@@ -1,0 +1,931 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{coreclr,fusion,hostfxr,mono_2_0_bdwgc,
+// rometadata,wminet_utils}.rs and rometadata/assembly.rs.
+// Upstream Wine 12.0-rc2 dlls/{fusion,rometadata,wminet_utils}/:
+// Copyright 2008 James Hawkins
+// Copyright 2024 Zhiyi Zhang for CodeWeavers
+// Copyright 2025-2026 Vibhav Pant
+// Copyright 2026 Vibhav Pant for CodeWeavers
+// Copyright 2026 Esme Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Mock-host unit tests for `win32_t3_dotnet_aux` (slot `0xA0`): `rometadata.dll`
+/// (ECMA-335 PE32+ & raw `BSJB`, `IMetaDataDispenserEx`, `IMetaDataImport2`,
+/// `IMetaDataTables`, `IMetaDataAssemblyImport`, `FindAssembliesByName`,
+/// reopen heap retention), `coreclr.dll`, `hostfxr.dll` (incl. all 4 synthetic
+/// delegate adapters and wide property cache), `mono_2_0_bdwgc.dll`,
+/// `wminet_utils.dll` (incl. 10/11-arg calls and `XMM3` `WriteSingle`/`WriteDouble`),
+/// and `fusion.dll` GAC scan / install / query / uninstall / download-cache clear.
+namespace win32_t3_dotnet_aux
+
+// Mock-host control block offsets in guest memory (zero `*_TAG` constants).
+priv const M_MSCOREE_STARTED: u64 = 0x00u64 // u32
+priv const M_FXR_NATIVE_MAIN: u64 = 0x04u64 // u32 (0=Unavailable, 1=Ok(77))
+priv const M_FXR_DEL_MODE: u64 = 0x08u64    // u32 (0=UseAdapter, 1=Direct(0xCAFE))
+priv const M_MONO_FREE_LAST: u64 = 0x10u64  // u64
+priv const M_MONO_FREE_CNT: u64 = 0x18u64   // u32
+priv const M_COM_CALL_CNT: u64 = 0x20u64    // u32
+priv const M_COM_LAST_OBJ: u64 = 0x28u64    // u64
+priv const M_COM_LAST_SLOT: u64 = 0x30u64   // u32
+priv const M_COM_LAST_ARGC: u64 = 0x34u64   // u32
+priv const M_COM_LAST_A0: u64 = 0x38u64     // u64
+priv const M_COM_LAST_A1: u64 = 0x40u64     // u64
+priv const M_COM_LAST_A2: u64 = 0x48u64     // u64
+priv const M_COM_LAST_A4: u64 = 0x50u64     // u64
+priv const M_COM_LAST_A7: u64 = 0x58u64     // u64
+priv const M_WMI_F32_BITS: u64 = 0x60u64    // u32 captured from WritePropertyValue(len=4)
+priv const M_WMI_F64_BITS: u64 = 0x68u64    // u64 captured from WritePropertyValue(len=8)
+priv const M_WMI_LOC_REL: u64 = 0x70u64     // u32
+priv const M_CLR_ERR_CB: u64 = 0x78u64      // u64
+priv const M_FXR_ERR_CB: u64 = 0x80u64      // u64
+priv const M_FXR_CLOSED: u64 = 0x88u64      // u64
+priv const M_FXR_UNMANAGED: u64 = 0x90u64   // u32
+priv const M_FXR_ASM_LEN: u64 = 0x94u64     // u32
+priv const M_CLEAR_DIR_CNT: u64 = 0x98u64   // u32
+priv const M_PE_VA: u64 = 0xA0u64           // u64 (pointer to built PE32+ image)
+priv const M_PE_LEN: u64 = 0xA8u64          // u64
+priv const M_MONO_CALL_CNT: u64 = 0xB0u64   // u32
+priv const M_FXR_PROP_VAL: u64 = 0xB4u64    // u32 (0="v1", 1="v2", 2=deleted)
+priv const M_WMI_ADDREF_CNT: u64 = 0xB8u64  // u32
+
+priv fn m_inc(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = guest_rd_u32(va) ?? 0u32
+    let _ = guest_wr_u32(va, cur + 1u32)
+}
+
+priv layer MockHost(cfg: u64): DotnetAuxHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn unix_timestamp_secs() -> u32 { 1_700_000_000u32 }
+    fn random_guid_bytes() -> Option<[u8; 16]> {
+        .Some([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    }
+    fn sha1_digest(data: [u8]) -> Option<[u8; 20]> {
+        // Real tail of SHA-1(ECMA key) so reversed last 8 bytes == b77a5c561934e089.
+        if data.len() == 16u64 && data[8u64] == 4u8 {
+            return .Some([
+                0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+                0x89u8, 0xE0u8, 0x34u8, 0x19u8, 0x56u8, 0x5Cu8, 0x7Au8, 0xB7u8,
+            ])
+        }
+        .None
+    }
+
+    fn translate_win_path(win_path: str) -> Option<str> {
+        if win_path == r"C:\app\a.dll" { return .Some("/vfs/app/a.dll") }
+        if win_path == r"C:\app\b.dll" { return .Some("/vfs/app/b.dll") }
+        if win_path == r"C:\app" { return .Some("/vfs/app") }
+        .None
+    }
+    fn read_local_image(win_path: str, _max_bytes: u64) -> HostBytesResult {
+        if win_path == r"C:\app\DemoAsm.dll"
+            || win_path == r"C:\app\sub\DemoAsm.dll"
+            || win_path == r"C:\Windows\Microsoft.NET\assembly\GAC_MSIL\DemoAsm\v4.0_1.2.3.4__b77a5c561934e089\DemoAsm.dll"
+        {
+            let pva = guest_rd_u64(cfg + M_PE_VA) ?? 0u64
+            let plen = guest_rd_u64(cfg + M_PE_LEN) ?? 0u64
+            if pva != 0u64 && plen > 0u64 {
+                if guest_read_vec(pva, plen) is .Some(b) { return .Ok(move b) }
+            }
+        }
+        .ErrWin32(ERROR_FILE_NOT_FOUND)
+    }
+    fn file_size(win_path: str) -> Option<u64> {
+        if win_path == r"C:\pkg\Sample.dll" { return .Some(2500u64) }
+        .None
+    }
+    fn list_subdirs(win_dir: str) -> Vec<str> {
+        if win_dir == r"C:\Windows\assembly\GAC_MSIL" {
+            let out: Vec<str> = []; out.push("Zeta"); out.push("Alpha"); return move out
+        }
+        if win_dir == r"C:\Windows\assembly\GAC_MSIL\Alpha" {
+            let out: Vec<str> = []; out.push("1.0.0.0__0123456789abcdef"); return move out
+        }
+        if win_dir == r"C:\Windows\assembly\GAC_MSIL\Zeta" {
+            let out: Vec<str> = []; out.push("2.0.0.0__fedcba9876543210"); return move out
+        }
+        if win_dir == r"C:\Windows\Microsoft.NET\assembly\GAC_MSIL" {
+            let out: Vec<str> = []; out.push("DemoAsm"); return move out
+        }
+        if win_dir == r"C:\Windows\Microsoft.NET\assembly\GAC_MSIL\DemoAsm" {
+            let out: Vec<str> = []; out.push("v4.0_1.2.3.4__b77a5c561934e089"); return move out
+        }
+        []
+    }
+    fn clear_dir_contents(_win_dir: str) { m_inc(cfg + M_CLEAR_DIR_CNT) }
+
+    fn mscoree_runtime_started() -> bool { (guest_rd_u32(cfg + M_MSCOREE_STARTED) ?? 0u32) != 0u32 }
+    fn get_clr_runtime_host() -> Option<u64> { .Some(0x0000_0000_7777_0001u64) }
+    fn oleaut_get_error_info(_reserved: u32) -> HostU64HrResult { .Ok(0x0000_0000_7777_0002u64) }
+    fn create_wbem_locator() -> HostU64HrResult { .Ok(0x0000_0000_7777_0003u64) }
+    fn call_com_slot(obj_va: u64, slot: u32, args: [u64]) -> Option<u64> {
+        m_inc(cfg + M_COM_CALL_CNT)
+        if obj_va == 0x0000_0000_7777_0003u64 && slot == 2u32 {
+            m_inc(cfg + M_WMI_LOC_REL)
+            return .Some(0u64)
+        }
+        if slot == 1u32 {
+            m_inc(cfg + M_WMI_ADDREF_CNT)
+            return .Some(2u64)
+        }
+        let _ = guest_wr_u64(cfg + M_COM_LAST_OBJ, obj_va)
+        let _ = guest_wr_u32(cfg + M_COM_LAST_SLOT, slot)
+        let _ = guest_wr_u32(cfg + M_COM_LAST_ARGC, args.len().to_u32())
+        if args.len() > 0u64 { let _ = guest_wr_u64(cfg + M_COM_LAST_A0, args[0u64]) }
+        if args.len() > 1u64 { let _ = guest_wr_u64(cfg + M_COM_LAST_A1, args[1u64]) }
+        if args.len() > 2u64 { let _ = guest_wr_u64(cfg + M_COM_LAST_A2, args[2u64]) }
+        if args.len() > 4u64 { let _ = guest_wr_u64(cfg + M_COM_LAST_A4, args[4u64]) }
+        if args.len() > 7u64 { let _ = guest_wr_u64(cfg + M_COM_LAST_A7, args[7u64]) }
+        if slot == 28u32 && args.len() == 3u64 && args[2u64] != 0u64 {
+            if args[1u64] == 4u64 {
+                let _ = guest_wr_u32(cfg + M_WMI_F32_BITS, guest_rd_u32(args[2u64]) ?? 0u32)
+            } else if args[1u64] == 8u64 {
+                let _ = guest_wr_u64(cfg + M_WMI_F64_BITS, guest_rd_u64(args[2u64]) ?? 0u64)
+            }
+        }
+        if obj_va == 0x0000_0000_7777_0003u64 && slot == 3u32 && args.len() == 8u64 {
+            let _ = guest_wr_u64(args[7u64], 0x0000_0000_7777_0010u64)
+        }
+        if slot == 3u32 && obj_va == 0x0000_0000_7777_0020u64 && args.len() == 3u64 {
+            let _ = guest_wr_u32(args[0u64], 3u32) // APTTYPE_MAINSTA
+        }
+        .Some(0u64)
+    }
+
+    // CoreCLR
+    fn coreclr_set_error_writer(guest_cb: u64) { let _ = guest_wr_u64(cfg + M_CLR_ERR_CB, guest_cb) }
+    fn coreclr_initialize(_e: str, dom: str, keys: [str], vals: [str]) -> HostCoreClrInitResult {
+        if dom == "MyDom" && keys.len() == 1u64 && keys[0u64] == "K" && vals[0u64] == "V" {
+            return .Ok { host_handle: 0x00C1_0001u64, domain_id: 7u32 }
+        }
+        .Err(E_FAIL)
+    }
+    fn coreclr_execute_assembly(h: u64, d: u32, args: [str], p: str) -> HostU32HrResult {
+        if h == 0x00C1_0001u64 && d == 7u32 && args.len() == 1u64 && p == "a.dll" { .Ok(42u32) } else { .Err(E_FAIL) }
+    }
+    fn coreclr_create_delegate(h: u64, d: u32, a: str, t: str, m: str) -> HostU64HrResult {
+        if h == 0x00C1_0001u64 && d == 7u32 && a == "A" && t == "T" && m == "M" { .Ok(0x00DE_0001u64) } else { .Err(E_FAIL) }
+    }
+    fn coreclr_shutdown(h: u64, d: u32) -> HostHrResult {
+        if h == 0x00C1_0001u64 && d == 7u32 { .Hr(S_OK) } else { .Hr(E_INVALIDARG) }
+    }
+    fn coreclr_shutdown_2(h: u64, d: u32) -> HostI32HrResult {
+        if h == 0x00C1_0001u64 && d == 7u32 { .Ok(-3i32) } else { .Err(E_INVALIDARG) }
+    }
+    fn coreclr_execute_managed_entry(p: str, args: [str]) -> HostHrResult {
+        if p == r"C:\app.exe" { .Hr(args.len().to_i32()) } else { .Hr(E_FAIL) }
+    }
+    fn coreclr_execute_managed_method(p: str, t: str, m: str, a: str) -> HostU32HrResult {
+        if p == r"C:\a.dll" && t == "T" && m == "M" && a == "hi" { .Ok(123u32) } else { .Err(E_FAIL) }
+    }
+
+    // hostfxr
+    fn hostfxr_set_error_writer(guest_cb: u64) { let _ = guest_wr_u64(cfg + M_FXR_ERR_CB, guest_cb) }
+    fn hostfxr_init_for_cmdline(args: [str], hp: Option<str>, _dr: Option<str>) -> HostU64HrResult {
+        let bonus = if hp is .Some(s) { if s == "h.exe" { 1u64 } else { 0u64 } } else { 0u64 }
+        .Ok(0x00F1_0000u64 + args.len() + bonus)
+    }
+    fn hostfxr_init_for_config(c: str, _h: Option<str>, _r: Option<str>) -> HostU64HrResult {
+        if c == "app.runtimeconfig.json" { .Ok(0x00F2_0001u64) } else { .Err(HOSTFXR_INVALID_CONFIG_FILE) }
+    }
+    fn hostfxr_get_runtime_delegate(_c: u64, _dt: i32) -> HostFxrDelegateResult {
+        if (guest_rd_u32(cfg + M_FXR_DEL_MODE) ?? 0u32) == 1u32 { .Direct(0x00CA_FE00u64) } else { .UseAdapter }
+    }
+    fn hostfxr_del_load_assembly_and_get_fp(_a: str, _t: str, _m: str, _d: Option<str>, u: bool, _r: u64) -> HostU64HrResult {
+        let _ = guest_wr_u32(cfg + M_FXR_UNMANAGED, if u { 1u32 } else { 0u32 })
+        .Ok(0x00D5_0005u64)
+    }
+    fn hostfxr_del_get_fp(_t: str, _m: str, d: Option<str>, _u: bool, _l: u64, _r: u64) -> HostU64HrResult {
+        if d is .Some(s) { if s == "Del" { return .Ok(0x00D6_0006u64) } }
+        .Err(HOSTFXR_INVALID_ARG)
+    }
+    fn hostfxr_del_load_assembly(a: str, _l: u64, _r: u64) -> HostHrResult {
+        if a == "plug.dll" { .Hr(S_OK) } else { .Hr(E_FAIL) }
+    }
+    fn hostfxr_del_load_assembly_bytes(a: [u8], s: [u8], _l: u64, _r: u64) -> HostHrResult {
+        let _ = guest_wr_u32(cfg + M_FXR_ASM_LEN, (a.len() * 100u64 + s.len()).to_u32())
+        .Hr(S_OK)
+    }
+    fn hostfxr_run_app(_c: u64) -> HostHrResult { .Hr(11i32) }
+    fn hostfxr_get_property(_c: u64, name: str) -> HostStrHrResult {
+        if name != "P" { return .Err(HOSTFXR_PROPERTY_NOT_FOUND) }
+        match guest_rd_u32(cfg + M_FXR_PROP_VAL) ?? 0u32 {
+            0u32 => .Ok("v1")
+            1u32 => .Ok("v2")
+            _ => .Err(HOSTFXR_PROPERTY_NOT_FOUND)
+        }
+    }
+    fn hostfxr_set_property(_c: u64, _n: str, v: Option<str>) -> HostHrResult {
+        let mode = match v { .Some(_) => 1u32, .None => 2u32 }
+        let _ = guest_wr_u32(cfg + M_FXR_PROP_VAL, mode)
+        .Hr(S_OK)
+    }
+    fn hostfxr_get_properties(_c: u64) -> HostPropsResult {
+        let out: Vec<HostPropPair> = []
+        out.push(HostPropPair { key: "K1", value: "V1" })
+        out.push(HostPropPair { key: "K2", value: "V2" })
+        .Ok(move out)
+    }
+    fn hostfxr_close(c: u64) -> HostHrResult {
+        let _ = guest_wr_u64(cfg + M_FXR_CLOSED, c)
+        .Hr(S_OK)
+    }
+    fn hostfxr_main_native(_a: [str]) -> HostHrResult {
+        if (guest_rd_u32(cfg + M_FXR_NATIVE_MAIN) ?? 0u32) == 1u32 { .Hr(77i32) } else { .Unavailable }
+    }
+    fn hostfxr_main_startupinfo_native(_a: [str], _h: Option<str>, _r: Option<str>, _p: Option<str>) -> HostHrResult {
+        if (guest_rd_u32(cfg + M_FXR_NATIVE_MAIN) ?? 0u32) == 1u32 { .Hr(88i32) } else { .Unavailable }
+    }
+
+    // Mono
+    fn mono_set_dirs(_a: Option<str>, _c: Option<str>) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_set_assemblies_path(_p: Option<str>) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_config_parse(_f: Option<str>) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_jit_init(_d: str) -> u64 { 0x1001u64 }
+    fn mono_jit_init_version(_d: str, _v: Option<str>) -> u64 { 0x1002u64 }
+    fn mono_jit_cleanup(_d: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_jit_exec(_d: u64, _a: u64, args: [str]) -> i32 { args.len().to_i32() }
+    fn mono_domain_get() -> u64 { 0x1001u64 }
+    fn mono_get_root_domain() -> u64 { 0x1000u64 }
+    fn mono_domain_set(_d: u64, f: i32) -> bool { f != 0i32 }
+    fn mono_thread_attach(_d: u64) -> u64 { 0x2001u64 }
+    fn mono_thread_detach(_t: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_thread_current() -> u64 { 0x2001u64 }
+    fn mono_domain_assembly_open(_d: u64, _n: str) -> u64 { 0x3001u64 }
+    fn mono_assembly_open(_f: str) -> HostMonoOpenResult { .Ok { handle: 0x3002u64, status: MONO_IMAGE_OK } }
+    fn mono_image_open_from_data(d: [u8], nc: bool, ro: bool) -> HostMonoOpenResult {
+        if d.len() == 4u64 && nc && ro { .Ok { handle: 0x3003u64, status: MONO_IMAGE_OK } } else { .Err(MONO_IMAGE_IMAGE_INVALID) }
+    }
+    fn mono_assembly_load_from(i: u64, _f: Option<str>, _ro: bool) -> HostMonoOpenResult {
+        .Ok { handle: i + 1u64, status: MONO_IMAGE_OK }
+    }
+    fn mono_assembly_get_image(_a: u64) -> u64 { 0x3003u64 }
+    fn mono_get_corlib() -> u64 { 0x3000u64 }
+    fn mono_image_get_name(_i: u64) -> u64 { 0x4001u64 }
+    fn mono_class_from_name(_i: u64, _ns: str, _n: str) -> u64 { 0x5001u64 }
+    fn mono_class_get_name(_k: u64) -> u64 { 0x5002u64 }
+    fn mono_class_get_namespace(_k: u64) -> u64 { 0x5003u64 }
+    fn mono_class_vtable(_d: u64, _k: u64) -> u64 { 0x5004u64 }
+    fn mono_class_get_method_from_name(_k: u64, _n: str, _pc: i32) -> u64 { 0x6001u64 }
+    fn mono_class_get_field_from_name(_k: u64, _n: str) -> u64 { 0x6002u64 }
+    fn mono_class_get_property_from_name(_k: u64, _n: str) -> u64 { 0x6003u64 }
+    fn mono_class_get_methods(_k: u64, it: u64) -> HostMonoIterResult { .Ok { item: 0x6100u64 + it, next_iter: it + 1u64 } }
+    fn mono_class_get_fields(_k: u64, it: u64) -> HostMonoIterResult { .Ok { item: 0x6200u64 + it, next_iter: it + 1u64 } }
+    fn mono_class_get_properties(_k: u64, it: u64) -> HostMonoIterResult { .Ok { item: 0x6300u64 + it, next_iter: it + 1u64 } }
+    fn mono_method_get_name(_m: u64) -> u64 { 0x6010u64 }
+    fn mono_field_get_name(_f: u64) -> u64 { 0x6011u64 }
+    fn mono_property_get_name(_p: u64) -> u64 { 0x6012u64 }
+    fn mono_method_desc_new(_s: str, inc: bool) -> u64 { if inc { 0x6020u64 } else { 0x6021u64 } }
+    fn mono_method_desc_search_in_class(_d: u64, _k: u64) -> u64 { 0x6022u64 }
+    fn mono_method_desc_search_in_image(_d: u64, _i: u64) -> u64 { 0x6023u64 }
+    fn mono_method_desc_free(_d: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_runtime_invoke(_m: u64, _o: u64, _p: u64) -> HostMonoInvokeResult { .Ok { ret: 0x7001u64, exc: 0x7002u64 } }
+    fn mono_add_internal_call(_n: str, _m: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_string_new(_d: u64, t: str) -> u64 { 0x8000u64 + t.len() }
+    fn mono_string_new_utf16(_d: u64, u: [u16]) -> u64 { 0x8100u64 + u.len() }
+    fn mono_string_to_utf8(s: u64) -> HostMonoUtf8Result {
+        if s == 1u64 { .Owned("hello-owned") } else { .Ptr(0x8888u64) }
+    }
+    fn mono_string_chars(_s: u64) -> u64 { 0x8200u64 }
+    fn mono_string_length(_s: u64) -> i32 { 5i32 }
+    fn mono_free(ptr: u64) {
+        let _ = guest_wr_u64(cfg + M_MONO_FREE_LAST, ptr)
+        m_inc(cfg + M_MONO_FREE_CNT)
+    }
+    fn mono_object_new(_d: u64, _k: u64) -> u64 { 0x9001u64 }
+    fn mono_runtime_object_init(_o: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_runtime_class_init(_v: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_object_unbox(_o: u64) -> u64 { 0x9002u64 }
+    fn mono_object_get_class(_o: u64) -> u64 { 0x5001u64 }
+    fn mono_value_box(_d: u64, _k: u64, _v: u64) -> u64 { 0x9003u64 }
+    fn mono_field_get_value(_o: u64, _f: u64, _v: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_field_set_value(_o: u64, _f: u64, _v: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_field_static_get_value(_vt: u64, _f: u64, _v: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_field_static_set_value(_vt: u64, _f: u64, _v: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_property_get_get_method(_p: u64) -> u64 { 0x6030u64 }
+    fn mono_property_get_set_method(_p: u64) -> u64 { 0x6031u64 }
+    fn mono_array_new(_d: u64, _e: u64, n: u64) -> u64 { 0xA000u64 + n }
+    fn mono_array_length(_a: u64) -> u64 { 4u64 }
+    fn mono_array_addr_with_size(_a: u64, _s: i32, idx: u64) -> u64 { 0xA100u64 + idx }
+    fn mono_array_element_size(_e: u64) -> i32 { 8i32 }
+    fn mono_gchandle_new(_o: u64, _p: bool) -> u32 { 11u32 }
+    fn mono_gchandle_new_weakref(_o: u64, _tr: bool) -> u32 { 12u32 }
+    fn mono_gchandle_get_target(h: u32) -> u64 { 0xB000u64 + h.to_u64() }
+    fn mono_gchandle_free(_h: u32) { m_inc(cfg + M_MONO_CALL_CNT) }
+    fn mono_builtin_class(which: u8) -> u64 { 0xC000u64 + which.to_u64() }
+    fn mono_unity_set_vprintf_func(_f: u64) { m_inc(cfg + M_MONO_CALL_CNT) }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic ECMA-335 BSJB + PE32+ builder for rometadata tests
+// ---------------------------------------------------------------------------
+
+priv fn t_add_str(mut b: std.bytes.Bytes, s: str) -> u16 {
+    let off = b.len().to_u16()
+    b.push_str(s)
+    b.push_byte(0u8)
+    off
+}
+
+priv fn t_build_bsjb(asm_name: str, with_ecma: bool) -> Vec<u8> {
+    let strs = std.bytes.Bytes.new()
+    strs.push_byte(0u8)
+    let s_mod = t_add_str(mut strs, "Demo.dll")
+    let s_ltmod = t_add_str(mut strs, "<Module>")
+    let s_sys = t_add_str(mut strs, "System")
+    let s_obj = t_add_str(mut strs, "Object")
+    let s_demo = t_add_str(mut strs, "Demo")
+    let s_widget = t_add_str(mut strs, "Widget")
+    let s_val = t_add_str(mut strs, "Value")
+    let s_run = t_add_str(mut strs, "Run")
+    let s_asm = t_add_str(mut strs, asm_name)
+    let s_msc = t_add_str(mut strs, "mscorlib")
+    let s_file = t_add_str(mut strs, "sub.netmodule")
+    let s_fwd = t_add_str(mut strs, "Fwd")
+    let s_res = t_add_str(mut strs, "res.bin")
+    while (strs.len() % 4u64) != 0u64 { strs.push_byte(0u8) }
+
+    // #US: "\0" + len=5 + "H\0i\0\0" (2 UTF-16 chars)
+    let us = std.bytes.Bytes.new()
+    us.push_byte(0u8)
+    us.push_byte(5u8); us.push_byte(72u8); us.push_byte(0u8); us.push_byte(105u8); us.push_byte(0u8); us.push_byte(0u8)
+    while (us.len() % 4u64) != 0u64 { us.push_byte(0u8) }
+
+    // #GUID: 1 entry (1..=16)
+    let guids = std.bytes.Bytes.new()
+    for i in 0u64..16u64 { guids.push_byte((i + 1u64).to_u8()) }
+
+    // #Blob: "\0" + sig (len 2: 0x06, 0x08) + hash (len 2: 0xAA, 0xBB) + optional ECMA key
+    let blobs = std.bytes.Bytes.new()
+    blobs.push_byte(0u8)
+    let b_sig = blobs.len().to_u16()
+    blobs.push_byte(2u8); blobs.push_byte(0x06u8); blobs.push_byte(0x08u8)
+    let b_hash = blobs.len().to_u16()
+    blobs.push_byte(2u8); blobs.push_byte(0xAAu8); blobs.push_byte(0xBBu8)
+    let b_key: u16 = 0u16
+    if with_ecma {
+        b_key = blobs.len().to_u16()
+        blobs.push_byte(16u8)
+        for i in 0u64..16u64 { blobs.push_byte(MD_ECMA_KEY[i]) }
+    }
+    while (blobs.len() % 4u64) != 0u64 { blobs.push_byte(0u8) }
+
+    let valid: u64 = (1u64 << 0x00u64) | (1u64 << 0x01u64) | (1u64 << 0x02u64) | (1u64 << 0x04u64)
+        | (1u64 << 0x06u64) | (1u64 << 0x20u64) | (1u64 << 0x23u64) | (1u64 << 0x26u64)
+        | (1u64 << 0x27u64) | (1u64 << 0x28u64)
+    let tbl = std.bytes.Bytes.new()
+    tbl.push_u32_le(0u32); tbl.push_byte(2u8); tbl.push_byte(0u8); tbl.push_byte(0u8); tbl.push_byte(1u8)
+    tbl.push_u64_le(valid); tbl.push_u64_le(0u64)
+    tbl.push_u32_le(1u32); tbl.push_u32_le(1u32); tbl.push_u32_le(2u32); tbl.push_u32_le(1u32)
+    tbl.push_u32_le(1u32); tbl.push_u32_le(1u32); tbl.push_u32_le(1u32); tbl.push_u32_le(1u32)
+    tbl.push_u32_le(1u32); tbl.push_u32_le(1u32)
+    // Module (0x00)
+    tbl.push_u16_le(0u16); tbl.push_u16_le(s_mod); tbl.push_u16_le(1u16); tbl.push_u16_le(0u16); tbl.push_u16_le(0u16)
+    // TypeRef (0x01): ResolutionScope = AssemblyRef 1 -> (1<<2)|2 = 6
+    tbl.push_u16_le(6u16); tbl.push_u16_le(s_obj); tbl.push_u16_le(s_sys)
+    // TypeDef (0x02): <Module>, Demo.Widget (Extends = TypeRef 1 -> (1<<2)|1 = 5)
+    tbl.push_u32_le(0u32); tbl.push_u16_le(s_ltmod); tbl.push_u16_le(0u16); tbl.push_u16_le(0u16); tbl.push_u16_le(1u16); tbl.push_u16_le(1u16)
+    tbl.push_u32_le(1u32); tbl.push_u16_le(s_widget); tbl.push_u16_le(s_demo); tbl.push_u16_le(5u16); tbl.push_u16_le(1u16); tbl.push_u16_le(1u16)
+    // Field (0x04)
+    tbl.push_u16_le(6u16); tbl.push_u16_le(s_val); tbl.push_u16_le(b_sig)
+    // MethodDef (0x06)
+    tbl.push_u32_le(0x2050u32); tbl.push_u16_le(0u16); tbl.push_u16_le(0x0096u16); tbl.push_u16_le(s_run); tbl.push_u16_le(b_sig); tbl.push_u16_le(1u16)
+    // Assembly (0x20)
+    tbl.push_u32_le(0x8004u32); tbl.push_u16_le(1u16); tbl.push_u16_le(2u16); tbl.push_u16_le(3u16); tbl.push_u16_le(4u16)
+    tbl.push_u32_le(if with_ecma { 1u32 } else { 0u32 }); tbl.push_u16_le(b_key); tbl.push_u16_le(s_asm); tbl.push_u16_le(0u16)
+    // AssemblyRef (0x23)
+    tbl.push_u16_le(4u16); tbl.push_u16_le(0u16); tbl.push_u16_le(0u16); tbl.push_u16_le(0u16)
+    tbl.push_u32_le(0u32); tbl.push_u16_le(b_key); tbl.push_u16_le(s_msc); tbl.push_u16_le(0u16); tbl.push_u16_le(b_hash)
+    // File (0x26)
+    tbl.push_u32_le(0u32); tbl.push_u16_le(s_file); tbl.push_u16_le(b_hash)
+    // ExportedType (0x27): impl = File 1 -> (1<<2)|0 = 4
+    tbl.push_u32_le(0x0020_0001u32); tbl.push_u32_le(0x0200_0002u32); tbl.push_u16_le(s_fwd); tbl.push_u16_le(s_demo); tbl.push_u16_le(4u16)
+    // ManifestResource (0x28)
+    tbl.push_u32_le(16u32); tbl.push_u32_le(1u32); tbl.push_u16_le(s_res); tbl.push_u16_le(0u16)
+    while (tbl.len() % 4u64) != 0u64 { tbl.push_byte(0u8) }
+
+    let ver = "v4.0.30319\0\0"
+    // 32 + (12 + 20 + 12 + 16 + 16) = 108
+    let o_tbl = 108u32
+    let o_str = o_tbl + tbl.len().to_u32()
+    let o_us = o_str + strs.len().to_u32()
+    let o_guid = o_us + us.len().to_u32()
+    let o_blob = o_guid + guids.len().to_u32()
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x424A_5342u32); out.push_u16_le(1u16); out.push_u16_le(1u16); out.push_u32_le(0u32)
+    out.push_u32_le(ver.len().to_u32()); out.push_str(ver)
+    out.push_u16_le(0u16); out.push_u16_le(5u16)
+    out.push_u32_le(o_tbl); out.push_u32_le(tbl.len().to_u32()); out.push_str("#~\0\0")
+    out.push_u32_le(o_str); out.push_u32_le(strs.len().to_u32()); out.push_str("#Strings\0\0\0\0")
+    out.push_u32_le(o_us); out.push_u32_le(us.len().to_u32()); out.push_str("#US\0")
+    out.push_u32_le(o_guid); out.push_u32_le(guids.len().to_u32()); out.push_str("#GUID\0\0\0")
+    out.push_u32_le(o_blob); out.push_u32_le(blobs.len().to_u32()); out.push_str("#Blob\0\0\0")
+    out.push_bytes(tbl.view_of()); out.push_bytes(strs.view_of()); out.push_bytes(us.view_of())
+    out.push_bytes(guids.view_of()); out.push_bytes(blobs.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn t_wrap_pe64(bsjb: [u8]) -> Vec<u8> {
+    let img = std.bytes.Bytes.new()
+    img.push_str("MZ")
+    for _ in 2u64..0x3Cu64 { img.push_byte(0u8) }
+    img.push_u32_le(0x80u32)
+    while img.len() < 0x80u64 { img.push_byte(0u8) }
+    img.push_str("PE\0\0"); img.push_u16_le(0x8664u16); img.push_u16_le(1u16)
+    img.push_u32_le(0u32); img.push_u32_le(0u32); img.push_u32_le(0u32)
+    img.push_u16_le(0xF0u16); img.push_u16_le(0x2002u16)
+    let opt = img.len()
+    img.push_u16_le(0x020Bu16)
+    for _ in 2u64..0xF0u64 { img.push_byte(0u8) }
+    img.push_str(".text\0\0\0")
+    img.push_u32_le(0x600u32); img.push_u32_le(0x200u32); img.push_u32_le(0x600u32); img.push_u32_le(0x200u32)
+    for _ in 0u64..16u64 { img.push_byte(0u8) }
+    while img.len() < 0x200u64 { img.push_byte(0u8) }
+    img.push_u32_le(72u32); img.push_u16_le(2u16); img.push_u16_le(5u16)
+    img.push_u32_le(0x250u32); img.push_u32_le(bsjb.len().to_u32())
+    for _ in 16u64..72u64 { img.push_byte(0u8) }
+    while img.len() < 0x250u64 { img.push_byte(0u8) }
+    img.push_bytes(bsjb)
+    while img.len() < 0x800u64 { img.push_byte(0u8) }
+    let v = std.bytes.Bytes.into_vec(move img)
+    let _ = try port_bytes.write_u32_le(mut v.items.slice_mut(0u64, v.len()), opt + 56u64, 0x1000u32)
+    let _ = try port_bytes.write_u32_le(mut v.items.slice_mut(0u64, v.len()), opt + 60u64, 0x200u32)
+    let _ = try port_bytes.write_u32_le(mut v.items.slice_mut(0u64, v.len()), opt + 108u64, 16u32)
+    let _ = try port_bytes.write_u32_le(mut v.items.slice_mut(0u64, v.len()), opt + 112u64 + 14u64 * 8u64, 0x200u32)
+    let _ = try port_bytes.write_u32_le(mut v.items.slice_mut(0u64, v.len()), opt + 112u64 + 14u64 * 8u64 + 4u64, 72u32)
+    move v
+}
+
+// ---------------------------------------------------------------------------
+// 1. rometadata.dll (dispenser, import, tables, assembly import, reopen)
+// ---------------------------------------------------------------------------
+
+test "rometadata dispenser import tables assembly import and reopen" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let cfg = mem
+        let stk = mem + 0xC000u64
+        let pe_va = mem + 0x4000u64
+        let bsjb_va = mem + 0x6000u64
+        let bsjb1 = t_build_bsjb("DemoAsm", true)
+        let bsjb2 = t_build_bsjb("ReopenedAsm", false)
+        let pe = t_wrap_pe64(bsjb1.view_of())
+        assert guest_write_slice(pe_va, pe.view_of())
+        assert guest_write_slice(bsjb_va, bsjb2.view_of())
+        let _ = guest_wr_u64(cfg + M_PE_VA, pe_va)
+        let _ = guest_wr_u64(cfg + M_PE_LEN, pe.len())
+
+        let .Ok(st) = try new() else { assert false; return }
+        provide { MockHost(cfg) } {
+            let g1 = mem + 0x200u64
+            let g2 = mem + 0x220u64
+            let out = mem + 0x240u64
+            let p_va = mem + 0x300u64
+            let buf = mem + 0x500u64
+            let pc = mem + 0x900u64
+            let u1 = mem + 0x910u64
+            let u2 = mem + 0x920u64
+            let u3 = mem + 0x930u64
+
+            // MetaDataGetDispenser (both CLSIDs + invalid).
+            t_wr_guid(g1, IID_IUNKNOWN)
+            t_wr_guid(g2, IID_IMETADATA_DISPENSER_EX)
+            assert t_hr(t_call(mut st, "rometadata.dll", "MetaDataGetDispenser", t_a3(g1, g2, out))) == CLASS_E_CLASSNOTAVAILABLE
+            t_wr_guid(g1, CLSID_COR_METADATA_DISPENSER_RUNTIME)
+            assert t_hr(t_call(mut st, "rometadata.dll", "MetaDataGetDispenser", t_a3(g1, g2, out))) == S_OK
+            let disp = guest_rd_u64(out) ?? 0u64
+
+            // SetOption / GetOption / GetCORSystemDirectory / DefineScope.
+            let opt_in = mem + 0x980u64
+            let opt_out = mem + 0x9C0u64
+            let _ = guest_wr_u64(opt_in, 0x1122_3344_5566_7788u64)
+            assert t_hr(t_com(mut st, disp, 6u64, t_a3(disp, g1, opt_in))) == S_OK
+            assert t_hr(t_com(mut st, disp, 7u64, t_a3(disp, g1, opt_out))) == S_OK
+            assert (guest_rd_u64(opt_out) ?? 0u64) == 0x1122_3344_5566_7788u64
+            assert t_hr(t_com(mut st, disp, 9u64, t_a4(disp, buf, 64u64, pc))) == S_OK
+            assert t_rd_wide_z(buf) == r"C:\Windows\System32\"
+            assert t_hr(t_com(mut st, disp, 3u64, t_a1(disp))) == E_NOTIMPL
+
+            // OpenScope rejects bad flags & UNC paths.
+            t_wr_guid(g2, IID_IMETADATA_IMPORT2)
+            t_wr_wide_z(p_va, r"\\server\share\a.dll")
+            let ao_unc: [u64; 5] = [disp, p_va, 0u64, g2, out]
+            assert t_hr(t_com(mut st, disp, 4u64, t_args(stk, ao_unc))) == E_NOTIMPL
+            t_wr_wide_z(p_va, r"C:\app\DemoAsm.dll")
+            let ao_bad: [u64; 5] = [disp, p_va, 0x0001u64, g2, out]
+            assert t_hr(t_com(mut st, disp, 4u64, t_args(stk, ao_bad))) == E_INVALIDARG
+            let ao_ok: [u64; 5] = [disp, p_va, 0u64, g2, out]
+            assert t_hr(t_com(mut st, disp, 4u64, t_args(stk, ao_ok))) == S_OK
+            let imp = guest_rd_u64(out) ?? 0u64
+
+            // IMetaDataImport2 checks.
+            assert rometadata_import_root(st, imp).is_some()
+            let henum = mem + 0xA00u64
+            let toks = mem + 0xA20u64
+            let _ = guest_wr_u64(henum, 0u64)
+            let a_etd: [u64; 5] = [imp, henum, toks, 4u64, pc]
+            assert t_hr(t_com(mut st, imp, 6u64, t_args(stk, a_etd))) == S_OK
+            assert (guest_rd_u32(pc) ?? 0u32) == 2u32
+            assert t_hr(t_com(mut st, imp, 4u64, t_a3(imp, guest_rd_u64(henum) ?? 0u64, u1))) == S_OK
+            assert (guest_rd_u32(u1) ?? 0u32) == 2u32
+            assert t_hr(t_com(mut st, imp, 5u64, t_a3(imp, guest_rd_u64(henum) ?? 0u64, 1u64))) == S_OK
+            assert t_hr(t_com(mut st, imp, 6u64, t_args(stk, a_etd))) == S_OK
+            assert (guest_rd_u32(pc) ?? 0u32) == 1u32
+            let _ = t_com(mut st, imp, 3u64, t_a2(imp, guest_rd_u64(henum) ?? 0u64))
+
+            t_wr_wide_z(p_va, "Demo.Widget")
+            assert t_hr(t_com(mut st, imp, 9u64, t_a4(imp, p_va, 0u64, u1))) == S_OK
+            let td = guest_rd_u32(u1) ?? 0u32
+            assert td == 0x0200_0002u32
+            let a_sp: [u64; 5] = [imp, buf, 64u64, pc, g1]
+            assert t_hr(t_com(mut st, imp, 10u64, t_args(stk, a_sp))) == S_OK
+            assert t_rd_wide_z(buf) == "Demo.dll"
+            assert (guest_rd_u8(g1) ?? 0u8) == 1u8 && (guest_rd_u8(g1 + 15u64) ?? 0u8) == 16u8
+            assert t_hr(t_com(mut st, imp, 11u64, t_a2(imp, u1))) == S_OK
+            assert (guest_rd_u32(u1) ?? 0u32) == 0x0000_0001u32
+            let a_tdp: [u64; 7] = [imp, td.to_u64(), buf, 64u64, pc, u1, u2]
+            assert t_hr(t_com(mut st, imp, 12u64, t_args(stk, a_tdp))) == S_OK
+            assert t_rd_wide_z(buf) == "Demo.Widget" && (guest_rd_u32(u2) ?? 0u32) == 0x0100_0001u32
+            let a_trp: [u64; 6] = [imp, 0x0100_0001u64, u1, buf, 64u64, pc]
+            assert t_hr(t_com(mut st, imp, 14u64, t_args(stk, a_trp))) == S_OK
+            assert t_rd_wide_z(buf) == "System.Object" && (guest_rd_u32(u1) ?? 0u32) == 0x2300_0001u32
+            let a_mp: [u64; 11] = [imp, 0x0600_0001u64, u1, buf, 64u64, pc, u2, out, u3, mem + 0x940u64, mem + 0x944u64]
+            assert t_hr(t_com(mut st, imp, 30u64, t_args(stk, a_mp))) == S_OK
+            assert t_rd_wide_z(buf) == "Run" && (guest_rd_u32(mem + 0x940u64) ?? 0u32) == 0x2050u32
+            let a_fp: [u64; 12] = [imp, 0x0400_0001u64, u1, buf, 64u64, pc, u2, out, u3, mem + 0x948u64, mem + 0x950u64, mem + 0x958u64]
+            assert t_hr(t_com(mut st, imp, 57u64, t_args(stk, a_fp))) == S_OK
+            assert t_rd_wide_z(buf) == "Value" && (guest_rd_u32(u3) ?? 0u32) == 2u32
+            let a_us: [u64; 5] = [imp, 0x7000_0001u64, buf, 16u64, pc]
+            assert t_hr(t_com(mut st, imp, 47u64, t_args(stk, a_us))) == S_OK
+            assert (guest_rd_u32(pc) ?? 0u32) == 2u32 && (guest_rd_u16(buf) ?? 0u16) == 72u16
+            assert t_com(mut st, imp, 61u64, t_a2(imp, 0x0200_0002u64)) == 1u64
+            assert t_com(mut st, imp, 61u64, t_a2(imp, 0x0200_0099u64)) == 0u64
+            assert t_hr(t_com(mut st, imp, 71u64, t_a4(imp, buf, 64u64, pc))) == S_OK
+            assert t_rd_wide_z(buf) == "v4.0.30319"
+
+            // QI to IMetaDataTables (view 1).
+            t_wr_guid(g2, IID_IMETADATA_TABLES)
+            assert t_hr(t_com(mut st, imp, 0u64, t_a3(imp, g2, out))) == S_OK
+            let tbl = guest_rd_u64(out) ?? 0u64
+            assert tbl == imp + 8u64
+            assert rometadata_import_root(st, tbl).is_none()
+            assert t_hr(t_com(mut st, tbl, 7u64, t_a2(tbl, u1))) == S_OK
+            assert (guest_rd_u32(u1) ?? 0u32) == 45u32
+            assert t_hr(t_com(mut st, tbl, 8u64, t_a3(tbl, 0x0200_0000u64, u1))) == S_OK
+            assert (guest_rd_u32(u1) ?? 0u32) == 2u32
+            let a_ti: [u64; 7] = [tbl, 2u64, 0u64, u1, 0u64, 0u64, out]
+            assert t_hr(t_com(mut st, tbl, 9u64, t_args(stk, a_ti))) == S_OK
+            assert (guest_rd_u32(u1) ?? 0u32) == 2u32 && t_rd_ansi_z(guest_rd_u64(out) ?? 0u64) == "TypeDef"
+            assert t_hr(t_com(mut st, tbl, 14u64, t_a3(tbl, 1u64, out))) == S_OK
+            let old_str_va = guest_rd_u64(out) ?? 0u64
+            assert t_rd_ansi_z(old_str_va) == "Demo.dll"
+            assert t_hr(t_com(mut st, tbl, 18u64, t_a3(tbl, 1u64, u1))) == S_OK
+            assert (guest_rd_u32(u1) ?? 0u32) == 10u32
+
+            // QI to IMetaDataAssemblyImport (view 2).
+            t_wr_guid(g2, IID_IMETADATA_ASSEMBLY_IMPORT)
+            assert t_hr(t_com(mut st, imp, 0u64, t_a3(imp, g2, out))) == S_OK
+            let aimp = guest_rd_u64(out) ?? 0u64
+            assert aimp == imp + 16u64
+            assert t_hr(t_com(mut st, aimp, 12u64, t_a2(aimp, u1))) == S_OK
+            assert (guest_rd_u32(u1) ?? 0u32) == 0x2000_0001u32
+            let meta = mem + 0xB00u64
+            let a_ap: [u64; 10] = [aimp, 0x2000_0001u64, out, u1, u2, buf, 64u64, pc, meta, u3]
+            assert t_hr(t_com(mut st, aimp, 3u64, t_args(stk, a_ap))) == S_OK
+            assert t_rd_wide_z(buf) == "DemoAsm" && (guest_rd_u32(u1) ?? 0u32) == 16u32
+            assert (guest_rd_u16(meta) ?? 0u16) == 1u16 && (guest_rd_u16(meta + 6u64) ?? 0u16) == 4u16
+            let a_arp: [u64; 11] = [aimp, 0x2300_0001u64, out, u1, buf, 64u64, pc, meta, 0u64, 0u64, u3]
+            assert t_hr(t_com(mut st, aimp, 4u64, t_args(stk, a_arp))) == S_OK
+            assert t_rd_wide_z(buf) == "mscorlib"
+            let a_file: [u64; 8] = [aimp, 0x2600_0001u64, buf, 64u64, pc, 0u64, u1, u2]
+            assert t_hr(t_com(mut st, aimp, 5u64, t_args(stk, a_file))) == S_OK
+            assert t_rd_wide_z(buf) == "sub.netmodule" && (guest_rd_u32(u1) ?? 0u32) == 2u32
+            t_wr_wide_z(p_va, "Demo.Fwd")
+            assert t_hr(t_com(mut st, aimp, 13u64, t_a4(aimp, p_va, 0u64, u1))) == S_OK
+            assert (guest_rd_u32(u1) ?? 0u32) == 0x2700_0001u32
+            let a_exp: [u64; 8] = [aimp, 0x2700_0001u64, buf, 64u64, pc, u1, u2, u3]
+            assert t_hr(t_com(mut st, aimp, 6u64, t_args(stk, a_exp))) == S_OK
+            assert t_rd_wide_z(buf) == "Demo.Fwd" && (guest_rd_u32(u1) ?? 0u32) == 0x2600_0001u32
+            t_wr_wide_z(p_va, "res.bin")
+            assert t_hr(t_com(mut st, aimp, 14u64, t_a3(aimp, p_va, u1))) == S_OK
+            assert (guest_rd_u32(u1) ?? 0u32) == 0x2800_0001u32
+            let a_res: [u64; 8] = [aimp, 0x2800_0001u64, buf, 64u64, pc, u1, u2, u3]
+            assert t_hr(t_com(mut st, aimp, 7u64, t_args(stk, a_res))) == S_OK
+            assert (guest_rd_u32(u2) ?? 0u32) == 16u32
+
+            // FindAssembliesByName: CO_E_NOTINITIALIZED, bad private path, then ECMA-key match.
+            let base_va = mem + 0xC00u64
+            let priv_va = mem + 0xD00u64
+            let q_va = mem + 0xE00u64
+            let found_arr = mem + 0xF00u64
+            t_wr_wide_z(base_va, r"C:\app")
+            t_wr_wide_z(priv_va, r"..\escape")
+            t_wr_wide_z(q_va, "DemoAsm, Version=1.2.3.4, Culture=neutral, PublicKeyToken=b77a5c561934e089, processorArchitecture=AMD64")
+            let a_badp: [u64; 7] = [aimp, base_va, priv_va, q_va, found_arr, 4u64, pc]
+            assert t_hr(t_com(mut st, aimp, 16u64, t_args(stk, a_badp))) == E_INVALIDARG
+            t_wr_wide_z(priv_va, "sub")
+            assert t_hr(t_com(mut st, aimp, 16u64, t_args(stk, a_badp))) == CO_E_NOTINITIALIZED
+            let _ = guest_wr_u32(cfg + M_MSCOREE_STARTED, 1u32)
+            assert t_hr(t_com(mut st, aimp, 16u64, t_args(stk, a_badp))) == S_OK
+            let nfound = guest_rd_u32(pc) ?? 0u32
+            assert nfound >= 1u32
+            for fi in 0u64..nfound.to_u64() {
+                let fp = guest_rd_u64(found_arr + fi * 8u64) ?? 0u64
+                assert t_com(mut st, fp, 2u64, t_a1(fp)) == 0u64
+            }
+
+            // Reopen retains old #Strings pointer and swaps assembly name to ReopenedAsm.
+            assert rometadata_reopen_scope_with_host(mut st, imp, bsjb_va, bsjb2.len().to_u32(), 0u32) == S_OK
+            assert t_rd_ansi_z(old_str_va) == "Demo.dll"
+            assert t_hr(t_com(mut st, aimp, 3u64, t_args(stk, a_ap))) == S_OK
+            assert t_rd_wide_z(buf) == "ReopenedAsm"
+
+            assert t_com(mut st, aimp, 2u64, t_a1(aimp)) == 2u64
+            assert t_com(mut st, tbl, 2u64, t_a1(tbl)) == 1u64
+            assert t_com(mut st, imp, 2u64, t_a1(imp)) == 0u64
+            assert t_com(mut st, disp, 2u64, t_a1(disp)) == 0u64
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. coreclr.dll and hostfxr.dll
+// ---------------------------------------------------------------------------
+
+test "coreclr and hostfxr lifecycle delegates and cache" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let cfg = mem
+        let stk = mem + 0xC000u64
+        let .Ok(st) = try new() else { assert false; return }
+        provide { MockHost(cfg) } {
+            // CoreCLR
+            assert translate_coreclr_property_value("TRUSTED_PLATFORM_ASSEMBLIES", r"C:\app\a.dll;C:\app\b.dll")
+                == "/vfs/app/a.dll:/vfs/app/b.dll"
+            assert translate_coreclr_property_value("APP_CONTEXT_BASE_DIRECTORY", r"C:\app") == "/vfs/app"
+            assert translate_coreclr_property_value("OTHER", "raw") == "raw"
+
+            let s_dom = mem + 0x200u64; t_wr_ansi_z(s_dom, "MyDom")
+            let s_k = mem + 0x220u64; t_wr_ansi_z(s_k, "K")
+            let s_v = mem + 0x230u64; t_wr_ansi_z(s_v, "V")
+            let ks = mem + 0x240u64; let _ = guest_wr_u64(ks, s_k)
+            let vs = mem + 0x250u64; let _ = guest_wr_u64(vs, s_v)
+            let hh = mem + 0x260u64; let did = mem + 0x268u64
+            let ai: [u64; 7] = [s_dom, s_dom, 1u64, ks, vs, hh, did]
+            assert t_hr(t_call(mut st, "coreclr.dll", "coreclr_initialize", t_args(stk, ai))) == S_OK
+            let h = guest_rd_u64(hh) ?? 0u64
+            assert h == 0x00C1_0001u64 && (guest_rd_u32(did) ?? 0u32) == 7u32
+
+            let s_asm = mem + 0x280u64; t_wr_ansi_z(s_asm, "a.dll")
+            let s_A = mem + 0x290u64; t_wr_ansi_z(s_A, "A")
+            let s_T = mem + 0x2A0u64; t_wr_ansi_z(s_T, "T")
+            let s_M = mem + 0x2B0u64; t_wr_ansi_z(s_M, "M")
+            let ae: [u64; 6] = [h, 7u64, 1u64, ks, s_asm, did]
+            assert t_hr(t_call(mut st, "coreclr.dll", "coreclr_execute_assembly", t_args(stk, ae))) == S_OK
+            assert (guest_rd_u32(did) ?? 0u32) == 42u32
+            let ad: [u64; 6] = [h, 7u64, s_A, s_T, s_M, hh]
+            assert t_hr(t_call(mut st, "coreclr.dll", "coreclr_create_delegate", t_args(stk, ad))) == S_OK
+            assert (guest_rd_u64(hh) ?? 0u64) == 0x00DE_0001u64
+            assert t_hr(t_call(mut st, "coreclr.dll", "coreclr_shutdown_2", t_a3(h, 7u64, did))) == S_OK
+            assert t_hr((guest_rd_u32(did) ?? 0u32).to_u64()) == -3i32
+            assert t_hr(t_call(mut st, "coreclr.dll", "coreclr_shutdown", t_a2(h, 7u64))) == S_OK
+            assert t_call(mut st, "coreclr.dll", "coreclr_set_error_writer", t_a1(0x1111u64)) == 0u64
+            assert coreclr_error_writer(st) == 0x1111u64
+            assert t_call(mut st, "coreclr.dll", "coreclr_set_error_writer", t_a1(0x2222u64)) == 0x1111u64
+            assert t_hr(t_call(mut st, "coreclr.dll", "GetCLRRuntimeHost", t_a2(0u64, hh))) == S_OK
+            assert (guest_rd_u64(hh) ?? 0u64) == 0x0000_0000_7777_0001u64
+            assert execute_managed_entry_with_host(r"C:\app.exe") == 0i32
+            assert execute_managed_method_with_host(ManagedMethodCall {
+                win_asm_path: r"C:\a.dll", type_name: "T", method_name: "M", argument: "hi"
+            }) == .Ok(123u32)
+
+            // hostfxr
+            let w_cfg = mem + 0x400u64; t_wr_wide_z(w_cfg, "app.runtimeconfig.json")
+            let ctx_va = mem + 0x480u64
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_initialize_for_runtime_config", t_a3(w_cfg, 0u64, ctx_va))) == S_OK
+            let hctx = guest_rd_u64(ctx_va) ?? 0u64
+            assert hctx == 0x00F2_0001u64
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_run_app", t_a1(hctx))) == 11i32
+
+            // All 4 synthetic delegate adapters (5..=8) + invalid type + Direct mode.
+            let del_va = mem + 0x490u64
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_delegate", t_a3(hctx, 99u64, del_va))) == HOSTFXR_INVALID_ARG
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_delegate", t_a3(hctx, 5u64, del_va))) == S_OK
+            let d5 = guest_rd_u64(del_va) ?? 0u64
+            let w_plug = mem + 0x500u64; t_wr_wide_z(w_plug, "plug.dll")
+            let w_del = mem + 0x540u64; t_wr_wide_z(w_del, "Del")
+            let fp_out = mem + 0x580u64
+            let a5: [u64; 6] = [w_plug, w_plug, w_plug, std.u64.MAX, 0u64, fp_out]
+            assert t_hr(dispatch_va_with_host(mut st, d5, t_args(stk, a5)) ?? 0u64) == S_OK
+            assert (guest_rd_u64(fp_out) ?? 0u64) == 0x00D5_0005u64 && (guest_rd_u32(cfg + M_FXR_UNMANAGED) ?? 0u32) == 1u32
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_delegate", t_a3(hctx, 6u64, del_va))) == S_OK
+            let d6 = guest_rd_u64(del_va) ?? 0u64
+            let a6: [u64; 6] = [w_plug, w_plug, w_del, 0u64, 0u64, fp_out]
+            assert t_hr(dispatch_va_with_host(mut st, d6, t_args(stk, a6)) ?? 0u64) == S_OK
+            assert (guest_rd_u64(fp_out) ?? 0u64) == 0x00D6_0006u64
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_delegate", t_a3(hctx, 7u64, del_va))) == S_OK
+            assert t_hr(dispatch_va_with_host(mut st, guest_rd_u64(del_va) ?? 0u64, t_a3(w_plug, 0u64, 0u64)) ?? 0u64) == S_OK
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_delegate", t_a3(hctx, 8u64, del_va))) == S_OK
+            let a8: [u64; 6] = [w_plug, 4u64, w_del, 2u64, 0u64, 0u64]
+            assert t_hr(dispatch_va_with_host(mut st, guest_rd_u64(del_va) ?? 0u64, t_args(stk, a8)) ?? 0u64) == S_OK
+            assert (guest_rd_u32(cfg + M_FXR_ASM_LEN) ?? 0u32) == 402u32
+            let _ = guest_wr_u32(cfg + M_FXR_DEL_MODE, 1u32)
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_delegate", t_a3(hctx, 5u64, del_va))) == S_OK
+            assert (guest_rd_u64(del_va) ?? 0u64) == 0x00CA_FE00u64
+
+            // Property get/set/list + cache cleanup on close.
+            let w_p = mem + 0x5A0u64; t_wr_wide_z(w_p, "P")
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_property_value", t_a3(hctx, w_p, fp_out))) == S_OK
+            assert t_rd_wide_z(guest_rd_u64(fp_out) ?? 0u64) == "v1"
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_set_runtime_property_value", t_a3(hctx, w_p, w_p))) == S_OK
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_property_value", t_a3(hctx, w_p, fp_out))) == S_OK
+            assert t_rd_wide_z(guest_rd_u64(fp_out) ?? 0u64) == "v2"
+            let cnt_va = mem + 0x5C0u64; let _ = guest_wr_u64(cnt_va, 0u64)
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_properties", t_a4(hctx, cnt_va, 0u64, 0u64))) == HOSTFXR_BUFFER_TOO_SMALL
+            assert (guest_rd_u64(cnt_va) ?? 0u64) == 2u64
+            let karr = mem + 0x600u64; let varr = mem + 0x620u64
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_get_runtime_properties", t_a4(hctx, cnt_va, karr, varr))) == S_OK
+            assert t_rd_wide_z(guest_rd_u64(karr) ?? 0u64) == "K1"
+            assert hostfxr_cached_context_count(st) == 1u64
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_close", t_a1(hctx))) == S_OK
+            assert hostfxr_cached_context_count(st) == 0u64 && (guest_rd_u64(cfg + M_FXR_CLOSED) ?? 0u64) == hctx
+
+            // main / main_startupinfo fallback & native.
+            let w_app = mem + 0x660u64; t_wr_wide_z(w_app, r"C:\app.exe")
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_main", t_a2(0u64, 0u64))) == 11i32
+            let ams: [u64; 5] = [0u64, 0u64, 0u64, 0u64, w_app]
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_main_startupinfo", t_args(stk, ams))) == 0i32
+            let _ = guest_wr_u32(cfg + M_FXR_NATIVE_MAIN, 1u32)
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_main", t_a2(0u64, 0u64))) == 77i32
+            assert t_hr(t_call(mut st, "hostfxr.dll", "hostfxr_main_startupinfo", t_args(stk, ams))) == 88i32
+            assert t_call(mut st, "hostfxr.dll", "hostfxr_set_error_writer", t_a1(0x3333u64)) == 0u64
+            assert hostfxr_error_writer(st) == 0x3333u64
+
+            st.destroy_with_host()
+            assert (guest_rd_u64(cfg + M_CLR_ERR_CB) ?? 1u64) == 0u64
+            assert (guest_rd_u64(cfg + M_FXR_ERR_CB) ?? 1u64) == 0u64
+        }
+        t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. mono_2_0_bdwgc.dll, wminet_utils.dll (incl. XMM3), and fusion.dll mock
+// ---------------------------------------------------------------------------
+
+test "mono wminet_utils xmm3 and fusion mock" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let cfg = mem
+        let stk = mem + 0xC000u64
+        let .Ok(st) = try new() else { assert false; return }
+        provide { MockHost(cfg) } {
+            let s = mem + 0x200u64; t_wr_ansi_z(s, "hello")
+            let st_va = mem + 0x240u64
+            let it_va = mem + 0x250u64
+
+            // Mono representative sweep + Owned/Ptr mono_free + all 9 builtin classes.
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_jit_init", t_a1(s)) == 0x1001u64
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_jit_init_version", t_a2(s, 0u64)) == 0x1002u64
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_domain_set", t_a2(0x1001u64, 1u64)) == 1u64
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_assembly_open", t_a2(s, st_va)) == 0x3002u64
+            let a_img: [u64; 5] = [s, 4u64, 1u64, st_va, 1u64]
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_image_open_from_data_full", t_args(stk, a_img)) == 0x3003u64
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_assembly_load_from_full", t_a4(0x3003u64, s, st_va, 0u64)) == 0x3004u64
+            let _ = guest_wr_u64(it_va, 0u64)
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_class_get_methods", t_a2(0x5001u64, it_va)) == 0x6100u64
+            assert (guest_rd_u64(it_va) ?? 0u64) == 1u64
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_runtime_invoke", t_a4(1u64, 2u64, 0u64, it_va)) == 0x7001u64
+            assert (guest_rd_u64(it_va) ?? 0u64) == 0x7002u64
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_string_new_len", t_a3(1u64, s, 3u64)) == 0x8003u64
+            let w_hi = mem + 0x280u64; t_wr_wide_z(w_hi, "Hi")
+            assert t_call(mut st, "mono_2_0_bdwgc.dll", "mono_string_new_utf16", t_a3(1u64, w_hi, 2u64)) == 0x8102u64
+            let owned_p = t_call(mut st, "mono_2_0_bdwgc.dll", "mono_string_to_utf8", t_a1(1u64))
+            assert t_rd_ansi_z(owned_p) == "hello-owned"
+            let _ = t_call(mut st, "mono_2_0_bdwgc.dll", "mono_free", t_a1(owned_p))
+            assert (guest_rd_u32(cfg + M_MONO_FREE_CNT) ?? 9u32) == 0u32
+            let host_p = t_call(mut st, "mono_2_0_bdwgc.dll", "mono_string_to_utf8", t_a1(2u64))
+            assert host_p == 0x8888u64
+            let _ = t_call(mut st, "mono_2_0_bdwgc.dll", "mono_free", t_a1(host_p))
+            assert (guest_rd_u32(cfg + M_MONO_FREE_CNT) ?? 0u32) == 1u32
+            assert (guest_rd_u64(cfg + M_MONO_FREE_LAST) ?? 0u64) == 0x8888u64
+            let _ = t_call(mut st, "mono_2_0_bdwgc.dll", "mono_unity_set_vprintf_func", t_a1(0x4444u64))
+            assert mono_unity_vprintf_func(st) == 0x4444u64
+            let bnames: [str; 9] = [
+                "mono_get_object_class", "mono_get_int32_class", "mono_get_uint32_class",
+                "mono_get_int64_class", "mono_get_byte_class", "mono_get_boolean_class",
+                "mono_get_single_class", "mono_get_double_class", "mono_get_string_class",
+            ]
+            for bi in 0u64..9u64 {
+                assert t_call(mut st, "mono_2_0_bdwgc.dll", bnames[bi], t_a0()) == 0xC000u64 + bi
+            }
+
+            // wminet_utils: ConnectServerWmi, ExecQueryWmi (11 args), WriteSingle/WriteDouble (XMM3).
+            let out = mem + 0x300u64
+            let a_conn: [u64; 10] = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, out, 0u64, 0u64]
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "ConnectServerWmi", t_args(stk, a_conn))) == S_OK
+            assert (guest_rd_u64(out) ?? 0u64) == 0x0000_0000_7777_0010u64
+            assert (guest_rd_u32(cfg + M_WMI_LOC_REL) ?? 0u32) == 1u32
+            assert (guest_rd_u32(cfg + M_COM_LAST_SLOT) ?? 0u32) == 3u32
+            assert (guest_rd_u64(cfg + M_COM_LAST_A4) ?? 0u64) == 5u64
+            let a_eq: [u64; 11] = [10u64, 20u64, 30u64, 40u64, out, 0u64, 0u64, 0x0000_0000_7777_0099u64, 0u64, 0u64, 0u64]
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "ExecQueryWmi", t_args(stk, a_eq))) == S_OK
+            assert (guest_rd_u32(cfg + M_COM_LAST_SLOT) ?? 0u32) == 20u32
+            assert (guest_rd_u64(cfg + M_COM_LAST_OBJ) ?? 0u64) == 0x0000_0000_7777_0099u64
+
+            // WriteSingle via dispatch_context_with_host (1.5f32 = 0x3FC0_0000).
+            let ws_va = export_va_by_id(export_id_by_dll_name("wminet_utils.dll", "WriteSingle") ?? 0u32) ?? 0u64
+            let ctx = win32_abi_core.Context.zeroed()
+            ctx.gpr[win32_abi_core.RDX] = 0x0000_0000_7777_0055u64
+            ctx.gpr[win32_abi_core.R8] = 9u64
+            ctx.set_xmm(3u64, win32_abi_core.M128A { low: 0x3FC0_0000u64, high: 0u64 })
+            assert dispatch_context_with_host(mut st, ws_va, mut ctx)
+            assert t_hr(ctx.gpr[win32_abi_core.RAX]) == S_OK
+            assert (guest_rd_u32(cfg + M_COM_LAST_SLOT) ?? 0u32) == 28u32
+            assert (guest_rd_u32(cfg + M_WMI_F32_BITS) ?? 0u32) == 0x3FC0_0000u32
+
+            // WriteDouble via dispatch_frame_with_host (3.25f64 = 0x400A_0000_0000_0000).
+            let wd_va = export_va_by_id(export_id_by_dll_name("wminet_utils.dll", "WriteDouble") ?? 0u32) ?? 0u64
+            let frame = port_guest_mem.CallFrame.zero()
+            frame.gpr[1] = 0x0000_0000_7777_0055u64
+            frame.gpr[2] = 12u64
+            frame.xmm[6] = 0x400A_0000_0000_0000u64
+            assert dispatch_frame_with_host(mut st, wd_va, stk, mut frame)
+            assert t_hr(frame.gpr[0]) == S_OK
+            assert (guest_rd_u64(cfg + M_WMI_F64_BITS) ?? 0u64) == 0x400A_0000_0000_0000u64
+
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "GetCurrentApartmentType", t_a3(0u64, 0u64, out))) == S_OK
+            assert (guest_rd_u32(out) ?? 0u32) == 1u32
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "GetCurrentApartmentType", t_a3(0u64, 0x0000_0000_7777_0020u64, out))) == S_OK
+            assert (guest_rd_u32(out) ?? 0u32) == 3u32
+            assert t_call(mut st, "wminet_utils.dll", "GetErrorInfo", t_a0()) == 0x0000_0000_7777_0002u64
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "GetDemultiplexedStub", t_a3(0x5555u64, 0u64, out))) == S_OK
+            assert (guest_rd_u64(out) ?? 0u64) == 0x5555u64 && (guest_rd_u32(cfg + M_WMI_ADDREF_CNT) ?? 0u32) == 1u32
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "UFunc", t_a0())) == E_NOTIMPL
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "BlessIWbemServices", t_a0())) == S_OK
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "VerifyClientKey", t_a0())) == S_OK
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "ResetSecurity", t_a0())) == S_OK
+            assert t_hr(t_call(mut st, "wminet_utils.dll", "SetSecurity", t_a2(st_va, out))) == S_OK
+            assert (guest_rd_u32(st_va) ?? 1u32) == 0u32 && (guest_rd_u64(out) ?? 1u64) == 0u64
+
+            // fusion.dll mock: Install / Query / Uninstall / Enum sorted GAC / GetAssemblyIdentityFromFile / ClearDownloadCache.
+            assert t_hr(t_call(mut st, "fusion.dll", "ClearDownloadCache", t_a0())) == S_OK
+            assert t_hr(t_call(mut st, "fusion.dll", "NukeDownloadedCache", t_a0())) == S_OK
+            assert (guest_rd_u32(cfg + M_CLEAR_DIR_CNT) ?? 0u32) == 2u32
+
+            assert t_hr(t_call(mut st, "fusion.dll", "CreateAssemblyCache", t_a2(out, 0u64))) == S_OK
+            let cache = guest_rd_u64(out) ?? 0u64
+            let w_pkg = mem + 0x400u64; t_wr_wide_z(w_pkg, r"C:\pkg\Sample.dll")
+            assert t_hr(t_com(mut st, cache, 7u64, t_a3(cache, 0u64, w_pkg))) == S_OK
+            let w_samp = mem + 0x460u64; t_wr_wide_z(w_samp, "Sample")
+            let info = mem + 0x500u64
+            let pbuf = mem + 0x600u64
+            let _ = guest_wr_u32(info, 32u32)
+            let _ = guest_wr_u64(info + 16u64, pbuf)
+            let _ = guest_wr_u32(info + 24u64, 64u32)
+            assert t_hr(t_com(mut st, cache, 4u64, t_a4(cache, 0u64, w_samp, info))) == S_OK
+            assert (guest_rd_u32(info + 4u64) ?? 0u32) == ASSEMBLYINFO_FLAG_INSTALLED
+            assert (guest_rd_u64(info + 8u64) ?? 0u64) == 3u64
+            assert t_rd_wide_z(pbuf) == r"C:\pkg\Sample.dll"
+
+            // Sorted GAC enum: Alpha, DemoAsm (v4.0_), Sample, Zeta.
+            assert t_hr(t_call(mut st, "fusion.dll", "CreateAssemblyEnum", t_a4(out, 0u64, 0u64, ASM_CACHE_GAC.to_u64()))) == S_OK
+            let en = guest_rd_u64(out) ?? 0u64
+            let n_va = mem + 0x700u64
+            let want_names: [str; 4] = ["Alpha", "DemoAsm", "Sample", "Zeta"]
+            for wi in 0u64..4u64 {
+                assert t_hr(t_com(mut st, en, 3u64, t_a4(en, 0u64, n_va, 0u64))) == S_OK
+                let nm_obj = guest_rd_u64(n_va) ?? 0u64
+                let _ = guest_wr_u32(st_va, 64u32)
+                assert t_hr(t_com(mut st, nm_obj, 8u64, t_a3(nm_obj, st_va, pbuf))) == S_OK
+                assert t_rd_wide_z(pbuf) == want_names[wi]
+                assert t_com(mut st, nm_obj, 2u64, t_a1(nm_obj)) == 0u64
+            }
+            assert t_hr(t_com(mut st, en, 3u64, t_a4(en, 0u64, n_va, 0u64))) == S_FALSE
+            assert t_hr(t_com(mut st, en, 4u64, t_a1(en))) == S_OK
+            assert t_hr(t_com(mut st, en, 3u64, t_a4(en, 0u64, n_va, 0u64))) == S_OK
+            assert t_com(mut st, guest_rd_u64(n_va) ?? 0u64, 2u64, t_a1(guest_rd_u64(n_va) ?? 0u64)) == 0u64
+            assert t_com(mut st, en, 2u64, t_a1(en)) == 0u64
+
+            // Uninstall Sample.
+            let a_un: [u64; 5] = [cache, 0u64, w_samp, 0u64, st_va]
+            assert t_hr(t_com(mut st, cache, 3u64, t_args(stk, a_un))) == S_OK
+            assert (guest_rd_u32(st_va) ?? 0u32) == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED
+            assert t_hr(t_com(mut st, cache, 3u64, t_args(stk, a_un))) == S_FALSE
+            assert (guest_rd_u32(st_va) ?? 0u32) == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_ALREADY_UNINSTALLED
+            assert t_com(mut st, cache, 2u64, t_a1(cache)) == 0u64
+
+            // GetAssemblyIdentityFromFile.
+            let g_va = mem + 0x740u64; t_wr_guid(g_va, IID_IASSEMBLY_NAME)
+            assert t_hr(t_call(mut st, "fusion.dll", "GetAssemblyIdentityFromFile", t_a3(w_pkg, g_va, n_va))) == S_OK
+            let id_obj = guest_rd_u64(n_va) ?? 0u64
+            let _ = guest_wr_u32(st_va, 64u32)
+            assert t_hr(t_com(mut st, id_obj, 8u64, t_a3(id_obj, st_va, pbuf))) == S_OK
+            assert t_rd_wide_z(pbuf) == "Sample"
+            assert t_com(mut st, id_obj, 2u64, t_a1(id_obj)) == 0u64
+        }
+        st.destroy()
+        t_free(mem)
+    }
+}

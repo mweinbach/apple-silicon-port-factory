@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/wminet_utils.rs (Wine 11.23 / 12.0-rc2
+// dlls/wminet_utils/).
+// Copyright 2026 Esme Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `wminet_utils.dll`: .NET `System.Management` native interop bridge (`65`
+/// exports) forwarding WMI calls onto `IWbemLocator`, `IWbemServices`,
+/// `IEnumWbemClassObject`, `IWbemClassObject`, `IWbemObjectAccess`,
+/// `IWbemQualifierSet`, and `IComThreadingInfo` via `DotnetAuxHost`.
+///
+/// `WriteSingle` and `WriteDouble` read their 4th argument from `XMM3` (low 32
+/// bits for `f32`, full 64 bits for `f64`), stage the little-endian bytes in a
+/// temporary `st.heap` allocation, and forward to `IWbemObjectAccess::WritePropertyValue`
+/// (slot 28).
+namespace win32_t3_dotnet_aux
+
+priv fn wmi_call_slot(obj_va: u64, slot: u32, args: [u64]) -> i32 needs { DotnetAuxHost } {
+    if obj_va == 0u64 { return E_POINTER }
+    match DotnetAuxHost.call_com_slot(obj_va, slot, args) {
+        .Some(r) => low_u32(r).cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn api_wmi_connect_server(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let pp_ns = a.arg(7u64)
+    if pp_ns == 0u64 { return E_POINTER }
+    guest_wr_null(pp_ns)
+    let loc = match DotnetAuxHost.create_wbem_locator() {
+        .Ok(p) => p
+        .Err(hr) => return hr
+        .Unavailable => return CLASS_E_CLASSNOTAVAILABLE
+    }
+    if loc == 0u64 { return E_FAIL }
+    let call_args: [u64; 8] = [
+        a.rcx
+        a.rdx
+        a.r8
+        a.r9
+        a.u32(4u64).to_u64()
+        a.arg(5u64)
+        a.arg(6u64)
+        pp_ns
+    ]
+    let res = match DotnetAuxHost.call_com_slot(loc, 3u32, call_args) {
+        .Some(r) => low_u32(r).cast_signed()
+        .None => E_FAIL
+    }
+    let empty: [u64; 0] = []
+    let _ = DotnetAuxHost.call_com_slot(loc, 2u32, empty)
+    res
+}
+
+priv fn api_wmi_clone_enum(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let pp_enum = a.rcx
+    if pp_enum == 0u64 { return E_POINTER }
+    guest_wr_null(pp_enum)
+    let args: [u64; 1] = [pp_enum]
+    wmi_call_slot(a.r9, 6u32, args)
+}
+
+priv fn api_wmi_enum_4(a: Win64Args, slot: u32) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let pp_enum = a.r9
+    if pp_enum == 0u64 { return E_POINTER }
+    guest_wr_null(pp_enum)
+    let cur_ns = a.arg(6u64)
+    let args: [u64; 4] = [a.rcx, a.u32(1u64).to_u64(), a.r8, pp_enum]
+    wmi_call_slot(cur_ns, slot, args)
+}
+
+priv fn api_wmi_exec_query(a: Win64Args, slot: u32) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let pp_enum = a.arg(4u64)
+    if pp_enum == 0u64 { return E_POINTER }
+    guest_wr_null(pp_enum)
+    let cur_ns = a.arg(7u64)
+    let args: [u64; 5] = [a.rcx, a.rdx, a.u32(2u64).to_u64(), a.r9, pp_enum]
+    wmi_call_slot(cur_ns, slot, args)
+}
+
+priv fn api_wmi_put_svc(a: Win64Args, slot: u32) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let cur_ns = a.arg(6u64)
+    let args: [u64; 4] = [a.rcx, a.u32(1u64).to_u64(), a.r8, a.r9]
+    wmi_call_slot(cur_ns, slot, args)
+}
+
+priv fn api_wmi_write_single(
+    mut st: DotnetAuxState,
+    ptr: u64,
+    handle: u32,
+    xmm3_bits: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ptr == 0u64 { return E_POINTER }
+    let .Ok(scratch) = (try st.heap.alloc(0u32, 4u64)) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u32(scratch, low_u32(xmm3_bits))
+    let args: [u64; 3] = [handle.to_u64(), 4u64, scratch]
+    let hr = wmi_call_slot(ptr, 28u32, args)
+    let _ = (try st.heap.free(scratch)).is_ok()
+    hr
+}
+
+priv fn api_wmi_write_double(
+    mut st: DotnetAuxState,
+    ptr: u64,
+    handle: u32,
+    xmm3_bits: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if ptr == 0u64 { return E_POINTER }
+    let .Ok(scratch) = (try st.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(scratch, xmm3_bits)
+    let args: [u64; 3] = [handle.to_u64(), 8u64, scratch]
+    let hr = wmi_call_slot(ptr, 28u32, args)
+    let _ = (try st.heap.free(scratch)).is_ok()
+    hr
+}
+
+priv fn api_wmi_get_current_apartment_type(
+    ptr: u64,
+    apt_type_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if apt_type_va == 0u64 { return E_POINTER }
+    if ptr != 0u64 {
+        let args: [u64; 3] = [apt_type_va, 0u64, 0u64]
+        return wmi_call_slot(ptr, 3u32, args)
+    }
+    // APTTYPE_MTA = 1
+    let _ = guest_wr_i32(apt_type_va, 1i32)
+    S_OK
+}
+
+priv fn api_wmi_get_error_info() -> u64 needs { DotnetAuxHost } {
+    match DotnetAuxHost.oleaut_get_error_info(0u32) {
+        .Ok(p) => p
+        .Err(_) | .Unavailable => 0u64
+    }
+}
+
+priv fn api_wmi_set_security(need_reset_va: u64, p_handle_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if need_reset_va != 0u64 { let _ = guest_wr_i32(need_reset_va, WIN32_FALSE) }
+    guest_wr_null(p_handle_va)
+    S_OK
+}
+
+priv fn api_wmi_get_demultiplexed_stub(
+    obj: u64,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    guest_wr_null(pp_out)
+    if pp_out == 0u64 { return E_POINTER }
+    if obj == 0u64 { return E_INVALIDARG }
+    let empty: [u64; 0] = []
+    let _ = DotnetAuxHost.call_com_slot(obj, 1u32, empty)
+    let _ = guest_wr_u64(pp_out, obj)
+    S_OK
+}
+
+/// Dispatch `wminet_utils.dll` local offset `0..65` (`66` match arms).
+priv fn dispatch_wminet_utils(
+    mut st: DotnetAuxState,
+    off: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let empty: [u64; 0] = []
+    let hr = match off {
+        0u32 => { // BeginEnumeration
+            let args: [u64; 1] = [a.u32(2u64).to_u64()]
+            wmi_call_slot(a.rdx, 8u32, args)
+        }
+        1u32 => { // BeginMethodEnumeration
+            let args: [u64; 1] = [a.u32(2u64).to_u64()]
+            wmi_call_slot(a.rdx, 22u32, args)
+        }
+        2u32 => S_OK // BlessIWbemServices
+        3u32 => S_OK // BlessIWbemServicesObject
+        4u32 => { // Clone
+            let args: [u64; 1] = [a.r8]
+            wmi_call_slot(a.rdx, 12u32, args)
+        }
+        5u32 => api_wmi_clone_enum(a) // CloneEnumWbemClassObject
+        6u32 => { // CompareTo
+            let args: [u64; 2] = [a.u32(2u64).to_u64(), a.r9]
+            wmi_call_slot(a.rdx, 16u32, args)
+        }
+        7u32 => api_wmi_connect_server(a) // ConnectServerWmi
+        8u32 => api_wmi_enum_4(a, 12u32) // CreateClassEnumWmi
+        9u32 => api_wmi_enum_4(a, 18u32) // CreateInstanceEnumWmi
+        10u32 => { // Delete
+            let args: [u64; 1] = [a.r8]
+            wmi_call_slot(a.rdx, 6u32, args)
+        }
+        11u32 => { // DeleteMethod
+            let args: [u64; 1] = [a.r8]
+            wmi_call_slot(a.rdx, 21u32, args)
+        }
+        12u32 => S_OK // DllCanUnloadNow
+        13u32 => { // DllGetClassObject
+            guest_wr_null(a.r8)
+            CLASS_E_CLASSNOTAVAILABLE
+        }
+        14u32 => S_OK // DllRegisterServer
+        15u32 => S_OK // DllUnregisterServer
+        16u32 => wmi_call_slot(a.rdx, 10u32, empty) // EndEnumeration
+        17u32 => wmi_call_slot(a.rdx, 24u32, empty) // EndMethodEnumeration
+        18u32 => api_wmi_exec_query(a, 22u32) // ExecNotificationQueryWmi
+        19u32 => api_wmi_exec_query(a, 20u32) // ExecQueryWmi
+        20u32 => { // Get
+            let args: [u64; 5] = [a.r8, a.u32(3u64).to_u64(), a.arg(4u64), a.arg(5u64), a.arg(6u64)]
+            wmi_call_slot(a.rdx, 4u32, args)
+        }
+        21u32 => api_wmi_get_current_apartment_type(a.rdx, a.r8) // GetCurrentApartmentType
+        22u32 => api_wmi_get_demultiplexed_stub(a.rcx, a.r8) // GetDemultiplexedStub
+        23u32 => return .Some(api_wmi_get_error_info()) // GetErrorInfo (returns IErrorInfo*)
+        24u32 => { // GetMethod
+            let args: [u64; 4] = [a.r8, a.u32(3u64).to_u64(), a.arg(4u64), a.arg(5u64)]
+            wmi_call_slot(a.rdx, 19u32, args)
+        }
+        25u32 => { // GetMethodOrigin
+            let args: [u64; 2] = [a.r8, a.r9]
+            wmi_call_slot(a.rdx, 26u32, args)
+        }
+        26u32 => { // GetMethodQualifierSet
+            let args: [u64; 2] = [a.r8, a.r9]
+            wmi_call_slot(a.rdx, 25u32, args)
+        }
+        27u32 => { // GetNames
+            let args: [u64; 4] = [a.r8, a.u32(3u64).to_u64(), a.arg(4u64), a.arg(5u64)]
+            wmi_call_slot(a.rdx, 7u32, args)
+        }
+        28u32 => { // GetObjectText
+            let args: [u64; 2] = [a.u32(2u64).to_u64(), a.r9]
+            wmi_call_slot(a.rdx, 13u32, args)
+        }
+        29u32 => { // GetPropertyHandle
+            let args: [u64; 3] = [a.r8, a.r9, a.arg(4u64)]
+            wmi_call_slot(a.rdx, 27u32, args)
+        }
+        30u32 => { // GetPropertyInfoByHandle
+            let args: [u64; 3] = [a.u32(2u64).to_u64(), a.r9, a.arg(4u64)]
+            wmi_call_slot(a.rdx, 34u32, args)
+        }
+        31u32 => { // GetPropertyOrigin
+            let args: [u64; 2] = [a.r8, a.r9]
+            wmi_call_slot(a.rdx, 17u32, args)
+        }
+        32u32 => { // GetPropertyQualifierSet
+            let args: [u64; 2] = [a.r8, a.r9]
+            wmi_call_slot(a.rdx, 11u32, args)
+        }
+        33u32 => { // GetQualifierSet
+            let args: [u64; 1] = [a.r8]
+            wmi_call_slot(a.rdx, 3u32, args)
+        }
+        34u32 => { // InheritsFrom
+            let args: [u64; 1] = [a.r8]
+            wmi_call_slot(a.rdx, 18u32, args)
+        }
+        35u32 => S_OK // Initialize
+        36u32 => { // Lock
+            let args: [u64; 1] = [a.u32(2u64).to_u64()]
+            wmi_call_slot(a.rdx, 35u32, args)
+        }
+        37u32 => { // Next
+            let args: [u64; 5] = [a.u32(2u64).to_u64(), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)]
+            wmi_call_slot(a.rdx, 9u32, args)
+        }
+        38u32 => { // NextMethod
+            let args: [u64; 4] = [a.u32(2u64).to_u64(), a.r9, a.arg(4u64), a.arg(5u64)]
+            wmi_call_slot(a.rdx, 23u32, args)
+        }
+        39u32 => { // Put
+            let args: [u64; 4] = [a.r8, a.u32(3u64).to_u64(), a.arg(4u64), a.u32(5u64).to_u64()]
+            wmi_call_slot(a.rdx, 5u32, args)
+        }
+        40u32 => api_wmi_put_svc(a, 8u32) // PutClassWmi
+        41u32 => api_wmi_put_svc(a, 14u32) // PutInstanceWmi
+        42u32 => { // PutMethod
+            let args: [u64; 4] = [a.r8, a.u32(3u64).to_u64(), a.arg(4u64), a.arg(5u64)]
+            wmi_call_slot(a.rdx, 20u32, args)
+        }
+        43u32 => { // QualifierSet_BeginEnumeration
+            let args: [u64; 1] = [a.u32(2u64).to_u64()]
+            wmi_call_slot(a.rdx, 7u32, args)
+        }
+        44u32 => { // QualifierSet_Delete
+            let args: [u64; 1] = [a.r8]
+            wmi_call_slot(a.rdx, 5u32, args)
+        }
+        45u32 => wmi_call_slot(a.rdx, 9u32, empty) // QualifierSet_EndEnumeration
+        46u32 => { // QualifierSet_Get
+            let args: [u64; 4] = [a.r8, a.u32(3u64).to_u64(), a.arg(4u64), a.arg(5u64)]
+            wmi_call_slot(a.rdx, 3u32, args)
+        }
+        47u32 => { // QualifierSet_GetNames
+            let args: [u64; 2] = [a.u32(2u64).to_u64(), a.r9]
+            wmi_call_slot(a.rdx, 6u32, args)
+        }
+        48u32 => { // QualifierSet_Next
+            let args: [u64; 4] = [a.u32(2u64).to_u64(), a.r9, a.arg(4u64), a.arg(5u64)]
+            wmi_call_slot(a.rdx, 8u32, args)
+        }
+        49u32 => { // QualifierSet_Put
+            let args: [u64; 3] = [a.r8, a.r9, a.u32(4u64).to_u64()]
+            wmi_call_slot(a.rdx, 4u32, args)
+        }
+        50u32 => { // ReadDWORD
+            let args: [u64; 2] = [a.u32(2u64).to_u64(), a.r9]
+            wmi_call_slot(a.rdx, 30u32, args)
+        }
+        51u32 => { // ReadPropertyValue
+            let args: [u64; 4] = [a.u32(2u64).to_u64(), a.u32(3u64).to_u64(), a.arg(4u64), a.arg(5u64)]
+            wmi_call_slot(a.rdx, 29u32, args)
+        }
+        52u32 => { // ReadQWORD
+            let args: [u64; 2] = [a.u32(2u64).to_u64(), a.r9]
+            wmi_call_slot(a.rdx, 32u32, args)
+        }
+        53u32 => S_OK // ResetSecurity
+        54u32 => api_wmi_set_security(a.rcx, a.rdx) // SetSecurity
+        55u32 => { // SpawnDerivedClass
+            let args: [u64; 2] = [a.u32(2u64).to_u64(), a.r9]
+            wmi_call_slot(a.rdx, 14u32, args)
+        }
+        56u32 => { // SpawnInstance
+            let args: [u64; 2] = [a.u32(2u64).to_u64(), a.r9]
+            wmi_call_slot(a.rdx, 15u32, args)
+        }
+        57u32 => E_NOTIMPL // UFunc
+        58u32 => { // Unlock
+            let args: [u64; 1] = [a.u32(2u64).to_u64()]
+            wmi_call_slot(a.rdx, 36u32, args)
+        }
+        59u32 => S_OK // VerifyClientKey
+        60u32 => { // WriteDWORD
+            let args: [u64; 2] = [a.u32(2u64).to_u64(), a.u32(3u64).to_u64()]
+            wmi_call_slot(a.rdx, 31u32, args)
+        }
+        61u32 => api_wmi_write_double(mut st, a.rdx, a.u32(2u64), a.xmm3) // WriteDouble (XMM3)
+        62u32 => { // WritePropertyValue
+            let args: [u64; 3] = [a.u32(2u64).to_u64(), a.u32(3u64).to_u64(), a.arg(4u64)]
+            wmi_call_slot(a.rdx, 28u32, args)
+        }
+        63u32 => { // WriteQWORD
+            let args: [u64; 2] = [a.u32(2u64).to_u64(), a.r9]
+            wmi_call_slot(a.rdx, 33u32, args)
+        }
+        64u32 => api_wmi_write_single(mut st, a.rdx, a.u32(2u64), a.xmm3) // WriteSingle (XMM3)
+        _ => return .None
+    }
+    .Some(i32_to_rax(hr))
+}

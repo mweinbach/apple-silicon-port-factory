@@ -1,0 +1,738 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{coreclr,
+// diasymreader,fusion,hostfxr,mono_2_0_bdwgc,pwrshplugin,rometadata,
+// wminet_utils}.rs.
+// Upstream Wine 12.0-rc2 dlls/{diasymreader,fusion,pwrshplugin,rometadata,
+// wminet_utils}/:
+// Copyright 2008 James Hawkins
+// Copyright (C) 2022 Esme Povirk
+// Copyright 2024 Zhiyi Zhang for CodeWeavers
+// Copyright 2025-2026 Vibhav Pant
+// Copyright 2026 Vibhav Pant for CodeWeavers
+// Copyright 2026 Esme Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Offline unit tests for `win32_t3_dotnet_aux` (slot `0xA0`): catalog parity
+/// (`190` `.FnPtr`, `0` `.DataPtr`, `0` `.Forward`, `0` fixed ordinals across
+/// 8 DLLs), `DllRegistry` registration/preservation/upgrade/alias/forwarder
+/// resolution, fail-closed `DotnetAuxHost.Unavailable` behavior, idempotent
+/// `.destroy()`, `diasymreader.dll`, `fusion.dll`, and `pwrshplugin.dll`.
+namespace win32_t3_dotnet_aux
+
+priv const TBUF_LEN: u64 = 131_072u64
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = win32_rt_base.utf8_to_utf16le_z(s)
+    let _ = guest_write_slice(va, raw.view_of())
+}
+
+priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    if !raw.is_empty() { let _ = guest_write_slice(va, raw.view_of()) }
+    let _ = guest_wr_u8(va + raw.len(), 0u8)
+}
+
+priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_wide_z_opt(va, 4096u64) ?? ""
+}
+
+priv fn t_rd_ansi_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    read_ansi_z_opt(va, 4096u64) ?? ""
+}
+
+priv fn t_wr_guid(va: u64, g: [u8; 16]) needs { port_guest_mem.GuestMemSys } {
+    assert write_guest_guid(va, g)
+}
+
+priv fn t_a0() -> Win64Args { Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a1(a0: u64) -> Win64Args { Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64) }
+priv fn t_a3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
+priv fn t_a4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
+
+priv fn t_args(stk: u64, xs: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    let a0 = if xs.len() > 0u64 { xs[0u64] } else { 0u64 }
+    let a1 = if xs.len() > 1u64 { xs[1u64] } else { 0u64 }
+    let a2 = if xs.len() > 2u64 { xs[2u64] } else { 0u64 }
+    let a3 = if xs.len() > 3u64 { xs[3u64] } else { 0u64 }
+    if xs.len() > 4u64 {
+        for i in 4u64..xs.len() {
+            let _ = guest_wr_u64(stk + (i - 4u64) * 8u64, xs[i])
+        }
+        Win64Args.from_regs(a0, a1, a2, a3, stk)
+    } else {
+        Win64Args.from_regs(a0, a1, a2, a3, 0u64)
+    }
+}
+
+priv fn t_hr(raw: u64) -> i32 {
+    (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+}
+
+priv fn t_call(
+    mut st: DotnetAuxState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let id = export_id_by_dll_name(dll, name) ?? 9999u32
+    assert id.to_u64() < EXPORT_COUNT
+    dispatch_by_id_with_host(mut st, id, a) ?? std.u64.MAX
+}
+
+priv fn t_call_unavail(
+    mut st: DotnetAuxState,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { DotnetAuxHost.Unavailable } {
+        t_call(mut st, dll, name, a)
+    }
+}
+
+priv fn t_com(
+    mut st: DotnetAuxState,
+    obj: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let vt = guest_rd_u64(obj) ?? 0u64
+    assert vt != 0u64
+    let fn_va = guest_rd_u64(vt + slot * 8u64) ?? 0u64
+    assert is_internal_va(fn_va)
+    let frame = Win64Args { rcx: obj, rdx: a.rdx, r8: a.r8, r9: a.r9, stack_args_va: a.stack_args_va, xmm3: a.xmm3 }
+    dispatch_va_with_host(mut st, fn_va, frame) ?? std.u64.MAX
+}
+
+priv fn t_com_unavail(
+    mut st: DotnetAuxState,
+    obj: u64,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { DotnetAuxHost.Unavailable } {
+        t_com(mut st, obj, slot, a)
+    }
+}
+
+priv fn t_assert_sorted(table: [str], dll: str, base_off: u64) {
+    for i in 0u64..table.len() {
+        let nm = table[i]
+        let id = (base_off + i).to_u32()
+        assert export_dll_by_id(id) == .Some(dll.clone())
+        assert export_name_by_id(id) == .Some(nm.clone())
+        assert export_id_by_dll_name(dll, nm) == .Some(id)
+        if i > 0u64 {
+            assert std.text.cmp(table[i - 1u64], nm) is .Less
+        }
+    }
+}
+
+priv const FUSION_FAILING_9: [str; 9] = [
+    "CopyPDBs"
+    "CreateApplicationContext"
+    "CreateHistoryReader"
+    "GetHistoryFileDirectory"
+    "InstallCustomAssembly"
+    "InstallCustomModule"
+    "LookupHistoryAssembly"
+    "PreBindAssembly"
+    "PreBindAssemblyEx"
+]
+
+priv const MSCORWKS_FUSION_FWD_9: [str; 9] = [
+    "ClearDownloadCache"
+    "CompareAssemblyIdentity"
+    "CreateAssemblyCache"
+    "CreateAssemblyEnum"
+    "CreateAssemblyNameObject"
+    "CreateInstallReferenceEnum"
+    "GetCachePath"
+    "InitializeFusion"
+    "NukeDownloadedCache"
+]
+
+// ---------------------------------------------------------------------------
+// 1. Catalog parity, registration, aliases, forwarders, and destroy
+// ---------------------------------------------------------------------------
+
+test "catalog parity registration aliases forwarders and destroy" {
+    assert abi_version() == 1u32
+    assert DISPATCH_BASE == 0xFFFF_4000_A000_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert EXPORT_COUNT == 190u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert ORDINAL_COUNT == 0u64
+    assert DISPATCH_END == 0xFFFF_4000_A000_0BE0u64
+    assert INTERNAL_BASE >= DISPATCH_END && INTERNAL_END <= COM_VTABLE_BASE
+    assert COM_VTABLE_END < DISPATCH_BAND_END
+    assert NEW_BUILTIN_DLL_NAMES.len() == 8u64
+
+    t_assert_sorted(CORECLR_EXPORT_NAMES, "coreclr.dll", CORECLR_OFFSET)
+    t_assert_sorted(DIASYMREADER_EXPORT_NAMES, "diasymreader.dll", DIASYMREADER_OFFSET)
+    t_assert_sorted(FUSION_EXPORT_NAMES, "fusion.dll", FUSION_OFFSET)
+    t_assert_sorted(HOSTFXR_EXPORT_NAMES, "hostfxr.dll", HOSTFXR_OFFSET)
+    t_assert_sorted(MONO_EXPORT_NAMES, "mono_2_0_bdwgc.dll", MONO_OFFSET)
+    t_assert_sorted(PWRSHPLUGIN_EXPORT_NAMES, "pwrshplugin.dll", PWRSHPLUGIN_OFFSET)
+    t_assert_sorted(ROMETADATA_EXPORT_NAMES, "rometadata.dll", ROMETADATA_OFFSET)
+    t_assert_sorted(WMINET_UTILS_EXPORT_NAMES, "wminet_utils.dll", WMINET_UTILS_OFFSET)
+
+    for i in 0u64..EXPORT_COUNT {
+        let id = i.to_u32()
+        assert ordinal_for_id(id).is_none()
+        let va = export_va_by_id(id) ?? 0u64
+        assert is_dispatch_va(va)
+        assert !is_internal_va(va)
+        assert export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(id)
+        assert export_entry_by_id(id).is_some()
+    }
+    assert export_name_by_id(190u32).is_none()
+    assert export_dll_by_id(190u32).is_none()
+    assert export_va_by_id(190u32).is_none()
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+    assert internal_slot_va(4u64).is_none()
+    assert vtable_slot_va(12u32, 0u32).is_none()
+    assert vtable_slot_va(0u32, 5u32).is_none()
+    assert decode_vtable_va(COM_VTABLE_BASE + 3u64).is_none()
+
+    // 4 duplicate COM export names across diasymreader.dll and wminet_utils.dll.
+    assert export_id_by_dll_name("diasymreader.dll", "DllCanUnloadNow") == .Some(8u32)
+    assert export_id_by_dll_name("wminet_utils.dll", "DllCanUnloadNow") == .Some(137u32)
+    assert export_id_by_name("DllCanUnloadNow") == .Some(8u32)
+    assert export_id_by_dll_name("diasymreader.dll", "DllGetClassObject") == .Some(9u32)
+    assert export_id_by_dll_name("wminet_utils.dll", "DllGetClassObject") == .Some(138u32)
+    assert export_id_by_dll_name("diasymreader.dll", "DllRegisterServer") == .Some(11u32)
+    assert export_id_by_dll_name("wminet_utils.dll", "DllRegisterServer") == .Some(139u32)
+    assert export_id_by_dll_name("diasymreader.dll", "DllUnregisterServer") == .Some(12u32)
+    assert export_id_by_dll_name("wminet_utils.dll", "DllUnregisterServer") == .Some(140u32)
+
+    // Alias lookup normalization.
+    assert export_id_by_dll_name("CLR.DLL", "GetCLRRuntimeHost") == .Some(0u32)
+    assert export_id_by_dll_name("mono-2.0-bdwgc.dll", "mono_jit_init")
+        == export_id_by_dll_name("mono_2_0_bdwgc.dll", "mono_jit_init")
+    assert export_id_by_dll_name("mono.dll", "mono_free")
+        == export_id_by_dll_name("mono_2_0_bdwgc.dll", "mono_free")
+    assert export_id_by_dll_name("mono-2.0-sgen.dll", "mono_domain_get")
+        == export_id_by_dll_name("mono_2_0_bdwgc.dll", "mono_domain_get")
+
+    // Excluded 9 fusion.dll TSV failing rows are absent.
+    for i in 0u64..9u64 {
+        assert export_id_by_dll_name("fusion.dll", FUSION_FAILING_9[i]).is_none()
+    }
+
+    // Registration validation errors.
+    let reg = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut reg, 0u64, 16u64)) is .Err(.NullBase)
+    assert (try register_exports_at(mut reg, DISPATCH_BASE, 0u64)) is .Err(.ZeroStride)
+    assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) is .Err(.AddressOverflow)
+
+    // Pre-seed: 1 concrete FnPtr + 1 concrete DataPtr (preserve), 1 WineStub + 1 Forward (upgrade).
+    reg.register_export("coreclr.dll", .Name("coreclr_shutdown"), .FnPtr(0x0011_2233u64))
+    reg.register_export("hostfxr.dll", .Name("hostfxr_close"), .DataPtr(0x0044_5566u64))
+    reg.register_export("fusion.dll", .Name("InitializeFusion"), .WineStub {
+        module: "fusion.dll", key: .Name("InitializeFusion"), syscall: false
+    })
+    reg.register_export("rometadata.dll", .Name("MetaDataGetDispenser"), .Forward {
+        dll: "mscoree.dll", key: .Name("MetaDataGetDispenser")
+    })
+
+    // Seed sibling forwarders (0x80 mscorwks -> fusion, 0x82 mscoree -> rometadata).
+    for i in 0u64..9u64 {
+        let nm = MSCORWKS_FUSION_FWD_9[i]
+        reg.register_export("mscorwks.dll", .Name(nm.clone()), .Forward {
+            dll: "fusion.dll", key: .Name(nm.clone())
+        })
+    }
+    reg.register_export("mscoree.dll", .Name("MetaDataGetDispenser"), .Forward {
+        dll: "rometadata.dll", key: .Name("MetaDataGetDispenser")
+    })
+
+    let stats = register_exports(mut reg)
+    assert stats.fn_added == 188u64
+    assert stats.data_added == 0u64
+    assert stats.fwd_added == 0u64
+    assert stats.ord_added == 0u64
+    assert stats.skipped_existing == 2u64
+
+    // Concrete preserved; WineStub & Forward upgraded to slot 0xA0.
+    match try reg.resolve_detailed("clr.dll", .Name("coreclr_shutdown")) {
+        .Ok(r) => assert r.target == .FnPtr(0x0011_2233u64) && r.hops == 0u64
+        _ => assert false
+    }
+    match try reg.resolve_detailed("hostfxr.dll", .Name("hostfxr_close")) {
+        .Ok(r) => assert r.target == .DataPtr(0x0044_5566u64) && r.hops == 0u64
+        _ => assert false
+    }
+    let init_fus_va = export_va_by_id(export_id_by_dll_name("fusion.dll", "InitializeFusion") ?? 0u32) ?? 0u64
+    match try reg.resolve_detailed("fusion.dll", .Name("InitializeFusion")) {
+        .Ok(r) => assert r.target == .FnPtr(init_fus_va) && r.hops == 0u64
+        _ => assert false
+    }
+    let ro_va = export_va_by_id(124u32) ?? 0u64
+    match try reg.resolve_detailed("mscoree.dll", .Name("MetaDataGetDispenser")) {
+        .Ok(r) => assert r.target == .FnPtr(ro_va) && r.hops == 1u64
+        _ => assert false
+    }
+    match try reg.resolve_detailed("api-ms-win-ro-metadata-l1-1-0.dll", .Name("MetaDataGetDispenser")) {
+        .Ok(r) => assert r.target == .FnPtr(ro_va) && r.hops == 0u64
+        _ => assert false
+    }
+    for i in 0u64..9u64 {
+        let nm = MSCORWKS_FUSION_FWD_9[i]
+        let exp_va = export_va_by_id(export_id_by_dll_name("fusion.dll", nm) ?? 0u32) ?? 0u64
+        match try reg.resolve_detailed("mscorwks.dll", .Name(nm.clone())) {
+            .Ok(r) => assert r.target == .FnPtr(exp_va) && r.hops == 1u64
+            _ => assert false
+        }
+    }
+    let mono_id = export_id_by_dll_name("mono_2_0_bdwgc.dll", "mono_jit_init") ?? 0u32
+    let mono_va = export_va_by_id(mono_id) ?? 0u64
+    match try reg.resolve_detailed("mono-2.0-bdwgc.dll", .Name("mono_jit_init")) {
+        .Ok(r) => assert r.target == .FnPtr(mono_va) && r.hops == 0u64
+        _ => assert false
+    }
+
+    // Re-registration is idempotent.
+    let stats2 = register_exports(mut reg)
+    assert stats2.fn_added == 0u64 && stats2.skipped_existing == 190u64
+
+    // Idempotent destroy and post-destroy dispatch rejection.
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = try new() else { assert false; return }
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, DISPATCH_BASE, t_a0()).is_none()
+        assert dispatch_va(mut st, INTERNAL_BASE, t_a0()).is_none()
+        assert dispatch_va(mut st, COM_VTABLE_BASE, t_a0()).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fail-closed under DotnetAuxHost.Unavailable
+// ---------------------------------------------------------------------------
+
+test "fail closed under unavailable host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let stk = mem + 0x8000u64
+        let .Ok(st) = try new() else { assert false; return }
+        let out = mem + 0x100u64
+        let out2 = mem + 0x110u64
+        let s_ansi = mem + 0x200u64
+        let s_wide = mem + 0x300u64
+        let g1 = mem + 0x400u64
+        let g2 = mem + 0x420u64
+        t_wr_ansi_z(s_ansi, r"C:\app\test.dll")
+        t_wr_wide_z(s_wide, r"C:\app\test.dll")
+
+        // coreclr.dll
+        let _ = guest_wr_u64(out, 0xDEADu64)
+        let _ = guest_wr_u32(out2, 99u32)
+        let a_init: [u64; 7] = [s_ansi, s_ansi, 0u64, 0u64, 0u64, out, out2]
+        assert t_hr(t_call_unavail(mut st, "coreclr.dll", "coreclr_initialize", t_args(stk, a_init))) == HOST_API_MISSING
+        assert (guest_rd_u64(out) ?? 1u64) == 0u64 && (guest_rd_u32(out2) ?? 1u32) == 0u32
+        assert t_hr(t_call_unavail(mut st, "coreclr.dll", "GetCLRRuntimeHost", t_a2(g1, out))) == CLR_E_SHIM_RUNTIMELOAD
+        provide { DotnetAuxHost.Unavailable } {
+            assert execute_managed_entry_with_host(r"C:\app.exe") == CLR_E_SHIM_RUNTIMELOAD
+            assert execute_managed_method_with_host(ManagedMethodCall {
+                win_asm_path: r"C:\a.dll", type_name: "T", method_name: "M", argument: ""
+            }) == .Err(CLR_E_SHIM_RUNTIMELOAD)
+        }
+
+        // hostfxr.dll
+        assert t_hr(t_call_unavail(mut st, "hostfxr.dll", "hostfxr_initialize_for_runtime_config", t_a3(s_wide, 0u64, out))) == HOST_API_MISSING
+        assert t_hr(t_call_unavail(mut st, "hostfxr.dll", "hostfxr_main", t_a2(0u64, 0u64))) == HOST_API_MISSING
+        assert t_hr(dispatch_va(mut st, INTERNAL_BASE, t_a0()) ?? 0u64) == HOSTFXR_INVALID_ARG
+
+        // mono_2_0_bdwgc.dll
+        assert t_call_unavail(mut st, "mono_2_0_bdwgc.dll", "mono_jit_init", t_a1(s_ansi)) == 0u64
+        assert t_hr(t_call_unavail(mut st, "mono_2_0_bdwgc.dll", "mono_jit_exec", t_a4(1u64, 2u64, 0u64, 0u64))) == -1i32
+        assert t_call_unavail(mut st, "mono_2_0_bdwgc.dll", "mono_assembly_open", t_a2(s_ansi, out2)) == 0u64
+        assert (guest_rd_u32(out2) ?? 0u32) == MONO_IMAGE_ERROR_ERRNO.cast_unsigned()
+
+        // wminet_utils.dll
+        let a_conn: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, out]
+        assert t_hr(t_call_unavail(mut st, "wminet_utils.dll", "ConnectServerWmi", t_args(stk, a_conn))) == CLASS_E_CLASSNOTAVAILABLE
+        assert t_call_unavail(mut st, "wminet_utils.dll", "GetErrorInfo", t_a0()) == 0u64
+        assert t_hr(t_call_unavail(mut st, "wminet_utils.dll", "Get", t_a2(0u64, 0x1000u64))) == E_NOTIMPL
+
+        // rometadata.dll OpenScope
+        t_wr_guid(g1, CLSID_COR_METADATA_DISPENSER)
+        t_wr_guid(g2, IID_IMETADATA_DISPENSER_EX)
+        assert t_hr(t_call_unavail(mut st, "rometadata.dll", "MetaDataGetDispenser", t_a3(g1, g2, out))) == S_OK
+        let disp = guest_rd_u64(out) ?? 0u64
+        t_wr_guid(g2, IID_IMETADATA_IMPORT)
+        let a_open: [u64; 5] = [disp, s_wide, 0u64, g2, out]
+        assert t_hr(t_com_unavail(mut st, disp, 4u64, t_args(stk, a_open))) == HRESULT_FILE_NOT_FOUND
+
+        // fusion.dll GetAssemblyIdentityFromFile
+        t_wr_guid(g2, IID_IASSEMBLY_NAME)
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "GetAssemblyIdentityFromFile", t_a3(s_wide, g2, out))) == HRESULT_FILE_NOT_FOUND
+
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. diasymreader.dll
+// ---------------------------------------------------------------------------
+
+test "diasymreader com factory symwriter docwriter pdbwriter" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let stk = mem + 0x8000u64
+        let .Ok(st) = try new() else { assert false; return }
+        let g1 = mem + 0x100u64
+        let g2 = mem + 0x120u64
+        let out = mem + 0x140u64
+        let out2 = mem + 0x150u64
+
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "DllCanUnloadNow", t_a0())) == S_OK
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "DllRegisterServer", t_a0())) == S_OK
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "DllUnregisterServer", t_a0())) == S_OK
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "VSDllRegisterServer", t_a0())) == S_OK
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "VSDllUnregisterServer", t_a0())) == S_OK
+        let _ = guest_wr_u64(out, 0x99u64)
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "CreateNGenPdbWriter", t_a3(0u64, 0u64, out))) == E_NOTIMPL
+        assert (guest_rd_u64(out) ?? 1u64) == 0u64
+
+        // Wrong CLSID fails; CLSID_COR_SYM_WRITER_SXS succeeds via DllGetClassObjectInternal.
+        t_wr_guid(g1, IID_IUNKNOWN)
+        t_wr_guid(g2, IID_ICLASS_FACTORY)
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "DllGetClassObject", t_a3(g1, g2, out))) == CLASS_E_CLASSNOTAVAILABLE
+        t_wr_guid(g1, CLSID_COR_SYM_WRITER_SXS)
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "DllGetClassObjectInternal", t_a3(g1, g2, out))) == S_OK
+        let cf = guest_rd_u64(out) ?? 0u64
+        assert cf != 0u64
+
+        // Aggregation rejected.
+        t_wr_guid(g2, IID_ISYM_UNMANAGED_WRITER5)
+        assert t_hr(t_com_unavail(mut st, cf, 3u64, t_a4(cf, 0x1000u64, g2, out))) == CLASS_E_NOAGGREGATION
+
+        // Create SymWriter5.
+        assert t_hr(t_com_unavail(mut st, cf, 3u64, t_a4(cf, 0u64, g2, out))) == S_OK
+        let sw = guest_rd_u64(out) ?? 0u64
+        assert t_com_unavail(mut st, cf, 2u64, t_a1(cf)) == 0u64
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "DllCanUnloadNow", t_a0())) == S_FALSE
+
+        // QI to IPdbWriter (view 1) and back to ISymUnmanagedWriter3 (view 0).
+        t_wr_guid(g2, IID_IPDB_WRITER)
+        assert t_hr(t_com_unavail(mut st, sw, 0u64, t_a3(sw, g2, out))) == S_OK
+        let pdb = guest_rd_u64(out) ?? 0u64
+        assert pdb == sw + 8u64
+        t_wr_guid(g2, IID_ISYM_UNMANAGED_WRITER3)
+        assert t_hr(t_com_unavail(mut st, pdb, 0u64, t_a3(pdb, g2, out))) == S_OK
+        assert (guest_rd_u64(out) ?? 0u64) == sw
+        assert t_com_unavail(mut st, sw, 2u64, t_a1(sw)) == 2u64
+
+        // DefineDocument + SetSource + SetCheckSum.
+        let url_va = mem + 0x200u64
+        t_wr_wide_z(url_va, r"C:\src\Program.cs")
+        let a_doc: [u64; 6] = [sw, url_va, 0u64, 0u64, 0u64, out]
+        assert t_hr(t_com_unavail(mut st, sw, 3u64, t_args(stk, a_doc))) == S_OK
+        let doc = guest_rd_u64(out) ?? 0u64
+        let src_va = mem + 0x300u64
+        let _ = guest_wr_u32(src_va, 0x4142_4344u32)
+        assert t_hr(t_com_unavail(mut st, doc, 3u64, t_a3(doc, 4u64, src_va))) == S_OK
+        assert t_hr(t_com_unavail(mut st, doc, 4u64, t_a4(doc, g1, 4u64, src_va))) == S_OK
+        assert t_com_unavail(mut st, doc, 2u64, t_a1(doc)) == 0u64
+
+        // Initialize2 + OpenScope monotonic IDs.
+        let pdb_va = mem + 0x400u64
+        t_wr_wide_z(pdb_va, "app.pdb")
+        let a_i2: [u64; 6] = [sw, 0u64, 0u64, 0u64, 0u64, pdb_va]
+        assert t_hr(t_com_unavail(mut st, sw, 24u64, t_args(stk, a_i2))) == S_OK
+        assert t_hr(t_com_unavail(mut st, sw, 7u64, t_a3(sw, 0u64, out2))) == S_OK
+        let s1 = guest_rd_u32(out2) ?? 0u32
+        assert t_hr(t_com_unavail(mut st, sw, 7u64, t_a3(sw, 0u64, out2))) == S_OK
+        let s2 = guest_rd_u32(out2) ?? 0u32
+        assert s1 == 1u32 && s2 == 2u32
+
+        // GetDebugInfo: preserves AddressOfRawData (+20) and PointerToRawData (+24).
+        let idd = mem + 0x500u64
+        let _ = guest_wr_u32(idd + 20u64, 0x1234u32)
+        let _ = guest_wr_u32(idd + 24u64, 0x5678u32)
+        let pc = mem + 0x540u64
+        let buf = mem + 0x600u64
+        let a_probe: [u64; 5] = [sw, idd, 0u64, pc, 0u64]
+        assert t_hr(t_com_unavail(mut st, sw, 21u64, t_args(stk, a_probe))) == S_OK
+        let needed = guest_rd_u32(pc) ?? 0u32
+        assert needed == 32u32 // 24 + "app.pdb\0" (8)
+        assert (guest_rd_u32(idd + 12u64) ?? 0u32) == 2u32
+        assert (guest_rd_u32(idd + 20u64) ?? 0u32) == 0x1234u32
+        assert (guest_rd_u32(idd + 24u64) ?? 0u32) == 0x5678u32
+
+        let a_small: [u64; 5] = [sw, idd, 10u64, pc, buf]
+        assert t_hr(t_com_unavail(mut st, sw, 21u64, t_args(stk, a_small))) == E_INSUFFICIENT_BUFFER
+        let a_full: [u64; 5] = [sw, idd, needed.to_u64(), pc, buf]
+        assert t_hr(t_com_unavail(mut st, sw, 32u64, t_args(stk, a_full))) == S_OK
+        assert (guest_rd_u8(buf) ?? 0u8) == 82u8 && (guest_rd_u8(buf + 3u64) ?? 0u8) == 83u8
+        assert (guest_rd_u32(buf + 20u64) ?? 0u32) == 1u32
+        assert t_rd_ansi_z(buf + 24u64) == "app.pdb"
+
+        // IPdbWriter::SetPathToPdb / GetPathToPdb / GetSignatureAndAge.
+        let p2_va = mem + 0x700u64
+        t_wr_wide_z(p2_va, r"C:\out\new.pdb")
+        assert t_hr(t_com_unavail(mut st, pdb, 3u64, t_a2(pdb, p2_va))) == S_OK
+        let pbuf = mem + 0x800u64
+        assert t_hr(t_com_unavail(mut st, pdb, 6u64, t_a4(pdb, 64u64, pc, pbuf))) == S_OK
+        assert t_rd_wide_z(pbuf) == r"C:\out\new.pdb"
+        assert t_hr(t_com_unavail(mut st, pdb, 7u64, t_a3(pdb, out, out2))) == S_OK
+        assert (guest_rd_u32(out2) ?? 0u32) == 1u32
+
+        assert t_com_unavail(mut st, pdb, 2u64, t_a1(pdb)) == 1u64
+        assert t_com_unavail(mut st, sw, 2u64, t_a1(sw)) == 0u64
+        assert t_hr(t_call_unavail(mut st, "diasymreader.dll", "DllCanUnloadNow", t_a0())) == S_OK
+
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. fusion.dll (offline name, cache path, compare, install ref enum)
+// ---------------------------------------------------------------------------
+
+test "fusion paths assembly name properties compare and enum" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let stk = mem + 0x8000u64
+        let .Ok(st) = try new() else { assert false; return }
+        let out = mem + 0x100u64
+        let pc = mem + 0x120u64
+        let buf = mem + 0x200u64
+
+        assert fusion_initialize() == S_OK
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "InitializeFusion", t_a0())) == S_OK
+
+        // GetCachePath (all 5 flags + probe + invalid).
+        let flags: [u32; 5] = [ASM_CACHE_ZAP, ASM_CACHE_GAC, ASM_CACHE_DOWNLOAD, ASM_CACHE_ROOT, ASM_CACHE_ROOT_EX]
+        let expected: [str; 5] = [
+            r"C:\Windows\assembly\NativeImages_v4.0.30319_64"
+            r"C:\Windows\assembly\GAC"
+            r"C:\Windows\assembly\Download"
+            r"C:\Windows\assembly"
+            r"C:\Windows\Microsoft.NET\assembly"
+        ]
+        for i in 0u64..5u64 {
+            let _ = guest_wr_u32(pc, 0u32)
+            assert t_hr(t_call_unavail(mut st, "fusion.dll", "GetCachePath", t_a3(flags[i].to_u64(), 0u64, pc))) == E_INSUFFICIENT_BUFFER
+            let need = guest_rd_u32(pc) ?? 0u32
+            assert t_hr(t_call_unavail(mut st, "fusion.dll", "GetCachePath", t_a3(flags[i].to_u64(), buf, pc))) == S_OK
+            assert t_rd_wide_z(buf) == expected[i]
+            assert need == (expected[i].len() + 1u64).to_u32()
+        }
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "GetCachePath", t_a3(0x999u64, buf, pc))) == E_INVALIDARG
+
+        // CreateAssemblyNameObject + SetProperty/GetProperty + Finalize + GetDisplayName + Clone + IsEqual.
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "CreateAssemblyNameObject", t_a3(out, 0u64, 0u64))) == S_OK
+        let an = guest_rd_u64(out) ?? 0u64
+        let s_name = mem + 0x400u64
+        t_wr_wide_z(s_name, "MyLib")
+        assert t_hr(t_com_unavail(mut st, an, 3u64, t_a4(an, ASM_NAME_NAME.to_u64(), s_name, 12u64))) == S_OK
+        let v_va = mem + 0x440u64
+        let _ = guest_wr_u16(v_va, 2u16)
+        assert t_hr(t_com_unavail(mut st, an, 3u64, t_a4(an, ASM_NAME_MAJOR_VERSION.to_u64(), v_va, 2u64))) == S_OK
+        let _ = guest_wr_u16(v_va, 5u16)
+        assert t_hr(t_com_unavail(mut st, an, 3u64, t_a4(an, ASM_NAME_MINOR_VERSION.to_u64(), v_va, 2u64))) == S_OK
+        let tok_va = mem + 0x460u64
+        let tok: [u8; 8] = [0xB7u8, 0x7Au8, 0x5Cu8, 0x56u8, 0x19u8, 0x34u8, 0xE0u8, 0x89u8]
+        assert guest_write_slice(tok_va, tok)
+        assert t_hr(t_com_unavail(mut st, an, 3u64, t_a4(an, ASM_NAME_PUBLIC_KEY_TOKEN.to_u64(), tok_va, 8u64))) == S_OK
+        let arch_va = mem + 0x470u64
+        let _ = guest_wr_u32(arch_va, PE_MSIL)
+        assert t_hr(t_com_unavail(mut st, an, 3u64, t_a4(an, ASM_NAME_ARCHITECTURE.to_u64(), arch_va, 4u64))) == S_OK
+        // Null-token flags: S_OK when token present.
+        assert t_hr(t_com_unavail(mut st, an, 4u64, t_a4(an, ASM_NAME_NULL_PUBLIC_KEY_TOKEN.to_u64(), 0u64, pc))) == S_OK
+        assert t_hr(t_com_unavail(mut st, an, 4u64, t_a4(an, ASM_NAME_NULL_CUSTOM.to_u64(), 0u64, pc))) == S_OK
+        // GetName + GetVersion.
+        let _ = guest_wr_u32(pc, 64u32)
+        assert t_hr(t_com_unavail(mut st, an, 8u64, t_a3(an, pc, buf))) == S_OK
+        assert t_rd_wide_z(buf) == "MyLib"
+        let vhi = mem + 0x480u64
+        let vlo = mem + 0x484u64
+        assert t_hr(t_com_unavail(mut st, an, 9u64, t_a3(an, vhi, vlo))) == S_OK
+        assert (guest_rd_u32(vhi) ?? 0u32) == 0x0002_0005u32
+        // GetDisplayName.
+        let _ = guest_wr_u16(v_va, 0u16)
+        assert t_hr(t_com_unavail(mut st, an, 3u64, t_a4(an, ASM_NAME_BUILD_NUMBER.to_u64(), v_va, 2u64))) == S_OK
+        assert t_hr(t_com_unavail(mut st, an, 3u64, t_a4(an, ASM_NAME_REVISION_NUMBER.to_u64(), v_va, 2u64))) == S_OK
+        let _ = guest_wr_u32(pc, 128u32)
+        assert t_hr(t_com_unavail(mut st, an, 6u64, t_a4(an, buf, pc, (ASM_DISPLAYF_VERSION | ASM_DISPLAYF_PUBLIC_KEY_TOKEN).to_u64()))) == S_OK
+        assert t_rd_wide_z(buf) == "MyLib, Version=2.5.0.0, PublicKeyToken=b77a5c561934e089"
+        // Finalize blocks subsequent SetProperty.
+        assert t_hr(t_com_unavail(mut st, an, 5u64, t_a3(an, 0u64, 0u64))) == S_OK
+        assert t_hr(t_com_unavail(mut st, an, 3u64, t_a4(an, ASM_NAME_NAME.to_u64(), s_name, 12u64))) == E_FAIL
+        // Self-equality & Clone.
+        assert t_hr(t_com_unavail(mut st, an, 10u64, t_a3(an, an, ASM_CMPF_IL_ALL.to_u64()))) == S_OK
+        let an2_va = mem + 0x490u64
+        assert t_hr(t_com_unavail(mut st, an, 11u64, t_a2(an, an2_va))) == S_OK
+        let an2 = guest_rd_u64(an2_va) ?? 0u64
+        assert t_hr(t_com_unavail(mut st, an, 10u64, t_a3(an, an2, ASM_CMPF_IL_ALL.to_u64()))) == S_OK
+
+        // CompareAssemblyIdentity: full, weak, partial, version mismatch, culture mismatch, name mismatch.
+        let id1 = mem + 0x600u64
+        let id2 = mem + 0x800u64
+        let eq_va = mem + 0xA00u64
+        let res_va = mem + 0xA04u64
+        t_wr_wide_z(id1, "Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089")
+        t_wr_wide_z(id2, "foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=B77A5C561934E089")
+        let ac: [u64; 6] = [id1, 0u64, id2, 0u64, eq_va, res_va]
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "CompareAssemblyIdentity", t_args(stk, ac))) == S_OK
+        assert (guest_rd_u32(eq_va) ?? 0u32) == 1u32 && (guest_rd_u32(res_va) ?? 0u32) == ACR_EQUIVALENT_FULL_MATCH
+
+        t_wr_wide_z(id2, "Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089")
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "CompareAssemblyIdentity", t_args(stk, ac))) == S_OK
+        assert (guest_rd_u32(eq_va) ?? 1u32) == 0u32 && (guest_rd_u32(res_va) ?? 0u32) == ACR_NON_EQUIVALENT_VERSION
+
+        t_wr_wide_z(id2, "Foo, Culture=neutral, PublicKeyToken=b77a5c561934e089")
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "CompareAssemblyIdentity", t_args(stk, ac))) == S_OK
+        assert (guest_rd_u32(eq_va) ?? 0u32) == 1u32 && (guest_rd_u32(res_va) ?? 0u32) == ACR_EQUIVALENT_PARTIAL_MATCH
+
+        t_wr_wide_z(id2, "Foo, Version=1.0.0.0, Culture=en-US, PublicKeyToken=b77a5c561934e089")
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "CompareAssemblyIdentity", t_args(stk, ac))) == S_OK
+        assert (guest_rd_u32(eq_va) ?? 1u32) == 0u32 && (guest_rd_u32(res_va) ?? 0u32) == ACR_NON_EQUIVALENT
+
+        t_wr_wide_z(id1, "WeakAsm")
+        t_wr_wide_z(id2, "weakasm, Version=9.0.0.0")
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "CompareAssemblyIdentity", t_args(stk, ac))) == S_OK
+        assert (guest_rd_u32(eq_va) ?? 0u32) == 1u32 && (guest_rd_u32(res_va) ?? 0u32) == ACR_EQUIVALENT_WEAK_NAMED
+
+        t_wr_wide_z(id2, "OtherAsm")
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "CompareAssemblyIdentity", t_args(stk, ac))) == S_OK
+        assert (guest_rd_u32(eq_va) ?? 1u32) == 0u32 && (guest_rd_u32(res_va) ?? 0u32) == ACR_NON_EQUIVALENT
+
+        // CreateInstallReferenceEnum -> S_FALSE on GetNextInstallReferenceItem.
+        let ref_out = mem + 0xB00u64
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "CreateInstallReferenceEnum", t_a2(ref_out, an))) == S_OK
+        let re = guest_rd_u64(ref_out) ?? 0u64
+        assert t_hr(t_com_unavail(mut st, re, 3u64, t_a2(re, out))) == S_FALSE
+        assert t_com_unavail(mut st, re, 2u64, t_a1(re)) == 0u64
+
+        // IAssemblyCache unsupported slots (5, 6) return E_NOTIMPL.
+        assert t_hr(t_call_unavail(mut st, "fusion.dll", "CreateAssemblyCache", t_a2(out, 0u64))) == S_OK
+        let cache = guest_rd_u64(out) ?? 0u64
+        assert t_hr(t_com_unavail(mut st, cache, 5u64, t_a4(cache, 0u64, 0u64, an2_va))) == E_NOTIMPL
+        assert t_hr(t_com_unavail(mut st, cache, 6u64, t_a2(cache, an2_va))) == E_NOTIMPL
+        assert t_com_unavail(mut st, cache, 2u64, t_a1(cache)) == 0u64
+
+        // Cross-slice helper fusion_create_assembly_name.
+        let .Ok(an3) = fusion_create_assembly_name(mut st, "Helper, Version=3.0.0.0", CANOF_PARSE_DISPLAY_NAME) else {
+            assert false; return
+        }
+        assert t_com_unavail(mut st, an3, 2u64, t_a1(an3)) == 0u64
+        assert t_com_unavail(mut st, an2, 2u64, t_a1(an2)) == 0u64
+        assert t_com_unavail(mut st, an, 2u64, t_a1(an)) == 0u64
+
+        st.destroy()
+        t_free(mem)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. pwrshplugin.dll
+// ---------------------------------------------------------------------------
+
+test "pwrshplugin lifecycle cascading shutdown and clr version" {
+    provide { port_guest_mem.GuestMemSys } {
+        let mem = t_alloc()
+        let stk = mem + 0x8000u64
+        let .Ok(st) = try new() else { assert false; return }
+        let out = mem + 0x100u64
+        let app_va = mem + 0x200u64
+        let cmd_va = mem + 0x300u64
+        let sig_va = mem + 0x400u64
+        let stm_va = mem + 0x500u64
+        t_wr_wide_z(app_va, "Microsoft.PowerShell")
+        t_wr_wide_z(cmd_va, "Get-Process")
+        t_wr_wide_z(sig_va, "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate")
+        t_wr_wide_z(stm_va, "stdin")
+
+        assert t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginStartup", t_a4(0u64, app_va, 0u64, 0u64))
+            == ERROR_INVALID_PARAMETER.to_u64()
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_PARAMETER
+
+        assert t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginStartup", t_a4(0u64, app_va, 0u64, out)) == 0u64
+        let pctx = guest_rd_u64(out) ?? 0u64
+        assert pctx >= 0x0053_0001u64 && pctx <= 0x00FF_FFFFu64
+        assert t_call_unavail(mut st, "pwrshplugin.dll", "PerformWSManPluginReportCompletion", t_a2(pctx, 0u64)) == 0u64
+        assert t_call_unavail(mut st, "pwrshplugin.dll", "PerformWSManPluginReportCompletion", t_a2(0x9999u64, 0u64))
+            == ERROR_INVALID_HANDLE.to_u64()
+
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginShell", t_a4(pctx, 0u64, 0u64, 0u64))
+        let sh = (pwrsh_last_shell_id(st, pctx) ?? 0u32).to_u64()
+        assert sh != 0u64
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginConnect", t_a3(0u64, 0u64, sh))
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginCommand", t_a4(0u64, 0u64, sh, cmd_va))
+        let cmd = (pwrsh_last_command_id(st, sh) ?? 0u32).to_u64()
+        assert cmd != 0u64
+
+        let a_send: [u64; 5] = [0u64, 0u64, 0u64, cmd, stm_va]
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginSend", t_args(stk, a_send))
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginReceive", t_a0())
+        let a_sig: [u64; 5] = [0u64, 0u64, sh, cmd, sig_va]
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginSignal", t_args(stk, a_sig))
+        match st.pwrsh_commands.get_view(cmd.to_u32()) {
+            .Some(c) => assert c.terminated && c.received_streams.len() == 1u64
+            .None => assert false
+        }
+
+        // Release command & shell, then spawn another pair to verify cascading shutdown.
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginReleaseCommandContext", t_a2(sh, cmd))
+        assert pwrsh_last_command_id(st, sh).is_none()
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginReleaseShellContext", t_a1(sh))
+        assert pwrsh_last_shell_id(st, pctx).is_none()
+
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginShell", t_a4(pctx, 0u64, 0u64, 0u64))
+        let sh2 = (pwrsh_last_shell_id(st, pctx) ?? 0u32).to_u64()
+        let _ = t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginCommand", t_a4(0u64, 0u64, sh2, cmd_va))
+        assert t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginShutdown", t_a3(pctx, 0u64, 0u64)) == 0u64
+        assert st.pwrsh_plugins.len() == 0u64
+        assert st.pwrsh_shells.len() == 0u64
+        assert st.pwrsh_commands.len() == 0u64
+        assert t_call_unavail(mut st, "pwrshplugin.dll", "WSManPluginShutdown", t_a3(pctx, 0u64, 0u64))
+            == ERROR_INVALID_HANDLE.to_u64()
+        assert win32_rt_base.tls_get_last_error() == ERROR_INVALID_HANDLE
+
+        // GetCLRVersionForPSVersion.
+        let ps_va = mem + 0x600u64
+        let clr_va = mem + 0x700u64
+        let cch_va = mem + 0x800u64
+        let cases: [str; 6] = ["1", "1.0", "2", "2.0", "5.1", "7.4"]
+        let want: [str; 6] = ["v2.0.50727", "v2.0.50727", "v2.0.50727", "v2.0.50727", "v4.0.30319", "v4.0.30319"]
+        for i in 0u64..6u64 {
+            t_wr_wide_z(ps_va, cases[i])
+            let _ = guest_wr_u32(cch_va, 0u32)
+            assert t_hr(t_call_unavail(mut st, "pwrshplugin.dll", "GetCLRVersionForPSVersion", t_a3(ps_va, 0u64, cch_va)))
+                == E_INSUFFICIENT_BUFFER
+            assert t_hr(t_call_unavail(mut st, "pwrshplugin.dll", "GetCLRVersionForPSVersion", t_a3(ps_va, clr_va, cch_va)))
+                == S_OK
+            assert t_rd_wide_z(clr_va) == want[i]
+        }
+        assert t_hr(t_call_unavail(mut st, "pwrshplugin.dll", "GetCLRVersionForPSVersion", t_a3(0u64, clr_va, cch_va))) == S_OK
+        assert t_rd_wide_z(clr_va) == "v4.0.30319"
+        assert t_hr(t_call_unavail(mut st, "pwrshplugin.dll", "GetCLRVersionForPSVersion", t_a3(ps_va, clr_va, 0u64)))
+            == E_INVALIDARG
+
+        st.destroy()
+        t_free(mem)
+    }
+}

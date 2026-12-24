@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{coreclr,diasymreader,fusion,hostfxr,
+// mono_2_0_bdwgc,pwrshplugin,rometadata,wminet_utils}.rs.
+// Upstream Wine 12.0-rc2 dlls/{diasymreader,fusion,pwrshplugin,rometadata,
+// wminet_utils}/:
+// Copyright 2008 James Hawkins
+// Copyright (C) 2022 Esme Povirk
+// Copyright 2024 Zhiyi Zhang for CodeWeavers
+// Copyright 2025-2026 Vibhav Pant
+// Copyright 2026 Vibhav Pant for CodeWeavers
+// Copyright 2026 Esme Povirk for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Decoupled fail-closed `pub service DotnetAuxHost` (default
+/// `DotnetAuxHost.Unavailable`) isolating `win32_t3_dotnet_aux` from host VFS,
+/// clocks/entropy, SHA-1 digests (zero `std.crypto`), sibling `mscoree` /
+/// `oleaut32` / `wbemprox` / guest COM calls, and external native or embedded
+/// CoreCLR / hostfxr / Mono runtimes (zero `dlopen` or C/ObjC here).
+namespace win32_t3_dotnet_aux
+
+/// Result for host file-read operations.
+@derive(Eq, Show)
+pub enum HostBytesResult {
+    Ok(Vec<u8>)
+    /// Win32 error code (e.g. `ERROR_FILE_NOT_FOUND`).
+    ErrWin32(u32)
+    /// Explicit HRESULT (e.g. `COR_E_BADIMAGEFORMAT`, `E_OUTOFMEMORY`).
+    ErrHr(i32)
+    Unavailable
+}
+
+/// Result for host HRESULT / status-returning operations.
+@derive(Copy, Eq, Show)
+pub enum HostHrResult {
+    Hr(i32)
+    Unavailable
+}
+
+/// Result for host `u32`-returning operations that can fail with an HRESULT/status.
+@derive(Copy, Eq, Show)
+pub enum HostU32HrResult {
+    Ok(u32)
+    Err(i32)
+    Unavailable
+}
+
+/// Result for host `i32`-returning operations that can fail with an HRESULT/status.
+@derive(Copy, Eq, Show)
+pub enum HostI32HrResult {
+    Ok(i32)
+    Err(i32)
+    Unavailable
+}
+
+/// Result for host `u64`-returning operations that can fail with an HRESULT/status.
+@derive(Copy, Eq, Show)
+pub enum HostU64HrResult {
+    Ok(u64)
+    Err(i32)
+    Unavailable
+}
+
+/// Result for host string-returning operations that can fail with an HRESULT/status.
+@derive(Eq, Show)
+pub enum HostStrHrResult {
+    Ok(str)
+    Err(i32)
+    Unavailable
+}
+
+/// Result for `coreclr_initialize`.
+@derive(Copy, Eq, Show)
+pub enum HostCoreClrInitResult {
+    Ok { pub host_handle: u64, pub domain_id: u32 }
+    Err(i32)
+    Unavailable
+}
+
+/// Result for `hostfxr_get_runtime_delegate`.
+@derive(Copy, Eq, Show)
+pub enum HostFxrDelegateResult {
+    /// Return this package's synthetic Win64 UTF-16 adapter VA for `delegate_type` (`5..=8`).
+    UseAdapter
+    /// Return a host-provided direct Win64 VA without wrapping.
+    Direct(u64)
+    Err(i32)
+    Unavailable
+}
+
+/// Single `(key, value)` runtime property pair for `hostfxr_get_runtime_properties`.
+@derive(Eq, Show)
+pub struct HostPropPair {
+    pub key: str
+    pub value: str
+}
+
+/// Result for `hostfxr_get_runtime_properties`.
+@derive(Eq, Show)
+pub enum HostPropsResult {
+    Ok(Vec<HostPropPair>)
+    Err(i32)
+    Unavailable
+}
+
+/// Result for `mono_assembly_open`, `mono_image_open_from_data_full`, and
+/// `mono_assembly_load_from_full`.
+@derive(Copy, Eq, Show)
+pub enum HostMonoOpenResult {
+    Ok { pub handle: u64, pub status: i32 }
+    Err(i32)
+    Unavailable
+}
+
+/// Result for `mono_class_get_{methods,fields,properties}` iterator advancement.
+@derive(Copy, Eq, Show)
+pub enum HostMonoIterResult {
+    Ok { pub item: u64, pub next_iter: u64 }
+    Unavailable
+}
+
+/// Result for `mono_runtime_invoke`.
+@derive(Copy, Eq, Show)
+pub enum HostMonoInvokeResult {
+    Ok { pub ret: u64, pub exc: u64 }
+    Unavailable
+}
+
+/// Result for `mono_string_to_utf8`.
+@derive(Eq, Show)
+pub enum HostMonoUtf8Result {
+    /// Host already placed a NUL-terminated UTF-8 string in guest-readable memory
+    /// (freed later via `DotnetAuxHost.mono_free`).
+    Ptr(u64)
+    /// Owned UTF-8 text; `win32_t3_dotnet_aux` copies it into `st.heap` and frees it
+    /// locally in `mono_free`.
+    Owned(str)
+    Unavailable
+}
+
+/// Fail-closed host service for `win32_t3_dotnet_aux` (slot `0xA0`).
+pub service DotnetAuxHost default DotnetAuxHost.Unavailable {
+    // Guest memory, clocks, entropy, and SHA-1 (no `std.crypto` here)
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn unix_timestamp_secs() -> u32
+    fn random_guid_bytes() -> Option<[u8; 16]>
+    fn sha1_digest(data: [u8]) -> Option<[u8; 20]>
+
+    // VFS / filesystem helpers (`fusion`, `rometadata`, `coreclr`, `hostfxr`, `mono`)
+    fn translate_win_path(win_path: str) -> Option<str>
+    fn read_local_image(win_path: str, max_bytes: u64) -> HostBytesResult
+    fn file_size(win_path: str) -> Option<u64>
+    fn list_subdirs(win_dir: str) -> Vec<str>
+    fn clear_dir_contents(win_dir: str)
+
+    // Sibling `mscoree`, `oleaut32`, `wbemprox`, and guest COM dispatch
+    fn mscoree_runtime_started() -> bool
+    fn get_clr_runtime_host() -> Option<u64>
+    fn oleaut_get_error_info(reserved: u32) -> HostU64HrResult
+    fn create_wbem_locator() -> HostU64HrResult
+    fn call_com_slot(obj_va: u64, slot: u32, args: [u64]) -> Option<u64>
+
+    // CoreCLR (`coreclr.dll`) native / embedded bridge
+    fn coreclr_set_error_writer(guest_cb: u64)
+    fn coreclr_initialize(
+        exe_path: str,
+        domain_name: str,
+        prop_keys: [str],
+        prop_vals: [str],
+    ) -> HostCoreClrInitResult
+    fn coreclr_execute_assembly(
+        host_handle: u64,
+        domain_id: u32,
+        args: [str],
+        asm_path: str,
+    ) -> HostU32HrResult
+    fn coreclr_create_delegate(
+        host_handle: u64,
+        domain_id: u32,
+        asm_name: str,
+        type_name: str,
+        method_name: str,
+    ) -> HostU64HrResult
+    fn coreclr_shutdown(host_handle: u64, domain_id: u32) -> HostHrResult
+    fn coreclr_shutdown_2(host_handle: u64, domain_id: u32) -> HostI32HrResult
+    fn coreclr_execute_managed_entry(win_exe_path: str, args: [str]) -> HostHrResult
+    fn coreclr_execute_managed_method(
+        win_asm_path: str,
+        type_name: str,
+        method_name: str,
+        argument: str,
+    ) -> HostU32HrResult
+
+    // hostfxr (`hostfxr.dll`) native / embedded bridge
+    fn hostfxr_set_error_writer(guest_cb: u64)
+    fn hostfxr_init_for_cmdline(
+        args: [str],
+        host_path: Option<str>,
+        dotnet_root: Option<str>,
+    ) -> HostU64HrResult
+    fn hostfxr_init_for_config(
+        cfg_path: str,
+        host_path: Option<str>,
+        dotnet_root: Option<str>,
+    ) -> HostU64HrResult
+    fn hostfxr_get_runtime_delegate(ctx: u64, delegate_type: i32) -> HostFxrDelegateResult
+    fn hostfxr_del_load_assembly_and_get_fp(
+        asm_path: str,
+        type_name: str,
+        method_name: str,
+        delegate_type_name: Option<str>,
+        unmanaged_callers_only: bool,
+        reserved: u64,
+    ) -> HostU64HrResult
+    fn hostfxr_del_get_fp(
+        type_name: str,
+        method_name: str,
+        delegate_type_name: Option<str>,
+        unmanaged_callers_only: bool,
+        load_context: u64,
+        reserved: u64,
+    ) -> HostU64HrResult
+    fn hostfxr_del_load_assembly(asm_path: str, load_context: u64, reserved: u64) -> HostHrResult
+    fn hostfxr_del_load_assembly_bytes(
+        asm_bytes: [u8],
+        sym_bytes: [u8],
+        load_context: u64,
+        reserved: u64,
+    ) -> HostHrResult
+    fn hostfxr_run_app(ctx: u64) -> HostHrResult
+    fn hostfxr_get_property(ctx: u64, name: str) -> HostStrHrResult
+    fn hostfxr_set_property(ctx: u64, name: str, value: Option<str>) -> HostHrResult
+    fn hostfxr_get_properties(ctx: u64) -> HostPropsResult
+    fn hostfxr_close(ctx: u64) -> HostHrResult
+    fn hostfxr_main_native(args: [str]) -> HostHrResult
+    fn hostfxr_main_startupinfo_native(
+        args: [str],
+        host_path: Option<str>,
+        dotnet_root: Option<str>,
+        app_path: Option<str>,
+    ) -> HostHrResult
+
+    // Mono (`mono_2_0_bdwgc.dll`) native / embedded bridge
+    fn mono_set_dirs(asm_dir: Option<str>, cfg_dir: Option<str>)
+    fn mono_set_assemblies_path(path: Option<str>)
+    fn mono_config_parse(filename: Option<str>)
+    fn mono_jit_init(domain_name: str) -> u64
+    fn mono_jit_init_version(domain_name: str, runtime_version: Option<str>) -> u64
+    fn mono_jit_cleanup(domain: u64)
+    fn mono_jit_exec(domain: u64, assembly: u64, args: [str]) -> i32
+    fn mono_domain_get() -> u64
+    fn mono_get_root_domain() -> u64
+    fn mono_domain_set(domain: u64, force: i32) -> bool
+    fn mono_thread_attach(domain: u64) -> u64
+    fn mono_thread_detach(thread: u64)
+    fn mono_thread_current() -> u64
+    fn mono_domain_assembly_open(domain: u64, name: str) -> u64
+    fn mono_assembly_open(filename: str) -> HostMonoOpenResult
+    fn mono_image_open_from_data(data: [u8], need_copy: bool, refonly: bool) -> HostMonoOpenResult
+    fn mono_assembly_load_from(image: u64, fname: Option<str>, refonly: bool) -> HostMonoOpenResult
+    fn mono_assembly_get_image(assembly: u64) -> u64
+    fn mono_get_corlib() -> u64
+    fn mono_image_get_name(image: u64) -> u64
+    fn mono_class_from_name(image: u64, ns: str, name: str) -> u64
+    fn mono_class_get_name(klass: u64) -> u64
+    fn mono_class_get_namespace(klass: u64) -> u64
+    fn mono_class_vtable(domain: u64, klass: u64) -> u64
+    fn mono_class_get_method_from_name(klass: u64, name: str, param_count: i32) -> u64
+    fn mono_class_get_field_from_name(klass: u64, name: str) -> u64
+    fn mono_class_get_property_from_name(klass: u64, name: str) -> u64
+    fn mono_class_get_methods(klass: u64, iter: u64) -> HostMonoIterResult
+    fn mono_class_get_fields(klass: u64, iter: u64) -> HostMonoIterResult
+    fn mono_class_get_properties(klass: u64, iter: u64) -> HostMonoIterResult
+    fn mono_method_get_name(method: u64) -> u64
+    fn mono_field_get_name(field: u64) -> u64
+    fn mono_property_get_name(prop: u64) -> u64
+    fn mono_method_desc_new(spec: str, include_namespace: bool) -> u64
+    fn mono_method_desc_search_in_class(desc: u64, klass: u64) -> u64
+    fn mono_method_desc_search_in_image(desc: u64, image: u64) -> u64
+    fn mono_method_desc_free(desc: u64)
+    fn mono_runtime_invoke(method: u64, obj: u64, params_va: u64) -> HostMonoInvokeResult
+    fn mono_add_internal_call(name: str, method_va: u64)
+    fn mono_string_new(domain: u64, text: str) -> u64
+    fn mono_string_new_utf16(domain: u64, units: [u16]) -> u64
+    fn mono_string_to_utf8(string_obj: u64) -> HostMonoUtf8Result
+    fn mono_string_chars(string_obj: u64) -> u64
+    fn mono_string_length(string_obj: u64) -> i32
+    fn mono_free(ptr: u64)
+    fn mono_object_new(domain: u64, klass: u64) -> u64
+    fn mono_runtime_object_init(this_obj: u64)
+    fn mono_runtime_class_init(vtable: u64)
+    fn mono_object_unbox(obj: u64) -> u64
+    fn mono_object_get_class(obj: u64) -> u64
+    fn mono_value_box(domain: u64, klass: u64, val_va: u64) -> u64
+    fn mono_field_get_value(obj: u64, field: u64, val_va: u64)
+    fn mono_field_set_value(obj: u64, field: u64, val_va: u64)
+    fn mono_field_static_get_value(vt: u64, field: u64, val_va: u64)
+    fn mono_field_static_set_value(vt: u64, field: u64, val_va: u64)
+    fn mono_property_get_get_method(prop: u64) -> u64
+    fn mono_property_get_set_method(prop: u64) -> u64
+    fn mono_array_new(domain: u64, eclass: u64, n: u64) -> u64
+    fn mono_array_length(array: u64) -> u64
+    fn mono_array_addr_with_size(array: u64, size: i32, idx: u64) -> u64
+    fn mono_array_element_size(eclass: u64) -> i32
+    fn mono_gchandle_new(obj: u64, pinned: bool) -> u32
+    fn mono_gchandle_new_weakref(obj: u64, track_resurrection: bool) -> u32
+    fn mono_gchandle_get_target(gchandle: u32) -> u64
+    fn mono_gchandle_free(gchandle: u32)
+    /// `0=Object, 1=Int32, 2=UInt32, 3=Int64, 4=Byte, 5=Boolean, 6=Single, 7=Double, 8=String`.
+    fn mono_builtin_class(which: u8) -> u64
+    fn mono_unity_set_vprintf_func(fn_ptr: u64)
+}
+
+/// Default fail-closed `DotnetAuxHost` layer (zero external I/O or handles).
+pub layer DotnetAuxHost.Unavailable: DotnetAuxHost {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn unix_timestamp_secs() -> u32 { 0u32 }
+    fn random_guid_bytes() -> Option<[u8; 16]> { .None }
+    fn sha1_digest(_data: [u8]) -> Option<[u8; 20]> { .None }
+
+    fn translate_win_path(_win_path: str) -> Option<str> { .None }
+    fn read_local_image(_win_path: str, _max_bytes: u64) -> HostBytesResult { .Unavailable }
+    fn file_size(_win_path: str) -> Option<u64> { .None }
+    fn list_subdirs(_win_dir: str) -> Vec<str> { [] }
+    fn clear_dir_contents(_win_dir: str) {}
+
+    fn mscoree_runtime_started() -> bool { false }
+    fn get_clr_runtime_host() -> Option<u64> { .None }
+    fn oleaut_get_error_info(_reserved: u32) -> HostU64HrResult { .Unavailable }
+    fn create_wbem_locator() -> HostU64HrResult { .Unavailable }
+    fn call_com_slot(_obj_va: u64, _slot: u32, _args: [u64]) -> Option<u64> { .None }
+
+    fn coreclr_set_error_writer(_guest_cb: u64) {}
+    fn coreclr_initialize(_e: str, _d: str, _k: [str], _v: [str]) -> HostCoreClrInitResult { .Unavailable }
+    fn coreclr_execute_assembly(_h: u64, _d: u32, _a: [str], _p: str) -> HostU32HrResult { .Unavailable }
+    fn coreclr_create_delegate(_h: u64, _d: u32, _a: str, _t: str, _m: str) -> HostU64HrResult { .Unavailable }
+    fn coreclr_shutdown(_h: u64, _d: u32) -> HostHrResult { .Unavailable }
+    fn coreclr_shutdown_2(_h: u64, _d: u32) -> HostI32HrResult { .Unavailable }
+    fn coreclr_execute_managed_entry(_p: str, _a: [str]) -> HostHrResult { .Unavailable }
+    fn coreclr_execute_managed_method(_p: str, _t: str, _m: str, _a: str) -> HostU32HrResult { .Unavailable }
+
+    fn hostfxr_set_error_writer(_guest_cb: u64) {}
+    fn hostfxr_init_for_cmdline(_a: [str], _h: Option<str>, _r: Option<str>) -> HostU64HrResult { .Unavailable }
+    fn hostfxr_init_for_config(_c: str, _h: Option<str>, _r: Option<str>) -> HostU64HrResult { .Unavailable }
+    fn hostfxr_get_runtime_delegate(_c: u64, _dt: i32) -> HostFxrDelegateResult { .Unavailable }
+    fn hostfxr_del_load_assembly_and_get_fp(_a: str, _t: str, _m: str, _d: Option<str>, _u: bool, _r: u64) -> HostU64HrResult { .Unavailable }
+    fn hostfxr_del_get_fp(_t: str, _m: str, _d: Option<str>, _u: bool, _l: u64, _r: u64) -> HostU64HrResult { .Unavailable }
+    fn hostfxr_del_load_assembly(_a: str, _l: u64, _r: u64) -> HostHrResult { .Unavailable }
+    fn hostfxr_del_load_assembly_bytes(_a: [u8], _s: [u8], _l: u64, _r: u64) -> HostHrResult { .Unavailable }
+    fn hostfxr_run_app(_c: u64) -> HostHrResult { .Unavailable }
+    fn hostfxr_get_property(_c: u64, _n: str) -> HostStrHrResult { .Unavailable }
+    fn hostfxr_set_property(_c: u64, _n: str, _v: Option<str>) -> HostHrResult { .Unavailable }
+    fn hostfxr_get_properties(_c: u64) -> HostPropsResult { .Unavailable }
+    fn hostfxr_close(_c: u64) -> HostHrResult { .Unavailable }
+    fn hostfxr_main_native(_a: [str]) -> HostHrResult { .Unavailable }
+    fn hostfxr_main_startupinfo_native(_a: [str], _h: Option<str>, _r: Option<str>, _p: Option<str>) -> HostHrResult { .Unavailable }
+
+    fn mono_set_dirs(_a: Option<str>, _c: Option<str>) {}
+    fn mono_set_assemblies_path(_p: Option<str>) {}
+    fn mono_config_parse(_f: Option<str>) {}
+    fn mono_jit_init(_d: str) -> u64 { 0u64 }
+    fn mono_jit_init_version(_d: str, _v: Option<str>) -> u64 { 0u64 }
+    fn mono_jit_cleanup(_d: u64) {}
+    fn mono_jit_exec(_d: u64, _a: u64, _args: [str]) -> i32 { -1i32 }
+    fn mono_domain_get() -> u64 { 0u64 }
+    fn mono_get_root_domain() -> u64 { 0u64 }
+    fn mono_domain_set(_d: u64, _f: i32) -> bool { false }
+    fn mono_thread_attach(_d: u64) -> u64 { 0u64 }
+    fn mono_thread_detach(_t: u64) {}
+    fn mono_thread_current() -> u64 { 0u64 }
+    fn mono_domain_assembly_open(_d: u64, _n: str) -> u64 { 0u64 }
+    fn mono_assembly_open(_f: str) -> HostMonoOpenResult { .Unavailable }
+    fn mono_image_open_from_data(_d: [u8], _nc: bool, _ro: bool) -> HostMonoOpenResult { .Unavailable }
+    fn mono_assembly_load_from(_i: u64, _f: Option<str>, _ro: bool) -> HostMonoOpenResult { .Unavailable }
+    fn mono_assembly_get_image(_a: u64) -> u64 { 0u64 }
+    fn mono_get_corlib() -> u64 { 0u64 }
+    fn mono_image_get_name(_i: u64) -> u64 { 0u64 }
+    fn mono_class_from_name(_i: u64, _ns: str, _n: str) -> u64 { 0u64 }
+    fn mono_class_get_name(_k: u64) -> u64 { 0u64 }
+    fn mono_class_get_namespace(_k: u64) -> u64 { 0u64 }
+    fn mono_class_vtable(_d: u64, _k: u64) -> u64 { 0u64 }
+    fn mono_class_get_method_from_name(_k: u64, _n: str, _pc: i32) -> u64 { 0u64 }
+    fn mono_class_get_field_from_name(_k: u64, _n: str) -> u64 { 0u64 }
+    fn mono_class_get_property_from_name(_k: u64, _n: str) -> u64 { 0u64 }
+    fn mono_class_get_methods(_k: u64, _it: u64) -> HostMonoIterResult { .Unavailable }
+    fn mono_class_get_fields(_k: u64, _it: u64) -> HostMonoIterResult { .Unavailable }
+    fn mono_class_get_properties(_k: u64, _it: u64) -> HostMonoIterResult { .Unavailable }
+    fn mono_method_get_name(_m: u64) -> u64 { 0u64 }
+    fn mono_field_get_name(_f: u64) -> u64 { 0u64 }
+    fn mono_property_get_name(_p: u64) -> u64 { 0u64 }
+    fn mono_method_desc_new(_s: str, _inc: bool) -> u64 { 0u64 }
+    fn mono_method_desc_search_in_class(_d: u64, _k: u64) -> u64 { 0u64 }
+    fn mono_method_desc_search_in_image(_d: u64, _i: u64) -> u64 { 0u64 }
+    fn mono_method_desc_free(_d: u64) {}
+    fn mono_runtime_invoke(_m: u64, _o: u64, _p: u64) -> HostMonoInvokeResult { .Unavailable }
+    fn mono_add_internal_call(_n: str, _m: u64) {}
+    fn mono_string_new(_d: u64, _t: str) -> u64 { 0u64 }
+    fn mono_string_new_utf16(_d: u64, _u: [u16]) -> u64 { 0u64 }
+    fn mono_string_to_utf8(_s: u64) -> HostMonoUtf8Result { .Unavailable }
+    fn mono_string_chars(_s: u64) -> u64 { 0u64 }
+    fn mono_string_length(_s: u64) -> i32 { 0i32 }
+    fn mono_free(_p: u64) {}
+    fn mono_object_new(_d: u64, _k: u64) -> u64 { 0u64 }
+    fn mono_runtime_object_init(_o: u64) {}
+    fn mono_runtime_class_init(_v: u64) {}
+    fn mono_object_unbox(_o: u64) -> u64 { 0u64 }
+    fn mono_object_get_class(_o: u64) -> u64 { 0u64 }
+    fn mono_value_box(_d: u64, _k: u64, _v: u64) -> u64 { 0u64 }
+    fn mono_field_get_value(_o: u64, _f: u64, _v: u64) {}
+    fn mono_field_set_value(_o: u64, _f: u64, _v: u64) {}
+    fn mono_field_static_get_value(_vt: u64, _f: u64, _v: u64) {}
+    fn mono_field_static_set_value(_vt: u64, _f: u64, _v: u64) {}
+    fn mono_property_get_get_method(_p: u64) -> u64 { 0u64 }
+    fn mono_property_get_set_method(_p: u64) -> u64 { 0u64 }
+    fn mono_array_new(_d: u64, _e: u64, _n: u64) -> u64 { 0u64 }
+    fn mono_array_length(_a: u64) -> u64 { 0u64 }
+    fn mono_array_addr_with_size(_a: u64, _s: i32, _i: u64) -> u64 { 0u64 }
+    fn mono_array_element_size(_e: u64) -> i32 { 0i32 }
+    fn mono_gchandle_new(_o: u64, _p: bool) -> u32 { 0u32 }
+    fn mono_gchandle_new_weakref(_o: u64, _tr: bool) -> u32 { 0u32 }
+    fn mono_gchandle_get_target(_h: u32) -> u64 { 0u64 }
+    fn mono_gchandle_free(_h: u32) {}
+    fn mono_builtin_class(_w: u8) -> u64 { 0u64 }
+    fn mono_unity_set_vprintf_func(_f: u64) {}
+}

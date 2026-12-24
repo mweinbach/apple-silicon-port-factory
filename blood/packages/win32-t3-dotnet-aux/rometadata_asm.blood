@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/rometadata/assembly.rs (companion to
+// Wine 11.23 / 12.0-rc2 dlls/rometadata/assembly.c).
+// Copyright 2025 Vibhav Pant
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `IMetaDataAssemblyImport` (`17` slots, view `2` of `RoScopeObj`).
+namespace win32_t3_dotnet_aux
+
+priv fn asm_row_index(token: u32, table: u32) -> Option<u64> {
+    if (token >> 24u32) != table { return .None }
+    let rid = token & 0x00FF_FFFFu32
+    if rid == 0u32 { .None } else { .Some((rid - 1u32).to_u64()) }
+}
+
+priv fn asm_write_name(
+    s: str,
+    buf: u64,
+    cap: u32,
+    count_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let needed = utf16_len(s) + 1u64
+    let check_units = min_u64(needed, cap.to_u64())
+    if buf != 0u64 && !is_accessible(buf, check_units * 2u64, true) {
+        return E_POINTER
+    }
+    ro_write_wide_meta(s, buf, cap, count_va)
+    if buf != 0u64 && cap.to_u64() < needed { CLDB_S_TRUNCATION } else { S_OK }
+}
+
+priv fn asm_write_blob(
+    sc: RoScopeObj,
+    index: u32,
+    out_va: u64,
+    len_va: u64,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys } {
+    let (ptr, size) = if index == 0u32 {
+        (0u64, 0u32)
+    } else {
+        let .Some(pair) = ro_blob_guest_ptr(sc, index) else { return .Err(CLDB_E_FILE_CORRUPT) }
+        pair
+    }
+    if out_va != 0u64 { let _ = guest_wr_u64(out_va, ptr) }
+    if len_va != 0u64 { let _ = guest_wr_u32(len_va, size) }
+    .Ok(size)
+}
+
+priv fn asm_write_metadata(
+    sc: RoScopeObj,
+    row: MdAssemblyRow,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if out_va == 0u64 { return S_OK }
+    if !is_accessible(out_va, 56u64, true) { return E_POINTER }
+    let locale_va = guest_rd_u64(out_va + 8u64) ?? 0u64
+    let count_va = out_va + 16u64
+    let cap = guest_rd_u32(count_va) ?? 0u32
+    let hr = asm_write_name(md_get_string(sc.image, row.culture), locale_va, cap, count_va)
+    if hr < 0i32 { return hr }
+    for i in 0u64..4u64 {
+        let _ = guest_wr_u16(out_va + i * 2u64, row.version[i])
+    }
+    let _ = guest_wr_u32(out_va + 32u64, 0u32)
+    let _ = guest_wr_u32(out_va + 48u64, 0u32)
+    hr
+}
+
+priv fn asm_get_assembly(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let .Some(idx) = asm_row_index(a.u32(1u64), 0x20u32) else { return CLDB_E_RECORD_NOTFOUND }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    if idx >= sc.image.assemblies.len() { return CLDB_E_RECORD_NOTFOUND }
+    let row = sc.image.assemblies[idx]
+    let size = match asm_write_blob(sc, row.public_key, a.r8, a.r9) {
+        .Ok(s) => s
+        .Err(hr) => return hr
+    }
+    let hr = asm_write_metadata(sc, row, a.arg(8u64))
+    if hr < 0i32 { return hr }
+    if a.arg(4u64) != 0u64 { let _ = guest_wr_u32(a.arg(4u64), row.hash_alg) }
+    let f = if size != 0u32 { row.flags | 1u32 } else { row.flags }
+    if a.arg(9u64) != 0u64 { let _ = guest_wr_u32(a.arg(9u64), f) }
+    let buf = a.arg(5u64)
+    let cnt = a.arg(7u64)
+    if buf == 0u64 && cnt == 0u64 { hr } else { asm_write_name(md_get_string(sc.image, row.name), buf, a.u32(6u64), cnt) }
+}
+
+priv fn asm_get_reference(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let .Some(idx) = asm_row_index(a.u32(1u64), 0x23u32) else { return CLDB_E_RECORD_NOTFOUND }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    if idx >= sc.image.assembly_refs.len() { return CLDB_E_RECORD_NOTFOUND }
+    let row = sc.image.assembly_refs[idx]
+    if asm_write_blob(sc, row.public_key, a.r8, a.r9).is_err()
+        || asm_write_blob(sc, row.hash_value, a.arg(8u64), a.arg(9u64)).is_err()
+    {
+        return CLDB_E_FILE_CORRUPT
+    }
+    let hr = asm_write_metadata(sc, row, a.arg(7u64))
+    if hr < 0i32 { return hr }
+    if a.arg(10u64) != 0u64 { let _ = guest_wr_u32(a.arg(10u64), row.flags) }
+    let buf = a.arg(4u64)
+    let cnt = a.arg(6u64)
+    if buf == 0u64 && cnt == 0u64 { hr } else { asm_write_name(md_get_string(sc.image, row.name), buf, a.u32(5u64), cnt) }
+}
+
+priv fn asm_get_file(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let .Some(idx) = asm_row_index(a.u32(1u64), 0x26u32) else { return CLDB_E_RECORD_NOTFOUND }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    if idx >= sc.image.files.len() { return CLDB_E_RECORD_NOTFOUND }
+    let row = sc.image.files[idx]
+    if asm_write_blob(sc, row.hash_value, a.arg(5u64), a.arg(6u64)).is_err() { return CLDB_E_FILE_CORRUPT }
+    if a.arg(7u64) != 0u64 { let _ = guest_wr_u32(a.arg(7u64), row.flags) }
+    asm_write_name(md_get_string(sc.image, row.name), a.r8, a.u32(3u64), a.arg(4u64))
+}
+
+priv fn asm_get_export(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let .Some(idx) = asm_row_index(a.u32(1u64), 0x27u32) else { return CLDB_E_RECORD_NOTFOUND }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    if idx >= sc.image.exported_types.len() { return CLDB_E_RECORD_NOTFOUND }
+    let row = sc.image.exported_types[idx]
+    if a.arg(5u64) != 0u64 { let _ = guest_wr_u32(a.arg(5u64), row.implementation) }
+    if a.arg(6u64) != 0u64 { let _ = guest_wr_u32(a.arg(6u64), row.type_def_id) }
+    if a.arg(7u64) != 0u64 { let _ = guest_wr_u32(a.arg(7u64), row.flags) }
+    let ns = md_get_string(sc.image, row.ns)
+    let ty = md_get_string(sc.image, row.name)
+    let full = if ns.is_empty() { move ty } else { "$ns.$ty" }
+    asm_write_name(full, a.r8, a.u32(3u64), a.arg(4u64))
+}
+
+priv fn asm_get_resource(st: DotnetAuxState, scope_id: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let .Some(idx) = asm_row_index(a.u32(1u64), 0x28u32) else { return CLDB_E_RECORD_NOTFOUND }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    if idx >= sc.image.manifest_resources.len() { return CLDB_E_RECORD_NOTFOUND }
+    let row = sc.image.manifest_resources[idx]
+    if a.arg(5u64) != 0u64 { let _ = guest_wr_u32(a.arg(5u64), row.implementation) }
+    if a.arg(6u64) != 0u64 { let _ = guest_wr_u32(a.arg(6u64), row.offset) }
+    if a.arg(7u64) != 0u64 { let _ = guest_wr_u32(a.arg(7u64), row.flags) }
+    asm_write_name(md_get_string(sc.image, row.name), a.r8, a.u32(3u64), a.arg(4u64))
+}
+
+priv fn asm_find_export(
+    st: DotnetAuxState,
+    scope_id: u32,
+    query_va: u64,
+    enclosing: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(full) = read_wide_z_strict(query_va, 32_768u64) else { return E_INVALIDARG }
+    let (ns, ty) = match rsplit_once_byte(full, 46u8) {
+        .Some(pair) => move pair
+        .None => ("", move full)
+    }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    for i in 0u64..sc.image.exported_types.len() {
+        let r = sc.image.exported_types[i]
+        let parent = if (r.implementation >> 24u32) == 0x27u32 { r.implementation } else { 0u32 }
+        if parent == enclosing && md_get_string(sc.image, r.name) == ty && md_get_string(sc.image, r.ns) == ns {
+            let _ = guest_wr_u32(out_va, 0x2700_0001u32 + i.to_u32())
+            return S_OK
+        }
+    }
+    CLDB_E_RECORD_NOTFOUND
+}
+
+priv fn asm_find_resource(
+    st: DotnetAuxState,
+    scope_id: u32,
+    query_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if out_va == 0u64 { return E_POINTER }
+    let .Some(full) = read_wide_z_strict(query_va, 32_768u64) else { return E_INVALIDARG }
+    let .Some(sc) = st.ro_scopes.get_view(scope_id) else { return E_INVALIDARG }
+    for i in 0u64..sc.image.manifest_resources.len() {
+        if md_get_string(sc.image, sc.image.manifest_resources[i].name) == full {
+            let _ = guest_wr_u32(out_va, 0x2800_0001u32 + i.to_u32())
+            return S_OK
+        }
+    }
+    CLDB_E_RECORD_NOTFOUND
+}
+
+priv fn asm_has_bad_private_component(p: str) -> bool {
+    if p.is_empty() { return false }
+    let b0 = p.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 { return true }
+    let start: u64 = 0u64
+    for i in 0u64..(p.len() + 1u64) {
+        let is_sep = i == p.len() || p.byte(i) == 47u8 || p.byte(i) == 92u8
+        if i < p.len() && p.byte(i) == 58u8 { return true }
+        if is_sep {
+            let comp = slice_str_bytes(p, start, i)
+            if comp == "." || comp == ".." || comp.ends_with(" ") { return true }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn asm_find_assemblies(
+    mut st: DotnetAuxState,
+    a: Win64Args,
+) -> i32 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    let base_va = a.rdx
+    let private_va = a.r8
+    let query_va = a.r9
+    let out_va = a.arg(4u64)
+    let max_cnt = a.u32(5u64)
+    let count_va = a.arg(6u64)
+    if query_va == 0u64 { return E_INVALIDARG }
+    let max_bytes = checked_mul64(max_cnt.to_u64(), 8u64) ?? std.u64.MAX
+    if count_va == 0u64
+        || !is_accessible(count_va, 4u64, true)
+        || (max_cnt != 0u32 && (out_va == 0u64 || !is_accessible(out_va, max_bytes, true)))
+    {
+        return E_POINTER
+    }
+    let _ = guest_wr_u32(count_va, 0u32)
+    let .Some(display) = read_wide_z_strict(query_va, 32_768u64) else { return E_INVALIDARG }
+    let identity = match parse_identity_query(display) { .Ok(q) => move q, .Err(hr) => return hr }
+    let dirs: Vec<str> = []
+    let app = ""
+    if base_va != 0u64 {
+        let .Some(base_s) = read_wide_z_strict(base_va, 32_768u64) else { return E_INVALIDARG }
+        if base_s.is_empty() { return E_INVALIDARG }
+        app = trim_trailing_seps(base_s)
+        dirs.push("")
+        if private_va != 0u64 {
+            let .Some(paths_s) = read_wide_z_strict(private_va, 32_768u64) else { return E_INVALIDARG }
+            let parts = paths_s.split(";")
+            for i in 0u64..parts.len() {
+                if parts[i].is_empty() { continue }
+                if asm_has_bad_private_component(parts[i]) { return E_INVALIDARG }
+                dirs.push(trim_trailing_seps(parts[i]))
+            }
+        }
+    }
+    if !DotnetAuxHost.mscoree_runtime_started() { return CO_E_NOTINITIALIZED }
+    if max_cnt == 0u32 { return S_FALSE }
+
+    let candidates = fusion_metadata_candidate_paths_with_host(st, identity.simple)
+    let simple = identity.simple.clone()
+    let has_cult = identity.has_culture && !identity.culture.is_empty()
+    let cult = identity.culture.clone()
+    for i in 0u64..dirs.len() {
+        let dir = if dirs[i].is_empty() { app.clone() } else { "$app\\${dirs[i]}" }
+        let root = if has_cult { "$dir\\$cult" } else { move dir }
+        candidates.push("$root\\$simple.dll")
+        candidates.push("$root\\$simple\\$simple.dll")
+        candidates.push("$root\\$simple.exe")
+        candidates.push("$root\\$simple\\$simple.exe")
+    }
+    let found = 0u32
+    let seen: Set<str> = Set.new()
+    for i in 0u64..candidates.len() {
+        if found == max_cnt { break }
+        let cand = candidates[i].clone()
+        if cand.len() >= 2u64 {
+            let b0 = cand.byte(0u64)
+            let b1 = cand.byte(1u64)
+            if (b0 == 47u8 || b0 == 92u8) && (b1 == 47u8 || b1 == 92u8) { continue }
+        }
+        let .Ok(bytes) = ro_read_image_by_path(cand) else { continue }
+        if bytes.len() < 2u64 || bytes[0u64] != 77u8 || bytes[1u64] != 90u8 { continue }
+        if !seen.insert(ascii_lower(cand)) { continue }
+        let .Some(img) = md_parse_bytes(bytes.view_of()) else { continue }
+        if !identity_query_matches(identity, img, bytes.view_of()) { continue }
+        let va = match ro_open_parsed_scope(mut st, move img, cand, IID_IMETADATA_ASSEMBLY_IMPORT) {
+            .Ok(p) => p
+            .Err(hr) => return hr
+        }
+        let _ = guest_wr_u64(out_va + found.to_u64() * 8u64, va)
+        found += 1u32
+        let _ = guest_wr_u32(count_va, found)
+    }
+    if found == 0u32 { S_FALSE } else { S_OK }
+}
+
+priv fn dispatch_ro_assembly_slot(
+    mut st: DotnetAuxState,
+    slot: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DotnetAuxHost } {
+    if slot == 0u32 { return i32_to_rax(ro_scope_qi(mut st, a.rcx, 2u32, a.rdx, a.r8)) }
+    if slot == 1u32 { return ro_scope_addref(mut st, a.rcx, 2u32).to_u64() }
+    if slot == 2u32 { return ro_scope_release(mut st, a.rcx, 2u32).to_u64() }
+    let .Some(e) = lookup_com(st, a.rcx, KIND_RO_SCOPE) else {
+        return if slot == 15u32 { 0u64 } else { i32_to_rax(E_INVALIDARG) }
+    }
+    if e.view != 2u32 {
+        return if slot == 15u32 { 0u64 } else { i32_to_rax(E_INVALIDARG) }
+    }
+    match slot {
+        3u32 => i32_to_rax(asm_get_assembly(st, e.id, a))
+        4u32 => i32_to_rax(asm_get_reference(st, e.id, a))
+        5u32 => i32_to_rax(asm_get_file(st, e.id, a))
+        6u32 => i32_to_rax(asm_get_export(st, e.id, a))
+        7u32 => i32_to_rax(asm_get_resource(st, e.id, a))
+        8u32 | 9u32 | 10u32 | 11u32 => {
+            let max_c = a.u32(3u64)
+            if max_c != 0u32 && a.r8 == 0u64 { return i32_to_rax(E_POINTER) }
+            let tbl = match slot {
+                8u32 => 0x23u32
+                9u32 => 0x26u32
+                10u32 => 0x27u32
+                _ => 0x28u32
+            }
+            i32_to_rax(ro_enum_step(mut st, e.id, a.rdx, 0u8, tbl, a.r8, max_c, a.arg(4u64)))
+        }
+        12u32 => { // GetAssemblyFromScope
+            if a.rdx == 0u64 { return i32_to_rax(E_POINTER) }
+            let .Some(sc) = st.ro_scopes.get_view(e.id) else { return i32_to_rax(E_INVALIDARG) }
+            if sc.image.table_counts[0x20u64] == 0u32 { return i32_to_rax(CLDB_E_RECORD_NOTFOUND) }
+            let _ = guest_wr_u32(a.rdx, 0x2000_0001u32)
+            i32_to_rax(S_OK)
+        }
+        13u32 => i32_to_rax(asm_find_export(st, e.id, a.rdx, a.u32(2u64), a.r9))
+        14u32 => i32_to_rax(asm_find_resource(st, e.id, a.rdx, a.r8))
+        15u32 => { ro_close_enum_by_id(mut st, e.id, a.rdx); 0u64 }
+        16u32 => i32_to_rax(asm_find_assemblies(mut st, a))
+        _ => i32_to_rax(E_NOTIMPL)
+    }
+}
