@@ -131,16 +131,18 @@ priv fn loop_insn_read_mask(ins: x86_ir.DecodedInsn) -> u16 {
     } else {
         0u8
     }
-    for oi in start_op..ins.op_count {
-        let op = ins.op(oi)
-        if op.kind == .Reg && op.reg.is_gpr() {
-            m |= 1u16 << op.reg.index().to_u16()
-        } else if op.kind == .Mem {
-            if !op.mem.base.is_none() && op.mem.base.is_gpr() {
-                m |= 1u16 << op.mem.base.index().to_u16()
-            }
-            if !op.mem.index.is_none() && op.mem.index.is_gpr() {
-                m |= 1u16 << op.mem.index.index().to_u16()
+    if start_op < ins.op_count {
+        for oi in start_op..ins.op_count {
+            let op = ins.op(oi)
+            if op.kind == .Reg && op.reg.is_gpr() {
+                m |= 1u16 << op.reg.index().to_u16()
+            } else if op.kind == .Mem {
+                if !op.mem.base.is_none() && op.mem.base.is_gpr() {
+                    m |= 1u16 << op.mem.base.index().to_u16()
+                }
+                if !op.mem.index.is_none() && op.mem.index.is_gpr() {
+                    m |= 1u16 << op.mem.index.index().to_u16()
+                }
             }
         }
     }
@@ -506,6 +508,9 @@ priv fn emit_loop_body_copy(
     mut facts: OptFacts,
     mut stats: RegionStats,
 ) -> bool {
+    if n < 2u64 || n > OPT_LOOP_MAX_INSNS || n > insns.len() || live.len() < n {
+        return false
+    }
     let body_n = n - 1u64
     for i in 0u64..body_n {
         let bit: u16 = 1u16 << i.to_u16()
@@ -540,7 +545,7 @@ priv fn compile_counted_loop(
     stub_opts: StubCompileOptions,
 ) -> Option<CompiledRegion> {
     let n = plan.insn_count.to_u64()
-    if n < 2u64 || n > OPT_LOOP_MAX_INSNS || n > insns.len() {
+    if n < 2u64 || n > OPT_LOOP_MAX_INSNS || n > insns.len() || n > opts.max_insns.to_u64() {
         return .None
     }
     let n32 = n.to_u32()

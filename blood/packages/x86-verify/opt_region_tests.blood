@@ -1,7 +1,7 @@
 /// Phase 3 differential verification suite (`opt_region` & `opt_loops`).
 ///
 /// Compares `x86_interp` against `x86_jit` (`opt_region = false` AND `opt_region = true`,
-/// both unpinned and pinned) across 44 independent tests covering:
+/// both unpinned and pinned) across 50 independent tests covering:
 /// - Known-bits & constant tracking (imm, xor/sub self, and/or/xor/shl/shr/sar, movzx/movsx/
 ///   movsxd, lea, 32-bit zero-ext, high-8 partial writes, add/sub carry propagation)
 /// - Copy propagation, redundant move/imm/zext elision, re-rooting, and invalidation
@@ -1178,4 +1178,465 @@ test "opt44 prewarm_code opt_region=true determinism and Tier 4 round-trip on mu
     assert r1.stats == r2.stats
     assert r1.image.opt == r2.image.opt
     assert aot_format.knob_bit_set(r1.key.knobs, x86_aot_cache.KNOB_BIT_OPT_REGION)
+}
+
+// ---------------------------------------------------------------------------
+// 45–50: Region-size boundary, huge-entry, loop-backedge, and edge regressions
+// ---------------------------------------------------------------------------
+
+priv fn or_decode_all_blocks_cap(
+    code_va: u64,
+    code_len: u64,
+    entry_va: u64,
+    max_blk: u64,
+    mut dc: x86_exec.DecodeCache,
+) -> Vec<x86_jit.RegionBlock> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<x86_jit.RegionBlock> = []
+    let seen: Set<u64> = Set.new()
+    let q: Vec<u64> = [entry_va]
+    let _ = seen.insert(entry_va)
+    let qi: u64 = 0u64
+    let end_va = code_va + code_len
+    while qi < q.len() && out.len() < 32u64 {
+        let va = q[qi]
+        qi += 1u64
+        if va < code_va || va >= end_va {
+            continue
+        }
+        let insns: Vec<x86_ir.DecodedInsn> = []
+        let cur = va
+        while insns.len() < max_blk && cur < end_va {
+            let .Ok(ins) = (try dc.decode_guest(cur)) else { break }
+            if !ins.is_valid() || ins.len == 0u8 || ins.mnemonic == .Int3 {
+                break
+            }
+            let flow = ins.flow
+            let nxt = ins.next_ip()
+            if nxt > end_va || nxt <= cur {
+                break
+            }
+            insns.push(move ins)
+            cur = nxt
+            if flow != .Next {
+                break
+            }
+        }
+        if insns.is_empty() {
+            continue
+        }
+        match x86_jit.classify_region_term(insns.view_of(), insns.len()) {
+            .Fallthrough { next_rip } => if seen.insert(next_rip) { q.push(next_rip) }
+            .Jump { target } => if seen.insert(target) { q.push(target) }
+            .Cond { fall_rip, taken_rip, .. } => {
+                if seen.insert(fall_rip) { q.push(fall_rip) }
+                if seen.insert(taken_rip) { q.push(taken_rip) }
+            }
+            .Call { target, ret_rip } => {
+                if seen.insert(target) { q.push(target) }
+                if seen.insert(ret_rip) { q.push(ret_rip) }
+            }
+            _ => {}
+        }
+        out.push(x86_jit.RegionBlock {
+            entry_rip: va
+            insns: move insns
+            exit_live_flags: x86_jit.FLAG_ALL
+            is_leaf_callee: false
+        })
+    }
+    out
+}
+
+priv fn or_compile_region_cap(
+    code: [u8],
+    max_blk: u64,
+    opts: x86_jit.JitOptions,
+) -> (x86_jit.Region, x86_jit.CompiledRegion) needs { port_guest_mem.GuestMemSys, std.r#test.Asserts } fails { port_guest_mem.MemError, x86_jit.JitError } {
+    let ps = port_guest_mem.page_size()
+    let pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+    defer { let _ = try port_guest_mem.vm_free(pg, ps) }
+    port_guest_mem.fill(pg, 0xCCu8, ps)?
+    port_guest_mem.write_from(pg, code)?
+    let dc = x86_exec.DecodeCache.new()
+    let blks = or_decode_all_blocks_cap(pg, code.len(), pg, max_blk, mut dc)
+    let cands: Vec<x86_jit.RegionBlock> = []
+    for i in 1u64..blks.len() {
+        let b = blks[i]
+        let iv: Vec<x86_ir.DecodedInsn> = Vec.with_capacity(b.insns.len())
+        for k in 0u64..b.insns.len() {
+            iv.push(x86_jit.clone_decoded_insn(b.insns[k]))
+        }
+        cands.push(x86_jit.RegionBlock { entry_rip: b.entry_rip, insns: move iv, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false })
+    }
+    let no_s: [u64; 0] = []
+    let reg = x86_jit.build_forward_region(blks[0u64].insns.view_of(), cands.view_of(), 0u64, no_s, x86_jit.FLAG_ALL)
+    let .Compiled(cr) = move x86_jit.compile_region_outcome_with_stats(reg, opts, x86_jit.StubCompileOptions.default())? else {
+        std.r#test.assert_msg(false, "expected region compile success")
+        fail .EmptyBlock
+    }
+    (move reg, move cr)
+}
+
+/// Build `(entry_n - 2) * inc eax; test edi, edi; je +4; add eax, 10; ret; add eax, 20; ret`.
+priv fn or_make_long_branch_code(entry_n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(entry_n * 2u64 + 8u64)
+    let incs = if entry_n > 2u64 { entry_n - 2u64 } else { 0u64 }
+    for _ in 0u64..incs {
+        out.push(0xFFu8)
+        out.push(0xC0u8)
+    }
+    // `test edi, edi; je +4`
+    out.push(0x85u8)
+    out.push(0xFFu8)
+    out.push(0x74u8)
+    out.push(0x04u8)
+    // Fallthrough: `add eax, 10; ret`
+    out.push(0x83u8)
+    out.push(0xC0u8)
+    out.push(0x0Au8)
+    out.push(0xC3u8)
+    // Taken: `add eax, 20; ret`
+    out.push(0x83u8)
+    out.push(0xC0u8)
+    out.push(0x14u8)
+    out.push(0xC3u8)
+    out
+}
+
+/// Build `10 * inc eax; (entry_n - 12) * nop; dec ecx; jnz 0; ret` (`12 <= entry_n <= 116`).
+priv fn or_make_long_loop_code(entry_n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(entry_n + 16u64)
+    for _ in 0u64..10u64 {
+        out.push(0xFFu8)
+        out.push(0xC0u8)
+    }
+    let nops = if entry_n > 12u64 { entry_n - 12u64 } else { 0u64 }
+    for _ in 0u64..nops {
+        out.push(0x90u8)
+    }
+    // `dec ecx; jnz rel8; ret`
+    out.push(0xFFu8)
+    out.push(0xC9u8)
+    out.push(0x75u8)
+    let end_off = out.len() + 1u64
+    out.push((256u64 - end_off).to_u8())
+    out.push(0xC3u8)
+    out
+}
+
+test "opt45 32-insn exact OPT_REGION_MAX_INSNS entry block skips merge without trap" {
+    let c32 = or_make_long_branch_code(32u64)
+    let c30 = or_make_long_branch_code(30u64)
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        for edi in [0u64, 1u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = edi
+            or_diff_simple("entry_32_e$edi", c32.view_of(), c)?
+            or_diff_simple("entry_30_e$edi", c30.view_of(), c)?
+        }
+        let po = or_make_opts(true, true, false, false)
+        let (r32, cr32) = or_compile_region_cap(c32.view_of(), 128u64, po)?
+        assert r32.blocks.len() == 1u64
+        assert r32.total_insns == 32u64
+        assert r32.cloned_insns == 0u64
+        assert cr32.entry_insn_count == 32u32
+        // 30-insn entry leaves room for one 2-insn forward target (exact 32 total), rejecting the other.
+        let (r30, _) = or_compile_region_cap(c30.view_of(), 128u64, po)?
+        assert r30.blocks.len() == 2u64
+        assert r30.total_insns == x86_jit.OPT_REGION_MAX_INSNS
+        assert r30.cloned_insns == 2u64
+    }
+}
+
+test "opt46 40-insn entry block ending in jcc or leaf call does not underflow" {
+    let c40 = or_make_long_branch_code(40u64)
+    // 39 * `inc eax` (78 B); `call +1` (5 B); `ret` (1 B); leaf: `lea rax, [rax+5]; ret` (5 B).
+    let c40_call: Vec<u8> = Vec.with_capacity(90u64)
+    for _ in 0u64..39u64 {
+        c40_call.push(0xFFu8)
+        c40_call.push(0xC0u8)
+    }
+    c40_call.push(0xE8u8)
+    c40_call.push(0x01u8)
+    c40_call.push(0x00u8)
+    c40_call.push(0x00u8)
+    c40_call.push(0x00u8)
+    c40_call.push(0xC3u8)
+    c40_call.push(0x48u8)
+    c40_call.push(0x8Du8)
+    c40_call.push(0x40u8)
+    c40_call.push(0x05u8)
+    c40_call.push(0xC3u8)
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let empty: [u8; 0] = []
+        for edi in [0u64, 1u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = edi
+            or_diff_simple("entry_40_e$edi", c40.view_of(), c)?
+        }
+        or_diff_4way("entry_40_call", c40_call.view_of(), or_base_cpu(), empty, 0u16, 256u64, false, false, true, true, 0u64)?
+        let po = or_make_opts(true, true, false, false)
+        let (r40, cr40) = or_compile_region_cap(c40.view_of(), 128u64, po)?
+        assert r40.blocks.len() == 1u64
+        assert r40.total_insns == 40u64
+        assert r40.cloned_insns == 0u64
+        assert cr40.entry_insn_count == 40u32
+        let (rc, crc) = or_compile_region_cap(c40_call.view_of(), 128u64, po)?
+        assert rc.blocks.len() == 1u64
+        assert rc.leaf_callees.is_empty()
+        assert rc.total_insns == 40u64
+        assert rc.cloned_insns == 0u64
+        assert crc.entry_insn_count == 40u32
+    }
+}
+
+test "opt47 64-insn and 80-insn entry blocks ending in jcc stay single-block with 4-way parity" {
+    let c64 = or_make_long_branch_code(64u64)
+    let c80 = or_make_long_branch_code(80u64)
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let empty: [u8; 0] = []
+        for edi in [0u64, 1u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RDI] = edi
+            or_diff_4way("entry_64_e$edi", c64.view_of(), c, empty, 0u16, 256u64, false, false, false, true, 0u64)?
+            or_diff_4way("entry_80_e$edi", c80.view_of(), c, empty, 0u16, 256u64, false, false, false, true, 0u64)?
+        }
+        let po64 = or_make_opts(true, true, false, false)
+        let (r64, cr64) = or_compile_region_cap(c64.view_of(), 128u64, po64)?
+        assert r64.blocks.len() == 1u64
+        assert r64.total_insns == 64u64
+        assert r64.cloned_insns == 0u64
+        assert cr64.entry_insn_count == 64u32
+        let (r80_cap, cr80_cap) = or_compile_region_cap(c80.view_of(), 128u64, po64)?
+        assert r80_cap.blocks.len() == 1u64
+        assert r80_cap.total_insns == 80u64
+        assert cr80_cap.entry_insn_count == 64u32
+        let po128 = or_make_opts(true, true, false, false)
+        po128.max_insns = 128u32
+        let (r80, cr80) = or_compile_region_cap(c80.view_of(), 128u64, po128)?
+        assert r80.blocks.len() == 1u64
+        assert r80.total_insns == 80u64
+        assert cr80.entry_insn_count == 80u32
+    }
+}
+
+test "opt48 huge 40-insn and 64-insn entry blocks with loop backedge keep exact 4-way parity" {
+    let l40 = or_make_long_loop_code(40u64)
+    let l64 = or_make_long_loop_code(64u64)
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let empty: [u8; 0] = []
+        for iters in [1u64, 3u64] {
+            let c = or_base_cpu()
+            c.gpr[x86_cpu.GPR_RAX] = 0u64
+            c.gpr[x86_cpu.GPR_RCX] = iters
+            or_diff_4way("huge_loop_40_$iters", l40.view_of(), c, empty, 0u16, 512u64, false, false, false, true, 0u64)?
+            or_diff_4way("huge_loop_64_$iters", l64.view_of(), c, empty, 0u16, 512u64, false, false, false, true, 0u64)?
+        }
+        let clim = or_base_cpu()
+        clim.gpr[x86_cpu.GPR_RAX] = 0u64
+        clim.gpr[x86_cpu.GPR_RCX] = 10u64
+        or_diff_4way("huge_loop_64_lim", l64.view_of(), clim, empty, 0u16, 100u64, false, false, false, true, 0u64)?
+        let po = or_make_opts(true, true, false, false)
+        let (r40, cr40) = or_compile_region_cap(l40.view_of(), 128u64, po)?
+        let (r64, cr64) = or_compile_region_cap(l64.view_of(), 128u64, po)?
+        assert r40.blocks.len() == 1u64 && r40.total_insns == 40u64 && cr40.stats.loops_unrolled == 0u32
+        assert r64.blocks.len() == 1u64 && r64.total_insns == 64u64 && cr64.stats.loops_unrolled == 0u32
+        assert x86_jit.detect_counted_loop(r40.blocks[0u64].insns.view_of(), po).is_none()
+        assert x86_jit.detect_counted_loop(r64.blocks[0u64].insns.view_of(), po).is_none()
+    }
+}
+
+test "opt49 chain hitting exact cloned_insns == OPT_REGION_MAX_CLONED stops cleanly" {
+    // B0 (2): `inc eax; jmp +1` [pad `nop`]
+    // B1 (6): 5*`inc eax; jmp +1` [pad `nop`]
+    // B2 (6): 5*`inc eax; jmp +1` [pad `nop`] -> cloned = 12 == OPT_REGION_MAX_CLONED
+    // B3 (2): `inc eax; ret` -> must not be merged
+    let chain: Vec<u8> = Vec.with_capacity(40u64)
+    for cnt in [1u64, 5u64, 5u64] {
+        for _ in 0u64..cnt {
+            chain.push(0xFFu8)
+            chain.push(0xC0u8)
+        }
+        chain.push(0xEBu8)
+        chain.push(0x01u8)
+        chain.push(0x90u8)
+    }
+    chain.push(0xFFu8)
+    chain.push(0xC0u8)
+    chain.push(0xC3u8)
+
+    // Leaf + continuation hitting exact 12 cloned: B0 (2) calls Leaf (4), continues to B1 (8), skips B2 (2).
+    let leaf_chain: Vec<u8> = Vec.with_capacity(40u64)
+    // B0 at 0..7: `inc eax; call +16` (target = 23)
+    leaf_chain.push(0xFFu8)
+    leaf_chain.push(0xC0u8)
+    leaf_chain.push(0xE8u8)
+    leaf_chain.push(0x10u8)
+    leaf_chain.push(0x00u8)
+    leaf_chain.push(0x00u8)
+    leaf_chain.push(0x00u8)
+    // B1 at 7..23: 7*`inc eax; jmp +7` (target = 30)
+    for _ in 0u64..7u64 {
+        leaf_chain.push(0xFFu8)
+        leaf_chain.push(0xC0u8)
+    }
+    leaf_chain.push(0xEBu8)
+    leaf_chain.push(0x07u8)
+    // Leaf at 23..30: 3*`inc eax; ret`
+    for _ in 0u64..3u64 {
+        leaf_chain.push(0xFFu8)
+        leaf_chain.push(0xC0u8)
+    }
+    leaf_chain.push(0xC3u8)
+    // B2 at 30..33: `inc eax; ret`
+    leaf_chain.push(0xFFu8)
+    leaf_chain.push(0xC0u8)
+    leaf_chain.push(0xC3u8)
+
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let empty: [u8; 0] = []
+        or_diff_simple("clone_exact_12", chain.view_of(), or_base_cpu())?
+        or_diff_4way("clone_leaf_exact_12", leaf_chain.view_of(), or_base_cpu(), empty, 0u16, 256u64, false, false, true, true, 0u64)?
+        let po = or_make_opts(true, true, false, false)
+        let (rc, _) = or_compile_region_cap(chain.view_of(), 128u64, po)?
+        assert rc.blocks.len() == 3u64
+        assert rc.cloned_insns == x86_jit.OPT_REGION_MAX_CLONED
+        assert rc.total_insns == 14u64
+        let (rl, _) = or_compile_region_cap(leaf_chain.view_of(), 128u64, po)?
+        assert rl.leaf_callees.len() == 1u64
+        assert rl.blocks.len() == 2u64
+        assert rl.cloned_insns == x86_jit.OPT_REGION_MAX_CLONED
+        assert rl.total_insns == 14u64
+    }
+}
+
+test "opt50 malformed and edge Region inputs and leaf-fills-32 produce zero traps" {
+    // 1. 26-insn entry calling 6-insn pure leaf hits exact `OPT_REGION_MAX_INSNS == 32`, skipping continuation.
+    let c26_leaf: Vec<u8> = Vec.with_capacity(80u64)
+    for _ in 0u64..25u64 {
+        c26_leaf.push(0xFFu8)
+        c26_leaf.push(0xC0u8)
+    }
+    // `call +4` at 50..55 (target = 59)
+    c26_leaf.push(0xE8u8)
+    c26_leaf.push(0x04u8)
+    c26_leaf.push(0x00u8)
+    c26_leaf.push(0x00u8)
+    c26_leaf.push(0x00u8)
+    // Continuation at 55..59: `inc eax; ret; nop`
+    c26_leaf.push(0xFFu8)
+    c26_leaf.push(0xC0u8)
+    c26_leaf.push(0xC3u8)
+    c26_leaf.push(0x90u8)
+    // Leaf at 59..70: 5*`inc eax; ret`
+    for _ in 0u64..5u64 {
+        c26_leaf.push(0xFFu8)
+        c26_leaf.push(0xC0u8)
+    }
+    c26_leaf.push(0xC3u8)
+
+    provide { std.sys.SystemEnv, port_guest_mem.GuestMemSys } {
+        let po = or_make_opts(true, true, false, false)
+        let (rl32, _) = or_compile_region_cap(c26_leaf.view_of(), 128u64, po)?
+        assert rl32.leaf_callees.len() == 1u64
+        assert rl32.blocks.len() == 1u64
+        assert rl32.total_insns == x86_jit.OPT_REGION_MAX_INSNS
+        assert rl32.cloned_insns == 6u64
+
+        // 2. Empty `leaf_callees` entry and wrapping `entry_rip == u64::MAX - 1` fall back cleanly with zero traps.
+        let ps = port_guest_mem.page_size()
+        let pg = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = try port_guest_mem.vm_free(pg, ps) }
+        let mini: [u8; 3] = [0xC3u8, 0xEBu8, 0x00u8]
+        port_guest_mem.write_from(pg, mini)?
+        let dc = x86_exec.DecodeCache.new()
+        let ret_ins = x86_jit.decode_guest_block(pg, 1u32, 16u32, mut dc)?
+        let jmp_ins = x86_jit.decode_guest_block(pg + 1u64, 1u32, 16u32, mut dc)?
+
+        let empty_leaf_reg = x86_jit.Region {
+            entry_rip: pg
+            blocks: [x86_jit.RegionBlock { entry_rip: pg, insns: [x86_jit.clone_decoded_insn(ret_ins[0u64])], exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false }]
+            leaf_callees: [x86_jit.RegionBlock { entry_rip: pg + 0x10u64, insns: [], exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: true }]
+            total_insns: 1u64
+            cloned_insns: 0u64
+            pdata_end: 0u64
+            exit_live_flags: x86_jit.FLAG_ALL
+        }
+        assert (x86_jit.compile_region_outcome_with_stats(empty_leaf_reg, po, x86_jit.StubCompileOptions.default())?) is .Compiled(_)
+
+        let wrap_jmp = x86_jit.clone_decoded_insn(jmp_ins[0u64])
+        wrap_jmp.ip = std.u64.MAX - 1u64
+        wrap_jmp.ops[0u64].imm = std.u64.MAX
+        let wrap_ret = x86_jit.clone_decoded_insn(ret_ins[0u64])
+        wrap_ret.ip = std.u64.MAX
+        let wrap_cand = x86_jit.RegionBlock { entry_rip: std.u64.MAX, insns: [x86_jit.clone_decoded_insn(wrap_ret)], exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false }
+        let no_s: [u64; 0] = []
+        let wrap_built = x86_jit.build_forward_region([x86_jit.clone_decoded_insn(wrap_jmp)], [move wrap_cand], 0u64, no_s, x86_jit.FLAG_ALL)
+        assert wrap_built.blocks.len() == 1u64
+        let wrap_direct = x86_jit.Region {
+            entry_rip: std.u64.MAX - 1u64
+            blocks: [
+                x86_jit.RegionBlock { entry_rip: std.u64.MAX - 1u64, insns: [move wrap_jmp], exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+                x86_jit.RegionBlock { entry_rip: std.u64.MAX, insns: [move wrap_ret], exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+            ]
+            leaf_callees: []
+            total_insns: 2u64
+            cloned_insns: 1u64
+            pdata_end: 0u64
+            exit_live_flags: x86_jit.FLAG_ALL
+        }
+        let _ = x86_jit.compile_region_outcome_with_stats(wrap_direct, po, x86_jit.StubCompileOptions.default())?
+
+        // 3. Direct multi-block `Region` whose `blocks[0].len() > opts.max_insns` falls back safely.
+        let c80 = or_make_long_branch_code(80u64)
+        port_guest_mem.write_from(pg + 0x400u64, c80.view_of())?
+        let blks80 = or_decode_all_blocks_cap(pg + 0x400u64, c80.len(), pg + 0x400u64, 128u64, mut dc)
+        assert blks80.len() >= 2u64
+        let b0_v: Vec<x86_ir.DecodedInsn> = []
+        for k in 0u64..blks80[0u64].insns.len() { b0_v.push(x86_jit.clone_decoded_insn(blks80[0u64].insns[k])) }
+        let b1_v: Vec<x86_ir.DecodedInsn> = []
+        for k in 0u64..blks80[1u64].insns.len() { b1_v.push(x86_jit.clone_decoded_insn(blks80[1u64].insns[k])) }
+        let over_reg = x86_jit.Region {
+            entry_rip: blks80[0u64].entry_rip
+            blocks: [
+                x86_jit.RegionBlock { entry_rip: blks80[0u64].entry_rip, insns: move b0_v, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+                x86_jit.RegionBlock { entry_rip: blks80[1u64].entry_rip, insns: move b1_v, exit_live_flags: x86_jit.FLAG_ALL, is_leaf_callee: false },
+            ]
+            leaf_callees: []
+            total_insns: 82u64
+            cloned_insns: 2u64
+            pdata_end: 0u64
+            exit_live_flags: x86_jit.FLAG_ALL
+        }
+        let .Compiled(cr_over) = move x86_jit.compile_region_outcome_with_stats(over_reg, po, x86_jit.StubCompileOptions.default())? else {
+            assert false
+            return
+        }
+        assert cr_over.entry_insn_count == 64u32
+
+        // 4. Malformed 0-operand `mov` inside a 3-insn self-loop does not trap `detect_counted_loop` or `compile_counted_loop`.
+        let tail_lp: [u8; 4] = [0xFFu8, 0xC9u8, 0x75u8, 0xFBu8]
+        port_guest_mem.write_from(pg + 0x201u64, tail_lp)?
+        let lp_tail = x86_jit.decode_guest_block(pg + 0x201u64, 4u32, 16u32, mut dc)?
+        let bad_mov = x86_ir.DecodedInsn {
+            ip: pg + 0x200u64
+            len: 1u8
+            mnemonic: .Mov
+            op_count: 0u8
+            ops: [x86_ir.Operand.none(); 5]
+            flow: .Next
+            cond: .None
+            flags: 0u32
+            op_size_bits: 0u16
+            addr_size_bits: 64u8
+            gpr_read_mask: 0u16
+            gpr_write_mask: 0u16
+            flag_read_mask: 0u8
+            flag_write_mask: 0u8
+            rounding_control: x86_ir.ROUNDING_NONE
+        }
+        let bad_seq: Vec<x86_ir.DecodedInsn> = [move bad_mov, x86_jit.clone_decoded_insn(lp_tail[0u64]), x86_jit.clone_decoded_insn(lp_tail[1u64])]
+        let _ = x86_jit.detect_counted_loop(bad_seq.view_of(), po)
+        assert (x86_jit.compile_block_outcome(bad_seq.view_of(), po)?) is .Bailout { .. }
+    }
 }

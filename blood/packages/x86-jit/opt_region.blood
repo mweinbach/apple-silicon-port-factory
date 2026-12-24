@@ -121,8 +121,9 @@ pub fn clone_decoded_insn(ins: x86_ir.DecodedInsn) -> x86_ir.DecodedInsn {
 }
 
 priv fn clone_insn_slice(insns: [x86_ir.DecodedInsn], count: u64) -> Vec<x86_ir.DecodedInsn> {
-    let out: Vec<x86_ir.DecodedInsn> = Vec.with_capacity(count)
-    for i in 0u64..count {
+    let n = std.num.min(count, insns.len())
+    let out: Vec<x86_ir.DecodedInsn> = Vec.with_capacity(n)
+    for i in 0u64..n {
         out.push(clone_decoded_insn(insns[i]))
     }
     out
@@ -214,9 +215,10 @@ priv fn find_single_block_len(insns: [x86_ir.DecodedInsn], max_insns: u32) -> u6
 }
 
 priv fn insns_byte_span(insns: [x86_ir.DecodedInsn], count: u64) -> u64 {
+    let n = std.num.min(count, insns.len())
     let total: u64 = 0u64
-    for i in 0u64..count {
-        total += insns[i].len.to_u64()
+    for i in 0u64..n {
+        total = std.u64.saturating_add(total, insns[i].len.to_u64())
     }
     total
 }
@@ -403,7 +405,7 @@ priv fn region_find_block(blocks: [RegionBlock], rip: u64) -> Option<u64> {
 }
 
 priv fn candidate_block_ok(insns: [x86_ir.DecodedInsn], count: u64) -> bool {
-    if count == 0u64 {
+    if count == 0u64 || count > insns.len() {
         return false
     }
     let exp = insns[0u64].ip
@@ -476,10 +478,20 @@ pub fn build_forward_region(
     let cloned_insns: u64 = 0u64
 
     // Bounded deterministic BFS expansion over strictly forward targets.
+    // Skip merging immediately when `entry_len >= OPT_REGION_MAX_INSNS` (returning the
+    // valid single-block `Region` for the entry block without underflowing remaining budget).
     let head: u64 = 0u64
     while head < blocks.len() {
+        if total_insns >= OPT_REGION_MAX_INSNS || cloned_insns >= OPT_REGION_MAX_CLONED {
+            break
+        }
         let cur_n = blocks[head].insns.len()
-        let cur_end = blocks[head].insns[cur_n - 1u64].next_ip()
+        if cur_n == 0u64 {
+            head += 1u64
+            continue
+        }
+        let cur_last = blocks[head].insns[cur_n - 1u64]
+        let cur_end = cur_last.next_ip()
         let cur_rip = blocks[head].entry_rip
         let term = classify_region_term(blocks[head].insns.view_of(), cur_n)
         let want: Vec<u64> = []
@@ -501,16 +513,17 @@ pub fn build_forward_region(
                             let c_slice = c_view[0u64..c_n]
                             if c_n >= 1u64
                                 && c_n <= OPT_LEAF_MAX_INSNS
+                                && c_view[0u64].ip == target
                                 && is_inlinable_leaf_callee(c_slice)
-                                && total_insns + c_n <= OPT_REGION_MAX_INSNS
-                                && cloned_insns + c_n <= OPT_REGION_MAX_CLONED
+                                && c_n <= std.u64.saturating_sub(OPT_REGION_MAX_INSNS, total_insns)
+                                && c_n <= std.u64.saturating_sub(OPT_REGION_MAX_CLONED, cloned_insns)
                             {
                                 let c_bytes = insns_byte_span(c_slice, c_n)
                                 let c_end = std.u64.saturating_add(target, c_bytes)
                                 let pdata_ok = candidates[ci].is_leaf_callee
                                     || pdata_end == 0u64
                                     || (target >= entry_rip && c_end <= pdata_end)
-                                if pdata_ok && !range_hits_skip_vas(skip_vas, target, c_bytes) {
+                                if c_end > target && pdata_ok && !range_hits_skip_vas(skip_vas, target, c_bytes) {
                                     leaf_callees.push(RegionBlock {
                                         entry_rip: target
                                         insns: clone_insn_slice(c_slice, c_n)
@@ -533,10 +546,13 @@ pub fn build_forward_region(
 
         for wi in 0u64..want.len() {
             let tgt = want[wi]
-            if blocks.len() >= OPT_REGION_MAX_BLOCKS {
+            if blocks.len() >= OPT_REGION_MAX_BLOCKS
+                || total_insns >= OPT_REGION_MAX_INSNS
+                || cloned_insns >= OPT_REGION_MAX_CLONED
+            {
                 break
             }
-            if tgt < cur_end || tgt <= entry_rip || region_has_rip(blocks.view_of(), tgt) {
+            if cur_end <= cur_last.ip || tgt < cur_end || tgt <= entry_rip || region_has_rip(blocks.view_of(), tgt) {
                 continue
             }
             if sorted_va_contains(skip_vas, tgt) {
@@ -549,8 +565,11 @@ pub fn build_forward_region(
                 continue
             }
             let c_view = candidates[ci].insns.view_of()
-            let rem_clone = OPT_REGION_MAX_CLONED - cloned_insns
-            let rem_total = OPT_REGION_MAX_INSNS - total_insns
+            if c_view[0u64].ip != tgt {
+                continue
+            }
+            let rem_clone = std.u64.saturating_sub(OPT_REGION_MAX_CLONED, cloned_insns)
+            let rem_total = std.u64.saturating_sub(OPT_REGION_MAX_INSNS, total_insns)
             let rem = std.num.min(rem_clone, rem_total)
             if rem == 0u64 {
                 continue
@@ -892,54 +911,63 @@ priv fn kb_sub(az: u64, ao: u64, bz: u64, bo: u64) -> (u64, u64) {
 
 @overflow(wrap)
 priv fn kb_shl(az: u64, ao: u64, cnt: u32, bits: u32) -> (u64, u64) {
+    let w = std.num.min(bits, 64u32)
     if cnt == 0u32 {
-        return kb_mask(az, ao, bits)
+        return kb_mask(az, ao, w)
     }
-    if cnt >= bits {
+    if cnt >= w {
         return (std.u64.MAX, 0u64)
     }
     let low_z = (1u64 << cnt) - 1u64
-    kb_mask((az << cnt) | low_z, ao << cnt, bits)
+    kb_mask((az << cnt) | low_z, ao << cnt, w)
 }
 
 @overflow(wrap)
 priv fn kb_shr(az: u64, ao: u64, cnt: u32, bits: u32) -> (u64, u64) {
-    let (mz, mo) = kb_mask(az, ao, bits)
+    let w = std.num.min(bits, 64u32)
+    let (mz, mo) = kb_mask(az, ao, w)
     if cnt == 0u32 {
         return (mz, mo)
     }
-    if cnt >= bits {
+    if cnt >= w {
         return (std.u64.MAX, 0u64)
     }
-    let hi_z = std.u64.MAX ^ ((1u64 << (bits - cnt)) - 1u64)
-    kb_mask((mz >> cnt) | hi_z, mo >> cnt, bits)
+    let hi_z = std.u64.MAX ^ ((1u64 << (w - cnt)) - 1u64)
+    kb_mask((mz >> cnt) | hi_z, mo >> cnt, w)
 }
 
 @overflow(wrap)
 priv fn kb_sar(az: u64, ao: u64, cnt: u32, bits: u32) -> (u64, u64) {
-    let (mz, mo) = kb_mask(az, ao, bits)
+    if bits == 0u32 {
+        return (std.u64.MAX, 0u64)
+    }
+    let w = std.num.min(bits, 64u32)
+    let (mz, mo) = kb_mask(az, ao, w)
     if cnt == 0u32 {
         return (mz, mo)
     }
-    let sb = bits - 1u32
+    let sb = w - 1u32
     let fill_z = ((mz >> sb) & 1u64) != 0u64
     let fill_o = ((mo >> sb) & 1u64) != 0u64
-    let m = x86_interp.width_mask(bits)
-    let eff = if cnt >= bits { bits } else { cnt }
-    let rz = if eff >= bits { 0u64 } else { (mz & m) >> eff }
-    let ro = if eff >= bits { 0u64 } else { (mo & m) >> eff }
-    let keep_mask = if eff >= bits { 0u64 } else { (1u64 << (bits - eff)) - 1u64 }
+    let m = x86_interp.width_mask(w)
+    let eff = if cnt >= w { w } else { cnt }
+    let rz = if eff >= w { 0u64 } else { (mz & m) >> eff }
+    let ro = if eff >= w { 0u64 } else { (mo & m) >> eff }
+    let keep_mask = if eff >= w { 0u64 } else { (1u64 << (w - eff)) - 1u64 }
     let top_mask = m ^ keep_mask
     if fill_z {
         rz = rz | top_mask
     } else if fill_o {
         ro = ro | top_mask
     }
-    kb_mask(rz, ro, bits)
+    kb_mask(rz, ro, w)
 }
 
 @overflow(wrap)
 priv fn kb_sext(az: u64, ao: u64, src_bits: u32) -> (u64, u64) {
+    if src_bits == 0u32 {
+        return (std.u64.MAX, 0u64)
+    }
     if src_bits >= 64u32 {
         return (az, ao)
     }
@@ -1006,8 +1034,11 @@ priv fn even_parity_u8(v: u64) -> bool {
 }
 
 priv fn flag_known_logic(rz: u64, ro: u64, bits: u32) -> FlagKnown {
+    if bits == 0u32 {
+        return flag_known_none()
+    }
     let m = x86_interp.width_mask(bits)
-    let sb = 1u64 << (bits - 1u32)
+    let sb = x86_interp.width_sign_bit(bits)
     let kz: u8 = F_CF | F_OF
     let ko: u8 = 0u8
     if (ro & m) != 0u64 {
@@ -1035,7 +1066,7 @@ priv fn flag_known_logic(rz: u64, ro: u64, bits: u32) -> FlagKnown {
 
 priv fn signed_order_bounds(z: u64, o: u64, bits: u32) -> (u64, u64) {
     let m = x86_interp.width_mask(bits)
-    let sb = 1u64 << (bits - 1u32)
+    let sb = x86_interp.width_sign_bit(bits)
     let lo = o & m
     let hi = (m ^ (z & m))
     let slo = if (lo & sb) != 0u64 {
@@ -1064,8 +1095,11 @@ priv fn flag_known_sub_cmp(az: u64, ao: u64, bz: u64, bo: u64, bits: u32, same_v
             signed_rel: 1u8
         }
     }
+    if bits == 0u32 {
+        return flag_known_none()
+    }
     let m = x86_interp.width_mask(bits)
-    let sb = 1u64 << (bits - 1u32)
+    let sb = x86_interp.width_sign_bit(bits)
     let amz = (az & m) | (std.u64.MAX ^ m)
     let amo = ao & m
     let bmz = (bz & m) | (std.u64.MAX ^ m)
@@ -1313,7 +1347,7 @@ priv fn facts_update(mut f: OptFacts, ins: x86_ir.DecodedInsn) {
             return
         }
         .Lea => {
-            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(1u8).kind == .Mem {
+            if ins.op_count == 2u8 && ins.op(0u8).kind == .Reg && ins.op(0u8).reg.is_gpr() && ins.op(1u8).kind == .Mem {
                 let dst = ins.op(0u8).reg
                 let m = ins.op(1u8).mem
                 let is_alias = dst.bit_width() == 64u16
@@ -2074,7 +2108,7 @@ priv fn edge_budget_delta(em: Emitter, rem_max_b: u32, exec_k: u32, rem_max_dst:
 
 priv fn bail_done_for(em: Emitter, max_path: u32, rem_max_b: u32, d: u32) -> u32 {
     if em.opts.pin_regs && em.budget_debited_at_entry {
-        max_path - rem_max_b + d
+        std.u32.saturating_add(std.u32.saturating_sub(max_path, rem_max_b), d)
     } else {
         d
     }
@@ -2386,12 +2420,20 @@ priv fn try_compile_multi_block_region(
     let l_view = reg.leaf_callees.view_of()
     let entry_rip = b_view[0u64].entry_rip
 
-    // Verify every block is non-empty and sorted strictly ascending by `entry_rip`.
+    // Verify every block is non-empty, within liveness/budget caps, and sorted strictly ascending by `entry_rip`.
+    let max_blk = std.num.min(511u64, opts.max_insns.to_u64())
     for bi in 0u64..nb {
-        if b_view[bi].insns.is_empty() {
+        let blen = b_view[bi].insns.len()
+        if blen == 0u64 || blen > max_blk {
             return .None
         }
         if bi > 0u64 && b_view[bi].entry_rip <= b_view[bi - 1u64].entry_rip {
+            return .None
+        }
+    }
+    for li in 0u64..l_view.len() {
+        let llen = l_view[li].insns.len()
+        if llen == 0u64 || llen > OPT_LEAF_MAX_INSNS || !is_inlinable_leaf_callee(l_view[li].insns.view_of()) {
             return .None
         }
     }
@@ -2574,7 +2616,7 @@ priv fn try_compile_multi_block_region(
 
     // Track `blocks[0]` exit metadata for `CompiledBlock` (matches baseline contract).
     let out_exit_reason: BlockExitReason = .Fallthrough
-    let out_next_rip: u64 = entry_rip + entry_guest_bytes
+    let out_next_rip: u64 = 0u64
     let out_branch_target: u64 = 0u64
     match terms[0u64] {
         .Fallthrough { next_rip } => {
