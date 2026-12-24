@@ -1,0 +1,1085 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dwmapi/dwm132.rs,
+// crates/win32-rt/src/misc/dwmapi/dwm132/tab.rs, and
+// crates/win32-rt/src/misc/dwmapi/dwm132/transition.rs (adapted from
+// Wine 12.0-rc2 dlls/dwmapi/dwmapi.spec and retail DWM contracts).
+// Copyright 2007 Andras Kovacs, 2020 Zhiyi Zhang for CodeWeavers,
+// and the Wine project authors.
+
+/// Guest-local `dwmapi.dll` ordinal and composition exports: `#107`
+/// `DwmpGetGlobalState`, `#138`/`#140`/`#145`/`#148` transition requests
+/// (`CTabSwitch` `id = 93`), `#139`/`#141` `DwmpSetTransition{,Ex}`, `#142`
+/// `DwmpUpdateDesktopThumbnail`, `#150`–`#155` animation clock coordinator,
+/// and `#156` `DwmTetherTextContact`.
+namespace win32_t3_gfx_3
+
+priv const DWM_POLICY_PATH: str = r"Software\Policies\Microsoft\Windows\DWM"
+priv const DWM_POLICY_VALUE: str = "DisallowColorizationColorChanges"
+priv const DWM_GLOBAL_STATE_SIZE: u32 = 16u32
+priv const DWM_GLOBAL_STATE_TRANSPARENCY: u32 = 1u32
+priv const DWM_GLOBAL_STATE_COLORIZATION_POLICY: u32 = 2u32
+
+priv const ANIM_CLOCK_MAX_TIMEOUT_MS: u32 = 10_000u32
+priv const ANIM_CLOCK_INFINITE: u32 = std.u32.MAX
+priv const ANIM_CLOCK_SET_WINDOW_MS: u64 = 5_000u64
+priv const ANIM_CLOCK_TIME_START: u32 = 0u32
+priv const ANIM_CLOCK_TIME_CANCEL: u32 = 1u32
+
+priv const PT_TOUCH: u32 = 2u32
+priv const MAX_DESKTOP_THUMBS: u64 = 4096u64
+priv const MAX_ANIM_CLOCKS: u64 = 1024u64
+priv const MAX_TEXT_TETHERS: u64 = 256u64
+
+priv const STORYBOARD_TAB_SWITCH: i32 = 93i32
+priv const STORYBOARD_DEFAULT_TIMEOUT_MS: u32 = 200u32
+priv const MAX_PENDING_TRANSITIONS: u64 = 11u64
+priv const TAB_STICKY: u32 = 0x4000_0000u32
+priv const TAB_FORCE_NOTIFY: u32 = 0x0040_0000u32
+priv const TAB_MAX_TARGETS: u64 = 1024u64
+priv const TICKS_PER_MS: i64 = 10_000i64
+
+// {b1c55df6-e911-4a5d-8bbf-20dea9fe7dc0}
+priv fn tab_switch_clock_guid() -> Guid16 {
+    Guid16 { lo: 0x4A5D_E911_B1C5_5DF6u64, hi: 0xC07D_FEA9_DE20_BF8Bu64 }
+}
+
+priv fn now_qpc() -> i64 needs { Win32T3Gfx3Host } {
+    interrupt_time_100ns().cast_signed()
+}
+
+priv fn is_top_level_window(w: WindowInfo) -> bool {
+    w.hwnd != DESKTOP_HWND && !w.destroying && !w.message_only && (w.style & WS_CHILD) == 0u32
+}
+
+priv fn dwm132_forget_window(mut st: Win32T3Gfx3State, hwnd: u64) {
+    let _ = st.tab_targets.remove(hwnd)
+    let _ = st.desktop_thumbs.remove(hwnd)
+    let keys = st.text_tethers.keys()
+    for id in move keys {
+        if st.text_tethers.lookup(id) is .Some(tt) {
+            if tt.target == hwnd { let _ = st.text_tethers.remove(id) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `#107` DwmpGetGlobalState
+// ---------------------------------------------------------------------------
+
+priv fn policy_dword_nonzero(root: u64) -> bool needs { Win32T3Gfx3Host } {
+    match Win32T3Gfx3Host.reg_query_dword(root, DWM_POLICY_PATH, DWM_POLICY_VALUE) {
+        .Some(v) => v != 0u32
+        .None => false
+    }
+}
+
+/// `#107` `DwmpGetGlobalState(state: *mut DwmGlobalState) -> HRESULT`.
+pub fn dwmp_get_global_state(
+    st: Win32T3Gfx3State,
+    state_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(state_va, 16u64, true) { return E_INVALIDARG }
+    let .Some(raw) = rec_in_bytes(state_va, 16u64) else { return E_INVALIDARG }
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let s = raw.view_of()
+    let cb_size = std.bytes.load_u32_le(s, 0u64)
+    if cb_size != DWM_GLOBAL_STATE_SIZE { return E_INVALIDARG }
+    let flags = std.bytes.load_u32_le(s, 4u64)
+    let transparency = std.bytes.load_u32_le(s, 8u64).cast_signed()
+    let allowed = std.bytes.load_u32_le(s, 12u64).cast_signed()
+    let saved = get_last_error()
+    if (flags & DWM_GLOBAL_STATE_TRANSPARENCY) != 0u32 {
+        let vals = read_colorization(st)
+        transparency = bool_to_win32(vals[6] == 0u32)
+    }
+    if (flags & DWM_GLOBAL_STATE_COLORIZATION_POLICY) != 0u32 {
+        let dis = policy_dword_nonzero(HKEY_LOCAL_MACHINE) || policy_dword_nonzero(HKEY_CURRENT_USER)
+        allowed = bool_to_win32(!dis)
+    }
+    set_last_error(saved)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_u32_le(cb_size)
+    out.push_u32_le(flags)
+    out.push_u32_le(transparency.cast_unsigned())
+    out.push_u32_le(allowed.cast_unsigned())
+    if !rec_out_bytes(state_va, out.view_of()) { return E_INVALIDARG }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `#142` DwmpUpdateDesktopThumbnail
+// ---------------------------------------------------------------------------
+
+priv fn map_axis(val: i32, src_orig: i32, src_span: i32, dst_orig: i32, dst_span: i32) -> Option<i32> {
+    if src_span <= 0i32 || dst_span <= 0i32 { return .None }
+    let .Some(delta) = checked_sub_i64(val.to_i64(), src_orig.to_i64()) else { return .None }
+    let .Some(prod) = checked_mul_i64(delta, dst_span.to_i64()) else { return .None }
+    let .Some(res) = checked_add_i64(dst_orig.to_i64(), prod / src_span.to_i64()) else { return .None }
+    i64_to_i32_checked(res)
+}
+
+priv fn source_on_live_monitor(src: Rect) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !valid_region(src) { return false }
+    let saved = get_last_error()
+    let hit = Win32T3Gfx3Host.monitor_from_rect(src, MONITOR_DEFAULTTONULL) != 0u64
+    set_last_error(saved)
+    hit
+}
+
+/// Cross-slice hook mirroring `dwm132::publish_desktop_thumbnail`.
+pub fn publish_desktop_thumbnail(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    dst: Rect,
+    src: Rect,
+    opacity: u8,
+) -> Option<DesktopThumbError> needs { Win32T3Gfx3Host } {
+    if st.destroyed { return .Some(.InvalidWindow) }
+    let .Some(w) = Win32T3Gfx3Host.window_info(hwnd) else { return .Some(.InvalidWindow) }
+    if w.destroying { return .Some(.InvalidWindow) }
+    if w.hwnd == DESKTOP_HWND || w.message_only || (w.style & WS_CHILD) != 0u32 { return .Some(.InvalidHandle) }
+    if w.native { return .Some(.NotSupported) }
+    let keys = st.desktop_thumbs.keys()
+    for k in move keys {
+        if st.desktop_thumbs.lookup(k) is .Some(entry) {
+            let alive = match Win32T3Gfx3Host.window_info(k) {
+                .Some(lw) => lw.generation == entry.generation && !lw.destroying
+                .None => false
+            }
+            if !alive { let _ = st.desktop_thumbs.remove(k) }
+        }
+    }
+    if !st.desktop_thumbs.contains(hwnd) && st.desktop_thumbs.len() >= MAX_DESKTOP_THUMBS {
+        return .Some(.OutOfMemory)
+    }
+    let identity = alloc_desktop_thumb_identity(mut st)
+    st.desktop_thumbs.insert(hwnd, DesktopThumbRecord { identity, generation: w.generation, destination: dst, source: src, opacity })
+    .None
+}
+
+/// Cross-slice hook mirroring `dwm132::remove_desktop_thumbnail`.
+pub fn remove_desktop_thumbnail(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+) -> Option<DesktopThumbError> needs { Win32T3Gfx3Host } {
+    if st.destroyed { return .Some(.InvalidWindow) }
+    let .Some(w) = Win32T3Gfx3Host.window_info(hwnd) else { return .Some(.InvalidWindow) }
+    if w.destroying { return .Some(.InvalidWindow) }
+    if w.hwnd == DESKTOP_HWND || w.message_only || (w.style & WS_CHILD) != 0u32 { return .Some(.InvalidHandle) }
+    if w.native { return .Some(.NotSupported) }
+    if st.desktop_thumbs.lookup(hwnd) is .Some(entry) {
+        if entry.generation == w.generation {
+            let _ = st.desktop_thumbs.remove(hwnd)
+        }
+    }
+    .None
+}
+
+priv fn desktop_thumb_err_to_hr(e: DesktopThumbError) -> i32 {
+    match e {
+        .NotSupported => E_NOTIMPL
+        .InvalidWindow | .InvalidHandle => E_HANDLE
+        .OutOfMemory => E_OUTOFMEMORY
+    }
+}
+
+priv fn update_desktop_thumb_inner(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    dest_va: u64,
+    src_va: u64,
+    opacity: u8,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let .Some(dst) = rec_in_rect(dest_va) else { return E_INVALIDARG }
+    let .Some(src) = rec_in_rect(src_va) else { return E_INVALIDARG }
+    if (flags & bitnot32(DWM_DESKTOP_THUMBNAIL_REMOVE)) != 0u32 { return E_NOTIMPL }
+    if hwnd == 0u64 {
+        if !Win32T3Gfx3Host.on_default_desktop(false, 0u32) {
+            return hresult_from_win32(ERROR_ACCESS_DENIED)
+        }
+        if !source_on_live_monitor(src) || ((flags & DWM_DESKTOP_THUMBNAIL_REMOVE) == 0u32 && !valid_region(dst)) {
+            return E_INVALIDARG
+        }
+        return S_OK
+    }
+    if hwnd == DESKTOP_HWND { return E_HANDLE }
+    let .Some(w) = live_window(hwnd) else { return E_HANDLE }
+    if !is_top_level_window(w) { return E_HANDLE }
+    if !Win32T3Gfx3Host.on_default_desktop(true, w.tid) {
+        return hresult_from_win32(ERROR_ACCESS_DENIED)
+    }
+    if w.native { return E_NOTIMPL }
+    if !source_on_live_monitor(src) { return E_INVALIDARG }
+    if (flags & DWM_DESKTOP_THUMBNAIL_REMOVE) != 0u32 {
+        return match remove_desktop_thumbnail(mut st, hwnd) {
+            .None => S_OK
+            .Some(e) => desktop_thumb_err_to_hr(e)
+        }
+    }
+    if !valid_region(dst) { return E_INVALIDARG }
+    match publish_desktop_thumbnail(mut st, hwnd, dst, src, opacity) {
+        .None => S_OK
+        .Some(e) => desktop_thumb_err_to_hr(e)
+    }
+}
+
+/// `#142` `DwmpUpdateDesktopThumbnail(hwnd, destination, source, opacity, flags) -> HRESULT`.
+pub fn dwmp_update_desktop_thumbnail(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    dest_va: u64,
+    src_va: u64,
+    opacity: u8,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let saved = get_last_error()
+    let hr = update_desktop_thumb_inner(mut st, hwnd, dest_va, src_va, opacity, flags)
+    set_last_error(saved)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Animation clocks (#150..#155), transitions (#138, #140, #145, #148), tab (#139, #141)
+// ---------------------------------------------------------------------------
+
+priv fn new_anim_clock(timeout_ms: u32, updated_qpc: i64) -> AnimClock {
+    AnimClock {
+        state: .Initialized
+        create_timeout_ms: timeout_ms
+        max_commit_timeout_ms: 0u32
+        begin_count: 0u32
+        start_time: 0i64
+        cancel_time: 0i64
+        updated_qpc
+        trigger_id: .None
+        has_tab: false
+        tab: empty_tab_schedule()
+    }
+}
+
+priv fn drop_clock_trigger(clk: AnimClock) needs { Win32T3Gfx3Host } {
+    if clk.trigger_id is .Some(tid) {
+        Win32T3Gfx3Host.dcomp_clock_trigger_release(tid)
+    }
+}
+
+priv fn clear_transient_tab_targets(mut st: Win32T3Gfx3State) needs { Win32T3Gfx3Host } {
+    let keys = st.tab_targets.keys()
+    for hwnd in move keys {
+        if st.tab_targets.lookup(hwnd) is .Some(t) {
+            let keep = (t.flags & TAB_STICKY) != 0u32 && match Win32T3Gfx3Host.window_info(hwnd) {
+                .Some(w) => w.generation == t.generation && !w.destroying
+                .None => false
+            }
+            if !keep { let _ = st.tab_targets.remove(hwnd) }
+        }
+    }
+}
+
+priv fn tab_abandon(mut st: Win32T3Gfx3State, mut clk: AnimClock, now: i64) needs { Win32T3Gfx3Host } {
+    if clk.has_tab {
+        clear_transient_tab_targets(mut st)
+        clk.tab.components.clear()
+    }
+    clk.state = .Cancelled
+    clk.cancel_time = now
+    clk.updated_qpc = now
+    if clk.trigger_id is .Some(tid) {
+        Win32T3Gfx3Host.dcomp_clock_trigger_set_time(tid, true, now)
+    }
+}
+
+priv fn tab_advance(mut st: Win32T3Gfx3State, mut clk: AnimClock, now: i64) needs { Win32T3Gfx3Host } {
+    if !clk.has_tab || now < clk.tab.deadline { return }
+    let deadline = clk.tab.deadline
+    match clk.state {
+        .Initialized => tab_abandon(mut st, mut clk, deadline)
+        .Started => {
+            clk.state = .Finished
+            clk.updated_qpc = deadline
+        }
+        _ => {}
+    }
+}
+
+priv fn retire_pending_clock(mut st: Win32T3Gfx3State, g: Guid16) {
+    let kept: Vec<PendingTransition> = Vec.with_capacity(st.pending_transitions.len())
+    for i in 0u64..st.pending_transitions.len() {
+        let p = st.pending_transitions[i]
+        if !guid_eq(p.clock_guid, g) { kept.push(p) }
+    }
+    st.pending_transitions = move kept
+}
+
+priv fn coordinator_tick(mut st: Win32T3Gfx3State) needs { Win32T3Gfx3Host } {
+    let tg = tab_switch_clock_guid()
+    let .Some(clk) = st.anim_clocks.remove(tg) else { return }
+    let now = now_qpc()
+    tab_advance(mut st, mut clk, now)
+    let drop_it = false
+    if clk.has_tab && (clk.state is .Cancelled | .Finished) {
+        retire_pending_clock(mut st, tg)
+        if sat_sub_i64(now, clk.updated_qpc) >= QPC_FREQUENCY {
+            drop_it = true
+        }
+    }
+    if drop_it {
+        drop_clock_trigger(clk)
+    } else {
+        st.anim_clocks.insert(tg, move clk)
+    }
+}
+
+priv fn tab_schedule(mut st: Win32T3Gfx3State, mut clk: AnimClock) -> Vec<TabTarget> needs { Win32T3Gfx3Host } {
+    if !clk.has_tab {
+        if clk.trigger_id is .Some(tid) {
+            Win32T3Gfx3Host.dcomp_clock_trigger_set_time(tid, true, clk.start_time)
+        }
+        return Vec.new()
+    }
+    clear_transient_tab_targets(mut st)
+    let live: Vec<TabTarget> = Vec.new()
+    let keys = clk.tab.components.keys()
+    for hwnd in move keys {
+        if clk.tab.components.remove(hwnd) is .Some(t) {
+            if Win32T3Gfx3Host.window_info(t.hwnd) is .Some(w) {
+                if w.generation == t.generation && is_top_level_window(w) {
+                    live.push(t)
+                }
+            }
+        }
+    }
+    let now = now_qpc()
+    if live.is_empty() {
+        tab_abandon(mut st, mut clk, now)
+    } else {
+        if clk.trigger_id is .Some(tid) {
+            Win32T3Gfx3Host.dcomp_clock_trigger_set_time(tid, true, clk.start_time)
+        }
+        clk.tab.deadline = sat_add_i64(clk.start_time, clk.max_commit_timeout_ms.to_i64() * TICKS_PER_MS)
+        tab_advance(mut st, mut clk, now)
+    }
+    move live
+}
+
+priv fn tab_collect(st: Win32T3Gfx3State, mut clk: AnimClock) needs { Win32T3Gfx3Host } {
+    if !(clk.state is .Initialized) || !clk.has_tab { return }
+    let existing_keys = clk.tab.components.keys()
+    for hwnd in move existing_keys {
+        if clk.tab.components.lookup(hwnd) is .Some(t) {
+            let alive = match Win32T3Gfx3Host.window_info(t.hwnd) {
+                .Some(w) => w.generation == t.generation && is_top_level_window(w)
+                .None => false
+            }
+            if !alive { let _ = clk.tab.components.remove(hwnd) }
+        }
+    }
+    for hwnd in st.tab_targets.keys_view() {
+        if clk.tab.components.len() >= TAB_MAX_TARGETS { break }
+        if st.tab_targets.lookup(hwnd) is .Some(t) {
+            if Win32T3Gfx3Host.window_info(t.hwnd) is .Some(w) {
+                if w.generation == t.generation && is_top_level_window(w) {
+                    clk.tab.components.insert(hwnd, t)
+                }
+            }
+        }
+    }
+}
+
+priv fn tab_notify(move targets: Vec<TabTarget>) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if targets.is_empty() { return }
+    let saved = get_last_error()
+    for t in move targets {
+        if Win32T3Gfx3Host.window_info(t.hwnd) is .Some(w) {
+            if w.generation == t.generation && is_top_level_window(w) {
+                let quiet_band = w.window_band == 1u32 || (w.window_band >= 8u32 && w.window_band <= 11u32)
+                if (t.flags & TAB_FORCE_NOTIFY) != 0u32 || !quiet_band {
+                    let _ = Win32T3Gfx3Host.post_message_w(w.hwnd, WM_DWM_STORYBOARD_STATE, 93u64, 3i64)
+                }
+            }
+        }
+    }
+    set_last_error(saved)
+}
+
+priv fn clock_end_step(mut clk: AnimClock) -> i32 needs { Win32T3Gfx3Host } {
+    if !(clk.state is .Initialized) || clk.begin_count == 0u32 { return ERROR_INVALID_STATE_HR }
+    clk.begin_count -= 1u32
+    let now = now_qpc()
+    clk.updated_qpc = now
+    if clk.begin_count == 0u32
+        && (clk.create_timeout_ms != ANIM_CLOCK_INFINITE || clk.max_commit_timeout_ms > 0u32)
+    {
+        clk.start_time = now
+        clk.state = .Started
+    }
+    S_OK
+}
+
+priv fn prune_clocks_if_full(mut st: Win32T3Gfx3State, now: i64) needs { Win32T3Gfx3Host } {
+    if st.anim_clocks.len() < MAX_ANIM_CLOCKS { return }
+    let keys = st.anim_clocks.keys()
+    for g in move keys {
+        let drop_it = match st.anim_clocks.get_view(g) {
+            .Some(c) => c.state is .Cancelled | .Finished
+            .None => false
+        }
+        if drop_it {
+            if st.anim_clocks.remove(g) is .Some(c) { drop_clock_trigger(c) }
+        }
+    }
+    if st.anim_clocks.len() >= MAX_ANIM_CLOCKS {
+        let stale_ticks = sat_mul_i64(QPC_FREQUENCY, 60i64)
+        let keys2 = st.anim_clocks.keys()
+        for g in move keys2 {
+            let drop_it = match st.anim_clocks.get_view(g) {
+                .Some(c) => (c.state is .Started) && sat_sub_i64(now, c.updated_qpc) >= stale_ticks
+                .None => false
+            }
+            if drop_it {
+                if st.anim_clocks.remove(g) is .Some(c) { drop_clock_trigger(c) }
+            }
+        }
+    }
+}
+
+priv fn elapsed_ms_within_window(target_qpc: i64, current_qpc: i64) -> bool {
+    let abs_diff = if target_qpc >= current_qpc {
+        wrap_sub64(target_qpc.cast_unsigned(), current_qpc.cast_unsigned())
+    } else {
+        wrap_sub64(current_qpc.cast_unsigned(), target_qpc.cast_unsigned())
+    }
+    // (diff * 1000) / QPC_FREQUENCY == diff / 10_000 (exact for 10 MHz QPC).
+    (abs_diff / 10_000u64) <= ANIM_CLOCK_SET_WINDOW_MS
+}
+
+/// `#150` `DwmpCreateAnimationClock(id: *const GUID, timeout_ms: DWORD) -> HRESULT`.
+pub fn dwmp_create_animation_clock(
+    mut st: Win32T3Gfx3State,
+    id_va: u64,
+    timeout_ms: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
+    if guid_is_null(guid) || (timeout_ms > ANIM_CLOCK_MAX_TIMEOUT_MS && timeout_ms != ANIM_CLOCK_INFINITE) {
+        return E_INVALIDARG
+    }
+    coordinator_tick(mut st)
+    let now = now_qpc()
+    if st.anim_clocks.remove(guid) is .Some(existing) {
+        if existing.state is .Cancelled | .Finished {
+            drop_clock_trigger(existing)
+            st.anim_clocks.insert(guid, new_anim_clock(timeout_ms, now))
+            return S_OK
+        }
+        if (existing.state is .Initialized)
+            && existing.create_timeout_ms == ANIM_CLOCK_INFINITE
+            && timeout_ms != ANIM_CLOCK_INFINITE
+        {
+            existing.create_timeout_ms = timeout_ms
+            existing.updated_qpc = now
+            st.anim_clocks.insert(guid, move existing)
+            return S_OK
+        }
+        st.anim_clocks.insert(guid, move existing)
+        return ERROR_INVALID_STATE_HR
+    }
+    prune_clocks_if_full(mut st, now)
+    if st.anim_clocks.len() >= MAX_ANIM_CLOCKS { return E_OUTOFMEMORY }
+    st.anim_clocks.insert(guid, new_anim_clock(timeout_ms, now))
+    S_OK
+}
+
+/// `#151` `DwmpBeginAnimationClock(id: *const GUID, timeout_ms: DWORD) -> HRESULT`.
+pub fn dwmp_begin_animation_clock(
+    mut st: Win32T3Gfx3State,
+    id_va: u64,
+    timeout_ms: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
+    coordinator_tick(mut st)
+    let .Some(clk) = st.anim_clocks.remove(guid) else { return ERROR_NOT_FOUND_HR }
+    if !(clk.state is .Initialized) {
+        st.anim_clocks.insert(guid, move clk)
+        return ERROR_INVALID_STATE_HR
+    }
+    if timeout_ms > ANIM_CLOCK_MAX_TIMEOUT_MS || clk.begin_count == std.u32.MAX {
+        st.anim_clocks.insert(guid, move clk)
+        return E_INVALIDARG
+    }
+    clk.max_commit_timeout_ms = max_u32(clk.max_commit_timeout_ms, timeout_ms)
+    clk.begin_count += 1u32
+    clk.updated_qpc = now_qpc()
+    st.anim_clocks.insert(guid, move clk)
+    S_OK
+}
+
+/// `#152` `DwmpEndAnimationClock(id: *const GUID) -> HRESULT`.
+pub fn dwmp_end_animation_clock(
+    mut st: Win32T3Gfx3State,
+    id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
+    coordinator_tick(mut st)
+    let .Some(clk) = st.anim_clocks.remove(guid) else { return ERROR_NOT_FOUND_HR }
+    let hr = clock_end_step(mut clk)
+    let notices: Vec<TabTarget> = if hr == S_OK && (clk.state is .Started) {
+        retire_pending_clock(mut st, guid)
+        tab_schedule(mut st, mut clk)
+    } else {
+        Vec.new()
+    }
+    st.anim_clocks.insert(guid, move clk)
+    tab_notify(move notices)
+    hr
+}
+
+/// `#153` `DwmpGetAnimationClockTime(id, which, out_time: *mut i64) -> HRESULT`.
+pub fn dwmp_get_animation_clock_time(
+    mut st: Win32T3Gfx3State,
+    id_va: u64,
+    which: u32,
+    out_time_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    if !rec_valid(out_time_va, 8u64, true) { return E_INVALIDARG }
+    let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
+    coordinator_tick(mut st)
+    let .Some(clk) = st.anim_clocks.get_view(guid) else { return ERROR_NOT_FOUND_HR }
+    let val = match which {
+        ANIM_CLOCK_TIME_START => if clk.state is .Started { clk.start_time } else { return ERROR_INVALID_STATE_HR }
+        ANIM_CLOCK_TIME_CANCEL => if clk.state is .Cancelled { clk.cancel_time } else { return ERROR_INVALID_STATE_HR }
+        _ => return E_INVALIDARG
+    }
+    if !rec_out_i64(out_time_va, val) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `#154` `DwmpSetAnimationClockTime(id, which, time_opt: *const i64) -> HRESULT`.
+pub fn dwmp_set_animation_clock_time(
+    mut st: Win32T3Gfx3State,
+    id_va: u64,
+    which: u32,
+    time_opt_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
+    let has_prov = time_opt_va != 0u64
+    let prov = 0i64
+    if has_prov {
+        let .Some(t) = rec_in_i64(time_opt_va) else { return E_INVALIDARG }
+        prov = t
+    }
+    let now = now_qpc()
+    coordinator_tick(mut st)
+    let .Some(clk) = st.anim_clocks.remove(guid) else { return ERROR_NOT_FOUND_HR }
+    if has_prov && !elapsed_ms_within_window(prov, now) {
+        st.anim_clocks.insert(guid, move clk)
+        return E_INVALIDARG
+    }
+    let resolved = if has_prov && prov != 0i64 { prov } else { now }
+    if which == ANIM_CLOCK_TIME_START {
+        if !(clk.state is .Initialized) {
+            st.anim_clocks.insert(guid, move clk)
+            return ERROR_INVALID_STATE_HR
+        }
+        clk.start_time = resolved
+        clk.state = .Started
+        clk.updated_qpc = now
+        retire_pending_clock(mut st, guid)
+        let notices = tab_schedule(mut st, mut clk)
+        st.anim_clocks.insert(guid, move clk)
+        tab_notify(move notices)
+        S_OK
+    } else if which == ANIM_CLOCK_TIME_CANCEL {
+        if !(clk.state is .Initialized | .Started) {
+            st.anim_clocks.insert(guid, move clk)
+            return ERROR_INVALID_STATE_HR
+        }
+        clk.cancel_time = resolved
+        if clk.has_tab {
+            clear_transient_tab_targets(mut st)
+            clk.tab.components.clear()
+        }
+        clk.state = .Cancelled
+        clk.updated_qpc = now
+        if clk.trigger_id is .Some(tid) {
+            Win32T3Gfx3Host.dcomp_clock_trigger_set_time(tid, true, resolved)
+        }
+        retire_pending_clock(mut st, guid)
+        st.anim_clocks.insert(guid, move clk)
+        S_OK
+    } else {
+        st.anim_clocks.insert(guid, move clk)
+        E_INVALIDARG
+    }
+}
+
+priv fn get_clock_token_inner(
+    mut st: Win32T3Gfx3State,
+    id_va: u64,
+    out_token_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(out_token_va, 8u64, true) || !rec_out_u64(out_token_va, 0u64) { return E_INVALIDARG }
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let .Some(guid) = rec_in_guid(id_va) else { return E_INVALIDARG }
+    if guid_is_null(guid) { return E_INVALIDARG }
+    coordinator_tick(mut st)
+    let .Some(clk) = st.anim_clocks.remove(guid) else { return ERROR_NOT_FOUND_HR }
+    let tid = match clk.trigger_id {
+        .Some(existing) => existing
+        .None => {
+            let (has_t, tv) = match clk.state {
+                .Initialized => (false, 0i64)
+                .Started | .Finished => (true, clk.start_time)
+                .Cancelled => (true, clk.cancel_time)
+            }
+            match Win32T3Gfx3Host.dcomp_clock_trigger_create(has_t, tv) {
+                .Ok(new_tid) => {
+                    clk.trigger_id = .Some(new_tid)
+                    new_tid
+                }
+                .OutOfMemory => {
+                    st.anim_clocks.insert(guid, move clk)
+                    return E_OUTOFMEMORY
+                }
+                .Unavailable => {
+                    st.anim_clocks.insert(guid, move clk)
+                    return E_NOTIMPL
+                }
+            }
+        }
+    }
+    st.anim_clocks.insert(guid, move clk)
+    let .Some(handle) = Win32T3Gfx3Host.dcomp_clock_trigger_export_handle(tid) else {
+        return E_OUTOFMEMORY
+    }
+    if !rec_out_u64(out_token_va, handle) {
+        Win32T3Gfx3Host.close_kernel_handle(handle)
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `#155` `DwmpGetAnimationClockToken(id, out_token: *mut HANDLE) -> HRESULT`.
+pub fn dwmp_get_animation_clock_token(
+    mut st: Win32T3Gfx3State,
+    id_va: u64,
+    out_token_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let saved = get_last_error()
+    let hr = get_clock_token_inner(mut st, id_va, out_token_va)
+    set_last_error(saved)
+    hr
+}
+
+/// Cross-slice hook mirroring `dwm132::set_tab_target` (returns `0` or Win32 error code).
+pub fn set_tab_target(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    target: u32,
+) -> u32 needs { Win32T3Gfx3Host } {
+    if st.destroyed { return ERROR_INVALID_WINDOW_HANDLE }
+    let .Some(w) = Win32T3Gfx3Host.window_info(hwnd) else { return ERROR_INVALID_WINDOW_HANDLE }
+    coordinator_tick(mut st)
+    if !is_top_level_window(w) { return ERROR_INVALID_HANDLE }
+    if target == 0u32 || target == 0xFFFu32 {
+        let _ = st.tab_targets.remove(w.hwnd)
+        return 0u32
+    }
+    let kind = target & 0xFFFu32
+    if (kind != 2u32 && kind != 3u32) || (target & bitnot32(0xFFFu32 | TAB_STICKY | TAB_FORCE_NOTIFY)) != 0u32 {
+        return ERROR_NOT_SUPPORTED
+    }
+    if !st.tab_targets.contains(w.hwnd) && st.tab_targets.len() >= TAB_MAX_TARGETS {
+        return ERROR_NOT_ENOUGH_MEMORY
+    }
+    st.tab_targets.insert(w.hwnd, TabTarget { hwnd: w.hwnd, generation: w.generation, flags: target })
+    0u32
+}
+
+priv fn begin_transition_inner(
+    mut st: Win32T3Gfx3State,
+    id: i32,
+    in_guid_va: u64,
+    out_guid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let norm_in = if in_guid_va == 0u64 {
+        Guid16 {}
+    } else {
+        let .Some(g) = rec_in_guid(in_guid_va) else { return E_INVALIDARG }
+        g
+    }
+    let has_out = out_guid_va != 0u64
+    let out_gen: Option<u64> = .None
+    if has_out {
+        out_gen = Win32T3Gfx3Host.allocation_generation(out_guid_va)
+        if !rec_valid(out_guid_va, 16u64, true) { return E_INVALIDARG }
+    }
+    if id != STORYBOARD_TAB_SWITCH { return E_INVALIDARG }
+    let clock_guid = tab_switch_clock_guid()
+    let duration = Win32T3Gfx3Host.uxtheme_animation_duration(id, 1i32) ?? 0u32
+    if duration > ANIM_CLOCK_MAX_TIMEOUT_MS { return E_INVALIDARG }
+
+    coordinator_tick(mut st)
+    let found_existing = for i in 0u64..st.pending_transitions.len() {
+        let p = st.pending_transitions[i]
+        if p.id == id && guid_eq(p.in_guid, norm_in) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_existing && st.pending_transitions.len() >= MAX_PENDING_TRANSITIONS {
+        return E_INVALIDARG
+    }
+    let now = now_qpc()
+    if st.anim_clocks.get_view(clock_guid) is .Some(c) {
+        if (c.state is .Initialized) && c.begin_count == std.u32.MAX { return E_INVALIDARG }
+    } else {
+        prune_clocks_if_full(mut st, now)
+        if st.anim_clocks.len() >= MAX_ANIM_CLOCKS { return E_OUTOFMEMORY }
+    }
+
+    if has_out {
+        let gb = std.bytes.Bytes.with_capacity(16u64)
+        gb.push_u64_le(clock_guid.lo)
+        gb.push_u64_le(clock_guid.hi)
+        let ok = if out_gen.is_some() {
+            Win32T3Gfx3Host.write_guest_io_generation(out_guid_va, gb.view_of(), out_gen)
+        } else {
+            Win32T3Gfx3Host.allocation_generation(out_guid_va).is_none() && rec_out_guid(out_guid_va, clock_guid)
+        }
+        if !ok { return E_INVALIDARG }
+    }
+
+    let clk = match st.anim_clocks.remove(clock_guid) {
+        .Some(existing) => if existing.state is .Cancelled | .Finished {
+            drop_clock_trigger(existing)
+            new_anim_clock(STORYBOARD_DEFAULT_TIMEOUT_MS, now)
+        } else {
+            move existing
+        }
+        .None => new_anim_clock(STORYBOARD_DEFAULT_TIMEOUT_MS, now)
+    }
+    if clk.state is .Initialized {
+        if clk.create_timeout_ms == ANIM_CLOCK_INFINITE {
+            clk.create_timeout_ms = STORYBOARD_DEFAULT_TIMEOUT_MS
+        }
+        clk.begin_count += 1u32
+        clk.updated_qpc = now
+    }
+    clear_transient_tab_targets(mut st)
+    if clk.state is .Initialized {
+        clk.max_commit_timeout_ms = max_u32(clk.max_commit_timeout_ms, duration)
+        if !clk.has_tab {
+            clk.has_tab = true
+            clk.tab = TabSchedule {
+                deadline: sat_add_i64(now, clk.create_timeout_ms.to_i64() * TICKS_PER_MS)
+                components: Map.new()
+            }
+        }
+    }
+    st.anim_clocks.insert(clock_guid, move clk)
+    if !found_existing {
+        st.pending_transitions.push(PendingTransition { id, in_guid: norm_in, clock_guid })
+    }
+    S_OK
+}
+
+/// `#138` `DwmpBeginTransitionRequest(id: i32) -> HRESULT`.
+pub fn dwmp_begin_transition_request(
+    mut st: Win32T3Gfx3State,
+    id: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    dwmp_begin_transition_request_with_clock(mut st, id, 0u64, 0u64)
+}
+
+/// `#145` `DwmpBeginTransitionRequestWithGuid(id: i32, in_guid: *const GUID) -> HRESULT`.
+pub fn dwmp_begin_transition_request_with_guid(
+    mut st: Win32T3Gfx3State,
+    id: i32,
+    in_guid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    dwmp_begin_transition_request_with_clock(mut st, id, in_guid_va, 0u64)
+}
+
+/// `#148` `DwmpBeginTransitionRequestWithClock(id: i32, in_guid, out_guid) -> HRESULT`.
+pub fn dwmp_begin_transition_request_with_clock(
+    mut st: Win32T3Gfx3State,
+    id: i32,
+    in_guid_va: u64,
+    out_guid_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let saved = get_last_error()
+    let hr = begin_transition_inner(mut st, id, in_guid_va, out_guid_va)
+    set_last_error(saved)
+    hr
+}
+
+/// `#140` `DwmpEndTransitionRequest(id: i32) -> HRESULT`.
+pub fn dwmp_end_transition_request(
+    mut st: Win32T3Gfx3State,
+    id: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let saved = get_last_error()
+    if !composition_enabled() {
+        set_last_error(saved)
+        return DWM_E_COMPOSITIONDISABLED
+    }
+    if id == -1i32 {
+        set_last_error(saved)
+        return S_OK
+    }
+    coordinator_tick(mut st)
+    let found = false
+    let clock_guid = Guid16 {}
+    let i = st.pending_transitions.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.pending_transitions[i].id == id {
+            found = true
+            clock_guid = st.pending_transitions[i].clock_guid
+            break
+        }
+    }
+    if !found {
+        set_last_error(saved)
+        return S_OK
+    }
+    let notices: Vec<TabTarget> = Vec.new()
+    if st.anim_clocks.remove(clock_guid) is .Some(clk) {
+        tab_collect(st, mut clk)
+        if clock_end_step(mut clk) == S_OK {
+            if clk.state is .Initialized {
+                st.anim_clocks.insert(clock_guid, move clk)
+                set_last_error(saved)
+                return S_OK
+            }
+            notices = tab_schedule(mut st, mut clk)
+        }
+        st.anim_clocks.insert(clock_guid, move clk)
+    }
+    retire_pending_clock(mut st, clock_guid)
+    tab_notify(move notices)
+    set_last_error(saved)
+    S_OK
+}
+
+/// `#139` `DwmpSetTransition(hwnd, target) -> HRESULT`.
+pub fn dwmp_set_transition(hwnd: u64, target: u32) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    dwmp_set_transition_ex(hwnd, target, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+/// `#141` `DwmpSetTransitionEx(hwnd, target, a, b, c, d, e) -> HRESULT`.
+pub fn dwmp_set_transition_ex(
+    hwnd: u64,
+    target: u32,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    match Win32T3Gfx3Host.win32u_set_window_composition_transition(hwnd, target, a, b, c, d, e) {
+        .Ok(true) => S_OK
+        .Ok(false) => hresult_from_win32(get_last_error())
+        .Err(err) => hresult_from_win32(err)
+        .Unavailable => ERROR_NOT_SUPPORTED_HR
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `#156` DwmTetherTextContact & dwm132 composition
+// ---------------------------------------------------------------------------
+
+priv fn query_touch_sample(pointer_id: u32) -> Option<(u32, u32, u64, u64)> needs { Win32T3Gfx3Host } {
+    let .Ok(pi) = Win32T3Gfx3Host.get_pointer_info(pointer_id) else { return .None }
+    if pi.pointer_type != PT_TOUCH || pi.pointer_id != pointer_id { return .None }
+    if (pi.flags & POINTER_CANCELLED) != 0u32 || (pi.flags & POINTER_UP) != 0u32 || (pi.flags & POINTER_CONTACT) == 0u32 {
+        return .None
+    }
+    .Some((pi.frame_id, pi.flags, pi.source_device, pi.hwnd_target))
+}
+
+/// `#156` `DwmTetherTextContact(pointer_id, enable, pt_tether, flags) -> HRESULT`.
+pub fn dwm_tether_text_contact(
+    mut st: Win32T3Gfx3State,
+    pointer_id: u32,
+    enable: i32,
+    pt_tether: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let saved = get_last_error()
+    let res = Win32T3Gfx3Host.get_pointer_info(pointer_id)
+    set_last_error(saved)
+    let pi = match res {
+        .Ok(v) => v
+        .Err(err) => return if err == 0u32 { E_INVALIDARG } else { hresult_from_win32(err) }
+        .Unavailable => return E_INVALIDARG
+    }
+    if pi.pointer_type != PT_TOUCH || pi.pointer_id != pointer_id
+        || (pi.flags & POINTER_CANCELLED) != 0u32
+        || (pi.flags & POINTER_UP) != 0u32
+        || (pi.flags & POINTER_CONTACT) == 0u32
+    {
+        return E_INVALIDARG
+    }
+    let .Some(win) = live_window(pi.hwnd_target) else { return E_INVALIDARG }
+    let pt = unpack_point(pt_tether)
+    if enable == WIN32_FALSE {
+        let _ = st.text_tethers.remove(pointer_id)
+        return S_OK
+    }
+    let keys = st.text_tethers.keys()
+    for id in move keys {
+        if st.text_tethers.lookup(id) is .Some(tt) {
+            let alive = match Win32T3Gfx3Host.window_info(tt.target) {
+                .Some(w) => w.generation == tt.generation && !w.destroying
+                .None => false
+            }
+            if !alive { let _ = st.text_tethers.remove(id) }
+        }
+    }
+    if !st.text_tethers.contains(pointer_id) && st.text_tethers.len() >= MAX_TEXT_TETHERS {
+        return E_OUTOFMEMORY
+    }
+    st.text_tethers.insert(pointer_id, TextTether {
+        generation: win.generation
+        target: pi.hwnd_target
+        source: pi.source_device
+        frame: pi.frame_id
+        anchor_x: pt.x
+        anchor_y: pt.y
+        flags
+    })
+    S_OK
+}
+
+priv fn draw_tether_anchor(dc: u64, hwnd: u64, ax: i32, ay: i32) -> bool needs { Win32T3Gfx3Host } {
+    let .Some(origin) = Win32T3Gfx3Host.client_origin_screen(hwnd) else { return true }
+    let .Some((w, h)) = Win32T3Gfx3Host.client_size(hwnd) else { return true }
+    let r = 4i32
+    let cx = sat_sub_i32(ax, origin.x)
+    let cy = sat_sub_i32(ay, origin.y)
+    if cx < -4i32 || cy < -4i32 || cx >= sat_add_i32(w, r) || cy >= sat_add_i32(h, r) { return true }
+    let rect = Rect.new(cx - r, cy - r, sat_add_i32(cx, r + 1i32), sat_add_i32(cy, r + 1i32))
+    let col = Win32T3Gfx3Host.get_sys_color(13i32)
+    let cr = (col & 0xFFu32).to_u8()
+    let cg = ((col >> 8u32) & 0xFFu32).to_u8()
+    let cb = ((col >> 16u32) & 0xFFu32).to_u8()
+    let buf = std.bytes.Bytes.with_capacity(81u64 * 4u64)
+    for dy in -4i32..=4i32 {
+        for dx in -4i32..=4i32 {
+            let m = abs_i32_i32(dx) + abs_i32_i32(dy)
+            let alpha = if m > 4i32 { 0u8 } else if m >= 3i32 { 232u8 } else { 192u8 }
+            buf.push_byte(premul_u8(cb, alpha))
+            buf.push_byte(premul_u8(cg, alpha))
+            buf.push_byte(premul_u8(cr, alpha))
+            buf.push_byte(alpha)
+        }
+    }
+    Win32T3Gfx3Host.gdi_draw_bgra(dc, rect, 9i32, 9i32, buf.view_of(), 255u8)
+}
+
+priv fn dwm132_compose_desktop_thumb(
+    st: Win32T3Gfx3State,
+    dest: WindowInfo,
+    dc: u64,
+) -> bool needs { Win32T3Gfx3Host } {
+    let .Some(thumb) = st.desktop_thumbs.lookup(dest.hwnd) else { return true }
+    if thumb.generation != dest.generation || thumb.opacity == 0u8
+        || !valid_region(thumb.source) || !valid_region(thumb.destination)
+    {
+        return true
+    }
+    let src_w = rect_width(thumb.source)
+    let src_h = rect_height(thumb.source)
+    let dst_w = rect_width(thumb.destination)
+    let dst_h = rect_height(thumb.destination)
+    let wins = Win32T3Gfx3Host.top_level_windows()
+    let count = min_u64(wins.len(), MAX_DESKTOP_THUMBS)
+    for step in 0u64..count {
+        let hwnd = wins[wins.len() - 1u64 - step]
+        if hwnd == dest.hwnd || !Win32T3Gfx3Host.is_window_visible(hwnd) || Win32T3Gfx3Host.is_iconic(hwnd) {
+            continue
+        }
+        let .Some(win) = live_window(hwnd) else { continue }
+        let excl_peek = match dwm_setting(st, win, DWMWA_EXCLUDED_FROM_PEEK) {
+            .Some(v) => v != 0u32
+            .None => false
+        }
+        if win.native || dwm_cloaked(st, win) != 0u32 || excl_peek { continue }
+        let .Some(bounds) = Win32T3Gfx3Host.window_rect_screen(hwnd) else { continue }
+        if !valid_region(bounds) { continue }
+        let l = max_i32(bounds.left, thumb.source.left)
+        let t = max_i32(bounds.top, thumb.source.top)
+        let r = min_i32(bounds.right, thumb.source.right)
+        let b = min_i32(bounds.bottom, thumb.source.bottom)
+        if l >= r || t >= b { continue }
+        let crop = Rect.new(l - bounds.left, t - bounds.top, r - bounds.left, b - bounds.top)
+        let .Some(dl) = map_axis(l, thumb.source.left, src_w, thumb.destination.left, dst_w) else { continue }
+        let .Some(dt) = map_axis(t, thumb.source.top, src_h, thumb.destination.top, dst_h) else { continue }
+        let .Some(dr) = map_axis(r, thumb.source.left, src_w, thumb.destination.left, dst_w) else { continue }
+        let .Some(db) = map_axis(b, thumb.source.top, src_h, thumb.destination.top, dst_h) else { continue }
+        let target = Rect.new(dl, dt, dr, db)
+        if !valid_region(target) || !valid_region(crop) { continue }
+        let inp = Win32T3Gfx3Host.get_window_dc(hwnd)
+        if inp == 0u64 {
+            let still = match Win32T3Gfx3Host.window_info(hwnd) {
+                .Some(lw) => lw.generation == win.generation && !lw.destroying
+                .None => false
+            }
+            if !still { continue }
+            return false
+        }
+        let ok = thumb_blend(dc, target, inp, crop, thumb.opacity, false)
+        Win32T3Gfx3Host.release_dc(hwnd, inp)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn dwm132_compose_text_tethers(
+    mut st: Win32T3Gfx3State,
+    dest: WindowInfo,
+    dc: u64,
+) -> bool needs { Win32T3Gfx3Host } {
+    let expired: Vec<u32> = Vec.new()
+    let ok = for id in st.text_tethers.keys_view() {
+        let .Some(tt) = st.text_tethers.lookup(id) else { continue }
+        if tt.target != dest.hwnd || tt.generation != dest.generation { continue }
+        let active = match query_touch_sample(id) {
+            .Some((frame, flags, source, target)) => target == tt.target && source == tt.source
+                && (frame == tt.frame || (flags & POINTER_NEW) == 0u32)
+            .None => false
+        }
+        if !active {
+            expired.push(id)
+            continue
+        }
+        if !draw_tether_anchor(dc, dest.hwnd, tt.anchor_x, tt.anchor_y) {
+            break false
+        }
+    } else {
+        true
+    }
+    for id in move expired {
+        let _ = st.text_tethers.remove(id)
+    }
+    ok
+}
+
+priv fn dwm132_compose(
+    mut st: Win32T3Gfx3State,
+    win: WindowInfo,
+    dc: u64,
+) -> bool needs { Win32T3Gfx3Host } {
+    dwm132_compose_desktop_thumb(st, win, dc) && dwm132_compose_text_tethers(mut st, win, dc)
+}

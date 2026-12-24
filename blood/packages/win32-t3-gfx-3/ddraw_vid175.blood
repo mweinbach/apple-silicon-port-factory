@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ddraw/vid175.rs (adapted from
+// Wine 12.0-rc2 include/ddrawi.h and Windows WDK dmemmgr.h).
+// Copyright 1997-1999 Marcus Meissner, 2000-2001 TransGaming Technologies Inc.,
+// 2006 Stefan Doesinger, and the Wine project authors.
+
+/// DirectDraw Video Memory Heap lifecycle and free-space queries
+/// (`VidMemInit`, `VidMemFini`, `VidMemAmountFree`, `VidMemLargestFree`),
+/// supporting both NULL-terminated and circular `0x7FFF_FFFF`-sentinel `VMEMR`
+/// lists with full cycle and cross-owner validation.
+namespace win32_t3_gfx_3
+
+priv const VALID_VMEMHEAP_FLAGS: u32 = VMEMHEAP_LINEAR | VMEMHEAP_RECTANGULAR | VMEMHEAP_ALIGNMENT
+priv const VMEMR_IS_FREE: u32 = 0x1u32
+
+/// `LPVMEMHEAP WINAPI VidMemInit(DWORD flags, FLATPTR start, FLATPTR width_or_end, DWORD height, DWORD pitch)`.
+pub fn vid_mem_init(
+    mut st: Win32T3Gfx3State,
+    flags: u32,
+    start: u64,
+    width_or_end: u64,
+    height: u32,
+    pitch: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let is_lin = (flags & VMEMHEAP_LINEAR) != 0u32
+    let is_rect = (flags & VMEMHEAP_RECTANGULAR) != 0u32
+    if is_lin == is_rect || (flags & bitnot32(VALID_VMEMHEAP_FLAGS)) != 0u32 {
+        return 0u64
+    }
+    if is_lin {
+        if width_or_end < start { return 0u64 }
+        let span = width_or_end - start
+        if span >= std.u32.MAX.to_u64() { return 0u64 }
+        let total_size = (span + 1u64).to_u32()
+        if checked_add64(start, total_size.to_u64()).is_none() { return 0u64 }
+        let .Some((pvmh, root)) = vmem_create_owned_heap(mut st, .Linear) else { return 0u64 }
+        vmem_wr_l(root, VmemL { next: 0u64, ptr: start, size: total_size, discardable: 0i32 })
+        raw_wr_u32(pvmh, OFF_VH_FLAGS, flags)
+        raw_wr_u32(pvmh, OFF_VH_STRIDE, 0u32)
+        raw_wr_u64(pvmh, OFF_VH_FREE_LIST, root)
+        raw_wr_u64(pvmh, OFF_VH_ALLOC_LIST, 0u64)
+        raw_wr_u32(pvmh, OFF_VH_TOTAL_SIZE, total_size)
+        raw_wr_u32(pvmh, OFF_VH_ALIGN_CAPS, 0u32)
+        pvmh
+    } else {
+        if width_or_end == 0u64 || width_or_end > std.u32.MAX.to_u64() || height == 0u32 || pitch == 0u32 {
+            return 0u64
+        }
+        let width = width_or_end.to_u32()
+        if pitch < width || width == VMEM_RECT_SENTINEL_SIZE || height == VMEM_RECT_SENTINEL_SIZE {
+            return 0u64
+        }
+        let .Some(total_size) = checked_mul32(height, pitch) else { return 0u64 }
+        let .Some(rect_area) = checked_mul32(width, height) else { return 0u64 }
+        if rect_area == VMEM_RECT_SENTINEL_SIZE || checked_add64(start, total_size.to_u64()).is_none() {
+            return 0u64
+        }
+        let .Some((pvmh, root)) = vmem_create_owned_heap(mut st, .Rect) else { return 0u64 }
+        vmem_wr_r(root, VmemR {
+            next: 0u64
+            prev: 0u64
+            up: 0u64
+            down: 0u64
+            left: 0u64
+            right: 0u64
+            ptr: start
+            size: rect_area
+            x: 0u32
+            y: 0u32
+            cx: width
+            cy: height
+            flags: VMEMR_IS_FREE
+            bits: start
+            discardable: 0i32
+        })
+        raw_wr_u32(pvmh, OFF_VH_FLAGS, flags)
+        raw_wr_u32(pvmh, OFF_VH_STRIDE, pitch)
+        raw_wr_u64(pvmh, OFF_VH_FREE_LIST, root)
+        raw_wr_u64(pvmh, OFF_VH_ALLOC_LIST, 0u64)
+        raw_wr_u32(pvmh, OFF_VH_TOTAL_SIZE, total_size)
+        raw_wr_u32(pvmh, OFF_VH_ALIGN_CAPS, 0u32)
+        pvmh
+    }
+}
+
+/// `void WINAPI VidMemFini(LPVMEMHEAP pvmh)`.
+pub fn vid_mem_fini(
+    mut st: Win32T3Gfx3State,
+    pvmh: u64,
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if pvmh == 0u64 { return }
+    if st.vmem_owned_heaps.remove(pvmh) {
+        vmem_reclaim_heap_nodes(mut st, pvmh)
+        if valid_vheap(pvmh, true) {
+            guest_zero_range(pvmh, VMEMHEAP_SIZE)
+        }
+        heap_free(mut st, pvmh)
+        return
+    }
+    if !valid_vheap(pvmh, true) || !vmem_heap_addr_allowed(st, pvmh) { return }
+    let flags = raw_rd_u32(pvmh, OFF_VH_FLAGS)
+    let is_lin = (flags & VMEMHEAP_LINEAR) != 0u32
+    let is_rect = (flags & VMEMHEAP_RECTANGULAR) != 0u32
+    if is_lin != is_rect {
+        raw_wr_u64(pvmh, OFF_VH_FREE_LIST, 0u64)
+        raw_wr_u64(pvmh, OFF_VH_ALLOC_LIST, 0u64)
+    }
+    vmem_reclaim_heap_nodes(mut st, pvmh)
+}
+
+priv fn sum_linear_list(
+    st: Win32T3Gfx3State,
+    heap_addr: u64,
+    head: u64,
+    only_discardable: bool,
+    take_max: bool,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let cur = head
+    let visited: Set<u64> = Set.new()
+    let steps = 0u64
+    let acc = 0u32
+    while cur != 0u64 {
+        if steps >= VMEM_MAX_LIST_NODES
+            || !valid_vl(cur, false)
+            || !vmem_node_allowed(st, heap_addr, cur, .Linear)
+            || !visited.insert(cur)
+        {
+            return .None
+        }
+        steps += 1u64
+        let node = vmem_rd_l(cur)
+        if !only_discardable || node.discardable != 0i32 {
+            acc = if take_max { max_u32(acc, node.size) } else { sat_add_u32(acc, node.size) }
+        }
+        cur = node.next
+    }
+    .Some(acc)
+}
+
+priv fn sum_rect_list(
+    st: Win32T3Gfx3State,
+    heap_addr: u64,
+    head: u64,
+    only_discardable: bool,
+    take_max: bool,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if head == 0u64 { return .Some(0u32) }
+    if !valid_vr(head, false) || !vmem_node_allowed(st, heap_addr, head, .Rect) { return .None }
+    let first = vmem_rd_r(head)
+    let visited: Set<u64> = Set.new()
+    let steps = 0u64
+    let acc = 0u32
+    if first.size == VMEM_RECT_SENTINEL_SIZE {
+        let _ = visited.insert(head)
+        let cur = first.next
+        while cur != head {
+            if steps >= VMEM_MAX_LIST_NODES
+                || cur == 0u64
+                || !valid_vr(cur, false)
+                || !vmem_node_allowed(st, heap_addr, cur, .Rect)
+                || !visited.insert(cur)
+            {
+                return .None
+            }
+            steps += 1u64
+            let node = vmem_rd_r(cur)
+            if node.size == VMEM_RECT_SENTINEL_SIZE { break }
+            if !only_discardable || node.discardable != 0i32 {
+                let area = sat_mul_u32(node.cx, node.cy)
+                acc = if take_max { max_u32(acc, area) } else { sat_add_u32(acc, area) }
+            }
+            cur = node.next
+        }
+        return .Some(acc)
+    }
+    let cur = head
+    while cur != 0u64 {
+        if steps >= VMEM_MAX_LIST_NODES
+            || !valid_vr(cur, false)
+            || !vmem_node_allowed(st, heap_addr, cur, .Rect)
+            || !visited.insert(cur)
+        {
+            return .None
+        }
+        steps += 1u64
+        let node = vmem_rd_r(cur)
+        if node.size == VMEM_RECT_SENTINEL_SIZE { break }
+        if !only_discardable || node.discardable != 0i32 {
+            let area = sat_mul_u32(node.cx, node.cy)
+            acc = if take_max { max_u32(acc, area) } else { sat_add_u32(acc, area) }
+        }
+        cur = node.next
+    }
+    .Some(acc)
+}
+
+/// `DWORD WINAPI VidMemAmountFree(LPVMEMHEAP pvmh)`.
+pub fn vid_mem_amount_free(
+    st: Win32T3Gfx3State,
+    pvmh: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !valid_vheap(pvmh, false) || !vmem_heap_addr_allowed(st, pvmh) { return 0u32 }
+    let flags = raw_rd_u32(pvmh, OFF_VH_FLAGS)
+    let is_lin = (flags & VMEMHEAP_LINEAR) != 0u32
+    let is_rect = (flags & VMEMHEAP_RECTANGULAR) != 0u32
+    if is_lin == is_rect { return 0u32 }
+    let free_head = raw_rd_u64(pvmh, OFF_VH_FREE_LIST)
+    let alloc_head = raw_rd_u64(pvmh, OFF_VH_ALLOC_LIST)
+    if is_lin {
+        let .Some(a) = sum_linear_list(st, pvmh, free_head, false, false) else { return 0u32 }
+        let .Some(b) = sum_linear_list(st, pvmh, alloc_head, true, false) else { return 0u32 }
+        sat_add_u32(a, b)
+    } else {
+        let .Some(a) = sum_rect_list(st, pvmh, free_head, false, false) else { return 0u32 }
+        let .Some(b) = sum_rect_list(st, pvmh, alloc_head, true, false) else { return 0u32 }
+        sat_add_u32(a, b)
+    }
+}
+
+/// `DWORD WINAPI VidMemLargestFree(LPVMEMHEAP pvmh)`.
+pub fn vid_mem_largest_free(
+    st: Win32T3Gfx3State,
+    pvmh: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !valid_vheap(pvmh, false) || !vmem_heap_addr_allowed(st, pvmh) { return 0u32 }
+    let flags = raw_rd_u32(pvmh, OFF_VH_FLAGS)
+    let is_lin = (flags & VMEMHEAP_LINEAR) != 0u32
+    let is_rect = (flags & VMEMHEAP_RECTANGULAR) != 0u32
+    if is_lin == is_rect { return 0u32 }
+    let free_head = raw_rd_u64(pvmh, OFF_VH_FREE_LIST)
+    if is_lin {
+        sum_linear_list(st, pvmh, free_head, false, true) ?? 0u32
+    } else {
+        sum_rect_list(st, pvmh, free_head, false, true) ?? 0u32
+    }
+}

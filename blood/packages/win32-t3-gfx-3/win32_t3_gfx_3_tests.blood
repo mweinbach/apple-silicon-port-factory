@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{ddraw,dwmapi}.rs
+// and submodules (adapted from Wine 11.23/12.0-rc2 dlls/ddraw/ddraw.spec,
+// dlls/dwmapi/dwmapi.spec, and dlls/dwmapi/*).
+// Copyright 1997-1999 Marcus Meissner, 2006 Stefan Doesinger, 2007 Andras Kovacs,
+// 2020 Zhiyi Zhang for CodeWeavers, and the Wine project authors.
+
+/// Catalog integrity, ordinal/overlap/registry rules, lifecycle, dispatch
+/// wrapper, fail-closed host, and `dwmapi.dll` unit tests for `win32_t3_gfx_3`
+/// (slot `0x90`).
+namespace win32_t3_gfx_3
+
+priv const BASE_DDRAW_EXPORTS: [str; 9] = [
+    "DirectDrawCreate"
+    "DirectDrawCreateEx"
+    "DirectDrawCreateClipper"
+    "DirectDrawEnumerateA"
+    "DirectDrawEnumerateW"
+    "DirectDrawEnumerateExA"
+    "DirectDrawEnumerateExW"
+    "DllCanUnloadNow"
+    "DllGetClassObject"
+]
+
+priv const BASE_DWMAPI_EXPORTS: [str; 8] = [
+    "DwmIsCompositionEnabled"
+    "DwmGetWindowAttribute"
+    "DwmSetWindowAttribute"
+    "DwmFlush"
+    "DwmExtendFrameIntoClientArea"
+    "DwmEnableComposition"
+    "DwmGetColorizationColor"
+    "DwmGetCompositionTimingInfo"
+]
+
+priv const EXPECTED_ORD_ONLY: [u16; 28] = [
+    106u16, 107u16, 113u16, 114u16, 124u16, 127u16, 131u16, 132u16,
+    138u16, 139u16, 140u16, 141u16, 142u16, 145u16, 146u16, 147u16,
+    148u16, 150u16, 151u16, 152u16, 153u16, 154u16, 155u16, 159u16,
+    160u16, 162u16, 163u16, 164u16,
+]
+
+priv const EXPECTED_DUAL_ORDS: [(str, u16); 7] = [
+    ("DwmTetherTextContact", 156u16)
+    ("DwmpAllocateSecurityDescriptor", 136u16)
+    ("DwmpDxGetWindowSharedSurface", 100u16)
+    ("DwmpDxUpdateWindowSharedSurface", 101u16)
+    ("DwmpDxgiIsThreadDesktopComposited", 128u16)
+    ("DwmpFreeSecurityDescriptor", 137u16)
+    ("DwmpRenderFlick", 135u16)
+]
+
+priv fn t_str_cmp(a: str, b: str) -> i32 {
+    let n = min_u64(a.len(), b.len())
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+test "catalog integrity zero overlap ordinals and registry rules" {
+    assert DISPATCH_BASE == 0xFFFF_4000_9000_0000u64
+    assert DISPATCH_STRIDE == 16u64
+    assert DISPATCH_BAND_END == 0xFFFF_4000_9100_0000u64
+    assert DDRAW_EXPORT_COUNT == 19u64
+    assert DWMAPI_ORDINAL_ONLY_COUNT == 28u64
+    assert DWMAPI_NAMED_COUNT == 23u64
+    assert DWMAPI_EXPORT_COUNT == 51u64
+    assert EXPORT_COUNT == 70u64
+    assert ORDINAL_COUNT == 35u64
+    assert DATA_EXPORT_COUNT == 0u64
+    assert FORWARD_COUNT == 0u64
+    assert DISPATCH_END == DISPATCH_BASE + 70u64 * 16u64
+    assert DISPATCH_END < DISPATCH_BAND_END
+    assert all_internal_dispatch_vas().len() == 1u64
+    assert all_internal_dispatch_vas()[0] == DSOUND_SUBCLASS_WNDPROC_VA
+    assert DSOUND_SUBCLASS_WNDPROC_VA == DISPATCH_BASE + 0x0001_0000u64
+
+    // Named ranges sorted & unique
+    for i in 1u64..DDRAW_EXPORT_COUNT {
+        assert t_str_cmp(EXPORT_NAMES[i - 1u64], EXPORT_NAMES[i]) < 0i32
+    }
+    let named_start = DDRAW_EXPORT_COUNT + DWMAPI_ORDINAL_ONLY_COUNT
+    for i in (named_start + 1u64)..EXPORT_COUNT {
+        assert t_str_cmp(EXPORT_NAMES[i - 1u64], EXPORT_NAMES[i]) < 0i32
+    }
+    // Zero overlap with win32-gdiplus (9) and win32-shell-misc (8) + ordinal #102
+    for n in BASE_DDRAW_EXPORTS {
+        assert export_id_by_name(DDRAW_DLL, n).is_none()
+    }
+    for n in BASE_DWMAPI_EXPORTS {
+        assert export_id_by_name(DWMAPI_DLL, n).is_none()
+    }
+    assert export_id_by_ordinal(DWMAPI_DLL, 102u16).is_none()
+
+    // Atomic validation errors
+    let bad = win32_abi_core.DllRegistry.new()
+    assert (try register_exports_at(mut bad, 0u64, 16u64)).is_err()
+    assert (try register_exports_at(mut bad, DISPATCH_BASE, 0u64)).is_err()
+    assert (try register_exports_at(mut bad, std.u64.MAX - 16u64, 16u64)).is_err()
+
+    // Preserve direct FnPtr/DataPtr (including dual-ordinal VA inheritance), upgrade WineStub/Forward
+    let reg = win32_abi_core.DllRegistry.new()
+    reg.register_export(DDRAW_DLL, .Name("VidMemAlloc"), .FnPtr(0x1111u64))
+    reg.register_export(DWMAPI_DLL, .Ordinal(106u16), .DataPtr(0x2222u64))
+    reg.register_export(DWMAPI_DLL, .Name("DwmpRenderFlick"), .FnPtr(0x3333u64))
+    reg.register_export(DDRAW_DLL, .Name("VidMemFree"), .WineStub {
+        module: "ddraw.dll"
+        key: .Name("VidMemFree")
+        syscall: false
+    })
+    reg.register_export(DWMAPI_DLL, .Name("DwmAttachMilContent"), .Forward {
+        dll: "other.dll"
+        key: .Name("Fake")
+    })
+    let s1 = register_exports(mut reg)
+    assert s1.fn_added == 67u64
+    assert s1.ord_added == 34u64
+    assert s1.skipped_existing == 3u64
+    assert s1.data_added == 0u64 && s1.fwd_added == 0u64
+
+    let .Ok(r_vm) = try reg.resolve_detailed(DDRAW_DLL, .Name("VidMemAlloc")) else {
+        assert false
+        return
+    }
+    assert r_vm.target == .FnPtr(0x1111u64)
+    let .Ok(r_106) = try reg.resolve_detailed(DWMAPI_DLL, .Ordinal(106u16)) else {
+        assert false
+        return
+    }
+    assert r_106.target == .DataPtr(0x2222u64)
+    // Dual ordinal #135 inherits pre-registered DwmpRenderFlick FnPtr
+    let .Ok(r_135) = try reg.resolve_detailed(DWMAPI_DLL, .Ordinal(135u16)) else {
+        assert false
+        return
+    }
+    assert r_135.target == .FnPtr(0x3333u64)
+    // WineStub & Forward upgraded
+    let vmf_id = export_id_by_name(DDRAW_DLL, "VidMemFree") ?? 9999u32
+    let .Ok(r_vmf) = try reg.resolve_detailed(DDRAW_DLL, .Name("VidMemFree")) else {
+        assert false
+        return
+    }
+    assert r_vmf.target == .FnPtr(export_token(vmf_id) ?? 0u64)
+    let mil_id = export_id_by_name(DWMAPI_DLL, "DwmAttachMilContent") ?? 9999u32
+    let .Ok(r_mil) = try reg.resolve_detailed(DWMAPI_DLL, .Name("DwmAttachMilContent")) else {
+        assert false
+        return
+    }
+    assert r_mil.target == .FnPtr(export_token(mil_id) ?? 0u64)
+
+    // Fresh registration + idempotence + strict .Ordinal for all 28 ordinal-only slots
+    let fresh = win32_abi_core.DllRegistry.new()
+    for n in BASE_DDRAW_EXPORTS { fresh.register_export(DDRAW_DLL, .Name(n.clone()), .FnPtr(0xAAA0u64)) }
+    for n in BASE_DWMAPI_EXPORTS { fresh.register_export(DWMAPI_DLL, .Name(n.clone()), .FnPtr(0xBBB0u64)) }
+    let s2 = register_exports(mut fresh)
+    assert s2.fn_added == 70u64 && s2.ord_added == 35u64 && s2.skipped_existing == 0u64
+    let s3 = register_exports(mut fresh)
+    assert s3.fn_added == 0u64 && s3.ord_added == 0u64 && s3.skipped_existing == 70u64
+
+    assert ordinal_exports().len() == 35u64
+    for ord in EXPECTED_ORD_ONLY {
+        assert fresh.contains_direct(DWMAPI_DLL, .Ordinal(ord))
+        assert !fresh.contains_direct(DWMAPI_DLL, .Name("#${ord}"))
+        assert export_id_by_name(DWMAPI_DLL, "#${ord}").is_none()
+        let oid = export_id_by_ordinal(DWMAPI_DLL, ord) ?? 9999u32
+        assert is_ordinal_only(oid)
+        assert ordinal_for_id(oid) == .Some(ord)
+        assert export_name_by_id(oid) == .Some("#${ord}")
+        assert export_dll_by_id(oid) == .Some(DWMAPI_DLL)
+    }
+    for pair in EXPECTED_DUAL_ORDS {
+        let (name, ord) = pair
+        let nid = export_id_by_name(DWMAPI_DLL, name) ?? 9999u32
+        let oid = export_id_by_ordinal(DWMAPI_DLL, ord) ?? 8888u32
+        assert nid == oid && !is_ordinal_only(nid)
+        assert ordinal_for_id(nid) == .Some(ord)
+        let .Ok(rn) = try fresh.resolve_detailed(DWMAPI_DLL, .Name(name.clone())) else {
+            assert false
+            return
+        }
+        let .Ok(ro) = try fresh.resolve_detailed(DWMAPI_DLL, .Ordinal(ord)) else {
+            assert false
+            return
+        }
+        assert rn.target == ro.target
+    }
+    // Metadata bounds
+    assert export_name_by_id(70u32).is_none()
+    assert export_dll_by_id(70u32).is_none()
+    assert ordinal_for_id(70u32).is_none()
+    assert ordinal_for_id(0u32).is_none()
+    assert export_dll_by_id(0u32) == .Some(DDRAW_DLL)
+    assert is_dispatch_va(DISPATCH_BASE)
+    assert is_dispatch_va(DSOUND_SUBCLASS_WNDPROC_VA)
+    assert !is_dispatch_va(DISPATCH_BASE + 1u64)
+    assert !is_dispatch_va(DISPATCH_END)
+}
+
+test "lifecycle dispatch wrappers and fail-closed host" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let .Ok(st) = try new() else {
+            assert false
+            return
+        }
+        assert data_exports(st).is_empty()
+        assert !st.is_destroyed()
+        // Fail-closed defaults under Unavailable host
+        assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmEnableMMCSS", t_a1(1u64)) == .Some(t_hr(ERROR_NOT_SUPPORTED_HR))
+        assert !mmcss_enabled(st)
+        assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmAttachMilContent", t_a1(0u64)) == .Some(t_hr(DWM_E_COMPOSITIONDISABLED))
+        assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmDetachMilContent", t_a1(0u64)) == .Some(t_hr(DWM_E_COMPOSITIONDISABLED))
+        assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmGetGraphicsStreamClient", t_a2(0u64, buf)) == .Some(t_hr(DWM_E_COMPOSITIONDISABLED))
+        assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmGetGraphicsStreamTransformHint", t_a2(0u64, buf)) == .Some(t_hr(DWM_E_COMPOSITIONDISABLED))
+        assert dispatch_by_name(mut st, DWMAPI_DLL, "DwmGetTransportAttributes", t_a3(buf, buf + 4u64, buf + 8u64)) == .Some(t_hr(E_FAIL))
+        assert dispatch_by_ordinal(mut st, DWMAPI_DLL, 136u16, t_a2(buf, 1u64)) == .Some(t_hr(E_OUTOFMEMORY))
+
+        // dispatch_context / dispatch_host_call / dispatch_token / dispatch_va_at
+        let reg_id = export_id_by_name(DDRAW_DLL, "DllRegisterServer") ?? 9999u32
+        let va = export_token(reg_id) ?? 0u64
+        let ctx = win32_abi_core.Context.zeroed()
+        assert dispatch_context(mut st, va, mut ctx)
+        assert ctx.gpr[win32_abi_core.RAX] == t_hr(S_OK)
+        assert dispatch_host_call(mut st, va, 0u64, 0u64, 0u64, 0u64, 0u64) == .Some(t_hr(S_OK))
+        assert dispatch_token(mut st, va, t_a0()) == .Some(t_hr(S_OK))
+        let alt_va = 0xFFFF_4000_9010_0000u64 + reg_id.to_u64() * 32u64
+        assert dispatch_va_at(mut st, 0xFFFF_4000_9010_0000u64, 32u64, alt_va, t_a0()) == .Some(t_hr(S_OK))
+
+        // Idempotent destroy & post-destroy None
+        st.destroy()
+        assert st.is_destroyed()
+        st.destroy()
+        assert dispatch_va(mut st, va, t_a0()).is_none()
+        assert dispatch_by_id(mut st, 0u32, t_a0()).is_none()
+        assert !dispatch_context(mut st, va, mut ctx)
+    }
+}
+
+test "dwmapi core nc hit-test colorization timing security descriptor and shared surface" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockGfx3State {
+            session_id: 7u32
+            heap_cursor: buf + 0x10000u64
+            heap_end: buf + 0x18000u64
+            transport: .Ok(TransportInfo { session: 7u32, remote: true, connected: true })
+        })
+        defer std.sync.Shared.release_mutex(move mock)
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.windows.insert(0x201u64, t_make_win(0x201u64, 400i32, 300i32))
+            let rtl = t_make_win(0x202u64, 400i32, 300i32)
+            rtl.exstyle = WS_EX_LAYOUTRTL
+            s.windows.insert(0x202u64, rtl)
+            s.mon_dpi.insert(MOCK_HMON_1, 96u32)
+            s.mon_bounds.insert(MOCK_HMON_1, Rect.new(0i32, 0i32, 1920i32, 1080i32))
+        }
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfx3Host(move mref) } {
+            let .Ok(st) = try new() else {
+                assert false
+                return
+            }
+            defer destroy_with_host(mut st)
+            let stk = buf + 0x1A000u64
+
+            // #106, #128, DwmEnableMMCSS, composition_clock
+            assert t_ord(mut st, 106u16, t_a2(0u64, buf)) == t_hr(S_OK)
+            assert t_rd_i32(buf) == WIN32_TRUE
+            assert t_ord(mut st, 128u16, t_a1(buf + 4u64)) == t_hr(S_OK)
+            assert t_rd_i32(buf + 4u64) == WIN32_TRUE
+            assert t_call(mut st, DWMAPI_DLL, "DwmEnableMMCSS", t_a1(1u64)) == t_hr(S_OK)
+            assert mmcss_enabled(st)
+            assert t_call(mut st, DWMAPI_DLL, "DwmEnableMMCSS", t_a1(0u64)) == t_hr(S_OK)
+            assert !mmcss_enabled(st)
+            assert composition_clock().is_some()
+
+            // DwmDefWindowProc LTR vs RTL close button
+            let res_va = buf + 0x100u64
+            let ltr_hit = t_call(mut st, DWMAPI_DLL, "DwmDefWindowProc", t_astk(0x201u64, WM_NCHITTEST.to_u64(), 0u64, t_pack_lparam(380i32, 16i32), stk, [res_va]))
+            assert ltr_hit == t_hr(WIN32_TRUE) && t_rd_u64(res_va) == HTCLOSE.cast_unsigned()
+            let rtl_hit = t_call(mut st, DWMAPI_DLL, "DwmDefWindowProc", t_astk(0x202u64, WM_NCHITTEST.to_u64(), 0u64, t_pack_lparam(20i32, 16i32), stk, [res_va]))
+            assert rtl_hit == t_hr(WIN32_TRUE) && t_rd_u64(res_va) == HTCLOSE.cast_unsigned()
+
+            // #127 / #131 colorization (clamp <= 120, mode != 0 -> E_NOTIMPL, notify)
+            let cp = buf + 0x200u64
+            t_wr_u32(cp, 0xFF11_2233u32)
+            t_wr_u32(cp + 4u64, 0xFF44_5566u32)
+            t_wr_u32(cp + 8u64, 200u32)
+            t_wr_u32(cp + 12u64, 150u32)
+            t_wr_u32(cp + 16u64, 50u32)
+            t_wr_u32(cp + 20u64, 999u32)
+            t_wr_u32(cp + 24u64, 1u32)
+            assert t_ord(mut st, 131u16, t_a2(cp, 1u64)) == t_hr(E_NOTIMPL)
+            assert t_ord(mut st, 131u16, t_a2(cp, 0u64)) == t_hr(S_OK)
+            let cp_out = buf + 0x240u64
+            assert t_ord(mut st, 127u16, t_a1(cp_out)) == t_hr(S_OK)
+            assert t_rd_u32(cp_out) == 0xFF11_2233u32
+            assert t_rd_u32(cp_out + 8u64) == 120u32
+            assert t_rd_u32(cp_out + 12u64) == 120u32
+            assert t_rd_u32(cp_out + 16u64) == 50u32
+            assert t_rd_u32(cp_out + 20u64) == 120u32
+            assert t_rd_u32(cp_out + 24u64) == 1u32
+            assert colorization_snapshot(st).is_some()
+            let nc = std.sync.Shared.with_mutex(mock) { s => s.color_notifs.len() }
+            assert nc == 1u64
+
+            // #132 DwmpGetCompositionTimingInfoEx (292, 316, bad length, non-null hwnd)
+            let ti = buf + 0x300u64
+            t_wr_u32(ti, 100u32)
+            assert t_ord(mut st, 132u16, t_a2(0u64, ti)) == t_hr(ERROR_BAD_LENGTH_HR)
+            t_wr_u32(ti, 292u32)
+            assert t_ord(mut st, 132u16, t_a2(0x201u64, ti)) == t_hr(E_INVALIDARG)
+            assert t_ord(mut st, 132u16, t_a2(0u64, ti)) == t_hr(S_OK)
+            assert t_rd_u32(ti + 4u64) == 60u32 && t_rd_u32(ti + 8u64) == 1u32
+            t_wr_u32(ti, 316u32)
+            assert t_ord(mut st, 132u16, t_a2(0u64, ti)) == t_hr(S_OK)
+
+            // DwmGetTransportAttributes generation tracking
+            assert t_call(mut st, DWMAPI_DLL, "DwmGetTransportAttributes", t_a3(buf + 0x500u64, buf + 0x504u64, buf + 0x508u64)) == t_hr(S_OK)
+            assert t_rd_i32(buf + 0x500u64) == WIN32_TRUE && t_rd_u32(buf + 0x508u64) == 1u32
+            assert t_call(mut st, DWMAPI_DLL, "DwmGetTransportAttributes", t_a3(buf + 0x500u64, buf + 0x504u64, buf + 0x508u64)) == t_hr(S_OK)
+            assert t_rd_u32(buf + 0x508u64) == 1u32
+
+            // #136 / #137 exact 80-byte absolute Win64 SD + ACL + ACE + S-1-5-90-0-7
+            let sd_out = buf + 0x520u64
+            assert t_ord(mut st, 136u16, t_a2(sd_out, 0x001F_0001u64)) == t_hr(S_OK)
+            let sd = t_rd_u64(sd_out)
+            assert sd != 0u64
+            assert t_rd_u8(sd) == 1u8 && t_rd_u16(sd + 2u64) == SE_DACL_PRESENT
+            assert t_rd_u64(sd + 32u64) == sd + 40u64
+            assert t_rd_u8(sd + 40u64) == 2u8 && t_rd_u16(sd + 42u64) == 40u16 && t_rd_u16(sd + 44u64) == 1u16
+            assert t_rd_u8(sd + 48u64) == 0u8 && t_rd_u16(sd + 50u64) == 28u16 && t_rd_u32(sd + 52u64) == 0x001F_0001u32
+            assert t_rd_u8(sd + 56u64) == 1u8 && t_rd_u8(sd + 57u64) == 3u8 && t_rd_u8(sd + 63u64) == 5u8
+            assert t_rd_u32(sd + 64u64) == 90u32 && t_rd_u32(sd + 68u64) == 0u32 && t_rd_u32(sd + 72u64) == 7u32
+            assert t_ord(mut st, 137u16, t_a1(sd)) == t_hr(WIN32_TRUE)
+            assert t_ord(mut st, 137u16, t_a1(sd)) == t_hr(WIN32_FALSE)
+
+            // #100 / #101 shared surface (disjointness, LUID, 0x10, update_id)
+            let fmt_va = buf + 0x540u64
+            let dx_va = buf + 0x548u64
+            let upd_va = buf + 0x550u64
+            t_wr_u32(fmt_va, 0u32)
+            assert t_ord(mut st, 100u16, t_astk(0x201u64, 0x1_ABCDu64, MOCK_HMON_1, 0x10u64, stk, [fmt_va, fmt_va + 2u64, upd_va])) == t_hr(E_INVALIDARG)
+            assert t_ord(mut st, 100u16, t_astk(0x201u64, 0x9999u64, MOCK_HMON_1, 0x10u64, stk, [fmt_va, dx_va, upd_va])) == t_hr(DWM_E_ADAPTER_NOT_FOUND)
+            assert t_ord(mut st, 100u16, t_astk(0x201u64, 0x1_ABCDu64, MOCK_HMON_1, 0x10u64, stk, [fmt_va, dx_va, upd_va])) == t_hr(DWM_S_GDI_REDIRECTION_SURFACE_BLT_VIA_GDI)
+            assert t_rd_u32(fmt_va) == DXGI_FORMAT_B8G8R8A8_UNORM
+            let uid = t_rd_u64(upd_va)
+            assert uid >= 1u64
+            let dirty = buf + 0x560u64
+            t_wr_rect(dirty, 0i32, 0i32, 100i32, 100i32)
+            assert t_ord(mut st, 101u16, t_astk(0x201u64, uid, 0u64, MOCK_HMON_1, stk, [dirty])) == t_hr(S_OK)
+            assert t_ord(mut st, 101u16, t_astk(0x201u64, uid, 0u64, MOCK_HMON_1, stk, [dirty])) == t_hr(E_INVALIDARG)
+        }
+    }
+}
+
+test "dwmapi frame contact flick iconic and thumbnails" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockGfx3State {})
+        defer std.sync.Shared.release_mutex(move mock)
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.windows.insert(0x301u64, t_make_win(0x301u64, 320i32, 240i32))
+            s.windows.insert(0x302u64, t_make_win(0x302u64, 200i32, 150i32))
+            s.mon_dpi.insert(MOCK_HMON_1, 96u32)
+            s.mon_bounds.insert(MOCK_HMON_1, Rect.new(0i32, 0i32, 800i32, 600i32))
+            s.mon_dpi.insert(MOCK_HMON_2, 144u32)
+            s.mon_bounds.insert(MOCK_HMON_2, Rect.new(800i32, 0i32, 1600i32, 600i32))
+            s.bitmaps.insert(0xA1u64, t_make_bgra(64u32, 48u32, 10u8, 20u8, 30u8, 255u8))
+            s.dib_meta.insert(0xA1u64, DibSectionMeta { bm_width: 64i32, bm_height: 48i32, bm_bits_pixel: 32u16, bi_clr_used: 0u32 })
+            s.dwm_attrs.insert(t_attr_key(0x302u64, DWMWA_FORCE_ICONIC_REPRESENTATION), 1u32)
+            s.dwm_attrs.insert(t_attr_key(0x302u64, DWMWA_HAS_ICONIC_BITMAP), 1u32)
+            s.pointers.insert(7u32, PointerInfo {
+                pointer_type: 2u32, pointer_id: 7u32, frame_id: 1u32, flags: POINTER_CONTACT | POINTER_DOWN,
+                source_device: 1u64, hwnd_target: 0x301u64, pt_pixel_x: 50i32, pt_pixel_y: 60i32
+            })
+            let _ = s.active_leases.insert(901u64)
+        }
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfx3Host(move mref) } {
+            let .Ok(st) = try new() else {
+                assert false
+                return
+            }
+            let stk = buf + 0x1A000u64
+
+            // Blur behind + accent + #159
+            let bb = buf + 0x100u64
+            t_wr_u32(bb, 1u32)
+            t_wr_i32(bb + 4u64, 1i32)
+            t_wr_u64(bb + 8u64, 0u64)
+            t_wr_i32(bb + 16u64, 0i32)
+            assert t_call(mut st, DWMAPI_DLL, "DwmEnableBlurBehindWindow", t_a2(0x301u64, bb)) == t_hr(S_OK)
+            assert set_accent(mut st, 0x301u64, [1u32, USE_BLUR_RECT, 0x8011_2233u32, 0u32])
+            assert get_accent(st, 0x301u64)[0] == 1u32
+            let rc = buf + 0x120u64
+            t_wr_rect(rc, 0i32, 0i32, 100i32, 50i32)
+            assert t_ord(mut st, 159u16, t_a2(0x301u64, rc)) == t_hr(S_OK)
+            assert set_frame_margins(mut st, 0x301u64, [1i32, 1i32, 1i32, 1i32]) == S_OK
+
+            // DwmShowContact
+            assert t_call(mut st, DWMAPI_DLL, "DwmShowContact", t_a2(7u64, CONTACT_ALL.to_u64())) == t_hr(S_OK)
+            assert t_call(mut st, DWMAPI_DLL, "DwmShowContact", t_a2(7u64, 0x100u64)) == t_hr(E_INVALIDARG)
+
+            // #135 DwmpRenderFlick (0..=20, 21 -> E_INVALIDARG, 96 vs 144 DPI, compose & expiry)
+            assert t_ord(mut st, 135u16, t_a2(21u64, t_pack_pt(100i32, 100i32))) == t_hr(E_INVALIDARG)
+            for act in 0u64..21u64 {
+                assert t_ord(mut st, 135u16, t_a2(act, t_pack_pt(100i32, 100i32))) == t_hr(S_OK)
+            }
+            let dib = Vec.zeroed_u8(64u64 * 64u64 * 4u64)
+            compose_desktop_flick(mut st, 68i32, 68i32, 64u32, 64u32, mut dib.items.slice_mut(0u64, dib.len()))
+            let lit = for i in 0u64..(64u64 * 64u64) {
+                if dib[i * 4u64 + 3u64] != 0u8 { break true }
+            } else {
+                false
+            }
+            assert lit
+            // 144 DPI + expiry
+            assert t_ord(mut st, 135u16, t_a2(0u64, t_pack_pt(900i32, 100i32))) == t_hr(S_OK)
+            std.sync.Shared.with_mutex(mock) { mut s => s.now_100ns += FLICK_DURATION_100NS + 1u64 }
+            let dib2 = Vec.zeroed_u8(64u64 * 64u64 * 4u64)
+            compose_desktop_flick(mut st, 868i32, 68i32, 64u32, 64u32, mut dib2.items.slice_mut(0u64, dib2.len()))
+            let lit2 = for i in 0u64..(64u64 * 64u64) {
+                if dib2[i * 4u64 + 3u64] != 0u8 { break true }
+            } else {
+                false
+            }
+            assert !lit2
+
+            // Iconic bitmap APIs + #113 + #146 + #160
+            assert t_call(mut st, DWMAPI_DLL, "DwmSetIconicThumbnail", t_a3(0x302u64, 0xA1u64, 0u64)) == t_hr(S_OK)
+            assert t_call(mut st, DWMAPI_DLL, "DwmSetIconicLivePreviewBitmap", t_a4(0x302u64, 0xA1u64, 0u64, 0u64)) == t_hr(S_OK)
+            assert t_ord(mut st, 113u16, t_astk(1u64, 0x302u64, 0u64, 1u64, stk, [0u64])) == t_hr(S_OK)
+            assert t_call(mut st, DWMAPI_DLL, "DwmInvalidateIconicBitmaps", t_a1(0x302u64)) == t_hr(S_OK)
+            assert t_ord(mut st, 146u16, t_a1(0x302u64)) == t_hr(S_OK)
+            assert t_ord(mut st, 160u16, t_a4(0x302u64, 0xA1u64, 0u64, 32u64)) == t_hr(E_INVALIDARG)
+            std.sync.Shared.with_mutex(mock) { mut s => s.shell_hwnd = 0x301u64 }
+            assert t_ord(mut st, 160u16, t_a4(0x302u64, 0xA1u64, 0u64, 32u64)) == t_hr(S_OK)
+            assert t_ord(mut st, 113u16, t_astk(0u64, 0u64, 0u64, 1u64, stk, [0u64])) == t_hr(S_OK)
+
+            // Thumbnails + #124 + #114 + #162 + #147 + #163 + #164
+            let th_out = buf + 0x200u64
+            assert t_call(mut st, DWMAPI_DLL, "DwmRegisterThumbnail", t_a3(0x301u64, 0x302u64, th_out)) == t_hr(S_OK)
+            let th = t_rd_u64(th_out)
+            assert th != 0u64 && (th >> 32u64) == 0u64
+            let sz_out = buf + 0x210u64
+            assert t_call(mut st, DWMAPI_DLL, "DwmQueryThumbnailSourceSize", t_a2(th, sz_out)) == t_hr(S_OK)
+            assert t_rd_i32(sz_out) == 200i32 && t_rd_i32(sz_out + 4u64) == 150i32
+            assert t_ord(mut st, 162u16, t_a3(0x302u64, 1u64, sz_out)) == t_hr(S_OK)
+            assert t_rd_i32(sz_out) == 184i32 && t_rd_i32(sz_out + 4u64) == 110i32
+            let tt_out = buf + 0x220u64
+            assert t_ord(mut st, 114u16, t_a2(th, tt_out)) == t_hr(S_OK)
+            let props = buf + 0x240u64
+            t_wr_u32(props, 0x1Du32) // dest + opacity + visible + client_only
+            t_wr_rect(props + 4u64, 0i32, 0i32, 80i32, 60i32)
+            t_wr_u8(props + 36u64, 200u8)
+            t_wr_i32(props + 37u64, 1i32)
+            t_wr_i32(props + 41u64, 1i32)
+            assert t_call(mut st, DWMAPI_DLL, "DwmUpdateThumbnailProperties", t_a2(th, props)) == t_hr(S_OK)
+            assert t_call(mut st, DWMAPI_DLL, "DwmUnregisterThumbnail", t_a1(th)) == t_hr(S_OK)
+
+            assert t_ord(mut st, 124u16, t_astk(0x301u64, 0x302u64, 1u64, 0u64, stk, [th_out])) == t_hr(E_NOTIMPL)
+            assert t_ord(mut st, 124u16, t_astk(0x301u64, 0x302u64, 0u64, 0u64, stk, [th_out])) == t_hr(S_OK)
+
+            let vis_out = buf + 0x280u64
+            let sh_out = buf + 0x288u64
+            assert t_ord(mut st, 147u16, t_astk(0x301u64, 0x302u64, 0u64, props, stk, [MOCK_DCOMP_DEV, vis_out, sh_out])) == t_hr(S_OK)
+            assert t_rd_u64(vis_out) != 0u64 && t_rd_u64(sh_out) != 0u64
+
+            let vd_vis = buf + 0x290u64
+            let vd_h = buf + 0x298u64
+            assert t_ord(mut st, 163u16, t_a4(0x301u64, MOCK_DCOMP_DEV, vd_vis, vd_h)) == t_hr(S_OK)
+            let vdh = t_rd_u64(vd_h)
+            let inc = buf + 0x2A0u64
+            t_wr_u64(inc, 0x302u64)
+            let src_rc = buf + 0x2B0u64
+            let dst_sz = buf + 0x2C0u64
+            assert t_ord(mut st, 164u16, t_astk(vdh, inc, 1u64, 0u64, stk, [0u64, src_rc, dst_sz])) == t_hr(S_OK)
+            assert t_rd_i32(dst_sz) == 1920i32 && t_rd_i32(dst_sz + 4u64) == 1080i32
+
+            // Direct thumbnail lease released on destroy_with_host
+            let .Some(ep_d) = ep_capture(0x301u64) else {
+                assert false
+                return
+            }
+            let .Some(ep_s) = ep_capture(0x302u64) else {
+                assert false
+                return
+            }
+            assert insert_direct_thumbnail(mut st, 0x0000_0001u64, ep_d, ep_s, ThumbOptions {}, false, 901u64).is_some()
+            destroy_with_host(mut st)
+            let rl = std.sync.Shared.with_mutex(mock) { s => s.released_leases.len() }
+            assert rl == 1u64
+        }
+    }
+}
+
+test "dwmapi dwm132 global state clocks transitions desktop thumb and text tether" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockGfx3State { now_100ns: 200_000_000u64 })
+        defer std.sync.Shared.release_mutex(move mock)
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.windows.insert(0x401u64, t_make_win(0x401u64, 640i32, 480i32))
+            s.windows.insert(0x402u64, t_make_win(0x402u64, 640i32, 480i32))
+            s.mon_dpi.insert(MOCK_HMON_1, 96u32)
+            s.mon_bounds.insert(MOCK_HMON_1, Rect.new(0i32, 0i32, 1920i32, 1080i32))
+            s.reg_dwords.insert(t_reg_key(HKEY_LOCAL_MACHINE, DWM_POLICY_PATH, DWM_POLICY_VALUE), 1u32)
+            s.anim_durations.insert(STORYBOARD_TAB_SWITCH, 150u32)
+            s.pointers.insert(9u32, PointerInfo {
+                pointer_type: PT_TOUCH, pointer_id: 9u32, frame_id: 1u32, flags: POINTER_CONTACT,
+                source_device: 2u64, hwnd_target: 0x401u64, pt_pixel_x: 10i32, pt_pixel_y: 20i32
+            })
+        }
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfx3Host(move mref) } {
+            let .Ok(st) = try new() else {
+                assert false
+                return
+            }
+            let stk = buf + 0x1A000u64
+
+            // #107 DwmpGetGlobalState (selective flags + policy)
+            let gs = buf + 0x100u64
+            t_wr_u32(gs, 16u32)
+            t_wr_u32(gs + 4u64, DWM_GLOBAL_STATE_COLORIZATION_POLICY)
+            t_wr_i32(gs + 8u64, 77i32)
+            t_wr_i32(gs + 12u64, 1i32)
+            assert t_ord(mut st, 107u16, t_a1(gs)) == t_hr(S_OK)
+            assert t_rd_i32(gs + 8u64) == 77i32 && t_rd_i32(gs + 12u64) == 0i32
+
+            // #142 DwmpUpdateDesktopThumbnail
+            let d_rc = buf + 0x120u64
+            let s_rc = buf + 0x130u64
+            t_wr_rect(d_rc, 0i32, 0i32, 100i32, 80i32)
+            t_wr_rect(s_rc, 0i32, 0i32, 100i32, 80i32)
+            assert t_ord(mut st, 142u16, t_astk(0x401u64, d_rc, s_rc, 255u64, stk, [0u64])) == t_hr(S_OK)
+            assert t_ord(mut st, 142u16, t_astk(0x401u64, d_rc, s_rc, 0u64, stk, [DWM_DESKTOP_THUMBNAIL_REMOVE.to_u64()])) == t_hr(S_OK)
+
+            // #150-#155 animation clocks (INFINITE reset, +-5000ms window, nesting, trigger export)
+            let g_va = buf + 0x200u64
+            t_wr_guid(g_va, Guid16 { lo: 0x1111_2222_3333_4444u64, hi: 0x5555_6666_7777_8888u64 })
+            assert t_ord(mut st, 150u16, t_a2(g_va, ANIM_CLOCK_INFINITE.to_u64())) == t_hr(S_OK)
+            assert t_ord(mut st, 150u16, t_a2(g_va, 500u64)) == t_hr(S_OK)
+            let tok_va = buf + 0x220u64
+            assert t_ord(mut st, 155u16, t_a2(g_va, tok_va)) == t_hr(S_OK)
+            assert t_rd_u64(tok_va) != 0u64
+            assert t_ord(mut st, 151u16, t_a2(g_va, 100u64)) == t_hr(S_OK)
+            assert t_ord(mut st, 151u16, t_a2(g_va, 200u64)) == t_hr(S_OK)
+            let bad_t = buf + 0x230u64
+            t_wr_i64(bad_t, 200_000_000i64 + 6_000i64 * TICKS_PER_MS)
+            assert t_ord(mut st, 154u16, t_a3(g_va, ANIM_CLOCK_TIME_START.to_u64(), bad_t)) == t_hr(E_INVALIDARG)
+            assert t_ord(mut st, 152u16, t_a1(g_va)) == t_hr(S_OK)
+            assert t_ord(mut st, 152u16, t_a1(g_va)) == t_hr(S_OK)
+            let out_t = buf + 0x238u64
+            assert t_ord(mut st, 153u16, t_a3(g_va, ANIM_CLOCK_TIME_START.to_u64(), out_t)) == t_hr(S_OK)
+            assert t_rd_i64(out_t) == 200_000_000i64
+
+            // #138 / #140 / #145 / #148 transitions (CTabSwitch 93, cap 11, dup reuse, tab notify)
+            assert set_tab_target(mut st, 0x401u64, 2u32 | TAB_STICKY | TAB_FORCE_NOTIFY) == 0u32
+            assert t_ord(mut st, 138u16, t_a1(1u64)) == t_hr(E_INVALIDARG)
+            let out_g = buf + 0x240u64
+            let in_g = buf + 0x260u64
+            for i in 0u64..11u64 {
+                t_wr_guid(in_g, Guid16 { lo: 100u64 + i, hi: 1u64 })
+                assert t_ord(mut st, 148u16, t_a3(93u64, in_g, out_g)) == t_hr(S_OK)
+            }
+            assert guid_eq(t_rd_guid(out_g), tab_switch_clock_guid())
+            // Duplicate reuses slot; 12th distinct fails
+            t_wr_guid(in_g, Guid16 { lo: 100u64, hi: 1u64 })
+            assert t_ord(mut st, 145u16, t_a2(93u64, in_g)) == t_hr(S_OK)
+            t_wr_guid(in_g, Guid16 { lo: 999u64, hi: 1u64 })
+            assert t_ord(mut st, 145u16, t_a2(93u64, in_g)) == t_hr(E_INVALIDARG)
+            for _ in 0u64..12u64 {
+                assert t_ord(mut st, 140u16, t_a1(93u64)) == t_hr(S_OK)
+            }
+            let pw = std.sync.Shared.with_mutex(mock) { s => s.posted_w.len() }
+            assert pw >= 1u64
+
+            // #139 / #141 & #156 DwmTetherTextContact
+            assert t_ord(mut st, 139u16, t_a2(0x401u64, 2u64)) == t_hr(S_OK)
+            assert t_ord(mut st, 141u16, t_astk(0x401u64, 3u64, 1u64, 2u64, stk, [3u64, 4u64, 5u64])) == t_hr(S_OK)
+            assert t_call(mut st, DWMAPI_DLL, "DwmTetherTextContact", t_a4(9u64, 1u64, t_pack_pt(15i32, 25i32), 0u64)) == t_hr(S_OK)
+            assert t_call(mut st, DWMAPI_DLL, "DwmTetherTextContact", t_a4(9u64, 0u64, t_pack_pt(15i32, 25i32), 0u64)) == t_hr(S_OK)
+
+            forget_window(mut st, 0x401u64)
+            destroy_with_host(mut st)
+            let rt = std.sync.Shared.with_mutex(mock) { s => s.released_triggers.len() }
+            assert rt >= 1u64
+        }
+    }
+}

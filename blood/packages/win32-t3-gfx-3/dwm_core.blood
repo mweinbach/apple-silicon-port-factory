@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dwmapi.rs,
+// crates/win32-rt/src/misc/dwmapi/presentation.rs,
+// crates/win32-rt/src/misc/dwmapi/retail.rs, and
+// crates/win32-rt/src/misc/dwmapi/extra.rs (adapted from Wine 12.0-rc2
+// dlls/dwmapi/dwmapi_main.c, include/dwmapi.h, and dlls/win32u/defwnd.c).
+// Copyright 2007 Andras Kovacs, 2020 Zhiyi Zhang for CodeWeavers,
+// 1993, 1996 Alexandre Julliard, 1995 Alex Korobka, and 2022 Jacek Caban
+// for CodeWeavers.
+
+/// Core `dwmapi.dll` exports: `DwmDefWindowProc`, `#127`
+/// `DwmpGetColorizationParameters`, `#131` `DwmpSetColorizationParameters`,
+/// `DwmGetTransportAttributes`, `DwmAttachMilContent`, `DwmDetachMilContent`,
+/// `DwmGetGraphicsStreamClient`, `DwmGetGraphicsStreamTransformHint`,
+/// `DwmEnableMMCSS`, `#106` `DwmpIsCompositionCapable`, `#124`
+/// `DwmpRegisterThumbnail`, `#128` `DwmpDxgiIsThreadDesktopComposited`, `#132`
+/// `DwmpGetCompositionTimingInfoEx`, `#136` `DwmpAllocateSecurityDescriptor`,
+/// `#137` `DwmpFreeSecurityDescriptor`, `#100` `DwmpDxGetWindowSharedSurface`,
+/// and `#101` `DwmpDxUpdateWindowSharedSurface`.
+namespace win32_t3_gfx_3
+
+priv const HKEY_CURRENT_USER: u64 = 0x8000_0001u64
+priv const HKEY_LOCAL_MACHINE: u64 = 0x8000_0002u64
+priv const DWM_REG_KEY: str = r"Software\Microsoft\Windows\DWM"
+
+priv const SM_CXSIZE: i32 = 30i32
+priv const COLOR_ACTIVECAPTION: i32 = 2i32
+priv const HTMINBUTTON: i64 = 8i64
+priv const HTMAXBUTTON: i64 = 9i64
+priv const HTCLOSE: i64 = 20i64
+priv const HTHELP: i64 = 21i64
+priv const DWM_CLOAKED_APP: u32 = 1u32
+priv const DWM_CLOAKED_INHERITED: u32 = 4u32
+
+priv const DWM_TIMING_INFO_SIZE: u32 = 292u32 // 0x124
+priv const DWM_TIMING_INFO_EX_SIZE: u32 = 316u32 // 0x13C
+
+priv const DWM_REDIR_FLAG_GDI_SURFACE: u32 = 0x10u32
+priv const DXGI_FORMAT_UNKNOWN: u32 = 0u32
+priv const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87u32
+priv const DXGI_FORMAT_B8G8R8X8_UNORM: u32 = 88u32
+priv const VIRTUAL_DISPLAY_LUID: u64 = 0x0000_063Au64
+
+priv const SECURITY_WINDOW_MANAGER_BASE_RID: u32 = 0x5Au32 // 90
+priv const SE_DACL_PRESENT: u16 = 0x0004u16
+priv const ABSOLUTE_SD_SIZE: u64 = 0x28u64 // 40
+priv const DWM_SD_SID_LEN: u32 = 20u32 // 8 + 3 * 4
+priv const DWM_SD_ACL_SIZE: u32 = 40u32 // sid_len + 0x14
+priv const DWM_SD_TOTAL_SIZE: u64 = 80u64 // sid_len + 0x3C
+
+priv fn composition_enabled() -> bool needs { Win32T3Gfx3Host } {
+    Win32T3Gfx3Host.dwm_composition_enabled()
+}
+
+priv fn live_window(hwnd: u64) -> Option<WindowInfo> needs { Win32T3Gfx3Host } {
+    if !composition_enabled() || hwnd == 0u64 { return .None }
+    let .Some(w) = Win32T3Gfx3Host.window_info(hwnd) else { return .None }
+    if w.message_only || w.destroying { return .None }
+    .Some(w)
+}
+
+priv fn dwm_setting(st: Win32T3Gfx3State, win: WindowInfo, attr: u32) -> Option<u32> needs { Win32T3Gfx3Host } {
+    if st.local_attrs.get_view(win.hwnd) is .Some(entry) {
+        if entry.generation == win.generation {
+            if entry.values.lookup(attr) is .Some(v) { return .Some(v) }
+        }
+    }
+    Win32T3Gfx3Host.dwm_get_window_attr(win.hwnd, attr)
+}
+
+priv fn nc_rendering(st: Win32T3Gfx3State, win: WindowInfo) -> bool needs { Win32T3Gfx3Host } {
+    composition_enabled() && dwm_setting(st, win, DWMWA_NCRENDERING_POLICY) != .Some(DWMNCRP_DISABLED)
+}
+
+priv fn dwm_cloaked(st: Win32T3Gfx3State, win: WindowInfo) -> u32 needs { Win32T3Gfx3Host } {
+    if dwm_setting(st, win, DWMWA_CLOAK) is .Some(v) {
+        if v != 0u32 { return DWM_CLOAKED_APP }
+    }
+    let parent = if (win.style & WS_CHILD) != 0u32 { win.parent } else { win.owner }
+    for _ in 0u32..64u32 {
+        if parent == 0u64 || parent == win.hwnd { break }
+        let .Some(next) = Win32T3Gfx3Host.window_info(parent) else { break }
+        if dwm_setting(st, next, DWMWA_CLOAK) is .Some(v) {
+            if v != 0u32 { return DWM_CLOAKED_INHERITED }
+        }
+        parent = if (next.style & WS_CHILD) != 0u32 { next.parent } else { next.owner }
+    }
+    0u32
+}
+
+/// Cross-slice hook mirroring `dwmapi::caption_rtl`.
+pub fn caption_rtl(st: Win32T3Gfx3State, hwnd: u64, exstyle: u32) -> bool needs { Win32T3Gfx3Host } {
+    if !st.destroyed {
+        if Win32T3Gfx3Host.window_info(hwnd) is .Some(w) {
+            if dwm_setting(st, w, DWMWA_NONCLIENT_RTL_LAYOUT) is .Some(v) {
+                return v != 0u32
+            }
+        }
+    }
+    (exstyle & WS_EX_LAYOUTRTL) != 0u32
+}
+
+/// Cross-slice hook mirroring `dwmapi::caption_style` (`(rtl, bg, text)`).
+pub fn caption_style(
+    st: Win32T3Gfx3State,
+    hwnd: u64,
+) -> (bool, Option<u32>, Option<u32>) needs { Win32T3Gfx3Host } {
+    if st.destroyed { return (false, .None, .None) }
+    let .Some(win) = live_window(hwnd) else { return (false, .None, .None) }
+    let default_rtl = (win.exstyle & WS_EX_LAYOUTRTL) != 0u32
+    let rtl = match dwm_setting(st, win, DWMWA_NONCLIENT_RTL_LAYOUT) {
+        .Some(v) => v != 0u32
+        .None => default_rtl
+    }
+    if dwm_setting(st, win, DWMWA_NCRENDERING_POLICY) == .Some(DWMNCRP_DISABLED) {
+        return (rtl, .None, .None)
+    }
+    let bg: Option<u32> = match dwm_setting(st, win, DWMWA_CAPTION_COLOR) {
+        .Some(c) => if c <= 0x00FF_FFFFu32 { .Some(c) } else { .None }
+        .None => .None
+    }
+    let fg: Option<u32> = match dwm_setting(st, win, DWMWA_TEXT_COLOR) {
+        .Some(c) => if c <= 0x00FF_FFFFu32 { .Some(c) } else { .None }
+        .None => .None
+    }
+    let dark = match dwm_setting(st, win, DWMWA_USE_IMMERSIVE_DARK_MODE) {
+        .Some(v) => v != 0u32
+        .None => false
+    }
+    let explicit = match st.local_attrs.get_view(win.hwnd) {
+        .Some(entry) => entry.generation == win.generation && entry.explicit_dark
+        .None => false
+    }
+    if dark && (explicit || Win32T3Gfx3Host.apps_use_dark_mode()) {
+        (rtl, .Some(bg ?? 0x0020_2020u32), .Some(fg ?? 0x00FF_FFFFu32))
+    } else {
+        (rtl, bg, fg)
+    }
+}
+
+/// Cross-slice hook mirroring `dwmapi::set_caption_attribute`.
+pub fn set_caption_attribute(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    selector: u32,
+    value: u32,
+) -> i32 needs { Win32T3Gfx3Host } {
+    if st.destroyed { return E_HANDLE }
+    let .Some(win) = live_window(hwnd) else { return E_HANDLE }
+    let attr = match selector {
+        2u32 => {
+            if value > 2u32 { return E_INVALIDARG }
+            DWMWA_NCRENDERING_POLICY
+        }
+        6u32 => DWMWA_NONCLIENT_RTL_LAYOUT
+        26u32 => DWMWA_USE_IMMERSIVE_DARK_MODE
+        _ => return E_INVALIDARG
+    }
+    let entry = match st.local_attrs.remove(win.hwnd) {
+        .Some(existing) => if existing.generation == win.generation {
+            move existing
+        } else {
+            LocalWindowAttrs { generation: win.generation, values: Map.new(), explicit_dark: false }
+        }
+        .None => LocalWindowAttrs { generation: win.generation, values: Map.new(), explicit_dark: false }
+    }
+    if attr == DWMWA_USE_IMMERSIVE_DARK_MODE {
+        entry.values.insert(DWMWA_USE_IMMERSIVE_DARK_MODE, value)
+        entry.values.insert(DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, value)
+        entry.explicit_dark = selector == 26u32
+    }
+    entry.values.insert(attr, value)
+    st.local_attrs.insert(win.hwnd, move entry)
+    Win32T3Gfx3Host.invalidate_frame(win.hwnd)
+    S_OK
+}
+
+@derive(Copy, Eq, Show)
+priv struct CaptionButtons {
+    frame: Rect
+    bounds: Rect
+    rtl: bool
+    close_width: i32
+    box_width: i32
+    help: bool
+}
+
+priv fn caption_buttons_for_window(
+    st: Win32T3Gfx3State,
+    win: WindowInfo,
+) -> Option<CaptionButtons> needs { Win32T3Gfx3Host } {
+    if !win.visible || win.minimized || (win.style & WS_CHILD) != 0u32 { return .None }
+    if (win.style & WS_CAPTION) != WS_CAPTION
+        || (win.style & WS_SYSMENU) == 0u32
+        || !nc_rendering(st, win)
+        || dwm_cloaked(st, win) != 0u32
+    {
+        return .None
+    }
+    let .Some(width) = checked_sub_i32(win.rect.right, win.rect.left) else { return .None }
+    let .Some(height) = checked_sub_i32(win.rect.bottom, win.rect.top) else { return .None }
+    if width <= 0i32 || height <= 0i32 { return .None }
+    let insets = Win32T3Gfx3Host.nc_insets_for_rect(win.style, win.exstyle, win.rect)
+    let close_width = sat_sub_i32(insets.top, insets.left)
+    let last = sat_sub_i32(width, insets.right)
+    let bottom = min_i32(insets.top, height)
+    if close_width <= 0i32 || last <= insets.left || bottom <= insets.left { return .None }
+    let tool = (win.exstyle & WS_EX_TOOLWINDOW) != 0u32
+    let pair = !tool && (win.style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0u32
+    let help = !tool && !pair && (win.exstyle & WS_EX_CONTEXTHELP) != 0u32
+    let box_width = if pair || help {
+        let dpi = Win32T3Gfx3Host.dpi_for_window(win.hwnd)
+        max_i32(Win32T3Gfx3Host.get_system_metrics_for_dpi(SM_CXSIZE, dpi), 0i32)
+    } else {
+        0i32
+    }
+    let total_w = min_i32(
+        sat_add_i32(close_width, sat_mul_i32(box_width, if pair { 2i32 } else { 1i32 })),
+        last - insets.left,
+    )
+    let rtl = match dwm_setting(st, win, DWMWA_NONCLIENT_RTL_LAYOUT) {
+        .Some(v) => v != 0u32
+        .None => (win.exstyle & WS_EX_LAYOUTRTL) != 0u32
+    }
+    let x = if rtl { insets.left } else { last - total_w }
+    .Some(CaptionButtons {
+        frame: win.rect
+        bounds: Rect.new(x, insets.left, x + total_w, bottom)
+        rtl
+        close_width
+        box_width
+        help
+    })
+}
+
+priv fn caption_buttons_hit(cb: CaptionButtons, screen_x: i32, screen_y: i32) -> Option<i64> {
+    let .Some(x) = checked_sub_i32(screen_x, cb.frame.left) else { return .None }
+    let .Some(y) = checked_sub_i32(screen_y, cb.frame.top) else { return .None }
+    if !rect_contains(cb.bounds, x, y) { return .None }
+    let offset = if cb.rtl { x - cb.bounds.left } else { cb.bounds.right - 1i32 - x }
+    if offset < cb.close_width {
+        .Some(HTCLOSE)
+    } else if cb.help {
+        .Some(HTHELP)
+    } else if offset - cb.close_width < cb.box_width {
+        .Some(HTMAXBUTTON)
+    } else {
+        .Some(HTMINBUTTON)
+    }
+}
+
+/// `BOOL WINAPI DwmDefWindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT *plResult)`.
+pub fn dwm_def_window_proc(
+    st: Win32T3Gfx3State,
+    hwnd: u64,
+    msg: u32,
+    _wparam: u64,
+    lparam: i64,
+    result_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if msg != WM_NCHITTEST || result_va == 0u64 { return WIN32_FALSE }
+    let .Some(win) = live_window(hwnd) else { return WIN32_FALSE }
+    if !win.enabled { return WIN32_FALSE }
+    let .Some(buttons) = caption_buttons_for_window(st, win) else { return WIN32_FALSE }
+    let lp_u = lparam.cast_unsigned()
+    let sx_u = (lp_u & 0xFFFFu64).to_u32().cast_signed()
+    let sy_u = ((lp_u >> 16u64) & 0xFFFFu64).to_u32().cast_signed()
+    let sx = if sx_u >= 0x8000i32 { sx_u - 0x1_0000i32 } else { sx_u }
+    let sy = if sy_u >= 0x8000i32 { sy_u - 0x1_0000i32 } else { sy_u }
+    let .Some(hit) = caption_buttons_hit(buttons, sx, sy) else { return WIN32_FALSE }
+    if !is_accessible(result_va, 8u64, true) { return WIN32_FALSE }
+    port_guest_mem.GuestMemSys.wr_u64(result_va, hit.cast_unsigned())
+    WIN32_TRUE
+}
+
+priv fn read_colorization(st: Win32T3Gfx3State) -> [u32; 7] needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if st.color_override is .Some(params) { return params }
+    let saved = get_last_error()
+    let color = match Win32T3Gfx3Host.reg_query_dword(HKEY_CURRENT_USER, DWM_REG_KEY, "ColorizationColor") {
+        .Some(c) => c
+        .None => {
+            let bgr = Win32T3Gfx3Host.get_sys_color(COLOR_ACTIVECAPTION)
+            0xFF00_0000u32 | ((bgr & 0xFFu32) << 16u32) | (bgr & 0xFF00u32) | ((bgr >> 16u32) & 0xFFu32)
+        }
+    }
+    let afterglow = Win32T3Gfx3Host.reg_query_dword(HKEY_CURRENT_USER, DWM_REG_KEY, "ColorizationAfterglow") ?? color
+    let cbal = min_u32(Win32T3Gfx3Host.reg_query_dword(HKEY_CURRENT_USER, DWM_REG_KEY, "ColorizationColorBalance") ?? 100u32, 120u32)
+    let abal = min_u32(Win32T3Gfx3Host.reg_query_dword(HKEY_CURRENT_USER, DWM_REG_KEY, "ColorizationAfterglowBalance") ?? 0u32, 120u32)
+    let bbal = min_u32(Win32T3Gfx3Host.reg_query_dword(HKEY_CURRENT_USER, DWM_REG_KEY, "ColorizationBlurBalance") ?? 0u32, 120u32)
+    let refl = min_u32(Win32T3Gfx3Host.reg_query_dword(HKEY_CURRENT_USER, DWM_REG_KEY, "ColorizationGlassReflectionIntensity") ?? 0u32, 120u32)
+    let opaque = match Win32T3Gfx3Host.reg_query_dword(HKEY_CURRENT_USER, DWM_REG_KEY, "ColorizationOpaqueBlend") {
+        .Some(v) => v != 0u32
+        .None => (color >> 24u32) == 0xFFu32
+    }
+    set_last_error(saved)
+    [color, afterglow, cbal, abal, bbal, refl, if opaque { 1u32 } else { 0u32 }]
+}
+
+/// `#127` `DwmpGetColorizationParameters(out: *mut [u32; 7]) -> HRESULT`.
+pub fn dwmp_get_colorization_parameters(
+    st: Win32T3Gfx3State,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(out_va, 28u64, true) { return E_INVALIDARG }
+    let vals = read_colorization(st)
+    let buf = std.bytes.Bytes.with_capacity(28u64)
+    for i in 0u64..7u64 { buf.push_u32_le(vals[i]) }
+    if !rec_out_bytes(out_va, buf.view_of()) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `#131` `DwmpSetColorizationParameters(params: *const [u32; 7], mode: BOOL) -> HRESULT`.
+pub fn dwmp_set_colorization_parameters(
+    mut st: Win32T3Gfx3State,
+    params_va: u64,
+    mode: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let .Some(raw) = rec_in_bytes(params_va, 28u64) else { return E_INVALIDARG }
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    if mode != WIN32_FALSE { return E_NOTIMPL }
+    let s = raw.view_of()
+    let val: [u32; 7] = [
+        std.bytes.load_u32_le(s, 0u64)
+        std.bytes.load_u32_le(s, 4u64)
+        min_u32(std.bytes.load_u32_le(s, 8u64), 120u32)
+        min_u32(std.bytes.load_u32_le(s, 12u64), 120u32)
+        min_u32(std.bytes.load_u32_le(s, 16u64), 120u32)
+        min_u32(std.bytes.load_u32_le(s, 20u64), 120u32)
+        if std.bytes.load_u32_le(s, 24u64) != 0u32 { 1u32 } else { 0u32 }
+    ]
+    let changed = match st.color_override {
+        .Some(prev) => prev[0] != val[0] || prev[1] != val[1] || prev[2] != val[2]
+            || prev[3] != val[3] || prev[4] != val[4] || prev[5] != val[5] || prev[6] != val[6]
+        .None => true
+    }
+    st.color_override = .Some(val)
+    if changed {
+        Win32T3Gfx3Host.dwm_notify_colorization_changed(val[0], val[6] != 0u32)
+        let saved = get_last_error()
+        let wins = Win32T3Gfx3Host.top_level_windows()
+        for hwnd in wins.view_of() {
+            let _ = Win32T3Gfx3Host.post_message_w(
+                hwnd,
+                WM_DWMCOLORIZATIONCOLORCHANGED,
+                val[0].to_u64(),
+                val[6].to_i64(),
+            )
+        }
+        set_last_error(saved)
+    }
+    S_OK
+}
+
+/// `DwmGetTransportAttributes(BOOL *pfIsRemoting, BOOL *pfIsConnected, DWORD *pDwGeneration)`.
+pub fn dwm_get_transport_attributes(
+    mut st: Win32T3Gfx3State,
+    remote_va: u64,
+    connected_va: u64,
+    generation_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if remote_va == 0u64 || connected_va == 0u64 || generation_va == 0u64 { return E_INVALIDARG }
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let t = match Win32T3Gfx3Host.wts_query_transport() {
+        .Ok(info) => info
+        .Err(hr) => return hr
+        .Unavailable => return E_FAIL
+    }
+    if !st.has_transport
+        || st.last_transport.session != t.session
+        || st.last_transport.remote != t.remote
+        || st.last_transport.connected != t.connected
+    {
+        st.has_transport = true
+        st.last_transport = t
+        st.transport_generation = wrap_add32(st.transport_generation, 1u32)
+    }
+    if !is_accessible(remote_va, 4u64, true)
+        || !is_accessible(connected_va, 4u64, true)
+        || !is_accessible(generation_va, 4u64, true)
+    {
+        return E_INVALIDARG
+    }
+    raw_wr_i32(remote_va, 0u64, bool_to_win32(t.remote))
+    raw_wr_i32(connected_va, 0u64, bool_to_win32(t.connected))
+    raw_wr_u32(generation_va, 0u64, st.transport_generation)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Clock sample & presentation.rs exports
+// ---------------------------------------------------------------------------
+
+priv fn clock_sample() -> (u32, u32, u64, u64) needs { Win32T3Gfx3Host } {
+    let (rn, rd) = Win32T3Gfx3Host.primary_refresh_rational()
+    let (num, den) = if rd != 0u32 && rn >= rd { (rn, rd) } else { (60u32, 1u32) }
+    let raw_period = (QPC_FREQUENCY.cast_unsigned() * den.to_u64()) / num.to_u64()
+    let period = max_u64(raw_period, 1u64)
+    let now = interrupt_time_100ns()
+    (num, den, now - (now % period), period)
+}
+
+priv fn enter_mmcss_override(st: Win32T3Gfx3State) -> Option<u64> needs { Win32T3Gfx3Host } {
+    if !st.mmcss_schedule { return .None }
+    Win32T3Gfx3Host.mmcss_acquire_override()
+}
+
+priv fn release_mmcss_override(guard: Option<u64>) needs { Win32T3Gfx3Host } {
+    if guard is .Some(h) {
+        Win32T3Gfx3Host.mmcss_release_override(h)
+    }
+}
+
+pub fn dwm_attach_mil_content(_hwnd: u64) -> i32 { DWM_E_COMPOSITIONDISABLED }
+pub fn dwm_detach_mil_content(_hwnd: u64) -> i32 { DWM_E_COMPOSITIONDISABLED }
+pub fn dwm_get_graphics_stream_client(_index: u32, _uuid_va: u64) -> i32 { DWM_E_COMPOSITIONDISABLED }
+pub fn dwm_get_graphics_stream_transform_hint(_index: u32, _matrix_va: u64) -> i32 { DWM_E_COMPOSITIONDISABLED }
+
+/// `HRESULT WINAPI DwmEnableMMCSS(BOOL fEnableMMCSS)`.
+pub fn dwm_enable_mmcss(
+    mut st: Win32T3Gfx3State,
+    enable: i32,
+) -> i32 needs { Win32T3Gfx3Host } {
+    if enable != WIN32_FALSE {
+        let .Some(h) = Win32T3Gfx3Host.mmcss_acquire_override() else {
+            return ERROR_NOT_SUPPORTED_HR
+        }
+        Win32T3Gfx3Host.mmcss_release_override(h)
+        st.mmcss_schedule = true
+    } else {
+        st.mmcss_schedule = false
+    }
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// retail.rs exports (#106, #124, #128, #132, #136, #137)
+// ---------------------------------------------------------------------------
+
+/// `#106` `DwmpIsCompositionCapable(_reserved, capable: *mut BOOL) -> HRESULT`.
+pub fn dwmp_is_composition_capable(
+    _reserved: u64,
+    capable_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(capable_va, 4u64, true) { return E_INVALIDARG }
+    if !rec_out_i32(capable_va, bool_to_win32(composition_enabled())) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `#124` `DwmpRegisterThumbnail(dest, src, flags1, flags2, out) -> HRESULT`.
+pub fn dwmp_register_thumbnail(
+    mut st: Win32T3Gfx3State,
+    dest: u64,
+    src: u64,
+    flags1: u32,
+    flags2: u32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    if dest == src || dest == DESKTOP_HWND || src == DESKTOP_HWND || !rec_valid(out_va, 8u64, true) {
+        return E_INVALIDARG
+    }
+    let .Some(dw) = live_window(dest) else { return E_INVALIDARG }
+    let .Some(sw) = live_window(src) else { return E_INVALIDARG }
+    if (dw.style & WS_CHILD) != 0u32 || (sw.style & WS_CHILD) != 0u32 { return E_INVALIDARG }
+    if flags1 != 0u32 || flags2 != 0u32 { return E_NOTIMPL }
+    dwm_register_thumbnail(mut st, dest, src, out_va)
+}
+
+/// `#128` `DwmpDxgiIsThreadDesktopComposited(composited: *mut BOOL) -> HRESULT`.
+pub fn dwmp_dxgi_is_thread_desktop_composited(
+    composited_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(composited_va, 4u64, true) { return E_INVALIDARG }
+    if !rec_out_i32(composited_va, bool_to_win32(composition_enabled())) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `#132` `DwmpGetCompositionTimingInfoEx(hwnd, timing_info) -> HRESULT`.
+pub fn dwmp_get_composition_timing_info_ex(
+    hwnd: u64,
+    timing_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    let .Some(cb_size) = rec_in_u32(timing_va) else { return E_INVALIDARG }
+    if cb_size != DWM_TIMING_INFO_SIZE && cb_size != DWM_TIMING_INFO_EX_SIZE {
+        return ERROR_BAD_LENGTH_HR
+    }
+    if hwnd != 0u64 { return E_INVALIDARG }
+    let len = cb_size.to_u64()
+    if !rec_valid(timing_va, len, true) { return E_INVALIDARG }
+    let (num, den, last, period) = clock_sample()
+    let buf = std.bytes.Bytes.with_capacity(len)
+    buf.push_u32_le(cb_size) // 0x00 cbSize
+    buf.push_u32_le(num) // 0x04 rateRefresh.uiNumerator
+    buf.push_u32_le(den) // 0x08 rateRefresh.uiDenominator
+    buf.push_u64_le(period) // 0x0C qpcRefreshPeriod
+    buf.push_u32_le(num) // 0x14 rateCompose.uiNumerator
+    buf.push_u32_le(den) // 0x18 rateCompose.uiDenominator
+    buf.push_u64_le(last) // 0x1C qpcVBlank
+    while buf.len() < len { buf.push_byte(0u8) }
+    if !rec_out_bytes(timing_va, buf.view_of()) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `#136` `DwmpAllocateSecurityDescriptor(out_sd: *mut *mut u8, access_mask: DWORD) -> HRESULT`.
+/// Allocates an 80-byte absolute Win64 `SECURITY_DESCRIPTOR` + inline `ACL` +
+/// single `ACCESS_ALLOWED_ACE` for `S-1-5-90-0-<PEB.SessionId>` on the process heap.
+pub fn dwmp_allocate_security_descriptor(
+    out_sd_va: u64,
+    access_mask: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(out_sd_va, 8u64, true) { return E_INVALIDARG }
+    let saved = get_last_error()
+    let session_id = current_peb_session_id()
+    let buf_va = Win32T3Gfx3Host.process_heap_alloc_zero(DWM_SD_TOTAL_SIZE)
+    if buf_va == 0u64 {
+        set_last_error(saved)
+        return E_OUTOFMEMORY
+    }
+    let acl_va = buf_va + ABSOLUTE_SD_SIZE
+    let ace_size = (8u32 + DWM_SD_SID_LEN).to_u16() // 28
+
+    let b = std.bytes.Bytes.with_capacity(DWM_SD_TOTAL_SIZE)
+    // Absolute SECURITY_DESCRIPTOR (40 bytes)
+    b.push_byte(1u8) // Revision
+    b.push_byte(0u8) // Sbz1
+    b.push_u16_le(SE_DACL_PRESENT) // Control
+    b.push_u32_le(0u32) // pad
+    b.push_u64_le(0u64) // Owner
+    b.push_u64_le(0u64) // Group
+    b.push_u64_le(0u64) // Sacl
+    b.push_u64_le(acl_va) // Dacl
+    // ACL header (8 bytes)
+    b.push_byte(2u8) // ACL_REVISION
+    b.push_byte(0u8) // Sbz1
+    b.push_u16_le(DWM_SD_ACL_SIZE.to_u16()) // AclSize (40)
+    b.push_u16_le(1u16) // AceCount
+    b.push_u16_le(0u16) // Sbz2
+    // ACCESS_ALLOWED_ACE (28 bytes)
+    b.push_byte(0u8) // ACCESS_ALLOWED_ACE_TYPE
+    b.push_byte(0u8) // AceFlags
+    b.push_u16_le(ace_size) // AceSize (28)
+    b.push_u32_le(access_mask) // Mask
+    // SID S-1-5-90-0-<session_id> (20 bytes)
+    b.push_byte(1u8) // Revision
+    b.push_byte(3u8) // SubAuthorityCount
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(5u8) // SECURITY_NT_AUTHORITY
+    b.push_u32_le(SECURITY_WINDOW_MANAGER_BASE_RID)
+    b.push_u32_le(0u32)
+    b.push_u32_le(session_id)
+    // Remaining 4 zero pad bytes to reach 80 (0x50)
+    while b.len() < DWM_SD_TOTAL_SIZE { b.push_byte(0u8) }
+
+    port_guest_mem.GuestMemSys.write_from(buf_va, b.view_of(), DWM_SD_TOTAL_SIZE)
+    if !rec_out_u64(out_sd_va, buf_va) {
+        let _ = Win32T3Gfx3Host.process_heap_free(buf_va)
+        set_last_error(saved)
+        return E_INVALIDARG
+    }
+    set_last_error(saved)
+    S_OK
+}
+
+/// `#137` `DwmpFreeSecurityDescriptor(sd: *mut u8) -> BOOL`.
+pub fn dwmp_free_security_descriptor(
+    sd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let saved = get_last_error()
+    let freed = Win32T3Gfx3Host.process_heap_free(sd_va)
+    set_last_error(saved)
+    bool_to_win32(freed)
+}
+
+// ---------------------------------------------------------------------------
+// extra.rs exports (#100, #101)
+// ---------------------------------------------------------------------------
+
+priv fn expected_adapter_luid() -> u64 needs { Win32T3Gfx3Host } {
+    let luid = Win32T3Gfx3Host.adapter_luid()
+    if luid == 0u64 { VIRTUAL_DISPLAY_LUID } else { luid }
+}
+
+priv fn valid_optional_monitor(hmon: u64) -> bool needs { Win32T3Gfx3Host } {
+    hmon == 0u64 || Win32T3Gfx3Host.dpi_for_monitor(hmon).is_some()
+}
+
+/// `#100` `DwmpDxGetWindowSharedSurface(hwnd, luid, hmon, flags, fmt, dx_surf, update_id)`.
+pub fn dwmp_dx_get_window_shared_surface(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    luid_adapter: u64,
+    hmon: u64,
+    flags: u32,
+    fmt_va: u64,
+    dx_surf_va: u64,
+    update_id_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(fmt_va, 4u64, true)
+        || !rec_valid(dx_surf_va, 8u64, true)
+        || !rec_valid(update_id_va, 8u64, true)
+        || !outputs_disjoint(fmt_va, 4u64, dx_surf_va, 8u64)
+        || !outputs_disjoint(fmt_va, 4u64, update_id_va, 8u64)
+        || !outputs_disjoint(dx_surf_va, 8u64, update_id_va, 8u64)
+    {
+        return E_INVALIDARG
+    }
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    if (flags & bitnot32(DWM_REDIR_FLAG_GDI_SURFACE)) != 0u32 { return E_INVALIDARG }
+    if !valid_optional_monitor(hmon) { return E_INVALIDARG }
+    let .Some(req_fmt) = rec_in_u32(fmt_va) else { return E_INVALIDARG }
+    let actual_fmt = match req_fmt {
+        DXGI_FORMAT_UNKNOWN | DXGI_FORMAT_B8G8R8A8_UNORM => DXGI_FORMAT_B8G8R8A8_UNORM
+        DXGI_FORMAT_B8G8R8X8_UNORM => DXGI_FORMAT_B8G8R8X8_UNORM
+        _ => return E_INVALIDARG
+    }
+    let .Some(win) = live_window(hwnd) else { return E_HANDLE }
+    if (win.style & WS_CHILD) != 0u32 { return E_HANDLE }
+    if luid_adapter != expected_adapter_luid() { return DWM_E_ADAPTER_NOT_FOUND }
+    let available = !win.native && win.visible && !win.minimized
+        && rect_width(win.rect) > 0i32 && rect_height(win.rect) > 0i32
+    if !available || (flags & DWM_REDIR_FLAG_GDI_SURFACE) == 0u32 {
+        return DWM_E_NO_REDIRECTION_SURFACE_AVAILABLE
+    }
+    let id = st.next_update_id
+    st.next_update_id = wrap_add64(id, 1u64)
+    if st.next_update_id == 0u64 { st.next_update_id = 1u64 }
+    let out_id = max_u64(id, 1u64)
+    if !rec_out_u32(fmt_va, actual_fmt)
+        || !rec_out_u64(dx_surf_va, 0u64)
+        || !rec_out_u64(update_id_va, out_id)
+    {
+        return E_INVALIDARG
+    }
+    st.surfaces.insert(win.hwnd, DwmSurfaceState { generation: win.generation, pending_update: .Some(out_id) })
+    DWM_S_GDI_REDIRECTION_SURFACE_BLT_VIA_GDI
+}
+
+/// `#101` `DwmpDxUpdateWindowSharedSurface(hwnd, update_id, flags, hmon, prc)`.
+pub fn dwmp_dx_update_window_shared_surface(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    update_id: u64,
+    flags: u32,
+    hmon: u64,
+    prc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    if flags != 0u32 || update_id == 0u64 || !valid_optional_monitor(hmon) { return E_INVALIDARG }
+    let has_dirty = prc_va != 0u64
+    let dirty = Rect {}
+    if has_dirty {
+        let .Some(r) = rec_in_rect(prc_va) else { return E_INVALIDARG }
+        if r.left > r.right || r.top > r.bottom { return E_INVALIDARG }
+        dirty = r
+    }
+    let .Some(win) = live_window(hwnd) else { return E_HANDLE }
+    if (win.style & WS_CHILD) != 0u32 { return E_HANDLE }
+    let .Some(entry) = st.surfaces.lookup(win.hwnd) else { return E_INVALIDARG }
+    if entry.generation != win.generation || entry.pending_update != .Some(update_id) {
+        return E_INVALIDARG
+    }
+    st.surfaces.insert(win.hwnd, DwmSurfaceState { generation: win.generation, pending_update: .None })
+
+    if has_dirty {
+        let win_w = max_i32(rect_width(win.rect), 0i32)
+        let win_h = max_i32(rect_height(win.rect), 0i32)
+        let cl_l = max_i32(dirty.left, 0i32)
+        let cl_t = max_i32(dirty.top, 0i32)
+        let cl_r = min_i32(dirty.right, win_w)
+        let cl_b = min_i32(dirty.bottom, win_h)
+        if cl_l < cl_r && cl_t < cl_b {
+            let cx0 = sat_sub_i32(win.client.left, win.rect.left)
+            let cy0 = sat_sub_i32(win.client.top, win.rect.top)
+            let cx1 = sat_sub_i32(win.client.right, win.rect.left)
+            let cy1 = sat_sub_i32(win.client.bottom, win.rect.top)
+            let il = sat_sub_i32(max_i32(cl_l, cx0), cx0)
+            let it = sat_sub_i32(max_i32(cl_t, cy0), cy0)
+            let ir = sat_sub_i32(min_i32(cl_r, cx1), cx0)
+            let ib = sat_sub_i32(min_i32(cl_b, cy1), cy0)
+            let touches_nc = cl_l < cx0 || cl_t < cy0 || cl_r > cx1 || cl_b > cy1
+            let saved = get_last_error()
+            if il < ir && it < ib {
+                let _ = Win32T3Gfx3Host.invalidate_rect(hwnd, Rect.new(il, it, ir, ib), false)
+            }
+            if touches_nc {
+                Win32T3Gfx3Host.invalidate_frame(win.hwnd)
+            }
+            set_last_error(saved)
+        }
+    }
+    S_OK
+}

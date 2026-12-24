@@ -1,0 +1,840 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ddraw.rs, crates/win32-rt/src/misc/dwmapi.rs,
+// and their submodules (adapted from Wine 11.23/12.0-rc2 dlls/ddraw/*,
+// dlls/dwmapi/*, include/{ddrawi,dwmapi}.h, and dlls/win32u/defwnd.c).
+// Copyright 1997-1999 Marcus Meissner, 1998 Lionel Ulmer,
+// 2000-2001 TransGaming Technologies Inc., 2006 Stefan Doesinger,
+// 2007 Andras Kovacs, 2008 Denver Gingerich, 2020 Zhiyi Zhang for CodeWeavers,
+// 1993, 1996 Alexandre Julliard, 1995 Alex Korobka, 2022 Jacek Caban for
+// CodeWeavers, and the Wine project authors.
+
+/// Root constants, slot `0x90` dispatch band (`0xFFFF_4000_9000_0000`, stride
+/// `16`, 16 MiB band), ABI types, `Win64Args`, caller-owned `Win32T3Gfx3State`,
+/// lifecycle entry points (`new()`, `destroy()`, `destroy_with_host()`), and
+/// cross-slice DWM/DDraw integration hooks.
+namespace win32_t3_gfx_3
+
+/// Package ABI contract version.
+pub const ABI_VERSION: u32 = 1u32
+
+/// Canonical lowercase DLL names registered into `win32_abi_core.DllRegistry`.
+pub const DDRAW_DLL: str = "ddraw.dll"
+pub const DWMAPI_DLL: str = "dwmapi.dll"
+
+/// Both canonical DLL names covered by Wave W5 slot `0x90` (ASCII-sorted).
+pub const SLICE_DLL_NAMES: [str; 2] = [
+    "ddraw.dll"
+    "dwmapi.dll"
+]
+
+/// Default synthetic dispatch base (exclusive 16 MiB band
+/// `[0xFFFF_4000_9000_0000, 0xFFFF_4000_9100_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_9000_0000u64
+/// Byte stride between adjacent synthetic dispatch tokens (16-byte aligned).
+pub const DISPATCH_STRIDE: u64 = 16u64
+/// Exclusive upper bound of the reserved 16 MiB slot `0x90` band.
+pub const DISPATCH_BAND_END: u64 = 0xFFFF_4000_9100_0000u64
+
+/// Number of `ddraw.dll` exports registered by this slice (`0..19`).
+pub const DDRAW_EXPORT_COUNT: u64 = 19u64
+/// Number of `dwmapi.dll` ordinal-only exports (`19..47`, strictly `.Ordinal`).
+pub const DWMAPI_ORDINAL_ONLY_COUNT: u64 = 28u64
+/// Number of `dwmapi.dll` named exports (`47..70`, `7` dual-ordinal).
+pub const DWMAPI_NAMED_COUNT: u64 = 23u64
+/// Total `dwmapi.dll` exports registered by this slice (`28 + 23 = 51`).
+pub const DWMAPI_EXPORT_COUNT: u64 = DWMAPI_ORDINAL_ONLY_COUNT + DWMAPI_NAMED_COUNT
+/// Total primary `.FnPtr` dispatch slots (`19 + 51 = 70`).
+pub const EXPORT_COUNT: u64 = DDRAW_EXPORT_COUNT + DWMAPI_EXPORT_COUNT
+/// Total fixed PE32+ ordinal registrations (`28` ordinal-only + `7` dual).
+pub const ORDINAL_COUNT: u64 = 35u64
+/// Number of `DataPtr` exports (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+/// Number of `.Forward` exports (`0`).
+pub const FORWARD_COUNT: u64 = 0u64
+/// Exclusive upper bound of primary export dispatch tokens.
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset from `base` for internal guest-callable synthetic callback VAs.
+pub const INTERNAL_CB_OFFSET: u64 = 0x0001_0000u64
+/// Synthetic `WNDPROC` token installed by `ddraw.dll!DSoundHelp`.
+pub const DSOUND_SUBCLASS_WNDPROC_VA: u64 = DISPATCH_BASE + INTERNAL_CB_OFFSET
+/// Number of internal guest-callable synthetic callback VAs.
+pub const INTERNAL_CB_COUNT: u64 = 1u64
+
+/// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
+pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
+/// Win64 stack argument offset on raw callee entry (`[RSP]` = return VA).
+pub const WIN64_CALLEE_ENTRY_STACK_OFFSET: u64 = 0x28u64
+
+// Dense 0x00-top-byte monotonic handle seed (strictly u32, zero top-byte tags).
+priv const SEED_THUMBNAIL_HANDLE: u32 = 0x0090_0004u32
+priv const THUMBNAIL_HANDLE_STRIDE: u32 = 4u32
+priv const MAX_THUMBNAIL_HANDLE_VAL: u32 = 0x7FFF_FFF0u32
+
+// ---------------------------------------------------------------------------
+// Win32 / HRESULT / NTSTATUS / DirectDraw / DWM constants
+// ---------------------------------------------------------------------------
+
+pub const WIN32_FALSE: i32 = win32_abi_core.FALSE
+pub const WIN32_TRUE: i32 = win32_abi_core.TRUE
+
+pub const S_OK: i32 = win32_abi_core.S_OK
+pub const S_FALSE: i32 = win32_abi_core.S_FALSE
+pub const E_NOTIMPL: i32 = win32_abi_core.E_NOTIMPL
+pub const E_FAIL: i32 = win32_abi_core.E_FAIL
+pub const E_HANDLE: i32 = win32_abi_core.E_HANDLE
+pub const E_OUTOFMEMORY: i32 = win32_abi_core.E_OUTOFMEMORY
+pub const E_INVALIDARG: i32 = win32_abi_core.E_INVALIDARG
+
+pub const ERROR_ACCESS_DENIED: u32 = win32_abi_core.ERROR_ACCESS_DENIED
+pub const ERROR_INVALID_HANDLE: u32 = win32_abi_core.ERROR_INVALID_HANDLE
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = win32_abi_core.ERROR_NOT_ENOUGH_MEMORY
+pub const ERROR_NOT_SUPPORTED: u32 = win32_abi_core.ERROR_NOT_SUPPORTED
+pub const ERROR_INVALID_WINDOW_HANDLE: u32 = win32_abi_core.ERROR_INVALID_WINDOW_HANDLE
+
+pub const STATUS_INVALID_PARAMETER: i32 = -0x3FFF_FFF3i32 // 0xC000_000D
+pub const STATUS_NO_MEMORY: i32 = -0x3FFF_FFE9i32 // 0xC000_0017
+pub const STATUS_NOT_SUPPORTED: i32 = -0x3FFF_FF45i32 // 0xC000_00BB
+
+pub const ERROR_BAD_LENGTH_HR: i32 = -0x7FF8_FFE8i32 // 0x8007_0018
+pub const ERROR_NOT_SUPPORTED_HR: i32 = -0x7FF8_FFCEi32 // 0x8007_0032
+pub const ERROR_NOT_FOUND_HR: i32 = -0x7FF8_FB70i32 // 0x8007_0490
+pub const ERROR_INVALID_STATE_HR: i32 = -0x7FF8_EC61i32 // 0x8007_139F
+
+pub const DWM_E_COMPOSITIONDISABLED: i32 = -0x7FD9_CFFFi32 // 0x8026_3001
+pub const DWM_E_NO_REDIRECTION_SURFACE_AVAILABLE: i32 = -0x7FD9_CFFDi32 // 0x8026_3003
+pub const DWM_E_ADAPTER_NOT_FOUND: i32 = -0x7FD9_CFFBi32 // 0x8026_3005
+pub const DWM_S_GDI_REDIRECTION_SURFACE_BLT_VIA_GDI: i32 = 0x0026_3008i32
+
+pub const DD_OK: i32 = 0i32
+pub const DDERR_INVALIDPARAMS: i32 = E_INVALIDARG
+pub const DDERR_OUTOFMEMORY: i32 = E_OUTOFMEMORY
+pub const DDERR_INVALIDRECT: i32 = -0x7789_FF6Ai32 // 0x8876_0096
+pub const DDERR_NOTFOUND: i32 = -0x7789_FF01i32 // 0x8876_00FF
+pub const DDERR_OUTOFVIDEOMEMORY: i32 = -0x7789_FE84i32 // 0x8876_017C
+pub const DDERR_SURFACEBUSY: i32 = -0x7789_FE52i32 // 0x8876_01AE
+pub const DDERR_CANTLOCKSURFACE: i32 = -0x7789_FE4Di32 // 0x8876_01B3
+pub const DDERR_SURFACELOST: i32 = -0x7789_FE3Ei32 // 0x8876_01C2
+pub const DDERR_WASSTILLDRAWING: i32 = -0x7789_FDE4i32 // 0x8876_021C
+pub const DDERR_NOHWND: i32 = -0x7789_FDC7i32 // 0x8876_0239
+pub const DDERR_HWNDALREADYSET: i32 = -0x7789_FDC5i32 // 0x8876_023B
+pub const DDERR_NOTLOCKED: i32 = -0x7789_FDB8i32 // 0x8876_0248
+
+pub const DDHAL_PLEASEALLOC_BLOCKSIZE: u32 = 2u32
+pub const DDHAL_PLEASEALLOC_LINEARSIZE: u32 = 3u32
+pub const DDHAL_PLEASEALLOC_USERMEM: u32 = 4u32
+
+pub const VMEMHEAP_LINEAR: u32 = 0x1u32
+pub const VMEMHEAP_RECTANGULAR: u32 = 0x2u32
+pub const VMEMHEAP_ALIGNMENT: u32 = 0x4u32
+pub const VIDMEM_ISDISABLED: u32 = 0x0000_0020u32
+
+pub const DWM_DESKTOP_THUMBNAIL_REMOVE: u32 = 0x0020_0000u32
+
+pub const DESKTOP_HWND: u64 = 0x0001_0010u64
+pub const QPC_FREQUENCY: i64 = 10_000_000i64
+
+pub const WS_CHILD: u32 = 0x4000_0000u32
+pub const WS_CAPTION: u32 = 0x00C0_0000u32
+pub const WS_SYSMENU: u32 = 0x0008_0000u32
+pub const WS_MINIMIZEBOX: u32 = 0x0002_0000u32
+pub const WS_MAXIMIZEBOX: u32 = 0x0001_0000u32
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+pub const WS_EX_CONTEXTHELP: u32 = 0x0000_0400u32
+pub const WS_EX_LAYOUTRTL: u32 = 0x0040_0000u32
+
+pub const WM_ACTIVATEAPP: u32 = 0x001Cu32
+pub const WM_NCDESTROY: u32 = 0x0082u32
+pub const WM_NCHITTEST: u32 = 0x0084u32
+pub const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320u32
+pub const WM_DWMSENDICONICTHUMBNAIL: u32 = 0x0323u32
+pub const WM_DWMSENDICONICLIVEPREVIEWBITMAP: u32 = 0x0326u32
+pub const WM_DWM_STORYBOARD_STATE: u32 = 0x032Au32
+
+pub const DWMWA_NCRENDERING_POLICY: u32 = 2u32
+pub const DWMWA_NONCLIENT_RTL_LAYOUT: u32 = 6u32
+pub const DWMWA_FORCE_ICONIC_REPRESENTATION: u32 = 7u32
+pub const DWMWA_HAS_ICONIC_BITMAP: u32 = 10u32
+pub const DWMWA_DISALLOW_PEEK: u32 = 11u32
+pub const DWMWA_EXCLUDED_FROM_PEEK: u32 = 12u32
+pub const DWMWA_CLOAK: u32 = 13u32
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19u32
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20u32
+pub const DWMWA_CAPTION_COLOR: u32 = 35u32
+pub const DWMWA_TEXT_COLOR: u32 = 36u32
+pub const DWMNCRP_DISABLED: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Geometry, GUID, errors, ABI args, registration descriptors, and data exports
+// ---------------------------------------------------------------------------
+
+/// Win32 `RECT` (16 bytes, four signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Rect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// Construct a `Rect`.
+pub fn Rect.new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect { left, top, right, bottom }
+}
+
+/// Win32 `POINT` (8 bytes, two signed 32-bit coordinates).
+@derive(Copy, Default, Eq, Show)
+pub struct Point {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+/// Raw 16-byte Windows little-endian `GUID` value.
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct Guid16 {
+    pub lo: u64 = 0u64
+    pub hi: u64 = 0u64
+}
+
+/// Initialization error for `Win32T3Gfx3State.new()`.
+@derive(Copy, Eq, Show)
+pub enum Gfx3Error {
+    OutOfMemory
+}
+
+/// Validation error returned by `register_exports_at`.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+/// Summary counts returned by `register_exports` / `register_exports_at`.
+@derive(Copy, Default, Eq, Show)
+pub struct RegisterStats {
+    pub fn_added: u64 = 0u64
+    pub data_added: u64 = 0u64
+    pub fwd_added: u64 = 0u64
+    pub ord_added: u64 = 0u64
+    pub skipped_existing: u64 = 0u64
+}
+
+/// One fixed PE32+ ordinal entry registered by `register_exports`.
+@derive(Eq, Show)
+pub struct OrdinalExport {
+    pub dll: str
+    pub ordinal: u16
+    pub id: u32
+    pub label: str
+    pub ordinal_only: bool
+}
+
+/// Descriptor for a global `DataPtr` export (none in `win32_t3_gfx_3`).
+@derive(Eq, Show)
+pub struct DataExport {
+    pub dll: str
+    pub name: str
+    pub va: u64
+    pub size: u64
+}
+
+/// Win64 integer/pointer argument frame (`[rsp + 0x20]` = 5th arg on `HostCall`).
+@derive(Copy, Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub stack_args_va: u64 = 0u64
+}
+
+/// Construct `Win64Args` for an `InterpStop.HostCall` frame (`[rsp + 0x20]`).
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_HOST_CALL_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` for a raw callee-entry frame (`[rsp + 0x28]`).
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let sva = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, WIN64_CALLEE_ENTRY_STACK_OFFSET) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, stack_args_va: sva }
+}
+
+/// Construct `Win64Args` directly from registers and stack-argument pointer.
+pub fn Win64Args.from_regs(rcx: u64, rdx: u64, r8: u64, r9: u64, stack_args_va: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, stack_args_va }
+}
+
+/// Construct `Win64Args` from a `win32_abi_core.Context`.
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args.from_host_call(
+        ctx.gpr[win32_abi_core.RCX],
+        ctx.gpr[win32_abi_core.RDX],
+        ctx.gpr[win32_abi_core.R8],
+        ctx.gpr[win32_abi_core.R9],
+        ctx.gpr[win32_abi_core.RSP],
+    )
+}
+
+/// Read the raw 64-bit Win64 argument at 0-based `index` (`0` if invalid/null).
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => {
+            if a.stack_args_va == 0u64 { return 0u64 }
+            let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
+            let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
+            guest_rd_u64(va) ?? 0u64
+        }
+    }
+}
+
+/// Read the low 32 bits of Win64 argument `index`.
+pub fn Win64Args.u32(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    low_u32(a.arg(index))
+}
+
+/// Read the low 32 bits of Win64 argument `index` as signed `i32`.
+pub fn Win64Args.i32(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32(index).cast_signed()
+}
+
+/// Read Win64 argument `index` as signed `i64`.
+pub fn Win64Args.i64(a: Win64Args, index: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    a.arg(index).cast_signed()
+}
+
+/// Error returned by `publish_desktop_thumbnail` / `remove_desktop_thumbnail`.
+@derive(Copy, Eq, Show)
+pub enum DesktopThumbError {
+    InvalidWindow
+    InvalidHandle
+    NotSupported
+    OutOfMemory
+}
+
+/// Thumbnail compositing options shared between `dwmapi` and direct callers.
+@derive(Copy, Eq, Show)
+pub struct ThumbOptions {
+    pub has_destination: bool = false
+    pub destination: Rect = Rect {}
+    pub has_source: bool = false
+    pub source: Rect = Rect {}
+    pub opacity: u8 = 255u8
+    pub visible: bool = false
+    pub client_only: bool = false
+}
+
+/// Weak-identity endpoint for a DWM thumbnail (matches `DESKTOP_HWND` or live HWND generation).
+@derive(Copy, Default, Eq, Show)
+pub struct ThumbEndpoint {
+    pub hwnd: u64 = 0u64
+    pub generation: u64 = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal owned records stored inside `Win32T3Gfx3State`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct WindowHookEntry {
+    pid: u32
+    hwnd: u64
+    old_wndproc: u64
+    dsound_wndproc: u64
+    flags: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum VmemNodeKind {
+    Linear
+    Rect
+}
+
+@derive(Copy, Eq, Show)
+priv struct OwnedVmemNode {
+    owner_heap: u64
+    kind: VmemNodeKind
+}
+
+@derive(Copy, Eq, Show)
+priv struct RuntimeLockEntry {
+    has_rect: bool
+    rect: Rect
+    bits: u64
+    flags: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct OwnedRectNode {
+    id: u64
+    surf_gbl: u64
+    in_flight: bool
+    retired: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct DwmSurfaceState {
+    generation: u64
+    pending_update: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct DwmGradient {
+    policy: [u32; 4]
+    has_clip: bool
+    clip: Rect
+}
+
+priv struct DwmFrame {
+    generation: u64
+    margins: [i32; 4]
+    enabled: bool
+    transition: bool
+    has_region: bool
+    region_rects: Vec<Rect>
+    has_accent: bool
+    accent: DwmGradient
+}
+
+@derive(Copy, Eq, Show)
+priv struct ContactSample {
+    frame: u32
+    flags: u32
+    source: u64
+    target: u64
+    x: i32
+    y: i32
+    barrel: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct ContactFeedback {
+    generation: u64
+    sample: ContactSample
+    mask: u32
+    start_100ns: u64
+}
+
+priv struct ActiveFlick {
+    left: i64
+    top: i64
+    size: u32
+    expires_100ns: u64
+    pixels: Vec<u8>
+}
+
+priv struct IconicBitmap {
+    bounds: Rect
+    frame: bool
+    bgra: Vec<u8>
+}
+
+priv struct IconicCache {
+    generation: u64
+    has_requested: bool
+    req_x: i32
+    req_y: i32
+    has_thumbnail: bool
+    thumbnail: IconicBitmap
+    has_preview: bool
+    preview: IconicBitmap
+}
+
+@derive(Copy, Eq, Show)
+priv enum ThumbLinkKind {
+    None
+    DComp(u64)
+    Direct(u64)
+}
+
+priv struct ThumbRecord {
+    identity: u64
+    dest: ThumbEndpoint
+    source: ThumbEndpoint
+    options: ThumbOptions
+    link_kind: ThumbLinkKind
+    on_desktop: bool
+    desktop_include: Vec<ThumbEndpoint>
+    desktop_exclude: Vec<ThumbEndpoint>
+}
+
+@derive(Copy, Eq, Show)
+priv struct DesktopThumbRecord {
+    identity: u64
+    generation: u64
+    destination: Rect
+    source: Rect
+    opacity: u8
+}
+
+@derive(Copy, Eq, Show)
+priv enum AnimClockState {
+    Initialized
+    Started
+    Cancelled
+    Finished
+}
+
+@derive(Copy, Eq, Show)
+priv struct TabTarget {
+    hwnd: u64
+    generation: u64
+    flags: u32
+}
+
+priv struct TabSchedule {
+    deadline: i64
+    components: Map<u64, TabTarget>
+}
+
+priv struct AnimClock {
+    state: AnimClockState
+    create_timeout_ms: u32
+    max_commit_timeout_ms: u32
+    begin_count: u32
+    start_time: i64
+    cancel_time: i64
+    updated_qpc: i64
+    trigger_id: Option<u64>
+    has_tab: bool
+    tab: TabSchedule
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingTransition {
+    id: i32
+    in_guid: Guid16
+    clock_guid: Guid16
+}
+
+@derive(Copy, Eq, Show)
+priv struct TextTether {
+    generation: u64
+    target: u64
+    source: u64
+    frame: u32
+    anchor_x: i32
+    anchor_y: i32
+    flags: u32
+}
+
+priv struct LocalWindowAttrs {
+    generation: u64
+    values: Map<u32, u32>
+    explicit_dark: bool
+}
+
+/// Caller-owned mutable state for `win32_t3_gfx_3` (slot `0x90`).
+/// Zero process-global or TLS slots; release with `.destroy()` / `destroy_with_host()`.
+pub struct Win32T3Gfx3State {
+    priv heap: win32_rt_base.GuestHeap
+    priv dispatch_base: u64
+    priv dispatch_stride: u64
+    // ddraw state
+    priv dsound_hooks: Vec<WindowHookEntry>
+    priv vmem_owned_heaps: Set<u64>
+    priv vmem_nodes: Map<u64, OwnedVmemNode>
+    priv vmem_heap_nodes: Map<u64, Set<u64>>
+    priv ddraw_runtime_locks: Map<u64, Vec<RuntimeLockEntry>>
+    priv ddraw_rect_nodes: Map<u64, OwnedRectNode>
+    priv next_rect_node_id: u64
+    // dwmapi state
+    priv local_attrs: Map<u64, LocalWindowAttrs>
+    priv color_override: Option<[u32; 7]>
+    priv has_transport: bool
+    priv last_transport: TransportInfo
+    priv transport_generation: u32
+    priv mmcss_schedule: bool
+    priv surfaces: Map<u64, DwmSurfaceState>
+    priv next_update_id: u64
+    priv frames: Map<u64, DwmFrame>
+    priv contacts: Map<u32, ContactFeedback>
+    priv active_flick: Option<ActiveFlick>
+    priv iconic_windows: Map<u64, IconicCache>
+    priv iconic_active_hwnd: Option<u64>
+    priv thumbnails: Map<u64, ThumbRecord>
+    priv next_thumb_handle: u32
+    priv next_thumb_identity: u64
+    priv desktop_thumbs: Map<u64, DesktopThumbRecord>
+    priv next_desktop_thumb_identity: u64
+    priv anim_clocks: Map<Guid16, AnimClock>
+    priv pending_transitions: Vec<PendingTransition>
+    priv tab_targets: Map<u64, TabTarget>
+    priv text_tethers: Map<u32, TextTether>
+    priv composing: bool
+    priv destroyed: bool
+}
+
+/// Allocate a fresh `Win32T3Gfx3State` with its owned `GuestHeap`.
+pub fn Win32T3Gfx3State.new() -> Win32T3Gfx3State needs { port_guest_mem.GuestMemSys } fails { Gfx3Error } {
+    let .Ok(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
+        fail .OutOfMemory
+    }
+    Win32T3Gfx3State {
+        heap: move heap
+        dispatch_base: DISPATCH_BASE
+        dispatch_stride: DISPATCH_STRIDE
+        dsound_hooks: Vec.new()
+        vmem_owned_heaps: Set.new()
+        vmem_nodes: Map.new()
+        vmem_heap_nodes: Map.new()
+        ddraw_runtime_locks: Map.new()
+        ddraw_rect_nodes: Map.new()
+        next_rect_node_id: 1u64
+        local_attrs: Map.new()
+        color_override: .None
+        has_transport: false
+        last_transport: TransportInfo {}
+        transport_generation: 0u32
+        mmcss_schedule: false
+        surfaces: Map.new()
+        next_update_id: 1u64
+        frames: Map.new()
+        contacts: Map.new()
+        active_flick: .None
+        iconic_windows: Map.new()
+        iconic_active_hwnd: .None
+        thumbnails: Map.new()
+        next_thumb_handle: SEED_THUMBNAIL_HANDLE
+        next_thumb_identity: 1u64
+        desktop_thumbs: Map.new()
+        next_desktop_thumb_identity: 1u64
+        anim_clocks: Map.new()
+        pending_transitions: Vec.new()
+        tab_targets: Map.new()
+        text_tethers: Map.new()
+        composing: false
+        destroyed: false
+    }
+}
+
+/// Package-level constructor matching the uniform extension-slice contract.
+pub fn new() -> Win32T3Gfx3State needs { port_guest_mem.GuestMemSys } fails { Gfx3Error } {
+    Win32T3Gfx3State.new()?
+}
+
+/// Return `true` after `.destroy()` or `destroy_with_host()` has run.
+pub fn Win32T3Gfx3State.is_destroyed(st: Win32T3Gfx3State) -> bool {
+    st.destroyed
+}
+
+/// Clear all tracked tables and unmap the owned `GuestHeap`. Idempotent.
+/// Call `destroy_with_host` to also release host DComp triggers/visuals/leases.
+pub fn Win32T3Gfx3State.destroy(mut st: Win32T3Gfx3State) needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3Gfx3Host.Unavailable } {
+        destroy_with_host(mut st)
+    }
+}
+
+/// Release all host-held DComp triggers, shared visuals, visual reader leases,
+/// all internal state tables, and the owned `GuestHeap`. Idempotent.
+pub fn destroy_with_host(
+    mut st: Win32T3Gfx3State,
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if st.destroyed { return }
+    st.destroyed = true
+    let tkeys = st.thumbnails.keys()
+    for k in move tkeys {
+        if st.thumbnails.remove(k) is .Some(rec) {
+            release_thumb_link(rec.link_kind)
+        }
+    }
+    let ckeys = st.anim_clocks.keys()
+    for g in move ckeys {
+        if st.anim_clocks.remove(g) is .Some(clk) {
+            if clk.trigger_id is .Some(tid) {
+                Win32T3Gfx3Host.dcomp_clock_trigger_release(tid)
+            }
+        }
+    }
+    st.dsound_hooks.clear()
+    st.vmem_owned_heaps.clear()
+    st.vmem_nodes.clear()
+    st.vmem_heap_nodes.clear()
+    st.ddraw_runtime_locks.clear()
+    st.ddraw_rect_nodes.clear()
+    st.local_attrs.clear()
+    st.color_override = .None
+    st.has_transport = false
+    st.transport_generation = 0u32
+    st.mmcss_schedule = false
+    st.surfaces.clear()
+    st.frames.clear()
+    st.contacts.clear()
+    st.active_flick = .None
+    st.iconic_windows.clear()
+    st.iconic_active_hwnd = .None
+    st.desktop_thumbs.clear()
+    st.pending_transitions.clear()
+    st.tab_targets.clear()
+    st.text_tethers.clear()
+    st.composing = false
+    let _ = (try st.heap.destroy()).is_ok()
+}
+
+/// Return global `DataPtr` exports (empty: zero data exports in this slice).
+pub fn data_exports(_st: Win32T3Gfx3State) -> Vec<DataExport> {
+    Vec.new()
+}
+
+/// Remove all DWM per-window state (attributes, contacts, transitions/tabs,
+/// desktop thumbnails, text tethers, shared-surface update state, frames,
+/// thumbnails, and iconic caches) when `hwnd` is destroyed.
+pub fn forget_window(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+) needs { Win32T3Gfx3Host } {
+    if st.destroyed || hwnd == 0u64 { return }
+    let _ = st.local_attrs.remove(hwnd)
+    contact_forget_window(mut st, hwnd)
+    dwm132_forget_window(mut st, hwnd)
+    let _ = st.surfaces.remove(hwnd)
+    let _ = st.frames.remove(hwnd)
+    thumb_forget_window(mut st, hwnd)
+    iconic_forget_window(mut st, hwnd)
+}
+
+/// Release per-surface `InternalLock` tracking when a runtime `DDrawSurface`
+/// owned by the host is retired.
+pub fn notify_ddraw_surface_retired(mut st: Win32T3Gfx3State, surface_id: u64) {
+    if st.destroyed { return }
+    let _ = st.ddraw_runtime_locks.remove(surface_id)
+}
+
+/// Return `true` when `DwmEnableMMCSS(TRUE)` is active.
+pub fn mmcss_enabled(st: Win32T3Gfx3State) -> bool {
+    !st.destroyed && st.mmcss_schedule
+}
+
+/// Return `(last_vblank_100ns, period_100ns)` when composition is enabled.
+pub fn composition_clock() -> Option<(u64, u64)> needs { Win32T3Gfx3Host } {
+    if !composition_enabled() { return .None }
+    let (_, _, last, period) = clock_sample()
+    .Some((last, period))
+}
+
+/// Return the current 7-DWORD DWM colorization override if set by `#131`.
+pub fn colorization_snapshot(st: Win32T3Gfx3State) -> Option<[u32; 7]> {
+    if st.destroyed { return .None }
+    st.color_override
+}
+
+/// Notify this slice when `win32_shell_misc` updates `DWMWA_FORCE_ICONIC_REPRESENTATION`
+/// or `DWMWA_HAS_ICONIC_BITMAP` on `hwnd` so iconic caches stay synchronized.
+pub fn on_dwm_window_attr_changed(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    attr: u32,
+    value: u32,
+) needs { Win32T3Gfx3Host } {
+    if st.destroyed || hwnd == 0u64 { return }
+    if attr == DWMWA_FORCE_ICONIC_REPRESENTATION || attr == DWMWA_HAS_ICONIC_BITMAP {
+        if value == 0u32 {
+            iconic_forget_window(mut st, hwnd)
+        } else if live_window(hwnd) is .Some(win) {
+            thumb_refresh_iconic(mut st, win)
+        }
+    }
+}
+
+/// Compose guest DWM overlays (frame/blur/accent, thumbnails, iconic preview,
+/// contact rings, desktop thumbnail, text tethers, and win32u visuals) onto
+/// `dest_dc` during `PrintWindow`. Re-entrancy guarded.
+pub fn compose_client(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    dest_dc: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if st.destroyed || !composition_enabled() || st.composing {
+        return true
+    }
+    let .Some(win) = live_window(hwnd) else { return true }
+    st.composing = true
+    let saved = get_last_error()
+    let sched_guard = enter_mmcss_override(st)
+    let ok = frame_compose(st, win, dest_dc)
+        && thumb_compose(mut st, win, dest_dc)
+        && iconic_compose(st, win, dest_dc)
+        && contact_compose(st, win, dest_dc)
+        && dwm132_compose(mut st, win, dest_dc)
+        && Win32T3Gfx3Host.win32u_compose_window(win.hwnd, dest_dc)
+    release_mmcss_override(sched_guard)
+    st.composing = false
+    if ok {
+        set_last_error(saved)
+    }
+    ok
+}
+
+/// Composite the active desktop-root flick feedback glyph (`#135`) into a
+/// top-down 32-bpp BGRA guest desktop capture buffer.
+pub fn compose_desktop_flick(
+    mut st: Win32T3Gfx3State,
+    cap_x: i32,
+    cap_y: i32,
+    width: u32,
+    height: u32,
+    mut dib: [u8],
+) needs { Win32T3Gfx3Host } {
+    if st.destroyed { return }
+    flick_compose_desktop_at(
+        mut st,
+        cap_x,
+        cap_y,
+        width,
+        height,
+        mut dib,
+        interrupt_time_100ns(),
+        composition_enabled(),
+    )
+}
+
+priv fn alloc_thumb_handle(mut st: Win32T3Gfx3State) -> Option<u64> {
+    let tries: u32 = 0u32
+    while tries < 8192u32 {
+        let cur = st.next_thumb_handle
+        let next = if cur >= MAX_THUMBNAIL_HANDLE_VAL {
+            SEED_THUMBNAIL_HANDLE
+        } else {
+            cur + THUMBNAIL_HANDLE_STRIDE
+        }
+        st.next_thumb_handle = next
+        let h = cur.to_u64()
+        if h != 0u64 && !st.thumbnails.contains(h) {
+            return .Some(h)
+        }
+        tries += 1u32
+    }
+    .None
+}
+
+priv fn alloc_thumb_identity(mut st: Win32T3Gfx3State) -> u64 {
+    let id = st.next_thumb_identity
+    st.next_thumb_identity = wrap_add64(id, 1u64)
+    if st.next_thumb_identity == 0u64 { st.next_thumb_identity = 1u64 }
+    id
+}
+
+priv fn alloc_desktop_thumb_identity(mut st: Win32T3Gfx3State) -> u64 {
+    let id = st.next_desktop_thumb_identity
+    st.next_desktop_thumb_identity = wrap_add64(id, 1u64)
+    if st.next_desktop_thumb_identity == 0u64 { st.next_desktop_thumb_identity = 1u64 }
+    id
+}
+
+priv fn empty_iconic_bitmap() -> IconicBitmap {
+    IconicBitmap { bounds: Rect {}, frame: false, bgra: Vec.new() }
+}
+
+priv fn empty_tab_schedule() -> TabSchedule {
+    TabSchedule { deadline: 0i64, components: Map.new() }
+}
+
+priv fn empty_dwm_gradient() -> DwmGradient {
+    DwmGradient { policy: [0u32, 0u32, 0u32, 0u32], has_clip: false, clip: Rect {} }
+}

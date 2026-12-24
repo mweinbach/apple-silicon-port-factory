@@ -1,0 +1,943 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ddraw/vidmem.rs (adapted from
+// Wine 12.0-rc2 include/ddrawi.h and Windows WDK dmemmgr.h).
+// Copyright 1997-1999 Marcus Meissner, 2000-2001 TransGaming Technologies Inc.,
+// 2006 Stefan Doesinger, and the Wine project authors.
+
+/// DirectDraw Video Memory Heap Manager (`VidMemAlloc`, `HeapVidMemAllocAligned`,
+/// `VidMemFree`, `DDHAL32_VidMemAlloc`, `DDHAL32_VidMemFree`) plus shared
+/// ownership/overlap tracking for `ddraw_vid175.blood`.
+namespace win32_t3_gfx_3
+
+priv const VMEM_MAX_LIST_NODES: u64 = 65_536u64
+priv const VMEM_MAX_OWNED_HEAPS: u64 = 4_096u64
+priv const VMEM_MAX_TRACKED_HEAPS: u64 = 4_096u64
+priv const VMEM_MAX_NODES_PER_HEAP: u64 = 4_096u64
+priv const VMEM_MAX_OWNED_NODES: u64 = 65_536u64
+priv const VMEM_RECT_SENTINEL_SIZE: u32 = 0x7FFF_FFFFu32
+
+// Win64 `VMEMHEAP` (248 bytes = 0xF8)
+priv const VMEMHEAP_SIZE: u64 = 248u64
+priv const OFF_VH_FLAGS: u64 = 0u64
+priv const OFF_VH_STRIDE: u64 = 4u64
+priv const OFF_VH_FREE_LIST: u64 = 8u64
+priv const OFF_VH_ALLOC_LIST: u64 = 16u64
+priv const OFF_VH_TOTAL_SIZE: u64 = 24u64
+priv const OFF_VH_COALESCE_COUNT: u64 = 52u64
+priv const OFF_VH_ALIGN_CAPS: u64 = 60u64
+
+// Win64 `VMEML` (24 bytes = 0x18)
+priv const VMEML_SIZE: u64 = 24u64
+priv const OFF_VL_NEXT: u64 = 0u64
+priv const OFF_VL_PTR: u64 = 8u64
+priv const OFF_VL_SIZE: u64 = 16u64
+priv const OFF_VL_DISCARDABLE: u64 = 20u64
+
+// Win64 `VMEMR` (96 bytes = 0x60)
+priv const VMEMR_SIZE: u64 = 96u64
+priv const OFF_VR_NEXT: u64 = 0u64
+priv const OFF_VR_PREV: u64 = 8u64
+priv const OFF_VR_PTR: u64 = 48u64
+priv const OFF_VR_SIZE: u64 = 56u64
+priv const OFF_VR_X: u64 = 60u64
+priv const OFF_VR_Y: u64 = 64u64
+priv const OFF_VR_CX: u64 = 68u64
+priv const OFF_VR_CY: u64 = 72u64
+priv const OFF_VR_FLAGS: u64 = 76u64
+priv const OFF_VR_BITS: u64 = 80u64
+priv const OFF_VR_DISCARDABLE: u64 = 88u64
+
+// Win64 `VIDMEM` (40 bytes = 0x28)
+priv const VIDMEM_SIZE: u64 = 40u64
+priv const OFF_VM_FLAGS: u64 = 0u64
+priv const OFF_VM_CAPS: u64 = 24u64
+priv const OFF_VM_CAPS_ALT: u64 = 28u64
+priv const OFF_VM_LP_HEAP: u64 = 32u64
+
+priv const SURFACE_ALIGN_SIZE: u64 = 16u64
+priv const DDRAWI_GBL_SIZE: u64 = 1808u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct VmemL {
+    next: u64 = 0u64
+    ptr: u64 = 0u64
+    size: u32 = 0u32
+    discardable: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct VmemR {
+    next: u64 = 0u64
+    prev: u64 = 0u64
+    up: u64 = 0u64
+    down: u64 = 0u64
+    left: u64 = 0u64
+    right: u64 = 0u64
+    ptr: u64 = 0u64
+    size: u32 = 0u32
+    x: u32 = 0u32
+    y: u32 = 0u32
+    cx: u32 = 0u32
+    cy: u32 = 0u32
+    flags: u32 = 0u32
+    bits: u64 = 0u64
+    discardable: i32 = 0i32
+}
+
+priv fn vmem_kind_size(kind: VmemNodeKind) -> u64 {
+    match kind {
+        .Linear => VMEML_SIZE
+        .Rect => VMEMR_SIZE
+    }
+}
+
+priv fn vmem_rd_l(va: u64) -> VmemL needs { port_guest_mem.GuestMemSys } {
+    VmemL {
+        next: raw_rd_u64(va, OFF_VL_NEXT)
+        ptr: raw_rd_u64(va, OFF_VL_PTR)
+        size: raw_rd_u32(va, OFF_VL_SIZE)
+        discardable: raw_rd_i32(va, OFF_VL_DISCARDABLE)
+    }
+}
+
+priv fn vmem_wr_l(va: u64, n: VmemL) needs { port_guest_mem.GuestMemSys } {
+    raw_wr_u64(va, OFF_VL_NEXT, n.next)
+    raw_wr_u64(va, OFF_VL_PTR, n.ptr)
+    raw_wr_u32(va, OFF_VL_SIZE, n.size)
+    raw_wr_i32(va, OFF_VL_DISCARDABLE, n.discardable)
+}
+
+priv fn vmem_rd_r(va: u64) -> VmemR needs { port_guest_mem.GuestMemSys } {
+    VmemR {
+        next: raw_rd_u64(va, OFF_VR_NEXT)
+        prev: raw_rd_u64(va, OFF_VR_PREV)
+        up: raw_rd_u64(va, 16u64)
+        down: raw_rd_u64(va, 24u64)
+        left: raw_rd_u64(va, 32u64)
+        right: raw_rd_u64(va, 40u64)
+        ptr: raw_rd_u64(va, OFF_VR_PTR)
+        size: raw_rd_u32(va, OFF_VR_SIZE)
+        x: raw_rd_u32(va, OFF_VR_X)
+        y: raw_rd_u32(va, OFF_VR_Y)
+        cx: raw_rd_u32(va, OFF_VR_CX)
+        cy: raw_rd_u32(va, OFF_VR_CY)
+        flags: raw_rd_u32(va, OFF_VR_FLAGS)
+        bits: raw_rd_u64(va, OFF_VR_BITS)
+        discardable: raw_rd_i32(va, OFF_VR_DISCARDABLE)
+    }
+}
+
+priv fn vmem_wr_r(va: u64, n: VmemR) needs { port_guest_mem.GuestMemSys } {
+    raw_wr_u64(va, OFF_VR_NEXT, n.next)
+    raw_wr_u64(va, OFF_VR_PREV, n.prev)
+    raw_wr_u64(va, 16u64, n.up)
+    raw_wr_u64(va, 24u64, n.down)
+    raw_wr_u64(va, 32u64, n.left)
+    raw_wr_u64(va, 40u64, n.right)
+    raw_wr_u64(va, OFF_VR_PTR, n.ptr)
+    raw_wr_u32(va, OFF_VR_SIZE, n.size)
+    raw_wr_u32(va, OFF_VR_X, n.x)
+    raw_wr_u32(va, OFF_VR_Y, n.y)
+    raw_wr_u32(va, OFF_VR_CX, n.cx)
+    raw_wr_u32(va, OFF_VR_CY, n.cy)
+    raw_wr_u32(va, OFF_VR_FLAGS, n.flags)
+    raw_wr_u64(va, OFF_VR_BITS, n.bits)
+    raw_wr_i32(va, OFF_VR_DISCARDABLE, n.discardable)
+    raw_wr_u32(va, 92u64, 0u32)
+}
+
+priv fn vmem_overlaps_owned_heap(st: Win32T3Gfx3State, addr: u64, end: u64) -> bool {
+    for k in st.vmem_owned_heaps.items_view() {
+        let kend = sat_add_u64(k, VMEMHEAP_SIZE)
+        if k < end && kend > addr { return true }
+    }
+    false
+}
+
+priv fn vmem_heap_addr_allowed(st: Win32T3Gfx3State, heap_addr: u64) -> bool {
+    let .Some(end) = checked_add64(heap_addr, VMEMHEAP_SIZE) else { return false }
+    for k in st.vmem_owned_heaps.items_view() {
+        if k != heap_addr {
+            let kend = sat_add_u64(k, VMEMHEAP_SIZE)
+            if k < end && kend > heap_addr { return false }
+        }
+    }
+    for k in st.vmem_nodes.keys_view() {
+        if st.vmem_nodes.lookup(k) is .Some(entry) {
+            let kend = sat_add_u64(k, vmem_kind_size(entry.kind))
+            if k < end && kend > heap_addr { return false }
+        }
+    }
+    true
+}
+
+priv fn vmem_node_allowed(st: Win32T3Gfx3State, heap_addr: u64, node_addr: u64, kind: VmemNodeKind) -> bool {
+    let size = vmem_kind_size(kind)
+    let .Some(end) = checked_add64(node_addr, size) else { return false }
+    let .Some(heap_end) = checked_add64(heap_addr, VMEMHEAP_SIZE) else { return false }
+    if node_addr < heap_end && end > heap_addr { return false }
+    if vmem_overlaps_owned_heap(st, node_addr, end) { return false }
+    for k in st.vmem_nodes.keys_view() {
+        if st.vmem_nodes.lookup(k) is .Some(entry) {
+            if k == node_addr {
+                if entry.owner_heap != heap_addr || entry.kind != kind { return false }
+            } else {
+                let kend = sat_add_u64(k, vmem_kind_size(entry.kind))
+                if k < end && kend > node_addr { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn vmem_is_node_owned_by(st: Win32T3Gfx3State, heap_addr: u64, node_addr: u64, kind: VmemNodeKind) -> bool {
+    match st.vmem_nodes.lookup(node_addr) {
+        .Some(entry) => entry.owner_heap == heap_addr && entry.kind == kind
+        .None => false
+    }
+}
+
+priv fn vmem_can_add_nodes(st: Win32T3Gfx3State, heap_addr: u64, add: u64, reclaimed: u64) -> bool {
+    let has_set = st.vmem_heap_nodes.contains(heap_addr)
+    let cur_heap = match st.vmem_heap_nodes.get_view(heap_addr) {
+        .Some(s) => s.len()
+        .None => 0u64
+    }
+    if !has_set && add > 0u64 && st.vmem_heap_nodes.len() >= VMEM_MAX_TRACKED_HEAPS {
+        return false
+    }
+    let .Some(next_heap) = checked_add64(sat_sub_u64(cur_heap, reclaimed), add) else { return false }
+    let .Some(next_global) = checked_add64(sat_sub_u64(st.vmem_nodes.len(), reclaimed), add) else { return false }
+    next_heap <= VMEM_MAX_NODES_PER_HEAP && next_global <= VMEM_MAX_OWNED_NODES
+}
+
+priv fn vmem_insert_node(mut st: Win32T3Gfx3State, heap_addr: u64, kind: VmemNodeKind, addr: u64) {
+    st.vmem_nodes.insert(addr, OwnedVmemNode { owner_heap: heap_addr, kind })
+    let set = match st.vmem_heap_nodes.remove(heap_addr) {
+        .Some(existing) => move existing
+        .None => Set.new()
+    }
+    let _ = set.insert(addr)
+    st.vmem_heap_nodes.insert(heap_addr, move set)
+}
+
+priv fn vmem_drop_owned_node(
+    mut st: Win32T3Gfx3State,
+    heap_addr: u64,
+    node_addr: u64,
+    kind: VmemNodeKind,
+) needs { port_guest_mem.GuestMemSys } {
+    if !vmem_is_node_owned_by(st, heap_addr, node_addr, kind) { return }
+    let _ = st.vmem_nodes.remove(node_addr)
+    if st.vmem_heap_nodes.remove(heap_addr) is .Some(set) {
+        let _ = set.remove(node_addr)
+        if set.len() > 0u64 {
+            st.vmem_heap_nodes.insert(heap_addr, move set)
+        }
+    }
+    heap_free(mut st, node_addr)
+}
+
+priv fn vmem_reclaim_heap_nodes(
+    mut st: Win32T3Gfx3State,
+    heap_addr: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(addrs) = st.vmem_heap_nodes.remove(heap_addr) else { return }
+    for addr in addrs.items_view() {
+        let _ = st.vmem_nodes.remove(addr)
+        heap_free(mut st, addr)
+    }
+}
+
+priv fn vmem_create_owned_heap(
+    mut st: Win32T3Gfx3State,
+    root_kind: VmemNodeKind,
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+    if st.vmem_owned_heaps.len() >= VMEM_MAX_OWNED_HEAPS
+        || st.vmem_heap_nodes.len() >= VMEM_MAX_TRACKED_HEAPS
+        || st.vmem_nodes.len() >= VMEM_MAX_OWNED_NODES
+    {
+        return .None
+    }
+    let heap_va = heap_alloc_zero(mut st, VMEMHEAP_SIZE)
+    if heap_va == 0u64 { return .None }
+    let root_va = heap_alloc_zero(mut st, vmem_kind_size(root_kind))
+    if root_va == 0u64 {
+        heap_free(mut st, heap_va)
+        return .None
+    }
+    vmem_reclaim_heap_nodes(mut st, heap_va)
+    let _ = st.vmem_owned_heaps.insert(heap_va)
+    vmem_insert_node(mut st, heap_va, root_kind, root_va)
+    .Some((heap_va, root_va))
+}
+
+priv fn valid_vheap(pvmh: u64, write: bool) -> bool needs { Win32T3Gfx3Host } {
+    pvmh != 0u64 && is_accessible(pvmh, VMEMHEAP_SIZE, write)
+}
+
+priv fn valid_vl(p: u64, write: bool) -> bool needs { Win32T3Gfx3Host } {
+    p != 0u64 && is_accessible(p, VMEML_SIZE, write)
+}
+
+priv fn valid_vr(p: u64, write: bool) -> bool needs { Win32T3Gfx3Host } {
+    p != 0u64 && is_accessible(p, VMEMR_SIZE, write)
+}
+
+priv fn vmem_linear_alloc(
+    mut st: Win32T3Gfx3State,
+    heap: u64,
+    width: u32,
+    height: u32,
+    start_align: u32,
+    pitch_align: u32,
+    out_pitch: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if width == 0u32 || height == 0u32 { return 0u64 }
+    let .Some(pitch) = align_up_u32(width, pitch_align) else { return 0u64 }
+    let .Some(bytes) = checked_mul32(pitch, height) else { return 0u64 }
+    if bytes == 0u32 { return 0u64 }
+    let alloc_head = raw_rd_u64(heap, OFF_VH_ALLOC_LIST)
+    if alloc_head != 0u64
+        && (!valid_vl(alloc_head, false) || !vmem_node_allowed(st, heap, alloc_head, .Linear))
+    {
+        return 0u64
+    }
+    let bytes_u64 = bytes.to_u64()
+    let sa = max_u32(start_align, 1u32).to_u64()
+    let prev = 0u64
+    let cur = raw_rd_u64(heap, OFF_VH_FREE_LIST)
+    let visited: Set<u64> = Set.new()
+    let steps = 0u64
+    while cur != 0u64 {
+        if steps >= VMEM_MAX_LIST_NODES
+            || !valid_vl(cur, true)
+            || !vmem_node_allowed(st, heap, cur, .Linear)
+            || !visited.insert(cur)
+        {
+            return 0u64
+        }
+        steps += 1u64
+        let node = vmem_rd_l(cur)
+        let .Some(node_end) = checked_add64(node.ptr, node.size.to_u64()) else { return 0u64 }
+        let .Some(aligned) = align_up_u64(node.ptr, sa) else {
+            prev = cur
+            cur = node.next
+            continue
+        }
+        let .Some(alloc_end) = checked_add64(aligned, bytes_u64) else {
+            prev = cur
+            cur = node.next
+            continue
+        }
+        if alloc_end <= node_end {
+            if cur == alloc_head { return 0u64 }
+            if node.next != 0u64
+                && (node.next == cur || !vmem_node_allowed(st, heap, node.next, .Linear))
+            {
+                return 0u64
+            }
+            let lead = aligned - node.ptr
+            let trail = node_end - alloc_end
+            let exact = lead == 0u64 && trail == 0u64
+            let split = lead > 0u64 && trail > 0u64
+            let reclaimed = if exact && vmem_is_node_owned_by(st, heap, cur, .Linear) { 1u64 } else { 0u64 }
+            let need_nodes = if split { 2u64 } else { 1u64 }
+            if !vmem_can_add_nodes(st, heap, need_nodes, reclaimed) { return 0u64 }
+            let alloc_va = heap_alloc_zero(mut st, VMEML_SIZE)
+            if alloc_va == 0u64 { return 0u64 }
+            let tail_va = 0u64
+            if split {
+                tail_va = heap_alloc_zero(mut st, VMEML_SIZE)
+                if tail_va == 0u64 {
+                    heap_free(mut st, alloc_va)
+                    return 0u64
+                }
+            }
+            if exact {
+                if prev == 0u64 {
+                    raw_wr_u64(heap, OFF_VH_FREE_LIST, node.next)
+                } else {
+                    let pnode = vmem_rd_l(prev)
+                    pnode.next = node.next
+                    vmem_wr_l(prev, pnode)
+                }
+                vmem_drop_owned_node(mut st, heap, cur, .Linear)
+            } else if lead == 0u64 {
+                vmem_wr_l(cur, VmemL { next: node.next, ptr: alloc_end, size: trail.to_u32(), discardable: node.discardable })
+            } else if trail == 0u64 {
+                vmem_wr_l(cur, VmemL { next: node.next, ptr: node.ptr, size: lead.to_u32(), discardable: node.discardable })
+            } else {
+                vmem_wr_l(tail_va, VmemL { next: node.next, ptr: alloc_end, size: trail.to_u32(), discardable: node.discardable })
+                vmem_insert_node(mut st, heap, .Linear, tail_va)
+                vmem_wr_l(cur, VmemL { next: tail_va, ptr: node.ptr, size: lead.to_u32(), discardable: node.discardable })
+            }
+            vmem_wr_l(alloc_va, VmemL { next: alloc_head, ptr: aligned, size: bytes, discardable: 0i32 })
+            vmem_insert_node(mut st, heap, .Linear, alloc_va)
+            raw_wr_u64(heap, OFF_VH_ALLOC_LIST, alloc_va)
+            if out_pitch != 0u64 && is_accessible(out_pitch, 4u64, true) {
+                raw_wr_i32(out_pitch, 0u64, pitch.cast_signed())
+            }
+            return aligned
+        }
+        prev = cur
+        cur = node.next
+    }
+    0u64
+}
+
+priv fn vmem_linear_free(
+    mut st: Win32T3Gfx3State,
+    heap: u64,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if ptr == 0u64 { return }
+    let prev = 0u64
+    let cur = raw_rd_u64(heap, OFF_VH_ALLOC_LIST)
+    let found = false
+    let alloc_prev = 0u64
+    let alloc_cur = 0u64
+    let freed = VmemL {}
+    let visited_alloc: Set<u64> = Set.new()
+    let steps = 0u64
+    while cur != 0u64 {
+        if steps >= VMEM_MAX_LIST_NODES
+            || !valid_vl(cur, true)
+            || !vmem_node_allowed(st, heap, cur, .Linear)
+            || !visited_alloc.insert(cur)
+        {
+            return
+        }
+        steps += 1u64
+        let node = vmem_rd_l(cur)
+        if node.ptr == ptr {
+            found = true
+            alloc_prev = prev
+            alloc_cur = cur
+            freed = node
+            break
+        }
+        prev = cur
+        cur = node.next
+    }
+    if !found { return }
+    if freed.next != 0u64
+        && (freed.next == alloc_cur || !vmem_node_allowed(st, heap, freed.next, .Linear))
+    {
+        return
+    }
+
+    let fprev = 0u64
+    let fcur = 0u64
+    let insert_found = false
+    let scan_prev = 0u64
+    let scan = raw_rd_u64(heap, OFF_VH_FREE_LIST)
+    let visited_free: Set<u64> = Set.new()
+    steps = 0u64
+    while scan != 0u64 {
+        if steps >= VMEM_MAX_LIST_NODES
+            || scan == alloc_cur
+            || !valid_vl(scan, true)
+            || !vmem_node_allowed(st, heap, scan, .Linear)
+            || !visited_free.insert(scan)
+        {
+            return
+        }
+        steps += 1u64
+        let fnode = vmem_rd_l(scan)
+        if !insert_found && fnode.ptr >= freed.ptr {
+            fprev = scan_prev
+            fcur = scan
+            insert_found = true
+        }
+        scan_prev = scan
+        scan = fnode.next
+    }
+    if !insert_found {
+        fprev = scan_prev
+        fcur = 0u64
+    }
+
+    let reuse_cur = vmem_is_node_owned_by(st, heap, alloc_cur, .Linear)
+    let staged_va = 0u64
+    if !reuse_cur {
+        if !vmem_can_add_nodes(st, heap, 1u64, 0u64) { return }
+        staged_va = heap_alloc_zero(mut st, VMEML_SIZE)
+        if staged_va == 0u64 { return }
+    }
+
+    if alloc_prev == 0u64 {
+        raw_wr_u64(heap, OFF_VH_ALLOC_LIST, freed.next)
+    } else {
+        let pnode = vmem_rd_l(alloc_prev)
+        pnode.next = freed.next
+        vmem_wr_l(alloc_prev, pnode)
+    }
+
+    let inserted = if staged_va != 0u64 {
+        vmem_wr_l(staged_va, VmemL { next: fcur, ptr: freed.ptr, size: freed.size, discardable: 0i32 })
+        vmem_insert_node(mut st, heap, .Linear, staged_va)
+        staged_va
+    } else {
+        vmem_wr_l(alloc_cur, VmemL { next: fcur, ptr: freed.ptr, size: freed.size, discardable: 0i32 })
+        alloc_cur
+    }
+
+    if fprev == 0u64 {
+        raw_wr_u64(heap, OFF_VH_FREE_LIST, inserted)
+    } else {
+        let pnode = vmem_rd_l(fprev)
+        pnode.next = inserted
+        vmem_wr_l(fprev, pnode)
+    }
+
+    let coalesced = 0u32
+    if fcur != 0u64 {
+        let inode = vmem_rd_l(inserted)
+        let nnode = vmem_rd_l(fcur)
+        if checked_add64(inode.ptr, inode.size.to_u64()) == .Some(nnode.ptr) {
+            if checked_add32(inode.size, nnode.size) is .Some(merged) {
+                inode.size = merged
+                inode.next = nnode.next
+                vmem_wr_l(inserted, inode)
+                vmem_drop_owned_node(mut st, heap, fcur, .Linear)
+                coalesced += 1u32
+            }
+        }
+    }
+    if fprev != 0u64 {
+        let pnode = vmem_rd_l(fprev)
+        let inode = vmem_rd_l(inserted)
+        if checked_add64(pnode.ptr, pnode.size.to_u64()) == .Some(inode.ptr) {
+            if checked_add32(pnode.size, inode.size) is .Some(merged) {
+                pnode.size = merged
+                pnode.next = inode.next
+                vmem_wr_l(fprev, pnode)
+                vmem_drop_owned_node(mut st, heap, inserted, .Linear)
+                coalesced += 1u32
+            }
+        }
+    }
+    if coalesced > 0u32 {
+        let count = wrap_add32(raw_rd_u32(heap, OFF_VH_COALESCE_COUNT), coalesced)
+        raw_wr_u32(heap, OFF_VH_COALESCE_COUNT, count)
+    }
+}
+
+priv fn make_sub_rect(node: VmemR, stride_u: u64, rx: u32, ry: u32, rcx: u32, rcy: u32) -> VmemR {
+    let off = wrap_add64(wrap_mul64((ry - node.y).to_u64(), stride_u), (rx - node.x).to_u64())
+    let rptr = wrap_add64(node.ptr, off)
+    VmemR {
+        next: 0u64
+        prev: 0u64
+        up: 0u64
+        down: 0u64
+        left: 0u64
+        right: 0u64
+        ptr: rptr
+        size: sat_mul_u32(rcx, rcy)
+        x: rx
+        y: ry
+        cx: rcx
+        cy: rcy
+        flags: node.flags
+        bits: rptr
+        discardable: node.discardable
+    }
+}
+
+priv fn vmem_rect_alloc(
+    mut st: Win32T3Gfx3State,
+    heap: u64,
+    width: u32,
+    height: u32,
+    x_align: u32,
+    y_align: u32,
+    out_pitch: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if width == 0u32 || height == 0u32 { return 0u64 }
+    let stride = raw_rd_u32(heap, OFF_VH_STRIDE)
+    if stride == 0u32 { return 0u64 }
+    let alloc_head = raw_rd_u64(heap, OFF_VH_ALLOC_LIST)
+    if alloc_head != 0u64
+        && (!valid_vr(alloc_head, true)
+            || !vmem_node_allowed(st, heap, alloc_head, .Rect)
+            || raw_rd_u32(alloc_head, OFF_VR_SIZE) == VMEM_RECT_SENTINEL_SIZE)
+    {
+        return 0u64
+    }
+    let xa = max_u32(x_align, 1u32)
+    let ya = max_u32(y_align, 1u32)
+    let cur = raw_rd_u64(heap, OFF_VH_FREE_LIST)
+    let prev = 0u64
+    let visited: Set<u64> = Set.new()
+    let steps = 0u64
+    while cur != 0u64 {
+        if steps >= VMEM_MAX_LIST_NODES
+            || !valid_vr(cur, true)
+            || !vmem_node_allowed(st, heap, cur, .Rect)
+            || !visited.insert(cur)
+        {
+            return 0u64
+        }
+        steps += 1u64
+        let node = vmem_rd_r(cur)
+        if node.size == VMEM_RECT_SENTINEL_SIZE { return 0u64 }
+        let .Some(node_x_end) = checked_add32(node.x, node.cx) else { prev = cur; cur = node.next; continue }
+        let .Some(node_y_end) = checked_add32(node.y, node.cy) else { prev = cur; cur = node.next; continue }
+        let .Some(ax) = align_up_u32(node.x, xa) else { prev = cur; cur = node.next; continue }
+        let .Some(ay) = align_up_u32(node.y, ya) else { prev = cur; cur = node.next; continue }
+        let dx = ax - node.x
+        let dy = ay - node.y
+        let .Some(need_x) = checked_add32(dx, width) else { prev = cur; cur = node.next; continue }
+        let .Some(need_y) = checked_add32(dy, height) else { prev = cur; cur = node.next; continue }
+        if need_x <= node.cx && need_y <= node.cy {
+            if cur == alloc_head { return 0u64 }
+            if node.next != 0u64
+                && (node.next == cur
+                    || !valid_vr(node.next, true)
+                    || !vmem_node_allowed(st, heap, node.next, .Rect)
+                    || raw_rd_u32(node.next, OFF_VR_SIZE) == VMEM_RECT_SENTINEL_SIZE)
+            {
+                return 0u64
+            }
+            let stride_u = stride.to_u64()
+            let rems: Vec<VmemR> = Vec.with_capacity(4u64)
+            if dy > 0u32 { rems.push(make_sub_rect(node, stride_u, node.x, node.y, node.cx, dy)) }
+            let bottom_y = ay + height
+            let bottom_h = node_y_end - bottom_y
+            if bottom_h > 0u32 { rems.push(make_sub_rect(node, stride_u, node.x, bottom_y, node.cx, bottom_h)) }
+            if dx > 0u32 { rems.push(make_sub_rect(node, stride_u, node.x, ay, dx, height)) }
+            let right_x = ax + width
+            let right_w = node_x_end - right_x
+            if right_w > 0u32 { rems.push(make_sub_rect(node, stride_u, right_x, ay, right_w, height)) }
+
+            let reclaimed = if vmem_is_node_owned_by(st, heap, cur, .Rect) { 1u64 } else { 0u64 }
+            let need_nodes = 1u64 + rems.len()
+            if !vmem_can_add_nodes(st, heap, need_nodes, reclaimed) { return 0u64 }
+            let alloc_va = heap_alloc_zero(mut st, VMEMR_SIZE)
+            if alloc_va == 0u64 { return 0u64 }
+            let rem_vas: Vec<u64> = Vec.with_capacity(rems.len())
+            let alloc_ok = for _ in 0u64..rems.len() {
+                let rv = heap_alloc_zero(mut st, VMEMR_SIZE)
+                if rv == 0u64 {
+                    break false
+                }
+                rem_vas.push(rv)
+            } else {
+                true
+            }
+            if !alloc_ok {
+                heap_free(mut st, alloc_va)
+                for rv in move rem_vas { heap_free(mut st, rv) }
+                return 0u64
+            }
+
+            if prev == 0u64 {
+                raw_wr_u64(heap, OFF_VH_FREE_LIST, node.next)
+            } else {
+                raw_wr_u64(prev, OFF_VR_NEXT, node.next)
+            }
+            if node.next != 0u64 {
+                raw_wr_u64(node.next, OFF_VR_PREV, prev)
+            }
+            vmem_drop_owned_node(mut st, heap, cur, .Rect)
+
+            let head = raw_rd_u64(heap, OFF_VH_FREE_LIST)
+            for i in 0u64..rems.len() {
+                let r = rems[i]
+                let rv = rem_vas[i]
+                r.next = head
+                r.prev = 0u64
+                vmem_wr_r(rv, r)
+                vmem_insert_node(mut st, heap, .Rect, rv)
+                if head != 0u64 { raw_wr_u64(head, OFF_VR_PREV, rv) }
+                raw_wr_u64(heap, OFF_VH_FREE_LIST, rv)
+                head = rv
+            }
+
+            let allocated = make_sub_rect(node, stride_u, ax, ay, width, height)
+            allocated.next = alloc_head
+            allocated.prev = 0u64
+            let result_ptr = allocated.ptr
+            vmem_wr_r(alloc_va, allocated)
+            vmem_insert_node(mut st, heap, .Rect, alloc_va)
+            if alloc_head != 0u64 { raw_wr_u64(alloc_head, OFF_VR_PREV, alloc_va) }
+            raw_wr_u64(heap, OFF_VH_ALLOC_LIST, alloc_va)
+            if out_pitch != 0u64 && is_accessible(out_pitch, 4u64, true) {
+                raw_wr_i32(out_pitch, 0u64, stride.cast_signed())
+            }
+            return result_ptr
+        }
+        prev = cur
+        cur = node.next
+    }
+    0u64
+}
+
+priv fn vmem_rect_free(
+    mut st: Win32T3Gfx3State,
+    heap: u64,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if ptr == 0u64 { return }
+    let prev = 0u64
+    let cur = raw_rd_u64(heap, OFF_VH_ALLOC_LIST)
+    let found = false
+    let alloc_prev = 0u64
+    let alloc_cur = 0u64
+    let freed = VmemR {}
+    let visited_alloc: Set<u64> = Set.new()
+    let steps = 0u64
+    while cur != 0u64 {
+        if steps >= VMEM_MAX_LIST_NODES
+            || !valid_vr(cur, true)
+            || !vmem_node_allowed(st, heap, cur, .Rect)
+            || !visited_alloc.insert(cur)
+        {
+            return
+        }
+        steps += 1u64
+        let node = vmem_rd_r(cur)
+        if node.size == VMEM_RECT_SENTINEL_SIZE { return }
+        if node.ptr == ptr {
+            found = true
+            alloc_prev = prev
+            alloc_cur = cur
+            freed = node
+            break
+        }
+        prev = cur
+        cur = node.next
+    }
+    if !found { return }
+    if freed.next != 0u64
+        && (freed.next == alloc_cur
+            || !valid_vr(freed.next, true)
+            || !vmem_node_allowed(st, heap, freed.next, .Rect)
+            || raw_rd_u32(freed.next, OFF_VR_SIZE) == VMEM_RECT_SENTINEL_SIZE)
+    {
+        return
+    }
+
+    let scan = raw_rd_u64(heap, OFF_VH_FREE_LIST)
+    let visited_free: Set<u64> = Set.new()
+    steps = 0u64
+    while scan != 0u64 {
+        if steps >= VMEM_MAX_LIST_NODES
+            || scan == alloc_cur
+            || !valid_vr(scan, true)
+            || !vmem_node_allowed(st, heap, scan, .Rect)
+            || !visited_free.insert(scan)
+        {
+            return
+        }
+        steps += 1u64
+        let fnode = vmem_rd_r(scan)
+        if fnode.size == VMEM_RECT_SENTINEL_SIZE { return }
+        scan = fnode.next
+    }
+
+    let reuse_cur = vmem_is_node_owned_by(st, heap, alloc_cur, .Rect)
+    let staged_va = 0u64
+    if !reuse_cur {
+        if !vmem_can_add_nodes(st, heap, 1u64, 0u64) { return }
+        staged_va = heap_alloc_zero(mut st, VMEMR_SIZE)
+        if staged_va == 0u64 { return }
+    }
+
+    if alloc_prev == 0u64 {
+        raw_wr_u64(heap, OFF_VH_ALLOC_LIST, freed.next)
+    } else {
+        raw_wr_u64(alloc_prev, OFF_VR_NEXT, freed.next)
+    }
+    if freed.next != 0u64 {
+        raw_wr_u64(freed.next, OFF_VR_PREV, alloc_prev)
+    }
+
+    let max_merges = visited_free.len()
+    let coalesced = 0u32
+    for _ in 0u64..max_merges {
+        let merged = false
+        let fprev = 0u64
+        let fcur = raw_rd_u64(heap, OFF_VH_FREE_LIST)
+        while fcur != 0u64 {
+            let fnode = vmem_rd_r(fcur)
+            let horiz = freed.y == fnode.y
+                && freed.cy == fnode.cy
+                && (checked_add32(freed.x, freed.cx) == .Some(fnode.x)
+                    || checked_add32(fnode.x, fnode.cx) == .Some(freed.x))
+                && checked_add32(freed.cx, fnode.cx).is_some()
+            let vert = freed.x == fnode.x
+                && freed.cx == fnode.cx
+                && (checked_add32(freed.y, freed.cy) == .Some(fnode.y)
+                    || checked_add32(fnode.y, fnode.cy) == .Some(freed.y))
+                && checked_add32(freed.cy, fnode.cy).is_some()
+            if horiz || vert {
+                if fprev == 0u64 {
+                    raw_wr_u64(heap, OFF_VH_FREE_LIST, fnode.next)
+                } else {
+                    raw_wr_u64(fprev, OFF_VR_NEXT, fnode.next)
+                }
+                if fnode.next != 0u64 {
+                    raw_wr_u64(fnode.next, OFF_VR_PREV, fprev)
+                }
+                vmem_drop_owned_node(mut st, heap, fcur, .Rect)
+                if horiz {
+                    if fnode.x < freed.x {
+                        freed.x = fnode.x
+                        freed.ptr = fnode.ptr
+                        freed.bits = fnode.bits
+                    }
+                    freed.cx += fnode.cx
+                } else {
+                    if fnode.y < freed.y {
+                        freed.y = fnode.y
+                        freed.ptr = fnode.ptr
+                        freed.bits = fnode.bits
+                    }
+                    freed.cy += fnode.cy
+                }
+                freed.size = sat_mul_u32(freed.cx, freed.cy)
+                coalesced += 1u32
+                merged = true
+                break
+            }
+            fprev = fcur
+            fcur = fnode.next
+        }
+        if !merged { break }
+    }
+
+    let head = raw_rd_u64(heap, OFF_VH_FREE_LIST)
+    freed.next = head
+    freed.prev = 0u64
+    freed.discardable = 0i32
+    let raw = if staged_va != 0u64 {
+        vmem_wr_r(staged_va, freed)
+        vmem_insert_node(mut st, heap, .Rect, staged_va)
+        staged_va
+    } else {
+        vmem_wr_r(alloc_cur, freed)
+        alloc_cur
+    }
+    if head != 0u64 { raw_wr_u64(head, OFF_VR_PREV, raw) }
+    raw_wr_u64(heap, OFF_VH_FREE_LIST, raw)
+    if coalesced > 0u32 {
+        let count = wrap_add32(raw_rd_u32(heap, OFF_VH_COALESCE_COUNT), coalesced)
+        raw_wr_u32(heap, OFF_VH_COALESCE_COUNT, count)
+    }
+}
+
+/// `FLATPTR WINAPI VidMemAlloc(LPVMEMHEAP pvmh, DWORD width, DWORD height)`.
+pub fn vid_mem_alloc(
+    mut st: Win32T3Gfx3State,
+    pvmh: u64,
+    width: u32,
+    height: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !valid_vheap(pvmh, true) || !vmem_heap_addr_allowed(st, pvmh) { return 0u64 }
+    let flags = raw_rd_u32(pvmh, OFF_VH_FLAGS)
+    let is_lin = (flags & VMEMHEAP_LINEAR) != 0u32
+    let is_rect = (flags & VMEMHEAP_RECTANGULAR) != 0u32
+    if is_lin == is_rect { return 0u64 }
+    if is_lin {
+        vmem_linear_alloc(mut st, pvmh, width, height, 1u32, 1u32, 0u64)
+    } else {
+        vmem_rect_alloc(mut st, pvmh, width, height, 1u32, 1u32, 0u64)
+    }
+}
+
+/// `FLATPTR WINAPI HeapVidMemAllocAligned(LPVIDMEM, DWORD, DWORD, LPSURFACEALIGNMENT, LPLONG)`.
+pub fn heap_vid_mem_alloc_aligned(
+    mut st: Win32T3Gfx3State,
+    lp_vid_mem: u64,
+    width: u32,
+    height: u32,
+    lp_alignment: u64,
+    lp_new_pitch: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if lp_vid_mem == 0u64 || !is_accessible(lp_vid_mem, VIDMEM_SIZE, false) { return 0u64 }
+    let vm_flags = raw_rd_u32(lp_vid_mem, OFF_VM_FLAGS)
+    let lp_heap = raw_rd_u64(lp_vid_mem, OFF_VM_LP_HEAP)
+    if (vm_flags & VIDMEM_ISDISABLED) != 0u32
+        || !valid_vheap(lp_heap, true)
+        || !vmem_heap_addr_allowed(st, lp_heap)
+    {
+        return 0u64
+    }
+    let first_align = 0u32
+    let second_align = 0u32
+    if lp_alignment != 0u64 {
+        if !is_accessible(lp_alignment, SURFACE_ALIGN_SIZE, false) { return 0u64 }
+        first_align = raw_rd_u32(lp_alignment, 0u64)
+        second_align = raw_rd_u32(lp_alignment, 4u64)
+    }
+    let flags = raw_rd_u32(lp_heap, OFF_VH_FLAGS)
+    let is_lin = (flags & VMEMHEAP_LINEAR) != 0u32
+    let is_rect = (flags & VMEMHEAP_RECTANGULAR) != 0u32
+    if is_lin == is_rect { return 0u64 }
+    if is_lin {
+        vmem_linear_alloc(mut st, lp_heap, width, height, first_align, second_align, lp_new_pitch)
+    } else {
+        vmem_rect_alloc(mut st, lp_heap, width, height, first_align, second_align, lp_new_pitch)
+    }
+}
+
+/// `void WINAPI VidMemFree(LPVMEMHEAP pvmh, FLATPTR ptr)`.
+pub fn vid_mem_free(
+    mut st: Win32T3Gfx3State,
+    pvmh: u64,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !valid_vheap(pvmh, true) || ptr == 0u64 || !vmem_heap_addr_allowed(st, pvmh) { return }
+    let flags = raw_rd_u32(pvmh, OFF_VH_FLAGS)
+    let is_lin = (flags & VMEMHEAP_LINEAR) != 0u32
+    let is_rect = (flags & VMEMHEAP_RECTANGULAR) != 0u32
+    if is_lin == is_rect { return }
+    if is_lin {
+        vmem_linear_free(mut st, pvmh, ptr)
+    } else {
+        vmem_rect_free(mut st, pvmh, ptr)
+    }
+}
+
+priv fn resolve_ddhal_heap(lp_dd: u64, heap_index: i32) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if lp_dd == 0u64 || heap_index < 0i32 || !is_accessible(lp_dd, DDRAWI_GBL_SIZE, false) { return 0u64 }
+    let num_heaps = raw_rd_u32(lp_dd, OFF_DD_GBL_NUM_HEAPS)
+    let idx = heap_index.cast_unsigned()
+    if idx >= num_heaps { return 0u64 }
+    let pvm_list = raw_rd_u64(lp_dd, OFF_DD_GBL_PVM_LIST)
+    let .Some(total_bytes) = checked_mul64(idx.to_u64() + 1u64, VIDMEM_SIZE) else { return 0u64 }
+    if pvm_list == 0u64 || !is_accessible(pvm_list, total_bytes, false) { return 0u64 }
+    let entry = pvm_list + idx.to_u64() * VIDMEM_SIZE
+    let vm_flags = raw_rd_u32(entry, OFF_VM_FLAGS)
+    let lp_heap = raw_rd_u64(entry, OFF_VM_LP_HEAP)
+    if (vm_flags & VIDMEM_ISDISABLED) != 0u32 || lp_heap == 0u64 { return 0u64 }
+    lp_heap
+}
+
+/// `FLATPTR WINAPI DDHAL32_VidMemAlloc(LPDDRAWI_DIRECTDRAW_GBL lpDD, int heap, DWORD w, DWORD h)`.
+pub fn ddhal32_vid_mem_alloc(
+    mut st: Win32T3Gfx3State,
+    lp_dd: u64,
+    heap: i32,
+    width: u32,
+    height: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let pvmh = resolve_ddhal_heap(lp_dd, heap)
+    if pvmh == 0u64 { return 0u64 }
+    vid_mem_alloc(mut st, pvmh, width, height)
+}
+
+/// `void WINAPI DDHAL32_VidMemFree(LPDDRAWI_DIRECTDRAW_GBL lpDD, int heap, FLATPTR fpMem)`.
+pub fn ddhal32_vid_mem_free(
+    mut st: Win32T3Gfx3State,
+    lp_dd: u64,
+    heap: i32,
+    fp_mem: u64,
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let pvmh = resolve_ddhal_heap(lp_dd, heap)
+    if pvmh == 0u64 { return }
+    vid_mem_free(mut st, pvmh, fp_mem)
+}

@@ -1,0 +1,968 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv and crates/win32-rt/src/misc/{ddraw,dwmapi}.rs
+// and submodules (adapted from Wine 11.23/12.0-rc2 dlls/ddraw/*, dlls/dwmapi/*,
+// and include/{ddrawi,dwmapi}.h).
+// Copyright 1997-1999 Marcus Meissner, 2006 Stefan Doesinger, 2007 Andras Kovacs,
+// 2020 Zhiyi Zhang for CodeWeavers, and the Wine project authors.
+
+/// Shared test helpers, `MockGfx3Host` (backed by
+/// `std.sync.Shared<std.sync.Mutex<MockGfx3State>>`), and `ddraw.dll` unit tests
+/// for `win32_t3_gfx_3` (slot `0x90`).
+namespace win32_t3_gfx_3
+
+priv const TBUF_LEN: u64 = 131_072u64
+priv const MOCK_CB_LOCK_OK: u64 = 0x0000_0001_9000_1000u64
+priv const MOCK_CB_LOCK_RETRY: u64 = 0x0000_0001_9000_1010u64
+priv const MOCK_CB_LOCK_BADBAD: u64 = 0x0000_0001_9000_1020u64
+priv const MOCK_CB_LOCK_FAIL: u64 = 0x0000_0001_9000_1030u64
+priv const MOCK_CB_UNLOCK_OK: u64 = 0x0000_0001_9000_1040u64
+priv const MOCK_CB_DSOUND_1: u64 = 0x0000_0001_9000_2000u64
+priv const MOCK_CB_DSOUND_2: u64 = 0x0000_0001_9000_2010u64
+priv const MOCK_ORIG_WNDPROC: u64 = 0x0000_0001_9000_2020u64
+priv const MOCK_SURF_BITS: u64 = 0x0000_0002_1000_0000u64
+priv const MOCK_HMON_1: u64 = 0x0000_0000_0001_0001u64
+priv const MOCK_HMON_2: u64 = 0x0000_0000_0001_0002u64
+priv const MOCK_DCOMP_DEV: u64 = 0x0000_0002_2000_0000u64
+priv const MOCK_RT_SURF_1: u64 = 0x0000_0002_3000_0010u64
+priv const MOCK_RT_SURF_2: u64 = 0x0000_0002_3000_0020u64
+priv const MOCK_RT_FORGED: u64 = 0x0000_0002_3000_0030u64
+
+priv fn t_alloc() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let va = (try port_guest_mem.vm_alloc(0u64, TBUF_LEN, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    assert va != 0u64
+    port_guest_mem.GuestMemSys.zero(va, TBUF_LEN)
+    va
+}
+
+priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
+}
+
+priv fn t_a0() -> Win64Args { Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a1(x0: u64) -> Win64Args { Win64Args.from_regs(x0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a2(x0: u64, x1: u64) -> Win64Args { Win64Args.from_regs(x0, x1, 0u64, 0u64, 0u64) }
+priv fn t_a3(x0: u64, x1: u64, x2: u64) -> Win64Args { Win64Args.from_regs(x0, x1, x2, 0u64, 0u64) }
+priv fn t_a4(x0: u64, x1: u64, x2: u64, x3: u64) -> Win64Args { Win64Args.from_regs(x0, x1, x2, x3, 0u64) }
+
+priv fn t_astk(
+    x0: u64, x1: u64, x2: u64, x3: u64, stk: u64, extra: [u64],
+) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..extra.len() {
+        port_guest_mem.GuestMemSys.wr_u64(stk + i * 8u64, extra[i])
+    }
+    Win64Args.from_regs(x0, x1, x2, x3, stk)
+}
+
+priv fn t_hr(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+priv fn t_call(
+    mut st: Win32T3Gfx3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let id = export_id_by_name(dll, name) ?? 9999u32
+    assert id.to_u64() < EXPORT_COUNT
+    dispatch_by_id_with_host(mut st, id, a) ?? std.u64.MAX
+}
+
+priv fn t_ord(
+    mut st: Win32T3Gfx3State,
+    ord: u16,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    dispatch_by_ordinal_with_host(mut st, DWMAPI_DLL, ord, a) ?? std.u64.MAX
+}
+
+priv fn t_wr_u8(va: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u8(va, v)
+}
+
+priv fn t_wr_u32(va: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, v)
+}
+
+priv fn t_wr_i32(va: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, v.cast_unsigned())
+}
+
+priv fn t_wr_u64(va: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va, v)
+}
+
+priv fn t_wr_i64(va: u64, v: i64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va, v.cast_unsigned())
+}
+
+priv fn t_wr_rect(va: u64, l: i32, t: i32, r: i32, b: i32) needs { port_guest_mem.GuestMemSys } {
+    t_wr_i32(va, l)
+    t_wr_i32(va + 4u64, t)
+    t_wr_i32(va + 8u64, r)
+    t_wr_i32(va + 12u64, b)
+}
+
+priv fn t_wr_guid(va: u64, g: Guid16) needs { port_guest_mem.GuestMemSys } {
+    t_wr_u64(va, g.lo)
+    t_wr_u64(va + 8u64, g.hi)
+}
+
+priv fn t_rd_u8(va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u8(va)
+}
+
+priv fn t_rd_u16(va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u16(va)
+}
+
+priv fn t_rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va)
+}
+
+priv fn t_rd_i32(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+}
+
+priv fn t_rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(va)
+}
+
+priv fn t_rd_i64(va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(va).cast_signed()
+}
+
+priv fn t_rd_guid(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys } {
+    Guid16 { lo: t_rd_u64(va), hi: t_rd_u64(va + 8u64) }
+}
+
+priv fn t_pack_pt(x: i32, y: i32) -> u64 {
+    (x.cast_unsigned().to_u64() & 0xFFFF_FFFFu64) | ((y.cast_unsigned().to_u64() & 0xFFFF_FFFFu64) << 32u64)
+}
+
+priv fn t_pack_lparam(x: i32, y: i32) -> u64 {
+    (x.cast_unsigned().to_u64() & 0xFFFFu64) | ((y.cast_unsigned().to_u64() & 0xFFFFu64) << 16u64)
+}
+
+priv fn t_make_win(hwnd: u64, w: i32, h: i32) -> WindowInfo {
+    WindowInfo {
+        hwnd
+        generation: 1u64
+        tid: 100u32
+        style: WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        exstyle: 0u32
+        rect: Rect.new(0i32, 0i32, w, h)
+        client: Rect.new(8i32, 32i32, w - 8i32, h - 8i32)
+        visible: true
+        enabled: true
+        window_band: 2u32
+    }
+}
+
+priv fn t_make_bgra(w: u32, h: u32, b: u8, g: u8, r: u8, a: u8) -> BitmapBgra {
+    let n = w.to_u64() * h.to_u64()
+    let bytes = std.bytes.Bytes.with_capacity(n * 4u64)
+    for _ in 0u64..n {
+        bytes.push_byte(b)
+        bytes.push_byte(g)
+        bytes.push_byte(r)
+        bytes.push_byte(a)
+    }
+    BitmapBgra { width: w, height: h, bpp: 32u16, bytes: std.bytes.Bytes.into_vec(move bytes) }
+}
+
+priv struct MockGfx3State {
+    tid: u32 = 100u32
+    pid: u32 = 500u32
+    session_id: u32 = 2u32
+    now_100ns: u64 = 100_000_000u64 // 10 s
+    refresh_num: u32 = 60u32
+    refresh_den: u32 = 1u32
+    adapter_luid: u64 = 0x0000_0000_0001_ABCDu64
+    composited: bool = true
+    dark_mode: bool = false
+    mmcss_ok: bool = true
+    mmcss_acquires: u32 = 0u32
+    mmcss_releases: u32 = 0u32
+    transport: HostTransportResult = .Unavailable
+    default_desktop: bool = true
+    shell_hwnd: u64 = 0u64
+    vscreen: Rect = Rect.new(0i32, 0i32, 1920i32, 1080i32)
+
+    // Process heap pool (slice inside caller-owned vm_alloc buffer)
+    heap_cursor: u64 = 0u64
+    heap_end: u64 = 0u64
+    heap_live: Set<u64> = Set.new()
+    closed_handles: Vec<u64> = Vec.new()
+    inaccessible_va: u64 = 0u64
+
+    // Registry & uxtheme
+    reg_dwords: Map<str, u32> = Map.new()
+    anim_durations: Map<i32, u32> = Map.new()
+
+    // Guest callbacks & DDraw runtime surfaces
+    lock_retry_left: u32 = 0u32
+    dsound_calls: Vec<(u64, u64, u32, u64, i64)> = Vec.new()
+    prev_wndproc_calls: Vec<(u64, u64, u32, u64, i64)> = Vec.new()
+    rt_surfaces: Map<u64, u64> = Map.new()
+    rt_forged: Set<u64> = Set.new()
+    rt_descs: Map<u64, DdrawSurfaceDesc> = Map.new()
+    rt_pixels: Map<u64, DdrawSurfacePixels> = Map.new()
+    rt_attached: Map<u64, Vec<u64>> = Map.new()
+    rt_bumps: u32 = 0u32
+    rt_pins_released: u32 = 0u32
+    rt_reallocs: Vec<(u64, u64, u32)> = Vec.new()
+
+    // Windows, messages, monitors, pointers
+    windows: Map<u64, WindowInfo> = Map.new()
+    wndprocs: Map<u64, u64> = Map.new()
+    wnd_pids: Map<u64, u32> = Map.new()
+    posted_a: Vec<(u64, u32, u64, i64)> = Vec.new()
+    posted_w: Vec<(u64, u32, u64, i64)> = Vec.new()
+    invalid_rects: Vec<(u64, Rect)> = Vec.new()
+    invalid_frames: Vec<u64> = Vec.new()
+    killed_timers: Vec<(u64, u64)> = Vec.new()
+    mon_dpi: Map<u64, u32> = Map.new()
+    mon_bounds: Map<u64, Rect> = Map.new()
+    pointers: Map<u32, PointerInfo> = Map.new()
+    hidden_contacts: Set<u32> = Set.new()
+    pen_barrels: Set<u32> = Set.new()
+    win32u_transitions: Vec<(u64, u32)> = Vec.new()
+    active_leases: Set<u64> = Set.new()
+    released_leases: Vec<u64> = Vec.new()
+
+    // DComp
+    next_visual_id: u64 = 10u64
+    live_visuals: Set<u64> = Set.new()
+    visual_placements: Map<u64, SharedPlacement> = Map.new()
+    next_trigger_id: u64 = 50u64
+    trigger_times: Map<u64, (bool, i64)> = Map.new()
+    released_triggers: Vec<u64> = Vec.new()
+
+    // GDI & DWM attrs
+    bitmaps: Map<u64, BitmapBgra> = Map.new()
+    dib_meta: Map<u64, DibSectionMeta> = Map.new()
+    regions: Map<u64, Vec<Rect>> = Map.new()
+    dc_bitmap: Map<u64, u64> = Map.new()
+    drawn_count: u32 = 0u32
+    dwm_attrs: Map<str, u32> = Map.new()
+    color_notifs: Vec<(u32, bool)> = Vec.new()
+    cloak_notifs: Vec<(u64, bool)> = Vec.new()
+}
+
+priv fn t_attr_key(hwnd: u64, attr: u32) -> str { "${hwnd}:${attr}" }
+priv fn t_reg_key(root: u64, sub: str, val: str) -> str { "${root}|${sub}|${val}" }
+
+priv layer MockGfx3Host(
+    move ms: std.sync.Shared<std.sync.Mutex<MockGfx3State>>,
+): Win32T3Gfx3Host needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if !is_valid_guest_span(addr, len) { return false }
+        std.sync.Shared.with_mutex(ms) { s => s.inaccessible_va == 0u64 || addr != s.inaccessible_va }
+    }
+    fn guest_heap_size(_addr: u64) -> Option<u64> { .None }
+    fn allocation_generation(_addr: u64) -> Option<u64> { .None }
+    fn write_guest_io_generation(addr: u64, data: [u8], _expected_gen: Option<u64>) -> bool {
+        port_guest_mem.GuestMemSys.write_from(addr, data, data.len())
+        true
+    }
+    fn local_alloc_zero(bytes: u64) -> u64 {
+        let ptr = std.sync.Shared.with_mutex(ms) { mut s =>
+            let sz = align_up_u64(max_u64(bytes, 16u64), 16u64) ?? 0u64
+            if s.heap_cursor == 0u64 || sz == 0u64 || s.heap_cursor + sz > s.heap_end {
+                0u64
+            } else {
+                let p = s.heap_cursor
+                s.heap_cursor += sz
+                let _ = s.heap_live.insert(p)
+                p
+            }
+        }
+        if ptr != 0u64 {
+            port_guest_mem.GuestMemSys.zero(ptr, bytes)
+        }
+        ptr
+    }
+    fn process_heap_alloc_zero(bytes: u64) -> u64 {
+        let ptr = std.sync.Shared.with_mutex(ms) { mut s =>
+            let sz = align_up_u64(max_u64(bytes, 16u64), 16u64) ?? 0u64
+            if s.heap_cursor == 0u64 || sz == 0u64 || s.heap_cursor + sz > s.heap_end {
+                0u64
+            } else {
+                let p = s.heap_cursor
+                s.heap_cursor += sz
+                let _ = s.heap_live.insert(p)
+                p
+            }
+        }
+        if ptr != 0u64 {
+            port_guest_mem.GuestMemSys.zero(ptr, bytes)
+        }
+        ptr
+    }
+    fn process_heap_free(ptr: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.heap_live.remove(ptr) }
+    }
+    fn close_kernel_handle(handle: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.closed_handles.push(handle) }
+    }
+
+    fn current_thread_id() -> Option<u32> { .Some(std.sync.Shared.with_mutex(ms) { s => s.tid }) }
+    fn current_process_id() -> Option<u32> { .Some(std.sync.Shared.with_mutex(ms) { s => s.pid }) }
+    fn peb_session_id() -> Option<u32> { .Some(std.sync.Shared.with_mutex(ms) { s => s.session_id }) }
+    fn interrupt_time_100ns() -> u64 { std.sync.Shared.with_mutex(ms) { s => s.now_100ns } }
+    fn primary_refresh_rational() -> (u32, u32) {
+        std.sync.Shared.with_mutex(ms) { s => (s.refresh_num, s.refresh_den) }
+    }
+    fn adapter_luid() -> u64 { std.sync.Shared.with_mutex(ms) { s => s.adapter_luid } }
+
+    fn has_guest_dispatcher() -> bool { true }
+    fn valid_callback(addr: u64) -> bool {
+        addr == MOCK_CB_LOCK_OK || addr == MOCK_CB_LOCK_RETRY || addr == MOCK_CB_LOCK_BADBAD
+            || addr == MOCK_CB_LOCK_FAIL || addr == MOCK_CB_UNLOCK_OK
+            || addr == MOCK_CB_DSOUND_1 || addr == MOCK_CB_DSOUND_2 || addr == MOCK_ORIG_WNDPROC
+    }
+    fn is_validated_guest_wndproc_target(addr: u64) -> bool {
+        addr == MOCK_CB_DSOUND_1 || addr == MOCK_CB_DSOUND_2 || addr == MOCK_ORIG_WNDPROC
+    }
+    fn is_typed_wndproc(_addr: u64) -> bool { false }
+    fn call_guest8(
+        entry: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> {
+        if entry == MOCK_CB_LOCK_OK {
+            raw_wr_u64(a0, OFF_LOCKDATA_SURF_DATA, MOCK_SURF_BITS)
+            raw_wr_i32(a0, OFF_LOCKDATA_DDRVAL, DD_OK)
+            return .Some(DDHAL_DRIVER_HANDLED.to_u64())
+        }
+        if entry == MOCK_CB_LOCK_RETRY {
+            let busy = std.sync.Shared.with_mutex(ms) { mut s =>
+                if s.lock_retry_left > 0u32 {
+                    s.lock_retry_left -= 1u32
+                    true
+                } else {
+                    false
+                }
+            }
+            if busy {
+                raw_wr_i32(a0, OFF_LOCKDATA_DDRVAL, DDERR_WASSTILLDRAWING)
+            } else {
+                raw_wr_u64(a0, OFF_LOCKDATA_SURF_DATA, MOCK_SURF_BITS)
+                raw_wr_i32(a0, OFF_LOCKDATA_DDRVAL, DD_OK)
+            }
+            return .Some(DDHAL_DRIVER_HANDLED.to_u64())
+        }
+        if entry == MOCK_CB_LOCK_BADBAD {
+            raw_wr_u64(a0, OFF_LOCKDATA_SURF_DATA, BADBAD_LOCK_BITS_SENTINEL)
+            raw_wr_i32(a0, OFF_LOCKDATA_DDRVAL, DD_OK)
+            return .Some(DDHAL_DRIVER_HANDLED.to_u64())
+        }
+        if entry == MOCK_CB_LOCK_FAIL {
+            raw_wr_i32(a0, OFF_LOCKDATA_DDRVAL, DDERR_SURFACELOST)
+            return .Some(DDHAL_DRIVER_HANDLED.to_u64())
+        }
+        if entry == MOCK_CB_UNLOCK_OK {
+            raw_wr_i32(a0, OFF_UNLOCKDATA_DDRVAL, DD_OK)
+            return .Some(DDHAL_DRIVER_HANDLED.to_u64())
+        }
+        if entry == MOCK_CB_DSOUND_1 || entry == MOCK_CB_DSOUND_2 {
+            std.sync.Shared.with_mutex(ms) { mut s =>
+                s.dsound_calls.push((entry, a0, low_u32(a1), a2, a3.cast_signed()))
+            }
+            return .Some(0u64)
+        }
+        .None
+    }
+
+    fn ddraw_lookup_live_surface(ptr: u64) -> DdrawLiveSurface {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.rt_surfaces.lookup(ptr) is .Some(id) {
+                .Live(id)
+            } else if s.rt_forged.contains(ptr) {
+                .ForgedOrRetired
+            } else {
+                .NotRuntime
+            }
+        }
+    }
+    fn ddraw_release_surface_pin(_surface_id: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.rt_pins_released += 1u32 }
+    }
+    fn ddraw_surface_attached(surface_id: u64) -> Vec<u64> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let out: Vec<u64> = Vec.new()
+            if s.rt_attached.get_view(surface_id) is .Some(v) {
+                for x in v.view_of() { out.push(x) }
+            }
+            move out
+        }
+    }
+    fn ddraw_surface_desc(surface_id: u64) -> Option<DdrawSurfaceDesc> {
+        std.sync.Shared.with_mutex(ms) { s => s.rt_descs.lookup(surface_id) }
+    }
+    fn ddraw_surface_pixels(surface_id: u64) -> Option<DdrawSurfacePixels> {
+        std.sync.Shared.with_mutex(ms) { s => s.rt_pixels.lookup(surface_id) }
+    }
+    fn ddraw_surface_bump_uniqueness(_surface_id: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.rt_bumps += 1u32 }
+    }
+    fn ddraw_surface_realloc(
+        surface_id: u64, total_bytes: u64, alloc_type: u32, _pitch_or_size: i32, _height: u32,
+    ) -> DdrawReallocResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.rt_reallocs.push((surface_id, total_bytes, alloc_type))
+        }
+        .Ok
+    }
+
+    fn reg_query_dword(root: u64, subkey: str, value_name: str) -> Option<u32> {
+        let k = t_reg_key(root, subkey, value_name)
+        std.sync.Shared.with_mutex(ms) { s => s.reg_dwords.lookup(k) }
+    }
+    fn wts_query_transport() -> HostTransportResult {
+        std.sync.Shared.with_mutex(ms) { s => s.transport }
+    }
+    fn apps_use_dark_mode() -> bool { std.sync.Shared.with_mutex(ms) { s => s.dark_mode } }
+    fn uxtheme_animation_duration(storyboard_id: i32, _duration_id: i32) -> Option<u32> {
+        std.sync.Shared.with_mutex(ms) { s => s.anim_durations.lookup(storyboard_id) }
+    }
+    fn mmcss_acquire_override() -> Option<u64> {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            if !s.mmcss_ok { return .None }
+            s.mmcss_acquires += 1u32
+            .Some(0x700u64 + s.mmcss_acquires.to_u64())
+        }
+    }
+    fn mmcss_release_override(_handle: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.mmcss_releases += 1u32 }
+    }
+
+    fn dcomp_create_shared_visual(device_va: u64, _thumb_handle: u64) -> HostSharedVisualResult {
+        if device_va != MOCK_DCOMP_DEV { return .Err(E_INVALIDARG) }
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let id = s.next_visual_id
+            s.next_visual_id += 1u64
+            let _ = s.live_visuals.insert(id)
+            .Ok { visual_com_va: 0x0000_0002_4000_0000u64 + id * 16u64, visual_id: id }
+        }
+    }
+    fn dcomp_shared_visual_live(visual_id: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => s.live_visuals.contains(visual_id) }
+    }
+    fn dcomp_shared_visual_placement(visual_id: u64, _thumb_handle: u64) -> Option<SharedPlacement> {
+        std.sync.Shared.with_mutex(ms) { s => s.visual_placements.lookup(visual_id) }
+    }
+    fn dcomp_release_shared_visual(visual_id: u64, _visual_com_va: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => let _ = s.live_visuals.remove(visual_id) }
+    }
+    fn dcomp_clock_trigger_create(has_time: bool, time_qpc: i64) -> HostTriggerResult {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let id = s.next_trigger_id
+            s.next_trigger_id += 1u64
+            s.trigger_times.insert(id, (has_time, time_qpc))
+            .Ok(id)
+        }
+    }
+    fn dcomp_clock_trigger_set_time(trigger_id: u64, has_time: bool, time_qpc: i64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.trigger_times.insert(trigger_id, (has_time, time_qpc)) }
+    }
+    fn dcomp_clock_trigger_export_handle(trigger_id: u64) -> Option<u64> {
+        .Some(0x0000_8000u64 + trigger_id)
+    }
+    fn dcomp_clock_trigger_release(trigger_id: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.released_triggers.push(trigger_id) }
+    }
+
+    fn win32u_is_contact_hidden(pointer_id: u32) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => s.hidden_contacts.contains(pointer_id) }
+    }
+    fn win32u_transform_point(pt: Point, _src_ctx: i64, _dst_ctx: i64, _hmon: u64) -> Point { pt }
+    fn win32u_set_window_composition_transition(
+        hwnd: u64, target: u32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64,
+    ) -> HostBoolResult {
+        std.sync.Shared.with_mutex(ms) { mut s => s.win32u_transitions.push((hwnd, target)) }
+        .Ok(true)
+    }
+    fn win32u_compose_window(_hwnd: u64, _dest_dc: u64) -> bool { true }
+    fn win32u_visual_lease_active(lease_id: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => s.active_leases.contains(lease_id) }
+    }
+    fn win32u_visual_lease_release(lease_id: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let _ = s.active_leases.remove(lease_id)
+            s.released_leases.push(lease_id)
+        }
+    }
+
+    fn window_info(hwnd: u64) -> Option<WindowInfo> {
+        std.sync.Shared.with_mutex(ms) { s => s.windows.lookup(hwnd) }
+    }
+    fn is_window(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => s.windows.contains(hwnd) }
+    }
+    fn is_iconic(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.windows.lookup(hwnd) is .Some(w) { w.minimized } else { false }
+        }
+    }
+    fn is_window_visible(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.windows.lookup(hwnd) is .Some(w) { w.visible } else { false }
+        }
+    }
+    fn get_window_long_ptr_a(hwnd: u64, _index: i32) -> i64 {
+        std.sync.Shared.with_mutex(ms) { s => (s.wndprocs.lookup(hwnd) ?? 0u64).cast_signed() }
+    }
+    fn set_window_long_ptr_a(hwnd: u64, _index: i32, new_val: i64) -> i64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            let prev = s.wndprocs.lookup(hwnd) ?? 0u64
+            s.wndprocs.insert(hwnd, new_val.cast_unsigned())
+            prev.cast_signed()
+        }
+    }
+    fn get_window_tid_pid(hwnd: u64) -> (u32, u32) {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let tid = if s.windows.lookup(hwnd) is .Some(w) { w.tid } else { 0u32 }
+            let pid = s.wnd_pids.lookup(hwnd) ?? s.pid
+            (tid, pid)
+        }
+    }
+    fn get_shell_window() -> u64 { std.sync.Shared.with_mutex(ms) { s => s.shell_hwnd } }
+    fn top_level_windows() -> Vec<u64> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let out: Vec<u64> = Vec.new()
+            for k in s.windows.keys_view() {
+                if s.windows.lookup(k) is .Some(w) {
+                    if (w.style & WS_CHILD) == 0u32 { out.push(k) }
+                }
+            }
+            move out
+        }
+    }
+    fn call_window_proc_a(prev: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.prev_wndproc_calls.push((prev, hwnd, msg, wp, lp))
+        }
+        0i64
+    }
+    fn post_message_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.posted_a.push((hwnd, msg, wp, lp)) }
+        true
+    }
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.posted_w.push((hwnd, msg, wp, lp)) }
+        true
+    }
+    fn kill_timer(hwnd: u64, id: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.killed_timers.push((hwnd, id)) }
+    }
+    fn invalidate_rect(hwnd: u64, rect: Rect, _erase: bool) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.invalid_rects.push((hwnd, rect)) }
+        true
+    }
+    fn invalidate_frame(hwnd: u64) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.invalid_frames.push(hwnd) }
+    }
+    fn get_dc(hwnd: u64) -> u64 { if hwnd != 0u64 { 0xD000u64 + hwnd } else { 0u64 } }
+    fn get_window_dc(hwnd: u64) -> u64 { if hwnd != 0u64 { 0xE000u64 + hwnd } else { 0u64 } }
+    fn release_dc(_hwnd: u64, _hdc: u64) {}
+    fn client_origin_screen(hwnd: u64) -> Option<Point> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.windows.lookup(hwnd) is .Some(w) { .Some(Point { x: w.client.left, y: w.client.top }) } else { .None }
+        }
+    }
+    fn client_size(hwnd: u64) -> Option<(i32, i32)> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.windows.lookup(hwnd) is .Some(w) { .Some((rect_width(w.client), rect_height(w.client))) } else { .None }
+        }
+    }
+    fn window_rect_screen(hwnd: u64) -> Option<Rect> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.windows.lookup(hwnd) is .Some(w) { .Some(w.rect) } else { .None }
+        }
+    }
+    fn virtual_screen() -> Rect { std.sync.Shared.with_mutex(ms) { s => s.vscreen } }
+    fn nc_insets_for_rect(_style: u32, _exstyle: u32, _frame: Rect) -> NcInsets {
+        NcInsets { left: 8i32, top: 32i32, right: 8i32, bottom: 8i32 }
+    }
+    fn dpi_for_window(_hwnd: u64) -> u32 { 96u32 }
+    fn dpi_for_monitor(hmon: u64) -> Option<u32> {
+        std.sync.Shared.with_mutex(ms) { s => s.mon_dpi.lookup(hmon) }
+    }
+    fn monitor_from_point(pt: Point, _flags: u32) -> u64 {
+        std.sync.Shared.with_mutex(ms) { s =>
+            for k in s.mon_bounds.keys_view() {
+                if s.mon_bounds.lookup(k) is .Some(r) {
+                    if rect_contains(r, pt.x, pt.y) { return k }
+                }
+            }
+            0u64
+        }
+    }
+    fn monitor_from_rect(_rect: Rect, _flags: u32) -> u64 { MOCK_HMON_1 }
+    fn monitor_bounds(hmon: u64) -> Option<Rect> {
+        std.sync.Shared.with_mutex(ms) { s => s.mon_bounds.lookup(hmon) }
+    }
+    fn get_thread_dpi_awareness_context() -> i64 { DPI_AWARENESS_CTX_PER_MONITOR }
+    fn get_sys_color(_index: i32) -> u32 { 0x0080_4020u32 }
+    fn get_sys_color_brush(_index: i32) -> u64 { 0xB001u64 }
+    fn get_system_metrics_for_dpi(index: i32, _dpi: u32) -> i32 {
+        if index == SM_CXSIZE { 30i32 } else { 0i32 }
+    }
+    fn frame_rect(_dc: u64, _rect: Rect, _brush: u64) -> bool { true }
+    fn on_default_desktop(_check_win: bool, _win_tid: u32) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => s.default_desktop }
+    }
+    fn get_pointer_info(pointer_id: u32) -> HostPointerResult {
+        std.sync.Shared.with_mutex(ms) { s =>
+            if s.pointers.lookup(pointer_id) is .Some(pi) { .Ok(pi) } else { .Err(87u32) }
+        }
+    }
+    fn get_pointer_pen_barrel(pointer_id: u32) -> bool {
+        std.sync.Shared.with_mutex(ms) { s => s.pen_barrels.contains(pointer_id) }
+    }
+
+    fn gdi_flush() {}
+    fn gdi_get_current_object(dc: u64, _obj_type: u32) -> u64 {
+        std.sync.Shared.with_mutex(ms) { s => s.dc_bitmap.lookup(dc) ?? 0u64 }
+    }
+    fn gdi_copy_bitmap_bgra(hbm: u64) -> Option<BitmapBgra> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let .Some(b) = s.bitmaps.get_view(hbm) else { return .None }
+            let out: Vec<u8> = Vec.new()
+            for x in b.bytes.view_of() { out.push(x) }
+            .Some(BitmapBgra { width: b.width, height: b.height, bpp: b.bpp, bytes: move out })
+        }
+    }
+    fn gdi_get_dibsection_meta(hbm: u64) -> Option<DibSectionMeta> {
+        std.sync.Shared.with_mutex(ms) { s => s.dib_meta.lookup(hbm) }
+    }
+    fn gdi_get_transform(_dc: u64, _which: u32) -> Option<GdiXform> { .Some(GdiXform {}) }
+    fn gdi_snapshot_region(hrgn: u64) -> Option<Vec<Rect>> {
+        std.sync.Shared.with_mutex(ms) { s =>
+            let .Some(rs) = s.regions.get_view(hrgn) else { return .None }
+            let out: Vec<Rect> = Vec.new()
+            for r in rs.view_of() { out.push(r) }
+            .Some(move out)
+        }
+    }
+    fn gdi_create_compatible_dc(_dc: u64) -> u64 { 0xC001u64 }
+    fn gdi_delete_dc(_dc: u64) -> bool { true }
+    fn gdi_create_dib_section_32(_dc: u64, w: i32, h: i32) -> u64 {
+        let aw = max_i32(abs_i32_i32(w), 1i32).cast_unsigned()
+        let ah = max_i32(abs_i32_i32(h), 1i32).cast_unsigned()
+        std.sync.Shared.with_mutex(ms) { mut s =>
+            s.bitmaps.insert(0xC002u64, t_make_bgra(aw, ah, 0u8, 0u8, 0u8, 255u8))
+        }
+        0xC002u64
+    }
+    fn gdi_select_object(_dc: u64, _obj: u64) -> u64 { 0xC003u64 }
+    fn gdi_delete_object(obj: u64) -> bool {
+        if obj == 0xC002u64 {
+            std.sync.Shared.with_mutex(ms) { mut s => let _ = s.bitmaps.remove(obj) }
+        }
+        true
+    }
+    fn gdi_fill_solid_bgra(_dc: u64, _w: i32, _h: i32, _b: u8, _g: u8, _r: u8, _a: u8) -> bool { true }
+    fn gdi_alpha_blend(
+        _dst: u64, _dx: i32, _dy: i32, _dw: i32, _dh: i32,
+        _src: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _blend: u32,
+    ) -> bool { true }
+    fn gdi_draw_bgra(_dc: u64, _target: Rect, _w: i32, _h: i32, _bgra: [u8], _opacity: u8) -> bool {
+        std.sync.Shared.with_mutex(ms) { mut s => s.drawn_count += 1u32 }
+        true
+    }
+    fn gdi_save_dc(_dc: u64) -> i32 { 1i32 }
+    fn gdi_restore_dc(_dc: u64, _saved: i32) -> bool { true }
+    fn gdi_intersect_clip_rect(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { 2i32 }
+
+    fn dwm_composition_enabled() -> bool { std.sync.Shared.with_mutex(ms) { s => s.composited } }
+    fn dwm_get_window_attr(hwnd: u64, attr: u32) -> Option<u32> {
+        let k = t_attr_key(hwnd, attr)
+        std.sync.Shared.with_mutex(ms) { s => s.dwm_attrs.lookup(k) }
+    }
+    fn dwm_notify_cloaked_changed(hwnd: u64, cloaked: bool) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.cloak_notifs.push((hwnd, cloaked)) }
+    }
+    fn dwm_notify_colorization_changed(argb: u32, opaque: bool) {
+        std.sync.Shared.with_mutex(ms) { mut s => s.color_notifs.push((argb, opaque)) }
+    }
+}
+
+priv fn t_stage_ddrawi(buf: u64, lock_cb: u64, unlock_cb: u64, caps: u32, dd_flags: u32) -> (u64, u64, u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    // Layout inside buf:
+    // +0x0000: surf_int (0x20), +0x0040: surf_lcl (0x80), +0x0100: surf_more (0x80)
+    // +0x0200: gbl_more (0x80), +0x02F8: gbl_more_ptr, +0x0300: surf_gbl (0x80)
+    // +0x0400: dd_lcl (0xC0), +0x0600: dd_gbl (0x800), +0x1000: ddcb (0x400)
+    let surf_int = buf + 0x0000u64
+    let surf_lcl = buf + 0x0040u64
+    let surf_more = buf + 0x0100u64
+    let gbl_more = buf + 0x0200u64
+    let surf_gbl = buf + 0x0300u64
+    let dd_lcl = buf + 0x0400u64
+    let dd_gbl = buf + 0x0600u64
+    let ddcb = buf + 0x1000u64
+    port_guest_mem.GuestMemSys.zero(buf, 0x1400u64)
+
+    t_wr_u64(surf_int + OFF_SURF_INT_LCL, surf_lcl)
+    t_wr_u64(surf_lcl + OFF_SURF_LCL_MORE, surf_more)
+    t_wr_u64(surf_lcl + OFF_SURF_LCL_GBL, surf_gbl)
+    t_wr_u32(surf_lcl + OFF_SURF_LCL_CAPS, caps)
+    t_wr_u64(surf_more + OFF_SURF_MORE_DD_LCL, dd_lcl)
+    t_wr_u64(surf_gbl - 8u64, gbl_more)
+    t_wr_u64(surf_gbl + OFF_SURF_GBL_DD, dd_gbl)
+    t_wr_u32(surf_gbl + 0x2Cu64, 0u32)
+    t_wr_i32(surf_gbl + OFF_SURF_GBL_PITCH, 64i32)
+    t_wr_u64(dd_lcl + OFF_DD_LCL_GBL, dd_gbl)
+    t_wr_u64(dd_lcl + OFF_DD_LCL_DDCB, ddcb)
+    t_wr_u64(dd_lcl + OFF_DD_LCL_HDD, 0x1234_5678u64)
+    t_wr_u32(dd_gbl + OFF_DD_GBL_FLAGS, dd_flags)
+    t_wr_u64(ddcb + OFF_DDCB_HAL_SURF_LOCK, lock_cb)
+    t_wr_u64(ddcb + OFF_DDCB_CB_SURF_LOCK, lock_cb)
+    t_wr_u64(ddcb + OFF_DDCB_HAL_SURF_UNLOCK, unlock_cb)
+    t_wr_u64(ddcb + OFF_DDCB_CB_SURF_UNLOCK, unlock_cb)
+    (surf_int, surf_lcl, surf_gbl, gbl_more, dd_gbl)
+}
+
+test "ddraw dll registration and get_surface_from_dc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let .Ok(st) = try new() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        assert dispatch_by_name(mut st, DDRAW_DLL, "DllRegisterServer", t_a0()) == .Some(t_hr(S_OK))
+        assert dispatch_by_name(mut st, DDRAW_DLL, "DllUnregisterServer", t_a0()) == .Some(t_hr(S_OK))
+        // Null / valid outputs zeroed and returns DDERR_NOTFOUND
+        assert dispatch_by_name(mut st, DDRAW_DLL, "GetSurfaceFromDC", t_a3(0x10u64, 0u64, 0u64)) == .Some(t_hr(DDERR_NOTFOUND))
+        t_wr_u64(buf, 0xDEADu64)
+        t_wr_u64(buf + 8u64, 0xBEEFu64)
+        assert dispatch_by_name(mut st, DDRAW_DLL, "GetSurfaceFromDC", t_a3(0x10u64, buf, buf + 8u64)) == .Some(t_hr(DDERR_NOTFOUND))
+        assert t_rd_u64(buf) == 0u64 && t_rd_u64(buf + 8u64) == 0u64
+    }
+}
+
+test "ddraw vidmem linear rect alignment sentinel cycle and ddhal32" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let .Ok(st) = try new() else {
+            assert false
+            return
+        }
+        defer st.destroy()
+        let stk = buf + 0x10000u64
+
+        // Linear heap [0x1000, 0x1FFF] => 4096 bytes.
+        let lh = dispatch_by_name(mut st, DDRAW_DLL, "VidMemInit", t_astk(VMEMHEAP_LINEAR.to_u64(), 0x1000u64, 0x1FFFu64, 0u64, stk, [0u64])) ?? 0u64
+        assert lh != 0u64
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(lh)) ?? 0u64) == 4096u64
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemLargestFree", t_a1(lh)) ?? 0u64) == 4096u64
+        let p1 = dispatch_by_name(mut st, DDRAW_DLL, "VidMemAlloc", t_a3(lh, 512u64, 1u64)) ?? 0u64
+        assert p1 == 0x1000u64
+        // Aligned allocation (256-byte start alignment) via LPVIDMEM
+        let vm_list = buf + 0x2000u64
+        t_wr_u64(vm_list + OFF_VM_LP_HEAP, lh)
+        let align_va = buf + 0x200u64
+        t_wr_u32(align_va, 256u32)
+        t_wr_u32(align_va + 4u64, 0u32)
+        let pitch_out = buf + 0x220u64
+        let p2 = dispatch_by_name(mut st, DDRAW_DLL, "HeapVidMemAllocAligned", t_astk(vm_list, 300u64, 1u64, align_va, stk, [pitch_out])) ?? 0u64
+        assert p2 != 0u64 && (p2 % 256u64) == 0u64
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(lh)) ?? 0u64) == 4096u64 - 512u64 - 300u64
+        let _ = dispatch_by_name(mut st, DDRAW_DLL, "VidMemFree", t_a2(lh, p1))
+        let _ = dispatch_by_name(mut st, DDRAW_DLL, "VidMemFree", t_a2(lh, p2))
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(lh)) ?? 0u64) == 4096u64
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemLargestFree", t_a1(lh)) ?? 0u64) == 4096u64
+
+        // DDHAL32_VidMemAlloc / Free via DDRAWI_DIRECTDRAW_GBL
+        let dd_gbl = buf + 0x1000u64
+        t_wr_u32(dd_gbl + OFF_DD_GBL_NUM_HEAPS, 1u32)
+        t_wr_u64(dd_gbl + OFF_DD_GBL_PVM_LIST, vm_list)
+        let p3 = dispatch_by_name(mut st, DDRAW_DLL, "DDHAL32_VidMemAlloc", t_a4(dd_gbl, 0u64, 1024u64, 1u64)) ?? 0u64
+        assert p3 != 0u64
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(lh)) ?? 0u64) == 3072u64
+        let _ = dispatch_by_name(mut st, DDRAW_DLL, "DDHAL32_VidMemFree", t_a3(dd_gbl, 0u64, p3))
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(lh)) ?? 0u64) == 4096u64
+        let _ = dispatch_by_name(mut st, DDRAW_DLL, "VidMemFini", t_a1(lh))
+
+        // Rectangular heap 64x32 (pitch 64)
+        let rh = dispatch_by_name(mut st, DDRAW_DLL, "VidMemInit", t_astk(VMEMHEAP_RECTANGULAR.to_u64(), 0x8000u64, 64u64, 32u64, stk, [64u64])) ?? 0u64
+        assert rh != 0u64
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(rh)) ?? 0u64) == 2048u64
+        let rp = dispatch_by_name(mut st, DDRAW_DLL, "VidMemAlloc", t_a3(rh, 16u64, 16u64)) ?? 0u64
+        assert rp != 0u64
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(rh)) ?? 0u64) == 2048u64 - 256u64
+        let _ = dispatch_by_name(mut st, DDRAW_DLL, "VidMemFree", t_a2(rh, rp))
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(rh)) ?? 0u64) == 2048u64
+        let _ = dispatch_by_name(mut st, DDRAW_DLL, "VidMemFini", t_a1(rh))
+
+        // Circular VMEMR free list with 0x7FFF_FFFF sentinel node
+        let ch = buf + 0x3000u64
+        let sent = buf + 0x3200u64
+        let n1 = buf + 0x3300u64
+        t_wr_u32(ch + OFF_VH_FLAGS, VMEMHEAP_RECTANGULAR)
+        t_wr_u32(ch + OFF_VH_STRIDE, 64u32)
+        t_wr_u64(ch + OFF_VH_FREE_LIST, sent)
+        t_wr_u64(sent + OFF_VR_NEXT, n1)
+        t_wr_u64(sent + OFF_VR_PREV, n1)
+        t_wr_u32(sent + OFF_VR_SIZE, VMEM_RECT_SENTINEL_SIZE)
+        t_wr_u64(n1 + OFF_VR_NEXT, sent)
+        t_wr_u64(n1 + OFF_VR_PREV, sent)
+        t_wr_u32(n1 + OFF_VR_SIZE, 500u32)
+        t_wr_u32(n1 + OFF_VR_CX, 25u32)
+        t_wr_u32(n1 + OFF_VR_CY, 20u32)
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(ch)) ?? 0u64) == 500u64
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemLargestFree", t_a1(ch)) ?? 0u64) == 500u64
+        // Self-cycle on guest linear heap is rejected safely (returns 0 without hanging)
+        let cyc_h = buf + 0x3500u64
+        let cyc_n = buf + 0x3700u64
+        t_wr_u32(cyc_h + OFF_VH_FLAGS, VMEMHEAP_LINEAR)
+        t_wr_u64(cyc_h + OFF_VH_FREE_LIST, cyc_n)
+        t_wr_u64(cyc_n + OFF_VL_NEXT, cyc_n)
+        t_wr_u32(cyc_n + OFF_VL_SIZE, 128u32)
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemAmountFree", t_a1(cyc_h)) ?? 9u64) == 0u64
+        assert (dispatch_by_name(mut st, DDRAW_DLL, "VidMemLargestFree", t_a1(cyc_h)) ?? 9u64) == 0u64
+    }
+}
+
+test "ddraw mipmap internal locks late alloc and dsound help" {
+    provide { port_guest_mem.GuestMemSys } {
+        let buf = t_alloc()
+        defer t_free(buf)
+        let mock = std.sync.Shared.new_mutex(MockGfx3State { lock_retry_left: 2u32 })
+        defer std.sync.Shared.release_mutex(move mock)
+        let rt_px = buf + 0x8000u64
+        std.sync.Shared.with_mutex(mock) { mut s =>
+            s.rt_surfaces.insert(MOCK_RT_SURF_1, 1u64)
+            s.rt_surfaces.insert(MOCK_RT_SURF_2, 2u64)
+            let _ = s.rt_forged.insert(MOCK_RT_FORGED)
+            s.rt_descs.insert(1u64, DdrawSurfaceDesc {
+                flags: DDSD_PITCH, width: 16u32, height: 16u32, pitch_or_linear_size: 64i32, rgb_bit_count: 32u32, caps: DDSCAPS_MIPMAP
+            })
+            s.rt_descs.insert(2u64, DdrawSurfaceDesc {
+                flags: DDSD_PITCH, width: 8u32, height: 8u32, pitch_or_linear_size: 32i32, rgb_bit_count: 32u32, caps: DDSCAPS_MIPMAP
+            })
+            s.rt_pixels.insert(1u64, DdrawSurfacePixels { base_va: rt_px, byte_len: 1024u64 })
+            s.rt_attached.insert(1u64, [MOCK_RT_SURF_2])
+            let w1 = t_make_win(0x101u64, 400i32, 300i32)
+            let w2 = t_make_win(0x102u64, 400i32, 300i32)
+            s.windows.insert(0x101u64, w1)
+            s.windows.insert(0x102u64, w2)
+            s.wndprocs.insert(0x101u64, MOCK_ORIG_WNDPROC)
+            s.wndprocs.insert(0x102u64, MOCK_ORIG_WNDPROC)
+        }
+        let mref = std.sync.Shared.share(mock)
+        provide { MockGfx3Host(move mref) } {
+            let .Ok(st) = try new() else {
+                assert false
+                return
+            }
+            defer destroy_with_host(mut st)
+
+            // GetNextMipMap runtime + forged + DDRAWI
+            assert t_call(mut st, DDRAW_DLL, "GetNextMipMap", t_a1(MOCK_RT_SURF_1)) == MOCK_RT_SURF_2
+            assert t_call(mut st, DDRAW_DLL, "GetNextMipMap", t_a1(MOCK_RT_FORGED)) == 0u64
+
+            let (surf_int, surf_lcl, surf_gbl, gbl_more, dd_gbl) = t_stage_ddrawi(
+                buf, MOCK_CB_LOCK_OK, MOCK_CB_UNLOCK_OK, DDSCAPS_VIDEOMEMORY, DDRAWI_DISPLAYDRV,
+            )
+            // Attach DDRAWI mipmap
+            let attach = buf + 0x1500u64
+            let mip_int = buf + 0x1540u64
+            let mip_lcl = buf + 0x1580u64
+            t_wr_u64(surf_lcl + OFF_SURF_LCL_ATTACH_LIST, attach)
+            t_wr_u64(attach + OFF_ATTACHLIST_IATTACHED, mip_int)
+            t_wr_u64(mip_int + OFF_SURF_INT_LCL, mip_lcl)
+            t_wr_u32(mip_lcl + OFF_SURF_LCL_CAPS, DDSCAPS_MIPMAP)
+            assert t_call(mut st, DDRAW_DLL, "GetNextMipMap", t_a1(surf_int)) == mip_int
+
+            // DDInternalLock / Unlock: Win16 lock count + dwContentsStamp 0xFFFF_FFFF -> 1 wrap
+            let bits_out = buf + 0x1600u64
+            t_wr_u32(gbl_more + OFF_SURF_GBL_MORE_STAMP, std.u32.MAX)
+            assert t_call(mut st, DDRAW_DLL, "DDInternalLock", t_a2(surf_lcl, bits_out)) == t_hr(DD_OK)
+            assert t_rd_u64(bits_out) == MOCK_SURF_BITS
+            assert t_rd_u32(dd_gbl + OFF_DD_GBL_WIN16_LOCK_CNT) == 1u32
+            assert t_call(mut st, DDRAW_DLL, "DDInternalUnlock", t_a1(surf_lcl)) == t_hr(DD_OK)
+            assert t_rd_u32(dd_gbl + OFF_DD_GBL_WIN16_LOCK_CNT) == 0u32
+            assert t_rd_u32(gbl_more + OFF_SURF_GBL_MORE_STAMP) == 1u32
+
+            // DDInternalLock callback failure rolls back usage count
+            let ddcb = buf + 0x1000u64
+            t_wr_u64(ddcb + OFF_DDCB_HAL_SURF_LOCK, MOCK_CB_LOCK_FAIL)
+            t_wr_u64(ddcb + OFF_DDCB_CB_SURF_LOCK, MOCK_CB_LOCK_FAIL)
+            assert t_call(mut st, DDRAW_DLL, "DDInternalLock", t_a2(surf_lcl, bits_out)) == t_hr(DDERR_SURFACELOST)
+            assert t_rd_u32(surf_gbl + OFF_SURF_GBL_USAGE_COUNT) == 0u32
+
+            // InternalLock: DDLOCK_WAIT retry + sub-rect overlap + unlock + 0xFFBADBAD
+            t_wr_u64(ddcb + OFF_DDCB_HAL_SURF_LOCK, MOCK_CB_LOCK_RETRY)
+            t_wr_u64(ddcb + OFF_DDCB_CB_SURF_LOCK, MOCK_CB_LOCK_RETRY)
+            let r1 = buf + 0x1620u64
+            let r2 = buf + 0x1640u64
+            t_wr_rect(r1, 0i32, 0i32, 8i32, 8i32)
+            t_wr_rect(r2, 4i32, 4i32, 12i32, 12i32)
+            assert t_call(mut st, DDRAW_DLL, "InternalLock", t_a4(surf_lcl, bits_out, r1, DDLOCK_WAIT.to_u64())) == t_hr(DD_OK)
+            assert t_call(mut st, DDRAW_DLL, "InternalLock", t_a4(surf_lcl, bits_out, r2, 0u64)) == t_hr(DDERR_SURFACEBUSY)
+            assert t_call(mut st, DDRAW_DLL, "InternalUnlock", t_a4(surf_lcl, MOCK_SURF_BITS, r1, 0u64)) == t_hr(DD_OK)
+
+            t_wr_u64(ddcb + OFF_DDCB_HAL_SURF_LOCK, MOCK_CB_LOCK_BADBAD)
+            t_wr_u64(ddcb + OFF_DDCB_CB_SURF_LOCK, MOCK_CB_LOCK_BADBAD)
+            assert t_call(mut st, DDRAW_DLL, "InternalLock", t_a4(surf_lcl, bits_out, 0u64, DDILOCK_CHECK_BADBAD.to_u64())) == t_hr(DDERR_CANTLOCKSURFACE)
+
+            // Runtime InternalLock / Unlock + LateAllocateSurfaceMem + retire
+            assert t_call(mut st, DDRAW_DLL, "InternalLock", t_a4(MOCK_RT_SURF_1, bits_out, r1, 0u64)) == t_hr(DD_OK)
+            assert t_rd_u64(bits_out) == rt_px
+            assert t_call(mut st, DDRAW_DLL, "InternalLock", t_a4(MOCK_RT_SURF_1, bits_out, r2, 0u64)) == t_hr(DDERR_SURFACEBUSY)
+            assert t_call(mut st, DDRAW_DLL, "InternalUnlock", t_a4(MOCK_RT_SURF_1, rt_px, r1, 0u64)) == t_hr(DD_OK)
+            assert t_call(mut st, DDRAW_DLL, "LateAllocateSurfaceMem", t_a4(MOCK_RT_SURF_1, DDHAL_PLEASEALLOC_LINEARSIZE.to_u64(), 2048u64, 0u64)) == t_hr(DD_OK)
+            notify_ddraw_surface_retired(mut st, 1u64)
+
+            // DDRAWI LateAllocateSurfaceMem promotes DDSCAPS_LOCALVIDMEM
+            let stk = buf + 0x10000u64
+            let lh = t_call(mut st, DDRAW_DLL, "VidMemInit", t_astk(VMEMHEAP_LINEAR.to_u64(), 0x50000u64, 0x5FFFFu64, 0u64, stk, [0u64]))
+            let vm_list = buf + 0x1700u64
+            t_wr_u32(dd_gbl + OFF_DD_GBL_NUM_HEAPS, 1u32)
+            t_wr_u64(dd_gbl + OFF_DD_GBL_PVM_LIST, vm_list)
+            t_wr_u64(vm_list + OFF_VM_LP_HEAP, lh)
+            t_wr_u32(surf_lcl + OFF_SURF_LCL_CAPS, DDSCAPS_SYSTEMMEMORY)
+            t_wr_u32(surf_gbl + OFF_SURF_GBL_FLAGS, DDRAWISURFGBL_MEMFREE)
+            assert t_call(mut st, DDRAW_DLL, "LateAllocateSurfaceMem", t_a4(surf_int, DDHAL_PLEASEALLOC_BLOCKSIZE.to_u64(), 64u64, 16u64)) == t_hr(DD_OK)
+            assert (t_rd_u32(surf_lcl + OFF_SURF_LCL_CAPS) & DDSCAPS_LOCALVIDMEM) != 0u32
+            assert (t_rd_u32(surf_gbl + OFF_SURF_GBL_FLAGS) & DDRAWISURFGBL_MEMFREE) == 0u32
+
+            // DSoundHelp + DSOUND_SUBCLASS_WNDPROC_VA
+            assert t_call(mut st, DDRAW_DLL, "DSoundHelp", t_a3(0u64, 0u64, 500u64)) == t_hr(DDERR_NOHWND)
+            assert t_call(mut st, DDRAW_DLL, "DSoundHelp", t_a3(0x101u64, MOCK_CB_DSOUND_1, 500u64)) == t_hr(DD_OK)
+            let installed = std.sync.Shared.with_mutex(mock) { s => s.wndprocs.lookup(0x101u64) ?? 0u64 }
+            assert installed == DSOUND_SUBCLASS_WNDPROC_VA
+            assert t_call(mut st, DDRAW_DLL, "DSoundHelp", t_a3(0x102u64, MOCK_CB_DSOUND_1, 500u64)) == t_hr(DDERR_HWNDALREADYSET)
+            assert t_call(mut st, DDRAW_DLL, "DSoundHelp", t_a3(0x101u64, MOCK_CB_DSOUND_2, 500u64)) == t_hr(DD_OK)
+            // Forward WM_ACTIVATEAPP via call_window_proc_a when non-iconic, suppress when iconic
+            assert dispatch_va_with_host(mut st, DSOUND_SUBCLASS_WNDPROC_VA, t_a4(0x101u64, WM_ACTIVATEAPP.to_u64(), 1u64, 0u64)) == .Some(0u64)
+            let c1 = std.sync.Shared.with_mutex(mock) { s => s.prev_wndproc_calls.len() }
+            let first_cb = std.sync.Shared.with_mutex(mock) { s =>
+                let (cb, _, _, _, _) = s.prev_wndproc_calls[0u64]
+                cb
+            }
+            assert c1 == 2u64 && first_cb == MOCK_CB_DSOUND_2
+            std.sync.Shared.with_mutex(mock) { mut s =>
+                if s.windows.lookup(0x101u64) is .Some(w) {
+                    let mw = w
+                    mw.minimized = true
+                    s.windows.insert(0x101u64, mw)
+                }
+            }
+            assert dispatch_va_with_host(mut st, DSOUND_SUBCLASS_WNDPROC_VA, t_a4(0x101u64, WM_ACTIVATEAPP.to_u64(), 1u64, 0u64)) == .Some(0u64)
+            let c2 = std.sync.Shared.with_mutex(mock) { s => s.prev_wndproc_calls.len() }
+            assert c2 == 2u64
+            // Unhook restores original wndproc
+            assert t_call(mut st, DDRAW_DLL, "DSoundHelp", t_a3(0u64, 0u64, 500u64)) == t_hr(DD_OK)
+            let restored = std.sync.Shared.with_mutex(mock) { s => s.wndprocs.lookup(0x101u64) ?? 0u64 }
+            assert restored == MOCK_ORIG_WNDPROC
+            // Re-hook and verify WM_NCDESTROY cleanup
+            assert t_call(mut st, DDRAW_DLL, "DSoundHelp", t_a3(0x101u64, MOCK_CB_DSOUND_1, 500u64)) == t_hr(DD_OK)
+            let _ = dispatch_va_with_host(mut st, DSOUND_SUBCLASS_WNDPROC_VA, t_a4(0x101u64, WM_NCDESTROY.to_u64(), 0u64, 0u64))
+            assert t_call(mut st, DDRAW_DLL, "DSoundHelp", t_a3(0u64, 0u64, 500u64)) == t_hr(DDERR_NOHWND)
+        }
+    }
+}

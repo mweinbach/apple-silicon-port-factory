@@ -1,0 +1,1155 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dwmapi/iconic.rs,
+// crates/win32-rt/src/misc/dwmapi/mode73.rs,
+// crates/win32-rt/src/misc/dwmapi/thumbnail.rs, and
+// crates/win32-rt/src/misc/dwmapi/thumbnail/shared.rs (adapted from
+// Wine 12.0-rc2 include/dwmapi.h and Windows DWM specifications).
+// Copyright 2007 Andras Kovacs, 2020 Zhiyi Zhang for CodeWeavers,
+// and the Wine project authors.
+
+/// Iconic bitmap cache (`DwmSetIconicThumbnail`, `DwmSetIconicLivePreviewBitmap`,
+/// `DwmInvalidateIconicBitmaps` / `#146`, `#113` `DwmpActivateLivePreview`,
+/// `#160` `DwmpSetIconicThumbnail`) and process-local / shared DWM thumbnails
+/// (`DwmRegisterThumbnail`, `DwmUnregisterThumbnail`,
+/// `DwmQueryThumbnailSourceSize`, `DwmUpdateThumbnailProperties`, `#114`,
+/// `#147`, `#162`, `#163`, `#164`).
+namespace win32_t3_gfx_3
+
+priv const MAX_THUMBNAILS: u64 = 4096u64
+priv const THUMB_PROPS_SIZE: u64 = 45u64 // packed DWM_THUMBNAIL_PROPERTIES
+priv const BLEND_AC_SRC_ALPHA_OPAQUE: u32 = 0x01FF_0000u32
+priv const MAX_SURFACE_DIM: i32 = 32_768i32
+priv const MAX_SURFACE_PIXELS: u64 = 64u64 * 1024u64 * 1024u64
+
+// ---------------------------------------------------------------------------
+// Iconic bitmap cache
+// ---------------------------------------------------------------------------
+
+priv fn iconic_forget_window(mut st: Win32T3Gfx3State, hwnd: u64) {
+    let _ = st.iconic_windows.remove(hwnd)
+    if st.iconic_active_hwnd == .Some(hwnd) {
+        st.iconic_active_hwnd = .None
+    }
+}
+
+priv fn iconic_stop(mut st: Win32T3Gfx3State) {
+    let .Some(hwnd) = st.iconic_active_hwnd else { return }
+    st.iconic_active_hwnd = .None
+    if st.iconic_windows.remove(hwnd) is .Some(cache) {
+        cache.has_preview = false
+        cache.preview = empty_iconic_bitmap()
+        st.iconic_windows.insert(hwnd, move cache)
+    }
+}
+
+priv fn iconic_enabled(st: Win32T3Gfx3State, win: WindowInfo) -> bool needs { Win32T3Gfx3Host } {
+    let has_bmp = match dwm_setting(st, win, DWMWA_HAS_ICONIC_BITMAP) {
+        .Some(v) => v != 0u32
+        .None => false
+    }
+    let force_ic = match dwm_setting(st, win, DWMWA_FORCE_ICONIC_REPRESENTATION) {
+        .Some(v) => v != 0u32
+        .None => false
+    }
+    has_bmp && force_ic
+}
+
+priv fn iconic_thumbnail_type(st: Win32T3Gfx3State, win: WindowInfo) -> u32 needs { Win32T3Gfx3Host } {
+    let force_ic = match dwm_setting(st, win, DWMWA_FORCE_ICONIC_REPRESENTATION) {
+        .Some(v) => v != 0u32
+        .None => false
+    }
+    if !force_ic { return 0u32 } // TT_DEFAULT
+    if dwm_setting(st, win, DWMWA_HAS_ICONIC_BITMAP) is .Some(v) {
+        if v != 0u32 {
+            if st.iconic_windows.get_view(win.hwnd) is .Some(cache) {
+                if cache.generation == win.generation {
+                    if cache.has_thumbnail { return 4u32 } // TT_BITMAP
+                    if cache.has_requested { return 3u32 } // TT_BITMAPPENDING
+                }
+            }
+        }
+    }
+    2u32 // TT_ICONIC
+}
+
+priv fn empty_iconic_cache(gen: u64) -> IconicCache {
+    IconicCache {
+        generation: gen
+        has_requested: false
+        req_x: 0i32
+        req_y: 0i32
+        has_thumbnail: false
+        thumbnail: empty_iconic_bitmap()
+        has_preview: false
+        preview: empty_iconic_bitmap()
+    }
+}
+
+priv fn iconic_take_or_new(mut st: Win32T3Gfx3State, win: WindowInfo) -> IconicCache {
+    match st.iconic_windows.remove(win.hwnd) {
+        .Some(c) => if c.generation == win.generation { move c } else { empty_iconic_cache(win.generation) }
+        .None => empty_iconic_cache(win.generation)
+    }
+}
+
+priv fn iconic_request_thumbnail(
+    mut st: Win32T3Gfx3State,
+    win: WindowInfo,
+    target: Rect,
+) needs { Win32T3Gfx3Host } {
+    if !iconic_enabled(st, win) { return }
+    let sx = clamp_i32(rect_width(target), 1i32, 65535i32)
+    let sy = clamp_i32(rect_height(target), 1i32, 65535i32)
+    let cache = iconic_take_or_new(mut st, win)
+    if cache.has_thumbnail || cache.has_requested {
+        st.iconic_windows.insert(win.hwnd, move cache)
+        return
+    }
+    cache.has_requested = true
+    cache.req_x = sx
+    cache.req_y = sy
+    st.iconic_windows.insert(win.hwnd, move cache)
+    let packed = (sx.to_i64() << 16i64) | sy.to_i64()
+    if !Win32T3Gfx3Host.post_message_w(win.hwnd, WM_DWMSENDICONICTHUMBNAIL, 0u64, packed) {
+        if st.iconic_windows.remove(win.hwnd) is .Some(c2) {
+            if c2.generation == win.generation && c2.has_requested && c2.req_x == sx && c2.req_y == sy {
+                c2.has_requested = false
+            }
+            st.iconic_windows.insert(win.hwnd, move c2)
+        }
+    }
+}
+
+priv fn snapshot_iconic_bitmap(
+    hbm: u64,
+    ax: i32,
+    ay: i32,
+    flags: u32,
+) -> Option<IconicBitmap> needs { Win32T3Gfx3Host } {
+    if (flags & bitnot32(1u32)) != 0u32 || hbm == 0u64 { return .None }
+    Win32T3Gfx3Host.gdi_flush()
+    let .Some(bmp) = Win32T3Gfx3Host.gdi_copy_bitmap_bgra(hbm) else { return .None }
+    if bmp.bpp != 32u16 { return .None }
+    if bmp.width > std.i32.MAX.cast_unsigned() || bmp.height > std.i32.MAX.cast_unsigned() { return .None }
+    let .Some(right) = checked_add_i32(ax, bmp.width.cast_signed()) else { return .None }
+    let .Some(bottom) = checked_add_i32(ay, bmp.height.cast_signed()) else { return .None }
+    .Some(IconicBitmap {
+        bounds: Rect.new(ax, ay, right, bottom)
+        frame: (flags & 1u32) != 0u32
+        bgra: move bmp.bytes
+    })
+}
+
+priv fn draw_iconic_bitmap(
+    dc: u64,
+    bmp: IconicBitmap,
+    target: Rect,
+    opacity: u8,
+) -> bool needs { Win32T3Gfx3Host } {
+    let w = rect_width(bmp.bounds)
+    let h = rect_height(bmp.bounds)
+    let ok = Win32T3Gfx3Host.gdi_draw_bgra(dc, target, w, h, bmp.bgra.view_of(), opacity)
+    if !ok { return false }
+    if !bmp.frame { return true }
+    let brush = Win32T3Gfx3Host.get_sys_color_brush(6i32)
+    Win32T3Gfx3Host.frame_rect(dc, target, brush)
+}
+
+/// `HRESULT WINAPI DwmSetIconicThumbnail(HWND hwnd, HBITMAP hbmp, DWORD dwSITFlags)`.
+pub fn dwm_set_iconic_thumbnail(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    bitmap: u64,
+    flags: u32,
+) -> i32 needs { Win32T3Gfx3Host } {
+    let .Some(w) = live_window(hwnd) else { return E_HANDLE }
+    if !iconic_enabled(st, w) { return E_INVALIDARG }
+    let .Some(img) = snapshot_iconic_bitmap(bitmap, 0i32, 0i32, flags) else { return E_INVALIDARG }
+    let cache = iconic_take_or_new(mut st, w)
+    if cache.has_requested && (rect_width(img.bounds) > cache.req_x || rect_height(img.bounds) > cache.req_y) {
+        st.iconic_windows.insert(w.hwnd, move cache)
+        return E_INVALIDARG
+    }
+    cache.has_thumbnail = true
+    cache.thumbnail = move img
+    cache.has_requested = false
+    st.iconic_windows.insert(w.hwnd, move cache)
+    S_OK
+}
+
+/// `HRESULT WINAPI DwmSetIconicLivePreviewBitmap(HWND, HBITMAP, POINT*, DWORD)`.
+pub fn dwm_set_iconic_live_preview_bitmap(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    bitmap: u64,
+    point_va: u64,
+    flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let .Some(w) = live_window(hwnd) else { return E_HANDLE }
+    if !iconic_enabled(st, w) { return E_INVALIDARG }
+    let (ox, oy) = if point_va == 0u64 {
+        (0i32, 0i32)
+    } else {
+        let .Some(p) = rec_in_i32_2(point_va) else { return E_INVALIDARG }
+        p
+    }
+    let .Some(img) = snapshot_iconic_bitmap(bitmap, ox, oy, flags) else { return E_INVALIDARG }
+    let area = if img.frame { w.rect } else { w.client }
+    if rect_width(img.bounds) > rect_width(area) || rect_height(img.bounds) > rect_height(area) {
+        return E_INVALIDARG
+    }
+    let cache = iconic_take_or_new(mut st, w)
+    cache.has_preview = true
+    cache.preview = move img
+    st.iconic_windows.insert(w.hwnd, move cache)
+    S_OK
+}
+
+/// `HRESULT WINAPI DwmInvalidateIconicBitmaps(HWND hwnd)` (also ordinal `#146`).
+pub fn dwm_invalidate_iconic_bitmaps(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+) -> i32 needs { Win32T3Gfx3Host } {
+    let .Some(w) = live_window(hwnd) else { return E_HANDLE }
+    if !iconic_enabled(st, w) { return E_INVALIDARG }
+    let _ = st.iconic_windows.remove(w.hwnd)
+    let active = st.iconic_active_hwnd == .Some(w.hwnd)
+    thumb_refresh_iconic(mut st, w)
+    if active {
+        let _ = Win32T3Gfx3Host.post_message_w(w.hwnd, WM_DWMSENDICONICLIVEPREVIEWBITMAP, 0u64, 0i64)
+    }
+    S_OK
+}
+
+/// `#113` `DwmpActivateLivePreview(on, hwnd, topmost, mode, reserved) -> HRESULT`.
+pub fn dwmp_activate_live_preview(
+    mut st: Win32T3Gfx3State,
+    on: i32,
+    hwnd: u64,
+    topmost: u64,
+    mode: u32,
+    reserved: u64,
+) -> i32 needs { Win32T3Gfx3Host } {
+    if (mode != 1u32 && mode != 3u32) || reserved != 0u64 { return E_INVALIDARG }
+    if on == WIN32_FALSE {
+        iconic_stop(mut st)
+        return S_OK
+    }
+    if hwnd == 0u64 || topmost != 0u64 { return E_NOTIMPL }
+    let .Some(w) = live_window(hwnd) else { return E_HANDLE }
+    let disallowed = match dwm_setting(st, w, DWMWA_DISALLOW_PEEK) {
+        .Some(v) => v != 0u32
+        .None => false
+    }
+    if !iconic_enabled(st, w) || w.native || disallowed { return E_INVALIDARG }
+    if st.iconic_active_hwnd != .Some(w.hwnd) {
+        iconic_stop(mut st)
+        st.iconic_active_hwnd = .Some(w.hwnd)
+    }
+    let cache = iconic_take_or_new(mut st, w)
+    let need_req = !cache.has_preview
+    st.iconic_windows.insert(w.hwnd, move cache)
+    if need_req {
+        let _ = Win32T3Gfx3Host.post_message_w(w.hwnd, WM_DWMSENDICONICLIVEPREVIEWBITMAP, 0u64, 0i64)
+    }
+    S_OK
+}
+
+priv fn iconic_compose(st: Win32T3Gfx3State, win: WindowInfo, dc: u64) -> bool needs { Win32T3Gfx3Host } {
+    if st.iconic_active_hwnd != .Some(win.hwnd) { return true }
+    let .Some(cache) = st.iconic_windows.get_view(win.hwnd) else { return true }
+    if cache.generation != win.generation || !cache.has_preview { return true }
+    draw_iconic_bitmap(dc, cache.preview, cache.preview.bounds, 255u8)
+}
+
+// ---------------------------------------------------------------------------
+// mode73.rs: `#160` DwmpSetIconicThumbnail
+// ---------------------------------------------------------------------------
+
+priv fn is_shell_process() -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let shell = Win32T3Gfx3Host.get_shell_window()
+    if shell == 0u64 { return false }
+    let (_, shell_pid) = Win32T3Gfx3Host.get_window_tid_pid(shell)
+    shell_pid != 0u32 && shell_pid == current_pid_u32()
+}
+
+priv fn mode73_target_size(bm_w: i32, bm_h: i32, min_w: i32) -> Option<(i32, i32)> {
+    let .Some(abs_w) = checked_abs_i32(bm_w) else { return .None }
+    let .Some(abs_h) = checked_abs_i32(bm_h) else { return .None }
+    if abs_w == 0i32 || abs_h == 0i32 { return .None }
+    let (dw, dh) = if min_w != 0i32 && min_w > bm_w {
+        let .Some(w) = checked_add_i32(min_w, 2i32) else { return .None }
+        let scaled = mul_div_i32(min_w, bm_w, bm_h)
+        if scaled <= 0i32 { return .None }
+        let .Some(h) = checked_add_i32(scaled, 2i32) else { return .None }
+        (w, h)
+    } else {
+        let .Some(w) = checked_add_i32(abs_w, 2i32) else { return .None }
+        let .Some(h) = checked_add_i32(abs_h, 2i32) else { return .None }
+        (w, h)
+    }
+    if dw <= 0i32 || dh <= 0i32 || dw > MAX_SURFACE_DIM || dh > MAX_SURFACE_DIM { return .None }
+    let .Some(px) = checked_mul64(dw.to_u64(), dh.to_u64()) else { return .None }
+    let .Some(bytes) = checked_mul64(px, 4u64) else { return .None }
+    if px > MAX_SURFACE_PIXELS || bytes > std.i32.MAX.to_u64() { return .None }
+    .Some((dw, dh))
+}
+
+priv fn set_shell_iconic_thumbnail_inner(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    hbm: u64,
+    color: u32,
+    min_width: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if hwnd == 0u64 || !is_shell_process() { return E_INVALIDARG }
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    if hbm == 0u64 {
+        if live_window(hwnd).is_none() { return E_HANDLE }
+        return E_NOTIMPL
+    }
+    let .Some(meta) = Win32T3Gfx3Host.gdi_get_dibsection_meta(hbm) else { return E_INVALIDARG }
+    if meta.bm_bits_pixel != 32u16 || meta.bi_clr_used != 0u32 { return E_INVALIDARG }
+    let .Some((dst_w, dst_h)) = mode73_target_size(meta.bm_width, meta.bm_height, min_width) else { return E_INVALIDARG }
+    let .Some(src_w) = checked_abs_i32(meta.bm_width) else { return E_INVALIDARG }
+    let .Some(src_h) = checked_abs_i32(meta.bm_height) else { return E_INVALIDARG }
+    if live_window(hwnd).is_none() { return E_HANDLE }
+
+    let hdc_dst = Win32T3Gfx3Host.gdi_create_compatible_dc(0u64)
+    if hdc_dst == 0u64 { return E_OUTOFMEMORY }
+    let composed = Win32T3Gfx3Host.gdi_create_dib_section_32(hdc_dst, dst_w, dst_h)
+    if composed == 0u64 {
+        let _ = Win32T3Gfx3Host.gdi_delete_dc(hdc_dst)
+        return E_OUTOFMEMORY
+    }
+    let old_dst = Win32T3Gfx3Host.gdi_select_object(hdc_dst, composed)
+    if old_dst == 0u64 {
+        let _ = Win32T3Gfx3Host.gdi_delete_object(composed)
+        let _ = Win32T3Gfx3Host.gdi_delete_dc(hdc_dst)
+        return E_OUTOFMEMORY
+    }
+    let filled = Win32T3Gfx3Host.gdi_fill_solid_bgra(
+        hdc_dst, dst_w, dst_h,
+        ((color >> 16u32) & 0xFFu32).to_u8(),
+        ((color >> 8u32) & 0xFFu32).to_u8(),
+        (color & 0xFFu32).to_u8(),
+        0xFFu8,
+    )
+    if !filled {
+        let _ = Win32T3Gfx3Host.gdi_select_object(hdc_dst, old_dst)
+        let _ = Win32T3Gfx3Host.gdi_delete_object(composed)
+        let _ = Win32T3Gfx3Host.gdi_delete_dc(hdc_dst)
+        return E_FAIL
+    }
+    let hdc_src = Win32T3Gfx3Host.gdi_create_compatible_dc(hdc_dst)
+    if hdc_src == 0u64 {
+        let _ = Win32T3Gfx3Host.gdi_select_object(hdc_dst, old_dst)
+        let _ = Win32T3Gfx3Host.gdi_delete_object(composed)
+        let _ = Win32T3Gfx3Host.gdi_delete_dc(hdc_dst)
+        return E_OUTOFMEMORY
+    }
+    let old_src = Win32T3Gfx3Host.gdi_select_object(hdc_src, hbm)
+    if old_src == 0u64 {
+        let _ = Win32T3Gfx3Host.gdi_delete_dc(hdc_src)
+        let _ = Win32T3Gfx3Host.gdi_select_object(hdc_dst, old_dst)
+        let _ = Win32T3Gfx3Host.gdi_delete_object(composed)
+        let _ = Win32T3Gfx3Host.gdi_delete_dc(hdc_dst)
+        return E_INVALIDARG
+    }
+    let xd = (dst_w - src_w) / 2i32
+    let yd = (dst_h - src_h) / 2i32
+    let blended = Win32T3Gfx3Host.gdi_alpha_blend(
+        hdc_dst, xd, yd, src_w, src_h,
+        hdc_src, 0i32, 0i32, src_w, src_h,
+        BLEND_AC_SRC_ALPHA_OPAQUE,
+    )
+    let _ = Win32T3Gfx3Host.gdi_select_object(hdc_src, old_src)
+    let _ = Win32T3Gfx3Host.gdi_delete_dc(hdc_src)
+    let _ = Win32T3Gfx3Host.gdi_select_object(hdc_dst, old_dst)
+    let _ = Win32T3Gfx3Host.gdi_delete_dc(hdc_dst)
+    if !blended {
+        let _ = Win32T3Gfx3Host.gdi_delete_object(composed)
+        return E_INVALIDARG
+    }
+    let hr = dwm_set_iconic_thumbnail(mut st, hwnd, composed, 0u32)
+    let _ = Win32T3Gfx3Host.gdi_delete_object(composed)
+    hr
+}
+
+/// `#160` `DwmpSetIconicThumbnail(hwnd, hbitmap, color, min_width) -> HRESULT`.
+pub fn dwmp_set_iconic_thumbnail(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    hbm: u64,
+    color: u32,
+    min_width: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let saved = get_last_error()
+    let hr = set_shell_iconic_thumbnail_inner(mut st, hwnd, hbm, color, min_width)
+    set_last_error(saved)
+    hr
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnails & shared visuals
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ThumbProps {
+    flags: u32
+    dest: Rect
+    src: Rect
+    opacity: u8
+    visible: i32
+    client_only: i32
+}
+
+priv fn rec_in_thumb_props(va: u64) -> Option<ThumbProps> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let .Some(raw) = rec_in_bytes(va, THUMB_PROPS_SIZE) else { return .None }
+    let s = raw.view_of()
+    .Some(ThumbProps {
+        flags: std.bytes.load_u32_le(s, 0u64)
+        dest: Rect.new(
+            std.bytes.load_u32_le(s, 4u64).cast_signed(),
+            std.bytes.load_u32_le(s, 8u64).cast_signed(),
+            std.bytes.load_u32_le(s, 12u64).cast_signed(),
+            std.bytes.load_u32_le(s, 16u64).cast_signed(),
+        )
+        src: Rect.new(
+            std.bytes.load_u32_le(s, 20u64).cast_signed(),
+            std.bytes.load_u32_le(s, 24u64).cast_signed(),
+            std.bytes.load_u32_le(s, 28u64).cast_signed(),
+            std.bytes.load_u32_le(s, 32u64).cast_signed(),
+        )
+        opacity: s[36u64]
+        visible: std.bytes.load_u32_le(s, 37u64).cast_signed()
+        client_only: std.bytes.load_u32_le(s, 41u64).cast_signed()
+    })
+}
+
+priv fn merge_thumb_options(cur: ThumbOptions, ch: ThumbProps) -> Option<ThumbOptions> {
+    let next = cur
+    let mask = ch.flags
+    if (mask & bitnot32(0x1Fu32)) != 0u32 { return .None }
+    if (mask & 1u32) != 0u32 {
+        if !valid_region(ch.dest) { return .None }
+        next.has_destination = true
+        next.destination = ch.dest
+    }
+    if (mask & 2u32) != 0u32 {
+        if !valid_region(ch.src) || ch.src.left < 0i32 || ch.src.top < 0i32 { return .None }
+        next.has_source = true
+        next.source = ch.src
+    }
+    if (mask & 4u32) != 0u32 { next.opacity = ch.opacity }
+    if (mask & 8u32) != 0u32 { next.visible = ch.visible != WIN32_FALSE }
+    if (mask & 16u32) != 0u32 { next.client_only = ch.client_only != WIN32_FALSE }
+    .Some(next)
+}
+
+priv fn thumb_bounds(opts: ThumbOptions, dest: WindowInfo) -> Option<Rect> {
+    let r = if opts.has_destination {
+        opts.destination
+    } else {
+        let .Some((w, h)) = rect_dimensions(dest.client) else { return .None }
+        Rect.new(0i32, 0i32, w, h)
+    }
+    if valid_region(r) { .Some(r) } else { .None }
+}
+
+priv fn ep_desktop() -> ThumbEndpoint { ThumbEndpoint { hwnd: DESKTOP_HWND, generation: 0u64 } }
+
+priv fn ep_capture(hwnd: u64) -> Option<ThumbEndpoint> needs { Win32T3Gfx3Host } {
+    if hwnd == DESKTOP_HWND { return .Some(ep_desktop()) }
+    let .Some(w) = live_window(hwnd) else { return .None }
+    if (w.style & WS_CHILD) != 0u32 { return .None }
+    .Some(ThumbEndpoint { hwnd: w.hwnd, generation: w.generation })
+}
+
+priv fn ep_window(ep: ThumbEndpoint) -> Option<WindowInfo> needs { Win32T3Gfx3Host } {
+    if ep.hwnd == DESKTOP_HWND { return .None }
+    let .Some(w) = live_window(ep.hwnd) else { return .None }
+    if w.generation == ep.generation { .Some(w) } else { .None }
+}
+
+priv fn ep_valid(ep: ThumbEndpoint) -> bool needs { Win32T3Gfx3Host } {
+    ep.hwnd == DESKTOP_HWND || ep_window(ep).is_some()
+}
+
+priv fn ep_size(ep: ThumbEndpoint, client: bool) -> Option<(i32, i32)> needs { Win32T3Gfx3Host } {
+    if ep.hwnd == DESKTOP_HWND {
+        return rect_dimensions(Win32T3Gfx3Host.virtual_screen())
+    }
+    let .Some(w) = ep_window(ep) else { return .None }
+    rect_dimensions(if client { w.client } else { w.rect })
+}
+
+priv fn thumb_link_live(kind: ThumbLinkKind) -> bool needs { Win32T3Gfx3Host } {
+    match kind {
+        .None => true
+        .DComp(vid) => Win32T3Gfx3Host.dcomp_shared_visual_live(vid)
+        .Direct(lid) => Win32T3Gfx3Host.win32u_visual_lease_active(lid)
+    }
+}
+
+priv fn release_thumb_link(kind: ThumbLinkKind) needs { Win32T3Gfx3Host } {
+    if kind is .Direct(lid) {
+        Win32T3Gfx3Host.win32u_visual_lease_release(lid)
+    }
+}
+
+/// Prune dead thumbnail entries and release any retired direct visual leases.
+pub fn prune_dead_thumbnails(mut st: Win32T3Gfx3State) needs { Win32T3Gfx3Host } {
+    if st.destroyed { return }
+    let keys = st.thumbnails.keys()
+    for k in move keys {
+        let dead = match st.thumbnails.get_view(k) {
+            .Some(t) => !ep_valid(t.dest) || !ep_valid(t.source) || !thumb_link_live(t.link_kind)
+            .None => false
+        }
+        if dead {
+            if st.thumbnails.remove(k) is .Some(rec) {
+                release_thumb_link(rec.link_kind)
+            }
+        }
+    }
+}
+
+priv fn thumb_forget_window(mut st: Win32T3Gfx3State, hwnd: u64) needs { Win32T3Gfx3Host } {
+    let keys = st.thumbnails.keys()
+    for k in move keys {
+        let hit = match st.thumbnails.get_view(k) {
+            .Some(t) => t.dest.hwnd == hwnd || t.source.hwnd == hwnd
+            .None => false
+        }
+        if hit {
+            if st.thumbnails.remove(k) is .Some(rec) {
+                release_thumb_link(rec.link_kind)
+            }
+        }
+    }
+}
+
+priv fn remove_thumb_by_identity(
+    mut st: Win32T3Gfx3State,
+    handle: u64,
+    identity: u64,
+) -> bool needs { Win32T3Gfx3Host } {
+    let ok = match st.thumbnails.get_view(handle) {
+        .Some(t) => t.identity == identity
+        .None => false
+    }
+    if ok {
+        if st.thumbnails.remove(handle) is .Some(rec) {
+            release_thumb_link(rec.link_kind)
+        }
+        return true
+    }
+    false
+}
+
+/// Cross-slice hook mirroring `thumbnail::preflight_direct_id`.
+pub fn preflight_direct_id(st: Win32T3Gfx3State, id: u64) -> i32 {
+    if st.destroyed { return STATUS_INVALID_PARAMETER }
+    if st.thumbnails.contains(id) { return STATUS_INVALID_PARAMETER }
+    if st.thumbnails.len() >= MAX_THUMBNAILS { return STATUS_NO_MEMORY }
+    0i32
+}
+
+/// Cross-slice hook mirroring `thumbnail::insert_direct_thumbnail`. Returns `identity` or NTSTATUS error.
+pub fn insert_direct_thumbnail(
+    mut st: Win32T3Gfx3State,
+    id: u64,
+    dest: ThumbEndpoint,
+    source: ThumbEndpoint,
+    options: ThumbOptions,
+    on_desktop: bool,
+    lease_id: u64,
+) -> Option<u64> needs { Win32T3Gfx3Host } {
+    if st.destroyed { return .None }
+    prune_dead_thumbnails(mut st)
+    if st.thumbnails.contains(id) || st.thumbnails.len() >= MAX_THUMBNAILS { return .None }
+    let identity = alloc_thumb_identity(mut st)
+    st.thumbnails.insert(id, ThumbRecord {
+        identity
+        dest
+        source
+        options
+        link_kind: .Direct(lease_id)
+        on_desktop
+        desktop_include: Vec.new()
+        desktop_exclude: Vec.new()
+    })
+    .Some(identity)
+}
+
+/// Cross-slice hook mirroring `thumbnail::rollback_direct_if_identity`.
+pub fn rollback_direct_if_identity(
+    mut st: Win32T3Gfx3State,
+    handle: u64,
+    identity: u64,
+) -> bool needs { Win32T3Gfx3Host } {
+    if st.destroyed { return false }
+    remove_thumb_by_identity(mut st, handle, identity)
+}
+
+/// Cross-slice hook mirroring `thumbnail::request_iconic_for_direct`.
+pub fn request_iconic_for_direct(
+    mut st: Win32T3Gfx3State,
+    dest_hwnd: u64,
+    src_hwnd: u64,
+    options: ThumbOptions,
+) needs { Win32T3Gfx3Host } {
+    if st.destroyed || !options.visible || options.opacity == 0u8 { return }
+    let .Some(dw) = live_window(dest_hwnd) else { return }
+    let .Some(sw) = live_window(src_hwnd) else { return }
+    if thumb_bounds(options, dw) is .Some(rect) {
+        iconic_request_thumbnail(mut st, sw, rect)
+    }
+}
+
+priv fn thumb_is_live(st: Win32T3Gfx3State, handle: u64) -> bool needs { Win32T3Gfx3Host } {
+    let .Some(t) = st.thumbnails.get_view(handle) else { return false }
+    ep_valid(t.dest) && ep_valid(t.source) && thumb_link_live(t.link_kind)
+}
+
+/// `HRESULT WINAPI DwmRegisterThumbnail(HWND hwndDestination, HWND hwndSource, PHTHUMBNAIL phThumbnailId)`.
+pub fn dwm_register_thumbnail(
+    mut st: Win32T3Gfx3State,
+    dest_hwnd: u64,
+    src_hwnd: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    if dest_hwnd == src_hwnd || !rec_valid(out_va, 8u64, true) { return E_INVALIDARG }
+    let .Some(dest) = ep_capture(dest_hwnd) else { return E_INVALIDARG }
+    let .Some(src) = ep_capture(src_hwnd) else { return E_INVALIDARG }
+    prune_dead_thumbnails(mut st)
+    if st.thumbnails.len() >= MAX_THUMBNAILS { return E_OUTOFMEMORY }
+    let .Some(handle) = alloc_thumb_handle(mut st) else { return E_OUTOFMEMORY }
+    let identity = alloc_thumb_identity(mut st)
+    st.thumbnails.insert(handle, ThumbRecord {
+        identity
+        dest
+        source: src
+        options: ThumbOptions {}
+        link_kind: .None
+        on_desktop: false
+        desktop_include: Vec.new()
+        desktop_exclude: Vec.new()
+    })
+    if !ep_valid(dest) || !ep_valid(src) || !rec_out_u64(out_va, handle) {
+        let _ = remove_thumb_by_identity(mut st, handle, identity)
+        return E_INVALIDARG
+    }
+    S_OK
+}
+
+/// `HRESULT WINAPI DwmUnregisterThumbnail(HTHUMBNAIL hThumbnailId)`.
+pub fn dwm_unregister_thumbnail(
+    mut st: Win32T3Gfx3State,
+    handle: u64,
+) -> i32 needs { Win32T3Gfx3Host } {
+    let .Some(rec) = st.thumbnails.remove(handle) else { return E_INVALIDARG }
+    release_thumb_link(rec.link_kind)
+    S_OK
+}
+
+/// `HRESULT WINAPI DwmQueryThumbnailSourceSize(HTHUMBNAIL hThumbnail, PSIZE pSize)`.
+pub fn dwm_query_thumbnail_source_size(
+    st: Win32T3Gfx3State,
+    handle: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !thumb_is_live(st, handle) { return E_INVALIDARG }
+    let .Some(t) = st.thumbnails.get_view(handle) else { return E_INVALIDARG }
+    let .Some((w, h)) = ep_size(t.source, t.options.client_only) else { return E_INVALIDARG }
+    if !rec_out_i32_2(out_va, w, h) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `#162` `DwmpQueryWindowThumbnailSourceSize(hwndSource, fClientOnly, pSize) -> HRESULT`.
+pub fn dwmp_query_window_thumbnail_source_size(
+    source_hwnd: u64,
+    client_only: i32,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let .Some(ep) = ep_capture(source_hwnd) else { return E_INVALIDARG }
+    let .Some((w, h)) = ep_size(ep, client_only != WIN32_FALSE) else { return E_INVALIDARG }
+    if !rec_out_i32_2(out_va, w, h) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `#114` `DwmpQueryThumbnailType(hThumbnail, pType) -> HRESULT`.
+pub fn dwmp_query_thumbnail_type(
+    st: Win32T3Gfx3State,
+    handle: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !thumb_is_live(st, handle) { return E_INVALIDARG }
+    let .Some(t) = st.thumbnails.get_view(handle) else { return E_INVALIDARG }
+    let kind = match ep_window(t.source) {
+        .Some(sw) => iconic_thumbnail_type(st, sw)
+        .None => 0u32
+    }
+    if !rec_out_u32(out_va, kind) { return E_INVALIDARG }
+    S_OK
+}
+
+/// `HRESULT WINAPI DwmUpdateThumbnailProperties(HTHUMBNAIL, const DWM_THUMBNAIL_PROPERTIES*)`.
+pub fn dwm_update_thumbnail_properties(
+    mut st: Win32T3Gfx3State,
+    handle: u64,
+    props_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let .Some(changes) = rec_in_thumb_props(props_va) else { return E_INVALIDARG }
+    if !thumb_is_live(st, handle) { return E_INVALIDARG }
+    let .Some(rec) = st.thumbnails.remove(handle) else { return E_INVALIDARG }
+    let dest = ep_window(rec.dest)
+    let src = ep_window(rec.source)
+    if rec.on_desktop && (changes.flags & (2u32 | 16u32)) != 0u32 {
+        st.thumbnails.insert(handle, move rec)
+        return E_NOTIMPL
+    }
+    let dest_guest = match dest {
+        .Some(dw) => !dw.native
+        .None => false
+    }
+    let src_guest = match src {
+        .Some(sw) => !sw.native
+        .None => false
+    }
+    let guest_surface = dest_guest && (rec.on_desktop || src_guest)
+    let .Some(next) = merge_thumb_options(rec.options, changes) else {
+        st.thumbnails.insert(handle, move rec)
+        return E_INVALIDARG
+    }
+    if next.visible && !guest_surface {
+        st.thumbnails.insert(handle, move rec)
+        return E_NOTIMPL
+    }
+    rec.options = next
+    st.thumbnails.insert(handle, move rec)
+    if dest is .Some(dw) {
+        if src is .Some(sw) {
+            if next.visible && next.opacity != 0u8 {
+                if thumb_bounds(next, dw) is .Some(rect) {
+                    iconic_request_thumbnail(mut st, sw, rect)
+                }
+            }
+        }
+    }
+    S_OK
+}
+
+priv fn thumb_refresh_iconic(mut st: Win32T3Gfx3State, source: WindowInfo) needs { Win32T3Gfx3Host } {
+    let rects: Vec<Rect> = Vec.new()
+    for k in st.thumbnails.keys_view() {
+        let .Some(t) = st.thumbnails.get_view(k) else { continue }
+        if t.source.hwnd == source.hwnd && t.source.generation == source.generation
+            && t.options.visible && t.options.opacity != 0u8 && thumb_link_live(t.link_kind)
+        {
+            if ep_window(t.dest) is .Some(dw) {
+                if thumb_bounds(t.options, dw) is .Some(r) {
+                    rects.push(r)
+                }
+            }
+        }
+    }
+    for r in move rects {
+        iconic_request_thumbnail(mut st, source, r)
+    }
+}
+
+priv fn create_shared_visual_thumb(
+    mut st: Win32T3Gfx3State,
+    dest_hwnd: u64,
+    src_hwnd: u64,
+    options: ThumbOptions,
+    device_va: u64,
+    visual_out_va: u64,
+    handle_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !composition_enabled() { return DWM_E_COMPOSITIONDISABLED }
+    if !rec_valid(visual_out_va, 8u64, true)
+        || !rec_valid(handle_out_va, 8u64, true)
+        || !outputs_disjoint(visual_out_va, 8u64, handle_out_va, 8u64)
+        || src_hwnd == dest_hwnd
+    {
+        return E_INVALIDARG
+    }
+    let .Some(dest) = ep_capture(dest_hwnd) else { return E_INVALIDARG }
+    let .Some(src) = ep_capture(src_hwnd) else { return E_INVALIDARG }
+    let .Some(target) = ep_window(dest) else { return E_INVALIDARG }
+    let desktop = src.hwnd == DESKTOP_HWND
+    let input = ep_window(src)
+    if !desktop && input.is_none() { return E_INVALIDARG }
+    let input_native = match input {
+        .Some(iw) => iw.native
+        .None => false
+    }
+    if target.native || input_native { return E_NOTIMPL }
+
+    prune_dead_thumbnails(mut st)
+    if st.thumbnails.len() >= MAX_THUMBNAILS { return E_OUTOFMEMORY }
+    let .Some(handle) = alloc_thumb_handle(mut st) else { return E_OUTOFMEMORY }
+    let (visual_com_va, visual_id) = match Win32T3Gfx3Host.dcomp_create_shared_visual(device_va, handle) {
+        .Ok { visual_com_va, visual_id } => (visual_com_va, visual_id)
+        .Err(hr) => return hr
+        .Unavailable => return E_NOTIMPL
+    }
+    let identity = alloc_thumb_identity(mut st)
+    st.thumbnails.insert(handle, ThumbRecord {
+        identity
+        dest
+        source: src
+        options
+        link_kind: .DComp(visual_id)
+        on_desktop: desktop
+        desktop_include: Vec.new()
+        desktop_exclude: Vec.new()
+    })
+    if !ep_valid(dest) || !ep_valid(src)
+        || !rec_out_u64(visual_out_va, visual_com_va)
+        || !rec_out_u64(handle_out_va, handle)
+    {
+        let _ = rec_out_u64(visual_out_va, 0u64)
+        let _ = remove_thumb_by_identity(mut st, handle, identity)
+        Win32T3Gfx3Host.dcomp_release_shared_visual(visual_id, visual_com_va)
+        return E_INVALIDARG
+    }
+    if options.visible && options.opacity != 0u8 {
+        if input is .Some(sw) {
+            if thumb_bounds(options, target) is .Some(r) {
+                iconic_request_thumbnail(mut st, sw, r)
+            }
+        }
+    }
+    S_OK
+}
+
+/// `#147` `DwmpCreateSharedThumbnailVisual(dest, src, flags, props, device, visual, handle)`.
+pub fn dwmp_create_shared_thumbnail_visual(
+    mut st: Win32T3Gfx3State,
+    dest: u64,
+    src: u64,
+    flags: u32,
+    props_va: u64,
+    device_va: u64,
+    visual_va: u64,
+    handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if (flags != 0u32 && flags != 2u32) || src == DESKTOP_HWND { return E_INVALIDARG }
+    let .Some(changes) = rec_in_thumb_props(props_va) else { return E_INVALIDARG }
+    if (changes.flags & 0x0C00_0000u32) == 0x0C00_0000u32 { return E_INVALIDARG }
+    changes.flags = changes.flags & bitnot32(0x0C00_0000u32)
+    let .Some(options) = merge_thumb_options(ThumbOptions {}, changes) else { return E_INVALIDARG }
+    create_shared_visual_thumb(mut st, dest, src, options, device_va, visual_va, handle_va)
+}
+
+/// `#163` `DwmpCreateSharedVirtualDesktopVisual(dest, device, visual, handle)`.
+pub fn dwmp_create_shared_virtual_desktop_visual(
+    mut st: Win32T3Gfx3State,
+    dest: u64,
+    device_va: u64,
+    visual_va: u64,
+    handle_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    create_shared_visual_thumb(mut st, dest, DESKTOP_HWND, ThumbOptions {}, device_va, visual_va, handle_va)
+}
+
+priv fn read_hwnd_endpoint_list(
+    list_va: u64,
+    count: u32,
+    require_live: bool,
+) -> Option<Vec<ThumbEndpoint>> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if count > 4096u32 || (count != 0u32 && list_va == 0u64) { return .None }
+    let out: Vec<ThumbEndpoint> = Vec.with_capacity(count.to_u64())
+    for i in 0u64..count.to_u64() {
+        let .Some(addr) = checked_add64(list_va, i * 8u64) else { return .None }
+        let .Some(hwnd) = rec_in_u64(addr) else { return .None }
+        if ep_capture(hwnd) is .Some(ep) {
+            out.push(ep)
+        } else if require_live {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+/// `#164` `DwmpUpdateSharedVirtualDesktopVisual(handle, include, included, exclude, excluded, source, size)`.
+pub fn dwmp_update_shared_virtual_desktop_visual(
+    mut st: Win32T3Gfx3State,
+    handle: u64,
+    include_va: u64,
+    included: u32,
+    exclude_va: u64,
+    excluded: u32,
+    source_va: u64,
+    size_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(source_va, 16u64, true)
+        || !rec_valid(size_va, 8u64, true)
+        || !outputs_disjoint(source_va, 16u64, size_va, 8u64)
+    {
+        return E_INVALIDARG
+    }
+    if !thumb_is_live(st, handle) { return E_INVALIDARG }
+    let is_desk = match st.thumbnails.get_view(handle) {
+        .Some(t) => t.on_desktop
+        .None => false
+    }
+    if !is_desk { return E_INVALIDARG }
+    let .Some(inc) = read_hwnd_endpoint_list(include_va, included, true) else { return E_INVALIDARG }
+    let .Some(exc) = read_hwnd_endpoint_list(exclude_va, excluded, false) else { return E_INVALIDARG }
+    let screen = Win32T3Gfx3Host.virtual_screen()
+    if !valid_region(screen) { return E_INVALIDARG }
+    let ew = rect_width(screen)
+    let eh = rect_height(screen)
+    let .Some(rec) = st.thumbnails.remove(handle) else { return E_INVALIDARG }
+    if !thumb_link_live(rec.link_kind) || !rec.on_desktop
+        || !rec_out_rect(source_va, screen)
+        || !rec_out_i32_2(size_va, ew, eh)
+    {
+        st.thumbnails.insert(handle, move rec)
+        return E_INVALIDARG
+    }
+    rec.desktop_include = move inc
+    rec.desktop_exclude = move exc
+    rec.options.has_destination = true
+    rec.options.destination = Rect.new(0i32, 0i32, ew, eh)
+    rec.options.visible = true
+    st.thumbnails.insert(handle, move rec)
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnail composition
+// ---------------------------------------------------------------------------
+
+priv fn thumb_blend(
+    dest: u64,
+    target: Rect,
+    src: u64,
+    source: Rect,
+    opacity: u8,
+    alpha: bool,
+) -> bool needs { Win32T3Gfx3Host } {
+    if opacity == 0u8 { return true }
+    if !valid_region(target) || !valid_region(source) { return false }
+    let blend = (opacity.to_u32() << 16u32) | (if alpha { 1u32 << 24u32 } else { 0u32 })
+    Win32T3Gfx3Host.gdi_alpha_blend(
+        dest, target.left, target.top, rect_width(target), rect_height(target),
+        src, source.left, source.top, rect_width(source), rect_height(source),
+        blend,
+    )
+}
+
+priv fn placement_map_rect(p: SharedPlacement, r: Rect) -> Option<Rect> {
+    let vals: [f32; 4] = [
+        r.left.to_f32() * p.scale_x + p.offset_x
+        r.top.to_f32() * p.scale_y + p.offset_y
+        r.right.to_f32() * p.scale_x + p.offset_x
+        r.bottom.to_f32() * p.scale_y + p.offset_y
+    ]
+    let out: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+    for i in 0u64..4u64 {
+        if !f32_is_finite(vals[i]) || f32_abs(vals[i]) > 1_000_000_000.0f32 { return .None }
+        out[i] = f32_round_i32(vals[i])
+    }
+    .Some(Rect.new(out[0], out[1], out[2], out[3]))
+}
+
+priv fn ep_list_contains(list: [ThumbEndpoint], win: WindowInfo) -> bool {
+    for i in 0u64..list.len() {
+        if list[i].hwnd == win.hwnd && list[i].generation == win.generation { return true }
+    }
+    false
+}
+
+priv fn draw_desktop_thumb_list(
+    st: Win32T3Gfx3State,
+    dest_hwnd: u64,
+    dc: u64,
+    area: Rect,
+    opacity: u8,
+    include: [ThumbEndpoint],
+    exclude: [ThumbEndpoint],
+) -> bool needs { Win32T3Gfx3Host } {
+    let screen = Win32T3Gfx3Host.virtual_screen()
+    if !valid_region(screen) || !valid_region(area) { return true }
+    let sw = rect_width(screen).to_i64()
+    let sh = rect_height(screen).to_i64()
+    let aw = rect_width(area).to_i64()
+    let ah = rect_height(area).to_i64()
+    let wins = Win32T3Gfx3Host.top_level_windows()
+    let i = wins.len()
+    while i > 0u64 {
+        i -= 1u64
+        let hwnd = wins[i]
+        if hwnd == dest_hwnd || !Win32T3Gfx3Host.is_window_visible(hwnd) || Win32T3Gfx3Host.is_iconic(hwnd) {
+            continue
+        }
+        let .Some(win) = live_window(hwnd) else { continue }
+        let excl_peek = match dwm_setting(st, win, DWMWA_EXCLUDED_FROM_PEEK) {
+            .Some(v) => v != 0u32
+            .None => false
+        }
+        if win.native || dwm_cloaked(st, win) != 0u32 || excl_peek
+            || (include.len() > 0u64 && !ep_list_contains(include, win))
+            || ep_list_contains(exclude, win)
+        {
+            continue
+        }
+        let .Some(bounds) = Win32T3Gfx3Host.window_rect_screen(hwnd) else { continue }
+        if !valid_region(bounds) { continue }
+        let l = max_i32(bounds.left, screen.left)
+        let t = max_i32(bounds.top, screen.top)
+        let r = min_i32(bounds.right, screen.right)
+        let b = min_i32(bounds.bottom, screen.bottom)
+        if l >= r || t >= b { continue }
+        let src_r = Rect.new(l - bounds.left, t - bounds.top, r - bounds.left, b - bounds.top)
+        let tl = (area.left.to_i64() + (l.to_i64() - screen.left.to_i64()) * aw / sw).to_i32()
+        let tt = (area.top.to_i64() + (t.to_i64() - screen.top.to_i64()) * ah / sh).to_i32()
+        let tr = (area.left.to_i64() + (r.to_i64() - screen.left.to_i64()) * aw / sw).to_i32()
+        let tb = (area.top.to_i64() + (b.to_i64() - screen.top.to_i64()) * ah / sh).to_i32()
+        let target = Rect.new(tl, tt, tr, tb)
+        if !valid_region(target) { continue }
+        let input = Win32T3Gfx3Host.get_window_dc(hwnd)
+        if input == 0u64 { return false }
+        let ok = thumb_blend(dc, target, input, src_r, opacity, false)
+        Win32T3Gfx3Host.release_dc(hwnd, input)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn draw_single_thumb(
+    st: Win32T3Gfx3State,
+    handle: u64,
+    dest: WindowInfo,
+    dc: u64,
+    has_place: bool,
+    place: SharedPlacement,
+) -> bool needs { Win32T3Gfx3Host } {
+    let .Some(t) = st.thumbnails.get_view(handle) else { return true }
+    let .Some(base_target) = thumb_bounds(t.options, dest) else { return true }
+    let target = base_target
+    let saved_dc = 0i32
+    if has_place {
+        let .Some(mapped) = placement_map_rect(place, target) else { return true }
+        if !valid_region(mapped) { return true }
+        target = mapped
+        if place.has_clip {
+            if place.clip.left >= place.clip.right || place.clip.top >= place.clip.bottom { return true }
+            saved_dc = Win32T3Gfx3Host.gdi_save_dc(dc)
+            if saved_dc == 0i32 { return false }
+            if Win32T3Gfx3Host.gdi_intersect_clip_rect(dc, place.clip.left, place.clip.top, place.clip.right, place.clip.bottom) == 0i32 {
+                let _ = Win32T3Gfx3Host.gdi_restore_dc(dc, saved_dc)
+                return false
+            }
+        }
+    }
+    let ok = true
+    if t.on_desktop {
+        ok = draw_desktop_thumb_list(st, dest.hwnd, dc, target, t.options.opacity, t.desktop_include.view_of(), t.desktop_exclude.view_of())
+    } else if ep_window(t.source) is .Some(src) {
+        if dwm_cloaked(st, src) == 0u32 {
+            let drew_iconic = false
+            if iconic_enabled(st, src) {
+                if st.iconic_windows.get_view(src.hwnd) is .Some(ic) {
+                    if ic.generation == src.generation && ic.has_thumbnail {
+                        ok = draw_iconic_bitmap(dc, ic.thumbnail, target, t.options.opacity)
+                        drew_iconic = true
+                    }
+                }
+            }
+            if !drew_iconic {
+                if ep_size(t.source, t.options.client_only) is .Some((w, h)) {
+                    let sr = if t.options.has_source { t.options.source } else { Rect.new(0i32, 0i32, w, h) }
+                    sr.right = min_i32(sr.right, w)
+                    sr.bottom = min_i32(sr.bottom, h)
+                    if valid_region(sr) {
+                        let inp = if t.options.client_only { Win32T3Gfx3Host.get_dc(src.hwnd) } else { Win32T3Gfx3Host.get_window_dc(src.hwnd) }
+                        if inp == 0u64 {
+                            ok = false
+                        } else {
+                            ok = thumb_blend(dc, target, inp, sr, t.options.opacity, false)
+                            Win32T3Gfx3Host.release_dc(src.hwnd, inp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if saved_dc != 0i32 {
+        return Win32T3Gfx3Host.gdi_restore_dc(dc, saved_dc) && ok
+    }
+    ok
+}
+
+@derive(Copy, Eq, Show)
+priv struct ThumbDrawItem {
+    handle: u64
+    tier: u8
+    order: u64
+    identity: u64
+    has_place: bool
+    place: SharedPlacement
+}
+
+priv fn thumb_item_lt(a: ThumbDrawItem, b: ThumbDrawItem) -> bool {
+    if a.tier != b.tier { return a.tier < b.tier }
+    if a.order != b.order { return a.order < b.order }
+    a.identity < b.identity
+}
+
+priv fn thumb_compose(mut st: Win32T3Gfx3State, dest: WindowInfo, dc: u64) -> bool needs { Win32T3Gfx3Host } {
+    let items: Vec<ThumbDrawItem> = Vec.new()
+    for handle in st.thumbnails.keys_view() {
+        let .Some(t) = st.thumbnails.get_view(handle) else { continue }
+        if t.dest.hwnd != dest.hwnd || t.dest.generation != dest.generation
+            || !t.options.visible || t.options.opacity == 0u8
+        {
+            continue
+        }
+        match t.link_kind {
+            .None => items.push(ThumbDrawItem { handle, tier: 1u8, order: 0u64, identity: t.identity, has_place: false, place: SharedPlacement {} })
+            .Direct(lid) => {
+                if Win32T3Gfx3Host.win32u_visual_lease_active(lid) {
+                    items.push(ThumbDrawItem { handle, tier: 1u8, order: 0u64, identity: t.identity, has_place: false, place: SharedPlacement {} })
+                }
+            }
+            .DComp(vid) => {
+                if Win32T3Gfx3Host.dcomp_shared_visual_placement(vid, handle) is .Some(p) {
+                    if p.hwnd == dest.hwnd {
+                        items.push(ThumbDrawItem {
+                            handle
+                            tier: if p.topmost { 2u8 } else { 0u8 }
+                            order: p.order
+                            identity: t.identity
+                            has_place: true
+                            place: p
+                        })
+                    }
+                }
+            }
+        }
+    }
+    // Insertion sort by (tier, order, identity) for deterministic Z-order.
+    for i in 1u64..items.len() {
+        let key = items[i]
+        let j = i
+        while j > 0u64 && thumb_item_lt(key, items[j - 1u64]) {
+            items.items[j] = items[j - 1u64]
+            j -= 1u64
+        }
+        items.items[j] = key
+    }
+    for i in 0u64..items.len() {
+        let it = items[i]
+        if !draw_single_thumb(st, it.handle, dest, dc, it.has_place, it.place) { return false }
+    }
+    true
+}

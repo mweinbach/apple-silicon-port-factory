@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from db/win32_apis.tsv, crates/win32-rt/src/misc/ddraw.rs, and
+// crates/win32-rt/src/misc/dwmapi.rs (Wine 12.0-rc2 ddraw.spec / dwmapi.spec).
+// Copyright 1997-1999 Marcus Meissner, 2006 Stefan Doesinger, 2007 Andras Kovacs,
+// 2020 Zhiyi Zhang for CodeWeavers, and the Wine project authors.
+
+/// Range-split Win64 ABI dispatch (`<= 28` arms per `match`) for all `70`
+/// primary exports (`19` `ddraw.dll` + `51` `dwmapi.dll`) plus the internal
+/// `DSOUND_SUBCLASS_WNDPROC_VA` callback token. Max arity: `7` integer/pointer
+/// args (zero XMM, zero sret).
+namespace win32_t3_gfx_3
+
+priv fn dispatch_ddraw(
+    mut st: Win32T3Gfx3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    match id {
+        0u32 => .Some(ddhal32_vid_mem_alloc(mut st, a.rcx, a.i32(1u64), a.u32(2u64), a.u32(3u64)))
+        1u32 => {
+            ddhal32_vid_mem_free(mut st, a.rcx, a.i32(1u64), a.r8)
+            .Some(0u64)
+        }
+        2u32 => .Some(i32_to_rax(dd_internal_lock(mut st, a.rcx, a.rdx)))
+        3u32 => .Some(i32_to_rax(dd_internal_unlock(mut st, a.rcx)))
+        4u32 => .Some(i32_to_rax(dsound_help(mut st, a.rcx, a.rdx, a.u32(2u64))))
+        5u32 => .Some(i32_to_rax(ddraw_dll_register_server()))
+        6u32 => .Some(i32_to_rax(ddraw_dll_unregister_server()))
+        7u32 => .Some(get_next_mip_map(a.rcx))
+        8u32 => .Some(i32_to_rax(get_surface_from_dc(a.rcx, a.rdx, a.r8)))
+        9u32 => .Some(heap_vid_mem_alloc_aligned(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64)))
+        10u32 => .Some(i32_to_rax(internal_lock(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64))))
+        11u32 => .Some(i32_to_rax(internal_unlock(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64))))
+        12u32 => .Some(i32_to_rax(late_allocate_surface_mem(mut st, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64))))
+        13u32 => .Some(vid_mem_alloc(mut st, a.rcx, a.u32(1u64), a.u32(2u64)))
+        14u32 => .Some(vid_mem_amount_free(st, a.rcx).to_u64())
+        15u32 => {
+            vid_mem_fini(mut st, a.rcx)
+            .Some(0u64)
+        }
+        16u32 => {
+            vid_mem_free(mut st, a.rcx, a.rdx)
+            .Some(0u64)
+        }
+        17u32 => .Some(vid_mem_init(mut st, a.u32(0u64), a.rdx, a.r8, a.u32(3u64), a.u32(4u64)))
+        18u32 => .Some(vid_mem_largest_free(st, a.rcx).to_u64())
+        _ => .None
+    }
+}
+
+priv fn dispatch_dwmapi_ord(
+    mut st: Win32T3Gfx3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    match id {
+        19u32 => .Some(i32_to_rax(dwmp_is_composition_capable(a.rcx, a.rdx))) // #106
+        20u32 => .Some(i32_to_rax(dwmp_get_global_state(st, a.rcx))) // #107
+        21u32 => .Some(i32_to_rax(dwmp_activate_live_preview(mut st, a.i32(0u64), a.rdx, a.r8, a.u32(3u64), a.arg(4u64)))) // #113
+        22u32 => .Some(i32_to_rax(dwmp_query_thumbnail_type(st, a.rcx, a.rdx))) // #114
+        23u32 => .Some(i32_to_rax(dwmp_register_thumbnail(mut st, a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64)))) // #124
+        24u32 => .Some(i32_to_rax(dwmp_get_colorization_parameters(st, a.rcx))) // #127
+        25u32 => .Some(i32_to_rax(dwmp_set_colorization_parameters(mut st, a.rcx, a.i32(1u64)))) // #131
+        26u32 => .Some(i32_to_rax(dwmp_get_composition_timing_info_ex(a.rcx, a.rdx))) // #132
+        27u32 => .Some(i32_to_rax(dwmp_begin_transition_request(mut st, a.i32(0u64)))) // #138
+        28u32 => .Some(i32_to_rax(dwmp_set_transition(a.rcx, a.u32(1u64)))) // #139
+        29u32 => .Some(i32_to_rax(dwmp_end_transition_request(mut st, a.i32(0u64)))) // #140
+        30u32 => .Some(i32_to_rax(dwmp_set_transition_ex(
+            a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ))) // #141
+        31u32 => .Some(i32_to_rax(dwmp_update_desktop_thumbnail(
+            mut st, a.rcx, a.rdx, a.r8, low_u8(a.r9), a.u32(4u64),
+        ))) // #142
+        32u32 => .Some(i32_to_rax(dwmp_begin_transition_request_with_guid(mut st, a.i32(0u64), a.rdx))) // #145
+        33u32 => .Some(i32_to_rax(dwm_invalidate_iconic_bitmaps(mut st, a.rcx))) // #146
+        34u32 => .Some(i32_to_rax(dwmp_create_shared_thumbnail_visual(
+            mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ))) // #147
+        35u32 => .Some(i32_to_rax(dwmp_begin_transition_request_with_clock(mut st, a.i32(0u64), a.rdx, a.r8))) // #148
+        36u32 => .Some(i32_to_rax(dwmp_create_animation_clock(mut st, a.rcx, a.u32(1u64)))) // #150
+        37u32 => .Some(i32_to_rax(dwmp_begin_animation_clock(mut st, a.rcx, a.u32(1u64)))) // #151
+        38u32 => .Some(i32_to_rax(dwmp_end_animation_clock(mut st, a.rcx))) // #152
+        39u32 => .Some(i32_to_rax(dwmp_get_animation_clock_time(mut st, a.rcx, a.u32(1u64), a.r8))) // #153
+        40u32 => .Some(i32_to_rax(dwmp_set_animation_clock_time(mut st, a.rcx, a.u32(1u64), a.r8))) // #154
+        41u32 => .Some(i32_to_rax(dwmp_get_animation_clock_token(mut st, a.rcx, a.rdx))) // #155
+        42u32 => .Some(i32_to_rax(dwmp_update_accent_blur_rect(mut st, a.rcx, a.rdx))) // #159
+        43u32 => .Some(i32_to_rax(dwmp_set_iconic_thumbnail(mut st, a.rcx, a.rdx, a.u32(2u64), a.i32(3u64)))) // #160
+        44u32 => .Some(i32_to_rax(dwmp_query_window_thumbnail_source_size(a.rcx, a.i32(1u64), a.r8))) // #162
+        45u32 => .Some(i32_to_rax(dwmp_create_shared_virtual_desktop_visual(mut st, a.rcx, a.rdx, a.r8, a.r9))) // #163
+        46u32 => .Some(i32_to_rax(dwmp_update_shared_virtual_desktop_visual(
+            mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64),
+        ))) // #164
+        _ => .None
+    }
+}
+
+priv fn dispatch_dwmapi_named(
+    mut st: Win32T3Gfx3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    match id {
+        47u32 => .Some(i32_to_rax(dwm_attach_mil_content(a.rcx)))
+        48u32 => .Some(i32_to_rax(dwm_def_window_proc(st, a.rcx, a.u32(1u64), a.r8, a.i64(3u64), a.arg(4u64))))
+        49u32 => .Some(i32_to_rax(dwm_detach_mil_content(a.rcx)))
+        50u32 => .Some(i32_to_rax(dwm_enable_blur_behind_window(mut st, a.rcx, a.rdx)))
+        51u32 => .Some(i32_to_rax(dwm_enable_mmcss(mut st, a.i32(0u64))))
+        52u32 => .Some(i32_to_rax(dwm_get_graphics_stream_client(a.u32(0u64), a.rdx)))
+        53u32 => .Some(i32_to_rax(dwm_get_graphics_stream_transform_hint(a.u32(0u64), a.rdx)))
+        54u32 => .Some(i32_to_rax(dwm_get_transport_attributes(mut st, a.rcx, a.rdx, a.r8)))
+        55u32 => .Some(i32_to_rax(dwm_invalidate_iconic_bitmaps(mut st, a.rcx)))
+        56u32 => .Some(i32_to_rax(dwm_query_thumbnail_source_size(st, a.rcx, a.rdx)))
+        57u32 => .Some(i32_to_rax(dwm_register_thumbnail(mut st, a.rcx, a.rdx, a.r8)))
+        58u32 => .Some(i32_to_rax(dwm_set_iconic_live_preview_bitmap(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64))))
+        59u32 => .Some(i32_to_rax(dwm_set_iconic_thumbnail(mut st, a.rcx, a.rdx, a.u32(2u64))))
+        60u32 => .Some(i32_to_rax(dwm_show_contact(mut st, a.u32(0u64), a.u32(1u64))))
+        61u32 => .Some(i32_to_rax(dwm_tether_text_contact(mut st, a.u32(0u64), a.i32(1u64), a.r8, a.u32(3u64)))) // #156
+        62u32 => .Some(i32_to_rax(dwm_unregister_thumbnail(mut st, a.rcx)))
+        63u32 => .Some(i32_to_rax(dwm_update_thumbnail_properties(mut st, a.rcx, a.rdx)))
+        64u32 => .Some(i32_to_rax(dwmp_allocate_security_descriptor(a.rcx, a.u32(1u64)))) // #136
+        65u32 => .Some(i32_to_rax(dwmp_dx_get_window_shared_surface(
+            mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64),
+        ))) // #100
+        66u32 => .Some(i32_to_rax(dwmp_dx_update_window_shared_surface(
+            mut st, a.rcx, a.rdx, a.u32(2u64), a.r9, a.arg(4u64),
+        ))) // #101
+        67u32 => .Some(i32_to_rax(dwmp_dxgi_is_thread_desktop_composited(a.rcx))) // #128
+        68u32 => .Some(i32_to_rax(dwmp_free_security_descriptor(a.rcx))) // #137
+        69u32 => .Some(i32_to_rax(dwmp_render_flick(mut st, a.u32(0u64), a.rdx))) // #135
+        _ => .None
+    }
+}
+
+/// Dispatch dense slot `id` (`0..70`) using the active `Win32T3Gfx3Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Win32T3Gfx3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if st.destroyed { return .None }
+    if id < 19u32 { return dispatch_ddraw(mut st, id, a) }
+    if id < 47u32 { return dispatch_dwmapi_ord(mut st, id, a) }
+    if id < 70u32 { return dispatch_dwmapi_named(mut st, id, a) }
+    .None
+}
+
+/// Dispatch dense slot `id` (`0..70`) using fail-closed `Win32T3Gfx3Host.Unavailable`.
+pub fn dispatch_by_id(
+    mut st: Win32T3Gfx3State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3Gfx3Host.Unavailable } {
+        dispatch_by_id_with_host(mut st, id, a)
+    }
+}
+
+/// Dispatch a VA relative to `(base, stride)` (or `DSOUND_SUBCLASS_WNDPROC_VA`)
+/// using the active `Win32T3Gfx3Host`.
+pub fn dispatch_va_at_with_host(
+    mut st: Win32T3Gfx3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if st.destroyed { return .None }
+    if va == DSOUND_SUBCLASS_WNDPROC_VA {
+        return .Some(i64_to_rax(dsound_subclass_wndproc(mut st, a.rcx, a.u32(1u64), a.r8, a.i64(3u64))))
+    }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a VA relative to `(base, stride)` using `Win32T3Gfx3Host.Unavailable`.
+pub fn dispatch_va_at(
+    mut st: Win32T3Gfx3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3Gfx3Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, base, stride, va, a)
+    }
+}
+
+/// Dispatch a default-band VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) using the
+/// active `Win32T3Gfx3Host`.
+pub fn dispatch_va_with_host(
+    mut st: Win32T3Gfx3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch a default-band VA using fail-closed `Win32T3Gfx3Host.Unavailable`.
+pub fn dispatch_va(
+    mut st: Win32T3Gfx3State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3Gfx3Host.Unavailable } {
+        dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    }
+}
+
+/// Alias of `dispatch_va_with_host`.
+pub fn dispatch_token_with_host(
+    mut st: Win32T3Gfx3State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    dispatch_va_with_host(mut st, token, a)
+}
+
+/// Alias of `dispatch_va`.
+pub fn dispatch_token(
+    mut st: Win32T3Gfx3State,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, a)
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using the active `Win32T3Gfx3Host`.
+pub fn dispatch_host_call_with_host(
+    mut st: Win32T3Gfx3State,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    dispatch_va_with_host(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch an `InterpStop.HostCall` frame using `Win32T3Gfx3Host.Unavailable`.
+pub fn dispatch_host_call(
+    mut st: Win32T3Gfx3State,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    dispatch_va(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` using the active
+/// `Win32T3Gfx3Host`, writing `RAX`. Returns `false` if outside band or destroyed.
+pub fn dispatch_context_with_host(
+    mut st: Win32T3Gfx3State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let .Some(rax) = dispatch_va_with_host(mut st, va, Win64Args.from_context(ctx)) else {
+        return false
+    }
+    ctx.gpr[win32_abi_core.RAX] = rax
+    true
+}
+
+/// Dispatch a default-band VA against `win32_abi_core.Context` using
+/// `Win32T3Gfx3Host.Unavailable`.
+pub fn dispatch_context(
+    mut st: Win32T3Gfx3State,
+    va: u64,
+    mut ctx: win32_abi_core.Context,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { Win32T3Gfx3Host.Unavailable } {
+        dispatch_context_with_host(mut st, va, mut ctx)
+    }
+}
+
+/// Dispatch a named export on `dll` using `Win32T3Gfx3Host.Unavailable`.
+pub fn dispatch_by_name(
+    mut st: Win32T3Gfx3State,
+    dll: str,
+    name: str,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_name(dll, name) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}
+
+/// Dispatch a fixed-ordinal export on `dll` using the active `Win32T3Gfx3Host`.
+pub fn dispatch_by_ordinal_with_host(
+    mut st: Win32T3Gfx3State,
+    dll: str,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let .Some(id) = export_id_by_ordinal(dll, ordinal) else { return .None }
+    dispatch_by_id_with_host(mut st, id, a)
+}
+
+/// Dispatch a fixed-ordinal export on `dll` using `Win32T3Gfx3Host.Unavailable`.
+pub fn dispatch_by_ordinal(
+    mut st: Win32T3Gfx3State,
+    dll: str,
+    ordinal: u16,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(id) = export_id_by_ordinal(dll, ordinal) else { return .None }
+    dispatch_by_id(mut st, id, a)
+}

@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dwmapi/record.rs,
+// crates/win32-rt/src/misc/ddraw/retail51.rs, and
+// crates/win32-rt/src/kernel32/process.rs (adapted from Wine 12.0-rc2).
+// Copyright 2007 Andras Kovacs, 2020 Zhiyi Zhang for CodeWeavers,
+// and the Wine project authors.
+
+/// Checked and wrapping arithmetic, unaligned-safe (`align 1`)
+/// `port_guest_mem` helpers, `record::valid`/`input`/`output` equivalents,
+/// `GuestHeap` helpers, TEB/PEB/LastError helpers, and `Rect`/`Guid16` utils.
+namespace win32_t3_gfx_3
+
+priv const MAX_ACCESSIBLE_BYTES: u64 = 0x7FFF_FFFFu64
+priv const RECORD_MIN_ADDR: u64 = 0x1_0000u64 // > u16::MAX
+
+priv fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_add(a, b)).ok()
+}
+
+priv fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    if a < b { .None } else { .Some(a - b) }
+}
+
+priv fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try std.u64.checked_mul(a, b)).ok()
+}
+
+priv fn checked_add32(a: u32, b: u32) -> Option<u32> {
+    (try std.u32.checked_add(a, b)).ok()
+}
+
+priv fn checked_mul32(a: u32, b: u32) -> Option<u32> {
+    (try std.u32.checked_mul(a, b)).ok()
+}
+
+priv fn checked_add_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() + b.to_i64()
+    if s < std.i32.MIN.to_i64() || s > std.i32.MAX.to_i64() { .None } else { .Some(s.to_i32()) }
+}
+
+priv fn checked_sub_i32(a: i32, b: i32) -> Option<i32> {
+    let s = a.to_i64() - b.to_i64()
+    if s < std.i32.MIN.to_i64() || s > std.i32.MAX.to_i64() { .None } else { .Some(s.to_i32()) }
+}
+
+priv fn checked_abs_i32(a: i32) -> Option<i32> {
+    if a == std.i32.MIN { .None } else if a < 0i32 { .Some(0i32 - a) } else { .Some(a) }
+}
+
+priv fn i64_to_i32_checked(v: i64) -> Option<i32> {
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() { .None } else { .Some(v.to_i32()) }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    (try std.i64.checked_add(a, b)).ok()
+}
+
+priv fn checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    if b == std.i64.MIN {
+        if a < 0i64 { .Some(wrap_sub64(a.cast_unsigned(), b.cast_unsigned()).cast_signed()) } else { .None }
+    } else {
+        checked_add_i64(a, 0i64 - b)
+    }
+}
+
+priv fn checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    (try std.i64.checked_mul(a, b)).ok()
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    checked_add32(a, b) ?? std.u32.MAX
+}
+
+priv fn sat_mul_u32(a: u32, b: u32) -> u32 {
+    checked_mul32(a, b) ?? std.u32.MAX
+}
+
+priv fn sat_sub_u32(a: u32, b: u32) -> u32 {
+    if a > b { a - b } else { 0u32 }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    checked_add64(a, b) ?? std.u64.MAX
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    checked_mul64(a, b) ?? std.u64.MAX
+}
+
+priv fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s < std.i32.MIN.to_i64() { std.i32.MIN } else if s > std.i32.MAX.to_i64() { std.i32.MAX } else { s.to_i32() }
+}
+
+priv fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() - b.to_i64()
+    if s < std.i32.MIN.to_i64() { std.i32.MIN } else if s > std.i32.MAX.to_i64() { std.i32.MAX } else { s.to_i32() }
+}
+
+priv fn sat_mul_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() * b.to_i64()
+    if s < std.i32.MIN.to_i64() { std.i32.MIN } else if s > std.i32.MAX.to_i64() { std.i32.MAX } else { s.to_i32() }
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    match checked_add_i64(a, b) {
+        .Some(v) => v
+        .None => if b >= 0i64 { std.i64.MAX } else { std.i64.MIN }
+    }
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    match checked_sub_i64(a, b) {
+        .Some(v) => v
+        .None => if b < 0i64 { std.i64.MAX } else { std.i64.MIN }
+    }
+}
+
+priv fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    match checked_mul_i64(a, b) {
+        .Some(v) => v
+        .None => if (a < 0i64) == (b < 0i64) { std.i64.MAX } else { std.i64.MIN }
+    }
+}
+
+priv fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 { min_i32(max_i32(v, lo), hi) }
+priv fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+priv fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 { min_u32(max_u32(v, lo), hi) }
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+priv fn abs_i32_i32(v: i32) -> i32 { if v < 0i32 { wrap_neg_i32(v) } else { v } }
+
+@overflow(wrap)
+priv fn wrap_add32(a: u32, b: u32) -> u32 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub32(a: u32, b: u32) -> u32 { a - b }
+
+@overflow(wrap)
+priv fn wrap_neg_i32(a: i32) -> i32 { 0i32 - a }
+
+@overflow(wrap)
+priv fn wrap_add64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul64(a: u64, b: u64) -> u64 { a * b }
+
+priv fn bitnot32(v: u32) -> u32 { v ^ 0xFFFF_FFFFu32 }
+priv fn low_u32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+priv fn low_u16(v: u64) -> u16 { (v & 0xFFFFu64).to_u16() }
+priv fn low_u8(v: u64) -> u8 { (v & 0xFFu64).to_u8() }
+priv fn i32_to_rax(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+priv fn i64_to_rax(v: i64) -> u64 { v.cast_unsigned() }
+priv fn bool_to_win32(v: bool) -> i32 { if v { WIN32_TRUE } else { WIN32_FALSE } }
+
+priv fn hresult_from_win32(error: u32) -> i32 {
+    if error == 0u32 {
+        S_OK
+    } else if error.cast_signed() < 0i32 {
+        error.cast_signed()
+    } else {
+        (0x8007_0000u32 | (error & 0xFFFFu32)).cast_signed()
+    }
+}
+
+priv fn hresult_from_nt(status: i32) -> i32 {
+    (status.cast_unsigned() | 0x1000_0000u32).cast_signed()
+}
+
+/// Exact Windows `MulDiv(a, b, c)`: 64-bit product, round half away from zero.
+priv fn mul_div_i32(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0i32 { return -1i32 }
+    let r = a.to_i64() * b.to_i64()
+    let c64 = c.to_i64()
+    let c_abs = if c64 < 0i64 { 0i64 - c64 } else { c64 }
+    let c_sign = if c64 < 0i64 { -1i64 } else { 1i64 }
+    let q = if (r < 0i64) != (c64 < 0i64) {
+        (r - (c_abs / 2i64) * c_sign) / c64
+    } else {
+        (r + c64 / 2i64) / c64
+    }
+    if q > std.i32.MAX.to_i64() || q < std.i32.MIN.to_i64() { -1i32 } else { q.to_i32() }
+}
+
+priv fn align_up_u64(value: u64, align: u64) -> Option<u64> {
+    if align <= 1u64 { return .Some(value) }
+    let rem = value % align
+    if rem == 0u64 { .Some(value) } else { checked_add64(value, align - rem) }
+}
+
+priv fn align_up_u32(value: u32, align: u32) -> Option<u32> {
+    if align <= 1u32 { return .Some(value) }
+    let rem = value % align
+    if rem == 0u32 { .Some(value) } else { checked_add32(value, align - rem) }
+}
+
+priv fn premul_u8(ch: u8, alpha: u8) -> u8 {
+    ((ch.to_u32() * alpha.to_u32() + 127u32) / 255u32).to_u8()
+}
+
+priv fn f32_is_finite(v: f32) -> bool {
+    (std.f32.to_bits(v) & 0x7F80_0000u32) != 0x7F80_0000u32
+}
+
+priv fn f32_abs(v: f32) -> f32 {
+    if v < 0.0f32 { 0.0f32 - v } else { v }
+}
+
+priv fn f32_round_i32(v: f32) -> i32 {
+    if v >= 0.0f32 { (v + 0.5f32).to_i32() } else { (v - 0.5f32).to_i32() }
+}
+
+priv fn f32_round_i32_clamped(v: f32) -> i32 {
+    if !f32_is_finite(v) { return 0i32 }
+    if v >= 2_000_000_000.0f32 { return std.i32.MAX }
+    if v <= -2_000_000_000.0f32 { return std.i32.MIN }
+    f32_round_i32(v)
+}
+
+// ---------------------------------------------------------------------------
+// Rect & Guid16 helpers
+// ---------------------------------------------------------------------------
+
+priv fn rect_width(r: Rect) -> i32 { sat_sub_i32(r.right, r.left) }
+priv fn rect_height(r: Rect) -> i32 { sat_sub_i32(r.bottom, r.top) }
+
+priv fn rect_contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+priv fn rect_equals(a: Rect, b: Rect) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+priv fn rect_intersects(a: Rect, b: Rect) -> bool {
+    if a.left >= a.right || a.top >= a.bottom || b.left >= b.right || b.top >= b.bottom {
+        return false
+    }
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+priv fn rect_dimensions(r: Rect) -> Option<(i32, i32)> {
+    let .Some(w) = checked_sub_i32(r.right, r.left) else { return .None }
+    let .Some(h) = checked_sub_i32(r.bottom, r.top) else { return .None }
+    if w >= 0i32 && h >= 0i32 { .Some((w, h)) } else { .None }
+}
+
+priv fn valid_region(r: Rect) -> bool {
+    let .Some((w, h)) = rect_dimensions(r) else { return false }
+    w > 0i32 && h > 0i32 && w <= 32768i32 && h <= 32768i32
+        && (w.to_i64() * h.to_i64()) <= (64i64 * 1024i64 * 1024i64)
+}
+
+priv fn guid_is_null(g: Guid16) -> bool { g.lo == 0u64 && g.hi == 0u64 }
+
+priv fn guid_eq(a: Guid16, b: Guid16) -> bool { a.lo == b.lo && a.hi == b.hi }
+
+priv fn unpack_point(packed: u64) -> Point {
+    Point {
+        x: low_u32(packed).cast_signed()
+        y: low_u32(packed >> 32u64).cast_signed()
+    }
+}
+
+priv fn pack_point(pt: Point) -> u64 {
+    (pt.y.cast_unsigned().to_u64() << 32u64) | pt.x.cast_unsigned().to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// TEB / LastError / TID / PID / SessionId / QPC helpers
+// ---------------------------------------------------------------------------
+
+/// Write `code` into the calling thread's Win32 `LastError` (fast TLS slot 3).
+pub fn set_last_error(code: u32) needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_set_last_error(code)
+}
+
+/// Read the calling thread's Win32 `LastError` (fast TLS slot 3).
+pub fn get_last_error() -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_rt_base.tls_get_last_error()
+}
+
+priv fn current_tid_u32() -> u32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if Win32T3Gfx3Host.current_thread_id() is .Some(tid) {
+        if tid != 0u32 && tid != std.u32.MAX { return tid }
+    }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        if checked_add64(teb_va, win32_abi_core.TEB_CLIENT_ID_THREAD) is .Some(tid_va) {
+            if guest_rd_u64(tid_va) is .Some(raw) {
+                let t32 = low_u32(raw)
+                if t32 != 0u32 && t32 != std.u32.MAX { return t32 }
+            }
+        }
+    }
+    let os_tid = low_u32(port_guest_mem.thr_self_id())
+    if os_tid == 0u32 || os_tid == std.u32.MAX { 1u32 } else { os_tid }
+}
+
+priv fn current_pid_u32() -> u32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if Win32T3Gfx3Host.current_process_id() is .Some(pid) {
+        if pid != 0u32 { return pid }
+    }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        if checked_add64(teb_va, win32_abi_core.TEB_CLIENT_ID_PROCESS) is .Some(pid_va) {
+            if guest_rd_u64(pid_va) is .Some(raw) {
+                return low_u32(raw)
+            }
+        }
+    }
+    0u32
+}
+
+priv fn current_peb_session_id() -> u32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if Win32T3Gfx3Host.peb_session_id() is .Some(sid) {
+        return sid
+    }
+    let teb_va = win32_rt_base.tls_get_teb()
+    if teb_va != 0u64 {
+        if checked_add64(teb_va, win32_abi_core.TEB_PEB) is .Some(peb_slot) {
+            if guest_rd_u64(peb_slot) is .Some(peb_va) {
+                if peb_va != 0u64 {
+                    if checked_add64(peb_va, win32_abi_core.PEB_SESSION_ID) is .Some(sid_va) {
+                        if guest_rd_u32(sid_va) is .Some(sid) {
+                            return sid
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0u32
+}
+
+priv fn interrupt_time_100ns() -> u64 needs { Win32T3Gfx3Host } {
+    Win32T3Gfx3Host.interrupt_time_100ns()
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` helpers (`align 1`)
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr == 0u64 { return false }
+    checked_add64(addr, len - 1u64).is_some()
+}
+
+priv fn is_accessible(addr: u64, len: u64, write: bool) -> bool needs { Win32T3Gfx3Host } {
+    if addr == 0u64 { return false }
+    if len == 0u64 { return true }
+    if len > MAX_ACCESSIBLE_BYTES || !is_valid_guest_span(addr, len) { return false }
+    Win32T3Gfx3Host.is_accessible(addr, len, write)
+}
+
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !is_valid_guest_span(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn raw_rd_u32(base: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(base + off)
+}
+
+priv fn raw_rd_i32(base: u64, off: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u32(base + off).cast_signed()
+}
+
+priv fn raw_rd_u64(base: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(base + off)
+}
+
+priv fn raw_wr_u32(base: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(base + off, v)
+}
+
+priv fn raw_wr_i32(base: u64, off: u64, v: i32) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(base + off, v.cast_unsigned())
+}
+
+priv fn raw_wr_u64(base: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(base + off, v)
+}
+
+priv fn raw_rd_rect(base: u64, off: u64) -> Rect needs { port_guest_mem.GuestMemSys } {
+    Rect {
+        left: raw_rd_i32(base, off)
+        top: raw_rd_i32(base, off + 4u64)
+        right: raw_rd_i32(base, off + 8u64)
+        bottom: raw_rd_i32(base, off + 12u64)
+    }
+}
+
+priv fn raw_wr_rect(base: u64, off: u64, r: Rect) needs { port_guest_mem.GuestMemSys } {
+    raw_wr_i32(base, off, r.left)
+    raw_wr_i32(base, off + 4u64, r.top)
+    raw_wr_i32(base, off + 8u64, r.right)
+    raw_wr_i32(base, off + 12u64, r.bottom)
+}
+
+priv fn guest_zero_range(addr: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 || addr == 0u64 { return }
+    let z = Vec.zeroed_u8(len)
+    port_guest_mem.GuestMemSys.write_from(addr, z.view_of(), len)
+}
+
+// `dwmapi::record` equivalents: require `addr > u16::MAX`, accessible span,
+// and not truncated by a smaller tracked guest heap allocation.
+priv fn rec_valid(addr: u64, bytes: u64, write: bool) -> bool needs { Win32T3Gfx3Host } {
+    if addr < RECORD_MIN_ADDR || bytes == 0u64 { return false }
+    if !is_accessible(addr, bytes, write) { return false }
+    if Win32T3Gfx3Host.guest_heap_size(addr) is .Some(limit) {
+        if limit < bytes { return false }
+    }
+    true
+}
+
+priv fn rec_in_bytes(addr: u64, bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, bytes, false) { return .None }
+    let out = Vec.zeroed_u8(bytes)
+    port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, bytes), bytes)
+    .Some(move out)
+}
+
+priv fn rec_out_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let n = data.len()
+    if !rec_valid(addr, n, true) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, data, n)
+    true
+}
+
+priv fn rec_in_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 4u64, false) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn rec_in_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 8u64, false) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+priv fn rec_in_i64(addr: u64) -> Option<i64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    let .Some(v) = rec_in_u64(addr) else { return .None }
+    .Some(v.cast_signed())
+}
+
+priv fn rec_in_guid(addr: u64) -> Option<Guid16> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 16u64, false) { return .None }
+    .Some(Guid16 {
+        lo: port_guest_mem.GuestMemSys.rd_u64(addr)
+        hi: port_guest_mem.GuestMemSys.rd_u64(addr + 8u64)
+    })
+}
+
+priv fn rec_in_rect(addr: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 16u64, false) { return .None }
+    .Some(raw_rd_rect(addr, 0u64))
+}
+
+priv fn rec_in_i32_2(addr: u64) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 8u64, false) { return .None }
+    .Some((raw_rd_i32(addr, 0u64), raw_rd_i32(addr, 4u64)))
+}
+
+priv fn rec_out_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 4u64, true) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+priv fn rec_out_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    rec_out_u32(addr, v.cast_unsigned())
+}
+
+priv fn rec_out_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 8u64, true) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+priv fn rec_out_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    rec_out_u64(addr, v.cast_unsigned())
+}
+
+priv fn rec_out_i32_2(addr: u64, a: i32, b: i32) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 8u64, true) { return false }
+    raw_wr_i32(addr, 0u64, a)
+    raw_wr_i32(addr, 4u64, b)
+    true
+}
+
+priv fn rec_out_rect(addr: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 16u64, true) { return false }
+    raw_wr_rect(addr, 0u64, r)
+    true
+}
+
+priv fn rec_out_guid(addr: u64, g: Guid16) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if !rec_valid(addr, 16u64, true) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, g.lo)
+    port_guest_mem.GuestMemSys.wr_u64(addr + 8u64, g.hi)
+    true
+}
+
+priv fn outputs_disjoint(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    sat_add_u64(a, a_len) <= b || sat_add_u64(b, b_len) <= a
+}
+
+priv fn heap_alloc_zero(mut st: Win32T3Gfx3State, n: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let alloc_n = if n == 0u64 { 1u64 } else { n }
+    let .Ok(va) = (try st.heap.alloc(win32_rt_base.HEAP_ZERO_MEMORY, alloc_n)) else { return 0u64 }
+    va
+}
+
+priv fn heap_free(mut st: Win32T3Gfx3State, va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 {
+        let _ = (try st.heap.free(va)).is_ok()
+    }
+}

@@ -1,0 +1,449 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ddraw.rs, crates/win32-rt/src/misc/dwmapi.rs,
+// and their submodules (adapted from Wine 11.23/12.0-rc2 dlls/ddraw/* and
+// dlls/dwmapi/*).
+// Copyright 1997-1999 Marcus Meissner, 2006 Stefan Doesinger, 2007 Andras Kovacs,
+// 2020 Zhiyi Zhang for CodeWeavers, 2022 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+
+/// Decoupled, fail-closed host service `Win32T3Gfx3Host` (default
+/// `.Unavailable`) and transfer structs/enums bridging `win32_t3_gfx_3` to the
+/// runner's kernel32, user32, gdi32, advapi32, wtsapi32, uxtheme, avrt, dcomp,
+/// win32u, ddraw, and `win32_shell_misc` state.
+namespace win32_t3_gfx_3
+
+/// Classification of an opaque `IDirectDrawSurface` pointer against the host's
+/// live runtime `DDrawSurface` allocation registry.
+@derive(Copy, Eq, Show)
+pub enum DdrawLiveSurface {
+    Live(u64)
+    ForgedOrRetired
+    NotRuntime
+}
+
+/// Snapshot of a live runtime `DDrawSurface` descriptor.
+@derive(Copy, Default, Eq, Show)
+pub struct DdrawSurfaceDesc {
+    pub flags: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub pitch_or_linear_size: i32 = 0i32
+    pub rgb_bit_count: u32 = 0u32
+    pub caps: u32 = 0u32
+}
+
+/// Pixel backing buffer snapshot `(base_va, byte_len)` for a live `DDrawSurface`.
+@derive(Copy, Default, Eq, Show)
+pub struct DdrawSurfacePixels {
+    pub base_va: u64 = 0u64
+    pub byte_len: u64 = 0u64
+}
+
+/// Result of `ddraw_surface_realloc` during `LateAllocateSurfaceMem`.
+@derive(Copy, Eq, Show)
+pub enum DdrawReallocResult {
+    Ok
+    OutOfMemory
+    Unavailable
+}
+
+/// Snapshot of a live Win32 `HWND` window record.
+@derive(Copy, Default, Eq, Show)
+pub struct WindowInfo {
+    pub hwnd: u64 = 0u64
+    pub generation: u64 = 0u64
+    pub tid: u32 = 0u32
+    pub style: u32 = 0u32
+    pub exstyle: u32 = 0u32
+    pub rect: Rect = Rect {}
+    pub client: Rect = Rect {}
+    pub parent: u64 = 0u64
+    pub owner: u64 = 0u64
+    pub visible: bool = false
+    pub minimized: bool = false
+    pub maximized: bool = false
+    pub enabled: bool = false
+    pub native: bool = false
+    pub message_only: bool = false
+    pub destroying: bool = false
+    pub window_band: u32 = 0u32
+}
+
+/// Non-client frame inset tuple `(left, top, right, bottom)`.
+@derive(Copy, Default, Eq, Show)
+pub struct NcInsets {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+/// WTS transport snapshot for `DwmGetTransportAttributes`.
+@derive(Copy, Default, Eq, Show)
+pub struct TransportInfo {
+    pub session: u32 = 0u32
+    pub remote: bool = false
+    pub connected: bool = false
+}
+
+/// Result of `wts_query_transport`.
+@derive(Copy, Eq, Show)
+pub enum HostTransportResult {
+    Ok(TransportInfo)
+    Err(i32)
+    Unavailable
+}
+
+/// Result of `dcomp_create_shared_visual`.
+@derive(Copy, Eq, Show)
+pub enum HostSharedVisualResult {
+    Ok { pub visual_com_va: u64, pub visual_id: u64 }
+    Err(i32)
+    Unavailable
+}
+
+/// Result of `dcomp_clock_trigger_create`.
+@derive(Copy, Eq, Show)
+pub enum HostTriggerResult {
+    Ok(u64)
+    OutOfMemory
+    Unavailable
+}
+
+/// Committed DirectComposition shared-visual placement (`dcomp::shared::Placement`).
+@derive(Copy, Default, Eq, Show)
+pub struct SharedPlacement {
+    pub hwnd: u64 = 0u64
+    pub topmost: bool = false
+    pub order: u64 = 0u64
+    pub has_clip: bool = false
+    pub clip: Rect = Rect {}
+    pub offset_x: f32 = 0.0f32
+    pub offset_y: f32 = 0.0f32
+    pub scale_x: f32 = 1.0f32
+    pub scale_y: f32 = 1.0f32
+}
+
+/// 2D affine GDI `XFORM` (`GetTransform(dc, 0x204, &xf)`).
+@derive(Copy, Default, Eq, Show)
+pub struct GdiXform {
+    pub m11: f32 = 1.0f32
+    pub m12: f32 = 0.0f32
+    pub m21: f32 = 0.0f32
+    pub m22: f32 = 1.0f32
+    pub dx: f32 = 0.0f32
+    pub dy: f32 = 0.0f32
+}
+
+/// 32-bpp BGRA bitmap copy snapshot (`gdi::copy_bitmap_bgra`).
+@derive(Eq, Show)
+pub struct BitmapBgra {
+    pub width: u32
+    pub height: u32
+    pub bpp: u16
+    pub bytes: Vec<u8>
+}
+
+/// Minimal `DIBSECTION` metadata (`GetObjectW(hbm, 0x68, &dib)`).
+@derive(Copy, Default, Eq, Show)
+pub struct DibSectionMeta {
+    pub bm_width: i32 = 0i32
+    pub bm_height: i32 = 0i32
+    pub bm_bits_pixel: u16 = 0u16
+    pub bi_clr_used: u32 = 0u32
+}
+
+/// Snapshot of a `POINTER_INFO` record (`GetPointerInfo`).
+@derive(Copy, Default, Eq, Show)
+pub struct PointerInfo {
+    pub pointer_type: u32 = 0u32
+    pub pointer_id: u32 = 0u32
+    pub frame_id: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub source_device: u64 = 0u64
+    pub hwnd_target: u64 = 0u64
+    pub pt_pixel_x: i32 = 0i32
+    pub pt_pixel_y: i32 = 0i32
+}
+
+/// Result of `win32u_set_window_composition_transition`.
+@derive(Copy, Eq, Show)
+pub enum HostBoolResult {
+    Ok(bool)
+    Err(u32)
+    Unavailable
+}
+
+/// Fail-closed host service for `win32_t3_gfx_3`.
+pub service Win32T3Gfx3Host default Win32T3Gfx3Host.Unavailable {
+    // Guest memory probing, heap metadata, process/local alloc
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    fn guest_heap_size(addr: u64) -> Option<u64>
+    fn allocation_generation(addr: u64) -> Option<u64>
+    fn write_guest_io_generation(addr: u64, data: [u8], expected_gen: Option<u64>) -> bool
+    fn local_alloc_zero(bytes: u64) -> u64
+    fn process_heap_alloc_zero(bytes: u64) -> u64
+    fn process_heap_free(ptr: u64) -> bool
+    fn close_kernel_handle(handle: u64)
+
+    // Thread, process, PEB, clocks, display refresh, DXGI adapter LUID
+    fn current_thread_id() -> Option<u32>
+    fn current_process_id() -> Option<u32>
+    fn peb_session_id() -> Option<u32>
+    fn interrupt_time_100ns() -> u64
+    fn primary_refresh_rational() -> (u32, u32)
+    fn adapter_luid() -> u64
+
+    // Guest Win64 callback dispatch
+    fn has_guest_dispatcher() -> bool
+    fn valid_callback(addr: u64) -> bool
+    fn is_validated_guest_wndproc_target(addr: u64) -> bool
+    fn is_typed_wndproc(addr: u64) -> bool
+    fn call_guest8(
+        entry: u64, a0: u64, a1: u64, a2: u64, a3: u64,
+        a4: u64, a5: u64, a6: u64, a7: u64,
+    ) -> Option<u64>
+
+    // DDraw live runtime `IDirectDrawSurface` bridge
+    fn ddraw_lookup_live_surface(ptr: u64) -> DdrawLiveSurface
+    fn ddraw_release_surface_pin(surface_id: u64)
+    fn ddraw_surface_attached(surface_id: u64) -> Vec<u64>
+    fn ddraw_surface_desc(surface_id: u64) -> Option<DdrawSurfaceDesc>
+    fn ddraw_surface_pixels(surface_id: u64) -> Option<DdrawSurfacePixels>
+    fn ddraw_surface_bump_uniqueness(surface_id: u64)
+    fn ddraw_surface_realloc(
+        surface_id: u64,
+        total_bytes: u64,
+        alloc_type: u32,
+        pitch_or_size: i32,
+        height: u32,
+    ) -> DdrawReallocResult
+
+    // Registry, WTS, UxTheme, AVRT/MMCSS
+    fn reg_query_dword(root: u64, subkey: str, value_name: str) -> Option<u32>
+    fn wts_query_transport() -> HostTransportResult
+    fn apps_use_dark_mode() -> bool
+    fn uxtheme_animation_duration(storyboard_id: i32, duration_id: i32) -> Option<u32>
+    fn mmcss_acquire_override() -> Option<u64>
+    fn mmcss_release_override(handle: u64)
+
+    // DirectComposition shared visuals & animation clock triggers
+    fn dcomp_create_shared_visual(device_va: u64, thumb_handle: u64) -> HostSharedVisualResult
+    fn dcomp_shared_visual_live(visual_id: u64) -> bool
+    fn dcomp_shared_visual_placement(visual_id: u64, thumb_handle: u64) -> Option<SharedPlacement>
+    fn dcomp_release_shared_visual(visual_id: u64, visual_com_va: u64)
+    fn dcomp_clock_trigger_create(has_time: bool, time_qpc: i64) -> HostTriggerResult
+    fn dcomp_clock_trigger_set_time(trigger_id: u64, has_time: bool, time_qpc: i64)
+    fn dcomp_clock_trigger_export_handle(trigger_id: u64) -> Option<u64>
+    fn dcomp_clock_trigger_release(trigger_id: u64)
+
+    // Win32u bridges
+    fn win32u_is_contact_hidden(pointer_id: u32) -> bool
+    fn win32u_transform_point(pt: Point, src_ctx: i64, dst_ctx: i64, hmon: u64) -> Point
+    fn win32u_set_window_composition_transition(
+        hwnd: u64, target: u32, a: u64, b: u64, c: u64, d: u64, e: u64,
+    ) -> HostBoolResult
+    fn win32u_compose_window(hwnd: u64, dest_dc: u64) -> bool
+    fn win32u_visual_lease_active(lease_id: u64) -> bool
+    fn win32u_visual_lease_release(lease_id: u64)
+
+    // User32 / Window / Monitor / Input
+    fn window_info(hwnd: u64) -> Option<WindowInfo>
+    fn is_window(hwnd: u64) -> bool
+    fn is_iconic(hwnd: u64) -> bool
+    fn is_window_visible(hwnd: u64) -> bool
+    fn get_window_long_ptr_a(hwnd: u64, index: i32) -> i64
+    fn set_window_long_ptr_a(hwnd: u64, index: i32, new_val: i64) -> i64
+    fn get_window_tid_pid(hwnd: u64) -> (u32, u32)
+    fn get_shell_window() -> u64
+    fn top_level_windows() -> Vec<u64>
+    fn call_window_proc_a(prev: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64
+    fn post_message_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool
+    fn post_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> bool
+    fn kill_timer(hwnd: u64, id: u64)
+    fn invalidate_rect(hwnd: u64, rect: Rect, erase: bool) -> bool
+    fn invalidate_frame(hwnd: u64)
+    fn get_dc(hwnd: u64) -> u64
+    fn get_window_dc(hwnd: u64) -> u64
+    fn release_dc(hwnd: u64, hdc: u64)
+    fn client_origin_screen(hwnd: u64) -> Option<Point>
+    fn client_size(hwnd: u64) -> Option<(i32, i32)>
+    fn window_rect_screen(hwnd: u64) -> Option<Rect>
+    fn virtual_screen() -> Rect
+    fn nc_insets_for_rect(style: u32, exstyle: u32, frame: Rect) -> NcInsets
+    fn dpi_for_window(hwnd: u64) -> u32
+    fn dpi_for_monitor(hmon: u64) -> Option<u32>
+    fn monitor_from_point(pt: Point, flags: u32) -> u64
+    fn monitor_from_rect(rect: Rect, flags: u32) -> u64
+    fn monitor_bounds(hmon: u64) -> Option<Rect>
+    fn get_thread_dpi_awareness_context() -> i64
+    fn get_sys_color(index: i32) -> u32
+    fn get_sys_color_brush(index: i32) -> u64
+    fn get_system_metrics_for_dpi(index: i32, dpi: u32) -> i32
+    fn frame_rect(dc: u64, rect: Rect, brush: u64) -> bool
+    fn on_default_desktop(check_win: bool, win_tid: u32) -> bool
+    fn get_pointer_info(pointer_id: u32) -> HostPointerResult
+    fn get_pointer_pen_barrel(pointer_id: u32) -> bool
+
+    // GDI
+    fn gdi_flush()
+    fn gdi_get_current_object(dc: u64, obj_type: u32) -> u64
+    fn gdi_copy_bitmap_bgra(hbm: u64) -> Option<BitmapBgra>
+    fn gdi_get_dibsection_meta(hbm: u64) -> Option<DibSectionMeta>
+    fn gdi_get_transform(dc: u64, which: u32) -> Option<GdiXform>
+    fn gdi_snapshot_region(hrgn: u64) -> Option<Vec<Rect>>
+    fn gdi_create_compatible_dc(dc: u64) -> u64
+    fn gdi_delete_dc(dc: u64) -> bool
+    fn gdi_create_dib_section_32(dc: u64, w: i32, h: i32) -> u64
+    fn gdi_select_object(dc: u64, obj: u64) -> u64
+    fn gdi_delete_object(obj: u64) -> bool
+    fn gdi_fill_solid_bgra(dc: u64, w: i32, h: i32, b: u8, g: u8, r: u8, a: u8) -> bool
+    fn gdi_alpha_blend(
+        dst: u64, dx: i32, dy: i32, dw: i32, dh: i32,
+        src: u64, sx: i32, sy: i32, sw: i32, sh: i32, blend: u32,
+    ) -> bool
+    fn gdi_draw_bgra(dc: u64, target: Rect, w: i32, h: i32, bgra: [u8], opacity: u8) -> bool
+    fn gdi_save_dc(dc: u64) -> i32
+    fn gdi_restore_dc(dc: u64, saved: i32) -> bool
+    fn gdi_intersect_clip_rect(dc: u64, l: i32, t: i32, r: i32, b: i32) -> i32
+
+    // Cross-slice `win32_shell_misc` DWM attribute/composition bridge
+    fn dwm_composition_enabled() -> bool
+    fn dwm_get_window_attr(hwnd: u64, attr: u32) -> Option<u32>
+    fn dwm_notify_cloaked_changed(hwnd: u64, cloaked: bool)
+    fn dwm_notify_colorization_changed(argb: u32, opaque: bool)
+}
+
+/// Result of `get_pointer_info`.
+@derive(Copy, Eq, Show)
+pub enum HostPointerResult {
+    Ok(PointerInfo)
+    Err(u32)
+    Unavailable
+}
+
+/// Default fail-closed `Win32T3Gfx3Host` implementation (zero host I/O).
+pub layer Win32T3Gfx3Host.Unavailable: Win32T3Gfx3Host {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn guest_heap_size(_addr: u64) -> Option<u64> { .None }
+    fn allocation_generation(_addr: u64) -> Option<u64> { .None }
+    fn write_guest_io_generation(_addr: u64, _data: [u8], _expected_gen: Option<u64>) -> bool { false }
+    fn local_alloc_zero(_bytes: u64) -> u64 { 0u64 }
+    fn process_heap_alloc_zero(_bytes: u64) -> u64 { 0u64 }
+    fn process_heap_free(_ptr: u64) -> bool { false }
+    fn close_kernel_handle(_handle: u64) {}
+
+    fn current_thread_id() -> Option<u32> { .None }
+    fn current_process_id() -> Option<u32> { .None }
+    fn peb_session_id() -> Option<u32> { .None }
+    fn interrupt_time_100ns() -> u64 { 0u64 }
+    fn primary_refresh_rational() -> (u32, u32) { (60u32, 1u32) }
+    fn adapter_luid() -> u64 { 0u64 }
+
+    fn has_guest_dispatcher() -> bool { false }
+    fn valid_callback(_addr: u64) -> bool { false }
+    fn is_validated_guest_wndproc_target(_addr: u64) -> bool { false }
+    fn is_typed_wndproc(_addr: u64) -> bool { false }
+    fn call_guest8(
+        _entry: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64,
+        _a4: u64, _a5: u64, _a6: u64, _a7: u64,
+    ) -> Option<u64> { .None }
+
+    fn ddraw_lookup_live_surface(_ptr: u64) -> DdrawLiveSurface { .NotRuntime }
+    fn ddraw_release_surface_pin(_surface_id: u64) {}
+    fn ddraw_surface_attached(_surface_id: u64) -> Vec<u64> { Vec.new() }
+    fn ddraw_surface_desc(_surface_id: u64) -> Option<DdrawSurfaceDesc> { .None }
+    fn ddraw_surface_pixels(_surface_id: u64) -> Option<DdrawSurfacePixels> { .None }
+    fn ddraw_surface_bump_uniqueness(_surface_id: u64) {}
+    fn ddraw_surface_realloc(
+        _surface_id: u64, _total_bytes: u64, _alloc_type: u32, _pitch_or_size: i32, _height: u32,
+    ) -> DdrawReallocResult { .Unavailable }
+
+    fn reg_query_dword(_root: u64, _subkey: str, _value_name: str) -> Option<u32> { .None }
+    fn wts_query_transport() -> HostTransportResult { .Unavailable }
+    fn apps_use_dark_mode() -> bool { false }
+    fn uxtheme_animation_duration(_storyboard_id: i32, _duration_id: i32) -> Option<u32> { .None }
+    fn mmcss_acquire_override() -> Option<u64> { .None }
+    fn mmcss_release_override(_handle: u64) {}
+
+    fn dcomp_create_shared_visual(_device_va: u64, _thumb_handle: u64) -> HostSharedVisualResult { .Unavailable }
+    fn dcomp_shared_visual_live(_visual_id: u64) -> bool { false }
+    fn dcomp_shared_visual_placement(_visual_id: u64, _thumb_handle: u64) -> Option<SharedPlacement> { .None }
+    fn dcomp_release_shared_visual(_visual_id: u64, _visual_com_va: u64) {}
+    fn dcomp_clock_trigger_create(_has_time: bool, _time_qpc: i64) -> HostTriggerResult { .Unavailable }
+    fn dcomp_clock_trigger_set_time(_trigger_id: u64, _has_time: bool, _time_qpc: i64) {}
+    fn dcomp_clock_trigger_export_handle(_trigger_id: u64) -> Option<u64> { .None }
+    fn dcomp_clock_trigger_release(_trigger_id: u64) {}
+
+    fn win32u_is_contact_hidden(_pointer_id: u32) -> bool { false }
+    fn win32u_transform_point(pt: Point, _src_ctx: i64, _dst_ctx: i64, _hmon: u64) -> Point { pt }
+    fn win32u_set_window_composition_transition(
+        _hwnd: u64, _target: u32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64,
+    ) -> HostBoolResult { .Unavailable }
+    fn win32u_compose_window(_hwnd: u64, _dest_dc: u64) -> bool { true }
+    fn win32u_visual_lease_active(_lease_id: u64) -> bool { false }
+    fn win32u_visual_lease_release(_lease_id: u64) {}
+
+    fn window_info(_hwnd: u64) -> Option<WindowInfo> { .None }
+    fn is_window(_hwnd: u64) -> bool { false }
+    fn is_iconic(_hwnd: u64) -> bool { false }
+    fn is_window_visible(_hwnd: u64) -> bool { false }
+    fn get_window_long_ptr_a(_hwnd: u64, _index: i32) -> i64 { 0i64 }
+    fn set_window_long_ptr_a(_hwnd: u64, _index: i32, _new_val: i64) -> i64 { 0i64 }
+    fn get_window_tid_pid(_hwnd: u64) -> (u32, u32) { (0u32, 0u32) }
+    fn get_shell_window() -> u64 { 0u64 }
+    fn top_level_windows() -> Vec<u64> { Vec.new() }
+    fn call_window_proc_a(_prev: u64, _hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> i64 { 0i64 }
+    fn post_message_a(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn kill_timer(_hwnd: u64, _id: u64) {}
+    fn invalidate_rect(_hwnd: u64, _rect: Rect, _erase: bool) -> bool { false }
+    fn invalidate_frame(_hwnd: u64) {}
+    fn get_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn get_window_dc(_hwnd: u64) -> u64 { 0u64 }
+    fn release_dc(_hwnd: u64, _hdc: u64) {}
+    fn client_origin_screen(_hwnd: u64) -> Option<Point> { .None }
+    fn client_size(_hwnd: u64) -> Option<(i32, i32)> { .None }
+    fn window_rect_screen(_hwnd: u64) -> Option<Rect> { .None }
+    fn virtual_screen() -> Rect { Rect {} }
+    fn nc_insets_for_rect(_style: u32, _exstyle: u32, _frame: Rect) -> NcInsets { NcInsets {} }
+    fn dpi_for_window(_hwnd: u64) -> u32 { 96u32 }
+    fn dpi_for_monitor(_hmon: u64) -> Option<u32> { .None }
+    fn monitor_from_point(_pt: Point, _flags: u32) -> u64 { 0u64 }
+    fn monitor_from_rect(_rect: Rect, _flags: u32) -> u64 { 0u64 }
+    fn monitor_bounds(_hmon: u64) -> Option<Rect> { .None }
+    fn get_thread_dpi_awareness_context() -> i64 { 0i64 }
+    fn get_sys_color(_index: i32) -> u32 { 0u32 }
+    fn get_sys_color_brush(_index: i32) -> u64 { 0u64 }
+    fn get_system_metrics_for_dpi(_index: i32, _dpi: u32) -> i32 { 0i32 }
+    fn frame_rect(_dc: u64, _rect: Rect, _brush: u64) -> bool { false }
+    fn on_default_desktop(_check_win: bool, _win_tid: u32) -> bool { false }
+    fn get_pointer_info(_pointer_id: u32) -> HostPointerResult { .Unavailable }
+    fn get_pointer_pen_barrel(_pointer_id: u32) -> bool { false }
+
+    fn gdi_flush() {}
+    fn gdi_get_current_object(_dc: u64, _obj_type: u32) -> u64 { 0u64 }
+    fn gdi_copy_bitmap_bgra(_hbm: u64) -> Option<BitmapBgra> { .None }
+    fn gdi_get_dibsection_meta(_hbm: u64) -> Option<DibSectionMeta> { .None }
+    fn gdi_get_transform(_dc: u64, _which: u32) -> Option<GdiXform> { .None }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<Vec<Rect>> { .None }
+    fn gdi_create_compatible_dc(_dc: u64) -> u64 { 0u64 }
+    fn gdi_delete_dc(_dc: u64) -> bool { false }
+    fn gdi_create_dib_section_32(_dc: u64, _w: i32, _h: i32) -> u64 { 0u64 }
+    fn gdi_select_object(_dc: u64, _obj: u64) -> u64 { 0u64 }
+    fn gdi_delete_object(_obj: u64) -> bool { false }
+    fn gdi_fill_solid_bgra(_dc: u64, _w: i32, _h: i32, _b: u8, _g: u8, _r: u8, _a: u8) -> bool { false }
+    fn gdi_alpha_blend(
+        _dst: u64, _dx: i32, _dy: i32, _dw: i32, _dh: i32,
+        _src: u64, _sx: i32, _sy: i32, _sw: i32, _sh: i32, _blend: u32,
+    ) -> bool { false }
+    fn gdi_draw_bgra(_dc: u64, _target: Rect, _w: i32, _h: i32, _bgra: [u8], _opacity: u8) -> bool { false }
+    fn gdi_save_dc(_dc: u64) -> i32 { 0i32 }
+    fn gdi_restore_dc(_dc: u64, _saved: i32) -> bool { false }
+    fn gdi_intersect_clip_rect(_dc: u64, _l: i32, _t: i32, _r: i32, _b: i32) -> i32 { 0i32 }
+
+    fn dwm_composition_enabled() -> bool { true }
+    fn dwm_get_window_attr(_hwnd: u64, _attr: u32) -> Option<u32> { .None }
+    fn dwm_notify_cloaked_changed(_hwnd: u64, _cloaked: bool) {}
+    fn dwm_notify_colorization_changed(_argb: u32, _opaque: bool) {}
+}
