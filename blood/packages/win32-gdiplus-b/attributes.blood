@@ -1,0 +1,597 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Image adjustments applied to ARGB bitmap samples and palette entries.
+// Ported from crates/win32-rt/src/misc/gdiplus/attributes.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/{imageattributes,graphics}.c.
+// Copyright (C) 2007 Google (Evan Stade) and the Wine authors.
+// Threshold, identity and CMYK output are local implementations of the flat
+// API declared by include/gdiplusflat.h and gdipluscolor.h.
+
+namespace win32_gdiplus_b
+
+priv const ICC_SIGNATURE: u32 = 0x6163_7370u32 // 'acsp'
+priv const ICC_CMYK: u32 = 0x434D_594Bu32      // 'CMYK'
+priv const LUT33_EDGE: u64 = 33u64
+priv const LUT33_LEN: u64 = 33u64 * 33u64 * 33u64 * 4u64
+
+pub struct ColorTransform {
+    pub rgb: [i32; 25]
+    pub has_gray: bool
+    pub gray: [i32; 25]
+    pub flags: u32
+}
+
+pub fn color_transform_apply(ct: ColorTransform, argb: u32) -> u32 {
+    let a = argb_a(argb)
+    let r = argb_r(argb)
+    let g = argb_g(argb)
+    let b = argb_b(argb)
+    let use_gray = ct.flags != 0u32 && r == g && g == b
+    if use_gray && !ct.has_gray { return argb }
+    let vals: [i64; 5] = [r.to_i64(), g.to_i64(), b.to_i64(), a.to_i64(), 255i64]
+    let out: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for col in 0u64..4u64 {
+        let sum = 0i64
+        for row in 0u64..5u64 {
+            let coeff = if use_gray { ct.gray[row * 5u64 + col] } else { ct.rgb[row * 5u64 + col] }
+            sum += coeff.to_i64() * vals[row]
+        }
+        let q = sum / 256i64
+        out[col] = if q < 0i64 { 0u8 } else if q > 255i64 { 255u8 } else { q.to_u8() }
+    }
+    pack_argb(out[3u64], out[0u64], out[1u64], out[2u64])
+}
+
+pub struct OutputProfile {
+    /// Flattened `33 * 33 * 33 * 4` table of `(1 - ink) * 255` values.
+    pub shades: Vec<f32>
+}
+
+pub fn output_profile_gray(prof: OutputProfile, r: u8, g: u8, b: u8, channel: u64) -> u8 {
+    let n = LUT33_EDGE
+    let scale = (n - 1u64).to_f32() / 255.0f32
+    let xr = r.to_f32() * scale
+    let xg = g.to_f32() * scale
+    let xb = b.to_f32() * scale
+    let x = xr.to_u64()
+    let y = xg.to_u64()
+    let z = xb.to_u64()
+    let max_i = n - 2u64
+    let ix = if x > max_i { max_i } else { x }
+    let iy = if y > max_i { max_i } else { y }
+    let iz = if z > max_i { max_i } else { z }
+    let dx = xr - ix.to_f32()
+    let dy = xg - iy.to_f32()
+    let dz = xb - iz.to_f32()
+    let i00 = ((ix * n + iy) * n + iz) * 4u64 + channel
+    let i01 = ((ix * n + (iy + 1u64)) * n + iz) * 4u64 + channel
+    let i10 = (((ix + 1u64) * n + iy) * n + iz) * 4u64 + channel
+    let i11 = (((ix + 1u64) * n + (iy + 1u64)) * n + iz) * 4u64 + channel
+    let r00 = prof.shades[i00] + (prof.shades[i00 + 4u64] - prof.shades[i00]) * dz
+    let r01 = prof.shades[i01] + (prof.shades[i01 + 4u64] - prof.shades[i01]) * dz
+    let r10 = prof.shades[i10] + (prof.shades[i10 + 4u64] - prof.shades[i10]) * dz
+    let r11 = prof.shades[i11] + (prof.shades[i11 + 4u64] - prof.shades[i11]) * dz
+    let p0 = r00 + (r01 - r00) * dy
+    let p1 = r10 + (r11 - r10) * dy
+    f32_to_u8_sat(std.f32.round(p0 + (p1 - p0) * dx))
+}
+
+pub struct Adjustment {
+    pub ignore_defaults: bool
+    pub noop: Option<bool>
+    pub has_keys: bool
+    pub key_lo: u32
+    pub key_hi: u32
+    pub has_remap: bool
+    pub remap: Map<u32, u32>
+    pub matrix: Option<ColorTransform>
+    pub gamma: Option<Vec<u8>>
+    pub threshold: Option<u8>
+    pub output_channel: Option<u32>
+    pub profile: Option<OutputProfile>
+}
+
+pub fn default_adjustment() -> Adjustment {
+    Adjustment {
+        ignore_defaults: false
+        noop: .None
+        has_keys: false
+        key_lo: 0u32
+        key_hi: 0u32
+        has_remap: false
+        remap: Map.new()
+        matrix: .None
+        gamma: .None
+        threshold: .None
+        output_channel: .None
+        profile: .None
+    }
+}
+
+pub struct ImageAttributesObj {
+    pub adjustments: Vec<Adjustment>
+    pub wrap: u32
+    pub outside: u32
+}
+
+pub fn default_image_attributes() -> ImageAttributesObj {
+    let adjs: Vec<Adjustment> = []
+    for _ in 0u64..5u64 {
+        adjs.push(default_adjustment())
+    }
+    ImageAttributesObj { adjustments: move adjs, wrap: WRAP_CLAMP, outside: 0u32 }
+}
+
+pub struct ResolvedEffects {
+    pub color: Adjustment
+    pub wrap: u32
+    pub outside: u32
+}
+
+pub fn resolved_effects_apply(eff: ResolvedEffects, argb: u32) -> u32 {
+    let color = argb
+    if eff.color.has_keys {
+        let b = color & 255u32
+        let g = (color >> 8u32) & 255u32
+        let r = (color >> 16u32) & 255u32
+        let lo_b = eff.color.key_lo & 255u32
+        let hi_b = eff.color.key_hi & 255u32
+        let lo_g = (eff.color.key_lo >> 8u32) & 255u32
+        let hi_g = (eff.color.key_hi >> 8u32) & 255u32
+        let lo_r = (eff.color.key_lo >> 16u32) & 255u32
+        let hi_r = (eff.color.key_hi >> 16u32) & 255u32
+        if b >= lo_b && b <= hi_b && g >= lo_g && g <= hi_g && r >= lo_r && r <= hi_r {
+            color = 0u32
+        }
+    }
+    if eff.color.has_remap {
+        if eff.color.remap.lookup(color) is .Some(mapped) {
+            color = mapped
+        }
+    }
+    if eff.color.matrix is .Some(mat) {
+        color = color_transform_apply(mat, color)
+    }
+    if eff.color.gamma is .Some(lut) {
+        if lut.len() == 256u64 {
+            color = pack_argb(
+                argb_a(color),
+                lut[argb_r(color).to_u64()],
+                lut[argb_g(color).to_u64()],
+                lut[argb_b(color).to_u64()],
+            )
+        }
+    }
+    if eff.color.threshold is .Some(th) {
+        let r = if argb_r(color) >= th { 255u8 } else { 0u8 }
+        let g = if argb_g(color) >= th { 255u8 } else { 0u8 }
+        let b = if argb_b(color) >= th { 255u8 } else { 0u8 }
+        color = pack_argb(argb_a(color), r, g, b)
+    }
+    if eff.color.output_channel is .Some(ch) {
+        let a = argb_a(color)
+        let r = argb_r(color)
+        let g = argb_g(color)
+        let b = argb_b(color)
+        let gray = if eff.color.profile is .Some(prof) {
+            output_profile_gray(prof, r, g, b, ch.to_u64())
+        } else {
+            let max_c = if r >= g && r >= b { r } else if g >= b { g } else { b }
+            if ch == 3u32 {
+                max_c
+            } else if max_c == 0u8 {
+                255u8
+            } else {
+                let v = if ch == 0u32 { r } else if ch == 1u32 { g } else { b }
+                let m32 = max_c.to_u32()
+                ((v.to_u32() * 255u32 + m32 / 2u32) / m32).to_u8()
+            }
+        }
+        color = pack_argb(a, gray, gray, gray)
+    }
+    color
+}
+
+priv fn wrap_coord(wrap: u32, value: i32, size: u32, mask: u32) -> u64 {
+    let sz = size.to_i64()
+    let v = value.to_i64()
+    let idx = rem_euclid_i64(v, sz)
+    if (wrap & mask) != 0u32 && (div_euclid_i64(v, sz) & 1i64) != 0i64 {
+        (sz - 1i64 - idx).to_u64()
+    } else {
+        idx.to_u64()
+    }
+}
+
+pub fn resolved_effects_sample(eff: ResolvedEffects, pixels: [u32], w: u32, h: u32, x: i32, y: i32) -> u32 {
+    if eff.wrap == WRAP_CLAMP && (x < 0i32 || y < 0i32 || x.to_u32() >= w || y.to_u32() >= h) {
+        return eff.outside
+    }
+    let cy = wrap_coord(eff.wrap, y, h, 2u32)
+    let cx = wrap_coord(eff.wrap, x, w, 1u32)
+    pixels[cy * w.to_u64() + cx]
+}
+
+/// Cross-package hook: mirror `GdipCloneImageAttributes(src, dst)`.
+pub fn clone_image_attributes(mut st: GdiplusBState, src: u64, dst: u64) {
+    if st.attrs.lookup(src) is .Some(obj) {
+        st.attrs.insert(dst, move obj)
+    } else {
+        st.attrs.insert(dst, default_image_attributes())
+    }
+}
+
+/// Cross-package hook: mirror `GdipDisposeImageAttributes(h)`.
+pub fn dispose_image_attributes(mut st: GdiplusBState, h: u64) {
+    let _ = st.attrs.remove(h)
+}
+
+priv fn ensure_attrs(mut st: GdiplusBState, h: u64) -> Option<ImageAttributesObj> needs { GdiplusBHost } {
+    if h == 0u64 || !GdiplusBHost.attrs_is_live(h) { return .None }
+    match st.attrs.remove(h) {
+        .Some(obj) => .Some(move obj)
+        .None => .Some(default_image_attributes())
+    }
+}
+
+pub fn resolve_image_attributes(st: GdiplusBState, h: u64, kind: u32) -> Option<ResolvedEffects> needs { GdiplusBHost } fails { GpErr } {
+    if h == 0u64 { return .None }
+    if kind >= 5u32 || !GdiplusBHost.attrs_is_live(h) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let a = st.attrs.lookup(h) ?? default_image_attributes()
+    let setting = a.adjustments[kind.to_u64()].clone()
+    let def = if setting.ignore_defaults { setting.clone() } else { a.adjustments[0u64].clone() }
+    let eff_noop = if setting.noop is .Some(v) { v } else if def.noop is .Some(v) { v } else { false }
+    let color = if eff_noop {
+        default_adjustment()
+    } else {
+        Adjustment {
+            ignore_defaults: false
+            noop: .None
+            has_keys: setting.has_keys || def.has_keys
+            key_lo: if setting.has_keys { setting.key_lo } else { def.key_lo }
+            key_hi: if setting.has_keys { setting.key_hi } else { def.key_hi }
+            has_remap: setting.has_remap || def.has_remap
+            remap: if setting.has_remap { setting.remap.clone() } else if def.has_remap { def.remap.clone() } else { Map.new() }
+            matrix: if setting.matrix.is_some() { setting.matrix.clone() } else { def.matrix.clone() }
+            gamma: if setting.gamma.is_some() { setting.gamma.clone() } else { def.gamma.clone() }
+            threshold: if setting.threshold.is_some() { setting.threshold } else { def.threshold }
+            output_channel: if setting.output_channel.is_some() { setting.output_channel } else { def.output_channel }
+            profile: if setting.profile.is_some() { setting.profile.clone() } else { def.profile.clone() }
+        }
+    }
+    .Some(ResolvedEffects { color: move color, wrap: a.wrap, outside: a.outside })
+}
+
+pub fn apply_image_attributes_argb(st: GdiplusBState, h: u64, kind: u32, argb: u32) -> u32 needs { GdiplusBHost } fails { GpErr } {
+    match resolve_image_attributes(st, h, kind)? {
+        .Some(eff) => resolved_effects_apply(eff, argb)
+        .None => argb
+    }
+}
+
+pub fn gdip_reset_image_attributes(mut st: GdiplusBState, h: u64, kind: u32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind >= 5u32 { return GP_INVALID_PARAMETER }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    a.adjustments[kind.to_u64()] = default_adjustment()
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+pub fn gdip_set_image_attributes_to_identity(mut st: GdiplusBState, h: u64, kind: u32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind >= 5u32 { return GP_INVALID_PARAMETER }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    let adj = default_adjustment()
+    adj.ignore_defaults = true
+    a.adjustments[kind.to_u64()] = move adj
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+pub fn gdip_set_image_attributes_output_channel(
+    mut st: GdiplusBState,
+    h: u64,
+    kind: u32,
+    on: i32,
+    channel: u32,
+) -> u32 needs { GdiplusBHost } {
+    if on != 0i32 && channel > 3u32 { return GP_INVALID_PARAMETER }
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind >= 5u32 { return GP_INVALID_PARAMETER }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    a.adjustments[kind.to_u64()].output_channel = if on != 0i32 { .Some(channel) } else { .None }
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+/// Validate ICC.1:2022 header and tag table bounds (CMYK profile only).
+pub fn validate_cmyk_icc(data: [u8]) -> u64 fails { GpErr } {
+    if data.len() < 132u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    let size = slice_u32_be(data, 0u64).to_u64()
+    if size < 128u64 || size > data.len() { fail gp_fail(GP_INVALID_PARAMETER) }
+    if slice_u32_be(data, 36u64) != ICC_SIGNATURE { fail gp_fail(GP_INVALID_PARAMETER) }
+    if slice_u32_be(data, 16u64) != ICC_CMYK { fail gp_fail(GP_INVALID_PARAMETER) }
+    let count = slice_u32_be(data, 128u64).to_u64()
+    if count == 0u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    let .Some(dir_bytes) = checked_mul64(count, 12u64) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let .Some(end) = checked_add64(132u64, dir_bytes) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    if size < end || size > data.len() { fail gp_fail(GP_INVALID_PARAMETER) }
+    for i in 0u64..count {
+        let base = 132u64 + i * 12u64
+        let off = slice_u32_be(data, base + 4u64).to_u64()
+        let len = slice_u32_be(data, base + 8u64).to_u64()
+        let .Some(tag_end) = checked_add64(off, len) else { fail gp_fail(GP_INVALID_PARAMETER) }
+        if off < end || (off % 4u64) != 0u64 || len < 8u64 || tag_end > size {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+    }
+    size
+}
+
+priv fn load_output_profile(filename: u64) -> OutputProfile needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if filename == 0u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    let units: Vec<u16> = []
+    let found_nul = for i in 0u64..32_768u64 {
+        let .Some(p) = checked_add64(filename, i * 2u64) else { fail gp_fail(GP_INVALID_PARAMETER) }
+        if !guest_buf_ok(p, 2u64, false) { fail gp_fail(GP_INVALID_PARAMETER) }
+        let u = port_guest_mem.GuestMemSys.rd_u16(p)
+        if u == 0u16 { break true }
+        units.push(u)
+    } else {
+        false
+    }
+    if !found_nul || units.is_empty() { fail gp_fail(GP_INVALID_PARAMETER) }
+    let .Some(raw_name) = utf16_to_str_strict(units) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let has_sep = raw_name.contains("\\") || raw_name.contains("/") || raw_name.contains(":")
+    let full_name = if has_sep {
+        move raw_name
+    } else {
+        let .Some(dir) = GdiplusBHost.color_directory() else { fail gp_fail(GP_PROFILE_NOT_FOUND) }
+        "$dir\\$raw_name"
+    }
+    let data = GdiplusBHost.read_vfs_file(full_name, MAX_OWNED_BYTES) catch {
+        GpErr { code } => {
+            if code == GP_FILE_NOT_FOUND || code == GP_PROFILE_NOT_FOUND || code == GP_NOT_IMPLEMENTED {
+                fail gp_fail(GP_PROFILE_NOT_FOUND)
+            }
+            fail gp_fail(code)
+        }
+    }
+    if data.len() < 132u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    let size = validate_cmyk_icc(data)?
+    let trimmed = if size == data.len() { move data } else { slice_sub(data, 0u64, size) }
+    let shades = GdiplusBHost.compile_cmyk_icc_lut33(trimmed)?
+    if shades.len() != LUT33_LEN { fail gp_fail(GP_GENERIC_ERROR) }
+    OutputProfile { shades: move shades }
+}
+
+pub fn gdip_set_image_attributes_output_channel_color_profile(
+    mut st: GdiplusBState,
+    h: u64,
+    kind: u32,
+    on: i32,
+    filename: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if on == 0i32 {
+        if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+        if kind >= 5u32 { return GP_INVALID_PARAMETER }
+        let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+        a.adjustments[kind.to_u64()].profile = .None
+        st.attrs.insert(h, move a)
+        return GP_OK
+    }
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if h == 0u64 || kind >= 5u32 || !GdiplusBHost.attrs_is_live(h) { return GP_INVALID_PARAMETER }
+    let prof = load_output_profile(filename) catch { GpErr { code } => return code }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    a.adjustments[kind.to_u64()].profile = .Some(move prof)
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+pub fn gdip_set_image_attributes_threshold(
+    mut st: GdiplusBState,
+    h: u64,
+    kind: u32,
+    on: i32,
+    threshold: f32,
+) -> u32 needs { GdiplusBHost } {
+    if on != 0i32 && !(threshold >= 0.0f32 && threshold <= 1.0f32) {
+        if !std.f32.is_finite(threshold) {
+            GdiplusBHost.report_boundary_nan("GdipSetImageAttributesThreshold", 0u64, 0u64, "non-finite threshold")
+        }
+        return GP_INVALID_PARAMETER
+    }
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind >= 5u32 { return GP_INVALID_PARAMETER }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    a.adjustments[kind.to_u64()].threshold = if on != 0i32 {
+        .Some(f32_to_u8_sat(std.f32.ceil(threshold * 255.0f32)))
+    } else {
+        .None
+    }
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+pub fn gdip_set_image_attributes_noop(mut st: GdiplusBState, h: u64, kind: u32, on: i32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind >= 5u32 { return GP_INVALID_PARAMETER }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    a.adjustments[kind.to_u64()].noop = .Some(on != 0i32)
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+pub fn gdip_set_image_attributes_color_keys(
+    mut st: GdiplusBState,
+    h: u64,
+    kind: u32,
+    on: i32,
+    lo: u32,
+    hi: u32,
+) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind >= 5u32 { return GP_INVALID_PARAMETER }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    a.adjustments[kind.to_u64()].has_keys = on != 0i32
+    a.adjustments[kind.to_u64()].key_lo = lo
+    a.adjustments[kind.to_u64()].key_hi = hi
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+pub fn gdip_set_image_attributes_wrap_mode(
+    mut st: GdiplusBState,
+    h: u64,
+    wrap: u32,
+    outside: u32,
+    _reserved: i32,
+) -> u32 needs { GdiplusBHost } {
+    if wrap > WRAP_CLAMP { return GP_INVALID_PARAMETER }
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    a.wrap = wrap
+    a.outside = outside
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+pub fn gdip_set_image_attributes_gamma(
+    mut st: GdiplusBState,
+    h: u64,
+    kind: u32,
+    on: i32,
+    gamma: f32,
+) -> u32 needs { GdiplusBHost } {
+    if on != 0i32 && (!std.f32.is_finite(gamma) || gamma <= 0.0f32) {
+        return GP_INVALID_PARAMETER
+    }
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind >= 5u32 { return GP_INVALID_PARAMETER }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    if on != 0i32 {
+        let lut = vec_zeroed(256u64)
+        for v in 0u64..256u64 {
+            let norm = v.to_f32() / 255.0f32
+            let mapped = std.f32.pow(norm, gamma) * 255.0f32
+            lut[v] = f32_to_u8_sat(std.f32.floor(mapped))
+        }
+        a.adjustments[kind.to_u64()].gamma = .Some(move lut)
+    } else {
+        a.adjustments[kind.to_u64()].gamma = .None
+    }
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+pub fn gdip_set_image_attributes_remap_table(
+    mut st: GdiplusBState,
+    h: u64,
+    kind: u32,
+    on: i32,
+    count: u32,
+    colors: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    let n = count.to_u64()
+    if on != 0i32 {
+        if n == 0u64 || kind >= 5u32 || h == 0u64 { return GP_INVALID_PARAMETER }
+        if n > MAX_OWNED_BYTES / 32u64 { return GP_OUT_OF_MEMORY }
+        if !guest_buf_elems(colors, n, 8u64, false) { return GP_INVALID_PARAMETER }
+    }
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind >= 5u32 { return GP_INVALID_PARAMETER }
+    let remap: Map<u32, u32> = Map.new()
+    if on != 0i32 {
+        for i in 0u64..n {
+            let p = colors + i * 8u64
+            let from_c = port_guest_mem.GuestMemSys.rd_u32(p)
+            let to_c = port_guest_mem.GuestMemSys.rd_u32(p + 4u64)
+            if !remap.contains(from_c) {
+                remap.insert(from_c, to_c)
+            }
+        }
+    }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    a.adjustments[kind.to_u64()].has_remap = on != 0i32
+    a.adjustments[kind.to_u64()].remap = move remap
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+priv fn rd_fixed_color_matrix(addr: u64) -> [i32; 25] needs { port_guest_mem.GuestMemSys } {
+    let m: [i32; 25] = [
+        0i32, 0i32, 0i32, 0i32, 0i32,
+        0i32, 0i32, 0i32, 0i32, 0i32,
+        0i32, 0i32, 0i32, 0i32, 0i32,
+        0i32, 0i32, 0i32, 0i32, 0i32,
+        0i32, 0i32, 0i32, 0i32, 0i32,
+    ]
+    for i in 0u64..25u64 {
+        let x = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + i * 4u64))
+        m[i] = f32_to_i32_sat(std.f32.floor(x * 256.0f32 + 0.5f32))
+    }
+    m
+}
+
+pub fn gdip_set_image_attributes_color_matrix(
+    mut st: GdiplusBState,
+    h: u64,
+    kind: u32,
+    on: i32,
+    rgb: u64,
+    gray: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if flags > 2u32 { return GP_INVALID_PARAMETER }
+    if on != 0i32 {
+        if !guest_buf_ok(rgb, 100u64, false) { return GP_INVALID_PARAMETER }
+        if flags == 2u32 && !guest_buf_ok(gray, 100u64, false) { return GP_INVALID_PARAMETER }
+    }
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind >= 5u32 { return GP_INVALID_PARAMETER }
+    let mat: Option<ColorTransform> = if on != 0i32 {
+        let rm = rd_fixed_color_matrix(rgb)
+        let gm = if flags == 2u32 {
+            rd_fixed_color_matrix(gray)
+        } else {
+            [
+                0i32, 0i32, 0i32, 0i32, 0i32,
+                0i32, 0i32, 0i32, 0i32, 0i32,
+                0i32, 0i32, 0i32, 0i32, 0i32,
+                0i32, 0i32, 0i32, 0i32, 0i32,
+                0i32, 0i32, 0i32, 0i32, 0i32,
+            ]
+        }
+        .Some(ColorTransform { rgb: rm, has_gray: flags == 2u32, gray: gm, flags })
+    } else {
+        .None
+    }
+    let .Some(a) = ensure_attrs(mut st, h) else { return GP_INVALID_PARAMETER }
+    a.adjustments[kind.to_u64()].matrix = move mat
+    st.attrs.insert(h, move a)
+    GP_OK
+}
+
+pub fn gdip_get_image_attributes_adjusted_palette(
+    st: GdiplusBState,
+    h: u64,
+    palette: u64,
+    kind: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if kind == 0u32 || !guest_buf_ok(palette, 8u64, false) { return GP_INVALID_PARAMETER }
+    let .Ok(.Some(eff)) = (try resolve_image_attributes(st, h, kind)) else { return GP_INVALID_PARAMETER }
+    let n = port_guest_mem.GuestMemSys.rd_u32(palette + 4u64).to_u64()
+    if n == 0u64 || n > MAX_OWNED_BYTES / 4u64 { return GP_INVALID_PARAMETER }
+    let .Some(entries) = checked_add64(palette, 8u64) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_elems(entries, n, 4u64, true) { return GP_INVALID_PARAMETER }
+    for i in 0u64..n {
+        let p = entries + i * 4u64
+        let c = port_guest_mem.GuestMemSys.rd_u32(p)
+        port_guest_mem.GuestMemSys.wr_u32(p, resolved_effects_apply(eff, c))
+    }
+    GP_OK
+}

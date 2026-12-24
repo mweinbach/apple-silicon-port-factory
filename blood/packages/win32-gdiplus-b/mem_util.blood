@@ -1,0 +1,819 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Checked arithmetic, unaligned-safe `port_guest_mem` (`align 1`) helpers,
+// numeric saturation, pixel format/blend/sampling helpers, and banded region
+// operations for `win32_gdiplus_b`.
+// Ported from crates/win32-rt/src/misc/gdiplus.rs and gdi32.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/graphics.c and dlls/win32u/region.c.
+// Copyright (C) 2007 Google (Evan Stade), 1993 Alexandre Julliard and the Wine authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdiplus_b
+
+// ---------------------------------------------------------------------------
+// Checked arithmetic and guest-range validation
+// ---------------------------------------------------------------------------
+
+pub fn checked_add64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_add_u64(a, b)).ok()
+}
+
+pub fn checked_sub64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_sub_u64(a, b)).ok()
+}
+
+pub fn checked_mul64(a: u64, b: u64) -> Option<u64> {
+    (try port_bytes.checked_mul_u64(a, b)).ok()
+}
+
+pub fn span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return addr != 0u64 }
+    addr != 0u64 && checked_add64(addr, len).is_some()
+}
+
+pub fn guest_buf_ok(addr: u64, len: u64, write: bool) -> bool needs { GdiplusBHost } {
+    if len == 0u64 { return true }
+    if !span_ok(addr, len) { return false }
+    match GdiplusBHost.check_guest_range(addr, len, write) {
+        .Some(ok) => ok
+        .None => true
+    }
+}
+
+pub fn guest_buf_elems(addr: u64, count: u64, elem_size: u64, write: bool) -> bool needs { GdiplusBHost } {
+    let .Some(total) = checked_mul64(count, elem_size) else { return false }
+    guest_buf_ok(addr, total, write)
+}
+
+pub fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a == 0u64 || b == 0u64 || a_len == 0u64 || b_len == 0u64 { return false }
+    let a_end = checked_add64(a, a_len) ?? std.u64.MAX
+    let b_end = checked_add64(b, b_len) ?? std.u64.MAX
+    a < b_end && b < a_end
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe `port_guest_mem` (`align 1`) readers and writers
+// ---------------------------------------------------------------------------
+
+pub fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+}
+
+pub fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+}
+
+pub fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+pub fn rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+    if rd_u32(addr) is .Some(v) { .Some(v.cast_signed()) } else { .None }
+}
+
+pub fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+}
+
+pub fn rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+    if rd_u32(addr) is .Some(bits) { .Some(std.f32.from_bits(bits)) } else { .None }
+}
+
+pub fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u8(addr, v)
+    true
+}
+
+pub fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 2u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u16(addr, v)
+    true
+}
+
+pub fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 4u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u32(addr, v)
+    true
+}
+
+pub fn wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, v.cast_unsigned())
+}
+
+pub fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !span_ok(addr, 8u64) { return false }
+    port_guest_mem.GuestMemSys.wr_u64(addr, v)
+    true
+}
+
+pub fn wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+    wr_u32(addr, std.f32.to_bits(v))
+}
+
+pub fn vec_zeroed(len: u64) -> Vec<u8> {
+    if len == 0u64 { return [] }
+    let b = std.bytes.Bytes.zeroed(len)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn vec_u32_zeroed(len: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0u32)
+    }
+    move out
+}
+
+pub fn vec_i32_zeroed(len: u64) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0i32)
+    }
+    move out
+}
+
+pub fn rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return .Some([]) }
+    if !span_ok(addr, len) { return .None }
+    let buf = std.bytes.Bytes.zeroed(len)
+    port_guest_mem.GuestMemSys.read_into(addr, mut buf.slice_mut(0u64, len), len)
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 { return true }
+    if !span_ok(addr, n) { return false }
+    port_guest_mem.GuestMemSys.write_from(addr, src, n)
+    true
+}
+
+pub fn zero_guest(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if !span_ok(addr, len) { return false }
+    port_guest_mem.GuestMemSys.zero(addr, len)
+    true
+}
+
+pub fn rd_pointf(addr: u64) -> GpPointF needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 8u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    GpPointF {
+        x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr))
+        y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 4u64))
+    }
+}
+
+pub fn wr_pointf(addr: u64, p: GpPointF) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 8u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    port_guest_mem.GuestMemSys.wr_u32(addr, std.f32.to_bits(p.x))
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, std.f32.to_bits(p.y))
+}
+
+pub fn rd_point(addr: u64) -> GpPoint needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 8u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    GpPoint {
+        x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+        y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
+    }
+}
+
+pub fn wr_point(addr: u64, p: GpPoint) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 8u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    port_guest_mem.GuestMemSys.wr_u32(addr, p.x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, p.y.cast_unsigned())
+}
+
+pub fn rd_rectf(addr: u64) -> GpRectF needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 16u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    GpRectF {
+        x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr))
+        y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 4u64))
+        width: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 8u64))
+        height: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 12u64))
+    }
+}
+
+pub fn wr_rectf(addr: u64, r: GpRectF) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 16u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    port_guest_mem.GuestMemSys.wr_u32(addr, std.f32.to_bits(r.x))
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, std.f32.to_bits(r.y))
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, std.f32.to_bits(r.width))
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, std.f32.to_bits(r.height))
+}
+
+pub fn rd_rect(addr: u64) -> GpRect needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 16u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    GpRect {
+        x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+        y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
+        width: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64).cast_signed()
+        height: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64).cast_signed()
+    }
+}
+
+pub fn wr_rect(addr: u64, r: GpRect) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 16u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    port_guest_mem.GuestMemSys.wr_u32(addr, r.x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, r.y.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, r.width.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, r.height.cast_unsigned())
+}
+
+pub fn rd_gdi_rect(addr: u64) -> GdiRect needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 16u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    GdiRect {
+        left: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
+        top: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
+        right: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64).cast_signed()
+        bottom: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64).cast_signed()
+    }
+}
+
+pub fn wr_gdi_rect(addr: u64, r: GdiRect) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 16u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    port_guest_mem.GuestMemSys.wr_u32(addr, r.left.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, r.top.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, r.right.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, r.bottom.cast_unsigned())
+}
+
+pub fn rd_guid(addr: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if !guest_buf_ok(addr, 16u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let .Some(bytes) = rd_bytes(addr, 16u64) else { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let .Ok(g) = (try port_bytes.Guid.from_le_slice(bytes)) else { fail GpErr { code: GP_INVALID_PARAMETER } }
+    g
+}
+
+/// Read a NUL-terminated UTF-16LE string up to `max_units` (excluding NUL).
+pub fn rd_wstr_z(addr: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if addr == 0u64 { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let out: Vec<u16> = []
+    while out.len() < max_units {
+        let cur = checked_add64(addr, out.len() * 2u64)
+        let .Some(p) = cur else { fail GpErr { code: GP_INVALID_PARAMETER } }
+        let rem_page = (4096u64 - (p & 4095u64)) / 2u64
+        let step0 = if rem_page == 0u64 { 1u64 } else { rem_page }
+        let left = max_units - out.len()
+        let chunk = if step0 < left { step0 } else { left }
+        if !guest_buf_elems(p, chunk, 2u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+        for i in 0u64..chunk {
+            let u = port_guest_mem.GuestMemSys.rd_u16(p + i * 2u64)
+            if u == 0u16 { return move out }
+            out.push(u)
+        }
+    }
+    fail GpErr { code: GP_OUT_OF_MEMORY }
+}
+
+/// Read `count` UTF-16LE code units (or NUL-terminated if `length == -1`).
+pub fn rd_wstr_len(addr: u64, length: i32, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if addr == 0u64 || length < -1i32 { fail GpErr { code: GP_INVALID_PARAMETER } }
+    if length == -1i32 { return rd_wstr_z(addr, max_units)? }
+    let n = length.to_u64()
+    if n > max_units { fail GpErr { code: GP_OUT_OF_MEMORY } }
+    if n == 0u64 { return [] }
+    if !guest_buf_elems(addr, n, 2u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64))
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Byte-slice codecs & UTF-16 / ASCII helpers
+// ---------------------------------------------------------------------------
+
+pub fn slice_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16)
+}
+
+pub fn slice_i16_le(data: [u8], off: u64) -> i16 {
+    let v = slice_u16_le(data, off)
+    if v >= 32768u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+
+pub fn slice_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+pub fn slice_i16_be(data: [u8], off: u64) -> i16 {
+    let v = slice_u16_be(data, off)
+    if v >= 32768u16 { (v.to_i32() - 65536i32).to_i16() } else { v.to_i16() }
+}
+
+pub fn slice_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn slice_i32_le(data: [u8], off: u64) -> i32 {
+    slice_u32_le(data, off).cast_signed()
+}
+
+pub fn slice_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+pub fn slice_u64_le(data: [u8], off: u64) -> u64 {
+    slice_u32_le(data, off).to_u64() | (slice_u32_le(data, off + 4u64).to_u64() << 32u64)
+}
+
+pub fn slice_sub(data: [u8], start: u64, len: u64) -> Vec<u8> {
+    if len == 0u64 { return [] }
+    let out = vec_zeroed(len)
+    out.copy_from_slice(0u64, data, start, len)
+    move out
+}
+
+pub fn vec_append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let old = dst.len()
+    let add = src.len()
+    if add == 0u64 { return }
+    dst.grow_u8(old + add)
+    dst.copy_from_slice(old, src, 0u64, add)
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = vec_zeroed(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        out[i] = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+    }
+    (try out.into_str()).ok() ?? s.clone()
+}
+
+/// Strict UTF-16 decode to UTF-8 string (rejects lone surrogates).
+pub fn utf16_to_str_strict(units: [u16]) -> Option<str> {
+    let out: Vec<u8> = []
+    let n = units.len()
+    let i = 0u64
+    while i < n {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 >= n { return .None }
+            let lo = units[i + 1u64]
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return .None }
+            let cp = 0x1_0000u32 + ((u - 0xD800u16).to_u32() << 10u32) + (lo - 0xDC00u16).to_u32()
+            let _ = out.push_scalar(cp)
+            i += 2u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            return .None
+        } else {
+            let _ = out.push_scalar(u.to_u32())
+            i += 1u64
+        }
+    }
+    (try out.into_str()).ok()
+}
+
+/// Lossy UTF-16 decode to UTF-8 string (replaces lone surrogates with U+FFFD).
+pub fn utf16_to_str_lossy(units: [u16]) -> str {
+    let out: Vec<u8> = []
+    let n = units.len()
+    let i = 0u64
+    while i < n {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 < n {
+                let lo = units[i + 1u64]
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    let cp = 0x1_0000u32 + ((u - 0xD800u16).to_u32() << 10u32) + (lo - 0xDC00u16).to_u32()
+                    let _ = out.push_scalar(cp)
+                    i += 2u64
+                    continue
+                }
+            }
+            let _ = out.push_scalar(0xFFFDu32)
+            i += 1u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            let _ = out.push_scalar(0xFFFDu32)
+            i += 1u64
+        } else {
+            let _ = out.push_scalar(u.to_u32())
+            i += 1u64
+        }
+    }
+    (try out.into_str()).ok() ?? ""
+}
+
+pub fn str_to_utf16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 0x1_0000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Saturating numeric conversions & Euclidean integer math
+// ---------------------------------------------------------------------------
+
+pub fn f32_to_u8_sat(v: f32) -> u8 {
+    if !std.f32.is_finite(v) {
+        if std.f32.is_nan(v) || v < 0.0f32 { return 0u8 }
+        return 255u8
+    }
+    if v <= 0.0f32 { return 0u8 }
+    if v >= 255.0f32 { return 255u8 }
+    v.to_u8()
+}
+
+pub fn f64_to_u8_sat(v: f64) -> u8 {
+    if !std.f64.is_finite(v) {
+        if std.f64.is_nan(v) || v < 0.0f64 { return 0u8 }
+        return 255u8
+    }
+    if v <= 0.0f64 { return 0u8 }
+    if v >= 255.0f64 { return 255u8 }
+    v.to_u8()
+}
+
+pub fn f32_to_i32_sat(v: f32) -> i32 {
+    if std.f32.is_nan(v) { return 0i32 }
+    if v <= -2147483648.0f32 { return -2147483647i32 - 1i32 }
+    if v >= 2147483648.0f32 { return 2147483647i32 }
+    v.to_i32()
+}
+
+pub fn f64_to_i32_sat(v: f64) -> i32 {
+    if std.f64.is_nan(v) { return 0i32 }
+    if v <= -2147483648.0f64 { return -2147483647i32 - 1i32 }
+    if v >= 2147483647.0f64 { return 2147483647i32 }
+    v.to_i32()
+}
+
+pub fn f32_to_u32_sat(v: f32) -> u32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 { return 0u32 }
+    if v >= 4294967296.0f32 { return 0xFFFF_FFFFu32 }
+    v.to_u32()
+}
+
+pub fn rounded_i32(v: f32) -> i32 {
+    f32_to_i32_sat(std.f32.floor(v + 0.5f32))
+}
+
+pub fn sat_add_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() + b.to_i64()
+    if s > 2147483647i64 { return 2147483647i32 }
+    if s < -2147483648i64 { return -2147483647i32 - 1i32 }
+    s.to_i32()
+}
+
+pub fn sat_sub_i32(a: i32, b: i32) -> i32 {
+    let s = a.to_i64() - b.to_i64()
+    if s > 2147483647i64 { return 2147483647i32 }
+    if s < -2147483648i64 { return -2147483647i32 - 1i32 }
+    s.to_i32()
+}
+
+pub fn i32_abs_u32(v: i32) -> u32 {
+    if v < 0i32 { (0i64 - v.to_i64()).to_u32() } else { v.to_u32() }
+}
+
+pub fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 { r + b } else { r }
+}
+
+pub fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+pub fn next_pow2_u64(v: u64) -> u64 {
+    if v <= 1u64 { return 1u64 }
+    let p = 1u64
+    while p < v && p < (1u64 << 62u64) {
+        p = p << 1u64
+    }
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Pixel format & color math helpers
+// ---------------------------------------------------------------------------
+
+pub fn pixel_format_bpp(fmt: i32) -> Option<u32> {
+    match fmt {
+        PIXEL_FORMAT_1BPP_INDEXED => .Some(1u32)
+        PIXEL_FORMAT_4BPP_INDEXED => .Some(4u32)
+        PIXEL_FORMAT_8BPP_INDEXED => .Some(8u32)
+        PIXEL_FORMAT_16BPP_GRAYSCALE | PIXEL_FORMAT_16BPP_RGB555
+        | PIXEL_FORMAT_16BPP_RGB565 | PIXEL_FORMAT_16BPP_ARGB1555 => .Some(16u32)
+        PIXEL_FORMAT_24BPP_RGB => .Some(24u32)
+        PIXEL_FORMAT_32BPP_RGB | PIXEL_FORMAT_32BPP_ARGB
+        | PIXEL_FORMAT_32BPP_PARGB | PIXEL_FORMAT_32BPP_CMYK => .Some(32u32)
+        PIXEL_FORMAT_48BPP_RGB => .Some(48u32)
+        PIXEL_FORMAT_64BPP_ARGB | PIXEL_FORMAT_64BPP_PARGB => .Some(64u32)
+        _ => .None
+    }
+}
+
+pub fn is_indexed_format(fmt: i32) -> bool {
+    fmt == PIXEL_FORMAT_1BPP_INDEXED || fmt == PIXEL_FORMAT_4BPP_INDEXED || fmt == PIXEL_FORMAT_8BPP_INDEXED
+}
+
+pub fn format_is_writable(fmt: i32) -> bool {
+    match fmt {
+        PIXEL_FORMAT_32BPP_ARGB | PIXEL_FORMAT_32BPP_PARGB | PIXEL_FORMAT_48BPP_RGB
+        | PIXEL_FORMAT_64BPP_ARGB | PIXEL_FORMAT_64BPP_PARGB | PIXEL_FORMAT_32BPP_RGB
+        | PIXEL_FORMAT_24BPP_RGB | PIXEL_FORMAT_16BPP_RGB555 | PIXEL_FORMAT_16BPP_RGB565
+        | PIXEL_FORMAT_16BPP_ARGB1555 | PIXEL_FORMAT_16BPP_GRAYSCALE
+        | PIXEL_FORMAT_32BPP_CMYK => true
+        _ => false
+    }
+}
+
+pub fn min_row_bytes(width: u32, bpp: u32) -> Option<u64> {
+    let .Some(bits) = checked_mul64(width.to_u64(), bpp.to_u64()) else { return .None }
+    let .Some(plus) = checked_add64(bits, 7u64) else { return .None }
+    .Some(plus / 8u64)
+}
+
+pub fn aligned_stride(width: u32, bpp: u32) -> Option<u64> {
+    let .Some(min) = min_row_bytes(width, bpp) else { return .None }
+    let .Some(plus) = checked_add64(min, 3u64) else { return .None }
+    .Some(plus & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 3u64))
+}
+
+pub fn pack_argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    (a.to_u32() << 24u32) | (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+pub fn argb_a(c: u32) -> u8 { ((c >> 24u32) & 0xFFu32).to_u8() }
+pub fn argb_r(c: u32) -> u8 { ((c >> 16u32) & 0xFFu32).to_u8() }
+pub fn argb_g(c: u32) -> u8 { ((c >> 8u32) & 0xFFu32).to_u8() }
+pub fn argb_b(c: u32) -> u8 { (c & 0xFFu32).to_u8() }
+
+pub fn argb_to_colorref(argb: u32) -> u32 {
+    let r = (argb >> 16u32) & 0xFFu32
+    let g = (argb >> 8u32) & 0xFFu32
+    let b = argb & 0xFFu32
+    (b << 16u32) | (g << 8u32) | r
+}
+
+pub fn colorref_to_argb(color: u32) -> u32 {
+    0xFF00_0000u32 | ((color & 0xFFu32) << 16u32) | (color & 0xFF00u32) | ((color >> 16u32) & 0xFFu32)
+}
+
+pub fn alpha_blend_argb(dst: u32, src: u32) -> u32 {
+    let sa = (src >> 24u32) & 0xFFu32
+    if sa == 0u32 { return dst }
+    if sa == 255u32 { return src }
+    let sr = (src >> 16u32) & 0xFFu32
+    let sg = (src >> 8u32) & 0xFFu32
+    let sb = src & 0xFFu32
+    let da = (dst >> 24u32) & 0xFFu32
+    let dr = (dst >> 16u32) & 0xFFu32
+    let dg = (dst >> 8u32) & 0xFFu32
+    let db = dst & 0xFFu32
+    let inv_sa = 255u32 - sa
+    let out_a = sa + (da * inv_sa + 127u32) / 255u32
+    if out_a == 0u32 { return 0u32 }
+    let denom = out_a * 255u32
+    let half = denom / 2u32
+    let or0 = (sr * sa * 255u32 + dr * da * inv_sa + half) / denom
+    let og0 = (sg * sa * 255u32 + dg * da * inv_sa + half) / denom
+    let ob0 = (sb * sa * 255u32 + db * da * inv_sa + half) / denom
+    let or1 = if or0 > 255u32 { 255u32 } else { or0 }
+    let og1 = if og0 > 255u32 { 255u32 } else { og0 }
+    let ob1 = if ob0 > 255u32 { 255u32 } else { ob0 }
+    (out_a << 24u32) | (or1 << 16u32) | (og1 << 8u32) | ob1
+}
+
+// ---------------------------------------------------------------------------
+// Banded RegionData helpers (disjoint sorted by top, then left)
+// ---------------------------------------------------------------------------
+
+pub fn region_empty() -> RegionData {
+    RegionData { rects: [], extents: GdiRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 } }
+}
+
+pub fn region_from_rect(left: i32, top: i32, right: i32, bottom: i32) -> RegionData {
+    if right <= left || bottom <= top { return region_empty() }
+    let r = GdiRect { left, top, right, bottom }
+    let rs: Vec<GdiRect> = []
+    rs.push(r)
+    RegionData { rects: move rs, extents: r }
+}
+
+pub fn region_compute_extents(rects: [GdiRect]) -> GdiRect {
+    if rects.is_empty() { return GdiRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 } }
+    let ext = rects[0u64]
+    for i in 1u64..rects.len() {
+        let r = rects[i]
+        if r.left < ext.left { ext.left = r.left }
+        if r.top < ext.top { ext.top = r.top }
+        if r.right > ext.right { ext.right = r.right }
+        if r.bottom > ext.bottom { ext.bottom = r.bottom }
+    }
+    ext
+}
+
+pub fn region_pt_in(reg: RegionData, x: i32, y: i32) -> bool {
+    if reg.rects.is_empty() { return false }
+    if x < reg.extents.left || x >= reg.extents.right || y < reg.extents.top || y >= reg.extents.bottom {
+        return false
+    }
+    for i in 0u64..reg.rects.len() {
+        let r = reg.rects[i]
+        if y >= r.top && y < r.bottom && x >= r.left && x < r.right { return true }
+    }
+    false
+}
+
+pub fn region_offset(mut reg: RegionData, dx: i32, dy: i32) {
+    if reg.rects.is_empty() { return }
+    for r in mut reg.rects {
+        r.left += dx
+        r.top += dy
+        r.right += dx
+        r.bottom += dy
+    }
+    reg.extents = GdiRect {
+        left: reg.extents.left + dx
+        top: reg.extents.top + dy
+        right: reg.extents.right + dx
+        bottom: reg.extents.bottom + dy
+    }
+}
+
+priv fn collect_sorted_unique_y(a: [GdiRect], b: [GdiRect]) -> Vec<i32> {
+    let ys: Vec<i32> = []
+    for i in 0u64..a.len() {
+        ys.push(a[i].top)
+        ys.push(a[i].bottom)
+    }
+    for i in 0u64..b.len() {
+        ys.push(b[i].top)
+        ys.push(b[i].bottom)
+    }
+    ys.sort()
+    let uniq: Vec<i32> = []
+    for i in 0u64..ys.len() {
+        if uniq.is_empty() || uniq[uniq.len() - 1u64] != ys[i] {
+            uniq.push(ys[i])
+        }
+    }
+    move uniq
+}
+
+priv fn region_combine_bands(a: RegionData, b: RegionData, subtract: bool) -> RegionData {
+    if a.rects.is_empty() { return region_empty() }
+    if b.rects.is_empty() { return if subtract { a.clone() } else { region_empty() } }
+    let ys = collect_sorted_unique_y(a.rects, b.rects)
+    let out: Vec<GdiRect> = []
+    if ys.len() < 2u64 { return region_empty() }
+    for yi in 0u64..(ys.len() - 1u64) {
+        let y0 = ys[yi]
+        let y1 = ys[yi + 1u64]
+        if y1 <= y0 { continue }
+        for ai in 0u64..a.rects.len() {
+            let ar = a.rects[ai]
+            if ar.top > y0 || ar.bottom < y1 { continue }
+            if !subtract {
+                for bi in 0u64..b.rects.len() {
+                    let br = b.rects[bi]
+                    if br.top > y0 || br.bottom < y1 { continue }
+                    let l = if ar.left > br.left { ar.left } else { br.left }
+                    let r = if ar.right < br.right { ar.right } else { br.right }
+                    if l < r {
+                        out.push(GdiRect { left: l, top: y0, right: r, bottom: y1 })
+                    }
+                }
+            } else {
+                let cur_l = ar.left
+                let cur_r = ar.right
+                for bi in 0u64..b.rects.len() {
+                    if cur_l >= cur_r { break }
+                    let br = b.rects[bi]
+                    if br.top > y0 || br.bottom < y1 { continue }
+                    if br.right <= cur_l { continue }
+                    if br.left >= cur_r { break }
+                    if br.left > cur_l {
+                        out.push(GdiRect { left: cur_l, top: y0, right: br.left, bottom: y1 })
+                    }
+                    if br.right < cur_r { cur_l = br.right } else { cur_l = cur_r }
+                }
+                if cur_l < cur_r {
+                    out.push(GdiRect { left: cur_l, top: y0, right: cur_r, bottom: y1 })
+                }
+            }
+        }
+    }
+    let ext = region_compute_extents(out)
+    RegionData { rects: move out, extents: ext }
+}
+
+pub fn region_intersect(a: RegionData, b: RegionData) -> RegionData {
+    if a.rects.is_empty() || b.rects.is_empty() { return region_empty() }
+    if a.extents.right <= b.extents.left || b.extents.right <= a.extents.left
+        || a.extents.bottom <= b.extents.top || b.extents.bottom <= a.extents.top
+    {
+        return region_empty()
+    }
+    region_combine_bands(a, b, false)
+}
+
+pub fn region_subtract(a: RegionData, b: RegionData) -> RegionData {
+    region_combine_bands(a, b, true)
+}
+
+pub fn region_sort_rects(mut rects: Vec<GdiRect>) {
+    rects.sort_by { x, y =>
+        if x.top < y.top {
+            .Less
+        } else if x.top > y.top {
+            .Greater
+        } else if x.left < y.left {
+            .Less
+        } else if x.left > y.left {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+/// Scanline-rasterize a single integer polygon contour (4-point parallelogram or general)
+/// into a banded `RegionData` using even-odd fill, bounded by `MAX_PATH_VERTICES` rects.
+pub fn region_from_quad(pts: [GpPoint; 4]) -> RegionData fails { GpErr } {
+    let min_y = pts[0u64].y
+    let max_y = pts[0u64].y
+    for i in 1u64..4u64 {
+        if pts[i].y < min_y { min_y = pts[i].y }
+        if pts[i].y > max_y { max_y = pts[i].y }
+    }
+    if max_y <= min_y { return region_empty() }
+    // Axis-aligned rectangle fast path.
+    let min_x = pts[0u64].x
+    let max_x = pts[0u64].x
+    for i in 1u64..4u64 {
+        if pts[i].x < min_x { min_x = pts[i].x }
+        if pts[i].x > max_x { max_x = pts[i].x }
+    }
+    if max_x <= min_x { return region_empty() }
+    let aligned = true
+    for i in 0u64..4u64 {
+        let p = pts[i]
+        let q = pts[(i + 1u64) & 3u64]
+        if p.x != q.x && p.y != q.y { aligned = false }
+    }
+    if aligned {
+        return region_from_rect(min_x, min_y, max_x, max_y)
+    }
+    let span_y = max_y.to_i64() - min_y.to_i64()
+    if span_y > MAX_PATH_VERTICES.to_i64() {
+        fail GpErr { code: GP_OUT_OF_MEMORY }
+    }
+    let rects: Vec<GdiRect> = []
+    let y = min_y
+    while y < max_y {
+        let xs: Vec<i32> = []
+        let yf = y.to_f64() + 0.5f64
+        for i in 0u64..4u64 {
+            let a = pts[i]
+            let b = pts[(i + 1u64) & 3u64]
+            let ay = a.y.to_f64()
+            let by = b.y.to_f64()
+            if (ay <= yf && by > yf) || (by <= yf && ay > yf) {
+                let t = (yf - ay) / (by - ay)
+                let ix = f64_to_i32_sat(std.f64.floor(a.x.to_f64() + t * (b.x.to_f64() - a.x.to_f64()) + 0.5f64))
+                xs.push(ix)
+            }
+        }
+        xs.sort()
+        let k = 0u64
+        while k + 1u64 < xs.len() {
+            let l = xs[k]
+            let r = xs[k + 1u64]
+            if r > l {
+                if rects.len() >= MAX_PATH_VERTICES { fail GpErr { code: GP_OUT_OF_MEMORY } }
+                rects.push(GdiRect { left: l, top: y, right: r, bottom: y + 1i32 })
+            }
+            k += 2u64
+        }
+        y += 1i32
+    }
+    let ext = region_compute_extents(rects)
+    RegionData { rects: move rects, extents: ext }
+}

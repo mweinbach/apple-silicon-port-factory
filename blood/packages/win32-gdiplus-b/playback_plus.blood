@@ -1,0 +1,1048 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// EMF+ object decoding, continued-object reassembly, and EMF+ record playback.
+// Ported from crates/win32-rt/src/misc/gdiplus/playback.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/metafile.c and include/gdiplusenums.h.
+// Copyright (C) 2011 Vincent Povirk for CodeWeavers, 2007 Google (Evan Stade)
+// and the Wine authors.
+
+namespace win32_gdiplus_b
+
+priv fn pb_obj_create(kind: PbObjKind, res: HostHandleRes) -> PbObject fails { GpErr } {
+    gp_check(res.status)?
+    if res.handle == 0u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    PbObject { kind, handle: res.handle, cost: 0u64 }
+}
+
+pub fn pb_color(st: GdiplusBState, p: PlaybackSession, argb: u32, kind: u32) -> u32 needs { GdiplusBHost } fails { GpErr } {
+    apply_image_attributes_argb(st, p.attrs_handle, kind, argb)?
+}
+
+priv fn pb_read_font(data: [u8]) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    pb_version(data, mut r)?
+    let size = pb_float(data, mut r)?
+    let unit = pb_u32(data, mut r)?
+    let style = pb_i32(data, mut r)?
+    let _ = pb_u32(data, mut r)?
+    let n = pb_u32(data, mut r)?.to_u64()
+    gp_require(n > 0u64 && n <= 1024u64 && size > 0.0f32 && unit <= 6u32 && (style & -16i32) == 0i32)?
+    let units = pb_utf16(data, mut r, n)?
+    pb_padded_end(r)?
+    let name = utf16_to_str_lossy(units)
+    let fam_res = GdiplusBHost.font_family_create_by_name(name)
+    let fam = if fam_res.status == GP_FONT_FAMILY_NOT_FOUND {
+        pb_obj_create(.Family, GdiplusBHost.font_family_generic_sans())?
+    } else {
+        pb_obj_create(.Family, fam_res)?
+    }
+    let font_res = GdiplusBHost.font_create(fam.handle, size, style, unit)
+    let _ = GdiplusBHost.font_family_delete(fam.handle)
+    pb_obj_create(.Font, font_res)?
+}
+
+priv fn pb_read_string_format(mut st: GdiplusBState, data: [u8]) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    pb_version(data, mut r)?
+    let flags = pb_i32(data, mut r)?
+    let lang = pb_u32(data, mut r)?
+    let align = pb_i32(data, mut r)?
+    let line = pb_i32(data, mut r)?
+    let digit = pb_i32(data, mut r)?
+    let digit_lang = pb_u32(data, mut r)?
+    let first = pb_float(data, mut r)?
+    let hotkey = pb_i32(data, mut r)?
+    let leading = pb_float(data, mut r)?
+    let trailing = pb_float(data, mut r)?
+    let tracking = pb_float(data, mut r)?
+    let trim = pb_i32(data, mut r)?
+    let nt = pb_u32(data, mut r)?.to_u64()
+    let nr = pb_u32(data, mut r)?.to_u64()
+    gp_require(
+        align >= 0i32 && align <= 2i32 && line >= 0i32 && line <= 2i32
+            && digit >= 0i32 && digit <= 3i32 && hotkey >= 0i32 && hotkey <= 2i32
+            && trim >= 0i32 && trim <= 5i32 && nt <= MAX_PATH_VERTICES && nr <= MAX_RANGES,
+    )?
+    let tabs = pb_floats(data, mut r, nt)?
+    let ranges: Vec<CharRange> = Vec.with_capacity(nr)
+    for _ in 0u64..nr {
+        ranges.push(CharRange { first: pb_i32(data, mut r)?, length: pb_i32(data, mut r)? })
+    }
+    pb_end(r)?
+    let typographic = leading == 0.0f32 && trailing == 0.0f32 && tracking == 1.0f32
+    let regular = std.f32.abs(leading - (1.0f32 / 6.0f32)) < 0.0001f32
+        && std.f32.abs(trailing - (1.0f32 / 6.0f32)) < 0.0001f32
+        && std.f32.abs(tracking - 1.03f32) < 0.0001f32
+    if !typographic && !regular { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    let obj = pb_obj_create(.Format, GdiplusBHost.format_create(flags, (lang & 0xFFFFu32).to_u16(), typographic))?
+    let h = obj.handle
+    let rc = GdiplusBHost.format_set_align(h, align)
+    if rc == GP_OK { rc = GdiplusBHost.format_set_line_align(h, line) }
+    if rc == GP_OK { rc = gdip_set_string_format_digit_substitution(mut st, h, (digit_lang & 0xFFFFu32).to_u16(), digit) }
+    if rc == GP_OK { rc = gdip_set_string_format_hotkey_prefix(mut st, h, hotkey) }
+    if rc == GP_OK { rc = gdip_set_string_format_trimming(mut st, h, trim) }
+    if rc == GP_OK && nt > 0u64 { rc = set_string_format_tabs_internal(mut st, h, first, move tabs) }
+    if rc == GP_OK && nr > 0u64 { rc = set_string_format_ranges_internal(mut st, h, move ranges) }
+    if rc != GP_OK {
+        pb_dispose_obj(mut st, obj)
+        fail gp_fail(rc)
+    }
+    obj
+}
+
+priv fn pb_read_path(data: [u8]) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    pb_version(data, mut r)?
+    let count = pb_u32(data, mut r)?.to_u64()
+    let flags = pb_u32(data, mut r)?
+    if (flags & (0xFFFF_FFFFu32 ^ 0x4800u32)) != 0u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    let points = pb_points(data, mut r, count, flags)?
+    let types: Vec<u8> = []
+    if (flags & 0x800u32) != 0u32 {
+        while types.len() < count {
+            let s = pb_take(mut r, 2u64)?
+            let b0 = data[s]
+            let b1 = data[s + 1u64]
+            let n = (b0 & 0x3Fu8).to_u64()
+            gp_require((b0 & 0x40u8) != 0u8 && n != 0u64 && n <= count - types.len())?
+            gp_require(((b0 & 0x80u8) != 0u8) == ((b1 & 15u8) == 3u8))?
+            for _ in 0u64..n {
+                types.push(b1)
+            }
+        }
+    } else {
+        let s = pb_take(mut r, count)?
+        types = slice_sub(data, s, count)
+    }
+    pb_padded_end(r)?
+    gp_require((types[0u64] & 15u8) == 0u8)?
+    let cubic = 0u32
+    for i in 0u64..count {
+        let t = types[i]
+        let lo = t & 15u8
+        if lo == 0u8 || lo == 1u8 {
+            gp_require(cubic == 0u32)?
+        } else if lo == 3u8 {
+            cubic = (cubic + 1u32) % 3u32
+            gp_require(cubic == 0u32 || (t & 0x80u8) == 0u8)?
+        } else {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+    }
+    gp_require(cubic == 0u32 && (count == 1u64 || (types[count - 1u64] & 15u8) != 0u8))?
+    let pd = path_data_new(0u32)
+    for i in 0u64..count {
+        pd.entries.push(PathVertex { point: points[i], kind: types[i] })
+    }
+    let obj = pb_obj_create(.Path, GdiplusBHost.path_create2(pd))?
+    PbObject { kind: .Path, handle: obj.handle, cost: count * 12u64 }
+}
+
+priv fn pb_read_custom_cap(mut st: GdiplusBState, data: [u8]) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    pb_version(data, mut r)?
+    let kind = pb_u32(data, mut r)?
+    if kind == 0u32 {
+        let flags = pb_u32(data, mut r)?
+        if flags != 1u32 && flags != 2u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+        let base_cap = pb_u32(data, mut r)?
+        let inset = pb_float(data, mut r)?
+        gp_require(base_cap <= 3u32)?
+        let sc = pb_u32(data, mut r)?
+        let ec = pb_u32(data, mut r)?
+        let join = pb_u32(data, mut r)?
+        gp_require(sc <= 3u32 && ec <= 3u32 && join <= 3u32)?
+        let _ = pb_float(data, mut r)?
+        let scale = pb_float(data, mut r)?
+        let _ = pb_take(mut r, 16u64)?
+        let plen = pb_u32(data, mut r)?.to_u64()
+        let ps = pb_take(mut r, plen)?
+        let path_obj = pb_read_path(slice_sub(data, ps, plen))?
+        pb_padded_end(r)?
+        let fill_h = if flags == 1u32 { path_obj.handle } else { 0u64 }
+        let line_h = if flags == 1u32 { 0u64 } else { path_obj.handle }
+        let cap_res = GdiplusBHost.cap_create_custom(fill_h, line_h, base_cap, inset)
+        pb_dispose_obj(mut st, path_obj)
+        let cap = pb_obj_create(.Cap, cap_res)?
+        let rc = GdiplusBHost.cap_configure(cap.handle, sc, ec, join, scale)
+        if rc != GP_OK { pb_dispose_obj(mut st, cap); fail gp_fail(rc) }
+        return PbObject { kind: .Cap, handle: cap.handle, cost: path_obj.cost }
+    }
+    if kind == 1u32 {
+        let w = pb_float(data, mut r)?
+        let h = pb_float(data, mut r)?
+        let middle = pb_float(data, mut r)?
+        let filled = pb_i32(data, mut r)?
+        let sc = pb_u32(data, mut r)?
+        let ec = pb_u32(data, mut r)?
+        let join = pb_u32(data, mut r)?
+        gp_require(sc <= 3u32 && ec <= 3u32 && join <= 3u32)?
+        let _ = pb_float(data, mut r)?
+        let scale = pb_float(data, mut r)?
+        let _ = pb_take(mut r, 16u64)?
+        pb_end(r)?
+        let cap = pb_obj_create(.Cap, GdiplusBHost.cap_create_arrow(h, w, filled, middle))?
+        let rc = GdiplusBHost.cap_configure(cap.handle, sc, ec, join, scale)
+        if rc != GP_OK { pb_dispose_obj(mut st, cap); fail gp_fail(rc) }
+        return cap
+    }
+    fail gp_fail(GP_NOT_IMPLEMENTED)
+}
+
+priv fn pb_read_region(data: [u8]) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    if data.len() > MAX_OWNED_BYTES - 8u64 { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let bytes = vec_zeroed(8u64 + data.len())
+    bytes.put_u32_le(0u64, data.len().to_u32())
+    if !data.is_empty() { bytes.copy_from_slice(8u64, data, 0u64, data.len()) }
+    pb_obj_create(.Region, GdiplusBHost.region_create_from_data(bytes))?
+}
+
+priv fn pb_read_bitmap(data: [u8]) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    pb_version(data, mut r)?
+    let img_ty = pb_u32(data, mut r)?
+    if img_ty != 1u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    let w = pb_u32(data, mut r)?
+    let h = pb_u32(data, mut r)?
+    let stride = pb_i32(data, mut r)?
+    let fmt = pb_i32(data, mut r)?
+    let encoding = pb_u32(data, mut r)?
+    if encoding == 1u32 {
+        let enc = slice_sub(data, r.pos, pb_rem(r))
+        let obj = pb_obj_create(.Image, GdiplusBHost.image_decode_encoded(enc))?
+        let cost = match GdiplusBHost.image_info(obj.handle) {
+            .Some(info) => info.width.to_u64() * info.height.to_u64() * 4u64 + pb_rem(r)
+            .None => pb_rem(r)
+        }
+        return PbObject { kind: .Image, handle: obj.handle, cost }
+    }
+    if encoding != 0u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    gp_require(w >= 1u32 && w <= MAX_IMAGE_DIM && h >= 1u32 && h <= MAX_IMAGE_DIM)?
+    let .Some(bpp) = pixel_format_bpp(fmt) else { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    let pitch = i32_abs_u32(stride).to_u64()
+    let .Some(min_st) = aligned_stride(w, bpp) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    gp_require((pitch % 4u64) == 0u64 && pitch >= min_st)?
+    let pal_flags = 0u32
+    let pal: Vec<u32> = []
+    if bpp <= 8u32 {
+        pal_flags = pb_u32(data, mut r)?
+        let n = pb_u32(data, mut r)?.to_u64()
+        let lim = 1u64 << bpp.to_u64()
+        gp_require(n > 0u64 && n <= lim)?
+        for _ in 0u64..n {
+            pal.push(pb_u32(data, mut r)?)
+        }
+    }
+    let .Some(len) = checked_mul64(pitch, h.to_u64()) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let ds = pb_take(mut r, len)?
+    pb_end(r)?
+    let bytes = vec_zeroed(len)
+    if stride > 0i32 {
+        bytes.copy_from_slice(0u64, data, ds, len)
+    } else {
+        for y in 0u64..h.to_u64() {
+            let src_off = ds + (h.to_u64() - 1u64 - y) * pitch
+            bytes.copy_from_slice(y * pitch, data, src_off, pitch)
+        }
+    }
+    let obj = pb_obj_create(.Image, GdiplusBHost.image_create_raw(w, h, pitch.to_u32(), fmt, bytes, pal_flags, pal))?
+    PbObject { kind: .Image, handle: obj.handle, cost: len }
+}
+
+priv fn pb_read_image(data: [u8]) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    pb_version(data, mut r)?
+    let ty = pb_u32(data, mut r)?
+    if ty == 1u32 { return pb_read_bitmap(data)? }
+    if ty == 2u32 {
+        let kind = pb_u32(data, mut r)?
+        let n = pb_u32(data, mut r)?.to_u64()
+        gp_require(kind >= 1u32 && kind <= 5u32 && n > 0u64)?
+        let ds = pb_take(mut r, n)?
+        pb_padded_end(r)?
+        return pb_obj_create(.Image, GdiplusBHost.metafile_load(slice_sub(data, ds, n), kind))?
+    }
+    fail gp_fail(GP_NOT_IMPLEMENTED)
+}
+
+priv fn pb_read_brush(mut st: GdiplusBState, p: PlaybackSession, data: [u8], adjust: u32) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    pb_version(data, mut r)?
+    let eff = resolve_image_attributes(st, p.attrs_handle, adjust)?
+    let kind = pb_u32(data, mut r)?
+    if kind == 0u32 {
+        let c0 = pb_u32(data, mut r)?
+        pb_end(r)?
+        let c = match eff { .Some(e) => resolved_effects_apply(e, c0), .None => c0 }
+        return pb_obj_create(.Brush, GdiplusBHost.brush_create_solid(c))?
+    }
+    if kind == 1u32 {
+        let style = pb_u32(data, mut r)?
+        let fg0 = pb_u32(data, mut r)?
+        let bg0 = pb_u32(data, mut r)?
+        pb_end(r)?
+        let fg = match eff { .Some(e) => resolved_effects_apply(e, fg0), .None => fg0 }
+        let bg = match eff { .Some(e) => resolved_effects_apply(e, bg0), .None => bg0 }
+        return pb_obj_create(.Brush, GdiplusBHost.brush_create_hatch(style, fg, bg))?
+    }
+    if kind == 2u32 {
+        let flags = pb_u32(data, mut r)?
+        let wrap = pb_u32(data, mut r)?
+        if (flags & (0xFFFF_FFFFu32 ^ 0x102u32)) != 0u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+        gp_require(wrap <= 4u32)?
+        let has_m = (flags & 2u32) != 0u32
+        let m = if has_m { pb_matrix(data, mut r)? } else { MATRIX_IDENTITY }
+        let img = pb_read_bitmap(slice_sub(data, r.pos, pb_rem(r)))?
+        let .Some(info) = GdiplusBHost.image_info(img.handle) else {
+            pb_dispose_obj(mut st, img)
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+        let tex_res = GdiplusBHost.brush_create_texture(img.handle, wrap, p.attrs_handle, info.width.to_i32(), info.height.to_i32())
+        let img_cost = img.cost
+        pb_dispose_obj(mut st, img)
+        let tex = pb_obj_create(.Brush, tex_res)?
+        let rc = GdiplusBHost.brush_set_texture_wrap(tex.handle, wrap)
+        if rc == GP_OK && has_m && (flags & 0x100u32) == 0u32 {
+            rc = GdiplusBHost.brush_set_texture_transform(tex.handle, m)
+        }
+        if rc != GP_OK { pb_dispose_obj(mut st, tex); fail gp_fail(rc) }
+        let px_cost = info.width.to_u64() * info.height.to_u64() * 4u64
+        return PbObject { kind: .Brush, handle: tex.handle, cost: if img_cost > px_cost { img_cost } else { px_cost } }
+    }
+    if kind == 3u32 || kind == 4u32 {
+        let is_path = kind == 3u32
+        let flags = pb_u32(data, mut r)?
+        let wrap = pb_u32(data, mut r)?
+        let valid = if is_path { 0xCFu32 } else { 0x8Eu32 }
+        if (flags & (0xFFFF_FFFFu32 ^ valid)) != 0u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+        gp_require((flags & 12u32) != 12u32 && wrap <= 4u32)?
+        let bh = 0u64
+        if is_path {
+            let cc0 = pb_u32(data, mut r)?
+            let cc = match eff { .Some(e) => resolved_effects_apply(e, cc0), .None => cc0 }
+            let center = GpPointF { x: pb_float(data, mut r)?, y: pb_float(data, mut r)? }
+            let n = pb_u32(data, mut r)?.to_u64()
+            gp_require(n > 0u64 && n <= pb_rem(r) / 4u64)?
+            let surround: Vec<u32> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                let sc0 = pb_u32(data, mut r)?
+                surround.push(match eff { .Some(e) => resolved_effects_apply(e, sc0), .None => sc0 })
+            }
+            let sz = pb_u32(data, mut r)?.to_u64()
+            let pd = if (flags & 1u32) != 0u32 {
+                let ps = pb_take(mut r, sz)?
+                let po = pb_read_path(slice_sub(data, ps, sz))?
+                let got = GdiplusBHost.path_get(po.handle)
+                pb_dispose_obj(mut st, po)
+                let .Some(pdata) = got else { fail gp_fail(GP_INVALID_PARAMETER) }
+                move pdata
+            } else {
+                let pts = pb_points(data, mut r, sz, 0u32)?
+                let tmp = path_data_new(0u32)
+                for i in 0u64..pts.len() {
+                    tmp.entries.push(PathVertex { point: pts[i], kind: if i == 0u64 { 0u8 } else { 1u8 } })
+                }
+                move tmp
+            }
+            bh = create_path_gradient_internal(mut st, move pd, wrap, cc)?
+            let rc = set_path_gradient_center_internal(mut st, bh, center)
+            if rc == GP_OK { rc = set_path_gradient_surround_internal(mut st, bh, move surround) }
+            if rc != GP_OK {
+                pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: bh, cost: 0u64 })
+                fail gp_fail(rc)
+            }
+        } else {
+            let rect = pb_rect(data, mut r, 0u32)?
+            let a0 = pb_u32(data, mut r)?
+            let b0 = pb_u32(data, mut r)?
+            let _ = pb_take(mut r, 8u64)?
+            let ca = match eff { .Some(e) => resolved_effects_apply(e, a0), .None => a0 }
+            let cb = match eff { .Some(e) => resolved_effects_apply(e, b0), .None => b0 }
+            let lo = pb_obj_create(.Brush, GdiplusBHost.brush_create_line(rect, ca, cb, wrap))?
+            bh = lo.handle
+        }
+        let grad_obj = PbObject { kind: .Brush, handle: bh, cost: 0u64 }
+        let res = try pb_finish_gradient_brush(mut st, data, mut r, is_path, flags, bh, eff)
+        match res {
+            .Ok(()) => return grad_obj
+            .Err(e) => { pb_dispose_obj(mut st, grad_obj); fail e }
+        }
+    }
+    fail gp_fail(GP_NOT_IMPLEMENTED)
+}
+
+priv fn pb_finish_gradient_brush(
+    mut st: GdiplusBState,
+    data: [u8],
+    mut r: PbReader,
+    is_path: bool,
+    flags: u32,
+    h: u64,
+    eff: Option<ResolvedEffects>,
+) needs { GdiplusBHost } fails { GpErr } {
+    if (flags & 2u32) != 0u32 {
+        let m = pb_matrix(data, mut r)?
+        let rc = if is_path { set_path_gradient_matrix_internal(mut st, h, m) } else { GdiplusBHost.brush_set_line_transform(h, m) }
+        gp_check(rc)?
+    }
+    if (flags & 12u32) != 0u32 {
+        let count = pb_u32(data, mut r)?.to_u64()
+        gp_require(count >= 1u64 && count <= pb_rem(r) / 8u64)?
+        let positions = pb_floats(data, mut r, count)?
+        if (flags & 4u32) != 0u32 {
+            let colors: Vec<u32> = Vec.with_capacity(count)
+            for _ in 0u64..count {
+                let c0 = pb_u32(data, mut r)?
+                colors.push(match eff { .Some(e) => resolved_effects_apply(e, c0), .None => c0 })
+            }
+            let rc = if is_path {
+                set_path_gradient_preset_slices(mut st, h, colors, positions)
+            } else {
+                GdiplusBHost.brush_set_line_preset_blend(h, colors, positions)
+            }
+            gp_check(rc)?
+        } else {
+            let factors = pb_floats(data, mut r, count)?
+            let rc = if is_path {
+                set_path_gradient_blend_slices(mut st, h, factors, positions)
+            } else {
+                GdiplusBHost.brush_set_line_blend(h, factors, positions)
+            }
+            gp_check(rc)?
+        }
+    }
+    if (flags & 0x40u32) != 0u32 {
+        gp_require(pb_u32(data, mut r)? == 2u32)?
+        let fx = pb_float(data, mut r)?
+        let fy = pb_float(data, mut r)?
+        gp_require(fx >= 0.0f32 && fx <= 1.0f32 && fy >= 0.0f32 && fy <= 1.0f32)?
+        gp_check(gdip_set_path_gradient_focus_scales(mut st, h, fx, fy))?
+    }
+    pb_end(r)?
+    if (flags & 0x80u32) != 0u32 {
+        let rc = if is_path {
+            gdip_set_path_gradient_gamma_correction(mut st, h, 1i32)
+        } else {
+            GdiplusBHost.brush_set_line_gamma(h, 1i32)
+        }
+        gp_check(rc)?
+    }
+}
+
+priv fn pb_read_pen(mut st: GdiplusBState, p: PlaybackSession, data: [u8]) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    pb_version(data, mut r)?
+    gp_require(pb_u32(data, mut r)? == 0u32)?
+    let flags = pb_u32(data, mut r)?
+    let unit = pb_u32(data, mut r)?
+    let width = pb_float(data, mut r)?
+    gp_require(unit <= 6u32 && width >= 0.0f32)?
+    if (flags & (0xFFFF_FFFFu32 ^ 0x1FFFu32)) != 0u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    let has_m = (flags & 1u32) != 0u32
+    let m = if has_m { pb_matrix(data, mut r)? } else { MATRIX_IDENTITY }
+    let has_arg: [bool; 10] = [false, false, false, false, false, false, false, false, false, false]
+    let args: [u32; 10] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    for n in 1u64..8u64 {
+        if (flags & (1u32 << n.to_u32())) != 0u32 {
+            has_arg[n] = true
+            args[n] = pb_u32(data, mut r)?
+        }
+    }
+    let has_dash = (flags & 0x100u32) != 0u32
+    let dashes: Vec<f32> = if has_dash {
+        let n = pb_u32(data, mut r)?.to_u64()
+        pb_floats(data, mut r, n)?
+    } else {
+        []
+    }
+    if (flags & 0x200u32) != 0u32 {
+        has_arg[9u64] = true
+        args[9u64] = pb_u32(data, mut r)?
+    }
+    let has_comp = (flags & 0x400u32) != 0u32
+    let comps: Vec<f32> = if has_comp {
+        let n = pb_u32(data, mut r)?.to_u64()
+        pb_floats(data, mut r, n)?
+    } else {
+        []
+    }
+    let start_cap = pb_obj_none()
+    if (flags & 0x800u32) != 0u32 {
+        let cl = pb_u32(data, mut r)?.to_u64()
+        let cs = pb_take(mut r, cl)?
+        start_cap = pb_read_custom_cap(mut st, slice_sub(data, cs, cl))?
+    }
+    let end_cap = pb_obj_none()
+    if (flags & 0x1000u32) != 0u32 {
+        let cl = pb_u32(data, mut r)?.to_u64()
+        let cs = pb_take(mut r, cl)?
+        end_cap = pb_read_custom_cap(mut st, slice_sub(data, cs, cl)) catch {
+            e => { pb_dispose_obj(mut st, start_cap); fail e }
+        }
+    }
+    let brush = pb_read_brush(mut st, p, slice_sub(data, r.pos, pb_rem(r)), 3u32) catch {
+        e => { pb_dispose_obj(mut st, start_cap); pb_dispose_obj(mut st, end_cap); fail e }
+    }
+    let pen_res = GdiplusBHost.pen_create2(brush.handle, width, unit)
+    let cost = brush.cost + start_cap.cost + end_cap.cost
+    pb_dispose_obj(mut st, brush)
+    let pen = pb_obj_create(.Pen, pen_res) catch {
+        e => { pb_dispose_obj(mut st, start_cap); pb_dispose_obj(mut st, end_cap); fail e }
+    }
+    let h = pen.handle
+    let rc = GP_OK
+    if has_m { rc = GdiplusBHost.pen_set_transform(h, m) }
+    if rc == GP_OK && has_arg[1u64] { rc = GdiplusBHost.pen_set_u32(h, 1u32, args[1u64]) }
+    if rc == GP_OK && has_arg[2u64] { rc = GdiplusBHost.pen_set_u32(h, 2u32, args[2u64]) }
+    if rc == GP_OK && start_cap.handle != 0u64 { rc = GdiplusBHost.pen_set_custom_cap(h, false, start_cap.handle) }
+    if rc == GP_OK && end_cap.handle != 0u64 { rc = GdiplusBHost.pen_set_custom_cap(h, true, end_cap.handle) }
+    pb_dispose_obj(mut st, start_cap)
+    pb_dispose_obj(mut st, end_cap)
+    if rc == GP_OK && has_arg[3u64] { rc = GdiplusBHost.pen_set_u32(h, 3u32, args[3u64]) }
+    if rc == GP_OK && has_arg[4u64] {
+        let ml = std.f32.from_bits(args[4u64])
+        rc = if std.f32.is_finite(ml) { GdiplusBHost.pen_set_f32(h, 4u32, ml) } else { GP_INVALID_PARAMETER }
+    }
+    if rc == GP_OK && has_arg[5u64] { rc = GdiplusBHost.pen_set_u32(h, 5u32, args[5u64]) }
+    if rc == GP_OK && has_arg[6u64] { rc = GdiplusBHost.pen_set_u32(h, 6u32, args[6u64]) }
+    if rc == GP_OK && has_arg[7u64] {
+        let doff = std.f32.from_bits(args[7u64])
+        rc = if std.f32.is_finite(doff) { GdiplusBHost.pen_set_f32(h, 7u32, doff) } else { GP_INVALID_PARAMETER }
+    }
+    if rc == GP_OK && has_dash { rc = GdiplusBHost.pen_set_f32_array(h, 8u32, dashes) }
+    if rc == GP_OK && has_arg[9u64] { rc = GdiplusBHost.pen_set_u32(h, 9u32, args[9u64]) }
+    if rc == GP_OK && has_comp { rc = GdiplusBHost.pen_set_f32_array(h, 10u32, comps) }
+    if rc != GP_OK { pb_dispose_obj(mut st, pen); fail gp_fail(rc) }
+    PbObject { kind: .Pen, handle: h, cost }
+}
+
+priv fn pb_read_image_attributes(mut st: GdiplusBState, p: PlaybackSession, data: [u8]) -> PbObject needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    pb_version(data, mut r)?
+    let _ = pb_u32(data, mut r)?
+    let wrap = pb_u32(data, mut r)?
+    let color = pb_u32(data, mut r)?
+    let clamp = pb_i32(data, mut r)?
+    let _ = pb_u32(data, mut r)?
+    pb_end(r)?
+    let obj = if p.attrs_handle != 0u64 {
+        let o = pb_obj_create(.Attributes, GdiplusBHost.attrs_clone(p.attrs_handle))?
+        clone_image_attributes(mut st, p.attrs_handle, o.handle)
+        o
+    } else {
+        pb_obj_create(.Attributes, GdiplusBHost.attrs_create())?
+    }
+    let rc = gdip_set_image_attributes_wrap_mode(mut st, obj.handle, wrap, color, clamp)
+    if rc != GP_OK { pb_dispose_obj(mut st, obj); fail gp_fail(rc) }
+    obj
+}
+
+priv fn pb_complete_object(mut st: GdiplusBState, mut p: PlaybackSession, tag: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let idx = (tag & 255u32).to_u64()
+    let obj = match tag >> 8u32 {
+        1u32 => pb_read_brush(mut st, p, data, 2u32)?
+        2u32 => pb_read_pen(mut st, p, data)?
+        3u32 => pb_read_path(data)?
+        4u32 => pb_read_region(data)?
+        5u32 => pb_read_image(data)?
+        6u32 => pb_read_font(data)?
+        7u32 => pb_read_string_format(mut st, data)?
+        8u32 => pb_read_image_attributes(mut st, p, data)?
+        9u32 => pb_read_custom_cap(mut st, data)?
+        _ => fail gp_fail(GP_NOT_IMPLEMENTED)
+    }
+    let cost = if obj.cost > data.len() { obj.cost } else { data.len() }
+    let current = 0u64
+    for i in 0u64..MAX_EMFPLUS_OBJECTS {
+        if i != idx && p.objects[i].kind != .None {
+            current += p.objects[i].cost
+        }
+    }
+    if checked_add64(current, cost) is .Some(total) {
+        if total > MAX_OWNED_BYTES { pb_dispose_obj(mut st, obj); fail gp_fail(GP_OUT_OF_MEMORY) }
+    } else {
+        pb_dispose_obj(mut st, obj)
+        fail gp_fail(GP_OUT_OF_MEMORY)
+    }
+    pb_dispose_obj(mut st, p.objects[idx])
+    p.objects[idx] = PbObject { kind: obj.kind, handle: obj.handle, cost }
+}
+
+priv fn pb_object(mut st: GdiplusBState, mut p: PlaybackSession, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let pending = p.continued.clone()
+    p.continued = pb_continued_none()
+    gp_require(flags <= 0xFFFFu32 && (flags & 255u32).to_u64() < MAX_EMFPLUS_OBJECTS)?
+    let tag = flags & 0x7FFFu32
+    let oty = tag >> 8u32
+    if oty < 1u32 || oty > 9u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    let r = pb_reader_new(data)
+    if (flags & 0x8000u32) != 0u32 {
+        let total = pb_u32(data, mut r)?.to_u64()
+        if total > MAX_OWNED_BYTES { fail gp_fail(GP_OUT_OF_MEMORY) }
+        let part = if pending.active { move pending } else { PbContinued { active: true, flags: tag, total, bytes: [] } }
+        let rem = pb_rem(r)
+        gp_require(part.flags == tag && part.total == total && rem > 0u64 && rem < total - part.bytes.len())?
+        vec_append_bytes(mut part.bytes, slice_sub(data, r.pos, rem))
+        p.continued = move part
+        return
+    }
+    if pending.active {
+        gp_require(pending.flags == tag)?
+        let rem = pending.total - pending.bytes.len()
+        let ts = pb_take(mut r, rem)?
+        pb_padded_end(r)?
+        vec_append_bytes(mut pending.bytes, slice_sub(data, ts, rem))
+        pb_complete_object(mut st, mut p, tag, pending.bytes)?
+    } else {
+        pb_complete_object(mut st, mut p, tag, data)?
+    }
+}
+
+priv fn pb_lookup(p: PlaybackSession, id: u32, kind: PbObjKind) -> u64 fails { GpErr } {
+    let idx = id.to_u64()
+    if idx >= MAX_EMFPLUS_OBJECTS { fail gp_fail(GP_INVALID_PARAMETER) }
+    let o = p.objects[idx]
+    if o.kind != kind || o.handle == 0u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    o.handle
+}
+
+priv fn pb_fill(st: GdiplusBState, p: PlaybackSession, flags: u32, value: u32, adjust: u32) -> (u64, bool) needs { GdiplusBHost } fails { GpErr } {
+    if (flags & 0x8000u32) != 0u32 {
+        let c = pb_color(st, p, value, adjust)?
+        let o = pb_obj_create(.Brush, GdiplusBHost.brush_create_solid(c))?
+        (o.handle, true)
+    } else {
+        (pb_lookup(p, value, .Brush)?, false)
+    }
+}
+
+pub fn pb_apply_transform(mut p: PlaybackSession, t: PbTransform) needs { GdiplusBHost } fails { GpErr } {
+    let scaled = matrix_multiply(t.world, [t.scale_x, 0.0f32, 0.0f32, t.scale_y, 0.0f32, 0.0f32])
+    let device = matrix_multiply(scaled, p.base)
+    gp_require(matrix_is_finite(device))?
+    let .Some(g) = GdiplusBHost.graphics_get(p.graphics) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    g.world_transform = device
+    gp_check(GdiplusBHost.graphics_set(p.graphics, g))?
+    p.transform = t
+}
+
+priv fn pb_transform(mut p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let order = (flags >> 13u32) & 1u32
+    let t = p.transform
+    match ty {
+        0x402Au32 => { t.world = pb_matrix(data, mut r)? }
+        0x402Bu32 => { t.world = MATRIX_IDENTITY }
+        0x402Cu32 => { t.world = matrix_apply_order(t.world, pb_matrix(data, mut r)?, order)? }
+        0x402Du32 => {
+            let dx = pb_float(data, mut r)?
+            let dy = pb_float(data, mut r)?
+            t.world = matrix_translate(t.world, dx, dy, order)?
+        }
+        0x402Eu32 => {
+            let sx = pb_float(data, mut r)?
+            let sy = pb_float(data, mut r)?
+            t.world = matrix_scale(t.world, sx, sy, order)?
+        }
+        0x402Fu32 => { t.world = matrix_rotate(t.world, pb_float(data, mut r)?, order)? }
+        0x4030u32 => {
+            let unit = flags & 255u32
+            let scale = pb_float(data, mut r)?
+            gp_require(unit >= 1u32 && unit <= 6u32 && scale > 0.0f32)?
+            if unit == 1u32 {
+                t.scale_x = 1.0f32
+                t.scale_y = 1.0f32
+            } else {
+                t.scale_x = unit_factor(unit, p.logical_dpi_x) * scale
+                t.scale_y = unit_factor(unit, p.logical_dpi_y) * scale
+            }
+        }
+        _ => fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    pb_end(r)?
+    pb_apply_transform(mut p, t)?
+}
+
+priv fn pb_container(mut st: GdiplusBState, mut p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let container = ty >= 0x4027u32
+    let has_t = ty == 0x4027u32
+    let next_t = p.transform
+    if has_t {
+        let unit = flags & 255u32
+        gp_require(unit <= 6u32)?
+        let dest = pb_rect(data, mut r, 0u32)?
+        let src = pb_rect(data, mut r, 0u32)?
+        let fx = unit_factor(unit, p.dpi_x)
+        let fy = unit_factor(unit, p.dpi_y)
+        src.x *= fx
+        src.width *= fx
+        src.y *= fy
+        src.height *= fy
+        next_t.world = matrix_multiply(pb_mapping(src, rect_corners(dest))?, next_t.world)
+    }
+    let index = pb_u32(data, mut r)?
+    pb_end(r)?
+    if ty == 0x4026u32 || ty == 0x4029u32 {
+        let found: Option<u64> = .None
+        let i = p.stack.len()
+        while i > 0u64 {
+            i -= 1u64
+            if p.stack[i].index == index && p.stack[i].container == container {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(pos) {
+            while p.stack.len() > pos + 1u64 {
+                let _ = (try p.stack.pop()).is_ok()
+            }
+            if (try p.stack.pop()) is .Ok(saved) {
+                p.clip = saved.clip.clone()
+                p.transform = saved.transform
+                gp_check(GdiplusBHost.graphics_set(p.graphics, saved.snap))?
+                let ext = st.graphics_ext.remove(p.graphics) ?? default_graphics_ext()
+                ext.origin_x = saved.origin_x
+                ext.origin_y = saved.origin_y
+                ext.text_contrast = saved.text_contrast
+                st.graphics_ext.insert(p.graphics, move ext)
+            }
+        }
+        return
+    }
+    if p.stack.len() >= MAX_PLAYBACK_STACK { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let .Some(snap) = GdiplusBHost.graphics_get(p.graphics) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let (ox, oy) = get_graphics_origin(st, p.graphics)
+    let tc = get_graphics_text_contrast(st, p.graphics)
+    let prev_t = p.transform
+    if has_t { pb_apply_transform(mut p, next_t)? }
+    p.stack.push(PbSaved { index, container, transform: prev_t, clip: p.clip.clone(), snap: move snap, origin_x: ox, origin_y: oy, text_contrast: tc })
+}
+
+pub fn pb_apply_clip_op(mut p: PlaybackSession, op: u32, r: GpRectF, handle: u64, dx: f32, dy: f32, mode: u32) needs { GdiplusBHost } fails { GpErr } {
+    let .Some(g) = GdiplusBHost.graphics_get(p.graphics) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let current = g.clip.clone()
+    g.clip = p.clip.clone()
+    gp_check(GdiplusBHost.graphics_set(p.graphics, g))?
+    let status = match op {
+        0u32 => GdiplusBHost.graphics_clip_reset(p.graphics)
+        1u32 => GdiplusBHost.graphics_clip_rect(p.graphics, r, mode)
+        2u32 => GdiplusBHost.graphics_clip_path(p.graphics, handle, mode)
+        3u32 => GdiplusBHost.graphics_clip_region(p.graphics, handle, mode)
+        4u32 => GdiplusBHost.graphics_clip_translate(p.graphics, dx, dy)
+        _ => GdiplusBHost.graphics_clip_hrgn(p.graphics, handle, mode)
+    }
+    let .Some(g2) = GdiplusBHost.graphics_get(p.graphics) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let raw = g2.clip.clone()
+    if status != GP_OK {
+        g2.clip = move current
+        let _ = GdiplusBHost.graphics_set(p.graphics, g2)
+        fail gp_fail(status)
+    }
+    g2.clip = .Some(pb_clipped(p.base_clip, raw))
+    gp_check(GdiplusBHost.graphics_set(p.graphics, g2))?
+    p.clip = move raw
+}
+
+priv fn pb_clip(mut p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let mode = (flags >> 8u32) & 15u32
+    gp_require(mode <= 5u32)?
+    match ty {
+        0x4031u32 => { pb_end(r)?; pb_apply_clip_op(mut p, 0u32, GpRectF.default(), 0u64, 0.0f32, 0.0f32, mode)? }
+        0x4032u32 => { let rc = pb_rect(data, mut r, 0u32)?; pb_end(r)?; pb_apply_clip_op(mut p, 1u32, rc, 0u64, 0.0f32, 0.0f32, mode)? }
+        0x4033u32 => { pb_end(r)?; let ph = pb_lookup(p, flags & 255u32, .Path)?; pb_apply_clip_op(mut p, 2u32, GpRectF.default(), ph, 0.0f32, 0.0f32, mode)? }
+        0x4034u32 => { pb_end(r)?; let rh = pb_lookup(p, flags & 255u32, .Region)?; pb_apply_clip_op(mut p, 3u32, GpRectF.default(), rh, 0.0f32, 0.0f32, mode)? }
+        0x4035u32 => { let x = pb_float(data, mut r)?; let y = pb_float(data, mut r)?; pb_end(r)?; pb_apply_clip_op(mut p, 4u32, GpRectF.default(), 0u64, x, y, mode)? }
+        _ => fail gp_fail(GP_INVALID_PARAMETER)
+    }
+}
+
+priv fn pb_modes(mut st: GdiplusBState, p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    if ty == 0x401Du32 {
+        let x = pb_i32(data, mut r)?
+        let y = pb_i32(data, mut r)?
+        pb_end(r)?
+        gp_check(gdip_set_rendering_origin(mut st, p.graphics, x, y))?; return
+    }
+    pb_end(r)?
+    let mode = (flags & 255u32).to_i32()
+    if ty == 0x4020u32 {
+        gp_check(gdip_set_text_contrast(mut st, p.graphics, flags & 0xFFFu32))?; return
+    }
+    let val = match ty {
+        0x401Eu32 => if flags == 0xFFFFu32 { -1i32 } else { ((flags >> 1u32) & 255u32).to_i32() }
+        0x401Fu32 | 0x4021u32 | 0x4023u32 => mode
+        0x4022u32 | 0x4024u32 => if flags == 0xFFFFu32 { -1i32 } else { mode }
+        _ => fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    gp_check(GdiplusBHost.graphics_set_mode(p.graphics, ty, val))?
+}
+
+priv fn pb_draw_rects(mut st: GdiplusBState, p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let fill = ty == 0x400Au32
+    let (paint, owned) = if fill {
+        let v = pb_u32(data, mut r)?
+        pb_fill(st, p, flags, v, 2u32)?
+    } else {
+        (pb_lookup(p, flags & 255u32, .Pen)?, false)
+    }
+    let n = pb_u32(data, mut r)?.to_u64()
+    let stride = if (flags & 0x4000u32) != 0u32 { 8u64 } else { 16u64 }
+    if n == 0u64 || n > pb_rem(r) / stride || n > MAX_PATH_VERTICES {
+        if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }
+        fail gp_fail(if n > MAX_PATH_VERTICES { GP_OUT_OF_MEMORY } else { GP_INVALID_PARAMETER })
+    }
+    let rects: Vec<GpRectF> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let rr = pb_rect(data, mut r, flags) catch {
+            e => { if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }; fail e }
+        }
+        rects.push(rr)
+    }
+    let rc = if pb_rem(r) != 0u64 { GP_INVALID_PARAMETER } else { GdiplusBHost.draw_rects(p.graphics, fill, paint, rects) }
+    if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }
+    gp_check(rc)?
+}
+
+priv fn pb_draw_round(mut st: GdiplusBState, p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let (paint, owned) = if ty == 0x400Eu32 || ty == 0x4010u32 {
+        let v = pb_u32(data, mut r)?
+        pb_fill(st, p, flags, v, 2u32)?
+    } else {
+        (pb_lookup(p, flags & 255u32, .Pen)?, false)
+    }
+    let start = if ty >= 0x4010u32 { pb_float(data, mut r) catch { e => { if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }; fail e } } } else { 0.0f32 }
+    let sweep = if ty >= 0x4010u32 { pb_float(data, mut r) catch { e => { if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }; fail e } } } else { 0.0f32 }
+    let rect = pb_rect(data, mut r, flags) catch { e => { if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }; fail e } }
+    let rc = if pb_rem(r) != 0u64 { GP_INVALID_PARAMETER } else { GdiplusBHost.draw_round(p.graphics, ty, paint, rect, start, sweep) }
+    if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }
+    gp_check(rc)?
+}
+
+priv fn pb_draw_path(mut st: GdiplusBState, p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let val = pb_u32(data, mut r)?
+    pb_end(r)?
+    let id = flags & 255u32
+    let (paint, owned) = if ty == 0x4015u32 { (pb_lookup(p, val, .Pen)?, false) } else { pb_fill(st, p, flags, val, 2u32)? }
+    let obj_h = if ty == 0x4013u32 { try pb_lookup(p, id, .Region) } else { try pb_lookup(p, id, .Path) }
+    let target = match obj_h {
+        .Ok(h) => h
+        .Err(e) => { if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }; fail e }
+    }
+    let rc = GdiplusBHost.draw_path_op(p.graphics, ty, paint, target)
+    if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }
+    gp_check(rc)?
+}
+
+priv fn pb_draw_points(mut st: GdiplusBState, p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let (paint, owned) = if ty == 0x400Cu32 || ty == 0x4016u32 {
+        let v = pb_u32(data, mut r)?
+        pb_fill(st, p, flags, v, 2u32)?
+    } else {
+        (pb_lookup(p, flags & 255u32, .Pen)?, false)
+    }
+    let res = try pb_draw_points_inner(p, ty, flags, data, mut r, paint)
+    if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: paint, cost: 0u64 }) }
+    match res {
+        .Ok(()) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn pb_draw_points_inner(p: PlaybackSession, ty: u32, flags: u32, data: [u8], mut r: PbReader, paint: u64) needs { GdiplusBHost } fails { GpErr } {
+    let tension = if ty >= 0x4016u32 && ty <= 0x4018u32 { pb_float(data, mut r)? } else { 0.0f32 }
+    let offset = if ty == 0x4018u32 { pb_i32(data, mut r)? } else { 0i32 }
+    let segments = if ty == 0x4018u32 { pb_i32(data, mut r)? } else { 0i32 }
+    let n = pb_u32(data, mut r)?.to_u64()
+    let pts = pb_points(data, mut r, n, flags)?
+    pb_padded_end(r)?
+    if ty == 0x4018u32 {
+        let end = offset.to_i64() + segments.to_i64()
+        gp_require(offset >= 0i32 && segments > 0i32 && end < n.to_i64())?
+    }
+    gp_check(GdiplusBHost.draw_points_op(p.graphics, ty, paint, pts, tension, offset, segments, (flags >> 9u32) & 1u32, (flags & 0x2000u32) != 0u32))?
+}
+
+priv fn pb_serialized_effect(mut st: GdiplusBState, mut p: PlaybackSession, data: [u8]) fails { GpErr } {
+    let r = pb_reader_new(data)
+    let gs = pb_take(mut r, 16u64)?
+    let .Ok(guid) = (try port_bytes.Guid.from_le_slice(slice_sub(data, gs, 16u64))) else {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let size = pb_u32(data, mut r)?.to_u64()
+    gp_require(size == pb_rem(r) && (size % 4u64) == 0u64)?
+    let .Some(kind) = effect_kind_from_guid(guid) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let params: Vec<u8> = if kind == .RedEye {
+        let count = pb_u32(data, mut r)?.to_u64()
+        gp_require(count <= MAX_PATH_VERTICES && pb_rem(r) == count * 16u64)?
+        let out = vec_zeroed(16u64 + count * 16u64)
+        out.put_u32_le(0u64, count.to_u32())
+        if count > 0u64 { out.copy_from_slice(16u64, data, r.pos, count * 16u64) }
+        move out
+    } else {
+        gp_require(size == effect_kind_param_size(kind))?
+        let floats = match kind { .Blur => 1u64, .Sharpen => 2u64, .Matrix => 25u64, _ => 0u64 }
+        for i in 0u64..floats {
+            let f = std.f32.from_bits(slice_u32_le(data, r.pos + i * 4u64))
+            gp_require(std.f32.is_finite(f))?
+        }
+        slice_sub(data, r.pos, size)
+    }
+    let eh = create_effect_internal(mut st, guid, move params)?
+    if p.effect_handle != 0u64 { let _ = delete_effect_internal(mut st, p.effect_handle) }
+    p.effect_handle = eh
+}
+
+priv fn pb_draw_image(mut st: GdiplusBState, p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let img = pb_lookup(p, flags & 255u32, .Image)?
+    let aid = pb_u32(data, mut r)?
+    let unit = pb_u32(data, mut r)?
+    let src = pb_rect(data, mut r, 0u32)?
+    let attrs = if aid == 0xFFFF_FFFFu32 { p.attrs_handle } else { pb_lookup(p, aid, .Attributes)? }
+    let pts = if ty == 0x401Au32 {
+        rect_corners(pb_rect(data, mut r, flags)?)
+    } else {
+        gp_require(pb_u32(data, mut r)? == 3u32)?
+        let v = pb_points(data, mut r, 3u64, flags)?
+        [v[0u64], v[1u64], v[2u64]]
+    }
+    pb_padded_end(r)?
+    if ty == 0x401Bu32 && (flags & 0x2000u32) != 0u32 {
+        if p.effect_handle == 0u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+        let xf = pb_mapping(src, pts)?
+        gp_check(draw_image_fx_internal(mut st, p.graphics, img, .Some(src), xf, p.effect_handle, attrs, unit))?; return
+    }
+    gp_check(draw_image_parallelogram(mut st, p.graphics, img, pts, src, unit, attrs))?
+}
+
+priv fn pb_draw_text(mut st: GdiplusBState, p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let font = pb_lookup(p, flags & 255u32, .Font)?
+    let val = pb_u32(data, mut r)?
+    let (brush, owned) = pb_fill(st, p, flags, val, 4u32)?
+    let res = try pb_draw_text_inner(st, p, ty, data, mut r, font, brush)
+    if owned { pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: brush, cost: 0u64 }) }
+    match res {
+        .Ok(()) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn pb_draw_text_inner(st: GdiplusBState, p: PlaybackSession, ty: u32, data: [u8], mut r: PbReader, font: u64, brush: u64) needs { GdiplusBHost } fails { GpErr } {
+    if ty == 0x401Cu32 {
+        let fid = pb_u32(data, mut r)?
+        let n = pb_u32(data, mut r)?.to_u64()
+        gp_require(n > 0u64)?
+        let fmt = if fid == 0xFFFF_FFFFu32 { 0u64 } else { pb_lookup(p, fid, .Format)? }
+        let layout = pb_rect(data, mut r, 0u32)?
+        let units = pb_utf16(data, mut r, n)?
+        pb_padded_end(r)?
+        gp_check(GdiplusBHost.text_draw_string_call(p.graphics, units, font, layout, fmt, brush))?; return
+    }
+    let options = pb_i32(data, mut r)?
+    let has_m = pb_u32(data, mut r)?
+    let n = pb_u32(data, mut r)?.to_u64()
+    gp_require(n > 0u64 && n <= pb_rem(r) / 10u64 && (options & -16i32) == 0i32 && has_m <= 1u32)?
+    let glyphs = pb_utf16(data, mut r, n)?
+    let pts = pb_points(data, mut r, n, 0u32)?
+    let m = if has_m != 0u32 { pb_matrix(data, mut r)? } else { MATRIX_IDENTITY }
+    pb_padded_end(r)?
+    gp_check(draw_driver_string_internal(st, p.graphics, glyphs, font, brush, pts, options, m))?
+}
+
+pub fn pb_comment(p: PlaybackSession, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    if data.is_empty() { return }
+    let .Some(g) = GdiplusBHost.graphics_get(p.graphics) else { return }
+    if g.target_kind == .Recording {
+        gp_check(GdiplusBHost.graphics_recording_comment(p.graphics, data))?
+    }
+}
+
+priv fn pb_exit_dc(mut st: GdiplusBState, mut p: PlaybackSession, dc: EmfDc) needs { GdiplusBHost } {
+    p.clip = dc.original_clip.clone()
+    let _ = GdiplusBHost.graphics_set(p.graphics, dc.original)
+    let ext = st.graphics_ext.remove(p.graphics) ?? default_graphics_ext()
+    ext.origin_x = dc.original_origin_x
+    ext.origin_y = dc.original_origin_y
+    ext.text_contrast = dc.original_contrast
+    st.graphics_ext.insert(p.graphics, move ext)
+    if dc.path is .Some(dp) { let _ = GdiplusBHost.path_delete(dp.handle) }
+    for i in 0u64..dc.saved.len() {
+        if dc.saved[i].path is .Some(dp) { let _ = GdiplusBHost.path_delete(dp.handle) }
+    }
+}
+
+pub fn pb_record(mut st: GdiplusBState, mut p: PlaybackSession, ty: u32, flags: u32, data: [u8]) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    let .Some(g) = GdiplusBHost.graphics_get(p.graphics) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    if g.dc_locked { fail gp_fail(GP_OBJECT_BUSY) }
+    if ty >= 1u32 && ty <= 0x7Au32 {
+        let .Some(dc) = p.dc.take() else { return }
+        let outer = p.base_clip.clone()
+        if dc.state.meta_clip is .Some(mc) {
+            p.base_clip = mc.clone()
+        }
+        let res = try dc_play(mut st, mut p, mut dc, ty, data)
+        p.base_clip = move outer
+        p.dc = .Some(move dc)
+        match res {
+            .Ok(()) => return
+            .Err(e) => fail e
+        }
+    }
+    if ty != 0x4008u32 && p.continued.active {
+        p.continued = pb_continued_none()
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    if p.dc.take() is .Some(dc) {
+        pb_exit_dc(mut st, mut p, dc)
+    }
+    match ty {
+        0x4001u32 => {
+            let r = pb_reader_new(data)
+            pb_version(data, mut r)?
+            let _ = pb_u32(data, mut r)?
+            let x = pb_i32(data, mut r)?
+            let y = pb_i32(data, mut r)?
+            pb_end(r)?
+            if x > 0i32 && y > 0i32 {
+                p.logical_dpi_x = x.to_f32()
+                p.logical_dpi_y = y.to_f32()
+            }
+        }
+        0x4002u32 => { pb_end(pb_reader_new(data))? }
+        0x4003u32 => { pb_comment(p, data)? }
+        0x4004u32 => {
+            pb_end(pb_reader_new(data))?
+            let (ox, oy) = get_graphics_origin(st, p.graphics)
+            let tc = get_graphics_text_contrast(st, p.graphics)
+            let oc = p.clip.take()
+            p.dc = .Some(emf_dc_new(g, ox, oy, tc, move oc))
+        }
+        0x4008u32 => { pb_object(mut st, mut p, flags, data)? }
+        0x4009u32 => {
+            let r = pb_reader_new(data)
+            let c0 = pb_u32(data, mut r)?
+            pb_end(r)?
+            let c = pb_color(st, p, c0, 2u32)?
+            gp_check(GdiplusBHost.graphics_clear(p.graphics, c))?
+        }
+        0x400Au32 | 0x400Bu32 => { pb_draw_rects(mut st, p, ty, flags, data)? }
+        0x400Cu32 | 0x400Du32 | 0x4016u32 | 0x4017u32 | 0x4018u32 | 0x4019u32 => { pb_draw_points(mut st, p, ty, flags, data)? }
+        0x400Eu32 | 0x400Fu32 | 0x4010u32 | 0x4011u32 | 0x4012u32 => { pb_draw_round(mut st, p, ty, flags, data)? }
+        0x4013u32 | 0x4014u32 | 0x4015u32 => { pb_draw_path(mut st, p, ty, flags, data)? }
+        0x401Au32 | 0x401Bu32 => { pb_draw_image(mut st, p, ty, flags, data)? }
+        0x401Cu32 | 0x4036u32 => { pb_draw_text(mut st, p, ty, flags, data)? }
+        0x401Du32 | 0x401Eu32 | 0x401Fu32 | 0x4020u32 | 0x4021u32 | 0x4022u32 | 0x4023u32 | 0x4024u32 => { pb_modes(mut st, p, ty, flags, data)? }
+        0x4025u32 | 0x4026u32 | 0x4027u32 | 0x4028u32 | 0x4029u32 => { pb_container(mut st, mut p, ty, flags, data)? }
+        0x402Au32 | 0x402Bu32 | 0x402Cu32 | 0x402Du32 | 0x402Eu32 | 0x402Fu32 | 0x4030u32 => { pb_transform(mut p, ty, flags, data)? }
+        0x4031u32 | 0x4032u32 | 0x4033u32 | 0x4034u32 | 0x4035u32 => { pb_clip(mut p, ty, flags, data)? }
+        0x4038u32 => { pb_serialized_effect(mut st, mut p, data)? }
+        _ => fail gp_fail(GP_NOT_IMPLEMENTED)
+    }
+}

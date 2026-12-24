@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Bounded EMF and EMF+ playback types, binary reader, coordinate/clip helpers,
+// flood-fill mask, and session cleanup helpers.
+// Ported from crates/win32-rt/src/misc/gdiplus/playback.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/metafile.c, include/gdiplusenums.h,
+// include/wingdi.h, dlls/gdi32/enhmetafile.c and dlls/win32u/{bitblt,dib,mapping,painting}.c.
+// Copyright (C) 1993-1994 Alexandre Julliard, 1997 Bertho A. Stultiens, 2011
+// Vincent Povirk for CodeWeavers, 1998 Douglas Ridgway, 1999 Huw D M Davies
+// and the Wine authors.
+
+namespace win32_gdiplus_b
+
+@derive(Copy, Default, Eq)
+pub struct PbReader {
+    pub pos: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+pub fn pb_reader_new(data: [u8]) -> PbReader {
+    PbReader { pos: 0u64, len: data.len() }
+}
+
+pub fn pb_rem(r: PbReader) -> u64 {
+    r.len - r.pos
+}
+
+pub fn pb_take(mut r: PbReader, count: u64) -> u64 fails { GpErr } {
+    if count > r.len - r.pos { fail gp_fail(GP_INVALID_PARAMETER) }
+    let start = r.pos
+    r.pos += count
+    start
+}
+
+pub fn pb_u8(data: [u8], mut r: PbReader) -> u8 fails { GpErr } {
+    let s = pb_take(mut r, 1u64)?
+    data[s]
+}
+
+pub fn pb_i16(data: [u8], mut r: PbReader) -> i16 fails { GpErr } {
+    let s = pb_take(mut r, 2u64)?
+    slice_i16_le(data, s)
+}
+
+pub fn pb_u32(data: [u8], mut r: PbReader) -> u32 fails { GpErr } {
+    let s = pb_take(mut r, 4u64)?
+    slice_u32_le(data, s)
+}
+
+pub fn pb_i32(data: [u8], mut r: PbReader) -> i32 fails { GpErr } {
+    pb_u32(data, mut r)?.cast_signed()
+}
+
+pub fn pb_float(data: [u8], mut r: PbReader) -> f32 fails { GpErr } {
+    let f = std.f32.from_bits(pb_u32(data, mut r)?)
+    if !std.f32.is_finite(f) { fail gp_fail(GP_INVALID_PARAMETER) }
+    f
+}
+
+pub fn pb_matrix(data: [u8], mut r: PbReader) -> [f32; 6] fails { GpErr } {
+    [
+        pb_float(data, mut r)?
+        pb_float(data, mut r)?
+        pb_float(data, mut r)?
+        pb_float(data, mut r)?
+        pb_float(data, mut r)?
+        pb_float(data, mut r)?
+    ]
+}
+
+pub fn pb_rect(data: [u8], mut r: PbReader, flags: u32) -> GpRectF fails { GpErr } {
+    if (flags & 0x4000u32) != 0u32 {
+        GpRectF {
+            x: pb_i16(data, mut r)?.to_f32()
+            y: pb_i16(data, mut r)?.to_f32()
+            width: pb_i16(data, mut r)?.to_f32()
+            height: pb_i16(data, mut r)?.to_f32()
+        }
+    } else {
+        GpRectF {
+            x: pb_float(data, mut r)?
+            y: pb_float(data, mut r)?
+            width: pb_float(data, mut r)?
+            height: pb_float(data, mut r)?
+        }
+    }
+}
+
+pub fn pb_point(data: [u8], mut r: PbReader, short: bool) -> GpPointF fails { GpErr } {
+    if short {
+        GpPointF { x: pb_i16(data, mut r)?.to_f32(), y: pb_i16(data, mut r)?.to_f32() }
+    } else {
+        GpPointF { x: pb_i32(data, mut r)?.to_f32(), y: pb_i32(data, mut r)?.to_f32() }
+    }
+}
+
+pub fn pb_delta(data: [u8], mut r: PbReader) -> i32 fails { GpErr } {
+    let b = pb_u8(data, mut r)?.to_i32()
+    if (b & 0x80i32) == 0i32 {
+        if b >= 64i32 { b - 128i32 } else { b }
+    } else {
+        let lo = pb_u8(data, mut r)?.to_i32()
+        let hi = b & 0x7Fi32
+        let raw = (hi << 8i32) | lo
+        if raw >= 16384i32 { raw - 32768i32 } else { raw }
+    }
+}
+
+pub fn pb_points(data: [u8], mut r: PbReader, count: u64, flags: u32) -> Vec<GpPointF> fails { GpErr } {
+    let relative = (flags & 0x800u32) != 0u32
+    let short = (flags & 0x4000u32) != 0u32
+    let elem = if relative { 2u64 } else if short { 4u64 } else { 8u64 }
+    if count == 0u64 || count > pb_rem(r) / elem { fail gp_fail(GP_INVALID_PARAMETER) }
+    if count > MAX_PATH_VERTICES { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let out: Vec<GpPointF> = Vec.with_capacity(count)
+    let x = 0i64
+    let y = 0i64
+    for _ in 0u64..count {
+        if relative {
+            x += pb_delta(data, mut r)?.to_i64()
+            y += pb_delta(data, mut r)?.to_i64()
+            if x < -2147483648i64 || x > 2147483647i64 || y < -2147483648i64 || y > 2147483647i64 {
+                fail gp_fail(GP_INVALID_PARAMETER)
+            }
+            out.push(GpPointF { x: x.to_f32(), y: y.to_f32() })
+        } else if short {
+            out.push(pb_point(data, mut r, true)?)
+        } else {
+            out.push(GpPointF { x: pb_float(data, mut r)?, y: pb_float(data, mut r)? })
+        }
+    }
+    move out
+}
+
+pub fn pb_floats(data: [u8], mut r: PbReader, n: u64) -> Vec<f32> fails { GpErr } {
+    if n > pb_rem(r) / 4u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    if n > MAX_PATH_VERTICES { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push(pb_float(data, mut r)?)
+    }
+    move out
+}
+
+pub fn pb_utf16(data: [u8], mut r: PbReader, n: u64) -> Vec<u16> fails { GpErr } {
+    if n > pb_rem(r) / 2u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    if n > MAX_PATH_VERTICES { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let s = pb_take(mut r, 2u64)?
+        out.push(slice_u16_le(data, s))
+    }
+    move out
+}
+
+pub fn pb_version(data: [u8], mut r: PbReader) fails { GpErr } {
+    let v = pb_u32(data, mut r)?
+    if (v >> 12u32) != 0xDBC01u32 { fail gp_fail(GP_INVALID_PARAMETER) }
+}
+
+pub fn pb_end(r: PbReader) fails { GpErr } {
+    if pb_rem(r) != 0u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+}
+
+pub fn pb_padded_end(r: PbReader) fails { GpErr } {
+    if pb_rem(r) > 3u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+}
+
+pub fn pb_bounds(data: [u8], mut r: PbReader, inclusive: bool) -> GpRectF fails { GpErr } {
+    let a = pb_point(data, mut r, false)?
+    let b = pb_point(data, mut r, false)?
+    let extra = if inclusive { 1.0f32 } else { 0.0f32 }
+    GpRectF {
+        x: if a.x < b.x { a.x } else { b.x }
+        y: if a.y < b.y { a.y } else { b.y }
+        width: std.f32.abs(b.x - a.x) + extra
+        height: std.f32.abs(b.y - a.y) + extra
+    }
+}
+
+@derive(Copy, Default, Eq)
+pub struct PbOffsets {
+    pub info: u32 = 0u32
+    pub info_len: u32 = 0u32
+    pub bits: u32 = 0u32
+    pub bits_len: u32 = 0u32
+}
+
+pub fn pb_offsets_read(data: [u8], mut r: PbReader) -> PbOffsets fails { GpErr } {
+    PbOffsets {
+        info: pb_u32(data, mut r)?
+        info_len: pb_u32(data, mut r)?
+        bits: pb_u32(data, mut r)?
+        bits_len: pb_u32(data, mut r)?
+    }
+}
+
+pub fn pb_offsets_spans(off: PbOffsets, payload_len: u64, fixed: u64) -> (u64, u64, u64, u64) fails { GpErr } {
+    if off.info < 8u32 || off.bits < 8u32 { fail gp_fail(GP_INVALID_PARAMETER) }
+    let is = (off.info - 8u32).to_u64()
+    let il = off.info_len.to_u64()
+    let bs = (off.bits - 8u32).to_u64()
+    let bl = off.bits_len.to_u64()
+    let .Some(ie) = checked_add64(is, il) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let .Some(be) = checked_add64(bs, bl) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    if is < fixed || ie > payload_len || bs < fixed || be > payload_len { fail gp_fail(GP_INVALID_PARAMETER) }
+    if !(ie <= bs || be <= is) { fail gp_fail(GP_INVALID_PARAMETER) }
+    (is, il, bs, bl)
+}
+
+pub fn pb_offsets_opt(off: PbOffsets, payload_len: u64, fixed: u64) -> Option<(u64, u64, u64, u64)> fails { GpErr } {
+    if off.info_len == 0u32 && off.bits_len == 0u32 { return .None }
+    if off.info_len == 0u32 || off.bits_len == 0u32 { fail gp_fail(GP_INVALID_PARAMETER) }
+    .Some(pb_offsets_spans(off, payload_len, fixed)?)
+}
+
+// ---------------------------------------------------------------------------
+// Playback object & session state
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum PbObjKind {
+    None
+    Brush
+    Pen
+    Path
+    Region
+    Image
+    Family
+    Font
+    Format
+    Attributes
+    Effect
+    Cap
+}
+
+@derive(Copy, Eq)
+pub struct PbObject {
+    pub kind: PbObjKind
+    pub handle: u64
+    pub cost: u64
+}
+
+pub fn pb_obj_none() -> PbObject {
+    PbObject { kind: .None, handle: 0u64, cost: 0u64 }
+}
+
+pub fn pb_dispose_obj(mut st: GdiplusBState, obj: PbObject) needs { GdiplusBHost } {
+    if obj.handle == 0u64 { return }
+    match obj.kind {
+        .None => ()
+        .Brush => {
+            let _ = delete_path_gradient(mut st, obj.handle)
+            let _ = GdiplusBHost.brush_delete(obj.handle)
+        }
+        .Pen => { let _ = GdiplusBHost.pen_delete(obj.handle) }
+        .Path => { let _ = GdiplusBHost.path_delete(obj.handle) }
+        .Region => { let _ = GdiplusBHost.region_delete(obj.handle) }
+        .Image => { let _ = GdiplusBHost.image_dispose(obj.handle) }
+        .Family => { let _ = GdiplusBHost.font_family_delete(obj.handle) }
+        .Font => {
+            dispose_font_ext(mut st, obj.handle)
+            let _ = GdiplusBHost.font_delete(obj.handle)
+        }
+        .Format => {
+            dispose_string_format_ext(mut st, obj.handle)
+            let _ = GdiplusBHost.format_delete(obj.handle)
+        }
+        .Attributes => {
+            dispose_image_attributes(mut st, obj.handle)
+            let _ = GdiplusBHost.attrs_dispose(obj.handle)
+        }
+        .Effect => { let _ = delete_effect_internal(mut st, obj.handle) }
+        .Cap => { let _ = GdiplusBHost.cap_delete(obj.handle) }
+    }
+}
+
+@derive(Copy)
+pub struct PbTransform {
+    pub world: [f32; 6]
+    pub scale_x: f32
+    pub scale_y: f32
+}
+
+pub fn pb_transform_default() -> PbTransform {
+    PbTransform { world: MATRIX_IDENTITY, scale_x: 1.0f32, scale_y: 1.0f32 }
+}
+
+pub struct PbSaved {
+    pub index: u32
+    pub container: bool
+    pub transform: PbTransform
+    pub clip: Option<RegionData>
+    pub snap: GraphicsSnapshot
+    pub origin_x: i32
+    pub origin_y: i32
+    pub text_contrast: u32
+}
+
+pub struct PbContinued {
+    pub active: bool
+    pub flags: u32
+    pub total: u64
+    pub bytes: Vec<u8>
+}
+
+pub fn pb_continued_none() -> PbContinued {
+    PbContinued { active: false, flags: 0u32, total: 0u64, bytes: [] }
+}
+
+pub struct EmfPatternData {
+    pub is_indexed: bool
+    pub texture_handle: u64
+    pub info: Vec<u8>
+    pub bits: Vec<u8>
+    pub mono: bool
+    pub direct: bool
+}
+
+pub enum EmfBrush {
+    Null
+    Solid(u32)
+    Hatch(u32, u32)
+    Pattern(EmfPatternData)
+}
+
+pub struct EmfPen {
+    pub style: u32
+    pub width: f32
+    pub brush: EmfBrush
+    pub pattern: Vec<f32>
+}
+
+pub fn emf_pen_stock(color: u32) -> EmfPen {
+    EmfPen { style: 0u32, width: 0.0f32, brush: .Solid(color), pattern: [] }
+}
+
+@derive(Copy, Default)
+pub struct EmfFont {
+    pub handle: u64 = 0u64
+    pub angle: f32 = 0.0f32
+    pub orientation: f32 = 0.0f32
+    pub scale: f32 = 1.0f32
+    pub charset: u8 = 1u8
+}
+
+pub enum EmfObject {
+    Pen(EmfPen)
+    Brush(EmfBrush)
+    Font(EmfFont)
+    Palette(u64)
+}
+
+pub struct DcState {
+    pub pen: EmfPen
+    pub brush: EmfBrush
+    pub has_font: bool
+    pub font: EmfFont
+    pub palette: u64
+    pub meta_clip: Option<RegionData>
+    pub background: u32
+    pub opaque: bool
+    pub text_color: u32
+    pub text_align: u32
+    pub just_extra: i32
+    pub just_rem: i32
+    pub mapper_flags: u32
+    pub layout: u32
+    pub fill_mode: u32
+    pub stretch_mode: u32
+    pub rop2: u32
+    pub clockwise: bool
+    pub miter: f32
+    pub position: GpPointF
+    pub window: GpPointF
+    pub viewport: GpPointF
+    pub window_ext: GpPointF
+    pub viewport_ext: GpPointF
+    pub mapping: u32
+    pub world: [f32; 6]
+}
+
+pub fn dc_state_default(move meta_clip: Option<RegionData>) -> DcState {
+    DcState {
+        pen: emf_pen_stock(0u32)
+        brush: .Solid(0x00FF_FFFFu32)
+        has_font: false
+        font: EmfFont.default()
+        palette: 0u64
+        meta_clip: move meta_clip
+        background: 0x00FF_FFFFu32
+        opaque: true
+        text_color: 0u32
+        text_align: 0u32
+        just_extra: 0i32
+        just_rem: 0i32
+        mapper_flags: 0u32
+        layout: 0u32
+        fill_mode: 0u32
+        stretch_mode: 1u32
+        rop2: 13u32
+        clockwise: false
+        miter: 10.0f32
+        position: GpPointF.default()
+        window: GpPointF.default()
+        viewport: GpPointF.default()
+        window_ext: GpPointF { x: 1.0f32, y: 1.0f32 }
+        viewport_ext: GpPointF { x: 1.0f32, y: 1.0f32 }
+        mapping: 1u32
+        world: MATRIX_IDENTITY
+    }
+}
+
+@derive(Copy, Default)
+pub struct DcPath {
+    pub handle: u64 = 0u64
+    pub cost: u64 = 0u64
+    pub open: bool = false
+    pub position: GpPointF = GpPointF { x: 0.0f32, y: 0.0f32 }
+}
+
+pub struct SavedDc {
+    pub dc: DcState
+    pub snap: GraphicsSnapshot
+    pub origin_x: i32
+    pub origin_y: i32
+    pub text_contrast: u32
+    pub clip: Option<RegionData>
+    pub path: Option<DcPath>
+}
+
+pub struct EmfDc {
+    pub original: GraphicsSnapshot
+    pub original_origin_x: i32
+    pub original_origin_y: i32
+    pub original_contrast: u32
+    pub original_clip: Option<RegionData>
+    pub state: DcState
+    pub has_device: bool
+    pub dev_res: GpPointF
+    pub dev_mm: GpPointF
+    pub path: Option<DcPath>
+    pub saved: Vec<SavedDc>
+    pub rebase_budget: u64
+}
+
+pub fn emf_dc_new(
+    orig: GraphicsSnapshot,
+    ox: i32,
+    oy: i32,
+    contrast: u32,
+    move orig_clip: Option<RegionData>,
+) -> EmfDc {
+    let mc = orig.clip.clone()
+    EmfDc {
+        original: orig.clone()
+        original_origin_x: ox
+        original_origin_y: oy
+        original_contrast: contrast
+        original_clip: move orig_clip
+        state: dc_state_default(move mc)
+        has_device: false
+        dev_res: GpPointF.default()
+        dev_mm: GpPointF.default()
+        path: .None
+        saved: []
+        rebase_budget: MAX_OWNED_BYTES / 12u64
+    }
+}
+
+pub struct PlaybackSession {
+    pub graphics: u64
+    pub orig_snap: GraphicsSnapshot
+    pub orig_ext: GraphicsExt
+    pub base: [f32; 6]
+    pub base_clip: RegionData
+    pub clip: Option<RegionData>
+    pub dpi_x: f32
+    pub dpi_y: f32
+    pub logical_dpi_x: f32
+    pub logical_dpi_y: f32
+    pub transform: PbTransform
+    pub stack: Vec<PbSaved>
+    pub attrs_handle: u64
+    pub effect_handle: u64
+    pub objects: Vec<PbObject>
+    pub continued: PbContinued
+    pub dc: Option<EmfDc>
+    pub emf_objects: Map<u32, EmfObject>
+    pub emf_bytes: u64
+    pub owned_gdi: Vec<u64>
+    pub owned_gdip: Vec<PbObject>
+}
+
+pub fn pb_charge_emf(mut p: PlaybackSession, extra: u64) fails { GpErr } {
+    let .Some(next) = checked_add64(p.emf_bytes, extra) else { fail gp_fail(GP_OUT_OF_MEMORY) }
+    if next > MAX_OWNED_BYTES { fail gp_fail(GP_OUT_OF_MEMORY) }
+    p.emf_bytes = next
+}
+
+pub fn pb_mapping(r: GpRectF, pts: [GpPointF; 3]) -> [f32; 6] fails { GpErr } {
+    if r.width == 0.0f32 || r.height == 0.0f32 || !std.f32.is_finite(r.width) || !std.f32.is_finite(r.height) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let a = pts[0u64]
+    let b = pts[1u64]
+    let c = pts[2u64]
+    let xx = (b.x - a.x) / r.width
+    let xy = (b.y - a.y) / r.width
+    let yx = (c.x - a.x) / r.height
+    let yy = (c.y - a.y) / r.height
+    let m: [f32; 6] = [xx, xy, yx, yy, a.x - xx * r.x - yx * r.y, a.y - xy * r.x - yy * r.y]
+    if !matrix_is_finite(m) { fail gp_fail(GP_INVALID_PARAMETER) }
+    m
+}
+
+pub fn pb_destination(pts: [GpPointF; 3], xf: [f32; 6]) -> RegionData fails { GpErr } {
+    if matrix_det(xf) == 0.0f32 { return region_empty() }
+    let a = pts[0u64]
+    let b = pts[1u64]
+    let c = pts[2u64]
+    let d = GpPointF { x: b.x + c.x - a.x, y: b.y + c.y - a.y }
+    let lim = (1u32 << 26u32).to_f32()
+    let raw: [GpPointF; 4] = [a, b, d, c]
+    let ip: [GpPoint; 4] = [GpPoint.default(), GpPoint.default(), GpPoint.default(), GpPoint.default()]
+    for i in 0u64..4u64 {
+        if !(std.f32.abs(raw[i].x) <= lim) || !(std.f32.abs(raw[i].y) <= lim) {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+        ip[i] = pointf_to_i(raw[i])
+    }
+    region_from_quad(ip)?
+}
+
+pub fn pb_clipped(base: RegionData, clip: Option<RegionData>) -> RegionData {
+    match clip {
+        .None => base.clone()
+        .Some(other) => region_intersect(base, other)
+    }
+}
+
+pub fn pb_region_mode(gdi: u32) -> u32 fails { GpErr } {
+    if gdi >= 1u32 && gdi <= 4u32 { return gdi }
+    if gdi == 5u32 { return 0u32 }
+    fail gp_fail(GP_INVALID_PARAMETER)
+}
+
+pub fn pb_binary_raster(rop: u32, pen: u32, dst: u32) -> u32 {
+    let truth = rop - 1u32
+    let np = 0xFFFF_FFFFu32 ^ pen
+    let nd = 0xFFFF_FFFFu32 ^ dst
+    let value = 0u32
+    if (truth & 1u32) != 0u32 { value = value | (np & nd) }
+    if (truth & 2u32) != 0u32 { value = value | (np & dst) }
+    if (truth & 4u32) != 0u32 { value = value | (pen & nd) }
+    if (truth & 8u32) != 0u32 { value = value | (pen & dst) }
+    value & 0x00FF_FFFFu32
+}
+
+pub fn pb_frame_region(rgn: RegionData, width: i32, height: i32) -> RegionData fails { GpErr } {
+    if width == -2147483647i32 - 1i32 || height == -2147483647i32 - 1i32 {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let w = if width < 0i32 { -width } else { width }
+    let h = if height < 0i32 { -height } else { height }
+    let ext = rgn.extents
+    if 2i64 * w.to_i64() >= ext.right.to_i64() - ext.left.to_i64()
+        || 2i64 * h.to_i64() >= ext.bottom.to_i64() - ext.top.to_i64()
+    {
+        return rgn.clone()
+    }
+    let inside = rgn.clone()
+    let dxs: [i32; 4] = [w, -w, 0i32, 0i32]
+    let dys: [i32; 4] = [0i32, 0i32, h, -h]
+    for i in 0u64..4u64 {
+        let dx = dxs[i]
+        let dy = dys[i]
+        if dx == 0i32 && dy == 0i32 { continue }
+        let l = ext.left.to_i64() + dx.to_i64()
+        let r = ext.right.to_i64() + dx.to_i64()
+        let t = ext.top.to_i64() + dy.to_i64()
+        let b = ext.bottom.to_i64() + dy.to_i64()
+        if l < -2147483648i64 || r > 2147483647i64 || t < -2147483648i64 || b > 2147483647i64 {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+        let off = rgn.clone()
+        region_offset(mut off, dx, dy)
+        inside = region_intersect(inside, off)
+    }
+    region_subtract(rgn, inside)
+}
+
+/// Iterative 4-neighbor flood-fill connected component over a precomputed `0/1` eligibility grid.
+pub fn flood_connected(bounds: GdiRect, mut mask: Vec<u8>, sx: i32, sy: i32) -> RegionData fails { GpErr } {
+    let w = gdi_rect_width(bounds).to_u64()
+    if sx < bounds.left || sx >= bounds.right || sy < bounds.top || sy >= bounds.bottom {
+        return region_empty()
+    }
+    let rects: Vec<GdiRect> = []
+    let seed_off = (sy - bounds.top).to_u64() * w + (sx - bounds.left).to_u64()
+    if mask[seed_off] == 0u8 { return region_empty() }
+    let l0 = sx
+    let r0 = sx + 1i32
+    while l0 > bounds.left && mask[(sy - bounds.top).to_u64() * w + (l0 - 1i32 - bounds.left).to_u64()] != 0u8 {
+        l0 -= 1i32
+    }
+    while r0 < bounds.right && mask[(sy - bounds.top).to_u64() * w + (r0 - bounds.left).to_u64()] != 0u8 {
+        r0 += 1i32
+    }
+    for x in l0..r0 {
+        mask[(sy - bounds.top).to_u64() * w + (x - bounds.left).to_u64()] = 0u8
+    }
+    rects.push(GdiRect { left: l0, top: sy, right: r0, bottom: sy + 1i32 })
+    let next = 0u64
+    while next < rects.len() {
+        let row = rects[next]
+        next += 1u64
+        for dir in 0u64..2u64 {
+            let y = if dir == 0u64 {
+                if row.top <= bounds.top { continue }
+                row.top - 1i32
+            } else {
+                if row.bottom >= bounds.bottom { continue }
+                row.bottom
+            }
+            let x = row.left
+            let y_base = (y - bounds.top).to_u64() * w
+            while x < row.right {
+                if mask[y_base + (x - bounds.left).to_u64()] == 0u8 {
+                    x += 1i32
+                    continue
+                }
+                if rects.len() >= MAX_PATH_VERTICES { fail gp_fail(GP_OUT_OF_MEMORY) }
+                let lx = x
+                let rx = x + 1i32
+                while lx > bounds.left && mask[y_base + (lx - 1i32 - bounds.left).to_u64()] != 0u8 {
+                    lx -= 1i32
+                }
+                while rx < bounds.right && mask[y_base + (rx - bounds.left).to_u64()] != 0u8 {
+                    rx += 1i32
+                }
+                for kx in lx..rx {
+                    mask[y_base + (kx - bounds.left).to_u64()] = 0u8
+                }
+                rects.push(GdiRect { left: lx, top: y, right: rx, bottom: y + 1i32 })
+                x = rx
+            }
+        }
+    }
+    region_sort_rects(mut rects)
+    let ext = region_compute_extents(rects)
+    RegionData { rects: move rects, extents: ext }
+}

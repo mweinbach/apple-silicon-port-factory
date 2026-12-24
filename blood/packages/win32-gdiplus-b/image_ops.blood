@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Source-unit conversion and destination parallelograms (`GdipDrawImagePoints*`
+// plus metafile rasterization helpers).
+// Ported from crates/win32-rt/src/misc/gdiplus/image_ops.rs.
+// Following Wine 12.0-rc2 dlls/gdiplus/graphics.c.
+// Copyright (C) 2007 Google (Evan Stade) and the Wine authors.
+
+namespace win32_gdiplus_b
+
+pub fn draw_image_parallelogram(
+    mut st: GdiplusBState,
+    graphics: u64,
+    image: u64,
+    points: [GpPointF; 3],
+    src: GpRectF,
+    unit: u32,
+    attrs_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    draw_image_with_abort(mut st, graphics, image, points, src, unit, attrs_handle, 0u64, 0u64)
+}
+
+pub fn draw_image_with_abort(
+    mut st: GdiplusBState,
+    graphics: u64,
+    image: u64,
+    points: [GpPointF; 3],
+    src: GpRectF,
+    unit: u32,
+    attrs_handle: u64,
+    callback: u64,
+    context: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    let a = points[0u64]
+    let b = points[1u64]
+    let c = points[2u64]
+    let m: [f32; 6] = [b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y, a.x, a.y]
+    if !matrix_is_finite(m) || unit > 6u32 { return GP_INVALID_PARAMETER }
+    let .Some(g) = GdiplusBHost.graphics_get(graphics) else { return GP_INVALID_PARAMETER }
+    let poll = abort_poll_new(st, graphics, image, callback, context) catch {
+        GpErr { code } => return code
+    }
+    let .Some(info) = GdiplusBHost.image_info(image) else {
+        return GP_INVALID_PARAMETER
+    }
+    if info.kind == IMAGE_TYPE_METAFILE {
+        match try abort_poll_check(mut st, poll) {
+            .Err(GpErr { code }) => return code
+            .Ok(()) => ()
+        }
+        return enumerate_draw_checked(mut st, graphics, image, points, src, unit, attrs_handle, mut poll)
+    }
+    if info.kind != IMAGE_TYPE_BITMAP { return GP_INVALID_PARAMETER }
+    let effects = resolve_image_attributes(st, attrs_handle, 1u32) catch {
+        GpErr { code } => return code
+    }
+    let sx = unit_factor(unit, info.xres)
+    let sy = unit_factor(unit, info.yres)
+    let src_px = GpRectF { x: src.x * sx, y: src.y * sy, width: src.width * sx, height: src.height * sy }
+    if !std.f32.is_finite(src_px.x) || !std.f32.is_finite(src_px.y)
+        || !std.f32.is_finite(src_px.width) || !std.f32.is_finite(src_px.height)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    if g.dc_locked { return GP_OBJECT_BUSY }
+    if matrix_det(m) == 0.0f32 { return GP_OK }
+    if poll.enabled {
+        match try abort_poll_check(mut st, poll) {
+            .Err(GpErr { code }) => return code
+            .Ok(()) => ()
+        }
+    }
+    GdiplusBHost.draw_image_rect_rect(graphics, image, m, src_px, effects, attrs_handle)
+}
+
+/// Render a metafile image into a fresh ARGB32 bitmap at bounded resolution (<= 4096 px).
+pub fn render_metafile_to_bitmap(
+    mut st: GdiplusBState,
+    image: u64,
+    width: u32,
+    height: u32,
+    format: i32,
+    mut poll: AbortPoll,
+) -> u64 needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    let .Some(info) = GdiplusBHost.image_info(image) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    if info.kind != IMAGE_TYPE_METAFILE || info.recording { fail gp_fail(GP_INVALID_PARAMETER) }
+    let bmp = GdiplusBHost.image_create_empty(width, height, format)
+    gp_check(bmp.status)?
+    let gr = GdiplusBHost.graphics_create_from_image(bmp.handle)
+    if gr.status != GP_OK {
+        let _ = GdiplusBHost.image_dispose(bmp.handle)
+        fail gp_fail(gr.status)
+    }
+    let pts: [GpPointF; 3] = [
+        GpPointF.default()
+        GpPointF { x: width.to_f32(), y: 0.0f32 }
+        GpPointF { x: 0.0f32, y: height.to_f32() }
+    ]
+    let status = enumerate_draw_checked(mut st, gr.handle, image, pts, info.bounds, UNIT_PIXEL, 0u64, mut poll)
+    let _ = GdiplusBHost.graphics_delete(gr.handle)
+    if status != GP_OK {
+        let _ = GdiplusBHost.image_dispose(bmp.handle)
+        fail gp_fail(status)
+    }
+    bmp.handle
+}
+
+priv fn rd_dest_points_i(points_va: u64, count: i32) -> [GpPointF; 3] needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if count == 4i32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    if count != 3i32 || !guest_buf_elems(points_va, 3u64, 8u64, false) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    [
+        point_to_f(rd_point(points_va)?)
+        point_to_f(rd_point(points_va + 8u64)?)
+        point_to_f(rd_point(points_va + 16u64)?)
+    ]
+}
+
+priv fn rd_dest_points_f(points_va: u64, count: i32) -> [GpPointF; 3] needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if count == 4i32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    if count != 3i32 || !guest_buf_elems(points_va, 3u64, 8u64, false) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    [
+        rd_pointf(points_va)?
+        rd_pointf(points_va + 8u64)?
+        rd_pointf(points_va + 16u64)?
+    ]
+}
+
+pub fn gdip_draw_image_points_rect(
+    mut st: GdiplusBState,
+    graphics: u64,
+    image: u64,
+    points_va: u64,
+    count: i32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    unit: u32,
+    attrs: u64,
+    callback: u64,
+    data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let pts = rd_dest_points_f(points_va, count) catch { GpErr { code } => return code }
+    draw_image_with_abort(mut st, graphics, image, pts, GpRectF { x, y, width, height }, unit, attrs, callback, data)
+}
+
+pub fn gdip_draw_image_points_rect_i(
+    mut st: GdiplusBState,
+    graphics: u64,
+    image: u64,
+    points_va: u64,
+    count: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    unit: u32,
+    attrs: u64,
+    callback: u64,
+    data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let pts = rd_dest_points_i(points_va, count) catch { GpErr { code } => return code }
+    draw_image_with_abort(
+        mut st, graphics, image, pts,
+        GpRectF { x: x.to_f32(), y: y.to_f32(), width: width.to_f32(), height: height.to_f32() },
+        unit, attrs, callback, data,
+    )
+}
+
+pub fn gdip_draw_image_points(
+    mut st: GdiplusBState,
+    graphics: u64,
+    image: u64,
+    points_va: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(info) = GdiplusBHost.image_info(image) else { return GP_INVALID_PARAMETER }
+    let pts = rd_dest_points_f(points_va, count) catch { GpErr { code } => return code }
+    draw_image_with_abort(
+        mut st, graphics, image, pts,
+        GpRectF { x: 0.0f32, y: 0.0f32, width: info.bounds.width, height: info.bounds.height },
+        UNIT_PIXEL, 0u64, 0u64, 0u64,
+    )
+}
+
+pub fn gdip_draw_image_points_i(
+    mut st: GdiplusBState,
+    graphics: u64,
+    image: u64,
+    points_va: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if count != 3i32 { return GP_INVALID_PARAMETER }
+    let pts = rd_dest_points_i(points_va, count) catch { GpErr { code } => return code }
+    let .Some(info) = GdiplusBHost.image_info(image) else { return GP_INVALID_PARAMETER }
+    draw_image_with_abort(
+        mut st, graphics, image, pts,
+        GpRectF { x: 0.0f32, y: 0.0f32, width: info.bounds.width, height: info.bounds.height },
+        UNIT_PIXEL, 0u64, 0u64, 0u64,
+    )
+}

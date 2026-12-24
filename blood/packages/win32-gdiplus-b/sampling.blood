@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Image resampling for Graphics::DrawImage and transformed texture brushes.
+// Ported from crates/win32-rt/src/misc/gdiplus/sampling.rs.
+// The Windows SDK gdiplusenums.h InterpolationMode contract distinguishes
+// ordinary interpolation from prefiltered high-quality modes. A box filter
+// integrates source texel areas on shrinking axes. Cubic reconstruction uses
+// Catmull-Rom weights. Both operate in premultiplied color so transparent RGB
+// components never bleed across an edge.
+
+namespace win32_gdiplus_b
+
+@derive(Copy, Eq)
+priv struct SampleRegion {
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+}
+
+priv fn bounded_sample_region(rect: GpRectF, w: u32, h: u32) -> Option<SampleRegion> {
+    let x = if rect.x < rect.x + rect.width { rect.x } else { rect.x + rect.width }
+    let y = if rect.y < rect.y + rect.height { rect.y } else { rect.y + rect.height }
+    let width = std.f32.abs(rect.width)
+    let height = std.f32.abs(rect.height)
+    if std.f32.fract(x) != 0.0f32
+        || std.f32.fract(y) != 0.0f32
+        || std.f32.fract(width) != 0.0f32
+        || std.f32.fract(height) != 0.0f32
+        || x < 0.0f32
+        || y < 0.0f32
+        || width < 1.0f32
+        || height < 1.0f32
+        || x + width > w.to_f32()
+        || y + height > h.to_f32()
+    {
+        return .None
+    }
+    .Some(SampleRegion { x: x.to_u32(), y: y.to_u32(), width: width.to_u32(), height: height.to_u32() })
+}
+
+/// Estimate source pixels per destination pixel from inverse-transform derivatives.
+pub fn sample_footprint(inverse: [f32; 6], x: f32, y: f32) -> [f32; 2] {
+    [
+        std.f32.hypot(inverse[0u64], inverse[2u64]) * std.f32.abs(x)
+        std.f32.hypot(inverse[1u64], inverse[3u64]) * std.f32.abs(y)
+    ]
+}
+
+priv fn sample_texel(pixels: [u32], width: u32, height: u32, effects: Option<ResolvedEffects>, x: i32, y: i32) -> u32 {
+    if effects is .Some(eff) {
+        return resolved_effects_sample(eff, pixels, width, height, x, y)
+    }
+    let max_x = width.to_i32() - 1i32
+    let max_y = height.to_i32() - 1i32
+    let cx = if x < 0i32 { 0i32 } else if x > max_x { max_x } else { x }
+    let cy = if y < 0i32 { 0i32 } else if y > max_y { max_y } else { y }
+    pixels[cy.to_u64() * width.to_u64() + cx.to_u64()]
+}
+
+pub fn sample_argb_snapshot(
+    pixels: [u32],
+    sw: u32,
+    sh: u32,
+    sx: f32,
+    sy: f32,
+    nearest: bool,
+    effects: Option<ResolvedEffects>,
+) -> u32 {
+    if nearest {
+        return sample_texel(pixels, sw, sh, effects, f32_to_i32_sat(std.f32.floor(sx)), f32_to_i32_sat(std.f32.floor(sy)))
+    }
+    let fx = sx - 0.5f32
+    let fy = sy - 0.5f32
+    let x0 = f32_to_i32_sat(std.f32.floor(fx))
+    let y0 = f32_to_i32_sat(std.f32.floor(fy))
+    let tx0 = fx - x0.to_f32()
+    let ty0 = fy - y0.to_f32()
+    let tx = if tx0 < 0.0f32 { 0.0f32 } else if tx0 > 1.0f32 { 1.0f32 } else { tx0 }
+    let ty = if ty0 < 0.0f32 { 0.0f32 } else if ty0 > 1.0f32 { 1.0f32 } else { ty0 }
+    let c00 = sample_texel(pixels, sw, sh, effects, x0, y0)
+    let c10 = sample_texel(pixels, sw, sh, effects, sat_add_i32(x0, 1i32), y0)
+    let c01 = sample_texel(pixels, sw, sh, effects, x0, sat_add_i32(y0, 1i32))
+    let c11 = sample_texel(pixels, sw, sh, effects, sat_add_i32(x0, 1i32), sat_add_i32(y0, 1i32))
+    let cs: [u32; 4] = [c00, c10, c01, c11]
+    let ws: [f32; 4] = [(1.0f32 - tx) * (1.0f32 - ty), tx * (1.0f32 - ty), (1.0f32 - tx) * ty, tx * ty]
+    let alpha = 0.0f32
+    let rr = 0.0f32
+    let gg = 0.0f32
+    let bb = 0.0f32
+    for i in 0u64..4u64 {
+        let px = cs[i]
+        let aw = argb_a(px).to_f32() * ws[i]
+        alpha += aw
+        rr += argb_r(px).to_f32() * aw
+        gg += argb_g(px).to_f32() * aw
+        bb += argb_b(px).to_f32() * aw
+    }
+    if alpha < 0.5f32 { return 0u32 }
+    pack_argb(
+        f32_to_u8_sat(std.f32.round(alpha)),
+        f32_to_u8_sat(std.f32.round(rr / alpha)),
+        f32_to_u8_sat(std.f32.round(gg / alpha)),
+        f32_to_u8_sat(std.f32.round(bb / alpha)),
+    )
+}
+
+priv fn cubic_weights(t: f32) -> [f32; 4] {
+    let q = 1.0f32 - t
+    [
+        -0.5f32 * t * q * q
+        1.0f32 + t * t * (1.5f32 * t - 2.5f32)
+        1.0f32 + q * q * (1.5f32 * q - 2.5f32)
+        -0.5f32 * q * t * t
+    ]
+}
+
+priv fn box_reduce(
+    mut st: GdiplusBState,
+    pixels: [u32],
+    stride: u32,
+    area: SampleRegion,
+    w: u32,
+    h: u32,
+    mut poll: AbortPoll,
+) -> Vec<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    let .Some(len) = checked_mul64(w.to_u64(), h.to_u64()) else { fail gp_fail(GP_OUT_OF_MEMORY) }
+    if len > MAX_OWNED_BYTES / 4u64 { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let dst: Vec<u32> = Vec.with_capacity(len)
+    let units = area.width.to_u64() * area.height.to_u64()
+    for y in 0u32..h {
+        let top = y * area.height
+        let bottom = top + area.height
+        let j0 = top / h
+        let j1 = (bottom + h - 1u32) / h
+        for x in 0u32..w {
+            let left = x * area.width
+            let right = left + area.width
+            let begin = left / w
+            let end = (right + w - 1u32) / w
+            let alpha = 0u64
+            let rr = 0u64
+            let gg = 0u64
+            let bb = 0u64
+            for j in j0..j1 {
+                if abort_poll_due(mut poll, (end - begin).to_u64()) {
+                    abort_poll_check(mut st, poll)?
+                }
+                let lo_y = if top > j * h { top } else { j * h }
+                let hi_y = if bottom < (j + 1u32) * h { bottom } else { (j + 1u32) * h }
+                let wy = (hi_y - lo_y).to_u64()
+                let row = (area.y + j).to_u64() * stride.to_u64() + area.x.to_u64()
+                for i in begin..end {
+                    let lo_x = if left > i * w { left } else { i * w }
+                    let hi_x = if right < (i + 1u32) * w { right } else { (i + 1u32) * w }
+                    let wx = (hi_x - lo_x).to_u64()
+                    let px = pixels[row + i.to_u64()]
+                    let weight = argb_a(px).to_u64() * wx * wy
+                    alpha += weight
+                    rr += argb_r(px).to_u64() * weight
+                    gg += argb_g(px).to_u64() * weight
+                    bb += argb_b(px).to_u64() * weight
+                }
+            }
+            let out_a = ((alpha + units / 2u64) / units).to_u8()
+            if out_a == 0u8 {
+                dst.push(0u32)
+            } else {
+                let r = ((rr + alpha / 2u64) / alpha).to_u8()
+                let g = ((gg + alpha / 2u64) / alpha).to_u8()
+                let b = ((bb + alpha / 2u64) / alpha).to_u8()
+                dst.push(pack_argb(out_a, r, g, b))
+            }
+        }
+    }
+    move dst
+}
+
+pub struct ResampleFilter {
+    pub pixels: Vec<u32>
+    pub width: u32
+    pub height: u32
+    pub origin_x: f32
+    pub origin_y: f32
+    pub factor_x: f32
+    pub factor_y: f32
+    pub mode: i32
+    pub effects: Option<ResolvedEffects>
+}
+
+pub fn resample_filter_new(
+    mut st: GdiplusBState,
+    pixels: Vec<u32>,
+    width: u32,
+    height: u32,
+    mode: i32,
+    effects: Option<ResolvedEffects>,
+    crop: Option<GpRectF>,
+    step: [f32; 2],
+    mut poll: AbortPoll,
+) -> ResampleFilter needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    let .Some(total) = checked_mul64(width.to_u64(), height.to_u64()) else {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    if width == 0u32 || height == 0u32 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || total != pixels.len() {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    if (mode != INTERP_HQ_BILINEAR && mode != INTERP_HQ_BICUBIC) || (step[0u64] <= 1.0f32 && step[1u64] <= 1.0f32) {
+        return ResampleFilter {
+            pixels: pixels.clone()
+            width
+            height
+            origin_x: 0.0f32
+            origin_y: 0.0f32
+            factor_x: 1.0f32
+            factor_y: 1.0f32
+            mode
+            effects: effects.clone()
+        }
+    }
+    if !std.f32.is_finite(step[0u64]) || step[0u64] < 0.0f32 || !std.f32.is_finite(step[1u64]) || step[1u64] < 0.0f32 {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let area = if effects.is_none() {
+        match crop {
+            .Some(r) => bounded_sample_region(r, width, height) ?? SampleRegion { x: 0u32, y: 0u32, width, height }
+            .None => SampleRegion { x: 0u32, y: 0u32, width, height }
+        }
+    } else {
+        SampleRegion { x: 0u32, y: 0u32, width, height }
+    }
+    let sx = if step[0u64] > 1.0f32 { step[0u64] } else { 1.0f32 }
+    let sy = if step[1u64] > 1.0f32 { step[1u64] } else { 1.0f32 }
+    let w0 = f32_to_u32_sat(std.f32.round(area.width.to_f32() / sx))
+    let h0 = f32_to_u32_sat(std.f32.round(area.height.to_f32() / sy))
+    let w = if w0 < 1u32 { 1u32 } else if w0 > area.width { area.width } else { w0 }
+    let h = if h0 < 1u32 { 1u32 } else if h0 > area.height { area.height } else { h0 }
+    if w == area.width && h == area.height {
+        return ResampleFilter {
+            pixels: pixels.clone()
+            width
+            height
+            origin_x: 0.0f32
+            origin_y: 0.0f32
+            factor_x: 1.0f32
+            factor_y: 1.0f32
+            mode
+            effects: effects.clone()
+        }
+    }
+    let reduced = box_reduce(mut st, pixels, width, area, w, h, mut poll)?
+    ResampleFilter {
+        pixels: move reduced
+        width: w
+        height: h
+        origin_x: area.x.to_f32()
+        origin_y: area.y.to_f32()
+        factor_x: w.to_f32() / area.width.to_f32()
+        factor_y: h.to_f32() / area.height.to_f32()
+        mode
+        effects: effects.clone()
+    }
+}
+
+priv fn resample_cubic(f: ResampleFilter, x: f32, y: f32) -> u32 {
+    let ix = std.f32.floor(x)
+    let iy = std.f32.floor(y)
+    let cx = f32_to_i32_sat(ix)
+    let cy = f32_to_i32_sat(iy)
+    let tx = x - ix
+    let ty = y - iy
+    if tx == 0.0f32 && ty == 0.0f32 {
+        return sample_texel(f.pixels, f.width, f.height, f.effects, cx, cy)
+    }
+    let wx = cubic_weights(tx)
+    let wy = cubic_weights(ty)
+    let alpha = 0.0f32
+    let rr = 0.0f32
+    let gg = 0.0f32
+    let bb = 0.0f32
+    for j in 0u64..4u64 {
+        let v = wy[j]
+        if v == 0.0f32 { continue }
+        for i in 0u64..4u64 {
+            let h = wx[i]
+            if h == 0.0f32 { continue }
+            let px = sample_texel(
+                f.pixels,
+                f.width,
+                f.height,
+                f.effects,
+                sat_add_i32(cx, i.to_i32() - 1i32),
+                sat_add_i32(cy, j.to_i32() - 1i32),
+            )
+            let weight = argb_a(px).to_f32() * v * h
+            alpha += weight
+            rr += argb_r(px).to_f32() * weight
+            gg += argb_g(px).to_f32() * weight
+            bb += argb_b(px).to_f32() * weight
+        }
+    }
+    if alpha < 0.5f32 { return 0u32 }
+    let r = f32_to_u8_sat(std.f32.round(rr / alpha))
+    let g = f32_to_u8_sat(std.f32.round(gg / alpha))
+    let b = f32_to_u8_sat(std.f32.round(bb / alpha))
+    let a = f32_to_u8_sat(std.f32.round(alpha))
+    pack_argb(a, r, g, b)
+}
+
+pub fn resample_filter_at(f: ResampleFilter, x: f32, y: f32) -> u32 {
+    let sx = (x - f.origin_x) * f.factor_x
+    let sy = (y - f.origin_y) * f.factor_y
+    if f.mode == INTERP_BICUBIC || f.mode == INTERP_HQ_BICUBIC {
+        resample_cubic(f, sx - 0.5f32, sy - 0.5f32)
+    } else {
+        sample_argb_snapshot(f.pixels, f.width, f.height, sx, sy, f.mode == INTERP_NEAREST, f.effects)
+    }
+}

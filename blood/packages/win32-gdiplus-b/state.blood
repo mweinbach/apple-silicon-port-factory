@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ graphics state, coordinate spaces and containers.
+// Ported from crates/win32-rt/src/misc/gdiplus/state.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/{graphics,image}.c, copyright (C)
+// 2007 Google (Evan Stade) and the Wine authors.
+
+namespace win32_gdiplus_b
+
+pub struct SavedGraphicsSlot {
+    pub is_container: bool
+    pub snap: GraphicsSnapshot
+    pub origin_x: i32
+    pub origin_y: i32
+    pub text_contrast: u32
+}
+
+pub struct GraphicsExt {
+    pub origin_x: i32
+    pub origin_y: i32
+    pub text_contrast: u32
+    pub saved: Vec<SavedGraphicsSlot>
+}
+
+pub fn default_graphics_ext() -> GraphicsExt {
+    GraphicsExt { origin_x: 0i32, origin_y: 0i32, text_contrast: 4u32, saved: [] }
+}
+
+pub fn dispose_graphics_ext(mut st: GdiplusBState, h: u64) {
+    let _ = st.graphics_ext.remove(h)
+    dispose_abort_graphics(mut st, h)
+}
+
+pub fn unit_factor(unit: u32, dpi: f32) -> f32 {
+    match unit {
+        3u32 => dpi / 72.0f32
+        4u32 => dpi
+        5u32 => dpi / 300.0f32
+        6u32 => dpi / 25.4f32
+        _ => 1.0f32
+    }
+}
+
+pub fn graphics_page_transform(g: GraphicsSnapshot) -> [f32; 6] {
+    let scale = if g.page_unit == UNIT_DISPLAY { 1.0f32 } else { g.page_scale }
+    [
+        scale * unit_factor(g.page_unit, g.dpi_x)
+        0.0f32
+        0.0f32
+        scale * unit_factor(g.page_unit, g.dpi_y)
+        0.0f32
+        0.0f32
+    ]
+}
+
+pub fn graphics_device_transform(g: GraphicsSnapshot) -> [f32; 6] {
+    matrix_multiply(g.world_transform, graphics_page_transform(g))
+}
+
+pub fn graphics_transform_spaces(g: GraphicsSnapshot, dst: u32, src: u32) -> [f32; 6] fails { GpErr } {
+    if dst > 2u32 || src > 2u32 { fail gp_fail(GP_INVALID_PARAMETER) }
+    if dst == src { return MATRIX_IDENTITY }
+    let a = if src < dst { src } else { dst }
+    let b = if src > dst { src } else { dst }
+    let m = if a == 0u32 && b == 1u32 {
+        g.world_transform
+    } else if a == 1u32 && b == 2u32 {
+        graphics_page_transform(g)
+    } else {
+        graphics_device_transform(g)
+    }
+    if dst < src {
+        let .Some(inv) = matrix_invert(m) else { fail gp_fail(GP_INVALID_PARAMETER) }
+        return inv
+    }
+    m
+}
+
+pub fn fetch_graphics_unlocked(h: u64) -> GraphicsSnapshot needs { GdiplusBHost } fails { GpErr } {
+    require_initialized()?
+    let .Some(g) = GdiplusBHost.graphics_get(h) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    if g.dc_locked { fail gp_fail(GP_OBJECT_BUSY) }
+    move g
+}
+
+priv fn take_graphics_ext(mut st: GdiplusBState, h: u64) -> GraphicsExt {
+    st.graphics_ext.remove(h) ?? default_graphics_ext()
+}
+
+pub fn get_graphics_origin(st: GdiplusBState, h: u64) -> (i32, i32) {
+    match st.graphics_ext.get_view(h) {
+        .Some(ext) => (ext.origin_x, ext.origin_y)
+        .None => (0i32, 0i32)
+    }
+}
+
+pub fn get_graphics_text_contrast(st: GdiplusBState, h: u64) -> u32 {
+    match st.graphics_ext.get_view(h) {
+        .Some(ext) => ext.text_contrast
+        .None => 4u32
+    }
+}
+
+pub fn gdip_get_text_contrast(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    match try fetch_graphics_unlocked(h) {
+        .Err(GpErr { code }) => return code
+        .Ok(_) => ()
+    }
+    let val = get_graphics_text_contrast(st, h)
+    let _ = wr_u32(out, val)
+    GP_OK
+}
+
+pub fn gdip_set_text_contrast(mut st: GdiplusBState, h: u64, contrast: u32) -> u32 needs { GdiplusBHost } {
+    match try fetch_graphics_unlocked(h) {
+        .Err(GpErr { code }) => return code
+        .Ok(_) => ()
+    }
+    let ext = take_graphics_ext(mut st, h)
+    ext.text_contrast = contrast
+    st.graphics_ext.insert(h, move ext)
+    GP_OK
+}
+
+pub fn gdip_get_rendering_origin(
+    st: GdiplusBState,
+    h: u64,
+    out_x: u64,
+    out_y: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out_x, 4u64, true) || !guest_buf_ok(out_y, 4u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    match try fetch_graphics_unlocked(h) {
+        .Err(GpErr { code }) => return code
+        .Ok(_) => ()
+    }
+    let (ox, oy) = get_graphics_origin(st, h)
+    let _ = wr_i32(out_x, ox)
+    let _ = wr_i32(out_y, oy)
+    GP_OK
+}
+
+pub fn gdip_set_rendering_origin(mut st: GdiplusBState, h: u64, x: i32, y: i32) -> u32 needs { GdiplusBHost } {
+    match try fetch_graphics_unlocked(h) {
+        .Err(GpErr { code }) => return code
+        .Ok(_) => ()
+    }
+    let ext = take_graphics_ext(mut st, h)
+    ext.origin_x = x
+    ext.origin_y = y
+    st.graphics_ext.insert(h, move ext)
+    GP_OK
+}
+
+pub fn gdip_transform_points(
+    h: u64,
+    dst: u32,
+    src: u32,
+    pts: u64,
+    count: i32,
+    is_int: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if pts == 0u64 || count <= 0i32 { return GP_INVALID_PARAMETER }
+    let n = count.to_u64()
+    if !guest_buf_elems(pts, n, 8u64, true) { return GP_INVALID_PARAMETER }
+    let g = fetch_graphics_unlocked(h) catch { GpErr { code } => return code }
+    let m = graphics_transform_spaces(g, dst, src) catch { GpErr { code } => return code }
+    if dst == src { return GP_OK }
+    for i in 0u64..n {
+        let addr = pts + i * 8u64
+        let p = if is_int {
+            GpPointF {
+                x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed().to_f32()
+                y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed().to_f32()
+            }
+        } else {
+            GpPointF {
+                x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr))
+                y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 4u64))
+            }
+        }
+        let q = matrix_transform_pt(m, p.x, p.y)
+        if is_int {
+            let qi = pointf_to_i(q)
+            port_guest_mem.GuestMemSys.wr_u32(addr, qi.x.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, qi.y.cast_unsigned())
+        } else {
+            port_guest_mem.GuestMemSys.wr_u32(addr, std.f32.to_bits(q.x))
+            port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, std.f32.to_bits(q.y))
+        }
+    }
+    GP_OK
+}
+
+/// Shared save/container helper (also exposed for `win32_gdiplus` `SaveGraphics` unification).
+pub fn push_graphics_save(
+    mut st: GdiplusBState,
+    h: u64,
+    g: GraphicsSnapshot,
+    is_container: bool,
+) -> u32 fails { GpErr } {
+    let ext = take_graphics_ext(mut st, h)
+    if ext.saved.len() >= 0xFFFF_FFFEu64 {
+        st.graphics_ext.insert(h, move ext)
+        fail gp_fail(GP_OUT_OF_MEMORY)
+    }
+    let idx = (ext.saved.len() + 1u64).to_u32()
+    ext.saved.push(SavedGraphicsSlot {
+        is_container
+        snap: g.clone()
+        origin_x: ext.origin_x
+        origin_y: ext.origin_y
+        text_contrast: ext.text_contrast
+    })
+    st.graphics_ext.insert(h, move ext)
+    idx
+}
+
+/// Shared restore/end-container helper (matches Wine: unknown/wrong-kind token is a no-op).
+pub fn pop_graphics_save(
+    mut st: GdiplusBState,
+    h: u64,
+    index: u32,
+    is_container: bool,
+) -> u32 needs { GdiplusBHost } {
+    match try fetch_graphics_unlocked(h) {
+        .Err(GpErr { code }) => return code
+        .Ok(_) => ()
+    }
+    if index == 0u32 { return GP_OK }
+    let pos = index.to_u64() - 1u64
+    let ext = take_graphics_ext(mut st, h)
+    if pos < ext.saved.len() && ext.saved[pos].is_container == is_container {
+        while ext.saved.len() > pos + 1u64 {
+            let _ = (try ext.saved.pop()).is_ok()
+        }
+        if (try ext.saved.pop()) is .Ok(slot) {
+            let status = GdiplusBHost.graphics_set(h, slot.snap)
+            if status != GP_OK {
+                st.graphics_ext.insert(h, move ext)
+                return status
+            }
+            ext.origin_x = slot.origin_x
+            ext.origin_y = slot.origin_y
+            ext.text_contrast = slot.text_contrast
+        }
+    }
+    st.graphics_ext.insert(h, move ext)
+    GP_OK
+}
+
+pub fn gdip_begin_container2(mut st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let g = fetch_graphics_unlocked(h) catch { GpErr { code } => return code }
+    let idx = push_graphics_save(mut st, h, g, true) catch { GpErr { code } => return code }
+    let _ = wr_u32(out, idx)
+    GP_OK
+}
+
+pub fn gdip_end_container(mut st: GdiplusBState, h: u64, index: u32) -> u32 needs { GdiplusBHost } {
+    pop_graphics_save(mut st, h, index, true)
+}
+
+priv fn begin_container_rects(
+    mut st: GdiplusBState,
+    h: u64,
+    dst: GpRectF,
+    src: GpRectF,
+    unit: u32,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if unit < 2u32 || unit > 6u32 { return GP_INVALID_PARAMETER }
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let g = fetch_graphics_unlocked(h) catch { GpErr { code } => return code }
+    let sx = unit_factor(unit, g.dpi_x)
+    let sy = unit_factor(unit, g.dpi_y)
+    let xf: [f32; 6] = [
+        dst.width / (src.width * sx)
+        0.0f32
+        0.0f32
+        dst.height / (src.height * sy)
+        dst.x - src.x * sx
+        dst.y - src.y * sy
+    ]
+    if !matrix_is_finite(xf) { return GP_INVALID_PARAMETER }
+    let idx = push_graphics_save(mut st, h, g, true) catch { GpErr { code } => return code }
+    let next_m = matrix_apply_order(g.world_transform, xf, MATRIX_ORDER_PREPEND) catch {
+        GpErr { code } => {
+            let _ = pop_graphics_save(mut st, h, idx, true)
+            return code
+        }
+    }
+    let updated = g
+    updated.world_transform = next_m
+    let st_code = GdiplusBHost.graphics_set(h, updated)
+    if st_code != GP_OK {
+        let _ = pop_graphics_save(mut st, h, idx, true)
+        return st_code
+    }
+    let _ = wr_u32(out, idx)
+    GP_OK
+}
+
+pub fn gdip_begin_container(
+    mut st: GdiplusBState,
+    h: u64,
+    dst_va: u64,
+    src_va: u64,
+    unit: u32,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if unit < 2u32 || unit > 6u32 { return GP_INVALID_PARAMETER }
+    let dst = rd_rectf(dst_va) catch { GpErr { code } => return code }
+    let src = rd_rectf(src_va) catch { GpErr { code } => return code }
+    begin_container_rects(mut st, h, dst, src, unit, out)
+}
+
+pub fn gdip_begin_container_i(
+    mut st: GdiplusBState,
+    h: u64,
+    dst_va: u64,
+    src_va: u64,
+    unit: u32,
+    out: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if unit < 2u32 || unit > 6u32 { return GP_INVALID_PARAMETER }
+    let dst = rd_rect(dst_va) catch { GpErr { code } => return code }
+    let src = rd_rect(src_va) catch { GpErr { code } => return code }
+    begin_container_rects(mut st, h, rect_to_f(dst), rect_to_f(src), unit, out)
+}
+
+pub fn gdip_create_from_hdc2(hdc: u64, device: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if hdc == 0u64 { return GP_OUT_OF_MEMORY }
+    if device != 0u64 { return GP_NOT_IMPLEMENTED }
+    if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
+    let res = GdiplusBHost.graphics_create_from_hdc(hdc)
+    if res.status != GP_OK { return res.status }
+    let _ = wr_u64(out, res.handle)
+    GP_OK
+}

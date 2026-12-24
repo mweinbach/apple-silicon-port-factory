@@ -1,0 +1,1143 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ string formats, line layout, text rendering and glyph outlines
+// (all 16 missing exports + playback helpers).
+// Ported from crates/win32-rt/src/misc/gdiplus/text.rs.
+// Compatibility logic adapted from Wine 12.0-rc2
+// dlls/gdiplus/{stringformat,graphics,graphicspath}.c and their tests.
+// Copyright (C) 2007 Google (Evan Stade) and the Wine authors.
+
+namespace win32_gdiplus_b
+
+priv const SF_RTL: i32 = 1i32
+priv const SF_VERTICAL: i32 = 2i32
+priv const SF_NO_FIT_BLACK_BOX: i32 = 0x0004i32
+priv const SF_TRAILING_SPACES: i32 = 0x0800i32
+priv const SF_NO_WRAP: i32 = 0x1000i32
+priv const SF_LINE_LIMIT: i32 = 0x2000i32
+priv const SF_NO_CLIP: i32 = 0x4000i32
+
+pub const DS_CMAP_LOOKUP: i32 = 1i32
+pub const DS_VERTICAL: i32 = 2i32
+pub const DS_REALIZED_ADVANCE: i32 = 4i32
+pub const DS_LIMIT_SUBPIXEL: i32 = 8i32
+
+@derive(Copy, Default, Eq)
+pub struct CharRange {
+    pub first: i32 = 0i32
+    pub length: i32 = 0i32
+}
+
+@derive(Default)
+pub struct StringFormatExt {
+    pub digit_language: u16 = 0u16
+    pub digit_substitution: i32 = 0i32
+    pub trimming: i32 = 1i32
+    pub hotkey: i32 = 0i32
+    pub first_tab: f32 = 0.0f32
+    pub tabs: Vec<f32> = []
+    pub ranges: Vec<CharRange> = []
+}
+
+pub struct FullStringFormat {
+    pub flags: i32
+    pub language: u16
+    pub align: i32
+    pub line_align: i32
+    pub typographic: bool
+    pub ext: StringFormatExt
+}
+
+priv fn default_format_ext(typographic: bool) -> StringFormatExt {
+    StringFormatExt {
+        digit_language: 0u16
+        digit_substitution: 0i32
+        trimming: if typographic { 0i32 } else { 1i32 }
+        hotkey: 0i32
+        first_tab: 0.0f32
+        tabs: []
+        ranges: []
+    }
+}
+
+pub fn clone_string_format_ext(mut st: GdiplusBState, src: u64, dst: u64) {
+    if st.formats.lookup(src) is .Some(ext) {
+        st.formats.insert(dst, move ext)
+    }
+}
+
+pub fn dispose_string_format_ext(mut st: GdiplusBState, h: u64) {
+    let _ = st.formats.remove(h)
+}
+
+priv fn lookup_format(st: GdiplusBState, h: u64) -> FullStringFormat needs { GdiplusBHost } fails { GpErr } {
+    if h == 0u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    let .Some(base) = GdiplusBHost.format_get_base(h) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let ext = st.formats.lookup(h) ?? default_format_ext(base.typographic)
+    FullStringFormat {
+        flags: base.flags
+        language: base.language
+        align: base.align
+        line_align: base.line_align
+        typographic: base.typographic
+        ext: move ext
+    }
+}
+
+priv fn optional_format(st: GdiplusBState, h: u64) -> FullStringFormat needs { GdiplusBHost } fails { GpErr } {
+    if h == 0u64 {
+        return FullStringFormat {
+            flags: 0i32
+            language: 0u16
+            align: 0i32
+            line_align: 0i32
+            typographic: false
+            ext: default_format_ext(false)
+        }
+    }
+    lookup_format(st, h)?
+}
+
+priv fn take_format_ext(mut st: GdiplusBState, h: u64) -> Option<StringFormatExt> needs { GdiplusBHost } {
+    if h == 0u64 { return .None }
+    let .Some(base) = GdiplusBHost.format_get_base(h) else { return .None }
+    match st.formats.remove(h) {
+        .Some(ext) => .Some(move ext)
+        .None => .Some(default_format_ext(base.typographic))
+    }
+}
+
+pub fn gdip_get_string_format_hotkey_prefix(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let f = lookup_format(st, h) catch { GpErr { code } => return code }
+    let _ = wr_i32(out, f.ext.hotkey)
+    GP_OK
+}
+
+pub fn gdip_get_string_format_trimming(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let f = lookup_format(st, h) catch { GpErr { code } => return code }
+    let _ = wr_i32(out, f.ext.trimming)
+    GP_OK
+}
+
+pub fn gdip_set_string_format_hotkey_prefix(mut st: GdiplusBState, h: u64, hotkey: i32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(ext) = take_format_ext(mut st, h) else { return GP_INVALID_PARAMETER }
+    if hotkey < 0i32 || hotkey > 2i32 {
+        st.formats.insert(h, move ext)
+        return GP_INVALID_PARAMETER
+    }
+    ext.hotkey = hotkey
+    st.formats.insert(h, move ext)
+    GP_OK
+}
+
+pub fn gdip_set_string_format_trimming(mut st: GdiplusBState, h: u64, trimming: i32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(ext) = take_format_ext(mut st, h) else { return GP_INVALID_PARAMETER }
+    ext.trimming = trimming
+    st.formats.insert(h, move ext)
+    GP_OK
+}
+
+pub fn gdip_set_string_format_digit_substitution(mut st: GdiplusBState, h: u64, lang: u16, subst: i32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(ext) = take_format_ext(mut st, h) else { return GP_INVALID_PARAMETER }
+    ext.digit_language = lang
+    ext.digit_substitution = subst
+    st.formats.insert(h, move ext)
+    GP_OK
+}
+
+pub fn gdip_get_string_format_digit_substitution(st: GdiplusBState, h: u64, lang_va: u64, subst_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let f = lookup_format(st, h) catch { GpErr { code } => return code }
+    if lang_va != 0u64 && !guest_buf_ok(lang_va, 2u64, true) { return GP_INVALID_PARAMETER }
+    if subst_va != 0u64 && !guest_buf_ok(subst_va, 4u64, true) { return GP_INVALID_PARAMETER }
+    if lang_va != 0u64 { let _ = wr_u16(lang_va, f.ext.digit_language) }
+    if subst_va != 0u64 { let _ = wr_i32(subst_va, f.ext.digit_substitution) }
+    GP_OK
+}
+
+pub fn gdip_get_string_format_measurable_character_range_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let f = lookup_format(st, h) catch { GpErr { code } => return code }
+    let _ = wr_i32(out, f.ext.ranges.len().to_i32())
+    GP_OK
+}
+
+pub fn set_string_format_ranges_internal(mut st: GdiplusBState, h: u64, move ranges: Vec<CharRange>) -> u32 needs { GdiplusBHost } {
+    if ranges.len() > MAX_RANGES { return GP_VALUE_OVERFLOW }
+    let .Some(ext) = take_format_ext(mut st, h) else { return GP_INVALID_PARAMETER }
+    ext.ranges = move ranges
+    st.formats.insert(h, move ext)
+    GP_OK
+}
+
+pub fn gdip_set_string_format_measurable_character_ranges(
+    mut st: GdiplusBState,
+    h: u64,
+    count: i32,
+    ranges_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !st.formats.contains(h) && GdiplusBHost.format_get_base(h).is_none() { return GP_INVALID_PARAMETER }
+    if count < 0i32 || ranges_va == 0u64 { return GP_INVALID_PARAMETER }
+    let n = count.to_u64()
+    if n > MAX_RANGES { return GP_VALUE_OVERFLOW }
+    if !guest_buf_elems(ranges_va, n, 8u64, false) { return GP_INVALID_PARAMETER }
+    let out: Vec<CharRange> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let p = ranges_va + i * 8u64
+        out.push(CharRange {
+            first: port_guest_mem.GuestMemSys.rd_u32(p).cast_signed()
+            length: port_guest_mem.GuestMemSys.rd_u32(p + 4u64).cast_signed()
+        })
+    }
+    set_string_format_ranges_internal(mut st, h, move out)
+}
+
+pub fn gdip_get_string_format_tab_stop_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let f = lookup_format(st, h) catch { GpErr { code } => return code }
+    let _ = wr_i32(out, f.ext.tabs.len().to_i32())
+    GP_OK
+}
+
+pub fn set_string_format_tabs_internal(mut st: GdiplusBState, h: u64, first: f32, move tabs: Vec<f32>) -> u32 needs { GdiplusBHost } {
+    let .Some(ext) = take_format_ext(mut st, h) else { return GP_INVALID_PARAMETER }
+    if !tabs.is_empty() {
+        if first < 0.0f32 {
+            st.formats.insert(h, move ext)
+            return GP_NOT_IMPLEMENTED
+        }
+        ext.tabs = move tabs
+        ext.first_tab = first
+    }
+    st.formats.insert(h, move ext)
+    GP_OK
+}
+
+pub fn gdip_set_string_format_tab_stops(
+    mut st: GdiplusBState,
+    h: u64,
+    first: f32,
+    count: i32,
+    stops_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !st.formats.contains(h) && GdiplusBHost.format_get_base(h).is_none() { return GP_INVALID_PARAMETER }
+    if stops_va == 0u64 { return GP_INVALID_PARAMETER }
+    if count <= 0i32 { return GP_OK }
+    if first < 0.0f32 { return GP_NOT_IMPLEMENTED }
+    let n = count.to_u64()
+    if n > MAX_OWNED_BYTES / 4u64 { return GP_OUT_OF_MEMORY }
+    if !guest_buf_elems(stops_va, n, 4u64, false) { return GP_INVALID_PARAMETER }
+    let tabs: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        tabs.push(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(stops_va + i * 4u64)))
+    }
+    set_string_format_tabs_internal(mut st, h, first, move tabs)
+}
+
+pub fn gdip_get_string_format_tab_stops(
+    st: GdiplusBState,
+    h: u64,
+    count: i32,
+    first_va: u64,
+    stops_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let f = lookup_format(st, h) catch { GpErr { code } => return code }
+    if !guest_buf_ok(first_va, 4u64, true) { return GP_INVALID_PARAMETER }
+    if count < 0i32 || stops_va == 0u64 { return GP_INVALID_PARAMETER }
+    let n = count.to_u64()
+    if n > f.ext.tabs.len() || !guest_buf_elems(stops_va, n, 4u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(stops_va + i * 4u64, std.f32.to_bits(f.ext.tabs[i]))
+    }
+    let _ = wr_f32(first_va, f.ext.first_tab)
+    GP_OK
+}
+
+// ---------------------------------------------------------------------------
+// Text preprocessing, layout, and host-backed shaping
+// ---------------------------------------------------------------------------
+
+priv struct PreprocessedText {
+    units: Vec<u16>
+    source: Vec<u64>
+    hotkeys: Vec<u64>
+}
+
+priv fn preprocess_text(mut units: Vec<u16>, fmt: FullStringFormat) -> PreprocessedText needs { GdiplusBHost } {
+    if fmt.ext.digit_substitution == 2i32 || fmt.ext.digit_substitution == 3i32 {
+        let has_digit = for i in 0u64..units.len() {
+            if units[i] >= 48u16 && units[i] <= 57u16 { break true }
+        } else {
+            false
+        }
+        if has_digit {
+            if GdiplusBHost.get_locale_native_digits(fmt.ext.digit_language.to_u32()) is .Some(digits) {
+                if digits.len() >= 10u64 {
+                    for u in mut units {
+                        if u >= 48u16 && u <= 57u16 {
+                            u = digits[(u - 48u16).to_u64()]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out_u: Vec<u16> = Vec.with_capacity(units.len())
+    let source: Vec<u64> = Vec.with_capacity(units.len())
+    let hotkeys: Vec<u64> = []
+    let prefix = false
+    for i in 0u64..units.len() {
+        let u = units[i]
+        if fmt.ext.hotkey != 0i32 && !prefix && u == 38u16 {
+            prefix = true
+            continue
+        }
+        if prefix && fmt.ext.hotkey == 1i32 && u != 38u16 {
+            hotkeys.push(source.len())
+        }
+        prefix = false
+        out_u.push(u)
+        source.push(i)
+    }
+    PreprocessedText { units: move out_u, source: move source, hotkeys: move hotkeys }
+}
+
+priv fn is_para_break(u: u16) -> bool {
+    u == 10u16 || u == 13u16 || u == 0x2028u16 || u == 0x2029u16
+}
+
+priv fn is_ws_u16(u: u16) -> bool {
+    u == 0x20u16 || u == 9u16
+}
+
+priv fn trim_end_u16(units: [u16], start: u64, end_in: u64) -> u64 {
+    let e = end_in
+    while e > start && is_ws_u16(units[e - 1u64]) {
+        e -= 1u64
+    }
+    e
+}
+
+priv fn align_coord(origin: f32, extent: f32, used: f32, alignment: i32) -> f32 {
+    match alignment {
+        1i32 => origin + (extent - used) * 0.5f32
+        2i32 => origin + extent - used
+        _ => origin
+    }
+}
+
+pub fn baseline_matrix(x: f32, y: f32, vertical: bool) -> [f32; 6] {
+    if vertical {
+        [0.0f32, 1.0f32, 1.0f32, 0.0f32, x, y]
+    } else {
+        [1.0f32, 0.0f32, 0.0f32, -1.0f32, x, y]
+    }
+}
+
+@derive(Copy, Default)
+priv struct BoundsBox {
+    has: bool = false
+    xmin: f32 = 0.0f32
+    ymin: f32 = 0.0f32
+    xmax: f32 = 0.0f32
+    ymax: f32 = 0.0f32
+}
+
+priv fn bounds_include(mut b: BoundsBox, m: [f32; 6], rx: f64, ry: f64, rw: f64, rh: f64) fails { GpErr } {
+    let xs: [f64; 2] = [rx, rx + rw]
+    let ys: [f64; 2] = [ry, ry + rh]
+    for ix in 0u64..2u64 {
+        for iy in 0u64..2u64 {
+            let p = matrix_transform_pt(m, xs[ix].to_f32(), ys[iy].to_f32())
+            if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) { fail gp_fail(GP_INVALID_PARAMETER) }
+            if !b.has {
+                b.has = true
+                b.xmin = p.x
+                b.ymin = p.y
+                b.xmax = p.x
+                b.ymax = p.y
+            } else {
+                if p.x < b.xmin { b.xmin = p.x }
+                if p.y < b.ymin { b.ymin = p.y }
+                if p.x > b.xmax { b.xmax = p.x }
+                if p.y > b.ymax { b.ymax = p.y }
+            }
+        }
+    }
+}
+
+priv fn bounds_to_rect(b: BoundsBox) -> GpRectF fails { GpErr } {
+    if !b.has { return GpRectF.default() }
+    let w = b.xmax - b.xmin
+    let h = b.ymax - b.ymin
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) { fail gp_fail(GP_INVALID_PARAMETER) }
+    GpRectF { x: b.xmin, y: b.ymin, width: w, height: h }
+}
+
+@derive(Copy, Default)
+priv struct LineSpan {
+    start: u64 = 0u64
+    end: u64 = 0u64
+    native_start: u64 = 0u64
+}
+
+priv struct LaidOutLine {
+    handle: u64
+    spans: [LineSpan; 2]
+    advance: f32
+    origin: f32
+    cell: GpRectF
+    transform: [f32; 6]
+}
+
+priv fn fit_end_u64(ts: u64, start: u64, end: u64, width: f32, words: bool) -> u64 needs { GdiplusBHost } {
+    if start >= end || width <= 0.0f32 { return start }
+    if std.f32.is_infinite(width) { return end }
+    let fit = GdiplusBHost.text_suggest_break(ts, start, width.to_f64() + 0.005f64, words)
+    let avail = end - start
+    start + (if fit < avail { fit } else { avail })
+}
+
+priv fn shape_ellipsis_candidate(
+    font: ResolvedLayoutFont,
+    fmt: FullStringFormat,
+    units: [u16],
+    start: u64,
+    prefix: u64,
+    suffix: u64,
+    end: u64,
+    rtl: bool,
+) -> (HostShapedLine, [LineSpan; 2]) needs { GdiplusBHost } fails { GpErr } {
+    let total = (prefix - start) + 1u64 + (end - suffix)
+    if total > MAX_UNITS { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let buf: Vec<u16> = Vec.with_capacity(total)
+    for i in start..prefix { buf.push(units[i]) }
+    buf.push(0x2026u16)
+    for i in suffix..end { buf.push(units[i]) }
+    let sub_ts = GdiplusBHost.text_shape_paragraph(
+        font.host_face_id, font.em_size, font.style, buf,
+        fmt.flags, fmt.language, fmt.ext.first_tab, fmt.ext.tabs,
+    )?
+    let shaped = GdiplusBHost.text_create_line(sub_ts, 0u64, buf.len(), rtl) catch {
+        e => { GdiplusBHost.text_release_typesetter(sub_ts); fail e }
+    }
+    GdiplusBHost.text_release_typesetter(sub_ts)
+    let spans: [LineSpan; 2] = [
+        LineSpan { start, end: prefix, native_start: 0u64 }
+        LineSpan { start: suffix, end, native_start: prefix - start + 1u64 }
+    ]
+    (shaped, spans)
+}
+
+priv fn shape_ellipsis_line(
+    font: ResolvedLayoutFont,
+    fmt: FullStringFormat,
+    ts: u64,
+    units: [u16],
+    start: u64,
+    end_in: u64,
+    width: f32,
+    rtl: bool,
+) -> (HostShapedLine, [LineSpan; 2]) needs { GdiplusBHost } fails { GpErr } {
+    let end = if (fmt.flags & SF_TRAILING_SPACES) == 0i32 { trim_end_u16(units, start, end_in) } else { end_in }
+    let suffix = end
+    let (base, base_spans) = shape_ellipsis_candidate(font, fmt, units, start, start, end, end, rtl)?
+    if fmt.ext.trimming == 5i32 && base.advance <= width + 0.005f32 {
+        let tail = start
+        let ri = end
+        while ri > start {
+            ri -= 1u64
+            if units[ri] == 47u16 || units[ri] == 92u16 { tail = ri; break }
+        }
+        let lo = tail
+        let mid = if tail > start { tail } else { lo + (suffix - lo) / 2u64 }
+        while lo < suffix {
+            let (cs, ce) = GdiplusBHost.text_cluster_range(ts, mid)
+            let at = if cs > lo { cs } else { lo }
+            let after = if ce < suffix { ce } else { suffix }
+            let step_after = if after > at { after } else { at + 1u64 }
+            let (cand, cspans) = shape_ellipsis_candidate(font, fmt, units, start, start, at, end, rtl) catch {
+                e => { if base.handle != 0u64 { GdiplusBHost.text_release_line(base.handle) }; fail e }
+            }
+            if cand.advance <= width + 0.005f32 {
+                if base.handle != 0u64 { GdiplusBHost.text_release_line(base.handle) }
+                suffix = at
+                base = cand
+                base_spans = cspans
+            } else {
+                if cand.handle != 0u64 { GdiplusBHost.text_release_line(cand.handle) }
+                lo = step_after
+            }
+            mid = lo + (suffix - lo) / 2u64
+        }
+    }
+    let available = width - base.advance
+    let previous = suffix + 1u64
+    for _ in 0u64..4u64 {
+        let p0 = fit_end_u64(ts, start, suffix, available, fmt.ext.trimming == 4i32)
+        let prefix = trim_end_u16(units, start, p0)
+        if prefix == start || prefix >= previous { break }
+        let (cand, cspans) = shape_ellipsis_candidate(font, fmt, units, start, prefix, suffix, end, rtl) catch {
+            e => { if base.handle != 0u64 { GdiplusBHost.text_release_line(base.handle) }; fail e }
+        }
+        if cand.advance <= width + 0.005f32 {
+            if base.handle != 0u64 { GdiplusBHost.text_release_line(base.handle) }
+            return (cand, cspans)
+        }
+        if cand.handle != 0u64 { GdiplusBHost.text_release_line(cand.handle) }
+        available -= cand.advance - width + 0.005f32
+        previous = prefix
+    }
+    (base, base_spans)
+}
+
+priv fn build_layout_lines(
+    font: ResolvedLayoutFont,
+    fmt: FullStringFormat,
+    rect: GpRectF,
+    for_path: bool,
+    units: [u16],
+) -> (Vec<LaidOutLine>, u64) needs { GdiplusBHost } fails { GpErr } {
+    let vertical = (fmt.flags & SF_VERTICAL) != 0i32
+    let margin = if for_path || fmt.typographic { 0.0f32 } else { font.em_size / 6.0f32 }
+    let block_margin = if for_path || fmt.typographic { 0.0f32 } else { font.em_size / 8.0f32 }
+    let length = if vertical { rect.height } else { rect.width }
+    let depth = if vertical { rect.width } else { rect.height }
+    let max_adv = if length > 0.0f32 { length - 2.0f32 * margin } else { std.f32.INFINITY }
+    let max_dep = if depth > 0.0f32 { depth } else { std.f32.INFINITY }
+    let size = font.line_height
+    if !std.f32.is_finite(size) || size <= 0.0f32 || !std.f32.is_finite(margin) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    if units.is_empty() || max_adv <= 0.0f32 { return ([], 0u64) }
+    let ts = GdiplusBHost.text_shape_paragraph(
+        font.host_face_id, font.em_size, font.style, units,
+        fmt.flags, fmt.language, fmt.ext.first_tab, fmt.ext.tabs,
+    )?
+    let lines: Vec<LaidOutLine> = []
+    let no_wrap = (fmt.flags & SF_NO_WRAP) != 0i32
+    let line_limit = (fmt.flags & SF_LINE_LIMIT) != 0i32
+    let rtl = (fmt.flags & SF_RTL) != 0i32
+    let used = 0.0f32
+    let widest = 0.0f32
+    let start = 0u64
+    let stop_all = false
+    while start < units.len() && !stop_all {
+        let end = start
+        while end < units.len() && !is_para_break(units[end]) {
+            end += 1u64
+        }
+        let after = if end == units.len() {
+            end
+        } else if units[end] == 13u16 && end + 1u64 < units.len() && units[end + 1u64] == 10u16 {
+            end + 2u64
+        } else {
+            end + 1u64
+        }
+        let done_para = false
+        while !done_para {
+            let remaining = max_dep - used
+            if remaining <= 0.0f32 || (line_limit && remaining + 0.005f32 < size) {
+                stop_all = true
+                break
+            }
+            let line_size = if (fmt.flags & SF_NO_CLIP) != 0i32 || size < remaining { size } else { remaining }
+            let words = !no_wrap || fmt.ext.trimming == 2i32 || fmt.ext.trimming == 4i32
+            let next = if start >= end || max_adv <= 0.0f32 {
+                start
+            } else if std.f32.is_infinite(max_adv) {
+                end
+            } else {
+                let fit = GdiplusBHost.text_suggest_break(ts, start, max_adv.to_f64() + 0.005f64, words)
+                let avail = end - start
+                start + (if fit < avail { fit } else { avail })
+            }
+            if next == start && end > start {
+                stop_all = true
+                break
+            }
+            if (fmt.flags & SF_TRAILING_SPACES) == 0i32 {
+                while next < end && is_ws_u16(units[next]) {
+                    next += 1u64
+                }
+            }
+            let visible = if (fmt.flags & SF_TRAILING_SPACES) == 0i32 {
+                trim_end_u16(units, start, next)
+            } else {
+                next
+            }
+            let overflow = next < end
+            let last_line = no_wrap || remaining <= size || (line_limit && remaining + 0.005f32 < 2.0f32 * size)
+            let use_ellipsis = fmt.ext.trimming >= 3i32 && fmt.ext.trimming <= 5i32
+                && last_line
+                && (overflow || (after < units.len() && remaining <= size))
+            let (shaped, spans) = if use_ellipsis {
+                shape_ellipsis_line(font, fmt, ts, units, start, end, max_adv, rtl) catch {
+                    e => { release_layout(lines, ts); fail e }
+                }
+            } else if visible > start {
+                let sl = GdiplusBHost.text_create_line(ts, start, visible, rtl) catch {
+                    e => { release_layout(lines, ts); fail e }
+                }
+                let sp: [LineSpan; 2] = [LineSpan { start, end: visible, native_start: start }, LineSpan.default()]
+                (sl, sp)
+            } else {
+                let sl = HostShapedLine { handle: 0u64, start, end: visible, advance: 0.0f32, origin: 0.0f32, image_bounds: GpRectF.default() }
+                let sp: [LineSpan; 2] = [LineSpan.default(), LineSpan.default()]
+                (sl, sp)
+            }
+            if shaped.advance > max_adv + 0.005f32 {
+                if shaped.handle != 0u64 { GdiplusBHost.text_release_line(shaped.handle) }
+                stop_all = true
+                break
+            }
+            if shaped.advance > widest { widest = shaped.advance }
+            used += line_size
+            lines.push(LaidOutLine {
+                handle: shaped.handle
+                spans
+                advance: shaped.advance
+                origin: shaped.origin
+                cell: GpRectF.default()
+                transform: MATRIX_IDENTITY
+            })
+            if use_ellipsis || (overflow && no_wrap) {
+                stop_all = true
+                break
+            }
+            if !overflow {
+                start = after
+                done_para = true
+            } else {
+                start = next
+            }
+        }
+    }
+    if lines.is_empty() { return (move lines, ts) }
+    let align = if rtl && fmt.align >= 0i32 && fmt.align <= 2i32 { 2i32 - fmt.align } else { fmt.align }
+    let padding = if (fmt.flags & SF_NO_CLIP) != 0i32 {
+        block_margin
+    } else {
+        let rem = if max_dep - used > 0.0f32 { max_dep - used } else { 0.0f32 }
+        if block_margin < rem { block_margin } else { rem }
+    }
+    let bx = align_coord(rect.x, rect.width, if vertical { used + padding } else { widest + 2.0f32 * margin }, if vertical { fmt.line_align } else { align })
+    let sm = GdiplusBHost.font_scaled_metrics(font.host_face_id, font.em_size, font.style) catch {
+        e => { release_layout(lines, ts); fail e }
+    }
+    for i in 0u64..lines.len() {
+        let offset = size * i.to_f32()
+        let rem = if used - offset > 0.0f32 { used - offset } else { 0.0f32 }
+        let d = if size < rem { size } else { rem }
+        let adv = lines[i].advance
+        if vertical {
+            let x = bx + padding + offset
+            let y = align_coord(rect.y, rect.height, adv + 2.0f32 * margin, align) + margin
+            lines[i].cell = GpRectF { x, y, width: d, height: adv }
+            lines[i].transform = baseline_matrix(x + size - sm.ascent, y + lines[i].origin, true)
+        } else {
+            let x = align_coord(rect.x, rect.width, adv + 2.0f32 * margin, align) + margin
+            let y = align_coord(rect.y, rect.height, used, fmt.line_align) + offset
+            lines[i].cell = GpRectF { x, y, width: adv, height: d }
+            lines[i].transform = baseline_matrix(x + lines[i].origin, y + sm.ascent, false)
+        }
+    }
+    (move lines, ts)
+}
+
+priv fn release_layout(lines: [LaidOutLine], ts: u64) needs { GdiplusBHost } {
+    for i in 0u64..lines.len() {
+        if lines[i].handle != 0u64 { GdiplusBHost.text_release_line(lines[i].handle) }
+    }
+    if ts != 0u64 { GdiplusBHost.text_release_typesetter(ts) }
+}
+
+priv fn collect_line_range_intervals(ln: LaidOutLine, start: u64, end: u64, vertical: bool, mut pieces: Vec<GpRectF>) needs { GdiplusBHost } {
+    if ln.handle == 0u64 || start >= end { return }
+    for si in 0u64..2u64 {
+        let sp = ln.spans[si]
+        if sp.end <= sp.start || sp.end <= start || sp.start >= end { continue }
+        let lo = (if start > sp.start { start } else { sp.start }) - sp.start + sp.native_start
+        let hi = (if end < sp.end { end } else { sp.end }) - sp.start + sp.native_start
+        let ivs = GdiplusBHost.text_line_intervals(ln.handle, lo, hi)
+        for ii in 0u64..ivs.len() {
+            let r = ln.cell
+            if vertical {
+                r.y += ivs[ii].offset
+                r.height = ivs[ii].width
+            } else {
+                r.x += ivs[ii].offset
+                r.width = ivs[ii].width
+            }
+            pieces.push(r)
+        }
+    }
+}
+
+priv fn push_deco_segment(mut out: Vec<GpRectF>, ln: LaidOutLine, vertical: bool, thickness: f32, offset: f32, length: f32, rise: f32) {
+    if length <= 0.0f32 || thickness <= 0.0f32 { return }
+    let pt = matrix_transform_pt(ln.transform, offset - ln.origin, rise)
+    let half = thickness * 0.5f32
+    if vertical {
+        out.push(GpRectF { x: pt.x - half, y: pt.y, width: thickness, height: length })
+    } else {
+        out.push(GpRectF { x: pt.x, y: pt.y - half, width: length, height: thickness })
+    }
+}
+
+priv fn layout_decorations(
+    lines: [LaidOutLine],
+    ts: u64,
+    hotkeys: [u64],
+    font: ResolvedLayoutFont,
+    vertical: bool,
+) -> Vec<GpRectF> needs { GdiplusBHost } fails { GpErr } {
+    if (font.style & 12i32) == 0i32 && hotkeys.is_empty() { return [] }
+    if lines.is_empty() { return [] }
+    let sm = GdiplusBHost.font_scaled_metrics(font.host_face_id, font.em_size, font.style)?
+    let thickness = sm.underline_thickness
+    let underline = sm.underline_pos
+    let strike = sm.x_height * 0.5f32
+    let rects: Vec<GpRectF> = []
+    for li in 0u64..lines.len() {
+        let ln = lines[li]
+        if (font.style & FONT_STYLE_STRIKEOUT) != 0i32 {
+            push_deco_segment(mut rects, ln, vertical, thickness, 0.0f32, ln.advance, strike)
+        }
+        if (font.style & FONT_STYLE_UNDERLINE) != 0i32 {
+            push_deco_segment(mut rects, ln, vertical, thickness, 0.0f32, ln.advance, underline)
+        } else if ln.handle != 0u64 && ts != 0u64 && !hotkeys.is_empty() {
+            for si in 0u64..2u64 {
+                let sp = ln.spans[si]
+                if sp.end <= sp.start { continue }
+                let first = partition_u64(hotkeys, sp.start)
+                let last = partition_u64(hotkeys, sp.end)
+                let ki = first
+                while ki < last {
+                    let (rs, re0) = GdiplusBHost.text_cluster_range(ts, hotkeys[ki])
+                    let re = re0
+                    ki += 1u64
+                    while ki < last && hotkeys[ki] <= re {
+                        if hotkeys[ki] == re {
+                            let (_, next_e) = GdiplusBHost.text_cluster_range(ts, re)
+                            re = if next_e > re { next_e } else { re + 1u64 }
+                        }
+                        ki += 1u64
+                    }
+                    let lo = (if rs > sp.start { rs } else { sp.start }) - sp.start + sp.native_start
+                    let hi = (if re < sp.end { re } else { sp.end }) - sp.start + sp.native_start
+                    if hi > lo {
+                        let ivs = GdiplusBHost.text_line_intervals(ln.handle, lo, hi)
+                        for ii in 0u64..ivs.len() {
+                            push_deco_segment(mut rects, ln, vertical, thickness, ivs[ii].offset, ivs[ii].width, underline)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move rects
+}
+
+priv fn partition_u64(xs: [u64], target: u64) -> u64 {
+    let lo = 0u64
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if xs[mid] < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn gdip_measure_character_ranges(
+    st: GdiplusBState,
+    graphics: u64,
+    string_va: u64,
+    length: i32,
+    font_h: u64,
+    rect_va: u64,
+    format_h: u64,
+    region_count: i32,
+    regions_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    let g = fetch_graphics_unlocked(graphics) catch { GpErr { code } => return code }
+    let fmt = lookup_format(st, format_h) catch { GpErr { code } => return code }
+    let rect = rd_rectf(rect_va) catch { GpErr { code } => return code }
+    if !rectf_finite(rect) { return GP_INVALID_PARAMETER }
+    let font = resolve_layout_font(st, font_h, g) catch { GpErr { code } => return code }
+    let nr = fmt.ext.ranges.len()
+    if region_count < nr.to_i32() || regions_va == 0u64 || string_va == 0u64 || length < -1i32 {
+        return GP_INVALID_PARAMETER
+    }
+    if rect.width < 0.0f32 || nr == 0u64 { return GP_OK }
+    if !guest_buf_elems(regions_va, nr, 8u64, false) { return GP_INVALID_PARAMETER }
+    let dest: Vec<u64> = Vec.with_capacity(nr)
+    for i in 0u64..nr {
+        let rh = port_guest_mem.GuestMemSys.rd_u64(regions_va + i * 8u64)
+        if !GdiplusBHost.region_is_valid(rh) { return GP_INVALID_PARAMETER }
+        dest.push(rh)
+    }
+    if (rect.height <= 0.0f32 || rect.width == 0.0f32) && (fmt.flags & SF_NO_CLIP) == 0i32 {
+        for i in 0u64..nr {
+            let rc = GdiplusBHost.region_set_empty(dest[i])
+            if rc != GP_OK { return rc }
+        }
+        return GP_OK
+    }
+    let raw_units = rd_wstr_len(string_va, length, MAX_UNITS) catch { GpErr { code } => return code }
+    let text = preprocess_text(mut raw_units, fmt)
+    let (lines, ts) = build_layout_lines(font, fmt, rect, false, text.units) catch {
+        GpErr { code } => return code
+    }
+    // Group identical output region handles so duplicate slots merge into one union.
+    let order: Vec<u64> = Vec.with_capacity(nr)
+    for i in 0u64..nr {
+        order.push(i)
+    }
+    for i in 1u64..nr {
+        let cur = order[i]
+        let ch = dest[cur]
+        let j = i
+        while j > 0u64 && dest[order[j - 1u64]] > ch {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = cur
+    }
+    let gi = 0u64
+    let final_rc = GP_OK
+    while gi < nr && final_rc == GP_OK {
+        let rh = dest[order[gi]]
+        let gj = gi + 1u64
+        while gj < nr && dest[order[gj]] == rh {
+            gj += 1u64
+        }
+        let pieces: Vec<GpRectF> = []
+        let vertical = (fmt.flags & SF_VERTICAL) != 0i32
+        for k in gi..gj {
+            let cr = fmt.ext.ranges[order[k]]
+            let s0 = if cr.first > 0i32 { cr.first.to_u64() } else { 0u64 }
+            let sum_e = sat_add_i32(cr.first, cr.length)
+            let e0 = if sum_e > 0i32 { sum_e.to_u64() } else { 0u64 }
+            let start = partition_u64(text.source, s0)
+            let end = partition_u64(text.source, e0)
+            if start >= end { continue }
+            for li in 0u64..lines.len() {
+                collect_line_range_intervals(lines[li], start, end, vertical, mut pieces)
+            }
+        }
+        final_rc = GdiplusBHost.region_replace_ranges(rh, pieces)
+        gi = gj
+    }
+    release_layout(lines, ts)
+    final_rc
+}
+
+pub fn text_break_glyph(st: GdiplusBState, g: GraphicsSnapshot, font_h: u64) -> u16 needs { GdiplusBHost } fails { GpErr } {
+    let font = resolve_layout_font(st, font_h, g)?
+    GdiplusBHost.text_break_glyph(font.host_face_id, font.em_size, font.style)?
+}
+
+pub fn text_realized_positions(
+    st: GdiplusBState,
+    g: GraphicsSnapshot,
+    font_h: u64,
+    units: [u16],
+    flags: i32,
+) -> Vec<GpPointF> needs { GdiplusBHost } fails { GpErr } {
+    if units.len() > MAX_UNITS { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let font = resolve_layout_font(st, font_h, g)?
+    let out: Vec<GpPointF> = Vec.with_capacity(units.len() + 1u64)
+    out.push(GpPointF.default())
+    if units.is_empty() { return move out }
+    let advs = GdiplusBHost.text_driver_advances(font.host_face_id, font.em_size, font.style, units, (flags & DS_CMAP_LOOKUP) != 0i32)?
+    let dist = 0.0f64
+    for i in 0u64..advs.len() {
+        dist += advs[i].advance
+        let off = dist.to_f32()
+        if !std.f32.is_finite(off) { fail gp_fail(GP_INVALID_PARAMETER) }
+        if (flags & DS_VERTICAL) != 0i32 {
+            out.push(GpPointF { x: 0.0f32, y: off })
+        } else {
+            out.push(GpPointF { x: off, y: 0.0f32 })
+        }
+    }
+    move out
+}
+
+pub fn text_driver_outlines(
+    st: GdiplusBState,
+    g: GraphicsSnapshot,
+    font_h: u64,
+    units: [u16],
+    positions: [GpPointF],
+    flags: i32,
+    matrix: [f32; 6],
+) -> PathData needs { GdiplusBHost } fails { GpErr } {
+    if units.len() > MAX_UNITS { fail gp_fail(GP_OUT_OF_MEMORY) }
+    if positions.len() < units.len() || positions.len() > units.len() + 1u64 || !matrix_is_finite(matrix) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    for i in 0u64..positions.len() {
+        if !std.f32.is_finite(positions[i].x) || !std.f32.is_finite(positions[i].y) {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+    }
+    let font = resolve_layout_font(st, font_h, g)?
+    let advs = if units.is_empty() {
+        []
+    } else {
+        GdiplusBHost.text_driver_advances(font.host_face_id, font.em_size, font.style, units, (flags & DS_CMAP_LOOKUP) != 0i32)?
+    }
+    let path = path_data_new(1u32)
+    for i in 0u64..units.len() {
+        let glyph = if i < advs.len() { advs[i].glyph } else { units[i] }
+        let placement = baseline_matrix(positions[i].x, positions[i].y, (flags & DS_VERTICAL) != 0i32)
+        let sub = GdiplusBHost.text_glyph_outline(font.host_face_id, font.em_size, font.style, glyph, matrix_multiply(placement, matrix))?
+        for j in 0u64..sub.entries.len() {
+            path_data_push(mut path, sub.entries[j].point, sub.entries[j].kind)?
+        }
+    }
+    move path
+}
+
+priv struct DriverRunData {
+    glyphs: Vec<u16>
+    px: Vec<f64>
+    py: Vec<f64>
+    transform: [f32; 6]
+    driver_matrix: [f32; 6]
+    bounds: GpRectF
+}
+
+priv fn build_driver_run(
+    font: ResolvedLayoutFont,
+    units: [u16],
+    anchors: [GpPointF],
+    flags: i32,
+    matrix: [f32; 6],
+) -> DriverRunData needs { GdiplusBHost } fails { GpErr } {
+    if !matrix_is_finite(matrix) { fail gp_fail(GP_INVALID_PARAMETER) }
+    let n = units.len()
+    if n == 0u64 {
+        return DriverRunData { glyphs: [], px: [], py: [], transform: MATRIX_IDENTITY, driver_matrix: matrix, bounds: GpRectF.default() }
+    }
+    let realized = (flags & DS_REALIZED_ADVANCE) != 0i32
+    let need = if realized { 1u64 } else { n }
+    if anchors.len() < need { fail gp_fail(GP_INVALID_PARAMETER) }
+    let advs = GdiplusBHost.text_driver_advances(font.host_face_id, font.em_size, font.style, units, (flags & DS_CMAP_LOOKUP) != 0i32)?
+    if advs.len() < n { fail gp_fail(GP_GENERIC_ERROR) }
+    let sm = GdiplusBHost.font_scaled_metrics(font.host_face_id, font.em_size, font.style)?
+    let xf = matrix_multiply(baseline_matrix(0.0f32, 0.0f32, (flags & DS_VERTICAL) != 0i32), matrix)
+    xf[4u64] = anchors[0u64].x
+    xf[5u64] = anchors[0u64].y
+    let .Some(inv) = matrix_invert(xf) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let glyphs: Vec<u16> = Vec.with_capacity(n)
+    let px: Vec<f64> = Vec.with_capacity(n)
+    let py: Vec<f64> = Vec.with_capacity(n)
+    let box_b = BoundsBox.default()
+    let x = 0.0f64
+    let ascent = sm.ascent.to_f64()
+    let descent = sm.descent.to_f64()
+    for i in 0u64..n {
+        glyphs.push(advs[i].glyph)
+        let y = if realized {
+            0.0f64
+        } else {
+            let p = matrix_transform_pt(inv, anchors[i].x, anchors[i].y)
+            x = p.x.to_f64()
+            p.y.to_f64()
+        }
+        px.push(x)
+        py.push(y)
+        let w = advs[i].advance
+        bounds_include(mut box_b, xf, x, y - descent, w, ascent + descent)?
+        x += w
+    }
+    let bounds = bounds_to_rect(box_b)?
+    DriverRunData { glyphs: move glyphs, px: move px, py: move py, transform: xf, driver_matrix: matrix, bounds }
+}
+
+pub fn measure_driver_string_internal(
+    st: GdiplusBState,
+    graphics: u64,
+    units: [u16],
+    font_h: u64,
+    anchors: [GpPointF],
+    flags: i32,
+    matrix: [f32; 6],
+) -> GpRectF needs { GdiplusBHost } fails { GpErr } {
+    let g = fetch_graphics_unlocked(graphics)?
+    let font = resolve_layout_font(st, font_h, g)?
+    let run = build_driver_run(font, units, anchors, flags, matrix)?
+    run.bounds
+}
+
+pub fn draw_driver_string_internal(
+    st: GdiplusBState,
+    graphics: u64,
+    units: [u16],
+    font_h: u64,
+    brush_h: u64,
+    anchors: [GpPointF],
+    flags: i32,
+    matrix: [f32; 6],
+) -> u32 needs { GdiplusBHost } {
+    let g = fetch_graphics_unlocked(graphics) catch { GpErr { code } => return code }
+    if !GdiplusBHost.brush_is_live(brush_h) { return GP_INVALID_PARAMETER }
+    let font = resolve_layout_font(st, font_h, g) catch { GpErr { code } => return code }
+    let run = build_driver_run(font, units, anchors, flags, matrix) catch { GpErr { code } => return code }
+    if run.glyphs.is_empty() { return GP_OK }
+    GdiplusBHost.text_draw_driver(
+        graphics, brush_h, font_h, font.host_face_id, font.em_size, font.style,
+        units, run.glyphs, run.px, run.py, run.transform, run.driver_matrix, flags, run.bounds,
+    )
+}
+
+priv fn rd_driver_anchors(positions_va: u64, count: u64) -> Vec<GpPointF> needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if count == 0u64 { return [] }
+    if count > MAX_OWNED_BYTES / 8u64 { fail gp_fail(GP_OUT_OF_MEMORY) }
+    if positions_va == 0u64 || !guest_buf_elems(positions_va, count, 8u64, false) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let out: Vec<GpPointF> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let p = positions_va + i * 8u64
+        out.push(GpPointF {
+            x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(p))
+            y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(p + 4u64))
+        })
+    }
+    move out
+}
+
+pub fn gdip_measure_driver_string(
+    st: GdiplusBState,
+    graphics: u64,
+    text_va: u64,
+    length: i32,
+    font_h: u64,
+    positions_va: u64,
+    flags: i32,
+    matrix_h: u64,
+    bounds_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(bounds_va, 16u64, true) || positions_va == 0u64 { return GP_INVALID_PARAMETER }
+    let matrix = if matrix_h == 0u64 {
+        MATRIX_IDENTITY
+    } else {
+        let .Some(m) = GdiplusBHost.matrix_get(matrix_h) else { return GP_INVALID_PARAMETER }
+        m
+    }
+    let units = rd_wstr_len(text_va, length, MAX_UNITS) catch { GpErr { code } => return code }
+    let need = if units.is_empty() { 0u64 } else if (flags & DS_REALIZED_ADVANCE) != 0i32 { 1u64 } else { units.len() }
+    let anchors = rd_driver_anchors(positions_va, need) catch { GpErr { code } => return code }
+    let bounds = measure_driver_string_internal(st, graphics, units, font_h, anchors, flags, matrix) catch {
+        GpErr { code } => return code
+    }
+    wr_rectf(bounds_va, bounds) catch { GpErr { code } => return code }
+    GP_OK
+}
+
+pub fn gdip_draw_driver_string(
+    st: GdiplusBState,
+    graphics: u64,
+    text_va: u64,
+    length: i32,
+    font_h: u64,
+    brush_h: u64,
+    positions_va: u64,
+    flags: i32,
+    matrix_h: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if positions_va == 0u64 { return GP_INVALID_PARAMETER }
+    let matrix = if matrix_h == 0u64 {
+        MATRIX_IDENTITY
+    } else {
+        let .Some(m) = GdiplusBHost.matrix_get(matrix_h) else { return GP_INVALID_PARAMETER }
+        m
+    }
+    let units = rd_wstr_len(text_va, length, MAX_UNITS) catch { GpErr { code } => return code }
+    let need = if units.is_empty() { 0u64 } else if (flags & DS_REALIZED_ADVANCE) != 0i32 { 1u64 } else { units.len() }
+    let anchors = rd_driver_anchors(positions_va, need) catch { GpErr { code } => return code }
+    draw_driver_string_internal(st, graphics, units, font_h, brush_h, anchors, flags, matrix)
+}
+
+pub fn gdip_add_path_string(
+    st: GdiplusBState,
+    path: u64,
+    string_va: u64,
+    length: i32,
+    family: u64,
+    style: i32,
+    em_size: f32,
+    rect_va: u64,
+    format_h: u64,
+    is_int: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    match try GdiplusBHost.path_point_count(path) {
+        .Err(GpErr { code }) => return code
+        .Ok(_) => ()
+    }
+    let rect = if is_int {
+        rect_to_f(rd_rect(rect_va) catch { GpErr { code } => return code })
+    } else {
+        rd_rectf(rect_va) catch { GpErr { code } => return code }
+    }
+    if !rectf_finite(rect) { return GP_INVALID_PARAMETER }
+    let fmt = optional_format(st, format_h) catch { GpErr { code } => return code }
+    let font = resolve_layout_family(st, family, style, em_size) catch { GpErr { code } => return code }
+    let raw_units = rd_wstr_len(string_va, length, MAX_UNITS) catch { GpErr { code } => return code }
+    if rect.width < 0.0f32 { return GP_OK }
+    let text = preprocess_text(mut raw_units, fmt)
+    let (lines, ts) = build_layout_lines(font, fmt, rect, true, text.units) catch {
+        GpErr { code } => return code
+    }
+    let contours = path_data_new(0u32)
+    let rc = GP_OK
+    for i in 0u64..lines.len() {
+        if lines[i].handle == 0u64 { continue }
+        match try GdiplusBHost.text_line_outlines(lines[i].handle, lines[i].transform) {
+            .Ok(sub) => {
+                for j in 0u64..sub.entries.len() {
+                    match try path_data_push(mut contours, sub.entries[j].point, sub.entries[j].kind) {
+                        .Ok(()) => ()
+                        .Err(GpErr { code }) => { rc = code; break }
+                    }
+                }
+            }
+            .Err(GpErr { code }) => { rc = code }
+        }
+        if rc != GP_OK { break }
+    }
+    if rc == GP_OK {
+        let decos = layout_decorations(lines, ts, text.hotkeys, font, (fmt.flags & SF_VERTICAL) != 0i32) catch {
+            GpErr { code } => { release_layout(lines, ts); return code }
+        }
+        for di in 0u64..decos.len() {
+            match try path_data_add_rect(mut contours, decos[di]) {
+                .Ok(()) => ()
+                .Err(GpErr { code }) => { rc = code; break }
+            }
+        }
+    }
+    release_layout(lines, ts)
+    if rc != GP_OK { return rc }
+    GdiplusBHost.path_append(path, contours)
+}

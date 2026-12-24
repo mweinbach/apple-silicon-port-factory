@@ -1,0 +1,660 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Decoupled host hook service (`GdiplusBHost`) and DTOs for `win32_gdiplus_b`.
+// Connects `win32_gdiplus_b` (slot 0x31) to `win32_gdiplus`, `win32_gdiplus_core`,
+// `win32_gdiplus_c`, GDI32, NLS/codepage, VFS/mscms, platform font/ICC/shaping,
+// and guest callback execution without cross-package cycles or global locks.
+// Defaults to `GdiplusBHost.Unavailable` (strictly fail-closed).
+
+namespace win32_gdiplus_b
+
+/// Target backing kind of a `GpGraphics` object.
+@derive(Copy, Eq, Show)
+pub enum GraphicsTargetKind {
+    Image
+    Hdc
+    Recording
+}
+
+/// Snapshot of the base `GpGraphics` state owned by `win32_gdiplus`.
+pub struct GraphicsSnapshot {
+    pub target_kind: GraphicsTargetKind
+    pub target_handle: u64
+    pub dc_locked: bool
+    pub world_transform: [f32; 6]
+    pub smoothing_mode: i32
+    pub interpolation_mode: i32
+    pub compositing_mode: u32
+    pub pixel_offset: i32
+    pub page_scale: f32
+    pub page_unit: u32
+    pub quality: i32
+    pub text_hint: u32
+    pub dpi_x: f32
+    pub dpi_y: f32
+    pub target_bounds: GdiRect
+    pub clip: Option<RegionData>
+}
+
+pub fn default_graphics_snapshot() -> GraphicsSnapshot {
+    GraphicsSnapshot {
+        target_kind: .Image
+        target_handle: 0u64
+        dc_locked: false
+        world_transform: MATRIX_IDENTITY
+        smoothing_mode: 0i32
+        interpolation_mode: INTERP_BILINEAR
+        compositing_mode: 0u32
+        pixel_offset: 0i32
+        page_scale: 1.0f32
+        page_unit: UNIT_DISPLAY
+        quality: 0i32
+        text_hint: 0u32
+        dpi_x: 96.0f32
+        dpi_y: 96.0f32
+        target_bounds: GdiRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+        clip: .None
+    }
+}
+
+/// Metadata for a bitmap or metafile `GpImage`.
+@derive(Copy, Default)
+pub struct HostImageInfo {
+    pub kind: u32 = IMAGE_TYPE_UNKNOWN
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub format: i32 = PIXEL_FORMAT_32BPP_ARGB
+    pub xres: f32 = 96.0f32
+    pub yres: f32 = 96.0f32
+    pub logical_dpi_x: u32 = 0u32
+    pub logical_dpi_y: u32 = 0u32
+    pub locked: bool = false
+    pub recording: bool = false
+    pub bounds: GpRectF = GpRectF { x: 0.0f32, y: 0.0f32, width: 0.0f32, height: 0.0f32 }
+}
+
+/// Single metafile record returned during enumeration.
+pub struct HostMetaRecord {
+    pub rec_type: u32
+    pub flags: u32
+    pub data: Vec<u8>
+}
+
+/// Parsed EMF comment payload (from `metafile::parse_comment`).
+pub enum HostEmfComment {
+    Ignore
+    Metadata(Vec<u8>)
+    Picture(Vec<u8>, GpRectF, GpRectF)
+}
+
+/// Decoded DIB record bitmap returned by the host DIB bridge.
+pub struct HostDecodedDib {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+    pub bottom_up: bool
+    pub sparse: bool
+}
+
+/// Base fields of a `GpStringFormat` owned by `win32_gdiplus`.
+@derive(Copy, Default, Eq, Show)
+pub struct HostStringFormatBase {
+    pub flags: i32 = 0i32
+    pub language: u16 = 0u16
+    pub align: i32 = 0i32
+    pub line_align: i32 = 0i32
+    pub typographic: bool = false
+}
+
+/// Single font face supplied by the host font engine (installed or private SFNT).
+pub struct HostFontFace {
+    pub host_face_id: u64
+    pub family_name: str
+    pub units_per_em: u16
+    pub hhea: Vec<u8>
+    pub os2: Vec<u8>
+    pub name_table: Vec<u8>
+    pub vdmx: Vec<u8>
+    pub symbolic_traits: u32
+}
+
+/// Base font descriptor when looking up a font owned by `win32_gdiplus`.
+pub struct HostFontInfo {
+    pub family_handle: u64
+    pub family_name: str
+    pub host_face_id: u64
+    pub size: f32
+    pub style: i32
+    pub unit: u32
+    pub weight: u16
+    pub charset: u8
+    pub em: u16
+    pub ascent: u16
+    pub descent: u16
+    pub spacing: u16
+    pub cell: u32
+}
+
+/// Scaled font vertical metrics returned by the host font engine.
+@derive(Copy, Default)
+pub struct HostScaledFontMetrics {
+    pub ascent: f32 = 0.0f32
+    pub descent: f32 = 0.0f32
+    pub underline_pos: f32 = 0.0f32
+    pub underline_thickness: f32 = 1.0f32
+    pub x_height: f32 = 0.0f32
+}
+
+/// Shaped single line result returned by host text layout.
+@derive(Copy)
+pub struct HostShapedLine {
+    pub handle: u64
+    pub start: u64
+    pub end: u64
+    pub advance: f32
+    pub origin: f32
+    pub image_bounds: GpRectF
+}
+
+/// Visual caret interval `[offset, width)` along a shaped line.
+@derive(Copy, Default)
+pub struct HostInterval {
+    pub offset: f32 = 0.0f32
+    pub width: f32 = 0.0f32
+}
+
+/// Paired `(glyph_id, advance_x)` for driver-string shaping.
+@derive(Copy, Default)
+pub struct HostGlyphAdvance {
+    pub glyph: u16 = 0u16
+    pub advance: f64 = 0.0f64
+}
+
+/// Result of calling a host-backed GDI+ object creator (`status`, `handle`).
+@derive(Copy, Default, Eq, Show)
+pub struct HostHandleRes {
+    pub status: u32 = GP_NOT_IMPLEMENTED
+    pub handle: u64 = 0u64
+}
+
+/// Result of host `GdipCreateBitmapFromScan0` / `render_metafile`.
+pub struct HostBitmapPixels {
+    pub width: u32
+    pub height: u32
+    pub format: i32
+    pub pixels: Vec<u32>
+}
+
+/// Decoupled host hook service for `win32_gdiplus_b`.
+/// Every method defaults to fail-closed behavior in `GdiplusBHost.Unavailable`.
+pub service GdiplusBHost default GdiplusBHost.Unavailable {
+    // 1. Lifecycle, guest memory probing, scratch alloc, and callbacks
+    fn is_initialized() -> bool
+    fn check_guest_range(addr: u64, len: u64, write: bool) -> Option<bool>
+    fn is_valid_callback(target: u64) -> bool
+    fn call_guest5(target: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64
+    fn gdip_alloc(size: u64) -> u64
+    fn gdip_free(ptr: u64)
+    fn report_boundary_nan(api: str, addr: u64, size: u64, reason: str)
+
+    // 2. Graphics & matrix bridge (`win32_gdiplus` / `win32_gdiplus_c`)
+    fn graphics_is_live(h: u64) -> bool
+    fn graphics_get(h: u64) -> Option<GraphicsSnapshot>
+    fn graphics_set(h: u64, snap: GraphicsSnapshot) -> u32
+    fn graphics_create_from_hdc(hdc: u64) -> HostHandleRes
+    fn graphics_create_from_image(img: u64) -> HostHandleRes
+    fn graphics_delete(h: u64) -> u32
+    fn graphics_clear(h: u64, argb: u32) -> u32
+    fn graphics_set_mode(h: u64, kind: u32, val: i32) -> u32
+    fn graphics_save_state(h: u64) -> HostHandleRes
+    fn graphics_restore_state(h: u64, token: u32) -> u32
+    fn graphics_clip_reset(h: u64) -> u32
+    fn graphics_clip_rect(h: u64, r: GpRectF, mode: u32) -> u32
+    fn graphics_clip_path(h: u64, path: u64, mode: u32) -> u32
+    fn graphics_clip_region(h: u64, rgn: u64, mode: u32) -> u32
+    fn graphics_clip_hrgn(h: u64, hrgn: u64, mode: u32) -> u32
+    fn graphics_clip_translate(h: u64, dx: f32, dy: f32) -> u32
+    fn graphics_target_bounds(h: u64) -> Option<GdiRect>
+    fn graphics_recording_frame_bounds(h: u64) -> Option<GdiRect>
+    fn graphics_recording_comment(h: u64, data: [u8]) -> u32
+    fn graphics_recording_image_points(
+        h: u64,
+        w: u32,
+        hgt: u32,
+        pixels: [u32],
+        p0: GpPointF,
+        p1: GpPointF,
+        p2: GpPointF,
+        src: GpRectF,
+    ) -> u32
+    fn graphics_read_pixels(h: u64, area: RegionData) -> Vec<u32> fails { GpErr }
+    fn graphics_write_pixels(h: u64, area: RegionData, pixels: [u32]) -> u32
+    fn graphics_flood_mask(h: u64, area: RegionData, reference: u32, resolved_argb: u32, surface: bool) -> Vec<u8> fails { GpErr }
+    fn graphics_invert_region(h: u64, area: RegionData) -> u32
+    fn matrix_get(h: u64) -> Option<[f32; 6]>
+    fn matrix_set(h: u64, m: [f32; 6]) -> u32
+    fn matrix_create(m: [f32; 6]) -> HostHandleRes
+    fn matrix_delete(h: u64) -> u32
+
+    // 3. Image / bitmap / metafile bridge
+    fn image_is_live(h: u64) -> bool
+    fn image_info(h: u64) -> Option<HostImageInfo>
+    fn image_dispose(h: u64) -> u32
+    fn image_read_argb_rect(h: u64, area: GdiRect) -> Vec<u32> fails { GpErr }
+    fn image_write_bgra_rect(h: u64, area: GdiRect, bgra: [u8]) -> u32
+    fn image_create_argb32(w: u32, hgt: u32, xres: f32, yres: f32, bgra: [u8]) -> HostHandleRes
+    fn image_create_raw(w: u32, hgt: u32, stride: u32, fmt: i32, bytes: [u8], pal_flags: u32, pal: [u32]) -> HostHandleRes
+    fn image_decode_encoded(bytes: [u8]) -> HostHandleRes
+    fn image_create_empty(w: u32, hgt: u32, fmt: i32) -> HostHandleRes
+    fn draw_image_rect_rect(
+        graphics: u64,
+        image: u64,
+        dst_m: [f32; 6],
+        src: GpRectF,
+        effects: Option<ResolvedEffects>,
+        attrs_handle: u64,
+    ) -> u32
+    fn draw_argb_snapshot(
+        graphics: u64,
+        world_m: [f32; 6],
+        w: u32,
+        hgt: u32,
+        pixels: [u32],
+        dst: GpRectF,
+        src: GpRectF,
+        effects: Option<ResolvedEffects>,
+        nearest: bool,
+        src_copy: bool,
+    ) -> u32
+    fn metafile_acquire(h: u64) -> HostImageInfo fails { GpErr }
+    fn metafile_release(h: u64)
+    fn metafile_read_records(h: u64) -> Vec<HostMetaRecord> fails { GpErr }
+    fn metafile_load(bytes: [u8], expected_kind: u32) -> HostHandleRes
+    fn metafile_parse_comment(data: [u8]) -> HostEmfComment fails { GpErr }
+
+    // 4. ImageAttributes, StringFormat, Path, Region, Brush, Pen, Cap bridge
+    fn attrs_is_live(h: u64) -> bool
+    fn attrs_create() -> HostHandleRes
+    fn attrs_clone(h: u64) -> HostHandleRes
+    fn attrs_dispose(h: u64) -> u32
+    fn format_get_base(h: u64) -> Option<HostStringFormatBase>
+    fn format_create(flags: i32, language: u16, typographic: bool) -> HostHandleRes
+    fn format_set_align(h: u64, align: i32) -> u32
+    fn format_set_line_align(h: u64, align: i32) -> u32
+    fn format_delete(h: u64) -> u32
+    fn path_get(h: u64) -> Option<PathData>
+    fn path_set(h: u64, data: PathData) -> u32
+    fn path_append(h: u64, data: PathData) -> u32
+    fn path_create(fill: u32) -> HostHandleRes
+    fn path_create2(data: PathData) -> HostHandleRes
+    fn path_clone(h: u64) -> HostHandleRes
+    fn path_delete(h: u64) -> u32
+    fn path_point_count(h: u64) -> u32 fails { GpErr }
+    fn path_set_fill_mode(h: u64, mode: u32) -> u32
+    fn path_start_figure(h: u64) -> u32
+    fn path_close_figure(h: u64) -> u32
+    fn path_flatten(h: u64, flatness: f32) -> u32
+    fn path_widen(h: u64, pen: u64, flatness: f32) -> u32
+    fn path_world_bounds(h: u64, m: Option<[f32; 6]>, pen: u64) -> GpRectF fails { GpErr }
+    fn path_add_line(h: u64, x1: f32, y1: f32, x2: f32, y2: f32) -> u32
+    fn path_add_lines(h: u64, pts: [GpPointF]) -> u32
+    fn path_add_beziers(h: u64, pts: [GpPointF]) -> u32
+    fn path_add_polygon(h: u64, pts: [GpPointF]) -> u32
+    fn path_add_rect(h: u64, r: GpRectF) -> u32
+    fn path_add_ellipse(h: u64, r: GpRectF) -> u32
+    fn path_add_arc(h: u64, r: GpRectF, start: f32, sweep: f32) -> u32
+    fn path_add_pie(h: u64, r: GpRectF, start: f32, sweep: f32) -> u32
+    fn region_is_valid(h: u64) -> bool
+    fn region_set_empty(h: u64) -> u32
+    fn region_replace_ranges(h: u64, rects: [GpRectF]) -> u32
+    fn region_create_from_data(bytes: [u8]) -> HostHandleRes
+    fn region_create_from_hrgn(hrgn: u64) -> HostHandleRes
+    fn region_delete(h: u64) -> u32
+    fn brush_register_gradient(grad_id: u32) -> Option<u64>
+    fn brush_create_solid(argb: u32) -> HostHandleRes
+    fn brush_create_hatch(style: u32, fg: u32, bg: u32) -> HostHandleRes
+    fn brush_create_texture(image: u64, wrap: u32, attrs: u64, w: i32, hgt: i32) -> HostHandleRes
+    fn brush_set_texture_wrap(brush: u64, wrap: u32) -> u32
+    fn brush_set_texture_transform(brush: u64, m: [f32; 6]) -> u32
+    fn brush_create_line(r: GpRectF, c0: u32, c1: u32, wrap: u32) -> HostHandleRes
+    fn brush_set_line_transform(brush: u64, m: [f32; 6]) -> u32
+    fn brush_set_line_blend(brush: u64, factors: [f32], positions: [f32]) -> u32
+    fn brush_set_line_preset_blend(brush: u64, colors: [u32], positions: [f32]) -> u32
+    fn brush_set_line_gamma(brush: u64, enable: i32) -> u32
+    fn brush_clone(brush: u64) -> HostHandleRes
+    fn brush_delete(brush: u64) -> u32
+    fn brush_is_live(brush: u64) -> bool
+    fn brush_texture_pixels(brush: u64) -> HostBitmapPixels fails { GpErr }
+    fn cap_create_custom(fill_path: u64, stroke_path: u64, base_cap: u32, base_inset: f32) -> HostHandleRes
+    fn cap_create_arrow(height: f32, width: f32, filled: i32, middle_inset: f32) -> HostHandleRes
+    fn cap_configure(cap: u64, start_cap: u32, end_cap: u32, join: u32, width_scale: f32) -> u32
+    fn cap_delete(cap: u64) -> u32
+    fn pen_create2(brush: u64, width: f32, unit: u32) -> HostHandleRes
+    fn pen_set_u32(pen: u64, prop: u32, val: u32) -> u32
+    fn pen_set_f32(pen: u64, prop: u32, val: f32) -> u32
+    fn pen_set_f32_array(pen: u64, prop: u32, vals: [f32]) -> u32
+    fn pen_set_transform(pen: u64, m: [f32; 6]) -> u32
+    fn pen_set_custom_cap(pen: u64, is_end: bool, cap: u64) -> u32
+    fn pen_delete(pen: u64) -> u32
+
+    // 5. Drawing primitives for EMF/EMF+ playback
+    fn draw_rects(graphics: u64, fill: bool, paint: u64, rects: [GpRectF]) -> u32
+    fn draw_round(graphics: u64, ty: u32, paint: u64, r: GpRectF, start: f32, sweep: f32) -> u32
+    fn draw_path_op(graphics: u64, ty: u32, paint: u64, obj: u64) -> u32
+    fn draw_points_op(
+        graphics: u64,
+        ty: u32,
+        paint: u64,
+        pts: [GpPointF],
+        tension: f32,
+        offset: i32,
+        segments: i32,
+        fill_mode: u32,
+        closed: bool,
+    ) -> u32
+
+    // 6. VFS / ICC / mscms / NLS / GDI32 / DIB bridge
+    fn color_directory() -> Option<str>
+    fn read_vfs_file(win_path: str, max_bytes: u64) -> Vec<u8> fails { GpErr }
+    fn compile_cmyk_icc_lut33(data: [u8]) -> Vec<f32> fails { GpErr }
+    fn get_acp() -> u32
+    fn get_oemcp() -> u32
+    fn is_dbcs_lead_byte(cp: u32, b: u8) -> bool
+    fn mb_to_wide(cp: u32, bytes: [u8]) -> Vec<u16> fails { GpErr }
+    fn wide_to_mb(cp: u32, units: [u16]) -> Vec<u8> fails { GpErr }
+    fn get_locale_native_digits(lcid: u32) -> Option<Vec<u16>>
+    fn gdi_get_current_font_logfont(hdc: u64) -> Option<Vec<u8>>
+    fn gdi_is_valid_dc(hdc: u64) -> bool
+    fn gdi_get_world_transform(hdc: u64) -> Option<[f32; 6]>
+    fn gdi_dc_layout_width(hdc: u64) -> Option<i32>
+    fn gdi_translate_charset_cp(charset: u8) -> Option<u32>
+    fn gdi_create_compat_dc() -> u64
+    fn gdi_delete_dc(hdc: u64)
+    fn gdi_delete_object(h: u64)
+    fn gdi_get_stock_object(index: i32) -> u64
+    fn gdi_select_object(hdc: u64, h: u64) -> u64
+    fn gdi_set_mapper_flags(hdc: u64, flags: u32) -> u32
+    fn gdi_measure_ave_char_width(hdc: u64, logfont92: [u8]) -> i32
+    fn gdi_create_palette(logpal: [u8]) -> u64
+    fn gdi_palette_entry_count(hpal: u64) -> Option<u32>
+    fn gdi_get_palette_entries(hpal: u64, start: u32, count: u32) -> Option<Vec<u32>>
+    fn gdi_set_palette_entries(hpal: u64, start: u32, entries: [u8]) -> u32
+    fn gdi_resize_palette(hpal: u64, count: u32) -> bool
+    fn gdi_realize_palette(hpal: u64) -> bool
+    fn gdi_ext_create_region(m: Option<[f32; 6]>, rgn_data: [u8]) -> u64
+    fn gdi_snapshot_region(hrgn: u64) -> Option<RegionData>
+    fn gdi_alloc_region(reg: RegionData) -> u64
+    fn gdi_gradient_fill(w: u32, hgt: u32, vertices: [u32], mesh: [u32], mode: u32) -> Vec<u32> fails { GpErr }
+    fn gdi_blt_tile(
+        ty: u32,
+        op: u32,
+        dst_w: u32,
+        dst_h: u32,
+        dst_pixels: [u32],
+        p0: GpPoint,
+        p1: GpPoint,
+        p2: GpPoint,
+        src_w: u32,
+        src_h: u32,
+        src_pixels: [u32],
+        src_rect: GdiRect,
+        src_m: [f32; 6],
+        mask_hbm: u64,
+        mask_origin: GpPoint,
+        stretch_mode: i32,
+        has_brush: bool,
+        brush_kind: u32,
+        brush_color: u32,
+        brush_hatch: u32,
+        brush_tex_w: u32,
+        brush_tex_h: u32,
+        brush_tex_pixels: [u32],
+        opaque: bool,
+        bg_colorref: u32,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> Vec<u32> fails { GpErr }
+    fn dib_decode_record(info: [u8], bits: [u8], usage: u32, hpal: u64, mono_fg: u32, mono_bg: u32, is_mono: bool, pixel_alpha: bool, opacity: u8, has_key: bool, key: u32) -> HostDecodedDib fails { GpErr }
+    fn dib_decode_scans(info: [u8], bits: [u8], usage: u32, hpal: u64, start: u32, lines: u32, src: GpRectF) -> (HostDecodedDib, GpRectF) fails { GpErr }
+    fn dib_create_mask(info: [u8], bits: [u8], usage: u32) -> u64 fails { GpErr }
+
+    // 7. Font & text shaping/rendering/outline bridge (CoreText/CoreGraphics host)
+    fn font_load_installed_faces() -> Vec<HostFontFace> fails { GpErr }
+    fn font_load_private_faces(bytes: [u8]) -> Vec<HostFontFace> fails { GpErr }
+    fn font_register_family(name: str) -> Option<u64>
+    fn font_register_font(family: u64, size: f32, style: i32, unit: u32, weight: u16, charset: u8, host_face_id: u64) -> Option<u64>
+    fn font_family_create_by_name(name: str) -> HostHandleRes
+    fn font_family_generic_sans() -> HostHandleRes
+    fn font_family_delete(h: u64) -> u32
+    fn font_create(family: u64, size: f32, style: i32, unit: u32) -> HostHandleRes
+    fn font_delete(h: u64) -> u32
+    fn font_get_info(h: u64) -> Option<HostFontInfo>
+    fn font_get_family_info(h: u64) -> Option<HostFontInfo>
+    fn font_scaled_metrics(host_face_id: u64, em_size: f32, style: i32) -> HostScaledFontMetrics fails { GpErr }
+    fn text_shape_paragraph(
+        host_face_id: u64,
+        em_size: f32,
+        style: i32,
+        units: [u16],
+        flags: i32,
+        language: u16,
+        first_tab: f32,
+        tabs: [f32],
+    ) -> u64 fails { GpErr }
+    fn text_release_typesetter(ts: u64)
+    fn text_suggest_break(ts: u64, start: u64, width: f64, words: bool) -> u64
+    fn text_create_line(ts: u64, start: u64, end: u64, rtl: bool) -> HostShapedLine fails { GpErr }
+    fn text_release_line(line: u64)
+    fn text_cluster_range(ts: u64, index: u64) -> (u64, u64)
+    fn text_line_intervals(line: u64, start: u64, end: u64) -> Vec<HostInterval>
+    fn text_line_outlines(line: u64, transform: [f32; 6]) -> PathData fails { GpErr }
+    fn text_draw_string_call(graphics: u64, units: [u16], font: u64, layout: GpRectF, format: u64, brush: u64) -> u32
+    fn text_driver_advances(host_face_id: u64, em_size: f32, style: i32, units: [u16], cmap: bool) -> Vec<HostGlyphAdvance> fails { GpErr }
+    fn text_driver_ink(host_face_id: u64, em_size: f32, style: i32, glyphs: [u16], positions_x: [f64], positions_y: [f64], transform: [f32; 6]) -> Option<GpRectF>
+    fn text_draw_driver(
+        graphics: u64,
+        brush: u64,
+        font_handle: u64,
+        host_face_id: u64,
+        em_size: f32,
+        style: i32,
+        units: [u16],
+        glyphs: [u16],
+        positions_x: [f64],
+        positions_y: [f64],
+        transform: [f32; 6],
+        driver_matrix: [f32; 6],
+        flags: i32,
+        bounds: GpRectF,
+    ) -> u32
+    fn text_glyph_outline(host_face_id: u64, em_size: f32, style: i32, glyph: u16, transform: [f32; 6]) -> PathData fails { GpErr }
+    fn text_break_glyph(host_face_id: u64, em_size: f32, style: i32) -> u16 fails { GpErr }
+}
+
+/// Strictly fail-closed default `GdiplusBHost` layer when no runner layer is wired.
+pub layer GdiplusBHost.Unavailable: GdiplusBHost {
+    fn is_initialized() -> bool { false }
+    fn check_guest_range(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .None }
+    fn is_valid_callback(_target: u64) -> bool { false }
+    fn call_guest5(_target: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 { 0u64 }
+    fn gdip_alloc(_size: u64) -> u64 { 0u64 }
+    fn gdip_free(_ptr: u64) {}
+    fn report_boundary_nan(_api: str, _addr: u64, _size: u64, _reason: str) {}
+
+    fn graphics_is_live(_h: u64) -> bool { false }
+    fn graphics_get(_h: u64) -> Option<GraphicsSnapshot> { .None }
+    fn graphics_set(_h: u64, _snap: GraphicsSnapshot) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_create_from_hdc(_hdc: u64) -> HostHandleRes { HostHandleRes.default() }
+    fn graphics_create_from_image(_img: u64) -> HostHandleRes { HostHandleRes.default() }
+    fn graphics_delete(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_clear(_h: u64, _argb: u32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_set_mode(_h: u64, _kind: u32, _val: i32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_save_state(_h: u64) -> HostHandleRes { HostHandleRes.default() }
+    fn graphics_restore_state(_h: u64, _token: u32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_clip_reset(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_clip_rect(_h: u64, _r: GpRectF, _mode: u32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_clip_path(_h: u64, _path: u64, _mode: u32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_clip_region(_h: u64, _region: u64, _mode: u32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_clip_hrgn(_h: u64, _hrgn: u64, _mode: u32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_clip_translate(_h: u64, _dx: f32, _dy: f32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_target_bounds(_h: u64) -> Option<GdiRect> { .None }
+    fn graphics_recording_frame_bounds(_h: u64) -> Option<GdiRect> { .None }
+    fn graphics_recording_comment(_h: u64, _data: [u8]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_recording_image_points(_h: u64, _w: u32, _hgt: u32, _pixels: [u32], _p0: GpPointF, _p1: GpPointF, _p2: GpPointF, _src: GpRectF) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_read_pixels(_h: u64, _area: RegionData) -> Vec<u32> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn graphics_write_pixels(_h: u64, _area: RegionData, _pixels: [u32]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn graphics_flood_mask(_h: u64, _area: RegionData, _reference: u32, _resolved_argb: u32, _surface: bool) -> Vec<u8> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn graphics_invert_region(_h: u64, _area: RegionData) -> u32 { GP_NOT_IMPLEMENTED }
+    fn matrix_get(_h: u64) -> Option<[f32; 6]> { .None }
+    fn matrix_set(_h: u64, _m: [f32; 6]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn matrix_create(_m: [f32; 6]) -> HostHandleRes { HostHandleRes.default() }
+    fn matrix_delete(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+
+    fn image_is_live(_h: u64) -> bool { false }
+    fn image_info(_h: u64) -> Option<HostImageInfo> { .None }
+    fn image_dispose(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn image_read_argb_rect(_h: u64, _area: GdiRect) -> Vec<u32> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn image_write_bgra_rect(_h: u64, _area: GdiRect, _bgra: [u8]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn image_create_argb32(_w: u32, _hgt: u32, _xres: f32, _yres: f32, _bgra: [u8]) -> HostHandleRes { HostHandleRes.default() }
+    fn image_create_raw(_w: u32, _hgt: u32, _stride: u32, _fmt: i32, _bytes: [u8], _pal_flags: u32, _pal: [u32]) -> HostHandleRes { HostHandleRes.default() }
+    fn image_decode_encoded(_bytes: [u8]) -> HostHandleRes { HostHandleRes.default() }
+    fn image_create_empty(_w: u32, _hgt: u32, _fmt: i32) -> HostHandleRes { HostHandleRes.default() }
+    fn draw_image_rect_rect(_graphics: u64, _image: u64, _dst_m: [f32; 6], _src: GpRectF, _effects: Option<ResolvedEffects>, _attrs_handle: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn draw_argb_snapshot(_graphics: u64, _world_m: [f32; 6], _w: u32, _hgt: u32, _pixels: [u32], _dst: GpRectF, _src: GpRectF, _effects: Option<ResolvedEffects>, _nearest: bool, _src_copy: bool) -> u32 { GP_NOT_IMPLEMENTED }
+    fn metafile_acquire(_h: u64) -> HostImageInfo fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn metafile_release(_h: u64) {}
+    fn metafile_read_records(_h: u64) -> Vec<HostMetaRecord> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn metafile_load(_bytes: [u8], _expected_kind: u32) -> HostHandleRes { HostHandleRes.default() }
+    fn metafile_parse_comment(_data: [u8]) -> HostEmfComment fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+
+    fn attrs_is_live(_h: u64) -> bool { false }
+    fn attrs_create() -> HostHandleRes { HostHandleRes.default() }
+    fn attrs_clone(_h: u64) -> HostHandleRes { HostHandleRes.default() }
+    fn attrs_dispose(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn format_get_base(_h: u64) -> Option<HostStringFormatBase> { .None }
+    fn format_create(_flags: i32, _language: u16, _typographic: bool) -> HostHandleRes { HostHandleRes.default() }
+    fn format_set_align(_h: u64, _align: i32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn format_set_line_align(_h: u64, _align: i32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn format_delete(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_get(_h: u64) -> Option<PathData> { .None }
+    fn path_set(_h: u64, _data: PathData) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_append(_h: u64, _data: PathData) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_create(_fill: u32) -> HostHandleRes { HostHandleRes.default() }
+    fn path_create2(_data: PathData) -> HostHandleRes { HostHandleRes.default() }
+    fn path_clone(_h: u64) -> HostHandleRes { HostHandleRes.default() }
+    fn path_delete(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_point_count(_h: u64) -> u32 fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn path_set_fill_mode(_h: u64, _mode: u32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_start_figure(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_close_figure(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_flatten(_h: u64, _flatness: f32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_widen(_h: u64, _pen: u64, _flatness: f32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_world_bounds(_h: u64, _m: Option<[f32; 6]>, _pen: u64) -> GpRectF fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn path_add_line(_h: u64, _x1: f32, _y1: f32, _x2: f32, _y2: f32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_add_lines(_h: u64, _pts: [GpPointF]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_add_beziers(_h: u64, _pts: [GpPointF]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_add_polygon(_h: u64, _pts: [GpPointF]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_add_rect(_h: u64, _r: GpRectF) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_add_ellipse(_h: u64, _r: GpRectF) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_add_arc(_h: u64, _r: GpRectF, _start: f32, _sweep: f32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn path_add_pie(_h: u64, _r: GpRectF, _start: f32, _sweep: f32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn region_is_valid(_h: u64) -> bool { false }
+    fn region_set_empty(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn region_replace_ranges(_h: u64, _rects: [GpRectF]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn region_create_from_data(_bytes: [u8]) -> HostHandleRes { HostHandleRes.default() }
+    fn region_create_from_hrgn(_hrgn: u64) -> HostHandleRes { HostHandleRes.default() }
+    fn region_delete(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn brush_register_gradient(_grad_id: u32) -> Option<u64> { .None }
+    fn brush_create_solid(_argb: u32) -> HostHandleRes { HostHandleRes.default() }
+    fn brush_create_hatch(_style: u32, _fg: u32, _bg: u32) -> HostHandleRes { HostHandleRes.default() }
+    fn brush_create_texture(_image: u64, _wrap: u32, _attrs: u64, _w: i32, _hgt: i32) -> HostHandleRes { HostHandleRes.default() }
+    fn brush_set_texture_wrap(_brush: u64, _wrap: u32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn brush_set_texture_transform(_brush: u64, _m: [f32; 6]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn brush_create_line(_r: GpRectF, _c0: u32, _c1: u32, _wrap: u32) -> HostHandleRes { HostHandleRes.default() }
+    fn brush_set_line_transform(_brush: u64, _m: [f32; 6]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn brush_set_line_blend(_brush: u64, _factors: [f32], _positions: [f32]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn brush_set_line_preset_blend(_brush: u64, _colors: [u32], _positions: [f32]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn brush_set_line_gamma(_brush: u64, _enable: i32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn brush_clone(_brush: u64) -> HostHandleRes { HostHandleRes.default() }
+    fn brush_delete(_brush: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn brush_is_live(_brush: u64) -> bool { false }
+    fn brush_texture_pixels(_brush: u64) -> HostBitmapPixels fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn cap_create_custom(_fill_path: u64, _stroke_path: u64, _base_cap: u32, _base_inset: f32) -> HostHandleRes { HostHandleRes.default() }
+    fn cap_create_arrow(_height: f32, _width: f32, _filled: i32, _middle_inset: f32) -> HostHandleRes { HostHandleRes.default() }
+    fn cap_configure(_cap: u64, _start_cap: u32, _end_cap: u32, _join: u32, _width_scale: f32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn cap_delete(_cap: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn pen_create2(_brush: u64, _width: f32, _unit: u32) -> HostHandleRes { HostHandleRes.default() }
+    fn pen_set_u32(_pen: u64, _prop: u32, _val: u32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn pen_set_f32(_pen: u64, _prop: u32, _val: f32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn pen_set_f32_array(_pen: u64, _prop: u32, _vals: [f32]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn pen_set_transform(_pen: u64, _m: [f32; 6]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn pen_set_custom_cap(_pen: u64, _is_end: bool, _cap: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn pen_delete(_pen: u64) -> u32 { GP_NOT_IMPLEMENTED }
+
+    fn draw_rects(_graphics: u64, _fill: bool, _paint: u64, _rects: [GpRectF]) -> u32 { GP_NOT_IMPLEMENTED }
+    fn draw_round(_graphics: u64, _ty: u32, _paint: u64, _r: GpRectF, _start: f32, _sweep: f32) -> u32 { GP_NOT_IMPLEMENTED }
+    fn draw_path_op(_graphics: u64, _ty: u32, _paint: u64, _obj: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn draw_points_op(_graphics: u64, _ty: u32, _paint: u64, _pts: [GpPointF], _tension: f32, _offset: i32, _segments: i32, _fill_mode: u32, _closed: bool) -> u32 { GP_NOT_IMPLEMENTED }
+
+    fn color_directory() -> Option<str> { .None }
+    fn read_vfs_file(_win_path: str, _max_bytes: u64) -> Vec<u8> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn compile_cmyk_icc_lut33(_data: [u8]) -> Vec<f32> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn get_acp() -> u32 { 1252u32 }
+    fn get_oemcp() -> u32 { 437u32 }
+    fn is_dbcs_lead_byte(_cp: u32, _b: u8) -> bool { false }
+    fn mb_to_wide(_cp: u32, _bytes: [u8]) -> Vec<u16> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn wide_to_mb(_cp: u32, _units: [u16]) -> Vec<u8> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn get_locale_native_digits(_lcid: u32) -> Option<Vec<u16>> { .None }
+    fn gdi_get_current_font_logfont(_hdc: u64) -> Option<Vec<u8>> { .None }
+    fn gdi_is_valid_dc(_hdc: u64) -> bool { false }
+    fn gdi_get_world_transform(_hdc: u64) -> Option<[f32; 6]> { .None }
+    fn gdi_dc_layout_width(_hdc: u64) -> Option<i32> { .None }
+    fn gdi_translate_charset_cp(_charset: u8) -> Option<u32> { .None }
+    fn gdi_create_compat_dc() -> u64 { 0u64 }
+    fn gdi_delete_dc(_hdc: u64) {}
+    fn gdi_delete_object(_h: u64) {}
+    fn gdi_get_stock_object(_index: i32) -> u64 { 0u64 }
+    fn gdi_select_object(_hdc: u64, _h: u64) -> u64 { 0u64 }
+    fn gdi_set_mapper_flags(_hdc: u64, _flags: u32) -> u32 { 0xFFFF_FFFFu32 }
+    fn gdi_measure_ave_char_width(_hdc: u64, _logfont92: [u8]) -> i32 { 0i32 }
+    fn gdi_create_palette(_logpal: [u8]) -> u64 { 0u64 }
+    fn gdi_palette_entry_count(_hpal: u64) -> Option<u32> { .None }
+    fn gdi_get_palette_entries(_hpal: u64, _start: u32, _count: u32) -> Option<Vec<u32>> { .None }
+    fn gdi_set_palette_entries(_hpal: u64, _start: u32, _entries: [u8]) -> u32 { 0u32 }
+    fn gdi_resize_palette(_hpal: u64, _count: u32) -> bool { false }
+    fn gdi_realize_palette(_hpal: u64) -> bool { false }
+    fn gdi_ext_create_region(_m: Option<[f32; 6]>, _rgn_data: [u8]) -> u64 { 0u64 }
+    fn gdi_snapshot_region(_hrgn: u64) -> Option<RegionData> { .None }
+    fn gdi_alloc_region(_reg: RegionData) -> u64 { 0u64 }
+    fn gdi_gradient_fill(_w: u32, _hgt: u32, _vertices: [u32], _mesh: [u32], _mode: u32) -> Vec<u32> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn gdi_blt_tile(_ty: u32, _op: u32, _dst_w: u32, _dst_h: u32, _dst_pixels: [u32], _p0: GpPoint, _p1: GpPoint, _p2: GpPoint, _src_w: u32, _src_h: u32, _src_pixels: [u32], _src_rect: GdiRect, _src_m: [f32; 6], _mask_hbm: u64, _mask_origin: GpPoint, _stretch_mode: i32, _has_brush: bool, _brush_kind: u32, _brush_color: u32, _brush_hatch: u32, _brush_tex_w: u32, _brush_tex_h: u32, _brush_tex_pixels: [u32], _opaque: bool, _bg_colorref: u32, _origin_x: i32, _origin_y: i32) -> Vec<u32> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn dib_decode_record(_info: [u8], _bits: [u8], _usage: u32, _hpal: u64, _mono_fg: u32, _mono_bg: u32, _is_mono: bool, _pixel_alpha: bool, _opacity: u8, _has_key: bool, _key: u32) -> HostDecodedDib fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn dib_decode_scans(_info: [u8], _bits: [u8], _usage: u32, _hpal: u64, _start: u32, _lines: u32, _src: GpRectF) -> (HostDecodedDib, GpRectF) fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn dib_create_mask(_info: [u8], _bits: [u8], _usage: u32) -> u64 fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+
+    fn font_load_installed_faces() -> Vec<HostFontFace> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn font_load_private_faces(_bytes: [u8]) -> Vec<HostFontFace> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn font_register_family(_name: str) -> Option<u64> { .None }
+    fn font_register_font(_family: u64, _size: f32, _style: i32, _unit: u32, _weight: u16, _charset: u8, _host_face_id: u64) -> Option<u64> { .None }
+    fn font_family_create_by_name(_name: str) -> HostHandleRes { HostHandleRes.default() }
+    fn font_family_generic_sans() -> HostHandleRes { HostHandleRes.default() }
+    fn font_family_delete(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn font_create(_family: u64, _size: f32, _style: i32, _unit: u32) -> HostHandleRes { HostHandleRes.default() }
+    fn font_delete(_h: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn font_get_info(_h: u64) -> Option<HostFontInfo> { .None }
+    fn font_get_family_info(_h: u64) -> Option<HostFontInfo> { .None }
+    fn font_scaled_metrics(_host_face_id: u64, _em_size: f32, _style: i32) -> HostScaledFontMetrics fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn text_shape_paragraph(_host_face_id: u64, _em_size: f32, _style: i32, _units: [u16], _flags: i32, _language: u16, _first_tab: f32, _tabs: [f32]) -> u64 fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn text_release_typesetter(_ts: u64) {}
+    fn text_suggest_break(_ts: u64, _start: u64, _width: f64, _words: bool) -> u64 { 0u64 }
+    fn text_create_line(_ts: u64, _start: u64, _end: u64, _rtl: bool) -> HostShapedLine fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn text_release_line(_line: u64) {}
+    fn text_cluster_range(_ts: u64, index: u64) -> (u64, u64) { (index, index + 1u64) }
+    fn text_line_intervals(_line: u64, _start: u64, _end: u64) -> Vec<HostInterval> { [] }
+    fn text_line_outlines(_line: u64, _transform: [f32; 6]) -> PathData fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn text_draw_string_call(_graphics: u64, _units: [u16], _font: u64, _layout: GpRectF, _format: u64, _brush: u64) -> u32 { GP_NOT_IMPLEMENTED }
+    fn text_driver_advances(_host_face_id: u64, _em_size: f32, _style: i32, _units: [u16], _cmap: bool) -> Vec<HostGlyphAdvance> fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn text_driver_ink(_host_face_id: u64, _em_size: f32, _style: i32, _glyphs: [u16], _positions_x: [f64], _positions_y: [f64], _transform: [f32; 6]) -> Option<GpRectF> { .None }
+    fn text_draw_driver(_graphics: u64, _brush: u64, _font_handle: u64, _host_face_id: u64, _em_size: f32, _style: i32, _units: [u16], _glyphs: [u16], _positions_x: [f64], _positions_y: [f64], _transform: [f32; 6], _driver_matrix: [f32; 6], _flags: i32, _bounds: GpRectF) -> u32 { GP_NOT_IMPLEMENTED }
+    fn text_glyph_outline(_host_face_id: u64, _em_size: f32, _style: i32, _glyph: u16, _transform: [f32; 6]) -> PathData fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    fn text_break_glyph(_host_face_id: u64, _em_size: f32, _style: i32) -> u16 fails { GpErr } { fail gp_fail(GP_NOT_IMPLEMENTED) }
+}

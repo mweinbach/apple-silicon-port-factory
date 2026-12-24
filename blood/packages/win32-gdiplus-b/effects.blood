@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ 1.1 effect lifecycle, parameter blocks, auxiliary LUTs, histograms,
+// `GdipBitmapApplyEffect`, `GdipBitmapCreateApplyEffect`, and `GdipDrawImageFX`.
+// Ported from crates/win32-rt/src/misc/gdiplus/effects.rs.
+// Adapted from Wine 12.0-rc2 include/gdipluseffects.h and
+// dlls/gdiplus/{image,graphics}.c. Copyright (C) 2007 Google (Evan Stade),
+// 2012, 2016 Dmitry Timoshkov, 2015 Alistair Leslie-Hughes and the Wine authors.
+
+namespace win32_gdiplus_b
+
+priv fn lookup_effect(st: GdiplusBState, handle: u64) -> EffectObj needs { GdiplusBHost } fails { GpErr } {
+    require_initialized()?
+    let .Some(id) = decode_effect_handle(handle) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let .Some(eff) = st.effects.lookup(id) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    move eff
+}
+
+pub fn create_effect_internal(mut st: GdiplusBState, guid: port_bytes.Guid, move params: Vec<u8>) -> u64 fails { GpErr } {
+    let .Some(kind) = effect_kind_from_guid(guid) else { fail gp_fail(GP_WIN32_ERROR) }
+    let .Some(id) = alloc_effect_id(mut st) else { fail gp_fail(GP_OUT_OF_MEMORY) }
+    st.effects.insert(id, EffectObj { kind, params: move params })
+    encode_effect_handle(id)
+}
+
+pub fn delete_effect_internal(mut st: GdiplusBState, handle: u64) -> bool {
+    let .Some(id) = decode_effect_handle(handle) else { return false }
+    st.effects.remove(id).is_some()
+}
+
+pub fn gdip_create_effect(mut st: GdiplusBState, guid_va: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(guid_va, 16u64, false) || !guest_buf_ok(out, 8u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    let guid = rd_guid(guid_va) catch { GpErr { code } => return code }
+    let .Some(kind) = effect_kind_from_guid(guid) else {
+        let _ = wr_u64(out, 0u64)
+        return GP_WIN32_ERROR
+    }
+    let .Some(id) = alloc_effect_id(mut st) else { return GP_OUT_OF_MEMORY }
+    let params = vec_zeroed(effect_kind_param_size(kind))
+    st.effects.insert(id, EffectObj { kind, params: move params })
+    let _ = wr_u64(out, encode_effect_handle(id))
+    GP_OK
+}
+
+pub fn gdip_delete_effect(mut st: GdiplusBState, handle: u64) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if delete_effect_internal(mut st, handle) { GP_OK } else { GP_INVALID_PARAMETER }
+}
+
+pub fn gdip_get_effect_parameter_size(st: GdiplusBState, handle: u64, size_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    let eff = lookup_effect(st, handle) catch { GpErr { code } => return code }
+    if !guest_buf_ok(size_va, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_u32(size_va, eff.params.len().to_u32())
+    GP_OK
+}
+
+pub fn gdip_get_effect_parameters(
+    st: GdiplusBState,
+    handle: u64,
+    size_va: u64,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    let eff = lookup_effect(st, handle) catch { GpErr { code } => return code }
+    let n = eff.params.len()
+    if !guest_buf_ok(size_va, 4u64, true) { return GP_INVALID_PARAMETER }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va).to_u64()
+    if cap < n || !guest_buf_ok(params_va, n, true) { return GP_INVALID_PARAMETER }
+    port_guest_mem.GuestMemSys.wr_u32(size_va, n.to_u32())
+    if !wr_bytes(params_va, eff.params) { return GP_INVALID_PARAMETER }
+    if eff.kind == .RedEye {
+        let hdr = effect_kind_param_size(eff.kind)
+        let areas_va = if n == hdr { 0u64 } else { params_va + hdr }
+        port_guest_mem.GuestMemSys.wr_u64(params_va + 8u64, areas_va)
+    }
+    GP_OK
+}
+
+priv fn copy_red_eye_params(params_va: u64, header: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    let count = port_guest_mem.GuestMemSys.rd_u32(params_va).to_u64()
+    let areas_va = port_guest_mem.GuestMemSys.rd_u64(params_va + 8u64)
+    let .Some(area_bytes) = checked_mul64(count, 16u64) else { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let .Some(total) = checked_add64(header, area_bytes) else { fail gp_fail(GP_OUT_OF_MEMORY) }
+    if total > MAX_OWNED_BYTES { fail gp_fail(GP_OUT_OF_MEMORY) }
+    if count > 0u64 && !guest_buf_ok(areas_va, area_bytes, false) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let out = vec_zeroed(total)
+    out.put_u32_le(0u64, count.to_u32())
+    if area_bytes > 0u64 {
+        let .Some(raw) = rd_bytes(areas_va, area_bytes) else { fail gp_fail(GP_INVALID_PARAMETER) }
+        out.copy_from_slice(header, raw, 0u64, area_bytes)
+    }
+    move out
+}
+
+pub fn gdip_set_effect_parameters(
+    mut st: GdiplusBState,
+    handle: u64,
+    params_va: u64,
+    size: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    let eff = lookup_effect(st, handle) catch { GpErr { code } => return code }
+    let n = effect_kind_param_size(eff.kind)
+    if size.to_u64() != n || !guest_buf_ok(params_va, n, false) {
+        return GP_INVALID_PARAMETER
+    }
+    let float_count = match eff.kind {
+        .Blur => 1u64
+        .Sharpen => 2u64
+        .Matrix => 25u64
+        _ => 0u64
+    }
+    let bad_f = for i in 0u64..float_count {
+        let f = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(params_va + i * 4u64))
+        if !std.f32.is_finite(f) { break true }
+    } else {
+        false
+    }
+    if bad_f {
+        GdiplusBHost.report_boundary_nan("GdipSetEffectParameters", params_va, n, "non-finite effect parameter")
+    }
+    let next_params = if eff.kind == .RedEye {
+        copy_red_eye_params(params_va, n) catch { GpErr { code } => return code }
+    } else {
+        let .Some(raw) = rd_bytes(params_va, n) else { return GP_INVALID_PARAMETER }
+        move raw
+    }
+    let .Some(id) = decode_effect_handle(handle) else { return GP_INVALID_PARAMETER }
+    let .Some(cur) = st.effects.remove(id) else { return GP_INVALID_PARAMETER }
+    cur.params = move next_params
+    st.effects.insert(id, move cur)
+    GP_OK
+}
+
+pub fn gdip_bitmap_get_histogram_size(_format: u32, entries: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(entries, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_u32(entries, 256u32)
+    GP_OK
+}
+
+pub fn gdip_bitmap_get_histogram(
+    bitmap: u64,
+    format: u32,
+    entries: u32,
+    ch0: u64,
+    ch1: u64,
+    ch2: u64,
+    ch3: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(info) = GdiplusBHost.image_info(bitmap) else { return GP_INVALID_PARAMETER }
+    if info.kind != IMAGE_TYPE_BITMAP { return GP_INVALID_PARAMETER }
+    let count = match format {
+        0u32 | 1u32 => 4u64
+        2u32 => 3u64
+        3u32 | 4u32 | 5u32 | 6u32 | 7u32 => 1u64
+        _ => return GP_INVALID_PARAMETER
+    }
+    let channels: [u64; 4] = [ch0, ch1, ch2, ch3]
+    if entries != 256u32 { return GP_INVALID_PARAMETER }
+    for i in 0u64..count {
+        if !guest_buf_elems(channels[i], 256u64, 4u64, true) { return GP_INVALID_PARAMETER }
+    }
+    for i in count..4u64 {
+        if channels[i] != 0u64 { return GP_INVALID_PARAMETER }
+    }
+    if info.locked { return GP_OBJECT_BUSY }
+    let area = GdiRect { left: 0i32, top: 0i32, right: info.width.to_i32(), bottom: info.height.to_i32() }
+    let pixels = GdiplusBHost.image_read_argb_rect(bitmap, area) catch { GpErr { code } => return code }
+    let bins = vec_u32_zeroed(4u64 * 256u64)
+    for i in 0u64..pixels.len() {
+        let px = pixels[i]
+        let a = argb_a(px).to_u64()
+        let r = argb_r(px).to_u64()
+        let g = argb_g(px).to_u64()
+        let b = argb_b(px).to_u64()
+        let v0 = 0u64
+        let v1 = 0u64
+        let v2 = 0u64
+        let v3 = 0u64
+        match format {
+            0u32 => { v0 = a; v1 = r; v2 = g; v3 = b }
+            1u32 => { v0 = a; v1 = r * a / 255u64; v2 = g * a / 255u64; v3 = b * a / 255u64 }
+            2u32 => { v0 = r; v1 = g; v2 = b }
+            3u32 => { v0 = (76u64 * r + 150u64 * g + 29u64 * b) / 255u64 }
+            4u32 => { v0 = b }
+            5u32 => { v0 = g }
+            6u32 => { v0 = r }
+            _ => { v0 = a }
+        }
+        let vs: [u64; 4] = [v0, v1, v2, v3]
+        for c in 0u64..count {
+            let bi = c * 256u64 + vs[c]
+            bins[bi] = bins[bi] + 1u32
+        }
+    }
+    for c in 0u64..count {
+        let _ = zero_guest(channels[c], 256u64 * 4u64)
+    }
+    for c in 0u64..count {
+        let dst = channels[c]
+        for i in 0u64..256u64 {
+            let p = dst + i * 4u64
+            let cur = port_guest_mem.GuestMemSys.rd_u32(p)
+            port_guest_mem.GuestMemSys.wr_u32(p, wrapping_add_u32(cur, bins[c * 256u64 + i]))
+        }
+    }
+    GP_OK
+}
+
+@overflow(wrap)
+priv fn wrapping_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn effect_roi(info: HostImageInfo, roi_va: u64, clip: bool) -> GdiRect needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if info.locked { fail gp_fail(GP_OBJECT_BUSY) }
+    if roi_va == 0u64 {
+        return GdiRect { left: 0i32, top: 0i32, right: info.width.to_i32(), bottom: info.height.to_i32() }
+    }
+    let rc = rd_gdi_rect(roi_va)?
+    if clip {
+        if rc.left < 0i32 { rc.left = 0i32 }
+        if rc.top < 0i32 { rc.top = 0i32 }
+        let w = info.width.to_i32()
+        let h = info.height.to_i32()
+        if rc.right > w { rc.right = w }
+        if rc.bottom > h { rc.bottom = h }
+    }
+    if rc.left < 0i32 || rc.top < 0i32 || rc.right <= rc.left || rc.bottom <= rc.top
+        || rc.right.to_u32() > info.width || rc.bottom.to_u32() > info.height
+    {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    rc
+}
+
+priv fn effect_snapshot_bgra(
+    bitmap: u64,
+    input: GdiRect,
+    output: GdiRect,
+) -> Vec<u8> needs { GdiplusBHost } fails { GpErr } {
+    let ow = gdi_rect_width(output).to_u64()
+    let oh = gdi_rect_height(output).to_u64()
+    let .Some(count) = checked_mul64(ow, oh) else { fail gp_fail(GP_OUT_OF_MEMORY) }
+    if count == 0u64 || count > MAX_OWNED_BYTES / 4u64 { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let src = GdiplusBHost.image_read_argb_rect(bitmap, input)?
+    let out = vec_zeroed(count * 4u64)
+    let iw = gdi_rect_width(input).to_u64()
+    let margin_x = (input.left - output.left).to_u64()
+    let margin_y = (input.top - output.top).to_u64()
+    let ih = gdi_rect_height(input).to_u64()
+    for y in 0u64..ih {
+        for x in 0u64..iw {
+            let c = src[y * iw + x]
+            let di = ((margin_y + y) * ow + (margin_x + x)) * 4u64
+            out.put_u32_le(di, c)
+        }
+    }
+    move out
+}
+
+@derive(Copy, Default)
+priv struct AuxState {
+    data_va: u64 = 0u64
+    size_va: u64 = 0u64
+    buffer: u64 = 0u64
+}
+
+priv fn aux_prepare(
+    mut st: GdiplusBState,
+    eff: EffectObj,
+    use_aux: i32,
+    data_va: u64,
+    size_va: u64,
+) -> AuxState needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if use_aux == 0i32 { return AuxState.default() }
+    if !guest_buf_ok(data_va, 8u64, true) || !guest_buf_ok(size_va, 4u64, true)
+        || ranges_overlap(data_va, 8u64, size_va, 4u64)
+    {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let has_lut = match eff.kind {
+        .BrightnessContrast | .ColorBalance | .Curve | .Levels | .HueSaturationLightness => true
+        _ => false
+    }
+    if !has_lut {
+        return AuxState { data_va, size_va, buffer: 0u64 }
+    }
+    let ramp = vec_zeroed(1024u64)
+    for i in 0u64..1024u64 {
+        ramp[i] = (i / 4u64).to_u8()
+    }
+    let dummy_poll = abort_poll_default()
+    effect_apply_pixels(mut st, eff, GdiRect { left: 0i32, top: 0i32, right: 256i32, bottom: 1i32 }, mut ramp, false, mut dummy_poll)?
+    if eff.kind == .HueSaturationLightness {
+        let h = effect_word(eff, 0u64)
+        let s = effect_word(eff, 1u64)
+        let l = effect_word(eff, 2u64)
+        let al = if l < 0i32 { -l } else { l }
+        if (h != 0i32 || s != 0i32) && al != 100i32 {
+            fail gp_fail(GP_NOT_IMPLEMENTED)
+        }
+    }
+    let buf = GdiplusBHost.gdip_alloc(1024u64)
+    if buf == 0u64 { fail gp_fail(GP_OUT_OF_MEMORY) }
+    if !GdiplusBHost.is_initialized() {
+        GdiplusBHost.gdip_free(buf)
+        fail gp_fail(GP_GDIPLUS_NOT_INITIALIZED)
+    }
+    if !guest_buf_ok(data_va, 8u64, true) || !guest_buf_ok(size_va, 4u64, true) {
+        GdiplusBHost.gdip_free(buf)
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let transposed = vec_zeroed(1024u64)
+    for v in 0u64..256u64 {
+        for c in 0u64..4u64 {
+            transposed[c * 256u64 + v] = ramp[v * 4u64 + c]
+        }
+    }
+    let _ = wr_bytes(buf, transposed)
+    AuxState { data_va, size_va, buffer: buf }
+}
+
+priv fn aux_publish(aux: AuxState) needs { port_guest_mem.GuestMemSys } {
+    if aux.data_va != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u64(aux.data_va, aux.buffer)
+        port_guest_mem.GuestMemSys.wr_u32(aux.size_va, if aux.buffer == 0u64 { 0u32 } else { 1024u32 })
+    }
+}
+
+priv fn aux_abort(aux: AuxState) needs { GdiplusBHost } {
+    if aux.buffer != 0u64 {
+        GdiplusBHost.gdip_free(aux.buffer)
+    }
+}
+
+pub fn gdip_bitmap_apply_effect(
+    mut st: GdiplusBState,
+    bitmap: u64,
+    handle: u64,
+    roi_va: u64,
+    use_aux: i32,
+    aux_data: u64,
+    aux_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    let eff = lookup_effect(st, handle) catch { GpErr { code } => return code }
+    if use_aux != 0i32 {
+        let .Some(info0) = GdiplusBHost.image_info(bitmap) else { return GP_INVALID_PARAMETER }
+        if info0.kind != IMAGE_TYPE_BITMAP { return GP_INVALID_PARAMETER }
+        match try effect_roi(info0, roi_va, false) {
+            .Err(GpErr { code }) => return code
+            .Ok(_) => ()
+        }
+    }
+    let aux = aux_prepare(mut st, eff, use_aux, aux_data, aux_size) catch { GpErr { code } => return code }
+    let .Some(info) = GdiplusBHost.image_info(bitmap) else {
+        aux_abort(aux)
+        return GP_INVALID_PARAMETER
+    }
+    if info.kind != IMAGE_TYPE_BITMAP || (!format_is_writable(info.format) && !is_indexed_format(info.format)) {
+        aux_abort(aux)
+        return GP_INVALID_PARAMETER
+    }
+    let area = effect_roi(info, roi_va, false) catch {
+        GpErr { code } => { aux_abort(aux); return code }
+    }
+    let bytes = effect_snapshot_bgra(bitmap, area, area) catch {
+        GpErr { code } => { aux_abort(aux); return code }
+    }
+    let poll = abort_poll_default()
+    match try effect_apply_pixels(mut st, eff, area, mut bytes, false, mut poll) {
+        .Err(GpErr { code }) => { aux_abort(aux); return code }
+        .Ok(()) => ()
+    }
+    let rc = GdiplusBHost.image_write_bgra_rect(bitmap, area, bytes)
+    if rc != GP_OK {
+        aux_abort(aux)
+        return rc
+    }
+    aux_publish(aux)
+    GP_OK
+}
+
+pub fn gdip_bitmap_create_apply_effect(
+    mut st: GdiplusBState,
+    inputs: u64,
+    count: i32,
+    handle: u64,
+    roi_va: u64,
+    output_rect_va: u64,
+    output_va: u64,
+    use_aux: i32,
+    aux_data: u64,
+    aux_size: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    let eff = lookup_effect(st, handle) catch { GpErr { code } => return code }
+    if count != 1i32
+        || !guest_buf_ok(inputs, 8u64, false)
+        || !guest_buf_ok(output_va, 8u64, true)
+        || (output_rect_va != 0u64 && !guest_buf_ok(output_rect_va, 16u64, true))
+        || ranges_overlap(output_va, 8u64, output_rect_va, 16u64)
+        || (use_aux != 0i32
+            && (ranges_overlap(aux_data, 8u64, output_va, 8u64)
+                || ranges_overlap(aux_data, 8u64, output_rect_va, 16u64)
+                || ranges_overlap(aux_size, 4u64, output_va, 8u64)
+                || ranges_overlap(aux_size, 4u64, output_rect_va, 16u64)))
+    {
+        return GP_INVALID_PARAMETER
+    }
+    let bitmap = port_guest_mem.GuestMemSys.rd_u64(inputs)
+    if use_aux != 0i32 {
+        let .Some(info0) = GdiplusBHost.image_info(bitmap) else { return GP_INVALID_PARAMETER }
+        if info0.kind != IMAGE_TYPE_BITMAP { return GP_INVALID_PARAMETER }
+        match try effect_roi(info0, roi_va, true) {
+            .Err(GpErr { code }) => return code
+            .Ok(_) => ()
+        }
+    }
+    let aux = aux_prepare(mut st, eff, use_aux, aux_data, aux_size) catch { GpErr { code } => return code }
+    if aux.buffer != 0u64
+        && (!guest_buf_ok(output_va, 8u64, true)
+            || (output_rect_va != 0u64 && !guest_buf_ok(output_rect_va, 16u64, true)))
+    {
+        aux_abort(aux)
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(info) = GdiplusBHost.image_info(bitmap) else {
+        aux_abort(aux)
+        return GP_INVALID_PARAMETER
+    }
+    if info.kind != IMAGE_TYPE_BITMAP {
+        aux_abort(aux)
+        return GP_INVALID_PARAMETER
+    }
+    let area = effect_roi(info, roi_va, true) catch {
+        GpErr { code } => { aux_abort(aux); return code }
+    }
+    let out_bounds = effect_output_bounds(eff, area) catch {
+        GpErr { code } => { aux_abort(aux); return code }
+    }
+    let bytes = effect_snapshot_bgra(bitmap, area, out_bounds) catch {
+        GpErr { code } => { aux_abort(aux); return code }
+    }
+    let expanded = out_bounds != area
+    let poll = abort_poll_default()
+    match try effect_apply_pixels(mut st, eff, out_bounds, mut bytes, expanded, mut poll) {
+        .Err(GpErr { code }) => { aux_abort(aux); return code }
+        .Ok(()) => ()
+    }
+    let ow = gdi_rect_width(out_bounds).to_u32()
+    let oh = gdi_rect_height(out_bounds).to_u32()
+    let created = GdiplusBHost.image_create_argb32(ow, oh, info.xres, info.yres, bytes)
+    if created.status != GP_OK {
+        aux_abort(aux)
+        return created.status
+    }
+    if output_rect_va != 0u64 {
+        let _ = (try wr_gdi_rect(output_rect_va, area)).is_ok()
+    }
+    let _ = wr_u64(output_va, created.handle)
+    aux_publish(aux)
+    GP_OK
+}
+
+pub fn draw_image_fx_internal(
+    mut st: GdiplusBState,
+    graphics: u64,
+    image: u64,
+    source_opt: Option<GpRectF>,
+    matrix: [f32; 6],
+    effect_handle: u64,
+    attrs_handle: u64,
+    unit_in: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(g) = GdiplusBHost.graphics_get(graphics) else { return GP_INVALID_PARAMETER }
+    let .Some(info) = GdiplusBHost.image_info(image) else { return GP_INVALID_PARAMETER }
+    if info.kind != IMAGE_TYPE_BITMAP { return GP_INVALID_PARAMETER }
+    let (rect, unit) = match source_opt {
+        .Some(r) => {
+            if unit_in > 6u32 { return GP_INVALID_PARAMETER }
+            (r, unit_in)
+        }
+        .None => (GpRectF { x: 0.0f32, y: 0.0f32, width: info.width.to_f32(), height: info.height.to_f32() }, UNIT_PIXEL)
+    }
+    let p0 = matrix_transform_pt(matrix, rect.x, rect.y)
+    let p1 = matrix_transform_pt(matrix, rect.x + rect.width, rect.y)
+    let p2 = matrix_transform_pt(matrix, rect.x, rect.y + rect.height)
+    if !std.f32.is_finite(p0.x) || !std.f32.is_finite(p0.y)
+        || !std.f32.is_finite(p1.x) || !std.f32.is_finite(p1.y)
+        || !std.f32.is_finite(p2.x) || !std.f32.is_finite(p2.y)
+    {
+        return GP_INVALID_PARAMETER
+    }
+    if effect_handle == 0u64 {
+        return draw_image_parallelogram(mut st, graphics, image, [p0, p1, p2], rect, unit, attrs_handle)
+    }
+    let eff = lookup_effect(st, effect_handle) catch { GpErr { code } => return code }
+    let adjustments = resolve_image_attributes(st, attrs_handle, 1u32) catch { GpErr { code } => return code }
+    let poll = abort_poll_new(st, graphics, image, 0u64, 0u64) catch { GpErr { code } => return code }
+    if g.dc_locked { return GP_OBJECT_BUSY }
+    let combined = matrix_multiply(matrix, g.world_transform)
+    if poll.enabled {
+        match try abort_poll_check(mut st, poll) {
+            .Err(GpErr { code }) => return code
+            .Ok(()) => ()
+        }
+    }
+    let .Some(info2) = GdiplusBHost.image_info(image) else { return GP_INVALID_PARAMETER }
+    if info2.locked { return GP_OBJECT_BUSY }
+    let sx = unit_factor(unit, info2.xres)
+    let sy = unit_factor(unit, info2.yres)
+    let area = GdiRect { left: 0i32, top: 0i32, right: info2.width.to_i32(), bottom: info2.height.to_i32() }
+    let out_bounds = effect_output_bounds(eff, area) catch { GpErr { code } => return code }
+    let bytes = effect_snapshot_bgra(image, area, out_bounds) catch { GpErr { code } => return code }
+    let npix = bytes.len() / 4u64
+    if abort_poll_due(mut poll, npix) {
+        match try abort_poll_check(mut st, poll) {
+            .Err(GpErr { code }) => return code
+            .Ok(()) => ()
+        }
+    }
+    match try effect_apply_pixels(mut st, eff, out_bounds, mut bytes, out_bounds != area, mut poll) {
+        .Err(GpErr { code }) => return code
+        .Ok(()) => ()
+    }
+    let pixels = vec_u32_zeroed(npix)
+    for i in 0u64..npix {
+        let c = slice_u32_le(bytes, i * 4u64)
+        pixels[i] = match adjustments {
+            .Some(adj) => resolved_effects_apply(adj, c)
+            .None => c
+        }
+    }
+    if adjustments.is_some() && abort_poll_due(mut poll, npix) {
+        match try abort_poll_check(mut st, poll) {
+            .Err(GpErr { code }) => return code
+            .Ok(()) => ()
+        }
+    }
+    let ow = gdi_rect_width(out_bounds).to_u32()
+    let oh = gdi_rect_height(out_bounds).to_u32()
+    let pad = (0i32 - out_bounds.left).to_f32()
+    let dst_rect = if source_opt.is_none() {
+        GpRectF { x: out_bounds.left.to_f32(), y: out_bounds.top.to_f32(), width: ow.to_f32(), height: oh.to_f32() }
+    } else {
+        rect
+    }
+    let src_rect = GpRectF {
+        x: dst_rect.x * sx + pad
+        y: dst_rect.y * sy + pad
+        width: dst_rect.width * sx
+        height: dst_rect.height * sy
+    }
+    GdiplusBHost.draw_argb_snapshot(
+        graphics,
+        combined,
+        ow,
+        oh,
+        pixels,
+        dst_rect,
+        src_rect,
+        adjustments,
+        g.interpolation_mode == INTERP_NEAREST,
+        g.compositing_mode == 1u32,
+    )
+}
+
+pub fn gdip_draw_image_fx(
+    mut st: GdiplusBState,
+    graphics: u64,
+    image: u64,
+    source_va: u64,
+    transform: u64,
+    handle: u64,
+    attributes: u64,
+    unit: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let src_opt: Option<GpRectF> = if source_va == 0u64 {
+        .None
+    } else {
+        if unit > 6u32 { return GP_INVALID_PARAMETER }
+        let r = rd_rectf(source_va) catch { GpErr { code } => return code }
+        .Some(r)
+    }
+    let matrix = if transform == 0u64 {
+        MATRIX_IDENTITY
+    } else {
+        let .Some(m) = GdiplusBHost.matrix_get(transform) else { return GP_INVALID_PARAMETER }
+        m
+    }
+    draw_image_fx_internal(mut st, graphics, image, src_opt, matrix, handle, attributes, unit)
+}

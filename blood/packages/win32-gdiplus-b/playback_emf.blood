@@ -1,0 +1,937 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Plain EMR playback DC state, coordinate mapping, palettes, objects, save/
+// restore, paths, and vector shape records.
+// Ported from crates/win32-rt/src/misc/gdiplus/playback.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdi32/enhmetafile.c and
+// dlls/win32u/{bitblt,dib,mapping,painting,dc,path}.c.
+// Copyright (C) 1993-1994, 2011 Alexandre Julliard, 1997 Bertho A. Stultiens,
+// 1997-1998 Martin Boehme, 1998 Douglas Ridgway, 1999, 2011 Huw D M Davies,
+// 2005 Dmitry Timoshkov and the Wine authors.
+
+namespace win32_gdiplus_b
+
+pub fn dc_hpal(ds: DcState) -> u64 needs { GdiplusBHost } {
+    if ds.palette != 0u64 { ds.palette } else { GdiplusBHost.gdi_get_stock_object(15i32) }
+}
+
+pub fn dc_resolve_color(ds: DcState, color_in: u32) -> u32 needs { GdiplusBHost } fails { GpErr } {
+    let color = color_in
+    if (color >> 24u32) == 1u32 {
+        let idx = color & 0xFFFFu32
+        let .Some(entries) = GdiplusBHost.gdi_get_palette_entries(dc_hpal(ds), idx, 1u32) else {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+        if entries.is_empty() { fail gp_fail(GP_INVALID_PARAMETER) }
+        color = entries[0u64]
+    }
+    colorref_to_argb(color)
+}
+
+pub fn dc_color(st: GdiplusBState, p: PlaybackSession, ds: DcState, color: u32, adjust: u32) -> u32 needs { GdiplusBHost } fails { GpErr } {
+    pb_color(st, p, dc_resolve_color(ds, color)?, adjust)?
+}
+
+pub fn emf_font_from_dc(mut st: GdiplusBState, mut p: PlaybackSession, stock: Option<i32>, lf: Option<Vec<u8>>, mapper_flags: u32) -> EmfFont needs { GdiplusBHost } fails { GpErr } {
+    let angle = 0.0f32
+    let orientation = 0.0f32
+    let requested = 0u32
+    let scale = 1.0f32
+    let charset = 1u8
+    if lf is .Some(bytes) {
+        gp_require(bytes.len() >= 92u64)?
+        let height = slice_i32_le(bytes, 0u64)
+        let width = slice_i32_le(bytes, 4u64)
+        let esc = slice_i32_le(bytes, 8u64)
+        let ori = slice_i32_le(bytes, 12u64)
+        gp_require(i32_abs_u32(height) <= MAX_IMAGE_DIM && i32_abs_u32(width) <= MAX_IMAGE_DIM)?
+        if height != 0i32 { requested = i32_abs_u32(width) }
+        angle = (0i32 - (esc % 3600i32)).to_f32() / 10.0f32
+        orientation = (0i32 - (ori % 3600i32)).to_f32() / 10.0f32
+        charset = bytes[23u64]
+    }
+    let hdc = GdiplusBHost.gdi_create_compat_dc()
+    if hdc == 0u64 { fail gp_fail(GP_OUT_OF_MEMORY) }
+    if GdiplusBHost.gdi_set_mapper_flags(hdc, mapper_flags) == 0xFFFF_FFFFu32 {
+        GdiplusBHost.gdi_delete_dc(hdc)
+        fail gp_fail(GP_GENERIC_ERROR)
+    }
+    let fh = match lf {
+        .Some(bytes) => {
+            if requested != 0u32 {
+                let probe = slice_sub(bytes, 0u64, 92u64)
+                for i in 4u64..16u64 { probe[i] = 0u8 }
+                let ave = GdiplusBHost.gdi_measure_ave_char_width(hdc, probe)
+                if ave <= 0i32 {
+                    GdiplusBHost.gdi_delete_dc(hdc)
+                    fail gp_fail(GP_GENERIC_ERROR)
+                }
+                scale = requested.to_f32() / ave.to_f32()
+            }
+            create_font_from_logfont_w_slice(mut st, hdc, bytes) catch {
+                e => { GdiplusBHost.gdi_delete_dc(hdc); fail e }
+            }
+        }
+        .None => {
+            if stock is .Some(idx) {
+                let sh = GdiplusBHost.gdi_get_stock_object(idx)
+                if sh == 0u64 || GdiplusBHost.gdi_select_object(hdc, sh) == 0u64 {
+                    GdiplusBHost.gdi_delete_dc(hdc)
+                    fail gp_fail(GP_INVALID_PARAMETER)
+                }
+            }
+            let .Some(cur_lf) = GdiplusBHost.gdi_get_current_font_logfont(hdc) else {
+                GdiplusBHost.gdi_delete_dc(hdc)
+                fail gp_fail(GP_GENERIC_ERROR)
+            }
+            create_font_from_logfont_w_slice(mut st, hdc, cur_lf) catch {
+                e => { GdiplusBHost.gdi_delete_dc(hdc); fail e }
+            }
+        }
+    }
+    GdiplusBHost.gdi_delete_dc(hdc)
+    p.owned_gdip.push(PbObject { kind: .Font, handle: fh, cost: 0u64 })
+    EmfFont { handle: fh, angle, orientation, scale, charset }
+}
+
+priv fn pattern_create_texture(mut st: GdiplusBState, p: PlaybackSession, w: u32, h: u32, pixels: [u8]) -> u64 needs { GdiplusBHost } fails { GpErr } {
+    let img_res = GdiplusBHost.image_create_argb32(w, h, 96.0f32, 96.0f32, pixels)
+    gp_check(img_res.status)?
+    let br_res = GdiplusBHost.brush_create_texture(img_res.handle, 0u32, p.attrs_handle, w.to_i32(), h.to_i32())
+    let _ = GdiplusBHost.image_dispose(img_res.handle)
+    gp_check(br_res.status)?
+    let rc = GdiplusBHost.brush_set_texture_wrap(br_res.handle, 0u32)
+    if rc != GP_OK {
+        pb_dispose_obj(mut st, PbObject { kind: .Brush, handle: br_res.handle, cost: 0u64 })
+        fail gp_fail(rc)
+    }
+    br_res.handle
+}
+
+priv fn pattern_from_dib(
+    mut st: GdiplusBState,
+    mut p: PlaybackSession,
+    ds: DcState,
+    ty: u32,
+    usage: u32,
+    info: [u8],
+    bits: [u8],
+) -> EmfPatternData needs { GdiplusBHost } fails { GpErr } {
+    let is_mono = ty == 93u32
+    let decoded = GdiplusBHost.dib_decode_record(info, bits, usage, dc_hpal(ds), 0xFF00_0000u32, 0xFFFF_FFFFu32, is_mono, false, 255u8, false, 0u32)?
+    if decoded.sparse { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    if is_mono || usage != 0u32 {
+        pb_charge_emf(mut p, info.len() + bits.len())?
+        return EmfPatternData {
+            is_indexed: true
+            texture_handle: 0u64
+            info: slice_sub(info, 0u64, info.len())
+            bits: slice_sub(bits, 0u64, bits.len())
+            mono: is_mono
+            direct: usage == 2u32
+        }
+    }
+    let sz = decoded.width.to_u64() * decoded.height.to_u64() * 4u64
+    pb_charge_emf(mut p, if p.attrs_handle != 0u64 { sz * 2u64 } else { sz })?
+    let th = pattern_create_texture(mut st, p, decoded.width, decoded.height, decoded.pixels)?
+    p.owned_gdip.push(PbObject { kind: .Brush, handle: th, cost: 0u64 })
+    EmfPatternData { is_indexed: false, texture_handle: th, info: [], bits: [], mono: false, direct: false }
+}
+
+pub fn emf_brush_create(mut st: GdiplusBState, p: PlaybackSession, ds: DcState, brush: EmfBrush, adjust: u32) -> u64 needs { GdiplusBHost } fails { GpErr } {
+    match brush {
+        .Null => 0u64
+        .Solid(color) => {
+            let c = dc_color(st, p, ds, color, adjust)?
+            let res = GdiplusBHost.brush_create_solid(c)
+            gp_check(res.status)?
+            res.handle
+        }
+        .Hatch(style, color) => {
+            let fg = dc_color(st, p, ds, color, adjust)?
+            let bg = if ds.opaque { dc_color(st, p, ds, ds.background, adjust)? } else { 0u32 }
+            let res = GdiplusBHost.brush_create_hatch(style, fg, bg)
+            gp_check(res.status)?
+            res.handle
+        }
+        .Pattern(pat) => {
+            let th = if !pat.is_indexed {
+                let res = GdiplusBHost.brush_clone(pat.texture_handle)
+                gp_check(res.status)?
+                res.handle
+            } else {
+                let fg = if pat.mono { dc_resolve_color(ds, ds.text_color)? } else { 0u32 }
+                let bg = if pat.mono { dc_resolve_color(ds, ds.background)? } else { 0u32 }
+                let u = if pat.direct { 2u32 } else { 1u32 }
+                let dec = GdiplusBHost.dib_decode_record(pat.info, pat.bits, u, dc_hpal(ds), fg, bg, pat.mono, false, 255u8, false, 0u32)?
+                pattern_create_texture(mut st, p, dec.width, dec.height, dec.pixels)?
+            }
+            let .Some(g) = GdiplusBHost.graphics_get(p.graphics) else {
+                let _ = GdiplusBHost.brush_delete(th)
+                fail gp_fail(GP_INVALID_PARAMETER)
+            }
+            let (ox, oy) = get_graphics_origin(st, p.graphics)
+            let .Some(inv) = matrix_invert(graphics_device_transform(g)) else {
+                let _ = GdiplusBHost.brush_delete(th)
+                fail gp_fail(GP_INVALID_PARAMETER)
+            }
+            let m = matrix_translate(inv, ox.to_f32(), oy.to_f32(), MATRIX_ORDER_PREPEND) catch {
+                e => { let _ = GdiplusBHost.brush_delete(th); fail e }
+            }
+            let rc = GdiplusBHost.brush_set_texture_transform(th, m)
+            if rc != GP_OK { let _ = GdiplusBHost.brush_delete(th); fail gp_fail(rc) }
+            th
+        }
+    }
+}
+
+pub fn emf_pen_create(mut st: GdiplusBState, p: PlaybackSession, ds: DcState, pen: EmfPen) -> u64 needs { GdiplusBHost } fails { GpErr } {
+    let style = pen.style & 15u32
+    if style == 5u32 { return 0u64 }
+    let width = if pen.width == 0.0f32 { 1.0f32 } else { pen.width }
+    let unit = if pen.width == 0.0f32 { UNIT_PIXEL } else { UNIT_WORLD }
+    let bh = emf_brush_create(mut st, p, ds, pen.brush, 3u32)?
+    if bh == 0u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    let res = GdiplusBHost.pen_create2(bh, width, unit)
+    let _ = GdiplusBHost.brush_delete(bh)
+    gp_check(res.status)?
+    let h = res.handle
+    let rc = if style <= 4u32 {
+        GdiplusBHost.pen_set_u32(h, 5u32, style)
+    } else if style == 6u32 {
+        GdiplusBHost.pen_set_u32(h, 9u32, 1u32)
+    } else if style == 7u32 {
+        if pen.pattern.is_empty() { GP_INVALID_PARAMETER } else { GdiplusBHost.pen_set_f32_array(h, 8u32, pen.pattern) }
+    } else if style == 8u32 {
+        let alt: [f32; 2] = [1.0f32, 1.0f32]
+        GdiplusBHost.pen_set_f32_array(h, 8u32, alt)
+    } else {
+        GP_NOT_IMPLEMENTED
+    }
+    let cap = match pen.style & 0xF00u32 { 0u32 => 2u32, 0x100u32 => 1u32, 0x200u32 => 0u32, _ => { rc = GP_INVALID_PARAMETER; 0u32 } }
+    let join = match pen.style & 0xF000u32 { 0u32 => 2u32, 0x1000u32 => 1u32, 0x2000u32 => 0u32, _ => { rc = GP_INVALID_PARAMETER; 0u32 } }
+    if rc == GP_OK { rc = GdiplusBHost.pen_set_u32(h, 1u32, cap) }
+    if rc == GP_OK { rc = GdiplusBHost.pen_set_u32(h, 2u32, cap) }
+    if rc == GP_OK { rc = GdiplusBHost.pen_set_u32(h, 3u32, join) }
+    if rc == GP_OK { rc = GdiplusBHost.pen_set_f32(h, 4u32, ds.miter) }
+    if rc != GP_OK { let _ = GdiplusBHost.pen_delete(h); fail gp_fail(rc) }
+    h
+}
+
+pub fn dc_path_position(dc: EmfDc) -> GpPointF {
+    match dc.path {
+        .Some(dp) if dp.open => dp.position
+        _ => dc.state.position
+    }
+}
+
+pub fn dc_move_position(mut dc: EmfDc, pt: GpPointF) {
+    if dc.path is .Some(dp) {
+        if dp.open {
+            dc.path = .Some(DcPath { handle: dp.handle, cost: dp.cost, open: true, position: pt })
+        }
+    }
+    dc.state.position = pt
+}
+
+priv fn dc_rebase_path(mut dp: DcPath, old: [f32; 6], new_m: [f32; 6], mut budget: u64) -> DcPath needs { GdiplusBHost } fails { GpErr } {
+    if matrix_eq(old, new_m) { return dp }
+    let .Some(inv) = matrix_invert(new_m) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let m = matrix_multiply(old, inv)
+    gp_require(matrix_is_finite(m))?
+    let np = matrix_transform_pt(m, dp.position.x, dp.position.y)
+    gp_require(std.f32.is_finite(np.x) && std.f32.is_finite(np.y))?
+    let .Some(pd) = GdiplusBHost.path_get(dp.handle) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    if pd.entries.len() > budget { fail gp_fail(GP_OUT_OF_MEMORY) }
+    for i in 0u64..pd.entries.len() {
+        let q = matrix_transform_pt(m, pd.entries[i].point.x, pd.entries[i].point.y)
+        gp_require(std.f32.is_finite(q.x) && std.f32.is_finite(q.y))?
+        pd.entries[i].point = q
+    }
+    budget -= pd.entries.len()
+    gp_check(GdiplusBHost.path_set(dp.handle, pd))?
+    dp.position = np
+    dp
+}
+
+priv fn dc_update_mapping(p: PlaybackSession, mut dc: EmfDc, next: DcState) needs { GdiplusBHost } fails { GpErr } {
+    let w = next.window_ext
+    let v = next.viewport_ext
+    gp_require(w.x != 0.0f32 && w.y != 0.0f32 && v.x != 0.0f32 && v.y != 0.0f32)?
+    let sx = v.x / w.x
+    let sy = v.y / w.y
+    let map_m: [f32; 6] = [sx, 0.0f32, 0.0f32, sy, next.viewport.x - next.window.x * sx, next.viewport.y - next.window.y * sy]
+    let m = matrix_multiply(matrix_multiply(next.world, map_m), dc.original.world_transform)
+    let .Some(g) = GdiplusBHost.graphics_get(p.graphics) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    if (next.layout & 1u32) != 0u32 {
+        let (left, right) = match g.target_kind {
+            .Image => (0i32, g.target_bounds.right)
+            .Hdc => (0i32, GdiplusBHost.gdi_dc_layout_width(g.target_handle) ?? (fail gp_fail(GP_INVALID_PARAMETER)))
+            .Recording => {
+                let .Some(fb) = GdiplusBHost.graphics_recording_frame_bounds(p.graphics) else {
+                    fail gp_fail(GP_NOT_IMPLEMENTED)
+                }
+                (fb.left, fb.right)
+            }
+        }
+        gp_require(right > left)?
+        let edge = left.to_f32() + right.to_f32()
+        m = matrix_multiply(m, [-1.0f32, 0.0f32, 0.0f32, 1.0f32, edge - 1.0f32, 0.0f32])
+    }
+    gp_require(matrix_is_finite(m))?
+    if dc.path.take() is .Some(dp_in) {
+        let dp = dp_in
+        let b = dc.rebase_budget
+        let rebased = dc_rebase_path(mut dp, g.world_transform, m, mut b) catch {
+            e => { dc.path = .Some(dp); fail e }
+        }
+        dc.rebase_budget = b
+        dc.path = .Some(rebased)
+    }
+    g.world_transform = m
+    gp_check(GdiplusBHost.graphics_set(p.graphics, g))?
+    dc.state = next.clone()
+}
+
+pub fn dc_mapping(p: PlaybackSession, mut dc: EmfDc, ty: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let next = dc.state.clone()
+    match ty {
+        9u32 | 11u32 => {
+            let sz = pb_point(data, mut r, false)?
+            if next.mapping >= 7u32 {
+                gp_require(sz.x != 0.0f32 && sz.y != 0.0f32)?
+                if ty == 9u32 { next.window_ext = sz } else { next.viewport_ext = sz }
+            }
+        }
+        10u32 => { next.window = pb_point(data, mut r, false)? }
+        12u32 => { next.viewport = pb_point(data, mut r, false)? }
+        17u32 => {
+            let mode = pb_u32(data, mut r)?
+            gp_require(mode >= 1u32 && mode <= 8u32)?
+            if mode == 1u32 {
+                next.window_ext = GpPointF { x: 1.0f32, y: 1.0f32 }
+                next.viewport_ext = GpPointF { x: 1.0f32, y: 1.0f32 }
+            } else if mode != 8u32 && !(mode == 7u32 && next.mapping == 7u32) {
+                let res = if dc.has_device { dc.dev_res } else { GpPointF { x: p.dpi_x * 10.0f32, y: p.dpi_y * 10.0f32 } }
+                let mm = if dc.has_device { dc.dev_mm } else { GpPointF { x: 254.0f32, y: 254.0f32 } }
+                let units = match mode { 2u32 | 7u32 => 254.0f32, 3u32 => 2540.0f32, 4u32 => 100.0f32, 5u32 => 1000.0f32, _ => 1440.0f32 }
+                next.window_ext = GpPointF { x: std.f32.round(mm.x * units / 25.4f32), y: std.f32.round(mm.y * units / 25.4f32) }
+                next.viewport_ext = GpPointF { x: res.x, y: -res.y }
+            }
+            if (next.layout & 1u32) == 0u32 { next.mapping = mode }
+        }
+        31u32 | 32u32 => {
+            let xn = pb_i32(data, mut r)?
+            let xd = pb_i32(data, mut r)?
+            let yn = pb_i32(data, mut r)?
+            let yd = pb_i32(data, mut r)?
+            if next.mapping >= 7u32 {
+                gp_require(xn != 0i32 && xd != 0i32 && yn != 0i32 && yd != 0i32)?
+                let cur = if ty == 31u32 { next.viewport_ext } else { next.window_ext }
+                let sx = std.f64.trunc(cur.x.to_f64() * xn.to_f64() / xd.to_f64())
+                let sy = std.f64.trunc(cur.y.to_f64() * yn.to_f64() / yd.to_f64())
+                gp_require(sx >= -2147483648.0f64 && sx <= 2147483647.0f64 && sy >= -2147483648.0f64 && sy <= 2147483647.0f64)?
+                let out_ext = GpPointF { x: if sx == 0.0f64 { 1.0f32 } else { sx.to_f32() }, y: if sy == 0.0f64 { 1.0f32 } else { sy.to_f32() } }
+                if ty == 31u32 { next.viewport_ext = out_ext } else { next.window_ext = out_ext }
+            }
+        }
+        115u32 => {
+            let layout = pb_u32(data, mut r)?
+            if (layout & (0xFFFF_FFFFu32 ^ 9u32)) != 0u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+            next.layout = layout
+            if (layout & 1u32) != 0u32 { next.mapping = 8u32 }
+        }
+        35u32 => { next.world = pb_matrix(data, mut r)? }
+        36u32 => {
+            let m = pb_matrix(data, mut r)?
+            next.world = match pb_u32(data, mut r)? {
+                1u32 => MATRIX_IDENTITY
+                2u32 => matrix_multiply(m, next.world)
+                3u32 => matrix_multiply(next.world, m)
+                4u32 => m
+                _ => fail gp_fail(GP_INVALID_PARAMETER)
+            }
+        }
+        _ => fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    pb_end(r)?
+    if next.mapping == 7u32 && (ty == 9u32 || ty == 11u32 || ty == 31u32 || ty == 32u32) {
+        let x = std.f64.abs(next.viewport_ext.x.to_f64() / next.window_ext.x.to_f64() / p.dpi_x.to_f64())
+        let y = std.f64.abs(next.viewport_ext.y.to_f64() / next.window_ext.y.to_f64() / p.dpi_y.to_f64())
+        gp_require(x > 0.0f64 && y > 0.0f64 && std.f64.is_finite(x) && std.f64.is_finite(y))?
+        if x > y {
+            let rv = std.f64.floor(next.viewport_ext.x.to_f64() * (y / x) + 0.5f64).to_f32()
+            next.viewport_ext.x = if rv == 0.0f32 { std.f32.copysign(1.0f32, next.viewport_ext.x) } else { rv }
+        } else {
+            let rv = std.f64.floor(next.viewport_ext.y.to_f64() * (x / y) + 0.5f64).to_f32()
+            next.viewport_ext.y = if rv == 0.0f32 { std.f32.copysign(1.0f32, next.viewport_ext.y) } else { rv }
+        }
+    }
+    dc_update_mapping(p, mut dc, next)?
+}
+
+pub fn dc_mode(mut dc: EmfDc, ty: u32, data: [u8]) fails { GpErr } {
+    let r = pb_reader_new(data)
+    let val = pb_u32(data, mut r)?
+    pb_end(r)?
+    match ty {
+        16u32 => { dc.state.mapper_flags = val }
+        18u32 => { gp_require(val == 1u32 || val == 2u32)?; dc.state.opaque = val == 2u32 }
+        19u32 => { gp_require(val == 1u32 || val == 2u32)?; dc.state.fill_mode = val - 1u32 }
+        20u32 => { gp_require(val >= 1u32 && val <= 16u32)?; dc.state.rop2 = val }
+        21u32 => { gp_require(val >= 1u32 && val <= 4u32)?; dc.state.stretch_mode = val }
+        22u32 => { dc.state.text_align = val }
+        24u32 => { dc.state.text_color = val }
+        25u32 => { dc.state.background = val }
+        57u32 => { gp_require(val == 1u32 || val == 2u32)?; dc.state.clockwise = val == 2u32 }
+        58u32 => {
+            let lim = std.f32.from_bits(val)
+            gp_require(lim >= 1.0f32 && std.f32.is_finite(lim))?
+            dc.state.miter = lim
+        }
+        _ => fail gp_fail(GP_INVALID_PARAMETER)
+    }
+}
+
+pub fn dc_get_object(mut st: GdiplusBState, mut p: PlaybackSession, dc: EmfDc, id: u32) -> EmfObject needs { GdiplusBHost } fails { GpErr } {
+    if (id & 0x8000_0000u32) == 0u32 {
+        let .Some(obj) = p.emf_objects.lookup(id) else { fail gp_fail(GP_INVALID_PARAMETER) }
+        return move obj
+    }
+    let idx = id & 0x7FFF_FFFFu32
+    match idx {
+        0u32 => .Brush(.Solid(0x00FF_FFFFu32))
+        1u32 => .Brush(.Solid(0x00C0_C0C0u32))
+        2u32 => .Brush(.Solid(0x0080_8080u32))
+        3u32 => .Brush(.Solid(0x0040_4040u32))
+        4u32 => .Brush(.Solid(0u32))
+        5u32 => .Brush(.Null)
+        6u32 => .Pen(emf_pen_stock(0x00FF_FFFFu32))
+        7u32 | 19u32 => .Pen(emf_pen_stock(0u32))
+        8u32 => .Pen(EmfPen { style: 5u32, width: 0.0f32, brush: .Solid(0u32), pattern: [] })
+        10u32 | 11u32 | 12u32 | 13u32 | 14u32 | 16u32 | 17u32 => .Font(emf_font_from_dc(mut st, mut p, .Some(idx.to_i32()), .None, dc.state.mapper_flags)?)
+        18u32 => .Brush(.Solid(0x00FF_FFFFu32))
+        _ => fail gp_fail(GP_NOT_IMPLEMENTED)
+    }
+}
+
+priv fn validate_pal_entries(data: [u8], start: u64, count: u64) fails { GpErr } {
+    for i in 0u64..count {
+        let fl = data[start + i * 4u64 + 3u64]
+        gp_require((fl & (0xFFu8 ^ 7u8)) == 0u8)?
+        if (fl & 2u8) != 0u8 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+    }
+}
+
+pub fn dc_palette(mut st: GdiplusBState, mut p: PlaybackSession, mut dc: EmfDc, ty: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    if ty == 52u32 {
+        pb_end(r)?
+        gp_require(GdiplusBHost.gdi_realize_palette(dc_hpal(dc.state)))?
+        return
+    }
+    let id = pb_u32(data, mut r)?
+    if ty == 48u32 {
+        pb_end(r)?
+        if id == 0x8000_000Fu32 {
+            dc.state.palette = 0u64
+        } else {
+            let .Palette(hp) = dc_get_object(mut st, mut p, dc, id)? else { fail gp_fail(GP_INVALID_PARAMETER) }
+            dc.state.palette = hp
+        }
+        return
+    }
+    gp_require(id > 0u32 && id < 0xFFFFu32)?
+    if ty == 49u32 {
+        let raw_start = r.pos
+        let spec = pb_u32(data, mut r)?
+        let n = (spec >> 16u32).to_u64()
+        gp_require((spec & 0xFFFFu32) == 0x300u32 && n > 0u64 && pb_rem(r) == n * 4u64)?
+        validate_pal_entries(data, r.pos, n)?
+        pb_charge_emf(mut p, n * 8u64)?
+        let hp = GdiplusBHost.gdi_create_palette(slice_sub(data, raw_start, data.len() - raw_start))
+        if hp == 0u64 { fail gp_fail(GP_OUT_OF_MEMORY) }
+        p.owned_gdi.push(hp)
+        p.emf_objects.insert(id, .Palette(hp))
+        return
+    }
+    let .Palette(hp) = dc_get_object(mut st, mut p, dc, id)? else { fail gp_fail(GP_INVALID_PARAMETER) }
+    if ty == 50u32 {
+        let start = pb_u32(data, mut r)?
+        let n = pb_u32(data, mut r)?
+        let .Some(cap) = GdiplusBHost.gdi_palette_entry_count(hp) else { fail gp_fail(GP_INVALID_PARAMETER) }
+        gp_require(start < cap && n != 0u32 && n <= cap - start && pb_rem(r) == n.to_u64() * 4u64)?
+        validate_pal_entries(data, r.pos, n.to_u64())?
+        gp_require(GdiplusBHost.gdi_set_palette_entries(hp, start, slice_sub(data, r.pos, pb_rem(r))) == n)?
+    } else {
+        let n = pb_u32(data, mut r)?
+        pb_end(r)?
+        gp_require(n > 0u32 && n <= 0xFFFFu32)?
+        pb_charge_emf(mut p, n.to_u64() * 8u64)?
+        if !GdiplusBHost.gdi_resize_palette(hp, n) { fail gp_fail(GP_OUT_OF_MEMORY) }
+    }
+}
+
+pub fn dc_object(mut st: GdiplusBState, mut p: PlaybackSession, mut dc: EmfDc, ty: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let id = pb_u32(data, mut r)?
+    if ty == 37u32 {
+        pb_end(r)?
+        match dc_get_object(mut st, mut p, dc, id)? {
+            .Pen(pen) => { dc.state.pen = move pen }
+            .Brush(br) => { dc.state.brush = move br }
+            .Font(fn_) => { dc.state.has_font = true; dc.state.font = fn_ }
+            .Palette(_) => fail gp_fail(GP_INVALID_PARAMETER)
+        }
+        return
+    }
+    gp_require(id > 0u32 && id < 0xFFFFu32)?
+    if ty == 40u32 {
+        pb_end(r)?
+        gp_require(p.emf_objects.remove(id).is_some())?
+        return
+    }
+    let obj: EmfObject = match ty {
+        38u32 => {
+            let style = pb_u32(data, mut r)?
+            let width = i32_abs_u32(pb_i32(data, mut r)?).to_f32()
+            let _ = pb_i32(data, mut r)?
+            let color = pb_u32(data, mut r)?
+            if (style & 15u32) > 8u32 || (style & 15u32) == 7u32 { fail gp_fail(GP_NOT_IMPLEMENTED) }
+            .Pen(EmfPen { style, width, brush: .Solid(color), pattern: [] })
+        }
+        39u32 => {
+            let style = pb_u32(data, mut r)?
+            let color = pb_u32(data, mut r)?
+            let hatch = pb_u32(data, mut r)?
+            match style {
+                0u32 => .Brush(.Solid(color))
+                1u32 => .Brush(.Null)
+                2u32 => { gp_require(hatch <= 5u32)?; .Brush(.Hatch(hatch, color)) }
+                _ => fail gp_fail(GP_NOT_IMPLEMENTED)
+            }
+        }
+        82u32 => {
+            let s = pb_take(mut r, 92u64)?
+            let _ = pb_take(mut r, pb_rem(r))?
+            .Font(emf_font_from_dc(mut st, mut p, .None, .Some(slice_sub(data, s, 92u64)), dc.state.mapper_flags)?)
+        }
+        93u32 | 94u32 => {
+            let usage = pb_u32(data, mut r)?
+            let off = pb_offsets_read(data, mut r)?
+            if ty == 94u32 { gp_require(checked_add64(off.info.to_u64(), off.info_len.to_u64()) == .Some(off.bits.to_u64()))? }
+            let (is, il, bs, bl) = pb_offsets_spans(off, data.len(), r.pos)?
+            let _ = pb_take(mut r, pb_rem(r))?
+            .Brush(.Pattern(pattern_from_dib(mut st, mut p, dc.state, ty, usage, slice_sub(data, is, il), slice_sub(data, bs, bl))?))
+        }
+        95u32 => {
+            let off = pb_offsets_read(data, mut r)?
+            let style = pb_u32(data, mut r)?
+            let width = pb_u32(data, mut r)?
+            let kind = pb_u32(data, mut r)?
+            let color = pb_u32(data, mut r)?
+            let hatch = pb_u32(data, mut r)?
+            let n = pb_u32(data, mut r)?.to_u64()
+            gp_require(n <= 1024u64 && n <= pb_rem(r) / 4u64)?
+            let geom = (style & 0x10000u32) != 0u32
+            gp_require((style & 15u32) <= 8u32 && ((style & 15u32) != 7u32 || n != 0u64))?
+            let pat: Vec<f32> = Vec.with_capacity(n)
+            let div = (if width > 1u32 { width } else { 1u32 }).to_f32()
+            for _ in 0u64..n {
+                pat.push(pb_u32(data, mut r)?.to_f32() / div)
+            }
+            let br: EmfBrush = if kind == 3u32 || kind == 5u32 || kind == 6u32 {
+                let (is, il, bs, bl) = pb_offsets_spans(off, data.len(), r.pos)?
+                let _ = pb_take(mut r, pb_rem(r))?
+                .Pattern(pattern_from_dib(mut st, mut p, dc.state, if kind == 3u32 { 93u32 } else { 95u32 }, color & 0xFFFFu32, slice_sub(data, is, il), slice_sub(data, bs, bl))?)
+            } else {
+                gp_require(off.info_len == 0u32 && off.bits_len == 0u32)?
+                if n == 0u64 && pb_rem(r) == 4u64 { let _ = pb_u32(data, mut r)? }
+                match kind {
+                    0u32 => .Solid(color)
+                    1u32 => { gp_require((style & 15u32) == 5u32)?; .Null }
+                    2u32 => { gp_require(hatch <= 5u32)?; .Hatch(hatch, color) }
+                    _ => fail gp_fail(GP_NOT_IMPLEMENTED)
+                }
+            }
+            .Pen(EmfPen { style, width: if geom { width.to_f32() } else { 0.0f32 }, brush: move br, pattern: move pat })
+        }
+        _ => fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    pb_end(r)?
+    p.emf_objects.insert(id, move obj)
+}
+
+pub fn dc_save(mut st: GdiplusBState, mut p: PlaybackSession, mut dc: EmfDc, ty: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    if ty == 33u32 {
+        pb_end(r)?
+        if dc.saved.len() >= MAX_PLAYBACK_STACK { fail gp_fail(GP_OUT_OF_MEMORY) }
+        let saved_path: Option<DcPath> = match dc.path {
+            .None => .None
+            .Some(dp) => {
+                let used = 0u64
+                for i in 0u64..dc.saved.len() {
+                    if dc.saved[i].path is .Some(sp) { used += sp.cost }
+                }
+                let cnt = GdiplusBHost.path_point_count(dp.handle)?.to_u64()
+                let cost = cnt * 12u64
+                if used > MAX_RECORD_BYTES || cost > MAX_RECORD_BYTES - used { fail gp_fail(GP_OUT_OF_MEMORY) }
+                let cl = GdiplusBHost.path_clone(dp.handle)
+                gp_check(cl.status)?
+                .Some(DcPath { handle: cl.handle, cost, open: dp.open, position: dp.position })
+            }
+        }
+        let .Some(snap) = GdiplusBHost.graphics_get(p.graphics) else {
+            if saved_path is .Some(sp) { let _ = GdiplusBHost.path_delete(sp.handle) }
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+        let (ox, oy) = get_graphics_origin(st, p.graphics)
+        let tc = get_graphics_text_contrast(st, p.graphics)
+        dc.saved.push(SavedDc { dc: dc.state.clone(), snap: move snap, origin_x: ox, origin_y: oy, text_contrast: tc, clip: p.clip.clone(), path: saved_path })
+    } else {
+        let n = pb_i32(data, mut r)?
+        pb_end(r)?
+        let len = dc.saved.len().to_i64()
+        let idx = if n < 0i32 { len + n.to_i64() } else { n.to_i64() - 1i64 }
+        gp_require(idx >= 0i64 && idx < len)?
+        let target = idx.to_u64()
+        while dc.saved.len() > target + 1u64 {
+            if (try dc.saved.pop()) is .Ok(dropped) {
+                if dropped.path is .Some(dp) { let _ = GdiplusBHost.path_delete(dp.handle) }
+            }
+        }
+        if (try dc.saved.pop()) is .Ok(saved) {
+            if dc.path is .Some(dp) { let _ = GdiplusBHost.path_delete(dp.handle) }
+            dc.state = move saved.dc
+            dc.path = saved.path
+            p.clip = move saved.clip
+            gp_check(GdiplusBHost.graphics_set(p.graphics, saved.snap))?
+            let ext = st.graphics_ext.remove(p.graphics) ?? default_graphics_ext()
+            ext.origin_x = saved.origin_x
+            ext.origin_y = saved.origin_y
+            ext.text_contrast = saved.text_contrast
+            st.graphics_ext.insert(p.graphics, move ext)
+        }
+    }
+}
+
+pub fn dc_edge_rect(p: PlaybackSession, dc: EmfDc, rect_in: GpRectF) -> GpRectF needs { GdiplusBHost } fails { GpErr } {
+    let rect = rect_in
+    if (dc.state.layout & 1u32) != 0u32 {
+        let .Some(g) = GdiplusBHost.graphics_get(p.graphics) else { fail gp_fail(GP_INVALID_PARAMETER) }
+        let .Some(inv) = matrix_invert(g.world_transform) else { fail gp_fail(GP_INVALID_PARAMETER) }
+        rect.x += inv[0u64]
+        rect.y += inv[1u64]
+        gp_require(std.f32.is_finite(rect.x) && std.f32.is_finite(rect.y))?
+    }
+    rect
+}
+
+pub fn dc_new_path(dc: EmfDc) -> u64 needs { GdiplusBHost } fails { GpErr } {
+    let res = GdiplusBHost.path_create(dc.state.fill_mode)
+    gp_check(res.status)?
+    res.handle
+}
+
+priv fn dc_finish_shape(mut st: GdiplusBState, p: PlaybackSession, dc: EmfDc, fill: bool, temp_h: u64, res: Result<(), GpErr>) needs { GdiplusBHost } fails { GpErr } {
+    let out: Result<(), GpErr> = match res {
+        .Ok(()) => if temp_h != 0u64 { try dc_paint_path(mut st, p, dc, temp_h, if fill { 3u8 } else { 2u8 }) } else { .Ok(()) }
+        .Err(e) => .Err(e)
+    }
+    if temp_h != 0u64 { let _ = GdiplusBHost.path_delete(temp_h) }
+    match out { .Ok(()) => (), .Err(e) => fail e }
+}
+
+priv fn dc_target_path(dc: EmfDc) -> (u64, u64) needs { GdiplusBHost } fails { GpErr } {
+    if dc.path is .Some(dp) {
+        if dp.open { return (dp.handle, 0u64) }
+    }
+    let h = dc_new_path(dc)?
+    (h, h)
+}
+
+pub fn dc_path_op(mut st: GdiplusBState, mut p: PlaybackSession, mut dc: EmfDc, ty: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    if ty == 59u32 || ty == 68u32 {
+        pb_end(r)?
+        if dc.path.take() is .Some(old) { let _ = GdiplusBHost.path_delete(old.handle) }
+        if ty == 59u32 {
+            dc.path = .Some(DcPath { handle: dc_new_path(dc)?, cost: 0u64, open: true, position: dc.state.position })
+        }
+        return
+    }
+    let .Some(dp) = dc.path else { fail gp_fail(GP_WRONG_STATE) }
+    if ty == 60u32 || ty == 61u32 {
+        pb_end(r)?
+        if !dp.open { fail gp_fail(GP_WRONG_STATE) }
+        if ty == 60u32 {
+            dc.path = .Some(DcPath { handle: dp.handle, cost: dp.cost, open: false, position: dp.position })
+        } else {
+            gp_check(GdiplusBHost.path_close_figure(dp.handle))?
+        }
+        return
+    }
+    if dp.open { fail gp_fail(GP_WRONG_STATE) }
+    match ty {
+        62u32 | 63u32 | 64u32 => {
+            let _ = pb_take(mut r, 16u64)?
+            pb_end(r)?
+            gp_check(GdiplusBHost.path_set_fill_mode(dp.handle, dc.state.fill_mode))?
+            let mask = (if ty != 64u32 { 1u8 } else { 0u8 }) | (if ty != 62u32 { 2u8 } else { 0u8 })
+            dc_paint_path(mut st, p, dc, dp.handle, mask)?
+            let _ = GdiplusBHost.path_delete(dp.handle)
+            dc.path = .None
+        }
+        65u32 => { pb_end(r)?; gp_check(GdiplusBHost.path_flatten(dp.handle, 0.25f32))? }
+        66u32 => {
+            pb_end(r)?
+            let pen = emf_pen_create(mut st, p, dc.state, dc.state.pen)?
+            if pen == 0u64 { fail gp_fail(GP_INVALID_PARAMETER) }
+            let rc = GdiplusBHost.path_widen(dp.handle, pen, 0.25f32)
+            let _ = GdiplusBHost.pen_delete(pen)
+            gp_check(rc)?
+        }
+        67u32 => {
+            let mode = pb_region_mode(pb_u32(data, mut r)?)?
+            pb_end(r)?
+            gp_check(GdiplusBHost.path_set_fill_mode(dp.handle, dc.state.fill_mode))?
+            pb_apply_clip_op(mut p, 2u32, GpRectF.default(), dp.handle, 0.0f32, 0.0f32, mode)?
+            let _ = GdiplusBHost.path_delete(dp.handle)
+            dc.path = .None
+        }
+        _ => fail gp_fail(GP_INVALID_PARAMETER)
+    }
+}
+
+pub fn dc_line(mut st: GdiplusBState, p: PlaybackSession, mut dc: EmfDc, ty: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let end = pb_point(data, mut r, false)?
+    pb_end(r)?
+    if ty == 27u32 {
+        if dc.path is .Some(dp) {
+            if dp.open { gp_check(GdiplusBHost.path_start_figure(dp.handle))? }
+        }
+    } else {
+        let a = dc_path_position(dc)
+        let (ph, tmp) = dc_target_path(dc)?
+        let res = try gp_check(GdiplusBHost.path_add_line(ph, a.x, a.y, end.x, end.y))
+        dc_finish_shape(mut st, p, dc, false, tmp, res)?
+    }
+    dc_move_position(mut dc, end)
+}
+
+priv fn add_round_rect(ph: u64, rect: GpRectF, sz: GpPointF) needs { GdiplusBHost } fails { GpErr } {
+    let ax = std.f32.abs(sz.x)
+    let ay = std.f32.abs(sz.y)
+    let a = if ax < rect.width { ax } else { rect.width }
+    let b = if ay < rect.height { ay } else { rect.height }
+    if a == 0.0f32 || b == 0.0f32 {
+        gp_check(GdiplusBHost.path_add_rect(ph, rect))?
+        return
+    }
+    gp_check(GdiplusBHost.path_start_figure(ph))?
+    gp_check(GdiplusBHost.path_add_arc(ph, GpRectF { x: rect.x, y: rect.y, width: a, height: b }, 180.0f32, 90.0f32))?
+    gp_check(GdiplusBHost.path_add_arc(ph, GpRectF { x: rect.x + rect.width - a, y: rect.y, width: a, height: b }, 270.0f32, 90.0f32))?
+    gp_check(GdiplusBHost.path_add_arc(ph, GpRectF { x: rect.x + rect.width - a, y: rect.y + rect.height - b, width: a, height: b }, 0.0f32, 90.0f32))?
+    gp_check(GdiplusBHost.path_add_arc(ph, GpRectF { x: rect.x, y: rect.y + rect.height - b, width: a, height: b }, 90.0f32, 90.0f32))?
+    gp_check(GdiplusBHost.path_close_figure(ph))?
+}
+
+pub fn dc_rect(mut st: GdiplusBState, p: PlaybackSession, dc: EmfDc, ty: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let rect = dc_edge_rect(p, dc, pb_bounds(data, mut r, true)?)?
+    let sz = if ty == 44u32 { pb_point(data, mut r, false)? } else { GpPointF.default() }
+    pb_end(r)?
+    let (ph, tmp) = dc_target_path(dc)?
+    let res: Result<(), GpErr> = match ty {
+        42u32 => try gp_check(GdiplusBHost.path_add_ellipse(ph, rect))
+        43u32 => try gp_check(GdiplusBHost.path_add_rect(ph, rect))
+        44u32 => try add_round_rect(ph, rect, sz)
+        _ => .Err(gp_fail(GP_INVALID_PARAMETER))
+    }
+    dc_finish_shape(mut st, p, dc, true, tmp, res)?
+}
+
+priv fn arc_point(rect: GpRectF, deg: f32) -> GpPointF {
+    let (s, c) = std.f32.sin_cos(deg * (std.f32.PI / 180.0f32))
+    GpPointF { x: rect.x + rect.width * 0.5f32 * (1.0f32 + c), y: rect.y + rect.height * 0.5f32 * (1.0f32 + s) }
+}
+
+priv fn add_arc_shape(ph: u64, ty: u32, rect: GpRectF, start: f32, sweep: f32, connect: bool, cur: GpPointF) needs { GdiplusBHost } fails { GpErr } {
+    if ty == 47u32 { gp_check(GdiplusBHost.path_add_pie(ph, rect, start, sweep))?; return }
+    if connect {
+        let b = arc_point(rect, start)
+        gp_check(GdiplusBHost.path_add_line(ph, cur.x, cur.y, b.x, b.y))?
+    } else {
+        gp_check(GdiplusBHost.path_start_figure(ph))?
+    }
+    gp_check(GdiplusBHost.path_add_arc(ph, rect, start, sweep))?
+    if ty == 46u32 { gp_check(GdiplusBHost.path_close_figure(ph))? }
+}
+
+pub fn dc_arc(mut st: GdiplusBState, p: PlaybackSession, mut dc: EmfDc, ty: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let (rect, start, sweep) = if ty == 41u32 {
+        let center = pb_point(data, mut r, false)?
+        let rad = pb_u32(data, mut r)?.to_f32()
+        gp_require(rad > 0.0f32)?
+        let st_a = -pb_float(data, mut r)?
+        let sw_a = -pb_float(data, mut r)?
+        (GpRectF { x: center.x - rad, y: center.y - rad, width: rad * 2.0f32, height: rad * 2.0f32 }, st_a, sw_a)
+    } else {
+        let rc = pb_bounds(data, mut r, true)?
+        let from = pb_point(data, mut r, false)?
+        let to = pb_point(data, mut r, false)?
+        let a = std.f32.atan2((from.y - rc.y) / rc.height - 0.5f32, (from.x - rc.x) / rc.width - 0.5f32) * (180.0f32 / std.f32.PI)
+        let b = std.f32.atan2((to.y - rc.y) / rc.height - 0.5f32, (to.x - rc.x) / rc.width - 0.5f32) * (180.0f32 / std.f32.PI)
+        let sw = std.f32.rem_euclid(b - a, 360.0f32)
+        if !dc.state.clockwise { sw -= 360.0f32 } else if sw == 0.0f32 { sw = 360.0f32 }
+        (rc, a, sw)
+    }
+    pb_end(r)?
+    let connect = ty == 41u32 || ty == 55u32
+    let (ph, tmp) = dc_target_path(dc)?
+    let res = try add_arc_shape(ph, ty, rect, start, sweep, connect, dc_path_position(dc))
+    dc_finish_shape(mut st, p, dc, ty == 46u32 || ty == 47u32, tmp, res)?
+    if connect { dc_move_position(mut dc, arc_point(rect, start + sweep)) }
+}
+
+priv fn add_poly_groups(ph: u64, points: [GpPointF], lengths: [u64], to: bool, polygon: bool, bezier: bool) needs { GdiplusBHost } fails { GpErr } {
+    let off = 0u64
+    for i in 0u64..lengths.len() {
+        let n = lengths[i]
+        let sub: Vec<GpPointF> = Vec.with_capacity(n)
+        for j in 0u64..n { sub.push(points[off + j]) }
+        if !to { gp_check(GdiplusBHost.path_start_figure(ph))? }
+        let rc = if bezier {
+            GdiplusBHost.path_add_beziers(ph, sub)
+        } else if polygon && n >= 3u64 {
+            GdiplusBHost.path_add_polygon(ph, sub)
+        } else {
+            GdiplusBHost.path_add_lines(ph, sub)
+        }
+        gp_check(rc)?
+        off += n
+    }
+}
+
+pub fn dc_poly(mut st: GdiplusBState, p: PlaybackSession, mut dc: EmfDc, ty: u32, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let short = ty >= 85u32
+    let kind = if short { ty - 83u32 } else { ty }
+    let to = kind == 5u32 || kind == 6u32
+    let polygon = kind == 3u32 || kind == 8u32
+    let bezier = kind == 2u32 || kind == 5u32
+    let _ = pb_take(mut r, 16u64)?
+    let groups = if kind >= 7u32 { pb_u32(data, mut r)?.to_u64() } else { 1u64 }
+    let count = pb_u32(data, mut r)?.to_u64()
+    gp_require(groups > 0u64 && groups <= count && count <= pb_rem(r) / (if short { 4u64 } else { 8u64 }))?
+    if groups > MAX_PATH_VERTICES || count > MAX_PATH_VERTICES { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let lengths: Vec<u64> = Vec.with_capacity(groups)
+    let total = 0u64
+    let min_g = if to { 1u64 } else { 2u64 }
+    for _ in 0u64..groups {
+        let n = if kind >= 7u32 { pb_u32(data, mut r)?.to_u64() } else { count }
+        gp_require(n >= min_g && n <= count - total)?
+        total += n
+        lengths.push(n + (if to { 1u64 } else { 0u64 }))
+    }
+    gp_require(total == count)?
+    let pts: Vec<GpPointF> = Vec.with_capacity(count + (if to { 1u64 } else { 0u64 }))
+    if to { pts.push(dc_path_position(dc)) }
+    for _ in 0u64..count { pts.push(pb_point(data, mut r, short)?) }
+    pb_end(r)?
+    gp_require(!bezier || (pts.len() >= 4u64 && (pts.len() % 3u64) == 1u64))?
+    let (ph, tmp) = dc_target_path(dc)?
+    let res = try add_poly_groups(ph, pts, lengths, to, polygon, bezier)
+    dc_finish_shape(mut st, p, dc, polygon, tmp, res)?
+    if to { dc_move_position(mut dc, pts[pts.len() - 1u64]) }
+}
+
+priv fn add_polydraw_ops(ph: u64, pts: [GpPointF], types: [u8], pos_in: GpPointF) needs { GdiplusBHost } fails { GpErr } {
+    let pos = pos_in
+    let start = pos
+    let i = 0u64
+    while i < pts.len() {
+        let q = pts[i]
+        let t = types[i]
+        if t == 6u8 {
+            gp_check(GdiplusBHost.path_start_figure(ph))?
+            start = q
+        } else if t == 2u8 || t == 3u8 {
+            gp_check(GdiplusBHost.path_add_line(ph, pos.x, pos.y, q.x, q.y))?
+        } else if t == 4u8 {
+            let seg: [GpPointF; 4] = [pos, q, pts[i + 1u64], pts[i + 2u64]]
+            gp_check(GdiplusBHost.path_add_beziers(ph, seg))?
+            i += 2u64
+        } else {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+        if (types[i] & 1u8) != 0u8 {
+            gp_check(GdiplusBHost.path_close_figure(ph))?
+            pos = start
+        } else {
+            pos = pts[i]
+        }
+        i += 1u64
+    }
+}
+
+pub fn dc_poly_draw(mut st: GdiplusBState, p: PlaybackSession, mut dc: EmfDc, short: bool, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let _ = pb_take(mut r, 16u64)?
+    let n = pb_u32(data, mut r)?.to_u64()
+    gp_require(n != 0u64 && n <= pb_rem(r) / (if short { 5u64 } else { 9u64 }))?
+    if n > MAX_PATH_VERTICES { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let pts: Vec<GpPointF> = Vec.with_capacity(n)
+    for _ in 0u64..n { pts.push(pb_point(data, mut r, short)?) }
+    let ts = pb_take(mut r, n)?
+    let types = slice_sub(data, ts, n)
+    pb_padded_end(r)?
+    let i = 0u64
+    let has_draw = false
+    while i < n {
+        let t = types[i]
+        if t == 6u8 {
+            i += 1u64
+        } else if t == 2u8 || t == 3u8 {
+            has_draw = true
+            i += 1u64
+        } else if t == 4u8 && i + 2u64 < n && types[i + 1u64] == 4u8 && (types[i + 2u64] & 0xFEu8) == 4u8 {
+            has_draw = true
+            i += 3u64
+        } else {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+    }
+    let open = match dc.path { .Some(dp) => dp.open, .None => false }
+    if has_draw || open {
+        let (ph, tmp) = dc_target_path(dc)?
+        let res = try add_polydraw_ops(ph, pts, types, dc_path_position(dc))
+        dc_finish_shape(mut st, p, dc, false, tmp, res)?
+    }
+    dc_move_position(mut dc, pts[n - 1u64])
+}
+
+pub fn dc_pixel(st: GdiplusBState, p: PlaybackSession, dc: EmfDc, data: [u8]) needs { GdiplusBHost } fails { GpErr } {
+    let r = pb_reader_new(data)
+    let q = pb_point(data, mut r, false)?
+    let color = dc_color(st, p, dc.state, pb_u32(data, mut r)?, 2u32)?
+    pb_end(r)?
+    let .Some(orig) = GdiplusBHost.graphics_get(p.graphics) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let pt = matrix_transform_pt(orig.world_transform, q.x, q.y)
+    gp_require(std.f32.is_finite(pt.x) && std.f32.is_finite(pt.y))?
+    let br = GdiplusBHost.brush_create_solid(color)
+    gp_check(br.status)?
+    let dev = orig.clone()
+    dev.world_transform = MATRIX_IDENTITY
+    let rc = GdiplusBHost.graphics_set(p.graphics, dev)
+    if rc == GP_OK {
+        let rs: [GpRectF; 1] = [GpRectF { x: std.f32.round(pt.x), y: std.f32.round(pt.y), width: 1.0f32, height: 1.0f32 }]
+        rc = GdiplusBHost.draw_rects(p.graphics, true, br.handle, rs)
+    }
+    let _ = GdiplusBHost.graphics_set(p.graphics, orig)
+    let _ = GdiplusBHost.brush_delete(br.handle)
+    gp_check(rc)?
+}

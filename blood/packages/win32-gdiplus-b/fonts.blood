@@ -1,0 +1,922 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ fonts and collections (SFNT metric parsers, installed/private font
+// collections, and LOGFONT A/W interop — all 12 missing exports).
+// Ported from crates/win32-rt/src/misc/gdiplus/fonts.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/{font,graphics,tests/font}.c,
+// copyright (C) 2007 Google (Evan Stade), 2012 Dmitry Timoshkov,
+// dlls/win32u/font.c, copyright (C) 1993 Alexandre Julliard, 1997 Alex Korobka,
+// 2002-2003 Shachar Shemesh, and dlls/win32u/freetype.c, copyright (C) 2001
+// Huw D M Davies and 2006 Dmitry Timoshkov for CodeWeavers, and the Wine authors.
+
+namespace win32_gdiplus_b
+
+@derive(Copy, Default, Eq)
+pub struct FontMetrics {
+    pub em: u16 = 0u16
+    pub ascent: u16 = 0u16
+    pub descent: u16 = 0u16
+    pub spacing: u16 = 0u16
+    pub cell: u32 = 0u32
+}
+
+priv fn be_word(data: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > data.len() { return .None }
+    .Some(slice_u16_be(data, off))
+}
+
+priv fn i16_unsigned_abs(v: i16) -> u16 {
+    if v < 0i16 { (0i32 - v.to_i32()).to_u16() } else { v.to_u16() }
+}
+
+priv fn signed_sfnt_metrics(data: [u8], off: u64) -> Option<(u16, u16, i16)> {
+    let .Some(aw) = be_word(data, off) else { return .None }
+    let .Some(dw) = be_word(data, off + 2u64) else { return .None }
+    let .Some(gw) = be_word(data, off + 4u64) else { return .None }
+    let asc = if aw >= 32768u16 { (aw.to_i32() - 65536i32).to_i16() } else { aw.to_i16() }
+    let desc = if dw >= 32768u16 { (dw.to_i32() - 65536i32).to_i16() } else { dw.to_i16() }
+    let gap = if gw >= 32768u16 { (gw.to_i32() - 65536i32).to_i16() } else { gw.to_i16() }
+    if asc >= 0i16 && (asc != 0i16 || desc != 0i16) {
+        .Some((asc.to_u16(), i16_unsigned_abs(desc), gap))
+    } else {
+        .None
+    }
+}
+
+pub fn font_metrics_parse(em: u16, hhea: [u8], os2: [u8]) -> Option<FontMetrics> {
+    if em == 0u16 { return .None }
+    let win_asc = be_word(os2, 74u64) ?? 0u16
+    let win_dw = be_word(os2, 76u64) ?? 0u16
+    let win_desc_s = if win_dw >= 32768u16 { (win_dw.to_i32() - 65536i32).to_i16() } else { win_dw.to_i16() }
+    let win_desc = i16_unsigned_abs(win_desc_s)
+    let cell = win_asc.to_u32() + win_desc.to_u32()
+    let parsed: Option<(u16, u16, i16)> = match signed_sfnt_metrics(hhea, 4u64) {
+        .Some(t) => .Some(t)
+        .None => {
+            if cell != 0u32 {
+                match be_word(os2, 72u64) {
+                    .Some(gw) => {
+                        let gap = if gw >= 32768u16 { (gw.to_i32() - 65536i32).to_i16() } else { gw.to_i16() }
+                        .Some((win_asc, win_desc, gap))
+                    }
+                    .None => .None
+                }
+            } else {
+                signed_sfnt_metrics(os2, 68u64)
+            }
+        }
+    }
+    let .Some((ascent, descent, gap)) = parsed else { return .None }
+    let body = ascent.to_u32() + descent.to_u32()
+    let sp = body.to_i32() + gap.to_i32()
+    if sp <= 0i32 || sp > 65535i32 { return .None }
+    .Some(FontMetrics {
+        em
+        ascent
+        descent
+        spacing: sp.to_u16()
+        cell: if cell == 0u32 { body } else { cell }
+    })
+}
+
+pub fn font_metrics_height(m: FontMetrics, em_size: f32) -> f32 {
+    m.spacing.to_f32() * em_size / m.em.to_f32()
+}
+
+pub fn vdmx_height(data: [u8], height: i32) -> Option<u16> {
+    let .Some(cnt_w) = be_word(data, 4u64) else { return .None }
+    let count = cnt_w.to_u64()
+    for i in 0u64..count {
+        let off = 6u64 + i * 4u64
+        if off + 4u64 > data.len() { return .None }
+        let charset = data[off]
+        let x = data[off + 1u64]
+        let ymin = data[off + 2u64]
+        let ymax = data[off + 3u64]
+        let ratio_ok = (x == 0u8 && ymin == 0u8 && ymax == 0u8) || (x == 1u8 && ymin <= 1u8 && ymax >= 1u8)
+        if charset == 0u8 || !ratio_ok { continue }
+        let .Some(gw) = be_word(data, 6u64 + 4u64 * count + 2u64 * i) else { return .None }
+        let group = gw.to_u64()
+        let .Some(rw) = be_word(data, group) else { return .None }
+        let records = rw.to_u64()
+        let prev: Option<u16> = .None
+        for j in 0u64..records {
+            let row = group + 4u64 + j * 6u64
+            let .Some(em) = be_word(data, row) else { return .None }
+            let .Some(hw) = be_word(data, row + 2u64) else { return .None }
+            let .Some(lw) = be_word(data, row + 4u64) else { return .None }
+            let high = if hw >= 32768u16 { hw.to_i32() - 65536i32 } else { hw.to_i32() }
+            let low = if lw >= 32768u16 { lw.to_i32() - 65536i32 } else { lw.to_i32() }
+            let sz = high - low
+            if sz > height { return prev }
+            if sz == height { return .Some(em) }
+            prev = .Some(em)
+        }
+        break
+    }
+    .None
+}
+
+pub fn truncate_family_name(name: str) -> str {
+    let units = str_to_utf16(name)
+    if units.len() < FACE_SIZE { return name.clone() }
+    let limit = FACE_SIZE - 1u64
+    // Avoid splitting a surrogate pair at index 30/31.
+    let u_last = units[limit - 1u64]
+    let take = if u_last >= 0xD800u16 && u_last <= 0xDBFFu16 { limit - 1u64 } else { limit }
+    let sub: Vec<u16> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        sub.push(units[i])
+    }
+    utf16_to_str_lossy(sub)
+}
+
+@derive(Eq)
+pub struct LocalizedName {
+    pub lang: u16
+    pub name: str
+}
+
+pub fn parse_localized_names(table: [u8]) -> Vec<LocalizedName> {
+    let count = (be_word(table, 2u64) ?? 0u16).to_u64()
+    let base = (be_word(table, 4u64) ?? 0u16).to_u64()
+    let records = 6u64 + count * 12u64
+    if base < records || base > table.len() { return [] }
+    let best_id: Map<u16, u16> = Map.new()
+    let best_name: Map<u16, str> = Map.new()
+    for i in 0u64..count {
+        let r = 6u64 + i * 12u64
+        let plat = slice_u16_be(table, r)
+        let enc = slice_u16_be(table, r + 2u64)
+        let lang = slice_u16_be(table, r + 4u64)
+        let nid = slice_u16_be(table, r + 6u64)
+        let len = slice_u16_be(table, r + 8u64).to_u64()
+        let off = slice_u16_be(table, r + 10u64).to_u64()
+        if plat != 3u16 || (enc != 0u16 && enc != 1u16 && enc != 10u16) || (nid != 1u16 && nid != 16u16) || lang >= 0x8000u16 {
+            continue
+        }
+        if best_id.lookup(lang) is .Some(old) {
+            if old >= nid { continue }
+        }
+        if len == 0u64 || (len % 2u64) != 0u64 { continue }
+        let .Some(start) = checked_add64(base, off) else { continue }
+        let .Some(end) = checked_add64(start, len) else { continue }
+        if end > table.len() { continue }
+        let max_u = len / 2u64
+        let take = if max_u < FACE_SIZE - 1u64 { max_u } else { FACE_SIZE - 1u64 }
+        let units: Vec<u16> = Vec.with_capacity(take)
+        let has_nul = for j in 0u64..take {
+            let u = slice_u16_be(table, start + j * 2u64)
+            if u == 0u16 { break true }
+            units.push(u)
+        } else {
+            false
+        }
+        if has_nul { continue }
+        if utf16_to_str_strict(units) is .Some(decoded) {
+            best_id.insert(lang, nid)
+            best_name.insert(lang, truncate_family_name(decoded))
+        }
+    }
+    let out: Vec<LocalizedName> = []
+    let keys = best_name.keys()
+    for i in 0u64..keys.len() {
+        let lang = keys[i]
+        if best_name.lookup(lang) is .Some(nm) {
+            out.push(LocalizedName { lang, name: move nm })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.lang < b.lang { .Less } else if a.lang > b.lang { .Greater } else { .Equal }
+    }
+    move out
+}
+
+pub struct ParsedFace {
+    pub host_face_id: u64
+    pub metrics: FontMetrics
+    pub weight: u16
+    pub width: u16
+    pub style: i32
+    pub code_pages: u32
+    pub vdmx: Vec<u8>
+    pub localized: Vec<LocalizedName>
+}
+
+priv fn parse_host_face(hf: HostFontFace) -> Option<(str, ParsedFace)> {
+    if hf.family_name.is_empty() || hf.family_name.starts_with("@") || hf.family_name.starts_with(".") {
+        return .None
+    }
+    let .Some(metrics) = font_metrics_parse(hf.units_per_em, hf.hhea, hf.os2) else { return .None }
+    let w_raw = be_word(hf.os2, 4u64) ?? 0u16
+    let weight = if w_raw >= 1u16 && w_raw <= 1000u16 {
+        w_raw
+    } else if (hf.symbolic_traits & 2u32) == 0u32 {
+        400u16
+    } else {
+        700u16
+    }
+    let width = be_word(hf.os2, 6u64) ?? 5u16
+    let style = (if weight >= 700u16 { FONT_STYLE_BOLD } else { 0i32 })
+        | (if (hf.symbolic_traits & 1u32) != 0u32 { FONT_STYLE_ITALIC } else { 0i32 })
+    let os_ver = be_word(hf.os2, 0u64) ?? 0xFFFFu16
+    let first_ch = be_word(hf.os2, 64u64) ?? 0u16
+    let is_symbol = win32_rt_base.ascii_eq_ignore_case(hf.family_name, "Symbol")
+        || (os_ver == 0u16 && first_ch >= 0xF000u16 && first_ch <= 0xF0FFu16)
+    let code_pages = if is_symbol {
+        1u32 << 31u32
+    } else if hf.os2.len() >= 82u64 {
+        slice_u32_be(hf.os2, 78u64)
+    } else {
+        0u32
+    }
+    let localized = parse_localized_names(hf.name_table)
+    .Some((hf.family_name.clone(), ParsedFace {
+        host_face_id: hf.host_face_id
+        metrics
+        weight
+        width
+        style
+        code_pages
+        vdmx: hf.vdmx.clone()
+        localized: move localized
+    }))
+}
+
+pub fn face_charset(code_pages: u32, requested: u8) -> u8 {
+    if (code_pages & (1u32 << 31u32)) != 0u32 { return 2u8 }
+    let bit = match requested {
+        238u8 => 1u32
+        204u8 => 2u32
+        161u8 => 3u32
+        162u8 => 4u32
+        177u8 => 5u32
+        178u8 => 6u32
+        186u8 => 7u32
+        163u8 => 8u32
+        222u8 => 16u32
+        128u8 => 17u32
+        134u8 => 18u32
+        129u8 => 19u32
+        136u8 => 20u32
+        130u8 => 21u32
+        _ => return 0u8
+    }
+    if (code_pages & (1u32 << bit)) != 0u32 { requested } else { 0u8 }
+}
+
+priv fn face_logfont_size(face: ParsedFace, height_in: i32) -> f32 fails { GpErr } {
+    let height = if height_in == 0i32 { 16i32 } else { height_in }
+    let pixels = if height < 0i32 {
+        i32_abs_u32(height).to_i64()
+    } else if vdmx_height(face.vdmx, height) is .Some(ppem) {
+        ppem.to_i64()
+    } else {
+        let em = face.metrics.em.to_i64()
+        let cell = face.metrics.cell.to_i64()
+        let ppem = (em * height.to_i64() + cell / 2i64) / cell
+        if ppem > 1i64 && (cell * ppem + em / 2i64) / em > height.to_i64() {
+            ppem -= 1i64
+        }
+        if ppem < 1i64 { 1i64 } else { ppem }
+    }
+    if pixels < 1i64 || pixels > 65535i64 { fail gp_fail(GP_INVALID_PARAMETER) }
+    pixels.to_f32()
+}
+
+pub struct FontFamilyObj {
+    pub name: str
+    pub localized: Vec<LocalizedName>
+    pub faces: Vec<ParsedFace>
+    pub in_collection: bool
+    pub clones: u64
+}
+
+@derive(Default)
+pub struct FontCollectionObj {
+    pub ids: Vec<u64> = []
+    pub by_name: Map<str, u64> = Map.new()
+    pub by_localized: Map<str, u64> = Map.new()
+}
+
+pub struct FontExtObj {
+    pub family: u64
+    pub family_name: str
+    pub host_face_id: u64
+    pub metrics: FontMetrics
+    pub weight: u16
+    pub size: f32
+    pub style: i32
+    pub unit: u32
+    pub charset: u8
+}
+
+priv fn u16_abs_diff(a: u16, b: u16) -> u16 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn select_face(fam: FontFamilyObj, style: i32, weight: u16) -> ParsedFace fails { GpErr } {
+    let req = style & (FONT_STYLE_BOLD | FONT_STYLE_ITALIC)
+    let found = false
+    let best_idx = 0u64
+    let best_bold_miss = 2u32
+    let best_ital_miss = 2u32
+    let best_wdiff = 0xFFFFu16
+    let best_wtdiff = 0xFFFFu16
+    for i in 0u64..fam.faces.len() {
+        let f = fam.faces[i]
+        if (req & FONT_STYLE_BOLD) != 0i32 && (f.style & FONT_STYLE_BOLD) == 0i32 { continue }
+        let bm = if ((f.style ^ req) & FONT_STYLE_BOLD) != 0i32 { 1u32 } else { 0u32 }
+        let im = if ((f.style ^ req) & FONT_STYLE_ITALIC) != 0i32 { 1u32 } else { 0u32 }
+        let wd = u16_abs_diff(f.width, 5u16)
+        let wtd = u16_abs_diff(f.weight, weight)
+        let better = !found
+            || bm < best_bold_miss
+            || (bm == best_bold_miss && im < best_ital_miss)
+            || (bm == best_bold_miss && im == best_ital_miss && wd < best_wdiff)
+            || (bm == best_bold_miss && im == best_ital_miss && wd == best_wdiff && wtd < best_wtdiff)
+        if better {
+            found = true
+            best_idx = i
+            best_bold_miss = bm
+            best_ital_miss = im
+            best_wdiff = wd
+            best_wtdiff = wtd
+        }
+    }
+    if !found { fail gp_fail(GP_FONT_STYLE_NOT_FOUND) }
+    fam.faces[best_idx].clone()
+}
+
+priv fn add_faces_to_collection(
+    mut st: GdiplusBState,
+    cid: u32,
+    raw_faces: Vec<HostFontFace>,
+) needs { GdiplusBHost } fails { GpErr } {
+    let .Some(coll) = st.collections.remove(cid) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    for i in 0u64..raw_faces.len() {
+        let .Some((name, face)) = parse_host_face(raw_faces[i].clone()) else { continue }
+        let key_str = ascii_lower(name)
+        let fam_h = match coll.by_name.lookup(key_str.clone()) {
+            .Some(existing) => existing
+            .None => {
+                let .Some(nh) = GdiplusBHost.font_register_family(name) else {
+                    st.collections.insert(cid, move coll)
+                    fail gp_fail(GP_NOT_IMPLEMENTED)
+                }
+                for j in 0u64..face.localized.len() {
+                    let alias = face.localized[j].name.clone()
+                    if alias != name {
+                        let ak = ascii_lower(alias)
+                        if !coll.by_localized.contains(ak.clone()) {
+                            coll.by_localized.insert(move ak, nh)
+                        }
+                    }
+                }
+                let loc = face.localized.clone()
+                st.families.insert(nh, FontFamilyObj {
+                    name: name.clone()
+                    localized: move loc
+                    faces: []
+                    in_collection: true
+                    clones: 0u64
+                })
+                coll.by_name.insert(move key_str, nh)
+                coll.ids.push(nh)
+                nh
+            }
+        }
+        if st.families.remove(fam_h) is .Some(fam) {
+            let dup = for k in 0u64..fam.faces.len() {
+                let ff = fam.faces[k]
+                if ff.style == face.style && ff.width == face.width && ff.weight == face.weight {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                fam.faces.push(move face)
+            }
+            st.families.insert(fam_h, move fam)
+        }
+    }
+    // Sort collection family IDs by ascending family name.
+    let n = coll.ids.len()
+    for i in 1u64..n {
+        let cur = coll.ids[i]
+        let cur_name = match st.families.get_view(cur) { .Some(f) => f.name.clone(), .None => "" }
+        let j = i
+        while j > 0u64 {
+            let prev = coll.ids[j - 1u64]
+            let prev_name = match st.families.get_view(prev) { .Some(f) => f.name.clone(), .None => "" }
+            if prev_name <= cur_name { break }
+            coll.ids[j] = prev
+            j -= 1u64
+        }
+        coll.ids[j] = cur
+    }
+    st.collections.insert(cid, move coll)
+}
+
+priv fn ensure_installed_collection(mut st: GdiplusBState) -> u32 needs { GdiplusBHost } fails { GpErr } {
+    if st.installed_collection is .Some(id) { return id }
+    let faces = GdiplusBHost.font_load_installed_faces()?
+    if faces.is_empty() { fail gp_fail(GP_FONT_FAMILY_NOT_FOUND) }
+    let .Some(id) = alloc_collection_id(mut st) else { fail gp_fail(GP_OUT_OF_MEMORY) }
+    st.collections.insert(id, FontCollectionObj.default())
+    let res = try add_faces_to_collection(mut st, id, faces)
+    match res {
+        .Ok(()) => {
+            st.installed_collection = .Some(id)
+            id
+        }
+        .Err(e) => {
+            let _ = st.collections.remove(id)
+            fail e
+        }
+    }
+}
+
+priv fn find_family_in(st: GdiplusBState, cid: u32, candidates: [str]) -> u64 fails { GpErr } {
+    let .Some(coll) = st.collections.get_view(cid) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    for i in 0u64..candidates.len() {
+        let nm = candidates[i]
+        let key = ascii_lower(nm)
+        if coll.by_name.lookup(key.clone()) is .Some(h) { return h }
+        if coll.by_localized.lookup(key.clone()) is .Some(h) { return h }
+        if str_to_utf16(nm).len() >= FACE_SIZE - 2u64 {
+            for j in 0u64..coll.ids.len() {
+                let fid = coll.ids[j]
+                if st.families.get_view(fid) is .Some(fv) {
+                    if ascii_lower(truncate_family_name(fv.name.clone())) == key {
+                        return fid
+                    }
+                }
+            }
+        }
+    }
+    fail gp_fail(GP_FONT_FAMILY_NOT_FOUND)
+}
+
+priv fn find_named_family(st: GdiplusBState, cid: u32, name: str) -> u64 fails { GpErr } {
+    let sans: [str; 5] = ["Arial", "Microsoft Sans Serif", "Tahoma", "Liberation Sans", "Helvetica"]
+    let is_inst = match st.installed_collection { .Some(id) => id == cid, .None => false }
+    if is_inst && win32_rt_base.ascii_eq_ignore_case(name, "MS Shell Dlg") {
+        let pref: [str; 2] = ["Microsoft Sans Serif", "Tahoma"]
+        return find_family_in(st, cid, pref) catch { _ => find_family_in(st, cid, sans)? }
+    }
+    if is_inst && win32_rt_base.ascii_eq_ignore_case(name, "MS Shell Dlg 2") {
+        let pref: [str; 1] = ["Tahoma"]
+        return find_family_in(st, cid, pref) catch { _ => find_family_in(st, cid, sans)? }
+    }
+    let one: [str; 1] = [name.clone()]
+    find_family_in(st, cid, one)?
+}
+
+priv fn prune_family(mut st: GdiplusBState, fid: u64) {
+    let should = match st.families.get_view(fid) {
+        .Some(f) => !f.in_collection && f.clones == 0u64
+        .None => false
+    }
+    if !should { return }
+    let keys = st.fonts.keys()
+    for i in 0u64..keys.len() {
+        if st.fonts.get_view(keys[i]) is .Some(fv) {
+            if fv.family == fid { return }
+        }
+    }
+    let _ = st.families.remove(fid)
+}
+
+/// Cross-package hook: mirror `GdipDeleteFont`.
+pub fn dispose_font_ext(mut st: GdiplusBState, font: u64) {
+    if st.fonts.remove(font) is .Some(f) {
+        prune_family(mut st, f.family)
+    }
+}
+
+/// Cross-package hook: resolve localized display name of a family owned by a collection.
+pub fn family_display_name(st: GdiplusBState, fid: u64, language: u16) -> Option<str> {
+    let .Some(f) = st.families.get_view(fid) else { return .None }
+    if language != 0u16 {
+        for i in 0u64..f.localized.len() {
+            if f.localized[i].lang == language { return .Some(f.localized[i].name.clone()) }
+        }
+        let primary = language & 0x3FFu16
+        for i in 0u64..f.localized.len() {
+            if (f.localized[i].lang & 0x3FFu16) == primary { return .Some(f.localized[i].name.clone()) }
+        }
+    }
+    .Some(truncate_family_name(f.name.clone()))
+}
+
+pub fn gdip_new_installed_font_collection(mut st: GdiplusBState, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
+    let id = ensure_installed_collection(mut st) catch { GpErr { code } => return code }
+    let _ = wr_u64(out, encode_collection_handle(id))
+    GP_OK
+}
+
+pub fn gdip_new_private_font_collection(mut st: GdiplusBState, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
+    let .Some(id) = alloc_collection_id(mut st) else { return GP_OUT_OF_MEMORY }
+    st.collections.insert(id, FontCollectionObj.default())
+    let _ = wr_u64(out, encode_collection_handle(id))
+    GP_OK
+}
+
+pub fn gdip_delete_private_font_collection(mut st: GdiplusBState, coll_ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(coll_ptr, 8u64, false) { return GP_INVALID_PARAMETER }
+    let h = port_guest_mem.GuestMemSys.rd_u64(coll_ptr)
+    let .Some(cid) = decode_collection_handle(h) else { return GP_INVALID_PARAMETER }
+    if st.installed_collection is .Some(inst) {
+        if inst == cid { return GP_INVALID_PARAMETER }
+    }
+    let .Some(coll) = st.collections.remove(cid) else { return GP_INVALID_PARAMETER }
+    for i in 0u64..coll.ids.len() {
+        let fid = coll.ids[i]
+        if st.families.remove(fid) is .Some(f) {
+            f.in_collection = false
+            st.families.insert(fid, move f)
+        }
+        prune_family(mut st, fid)
+    }
+    GP_OK
+}
+
+pub fn gdip_get_font_collection_family_count(st: GdiplusBState, coll_h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let .Some(cid) = decode_collection_handle(coll_h) else { return GP_INVALID_PARAMETER }
+    let .Some(coll) = st.collections.get_view(cid) else { return GP_INVALID_PARAMETER }
+    if coll.ids.len() > 0x7FFF_FFFFu64 { return GP_OUT_OF_MEMORY }
+    let _ = wr_i32(out, coll.ids.len().to_i32())
+    GP_OK
+}
+
+pub fn gdip_get_font_collection_family_list(
+    st: GdiplusBState,
+    coll_h: u64,
+    wanted: i32,
+    families_va: u64,
+    found_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(found_va, 4u64, true) || families_va == 0u64 || wanted < 0i32 {
+        return GP_INVALID_PARAMETER
+    }
+    let w = wanted.to_u64()
+    if w > MAX_OWNED_BYTES / 8u64 { return GP_OUT_OF_MEMORY }
+    let .Some(cid) = decode_collection_handle(coll_h) else { return GP_INVALID_PARAMETER }
+    let .Some(coll) = st.collections.get_view(cid) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_elems(families_va, w, 8u64, true) { return GP_INVALID_PARAMETER }
+    let n = if w < coll.ids.len() { w } else { coll.ids.len() }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u64(families_va + i * 8u64, coll.ids[i])
+    }
+    if n < w {
+        let _ = zero_guest(families_va + n * 8u64, (w - n) * 8u64)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(found_va, n.to_u32())
+    GP_OK
+}
+
+priv fn has_sfnt_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 4u64 { return false }
+    let tag = slice_u32_be(bytes, 0u64)
+    tag == 0x0001_0000u32 || tag == 0x4F54_544Fu32 || tag == 0x7474_6366u32 || tag == 0x7472_7565u32
+}
+
+priv fn add_private_bytes(mut st: GdiplusBState, coll_h: u64, bytes: [u8]) -> u32 needs { GdiplusBHost } {
+    let .Some(cid) = decode_collection_handle(coll_h) else { return GP_INVALID_PARAMETER }
+    if bytes.is_empty() { return GP_INVALID_PARAMETER }
+    if bytes.len() > MAX_OWNED_BYTES { return GP_OUT_OF_MEMORY }
+    if !has_sfnt_magic(bytes) { return GP_OUT_OF_MEMORY }
+    let faces = GdiplusBHost.font_load_private_faces(bytes) catch { GpErr { code } => return code }
+    if faces.is_empty() { return GP_OUT_OF_MEMORY }
+    if !st.collections.contains(cid) { return GP_INVALID_PARAMETER }
+    add_faces_to_collection(mut st, cid, faces) catch { GpErr { code } => return code }
+    GP_OK
+}
+
+priv fn check_private_collection(st: GdiplusBState, coll_h: u64) -> bool {
+    let .Some(cid) = decode_collection_handle(coll_h) else { return false }
+    if st.installed_collection is .Some(inst) {
+        if inst == cid { return false }
+    }
+    st.collections.contains(cid)
+}
+
+pub fn gdip_private_add_memory_font(
+    mut st: GdiplusBState,
+    coll_h: u64,
+    memory: u64,
+    length: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !check_private_collection(st, coll_h) { return GP_INVALID_PARAMETER }
+    if memory == 0u64 || length <= 0i32 { return GP_INVALID_PARAMETER }
+    let len = length.to_u64()
+    if len > MAX_OWNED_BYTES { return GP_OUT_OF_MEMORY }
+    if !guest_buf_ok(memory, len, false) { return GP_INVALID_PARAMETER }
+    let .Some(bytes) = rd_bytes(memory, len) else { return GP_INVALID_PARAMETER }
+    add_private_bytes(mut st, coll_h, bytes)
+}
+
+pub fn gdip_private_add_font_file(
+    mut st: GdiplusBState,
+    coll_h: u64,
+    filename: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !check_private_collection(st, coll_h) { return GP_INVALID_PARAMETER }
+    let units = rd_wstr_z(filename, 32_768u64) catch { GpErr { .. } => return GP_INVALID_PARAMETER }
+    if units.is_empty() { return GP_INVALID_PARAMETER }
+    let .Some(name) = utf16_to_str_strict(units) else { return GP_INVALID_PARAMETER }
+    let bytes = GdiplusBHost.read_vfs_file(name, MAX_OWNED_BYTES) catch {
+        GpErr { code } => {
+            if code == GP_ACCESS_DENIED || code == GP_OUT_OF_MEMORY { return code }
+            return GP_INVALID_PARAMETER
+        }
+    }
+    add_private_bytes(mut st, coll_h, bytes)
+}
+
+@derive(Copy, Default)
+priv struct LogFontAttrs {
+    height: i32 = 0i32
+    escapement: i32 = 0i32
+    orientation: i32 = 0i32
+    weight: i32 = 0i32
+    italic: u8 = 0u8
+    underline: u8 = 0u8
+    strikeout: u8 = 0u8
+    charset: u8 = 0u8
+    pitch_family: u8 = 0u8
+}
+
+priv fn parse_lf_attrs(buf: [u8]) -> LogFontAttrs {
+    LogFontAttrs {
+        height: slice_i32_le(buf, 0u64)
+        escapement: slice_i32_le(buf, 8u64)
+        orientation: slice_i32_le(buf, 12u64)
+        weight: slice_i32_le(buf, 16u64)
+        italic: buf[20u64]
+        underline: buf[21u64]
+        strikeout: buf[22u64]
+        charset: buf[23u64]
+        pitch_family: buf[27u64]
+    }
+}
+
+priv fn create_font_from_logfont_inner(
+    mut st: GdiplusBState,
+    attrs: LogFontAttrs,
+    face_units: [u16],
+) -> u64 needs { GdiplusBHost } fails { GpErr } {
+    let raw_name = utf16_to_str_lossy(face_units)
+    let stripped = if raw_name.starts_with("@") { raw_name[1u64..raw_name.len()].clone() } else { raw_name.clone() }
+    let cid = ensure_installed_collection(mut st)?
+    let sans: [str; 5] = ["Arial", "Microsoft Sans Serif", "Tahoma", "Liberation Sans", "Helvetica"]
+    let serif: [str; 3] = ["Times New Roman", "Liberation Serif", "Times"]
+    let mono: [str; 4] = ["Courier New", "Liberation Mono", "Courier", "Menlo"]
+    let fam_h = match try find_named_family(st, cid, stripped) {
+        .Ok(id) => id
+        .Err(GpErr { code }) => {
+            if code != GP_FONT_FAMILY_NOT_FOUND { fail gp_fail(code) }
+            if attrs.weight == 0i32 && attrs.charset == 0u8 { fail gp_fail(GP_NOT_TRUE_TYPE_FONT) }
+            let sub_res = if (attrs.pitch_family & 3u8) == 1u8 || (attrs.pitch_family & 0xF0u8) == 0x30u8 {
+                try find_family_in(st, cid, mono)
+            } else if (attrs.pitch_family & 0xF0u8) == 0x10u8 {
+                try find_family_in(st, cid, serif)
+            } else {
+                try find_family_in(st, cid, sans)
+            }
+            match sub_res {
+                .Ok(id) => id
+                .Err(_) => fail gp_fail(GP_NOT_TRUE_TYPE_FONT)
+            }
+        }
+    }
+    let w_clamped = if attrs.weight == 0i32 {
+        400u16
+    } else if attrs.weight < 1i32 {
+        1u16
+    } else if attrs.weight > 1000i32 {
+        1000u16
+    } else {
+        attrs.weight.to_u16()
+    }
+    let style0 = (if attrs.weight > 550i32 { FONT_STYLE_BOLD } else { 0i32 })
+        | (if attrs.italic != 0u8 { FONT_STYLE_ITALIC } else { 0i32 })
+        | (if attrs.underline != 0u8 { FONT_STYLE_UNDERLINE } else { 0i32 })
+        | (if attrs.strikeout != 0u8 { FONT_STYLE_STRIKEOUT } else { 0i32 })
+    let .Some(fam) = st.families.lookup(fam_h) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let face = select_face(fam, style0, w_clamped)?
+    let size = face_logfont_size(face, attrs.height)?
+    let charset = face_charset(face.code_pages, attrs.charset)
+    let style = style0 | face.style
+    let .Some(fh) = GdiplusBHost.font_register_font(fam_h, size, style, UNIT_WORLD, face.weight, charset, face.host_face_id) else {
+        fail gp_fail(GP_NOT_IMPLEMENTED)
+    }
+    st.fonts.insert(fh, FontExtObj {
+        family: fam_h
+        family_name: fam.name.clone()
+        host_face_id: face.host_face_id
+        metrics: face.metrics
+        weight: face.weight
+        size
+        style
+        unit: UNIT_WORLD
+        charset
+    })
+    fh
+}
+
+pub fn gdip_create_font_from_dc(mut st: GdiplusBState, hdc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
+    let .Some(lf) = GdiplusBHost.gdi_get_current_font_logfont(hdc) else { return GP_GENERIC_ERROR }
+    if lf.len() < 92u64 { return GP_GENERIC_ERROR }
+    let attrs = parse_lf_attrs(lf)
+    let units: Vec<u16> = []
+    for i in 0u64..FACE_SIZE {
+        let u = slice_u16_le(lf, 28u64 + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    let fh = create_font_from_logfont_inner(mut st, attrs, units) catch { GpErr { code } => return code }
+    let _ = wr_u64(out, fh)
+    GP_OK
+}
+
+pub fn create_font_from_logfont_w_slice(mut st: GdiplusBState, hdc: u64, lf: [u8]) -> u64 needs { GdiplusBHost } fails { GpErr } {
+    if lf.len() < 92u64 || !GdiplusBHost.gdi_is_valid_dc(hdc) { fail gp_fail(GP_INVALID_PARAMETER) }
+    let attrs = parse_lf_attrs(lf)
+    let units: Vec<u16> = []
+    for i in 0u64..FACE_SIZE {
+        let u = slice_u16_le(lf, 28u64 + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    create_font_from_logfont_inner(mut st, attrs, units)?
+}
+
+pub fn gdip_create_font_from_logfont_w(mut st: GdiplusBState, hdc: u64, input: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 8u64, true) || !guest_buf_ok(input, 92u64, false) { return GP_INVALID_PARAMETER }
+    let .Some(lf) = rd_bytes(input, 92u64) else { return GP_INVALID_PARAMETER }
+    let fh = create_font_from_logfont_w_slice(mut st, hdc, lf) catch { GpErr { code } => return code }
+    let _ = wr_u64(out, fh)
+    GP_OK
+}
+
+pub fn gdip_create_font_from_logfont_a(mut st: GdiplusBState, hdc: u64, input: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 8u64, true) || !guest_buf_ok(input, 60u64, false) || !GdiplusBHost.gdi_is_valid_dc(hdc) {
+        return GP_INVALID_PARAMETER
+    }
+    let .Some(lf) = rd_bytes(input, 60u64) else { return GP_INVALID_PARAMETER }
+    let attrs = parse_lf_attrs(lf)
+    let raw: Vec<u8> = []
+    for i in 0u64..FACE_SIZE {
+        let b = lf[28u64 + i]
+        if b == 0u8 { break }
+        raw.push(b)
+    }
+    let units = GdiplusBHost.mb_to_wide(0u32, raw) catch { GpErr { .. } => return GP_GENERIC_ERROR }
+    let fh = create_font_from_logfont_inner(mut st, attrs, units) catch { GpErr { code } => return code }
+    let _ = wr_u64(out, fh)
+    GP_OK
+}
+
+pub fn resolve_font_ext(st: GdiplusBState, font: u64) -> FontExtObj needs { GdiplusBHost } fails { GpErr } {
+    if st.fonts.lookup(font) is .Some(f) { return move f }
+    let .Some(info) = GdiplusBHost.font_get_info(font) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    FontExtObj {
+        family: info.family_handle
+        family_name: info.family_name.clone()
+        host_face_id: info.host_face_id
+        metrics: FontMetrics { em: info.em, ascent: info.ascent, descent: info.descent, spacing: info.spacing, cell: info.cell }
+        weight: info.weight
+        size: info.size
+        style: info.style
+        unit: info.unit
+        charset: info.charset
+    }
+}
+
+priv fn build_logfont_w(st: GdiplusBState, font_h: u64, graphics: u64) -> Vec<u8> needs { GdiplusBHost } fails { GpErr } {
+    let font = resolve_font_ext(st, font_h)?
+    let g = fetch_graphics_unlocked(graphics)?
+    let matrix = g.world_transform
+    if g.target_kind == .Hdc {
+        let .Some(xf) = GdiplusBHost.gdi_get_world_transform(g.target_handle) else {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+        matrix = matrix_multiply(matrix, xf)
+    }
+    let height0 = if font.unit == UNIT_WORLD || font.unit == UNIT_PIXEL {
+        let scale = if g.page_unit == UNIT_DISPLAY { 1.0f32 } else { g.page_scale }
+        font.size * unit_factor(g.page_unit, g.dpi_y) * scale
+    } else {
+        let dpi = if g.page_unit == UNIT_DISPLAY || g.page_unit == UNIT_PIXEL { g.dpi_x } else { g.dpi_y }
+        font.size * unit_factor(font.unit, dpi)
+    }
+    let height = std.f32.round(height0 * std.f32.hypot(matrix[2u64], matrix[3u64]))
+    let angle = -std.f32.atan2(matrix[1u64], matrix[0u64]) * (180.0f32 / std.f32.PI) * 10.0f32
+    if !std.f32.is_finite(height) || height >= 2147483647.0f32 || !std.f32.is_finite(angle) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let orient = rem_euclid_i64(f32_to_i32_sat(std.f32.floor(angle + 0.5f32)).to_i64(), 3600i64).to_i32()
+    let out = vec_zeroed(92u64)
+    out.put_u32_le(0u64, (0i32 - f32_to_i32_sat(height)).cast_unsigned())
+    out.put_u32_le(8u64, orient.cast_unsigned())
+    out.put_u32_le(12u64, orient.cast_unsigned())
+    out.put_u32_le(16u64, font.weight.to_u32())
+    out[20u64] = if (font.style & FONT_STYLE_ITALIC) != 0i32 { 1u8 } else { 0u8 }
+    out[21u64] = if (font.style & FONT_STYLE_UNDERLINE) != 0i32 { 1u8 } else { 0u8 }
+    out[22u64] = if (font.style & FONT_STYLE_STRIKEOUT) != 0i32 { 1u8 } else { 0u8 }
+    out[23u64] = font.charset
+    let units = str_to_utf16(truncate_family_name(font.family_name))
+    let lim = if units.len() < FACE_SIZE { units.len() } else { FACE_SIZE }
+    for i in 0u64..lim {
+        out.put_u16_le(28u64 + i * 2u64, units[i])
+    }
+    move out
+}
+
+pub fn gdip_get_logfont_w(st: GdiplusBState, font: u64, graphics: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 92u64, true) { return GP_INVALID_PARAMETER }
+    let lf = build_logfont_w(st, font, graphics) catch { GpErr { code } => return code }
+    let _ = wr_bytes(out, lf)
+    GP_OK
+}
+
+pub fn gdip_get_logfont_a(st: GdiplusBState, font: u64, graphics: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 60u64, true) { return GP_INVALID_PARAMETER }
+    let wide = build_logfont_w(st, font, graphics) catch { GpErr { code } => return code }
+    let units: Vec<u16> = []
+    for i in 0u64..FACE_SIZE {
+        let u = slice_u16_le(wide, 28u64 + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    let bytes = GdiplusBHost.wide_to_mb(0u32, units) catch { GpErr { .. } => return GP_GENERIC_ERROR }
+    if bytes.len() >= FACE_SIZE { return GP_GENERIC_ERROR }
+    let out_buf = vec_zeroed(60u64)
+    out_buf.copy_from_slice(0u64, wide, 0u64, 28u64)
+    out_buf.copy_from_slice(28u64, bytes, 0u64, bytes.len())
+    let _ = wr_bytes(out, out_buf)
+    GP_OK
+}
+
+@derive(Copy, Default)
+pub struct ResolvedLayoutFont {
+    pub host_face_id: u64 = 0u64
+    pub style: i32 = 0i32
+    pub em_size: f32 = 0.0f32
+    pub line_height: f32 = 0.0f32
+}
+
+pub fn em_in_page_units(font: FontExtObj, g: GraphicsSnapshot) -> f32 {
+    if font.unit == UNIT_WORLD || font.unit == UNIT_PIXEL { return font.size }
+    let dpi = if g.page_unit == UNIT_DISPLAY || g.page_unit == UNIT_PIXEL { g.dpi_x } else { g.dpi_y }
+    let scale = if g.page_unit == UNIT_DISPLAY { 1.0f32 } else { g.page_scale }
+    font.size * unit_factor(font.unit, dpi) / (unit_factor(g.page_unit, dpi) * scale)
+}
+
+pub fn resolve_layout_font(st: GdiplusBState, font_h: u64, g: GraphicsSnapshot) -> ResolvedLayoutFont needs { GdiplusBHost } fails { GpErr } {
+    let font = resolve_font_ext(st, font_h)?
+    let em_size = em_in_page_units(font, g)
+    let line_height = if font.metrics.em != 0u16 { font_metrics_height(font.metrics, em_size) } else { em_size }
+    if !std.f32.is_finite(em_size) || em_size <= 0.0f32 || !std.f32.is_finite(line_height) || (font.style & -16i32) != 0i32 {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    ResolvedLayoutFont { host_face_id: font.host_face_id, style: font.style, em_size, line_height }
+}
+
+pub fn resolve_layout_family(st: GdiplusBState, fam_h: u64, style: i32, em_size: f32) -> ResolvedLayoutFont needs { GdiplusBHost } fails { GpErr } {
+    if !std.f32.is_finite(em_size) || em_size <= 0.0f32 || (style & -16i32) != 0i32 {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    if st.families.lookup(fam_h) is .Some(fam) {
+        let wt = if (style & FONT_STYLE_BOLD) == 0i32 { 400u16 } else { 700u16 }
+        let face = select_face(fam, style, wt)?
+        let eff_style = style | face.style
+        let lh = font_metrics_height(face.metrics, em_size)
+        if !std.f32.is_finite(lh) || (eff_style & -16i32) != 0i32 { fail gp_fail(GP_INVALID_PARAMETER) }
+        return ResolvedLayoutFont { host_face_id: face.host_face_id, style: eff_style, em_size, line_height: lh }
+    }
+    let .Some(info) = GdiplusBHost.font_get_family_info(fam_h) else { fail gp_fail(GP_INVALID_PARAMETER) }
+    let m = FontMetrics { em: info.em, ascent: info.ascent, descent: info.descent, spacing: info.spacing, cell: info.cell }
+    let eff_style = style | info.style
+    let lh = if m.em != 0u16 { font_metrics_height(m, em_size) } else { em_size }
+    if !std.f32.is_finite(lh) || (eff_style & -16i32) != 0i32 { fail gp_fail(GP_INVALID_PARAMETER) }
+    ResolvedLayoutFont { host_face_id: info.host_face_id, style: eff_style, em_size, line_height: lh }
+}

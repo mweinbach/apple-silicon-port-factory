@@ -1,0 +1,908 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ path gradients (all 36 `Gdip*PathGradient*` exports plus radial sampler).
+// Ported from crates/win32-rt/src/misc/gdiplus/gradient.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/{brush,graphics}.c and tests/brush.c.
+// Copyright (C) 2007 Google (Evan Stade)
+// Copyright (C) 2003-2004, 2007 Novell, Inc. (Ravindra) and the Wine authors.
+
+namespace win32_gdiplus_b
+
+@derive(Copy, Default)
+priv struct GradHit {
+    radius: f64 = 0.0f64
+    a: u64 = 0u64
+    b: u64 = 0u64
+    along: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq)
+pub struct RadialOrder {
+    pub start: u64 = 0u64
+    pub count: u64 = 0u64
+    pub ccw: bool = false
+}
+
+@derive(Copy, Default, Eq)
+pub struct EdgePair {
+    pub a: u32 = 0u32
+    pub b: u32 = 0u32
+}
+
+@derive(Default)
+pub struct RayIndex {
+    pub sectors: Vec<Vec<EdgePair>> = []
+}
+
+pub enum GradSearch {
+    Ordered(RadialOrder)
+    Indexed(RayIndex)
+    Scan
+}
+
+pub struct GradientObj {
+    pub boundary: PathData
+    pub outline: PathData
+    pub search: GradSearch
+    pub point_count: i32
+    pub rect: GpRectF
+    pub center: GpPointF
+    pub color: u32
+    pub surround: Vec<u32>
+    pub focus: GpPointF
+    pub wrap: u32
+    pub gamma: i32
+    pub blend: GradientBlend
+    pub transform: [f32; 6]
+    pub has_inverse: bool
+    pub inverse: [f32; 6]
+}
+
+priv fn radial_first_half(ccw: bool, x: f64, y: f64) -> bool {
+    if y == 0.0f64 { x > 0.0f64 } else { (y > 0.0f64) == ccw }
+}
+
+priv fn radial_order_new(outline: PathData, center: GpPointF) -> Option<RadialOrder> {
+    let n = outline.entries.len()
+    if n < 32u64 { return .None }
+    for i in 1u64..n {
+        if (outline.entries[i].kind & PATH_TYPE_MASK) == 0u8 { return .None }
+    }
+    let closed = pointf_eq(outline.entries[0u64].point, outline.entries[n - 1u64].point)
+    let count = if closed { n - 1u64 } else { n }
+    if count < 3u64 { return .None }
+    let prev = outline.entries[count - 1u64].point
+    let ax = prev.x.to_f64() - center.x.to_f64()
+    let ay = prev.y.to_f64() - center.y.to_f64()
+    let ccw = false
+    let start: Option<u64> = .None
+    for i in 0u64..count {
+        let p = outline.entries[i].point
+        let bx = p.x.to_f64() - center.x.to_f64()
+        let by = p.y.to_f64() - center.y.to_f64()
+        let det = ax * by - ay * bx
+        if det == 0.0f64 || !std.f64.is_finite(det) || (i != 0u64 && (det > 0.0f64) != ccw) {
+            return .None
+        }
+        ccw = det > 0.0f64
+        if !radial_first_half(ccw, ax, ay) && radial_first_half(ccw, bx, by) {
+            if start.is_some() { return .None }
+            start = .Some(i)
+        }
+        ax = bx
+        ay = by
+    }
+    let .Some(s) = start else { return .None }
+    .Some(RadialOrder { start: s, count, ccw })
+}
+
+priv fn radial_index(ord: RadialOrder, i: u64) -> u64 {
+    let j = ord.start + i
+    if j >= ord.count { j - ord.count } else { j }
+}
+
+priv fn radial_order_hit(
+    ord: RadialOrder,
+    g: GradientObj,
+    dx: f64,
+    dy: f64,
+    clip: bool,
+    at_center: bool,
+) -> Option<GradHit> {
+    let n = g.outline.entries.len()
+    let first = radial_first_half(ord.ccw, dx, dy)
+    let lo = 0u64
+    let hi = ord.count
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let p = g.outline.entries[radial_index(ord, mid)].point
+        let x = p.x.to_f64() - g.center.x.to_f64()
+        let y = p.y.to_f64() - g.center.y.to_f64()
+        let half = radial_first_half(ord.ccw, x, y)
+        let before = if half == first { (x * dy - y * dx > 0.0f64) == ord.ccw } else { half }
+        if before { lo = mid + 1u64 } else { hi = mid }
+    }
+    let i = radial_index(ord, if lo == ord.count { 0u64 } else { lo })
+    let a = if i == 0u64 { ord.count - 1u64 } else { i - 1u64 }
+    let b = if i == 0u64 && ord.count < n { ord.count } else { i }
+    let pa = g.outline.entries[a].point
+    let pb = g.outline.entries[b].point
+    let ax = pa.x.to_f64() - g.center.x.to_f64()
+    let ay = pa.y.to_f64() - g.center.y.to_f64()
+    let bx = pb.x.to_f64() - g.center.x.to_f64()
+    let by = pb.y.to_f64() - g.center.y.to_f64()
+    let ca = ax * dy - ay * dx
+    let cb = bx * dy - by * dx
+    let radius = (ca - cb) / (ax * by - ay * bx)
+    if radius <= 0.0f64 || (clip && !at_center && radius > 1.0f64) { return .None }
+    .Some(GradHit {
+        radius: if at_center { 0.0f64 } else { radius }
+        a
+        b
+        along: (ca / (ca - cb)).to_f32()
+    })
+}
+
+priv fn ray_sector(x: f64, y: f64, count: u64) -> u64 {
+    let t = x / (std.f64.abs(x) + std.f64.abs(y))
+    let pos = if y < 0.0f64 { 3.0f64 + t } else { 1.0f64 - t }
+    (pos * (count / 4u64).to_f64()).to_u64() & (count - 1u64)
+}
+
+priv fn ray_index_build(path: PathData, center: GpPointF) -> Option<RayIndex> {
+    let n = path.entries.len()
+    if n < 96u64 { return .None }
+    let p2 = next_pow2_u64(n / 4u64)
+    let count = if p2 < 32u64 { 32u64 } else if p2 > 256u64 { 256u64 } else { p2 }
+    let max_pairs = MAX_OWNED_BYTES / 64u64
+    let want = n * 8u64
+    let remaining = if want < max_pairs { want } else { max_pairs }
+    let sectors: Vec<Vec<EdgePair>> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        sectors.push([])
+    }
+    let base = 0u64
+    while base < n {
+        let fig_end = base + 1u64
+        while fig_end < n && (path.entries[fig_end].kind & PATH_TYPE_MASK) != PATH_TYPE_START {
+            fig_end += 1u64
+        }
+        let fig_len = fig_end - base
+        let prev_i = fig_len - 1u64
+        let pp = path.entries[base + prev_i].point
+        let ax = pp.x.to_f64() - center.x.to_f64()
+        let ay = pp.y.to_f64() - center.y.to_f64()
+        for j in 0u64..fig_len {
+            let qp = path.entries[base + j].point
+            let bx = qp.x.to_f64() - center.x.to_f64()
+            let by = qp.y.to_f64() - center.y.to_f64()
+            let det = ax * by - ay * bx
+            if det != 0.0f64 {
+                let sa = ray_sector(ax, ay, count)
+                let sb = ray_sector(bx, by, count)
+                let st_s = if det > 0.0f64 { sa } else { sb }
+                let en_s = if det > 0.0f64 { sb } else { sa }
+                let span = (en_s + count - st_s) % count + 3u64
+                if span > count || span > remaining { return .None }
+                remaining -= span
+                let pair = EdgePair { a: (base + prev_i).to_u32(), b: (base + j).to_u32() }
+                for k in 0u64..span {
+                    let idx = (st_s + count - 1u64 + k) % count
+                    if sectors[idx].len() > n * 3u64 / 4u64 { return .None }
+                    sectors[idx].push(pair)
+                }
+            }
+            ax = bx
+            ay = by
+            prev_i = j
+        }
+        base = fig_end
+    }
+    .Some(RayIndex { sectors: move sectors })
+}
+
+priv fn grad_build_search(outline: PathData, center: GpPointF) -> GradSearch {
+    if radial_order_new(outline, center) is .Some(ord) {
+        return .Ordered(ord)
+    }
+    if ray_index_build(outline, center) is .Some(idx) {
+        return .Indexed(move idx)
+    }
+    .Scan
+}
+
+priv fn gradient_new(move path: PathData, wrap: u32, color: u32) -> GradientObj fails { GpErr } {
+    let count = path.entries.len()
+    if count < 2u64 || count > 0x7FFF_FFFFu64 { fail gp_fail(GP_OUT_OF_MEMORY) }
+    let first = path.entries[0u64].point
+    let min_x = first.x
+    let min_y = first.y
+    let max_x = first.x
+    let max_y = first.y
+    let sx = 0.0f64
+    let sy = 0.0f64
+    let curves = false
+    for i in 0u64..count {
+        let v = path.entries[i]
+        if !std.f32.is_finite(v.point.x) || !std.f32.is_finite(v.point.y) {
+            fail gp_fail(GP_INVALID_PARAMETER)
+        }
+        if v.point.x < min_x { min_x = v.point.x }
+        if v.point.y < min_y { min_y = v.point.y }
+        if v.point.x > max_x { max_x = v.point.x }
+        if v.point.y > max_y { max_y = v.point.y }
+        sx += v.point.x.to_f64()
+        sy += v.point.y.to_f64()
+        if (v.kind & PATH_TYPE_MASK) == PATH_TYPE_BEZIER { curves = true }
+    }
+    let rect = GpRectF { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y }
+    if !std.f32.is_finite(rect.width) || !std.f32.is_finite(rect.height) {
+        fail gp_fail(GP_INVALID_PARAMETER)
+    }
+    let outline = if curves { path_data_flattened(path, MATRIX_IDENTITY, 0.5f32)? } else { path.clone() }
+    let center = GpPointF { x: (sx / count.to_f64()).to_f32(), y: (sy / count.to_f64()).to_f32() }
+    let search = grad_build_search(outline, center)
+    let surr: Vec<u32> = []
+    surr.push(0xFFFF_FFFFu32)
+    GradientObj {
+        boundary: move path
+        outline: move outline
+        search: move search
+        point_count: count.to_i32()
+        rect
+        center
+        color
+        surround: move surr
+        focus: GpPointF { x: 0.0f32, y: 0.0f32 }
+        wrap
+        gamma: 0i32
+        blend: default_gradient_blend()
+        transform: MATRIX_IDENTITY
+        has_inverse: true
+        inverse: MATRIX_IDENTITY
+    }
+}
+
+priv fn grad_outer_color(g: GradientObj, index: u64) -> u32 {
+    let last = g.surround.len() - 1u64
+    let i = if index < last { index } else { last }
+    g.surround[i]
+}
+
+priv fn grad_test_edge(
+    a: u64,
+    b: u64,
+    pa: GpPointF,
+    pb: GpPointF,
+    cx: f64,
+    cy: f64,
+    dx: f64,
+    dy: f64,
+    clip: bool,
+    at_center: bool,
+    mut winding: i32,
+    mut max_radius: f64,
+    mut has_hit: bool,
+    mut best: GradHit,
+) {
+    let ax = pa.x.to_f64() - cx
+    let ay = pa.y.to_f64() - cy
+    let ca = ax * dy - ay * dx
+    let bx = pb.x.to_f64() - cx
+    let by = pb.y.to_f64() - cy
+    let cb = bx * dy - by * dx
+    if (ca > 0.0f64) == (cb > 0.0f64) { return }
+    let det = ax * by - ay * bx
+    if det == 0.0f64 { return }
+    let radius = (ca - cb) / det
+    if radius > 0.0f64 && (!clip || at_center || radius <= 1.0f64) {
+        winding += if ca > cb { 1i32 } else { -1i32 }
+        if radius > max_radius {
+            max_radius = radius
+            has_hit = true
+            best = GradHit {
+                radius: if at_center { 0.0f64 } else { radius }
+                a
+                b
+                along: (ca / (ca - cb)).to_f32()
+            }
+        }
+    }
+}
+
+priv fn grad_hit(g: GradientObj, dx_in: f64, dy: f64, clip: bool) -> Option<GradHit> {
+    let at_center = dx_in == 0.0f64 && dy == 0.0f64
+    let dx = if at_center { 1.0f64 } else { dx_in }
+    if g.search is .Ordered(ord) {
+        return radial_order_hit(ord, g, dx, dy, clip, at_center)
+    }
+    let cx = g.center.x.to_f64()
+    let cy = g.center.y.to_f64()
+    let winding = 0i32
+    let max_radius = 0.0f64
+    let has_hit = false
+    let best = GradHit.default()
+    if g.search is .Indexed(idx) {
+        let sec = ray_sector(dx, dy, idx.sectors.len())
+        let cands = idx.sectors[sec]
+        for k in 0u64..cands.len() {
+            let i = cands[k].a.to_u64()
+            let j = cands[k].b.to_u64()
+            grad_test_edge(
+                i, j, g.outline.entries[i].point, g.outline.entries[j].point,
+                cx, cy, dx, dy, clip, at_center,
+                mut winding, mut max_radius, mut has_hit, mut best,
+            )
+        }
+    } else {
+        let n = g.outline.entries.len()
+        let base = 0u64
+        while base < n {
+            let fig_end = base + 1u64
+            while fig_end < n && (g.outline.entries[fig_end].kind & PATH_TYPE_MASK) != PATH_TYPE_START {
+                fig_end += 1u64
+            }
+            let fig_len = fig_end - base
+            let prev_i = fig_len - 1u64
+            for j in 0u64..fig_len {
+                let i = base + prev_i
+                let jj = base + j
+                grad_test_edge(
+                    i, jj, g.outline.entries[i].point, g.outline.entries[jj].point,
+                    cx, cy, dx, dy, clip, at_center,
+                    mut winding, mut max_radius, mut has_hit, mut best,
+                )
+                prev_i = j
+            }
+            base = fig_end
+        }
+    }
+    if clip && (winding == 0i32 || (g.outline.fill == 0u32 && (winding & 1i32) == 0i32)) {
+        return .None
+    }
+    if has_hit { .Some(best) } else { .None }
+}
+
+priv fn grad_focus_radius(g: GradientObj, dx: f64, dy: f64, radius: f64) -> f64 {
+    let fx0 = g.focus.x
+    let fy0 = g.focus.y
+    let fx = (if fx0 < 0.0f32 { 0.0f32 } else if fx0 > 1.0f32 { 1.0f32 } else { fx0 }).to_f64()
+    let fy = (if fy0 < 0.0f32 { 0.0f32 } else if fy0 > 1.0f32 { 1.0f32 } else { fy0 }).to_f64()
+    if fx == fy || dy == 0.0f64 { return fx }
+    if dx == 0.0f64 { return fy }
+    if fx == 0.0f64 || fy == 0.0f64 { return 0.0f64 }
+    match grad_hit(g, dx / fx, dy / fy, false) {
+        .Some(inner) => {
+            let r = radius / inner.radius
+            if r > 1.0f64 { 1.0f64 } else { r }
+        }
+        .None => 0.0f64
+    }
+}
+
+priv fn tile_axis(v: f32, origin: f32, span: f32, flip: bool) -> f32 {
+    let offset = v.to_f64() - origin.to_f64()
+    let sp = span.to_f64()
+    let rel = if flip {
+        sp - std.f64.abs(std.f64.rem_euclid(offset, 2.0f64 * sp) - sp)
+    } else {
+        std.f64.rem_euclid(offset, sp)
+    }
+    (origin.to_f64() + rel).to_f32()
+}
+
+pub fn gradient_sample(g: GradientObj, x_in: f32, y_in: f32) -> u32 {
+    if !g.has_inverse { return 0u32 }
+    let pt = matrix_transform_pt(g.inverse, x_in, y_in)
+    let x = pt.x
+    let y = pt.y
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || g.rect.width <= 0.0f32 || g.rect.height <= 0.0f32 {
+        return 0u32
+    }
+    if g.wrap < WRAP_CLAMP {
+        x = tile_axis(x, g.rect.x, g.rect.width, (g.wrap & 1u32) != 0u32)
+        y = tile_axis(y, g.rect.y, g.rect.height, (g.wrap & 2u32) != 0u32)
+    } else if x < g.rect.x || y < g.rect.y || x - g.rect.x > g.rect.width || y - g.rect.y > g.rect.height {
+        return 0u32
+    }
+    let dx = x.to_f64() - g.center.x.to_f64()
+    let dy = y.to_f64() - g.center.y.to_f64()
+    let .Some(hit) = grad_hit(g, dx, dy, true) else { return 0u32 }
+    let gamma = g.gamma != 0i32
+    let ca = grad_outer_color(g, hit.a)
+    let cb = grad_outer_color(g, hit.b)
+    let outer = if ca == cb { ca } else { blend_colors(ca, cb, hit.along, gamma) }
+    let inner = grad_focus_radius(g, dx, dy, hit.radius)
+    let t = if hit.radius <= inner { 1.0f32 } else { ((1.0f64 - hit.radius) / (1.0f64 - inner)).to_f32() }
+    blend_sample(g.blend, outer, g.color, t, gamma)
+}
+
+// Cross-package hooks for `win32_gdiplus` brush dispatch (sample / clone / delete)
+pub fn sample_path_gradient(st: GdiplusBState, grad_id: u32, x: f32, y: f32) -> u32 {
+    match st.gradients.lookup(grad_id) {
+        .Some(g) => gradient_sample(g, x, y)
+        .None => 0u32
+    }
+}
+
+pub fn is_path_gradient_invertible(st: GdiplusBState, grad_id: u32) -> bool {
+    match st.gradients.get_view(grad_id) {
+        .Some(g) => g.has_inverse
+        .None => false
+    }
+}
+
+pub fn clone_path_gradient(mut st: GdiplusBState, src_handle: u64, dst_handle: u64) -> Option<u32> {
+    let .Some(src_id) = st.gradient_by_handle.lookup(src_handle) else { return .None }
+    let .Some(g) = st.gradients.lookup(src_id) else { return .None }
+    let .Some(new_id) = alloc_gradient_id(mut st) else { return .None }
+    st.gradients.insert(new_id, move g)
+    st.gradient_by_handle.insert(dst_handle, new_id)
+    .Some(new_id)
+}
+
+pub fn delete_path_gradient(mut st: GdiplusBState, handle: u64) -> bool {
+    let .Some(id) = st.gradient_by_handle.remove(handle) else { return false }
+    let _ = st.gradients.remove(id)
+    true
+}
+
+priv fn insert_gradient(mut st: GdiplusBState, move g: GradientObj, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    let .Some(id) = alloc_gradient_id(mut st) else { return GP_OUT_OF_MEMORY }
+    st.gradients.insert(id, move g)
+    match GdiplusBHost.brush_register_gradient(id) {
+        .Some(h) if h != 0u64 => {
+            st.gradient_by_handle.insert(h, id)
+            let _ = wr_u64(out, h)
+            GP_OK
+        }
+        _ => {
+            let _ = st.gradients.remove(id)
+            GP_NOT_IMPLEMENTED
+        }
+    }
+}
+
+/// Internal creation helper used by EMF+ playback (avoids guest buffer round-trip).
+pub fn create_path_gradient_internal(mut st: GdiplusBState, move path: PathData, wrap: u32, color: u32) -> u64 needs { GdiplusBHost } fails { GpErr } {
+    let g = gradient_new(move path, wrap, color)?
+    let .Some(id) = alloc_gradient_id(mut st) else { fail gp_fail(GP_OUT_OF_MEMORY) }
+    st.gradients.insert(id, move g)
+    match GdiplusBHost.brush_register_gradient(id) {
+        .Some(h) if h != 0u64 => {
+            st.gradient_by_handle.insert(h, id)
+            h
+        }
+        _ => {
+            let _ = st.gradients.remove(id)
+            fail gp_fail(GP_NOT_IMPLEMENTED)
+        }
+    }
+}
+
+priv fn take_gradient(mut st: GdiplusBState, h: u64) -> Option<(u32, GradientObj)> {
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return .None }
+    let .Some(g) = st.gradients.remove(id) else { return .None }
+    .Some((id, move g))
+}
+
+priv fn create_from_points(
+    mut st: GdiplusBState,
+    points: u64,
+    count: i32,
+    wrap: u32,
+    out: u64,
+    is_int: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
+    if points == 0u64 || count < 2i32 { return GP_OUT_OF_MEMORY }
+    let n = count.to_u64()
+    if n > MAX_OWNED_BYTES / 12u64 { return GP_OUT_OF_MEMORY }
+    if !guest_buf_elems(points, n, 8u64, false) { return GP_INVALID_PARAMETER }
+    let path = path_data_new(0u32)
+    for i in 0u64..n {
+        let addr = points + i * 8u64
+        let pt = if is_int {
+            GpPointF {
+                x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed().to_f32()
+                y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed().to_f32()
+            }
+        } else {
+            GpPointF {
+                x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr))
+                y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 4u64))
+            }
+        }
+        path.entries.push(PathVertex { point: pt, kind: if i == 0u64 { 0u8 } else { 1u8 } })
+    }
+    let g = gradient_new(move path, wrap, 0xFF00_0000u32) catch { GpErr { code } => return code }
+    insert_gradient(mut st, move g, out)
+}
+
+pub fn gdip_create_path_gradient(mut st: GdiplusBState, points: u64, count: i32, wrap: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    create_from_points(mut st, points, count, wrap, out, false)
+}
+
+pub fn gdip_create_path_gradient_i(mut st: GdiplusBState, points: u64, count: i32, wrap: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    create_from_points(mut st, points, count, wrap, out, true)
+}
+
+pub fn gdip_create_path_gradient_from_path(mut st: GdiplusBState, src: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
+    if src == 0u64 { return GP_OUT_OF_MEMORY }
+    let .Some(path) = GdiplusBHost.path_get(src) else { return GP_INVALID_PARAMETER }
+    let g = gradient_new(move path, WRAP_CLAMP, 0xFFFF_FFFFu32) catch { GpErr { code } => return code }
+    insert_gradient(mut st, move g, out)
+}
+
+pub fn gdip_get_path_gradient_point_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_i32(out, g.point_count)
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_rect(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    let r = g.rect
+    wr_rectf(out, r) catch { GpErr { code } => return code }
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_rect_i(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    let r = rectf_to_i(g.rect)
+    wr_rect(out, r) catch { GpErr { code } => return code }
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_center_point(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    wr_pointf(out, g.center) catch { GpErr { code } => return code }
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_center_point_i(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    wr_point(out, pointf_to_i(g.center)) catch { GpErr { code } => return code }
+    GP_OK
+}
+
+pub fn set_path_gradient_center_internal(mut st: GdiplusBState, h: u64, p: GpPointF) -> u32 {
+    if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) { return GP_INVALID_PARAMETER }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    g.search = grad_build_search(g.outline, p)
+    g.center = p
+    st.gradients.insert(id, move g)
+    GP_OK
+}
+
+pub fn gdip_set_path_gradient_center_point(mut st: GdiplusBState, h: u64, pt: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if !st.gradient_by_handle.contains(h) { return GP_INVALID_PARAMETER }
+    let p = if is_int {
+        point_to_f(rd_point(pt) catch { GpErr { code } => return code })
+    } else {
+        rd_pointf(pt) catch { GpErr { code } => return code }
+    }
+    set_path_gradient_center_internal(mut st, h, p)
+}
+
+pub fn gdip_get_path_gradient_center_color(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_u32(out, g.color)
+    GP_OK
+}
+
+pub fn gdip_set_path_gradient_center_color(mut st: GdiplusBState, h: u64, color: u32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    g.color = color
+    st.gradients.insert(id, move g)
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_surround_color_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    gdip_get_path_gradient_point_count(st, h, out)
+}
+
+pub fn gdip_get_path_gradient_surround_colors_with_count(
+    st: GdiplusBState,
+    h: u64,
+    colors: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.lookup(id) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_ok(count_va, 4u64, true) { return GP_INVALID_PARAMETER }
+    let cap = port_guest_mem.GuestMemSys.rd_u32(count_va).cast_signed()
+    if cap < g.point_count || !guest_buf_elems(colors, g.point_count.to_u64(), 4u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    for i in 0u64..g.point_count.to_u64() {
+        port_guest_mem.GuestMemSys.wr_u32(colors + i * 4u64, grad_outer_color(g, i))
+    }
+    port_guest_mem.GuestMemSys.wr_u32(count_va, g.surround.len().to_u32())
+    GP_OK
+}
+
+pub fn set_path_gradient_surround_internal(mut st: GdiplusBState, h: u64, move values: Vec<u32>) -> u32 {
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    if values.is_empty() || values.len() > g.point_count.to_u64() {
+        st.gradients.insert(id, move g)
+        return GP_INVALID_PARAMETER
+    }
+    let first = values[0u64]
+    let all_eq = for i in 1u64..values.len() {
+        if values[i] != first { break false }
+    } else {
+        true
+    }
+    if all_eq {
+        let single: Vec<u32> = []
+        single.push(first)
+        g.surround = move single
+    } else {
+        g.surround = move values
+    }
+    st.gradients.insert(id, move g)
+    GP_OK
+}
+
+pub fn gdip_set_path_gradient_surround_colors_with_count(
+    mut st: GdiplusBState,
+    h: u64,
+    colors: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(gv) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    let max_n = gv.point_count
+    if !guest_buf_ok(count_va, 4u64, false) { return GP_INVALID_PARAMETER }
+    let n = port_guest_mem.GuestMemSys.rd_u32(count_va).cast_signed()
+    if n < 1i32 || n > max_n || !guest_buf_elems(colors, n.to_u64(), 4u64, false) {
+        return GP_INVALID_PARAMETER
+    }
+    let vals: Vec<u32> = Vec.with_capacity(n.to_u64())
+    for i in 0u64..n.to_u64() {
+        vals.push(port_guest_mem.GuestMemSys.rd_u32(colors + i * 4u64))
+    }
+    set_path_gradient_surround_internal(mut st, h, move vals)
+}
+
+pub fn gdip_get_path_gradient_wrap_mode(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_u32(out, g.wrap)
+    GP_OK
+}
+
+pub fn gdip_set_path_gradient_wrap_mode(mut st: GdiplusBState, h: u64, wrap: u32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    g.wrap = wrap
+    st.gradients.insert(id, move g)
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_gamma_correction(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_i32(out, g.gamma)
+    GP_OK
+}
+
+pub fn gdip_set_path_gradient_gamma_correction(mut st: GdiplusBState, h: u64, gamma: i32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    g.gamma = gamma
+    st.gradients.insert(id, move g)
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_focus_scales(st: GdiplusBState, h: u64, x_va: u64, y_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_ok(x_va, 4u64, true) || !guest_buf_ok(y_va, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_f32(x_va, g.focus.x)
+    let _ = wr_f32(y_va, g.focus.y)
+    GP_OK
+}
+
+pub fn gdip_set_path_gradient_focus_scales(mut st: GdiplusBState, h: u64, x: f32, y: f32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        st.gradients.insert(id, move g)
+        return GP_INVALID_PARAMETER
+    }
+    g.focus = GpPointF { x, y }
+    st.gradients.insert(id, move g)
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_blend_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_i32(out, g.blend.factors.len().to_i32())
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_blend(st: GdiplusBState, h: u64, factors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    blend_get_factors(g.blend.clone(), factors, positions, count, true)
+}
+
+pub fn gdip_set_path_gradient_blend(mut st: GdiplusBState, h: u64, factors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = blend_set_factors(mut g.blend, factors, positions, count)
+    st.gradients.insert(id, move g)
+    rc
+}
+
+pub fn gdip_get_path_gradient_preset_blend_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
+    let _ = wr_i32(out, g.blend.colors.len().to_i32())
+    GP_OK
+}
+
+pub fn gdip_get_path_gradient_preset_blend(st: GdiplusBState, h: u64, colors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if count < 0i32 { return GP_OUT_OF_MEMORY }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    blend_get_preset(g.blend.clone(), colors, positions, count, true)
+}
+
+pub fn gdip_set_path_gradient_preset_blend(mut st: GdiplusBState, h: u64, colors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = blend_set_preset(mut g.blend, colors, positions, count)
+    st.gradients.insert(id, move g)
+    rc
+}
+
+pub fn set_path_gradient_blend_slices(mut st: GdiplusBState, h: u64, factors: [f32], positions: [f32]) -> u32 {
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = blend_set_factors_slices(mut g.blend, factors, positions)
+    st.gradients.insert(id, move g)
+    rc
+}
+
+pub fn set_path_gradient_preset_slices(mut st: GdiplusBState, h: u64, colors: [u32], positions: [f32]) -> u32 {
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = blend_set_preset_slices(mut g.blend, colors, positions)
+    st.gradients.insert(id, move g)
+    rc
+}
+
+pub fn gdip_set_path_gradient_linear_blend(mut st: GdiplusBState, h: u64, focus: f32, scale: f32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = blend_set_linear(mut g.blend, focus, scale)
+    st.gradients.insert(id, move g)
+    rc
+}
+
+pub fn gdip_set_path_gradient_sigma_blend(mut st: GdiplusBState, h: u64, focus: f32, scale: f32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = blend_set_sigma(mut g.blend, focus, scale)
+    st.gradients.insert(id, move g)
+    rc
+}
+
+priv fn commit_gradient_matrix(mut g: GradientObj, m: [f32; 6]) -> u32 {
+    if !matrix_is_finite(m) { return GP_INVALID_PARAMETER }
+    g.transform = m
+    match matrix_invert(m) {
+        .Some(inv) if matrix_is_finite(inv) => {
+            g.has_inverse = true
+            g.inverse = inv
+        }
+        _ => {
+            g.has_inverse = false
+            g.inverse = MATRIX_IDENTITY
+        }
+    }
+    GP_OK
+}
+
+pub fn set_path_gradient_matrix_internal(mut st: GdiplusBState, h: u64, m: [f32; 6]) -> u32 {
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = commit_gradient_matrix(mut g, m)
+    st.gradients.insert(id, move g)
+    rc
+}
+
+pub fn gdip_get_path_gradient_transform(st: GdiplusBState, h: u64, matrix: u64) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
+    let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
+    GdiplusBHost.matrix_set(matrix, g.transform)
+}
+
+pub fn gdip_set_path_gradient_transform(mut st: GdiplusBState, h: u64, matrix: u64) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(m) = GdiplusBHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+    set_path_gradient_matrix_internal(mut st, h, m)
+}
+
+pub fn gdip_reset_path_gradient_transform(mut st: GdiplusBState, h: u64) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    set_path_gradient_matrix_internal(mut st, h, MATRIX_IDENTITY)
+}
+
+pub fn gdip_multiply_path_gradient_transform(mut st: GdiplusBState, h: u64, matrix: u64, order: u32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some(op) = GdiplusBHost.matrix_get(matrix) else { return GP_INVALID_PARAMETER }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = match try matrix_apply_order(g.transform, op, order) {
+        .Ok(next) => commit_gradient_matrix(mut g, next)
+        .Err(GpErr { code }) => code
+    }
+    st.gradients.insert(id, move g)
+    rc
+}
+
+pub fn gdip_rotate_path_gradient_transform(mut st: GdiplusBState, h: u64, angle: f32, order: u32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = match try matrix_rotate(g.transform, angle, order) {
+        .Ok(next) => commit_gradient_matrix(mut g, next)
+        .Err(GpErr { code }) => code
+    }
+    st.gradients.insert(id, move g)
+    rc
+}
+
+pub fn gdip_scale_path_gradient_transform(mut st: GdiplusBState, h: u64, sx: f32, sy: f32, order: u32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = match try matrix_scale(g.transform, sx, sy, order) {
+        .Ok(next) => commit_gradient_matrix(mut g, next)
+        .Err(GpErr { code }) => code
+    }
+    st.gradients.insert(id, move g)
+    rc
+}
+
+pub fn gdip_translate_path_gradient_transform(mut st: GdiplusBState, h: u64, dx: f32, dy: f32, order: u32) -> u32 needs { GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
+    let rc = match try matrix_translate(g.transform, dx, dy, order) {
+        .Ok(next) => commit_gradient_matrix(mut g, next)
+        .Err(GpErr { code }) => code
+    }
+    st.gradients.insert(id, move g)
+    rc
+}

@@ -1,0 +1,638 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// GDI+ 1.1 CPU image filters (Blur, Sharpen, ColorMatrix, ColorLUT,
+// BrightnessContrast, HueSaturationLightness, Levels, Tint, ColorBalance,
+// RedEyeCorrection, ColorCurve).
+// Ported from crates/win32-rt/src/misc/gdiplus/effects.rs.
+// Adapted from Wine 12.0-rc2 include/gdipluseffects.h and
+// dlls/gdiplus/{image,graphics}.c. Copyright (C) 2007 Google (Evan Stade),
+// 2012, 2016 Dmitry Timoshkov, 2015 Alistair Leslie-Hughes and the Wine authors.
+
+namespace win32_gdiplus_b
+
+pub const EFFECT_BATCH_PIXELS: u64 = 16u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum EffectKind {
+    Blur
+    Sharpen
+    Matrix
+    Lut
+    BrightnessContrast
+    HueSaturationLightness
+    Levels
+    Tint
+    ColorBalance
+    RedEye
+    Curve
+}
+
+pub fn effect_kind_param_size(kind: EffectKind) -> u64 {
+    match kind {
+        .Blur | .Sharpen | .Tint | .BrightnessContrast => 8u64
+        .HueSaturationLightness | .ColorBalance | .Levels | .Curve => 12u64
+        .RedEye => 16u64
+        .Matrix => 100u64
+        .Lut => 1024u64
+    }
+}
+
+pub fn effect_kind_from_guid(g: port_bytes.Guid) -> Option<EffectKind> {
+    if g == (port_bytes.Guid { data1: 0x633C_80A4u32, data2: 0x1843u16, data3: 0x482Bu16, data4: [0x9Eu8, 0xF2u8, 0xBEu8, 0x28u8, 0x34u8, 0xC5u8, 0xFDu8, 0xD4u8] }) { return .Some(.Blur) }
+    if g == (port_bytes.Guid { data1: 0x63CB_F3EEu32, data2: 0xC526u16, data3: 0x402Cu16, data4: [0x8Fu8, 0x71u8, 0x62u8, 0xC5u8, 0x40u8, 0xBFu8, 0x51u8, 0x42u8] }) { return .Some(.Sharpen) }
+    if g == (port_bytes.Guid { data1: 0x718F_2615u32, data2: 0x7933u16, data3: 0x40E3u16, data4: [0xA5u8, 0x11u8, 0x5Fu8, 0x68u8, 0xFEu8, 0x14u8, 0xDDu8, 0x74u8] }) { return .Some(.Matrix) }
+    if g == (port_bytes.Guid { data1: 0xA7CE_72A9u32, data2: 0x0F7Fu16, data3: 0x40D7u16, data4: [0xB3u8, 0xCCu8, 0xD0u8, 0xC0u8, 0x2Du8, 0x5Cu8, 0x32u8, 0x12u8] }) { return .Some(.Lut) }
+    if g == (port_bytes.Guid { data1: 0xD3A1_DBE1u32, data2: 0x8EC4u16, data3: 0x4C17u16, data4: [0x9Fu8, 0x4Cu8, 0xEAu8, 0x97u8, 0xADu8, 0x1Cu8, 0x34u8, 0x3Du8] }) { return .Some(.BrightnessContrast) }
+    if g == (port_bytes.Guid { data1: 0x8B2D_D6C3u32, data2: 0xEB07u16, data3: 0x4D87u16, data4: [0xA5u8, 0xF0u8, 0x71u8, 0x08u8, 0xE2u8, 0x6Au8, 0x9Cu8, 0x5Fu8] }) { return .Some(.HueSaturationLightness) }
+    if g == (port_bytes.Guid { data1: 0x99C3_54ECu32, data2: 0x2A31u16, data3: 0x4F3Au16, data4: [0x8Cu8, 0x34u8, 0x17u8, 0xA8u8, 0x03u8, 0xB3u8, 0x3Au8, 0x25u8] }) { return .Some(.Levels) }
+    if g == (port_bytes.Guid { data1: 0x1077_AF00u32, data2: 0x2848u16, data3: 0x4441u16, data4: [0x94u8, 0x89u8, 0x44u8, 0xADu8, 0x4Cu8, 0x2Du8, 0x7Au8, 0x2Cu8] }) { return .Some(.Tint) }
+    if g == (port_bytes.Guid { data1: 0x537E_597Du32, data2: 0x251Eu16, data3: 0x48DAu16, data4: [0x96u8, 0x64u8, 0x29u8, 0xCAu8, 0x49u8, 0x6Bu8, 0x70u8, 0xF8u8] }) { return .Some(.ColorBalance) }
+    if g == (port_bytes.Guid { data1: 0x74D2_9D05u32, data2: 0x69A4u16, data3: 0x4266u16, data4: [0x95u8, 0x49u8, 0x3Cu8, 0xC5u8, 0x28u8, 0x36u8, 0xB6u8, 0x32u8] }) { return .Some(.RedEye) }
+    if g == (port_bytes.Guid { data1: 0xDD6A_0022u32, data2: 0x58E4u16, data3: 0x4A67u16, data4: [0x9Du8, 0x9Bu8, 0xD4u8, 0x8Eu8, 0xB8u8, 0x81u8, 0xA5u8, 0x3Du8] }) { return .Some(.Curve) }
+    .None
+}
+
+pub struct EffectObj {
+    pub kind: EffectKind
+    pub params: Vec<u8>
+}
+
+pub fn effect_word(eff: EffectObj, i: u64) -> i32 {
+    slice_i32_le(eff.params, i * 4u64)
+}
+
+pub fn effect_real(eff: EffectObj, i: u64) -> f32 {
+    std.f32.from_bits(slice_u32_le(eff.params, i * 4u64))
+}
+
+pub fn effect_output_bounds(eff: EffectObj, input: GdiRect) -> GdiRect fails { GpErr } {
+    if eff.kind != .Blur || effect_word(eff, 1u64) == 0i32 { return input }
+    let radius = effect_real(eff, 0u64)
+    if !(radius >= 0.0f32 && radius <= 255.0f32) { fail gp_fail(GP_INVALID_PARAMETER) }
+    let margin = std.f32.ceil(radius).to_i32()
+    let out = GdiRect {
+        left: input.left - margin
+        top: input.top - margin
+        right: input.right + margin
+        bottom: input.bottom + margin
+    }
+    if gdi_rect_width(out).to_u32() > MAX_IMAGE_DIM || gdi_rect_height(out).to_u32() > MAX_IMAGE_DIM {
+        fail gp_fail(GP_OUT_OF_MEMORY)
+    }
+    out
+}
+
+priv fn contrast_curve(value: f32, contrast: i32) -> f32 {
+    let delta = value - 127.5f32
+    if contrast == 100i32 {
+        if delta >= 0.0f32 { 255.0f32 } else { 0.0f32 }
+    } else if contrast > 0i32 {
+        127.5f32 + delta * 100.0f32 / (100i32 - contrast).to_f32()
+    } else {
+        127.5f32 + delta * (100i32 + contrast).to_f32() / 100.0f32
+    }
+}
+
+priv fn upper_response(x: f32, threshold: f32) -> f32 {
+    if x > threshold { (x - threshold) * (1.0f32 - x) / (1.0f32 - threshold) } else { 0.0f32 }
+}
+
+priv fn lower_response(x: f32, threshold: f32) -> f32 {
+    if x < threshold { (threshold - x) * x / threshold } else { 0.0f32 }
+}
+
+priv fn color_curve_val(op: i32, v: f32, value: i32) -> f32 {
+    let x = v / 255.0f32
+    let amount = value.to_f32()
+    match op {
+        0i32 => v * (1.0f32 + amount / 255.0f32)
+        1i32 => 255.0f32 - (255.0f32 - v) * (1.0f32 - amount / 255.0f32)
+        2i32 => contrast_curve(v, value)
+        3i32 => v + 255.0f32 * amount / 100.0f32 * upper_response(x, 0.5f32)
+        4i32 => v + 255.0f32 * amount / 100.0f32 * lower_response(x, 0.5f32)
+        5i32 => v + 255.0f32 * amount / 100.0f32 * x * (1.0f32 - x)
+        6i32 => {
+            if v > amount { 255.0f32 } else { v * 255.0f32 / (if amount > 1.0f32 { amount } else { 1.0f32 }) }
+        }
+        _ => {
+            if v < amount { 0.0f32 } else if amount == 255.0f32 { 255.0f32 } else { (v - amount) * 255.0f32 / (255.0f32 - amount) }
+        }
+    }
+}
+
+priv fn hue_rgb(h: f32) -> [f32; 3] {
+    let x = 1.0f32 - std.f32.abs(std.f32.rem_euclid(h, 2.0f32) - 1.0f32)
+    let sector = f32_to_u32_sat(std.f32.floor(h))
+    match sector {
+        0u32 => [1.0f32, x, 0.0f32]
+        1u32 => [x, 1.0f32, 0.0f32]
+        2u32 => [0.0f32, 1.0f32, x]
+        3u32 => [0.0f32, x, 1.0f32]
+        4u32 => [x, 0.0f32, 1.0f32]
+        _ => [1.0f32, 0.0f32, x]
+    }
+}
+
+priv fn apply_lut_table(mut pixels: Vec<u8>, start: u64, end: u64, channel: u64, table: [u8]) {
+    let i = start
+    while i + 4u64 <= end {
+        if channel == 0u64 {
+            pixels[i] = table[pixels[i].to_u64()]
+            pixels[i + 1u64] = table[pixels[i + 1u64].to_u64()]
+            pixels[i + 2u64] = table[pixels[i + 2u64].to_u64()]
+        } else {
+            let idx = i + (3u64 - channel)
+            pixels[idx] = table[pixels[idx].to_u64()]
+        }
+        i += 4u64
+    }
+}
+
+priv fn apply_hsl_pixel(mut pixels: Vec<u8>, i: u64, hue: f32, sat: f32, light: f32) {
+    let b = pixels[i].to_f32() / 255.0f32
+    let g = pixels[i + 1u64].to_f32() / 255.0f32
+    let r = pixels[i + 2u64].to_f32() / 255.0f32
+    let max_c = if r >= g && r >= b { r } else if g >= b { g } else { b }
+    let min_c = if r <= g && r <= b { r } else if g <= b { g } else { b }
+    let chroma = max_c - min_c
+    let l0 = (max_c + min_c) * 0.5f32
+    let h = 0.0f32
+    let s = 0.0f32
+    if chroma != 0.0f32 {
+        let h0 = if max_c == r {
+            (g - b) / chroma
+        } else if max_c == g {
+            2.0f32 + (b - r) / chroma
+        } else {
+            4.0f32 + (r - g) / chroma
+        }
+        h = std.f32.rem_euclid(h0 + hue, 6.0f32)
+        let s0 = chroma / (1.0f32 - std.f32.abs(2.0f32 * l0 - 1.0f32)) * (1.0f32 + sat)
+        s = if s0 > 1.0f32 { 1.0f32 } else if s0 < 0.0f32 { 0.0f32 } else { s0 }
+    }
+    let l = if light < 0.0f32 { l0 * (1.0f32 + light) } else { l0 + (1.0f32 - l0) * light }
+    let c = s * (1.0f32 - std.f32.abs(2.0f32 * l - 1.0f32))
+    let rgb = hue_rgb(h)
+    let base = l - c * 0.5f32
+    pixels[i + 2u64] = f32_to_u8_sat(std.f32.round((rgb[0u64] * c + base) * 255.0f32))
+    pixels[i + 1u64] = f32_to_u8_sat(std.f32.round((rgb[1u64] * c + base) * 255.0f32))
+    pixels[i] = f32_to_u8_sat(std.f32.round((rgb[2u64] * c + base) * 255.0f32))
+}
+
+priv fn correct_red_eye(
+    mut st: GdiplusBState,
+    params: [u8],
+    header: u64,
+    area: GdiRect,
+    mut pixels: Vec<u8>,
+    mut poll: AbortPoll,
+) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if params.len() <= header { return }
+    let area_bytes = params.len() - header
+    let width = gdi_rect_width(area).to_u64()
+    let height = gdi_rect_height(area).to_u64()
+    let count = pixels.len() / 4u64
+    let mask = vec_i32_zeroed(count)
+    let off = header
+    while off + 16u64 <= header + area_bytes {
+        let rl = slice_i32_le(params, off)
+        let rt = slice_i32_le(params, off + 4u64)
+        let rr = slice_i32_le(params, off + 8u64)
+        let rb = slice_i32_le(params, off + 12u64)
+        if rr <= rl || rb <= rt { fail gp_fail(GP_INVALID_PARAMETER) }
+        let left = if rl > area.left { rl } else { area.left }
+        let right = if rr < area.right { rr } else { area.right }
+        let top = if rt > area.top { rt } else { area.top }
+        let bottom = if rb < area.bottom { rb } else { area.bottom }
+        if left < right && top < bottom {
+            let x0 = (left - area.left).to_u64()
+            let x1 = (right - area.left).to_u64()
+            let y0 = (top - area.top).to_u64()
+            let y1 = (bottom - area.top).to_u64()
+            mask[y0 * width + x0] += 1i32
+            if x1 < width { mask[y0 * width + x1] -= 1i32 }
+            if y1 < height {
+                mask[y1 * width + x0] -= 1i32
+                if x1 < width { mask[y1 * width + x1] += 1i32 }
+            }
+        }
+        off += 16u64
+    }
+    for y in 0u64..height {
+        let delta = 0i32
+        for x in 0u64..width {
+            let idx = y * width + x
+            delta += mask[idx]
+            let above = if y == 0u64 { 0i32 } else { mask[idx - width] }
+            let val = delta + above
+            mask[idx] = val
+            if val > 0i32 {
+                let p = idx * 4u64
+                let other = pixels[p].to_u16() + pixels[p + 1u64].to_u16()
+                if pixels[p + 2u64].to_u16() > other {
+                    pixels[p + 2u64] = (other / 2u16).to_u8()
+                }
+            }
+        }
+        if abort_poll_due(mut poll, width) {
+            abort_poll_check(mut st, poll)?
+        }
+    }
+}
+
+priv fn moving_average_line(src: [f64], mut dst: Vec<f64>, len: u64, radius: u64, soft: bool) {
+    let sum0 = 0.0f64
+    let sum1 = 0.0f64
+    let sum2 = 0.0f64
+    let sum3 = 0.0f64
+    let init = if radius < len { radius } else { len }
+    for k in 0u64..init {
+        let o = k * 4u64
+        sum0 += src[o]
+        sum1 += src[o + 1u64]
+        sum2 += src[o + 2u64]
+        sum3 += src[o + 3u64]
+    }
+    for i in 0u64..len {
+        if i > radius {
+            let o = (i - radius - 1u64) * 4u64
+            sum0 -= src[o]
+            sum1 -= src[o + 1u64]
+            sum2 -= src[o + 2u64]
+            sum3 -= src[o + 3u64]
+        }
+        if i + radius < len {
+            let o = (i + radius) * 4u64
+            sum0 += src[o]
+            sum1 += src[o + 1u64]
+            sum2 += src[o + 2u64]
+            sum3 += src[o + 3u64]
+        }
+        let lo = if i > radius { i - radius } else { 0u64 }
+        let hi = if i + radius + 1u64 < len { i + radius + 1u64 } else { len }
+        let n = (if soft { 2u64 * radius + 1u64 } else { hi - lo }).to_f64()
+        let out_o = i * 4u64
+        dst[out_o] = sum0 / n
+        dst[out_o + 1u64] = sum1 / n
+        dst[out_o + 2u64] = sum2 / n
+        dst[out_o + 3u64] = sum3 / n
+    }
+}
+
+priv fn vec_f64_zeroed(len: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(len)
+    for _ in 0u64..len {
+        out.push(0.0f64)
+    }
+    move out
+}
+
+priv fn gaussian_line(
+    is_boxes: bool,
+    kernel: [f64],
+    b0: u64,
+    b1: u64,
+    b2: u64,
+    move src: Vec<f64>,
+    move dst: Vec<f64>,
+    len: u64,
+    soft: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    if is_boxes {
+        moving_average_line(src, mut dst, len, b0, soft)
+        moving_average_line(dst, mut src, len, b1, soft)
+        moving_average_line(src, mut dst, len, b2, soft)
+        return (move src, move dst)
+    }
+    let radius = kernel.len() / 2u64
+    let klen = kernel.len()
+    for i in 0u64..len {
+        let start = if i > radius { i - radius } else { 0u64 }
+        let end = if i + radius + 1u64 < len { i + radius + 1u64 } else { len }
+        let s0 = 0.0f64
+        let s1 = 0.0f64
+        let s2 = 0.0f64
+        let s3 = 0.0f64
+        let wsum = 0.0f64
+        for j in start..end {
+            let w = kernel[j + radius - i]
+            let o = j * 4u64
+            s0 += src[o] * w
+            s1 += src[o + 1u64] * w
+            s2 += src[o + 2u64] * w
+            s3 += src[o + 3u64] * w
+            wsum += w
+        }
+        if !soft && (end - start) < klen {
+            s0 /= wsum
+            s1 /= wsum
+            s2 /= wsum
+            s3 /= wsum
+        }
+        let oo = i * 4u64
+        dst[oo] = s0
+        dst[oo + 1u64] = s1
+        dst[oo + 2u64] = s2
+        dst[oo + 3u64] = s3
+    }
+    (move src, move dst)
+}
+
+priv fn spatial_filter(
+    mut st: GdiplusBState,
+    mut pixels: Vec<u8>,
+    width: u64,
+    radius: f32,
+    sharpen: Option<f32>,
+    soft: bool,
+    mut poll: AbortPoll,
+) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    if width == 0u64 { return }
+    let height = pixels.len() / (4u64 * width)
+    let sigma = radius.to_f64() / 3.0f64
+    let is_boxes = radius > 16.0f32
+    let kernel: Vec<f64> = []
+    let b0 = 0u64
+    let b1 = 0u64
+    let b2 = 0u64
+    if !is_boxes {
+        let r = std.f32.ceil(radius).to_i32()
+        let sum = 0.0f64
+        let x = -r
+        while x <= r {
+            let t = x.to_f64() / sigma
+            let w = std.f64.exp(-0.5f64 * t * t)
+            kernel.push(w)
+            sum += w
+            x += 1i32
+        }
+        for k in mut kernel {
+            k /= sum
+        }
+    } else {
+        let r = std.f64.floor(std.f64.sqrt(1.0f64 + 4.0f64 * sigma * sigma) - 1.0f64).to_u64() / 2u64
+        let variance = (r * (r + 1u64)).to_f64()
+        let larger = std.f64.round(3.0f64 * (sigma * sigma - variance) / (2u64 * (r + 1u64)).to_f64()).to_u64()
+        b0 = r + (if 0u64 < larger { 1u64 } else { 0u64 })
+        b1 = r + (if 1u64 < larger { 1u64 } else { 0u64 })
+        b2 = r + (if 2u64 < larger { 1u64 } else { 0u64 })
+    }
+    let original: Vec<u8> = if sharpen.is_some() { pixels.clone() } else { [] }
+    let max_dim = if width > height { width } else { height }
+    let input = vec_f64_zeroed(max_dim * 4u64)
+    let output = vec_f64_zeroed(max_dim * 4u64)
+    for pass in 0u64..2u64 {
+        let lines = if pass == 0u64 { height } else { width }
+        let length = if pass == 0u64 { width } else { height }
+        let next = if pass == 0u64 { 4u64 * width } else { 4u64 }
+        let step = if pass == 0u64 { 4u64 } else { 4u64 * width }
+        for line in 0u64..lines {
+            for pos in 0u64..length {
+                let p = line * next + pos * step
+                let a = pixels[p + 3u64].to_f64()
+                let o = pos * 4u64
+                input[o] = pixels[p].to_f64() * a
+                input[o + 1u64] = pixels[p + 1u64].to_f64() * a
+                input[o + 2u64] = pixels[p + 2u64].to_f64() * a
+                input[o + 3u64] = a
+            }
+            let (in2, out2) = gaussian_line(is_boxes, kernel, b0, b1, b2, move input, move output, length, soft)
+            input = move in2
+            output = move out2
+            for pos in 0u64..length {
+                let p = line * next + pos * step
+                let o = pos * 4u64
+                let a_out = f64_to_u8_sat(std.f64.round(output[o + 3u64]))
+                pixels[p + 3u64] = a_out
+                if a_out == 0u8 {
+                    pixels[p] = 0u8
+                    pixels[p + 1u64] = 0u8
+                    pixels[p + 2u64] = 0u8
+                } else {
+                    let av = output[o + 3u64]
+                    pixels[p] = f64_to_u8_sat(std.f64.round(output[o] / av))
+                    pixels[p + 1u64] = f64_to_u8_sat(std.f64.round(output[o + 1u64] / av))
+                    pixels[p + 2u64] = f64_to_u8_sat(std.f64.round(output[o + 2u64] / av))
+                }
+            }
+            if abort_poll_due(mut poll, length) {
+                abort_poll_check(mut st, poll)?
+            }
+        }
+    }
+    if sharpen is .Some(amount) {
+        let i = 0u64
+        while i + 4u64 <= pixels.len() {
+            for c in 0u64..3u64 {
+                let v = original[i + c].to_f32()
+                pixels[i + c] = f32_to_u8_sat(std.f32.round(v + (v - pixels[i + c].to_f32()) * amount))
+            }
+            pixels[i + 3u64] = original[i + 3u64]
+            i += 4u64
+        }
+    }
+}
+
+priv fn apply_pointwise_range(eff: EffectObj, mut pixels: Vec<u8>, start: u64, end: u64) fails { GpErr } {
+    match eff.kind {
+        .Matrix => {
+            let m = vec_f64_zeroed(25u64)
+            for i in 0u64..25u64 {
+                let v = effect_real(eff, i).to_f64()
+                if !std.f64.is_finite(v) { fail gp_fail(GP_INVALID_PARAMETER) }
+                m[i] = v
+            }
+            let p = start
+            while p + 4u64 <= end {
+                let b = pixels[p].to_f64()
+                let g = pixels[p + 1u64].to_f64()
+                let r = pixels[p + 2u64].to_f64()
+                let a = pixels[p + 3u64].to_f64()
+                let r_out = f64_to_u8_sat(std.f64.round(r * m[0u64] + g * m[5u64] + b * m[10u64] + a * m[15u64] + 255.0f64 * m[20u64]))
+                let g_out = f64_to_u8_sat(std.f64.round(r * m[1u64] + g * m[6u64] + b * m[11u64] + a * m[16u64] + 255.0f64 * m[21u64]))
+                let b_out = f64_to_u8_sat(std.f64.round(r * m[2u64] + g * m[7u64] + b * m[12u64] + a * m[17u64] + 255.0f64 * m[22u64]))
+                let a_out = f64_to_u8_sat(std.f64.round(r * m[3u64] + g * m[8u64] + b * m[13u64] + a * m[18u64] + 255.0f64 * m[23u64]))
+                pixels[p] = b_out
+                pixels[p + 1u64] = g_out
+                pixels[p + 2u64] = r_out
+                pixels[p + 3u64] = a_out
+                p += 4u64
+            }
+        }
+        .Lut => {
+            let p = start
+            while p + 4u64 <= end {
+                pixels[p] = eff.params[pixels[p].to_u64()]
+                pixels[p + 1u64] = eff.params[256u64 + pixels[p + 1u64].to_u64()]
+                pixels[p + 2u64] = eff.params[512u64 + pixels[p + 2u64].to_u64()]
+                pixels[p + 3u64] = eff.params[768u64 + pixels[p + 3u64].to_u64()]
+                p += 4u64
+            }
+        }
+        .BrightnessContrast => {
+            let br = effect_word(eff, 0u64)
+            let ct = effect_word(eff, 1u64)
+            if br < -255i32 || br > 255i32 || ct < -100i32 || ct > 100i32 {
+                fail gp_fail(GP_INVALID_PARAMETER)
+            }
+            let lut = vec_zeroed(256u64)
+            for i in 0u64..256u64 {
+                lut[i] = f32_to_u8_sat(std.f32.round(contrast_curve(i.to_f32() + br.to_f32(), ct)))
+            }
+            apply_lut_table(mut pixels, start, end, 0u64, lut)
+        }
+        .ColorBalance => {
+            let sb = effect_word(eff, 2u64)
+            let sg = effect_word(eff, 1u64)
+            let sr = effect_word(eff, 0u64)
+            if sb < -100i32 || sb > 100i32 || sg < -100i32 || sg > 100i32 || sr < -100i32 || sr > 100i32 {
+                fail gp_fail(GP_INVALID_PARAMETER)
+            }
+            let shifts: [i32; 3] = [sb, sg, sr]
+            let p = start
+            while p + 4u64 <= end {
+                for c in 0u64..3u64 {
+                    let sh = shifts[c]
+                    let ash = if sh < 0i32 { -sh } else { sh }
+                    let end_v = if sh < 0i32 { 0i32 } else { 255i32 }
+                    let x = pixels[p + c].to_i32()
+                    pixels[p + c] = ((x * (100i32 - ash) + end_v * ash + 50i32) / 100i32).to_u8()
+                }
+                p += 4u64
+            }
+        }
+        .Tint => {
+            let hue = effect_word(eff, 0u64)
+            let amount = effect_word(eff, 1u64)
+            if hue < -180i32 || hue > 180i32 || amount < -100i32 || amount > 100i32 {
+                fail gp_fail(GP_INVALID_PARAMETER)
+            }
+            let angle = 240i32 - hue + (if amount < 0i32 { 180i32 } else { 0i32 })
+            let rgb = hue_rgb(rem_euclid_i64(angle.to_i64(), 360i64).to_f32() / 60.0f32)
+            let frac = (if amount < 0i32 { -amount } else { amount }).to_f32() / 100.0f32
+            let p = start
+            while p + 4u64 <= end {
+                let b = pixels[p].to_f32()
+                let g = pixels[p + 1u64].to_f32()
+                let r = pixels[p + 2u64].to_f32()
+                let mn = if b <= g && b <= r { b } else if g <= r { g } else { r }
+                let mx = if b >= g && b >= r { b } else if g >= r { g } else { r }
+                let sum = mn + mx
+                let chroma = 255.0f32 - std.f32.abs(sum - 255.0f32)
+                let base = (sum - chroma) * 0.5f32
+                pixels[p + 2u64] = f32_to_u8_sat(std.f32.round(r + (base + rgb[0u64] * chroma - r) * frac))
+                pixels[p + 1u64] = f32_to_u8_sat(std.f32.round(g + (base + rgb[1u64] * chroma - g) * frac))
+                pixels[p] = f32_to_u8_sat(std.f32.round(b + (base + rgb[2u64] * chroma - b) * frac))
+                p += 4u64
+            }
+        }
+        .Levels => {
+            let hi = effect_word(eff, 0u64)
+            let mid = effect_word(eff, 1u64)
+            let sh = effect_word(eff, 2u64)
+            if hi < 0i32 || hi > 100i32 || mid < -100i32 || mid > 100i32 || sh < 0i32 || sh > 100i32 {
+                fail gp_fail(GP_INVALID_PARAMETER)
+            }
+            let lut = vec_zeroed(256u64)
+            for i in 0u64..256u64 {
+                let x = i.to_f32() / 255.0f32
+                let bright = upper_response(x, hi.to_f32() / 100.0f32)
+                let dark = lower_response(x, sh.to_f32() / 100.0f32)
+                let y = x + bright - dark
+                lut[i] = f32_to_u8_sat(std.f32.round(255.0f32 * (y + mid.to_f32() / 100.0f32 * y * (1.0f32 - y))))
+            }
+            apply_lut_table(mut pixels, start, end, 0u64, lut)
+        }
+        .Curve => {
+            let op = effect_word(eff, 0u64)
+            let ch = effect_word(eff, 1u64)
+            let val = effect_word(eff, 2u64)
+            if ch < 0i32 || ch > 3i32 { fail gp_fail(GP_INVALID_PARAMETER) }
+            let ok = match op {
+                0i32 | 1i32 => val >= -255i32 && val <= 255i32
+                2i32 | 3i32 | 4i32 | 5i32 => val >= -100i32 && val <= 100i32
+                6i32 | 7i32 => val >= 0i32 && val <= 255i32
+                _ => false
+            }
+            if !ok { fail gp_fail(GP_INVALID_PARAMETER) }
+            let lut = vec_zeroed(256u64)
+            for i in 0u64..256u64 {
+                lut[i] = f32_to_u8_sat(std.f32.round(color_curve_val(op, i.to_f32(), val)))
+            }
+            apply_lut_table(mut pixels, start, end, ch.to_u64(), lut)
+        }
+        .HueSaturationLightness => {
+            let h = effect_word(eff, 0u64)
+            let s = effect_word(eff, 1u64)
+            let l = effect_word(eff, 2u64)
+            if h < -180i32 || h > 180i32 || s < -100i32 || s > 100i32 || l < -100i32 || l > 100i32 {
+                fail gp_fail(GP_INVALID_PARAMETER)
+            }
+            let al = if l < 0i32 { -l } else { l }
+            if (h == 0i32 && s == 0i32) || al == 100i32 {
+                let end_v = if l < 0i32 { 0.0f32 } else { 255.0f32 }
+                let frac = al.to_f32() / 100.0f32
+                let lut = vec_zeroed(256u64)
+                for i in 0u64..256u64 {
+                    let v = i.to_f32()
+                    lut[i] = f32_to_u8_sat(std.f32.round(v + (end_v - v) * frac))
+                }
+                apply_lut_table(mut pixels, start, end, 0u64, lut)
+            } else {
+                let hf = h.to_f32() / 60.0f32
+                let sf = s.to_f32() / 100.0f32
+                let lf = l.to_f32() / 100.0f32
+                let p = start
+                while p + 4u64 <= end {
+                    apply_hsl_pixel(mut pixels, p, hf, sf, lf)
+                    p += 4u64
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+pub fn effect_apply_pixels(
+    mut st: GdiplusBState,
+    eff: EffectObj,
+    area: GdiRect,
+    mut pixels: Vec<u8>,
+    expanded: bool,
+    mut poll: AbortPoll,
+) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+    let width = gdi_rect_width(area).to_u64()
+    if eff.kind == .RedEye {
+        correct_red_eye(mut st, eff.params, effect_kind_param_size(eff.kind), area, mut pixels, mut poll)?
+        return
+    }
+    if eff.kind == .Blur || eff.kind == .Sharpen {
+        let radius = effect_real(eff, 0u64)
+        if !(radius >= 0.0f32 && radius <= 255.0f32) { fail gp_fail(GP_INVALID_PARAMETER) }
+        let sharpen: Option<f32> = if eff.kind == .Sharpen {
+            let amount = effect_real(eff, 1u64)
+            if !(amount >= 0.0f32 && amount <= 100.0f32) { fail gp_fail(GP_INVALID_PARAMETER) }
+            .Some(amount / 100.0f32)
+        } else {
+            .None
+        }
+        let skip = radius == 0.0f32 || (if sharpen is .Some(a) { a == 0.0f32 } else { false })
+        if !skip {
+            spatial_filter(mut st, mut pixels, width, radius, sharpen, expanded, mut poll)?
+        }
+        return
+    }
+    if !poll.enabled {
+        apply_pointwise_range(eff, mut pixels, 0u64, pixels.len())?
+        return
+    }
+    let chunk = EFFECT_BATCH_PIXELS * 4u64
+    let off = 0u64
+    while off < pixels.len() {
+        let end = if off + chunk < pixels.len() { off + chunk } else { pixels.len() }
+        apply_pointwise_range(eff, mut pixels, off, end)?
+        if abort_poll_due(mut poll, (end - off) / 4u64) {
+            abort_poll_check(mut st, poll)?
+        }
+        off = end
+    }
+}

@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Shared gradient ramps and alpha-weighted color interpolation.
+// Ported from crates/win32-rt/src/misc/gdiplus/blend.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/{brush,graphics}.c.
+// Copyright (C) 2007 Google (Evan Stade), 2003-2004, 2007 Novell, Inc.
+// (Ravindra) and the Wine authors.
+
+namespace win32_gdiplus_b
+
+@derive(Copy, Default)
+pub struct FactorStop {
+    pub pos: f32 = 0.0f32
+    pub factor: f32 = 1.0f32
+}
+
+@derive(Copy, Default)
+pub struct ColorStop {
+    pub pos: f32 = 0.0f32
+    pub color: u32 = 0u32
+}
+
+pub struct GradientBlend {
+    pub factors: Vec<FactorStop>
+    pub colors: Vec<ColorStop>
+}
+
+pub fn default_gradient_blend() -> GradientBlend {
+    let fs: Vec<FactorStop> = []
+    fs.push(FactorStop { pos: 1.0f32, factor: 1.0f32 })
+    GradientBlend { factors: move fs, colors: [] }
+}
+
+priv fn srgb_decode(v: u32) -> f32 {
+    let x = v.to_f32() / 255.0f32
+    if x <= 0.04045f32 {
+        x / 12.92f32
+    } else {
+        std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32)
+    }
+}
+
+priv fn srgb_encode(v: f32) -> u32 {
+    let enc = if v <= 0.0031308f32 {
+        12.92f32 * v
+    } else {
+        1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32
+    }
+    f32_to_u8_sat(std.f32.round(255.0f32 * enc)).to_u32()
+}
+
+pub fn blend_colors(start: u32, end: u32, t: f32, gamma: bool) -> u32 {
+    let tc = if t < 0.0f32 { 0.0f32 } else if t > 1.0f32 { 1.0f32 } else { t }
+    let weight = f32_to_u8_sat(std.f32.round(tc * 255.0f32)).to_u32()
+    let a = (start >> 24u32) * (255u32 - weight)
+    let b = (end >> 24u32) * weight
+    let sum = a + b
+    if sum < 255u32 { return 0u32 }
+    let out = (sum / 255u32) << 24u32
+    let shifts: [u32; 3] = [16u32, 8u32, 0u32]
+    for i in 0u64..3u64 {
+        let sh = shifts[i]
+        let x = (start >> sh) & 255u32
+        let y = (end >> sh) & 255u32
+        let comp = if !gamma {
+            (x * a + y * b) / sum
+        } else {
+            let lin = (srgb_decode(x) * a.to_f32() + srgb_decode(y) * b.to_f32()) / sum.to_f32()
+            srgb_encode(lin)
+        }
+        out = out | (comp << sh)
+    }
+    out
+}
+
+pub fn blend_set_factors(
+    mut b: GradientBlend,
+    vals: u64,
+    positions: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if count <= 0i32 || vals == 0u64 || positions == 0u64 { return GP_INVALID_PARAMETER }
+    let n = count.to_u64()
+    if n > MAX_OWNED_BYTES / 8u64 { return GP_OUT_OF_MEMORY }
+    if !guest_buf_elems(vals, n, 4u64, false) || !guest_buf_elems(positions, n, 4u64, false) {
+        return GP_INVALID_PARAMETER
+    }
+    if n > 1u64 {
+        let p0 = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions))
+        let pn = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions + (n - 1u64) * 4u64))
+        if p0 != 0.0f32 || pn != 1.0f32 { return GP_INVALID_PARAMETER }
+    }
+    let out: Vec<FactorStop> = Vec.with_capacity(n)
+    let last = std.f32.NEG_INFINITY
+    for i in 0u64..n {
+        let p = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions + i * 4u64))
+        let v = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(vals + i * 4u64))
+        if !std.f32.is_finite(p) || p < last || !std.f32.is_finite(v) {
+            return GP_INVALID_PARAMETER
+        }
+        last = p
+        out.push(FactorStop { pos: p, factor: v })
+    }
+    b.factors = move out
+    GP_OK
+}
+
+pub fn blend_get_factors(
+    b: GradientBlend,
+    vals: u64,
+    positions: u64,
+    count: i32,
+    is_path: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if count <= 0i32 || vals == 0u64 || positions == 0u64 { return GP_INVALID_PARAMETER }
+    let n = b.factors.len()
+    if count.to_u64() < n { return GP_INSUFFICIENT_BUFFER }
+    let skip_pos = is_path && n == 1u64
+    if !guest_buf_elems(vals, n, 4u64, true) || (!skip_pos && !guest_buf_elems(positions, n, 4u64, true)) {
+        return GP_INVALID_PARAMETER
+    }
+    for i in 0u64..n {
+        let s = b.factors[i]
+        port_guest_mem.GuestMemSys.wr_u32(vals + i * 4u64, std.f32.to_bits(s.factor))
+        if !skip_pos {
+            port_guest_mem.GuestMemSys.wr_u32(positions + i * 4u64, std.f32.to_bits(s.pos))
+        }
+    }
+    GP_OK
+}
+
+pub fn blend_set_preset(
+    mut b: GradientBlend,
+    colors: u64,
+    positions: u64,
+    count: i32,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if count < 2i32 || colors == 0u64 || positions == 0u64 { return GP_INVALID_PARAMETER }
+    let n = count.to_u64()
+    if n > MAX_OWNED_BYTES / 8u64 { return GP_OUT_OF_MEMORY }
+    if !guest_buf_elems(colors, n, 4u64, false) || !guest_buf_elems(positions, n, 4u64, false) {
+        return GP_INVALID_PARAMETER
+    }
+    let p0 = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions))
+    let pn = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions + (n - 1u64) * 4u64))
+    if p0 != 0.0f32 || pn != 1.0f32 { return GP_INVALID_PARAMETER }
+    let out: Vec<ColorStop> = Vec.with_capacity(n)
+    let last = std.f32.NEG_INFINITY
+    for i in 0u64..n {
+        let p = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions + i * 4u64))
+        let c = port_guest_mem.GuestMemSys.rd_u32(colors + i * 4u64)
+        if !std.f32.is_finite(p) || p < last { return GP_INVALID_PARAMETER }
+        last = p
+        out.push(ColorStop { pos: p, color: c })
+    }
+    b.colors = move out
+    GP_OK
+}
+
+pub fn blend_set_factors_slices(mut b: GradientBlend, factors: [f32], positions: [f32]) -> u32 {
+    let n = factors.len()
+    if n == 0u64 || n != positions.len() { return GP_INVALID_PARAMETER }
+    if n > 1u64 && (positions[0u64] != 0.0f32 || positions[n - 1u64] != 1.0f32) {
+        return GP_INVALID_PARAMETER
+    }
+    let out: Vec<FactorStop> = Vec.with_capacity(n)
+    let last = std.f32.NEG_INFINITY
+    for i in 0u64..n {
+        let p = positions[i]
+        let v = factors[i]
+        if !std.f32.is_finite(p) || p < last || !std.f32.is_finite(v) { return GP_INVALID_PARAMETER }
+        last = p
+        out.push(FactorStop { pos: p, factor: v })
+    }
+    b.factors = move out
+    GP_OK
+}
+
+pub fn blend_set_preset_slices(mut b: GradientBlend, colors: [u32], positions: [f32]) -> u32 {
+    let n = colors.len()
+    if n < 2u64 || n != positions.len() { return GP_INVALID_PARAMETER }
+    if positions[0u64] != 0.0f32 || positions[n - 1u64] != 1.0f32 { return GP_INVALID_PARAMETER }
+    let out: Vec<ColorStop> = Vec.with_capacity(n)
+    let last = std.f32.NEG_INFINITY
+    for i in 0u64..n {
+        let p = positions[i]
+        if !std.f32.is_finite(p) || p < last { return GP_INVALID_PARAMETER }
+        last = p
+        out.push(ColorStop { pos: p, color: colors[i] })
+    }
+    b.colors = move out
+    GP_OK
+}
+
+pub fn blend_get_preset(
+    b: GradientBlend,
+    colors: u64,
+    positions: u64,
+    count: i32,
+    is_path: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if is_path && count < 0i32 { return GP_OUT_OF_MEMORY }
+    if count < 2i32 || colors == 0u64 || positions == 0u64 { return GP_INVALID_PARAMETER }
+    let n = b.colors.len()
+    if n == 0u64 { return GP_GENERIC_ERROR }
+    if is_path && count.to_u64() != n { return GP_INVALID_PARAMETER }
+    if count.to_u64() < n { return GP_INSUFFICIENT_BUFFER }
+    if !guest_buf_elems(colors, n, 4u64, true) || !guest_buf_elems(positions, n, 4u64, true) {
+        return GP_INVALID_PARAMETER
+    }
+    for i in 0u64..n {
+        let s = b.colors[i]
+        port_guest_mem.GuestMemSys.wr_u32(colors + i * 4u64, s.color)
+        port_guest_mem.GuestMemSys.wr_u32(positions + i * 4u64, std.f32.to_bits(s.pos))
+    }
+    GP_OK
+}
+
+pub fn blend_set_linear(mut b: GradientBlend, focus: f32, scale: f32) -> u32 {
+    if !(focus >= 0.0f32 && focus <= 1.0f32) || !std.f32.is_finite(scale) {
+        return GP_INVALID_PARAMETER
+    }
+    let curve: Vec<FactorStop> = Vec.with_capacity(3u64)
+    if focus > 0.0f32 { curve.push(FactorStop { pos: 0.0f32, factor: 0.0f32 }) }
+    curve.push(FactorStop { pos: focus, factor: scale })
+    if focus < 1.0f32 { curve.push(FactorStop { pos: 1.0f32, factor: 0.0f32 }) }
+    b.factors = move curve
+    GP_OK
+}
+
+pub fn blend_set_sigma(mut b: GradientBlend, focus: f32, scale: f32) -> u32 {
+    if !(focus >= 0.0f32 && focus <= 1.0f32) || !(scale >= 0.0f32 && scale <= 1.0f32) {
+        return GP_INVALID_PARAMETER
+    }
+    let range = std.f64.sqrt(2.0f64)
+    let top = std.f64.erf(range)
+    let curve: Vec<FactorStop> = Vec.with_capacity(33u64)
+    if focus > 0.0f32 {
+        for i in 0u64..16u64 {
+            let t = i.to_f32() / 16.0f32
+            let val = std.f64.erf(range * (2.0f64 * t.to_f64() - 1.0f64))
+            let f = (scale.to_f64() * (val + top) / (2.0f64 * top)).to_f32()
+            curve.push(FactorStop { pos: focus * t, factor: f })
+        }
+    }
+    curve.push(FactorStop { pos: focus, factor: scale })
+    if focus < 1.0f32 {
+        for i in 1u64..=16u64 {
+            let t = i.to_f32() / 16.0f32
+            let u = 1.0f32 - t
+            let val = std.f64.erf(range * (2.0f64 * u.to_f64() - 1.0f64))
+            let f = (scale.to_f64() * (val + top) / (2.0f64 * top)).to_f32()
+            curve.push(FactorStop { pos: focus + (1.0f32 - focus) * t, factor: f })
+        }
+    }
+    b.factors = move curve
+    GP_OK
+}
+
+pub fn blend_sample(b: GradientBlend, start: u32, end: u32, t_in: f32, gamma: bool) -> u32 {
+    let t = if t_in < 0.0f32 { 0.0f32 } else if t_in > 1.0f32 { 1.0f32 } else { t_in }
+    if b.factors.len() > 1u64 {
+        let lo = 0u64
+        let hi = b.factors.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if b.factors[mid].pos < t { lo = mid + 1u64 } else { hi = mid }
+        }
+        let right = if lo < 1u64 { 1u64 } else if lo >= b.factors.len() { b.factors.len() - 1u64 } else { lo }
+        let s0 = b.factors[right - 1u64]
+        let s1 = b.factors[right]
+        let u0 = if s1.pos > s0.pos { (t - s0.pos) / (s1.pos - s0.pos) } else { 0.0f32 }
+        let u = if u0 < 0.0f32 { 0.0f32 } else if u0 > 1.0f32 { 1.0f32 } else { u0 }
+        let nt = s0.factor * (1.0f32 - u) + s1.factor * u
+        t = if nt < 0.0f32 { 0.0f32 } else if nt > 1.0f32 { 1.0f32 } else { nt }
+    }
+    if b.colors.is_empty() {
+        return blend_colors(start, end, t, gamma)
+    }
+    let lo = 0u64
+    let hi = b.colors.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if b.colors[mid].pos < t { lo = mid + 1u64 } else { hi = mid }
+    }
+    let right = if lo < 1u64 { 1u64 } else if lo >= b.colors.len() { b.colors.len() - 1u64 } else { lo }
+    let c0 = b.colors[right - 1u64]
+    let c1 = b.colors[right]
+    let u0 = if c1.pos > c0.pos { (t - c0.pos) / (c1.pos - c0.pos) } else { 0.0f32 }
+    let u = if u0 < 0.0f32 { 0.0f32 } else if u0 > 1.0f32 { 1.0f32 } else { u0 }
+    blend_colors(c0.color, c1.color, u, gamma)
+}

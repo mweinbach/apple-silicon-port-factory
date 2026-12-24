@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Playback session lifecycle and `GdipPlayMetafileRecord` entry point
+// (stored inside caller-owned `GdiplusBState.sessions`; zero TLS/globals).
+// Ported from crates/win32-rt/src/misc/gdiplus/playback.rs.
+// Adapted from Wine 12.0-rc2 dlls/gdiplus/metafile.c.
+// Copyright (C) 2011 Vincent Povirk for CodeWeavers, 2007 Google (Evan Stade)
+// and the Wine authors.
+
+namespace win32_gdiplus_b
+
+pub fn playback_begin_session(
+    mut st: GdiplusBState,
+    graphics: u64,
+    metafile: u64,
+    source: GpRectF,
+    dest: [GpPointF; 3],
+    attrs: u64,
+    info: HostImageInfo,
+) -> u32 needs { GdiplusBHost } {
+    if metafile == 0u64 { return GP_INVALID_PARAMETER }
+    if st.sessions.contains(metafile) { return GP_OBJECT_BUSY }
+    if st.sessions.len() >= MAX_PLAYBACK_SESSIONS { return GP_OUT_OF_MEMORY }
+    let .Some(g) = GdiplusBHost.graphics_get(graphics) else { return GP_INVALID_PARAMETER }
+    if g.dc_locked { return GP_OBJECT_BUSY }
+    let attrs_handle = 0u64
+    if attrs != 0u64 {
+        let cl = GdiplusBHost.attrs_clone(attrs)
+        if cl.status != GP_OK { return cl.status }
+        attrs_handle = cl.handle
+        clone_image_attributes(mut st, attrs, attrs_handle)
+    }
+    let base = pb_mapping(source, dest) catch {
+        GpErr { code } => {
+            if attrs_handle != 0u64 {
+                dispose_image_attributes(mut st, attrs_handle)
+                let _ = GdiplusBHost.attrs_dispose(attrs_handle)
+            }
+            return code
+        }
+    }
+    let area = pb_destination(dest, base) catch {
+        GpErr { code } => {
+            if attrs_handle != 0u64 {
+                dispose_image_attributes(mut st, attrs_handle)
+                let _ = GdiplusBHost.attrs_dispose(attrs_handle)
+            }
+            return code
+        }
+    }
+    let base_clip = pb_clipped(area, g.clip)
+    let orig_snap = g.clone()
+    let orig_ext = st.graphics_ext.remove(graphics) ?? default_graphics_ext()
+    let fresh_ext = GraphicsExt {
+        origin_x: orig_ext.origin_x
+        origin_y: orig_ext.origin_y
+        text_contrast: orig_ext.text_contrast
+        saved: []
+    }
+    g.page_unit = UNIT_PIXEL
+    g.page_scale = 1.0f32
+    g.world_transform = base
+    g.clip = .Some(base_clip.clone())
+    let rc = GdiplusBHost.graphics_set(graphics, g)
+    if rc != GP_OK {
+        st.graphics_ext.insert(graphics, move orig_ext)
+        if attrs_handle != 0u64 {
+            dispose_image_attributes(mut st, attrs_handle)
+            let _ = GdiplusBHost.attrs_dispose(attrs_handle)
+        }
+        return rc
+    }
+    st.graphics_ext.insert(graphics, move fresh_ext)
+    let objs: Vec<PbObject> = Vec.with_capacity(MAX_EMFPLUS_OBJECTS)
+    for _ in 0u64..MAX_EMFPLUS_OBJECTS { objs.push(pb_obj_none()) }
+    let ldx = if info.logical_dpi_x > 0u32 { info.logical_dpi_x.to_f32() } else { info.xres }
+    let ldy = if info.logical_dpi_y > 0u32 { info.logical_dpi_y.to_f32() } else { info.yres }
+    let dc = emf_dc_new(g, orig_ext.origin_x, orig_ext.origin_y, orig_ext.text_contrast, .None)
+    st.sessions.insert(metafile, PlaybackSession {
+        graphics
+        orig_snap: move orig_snap
+        orig_ext: move orig_ext
+        base
+        base_clip: move base_clip
+        clip: .None
+        dpi_x: info.xres
+        dpi_y: info.yres
+        logical_dpi_x: ldx
+        logical_dpi_y: ldy
+        transform: pb_transform_default()
+        stack: []
+        attrs_handle
+        effect_handle: 0u64
+        objects: move objs
+        continued: pb_continued_none()
+        dc: .Some(move dc)
+        emf_objects: Map.new()
+        emf_bytes: 0u64
+        owned_gdi: []
+        owned_gdip: []
+    })
+    GP_OK
+}
+
+pub fn playback_end_session(mut st: GdiplusBState, metafile: u64) needs { GdiplusBHost } {
+    let .Some(sess) = st.sessions.remove(metafile) else { return }
+    let _ = GdiplusBHost.graphics_set(sess.graphics, sess.orig_snap)
+    st.graphics_ext.insert(sess.graphics, move sess.orig_ext)
+    if sess.attrs_handle != 0u64 {
+        pb_dispose_obj(mut st, PbObject { kind: .Attributes, handle: sess.attrs_handle, cost: 0u64 })
+    }
+    if sess.effect_handle != 0u64 {
+        pb_dispose_obj(mut st, PbObject { kind: .Effect, handle: sess.effect_handle, cost: 0u64 })
+    }
+    for i in 0u64..sess.objects.len() {
+        pb_dispose_obj(mut st, sess.objects[i])
+    }
+    if sess.dc is .Some(dc) {
+        if dc.path is .Some(dp) { let _ = GdiplusBHost.path_delete(dp.handle) }
+        for i in 0u64..dc.saved.len() {
+            if dc.saved[i].path is .Some(dp) { let _ = GdiplusBHost.path_delete(dp.handle) }
+        }
+    }
+    for i in 0u64..sess.owned_gdip.len() {
+        pb_dispose_obj(mut st, sess.owned_gdip[i])
+    }
+    for i in 0u64..sess.owned_gdi.len() {
+        GdiplusBHost.gdi_delete_object(sess.owned_gdi[i])
+    }
+}
+
+pub fn playback_play(mut st: GdiplusBState, metafile: u64, ty: u32, flags: u32, payload: [u8]) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if payload.len() > MAX_RECORD_BYTES { return GP_OUT_OF_MEMORY }
+    if st.active_play.contains(metafile) { return GP_OBJECT_BUSY }
+    let .Some(sess) = st.sessions.remove(metafile) else { return GP_INVALID_PARAMETER }
+    let _ = st.active_play.insert(metafile)
+    let rc = match try pb_record(mut st, mut sess, ty, flags, payload) {
+        .Ok(()) => GP_OK
+        .Err(GpErr { code }) => code
+    }
+    let _ = st.active_play.remove(metafile)
+    if !st.destroyed {
+        st.sessions.insert(metafile, move sess)
+    }
+    rc
+}
+
+pub fn gdip_play_metafile_record(
+    mut st: GdiplusBState,
+    metafile: u64,
+    ty: u32,
+    flags: u32,
+    data_size: u32,
+    data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
+    if metafile == 0u64 { return GP_INVALID_PARAMETER }
+    if st.active_play.contains(metafile) { return GP_OBJECT_BUSY }
+    if !st.sessions.contains(metafile) { return GP_INVALID_PARAMETER }
+    let len = data_size.to_u64()
+    if len > MAX_RECORD_BYTES { return GP_OUT_OF_MEMORY }
+    if len == 0u64 {
+        let empty: Vec<u8> = []
+        return playback_play(mut st, metafile, ty, flags, empty)
+    }
+    if !guest_buf_ok(data, len, false) { return GP_INVALID_PARAMETER }
+    let .Some(payload) = rd_bytes(data, len) else { return GP_INVALID_PARAMETER }
+    playback_play(mut st, metafile, ty, flags, payload)
+}

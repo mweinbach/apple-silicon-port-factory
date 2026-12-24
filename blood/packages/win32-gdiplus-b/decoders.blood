@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Decoder-only entries for byte-backed WMF, EMF and ICO images.
+// Ported from crates/win32-rt/src/misc/gdiplus/decoders.rs.
+// Codec identifiers and signatures follow Wine 12.0-rc2 dlls/gdiplus/image.c
+// and include/gdiplusimaging.h. Copyright (C) 2007 Google (Evan Stade),
+// 2012, 2016 Dmitry Timoshkov and the Wine authors.
+
+namespace win32_gdiplus_b
+
+pub const FORMAT_EMF: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CACu32
+    data2: 0x0728u16
+    data3: 0x11D3u16
+    data4: [0x9Du8, 0x7Bu8, 0u8, 0u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+}
+
+pub const FORMAT_WMF: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CADu32
+    data2: 0x0728u16
+    data3: 0x11D3u16
+    data4: [0x9Du8, 0x7Bu8, 0u8, 0u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+}
+
+pub const FORMAT_ICON: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xB96B_3CB5u32
+    data2: 0x0728u16
+    data3: 0x11D3u16
+    data4: [0x9Du8, 0x7Bu8, 0u8, 0u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+}
+
+pub const CLSID_EMF_DECODER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F403u32
+    data2: 0x1A04u16
+    data3: 0x11D3u16
+    data4: [0x9Au8, 0x73u8, 0u8, 0u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+}
+
+pub const CLSID_WMF_DECODER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F404u32
+    data2: 0x1A04u16
+    data3: 0x11D3u16
+    data4: [0x9Au8, 0x73u8, 0u8, 0u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+}
+
+pub const CLSID_ICO_DECODER: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x557C_F407u32
+    data2: 0x1A04u16
+    data3: 0x11D3u16
+    data4: [0x9Au8, 0x73u8, 0u8, 0u8, 0xF8u8, 0x1Eu8, 0xF3u8, 0x2Eu8]
+}
+
+/// Read-only decoder descriptor exposed for `win32_gdiplus` `GdipGetImageDecoders*` wiring.
+@derive(Eq, Show)
+pub struct DecoderCodecDesc {
+    pub clsid: port_bytes.Guid
+    pub format_id: port_bytes.Guid
+    pub codec_name: str
+    pub format_desc: str
+    pub extensions: str
+    pub mime_type: str
+    pub supports_alpha: bool
+    pub sig_count: u32
+    pub sig_size: u32
+    pub sig_pattern: Vec<u8>
+    pub sig_mask: Vec<u8>
+}
+
+/// Return the three read-only GDI+ decoder descriptors (EMF, WMF, ICO).
+/// Preserve the canonical Wine decoder order: BMP, JPEG, GIF, TIFF, EMF, WMF, PNG, ICO.
+pub fn extra_decoder_codecs() -> Vec<DecoderCodecDesc> {
+    let out: Vec<DecoderCodecDesc> = []
+    let emf_pat: Vec<u8> = [1u8, 0u8, 0u8, 0u8]
+    let emf_mask: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    out.push(DecoderCodecDesc {
+        clsid: CLSID_EMF_DECODER
+        format_id: FORMAT_EMF
+        codec_name: "Built-in EMF"
+        format_desc: "EMF"
+        extensions: "*.EMF"
+        mime_type: "image/x-emf"
+        supports_alpha: false
+        sig_count: 1u32
+        sig_size: 4u32
+        sig_pattern: move emf_pat
+        sig_mask: move emf_mask
+    })
+    let wmf_pat: Vec<u8> = [0xD7u8, 0xCDu8, 0xC6u8, 0x9Au8, 1u8, 0u8, 9u8, 0u8, 2u8, 0u8, 9u8, 0u8]
+    let wmf_mask: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    out.push(DecoderCodecDesc {
+        clsid: CLSID_WMF_DECODER
+        format_id: FORMAT_WMF
+        codec_name: "Built-in WMF"
+        format_desc: "WMF"
+        extensions: "*.WMF"
+        mime_type: "image/x-wmf"
+        supports_alpha: false
+        sig_count: 3u32
+        sig_size: 4u32
+        sig_pattern: move wmf_pat
+        sig_mask: move wmf_mask
+    })
+    let ico_pat: Vec<u8> = [0u8, 0u8, 1u8, 0u8]
+    let ico_mask: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    out.push(DecoderCodecDesc {
+        clsid: CLSID_ICO_DECODER
+        format_id: FORMAT_ICON
+        codec_name: "Built-in ICO"
+        format_desc: "ICO"
+        extensions: "*.ICO"
+        mime_type: "image/x-icon"
+        supports_alpha: true
+        sig_count: 1u32
+        sig_size: 4u32
+        sig_pattern: move ico_pat
+        sig_mask: move ico_mask
+    })
+    move out
+}
+
+/// Canonical Wine decoder order (`"BMP"`, `"JPEG"`, `"GIF"`, `"TIFF"`, `"EMF"`, `"WMF"`, `"PNG"`, `"ICO"`).
+pub const CANONICAL_DECODER_ORDER: [str; 8] = [
+    "BMP", "JPEG", "GIF", "TIFF", "EMF", "WMF", "PNG", "ICO"
+]

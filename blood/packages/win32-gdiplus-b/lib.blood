@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Root constants, GDI+ ABI types, affine matrix/path helpers, Win64 argument
+// envelope, and caller-owned `GdiplusBState` for `win32_gdiplus_b` (slot 0x31).
+// Ported from crates/win32-rt/src/misc/gdiplus.rs and gdiplus/geometry.rs.
+// Adapted from Wine 11.23 / 12.0-rc2 dlls/gdiplus/{matrix,graphicspath}.c.
+// Copyright (C) 2007 Google (Evan Stade) and the Wine authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+namespace win32_gdiplus_b
+
+// ---------------------------------------------------------------------------
+// Package contract and synthetic dispatch band (slot 0x31, 16 MiB)
+// ---------------------------------------------------------------------------
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const GDIPLUS_DLL: str = "gdiplus.dll"
+
+/// Slot `0x31` canonical synthetic dispatch base (`[0xFFFF_4000_3100_0000, 0xFFFF_4000_3200_0000)`).
+pub const DISPATCH_BASE: u64 = 0xFFFF_4000_3100_0000u64
+
+/// Byte stride between adjacent synthetic dispatch thunk VAs.
+pub const DISPATCH_STRIDE: u64 = 16u64
+
+/// Exclusive upper bound of the allocated 16 MiB slot band.
+pub const DISPATCH_BAND_LIMIT: u64 = 0xFFFF_4000_3200_0000u64
+
+/// Total exported `gdiplus.dll` functions owned by `win32_gdiplus_b` (all `real`).
+pub const EXPORT_COUNT: u64 = 117u64
+
+/// Number of fixed PE32+ ordinals bound (`117 / 117`).
+pub const FIXED_ORDINAL_COUNT: u64 = 117u64
+
+/// Number of exported data symbols (`0`).
+pub const DATA_EXPORT_COUNT: u64 = 0u64
+
+/// Exclusive upper bound of the active dispatch range (`DISPATCH_BASE + 117 * 16`).
+pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+
+/// Byte offset from `rsp` to Win64 stack argument 4 on `HostCall`.
+pub const WIN64_STACK_ARG_OFFSET: u64 = 0x20u64
+
+// ---------------------------------------------------------------------------
+// Package-local handle bases (0x00 top byte; zero top-byte tag constants)
+// ---------------------------------------------------------------------------
+
+pub const EFFECT_HANDLE_BASE: u64 = 0x0000_0031_0100_0000u64
+pub const COLLECTION_HANDLE_BASE: u64 = 0x0000_0031_0200_0000u64
+pub const HANDLE_KIND_STRIDE: u64 = 0x0000_0000_0100_0000u64
+
+pub fn encode_effect_handle(id: u32) -> u64 {
+    EFFECT_HANDLE_BASE + id.to_u64()
+}
+
+pub fn decode_effect_handle(h: u64) -> Option<u32> {
+    if h <= EFFECT_HANDLE_BASE || h >= EFFECT_HANDLE_BASE + HANDLE_KIND_STRIDE {
+        return .None
+    }
+    .Some((h - EFFECT_HANDLE_BASE).to_u32())
+}
+
+pub fn encode_collection_handle(id: u32) -> u64 {
+    COLLECTION_HANDLE_BASE + id.to_u64()
+}
+
+pub fn decode_collection_handle(h: u64) -> Option<u32> {
+    if h <= COLLECTION_HANDLE_BASE || h >= COLLECTION_HANDLE_BASE + HANDLE_KIND_STRIDE {
+        return .None
+    }
+    .Some((h - COLLECTION_HANDLE_BASE).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Allocation caps and GDI+ ABI constants
+// ---------------------------------------------------------------------------
+
+pub const MAX_IMAGE_DIM: u32 = 32_768u32
+pub const MAX_OWNED_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const MAX_PATH_VERTICES: u64 = 1u64 << 20u64
+pub const MAX_RANGES: u64 = 32u64
+pub const MAX_UNITS: u64 = MAX_OWNED_BYTES / 128u64
+pub const MAX_RECORD_BYTES: u64 = 64u64 << 20u64
+pub const MAX_EMFPLUS_OBJECTS: u64 = 64u64
+pub const MAX_PLAYBACK_STACK: u64 = 1024u64
+pub const MAX_PLAYBACK_SESSIONS: u64 = 16u64
+pub const FACE_SIZE: u64 = 32u64
+
+// GDI+ `Status` / `GpStatus` (`gdiplustypes.h`)
+pub const GP_OK: u32 = 0u32
+pub const GP_GENERIC_ERROR: u32 = 1u32
+pub const GP_INVALID_PARAMETER: u32 = 2u32
+pub const GP_OUT_OF_MEMORY: u32 = 3u32
+pub const GP_OBJECT_BUSY: u32 = 4u32
+pub const GP_INSUFFICIENT_BUFFER: u32 = 5u32
+pub const GP_NOT_IMPLEMENTED: u32 = 6u32
+pub const GP_WIN32_ERROR: u32 = 7u32
+pub const GP_WRONG_STATE: u32 = 8u32
+pub const GP_ABORTED: u32 = 9u32
+pub const GP_FILE_NOT_FOUND: u32 = 10u32
+pub const GP_VALUE_OVERFLOW: u32 = 11u32
+pub const GP_ACCESS_DENIED: u32 = 12u32
+pub const GP_UNKNOWN_IMAGE_FORMAT: u32 = 13u32
+pub const GP_FONT_FAMILY_NOT_FOUND: u32 = 14u32
+pub const GP_FONT_STYLE_NOT_FOUND: u32 = 15u32
+pub const GP_NOT_TRUE_TYPE_FONT: u32 = 16u32
+pub const GP_UNSUPPORTED_GDIPLUS_VERSION: u32 = 17u32
+pub const GP_GDIPLUS_NOT_INITIALIZED: u32 = 18u32
+pub const GP_PROPERTY_NOT_FOUND: u32 = 19u32
+pub const GP_PROPERTY_NOT_SUPPORTED: u32 = 20u32
+pub const GP_PROFILE_NOT_FOUND: u32 = 21u32
+
+// PixelFormat constants (`gdipluspixelformats.h`)
+pub const PIXEL_FORMAT_1BPP_INDEXED: i32 = 0x0003_0101i32
+pub const PIXEL_FORMAT_4BPP_INDEXED: i32 = 0x0003_0402i32
+pub const PIXEL_FORMAT_8BPP_INDEXED: i32 = 0x0003_0803i32
+pub const PIXEL_FORMAT_16BPP_GRAYSCALE: i32 = 0x0010_1004i32
+pub const PIXEL_FORMAT_16BPP_RGB555: i32 = 0x0002_1005i32
+pub const PIXEL_FORMAT_16BPP_RGB565: i32 = 0x0002_1006i32
+pub const PIXEL_FORMAT_16BPP_ARGB1555: i32 = 0x0006_1007i32
+pub const PIXEL_FORMAT_24BPP_RGB: i32 = 0x0002_1808i32
+pub const PIXEL_FORMAT_32BPP_RGB: i32 = 0x0002_2009i32
+pub const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200Ai32
+pub const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200Bi32
+pub const PIXEL_FORMAT_48BPP_RGB: i32 = 0x0010_300Ci32
+pub const PIXEL_FORMAT_64BPP_ARGB: i32 = 0x0034_400Di32
+pub const PIXEL_FORMAT_64BPP_PARGB: i32 = 0x001C_400Ei32
+pub const PIXEL_FORMAT_32BPP_CMYK: i32 = 0x0000_200Fi32
+
+pub const IMAGE_TYPE_UNKNOWN: u32 = 0u32
+pub const IMAGE_TYPE_BITMAP: u32 = 1u32
+pub const IMAGE_TYPE_METAFILE: u32 = 2u32
+
+pub const UNIT_WORLD: u32 = 0u32
+pub const UNIT_DISPLAY: u32 = 1u32
+pub const UNIT_PIXEL: u32 = 2u32
+pub const UNIT_POINT: u32 = 3u32
+pub const UNIT_INCH: u32 = 4u32
+pub const UNIT_DOCUMENT: u32 = 5u32
+pub const UNIT_MILLIMETER: u32 = 6u32
+
+pub const MATRIX_ORDER_PREPEND: u32 = 0u32
+pub const MATRIX_ORDER_APPEND: u32 = 1u32
+
+pub const INTERP_NEAREST: i32 = 5i32
+pub const INTERP_BILINEAR: i32 = 3i32
+pub const INTERP_BICUBIC: i32 = 4i32
+pub const INTERP_HQ_BILINEAR: i32 = 6i32
+pub const INTERP_HQ_BICUBIC: i32 = 7i32
+
+pub const WRAP_TILE: u32 = 0u32
+pub const WRAP_CLAMP: u32 = 4u32
+
+pub const FONT_STYLE_BOLD: i32 = 1i32
+pub const FONT_STYLE_ITALIC: i32 = 2i32
+pub const FONT_STYLE_UNDERLINE: i32 = 4i32
+pub const FONT_STYLE_STRIKEOUT: i32 = 8i32
+
+pub const PATH_TYPE_MASK: u8 = 0x07u8
+pub const PATH_TYPE_START: u8 = 0u8
+pub const PATH_TYPE_LINE: u8 = 1u8
+pub const PATH_TYPE_BEZIER: u8 = 3u8
+pub const PATH_TYPE_CLOSE_SUBPATH: u8 = 0x80u8
+
+pub const E_ABORT_HR: i32 = -2147467260i32 // 0x8000_4004
+pub const OBJ_FONT: u32 = 6u32
+
+/// Nominal GDI+ status error wrapper for `fails { GpErr }`.
+@derive(Copy, Eq, Show)
+pub struct GpErr {
+    pub code: u32
+}
+
+pub fn gp_fail(code: u32) -> GpErr {
+    GpErr { code }
+}
+
+pub fn gp_check(status: u32) fails { GpErr } {
+    if status != GP_OK {
+        fail GpErr { code: status }
+    }
+}
+
+pub fn gp_require(cond: bool) fails { GpErr } {
+    if !cond {
+        fail GpErr { code: GP_INVALID_PARAMETER }
+    }
+}
+
+/// Errors returned by `register_exports_at` when `(base, stride)` is invalid.
+@derive(Copy, Eq, Show)
+pub enum RegisterError {
+    NullBase
+    ZeroStride
+    AddressOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Win64 call envelope (with XMM0..XMM3 for REAL/`f32` arguments)
+// ---------------------------------------------------------------------------
+
+@derive(Default, Eq, Show)
+pub struct Win64Args {
+    pub rcx: u64 = 0u64
+    pub rdx: u64 = 0u64
+    pub r8: u64 = 0u64
+    pub r9: u64 = 0u64
+    pub rsp: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub xmm1: u64 = 0u64
+    pub xmm2: u64 = 0u64
+    pub xmm3: u64 = 0u64
+}
+
+pub fn Win64Args.zero() -> Win64Args {
+    Win64Args.default()
+}
+
+pub fn Win64Args.from_host_call(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_callee_entry(rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64) -> Win64Args {
+    let adj = if rsp == 0u64 { 0u64 } else { checked_add64(rsp, 8u64) ?? 0u64 }
+    Win64Args { rcx, rdx, r8, r9, rsp: adj, xmm0: 0u64, xmm1: 0u64, xmm2: 0u64, xmm3: 0u64 }
+}
+
+pub fn Win64Args.from_regs_xmm(
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Win64Args {
+    Win64Args { rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3 }
+}
+
+pub fn Win64Args.from_context(ctx: win32_abi_core.Context) -> Win64Args {
+    Win64Args {
+        rcx: ctx.gpr[win32_abi_core.RCX]
+        rdx: ctx.gpr[win32_abi_core.RDX]
+        r8: ctx.gpr[win32_abi_core.R8]
+        r9: ctx.gpr[win32_abi_core.R9]
+        rsp: ctx.gpr[win32_abi_core.RSP]
+        xmm0: ctx.xmm(0u64).low
+        xmm1: ctx.xmm(1u64).low
+        xmm2: ctx.xmm(2u64).low
+        xmm3: ctx.xmm(3u64).low
+    }
+}
+
+pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if a.rsp == 0u64 { return 0u64 }
+    let .Some(k_off) = checked_mul64(k, 8u64) else { return 0u64 }
+    let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, k_off) else { return 0u64 }
+    let .Some(addr) = checked_add64(a.rsp, disp) else { return 0u64 }
+    rd_u64(addr) ?? 0u64
+}
+
+pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match index {
+        0u64 => a.rcx
+        1u64 => a.rdx
+        2u64 => a.r8
+        3u64 => a.r9
+        _ => a.stack_arg(index - 4u64)
+    }
+}
+
+pub fn Win64Args.u16_arg(a: Win64Args, index: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFFu64).to_u16()
+}
+
+pub fn Win64Args.u32_arg(a: Win64Args, index: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    (a.arg(index) & 0xFFFF_FFFFu64).to_u32()
+}
+
+pub fn Win64Args.i32_arg(a: Win64Args, index: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    a.u32_arg(index).cast_signed()
+}
+
+pub fn Win64Args.f32_arg(a: Win64Args, index: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    let raw = match index {
+        0u64 => a.xmm0
+        1u64 => a.xmm1
+        2u64 => a.xmm2
+        3u64 => a.xmm3
+        _ => a.stack_arg(index - 4u64)
+    }
+    std.f32.from_bits((raw & 0xFFFF_FFFFu64).to_u32())
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct DispatchResult {
+    pub rax: u64 = 0u64
+    pub xmm0: u64 = 0u64
+    pub returns_xmm0: bool = false
+}
+
+pub fn ret_gp(status: u32) -> DispatchResult {
+    DispatchResult { rax: status.to_u64(), xmm0: 0u64, returns_xmm0: false }
+}
+
+// ---------------------------------------------------------------------------
+// Core GDI+ geometry value types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default)
+pub struct GpPointF {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct GpPoint {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+}
+
+@derive(Copy, Default)
+pub struct GpRectF {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub width: f32 = 0.0f32
+    pub height: f32 = 0.0f32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct GpRect {
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub width: i32 = 0i32
+    pub height: i32 = 0i32
+}
+
+@derive(Copy, Default, Eq, Show)
+pub struct GdiRect {
+    pub left: i32 = 0i32
+    pub top: i32 = 0i32
+    pub right: i32 = 0i32
+    pub bottom: i32 = 0i32
+}
+
+pub fn gdi_rect_width(r: GdiRect) -> i32 {
+    r.right - r.left
+}
+
+pub fn gdi_rect_height(r: GdiRect) -> i32 {
+    r.bottom - r.top
+}
+
+pub fn point_to_f(p: GpPoint) -> GpPointF {
+    GpPointF { x: p.x.to_f32(), y: p.y.to_f32() }
+}
+
+pub fn pointf_to_i(p: GpPointF) -> GpPoint {
+    GpPoint { x: rounded_i32(p.x), y: rounded_i32(p.y) }
+}
+
+pub fn pointf_eq(a: GpPointF, b: GpPointF) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+pub fn rect_to_f(r: GpRect) -> GpRectF {
+    GpRectF { x: r.x.to_f32(), y: r.y.to_f32(), width: r.width.to_f32(), height: r.height.to_f32() }
+}
+
+pub fn rectf_to_i(r: GpRectF) -> GpRect {
+    GpRect {
+        x: rounded_i32(r.x)
+        y: rounded_i32(r.y)
+        width: rounded_i32(r.width)
+        height: rounded_i32(r.height)
+    }
+}
+
+pub fn rectf_finite(r: GpRectF) -> bool {
+    std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.width)
+        && std.f32.is_finite(r.height)
+        && std.f32.is_finite(r.x + r.width)
+        && std.f32.is_finite(r.y + r.height)
+}
+
+pub fn rect_corners(r: GpRectF) -> [GpPointF; 3] {
+    [
+        GpPointF { x: r.x, y: r.y }
+        GpPointF { x: r.x + r.width, y: r.y }
+        GpPointF { x: r.x, y: r.y + r.height }
+    ]
+}
+
+@derive(Default, Eq)
+pub struct RegionData {
+    pub rects: Vec<GdiRect> = []
+    pub extents: GdiRect = GdiRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// 2D affine matrix `[m11, m12, m21, m22, dx, dy]`
+// ---------------------------------------------------------------------------
+
+pub const MATRIX_IDENTITY: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+
+pub fn matrix_is_finite(m: [f32; 6]) -> bool {
+    std.f32.is_finite(m[0u64])
+        && std.f32.is_finite(m[1u64])
+        && std.f32.is_finite(m[2u64])
+        && std.f32.is_finite(m[3u64])
+        && std.f32.is_finite(m[4u64])
+        && std.f32.is_finite(m[5u64])
+}
+
+pub fn matrix_eq(a: [f32; 6], b: [f32; 6]) -> bool {
+    a[0u64] == b[0u64]
+        && a[1u64] == b[1u64]
+        && a[2u64] == b[2u64]
+        && a[3u64] == b[3u64]
+        && a[4u64] == b[4u64]
+        && a[5u64] == b[5u64]
+}
+
+pub fn matrix_multiply(left: [f32; 6], right: [f32; 6]) -> [f32; 6] {
+    [
+        left[0u64] * right[0u64] + left[1u64] * right[2u64]
+        left[0u64] * right[1u64] + left[1u64] * right[3u64]
+        left[2u64] * right[0u64] + left[3u64] * right[2u64]
+        left[2u64] * right[1u64] + left[3u64] * right[3u64]
+        left[4u64] * right[0u64] + left[5u64] * right[2u64] + right[4u64]
+        left[4u64] * right[1u64] + left[5u64] * right[3u64] + right[5u64]
+    ]
+}
+
+pub fn matrix_det(m: [f32; 6]) -> f32 {
+    m[0u64] * m[3u64] - m[1u64] * m[2u64]
+}
+
+pub fn matrix_invert(m: [f32; 6]) -> Option<[f32; 6]> {
+    if m[1u64] == 0.0f32 && m[2u64] == 0.0f32 {
+        if m[0u64] != 0.0f32 && m[3u64] != 0.0f32 {
+            return .Some([
+                1.0f32 / m[0u64]
+                0.0f32
+                0.0f32
+                1.0f32 / m[3u64]
+                -m[4u64] / m[0u64]
+                -m[5u64] / m[3u64]
+            ])
+        }
+        return .None
+    }
+    let det = matrix_det(m)
+    if !(std.f32.abs(det) >= 1.0e-5f32) {
+        return .None
+    }
+    let inv = 1.0f32 / det
+    .Some([
+        m[3u64] * inv
+        -m[1u64] * inv
+        -m[2u64] * inv
+        m[0u64] * inv
+        (m[2u64] * m[5u64] - m[3u64] * m[4u64]) * inv
+        -(m[0u64] * m[5u64] - m[1u64] * m[4u64]) * inv
+    ])
+}
+
+pub fn matrix_apply_order(cur: [f32; 6], op: [f32; 6], order: u32) -> [f32; 6] fails { GpErr } {
+    if order == MATRIX_ORDER_APPEND {
+        return matrix_multiply(cur, op)
+    }
+    if order == MATRIX_ORDER_PREPEND {
+        return matrix_multiply(op, cur)
+    }
+    fail GpErr { code: GP_INVALID_PARAMETER }
+}
+
+pub fn matrix_translate(m: [f32; 6], dx: f32, dy: f32, order: u32) -> [f32; 6] fails { GpErr } {
+    if order == MATRIX_ORDER_APPEND {
+        return [m[0u64], m[1u64], m[2u64], m[3u64], m[4u64] + dx, m[5u64] + dy]
+    }
+    if order == MATRIX_ORDER_PREPEND {
+        return [
+            m[0u64]
+            m[1u64]
+            m[2u64]
+            m[3u64]
+            dx * m[0u64] + dy * m[2u64] + m[4u64]
+            dx * m[1u64] + dy * m[3u64] + m[5u64]
+        ]
+    }
+    fail GpErr { code: GP_INVALID_PARAMETER }
+}
+
+pub fn matrix_scale(m: [f32; 6], sx: f32, sy: f32, order: u32) -> [f32; 6] fails { GpErr } {
+    if order == MATRIX_ORDER_APPEND {
+        return [
+            m[0u64] * sx
+            m[1u64] * sy
+            m[2u64] * sx
+            m[3u64] * sy
+            m[4u64] * sx
+            m[5u64] * sy
+        ]
+    }
+    if order == MATRIX_ORDER_PREPEND {
+        return [
+            m[0u64] * sx
+            m[1u64] * sx
+            m[2u64] * sy
+            m[3u64] * sy
+            m[4u64]
+            m[5u64]
+        ]
+    }
+    fail GpErr { code: GP_INVALID_PARAMETER }
+}
+
+pub fn matrix_rotate(m: [f32; 6], angle_deg: f32, order: u32) -> [f32; 6] fails { GpErr } {
+    let rad = angle_deg.to_f64() * (std.f64.PI / 180.0f64)
+    let (s64, c64) = std.f64.sin_cos(rad)
+    let s = s64.to_f32()
+    let c = c64.to_f32()
+    matrix_apply_order(m, [c, s, -s, c, 0.0f32, 0.0f32], order)?
+}
+
+pub fn matrix_transform_pt(m: [f32; 6], x: f32, y: f32) -> GpPointF {
+    GpPointF {
+        x: x * m[0u64] + y * m[2u64] + m[4u64]
+        y: x * m[1u64] + y * m[3u64] + m[5u64]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path vertices & cubic flattening
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Default)
+pub struct PathVertex {
+    pub point: GpPointF = GpPointF { x: 0.0f32, y: 0.0f32 }
+    pub kind: u8 = 0u8
+}
+
+@derive(Default)
+pub struct PathData {
+    pub fill: u32 = 0u32
+    pub entries: Vec<PathVertex> = []
+}
+
+pub fn path_data_new(fill: u32) -> PathData {
+    PathData { fill, entries: [] }
+}
+
+pub fn path_data_push(mut p: PathData, pt: GpPointF, kind: u8) fails { GpErr } {
+    if p.entries.len() >= MAX_PATH_VERTICES {
+        fail GpErr { code: GP_OUT_OF_MEMORY }
+    }
+    p.entries.push(PathVertex { point: pt, kind })
+}
+
+pub fn path_data_add_rect(mut p: PathData, r: GpRectF) fails { GpErr } {
+    if r.width == 0.0f32 || r.height == 0.0f32 { return }
+    path_data_push(mut p, GpPointF { x: r.x, y: r.y }, PATH_TYPE_START)?
+    path_data_push(mut p, GpPointF { x: r.x + r.width, y: r.y }, PATH_TYPE_LINE)?
+    path_data_push(mut p, GpPointF { x: r.x + r.width, y: r.y + r.height }, PATH_TYPE_LINE)?
+    path_data_push(mut p, GpPointF { x: r.x, y: r.y + r.height }, PATH_TYPE_LINE | PATH_TYPE_CLOSE_SUBPATH)?
+}
+
+priv fn pt_midpoint(a: GpPointF, b: GpPointF) -> GpPointF {
+    GpPointF { x: (a.x + b.x) * 0.5f32, y: (a.y + b.y) * 0.5f32 }
+}
+
+priv fn pt_outside_chord(a: GpPointF, dx: f64, dy: f64, length: f64, tol: f64, p: GpPointF) -> bool {
+    let ox = p.x.to_f64() - a.x.to_f64()
+    let oy = p.y.to_f64() - a.y.to_f64()
+    let t = if length == 0.0f64 {
+        0.0f64
+    } else {
+        let raw = (ox * dx + oy * dy) / (length * length)
+        if raw < 0.0f64 { 0.0f64 } else if raw > 1.0f64 { 1.0f64 } else { raw }
+    }
+    std.f64.hypot(ox - t * dx, oy - t * dy) > tol
+}
+
+priv fn flatten_cubic(
+    mut out: PathData,
+    a: GpPointF,
+    b: GpPointF,
+    c: GpPointF,
+    d: GpPointF,
+    flags: u8,
+    tolerance: f32,
+    depth: u8,
+) fails { GpErr } {
+    if depth < 16u8
+        && tolerance > 0.0f32
+        && std.f32.is_finite(a.x) && std.f32.is_finite(a.y)
+        && std.f32.is_finite(b.x) && std.f32.is_finite(b.y)
+        && std.f32.is_finite(c.x) && std.f32.is_finite(c.y)
+        && std.f32.is_finite(d.x) && std.f32.is_finite(d.y)
+    {
+        let ab = pt_midpoint(a, b)
+        let bc = pt_midpoint(b, c)
+        let cd = pt_midpoint(c, d)
+        let u = pt_midpoint(ab, bc)
+        let v = pt_midpoint(bc, cd)
+        let m = pt_midpoint(u, v)
+        let dx = d.x.to_f64() - a.x.to_f64()
+        let dy = d.y.to_f64() - a.y.to_f64()
+        let length = std.f64.hypot(dx, dy)
+        let tol = tolerance.to_f64()
+        let area_m = (m.x.to_f64() - a.x.to_f64()) * dy - (m.y.to_f64() - a.y.to_f64()) * dx
+        let area_b = (b.x.to_f64() - a.x.to_f64()) * dy - (b.y.to_f64() - a.y.to_f64()) * dx
+        let area_c = (c.x.to_f64() - a.x.to_f64()) * dy - (c.y.to_f64() - a.y.to_f64()) * dx
+        let split = !pointf_eq(m, a) && !pointf_eq(m, d) && std.f64.abs(area_m) > tol * length
+        let folded = area_b * area_c <= 0.0f64
+            && (pt_outside_chord(a, dx, dy, length, tol, b) || pt_outside_chord(a, dx, dy, length, tol, c))
+        if split || folded {
+            flatten_cubic(mut out, a, ab, u, m, 0u8, tolerance, depth + 1u8)?
+            flatten_cubic(mut out, m, v, cd, d, flags, tolerance, depth + 1u8)?
+            return
+        }
+    }
+    path_data_push(mut out, d, PATH_TYPE_LINE | flags)?
+}
+
+pub fn path_data_flattened(src: PathData, m: [f32; 6], flatness: f32) -> PathData fails { GpErr } {
+    let out = path_data_new(src.fill)
+    let n = src.entries.len()
+    let i = 0u64
+    while i < n {
+        let v = src.entries[i]
+        let ty = v.kind & PATH_TYPE_MASK
+        if ty == PATH_TYPE_START || ty == PATH_TYPE_LINE {
+            path_data_push(mut out, matrix_transform_pt(m, v.point.x, v.point.y), v.kind)?
+            i += 1u64
+        } else if ty == PATH_TYPE_BEZIER {
+            if out.entries.is_empty() || i + 2u64 >= n {
+                fail GpErr { code: GP_INVALID_PARAMETER }
+            }
+            let c1 = src.entries[i + 1u64]
+            let c2 = src.entries[i + 2u64]
+            if (c1.kind & PATH_TYPE_MASK) != PATH_TYPE_BEZIER || (c2.kind & PATH_TYPE_MASK) != PATH_TYPE_BEZIER {
+                fail GpErr { code: GP_INVALID_PARAMETER }
+            }
+            let pre = out.entries[out.entries.len() - 1u64].point
+            flatten_cubic(
+                mut out,
+                pre,
+                matrix_transform_pt(m, v.point.x, v.point.y),
+                matrix_transform_pt(m, c1.point.x, c1.point.y),
+                matrix_transform_pt(m, c2.point.x, c2.point.y),
+                c2.kind & (0xFFu8 ^ PATH_TYPE_MASK),
+                flatness * 0.62f32,
+                0u8,
+            )?
+            i += 3u64
+        } else {
+            fail GpErr { code: GP_INVALID_PARAMETER }
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Caller-owned package state
+// ---------------------------------------------------------------------------
+
+pub struct GdiplusBState {
+    pub destroyed: bool
+    pub next_effect_id: u32
+    pub next_gradient_id: u32
+    pub next_collection_id: u32
+    pub effects: Map<u32, EffectObj>
+    pub gradients: Map<u32, GradientObj>
+    pub gradient_by_handle: Map<u64, u32>
+    pub attrs: Map<u64, ImageAttributesObj>
+    pub abort_graphics: Map<u64, u64>
+    pub abort_images: Map<u64, u64>
+    pub running_graphics: Set<u64>
+    pub running_images: Set<u64>
+    pub graphics_ext: Map<u64, GraphicsExt>
+    pub formats: Map<u64, StringFormatExt>
+    pub installed_collection: Option<u32>
+    pub collections: Map<u32, FontCollectionObj>
+    pub families: Map<u64, FontFamilyObj>
+    pub fonts: Map<u64, FontExtObj>
+    pub sessions: Map<u64, PlaybackSession>
+    pub active_play: Set<u64>
+}
+
+pub fn GdiplusBState.new() -> GdiplusBState {
+    GdiplusBState {
+        destroyed: false
+        next_effect_id: 1u32
+        next_gradient_id: 1u32
+        next_collection_id: 1u32
+        effects: Map.new()
+        gradients: Map.new()
+        gradient_by_handle: Map.new()
+        attrs: Map.new()
+        abort_graphics: Map.new()
+        abort_images: Map.new()
+        running_graphics: Set.new()
+        running_images: Set.new()
+        graphics_ext: Map.new()
+        formats: Map.new()
+        installed_collection: .None
+        collections: Map.new()
+        families: Map.new()
+        fonts: Map.new()
+        sessions: Map.new()
+        active_play: Set.new()
+    }
+}
+
+/// Clear all live GDI+ session objects (invoke on `GdiplusShutdown`).
+pub fn on_shutdown(mut st: GdiplusBState) {
+    st.effects.clear()
+    st.gradients.clear()
+    st.gradient_by_handle.clear()
+    st.attrs.clear()
+    st.abort_graphics.clear()
+    st.abort_images.clear()
+    st.running_graphics.clear()
+    st.running_images.clear()
+    st.graphics_ext.clear()
+    st.formats.clear()
+    st.installed_collection = .None
+    st.collections.clear()
+    st.families.clear()
+    st.fonts.clear()
+    st.sessions.clear()
+    st.active_play.clear()
+}
+
+/// Idempotently destroy `GdiplusBState` and release all owned maps.
+/// Subsequent `dispatch_*` calls return `.None`.
+pub fn GdiplusBState.destroy(mut st: GdiplusBState) {
+    if st.destroyed { return }
+    on_shutdown(mut st)
+    st.destroyed = true
+}
+
+pub fn alloc_effect_id(mut st: GdiplusBState) -> Option<u32> {
+    if st.next_effect_id.to_u64() >= HANDLE_KIND_STRIDE { return .None }
+    let id = st.next_effect_id
+    st.next_effect_id += 1u32
+    .Some(id)
+}
+
+pub fn alloc_gradient_id(mut st: GdiplusBState) -> Option<u32> {
+    if st.next_gradient_id == 0xFFFF_FFFFu32 { return .None }
+    let id = st.next_gradient_id
+    st.next_gradient_id += 1u32
+    .Some(id)
+}
+
+pub fn alloc_collection_id(mut st: GdiplusBState) -> Option<u32> {
+    if st.next_collection_id.to_u64() >= HANDLE_KIND_STRIDE { return .None }
+    let id = st.next_collection_id
+    st.next_collection_id += 1u32
+    .Some(id)
+}
+
+pub fn require_initialized() needs { GdiplusBHost } fails { GpErr } {
+    if !GdiplusBHost.is_initialized() {
+        fail GpErr { code: GP_GDIPLUS_NOT_INITIALIZED }
+    }
+}
