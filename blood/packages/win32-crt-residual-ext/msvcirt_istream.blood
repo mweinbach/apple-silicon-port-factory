@@ -1,0 +1,879 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msvcirt.rs and Wine 11.23 / 12.0-rc2
+// dlls/msvcirt/{msvcirt.c,msvcirt.h}.
+// Copyright (C) 2007 Alexandre Julliard.
+// Copyright (C) 2015-2016 Iván Matellanes.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `msvcirt.dll` input and bidirectional stream classes: `istream`, `iostream`,
+/// `ifstream`, `ofstream`, `fstream`, `istrstream`, `ostrstream`, `strstream`,
+/// `stdiostream`, and integer/float parsing helpers.
+namespace win32_crt_residual_ext
+
+// ---------------------------------------------------------------------------
+// `istream` & `istream_withassign`
+// ---------------------------------------------------------------------------
+
+priv fn irt_is_ctor(st: CrtResidualState, this_va: u64, virt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    if virt != 0i32 {
+        wr_u64(this_va + IS_VBTABLE, st.irt.vbt_istream)
+        let _ = irt_ios_ctor(st, irt_ios_of(this_va))
+    }
+    let ios = irt_ios_of(this_va)
+    if ios != 0u64 { wr_u64(ios + IOS_VTABLE, st.irt.vt_istream) }
+    wr_i32(this_va + IS_EXTRACT_DELIM, 0i32)
+    wr_i32(this_va + IS_COUNT, 0i32)
+    this_va
+}
+
+priv fn irt_is_sb_ctor(st: CrtResidualState, this_va: u64, sb: u64, virt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = irt_is_ctor(st, this_va, virt)
+    irt_ios_init(irt_ios_of(this_va), sb)
+    this_va
+}
+
+priv fn irt_is_copy_ctor(st: CrtResidualState, this_va: u64, copy: u64, virt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = irt_is_ctor(st, this_va, virt)
+    if copy != 0u64 { let _ = irt_ios_assign(irt_ios_of(this_va), irt_ios_of(copy)) }
+    this_va
+}
+
+priv fn irt_is_vdtor(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let base = wrap_sub_u64(this_va, 16u64)
+    irt_os_vbase_dtor(mut st, mut crt, base)
+    if (flags & 1u32) != 0u32 && base != 0u64 { let _ = win32_crt.CrtAllocator.free(base) }
+    base
+}
+
+priv fn irt_is_gcount(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { 0i32 } else { rd_i32(this_va + IS_COUNT) }
+}
+
+priv fn irt_is_eatwhite(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let ios = irt_ios_of(this_va)
+    if ios == 0u64 { return }
+    let sb = rd_u64(ios + IOS_SB)
+    if sb == 0u64 { return }
+    while true {
+        let c = irt_sb_sgetc(mut st, mut crt, sb)
+        if c == CRT_EOF {
+            wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT)
+            break
+        }
+        if !is_ascii_ws((c & 0xFFi32).to_u8()) { break }
+        let _ = irt_sb_sbumpc(mut st, mut crt, sb)
+    }
+}
+
+priv fn irt_is_ipfx(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    need: i32,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let ios = irt_ios_of(this_va)
+    if ios == 0u64 || rd_i32(ios + IOS_STATE) != IOSTATE_GOODBIT {
+        if ios != 0u64 { wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT) }
+        return 0i32
+    }
+    let tie = rd_u64(ios + IOS_TIE)
+    let sb = rd_u64(ios + IOS_SB)
+    if tie != 0u64 && (need == 0i32 || need > irt_sb_in_avail(sb)) {
+        let _ = irt_os_flush(mut st, mut crt, tie)
+    }
+    if need == 0i32 && (rd_i32(ios + IOS_FLAGS) & FLAGS_SKIPWS) != 0i32 {
+        irt_is_eatwhite(mut st, mut crt, this_va)
+    }
+    if rd_i32(ios + IOS_STATE) == IOSTATE_GOODBIT { 1i32 } else { 0i32 }
+}
+
+priv fn irt_is_peek(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if irt_is_ipfx(mut st, mut crt, this_va, 1i32) == 0i32 { return CRT_EOF }
+    let ios = irt_ios_of(this_va)
+    let sb = rd_u64(ios + IOS_SB)
+    let c = if sb == 0u64 { CRT_EOF } else { irt_sb_sgetc(mut st, mut crt, sb) }
+    if c == CRT_EOF { wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT) }
+    c
+}
+
+priv fn irt_is_get(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 { return CRT_EOF }
+    wr_i32(this_va + IS_COUNT, 0i32)
+    if irt_is_ipfx(mut st, mut crt, this_va, 1i32) == 0i32 { return CRT_EOF }
+    let ios = irt_ios_of(this_va)
+    let sb = rd_u64(ios + IOS_SB)
+    let c = if sb == 0u64 { CRT_EOF } else { irt_sb_sbumpc(mut st, mut crt, sb) }
+    if c == CRT_EOF {
+        wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT | IOSTATE_FAILBIT)
+    } else {
+        wr_i32(this_va + IS_COUNT, 1i32)
+    }
+    c
+}
+
+priv fn irt_is_get_char(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    out_va: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let c = irt_is_get(mut st, mut crt, this_va)
+    if c != CRT_EOF && out_va != 0u64 { wr_u8(out_va, (c & 0xFFi32).to_u8()) }
+    this_va
+}
+
+priv fn irt_is_get_str(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    buf: u64,
+    lim: i32,
+    delim: i32,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 { return 0u64 }
+    wr_i32(this_va + IS_COUNT, 0i32)
+    if irt_is_ipfx(mut st, mut crt, this_va, 1i32) == 0i32 || buf == 0u64 || lim <= 0i32 { return this_va }
+    let ios = irt_ios_of(this_va)
+    let sb = rd_u64(ios + IOS_SB)
+    if sb == 0u64 {
+        wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_BADBIT)
+        return this_va
+    }
+    let written: i32 = 0i32
+    let extracted: i32 = 0i32
+    while written + 1i32 < lim {
+        let c = irt_sb_sgetc(mut st, mut crt, sb)
+        if c == CRT_EOF {
+            wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT)
+            break
+        }
+        if c == (delim & 0xFFi32) {
+            if rd_i32(this_va + IS_EXTRACT_DELIM) != 0i32 {
+                let _ = irt_sb_sbumpc(mut st, mut crt, sb)
+                extracted += 1i32
+            }
+            break
+        }
+        let _ = irt_sb_sbumpc(mut st, mut crt, sb)
+        wr_u8(wrap_add_u64(buf, written.to_u64()), (c & 0xFFi32).to_u8())
+        written += 1i32
+        extracted += 1i32
+    }
+    wr_u8(wrap_add_u64(buf, written.to_u64()), 0u8)
+    wr_i32(this_va + IS_COUNT, extracted)
+    if extracted == 0i32 { wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT) }
+    this_va
+}
+
+priv fn irt_is_getline(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    buf: u64,
+    lim: i32,
+    delim: i32,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 { return 0u64 }
+    wr_i32(this_va + IS_EXTRACT_DELIM, 1i32)
+    let r = irt_is_get_str(mut st, mut crt, this_va, buf, lim, delim)
+    wr_i32(this_va + IS_EXTRACT_DELIM, 0i32)
+    r
+}
+
+priv fn irt_is_get_sb(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    dst: u64,
+    delim: i32,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 || dst == 0u64 { return this_va }
+    wr_i32(this_va + IS_COUNT, 0i32)
+    if irt_is_ipfx(mut st, mut crt, this_va, 1i32) == 0i32 { return this_va }
+    let ios = irt_ios_of(this_va)
+    let sb = rd_u64(ios + IOS_SB)
+    if sb == 0u64 { return this_va }
+    while true {
+        let c = irt_sb_sgetc(mut st, mut crt, sb)
+        if c == CRT_EOF {
+            wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT)
+            break
+        }
+        if c == (delim & 0xFFi32) { break }
+        if irt_sb_sputc(mut st, mut crt, dst, c) == CRT_EOF { break }
+        let _ = irt_sb_sbumpc(mut st, mut crt, sb)
+        wr_i32(this_va + IS_COUNT, wrap_add_i32(rd_i32(this_va + IS_COUNT), 1i32))
+    }
+    this_va
+}
+
+priv fn irt_is_ignore(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    n: i32,
+    delim: i32,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 { return 0u64 }
+    wr_i32(this_va + IS_COUNT, 0i32)
+    if irt_is_ipfx(mut st, mut crt, this_va, 1i32) == 0i32 { return this_va }
+    let ios = irt_ios_of(this_va)
+    let sb = rd_u64(ios + IOS_SB)
+    if sb == 0u64 { return this_va }
+    while rd_i32(this_va + IS_COUNT) < n {
+        let c = irt_sb_sbumpc(mut st, mut crt, sb)
+        if c == CRT_EOF {
+            wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT)
+            break
+        }
+        wr_i32(this_va + IS_COUNT, wrap_add_i32(rd_i32(this_va + IS_COUNT), 1i32))
+        if c == delim { break }
+    }
+    this_va
+}
+
+priv fn irt_is_putback(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    ch: i32,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let ios = irt_ios_of(this_va)
+    if ios != 0u64 && rd_i32(ios + IOS_STATE) == IOSTATE_GOODBIT {
+        let sb = rd_u64(ios + IOS_SB)
+        if sb != 0u64 && irt_sb_sputbackc(mut st, mut crt, sb, ch) == CRT_EOF {
+            wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT)
+        }
+    }
+    this_va
+}
+
+priv fn irt_is_read(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    buf: u64,
+    n: i32,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 { return 0u64 }
+    wr_i32(this_va + IS_COUNT, 0i32)
+    if irt_is_ipfx(mut st, mut crt, this_va, 1i32) == 0i32 || buf == 0u64 || n <= 0i32 { return this_va }
+    let ios = irt_ios_of(this_va)
+    let sb = rd_u64(ios + IOS_SB)
+    if sb == 0u64 {
+        wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_BADBIT)
+        return this_va
+    }
+    let got = irt_sb_sgetn(mut st, mut crt, sb, buf, n)
+    wr_i32(this_va + IS_COUNT, got)
+    if got < n { wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT | IOSTATE_FAILBIT) }
+    this_va
+}
+
+priv fn irt_is_read_char(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    out_va: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if irt_is_ipfx(mut st, mut crt, this_va, 0i32) == 0i32 { return this_va }
+    let ios = irt_ios_of(this_va)
+    let sb = rd_u64(ios + IOS_SB)
+    let c = if sb == 0u64 { CRT_EOF } else { irt_sb_sbumpc(mut st, mut crt, sb) }
+    if c == CRT_EOF {
+        wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT | IOSTATE_FAILBIT)
+    } else if out_va != 0u64 {
+        wr_u8(out_va, (c & 0xFFi32).to_u8())
+    }
+    this_va
+}
+
+priv fn irt_is_read_str(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    buf: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if irt_is_ipfx(mut st, mut crt, this_va, 0i32) == 0i32 || buf == 0u64 { return this_va }
+    let ios = irt_ios_of(this_va)
+    let sb = rd_u64(ios + IOS_SB)
+    if sb == 0u64 {
+        wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_BADBIT)
+        return this_va
+    }
+    let w = rd_i32(ios + IOS_WIDTH)
+    let limit = if w > 0i32 { w.to_u64() } else { MAX_GUEST_STR_SCAN }
+    wr_i32(ios + IOS_WIDTH, 0i32)
+    let n: u64 = 0u64
+    while n + 1u64 < limit {
+        let c = irt_sb_sgetc(mut st, mut crt, sb)
+        if c == CRT_EOF {
+            wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT)
+            break
+        }
+        if is_ascii_ws((c & 0xFFi32).to_u8()) { break }
+        let _ = irt_sb_sbumpc(mut st, mut crt, sb)
+        wr_u8(wrap_add_u64(buf, n), (c & 0xFFi32).to_u8())
+        n += 1u64
+    }
+    wr_u8(wrap_add_u64(buf, n), 0u8)
+    if n == 0u64 { wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT) }
+    this_va
+}
+
+priv fn irt_is_read_token(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    max_len: u64,
+) -> std.bytes.Bytes needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    let ios = irt_ios_of(this_va)
+    if ios == 0u64 { return out }
+    let sb = rd_u64(ios + IOS_SB)
+    if sb == 0u64 { return out }
+    for _ in 0u64..max_len {
+        let c = irt_sb_sgetc(mut st, mut crt, sb)
+        if c == CRT_EOF {
+            wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT)
+            break
+        }
+        let b = (c & 0xFFi32).to_u8()
+        if is_ascii_ws(b) { break }
+        let _ = irt_sb_sbumpc(mut st, mut crt, sb)
+        out.push_byte(b)
+    }
+    out
+}
+
+priv fn irt_is_getbuf_tok(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    buf: u64,
+    max_len: i32,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if irt_is_ipfx(mut st, mut crt, this_va, 0i32) == 0i32 || buf == 0u64 || max_len <= 0i32 { return 0i32 }
+    let tok = irt_is_read_token(mut st, mut crt, this_va, max_len.to_u64())
+    let n = tok.len()
+    if n > 0u64 { port_guest_mem.GuestMemSys.write_from(buf, tok.view_of(), n) }
+    wr_u8(buf + n, 0u8)
+    n.to_u32().cast_signed()
+}
+
+priv fn parse_i64_radix(bytes: [u8], radix: u64) -> Option<i64> {
+    let n = bytes.len()
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = false
+    if bytes[0u64] == 45u8 {
+        neg = true
+        i = 1u64
+    } else if bytes[0u64] == 43u8 {
+        i = 1u64
+    }
+    if radix == 16u64 && i + 2u64 <= n && bytes[i] == 48u8 && (bytes[i + 1u64] == 120u8 || bytes[i + 1u64] == 88u8) {
+        i += 2u64
+    }
+    if i >= n { return .None }
+    let acc: u64 = 0u64
+    let limit: u64 = if neg { 0x8000_0000_0000_0000u64 } else { 0x7FFF_FFFF_FFFF_FFFFu64 }
+    for j in i..n {
+        let ch = bytes[j]
+        let d: u64 = if ch >= 48u8 && ch <= 57u8 {
+            (ch - 48u8).to_u64()
+        } else if ch >= 97u8 && ch <= 122u8 {
+            (ch - 87u8).to_u64()
+        } else if ch >= 65u8 && ch <= 90u8 {
+            (ch - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        if d >= radix { return .None }
+        let .Some(m) = checked_mul64(acc, radix) else { return .None }
+        let .Some(a) = checked_add64(m, d) else { return .None }
+        if a > limit { return .None }
+        acc = a
+    }
+    if neg {
+        .Some(wrap_sub_u64(0u64, acc).cast_signed())
+    } else {
+        .Some(acc.cast_signed())
+    }
+}
+
+priv fn irt_is_parse_i64(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+) -> Option<i64> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if irt_is_ipfx(mut st, mut crt, this_va, 0i32) == 0i32 { return .None }
+    let ios = irt_ios_of(this_va)
+    let tok = irt_is_read_token(mut st, mut crt, this_va, 64u64)
+    let flags = rd_i32(ios + IOS_FLAGS)
+    let radix: u64 = if (flags & FLAGS_HEX) != 0i32 {
+        16u64
+    } else if (flags & FLAGS_OCT) != 0i32 {
+        8u64
+    } else {
+        10u64
+    }
+    if parse_i64_radix(tok.view_of(), radix) is .Some(v) {
+        return .Some(v)
+    }
+    wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT)
+    .None
+}
+
+priv fn irt_is_read_int_width(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    out_va: u64,
+    bytes: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if irt_is_parse_i64(mut st, mut crt, this_va) is .Some(v) && out_va != 0u64 {
+        let u = v.cast_unsigned()
+        if bytes == 2u64 { wr_u16(out_va, low_u16(u)) } else { wr_u32(out_va, low_u32(u)) }
+    }
+    this_va
+}
+
+priv fn irt_is_read_float_kind(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    out_va: u64,
+    is_f32: bool,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if irt_is_ipfx(mut st, mut crt, this_va, 0i32) == 0i32 { return this_va }
+    let ios = irt_ios_of(this_va)
+    let tok = irt_is_read_token(mut st, mut crt, this_va, 64u64)
+    let s = (try tok.to_str()).ok() ?? ""
+    if (try std.num.parse_f64(s)) is .Ok(v) {
+        if out_va != 0u64 {
+            if is_f32 { wr_f32(out_va, v.to_f32()) } else { wr_f64(out_va, v) }
+        }
+    } else {
+        wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT)
+    }
+    this_va
+}
+
+priv fn irt_is_read_sb(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    dst: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if irt_is_ipfx(mut st, mut crt, this_va, 0i32) != 0i32 && dst != 0u64 {
+        let ios = irt_ios_of(this_va)
+        let sb = rd_u64(ios + IOS_SB)
+        if sb != 0u64 {
+            while true {
+                let c = irt_sb_sbumpc(mut st, mut crt, sb)
+                if c == CRT_EOF {
+                    wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_EOFBIT)
+                    break
+                }
+                if irt_sb_sputc(mut st, mut crt, dst, c) == CRT_EOF { break }
+            }
+        }
+    }
+    this_va
+}
+
+priv fn irt_is_seekg_off(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    off: i32,
+    dir: i32,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let ios = irt_ios_of(this_va)
+    if ios != 0u64 {
+        let sb = rd_u64(ios + IOS_SB)
+        if sb != 0u64 {
+            let rc = low_i32(com_call_slot(mut st, mut crt, sb, 3u64, i32_to_u64(off), dir.cast_unsigned().to_u64(), OPENMODE_IN.to_u64()) ?? i32_to_u64(CRT_EOF))
+            if rc == CRT_EOF { wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT) }
+        }
+    }
+    this_va
+}
+
+priv fn irt_is_tellg(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let ios = irt_ios_of(this_va)
+    if ios == 0u64 { return CRT_EOF }
+    let sb = rd_u64(ios + IOS_SB)
+    if sb == 0u64 { return CRT_EOF }
+    low_i32(com_call_slot(mut st, mut crt, sb, 3u64, 0u64, SEEKDIR_CUR.to_u64(), OPENMODE_IN.to_u64()) ?? i32_to_u64(CRT_EOF))
+}
+
+priv fn irt_is_sync(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let ios = irt_ios_of(this_va)
+    if ios == 0u64 { return CRT_EOF }
+    let sb = rd_u64(ios + IOS_SB)
+    if sb == 0u64 { return CRT_EOF }
+    low_i32(com_call_slot(mut st, mut crt, sb, 1u64, 0u64, 0u64, 0u64) ?? i32_to_u64(CRT_EOF))
+}
+
+// ---------------------------------------------------------------------------
+// `iostream`, `ifstream`/`ofstream`/`fstream`, `strstream*`, `stdiostream`
+// ---------------------------------------------------------------------------
+
+priv fn irt_io_ctor(st: CrtResidualState, this_va: u64, virt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    if virt != 0i32 {
+        wr_u64(this_va + IO_BASE1 + IS_VBTABLE, st.irt.vbt_iostream_is)
+        wr_u64(this_va + IO_BASE2 + OS_VBTABLE, st.irt.vbt_iostream_os)
+        let _ = irt_ios_ctor(st, irt_ios_of(this_va))
+    }
+    let _ = irt_is_ctor(st, this_va + IO_BASE1, 0i32)
+    let _ = irt_os_ctor(st, this_va + IO_BASE2, 0i32)
+    let ios = irt_ios_of(this_va)
+    if ios != 0u64 { wr_u64(ios + IOS_VTABLE, st.irt.vt_iostream) }
+    this_va
+}
+
+priv fn irt_io_sb_ctor(st: CrtResidualState, this_va: u64, sb: u64, virt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = irt_io_ctor(st, this_va, virt)
+    irt_ios_init(irt_ios_of(this_va), sb)
+    this_va
+}
+
+priv fn irt_io_copy_ctor(st: CrtResidualState, this_va: u64, copy: u64, virt: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let _ = irt_io_ctor(st, this_va, virt)
+    if copy != 0u64 { let _ = irt_ios_assign(irt_ios_of(this_va), irt_ios_of(copy)) }
+    this_va
+}
+
+priv fn irt_io_vdtor(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    flags: u32,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let base = wrap_sub_u64(this_va, 32u64)
+    irt_os_vbase_dtor(mut st, mut crt, base)
+    if (flags & 1u32) != 0u32 && base != 0u64 { let _ = win32_crt.CrtAllocator.free(base) }
+    base
+}
+
+priv fn irt_attach_owned_buf(stream: u64, buf: u64) needs { port_guest_mem.GuestMemSys } {
+    let ios = irt_ios_of(stream)
+    irt_ios_init(ios, buf)
+    if ios != 0u64 { wr_i32(ios + IOS_DELBUF, 1i32) }
+}
+
+priv fn irt_alloc_filebuf(st: CrtResidualState) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let fb = win32_crt.CrtAllocator.alloc(FB_SIZE, false)
+    if fb != 0u64 { let _ = irt_fb_ctor(st, fb) }
+    fb
+}
+
+priv fn irt_stream_rdbuf(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    irt_ios_rdbuf(irt_ios_of(this_va))
+}
+
+priv fn irt_fs_attach(this_va: u64, fd: i32) needs { port_guest_mem.GuestMemSys } {
+    if irt_fb_attach(irt_stream_rdbuf(this_va), fd) == 0u64 {
+        let ios = irt_ios_of(this_va)
+        if ios != 0u64 { wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT) }
+    }
+}
+
+priv fn irt_fs_close(this_va: u64) needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    if irt_fb_close(irt_stream_rdbuf(this_va)) == 0u64 {
+        let ios = irt_ios_of(this_va)
+        if ios != 0u64 { wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT) }
+    }
+}
+
+priv fn irt_fs_open(this_va: u64, name: u64, mode: i32, prot: i32) needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    if irt_fb_open(irt_stream_rdbuf(this_va), name, mode, prot) == 0u64 {
+        let ios = irt_ios_of(this_va)
+        if ios != 0u64 { wr_i32(ios + IOS_STATE, rd_i32(ios + IOS_STATE) | IOSTATE_FAILBIT) }
+    }
+}
+
+priv fn irt_base_ctor_kind(st: CrtResidualState, kind: u8, this_va: u64, virt: i32) needs { port_guest_mem.GuestMemSys } {
+    if kind == 0u8 {
+        let _ = irt_is_ctor(st, this_va, virt)
+    } else if kind == 1u8 {
+        let _ = irt_os_ctor(st, this_va, virt)
+    } else {
+        let _ = irt_io_ctor(st, this_va, virt)
+    }
+}
+
+priv fn irt_fs_ctor(st: CrtResidualState, kind: u8, this_va: u64, virt: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    irt_base_ctor_kind(st, kind, this_va, virt)
+    irt_attach_owned_buf(this_va, irt_alloc_filebuf(st))
+    this_va
+}
+
+priv fn irt_fs_fd_ctor(st: CrtResidualState, kind: u8, this_va: u64, fd: i32, virt: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    irt_base_ctor_kind(st, kind, this_va, virt)
+    let fb = irt_alloc_filebuf(st)
+    if fb != 0u64 { wr_i32(fb + FB_FD, fd) }
+    irt_attach_owned_buf(this_va, fb)
+    this_va
+}
+
+priv fn irt_fs_buf_ctor(st: CrtResidualState, kind: u8, this_va: u64, fd: i32, buf: u64, len: i32, virt: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    irt_base_ctor_kind(st, kind, this_va, virt)
+    let fb = win32_crt.CrtAllocator.alloc(FB_SIZE, false)
+    if fb != 0u64 { let _ = irt_fb_fd_reserve_ctor(st, fb, fd, buf, len) }
+    irt_attach_owned_buf(this_va, fb)
+    this_va
+}
+
+priv fn irt_fs_open_ctor(
+    st: CrtResidualState,
+    kind: u8,
+    this_va: u64,
+    name: u64,
+    mode: i32,
+    prot: i32,
+    extra_mode: i32,
+    virt: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, CrtResidualHost } {
+    let _ = irt_fs_ctor(st, kind, this_va, virt)
+    irt_fs_open(this_va, name, mode | extra_mode, prot)
+    this_va
+}
+
+priv fn irt_istrstream_ctor(st: CrtResidualState, this_va: u64, buf: u64, len: i32, virt: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    let _ = irt_is_ctor(st, this_va, virt)
+    let ssb = win32_crt.CrtAllocator.alloc(SSB_SIZE, false)
+    if ssb != 0u64 { let _ = irt_ssb_buffer_ctor(st, ssb, buf, len, 0u64) }
+    irt_attach_owned_buf(this_va, ssb)
+    this_va
+}
+
+priv fn irt_strstream_default_ctor(st: CrtResidualState, is_io: bool, this_va: u64, virt: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if is_io { let _ = irt_io_ctor(st, this_va, virt) } else { let _ = irt_os_ctor(st, this_va, virt) }
+    let ssb = win32_crt.CrtAllocator.alloc(SSB_SIZE, false)
+    if ssb != 0u64 { let _ = irt_ssb_ctor(st, ssb) }
+    irt_attach_owned_buf(this_va, ssb)
+    this_va
+}
+
+priv fn irt_strstream_buf_ctor(
+    st: CrtResidualState,
+    is_io: bool,
+    this_va: u64,
+    buf: u64,
+    len: i32,
+    mode: i32,
+    virt: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if is_io { let _ = irt_io_ctor(st, this_va, virt) } else { let _ = irt_os_ctor(st, this_va, virt) }
+    let ssb = win32_crt.CrtAllocator.alloc(SSB_SIZE, false)
+    if ssb != 0u64 {
+        let pstart = if buf != 0u64 && (mode & (OPENMODE_APP | OPENMODE_ATE)) != 0i32 {
+            wrap_add_u64(buf, cstr_len(buf, MAX_GUEST_STR_SCAN))
+        } else {
+            buf
+        }
+        let _ = irt_ssb_buffer_ctor(st, ssb, buf, len, pstart)
+    }
+    irt_attach_owned_buf(this_va, ssb)
+    this_va
+}
+
+priv fn irt_stdiostream_file_ctor(st: CrtResidualState, this_va: u64, file: u64, virt: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    let _ = irt_io_ctor(st, this_va, virt)
+    let sb = win32_crt.CrtAllocator.alloc(STB_SIZE, false)
+    if sb != 0u64 { let _ = irt_stb_file_ctor(st, sb, file) }
+    irt_attach_owned_buf(this_va, sb)
+    this_va
+}

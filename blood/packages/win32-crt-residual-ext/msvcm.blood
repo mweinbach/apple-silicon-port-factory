@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{msvcm80,msvcm90}.rs and Wine 11.23 /
+// 12.0-rc2 dlls/msvcm80/ & dlls/msvcm90/.
+// Copyright 2010 Vincent Povirk for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local implementations for `msvcm80.dll` (64 local `FnPtr`s) and `msvcm90.dll`
+/// (43 shared local `FnPtr`s). The remaining 106 `msvcm80.dll` and 60
+/// `msvcm90.dll` exports forward directly to `msvcp80.dll`, `msvcp90.dll`,
+/// `ucrtbase.dll`, or `vcruntime140.dll` in `tables.blood`.
+namespace win32_crt_residual_ext
+
+// ---------------------------------------------------------------------------
+// 1. `<CrtImplementationDetails>` & mixed-mode handler state
+// ---------------------------------------------------------------------------
+
+priv fn msvcm_do_dll_lang_validation() {}
+
+priv fn msvcm_do_callback_in_default_domain(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    func_va: u64,
+    cookie: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if func_va != 0u64 {
+        let _ = call_guest4(mut st, mut crt, func_va, cookie, 0u64, 0u64, 0u64)
+    }
+}
+
+priv fn msvcm_register_module_uninitializer(mut st: CrtResidualState, handler: u64) {
+    if handler != 0u64 {
+        st.msvcm_uninitializers.push(handler)
+    }
+}
+
+priv fn msvcm_throw_null(mut crt: win32_crt.CrtState) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    win32_crt.crt_cxx_throw_exception_with_base(mut crt, 0u64, 0u64, 0u64)
+}
+
+priv fn msvcm_setusermatherr_m(mut st: CrtResidualState, handler: u64) {
+    st.msvcm_user_matherr = handler
+}
+
+priv fn msvcm_get_default_appdomain(pp_unk: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pp_unk != 0u64 { wr_u64(pp_unk, 0u64) }
+    E_NOTIMPL
+}
+
+priv fn msvcm_release_appdomain(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    p_unk: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if p_unk != 0u64 {
+        let _ = com_call_release(mut st, mut crt, p_unk)
+    }
+}
+
+priv fn msvcm_query_new_handler_m(st: CrtResidualState) -> u64 {
+    st.msvcm_new_handler
+}
+
+priv fn msvcm_set_new_handler(mut st: CrtResidualState, h: u64) -> u64 {
+    let prev = st.msvcm_new_handler
+    st.msvcm_new_handler = h
+    prev
+}
+
+priv fn msvcm_set_invalid_param_handler(mut st: CrtResidualState, h: u64) -> u64 {
+    let prev = st.msvcm_invalid_param_handler
+    st.msvcm_invalid_param_handler = h
+    prev
+}
+
+priv fn msvcm_set_invalid_param_handler_int(mut st: CrtResidualState, _v: i32) -> u64 {
+    let prev = st.msvcm_invalid_param_handler
+    st.msvcm_invalid_param_handler = 0u64
+    prev
+}
+
+priv fn msvcm_set_purecall_handler_int(mut crt: win32_crt.CrtState, _v: i32) -> u64 {
+    win32_crt.crt_set_purecall_handler(mut crt, 0u64)
+}
+
+priv fn msvcm_set_terminate(mut st: CrtResidualState, h: u64) -> u64 {
+    let prev = st.msvcm_terminate_handler
+    st.msvcm_terminate_handler = h
+    prev
+}
+
+priv fn msvcm_set_unexpected(mut st: CrtResidualState, h: u64) -> u64 {
+    let prev = st.msvcm_unexpected_handler
+    st.msvcm_unexpected_handler = h
+    prev
+}
+
+/// Legacy signal validation; integer overload restricts to dispositions `0..=2`.
+priv fn msvcm_signal(mut crt: win32_crt.CrtState, sig: i32, handler: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    win32_crt.crt_signal(mut crt, sig, handler)
+}
+
+priv fn msvcm_signal_int(mut crt: win32_crt.CrtState, sig: i32, disposition: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let handler = if disposition >= 0i32 && disposition <= 2i32 {
+        disposition.cast_unsigned().to_u64()
+    } else {
+        std.u64.MAX
+    }
+    win32_crt.crt_signal(mut crt, sig, handler)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Synchronization (`_Mtx*`, `_Mutex`, `_Lockit`, `_Init_locks`, `_Once`, `_Atexit`)
+// ---------------------------------------------------------------------------
+
+priv fn msvcm_mtxinit(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if cs_va != 0u64 {
+        let _ = (try win32_rt_base.CritSec.init(cs_va, 0u32)).is_ok()
+    }
+}
+
+priv fn msvcm_mtxdst(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if (try win32_rt_base.CritSec.from_addr(cs_va)) is .Ok(cs) {
+        let _ = (try cs.delete()).is_ok()
+    }
+}
+
+priv fn msvcm_mtxlock(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if (try win32_rt_base.CritSec.from_addr(cs_va)) is .Ok(cs) {
+        let _ = (try cs.enter()).is_ok()
+    }
+}
+
+priv fn msvcm_mtxunlock(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if (try win32_rt_base.CritSec.from_addr(cs_va)) is .Ok(cs) {
+        let _ = (try cs.leave()).is_ok()
+    }
+}
+
+priv fn msvcm_mutex_ctor(this_va: u64) needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if this_va == 0u64 { return }
+    let cs_va = win32_crt.CrtAllocator.alloc(win32_rt_base.CRITSEC_SIZE, true)
+    if cs_va != 0u64 {
+        let _ = (try win32_rt_base.CritSec.init(cs_va, 0u32)).is_ok()
+    }
+    wr_u64(this_va, cs_va)
+}
+
+priv fn msvcm_mutex_dtor(this_va: u64) needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if this_va == 0u64 { return }
+    let cs_va = rd_u64(this_va)
+    if cs_va != 0u64 {
+        msvcm_mtxdst(cs_va)
+        let _ = win32_crt.CrtAllocator.free(cs_va)
+        wr_u64(this_va, 0u64)
+    }
+}
+
+priv fn msvcm_mutex_lock(this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let cs_va = rd_u64(this_va)
+    if cs_va != 0u64 { msvcm_mtxlock(cs_va) }
+}
+
+priv fn msvcm_mutex_unlock(this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let cs_va = rd_u64(this_va)
+    if cs_va != 0u64 { msvcm_mtxunlock(cs_va) }
+}
+
+priv fn msvcm_lockit_slot(st: CrtResidualState, kind: i32) -> u64 {
+    let idx = kind.cast_unsigned().to_u64() % 4u64
+    if st.msvcm_lockit_va == 0u64 { 0u64 } else { st.msvcm_lockit_va + idx * win32_rt_base.CRITSEC_SIZE }
+}
+
+priv fn msvcm_lockit_ctor_default(st: CrtResidualState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 { wr_i32(this_va, 0i32) }
+    msvcm_mtxlock(msvcm_lockit_slot(st, 0i32))
+}
+
+priv fn msvcm_lockit_ctor_kind(st: CrtResidualState, this_va: u64, kind: i32) needs { port_guest_mem.GuestMemSys } {
+    let idx = (kind.cast_unsigned().to_u64() % 4u64).to_u32().cast_signed()
+    if this_va != 0u64 { wr_i32(this_va, idx) }
+    msvcm_mtxlock(msvcm_lockit_slot(st, idx))
+}
+
+priv fn msvcm_lockit_ctor_static(st: CrtResidualState, kind: i32) needs { port_guest_mem.GuestMemSys } {
+    msvcm_mtxlock(msvcm_lockit_slot(st, kind))
+}
+
+priv fn msvcm_lockit_dtor(st: CrtResidualState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let kind = if this_va == 0u64 { 0i32 } else { rd_i32(this_va) }
+    msvcm_mtxunlock(msvcm_lockit_slot(st, kind))
+}
+
+priv fn msvcm_lockit_dtor_static(st: CrtResidualState, kind: i32) needs { port_guest_mem.GuestMemSys } {
+    msvcm_mtxunlock(msvcm_lockit_slot(st, kind))
+}
+
+priv fn msvcm_init_locks_nop(_this_va: u64) {}
+
+priv fn msvcm_once(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    flag_va: u64,
+    func_va: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if !span_ok(flag_va, 4u64) { return }
+    // 0 = uninit, 1 = in-progress, 2 = done
+    let spins: u64 = 0u64
+    while spins < 1_000_000u64 {
+        let .Ok(cas) = try port_guest_mem.atomic_cas_u32(
+            flag_va,
+            0u32,
+            1u32,
+            .AcqRel,
+            .Acquire,
+        ) else { return }
+        if cas.exchanged {
+            if func_va != 0u64 {
+                let _ = call_guest4(mut st, mut crt, func_va, 0u64, 0u64, 0u64, 0u64)
+            }
+            let _ = (try port_guest_mem.atomic_store_u32(flag_va, 2u32, .Release)).is_ok()
+            return
+        }
+        if cas.previous == 2u32 { return }
+        CrtResidualHost.yield_thread()
+        spins += 1u64
+    }
+}
+
+priv fn msvcm_atexit(mut crt: win32_crt.CrtState, func_va: u64) {
+    if func_va != 0u64 {
+        let _ = win32_crt.crt_atexit(mut crt, func_va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Numeric conversion & hyperbolic helpers (`msvcm80.dll`)
+// ---------------------------------------------------------------------------
+
+priv fn msvcm_stolx(mut crt: win32_crt.CrtState, s: u64, endptr: u64, base: i32, perr: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if perr != 0u64 { wr_i32(perr, 0i32) }
+    win32_crt.crt_strtol(mut crt, s, endptr, base)
+}
+
+priv fn msvcm_stoul(mut crt: win32_crt.CrtState, s: u64, endptr: u64, base: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    win32_crt.crt_strtoul(mut crt, s, endptr, base)
+}
+
+priv fn msvcm_stoulx(mut crt: win32_crt.CrtState, s: u64, endptr: u64, base: i32, perr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if perr != 0u64 { wr_i32(perr, 0i32) }
+    win32_crt.crt_strtoul(mut crt, s, endptr, base)
+}
+
+priv fn msvcm_stod(mut crt: win32_crt.CrtState, s: u64, endptr: u64, pten: i32) -> f64 needs { port_guest_mem.GuestMemSys } {
+    let base = win32_crt.crt_strtod(mut crt, s, endptr)
+    if pten != 0i32 { base * pow10_f64(pten) } else { base }
+}
+
+priv fn msvcm_stodx(mut crt: win32_crt.CrtState, s: u64, endptr: u64, pten: i32, perr: u64) -> f64 needs { port_guest_mem.GuestMemSys } {
+    if perr != 0u64 { wr_i32(perr, 0i32) }
+    msvcm_stod(mut crt, s, endptr, pten)
+}
+
+priv fn msvcm_stofx(mut crt: win32_crt.CrtState, s: u64, endptr: u64, pten: i32, perr: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+    msvcm_stodx(mut crt, s, endptr, pten, perr).to_f32()
+}
+
+priv fn cosh_f64(x: f64) -> f64 {
+    let ax = std.f64.abs(x)
+    if std.f64.is_nan(ax) { return std.f64.NAN }
+    if ax > 710.4758600739439f64 { return std.f64.INFINITY }
+    if ax > 22.0f64 { return std.f64.exp(ax - 0.6931471805599453f64) }
+    0.5f64 * (std.f64.exp(ax) + std.f64.exp(-ax))
+}
+
+priv fn sinh_f64(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return std.f64.NAN }
+    if x == 0.0f64 { return x }
+    let ax = std.f64.abs(x)
+    if ax > 710.4758600739439f64 { return std.f64.copysign(std.f64.INFINITY, x) }
+    if ax < 1.0e-4f64 {
+        let x2 = x * x
+        return x * (1.0f64 + x2 * (1.0f64 / 6.0f64 + x2 / 120.0f64))
+    }
+    if ax > 22.0f64 {
+        return std.f64.copysign(std.f64.exp(ax - 0.6931471805599453f64), x)
+    }
+    0.5f64 * (std.f64.exp(x) - std.f64.exp(-x))
+}
+
+priv fn msvcm_cosh(x: f64, y: f64) -> f64 { cosh_f64(x) * y }
+priv fn msvcm_sinh(x: f64, y: f64) -> f64 { sinh_f64(x) * y }
+priv fn msvcm_fcosh(x: f32, y: f32) -> f32 { cosh_f64(x.to_f64()).to_f32() * y }
+priv fn msvcm_fsinh(x: f32, y: f32) -> f32 { sinh_f64(x.to_f64()).to_f32() * y }
+
+priv fn msvcm_dtest(px: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if px == 0u64 { return 0i16 }
+    let x = rd_f64(px)
+    if std.f64.is_nan(x) {
+        2i16 // _NANCODE
+    } else if std.f64.is_infinite(x) {
+        1i16 // _INFCODE
+    } else if x == 0.0f64 {
+        0i16
+    } else {
+        -1i16 // _FINITE
+    }
+}
+
+priv fn msvcm_fdtest(px: u64) -> i16 needs { port_guest_mem.GuestMemSys } {
+    if px == 0u64 { return 0i16 }
+    let x = rd_f32(px)
+    if std.f32.is_nan(x) {
+        2i16
+    } else if std.f32.is_infinite(x) {
+        1i16
+    } else if x == 0.0f32 {
+        0i16
+    } else {
+        -1i16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. C99 wide character classification (`wctype`, `wctrans`, `towctrans`)
+// ---------------------------------------------------------------------------
+
+priv fn read_short_ascii(ptr: u64, cap: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    if ptr == 0u64 { return "" }
+    let b = std.bytes.Bytes.with_capacity(cap)
+    for i in 0u64..cap {
+        let ch = rd_u8(ptr + i)
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn msvcm_wctype(prop_va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    match read_short_ascii(prop_va, 32u64) {
+        "alnum" => 0x0107u16
+        "alpha" => 0x0103u16
+        "cntrl" => 0x0020u16
+        "digit" => 0x0004u16
+        "graph" => 0x0117u16
+        "lower" => 0x0002u16
+        "print" => 0x0157u16
+        "punct" => 0x0010u16
+        "space" => 0x0008u16
+        "upper" => 0x0001u16
+        "xdigit" => 0x0080u16
+        _ => 0u16
+    }
+}
+
+priv fn msvcm_wctrans(prop_va: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+    match read_short_ascii(prop_va, 16u64) {
+        "tolower" => 1u16
+        "toupper" => 2u16
+        _ => 0u16
+    }
+}
+
+priv fn msvcm_towctrans(wc: u16, desc: u16) -> u16 {
+    match desc {
+        1u16 => win32_crt.crt_towlower(wc)
+        2u16 => win32_crt.crt_towupper(wc)
+        _ => wc
+    }
+}

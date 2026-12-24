@@ -1,0 +1,1116 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `win32_crt_residual_ext` (slot 0x70): registry contract,
+// `vcruntime140`/`ucrtbase`, `msvcm80`/`msvcm90`, `mfc140u`, `msvcirt`,
+// and `vccorlib140`.
+
+namespace win32_crt_residual_ext
+
+priv const T_MOCK_BASE: u64 = 0xFFFF_5000_0000_0000u64
+priv const T_MOCK_FTM_QI: u64 = T_MOCK_BASE + 0x10u64
+priv const T_MOCK_FTM_ADD: u64 = T_MOCK_BASE + 0x20u64
+priv const T_MOCK_FTM_REL: u64 = T_MOCK_BASE + 0x30u64
+priv const T_MOCK_AG_QI: u64 = T_MOCK_BASE + 0x40u64
+priv const T_MOCK_AG_ADD: u64 = T_MOCK_BASE + 0x50u64
+priv const T_MOCK_AG_REL: u64 = T_MOCK_BASE + 0x60u64
+priv const T_MOCK_AG_RESOLVE: u64 = T_MOCK_BASE + 0x70u64
+priv const T_MOCK_DEL_QI: u64 = T_MOCK_BASE + 0x80u64
+priv const T_MOCK_DEL_ADD: u64 = T_MOCK_BASE + 0x90u64
+priv const T_MOCK_DEL_REL: u64 = T_MOCK_BASE + 0xA0u64
+priv const T_MOCK_PV_QI: u64 = T_MOCK_BASE + 0xB0u64
+priv const T_MOCK_PV_ADD: u64 = T_MOCK_BASE + 0xC0u64
+priv const T_MOCK_PV_REL: u64 = T_MOCK_BASE + 0xD0u64
+priv const T_MOCK_PV_TYPE: u64 = T_MOCK_BASE + 0xE0u64
+priv const T_MOCK_PV_GET_I32: u64 = T_MOCK_BASE + 0xF0u64
+priv const T_MOCK_PVS_QI: u64 = T_MOCK_BASE + 0x100u64
+priv const T_MOCK_PVS_ADD: u64 = T_MOCK_BASE + 0x110u64
+priv const T_MOCK_PVS_REL: u64 = T_MOCK_BASE + 0x120u64
+priv const T_MOCK_PVS_NEW_I32: u64 = T_MOCK_BASE + 0x130u64
+priv const T_MOCK_ARR_QI: u64 = T_MOCK_BASE + 0x140u64
+priv const T_MOCK_ARR_UNREF: u64 = T_MOCK_BASE + 0x150u64
+priv const T_MOCK_ARR_IIDS: u64 = T_MOCK_BASE + 0x160u64
+priv const T_MOCK_ARR_VAL: u64 = T_MOCK_BASE + 0x170u64
+priv const T_MOCK_ONCE_CB: u64 = T_MOCK_BASE + 0x180u64
+priv const T_MOCK_ENUM_CB: u64 = T_MOCK_BASE + 0x190u64
+priv const T_MOCK_MOD_CNT: u64 = T_MOCK_BASE + 0x1A0u64
+priv const T_MOCK_MOD_S0: u64 = T_MOCK_BASE + 0x1B0u64
+priv const T_MOCK_MOD_S1: u64 = T_MOCK_BASE + 0x1C0u64
+priv const T_MOCK_MOD_S3: u64 = T_MOCK_BASE + 0x1D0u64
+priv const T_MOCK_MOD_LOCK: u64 = T_MOCK_BASE + 0x1E0u64
+priv const T_MOCK_MOD_NAME: u64 = T_MOCK_BASE + 0x1F0u64
+priv const T_MOCK_MOD_CREATE: u64 = T_MOCK_BASE + 0x200u64
+
+priv const T_HSTR_MAGIC: u32 = 0x4853_5452u32
+
+priv fn t_check(cond: bool, msg: str) {
+    if !cond {
+        dbg(msg.clone())
+        assert false
+    }
+}
+
+priv fn t_a0() -> win32_crt.Win64Args { win32_crt.Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a1(a0: u64) -> win32_crt.Win64Args { win32_crt.Win64Args.from_regs(a0, 0u64, 0u64, 0u64, 0u64) }
+priv fn t_a2(a0: u64, a1: u64) -> win32_crt.Win64Args { win32_crt.Win64Args.from_regs(a0, a1, 0u64, 0u64, 0u64) }
+priv fn t_a3(a0: u64, a1: u64, a2: u64) -> win32_crt.Win64Args { win32_crt.Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
+priv fn t_a4(a0: u64, a1: u64, a2: u64, a3: u64) -> win32_crt.Win64Args { win32_crt.Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
+priv fn t_a5(a0: u64, a1: u64, a2: u64, a3: u64, s0: u64, stk: u64) -> win32_crt.Win64Args needs { port_guest_mem.GuestMemSys } {
+    wr_u64(stk, s0)
+    win32_crt.Win64Args.from_regs(a0, a1, a2, a3, stk)
+}
+priv fn t_x0() -> win32_crt.Win64XmmArgs { win32_crt.Win64XmmArgs.new(0u64, 0u64, 0u64, 0u64) }
+
+priv fn t_alloc_page() -> u64 needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+    let va = port_guest_mem.vm_alloc(0u64, 16_384u64, port_guest_mem.PROT_RW, false)?
+    let _ = (try port_guest_mem.zero(va, 16_384u64)).is_ok()
+    va
+}
+
+priv fn t_free_page(va: u64) needs { port_guest_mem.GuestMemSys } {
+    if va != 0u64 { let _ = (try port_guest_mem.vm_free(va, 16_384u64)).is_ok() }
+}
+
+priv fn t_call(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    dll: str,
+    name: str,
+    a: win32_crt.Win64Args,
+    x: win32_crt.Win64XmmArgs,
+) -> win32_crt.CrtDispatchResult needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let .Some(id) = export_id_by_name(dll, name) else {
+        dbg("missing export: $dll!$name")
+        assert false
+        return res_u64(0u64)
+    }
+    let .Some(tok) = export_token(id) else {
+        assert false
+        return res_u64(0u64)
+    }
+    let .Some(r) = dispatch_va_with_crt_and_host(mut st, mut crt, DISPATCH_BASE, DISPATCH_STRIDE, tok, a, x) else {
+        dbg("dispatch None: $dll!$name")
+        assert false
+        return res_u64(0u64)
+    }
+    r
+}
+
+priv fn t_rax(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    dll: str,
+    name: str,
+    a: win32_crt.Win64Args,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let r = t_call(mut st, mut crt, dll, name, a, t_x0())
+    let .Some(v) = r.outcome.to_rax() else {
+        dbg("non-return for $dll!$name")
+        assert false
+        return 0u64
+    }
+    v
+}
+
+priv fn t_hstr_raw(h: u64) -> (u64, u32) needs { port_guest_mem.GuestMemSys } {
+    if h == 0u64 || rd_u32(h) != T_HSTR_MAGIC { return (0u64, 0u32) }
+    let len = rd_u32(h + 4u64)
+    let refs = rd_u32(h + 8u64)
+    if refs == 0u32 { (rd_u64(h + 16u64), len) } else { (h + 16u64, len) }
+}
+
+priv fn t_hstr_eq(h: u64, expected: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    let (raw, len) = t_hstr_raw(h)
+    if len.to_u64() != expected.len() { return false }
+    for i in 0u64..len.to_u64() {
+        if rd_u16(raw + i * 2u64) != expected.byte(i).to_u16() { return false }
+    }
+    true
+}
+
+priv fn t_mk_hstr(s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if s.is_empty() { return 0u64 }
+    let n = s.len()
+    let p = win32_crt.CrtAllocator.alloc(16u64 + (n + 1u64) * 2u64, true)
+    wr_u32(p, T_HSTR_MAGIC)
+    wr_u32(p + 4u64, low_u32(n))
+    wr_u32(p + 8u64, 1u32)
+    for i in 0u64..n { wr_u16(p + 16u64 + i * 2u64, s.byte(i).to_u16()) }
+    p
+}
+
+priv fn t_del_hstr(h: u64) needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if h == 0u64 || rd_u32(h) != T_HSTR_MAGIC { return }
+    let refs = rd_u32(h + 8u64)
+    if refs == 0u32 { return }
+    if refs <= 1u32 {
+        let _ = win32_crt.CrtAllocator.free(h)
+    } else {
+        wr_u32(h + 8u64, refs - 1u32)
+    }
+}
+
+priv fn t_init_mock_page(mp: u64) needs { port_guest_mem.GuestMemSys } {
+    wr_u32(mp + 0x04u64, 100u32) // next_cookie
+    // FTM vtbl at +0x100 (3 slots)
+    wr_u64(mp + 0x100u64, T_MOCK_FTM_QI)
+    wr_u64(mp + 0x108u64, T_MOCK_FTM_ADD)
+    wr_u64(mp + 0x110u64, T_MOCK_FTM_REL)
+    // Agile vtbl at +0x120 (4 slots)
+    wr_u64(mp + 0x120u64, T_MOCK_AG_QI)
+    wr_u64(mp + 0x128u64, T_MOCK_AG_ADD)
+    wr_u64(mp + 0x130u64, T_MOCK_AG_REL)
+    wr_u64(mp + 0x138u64, T_MOCK_AG_RESOLVE)
+    // Delegate vtbl at +0x140 (3 slots)
+    wr_u64(mp + 0x140u64, T_MOCK_DEL_QI)
+    wr_u64(mp + 0x148u64, T_MOCK_DEL_ADD)
+    wr_u64(mp + 0x150u64, T_MOCK_DEL_REL)
+    // PropertyValue i32 vtbl at +0x160 (12 slots)
+    wr_u64(mp + 0x160u64, T_MOCK_PV_QI)
+    wr_u64(mp + 0x168u64, T_MOCK_PV_ADD)
+    wr_u64(mp + 0x170u64, T_MOCK_PV_REL)
+    wr_u64(mp + 0x190u64, T_MOCK_PV_TYPE) // slot 6
+    wr_u64(mp + 0x1B8u64, T_MOCK_PV_GET_I32) // slot 11
+    // PropertyValueStatics vtbl at +0x200 (20 slots) + singleton at +0x2A0
+    wr_u64(mp + 0x200u64, T_MOCK_PVS_QI)
+    wr_u64(mp + 0x208u64, T_MOCK_PVS_ADD)
+    wr_u64(mp + 0x210u64, T_MOCK_PVS_REL)
+    wr_u64(mp + 0x250u64, T_MOCK_PVS_NEW_I32) // slot 10
+    wr_u64(mp + 0x2A0u64, mp + 0x200u64)
+    // Array owner vtbl at +0x2C0 (7 slots) + GUID pair at +0x300
+    wr_u64(mp + 0x2C0u64, T_MOCK_ARR_QI)
+    wr_u64(mp + 0x2C8u64, T_MOCK_ARR_UNREF)
+    wr_u64(mp + 0x2D0u64, T_MOCK_ARR_UNREF)
+    wr_u64(mp + 0x2D8u64, T_MOCK_ARR_IIDS)
+    wr_u64(mp + 0x2F0u64, T_MOCK_ARR_VAL) // slot 6
+    wr_guid(mp + 0x300u64, guid_weakref_src())
+    wr_guid(mp + 0x310u64, vc_array_guid(3u64))
+    // Enum handler vtbl at +0x330 (4 slots)
+    wr_u64(mp + 0x348u64, T_MOCK_ENUM_CB) // slot 3
+    // WRL TestMap vtbl at +0x360 (8 slots) and wide string "Test" at +0x3A0
+    wr_u64(mp + 0x378u64, T_MOCK_MOD_CNT)
+    wr_u64(mp + 0x380u64, T_MOCK_MOD_S0)
+    wr_u64(mp + 0x388u64, T_MOCK_MOD_S1)
+    wr_u64(mp + 0x390u64, T_MOCK_MOD_S3)
+    wr_u64(mp + 0x398u64, T_MOCK_MOD_LOCK)
+    wr_utf16_ascii_z(mp + 0x3A0u64, "Test")
+}
+
+priv layer TestHost(mp: u64): CrtResidualHost needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    fn call_guest6(target: u64, rcx: u64, rdx: u64, r8: u64, r9: u64, _s0: u64, _s1: u64) -> Option<u64> {
+        if target == T_MOCK_ONCE_CB {
+            wr_u32(mp + 0x50u64, rd_u32(mp + 0x50u64) + 1u32)
+            return .Some(0u64)
+        }
+        if target == T_MOCK_FTM_ADD || target == T_MOCK_AG_ADD || target == T_MOCK_DEL_ADD || target == T_MOCK_PV_ADD {
+            let n = rd_u32(rcx + 8u64) + 1u32
+            wr_u32(rcx + 8u64, n)
+            return .Some(n.to_u64())
+        }
+        if target == T_MOCK_FTM_REL || target == T_MOCK_AG_REL || target == T_MOCK_DEL_REL || target == T_MOCK_PV_REL {
+            let cur = rd_u32(rcx + 8u64)
+            let n = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+            wr_u32(rcx + 8u64, n)
+            if n == 0u32 && target != T_MOCK_DEL_REL { let _ = win32_crt.CrtAllocator.free(rcx) }
+            return .Some(n.to_u64())
+        }
+        if target == T_MOCK_FTM_QI || target == T_MOCK_AG_QI || target == T_MOCK_DEL_QI {
+            if r8 == 0u64 { return .Some(i32_to_u64(E_POINTER)) }
+            let n = rd_u32(rcx + 8u64) + 1u32
+            wr_u32(rcx + 8u64, n)
+            wr_u64(r8, rcx)
+            return .Some(0u64)
+        }
+        if target == T_MOCK_AG_RESOLVE {
+            let unk = rd_u64(rcx + 16u64)
+            if r8 != 0u64 { wr_u64(r8, unk) }
+            let n = rd_u32(unk + 8u64) + 1u32
+            wr_u32(unk + 8u64, n)
+            return .Some(0u64)
+        }
+        if target == T_MOCK_PV_QI {
+            if r8 == 0u64 { return .Some(i32_to_u64(E_POINTER)) }
+            if rd_guid(rdx) is .Some(g) {
+                if g == guid_unknown() || g == guid_inspectable() || g == guid_propval() {
+                    wr_u32(rcx + 8u64, rd_u32(rcx + 8u64) + 1u32)
+                    wr_u64(r8, rcx)
+                    return .Some(0u64)
+                }
+            }
+            return .Some(i32_to_u64(E_NOINTERFACE))
+        }
+        if target == T_MOCK_PV_TYPE {
+            wr_i32(rdx, 4i32) // PropertyType_Int32
+            return .Some(0u64)
+        }
+        if target == T_MOCK_PV_GET_I32 {
+            wr_i32(rdx, rd_i32(rcx + 16u64))
+            return .Some(0u64)
+        }
+        if target == T_MOCK_PVS_ADD || target == T_MOCK_PVS_REL || target == T_MOCK_ARR_UNREF {
+            return .Some(1u64)
+        }
+        if target == T_MOCK_PVS_QI {
+            if r8 != 0u64 { wr_u64(r8, rcx) }
+            return .Some(0u64)
+        }
+        if target == T_MOCK_PVS_NEW_I32 {
+            let p = win32_crt.CrtAllocator.alloc(24u64, true)
+            wr_u64(p, mp + 0x160u64)
+            wr_u32(p + 8u64, 1u32)
+            wr_i32(p + 16u64, low_i32(rdx))
+            wr_u64(r8, p)
+            return .Some(0u64)
+        }
+        if target == T_MOCK_ARR_QI {
+            if rd_guid(rdx) != .Some(vc_array_guid(3u64)) { return .Some(i32_to_u64(E_NOINTERFACE)) }
+            wr_u64(r8, rcx)
+            return .Some(0u64)
+        }
+        if target == T_MOCK_ARR_IIDS {
+            let buf = win32_crt.CrtAllocator.alloc(32u64, false)
+            guest_copy(buf, mp + 0x300u64, 32u64)
+            wr_u32(rdx, 2u32)
+            wr_u64(r8, buf)
+            return .Some(0u64)
+        }
+        if target == T_MOCK_ARR_VAL {
+            let buf = win32_crt.CrtAllocator.alloc(8u64, false)
+            wr_i32(buf, -19i32)
+            wr_i32(buf + 4u64, 32i32)
+            wr_u32(rdx, 2u32)
+            wr_u64(r8, buf)
+            return .Some(0u64)
+        }
+        if target == T_MOCK_ENUM_CB {
+            let cnt = rd_u32(mp + 0x40u64)
+            wr_u32(mp + 0x40u64, cnt + 1u32)
+            wr_u64(mp + 0x48u64, rdx)
+            wr_i32(mp + 0x44u64, low_i32(r8))
+            return .Some(0u64)
+        }
+        if target == T_MOCK_MOD_CNT { return .Some(rd_u32(rcx + 8u64).to_u64()) }
+        if target == T_MOCK_MOD_S0 { return .Some(rcx + 24u64) }
+        if target == T_MOCK_MOD_S1 { return .Some(rcx + 32u64) }
+        if target == T_MOCK_MOD_S3 { return .Some(rcx + 48u64) }
+        if target == T_MOCK_MOD_LOCK { return .Some(rcx + 16u64) }
+        if target == T_MOCK_MOD_NAME { return .Some(mp + 0x3A0u64) }
+        if target == T_MOCK_MOD_CREATE {
+            wr_u64(r9, mp + 0x2A0u64)
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn yield_thread() {}
+    fn get_module_file_name_w(_h: u64, buf_va: u64, size: u32) -> u32 {
+        if buf_va != 0u64 && size >= 8u32 {
+            wr_utf16_ascii_z(buf_va, "app.exe")
+            return 7u32
+        }
+        0u32
+    }
+    fn def_window_proc_w(_h: u64, msg: u32, _w: u64, _l: u64) -> u64 { msg.to_u64() + 1000u64 }
+    fn crt_open(_p: u64, _f: i32, _m: i32) -> i32 { -1i32 }
+    fn crt_close(_fd: i32) -> i32 { -1i32 }
+    fn crt_read(_fd: i32, _b: u64, _c: u32) -> i32 { -1i32 }
+    fn crt_write(_fd: i32, _b: u64, _c: u32) -> i32 { -1i32 }
+    fn crt_lseek(_fd: i32, _o: i32, _w: i32) -> i32 { -1i32 }
+    fn crt_setmode(_fd: i32, _m: i32) -> i32 { -1i32 }
+    fn crt_fflush(_f: u64) -> i32 { -1i32 }
+    fn crt_fgetc(_f: u64) -> i32 { -1i32 }
+    fn crt_fputc(_c: i32, _f: u64) -> i32 { -1i32 }
+    fn crt_fseek(_f: u64, _o: i32, _w: i32) -> i32 { -1i32 }
+    fn crt_ftell(_f: u64) -> i32 { -1i32 }
+    fn crt_ungetc(_c: i32, _f: u64) -> i32 { -1i32 }
+    fn ro_initialize(_t: u32) -> i32 {
+        wr_i32(mp + 0x60u64, rd_i32(mp + 0x60u64) + 1i32)
+        S_OK
+    }
+    fn ro_uninitialize() { wr_i32(mp + 0x60u64, rd_i32(mp + 0x60u64) - 1i32) }
+    fn ro_get_activation_factory(hstr: u64, _iid_va: u64, out_va: u64) -> i32 {
+        if out_va != 0u64 { wr_u64(out_va, 0u64) }
+        if t_hstr_eq(hstr, "Windows.Foundation.PropertyValue") {
+            wr_u64(out_va, mp + 0x2A0u64)
+            return S_OK
+        }
+        REGDB_E_CLASSNOTREG
+    }
+    fn ro_get_agile_reference(_op: u32, _iid_va: u64, unk_va: u64, out_va: u64) -> i32 {
+        let p = win32_crt.CrtAllocator.alloc(24u64, true)
+        wr_u64(p, mp + 0x120u64)
+        wr_u32(p + 8u64, 1u32)
+        wr_u64(p + 16u64, unk_va)
+        wr_u64(out_va, p)
+        S_OK
+    }
+    fn ro_originate_error(hr: i32, _m: u64) { wr_i32(mp + 0x30u64, hr) }
+    fn ro_register_activation_factories(_n: u64, _cb: u64, _c: u32, ck_va: u64) -> i32 {
+        let ck = rd_u32(mp + 0x04u64)
+        wr_u32(mp + 0x04u64, ck + 1u32)
+        wr_u64(mp + 0x08u64, ck.to_u64())
+        wr_u64(ck_va, ck.to_u64())
+        S_OK
+    }
+    fn ro_revoke_activation_factories(ck: u64) {
+        if rd_u64(mp + 0x08u64) == ck { wr_u64(mp + 0x08u64, 0u64) }
+    }
+    fn co_create_free_threaded_marshaler(_o: u64, out_va: u64) -> i32 {
+        let p = win32_crt.CrtAllocator.alloc(16u64, true)
+        wr_u64(p, mp + 0x100u64)
+        wr_u32(p + 8u64, 1u32)
+        wr_u64(out_va, p)
+        S_OK
+    }
+    fn co_task_mem_alloc(size: u64) -> u64 { win32_crt.CrtAllocator.alloc(if size == 0u64 { 1u64 } else { size }, false) }
+    fn co_task_mem_free(ptr: u64) { let _ = win32_crt.CrtAllocator.free(ptr) }
+    fn co_get_object_context(_i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn co_marshal_inter_thread_interface_in_stream(_i: u64, _u: u64, _s: u64) -> i32 { E_NOTIMPL }
+    fn co_get_interface_and_release_stream(_s: u64, _i: u64, _o: u64) -> i32 { E_NOTIMPL }
+    fn co_release_marshal_data(_s: u64) -> i32 { E_NOTIMPL }
+    fn co_add_ref_server_process() -> u32 {
+        let n = rd_u32(mp) + 1u32
+        wr_u32(mp, n)
+        n
+    }
+    fn co_release_server_process() -> u32 {
+        let cur = rd_u32(mp)
+        let n = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+        wr_u32(mp, n)
+        n
+    }
+    fn co_register_class_object(_c: u64, _u: u64, _ctx: u32, _f: u32, _ck: u64) -> i32 { E_NOTIMPL }
+    fn co_revoke_class_object(_ck: u32) -> i32 { E_NOTIMPL }
+    fn win_create_string(src_va: u64, len: u32, out_va: u64) -> i32 {
+        if out_va == 0u64 { return E_POINTER }
+        if len == 0u32 {
+            wr_u64(out_va, 0u64)
+            return S_OK
+        }
+        let p = win32_crt.CrtAllocator.alloc(16u64 + (len.to_u64() + 1u64) * 2u64, true)
+        wr_u32(p, T_HSTR_MAGIC)
+        wr_u32(p + 4u64, len)
+        wr_u32(p + 8u64, 1u32)
+        guest_copy(p + 16u64, src_va, len.to_u64() * 2u64)
+        wr_u64(out_va, p)
+        S_OK
+    }
+    fn win_create_string_ref(src_va: u64, len: u32, hdr_va: u64, out_va: u64) -> i32 {
+        wr_u32(hdr_va, T_HSTR_MAGIC)
+        wr_u32(hdr_va + 4u64, len)
+        wr_u32(hdr_va + 8u64, 0u32)
+        wr_u64(hdr_va + 16u64, src_va)
+        wr_u64(out_va, hdr_va)
+        S_OK
+    }
+    fn win_duplicate_string(hstr: u64, out_va: u64) -> i32 {
+        if hstr == 0u64 {
+            wr_u64(out_va, 0u64)
+            return S_OK
+        }
+        let (raw, len) = t_hstr_raw(hstr)
+        if rd_u32(hstr + 8u64) == 0u32 {
+            let p = win32_crt.CrtAllocator.alloc(16u64 + (len.to_u64() + 1u64) * 2u64, true)
+            wr_u32(p, T_HSTR_MAGIC)
+            wr_u32(p + 4u64, len)
+            wr_u32(p + 8u64, 1u32)
+            guest_copy(p + 16u64, raw, len.to_u64() * 2u64)
+            wr_u64(out_va, p)
+            return S_OK
+        }
+        wr_u32(hstr + 8u64, rd_u32(hstr + 8u64) + 1u32)
+        wr_u64(out_va, hstr)
+        S_OK
+    }
+    fn win_delete_string(hstr: u64) -> i32 {
+        t_del_hstr(hstr)
+        S_OK
+    }
+    fn win_get_string_raw_buffer(hstr: u64, len_out_va: u64) -> u64 {
+        let (raw, len) = t_hstr_raw(hstr)
+        if len_out_va != 0u64 { wr_u32(len_out_va, len) }
+        raw
+    }
+    fn win_is_string_empty(hstr: u64) -> i32 {
+        let (_, len) = t_hstr_raw(hstr)
+        if len == 0u32 { 1i32 } else { 0i32 }
+    }
+    fn win_string_has_embedded_null(hstr: u64, out_va: u64) -> i32 {
+        let (raw, len) = t_hstr_raw(hstr)
+        let has = for i in 0u64..len.to_u64() {
+            if rd_u16(raw + i * 2u64) == 0u16 { break 1i32 }
+        } else {
+            0i32
+        }
+        wr_i32(out_va, has)
+        S_OK
+    }
+    fn sys_alloc_string(src_va: u64) -> u64 {
+        if src_va == 0u64 { return 0u64 }
+        let len = wstr_len(src_va, 4096u64)
+        let p = win32_crt.CrtAllocator.alloc(4u64 + (len + 1u64) * 2u64, true)
+        wr_u32(p, low_u32(len * 2u64))
+        guest_copy(p + 4u64, src_va, len * 2u64)
+        p + 4u64
+    }
+    fn sys_alloc_string_len(src_va: u64, len: u32) -> u64 {
+        let p = win32_crt.CrtAllocator.alloc(4u64 + (len.to_u64() + 1u64) * 2u64, true)
+        wr_u32(p, len * 2u32)
+        if src_va != 0u64 && len > 0u32 { guest_copy(p + 4u64, src_va, len.to_u64() * 2u64) }
+        p + 4u64
+    }
+    fn sys_free_string(bstr: u64) {
+        if bstr >= 4u64 { let _ = win32_crt.CrtAllocator.free(bstr - 4u64) }
+    }
+    fn decode_pointer(ptr: u64) -> Option<u64> { .Some(ptr ^ 0x5A5Au64) }
+    fn console_write_line(_t: str) { wr_u32(mp + 0x28u64, rd_u32(mp + 0x28u64) + 1u32) }
+}
+
+priv layer TestGuestDispatch: x86_eh.GuestDispatch {
+    fn is_executable_guest(va: u64) -> bool { va >= T_MOCK_BASE && va < T_MOCK_BASE + 0x1000u64 }
+    fn call_guest4(_t: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> u64 fails { x86_eh.EhError } {
+        fail .GuestDispatchUnavailable
+    }
+}
+
+test "registry contract counts ordinals forwards and skip concrete guard" {
+    provide { port_guest_mem.GuestMemSys } {
+        t_check(DISPATCH_BASE == 0xFFFF_4000_7000_0000u64, "base")
+        t_check(DISPATCH_STRIDE == 16u64, "stride")
+        t_check(EXPORT_COUNT == 708u64, "export_count")
+        t_check(DISPATCH_END < THUNK_BASE && THUNK_END <= DISPATCH_BAND_LIMIT, "band bounds")
+        t_check(export_name_by_id(EXPORT_COUNT).is_none(), "oob name")
+        t_check(export_id_from_va(DISPATCH_BASE + 1u64).is_none(), "unaligned va")
+        t_check(is_dispatch_va(DISPATCH_BASE) && is_thunk_va(THUNK_BASE), "va predicates")
+
+        let st = CrtResidualState.new()?
+        let (slab_va, slab_sz) = st.data_slab_span()
+        t_check(slab_va != 0u64 && slab_sz == 16_384u64, "data slab")
+        let dlist = data_exports(st)
+        t_check(dlist.len() == 54u64, "54 data exports")
+        for de in dlist {
+            t_check(de.va >= slab_va && de.va + de.size <= slab_va + slab_sz, "data inside slab")
+        }
+
+        let reg = win32_abi_core.DllRegistry.new()
+        t_check((try register_exports_at(mut reg, 0u64, 16u64)).err() == .Some(.NullBase), "null base")
+        t_check((try register_exports_at(mut reg, DISPATCH_BASE, 0u64)).err() == .Some(.ZeroStride), "zero stride")
+        t_check((try register_exports_at(mut reg, DISPATCH_BASE, 1024u64)).err() == .Some(.AddressOverflow), "overlap thunk")
+
+        // Pre-register a concrete export to verify skip-concrete guard.
+        let sentinel = 0xFFFF_1111_2222_0000u64
+        reg.register_export(DLL_VCRUNTIME140, .Name("__telemetry_main_invoke_trigger"), .FnPtr(sentinel))
+        // Pre-register a WineStub to verify it IS overwritten by our concrete export.
+        reg.register_export(DLL_UCRTBASE, .Name("__acrt_get_qualified_locale"), .WineStub {
+            module: "ucrtbase"
+            key: .Name("__acrt_get_qualified_locale")
+            syscall: false
+        })
+
+        // 751 FnPtr bindings + 28 ordinals + 197 forwards = 976, minus 1 pre-registered = 975.
+        let added = register_exports(mut reg)
+        t_check(added == 975u64, "added=$added expected 975")
+        let data_added = register_data_exports(mut reg, st)
+        t_check(data_added == 54u64, "data_added=$data_added")
+        t_check((try reg.resolve_name(DLL_VCRUNTIME140, "__telemetry_main_invoke_trigger")).ok() == .Some(.FnPtr(sentinel)), "skip concrete")
+
+        // Verify ordinal 1489 (??2@YAPEAX_K@Z) round-trips to exact same FnPtr VA as name.
+        let .Some(oid) = export_id_by_ordinal(1489u16) else {
+            assert false
+            return
+        }
+        t_check(ordinal_for_id(oid) == .Some(1489u16), "ord round-trip")
+        t_check(export_name_by_id(oid) == .Some("??2@YAPEAX_K@Z"), "ord 1489 name")
+        let by_ord = (try reg.resolve_ordinal(DLL_MFC140U, 1489u16)).ok()
+        let by_name = (try reg.resolve_name(DLL_MFC140U, "??2@YAPEAX_K@Z")).ok()
+        t_check(by_ord == by_name && by_ord.is_some(), "ord matches name")
+
+        // Verify msvcm80 and msvcm90 share the same FnPtr VA for `wctype`.
+        let w80 = (try reg.resolve_name(DLL_MSVCM80, "wctype")).ok()
+        let w90 = (try reg.resolve_name(DLL_MSVCM90, "wctype")).ok()
+        t_check(w80 == w90 && w80.is_some(), "shared msvcm slot")
+
+        // Verify forwards resolve once synthetic targets are registered.
+        let tgt = 0xFFFF_2222_0000_0010u64
+        reg.register_export(DLL_UCRTBASE, .Name("__NLG_Dispatch2"), .FnPtr(tgt))
+        reg.register_export(DLL_KERNEL32, .Name("GetModuleHandleW"), .FnPtr(tgt + 16u64))
+        reg.register_export(DLL_MSVCP80, .Name("_Dtentox"), .FnPtr(tgt + 32u64))
+        t_check((try reg.resolve_name(DLL_VCRUNTIME140, "__NLG_Dispatch2")).ok() == .Some(.FnPtr(tgt)), "vc140 fwd")
+        t_check((try reg.resolve_name(DLL_VCRUNTIME140_1, "__NLG_Dispatch2")).ok() == .Some(.FnPtr(tgt)), "vc140_1 fwd")
+        t_check((try reg.resolve_name(DLL_VCRUNTIME140, "__vcrt_GetModuleHandleW")).ok() == .Some(.FnPtr(tgt + 16u64)), "k32 fwd")
+        t_check((try reg.resolve_name(DLL_MSVCM80, "?_Dtentox@@YANNJPEAH@Z")).ok() == .Some(.FnPtr(tgt + 32u64)), "msvcm80 bare fwd")
+
+        // Re-registering skips all concrete entries.
+        t_check(register_data_exports(mut reg, st) == 0u64, "data idempotent")
+
+        st.destroy()
+        t_check(st.is_destroyed(), "destroyed")
+        st.destroy()
+    }
+}
+
+test "vcruntime140 ucrtbase and msvcm80 msvcm90 semantics" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.GuestHeap,
+        win32_crt.CrtStdio.Buffered,
+        TestGuestDispatch,
+    } {
+        let mp = t_alloc_page()?
+        let pg = t_alloc_page()?
+        t_init_mock_page(mp)
+        provide { TestHost(mp) } {
+            let st = CrtResidualState.new()?
+            let crt = win32_crt.CrtState.default_state()?
+
+            // ucrtbase!__acrt_get_qualified_locale -> 0
+            t_check(t_rax(mut st, mut crt, DLL_UCRTBASE, "__acrt_get_qualified_locale", t_a3(0u64, 0u64, 0u64)) == 0u64, "locale 0")
+            // vcruntime140!__vcrt_InitializeCriticalSectionEx
+            t_check(t_rax(mut st, mut crt, DLL_VCRUNTIME140, "__vcrt_InitializeCriticalSectionEx", t_a3(pg, 0u64, 0u64)) == 1u64, "init cs")
+            // __C_specific_handler_noexcept on escaping C++ exception (0xE06D7363)
+            let rec = pg + 0x100u64
+            wr_u32(rec, 0xE06D_7363u32)
+            let r_exc = t_call(mut st, mut crt, DLL_VCRUNTIME140, "__C_specific_handler_noexcept", t_a4(rec, 0u64, 0u64, 0u64), t_x0())
+            t_check(r_exc.outcome is .ExitProcess(_), "noexcept terminates on C++ exc")
+            t_check(rd_u64(win32_crt.crt_current_exception(mut crt)) == rec, "current_exception saved")
+
+            // msvcm wctype / wctrans / towctrans
+            wr_ascii_z(pg + 0x200u64, "digit")
+            wr_ascii_z(pg + 0x220u64, "toupper")
+            t_check(t_rax(mut st, mut crt, DLL_MSVCM80, "wctype", t_a1(pg + 0x200u64)) != 0u64, "wctype digit")
+            let tr = t_rax(mut st, mut crt, DLL_MSVCM90, "wctrans", t_a1(pg + 0x220u64))
+            t_check(t_rax(mut st, mut crt, DLL_MSVCM80, "towctrans", t_a2(0x61u64, tr)) == 0x41u64, "towctrans a->A")
+
+            // _Once calls callback exactly once
+            let once_flag = pg + 0x240u64
+            wr_i32(once_flag, 0i32)
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Once@@YAXPEAJP6AXXZ@Z", t_a2(once_flag, T_MOCK_ONCE_CB))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM90, "?_Once@@YAXPEAJP6AXXZ@Z", t_a2(once_flag, T_MOCK_ONCE_CB))
+            t_check(rd_u32(mp + 0x50u64) == 1u32, "once called once")
+
+            // _Stolx & _Stodx & _Dtest & _Cosh/_Sinh
+            wr_ascii_z(pg + 0x260u64, "  -42xyz")
+            let ep = pg + 0x280u64
+            let perr = pg + 0x288u64
+            let v_i32 = low_i32(t_rax(mut st, mut crt, DLL_MSVCM80, "?_Stolx@@YAJPEBDPEAPEADHPEAH@Z", t_a5(pg + 0x260u64, ep, 10u64, perr, 0u64, pg + 0x290u64)))
+            t_check(v_i32 == -42i32 && rd_u64(ep) == pg + 0x265u64 && rd_i32(perr) == 0i32, "stolx")
+
+            wr_ascii_z(pg + 0x2A0u64, "3.25")
+            let rd = t_call(mut st, mut crt, DLL_MSVCM80, "?_Stod@@YANPEBDPEAPEADJ@Z", t_a3(pg + 0x2A0u64, ep, 1u64), t_x0())
+            t_check(rd.returns_xmm0 && std.f64.from_bits(rd.xmm0) == 32.5f64, "stod")
+
+            let rc = t_call(mut st, mut crt, DLL_MSVCM80, "?_Cosh@@YANNN@Z", t_a0(), win32_crt.Win64XmmArgs.new(0u64, std.f64.to_bits(2.5f64), 0u64, 0u64))
+            t_check(rc.returns_xmm0 && std.f64.from_bits(rc.xmm0) == 2.5f64, "cosh(0)*2.5")
+
+            let zero_f64 = pg + 0x2C0u64
+            wr_f64(zero_f64, 0.0f64)
+            t_check(low_i16(t_rax(mut st, mut crt, DLL_MSVCM80, "?_Dtest@@YAFPEAN@Z", t_a1(zero_f64))) == 0i16, "dtest 0")
+
+            // GetDefaultAppDomain fails closed
+            let pp = pg + 0x2D0u64
+            wr_u64(pp, 99u64)
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_MSVCM80, "?__get_default_appdomain@@YAJPEAPEAUIUnknown@@@Z", t_a1(pp))) == E_NOTIMPL, "appdomain E_NOTIMPL")
+            t_check(rd_u64(pp) == 0u64, "appdomain null out")
+
+            crt.destroy()
+            st.destroy()
+        }
+        t_free_page(pg)
+        t_free_page(mp)
+    }
+}
+
+test "mfc140u lifecycle unaligned name and typed throw slab" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.GuestHeap,
+        win32_crt.CrtStdio.Buffered,
+        TestGuestDispatch,
+    } {
+        let mp = t_alloc_page()?
+        let pg = t_alloc_page()?
+        t_init_mock_page(mp)
+        provide { TestHost(mp) } {
+            let st = CrtResidualState.new()?
+            let crt = win32_crt.CrtState.default_state()?
+
+            let def_ms = t_rax(mut st, mut crt, DLL_MFC140U, "?AfxGetModuleState@@YAPEAVAFX_MODULE_STATE@@XZ", t_a0())
+            t_check(def_ms != 0u64, "default module state")
+
+            let ms = pg + 0x100u64
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "??0AFX_MODULE_STATE@@QEAA@HP6A_JPEAUHWND__@@I_K_J@ZKH@Z", t_a5(ms, 1u64, 0u64, 0x0E00u64, 0u64, pg + 0x10u64))
+            let guard = pg + 0x300u64
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "??0AFX_MAINTAIN_STATE2@@QEAA@PEAVAFX_MODULE_STATE@@@Z", t_a2(guard, ms))
+            t_check(t_rax(mut st, mut crt, DLL_MFC140U, "?AfxGetModuleState@@YAPEAVAFX_MODULE_STATE@@XZ", t_a0()) == ms, "maintain pushed")
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "??1AFX_MAINTAIN_STATE2@@QEAA@XZ", t_a1(guard))
+            t_check(t_rax(mut st, mut crt, DLL_MFC140U, "?AfxGetModuleState@@YAPEAVAFX_MODULE_STATE@@XZ", t_a0()) == def_ms, "maintain restored")
+
+            // Odd-aligned CWinApp wide name
+            let name_w = pg + 0x401u64
+            wr_utf16_ascii_z(name_w, "DemoApp")
+            let app = pg + 0x500u64
+            t_check(t_rax(mut st, mut crt, DLL_MFC140U, "??0CWinApp@@QEAA@PEB_W@Z", t_a2(app, name_w)) == app, "CWinApp ctor")
+            t_check(t_rax(mut st, mut crt, DLL_MFC140U, "?InitInstance@CWinApp@@UEAAHXZ", t_a1(app)) == 1u64, "InitInstance")
+            t_check(t_rax(mut st, mut crt, DLL_MFC140U, "?AfxWinInit@@YAHPEAUHINSTANCE__@@0PEA_WH@Z", t_a4(0x1000u64, 0u64, 0u64, 5u64)) == 1u64, "AfxWinInit")
+            t_check(t_rax(mut st, mut crt, DLL_MFC140U, "?AfxWndProc@@YA_JPEAUHWND__@@I_K_J@Z", t_a4(1u64, 0x0360u64, 0u64, 0u64)) == 1u64, "WM_QUERYAFXWNDPROC")
+            t_check(t_rax(mut st, mut crt, DLL_MFC140U, "?AfxWndProc@@YA_JPEAUHWND__@@I_K_J@Z", t_a4(1u64, 0x0010u64, 0u64, 0u64)) == 1016u64, "DefWindowProcW")
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "??1CWinApp@@UEAA@XZ", t_a1(app))
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "?AfxWinTerm@@YAXXZ", t_a0())
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "??1AFX_MODULE_STATE@@UEAA@XZ", t_a1(ms))
+
+            // Typed throw
+            let r_oom = t_call(mut st, mut crt, DLL_MFC140U, "?AfxThrowMemoryException@@YAXXZ", t_a0(), t_x0())
+            t_check(r_oom.outcome is .RaiseException(_), "AfxThrowMemoryException raises C++")
+
+            // operator new / delete
+            let mem = t_rax(mut st, mut crt, DLL_MFC140U, "??2@YAPEAX_K@Z", t_a1(64u64))
+            t_check(mem != 0u64, "operator new")
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "??3@YAXPEAX@Z", t_a1(mem))
+
+            crt.destroy()
+            st.destroy()
+        }
+        t_free_page(pg)
+        t_free_page(mp)
+    }
+}
+
+test "msvcirt exception strstream format parse and ios state" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.GuestHeap,
+        win32_crt.CrtStdio.Buffered,
+        TestGuestDispatch,
+        CrtResidualHost.Unavailable,
+    } {
+        let pg = t_alloc_page()?
+        let st = CrtResidualState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+
+        // exception ctor/what/dtor
+        wr_ascii_z(pg + 0x10u64, "oops")
+        wr_u64(pg + 0x20u64, pg + 0x10u64)
+        let exc = pg + 0x40u64
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??0exception@@QEAA@AEBQEBD@Z", t_a2(exc, pg + 0x20u64))
+        let what = t_rax(mut st, mut crt, DLL_MSVCIRT, "?what@exception@@UEBAPEBDXZ", t_a1(exc))
+        t_check(cstr_len(what, 16u64) == 4u64 && rd_u8(what) == 0x6Fu8, "exception what")
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??1exception@@UEAA@XZ", t_a1(exc))
+
+        // strstreambuf grow, freeze, negative-size clamp
+        let ssb = pg + 0x100u64
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??0strstreambuf@@QEAA@XZ", t_a1(ssb))
+        wr_ascii_z(pg + 0x200u64, "hello")
+        t_check(low_i32(t_rax(mut st, mut crt, DLL_MSVCIRT, "?sputn@streambuf@@QEAAHPEBDH@Z", t_a3(ssb, pg + 0x200u64, 5u64))) == 5i32, "sputn")
+        let buf = t_rax(mut st, mut crt, DLL_MSVCIRT, "?str@strstreambuf@@QEAAPEADXZ", t_a1(ssb))
+        t_check(buf != 0u64 && rd_u8(buf) == 0x68u8 && rd_u8(buf + 4u64) == 0x6Fu8, "strstreambuf content")
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "?freeze@strstreambuf@@QEAAXH@Z", t_a2(ssb, 0u64))
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??1strstreambuf@@UEAA@XZ", t_a1(ssb))
+
+        // strstream format & parse round-trip
+        let ss = pg + 0x300u64
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??0strstream@@QEAA@XZ", t_a2(ss, 1u64))
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??6ostream@@QEAAAEAV0@H@Z", t_a2(ss, (-123i32).to_i64().cast_unsigned()))
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "?put@ostream@@QEAAAEAV1@C@Z", t_a2(ss, 0x20u64))
+        let _ = t_call(mut st, mut crt, DLL_MSVCIRT, "??6ostream@@QEAAAEAV0@N@Z", t_a1(ss), win32_crt.Win64XmmArgs.new(0u64, std.f64.to_bits(4.5f64), 0u64, 0u64))
+        let out_i = pg + 0x500u64
+        let out_d = pg + 0x508u64
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??5istream@@QEAAAEAV0@AEAH@Z", t_a2(ss, out_i))
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??5istream@@QEAAAEAV0@AEAN@Z", t_a2(ss, out_d))
+        t_check(rd_i32(out_i) == -123i32 && rd_f64(out_d) == 4.5f64, "strstream round-trip")
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??_Diostream@@QEAAXXZ", t_a1(ss))
+
+        // ios bitalloc / xalloc / iword / lockc / unlockc
+        t_check(low_i32(t_rax(mut st, mut crt, DLL_MSVCIRT, "?bitalloc@ios@@SAJXZ", t_a0())) != 0i32, "bitalloc")
+        let xi = low_i32(t_rax(mut st, mut crt, DLL_MSVCIRT, "?xalloc@ios@@SAHXZ", t_a0()))
+        let slot = t_rax(mut st, mut crt, DLL_MSVCIRT, "?iword@ios@@QEBAAEAJH@Z", t_a2(0u64, i32_to_u64(xi)))
+        t_check(slot != 0u64, "iword slot")
+        wr_i32(slot, 777i32)
+        t_check(rd_i32(slot) == 777i32, "iword rw")
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "?lockc@ios@@KAXXZ", t_a0())
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "?unlockc@ios@@KAXXZ", t_a0())
+
+        // filebuf fails closed with default .Unavailable host
+        let fb = pg + 0x600u64
+        let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??0filebuf@@QEAA@XZ", t_a1(fb))
+        t_check(t_rax(mut st, mut crt, DLL_MSVCIRT, "?open@filebuf@@QEAAPEAV1@PEBDHH@Z", t_a4(fb, pg + 0x10u64, 1u64, 0x40u64)) == 0u64, "filebuf fail closed")
+
+        crt.destroy()
+        st.destroy()
+        t_free_page(pg)
+    }
+}
+
+priv fn t_pt(x: f32, y: f32) -> u64 {
+    std.f32.to_bits(x).to_u64() | (std.f32.to_bits(y).to_u64() << 32u64)
+}
+
+test "vccorlib140 heap tracking control block exception geometry and values" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.GuestHeap,
+        win32_crt.CrtStdio.Buffered,
+        TestGuestDispatch,
+    } {
+        let mp = t_alloc_page()?
+        let pg = t_alloc_page()?
+        t_init_mock_page(mp)
+        provide { TestHost(mp) } {
+            let st = CrtResidualState.new()?
+            let crt = win32_crt.CrtState.default_state()?
+
+            // Tracking + inline / non-inline ControlBlock
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?set@TrackingLevel@Heap@Details@Platform@@SAXW4HeapAllocationTrackingLevel@34@@Z", t_a1(2u64))
+            let obj = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?Allocate@Heap@Details@Platform@@SAPEAX_K0@Z", t_a2(0u64, 64u64))
+            let cb = rd_u64(obj)
+            t_check(cb != 0u64 && rd_u8(cb + 0x18u64) == 1u8, "inline cb")
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?get@ObjectCount@Heap@Details@Platform@@SAHXZ", t_a0())) == 1i32, "obj count 1")
+
+            let hdl = pg + 0x10u64
+            wr_u64(hdl, mp + 0x330u64)
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?EnumerateAllocatedObjects@Heap@Details@Platform@@SAXPE$AAVHeapEntryHandler@23@@Z"#, t_a1(hdl))
+            t_check(rd_u32(mp + 0x40u64) == 1u32 && rd_u64(mp + 0x48u64) == obj, "enumerate saw obj")
+
+            wr_i32(cb + 0x0Cu64, -1i32)
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?ReleaseTarget@ControlBlock@Details@Platform@@AEAAXXZ", t_a1(cb))
+            t_check(vc_cb_release(mut st, mut crt, cb) == 0u32, "cb release 0")
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?get@ObjectCount@Heap@Details@Platform@@SAHXZ", t_a0())) == 0i32, "obj count 0")
+
+            // Exception with message + runtime class name + release
+            let msg = t_mk_hstr("boom")
+            let exc = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?CreateException@Exception@Platform@@SAPE$AAV12@HPE$AAVString@2@@Z"#, t_a2(i32_to_u64(E_ACCESSDENIED), msg))
+            t_del_hstr(msg)
+            let got = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?get@Message@Exception@Platform@@QE$AAAPE$AAVString@3@XZ"#, t_a1(exc))
+            t_check(t_hstr_eq(got, "boom"), "exc msg")
+            t_del_hstr(got)
+            t_check(vc_exc_release(mut st, mut crt, exc) == 0u32, "exc released")
+
+            // __abi_translateCurrentException
+            let rec = pg + 0x40u64
+            let slot_p = pg + 0x100u64
+            let fake_exc = pg + 0x120u64
+            wr_i32(fake_exc + VC_EXC_INNER_OFF + 0x20u64, E_BOUNDS)
+            wr_u64(slot_p, fake_exc)
+            wr_u64(rec + 0x28u64, slot_p)
+            wr_u64(rec + 0x30u64, st.vc.throw_info)
+            wr_u64(win32_crt.crt_current_exception(mut crt), rec)
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?__abi_translateCurrentException@@YAJ_N@Z", t_a1(0u64))) == E_BOUNDS, "translate exc")
+
+            // Geometry: Rect (odd-aligned), GridLength, Duration union bytes, Matrix3D singular boundary
+            let r = pg + 0x201u64
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "??0Rect@Foundation@Windows@@QEAA@VPoint@12@0@Z", t_a3(r, t_pt(5.0f32, 4.0f32), t_pt(1.0f32, 2.0f32)))
+            let rr = t_call(mut st, mut crt, DLL_VCCORLIB140, "?get@Right@Rect@Foundation@Windows@@QEAAMXZ", t_a1(r), t_x0())
+            t_check(rr.returns_xmm0 && std.f32.from_bits(low_u32(rr.xmm0)) == 5.0f32, "rect right")
+            t_check(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?Contains@Rect@Foundation@Windows@@QEAA_NVPoint@23@@Z", t_a2(r, t_pt(5.0f32, 4.0f32))) == 1u64, "rect contains")
+
+            let gl = pg + 0x241u64
+            for i in 0u64..16u64 { wr_u8(gl + i, 0xA5u8) }
+            let _ = t_call(mut st, mut crt, DLL_VCCORLIB140, "??0GridLength@Xaml@UI@Windows@@QEAA@NW4GridUnitType@123@@Z", t_a3(gl, 0u64, 0u64), win32_crt.Win64XmmArgs.new(0u64, std.f64.to_bits(25.0f64), 0u64, 0u64))
+            t_check(rd_f64(gl) == 1.0f64 && rd_i32(gl + 8u64) == 0i32 && rd_u8(gl + 12u64) == 0xA5u8, "gridlength auto & pad")
+
+            let da = pg + 0x260u64
+            let db = pg + 0x270u64
+            let dout = pg + 0x281u64
+            wr_i32(da + 8u64, 0i32) // Automatic
+            wr_i64(db, 2i64)
+            wr_i32(db + 8u64, 1i32) // Ticks(2)
+            for i in 0u64..16u64 { wr_u8(dout + i, 0xABu8) }
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "??HDuration@Xaml@UI@Windows@@SA?AV0123@V0123@0@Z", t_a3(dout, da, db))
+            t_check(rd_i32(dout + 8u64) == 0i32 && rd_u8(dout) == 0xABu8 && rd_u8(dout + 12u64) == 0xABu8, "duration preserves inactive bytes")
+            t_check(t_rax(mut st, mut crt, DLL_VCCORLIB140, "??NDuration@Xaml@UI@Windows@@SA_NV0123@0@Z", t_a2(da, db)) == 0u64, "auto unordered")
+
+            let mat = pg + 0x300u64
+            wr_f64(mat + 0u64, 2.0f64)
+            wr_f64(mat + 40u64, 4.0f64)
+            wr_f64(mat + 80u64, 0.5f64)
+            wr_f64(mat + 120u64, 1.0f64)
+            t_check(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?get@HasInverse@Matrix3D@Media3D@Media@Xaml@UI@Windows@@QEAA_NXZ", t_a1(mat)) == 1u64, "has inverse")
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?Invert@Matrix3D@Media3D@Media@Xaml@UI@Windows@@QEAAXXZ", t_a1(mat))
+            t_check(rd_f64(mat) == 0.5f64 && rd_f64(mat + 40u64) == 0.25f64 && rd_f64(mat + 80u64) == 2.0f64, "matrix inverted")
+            wr_f64(mat, 0.0f64)
+            t_check(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?get@HasInverse@Matrix3D@Media3D@Media@Xaml@UI@Windows@@QEAA_NXZ", t_a1(mat)) == 0u64, "singular")
+
+            // Values: -0.0 hash, Guid ToString, CreateValue, Equals, GetType
+            let dp = pg + 0x401u64
+            let _ = t_call(mut st, mut crt, DLL_VCCORLIB140, "??0float64@default@@QEAA@N@Z", t_a1(dp), win32_crt.Win64XmmArgs.new(0u64, 1u64 << 63u64, 0u64, 0u64))
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?GetHashCode@float64@default@@QEAAHXZ", t_a1(dp))) == 0i32, "hash -0.0")
+            let nva = pg + 0x420u64
+            wr_i32(nva, -107i32)
+            let boxed = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?CreateValue@Details@Platform@@YAPE$AAVObject@2@W4TypeCode@2@PEBX@Z"#, t_a2(9u64, nva))
+            t_check(boxed != 0u64, "CreateValue i32")
+            t_check(t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?Equals@int32@default@@QEAA_NPE$AAVObject@Platform@@@Z"#, t_a2(nva, boxed)) == 1u64, "i32 equals")
+            let pty = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?GetType@Object@Platform@@QE$AAAPE$AAVType@2@XZ"#, t_a1(boxed))
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?GetTypeCode@Type@Platform@@SA?AW4TypeCode@2@PE$AAV12@@Z"#, t_a1(pty))) == 9i32, "obj_type Int32")
+            t_check(com_call_release(mut st, mut crt, pty) == 0u32, "release pty")
+            t_check(com_call_release(mut st, mut crt, boxed) == 0u32, "release boxed")
+
+            let ghs = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?ToString@Guid@Platform@@QEAAPE$AAVString@2@XZ"#, t_a1(st.vc.iid_inspectable))
+            t_check(t_hstr_eq(ghs, "{af86e2e0-b12d-4c6a-9c5a-d7aa65101e90}"), "guid tostring")
+            t_del_hstr(ghs)
+
+            crt.destroy()
+            st.destroy()
+        }
+        t_free_page(pg)
+        t_free_page(mp)
+    }
+}
+
+test "vccorlib140 projection boxing attributes eventsource and module" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.GuestHeap,
+        win32_crt.CrtStdio.Buffered,
+        TestGuestDispatch,
+    } {
+        let mp = t_alloc_page()?
+        let pg = t_alloc_page()?
+        t_init_mock_page(mp)
+        provide { TestHost(mp) } {
+            let st = CrtResidualState.new()?
+            let crt = win32_crt.CrtState.default_state()?
+
+            // TypeName round-trip ("Point", 0) -> code 20, "Windows.Foundation.Point", kind 1
+            let tn_in = pg + 0x10u64
+            let tn_out = pg + 0x30u64
+            let hp = t_mk_hstr("Point")
+            wr_u64(tn_in, hp)
+            wr_i32(tn_in + 8u64, 0i32)
+            let ty = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"??BType@Platform@@SAPE$AAV01@VTypeName@Interop@Xaml@UI@Windows@@@Z"#, t_a1(tn_in))
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?GetTypeCode@Type@Platform@@SA?AW4TypeCode@2@PE$AAV12@@Z"#, t_a1(ty))) == 20i32, "Point code")
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"??BType@Platform@@SA?AVTypeName@Interop@Xaml@UI@Windows@@PE$AAV01@@Z"#, t_a2(tn_out, ty))
+            t_check(rd_i32(tn_out + 8u64) == 1i32 && t_hstr_eq(rd_u64(tn_out), "Point"), "type_to_name Point")
+            t_del_hstr(rd_u64(tn_out))
+            t_del_hstr(hp)
+            // Close -> RO_E_CLOSED on ToString
+            t_check(vc_pt_close(mut st, ty) == S_OK, "close ty")
+            let nout = pg + 0x50u64
+            t_check(vc_pt_name(ty, nout) == RO_E_CLOSED, "closed RO_E_CLOSED")
+            t_check(com_call_release(mut st, mut crt, ty) == 0u32, "release ty")
+
+            // StringBox & ValueType vs Delegate equality/hash/display
+            let hs = t_mk_hstr("abc")
+            let ba = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?__abi_cast_String_to_Object@__abi_details@@YAPE$AAVObject@Platform@@PE$AAVString@3@@Z"#, t_a1(hs))
+            let bb = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?__abi_cast_String_to_Object@__abi_details@@YAPE$AAVObject@Platform@@PE$AAVString@3@@Z"#, t_a1(hs))
+            t_del_hstr(hs)
+            t_check(t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?Equals@Delegate@Platform@@QE$AAA_NPE$AAVObject@2@@Z"#, t_a2(ba, bb)) == 0u64, "delegate identity")
+            t_check(t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?Equals@ValueType@Platform@@QE$AAA_NPE$AAVObject@2@@Z"#, t_a2(ba, bb)) == 1u64, "value eq")
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?GetHashCode@ValueType@Platform@@QE$AAAHXZ"#, t_a1(ba))) == 294i32, "value hash 294")
+            let back = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?__abi_cast_Object_to_String@__abi_details@@YAPE$AAVString@Platform@@_NPE$AAVObject@3@@Z"#, t_a2(0u64, bb))
+            t_check(t_hstr_eq(back, "abc"), "cast back")
+            t_del_hstr(back)
+            t_check(com_call_release(mut st, mut crt, ba) == 0u32 && com_call_release(mut st, mut crt, bb) == 0u32, "release string boxes")
+
+            // MTAThreadAttribute double colon display vs dot runtime class name
+            let mk = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?Allocate@Heap@Details@Platform@@SAPEAX_K0@Z", t_a2(8u64, 24u64))
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"??0MTAThreadAttribute@Platform@@QE$AAA@XZ"#, t_a1(mk))
+            let disp = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?ToString@MTAThreadAttribute@Platform@@QE$AAAPE$AAVString@2@XZ"#, t_a1(mk))
+            t_check(t_hstr_eq(disp, "Platform::MTAThreadAttribute"), "MTA double colon")
+            t_del_hstr(disp)
+            t_check(com_call_release(mut st, mut crt, mk) == 0u32, "release mk")
+
+            // GetIBoxArrayVtable -> PropertyType 1028 (Int32Array) & mismatch
+            let aobj = pg + 0x100u64
+            wr_u64(aobj, mp + 0x2C0u64)
+            wr_u64(aobj + 8u64, t_rax(mut st, mut crt, DLL_VCCORLIB140, "?GetIBoxArrayVtable@Details@Platform@@YAPEAXPEAX@Z", t_a1(0u64)))
+            let sec = aobj + 8u64
+            let ptv = pg + 0x120u64
+            t_check(low_i32(com_call_slot(mut st, mut crt, sec, 6u64, ptv, 0u64, 0u64) ?? 1u64) == S_OK && rd_i32(ptv) == 1028i32, "IBoxArray type 1028")
+            let cntv = pg + 0x128u64
+            let datav = pg + 0x130u64
+            t_check(low_i32(com_call_slot(mut st, mut crt, sec, 27u64, cntv, datav, 0u64) ?? 0u64) == TYPE_E_TYPEMISMATCH, "IBoxArray mismatch")
+
+            // EventSource add / iterate / remove
+            let del = pg + 0x200u64
+            wr_u64(del, mp + 0x140u64)
+            wr_u32(del + 8u64, 1u32)
+            let src = pg + 0x220u64
+            let lock = pg + 0x230u64
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?EventSourceInitialize@Details@Platform@@YAXPEAPEAX@Z", t_a1(src))
+            let tok = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?EventSourceAdd@Details@Platform@@YA?AVEventRegistrationToken@Foundation@Windows@@PEAPEAXPEAUEventLock@12@PE$AAVDelegate@2@@Z"#, t_a3(src, lock, del))
+            t_check(tok != 0u64 && rd_u64(src) != 0u64, "event added")
+            let snap = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?EventSourceGetTargetArray@Details@Platform@@YAPEAXPEAXPEAUEventLock@12@@Z", t_a2(rd_u64(src), lock))
+            t_check(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?EventSourceGetTargetArraySize@Details@Platform@@YAIPEAX@Z", t_a1(snap)) == 1u64, "event size 1")
+            let _ = com_call_release(mut st, mut crt, snap)
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?EventSourceRemove@Details@Platform@@YAXPEAPEAXPEAUEventLock@12@VEventRegistrationToken@Foundation@Windows@@@Z", t_a3(src, lock, tok))
+            t_check(rd_u64(src) == 0u64, "event removed")
+
+            // Context fail-closed on invalid callback
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?ReleaseInContextImpl@Details@Platform@@YAJPEAUIUnknown@@0@Z", t_a2(0u64, 0u64))) == E_INVALIDARG, "ctx null")
+            t_check(vc_ctx_run_cb(mut st, mut crt, 0u64) == E_INVALIDARG, "ctx run forged")
+
+            // WRL module: GetActivationFactory, TerminateModule, RegisterFactories, RunApplicationServer
+            let cache = pg + 0x300u64
+            let entry = pg + 0x320u64
+            wr_u64(entry + 0u64, T_MOCK_MOD_CREATE)
+            wr_u64(entry + 8u64, T_MOCK_MOD_NAME)
+            wr_u64(entry + 24u64, cache)
+            let tmap = pg + 0x360u64
+            wr_u64(tmap, mp + 0x360u64)
+            wr_u64(tmap + 40u64, entry)
+            let fout = pg + 0x400u64
+            let htest = t_mk_hstr("Test")
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?GetActivationFactory@Details@Platform@@YAJPEAVModuleBase@1WRL@Microsoft@@PEAUHSTRING__@@PEAPEAUIActivationFactory@@@Z", t_a3(tmap, htest, fout))) == S_OK, "mod factory")
+            t_del_hstr(htest)
+            wr_u64(cache, rd_u64(fout) ^ 0x5A5Au64)
+            t_check(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?TerminateModule@Details@Platform@@YA_NPEAVModuleBase@1WRL@Microsoft@@@Z", t_a1(tmap)) == 1u64 && rd_u64(cache) == 0u64, "mod terminate")
+
+            let mod_slot = pg + 0x420u64
+            let abi_slot = pg + 0x428u64
+            wr_u64(mod_slot, tmap)
+            wr_u64(abi_slot, std.u64.MAX)
+            let lease = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?RegisterFactories@Details@Platform@@YAPE$AAVObject@2@PEAPEAVModuleBase@1WRL@Microsoft@@PEAPEAU__abi_Module@@P6AXXZ@Z"#, t_a3(mod_slot, abi_slot, 0u64))
+            t_check(lease != 0u64 && rd_u64(mod_slot) != tmap && rd_u64(mp + 0x08u64) != 0u64, "register factories")
+            t_check(com_call_release(mut st, mut crt, lease) == 0u32 && rd_u64(mod_slot) == tmap && rd_u64(mp + 0x08u64) == 0u64, "revoke factories")
+
+            let r_app = t_call(mut st, mut crt, DLL_VCCORLIB140, "?RunApplicationServer@Details@Platform@@YAXPEAPEAVModuleBase@1WRL@Microsoft@@PEAPEAU__abi_Module@@PEB_W@Z", t_a3(0u64, 0u64, 0u64), t_x0())
+            t_check(r_app.outcome is .RaiseException(_), "RunApplicationServer raises")
+
+            crt.destroy()
+            st.destroy()
+        }
+        t_free_page(pg)
+        t_free_page(mp)
+    }
+}
+
+test "zero overlap with win32 crt and residual edge cases" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        win32_crt.CrtAllocator.GuestHeap,
+        win32_crt.CrtStdio.Buffered,
+        TestGuestDispatch,
+    } {
+        let mp = t_alloc_page()?
+        let pg = t_alloc_page()?
+        t_init_mock_page(mp)
+        let st = CrtResidualState.new()?
+        let crt = win32_crt.CrtState.default_state()?
+
+        // Register win32_crt first; all 976 + 54 = 1030 entries from slot 0x70 must still be added (0 overlap).
+        let reg = win32_abi_core.DllRegistry.new()
+        let _ = win32_crt.register_exports_table(mut reg, 0xFFFF_4000_0100_0000u64, 16u64)
+        let added = register_all_exports(mut reg, st)
+        t_check(added == 1030u64, "zero overlap expected 1030 got $added")
+        // Verify msvcm80 forwards into win32_crt (ucrtbase/_beginthread, vcruntime140/_set_purecall_handler).
+        t_check((try reg.resolve_name(DLL_MSVCM80, "?_beginthread@@YA_KP6MXPEAX@ZI0@Z")).is_ok(), "fwd _beginthread")
+        t_check((try reg.resolve_name(DLL_MSVCM90, "?_set_purecall_handler@@YAP6MXXZP6MXXZ@Z")).is_ok(), "fwd _set_purecall_handler")
+
+        // dispatch_va / dispatch_by_name fail-closed without external host
+        let r_loc = dispatch_by_name(mut st, DLL_UCRTBASE, "__acrt_get_qualified_locale", t_a3(0u64, 0u64, 0u64))
+        t_check(r_loc.is_some(), "dispatch_by_name ok")
+        let fb = pg + 0x10u64
+        let _ = dispatch_by_name(mut st, DLL_MSVCIRT, "??0filebuf@@QEAA@XZ", t_a1(fb))
+        let .Some(r_open) = dispatch_by_name(mut st, DLL_MSVCIRT, "?open@filebuf@@QEAAPEAV1@PEBDHH@Z", t_a4(fb, pg + 0x04u64, 1u64, 0u64)) else {
+            assert false
+            return
+        }
+        t_check(r_open.outcome.to_rax() == .Some(0u64), "dispatch_va fail closed")
+
+        provide { TestHost(mp) } {
+            // mfc140u CDynLinkLibrary + CException::Delete + odd-aligned GetErrorMessage
+            let ext = pg + 0x200u64
+            let dll = pg + 0x240u64
+            t_check(t_rax(mut st, mut crt, DLL_MFC140U, "?AfxInitExtensionModule@@YAHAEAUAFX_EXTENSION_MODULE@@PEAUHINSTANCE__@@@Z", t_a2(ext, 0x2000u64)) == 1u64, "init ext")
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "??0CDynLinkLibrary@@QEAA@AEAUAFX_EXTENSION_MODULE@@H@Z", t_a3(dll, ext, 0u64))
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "?AfxTermExtensionModule@@YAXAEAUAFX_EXTENSION_MODULE@@H@Z", t_a2(ext, 1u64))
+            let msg_buf = pg + 0x2C1u64
+            let help_va = pg + 0x2E0u64
+            wr_u32(help_va, 99u32)
+            let ok_msg = mfc_exc_get_error_message(st.mfc.memory_exc, msg_buf, 32u32, help_va)
+            t_check(ok_msg == 1i32 && rd_u32(help_va) == 0u32 && rd_u16(msg_buf) != 0u16, "mfc GetErrorMessage")
+            let mem_exc = st.mfc.memory_exc
+            let _ = t_rax(mut st, mut crt, DLL_MFC140U, "?Delete@CException@@QEAAXXZ", t_a1(mem_exc))
+
+            // msvcirt istrstream getline + negative-size strstreambuf seek
+            wr_ascii_z(pg + 0x300u64, "line1\nline2")
+            let iss = pg + 0x320u64
+            let line_out = pg + 0x480u64
+            let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??0istrstream@@QEAA@PEAD@Z", t_a3(iss, pg + 0x300u64, 1u64))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "?getline@istream@@QEAAAEAV1@PEADHD@Z", t_a4(iss, line_out, 32u64, 10u64))
+            t_check(cstr_len(line_out, 32u64) == 5u64 && rd_u8(line_out + 4u64) == 0x31u8, "istrstream getline")
+            let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??_Distream@@QEAAXXZ", t_a1(iss))
+
+            let ssb = pg + 0x500u64
+            let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??0strstreambuf@@QEAA@PEADH0@Z", t_a4(ssb, pg + 0x300u64, (-1i32).to_i64().cast_unsigned(), 0u64))
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_MSVCIRT, "?seekoff@strstreambuf@@UEAAJJW4seek_dir@ios@@H@Z", t_a4(ssb, 3u64, 0u64, 1u64))) == 3i32, "ssb neg-size seek")
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_MSVCIRT, "?seekoff@strstreambuf@@UEAAJJW4seek_dir@ios@@H@Z", t_a4(ssb, (-1i32).to_i64().cast_unsigned(), 0u64, 1u64))) == -1i32, "ssb oob seek")
+            let _ = t_rax(mut st, mut crt, DLL_MSVCIRT, "??1strstreambuf@@UEAA@XZ", t_a1(ssb))
+
+            // msvcm _Mtx*, _Lockit, _Mutex, signal, _Stodx, _Stofx, _Sinh, _FDtest
+            let cs = pg + 0x600u64
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Mtxinit@@YAXPEAU_RTL_CRITICAL_SECTION@@@Z", t_a1(cs))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Mtxlock@@YAXPEAU_RTL_CRITICAL_SECTION@@@Z", t_a1(cs))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Mtxunlock@@YAXPEAU_RTL_CRITICAL_SECTION@@@Z", t_a1(cs))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Mtxdst@@YAXPEAU_RTL_CRITICAL_SECTION@@@Z", t_a1(cs))
+            let lki = pg + 0x640u64
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Lockit_ctor@_Lockit@std@@CAXPEAV12@H@Z", t_a2(lki, 1u64))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Lockit_dtor@_Lockit@std@@CAXPEAV12@@Z", t_a1(lki))
+            let mtx = pg + 0x650u64
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Mutex_ctor@_Mutex@std@@CAXPEAV12@@Z", t_a1(mtx))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Mutex_Lock@_Mutex@std@@CAXPEAV12@@Z", t_a1(mtx))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Mutex_Unlock@_Mutex@std@@CAXPEAV12@@Z", t_a1(mtx))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?_Mutex_dtor@_Mutex@std@@CAXPEAV12@@Z", t_a1(mtx))
+            let _ = t_rax(mut st, mut crt, DLL_MSVCM80, "?signal@@YAP6MXH@ZHH@Z", t_a2(2u64, 1u64))
+            wr_ascii_z(pg + 0x680u64, "1.5")
+            let ep = pg + 0x690u64
+            let perr = pg + 0x698u64
+            let rfx = t_call(mut st, mut crt, DLL_MSVCM80, "?_Stof@@YAMPEBDPEAPEADJPEAH@Z", t_a4(pg + 0x680u64, ep, 0u64, perr), t_x0())
+            t_check(rfx.returns_xmm0 && std.f32.from_bits(low_u32(rfx.xmm0)) == 1.5f32 && rd_i32(perr) == 0i32, "msvcm 4-arg _Stof")
+            let rsh = t_call(mut st, mut crt, DLL_MSVCM80, "?_Sinh@@YANNN@Z", t_a0(), win32_crt.Win64XmmArgs.new(0u64, std.f64.to_bits(3.0f64), 0u64, 0u64))
+            t_check(rsh.returns_xmm0 && std.f64.from_bits(rsh.xmm0) == 0.0f64, "sinh(0)")
+            let f32_va = pg + 0x6A0u64
+            wr_f32(f32_va, 2.0f32)
+            t_check(low_i16(t_rax(mut st, mut crt, DLL_MSVCM80, "?_FDtest@@YAFPEAM@Z", t_a1(f32_va))) == -1i16, "fdtest finite")
+
+            // vccorlib140 non-inline CB (>128), AlignedAllocate*, GetIidsFn, IntPtr, Console, GetCmdArguments
+            let big = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?Allocate@Heap@Details@Platform@@SAPEAX_K0@Z", t_a2(0u64, 256u64))
+            let bcb = rd_u64(big)
+            t_check(rd_u8(bcb + 0x18u64) == 0u8, "non-inline cb")
+            wr_i32(bcb + 0x0Cu64, -1i32)
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?ReleaseTarget@ControlBlock@Details@Platform@@AEAAXXZ", t_a1(bcb))
+            t_check(rd_u64(bcb + 0x10u64) == 0u64 && vc_cb_release(mut st, mut crt, bcb) == 0u32, "non-inline freed")
+
+            let al = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?AlignedAllocate@Heap@Details@Platform@@SAPEAX_K0@Z", t_a2(32u64, 64u64))
+            t_check((al & 63u64) == 0u64 && al != 0u64, "aligned 64")
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?AlignedFree@Heap@Details@Platform@@SAXPEAX@Z", t_a1(al))
+            let ale = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?AlignedAllocateException@Heap@Details@Platform@@SAPEAX_K0@Z", t_a2(32u64, 64u64))
+            t_check((ale & 63u64) == 0u64 && ale != 0u64, "aligned exc 64")
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?AlignedFreeException@Heap@Details@Platform@@SAXPEAX@Z", t_a1(ale))
+
+            let copied = pg + 0x700u64
+            let dest = pg + 0x708u64
+            let str_iids = st.vc.str_iids_va
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?GetIidsFn@@YAJHPEAKPEBU__s_GUID@@PEAPEAVGuid@Platform@@@Z", t_a4(2u64, copied, str_iids, dest))) == S_OK, "GetIidsFn")
+            t_check(rd_u32(copied) == 2u32 && rd_guid(rd_u64(dest)) == .Some(guid_string_ref()), "GetIidsFn data")
+            let _ = win32_crt.CrtAllocator.free(rd_u64(dest))
+
+            let ip = pg + 0x720u64
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "??0IntPtr@Platform@@QEAA@H@Z", t_a2(ip, (-7i32).to_i64().cast_unsigned()))
+            t_check(low_i32(t_rax(mut st, mut crt, DLL_VCCORLIB140, "?ToInt32@IntPtr@Platform@@QEAAHXZ", t_a1(ip))) == -7i32, "IntPtr")
+
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?WriteLine@Console@Details@Platform@@SAXXZ", t_a0())
+            let hs = t_mk_hstr("hi")
+            let _ = t_rax(mut st, mut crt, DLL_VCCORLIB140, r#"?WriteLine@Console@Details@Platform@@SAXPE$AAVString@3@@Z"#, t_a1(hs))
+            t_del_hstr(hs)
+            t_check(rd_u32(mp + 0x28u64) == 2u32, "Console WriteLine x2")
+
+            let argc_out = pg + 0x740u64
+            let wargv = t_rax(mut st, mut crt, DLL_VCCORLIB140, "?GetCmdArguments@Details@Platform@@YAPEAPEA_WPEAH@Z", t_a1(argc_out))
+            t_check(rd_i32(argc_out) >= 1i32 && wargv != 0u64, "GetCmdArguments")
+        }
+
+        crt.destroy()
+        st.destroy()
+        t_free_page(pg)
+        t_free_page(mp)
+    }
+}

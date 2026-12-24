@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/vcruntime140.rs,
+// crates/win32-rt/src/ucrt/locale.rs, and Wine 12.0-rc2
+// dlls/vcruntime140/{vcruntime140.spec,misc.c} and dlls/msvcrt/{except.c,locale.c}.
+// Copyright 2000-2001 Jon Griffiths, 1999, 2002-2005 Alexandre Julliard,
+// 2004 Dimitrie O. Paun, 2004 Eric Pouech, 2005 Juan Lang,
+// 2015 Martin Storsjo, 2020 Piotr Caban, 2026 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Local wrappers for `vcruntime140.dll` (the 4 missing exports not forwarded
+/// directly to `ucrtbase.dll` or `kernel32.dll`) plus
+/// `ucrtbase.dll!__acrt_get_qualified_locale`.
+namespace win32_crt_residual_ext
+
+/// `vcruntime140!__C_specific_handler_noexcept(exc, frame, ctx, disp)`.
+///
+/// Runs the ordinary Win64 C scope-table dispatcher; terminates only if an
+/// escaping C++ exception (`0xE06D_7363`) is still in the search phase and
+/// returns `EXCEPTION_CONTINUE_SEARCH` (`1`).
+priv fn vcrt_c_specific_handler_noexcept(
+    mut crt: win32_crt.CrtState,
+    exc_rec_va: u64,
+    frame: u64,
+    ctx_va: u64,
+    disp_ctx_va: u64,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    let outcome = win32_crt.crt_c_specific_handler(crt, exc_rec_va, frame, ctx_va, disp_ctx_va)
+    if exc_rec_va != 0u64 {
+        if outcome is .Return(disp) && disp == win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP {
+            let code = rd_u32(exc_rec_va)
+            let flags = rd_u32(exc_rec_va + 4u64)
+            if code == win32_abi_core.CXX_EXCEPTION && (flags & win32_abi_core.EXCEPTION_UNWIND_MASK) == 0u32 {
+                let exc_slot = win32_crt.crt_current_exception(mut crt)
+                if exc_slot != 0u64 { wr_u64(exc_slot, exc_rec_va) }
+                let ctx_slot = win32_crt.crt_current_exception_context(mut crt)
+                if ctx_slot != 0u64 { wr_u64(ctx_slot, ctx_va) }
+                return win32_crt.crt_terminate(mut crt)
+            }
+        }
+    }
+    outcome
+}
+
+/// `vcruntime140!__vcrt_InitializeCriticalSectionEx(cs, spin_count, flags)`.
+priv fn vcrt_init_critical_section_ex(
+    cs_va: u64,
+    spin_count: u32,
+    _flags: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if cs_va == 0u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return 0i32
+    }
+    if (try win32_rt_base.CritSec.init(cs_va, spin_count)).is_ok() {
+        1i32
+    } else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        0i32
+    }
+}
+
+/// `vcruntime140!__telemetry_main_invoke_trigger(instance)` — void trace hook.
+priv fn vcrt_telemetry_nop(_instance: u64) {}
+
+/// `ucrtbase!__acrt_get_qualified_locale(lpInStr, lpCodePage, lpOutStr)`.
+///
+/// Mirrors `crates/win32-rt/src/ucrt/locale.rs:1262` honestly: returns `0`
+/// (`FALSE`) rather than fabricating an unverified locale qualification.
+priv fn ucrt_acrt_get_qualified_locale(_in_str: u64, _cp: u64, _out_str: u64) -> i32 {
+    0i32
+}

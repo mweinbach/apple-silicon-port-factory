@@ -1,0 +1,802 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from clean-room crates/win32-rt/src/misc/mfc140u.rs.
+// Microsoft Foundation Classes 14.x (Unicode, x64) runtime: per-thread and
+// per-module state, CWinApp lifecycle, AFX_EXTENSION_MODULE / CDynLinkLibrary
+// registration, temp-map refcounting, AfxWndProc, heap helpers, and typed MSVC
+// x64 RTTI throw metadata for CMemoryException and CInvalidArgException.
+
+namespace win32_crt_residual_ext
+
+priv const WM_QUERYAFXWNDPROC: u32 = 0x0360u32
+priv const AFX_DEFAULT_AUTOSAVE_INTERVAL_MS: i32 = 300_000i32
+
+// AFX_MODULE_STATE (0x108 bytes on x64)
+priv const AMS_SIZE: u64 = 0x108u64
+priv const AMS_VTABLE: u64 = 0x00u64
+priv const AMS_CURRENT_WIN_APP: u64 = 0x08u64
+priv const AMS_CURRENT_INSTANCE: u64 = 0x10u64
+priv const AMS_CURRENT_RESOURCE: u64 = 0x18u64
+priv const AMS_IS_DLL: u64 = 0x28u64
+priv const AMS_IS_SYSTEM: u64 = 0x29u64
+priv const AMS_REGISTERED_CLASSES: u64 = 0x2Cu64
+priv const AMS_CLASS_INIT: u64 = 0x30u64
+priv const AMS_CLASS_LIST_HEAD: u64 = 0x38u64
+priv const AMS_CLASS_LIST_NEXT_OFF: u64 = 0x40u64
+priv const AMS_FACTORY_INIT: u64 = 0x48u64
+priv const AMS_FACTORY_LIST_HEAD: u64 = 0x50u64
+priv const AMS_FACTORY_LIST_NEXT_OFF: u64 = 0x58u64
+priv const AMS_USER_CTRL: u64 = 0x64u64
+priv const AMS_UNREGISTER_LIST_STR: u64 = 0x68u64
+priv const AMS_AFX_WND_PROC: u64 = 0x70u64
+priv const AMS_VERSION: u64 = 0x78u64
+priv const AMS_LIBRARY_LIST_HEAD: u64 = 0x88u64
+priv const AMS_LIBRARY_LIST_NEXT_OFF: u64 = 0x90u64
+priv const AMS_ACT_CTX: u64 = 0x98u64
+priv const AMS_FRAME_LIST_HEAD: u64 = 0xA8u64
+priv const AMS_FRAME_LIST_NEXT_OFF: u64 = 0xB0u64
+priv const AMS_SLOT_INDEX: u64 = 0xC0u64
+priv const AMS_TYPELIB_CACHE: u64 = 0xC8u64
+priv const AMS_TYPELIB_CACHE_MAP: u64 = 0xE0u64
+priv const AMS_FLAGS_E8: u64 = 0xE8u64
+priv const AMS_OCC_MANAGER: u64 = 0xF0u64
+priv const AMS_THREAD_LOCAL_PAD: u64 = 0xFCu64
+priv const AMS_THREAD_LOCAL_EXTRA: u64 = 0x100u64
+
+// _AFX_THREAD_STATE (0x28 bytes)
+priv const ATS_SIZE: u64 = 0x28u64
+priv const ATS_VTABLE: u64 = 0x00u64
+priv const ATS_MODULE_STATE: u64 = 0x08u64
+priv const ATS_CURRENT_WIN_THREAD: u64 = 0x18u64
+priv const ATS_TEMP_MAP_LOCK: u64 = 0x20u64
+
+// AFX_MAINTAIN_STATE2 (0x10 bytes)
+priv const MAINTAIN_PREV: u64 = 0x00u64
+priv const MAINTAIN_THREAD: u64 = 0x08u64
+
+// AFX_EXTENSION_MODULE (0x28 bytes)
+priv const EXT_INITIALIZED: u64 = 0x00u64
+priv const EXT_MODULE: u64 = 0x08u64
+priv const EXT_RESOURCE: u64 = 0x10u64
+priv const EXT_FIRST_CLASS: u64 = 0x18u64
+priv const EXT_FIRST_FACTORY: u64 = 0x20u64
+
+// CDynLinkLibrary (0x80 bytes)
+priv const DLL_VTABLE: u64 = 0x00u64
+priv const DLL_DW_REF: u64 = 0x08u64
+priv const DLL_MODULE_STATE: u64 = 0x38u64
+priv const DLL_MODULE: u64 = 0x40u64
+priv const DLL_RESOURCE: u64 = 0x48u64
+priv const DLL_CLASS_HEAD: u64 = 0x50u64
+priv const DLL_CLASS_NEXT_OFF: u64 = 0x58u64
+priv const DLL_FACTORY_HEAD: u64 = 0x60u64
+priv const DLL_FACTORY_NEXT_OFF: u64 = 0x68u64
+priv const DLL_IS_SYSTEM: u64 = 0x70u64
+priv const DLL_NEXT: u64 = 0x78u64
+
+// CWinApp (0x178 bytes)
+priv const APP_VTABLE: u64 = 0x00u64
+priv const APP_DW_REF: u64 = 0x08u64
+priv const APP_MODULE_STATE: u64 = 0x38u64
+priv const APP_MAIN_WND: u64 = 0x40u64
+priv const APP_ACTIVE_WND: u64 = 0x48u64
+priv const APP_AUTO_DELETE: u64 = 0x50u64
+priv const APP_THREAD_HANDLE: u64 = 0x58u64
+priv const APP_THREAD_ID: u64 = 0x60u64
+priv const APP_INSTANCE: u64 = 0x88u64
+priv const APP_CMD_LINE: u64 = 0x90u64
+priv const APP_CMD_SHOW: u64 = 0x98u64
+priv const APP_APP_NAME: u64 = 0xA0u64
+priv const APP_REGISTRY_KEY: u64 = 0xA8u64
+priv const APP_DOC_MANAGER: u64 = 0xB0u64
+priv const APP_PROFILE_NAME: u64 = 0xB8u64
+priv const APP_HELP_MODE: u64 = 0xC0u64
+priv const APP_EXE_NAME: u64 = 0xC8u64
+priv const APP_HELP_FILE_PATH: u64 = 0xD0u64
+priv const APP_RECENT_FILES: u64 = 0xD8u64
+priv const APP_LANG_RES_DLL: u64 = 0x100u64
+priv const APP_NUM_PREVIEW_PAGES: u64 = 0x138u64
+priv const APP_RESTART_FLAGS: u64 = 0x14Cu64
+priv const APP_AUTOSAVE_INTERVAL: u64 = 0x150u64
+priv const APP_TASKBAR_ENABLED: u64 = 0x154u64
+priv const APP_IS_WIN7_PLUS: u64 = 0x158u64
+priv const APP_REG_RESTART_MGR: u64 = 0x160u64
+
+// MfcSimpleException (0x120 bytes)
+priv const MEXC_SIZE: u64 = 0x120u64
+priv const MEXC_VTABLE: u64 = 0x00u64
+priv const MEXC_AUTO_DELETE: u64 = 0x08u64
+priv const MEXC_INITIALIZED: u64 = 0x14u64
+priv const MEXC_LOADED: u64 = 0x18u64
+priv const MEXC_MESSAGE: u64 = 0x1Cu64
+
+// MfcThrowSlab contiguous offsets
+priv const MTS_TD_SIZE: u64 = 56u64 // 16 + 40
+priv const MTS_CT_SIZE: u64 = 28u64
+priv const MTS_CTA_SIZE: u64 = 24u64 // 4 + 5*4
+priv const MTS_TI_SIZE: u64 = 16u64
+priv const MTS_TD_BASE: u64 = 0x000u64 // 6 * 56 = 336 (0x150)
+priv const MTS_CT_BASE: u64 = 0x150u64 // 6 * 28 = 168 (0xA8) -> 0x1F8
+priv const MTS_CTA_MEM: u64 = 0x1F8u64 // +24 -> 0x210
+priv const MTS_CTA_INV: u64 = 0x210u64 // +24 -> 0x228
+priv const MTS_TI_MEM: u64 = 0x228u64 // +16 -> 0x238
+priv const MTS_TI_INV: u64 = 0x238u64 // +16 -> 0x248
+priv const MTS_EXC_MEM: u64 = 0x248u64 // +0x120 -> 0x368
+priv const MTS_EXC_INV: u64 = 0x368u64 // +0x120 -> 0x488
+priv const MTS_TOTAL_SIZE: u64 = 0x488u64
+
+priv fn write_mfc_td(base: u64, off: u64, name: str) needs { port_guest_mem.GuestMemSys } {
+    let va = base + off
+    wr_u64(va, 0u64)
+    wr_u64(va + 8u64, 0u64)
+    let n = if name.len() < 39u64 { name.len() } else { 39u64 }
+    for i in 0u64..n {
+        wr_u8(va + 16u64 + i, name.byte(i))
+    }
+    wr_u8(va + 16u64 + n, 0u8)
+}
+
+priv fn write_mfc_ct(base: u64, off: u64, td_off: u64) needs { port_guest_mem.GuestMemSys } {
+    let va = base + off
+    wr_u32(va, 0x01u32) // CT_IsSimpleType
+    wr_i32(va + 4u64, td_off.to_u32().cast_signed())
+    wr_i32(va + 8u64, 0i32)
+    wr_i32(va + 12u64, -1i32)
+    wr_i32(va + 16u64, 0i32)
+    wr_i32(va + 20u64, 8i32)
+    wr_i32(va + 24u64, 0i32)
+}
+
+priv fn write_mfc_simple_exc(va: u64, vt: u64, msg: str) needs { port_guest_mem.GuestMemSys } {
+    guest_zero(va, MEXC_SIZE)
+    wr_u64(va + MEXC_VTABLE, vt)
+    wr_i32(va + MEXC_AUTO_DELETE, 0i32) // preallocated singleton
+    wr_i32(va + MEXC_INITIALIZED, 1i32)
+    wr_i32(va + MEXC_LOADED, 1i32)
+    let n = if msg.len() < 127u64 { msg.len() } else { 127u64 }
+    for i in 0u64..n {
+        wr_u16(va + MEXC_MESSAGE + i * 2u64, msg.byte(i).to_u16())
+    }
+    wr_u16(va + MEXC_MESSAGE + n * 2u64, 0u16)
+}
+
+priv fn init_mfc_slab(mut st: CrtResidualState) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(vt_atl) = arena_alloc(mut st, 32u64, 8u64) else { return false }
+    wr_u64(vt_atl, thunk_va(st, TH_MFC_NOOP))
+    wr_u64(vt_atl + 8u64, thunk_va(st, TH_MFC_ATL_STR_FREE))
+    wr_u64(vt_atl + 16u64, thunk_va(st, TH_MFC_NOOP))
+    wr_u64(vt_atl + 24u64, thunk_va(st, TH_MFC_NOOP))
+
+    let .Some(atl_mgr) = arena_alloc(mut st, 8u64, 8u64) else { return false }
+    wr_u64(atl_mgr, vt_atl)
+
+    let .Some(empty_str) = arena_alloc(mut st, 32u64, 8u64) else { return false }
+    wr_u64(empty_str, atl_mgr)
+    wr_i32(empty_str + 8u64, 0i32)
+    wr_i32(empty_str + 12u64, 0i32)
+    wr_i32(empty_str + 16u64, -1i32) // locked/nil sentinel
+    wr_u16(empty_str + 24u64, 0u16)
+
+    let .Some(vt_ms) = arena_alloc(mut st, 16u64, 8u64) else { return false }
+    wr_u64(vt_ms, thunk_va(st, TH_MFC_MOD_STATE_DTOR))
+    wr_u64(vt_ms + 8u64, thunk_va(st, TH_MFC_NOOP))
+
+    let .Some(vt_dll) = arena_alloc(mut st, 16u64, 8u64) else { return false }
+    wr_u64(vt_dll, thunk_va(st, TH_MFC_NOOP))
+    wr_u64(vt_dll + 8u64, thunk_va(st, TH_MFC_DYN_LIB_DTOR))
+
+    let .Some(vt_app) = arena_alloc(mut st, 16u64, 8u64) else { return false }
+    wr_u64(vt_app, thunk_va(st, TH_MFC_NOOP))
+    wr_u64(vt_app + 8u64, thunk_va(st, TH_MFC_WIN_APP_DTOR))
+
+    let .Some(vt_exc) = arena_alloc(mut st, 64u64, 8u64) else { return false }
+    wr_u64(vt_exc, thunk_va(st, TH_MFC_EXC_GET_RTC))
+    wr_u64(vt_exc + 8u64, thunk_va(st, TH_MFC_EXC_SCALAR_DTOR))
+    wr_u64(vt_exc + 16u64, thunk_va(st, TH_MFC_EXC_NOOP))
+    wr_u64(vt_exc + 24u64, thunk_va(st, TH_MFC_EXC_NOOP))
+    wr_u64(vt_exc + 32u64, thunk_va(st, TH_MFC_EXC_NOOP))
+    wr_u64(vt_exc + 40u64, thunk_va(st, TH_MFC_EXC_GET_ERR_MSG))
+    wr_u64(vt_exc + 48u64, thunk_va(st, TH_MFC_EXC_REPORT_ERR))
+    wr_u64(vt_exc + 56u64, 0u64)
+
+    let .Some(entries) = arena_alloc(mut st, 0x30u64, 8u64) else { return false }
+    let .Some(msg_map) = arena_alloc(mut st, 0x10u64, 8u64) else { return false }
+    wr_u64(msg_map, 0u64)
+    wr_u64(msg_map + 8u64, entries)
+
+    let .Some(def_ms) = arena_alloc(mut st, AMS_SIZE, 8u64) else { return false }
+    let .Some(tslab) = arena_alloc(mut st, MTS_TOTAL_SIZE, 8u64) else { return false }
+    let .Some(ring) = arena_alloc(mut st, THROW_RING_LEN * 8u64, 8u64) else { return false }
+
+    write_mfc_td(tslab, MTS_TD_BASE + 0u64 * MTS_TD_SIZE, ".PEAVCMemoryException@@")
+    write_mfc_td(tslab, MTS_TD_BASE + 1u64 * MTS_TD_SIZE, ".PEAVCInvalidArgException@@")
+    write_mfc_td(tslab, MTS_TD_BASE + 2u64 * MTS_TD_SIZE, ".PEAVCSimpleException@@")
+    write_mfc_td(tslab, MTS_TD_BASE + 3u64 * MTS_TD_SIZE, ".PEAVCException@@")
+    write_mfc_td(tslab, MTS_TD_BASE + 4u64 * MTS_TD_SIZE, ".PEAVCObject@@")
+    write_mfc_td(tslab, MTS_TD_BASE + 5u64 * MTS_TD_SIZE, ".PEAX")
+
+    for i in 0u64..6u64 {
+        write_mfc_ct(tslab, MTS_CT_BASE + i * MTS_CT_SIZE, MTS_TD_BASE + i * MTS_TD_SIZE)
+    }
+
+    let ct_mem = (MTS_CT_BASE + 0u64 * MTS_CT_SIZE).to_u32().cast_signed()
+    let ct_inv = (MTS_CT_BASE + 1u64 * MTS_CT_SIZE).to_u32().cast_signed()
+    let ct_smp = (MTS_CT_BASE + 2u64 * MTS_CT_SIZE).to_u32().cast_signed()
+    let ct_exc = (MTS_CT_BASE + 3u64 * MTS_CT_SIZE).to_u32().cast_signed()
+    let ct_obj = (MTS_CT_BASE + 4u64 * MTS_CT_SIZE).to_u32().cast_signed()
+    let ct_vp = (MTS_CT_BASE + 5u64 * MTS_CT_SIZE).to_u32().cast_signed()
+
+    wr_i32(tslab + MTS_CTA_MEM, 5i32)
+    wr_i32(tslab + MTS_CTA_MEM + 4u64, ct_mem)
+    wr_i32(tslab + MTS_CTA_MEM + 8u64, ct_smp)
+    wr_i32(tslab + MTS_CTA_MEM + 12u64, ct_exc)
+    wr_i32(tslab + MTS_CTA_MEM + 16u64, ct_obj)
+    wr_i32(tslab + MTS_CTA_MEM + 20u64, ct_vp)
+
+    wr_i32(tslab + MTS_CTA_INV, 5i32)
+    wr_i32(tslab + MTS_CTA_INV + 4u64, ct_inv)
+    wr_i32(tslab + MTS_CTA_INV + 8u64, ct_smp)
+    wr_i32(tslab + MTS_CTA_INV + 12u64, ct_exc)
+    wr_i32(tslab + MTS_CTA_INV + 16u64, ct_obj)
+    wr_i32(tslab + MTS_CTA_INV + 20u64, ct_vp)
+
+    wr_u32(tslab + MTS_TI_MEM, 0u32)
+    wr_i32(tslab + MTS_TI_MEM + 12u64, MTS_CTA_MEM.to_u32().cast_signed())
+    wr_u32(tslab + MTS_TI_INV, 0u32)
+    wr_i32(tslab + MTS_TI_INV + 12u64, MTS_CTA_INV.to_u32().cast_signed())
+
+    write_mfc_simple_exc(tslab + MTS_EXC_MEM, vt_exc, "Out of memory.")
+    write_mfc_simple_exc(tslab + MTS_EXC_INV, vt_exc, "Invalid argument.")
+
+    st.mfc = MfcSlab {
+        vt_atl_str_mgr: vt_atl
+        atl_str_mgr: atl_mgr
+        empty_cstring_data: empty_str
+        empty_cstring_nul: empty_str + 24u64
+        vt_module_state: vt_ms
+        vt_dyn_link_lib: vt_dll
+        vt_win_app: vt_app
+        vt_exception: vt_exc
+        empty_msg_entries: entries
+        win_app_msg_map: msg_map
+        default_module_state: def_ms
+        throw_slab: tslab
+        ti_memory: tslab + MTS_TI_MEM
+        ti_invalid_arg: tslab + MTS_TI_INV
+        memory_exc: tslab + MTS_EXC_MEM
+        invalid_arg_exc: tslab + MTS_EXC_INV
+    }
+    st.mfc_throw_ring_va = ring
+    let wnd_proc_va = match export_id_by_name(DLL_MFC140U, "?AfxWndProc@@YA_JPEAUHWND__@@I_K_J@Z") {
+        .Some(id) => st.dispatch_base + id * st.dispatch_stride
+        .None => 0u64
+    }
+    let _ = mfc_module_state_ctor(st, def_ms, 0i32, wnd_proc_va, 0x0E00u32, 0i32)
+    true
+}
+
+priv fn mfc_thread_state(mut st: CrtResidualState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = current_tid()
+    if st.mfc_threads.lookup(tid) is .Some(va) {
+        return va
+    }
+    let .Some(va) = arena_alloc(mut st, ATS_SIZE, 8u64) else { return 0u64 }
+    wr_u64(va + ATS_VTABLE, st.mfc.vt_module_state)
+    wr_u64(va + ATS_MODULE_STATE, 0u64)
+    wr_u64(va + 0x10u64, 0u64)
+    wr_u64(va + ATS_CURRENT_WIN_THREAD, 0u64)
+    wr_i32(va + ATS_TEMP_MAP_LOCK, 0i32)
+    st.mfc_threads.insert(tid, va)
+    va
+}
+
+priv fn mfc_alloc_owned_wstr(mut st: CrtResidualState, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if src == 0u64 { return 0u64 }
+    let len = wstr_len(src, MAX_GUEST_STR_SCAN)
+    let bytes = (len + 1u64) * 2u64
+    let dst = win32_crt.CrtAllocator.alloc(bytes, false)
+    if dst == 0u64 { return 0u64 }
+    guest_copy(dst, src, bytes)
+    let _ = st.mfc_owned_strings.insert(dst)
+    dst
+}
+
+priv fn mfc_free_owned_wstr(mut st: CrtResidualState, ptr: u64) needs { win32_crt.CrtAllocator } {
+    if ptr == 0u64 { return }
+    if st.mfc_owned_strings.remove(ptr) {
+        let _ = win32_crt.CrtAllocator.free(ptr)
+    }
+}
+
+priv fn mfc_unlink_dyn_lib(dll_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if dll_va == 0u64 { return }
+    let ms = rd_u64(dll_va + DLL_MODULE_STATE)
+    if ms == 0u64 { return }
+    let prev: u64 = 0u64
+    let cur = rd_u64(ms + AMS_LIBRARY_LIST_HEAD)
+    let guard: u64 = 0u64
+    while cur != 0u64 && guard < 65_536u64 {
+        let next = rd_u64(cur + DLL_NEXT)
+        if cur == dll_va {
+            if prev == 0u64 {
+                wr_u64(ms + AMS_LIBRARY_LIST_HEAD, next)
+            } else {
+                wr_u64(prev + DLL_NEXT, next)
+            }
+            wr_u64(dll_va + DLL_NEXT, 0u64)
+            return
+        }
+        prev = cur
+        cur = next
+        guard += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported MFC 14.x functions (28)
+// ---------------------------------------------------------------------------
+
+priv fn mfc_set_module_state(mut st: CrtResidualState, new_state: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ts = mfc_thread_state(mut st)
+    if ts == 0u64 { return 0u64 }
+    let prev = rd_u64(ts + ATS_MODULE_STATE)
+    wr_u64(ts + ATS_MODULE_STATE, new_state)
+    prev
+}
+
+priv fn mfc_get_module_state(mut st: CrtResidualState) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let ts = mfc_thread_state(mut st)
+    if ts != 0u64 {
+        let cur = rd_u64(ts + ATS_MODULE_STATE)
+        if cur != 0u64 { return cur }
+    }
+    st.mfc.default_module_state
+}
+
+priv fn mfc_maintain_state2_ctor(mut st: CrtResidualState, this_va: u64, new_state: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let ts = mfc_thread_state(mut st)
+    if ts == 0u64 {
+        wr_u64(this_va + MAINTAIN_PREV, 0u64)
+        wr_u64(this_va + MAINTAIN_THREAD, 0u64)
+        return this_va
+    }
+    let prev = rd_u64(ts + ATS_MODULE_STATE)
+    wr_u64(this_va + MAINTAIN_PREV, prev)
+    wr_u64(this_va + MAINTAIN_THREAD, ts)
+    wr_u64(ts + ATS_MODULE_STATE, new_state)
+    this_va
+}
+
+priv fn mfc_maintain_state2_dtor(this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    let ts = rd_u64(this_va + MAINTAIN_THREAD)
+    if ts != 0u64 {
+        wr_u64(ts + ATS_MODULE_STATE, rd_u64(this_va + MAINTAIN_PREV))
+    }
+}
+
+priv fn mfc_module_state_ctor(
+    st: CrtResidualState,
+    this_va: u64,
+    is_dll: i32,
+    pfn_wnd_proc: u64,
+    version: u32,
+    is_system: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    wr_u64(this_va + AMS_VTABLE, st.mfc.vt_module_state)
+    wr_u64(this_va + AMS_CLASS_LIST_HEAD, 0u64)
+    wr_u64(this_va + AMS_CLASS_LIST_NEXT_OFF, 0x20u64)
+    wr_u64(this_va + AMS_FACTORY_LIST_HEAD, 0u64)
+    wr_u64(this_va + AMS_FACTORY_LIST_NEXT_OFF, 0x40u64)
+    wr_u32(this_va + AMS_REGISTERED_CLASSES, 0u32)
+    wr_u8(this_va + AMS_IS_DLL, if is_dll != 0i32 { 1u8 } else { 0u8 })
+    wr_u8(this_va + AMS_IS_SYSTEM, if is_system != 0i32 { 1u8 } else { 0u8 })
+    wr_i32(this_va + AMS_USER_CTRL, 1i32)
+    wr_u64(this_va + AMS_UNREGISTER_LIST_STR, st.mfc.empty_cstring_nul)
+    wr_u64(this_va + AMS_AFX_WND_PROC, pfn_wnd_proc)
+    wr_u32(this_va + AMS_VERSION, version)
+    wr_u64(this_va + AMS_LIBRARY_LIST_HEAD, 0u64)
+    wr_u64(this_va + AMS_LIBRARY_LIST_NEXT_OFF, 0x78u64)
+    wr_u64(this_va + AMS_FRAME_LIST_HEAD, 0u64)
+    wr_u64(this_va + AMS_FRAME_LIST_NEXT_OFF, 0x20u64)
+    wr_i32(this_va + AMS_SLOT_INDEX, -1i32)
+    wr_u64(this_va + AMS_TYPELIB_CACHE, 0u64)
+    wr_u64(this_va + AMS_TYPELIB_CACHE_MAP, 0u64)
+    wr_u32(this_va + AMS_FLAGS_E8, 0u32)
+    wr_u32(this_va + AMS_THREAD_LOCAL_PAD, 0u32)
+    wr_u64(this_va + AMS_THREAD_LOCAL_EXTRA, 0u64)
+    this_va
+}
+
+priv fn mfc_module_state_dtor(st: CrtResidualState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    wr_u64(this_va + AMS_VTABLE, st.mfc.vt_module_state)
+    wr_u64(this_va + AMS_OCC_MANAGER, 0u64)
+    wr_u64(this_va + AMS_UNREGISTER_LIST_STR, st.mfc.empty_cstring_nul)
+}
+
+priv fn mfc_win_app_ctor(mut st: CrtResidualState, this_va: u64, app_name: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if this_va == 0u64 { return 0u64 }
+    let ms = mfc_get_module_state(mut st)
+    wr_u64(this_va + APP_VTABLE, st.mfc.vt_win_app)
+    wr_u32(this_va + APP_DW_REF, 1u32)
+    wr_u64(this_va + APP_MODULE_STATE, ms)
+    wr_u64(this_va + APP_MAIN_WND, 0u64)
+    wr_u64(this_va + APP_ACTIVE_WND, 0u64)
+    wr_i32(this_va + APP_AUTO_DELETE, 1i32)
+    wr_u64(this_va + APP_THREAD_HANDLE, CURRENT_THREAD_PSEUDO_HANDLE)
+    wr_u32(this_va + APP_THREAD_ID, low_u32(current_tid()))
+    let dup = mfc_alloc_owned_wstr(mut st, app_name)
+    wr_u64(this_va + APP_APP_NAME, dup)
+    wr_u64(this_va + APP_INSTANCE, 0u64)
+    wr_u64(this_va + APP_CMD_LINE, 0u64)
+    wr_u64(this_va + APP_REGISTRY_KEY, 0u64)
+    wr_u64(this_va + APP_DOC_MANAGER, 0u64)
+    wr_u64(this_va + APP_PROFILE_NAME, 0u64)
+    wr_i32(this_va + APP_HELP_MODE, 0i32)
+    wr_u64(this_va + APP_EXE_NAME, 0u64)
+    wr_u64(this_va + APP_HELP_FILE_PATH, 0u64)
+    wr_u64(this_va + APP_RECENT_FILES, 0u64)
+    wr_u64(this_va + APP_LANG_RES_DLL, 0u64)
+    wr_u64(this_va + APP_NUM_PREVIEW_PAGES, 0x200u64)
+    wr_u32(this_va + APP_RESTART_FLAGS, 0u32)
+    wr_i32(this_va + APP_AUTOSAVE_INTERVAL, AFX_DEFAULT_AUTOSAVE_INTERVAL_MS)
+    wr_i32(this_va + APP_TASKBAR_ENABLED, 1i32)
+    wr_i32(this_va + APP_IS_WIN7_PLUS, 1i32)
+    wr_i32(this_va + APP_REG_RESTART_MGR, 1i32)
+    if ms != 0u64 { wr_u64(ms + AMS_CURRENT_WIN_APP, this_va) }
+    let ts = mfc_thread_state(mut st)
+    if ts != 0u64 { wr_u64(ts + ATS_CURRENT_WIN_THREAD, this_va) }
+    this_va
+}
+
+priv fn mfc_win_app_dtor(mut st: CrtResidualState, this_va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if this_va == 0u64 { return }
+    wr_u64(this_va + APP_VTABLE, st.mfc.vt_win_app)
+    mfc_free_owned_wstr(mut st, rd_u64(this_va + APP_APP_NAME))
+    wr_u64(this_va + APP_APP_NAME, 0u64)
+    mfc_free_owned_wstr(mut st, rd_u64(this_va + APP_EXE_NAME))
+    wr_u64(this_va + APP_EXE_NAME, 0u64)
+    let ms = rd_u64(this_va + APP_MODULE_STATE)
+    if ms != 0u64 && rd_u64(ms + AMS_CURRENT_WIN_APP) == this_va {
+        wr_u64(ms + AMS_CURRENT_WIN_APP, 0u64)
+    }
+    let ts = mfc_thread_state(mut st)
+    if ts != 0u64 && rd_u64(ts + ATS_CURRENT_WIN_THREAD) == this_va {
+        wr_u64(ts + ATS_CURRENT_WIN_THREAD, 0u64)
+    }
+}
+
+priv fn mfc_win_app_init_instance(mut st: CrtResidualState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 { wr_u64(this_va + APP_LANG_RES_DLL, 0u64) }
+    st.mfc_init_count = wrap_add_i32(st.mfc_init_count, 1i32)
+    1i32
+}
+
+priv fn mfc_win_app_exit_instance(mut st: CrtResidualState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 { wr_u64(this_va + APP_LANG_RES_DLL, 0u64) }
+    st.mfc_init_count = wrap_sub_i32(st.mfc_init_count, 1i32)
+    0i32
+}
+
+priv fn mfc_win_app_get_this_message_map(st: CrtResidualState) -> u64 {
+    st.mfc.win_app_msg_map
+}
+
+priv fn mfc_core_init_module(mut st: CrtResidualState) needs { port_guest_mem.GuestMemSys } {
+    let cur = mfc_get_module_state(mut st)
+    let app = st.mfc.default_module_state
+    if cur != 0u64 && app != 0u64 && rd_u64(cur + AMS_ACT_CTX) == 0u64 {
+        wr_u64(cur + AMS_ACT_CTX, rd_u64(app + AMS_ACT_CTX))
+    }
+}
+
+priv fn mfc_win_init(
+    mut st: CrtResidualState,
+    h_inst: u64,
+    _h_prev: u64,
+    cmd_line: u64,
+    cmd_show: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, CrtResidualHost } {
+    let ms = mfc_get_module_state(mut st)
+    if ms == 0u64 { return 0i32 }
+    wr_u64(ms + AMS_CURRENT_INSTANCE, h_inst)
+    wr_u64(ms + AMS_CURRENT_RESOURCE, h_inst)
+    let app = rd_u64(ms + AMS_CURRENT_WIN_APP)
+    if app != 0u64 {
+        wr_u64(app + APP_INSTANCE, h_inst)
+        wr_u64(app + APP_CMD_LINE, cmd_line)
+        wr_i32(app + APP_CMD_SHOW, cmd_show)
+        let (buf, mark) = scratch_push(mut st, 260u64 * 2u64)
+        if buf != 0u64 {
+            let n = CrtResidualHost.get_module_file_name_w(h_inst, buf, 260u32).to_u64()
+            if n > 0u64 && n < 260u64 {
+                let start: u64 = 0u64
+                for i in 0u64..n {
+                    let ch = rd_u16(buf + i * 2u64)
+                    if ch == 92u16 || ch == 47u16 { start = i + 1u64 }
+                }
+                let end = n
+                for i in start..n {
+                    if rd_u16(buf + i * 2u64) == 46u16 { end = i }
+                }
+                wr_u16(buf + end * 2u64, 0u16)
+                let stem_va = buf + start * 2u64
+                if rd_u64(app + APP_EXE_NAME) == 0u64 {
+                    let p = mfc_alloc_owned_wstr(mut st, stem_va)
+                    wr_u64(app + APP_EXE_NAME, p)
+                }
+                if rd_u64(app + APP_APP_NAME) == 0u64 {
+                    let p = mfc_alloc_owned_wstr(mut st, stem_va)
+                    wr_u64(app + APP_APP_NAME, p)
+                }
+            }
+            scratch_pop(mut st, mark)
+        }
+    }
+    1i32
+}
+
+priv fn mfc_win_term(mut st: CrtResidualState) needs { port_guest_mem.GuestMemSys } {
+    let ts = mfc_thread_state(mut st)
+    if ts != 0u64 { wr_i32(ts + ATS_TEMP_MAP_LOCK, 0i32) }
+}
+
+priv fn mfc_init_extension_module(mut st: CrtResidualState, ext_va: u64, h_mod: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ext_va == 0u64 { return 0i32 }
+    if rd_i32(ext_va + EXT_INITIALIZED) != 0i32 { return 1i32 }
+    wr_i32(ext_va + EXT_INITIALIZED, 1i32)
+    wr_u64(ext_va + EXT_MODULE, h_mod)
+    wr_u64(ext_va + EXT_RESOURCE, h_mod)
+    let ms = mfc_get_module_state(mut st)
+    if ms != 0u64 {
+        let cls_head = rd_u64(ms + AMS_CLASS_LIST_HEAD)
+        let cls_init = rd_u64(ms + AMS_CLASS_INIT)
+        wr_u64(ext_va + EXT_FIRST_CLASS, cls_head)
+        wr_u64(ms + AMS_CLASS_LIST_HEAD, cls_init)
+        let fac_head = rd_u64(ms + AMS_FACTORY_LIST_HEAD)
+        let fac_init = rd_u64(ms + AMS_FACTORY_INIT)
+        wr_u64(ext_va + EXT_FIRST_FACTORY, fac_head)
+        wr_u64(ms + AMS_FACTORY_LIST_HEAD, fac_init)
+    }
+    1i32
+}
+
+priv fn mfc_term_extension_module(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    ext_va: u64,
+    all: i32,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if ext_va == 0u64 || rd_i32(ext_va + EXT_INITIALIZED) == 0i32 { return }
+    let target_mod = rd_u64(ext_va + EXT_MODULE)
+    let ms = mfc_get_module_state(mut st)
+    if ms != 0u64 {
+        let to_delete: Vec<u64> = []
+        let prev: u64 = 0u64
+        let cur = rd_u64(ms + AMS_LIBRARY_LIST_HEAD)
+        let guard: u64 = 0u64
+        while cur != 0u64 && guard < 65_536u64 {
+            let next = rd_u64(cur + DLL_NEXT)
+            let cur_mod = rd_u64(cur + DLL_MODULE)
+            if all != 0i32 || cur_mod == target_mod {
+                if prev == 0u64 {
+                    wr_u64(ms + AMS_LIBRARY_LIST_HEAD, next)
+                } else {
+                    wr_u64(prev + DLL_NEXT, next)
+                }
+                wr_u64(cur + DLL_NEXT, 0u64)
+                to_delete.push(cur)
+            } else {
+                prev = cur
+            }
+            cur = next
+            guard += 1u64
+        }
+        for node in to_delete {
+            let vt = rd_u64(node + DLL_VTABLE)
+            if vt == st.mfc.vt_dyn_link_lib {
+                let _ = win32_crt.CrtAllocator.free(node)
+            } else if vt != 0u64 {
+                let dtor = rd_u64(vt + 8u64)
+                if dtor != 0u64 {
+                    let _ = call_guest4(mut st, mut crt, dtor, node, 1u64, 0u64, 0u64)
+                }
+            }
+        }
+    }
+    wr_i32(ext_va + EXT_INITIALIZED, 0i32)
+}
+
+priv fn mfc_dyn_link_lib_ctor(
+    mut st: CrtResidualState,
+    this_va: u64,
+    ext_va: u64,
+    is_system: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0u64 }
+    let ms = mfc_get_module_state(mut st)
+    wr_u64(this_va + DLL_VTABLE, st.mfc.vt_dyn_link_lib)
+    wr_u32(this_va + DLL_DW_REF, 1u32)
+    wr_u64(this_va + DLL_MODULE_STATE, ms)
+    wr_u64(this_va + DLL_CLASS_NEXT_OFF, 0x20u64)
+    wr_u64(this_va + DLL_FACTORY_NEXT_OFF, 0x40u64)
+    wr_i32(this_va + DLL_IS_SYSTEM, is_system)
+    wr_u64(this_va + DLL_NEXT, 0u64)
+    if ext_va != 0u64 {
+        wr_u64(this_va + DLL_MODULE, rd_u64(ext_va + EXT_MODULE))
+        wr_u64(this_va + DLL_RESOURCE, rd_u64(ext_va + EXT_RESOURCE))
+        wr_u64(this_va + DLL_CLASS_HEAD, rd_u64(ext_va + EXT_FIRST_CLASS))
+        wr_u64(this_va + DLL_FACTORY_HEAD, rd_u64(ext_va + EXT_FIRST_FACTORY))
+    }
+    if ms != 0u64 {
+        let prev_head = rd_u64(ms + AMS_LIBRARY_LIST_HEAD)
+        wr_u64(this_va + DLL_NEXT, prev_head)
+        wr_u64(ms + AMS_LIBRARY_LIST_HEAD, this_va)
+    }
+    this_va
+}
+
+priv fn mfc_lock_temp_maps(mut st: CrtResidualState) needs { port_guest_mem.GuestMemSys } {
+    let ts = mfc_thread_state(mut st)
+    if ts != 0u64 {
+        wr_i32(ts + ATS_TEMP_MAP_LOCK, wrap_add_i32(rd_i32(ts + ATS_TEMP_MAP_LOCK), 1i32))
+    }
+}
+
+priv fn mfc_unlock_temp_maps(mut st: CrtResidualState, _delete_temps: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let ts = mfc_thread_state(mut st)
+    if ts != 0u64 {
+        let c = rd_i32(ts + ATS_TEMP_MAP_LOCK)
+        if c > 0i32 { wr_i32(ts + ATS_TEMP_MAP_LOCK, c - 1i32) }
+    }
+    0i32
+}
+
+priv fn mfc_term_thread(mut st: CrtResidualState, h_inst_term: u64) needs { port_guest_mem.GuestMemSys } {
+    mfc_lock_temp_maps(mut st)
+    let _ = mfc_unlock_temp_maps(mut st, -1i32)
+    if h_inst_term == 0u64 {
+        let ts = mfc_thread_state(mut st)
+        if ts != 0u64 { wr_u64(ts + ATS_CURRENT_WIN_THREAD, 0u64) }
+    }
+}
+
+priv fn mfc_wnd_proc(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 needs { CrtResidualHost } {
+    if msg == WM_QUERYAFXWNDPROC { return 1u64 }
+    CrtResidualHost.def_window_proc_w(hwnd, msg, wparam, lparam)
+}
+
+priv fn mfc_raise_typed(
+    mut st: CrtResidualState,
+    exc_va: u64,
+    ti_va: u64,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys } {
+    let slot = alloc_throw_slot(st.mfc_throw_ring_va, mut st.mfc_throw_ring_idx, exc_va)
+    .RaiseException(win32_crt.RaiseTarget {
+        code: win32_abi_core.CXX_EXCEPTION
+        flags: win32_abi_core.EXCEPTION_NONCONTINUABLE
+        param_count: 4u32
+        param0: win32_crt.CXX_THROW_MAGIC
+        param1: slot
+        param2: ti_va
+        param3: st.mfc.throw_slab
+    })
+}
+
+priv fn mfc_operator_new(
+    mut st: CrtResidualState,
+    size: u64,
+) -> win32_crt.CrtCallOutcome needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let eff = if size == 0u64 { 1u64 } else { size }
+    let ptr = win32_crt.CrtAllocator.alloc(eff, false)
+    if ptr == 0u64 {
+        return mfc_raise_typed(mut st, st.mfc.memory_exc, st.mfc.ti_memory)
+    }
+    .Return64(ptr)
+}
+
+priv fn mfc_operator_delete(ptr: u64) needs { win32_crt.CrtAllocator } {
+    if ptr != 0u64 { let _ = win32_crt.CrtAllocator.free(ptr) }
+}
+
+priv fn mfc_exception_delete(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 { return }
+    if rd_i32(this_va + MEXC_AUTO_DELETE) != 0i32 {
+        let vt = rd_u64(this_va)
+        if vt != 0u64 {
+            let dtor = rd_u64(vt + 8u64)
+            if dtor != 0u64 {
+                let _ = call_guest4(mut st, mut crt, dtor, this_va, 1u64, 0u64, 0u64)
+                return
+            }
+        }
+        mfc_operator_delete(this_va)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal MFC vtable thunk handlers
+// ---------------------------------------------------------------------------
+
+priv fn mfc_module_state_scalar_dtor(st: CrtResidualState, this_va: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    mfc_module_state_dtor(st, this_va)
+    if (flags & 1u32) != 0u32 && this_va != 0u64 { mfc_operator_delete(this_va) }
+    this_va
+}
+
+priv fn mfc_dyn_link_lib_scalar_dtor(this_va: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if this_va != 0u64 {
+        mfc_unlink_dyn_lib(this_va)
+        if (flags & 1u32) != 0u32 { mfc_operator_delete(this_va) }
+    }
+    this_va
+}
+
+priv fn mfc_win_app_scalar_dtor(mut st: CrtResidualState, this_va: u64, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    mfc_win_app_dtor(mut st, this_va)
+    if (flags & 1u32) != 0u32 && this_va != 0u64 { mfc_operator_delete(this_va) }
+    this_va
+}
+
+priv fn mfc_exc_scalar_dtor(st: CrtResidualState, this_va: u64, flags: u32) -> u64 needs { win32_crt.CrtAllocator } {
+    if this_va != 0u64 && (flags & 1u32) != 0u32 {
+        if this_va != st.mfc.memory_exc && this_va != st.mfc.invalid_arg_exc {
+            mfc_operator_delete(this_va)
+        }
+    }
+    this_va
+}
+
+priv fn mfc_exc_get_error_message(
+    this_va: u64,
+    lpsz_error: u64,
+    n_max_error: u32,
+    pn_help_context: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pn_help_context != 0u64 { wr_u32(pn_help_context, 0u32) }
+    if this_va == 0u64 || lpsz_error == 0u64 || n_max_error == 0u32 { return 0i32 }
+    let cap_u = (n_max_error - 1u32).to_u64()
+    let cap = if cap_u < 128u64 { cap_u } else { 128u64 }
+    let n: u64 = 0u64
+    while n < cap {
+        let ch = rd_u16(this_va + MEXC_MESSAGE + n * 2u64)
+        if ch == 0u16 { break }
+        wr_u16(lpsz_error + n * 2u64, ch)
+        n += 1u64
+    }
+    wr_u16(lpsz_error + n * 2u64, 0u16)
+    1i32
+}

@@ -1,0 +1,582 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/{vcruntime140,vcruntime140_1,mfc140u,
+// msvcm80,msvcm90,msvcirt,vccorlib140}.rs, crates/win32-rt/src/ucrt/locale.rs,
+// and Wine 11.23 / 12.0-rc2 dlls/{vcruntime140,msvcm80,msvcm90,msvcirt,
+// vccorlib140}/ spec/source tables.
+// Copyright (C) 1999-2016 Alexandre Julliard, Jon Griffiths, Vincent Povirk,
+// Piotr Caban (CodeWeavers), Iván Matellanes, and 2025 Vibhav Pant.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Dispatch tables, `mfc140u.dll` fixed ordinals, forward table (197 entries),
+/// token/VA decoding helpers, and `DllRegistry` registration routines.
+namespace win32_crt_residual_ext
+
+priv const EXPORT_DLL_MASKS: [u8; 708] = [
+    0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x02u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+    0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8,
+    0x04u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x18u8, 0x18u8, 0x08u8,
+    0x08u8, 0x08u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8,
+    0x18u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x18u8, 0x18u8, 0x18u8, 0x08u8, 0x08u8,
+    0x08u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8,
+    0x18u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x20u8,
+    0x20u8, 0x20u8, 0x20u8, 0x20u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8,
+    0x40u8, 0x40u8, 0x40u8, 0x40u8,
+]
+
+priv const EXPORT_OPS: [u16; 708] = [
+    0u16, 1u16, 1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 12u16, 12u16, 13u16,
+    14u16, 15u16, 16u16, 17u16, 18u16, 19u16, 20u16, 21u16, 22u16, 23u16, 24u16, 25u16, 26u16, 27u16, 28u16, 29u16,
+    30u16, 31u16, 32u16, 33u16, 34u16, 34u16, 34u16, 35u16, 36u16, 37u16, 38u16, 39u16, 40u16, 41u16, 41u16, 36u16,
+    37u16, 42u16, 43u16, 44u16, 45u16, 46u16, 47u16, 48u16, 49u16, 50u16, 51u16, 52u16, 53u16, 54u16, 55u16, 34u16,
+    56u16, 42u16, 57u16, 58u16, 59u16, 59u16, 58u16, 58u16, 60u16, 61u16, 62u16, 34u16, 34u16, 34u16, 58u16, 59u16,
+    58u16, 63u16, 64u16, 65u16, 66u16, 67u16, 68u16, 69u16, 68u16, 70u16, 71u16, 72u16, 73u16, 74u16, 75u16, 76u16,
+    77u16, 78u16, 78u16, 79u16, 80u16, 81u16, 82u16, 83u16, 84u16, 85u16, 86u16, 87u16, 88u16, 89u16, 90u16, 91u16,
+    92u16, 93u16, 94u16, 95u16, 96u16, 97u16, 98u16, 86u16, 99u16, 100u16, 91u16, 101u16, 102u16, 91u16, 102u16, 101u16,
+    91u16, 103u16, 104u16, 105u16, 106u16, 107u16, 108u16, 109u16, 110u16, 111u16, 107u16, 112u16, 113u16, 107u16, 113u16, 112u16,
+    107u16, 114u16, 115u16, 116u16, 117u16, 86u16, 118u16, 119u16, 120u16, 121u16, 86u16, 122u16, 123u16, 124u16, 125u16, 126u16,
+    127u16, 127u16, 128u16, 30u16, 129u16, 130u16, 30u16, 30u16, 131u16, 30u16, 30u16, 30u16, 30u16, 129u16, 30u16, 30u16,
+    30u16, 30u16, 132u16, 30u16, 133u16, 30u16, 134u16, 78u16, 135u16, 136u16, 137u16, 137u16, 138u16, 137u16, 139u16, 137u16,
+    139u16, 137u16, 137u16, 139u16, 137u16, 135u16, 137u16, 137u16, 139u16, 137u16, 137u16, 139u16, 137u16, 140u16, 137u16, 141u16,
+    137u16, 142u16, 143u16, 143u16, 143u16, 144u16, 144u16, 145u16, 145u16, 145u16, 145u16, 146u16, 147u16, 147u16, 148u16, 149u16,
+    150u16, 150u16, 150u16, 151u16, 152u16, 152u16, 152u16, 153u16, 154u16, 155u16, 156u16, 155u16, 156u16, 157u16, 158u16, 158u16,
+    148u16, 149u16, 159u16, 160u16, 160u16, 160u16, 161u16, 162u16, 163u16, 164u16, 164u16, 164u16, 164u16, 164u16, 164u16, 164u16,
+    164u16, 164u16, 164u16, 164u16, 164u16, 165u16, 166u16, 167u16, 167u16, 167u16, 168u16, 169u16, 170u16, 171u16, 172u16, 173u16,
+    174u16, 174u16, 174u16, 175u16, 176u16, 30u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 184u16, 185u16, 186u16,
+    187u16, 188u16, 189u16, 162u16, 190u16, 191u16, 191u16, 191u16, 192u16, 193u16, 194u16, 195u16, 196u16, 196u16, 197u16, 198u16,
+    199u16, 200u16, 201u16, 201u16, 201u16, 202u16, 200u16, 200u16, 200u16, 203u16, 204u16, 205u16, 206u16, 206u16, 206u16, 207u16,
+    208u16, 209u16, 210u16, 211u16, 212u16, 213u16, 214u16, 215u16, 215u16, 215u16, 30u16, 216u16, 217u16, 218u16, 219u16, 220u16,
+    220u16, 221u16, 222u16, 223u16, 224u16, 225u16, 226u16, 227u16, 228u16, 229u16, 230u16, 231u16, 232u16, 233u16, 234u16, 235u16,
+    236u16, 237u16, 238u16, 238u16, 239u16, 240u16, 241u16, 242u16, 243u16, 243u16, 243u16, 244u16, 216u16, 245u16, 245u16, 246u16,
+    245u16, 245u16, 245u16, 245u16, 245u16, 247u16, 248u16, 248u16, 248u16, 249u16, 250u16, 251u16, 252u16, 253u16, 254u16, 255u16,
+    256u16, 257u16, 258u16, 259u16, 260u16, 261u16, 261u16, 261u16, 260u16, 262u16, 263u16, 264u16, 265u16, 266u16, 267u16, 268u16,
+    269u16, 269u16, 269u16, 270u16, 271u16, 272u16, 273u16, 274u16, 275u16, 276u16, 277u16, 278u16, 279u16, 280u16, 280u16, 280u16,
+    281u16, 282u16, 283u16, 284u16, 285u16, 286u16, 287u16, 288u16, 289u16, 290u16, 291u16, 292u16, 293u16, 294u16, 295u16, 296u16,
+    297u16, 298u16, 299u16, 300u16, 300u16, 301u16, 302u16, 303u16, 304u16, 305u16, 305u16, 305u16, 306u16, 307u16, 308u16, 309u16,
+    310u16, 30u16, 311u16, 312u16, 30u16, 313u16, 314u16, 315u16, 316u16, 317u16, 318u16, 319u16, 320u16, 321u16, 322u16, 323u16,
+    324u16, 78u16, 325u16, 326u16, 317u16, 319u16, 320u16, 327u16, 328u16, 329u16, 330u16, 331u16, 332u16, 333u16, 334u16, 335u16,
+    336u16, 337u16, 338u16, 339u16, 340u16, 317u16, 341u16, 342u16, 343u16, 344u16, 345u16, 346u16, 347u16, 348u16, 349u16, 350u16,
+    351u16, 352u16, 353u16, 330u16, 331u16, 354u16, 355u16, 356u16, 317u16, 357u16, 358u16, 359u16, 360u16, 361u16, 359u16, 362u16,
+    363u16, 318u16, 359u16, 362u16, 363u16, 318u16, 364u16, 78u16, 78u16, 365u16, 366u16, 367u16, 368u16, 369u16, 370u16, 371u16,
+    372u16, 373u16, 374u16, 375u16, 376u16, 377u16, 378u16, 379u16, 380u16, 381u16, 382u16, 383u16, 384u16, 385u16, 386u16, 387u16,
+    388u16, 30u16, 389u16, 390u16, 391u16, 392u16, 393u16, 392u16, 390u16, 392u16, 390u16, 390u16, 394u16, 393u16, 395u16, 396u16,
+    397u16, 398u16, 399u16, 400u16, 30u16, 401u16, 402u16, 403u16, 404u16, 405u16, 406u16, 407u16, 408u16, 409u16, 410u16, 411u16,
+    30u16, 412u16, 413u16, 414u16, 415u16, 416u16, 285u16, 417u16, 418u16, 419u16, 420u16, 421u16, 422u16, 420u16, 422u16, 285u16,
+    420u16, 419u16, 423u16, 424u16, 425u16, 423u16, 421u16, 426u16, 427u16, 428u16, 421u16, 426u16, 429u16, 430u16, 431u16, 432u16,
+    433u16, 434u16, 435u16, 436u16, 437u16, 438u16, 439u16, 440u16, 441u16, 442u16, 443u16, 444u16, 445u16, 446u16, 447u16, 448u16,
+    449u16, 450u16, 451u16, 452u16, 453u16, 454u16, 455u16, 386u16, 392u16, 392u16, 456u16, 457u16, 458u16, 459u16, 460u16, 461u16,
+    462u16, 463u16, 464u16, 465u16, 466u16, 467u16, 468u16, 469u16, 470u16, 471u16, 472u16, 473u16, 467u16, 474u16, 475u16, 476u16,
+    477u16, 478u16, 479u16, 480u16, 481u16, 482u16, 483u16, 484u16, 485u16, 486u16, 487u16, 488u16, 489u16, 490u16, 491u16, 492u16,
+    493u16, 494u16, 495u16, 496u16, 497u16, 498u16, 499u16, 500u16, 501u16, 460u16, 502u16, 503u16, 504u16, 505u16, 506u16, 507u16,
+    508u16, 509u16, 510u16, 511u16, 512u16, 513u16, 514u16, 515u16, 516u16, 517u16, 518u16, 473u16, 519u16, 468u16, 520u16, 521u16,
+    522u16, 523u16, 524u16, 525u16,
+]
+
+// Bit 0 = reads/writes XMM, bit 1 = returns value in XMM0.
+priv const EXPORT_XMM_FLAGS: [u8; 708] = [
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x03u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x03u8,
+    0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x03u8, 0x03u8, 0x03u8, 0x03u8, 0x03u8, 0x03u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x03u8,
+    0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0x01u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+priv const MFC_ORD_NUMS: [u16; 28] = [
+    323u16, 324u16, 473u16, 983u16, 1039u16, 1040u16, 1450u16, 1489u16, 1491u16, 1492u16, 2161u16, 2212u16, 2234u16, 2266u16, 2327u16, 2336u16, 2338u16, 2344u16, 2346u16, 2360u16, 2369u16, 2371u16, 2372u16, 3728u16, 4445u16, 7393u16, 7716u16, 7719u16,
+]
+
+priv const MFC_ORD_IDS: [u32; 28] = [
+    5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32, 19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32, 27u32, 28u32, 29u32, 30u32, 31u32, 32u32,
+]
+
+/// Compact `.Forward` table: `src_dll|src_name|dst_dll|dst_name` (197 rows).
+priv const FORWARD_DATA: str = r#"vcruntime140.dll|_CreateFrameInfo|ucrtbase.dll|_CreateFrameInfo
+vcruntime140.dll|_FindAndUnlinkFrame|ucrtbase.dll|_FindAndUnlinkFrame
+vcruntime140.dll|_SetWinRTOutOfMemoryExceptionCallback|ucrtbase.dll|_SetWinRTOutOfMemoryExceptionCallback
+vcruntime140.dll|__AdjustPointer|ucrtbase.dll|__AdjustPointer
+vcruntime140.dll|__BuildCatchObject|ucrtbase.dll|__BuildCatchObject
+vcruntime140.dll|__BuildCatchObjectHelper|ucrtbase.dll|__BuildCatchObjectHelper
+vcruntime140.dll|__CxxDetectRethrow|ucrtbase.dll|__CxxDetectRethrow
+vcruntime140.dll|__CxxExceptionFilter|ucrtbase.dll|__CxxExceptionFilter
+vcruntime140.dll|__CxxQueryExceptionSize|ucrtbase.dll|__CxxQueryExceptionSize
+vcruntime140.dll|__CxxRegisterExceptionObject|ucrtbase.dll|__CxxRegisterExceptionObject
+vcruntime140.dll|__CxxUnregisterExceptionObject|ucrtbase.dll|__CxxUnregisterExceptionObject
+vcruntime140.dll|__DestructExceptionObject|ucrtbase.dll|__DestructExceptionObject
+vcruntime140.dll|__FrameUnwindFilter|ucrtbase.dll|__FrameUnwindFilter
+vcruntime140.dll|__GetPlatformExceptionInfo|ucrtbase.dll|__GetPlatformExceptionInfo
+vcruntime140.dll|__NLG_Dispatch2|ucrtbase.dll|__NLG_Dispatch2
+vcruntime140.dll|__NLG_Return2|ucrtbase.dll|__NLG_Return2
+vcruntime140.dll|__TypeMatch|ucrtbase.dll|__TypeMatch
+vcruntime140.dll|__report_gsfailure|ucrtbase.dll|__report_gsfailure
+vcruntime140.dll|__unDName|ucrtbase.dll|__unDName
+vcruntime140.dll|__unDNameEx|ucrtbase.dll|__unDNameEx
+vcruntime140.dll|_get_unexpected|ucrtbase.dll|_get_unexpected
+vcruntime140.dll|_is_exception_typeof|ucrtbase.dll|_is_exception_typeof
+vcruntime140.dll|_local_unwind|ucrtbase.dll|_local_unwind
+vcruntime140.dll|_set_se_translator|ucrtbase.dll|_set_se_translator
+vcruntime140.dll|set_unexpected|ucrtbase.dll|set_unexpected
+vcruntime140.dll|unexpected|ucrtbase.dll|unexpected
+vcruntime140.dll|__vcrt_GetModuleFileNameW|kernel32.dll|GetModuleFileNameW
+vcruntime140.dll|__vcrt_GetModuleHandleW|kernel32.dll|GetModuleHandleW
+vcruntime140.dll|__vcrt_LoadLibraryExW|kernel32.dll|LoadLibraryExW
+vcruntime140_1.dll|__NLG_Dispatch2|ucrtbase.dll|__NLG_Dispatch2
+vcruntime140_1.dll|__NLG_Return2|ucrtbase.dll|__NLG_Return2
+msvcm80.dll|?_Addstd@ios_base@std@@SAXPEAV12@@Z|msvcp80.dll|?_Addstd@ios_base@std@@SAXPEAV12@@Z
+msvcm80.dll|?_BADOFF_func@std@@YAAEB_JXZ|msvcp80.dll|?_BADOFF_func@std@@YAAEB_JXZ
+msvcm80.dll|?_Cerr_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ|msvcp80.dll|?_Cerr_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ
+msvcm80.dll|?_Cin_func@std@@YAAEAV?$basic_istream@DU?$char_traits@D@std@@@1@XZ|msvcp80.dll|?_Cin_func@std@@YAAEAV?$basic_istream@DU?$char_traits@D@std@@@1@XZ
+msvcm80.dll|?_Clocptr_func@_Locimp@locale@std@@CAAEAPEAV123@XZ|msvcp80.dll|?_Clocptr_func@_Locimp@locale@std@@CAAEAPEAV123@XZ
+msvcm80.dll|?_Clog_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ|msvcp80.dll|?_Clog_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ
+msvcm80.dll|?_Cout_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ|msvcp80.dll|?_Cout_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ
+msvcm80.dll|?_Debug_message@std@@YAXPEBD0@Z|msvcp80.dll|?_Debug_message@std@@YAXPEBD0@Z
+msvcm80.dll|?_Dnorm@@YAFPEAG@Z|msvcp80.dll|_Dnorm
+msvcm80.dll|?_Dscale@@YAFPEANJ@Z|msvcp80.dll|_Dscale
+msvcm80.dll|?_Dtentox@@YANNJPEAH@Z|msvcp80.dll|_Dtentox
+msvcm80.dll|?_Dunscale@@YAFPEAFPEAN@Z|msvcp80.dll|_Dunscale
+msvcm80.dll|?_Exp@@YAFPEANNF@Z|msvcp80.dll|_Exp
+msvcm80.dll|?_FDnorm@@YAFPEAG@Z|msvcp80.dll|_FDnorm
+msvcm80.dll|?_FDscale@@YAFPEAMJ@Z|msvcp80.dll|_FDscale
+msvcm80.dll|?_FDtentox@@YAMMJPEAH@Z|msvcp80.dll|_FDtentox
+msvcm80.dll|?_FDunscale@@YAFPEAFPEAM@Z|msvcp80.dll|_FDunscale
+msvcm80.dll|?_FExp@@YAFPEAMMF@Z|msvcp80.dll|_FExp
+msvcm80.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z|msvcp80.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z
+msvcm80.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEBGHH@Z|msvcp80.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEBGHH@Z
+msvcm80.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z|msvcp80.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z
+msvcm80.dll|?_Fpz_func@std@@YAAEA_JXZ|msvcp80.dll|?_Fpz_func@std@@YAAEA_JXZ
+msvcm80.dll|?_Getcoll@@YA?AU_Collvec@@XZ|msvcp80.dll|_Getcoll
+msvcm80.dll|?_Getctype@@YA?AU_Ctypevec@@XZ|msvcp80.dll|_Getctype
+msvcm80.dll|?_Getcvt@@YA?AU_Cvtvec@@XZ|msvcp80.dll|_Getcvt
+msvcm80.dll|?_Getdateorder@@YAHXZ|msvcp80.dll|_Getdateorder
+msvcm80.dll|?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ|msvcp80.dll|?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ
+msvcm80.dll|?_Getwctype@@YAFGPEBU_Ctypevec@@@Z|msvcp80.dll|_Getwctype
+msvcm80.dll|?_Getwctype@@YAF_WPEBU_Ctypevec@@@Z|msvcp80.dll|_Getwctype
+msvcm80.dll|?_Getwctypes@@YAPEBGPEBG0PEAFPEBU_Ctypevec@@@Z|msvcp80.dll|_Getwctypes
+msvcm80.dll|?_Getwctypes@@YAPEB_WPEB_W0PEAFPEBU_Ctypevec@@@Z|msvcp80.dll|_Getwctypes
+msvcm80.dll|?_Id_cnt_func@id@locale@std@@CAAEAHXZ|msvcp80.dll|?_Id_cnt_func@id@locale@std@@CAAEAHXZ
+msvcm80.dll|?_Id_func@?$codecvt@GDH@std@@SAAEAVid@locale@2@XZ|msvcp80.dll|?_Id_func@?$codecvt@GDH@std@@SAAEAVid@locale@2@XZ
+msvcm80.dll|?_Id_func@?$codecvt@_WDH@std@@SAAEAVid@locale@2@XZ|msvcp80.dll|?_Id_func@?$codecvt@_WDH@std@@SAAEAVid@locale@2@XZ
+msvcm80.dll|?_Id_func@?$ctype@D@std@@SAAEAVid@locale@2@XZ|msvcp80.dll|?_Id_func@?$ctype@D@std@@SAAEAVid@locale@2@XZ
+msvcm80.dll|?_Id_func@?$ctype@G@std@@SAAEAVid@locale@2@XZ|msvcp80.dll|?_Id_func@?$ctype@G@std@@SAAEAVid@locale@2@XZ
+msvcm80.dll|?_Id_func@?$ctype@_W@std@@SAAEAVid@locale@2@XZ|msvcp80.dll|?_Id_func@?$ctype@_W@std@@SAAEAVid@locale@2@XZ
+msvcm80.dll|?_Index_func@ios_base@std@@CAAEAHXZ|msvcp80.dll|?_Index_func@ios_base@std@@CAAEAHXZ
+msvcm80.dll|?_Init@locale@std@@CAPEAV_Locimp@12@XZ|msvcp80.dll|?_Init@locale@std@@CAPEAV_Locimp@12@XZ
+msvcm80.dll|?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ|msvcp80.dll|?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ
+msvcm80.dll|?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z|msvcp80.dll|?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z
+msvcm80.dll|?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z|msvcp80.dll|?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z
+msvcm80.dll|?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z|msvcp80.dll|?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z
+msvcm80.dll|?_LDscale@@YAFPEAOJ@Z|msvcp80.dll|_LDscale
+msvcm80.dll|?_LDtentox@@YAOOJPEAH@Z|msvcp80.dll|_LDtentox
+msvcm80.dll|?_LDunscale@@YAFPEAFPEAO@Z|msvcp80.dll|_LDunscale
+msvcm80.dll|?_LExp@@YAFPEAOOF@Z|msvcp80.dll|_LExp
+msvcm80.dll|?_LPoly@@YAOOPEBOH@Z|msvcp80.dll|_LPoly
+msvcm80.dll|?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z|msvcp80.dll|?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z
+msvcm80.dll|?_Locimp_ctor@_Locimp@locale@std@@CAXPEAV123@AEBV123@@Z|msvcp80.dll|?_Locimp_ctor@_Locimp@locale@std@@CAXPEAV123@AEBV123@@Z
+msvcm80.dll|?_Locimp_dtor@_Locimp@locale@std@@CAXPEAV123@@Z|msvcp80.dll|?_Locimp_dtor@_Locimp@locale@std@@CAXPEAV123@@Z
+msvcm80.dll|?_Locinfo_Addcats@_Locinfo@std@@SAAEAV12@PEAV12@HPEBD@Z|msvcp80.dll|?_Locinfo_Addcats@_Locinfo@std@@SAAEAV12@PEAV12@HPEBD@Z
+msvcm80.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@HPEBD@Z|msvcp80.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@HPEBD@Z
+msvcm80.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@PEBD@Z|msvcp80.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@PEBD@Z
+msvcm80.dll|?_Locinfo_dtor@_Locinfo@std@@SAXPEAV12@@Z|msvcp80.dll|?_Locinfo_dtor@_Locinfo@std@@SAXPEAV12@@Z
+msvcm80.dll|?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z|msvcp80.dll|?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z
+msvcm80.dll|?_Makeushloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z|msvcp80.dll|?_Makeushloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z
+msvcm80.dll|?_Makewloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z|msvcp80.dll|?_Makewloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z
+msvcm80.dll|?_Makexloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z|msvcp80.dll|?_Makexloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z
+msvcm80.dll|?_Mbrtowc@@YAHPEAGPEBD_KPEAHPEBU_Cvtvec@@@Z|msvcp80.dll|_Mbrtowc
+msvcm80.dll|?_Mbrtowc@@YAHPEA_WPEBD_KPEAHPEBU_Cvtvec@@@Z|msvcp80.dll|_Mbrtowc
+msvcm80.dll|?_Poly@@YANNPEBNH@Z|msvcp80.dll|_Poly
+msvcm80.dll|?_Setgloballocale@locale@std@@CAXPEAX@Z|msvcp80.dll|?_Setgloballocale@locale@std@@CAXPEAX@Z
+msvcm80.dll|?_Stoflt@@YAHPEBD0PEAPEADQEAJH@Z|msvcp80.dll|_Stoflt
+msvcm80.dll|?_Stopfx@@YAHPEAPEBDPEAPEAD@Z|msvcp80.dll|_Stopfx
+msvcm80.dll|?_Stoxflt@@YAHPEBD0PEAPEADQEAJH@Z|msvcp80.dll|_Stoxflt
+msvcm80.dll|?_Strcoll@@YAHPEBD000PEBU_Collvec@@@Z|msvcp80.dll|_Strcoll
+msvcm80.dll|?_Strxfrm@@YA_KPEAD0PEBD1PEBU_Collvec@@@Z|msvcp80.dll|_Strxfrm
+msvcm80.dll|?_Sync_func@ios_base@std@@CAAEA_NXZ|msvcp80.dll|?_Sync_func@ios_base@std@@CAAEA_NXZ
+msvcm80.dll|?_Throw@std@@YAXAEBVexception@stdext@@@Z|msvcp80.dll|?_Throw@std@@YAXAEBVexception@stdext@@@Z
+msvcm80.dll|?_Tolower@@YAHHPEBU_Ctypevec@@@Z|msvcp80.dll|_Tolower
+msvcm80.dll|?_Toupper@@YAHHPEBU_Ctypevec@@@Z|msvcp80.dll|_Toupper
+msvcm80.dll|?_Towlower@@YAGGPEBU_Ctypevec@@@Z|msvcp80.dll|_Towlower
+msvcm80.dll|?_Towlower@@YA_W_WPEBU_Ctypevec@@@Z|msvcp80.dll|_Towlower
+msvcm80.dll|?_Towupper@@YAGGPEBU_Ctypevec@@@Z|msvcp80.dll|_Towupper
+msvcm80.dll|?_Towupper@@YA_W_WPEBU_Ctypevec@@@Z|msvcp80.dll|_Towupper
+msvcm80.dll|?_Wcerr_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ|msvcp80.dll|?_Wcerr_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ
+msvcm80.dll|?_Wcerr_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ|msvcp80.dll|?_Wcerr_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ
+msvcm80.dll|?_Wcin_func@std@@YAAEAV?$basic_istream@GU?$char_traits@G@std@@@1@XZ|msvcp80.dll|?_Wcin_func@std@@YAAEAV?$basic_istream@GU?$char_traits@G@std@@@1@XZ
+msvcm80.dll|?_Wcin_func@std@@YAAEAV?$basic_istream@_WU?$char_traits@_W@std@@@1@XZ|msvcp80.dll|?_Wcin_func@std@@YAAEAV?$basic_istream@_WU?$char_traits@_W@std@@@1@XZ
+msvcm80.dll|?_Wclog_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ|msvcp80.dll|?_Wclog_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ
+msvcm80.dll|?_Wclog_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ|msvcp80.dll|?_Wclog_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ
+msvcm80.dll|?_Wcout_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ|msvcp80.dll|?_Wcout_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ
+msvcm80.dll|?_Wcout_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ|msvcp80.dll|?_Wcout_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ
+msvcm80.dll|?_Wcrtomb@@YAHPEADGPEAHPEBU_Cvtvec@@@Z|msvcp80.dll|_Wcrtomb
+msvcm80.dll|?_Wcrtomb@@YAHPEAD_WPEAHPEBU_Cvtvec@@@Z|msvcp80.dll|_Wcrtomb
+msvcm80.dll|?_Wcscoll@@YAHPEBG000PEBU_Collvec@@@Z|msvcp80.dll|_Wcscoll
+msvcm80.dll|?_Wcscoll@@YAHPEB_W000PEBU_Collvec@@@Z|msvcp80.dll|_Wcscoll
+msvcm80.dll|?_Wcsxfrm@@YA_KPEAG0PEBG1PEBU_Collvec@@@Z|msvcp80.dll|_Wcsxfrm
+msvcm80.dll|?_Wcsxfrm@@YA_KPEA_W0PEB_W1PEBU_Collvec@@@Z|msvcp80.dll|_Wcsxfrm
+msvcm80.dll|?_Xfsopen@std@@YAPEAU_iobuf@@PEB_W0H@Z|msvcp80.dll|?_Xfsopen@std@@YAPEAU_iobuf@@PEB_W0H@Z
+msvcm80.dll|?__Wcrtomb_lk@@YAHPEAD_WPEAHPEBU_Cvtvec@@@Z|msvcp80.dll|_Wcrtomb
+msvcm80.dll|?_beginthread@@YA_KP6MXPEAX@ZI0@Z|ucrtbase.dll|_beginthread
+msvcm80.dll|?_beginthreadex@@YA_KPEAXIP6MI0@Z0IPEAI@Z|ucrtbase.dll|_beginthreadex
+msvcm80.dll|?_fpieee_flt@@YAHKPEAU_EXCEPTION_POINTERS@@P6MHPEAU_FPIEEE_RECORD@@@Z@Z|ucrtbase.dll|_fpieee_flt
+msvcm80.dll|?_set_purecall_handler@@YAP6MXXZP6MXXZ@Z|vcruntime140.dll|_set_purecall_handler
+msvcm80.dll|?_uncaught_exception_m@std@@YA_NXZ|vcruntime140.dll|__uncaught_exception
+msvcm80.dll|?classic@locale@std@@SAAEBV12@XZ|msvcp80.dll|?classic@locale@std@@SAAEBV12@XZ
+msvcm80.dll|?empty@locale@std@@SA?AV12@XZ|msvcp80.dll|?empty@locale@std@@SA?AV12@XZ
+msvcm80.dll|?facet_Register@facet@locale@std@@CAXPEAV123@@Z|msvcp80.dll|?facet_Register@facet@locale@std@@CAXPEAV123@@Z
+msvcm80.dll|?global@locale@std@@SA?AV12@AEBV12@@Z|msvcp80.dll|?global@locale@std@@SA?AV12@AEBV12@@Z
+msvcm80.dll|?resetiosflags@std@@YA?AU?$_Smanip@H@1@H@Z|msvcp80.dll|?resetiosflags@std@@YA?AU?$_Smanip@H@1@H@Z
+msvcm80.dll|?setbase@std@@YA?AU?$_Smanip@H@1@H@Z|msvcp80.dll|?setbase@std@@YA?AU?$_Smanip@H@1@H@Z
+msvcm80.dll|?setiosflags@std@@YA?AU?$_Smanip@H@1@H@Z|msvcp80.dll|?setiosflags@std@@YA?AU?$_Smanip@H@1@H@Z
+msvcm80.dll|?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z|msvcp80.dll|?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z
+msvcm80.dll|?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z|msvcp80.dll|?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z
+msvcm90.dll|?_Addstd@ios_base@std@@SAXPEAV12@@Z|msvcp90.dll|?_Addstd@ios_base@std@@SAXPEAV12@@Z
+msvcm90.dll|?_BADOFF_func@std@@YAAEB_JXZ|msvcp90.dll|?_BADOFF_func@std@@YAAEB_JXZ
+msvcm90.dll|?_Cerr_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ|msvcp90.dll|?_Cerr_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ
+msvcm90.dll|?_Cin_func@std@@YAAEAV?$basic_istream@DU?$char_traits@D@std@@@1@XZ|msvcp90.dll|?_Cin_func@std@@YAAEAV?$basic_istream@DU?$char_traits@D@std@@@1@XZ
+msvcm90.dll|?_Clocptr_func@_Locimp@locale@std@@CAAEAPEAV123@XZ|msvcp90.dll|?_Clocptr_func@_Locimp@locale@std@@CAAEAPEAV123@XZ
+msvcm90.dll|?_Clog_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ|msvcp90.dll|?_Clog_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ
+msvcm90.dll|?_Cout_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ|msvcp90.dll|?_Cout_func@std@@YAAEAV?$basic_ostream@DU?$char_traits@D@std@@@1@XZ
+msvcm90.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z|msvcp90.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z
+msvcm90.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEBGHH@Z|msvcp90.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEBGHH@Z
+msvcm90.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z|msvcp90.dll|?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z
+msvcm90.dll|?_Fpz_func@std@@YAAEA_JXZ|msvcp90.dll|?_Fpz_func@std@@YAAEA_JXZ
+msvcm90.dll|?_Getcvt@@YA?AU_Cvtvec@@XZ|msvcp90.dll|_Getcvt
+msvcm90.dll|?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ|msvcp90.dll|?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ
+msvcm90.dll|?_Id_cnt_func@id@locale@std@@CAAEAHXZ|msvcp90.dll|?_Id_cnt_func@id@locale@std@@CAAEAHXZ
+msvcm90.dll|?_Id_func@?$codecvt@GDH@std@@SAAEAVid@locale@2@XZ|msvcp90.dll|?_Id_func@?$codecvt@GDH@std@@SAAEAVid@locale@2@XZ
+msvcm90.dll|?_Id_func@?$codecvt@_WDH@std@@SAAEAVid@locale@2@XZ|msvcp90.dll|?_Id_func@?$codecvt@_WDH@std@@SAAEAVid@locale@2@XZ
+msvcm90.dll|?_Id_func@?$ctype@D@std@@SAAEAVid@locale@2@XZ|msvcp90.dll|?_Id_func@?$ctype@D@std@@SAAEAVid@locale@2@XZ
+msvcm90.dll|?_Id_func@?$ctype@G@std@@SAAEAVid@locale@2@XZ|msvcp90.dll|?_Id_func@?$ctype@G@std@@SAAEAVid@locale@2@XZ
+msvcm90.dll|?_Id_func@?$ctype@_W@std@@SAAEAVid@locale@2@XZ|msvcp90.dll|?_Id_func@?$ctype@_W@std@@SAAEAVid@locale@2@XZ
+msvcm90.dll|?_Index_func@ios_base@std@@CAAEAHXZ|msvcp90.dll|?_Index_func@ios_base@std@@CAAEAHXZ
+msvcm90.dll|?_Init@locale@std@@CAPEAV_Locimp@12@XZ|msvcp90.dll|?_Init@locale@std@@CAPEAV_Locimp@12@XZ
+msvcm90.dll|?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ|msvcp90.dll|?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ
+msvcm90.dll|?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z|msvcp90.dll|?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z
+msvcm90.dll|?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z|msvcp90.dll|?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z
+msvcm90.dll|?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z|msvcp90.dll|?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z
+msvcm90.dll|?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z|msvcp90.dll|?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z
+msvcm90.dll|?_Locimp_dtor@_Locimp@locale@std@@CAXPEAV123@@Z|msvcp90.dll|?_Locimp_dtor@_Locimp@locale@std@@CAXPEAV123@@Z
+msvcm90.dll|?_Locinfo_Addcats@_Locinfo@std@@SAAEAV12@PEAV12@HPEBD@Z|msvcp90.dll|?_Locinfo_Addcats@_Locinfo@std@@SAAEAV12@PEAV12@HPEBD@Z
+msvcm90.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@AEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@@Z|msvcp90.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@AEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@@Z
+msvcm90.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@HPEBD@Z|msvcp90.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@HPEBD@Z
+msvcm90.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@PEBD@Z|msvcp90.dll|?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@PEBD@Z
+msvcm90.dll|?_Locinfo_dtor@_Locinfo@std@@SAXPEAV12@@Z|msvcp90.dll|?_Locinfo_dtor@_Locinfo@std@@SAXPEAV12@@Z
+msvcm90.dll|?_Mbrtowc@@YAHPEAGPEBD_KPEAHPEBU_Cvtvec@@@Z|msvcp90.dll|_Mbrtowc
+msvcm90.dll|?_Mbrtowc@@YAHPEA_WPEBD_KPEAHPEBU_Cvtvec@@@Z|msvcp90.dll|_Mbrtowc
+msvcm90.dll|?_Setgloballocale@locale@std@@CAXPEAX@Z|msvcp90.dll|?_Setgloballocale@locale@std@@CAXPEAX@Z
+msvcm90.dll|?_Sync_func@ios_base@std@@CAAEA_NXZ|msvcp90.dll|?_Sync_func@ios_base@std@@CAAEA_NXZ
+msvcm90.dll|?_Wcerr_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ|msvcp90.dll|?_Wcerr_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ
+msvcm90.dll|?_Wcerr_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ|msvcp90.dll|?_Wcerr_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ
+msvcm90.dll|?_Wcin_func@std@@YAAEAV?$basic_istream@GU?$char_traits@G@std@@@1@XZ|msvcp90.dll|?_Wcin_func@std@@YAAEAV?$basic_istream@GU?$char_traits@G@std@@@1@XZ
+msvcm90.dll|?_Wcin_func@std@@YAAEAV?$basic_istream@_WU?$char_traits@_W@std@@@1@XZ|msvcp90.dll|?_Wcin_func@std@@YAAEAV?$basic_istream@_WU?$char_traits@_W@std@@@1@XZ
+msvcm90.dll|?_Wclog_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ|msvcp90.dll|?_Wclog_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ
+msvcm90.dll|?_Wclog_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ|msvcp90.dll|?_Wclog_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ
+msvcm90.dll|?_Wcout_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ|msvcp90.dll|?_Wcout_func@std@@YAAEAV?$basic_ostream@GU?$char_traits@G@std@@@1@XZ
+msvcm90.dll|?_Wcout_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ|msvcp90.dll|?_Wcout_func@std@@YAAEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@XZ
+msvcm90.dll|?_Wcrtomb@@YAHPEADGPEAHPEBU_Cvtvec@@@Z|msvcp90.dll|_Wcrtomb
+msvcm90.dll|?_Wcrtomb@@YAHPEAD_WPEAHPEBU_Cvtvec@@@Z|msvcp90.dll|_Wcrtomb
+msvcm90.dll|?__Wcrtomb_lk@@YAHPEAD_WPEAHPEBU_Cvtvec@@@Z|msvcp90.dll|_Wcrtomb
+msvcm90.dll|?_beginthread@@YA_KP6MXPEAX@ZI0@Z|ucrtbase.dll|_beginthread
+msvcm90.dll|?_beginthreadex@@YA_KPEAXIP6MI0@Z0IPEAI@Z|ucrtbase.dll|_beginthreadex
+msvcm90.dll|?_fpieee_flt@@YAHKPEAU_EXCEPTION_POINTERS@@P6MHPEAU_FPIEEE_RECORD@@@Z@Z|ucrtbase.dll|_fpieee_flt
+msvcm90.dll|?_set_purecall_handler@@YAP6MXXZP6MXXZ@Z|vcruntime140.dll|_set_purecall_handler
+msvcm90.dll|?_uncaught_exception_m@std@@YA_NXZ|vcruntime140.dll|__uncaught_exception
+msvcm90.dll|?classic@locale@std@@SAAEBV12@XZ|msvcp90.dll|?classic@locale@std@@SAAEBV12@XZ
+msvcm90.dll|?empty@locale@std@@SA?AV12@XZ|msvcp90.dll|?empty@locale@std@@SA?AV12@XZ
+msvcm90.dll|?global@locale@std@@SA?AV12@AEBV12@@Z|msvcp90.dll|?global@locale@std@@SA?AV12@AEBV12@@Z
+msvcm90.dll|?resetiosflags@std@@YA?AU?$_Smanip@H@1@H@Z|msvcp90.dll|?resetiosflags@std@@YA?AU?$_Smanip@H@1@H@Z
+msvcm90.dll|?setbase@std@@YA?AU?$_Smanip@H@1@H@Z|msvcp90.dll|?setbase@std@@YA?AU?$_Smanip@H@1@H@Z
+msvcm90.dll|?setiosflags@std@@YA?AU?$_Smanip@H@1@H@Z|msvcp90.dll|?setiosflags@std@@YA?AU?$_Smanip@H@1@H@Z
+msvcm90.dll|?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z|msvcp90.dll|?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z
+msvcm90.dll|?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z|msvcp90.dll|?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z"#
+
+/// Return the symbol name for `FnPtr` slot `id` (`0..EXPORT_COUNT`).
+pub fn export_name_by_id(id: u64) -> Option<str> {
+    if id < EXPORT_COUNT { .Some(EXPORT_NAMES[id]) } else { .None }
+}
+
+/// Return the DLL membership bitmask for `FnPtr` slot `id`.
+pub fn export_dll_mask_by_id(id: u64) -> u8 {
+    if id < EXPORT_COUNT { EXPORT_DLL_MASKS[id] } else { 0u8 }
+}
+
+/// Return the fixed ordinal for `FnPtr` slot `id`, if any (`mfc140u.dll`).
+pub fn ordinal_for_id(id: u64) -> Option<u16> {
+    for i in 0u64..ORDINAL_COUNT {
+        if MFC_ORD_IDS[i].to_u64() == id { return .Some(MFC_ORD_NUMS[i]) }
+    }
+    .None
+}
+
+/// Return the `FnPtr` slot ID for `mfc140u.dll` fixed ordinal `ord`.
+pub fn export_id_by_ordinal(ord: u16) -> Option<u64> {
+    for i in 0u64..ORDINAL_COUNT {
+        if MFC_ORD_NUMS[i] == ord { return .Some(MFC_ORD_IDS[i].to_u64()) }
+    }
+    .None
+}
+
+priv fn dll_bit_for_name(dll: str) -> u8 {
+    if dll == DLL_VCRUNTIME140 { return DLL_BIT_VCRUNTIME140 }
+    if dll == DLL_UCRTBASE { return DLL_BIT_UCRTBASE }
+    if dll == DLL_MFC140U { return DLL_BIT_MFC140U }
+    if dll == DLL_MSVCM80 { return DLL_BIT_MSVCM80 }
+    if dll == DLL_MSVCM90 { return DLL_BIT_MSVCM90 }
+    if dll == DLL_MSVCIRT { return DLL_BIT_MSVCIRT }
+    if dll == DLL_VCCORLIB140 || dll == "vccorlib140d.dll" || dll == "vccorlib140_app.dll" { return DLL_BIT_VCCORLIB140 }
+    0u8
+}
+
+/// Look up the `FnPtr` slot ID for `(dll, name)` (canonical lowercase DLL name).
+pub fn export_id_by_name(dll: str, name: str) -> Option<u64> {
+    let bit = dll_bit_for_name(dll)
+    if bit == 0u8 { return .None }
+    for i in 0u64..EXPORT_COUNT {
+        if (EXPORT_DLL_MASKS[i] & bit) != 0u8 && EXPORT_NAMES[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Return the default synthetic dispatch VA for `FnPtr` slot `id`.
+pub fn export_token(id: u64) -> Option<u64> {
+    if id < EXPORT_COUNT { .Some(DISPATCH_BASE + id * DISPATCH_STRIDE) } else { .None }
+}
+
+/// Decode an exported `FnPtr` slot ID from `va` rooted at `(base, stride)`.
+pub fn export_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if delta % stride != 0u64 { return .None }
+    let id = delta / stride
+    if id < EXPORT_COUNT { .Some(id) } else { .None }
+}
+
+/// Decode an exported `FnPtr` slot ID from `va` in the default slot `0x70` band.
+pub fn export_id_from_va(va: u64) -> Option<u64> {
+    export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// Decode an internal thunk ID (`0..THUNK_COUNT`) from `va` rooted at `(base, stride)`.
+pub fn thunk_id_from_va_at(base: u64, stride: u64, va: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 { return .None }
+    let .Some(tbase) = checked_add64(base, THUNK_BASE_OFFSET) else { return .None }
+    if va < tbase { return .None }
+    let delta = va - tbase
+    if delta % stride != 0u64 { return .None }
+    let id = delta / stride
+    if id < THUNK_COUNT { .Some(id) } else { .None }
+}
+
+/// Decode an internal thunk ID (`0..THUNK_COUNT`) from `va` in the default band.
+pub fn thunk_id_from_va(va: u64) -> Option<u64> {
+    thunk_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
+}
+
+/// True iff `va` is a default exported `FnPtr` token or internal thunk token.
+pub fn is_dispatch_va(va: u64) -> bool {
+    export_id_from_va(va).is_some() || thunk_id_from_va(va).is_some()
+}
+
+/// True iff `va` is a default internal thunk token.
+pub fn is_thunk_va(va: u64) -> bool {
+    thunk_id_from_va(va).is_some()
+}
+
+/// True iff `FnPtr` slot `id` reads or returns floating-point values in XMM registers.
+pub fn export_uses_xmm(id: u64) -> bool {
+    if id < EXPORT_COUNT { (EXPORT_XMM_FLAGS[id] & 1u8) != 0u8 } else { false }
+}
+
+/// True iff `FnPtr` slot `id` returns its result in `XMM0`.
+pub fn export_returns_xmm0(id: u64) -> bool {
+    if id < EXPORT_COUNT { (EXPORT_XMM_FLAGS[id] & 2u8) != 0u8 } else { false }
+}
+
+priv fn reg_has_direct_concrete(
+    reg: win32_abi_core.DllRegistry,
+    dll: str,
+    key: win32_abi_core.ExportKey,
+) -> bool {
+    if !reg.contains_direct(dll, key) { return false }
+    if (try reg.resolve_detailed(dll, key)) is .Ok(res) {
+        if res.hops != 0u64 { return false }
+        return match res.target {
+            .FnPtr(_) | .DataPtr(_) => true
+            .Forward { .. } | .WineStub { .. } => false
+        }
+    }
+    false
+}
+
+priv fn reg_try_fn(
+    mut reg: win32_abi_core.DllRegistry,
+    dll: str,
+    name: str,
+    va: u64,
+) -> u64 {
+    let k = win32_abi_core.ExportKey.Name(name.clone())
+    if reg_has_direct_concrete(reg, dll, k) { return 0u64 }
+    reg.register_export(dll, win32_abi_core.ExportKey.Name(name.clone()), .FnPtr(va))
+    1u64
+}
+
+/// Register all 708 `FnPtr` slots (751 `(dll, name)` bindings incl. 43 shared
+/// `msvcm80`/`msvcm90`), 28 `mfc140u.dll` fixed ordinals, and 197 `.Forward`
+/// entries rooted at `(base, stride)`. Skips any `(dll, key)` already
+/// concretely registered (`.FnPtr` / `.DataPtr` at 0 hops). Returns count added.
+pub fn register_exports_at(
+    mut reg: win32_abi_core.DllRegistry,
+    base: u64,
+    stride: u64,
+) -> u64 fails { RegisterError } {
+    if base == 0u64 { fail .NullBase }
+    if stride == 0u64 { fail .ZeroStride }
+    let .Some(tbase) = checked_add64(base, THUNK_BASE_OFFSET) else { fail .AddressOverflow }
+    let .Some(tspan) = checked_mul64(THUNK_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add64(tbase, tspan).is_none() { fail .AddressOverflow }
+    let .Some(espan) = checked_mul64(EXPORT_COUNT, stride) else { fail .AddressOverflow }
+    if checked_add64(base, espan).is_none() { fail .AddressOverflow }
+    if espan > THUNK_BASE_OFFSET { fail .AddressOverflow }
+
+    let added: u64 = 0u64
+    for i in 0u64..EXPORT_COUNT {
+        let mask = EXPORT_DLL_MASKS[i]
+        let name = EXPORT_NAMES[i]
+        let va = base + i * stride
+        if (mask & DLL_BIT_VCRUNTIME140) != 0u8 { added += reg_try_fn(mut reg, DLL_VCRUNTIME140, name, va) }
+        if (mask & DLL_BIT_UCRTBASE) != 0u8 { added += reg_try_fn(mut reg, DLL_UCRTBASE, name, va) }
+        if (mask & DLL_BIT_MFC140U) != 0u8 { added += reg_try_fn(mut reg, DLL_MFC140U, name, va) }
+        if (mask & DLL_BIT_MSVCM80) != 0u8 { added += reg_try_fn(mut reg, DLL_MSVCM80, name, va) }
+        if (mask & DLL_BIT_MSVCM90) != 0u8 { added += reg_try_fn(mut reg, DLL_MSVCM90, name, va) }
+        if (mask & DLL_BIT_MSVCIRT) != 0u8 { added += reg_try_fn(mut reg, DLL_MSVCIRT, name, va) }
+        if (mask & DLL_BIT_VCCORLIB140) != 0u8 { added += reg_try_fn(mut reg, DLL_VCCORLIB140, name, va) }
+    }
+    for i in 0u64..ORDINAL_COUNT {
+        let ord = MFC_ORD_NUMS[i]
+        let id = MFC_ORD_IDS[i].to_u64()
+        let key = win32_abi_core.ExportKey.Ordinal(ord)
+        if !reg_has_direct_concrete(reg, DLL_MFC140U, key) {
+            reg.register_export(DLL_MFC140U, win32_abi_core.ExportKey.Ordinal(ord), .FnPtr(base + id * stride))
+            added += 1u64
+        }
+    }
+    for line in FORWARD_DATA.lines() {
+        let parts = line.split("|")
+        if parts.len() == 4u64 {
+            let sd = parts[0u64]
+            let sn = parts[1u64]
+            let td = parts[2u64]
+            let tn = parts[3u64]
+            let key = win32_abi_core.ExportKey.Name(sn.clone())
+            if !reg_has_direct_concrete(reg, sd, key) {
+                reg.register_forward(sd, win32_abi_core.ExportKey.Name(sn.clone()), td, win32_abi_core.ExportKey.Name(tn.clone()))
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+/// Register all `FnPtr`, ordinal, and `.Forward` entries at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
+pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
+    (try register_exports_at(mut reg, DISPATCH_BASE, DISPATCH_STRIDE)).ok() ?? 0u64
+}
+
+/// Register all 54 `msvcirt.dll` `DataPtr` exports from `state`, skipping already-concrete entries.
+pub fn register_data_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: CrtResidualState,
+) -> u64 {
+    let added: u64 = 0u64
+    for entry in data_exports(state) {
+        let key = win32_abi_core.ExportKey.Name(entry.name.clone())
+        if !reg_has_direct_concrete(reg, entry.dll, key) {
+            reg.register_export(entry.dll, win32_abi_core.ExportKey.Name(entry.name.clone()), .DataPtr(entry.va))
+            added += 1u64
+        }
+    }
+    added
+}
+
+/// Register all `FnPtr`, ordinal, `.Forward`, and `DataPtr` entries at default band.
+pub fn register_all_exports(
+    mut reg: win32_abi_core.DllRegistry,
+    state: CrtResidualState,
+) -> u64 {
+    register_exports(mut reg) + register_data_exports(mut reg, state)
+}

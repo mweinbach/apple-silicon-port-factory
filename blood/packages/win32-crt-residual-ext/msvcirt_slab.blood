@@ -1,0 +1,465 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/msvcirt.rs and Wine 11.23 / 12.0-rc2
+// dlls/msvcirt/{msvcirt.c,msvcirt.h,msvcirt.spec}.
+// Copyright (C) 2007 Alexandre Julliard.
+// Copyright (C) 2015-2016 Iván Matellanes.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `msvcirt.dll` MSVC x64 struct offsets, static vtable/vbtable/global slab
+/// initialization, `data_exports` catalog (54 `DataPtr`s), unmangled C exports
+/// (`_mtlock`, `_mtunlock`, `__dummy_export`), `exception`/`logic_error`, and
+/// `Iostream_init`.
+namespace win32_crt_residual_ext
+
+priv const IRT_RESERVE_SIZE: u64 = 512u64
+priv const IRT_STATEBUF_SIZE: u64 = 8u64
+
+priv const IOSTATE_GOODBIT: i32 = 0x0i32
+priv const IOSTATE_EOFBIT: i32 = 0x1i32
+priv const IOSTATE_FAILBIT: i32 = 0x2i32
+priv const IOSTATE_BADBIT: i32 = 0x4i32
+
+priv const OPENMODE_IN: i32 = 0x1i32
+priv const OPENMODE_OUT: i32 = 0x2i32
+priv const OPENMODE_ATE: i32 = 0x4i32
+priv const OPENMODE_APP: i32 = 0x8i32
+priv const OPENMODE_TRUNC: i32 = 0x10i32
+priv const OPENMODE_NOCREATE: i32 = 0x20i32
+priv const OPENMODE_NOREPLACE: i32 = 0x40i32
+priv const OPENMODE_BINARY: i32 = 0x80i32
+
+priv const SEEKDIR_BEG: i32 = 0i32
+priv const SEEKDIR_CUR: i32 = 1i32
+priv const SEEKDIR_END: i32 = 2i32
+
+priv const FLAGS_SKIPWS: i32 = 0x1i32
+priv const FLAGS_LEFT: i32 = 0x2i32
+priv const FLAGS_RIGHT: i32 = 0x4i32
+priv const FLAGS_INTERNAL: i32 = 0x8i32
+priv const FLAGS_DEC: i32 = 0x10i32
+priv const FLAGS_OCT: i32 = 0x20i32
+priv const FLAGS_HEX: i32 = 0x40i32
+priv const FLAGS_SHOWBASE: i32 = 0x80i32
+priv const FLAGS_UPPERCASE: i32 = 0x200i32
+priv const FLAGS_SHOWPOS: i32 = 0x400i32
+priv const FLAGS_SCIENTIFIC: i32 = 0x800i32
+priv const FLAGS_FIXED: i32 = 0x1000i32
+priv const FLAGS_UNITBUF: i32 = 0x2000i32
+priv const FLAGS_STDIO: i32 = 0x4000i32
+
+priv const IOS_ADJUSTFIELD_VAL: i32 = FLAGS_LEFT | FLAGS_RIGHT | FLAGS_INTERNAL
+priv const IOS_BASEFIELD_VAL: i32 = FLAGS_DEC | FLAGS_OCT | FLAGS_HEX
+priv const IOS_FLOATFIELD_VAL: i32 = FLAGS_SCIENTIFIC | FLAGS_FIXED
+
+// Streambuf (0x88 = 136 bytes on x64)
+priv const SB_SIZE: u64 = 0x88u64
+priv const SB_VTABLE: u64 = 0x00u64
+priv const SB_ALLOCATED: u64 = 0x08u64
+priv const SB_UNBUFFERED: u64 = 0x0Cu64
+priv const SB_STORED_CHAR: u64 = 0x10u64
+priv const SB_BASE: u64 = 0x18u64
+priv const SB_EBUF: u64 = 0x20u64
+priv const SB_PBASE: u64 = 0x28u64
+priv const SB_PPTR: u64 = 0x30u64
+priv const SB_EPPTR: u64 = 0x38u64
+priv const SB_EBACK: u64 = 0x40u64
+priv const SB_GPTR: u64 = 0x48u64
+priv const SB_EGPTR: u64 = 0x50u64
+priv const SB_DO_LOCK: u64 = 0x58u64
+priv const SB_LOCK: u64 = 0x60u64
+
+// Filebuf (0x90 = 144 bytes)
+priv const FB_SIZE: u64 = 0x90u64
+priv const FB_FD: u64 = 0x88u64
+priv const FB_CLOSE_FLAG: u64 = 0x8Cu64
+
+// Strstreambuf (0xA8 = 168 bytes)
+priv const SSB_SIZE: u64 = 0xA8u64
+priv const SSB_DYNAMIC: u64 = 0x88u64
+priv const SSB_INCREASE: u64 = 0x8Cu64
+priv const SSB_UNKNOWN: u64 = 0x90u64
+priv const SSB_CONSTANT: u64 = 0x94u64
+priv const SSB_F_ALLOC: u64 = 0x98u64
+priv const SSB_F_FREE: u64 = 0xA0u64
+
+// Stdiobuf (0x90 = 144 bytes)
+priv const STB_SIZE: u64 = 0x90u64
+priv const STB_FILE: u64 = 0x88u64
+
+// Ios (0x70 = 112 bytes)
+priv const IOS_SIZE: u64 = 0x70u64
+priv const IOS_VTABLE: u64 = 0x00u64
+priv const IOS_SB: u64 = 0x08u64
+priv const IOS_STATE: u64 = 0x10u64
+priv const IOS_SPECIAL: u64 = 0x14u64 // 4 * 4 = 16 bytes
+priv const IOS_DELBUF: u64 = 0x24u64
+priv const IOS_TIE: u64 = 0x28u64
+priv const IOS_FLAGS: u64 = 0x30u64
+priv const IOS_PRECISION: u64 = 0x34u64
+priv const IOS_FILL: u64 = 0x38u64
+priv const IOS_WIDTH: u64 = 0x3Cu64
+priv const IOS_DO_LOCK: u64 = 0x40u64
+priv const IOS_LOCK: u64 = 0x48u64
+
+// Ostream (16 bytes), Istream (16 bytes), Iostream (32 bytes)
+priv const OS_SIZE: u64 = 16u64
+priv const OS_VBTABLE: u64 = 0u64
+priv const OS_UNKNOWN: u64 = 8u64
+
+priv const IS_SIZE: u64 = 16u64
+priv const IS_VBTABLE: u64 = 0u64
+priv const IS_EXTRACT_DELIM: u64 = 8u64
+priv const IS_COUNT: u64 = 12u64
+
+priv const IO_SIZE: u64 = 32u64
+priv const IO_BASE1: u64 = 0u64
+priv const IO_BASE2: u64 = 16u64
+
+// LegacyException (24 bytes)
+priv const LEXC_SIZE: u64 = 24u64
+priv const LEXC_VTABLE: u64 = 0u64
+priv const LEXC_WHAT: u64 = 8u64
+priv const LEXC_DO_FREE: u64 = 16u64
+
+priv fn write_sb_vtbl(
+    st: CrtResidualState,
+    va: u64,
+    vdtor: u64,
+    sync: u64,
+    setbuf: u64,
+    seekoff: u64,
+    overflow: u64,
+    underflow: u64,
+    pbackfail: u64,
+    doalloc: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(va + 0u64, thunk_va(st, vdtor))
+    wr_u64(va + 8u64, thunk_va(st, sync))
+    wr_u64(va + 16u64, thunk_va(st, setbuf))
+    wr_u64(va + 24u64, thunk_va(st, seekoff))
+    wr_u64(va + 32u64, thunk_va(st, TH_IRT_SB_SEEKPOS))
+    wr_u64(va + 40u64, thunk_va(st, TH_IRT_SB_XSPUTN))
+    wr_u64(va + 48u64, thunk_va(st, TH_IRT_SB_XSGETN))
+    wr_u64(va + 56u64, thunk_va(st, overflow))
+    wr_u64(va + 64u64, thunk_va(st, underflow))
+    wr_u64(va + 72u64, thunk_va(st, pbackfail))
+    wr_u64(va + 80u64, thunk_va(st, doalloc))
+}
+
+priv fn init_zero_ios_at(va: u64, vt_ios: u64) needs { port_guest_mem.GuestMemSys } {
+    guest_zero(va, IOS_SIZE)
+    wr_u64(va + IOS_VTABLE, vt_ios)
+    wr_i32(va + IOS_STATE, IOSTATE_GOODBIT)
+    wr_i32(va + IOS_FLAGS, FLAGS_SKIPWS | FLAGS_DEC)
+    wr_i32(va + IOS_PRECISION, 6i32)
+    wr_u8(va + IOS_FILL, 0x20u8)
+    wr_i32(va + IOS_WIDTH, 0i32)
+    wr_i32(va + IOS_DO_LOCK, -1i32)
+    let _ = (try win32_rt_base.CritSec.init(va + IOS_LOCK, 0u32)).is_ok()
+}
+
+priv fn alloc_i32_slot(mut st: CrtResidualState, val: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(va) = arena_alloc(mut st, 4u64, 4u64) else { return .None }
+    wr_i32(va, val)
+    .Some(va)
+}
+
+priv fn init_msvcirt_slab(mut st: CrtResidualState) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(vt_sb) = arena_alloc(mut st, 88u64, 8u64) else { return false }
+    let .Some(vt_fb) = arena_alloc(mut st, 88u64, 8u64) else { return false }
+    let .Some(vt_ssb) = arena_alloc(mut st, 88u64, 8u64) else { return false }
+    let .Some(vt_stb) = arena_alloc(mut st, 88u64, 8u64) else { return false }
+    write_sb_vtbl(st, vt_sb, TH_IRT_STREAMBUF_VDTOR, TH_IRT_SB_SYNC, TH_IRT_SB_SETBUF, TH_IRT_SB_SEEKOFF, TH_IRT_SB_OVERFLOW, TH_IRT_SB_UNDERFLOW, TH_IRT_SB_PBACKFAIL, TH_IRT_SB_DOALLOCATE)
+    write_sb_vtbl(st, vt_fb, TH_IRT_FILEBUF_VDTOR, TH_IRT_FB_SYNC, TH_IRT_SB_SETBUF, TH_IRT_FB_SEEKOFF, TH_IRT_FB_OVERFLOW, TH_IRT_FB_UNDERFLOW, TH_IRT_SB_PBACKFAIL, TH_IRT_SB_DOALLOCATE)
+    write_sb_vtbl(st, vt_ssb, TH_IRT_STRSTREAMBUF_VDTOR, TH_IRT_SSB_SYNC, TH_IRT_SSB_SETBUF, TH_IRT_SSB_SEEKOFF, TH_IRT_SSB_OVERFLOW, TH_IRT_SSB_UNDERFLOW, TH_IRT_SB_PBACKFAIL, TH_IRT_SSB_DOALLOCATE)
+    write_sb_vtbl(st, vt_stb, TH_IRT_STDIOBUF_VDTOR, TH_IRT_STB_SYNC, TH_IRT_SB_SETBUF, TH_IRT_STB_SEEKOFF, TH_IRT_STB_OVERFLOW, TH_IRT_STB_UNDERFLOW, TH_IRT_STB_PBACKFAIL, TH_IRT_SB_DOALLOCATE)
+
+    let .Some(vt_ios) = arena_alloc(mut st, 8u64, 8u64) else { return false }
+    wr_u64(vt_ios, thunk_va(st, TH_IRT_IOS_VDTOR))
+    let .Some(vt_os) = arena_alloc(mut st, 8u64, 8u64) else { return false }
+    wr_u64(vt_os, thunk_va(st, TH_IRT_OSTREAM_VDTOR))
+    let .Some(vt_is) = arena_alloc(mut st, 8u64, 8u64) else { return false }
+    wr_u64(vt_is, thunk_va(st, TH_IRT_ISTREAM_VDTOR))
+    let .Some(vt_io) = arena_alloc(mut st, 8u64, 8u64) else { return false }
+    wr_u64(vt_io, thunk_va(st, TH_IRT_IOSTREAM_VDTOR))
+
+    let .Some(vt_exc) = arena_alloc(mut st, 16u64, 8u64) else { return false }
+    wr_u64(vt_exc, thunk_va(st, TH_IRT_EXCEPTION_VDTOR))
+    wr_u64(vt_exc + 8u64, thunk_va(st, TH_IRT_EXC_WHAT))
+    let .Some(vt_logic) = arena_alloc(mut st, 16u64, 8u64) else { return false }
+    wr_u64(vt_logic, thunk_va(st, TH_IRT_EXCEPTION_VDTOR))
+    wr_u64(vt_logic + 8u64, thunk_va(st, TH_IRT_EXC_WHAT))
+
+    let .Some(vbt_os) = arena_alloc(mut st, 8u64, 4u64) else { return false }
+    wr_i32(vbt_os, 0i32)
+    wr_i32(vbt_os + 4u64, 16i32)
+    let .Some(vbt_is) = arena_alloc(mut st, 8u64, 4u64) else { return false }
+    wr_i32(vbt_is, 0i32)
+    wr_i32(vbt_is + 4u64, 16i32)
+    let .Some(vbt_io_is) = arena_alloc(mut st, 8u64, 4u64) else { return false }
+    wr_i32(vbt_io_is, 0i32)
+    wr_i32(vbt_io_is + 4u64, 32i32)
+    let .Some(vbt_io_os) = arena_alloc(mut st, 8u64, 4u64) else { return false }
+    wr_i32(vbt_io_os, 0i32)
+    wr_i32(vbt_io_os + 4u64, 16i32)
+
+    let .Some(adjustfield) = alloc_i32_slot(mut st, IOS_ADJUSTFIELD_VAL) else { return false }
+    let .Some(basefield) = alloc_i32_slot(mut st, IOS_BASEFIELD_VAL) else { return false }
+    let .Some(floatfield) = alloc_i32_slot(mut st, IOS_FLOATFIELD_VAL) else { return false }
+    let .Some(flockc_init) = alloc_i32_slot(mut st, 1i32) else { return false }
+    let .Some(sunk) = alloc_i32_slot(mut st, 0i32) else { return false }
+    let .Some(x_lockc) = arena_alloc(mut st, win32_rt_base.CRITSEC_SIZE, 8u64) else { return false }
+    let _ = (try win32_rt_base.CritSec.init(x_lockc, 0u32)).is_ok()
+    let .Some(x_maxbit) = alloc_i32_slot(mut st, 0x8000i32) else { return false }
+    let .Some(x_curindex) = alloc_i32_slot(mut st, -1i32) else { return false }
+    let .Some(x_statebuf) = arena_alloc(mut st, IRT_STATEBUF_SIZE * 8u64, 8u64) else { return false }
+    let .Some(sh_none) = alloc_i32_slot(mut st, 0x800i32) else { return false }
+    let .Some(sh_read) = alloc_i32_slot(mut st, 0xA00i32) else { return false }
+    let .Some(sh_write) = alloc_i32_slot(mut st, 0xC00i32) else { return false }
+    let .Some(openprot) = alloc_i32_slot(mut st, 420i32) else { return false }
+    let .Some(binary) = alloc_i32_slot(mut st, 0x8000i32) else { return false }
+    let .Some(text) = alloc_i32_slot(mut st, 0x4000i32) else { return false }
+
+    let .Some(cin) = arena_alloc(mut st, IS_SIZE + IOS_SIZE, 8u64) else { return false }
+    wr_u64(cin + IS_VBTABLE, vbt_is)
+    init_zero_ios_at(cin + IS_SIZE, vt_ios)
+    let .Some(cout) = arena_alloc(mut st, OS_SIZE + IOS_SIZE, 8u64) else { return false }
+    wr_u64(cout + OS_VBTABLE, vbt_os)
+    init_zero_ios_at(cout + OS_SIZE, vt_ios)
+    let .Some(cerr) = arena_alloc(mut st, OS_SIZE + IOS_SIZE, 8u64) else { return false }
+    wr_u64(cerr + OS_VBTABLE, vbt_os)
+    init_zero_ios_at(cerr + OS_SIZE, vt_ios)
+    let .Some(clog) = arena_alloc(mut st, OS_SIZE + IOS_SIZE, 8u64) else { return false }
+    wr_u64(clog + OS_VBTABLE, vbt_os)
+    init_zero_ios_at(clog + OS_SIZE, vt_ios)
+
+    let unk_str = alloc_ascii_z(mut st, "Unknown exception")
+    if unk_str == 0u64 { return false }
+
+    st.irt = MsvcirtSlab {
+        vt_exception: vt_exc
+        vt_logic_error: vt_logic
+        vt_streambuf: vt_sb
+        vt_filebuf: vt_fb
+        vt_strstreambuf: vt_ssb
+        vt_stdiobuf: vt_stb
+        vt_ios
+        vt_ostream: vt_os
+        vt_istream: vt_is
+        vt_iostream: vt_io
+        vbt_ostream: vbt_os
+        vbt_istream: vbt_is
+        vbt_iostream_is: vbt_io_is
+        vbt_iostream_os: vbt_io_os
+        adjustfield
+        basefield
+        floatfield
+        flockc_init
+        sunk_with_stdio: sunk
+        x_lockc
+        x_maxbit
+        x_curindex
+        x_statebuf
+        sh_none
+        sh_read
+        sh_write
+        openprot
+        binary
+        text
+        cin
+        cout
+        cerr
+        clog
+        unknown_exc_str: unk_str
+    }
+    true
+}
+
+priv fn push_irt_data(mut out: Vec<win32_crt.CrtDataExport>, name: str, va: u64, size: u64) {
+    out.push(win32_crt.CrtDataExport { dll: DLL_MSVCIRT, name: name.clone(), va, size })
+}
+
+/// Return all 54 `msvcirt.dll` `DataPtr` exports owned by `state`.
+/// Returns an empty `Vec` if `state` has been destroyed.
+pub fn data_exports(state: CrtResidualState) -> Vec<win32_crt.CrtDataExport> {
+    let out: Vec<win32_crt.CrtDataExport> = []
+    if state.destroyed { return out }
+    let s = state.irt
+    // 19 vtables
+    push_irt_data(mut out, "??_7exception@@6B@", s.vt_exception, 16u64)
+    push_irt_data(mut out, "??_7logic_error@@6B@", s.vt_logic_error, 16u64)
+    push_irt_data(mut out, "??_7streambuf@@6B@", s.vt_streambuf, 88u64)
+    push_irt_data(mut out, "??_7filebuf@@6B@", s.vt_filebuf, 88u64)
+    push_irt_data(mut out, "??_7strstreambuf@@6B@", s.vt_strstreambuf, 88u64)
+    push_irt_data(mut out, "??_7stdiobuf@@6B@", s.vt_stdiobuf, 88u64)
+    push_irt_data(mut out, "??_7ios@@6B@", s.vt_ios, 8u64)
+    push_irt_data(mut out, "??_7ostream@@6B@", s.vt_ostream, 8u64)
+    push_irt_data(mut out, "??_7ostream_withassign@@6B@", s.vt_ostream, 8u64)
+    push_irt_data(mut out, "??_7ostrstream@@6B@", s.vt_ostream, 8u64)
+    push_irt_data(mut out, "??_7ofstream@@6B@", s.vt_ostream, 8u64)
+    push_irt_data(mut out, "??_7istream@@6B@", s.vt_istream, 8u64)
+    push_irt_data(mut out, "??_7istream_withassign@@6B@", s.vt_istream, 8u64)
+    push_irt_data(mut out, "??_7istrstream@@6B@", s.vt_istream, 8u64)
+    push_irt_data(mut out, "??_7ifstream@@6B@", s.vt_istream, 8u64)
+    push_irt_data(mut out, "??_7iostream@@6B@", s.vt_iostream, 8u64)
+    push_irt_data(mut out, "??_7strstream@@6B@", s.vt_iostream, 8u64)
+    push_irt_data(mut out, "??_7stdiostream@@6B@", s.vt_iostream, 8u64)
+    push_irt_data(mut out, "??_7fstream@@6B@", s.vt_iostream, 8u64)
+    // 16 vbtables
+    push_irt_data(mut out, "??_8ostream@@7B@", s.vbt_ostream, 8u64)
+    push_irt_data(mut out, "??_8ostream_withassign@@7B@", s.vbt_ostream, 8u64)
+    push_irt_data(mut out, "??_8ostrstream@@7B@", s.vbt_ostream, 8u64)
+    push_irt_data(mut out, "??_8ofstream@@7B@", s.vbt_ostream, 8u64)
+    push_irt_data(mut out, "??_8istream@@7B@", s.vbt_istream, 8u64)
+    push_irt_data(mut out, "??_8istream_withassign@@7B@", s.vbt_istream, 8u64)
+    push_irt_data(mut out, "??_8istrstream@@7B@", s.vbt_istream, 8u64)
+    push_irt_data(mut out, "??_8ifstream@@7B@", s.vbt_istream, 8u64)
+    push_irt_data(mut out, "??_8iostream@@7Bistream@@@", s.vbt_iostream_is, 8u64)
+    push_irt_data(mut out, "??_8iostream@@7Bostream@@@", s.vbt_iostream_os, 8u64)
+    push_irt_data(mut out, "??_8fstream@@7Bistream@@@", s.vbt_iostream_is, 8u64)
+    push_irt_data(mut out, "??_8fstream@@7Bostream@@@", s.vbt_iostream_os, 8u64)
+    push_irt_data(mut out, "??_8stdiostream@@7Bistream@@@", s.vbt_iostream_is, 8u64)
+    push_irt_data(mut out, "??_8stdiostream@@7Bostream@@@", s.vbt_iostream_os, 8u64)
+    push_irt_data(mut out, "??_8strstream@@7Bistream@@@", s.vbt_iostream_is, 8u64)
+    push_irt_data(mut out, "??_8strstream@@7Bostream@@@", s.vbt_iostream_os, 8u64)
+    // 19 static globals
+    push_irt_data(mut out, "?adjustfield@ios@@2JB", s.adjustfield, 4u64)
+    push_irt_data(mut out, "?basefield@ios@@2JB", s.basefield, 4u64)
+    push_irt_data(mut out, "?floatfield@ios@@2JB", s.floatfield, 4u64)
+    push_irt_data(mut out, "?fLockcInit@ios@@0HA", s.flockc_init, 4u64)
+    push_irt_data(mut out, "?sunk_with_stdio@ios@@0HA", s.sunk_with_stdio, 4u64)
+    push_irt_data(mut out, "?x_lockc@ios@@0U_CRT_CRITICAL_SECTION@@A", s.x_lockc, win32_rt_base.CRITSEC_SIZE)
+    push_irt_data(mut out, "?x_maxbit@ios@@0JA", s.x_maxbit, 4u64)
+    push_irt_data(mut out, "?x_curindex@ios@@0HA", s.x_curindex, 4u64)
+    push_irt_data(mut out, "?x_statebuf@ios@@0PAJA", s.x_statebuf, IRT_STATEBUF_SIZE * 8u64)
+    push_irt_data(mut out, "?sh_none@filebuf@@2HB", s.sh_none, 4u64)
+    push_irt_data(mut out, "?sh_read@filebuf@@2HB", s.sh_read, 4u64)
+    push_irt_data(mut out, "?sh_write@filebuf@@2HB", s.sh_write, 4u64)
+    push_irt_data(mut out, "?openprot@filebuf@@2HB", s.openprot, 4u64)
+    push_irt_data(mut out, "?binary@filebuf@@2HB", s.binary, 4u64)
+    push_irt_data(mut out, "?text@filebuf@@2HB", s.text, 4u64)
+    push_irt_data(mut out, "?cin@@3Vistream_withassign@@A", s.cin, IS_SIZE + IOS_SIZE)
+    push_irt_data(mut out, "?cout@@3Vostream_withassign@@A", s.cout, OS_SIZE + IOS_SIZE)
+    push_irt_data(mut out, "?cerr@@3Vostream_withassign@@A", s.cerr, OS_SIZE + IOS_SIZE)
+    push_irt_data(mut out, "?clog@@3Vostream_withassign@@A", s.clog, OS_SIZE + IOS_SIZE)
+    out
+}
+
+priv fn irt_ios_of(stream_base: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if stream_base == 0u64 { return 0u64 }
+    let vbt = rd_u64(stream_base)
+    if vbt == 0u64 { return 0u64 }
+    let off = rd_i32(vbt + 4u64)
+    wrap_offset_u64(stream_base, off.to_i64())
+}
+
+// ---------------------------------------------------------------------------
+// Unmangled C exports & `exception` / `logic_error` / `Iostream_init`
+// ---------------------------------------------------------------------------
+
+priv fn irt_mtlock(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    msvcm_mtxlock(cs_va)
+}
+
+priv fn irt_mtunlock(cs_va: u64) needs { port_guest_mem.GuestMemSys } {
+    msvcm_mtxunlock(cs_va)
+}
+
+priv fn irt_alloc_cstr_dup(src: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if src == 0u64 { return 0u64 }
+    let len = cstr_len(src, MAX_GUEST_STR_SCAN)
+    let dst = win32_crt.CrtAllocator.alloc(len + 1u64, false)
+    if dst != 0u64 { guest_copy(dst, src, len + 1u64) }
+    dst
+}
+
+priv fn irt_exc_ctor(st: CrtResidualState, this_va: u64, name_ptr: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if this_va == 0u64 { return 0u64 }
+    let src = if name_ptr == 0u64 { 0u64 } else { rd_u64(name_ptr) }
+    let dup = irt_alloc_cstr_dup(src)
+    wr_u64(this_va + LEXC_VTABLE, st.irt.vt_exception)
+    wr_u64(this_va + LEXC_WHAT, dup)
+    wr_i32(this_va + LEXC_DO_FREE, if dup != 0u64 { 1i32 } else { 0i32 })
+    wr_u32(this_va + 20u64, 0u32)
+    this_va
+}
+
+priv fn irt_exc_default_ctor(st: CrtResidualState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 {
+        wr_u64(this_va + LEXC_VTABLE, st.irt.vt_exception)
+        wr_u64(this_va + LEXC_WHAT, 0u64)
+        wr_i32(this_va + LEXC_DO_FREE, 0i32)
+        wr_u32(this_va + 20u64, 0u32)
+    }
+    this_va
+}
+
+priv fn irt_exc_copy_ctor(st: CrtResidualState, this_va: u64, rhs: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if this_va == 0u64 { return 0u64 }
+    if rhs == 0u64 { return irt_exc_default_ctor(st, this_va) }
+    let r_what = rd_u64(rhs + LEXC_WHAT)
+    let r_free = rd_i32(rhs + LEXC_DO_FREE)
+    let dup = if r_free != 0i32 { irt_alloc_cstr_dup(r_what) } else { r_what }
+    wr_u64(this_va + LEXC_VTABLE, st.irt.vt_exception)
+    wr_u64(this_va + LEXC_WHAT, dup)
+    wr_i32(this_va + LEXC_DO_FREE, r_free)
+    wr_u32(this_va + 20u64, 0u32)
+    this_va
+}
+
+priv fn irt_exc_dtor(this_va: u64) needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    if this_va == 0u64 { return }
+    let w = rd_u64(this_va + LEXC_WHAT)
+    if rd_i32(this_va + LEXC_DO_FREE) != 0i32 && w != 0u64 {
+        let _ = win32_crt.CrtAllocator.free(w)
+    }
+    wr_u64(this_va + LEXC_WHAT, 0u64)
+    wr_i32(this_va + LEXC_DO_FREE, 0i32)
+}
+
+priv fn irt_exc_vdtor(this_va: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    irt_exc_dtor(this_va)
+    if (flags & 1u32) != 0u32 && this_va != 0u64 {
+        let _ = win32_crt.CrtAllocator.free(this_va)
+    }
+    this_va
+}
+
+priv fn irt_exc_assign(st: CrtResidualState, this_va: u64, rhs: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    if this_va == 0u64 || rhs == 0u64 || this_va == rhs { return this_va }
+    irt_exc_dtor(this_va)
+    irt_exc_copy_ctor(st, this_va, rhs)
+}
+
+priv fn irt_exc_what(st: CrtResidualState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return st.irt.unknown_exc_str }
+    let w = rd_u64(this_va + LEXC_WHAT)
+    if w == 0u64 { st.irt.unknown_exc_str } else { w }
+}
+
+priv fn irt_logic_error_ctor(st: CrtResidualState, this_va: u64, name_ptr: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    let _ = irt_exc_ctor(st, this_va, name_ptr)
+    if this_va != 0u64 { wr_u64(this_va + LEXC_VTABLE, st.irt.vt_logic_error) }
+    this_va
+}
+
+priv fn irt_logic_error_copy_ctor(st: CrtResidualState, this_va: u64, rhs: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+} {
+    let _ = irt_exc_copy_ctor(st, this_va, rhs)
+    if this_va != 0u64 { wr_u64(this_va + LEXC_VTABLE, st.irt.vt_logic_error) }
+    this_va
+}

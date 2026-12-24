@@ -1,0 +1,1161 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/vccorlib140.rs,
+// crates/win32-rt/src/misc/vccorlib140/{geometry,values,projection}.rs, and
+// Wine 11.23 / 12.0-rc2 dlls/vccorlib140/{vccorlib.c,vccorlib140.spec}.
+// Copyright 2012 Piotr Caban for CodeWeavers.
+// Copyright 2025 Piotr Caban.
+// Copyright 2025 Vibhav Pant.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `vccorlib140.dll` value classes & projection: `Windows.Foundation` / XAML
+/// geometry (`Size`, `Rect`, `GridLength`, `RepeatBehavior`, `Duration`,
+/// `Matrix3D`), primitive scalar helpers (`init`, `GetType`, `GetHashCode`,
+/// `Equals`, `ToString`, `GetCmdArguments`), `Platform::Object`,
+/// `Platform::Type` / `TypeName`, `CreateValue`, `__abi_ObjectToString`,
+/// `IntPtr`, `SizeT`, and `Console::WriteLine`.
+namespace win32_crt_residual_ext
+
+// ---------------------------------------------------------------------------
+// 1. Windows.Foundation & XAML geometry
+// ---------------------------------------------------------------------------
+
+priv fn vc_f32_inf() -> f32 { std.f32.from_bits(0x7F80_0000u32) }
+priv fn vc_f32_neg_inf() -> f32 { std.f32.from_bits(0xFF80_0000u32) }
+
+priv fn vc_unpack_point(pt: u64) -> (f32, f32) {
+    (std.f32.from_bits(low_u32(pt)), std.f32.from_bits(low_u32(pt >> 32u64)))
+}
+
+// Select second operand on ties and unordered comparisons (matches VC14 x64).
+priv fn vc_fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+priv fn vc_fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@derive(Copy, Eq)
+priv struct VcRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+priv fn vc_rect_empty() -> VcRect {
+    VcRect { x: vc_f32_inf(), y: vc_f32_inf(), w: vc_f32_neg_inf(), h: vc_f32_neg_inf() }
+}
+
+priv fn vc_rd_rect(va: u64) -> VcRect needs { port_guest_mem.GuestMemSys } {
+    VcRect { x: rd_f32(va), y: rd_f32(va + 4u64), w: rd_f32(va + 8u64), h: rd_f32(va + 12u64) }
+}
+
+priv fn vc_wr_rect(va: u64, r: VcRect) needs { port_guest_mem.GuestMemSys } {
+    wr_f32(va, r.x)
+    wr_f32(va + 4u64, r.y)
+    wr_f32(va + 8u64, r.w)
+    wr_f32(va + 12u64, r.h)
+}
+
+priv fn vc_rect_corners(a: u64, b: u64) -> VcRect {
+    let (ax, ay) = vc_unpack_point(a)
+    let (bx, by) = vc_unpack_point(b)
+    let x = vc_fmin(ax, bx)
+    let y = vc_fmin(ay, by)
+    VcRect { x, y, w: vc_fmax(vc_fmax(ax, bx) - x, 0.0f32), h: vc_fmax(vc_fmax(ay, by) - y, 0.0f32) }
+}
+
+priv fn vc_rect_right_val(r: VcRect) -> f32 {
+    if r.w < 0.0f32 { vc_f32_neg_inf() } else { r.x + r.w }
+}
+
+priv fn vc_rect_bottom_val(r: VcRect) -> f32 {
+    if r.w < 0.0f32 { vc_f32_neg_inf() } else { r.y + r.h }
+}
+
+priv fn vc_rect_overlaps(a: VcRect, b: VcRect) -> bool {
+    a.w >= 0.0f32
+        && b.w >= 0.0f32
+        && vc_rect_right_val(a) >= b.x
+        && vc_rect_right_val(b) >= a.x
+        && vc_rect_bottom_val(a) >= b.y
+        && vc_rect_bottom_val(b) >= a.y
+}
+
+priv fn vc_rect_union_val(a: VcRect, b: VcRect) -> VcRect {
+    if a.w < 0.0f32 { return vc_rect_empty() }
+    if b.w < 0.0f32 { return a }
+    let x = vc_fmin(a.x, b.x)
+    let y = vc_fmin(a.y, b.y)
+    let w = vc_fmax(vc_fmax(vc_rect_right_val(a), vc_rect_right_val(b)) - x, 0.0f32)
+    let ninf = vc_f32_neg_inf()
+    let h = if a.h == ninf || b.h == ninf {
+        ninf
+    } else {
+        vc_fmax(vc_fmax(vc_rect_bottom_val(a), vc_rect_bottom_val(b)) - y, 0.0f32)
+    }
+    VcRect { x, y, w, h }
+}
+
+priv fn vc_empty_size(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    wr_f32(out_va, vc_f32_neg_inf())
+    wr_f32(out_va + 4u64, vc_f32_neg_inf())
+    out_va
+}
+
+priv fn vc_empty_rect(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    vc_wr_rect(out_va, vc_rect_empty())
+    out_va
+}
+
+priv fn vc_rect_points(out_va: u64, a: u64, b: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    vc_wr_rect(out_va, vc_rect_corners(a, b))
+    out_va
+}
+
+priv fn vc_rect_size(out_va: u64, pt: u64, sz: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let (x, y) = vc_unpack_point(pt)
+    let (w, h) = vc_unpack_point(sz)
+    vc_wr_rect(out_va, if w < 0.0f32 { vc_rect_empty() } else { VcRect { x, y, w, h } })
+    out_va
+}
+
+priv fn vc_rect_contains(this_va: u64, pt: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let (x, y) = vc_unpack_point(pt)
+    let r = vc_rd_rect(this_va)
+    if x >= r.x && x - r.w <= r.x && y >= r.y && y - r.h <= r.y { 1u8 } else { 0u8 }
+}
+
+priv fn vc_rect_intersects(this_va: u64, other_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if vc_rect_overlaps(vc_rd_rect(this_va), vc_rd_rect(other_va)) { 1u8 } else { 0u8 }
+}
+
+priv fn vc_rect_intersect(this_va: u64, other_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let a = vc_rd_rect(this_va)
+    let b = vc_rd_rect(other_va)
+    let r = if vc_rect_overlaps(a, b) {
+        let x = vc_fmax(a.x, b.x)
+        let y = vc_fmax(a.y, b.y)
+        VcRect {
+            x, y,
+            w: vc_fmax(vc_fmin(vc_rect_right_val(a), vc_rect_right_val(b)) - x, 0.0f32),
+            h: vc_fmax(vc_fmin(vc_rect_bottom_val(a), vc_rect_bottom_val(b)) - y, 0.0f32),
+        }
+    } else {
+        VcRect { x: a.x, y: a.y, w: -1.0f32, h: -1.0f32 }
+    }
+    vc_wr_rect(this_va, r)
+}
+
+priv fn vc_rect_union_rect(this_va: u64, other_va: u64) needs { port_guest_mem.GuestMemSys } {
+    vc_wr_rect(this_va, vc_rect_union_val(vc_rd_rect(this_va), vc_rd_rect(other_va)))
+}
+
+priv fn vc_rect_union_point(this_va: u64, pt: u64) needs { port_guest_mem.GuestMemSys } {
+    vc_wr_rect(this_va, vc_rect_union_val(vc_rd_rect(this_va), vc_rect_corners(pt, pt)))
+}
+
+priv fn vc_f64_is_finite(v: f64) -> bool {
+    let bits = std.f64.to_bits(v)
+    ((bits >> 52u64) & 0x7FFu64) != 0x7FFu64
+}
+
+priv fn vc_f64_abs(v: f64) -> f64 {
+    std.f64.from_bits(std.f64.to_bits(v) & 0x7FFF_FFFF_FFFF_FFFFu64)
+}
+
+priv fn vc_grid_length(out_va: u64, val: f64, unit: i32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if !vc_f64_is_finite(val) || val < 0.0f64 || unit < 0i32 || unit > 2i32 {
+        return .Err(E_INVALIDARG)
+    }
+    wr_f64(out_va, if unit == 0i32 { 1.0f64 } else { val })
+    wr_i32(out_va + 8u64, unit)
+    .Ok(out_va)
+}
+
+priv fn vc_repeat_count(out_va: u64, count: f64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if !vc_f64_is_finite(count) || count <= 0.0f64 {
+        return .Err(E_INVALIDARG)
+    }
+    wr_f64(out_va, count)
+    wr_i64(out_va + 8u64, 0i64)
+    wr_i32(out_va + 16u64, 0i32)
+    .Ok(out_va)
+}
+
+// Duration: `(kind, ticks)` where `kind` is 0=Automatic, 1=Ticks, 2=Forever.
+priv fn vc_dur_get(va: u64) -> (i32, i64) needs { port_guest_mem.GuestMemSys } {
+    match rd_i32(va + 8u64) {
+        1i32 => (1i32, rd_i64(va))
+        2i32 => (2i32, 0i64)
+        _ => (0i32, 0i64)
+    }
+}
+
+priv fn vc_dur_put(va: u64, kind: i32, ticks: i64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if kind == 1i32 { wr_i64(va, ticks) }
+    wr_i32(va + 8u64, kind)
+    va
+}
+
+priv fn vc_dur_cmp_val(x: (i32, i64), y: (i32, i64)) -> i32 {
+    if x.0 < y.0 { return -1i32 }
+    if x.0 > y.0 { return 1i32 }
+    if x.0 == 1i32 {
+        if x.1 < y.1 { return -1i32 }
+        if x.1 > y.1 { return 1i32 }
+    }
+    0i32
+}
+
+priv fn vc_duration_add(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let x = vc_dur_get(a_va)
+    let y = vc_dur_get(b_va)
+    if x.0 == 1i32 && y.0 == 1i32 {
+        vc_dur_put(out_va, 1i32, wrap_add_i64(x.1, y.1))
+    } else if x.0 == 0i32 || y.0 == 0i32 {
+        vc_dur_put(out_va, 0i32, 0i64)
+    } else {
+        vc_dur_put(out_va, 2i32, 0i64)
+    }
+}
+
+priv fn vc_duration_sub(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let x = vc_dur_get(a_va)
+    let y = vc_dur_get(b_va)
+    if x.0 == 1i32 && y.0 == 1i32 {
+        vc_dur_put(out_va, 1i32, wrap_sub_i64(x.1, y.1))
+    } else if x.0 == 2i32 && y.0 == 1i32 {
+        vc_dur_put(out_va, 2i32, 0i64)
+    } else {
+        vc_dur_put(out_va, 0i32, 0i64)
+    }
+}
+
+priv fn vc_duration_compare(a_va: u64, b_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    vc_dur_cmp_val(vc_dur_get(a_va), vc_dur_get(b_va))
+}
+
+priv fn vc_duration_rel(a_va: u64, b_va: u64, greater: bool, equal: bool) -> u8 needs { port_guest_mem.GuestMemSys } {
+    let x = vc_dur_get(a_va)
+    let y = vc_dur_get(b_va)
+    if (x.0 == 0i32) != (y.0 == 0i32) { return 0u8 }
+    let c = vc_dur_cmp_val(x, y)
+    let wanted = if greater { 1i32 } else { -1i32 }
+    if c == wanted || (equal && c == 0i32) { 1u8 } else { 0u8 }
+}
+
+priv fn vc_rd_mat(va: u64) -> [f64; 16] needs { port_guest_mem.GuestMemSys } {
+    let m: [f64; 16] = [0.0f64; 16]
+    for i in 0u64..16u64 {
+        m[i] = rd_f64(va + i * 8u64)
+    }
+    m
+}
+
+priv fn vc_wr_mat(va: u64, m: [f64; 16]) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..16u64 {
+        wr_f64(va + i * 8u64, m[i])
+    }
+}
+
+priv fn vc_mat_affine(m: [f64; 16]) -> bool {
+    m[3u64] == 0.0f64 && m[7u64] == 0.0f64 && m[11u64] == 0.0f64 && m[15u64] == 1.0f64
+}
+
+priv fn vc_mat_omit(idx: u64) -> (u64, u64, u64) {
+    match idx {
+        0u64 => (1u64, 2u64, 3u64)
+        1u64 => (0u64, 2u64, 3u64)
+        2u64 => (0u64, 1u64, 3u64)
+        _ => (0u64, 1u64, 2u64)
+    }
+}
+
+priv fn vc_mat_cofactor(m: [f64; 16], row: u64, col: u64) -> f64 {
+    let (i, j, k) = vc_mat_omit(row)
+    let (x, y, z) = vc_mat_omit(col)
+    let a = m[i * 4u64 + x] * (m[j * 4u64 + y] * m[k * 4u64 + z] - m[k * 4u64 + y] * m[j * 4u64 + z])
+    let b = m[j * 4u64 + x] * (m[i * 4u64 + y] * m[k * 4u64 + z] - m[k * 4u64 + y] * m[i * 4u64 + z])
+    let c = m[k * 4u64 + x] * (m[i * 4u64 + y] * m[j * 4u64 + z] - m[j * 4u64 + y] * m[i * 4u64 + z])
+    let minor = a - b + c
+    if ((row + col) & 1u64) == 0u64 { minor } else { -minor }
+}
+
+priv fn vc_mat_det(m: [f64; 16]) -> f64 {
+    if vc_mat_affine(m) {
+        vc_mat_cofactor(m, 3u64, 3u64)
+    } else {
+        m[12u64] * vc_mat_cofactor(m, 3u64, 0u64)
+            + m[8u64] * vc_mat_cofactor(m, 2u64, 0u64)
+            + m[4u64] * vc_mat_cofactor(m, 1u64, 0u64)
+            + m[0u64] * vc_mat_cofactor(m, 0u64, 0u64)
+    }
+}
+
+priv fn vc_mat_singular(d: f64) -> bool {
+    vc_f64_abs(d) < std.f64.from_bits(0x3CD4_0000_0000_0001u64)
+}
+
+priv fn vc_matrix_multiply(out_va: u64, a_va: u64, b_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let a = vc_rd_mat(a_va)
+    let b = vc_rd_mat(b_va)
+    let out: [f64; 16] = [0.0f64; 16]
+    for i in 0u64..4u64 {
+        for j in 0u64..4u64 {
+            out[i * 4u64 + j] = a[i * 4u64] * b[j]
+                + a[i * 4u64 + 1u64] * b[4u64 + j]
+                + a[i * 4u64 + 2u64] * b[8u64 + j]
+                + a[i * 4u64 + 3u64] * b[12u64 + j]
+        }
+    }
+    vc_wr_mat(out_va, out)
+    out_va
+}
+
+priv fn vc_matrix_has_inverse(this_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if !vc_mat_singular(vc_mat_det(vc_rd_mat(this_va))) { 1u8 } else { 0u8 }
+}
+
+priv fn vc_matrix_invert(this_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let m = vc_rd_mat(this_va)
+    let det = vc_mat_det(m)
+    if vc_mat_singular(det) { return .Err(E_INVALIDARG) }
+    let recip = 1.0f64 / det
+    let out: [f64; 16] = [0.0f64; 16]
+    if vc_mat_affine(m) {
+        let t0 = m[12u64]
+        let t1 = m[13u64]
+        let t2 = m[14u64]
+        m[12u64] = 0.0f64
+        m[13u64] = 0.0f64
+        m[14u64] = 0.0f64
+        m[15u64] = 1.0f64
+        out[15u64] = 1.0f64
+        for i in 0u64..3u64 {
+            for j in 0u64..3u64 {
+                out[i * 4u64 + j] = vc_mat_cofactor(m, j, i) * recip
+            }
+        }
+        for j in 0u64..3u64 {
+            out[12u64 + j] = -(t0 * out[j] + t1 * out[4u64 + j] + t2 * out[8u64 + j])
+        }
+    } else {
+        for i in 0u64..4u64 {
+            for j in 0u64..4u64 {
+                out[i * 4u64 + j] = vc_mat_cofactor(m, j, i) * recip
+            }
+        }
+    }
+    vc_wr_mat(this_va, out)
+    .Ok(0u64)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Primitive scalar helpers & ToString
+// ---------------------------------------------------------------------------
+
+priv fn vc_val_hash_repeated(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    wrap_mul_i32(rd_u16(va).to_i32(), 0x1_0001i32)
+}
+
+priv fn vc_val_folded(bits: u64) -> i32 {
+    low_i32(bits ^ (bits >> 32u64))
+}
+
+priv fn vc_val_hash_long(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    vc_val_folded(rd_u64(va))
+}
+
+priv fn vc_val_hash_float(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let n = rd_f32(va)
+    if n == 0.0f32 { 0i32 } else { std.f32.to_bits(n).cast_signed() }
+}
+
+priv fn vc_val_hash_double(va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let n = rd_f64(va)
+    if n == 0.0f64 { 0i32 } else { vc_val_folded(std.f64.to_bits(n)) }
+}
+
+// `kind`: 0=u8, 1=u16, 2=u32, 3=u64, 4=f32, 5=f64
+priv fn vc_val_equals_typed(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    other_va: u64,
+    slot: u64,
+    kind: u8,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 || other_va == 0u64 { return .Ok(0u64) }
+    let (hr, prop) = com_call_qi(mut st, mut crt, other_va, st.vc.iid_propval)
+    if hr < 0i32 || prop == 0u64 {
+        return .Err(if hr < 0i32 { hr } else { E_NOINTERFACE })
+    }
+    let (val_va, mark) = scratch_push(mut st, 8u64)
+    if val_va == 0u64 {
+        let _ = com_call_release(mut st, mut crt, prop)
+        return .Err(E_OUTOFMEMORY)
+    }
+    let ghr = low_i32(com_call_slot(mut st, mut crt, prop, slot, val_va, 0u64, 0u64) ?? i32_to_u64(E_NOINTERFACE))
+    let _ = com_call_release(mut st, mut crt, prop)
+    if ghr < 0i32 {
+        scratch_pop(mut st, mark)
+        return .Err(ghr)
+    }
+    let eq = match kind {
+        0u8 => rd_u8(this_va) == rd_u8(val_va)
+        1u8 => rd_u16(this_va) == rd_u16(val_va)
+        2u8 => rd_u32(this_va) == rd_u32(val_va)
+        3u8 => rd_u64(this_va) == rd_u64(val_va)
+        4u8 => rd_f32(this_va) == rd_f32(val_va)
+        _ => rd_f64(this_va) == rd_f64(val_va)
+    }
+    scratch_pop(mut st, mark)
+    .Ok(if eq { 1u64 } else { 0u64 })
+}
+
+priv fn vc_cmd_arguments(mut crt: win32_crt.CrtState, count_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if count_va == 0u64 { return 0u64 }
+    if win32_crt.crt_configure_wide_argv(mut crt, 1u32) != 0i32 {
+        wr_i32(count_va, 0i32)
+        return 0u64
+    }
+    let argc_va = win32_crt.crt_p_argc(crt)
+    let wargv_va = win32_crt.crt_p_wargv(crt)
+    wr_i32(count_va, rd_i32(argc_va))
+    rd_u64(wargv_va)
+}
+
+priv fn vc_guid_to_string(mut st: CrtResidualState, this_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    let .Some(g) = rd_guid(this_va) else { return .Ok(0u64) }
+    let d1 = g.lo & 0xFFFF_FFFFu64
+    let d2 = (g.lo >> 32u64) & 0xFFFFu64
+    let d3 = (g.lo >> 48u64) & 0xFFFFu64
+    let b = std.bytes.Bytes.with_capacity(38u64)
+    b.push_byte(0x7Bu8)
+    push_hex_padded(mut b, d1, 8u64, false)
+    b.push_byte(0x2Du8)
+    push_hex_padded(mut b, d2, 4u64, false)
+    b.push_byte(0x2Du8)
+    push_hex_padded(mut b, d3, 4u64, false)
+    b.push_byte(0x2Du8)
+    push_hex_padded(mut b, g.hi & 0xFFu64, 2u64, false)
+    push_hex_padded(mut b, (g.hi >> 8u64) & 0xFFu64, 2u64, false)
+    b.push_byte(0x2Du8)
+    for i in 2u64..8u64 {
+        push_hex_padded(mut b, (g.hi >> (i * 8u64)) & 0xFFu64, 2u64, false)
+    }
+    b.push_byte(0x7Du8)
+    let s = (try b.to_str()).ok() ?? ""
+    vc_hstring_from_str(mut st, s)
+}
+
+priv fn vc_boolean_to_string(mut st: CrtResidualState, this_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    let v = this_va != 0u64 && rd_u8(this_va) != 0u8
+    vc_hstring_from_str(mut st, if v { "true" } else { "false" })
+}
+
+priv fn vc_char16_to_string(mut st: CrtResidualState, this_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    let unit = if this_va == 0u64 { 0u16 } else { rd_u16(this_va) }
+    let (buf_va, mark) = scratch_push(mut st, 16u64)
+    if buf_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_u16(buf_va, unit)
+    let out_va = buf_va + 8u64
+    let hr = CrtResidualHost.win_create_string(buf_va, 1u32, out_va)
+    let h = rd_u64(out_va)
+    scratch_pop(mut st, mark)
+    if hr < 0i32 { .Err(hr) } else { .Ok(h) }
+}
+
+priv fn vc_i64_to_string(mut st: CrtResidualState, v: i64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    let b = std.bytes.Bytes.new()
+    b.push_i64(v)
+    let s = (try b.to_str()).ok() ?? "0"
+    vc_hstring_from_str(mut st, s)
+}
+
+priv fn vc_u64_to_string(mut st: CrtResidualState, v: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v)
+    let s = (try b.to_str()).ok() ?? "0"
+    vc_hstring_from_str(mut st, s)
+}
+
+priv fn vc_fmt_f64_short(v: f64) -> str {
+    let bits = std.f64.to_bits(v)
+    let exp = (bits >> 52u64) & 0x7FFu64
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64
+    let neg = (bits >> 63u64) != 0u64
+    if exp == 0x7FFu64 {
+        if frac != 0u64 { return "NaN" }
+        return if neg { "-inf" } else { "inf" }
+    }
+    if exp == 0u64 && frac == 0u64 {
+        return if neg { "-0" } else { "0" }
+    }
+    let s = "$v"
+    if s.ends_with(".0") && !s.contains("e") && !s.contains("E") {
+        let b = std.bytes.Bytes.with_capacity(s.len() - 2u64)
+        for i in 0u64..(s.len() - 2u64) {
+            b.push_byte(s.byte(i))
+        }
+        return (try b.to_str()).ok() ?? s
+    }
+    s
+}
+
+priv fn vc_float32_to_string(mut st: CrtResidualState, this_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    let v = if this_va == 0u64 { 0.0f32 } else { rd_f32(this_va) }
+    vc_hstring_from_str(mut st, vc_fmt_f64_short(v.to_f64()))
+}
+
+priv fn vc_float64_to_string(mut st: CrtResidualState, this_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    let v = if this_va == 0u64 { 0.0f64 } else { rd_f64(this_va) }
+    vc_hstring_from_str(mut st, vc_fmt_f64_short(v))
+}
+
+priv fn vc_int_to_string_kind(mut st: CrtResidualState, this_va: u64, kind: u8) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 { return vc_hstring_from_str(mut st, "0") }
+    match kind {
+        0u8 => vc_i64_to_string(mut st, u8_to_i8(rd_u8(this_va)).to_i64())
+        1u8 => vc_i64_to_string(mut st, u16_to_i16(rd_u16(this_va)).to_i64())
+        2u8 => vc_i64_to_string(mut st, rd_i32(this_va).to_i64())
+        3u8 => vc_i64_to_string(mut st, rd_i64(this_va))
+        4u8 => vc_u64_to_string(mut st, rd_u8(this_va).to_u64())
+        5u8 => vc_u64_to_string(mut st, rd_u16(this_va).to_u64())
+        6u8 => vc_u64_to_string(mut st, rd_u32(this_va).to_u64())
+        _ => vc_u64_to_string(mut st, rd_u64(this_va))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Platform::Object, Platform::Type & projection
+// ---------------------------------------------------------------------------
+
+priv fn vc_object_ctor(st: CrtResidualState, this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if this_va != 0u64 { wr_u64(this_va, st.vc.vt_obj_pure) }
+    this_va
+}
+
+priv fn vc_object_hash(this_va: u64) -> i32 {
+    vc_val_folded(this_va)
+}
+
+priv fn vc_pt_alloc_owned_desc(mut st: CrtResidualState, name: str, type_id: i32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    let units = encode_utf8_to_utf16(name)
+    let total = 16u64 + (units.len() + 1u64) * 2u64
+    let desc_va = iheap_alloc(mut st, total)
+    if desc_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let str_va = desc_va + 16u64
+    for i in 0u64..units.len() {
+        wr_u16(str_va + i * 2u64, units[i])
+    }
+    wr_u16(str_va + units.len() * 2u64, 0u16)
+    wr_u64(desc_va, str_va)
+    wr_i32(desc_va + 8u64, type_id)
+    .Ok(desc_va)
+}
+
+priv fn vc_pt_init(
+    mut st: CrtResidualState,
+    this_va: u64,
+    borrow_desc: u64,
+    owned_desc: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 {
+        if owned_desc != 0u64 { iheap_free(mut st, owned_desc) }
+        return .Err(E_POINTER)
+    }
+    if st.vc_owned_descs.remove(this_va) is .Some(old) {
+        iheap_free(mut st, old)
+    }
+    let ptr = if owned_desc != 0u64 {
+        st.vc_owned_descs.insert(this_va, owned_desc)
+        owned_desc
+    } else {
+        borrow_desc
+    }
+    let block = vc_track_block(st, this_va)
+    wr_u64(this_va + 0x00u64, st.vc.vt_pt_insp)
+    wr_u64(this_va + VC_PTYPE_CLOSABLE_OFF, st.vc.vt_pt_close)
+    wr_u64(this_va + VC_PTYPE_EQ_OFF, st.vc.vt_pt_eq)
+    wr_u64(this_va + VC_PTYPE_PRINTABLE_OFF, st.vc.vt_pt_print)
+    wr_u64(this_va + VC_PTYPE_DESC_OFF, ptr)
+    wr_u8(this_va + VC_PTYPE_OWNS_OFF, if owned_desc != 0u64 { 1u8 } else { 0u8 })
+    wr_u64(this_va + VC_PTYPE_BLOCK_OFF, block)
+    wr_u64(this_va + VC_PTYPE_MARSHAL_OFF, std.u64.MAX)
+    wr_u8(this_va + VC_PTYPE_DISPOSED_OFF, 0u8)
+    .Ok(this_va)
+}
+
+priv fn vc_pt_alloc(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let p = vc_try_allocate_with_weak_ref(mut st, mut crt, VC_PTYPE_BLOCK_OFF.cast_signed(), VC_PTYPE_SIZE)
+    if p == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(p) }
+}
+
+priv fn vc_pt_borrowed_type(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    desc_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator } {
+    let p = match vc_pt_alloc(mut st, mut crt) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    vc_pt_init(mut st, p, desc_va, 0u64)
+}
+
+priv fn vc_pt_desc_from_name(mut st: CrtResidualState, input_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    if input_va == 0u64 { return .Err(E_POINTER) }
+    let full_text = vc_hstring_to_str(mut st, rd_u64(input_va))
+    let nul_pos: u64 = full_text.len()
+    for i in 0u64..full_text.len() {
+        if full_text.byte(i) == 0u8 {
+            nul_pos = i
+            break
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(nul_pos)
+    for i in 0u64..nul_pos { b.push_byte(full_text.byte(i)) }
+    let text = (try b.to_str()).ok() ?? ""
+    let kind = rd_i32(input_va + 8u64)
+    let out_name = text.clone()
+    let out_code = 0i32
+    if kind == 0i32 {
+        for i in 0u64..VC_TYPE_COUNT {
+            let row = vc_type_row(i)
+            if row.2 == text {
+                out_name = row.3.clone()
+                out_code = row.0
+                break
+            }
+        }
+    } else if kind == 1i32 {
+        out_code = 1i32
+    } else if kind == 2i32 {
+        out_code = 24i32
+    } else {
+        return .Err(E_FAIL)
+    }
+    vc_pt_alloc_owned_desc(mut st, out_name, out_code)
+}
+
+priv fn vc_pt_name_ctor(mut st: CrtResidualState, this_va: u64, name_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    let desc = match vc_pt_desc_from_name(mut st, name_va) {
+        .Ok(d) => d
+        .Err(hr) => return .Err(hr)
+    }
+    vc_pt_init(mut st, this_va, 0u64, desc)
+}
+
+priv fn vc_pt_name_to_type(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    name_va: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_crt.CrtAllocator, CrtResidualHost } {
+    let desc = match vc_pt_desc_from_name(mut st, name_va) {
+        .Ok(d) => d
+        .Err(hr) => return .Err(hr)
+    }
+    let p = match vc_pt_alloc(mut st, mut crt) {
+        .Ok(v) => v
+        .Err(hr) => {
+            iheap_free(mut st, desc)
+            return .Err(hr)
+        }
+    }
+    vc_pt_init(mut st, p, 0u64, desc)
+}
+
+priv fn vc_pt_desc_from_object(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    obj_va: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if obj_va == 0u64 { return .Err(E_POINTER) }
+    let (qhr, prop) = com_call_qi(mut st, mut crt, obj_va, st.vc.iid_propval)
+    if qhr >= 0i32 && prop != 0u64 {
+        let (kva, mark) = scratch_push(mut st, 8u64)
+        if kva == 0u64 {
+            let _ = com_call_release(mut st, mut crt, prop)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let hr = low_i32(com_call_slot(mut st, mut crt, prop, 6u64, kva, 0u64, 0u64) ?? i32_to_u64(E_NOINTERFACE))
+        let kind = rd_i32(kva)
+        scratch_pop(mut st, mark)
+        let _ = com_call_release(mut st, mut crt, prop)
+        if hr < 0i32 { return .Err(hr) }
+        for i in 0u64..VC_TYPE_COUNT {
+            let row = vc_type_row(i)
+            if row.1 == kind {
+                return vc_pt_alloc_owned_desc(mut st, row.3, row.0)
+            }
+        }
+    }
+    let (hva, mark) = scratch_push(mut st, 8u64)
+    if hva == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = low_i32(com_call_slot(mut st, mut crt, obj_va, 4u64, hva, 0u64, 0u64) ?? i32_to_u64(E_NOINTERFACE))
+    let h = rd_u64(hva)
+    scratch_pop(mut st, mark)
+    if hr < 0i32 { return .Err(hr) }
+    let name = vc_hstring_to_str(mut st, h)
+    let _ = CrtResidualHost.win_delete_string(h)
+    vc_pt_alloc_owned_desc(mut st, name, 1i32)
+}
+
+priv fn vc_pt_object_ctor(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    this_va: u64,
+    obj_va: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let desc = match vc_pt_desc_from_object(mut st, mut crt, obj_va) {
+        .Ok(d) => d
+        .Err(hr) => return .Err(hr)
+    }
+    vc_pt_init(mut st, this_va, 0u64, desc)
+}
+
+priv fn vc_pt_obj_type(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    obj_va: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let desc = match vc_pt_desc_from_object(mut st, mut crt, obj_va) {
+        .Ok(d) => d
+        .Err(hr) => return .Err(hr)
+    }
+    let p = match vc_pt_alloc(mut st, mut crt) {
+        .Ok(v) => v
+        .Err(hr) => {
+            iheap_free(mut st, desc)
+            return .Err(hr)
+        }
+    }
+    vc_pt_init(mut st, p, 0u64, desc)
+}
+
+priv fn vc_pt_dispose(mut st: CrtResidualState, this_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return }
+    if st.vc_owned_descs.remove(this_va) is .Some(old) {
+        iheap_free(mut st, old)
+        wr_u64(this_va + VC_PTYPE_DESC_OFF, 0u64)
+        wr_u8(this_va + VC_PTYPE_OWNS_OFF, 0u8)
+    }
+}
+
+priv fn vc_pt_close(mut st: CrtResidualState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return E_POINTER }
+    wr_u8(this_va + VC_PTYPE_DISPOSED_OFF, 1u8)
+    vc_pt_dispose(mut st, this_va)
+    S_OK
+}
+
+priv fn vc_pt_code(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if this_va == 0u64 { return 0i32 }
+    let desc = rd_u64(this_va + VC_PTYPE_DESC_OFF)
+    if desc == 0u64 { 0i32 } else { rd_i32(desc + 8u64) }
+}
+
+priv fn vc_pt_equal(st: CrtResidualState, this_va: u64, other_va: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+    if this_va == other_va { return 1u8 }
+    if this_va == 0u64 || other_va == 0u64 || rd_u64(other_va) != st.vc.vt_pt_insp { return 0u8 }
+    if rd_u64(this_va + VC_PTYPE_DESC_OFF) == rd_u64(other_va + VC_PTYPE_DESC_OFF) { 1u8 } else { 0u8 }
+}
+
+priv fn vc_pt_name(this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    if out_va == 0u64 { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    if rd_u8(this_va + VC_PTYPE_DISPOSED_OFF) != 0u8 { return RO_E_CLOSED }
+    let desc = rd_u64(this_va + VC_PTYPE_DESC_OFF)
+    if desc == 0u64 { return S_OK }
+    let ptr = rd_u64(desc)
+    if ptr == 0u64 { return S_OK }
+    let len = wstr_len(ptr, MAX_GUEST_STR_SCAN)
+    CrtResidualHost.win_create_string(ptr, low_u32(len), out_va)
+}
+
+priv fn vc_pt_to_string(mut st: CrtResidualState, this_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    if this_va == 0u64 { return .Ok(0u64) }
+    let (out_va, mark) = scratch_push(mut st, 8u64)
+    if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = vc_pt_name(this_va, out_va)
+    let h = rd_u64(out_va)
+    scratch_pop(mut st, mark)
+    if hr < 0i32 { .Err(hr) } else { .Ok(h) }
+}
+
+priv fn vc_pt_type_to_name(mut st: CrtResidualState, out_va: u64, ty_va: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    if out_va == 0u64 { return .Err(E_POINTER) }
+    let name = match vc_pt_to_string(mut st, ty_va) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    let full = vc_hstring_to_str(mut st, name)
+    for i in 0u64..VC_TYPE_COUNT {
+        let row = vc_type_row(i)
+        if row.3 == full && row.2 != row.3 {
+            let _ = CrtResidualHost.win_delete_string(name)
+            name = match vc_hstring_from_str(mut st, row.2) {
+                .Ok(h) => h
+                .Err(hr) => return .Err(hr)
+            }
+            break
+        }
+    }
+    let c = vc_pt_code(ty_va)
+    let kind = if c == 0i32 || c == 1i32 || c == 16i32 || (c >= 19i32 && c <= 22i32) {
+        1i32
+    } else if c == 24i32 {
+        2i32
+    } else {
+        0i32
+    }
+    wr_u64(out_va, name)
+    wr_i32(out_va + 8u64, kind)
+    wr_u32(out_va + 12u64, 0u32)
+    .Ok(out_va)
+}
+
+priv fn vc_proj_add_ref(st: CrtResidualState, obj: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let cb = vc_track_block(st, obj)
+    if cb == 0u64 { return 1u32 }
+    let prev = (try port_guest_mem.atomic_fetch_add_u32(cb + 0x0Cu64, 1u32, .AcqRel)).ok() ?? 0u32
+    wrap_add_i32(prev.cast_signed(), 1i32).cast_unsigned()
+}
+
+priv fn vc_proj_release(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    obj: u64,
+    dispose_type: bool,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let cb = vc_track_block(st, obj)
+    if cb == 0u64 { return 1u32 }
+    let prev = ((try port_guest_mem.atomic_fetch_sub_u32(cb + 0x0Cu64, 1u32, .AcqRel)).ok() ?? 1u32).cast_signed()
+    if prev > 1i32 { return (prev - 1i32).cast_unsigned() }
+    if dispose_type { vc_pt_dispose(mut st, obj) }
+    if st.vc_marshalers.remove(obj) is .Some(m) {
+        let _ = com_call_release(mut st, mut crt, m)
+    }
+    let _ = (try port_guest_mem.atomic_store_u32(cb + 0x0Cu64, 0xFFFF_FFFFu32, .Release)).is_ok()
+    vc_cb_release_target(mut st, mut crt, cb)
+    let _ = vc_cb_release(mut st, mut crt, cb)
+    0u32
+}
+
+priv fn vc_proj_query_marshal(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    obj: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if vc_track_block(st, obj) == 0u64 { return E_NOINTERFACE }
+    let marshaler = match st.vc_marshalers.lookup(obj) {
+        .Some(inner) => inner
+        .None => {
+            let (raw_va, mark) = scratch_push(mut st, 8u64)
+            if raw_va == 0u64 { return E_OUTOFMEMORY }
+            let hr = CrtResidualHost.co_create_free_threaded_marshaler(obj, raw_va)
+            let raw = rd_u64(raw_va)
+            scratch_pop(mut st, mark)
+            if hr < 0i32 { return hr }
+            if raw == 0u64 { return E_NOINTERFACE }
+            if st.vc_marshalers.lookup(obj) is .Some(existing) {
+                let _ = com_call_release(mut st, mut crt, raw)
+                existing
+            } else {
+                st.vc_marshalers.insert(obj, raw)
+                raw
+            }
+        }
+    }
+    let (qhr, res) = com_call_qi(mut st, mut crt, marshaler, iid_va)
+    wr_u64(out_va, res)
+    qhr
+}
+
+priv fn vc_pt_qi(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    iface: u64,
+    riid_va: u64,
+    out_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if out_va == 0u64 { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
+    if iid == guid_unknown() || iid == guid_inspectable() || iid == guid_agile() {
+        let _ = vc_proj_add_ref(st, iface)
+        wr_u64(out_va, iface)
+        return S_OK
+    }
+    if iid == guid_printable() || iid == guid_stringable() {
+        let _ = vc_proj_add_ref(st, iface)
+        wr_u64(out_va, iface + VC_PTYPE_PRINTABLE_OFF)
+        return S_OK
+    }
+    if iid == guid_closable() {
+        let _ = vc_proj_add_ref(st, iface)
+        wr_u64(out_va, iface + VC_PTYPE_CLOSABLE_OFF)
+        return S_OK
+    }
+    if iid == guid_equatable() {
+        let _ = vc_proj_add_ref(st, iface)
+        wr_u64(out_va, iface + VC_PTYPE_EQ_OFF)
+        return S_OK
+    }
+    if iid == guid_marshal() {
+        return vc_proj_query_marshal(mut st, mut crt, iface, riid_va, out_va)
+    }
+    E_NOINTERFACE
+}
+
+priv fn vc_pt_get_runtime_name(mut st: CrtResidualState, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    if out_va == 0u64 { return E_POINTER }
+    match vc_hstring_from_str(mut st, "Platform.Type") {
+        .Ok(h) => {
+            wr_u64(out_va, h)
+            S_OK
+        }
+        .Err(hr) => hr
+    }
+}
+
+priv fn vc_pt_eq_equals(st: CrtResidualState, p: u64, other: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    wr_u8(out_va, vc_pt_equal(st, wrap_sub_u64(p, VC_PTYPE_EQ_OFF), other))
+    S_OK
+}
+
+priv fn vc_pt_eq_hash(p: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    wr_i32(out_va, vc_object_hash(wrap_sub_u64(p, VC_PTYPE_EQ_OFF)))
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// 4. CreateValue, __abi_ObjectToString, IntPtr / SizeT, Console::WriteLine
+// ---------------------------------------------------------------------------
+
+priv fn vc_abi_object_to_string(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    obj: u64,
+    try_stringable: u8,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if obj == 0u64 { return .Ok(0u64) }
+    if try_stringable != 0u8 {
+        let (q1, s1) = com_call_qi(mut st, mut crt, obj, st.vc.iid_stringable)
+        let stringable = if q1 >= 0i32 && s1 != 0u64 {
+            s1
+        } else {
+            let (q2, s2) = com_call_qi(mut st, mut crt, obj, st.vc.iid_printable)
+            if q2 >= 0i32 { s2 } else { 0u64 }
+        }
+        if stringable != 0u64 {
+            let (vva, mark) = scratch_push(mut st, 8u64)
+            if vva == 0u64 {
+                let _ = com_call_release(mut st, mut crt, stringable)
+                return .Err(E_OUTOFMEMORY)
+            }
+            let hr = low_i32(com_call_slot(mut st, mut crt, stringable, 6u64, vva, 0u64, 0u64) ?? i32_to_u64(E_POINTER))
+            let val = rd_u64(vva)
+            scratch_pop(mut st, mark)
+            let _ = com_call_release(mut st, mut crt, stringable)
+            return if hr < 0i32 { .Err(hr) } else { .Ok(val) }
+        }
+    }
+    let val: u64 = 0u64
+    let hr: i32 = S_OK
+    let (qp, prop) = com_call_qi(mut st, mut crt, obj, st.vc.iid_propval)
+    if qp >= 0i32 && prop != 0u64 {
+        let (tmp, mark) = scratch_push(mut st, 16u64)
+        if tmp == 0u64 {
+            let _ = com_call_release(mut st, mut crt, prop)
+            return .Err(E_OUTOFMEMORY)
+        }
+        hr = low_i32(com_call_slot(mut st, mut crt, prop, 6u64, tmp, 0u64, 0u64) ?? i32_to_u64(E_POINTER))
+        let ptype = rd_i32(tmp)
+        if hr >= 0i32 {
+            let slot = if ptype == 12i32 { 19u64 } else { 4u64 }
+            hr = low_i32(com_call_slot(mut st, mut crt, prop, slot, tmp + 8u64, 0u64, 0u64) ?? i32_to_u64(E_POINTER))
+            val = rd_u64(tmp + 8u64)
+        }
+        scratch_pop(mut st, mark)
+        let _ = com_call_release(mut st, mut crt, prop)
+    } else {
+        let (qi, insp) = com_call_qi(mut st, mut crt, obj, st.vc.iid_inspectable)
+        if qi >= 0i32 && insp != 0u64 {
+            let (vva, mark) = scratch_push(mut st, 8u64)
+            if vva == 0u64 {
+                let _ = com_call_release(mut st, mut crt, insp)
+                return .Err(E_OUTOFMEMORY)
+            }
+            hr = low_i32(com_call_slot(mut st, mut crt, insp, 4u64, vva, 0u64, 0u64) ?? i32_to_u64(E_POINTER))
+            val = rd_u64(vva)
+            scratch_pop(mut st, mark)
+            let _ = com_call_release(mut st, mut crt, insp)
+        }
+    }
+    if hr < 0i32 { .Err(hr) } else { .Ok(val) }
+}
+
+priv fn vc_create_value(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    typecode: i32,
+    val_va: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if val_va == 0u64 { return .Ok(0u64) }
+    let (tmp, mark) = scratch_push(mut st, 16u64)
+    if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let st_va = tmp
+    let obj_va = tmp + 8u64
+    let ahr = vc_get_act_factory_by_pcwstr(mut st, st.vc.propval_class_w, st.vc.iid_propval_statics, st_va)
+    let statics = rd_u64(st_va)
+    if ahr < 0i32 || statics == 0u64 {
+        scratch_pop(mut st, mark)
+        return .Err(if ahr < 0i32 { ahr } else { E_FAIL })
+    }
+    let hr = match typecode {
+        3i32 => low_i32(com_call_slot(mut st, mut crt, statics, 17u64, rd_u8(val_va).to_u64(), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        4i32 => low_i32(com_call_slot(mut st, mut crt, statics, 16u64, rd_u16(val_va).to_u64(), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        6i32 => low_i32(com_call_slot(mut st, mut crt, statics, 7u64, rd_u8(val_va).to_u64(), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        7i32 => low_i32(com_call_slot(mut st, mut crt, statics, 8u64, u16_to_i16(rd_u16(val_va)).to_i64().cast_unsigned(), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        8i32 => low_i32(com_call_slot(mut st, mut crt, statics, 9u64, rd_u16(val_va).to_u64(), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        9i32 => low_i32(com_call_slot(mut st, mut crt, statics, 10u64, rd_i32(val_va).to_i64().cast_unsigned(), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        10i32 => low_i32(com_call_slot(mut st, mut crt, statics, 11u64, rd_u32(val_va).to_u64(), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        11i32 => low_i32(com_call_slot(mut st, mut crt, statics, 12u64, rd_u64(val_va), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        12i32 => low_i32(com_call_slot(mut st, mut crt, statics, 13u64, rd_u64(val_va), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        18i32 => low_i32(com_call_slot(mut st, mut crt, statics, 18u64, rd_u64(val_va), obj_va, 0u64) ?? i32_to_u64(E_POINTER))
+        _ => S_OK
+    }
+    let obj = rd_u64(obj_va)
+    scratch_pop(mut st, mark)
+    let _ = com_call_release(mut st, mut crt, statics)
+    if hr < 0i32 { .Err(hr) } else { .Ok(obj) }
+}
+
+priv fn vc_console_write_line_str(mut st: CrtResidualState, hstr: u64) needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    CrtResidualHost.console_write_line(vc_hstring_to_str(mut st, hstr))
+}
+
+priv fn vc_console_write_line_obj(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    obj: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let hstr = match vc_abi_object_to_string(mut st, mut crt, obj, 1u8) {
+        .Ok(h) => h
+        .Err(hr) => return .Err(hr)
+    }
+    let s = vc_hstring_to_str(mut st, hstr)
+    let _ = CrtResidualHost.win_delete_string(hstr)
+    CrtResidualHost.console_write_line(s)
+    .Ok(0u64)
+}

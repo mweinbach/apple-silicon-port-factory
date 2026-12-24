@@ -1,0 +1,791 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/vccorlib140/{context,module}.rs,
+// crates/win32-rt/src/misc/vccorlib140/module/server.rs, and
+// Wine 11.23 / 12.0-rc2 dlls/vccorlib140/vccorlib.c.
+// Copyright 2012 Piotr Caban for CodeWeavers.
+// Copyright 2025 Piotr Caban.
+// Copyright 2025 Vibhav Pant.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `vccorlib140.dll` apartment context marshalling (`IContextCallback`) and
+/// WRL module / activation server support.
+namespace win32_crt_residual_ext
+
+// ---------------------------------------------------------------------------
+// 4. Apartment context marshalling (`IContextCallback`)
+// ---------------------------------------------------------------------------
+
+priv fn vc_get_object_context(mut st: CrtResidualState) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    CrtResidualHost,
+} {
+    let (ova, mark) = scratch_push(mut st, 8u64)
+    if ova == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let hr = CrtResidualHost.co_get_object_context(st.vc.iid_ctx_callback, ova)
+    let obj = rd_u64(ova)
+    scratch_pop(mut st, mark)
+    if hr < 0i32 { .Err(hr) } else { .Ok(obj) }
+}
+
+priv fn vc_ctx_run_cb(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    arg_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let .Some(req) = st.vc_ctx_active.remove(arg_va) else { return E_INVALIDARG }
+    if req.has_iid {
+        let (tmp, mark) = scratch_push(mut st, 24u64)
+        if tmp == 0u64 { return E_OUTOFMEMORY }
+        wr_guid(tmp, req.iid)
+        let stream_va = tmp + 16u64
+        let hr = CrtResidualHost.co_marshal_inter_thread_interface_in_stream(tmp, req.object, stream_va)
+        let stream = rd_u64(stream_va)
+        scratch_pop(mut st, mark)
+        if hr >= 0i32 { wr_u64(req.stream, stream) }
+        hr
+    } else {
+        if validate_iface_method(st, req.object, 2u64) is .Err(hr) { return hr }
+        let _ = com_call_release(mut st, mut crt, req.object)
+        S_OK
+    }
+}
+
+priv fn vc_ctx_dispatch(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    object: u64,
+    context: u64,
+    has_iid: bool,
+    iid: Guid128,
+    out_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if object == 0u64 || context == 0u64 { return E_INVALIDARG }
+    if validate_iface_method(st, context, 0u64) is .Err(hr) { return hr }
+    let (qhr, callback) = com_call_qi(mut st, mut crt, context, st.vc.iid_ctx_callback)
+    if qhr < 0i32 || callback == 0u64 {
+        return if qhr < 0i32 { qhr } else { E_NOINTERFACE }
+    }
+    let fn_va = match validate_iface_method(st, callback, 3u64) {
+        .Ok(f) => f
+        .Err(hr) => {
+            let _ = com_call_release(mut st, mut crt, callback)
+            return hr
+        }
+    }
+    let (tmp, mark) = scratch_push(mut st, 40u64)
+    if tmp == 0u64 {
+        let _ = com_call_release(mut st, mut crt, callback)
+        return E_OUTOFMEMORY
+    }
+    let call_data_va = tmp
+    let stream_slot = tmp + 16u64
+    let iid_va = tmp + 24u64
+    wr_u64(stream_slot, 0u64)
+    wr_guid(iid_va, iid)
+    st.vc_ctx_active.insert(call_data_va, VcCtxRequest { has_iid, iid, object, stream: stream_slot })
+    let entry = thunk_va(st, TH_VC_CTX_RUN)
+    let raw = call_guest_va(mut st, mut crt, fn_va, callback, entry, call_data_va, st.vc.iid_ctx_callback, 5u64, 0u64, true)
+    let hr = low_i32(raw ?? i32_to_u64(E_POINTER))
+    let skipped = st.vc_ctx_active.remove(call_data_va).is_some()
+    let stream = rd_u64(stream_slot)
+    let _ = com_call_release(mut st, mut crt, callback)
+    if hr < 0i32 || skipped {
+        scratch_pop(mut st, mark)
+        if stream != 0u64 {
+            let _ = CrtResidualHost.co_release_marshal_data(stream)
+            let _ = com_call_release(mut st, mut crt, stream)
+        }
+        return if hr < 0i32 { hr } else { E_FAIL }
+    }
+    let res = if has_iid {
+        CrtResidualHost.co_get_interface_and_release_stream(stream, iid_va, out_va)
+    } else {
+        hr
+    }
+    scratch_pop(mut st, mark)
+    res
+}
+
+priv fn vc_ctx_get_proxy(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    obj: u64,
+    iid_va: u64,
+    ctx: u64,
+    out_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if !probe_span(iid_va, 16u64, false) || !probe_span(out_va, 8u64, true) { return E_POINTER }
+    let .Some(iid) = rd_guid(iid_va) else { return E_POINTER }
+    vc_ctx_dispatch(mut st, mut crt, obj, ctx, true, iid, out_va)
+}
+
+// ---------------------------------------------------------------------------
+// 5. WRL module lookup, teardown & activation server
+// ---------------------------------------------------------------------------
+
+priv fn vc_mod_valid(addr: u64, count: u64, write: bool) -> Result<(), i32> needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || checked_add64(addr, count).is_none() || !probe_span(addr, count, write) {
+        .Err(E_POINTER)
+    } else {
+        .Ok(())
+    }
+}
+
+priv fn vc_mod_slot(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    module_va: u64,
+    idx: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let f = match validate_iface_method(st, module_va, idx) {
+        .Ok(v) => v
+        .Err(hr) => return .Err(hr)
+    }
+    .Ok(call_guest4(mut st, mut crt, f, module_va, 0u64, 0u64, 0u64) ?? 0u64)
+}
+
+priv fn vc_mod_entries(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    module_va: u64,
+    start_slot: u64,
+    end_slot: u64,
+) -> Result<Vec<u64>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let s0 = match vc_mod_slot(mut st, mut crt, module_va, start_slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    let .Some(start) = checked_add64(s0, 8u64) else { return .Err(E_INVALIDARG) }
+    let end = match vc_mod_slot(mut st, mut crt, module_va, end_slot) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
+    if start >= end { return .Ok([]) }
+    let bytes = end - start
+    if (bytes & 7u64) != 0u64 || bytes > 8u64 * 65_536u64 { return .Err(E_INVALIDARG) }
+    if vc_mod_valid(start, bytes, false) is .Err(hr) { return .Err(hr) }
+    let out: Vec<u64> = []
+    let n = bytes / 8u64
+    for i in 0u64..n {
+        let ptr = rd_u64(start + i * 8u64)
+        if ptr == 0u64 { continue }
+        if vc_mod_valid(ptr, VC_MOD_ENTRY_SIZE, false) is .Err(hr) { return .Err(hr) }
+        out.push(ptr)
+    }
+    .Ok(out)
+}
+
+priv fn vc_mod_name_ptr(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    entry_va: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let f = rd_u64(entry_va + 8u64)
+    if !is_valid_fn_va(st, f) { return .Err(E_POINTER) }
+    let ptr = call_guest4(mut st, mut crt, f, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+    if ptr == 0u64 { .Err(E_POINTER) } else { .Ok(ptr) }
+}
+
+priv fn vc_mod_create(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    entry_va: u64,
+    flags: u32,
+    iid_va: u64,
+    out_va: u64,
+) -> Result<i32, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let target = rd_u64(entry_va)
+    if !is_valid_fn_va(st, target) { return .Err(E_POINTER) }
+    let (fva, mark) = scratch_push(mut st, 8u64)
+    if fva == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_u32(fva, flags)
+    let hr = low_i32(call_guest4(mut st, mut crt, target, fva, entry_va, iid_va, out_va) ?? i32_to_u64(E_POINTER))
+    scratch_pop(mut st, mark)
+    .Ok(hr)
+}
+
+priv fn vc_mod_find_factory(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    module_va: u64,
+    name_hstr: u64,
+    out_va: u64,
+    flags: u32,
+) -> Result<i32, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    if vc_mod_valid(out_va, 8u64, true) is .Err(hr) { return .Err(hr) }
+    wr_u64(out_va, 0u64)
+    let (tmp, mark) = scratch_push(mut st, 16u64)
+    if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let emb_hr = CrtResidualHost.win_string_has_embedded_null(name_hstr, tmp)
+    let emb = rd_i32(tmp)
+    if CrtResidualHost.win_is_string_empty(name_hstr) != 0i32 || emb_hr < 0i32 || emb != 0i32 {
+        scratch_pop(mut st, mark)
+        return .Err(E_INVALIDARG)
+    }
+    let text = CrtResidualHost.win_get_string_raw_buffer(name_hstr, tmp + 8u64)
+    let count = rd_u32(tmp + 8u64).to_u64()
+    scratch_pop(mut st, mark)
+    let list = match vc_mod_entries(mut st, mut crt, module_va, 5u64, 6u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    for entry_va in list {
+        let cand = match vc_mod_name_ptr(mut st, mut crt, entry_va) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+        if vc_mod_valid(cand, 2u64 * (count + 1u64), false) is .Err(hr) { return .Err(hr) }
+        let matched = for i in 0u64..=count {
+            if rd_u16(text + i * 2u64) != rd_u16(cand + i * 2u64) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return vc_mod_create(mut st, mut crt, entry_va, flags, st.vc.iid_act_factory, out_va)
+        }
+    }
+    .Err(CLASS_E_CLASSNOTAVAILABLE)
+}
+
+priv fn vc_mod_terminate(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    module_va: u64,
+) -> u8 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let .Ok(list) = vc_mod_entries(mut st, mut crt, module_va, 4u64, 6u64) else { return 0u8 }
+    for entry_va in list {
+        let .Ok(live) = vc_mod_slot(mut st, mut crt, module_va, 3u64) else { return 0u8 }
+        if low_u32(live) != 0u32 { return 0u8 }
+        let cache = rd_u64(entry_va + 24u64)
+        if vc_mod_valid(cache, 8u64, true).is_err() { return 0u8 }
+        if rd_u64(cache) == 0u64 { continue }
+        let .Ok(lock) = vc_mod_slot(mut st, mut crt, module_va, 7u64) else { return 0u8 }
+        if vc_mod_valid(lock, 8u64, true).is_err() { return 0u8 }
+        vc_srw_lock_excl(lock)
+        let encoded = rd_u64(cache)
+        wr_u64(cache, 0u64)
+        vc_srw_unlock_excl(lock)
+        if encoded != 0u64 {
+            let .Some(factory) = CrtResidualHost.decode_pointer(encoded) else { return 0u8 }
+            if validate_iface_method(st, factory, 2u64).is_err() { return 0u8 }
+            let _ = com_call_release(mut st, mut crt, factory)
+        }
+    }
+    let .Ok(live_end) = vc_mod_slot(mut st, mut crt, module_va, 3u64) else { return 0u8 }
+    if low_u32(live_end) == 0u32 { 1u8 } else { 0u8 }
+}
+
+priv fn vc_srv_restore(slot_va: u64, expected: u64, old: u64) needs { port_guest_mem.GuestMemSys } {
+    if vc_mod_valid(slot_va, 8u64, true).is_ok() && rd_u64(slot_va) == expected {
+        wr_u64(slot_va, old)
+    }
+}
+
+priv fn vc_srv_add_ref(mut st: CrtResidualState, base: u64) -> u32 {
+    let .Some(reg) = st.vc_registrations.remove(base) else { return 0u32 }
+    let next = reg.refs + 1u32
+    reg.refs = next
+    st.vc_registrations.insert(base, move reg)
+    next
+}
+
+priv fn vc_srv_release(
+    mut st: CrtResidualState,
+    base: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    let .Some(reg) = st.vc_registrations.remove(base) else { return 0u32 }
+    if reg.refs > 1u32 {
+        let next = reg.refs - 1u32
+        reg.refs = next
+        st.vc_registrations.insert(base, move reg)
+        return next
+    }
+    if st.vc_active_reg == base {
+        vc_srv_restore(reg.owner_slot, base + VC_SRV_WRL_OFF, reg.old_module)
+        vc_srv_restore(reg.abi_slot, base + VC_SRV_ABI_OFF, reg.old_abi)
+        st.vc_active_reg = 0u64
+    }
+    if reg.cookie != 0u64 {
+        CrtResidualHost.ro_revoke_activation_factories(reg.cookie)
+        for addr in reg.caches {
+            vc_srv_restore(addr, reg.cookie, 0u64)
+        }
+    }
+    let ncls = reg.classes.len()
+    for i in 0u64..ncls {
+        let item = reg.classes[ncls - 1u64 - i]
+        let _ = CrtResidualHost.co_revoke_class_object(item.0)
+        vc_srv_restore(item.1, item.0.to_u64(), 0u64)
+    }
+    iheap_free(mut st, base)
+    0u32
+}
+
+priv fn vc_srv_qi(mut st: CrtResidualState, base: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return E_POINTER }
+    wr_u64(out_va, 0u64)
+    let .Some(iid) = rd_guid(riid_va) else { return E_POINTER }
+    if iid != guid_unknown() && iid != guid_inspectable() && iid != guid_agile() {
+        return E_NOINTERFACE
+    }
+    let _ = vc_srv_add_ref(mut st, base)
+    wr_u64(out_va, base)
+    S_OK
+}
+
+priv fn vc_srv_release_server(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    p: u64,
+    offset: u64,
+) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let refs = CrtResidualHost.co_release_server_process()
+    if refs == 0u32 {
+        let base = wrap_sub_u64(p, offset)
+        let is_srv = false
+        let cb: u64 = 0u64
+        if st.vc_registrations.get_view(base) is .Some(r) {
+            is_srv = r.server
+            cb = r.callback
+        }
+        if is_srv {
+            if (try win32_rt_base.Event.from_addr(cb, .Auto)) is .Ok(ev) {
+                let _ = (try ev.set()).is_ok()
+            }
+        } else if cb != 0u64 {
+            let _ = call_guest4(mut st, mut crt, cb, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+    refs
+}
+
+priv fn vc_srv_forward(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    p: u64,
+    slot_idx: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let base = wrap_sub_u64(p, VC_SRV_WRL_OFF)
+    let orig: u64 = 0u64
+    if st.vc_registrations.get_view(base) is .Some(r) { orig = r.old_module }
+    if orig == 0u64 { return 0u64 }
+    (vc_mod_slot(mut st, mut crt, orig, slot_idx)).ok() ?? 0u64
+}
+
+priv fn vc_srv_activate(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    name_hstr: u64,
+    out_va: u64,
+) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let active = st.vc_active_reg
+    if active == 0u64 {
+        if out_va != 0u64 { wr_u64(out_va, 0u64) }
+        return CLASS_E_CLASSNOTAVAILABLE
+    }
+    let _ = vc_srv_add_ref(mut st, active)
+    let orig: u64 = 0u64
+    if st.vc_registrations.get_view(active) is .Some(r) { orig = r.old_module }
+    let res = match vc_mod_find_factory(mut st, mut crt, orig, name_hstr, out_va, 6u32) {
+        .Ok(hr) => hr
+        .Err(hr) => hr
+    }
+    let _ = vc_srv_release(mut st, active)
+    res
+}
+
+priv fn vc_srv_text(ptr: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys } {
+    let out: Vec<u16> = []
+    for i in 0u64..32_768u64 {
+        let .Some(va) = checked_add64(ptr, i * 2u64) else { return .Err(E_POINTER) }
+        if vc_mod_valid(va, 2u64, false) is .Err(hr) { return .Err(hr) }
+        let v = rd_u16(va)
+        if v == 0u16 { return .Ok(move out) }
+        out.push(v)
+    }
+    .Err(E_INVALIDARG)
+}
+
+priv fn vc_srv_register_names(
+    mut st: CrtResidualState,
+    names: [u64],
+    cookie_va: u64,
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    let n = names.len()
+    if n == 0u64 { return .Err(E_INVALIDARG) }
+    let ids: Vec<u64> = Vec.with_capacity(n)
+    let err: Option<i32> = .None
+    for i in 0u64..n {
+        let units: Vec<u16> = match vc_srv_text(names[i]) {
+            .Ok(v) => move v
+            .Err(hr) => {
+                err = .Some(hr)
+                break
+            }
+        }
+        let ulen = units.len()
+        let ubuf = iheap_alloc(mut st, (ulen + 1u64) * 2u64 + 8u64)
+        if ubuf == 0u64 {
+            err = .Some(E_OUTOFMEMORY)
+            break
+        }
+        for j in 0u64..ulen { wr_u16(ubuf + j * 2u64, units[j]) }
+        let hva = ubuf + (ulen + 1u64) * 2u64
+        let hr = CrtResidualHost.win_create_string(ubuf, low_u32(ulen), hva)
+        let h = rd_u64(hva)
+        iheap_free(mut st, ubuf)
+        if hr < 0i32 {
+            err = .Some(hr)
+            break
+        }
+        ids.push(h)
+    }
+    let res: Result<(), i32> = if err is .Some(e) {
+        .Err(e)
+    } else {
+        let arr = iheap_alloc(mut st, n * 16u64)
+        if arr == 0u64 {
+            .Err(E_OUTOFMEMORY)
+        } else {
+            let cb_va = thunk_va(st, TH_VC_SRV_ACTIVATE)
+            let methods_va = arr + n * 8u64
+            for i in 0u64..n {
+                wr_u64(arr + i * 8u64, ids[i])
+                wr_u64(methods_va + i * 8u64, cb_va)
+            }
+            let hr = CrtResidualHost.ro_register_activation_factories(arr, methods_va, low_u32(n), cookie_va)
+            iheap_free(mut st, arr)
+            if hr < 0i32 { .Err(hr) } else { .Ok(()) }
+        }
+    }
+    for h in ids { let _ = CrtResidualHost.win_delete_string(h) }
+    res
+}
+
+priv fn vc_srv_add_names(
+    mut st: CrtResidualState,
+    names_va: u64,
+    cookie_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    let n = count.to_u64()
+    if n > 65_536u64 || vc_mod_valid(names_va, n * 8u64, false).is_err() || vc_mod_valid(cookie_va, 8u64, true).is_err() {
+        return E_INVALIDARG
+    }
+    let list: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { list.push(rd_u64(names_va + i * 8u64)) }
+    match vc_srv_register_names(mut st, list.view_of(), cookie_va) {
+        .Ok(()) => S_OK
+        .Err(hr) => hr
+    }
+}
+
+priv fn vc_srv_add_classes(
+    ids_va: u64,
+    objs_va: u64,
+    cookies_va: u64,
+    count: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    let n = count.to_u64()
+    if n > 65_536u64
+        || vc_mod_valid(ids_va, n * 16u64, false).is_err()
+        || vc_mod_valid(objs_va, n * 8u64, false).is_err()
+        || vc_mod_valid(cookies_va, n * 4u64, true).is_err()
+    {
+        return E_INVALIDARG
+    }
+    for i in 0u64..n {
+        let obj = rd_u64(objs_va + i * 8u64)
+        let hr = CrtResidualHost.co_register_class_object(ids_va + i * 16u64, obj, 4u32, 1u32, cookies_va + i * 4u64)
+        if hr < 0i32 {
+            for j in 0u64..i {
+                let p = cookies_va + j * 4u64
+                let _ = CrtResidualHost.co_revoke_class_object(rd_u32(p))
+                wr_u32(p, 0u32)
+            }
+            return hr
+        }
+    }
+    S_OK
+}
+
+priv fn vc_srv_drop_classes(cookies_va: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, CrtResidualHost } {
+    let n = count.to_u64()
+    if n > 65_536u64 || vc_mod_valid(cookies_va, n * 4u64, true).is_err() {
+        return E_INVALIDARG
+    }
+    let result = S_OK
+    for i in 0u64..n {
+        let p = cookies_va + i * 4u64
+        let hr = CrtResidualHost.co_revoke_class_object(rd_u32(p))
+        if hr < 0i32 { result = hr } else { wr_u32(p, 0u32) }
+    }
+    result
+}
+
+priv fn vc_srv_install(
+    mut st: CrtResidualState,
+    module_slot: u64,
+    abi_slot: u64,
+    callback: u64,
+    server: bool,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
+    if vc_mod_valid(module_slot, 8u64, true) is .Err(hr) { return .Err(hr) }
+    if vc_mod_valid(abi_slot, 8u64, true) is .Err(hr) { return .Err(hr) }
+    let diff = if module_slot >= abi_slot { module_slot - abi_slot } else { abi_slot - module_slot }
+    if diff < 8u64 { return .Err(E_INVALIDARG) }
+    if !server && callback != 0u64 && !is_valid_fn_va(st, callback) { return .Err(E_POINTER) }
+    if st.vc_active_reg != 0u64 { return .Err(CLASS_E_ALREADY_REGISTERED) }
+    let original = rd_u64(module_slot)
+    if original == 0u64 { return .Err(E_INVALIDARG) }
+    let base = iheap_alloc(mut st, VC_SRV_HDR_SIZE)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_u64(base + 0u64, st.vc.vt_srv_insp)
+    wr_u64(base + 8u64, 0u64)
+    wr_u64(base + VC_SRV_WRL_OFF, st.vc.vt_srv_base)
+    wr_u64(base + 24u64, callback)
+    wr_u64(base + VC_SRV_ABI_OFF, st.vc.vt_srv_mod)
+    let reg = VcRegistration {
+        refs: 1u32
+        owner_slot: module_slot
+        abi_slot
+        old_module: original
+        old_abi: rd_u64(abi_slot)
+        callback
+        server
+        cookie: 0u64
+        classes: []
+        caches: []
+    }
+    wr_u64(module_slot, base + VC_SRV_WRL_OFF)
+    wr_u64(abi_slot, base + VC_SRV_ABI_OFF)
+    st.vc_registrations.insert(base, move reg)
+    st.vc_active_reg = base
+    .Ok(base)
+}
+
+priv fn vc_srv_matches(entry_va: u64, has_target: bool, target: [u16]) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys } {
+    if !has_target { return .Ok(true) }
+    let srv = rd_u64(entry_va + 32u64)
+    if srv == 0u64 { return .Ok(false) }
+    let units = match vc_srv_text(srv) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    if units.len() != target.len() { return .Ok(false) }
+    for i in 0u64..units.len() {
+        if units[i] != target[i] { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+priv fn vc_srv_publish(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    base: u64,
+    server_w: u64,
+) -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let module_va: u64 = 0u64
+    if st.vc_registrations.get_view(base) is .Some(r) { module_va = r.old_module }
+    let has_target = server_w != 0u64
+    let target: Vec<u16> = if has_target {
+        match vc_srv_text(server_w) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    } else {
+        []
+    }
+    let com_entries = match vc_mod_entries(mut st, mut crt, module_va, 4u64, 5u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    for entry_va in com_entries {
+        match vc_srv_matches(entry_va, has_target, target.view_of()) {
+            .Ok(true) => {}
+            .Ok(false) => continue
+            .Err(hr) => return .Err(hr)
+        }
+        let clsid = rd_u64(entry_va + 8u64)
+        let cache_base = rd_u64(entry_va + 24u64)
+        if vc_mod_valid(clsid, 16u64, false) is .Err(hr) { return .Err(hr) }
+        if vc_mod_valid(cache_base, 16u64, true) is .Err(hr) { return .Err(hr) }
+        let cache = cache_base + 8u64
+        let (tmp, mark) = scratch_push(mut st, 16u64)
+        if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let chr = match vc_mod_create(mut st, mut crt, entry_va, 6u32, st.vc.iid_class_factory, tmp) {
+            .Ok(hr) => hr
+            .Err(hr) => {
+                scratch_pop(mut st, mark)
+                return .Err(hr)
+            }
+        }
+        let factory = rd_u64(tmp)
+        scratch_pop(mut st, mark)
+        if chr < 0i32 { return .Err(chr) }
+        if factory == 0u64 { return .Err(E_NOINTERFACE) }
+        if validate_iface_method(st, factory, 2u64) is .Err(hr) { return .Err(hr) }
+        let (cva, cmark) = scratch_push(mut st, 8u64)
+        if cva == 0u64 {
+            let _ = com_call_release(mut st, mut crt, factory)
+            return .Err(E_OUTOFMEMORY)
+        }
+        let rhr = CrtResidualHost.co_register_class_object(clsid, factory, 4u32, 1u32, cva)
+        let cookie = rd_u32(cva)
+        scratch_pop(mut st, cmark)
+        let _ = com_call_release(mut st, mut crt, factory)
+        if rhr < 0i32 { return .Err(rhr) }
+        if st.vc_registrations.remove(base) is .Some(reg) {
+            reg.classes.push((cookie, cache))
+            st.vc_registrations.insert(base, move reg)
+        }
+        wr_u64(cache, cookie.to_u64())
+    }
+    let rt_entries = match vc_mod_entries(mut st, mut crt, module_va, 5u64, 6u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
+    let names: Vec<u64> = []
+    let caches: Vec<u64> = []
+    for entry_va in rt_entries {
+        match vc_srv_matches(entry_va, has_target, target.view_of()) {
+            .Ok(true) => {}
+            .Ok(false) => continue
+            .Err(hr) => return .Err(hr)
+        }
+        let cache_base = rd_u64(entry_va + 24u64)
+        if vc_mod_valid(cache_base, 16u64, true) is .Err(hr) { return .Err(hr) }
+        let np = match vc_mod_name_ptr(mut st, mut crt, entry_va) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
+        names.push(np)
+        caches.push(cache_base + 8u64)
+    }
+    if !names.is_empty() {
+        let (cva, mark) = scratch_push(mut st, 8u64)
+        if cva == 0u64 { return .Err(E_OUTOFMEMORY) }
+        let r = vc_srv_register_names(mut st, names.view_of(), cva)
+        let cookie = rd_u64(cva)
+        scratch_pop(mut st, mark)
+        if r is .Err(hr) { return .Err(hr) }
+        for slot_va in caches { wr_u64(slot_va, cookie) }
+        if st.vc_registrations.remove(base) is .Some(reg) {
+            reg.cookie = cookie
+            reg.caches = move caches
+            st.vc_registrations.insert(base, move reg)
+        }
+    }
+    .Ok(())
+}
+
+priv fn vc_srv_start(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    module_slot: u64,
+    abi_slot: u64,
+    callback: u64,
+    is_server: bool,
+    server_w: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let base = match vc_srv_install(mut st, module_slot, abi_slot, callback, is_server) {
+        .Ok(b) => b
+        .Err(hr) => return .Err(hr)
+    }
+    if vc_srv_publish(mut st, mut crt, base, server_w) is .Err(hr) {
+        let _ = vc_srv_release(mut st, base)
+        return .Err(hr)
+    }
+    .Ok(base)
+}
+
+priv fn vc_srv_run(
+    mut st: CrtResidualState,
+    mut crt: win32_crt.CrtState,
+    module_slot: u64,
+    abi_slot: u64,
+    server_w: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    win32_crt.CrtAllocator,
+    win32_crt.CrtStdio,
+    x86_eh.GuestDispatch,
+    CrtResidualHost,
+} {
+    let ev_va = iheap_alloc(mut st, 4u64)
+    if ev_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let .Ok(ev) = try win32_rt_base.Event.init_at(ev_va, .Auto, false) else {
+        iheap_free(mut st, ev_va)
+        return .Err(E_FAIL)
+    }
+    let hr = match vc_srv_start(mut st, mut crt, module_slot, abi_slot, ev_va, true, server_w) {
+        .Err(e) => e
+        .Ok(base) => {
+            let status = ev.wait(WIN32_INFINITE)
+            let whr = if status is .Object0(_) { S_OK } else { E_FAIL }
+            let _ = vc_srv_release(mut st, base)
+            whr
+        }
+    }
+    iheap_free(mut st, ev_va)
+    if hr < 0i32 { .Err(hr) } else { .Ok(0u64) }
+}
